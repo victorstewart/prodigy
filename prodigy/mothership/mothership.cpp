@@ -18794,6 +18794,35 @@ REMOTE_RUNTIME
         request.admittedRuntime.targetProdigySHA256 : String(mothershipLocalInterruptedUpgradeTargetRuntime);
   }
 
+  bool redeliverLocalRecoveryGatewaySecrets(
+      const MothershipProdigyCluster& cluster,
+      const MothershipLocalAuthorityRecoveryCohortRequest& request,
+      String& failure)
+  {
+    if (request.protocolVersion <
+            MothershipLocalAuthorityRecoveryCohortRequest::interruptedUpgradeVersion ||
+        !mothershipLocalAuthorityRecoveryCohortRequestValid(request, &failure))
+    {
+      if (failure.empty())
+        failure.assign("local runtime recovery gateway bootstrap intent is invalid"_ctv);
+      return false;
+    }
+    // A cold VM reboot cannot retain a Neuron's transient private-BGP TLS
+    // material. The immutable recovery request already freezes the six exact
+    // active authorities, while the registry remains the only secret owner.
+    // Redeliver each scoped bootstrap before waiting for runtime health so the
+    // same gateway UUIDs can launch and attest without changing authority or
+    // lease identity.
+    for (const auto& authority : request.runtime.gateways)
+      if (!installCrossClusterPrivateBGPSecret(cluster, authority, failure))
+      {
+        if (failure.empty())
+          failure.assign("local runtime recovery gateway bootstrap redelivery failed"_ctv);
+        return false;
+      }
+    return true;
+  }
+
   // The controller is itself the registered seed guest. Its verified local
   // branch must not invent an SSH pin for its own address.
   bool localRecoveryRuntimeCommand(const MothershipProdigyCluster& cluster,
@@ -19785,6 +19814,14 @@ LOCAL_RUNTIME
         valid=false;recoveryPending=true;
       }
     }
+
+    // The three target services are live now, but their cold boots discarded
+    // the transient gateway credentials by design. Restore those credentials
+    // from Mothership's frozen authority before asking the ordinary health
+    // path to observe the gateway processes and their readiness receipts.
+    if (valid && interruptedUpgrade &&
+        !redeliverLocalRecoveryGatewaySecrets(cluster, request, failure))
+    { valid = false; recoveryPending = true; }
 
     ClusterStatusReport status = {};
     if (valid && !awaitLocalAuthorityRecoveryClusterHealth(

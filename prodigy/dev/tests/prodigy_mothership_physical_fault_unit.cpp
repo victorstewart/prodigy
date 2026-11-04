@@ -121,8 +121,20 @@ int main(void)
       "bool describePhysicalFaultExecutorBoundary", "bool resolvePhysicalFaultExecutor");
   const std::string localRecoveryIntent = providerSection(
       "bool prepareLocalRecoveryRuntimeIntent", "bool installLocalRecoveryRuntime");
+  const std::string localRecoveryGatewaySecrets = providerSection(
+      "bool redeliverLocalRecoveryGatewaySecrets", "bool localRecoveryRuntimeCommand");
   const std::string localRecoveryFreshAuthority = providerSection(
       "bool localRecoveryRuntimeFreshAuthority", "static bool captureLocalRecoveryWorkloads");
+  const std::string localRecoveryCommand = providerSection(
+      "void runRecoverLocalClusterAuthority", "void runPrepareProductionPair");
+  const size_t localRecoveryGatewayRedelivery =
+      localRecoveryCommand.find("redeliverLocalRecoveryGatewaySecrets(cluster, request, failure)");
+  const size_t localRecoveryHealthAfterRedelivery =
+      localRecoveryCommand.find("awaitLocalAuthorityRecoveryClusterHealth", localRecoveryGatewayRedelivery);
+  const size_t localRecoveryAuthorityAfterRedelivery =
+      localRecoveryCommand.find(
+          "localRecoveryRuntimeFreshAuthority(cluster,request,repairBundle,true,failure)",
+          localRecoveryGatewayRedelivery);
   const std::string upgradePlanner = providerSection(
       "void runPlanUpgrade", "void runClusterReport");
   suite.expect(!pairArguments.empty() && pairArguments.find("assignItoh") == std::string::npos &&
@@ -205,6 +217,19 @@ int main(void)
                    mothershipLocalRecoveryGatewayQualificationAttempts == 30 &&
                    mothershipLocalRecoveryGatewayQualificationPollMilliseconds == 100,
                "local_runtime_recovery_boundedly_polls_exact_unqualified_gateway_authority");
+  suite.expect(!localRecoveryGatewaySecrets.empty() &&
+                   localRecoveryGatewaySecrets.find("request.runtime.gateways") != std::string::npos &&
+                   localRecoveryGatewaySecrets.find(
+                       "installCrossClusterPrivateBGPSecret(cluster, authority, failure)") != std::string::npos &&
+                   localRecoveryGatewaySecrets.find(
+                       "local runtime recovery gateway bootstrap redelivery failed") != std::string::npos &&
+                   !localRecoveryCommand.empty() &&
+                   localRecoveryGatewayRedelivery != std::string::npos &&
+                   localRecoveryHealthAfterRedelivery != std::string::npos &&
+                   localRecoveryAuthorityAfterRedelivery != std::string::npos &&
+                   localRecoveryGatewayRedelivery < localRecoveryHealthAfterRedelivery &&
+                   localRecoveryHealthAfterRedelivery < localRecoveryAuthorityAfterRedelivery,
+               "local_runtime_recovery_redelivers_frozen_gateway_bootstraps_before_health");
   suite.expect(!upgradePlanner.empty() &&
                    upgradePlanner.find("degradedLocalRecoveryAdmission") != std::string::npos &&
                    upgradePlanner.find("upgrade admission capacity report is missing commissioned-peer measurements") != std::string::npos &&
