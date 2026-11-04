@@ -129,6 +129,10 @@ int main(void)
       "void runRecoverLocalClusterAuthority", "void runPrepareProductionPair");
   const size_t localRecoveryGatewayRedelivery =
       localRecoveryCommand.find("redeliverLocalRecoveryGatewaySecrets(cluster, request, failure)");
+  const size_t localRecoveryGatewayControlTarget =
+      localRecoveryGatewaySecrets.find("configureControlTarget(clusterName.c_str(), &attemptFailure)");
+  const size_t localRecoveryGatewayAuthorityQuery =
+      localRecoveryGatewaySecrets.find("MothershipTopic::pullCrossClusterMasqueGatewayAuthority");
   const size_t localRecoveryHealthAfterRedelivery =
       localRecoveryCommand.find("awaitLocalAuthorityRecoveryClusterHealth", localRecoveryGatewayRedelivery);
   const size_t localRecoveryAuthorityAfterRedelivery =
@@ -225,6 +229,9 @@ int main(void)
                        "mothershipLocalRecoveryGatewayBootstrapDeliveryAttempts") != std::string::npos &&
                    localRecoveryGatewaySecrets.find(
                        "mothershipLocalRecoveryGatewayAuthorityDisposition") != std::string::npos &&
+                   localRecoveryGatewayControlTarget != std::string::npos &&
+                   localRecoveryGatewayAuthorityQuery != std::string::npos &&
+                   localRecoveryGatewayControlTarget < localRecoveryGatewayAuthorityQuery &&
                    localRecoveryGatewaySecrets.find(
                        "local runtime recovery gateway bootstrap did not reach its exact active Neuron") !=
                        std::string::npos &&

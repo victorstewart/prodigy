@@ -18830,7 +18830,9 @@ REMOTE_RUNTIME
       {
         ProdigyCrossClusterMasqueGatewayAuthorityResponse response = {};
         String attemptFailure = {};
-        if (!requestTopicRoundTrip(
+        String clusterName = cluster.name;
+        if (!configureControlTarget(clusterName.c_str(), &attemptFailure) ||
+            !requestTopicRoundTrip(
                 MothershipTopic::pullCrossClusterMasqueGatewayAuthority,
                 query, response, attemptFailure))
         {
