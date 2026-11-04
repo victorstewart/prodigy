@@ -220,9 +220,16 @@ int main(void)
   suite.expect(!localRecoveryGatewaySecrets.empty() &&
                    localRecoveryGatewaySecrets.find("request.runtime.gateways") != std::string::npos &&
                    localRecoveryGatewaySecrets.find(
-                       "installCrossClusterPrivateBGPSecret(cluster, authority, failure)") != std::string::npos &&
+                       "installCrossClusterPrivateBGPSecret(cluster, authority, attemptFailure)") != std::string::npos &&
                    localRecoveryGatewaySecrets.find(
-                       "local runtime recovery gateway bootstrap redelivery failed") != std::string::npos &&
+                       "mothershipLocalRecoveryGatewayBootstrapDeliveryAttempts") != std::string::npos &&
+                   localRecoveryGatewaySecrets.find(
+                       "mothershipLocalRecoveryGatewayAuthorityDisposition") != std::string::npos &&
+                   localRecoveryGatewaySecrets.find(
+                       "local runtime recovery gateway bootstrap did not reach its exact active Neuron") !=
+                       std::string::npos &&
+                   mothershipLocalRecoveryGatewayBootstrapDeliveryAttempts == 30 &&
+                   mothershipLocalRecoveryGatewayBootstrapDeliveryPollMilliseconds == 100 &&
                    !localRecoveryCommand.empty() &&
                    localRecoveryGatewayRedelivery != std::string::npos &&
                    localRecoveryHealthAfterRedelivery != std::string::npos &&

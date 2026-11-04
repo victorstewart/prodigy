@@ -20,6 +20,8 @@ constexpr static uint32_t mothershipLocalAuthorityRecoveryReleaseGraceMillisecon
 constexpr static uint32_t mothershipLocalAuthorityRecoveryMinimumTimeoutMilliseconds = 120'000;
 constexpr static uint32_t mothershipLocalRecoveryGatewayQualificationAttempts = 30;
 constexpr static uint32_t mothershipLocalRecoveryGatewayQualificationPollMilliseconds = 100;
+constexpr static uint32_t mothershipLocalRecoveryGatewayBootstrapDeliveryAttempts = 30;
+constexpr static uint32_t mothershipLocalRecoveryGatewayBootstrapDeliveryPollMilliseconds = 100;
 // This is a provider-owned task directory, not caller-controlled execution
 // data. The sealed guest executor creates it only beneath /var/lib/prodigy
 // after proving that parent is root-owned and not group/world writable.

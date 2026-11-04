@@ -18814,12 +18814,68 @@ REMOTE_RUNTIME
     // same gateway UUIDs can launch and attest without changing authority or
     // lease identity.
     for (const auto& authority : request.runtime.gateways)
-      if (!installCrossClusterPrivateBGPSecret(cluster, authority, failure))
+    {
+      // The post-boot Neuron stream can reconnect while its frozen state is
+      // being replayed. Brain accepts a transient secret only while that exact
+      // machine stream is active, so bound the delivery retry and re-prove the
+      // byte-exact qualified authority before every attempt.
+      ProdigyCrossClusterMasqueGatewayAuthorityQuery query = {};
+      query.pairUUID = authority.pairUUID;
+      query.localMachineUUID = authority.localMachineUUID;
+      String lastDeliveryFailure = {};
+      bool delivered = false;
+      for (uint32_t attempt = 0;
+           attempt < mothershipLocalRecoveryGatewayBootstrapDeliveryAttempts;
+           ++attempt)
       {
-        if (failure.empty())
-          failure.assign("local runtime recovery gateway bootstrap redelivery failed"_ctv);
+        ProdigyCrossClusterMasqueGatewayAuthorityResponse response = {};
+        String attemptFailure = {};
+        if (!requestTopicRoundTrip(
+                MothershipTopic::pullCrossClusterMasqueGatewayAuthority,
+                query, response, attemptFailure))
+        {
+          failure = std::move(attemptFailure);
+          return false;
+        }
+        const auto disposition = mothershipLocalRecoveryGatewayAuthorityDisposition(
+            cluster.clusterUUID, authority, response);
+        if (disposition == MothershipLocalRecoveryGatewayAuthorityDisposition::changed)
+        {
+          failure.assign("local runtime recovery gateway authority changed before bootstrap redelivery"_ctv);
+          return false;
+        }
+        if (disposition == MothershipLocalRecoveryGatewayAuthorityDisposition::qualified)
+        {
+          attemptFailure.clear();
+          if (installCrossClusterPrivateBGPSecret(cluster, authority, attemptFailure))
+          {
+            delivered = true;
+            break;
+          }
+          lastDeliveryFailure = std::move(attemptFailure);
+        }
+        else
+        {
+          lastDeliveryFailure.assign(
+              "local runtime recovery gateway authority remains unqualified"_ctv);
+        }
+        if (attempt + 1 < mothershipLocalRecoveryGatewayBootstrapDeliveryAttempts)
+          ::usleep(
+              mothershipLocalRecoveryGatewayBootstrapDeliveryPollMilliseconds * 1000);
+      }
+      if (!delivered)
+      {
+        failure.assign(
+            "local runtime recovery gateway bootstrap did not reach its exact active Neuron"_ctv);
+        if (!lastDeliveryFailure.empty())
+        {
+          failure.append(": "_ctv);
+          failure.append(lastDeliveryFailure);
+        }
         return false;
       }
+    }
+    failure.clear();
     return true;
   }
 
