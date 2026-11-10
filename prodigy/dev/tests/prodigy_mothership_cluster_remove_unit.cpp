@@ -817,6 +817,29 @@ int main(void)
     mothershipBuildRemoteProdigyUninstallCommand(cluster, command);
     suite.expect(!stringContains(command, "'/srv/prodigy/current/run'") && stringContains(command, "'/srv/prodigy'"),
                  "remove_uninstall_syncs_surviving_install_parent_for_nested_socket");
+
+    mothershipBuildProdigyRemovalPostconditionCommand(cluster, command);
+    suite.expect(::system(("/bin/sh -n -c " + shellQuote(std::string(command.c_str()))).c_str()) == 0,
+                 "remove_remote_postcondition_command_has_valid_shell_syntax");
+    suite.expect(stringContains(command, "mothership-prodigy-removal-postcondition-complete"),
+                 "remove_remote_postcondition_emits_positive_completion_receipt");
+    suite.expect(mothershipProdigyRemovalPostconditionProof("mothership-prodigy-removal-postcondition-complete\n"_ctv),
+                 "remove_remote_postcondition_accepts_only_completed_independent_readback");
+    suite.expect(mothershipProdigyRemovalPostconditionProof(""_ctv) == false &&
+                 mothershipProdigyRemovalPostconditionProof("mothership-prodigy-removal-postcondition-complete"_ctv) == false &&
+                 mothershipProdigyRemovalPostconditionProof("unexpected\n"_ctv) == false,
+                 "remove_remote_postcondition_rejects_interrupted_empty_or_wrong_readback");
+    suite.expect(stringContains(command, "test ! -e \"$removed_path\" && test ! -L \"$removed_path\""),
+                 "remove_remote_postcondition_rejects_remaining_state_or_symlink");
+    suite.expect(stringContains(command, "state.secrets") == false && stringContains(command, "/var/lib/prodigy") &&
+                 stringContains(command, "LoadState") && stringContains(command, "not-found"),
+                 "remove_remote_postcondition_covers_secrets_via_state_root_and_removed_unit");
+
+    cluster.deploymentMode = MothershipClusterDeploymentMode::local;
+    mothershipBuildProdigyRemovalPostconditionCommand(cluster, command);
+    suite.expect(stringContains(command, "mothership-prodigy-removal-postcondition-complete") &&
+                 stringContains(command, "LoadState") == false && stringContains(command, "/srv/prodigy/current") == false,
+                 "remove_local_postcondition_does_not_claim_remote_unit_or_install_removal");
   }
 
   {

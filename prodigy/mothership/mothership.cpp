@@ -9703,7 +9703,34 @@ private:
     }
     bool ok = prodigyRunBlockingSSHCommand(session, fd, command, nullptr, &failure, 120'000);
     mothershipCloseSSHSession(session, fd);
-    return ok;
+    if (ok == false)
+    {
+      return false;
+    }
+
+    // The cleanup command can lose its SSH connection during a guest reboot.
+    // Reconnect rather than treating that channel's zero exit status as a
+    // durable wipe receipt, then require the mode-specific absence proof.
+    session = nullptr;
+    fd = -1;
+    if (mothershipConnectSSHSession(machine, session, fd, &failure, &cluster.bootstrapSshKeyPackage, &cluster.bootstrapSshPrivateKeyPath) == false)
+    {
+      return false;
+    }
+    mothershipBuildProdigyRemovalPostconditionCommand(cluster, command);
+    String proof = {};
+    ok = prodigyRunBlockingSSHCommand(session, fd, command, &proof, &failure, 120'000);
+    mothershipCloseSSHSession(session, fd);
+    if (ok == false)
+    {
+      return false;
+    }
+    if (mothershipProdigyRemovalPostconditionProof(proof) == false)
+    {
+      failure.assign("remote prodigy removal postcondition proof was incomplete"_ctv);
+      return false;
+    }
+    return true;
   }
 
   bool removeNativeGatewayLoopbackAddresses(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, uint32_t& removed, String& failure)
