@@ -79,18 +79,15 @@ public:
 
   bool failDNSCleanup = false;
   bool failAdoptedWipe = false;
-  bool failAdoptedTagCleanup = false;
   uint32_t dnsRecordsToRemove = 0;
 
   uint32_t removeDNSCalls = 0;
   uint32_t stopTestClusterCalls = 0;
   uint32_t stopLocalCalls = 0;
   uint32_t stopAdoptedCalls = 0;
-  uint32_t clearAdoptedProviderTagsCalls = 0;
   uint32_t destroyCreatedCalls = 0;
 
   Vector<String> stoppedAdoptedSSHAddresses = {};
-  Vector<String> clearedAdoptedProviderCloudIDs = {};
   Vector<String> destroyedCreatedCloudIDs = {};
   Vector<String> callOrder = {};
 
@@ -159,21 +156,6 @@ public:
     {
       failure->clear();
     }
-    return true;
-  }
-
-  bool clearReleasedAdoptedMachineProviderTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) override
-  {
-    (void)cluster;
-    clearAdoptedProviderTagsCalls += 1;
-    clearedAdoptedProviderCloudIDs.push_back(machine.cloud.cloudID);
-    callOrder.push_back("clear-provider-tags"_ctv);
-    if (failAdoptedTagCleanup)
-    {
-      if (failure) failure->assign("adopted provider tag cleanup failed"_ctv);
-      return false;
-    }
-    if (failure) failure->clear();
     return true;
   }
 
@@ -795,28 +777,29 @@ int main(void)
     suite.expect(stringContains(command, "/run/prodigy /var/lib/prodigy /var/log/prodigy"), "remove_remote_uninstall_removes_runtime_state_and_logs");
     suite.expect(stringContains(command, "/var/lib/prodigy-retained/0x1234/runtime-recovery"), "remove_remote_uninstall_preserves_runtime_recovery_evidence");
     suite.expect(stringContains(command, "systemctl daemon-reload || true; systemctl reset-failed prodigy || true"), "remove_remote_uninstall_reloads_systemd");
-    char directory[] = "/tmp/prodigy-empty-install-XXXXXX";
-    suite.expect(::mkdtemp(directory) != nullptr, "empty_uninstall_fixture_created");
-    const std::filesystem::path fixture(directory);
-    const auto containers = fixture / "containers";
-    const auto dropins = fixture / "prodigy.service.d";
-    std::filesystem::create_directories(containers / "storage");
-    std::filesystem::create_directories(containers / "store");
-    std::filesystem::create_directory(dropins);
-    std::ofstream(containers / "store" / "keep") << "retained";
-    String cleanup = {};
-    mothershipAppendEmptyRemoteRuntimeDirectoryCleanupCommand(cleanup);
-    std::string script(cleanup.c_str());
-    replaceAll(script, "/containers", containers.string());
-    replaceAll(script, "/etc/systemd/system/prodigy.service.d", dropins.string());
-    const auto run = [&]() { return ::system(("/bin/sh -c " + shellQuote(script)).c_str()) == 0; };
-    suite.expect(run() && !std::filesystem::exists(containers / "storage") &&
-                 !std::filesystem::exists(dropins) && std::filesystem::exists(containers / "store" / "keep"),
-                 "uninstall_preserves_nonempty_container_storage");
-    std::filesystem::remove(containers / "store" / "keep");
-    suite.expect(run() && !std::filesystem::exists(containers) && run(),
-                 "uninstall_clears_empty_storage_directories_idempotently");
-    std::filesystem::remove_all(fixture);
+
+    mothershipBuildProdigyRemovalPostconditionCommand(cluster, command);
+    suite.expect(::system(("/bin/sh -n -c " + shellQuote(std::string(command.c_str()))).c_str()) == 0,
+                 "remove_remote_postcondition_command_has_valid_shell_syntax");
+    suite.expect(stringContains(command, "mothership-prodigy-removal-postcondition-complete"),
+                 "remove_remote_postcondition_emits_positive_completion_receipt");
+    suite.expect(mothershipProdigyRemovalPostconditionProof("mothership-prodigy-removal-postcondition-complete\n"_ctv),
+                 "remove_remote_postcondition_accepts_only_completed_independent_readback");
+    suite.expect(mothershipProdigyRemovalPostconditionProof(""_ctv) == false &&
+                 mothershipProdigyRemovalPostconditionProof("mothership-prodigy-removal-postcondition-complete"_ctv) == false &&
+                 mothershipProdigyRemovalPostconditionProof("unexpected\n"_ctv) == false,
+                 "remove_remote_postcondition_rejects_interrupted_empty_or_wrong_readback");
+    suite.expect(stringContains(command, "test ! -e \"$removed_path\" && test ! -L \"$removed_path\""),
+                 "remove_remote_postcondition_rejects_remaining_state_or_symlink");
+    suite.expect(stringContains(command, "state.secrets") == false && stringContains(command, "/var/lib/prodigy") &&
+                 stringContains(command, "LoadState") && stringContains(command, "not-found"),
+                 "remove_remote_postcondition_covers_secrets_via_state_root_and_removed_unit");
+
+    cluster.deploymentMode = MothershipClusterDeploymentMode::local;
+    mothershipBuildProdigyRemovalPostconditionCommand(cluster, command);
+    suite.expect(stringContains(command, "mothership-prodigy-removal-postcondition-complete") &&
+                 stringContains(command, "LoadState") == false && stringContains(command, "/srv/prodigy/current") == false,
+                 "remove_local_postcondition_does_not_claim_remote_unit_or_install_removal");
   }
 
   {
@@ -956,7 +939,6 @@ int main(void)
     MothershipProdigyCluster cluster = {};
     cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
     cluster.provider = MothershipClusterProvider::vultr;
-    cluster.clusterUUID = 0x1234;
     cluster.machines.push_back(makeAdoptedMachine("10.0.1.20"_ctv, true, ClusterMachineBacking::cloud));
 
     FakeRemoveHooks hooks = {};
@@ -967,49 +949,8 @@ int main(void)
     suite.expect(hooks.stopAdoptedCalls == 1, "remove_adopted_only_vultr_cluster_wipes_adopted_machine");
     suite.expect(hooks.destroyCreatedCalls == 0,
                  "remove_adopted_only_vultr_cluster_never_runs_tagged_machine_sweep");
-    suite.expect(summary.clearedAdoptedProviderTags == 1,
-                 "remove_adopted_only_vultr_cluster_records_exact_provider_tag_cleanup");
-    suite.expect(hooks.clearAdoptedProviderTagsCalls == 1 &&
-                     equalStrings(hooks.clearedAdoptedProviderCloudIDs, {"10.0.1.20"}),
-                 "remove_adopted_only_vultr_cluster_clears_only_registered_vm_tag");
-    suite.expect(equalStrings(hooks.callOrder, {"dns", "adopted", "clear-provider-tags"}),
+    suite.expect(equalStrings(hooks.callOrder, {"dns", "adopted"}),
                  "remove_adopted_only_vultr_cluster_cleanup_order");
-  }
-
-  {
-    MothershipProdigyCluster cluster = {};
-    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
-    cluster.provider = MothershipClusterProvider::vultr;
-    cluster.clusterUUID = 0x1234;
-    cluster.machines.push_back(makeAdoptedMachine("10.0.1.21"_ctv, true, ClusterMachineBacking::cloud));
-    FakeRemoveHooks hooks = {};
-    hooks.failAdoptedTagCleanup = true;
-    MothershipClusterRemoveSummary summary = {};
-    String failure = {};
-    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) == false,
-                 "remove_adopted_vultr_cluster_fails_closed_when_tag_cleanup_is_unproven");
-    suite.expect(failure == "adopted provider tag cleanup failed"_ctv &&
-                     summary.wipedAdoptedMachines == 0 && summary.clearedAdoptedProviderTags == 0,
-                 "remove_adopted_vultr_cluster_does_not_complete_registry_removal_before_tag_cleanup");
-    suite.expect(hooks.destroyCreatedCalls == 0 &&
-                     equalStrings(hooks.callOrder, {"dns", "adopted", "clear-provider-tags"}),
-                 "remove_adopted_vultr_cluster_never_destroys_vm_on_tag_cleanup_failure");
-  }
-
-  {
-    MothershipProdigyCluster cluster = {};
-    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
-    cluster.provider = MothershipClusterProvider::vultr;
-    cluster.clusterUUID = 0x1234;
-    cluster.machines.push_back(makeAdoptedMachine("10.0.1.22"_ctv, true, ClusterMachineBacking::owned));
-    FakeRemoveHooks hooks = {};
-    MothershipClusterRemoveSummary summary = {};
-    String failure = {};
-    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure),
-                 "remove_adopted_noncloud_machine_ok");
-    suite.expect(hooks.clearAdoptedProviderTagsCalls == 0 && summary.clearedAdoptedProviderTags == 0 &&
-                     equalStrings(hooks.callOrder, {"dns", "adopted"}),
-                 "remove_adopted_noncloud_machine_never_patches_provider_tags");
   }
 
   {
