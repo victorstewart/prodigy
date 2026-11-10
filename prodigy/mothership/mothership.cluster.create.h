@@ -1030,13 +1030,49 @@ static inline bool mothershipBuildRemoteSeedInitialTransportCredentialProjection
       clusterUUID, seedMachine, seedTopology, localState, resolvedTopology, output, failure);
 }
 
-static inline bool mothershipCanResumeVultrSeedCreation(const MothershipProdigyCluster& cluster, uint128_t requestedUUID)
+static inline bool mothershipCanResumeVultrSeedCreation(const MothershipProdigyCluster& cluster, uint128_t requestedUUID,
+                                                        const String& expectedSeedCloudID = {})
 {
-  return requestedUUID != 0 && cluster.clusterUUID == requestedUUID &&
-      cluster.deploymentMode == MothershipClusterDeploymentMode::remote &&
-      cluster.provider == MothershipClusterProvider::vultr && !cluster.environmentConfigured &&
-      cluster.topology.machines.empty() && cluster.machines.empty() &&
-      cluster.mothershipConnectivity.kind != MothershipConnectivityKind::tunnelProvider;
+  if (requestedUUID == 0 || cluster.clusterUUID != requestedUUID ||
+      cluster.deploymentMode != MothershipClusterDeploymentMode::remote ||
+      cluster.provider != MothershipClusterProvider::vultr || cluster.environmentConfigured ||
+      cluster.mothershipConnectivity.kind == MothershipConnectivityKind::tunnelProvider)
+  {
+    return false;
+  }
+
+  // Preserve the pre-existing provider-created seed recovery path.  Its
+  // provider hook binds the caller's seed ID while creating the seed.
+  if (cluster.topology.machines.empty() && cluster.machines.empty())
+  {
+    return true;
+  }
+
+  // A retained adopted seed is not a provider recovery.  Admit only the
+  // durable, failed-before-configuration shape: one exact selected adopted
+  // seed, three declared adopted machines, and no managed workload intent.
+  if (expectedSeedCloudID.empty() || cluster.lastRefreshFailure.empty() ||
+      cluster.topology.machines.size() != 1 ||
+      cluster.machines.size() != 3 ||
+      cluster.topology.machines[0].source != ClusterMachineSource::adopted ||
+      cluster.topology.machines[0].cloud.cloudID != expectedSeedCloudID)
+  {
+    return false;
+  }
+
+  MothershipClusterSeedPlan seedPlan = {};
+  if (!mothershipSelectClusterSeedPlan(cluster, seedPlan) ||
+      seedPlan.mode != MothershipClusterSeedMode::adopted ||
+      seedPlan.seedMachine.cloud.cloudID != expectedSeedCloudID ||
+      !seedPlan.seedMachine.sameIdentityAs(cluster.topology.machines[0]))
+  {
+    return false;
+  }
+
+  return std::all_of(cluster.machines.begin(), cluster.machines.end(), [](const auto& machine) {
+    return machine.source == MothershipClusterMachineSource::adopted && machine.uuid != 0 &&
+        !machine.ssh.address.empty() && !machine.ssh.user.empty();
+  });
 }
 
 // A failed virtual-datacenter creation is resumable only before its seed has
