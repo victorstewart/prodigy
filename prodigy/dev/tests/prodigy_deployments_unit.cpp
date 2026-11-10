@@ -10,10 +10,12 @@
 
 #include <cstdlib>
 #include <cstdio>
+#include <atomic>
 #include <deque>
 #include <filesystem>
 #include <functional>
 #include <signal.h>
+#include <thread>
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -88,6 +90,14 @@ public:
     return ContainerManager::directStorageProvenanceExists(container);
   }
 
+};
+
+class ContainerManagerCredentialTransitionTestAccess {
+public:
+  static bool setIDs(uid_t uid, gid_t gid)
+  {
+    return ContainerManager::rawClonedChildSetresIDs(uid, gid);
+  }
 };
 
 class TestBrain final : public BrainBase {
@@ -1162,6 +1172,82 @@ static void testStorageParentTraversal(TestSuite& suite)
       close(symlinkRoot);
     }
   }
+}
+
+static void testRawClonedChildCredentialTransition(TestSuite& suite)
+{
+  std::atomic<bool> stopSibling {false};
+  std::thread sibling([&] {
+    while (stopSibling.load(std::memory_order_relaxed) == false)
+      std::this_thread::yield();
+  });
+
+  int sync[2] = {-1, -1};
+  suite.expect(pipe2(sync, O_CLOEXEC) == 0, "raw_cloned_child_credentials_sync_pipe_created");
+  if (sync[0] < 0 || sync[1] < 0)
+  {
+    stopSibling.store(true, std::memory_order_relaxed);
+    sibling.join();
+    return;
+  }
+
+  struct clone_args args = {};
+  args.flags = CLONE_NEWUSER;
+  args.exit_signal = SIGCHLD;
+  const pid_t child = pid_t(syscall(SYS_clone3, &args, sizeof(args)));
+  suite.expect(child >= 0, "raw_cloned_child_credentials_clone3_created");
+  if (child == 0)
+  {
+    close(sync[1]);
+    char start = 0;
+    if (read(sync[0], &start, sizeof(start)) != ssize_t(sizeof(start)) || start != 'R') _exit(10);
+    close(sync[0]);
+    _exit(ContainerManagerCredentialTransitionTestAccess::setIDs(0, 0) ? 0 : 11);
+  }
+
+  if (child > 0)
+  {
+    auto writeMap = [&](const char *name, const char *contents) {
+      char path[96] = {};
+      std::snprintf(path, sizeof(path), "/proc/%d/%s", int(child), name);
+      const int fd = open(path, O_WRONLY | O_CLOEXEC);
+      if (fd < 0) return false;
+      const bool written = write(fd, contents, std::strlen(contents)) == ssize_t(std::strlen(contents));
+      close(fd);
+      return written;
+    };
+    char uidMap[64] = {}, gidMap[64] = {};
+    std::snprintf(uidMap, sizeof(uidMap), "0 %u 1\n", unsigned(getuid()));
+    std::snprintf(gidMap, sizeof(gidMap), "0 %u 1\n", unsigned(getgid()));
+    const bool mapped = writeMap("uid_map", uidMap) && writeMap("setgroups", "deny\n") && writeMap("gid_map", gidMap);
+    suite.expect(mapped, "raw_cloned_child_credentials_user_namespace_mapped");
+    const char start = 'R';
+    const bool released = mapped && write(sync[1], &start, sizeof(start)) == ssize_t(sizeof(start));
+    suite.expect(released, "raw_cloned_child_credentials_child_released_after_mapping");
+    close(sync[1]);
+    if (!released) kill(child, SIGKILL);
+    int status = 0;
+    pid_t completed = 0;
+    for (unsigned attempt = 0; released && attempt < 50 && completed == 0; ++attempt)
+    {
+      completed = waitpid(child, &status, WNOHANG);
+      if (completed == 0) usleep(100'000);
+    }
+    if (completed == 0)
+    {
+      kill(child, SIGKILL);
+      completed = waitpid(child, &status, 0);
+    }
+    suite.expect(completed == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                 "raw_cloned_child_credentials_multithreaded_parent_does_not_deadlock_setxid");
+  }
+  else
+  {
+    close(sync[0]);
+    close(sync[1]);
+  }
+  stopSibling.store(true, std::memory_order_relaxed);
+  sibling.join();
 }
 
 static void testInplacePairingOrder(TestSuite& suite)
@@ -4892,6 +4978,12 @@ int main(void)
   {
     testStorageParentTraversal(suite);
     dprintf(STDOUT_FILENO, "storage_parent_traversal passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (selector != nullptr && std::strcmp(selector, "raw-cloned-child-credentials") == 0)
+  {
+    testRawClonedChildCredentialTransition(suite);
+    dprintf(STDOUT_FILENO, "raw_cloned_child_credentials passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (selector == nullptr || std::strcmp(selector, "retained-store-failure") == 0)

@@ -4497,6 +4497,7 @@ private:
   friend class ContainerManagerGatewayRecoveryTestAccess;
   friend class ContainerManagerStorageTestAccess;
   friend class ContainerArtifactVerificationTest;
+  friend class ContainerManagerCredentialTransitionTestAccess;
 
   int slicefd;
   static inline bool rootCgroupSeeded = false;
@@ -14000,11 +14001,33 @@ public:
     return true;
   }
 
-  static bool dropToApplicationIdentity(Container *container, String *failureReport = nullptr)
+  // This path runs in the child of a raw clone3, rather than fork().  Do not
+  // use libc's setres*id wrappers here: after a multithreaded parent raw-clones
+  // a child, NPTL can still believe sibling threads exist and wait forever for
+  // its setxid rendezvous.  The child has one thread, and these direct kernel
+  // transitions preserve the exact uid/gid and verification contract without
+  // entering that rendezvous.
+  static bool rawClonedChildSetresIDs(uid_t uid, gid_t gid)
+  {
+    if (::syscall(SYS_setresgid, gid, gid, gid) != 0 ||
+        ::syscall(SYS_setresuid, uid, uid, uid) != 0)
+    {
+      return false;
+    }
+
+    uid_t realUID = -1, effectiveUID = -1, savedUID = -1;
+    gid_t realGID = -1, effectiveGID = -1, savedGID = -1;
+    return ::syscall(SYS_getresgid, &realGID, &effectiveGID, &savedGID) == 0 &&
+        ::syscall(SYS_getresuid, &realUID, &effectiveUID, &savedUID) == 0 &&
+        realUID == uid && effectiveUID == uid && savedUID == uid &&
+        realGID == gid && effectiveGID == gid && savedGID == gid;
+  }
+
+  static bool dropRawClonedChildToApplicationIdentity(Container *container, String *failureReport = nullptr)
   {
     const uid_t id = container->plan.config.runAsID;
     if (id == 0 || container->plan.config.capabilities.empty() == false ||
-        setresgid(id, id, id) != 0 || setresuid(id, id, id) != 0)
+        rawClonedChildSetresIDs(id, id) == false)
     {
       if (failureReport)
       {
@@ -14014,17 +14037,7 @@ public:
       return false;
     }
 
-    uid_t realUID = 0;
-    uid_t effectiveUID = 0;
-    uid_t savedUID = 0;
-    gid_t realGID = 0;
-    gid_t effectiveGID = 0;
-    gid_t savedGID = 0;
-    if (getgroups(0, nullptr) != 0 ||
-        getresgid(&realGID, &effectiveGID, &savedGID) != 0 ||
-        getresuid(&realUID, &effectiveUID, &savedUID) != 0 ||
-        realUID != id || effectiveUID != id || savedUID != id ||
-        realGID != id || effectiveGID != id || savedGID != id)
+    if (getgroups(0, nullptr) != 0)
     {
       if (failureReport && failureReport->size() == 0)
       {
@@ -14229,7 +14242,7 @@ private:
   {
     if (restrictCapabilityBounds(container, failureReport) == false ||
         (container->plan.config.runAsID != 0
-             ? dropToApplicationIdentity(container, failureReport)
+             ? dropRawClonedChildToApplicationIdentity(container, failureReport)
              : applyConfiguredCapabilities(container, failureReport)) == false)
     {
       return false;
@@ -14804,17 +14817,7 @@ public:
         failStartup("startup sync failed", &startupFailure);
       }
 
-      gid_t realGID = -1;
-      gid_t effectiveGID = -1;
-      gid_t savedGID = -1;
-      uid_t realUID = -1;
-      uid_t effectiveUID = -1;
-      uid_t savedUID = -1;
-      if (setresgid(0, 0, 0) != 0 || setresuid(0, 0, 0) != 0 ||
-          getresgid(&realGID, &effectiveGID, &savedGID) != 0 ||
-          getresuid(&realUID, &effectiveUID, &savedUID) != 0 ||
-          realGID != 0 || effectiveGID != 0 || savedGID != 0 ||
-          realUID != 0 || effectiveUID != 0 || savedUID != 0)
+      if (rawClonedChildSetresIDs(0, 0) == false)
       {
         String identityFailure = {};
         identityFailure.snprintf<"failed to establish namespace root errno={}({})"_ctv>(errno, String(strerror(errno)));
