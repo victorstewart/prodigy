@@ -39483,9 +39483,7 @@ public:
                   [&](const auto& endpoint) {
                     Machine *machine = findMachineByUUID(endpoint.nodeUUID);
                     return machine && machine->runtimeReady && neuronControlStreamActive(machine) &&
-                        machine->neuron.cousinDiscoveryCapable && machine->neuron.cousinDiscoveryVersion >= 4 &&
-                        machine->neuron.clusterPairProjectionVersion >=
-                            ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion;
+                        neuronFederationCarrierPromotable(&machine->neuron);
                   });
             }
             response.qualified = enrollment.state == ProdigyClusterPairEnrollmentState::active && clusterPairAuthorityQualified();
@@ -39521,7 +39519,7 @@ public:
     }
     if (query.protocolVersion >= ProdigyClusterPairEnrollmentQuery::federationCapabilityVersion && response.qualified &&
         !response.localEndpoints.empty()) response.federationDiscoverySupported = std::all_of(response.localEndpoints.begin(), response.localEndpoints.end(),
-          [&](const auto& endpoint) { Machine *machine = findMachineByUUID(endpoint.nodeUUID); return machine && machine->runtimeReady && neuronControlStreamActive(machine) && machine->neuron.cousinDiscoveryCapable && machine->neuron.cousinDiscoveryVersion >= 4 && machine->neuron.clusterPairProjectionVersion >= ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion; });
+        [&](const auto& endpoint) { Machine *machine = findMachineByUUID(endpoint.nodeUUID); return machine && machine->runtimeReady && neuronControlStreamActive(machine) && neuronFederationCarrierPromotable(&machine->neuron); });
     if (!response.qualified) response.failure = std::move(readinessFailure);
     return response;
   }
@@ -39864,11 +39862,28 @@ public:
     return transportPeerProjectionNeuronAuthorized(neuron) && neuron->clusterPairProjectionCapable;
   }
 
+  // The initial registration must remain decodable by the prior v3-only
+  // runtime.  Promotion is consequently derived from the existing current
+  // stream bundle attestation, not from an untrusted wider first frame.  An
+  // old or merely different v3 bundle stays on the v3 carrier.
+  bool neuronFederationCarrierPromotable(const NeuronView *neuron) const
+  {
+    return neuron != nullptr && neuron->clusterPairProjectionCapable && neuron->cousinDiscoveryCapable &&
+        neuron->cousinDiscoveryVersion == 3 &&
+        neuron->clusterPairProjectionVersion == ProdigyLocalClusterPairControlProjection::privateDiscoveryVersion &&
+        neuron->artifactChunksEnabled && neuron->artifactCapabilityPending == false &&
+        neuron->verifiedInstalledBundleIOGeneration == neuron->ioGeneration &&
+        neuron->verifiedInstalledBundleAuthorityEpoch == masterAuthorityEpoch &&
+        prodigyIsSHA256HexDigest(neuron->verifiedInstalledBundleSHA256);
+  }
+
   bool buildLocalClusterPairControlProjection(uint128_t nodeUUID, ProdigyLocalClusterPairControlProjection& projection,
                                                String& fingerprint) const
   {
     projection = {}; fingerprint.clear();
     if (!clusterPairAuthorityQualified()) return false;
+    Machine *machine = findMachineByUUID(nodeUUID);
+    const bool federationCarrier = machine != nullptr && neuronFederationCarrierPromotable(&machine->neuron);
     projection.protocolVersion = ProdigyLocalClusterPairControlProjection::legacyVersion1;
     projection.localClusterUUID = brainConfig.clusterUUID; projection.nodeUUID = nodeUUID;
     projection.committedAuthorityGeneration = masterAuthorityRuntimeState.generation;
@@ -39888,7 +39903,8 @@ public:
         status.pairUUID = row->pairUUID; status.rootGeneration = row->rootGeneration;
         status.peerClusterUUID = row->peerClusterUUID; status.activationUUID = operation.privateDiscoveryActivationUUID;
         status.phase = operation.privateDiscoveryPhase;
-        status.federationDiscoveryActive = operation.protocolVersion >= ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion &&
+        status.federationDiscoveryActive = federationCarrier &&
+            operation.protocolVersion >= ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion &&
             operation.federationDiscoveryPhase == ProdigyPairPrivateDiscoveryPhase::active;
         if (status.federationDiscoveryActive) {
           status.federationActivationUUID = operation.federationDiscoveryActivationUUID;
@@ -40020,8 +40036,8 @@ public:
   bool cousinDiscoveryFederationCarrierNegotiated(const NeuronView *neuron, uint128_t pairUUID,
       uint64_t rootGeneration, uint128_t peerClusterUUID) const
   {
-    return neuron && neuron->cousinDiscoveryVersion >= 4 &&
-        neuron->clusterPairProjectionVersion >= ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion &&
+    return neuronFederationCarrierPromotable(neuron) &&
+        neuron->clusterPairProjectionVersion >= ProdigyLocalClusterPairControlProjection::privateDiscoveryVersion &&
         clusterPairPrivateDiscoveryActive(pairUUID, rootGeneration, peerClusterUUID,
             ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion);
   }
@@ -40289,7 +40305,7 @@ public:
             masterAuthorityRuntimeState.localCousinServicePermissions.end(), [&](const auto& permission) {
               return permission.pairUUID == credential.pairUUID;
             });
-        if (!hasPermission && machine->neuron.cousinDiscoveryVersion < 4) continue;
+        if (!hasPermission && !neuronFederationCarrierPromotable(&machine->neuron)) continue;
         if (publishedPairs.size() >= ProdigyCousinDiscoveryMaximumPairs) break;
         publishedPairs.push_back(credential.pairUUID);
         ProdigyCousinDiscoveryPublication publication = {};

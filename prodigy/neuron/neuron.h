@@ -1861,7 +1861,11 @@ protected:
     // before it advances the next worker.
     if (controlTransportCredentials.enabled)
       Message::construct(outbound, NeuronTopic::registration, bootTimeMs, kernel, osID, osVersionID,
-                         haveFragments(), installedBundleDigest, uint8_t(1), uint8_t(4), uint8_t(1), uint8_t(1), uint8_t(4));
+                         // Registration is decoded by already-running Brains during a
+                         // rolling update.  Keep this first frame within their strict
+                         // v3 carrier grammar; a matching current bundle is promoted
+                         // to the v4 federation carrier only after its attestation.
+                         haveFragments(), installedBundleDigest, uint8_t(1), uint8_t(3), uint8_t(1), uint8_t(1), uint8_t(3));
     else
       Message::construct(outbound, NeuronTopic::registration, bootTimeMs, kernel, osID, osVersionID,
                          haveFragments(), installedBundleDigest);

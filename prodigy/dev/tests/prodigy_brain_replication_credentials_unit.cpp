@@ -1485,6 +1485,11 @@ public:
     installedBundleDigestReady = ready;
   }
 
+  void enableCredentialedRegistrationForTest()
+  {
+    controlTransportCredentials.enabled = true;
+  }
+
   bool brainCommandsRejectedForTest() const
   {
     return brain != nullptr && brain->commandsRejected;
@@ -23229,6 +23234,64 @@ static void testNeuronInitialFramesDoNotRequireHardwareProfile(TestSuite& suite)
 
   suite.expect(registrationFrames == 1, "neuron_initial_frames_always_include_registration");
   suite.expect(hardwareFrames == 0, "neuron_initial_frames_skip_missing_hardware_profile");
+}
+
+static void testNeuronRegistrationKeepsLegacyCarrierUntilBundleProof(TestSuite& suite)
+{
+  TestNeuron neuron = {};
+  neuron.seedRegistrationState(123'457, "6.8.0-test"_ctv, false, "ubuntu"_ctv, "24.04"_ctv);
+  neuron.setInstalledBundleDigestForTest(
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+  neuron.enableCredentialedRegistrationForTest();
+
+  String outbound = {};
+  neuron.appendInitialFramesForTest(outbound);
+  suite.require(outbound.size() >= sizeof(Message), "federation_registration_emits_initial_frame");
+  Message *message = reinterpret_cast<Message *>(outbound.data());
+  suite.expect(NeuronTopic(message->topic) == NeuronTopic::registration,
+               "federation_registration_initial_frame_is_registration");
+
+  // This mirrors Runtime108/109's strict tail: it does not know carrier v4.
+  // The new initial registration must therefore pass before a current-bundle
+  // proof is available to the receiving Brain.
+  auto strictPredecessorRegistration = [](Message *frame) {
+    uint8_t *args = frame->args;
+    int64_t boot = 0; bool haveData = false; String field = {};
+    uint8_t transport = 0, pair = 0, discovery = 0, lifecycle = 0, purpose = 0;
+    Message::extractArg<ArgumentNature::fixed>(args, boot);
+    Message::extractToStringView(args, field); Message::extractToStringView(args, field);
+    Message::extractToStringView(args, field); Message::extractArg<ArgumentNature::fixed>(args, haveData);
+    Message::extractToStringView(args, field); Message::extractArg<ArgumentNature::fixed>(args, transport);
+    Message::extractArg<ArgumentNature::fixed>(args, pair); Message::extractArg<ArgumentNature::fixed>(args, discovery);
+    Message::extractArg<ArgumentNature::fixed>(args, lifecycle); Message::extractArg<ArgumentNature::fixed>(args, purpose);
+    return args == frame->terminal() && transport == 1 && pair >= 1 && pair <= 3 && discovery == 1 && lifecycle == 1 &&
+           (purpose == 2 || purpose == 3);
+  };
+  suite.expect(strictPredecessorRegistration(message),
+               "federation_registration_is_accepted_by_strict_runtime108_109_schema");
+
+  TestBrain brain = {};
+  brain.masterAuthorityEpoch = 41;
+  NeuronView carrier = {};
+  carrier.clusterPairProjectionCapable = true;
+  carrier.cousinDiscoveryCapable = true;
+  carrier.cousinDiscoveryVersion = 3;
+  carrier.clusterPairProjectionVersion = ProdigyLocalClusterPairControlProjection::privateDiscoveryVersion;
+  carrier.ioGeneration = 9;
+  carrier.artifactChunksEnabled = true;
+  carrier.verifiedInstalledBundleIOGeneration = carrier.ioGeneration;
+  carrier.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+  carrier.verifiedInstalledBundleSHA256.assign(
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
+  suite.expect(brain.neuronFederationCarrierPromotable(&carrier),
+               "federation_registration_promotes_exact_current_bundle_after_legacy_registration");
+  carrier.verifiedInstalledBundleAuthorityEpoch += 1;
+  suite.expect(!brain.neuronFederationCarrierPromotable(&carrier),
+               "federation_registration_rejects_stale_or_different_bundle_proof");
+  carrier.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+  carrier.clusterPairProjectionVersion = ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion;
+  suite.expect(!brain.neuronFederationCarrierPromotable(&carrier),
+               "federation_registration_requires_legacy_safe_v3_offer_before_promotion");
 }
 
 static void testNeuronBaseInitializesLocalContainerSubnet(TestSuite& suite)
@@ -45028,10 +45091,10 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         const auto savedByApp = permissionBrain.deploymentsByApp;
         const auto savedDeployments = permissionBrain.deployments;
         struct SavedFederationCarrier {
-          bool machineMember, neuronMember, indexedMachine, ready, projectionCapable, cousinCapable;
+          bool machineMember, neuronMember, indexedMachine, ready, projectionCapable, cousinCapable, artifactChunks, artifactPending;
           Machine *indexedValue;
-          uint8_t cousinVersion; uint32_t projectionVersion; uint64_t projectionGeneration;
-          String fingerprint, acknowledgedFingerprint;
+          uint8_t cousinVersion; uint32_t projectionVersion; uint64_t projectionGeneration, verifiedIOGeneration, verifiedAuthorityEpoch;
+          String fingerprint, acknowledgedFingerprint, verifiedDigest;
         };
         std::array<Machine *, 3> federationCarriers = {&selfMachine, &peerAMachine, &peerBMachine};
         std::array<SavedFederationCarrier, 3> savedFederationCarriers = {};
@@ -45041,12 +45104,23 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
           savedFederationCarriers[index] = {permissionBrain.machines.contains(machine), permissionBrain.neurons.contains(&neuron),
               indexed != permissionBrain.machinesByUUID.end(),
               machine->runtimeReady, neuron.clusterPairProjectionCapable, neuron.cousinDiscoveryCapable,
+              neuron.artifactChunksEnabled, neuron.artifactCapabilityPending,
               indexed != permissionBrain.machinesByUUID.end() ? indexed->second : nullptr,
               neuron.cousinDiscoveryVersion, neuron.clusterPairProjectionVersion, neuron.clusterPairProjectionGeneration,
-              neuron.clusterPairProjectionFingerprint, neuron.clusterPairProjectionAcknowledgedFingerprint};
+              neuron.verifiedInstalledBundleIOGeneration, neuron.verifiedInstalledBundleAuthorityEpoch,
+              neuron.clusterPairProjectionFingerprint, neuron.clusterPairProjectionAcknowledgedFingerprint,
+              neuron.verifiedInstalledBundleSHA256};
           machine->runtimeReady = true; neuron.clusterPairProjectionCapable = true; neuron.cousinDiscoveryCapable = true;
-          neuron.cousinDiscoveryVersion = 4;
-          neuron.clusterPairProjectionVersion = ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion;
+          // A new carrier initially offers only the predecessor-safe v3
+          // registration tail. Its locally verified current-bundle proof is
+          // the negotiated upgrade to the federation projection.
+          neuron.cousinDiscoveryVersion = 3;
+          neuron.clusterPairProjectionVersion = ProdigyLocalClusterPairControlProjection::privateDiscoveryVersion;
+          neuron.artifactChunksEnabled = true; neuron.artifactCapabilityPending = false;
+          neuron.verifiedInstalledBundleIOGeneration = neuron.ioGeneration;
+          neuron.verifiedInstalledBundleAuthorityEpoch = permissionBrain.masterAuthorityEpoch;
+          neuron.verifiedInstalledBundleSHA256.assign(
+              "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv);
           permissionBrain.machines.insert(machine); permissionBrain.neurons.insert(&neuron);
           permissionBrain.machinesByUUID.insert_or_assign(machine->uuid, machine);
         }
@@ -45482,6 +45556,10 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
           neuron.clusterPairProjectionVersion = saved.projectionVersion; neuron.clusterPairProjectionGeneration = saved.projectionGeneration;
           neuron.clusterPairProjectionFingerprint = saved.fingerprint;
           neuron.clusterPairProjectionAcknowledgedFingerprint = saved.acknowledgedFingerprint;
+          neuron.artifactChunksEnabled = saved.artifactChunks; neuron.artifactCapabilityPending = saved.artifactPending;
+          neuron.verifiedInstalledBundleIOGeneration = saved.verifiedIOGeneration;
+          neuron.verifiedInstalledBundleAuthorityEpoch = saved.verifiedAuthorityEpoch;
+          neuron.verifiedInstalledBundleSHA256 = saved.verifiedDigest;
           if (!saved.machineMember) permissionBrain.machines.erase(machine);
           if (!saved.neuronMember) permissionBrain.neurons.erase(&neuron);
           if (saved.indexedMachine) permissionBrain.machinesByUUID.insert_or_assign(machine->uuid, saved.indexedValue);
@@ -46728,6 +46806,14 @@ static void testAuthorityElectionFrontierRefreshesDurablePeerRevision(TestSuite&
 
 int main(void)
 {
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only && strcmp(only, "federation-registration-compatibility") == 0)
+  {
+    TestSuite suite;
+    testNeuronRegistrationKeepsLegacyCarrierUntilBundleProof(suite);
+    std::printf("FEDERATION_REGISTRATION_COMPATIBILITY_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "source-baseline-renewal") == 0)
   {
     TestSuite suite; testBrainSourceBaselineQueryRecoversReceipt(suite);
@@ -46914,6 +47000,7 @@ int main(void)
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "federated-cousin-offline") == 0)
   {
     TestSuite suite;
+    testNeuronRegistrationKeepsLegacyCarrierUntilBundleProof(suite);
     testTransportCredentialEnrollmentOwner(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -47922,6 +48009,7 @@ int main(void)
   testMothershipReserveServiceTopic(suite);
   testNeuronBaseInitializesLocalContainerSubnet(suite);
   testNeuronInitialFramesDoNotRequireHardwareProfile(suite);
+  testNeuronRegistrationKeepsLegacyCarrierUntilBundleProof(suite);
   testNeuronRegistrationBootTimeUsesEpochMs(suite);
   testNeuronInitialFramesDeferAdoptedHardwareProfileUntilBrainStreamReady(suite);
   testNeuronDeferredHardwareInventoryAdoptionRequiresReadySerializedProfile(suite);
