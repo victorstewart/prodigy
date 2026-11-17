@@ -3693,6 +3693,27 @@ private:
 
   bool setDeploymentRunning(void)
   {
+    // A constructive stateful successor can be healthy while its predecessor
+    // still owns live processes. Keep the old plan and view until normal
+    // Neuron kill acknowledgements have drained.
+    if (plan.isStateful && previous)
+    {
+      const uint64_t predecessorID = previous->plan.config.deploymentID();
+      const bool waitingForPredecessor = std::any_of(
+          waitingOnContainers.begin(), waitingOnContainers.end(),
+          [predecessorID](const auto& wait) {
+            return wait.first != nullptr && wait.first->deploymentID == predecessorID;
+          });
+      if (!previous->containers.empty() || waitingForPredecessor)
+      {
+        basics_log("stateful successor still owns predecessor containers successor=%llu predecessor=%llu live=%llu waiting=%u\n",
+                   (unsigned long long)plan.config.deploymentID(),
+                   (unsigned long long)predecessorID,
+                   (unsigned long long)previous->containers.size(),
+                   unsigned(waitingForPredecessor));
+        return false;
+      }
+    }
     if (!thisBrain->prepareStatelessDeploymentRetirement(this))
     {
       statelessRetirementCompletionPending = true;
@@ -7933,6 +7954,13 @@ public:
         nDeployed() >= nTarget() &&
         nHealthy() >= nTarget())
     {
+      if (plan.isStateful && previous && !previous->containers.empty())
+      {
+        state = DeploymentState::deploying;
+        stateChangedAtMs = Time::now<TimeResolution::ms>();
+        schedule(nullptr);
+        return;
+      }
       setDeploymentRunning();
       if (isDecommissioning())
       {
@@ -10676,6 +10704,21 @@ public:
 
   void containerFailed(ContainerView *container, int64_t approxTimeMs, int signal, const String& report, bool restarted)
   {
+    // Brain can still hear a Neuron report for a process whose predecessor
+    // plan has already been retired. The app-head fallback must never debit
+    // a healthy successor for that unowned process.
+    if (container == nullptr ||
+        (container->deploymentID != plan.config.deploymentID() &&
+         (previous == nullptr ||
+          previous->plan.config.deploymentID() != container->deploymentID ||
+          !previous->containers.contains(container))))
+    {
+      basics_log("ignored container failure outside deployment lineage deploymentID=%llu containerUUID=%llu containerDeploymentID=%llu\n",
+                 (unsigned long long)plan.config.deploymentID(),
+                 (unsigned long long)(container ? container->uuid : 0),
+                 (unsigned long long)(container ? container->deploymentID : 0));
+      return;
+    }
     PRODIGY_DEBUG_LOG(
                  "deployment containerFailed debug deploymentID=%llu appID=%u uuid=%llu containerDeploymentID=%llu state=%u lifetime=%u signal=%d restarted=%d containersBefore=%llu waitingBefore=%llu reportBytes=%u\n",
                  (unsigned long long)plan.config.deploymentID(),
@@ -11437,6 +11480,27 @@ public:
       nSuspended += 1;
       co_await coro->suspend();
       nSuspended -= 1;
+    }
+    // A recovered constructive transition may have a healthy successor but
+    // no queued deletion for one or more still-owned predecessor members.
+    // Rejoin the ordinary scheduler and its terminal ACK wait.
+    if (state == DeploymentState::deploying && plan.isStateful && previous &&
+        nTarget() > 0 && nDeployed() >= nTarget() && nHealthy() >= nTarget())
+    {
+      const uint64_t predecessorID = previous->plan.config.deploymentID();
+      Vector<ContainerView *> unplanned;
+      for (ContainerView *container : previous->containers)
+      {
+        if (container == nullptr || container->machine == nullptr ||
+            container->deploymentID != predecessorID ||
+            container->applicationID != plan.config.applicationID ||
+            container->plannedWork != nullptr ||
+            container->state == ContainerState::aboutToDestroy ||
+            container->state == ContainerState::destroying ||
+            container->state == ContainerState::destroyed) continue;
+        unplanned.push_back(container);
+      }
+      for (ContainerView *container : unplanned) scheduleStatefulDestruction(container);
     }
     if (toSchedule.empty() == false)
     {

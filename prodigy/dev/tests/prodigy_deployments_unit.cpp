@@ -1432,6 +1432,7 @@ static void testInplacePairingOrder(TestSuite& suite)
 
 struct ProdigyDeploymentTargetTestAccess {
   static void calculate(ApplicationDeployment& deployment) { deployment.calculateTargets(); }
+  static bool complete(ApplicationDeployment& deployment) { return deployment.setDeploymentRunning(); }
   static bool shardHandoffTimerInitialized(const ApplicationDeployment& deployment)
   {
     return deployment.shardTimer.dispatcher != nullptr;
@@ -4097,6 +4098,135 @@ static void testStatefulInplaceCapacity(TestSuite& suite)
   }
 }
 
+static void testStatefulPreviousRetirement(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {};
+  rack.uuid = 19'511'001;
+  Machine machine = {};
+  ScopedSocketPair socket = {};
+  const bool ready = socket.create(suite, "stateful_previous_retirement_control_socket") &&
+      seedSchedulableMachine(brain, rack, machine, uint128_t(0x19511001),
+                             0x0a000151, "stateful-retirement"_ctv, socket);
+  suite.expect(ready, "stateful_previous_retirement_machine_ready");
+
+  auto *previous = new ApplicationDeployment();
+  seedCommonPlan(*previous, true);
+  previous->plan.config.versionID = 71;
+  previous->plan.stateful.allowUpdateInPlace = false;
+  previous->state = DeploymentState::decommissioning;
+  previous->nShardGroups = 1;
+  previous->nTargetBase = previous->nDeployedBase = previous->nHealthyBase = 1;
+
+  auto *successor = new ApplicationDeployment();
+  successor->plan = previous->plan;
+  successor->plan.config.versionID = 72;
+  successor->plan.moveConstructively = true;
+  successor->state = DeploymentState::deploying;
+  successor->nShardGroups = 1;
+  successor->nTargetBase = successor->nDeployedBase = successor->nHealthyBase = 1;
+  successor->previous = previous;
+  previous->next = successor;
+  // Main rejects a routine stateful version change that lacks a qualified
+  // handoff. Model the recovered constructive transition this retention
+  // guard protects.
+  successor->materializedStatefulRecoveryOwnsTransition = true;
+
+  auto *old = new ContainerView();
+  old->uuid = uint128_t(0x19511071);
+  old->deploymentID = previous->plan.config.deploymentID();
+  old->applicationID = previous->plan.config.applicationID;
+  old->machine = &machine;
+  old->state = ContainerState::healthy;
+  old->isStateful = true;
+  old->shardGroup = 0;
+  old->lifetime = ApplicationLifetime::base;
+  previous->containers.insert(old);
+  previous->containersByShardGroup.insert(0, old);
+  brain.containers.insert_or_assign(old->uuid, old);
+  machine.upsertContainerIndexEntry(old->deploymentID, old);
+
+  auto *current = new ContainerView();
+  current->uuid = uint128_t(0x19511072);
+  current->deploymentID = successor->plan.config.deploymentID();
+  current->applicationID = successor->plan.config.applicationID;
+  current->machine = &machine;
+  current->state = ContainerState::healthy;
+  current->isStateful = true;
+  current->shardGroup = 0;
+  current->lifetime = ApplicationLifetime::base;
+  successor->containers.insert(current);
+  successor->containersByShardGroup.insert(0, current);
+  brain.containers.insert_or_assign(current->uuid, current);
+  machine.upsertContainerIndexEntry(current->deploymentID, current);
+  brain.deployments.insert_or_assign(previous->plan.config.deploymentID(), previous);
+  brain.deployments.insert_or_assign(successor->plan.config.deploymentID(), successor);
+  brain.deploymentsByApp.insert_or_assign(successor->plan.config.applicationID, successor);
+
+  suite.expect(!ProdigyDeploymentTargetTestAccess::complete(*successor) && successor->previous == previous &&
+               successor->state == DeploymentState::deploying,
+               "stateful_previous_retirement_cannot_cull_live_predecessor");
+  ContainerView orphan = {};
+  orphan.uuid = uint128_t(0x19511070);
+  orphan.deploymentID = (uint64_t(successor->plan.config.applicationID) << 48) | 70;
+  orphan.applicationID = successor->plan.config.applicationID;
+  orphan.machine = &machine;
+  orphan.state = ContainerState::healthy;
+  orphan.lifetime = ApplicationLifetime::base;
+  successor->containerFailed(&orphan, Time::now<TimeResolution::ms>(), SIGKILL,
+                             "obsolete process failed"_ctv, true);
+  suite.expect(successor->nHealthy() == 1 && successor->nCrashes == 0 &&
+               orphan.state == ContainerState::healthy,
+               "stateful_previous_retirement_ignores_orphan_failure");
+  if (ready && successor->previous == previous)
+  {
+    successor->schedule(nullptr);
+    suite.expect(previous->containers.empty() && old->state == ContainerState::destroying &&
+                 successor->waitingOnContainers.size() == 1 && successor->state == DeploymentState::deploying,
+                 "stateful_previous_retirement_requeues_missing_old_kill");
+    if (successor->waitingOnContainers.size() == 1)
+    {
+      successor->containerDestroyed(old);
+      old = nullptr;
+      suite.expect(successor->state == DeploymentState::running && successor->previous == nullptr &&
+                   successor->waitingOnContainers.empty(),
+                   "stateful_previous_retirement_ack_finishes_successor");
+    }
+  }
+
+  brain.deployments.erase(successor->plan.config.deploymentID());
+  brain.deploymentsByApp.erase(successor->plan.config.applicationID);
+  machine.removeContainerIndexEntry(current->deploymentID, current);
+  brain.containers.erase(current->uuid);
+  successor->containers.erase(current);
+  while (successor->containersByShardGroup.eraseEntry(0, current)) {}
+  delete current;
+  if (old)
+  {
+    machine.removeContainerIndexEntry(old->deploymentID, old);
+    brain.containers.erase(old->uuid);
+    if (successor->previous == previous)
+    {
+      previous->containers.erase(old);
+      while (previous->containersByShardGroup.eraseEntry(0, old)) {}
+    }
+    delete old;
+  }
+  if (successor->previous == previous)
+  {
+    brain.deployments.erase(previous->plan.config.deploymentID());
+    delete previous;
+  }
+  delete successor;
+  rack.machines.erase(&machine);
+  brain.machines.erase(&machine);
+  thisBrain = savedBrain;
+}
+
 static void testReplacementWaitLifetime(TestSuite& suite)
 {
   using WaitStack = ContainerManager::ReplacementWaitStack;
@@ -5023,6 +5153,12 @@ int main(void)
     testStatefulInplaceCapacity(suite);
     dprintf(STDOUT_FILENO, "stateful_inplace_capacity passed=%d failed=%d\n",
             suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (selector != nullptr && std::strcmp(selector, "stateful-previous-retirement") == 0)
+  {
+    testStatefulPreviousRetirement(suite);
+    dprintf(STDOUT_FILENO, "stateful_previous_retirement passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (std::getenv("PRODIGY_TEST_FRESH_STATEFUL_FLOOR_ONLY") != nullptr)
