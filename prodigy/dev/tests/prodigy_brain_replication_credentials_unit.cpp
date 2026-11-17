@@ -36456,6 +36456,108 @@ static void testMissingDeploymentOwnerInventoryObservation(TestSuite& suite)
   brain.machines.erase(&machine);
 }
 
+static void testOwnerlessAuthenticatedStateUploadQuarantinesThenRecoversOnAbsence(TestSuite& suite)
+{
+  TestBrain brain = {};
+  brain.weAreMaster = true;
+  brain.ignited = true;
+  brain.brainConfig.datacenterFragment = 1;
+
+  Machine machine = {};
+  machine.uuid = uint128_t(0x521ac1);
+  machine.state = MachineState::healthy;
+  machine.fragment = 0x123c;
+  machine.runtimeReady = true;
+  machine.reportedDatacenterFragment = 1;
+  machine.reportedFragment = machine.fragment;
+  machine.neuron.machine = &machine;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  brain.neurons.insert(&machine.neuron);
+
+  ApplicationDeployment owner = {};
+  owner.plan = makeDeploymentPlan(62'172, 1);
+  owner.state = DeploymentState::running;
+  brain.deployments.insert_or_assign(owner.plan.config.deploymentID(), &owner);
+  brain.deploymentsByApp.insert_or_assign(owner.plan.config.applicationID, &owner);
+  ContainerView canonical = {};
+  canonical.uuid = uint128_t(0x521ac2);
+  canonical.deploymentID = owner.plan.config.deploymentID();
+  canonical.applicationID = owner.plan.config.applicationID;
+  canonical.machine = &machine;
+  canonical.lifetime = ApplicationLifetime::base;
+  canonical.state = ContainerState::scheduled;
+  canonical.fragment = 20;
+  canonical.createdAtMs = 123'459;
+  canonical.setMeshAddress(container_network_subnet6, 1, machine.fragment, canonical.fragment);
+  canonical.addresses.emplace_back(canonical.meshAddress, uint8_t(128));
+  brain.containers.insert_or_assign(canonical.uuid, &canonical);
+  machine.upsertContainerIndexEntry(canonical.deploymentID, &canonical);
+  owner.containers.insert(&canonical);
+  const ContainerPlan canonicalPlan = canonical.generatePlan(owner.plan);
+
+  // This plan has no durable deployment owner. A state upload is an
+  // authenticated observation, not authority to restore it as a ninth
+  // runnable member.
+  ApplicationDeployment historical = {};
+  historical.plan = makeDeploymentPlan(62'173, 1);
+  ContainerView orphan = {};
+  orphan.uuid = uint128_t(0x521ac3);
+  orphan.deploymentID = historical.plan.config.deploymentID();
+  orphan.applicationID = historical.plan.config.applicationID;
+  orphan.machine = &machine;
+  orphan.lifetime = ApplicationLifetime::base;
+  orphan.state = ContainerState::scheduled;
+  orphan.fragment = 21;
+  orphan.createdAtMs = 123'460;
+  orphan.setMeshAddress(container_network_subnet6, 1, machine.fragment, orphan.fragment);
+  orphan.addresses.emplace_back(orphan.meshAddress, uint8_t(128));
+  const ContainerPlan orphanPlan = orphan.generatePlan(historical.plan);
+
+  auto stateUpload = [&](bool includeOrphan) {
+    String upload = {};
+    uint32_t header = Message::appendHeader(upload, NeuronTopic::stateUpload);
+    local_container_subnet6 fragment = {};
+    fragment.dpfx = 1; fragment.mpfx[1] = 0x12; fragment.mpfx[2] = 0x3c;
+    Message::appendAlignedBuffer<Alignment::one>(upload, reinterpret_cast<const uint8_t *>(&fragment), sizeof(fragment));
+    String serialized = {}; BitseryEngine::serialize(serialized, canonicalPlan);
+    Message::appendValue(upload, serialized);
+    if (includeOrphan)
+    {
+      serialized.clear(); BitseryEngine::serialize(serialized, orphanPlan);
+      Message::appendValue(upload, serialized);
+    }
+    Message::finish(upload, header);
+    brain.neuronHandler(&machine.neuron, reinterpret_cast<Message *>(upload.data()));
+  };
+
+  stateUpload(true);
+  suite.expect(brain.containers.contains(orphan.uuid) == false &&
+                   brain.persistedMachineInventoryUploaded.contains(machine.uuid) == false &&
+                   machine.runtimeReady == false,
+               "ownerless_upload_quarantines_without_adopting_or_persisting_extra_container");
+
+  // A new complete observation that no longer contains the local process
+  // admits only the canonical owner and reopens ordinary runtime readiness.
+  stateUpload(false);
+  Vector<String> bootstraps = {};
+  String diagnostic = {};
+  suite.expect(brain.persistedMachineInventoryUploaded.contains(machine.uuid) &&
+                   machine.runtimeReady &&
+                   brain.collectAuthenticatedNeuronStateUploadBootstraps(&machine, bootstraps, &diagnostic) &&
+                   bootstraps.size() == 1,
+               "ownerless_upload_absence_reuses_authenticated_canonical_reconciliation");
+
+  owner.containers.erase(&canonical);
+  machine.removeContainerIndexEntry(canonical.deploymentID, &canonical);
+  brain.containers.erase(canonical.uuid);
+  brain.deploymentsByApp.erase(owner.plan.config.applicationID);
+  brain.deployments.erase(owner.plan.config.deploymentID());
+  brain.neurons.erase(&machine.neuron);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+}
+
 static void testBrainNeuronRegistrationKeepsHealthyRuntimeReadyWithoutRefresh(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -49210,6 +49312,13 @@ int main(void)
     {
       Ring::shutdownForExec();
     }
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "ownerless-authenticated-upload") == 0)
+  {
+    testOwnerlessAuthenticatedStateUploadQuarantinesThenRecoversOnAbsence(suite);
+    if (createdRing) Ring::shutdownForExec();
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
