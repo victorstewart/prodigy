@@ -1861,7 +1861,7 @@ protected:
     // before it advances the next worker.
     if (controlTransportCredentials.enabled)
       Message::construct(outbound, NeuronTopic::registration, bootTimeMs, kernel, osID, osVersionID,
-                         haveFragments(), installedBundleDigest, uint8_t(1), uint8_t(3), uint8_t(1), uint8_t(1), uint8_t(3));
+                         haveFragments(), installedBundleDigest, uint8_t(1), uint8_t(4), uint8_t(1), uint8_t(1), uint8_t(4));
     else
       Message::construct(outbound, NeuronTopic::registration, bootTimeMs, kernel, osID, osVersionID,
                          haveFragments(), installedBundleDigest);

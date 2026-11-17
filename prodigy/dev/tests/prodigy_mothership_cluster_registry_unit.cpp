@@ -566,6 +566,20 @@ static void testGlobalSingleWriterCompatibility(TestSuite& suite, const String& 
   report.machineReports.push_back(report.machineReports.front());
   suite.expect(!mothershipGlobalSingleWriterControlVersionSupported(report), "ambiguous current master fails global capability fence");
 
+  report.machineReports.clear();
+  report.nMachines = 2;
+  master.runningProdigyVersion="110"_ctv; report.machineReports.push_back(master);
+  MachineStatusReport worker; worker.controlPlaneReachable=worker.runtimeReady=true;
+  worker.runningProdigyVersion="109"_ctv; report.machineReports.push_back(worker);
+  suite.expect(!prodigyClusterSupportsFederatedWorkloads(report),
+      "federated workload rejects a mixed cluster with an old worker");
+  report.machineReports.back().runningProdigyVersion="110"_ctv;
+  suite.expect(prodigyClusterSupportsFederatedWorkloads(report),
+      "federated workload requires every intended runtime member at the feature release");
+  report.machineReports.back().runningProdigyVersion="110junk"_ctv;
+  suite.expect(!prodigyClusterSupportsFederatedWorkloads(report),
+      "federated workload rejects a malformed non-master runtime version");
+
   String original, migrated, failure; original.snprintf<"{}/truth"_ctv>(directory);
   migrated.snprintf<"{}/truth-group-migration"_ctv>(directory);
   MothershipGlobalSingleWriterGroup legacy;

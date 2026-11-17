@@ -117,6 +117,7 @@ public:
   bool clusterPairRevocationCapabilityAcknowledged = false;
   bool clusterPairEpochRotationCapabilityAcknowledged = false;
   bool clusterPairPrivateDiscoveryCapabilityAcknowledged = false;
+  bool clusterPairFederationDiscoveryCapabilityAcknowledged = false;
   bool localCousinServicePermissionCapabilityAcknowledged = false;
   bool localCousinServicePermissionBaselineCapabilityAcknowledged = false;
   bool localCousinServicePurposeCapabilityAcknowledged = false;
@@ -226,6 +227,7 @@ public:
     clusterPairRevocationCapabilityAcknowledged = false;
     clusterPairEpochRotationCapabilityAcknowledged = false;
     clusterPairPrivateDiscoveryCapabilityAcknowledged = false;
+    clusterPairFederationDiscoveryCapabilityAcknowledged = false;
     localCousinServicePermissionCapabilityAcknowledged = false;
     localCousinServicePermissionBaselineCapabilityAcknowledged = false;
     localCousinServicePurposeCapabilityAcknowledged = false;
@@ -1434,7 +1436,8 @@ public:
     DeploymentPlan deploymentPlan = {};
     if (brain == nullptr || BitseryEngine::deserializeSafe(serializedPlan, deploymentPlan) == false ||
         !deploymentReplicationAllowedForPeer(deploymentPlan.config.deploymentID(), brain) ||
-        (deploymentPlan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && brain->version < ProdigyGlobalSingleWriterMinimumVersion)) return false;
+        (deploymentPlan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && brain->version < ProdigyGlobalSingleWriterMinimumVersion) ||
+        (deploymentPlan.stateful.federatedWorkloadUUID != 0 && brain->version < ProdigyFederatedWorkloadMinimumVersion)) return false;
     const uint64_t appendBytes = (uint64_t(serializedPlan.size()) + uint64_t(containerBlob.size()) + brainPeerReplicationFrameHeadroomBytes);
     if (allowBrainPeerReplicationAppend(brain, appendBytes, "replicateDeployment-live"_ctv) == false)
     {
@@ -1469,6 +1472,7 @@ public:
         !BitseryEngine::deserializeSafe(serializedPlan, deploymentPlan) ||
         deploymentPlan.config.deploymentID() != deploymentID ||
         (deploymentPlan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && brain->version < ProdigyGlobalSingleWriterMinimumVersion) ||
+        (deploymentPlan.stateful.federatedWorkloadUUID != 0 && brain->version < ProdigyFederatedWorkloadMinimumVersion) ||
         !deploymentReplicationAllowedForPeer(deploymentID, brain)) return false;
     const uint32_t transportEpoch = brain->transportEpoch;
     auto queued = brain->queuedStoreArtifactTransportEpochs.find(deploymentID);

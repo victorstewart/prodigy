@@ -7,9 +7,12 @@
 #include <services/prodigy.h>
 
 #include <prodigy/cluster.pair.endpoint.h>
+#include <prodigy/cousin.route.h>
 #include <prodigy/cousin.service.permission.h>
 
 constexpr inline uint32_t ProdigyCousinDiscoveryMaximumRecords = 64;
+constexpr inline uint32_t ProdigyCousinDiscoveryMaximumFederatedWorkloads = 16;
+constexpr inline uint32_t ProdigyCousinDiscoveryMaximumRouteOffers = 64;
 constexpr inline uint32_t ProdigyCousinDiscoveryMaximumPairs = 64;
 constexpr inline uint32_t ProdigyCousinDiscoveryMaximumBytes = 65536;
 constexpr inline int64_t ProdigyCousinDiscoveryMaximumAgeMs = 6000;
@@ -31,10 +34,28 @@ public:
   String wormholeRevision = {};
 };
 
+// This is an observation, not an admission.  Consumers must derive and
+// authenticate their own local permissions and routes before granting use.
+class ProdigyFederatedWorkloadAdvertisement {
+public:
+  uint128_t workloadUUID = 0;
+  uint16_t applicationID = 0;
+  uint64_t deploymentID = 0;
+  String canonicalPlanSHA256 = {};
+  String artifactSHA256 = {};
+  uint64_t artifactBytes = 0;
+  uint16_t shardGroups = 0;
+  uint64_t seedingPrefix = 0;
+  uint64_t siblingPrefix = 0;
+  uint64_t cousinPrefix = 0;
+  bool neverShard = false;
+};
+
 class ProdigyCousinDiscoverySnapshot {
 public:
   static constexpr uint32_t version = 1;
   static constexpr uint32_t privateContainerVersion = 2;
+  static constexpr uint32_t federationVersion = 3;
   uint32_t protocolVersion = version;
   uint128_t pairUUID = 0;
   uint128_t sourceClusterUUID = 0;
@@ -43,6 +64,10 @@ public:
   uint64_t keyEpoch = 0;
   uint64_t authorityGeneration = 0;
   Vector<ProdigyCousinCounterpart> records = {};
+  Vector<ProdigyFederatedWorkloadAdvertisement> workloads = {};
+  // Offers are read-only evidence of the source Brain's already durable
+  // routes. They never grant a receiver permission to install or widen one.
+  Vector<CousinRouteRecord> routeOffers = {};
 };
 
 class ProdigyCousinDiscoveryPublication {
@@ -104,6 +129,22 @@ static void serialize(S&& serializer, ProdigyCousinCounterpart& value)
 }
 
 template <typename S>
+static void serialize(S&& serializer, ProdigyFederatedWorkloadAdvertisement& value)
+{
+  serializer.value16b(value.workloadUUID);
+  serializer.value2b(value.applicationID);
+  serializer.value8b(value.deploymentID);
+  serializer.text1b(value.canonicalPlanSHA256, 64);
+  serializer.text1b(value.artifactSHA256, 64);
+  serializer.value8b(value.artifactBytes);
+  serializer.value2b(value.shardGroups);
+  serializer.value8b(value.seedingPrefix);
+  serializer.value8b(value.siblingPrefix);
+  serializer.value8b(value.cousinPrefix);
+  serializer.value1b(value.neverShard);
+}
+
+template <typename S>
 static void serialize(S&& serializer, ProdigyCousinDiscoverySnapshot& value)
 {
   serializer.value4b(value.protocolVersion);
@@ -115,6 +156,14 @@ static void serialize(S&& serializer, ProdigyCousinDiscoverySnapshot& value)
   serializer.value8b(value.authorityGeneration);
   serializer.container(value.records, ProdigyCousinDiscoveryMaximumRecords,
       [](auto& nested, ProdigyCousinCounterpart& record) { nested.object(record); });
+  // Do not append fields to legacy v1/v2 records: their bytes are a deployed
+  // authenticated carrier contract.
+  if (value.protocolVersion >= ProdigyCousinDiscoverySnapshot::federationVersion) {
+    serializer.container(value.workloads, ProdigyCousinDiscoveryMaximumFederatedWorkloads,
+        [](auto& nested, ProdigyFederatedWorkloadAdvertisement& workload) { nested.object(workload); });
+    serializer.container(value.routeOffers, ProdigyCousinDiscoveryMaximumRouteOffers,
+        [](auto& nested, CousinRouteRecord& route) { nested.object(route); });
+  }
 }
 
 template <typename S>
@@ -198,18 +247,86 @@ static inline bool prodigyCousinCounterpartValid(const ProdigyCousinCounterpart&
   return true;
 }
 
+static inline bool prodigyFederatedWorkloadAdvertisementValid(
+    const ProdigyFederatedWorkloadAdvertisement& value)
+{
+  if (value.workloadUUID == 0 || value.applicationID == 0 || value.deploymentID == 0 ||
+      cousinRouteServiceApplicationID(value.deploymentID) != value.applicationID ||
+      !prodigyIsSHA256HexDigest(value.canonicalPlanSHA256) ||
+      !prodigyIsSHA256HexDigest(value.artifactSHA256) || value.artifactBytes == 0 ||
+      value.shardGroups == 0 || value.shardGroups >= nStatefulServiceGroupSlots - 1 ||
+      (value.neverShard && value.shardGroups != 1)) return false;
+  return MeshServices::isPrefix(value.seedingPrefix) && MeshServices::isPrefix(value.siblingPrefix) &&
+      MeshServices::isPrefix(value.cousinPrefix) &&
+      cousinRouteServiceApplicationID(value.seedingPrefix) == value.applicationID &&
+      cousinRouteServiceApplicationID(value.siblingPrefix) == value.applicationID &&
+      cousinRouteServiceApplicationID(value.cousinPrefix) == value.applicationID;
+}
+
+static inline bool prodigyCousinDiscoveryRouteOfferPairBound(const ProdigyCousinDiscoverySnapshot& snapshot,
+                                                              const CousinRouteRecord& route)
+{
+  if (!cousinRouteStructurallyValid(route) || !cousinRouteCurrentContract(route) ||
+      route.version != 3 ||
+      route.endpointKind != CousinRouteEndpointKind::privateContainer ||
+      !prodigyCousinDirectIPv6AddressValid(route.destinationPublicAddress) ||
+      route.pairUUID != snapshot.pairUUID || route.rootGeneration != snapshot.rootGeneration ||
+      route.keyEpoch != snapshot.keyEpoch || route.sourceClusterUUID != snapshot.sourceClusterUUID ||
+      route.destinationClusterUUID != snapshot.peerClusterUUID) return false;
+  return true;
+}
+
+static inline bool prodigyCousinDiscoveryRouteOfferValid(const ProdigyCousinDiscoverySnapshot& snapshot,
+                                                          const CousinRouteRecord& route)
+{
+  if (!prodigyCousinDiscoveryRouteOfferPairBound(snapshot, route)) return false;
+  // A terminal record does not need a still-live workload advertisement. Its
+  // recipient may only apply it as a native transition of its exact durable
+  // route, so it removes authority and cannot create replacement authority.
+  if (cousinRouteTerminal(route)) return true;
+  // Restrict the advertised route to the source's exact declared workload
+  // namespace. A receiver must still authenticate its matching counterpart;
+  // this carrier cannot enlarge route authority.
+  return std::any_of(snapshot.workloads.begin(), snapshot.workloads.end(), [&](const auto& workload) {
+    return route.logicalWorkloadUUID == workload.workloadUUID &&
+        route.sourceApplicationID == workload.applicationID &&
+        route.destinationApplicationID == workload.applicationID &&
+        (route.sourceCousinServicePrefix == workload.seedingPrefix ||
+         route.sourceCousinServicePrefix == workload.siblingPrefix ||
+         route.sourceCousinServicePrefix == workload.cousinPrefix) &&
+        route.destinationCousinServicePrefix == route.sourceCousinServicePrefix;
+  });
+}
+
+// A receiver invokes this only against its locally persisted offer for the
+// same route.  The wire record itself remains an observation; this prevents a
+// delayed terminal offer from replacing a newer local generation.
+static inline bool prodigyCousinDiscoveryRouteOfferTransitionValid(
+    const ProdigyCousinDiscoverySnapshot& snapshot, const CousinRouteRecord& prior,
+    const CousinRouteRecord& next)
+{
+  return prodigyCousinDiscoveryRouteOfferPairBound(snapshot, prior) &&
+      prodigyCousinDiscoveryRouteOfferValid(snapshot, next) && prior.routeUUID == next.routeUUID &&
+      cousinRouteTransitionAllowed(prior, next);
+}
+
 static inline bool prodigyCousinDiscoverySnapshotValid(const ProdigyCousinDiscoverySnapshot& snapshot)
 {
   if ((snapshot.protocolVersion != ProdigyCousinDiscoverySnapshot::version &&
-       snapshot.protocolVersion != ProdigyCousinDiscoverySnapshot::privateContainerVersion) || snapshot.pairUUID == 0 ||
+       snapshot.protocolVersion != ProdigyCousinDiscoverySnapshot::privateContainerVersion &&
+       snapshot.protocolVersion != ProdigyCousinDiscoverySnapshot::federationVersion) || snapshot.pairUUID == 0 ||
       snapshot.sourceClusterUUID == 0 || snapshot.peerClusterUUID == 0 ||
       snapshot.sourceClusterUUID == snapshot.peerClusterUUID || snapshot.rootGeneration == 0 ||
       snapshot.keyEpoch == 0 || snapshot.authorityGeneration == 0 ||
-      snapshot.records.size() > ProdigyCousinDiscoveryMaximumRecords) return false;
+      snapshot.records.size() > ProdigyCousinDiscoveryMaximumRecords ||
+      snapshot.workloads.size() > ProdigyCousinDiscoveryMaximumFederatedWorkloads ||
+      snapshot.routeOffers.size() > ProdigyCousinDiscoveryMaximumRouteOffers ||
+      (snapshot.protocolVersion < ProdigyCousinDiscoverySnapshot::federationVersion &&
+       (!snapshot.workloads.empty() || !snapshot.routeOffers.empty()))) return false;
   for (uint32_t index = 0; index < snapshot.records.size(); ++index)
   {
     const auto& record = snapshot.records[index];
-    if (!prodigyCousinCounterpartValid(record, snapshot.protocolVersion == ProdigyCousinDiscoverySnapshot::privateContainerVersion) || record.permission.pairUUID != snapshot.pairUUID ||
+    if (!prodigyCousinCounterpartValid(record, snapshot.protocolVersion >= ProdigyCousinDiscoverySnapshot::privateContainerVersion) || record.permission.pairUUID != snapshot.pairUUID ||
         record.permission.localClusterUUID != snapshot.sourceClusterUUID ||
         record.permission.peerClusterUUID != snapshot.peerClusterUUID ||
         record.permission.acceptedAuthorityGeneration > snapshot.authorityGeneration) return false;
@@ -218,6 +335,17 @@ static inline bool prodigyCousinDiscoverySnapshotValid(const ProdigyCousinDiscov
           snapshot.records[earlier].permission.permissionUUID == record.permission.permissionUUID &&
           (snapshot.records[earlier].routablePrefixUUID == 0) == (record.routablePrefixUUID == 0)) return false;
   }
+  for (uint32_t index = 0; index < snapshot.workloads.size(); ++index) {
+    if (!prodigyFederatedWorkloadAdvertisementValid(snapshot.workloads[index])) return false;
+    for (uint32_t earlier = 0; earlier < index; ++earlier)
+      if (snapshot.workloads[earlier].workloadUUID == snapshot.workloads[index].workloadUUID ||
+          snapshot.workloads[earlier].deploymentID == snapshot.workloads[index].deploymentID) return false;
+  }
+  for (uint32_t index = 0; index < snapshot.routeOffers.size(); ++index) {
+    if (!prodigyCousinDiscoveryRouteOfferValid(snapshot, snapshot.routeOffers[index])) return false;
+    for (uint32_t earlier = 0; earlier < index; ++earlier)
+      if (snapshot.routeOffers[earlier].routeUUID == snapshot.routeOffers[index].routeUUID) return false;
+  }
   return true;
 }
 
@@ -225,6 +353,13 @@ static inline bool prodigyCousinDiscoveryPublicationValid(const ProdigyCousinDis
 {
   return publication.protocolVersion == ProdigyCousinDiscoveryPublication::version && publication.nodeUUID != 0 &&
       publication.projectionGeneration != 0 && prodigyCousinDiscoverySnapshotValid(publication.snapshot);
+}
+
+// A v3 snapshot describes the entire authenticated catalog. An empty catalog
+// withdraws the last workload. Losing its carrier withdraws the observation.
+static inline bool prodigyCousinDiscoverySnapshotPresent(const ProdigyCousinDiscoverySnapshot& snapshot)
+{
+  return snapshot.protocolVersion == ProdigyCousinDiscoverySnapshot::federationVersion || !snapshot.records.empty();
 }
 
 static inline bool prodigyCousinDiscoveryReceiptValid(const ProdigyCousinDiscoveryReceipt& receipt)
@@ -236,7 +371,9 @@ static inline bool prodigyCousinDiscoveryReceiptValid(const ProdigyCousinDiscove
       prodigyCousinDiscoverySnapshotValid(receipt.snapshot) &&
       receipt.snapshot.sourceClusterUUID == receipt.remoteEndpoint.clusterUUID &&
       receipt.snapshot.peerClusterUUID == receipt.localEndpoint.clusterUUID &&
-      receipt.snapshot.keyEpoch == receipt.wireEpoch && receipt.withdrawn == receipt.snapshot.records.empty();
+      receipt.snapshot.keyEpoch == receipt.wireEpoch &&
+      (receipt.withdrawn ? receipt.snapshot.records.empty() && receipt.snapshot.workloads.empty() && receipt.snapshot.routeOffers.empty() :
+       prodigyCousinDiscoverySnapshotPresent(receipt.snapshot));
 }
 
 static inline bool prodigyCousinDiscoveryQueryValid(const ProdigyCousinDiscoveryQuery& query)

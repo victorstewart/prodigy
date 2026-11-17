@@ -14,6 +14,7 @@ class ProdigyClusterPairEnrollmentOperation {
 public:
   static constexpr uint32_t version = 3;
   static constexpr uint32_t privateDiscoveryVersion = 4;
+  static constexpr uint32_t federationDiscoveryVersion = 5;
   static constexpr uint32_t revocationVersion = 2;
   static constexpr uint32_t legacyVersion = 1;
   uint32_t protocolVersion = legacyVersion;
@@ -49,6 +50,9 @@ public:
   uint128_t privateDiscoveryActivationUUID = 0;
   ProdigyPairPrivateDiscoveryPhase privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::none;
   uint64_t privateDiscoveryTransitionGeneration = 0;
+  uint128_t federationDiscoveryActivationUUID = 0;
+  ProdigyPairPrivateDiscoveryPhase federationDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::none;
+  uint64_t federationDiscoveryTransitionGeneration = 0;
 };
 
 static inline bool prodigyClusterPairEndpointsValid(const Vector<ClusterPairControlEndpoint>& endpoints,
@@ -78,7 +82,8 @@ static inline bool prodigyClusterPairEnrollmentOperationValid(
   if ((operation.protocolVersion != ProdigyClusterPairEnrollmentOperation::legacyVersion &&
        operation.protocolVersion != ProdigyClusterPairEnrollmentOperation::revocationVersion &&
        operation.protocolVersion != ProdigyClusterPairEnrollmentOperation::version &&
-       operation.protocolVersion != ProdigyClusterPairEnrollmentOperation::privateDiscoveryVersion) ||
+       operation.protocolVersion != ProdigyClusterPairEnrollmentOperation::privateDiscoveryVersion &&
+       operation.protocolVersion != ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion) ||
       operation.pairUUID != enrollment.pairUUID || operation.operationUUID != enrollment.operationUUID ||
       operation.localAuthorityGeneration != enrollment.localAuthorityGeneration ||
       operation.localAuthorityGeneration == 0 || operation.transitionGeneration < operation.localAuthorityGeneration ||
@@ -94,6 +99,16 @@ static inline bool prodigyClusterPairEnrollmentOperationValid(
       (operation.privateDiscoveryPhase != ProdigyPairPrivateDiscoveryPhase::prepared && operation.privateDiscoveryPhase != ProdigyPairPrivateDiscoveryPhase::active) ||
       operation.privateDiscoveryTransitionGeneration < operation.localAuthorityGeneration ||
       operation.privateDiscoveryTransitionGeneration > runtimeGeneration || !operation.initialProjectionDelivered) return false;
+  if (operation.protocolVersion < ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion) {
+    if (operation.federationDiscoveryActivationUUID ||
+        operation.federationDiscoveryPhase != ProdigyPairPrivateDiscoveryPhase::none ||
+        operation.federationDiscoveryTransitionGeneration) return false;
+  } else if (operation.privateDiscoveryPhase != ProdigyPairPrivateDiscoveryPhase::active ||
+      operation.federationDiscoveryActivationUUID != operation.operationUUID ||
+      (operation.federationDiscoveryPhase != ProdigyPairPrivateDiscoveryPhase::prepared &&
+       operation.federationDiscoveryPhase != ProdigyPairPrivateDiscoveryPhase::active) ||
+      operation.federationDiscoveryTransitionGeneration < operation.localAuthorityGeneration ||
+      operation.federationDiscoveryTransitionGeneration > runtimeGeneration) return false;
   for (uint32_t left = 0; left < operation.frozenElectorate.size(); ++left)
   {
     if (operation.frozenElectorate[left] == 0 || (left && operation.frozenElectorate[left - 1] >= operation.frozenElectorate[left])) return false;
@@ -195,6 +210,16 @@ static void serialize(S&& serializer, ProdigyClusterPairEnrollmentOperation& ope
     operation.privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::none;
     operation.privateDiscoveryTransitionGeneration = 0;
   }
+  if (operation.protocolVersion >= ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion) {
+    serializer.value16b(operation.federationDiscoveryActivationUUID);
+    uint8_t phase = uint8_t(operation.federationDiscoveryPhase); serializer.value1b(phase);
+    operation.federationDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase(phase);
+    serializer.value8b(operation.federationDiscoveryTransitionGeneration);
+  } else {
+    operation.federationDiscoveryActivationUUID = 0;
+    operation.federationDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::none;
+    operation.federationDiscoveryTransitionGeneration = 0;
+  }
 }
 
 static inline bool prodigyValidateClusterPairEnrollmentOperations(
@@ -279,21 +304,25 @@ public:
 
 class ProdigyClusterPairEnrollmentRequest {
 public:
-  static constexpr uint32_t version = 1, privateDiscoveryVersion = 2; uint32_t protocolVersion = version; uint64_t expectedAuthorityGeneration = 0;
+  static constexpr uint32_t version = 1, privateDiscoveryVersion = 2, federationDiscoveryVersion = 3; uint32_t protocolVersion = version; uint64_t expectedAuthorityGeneration = 0;
   ProdigyClusterPairEnrollment enrollment; Vector<ClusterPairControlEndpoint> localEndpoints, peerEndpoints;
   uint128_t privateDiscoveryActivationUUID = 0;
   ProdigyPairPrivateDiscoveryPhase privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::none;
 };
-class ProdigyClusterPairEnrollmentQuery { public: static constexpr uint32_t version = 1, capabilityVersion = 2; uint32_t protocolVersion = version; uint128_t operationUUID = 0; };
+class ProdigyClusterPairEnrollmentQuery { public: static constexpr uint32_t version = 1, capabilityVersion = 2, federationCapabilityVersion = 3; uint32_t protocolVersion = version; uint128_t operationUUID = 0; };
 class ProdigyClusterPairEnrollmentResponse {
 public:
-  static constexpr uint32_t version = 1, capabilityVersion = 2; uint32_t protocolVersion = version; bool success = false, found = false, qualified = false, initialProjectionDelivered = false;
+  static constexpr uint32_t version = 1, capabilityVersion = 2, federationCapabilityVersion = 3; uint32_t protocolVersion = version; bool success = false, found = false, qualified = false, initialProjectionDelivered = false;
   uint128_t localClusterUUID = 0; uint64_t currentAuthorityGeneration = 0; ProdigyClusterPairEnrollment enrollment;
   Vector<ClusterPairControlEndpoint> localEndpoints, peerEndpoints; String failure;
   bool privateDiscoverySupported = false;
   uint128_t privateDiscoveryActivationUUID = 0;
   ProdigyPairPrivateDiscoveryPhase privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::none;
   bool privateDiscoveryProjectionAcknowledged = false;
+  bool federationDiscoverySupported = false;
+  uint128_t federationDiscoveryActivationUUID = 0;
+  ProdigyPairPrivateDiscoveryPhase federationDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::none;
+  bool federationDiscoveryProjectionAcknowledged = false;
 };
 static inline bool prodigyPairPrivateDiscoveryTransitionAcknowledged(
     const ProdigyClusterPairEnrollmentResponse& response, uint128_t activationUUID,
@@ -305,6 +334,17 @@ static inline bool prodigyPairPrivateDiscoveryTransitionAcknowledged(
       response.success && response.found && response.qualified && response.initialProjectionDelivered &&
       response.privateDiscoverySupported && response.privateDiscoveryActivationUUID == activationUUID &&
       uint8_t(response.privateDiscoveryPhase) >= uint8_t(phase) && response.privateDiscoveryProjectionAcknowledged;
+}
+static inline bool prodigyPairFederationDiscoveryTransitionAcknowledged(
+    const ProdigyClusterPairEnrollmentResponse& response, uint128_t activationUUID,
+    ProdigyPairPrivateDiscoveryPhase phase)
+{
+  return activationUUID != 0 && (phase == ProdigyPairPrivateDiscoveryPhase::prepared || phase == ProdigyPairPrivateDiscoveryPhase::active) &&
+      response.protocolVersion == ProdigyClusterPairEnrollmentResponse::federationCapabilityVersion &&
+      response.success && response.found && response.qualified && response.initialProjectionDelivered &&
+      response.privateDiscoverySupported && response.privateDiscoveryPhase == ProdigyPairPrivateDiscoveryPhase::active &&
+      response.federationDiscoverySupported && response.federationDiscoveryActivationUUID == activationUUID &&
+      uint8_t(response.federationDiscoveryPhase) >= uint8_t(phase) && response.federationDiscoveryProjectionAcknowledged;
 }
 template <typename S> static void serialize(S&& serializer, ProdigyClusterPairEpochRotateRequest& request) {
   serializer.value4b(request.protocolVersion); serializer.value8b(request.expectedAuthorityGeneration);
@@ -381,5 +421,13 @@ template <typename S> static void serialize(S&& serializer, ProdigyClusterPairEn
     serializer.value1b(response.privateDiscoverySupported); serializer.value16b(response.privateDiscoveryActivationUUID);
     uint8_t phase = uint8_t(response.privateDiscoveryPhase); serializer.value1b(phase); response.privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase(phase);
     serializer.value1b(response.privateDiscoveryProjectionAcknowledged);
+  }
+  if (response.protocolVersion >= ProdigyClusterPairEnrollmentResponse::federationCapabilityVersion)
+    serializer.value1b(response.federationDiscoverySupported);
+  if (response.protocolVersion >= ProdigyClusterPairEnrollmentResponse::federationCapabilityVersion) {
+    serializer.value16b(response.federationDiscoveryActivationUUID);
+    uint8_t phase = uint8_t(response.federationDiscoveryPhase); serializer.value1b(phase);
+    response.federationDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase(phase);
+    serializer.value1b(response.federationDiscoveryProjectionAcknowledged);
   }
 }

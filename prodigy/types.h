@@ -4440,6 +4440,10 @@ static inline bool taskExecutionCommitAttempt(TaskExecutionRecord& record, const
 }
 
 constexpr inline uint64_t ProdigyGlobalSingleWriterMinimumVersion = 67;
+// A nonzero federated workload UUID uses a tagged StatefulDeploymentPlan
+// extension. Older binaries reject the reserved tag instead of accepting a
+// plan whose cross-site identity they cannot enforce.
+constexpr inline uint64_t ProdigyFederatedWorkloadMinimumVersion = 110;
 
 enum class StatefulWriterMode : uint8_t {
   localSingleWriter = 0,
@@ -4477,6 +4481,10 @@ public:
   // Global mode spans admitted datacenters; only the application's committed
   // quorum grants writes. Sharding remains a separate placement constraint.
   StatefulWriterMode writerMode = StatefulWriterMode::localSingleWriter;
+
+  // Opt-in stable identity for one all-writer store product across sites.
+  // Route/service identities remain derived from the local registered roles.
+  uint128_t federatedWorkloadUUID = 0;
 };
 
 template <typename S>
@@ -4491,12 +4499,50 @@ static void serialize(S&& serializer, StatefulDeploymentPlan& plan)
   serializer.value1b(plan.allowUpdateInPlace);
   serializer.value1b(plan.seedingAlways);
   serializer.value1b(plan.neverShard);
-  // Preserve legacy local/all-masters bytes. Legacy value1b(bool) readers do
-  // not reject 2, so global plans additionally require runtime version 67.
-  serializer.value1b(plan.writerMode);
-  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
-    if (uint8_t(plan.writerMode) > uint8_t(StatefulWriterMode::globalSingleWriter))
-      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+  // Keep the legacy encoding for ordinary plans. Federated plans begin with
+  // a reserved writer-mode tag. The all-member version gate also protects
+  // older readers that decoded this field as a boolean.
+  constexpr uint8_t federatedWorkloadExtensionTag = 3;
+  constexpr uint8_t federatedWorkloadExtensionVersion = 1;
+  using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
+  if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    if (plan.federatedWorkloadUUID == 0)
+    {
+      serializer.value1b(plan.writerMode);
+    }
+    else
+    {
+      uint8_t tag = federatedWorkloadExtensionTag;
+      uint8_t version = federatedWorkloadExtensionVersion;
+      serializer.value1b(tag);
+      serializer.value1b(version);
+      serializer.value1b(plan.writerMode);
+      serializer.value16b(plan.federatedWorkloadUUID);
+    }
+  }
+  else
+  {
+    uint8_t tag = 0;
+    serializer.value1b(tag);
+    plan.federatedWorkloadUUID = 0;
+    if (tag == federatedWorkloadExtensionTag)
+    {
+      uint8_t version = 0;
+      serializer.value1b(version);
+      serializer.value1b(plan.writerMode);
+      serializer.value16b(plan.federatedWorkloadUUID);
+      if (version != federatedWorkloadExtensionVersion || plan.federatedWorkloadUUID == 0 ||
+          uint8_t(plan.writerMode) > uint8_t(StatefulWriterMode::globalSingleWriter))
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+    }
+    else
+    {
+      plan.writerMode = StatefulWriterMode(tag);
+      if (tag > uint8_t(StatefulWriterMode::globalSingleWriter))
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+    }
+  }
 }
 
 static inline uint64_t prodigyRuntimeStatefulServicePrefix(uint16_t applicationID, uint8_t serviceID)
@@ -8433,6 +8479,25 @@ public:
     }
   }
 };
+
+// Federation plans can reach any Brain or Neuron in the cluster. Only a
+// complete authenticated report can establish that every member decodes them.
+static inline bool prodigyClusterSupportsFederatedWorkloads(const ClusterStatusReport& report)
+{
+  if (!report.nMachines || report.nMachines != report.machineReports.size()) return false;
+  uint32_t masters = 0;
+  for (const auto& machine : report.machineReports) {
+    if (!machine.controlPlaneReachable || !machine.runtimeReady || machine.runningProdigyVersion.empty()) return false;
+    if (machine.currentMaster && (!machine.isBrain || ++masters != 1)) return false;
+    uint32_t version = 0;
+    for (char digit : machine.runningProdigyVersion) {
+      if (digit < '0' || digit > '9' || version > (UINT32_MAX - uint32_t(digit - '0')) / 10) return false;
+      version = version * 10 + uint32_t(digit - '0');
+    }
+    if (version < ProdigyFederatedWorkloadMinimumVersion) return false;
+  }
+  return masters == 1;
+}
 
 template <typename S>
 static void serialize(S&& serializer, ClusterStatusReport& report)
@@ -13994,6 +14059,24 @@ static inline bool prodigyGlobalSingleWriterPlanValid(const DeploymentPlan& plan
   return StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).hasDistinctServices();
 }
 
+// The UUID names the product, not an application number or a route. Require
+// the complete local role declaration so individual service purposes can be
+// derived below this boundary without turning an application ID into trust.
+static inline bool prodigyFederatedWorkloadPlanValid(const DeploymentPlan& plan)
+{
+  if (plan.stateful.federatedWorkloadUUID == 0) return true;
+  if (!plan.isStateful || plan.config.type != ApplicationType::stateful ||
+      plan.config.applicationID == 0 || plan.config.versionID == 0 ||
+      plan.config.versionID > 0x0000FFFFFFFFFFFFULL ||
+      plan.stateful.writerMode != StatefulWriterMode::allMasters) return false;
+  for (uint64_t prefix : {plan.stateful.clientPrefix, plan.stateful.siblingPrefix,
+                          plan.stateful.cousinPrefix, plan.stateful.seedingPrefix,
+                          plan.stateful.shardingPrefix})
+    if (!MeshServices::isPrefix(prefix) ||
+        ApplicationConfig::extractApplicationID(prefix) != plan.config.applicationID) return false;
+  return StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).hasDistinctServices();
+}
+
 template <typename S>
 static void serialize(S&& serializer, DeploymentPlan& plan)
 {
@@ -14028,7 +14111,8 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   serializer.value1b(plan.hasApiCredentialPolicy);
   serializer.object(plan.apiCredentialPolicy);
   if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
-    if (plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && !prodigyGlobalSingleWriterPlanValid(plan))
+    if ((plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && !prodigyGlobalSingleWriterPlanValid(plan)) ||
+        !prodigyFederatedWorkloadPlanValid(plan))
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
 }
 
@@ -14291,7 +14375,8 @@ static inline bool prodigyMaterializedStatefulRecoveryPlansAreCompatible(
          successor.stateful.seedingPrefix == active.stateful.seedingPrefix &&
          successor.stateful.shardingPrefix == active.stateful.shardingPrefix &&
          successor.stateful.seedingAlways == active.stateful.seedingAlways &&
-         successor.stateful.writerMode == active.stateful.writerMode;
+         successor.stateful.writerMode == active.stateful.writerMode &&
+         successor.stateful.federatedWorkloadUUID == active.stateful.federatedWorkloadUUID;
 }
 
 class FailedDeploymentRecordPayload {

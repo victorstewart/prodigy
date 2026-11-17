@@ -10531,6 +10531,22 @@ private:
     socket.close(); return false;
   }
 
+  bool requireFederatedWorkloadControlVersion(String& failure)
+  {
+    Message::construct(socket.wBuffer,MothershipTopic::pullClusterReport);
+    if (!socket.send()) { failure=socket.ioFailureDetail(); socket.close(); return false; }
+    auto* response=socket.recvExpectedTopic(MothershipTopic::pullClusterReport,1024);
+    String bytes; ClusterStatusReport report;
+    if (response) {
+      auto* args=response->args;
+      Message::extractToStringView(args,bytes);
+      if (args==response->terminal() && BitseryEngine::deserializeSafe(bytes,report) &&
+          prodigyClusterSupportsFederatedWorkloads(report)) return true;
+    }
+    failure.assign("federated workload requires a complete ready cluster running Prodigy 110 or newer"_ctv);
+    socket.close(); return false;
+  }
+
   template <typename Request, typename Response>
   bool requestTopicRoundTrip(MothershipTopic topic, const Request& request, Response& response, String& failure,
                             bool requireGlobalSingleWriter = false)
@@ -10714,7 +10730,8 @@ private:
     const bool decoded = args == message->terminal() && BitseryEngine::deserializeSafe(encoded, response);
     Vault::secureClearString(socket.wBuffer);
     socket.close();
-    const uint32_t expectedResponseVersion = request.protocolVersion == ProdigyClusterPairEnrollmentRequest::privateDiscoveryVersion ?
+    const uint32_t expectedResponseVersion = request.protocolVersion == ProdigyClusterPairEnrollmentRequest::federationDiscoveryVersion ?
+        ProdigyClusterPairEnrollmentResponse::federationCapabilityVersion : request.protocolVersion == ProdigyClusterPairEnrollmentRequest::privateDiscoveryVersion ?
         ProdigyClusterPairEnrollmentResponse::capabilityVersion : ProdigyClusterPairEnrollmentResponse::version;
     if (!decoded || response.protocolVersion != expectedResponseVersion || !response.success)
     {
@@ -10728,13 +10745,14 @@ private:
 
   bool queryClusterPairEnrollment(const MothershipProdigyCluster& cluster, uint128_t operationUUID,
                                   ProdigyClusterPairEnrollmentResponse& response, String& failure,
-                                  bool queryPrivateCapability = false)
+                                  bool queryPrivateCapability = false, bool queryFederationCapability = false)
   {
     String clusterName = cluster.name;
     if (!configureControlTarget(clusterName.c_str(), &failure)) return false;
     ProdigyClusterPairEnrollmentQuery query = {};
     query.operationUUID = operationUUID;
-    if (queryPrivateCapability) query.protocolVersion = ProdigyClusterPairEnrollmentQuery::capabilityVersion;
+    if (queryFederationCapability) query.protocolVersion = ProdigyClusterPairEnrollmentQuery::federationCapabilityVersion;
+    else if (queryPrivateCapability) query.protocolVersion = ProdigyClusterPairEnrollmentQuery::capabilityVersion;
     if (!requestTopicRoundTrip(MothershipTopic::pullClusterPairEnrollment, query, response, failure)) return false;
     if (response.protocolVersion != query.protocolVersion)
     { failure.assign("unsupported cluster pair enrollment response"_ctv); return false; }
@@ -23942,6 +23960,10 @@ LOCAL_RUNTIME
       }
     };
     result = {};
+    if (!prodigyFederatedWorkloadPlanValid(plan)) {
+      result.failure.assign("federatedWorkloadUUID requires an allMasters stateful plan with one complete local registered role set"_ctv);
+      return false;
+    }
     MothershipTruthLifecycleLock truthLifecycleLock;
     if (plan.config.applicationID == 10) {
       String path;
@@ -23974,6 +23996,7 @@ LOCAL_RUNTIME
     }
 
     if (plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && !requireGlobalSingleWriterControlVersion(result.failure)) return false;
+    if (plan.stateful.federatedWorkloadUUID != 0 && !requireFederatedWorkloadControlVersion(result.failure)) return false;
 
     debugLog("socket_connected");
     socket.wBuffer.reserve(socket.wBuffer.size() + 1024);
@@ -24216,6 +24239,7 @@ LOCAL_RUNTIME
     bool sawSubnet = false;
     bool statefulClientPrefixPresent = false;
     bool writerModePresent = false, legacyWriterModePresent = false;
+    bool federatedWorkloadUUIDPresent = false;
     bool legacyAllMasters = false, legacyGlobalSingleWriter = false;
     debugLog("json_parsed");
 
@@ -25554,6 +25578,23 @@ LOCAL_RUNTIME
               return false;
             }
             writerModePresent = true;
+          }
+          else if (key.equal("federatedWorkloadUUID"_ctv))
+          {
+            if (federatedWorkloadUUIDPresent || subfield.value.type() != simdjson::dom::element_type::STRING)
+            {
+              deploymentFailure.assign("stateful.federatedWorkloadUUID requires one nonzero canonical hexadecimal string"_ctv);
+              return false;
+            }
+            String value = {};
+            value.setInvariant(subfield.value.get_c_str());
+            if (!prodigyParseCanonicalHex128(value, plan.stateful.federatedWorkloadUUID) ||
+                plan.stateful.federatedWorkloadUUID == 0)
+            {
+              deploymentFailure.assign("stateful.federatedWorkloadUUID requires one nonzero canonical hexadecimal string"_ctv);
+              return false;
+            }
+            federatedWorkloadUUIDPresent = true;
           }
           else if (key.equal("globalSingleWriter"_ctv))
           {
@@ -26966,6 +27007,10 @@ LOCAL_RUNTIME
     }
     if (plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && !prodigyGlobalSingleWriterPlanValid(plan)) {
       deploymentFailure.assign("globalSingleWriter requires a stateful unsharded single-writer plan with distinct mesh roles and no hostnet or horizontal scalers"_ctv);
+      return false;
+    }
+    if (!prodigyFederatedWorkloadPlanValid(plan)) {
+      deploymentFailure.assign("federatedWorkloadUUID requires an allMasters stateful plan with one complete local registered role set"_ctv);
       return false;
     }
     if (plan.stateful.clientPrefix == 0 && (plan.isStateful || statefulClientPrefixPresent) &&
@@ -29892,6 +29937,55 @@ LOCAL_RUNTIME
           }
           if (!acknowledged) { if (failure.empty()) failure.assign("private discovery activation pending; retry the same pair operation UUID"_ctv); valid = false; break; }
           if (phase == ProdigyPairPrivateDiscoveryPhase::active) privateDiscoveryEnabled = true;
+        }
+        // Federation is an optional, separately receipted promotion. A v2
+        // private channel remains active when either side is old or mixed;
+        // never reinterpret its active phase as federation completion.
+        if (valid && privateDiscoveryEnabled) {
+          ProdigyClusterPairEnrollmentResponse firstFederation = {}, secondFederation = {};
+          String federationFailure = {};
+          const bool federationCapable =
+              queryClusterPairEnrollment(*clusterFor(intent.firstClusterUUID), intent.operationUUID, firstFederation, federationFailure, true, true) &&
+              queryClusterPairEnrollment(*clusterFor(intent.secondClusterUUID), intent.operationUUID, secondFederation, federationFailure, true, true) &&
+              firstFederation.federationDiscoverySupported && secondFederation.federationDiscoverySupported;
+          if (federationCapable) {
+            if (matchesSide(true, firstFederation) && matchesSide(false, secondFederation)) {
+              auto advanceFederation = [&](bool first, ProdigyPairPrivateDiscoveryPhase phase,
+                                           ProdigyClusterPairEnrollmentResponse& observed) -> bool {
+                const auto *cluster = clusterFor(first ? intent.firstClusterUUID : intent.secondClusterUUID);
+                if (!cluster || !queryClusterPairEnrollment(*cluster, intent.operationUUID, observed, federationFailure, true, true) ||
+                    !matchesSide(first, observed) || !observed.qualified || !observed.initialProjectionDelivered ||
+                    !observed.privateDiscoverySupported || !observed.federationDiscoverySupported) return false;
+                if (observed.federationDiscoveryActivationUUID == intent.operationUUID &&
+                    uint8_t(observed.federationDiscoveryPhase) >= uint8_t(phase)) return true;
+                if ((observed.federationDiscoveryActivationUUID != 0 && observed.federationDiscoveryActivationUUID != intent.operationUUID) ||
+                    (phase == ProdigyPairPrivateDiscoveryPhase::active &&
+                     observed.federationDiscoveryPhase != ProdigyPairPrivateDiscoveryPhase::prepared)) return false;
+                ProdigyClusterPairEnrollmentRequest request = {};
+                if (!fillClusterPairEnrollmentRequest(intent, first, observed.currentAuthorityGeneration,
+                    observed.enrollment.localAuthorityGeneration, request)) return false;
+                request.protocolVersion = ProdigyClusterPairEnrollmentRequest::federationDiscoveryVersion;
+                request.privateDiscoveryActivationUUID = intent.operationUUID; request.privateDiscoveryPhase = phase;
+                String clusterName = cluster->name;
+                return configureControlTarget(clusterName.c_str(), &federationFailure) &&
+                    requestClusterPairEnrollment(request, observed, federationFailure);
+              };
+              for (auto phase : {ProdigyPairPrivateDiscoveryPhase::prepared, ProdigyPairPrivateDiscoveryPhase::active}) {
+                bool acknowledged = false;
+                for (uint32_t attempt = 0; valid && attempt < 60 && !acknowledged; ++attempt) {
+                  valid = advanceFederation(true, phase, firstFederation) && advanceFederation(false, phase, secondFederation);
+                  acknowledged = valid && prodigyPairFederationDiscoveryTransitionAcknowledged(firstFederation, intent.operationUUID, phase) &&
+                      prodigyPairFederationDiscoveryTransitionAcknowledged(secondFederation, intent.operationUUID, phase);
+                  if (valid && !acknowledged) ::usleep(500'000);
+                }
+                if (!acknowledged) {
+                  if (federationFailure.empty()) failure.assign("federation discovery promotion pending; retry the same pair operation UUID"_ctv);
+                  else failure = federationFailure;
+                  valid = false; break;
+                }
+              }
+            }
+          }
         }
       }
     }

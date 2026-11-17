@@ -1,6 +1,7 @@
 #include <prodigy/ingress.validation.h>
 #include <prodigy/pair.private.bgp.secret.h>
 #include <prodigy/wire.h>
+#include <prodigy/version.h>
 #include <prodigy/bundle.artifact.h>
 #include <services/debug.h>
 
@@ -697,6 +698,23 @@ template<class S> static void serialize(S&& serializer, LegacyStatefulDeployment
   serializer.value1b(plan.neverShard); serializer.value1b(legacy.allMasters);
 }
 
+// Independent pre-federation reader: the reserved extension tag must be
+// rejected at its legacy writer-mode position, not ignored as a trailing tail.
+struct PreFederatedStatefulDeploymentPlan {
+  StatefulDeploymentPlan plan = {};
+};
+template<class S> static void serialize(S&& serializer, PreFederatedStatefulDeploymentPlan& legacy)
+{
+  auto& plan = legacy.plan;
+  serializer.value8b(plan.clientPrefix); serializer.value8b(plan.siblingPrefix);
+  serializer.value8b(plan.cousinPrefix); serializer.value8b(plan.seedingPrefix); serializer.value8b(plan.shardingPrefix);
+  serializer.value1b(plan.allowUpdateInPlace); serializer.value1b(plan.seedingAlways);
+  serializer.value1b(plan.neverShard); serializer.value1b(plan.writerMode);
+  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+    if (uint8_t(plan.writerMode) > uint8_t(StatefulWriterMode::globalSingleWriter))
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+}
+
 static DeploymentPlan makeGlobalSingleWriterPlan()
 {
   DeploymentPlan plan = {};
@@ -813,6 +831,51 @@ static void testGlobalSingleWriterPlan(TestSuite& suite)
   local.stateful.allowUpdateInPlace = true;
   suite.expect(!prodigyMaterializedStatefulRecoveryPlansAreCompatible(plan, local),
       "global_single_writer_mode_cannot_change_during_materialized_recovery");
+
+  auto federated = plan;
+  federated.stateful.writerMode = StatefulWriterMode::allMasters;
+  federated.stateful.federatedWorkloadUUID = uint128_t(0x123456789abcdefULL);
+  bytes.clear(); BitseryEngine::serialize(bytes, federated); decoded = {};
+  suite.expect(prodigyFederatedWorkloadPlanValid(federated) &&
+      BitseryEngine::deserializeSafe(bytes, decoded) &&
+      decoded.stateful.federatedWorkloadUUID == federated.stateful.federatedWorkloadUUID &&
+      decoded.stateful.writerMode == StatefulWriterMode::allMasters,
+      "federated_workload_roundtrip_preserves_one_product_uuid");
+  PreFederatedStatefulDeploymentPlan preFederated = {};
+  String federatedStatefulBytes = {}; auto federatedStateful = federated.stateful;
+  BitseryEngine::serialize(federatedStatefulBytes, federatedStateful);
+  suite.expect(!BitseryEngine::deserializeSafe(federatedStatefulBytes, preFederated),
+      "federated_workload_reserved_tag_fails_closed_on_old_reader");
+  auto rejectFederated = [&](DeploymentPlan invalid, const char *name) {
+    String encoded = {}; DeploymentPlan restored = {};
+    BitseryEngine::serialize(encoded, invalid);
+    suite.expect(!prodigyFederatedWorkloadPlanValid(invalid) &&
+        !BitseryEngine::deserializeSafe(encoded, restored), name);
+  };
+  auto wrongMode = federated; wrongMode.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  rejectFederated(wrongMode, "federated_workload_requires_all_masters");
+  auto missingRole = federated; missingRole.stateful.cousinPrefix = 0;
+  rejectFederated(missingRole, "federated_workload_requires_complete_local_roles");
+  auto foreignRole = federated; foreignRole.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(43, 13);
+  rejectFederated(foreignRole, "federated_workload_rejects_foreign_application_role");
+  for (uint16_t applicationID : {uint16_t(MeshRegistry::Pulse::applicationID), uint16_t(MeshRegistry::Hot::applicationID),
+                                 uint16_t(MeshRegistry::Cold::applicationID), uint16_t(MeshRegistry::Radar::applicationID)}) {
+    auto registered = federated;
+    registered.config.applicationID = applicationID;
+    registered.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 1);
+    registered.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 2);
+    registered.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 3);
+    registered.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 4);
+    registered.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 5);
+    suite.expect(prodigyFederatedWorkloadPlanValid(registered),
+        "federated_workload_accepts_registered_nametag_five_role_plan");
+  }
+  auto federatedSuccessor = federated; federatedSuccessor.stateful.allowUpdateInPlace = true;
+  auto changedFederatedUUID = federatedSuccessor; changedFederatedUUID.stateful.federatedWorkloadUUID += 1;
+  suite.expect(!prodigyMaterializedStatefulRecoveryPlansAreCompatible(federatedSuccessor, changedFederatedUUID),
+      "federated_workload_uuid_cannot_change_during_materialized_recovery");
+  suite.expect(ProdigyFederatedWorkloadMinimumVersion == 110 && ProdigyBinaryVersion >= ProdigyFederatedWorkloadMinimumVersion,
+      "federated_workload_has_release_version_fence");
 }
 
 int main(void)
@@ -1667,16 +1730,16 @@ int main(void)
           true, "0123456789abcdef"_ctv, uint8_t(1), pairVersion);
       message = reinterpret_cast<Message *>(frame.data());
       suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) ==
-          (pairVersion >= 1 && pairVersion <= 3), "neuron_registration_pair_capability_versions");
+          (pairVersion >= 1 && pairVersion <= 4), "neuron_registration_pair_capability_versions");
     }
     for (uint8_t purposeVersion : {uint8_t(0), uint8_t(1), uint8_t(2), uint8_t(3), uint8_t(4)}) {
       frame.clear();
       Message::construct(frame, NeuronTopic::registration, int64_t(101), "kernel"_ctv, "os"_ctv, "version"_ctv,
           true, "0123456789abcdef"_ctv, uint8_t(1), uint8_t(2), uint8_t(1), uint8_t(1), purposeVersion);
       message = reinterpret_cast<Message *>(frame.data());
-      suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) == (purposeVersion == 2 || purposeVersion == 3),
+      suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) == (purposeVersion == 2 || purposeVersion == 3 || purposeVersion == 4),
           "neuron_registration_purpose_capability_versions_after_lifecycle");
-      if (purposeVersion == 2 || purposeVersion == 3) {
+      if (purposeVersion == 2 || purposeVersion == 3 || purposeVersion == 4) {
         frame.clear();
         Message::construct(frame, NeuronTopic::registration, int64_t(101), "kernel"_ctv, "os"_ctv, "version"_ctv,
             true, "0123456789abcdef"_ctv, uint8_t(1), uint8_t(2), uint8_t(1), uint8_t(1), purposeVersion, uint8_t(1));

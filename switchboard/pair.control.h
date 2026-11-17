@@ -64,7 +64,7 @@ static inline bool switchboardPairControlPrivateDiscoveryAllowed(
     const ProdigyLocalClusterPairControlProjection& projection, uint128_t pairUUID,
     uint64_t rootGeneration, uint128_t peerClusterUUID, bool outgoing)
 {
-  if (projection.protocolVersion != ProdigyLocalClusterPairControlProjection::privateDiscoveryVersion ||
+  if (projection.protocolVersion < ProdigyLocalClusterPairControlProjection::privateDiscoveryVersion ||
       pairUUID == 0 || rootGeneration == 0 || peerClusterUUID == 0) return false;
   for (const auto& status : projection.privateDiscoveryStatuses)
     if (status.pairUUID == pairUUID && status.rootGeneration == rootGeneration &&
@@ -72,6 +72,20 @@ static inline bool switchboardPairControlPrivateDiscoveryAllowed(
         (status.phase == ProdigyPairPrivateDiscoveryPhase::active ||
          (!outgoing && status.phase == ProdigyPairPrivateDiscoveryPhase::prepared))) return true;
   return false;
+}
+
+static inline bool switchboardPairControlFederationDiscoveryAllowed(
+    const ProdigyLocalClusterPairControlProjection& projection, uint128_t pairUUID,
+    uint64_t rootGeneration, uint128_t peerClusterUUID)
+{
+  if (projection.protocolVersion != ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion) return false;
+  return std::any_of(projection.privateDiscoveryStatuses.begin(), projection.privateDiscoveryStatuses.end(), [&](const auto& status) {
+    return status.pairUUID == pairUUID && status.rootGeneration == rootGeneration &&
+        status.peerClusterUUID == peerClusterUUID && status.federationDiscoveryActive &&
+        status.phase == ProdigyPairPrivateDiscoveryPhase::active &&
+        status.federationActivationUUID == status.activationUUID &&
+        status.federationPhase == ProdigyPairPrivateDiscoveryPhase::active;
+  });
 }
 
 template <typename Socket>
@@ -230,6 +244,8 @@ class SwitchboardPairControlRuntime final : public RingInterface {
     receipt.withdrawn = true;
     receipt.snapshot = connection.remoteDiscovery;
     receipt.snapshot.records.clear();
+    receipt.snapshot.workloads.clear();
+    receipt.snapshot.routeOffers.clear();
     onDiscoverySnapshot(receipt);
   }
   void emitSessionDisconnect(Connection& connection)
@@ -381,6 +397,12 @@ class SwitchboardPairControlRuntime final : public RingInterface {
     if (!publication) return;
     String payload = {};
     auto snapshot = publication->publication.snapshot;
+    if (snapshot.protocolVersion == ProdigyCousinDiscoverySnapshot::federationVersion &&
+        !switchboardPairControlFederationDiscoveryAllowed(projection, connection.credential.pairUUID,
+            connection.credential.rootGeneration, connection.remote.clusterUUID)) {
+      snapshot.workloads.clear(); snapshot.routeOffers.clear();
+      snapshot.protocolVersion = ProdigyCousinDiscoverySnapshot::privateContainerVersion;
+    }
     if (snapshot.protocolVersion == ProdigyCousinDiscoverySnapshot::privateContainerVersion &&
         !switchboardPairControlPrivateDiscoveryAllowed(projection, connection.credential.pairUUID,
             connection.credential.rootGeneration, connection.remote.clusterUUID, true)) {
@@ -426,10 +448,13 @@ class SwitchboardPairControlRuntime final : public RingInterface {
         (snapshot.protocolVersion == ProdigyCousinDiscoverySnapshot::privateContainerVersion &&
          !switchboardPairControlPrivateDiscoveryAllowed(projection, connection.credential.pairUUID,
              connection.credential.rootGeneration, connection.remote.clusterUUID, false))) return false;
+    if (snapshot.protocolVersion == ProdigyCousinDiscoverySnapshot::federationVersion &&
+        !switchboardPairControlFederationDiscoveryAllowed(projection, connection.credential.pairUUID,
+            connection.credential.rootGeneration, connection.remote.clusterUUID)) return false;
     connection.receivedDiscoverySequence = sequence;
     connection.lastReceiveAt = Time::msSinceBoot();
     connection.remoteDiscovery = snapshot;
-    connection.remoteDiscoveryPresent = !snapshot.records.empty();
+    connection.remoteDiscoveryPresent = prodigyCousinDiscoverySnapshotPresent(snapshot);
     connection.remoteDiscoveryExpiresAt = connection.remoteDiscoveryPresent ?
         connection.lastReceiveAt + ProdigyCousinDiscoveryMaximumAgeMs : 0;
     if (onDiscoverySnapshot)
@@ -441,7 +466,7 @@ class SwitchboardPairControlRuntime final : public RingInterface {
       receipt.projectionGeneration = projection.committedAuthorityGeneration;
       receipt.connectionID = connection.connectionID;
       receipt.sequence = sequence;
-      receipt.withdrawn = snapshot.records.empty();
+      receipt.withdrawn = !connection.remoteDiscoveryPresent;
       receipt.snapshot = std::move(snapshot);
       onDiscoverySnapshot(receipt);
     }
@@ -659,6 +684,8 @@ class SwitchboardPairControlRuntime final : public RingInterface {
       if (publication.expiresAt <= now && !publication.withdrawing)
       {
         publication.publication.snapshot.records.clear();
+        publication.publication.snapshot.workloads.clear();
+        publication.publication.snapshot.routeOffers.clear();
         publication.withdrawing = true;
         publication.expiresAt = now + helloIntervalMs;
       }

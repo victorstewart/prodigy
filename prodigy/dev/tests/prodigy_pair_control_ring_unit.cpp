@@ -755,6 +755,25 @@ static void pairControlPrivateDiscoveryGate(TestSuite& suite)
   projection.protocolVersion = ProdigyLocalClusterPairControlProjection::version;
   suite.expect(!switchboardPairControlPrivateDiscoveryAllowed(projection, 11, 14, 12, true),
       "pair_control_private_legacy_projection_rejected");
+
+  projection.protocolVersion = ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion;
+  projection.privateDiscoveryStatuses[0].activationUUID = 13;
+  projection.privateDiscoveryStatuses[0].phase = ProdigyPairPrivateDiscoveryPhase::active;
+  projection.privateDiscoveryStatuses[0].federationDiscoveryActive = true;
+  suite.expect(!switchboardPairControlFederationDiscoveryAllowed(projection, 11, 14, 12),
+      "pair_control_federation_v4_boolean_cannot_claim_receipted_promotion");
+  projection.protocolVersion = ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion;
+  projection.privateDiscoveryStatuses[0].federationActivationUUID = 13;
+  projection.privateDiscoveryStatuses[0].federationPhase = ProdigyPairPrivateDiscoveryPhase::active;
+  suite.expect(switchboardPairControlPrivateDiscoveryAllowed(projection, 11, 14, 12, true) &&
+      switchboardPairControlFederationDiscoveryAllowed(projection, 11, 14, 12),
+      "pair_control_federation_two_sided_active_allows_private_and_v3_carrier");
+  projection.privateDiscoveryStatuses[0].federationDiscoveryActive = false;
+  projection.privateDiscoveryStatuses[0].federationActivationUUID = 0;
+  projection.privateDiscoveryStatuses[0].federationPhase = ProdigyPairPrivateDiscoveryPhase::none;
+  suite.expect(switchboardPairControlPrivateDiscoveryAllowed(projection, 11, 14, 12, true) &&
+      !switchboardPairControlFederationDiscoveryAllowed(projection, 11, 14, 12),
+      "pair_control_federation_one_sided_activation_rejected_without_breaking_v2_private_discovery");
 }
 
 } // namespace

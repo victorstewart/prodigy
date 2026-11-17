@@ -4,6 +4,7 @@
 #include <string>
 
 #include <prodigy/cousin.route.h>
+#include <prodigy/cousin.federation.h>
 #include <prodigy/cross.cluster.mesh.route.h>
 #include <prodigy/cross.cluster.path.fault.h>
 #include <prodigy/neuron/private.tunnel.bgp.runtime.h>
@@ -311,6 +312,104 @@ static MothershipPairControlServiceTransit validPairControlServiceTransit(
   return transit;
 }
 
+static ProdigyFederatedWorkloadAdvertisement federationAdvertisement(uint16_t applicationID,
+    uint64_t deploymentID, uint16_t groups, bool neverShard, uint128_t workload)
+{
+  ProdigyFederatedWorkloadAdvertisement value = {};
+  value.workloadUUID = workload; value.applicationID = applicationID; value.deploymentID = deploymentID;
+  value.canonicalPlanSHA256 = digest('a'); value.artifactSHA256 = digest('b'); value.artifactBytes = 4096;
+  value.shardGroups = groups; value.neverShard = neverShard;
+  value.seedingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 4);
+  value.siblingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 2);
+  value.cousinPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 3);
+  return value;
+}
+
+static void testFederatedDerivation(TestSuite& suite)
+{
+  const uint128_t pair = 0xfa01, ewr = 0xfa02, lan = 0xfa03, workload = 0xfa04;
+  auto hotEwr = federationAdvertisement(3, (uint64_t(3) << 48) | 1601, 3, false, workload);
+  auto hotLan = federationAdvertisement(3, (uint64_t(3) << 48) | 1713, 3, false, workload);
+  for (uint16_t group = 0; group < 3; ++group) {
+    ProdigyFederatedPermissionPair permissions = {};
+    suite.require(prodigyFederatedDeriveLocalCousinPermissions(pair, ewr, lan, hotEwr, hotLan,
+        ProdigyCousinServicePurpose::statefulCousin, group, permissions) &&
+        permissions.source.logicalWorkloadUUID == workload &&
+        permissions.source.logicalServiceUUID == permissions.destination.logicalServiceUUID &&
+        permissions.source.destinationShardGroup == 0 && permissions.destination.destinationShardGroups == 0 &&
+        permissions.source.authorizedService == MeshServices::constrainPrefixToGroup(hotLan.cousinPrefix, group) &&
+        prodigyLocalCousinServicePermissionValid(permissions.source, false) &&
+        prodigyCousinServicePermissionPeerScopeMatches(permissions.source, permissions.destination),
+        "federation_hot_three_group_reciprocal_permissions");
+    auto durable = permissions.source;
+    durable.acceptedAuthorityGeneration = 7;
+    durable.baselineLogicalCores = 1; durable.baselineMemoryMB = 64; durable.baselineStorageMB = 64;
+    suite.require(prodigyLocalCousinServicePermissionValid(durable) &&
+        prodigyFederatedPermissionIsDerived(durable) &&
+        !prodigyFederatedPermissionIsDerived(permissions.source),
+        "federation_derived_permission_requires_durable_authority_acceptance");
+    auto durableRemote = permissions.destination;
+    durableRemote.acceptedAuthorityGeneration = 7;
+    durableRemote.baselineLogicalCores = 1; durableRemote.baselineMemoryMB = 64; durableRemote.baselineStorageMB = 64;
+    suite.require(prodigyFederatedPermissionIsDerived(durableRemote),
+        "federation_derived_destination_half_is_durable_and_recognized");
+    ProdigyCousinCounterpart counterpart = {};
+    counterpart.permission = permissions.destination; counterpart.containerUUID = 0xfb00 + group;
+    counterpart.shardGroup = group; counterpart.shardGroups = 3; counterpart.service = permissions.destination.authorizedService;
+    counterpart.publicAddress = IPAddress("fd42:4242:3::10", true); counterpart.publicTCPPort = 9443;
+    CousinRouteRecord route = {};
+    suite.require(prodigyFederatedDeriveCousinRoute(permissions, counterpart, 7, 11, 1000, 60000,
+        nullptr, CousinRouteState::active, route) && cousinRouteStructurallyValid(route) &&
+        route.endpointKind == CousinRouteEndpointKind::privateContainer && route.slots == permissions.source.slots,
+        "federation_hot_group_route_has_exact_private_counterpart");
+    CousinRouteRecord withdrawn = {}, fresh = {};
+    suite.require(prodigyFederatedDeriveCousinRouteWithdrawal(route, 2000, CousinRouteState::withdrawn, withdrawn) &&
+        cousinRouteTerminal(withdrawn) &&
+        prodigyFederatedDeriveCousinRoute(permissions, counterpart, 7, 11, 3000, 60000,
+            &withdrawn, CousinRouteState::active, fresh) && fresh.routeUUID != route.routeUUID && fresh.generation == 1,
+        "federation_withdraws_without_counterpart_and_rejoins_as_fresh_incarnation");
+    CousinRouteRecord renewed = {}, retiredAgain = {}, third = {};
+    suite.require(prodigyFederatedDeriveCousinRoute(permissions, counterpart, 7, 11, 4000, 60000,
+        &fresh, CousinRouteState::active, renewed, fresh.routeUUID) &&
+        renewed.generation == fresh.generation + 1 && cousinRouteTransitionAllowed(fresh, renewed) &&
+        prodigyFederatedDeriveCousinRouteWithdrawal(renewed, 5000, CousinRouteState::withdrawn, retiredAgain) &&
+        prodigyFederatedDeriveCousinRoute(permissions, counterpart, 7, 11, 6000, 60000,
+            &retiredAgain, CousinRouteState::active, third, retiredAgain.routeUUID) &&
+        third.routeUUID != renewed.routeUUID && third.routeUUID != route.routeUUID && third.generation == 1,
+        "federation_returning_donor_can_renew_and_return_again");
+    auto replaced = counterpart; ++replaced.containerUUID;
+    CousinRouteRecord replacement = {};
+    suite.require(prodigyFederatedDeriveCousinRoute(permissions, replaced, 7, 11, 1000, 60000,
+        nullptr, CousinRouteState::active, replacement) && replacement.routeUUID != route.routeUUID &&
+        !prodigyFederatedDeriveCousinRoute(permissions, replaced, 7, 11, 1000, 60000,
+            &route, CousinRouteState::active, replacement),
+        "federation_endpoint_replacement_gets_distinct_route_without_overwriting_manual_scope");
+  }
+  auto pulseEwr = federationAdvertisement(2, (uint64_t(2) << 48) | 1601, 1, true, workload + 1);
+  auto pulseLan = federationAdvertisement(2, (uint64_t(2) << 48) | 1713, 1, true, workload + 1);
+  ProdigyFederatedPermissionPair sibling = {};
+  suite.require(prodigyFederatedDeriveLocalCousinPermissions(pair, ewr, lan, pulseEwr, pulseLan,
+      ProdigyCousinServicePurpose::sibling, 0, sibling) &&
+      sibling.source.localCousinServicePrefix == MeshRegistry::Pulse::siblings &&
+      sibling.destination.authorizedService == MeshServices::constrainPrefixToGroup(MeshRegistry::Pulse::siblings, 0),
+      "federation_unsharded_sibling_uses_exact_role");
+  auto durableSibling = sibling.source;
+  durableSibling.acceptedAuthorityGeneration = 7;
+  durableSibling.baselineLogicalCores = 1; durableSibling.baselineMemoryMB = 64; durableSibling.baselineStorageMB = 64;
+  suite.require(prodigyFederatedPermissionIsDerived(durableSibling),
+      "federation_unsharded_sibling_durable_permission_is_recognized");
+  auto mismatch = hotLan; mismatch.shardGroups = 2;
+  suite.require(!prodigyFederatedDeriveLocalCousinPermissions(pair, ewr, lan, hotEwr, mismatch,
+      ProdigyCousinServicePurpose::seeding, 2, sibling),
+      "federation_rejects_topology_mismatch");
+  mismatch = hotLan; mismatch.canonicalPlanSHA256 = digest('z');
+  suite.require(!prodigyFederatedWorkloadAdvertisementValid(mismatch),
+      "federation_rejects_noncanonical_advertisement_hash");
+  auto manual = durableSibling; ++manual.permissionUUID;
+  suite.require(!prodigyFederatedPermissionIsDerived(manual),
+      "federation_never_treats_manual_permission_identity_as_derived");
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -330,6 +429,7 @@ int main(void)
   static_assert(MeshRegistry::Pulse::seeding == MeshServices::generateStatefulService(2, 4));
   static_assert(MeshRegistry::Radar::seeding == MeshServices::generateStatefulService(5, 4));
   static_assert(MeshRegistry::Pulse::seeders == MeshRegistry::Pulse::seeding);
+  testFederatedDerivation(suite);
   for (uint16_t app : {2, 5}) {
     const uint64_t canonical = app == 2 ? MeshRegistry::Pulse::seeding : MeshRegistry::Radar::seeding;
     const uint64_t legacy = app == 2 ? MeshRegistry::Pulse::legacySeedingSlot3 : MeshRegistry::Radar::legacySeedingSlot3;
@@ -641,6 +741,18 @@ int main(void)
       auto wrong = graph; wrong.localCousinServicePrefix = wrong.peerCousinServicePrefix = prodigyCousinClientAuthorityPrefix(app);
       wrong.authorizedService = MeshServices::constrainPrefixToGroup(wrong.peerCousinServicePrefix, 0);
       suite.require(!prodigyLocalCousinServicePermissionValid(wrong), "graph_nonclient_purpose_cannot_authorize_clients");
+      if (purpose == ProdigyCousinServicePurpose::sibling) {
+        wrong = graph; wrong.localCousinServicePrefix = wrong.peerCousinServicePrefix =
+            app == MeshRegistry::Pulse::applicationID ? MeshRegistry::Pulse::seeding : MeshRegistry::Radar::seeding;
+        wrong.authorizedService = MeshServices::constrainPrefixToGroup(wrong.peerCousinServicePrefix, 0);
+        suite.require(!prodigyLocalCousinServicePermissionValid(wrong),
+            "graph_sibling_permission_cannot_authorize_seeding_role");
+        wrong = graph; wrong.localCousinServicePrefix = wrong.peerCousinServicePrefix =
+            app == MeshRegistry::Pulse::applicationID ? MeshRegistry::Pulse::legacySeedingSlot3 : MeshRegistry::Radar::legacySeedingSlot3;
+        wrong.authorizedService = MeshServices::constrainPrefixToGroup(wrong.peerCousinServicePrefix, 0);
+        suite.require(!prodigyLocalCousinServicePermissionValid(wrong),
+            "graph_sibling_permission_cannot_authorize_legacy_seeding_alias");
+      }
       wrong = graph; wrong.purpose = purpose == ProdigyCousinServicePurpose::sibling ? ProdigyCousinServicePurpose::seeding : ProdigyCousinServicePurpose::sibling;
       suite.require(!prodigyLocalCousinServicePermissionValid(wrong), "graph_purpose_cannot_authorize_another_nonclient_role");
       wrong = graph; wrong.destinationShardGroups = 2;
@@ -653,6 +765,15 @@ int main(void)
       }
     }
   }
+  auto genericSibling = purposePermission(ProdigyCousinServicePurpose::sibling);
+  genericSibling.localApplicationID = genericSibling.peerApplicationID = 42;
+  genericSibling.localDeploymentID = uint64_t(42) << 48 | 1;
+  genericSibling.peerDeploymentID = uint64_t(42) << 48 | 2;
+  genericSibling.localCousinServicePrefix = genericSibling.peerCousinServicePrefix =
+      prodigyRuntimeStatefulServicePrefix(42, 11);
+  genericSibling.authorizedService = MeshServices::constrainPrefixToGroup(genericSibling.peerCousinServicePrefix, 0);
+  suite.require(prodigyLocalCousinServicePermissionValid(genericSibling),
+      "generic_plan_authorized_sibling_remains_valid_outside_registered_graph_roles");
   for (uint16_t app : {3, 4}) for (uint16_t group = 0; group < 3; ++group) {
     auto seed = purposePermission(ProdigyCousinServicePurpose::seeding, true, app, group, 3);
     seed.localApplicationID = seed.peerApplicationID = app;
@@ -732,6 +853,78 @@ int main(void)
   suite.require(prodigyCousinDiscoverySnapshotValid(privateDiscovery), "private_discovery_requires_v2");
   privateDiscovery.records[0].publicTCPPort++;
   suite.require(!prodigyCousinDiscoverySnapshotValid(privateDiscovery), "private_discovery_requires_service_port");
+  auto federatedDiscovery = validCousinDiscoverySnapshot();
+  federatedDiscovery.protocolVersion = ProdigyCousinDiscoverySnapshot::federationVersion;
+  ProdigyFederatedWorkloadAdvertisement workload = {};
+  workload.workloadUUID = 0x801; workload.applicationID = 7; workload.deploymentID = 0x7000000000001;
+  workload.canonicalPlanSHA256 = digest('d'); workload.artifactSHA256 = digest('e'); workload.artifactBytes = 4096;
+  workload.shardGroups = 3; workload.seedingPrefix = MeshServices::generateStatefulService(7, 4);
+  workload.siblingPrefix = MeshServices::generateStatefulService(7, 2);
+  workload.cousinPrefix = MeshServices::generateStatefulService(7, 3);
+  federatedDiscovery.workloads.push_back(workload);
+  CousinRouteRecord offer = validRoute(0x802, 0x803);
+  offer.version = 3; offer.pairUUID = federatedDiscovery.pairUUID;
+  offer.logicalWorkloadUUID = workload.workloadUUID; offer.sourceClusterUUID = federatedDiscovery.sourceClusterUUID;
+  offer.destinationClusterUUID = federatedDiscovery.peerClusterUUID; offer.sourceApplicationID = workload.applicationID;
+  offer.destinationApplicationID = workload.applicationID; offer.sourceCousinServicePrefix = workload.seedingPrefix;
+  offer.destinationCousinServicePrefix = workload.seedingPrefix; offer.destinationRoutablePrefixUUID = 0;
+  offer.destinationPublicAddress = IPAddress("fd42:4242:4242:2::55", true); offer.destinationCIDR = 128;
+  offer.endpointKind = CousinRouteEndpointKind::privateContainer; offer.keyEpoch = federatedDiscovery.keyEpoch;
+  offer.rootGeneration = federatedDiscovery.rootGeneration;
+  federatedDiscovery.routeOffers.push_back(offer);
+  suite.require(prodigyCousinDiscoverySnapshotValid(federatedDiscovery),
+                "cousin_discovery_federation_v3_binds_workload_and_private_route_offer");
+  auto excessiveFederatedGroups = federatedDiscovery;
+  excessiveFederatedGroups.workloads[0].shardGroups = nStatefulServiceGroupSlots - 1;
+  suite.require(!prodigyCousinDiscoverySnapshotValid(excessiveFederatedGroups),
+                "cousin_discovery_federation_rejects_reserved_shard_group_count");
+  auto duplicateFederatedWorkload = federatedDiscovery; duplicateFederatedWorkload.workloads.push_back(workload);
+  suite.require(!prodigyCousinDiscoverySnapshotValid(duplicateFederatedWorkload),
+                "cousin_discovery_federation_rejects_duplicate_workload_identity");
+  auto wrongOfferEpoch = federatedDiscovery; ++wrongOfferEpoch.routeOffers[0].keyEpoch;
+  suite.require(!prodigyCousinDiscoverySnapshotValid(wrongOfferEpoch),
+                "cousin_discovery_federation_rejects_route_offer_outside_pair_epoch");
+  auto broadOffer = federatedDiscovery;
+  broadOffer.routeOffers[0].sourceCousinServicePrefix = MeshServices::generateStatefulService(7, 5);
+  broadOffer.routeOffers[0].destinationCousinServicePrefix = broadOffer.routeOffers[0].sourceCousinServicePrefix;
+  suite.require(cousinRouteStructurallyValid(broadOffer.routeOffers[0]) &&
+                    !prodigyCousinDiscoverySnapshotValid(broadOffer),
+                "cousin_discovery_federation_rejects_offer_outside_advertised_prefixes");
+  auto terminalOffer = federatedDiscovery;
+  terminalOffer.routeOffers[0].state = CousinRouteState::withdrawn;
+  terminalOffer.routeOffers[0].withdrawalGeneration = terminalOffer.routeOffers[0].generation;
+  terminalOffer.routeOffers[0].withdrawnAtMs = terminalOffer.routeOffers[0].issuedAtMs;
+  suite.require(prodigyCousinDiscoverySnapshotValid(terminalOffer),
+                "cousin_discovery_federation_carries_authenticated_terminal_route_tombstone");
+  auto retiredAdvertisementTombstone = terminalOffer;
+  retiredAdvertisementTombstone.workloads.clear();
+  suite.require(prodigyCousinDiscoverySnapshotValid(retiredAdvertisementTombstone),
+                "cousin_discovery_federation_carries_terminal_offer_after_workload_retirement");
+  auto catalog = federatedDiscovery;
+  catalog.records.clear(); catalog.routeOffers.clear();
+  suite.require(prodigyCousinDiscoverySnapshotPresent(catalog), "federation_first_plan_advertises_before_permissions_exist");
+  catalog.workloads.clear();
+  suite.require(prodigyCousinDiscoverySnapshotPresent(catalog), "federation_empty_catalog_withdraws_last_workload");
+  catalog.protocolVersion = ProdigyCousinDiscoverySnapshot::privateContainerVersion;
+  suite.require(!prodigyCousinDiscoverySnapshotPresent(catalog), "legacy_empty_catalog_remains_a_withdrawal");
+  auto staleTerminalOffer = terminalOffer; staleTerminalOffer.routeOffers[0].generation--;
+  staleTerminalOffer.routeOffers[0].withdrawalGeneration = staleTerminalOffer.routeOffers[0].generation;
+  suite.require(!prodigyCousinDiscoveryRouteOfferTransitionValid(federatedDiscovery,
+                                                                   federatedDiscovery.routeOffers[0],
+                                                                   staleTerminalOffer.routeOffers[0]),
+                "cousin_discovery_federation_rejects_stale_terminal_route_tombstone");
+  String legacyDiscoveryBytes = {}, legacyDiscoveryWithIgnoredFields = {};
+  auto legacyWithIgnoredFields = validCousinDiscoverySnapshot(); legacyWithIgnoredFields.workloads.push_back(workload);
+  suite.require(BitseryEngine::serialize(legacyDiscoveryBytes, discovery) &&
+                    BitseryEngine::serialize(legacyDiscoveryWithIgnoredFields, legacyWithIgnoredFields) &&
+                    legacyDiscoveryBytes == legacyDiscoveryWithIgnoredFields,
+                "cousin_discovery_v1_bytes_remain_identical_when_v3_fields_are_populated");
+  String federatedDiscoveryBytes = {}; ProdigyCousinDiscoverySnapshot decodedFederatedDiscovery = {};
+  suite.require(BitseryEngine::serialize(federatedDiscoveryBytes, federatedDiscovery) &&
+                    BitseryEngine::deserializeSafe(federatedDiscoveryBytes, decodedFederatedDiscovery) &&
+                    prodigyCousinDiscoverySnapshotValid(decodedFederatedDiscovery) &&
+                    decodedFederatedDiscovery.workloads.size() == 1 && decodedFederatedDiscovery.routeOffers.size() == 1,
+                "cousin_discovery_federation_v3_roundtrips_bounded_authenticated_fields");
   suite.require(prodigyCousinCounterpartMatchesPermission(discovery.records[0], permission, 3),
                 "cousin_discovery_matches_asymmetric_source_permission_at_owned_slot");
   auto malformedCounterpart = discovery.records[0];

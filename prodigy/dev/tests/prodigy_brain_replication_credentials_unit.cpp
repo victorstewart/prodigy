@@ -41117,6 +41117,30 @@ static void testClusterPairEpochOperationCodec(TestSuite& suite)
   decoded.privateDiscoveryActivationUUID = 0;
   suite.expect(!prodigyClusterPairEnrollmentOperationValid(decoded, enrollment, 11),
                "cluster_pair_private_discovery_rejects_unbound_activation");
+  // An old v5 carrier selection remains a valid private-discovery record, but
+  // is deliberately not a federation completion receipt.
+  operation.protocolVersion = ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion;
+  operation.privateDiscoveryActivationUUID = enrollment.operationUUID;
+  operation.privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::active;
+  operation.privateDiscoveryTransitionGeneration = 11;
+  encoded.clear(); decoded = {};
+  suite.expect(prodigyClusterPairEnrollmentOperationValid(operation, enrollment, 11) &&
+                   BitseryEngine::serialize(encoded, operation) > 0 && BitseryEngine::deserializeSafe(encoded, decoded) &&
+                   decoded.protocolVersion == ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion &&
+                   decoded.federationDiscoveryActivationUUID == 0 &&
+                   decoded.federationDiscoveryPhase == ProdigyPairPrivateDiscoveryPhase::none,
+               "cluster_pair_private_v4_preserves_active_without_federation_receipt");
+  operation.protocolVersion = ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion;
+  operation.federationDiscoveryActivationUUID = enrollment.operationUUID;
+  operation.federationDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::active;
+  operation.federationDiscoveryTransitionGeneration = 11;
+  encoded.clear(); decoded = {};
+  suite.expect(prodigyClusterPairEnrollmentOperationValid(operation, enrollment, 11) &&
+                   BitseryEngine::serialize(encoded, operation) > 0 && BitseryEngine::deserializeSafe(encoded, decoded) &&
+                   decoded.federationDiscoveryActivationUUID == enrollment.operationUUID &&
+                   decoded.federationDiscoveryPhase == ProdigyPairPrivateDiscoveryPhase::active &&
+                   prodigyClusterPairEnrollmentOperationValid(decoded, enrollment, 11),
+               "cluster_pair_federation_v5_receipt_preserves_active_promotion");
   ProdigyClusterPairEnrollmentResponse receipt = {};
   receipt.protocolVersion = ProdigyClusterPairEnrollmentResponse::capabilityVersion;
   receipt.success = receipt.found = receipt.qualified = receipt.initialProjectionDelivered = true;
@@ -41129,6 +41153,18 @@ static void testClusterPairEpochOperationCodec(TestSuite& suite)
   receipt.privateDiscoveryProjectionAcknowledged = false;
   suite.expect(!prodigyPairPrivateDiscoveryTransitionAcknowledged(receipt, enrollment.operationUUID, ProdigyPairPrivateDiscoveryPhase::prepared),
                "cluster_pair_private_discovery_requires_actual_projection_ack");
+  receipt.protocolVersion = ProdigyClusterPairEnrollmentResponse::federationCapabilityVersion;
+  receipt.privateDiscoveryProjectionAcknowledged = true; receipt.privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::active;
+  receipt.federationDiscoverySupported = true;
+  suite.expect(!prodigyPairFederationDiscoveryTransitionAcknowledged(receipt, enrollment.operationUUID, ProdigyPairPrivateDiscoveryPhase::active),
+               "cluster_pair_federation_v3_requires_explicit_active_receipt");
+  receipt.protocolVersion = ProdigyClusterPairEnrollmentResponse::federationCapabilityVersion;
+  receipt.privateDiscoveryProjectionAcknowledged = true; receipt.privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::active;
+  receipt.federationDiscoverySupported = true; receipt.federationDiscoveryActivationUUID = enrollment.operationUUID;
+  receipt.federationDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::active;
+  receipt.federationDiscoveryProjectionAcknowledged = true;
+  suite.expect(prodigyPairFederationDiscoveryTransitionAcknowledged(receipt, enrollment.operationUUID, ProdigyPairPrivateDiscoveryPhase::active),
+               "cluster_pair_federation_receipt_requires_explicit_active_promotion");
 }
 
 static void testTransportCredentialDerivationSymmetry(TestSuite& suite)
@@ -44871,6 +44907,490 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         permissionBrain.cousinDiscoveryReceipts.front().observedAtMs = Time::msSinceBoot() - ProdigyCousinDiscoveryMaximumAgeMs - 1;
       suite.expect(permissionBrain.queryCousinCounterparts({1, permission.permissionUUID, 3}).records.empty(),
                    "cousin_discovery_owner_expires_remote_receipts");
+      {
+        // Controller-offline federation: authenticated discovery is the only
+        // input after the two sites have introduced their current plans.
+        const auto savedAuthority = permissionBrain.masterAuthorityRuntimeState;
+        const bool savedAuthorityDurable = permissionBrain.masterAuthorityRuntimeStateDurable;
+        const uint64_t savedDurableAuthorityGeneration = permissionBrain.durableMasterAuthorityRuntimeStateGeneration;
+        const uint32_t savedAuthorityPersistencePending = permissionBrain.masterAuthorityPersistencePending;
+        const bool savedHoldRuntimePersistence = permissionBrain.holdRuntimePersistence;
+        const auto savedPendingRuntimePersistence = permissionBrain.pendingRuntimePersistence;
+        const auto savedAuthorityReplicationByPeer = permissionBrain.masterAuthorityReplicationByPeer;
+        const auto savedCaches = permissionBrain.cousinDiscoveryReceipts;
+        const auto savedMasqueReadiness = permissionBrain.crossClusterMasqueReadinessReceipts;
+        const auto savedBGPReadiness = permissionBrain.crossClusterPrivateBGPReadinessReceipts;
+        const auto savedPlan = live.plan;
+        const auto savedGroups = live.nShardGroups;
+        const auto savedTarget = live.nTargetBase;
+        const auto savedByApp = permissionBrain.deploymentsByApp;
+        const auto savedDeployments = permissionBrain.deployments;
+        struct SavedFederationCarrier {
+          bool machineMember, neuronMember, indexedMachine, ready, projectionCapable, cousinCapable;
+          Machine *indexedValue;
+          uint8_t cousinVersion; uint32_t projectionVersion; uint64_t projectionGeneration;
+          String fingerprint, acknowledgedFingerprint;
+        };
+        std::array<Machine *, 3> federationCarriers = {&selfMachine, &peerAMachine, &peerBMachine};
+        std::array<SavedFederationCarrier, 3> savedFederationCarriers = {};
+        for (size_t index = 0; index < federationCarriers.size(); ++index) {
+          auto *machine = federationCarriers[index]; auto& neuron = machine->neuron;
+          const auto indexed = permissionBrain.machinesByUUID.find(machine->uuid);
+          savedFederationCarriers[index] = {permissionBrain.machines.contains(machine), permissionBrain.neurons.contains(&neuron),
+              indexed != permissionBrain.machinesByUUID.end(),
+              machine->runtimeReady, neuron.clusterPairProjectionCapable, neuron.cousinDiscoveryCapable,
+              indexed != permissionBrain.machinesByUUID.end() ? indexed->second : nullptr,
+              neuron.cousinDiscoveryVersion, neuron.clusterPairProjectionVersion, neuron.clusterPairProjectionGeneration,
+              neuron.clusterPairProjectionFingerprint, neuron.clusterPairProjectionAcknowledgedFingerprint};
+          machine->runtimeReady = true; neuron.clusterPairProjectionCapable = true; neuron.cousinDiscoveryCapable = true;
+          neuron.cousinDiscoveryVersion = 4;
+          neuron.clusterPairProjectionVersion = ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion;
+          permissionBrain.machines.insert(machine); permissionBrain.neurons.insert(&neuron);
+          permissionBrain.machinesByUUID.insert_or_assign(machine->uuid, machine);
+        }
+        // Federation is an explicit v5 receipt and v4 projection carrier.
+        // Keep the surrounding v1/v2 discovery fixture intact by changing the
+        // carrier only inside this controller-offline exercise.
+        auto& federationOperation = permissionBrain.masterAuthorityRuntimeState.clusterPairEnrollmentOperations.front();
+        federationOperation.protocolVersion = ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion;
+        federationOperation.privateDiscoveryActivationUUID = federationOperation.operationUUID;
+        federationOperation.privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::active;
+        federationOperation.privateDiscoveryTransitionGeneration = permissionBrain.masterAuthorityRuntimeState.generation;
+        federationOperation.federationDiscoveryActivationUUID = federationOperation.operationUUID;
+        federationOperation.federationDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::active;
+        federationOperation.federationDiscoveryTransitionGeneration = permissionBrain.masterAuthorityRuntimeState.generation;
+        for (BrainView *peer : {&permissionPeerA, &permissionPeerB}) {
+          String capabilityFrame = {};
+          permissionBrain.brainHandler(peer, buildBrainMessage(capabilityFrame, BrainTopic::acknowledgeCapabilities,
+              uint64_t(2 | 32 | 64 | 256 | 512 | 1024 | 8192 | 32768 | 65536 | 524288)));
+        }
+        suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+                      "federated_runtime_qualifies_v3_permission_and_federation_carrier_quorum");
+        constexpr uint16_t federationApplicationID = MeshRegistry::Hot::applicationID;
+        live.plan.config.applicationID = federationApplicationID;
+        live.plan.config.type = ApplicationType::stateful;
+        live.plan.stateful.federatedWorkloadUUID = 0x9cf001;
+        live.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+        live.plan.stateful.neverShard = false;
+        live.plan.stateful.clientPrefix = MeshServices::generateStatefulService(federationApplicationID, 1);
+        live.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(federationApplicationID, 2);
+        live.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(federationApplicationID, 3);
+        live.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(federationApplicationID, 4);
+        live.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(federationApplicationID, 5);
+        live.nShardGroups = 3; live.nTargetBase = 1;
+        permissionBrain.deploymentsByApp.erase(savedPlan.config.applicationID);
+        permissionBrain.deploymentsByApp.insert_or_assign(live.plan.config.applicationID, &live);
+        permissionBrain.deployments.erase(savedPlan.config.deploymentID());
+        permissionBrain.deployments.insert_or_assign(live.plan.config.deploymentID(), &live);
+        permissionBrain.cousinDiscoveryReceipts.clear();
+        ProdigyLocalClusterPairControlProjection federationProjection = {};
+        String federationFingerprint = {};
+        suite.require(permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, federationProjection, federationFingerprint),
+                      "federated_runtime_builds_negotiated_v4_carrier_projection");
+        selfMachine.neuron.clusterPairProjectionGeneration = federationProjection.committedAuthorityGeneration;
+        selfMachine.neuron.clusterPairProjectionFingerprint = federationFingerprint;
+        selfMachine.neuron.clusterPairProjectionAcknowledgedFingerprint = federationFingerprint;
+        for (size_t index = 1; index < federationCarriers.size(); ++index) {
+          auto *machine = federationCarriers[index];
+          ProdigyLocalClusterPairControlProjection projection = {}; String fingerprint = {};
+          suite.require(permissionBrain.buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint),
+                        "federated_runtime_builds_each_pair_endpoint_carrier_projection");
+          machine->neuron.clusterPairProjectionGeneration = projection.committedAuthorityGeneration;
+          machine->neuron.clusterPairProjectionFingerprint = fingerprint;
+          machine->neuron.clusterPairProjectionAcknowledgedFingerprint = fingerprint;
+        }
+        auto gateway = makeGatewayReadinessReplayAuthority();
+        const auto& federationPair = permissionBrain.masterAuthorityRuntimeState.clusterPairEnrollments.front();
+        gateway.pairUUID = federationPair.pairUUID; gateway.pairOperationUUID = federationPair.operationUUID;
+        gateway.localClusterUUID = clusterUUID; gateway.peerClusterUUID = federationPair.peerClusterUUID;
+        gateway.localMachineUUID = selfMachine.uuid; gateway.peerMachineUUID = cacheRemote.nodeUUID;
+        gateway.pairAuthorityGeneration = federationPair.localAuthorityGeneration;
+        gateway.keyGeneration = federationPair.agreedKeyEpoch;
+        suite.require(prodigyDeriveCrossClusterMasquePrivateBGPTuple(gateway),
+                      "federated_runtime_derives_private_ipv6_bgp_gateway_scope");
+        gateway.privateSessionCredentialSHA256 = gateway.artifactSHA256;
+        permissionBrain.masterAuthorityRuntimeState.crossClusterMasqueGatewayAuthorities = {gateway};
+        ProdigyCrossClusterMasqueGatewayReadiness masque = {};
+        masque.pairUUID = gateway.pairUUID; masque.localClusterUUID = clusterUUID; masque.localMachineUUID = selfMachine.uuid;
+        masque.keyEpoch = gateway.keyGeneration; masque.authorityGeneration = gateway.pairAuthorityGeneration;
+        masque.gatewayGeneration = gateway.generation; masque.authenticatedMasqueQUICReady = true;
+        ProdigyCrossClusterPrivateBGPReadiness bgp = {};
+        bgp.scope.pairUUID = gateway.pairUUID; bgp.scope.operationUUID = gateway.pairOperationUUID;
+        bgp.scope.keyEpoch = gateway.keyGeneration; bgp.scope.tunnelSlot = gateway.tunnelSlot;
+        bgp.scope.clusterUUID = gateway.localClusterUUID; bgp.scope.machineUUID = gateway.localMachineUUID;
+        bgp.scope.authorityGeneration = gateway.pairAuthorityGeneration; bgp.scope.gatewayGeneration = gateway.generation;
+        bgp.peerMachineUUID = gateway.peerMachineUUID; bgp.localSitePrefix = gateway.localSitePrefix;
+        bgp.peerSitePrefix = gateway.peerSitePrefix;
+        bgp.localSitePrefixAnnounced = bgp.sessionEstablished = bgp.peerSitePrefixImported = bgp.switchboardFallbackInstalled = true;
+        String readinessBytes = {}, readinessFrame = {};
+        BitseryEngine::serialize(readinessBytes, masque);
+        permissionBrain.neuronHandler(&selfMachine.neuron, buildNeuronMessage(readinessFrame,
+            NeuronTopic::crossClusterMasqueGatewayReadinessReceipt, readinessBytes));
+        readinessBytes.clear(); readinessFrame.clear(); BitseryEngine::serialize(readinessBytes, bgp);
+        permissionBrain.neuronHandler(&selfMachine.neuron, buildNeuronMessage(readinessFrame,
+            NeuronTopic::crossClusterPrivateBGPReadinessReceipt, readinessBytes));
+        suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+                      "federated_runtime_qualifies_ready_private_gateway_authority");
+        // Authority acknowledgement refreshes the carrier observation.  Replay
+        // the authenticated readiness receipts through the normal neuron owner
+        // only after that durable authority transition, as a real gateway does.
+        readinessBytes.clear(); readinessFrame.clear(); BitseryEngine::serialize(readinessBytes, masque);
+        permissionBrain.neuronHandler(&selfMachine.neuron, buildNeuronMessage(readinessFrame,
+            NeuronTopic::crossClusterMasqueGatewayReadinessReceipt, readinessBytes));
+        readinessBytes.clear(); readinessFrame.clear(); BitseryEngine::serialize(readinessBytes, bgp);
+        permissionBrain.neuronHandler(&selfMachine.neuron, buildNeuronMessage(readinessFrame,
+            NeuronTopic::crossClusterPrivateBGPReadinessReceipt, readinessBytes));
+        // The durable gateway authority participates in the carrier
+        // projection. Refresh every endpoint before accepting the first
+        // authenticated federation receipt.
+        for (auto *machine : federationCarriers) {
+          ProdigyLocalClusterPairControlProjection projection = {}; String fingerprint = {};
+          suite.require(permissionBrain.buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint),
+                        "federated_runtime_refreshes_carrier_after_gateway_authority");
+          machine->neuron.clusterPairProjectionGeneration = projection.committedAuthorityGeneration;
+          machine->neuron.clusterPairProjectionFingerprint = fingerprint;
+          machine->neuron.clusterPairProjectionAcknowledgedFingerprint = fingerprint;
+          if (machine == &selfMachine) federationProjection = projection;
+        }
+        ProdigyCousinDiscoverySnapshot localFederated = {};
+        suite.require(permissionBrain.buildCousinDiscoverySnapshot(cacheCredential.pairUUID, localFederated, true) &&
+                          permissionBrain.appendFederatedDiscovery(localFederated) &&
+                          localFederated.workloads.size() == 1,
+                      "federated_runtime_introduction_materializes_current_local_advertisement");
+        if (!localFederated.workloads.empty()) {
+          // A sibling fanout is an explicit all-master federation feature;
+          // the separately registered Hot/Cold KV cohorts retain their
+          // stateful-cousin ownership and cannot broaden it.
+          auto siblingLocal = localFederated.workloads.front();
+          siblingLocal.workloadUUID = 0x9cf0f1;
+          siblingLocal.applicationID = MeshRegistry::Pulse::applicationID;
+          siblingLocal.deploymentID = (uint64_t(siblingLocal.applicationID) << 48) | 0x9cf0;
+          siblingLocal.shardGroups = 1; siblingLocal.neverShard = true;
+          siblingLocal.seedingPrefix = MeshRegistry::Pulse::seeding;
+          siblingLocal.siblingPrefix = MeshRegistry::Pulse::siblings;
+          siblingLocal.cousinPrefix = prodigyRuntimeStatefulServicePrefix(siblingLocal.applicationID, 3);
+          auto siblingRemote = siblingLocal;
+          siblingRemote.deploymentID = (uint64_t(siblingRemote.applicationID) << 48) | 0x9cf1;
+          siblingRemote.canonicalPlanSHA256.assign("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"_ctv);
+          siblingRemote.artifactSHA256.assign("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"_ctv);
+          ProdigyFederatedPermissionPair siblingPermissions = {};
+          suite.require(prodigyFederatedDeriveLocalCousinPermissions(cacheCredential.pairUUID, clusterUUID,
+                            cacheRemote.clusterUUID, siblingLocal, siblingRemote,
+                            ProdigyCousinServicePurpose::sibling, 0, siblingPermissions),
+                        "federated_sibling_fanout_derives_exact_private_permission");
+          ApplicationDeployment siblingDeployment = {};
+          siblingDeployment.plan.config.applicationID = siblingLocal.applicationID;
+          siblingDeployment.plan.config.versionID = siblingLocal.deploymentID & UINT64_C(0x0000ffffffffffff);
+          siblingDeployment.plan.isStateful = true;
+          siblingDeployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+          siblingDeployment.plan.stateful.federatedWorkloadUUID = siblingLocal.workloadUUID;
+          siblingDeployment.plan.stateful.siblingPrefix = siblingLocal.siblingPrefix;
+          ContainerView siblingContainer = {};
+          siblingContainer.deploymentID = siblingLocal.deploymentID;
+          auto durableSiblingPermission = siblingPermissions.source;
+          durableSiblingPermission.acceptedAuthorityGeneration = 1;
+          durableSiblingPermission.baselineLogicalCores = 1;
+          durableSiblingPermission.baselineMemoryMB = 64;
+          durableSiblingPermission.baselineStorageMB = 64;
+          suite.expect(permissionBrain.federatedAllWriterSiblingPool(siblingContainer, siblingDeployment, durableSiblingPermission),
+                       "federated_sibling_fanout_requires_derived_opted_in_all_master_workload");
+          auto remoteWorkload = localFederated.workloads.front();
+          remoteWorkload.deploymentID = (uint64_t(remoteWorkload.applicationID) << 48) | 0x991;
+          remoteWorkload.canonicalPlanSHA256.assign("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv);
+          remoteWorkload.artifactSHA256.assign("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"_ctv);
+          ProdigyFederatedPermissionPair expected = {};
+          suite.require(prodigyFederatedDeriveLocalCousinPermissions(cacheCredential.pairUUID, clusterUUID,
+                            cacheRemote.clusterUUID, localFederated.workloads.front(), remoteWorkload,
+                            ProdigyCousinServicePurpose::statefulCousin, 0, expected),
+                        "federated_runtime_derives_matching_local_and_remote_permission_halves");
+          ContainerView independentKVContainer = {};
+          independentKVContainer.deploymentID = localFederated.workloads.front().deploymentID;
+          suite.expect(!permissionBrain.federatedAllWriterSiblingPool(independentKVContainer, live, expected.source),
+                       "federated_sibling_fanout_does_not_broaden_registered_independent_kv_cohorts");
+          ProdigyFederatedPermissionPair expectedSeed = {};
+          suite.require(prodigyFederatedDeriveLocalCousinPermissions(cacheCredential.pairUUID, clusterUUID,
+                            cacheRemote.clusterUUID, localFederated.workloads.front(), remoteWorkload,
+                            ProdigyCousinServicePurpose::seeding, 0, expectedSeed) &&
+                          expectedSeed.source.localCousinServicePrefix == MeshRegistry::Hot::seeding &&
+                          prodigyCousinPermissionPlanServiceMatches(expectedSeed.source, live.plan),
+                        "federated_runtime_derives_hot_group_zero_seed_service");
+          ProdigyCousinDiscoverySnapshot remoteFederated = {};
+          remoteFederated.protocolVersion = ProdigyCousinDiscoverySnapshot::federationVersion;
+          remoteFederated.pairUUID = cacheCredential.pairUUID; remoteFederated.sourceClusterUUID = cacheRemote.clusterUUID;
+          remoteFederated.peerClusterUUID = clusterUUID; remoteFederated.rootGeneration = cacheCredential.rootGeneration;
+          remoteFederated.keyEpoch = cacheCredential.keyEpoch; remoteFederated.authorityGeneration = 9;
+          remoteFederated.workloads.push_back(remoteWorkload);
+          auto counterpart = remoteCounterpart;
+          counterpart.permission = expected.destination; counterpart.permission.acceptedAuthorityGeneration = remoteFederated.authorityGeneration;
+          counterpart.permission.baselineLogicalCores = 1; counterpart.permission.baselineMemoryMB = 64;
+          counterpart.permission.baselineStorageMB = 64;
+          counterpart.containerUUID = 0x9cf101; counterpart.shardGroup = 0; counterpart.shardGroups = 3;
+          counterpart.service = expected.destination.authorizedService; counterpart.ownedSlots = expected.destination.slots;
+          counterpart.publicAddress = gateway.peerSitePrefix.network; counterpart.publicAddress.v6[15] = 0x21;
+          counterpart.publicTCPPort = 9443;
+          counterpart.routablePrefixUUID = 0; counterpart.servicePort = 9443; counterpart.wormholeRevision.clear();
+          remoteFederated.records.push_back(counterpart);
+          auto seedCounterpart = counterpart;
+          seedCounterpart.permission = expectedSeed.destination;
+          seedCounterpart.permission.acceptedAuthorityGeneration = remoteFederated.authorityGeneration;
+          seedCounterpart.permission.baselineLogicalCores = 1; seedCounterpart.permission.baselineMemoryMB = 64;
+          seedCounterpart.permission.baselineStorageMB = 64;
+          seedCounterpart.containerUUID = 0x9cf111;
+          seedCounterpart.service = expectedSeed.destination.authorizedService;
+          seedCounterpart.ownedSlots = expectedSeed.destination.slots;
+          seedCounterpart.publicAddress = gateway.peerSitePrefix.network; seedCounterpart.publicAddress.v6[15] = 0x11;
+          remoteFederated.records.push_back(seedCounterpart);
+          ProdigyCousinDiscoveryReceipt receipt = {};
+          receipt.localEndpoint = cacheLocal; receipt.remoteEndpoint = cacheRemote; receipt.wireEpoch = cacheCredential.keyEpoch;
+          receipt.projectionGeneration = federationProjection.committedAuthorityGeneration; receipt.connectionID = 0x9cf1; receipt.sequence = 1;
+          receipt.snapshot = remoteFederated;
+          suite.require(prodigyCousinDiscoveryReceiptValid(receipt),
+                        "federated_runtime_accepts_authenticated_remote_current_advertisement");
+          permissionBrain.receiveCousinDiscoverySnapshot(&selfMachine.neuron, receipt);
+          auto refreshFederationCarrier = [&]() {
+            for (auto *machine : federationCarriers) {
+              ProdigyLocalClusterPairControlProjection projection = {}; String fingerprint = {};
+              if (!permissionBrain.buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint)) return false;
+              machine->neuron.clusterPairProjectionGeneration = projection.committedAuthorityGeneration;
+              machine->neuron.clusterPairProjectionFingerprint = fingerprint;
+              machine->neuron.clusterPairProjectionAcknowledgedFingerprint = fingerprint;
+            }
+            receipt.projectionGeneration = selfMachine.neuron.clusterPairProjectionGeneration;
+            ++receipt.sequence;
+            permissionBrain.receiveCousinDiscoverySnapshot(&selfMachine.neuron, receipt);
+            return !permissionBrain.cousinDiscoveryReceipts.empty() &&
+                permissionBrain.cousinDiscoveryReceiptCurrent(permissionBrain.cousinDiscoveryReceipts.front(), Time::msSinceBoot());
+          };
+          const bool routeAuthorityReady = permissionBrain.cousinRouteAuthorityAcknowledged();
+          const bool permissionAuthorityReady = permissionBrain.localCousinServicePermissionAuthorityAcknowledged();
+          const bool privateDiscoveryReady = permissionBrain.clusterPairPrivateDiscoveryActive(cacheCredential.pairUUID,
+              cacheCredential.rootGeneration, cacheRemote.clusterUUID);
+          const bool receiptCurrent = permissionBrain.cousinDiscoveryReceipts.size() == 1 &&
+              permissionBrain.cousinDiscoveryReceiptCurrent(permissionBrain.cousinDiscoveryReceipts.front(), Time::msSinceBoot());
+          suite.expect(routeAuthorityReady, "federated_runtime_route_authority_gate_ready");
+          suite.expect(permissionAuthorityReady, "federated_runtime_permission_authority_gate_ready");
+          suite.expect(privateDiscoveryReady, "federated_runtime_private_discovery_gate_ready");
+          suite.expect(receiptCurrent, "federated_runtime_authenticated_federation_receipt_current");
+          const auto beforeRoutes = permissionBrain.masterAuthorityRuntimeState.cousinRoutes.size();
+          permissionBrain.holdRuntimePersistence = true;
+          for (uint32_t attempt = 0; attempt < 48; ++attempt) {
+            permissionBrain.driveFederatedCousinRoutes();
+            if (!permissionBrain.pendingRuntimePersistence.empty()) {
+              permissionBrain.finishRuntimePersistence(true);
+              (void)acknowledgeCurrent(permissionBrain, permissionPeerA);
+              suite.require(refreshFederationCarrier(),
+                            "federated_runtime_refreshes_authenticated_carrier_after_durable_mutation");
+            }
+          }
+          // Exercise the other half of the autonomous contract without
+          // calling a local route commit: after the receiver has durably
+          // derived its destination permission, a current peer offer must
+          // bind to this Brain's own advertised private container endpoint.
+          ProdigyFederatedPermissionPair remoteSource = {};
+          suite.require(prodigyFederatedDeriveLocalCousinPermissions(cacheCredential.pairUUID,
+                            cacheRemote.clusterUUID, clusterUUID, remoteWorkload,
+                            localFederated.workloads.front(), ProdigyCousinServicePurpose::statefulCousin,
+                            0, remoteSource),
+                        "federated_destination_derives_remote_source_and_local_destination_permission");
+          const auto savedSelfFragment = selfMachine.fragment;
+          selfMachine.fragment = 1;
+          ContainerView federationDestination = {};
+          federationDestination.uuid = 0x9cf120; federationDestination.machine = &selfMachine;
+          federationDestination.fragment = 1; federationDestination.deploymentID = live.plan.config.deploymentID();
+          federationDestination.isStateful = true; federationDestination.state = ContainerState::healthy;
+          federationDestination.runtimeReady = true; federationDestination.shardGroup = 0;
+          auto localEndpointAddress = gateway.localSitePrefix.network; localEndpointAddress.v6[15] = 0x31;
+          std::memcpy(&federationDestination.meshAddress, localEndpointAddress.v6, 16);
+          const auto destinationService = prodigyCousinPermissionServiceForRoles(remoteSource.destination,
+              federationDestination.effectiveStatefulMeshRoles(live.plan));
+          suite.require(destinationService == remoteSource.destination.authorizedService,
+                        "federated_destination_uses_current_plan_private_service");
+          federationDestination.advertisements.emplace(destinationService,
+              Advertisement(destinationService, ContainerState::healthy, ContainerState::destroying, 9443));
+          live.containers.insert(&federationDestination);
+          permissionBrain.containers.insert_or_assign(federationDestination.uuid, &federationDestination);
+          ProdigyCousinDiscoverySnapshot localEndpointSnapshot = {};
+          suite.require(permissionBrain.buildCousinDiscoverySnapshot(cacheCredential.pairUUID, localEndpointSnapshot, true) &&
+                            permissionBrain.appendFederatedDiscovery(localEndpointSnapshot),
+                        "federated_destination_publishes_own_active_private_endpoint_after_permission_commit");
+          const auto localEndpoint = std::find_if(localEndpointSnapshot.records.begin(), localEndpointSnapshot.records.end(),
+              [&](const auto& value) {
+                return value.permission.permissionUUID == remoteSource.destination.permissionUUID &&
+                    value.routablePrefixUUID == 0 && value.containerUUID != 0;
+              });
+          CousinRouteRecord peerOffer = {};
+          suite.require(localEndpoint != localEndpointSnapshot.records.end() &&
+                            prodigyFederatedDeriveCousinRoute(remoteSource, *localEndpoint,
+                                cacheCredential.keyEpoch, cacheCredential.rootGeneration,
+                                Time::now<TimeResolution::ms>(), cousinRouteMaximumLifetimeMs,
+                                nullptr, CousinRouteState::active, peerOffer),
+                        "federated_destination_peer_offer_binds_exact_current_private_receiver_endpoint");
+          ++receipt.sequence; ++receipt.connectionID;
+          receipt.snapshot = remoteFederated; receipt.snapshot.routeOffers = {peerOffer};
+          suite.require(prodigyCousinDiscoveryReceiptValid(receipt),
+                        "federated_destination_accepts_authenticated_peer_active_offer");
+          permissionBrain.receiveCousinDiscoverySnapshot(&selfMachine.neuron, receipt);
+          for (uint32_t attempt = 0; attempt < 48; ++attempt) {
+            permissionBrain.driveFederatedCousinRoutes();
+            if (!permissionBrain.pendingRuntimePersistence.empty()) {
+              permissionBrain.finishRuntimePersistence(true);
+              (void)acknowledgeCurrent(permissionBrain, permissionPeerA);
+              suite.require(refreshFederationCarrier(),
+                            "federated_runtime_refreshes_carrier_after_donor_route_mutation");
+            }
+          }
+          const auto installedDestination = std::find_if(permissionBrain.masterAuthorityRuntimeState.cousinRoutes.begin(),
+              permissionBrain.masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& route) {
+                return route.routeUUID == peerOffer.routeUUID && !cousinRouteTerminal(route) &&
+                    route.sourcePermissionUUID == remoteSource.source.permissionUUID &&
+                    route.destinationPermissionUUID == remoteSource.destination.permissionUUID &&
+                    route.destinationPublicAddress.equals(localEndpoint->publicAddress) &&
+                    route.destinationTCPPort == localEndpoint->publicTCPPort;
+              });
+          suite.expect(installedDestination != permissionBrain.masterAuthorityRuntimeState.cousinRoutes.end() &&
+                           std::any_of(permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
+                               permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end(),
+                               [&](const auto& value) { return value.permissionUUID == remoteSource.destination.permissionUUID &&
+                                   value.localHalf == CousinRouteHalf::destination && prodigyFederatedPermissionIsDerived(value); }),
+                       "federated_destination_persists_received_offer_as_exact_native_destination_half");
+          CousinRouteRecord renewedPeerOffer = {};
+          suite.require(installedDestination != permissionBrain.masterAuthorityRuntimeState.cousinRoutes.end() &&
+                            prodigyFederatedDeriveCousinRoute(remoteSource, *localEndpoint,
+                                cacheCredential.keyEpoch, cacheCredential.rootGeneration,
+                                Time::now<TimeResolution::ms>(), cousinRouteMaximumLifetimeMs,
+                                &peerOffer, CousinRouteState::active, renewedPeerOffer),
+                        "federated_destination_derives_current_peer_renewal_offer");
+          ++receipt.sequence; ++receipt.connectionID;
+          receipt.snapshot = remoteFederated; receipt.snapshot.routeOffers = {renewedPeerOffer};
+          permissionBrain.receiveCousinDiscoverySnapshot(&selfMachine.neuron, receipt);
+          for (uint32_t attempt = 0; attempt < 48; ++attempt) {
+            permissionBrain.driveFederatedCousinRoutes();
+            if (!permissionBrain.pendingRuntimePersistence.empty()) {
+              permissionBrain.finishRuntimePersistence(true);
+              (void)acknowledgeCurrent(permissionBrain, permissionPeerA);
+            }
+          }
+          suite.expect(std::any_of(permissionBrain.masterAuthorityRuntimeState.cousinRoutes.begin(),
+                                   permissionBrain.masterAuthorityRuntimeState.cousinRoutes.end(),
+                                   [&](const auto& route) { return route.routeUUID == renewedPeerOffer.routeUUID &&
+                                       route.generation == renewedPeerOffer.generation &&
+                                       route.priorOperationUUIDs == renewedPeerOffer.priorOperationUUIDs &&
+                                       cousinRouteExactMatches(route, renewedPeerOffer); }),
+                       "federated_destination_recovers_missed_peer_renewal_from_current_authenticated_snapshot");
+          permissionBrain.containers.erase(federationDestination.uuid);
+          live.containers.erase(&federationDestination);
+          selfMachine.fragment = savedSelfFragment;
+          receipt.snapshot = remoteFederated;
+          const auto findFederatedSource = [&](uint128_t container) {
+            return std::find_if(permissionBrain.masterAuthorityRuntimeState.cousinRoutes.begin(),
+                permissionBrain.masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& route) {
+                  return !cousinRouteTerminal(route) && route.destinationPublicAddress.equals(counterpart.publicAddress) &&
+                      route.destinationPermissionUUID == expected.destination.permissionUUID && route.destinationTCPPort == 9443 &&
+                      route.routeUUID != 0 && container == counterpart.containerUUID;
+                });
+          };
+          const auto seedRoute = std::find_if(permissionBrain.masterAuthorityRuntimeState.cousinRoutes.begin(),
+              permissionBrain.masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& route) {
+                return !cousinRouteTerminal(route) && route.sourcePermissionUUID == expectedSeed.source.permissionUUID &&
+                    route.destinationPermissionUUID == expectedSeed.destination.permissionUUID &&
+                    route.sourceCousinServicePrefix == MeshRegistry::Hot::seeding &&
+                    route.destinationPublicAddress.equals(seedCounterpart.publicAddress) &&
+                    permissionBrain.cousinPrivateRouteGatewayReady(route, CousinRouteHalf::source);
+              });
+          suite.expect(permissionBrain.masterAuthorityRuntimeState.cousinRoutes.size() > beforeRoutes &&
+                           std::any_of(permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
+                               permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end(),
+                               [&](const auto& value) { return value.permissionUUID == expected.source.permissionUUID &&
+                                   prodigyFederatedPermissionIsDerived(value); }) &&
+                           findFederatedSource(counterpart.containerUUID) != permissionBrain.masterAuthorityRuntimeState.cousinRoutes.end() &&
+                           seedRoute != permissionBrain.masterAuthorityRuntimeState.cousinRoutes.end(),
+                       "federated_runtime_installs_durable_hot_seed_route_to_ready_private_donor");
+          const auto priorSeedRoute = *seedRoute;
+          const auto oldSeedAddress = seedCounterpart.publicAddress;
+          const auto unchangedGenericRoute = *findFederatedSource(counterpart.containerUUID);
+          ++receipt.sequence; ++receipt.connectionID; seedCounterpart.containerUUID = 0x9cf112;
+          seedCounterpart.publicAddress = gateway.peerSitePrefix.network; seedCounterpart.publicAddress.v6[15] = 0x12;
+          receipt.snapshot.records.clear(); receipt.snapshot.records.push_back(counterpart); receipt.snapshot.records.push_back(seedCounterpart);
+          permissionBrain.receiveCousinDiscoverySnapshot(&selfMachine.neuron, receipt);
+          for (uint32_t attempt = 0; attempt < 48; ++attempt) {
+            permissionBrain.driveFederatedCousinRoutes();
+            if (!permissionBrain.pendingRuntimePersistence.empty()) {
+              permissionBrain.finishRuntimePersistence(true);
+              (void)acknowledgeCurrent(permissionBrain, permissionPeerA);
+            }
+          }
+          const auto replacementSeed = std::find_if(permissionBrain.masterAuthorityRuntimeState.cousinRoutes.begin(),
+              permissionBrain.masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& route) {
+                return !cousinRouteTerminal(route) && route.sourcePermissionUUID == expectedSeed.source.permissionUUID &&
+                    route.destinationPermissionUUID == expectedSeed.destination.permissionUUID &&
+                    route.destinationPublicAddress.equals(seedCounterpart.publicAddress) &&
+                    route.destinationTCPPort == seedCounterpart.publicTCPPort;
+              });
+          const bool oldSeedTerminal = std::any_of(permissionBrain.masterAuthorityRuntimeState.cousinRoutes.begin(),
+              permissionBrain.masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& route) {
+                return route.routeUUID == priorSeedRoute.routeUUID && cousinRouteTerminal(route) &&
+                    route.sourcePermissionUUID == expectedSeed.source.permissionUUID &&
+                    route.destinationPermissionUUID == expectedSeed.destination.permissionUUID &&
+                    route.destinationPublicAddress.equals(oldSeedAddress);
+              });
+          const bool genericRouteUnchanged = std::any_of(permissionBrain.masterAuthorityRuntimeState.cousinRoutes.begin(),
+              permissionBrain.masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& route) {
+                return cousinRouteExactMatches(route, unchangedGenericRoute);
+              });
+          const bool currentReceiptCached = std::any_of(permissionBrain.cousinDiscoveryReceipts.begin(),
+              permissionBrain.cousinDiscoveryReceipts.end(), [&](const auto& cache) {
+                return cache.receipt.connectionID == receipt.connectionID && cache.receipt.sequence == receipt.sequence &&
+                    permissionBrain.cousinDiscoveryReceiptCurrent(cache, Time::msSinceBoot());
+              });
+          suite.expect(replacementSeed != permissionBrain.masterAuthorityRuntimeState.cousinRoutes.end() && oldSeedTerminal &&
+                           genericRouteUnchanged && currentReceiptCached,
+                       "federated_runtime_replaces_exact_hot_seed_donor_without_changing_generic_route");
+          auto stale = receipt; --stale.sequence; stale.snapshot.records[1].publicAddress = oldSeedAddress;
+          permissionBrain.receiveCousinDiscoverySnapshot(&selfMachine.neuron, stale);
+          const bool staleReplayIgnored = std::any_of(permissionBrain.cousinDiscoveryReceipts.begin(),
+              permissionBrain.cousinDiscoveryReceipts.end(), [&](const auto& cache) {
+                return cache.receipt.connectionID == receipt.connectionID && cache.receipt.sequence == receipt.sequence;
+              });
+          const bool finalSeedStillCurrent = std::any_of(permissionBrain.masterAuthorityRuntimeState.cousinRoutes.begin(),
+              permissionBrain.masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& route) {
+                return !cousinRouteTerminal(route) && route.sourcePermissionUUID == expectedSeed.source.permissionUUID &&
+                    route.destinationPermissionUUID == expectedSeed.destination.permissionUUID &&
+                    route.destinationPublicAddress.equals(seedCounterpart.publicAddress);
+              });
+          suite.expect(staleReplayIgnored && finalSeedStillCurrent,
+                       "federated_runtime_rejects_stale_seed_donor_replay_without_mothership");
+        }
+        permissionBrain.masterAuthorityRuntimeState = savedAuthority;
+        permissionBrain.masterAuthorityRuntimeStateDurable = savedAuthorityDurable;
+        permissionBrain.durableMasterAuthorityRuntimeStateGeneration = savedDurableAuthorityGeneration;
+        permissionBrain.masterAuthorityPersistencePending = savedAuthorityPersistencePending;
+        permissionBrain.holdRuntimePersistence = savedHoldRuntimePersistence;
+        permissionBrain.pendingRuntimePersistence = savedPendingRuntimePersistence;
+        permissionBrain.masterAuthorityReplicationByPeer = savedAuthorityReplicationByPeer;
+        permissionBrain.cousinDiscoveryReceipts = savedCaches;
+        permissionBrain.crossClusterMasqueReadinessReceipts = savedMasqueReadiness;
+        permissionBrain.crossClusterPrivateBGPReadinessReceipts = savedBGPReadiness;
+        live.plan = savedPlan; live.nShardGroups = savedGroups; live.nTargetBase = savedTarget;
+        permissionBrain.deploymentsByApp = savedByApp;
+        permissionBrain.deployments = savedDeployments;
+        for (size_t index = 0; index < federationCarriers.size(); ++index) {
+          auto *machine = federationCarriers[index]; auto& neuron = machine->neuron; const auto& saved = savedFederationCarriers[index];
+          machine->runtimeReady = saved.ready; neuron.clusterPairProjectionCapable = saved.projectionCapable;
+          neuron.cousinDiscoveryCapable = saved.cousinCapable; neuron.cousinDiscoveryVersion = saved.cousinVersion;
+          neuron.clusterPairProjectionVersion = saved.projectionVersion; neuron.clusterPairProjectionGeneration = saved.projectionGeneration;
+          neuron.clusterPairProjectionFingerprint = saved.fingerprint;
+          neuron.clusterPairProjectionAcknowledgedFingerprint = saved.acknowledgedFingerprint;
+          if (!saved.machineMember) permissionBrain.machines.erase(machine);
+          if (!saved.neuronMember) permissionBrain.neurons.erase(&neuron);
+          if (saved.indexedMachine) permissionBrain.machinesByUUID.insert_or_assign(machine->uuid, saved.indexedValue);
+          else permissionBrain.machinesByUUID.erase(machine->uuid);
+        }
+        suite.require(permissionBrain.masterAuthorityRuntimeStateDurable == savedAuthorityDurable &&
+                          permissionBrain.durableMasterAuthorityRuntimeStateGeneration == savedDurableAuthorityGeneration &&
+                          permissionBrain.masterAuthorityPersistencePending == savedAuthorityPersistencePending &&
+                          permissionBrain.pendingRuntimePersistence.size() == savedPendingRuntimePersistence.size(),
+                      "federated_runtime_restores_authority_persistence_fixture");
+      }
       permissionBrain.machines.erase(&selfMachine);
       permissionBrain.neurons.erase(&selfMachine.neuron);
       CousinRouteRecord route = {};
@@ -46286,6 +46806,12 @@ int main(void)
   {
     TestSuite suite;
     testClusterPairEpochOperationCodec(suite);
+    testTransportCredentialEnrollmentOwner(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "federated-cousin-offline") == 0)
+  {
+    TestSuite suite;
     testTransportCredentialEnrollmentOwner(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }

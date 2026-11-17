@@ -845,7 +845,7 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         if (cursor == terminal) return true;
         uint8_t pairProjectionVersion = 0;
         if (!extractFixed(cursor, terminal, pairProjectionVersion) ||
-            (pairProjectionVersion != 1 && pairProjectionVersion != 2 && pairProjectionVersion != 3)) return false;
+            (pairProjectionVersion != 1 && pairProjectionVersion != 2 && pairProjectionVersion != 3 && pairProjectionVersion != 4)) return false;
         if (cursor == terminal) return true;
         uint8_t cousinDiscoveryVersion = 0;
         if (!extractFixed(cursor, terminal, cousinDiscoveryVersion) || cousinDiscoveryVersion != 1) return false;
@@ -855,7 +855,7 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         if (cursor == terminal) return true;
         uint8_t cousinPurposeVersion = 0;
         return extractFixed(cursor, terminal, cousinPurposeVersion) &&
-            (cousinPurposeVersion == 2 || cousinPurposeVersion == 3) && cursor == terminal;
+            (cousinPurposeVersion == 2 || cousinPurposeVersion == 3 || cousinPurposeVersion == 4) && cursor == terminal;
       }
     case NeuronTopic::transportCredentialPeersAck:
     case NeuronTopic::transportCredentialLifecycleAck:
