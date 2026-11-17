@@ -27369,7 +27369,43 @@ static void testBrainSourceBaselineQueryRecoversReceipt(TestSuite& suite)
   suite.expect(brain.mothershipNametagSourceBaselineResponse(request, response) && response.completed &&
                mothershipNametagSourceBaselineExchangeResponseValid(request, response),
                "brain_source_baseline_query_completes_only_after_authenticated_receipt");
-  brain.containers.erase(container.uuid); brain.deployments.erase(container.deploymentID); brain.machines.erase(&machine);
+  // A renewed readback lease must not be satisfied by the predecessor receipt.
+  MothershipNametagSourceBaselineExchange renewed = request;
+  // Model the actual renewal case: App11 was replaced by a current deployment
+  // and container before the same fixture's next observation lease.
+  deployment.plan = makeDeploymentPlan(11, 0x5304);
+  brain.deployments.erase(container.deploymentID);
+  brain.containers.erase(container.uuid);
+  ContainerView replacement = {};
+  replacement.uuid = 0x5305; replacement.applicationID = 11;
+  replacement.deploymentID = deployment.plan.config.deploymentID(); replacement.machine = &machine;
+  replacement.runtimeReady = true;
+  brain.deployments.insert_or_assign(replacement.deploymentID, &deployment);
+  brain.containers.insert_or_assign(replacement.uuid, &replacement);
+  renewed.command.probeDeploymentID = replacement.deploymentID;
+  renewed.command.deadlineAtMilliseconds = 200;
+  response = {};
+  suite.expect(brain.mothershipNametagSourceBaselineResponse(renewed, response) && response.success && !response.completed,
+               "brain_source_baseline_renewed_deadline_forwards_fresh_query");
+  response = {};
+  suite.expect(brain.mothershipNametagSourceBaselineResponse(renewed, response) && response.success && !response.completed,
+               "brain_source_baseline_pending_query_reconnect_reforwards_current_command");
+  ProdigyNametagSourceBaselineEnvelope stale = receipt;
+  brain.neuronHandler(&machine.neuron, buildNeuronMessage(frame, NeuronTopic::nametagSourceBaseline, encoded));
+  response = {};
+  suite.expect(brain.mothershipNametagSourceBaselineResponse(renewed, response) && !response.completed,
+               "brain_source_baseline_predecessor_receipt_cannot_satisfy_renewed_query");
+  receipt.command = renewed.command; receipt.receipt.deadlineAtMilliseconds = 200; receipt.receipt.observedAtMilliseconds = 199;
+  receipt.receipt.localContainerUUID = replacement.uuid; receipt.receipt.probeDeploymentID = replacement.deploymentID;
+  encoded.clear(); BitseryEngine::serialize(encoded, receipt);
+  brain.neuronHandler(&machine.neuron, buildNeuronMessage(frame, NeuronTopic::nametagSourceBaseline, encoded));
+  encoded.clear(); BitseryEngine::serialize(encoded, stale);
+  brain.neuronHandler(&machine.neuron, buildNeuronMessage(frame, NeuronTopic::nametagSourceBaseline, encoded));
+  response = {};
+  suite.expect(brain.mothershipNametagSourceBaselineResponse(renewed, response) && response.completed &&
+                   response.receipt.deadlineAtMilliseconds == 200,
+               "brain_source_baseline_renewed_receipt_replaces_predecessor_and_rejects_replay");
+  brain.containers.erase(replacement.uuid); brain.deployments.erase(replacement.deploymentID); brain.machines.erase(&machine);
 }
 
 static void testNeuronPendingLaunchStateUploadRetainsCanonicalUUID(TestSuite& suite)
@@ -46070,6 +46106,11 @@ static void testAuthorityElectionFrontierRefreshesDurablePeerRevision(TestSuite&
 
 int main(void)
 {
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "source-baseline-renewal") == 0)
+  {
+    TestSuite suite; testBrainSourceBaselineQueryRecoversReceipt(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char* only=getenv("PRODIGY_TEST_ONLY"); only && strcmp(only,"global-writer-reservations")==0) {
     TestSuite suite; testGlobalSingleWriterEndpointReservations(suite);
     std::printf("GLOBAL_WRITER_RESERVATIONS_RESULT passed=%d failed=%d\n",suite.passed,suite.failed);

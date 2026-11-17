@@ -41194,7 +41194,7 @@ public:
         container->second->applicationID != 11 || deployment == deployments.end() || !deployment->second ||
         deployment->second->plan.config.applicationID != 11) return;
     auto found = std::find_if(nametagSourceBaselineReceiptCaches.begin(), nametagSourceBaselineReceiptCaches.end(),
-        [&](const auto& value) { return value.receipt.operationUUID == receipt.operationUUID; });
+        [&](const auto& value) { return value.command.operationUUID == receipt.operationUUID; });
     if (found != nametagSourceBaselineReceiptCaches.end() &&
         !prodigyNametagSourceBaselineCommandSameOperation(found->command, command)) return;
     if (found != nametagSourceBaselineReceiptCaches.end() && receipt.observedAtMilliseconds < found->receipt.observedAtMilliseconds) return;
@@ -41242,7 +41242,35 @@ public:
     // A control reconnect can discard this Brain's ephemeral receipt while the
     // current App11 still retains the immutable result. Ask it for readback;
     // do not re-execute the baseline or report completion until its reply.
-    if (found == nametagSourceBaselineReceiptCaches.end()) return forward();
+    if (found == nametagSourceBaselineReceiptCaches.end())
+    {
+      auto predecessor = std::find_if(nametagSourceBaselineReceiptCaches.begin(),
+          nametagSourceBaselineReceiptCaches.end(), [&](const auto& cached) {
+            return cached.command.operationUUID == request.command.operationUUID;
+          });
+      if (predecessor != nametagSourceBaselineReceiptCaches.end())
+      {
+        const auto& old = predecessor->command;
+        const auto& current = request.command;
+        // The Probe may be redeployed between observations, but the fixture is
+        // immutable. Fence the predecessor before forwarding the new query so
+        // its late receipt cannot satisfy the current container/deadline.
+        if (prodigyNametagSourceBaselineCommandSameOperation(old, current)) return forward();
+        if (current.action != ProdigyNametagSourceBaselineAction::query ||
+            old.protocolVersion != current.protocolVersion || old.operationUUID != current.operationUUID ||
+            old.ewrClusterUUID != current.ewrClusterUUID || old.hotDeploymentID != current.hotDeploymentID ||
+            old.coldDeploymentID != current.coldDeploymentID || old.radarDeploymentID != current.radarDeploymentID ||
+            old.pulseDeploymentID != current.pulseDeploymentID || old.truthDeploymentID != current.truthDeploymentID ||
+            old.fixtureManifestSHA256 != current.fixtureManifestSHA256 ||
+            current.deadlineAtMilliseconds <= old.deadlineAtMilliseconds) return false;
+        predecessor->command = current;
+        predecessor->receipt = {};
+        predecessor->neuronMachineUUID = target->machine->uuid;
+        predecessor->neuronIOGeneration = target->machine->neuron.ioGeneration;
+        predecessor->authorityEpoch = masterAuthorityEpoch;
+      }
+      return forward();
+    }
     response.success = response.completed = true; response.receipt = found->receipt; return true;
   }
 
