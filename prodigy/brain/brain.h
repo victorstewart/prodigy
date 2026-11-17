@@ -2362,6 +2362,11 @@ public:
     bytell_hash_set<uint128_t> present;
   };
   bytell_hash_map<uint128_t, ContainerRetirementInventory> containerRetirementInventoryByMachine;
+  // A missing deployment owner may be an obsolete predecessor index left by
+  // recovery.  Remember the one control generation for which we requested an
+  // inventory-only reply, so an actually live predecessor is rejected before
+  // it can be reintroduced without a canonical deployment authority.
+  bytell_hash_map<uint128_t, uint64_t> missingOwnerInventoryObservationGeneration;
   // Control loss cannot establish that a scheduled launch died. Hold its
   // canonical owner until one authenticated post-reconnect inventory can
   // either re-adopt it or ask Neuron to resolve that exact UUID.
@@ -25470,6 +25475,7 @@ public:
         machine->neuron.bootstrapHardwareGeneration = 0;
         initialBootstrapReleaseStarted = false;
         restoredContainerInventoryReplayByMachine.erase(machine->uuid);
+        missingOwnerInventoryObservationGeneration.erase(machine->uuid);
         machine->stateUploadRequestPending = false;
         machine->stateUploadRequestIOGeneration = 0;
         machine->switchboardStateSyncPending = false;
@@ -25807,13 +25813,16 @@ public:
   }
 
   bool collectNeuronStateUploadBootstraps(Machine *machine, Vector<String>& serializedBootstraps,
-                                          String *failure = nullptr)
+                                          String *failure = nullptr,
+                                          bool allowMissingOwnerObservation = false,
+                                          bool *missingOwnerObserved = nullptr)
   {
     const auto reject = [failure](const char *reason) {
       if (failure != nullptr) failure->assign(reason);
       return false;
     };
     if (failure != nullptr) failure->clear();
+    if (missingOwnerObserved != nullptr) *missingOwnerObserved = false;
     serializedBootstraps.clear();
     if (machine == nullptr)
     {
@@ -25825,7 +25834,35 @@ public:
       auto deploymentIt = deployments.find(deploymentID);
       if (deploymentIt == deployments.end() || deploymentIt->second == nullptr)
       {
-        return reject("deployment owner is unavailable");
+        if (!allowMissingOwnerObservation)
+        {
+          return reject("deployment owner is unavailable");
+        }
+
+        // Never dereference an orphan index entry until it is first proven to
+        // be a still-canonical object.  The accepted inventory path owns its
+        // removal; this branch merely omits it from a request that can prove
+        // it absent.  An empty index cannot be reconciled by that path.
+        if (machineContainers.empty())
+        {
+          return reject("missing deployment owner has an empty machine index");
+        }
+        for (ContainerView *container : machineContainers)
+        {
+          bool canonical = false;
+          for (const auto& [uuid, indexed] : containers)
+          {
+            (void)uuid;
+            if (indexed == container) { canonical = true; break; }
+          }
+          if (!canonical || container == nullptr || container->machine != machine ||
+              container->deploymentID != deploymentID)
+          {
+            return reject("missing deployment owner index is not canonical");
+          }
+        }
+        if (missingOwnerObserved != nullptr) *missingOwnerObserved = true;
+        continue;
       }
 
       ApplicationDeployment *deployment = deploymentIt->second;
@@ -26437,6 +26474,27 @@ public:
       bootstraps = &liveBootstraps;
       bootstrapSource = "live-projection";
     }
+    else if (bootstrapFailure.equal("deployment owner is unavailable"_ctv))
+    {
+      bool observedMissingOwner = false;
+      String observationFailure = {};
+      if (collectNeuronStateUploadBootstraps(
+              machine, liveBootstraps, &observationFailure, true, &observedMissingOwner) &&
+          observedMissingOwner)
+      {
+        // The request contains only owners which remain canonical.  The
+        // missing owner is deliberately neither bootstrapped nor merged from
+        // retirement state: the Neuron reply may only prove it absent.
+        bootstraps = &liveBootstraps;
+        inventoryObservationOnly = true;
+        bootstrapSource = "missing-owner-inventory-observation";
+      }
+      else
+      {
+        bootstrapFailure = std::move(observationFailure);
+        bootstrapSource = "missing-owner-inventory-observation-rejected";
+      }
+    }
     else
     {
       bootstrapSource = "live-projection-rejected";
@@ -26480,6 +26538,14 @@ public:
                    size_t(updateSelfMachineRecoveryWitnesses.size()));
       std::fflush(stderr);
       return;
+    }
+    if (inventoryObservationOnly)
+    {
+      missingOwnerInventoryObservationGeneration.insert_or_assign(machine->uuid, machine->neuron.ioGeneration);
+    }
+    else
+    {
+      missingOwnerInventoryObservationGeneration.erase(machine->uuid);
     }
 #if PRODIGY_DEBUG
     PRODIGY_DEBUG_LOG(
@@ -59947,6 +60013,39 @@ public:
               break;
             }
           }
+          const auto observation = missingOwnerInventoryObservationGeneration.find(neuron->machine->uuid);
+          if (observation != missingOwnerInventoryObservationGeneration.end() &&
+              observation->second == neuron->ioGeneration)
+          {
+            // This reply may establish only absence.  A reported predecessor
+            // without a current deployment owner is quarantined before any
+            // state-upload side effect can publish it as a runnable runtime.
+            bool orphanStillPresent = false;
+            for (const ValidatedStateUploadPlan& validated : validatedStateUploadPlans)
+            {
+              const ContainerPlan& plan = validated.plan;
+              if (plan.system.kind != SystemContainerKind::none ||
+                  prodigyFindContainerRetirementIntentInValidatedJournal(uploadRetirements, plan.uuid) != nullptr)
+              {
+                continue;
+              }
+              const auto owner = deployments.find(plan.config.deploymentID());
+              if (owner == deployments.end() || owner->second == nullptr)
+              {
+                orphanStillPresent = true;
+                break;
+              }
+            }
+            if (orphanStillPresent)
+            {
+              basics_log("brain stateUpload quarantined missing deployment owner private4=%u\n",
+                         unsigned(neuron->machine->private4));
+              neuron->machine->runtimeReady = false;
+              neuron->rBuffer.clear();
+              if (streamIsActive(neuron)) Ring::queueClose(neuron);
+              break;
+            }
+          }
 #if PRODIGY_DEBUG
           const uint64_t indexedBefore = neuron->machine ? neuron->machine->containersByDeploymentID.size() : 0u;
 #endif
@@ -60438,6 +60537,7 @@ public:
             neuron->machine->stateUploadRequestPending = false;
             neuron->machine->stateUploadRequestIOGeneration = 0;
           }
+          missingOwnerInventoryObservationGeneration.erase(neuron->machine->uuid);
           if (replayMissingExactOwners)
           {
             queueNeuronStateUploadForMachine(neuron->machine);

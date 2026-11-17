@@ -36150,6 +36150,93 @@ static void testNeuronControlClosePreservesExactOwnersUntilFreshInventory(TestSu
   brain.machines.erase(&machine);
 }
 
+static void testMissingDeploymentOwnerInventoryObservation(TestSuite& suite)
+{
+  TestBrain brain = {};
+  brain.weAreMaster = true;
+  brain.ignited = true;
+  brain.brainConfig.datacenterFragment = 1;
+
+  Machine machine = {};
+  machine.uuid = uint128_t(0x521ab1);
+  machine.state = MachineState::healthy;
+  machine.fragment = 0x123b;
+  machine.runtimeReady = true;
+  machine.reportedDatacenterFragment = 1;
+  machine.reportedFragment = machine.fragment;
+  machine.neuron.machine = &machine;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  brain.neurons.insert(&machine.neuron);
+
+  // This deliberately never enters brain.deployments: it models a predecessor
+  // index whose process may be gone after a reboot.
+  ApplicationDeployment historical = {};
+  historical.plan = makeDeploymentPlan(62'171, 1);
+  ContainerView *orphan = new ContainerView();
+  orphan->uuid = uint128_t(0x521ab2);
+  orphan->deploymentID = historical.plan.config.deploymentID();
+  orphan->applicationID = historical.plan.config.applicationID;
+  orphan->machine = &machine;
+  orphan->lifetime = ApplicationLifetime::base;
+  orphan->state = ContainerState::healthy;
+  orphan->runtimeReady = true;
+  orphan->fragment = 19;
+  orphan->createdAtMs = 123'458;
+  orphan->setMeshAddress(container_network_subnet6, 1, machine.fragment, orphan->fragment);
+  orphan->addresses.emplace_back(orphan->meshAddress, uint8_t(128));
+  const ContainerPlan orphanPlan = orphan->generatePlan(historical.plan);
+  const uint128_t orphanUUID = orphan->uuid;
+  const uint64_t orphanDeploymentID = orphan->deploymentID;
+  brain.containers.insert_or_assign(orphan->uuid, orphan);
+  machine.upsertContainerIndexEntry(orphan->deploymentID, orphan);
+
+  brain.queueNeuronStateUploadForMachine(&machine);
+  uint32_t observations = 0;
+  uint32_t bootstraps = 0;
+  forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *frame) {
+    if (NeuronTopic(frame->topic) != NeuronTopic::stateUpload) return;
+    ++observations;
+    uint8_t *args = frame->args;
+    local_container_subnet6 queued = {};
+    Message::extractBytes<Alignment::one>(args, reinterpret_cast<uint8_t *>(&queued), sizeof(queued));
+    while (args < frame->terminal()) { String ignored = {}; Message::extractToStringView(args, ignored); ++bootstraps; }
+  });
+  suite.expect(observations == 1 && bootstraps == 0 && machine.stateUploadRequestPending &&
+                   brain.missingOwnerInventoryObservationGeneration.contains(machine.uuid),
+               "missing_owner_inventory_requests_only_an_absence_observation");
+
+  // A still-running predecessor is quarantined before it can create or alter
+  // any canonical runtime object.
+  String presentUpload = {};
+  uint32_t header = Message::appendHeader(presentUpload, NeuronTopic::stateUpload);
+  local_container_subnet6 fragment = {};
+  fragment.dpfx = 1; fragment.mpfx[1] = 0x12; fragment.mpfx[2] = 0x3b;
+  Message::appendAlignedBuffer<Alignment::one>(presentUpload, reinterpret_cast<const uint8_t *>(&fragment), sizeof(fragment));
+  String serialized = {}; BitseryEngine::serialize(serialized, orphanPlan);
+  Message::appendValue(presentUpload, serialized); Message::finish(presentUpload, header);
+  brain.neuronHandler(&machine.neuron, reinterpret_cast<Message *>(presentUpload.data()));
+  suite.expect(brain.containers.contains(orphanUUID) && brain.containers.find(orphanUUID)->second == orphan && machine.runtimeReady == false &&
+                   brain.missingOwnerInventoryObservationGeneration.contains(machine.uuid),
+               "missing_owner_inventory_quarantines_a_reported_predecessor_without_new_authority");
+
+  // The same canonical pointer may be reclaimed only after the authenticated
+  // reply proves absence; the normal stale-index owner performs the deletion.
+  String absentUpload = {};
+  header = Message::appendHeader(absentUpload, NeuronTopic::stateUpload);
+  Message::appendAlignedBuffer<Alignment::one>(absentUpload, reinterpret_cast<const uint8_t *>(&fragment), sizeof(fragment));
+  Message::finish(absentUpload, header);
+  brain.neuronHandler(&machine.neuron, reinterpret_cast<Message *>(absentUpload.data()));
+  suite.expect(brain.containers.contains(orphanUUID) == false &&
+                   machine.containersByDeploymentID.contains(orphanDeploymentID) == false &&
+                   machine.runtimeReady && !brain.missingOwnerInventoryObservationGeneration.contains(machine.uuid),
+               "missing_owner_inventory_absence_reuses_existing_safe_stale_index_reconciliation");
+
+  brain.neurons.erase(&machine.neuron);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+}
+
 static void testBrainNeuronRegistrationKeepsHealthyRuntimeReadyWithoutRefresh(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -48876,6 +48963,13 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "missing-owner-inventory-observation") == 0)
+  {
+    testMissingDeploymentOwnerInventoryObservation(suite);
+    if (createdRing) Ring::shutdownForExec();
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "late-stateful-health-recovery") == 0)
   {
     testLateStatefulHealthResumesRecoveredDeployment(suite);
@@ -49282,6 +49376,7 @@ int main(void)
   testBrainNeuronStateUploadMissingInventoryWithdrawsMeshBeforeCapacityRecovery(suite);
   testDeferredStatefulFailedMachineRecoveryKeepsExistingOwner(suite);
   testPersistedInventoryAbsentOwnerRace(suite);
+  testMissingDeploymentOwnerInventoryObservation(suite);
   testBrainNeuronStateUploadHealthyContainerClearsWaiters(suite);
   testCanaryRollbackPersistsTerminalApplicationReport(suite);
   testDeployingContainerFailureFailsDeployment(suite);
