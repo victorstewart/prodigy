@@ -57963,6 +57963,36 @@ public:
             refreshNeuronControlHandshakeWatchdog(neuron, "state-upload-authority-pending");
             break;
           }
+          // Validate the complete ordinary application inventory before any
+          // accepted plan can mutate a canonical ContainerView. A later
+          // ownerless entry must not leave an earlier good entry partially
+          // applied under the same rejected observation.
+          const auto ownerless = std::find_if(
+              validatedStateUploadPlans.begin(), validatedStateUploadPlans.end(),
+              [&](const ValidatedStateUploadPlan& validated) {
+                const ContainerPlan& plan = validated.plan;
+                return plan.system.kind == SystemContainerKind::none &&
+                    prodigyFindContainerRetirementIntentInValidatedJournal(
+                        uploadRetirements, plan.uuid) == nullptr &&
+                    (deployments.find(plan.config.deploymentID()) == deployments.end() ||
+                     deployments.find(plan.config.deploymentID())->second == nullptr);
+              });
+          if (ownerless != validatedStateUploadPlans.end())
+          {
+            const ContainerPlan& plan = ownerless->plan;
+            // This authenticated process has no current owner. It cannot
+            // become runnable merely because it appeared in a Neuron
+            // inventory; only a subsequent fresh absence report may reopen
+            // the normal canonical-inventory gate.
+            basics_log("brain stateUpload quarantined ownerless container private4=%u deploymentID=%llu containerUUID=%llu\n",
+                       unsigned(neuron->machine->private4),
+                       (unsigned long long)plan.config.deploymentID(),
+                       (unsigned long long)plan.uuid);
+            neuron->machine->runtimeReady = false;
+            neuron->rBuffer.clear();
+            if (streamIsActive(neuron)) Ring::queueClose(neuron);
+            break;
+          }
           // This accepted upload is authoritative for the complete local
           // process set. Reconcile absent gateway observations before
           // considering any reported gateway for adoption.
@@ -57985,6 +58015,7 @@ public:
             {
               continue;
             }
+            const auto deploymentIt = deployments.find(plan.config.deploymentID());
             // Keep the Neuron's allocation observation independent of the
             // durable desired configuration. A lost resource delta must remain
             // visible so the authority owner can retry it after this upload.
@@ -58104,11 +58135,6 @@ public:
               replayActivePeerPairings = true;
             }
 
-            auto deploymentIt = deployments.find(container->deploymentID);
-            if (deploymentIt == deployments.end() || deploymentIt->second == nullptr)
-            {
-              continue;
-            }
             ApplicationDeployment *deployment = deploymentIt->second;
             container->remainingSubscriberCapacity = deployment->plan.minimumSubscriberCapacity;
             deployment->traceStatefulClientDeclaration("neuron-upload-apply", container);
