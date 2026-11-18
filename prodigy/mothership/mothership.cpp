@@ -29883,6 +29883,7 @@ LOCAL_RUNTIME
     // endpoints support v2, prepare and acknowledge both before activating
     // either emitter. The durable enrollment operation UUID is the retry key.
     bool privateDiscoveryEnabled = false;
+    bool federationDiscoveryEnabled = false;
     if (valid) {
       ProdigyClusterPairEnrollmentResponse firstCapability = {}, secondCapability = {};
       String capabilityFailure = {};
@@ -29983,6 +29984,7 @@ LOCAL_RUNTIME
                   else failure = federationFailure;
                   valid = false; break;
                 }
+                if (phase == ProdigyPairPrivateDiscoveryPhase::active) federationDiscoveryEnabled = true;
               }
             }
           }
@@ -30006,7 +30008,10 @@ LOCAL_RUNTIME
                unsigned(secondResponse.qualified), unsigned(secondResponse.initialProjectionDelivered),
                unsigned(!(firstResponse.qualified && firstResponse.initialProjectionDelivered &&
                           secondResponse.qualified && secondResponse.initialProjectionDelivered)), failure.c_str());
-    if (valid) basics_log("enrollClusterPairPrivateDiscovery state=%s\n", privateDiscoveryEnabled ? "enabled" : "unavailable");
+    if (valid) {
+      basics_log("enrollClusterPairPrivateDiscovery state=%s\n", privateDiscoveryEnabled ? "enabled" : "unavailable");
+      basics_log("enrollClusterPairFederationDiscovery state=%s\n", federationDiscoveryEnabled ? "enabled" : "unavailable");
+    }
     // The pair UUID is public routing identity, not key material. Emit it only
     // with the completed receipt so later ordinary Mothership operations can
     // bind service permissions to this exact enrollment without reading the
