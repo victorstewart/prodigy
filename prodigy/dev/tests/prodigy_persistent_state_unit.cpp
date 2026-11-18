@@ -3666,6 +3666,34 @@ int main(void)
         prodigyApplyPersistentLocalBrainStateSecrets(decodedPublicProjection, decodedPrivateProjection) &&
         prodigyLocalClusterPairControlProjectionEqual(decodedPublicProjection.clusterPairControlProjection, canonicalProjection),
         "cluster_pair_projection_public_private_codecs_restore_exact_owner_and_keys");
+    for (bool federated : {false, true}) {
+      auto discoveryState = projectionState;
+      auto& discovery = discoveryState.clusterPairControlProjection;
+      discovery.protocolVersion = federated ? ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion :
+          ProdigyLocalClusterPairControlProjection::privateDiscoveryVersion;
+      ProdigyPairPrivateDiscoveryStatus status = {};
+      status.pairUUID = enrollment.pairUUID;
+      status.rootGeneration = enrollment.rootGeneration;
+      status.peerClusterUUID = enrollment.peerClusterUUID;
+      status.activationUUID = enrollment.operationUUID;
+      status.phase = ProdigyPairPrivateDiscoveryPhase::active;
+      if (federated) {
+        status.federationDiscoveryActive = true;
+        status.federationActivationUUID = status.activationUUID;
+        status.federationPhase = status.phase;
+      }
+      discovery.privateDiscoveryStatuses.push_back(status);
+      ProdigyPersistentLocalBrainState publicDiscovery, restored;
+      ProdigyPersistentLocalBrainStateSecrets secrets;
+      prodigyExtractPersistentLocalBrainStateSecrets(discoveryState, publicDiscovery, secrets);
+      String stored;
+      BitseryEngine::serialize(stored, publicDiscovery);
+      suite.expect(BitseryEngine::deserializeSafe(stored, restored) &&
+          prodigyApplyPersistentLocalBrainStateSecrets(restored, secrets) &&
+          prodigyLocalClusterPairControlProjectionEqual(restored.clusterPairControlProjection, discovery),
+          federated ? "cluster_pair_federation_projection_restores_from_local_state" :
+                      "cluster_pair_private_discovery_projection_restores_from_local_state");
+    }
     auto staleGenerationSecrets = projectionSecrets;
     --staleGenerationSecrets.clusterPairControlAuthorityGeneration;
     auto staleGenerationState = publicProjectionState;

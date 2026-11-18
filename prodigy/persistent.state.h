@@ -851,9 +851,13 @@ static void serialize(S&& serializer, ProdigyPersistentLocalBrainState& state)
       {
         pairSeen = true;
         serializer.object(state.clusterPairControlProjection);
-        if ((marker == pairMarker && state.clusterPairControlProjection.protocolVersion != 1) ||
-            (marker == pairEpochMarker && state.clusterPairControlProjection.protocolVersion != 2) ||
-            (marker == pairPrivateDiscoveryMarker && state.clusterPairControlProjection.protocolVersion != 3) ||
+        using Projection = ProdigyLocalClusterPairControlProjection;
+        const auto version = state.clusterPairControlProjection.protocolVersion;
+        // PAIRPRJ3 covers discovery payloads, including the v4 federation extension.
+        if ((marker == pairMarker && version != Projection::legacyVersion1) ||
+            (marker == pairEpochMarker && version != Projection::version) ||
+            (marker == pairPrivateDiscoveryMarker && version != Projection::privateDiscoveryVersion &&
+             version != Projection::federationDiscoveryVersion) ||
             !prodigyLocalClusterPairControlProjectionValid(state.clusterPairControlProjection, false))
         { serializer.adapter().error(bitsery::ReaderError::InvalidData); return; }
       }
