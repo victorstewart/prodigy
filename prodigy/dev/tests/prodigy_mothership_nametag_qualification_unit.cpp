@@ -1297,8 +1297,18 @@ int main()
       member.uuid = 0xe000 + site * 10 + machine; member.isBrain = true;
     }
     assert(mothershipNametagAllMastersPreparedSiteMatches(site, preparedForMapping.siteNames[site], resolved));
+    // Source-baseline selection is intentionally role-neutral: Truth may be
+    // populated by any exact authenticated three-Brain site, including ORD.
+    assert(mothershipNametagSourceBaselineClusterMatches(preparedForMapping.siteNames[site],
+        resolved.clusterUUID, resolved));
+    assert(!mothershipNametagSourceBaselineClusterMatches(preparedForMapping.siteNames[site],
+        resolved.clusterUUID + 1, resolved));
+    assert(!mothershipNametagSourceBaselineClusterMatches("wrong-name"_ctv,
+        resolved.clusterUUID, resolved));
     resolved.topology.machines.pop_back();
     assert(!mothershipNametagAllMastersPreparedSiteMatches(site, preparedForMapping.siteNames[site], resolved));
+    assert(!mothershipNametagSourceBaselineClusterMatches(preparedForMapping.siteNames[site],
+        resolved.clusterUUID, resolved));
   }
   const MothershipNametagQualificationIntent intent = qualificationIntent(adapter, allMasters);
   const MothershipNametagQualificationReceipt receipt = qualificationReceipt(intent);

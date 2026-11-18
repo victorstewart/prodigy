@@ -36741,8 +36741,8 @@ private:
       auto registry = openClusterRegistry();
       valid = registry.getClusterByIdentity(suppliedName, ewr, &failure) &&
           ewr.clusterUUID == command.ewrClusterUUID &&
-          mothershipNametagAllMastersPreparedSiteMatches(0, suppliedName, ewr);
-      if (!valid && failure.empty()) failure.assign("source baseline requires the registered EWR Vultr three-Brain cluster"_ctv);
+          mothershipNametagSourceBaselineClusterMatches(suppliedName, command.ewrClusterUUID, ewr);
+      if (!valid && failure.empty()) failure.assign("source baseline requires the exact registered three-Brain cluster"_ctv);
     }
     // Source population happens before its native content/watermark receipts
     // exist.  Admit only the current EWR deployment/cohort shape here; the

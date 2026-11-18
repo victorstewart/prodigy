@@ -361,6 +361,17 @@ static inline bool mothershipNametagAllMastersPreparedSiteMatches(uint32_t site,
       cluster.nBrains == 3 && cluster.topology.machines.size() == 3;
 }
 
+// A source baseline is deliberately independent of the fixed three-site
+// qualification roles: its sole Truth may be populated from any authenticated
+// three-Brain cluster.  The caller still binds both registry name and UUID.
+static inline bool mothershipNametagSourceBaselineClusterMatches(const String& expectedName,
+    uint128_t expectedClusterUUID, const MothershipProdigyCluster& cluster)
+{
+  return !expectedName.empty() && expectedClusterUUID != 0 &&
+      cluster.name.equal(expectedName) && cluster.clusterUUID == expectedClusterUUID &&
+      cluster.nBrains == 3 && cluster.topology.machines.size() == 3;
+}
+
 static inline bool mothershipNametagAllMastersDirectGatewayTopologyValid(
     const MothershipNametagAllMastersIntent& intent)
 {
