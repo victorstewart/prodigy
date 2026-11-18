@@ -29,7 +29,11 @@ contract. A release build can classify an already-qualified compatibility claim 
 by supplying `-DPRODIGY_UPGRADE_RELEASE_POLICY=/absolute/policy.json` at CMake
 configure time. That policy must name the target release and architecture, every
 compatibility axis, rollback and migration protocol, resource minima, and exact
-source-release contract/prodigy/Mothership hashes. The generator computes the target
+source-release contract/prodigy/Mothership hashes. Qualified builds must also run the
+adjacent-version test with the previous release's helper and exact contract. Build
+both helpers on the controller or its local Linux guest. The
+[local release gate and clean three-Brain rehearsal](../../dev/tests/serial_upgrade_runtime_qualification.md)
+describe the inputs and commands. The generator computes the target
 component hashes from the binaries it actually packages; a policy cannot supply or
 override them. Omitted, malformed, incomplete, unknown-axis, wrong-architecture, or
 non-one-to-one source policies fail closed or retain the unsupported local contract.

@@ -169,7 +169,7 @@ run_case()
    rm -f "${route_state_file}"
    set +e
    env "${base_env[@]}" "ROUTE_SCENARIO=${scenario}" "LAUNCHER_EXEC_STATUS=${exec_status}" "APPLE_LINUX_DEV_INSTANCE=${instance}" \
-      "${subject}" "${fixture_repo}/build/prodigy" > "${output}" 2>&1
+      "${subject}" "${fixture_repo}/build/prodigy" "${@:3}" > "${output}" 2>&1
    status=$?
    set -e
 }
@@ -188,6 +188,11 @@ expect()
 
 run_case exact
 expect 0 'launcher ensure,netstat,route get,netstat,launcher exec,launcher stop'
+
+run_case default 0 --adjacent-clean=1
+expect 0 'launcher ensure,launcher exec,launcher stop'
+run_case default 37 --adjacent-clean=1
+expect 37 'launcher ensure,launcher exec,launcher stop'
 
 run_case default
 expect 0 'launcher ensure,netstat,route get,route add,route get,netstat,launcher exec,route delete,launcher stop'

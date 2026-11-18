@@ -53,6 +53,12 @@ update_continuity_probe_interval_ms=250
 update_continuity_max_failures=0
 update_fault_receipt=
 update_command_timeout=240
+adjacent_clean=0
+adjacent_source_version=
+adjacent_target_version=
+adjacent_source_digest=
+adjacent_target_digest=
+test_initial_bundle=
 os_update_restart_on_command="${PRODIGY_DEV_OS_UPDATE_RESTART_ON_COMMAND:-0}"
 os_update_command_timeout=90
 os_update_rollout_timeout=
@@ -163,6 +169,9 @@ do
          key="${key//-/_}"
          printf -v "${key}" '%s' "${1#*=}"
          ;;
+      --adjacent-clean=*|--adjacent-source-version=*|--adjacent-target-version=*|--adjacent-source-digest=*|--adjacent-target-digest=*|--test-initial-bundle=*)
+         key="${1%%=*}"; key="${key#--}"; key="${key//-/_}"; printf -v "${key}" '%s' "${1#*=}"
+         ;;
       --runner-mode=*|--workspace-root=*|--manifest-path=*|--machines=*|--brains=*|--test-machine-logical-cores=*|--test-machine-memory-mb=*|--test-machine-storage-mb=*|--duration=*|--brain-bootstrap-family=*|--inter-container-mtu=*|--enable-fake-ipv4-boundary=*|--mothership-bin=*|--mothership-autoscale-interval-seconds=*|--mothership-update-prodigy-input=*|--mothership-update-start=*|--os-update-restart-on-command=*|--os-update-command-timeout=*|--os-update-rollout-timeout=*|--master-index=*|--fault-mode=*|--fault-targets=*|--fault-start=*|--fault-start-on-ready=*|--fault-duration=*|--fault-cycles=*|--fault-down=*|--fault-up=*|--post-fault-window=*|--fault-master-change-budget-ms=*|--update-master-change-budget-ms=*|--update-order-budget-ms=*|--expect-master-available=*|--expect-master-change=*|--expect-master-change-during-fault=*|--expect-peer-recovery=*|--expect-full-brain-registration=*|--deploy-plan-json=*|--deploy-container-zstd=*|--deploy-expect-accept=*|--deploy-expect-text=*|--deploy-second-plan-json=*|--deploy-second-container-zstd=*|--deploy-second-start=*|--deploy-second-expect-accept=*|--deploy-second-expect-text=*|--deploy-second-container-log-receipt=*|--deploy-third-plan-json=*|--deploy-third-container-zstd=*|--deploy-third-start=*|--deploy-third-expect-accept=*|--deploy-third-expect-text=*|--deploy-fourth-plan-json=*|--deploy-fourth-container-zstd=*|--deploy-fourth-start=*|--deploy-fourth-expect-accept=*|--deploy-fourth-expect-text=*|--deploy-fourth-container-log-receipt=*|--deploy-ping-port=*|--deploy-ping-payload=*|--deploy-ping-expect=*|--deploy-ping-all=*|--deploy-ping-after-fault=*|--deploy-skip-probe=*|--deploy-report-application=*|--deploy-report-version-id=*|--deploy-report-version-min=*|--deploy-report-attempts=*|--deploy-report-min-healthy=*|--deploy-report-max-healthy-min=*|--deploy-report-final-healthy-min=*|--deploy-report-final-healthy-max=*|--deploy-report-min-target=*|--deploy-report-max-target-min=*|--deploy-report-final-target-max=*|--deploy-report-min-deployed=*|--deploy-report-max-deployed-min=*|--deploy-report-final-deployed-max=*|--deploy-report-min-shard-groups=*|--deploy-report-max-shard-groups-min=*|--deploy-report-final-shard-groups-max=*|--deploy-report-max-crashes-max=*|--deploy-report-runtime-cores-min=*|--deploy-report-runtime-memory-min-mb=*|--deploy-report-runtime-storage-min-mb=*|--deploy-report-runtime-cores-max-min=*|--deploy-report-runtime-memory-max-min-mb=*|--deploy-report-runtime-storage-max-min-mb=*|--deploy-report-require-scaler=*|--deploy-report-require-scaler-value-min=*|--deploy-report-traffic-burst=*|--deploy-report-success-hold-ms=*|--deploy-report-floor-min-runtime-ms=*|--deploy-report-poll-interval-ms=*|--deploy-mesh-mode=*|--deploy-mesh-require-all=*)
          key="${1%%=*}"
          key="${key#--}"
@@ -207,6 +216,21 @@ for value in "${two_cluster_coexistence}" "${enable_fake_ipv4_boundary}" "${upda
 do
    boolean "${value}" || fail "boolean option is invalid: ${value}"
 done
+boolean "${adjacent_clean}" || fail "adjacent-clean must be 0 or 1"
+if [[ "${adjacent_clean}" == 1 ]]
+then
+   [[ "${machines}" == 3 && "${brains}" == 3 ]] || fail "clean-adjacent requires exactly three Brain machines"
+   [[ "${adjacent_source_version}" =~ ^[0-9]+$ && "${adjacent_target_version}" =~ ^[0-9]+$ &&
+      "${adjacent_target_version}" -eq $((adjacent_source_version + 1)) ]] || fail "clean-adjacent versions must be adjacent"
+   [[ "${adjacent_source_digest}" =~ ^[0-9a-f]{64}$ && "${adjacent_target_digest}" =~ ^[0-9a-f]{64}$ &&
+      "${adjacent_source_digest}" != "${adjacent_target_digest}" ]] || fail "clean-adjacent requires distinct canonical bundle hashes"
+   [[ -r "${test_initial_bundle}" && -n "${mothership_plan_upgrade_target_bundle}" &&
+      -n "${mothership_plan_upgrade_source_bundle}" && -n "${mothership_update_prodigy_input}" ]] ||
+      fail "clean-adjacent requires source bootstrap and admitted source/target bundles"
+   [[ "${update_continuity_probe}" == 0 && -z "${deploy_plan_json}" && -z "${deploy_container_zstd}" &&
+      -z "${deploy_report_application}" && "${deploy_ping_port}" == 0 ]] ||
+      fail "clean-adjacent must not configure an application probe"
+fi
 if [[ -n "${update_fault_receipt}" ]]
 then
    fail "receipt-gated update faults require the typed per-member rollout receipt report; descriptive clusterReport updateStage is not a receipt"
@@ -330,7 +354,22 @@ then
 fi
 
 tmpdir="$(mktemp -d "${repo_root}/.run/prodigy-dev-harness.XXXXXX")"
-if [[ -z "${workspace_root}" ]]
+provider_tmp=
+if [[ -n "${mothership_update_prodigy_input}" ]]
+then
+   # Each simulated machine sees the provider workspace at this same absolute
+   # path. The bundle installer rotates and retires /root/prodigy as one tree.
+   if [[ -z "${workspace_root}" ]]
+   then
+      provider_tmp="$(mktemp -d /tmp/prodigy-dev-provider.XXXXXX)"
+      workspace_root="${provider_tmp}/workspace"
+   fi
+   case "$(realpath -m -- "${workspace_root}")" in
+      /root/prodigy|/root/prodigy/*|/root/prodigy.prev|/root/prodigy.prev/*|/root/prodigy.new|/root/prodigy.new/*)
+         fail "upgrade provider workspace overlaps a machine installation"
+         ;;
+   esac
+elif [[ -z "${workspace_root}" ]]
 then
    workspace_root="${tmpdir}/workspace"
 fi
@@ -341,7 +380,12 @@ then
    manifest_path="${provider_manifest}"
 fi
 cluster_name="harness-$$-${RANDOM}"
-export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${PRODIGY_MOTHERSHIP_TIDESDB_PATH:-${tmpdir}/mothership.tidesdb}"
+if [[ "${adjacent_clean}" == 1 ]]; then
+   export XDG_DATA_HOME="${tmpdir}/xdg"
+   export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${tmpdir}/mothership.tidesdb"
+else
+   export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${PRODIGY_MOTHERSHIP_TIDESDB_PATH:-${tmpdir}/mothership.tidesdb}"
+fi
 create_log="${tmpdir}/create.log"
 cluster_created=0
 keep_tmp="${PRODIGY_DEV_KEEP_TMP:-0}"
@@ -401,6 +445,10 @@ cleanup()
          preserve_tmp=1
          preserve_observation_logs
       fi
+   fi
+   if [[ -n "${provider_tmp}" ]]
+   then
+      rmdir "${provider_tmp}" 2>/dev/null || echo "DEBUG: retained provider workspace ${workspace_root}" >&2
    fi
    if [[ "${manifest_path}" != "${provider_manifest}" && -L "${manifest_path}" ]]
    then
@@ -476,7 +524,7 @@ create_request="$(jq -nc \
       machineUpdateCadenceMins:$cadence
    }')"
 
-if ! "${mothership_bin}" createCluster "${create_request}" >"${create_log}" 2>&1
+if ! "${mothership_bin}" createCluster "${create_request}" ${test_initial_bundle:+"${test_initial_bundle}"} >"${create_log}" 2>&1
 then
    if rg -q "^createCluster success=0 created=1 name=${cluster_name} failure=" "${create_log}"
    then
@@ -499,10 +547,17 @@ then
    ln -sfn "${provider_manifest}" "${manifest_path}"
 fi
 
+cluster_report_target="${cluster_name}"
+if [[ "${adjacent_clean}" == 1 ]]; then
+   timeout 8s "${mothership_bin}" printClusters >"${tmpdir}/adjacent-registry.log" || fail "could not read the created test cluster identity"
+   cluster_report_target="$(awk -v name="name=${cluster_name}" '$1 == name && $2 ~ /^clusterUUID=/ {sub(/^clusterUUID=/, "", $2); print $2}' "${tmpdir}/adjacent-registry.log")"
+   [[ "${cluster_report_target}" =~ ^0x[0-9a-f]{1,32}$ && ! "${cluster_report_target}" =~ ^0x0+$ ]] || fail "missing unique test cluster UUID"
+fi
+
 cluster_report()
 {
    local output="$1"
-   timeout 8s "${mothership_bin}" clusterReport "${cluster_name}" >"${output}" 2>&1
+   timeout 8s "${mothership_bin}" clusterReport "${cluster_report_target}" >"${output}" 2>&1
 }
 
 application_report()
@@ -552,9 +607,110 @@ wait_cluster_healthy()
    return 1
 }
 
-wait_cluster_healthy || fail "test cluster did not become healthy"
+adjacent_complete_report_members()
+{
+   local report="$1" expected_version="$2" expected_digest="$3" output="$4"
+   # ClusterStatusReport has no cluster UUID field: clusterReport's configured
+   # target names the stored cluster, while this validates all reported member
+   # UUIDs and every machine-local status line in one authenticated response.
+   awk -v expected_machines="${machines}" -v expected_version="${expected_version}" -v expected_digest="${expected_digest}" '
+      function finish_machine() {
+         if (!in_machine) return
+         if (!healthy_brain || identity_lines != 1 || lifecycle_lines != 1 || maintenance_lines != 1 ||
+             inventory_lines != 1 || machine_uuid == "" || !ready || !target_bundle) invalid = 1
+         if (machine_uuid != "") {
+            if (++uuid_count[machine_uuid] != 1) invalid = 1
+         }
+      }
+      /^nMachines: / {
+         ++machine_count_lines
+         if ($0 == "nMachines: " expected_machines) declared_machine_count = 1
+         next
+      }
+      /^[[:space:]]*Machine: / {
+         finish_machine()
+         ++machine_blocks; in_machine = 1
+         healthy_brain = ($0 ~ /^[[:space:]]*Machine: state=healthy role=brain([[:space:]]|$)/)
+         machine_uuid = ""; ready = 0; target_bundle = 0
+         identity_lines = lifecycle_lines = maintenance_lines = inventory_lines = 0
+         next
+      }
+      /^[[:space:]]*identity uuid=/ {
+         ++identity_lines
+         identity_text = $0
+         sub(/^[[:space:]]*identity uuid=/, "", identity_text)
+         sub(/[[:space:]].*$/, "", identity_text)
+         if (identity_text ~ /^0x[0-9a-f]+$/ && identity_text !~ /^0x0+$/ && length(identity_text) <= 34) {
+            sub(/^0x0*/, "0x", identity_text); machine_uuid = identity_text
+         }
+         else invalid = 1
+         next
+      }
+      /^[[:space:]]*lifecycle / {
+         ++lifecycle_lines
+         master_text = $0
+         sub(/^.*currentMaster=/, "", master_text)
+         sub(/[[:space:]].*$/, "", master_text)
+         if ($0 ~ /controlPlaneReachable=1([[:space:]]|$)/ &&
+             $0 ~ /runtimeReady=1([[:space:]]|$)/ && (master_text == "0" || master_text == "1")) {
+            ready = 1; masters += master_text
+         } else invalid = 1
+         next
+      }
+      /^[[:space:]]*maintenance / {
+         ++maintenance_lines
+         if ($0 ~ ("runningProdigyVersion=" expected_version "([[:space:]]|$)") &&
+             $0 ~ ("approvedBundleSHA256=" expected_digest "([[:space:]]|$)")) target_bundle = 1
+         else invalid = 1
+         next
+      }
+      /^[[:space:]]*collectedAtMs=/ {
+         ++inventory_lines
+         if ($0 !~ /[[:space:]]inventoryComplete=1([[:space:]]|$)/) invalid = 1
+         next
+      }
+      END {
+         finish_machine()
+         if (machine_count_lines != 1 || !declared_machine_count || machine_blocks != expected_machines ||
+             length(uuid_count) != expected_machines || masters != 1 || invalid) exit 1
+         for (uuid in uuid_count) print uuid
+      }
+   ' "${report}" | sort -u >"${output}"
+}
+
+wait_adjacent_complete_report()
+{
+   local expected_version="$1" expected_digest="$2" expected_members="$3" receipt="$4"
+   local deadline=$((SECONDS + 120)) report="${tmpdir}/adjacent-report-candidate.log" members="${tmpdir}/adjacent-report-candidate-members"
+   while (( SECONDS < deadline ))
+   do
+      if cluster_report "${report}" && adjacent_complete_report_members "${report}" "${expected_version}" "${expected_digest}" "${members}"
+      then
+         if [[ -z "${expected_members}" ]] || cmp "${expected_members}" "${members}" >/dev/null
+         then
+            cp "${report}" "${receipt}"
+            cp "${members}" "${receipt%.log}-members"
+            return 0
+         fi
+      fi
+      sleep 0.2
+   done
+   sed -n '1,240p' "${report}" >&2 || true
+   return 1
+}
+
 initial_report="${tmpdir}/cluster-initial.log"
-cluster_report "${initial_report}" || fail "initial cluster report failed"
+if [[ "${adjacent_clean}" == 1 ]]
+then
+   [[ -r "${test_initial_bundle}" ]] || fail "clean-adjacent requires a readable source bootstrap bundle"
+   [[ "$(sha256sum "${test_initial_bundle}" | awk '{print $1}')" == "${adjacent_source_digest}" ]] || fail "clean-adjacent source bundle hash does not match bootstrap input"
+   [[ "${adjacent_target_version}" -eq $((adjacent_source_version + 1)) && "${adjacent_source_digest}" != "${adjacent_target_digest}" ]] || fail "clean-adjacent release identities are invalid"
+   wait_adjacent_complete_report "${adjacent_source_version}" "${adjacent_source_digest}" "" "${initial_report}" || fail "clean-adjacent source fleet did not produce one complete exact report"
+   cp "${initial_report%.log}-members" "${tmpdir}/adjacent-source-members"
+else
+   wait_cluster_healthy || fail "test cluster did not become healthy"
+   cluster_report "${initial_report}" || fail "initial cluster report failed"
+fi
 
 master_index_from_report()
 {
@@ -1122,7 +1278,15 @@ then
          fail "updateProdigy failed"
       }
    fi
-   wait_cluster_healthy || fail "cluster did not recover after updateProdigy"
+   if [[ "${adjacent_clean}" == 1 ]]
+   then
+      wait_adjacent_complete_report "${adjacent_target_version}" "${adjacent_target_digest}" \
+         "${tmpdir}/adjacent-source-members" "${tmpdir}/adjacent-target-receipt.log" ||
+         fail "clean-adjacent target fleet did not produce one complete exact report"
+      echo "CLEAN_VERSION_TRANSITION cluster=${cluster_report_target} operation=${mothership_plan_upgrade_operation_id} sourceVersion=${adjacent_source_version} sourceBundle=${adjacent_source_digest} targetVersion=${adjacent_target_version} targetBundle=${adjacent_target_digest} readyBrains=3 masters=1"
+   else
+      wait_cluster_healthy || fail "cluster did not recover after updateProdigy"
+   fi
    update_after="$(date +%s%3N)"
    [[ $((update_after - update_before)) -le "${update_order_budget_ms}" || "${update_order_budget_ms}" -eq 0 ]] || fail "updateProdigy exceeded its completion budget"
 fi

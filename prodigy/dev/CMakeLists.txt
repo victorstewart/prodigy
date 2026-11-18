@@ -76,6 +76,11 @@ set(
    CACHE FILEPATH
    "Explicit qualified upgrade-release policy JSON; empty keeps local bundle contracts unsupported"
 )
+set(PRODIGY_TRANSITION_SOURCE_UNIT "" CACHE FILEPATH "Local state-transition test executable built with the preceding Prodigy release")
+set(PRODIGY_TRANSITION_SOURCE_CONTRACT "" CACHE FILEPATH "Preceding release's exact upgrade-compatibility.json")
+set(PRODIGY_TRANSITION_TARGET_UNIT "" CACHE FILEPATH "Locally executable candidate state-transition test for cross builds")
+set(PRODIGY_TRANSITION_SOURCE_BUNDLE "" CACHE FILEPATH "Native predecessor bundle beside its Prodigy and Mothership executables for the local three-Brain rehearsal")
+set(PRODIGY_TRANSITION_TARGET_BUNDLE "" CACHE FILEPATH "Native candidate rehearsal bundle built from the same candidate source for a cross-architecture release")
 if (PRODIGY_ENABLE_DEBUG_LOGGING)
    set(PRODIGY_DEBUG_VALUE 1)
 else()
@@ -743,6 +748,7 @@ add_executable(prodigy_brain_replication_credentials_unit ${CMAKE_CURRENT_SOURCE
 add_executable(prodigy_brain_spot_async_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_spot_async_unit.cpp)
 add_executable(prodigy_pairing_parser_adversarial_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_pairing_parser_adversarial_unit.cpp)
 add_executable(prodigy_bootstrap_config_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bootstrap_config_unit.cpp)
+add_executable(prodigy_version_transition_state_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_version_transition_state_unit.cpp)
 add_executable(prodigy_persistent_state_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_persistent_state_unit.cpp)
 add_executable(prodigy_stateful_serving_authority_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_stateful_serving_authority_unit.cpp)
 add_executable(prodigy_async_persistence_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_async_persistence_unit.cpp)
@@ -880,6 +886,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_pairing_parser_adversarial_unit
    prodigy_bootstrap_config_unit
    prodigy_persistent_state_unit
+   prodigy_version_transition_state_unit
    prodigy_stateful_serving_authority_unit
    prodigy_async_persistence_unit
    prodigy_brain_async_authority_unit
@@ -989,7 +996,48 @@ set(PRODIGY_COMMON_DEPO_TARGETS
 
 set(PRODIGY_BUNDLE_OUTPUT "${CMAKE_BINARY_DIR}/prodigy.${PRODIGY_RESOLVED_TARGET_ARCH}.bundle.tar.zst")
 set(PRODIGY_BUNDLE_SHA256_OUTPUT "${PRODIGY_BUNDLE_OUTPUT}.sha256")
+set(_packaged_bundle "${PRODIGY_BUNDLE_OUTPUT}")
+if (PRODIGY_UPGRADE_RELEASE_POLICY)
+   set(_stage_dir "${CMAKE_BINARY_DIR}/transition-candidate")
+   set(_packaged_bundle "${_stage_dir}/prodigy.${PRODIGY_RESOLVED_TARGET_ARCH}.bundle.tar.zst")
+   set(_rehearsal_stamp "${PRODIGY_BUNDLE_OUTPUT}.transition-passed")
+   set(_clear_release COMMAND "${CMAKE_COMMAND}" -E rm -f
+       "${PRODIGY_BUNDLE_OUTPUT}" "${PRODIGY_BUNDLE_SHA256_OUTPUT}" "${_rehearsal_stamp}" "${PRODIGY_BUNDLE_OUTPUT}.transition-unit")
+   set(_prepare_stage COMMAND "${CMAKE_COMMAND}" -E make_directory "${_stage_dir}")
+endif()
 set(PRODIGY_UPGRADE_COMPATIBILITY_CONTRACT "${CMAKE_BINARY_DIR}/upgrade-compatibility.json")
+if (PRODIGY_UPGRADE_RELEASE_POLICY AND NOT PRODIGY_TRANSITION_SOURCE_BUNDLE)
+   message(FATAL_ERROR "Qualified release builds require PRODIGY_TRANSITION_SOURCE_BUNDLE for the local three-Brain transition")
+endif()
+if (PRODIGY_TRANSITION_SOURCE_UNIT OR PRODIGY_TRANSITION_SOURCE_BUNDLE)
+   file(READ "${PRODIGY_ROOT}/prodigy/version.h" _version_header)
+   string(REGEX MATCH "ProdigyBinaryVersion = ([0-9]+);" _version_line "${_version_header}")
+   set(_version_number "${CMAKE_MATCH_1}")
+endif()
+if (PRODIGY_TRANSITION_SOURCE_BUNDLE)
+   get_filename_component(_source_release_dir "${PRODIGY_TRANSITION_SOURCE_BUNDLE}" DIRECTORY)
+   set(_rehearsal_source_pair "${_source_release_dir}/prodigy" "${_source_release_dir}/mothership")
+   foreach(_file IN ITEMS "${PRODIGY_TRANSITION_SOURCE_BUNDLE}" ${_rehearsal_source_pair} ${PRODIGY_TRANSITION_TARGET_BUNDLE})
+      if (NOT EXISTS "${_file}")
+         message(FATAL_ERROR "Missing native rehearsal input: ${_file}")
+      endif()
+   endforeach()
+   if (PRODIGY_TRANSITION_TARGET_BUNDLE)
+      set(_rehearsal_target "${PRODIGY_TRANSITION_TARGET_BUNDLE}")
+   else()
+      set(_rehearsal_target "${_packaged_bundle}")
+   endif()
+   math(EXPR _previous_version "${_version_number} - 1")
+   set(_rehearsal_driver "${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_serial_upgrade_runtime_qualification.sh")
+   set(_rehearsal_command "${CMAKE_COMMAND}" -E env --unset=PRODIGY_DEV_SERIAL_UPGRADE_LAUNCHER
+       bash "${_rehearsal_driver}" --clean-adjacent ${_rehearsal_source_pair}
+       "${PRODIGY_TRANSITION_SOURCE_BUNDLE}" "${_rehearsal_target}" "${_previous_version}" "${_version_number}" 0x1)
+endif()
+if (PRODIGY_TRANSITION_TARGET_UNIT)
+   get_filename_component(_prodigy_transition_target "${PRODIGY_TRANSITION_TARGET_UNIT}" ABSOLUTE)
+else()
+   set(_prodigy_transition_target "$<TARGET_FILE:prodigy_version_transition_state_unit>")
+endif()
 set(PRODIGY_UPGRADE_COMPATIBILITY_POLICY_ARGS)
 set(PRODIGY_UPGRADE_COMPATIBILITY_POLICY_DEPENDS)
 if (NOT PRODIGY_UPGRADE_RELEASE_POLICY STREQUAL "")
@@ -998,7 +1046,18 @@ if (NOT PRODIGY_UPGRADE_RELEASE_POLICY STREQUAL "")
       message(FATAL_ERROR "PRODIGY_UPGRADE_RELEASE_POLICY does not exist: ${PRODIGY_UPGRADE_RELEASE_POLICY}")
    endif()
    list(APPEND PRODIGY_UPGRADE_COMPATIBILITY_POLICY_ARGS "-DRELEASE_POLICY=${PRODIGY_UPGRADE_RELEASE_POLICY}")
-   list(APPEND PRODIGY_UPGRADE_COMPATIBILITY_POLICY_DEPENDS "${PRODIGY_UPGRADE_RELEASE_POLICY}")
+   foreach(_input IN ITEMS PRODIGY_TRANSITION_SOURCE_UNIT PRODIGY_TRANSITION_SOURCE_CONTRACT)
+      if (NOT EXISTS "${${_input}}")
+         message(FATAL_ERROR "${_input} is required to qualify an upgrade release")
+      endif()
+   endforeach()
+   list(APPEND PRODIGY_UPGRADE_COMPATIBILITY_POLICY_ARGS
+        "-DTRANSITION_SOURCE_UNIT=${PRODIGY_TRANSITION_SOURCE_UNIT}"
+        "-DTRANSITION_SOURCE_CONTRACT=${PRODIGY_TRANSITION_SOURCE_CONTRACT}"
+        "-DTRANSITION_TARGET_UNIT=${_prodigy_transition_target}")
+   list(APPEND PRODIGY_UPGRADE_COMPATIBILITY_POLICY_DEPENDS "${PRODIGY_UPGRADE_RELEASE_POLICY}"
+        "${PRODIGY_TRANSITION_SOURCE_UNIT}" "${PRODIGY_TRANSITION_SOURCE_CONTRACT}" "${_prodigy_transition_target}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_version_transition_state.sh" "${PRODIGY_ROOT}/prodigy/version.h")
 endif()
 set(PRODIGY_BUNDLE_LIBRARY_SEARCH_DIRS
    ${CMAKE_C_IMPLICIT_LINK_DIRECTORIES}
@@ -1265,6 +1324,7 @@ target_compile_options(prodigy_provider_elastic_address_unit PUBLIC -O0 -fno-lto
 target_compile_options(prodigy_machine_hardware_unit PUBLIC -O2)
 target_compile_options(prodigy_machine_fragment_unit PUBLIC -O2)
 target_compile_options(prodigy_persistent_state_unit PUBLIC -O0 -fno-lto)
+target_compile_options(prodigy_version_transition_state_unit PRIVATE -O0 -fno-lto)
 target_compile_options(prodigy_test_cluster_boot_json PUBLIC -O2)
 target_compile_options(prodigy_bundle_artifact_unit PUBLIC -O2)
 target_compile_options(prodigy_remote_bootstrap_unit PUBLIC -O2)
@@ -1641,6 +1701,7 @@ add_custom_target(prodigy_pingpong_unready_container_artifact ALL DEPENDS "${PRO
 
 add_custom_command(
    OUTPUT "${PRODIGY_UPGRADE_COMPATIBILITY_CONTRACT}"
+   ${_clear_release}
    COMMAND "${CMAKE_COMMAND}"
            -DPRODIGY_BINARY=$<TARGET_FILE:prodigy>
            -DMOTHERSHIP_BINARY=$<TARGET_FILE:mothership>
@@ -1657,14 +1718,16 @@ add_custom_command(
 )
 
 add_custom_command(
-   OUTPUT "${PRODIGY_BUNDLE_OUTPUT}"
+   OUTPUT "${_packaged_bundle}"
+   ${_clear_release}
+   ${_prepare_stage}
    COMMAND "${CMAKE_COMMAND}" -E env
            CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
            cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
            bundle flat
            --binary "$<TARGET_FILE:prodigy>"
            --build-dir "${CMAKE_BINARY_DIR}"
-           --output "${PRODIGY_BUNDLE_OUTPUT}"
+           --output "${_packaged_bundle}"
            ${PRODIGY_BUNDLE_LIBRARY_SEARCH_ARGS}
            --tool-binary "${PRODIGY_BUNDLED_FIO_BIN}"
            --tool-binary "${PRODIGY_BUNDLED_IPERF3_BIN}"
@@ -1706,26 +1769,45 @@ add_custom_command(
            "${PRODIGY_ROOT}/prodigy/dns/prodigy-dns-resolver.deployment.plan.v1.json.in"
            ${PRODIGY_ACME_HOOK_SCRIPTS}
            ${DISCOMBOBULATOR_SOURCE_FILES}
-   COMMENT "Packaging ${PRODIGY_BUNDLE_OUTPUT}"
+   COMMENT "Packaging ${_packaged_bundle}"
    COMMAND_EXPAND_LISTS
    VERBATIM
 )
 
-add_custom_target(prodigy_bundle DEPENDS "${PRODIGY_BUNDLE_OUTPUT}")
-
 add_custom_command(
-   OUTPUT "${PRODIGY_BUNDLE_SHA256_OUTPUT}"
+   OUTPUT "${_packaged_bundle}.sha256"
    COMMAND "${CMAKE_COMMAND}"
-           -DINPUT_BUNDLE=${PRODIGY_BUNDLE_OUTPUT}
-           -DOUTPUT_SHA256=${PRODIGY_BUNDLE_SHA256_OUTPUT}
+           "-DINPUT_BUNDLE=${_packaged_bundle}"
+           "-DOUTPUT_SHA256=${_packaged_bundle}.sha256"
            -P "${CMAKE_CURRENT_SOURCE_DIR}/write_prodigy_bundle_sha256_file.cmake"
-   DEPENDS "${PRODIGY_BUNDLE_OUTPUT}" "${CMAKE_CURRENT_SOURCE_DIR}/write_prodigy_bundle_sha256_file.cmake"
-   COMMENT "Generating ${PRODIGY_BUNDLE_SHA256_OUTPUT}"
+   DEPENDS "${_packaged_bundle}" "${CMAKE_CURRENT_SOURCE_DIR}/write_prodigy_bundle_sha256_file.cmake"
    VERBATIM
 )
 
+if (PRODIGY_UPGRADE_RELEASE_POLICY)
+   # All public artifacts share this edge, including direct requests for the
+   # checksum. The cluster needs an immutable staged package during rehearsal.
+   add_custom_command(
+      OUTPUT "${PRODIGY_BUNDLE_OUTPUT}" "${PRODIGY_BUNDLE_SHA256_OUTPUT}" "${_rehearsal_stamp}"
+             "${PRODIGY_BUNDLE_OUTPUT}.transition-unit"
+      ${_clear_release}
+      COMMAND ${_rehearsal_command}
+      COMMAND "${CMAKE_COMMAND}" -E copy "${_packaged_bundle}" "${PRODIGY_BUNDLE_OUTPUT}.tmp"
+      COMMAND "${CMAKE_COMMAND}" -E copy "${_prodigy_transition_target}" "${PRODIGY_BUNDLE_OUTPUT}.transition-unit"
+      COMMAND "${CMAKE_COMMAND}" -E copy "${_packaged_bundle}.sha256" "${_rehearsal_stamp}"
+      COMMAND "${CMAKE_COMMAND}" -E copy "${_packaged_bundle}.sha256" "${PRODIGY_BUNDLE_SHA256_OUTPUT}"
+      COMMAND "${CMAKE_COMMAND}" -E rename "${PRODIGY_BUNDLE_OUTPUT}.tmp" "${PRODIGY_BUNDLE_OUTPUT}"
+      DEPENDS "${_packaged_bundle}" "${_packaged_bundle}.sha256" "${_prodigy_transition_target}"
+              ${_rehearsal_source_pair} "${PRODIGY_TRANSITION_SOURCE_BUNDLE}" "${_rehearsal_target}" "${_rehearsal_driver}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_netns_harness.sh"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_test_cluster.sh"
+      COMMENT "Qualifying the local three-Brain version transition"
+      VERBATIM
+   )
+endif()
+
 add_custom_target(prodigy_bundle_sha256 DEPENDS "${PRODIGY_BUNDLE_SHA256_OUTPUT}")
-add_dependencies(prodigy_bundle prodigy_bundle_sha256)
+add_custom_target(prodigy_bundle DEPENDS "${PRODIGY_BUNDLE_OUTPUT}" "${PRODIGY_BUNDLE_SHA256_OUTPUT}")
 add_dependencies(prodigy_bundle_artifact_unit prodigy_bundle prodigy_bundle_sha256)
 add_dependencies(prodigy_pingpong_container_artifact prodigy_bundle)
 add_dependencies(prodigy_pingpong_isolation_container_artifact prodigy_bundle)
@@ -2248,6 +2330,16 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_brain_config_ssh_replication_unit
    )
 
+   if (PRODIGY_TRANSITION_SOURCE_UNIT)
+      add_test(NAME prodigy_version_transition_state
+               COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_version_transition_state.sh"
+                       "${PRODIGY_TRANSITION_SOURCE_UNIT}" "${_prodigy_transition_target}" "${_version_number}")
+      set_tests_properties(prodigy_version_transition_state PROPERTIES TIMEOUT 120)
+   endif()
+   if (PRODIGY_TRANSITION_SOURCE_BUNDLE)
+      add_test(NAME prodigy_clean_version_transition COMMAND ${_rehearsal_command})
+      set_tests_properties(prodigy_clean_version_transition PROPERTIES RUN_SERIAL TRUE TIMEOUT 900)
+   endif()
    add_test(
       NAME prodigy_persistent_state_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_persistent_state_unit

@@ -205,8 +205,10 @@ case "$(uname -s)" in
          guest_prodigy="$(translate_path "${prodigy_path}")" || fail "Prodigy binary is not mounted in ${container_name}"
 
          translated=()
+         guest_only_upgrade=0
          for argument in "$@"
          do
+            [[ "${argument}" != --adjacent-clean=1 ]] || guest_only_upgrade=1
             if [[ "${argument}" == --*=/* ]]
             then
                option="${argument%%=*}"
@@ -236,6 +238,12 @@ case "$(uname -s)" in
             "${guest_prodigy}"
          )
          [[ "${#translated[@]}" -eq 0 ]] || command+=("${translated[@]}")
+         # All clean-upgrade observations come from Mothership in this guest.
+         # No Mac client needs a route to the disposable machine network.
+         if [[ "${guest_only_upgrade}" == 1 ]]; then
+            "${command[@]}"
+            exit 0
+         fi
       fi
       # Darwin alone owns the temporary route into the Apple guest; Linux and production paths never touch the macOS route table.
       verify_no_more_specific_apple_routes
