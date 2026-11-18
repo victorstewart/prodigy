@@ -211,6 +211,11 @@ public:
     return selfElectAsMaster(reason, replaceLiveMothershipListener);
   }
 
+  bool testApplyQualifiedLiveMasterConflictDecision(bool retainSelf)
+  {
+    return applyQualifiedLiveMasterConflictDecision(retainSelf);
+  }
+
   bool testLocalBrainEligibleForMasterElection(void) const
   {
     return localBrainEligibleForMasterElection();
@@ -8726,6 +8731,51 @@ int main(void)
     brain.brains.erase(peer);
     delete conflictingPeer;
     delete peer;
+  });
+
+  // This invokes only the post-frontier action.  The production caller reaches
+  // it after resolveAuthorityElectionFrontier has accepted authenticated,
+  // durable peer evidence; the fixture ensures that winning that qualified
+  // decision republishes one stable master identity to every live peer.
+  withUniqueMothershipSocket("qualified_live_master_conflict_winner_socket_dir_created", [&] {
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    brain.nBrains = 3;
+    brain.brainConfig.clusterUUID = uint128_t(0x7403);
+    brain.testSelfElectAsMaster("unit-test");
+
+    BrainView *first = makePeer(uint128_t(0x200), 20, IPAddress("10.0.0.12", false).v4);
+    first->connected = true;
+    first->isFixedFile = true;
+    first->fslot = 47;
+    first->existingMasterUUID = first->uuid;
+    first->registrationFresh = true;
+    BrainView *second = makePeer(uint128_t(0x300), 30, IPAddress("10.0.0.13", false).v4);
+    second->connected = true;
+    second->isFixedFile = true;
+    second->fslot = 48;
+    second->existingMasterUUID = second->uuid;
+    second->registrationFresh = true;
+    brain.brains.insert(first);
+    brain.brains.insert(second);
+
+    const bool applied = brain.testApplyQualifiedLiveMasterConflictDecision(true);
+    auto hasRegistration = [](String& buffer) {
+      bool found = false;
+      forEachMessageInBuffer(buffer, [&](Message *message) {
+        found = found || BrainTopic(message->topic) == BrainTopic::registration;
+      });
+      return found;
+    };
+    suite.expect(applied && brain.weAreMaster && brain.noMasterYet == false,
+                 "qualified_live_master_conflict_winner_retains_qualified_master");
+    suite.expect(hasRegistration(first->wBuffer) && hasRegistration(second->wBuffer),
+                 "qualified_live_master_conflict_winner_republishes_to_each_peer");
+
+    brain.brains.erase(first);
+    brain.brains.erase(second);
+    delete first;
+    delete second;
   });
 
   withUniqueMothershipSocket("registration_degraded_rejoin_single_self_claim_socket_dir_created", [&] {
