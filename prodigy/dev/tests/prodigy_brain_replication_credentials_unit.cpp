@@ -48363,6 +48363,147 @@ static void testLegacyCoordinatorMigration(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+static void testQualifiedLiveMasterConflictReconciliation(TestSuite& suite)
+{
+  ScopedRing electionRing;
+  const uint128_t clusterUUID = uint128_t(0x9b99);
+  const uint128_t lowUUID = uint128_t(0x9b01), middleUUID = uint128_t(0x9b02), highUUID = uint128_t(0x9b03);
+  NeuronBase *savedNeuron = thisNeuron;
+
+  auto enrollment = [&](uint128_t operationUUID, uint128_t nodeUUID) {
+    ProdigyTransportCredentialEnrollment value = {};
+    value.operationUUID = operationUUID; value.nodeUUID = nodeUUID; value.clusterUUID = clusterUUID;
+    value.authorityEpoch = 71; value.keyEpoch = 72; value.authorityGeneration = 97;
+    value.role = ProdigyTransportCredentialNodeRole::brain;
+    value.state = ProdigyTransportCredentialEnrollmentState::active;
+    return value;
+  };
+  auto configure = [&](TestBrain& brain, TestNeuron& self, uint128_t selfUUID) {
+    self.uuid = selfUUID; thisNeuron = &self;
+    brain.weAreMaster = true; brain.noMasterYet = false; brain.hasCompletedInitialMasterElection = true;
+    brain.nBrains = 3; brain.boottimens = 10; brain.masterAuthorityEpoch = 191;
+    brain.brainConfig.clusterUUID = clusterUUID; brain.masterAuthorityRuntimeState.generation = 97;
+    auto& root = brain.masterAuthorityRuntimeState.transportCredentialAuthorityRoot;
+    root.authorityEpoch = 71; root.keyEpoch = 72; root.authorityGeneration = 97;
+    for (uint32_t byte = 0; byte < sizeof(root.root); ++byte) root.root[byte] = uint8_t(byte + 1);
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.durableMasterAuthorityRuntimeStateGeneration = 97;
+    brain.masterAuthorityRuntimeState.transportCredentialEnrollments = {enrollment(0x9b11, selfUUID)};
+    if (selfUUID != lowUUID) brain.masterAuthorityRuntimeState.transportCredentialEnrollments.push_back(enrollment(0x9b12, lowUUID));
+    if (selfUUID != middleUUID) brain.masterAuthorityRuntimeState.transportCredentialEnrollments.push_back(enrollment(0x9b13, middleUUID));
+    if (selfUUID != highUUID) brain.masterAuthorityRuntimeState.transportCredentialEnrollments.push_back(enrollment(0x9b14, highUUID));
+  };
+  auto authenticate = [&](TestBrain& brain, BrainView& peer, uint128_t peerUUID) {
+    peer.uuid = peerUUID; peer.connected = true; peer.isFixedFile = true; peer.fslot = int(peerUUID & 0x7fff);
+    peer.registrationFresh = true; peer.boottimens = int64_t(peerUUID); peer.ioGeneration = 1; peer.transportEpoch = 1;
+    peer.existingMasterUUID = peerUUID;
+    brain.brains.insert(&peer);
+    const auto& ledger = brain.masterAuthorityRuntimeState.transportCredentialEnrollments;
+    const auto& authority = brain.masterAuthorityRuntimeState.transportCredentialAuthorityRoot;
+    const auto remote = std::find_if(ledger.begin(), ledger.end(), [&](const auto& entry) {
+      return entry.nodeUUID == peerUUID && entry.role == ProdigyTransportCredentialNodeRole::brain &&
+          entry.state == ProdigyTransportCredentialEnrollmentState::active;
+    });
+    if (remote == ledger.end()) return false;
+    ProdigyTransportCredentialPrelude claim = {};
+    claim.operationUUID = remote->operationUUID; claim.nodeUUID = remote->nodeUUID;
+    claim.authorityEpoch = remote->authorityEpoch; claim.keyEpoch = remote->keyEpoch;
+    claim.authorityGeneration = remote->authorityGeneration; claim.role = remote->role;
+    String prelude = {};
+    if (!prodigyRenderTransportCredentialPrelude(claim, prelude)) return false;
+    ProdigyTransportTLSStream remoteStream = {};
+    reserveTransportStream(peer); reserveTransportStream(remoteStream);
+    if (!brain.beginInternalControlTransport(&peer, false, ProdigyTransportCredentialNodeRole::brain, peerUUID) ||
+        !remoteStream.beginTransportAEGISWithPrelude(true, peerUUID, prelude,
+          [&authority, &ledger, peerUUID](const String& claimed, std::array<uint8_t, 32>& psk,
+                                           String& context, uint128_t& authenticatedUUID) {
+            return prodigyResolveBrainTransportCredentialPeer(authority, ledger, peerUUID,
+                ProdigyTransportCredentialNodeRole::brain, claimed, "brain-brain"_ctv,
+                psk.data(), context, authenticatedUUID);
+          }) || !completeTransportHandshake(peer, remoteStream)) return false;
+    peer.version = ProdigyBinaryVersion;
+    String capability = {};
+    brain.brainHandler(&peer, buildBrainMessage(capability, BrainTopic::acknowledgeCapabilities, uint64_t(2 | 4096)));
+    return peer.transportAEGISEnabled() && peer.isTransportNegotiated() && peer.tlsPeerVerified &&
+        peer.tlsPeerUUID == peerUUID && peer.authorityElectionCapabilityAcknowledged;
+  };
+  auto countRegistrations = [](String& buffer) {
+    uint32_t count = 0;
+    forEachMessageInBuffer(buffer, [&](Message *message) { count += BrainTopic(message->topic) == BrainTopic::registration; });
+    return count;
+  };
+
+  {
+    TestNeuron self = {};
+    TestBrain brain = {};
+    configure(brain, self, lowUUID);
+    BrainView middle = {}, high = {};
+    if (!suite.require(authenticate(brain, middle, middleUUID) && authenticate(brain, high, highUUID),
+                       "qualified_live_master_conflict_authenticates_three_live_voters"))
+    {
+      brain.brains.clear(); thisNeuron = savedNeuron; return;
+    }
+    suite.expect(!brain.reconcileQualifiedLiveMasterConflict(),
+                 "qualified_live_master_conflict_waits_for_all_frontiers");
+    uint64_t generation = 0; String digest = {};
+    const bool qualified = brain.localAuthorityElectionFrontier(generation, digest) &&
+        brain.acceptAuthorityElectionFrontier(&middle, middle.authorityElectionRequestNonce, generation, digest) &&
+        brain.acceptAuthorityElectionFrontier(&high, high.authorityElectionRequestNonce, generation, digest);
+    suite.require(qualified, "qualified_live_master_conflict_accepts_exact_three_voter_frontier");
+    suite.expect(brain.reconcileQualifiedLiveMasterConflict() && brain.weAreMaster && !brain.noMasterYet &&
+                     countRegistrations(middle.wBuffer) > 0 && countRegistrations(high.wBuffer) > 0,
+                 "qualified_live_master_conflict_lowest_uuid_master_republishes_to_two_self_claiming_peers");
+    brain.brains.clear();
+  }
+
+  {
+    TestNeuron self = {};
+    TestBrain brain = {};
+    configure(brain, self, lowUUID);
+    BrainView middle = {}, high = {};
+    if (!suite.require(authenticate(brain, middle, middleUUID) && authenticate(brain, high, highUUID),
+                       "qualified_live_master_conflict_distinct_frontiers_authenticate_three_voters"))
+    {
+      brain.brains.clear(); thisNeuron = savedNeuron; return;
+    }
+    (void)brain.reconcileQualifiedLiveMasterConflict();
+    const String middleDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
+    const String highDigest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv;
+    suite.require(brain.acceptAuthorityElectionFrontier(&middle, middle.authorityElectionRequestNonce, 97, middleDigest) &&
+                      brain.acceptAuthorityElectionFrontier(&high, high.authorityElectionRequestNonce, 97, highDigest),
+                  "qualified_live_master_conflict_records_three_distinct_frontiers");
+    suite.expect(!brain.reconcileQualifiedLiveMasterConflict() && brain.weAreMaster && !brain.noMasterYet,
+                 "qualified_live_master_conflict_three_distinct_frontiers_fails_closed");
+    brain.brains.clear();
+  }
+
+  {
+    TestNeuron self = {};
+    TestBrain brain = {};
+    configure(brain, self, highUUID);
+    BrainView low = {}, middle = {};
+    if (!suite.require(authenticate(brain, low, lowUUID) && authenticate(brain, middle, middleUUID),
+                       "qualified_live_master_conflict_losing_master_authenticates_quorum"))
+    {
+      brain.brains.clear(); thisNeuron = savedNeuron; return;
+    }
+    Machine localMachine = {};
+    localMachine.neuron.machine = &localMachine; localMachine.neuron.connected = true;
+    brain.neurons.insert(&localMachine.neuron);
+    (void)brain.reconcileQualifiedLiveMasterConflict();
+    uint64_t generation = 0; String digest = {};
+    const bool qualified = brain.localAuthorityElectionFrontier(generation, digest) &&
+        brain.acceptAuthorityElectionFrontier(&low, low.authorityElectionRequestNonce, generation, digest) &&
+        brain.acceptAuthorityElectionFrontier(&middle, middle.authorityElectionRequestNonce, generation, digest);
+    suite.require(qualified, "qualified_live_master_conflict_losing_master_has_exact_quorum_frontier");
+    suite.expect(brain.reconcileQualifiedLiveMasterConflict() && !brain.weAreMaster &&
+                     !localMachine.neuron.connected,
+                 "qualified_live_master_conflict_losing_master_relinquishes_neuron_control");
+    brain.neurons.erase(&localMachine.neuron); brain.brains.clear();
+  }
+  thisNeuron = savedNeuron;
+}
+
 int main(void)
 {
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "neuron-pending-pairing-route-order") == 0)
@@ -48422,6 +48563,13 @@ int main(void)
     TestSuite suite;
     testAuthorityElectionFrontierRefreshesDurablePeerRevision(suite);
     std::printf("AUTHORITY_FRONTIER_REFRESH_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "qualified-live-master-conflict") == 0)
+  {
+    TestSuite suite;
+    testQualifiedLiveMasterConflictReconciliation(suite);
+    std::printf("QUALIFIED_LIVE_MASTER_CONFLICT_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "authority-machine-config") == 0)

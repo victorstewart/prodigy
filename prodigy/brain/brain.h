@@ -24743,6 +24743,68 @@ public:
     }
   }
 
+  // A three-way live split has no peer-majority: each incumbent sees one
+  // conflicting claim from each of the other two members.  Registration
+  // advertisements alone therefore cannot converge it.  Reuse the qualified
+  // authority-frontier read barrier, which admits only authenticated current
+  // peers and has an existing deterministic tie rule for one durable frontier.
+  // In particular, do not resolve an unqualified/different-authority split by
+  // address or by an unauthenticated registration claim.
+  bool applyQualifiedLiveMasterConflictDecision(bool retainSelf)
+  {
+    if (retainSelf)
+    {
+      // The selected incumbent must publish its identity over the already
+      // qualified streams; the followers clear their local master state below.
+      publishLocalMasterIdentity();
+      return true;
+    }
+
+    basics_log("registration qualified-master-conflict relinquish self=%016llx%016llx\n",
+               (unsigned long long)(selfBrainUUID() >> 64),
+               (unsigned long long)selfBrainUUID());
+    forfeitMasterStatus();
+    resetMasterBrainAssignment();
+    // The normal election owner repeats the same authority-frontier barrier
+    // before selecting the remote winner.  It must not adopt a conflicting
+    // registration directly.
+    deriveMasterBrain(false);
+    return true;
+  }
+
+  bool reconcileQualifiedLiveMasterConflict(void)
+  {
+    if (!weAreMaster || !authorityElectionRequired())
+    {
+      return false;
+    }
+
+    bool conflictingClaim = false;
+    for (BrainView *peer : brains)
+    {
+      if (!peerHasFreshMasterOwnershipClaim(peer))
+      {
+        continue;
+      }
+      if (peer->existingMasterUUID != selfBrainUUID())
+      {
+        conflictingClaim = true;
+        break;
+      }
+    }
+    if (!conflictingClaim)
+    {
+      return false;
+    }
+
+    bool retainSelf = false;
+    if (!resolveAuthorityElectionFrontier(retainSelf, true))
+    {
+      return false;
+    }
+    return applyQualifiedLiveMasterConflictDecision(retainSelf);
+  }
+
   bool deferPeerArtifactReconciliation(BrainView *peer, uint64_t deploymentID, uint64_t requiredBytes)
   {
     if (peer == nullptr || peer->uuid == 0 || peerRepresentsCurrentMaster(peer) == false || peerSocketActive(peer) == false ||
@@ -24898,6 +24960,11 @@ public:
     driveCousinDiscoverySnapshots(&cousinAuthorityTurn);
     driveCousinSessions(&cousinAuthorityTurn);
     resumeStatefulTopologyRetirements();
+    // Registration can establish the conflicting claims before the first
+    // authority-frontier replies arrive. Revisit the same qualified recovery
+    // owner on the heartbeat so those replies complete a live split rather
+    // than waiting for another unrelated registration.
+    (void)reconcileQualifiedLiveMasterConflict();
     for (BrainView *peer : brains)
     {
       auto noteMasterPeerHeartbeatEligibility = [&](uint8_t state, const char *reason) -> void {
@@ -48019,6 +48086,11 @@ public:
             }
           }
 
+          if (reconcileQualifiedLiveMasterConflict())
+          {
+            break;
+          }
+
           if (weAreMaster && bv->existingMasterUUID != selfBrainUUID())
           {
             // A conflicting master claim must converge through the same bounded
@@ -48182,14 +48254,17 @@ public:
               Ring::queueSend(bv);
             }
           }
-          else if (acceptAuthorityElectionFrontier(bv, nonce, generation, digest) &&
-                   noMasterYet && !weAreMaster)
+          else if (acceptAuthorityElectionFrontier(bv, nonce, generation, digest))
           {
-            if (pendingDesignatedMasterPeerKey != 0)
+            if (weAreMaster)
+            {
+              (void)reconcileQualifiedLiveMasterConflict();
+            }
+            else if (noMasterYet && pendingDesignatedMasterPeerKey != 0)
             {
               drivePendingDesignatedMasterElection("authority-frontier:pending-designated-master");
             }
-            else
+            else if (noMasterYet)
             {
               deriveMasterBrain();
             }
