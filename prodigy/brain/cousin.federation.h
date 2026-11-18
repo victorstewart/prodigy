@@ -10,16 +10,40 @@ inline bool Brain::collectFederatedWorkloads(Vector<ProdigyFederatedWorkloadAdve
     const auto& plan = deployment->plan;
     if (!plan.isStateful || !plan.stateful.federatedWorkloadUUID ||
         plan.stateful.writerMode != StatefulWriterMode::allMasters ||
-        deployment->state == DeploymentState::decommissioning || deployment->state == DeploymentState::failed ||
-        !deployment->nTarget() || !deployment->nShardGroups) continue;
+        deployment->state == DeploymentState::decommissioning || deployment->state == DeploymentState::failed) continue;
     ProdigyFederatedWorkloadAdvertisement ad = {};
     ad.workloadUUID = plan.stateful.federatedWorkloadUUID;
     ad.applicationID = applicationID;
     ad.deploymentID = plan.config.deploymentID();
     ad.artifactSHA256 = plan.config.containerBlobSHA256;
     ad.artifactBytes = plan.config.containerBlobBytes;
-    if (deployment->nShardGroups >= nStatefulServiceGroupSlots - 1) return false;
-    ad.shardGroups = uint16_t(deployment->nShardGroups);
+    uint32_t shardGroups = deployment->nShardGroups;
+    // Container inventory is transient: a reboot/recovery may momentarily
+    // clear its target and shard counters while this exact admitted plan and
+    // durable derived grants still exist.  Continue publishing only the scope
+    // that an active, current-plan grant already proves; never manufacture a
+    // first grant without inventory.
+    if (!deployment->nTarget() || shardGroups == 0) {
+      shardGroups = 0;
+      for (const auto& granted : masterAuthorityRuntimeState.localCousinServicePermissions) {
+        if (granted.localDeploymentID != ad.deploymentID || granted.logicalWorkloadUUID != ad.workloadUUID ||
+            granted.state != ProdigyLocalCousinServicePermissionState::active ||
+            !prodigyFederatedPermissionIsDerived(granted) ||
+            !localCousinServicePermissionMatchesCurrentLivePlan(granted)) continue;
+        // A stateful-cousin grant deliberately records zero here.  Its slot
+        // only proves a lower bound, not a complete topology.  Re-advertise
+        // a recovered inventory only when another exact derived grant carries
+        // the full count, or when never-shard makes one exact by definition.
+        if (granted.destinationShardGroups != 0) {
+          shardGroups = std::max<uint32_t>(shardGroups, granted.destinationShardGroups);
+        } else if (plan.stateful.neverShard) {
+          shardGroups = 1;
+        }
+      }
+      if (shardGroups == 0) continue;
+    }
+    if (shardGroups >= nStatefulServiceGroupSlots - 1 || (plan.stateful.neverShard && shardGroups != 1)) return false;
+    ad.shardGroups = uint16_t(shardGroups);
     ad.seedingPrefix = plan.stateful.seedingPrefix;
     ad.siblingPrefix = plan.stateful.siblingPrefix;
     ad.cousinPrefix = plan.stateful.cousinPrefix;
@@ -316,6 +340,31 @@ inline bool Brain::reconcileFederatedPeer(const ProdigyCousinDiscoverySnapshot& 
     if (old.pairUUID != local.pairUUID || old.state != ProdigyLocalCousinServicePermissionState::active ||
         !prodigyFederatedPermissionIsDerived(old) ||
         std::find(currentPermissions.begin(), currentPermissions.end(), old.permissionUUID) != currentPermissions.end()) continue;
+    // An authenticated catalog is current, but an omitted workload is not a
+    // retirement proof: carrier reconnects and recovering inventory publish a
+    // valid full catalog before their local containers return.  Preserve an
+    // exact locally live grant unless the peer affirmatively advertises the
+    // same logical workload under a different exact deployment contract.
+    // Remote retirement otherwise remains fail-closed through the authenticated
+    // terminal-route transition above; revoked entries never reach this branch.
+    const auto peer = std::find_if(remote.workloads.begin(), remote.workloads.end(), [&](const auto& workload) {
+      return workload.workloadUUID == old.logicalWorkloadUUID;
+    });
+    const bool peerReplacement = peer != remote.workloads.end() &&
+        (peer->deploymentID != old.peerDeploymentID || peer->canonicalPlanSHA256 != old.peerCanonicalPlanSHA256 ||
+         peer->artifactSHA256 != old.peerArtifactSHA256 || peer->artifactBytes != old.peerArtifactBytes);
+    // Plan bytes can remain addressable while their deployment is terminal.
+    // They authorize neither continued publication nor preservation of the
+    // derived grant; a local failed/decommissioning state is affirmative
+    // retirement even if its canonical-plan hash still matches.
+    const auto localDeployment = deployments.find(old.localDeploymentID);
+    const auto currentApplication = deploymentsByApp.find(old.localApplicationID);
+    const bool localRetired = localDeployment == deployments.end() || localDeployment->second == nullptr ||
+        currentApplication == deploymentsByApp.end() || currentApplication->second != localDeployment->second ||
+        currentApplication->second->plan.config.deploymentID() != old.localDeploymentID ||
+        localDeployment->second->state == DeploymentState::failed ||
+        localDeployment->second->state == DeploymentState::decommissioning;
+    if (!localRetired && localCousinServicePermissionMatchesCurrentLivePlan(old) && !peerReplacement) continue;
     bool hasRoute = false;
     for (const auto& route : routes) {
       if (cousinRouteTerminal(route) || (route.sourcePermissionUUID != old.permissionUUID &&

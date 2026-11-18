@@ -45592,6 +45592,122 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
               });
           suite.expect(staleReplayIgnored && finalSeedStillCurrent,
                        "federated_runtime_rejects_stale_seed_donor_replay_without_mothership");
+          // A recovering Brain can receive an authenticated full catalog while
+          // its own deployment inventory is empty.  The durable exact grant
+          // must keep the still-deployed workload visible; peer omission alone
+          // cannot be treated as a retirement or turn the grant into the
+          // terminal generation-2 revocation.
+          const auto liveGroupsBeforeInventoryGap = live.nShardGroups;
+          const auto liveTargetBeforeInventoryGap = live.nTargetBase;
+          live.nShardGroups = 0; live.nTargetBase = 0;
+          ProdigyCousinDiscoverySnapshot inventoryGapLocal = {};
+          suite.require(permissionBrain.buildCousinDiscoverySnapshot(cacheCredential.pairUUID, inventoryGapLocal, true) &&
+                            permissionBrain.appendFederatedDiscovery(inventoryGapLocal),
+                        "federated_runtime_builds_inventory_gap_catalog_from_durable_grant");
+          const auto retainedWorkload = std::find_if(inventoryGapLocal.workloads.begin(), inventoryGapLocal.workloads.end(),
+              [&](const auto& value) { return value.workloadUUID == localFederated.workloads.front().workloadUUID; });
+          ProdigyCousinDiscoverySnapshot incompleteRemote = remoteFederated;
+          incompleteRemote.workloads.clear(); incompleteRemote.records.clear(); incompleteRemote.routeOffers.clear();
+          ++receipt.sequence; ++receipt.connectionID; receipt.snapshot = incompleteRemote;
+          suite.require(prodigyCousinDiscoveryReceiptValid(receipt),
+                        "federated_runtime_accepts_current_incomplete_authenticated_catalog");
+          permissionBrain.receiveCousinDiscoverySnapshot(&selfMachine.neuron, receipt);
+          const auto permissionsBeforeInventoryGap = permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.size();
+          permissionBrain.driveFederatedCousinRoutes();
+          const auto retainedPermission = std::find_if(permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
+              permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end(), [&](const auto& value) {
+                return value.permissionUUID == expected.source.permissionUUID;
+              });
+          suite.expect(retainedWorkload != inventoryGapLocal.workloads.end() &&
+                           retainedWorkload->shardGroups == liveGroupsBeforeInventoryGap &&
+                           retainedPermission != permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end() &&
+                           retainedPermission->state == ProdigyLocalCousinServicePermissionState::active &&
+                           permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.size() == permissionsBeforeInventoryGap &&
+                           permissionBrain.pendingRuntimePersistence.empty(),
+                       "federated_runtime_does_not_revoke_still_deployed_grant_for_incomplete_catalog");
+          // In contrast, a current catalog carrying the same workload UUID
+          // under a new exact peer deployment is affirmative replacement
+          // evidence.  Retire the old permission, then prove that replaying
+          // its former catalog cannot resurrect the terminal grant.
+          auto replacementRemote = remoteFederated;
+          replacementRemote.records.clear(); replacementRemote.routeOffers.clear();
+          auto& replacementWorkload = replacementRemote.workloads.front();
+          ++replacementWorkload.deploymentID;
+          replacementWorkload.canonicalPlanSHA256.assign("abababababababababababababababababababababababababababababababab"_ctv);
+          replacementWorkload.artifactSHA256.assign("cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"_ctv);
+          ProdigyFederatedPermissionPair replacementPermission = {};
+          suite.require(prodigyFederatedDeriveLocalCousinPermissions(cacheCredential.pairUUID, clusterUUID,
+                            cacheRemote.clusterUUID, *retainedWorkload, replacementWorkload,
+                            ProdigyCousinServicePurpose::statefulCousin, 0, replacementPermission),
+                        "federated_runtime_derives_replacement_permission_from_affirmative_peer_catalog");
+          ++receipt.sequence; ++receipt.connectionID; receipt.snapshot = replacementRemote;
+          suite.require(prodigyCousinDiscoveryReceiptValid(receipt),
+                        "federated_runtime_accepts_affirmative_peer_replacement_catalog");
+          permissionBrain.receiveCousinDiscoverySnapshot(&selfMachine.neuron, receipt);
+          for (uint32_t attempt = 0; attempt < 48; ++attempt) {
+            permissionBrain.driveFederatedCousinRoutes();
+            if (!permissionBrain.pendingRuntimePersistence.empty()) {
+              permissionBrain.finishRuntimePersistence(true);
+              (void)acknowledgeCurrent(permissionBrain, permissionPeerA);
+              suite.require(refreshFederationCarrier(),
+                            "federated_runtime_refreshes_carrier_after_affirmative_peer_replacement");
+            }
+          }
+          const auto retiredPermission = std::find_if(permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
+              permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end(), [&](const auto& value) {
+                return value.permissionUUID == expected.source.permissionUUID;
+              });
+          const auto replacementInstalled = std::find_if(permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
+              permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end(), [&](const auto& value) {
+                return value.permissionUUID == replacementPermission.source.permissionUUID;
+              });
+          Vector<const ProdigyCousinDiscoverySnapshot *> replayPeers = {}; replayPeers.push_back(&remoteFederated);
+          (void)permissionBrain.reconcileFederatedPeer(inventoryGapLocal, remoteFederated, replayPeers);
+          const auto replayRetiredPermission = std::find_if(permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
+              permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end(), [&](const auto& value) {
+                return value.permissionUUID == expected.source.permissionUUID;
+              });
+          suite.expect(retiredPermission != permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end() &&
+                           retiredPermission->state == ProdigyLocalCousinServicePermissionState::revoked &&
+                           replacementInstalled != permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end() &&
+                           replacementInstalled->state == ProdigyLocalCousinServicePermissionState::active &&
+                           replayRetiredPermission != permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end() &&
+                           replayRetiredPermission->state == ProdigyLocalCousinServicePermissionState::revoked,
+                       "federated_runtime_retires_affirmatively_replaced_grant_without_resurrection");
+          // The deployment plan can remain addressable while the deployment
+          // itself has failed.  That state is affirmative local retirement,
+          // unlike an inventory gap, and must revoke the replacement grant.
+          const auto liveStateBeforeRetirement = live.state;
+          live.state = DeploymentState::failed;
+          const bool failedPlanBytesStillMatch = replacementInstalled != permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end() &&
+              permissionBrain.localCousinServicePermissionMatchesCurrentLivePlan(*replacementInstalled);
+          ProdigyCousinDiscoverySnapshot retiredLocal = {};
+          suite.require(permissionBrain.buildCousinDiscoverySnapshot(cacheCredential.pairUUID, retiredLocal, true) &&
+                            permissionBrain.appendFederatedDiscovery(retiredLocal) && retiredLocal.workloads.empty(),
+                        "federated_runtime_omits_failed_local_deployment_from_catalog");
+          ++receipt.sequence; ++receipt.connectionID; receipt.snapshot = replacementRemote;
+          suite.require(prodigyCousinDiscoveryReceiptValid(receipt),
+                        "federated_runtime_accepts_current_catalog_for_local_retirement");
+          permissionBrain.receiveCousinDiscoverySnapshot(&selfMachine.neuron, receipt);
+          for (uint32_t attempt = 0; attempt < 48; ++attempt) {
+            permissionBrain.driveFederatedCousinRoutes();
+            if (!permissionBrain.pendingRuntimePersistence.empty()) {
+              permissionBrain.finishRuntimePersistence(true);
+              (void)acknowledgeCurrent(permissionBrain, permissionPeerA);
+              suite.require(refreshFederationCarrier(),
+                            "federated_runtime_refreshes_carrier_after_local_retirement");
+            }
+          }
+          const auto locallyRetiredPermission = std::find_if(permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
+              permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end(), [&](const auto& value) {
+                return value.permissionUUID == replacementPermission.source.permissionUUID;
+              });
+          suite.expect(failedPlanBytesStillMatch &&
+                           locallyRetiredPermission != permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end() &&
+                           locallyRetiredPermission->state == ProdigyLocalCousinServicePermissionState::revoked,
+                       "federated_runtime_retires_failed_local_deployment_despite_retained_plan_bytes");
+          live.state = liveStateBeforeRetirement;
+          live.nShardGroups = liveGroupsBeforeInventoryGap; live.nTargetBase = liveTargetBeforeInventoryGap;
         }
         permissionBrain.masterAuthorityRuntimeState = savedAuthority;
         permissionBrain.masterAuthorityRuntimeStateDurable = savedAuthorityDurable;
