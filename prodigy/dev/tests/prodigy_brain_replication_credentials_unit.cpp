@@ -589,6 +589,7 @@ public:
   }
 };
 
+
 class CountingTimeoutDispatcher final : public TimeoutDispatcher {
 public:
   uint32_t calls = 0;
@@ -41425,6 +41426,51 @@ static void testPendingDesignatedMasterRetriesAfterAuthorityApply(TestSuite& sui
   brain.brains.erase(&designated);
 }
 
+static bool authenticatePeer(TestBrain& brain, BrainView& peer, uint128_t peerUUID)
+{
+  peer.uuid = peerUUID;
+  peer.connected = true;
+  peer.isFixedFile = true;
+  peer.registrationFresh = true;
+  peer.fslot = int(peerUUID & 0x7fff);
+  peer.boottimens = int64_t(peerUUID);
+  peer.ioGeneration = 1;
+  peer.transportEpoch = 1;
+  brain.brains.insert(&peer);
+  const auto& ledger = brain.masterAuthorityRuntimeState.transportCredentialEnrollments;
+  const auto& authority = brain.masterAuthorityRuntimeState.transportCredentialAuthorityRoot;
+  const auto currentRemote = std::find_if(ledger.begin(), ledger.end(), [&](const auto& entry) {
+    return entry.nodeUUID == peerUUID && entry.role == ProdigyTransportCredentialNodeRole::brain &&
+        entry.state == ProdigyTransportCredentialEnrollmentState::active;
+  });
+  if (currentRemote == ledger.end()) return false;
+  const ProdigyTransportCredentialEnrollment& remoteEnrollment = *currentRemote;
+  ProdigyTransportCredentialPrelude remoteClaim = {};
+  remoteClaim.operationUUID = remoteEnrollment.operationUUID;
+  remoteClaim.nodeUUID = remoteEnrollment.nodeUUID;
+  remoteClaim.authorityEpoch = remoteEnrollment.authorityEpoch;
+  remoteClaim.keyEpoch = remoteEnrollment.keyEpoch;
+  remoteClaim.authorityGeneration = remoteEnrollment.authorityGeneration;
+  remoteClaim.role = remoteEnrollment.role;
+  String remotePrelude = {};
+  if (!prodigyRenderTransportCredentialPrelude(remoteClaim, remotePrelude)) return false;
+  ProdigyTransportTLSStream remoteStream = {};
+  reserveTransportStream(peer);
+  reserveTransportStream(remoteStream);
+  if (!brain.beginInternalControlTransport(&peer, false, ProdigyTransportCredentialNodeRole::brain, peerUUID) ||
+      !remoteStream.beginTransportAEGISWithPrelude(true, peerUUID, remotePrelude,
+      [&authority, &ledger, peerUUID](const String& claimed, std::array<uint8_t, 32>& psk,
+                                      String& context, uint128_t& authenticatedUUID) {
+        return prodigyResolveBrainTransportCredentialPeer(authority, ledger, peerUUID,
+            ProdigyTransportCredentialNodeRole::brain, claimed, "brain-brain"_ctv,
+            psk.data(), context, authenticatedUUID);
+      }) || !completeTransportHandshake(peer, remoteStream)) return false;
+  return peer.transportAEGISEnabled() && peer.isTransportNegotiated() && peer.tlsPeerVerified &&
+      peer.tlsPeerUUID == peerUUID;
+}
+
+#include <prodigy/dev/tests/federated_grant_failover_tests.h>
+
 static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handoffOnly = false)
 {
   const uint128_t selfUUID = uint128_t(0x9a01);
@@ -41472,48 +41518,6 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
                    ProdigyTransportCredentialEnrollmentState::active, generation),
         enrollment(0x9a13, peerBUUID, ProdigyTransportCredentialNodeRole::brain,
                    ProdigyTransportCredentialEnrollmentState::active, generation)};
-  };
-  auto authenticatePeer = [&](TestBrain& brain,
-                              BrainView& peer, uint128_t peerUUID) {
-    peer.uuid = peerUUID;
-    peer.connected = true;
-    peer.isFixedFile = true;
-    peer.registrationFresh = true;
-    peer.fslot = int(peerUUID & 0x7fff);
-    peer.boottimens = int64_t(peerUUID);
-    peer.ioGeneration = 1;
-    peer.transportEpoch = 1;
-    brain.brains.insert(&peer);
-    const auto& ledger = brain.masterAuthorityRuntimeState.transportCredentialEnrollments;
-    const auto& authority = brain.masterAuthorityRuntimeState.transportCredentialAuthorityRoot;
-    const auto currentRemote = std::find_if(ledger.begin(), ledger.end(), [&](const auto& entry) {
-      return entry.nodeUUID == peerUUID && entry.role == ProdigyTransportCredentialNodeRole::brain &&
-          entry.state == ProdigyTransportCredentialEnrollmentState::active;
-    });
-    if (currentRemote == ledger.end()) return false;
-    const ProdigyTransportCredentialEnrollment& remoteEnrollment = *currentRemote;
-    ProdigyTransportCredentialPrelude remoteClaim = {};
-    remoteClaim.operationUUID = remoteEnrollment.operationUUID;
-    remoteClaim.nodeUUID = remoteEnrollment.nodeUUID;
-    remoteClaim.authorityEpoch = remoteEnrollment.authorityEpoch;
-    remoteClaim.keyEpoch = remoteEnrollment.keyEpoch;
-    remoteClaim.authorityGeneration = remoteEnrollment.authorityGeneration;
-    remoteClaim.role = remoteEnrollment.role;
-    String remotePrelude = {};
-    if (!prodigyRenderTransportCredentialPrelude(remoteClaim, remotePrelude)) return false;
-    ProdigyTransportTLSStream remoteStream = {};
-    reserveTransportStream(peer);
-    reserveTransportStream(remoteStream);
-    if (!brain.beginInternalControlTransport(&peer, false, ProdigyTransportCredentialNodeRole::brain, peerUUID) ||
-        !remoteStream.beginTransportAEGISWithPrelude(true, peerUUID, remotePrelude,
-        [&authority, &ledger, peerUUID](const String& claimed, std::array<uint8_t, 32>& psk,
-                                        String& context, uint128_t& authenticatedUUID) {
-          return prodigyResolveBrainTransportCredentialPeer(authority, ledger, peerUUID,
-              ProdigyTransportCredentialNodeRole::brain, claimed, "brain-brain"_ctv,
-              psk.data(), context, authenticatedUUID);
-        }) || !completeTransportHandshake(peer, remoteStream)) return false;
-    return peer.transportAEGISEnabled() && peer.isTransportNegotiated() && peer.tlsPeerVerified &&
-        peer.tlsPeerUUID == peerUUID;
   };
   auto acknowledgeCurrent = [&](TransportCredentialDeliveryTestBrain& brain, BrainView& peer) {
     String serialized = {}, digest = {};
@@ -47121,6 +47125,13 @@ static void testQualifiedLiveMasterConflictReconciliation(TestSuite& suite)
 int main(void)
 {
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "lan115-federated-grant-failover") == 0)
+  {
+    TestSuite suite;
+    testLan115FederatedGrantWitnessedFailover(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only && strcmp(only, "federation-registration-compatibility") == 0)
   {
     TestSuite suite;
@@ -47350,6 +47361,7 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   TestSuite suite;
+  testLan115FederatedGrantWitnessedFailover(suite);
   testMachineInventoryCopyDoesNotCopyTransport(suite);
   testClusterPairEpochOperationCodec(suite);
   testTransportCredentialDerivationSymmetry(suite);

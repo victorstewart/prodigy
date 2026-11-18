@@ -13560,6 +13560,7 @@ public:
   struct PreparedMasterAuthorityRuntimeState
   {
     ProdigyMasterAuthorityRuntimeState runtimeState;
+    bool needsGrantWitness = false;
     bool shouldApply = false;
     bool sameState = false;
     bool resumePreemptedLocalBundleExec = false;
@@ -13667,11 +13668,51 @@ public:
     return true;
   }
 
+  // A three-Brain majority intersects every other majority of the same three.
+  // Two independent holders of the same later image cannot both lack a
+  // quorum-confirmed grant. Limit recovery to the single unused proposal made
+  // by the former master in its last local revision.
+  bool inFlightFederatedGrantMayBeSuperseded(
+      const ProdigyLocalCousinServicePermission& grant,
+      const ProdigyMasterAuthorityRuntimeState& incoming) const
+  {
+    const auto& previous = masterAuthorityRuntimeState;
+    if (weAreMaster || !masterAuthorityRuntimeStateDurable || masterAuthorityPersistencePending ||
+        durableMasterAuthorityRuntimeStateGeneration != previous.generation || incoming.generation <= previous.generation ||
+        grant.acceptedAuthorityGeneration != previous.generation || grant.generation != 1 ||
+        grant.state != ProdigyLocalCousinServicePermissionState::active || !prodigyFederatedPermissionIsDerived(grant))
+      return false;
+    const auto voters = clusterPairCurrentElectorate();
+    if (voters.size() != 3 || voters != clusterPairElectorate(incoming, brainConfig.clusterUUID)) return false;
+    for (const auto& voter : previous.transportCredentialEnrollments)
+    {
+      if (voter.role == ProdigyTransportCredentialNodeRole::brain &&
+          voter.state == ProdigyTransportCredentialEnrollmentState::active &&
+          std::find(incoming.transportCredentialEnrollments.begin(), incoming.transportCredentialEnrollments.end(), voter) ==
+              incoming.transportCredentialEnrollments.end()) return false;
+    }
+    const auto pairOperation = [&](const auto& state) {
+      return std::find_if(state.clusterPairEnrollmentOperations.begin(), state.clusterPairEnrollmentOperations.end(),
+          [&](const auto& op) { return op.pairUUID == grant.pairUUID; });
+    };
+    const auto oldPair = pairOperation(previous);
+    const auto newPair = pairOperation(incoming);
+    if (oldPair == previous.clusterPairEnrollmentOperations.end() || newPair == incoming.clusterPairEnrollmentOperations.end() ||
+        oldPair->operationUUID != newPair->operationUUID || oldPair->frozenElectorate != voters ||
+        newPair->frozenElectorate != voters) return false;
+    const auto refersToGrant = [&](const auto& route) {
+      return route.sourcePermissionUUID == grant.permissionUUID || route.destinationPermissionUUID == grant.permissionUUID;
+    };
+    return std::none_of(previous.cousinRoutes.begin(), previous.cousinRoutes.end(), refersToGrant) &&
+           std::none_of(incoming.cousinRoutes.begin(), incoming.cousinRoutes.end(), refersToGrant);
+  }
+
   bool prepareReplicatedMasterAuthorityRuntimeState(
       const ProdigyMasterAuthorityRuntimeState& incoming,
       PreparedMasterAuthorityRuntimeState& prepared,
-      const BrainConfig *validationConfig = nullptr)
+      const BrainConfig *validationConfig = nullptr, bool witnessedGrantFailover = false)
   {
+    prepared.needsGrantWitness = false;
     const BrainConfig& credentialConfig = validationConfig != nullptr ? *validationConfig : brainConfig;
     if (!prodigyStatelessDeploymentRetirementsValid(incoming.statelessDeploymentRetirements,
           incoming.statelessDeploymentAdmissions, incoming.generation)) return false;
@@ -13723,12 +13764,18 @@ public:
     {
       const auto next = std::find_if(incoming.localCousinServicePermissions.begin(), incoming.localCousinServicePermissions.end(),
           [&](const auto& permission) { return permission.permissionUUID == previous.permissionUUID; });
-      if (next == incoming.localCousinServicePermissions.end() ||
-          (!prodigyLocalCousinServicePermissionEqual(previous, *next) &&
+      if (next == incoming.localCousinServicePermissions.end())
+      {
+        if (prepared.needsGrantWitness || !inFlightFederatedGrantMayBeSuperseded(previous, incoming)) return false;
+        prepared.needsGrantWitness = true;
+        if (!witnessedGrantFailover) return false;
+        continue;
+      }
+      if (!prodigyLocalCousinServicePermissionEqual(previous, *next) &&
            !(previous.state == ProdigyLocalCousinServicePermissionState::active &&
              next->state == ProdigyLocalCousinServicePermissionState::revoked && next->generation == 2 &&
              next->acceptedAuthorityGeneration > previous.acceptedAuthorityGeneration &&
-             prodigyLocalCousinServicePermissionScopeMatches(previous, *next)))) return false;
+             prodigyLocalCousinServicePermissionScopeMatches(previous, *next))) return false;
     }
     for (const auto& route : incoming.cousinRoutes)
     {
@@ -14319,7 +14366,7 @@ public:
 
   bool prepareReplicatedMasterAuthorityTransition(
       const ProdigyMasterAuthorityStateTransition& incoming,
-      PreparedMasterAuthorityTransition& prepared)
+      PreparedMasterAuthorityTransition& prepared, bool witnessedGrantFailover = false)
   {
     const bool incomingHasPendingElasticOperations =
         incoming.runtimeState.pendingElasticAddressAssignments.empty() == false ||
@@ -14465,7 +14512,8 @@ public:
       retirementPlans.insert_or_assign(plan.config.deploymentID(), plan);
     if (!prodigyStatelessDeploymentRetirementsMatchPlans(
           incoming.runtimeState.statelessDeploymentRetirements, retirementPlans)) return false;
-    if (!prepareReplicatedMasterAuthorityRuntimeState(incoming.runtimeState, prepared.runtime, &ownedIncoming)) return false;
+    if (!prepareReplicatedMasterAuthorityRuntimeState(incoming.runtimeState, prepared.runtime, &ownedIncoming,
+            witnessedGrantFailover)) return false;
     prepared.servingRuntimeStates = incoming.servingRuntimeStates;
     prepared.statelessAdmissionPlans = incoming.statelessAdmissionPlans;
     prepared.config = std::move(ownedIncoming);
@@ -14593,6 +14641,21 @@ public:
   };
   std::deque<QueuedReplicatedMasterAuthorityTransition> queuedReplicatedMasterAuthorityTransitions;
   uint64_t queuedReplicatedMasterAuthorityBytes = 0;
+  ProdigyMasterAuthorityTransitionWitness witnessedAuthorityTransition = {};
+  ProdigyMasterAuthorityTransitionWitness confirmedAuthorityTransitionWitness = {};
+  ProdigyMasterAuthorityTransitionWitness pendingAuthorityWitnessInquiry = {};
+  uint128_t pendingAuthorityWitnessPeerUUID = 0;
+  int64_t pendingAuthorityWitnessPeerBootNs = 0;
+  uint64_t pendingAuthorityWitnessPeerIOGeneration = 0;
+  uint64_t pendingAuthorityWitnessMasterIOGeneration = 0;
+  uint64_t pendingAuthorityWitnessElectionEpoch = 0;
+  int64_t lastAuthorityWitnessInquiryMs = 0;
+  uint64_t witnessedAuthorityMasterIOGeneration = 0;
+  uint64_t witnessedAuthorityElectionEpoch = 0;
+  uint64_t confirmedAuthorityWitnessMasterIOGeneration = 0;
+  uint64_t confirmedAuthorityWitnessElectionEpoch = 0;
+  uint64_t confirmedAuthorityWitnessPeerIOGeneration = 0;
+  uint64_t nextAuthorityWitnessNonce = 1;
 
   bool pendingReplicatedMasterAuthorityTransitionIsCurrent(
       const std::shared_ptr<PendingReplicatedMasterAuthorityTransition>& pending,
@@ -14674,6 +14737,8 @@ public:
          generation = incoming.generation, incoming, transitionDigest = std::move(transitionDigest)](bool applied) mutable {
           if (!applied || lifetime.expired() || weAreMaster || masterAuthorityEpoch != authorityEpoch ||
               masterAuthorityRuntimeState.generation != generation ||
+              !masterAuthorityRuntimeStateDurable || masterAuthorityPersistencePending != 0 ||
+              durableMasterAuthorityRuntimeStateGeneration != generation ||
               replicatedRuntimeStateCoversPendingElasticAddressOperations(incoming) == false)
           {
             return;
@@ -14690,6 +14755,19 @@ public:
           {
             return;
           }
+          // This local, session-bound witness is set only after durable apply
+          // and before the ordinary acknowledgement is placed on the wire.
+          witnessedAuthorityTransition = {};
+          witnessedAuthorityTransition.protocolVersion = ProdigyMasterAuthorityTransitionWitness::version;
+          witnessedAuthorityTransition.clusterUUID = brainConfig.clusterUUID;
+          witnessedAuthorityTransition.masterUUID = currentPeer->uuid;
+          witnessedAuthorityTransition.masterBootNs = currentPeer->boottimens;
+          witnessedAuthorityTransition.witnessUUID = selfBrainUUID();
+          witnessedAuthorityTransition.witnessBootNs = boottimens;
+          witnessedAuthorityTransition.generation = generation;
+          witnessedAuthorityTransition.transitionDigest.assign(transitionDigest);
+          witnessedAuthorityMasterIOGeneration = currentPeer->ioGeneration;
+          witnessedAuthorityElectionEpoch = masterAuthorityEpoch;
           sendMasterAuthorityTransitionAcknowledgement(currentPeer, generation, transitionDigest);
         });
   }
@@ -14736,7 +14814,13 @@ public:
       return true;
     }
     auto pending = std::make_shared<PendingReplicatedMasterAuthorityTransition>();
-    if (!prepareReplicatedMasterAuthorityTransition(incoming, pending->prepared)) return true;
+    if (!prepareReplicatedMasterAuthorityTransition(incoming, pending->prepared))
+    {
+      if (!pending->prepared.runtime.needsGrantWitness ||
+          !peerWitnessedAuthorityTransition(peer, incoming.runtimeState.generation, serialized)) return true;
+      pending->prepared = {};
+      if (!prepareReplicatedMasterAuthorityTransition(incoming, pending->prepared, true)) return true;
+    }
     pending->previousRuntime = masterAuthorityRuntimeState;
     pending->previousCoordinator = capturePersistentUpdateSelfState();
     BitseryEngine::serialize(pending->previousConfig, brainConfig);
@@ -14839,6 +14923,16 @@ public:
     if (internalTransportAEGISRequired() && !peer->transportAEGISEnabled()) return false;
     return peer->transportEncryptionEnabled() == false ||
            (peer->isTransportNegotiated() && peer->tlsPeerVerified && peer->tlsPeerUUID == peer->uuid);
+  }
+
+  // Authority snapshots can retain a secure predecessor master. New witness
+  // frames additionally require the v116 wire contract.
+  bool peerHasCurrentAuthenticatedBrainControl(BrainView *peer, bool witnessWire) const
+  {
+    return peerCanExchangeMasterAuthorityState(peer) && peer->isTransportNegotiated() &&
+        peer->tlsPeerVerified && peer->tlsPeerUUID == peer->uuid &&
+        internalControlStreamCredentialCurrent(peer, ProdigyTransportCredentialNodeRole::brain) &&
+        (!witnessWire || peer->version >= 116);
   }
 
   bool peerCanReplicateMasterAuthorityState(BrainView *peer) const
@@ -18469,6 +18563,8 @@ public:
   void sendMasterAuthorityTransitionAcknowledgement(BrainView *peer,
                                                      uint64_t generation,
                                                      const String& transitionDigest);
+  bool peerWitnessedAuthorityTransition(BrainView *master, uint64_t generation, const String& serialized);
+  void receiveAuthorityTransitionWitness(BrainView *peer, const ProdigyMasterAuthorityTransitionWitness& witness);
   bool pendingElasticAddressOperationHasMajority(uint64_t operationID, uint64_t transitionGeneration);
   ProdigyPendingElasticAddressAssignment *findPendingElasticAddressAssignment(uint64_t operationID);
   const ProdigyPendingElasticAddressAssignment *findPendingElasticAddressAssignment(uint64_t operationID) const;
@@ -39309,17 +39405,22 @@ public:
     return transportCredentialElectorateHasQualifiedQuorum(voters, digest);
   }
 
-  Vector<uint128_t> clusterPairCurrentElectorate() const
+  static Vector<uint128_t> clusterPairElectorate(const ProdigyMasterAuthorityRuntimeState& state, uint128_t clusterUUID)
   {
     Vector<uint128_t> voters;
-    const auto& root = masterAuthorityRuntimeState.transportCredentialAuthorityRoot;
+    const auto& root = state.transportCredentialAuthorityRoot;
     if (!root.valid()) return voters;
-    for (const auto& entry : masterAuthorityRuntimeState.transportCredentialEnrollments)
+    for (const auto& entry : state.transportCredentialEnrollments)
       if (entry.state == ProdigyTransportCredentialEnrollmentState::active &&
-          entry.role == ProdigyTransportCredentialNodeRole::brain && entry.clusterUUID == brainConfig.clusterUUID &&
+          entry.role == ProdigyTransportCredentialNodeRole::brain && entry.clusterUUID == clusterUUID &&
           entry.authorityEpoch == root.authorityEpoch && entry.keyEpoch == root.keyEpoch) voters.push_back(entry.nodeUUID);
     std::sort(voters.begin(), voters.end());
     return voters;
+  }
+
+  Vector<uint128_t> clusterPairCurrentElectorate() const
+  {
+    return clusterPairElectorate(masterAuthorityRuntimeState, brainConfig.clusterUUID);
   }
 
   bool clusterPairRevocationOperationsPresent() const
@@ -46981,6 +47082,17 @@ public:
             }
           }
 
+          break;
+        }
+      case BrainTopic::observeAuthorityTransitionWitness:
+        {
+          if (!ProdigyIngressValidation::validateBrainPayload(message->topic, args, message->terminal())) break;
+          String serialized = {};
+          Message::extractToStringView(args, serialized);
+          ProdigyMasterAuthorityTransitionWitness witness = {};
+          if (BitseryEngine::deserializeSafe(serialized, witness) &&
+              prodigyMasterAuthorityTransitionWitnessValid(witness))
+            receiveAuthorityTransitionWitness(bv, witness);
           break;
         }
       case BrainTopic::replicateDeploymentCancellation:
@@ -59081,5 +59193,6 @@ public:
 };
 
 #include <prodigy/brain/cousin.federation.h>
+#include <prodigy/brain/authority.witness.h>
 #include <prodigy/brain/routable.subnet.control.h>
 #include <prodigy/brain/deployments.h>

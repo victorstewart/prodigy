@@ -707,6 +707,7 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
       }
     case BrainTopic::observeUpgradeAdmission:
     case BrainTopic::observeUpgradeAdmissionResponse:
+    case BrainTopic::observeAuthorityTransitionWitness:
     case BrainTopic::replicateBrainConfig:
     case BrainTopic::replicateClusterTopology:
     case BrainTopic::replicateMasterAuthorityState:

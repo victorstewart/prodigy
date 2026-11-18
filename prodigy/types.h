@@ -12575,6 +12575,34 @@ static void serialize(S&& serializer, ProdigyMasterAuthorityStateTransitionAck& 
   serializer.text1b(ack.transitionDigest, 64);
 }
 
+class ProdigyMasterAuthorityTransitionWitness {
+public:
+  static constexpr uint32_t version = 1;
+  uint32_t protocolVersion = version;
+  bool response = false;
+  uint64_t requestNonce = 0;
+  uint128_t clusterUUID = 0, masterUUID = 0, requesterUUID = 0, witnessUUID = 0;
+  int64_t masterBootNs = 0, requesterBootNs = 0, witnessBootNs = 0;
+  uint64_t generation = 0;
+  String transitionDigest;
+};
+template <typename S>
+static void serialize(S&& serializer, ProdigyMasterAuthorityTransitionWitness& value)
+{
+  serializer.value4b(value.protocolVersion); serializer.value1b(value.response); serializer.value8b(value.requestNonce);
+  serializer.value16b(value.clusterUUID); serializer.value16b(value.masterUUID); serializer.value8b(value.masterBootNs);
+  serializer.value16b(value.requesterUUID); serializer.value8b(value.requesterBootNs);
+  serializer.value16b(value.witnessUUID); serializer.value8b(value.witnessBootNs);
+  serializer.value8b(value.generation); serializer.text1b(value.transitionDigest, 64);
+}
+static inline bool prodigyMasterAuthorityTransitionWitnessValid(const ProdigyMasterAuthorityTransitionWitness& value)
+{
+  return value.protocolVersion == ProdigyMasterAuthorityTransitionWitness::version && value.requestNonce != 0 &&
+      value.clusterUUID != 0 && value.masterUUID != 0 && value.masterBootNs != 0 && value.requesterUUID != 0 &&
+      value.requesterBootNs != 0 && value.generation != 0 && prodigyIsSHA256HexDigest(value.transitionDigest) &&
+      (value.response ? value.witnessUUID != 0 && value.witnessBootNs != 0 : value.witnessUUID == 0 && value.witnessBootNs == 0);
+}
+
 class ProdigyMetricSample {
 public:
 

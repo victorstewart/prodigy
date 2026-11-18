@@ -321,7 +321,8 @@ enum class BrainTopic : uint16_t {
   observeUpgradeAdmission,
   observeUpgradeAdmissionResponse,
   // Authenticated, nonce-bound durable frontier read for master election.
-  observeAuthorityElection
+  observeAuthorityElection,
+  observeAuthorityTransitionWitness
 };
 
 enum class NeuronTopic : uint16_t {
