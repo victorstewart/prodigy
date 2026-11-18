@@ -45419,6 +45419,45 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
                             "federated_runtime_refreshes_authenticated_carrier_after_durable_mutation");
             }
           }
+          {
+            // A waiting successor is the current application head, but it has
+            // no inventory yet.  Keep the exact admitted predecessor visible
+            // until that successor can publish its own materialized topology.
+            auto *originalNext = live.next;
+            ApplicationDeployment successor = {};
+            successor.plan = live.plan;
+            successor.plan.config.versionID = live.plan.config.versionID + 1;
+            successor.nTargetBase = successor.nDeployedBase = successor.nHealthyBase = 0;
+            successor.nShardGroups = 0;
+            successor.state = DeploymentState::waitingToDeploy;
+            successor.previous = &live; live.next = &successor;
+            const auto successorID = successor.plan.config.deploymentID();
+            permissionBrain.deployments.insert_or_assign(successorID, &successor);
+            permissionBrain.deploymentsByApp.insert_or_assign(live.plan.config.applicationID, &successor);
+            ProdigyCousinDiscoverySnapshot predecessorSnapshot = {};
+            suite.expect(permissionBrain.buildCousinDiscoverySnapshot(cacheCredential.pairUUID, predecessorSnapshot, true) &&
+                         permissionBrain.appendFederatedDiscovery(predecessorSnapshot) && predecessorSnapshot.workloads.size() == 1 &&
+                         predecessorSnapshot.workloads.front().deploymentID == live.plan.config.deploymentID(),
+                         "federated_runtime_waiting_successor_keeps_admitted_materialized_predecessor_advertised");
+            auto recoveringPeer = remoteFederated;
+            recoveringPeer.workloads.clear();
+            recoveringPeer.records.clear();
+            recoveringPeer.routeOffers.clear();
+            const Vector<const ProdigyCousinDiscoverySnapshot *> peers = {&recoveringPeer};
+            suite.expect(prodigyCousinDiscoverySnapshotValid(recoveringPeer) &&
+                         !permissionBrain.reconcileFederatedPeer(predecessorSnapshot, recoveringPeer, peers) &&
+                         permissionBrain.pendingRuntimePersistence.empty(),
+                         "federated_runtime_keeps_advertised_predecessor_grant_during_peer_recovery");
+            successor.nTargetBase = successor.nDeployedBase = 1; successor.nShardGroups = live.nShardGroups;
+            ProdigyCousinDiscoverySnapshot successorSnapshot = {};
+            suite.expect(permissionBrain.buildCousinDiscoverySnapshot(cacheCredential.pairUUID, successorSnapshot, true) &&
+                         permissionBrain.appendFederatedDiscovery(successorSnapshot) && successorSnapshot.workloads.size() == 1 &&
+                         successorSnapshot.workloads.front().deploymentID == successorID,
+                         "federated_runtime_materialized_successor_replaces_predecessor_advertisement");
+            live.next = originalNext;
+            permissionBrain.deployments.erase(successorID);
+            permissionBrain.deploymentsByApp.insert_or_assign(live.plan.config.applicationID, &live);
+          }
           // Exercise the other half of the autonomous contract without
           // calling a local route commit: after the receiver has durably
           // derived its destination permission, a current peer offer must
