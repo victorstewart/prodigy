@@ -1474,10 +1474,17 @@ public:
   NeuronContainerMetricPolicy lastLaunchedContainerMetricPolicyForTest = {};
   uint128_t lastLaunchedContainerReplaceUUIDForTest = 0;
   bool interceptContainerLaunchForTest = false;
+  std::vector<std::unique_ptr<Container>> retainedGatewayContainersForTest = {};
 
   TestNeuron()
   {
     iaas = &localIaaS;
+  }
+
+  ~TestNeuron()
+  {
+    for (const auto& container : retainedGatewayContainersForTest)
+      if (container) containers.erase(container->plan.uuid);
   }
 
   void setInstalledBundleDigestForTest(const String& digest, bool ready = true)
@@ -1535,7 +1542,43 @@ public:
     for (const auto& runtime : crossClusterMasqueGatewayRuntimes)
       if (runtime.authority.pairUUID != 0)
         observed.push_back(runtime.authority);
+    std::sort(observed.begin(), observed.end(),
+              [](const auto& left, const auto& right) {
+                return left.pairUUID < right.pairUUID;
+              });
     return prodigyCrossClusterMasqueGatewayAuthoritiesEqual(observed, expected);
+  }
+
+  bool retainProjectedGatewayProcessForTest(uint128_t pairUUID,
+                                            const ContainerPlan& plan,
+                                            pid_t pid)
+  {
+    auto *runtime = crossClusterMasqueGatewayRuntimeForPair(pairUUID);
+    if (runtime == nullptr || plan.uuid == 0 || pid <= 0 ||
+        plan.system.gatewayPairUUID != pairUUID) return false;
+    auto container = std::make_unique<Container>();
+    container->plan = plan;
+    container->pid = pid;
+    runtime->systemContainerUUID = plan.uuid;
+    // Model an already-running retained process without asking the unit
+    // fixture to program its real Switchboard wormholes. The authority
+    // snapshot still owns this runtime/container binding and an absent pair
+    // must clear it before any private BGP restoration could occur.
+    runtime->systemPlanAdmitted = false;
+    containers.insert_or_assign(plan.uuid, container.get());
+    retainedGatewayContainersForTest.push_back(std::move(container));
+    return true;
+  }
+
+  bool retainedProjectedGatewayProcessForTest(uint128_t pairUUID,
+                                               uint128_t containerUUID,
+                                               pid_t pid)
+  {
+    const auto *runtime = crossClusterMasqueGatewayRuntimeForPair(pairUUID);
+    const auto found = containers.find(containerUUID);
+    return runtime != nullptr && runtime->systemContainerUUID == containerUUID &&
+        !runtime->systemPlanAdmitted && found != containers.end() && found->second != nullptr &&
+        found->second->pid == pid;
   }
 
   bool installCrossClusterPrivateBGPSecretForTest(ProdigyPairPrivateBGPSecretDeliveryResponse& response)
@@ -9715,6 +9758,8 @@ static void testCrossClusterMasqueGatewayLifecycleOnSharedHost(TestSuite& suite)
   ProdigyCrossClusterMasqueGatewayAuthorityResponse earlyThirdResponse = {};
   suite.expect(withdrawalKills == 1 && prematureLaunches == 0 &&
                    pendingWithdrawal.found && !pendingWithdrawal.qualified &&
+                   brain.desiredCrossClusterMasqueGatewayAuthority(
+                       first.pairUUID, host.uuid) == nullptr &&
                    !brain.commitCrossClusterMasqueGatewayAuthority(
                        earlyThirdRequest, artifact, earlyThirdResponse) &&
                    earlyThirdResponse.failure ==
@@ -9792,11 +9837,11 @@ static void testCrossClusterMasqueGatewayLifecycleOnSharedHost(TestSuite& suite)
                        prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond,
                "cross_cluster_masque_gateway_launches_reassigned_survivor_and_new_pair_after_all_acks");
 
-  // A promoted Brain can retain both active gateway processes before it has
-  // accepted their full inventory. In that interval the durable withdrawn
-  // history remains conservatively effective, so the atomic projection is an
-  // empty withdrawal. Inventory acceptance must re-project the two live
-  // authorities even though both processes are already dispatched.
+  // A promoted Brain can retain two active gateway processes before it has
+  // accepted their full inventory. A durable withdrawn history makes its
+  // machine-local selection overfull. The Brain must send exactly the active
+  // subset: that fences an old running withdrawn pair without withdrawing the
+  // two current pairs.
   const Vector<CrossClusterMasqueGatewayAuthority> liveAuthorities = {
       second, third};
   suite.require(brain.crossClusterMasqueGatewayBrainRuntimes.size() == 2 &&
@@ -9828,12 +9873,42 @@ static void testCrossClusterMasqueGatewayLifecycleOnSharedHost(TestSuite& suite)
   TestNeuron projected = {};
   projected.configureGatewayIdentityForTest(
       host.uuid, brain.brainConfig.clusterUUID);
-  suite.require(beforeInventorySnapshots == 1 &&
-                    beforeInventoryProjection.empty() &&
-                    projected.reconcileCrossClusterMasqueGatewayProjectionForTest(
-                        beforeInventoryProjection) &&
-                    projected.crossClusterMasqueGatewayProjectionMatchesForTest({}),
-                "cross_cluster_masque_gateway_pre_inventory_projection_withdraws_overfull_history");
+  CrossClusterMasqueGatewayAuthority priorFirst = first;
+  priorFirst.generation = 2;
+  const bool hadOldRetainedPair =
+      projected.reconcileCrossClusterMasqueGatewayProjectionForTest(
+          {priorFirst, second}) &&
+      projected.retainProjectedGatewayProcessForTest(
+                        priorFirst.pairUUID, replacements[0], 4240) &&
+      projected.retainProjectedGatewayProcessForTest(
+                        second.pairUUID, terminalPlans[0], 4241);
+  const bool sentActiveSubset = beforeInventorySnapshots == 1 &&
+      prodigyCrossClusterMasqueGatewayAuthoritiesEqual(
+          beforeInventoryProjection, liveAuthorities);
+  const bool installedActiveSubset =
+      projected.reconcileCrossClusterMasqueGatewayProjectionForTest(
+          beforeInventoryProjection);
+  const bool activeSubsetMatches =
+      projected.crossClusterMasqueGatewayProjectionMatchesForTest(
+          liveAuthorities);
+  const bool acceptedActiveSubset = installedActiveSubset && activeSubsetMatches;
+  const bool withdrewOldPair =
+      !projected.retainedProjectedGatewayProcessForTest(
+          priorFirst.pairUUID, replacements[0].uuid, 4240) &&
+      projected.retainedProjectedGatewayProcessForTest(
+          second.pairUUID, terminalPlans[0].uuid, 4241);
+  suite.expect(hadOldRetainedPair,
+               "cross_cluster_masque_gateway_pre_inventory_models_retained_withdrawn_pair");
+  suite.expect(sentActiveSubset,
+               "cross_cluster_masque_gateway_pre_inventory_projects_exact_active_subset");
+  suite.expect(installedActiveSubset,
+               "cross_cluster_masque_gateway_pre_inventory_installs_active_subset");
+  suite.expect(activeSubsetMatches,
+               "cross_cluster_masque_gateway_pre_inventory_active_subset_matches_live_authority");
+  suite.expect(acceptedActiveSubset,
+               "cross_cluster_masque_gateway_pre_inventory_accepts_active_subset");
+  suite.require(hadOldRetainedPair && sentActiveSubset && acceptedActiveSubset && withdrewOldPair,
+                "cross_cluster_masque_gateway_pre_inventory_active_subset_retires_withdrawn_process");
 
   // Force ordinary Switchboard replay to defer so this accepted stateUpload
   // can only publish the live gateway snapshot through its dedicated hook.
@@ -9907,6 +9982,43 @@ static void testCrossClusterMasqueGatewayLifecycleOnSharedHost(TestSuite& suite)
                    projected.crossClusterMasqueGatewayProjectionMatchesForTest(
                        liveAuthorities),
                "cross_cluster_masque_gateway_inventory_reprojects_two_retained_active_authorities_without_launch");
+  suite.require(projected.retainedProjectedGatewayProcessForTest(
+                    second.pairUUID, terminalPlans[0].uuid, 4241) &&
+                    projected.retainProjectedGatewayProcessForTest(
+                    third.pairUUID, terminalPlans[1], 4242),
+                "cross_cluster_masque_gateway_retained_neuron_marks_live_processes_before_next_projection");
+
+  // Re-enter the promotion window with an actual retained Neuron. The two
+  // active processes must survive until the inventory proves how to apply the
+  // historical terminal record; an empty snapshot would revoke both tokens.
+  brain.persistedMachineInventoryUploaded.erase(host.uuid);
+  host.neuron.wBuffer.clear();
+  brain.sendNeuronCrossClusterMasqueGatewayAuthority(&host);
+  uint32_t retainedPromotionSnapshots = 0;
+  Vector<CrossClusterMasqueGatewayAuthority> retainedPromotionProjection = {};
+  forEachMessageInBuffer(host.neuron.wBuffer, [&](Message *message) {
+    if (NeuronTopic(message->topic) !=
+        NeuronTopic::crossClusterMasqueGatewayAuthoritySnapshot) return;
+    uint8_t *args = message->args;
+    String encoded = {};
+    ProdigyCrossClusterMasqueGatewayAuthorityProjection projection = {};
+    Message::extractToStringView(args, encoded);
+    if (BitseryEngine::deserializeSafe(encoded, projection))
+    {
+      ++retainedPromotionSnapshots;
+      retainedPromotionProjection = std::move(projection.authorities);
+    }
+  });
+  suite.require(retainedPromotionSnapshots == 1 &&
+                    prodigyCrossClusterMasqueGatewayAuthoritiesEqual(
+                        retainedPromotionProjection, liveAuthorities) &&
+                    projected.reconcileCrossClusterMasqueGatewayProjectionForTest(
+                        retainedPromotionProjection) &&
+                    projected.crossClusterMasqueGatewayProjectionMatchesForTest(liveAuthorities) &&
+                    projected.retainedProjectedGatewayProcessForTest(second.pairUUID, terminalPlans[0].uuid, 4241) &&
+                    projected.retainedProjectedGatewayProcessForTest(third.pairUUID, terminalPlans[1].uuid, 4242),
+                "cross_cluster_masque_gateway_pre_inventory_active_subset_retains_current_processes");
+  brain.persistedMachineInventoryUploaded.insert(host.uuid);
 
   // The other terminal proof is an exact kill acknowledgement. It must emit
   // the same live projection before reconciliation, without depending on a

@@ -1450,9 +1450,44 @@ public:
     if (!prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
             projection, brainConfig.clusterUUID, machine->uuid))
     {
-      // The snapshot is atomic: malformed or overfull selection withdraws
-      // every local pair rather than retaining one stale authority.
-      projection.authorities.clear();
+      // A promoted Brain has not yet proved which retained gateway processes
+      // are still present until this Neuron uploads its inventory. A durable
+      // terminal record can therefore coexist briefly with the two active
+      // authorities, exceeding the two-authority wire snapshot cap. Send the
+      // exact durable active subset rather than an empty withdrawal: it
+      // retires an already-running withdrawn pair while retaining tokens and
+      // private BGP for both still-current gateways. Once inventory proves the
+      // terminal process absent, the normal bounded active projection is
+      // identical. All other invalid snapshots still fail closed by
+      // withdrawing local state.
+      constexpr uint8_t maximumAuthoritiesPerMachine = 2;
+      const bool transientOverfullHistory =
+          !persistedMachineInventoryUploaded.contains(machine->uuid) &&
+          projection.authorities.size() >
+              maximumAuthoritiesPerMachine &&
+          prodigyCrossClusterMasqueGatewayAuthoritiesValid(
+              projection.authorities, brainConfig.clusterUUID) &&
+          std::all_of(projection.authorities.begin(), projection.authorities.end(),
+                      [&](const auto& authority) {
+                        return authority.localMachineUUID == machine->uuid;
+                      });
+      if (transientOverfullHistory)
+      {
+        Vector<CrossClusterMasqueGatewayAuthority> active = {};
+        for (const auto& authority : projection.authorities)
+          if (authority.state == CrossClusterMasqueGatewayState::active)
+            active.push_back(authority);
+        if (active.size() <= maximumAuthoritiesPerMachine)
+          projection.authorities = std::move(active);
+        else
+          projection.authorities.clear();
+      }
+      else
+      {
+        // The snapshot is atomic: malformed or overfull selection withdraws
+        // every local pair rather than retaining one stale authority.
+        projection.authorities.clear();
+      }
     }
     if (isActiveMaster() && neuronRunsMasterBundle(machine) && masterAuthorityRuntimeStateDurable &&
         durableMasterAuthorityRuntimeStateGeneration == masterAuthorityRuntimeState.generation)
