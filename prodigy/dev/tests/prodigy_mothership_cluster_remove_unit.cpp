@@ -334,6 +334,7 @@ exit 0
   write("losetup", R"SH(if [ "$1" = -j ]; then
   [ "$MOCK_SCENARIO" = lookupfail ] && exit 1;
   [ "$MOCK_SCENARIO" = ambiguous ] && exit 0;
+  [ "$MOCK_SCENARIO" = lostassociation ] && [ -f "$MOCK_ROOT/umount-count" ] && exit 0;
   [ "$MOCK_SCENARIO" = loopchange ] && [ -f "$MOCK_ROOT/umount-count" ] && { echo /dev/loop8; exit 0; };
   [ -f "$MOCK_ROOT/associated" ] && echo /dev/loop7;
 else
@@ -349,6 +350,11 @@ count=0; [ -f "$MOCK_ROOT/umount-count" ] && count=$(cat "$MOCK_ROOT/umount-coun
 [ "$MOCK_SCENARIO" = transientbusy ] && [ "$count" = 1 ] && exit 1;
 [ "$MOCK_SCENARIO" = loopchange ] && exit 1;
 [ "$MOCK_SCENARIO" = ownerchange ] && { : >"$MOCK_ROOT/owner-changed"; printf '43 1 0:3 / %s rw - ext4 /dev/vda2 rw\n' "$MOCK_CONTAINERS" >"$MOCK_PROC/mountinfo"; printf 'mnt_id:\t43\n' >"$MOCK_ROOT/state/fdinfo/9"; exit 1; };
+[ "$MOCK_SCENARIO" = lostassociation ] && {
+  /bin/rm -f "$MOCK_ROOT/mounted";
+  printf '42 1 0:2 / /elsewhere rw - btrfs /dev/loop7 rw\n' >"$MOCK_PROC/mountinfo";
+  exit 1;
+};
 [ "$MOCK_SCENARIO" = goneafterbusy ] && { /bin/rm -f "$MOCK_ROOT/mounted"; printf '1 0 0:1 / / rw - ext4 /dev/root rw\n' >"$MOCK_PROC/mountinfo"; exit 1; };
 /bin/rm -f "$MOCK_ROOT/mounted";
 [ "$MOCK_SCENARIO" = autoclear ] && /bin/rm -f "$MOCK_ROOT/associated";
@@ -798,6 +804,7 @@ int main(void)
     suite.expect(runStorageCleanupScript(command, "ownerchange", false, true, false, false, false, 1), "remove_owned_loop_changed_owner_after_busy_refuses_wipe");
     suite.expect(runStorageCleanupScript(command, "loopchange", false, true, false, false, false, 1), "remove_owned_loop_changed_association_after_busy_refuses_wipe");
     suite.expect(runStorageCleanupScript(command, "persistentbusy", false, true, false, false, false, 3), "remove_owned_loop_persistent_busy_refuses_wipe_after_bounded_retries");
+    suite.expect(runStorageCleanupScript(command, "lostassociation", false, true, false, false, false, 1), "remove_lost_loop_mapping_with_visible_original_device_refuses_wipe");
     suite.expect(runStorageCleanupScript(command, "goneafterbusy", true, true, true, false, false, 1), "remove_owned_loop_already_gone_after_busy_requires_no_remaining_owned_mount");
     suite.expect(runStorageCleanupScript(command, "cgroup-populated", true, true, true, true), "remove_populated_owned_cgroup_kills_before_storage_wipe");
     suite.expect(runStorageCleanupScript(command, "cgroup-kill-fail", false, false, false), "remove_owned_cgroup_kill_failure_refuses_storage_wipe");
