@@ -39911,7 +39911,9 @@ public:
           status.federationPhase = operation.federationDiscoveryPhase;
         }
         projection.privateDiscoveryStatuses.push_back(status);
-        projection.protocolVersion = status.federationDiscoveryActive ? ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion : ProdigyLocalClusterPairControlProjection::privateDiscoveryVersion;
+        projection.protocolVersion = std::max(projection.protocolVersion,
+            status.federationDiscoveryActive ? ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion :
+                ProdigyLocalClusterPairControlProjection::privateDiscoveryVersion);
       }
       Vector<uint64_t> credentialEpochs = {row->agreedKeyEpoch};
       if (operation.protocolVersion >= ProdigyClusterPairEnrollmentOperation::version &&

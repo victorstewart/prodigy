@@ -45142,6 +45142,63 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         }
         suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
                       "federated_runtime_qualifies_v3_permission_and_federation_carrier_quorum");
+        // A federated pair may already be present when a distinct ordinary
+        // peer is admitted. The projection is aggregate per local carrier, so
+        // this first proves the v4 carrier survives a legacy credential and
+        // then the same new pair's private-discovery v3 activation.
+        const auto savedMixedPairEnrollments = permissionBrain.masterAuthorityRuntimeState.clusterPairEnrollments;
+        const auto savedMixedPairOperations = permissionBrain.masterAuthorityRuntimeState.clusterPairEnrollmentOperations;
+        const uint128_t federationOperationUUID = federationOperation.operationUUID;
+        auto ordinaryEnrollment = savedMixedPairEnrollments.front();
+        auto ordinaryOperation = savedMixedPairOperations.front();
+        ordinaryEnrollment.pairUUID = 0x9cf0a1; ordinaryEnrollment.operationUUID = 0x9cf0a2;
+        ordinaryEnrollment.peerClusterUUID = 0x9cf0a3;
+        ordinaryOperation.pairUUID = ordinaryEnrollment.pairUUID;
+        ordinaryOperation.operationUUID = ordinaryEnrollment.operationUUID;
+        auto ordinaryEndpoint = ordinaryOperation.peerEndpoints.front();
+        ordinaryEndpoint.clusterUUID = ordinaryEnrollment.peerClusterUUID;
+        ordinaryEndpoint.nodeUUID = 0x9cf0a4;
+        ordinaryOperation.peerEndpoints = {ordinaryEndpoint};
+        ordinaryOperation.protocolVersion = ProdigyClusterPairEnrollmentOperation::legacyVersion;
+        ordinaryOperation.privateDiscoveryActivationUUID = 0;
+        ordinaryOperation.privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::none;
+        ordinaryOperation.privateDiscoveryTransitionGeneration = 0;
+        ordinaryOperation.federationDiscoveryActivationUUID = 0;
+        ordinaryOperation.federationDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::none;
+        ordinaryOperation.federationDiscoveryTransitionGeneration = 0;
+        const uint32_t mixedCredentialCount = uint32_t(savedMixedPairOperations.front().peerEndpoints.size() +
+            ordinaryOperation.peerEndpoints.size());
+        permissionBrain.masterAuthorityRuntimeState.clusterPairEnrollments.push_back(ordinaryEnrollment);
+        permissionBrain.masterAuthorityRuntimeState.clusterPairEnrollmentOperations.push_back(ordinaryOperation);
+        ProdigyLocalClusterPairControlProjection mixedProjection = {};
+        String mixedFingerprint = {};
+        suite.expect(acknowledgeCurrent(permissionBrain, permissionPeerA) &&
+                         permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, mixedProjection, mixedFingerprint) &&
+                         mixedProjection.protocolVersion == ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion &&
+                         mixedProjection.privateDiscoveryStatuses.size() == 1 && mixedProjection.credentials.size() == mixedCredentialCount,
+                     "federated_runtime_keeps_v4_aggregate_with_later_legacy_pair");
+        auto& activatedOrdinaryOperation = permissionBrain.masterAuthorityRuntimeState.clusterPairEnrollmentOperations.back();
+        activatedOrdinaryOperation.protocolVersion = ProdigyClusterPairEnrollmentOperation::privateDiscoveryVersion;
+        activatedOrdinaryOperation.privateDiscoveryActivationUUID = activatedOrdinaryOperation.operationUUID;
+        activatedOrdinaryOperation.privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::active;
+        activatedOrdinaryOperation.privateDiscoveryTransitionGeneration = permissionBrain.masterAuthorityRuntimeState.generation;
+        mixedProjection = {}; mixedFingerprint.clear();
+        suite.expect(acknowledgeCurrent(permissionBrain, permissionPeerA) &&
+                         permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, mixedProjection, mixedFingerprint) &&
+                         mixedProjection.protocolVersion == ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion &&
+                         mixedProjection.privateDiscoveryStatuses.size() == 2 && mixedProjection.credentials.size() == mixedCredentialCount &&
+                         mixedProjection.privateDiscoveryStatuses[0].federationDiscoveryActive &&
+                         mixedProjection.privateDiscoveryStatuses[0].federationActivationUUID == federationOperationUUID &&
+                         mixedProjection.privateDiscoveryStatuses[0].federationPhase == ProdigyPairPrivateDiscoveryPhase::active &&
+                         mixedProjection.privateDiscoveryStatuses[1].pairUUID == ordinaryEnrollment.pairUUID &&
+                         !mixedProjection.privateDiscoveryStatuses[1].federationDiscoveryActive &&
+                         mixedProjection.privateDiscoveryStatuses[1].federationActivationUUID == 0 &&
+                         mixedProjection.privateDiscoveryStatuses[1].federationPhase == ProdigyPairPrivateDiscoveryPhase::none,
+                     "federated_runtime_keeps_v4_aggregate_for_later_private_pair");
+        permissionBrain.masterAuthorityRuntimeState.clusterPairEnrollments = savedMixedPairEnrollments;
+        permissionBrain.masterAuthorityRuntimeState.clusterPairEnrollmentOperations = savedMixedPairOperations;
+        suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+                      "federated_runtime_restores_single_pair_authority_after_mixed_projection");
         constexpr uint16_t federationApplicationID = MeshRegistry::Hot::applicationID;
         live.plan.config.applicationID = federationApplicationID;
         live.plan.config.type = ApplicationType::stateful;
