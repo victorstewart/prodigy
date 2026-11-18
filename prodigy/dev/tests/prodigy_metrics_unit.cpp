@@ -202,29 +202,10 @@ int main(void)
       Vector<float> expectedSamples = samples;
       const double expected = interpolatePercentile(expectedSamples, p);
 
-      Vector<float> scalarSamples = samples;
-      const double scalar = metricsPercentileSelectScalar(scalarSamples, p);
-
-      Vector<float> dispatchSamples = samples;
-      const double dispatch = metricsPercentileSelect(dispatchSamples, p);
-
-      char scalarName[96];
-      char dispatchName[96];
-      std::snprintf(scalarName, sizeof(scalarName), "percentile_scalar_ab_%u", i);
-      std::snprintf(dispatchName, sizeof(dispatchName), "percentile_dispatch_ab_%u", i);
-      suite.expect(approximatelyEqual(scalar, expected, 1e-4), scalarName);
-      suite.expect(approximatelyEqual(dispatch, expected, 1e-4), dispatchName);
-
-#if defined(__x86_64__) || defined(__i386__)
-      if (metricsCpuSupportsAVX512F())
-      {
-        Vector<float> avxSamples = samples;
-        const double avx = metricsPercentileSelectAVX512Kernel(avxSamples, p);
-        char avxName[96];
-        std::snprintf(avxName, sizeof(avxName), "percentile_avx512_ab_%u", i);
-        suite.expect(approximatelyEqual(avx, expected, 1e-4), avxName);
-      }
-#endif
+      Vector<float> selectedSamples = samples;
+      char name[96];
+      std::snprintf(name, sizeof(name), "percentile_matches_sorted_%u", i);
+      suite.expect(approximatelyEqual(metricsPercentileSelect(selectedSamples, p), expected, 1e-6), name);
     }
   }
 
@@ -238,12 +219,8 @@ int main(void)
 
     Vector<float> expectedSamples = repeated;
     const double expected = interpolatePercentile(expectedSamples, 0.9255);
-    Vector<float> scalarSamples = repeated;
-    Vector<float> dispatchSamples = repeated;
-    const double scalar = metricsPercentileSelectScalar(scalarSamples, 0.9255);
-    const double dispatch = metricsPercentileSelect(dispatchSamples, 0.9255);
-    suite.expect(approximatelyEqual(scalar, expected, 1e-6), "percentile_repeated_scalar");
-    suite.expect(approximatelyEqual(dispatch, expected, 1e-6), "percentile_repeated_dispatch");
+    suite.expect(approximatelyEqual(metricsPercentileSelect(repeated, 0.9255), expected, 1e-6),
+                 "percentile_repeated_matches_sorted");
   }
 
   {

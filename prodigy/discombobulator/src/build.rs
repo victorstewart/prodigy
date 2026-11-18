@@ -241,6 +241,12 @@ pub fn bundle_flat(command: BundleFlatCommand) -> Result<()> {
         );
     }
 
+    // Flat bundles can be handed to an x86-64 machine outside the builder's
+    // CPU-feature envelope. Check each payload file immediately before it is
+    // staged; dependency processing below examines only the exact paths `ldd`
+    // resolved for this bundle, never a broad host-library search.
+    reject_x86_64_v4_elf(&command.binary)?;
+
     let output_parent = command
         .output
         .parent()
@@ -277,6 +283,7 @@ pub fn bundle_flat(command: BundleFlatCommand) -> Result<()> {
                     tool_binary.display()
                 );
             }
+            reject_x86_64_v4_elf(tool_binary)?;
             install_bundle_executable(
                 tool_binary,
                 &tools_dir.join(bundle_entry_name(tool_binary)?),
@@ -875,6 +882,7 @@ fn copy_bundle_runtime_dependencies(
         if copied_names.insert(dep_name.to_string()) == false {
             continue;
         }
+        reject_x86_64_v4_elf(&dependency)?;
         copy_bundle_file_following_symlinks(&dependency, &output_dir.join(dep_name))?;
     }
 
@@ -893,6 +901,7 @@ fn copy_bundle_runtime_dependencies(
         if let Some(resolved_path) =
             resolve_bundle_dependency_by_name(library_search_dirs, &dependency_name)
         {
+            reject_x86_64_v4_elf(&resolved_path)?;
             copy_bundle_file_following_symlinks(
                 &resolved_path,
                 &output_dir.join(&dependency_name),
@@ -2911,6 +2920,7 @@ fn copy_elf_runtime_closure(
         if !is_elf(&source)? {
             continue;
         }
+        reject_x86_64_v4_elf(&source)?;
         if let Some(interpreter) = read_elf_interpreter(&source)? {
             let interpreter = copy_runtime_path(
                 workspace_root,
@@ -2936,12 +2946,56 @@ fn copy_elf_runtime_closure(
 }
 
 fn is_elf(path: &Path) -> Result<bool> {
-    let output = Command::new("readelf").arg("-h").arg(path).output()?;
+    let output = readelf_command().arg("-h").arg(path).output()?;
     Ok(output.status.success())
 }
 
+fn reject_x86_64_v4_elf(path: &Path) -> Result<()> {
+    let header = readelf_command().arg("-h").arg(path).output()?;
+    if header.status.success() == false {
+        return Ok(());
+    }
+    let header = String::from_utf8_lossy(&header.stdout);
+    if elf_header_is_x86_64(&header) == false {
+        return Ok(());
+    }
+
+    let notes = readelf_command().args(["-nW"]).arg(path).output()?;
+    if notes.status.success() == false {
+        bail!("unable to inspect GNU ELF notes for {}", path.display());
+    }
+    if elf_notes_require_or_use_x86_64_v4(&String::from_utf8_lossy(&notes.stdout)) {
+        bail!(
+            "x86-64 target ELF {} requires or uses GNU x86 ISA v4; rebuild for an AVX2-compatible baseline",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn readelf_command() -> Command {
+    let mut command = Command::new("readelf");
+    command.env("LC_ALL", "C");
+    command
+}
+
+fn elf_header_is_x86_64(header: &str) -> bool {
+    header.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("Machine:") && line.to_ascii_lowercase().contains("x86-64")
+    })
+}
+
+fn elf_notes_require_or_use_x86_64_v4(notes: &str) -> bool {
+    notes.lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        (line.contains("x86 isa needed:") || line.contains("x86 isa used:"))
+            && (line.contains("x86-64-v4") || line.contains("x86_64_v4"))
+    })
+}
+
 fn read_elf_interpreter(path: &Path) -> Result<Option<String>> {
-    let output = Command::new("readelf").arg("-l").arg(path).output()?;
+    let output = readelf_command().arg("-l").arg(path).output()?;
     if output.status.success() == false {
         return Ok(None);
     }
@@ -2985,7 +3039,7 @@ fn read_bundle_ldd_dependencies(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn read_elf_needed_libraries(path: &Path) -> Result<Vec<String>> {
-    let output = Command::new("readelf").arg("-d").arg(path).output()?;
+    let output = readelf_command().arg("-d").arg(path).output()?;
     if output.status.success() == false {
         return Ok(Vec::new());
     }
@@ -3010,7 +3064,7 @@ fn read_elf_needed_libraries(path: &Path) -> Result<Vec<String>> {
 }
 
 fn read_elf_dynamic_search_paths(path: &Path) -> Result<(Vec<String>, Vec<String>)> {
-    let output = Command::new("readelf").arg("-d").arg(path).output()?;
+    let output = readelf_command().arg("-d").arg(path).output()?;
     if !output.status.success() {
         bail!("unable to read ELF dynamic section {}", path.display());
     }
@@ -3381,6 +3435,182 @@ fn runtime_relative_link_target(from_parent: &Path, target: &Path) -> PathBuf {
 #[cfg(test)]
 mod runtime_closure_tests {
     use super::*;
+
+    #[test]
+    fn x86_64_v4_guard_recognizes_gnu_needed_and_used_notes_only_for_x86_64() {
+        assert!(elf_header_is_x86_64(
+            "ELF Header:\n  Machine:                           Advanced Micro Devices X86-64\n"
+        ));
+        assert!(!elf_header_is_x86_64(
+            "ELF Header:\n  Machine:                           AArch64\n"
+        ));
+
+        assert!(elf_notes_require_or_use_x86_64_v4(
+            "Properties: x86 ISA needed: x86-64-baseline, x86-64-v2, x86-64-v3, x86-64-v4\n"
+        ));
+        assert!(elf_notes_require_or_use_x86_64_v4(
+            "Properties: x86 ISA used: x86-64-v4\n"
+        ));
+        assert!(!elf_notes_require_or_use_x86_64_v4(
+            "Properties: x86 ISA used: x86-64-baseline, x86-64-v2, x86-64-v3\n"
+        ));
+        assert!(!elf_notes_require_or_use_x86_64_v4(
+            "Properties: AArch64 feature: BTI, PAC\n"
+        ));
+    }
+
+    fn write_x86_64_isa_note_elf(path: &Path, property: u32, levels: u32) {
+        let source = path.with_extension("S");
+        fs::write(
+            &source,
+            format!(
+                // LLD merges canonical property sections. Keep this GNU note verbatim.
+                ".section .note.isa_fixture,\"a\",@note\n\
+                 .p2align 3\n\
+                 .long 4\n\
+                 .long 16\n\
+                 .long 5\n\
+                 .asciz \"GNU\"\n\
+                 .p2align 3\n\
+                 .long {property:#x}\n\
+                 .long 4\n\
+                 .long {levels:#x}\n\
+                 .long 0\n\
+                 .text\n\
+                 .globl discombobulator_guard_fixture\n\
+                 discombobulator_guard_fixture:\n\
+                 ret\n"
+            ),
+        )
+        .unwrap();
+        assert!(Command::new("clang")
+            .args(["--target=x86_64-unknown-linux-gnu", "-fuse-ld=lld"])
+            .args(["-shared", "-fPIC", "-nostdlib"])
+            .arg(format!(
+                "-Wl,-soname,{}",
+                path.file_name().unwrap().to_string_lossy()
+            ))
+            .arg(&source)
+            .args(["-o"])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    fn write_runtime_closure_entry(path: &Path, runtime: &Path) {
+        let source = path.with_extension("S");
+        fs::write(
+            &source,
+            ".text\n.globl _start\n_start:\n  xor %edi, %edi\n  mov $60, %eax\n  syscall\n",
+        )
+        .unwrap();
+        assert!(Command::new("clang")
+            .args(["--target=x86_64-unknown-linux-gnu", "-fuse-ld=lld"])
+            .args(["-nostdlib"])
+            .arg(&source)
+            .args([
+                "-Wl,--dynamic-linker,/lib64/ld-guard-fixture.so",
+                "-Wl,--no-as-needed",
+                "-L",
+            ])
+            .arg(runtime)
+            .args(["-lguard-child", "-Wl,-rpath,/root/database-runtime", "-o",])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[test]
+    fn runtime_closure_rejects_real_x86_64_v4_loader_and_needed_library() {
+        const GNU_PROPERTY_X86_ISA_1_USED: u32 = 0xc001_0002;
+        const GNU_PROPERTY_X86_ISA_1_NEEDED: u32 = 0xc000_8002;
+        const X86_64_V3: u32 = 0x7;
+        const X86_64_V4: u32 = 0xf;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let runtime = workspace.path().join("root/database-runtime");
+        let loader = workspace.path().join("lib64/ld-guard-fixture.so");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::create_dir_all(loader.parent().unwrap()).unwrap();
+        let child = runtime.join("libguard-child.so");
+        let entry = runtime.join("guard-entry");
+
+        write_x86_64_isa_note_elf(&loader, GNU_PROPERTY_X86_ISA_1_USED, X86_64_V3);
+        write_x86_64_isa_note_elf(&child, GNU_PROPERTY_X86_ISA_1_NEEDED, X86_64_V3);
+        write_runtime_closure_entry(&entry, &runtime);
+        assert_eq!(
+            read_elf_interpreter(&entry).unwrap().as_deref(),
+            Some("/lib64/ld-guard-fixture.so")
+        );
+        assert_eq!(
+            read_elf_needed_libraries(&entry).unwrap(),
+            vec!["libguard-child.so"]
+        );
+        let loader_notes = readelf_command()
+            .args(["-nW"])
+            .arg(&loader)
+            .output()
+            .unwrap();
+        assert!(loader_notes.status.success());
+        let loader_notes = String::from_utf8_lossy(&loader_notes.stdout);
+        assert!(loader_notes.contains("x86 ISA used:"));
+        assert!(loader_notes.contains("x86-64-v3"));
+        let child_notes = readelf_command()
+            .args(["-nW"])
+            .arg(&child)
+            .output()
+            .unwrap();
+        assert!(child_notes.status.success());
+        let child_notes = String::from_utf8_lossy(&child_notes.stdout);
+        assert!(child_notes.contains("x86 ISA needed:"));
+        assert!(child_notes.contains("x86-64-v3"));
+        let environment = vec![(
+            "LD_LIBRARY_PATH".to_string(),
+            "/root/database-runtime".to_string(),
+        )];
+
+        let compatible = tempfile::tempdir().unwrap();
+        copy_elf_runtime_closure(
+            workspace.path(),
+            compatible.path(),
+            &[entry.clone()],
+            &environment,
+        )
+        .unwrap();
+        assert!(compatible
+            .path()
+            .join("lib64/ld-guard-fixture.so")
+            .is_file());
+        assert!(compatible
+            .path()
+            .join("root/database-runtime/libguard-child.so")
+            .is_file());
+
+        write_x86_64_isa_note_elf(&loader, GNU_PROPERTY_X86_ISA_1_USED, X86_64_V4);
+        let rejected_loader = tempfile::tempdir().unwrap();
+        let error = copy_elf_runtime_closure(
+            workspace.path(),
+            rejected_loader.path(),
+            &[entry.clone()],
+            &environment,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("ld-guard-fixture.so"));
+
+        write_x86_64_isa_note_elf(&loader, GNU_PROPERTY_X86_ISA_1_USED, X86_64_V3);
+        write_x86_64_isa_note_elf(&child, GNU_PROPERTY_X86_ISA_1_NEEDED, X86_64_V4);
+        let rejected_needed = tempfile::tempdir().unwrap();
+        let error = copy_elf_runtime_closure(
+            workspace.path(),
+            rejected_needed.path(),
+            &[entry],
+            &environment,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("libguard-child.so"));
+    }
 
     #[test]
     fn runtime_closure_copies_workspace_loader_through_rooted_parent_and_leaf_symlinks() {

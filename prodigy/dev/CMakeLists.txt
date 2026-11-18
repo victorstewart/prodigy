@@ -185,6 +185,9 @@ function(_prodigy_collect_interface_include_flags out_var)
 endfunction()
 
 _prodigy_resolve_target_arch(PRODIGY_RESOLVED_TARGET_ARCH)
+if (PRODIGY_RESOLVED_TARGET_ARCH STREQUAL "x86_64")
+   add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-march=x86-64-v3;-mtune=generic;-mno-avx512f>")
+endif()
 
 set(PRODIGY_DEPOFILES_DIR "${PRODIGY_ROOT}/depofiles")
 prodigy_resolve_basics_depofile(
@@ -1137,6 +1140,7 @@ file(GLOB_RECURSE PRODIGY_NOISE_SOURCES CONFIGURE_DEPENDS
 add_custom_command(
    OUTPUT "${PRODIGY_NOISE_ARCHIVE}"
    COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${PRODIGY_NOISE_TARGET_DIR}"
+           "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Ctarget-cpu=x86-64-v3 -Ctarget-feature=-avx512f"
            "RUSTC=${PRODIGY_NOISE_RUSTC_EXECUTABLE}"
            "${PRODIGY_NOISE_CARGO_EXECUTABLE}" build --locked --release --manifest-path "${PRODIGY_NOISE_MANIFEST}"
    DEPENDS ${PRODIGY_NOISE_SOURCES} "${PRODIGY_ROOT}/prodigy/crypto/noise/Cargo.lock"
@@ -3012,6 +3016,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    set_tests_properties(prodigy_pair_control_session_unit PROPERTIES TIMEOUT 15 SKIP_RETURN_CODE 77 ENVIRONMENT "PRODIGY_TEST_ONLY=cousin-session")
    add_test(NAME prodigy_noise_backend_unit
       COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${PRODIGY_NOISE_TARGET_DIR}"
+           "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Ctarget-cpu=x86-64-v3 -Ctarget-feature=-avx512f"
               "RUSTC=${PRODIGY_NOISE_RUSTC_EXECUTABLE}"
               "${PRODIGY_NOISE_CARGO_EXECUTABLE}" test --locked --offline --release --manifest-path "${PRODIGY_NOISE_MANIFEST}")
    set_tests_properties(prodigy_noise_backend_unit PROPERTIES TIMEOUT 180)

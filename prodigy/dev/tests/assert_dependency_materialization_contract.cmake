@@ -17,7 +17,7 @@ foreach(contract IN ITEMS
    "DEPENDS rust_toolchain VERSION 1.97.1"
    "export RUSTC=\"\${dep:rust_toolchain}/bin/rustc\""
    "cargo build --offline"
-   "x86_64) rustflags='-C target-cpu=x86-64 -C target-feature=+aes,+sse2'"
+   "x86_64) rustflags='-C target-cpu=x86-64-v3 -C target-feature=+aes,-avx512f'"
    "aarch64|arm64) rustflags='-C target-cpu=generic -C target-feature=+aes,+neon'"
 )
    require_contains("${gxhash}" "${contract}")
@@ -83,7 +83,7 @@ foreach(contract IN ITEMS
    [["$ENV{DEPOS_ROOT}"]]
    "\${PRODIGY_DEPOFILES_DIR}/masque-tunnel.DepoFile"
    "file(STRINGS \"\${DEPOS_MANIFEST_FILE}\" _prodigy_masque_tunnel_manifest_lines"
-   "masque_tunnel VERSION [^ )]+\${_prodigy_masque_tunnel_manifest_namespace_suffix}"
+   "masque_tunnel( VERSION [^ )]+\${_prodigy_masque_tunnel_manifest_namespace_suffix}"
    "_prodigy_masque_tunnel_materialized_version"
    "expected \${_prodigy_masque_tunnel_version} from \${_prodigy_masque_tunnel_depofile}"
    "\${_prodigy_masque_tunnel_version}/bin/masque-tunnel"

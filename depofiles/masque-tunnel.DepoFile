@@ -689,6 +689,7 @@ MASQUE_TUNNEL_COMBINED_PATCH_GZIP
 actual="$(sha256sum "$patch_file" | awk '{print $1}')"
 test "$actual" = 'e2a1aa35820269d70cea5730330167647896d1b42d9135fd5a50f168afdbdc19'
 patch --batch -d "$DEPO_SOURCE_DIR" -p1 < "$patch_file"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Ctarget-cpu=x86-64-v3 -Ctarget-feature=-avx512f"
 cargo build --locked --release --bin masque-tunnel --target-dir "${DEPO_BUILD_DIR}/cargo-target"
 EOF
 STAGE_FILE BUILD cargo-target/release/masque-tunnel bin/masque-tunnel

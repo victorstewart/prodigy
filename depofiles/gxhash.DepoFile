@@ -24,7 +24,7 @@ path.write_text(text.replace(line, "# The no-std FFI build does not compile the 
 PY
 
 case "${DEPO_TARGET_ARCH}" in
-  x86_64) rustflags='-C target-cpu=x86-64 -C target-feature=+aes,+sse2' ;;
+  x86_64) rustflags='-C target-cpu=x86-64-v3 -C target-feature=+aes,-avx512f' ;;
   aarch64|arm64) rustflags='-C target-cpu=generic -C target-feature=+aes,+neon' ;;
   *) echo "Unsupported gxhash target architecture: ${DEPO_TARGET_ARCH}" >&2; exit 1 ;;
 esac

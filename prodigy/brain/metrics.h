@@ -9,10 +9,6 @@
 #include <memory>
 #include <vector>
 
-#if defined(__x86_64__) || defined(__i386__)
-#include <immintrin.h>
-#endif
-
 struct Measurement {
   int64_t ms;
   uint64_t deploymentID;
@@ -21,41 +17,6 @@ struct Measurement {
   float value;
 };
 
-inline bool metricsCpuSupportsAVX512F(void)
-{
-#if defined(__x86_64__) || defined(__i386__)
-#if defined(__clang__) || defined(__GNUC__)
-  static int supported = -1;
-  if (supported == -1)
-  {
-    __builtin_cpu_init();
-    supported = __builtin_cpu_supports("avx512f") ? 1 : 0;
-  }
-  return supported == 1;
-#else
-  return false;
-#endif
-#else
-  return false;
-#endif
-}
-
-#if defined(__x86_64__) || defined(__i386__)
-__attribute__((target("avx512f"))) inline void metricsCopyFloatAVX512(const float *src, float *dst, size_t count)
-{
-  size_t i = 0;
-  for (; i + 16 <= count; i += 16)
-  {
-    __m512 v = _mm512_loadu_ps(src + i);
-    _mm512_storeu_ps(dst + i, v);
-  }
-  if (i < count)
-  {
-    memcpy(dst + i, src + i, (count - i) * sizeof(float));
-  }
-}
-#endif
-
 inline void metricsCopyFloat(const float *src, float *dst, size_t count)
 {
   if (count == 0)
@@ -63,36 +24,10 @@ inline void metricsCopyFloat(const float *src, float *dst, size_t count)
     return;
   }
 
-#if defined(__x86_64__) || defined(__i386__)
-  // Large contiguous windows benefit from explicit AVX-512 copy when available.
-  if (count >= 128 && metricsCpuSupportsAVX512F())
-  {
-    metricsCopyFloatAVX512(src, dst, count);
-    return;
-  }
-#endif
-
   memcpy(dst, src, count * sizeof(float));
 }
 
-inline float metricsMedianOf3(float a, float b, float c)
-{
-  if (a > b)
-  {
-    std::swap(a, b);
-  }
-  if (b > c)
-  {
-    std::swap(b, c);
-  }
-  if (a > b)
-  {
-    std::swap(a, b);
-  }
-  return b;
-}
-
-inline double metricsPercentileSelectScalar(Vector<float>& samples, double percentile)
+inline double metricsPercentileSelect(Vector<float>& samples, double percentile)
 {
   if (samples.size() == 0)
   {
@@ -118,185 +53,6 @@ inline double metricsPercentileSelectScalar(Vector<float>& samples, double perce
   std::nth_element(samples.begin(), samples.begin() + upperIndex, samples.end());
   const double upperValue = samples[upperIndex];
   return lowerValue + ((upperValue - lowerValue) * fraction);
-}
-
-#if defined(__x86_64__) || defined(__i386__)
-__attribute__((target("avx512f"))) inline void metricsPartitionCountAVX512(const float *input, size_t count, float pivot, size_t& lessThanCount, size_t& equalCount)
-{
-  lessThanCount = 0;
-  equalCount = 0;
-
-  const __m512 pivotV = _mm512_set1_ps(pivot);
-  size_t index = 0;
-  for (; index + 16 <= count; index += 16)
-  {
-    const __m512 valuesV = _mm512_loadu_ps(input + index);
-    const __mmask16 lessMask = _mm512_cmplt_ps_mask(valuesV, pivotV);
-    const __mmask16 equalMask = _mm512_cmpeq_ps_mask(valuesV, pivotV);
-    lessThanCount += size_t(__builtin_popcount(uint32_t(lessMask)));
-    equalCount += size_t(__builtin_popcount(uint32_t(equalMask)));
-  }
-
-  for (; index < count; ++index)
-  {
-    const float value = input[index];
-    if (value < pivot)
-    {
-      ++lessThanCount;
-    }
-    else if (value == pivot)
-    {
-      ++equalCount;
-    }
-  }
-}
-
-__attribute__((target("avx512f"))) inline void metricsPartitionScatterAVX512(const float *input, size_t count, float pivot, float *output, size_t lessThanCount, size_t equalCount)
-{
-  size_t lessIndex = 0;
-  size_t equalIndex = lessThanCount;
-  size_t greaterIndex = lessThanCount + equalCount;
-
-  const __m512 pivotV = _mm512_set1_ps(pivot);
-  size_t index = 0;
-  for (; index + 16 <= count; index += 16)
-  {
-    const __m512 valuesV = _mm512_loadu_ps(input + index);
-    const __mmask16 lessMask = _mm512_cmplt_ps_mask(valuesV, pivotV);
-    const __mmask16 equalMask = _mm512_cmpeq_ps_mask(valuesV, pivotV);
-    const __mmask16 greaterMask = __mmask16(uint32_t(0xFFFF) ^ uint32_t(lessMask | equalMask));
-
-    _mm512_mask_compressstoreu_ps(output + lessIndex, lessMask, valuesV);
-    _mm512_mask_compressstoreu_ps(output + equalIndex, equalMask, valuesV);
-    _mm512_mask_compressstoreu_ps(output + greaterIndex, greaterMask, valuesV);
-
-    lessIndex += size_t(__builtin_popcount(uint32_t(lessMask)));
-    equalIndex += size_t(__builtin_popcount(uint32_t(equalMask)));
-    greaterIndex += size_t(__builtin_popcount(uint32_t(greaterMask)));
-  }
-
-  for (; index < count; ++index)
-  {
-    const float value = input[index];
-    if (value < pivot)
-    {
-      output[lessIndex++] = value;
-    }
-    else if (value == pivot)
-    {
-      output[equalIndex++] = value;
-    }
-    else
-    {
-      output[greaterIndex++] = value;
-    }
-  }
-}
-
-__attribute__((target("avx512f"))) inline float metricsSelectKthAVX512(const float *samples, size_t count, size_t kth)
-{
-  if (count == 0)
-  {
-    return 0.0f;
-  }
-  if (count == 1)
-  {
-    return samples[0];
-  }
-
-  Vector<float> workA;
-  Vector<float> workB;
-  workA.resize(count);
-  workB.resize(count);
-  metricsCopyFloat(samples, workA.data(), count);
-
-  float *baseA = workA.data();
-  float *baseB = workB.data();
-  float *current = baseA;
-  bool currentOnA = true;
-  size_t currentCount = count;
-  size_t targetIndex = kth;
-
-  while (true)
-  {
-    if (currentCount <= 64)
-    {
-      std::nth_element(current, current + targetIndex, current + currentCount);
-      return current[targetIndex];
-    }
-
-    const float pivot = metricsMedianOf3(current[0], current[currentCount >> 1], current[currentCount - 1]);
-
-    size_t lessCount = 0;
-    size_t equalCount = 0;
-    metricsPartitionCountAVX512(current, currentCount, pivot, lessCount, equalCount);
-
-    if (equalCount == currentCount)
-    {
-      return pivot;
-    }
-
-    float *outputBase = currentOnA ? baseB : baseA;
-    const bool outputOnA = !currentOnA;
-    metricsPartitionScatterAVX512(current, currentCount, pivot, outputBase, lessCount, equalCount);
-
-    if (targetIndex < lessCount)
-    {
-      current = outputBase;
-      currentOnA = outputOnA;
-      currentCount = lessCount;
-      continue;
-    }
-
-    const size_t lessOrEqual = lessCount + equalCount;
-    if (targetIndex < lessOrEqual)
-    {
-      return pivot;
-    }
-
-    targetIndex -= lessOrEqual;
-    current = outputBase + lessOrEqual;
-    currentOnA = outputOnA;
-    currentCount -= lessOrEqual;
-  }
-}
-
-__attribute__((target("avx512f"))) inline double metricsPercentileSelectAVX512Kernel(Vector<float>& samples, double percentile)
-{
-  if (samples.size() == 0)
-  {
-    return 0;
-  }
-  if (samples.size() == 1)
-  {
-    return samples[0];
-  }
-
-  const double position = percentile * double(samples.size() - 1);
-  const uint32_t lowerIndex = uint32_t(position);
-  const uint32_t upperIndex = (lowerIndex + 1 < samples.size()) ? (lowerIndex + 1) : lowerIndex;
-  const double fraction = position - double(lowerIndex);
-
-  const double lowerValue = metricsSelectKthAVX512(samples.data(), samples.size(), lowerIndex);
-  if (upperIndex == lowerIndex)
-  {
-    return lowerValue;
-  }
-
-  const double upperValue = metricsSelectKthAVX512(samples.data(), samples.size(), upperIndex);
-  return lowerValue + ((upperValue - lowerValue) * fraction);
-}
-#endif
-
-inline double metricsPercentileSelect(Vector<float>& samples, double percentile)
-{
-#if defined(__x86_64__) || defined(__i386__)
-  if (samples.size() >= 1024 && metricsCpuSupportsAVX512F())
-  {
-    return metricsPercentileSelectAVX512Kernel(samples, percentile);
-  }
-#endif
-  return metricsPercentileSelectScalar(samples, percentile);
 }
 
 class MetricRing {

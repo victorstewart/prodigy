@@ -359,35 +359,31 @@ run_check consumer-cmake-opinionated \
    -lc \
    "consumer_dir='${TMP_DIR}/cmake-consumer-opinionated' && mkdir -p \"\${consumer_dir}\" && printf '%s\n' 'cmake_minimum_required(VERSION 3.18)' 'project(ProdigySDKOpinionatedConsumer LANGUAGES CXX)' 'find_package(ProdigySDK REQUIRED CONFIG)' 'add_executable(consumer main.cpp)' 'target_link_libraries(consumer PRIVATE Prodigy::SdkCppOpinionated)' > \"\${consumer_dir}/CMakeLists.txt\" && printf '%s\n' '#include <prodigy/opinionated/aegis_stream.h>' '#include <prodigy/opinionated/pairings.h>' 'int main()' '{' '   ProdigySDK::ContainerParameters params{};' '   ProdigySDK::Opinionated::PairingBook book;' '   auto actions = book.seedFromParameters(params);' '   return actions.empty() ? 0 : 1;' '}' > \"\${consumer_dir}/main.cpp\" && cmake -S \"\${consumer_dir}\" -B \"\${consumer_dir}/build\" -G Ninja -DCMAKE_PREFIX_PATH='${INSTALL_PREFIX}' -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_STANDARD=26 -DDEPOS_ROOT='${ROOT_DIR}/.depos/.root' && cmake --build \"\${consumer_dir}/build\" -j$(nproc) && \"\${consumer_dir}/build/consumer\""
 
-run_check rust-test \
+run_check_in_dir rust-test "${SDK_DIR}/rust" \
    env \
    CARGO_TARGET_DIR="${TMP_DIR}/cargo-target" \
-   RUSTFLAGS="-C target-cpu=native" \
    cargo \
    test \
    --manifest-path "${SDK_DIR}/rust/Cargo.toml"
-run_check rust-example \
+run_check_in_dir rust-example "${SDK_DIR}/rust" \
    env \
    CARGO_TARGET_DIR="${TMP_DIR}/cargo-target" \
-   RUSTFLAGS="-C target-cpu=native" \
    cargo \
    run \
    --manifest-path "${SDK_DIR}/rust/Cargo.toml" \
    --example \
    aegis_roundtrip
-run_check rust-opinionated-example \
+run_check_in_dir rust-opinionated-example "${SDK_DIR}/rust" \
    env \
    CARGO_TARGET_DIR="${TMP_DIR}/cargo-target" \
-   RUSTFLAGS="-C target-cpu=native" \
    cargo \
    run \
    --manifest-path "${SDK_DIR}/rust/Cargo.toml" \
    --example \
    opinionated_aegis_roundtrip
-run_check rust-package \
+run_check_in_dir rust-package "${SDK_DIR}/rust" \
    env \
    CARGO_TARGET_DIR="${TMP_DIR}/cargo-target" \
-   RUSTFLAGS="-C target-cpu=native" \
    cargo \
    package \
    --allow-dirty \
