@@ -356,6 +356,29 @@ static inline void mothershipAppendProdigyOwnedStorageCleanupCommand(String& com
   mothershipAppendProdigyStopAndDrainCommand(command);
   command.append(R"SH(
 img=/var/lib/prodigy/containers.btrfs.loop;
+visible_containers_mount() {
+  exec 9</containers || return 1;
+  mount_id=$(awk '$1 == "mnt_id:" { print $2; found=1; exit } END { if (!found) exit 1 }' /proc/self/fdinfo/9) || { exec 9<&-; return 1; };
+  awk -v mount_id="$mount_id" '$1 == mount_id { print; found=1; exit } END { if (!found) exit 1 }' /proc/self/mountinfo;
+  mount_status=$?; exec 9<&-; return "$mount_status";
+};
+parse_owned_containers_mount() {
+  mount_line=$1;
+  mount_id=${mount_line%% *};
+  mount_tail=${mount_line#* - };
+  set -- $mount_tail;
+  mount_fstype=$1; mount_source=$2;
+  [ -n "$mount_id" ] && [ -n "$mount_fstype" ] && [ -n "$mount_source" ];
+};
+owned_loop_visible_in_current_mount_namespace() {
+  awk -v device="$loop" '
+    { for (i = 1; i <= NF; ++i) if ($i == "-") {
+        if ($(i + 2) == device || index($(i + 2), device "[") == 1) found = 1;
+        break;
+      } }
+    END { exit found ? 0 : 1; }
+  ' /proc/self/mountinfo;
+};
 query_owned_loop() {
   loop=$(losetup -j "$img" --noheadings --output NAME) || { echo 'failed to query loop association' >&2; exit 1; };
   case "$loop" in
@@ -366,15 +389,48 @@ query_owned_loop() {
 };
 query_owned_loop;
 if mountpoint -q /containers; then
-  source=$(findmnt -rn -o SOURCE --target /containers) || { echo 'failed to identify /containers source' >&2; exit 1; };
-  fstype=$(findmnt -rn -o FSTYPE --target /containers) || { echo 'failed to identify /containers filesystem' >&2; exit 1; };
+  visible_mount=$(visible_containers_mount) || { echo 'failed to identify visible /containers mount' >&2; exit 1; };
+  parse_owned_containers_mount "$visible_mount" || { echo 'failed to parse visible /containers mount' >&2; exit 1; };
+  owned_mount_id=$mount_id; owned_mount_source=$mount_source; owned_mount_fstype=$mount_fstype;
   if [ -e "$img" ]; then
-    [ -n "$loop" ] && [ "$source" = "$loop" ] && [ "$fstype" = btrfs ] || { echo 'refusing ambiguous /containers loop mount' >&2; exit 1; };
-    umount /containers || { echo 'failed to unmount owned /containers loop mount' >&2; exit 1; };
+    [ -n "$loop" ] && [ "$owned_mount_source" = "$loop" ] && [ "$owned_mount_fstype" = btrfs ] || { echo 'refusing ambiguous /containers loop mount' >&2; exit 1; };
+    owned_loop=$loop;
+    unmount_attempt=0;
+    while :; do
+      if [ "$unmount_attempt" -gt 0 ]; then
+        sleep 1;
+        if ! mountpoint -q /containers; then
+          # Another cleanup actor may have completed the exact unmount between
+          # our syscall and observation.  It is safe to continue only once the
+          # verified loop is absent from this namespace as well.
+          owned_loop_visible_in_current_mount_namespace && { echo 'owned /containers loop mount changed during cleanup' >&2; exit 1; };
+          query_owned_loop;
+          [ -z "$loop" ] || [ "$loop" = "$owned_loop" ] || { echo 'owned /containers loop association changed during cleanup' >&2; exit 1; };
+          break;
+        fi;
+        retry_mount=$(visible_containers_mount) || { echo 'failed to re-identify owned /containers loop mount' >&2; exit 1; };
+        parse_owned_containers_mount "$retry_mount" || { echo 'failed to parse retried /containers mount' >&2; exit 1; };
+        [ "$mount_id" = "$owned_mount_id" ] && [ "$mount_source" = "$owned_mount_source" ] && [ "$mount_fstype" = "$owned_mount_fstype" ] || { echo 'owned /containers mount changed during cleanup' >&2; exit 1; };
+        query_owned_loop;
+        [ "$loop" = "$owned_loop" ] || { echo 'owned /containers loop association changed during cleanup' >&2; exit 1; };
+      fi;
+      umount /containers && break;
+      unmount_attempt=$((unmount_attempt + 1));
+      if ! mountpoint -q /containers; then
+        # Another cleanup actor may have completed the exact unmount between
+        # our syscall and observation.  It is safe to continue only once the
+        # verified loop is absent from this namespace as well.
+        owned_loop_visible_in_current_mount_namespace && { echo 'owned /containers loop mount changed during cleanup' >&2; exit 1; };
+        query_owned_loop;
+        [ -z "$loop" ] || [ "$loop" = "$owned_loop" ] || { echo 'owned /containers loop association changed during cleanup' >&2; exit 1; };
+        break;
+      fi;
+      [ "$unmount_attempt" -lt 3 ] || { echo 'owned /containers loop mount remained busy' >&2; exit 1; };
+    done;
     if mountpoint -q /containers; then echo 'owned /containers loop mount remained mounted' >&2; exit 1; fi;
     query_owned_loop;
   else
-    case "$source" in /dev/loop*) echo 'refusing unexpected /containers loop mount' >&2; exit 1;; esac;
+    case "$owned_mount_source" in /dev/loop*) echo 'refusing unexpected /containers loop mount' >&2; exit 1;; esac;
   fi;
 fi;
 if [ -n "$loop" ]; then

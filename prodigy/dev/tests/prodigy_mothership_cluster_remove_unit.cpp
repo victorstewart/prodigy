@@ -292,7 +292,7 @@ static void replaceAll(std::string& value, const std::string& from, const std::s
   }
 }
 
-static bool runStorageCleanupScript(const String& rendered, const char *scenario, bool expectSuccess, bool expectUnmount, bool expectWipe, bool expectContainerKill = false, bool expectNativeCleanup = false)
+static bool runStorageCleanupScript(const String& rendered, const char *scenario, bool expectSuccess, bool expectUnmount, bool expectWipe, bool expectContainerKill = false, bool expectNativeCleanup = false, int expectedUnmountCalls = -1)
 {
   char templatePath[] = "/tmp/prodigy-remove-unit-XXXXXX";
   char *rootPath = ::mkdtemp(templatePath);
@@ -303,9 +303,12 @@ static bool runStorageCleanupScript(const String& rendered, const char *scenario
   std::string containers = root + "/containers";
   std::string cgroups = root + "/cgroups";
   std::string run = root + "/run";
-  ::mkdir(fake.c_str(), 0700); ::mkdir(state.c_str(), 0700); ::mkdir(containers.c_str(), 0700); ::mkdir(cgroups.c_str(), 0700); ::mkdir(run.c_str(), 0700);
-  if (std::string(scenario) != "external" && std::string(scenario) != "native" && std::string(scenario) != "nativebusy" && std::string(scenario) != "nativeabsentruntime") std::ofstream(state + "/containers.btrfs.loop").put('x');
+  std::string proc = root + "/proc";
+  const bool nativeScenario = std::string(scenario) == "native" || std::string(scenario) == "nativebusy" || std::string(scenario) == "nativeabsentruntime";
+  ::mkdir(fake.c_str(), 0700); ::mkdir(state.c_str(), 0700); ::mkdir((state + "/fdinfo").c_str(), 0700); ::mkdir(containers.c_str(), 0700); ::mkdir(cgroups.c_str(), 0700); ::mkdir(run.c_str(), 0700); ::mkdir(proc.c_str(), 0700);
+  if (std::string(scenario) != "external" && !nativeScenario) std::ofstream(state + "/containers.btrfs.loop").put('x');
   auto write = [&](const char *name, const char *body) { std::ofstream file(fake + "/" + name); file << "#!/bin/sh\n" << body; file.close(); ::chmod((fake + "/" + name).c_str(), 0700); };
+  std::filesystem::create_symlink("/usr/bin/awk", fake + "/awk");
   write("systemctl", R"SH(case "$*" in
   *LoadState*) echo loaded;;
   *ActiveState*) { [ "$MOCK_SCENARIO" = stoppedfailed ] || [ "$MOCK_SCENARIO" = failedrunning ]; } && echo failed || echo inactive;;
@@ -331,6 +334,7 @@ exit 0
   write("losetup", R"SH(if [ "$1" = -j ]; then
   [ "$MOCK_SCENARIO" = lookupfail ] && exit 1;
   [ "$MOCK_SCENARIO" = ambiguous ] && exit 0;
+  [ "$MOCK_SCENARIO" = loopchange ] && [ -f "$MOCK_ROOT/umount-count" ] && { echo /dev/loop8; exit 0; };
   [ -f "$MOCK_ROOT/associated" ] && echo /dev/loop7;
 else
   echo detach >>"$MOCK_ROOT/log";
@@ -339,7 +343,13 @@ fi
 exit 0
 )SH");
   write("umount", R"SH(echo umount >>"$MOCK_ROOT/log";
+count=0; [ -f "$MOCK_ROOT/umount-count" ] && count=$(cat "$MOCK_ROOT/umount-count"); count=$((count + 1)); echo "$count" >"$MOCK_ROOT/umount-count";
 [ "$MOCK_SCENARIO" = umountfail ] && exit 1;
+[ "$MOCK_SCENARIO" = persistentbusy ] && exit 1;
+[ "$MOCK_SCENARIO" = transientbusy ] && [ "$count" = 1 ] && exit 1;
+[ "$MOCK_SCENARIO" = loopchange ] && exit 1;
+[ "$MOCK_SCENARIO" = ownerchange ] && { : >"$MOCK_ROOT/owner-changed"; printf '43 1 0:3 / %s rw - ext4 /dev/vda2 rw\n' "$MOCK_CONTAINERS" >"$MOCK_PROC/mountinfo"; printf 'mnt_id:\t43\n' >"$MOCK_ROOT/state/fdinfo/9"; exit 1; };
+[ "$MOCK_SCENARIO" = goneafterbusy ] && { /bin/rm -f "$MOCK_ROOT/mounted"; printf '1 0 0:1 / / rw - ext4 /dev/root rw\n' >"$MOCK_PROC/mountinfo"; exit 1; };
 /bin/rm -f "$MOCK_ROOT/mounted";
 [ "$MOCK_SCENARIO" = autoclear ] && /bin/rm -f "$MOCK_ROOT/associated";
 exit 0
@@ -382,14 +392,16 @@ esac
     std::ofstream(leaf + "/cgroup.kill");
     std::ofstream(leaf + "/cgroup.procs"); // Virtual cgroup files report zero stat size.
   }
-  if (std::string(scenario) != "native" && std::string(scenario) != "nativebusy" && std::string(scenario) != "nativeabsentruntime") std::ofstream(root + "/mounted").put('x');
+  if (!nativeScenario) std::ofstream(root + "/mounted").put('x');
   if (std::string(scenario) == "nativebusy") std::ofstream(root + "/mounted").put('x');
-  if (std::string(scenario) != "external" && std::string(scenario) != "native" && std::string(scenario) != "nativebusy" && std::string(scenario) != "nativeabsentruntime") std::ofstream(root + "/associated").put('x');
-  if (std::string(scenario) == "native" || std::string(scenario) == "nativebusy" || std::string(scenario) == "nativeabsentruntime")
+  if (std::string(scenario) != "external" && !nativeScenario) std::ofstream(root + "/associated").put('x');
+  if (nativeScenario)
   {
     ::mkdir((containers + "/child").c_str(), 0700); ::mkdir((containers + "/child/nested").c_str(), 0700);
     ::mkdir((containers + "/store").c_str(), 0700); ::mkdir((containers + "/storage").c_str(), 0700); ::mkdir((containers + "/system-store").c_str(), 0700);
   }
+  std::ofstream(state + "/fdinfo/9") << "mnt_id:\t42\n";
+  std::ofstream(proc + "/mountinfo") << "42 1 0:2 / " << containers << " rw - " << (std::string(scenario) == "external" ? "ext4 /dev/sda" : (nativeScenario ? "btrfs /dev/vda3" : "btrfs /dev/loop7")) << " rw\n";
   String renderedCopy = rendered;
   std::string command(renderedCopy.c_str());
   replaceAll(command, "/var/lib/prodigy/containers.btrfs.loop", "@OWNED_LOOP_IMAGE@");
@@ -398,19 +410,23 @@ esac
   replaceAll(command, "/containers", containers);
   replaceAll(command, "/run/prodigy", run);
   replaceAll(command, "/usr/bin/stat -c %d /)", "/usr/bin/stat -c %d " + root + ")");
+  replaceAll(command, "/proc/self/fdinfo/9", state + "/fdinfo/9");
+  replaceAll(command, "/proc/self/mountinfo", proc + "/mountinfo");
   replaceAll(command, "@OWNED_LOOP_IMAGE@", state + "/containers.btrfs.loop");
   if (std::string(scenario) == "nativeabsentruntime") ::rmdir(run.c_str());
   // A missing mock must fail closed rather than invoke a real host command.
-  std::string invoke = "PATH=" + shellQuote(fake) + " MOCK_ROOT=" + shellQuote(root) + " MOCK_RUN=" + shellQuote(run) + " MOCK_CONTAINERS=" + shellQuote(containers) + " MOCK_CGROUP=" + shellQuote(cgroups) + " MOCK_SCENARIO=" + shellQuote(scenario) + " /bin/sh -c " + shellQuote(command);
+  std::string invoke = "PATH=" + shellQuote(fake) + " MOCK_ROOT=" + shellQuote(root) + " MOCK_RUN=" + shellQuote(run) + " MOCK_CONTAINERS=" + shellQuote(containers) + " MOCK_CGROUP=" + shellQuote(cgroups) + " MOCK_PROC=" + shellQuote(proc) + " MOCK_SCENARIO=" + shellQuote(scenario) + " /bin/sh -c " + shellQuote(command);
   bool success = ::system(invoke.c_str()) == 0;
   std::ifstream log(root + "/log"); std::string lines((std::istreambuf_iterator<char>(log)), {});
   const size_t stop = lines.find("stop");
   const size_t kill = lines.find("kill");
   const size_t unmount = lines.find("umount");
   const size_t wipe = lines.find("rm");
+  int unmountCalls = 0;
+  for (size_t offset = 0; (offset = lines.find("umount", offset)) != std::string::npos; offset += 6) ++unmountCalls;
   bool killOrder = expectContainerKill == false || (kill != std::string::npos && unmount != std::string::npos && wipe != std::string::npos && stop != std::string::npos && stop < kill && kill < unmount && unmount < wipe);
   const bool nativeCleanup = lines.find("btrfs-delete") != std::string::npos;
-  bool okay = stop != std::string::npos && success == expectSuccess && (unmount != std::string::npos) == expectUnmount && (wipe != std::string::npos) == expectWipe && nativeCleanup == expectNativeCleanup && killOrder;
+  bool okay = stop != std::string::npos && success == expectSuccess && (unmount != std::string::npos) == expectUnmount && (wipe != std::string::npos) == expectWipe && nativeCleanup == expectNativeCleanup && killOrder && (expectedUnmountCalls < 0 || unmountCalls == expectedUnmountCalls);
   (void)::system(("/bin/rm -rf " + shellQuote(root)).c_str());
   return okay;
 }
@@ -778,6 +794,11 @@ int main(void)
     suite.expect(runStorageCleanupScript(command, "failedrunning", false, false, false), "remove_failed_unit_with_live_pid_refuses_cleanup");
     suite.expect(runStorageCleanupScript(command, "lookupfail", false, false, false), "remove_failed_loop_lookup_refuses_wipe");
     suite.expect(runStorageCleanupScript(command, "elsewhere", false, true, false), "remove_loop_mounted_elsewhere_refuses_wipe");
+    suite.expect(runStorageCleanupScript(command, "transientbusy", true, true, true, false, false, 2), "remove_owned_loop_retries_transient_busy_only_after_same_mount_revalidation");
+    suite.expect(runStorageCleanupScript(command, "ownerchange", false, true, false, false, false, 1), "remove_owned_loop_changed_owner_after_busy_refuses_wipe");
+    suite.expect(runStorageCleanupScript(command, "loopchange", false, true, false, false, false, 1), "remove_owned_loop_changed_association_after_busy_refuses_wipe");
+    suite.expect(runStorageCleanupScript(command, "persistentbusy", false, true, false, false, false, 3), "remove_owned_loop_persistent_busy_refuses_wipe_after_bounded_retries");
+    suite.expect(runStorageCleanupScript(command, "goneafterbusy", true, true, true, false, false, 1), "remove_owned_loop_already_gone_after_busy_requires_no_remaining_owned_mount");
     suite.expect(runStorageCleanupScript(command, "cgroup-populated", true, true, true, true), "remove_populated_owned_cgroup_kills_before_storage_wipe");
     suite.expect(runStorageCleanupScript(command, "cgroup-kill-fail", false, false, false), "remove_owned_cgroup_kill_failure_refuses_storage_wipe");
     suite.expect(runStorageCleanupScript(command, "cgroup-remains", false, false, false), "remove_owned_cgroup_remaining_processes_refuse_storage_wipe");
