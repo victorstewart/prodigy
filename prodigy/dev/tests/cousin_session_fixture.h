@@ -120,7 +120,10 @@ static ProdigyCousinSessionLocalCommand fixture(CousinRouteHalf half, uint128_t 
   auto session = buildSessionControl(publication.snapshot.records[0], 7, 9, sessionUUID, requestUUID).session;
   session.destination.publicAddress = localTestAddress;
   session.destination.publicTCPPort = 49192;
-  const CousinRouteRecord route = buildRouteForSession(session);
+  CousinRouteRecord route = buildRouteForSession(session);
+  const int64_t now = Time::now<TimeResolution::ms>() / 1000 * 1000;
+  route.issuedAtMs = now;
+  route.expiresAtMs = now + cousinRouteMaximumLifetimeMs;
   if (!prodigyCousinSessionRouteBindingForRoute(route, session.route)) session.protocolVersion = 0;
   ProdigyCousinSessionLocalCommand command = {};
   command.session = session; command.requestUUID = session.requestUUID; command.localHalf = half;
@@ -177,6 +180,9 @@ static ProdigyCousinSessionLocalCommand purposeFixture(CousinRouteHalf half,
     if (half == CousinRouteHalf::destination) { command.protocolVersion = 2; command.authenticatedSourceAddress = IPAddress("2001:db8:ffff::1", true); }
   }
   auto route = buildRouteForSession(session);
+  const int64_t now = Time::now<TimeResolution::ms>() / 1000 * 1000;
+  route.issuedAtMs = now;
+  route.expiresAtMs = now + cousinRouteMaximumLifetimeMs;
   expect(prodigyCousinSessionRouteBindingForRoute(route, session.route), "v3_session_preserves_route_binding_owner");
   ClusterPairRoot root = {}; root.pairUUID = source.pairUUID; root.firstClusterUUID = source.localClusterUUID;
   root.secondClusterUUID = destination.localClusterUUID; root.rootGeneration = session.rootGeneration;
