@@ -45224,6 +45224,49 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         String federationFingerprint = {};
         suite.require(permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, federationProjection, federationFingerprint),
                       "federated_runtime_builds_negotiated_v4_carrier_projection");
+        // A receiver which retained the predecessor-safe v3 projection rejects
+        // the v4 replacement at the same generation. Its positive legacy
+        // challenge is the sole authorization for a new authority generation.
+        selfMachine.neuron.clusterPairProjectionNonce = 0x9cf010;
+        selfMachine.neuron.clusterPairProjectionGeneration = federationProjection.committedAuthorityGeneration;
+        selfMachine.neuron.clusterPairProjectionFingerprint = federationFingerprint;
+        permissionBrain.acknowledgeClusterPairControlProjection(&selfMachine.neuron, 0x9cf010,
+            federationProjection.committedAuthorityGeneration, false);
+        suite.require(selfMachine.neuron.clusterPairLegacyChallengePending,
+                      "federated_runtime_negative_v4_ack_starts_bounded_legacy_challenge");
+        permissionBrain.driveClusterPairControlProjections();
+        const uint128_t legacyNonce = selfMachine.neuron.clusterPairProjectionNonce;
+        const uint64_t legacyGeneration = selfMachine.neuron.clusterPairProjectionGeneration;
+        suite.require(legacyNonce != 0 && legacyGeneration == federationProjection.committedAuthorityGeneration,
+                      "federated_runtime_legacy_challenge_binds_exact_generation");
+        permissionBrain.acknowledgeClusterPairControlProjection(&selfMachine.neuron, legacyNonce ^ 1, legacyGeneration, true);
+        suite.expect(selfMachine.neuron.clusterPairLegacyChallengePending && permissionBrain.pendingRuntimePersistence.empty(),
+                     "federated_runtime_wrong_challenge_nonce_cannot_reissue");
+        permissionBrain.acknowledgeClusterPairControlProjection(&selfMachine.neuron, legacyNonce, legacyGeneration, true);
+        suite.require(!selfMachine.neuron.clusterPairLegacyChallengePending && !permissionBrain.pendingRuntimePersistence.empty(),
+                      "federated_runtime_positive_legacy_challenge_authorizes_one_reissue");
+        permissionBrain.finishRuntimePersistence(true);
+        suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+                      "federated_runtime_reissued_v4_authority_is_durable");
+        suite.require(permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, federationProjection, federationFingerprint) &&
+                          federationProjection.committedAuthorityGeneration == legacyGeneration + 1,
+                      "federated_runtime_challenge_advances_one_generation");
+        selfMachine.neuron.clusterPairProjectionNonce = 0x9cf012;
+        selfMachine.neuron.clusterPairProjectionGeneration = federationProjection.committedAuthorityGeneration;
+        selfMachine.neuron.clusterPairProjectionFingerprint = federationFingerprint;
+        permissionBrain.acknowledgeClusterPairControlProjection(&selfMachine.neuron, 0x9cf012,
+            federationProjection.committedAuthorityGeneration, true);
+        suite.expect(!selfMachine.neuron.clusterPairLegacyChallengePending && permissionBrain.pendingRuntimePersistence.empty() &&
+                         selfMachine.neuron.clusterPairProjectionAcknowledgedFingerprint == federationFingerprint,
+                     "federated_runtime_current_v4_ack_never_restarts_legacy_challenge");
+        const bool savedArtifactPending = selfMachine.neuron.artifactCapabilityPending;
+        selfMachine.neuron.artifactCapabilityPending = true;
+        ProdigyLocalClusterPairControlProjection unattested; String unattestedFingerprint;
+        suite.expect(permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, unattested, unattestedFingerprint) &&
+                         unattestedFingerprint == federationFingerprint &&
+                         prodigyLocalClusterPairControlProjectionEqual(unattested, federationProjection),
+                     "federated_runtime_projection_unchanged_during_reattestation");
+        selfMachine.neuron.artifactCapabilityPending = savedArtifactPending;
         selfMachine.neuron.clusterPairProjectionGeneration = federationProjection.committedAuthorityGeneration;
         selfMachine.neuron.clusterPairProjectionFingerprint = federationFingerprint;
         selfMachine.neuron.clusterPairProjectionAcknowledgedFingerprint = federationFingerprint;

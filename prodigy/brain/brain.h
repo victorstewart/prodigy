@@ -40046,12 +40046,12 @@ public:
   }
 
   bool buildLocalClusterPairControlProjection(uint128_t nodeUUID, ProdigyLocalClusterPairControlProjection& projection,
-                                               String& fingerprint) const
+                                               String& fingerprint, bool legacyChallenge = false) const
   {
     projection = {}; fingerprint.clear();
     if (!clusterPairAuthorityQualified()) return false;
-    Machine *machine = findMachineByUUID(nodeUUID);
-    const bool federationCarrier = machine != nullptr && neuronFederationCarrierPromotable(&machine->neuron);
+    // Active federation is committed pair authority. A reconnect changes when
+    // we can deliver the projection, never its contents at the same generation.
     projection.protocolVersion = ProdigyLocalClusterPairControlProjection::legacyVersion1;
     projection.localClusterUUID = brainConfig.clusterUUID; projection.nodeUUID = nodeUUID;
     projection.committedAuthorityGeneration = masterAuthorityRuntimeState.generation;
@@ -40071,7 +40071,7 @@ public:
         status.pairUUID = row->pairUUID; status.rootGeneration = row->rootGeneration;
         status.peerClusterUUID = row->peerClusterUUID; status.activationUUID = operation.privateDiscoveryActivationUUID;
         status.phase = operation.privateDiscoveryPhase;
-        status.federationDiscoveryActive = federationCarrier &&
+        status.federationDiscoveryActive = !legacyChallenge &&
             operation.protocolVersion >= ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion &&
             operation.federationDiscoveryPhase == ProdigyPairPrivateDiscoveryPhase::active;
         if (status.federationDiscoveryActive) {
@@ -40152,6 +40152,14 @@ public:
       ProdigyLocalClusterPairControlProjection projection; String fingerprint;
       if (!buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint) ||
           neuron.clusterPairProjectionAcknowledgedFingerprint == fingerprint) continue;
+      if (projection.protocolVersion == ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion &&
+          !neuronFederationCarrierPromotable(&neuron)) continue;
+      if (neuron.clusterPairLegacyChallengePending) {
+        if (neuron.clusterPairLegacyChallengeGeneration != projection.committedAuthorityGeneration ||
+            neuron.clusterPairLegacyChallengeTarget != fingerprint) {
+          neuron.clusterPairLegacyChallengePending = false;
+        } else if (!buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint, true)) continue;
+      }
       if (neuron.clusterPairProjectionNonce != 0 && neuron.clusterPairProjectionFingerprint == fingerprint &&
           now - neuron.clusterPairProjectionSentAtMs < 1000) continue;
       uint128_t nonce = 0;
@@ -40282,11 +40290,41 @@ public:
     if (!clusterPairProjectionNeuronAuthorized(neuron) || nonce == 0 || neuron->clusterPairProjectionNonce != nonce ||
         neuron->clusterPairProjectionGeneration != generation || !clusterPairAuthorityQualified()) return;
     ProdigyLocalClusterPairControlProjection projection; String fingerprint;
-    if (!buildLocalClusterPairControlProjection(neuron->machine->uuid, projection, fingerprint) ||
-        fingerprint != neuron->clusterPairProjectionFingerprint) return;
-    if (accepted) neuron->clusterPairProjectionAcknowledgedFingerprint = fingerprint;
+    if ((!accepted || neuron->clusterPairLegacyChallengePending) && generation != masterAuthorityRuntimeState.generation) return;
+    if (!buildLocalClusterPairControlProjection(neuron->machine->uuid, projection, fingerprint)) return;
+    const bool federation = projection.protocolVersion == ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion;
+    if (federation && !neuronFederationCarrierPromotable(neuron)) return;
+    if (neuron->clusterPairLegacyChallengePending) {
+      if (!federation || neuron->clusterPairLegacyChallengeGeneration != generation ||
+          neuron->clusterPairLegacyChallengeTarget != fingerprint ||
+          !buildLocalClusterPairControlProjection(neuron->machine->uuid, projection, fingerprint, true) ||
+          fingerprint != neuron->clusterPairProjectionFingerprint) return;
+      neuron->clusterPairProjectionNonce = 0;
+      neuron->clusterPairLegacyChallengePending = false;
+      if (!accepted || masterAuthorityPersistencePending || generation == UINT64_MAX) return;
+      // The same authenticated receiver accepted the complete legacy form. Reissue
+      // the committed federation form at a newer generation, preserving the
+      // Neuron's rule that equal generations must be identical.
+      const uint64_t epoch = masterAuthorityEpoch;
+      commitMasterAuthorityStateChangeAsync([this, epoch](bool durable) {
+        if (durable && weAreMaster && masterAuthorityEpoch == epoch) driveClusterPairControlProjections();
+      });
+      return;
+    }
+    if (fingerprint != neuron->clusterPairProjectionFingerprint) return;
     neuron->clusterPairProjectionNonce = 0;
-    if (accepted) driveClusterPairEnrollmentOperations();
+    if (accepted) {
+      neuron->clusterPairProjectionAcknowledgedFingerprint = fingerprint;
+      driveClusterPairEnrollmentOperations();
+    } else if (federation && !masterAuthorityPersistencePending &&
+               neuron->clusterPairLegacyChallengeTarget != fingerprint) {
+      // One compatibility challenge per target fingerprint on this stream.
+      // A generic refusal alone never authorizes an authority transition.
+      neuron->clusterPairLegacyChallengeTarget = fingerprint;
+      neuron->clusterPairLegacyChallengeGeneration = generation;
+      neuron->clusterPairLegacyChallengePending = true;
+      driveClusterPairControlProjections();
+    }
   }
 
   bool buildCousinDiscoverySnapshot(uint128_t pairUUID, ProdigyCousinDiscoverySnapshot& snapshot,
