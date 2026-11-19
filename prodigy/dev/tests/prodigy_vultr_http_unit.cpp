@@ -211,12 +211,12 @@ int main(void)
 
   {
     Vector<String> retiringInput = {};
-    for (const auto tag : {"prodigy"_ctv, "owner=platform"_ctv,
-                           "prodigy-cluster-0x1234"_ctv, "prodigy-cluster-0x5678"_ctv,
-                           "prodigy-cluster-0x1234"_ctv, "prodigy-cluster-1234"_ctv})
-    {
-      retiringInput.push_back(tag);
-    }
+    retiringInput.push_back("prodigy"_ctv);
+    retiringInput.push_back("owner=platform"_ctv);
+    retiringInput.push_back("prodigy-cluster-0x1234"_ctv);
+    retiringInput.push_back("prodigy-cluster-0x5678"_ctv);
+    retiringInput.push_back("prodigy-cluster-0x1234"_ctv);
+    retiringInput.push_back("prodigy-cluster-1234"_ctv);
     Vector<String> retired = {};
     suite.expect(vultrRetireMachineMembershipTag(retiringInput, "prodigy-cluster-0x1234"_ctv, retired) &&
                      retired.size() == 4 && retired[0] == "prodigy"_ctv && retired[1] == "owner=platform"_ctv &&
@@ -226,11 +226,16 @@ int main(void)
     suite.expect(vultrRetireMachineMembershipTag(retired, "prodigy-cluster-0x1234"_ctv, secondPass) &&
                      vultrExactMachineTagsMatch(secondPass, retired),
                  "vultr_membership_retirement_is_idempotent_when_departing_tag_already_absent");
-    Vector<String> finalOwner = { "prodigy"_ctv, "prodigy-cluster-0x1234"_ctv, "keep"_ctv };
+    Vector<String> finalOwner = {};
+    finalOwner.push_back("prodigy"_ctv);
+    finalOwner.push_back("prodigy-cluster-0x1234"_ctv);
+    finalOwner.push_back("keep"_ctv);
     suite.expect(vultrRetireMachineMembershipTag(finalOwner, "prodigy-cluster-0x1234"_ctv, secondPass) &&
                      secondPass.size() == 1 && secondPass[0] == "keep"_ctv,
                  "retiring_the_last_membership_releases_its_base_tag");
-    Vector<String> noClaim = { "prodigy"_ctv, "keep"_ctv };
+    Vector<String> noClaim = {};
+    noClaim.push_back("prodigy"_ctv);
+    noClaim.push_back("keep"_ctv);
     suite.expect(vultrRetireMachineMembershipTag(noClaim, "prodigy-cluster-0x1234"_ctv, secondPass) &&
                      vultrExactMachineTagsMatch(secondPass, noClaim),
                  "retirement_without_the_departing_membership_preserves_other_tags");
