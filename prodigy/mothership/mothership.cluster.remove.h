@@ -12,6 +12,7 @@ public:
   bool stoppedLocalMachine = false;
   uint32_t removedDNSRecords = 0;
   uint32_t wipedAdoptedMachines = 0;
+  uint32_t clearedAdoptedProviderTags = 0;
   uint32_t destroyedCreatedCloudMachines = 0;
 };
 
@@ -24,6 +25,7 @@ public:
   virtual bool stopTestCluster(const MothershipProdigyCluster& cluster, String *failure = nullptr) = 0;
   virtual bool stopAndWipeLocalMachine(const MothershipProdigyCluster& cluster, String *failure = nullptr) = 0;
   virtual bool stopAndWipeAdoptedMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) = 0;
+  virtual bool clearReleasedAdoptedMachineProviderTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) = 0;
   virtual bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) = 0;
 };
 
@@ -768,6 +770,23 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     if (hooks.stopAndWipeAdoptedMachine(cluster, machine, failure) == false)
     {
       return false;
+    }
+
+    // Adopted Vultr VMs survive retirement.  Clear only their exact retiring
+    // membership tag after their local runtime was wiped; the provider owner
+    // re-reads the exact machine, removes only the retiring tag, and treats an
+    // already-absent tag as idempotent so a reassigned membership is preserved.
+    if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote &&
+        cluster.provider == MothershipClusterProvider::vultr &&
+        machine.backing == ClusterMachineBacking::cloud &&
+        machine.kind == MachineConfig::MachineKind::vm &&
+        machine.cloudPresent() && machine.cloud.cloudID.empty() == false)
+    {
+      if (hooks.clearReleasedAdoptedMachineProviderTags(cluster, machine, failure) == false)
+      {
+        return false;
+      }
+      summary.clearedAdoptedProviderTags += 1;
     }
 
     summary.wipedAdoptedMachines += 1;
