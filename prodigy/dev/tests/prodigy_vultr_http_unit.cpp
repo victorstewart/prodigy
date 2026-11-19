@@ -165,7 +165,8 @@ int main(void)
   Vector<String> tags = {};
   for (uint32_t i = 0; i < 48; ++i)
   {
-    String historic = "prodigy-cluster-0x00000000000000000000000000000000"_ctv;
+    String historic = {};
+    historic.assign("prodigy-cluster-0x00000000000000000000000000000000"_ctv);
     constexpr char hex[] = "0123456789abcdef";
     historic[18] = '1';
     historic[historic.size() - 1] = hex[i & 0xf];
