@@ -14996,8 +14996,11 @@ static inline StatefulInitialStoreDisposition prodigyStatefulInitialStoreDisposi
     }
     else if (role == StatefulMeshRole::seeding)
     {
+      const bool ordinaryRemoteOnly = plan.statefulTopology.servingMode == StatefulTopologyServingMode::serve &&
+          prodigyOrdinarySeedApplication(plan.config.applicationID) && subscription.service == service &&
+          subscription.startAt == ContainerState::scheduled && subscription.stopAt == ContainerState::destroying;
       if (subscription.nature != SubscriptionNature::none ||
-          !prodigyStatefulTopologyIsAllMastersSeedBootstrap(plan.statefulTopology))
+          (!ordinaryRemoteOnly && !prodigyStatefulTopologyIsAllMastersSeedBootstrap(plan.statefulTopology)))
       {
         return StatefulInitialStoreDisposition::mustRecover;
       }
