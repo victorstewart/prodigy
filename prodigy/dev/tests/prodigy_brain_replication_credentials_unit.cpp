@@ -4173,7 +4173,10 @@ static void testGlobalSingleWriterStateUploadReplayUsesBrainMembership(TestSuite
   deployment.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(10, 3);
   deployment.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(10, 4);
   deployment.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(10, 5);
-  deployment.nShardGroups = 1;
+  // This is the cold-recovery window from the live Truth incident: retained
+  // global-writer containers exist while scheduler-derived targets and shards
+  // have not yet been reconstructed.
+  deployment.nShardGroups = 0;
 
   GlobalSingleWriterMembershipProjection membership = {};
   membership.protocolVersion = GlobalSingleWriterMembershipProjection::version;
@@ -4216,7 +4219,7 @@ static void testGlobalSingleWriterStateUploadReplayUsesBrainMembership(TestSuite
       Subscription(truth.explicitStatefulMeshRoles.sibling, ContainerState::scheduled,
                    ContainerState::destroying, SubscriptionNature::all));
   deployment.containers.insert(&truth);
-  machine.containersByDeploymentID.insert_or_assign(membership.deploymentID, Vector<ContainerView *>{&truth});
+  machine.containersByDeploymentID.insert(membership.deploymentID, &truth);
   brain.containers.insert_or_assign(truth.uuid, &truth);
   brain.deployments.insert_or_assign(membership.deploymentID, &deployment);
   brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
@@ -4239,6 +4242,7 @@ static void testGlobalSingleWriterStateUploadReplayUsesBrainMembership(TestSuite
   const bool accepted = brain.collectNeuronStateUploadBootstraps(&machine, replay, &failure) && replay.size() == 1 &&
       BitseryEngine::deserializeSafe(replay.front(), decoded);
   suite.expect(accepted && decoded.plan.globalSingleWriterMembership.membershipUUID == membership.membershipUUID &&
+                   decoded.plan.nShardGroups == 1 &&
                    prodigyGlobalSingleWriterLocalMember(decoded.plan.globalSingleWriterMembership,
                                                         membership.deploymentID, truth.uuid),
                "truth_replay_uses_brain_owned_global_membership_without_scheduler_context");
