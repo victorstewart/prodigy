@@ -36240,7 +36240,7 @@ static void testBundleCheckpointCapturesOnlyAcknowledgedNeuronInventory(TestSuit
   const bool ordinaryStateful = uploaded.isStateful;
   const uint32_t ordinaryShardGroup = uploaded.shardGroup;
   const uint32_t ordinaryShardGroups = deployment.nShardGroups;
-  Brain *previousBrain = thisBrain;
+  BrainBase *previousBrain = thisBrain;
   thisBrain = &brain;
   seedStatefulDeployRequestPlan(deployment.plan, deploymentPlan.config.applicationID);
   deployment.plan.config.versionID = deploymentPlan.config.versionID;
