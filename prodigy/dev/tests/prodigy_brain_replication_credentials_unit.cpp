@@ -47709,6 +47709,14 @@ static void testQualifiedLiveMasterConflictReconciliation(TestSuite& suite)
 int main(void)
 {
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "allmasters-retained-cardinality") == 0)
+  {
+    TestSuite suite;
+    testBrainReplicatedAllMastersRuntimeRestoresDurableCardinality(suite);
+    std::printf("ALLMASTERS_RETAINED_CARDINALITY_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "lan115-federated-grant-failover") == 0)
   {
     TestSuite suite;
@@ -48366,12 +48374,6 @@ int main(void)
   {
     testPersistentRuntimeInventoryRestoresBeforeNeuronReplay(suite);
     testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(suite);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (const char *only = getenv("PRODIGY_TEST_ONLY");
-      only != nullptr && strcmp(only, "allmasters-retained-cardinality") == 0)
-  {
-    testBrainReplicatedAllMastersRuntimeRestoresDurableCardinality(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
