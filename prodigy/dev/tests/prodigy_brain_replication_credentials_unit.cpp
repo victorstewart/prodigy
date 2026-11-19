@@ -45759,6 +45759,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
           String serialized = {}, digest = {};
           permissionBrain.holdRuntimePersistence = true;
           const bool serializedCurrent = permissionBrain.serializeCurrentMasterAuthorityTransition(serialized, digest);
+          permissionBrain.retryMasterAuthorityRuntimeStatePersistence();
           const bool pending = !permissionBrain.pendingRuntimePersistence.empty();
           permissionBrain.finishRuntimePersistence(true);
           permissionBrain.holdRuntimePersistence = false;
