@@ -1168,6 +1168,11 @@ private:
     return (kind == MachineConfig::MachineKind::vm) ? "instances" : "bare-metals";
   }
 
+  static const char *taggableMachineKindName(MachineConfig::MachineKind kind)
+  {
+    return (kind == MachineConfig::MachineKind::vm) ? "vm" : "bare-metal";
+  }
+
   static const char *resourceObjectKey(MachineConfig::MachineKind kind)
   {
     return (kind == MachineConfig::MachineKind::vm) ? "instance" : "bare_metal";
@@ -2052,9 +2057,13 @@ private:
     error.clear();
 
     String detailResponse = {};
-    if (co_await fetchMachineDetail(coro, cloudID, kind, detailResponse) == false)
+    MultiCurlClient::Status detailTransportStatus = {};
+    long detailHTTPStatus = 0;
+    if (co_await fetchMachineDetail(coro, cloudID, kind, detailResponse,
+                                    &detailTransportStatus, &detailHTTPStatus) == false)
     {
-      error.assign("vultr machine detail fetch failed"_ctv);
+      error.snprintf<"vultr tag detail-get failed kind={} transport={itoa} http={itoa}"_ctv>(
+          String(taggableMachineKindName(kind)), uint32_t(detailTransportStatus), uint32_t(detailHTTPStatus));
       co_return false;
     }
 
@@ -2062,14 +2071,14 @@ private:
     simdjson::dom::element doc;
     if (parser.parse(detailResponse.c_str(), detailResponse.size()).get(doc))
     {
-      error.assign("vultr detail parse failed"_ctv);
+      error.snprintf<"vultr tag detail-get invalid-json kind={}"_ctv>(String(taggableMachineKindName(kind)));
       co_return false;
     }
 
     simdjson::dom::element dev = {};
     if (extractResourceObject(doc, kind, dev) == false)
     {
-      error.assign("vultr detail response missing resource object"_ctv);
+      error.snprintf<"vultr tag detail-get missing-resource kind={}"_ctv>(String(taggableMachineKindName(kind)));
       co_return false;
     }
 
@@ -2088,6 +2097,8 @@ private:
     body.append("{\"tags\":["_ctv);
 
     bool first = true;
+    uint32_t tagCount = 0;
+    uint32_t historicalProdigyClusterTagCount = 0;
     if (auto tags = dev["tags"]; tags.is_array())
     {
       for (auto tag : tags.get_array())
@@ -2096,6 +2107,15 @@ private:
         if (tag.get(value))
         {
           continue;
+        }
+
+        ++tagCount;
+        constexpr std::string_view prodigyClusterTagPrefix = "prodigy-cluster-";
+        if (value.size() >= prodigyClusterTagPrefix.size() &&
+            value.substr(0, prodigyClusterTagPrefix.size()) == prodigyClusterTagPrefix &&
+            value != clusterTagView)
+        {
+          ++historicalProdigyClusterTagCount;
         }
 
         if (value == "prodigy" || value == clusterTagView)
@@ -2132,7 +2152,9 @@ private:
         coro, client.request(MultiCurlClient::Method::patch, url, &body));
     if (VultrHttpTransport::succeeded(response) == false)
     {
-      error.assign("vultr tag update failed"_ctv);
+      error.snprintf<"vultr tag patch failed kind={} transport={itoa} http={itoa} tags={itoa} historicalProdigyClusterTags={itoa}"_ctv>(
+          String(taggableMachineKindName(kind)), uint32_t(response.status), uint32_t(response.statusCode),
+          tagCount, historicalProdigyClusterTagCount);
       co_return false;
     }
 
@@ -3439,6 +3461,7 @@ public:
       co_return;
     }
 
+    String failures = {};
     for (MachineConfig::MachineKind kind : {MachineConfig::MachineKind::bareMetal, MachineConfig::MachineKind::vm})
     {
       String kindFailure = {};
@@ -3446,8 +3469,13 @@ public:
       {
         co_return;
       }
+      if (failures.size() > 0)
+      {
+        failures.append("; "_ctv);
+      }
+      failures.append(kindFailure);
     }
 
-    error.assign("vultr failed to update machine tags"_ctv);
+    error.snprintf<"vultr machine tag update failed: {}"_ctv>(failures);
   }
 };
