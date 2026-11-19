@@ -9453,6 +9453,50 @@ private:
     return destroyed;
   }
 
+  bool clearReleasedAdoptedVultrMachineTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String& failure)
+  {
+    failure.clear();
+    if (cluster.deploymentMode != MothershipClusterDeploymentMode::remote ||
+        cluster.provider != MothershipClusterProvider::vultr || cluster.clusterUUID == 0 ||
+        machine.source != MothershipClusterMachineSource::adopted ||
+        machine.backing != ClusterMachineBacking::cloud ||
+        machine.kind != MachineConfig::MachineKind::vm || machine.cloud.cloudID.empty())
+    {
+      failure.assign("provider membership tag cleanup requires an identified remote adopted Vultr VM"_ctv);
+      return false;
+    }
+
+    MothershipProviderCredential credential = {};
+    if (validateClusterProviderCredentialReference(cluster, failure, &credential) == false)
+    {
+      return false;
+    }
+    ProdigyRuntimeEnvironmentConfig runtimeEnvironment = {};
+    if (mothershipBuildClusterProvisioningRuntimeEnvironment(cluster, &credential, runtimeEnvironment, &failure) == false ||
+        runtimeEnvironment.kind != ProdigyEnvironmentKind::vultr)
+    {
+      if (failure.empty()) failure.assign("provider membership tag cleanup requires Vultr runtime environment"_ctv);
+      return false;
+    }
+
+    String clusterUUID = {};
+    clusterUUID.assignItoh(cluster.clusterUUID);
+    const String cloudID = machine.cloud.cloudID;
+    return mothershipRunProviderHostJob(
+        hostRuntime, runtimeEnvironment, MultiCurlClient::Clock::now() + std::chrono::minutes(2),
+        "exact adopted provider membership tag cleanup", failure,
+        [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+          completed = false;
+          if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+                provider.clearProdigyMachineTags(coro, clusterUUID, cloudID, jobFailure);
+              }))
+          {
+            co_await coro->suspendAtIndex(suspendIndex);
+          }
+          completed = jobFailure.empty();
+        });
+  }
+
   bool removeClusterDNSBindings(const MothershipProdigyCluster& cluster, uint32_t& removedDNSRecords, String& failure)
   {
     failure.clear();
@@ -9906,6 +9950,16 @@ private:
 
     bool removeNativeGatewayLoopbackAddresses(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, uint32_t& removed, String *failure = nullptr) override
     { String localFailure = {}; bool ok = mothership->removeNativeGatewayLoopbackAddresses(cluster, machine, removed, localFailure); if (failure) *failure = localFailure; return ok; }
+    bool clearReleasedAdoptedMachineProviderTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) override
+    {
+      String localFailure = {};
+      bool ok = mothership->clearReleasedAdoptedVultrMachineTags(cluster, machine, localFailure);
+      if (failure != nullptr)
+      {
+        *failure = localFailure;
+      }
+      return ok;
+    }
 
     bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) override
     {

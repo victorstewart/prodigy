@@ -80,6 +80,7 @@ public:
 
   bool failDNSCleanup = false;
   bool failAdoptedWipe = false;
+  bool failAdoptedTagCleanup = false;
   uint32_t dnsRecordsToRemove = 0;
 
   uint32_t removeDNSCalls = 0;
@@ -87,9 +88,11 @@ public:
   uint32_t stopLocalCalls = 0;
   uint32_t stopAdoptedCalls = 0;
   uint32_t removeNativeGatewayLoopbackCalls = 0;
+  uint32_t clearAdoptedProviderTagsCalls = 0;
   uint32_t destroyCreatedCalls = 0;
 
   Vector<String> stoppedAdoptedSSHAddresses = {};
+  Vector<String> clearedAdoptedProviderCloudIDs = {};
   Vector<String> destroyedCreatedCloudIDs = {};
   Vector<String> callOrder = {};
 
@@ -166,6 +169,20 @@ public:
 
   bool removeNativeGatewayLoopbackAddresses(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, uint32_t& removed, String *failure = nullptr) override
   { (void)cluster; (void)machine; ++removeNativeGatewayLoopbackCalls; removed = 0; if (failure) failure->clear(); return true; }
+  bool clearReleasedAdoptedMachineProviderTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) override
+  {
+    (void)cluster;
+    clearAdoptedProviderTagsCalls += 1;
+    clearedAdoptedProviderCloudIDs.push_back(machine.cloud.cloudID);
+    callOrder.push_back("clear-provider-tags"_ctv);
+    if (failAdoptedTagCleanup)
+    {
+      if (failure) failure->assign("adopted provider tag cleanup failed"_ctv);
+      return false;
+    }
+    if (failure) failure->clear();
+    return true;
+  }
 
   bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) override
   {
@@ -985,6 +1002,7 @@ int main(void)
     MothershipProdigyCluster cluster = {};
     cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
     cluster.provider = MothershipClusterProvider::vultr;
+    cluster.clusterUUID = 0x1234;
     cluster.machines.push_back(makeAdoptedMachine("10.0.1.20"_ctv, true, ClusterMachineBacking::cloud));
 
     FakeRemoveHooks hooks = {};
@@ -995,8 +1013,49 @@ int main(void)
     suite.expect(hooks.stopAdoptedCalls == 1, "remove_adopted_only_vultr_cluster_wipes_adopted_machine");
     suite.expect(hooks.destroyCreatedCalls == 0,
                  "remove_adopted_only_vultr_cluster_never_runs_tagged_machine_sweep");
-    suite.expect(equalStrings(hooks.callOrder, {"dns", "adopted"}),
+    suite.expect(summary.clearedAdoptedProviderTags == 1,
+                 "remove_adopted_only_vultr_cluster_records_exact_provider_tag_cleanup");
+    suite.expect(hooks.clearAdoptedProviderTagsCalls == 1 &&
+                     equalStrings(hooks.clearedAdoptedProviderCloudIDs, {"10.0.1.20"}),
+                 "remove_adopted_only_vultr_cluster_clears_only_registered_vm_tag");
+    suite.expect(equalStrings(hooks.callOrder, {"dns", "adopted", "clear-provider-tags"}),
                  "remove_adopted_only_vultr_cluster_cleanup_order");
+  }
+
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::vultr;
+    cluster.clusterUUID = 0x1234;
+    cluster.machines.push_back(makeAdoptedMachine("10.0.1.21"_ctv, true, ClusterMachineBacking::cloud));
+    FakeRemoveHooks hooks = {};
+    hooks.failAdoptedTagCleanup = true;
+    MothershipClusterRemoveSummary summary = {};
+    String failure = {};
+    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) == false,
+                 "remove_adopted_vultr_cluster_fails_closed_when_tag_cleanup_is_unproven");
+    suite.expect(failure == "adopted provider tag cleanup failed"_ctv &&
+                     summary.wipedAdoptedMachines == 0 && summary.clearedAdoptedProviderTags == 0,
+                 "remove_adopted_vultr_cluster_does_not_complete_registry_removal_before_tag_cleanup");
+    suite.expect(hooks.destroyCreatedCalls == 0 &&
+                     equalStrings(hooks.callOrder, {"dns", "adopted", "clear-provider-tags"}),
+                 "remove_adopted_vultr_cluster_never_destroys_vm_on_tag_cleanup_failure");
+  }
+
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::vultr;
+    cluster.clusterUUID = 0x1234;
+    cluster.machines.push_back(makeAdoptedMachine("10.0.1.22"_ctv, true, ClusterMachineBacking::owned));
+    FakeRemoveHooks hooks = {};
+    MothershipClusterRemoveSummary summary = {};
+    String failure = {};
+    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure),
+                 "remove_adopted_noncloud_machine_ok");
+    suite.expect(hooks.clearAdoptedProviderTagsCalls == 0 && summary.clearedAdoptedProviderTags == 0 &&
+                     equalStrings(hooks.callOrder, {"dns", "adopted"}),
+                 "remove_adopted_noncloud_machine_never_patches_provider_tags");
   }
 
   {
