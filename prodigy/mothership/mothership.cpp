@@ -10983,7 +10983,59 @@ private:
       // The withdrawal acknowledgement is durable before the tombstone is
       // written.  A tombstone increments generation, so its scope must only
       // be re-fenced below, never used to withdraw the active BGP secret.
-      if (!withdrawCrossClusterPrivateBGPSecret(cluster, authority, failure)) return false;
+      if (!withdrawCrossClusterPrivateBGPSecret(cluster, authority, failure))
+      {
+        // An interrupted earlier withdrawal can leave this Brain with its
+        // qualified tombstone while the controller still owns the immediate
+        // active successor.  Replaying that exact successor is safe only
+        // after an authenticated query proves the predecessor relationship;
+        // commitCrossClusterMasqueGatewayAuthority still verifies the active
+        // pair enrollment at the Brain before it changes anything.
+        const String withdrawalFailure = failure;
+        String recoveryFailure = {};
+        ProdigyCrossClusterMasqueGatewayAuthorityQuery query = {};
+        query.pairUUID = authority.pairUUID;
+        query.localMachineUUID = authority.localMachineUUID;
+        ProdigyCrossClusterMasqueGatewayAuthorityResponse observed = {};
+        String clusterName = cluster.name;
+        bool recovered = configureControlTarget(clusterName.c_str(), &recoveryFailure) &&
+            requestTopicRoundTrip(MothershipTopic::pullCrossClusterMasqueGatewayAuthority, query, observed, recoveryFailure);
+        if (recovered && !observed.success && recoveryFailure.empty())
+          recoveryFailure = observed.failure;
+        const bool exactPredecessor = recovered && observed.success && observed.found && observed.qualified &&
+            observed.localClusterUUID == cluster.clusterUUID &&
+            observed.authority.state == CrossClusterMasqueGatewayState::withdrawn &&
+            observed.authority.pairUUID == authority.pairUUID &&
+            observed.authority.pairOperationUUID == authority.pairOperationUUID &&
+            observed.authority.localClusterUUID == authority.localClusterUUID &&
+            observed.authority.peerClusterUUID == authority.peerClusterUUID &&
+            observed.authority.localMachineUUID == authority.localMachineUUID &&
+            observed.authority.peerMachineUUID == authority.peerMachineUUID &&
+            observed.authority.generation != UINT64_MAX && authority.generation == observed.authority.generation + 1 &&
+            observed.authority.pairAuthorityGeneration == authority.pairAuthorityGeneration &&
+            observed.authority.keyGeneration == authority.keyGeneration &&
+            prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(observed.authority, authority);
+        if (!exactPredecessor)
+        {
+          if (recoveryFailure.empty()) recoveryFailure.assign("current Brain authority is not the qualified exact withdrawn predecessor"_ctv);
+          failure.assign("cross-cluster MASQUE gateway withdrawal private BGP stage failed: "_ctv);
+          failure.append(withdrawalFailure); failure.append("; stale tombstone recovery query rejected: "_ctv); failure.append(recoveryFailure);
+          return false;
+        }
+        ProdigyCrossClusterMasqueGatewayAuthorityResponse replay = {};
+        if (!commitCrossClusterMasqueGatewayAuthority(cluster, authority, replay, recoveryFailure))
+        {
+          failure.assign("cross-cluster MASQUE gateway withdrawal private BGP stage failed: "_ctv);
+          failure.append(withdrawalFailure); failure.append("; stale tombstone recovery active replay failed: "_ctv); failure.append(recoveryFailure);
+          return false;
+        }
+        if (!withdrawCrossClusterPrivateBGPSecret(cluster, authority, recoveryFailure))
+        {
+          failure.assign("cross-cluster MASQUE gateway withdrawal private BGP stage failed: "_ctv);
+          failure.append(withdrawalFailure); failure.append("; stale tombstone recovery withdrawal retry failed: "_ctv); failure.append(recoveryFailure);
+          return false;
+        }
+      }
       CrossClusterMasqueGatewayAuthority tombstone = {};
       MothershipClusterRegistry registry = openClusterRegistry();
       if (!registry.withdrawCrossClusterMasqueGateway(authority.pairUUID,
