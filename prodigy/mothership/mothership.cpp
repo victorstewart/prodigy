@@ -30688,6 +30688,7 @@ LOCAL_RUNTIME
       const bool hasSlots = argc == 16 || argc == 17;
       const bool hasArtifactBlob = argc == 14 || argc == 17;
       valid = argc == 13 || argc == 14 || hasSlots;
+      if (!valid) failure.snprintf<"configurePair argument-count rejected argc={}"_ctv>(argc);
       uint128_t pairOperationUUID = 0;
       uint64_t parsed = 0;
       if (valid && hasSlots)
@@ -30695,9 +30696,11 @@ LOCAL_RUNTIME
         valid = String(argv[argc - 3]) == "--slots"_ctv &&
             parseSlot(argv[argc - 2], authority.gatewaySlot) &&
             parseSlot(argv[argc - 1], authority.tunnelSlot);
+        if (!valid) failure.assign("configurePair slots rejected: require --slots with canonical gateway and tunnel slots 0..2"_ctv);
       }
       if (valid) valid = parseUUID(argv[1], pairOperationUUID) && parseUUID(argv[2], authority.localMachineUUID) &&
           parseUUID(argv[3], authority.peerMachineUUID);
+      if (!valid && failure.empty()) failure.assign("configurePair requires nonzero canonical pair-operation, local-machine, and peer-machine UUIDs"_ctv);
       if (valid && String(argv[4]) == "listener"_ctv)
         authority.localRole = CrossClusterMasqueGatewayRole::listener;
       else if (valid && String(argv[4]) == "connector"_ctv)
@@ -30740,8 +30743,9 @@ LOCAL_RUNTIME
           }
         }
         if (valid) {
-          valid = queryClusterPairEnrollment(first, pairOperationUUID, firstEnrollment, failure) &&
-              queryClusterPairEnrollment(second, pairOperationUUID, secondEnrollment, failure) &&
+          const bool firstQuery = queryClusterPairEnrollment(first, pairOperationUUID, firstEnrollment, failure);
+          const bool secondQuery = firstQuery && queryClusterPairEnrollment(second, pairOperationUUID, secondEnrollment, failure);
+          valid = firstQuery && secondQuery &&
               firstEnrollment.found && firstEnrollment.qualified && secondEnrollment.found && secondEnrollment.qualified &&
               firstEnrollment.enrollment.state == ProdigyClusterPairEnrollmentState::active &&
               secondEnrollment.enrollment.state == ProdigyClusterPairEnrollmentState::active &&
@@ -30750,6 +30754,21 @@ LOCAL_RUNTIME
               secondEnrollment.enrollment.operationUUID == pairOperationUUID &&
               firstEnrollment.enrollment.rootGeneration == secondEnrollment.enrollment.rootGeneration &&
               firstEnrollment.enrollment.agreedKeyEpoch == secondEnrollment.enrollment.agreedKeyEpoch;
+          if (!valid && failure.empty()) {
+            String operation, firstPair, firstOperation, secondPair, secondOperation, intentPair;
+            operation.assignItoh(pairOperationUUID);
+            firstPair.assignItoh(firstEnrollment.enrollment.pairUUID);
+            firstOperation.assignItoh(firstEnrollment.enrollment.operationUUID);
+            secondPair.assignItoh(secondEnrollment.enrollment.pairUUID);
+            secondOperation.assignItoh(secondEnrollment.enrollment.operationUUID);
+            intentPair.assignItoh(intent.pairUUID);
+            failure.snprintf<"configurePair qualification rejected operation=0x{} first(found={} qualified={} state={} pair=0x{} operation=0x{} generation={} keyEpoch={}) second(found={} qualified={} state={} pair=0x{} operation=0x{} generation={} keyEpoch={}) intent(pair=0x{} firstQualified={} secondQualified={})"_ctv>(
+                operation, unsigned(firstEnrollment.found), unsigned(firstEnrollment.qualified), unsigned(firstEnrollment.enrollment.state),
+                firstPair, firstOperation, firstEnrollment.enrollment.rootGeneration, firstEnrollment.enrollment.agreedKeyEpoch,
+                unsigned(secondEnrollment.found), unsigned(secondEnrollment.qualified), unsigned(secondEnrollment.enrollment.state),
+                secondPair, secondOperation, secondEnrollment.enrollment.rootGeneration, secondEnrollment.enrollment.agreedKeyEpoch,
+                intentPair, unsigned(intent.firstQualified), unsigned(intent.secondQualified));
+          }
         }
         if (valid) {
           const auto hasMachine = [](const MothershipProdigyCluster& cluster, uint128_t machineUUID) {
