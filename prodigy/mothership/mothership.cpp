@@ -30298,11 +30298,11 @@ LOCAL_RUNTIME
       ProdigyCousinDiscoveryDiagnosticQuery query = {};
       ProdigyCousinDiscoveryDiagnosticResponse response = {};
       uint32_t slot = 0;
-      bool valid = argc == 5 && prodigyParseCanonicalHex128(String(argv[3]), query.permissionUUID) &&
-          query.permissionUUID != 0 && parseU32Arg(argv[4], slot) && slot < CousinRouteSlotBitmap::slotCount;
+      bool valid = argc == 4 && prodigyParseCanonicalHex128(String(argv[2]), query.permissionUUID) &&
+          query.permissionUUID != 0 && parseU32Arg(argv[3], slot) && slot < CousinRouteSlotBitmap::slotCount;
       query.slot = uint16_t(slot);
       if (!valid) failure.assign("usage: cousinPermission TARGET diagnose PERMISSION_UUID SLOT"_ctv);
-      if (valid) valid = configureControlTarget(argv[2], &failure) &&
+      if (valid) valid = configureControlTarget(argv[0], &failure) &&
           requestTopicRoundTrip(MothershipTopic::pullCousinDiscoveryDiagnostic, query, response, failure);
       if (valid && (response.protocolVersion != ProdigyCousinDiscoveryDiagnosticResponse::version || !response.success)) {
         valid = false; if (failure.empty()) failure = response.failure;
