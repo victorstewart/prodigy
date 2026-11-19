@@ -39,4 +39,3 @@ foreach(REQUIRED IN ITEMS
       message(FATAL_ERROR "Vultr async HTTP contract missing: ${REQUIRED}")
    endif()
 endforeach()
-
