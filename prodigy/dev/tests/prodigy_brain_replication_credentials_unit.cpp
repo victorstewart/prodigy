@@ -10157,7 +10157,8 @@ static void testCrossClusterMasqueGatewayLifecycleOnSharedHost(TestSuite& suite)
                "cross_cluster_masque_gateway_pending_fragment_move_requeues_exact_old_kill_after_registration");
 }
 
-static void testCrossClusterMasqueGatewayConnectorLeaseLifecycle(TestSuite& suite)
+static void testCrossClusterMasqueGatewayConnectorLeaseLifecycle(TestSuite& suite,
+                                                                 bool replayPredicateOnly = false)
 {
   ScopedRing ring = {};
   TestBrain brain = {};
@@ -10225,9 +10226,12 @@ static void testCrossClusterMasqueGatewayConnectorLeaseLifecycle(TestSuite& suit
       brain.routableResourceLeaseRuntimeState.size() == 2 && !brain.pendingRuntimePersistence.empty(),
       "masque_connector_lease_waits_for_durable_reservation");
   brain.finishRuntimePersistence(true); brain.holdRuntimePersistence = false;
-  suite.expect(brain.crossClusterMasqueGatewayBrainRuntimes.size() == 1 &&
-      brain.crossClusterMasqueGatewayBrainRuntimes[0].launchDispatched,
-      "masque_connector_durable_lease_wakes_gateway_launch");
+  if (!replayPredicateOnly)
+  {
+    suite.expect(brain.crossClusterMasqueGatewayBrainRuntimes.size() == 1 &&
+        brain.crossClusterMasqueGatewayBrainRuntimes[0].launchDispatched,
+        "masque_connector_durable_lease_wakes_gateway_launch");
+  }
   if (!suite.require(brain.buildCrossClusterMasqueGatewayPlan(a,
       prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst, 0xe301, plan) && plan.whiteholes.size() == 1,
       "masque_connector_lease_build_after_receipt")) { thisBrain = savedBrain; return; }
@@ -47817,6 +47821,13 @@ int main(void)
   {
     TestSuite suite;
     testCrossClusterMasqueGatewayConnectorLeaseLifecycle(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only && strcmp(only, "gateway-replay-diagnostic") == 0)
+  {
+    TestSuite suite;
+    testCrossClusterMasqueGatewayConnectorLeaseLifecycle(suite, true);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
