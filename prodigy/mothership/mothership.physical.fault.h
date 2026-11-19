@@ -1919,6 +1919,19 @@ mothershipLocalRecoveryGatewayAuthorityDisposition(
                               MothershipLocalRecoveryGatewayAuthorityDisposition::pendingQualification;
 }
 
+// A recovery stage is complete only after its exact action was accepted for
+// every already-admitted local authority.  Keeping this small barrier owner
+// typed makes an interrupted recovery retry the same immutable inventory,
+// rather than allowing one failed scope to silently skip a later stage.
+template <typename Action>
+static inline bool mothershipRunLocalRecoveryGatewayStage(
+    const Vector<CrossClusterMasqueGatewayAuthority>& gateways, Action&& action)
+{
+  for (const CrossClusterMasqueGatewayAuthority& authority : gateways)
+    if (!action(authority)) return false;
+  return true;
+}
+
 // Replaying an operation is legal only when every durable authorization input
 // is byte-for-byte equivalent.  A caller may therefore retry after a lost
 // response, but cannot reuse an operation identity to retarget a fault.

@@ -273,11 +273,38 @@ int main(void)
                    gatewayCommit < gatewayDisposition && gatewayDisposition < firstGatewayDelivery &&
                    firstGatewayDelivery < firstGatewayReadiness && firstGatewayReadiness < secondGatewayDelivery &&
                    secondGatewayDelivery < finalGatewayReadiness &&
+                   localRecoveryGatewayRestore.find("First restore every exact local authority") != std::string::npos &&
+                   localRecoveryGatewayRestore.find("use barriers between its bootstrap and routing stages") != std::string::npos &&
+                   localRecoveryGatewayRestore.find("for (const CrossClusterMasqueGatewayAuthority& authority : gateways)", finalGatewayReadiness + 1) == std::string::npos &&
                    recoveredRetryRestore != std::string::npos &&
                    localRecoveryCommand.find("pending=1 resumed=1", recoveredRetryRestore) != std::string::npos &&
                    normalRecoveryRestore != std::string::npos && healthBeforeNormalRestore != std::string::npos &&
                    healthBeforeNormalRestore < normalRecoveryRestore,
-               "local_runtime_recovery_restores_only_active_local_gateways_and_retries_phase3_idempotently");
+               "local_runtime_recovery_bootstraps_all_exact_local_gateways_before_each_readiness_barrier");
+
+  Vector<CrossClusterMasqueGatewayAuthority> stagedGateways = {};
+  stagedGateways.resize(2);
+  Vector<uint32_t> bootstrapOrder = {}, routingOrder = {};
+  bool stagesSucceeded =
+      mothershipRunLocalRecoveryGatewayStage(stagedGateways, [&](const auto&) {
+        bootstrapOrder.push_back(uint32_t(bootstrapOrder.size())); return true;
+      }) &&
+      mothershipRunLocalRecoveryGatewayStage(stagedGateways, [&](const auto&) {
+        routingOrder.push_back(uint32_t(routingOrder.size())); return true;
+      });
+  Vector<uint32_t> failedBootstrap = {}, prohibitedRouting = {};
+  bool failedStagesSucceeded =
+      mothershipRunLocalRecoveryGatewayStage(stagedGateways, [&](const auto&) {
+        failedBootstrap.push_back(uint32_t(failedBootstrap.size())); return failedBootstrap.size() != 2;
+      }) &&
+      mothershipRunLocalRecoveryGatewayStage(stagedGateways, [&](const auto&) {
+        prohibitedRouting.push_back(uint32_t(prohibitedRouting.size())); return true;
+      });
+  suite.expect(stagesSucceeded && bootstrapOrder.size() == 2 && routingOrder.size() == 2 &&
+                   bootstrapOrder[0] == 0 && bootstrapOrder[1] == 1 &&
+                   routingOrder[0] == 0 && routingOrder[1] == 1 &&
+                   !failedStagesSucceeded && failedBootstrap.size() == 2 && prohibitedRouting.empty(),
+               "local_recovery_gateway_stage_orders_each_scope_and_blocks_later_routing_after_a_failed_bootstrap");
   suite.expect(!upgradePlanner.empty() &&
                    upgradePlanner.find("degradedLocalRecoveryAdmission") != std::string::npos &&
                    upgradePlanner.find("upgrade admission capacity report is missing commissioned-peer measurements") != std::string::npos &&

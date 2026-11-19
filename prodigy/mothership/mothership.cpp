@@ -19715,6 +19715,10 @@ LOCAL_RUNTIME
       auto registry = openClusterRegistry();
       if (!registry.loadLocalRecoveryGateways(cluster.clusterUUID, gateways, &failure)) return false;
     }
+    // First restore every exact local authority.  A cold cohort can have lost
+    // all of its ephemeral gateway state: waiting for one connector's peer
+    // routing receipt here would otherwise prevent bootstrap delivery to a
+    // later local half that the peer needs in order to make progress.
     for (const CrossClusterMasqueGatewayAuthority& authority : gateways)
     {
       ProdigyCrossClusterMasqueGatewayAuthorityResponse response = {};
@@ -19735,11 +19739,23 @@ LOCAL_RUNTIME
         }
         return false;
       }
-      if (!installCrossClusterPrivateBGPSecret(cluster, authority, failure) ||
-          !waitForCrossClusterMasqueGatewayReadiness(cluster, authority, failure, nullptr, nullptr, false) ||
-          !installCrossClusterPrivateBGPSecret(cluster, authority, failure) ||
-          !waitForCrossClusterMasqueGatewayReadiness(cluster, authority, failure)) return false;
     }
+    // Keep the normal configure-pair ordering for each exact recorded scope,
+    // but use barriers between its bootstrap and routing stages.  This never
+    // derives a new pair, authority, or secret and still requires full BGP
+    // readiness for every recovered local half before phase 3 can complete.
+    if (!mothershipRunLocalRecoveryGatewayStage(gateways, [&](const auto& authority) {
+          return installCrossClusterPrivateBGPSecret(cluster, authority, failure);
+        })) return false;
+    if (!mothershipRunLocalRecoveryGatewayStage(gateways, [&](const auto& authority) {
+          return waitForCrossClusterMasqueGatewayReadiness(cluster, authority, failure, nullptr, nullptr, false);
+        })) return false;
+    if (!mothershipRunLocalRecoveryGatewayStage(gateways, [&](const auto& authority) {
+          return installCrossClusterPrivateBGPSecret(cluster, authority, failure);
+        })) return false;
+    if (!mothershipRunLocalRecoveryGatewayStage(gateways, [&](const auto& authority) {
+          return waitForCrossClusterMasqueGatewayReadiness(cluster, authority, failure);
+        })) return false;
     return true;
   }
 
