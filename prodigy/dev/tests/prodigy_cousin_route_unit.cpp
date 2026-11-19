@@ -429,6 +429,28 @@ int main(void)
   static_assert(MeshRegistry::Pulse::seeding == MeshServices::generateStatefulService(2, 4));
   static_assert(MeshRegistry::Radar::seeding == MeshServices::generateStatefulService(5, 4));
   static_assert(MeshRegistry::Pulse::seeders == MeshRegistry::Pulse::seeding);
+  {
+    auto permission = validLocalCousinPermission();
+    permission.slots = {};
+    uint16_t slot = 711;
+    suite.require(!prodigyCousinServicePermissionSingleSlot(permission, slot) && slot == 711,
+        "single_slot_rejects_empty_bitmap_without_changing_output");
+    permission.slots.insert(0);
+    suite.require(prodigyCousinServicePermissionSingleSlot(permission, slot) && slot == 0,
+        "single_slot_accepts_first_logical_slot");
+    permission.slots = {}; permission.slots.insert(511);
+    suite.require(prodigyCousinServicePermissionSingleSlot(permission, slot) && slot == 511,
+        "single_slot_accepts_word_boundary_adjacent_slot");
+    permission.slots = {}; permission.slots.insert(CousinRouteSlotBitmap::slotCount - 1);
+    suite.require(prodigyCousinServicePermissionSingleSlot(permission, slot) &&
+        slot == CousinRouteSlotBitmap::slotCount - 1, "single_slot_accepts_last_logical_slot");
+    permission.slots = {}; permission.slots.insert(73); permission.slots.insert(94); slot = 711;
+    suite.require(!prodigyCousinServicePermissionSingleSlot(permission, slot) && slot == 73,
+        "single_slot_rejects_same_word_multiple_slots_with_lowest_output");
+    permission.slots = {}; permission.slots.insert(73); permission.slots.insert(987); slot = 711;
+    suite.require(!prodigyCousinServicePermissionSingleSlot(permission, slot) && slot == 73,
+        "single_slot_rejects_cross_word_multiple_slots_with_lowest_output");
+  }
   testFederatedDerivation(suite);
   for (uint16_t app : {MeshRegistry::Hot::applicationID, MeshRegistry::Cold::applicationID}) {
     auto peer = validLocalCousinPermission();

@@ -266,10 +266,17 @@ static inline bool prodigyCousinServicePermissionSingleSlot(
     const ProdigyLocalCousinServicePermission& permission, uint16_t& slot)
 {
   bool found = false;
-  for (uint16_t candidate = 0; candidate < CousinRouteSlotBitmap::slotCount; ++candidate) {
-    if (!permission.slots.contains(candidate)) continue;
+  // Permissions are frequent on the scheduler's seed path.  Inspect their
+  // sixteen 64-bit words rather than probing all 1024 logical slots.  Keep the
+  // legacy output convention on failure: empty preserves `slot`, while a
+  // multi-slot bitmap leaves its least slot there before returning false.
+  for (uint16_t wordIndex = 0; wordIndex < CousinRouteSlotBitmap::wordCount; ++wordIndex) {
+    const uint64_t word = permission.slots.words[wordIndex];
+    if (word == 0) continue;
+    const uint16_t candidate = uint16_t(wordIndex * 64 + __builtin_ctzll(word));
     if (found) return false;
     found = true; slot = candidate;
+    if ((word & (word - 1)) != 0) return false;
   }
   return found;
 }
