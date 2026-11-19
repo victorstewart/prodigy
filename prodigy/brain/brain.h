@@ -9242,7 +9242,8 @@ public:
   }
 
   void commitMasterAuthorityStateChangeAsync(PersistenceCompletion completion,
-                                             bool advanceGeneration = true)
+                                             bool advanceGeneration = true,
+                                             std::shared_ptr<bool> completionBackpressured = {})
   {
     refreshMasterAuthorityRuntimeStateFromLiveFields();
     if (advanceGeneration)
@@ -9260,9 +9261,13 @@ public:
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
     ++masterAuthorityPersistencePending;
     persistLocalRuntimeStateAsync([this, lifetime, epoch, generation,
-                                  completion = std::move(completion)](bool durable) mutable {
+                                  completion = std::move(completion), completionBackpressured](bool durable) mutable {
       if (lifetime.expired()) return;
       --masterAuthorityPersistencePending;
+      if (completionBackpressured)
+      {
+        *completionBackpressured = !durable && persistenceCompletionWasBackpressured();
+      }
       const bool currentAuthority = masterAuthorityEpoch == epoch;
       if (durable && currentAuthority && masterAuthorityRuntimeState.generation == generation)
       {
@@ -39088,6 +39093,7 @@ public:
 
   static constexpr uint32_t maximumUpdateSelfPersistenceBackpressureDeferrals = 20;
   uint32_t updateSelfPersistenceBackpressureDeferrals = 0;
+  uint32_t bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
   size_t updateSelfPersistencePending = 0;
   bool updateSelfPersistenceFailed = false;
   Vector<std::function<void()>> updateSelfDurableContinuations;
@@ -44789,6 +44795,9 @@ public:
     });
     const Vector<ProdigyPersistentUpdateSelfMachineRecoveryWitness> previousWitnesses =
         updateSelfMachineRecoveryWitnesses;
+    const ProdigyMasterAuthorityRuntimeState previousRuntimeState = masterAuthorityRuntimeState;
+    const bool previousRuntimeStateDurable = masterAuthorityRuntimeStateDurable;
+    const uint64_t previousDurableGeneration = durableMasterAuthorityRuntimeStateGeneration;
     const uint128_t previousLocalMachineUUID = updateSelfLocalMachineUUID;
     const uint32_t previousLocalMachineFragment = updateSelfLocalMachineFragment;
     const bool previousLocalBundleRegistered = updateSelfLocalBundleRegistered;
@@ -44804,9 +44813,11 @@ public:
     updateSelfWorkerFailure.clear();
     const uint64_t epoch = masterAuthorityEpoch;
     const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
-    commitMasterAuthorityStateChangeAsync([this, epoch, generation, previousWitnesses,
+    auto completionBackpressured = std::make_shared<bool>(false);
+    commitMasterAuthorityStateChangeAsync([this, epoch, generation, previousWitnesses, previousRuntimeState,
+        previousRuntimeStateDurable, previousDurableGeneration,
         previousLocalMachineUUID, previousLocalMachineFragment, previousLocalBundleRegistered,
-        previousLocalBootstraps, completion = std::move(completion)](bool durable) mutable {
+        previousLocalBootstraps, completion = std::move(completion), completionBackpressured](bool durable) mutable {
       if (masterAuthorityEpoch != epoch) { completion(false); return; }
       if (!durable)
       {
@@ -44817,18 +44828,39 @@ public:
           updateSelfLocalMachineFragment = previousLocalMachineFragment;
           updateSelfLocalBundleRegistered = previousLocalBundleRegistered;
           updateSelfLocalContainerBootstraps = previousLocalBootstraps;
+          if (*completionBackpressured)
+          {
+            masterAuthorityRuntimeState = previousRuntimeState;
+            masterAuthorityRuntimeStateDurable = previousRuntimeStateDurable;
+            durableMasterAuthorityRuntimeStateGeneration = previousDurableGeneration;
+            if (++bundleExecRecoveryPersistenceBackpressureDeferrals <=
+                    maximumUpdateSelfPersistenceBackpressureDeferrals)
+            {
+              PersistenceCompletion retryCompletion = completion;
+              if (deferPersistenceBackpressureContinuation(
+                    [this, epoch, completion = std::move(retryCompletion)]() mutable {
+                      if (masterAuthorityEpoch != epoch) { completion(false); return; }
+                      prepareLocalBundleExecRecoveryAsync(std::move(completion));
+                    }))
+              {
+                return;
+              }
+            }
+          }
+          bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
           updateSelfWorkerFailure.assign("bundle-exec recovery state could not be persisted"_ctv);
         }
         completion(false); return;
       }
       // Begin the exact inventory barrier only after all-machine evidence is durable.
+      bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
       recoveringPersistedNeuronInventory = true;
       persistedMachineInventoryUploaded.clear();
       persistedMachineStateUploadPlansByMachine.clear();
       persistedInventoryConfirmedAbsentContainers.clear();
       recoveredNeuronPairingsUnified = false;
       completion(true);
-    });
+    }, true, completionBackpressured);
   }
 
   // Synchronous fixture adapter. Live callers use the completion above.

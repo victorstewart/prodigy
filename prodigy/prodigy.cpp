@@ -921,6 +921,10 @@ class ProdigyBrain : public Brain {
   // full. Keep one retry request; its eventual submission rebuilds the latest
   // runtime state instead of retaining every rejected snapshot.
   bool ordinaryRuntimeSnapshotBackpressureRetryQueued = false;
+  // Set only while delivering a synchronous non-admission callback.  An
+  // admitted write that later reports false must remain distinguishable: it
+  // can have failed I/O or its boot-state follow-up and is not retryable here.
+  bool persistenceCompletionBackpressured = false;
   struct ExecPersistenceState { bool prepared = false, durable = false, closed = false; String failure; };
   std::shared_ptr<ExecPersistenceState> execPersistence = std::make_shared<ExecPersistenceState>();
 
@@ -1602,7 +1606,12 @@ public:
       std::fflush(stderr);
       if (*callback)
       {
+        const bool previousBackpressure = persistenceCompletionBackpressured;
+        persistenceCompletionBackpressured =
+            admission == ProdigyArtifactIO::Admission::jobCapacity ||
+            admission == ProdigyArtifactIO::Admission::byteCapacity;
         (*callback)(false);
+        persistenceCompletionBackpressured = previousBackpressure;
       }
       else if ((admission == ProdigyArtifactIO::Admission::jobCapacity ||
                 admission == ProdigyArtifactIO::Admission::byteCapacity) &&
@@ -1619,6 +1628,11 @@ public:
         }
       }
     }
+  }
+
+  bool persistenceCompletionWasBackpressured(void) const override
+  {
+    return persistenceCompletionBackpressured;
   }
 
   bool prepareForBundleExec(String& failure) override

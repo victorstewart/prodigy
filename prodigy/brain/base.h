@@ -704,6 +704,11 @@ public:
     return true;
   }
   using PersistenceCompletion = std::function<void(bool)>;
+  // A false durable receipt normally means an admitted write did not complete.
+  // The live writer also has a synchronous, bounded admission refusal.  Keep
+  // that fact scoped to the callback which observed it, rather than treating
+  // a later writer-state sample as evidence about an earlier request.
+  virtual bool persistenceCompletionWasBackpressured(void) const { return false; }
   // A completion is a durable receipt, never queue admission. The inline
   // adapter keeps startup-only and synchronous test stores on the same API.
   // Live runtimes override this with the single ordered persistent writer.
