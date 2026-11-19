@@ -269,13 +269,46 @@ static void testTruthRetirementRegressions(const String& path)
     assert(!registry.beginTruthOwnerRetirement(cluster, placement, &failure));
     assert(!registry.completeTruthOwnerRetirement(cluster, pending, digest('b'), &failure));
   }
+  auto successor = cluster;
+  successor.clusterUUID = cluster.clusterUUID + 1;
+  MothershipGlobalSingleWriterGroup candidate{};
+  candidate.graceMs = 5000;
+  candidate.sites = {successor.clusterUUID};
+  auto& group = candidate.group;
+  group.genesisMemberIDs = {1,2,3};
+  group.highestAllocatedMemberID = 3;
+  group.membershipUUID = 0xb01;
+  group.operationUUID = 0xb02;
+  group.deploymentID = (uint64_t(10) << 48) | 9;
+  group.localClusterUUID = successor.clusterUUID;
+  group.generation = group.expectedCommittedConfigIndex = 1;
+  for (const auto id : group.genesisMemberIDs) {
+    GlobalSingleWriterMember member{};
+    member.memberID = id;
+    member.clusterUUID = successor.clusterUUID;
+    member.containerUUID = 0xb10 + id;
+    member.privateIPv6 = IPAddress(uint128_t(id));
+    group.members.push_back(member);
+  }
+  assert(prodigyGlobalSingleWriterCommittedConfigDigest(group.membershipUUID, group.deploymentID, 1,
+      group.members, group.expectedCommittedConfigSHA256));
   writeCluster(cluster);
   {
     MothershipClusterRegistry registry(path);
     assert(registry.beginTruthOwnerRetirement(cluster, placement, &failure));
+    assert(!registry.saveGlobalSingleWriterGroup(0, candidate, &failure));
     assert(registry.completeTruthOwnerRetirement(cluster, pending, digest('b'), &failure));
     assert(registry.completeTruthOwnerRetirement(cluster, pending, digest('b'), &failure)); // Replay is idempotent.
+    assert(!registry.saveGlobalSingleWriterGroup(0, candidate, &failure));
     assert(registry.removeCluster(cluster.name, &failure));
+    assert(!registry.saveGlobalSingleWriterGroup(0, candidate, &failure));
+  }
+  writeCluster(successor);
+  {
+    MothershipClusterRegistry registry(path);
+    assert(registry.saveGlobalSingleWriterGroup(0, candidate, &failure));
+    bool resumed = false;
+    assert(!registry.admitTruthPlacement(successor.clusterUUID, digest('c'), placement, resumed, &failure));
   }
 }
 

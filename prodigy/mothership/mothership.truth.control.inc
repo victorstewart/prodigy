@@ -108,9 +108,14 @@ void configureGlobalSingleWriterGroup(int argc,char** argv) {
     // applications and deployments retain their independent groups.
     for (const auto& site:inventory) {
       ClusterStatusReport report;
-      if (!readManagedClusterStatus(site,report,failure)) exit(EXIT_FAILURE);
+      if (!readManagedClusterStatus(site,report,failure)) {
+        String label=site.name;
+        basics_log("global single-writer genesis could not read cluster %s: %s\n",label.c_str(),failure.c_str());
+        exit(EXIT_FAILURE);
+      }
       for (const auto& app:report.applicationReports) for (const auto& deployment:app.deploymentReports)
-        if (((uint64_t(app.applicationID) << 48) | deployment.versionID) == g.deploymentID) {
+        if (((uint64_t(app.applicationID) << 48) | deployment.versionID) == g.deploymentID ||
+            (app.applicationID == 10 && uint16_t(g.deploymentID >> 48) == 10)) {
         basics_log("existing deployment must be fenced before global single-writer genesis\n"); exit(EXIT_FAILURE);
       }
     }
@@ -123,7 +128,10 @@ void configureGlobalSingleWriterGroup(int argc,char** argv) {
       g.members.push_back(m);
     }
     if (!prodigyGlobalSingleWriterCommittedConfigDigest(g.membershipUUID,g.deploymentID,1,g.members,g.expectedCommittedConfigSHA256)) exit(EXIT_FAILURE);
-    auto registry=openClusterRegistry(); if (!registry.saveGlobalSingleWriterGroup(0,state,&failure)) exit(EXIT_FAILURE);
+    auto registry=openClusterRegistry();
+    if (!registry.saveGlobalSingleWriterGroup(0,state,&failure)) {
+      basics_log("global single-writer genesis could not persist membership: %s\n",failure.c_str()); exit(EXIT_FAILURE);
+    }
   }
   for (const auto site:state.sites) if (!projectGlobalSingleWriter(state,site,failure)) { basics_log("global single-writer projection failed: %s\n",failure.c_str()); exit(EXIT_FAILURE); }
   basics_log("configureGlobalSingleWriterGroup success=1 voters=3 sites=%u resumed=%d\n",unsigned(state.sites.size()),int(resumed));
