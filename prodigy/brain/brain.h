@@ -41062,7 +41062,7 @@ public:
     if (!prodigyCousinServicePermissionGroupValid(*permission, container->isStateful ? container->shardGroup : 0,
           container->isStateful ? deployment->nShardGroups : 1)) return reject();
     if (!prodigyCousinSourceContainerStateEligible(*permission, container->state, container->runtimeReady,
-          container->effectiveStatefulTopology(deployment->plan))) return reject();
+          container->effectiveStatefulTopology(deployment->plan), privateRequest && container->isStateful)) return reject();
     if (!prodigyCousinSourceSubscriptionMatches(*permission,
           prodigyCousinPermissionServiceForRoles(*permission, container->effectiveStatefulMeshRoles(deployment->plan)),
           container->subscriptions, container->state)) return reject();
@@ -41314,7 +41314,8 @@ public:
       auto deployment = deployments.find(app->deploymentID);
       if (machine->uuid != state.record.sourceNodeUUID || app->generateContainerID() != state.record.sourceContainerID ||
           deployment == deployments.end() || !deployment->second ||
-          !prodigyCousinSourceContainerStateEligible(*permission, app->state, app->runtimeReady, app->effectiveStatefulTopology(deployment->second->plan)) ||
+          !prodigyCousinSourceContainerStateEligible(*permission, app->state, app->runtimeReady, app->effectiveStatefulTopology(deployment->second->plan),
+                                                      prodigyCousinSessionUsesPrivateContainerEndpoints(state.record) && app->isStateful) ||
           !prodigyCousinSourceSubscriptionMatches(*permission, state.record.sourceService, app->subscriptions, app->state) ||
           prodigyCousinPermissionServiceForRoles(*permission, app->effectiveStatefulMeshRoles(deployment->second->plan)) != state.record.sourceService ||
           (app->isStateful ? deployment->second->nShardGroups : 1) != state.record.sourceShardGroups ||
