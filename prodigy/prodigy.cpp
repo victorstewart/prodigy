@@ -921,6 +921,13 @@ class ProdigyBrain : public Brain {
   // full. Keep one retry request; its eventual submission rebuilds the latest
   // runtime state instead of retaining every rejected snapshot.
   bool ordinaryRuntimeSnapshotBackpressureRetryQueued = false;
+  // Set only while delivering a synchronous non-admission callback.  An
+  // admitted write that later reports false must remain distinguishable: it
+  // can have failed I/O or its boot-state follow-up and is not retryable here.
+  bool persistenceCompletionBackpressured = false;
+#ifdef PRODIGY_RUNTIME_PERSISTENCE_UNIT
+  uint32_t persistentSnapshotBuildCount = 0;
+#endif
   struct ExecPersistenceState { bool prepared = false, durable = false, closed = false; String failure; };
   std::shared_ptr<ExecPersistenceState> execPersistence = std::make_shared<ExecPersistenceState>();
 
@@ -1113,6 +1120,9 @@ public:
       const ClusterTopology *topologyOverride = nullptr,
       const BrainConfig *brainConfigOverride = nullptr)
   {
+#ifdef PRODIGY_RUNTIME_PERSISTENCE_UNIT
+    ++persistentSnapshotBuildCount;
+#endif
     prodigyRuntimeTrace(
         "prodigy persist snapshot-build-begin topologyOverride=%d havePersistedBrainSnapshot=%d bootTopology=%zu machines=%zu brains=%zu\n",
         int(topologyOverride != nullptr),
@@ -1330,6 +1340,8 @@ public:
           if (result.bootStateDurable) persistentBootState = std::move(*cachedBootState);
           if (result.snapshotDurable && !result.bootStateDurable)
             basics_log("ProdigyBrain candidate snapshot committed but boot-state follow-up failed: %s\n", result.failure.c_str());
+          if (!result.snapshotDurable)
+            std::fprintf(stderr, "ProdigyBrain snapshot persistence failed: %s\n", result.failure.c_str());
           if (*callback) (*callback)(result.snapshotDurable && result.bootStateDurable);
         });
     return admitted ? UpdateSelfPersistenceAdmission::admitted
@@ -1545,80 +1557,52 @@ public:
 
   void persistLocalRuntimeStateAsync(PersistenceCompletion completion = {}) override
   {
-    ProdigyPersistentBrainSnapshot snapshot = buildPersistentBrainSnapshot();
-    prodigyDeriveBrainPeersFromSnapshot(snapshot.brainPeers, snapshot);
-    ProdigyPersistentBootState bootState = buildPersistentBootState(snapshot);
-    const uint64_t retainedBytes = retainedBytesForSnapshot(snapshot, bootState);
-    if (!retainedBytes)
-    {
-      std::fprintf(stderr, "ProdigyBrain snapshot persistence rejected: retained snapshot has zero bytes\n");
-      std::fflush(stderr);
-      if (completion) completion(false);
-      return;
-    }
     if (!ensurePersistentWriter())
     {
       std::fprintf(stderr, "ProdigyBrain snapshot persistence rejected: persistent writer is unavailable\n");
-      std::fflush(stderr);
       if (completion) completion(false);
       return;
     }
-    auto cachedSnapshot = std::make_shared<ProdigyPersistentBrainSnapshot>(std::move(snapshot));
-    auto cachedBootState = std::make_shared<ProdigyPersistentBootState>(std::move(bootState));
-    if (!ProdigyPersistentStateWriter::detach(*cachedSnapshot) ||
-        !ProdigyPersistentStateWriter::detach(*cachedBootState))
+
+    // A full job queue cannot accept even the smallest valid snapshot. Wait
+    // for capacity before collecting the control graph and retained metrics.
+    auto result = UpdateSelfPersistenceAdmission::backpressured;
+    if (persistentWriter->admission(1) != ProdigyArtifactIO::Admission::jobCapacity)
+      result = submitPersistentBrainSnapshotCandidate(buildPersistentBrainSnapshot(), completion);
+    if (result == UpdateSelfPersistenceAdmission::admitted) return;
+
+    if (result == UpdateSelfPersistenceAdmission::rejected)
+      std::fprintf(stderr, "ProdigyBrain snapshot persistence rejected by writer\n");
+    if (completion)
     {
-      std::fprintf(stderr, "ProdigyBrain snapshot persistence rejected: snapshot ownership detach failed\n");
-      std::fflush(stderr);
-      if (completion) completion(false);
+      // Preserve the recovery owner's distinction between a synchronous
+      // capacity miss (safe to retry with its epoch fence) and a durable
+      // request that later failed in I/O or its boot-state follow-up.
+      const bool previousBackpressure = persistenceCompletionBackpressured;
+      persistenceCompletionBackpressured = result == UpdateSelfPersistenceAdmission::backpressured;
+      completion(false);
+      persistenceCompletionBackpressured = previousBackpressure;
       return;
     }
-    auto callback = std::make_shared<PersistenceCompletion>(std::move(completion));
-    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    const ProdigyArtifactIO::Admission admission = persistentWriter->admission(retainedBytes);
-    const bool admitted = persistentWriter->submitSnapshot(*cachedSnapshot, *cachedBootState, retainedBytes,
-        [cachedSnapshot, cachedBootState, callback, lifetime](auto&& result) mutable {
-          if (lifetime.expired()) return;
-          if (result.snapshotDurable)
-          {
-            prodigyReplaceCachedBrainSnapshot(persistedBrainSnapshot, std::move(*cachedSnapshot));
-            havePersistedBrainSnapshot = true;
-          }
-          if (result.bootStateDurable) persistentBootState = std::move(*cachedBootState);
-          if (result.snapshotDurable && !result.bootStateDurable)
-            basics_log("ProdigyBrain snapshot committed but boot-state follow-up failed: %s\n", result.failure.c_str());
-          if (!result.snapshotDurable)
-          {
-            std::fprintf(stderr, "ProdigyBrain snapshot persistence failed: %s\n", result.failure.c_str());
-            std::fflush(stderr);
-          }
-          if (*callback) (*callback)(result.snapshotDurable && result.bootStateDurable);
-        });
-    if (!admitted)
+    if (result == UpdateSelfPersistenceAdmission::backpressured &&
+        !ordinaryRuntimeSnapshotBackpressureRetryQueued)
     {
-      std::fprintf(stderr,
-                   "ProdigyBrain snapshot persistence rejected: writer did not admit request admission=%s retainedBytes=%llu\n",
-                   prodigyArtifactIOAdmissionName(admission), static_cast<unsigned long long>(retainedBytes));
-      std::fflush(stderr);
-      if (*callback)
+      ordinaryRuntimeSnapshotBackpressureRetryQueued = true;
+      const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+      if (!deferPersistenceBackpressureContinuation([this, lifetime] {
+            if (lifetime.expired()) return;
+            ordinaryRuntimeSnapshotBackpressureRetryQueued = false;
+            persistLocalRuntimeStateAsync();
+          }))
       {
-        (*callback)(false);
-      }
-      else if ((admission == ProdigyArtifactIO::Admission::jobCapacity ||
-                admission == ProdigyArtifactIO::Admission::byteCapacity) &&
-               !ordinaryRuntimeSnapshotBackpressureRetryQueued)
-      {
-        ordinaryRuntimeSnapshotBackpressureRetryQueued = true;
-        if (!deferPersistenceBackpressureContinuation([this, lifetime] {
-              if (lifetime.expired()) return;
-              ordinaryRuntimeSnapshotBackpressureRetryQueued = false;
-              persistLocalRuntimeStateAsync();
-            }))
-        {
-          ordinaryRuntimeSnapshotBackpressureRetryQueued = false;
-        }
+        ordinaryRuntimeSnapshotBackpressureRetryQueued = false;
       }
     }
+  }
+
+  bool persistenceCompletionWasBackpressured(void) const override
+  {
+    return persistenceCompletionBackpressured;
   }
 
   bool prepareForBundleExec(String& failure) override
@@ -1664,18 +1648,30 @@ public:
         return;
       }
       auto state = execPersistence;
-      const bool admitted = persistentWriter->submitLocalBrainMutation(persistentLocalBrainState,
-          [](auto&, String&) { return true; },
-          [state, finish](auto&& result) mutable {
-            state->durable = result.durable;
-            state->failure = result.failure;
-            finish(state->durable, state->failure);
-          });
-      if (!admitted)
-      {
-        state->failure.assign("final local state persistence admission rejected"_ctv);
-        finish(false, state->failure);
-      }
+      // The update-self continuation may have reset its phase immediately
+      // before asking us to exec. Snapshot that live coordinator first: the
+      // local-state mutation below only drains its own projection and cannot
+      // substitute for a fresh Brain runtime receipt.
+      persistLocalRuntimeStateAsync([this, state, finish](bool snapshotDurable) mutable {
+        if (!snapshotDurable)
+        {
+          state->failure.assign("final runtime snapshot persistence failed"_ctv);
+          finish(false, state->failure);
+          return;
+        }
+        const bool admitted = persistentWriter->submitLocalBrainMutation(persistentLocalBrainState,
+            [](auto&, String&) { return true; },
+            [state, finish](auto&& result) mutable {
+              state->durable = result.durable;
+              state->failure = result.failure;
+              finish(state->durable, state->failure);
+            });
+        if (!admitted)
+        {
+          state->failure.assign("final local state persistence admission rejected"_ctv);
+          finish(false, state->failure);
+        }
+      });
     };
 
     if (bundleExecExpectedSHA256.empty())
@@ -1750,6 +1746,11 @@ public:
   ProdigyBrain(ProdigyHostControlNetwork& network, std::shared_ptr<ProdigyPersistentStateWriter> writer)
       : hostControlNetwork(network), persistentWriter(std::move(writer)), runtimePersistenceStarted(true)
   {}
+
+  uint32_t testPersistentSnapshotBuildCount() const
+  {
+    return persistentSnapshotBuildCount;
+  }
 #endif
 
   explicit ProdigyBrain(ProdigyHostControlNetwork& hostControlNetwork)

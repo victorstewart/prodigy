@@ -1,0 +1,9 @@
+diff a/prodigy/dev/tests/prodigy_cousin_route_unit.cpp b/prodigy/dev/tests/prodigy_cousin_route_unit.cpp	(rejected hunks)
+@@ -4,6 +4,7 @@
+ #include <string>
+ 
+ #include <prodigy/cousin.route.h>
++#include <prodigy/cousin.federation.h>
+ #include <prodigy/cross.cluster.mesh.route.h>
+ #include <prodigy/cross.cluster.path.fault.h>
+ #include <prodigy/neuron/private.tunnel.bgp.runtime.h>

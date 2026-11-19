@@ -12,7 +12,7 @@ inline bool Brain::collectFederatedWorkloads(Vector<ProdigyFederatedWorkloadAdve
       const auto& plan = deployment->plan;
       if (plan.config.applicationID != applicationID || !plan.isStateful || !workload ||
           plan.stateful.federatedWorkloadUUID != workload ||
-          plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+          !plan.stateful.allMasters ||
           deployment->state == DeploymentState::decommissioning || deployment->state == DeploymentState::failed) break;
 
       const auto deploymentID = plan.config.deploymentID();
@@ -35,7 +35,11 @@ inline bool Brain::collectFederatedWorkloads(Vector<ProdigyFederatedWorkloadAdve
         if (deployment->state == DeploymentState::waitingToDeploy && !deployment->nTarget()) continue;
         break;
       }
-      if (deployment != head && (!hasInventory || !admitted)) break;
+      // A target-zero queued successor can retain a materialized predecessor
+      // while recovery has not restored derived grants. The predecessor's
+      // exact inventory and canonical plan must remain advertised, or
+      // reconciliation cannot derive the grant that resumes seeding.
+      if (deployment != head && !hasInventory) break;
       if (shardGroups >= nStatefulServiceGroupSlots - 1 || (plan.stateful.neverShard && shardGroups != 1)) return false;
 
       ProdigyFederatedWorkloadAdvertisement ad = {};

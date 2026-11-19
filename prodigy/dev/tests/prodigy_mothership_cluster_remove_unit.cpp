@@ -278,7 +278,7 @@ static bool runStorageCleanupScript(const String& rendered, const char *scenario
   std::string containers = root + "/containers";
   std::string cgroups = root + "/cgroups";
   std::string run = root + "/run";
-  ::mkdir(fake.c_str(), 0700); ::mkdir(state.c_str(), 0700); ::mkdir(containers.c_str(), 0700); ::mkdir(cgroups.c_str(), 0700); ::mkdir(run.c_str(), 0700);
+  ::mkdir(fake.c_str(), 0700); ::mkdir(state.c_str(), 0700); ::mkdir((state + "/fdinfo").c_str(), 0700); ::mkdir(containers.c_str(), 0700); ::mkdir(cgroups.c_str(), 0700); ::mkdir(run.c_str(), 0700);
   if (std::string(scenario) != "external") std::ofstream(state + "/containers.btrfs.loop").put('x');
   auto write = [&](const char *name, const char *body) { std::ofstream file(fake + "/" + name); file << "#!/bin/sh\n" << body; file.close(); ::chmod((fake + "/" + name).c_str(), 0700); };
   write("systemctl", R"SH(case "$*" in
@@ -289,10 +289,10 @@ static bool runStorageCleanupScript(const String& rendered, const char *scenario
 esac
 exit 0
 )SH");
-  write("mountpoint", "[ \"$2\" = \"$MOCK_CONTAINERS\" ] && [ -f \"$MOCK_ROOT/mounted\" ]\n");
+  write("mountpoint", "[ \"$2\" = \"$MOCK_CONTAINERS\" ] && { [ -f \"$MOCK_ROOT/mounted\" ] || [ -f \"$MOCK_ROOT/isolation-mounted\" ]; }\n");
   write("findmnt", R"SH(case "$*" in
-  *FSTYPE*) echo btrfs;;
-  *--target*) [ "$MOCK_SCENARIO" = external ] && echo /dev/sda || echo /dev/loop7;;
+  *FSTYPE*) [ "$MOCK_SCENARIO" = stacked ] && { echo ext4; echo btrfs; } || { [ "$MOCK_SCENARIO" = stacked-shuffled ] && { echo btrfs; echo ext4; } || echo btrfs; };;
+  *--target*) [ "$MOCK_SCENARIO" = external ] && echo /dev/sda || { [ "$MOCK_SCENARIO" = stacked ] && echo /dev/vda2[/containers]; echo /dev/loop7; [ "$MOCK_SCENARIO" = stacked-shuffled ] && echo /dev/vda2[/containers]; };;
   *) echo /dev/sda; [ "$MOCK_SCENARIO" = elsewhere ] && echo /dev/loop7;;
 esac
 exit 0
@@ -309,11 +309,17 @@ exit 0
 )SH");
   write("umount", R"SH(echo umount >>"$MOCK_ROOT/log";
 [ "$MOCK_SCENARIO" = umountfail ] && exit 1;
-/bin/rm -f "$MOCK_ROOT/mounted";
+if [ "$MOCK_SCENARIO" = isolation ] && [ -f "$MOCK_ROOT/mounted" ]; then
+  /bin/rm -f "$MOCK_ROOT/mounted"; : >"$MOCK_ROOT/isolation-mounted";
+  printf '41 1 0:1 / %s rw - ext4 /dev/root rw\n' "$MOCK_CONTAINERS" >"$MOCK_ROOT/state/mountinfo";
+  printf 'mnt_id:\t41\n' >"$MOCK_ROOT/state/fdinfo/9";
+else /bin/rm -f "$MOCK_ROOT/mounted" "$MOCK_ROOT/isolation-mounted"; fi;
 [ "$MOCK_SCENARIO" = autoclear ] && /bin/rm -f "$MOCK_ROOT/associated";
 exit 0
 )SH");
-  write("rm", "echo rm >>\"$MOCK_ROOT/log\"\n");
+  write("rm", "echo rm >>\"$MOCK_ROOT/log\"\n[ \"$2\" = \"$MOCK_ISOLATION\" ] && /bin/rm -f \"$MOCK_ISOLATION\"\nexit 0\n");
+  write("readlink", "printf '%s\\n' 'mnt:[1]'\n");
+  std::filesystem::create_symlink("/usr/bin/awk", fake + "/awk");
   write("sleep", "exit 0\n");
   write("cat", R"SH(case "$1" in
   "$MOCK_CGROUP"/*.slice/leaf/cgroup.procs)
@@ -351,6 +357,29 @@ esac
   }
   std::ofstream(root + "/mounted").put('x');
   if (std::string(scenario) != "external") std::ofstream(root + "/associated").put('x');
+  std::ofstream(state + "/boot").put('b');
+  std::ofstream(state + "/fdinfo/9") << "mnt_id:\t" << (std::string(scenario) == "foreign-top" ? 43 : 42) << "\n";
+  std::ofstream(state + "/mountinfo") << "42 1 0:2 / " << containers << " rw - " << (std::string(scenario) == "external" ? "ext4 /dev/sda" : "btrfs /dev/loop7") << " rw\n";
+  if (std::string(scenario) == "isolation")
+  {
+    std::ofstream(state + "/mountinfo") <<
+      "41 1 0:1 / " << containers << " rw - ext4 /dev/root rw\n" <<
+      "42 41 0:2 / " << containers << " rw - btrfs /dev/loop7 rw\n";
+    std::ofstream(run + "/containers.mount-isolation") << "b mnt:[1] 41:0:1:/:" << containers << ":rw\n";
+  }
+  else if (std::string(scenario) == "stacked" || std::string(scenario) == "stacked-shuffled")
+  {
+    std::ofstream(state + "/mountinfo") <<
+      "41 1 0:1 / " << containers << " rw - ext4 /dev/vda2 rw\n" <<
+      "42 41 0:2 / " << containers << " rw - btrfs /dev/loop7 rw\n";
+  }
+  else if (std::string(scenario) == "foreign-top")
+  {
+    std::ofstream(state + "/mountinfo") <<
+      "41 1 0:1 / " << containers << " rw - ext4 /dev/vda2 rw\n" <<
+      "42 41 0:2 / " << containers << " rw - btrfs /dev/loop7 rw\n" <<
+      "43 42 0:3 / " << containers << " rw - overlay overlay rw\n";
+  }
   String renderedCopy = rendered;
   std::string command(renderedCopy.c_str());
   replaceAll(command, "/var/lib/prodigy/containers.btrfs.loop", "@OWNED_LOOP_IMAGE@");
@@ -358,9 +387,13 @@ esac
   replaceAll(command, "/var/lib/prodigy", state);
   replaceAll(command, "/containers", containers);
   replaceAll(command, "/run/prodigy", run);
+  replaceAll(command, run + containers + ".mount-isolation", run + "/containers.mount-isolation");
+  replaceAll(command, "/proc/sys/kernel/random/boot_id", state + "/boot");
+  replaceAll(command, "/proc/self/fdinfo/9", state + "/fdinfo/9");
+  replaceAll(command, "/proc/self/mountinfo", state + "/mountinfo");
   replaceAll(command, "@OWNED_LOOP_IMAGE@", state + "/containers.btrfs.loop");
   // A missing mock must fail closed rather than invoke a real host command.
-  std::string invoke = "PATH=" + shellQuote(fake) + " MOCK_ROOT=" + shellQuote(root) + " MOCK_CONTAINERS=" + shellQuote(containers) + " MOCK_CGROUP=" + shellQuote(cgroups) + " MOCK_SCENARIO=" + shellQuote(scenario) + " /bin/sh -c " + shellQuote(command);
+  std::string invoke = "PATH=" + shellQuote(fake) + " MOCK_ROOT=" + shellQuote(root) + " MOCK_CONTAINERS=" + shellQuote(containers) + " MOCK_CGROUP=" + shellQuote(cgroups) + " MOCK_ISOLATION=" + shellQuote(run + "/containers.mount-isolation") + " MOCK_SCENARIO=" + shellQuote(scenario) + " /bin/sh -c " + shellQuote(command);
   bool success = ::system(invoke.c_str()) == 0;
   std::ifstream log(root + "/log"); std::string lines((std::istreambuf_iterator<char>(log)), {});
   const size_t stop = lines.find("stop");
@@ -368,7 +401,9 @@ esac
   const size_t unmount = lines.find("umount");
   const size_t wipe = lines.find("rm");
   bool killOrder = expectContainerKill == false || (kill != std::string::npos && unmount != std::string::npos && wipe != std::string::npos && stop != std::string::npos && stop < kill && kill < unmount && unmount < wipe);
-  bool okay = stop != std::string::npos && success == expectSuccess && (unmount != std::string::npos) == expectUnmount && (wipe != std::string::npos) == expectWipe && killOrder;
+  bool isolationRemoved = std::string(scenario) != "isolation" ||
+      (std::filesystem::exists(root + "/isolation-mounted") == false && std::filesystem::exists(run + "/containers.mount-isolation") == false);
+  bool okay = stop != std::string::npos && success == expectSuccess && (unmount != std::string::npos) == expectUnmount && (wipe != std::string::npos) == expectWipe && killOrder && isolationRemoved;
   (void)::system(("/bin/rm -rf " + shellQuote(root)).c_str());
   return okay;
 }
@@ -725,6 +760,10 @@ int main(void)
     mothershipBuildProdigyStateWipeCommand("/var/lib/prodigy/state"_ctv, command);
     suite.expect(runStorageCleanupScript(command, "autoclear", true, true, true), "remove_owned_loop_autoclear_before_wipe");
     suite.expect(runStorageCleanupScript(command, "detach", true, true, true), "remove_owned_loop_explicit_detach_before_wipe");
+    suite.expect(runStorageCleanupScript(command, "stacked", true, true, true), "remove_owned_loop_accepts_visible_loop_above_private_lower_mount");
+    suite.expect(runStorageCleanupScript(command, "stacked-shuffled", true, true, true), "remove_owned_loop_ignores_findmnt_stack_order");
+    suite.expect(runStorageCleanupScript(command, "foreign-top", false, false, false), "remove_foreign_mount_above_owned_loop_refuses_wipe");
+    suite.expect(runStorageCleanupScript(command, "isolation", true, true, true), "remove_owned_isolation_after_loop_without_touching_foreign_mounts");
     suite.expect(runStorageCleanupScript(command, "external", true, false, true), "remove_external_containers_preserved");
     suite.expect(runStorageCleanupScript(command, "ambiguous", false, false, false), "remove_ambiguous_loop_refuses_wipe");
     suite.expect(runStorageCleanupScript(command, "umountfail", false, true, false), "remove_failed_unmount_refuses_wipe");
@@ -777,6 +816,29 @@ int main(void)
     suite.expect(stringContains(command, "/run/prodigy /var/lib/prodigy /var/log/prodigy"), "remove_remote_uninstall_removes_runtime_state_and_logs");
     suite.expect(stringContains(command, "/var/lib/prodigy-retained/0x1234/runtime-recovery"), "remove_remote_uninstall_preserves_runtime_recovery_evidence");
     suite.expect(stringContains(command, "systemctl daemon-reload || true; systemctl reset-failed prodigy || true"), "remove_remote_uninstall_reloads_systemd");
+
+    mothershipBuildProdigyRemovalPostconditionCommand(cluster, command);
+    suite.expect(::system(("/bin/sh -n -c " + shellQuote(std::string(command.c_str()))).c_str()) == 0,
+                 "remove_remote_postcondition_command_has_valid_shell_syntax");
+    suite.expect(stringContains(command, "mothership-prodigy-removal-postcondition-complete"),
+                 "remove_remote_postcondition_emits_positive_completion_receipt");
+    suite.expect(mothershipProdigyRemovalPostconditionProof("mothership-prodigy-removal-postcondition-complete\n"_ctv),
+                 "remove_remote_postcondition_accepts_only_completed_independent_readback");
+    suite.expect(mothershipProdigyRemovalPostconditionProof(""_ctv) == false &&
+                 mothershipProdigyRemovalPostconditionProof("mothership-prodigy-removal-postcondition-complete"_ctv) == false &&
+                 mothershipProdigyRemovalPostconditionProof("unexpected\n"_ctv) == false,
+                 "remove_remote_postcondition_rejects_interrupted_empty_or_wrong_readback");
+    suite.expect(stringContains(command, "test ! -e \"$removed_path\" && test ! -L \"$removed_path\""),
+                 "remove_remote_postcondition_rejects_remaining_state_or_symlink");
+    suite.expect(stringContains(command, "state.secrets") == false && stringContains(command, "/var/lib/prodigy") &&
+                 stringContains(command, "LoadState") && stringContains(command, "not-found"),
+                 "remove_remote_postcondition_covers_secrets_via_state_root_and_removed_unit");
+
+    cluster.deploymentMode = MothershipClusterDeploymentMode::local;
+    mothershipBuildProdigyRemovalPostconditionCommand(cluster, command);
+    suite.expect(stringContains(command, "mothership-prodigy-removal-postcondition-complete") &&
+                 stringContains(command, "LoadState") == false && stringContains(command, "/srv/prodigy/current") == false,
+                 "remove_local_postcondition_does_not_claim_remote_unit_or_install_removal");
   }
 
   {

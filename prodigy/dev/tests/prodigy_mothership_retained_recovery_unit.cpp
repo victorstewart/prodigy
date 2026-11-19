@@ -162,7 +162,7 @@ static void assertEmptyMachineColdCanonicalRuntimeRecovery(void)
     plan.stateful.seedingPrefix = 0x1400000000000000ULL;
     plan.stateful.shardingPrefix = 0x1500000000000000ULL;
     plan.stateful.neverShard = neverShard;
-    plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+    plan.stateful.allMasters = false;
     return plan;
   };
   auto statelessPlan = [](uint16_t applicationID) {
@@ -718,7 +718,7 @@ static void assertEmptyMachineColdCanonicalRuntimeRecovery(void)
   // A follower may retain the proof-only plan, but it must be byte-for-byte
   // the same deployment authority sealed in the request.
   auto mismatchedActivePlan = orphanSnapshot;
-  mismatchedActivePlan.masterAuthority.deploymentPlans[activeHotID].stateful.writerMode = StatefulWriterMode::allMasters;
+  mismatchedActivePlan.masterAuthority.deploymentPlans[activeHotID].stateful.allMasters = true;
   const auto mismatchedStatePath = (orphanRoot / "mismatched-active-plan" / "state.new10").string();
   std::filesystem::create_directories(std::filesystem::path(mismatchedStatePath).parent_path());
   {
@@ -1166,7 +1166,7 @@ static void assertSchema4ConflictingClientRetirement(void)
   plan.config.memoryMB=128; plan.config.storageMB=64; plan.config.nLogicalCores=1; plan.isStateful=true;
   plan.stateful.clientPrefix=0x1100000000000000ULL; plan.stateful.siblingPrefix=0x1200000000000000ULL;
   plan.stateful.cousinPrefix=0x1300000000000000ULL; plan.stateful.seedingPrefix=0x1400000000000000ULL;
-  plan.stateful.shardingPrefix=0x1500000000000000ULL; plan.stateful.neverShard=true; plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  plan.stateful.shardingPrefix=0x1500000000000000ULL; plan.stateful.neverShard=true; plan.stateful.allMasters=false;
   const uint64_t deploymentID=plan.config.deploymentID(); ProdigyPersistentBrainSnapshot snapshot={};
   snapshot.brainConfig.clusterUUID=0x71; snapshot.brainConfig.datacenterFragment=7; snapshot.masterAuthority.deploymentPlans[deploymentID]=plan;
   DeploymentPlan companion={}; companion.config.type=ApplicationType::stateless; companion.config.applicationID=92; companion.config.versionID=7;
@@ -1398,7 +1398,7 @@ static void assertInitialSeedRuntimeRepair()
   ProdigyPersistentBrainSnapshot snapshot={}; snapshot.brainConfig.clusterUUID=4;
   for(auto id:binding.machineUUIDs) { ClusterMachine machine={};machine.uuid=id;machine.isBrain=true;snapshot.topology.machines.push_back(machine); }
   auto& runtime=snapshot.masterAuthority.runtimeState; runtime.generation=38;runtime.hasCompletedInitialMasterElection=true;
-  DeploymentPlan plan={};plan.isStateful=true;plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  DeploymentPlan plan={};plan.isStateful=true;plan.stateful.allMasters=true;
   plan.config.type=ApplicationType::stateful;plan.config.applicationID=2;plan.config.versionID=112;
   plan.config.containerBlobSHA256=text(std::string(64,'a'));plan.config.containerBlobBytes=42;
   snapshot.masterAuthority.deploymentPlans.insert_or_assign(binding.deploymentID,plan);
@@ -1618,6 +1618,14 @@ static void assertInitialSeedRuntimeRepair()
   const std::string exe="approved gateway fixture";
   InitialSeedRuntimeRepairManifest manifest;manifest.binding=binding;manifest.gatewayExecutableBytes=exe.size();
   String hash;assert(prodigyComputeSHA256Hex(text(exe),hash));manifest.gatewayExecutableSHA=str(hash);
+  const std::string artifactSHA(64,'a'), executableSHA(64,'b');
+  const std::string provenanceJSON="{\"schema\":\"prodigy.gateway-executable-provenance.v1\",\"builder\":\"Discombobulator\",\"artifactSHA256\":\""+
+      artifactSHA+"\",\"artifactBytes\":17,\"artifactKind\":\"cross-cluster-masque-gateway\",\"executePath\":\"/gateway/masque-tunnel\",\"executableSHA256\":\""+
+      executableSHA+"\",\"executableBytes\":19}";
+  String parsedExecutable,provenanceSHA,provenanceFailure;uint64_t parsedBytes=0;
+  assert(parseGatewayExecutableProvenance(text(provenanceJSON),text(artifactSHA),17,parsedExecutable,parsedBytes,provenanceSHA,&provenanceFailure) &&
+         parsedExecutable==text(executableSHA) && parsedBytes==19);
+  assert(!parseGatewayExecutableProvenance(text(provenanceJSON),text(std::string(64,'c')),17,parsedExecutable,parsedBytes,provenanceSHA,&provenanceFailure));
   auto replace=[](std::string& value,const std::string& from,const std::string& to) { size_t pos=0;while((pos=value.find(from,pos))!=std::string::npos){value.replace(pos,from.size(),to);pos+=to.size();} };
   const auto proc=root/"proc",cgroup=root/"cgroup";
   write(proc/"sys/kernel/random/boot_id","11111111-1111-1111-1111-111111111111\n");write(root/"machine-id",std::string(32,'a')+"\n");
@@ -1647,6 +1655,38 @@ static void assertInitialSeedRuntimeRepair()
   };
   auto coldManifest=manifest;coldManifest.binding.masterGeneration=coldManifest.binding.followerGeneration=40;
   assert(observe() && observeGatewaySubset());
+  // V6 binds the inner executable to its registered artifact, rather than
+  // assuming that every artifact contains the historical fallback executable.
+  // The mapping therefore succeeds even when that legacy fallback is wrong,
+  // and remains an exact live /proc executable check.
+  auto mappedManifest=manifest;
+  mappedManifest.gatewayExecutableSHA=std::string(64,'c');mappedManifest.gatewayExecutableBytes=1;
+  InitialSeedRuntimeRepairManifest::GatewayExecutable mappedExecutable;
+  mappedExecutable.artifactSHA256=binding.gateways[0].artifactSHA256;
+  mappedExecutable.artifactBytes=binding.gateways[0].artifactBytes;
+  mappedExecutable.executableSHA256=hash;mappedExecutable.executableBytes=exe.size();
+  mappedManifest.gatewayExecutables.push_back(mappedExecutable);
+  assert(observeCommand(initialSeedRepairInventoryProgram(mappedManifest,10,true,false,true,true)));
+  write(proc/"100/exe","wrong mapped gateway executable");
+  assert(!observeCommand(initialSeedRepairInventoryProgram(mappedManifest,10,true,false,true,true)));
+  write(proc/"100/exe",exe);
+  // A retained runtime can have one active registered gateway on a member.
+  // Preserve the complete cross-member ledger while selecting that exact
+  // machine-local authority, then reject both a missing and substituted peer.
+  auto oneGatewayManifest=manifest;oneGatewayManifest.binding.gateways.clear();bool retainedLocalGateway=false;
+  for(const auto& gateway:manifest.binding.gateways)
+    if(gateway.localMachineUUID!=10 || !retainedLocalGateway) {
+      oneGatewayManifest.binding.gateways.push_back(gateway);
+      retainedLocalGateway|=gateway.localMachineUUID==10;
+    }
+  auto observeOneGateway=[&] {
+    return observeCommand(initialSeedRepairInventoryProgram(oneGatewayManifest,10));
+  };
+  write(cgroup/"201.slice/leaf/cgroup.procs","");assert(observeOneGateway());
+  write(cgroup/"200.slice/leaf/cgroup.procs","");assert(!observeOneGateway());
+  write(cgroup/"200.slice/leaf/cgroup.procs","100\n");
+  write(proc/"100/environ",environments[1]);assert(!observeOneGateway());write(proc/"100/environ",environments[0]);
+  write(cgroup/"201.slice/leaf/cgroup.procs","101\n");
   // Active deployments share containers.slice with the optional gateway pair.
   // The gateway observer ignores ordinary application leaves, still rejects a
   // gateway-marked impostor and refuses a partially materialized pair.

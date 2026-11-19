@@ -1,0 +1,254 @@
+diff a/prodigy/brain/brain.h b/prodigy/brain/brain.h	(rejected hunks)
+@@ -39930,7 +39969,8 @@ public:
+     return !operation.localEndpoints.empty();
+   }
+ 
+-  bool clusterPairPrivateDiscoveryActive(uint128_t pairUUID, uint64_t rootGeneration, uint128_t peerClusterUUID) const
++  bool clusterPairPrivateDiscoveryActive(uint128_t pairUUID, uint64_t rootGeneration, uint128_t peerClusterUUID,
++      uint32_t requiredVersion = ProdigyClusterPairEnrollmentOperation::privateDiscoveryVersion) const
+   {
+     if (!clusterPairAuthorityQualified()) return false;
+     const auto row = std::find_if(masterAuthorityRuntimeState.clusterPairEnrollments.begin(), masterAuthorityRuntimeState.clusterPairEnrollments.end(),
+@@ -39940,11 +39980,20 @@ public:
+     const auto operation = std::find_if(masterAuthorityRuntimeState.clusterPairEnrollmentOperations.begin(), masterAuthorityRuntimeState.clusterPairEnrollmentOperations.end(),
+         [&](const auto& value) { return value.operationUUID == row->operationUUID; });
+     return operation != masterAuthorityRuntimeState.clusterPairEnrollmentOperations.end() && !operation->revocationRequested &&
+-        operation->protocolVersion >= ProdigyClusterPairEnrollmentOperation::privateDiscoveryVersion &&
++        operation->protocolVersion >= requiredVersion &&
+         operation->privateDiscoveryPhase == ProdigyPairPrivateDiscoveryPhase::active &&
+         clusterPairInitialProjectionAcknowledged(*operation);
+   }
+ 
++  bool cousinDiscoveryFederationCarrierNegotiated(const NeuronView *neuron, uint128_t pairUUID,
++      uint64_t rootGeneration, uint128_t peerClusterUUID) const
++  {
++    return neuron && neuron->cousinDiscoveryVersion >= 4 &&
++        neuron->clusterPairProjectionVersion >= ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion &&
++        clusterPairPrivateDiscoveryActive(pairUUID, rootGeneration, peerClusterUUID,
++            ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion);
++  }
++
+   void driveClusterPairEnrollmentOperations()
+   {
+     if (!clusterPairAuthorityQualified() || masterAuthorityRuntimeState.generation == UINT64_MAX) return;
+@@ -40153,17 +40202,22 @@ public:
+     if (!buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint) ||
+         fingerprint != machine->neuron.clusterPairProjectionAcknowledgedFingerprint ||
+         fingerprint != machine->neuron.clusterPairProjectionFingerprint) return false;
+-    bool includePrivate = false;
++    bool includePrivate = false, includeFederation = false;
+     if (machine->neuron.cousinDiscoveryVersion >= 3) {
+       for (const auto& credential : projection.credentials) {
+         if (credential.pairUUID != pairUUID) continue;
+         const uint128_t peer = credential.initiator.clusterUUID == brainConfig.clusterUUID ?
+             credential.responder.clusterUUID : credential.initiator.clusterUUID;
+-        if (clusterPairPrivateDiscoveryActive(pairUUID, credential.rootGeneration, peer)) { includePrivate = true; break; }
++        if (clusterPairPrivateDiscoveryActive(pairUUID, credential.rootGeneration, peer)) {
++          includePrivate = true;
++          includeFederation = cousinDiscoveryFederationCarrierNegotiated(&machine->neuron, pairUUID, credential.rootGeneration, peer);
++          break;
++        }
+       }
+     }
+     ProdigyCousinDiscoverySnapshot snapshot = {};
+     if (!buildCousinDiscoverySnapshot(pairUUID, snapshot, includePrivate)) return false;
++    if (includeFederation && !appendFederatedDiscovery(snapshot)) return false;
+     if (machine->neuron.cousinDiscoveryVersion < 2 && std::any_of(snapshot.records.begin(), snapshot.records.end(), [](const auto& value) {
+           return value.permission.protocolVersion >= ProdigyLocalCousinServicePermission::purposeVersion;
+         })) return false;
+@@ -40185,6 +40239,7 @@ public:
+         [&](const auto& cache) { return cache.observedAtMs <= 0 || now - cache.observedAtMs > ProdigyCousinDiscoveryMaximumAgeMs ||
+           cache.authorityEpoch != masterAuthorityEpoch; }), cousinDiscoveryReceipts.end());
+     if (!clusterPairAuthorityQualified() || !localCousinServicePermissionAuthorityAcknowledged()) return;
++    driveFederatedCousinRoutes();
+     for (Machine *machine : machines)
+     {
+       if (machine == nullptr || !cousinDiscoveryNeuronAuthorized(&machine->neuron)) continue;
+@@ -40202,11 +40257,12 @@ public:
+             masterAuthorityRuntimeState.localCousinServicePermissions.end(), [&](const auto& permission) {
+               return permission.pairUUID == credential.pairUUID;
+             });
+-        if (!hasPermission) continue;
++        if (!hasPermission && machine->neuron.cousinDiscoveryVersion < 4) continue;
+         if (publishedPairs.size() >= ProdigyCousinDiscoveryMaximumPairs) break;
+         publishedPairs.push_back(credential.pairUUID);
+         ProdigyCousinDiscoveryPublication publication = {};
+-        if (!buildCousinDiscoveryPublication(machine, credential.pairUUID, publication)) continue;
++        if (!buildCousinDiscoveryPublication(machine, credential.pairUUID, publication) ||
++            (!hasPermission && publication.snapshot.protocolVersion != ProdigyCousinDiscoverySnapshot::federationVersion)) continue;
+         String serialized = {};
+         if (!BitseryEngine::serialize(serialized, publication) || serialized.size() > ProdigyCousinDiscoveryMaximumBytes ||
+             !cousinDiscoveryNeuronAuthorized(&machine->neuron) ||
+@@ -40267,6 +40326,44 @@ public:
+     existing->projectionFingerprint = fingerprint; existing->observedAtMs = now;
+   }
+ 
++  bool cousinDiscoveryReceiptCurrent(const CousinDiscoveryReceiptCache& cache, int64_t now) const
++  {
++    if (cache.observedAtMs <= 0 || now - cache.observedAtMs > ProdigyCousinDiscoveryMaximumAgeMs ||
++        cache.authorityEpoch != masterAuthorityEpoch || cache.nodeUUID == 0) return false;
++    Machine *machine = nullptr;
++    for (Machine *candidate : machines) if (candidate && candidate->uuid == cache.nodeUUID) { machine = candidate; break; }
++    if (!machine || machine->neuron.ioGeneration != cache.ioGeneration ||
++        !cousinDiscoveryNeuronAuthorized(&machine->neuron) ||
++        machine->neuron.clusterPairProjectionGeneration != cache.projectionGeneration ||
++        machine->neuron.clusterPairProjectionAcknowledgedFingerprint != cache.projectionFingerprint) return false;
++    ProdigyLocalClusterPairControlProjection projection = {}; String fingerprint = {};
++    if (!buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint) ||
++        fingerprint != cache.projectionFingerprint ||
++        std::none_of(projection.credentials.begin(), projection.credentials.end(), [&](const auto& credential) {
++          return credential.pairUUID == cache.receipt.snapshot.pairUUID &&
++              credential.rootGeneration == cache.receipt.snapshot.rootGeneration && credential.keyEpoch == cache.receipt.wireEpoch;
++        })) return false;
++    const auto enrollment = std::find_if(masterAuthorityRuntimeState.clusterPairEnrollments.begin(),
++        masterAuthorityRuntimeState.clusterPairEnrollments.end(), [&](const auto& value) {
++          return value.pairUUID == cache.receipt.snapshot.pairUUID && value.state == ProdigyClusterPairEnrollmentState::active &&
++              !prodigyClusterPairEnrollmentRootIsZero(value) && value.rootGeneration == cache.receipt.snapshot.rootGeneration &&
++              value.agreedKeyEpoch == cache.receipt.wireEpoch;
++        });
++    if (enrollment == masterAuthorityRuntimeState.clusterPairEnrollments.end()) return false;
++    const auto operation = std::find_if(masterAuthorityRuntimeState.clusterPairEnrollmentOperations.begin(),
++        masterAuthorityRuntimeState.clusterPairEnrollmentOperations.end(), [&](const auto& value) {
++          return value.operationUUID == enrollment->operationUUID;
++        });
++    if (operation == masterAuthorityRuntimeState.clusterPairEnrollmentOperations.end() || operation->revocationRequested) return false;
++    if (cache.receipt.snapshot.protocolVersion >= ProdigyCousinDiscoverySnapshot::privateContainerVersion &&
++        !clusterPairPrivateDiscoveryActive(cache.receipt.snapshot.pairUUID, cache.receipt.snapshot.rootGeneration,
++            cache.receipt.snapshot.sourceClusterUUID)) return false;
++    if (cache.receipt.snapshot.protocolVersion >= ProdigyCousinDiscoverySnapshot::federationVersion &&
++        !cousinDiscoveryFederationCarrierNegotiated(&machine->neuron, cache.receipt.snapshot.pairUUID,
++            cache.receipt.snapshot.rootGeneration, cache.receipt.snapshot.sourceClusterUUID)) return false;
++    return true;
++  }
++
+   ProdigyCousinDiscoveryResponse queryCousinCounterparts(const ProdigyCousinDiscoveryQuery& query) const
+   {
+     ProdigyCousinDiscoveryResponse response = {};
+@@ -40283,40 +40380,11 @@ public:
+     const int64_t now = Time::msSinceBoot();
+     for (const auto& cache : cousinDiscoveryReceipts)
+     {
+-      if (cache.observedAtMs <= 0 || now - cache.observedAtMs > ProdigyCousinDiscoveryMaximumAgeMs ||
+-          cache.authorityEpoch != masterAuthorityEpoch || cache.nodeUUID == 0) continue;
+-      Machine *machine = nullptr;
+-      for (Machine *candidate : machines) if (candidate && candidate->uuid == cache.nodeUUID) { machine = candidate; break; }
+-      if (!machine || machine->neuron.ioGeneration != cache.ioGeneration ||
+-          !cousinDiscoveryNeuronAuthorized(&machine->neuron) ||
+-          machine->neuron.clusterPairProjectionGeneration != cache.projectionGeneration ||
+-          machine->neuron.clusterPairProjectionAcknowledgedFingerprint != cache.projectionFingerprint) continue;
+-      ProdigyLocalClusterPairControlProjection projection = {}; String fingerprint = {};
+-      if (!buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint) ||
+-          fingerprint != cache.projectionFingerprint ||
+-          std::none_of(projection.credentials.begin(), projection.credentials.end(), [&](const auto& credential) {
+-            return credential.pairUUID == cache.receipt.snapshot.pairUUID &&
+-                credential.rootGeneration == cache.receipt.snapshot.rootGeneration && credential.keyEpoch == cache.receipt.wireEpoch;
+-          })) continue;
+-      const auto enrollment = std::find_if(masterAuthorityRuntimeState.clusterPairEnrollments.begin(),
+-          masterAuthorityRuntimeState.clusterPairEnrollments.end(), [&](const auto& value) {
+-            return value.pairUUID == cache.receipt.snapshot.pairUUID && value.state == ProdigyClusterPairEnrollmentState::active &&
+-                !prodigyClusterPairEnrollmentRootIsZero(value) && value.rootGeneration == cache.receipt.snapshot.rootGeneration &&
+-                value.agreedKeyEpoch == cache.receipt.wireEpoch;
+-          });
+-      if (enrollment == masterAuthorityRuntimeState.clusterPairEnrollments.end()) continue;
+-      const auto operation = std::find_if(masterAuthorityRuntimeState.clusterPairEnrollmentOperations.begin(),
+-          masterAuthorityRuntimeState.clusterPairEnrollmentOperations.end(), [&](const auto& value) {
+-            return value.operationUUID == enrollment->operationUUID;
+-          });
+-      if (operation == masterAuthorityRuntimeState.clusterPairEnrollmentOperations.end() || operation->revocationRequested) continue;
+-      if (cache.receipt.snapshot.protocolVersion == ProdigyCousinDiscoverySnapshot::privateContainerVersion &&
+-          !clusterPairPrivateDiscoveryActive(cache.receipt.snapshot.pairUUID, cache.receipt.snapshot.rootGeneration,
+-              cache.receipt.snapshot.sourceClusterUUID)) continue;
++      if (!cousinDiscoveryReceiptCurrent(cache, now)) continue;
+       for (const auto& record : cache.receipt.snapshot.records)
+       {
+         if (prodigyCousinCounterpartMatchesPermission(record, *source, query.slot,
+-            cache.receipt.snapshot.protocolVersion == ProdigyCousinDiscoverySnapshot::privateContainerVersion))
++            cache.receipt.snapshot.protocolVersion >= ProdigyCousinDiscoverySnapshot::privateContainerVersion))
+         {
+           if (std::any_of(response.records.begin(), response.records.end(), [&](const auto& existing) {
+                 return existing.containerUUID == record.containerUUID &&
+@@ -40369,9 +40437,29 @@ public:
+         container.whiteholes.size() <= prodigyGlobalSingleWriterSiblingMaximumWhiteholes;
+   }
+ 
++  // Federation is the explicit opt-in for all-master sibling fanout.  Do not
++  // infer it from an application ID or from the number of discovered peers:
++  // a retained/manual sibling permission remains a one-destination session.
++  bool federatedAllWriterSiblingPool(const ContainerView& container,
++                                     const ApplicationDeployment& deployment,
++                                     const ProdigyLocalCousinServicePermission& permission) const
++  {
++    const auto& plan = deployment.plan;
++    return plan.isStateful && plan.stateful.writerMode == StatefulWriterMode::allMasters &&
++        plan.stateful.federatedWorkloadUUID != 0 &&
++        container.deploymentID == plan.config.deploymentID() &&
++        permission.purpose == ProdigyCousinServicePurpose::sibling &&
++        permission.localApplicationID == plan.config.applicationID &&
++        permission.localDeploymentID == plan.config.deploymentID() &&
++        permission.logicalWorkloadUUID == plan.stateful.federatedWorkloadUUID &&
++        permission.localCousinServicePrefix == plan.stateful.siblingPrefix &&
++        prodigyFederatedPermissionIsDerived(permission);
++  }
++
+   bool cousinSessionSourceRequest(NeuronView *neuron, uint128_t containerUUID,
+                                  const ProdigyCousinSessionRequest& request, bool ownerDesired = false,
+-                                 const GlobalSingleWriterMember *desiredGlobalSingleWriterCounterpart = nullptr)
++                                 const GlobalSingleWriterMember *desiredGlobalSingleWriterCounterpart = nullptr,
++                                 uint128_t desiredFederatedCounterpartContainerUUID = 0)
+   {
+     if (!weAreMaster || !neuron || !neuron->machine || neuron != &neuron->machine->neuron ||
+         !prodigyCousinSessionRequestValid(request) ||
+@@ -40451,7 +40542,8 @@ public:
+               (session.record.sourceBindingNonce == request.bindingNonce ||
+                (privateRequest && prodigyCousinSessionUsesPrivateContainerEndpoints(session.record) &&
+                 session.record.sourcePermission.permissionUUID == request.permissionUUID && session.record.slot == request.slot &&
+-                (!globalSingleWriterSiblingPool || session.record.destination.containerUUID == desiredGlobalSingleWriterCounterpart->containerUUID))) &&
++                (!globalSingleWriterSiblingPool || session.record.destination.containerUUID == desiredGlobalSingleWriterCounterpart->containerUUID) &&
++                (!federatedAllWriterSibling || session.record.destination.containerUUID == desiredFederatedCounterpartContainerUUID))) &&
+               prodigyCousinSourcePermissionsConflict(*permission, session.record.sourcePermission) &&
+               session.expiresAtMs > Time::msSinceBoot(); })) return false;
+     ProdigyCousinDiscoveryResponse counterparts = queryCousinCounterparts({1, request.permissionUUID, request.slot});
+@@ -40492,6 +40584,7 @@ public:
+         if (globalSingleWriterSiblingPool && (candidate->containerUUID != desiredGlobalSingleWriterCounterpart->containerUUID ||
+             candidate->permission.localClusterUUID != desiredGlobalSingleWriterCounterpart->clusterUUID ||
+             (privateRequest && !candidate->publicAddress.equals(desiredGlobalSingleWriterCounterpart->privateIPv6)))) continue;
++        if (federatedAllWriterSibling && candidate->containerUUID != desiredFederatedCounterpartContainerUUID) continue;
+         if (destination != counterparts.records.end()) {
+           // Legacy callers intentionally retain first-live-counterpart
+           // selection.  The Truth owner supplied an exact membership target,
+@@ -42063,6 +42156,35 @@ public:
+           }
+           continue;
+         }
++        // A federation-derived all-master sibling route is one authenticated
++        // private route per remote writer.  Resolve every destination here,
++        // rather than letting the generic source-request path retain its
++        // legacy first-counterpart selection.  The request receives only an
++        // ID and re-resolves it against the current authenticated receipt.
++        if (privateRoute && federatedAllWriterSiblingPool(*container, *deployment->second, permission)) {
++          const auto counterparts = queryCousinCounterparts({1, permission.permissionUUID, request.slot});
++          if (!counterparts.success) continue;
++          Vector<uint128_t> targeted = {};
++          for (const auto& counterpart : counterparts.records) {
++            if (counterpart.containerUUID == 0 || counterpart.routablePrefixUUID != 0 ||
++                std::find(targeted.begin(), targeted.end(), counterpart.containerUUID) != targeted.end()) continue;
++            targeted.push_back(counterpart.containerUUID);
++            const bool current = std::any_of(cousinSessions.begin(), cousinSessions.end(), [&](const auto& session) {
++              return session.record.sourceContainerUUID == container->uuid &&
++                  session.record.sourcePermission.permissionUUID == permission.permissionUUID &&
++                  session.record.slot == request.slot &&
++                  session.record.destination.containerUUID == counterpart.containerUUID &&
++                  prodigyCousinSessionUsesPrivateContainerEndpoints(session.record) && session.expiresAtMs > now;
++            });
++            if (current || RAND_priv_bytes(reinterpret_cast<unsigned char *>(&request.bindingNonce), sizeof(request.bindingNonce)) != 1 ||
++                request.bindingNonce == 0 ||
++                RAND_priv_bytes(reinterpret_cast<unsigned char *>(&request.requestUUID), sizeof(request.requestUUID)) != 1 ||
++                request.requestUUID == 0) continue;
++            (void)cousinSessionSourceRequest(&container->machine->neuron, container->uuid, request, true,
++                                             nullptr, counterpart.containerUUID);
++          }
++          continue;
++        }
+         if (privateRoute || container->whiteholes.empty()) {
+           if (RAND_priv_bytes(reinterpret_cast<unsigned char *>(&request.bindingNonce), sizeof(request.bindingNonce)) != 1 ||
+               request.bindingNonce == 0) continue;

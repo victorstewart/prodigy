@@ -363,16 +363,42 @@ public:
                  const ProdigyCrossClusterPrivateTunnelBGPDesiredState* state,
                  int gatewayNetworkNamespaceFD)
   {
-    if (state == nullptr || gatewayNetworkNamespaceFD < 0 || !sameDeliveredScope(authority))
+    if (state == nullptr || !sameDeliveredScope(authority))
     { if (pathFaultPaused) clearPaths(); else withdrawAll(); return false; }
+    // Neuron obtains this descriptor from the live gateway immediately before
+    // reconciliation. A transient acquisition failure removes any stale path
+    // and fallback while retaining only the authenticated in-memory scope for
+    // Neuron's tuple-bound retry; authority or scope loss above remains
+    // terminal and clears that scope too.
+    if (gatewayNetworkNamespaceFD < 0) { clearPaths(); return false; }
     ProdigyCrossClusterPrivateTunnelBGPDesiredState resolved = *state;
     Vault::secureClearString(resolved.sessionKey); resolved.sessionKey = deliveredSecret;
     if (!prodigyCrossClusterPrivateTunnelBGPMatchesAuthority(authority, readiness, resolved))
-    { Vault::secureClearString(resolved.sessionKey); if (pathFaultPaused) clearPaths(); else withdrawAll(); return false; }
+    {
+      // A current gateway can briefly lose its authenticated MASQUE receipt
+      // while the authority and the delivered Vault scope remain exact. Keep
+      // that volatile scope for the bounded Neuron retry, but withdraw every
+      // data-plane path until a fresh matching receipt arrives. Authority
+      // withdrawal, malformed authority, or any scope change remains terminal.
+      ProdigyCrossClusterMasqueGatewayReadiness exactReady = {};
+      exactReady.pairUUID = authority.pairUUID; exactReady.localClusterUUID = authority.localClusterUUID;
+      exactReady.localMachineUUID = authority.localMachineUUID; exactReady.keyEpoch = authority.keyGeneration;
+      exactReady.authorityGeneration = authority.pairAuthorityGeneration;
+      exactReady.gatewayGeneration = authority.generation; exactReady.authenticatedMasqueQUICReady = true;
+      auto exactResolved = resolved; exactResolved.masqueReady = true;
+      const bool exactTuple = prodigyCrossClusterPrivateTunnelBGPMatchesAuthority(authority, &exactReady, exactResolved);
+      Vault::secureClearString(exactResolved.sessionKey);
+      Vault::secureClearString(resolved.sessionKey);
+      if (!pathFaultPaused && authority.state == CrossClusterMasqueGatewayState::active &&
+          prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority) && exactTuple)
+      { clearPaths(); return false; }
+      if (pathFaultPaused) clearPaths(); else withdrawAll(); return false;
+    }
     // Only an exact current tuple counts as retained.  A new generation may
     // keep the same pair identity while rotating the peer, key, or local /96;
     // treating that old UPDATE as current would suppress the required replace.
-    const bool currentlyAdvertised = paths.size() == 1 && paths[0].localPrefixAnnounced &&
+    const bool currentlyAdvertised = paths.size() == 1 &&
+        prodigyCrossClusterPrivateTunnelBGPPathUsable(paths[0]) &&
         paths[0].state.sessionKey == deliveredSecret &&
         prodigyCrossClusterPrivateTunnelBGPMatchesAuthority(authority, readiness, paths[0].state);
     ProdigyCrossClusterSiteBGPRoutePlan routePlan = {};
@@ -419,6 +445,11 @@ public:
     return true;
   }
   const Vector<ProdigyCrossClusterPrivateTunnelBGPPath>& desiredPaths(void) const { return paths; }
+  // The credential itself stays exclusively in this runtime owner. A caller
+  // may only ask whether its currently-authoritative tuple still authorizes a
+  // transient transport-start retry.
+  bool deliveredScopeMatchesAuthority(const CrossClusterMasqueGatewayAuthority& authority) const
+  { return sameDeliveredScope(authority); }
   bool hasCrossClusterPathFault(const ProdigyCrossClusterPathFaultRequest& request) const
   { return pathFaultPaused && prodigyCrossClusterPathFaultRequestEqual(pathFaultRequest, request); }
 private:

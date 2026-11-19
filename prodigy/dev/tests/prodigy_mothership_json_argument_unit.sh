@@ -169,74 +169,18 @@ duplicate['apiCredentials']['requiredCredentialNames'] = ['token', 'token']
 cases.append(('duplicate-names', duplicate,
               'apiCredentials.requiredCredentialNames contains duplicate name'))
 
-# Exercise the actual Mothership stateful parser and shared mode validator.
-# A valid global plan stops at missing durable group admission, before RPCs.
-global_plan = copy.deepcopy(plan)
-global_plan['config']['type'] = 'ApplicationType::stateful'
-global_plan['isStateful'] = True
-del global_plan['stateless']
-global_plan['stateful'] = {
-    role + 'Prefix': (42 << 48) | (service << 40) | 1023
-    for role, service in [('client', 9), ('sibling', 11), ('cousin', 12), ('seeding', 13), ('sharding', 14)]
-}
-global_plan['stateful'].update(neverShard=True, writerMode='globalSingleWriter')
-cases.append(('global-app42', global_plan,
-              'deploy failed: global single-writer deployment requires an admitted group before dispatch'))
-local_plan = copy.deepcopy(global_plan)
-local_plan['stateful']['writerMode'] = 'localSingleWriter'
-cases.append(('global-opt-out', local_plan, 'no file exists at containerPath provided'))
-all_masters = copy.deepcopy(global_plan)
-all_masters['stateful']['writerMode'] = 'allMasters'
-cases.append(('all-masters-enum', all_masters, 'no file exists at containerPath provided'))
-federated = copy.deepcopy(all_masters)
-federated['stateful']['federatedWorkloadUUID'] = '0x1'
-cases.append(('federated-all-masters', federated, 'no file exists at containerPath provided'))
-for value, message in [(0, 'stateful.federatedWorkloadUUID requires one nonzero canonical hexadecimal string'),
-                       ('0x0', 'stateful.federatedWorkloadUUID requires one nonzero canonical hexadecimal string'),
-                       ('1', 'stateful.federatedWorkloadUUID requires one nonzero canonical hexadecimal string')]:
-    candidate = copy.deepcopy(all_masters)
-    candidate['stateful']['federatedWorkloadUUID'] = value
-    cases.append(('invalid-federated-' + str(value), candidate, 'deploy failed: ' + message))
-wrong_federated_mode = copy.deepcopy(federated)
-wrong_federated_mode['stateful']['writerMode'] = 'localSingleWriter'
-cases.append(('federated-local-writer', wrong_federated_mode,
-              'deploy failed: federatedWorkloadUUID requires an allMasters stateful plan with one complete local registered role set'))
-wrong_federated_role = copy.deepcopy(federated)
-wrong_federated_role['stateful']['cousinPrefix'] = 0
-cases.append(('federated-missing-role', wrong_federated_role, 'deploy failed: stateful.cousinPrefix must be positive'))
-legacy_plan = copy.deepcopy(global_plan)
-del legacy_plan['stateful']['writerMode']
-legacy_plan['stateful'].update(allMasters=False, globalSingleWriter=True)
-cases.append(('legacy-global-app42', legacy_plan,
-              'deploy failed: global single-writer deployment requires an admitted group before dispatch'))
-for name, flags in [('all-first', {'allMasters': True, 'globalSingleWriter': True}),
-                    ('global-first', {'globalSingleWriter': True, 'allMasters': True})]:
-    candidate = copy.deepcopy(global_plan)
-    del candidate['stateful']['writerMode']
-    candidate['stateful'].update(flags)
-    cases.append((name, candidate, 'deploy failed: stateful.allMasters and globalSingleWriter are mutually exclusive'))
-for field in ('allMasters', 'globalSingleWriter'):
-    candidate = copy.deepcopy(global_plan)
-    candidate['stateful'][field] = False
-    cases.append(('mixed-' + field, candidate, 'deploy failed: stateful.writerMode cannot be combined with legacy writer flags'))
-for value, message in [(True, 'stateful.writerMode requires a string'),
-                       ('unknown', 'stateful.writerMode must be localSingleWriter, allMasters, or globalSingleWriter')]:
-    candidate = copy.deepcopy(global_plan)
-    candidate['stateful']['writerMode'] = value
-    cases.append(('invalid-enum-' + str(value), candidate, 'deploy failed: ' + message))
-invalid_mode = 'deploy failed: globalSingleWriter requires a stateful unsharded single-writer plan with distinct mesh roles and no hostnet or horizontal scalers'
-for name, field, value in [('global-sharded', 'neverShard', False),
-                            ('global-role-collision', 'siblingPrefix', global_plan['stateful']['clientPrefix'])]:
-    candidate = copy.deepcopy(global_plan)
-    candidate['stateful'][field] = value
-    cases.append((name, candidate, invalid_mode))
-wrong_type = copy.deepcopy(legacy_plan)
-wrong_type['stateful']['globalSingleWriter'] = 'true'
-cases.append(('global-bool-required', wrong_type, 'deploy failed: stateful.globalSingleWriter requires a bool'))
-hostnet = copy.deepcopy(global_plan)
-hostnet['useHostNetworkNamespace'] = True
-cases.append(('global-hostnet', hostnet, invalid_mode))
-
+federated = copy.deepcopy(plan)
+federated['config']['type'] = 'ApplicationType::stateful'
+federated['isStateful'] = True
+federated.pop('stateless', None)
+federated['stateful'] = {role+'Prefix': (42<<48)|(service<<40)|1023 for role,service in
+                         [('client',1),('sibling',2),('cousin',3),('seeding',4),('sharding',5)]}
+federated['stateful'].update(allMasters=True, neverShard=True, federatedWorkloadUUID='0x1')
+for bad in ('0x0','1',0):
+    candidate=copy.deepcopy(federated)
+    candidate['stateful']['federatedWorkloadUUID']=bad
+    cases.append(('invalid-federation-'+str(bad),candidate,
+                  'deploy failed: stateful.federatedWorkloadUUID requires one nonzero canonical hexadecimal string'))
 try:
     for name, candidate, expected in cases:
         path = directory / (name + '.json')

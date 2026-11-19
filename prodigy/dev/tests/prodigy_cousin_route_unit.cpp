@@ -3,6 +3,11 @@
 #include <filesystem>
 #include <string>
 
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <prodigy/cousin.route.h>
 #include <prodigy/cousin.federation.h>
 #include <prodigy/cross.cluster.mesh.route.h>
@@ -99,6 +104,45 @@ static ProdigyLocalCousinServicePermission purposePermission(ProdigyCousinServic
     if (statefulServiceGroupOwnerForSlot(slot, groups) == group) { p.slots.insert(slot); break; }
   if (accepted) { p.baselineLogicalCores = 2; p.baselineMemoryMB = 1024; p.baselineStorageMB = 4096; }
   return p;
+}
+
+static void testCousinServicePermissionSingleSlot(TestSuite& suite)
+{
+  bool everySingleSlotPreserved = true;
+  for (uint16_t candidate = 0; candidate < CousinRouteSlotBitmap::slotCount; ++candidate) {
+    ProdigyLocalCousinServicePermission permission = {};
+    permission.slots.insert(candidate);
+    uint16_t slot = uint16_t(0xffff);
+    everySingleSlotPreserved = everySingleSlotPreserved &&
+        prodigyCousinServicePermissionSingleSlot(permission, slot) && slot == candidate;
+  }
+  suite.require(everySingleSlotPreserved, "single_slot_accepts_each_of_1024_slots_exactly");
+
+  ProdigyLocalCousinServicePermission empty = {};
+  uint16_t emptySlot = 0xabcd;
+  suite.require(!prodigyCousinServicePermissionSingleSlot(empty, emptySlot) && emptySlot == 0xabcd,
+      "single_slot_empty_rejection_preserves_caller_slot");
+
+  ProdigyLocalCousinServicePermission sameWord = {};
+  sameWord.slots.insert(67); sameWord.slots.insert(69);
+  uint16_t sameWordSlot = 0xffff;
+  suite.require(!prodigyCousinServicePermissionSingleSlot(sameWord, sameWordSlot) && sameWordSlot == 67,
+      "single_slot_same_word_rejection_preserves_first_slot");
+
+  ProdigyLocalCousinServicePermission separateWords = {};
+  separateWords.slots.insert(127); separateWords.slots.insert(128);
+  uint16_t separateWordsSlot = 0xffff;
+  suite.require(!prodigyCousinServicePermissionSingleSlot(separateWords, separateWordsSlot) && separateWordsSlot == 127,
+      "single_slot_second_word_rejection_preserves_first_slot");
+
+  auto permission = purposePermission(ProdigyCousinServicePurpose::clientAuthority, true, 3, 1, 3);
+  suite.require(prodigyLocalCousinServicePermissionValid(permission),
+      "single_slot_keeps_matching_destination_group_authorized");
+  const uint16_t wrongGroup = 2;
+  permission.destinationShardGroup = wrongGroup;
+  permission.authorizedService = MeshServices::constrainPrefixToGroup(permission.peerCousinServicePrefix, wrongGroup);
+  suite.require(!prodigyLocalCousinServicePermissionValid(permission),
+      "single_slot_keeps_destination_group_owner_validation");
 }
 
 static std::string purposePermissionJSON(ProdigyLocalCousinServicePermission p)
@@ -368,15 +412,6 @@ static void testFederatedDerivation(TestSuite& suite)
         prodigyFederatedDeriveCousinRoute(permissions, counterpart, 7, 11, 3000, 60000,
             &withdrawn, CousinRouteState::active, fresh) && fresh.routeUUID != route.routeUUID && fresh.generation == 1,
         "federation_withdraws_without_counterpart_and_rejoins_as_fresh_incarnation");
-    CousinRouteRecord renewed = {}, retiredAgain = {}, third = {};
-    suite.require(prodigyFederatedDeriveCousinRoute(permissions, counterpart, 7, 11, 4000, 60000,
-        &fresh, CousinRouteState::active, renewed, fresh.routeUUID) &&
-        renewed.generation == fresh.generation + 1 && cousinRouteTransitionAllowed(fresh, renewed) &&
-        prodigyFederatedDeriveCousinRouteWithdrawal(renewed, 5000, CousinRouteState::withdrawn, retiredAgain) &&
-        prodigyFederatedDeriveCousinRoute(permissions, counterpart, 7, 11, 6000, 60000,
-            &retiredAgain, CousinRouteState::active, third, retiredAgain.routeUUID) &&
-        third.routeUUID != renewed.routeUUID && third.routeUUID != route.routeUUID && third.generation == 1,
-        "federation_returning_donor_can_renew_and_return_again");
     auto replaced = counterpart; ++replaced.containerUUID;
     CousinRouteRecord replacement = {};
     suite.require(prodigyFederatedDeriveCousinRoute(permissions, replaced, 7, 11, 1000, 60000,
@@ -413,6 +448,7 @@ static void testFederatedDerivation(TestSuite& suite)
 int main(void)
 {
   TestSuite suite;
+  testCousinServicePermissionSingleSlot(suite);
 #ifdef __linux__
   if (std::getenv("PRODIGY_TEST_PRIVATE_BGP_HOP_LIMIT_ONLY") != nullptr)
   {
@@ -440,6 +476,32 @@ int main(void)
     suite.require(mapping != MeshRegistry::serviceMappings.end() && mapping->second == canonical &&
         roles.seeding == MeshServices::constrainPrefixToGroup(canonical, 0) && canonical != legacy,
         "graph_symbolic_seeding_mapping_matches_canonical_plan_role_not_legacy_slot3");
+  }
+  for (uint16_t app : {MeshRegistry::Hot::applicationID, MeshRegistry::Cold::applicationID}) {
+    auto peer = validLocalCousinPermission();
+    peer.protocolVersion = ProdigyLocalCousinServicePermission::purposeVersion;
+    peer.localHalf = CousinRouteHalf::source;
+    peer.purpose = ProdigyCousinServicePurpose::statefulCousin;
+    peer.localApplicationID = peer.peerApplicationID = app;
+    StatefulTopology ordinary = {};
+    ordinary.servingMode = StatefulTopologyServingMode::serve;
+    auto admits = [&](ContainerState state, bool ready, bool privatePeer) {
+      return prodigyCousinSourceContainerStateEligible(peer, state, ready, ordinary, privatePeer);
+    };
+    suite.require(admits(ContainerState::scheduled, true, true),
+        "ordinary_private_kv_writer_can_open_change_stream_before_seed");
+    suite.require(!admits(ContainerState::scheduled, false, true) && !admits(ContainerState::scheduled, true, false) &&
+        !admits(ContainerState::destroying, true, true), "kv_bootstrap_requires_live_private_runtime");
+    peer.peerApplicationID = MeshRegistry::Radar::applicationID;
+    suite.require(!admits(ContainerState::scheduled, true, true), "kv_bootstrap_rejects_cross_store");
+    peer.localApplicationID = peer.peerApplicationID;
+    suite.require(!admits(ContainerState::scheduled, true, true), "graph_cannot_use_kv_bootstrap_permission");
+    peer.localApplicationID = peer.peerApplicationID = app;
+    peer.localHalf = CousinRouteHalf::destination;
+    suite.require(!admits(ContainerState::scheduled, true, true), "kv_bootstrap_requires_source_half");
+    peer.localHalf = CousinRouteHalf::source;
+    peer.protocolVersion = 1;
+    suite.require(!admits(ContainerState::scheduled, true, true), "kv_bootstrap_rejects_legacy_permission");
   }
   for (uint32_t version : {1u, 2u}) {
     auto old = validLocalCousinPermission(); old.protocolVersion = version;
@@ -554,6 +616,16 @@ int main(void)
     suite.require(prodigyCousinSourceContainerStateEligible(source, ContainerState::scheduled, true, catchup) ==
         (purpose == ProdigyCousinServicePurpose::clientAuthority),
         "prehealthy_writer_cannot_bypass_graph_source_gate");
+    if (purpose == ProdigyCousinServicePurpose::seeding || purpose == ProdigyCousinServicePurpose::sibling) {
+      suite.require(prodigyCousinSourceContainerStateEligible(source, ContainerState::scheduled, true, catchup, true),
+          "runtime_ready_private_writer_can_join_seed_and_replication_peers");
+      auto wrongPeer = source;
+      ++wrongPeer.peerApplicationID;
+      suite.require(!prodigyCousinSourceContainerStateEligible(wrongPeer, ContainerState::scheduled, true, catchup, true),
+          "private_writer_cannot_join_different_application");
+      suite.require(!prodigyCousinSourceContainerStateEligible(source, ContainerState::scheduled, false, catchup, true),
+          "private_writer_waits_for_runtime_readiness");
+    }
     if (purpose == ProdigyCousinServicePurpose::clientAuthority) {
       suite.require(prodigyCousinSourceContainerStateEligible(source, ContainerState::crashedRestarting, true, catchup),
           "client_authority_runtime_ready_restart_is_eligible");
@@ -1556,9 +1628,88 @@ int main(void)
                 "private_tunnel_bgp_admits_exact_delivered_vault_secret");
   gatewayReadiness.authenticatedMasqueQUICReady = false;
   suite.require(!privateRuntime.reconcile(gateway, &gatewayReadiness, &privateBGP, -1) &&
-                    privateRuntime.desiredPaths().empty(),
-                "private_tunnel_bgp_withdraws_on_readiness_loss");
+                    privateRuntime.desiredPaths().empty() && !privateRuntime.empty(),
+                "private_tunnel_bgp_readiness_loss_withdraws_paths_but_retains_current_volatile_scope");
   gatewayReadiness.authenticatedMasqueQUICReady = true;
+
+#ifdef __linux__
+  auto installCurrentPrivateScope = [&](NeuronPrivateTunnelBGPRuntime& runtime) {
+    ProdigyPairPrivateBGPSecretDeliveryResponse retrySecret = {};
+    retrySecret.accepted = true; retrySecret.scope.pairUUID = gateway.pairUUID;
+    retrySecret.scope.operationUUID = gateway.pairOperationUUID;
+    retrySecret.scope.keyEpoch = gateway.keyGeneration; retrySecret.scope.tunnelSlot = gateway.tunnelSlot;
+    retrySecret.scope.clusterUUID = gateway.localClusterUUID; retrySecret.scope.machineUUID = gateway.localMachineUUID;
+    retrySecret.scope.authorityGeneration = gateway.pairAuthorityGeneration;
+    retrySecret.scope.gatewayGeneration = gateway.generation; retrySecret.credential = privateSessionKey;
+    return runtime.installDeliveredSecret(retrySecret);
+  };
+  // Each path uses a fresh delivered scope, so a terminal decision cannot be
+  // masked by a preceding retained retry.
+  const int readinessTestNamespace = ::open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
+  suite.require(readinessTestNamespace >= 0, "private_tunnel_bgp_opens_readiness_fixture_descriptor");
+  if (readinessTestNamespace >= 0) {
+    NeuronPrivateTunnelBGPRuntime nullReadinessRuntime = {};
+    suite.require(installCurrentPrivateScope(nullReadinessRuntime) &&
+                      !nullReadinessRuntime.reconcile(gateway, nullptr, &privateBGP, readinessTestNamespace) &&
+                      nullReadinessRuntime.desiredPaths().empty() && !nullReadinessRuntime.empty(),
+                  "private_tunnel_bgp_null_readiness_retains_exact_retry_scope");
+
+    NeuronPrivateTunnelBGPRuntime mismatchedReceiptRuntime = {};
+    auto mismatchedReceipt = gatewayReadiness;
+    ++mismatchedReceipt.gatewayGeneration;
+    suite.require(installCurrentPrivateScope(mismatchedReceiptRuntime) &&
+                      !mismatchedReceiptRuntime.reconcile(gateway, &mismatchedReceipt, &privateBGP,
+                                                           readinessTestNamespace) &&
+                      mismatchedReceiptRuntime.desiredPaths().empty() && !mismatchedReceiptRuntime.empty(),
+                  "private_tunnel_bgp_mismatched_receipt_retains_exact_retry_scope");
+
+    NeuronPrivateTunnelBGPRuntime mismatchedDesiredRuntime = {};
+    auto mismatchedDesired = privateBGP;
+    mismatchedDesired.peerInsideIPv6 = IPAddress("fd5a:4d53::3", true);
+    suite.require(installCurrentPrivateScope(mismatchedDesiredRuntime) &&
+                      !mismatchedDesiredRuntime.reconcile(gateway, nullptr, &mismatchedDesired,
+                                                           readinessTestNamespace) &&
+                      mismatchedDesiredRuntime.empty(),
+                  "private_tunnel_bgp_mismatched_desired_tuple_wipes_retry_scope");
+
+    NeuronPrivateTunnelBGPRuntime withdrawnAuthorityRuntime = {};
+    auto invalidatedAuthority = gateway;
+    invalidatedAuthority.state = CrossClusterMasqueGatewayState::withdrawn;
+    suite.require(installCurrentPrivateScope(withdrawnAuthorityRuntime) &&
+                      !withdrawnAuthorityRuntime.reconcile(invalidatedAuthority, nullptr, &privateBGP,
+                                                           readinessTestNamespace) && withdrawnAuthorityRuntime.empty(),
+                  "private_tunnel_bgp_authority_withdrawal_wipes_retry_scope");
+    ::close(readinessTestNamespace);
+  }
+#endif
+
+  // A connector may briefly lack a usable gateway namespace during recovery.
+  // Keep the exact delivered scope in its existing volatile owner so Neuron
+  // can retry with a fresh descriptor; a changed authority remains ineligible.
+  NeuronPrivateTunnelBGPRuntime startupRetryRuntime = {};
+  ProdigyPairPrivateBGPSecretDeliveryResponse startupRetrySecret = {};
+  startupRetrySecret.accepted = true;
+  startupRetrySecret.scope.pairUUID = gateway.pairUUID;
+  startupRetrySecret.scope.operationUUID = gateway.pairOperationUUID;
+  startupRetrySecret.scope.keyEpoch = gateway.keyGeneration;
+  startupRetrySecret.scope.tunnelSlot = gateway.tunnelSlot;
+  startupRetrySecret.scope.clusterUUID = gateway.localClusterUUID;
+  startupRetrySecret.scope.machineUUID = gateway.localMachineUUID;
+  startupRetrySecret.scope.authorityGeneration = gateway.pairAuthorityGeneration;
+  startupRetrySecret.scope.gatewayGeneration = gateway.generation;
+  startupRetrySecret.credential = privateSessionKey;
+  suite.require(startupRetryRuntime.installDeliveredSecret(startupRetrySecret) &&
+                    !startupRetryRuntime.reconcile(gateway, &gatewayReadiness, &privateBGP, -1) &&
+                    startupRetryRuntime.desiredPaths().empty() &&
+                    !startupRetryRuntime.empty(),
+                "private_tunnel_bgp_transient_namespace_failure_retains_exact_volatile_scope_for_retry");
+  auto retryStaleAuthority = gateway;
+  ++retryStaleAuthority.generation;
+  suite.require(!startupRetryRuntime.reconcile(retryStaleAuthority, &gatewayReadiness,
+                                                   &privateBGP, -1) && startupRetryRuntime.empty(),
+                "private_tunnel_bgp_transient_retry_rejects_changed_authority_scope");
+  if (std::getenv("PRODIGY_TEST_PRIVATE_BGP_STARTUP_RETRY_ONLY") != nullptr)
+    return suite.failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 
   ProdigyCrossClusterAuthenticatedOverlayUnderlay underlay = {};
   underlay.pairUUID = mesh.pairUUID;
@@ -1693,6 +1844,34 @@ int main(void)
   suite.require(slotCoverageIsExact(allSlots, 2), "all_slots_assign_once_with_two_groups");
   suite.require(slotCoverageIsExact(allSlots, 3), "all_slots_assign_once_with_three_groups");
   suite.require(slotCoverageIsExact(allSlots, 7), "all_slots_assign_once_with_seven_groups");
+  CousinRouteSlotBitmap sparseSlots = {};
+  for (uint16_t slot : {uint16_t(0), uint16_t(63), uint16_t(64), uint16_t(511), uint16_t(1001)}) sparseSlots.insert(slot);
+  bool sparseOwnershipMatchesExhaustive = true;
+  bool denseOwnershipMatchesExhaustive = true;
+  for (uint16_t groups : {uint16_t(1), uint16_t(2), uint16_t(3), uint16_t(7)})
+    for (uint16_t group = 0; group < groups; ++group)
+    {
+      sparseOwnershipMatchesExhaustive = sparseOwnershipMatchesExhaustive &&
+          cousinRouteSlotsOwnedByGroup(sparseSlots, group, groups) == slotsOwnedBy(group, groups, sparseSlots);
+      denseOwnershipMatchesExhaustive = denseOwnershipMatchesExhaustive &&
+          cousinRouteSlotsOwnedByGroup(allSlots, group, groups) == slotsOwnedBy(group, groups, allSlots);
+    }
+  suite.require(sparseOwnershipMatchesExhaustive && denseOwnershipMatchesExhaustive &&
+                cousinRouteSlotsOwnedByGroup(allSlots, 0, 0).empty() &&
+                cousinRouteSlotsOwnedByGroup(allSlots, 7, 7).empty(),
+                "slot_intersection_matches_exhaustive_for_sparse_dense_and_invalid_groups");
+  auto exactOwnedCounterpart = discovery.records[0];
+  exactOwnedCounterpart.ownedSlots = cousinRouteSlotsOwnedByGroup(exactOwnedCounterpart.permission.slots,
+      exactOwnedCounterpart.shardGroup, exactOwnedCounterpart.shardGroups);
+  suite.require(prodigyCousinCounterpartValid(exactOwnedCounterpart), "sparse_counterpart_accepts_exact_owned_slots");
+  auto missingOwnedCounterpart = exactOwnedCounterpart;
+  for (uint16_t slot = 0; slot < nStatefulServiceGroupSlots; ++slot)
+    if (missingOwnedCounterpart.ownedSlots.contains(slot)) { missingOwnedCounterpart.ownedSlots.words[slot / 64] &= ~(uint64_t(1) << (slot % 64)); break; }
+  suite.require(!prodigyCousinCounterpartValid(missingOwnedCounterpart), "sparse_counterpart_rejects_missing_owned_slot");
+  auto extraOwnedCounterpart = exactOwnedCounterpart;
+  for (uint16_t slot = 0; slot < nStatefulServiceGroupSlots; ++slot)
+    if (!extraOwnedCounterpart.ownedSlots.contains(slot)) { extraOwnedCounterpart.ownedSlots.insert(slot); break; }
+  suite.require(!prodigyCousinCounterpartValid(extraOwnedCounterpart), "sparse_counterpart_rejects_extra_owned_slot");
 
   CousinRouteRecord prefixMismatch = route;
   CousinRouteRecord privateRoute = route;
@@ -2083,22 +2262,11 @@ int main(void)
   suite.require(!mothershipPairControlServiceTransitsValid(invalidTransits, pairIntent.firstClusterUUID, pairIntent.secondClusterUUID),
                 "pair_control_transits_reject_duplicate_direction");
   invalidTransits = {reverseTransit, serviceTransit};
-  suite.require(mothershipPairControlServiceTransitsValid(invalidTransits, pairIntent.firstClusterUUID, pairIntent.secondClusterUUID),
-                "pair_control_transits_preserve_any_admission_order");
+  suite.require(!mothershipPairControlServiceTransitsValid(invalidTransits, pairIntent.firstClusterUUID, pairIntent.secondClusterUUID),
+                "pair_control_transits_reject_noncanonical_direction_order");
   invalidTransits = transits; invalidTransits.push_back(serviceTransit);
   suite.require(!mothershipPairControlServiceTransitsValid(invalidTransits, pairIntent.firstClusterUUID, pairIntent.secondClusterUUID),
-                "pair_control_transits_reject_duplicate_flow");
-  auto concurrentTransit = serviceTransit; ++concurrentTransit.sourceTCPPort;
-  Vector<MothershipPairControlServiceTransit> concurrentTransits = {serviceTransit, reverseTransit, concurrentTransit};
-  suite.require(mothershipPairControlServiceTransitsValid(concurrentTransits, pairIntent.firstClusterUUID, pairIntent.secondClusterUUID),
-                "pair_control_transits_allow_distinct_concurrent_source_bindings");
-  String concurrentReceipt;
-  for (const auto& transit : concurrentTransits) {
-    String line; mothershipPairControlBoundaryPreparedReceipt(controlBoundary, line, &transit); concurrentReceipt.append(line);
-  }
-  suite.require(mothershipPairControlBoundaryPreparedReceiptValid(controlBoundary, concurrentReceipt, concurrentTransits) &&
-                !mothershipPairControlBoundaryPreparedReceiptValid(controlBoundary, concurrentReceipt, transits),
-                "pair_control_receipt_requires_every_exact_admitted_flow");
+                "pair_control_transits_reject_more_than_two_directions");
   Vector<ClusterPairControlEndpoint> numericOrder = controlBoundary.firstEndpoints;
   numericOrder.push_back(validPairEndpoint(pairIntent.firstClusterUUID, 0x906, 16));
   String endpointCSV = {};
@@ -2286,8 +2454,8 @@ int main(void)
   suite.require(!mothershipPairControlBoundaryPreparedReceiptValid(controlBoundary, badReceipts, transits),
                 "pair_control_receipt_rejects_extra_direction_receipt");
   badReceipts = reverseReceipt; badReceipts.append(serviceReceipt);
-  suite.require(mothershipPairControlBoundaryPreparedReceiptValid(controlBoundary, badReceipts, transits),
-                "pair_control_receipt_accepts_exact_flows_in_any_admission_order");
+  suite.require(!mothershipPairControlBoundaryPreparedReceiptValid(controlBoundary, badReceipts, transits),
+                "pair_control_receipt_rejects_reordered_direction_receipts");
   MothershipPairControlServiceTransit receiptChangedTransit = serviceTransit;
   receiptChangedTransit.sourceTCPPort++;
   suite.require(!mothershipPairControlBoundaryPreparedReceiptValid(controlBoundary, serviceReceipt, &receiptChangedTransit),
@@ -2321,7 +2489,7 @@ int main(void)
                                                                             pairRecorded, &failure),
                   "pair_control_service_transit_exact_retry_is_idempotent");
     MothershipPairControlServiceTransit changedServiceTransit = serviceTransit;
-    changedServiceTransit.sourcePermissionUUID++;
+    changedServiceTransit.destinationTCPPort++;
     suite.require(!pairRegistry.recordClusterPairTestControlServiceTransit(pairIntent.operationUUID, changedServiceTransit,
                                                                              pairRecorded, &failure),
                   "pair_control_service_transit_rejects_changed_immutable_tuple");
@@ -2379,13 +2547,6 @@ int main(void)
       String bytes = currentBytes.substr(0, cut, Copy::yes);
       suite.require(!BitseryEngine::deserializeSafe(bytes, truncated), "pair_control_service_set_rejects_truncated_wire");
     }
-    suite.require(pairRegistry.recordClusterPairTestControlServiceTransit(pairIntent.operationUUID, concurrentTransit, pairRecorded, &failure) &&
-                  pairRecorded.testControlServiceTransits.size() == 3 &&
-                  mothershipPairControlServiceTransitEqual(pairRecorded.testControlServiceTransits[0], serviceTransit),
-                  "pair_control_source_pool_admission_preserves_original_flow");
-    suite.require(pairRegistry.recordClusterPairTestControlServiceTransit(pairIntent.operationUUID, concurrentTransit, pairRecorded, &failure) &&
-                  pairRecorded.testControlServiceTransits.size() == 3,
-                  "pair_control_source_pool_retry_is_idempotent");
     currentBytes[0] = 255;
     MothershipClusterPairEnrollmentIntent unsupported = {};
     suite.require(!BitseryEngine::deserializeSafe(currentBytes, unsupported) || !mothershipClusterPairEnrollmentIntentValid(unsupported),

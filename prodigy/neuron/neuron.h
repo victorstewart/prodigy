@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cerrno>
+#include <algorithm>
 #include <services/debug.h>
 #include <chrono>
 #include <exception>
@@ -124,6 +125,11 @@ protected:
     // reconciler instead of inferring absence from cleared desired-state bits.
     bool privateBGPFallbackRemovalPending = false;
     std::unique_ptr<NeuronPrivateTunnelBGPRuntime> privateTunnelBGP;
+    // A failed first connector construction owns neither a BGPHub peer nor its
+    // reconnect timer. Keep only a tuple-bound retry intent here; the Vault
+    // credential remains in privateTunnelBGP and is never serialized.
+    bool privateBGPStartupRetryPending = false;
+    uint32_t privateBGPStartupRetryAttempts = 0;
     ProdigyCrossClusterPathFaultRequest faultLease = {};
     ProdigyCrossClusterPathFaultRequest completedFaultLease = {};
     bool faultLeaseActive = false, faultResumeAcknowledged = false;
@@ -425,6 +431,8 @@ protected:
   // receipt arrival, is the local proof that MASQUE still owns the route.
   Vector<std::unique_ptr<CrossClusterMasqueGatewayReadinessCarrier>> crossClusterMasqueGatewayReadinessCarriers;
   bytell_hash_map<uint128_t, CrossClusterMasqueGatewayReadinessCarrier *> activeCrossClusterMasqueGatewayReadinessCarriers;
+  TimeoutPacket privateBGPStartupRetryTick = {};
+  bool privateBGPStartupRetryQueued = false;
   std::unique_ptr<Switchboard> switchboard;
   std::unique_ptr<EthDevice> additionalIngressEth;
   std::unique_ptr<EthDevice> privateOverlayEth;
@@ -533,6 +541,11 @@ protected:
   bool bgpIPv6ReadinessRetryQueued = false;
   uint32_t bgpIPv6ReadinessRetryAttempts = 0;
   uint64_t bgpIPv6ReadinessRetryPendingGeneration = 0;
+  // A missing pair is terminal for a cold retained gateway only after the
+  // current authenticated Brain stream has supplied its complete authority
+  // snapshot.  Before then, state upload and authority delivery may arrive in
+  // either order.
+  uint64_t crossClusterMasqueGatewayAuthorityProjectionGeneration = 0;
   bytell_hash_map<uint128_t, std::unique_ptr<StateUploadRestoreOperation>> pendingStateUploadRestores;
   constexpr static uint32_t maximumPendingStateUploadRestores = 64;
   // An authenticated state upload may arrive while the prior control
@@ -1119,14 +1132,30 @@ protected:
     return converged;
   }
 
-  bool syncSwitchboardBalancerOverlayRoutingProgram(void)
+  bool syncSwitchboardBalancerOverlayRoutingProgram(bool detachedBoundaryRouterIsComplete = false)
   {
     if (switchboard == nullptr)
     {
       return false;
     }
 
-    return prodigySyncOverlayEgressRoutingProgram(switchboard->boundaryRouterProgram(),
+    BPFProgram *boundaryRouter = switchboard->boundaryRouterProgram();
+    if (boundaryRouter == nullptr && detachedBoundaryRouterIsComplete)
+    {
+      // A successful last-consumer detach releases the boundary program and
+      // its maps.  The maps cannot be reconciled after that release, so clear
+      // their mirrors rather than retaining IDs from the destroyed program.
+      installedBalancerOverlayPrefixes4 = {};
+      installedBalancerOverlayPrefixes6 = {};
+      installedBalancerOverlayRouteKeysFull = {};
+      installedBalancerOverlayRouteKeysLow8 = {};
+      installedBalancerOverlaySiteRouteSets = {};
+      installedBalancerHostedIngressRouteKeys4 = {};
+      installedBalancerHostedIngressRouteKeys6 = {};
+      return true;
+    }
+
+    return prodigySyncOverlayEgressRoutingProgram(boundaryRouter,
                                                   overlayRoutingConfig,
                                                   installedBalancerOverlayPrefixes4,
                                                   installedBalancerOverlayPrefixes6,
@@ -1137,7 +1166,7 @@ protected:
                                                   installedBalancerHostedIngressRouteKeys6);
   }
 
-  bool syncOverlayRoutingPrograms(void)
+  bool syncOverlayRoutingPrograms(bool detachedBoundaryRouterIsComplete = false)
   {
     bool converged = prodigySyncOverlayEgressRoutingProgram(tcx_ingress_program,
                                            overlayRoutingConfig,
@@ -1164,7 +1193,7 @@ protected:
                                            installedHostedIngressRouteKeys4,
                                            installedHostedIngressRouteKeys6) && converged;
 
-    converged = syncSwitchboardBalancerOverlayRoutingProgram() && converged;
+    converged = syncSwitchboardBalancerOverlayRoutingProgram(detachedBoundaryRouterIsComplete) && converged;
     converged = syncContainerOverlayRoutingPrograms() && converged;
     return converged;
   }
@@ -1480,6 +1509,101 @@ protected:
     }
   }
 
+  template <typename Map>
+  static void canonicalizeContainerPlanIdentityMap(Map& map)
+  {
+    Vector<typename Map::value_type> entries = {};
+    entries.reserve(map.size());
+    for (const auto& entry : map)
+    {
+      entries.push_back(entry);
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto& left, const auto& right) {
+      return left.first < right.first;
+    });
+
+    Map canonical = {};
+    canonical.reserve(entries.size());
+    for (auto& entry : entries)
+    {
+      canonical.emplace(std::move(entry.first), std::move(entry.second));
+    }
+    map = std::move(canonical);
+  }
+
+  static void canonicalizeContainerPlanIdentityCapabilities(bytell_hash_set<int>& capabilities)
+  {
+    Vector<int> entries = {};
+    entries.reserve(capabilities.size());
+    for (const int capability : capabilities)
+    {
+      entries.push_back(capability);
+    }
+    std::sort(entries.begin(), entries.end());
+
+    bytell_hash_set<int> canonical = {};
+    canonical.reserve(entries.size());
+    for (const int capability : entries)
+    {
+      canonical.insert(capability);
+    }
+    capabilities = std::move(canonical);
+  }
+
+  static bool subscriptionPairingIdentityLess(const SubscriptionPairing& left,
+                                              const SubscriptionPairing& right)
+  {
+    if (left.address != right.address) return left.address < right.address;
+    if (left.service != right.service) return left.service < right.service;
+    if (left.port != right.port) return left.port < right.port;
+    return left.secret < right.secret;
+  }
+
+  static bool advertisementPairingIdentityLess(const AdvertisementPairing& left,
+                                               const AdvertisementPairing& right)
+  {
+    if (left.address != right.address) return left.address < right.address;
+    if (left.service != right.service) return left.service < right.service;
+    return left.secret < right.secret;
+  }
+
+  static void canonicalizeContainerPlanIdentity(ContainerPlan& plan)
+  {
+    plan.system.clearGatewayLaunchMetadata();
+    canonicalizeContainerPlanIdentityCapabilities(plan.config.capabilities);
+    canonicalizeContainerPlanIdentityMap(plan.subscriptions);
+    canonicalizeContainerPlanIdentityMap(plan.advertisements);
+    canonicalizeContainerPlanIdentityMap(plan.subscriptionPairings.map);
+    canonicalizeContainerPlanIdentityMap(plan.advertisementPairings.map);
+    for (auto& [service, pairings] : plan.subscriptionPairings.map)
+    {
+      (void)service;
+      std::sort(pairings.begin(), pairings.end(), subscriptionPairingIdentityLess);
+    }
+    for (auto& [service, pairings] : plan.advertisementPairings.map)
+    {
+      (void)service;
+      std::sort(pairings.begin(), pairings.end(), advertisementPairingIdentityLess);
+    }
+  }
+
+  static bool serializeCanonicalContainerPlanIdentity(String& identity, const ContainerPlan& plan)
+  {
+    ContainerPlan canonical = plan;
+    canonicalizeContainerPlanIdentity(canonical);
+    return BitseryEngine::serialize(identity, canonical);
+  }
+
+  static bool serializeCanonicalContainerLaunchReplayIdentity(
+      String& identity, const ContainerPlan& plan, const NeuronContainerMetricPolicy& metricPolicy)
+  {
+    NeuronContainerBootstrap bootstrap = {};
+    bootstrap.plan = plan;
+    bootstrap.metricPolicy = metricPolicy;
+    canonicalizeContainerPlanIdentity(bootstrap.plan);
+    return BitseryEngine::serialize(identity, bootstrap) && identity.size() != 0;
+  }
+
   bool queuePendingContainerLaunchReplay(ContainerPlan plan,
                                          NeuronContainerMetricPolicy metricPolicy)
   {
@@ -1489,20 +1613,17 @@ protected:
       return false;
     }
     String pendingIdentity = {};
-    if (!BitseryEngine::serialize(pendingIdentity, pending->second))
+    if (!serializeCanonicalContainerPlanIdentity(pendingIdentity, pending->second))
     {
       return false;
     }
     String replayIdentity = {};
-    NeuronContainerBootstrap bootstrap = {};
-    bootstrap.plan = plan;
-    bootstrap.metricPolicy = metricPolicy;
-    if (!BitseryEngine::serialize(replayIdentity, bootstrap) || replayIdentity.size() == 0)
+    if (!serializeCanonicalContainerLaunchReplayIdentity(replayIdentity, plan, metricPolicy))
     {
       return false;
     }
     String suppliedPlanIdentity = {};
-    if (!BitseryEngine::serialize(suppliedPlanIdentity, plan) || suppliedPlanIdentity != pendingIdentity)
+    if (!serializeCanonicalContainerPlanIdentity(suppliedPlanIdentity, plan) || suppliedPlanIdentity != pendingIdentity)
     {
       return false;
     }
@@ -3322,6 +3443,9 @@ protected:
       runtime->completedFaultLease = {};
     }
     runtime->faultLease = control.request; runtime->faultLeaseActive = true;
+    // A deliberate path fault is a terminal fence for startup retries. The
+    // existing fault recovery owns any later, authenticated BGP restoration.
+    cancelPrivateBGPStartupRetry(*runtime);
     carrier->faultDeadlineNs = runtime->faultMonotonicDeadlineNs;
     carrier->faultControl = control; carrier->faultFrame = frame; carrier->faultFramePending = true;
     if (control.action == ProdigyCrossClusterPathFaultGatewayAction::pause)
@@ -3493,6 +3617,7 @@ protected:
         ensureSwitchboard()->closeWormholesToContainer(generateLocalContainerID(it->second->plan.fragment));
       removeCrossClusterMasqueGatewayListener(runtime->systemContainerUUID);
     }
+    cancelPrivateBGPStartupRetry(*runtime);
     runtime->gatewayBootstrap.reset();
     runtime->pendingLaunch.reset();
     runtime->faultLease = {}; runtime->completedFaultLease = {};
@@ -3552,6 +3677,10 @@ protected:
     if (newPairs > CrossClusterMasqueGatewayRuntime::maximumAuthoritiesPerMachine ||
         selected.size() > CrossClusterMasqueGatewayRuntime::maximumAuthoritiesPerMachine)
       return false;
+    // A later local reconciliation can still reject a live runtime (for
+    // example while rebuilding its Switchboard bindings).  From this first
+    // mutation onward the old snapshot is no longer a complete description.
+    crossClusterMasqueGatewayAuthorityProjectionGeneration = 0;
     // Retire absent pairs only after the complete replacement snapshot has
     // passed its advance/slot checks, leaving capacity for a two-pair swap.
     for (auto& runtime : crossClusterMasqueGatewayRuntimes)
@@ -3595,6 +3724,7 @@ protected:
       runtime.authority = {};
     }
     reconcileCrossClusterPrivateBGPSwitchboardFallback();
+    crossClusterMasqueGatewayAuthorityProjectionGeneration = containerLaunchControlGeneration;
     // stateUpload can arrive before the typed gateway authority. The retained
     // process remains fenced in that ordering; the completed authoritative
     // snapshot is the event that makes an exact local record retryable.
@@ -3728,6 +3858,65 @@ protected:
     return true;
   }
 
+  static uint32_t privateBGPStartupRetryDelayMs(uint32_t attempts)
+  {
+    constexpr uint32_t initialDelayMs = 1'000;
+    constexpr uint32_t maximumDelayMs = 60'000;
+    if (attempts >= 6) return maximumDelayMs;
+    return initialDelayMs << attempts;
+  }
+
+  bool privateBGPStartupRetryEligible(const CrossClusterMasqueGatewayRuntime& runtime) const
+  {
+    return runtime.privateTunnelBGP != nullptr &&
+        runtime.privateTunnelBGP->deliveredScopeMatchesAuthority(runtime.authority) &&
+        runtime.systemPlanAdmitted && runtime.systemContainerUUID != 0 &&
+        !runtime.faultLeaseActive &&
+        prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(runtime.authority) &&
+        runtime.authority.state == CrossClusterMasqueGatewayState::active &&
+        prodigyCrossClusterMasqueGatewayReady(runtime.authority, &runtime.readiness);
+  }
+
+  void cancelPrivateBGPStartupRetry(CrossClusterMasqueGatewayRuntime& runtime)
+  {
+    runtime.privateBGPStartupRetryPending = false;
+    runtime.privateBGPStartupRetryAttempts = 0;
+  }
+
+  void schedulePrivateBGPStartupRetry(CrossClusterMasqueGatewayRuntime& runtime)
+  {
+    if (!privateBGPStartupRetryEligible(runtime))
+    {
+      cancelPrivateBGPStartupRetry(runtime);
+      return;
+    }
+    runtime.privateBGPStartupRetryPending = true;
+    if (privateBGPStartupRetryQueued) return;
+    privateBGPStartupRetryTick.clear();
+    privateBGPStartupRetryTick.originator = this;
+    privateBGPStartupRetryTick.setTimeoutMs(
+        privateBGPStartupRetryDelayMs(runtime.privateBGPStartupRetryAttempts));
+    if (runtime.privateBGPStartupRetryAttempts != UINT32_MAX)
+      ++runtime.privateBGPStartupRetryAttempts;
+    privateBGPStartupRetryQueued = true;
+    Ring::queueTimeout(&privateBGPStartupRetryTick);
+  }
+
+  void servicePrivateBGPStartupRetry(void)
+  {
+    for (auto& runtime : crossClusterMasqueGatewayRuntimes)
+    {
+      if (!runtime.privateBGPStartupRetryPending) continue;
+      runtime.privateBGPStartupRetryPending = false;
+      if (!privateBGPStartupRetryEligible(runtime))
+      {
+        cancelPrivateBGPStartupRetry(runtime);
+        continue;
+      }
+      (void)reconcileCrossClusterMasqueGatewayBGP(runtime);
+    }
+  }
+
   bool restoreExpiredCrossClusterPathFault(CrossClusterMasqueGatewayRuntime& runtime)
   {
     if (!runtime.faultLeaseActive || !runtime.privateTunnelBGP ||
@@ -3849,6 +4038,7 @@ protected:
       return false;
     }
     runtime->revokeReadiness();
+    cancelPrivateBGPStartupRetry(*runtime);
     return reconcileCrossClusterMasqueGatewayBGP(*runtime);
   }
 
@@ -3919,16 +4109,18 @@ protected:
     const bool fallbackInstalled = runtime->privateBGPFallbackInstalled ||
         runtime->privateBGPFallbackProgrammed;
     runtime->privateBGPFallbackRemovalPending |= fallbackInstalled;
-    // A BGP owner can exist before secret delivery.  It is terminally empty
-    // only when it has no scope, key, path, or unacknowledged fault state.
-    if (runtime->privateTunnelBGP &&
-        !runtime->privateTunnelBGP->withdrawDeliveredSecret(scope) &&
-        !runtime->privateTunnelBGP->empty())
-      return false;
+    // The outer authority check above binds this to the exact current gateway
+    // runtime. A nested BGP owner can retain a superseded delivered scope
+    // after authority advancement; terminal teardown must clear that owner
+    // rather than leave its stale credential and paths reserving the runtime.
+    if (runtime->privateTunnelBGP)
+      runtime->privateTunnelBGP->withdrawAll();
 
+    cancelPrivateBGPStartupRetry(*runtime);
     runtime->gatewayBootstrap.reset();
     runtime->pendingLaunch.reset();
-    runtime->privateTunnelBGP.reset();
+    // retain the empty hub: withdrawAll() can have queued close callbacks
+    // whose Ring dispatcher still references this inline owner.
     runtime->faultLease = {};
     runtime->completedFaultLease = {};
     runtime->faultLeaseActive = false;
@@ -4008,11 +4200,16 @@ protected:
     // A projected authority refresh must not republish BGP while an exact
     // fault lease is pending; restoration is driven by a fresh readiness
     // receipt after resume or expiry.
-    if (runtime.faultLeaseActive) { runtime.sitePrefixAdvertised = false; return false; }
+    if (runtime.faultLeaseActive) {
+      runtime.sitePrefixAdvertised = false;
+      cancelPrivateBGPStartupRetry(runtime);
+      return false;
+    }
     if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(runtime.authority))
     {
       if (runtime.privateTunnelBGP) runtime.privateTunnelBGP->withdrawAll();
       runtime.sitePrefixAdvertised = false;
+      cancelPrivateBGPStartupRetry(runtime);
       return false;
     }
 
@@ -4085,6 +4282,17 @@ protected:
     runtime.sitePrefixAdvertised = reconciled &&
         runtime.privateTunnelBGP->desiredPaths().size() == 1 &&
         runtime.privateTunnelBGP->desiredPaths()[0].localPrefixAnnounced;
+    if (reconciled)
+    {
+      cancelPrivateBGPStartupRetry(runtime);
+    }
+    else if (runtime.privateTunnelBGP->desiredPaths().empty())
+    {
+      // A strict private connector can fail before BGPHub owns a peer and
+      // therefore before its reconnect timer exists. Retry only while this
+      // exact in-memory Vault scope and the authenticated gateway tuple hold.
+      schedulePrivateBGPStartupRetry(runtime);
+    }
     return reconciled;
   }
 
@@ -4112,7 +4320,9 @@ protected:
     bool boundaryReady = true;
     if (needsBoundaryRouter) boundaryReady = ensureSwitchboard()->setPrivateBGPBoundaryConsumer(true);
     else if (switchboard) boundaryReady = switchboard->setPrivateBGPBoundaryConsumer(false);
-    const bool routingConverged = syncOverlayRoutingPrograms() && boundaryReady;
+    const bool detachedBoundaryRouterIsComplete = !needsBoundaryRouter && boundaryReady &&
+        switchboard != nullptr && switchboard->boundaryRouterProgram() == nullptr;
+    const bool routingConverged = syncOverlayRoutingPrograms(detachedBoundaryRouterIsComplete) && boundaryReady;
     for (auto& runtime : crossClusterMasqueGatewayRuntimes) {
       if (routingConverged && !runtime.privateBGPFallbackInstalled)
         runtime.privateBGPFallbackRemovalPending = false;
@@ -4463,8 +4673,6 @@ protected:
     if (tcx_ingress_program)
     {
       tcx_ingress_program->setArrayElement("lc_subnet"_ctv, 0, lcsubnet6);
-      tcx_ingress_program->setArrayElement("mac_map"_ctv, 0, eth.mac);
-      tcx_ingress_program->setArrayElement("gw_mac_map"_ctv, 0, eth.gateway_mac);
     }
 
     if (tcx_egress_program)
@@ -4862,6 +5070,25 @@ public:
   };
   Vector<CousinSessionReceiptPending> cousinSessionReceiptPendings = {};
 
+  // Discovery is a live observation, but the Brain has only a six-second
+  // cache for it.  Keep one newest observation per remote carrier identity
+  // while the authenticated Brain stream drains; generation and peer UUID
+  // fence it to that exact control-stream incarnation.
+  struct CousinDiscoveryReceiptPending {
+    String serialized = {};
+    uint64_t controlGeneration = 0;
+    uint128_t controlPeerUUID = 0;
+    uint64_t projectionGeneration = 0;
+    uint128_t pairUUID = 0;
+    ClusterPairControlEndpoint localEndpoint = {};
+    ClusterPairControlEndpoint remoteEndpoint = {};
+    uint64_t connectionID = 0;
+    uint64_t sequence = 0;
+    bool withdrawn = false;
+    int64_t expiresAtMs = 0;
+  };
+  Vector<CousinDiscoveryReceiptPending> cousinDiscoveryReceiptPendings = {};
+
   virtual bool installClusterPairControlProjection(const ProdigyLocalClusterPairControlProjection& projection)
   {
     return prodigyLocalClusterPairControlProjectionValid(projection, true) &&
@@ -4916,6 +5143,27 @@ public:
           !streamIsActive(stream) || Ring::socketIsClosing(stream)) return;
       Message::construct(stream->wBuffer, NeuronTopic::cousinSessionControlReceipt, pending.serialized);
       cousinSessionReceiptPendings.erase(cousinSessionReceiptPendings.begin());
+      Ring::queueSend(stream);
+      return;
+    }
+  }
+
+  void flushCousinDiscoveryReceipts()
+  {
+    const int64_t now = Time::msSinceBoot();
+    while (!cousinDiscoveryReceiptPendings.empty()) {
+      const auto& pending = cousinDiscoveryReceiptPendings.front();
+      NeuronBrainControlStream *stream = brain;
+      if (now >= pending.expiresAtMs ||
+          pending.projectionGeneration != clusterPairControlProjection.committedAuthorityGeneration ||
+          !cousinSessionCarrierCurrent(stream, pending.controlGeneration, pending.controlPeerUUID)) {
+        cousinDiscoveryReceiptPendings.erase(cousinDiscoveryReceiptPendings.begin());
+        continue;
+      }
+      if (stream->pendingSend || stream->wBuffer.outstandingBytes() != 0 ||
+          !streamIsActive(stream) || Ring::socketIsClosing(stream)) return;
+      Message::construct(stream->wBuffer, NeuronTopic::cousinDiscoveryReceipt, pending.serialized);
+      cousinDiscoveryReceiptPendings.erase(cousinDiscoveryReceiptPendings.begin());
       Ring::queueSend(stream);
       return;
     }
@@ -5529,14 +5777,40 @@ public:
         receipt.snapshot.peerClusterUUID != receipt.localEndpoint.clusterUUID || !credentialMatches ||
         !controlPeerCurrentlyAuthorized(peerUUID) ||
         !transportPeerProjectionControlCurrent(stream, generation, peerUUID)) return;
-    // Bound queued observations. Live snapshots repeat; if a one-shot close
-    // is dropped, Brain's independent receipt expiry still removes the view.
-    if (stream->pendingSend || stream->wBuffer.outstandingBytes() != 0) return;
-    String serialized = {};
-    BitseryEngine::serialize(serialized, receipt);
-    if (serialized.size() > ProdigyCousinDiscoveryMaximumBytes) return;
-    Message::construct(stream->wBuffer, NeuronTopic::cousinDiscoveryReceipt, serialized);
-    Ring::queueSend(stream);
+    CousinDiscoveryReceiptPending pending = {};
+    if (!BitseryEngine::serialize(pending.serialized, receipt) ||
+        pending.serialized.size() > ProdigyCousinDiscoveryMaximumBytes) return;
+    pending.controlGeneration = generation;
+    pending.controlPeerUUID = peerUUID;
+    pending.projectionGeneration = receipt.projectionGeneration;
+    pending.pairUUID = receipt.snapshot.pairUUID;
+    pending.localEndpoint = receipt.localEndpoint;
+    pending.remoteEndpoint = receipt.remoteEndpoint;
+    pending.connectionID = receipt.connectionID;
+    pending.sequence = receipt.sequence;
+    pending.withdrawn = receipt.withdrawn;
+    pending.expiresAtMs = Time::msSinceBoot() + ProdigyCousinDiscoveryMaximumAgeMs;
+
+    auto existing = std::find_if(cousinDiscoveryReceiptPendings.begin(), cousinDiscoveryReceiptPendings.end(),
+        [&](const auto& queued) {
+          return queued.pairUUID == pending.pairUUID &&
+              clusterPairControlEndpointEquals(queued.localEndpoint, pending.localEndpoint) &&
+              clusterPairControlEndpointEquals(queued.remoteEndpoint, pending.remoteEndpoint);
+        });
+    if (existing != cousinDiscoveryReceiptPendings.end()) {
+      // Match Brain's receipt ordering exactly: a prior carrier incarnation,
+      // an older sequence, or an equal active snapshot cannot resurrect the
+      // queued terminal withdrawal.
+      if (pending.connectionID < existing->connectionID ||
+          (pending.connectionID == existing->connectionID &&
+           (pending.sequence < existing->sequence ||
+            (pending.sequence == existing->sequence && !(pending.withdrawn && !existing->withdrawn))))) return;
+      *existing = std::move(pending);
+    } else {
+      if (cousinDiscoveryReceiptPendings.size() >= ProdigyCousinDiscoveryMaximumRecords) return;
+      cousinDiscoveryReceiptPendings.push_back(std::move(pending));
+    }
+    flushCousinDiscoveryReceipts();
   }
 
   bool controlPeerAuthorizedByBootstrap(uint128_t peerUUID, const ProdigyTransportCredentialBootstrap& bootstrap) const
@@ -6756,24 +7030,6 @@ public:
 
           break;
         }
-      case ContainerTopic::nametagQualificationSeedFault:
-        {
-          String encoded = {}; Message::extractToStringView(args, encoded);
-          ProdigyNametagQualificationSeedFault witness = {};
-          NeuronBrainControlStream *stream = brain;
-          if (args != terminal || !stream || !BitseryEngine::deserializeSafe(encoded, witness) ||
-              !witness.response || !prodigyNametagQualificationSeedFaultValid(witness) ||
-              witness.deadlineAtMilliseconds <= Time::now<TimeResolution::ms>() ||
-              witness.authority.targetContainerUUID != container->plan.uuid ||
-              witness.authority.targetDeploymentID != container->plan.config.deploymentID() ||
-              witness.authority.targetClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              witness.authority.applicationID != container->plan.config.applicationID ||
-              !controlPeerCurrentlyAuthorized(stream->tlsPeerUUID) ||
-              !transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID)) break;
-          Message::construct(stream->wBuffer, NeuronTopic::nametagQualificationSeedFault, container->plan.uuid, encoded);
-          if (streamIsActive(stream)) Ring::queueSend(stream);
-          break;
-        }
       case ContainerTopic::nametagQualificationReplay:
         {
           String encoded = {}; Message::extractToStringView(args, encoded);
@@ -6806,24 +7062,6 @@ public:
               !transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID)) break;
           Message::construct(stream->wBuffer, NeuronTopic::nametagQualificationCousinTransport, container->plan.uuid, encoded);
           if (streamIsActive(stream)) Ring::queueSend(stream);
-          break;
-        }
-      case ContainerTopic::statefulStoreSourceCut:
-        {
-          String encoded = {}; Message::extractToStringView(args, encoded);
-          ProdigyStatefulStoreSourceCut cut = {};
-          NeuronBrainControlStream *stream = brain;
-          if (args != terminal || !stream || !BitseryEngine::deserializeSafe(encoded, cut) ||
-              !cut.response || !prodigyStatefulStoreSourceCutValid(cut) ||
-              cut.sourceContainerUUID != container->plan.uuid ||
-              cut.sourceDeploymentID != container->plan.config.deploymentID() ||
-              cut.applicationID != container->plan.config.applicationID ||
-              cut.shardGroup != container->plan.shardGroup || cut.nShardGroups != container->plan.nShardGroups ||
-              cut.sourceClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              !controlPeerCurrentlyAuthorized(stream->tlsPeerUUID) ||
-              !transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID)) break;
-          Message::construct(stream->wBuffer, NeuronTopic::statefulStoreSourceCut, container->plan.uuid, encoded);
-          Ring::queueSend(stream);
           break;
         }
       case ContainerTopic::statefulDataAuthority:
@@ -6952,41 +7190,6 @@ public:
               receipt.localClusterUUID != controlTransportCredentials.self.clusterUUID ||
               !cousinSessionCarrierCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID)) break;
           Message::construct(stream->wBuffer, NeuronTopic::app6TruthMeshReceipt, encoded);
-          Ring::queueSend(stream);
-          break;
-        }
-      case ContainerTopic::globalSingleWriterControl:
-        {
-          String bytes; Message::extractToStringView(args,bytes);
-          ProdigyGlobalSingleWriterControl report{};
-          auto* stream = brain;
-          const bool localBrainAuthenticated = stream == brain && stream != nullptr && streamIsActive(stream) &&
-              (stream->transportEncryptionEnabled() == false ||
-               (stream->isTransportNegotiated() && stream->tlsPeerVerified));
-          if (args != terminal || !stream || container->pendingDestroy || !prodigyGlobalSingleWriterContainerPlanValid(container->plan) ||
-              !BitseryEngine::deserializeSafe(bytes,report) || !prodigyGlobalSingleWriterControlReportValid(report) ||
-              report.containerUUID != container->plan.uuid || report.deploymentID != container->plan.config.deploymentID() ||
-              report.localClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              !localBrainAuthenticated) {
-            basics_log("neuron globalSingleWriterControl reject stage=reply-validation member=%d\n", report.memberID);
-            break;
-          }
-          Message::construct(stream->wBuffer,NeuronTopic::globalSingleWriterControl,bytes);
-          Ring::queueSend(stream);
-          break;
-        }
-      case ContainerTopic::statefulStoreProofRecovery:
-        {
-          String encoded = {}; Message::extractToStringView(args, encoded);
-          ProdigyStatefulStoreProofRecovery response = {};
-          NeuronBrainControlStream *stream = brain;
-          if (args != terminal || !stream || !BitseryEngine::deserializeSafe(encoded, response) ||
-              !response.response || !prodigyStatefulStoreProofRecoveryValid(response) ||
-              response.authority.targetContainerUUID != container->plan.uuid ||
-              response.authority.targetDeploymentID != container->plan.config.deploymentID() ||
-              response.authority.targetClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              !cousinSessionCarrierCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID)) break;
-          Message::construct(stream->wBuffer, NeuronTopic::statefulStoreProofRecovery, encoded);
           Ring::queueSend(stream);
           break;
         }
@@ -7599,18 +7802,24 @@ public:
     }
 
     // An authenticated Brain bootstrap creates this unpublished owner before
-    // asynchronous network recovery can publish it.  It is enough to retain
-    // the inventory fence only while every identity fence still names the
-    // exact live cgroup process; a directory name alone is never ownership.
+    // asynchronous network recovery can publish it.  The pending launch and
+    // live process identity own the cgroup across a Brain stream replacement:
+    // requiring the restore's old stream to be current here would withhold the
+    // state upload needed to admit the replacement stream.  Recovery itself
+    // still requires stateUploadRestoreCurrent before it can publish a process.
     for (const auto& [uuid, operation] : pendingStateUploadRestores)
     {
       if (operation == nullptr || operation->container == nullptr ||
+          operation->container->pendingDestroy ||
           operation->terminalRetirementPending || operation->coldRestart ||
           uuid != operation->container->plan.uuid ||
           operation->container->pid != pid ||
           operation->container->pidfd < 0 || operation->container->cgroup < 0 ||
           operation->container->name.equal(String(name.c_str())) == false ||
-          stateUploadRestoreCurrent(*operation, uuid) == false)
+          !pendingContainerLaunchIsCurrent(uuid, operation->launchAdmissionGeneration) ||
+          operation->epoch != stateUploadRestoreEpoch ||
+          memcmp(&operation->fragment, &lcsubnet6, sizeof(lcsubnet6)) != 0 ||
+          containers.contains(uuid))
       {
         continue;
       }
@@ -8351,7 +8560,15 @@ protected:
         const auto *runtime = crossClusterMasqueGatewayRuntimeForPair(
             found->second->container->plan.system.gatewayPairUUID);
         if (runtime == nullptr)
+        {
+          // An accepted replacement snapshot is complete for this Neuron. A
+          // missing pair therefore withdraws a cold candidate, but an absent
+          // or superseded snapshot must leave it fenced for an exact retry.
+          if (crossClusterMasqueGatewayAuthorityProjectionGeneration ==
+              containerLaunchControlGeneration)
+            (void)retirePendingStateUploadRestore(uuid);
           continue;
+        }
         if (runtime->authority.state != CrossClusterMasqueGatewayState::active)
           (void)retirePendingStateUploadRestore(uuid);
         else
@@ -8888,25 +9105,6 @@ public:
           Message::construct(brain->wBuffer, NeuronTopic::nametagQualificationMachineBoot, reply);
           Ring::queueSend(brain); break;
         }
-      case NeuronTopic::nametagQualificationSeedFault:
-        {
-          uint128_t uuid = 0; String encoded = {};
-          Message::extractArg<ArgumentNature::fixed>(args, uuid); Message::extractToStringView(args, encoded);
-          ProdigyNametagQualificationSeedFault witness = {}; auto live = containers.find(uuid);
-          NeuronBrainControlStream *stream = brain;
-          if (args != terminal || !stream || !controlPeerCurrentlyAuthorized(stream->tlsPeerUUID) ||
-              !transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID) ||
-              live == containers.end() || !live->second || live->second->pendingDestroy || !live->second->plan.runtimeReady ||
-              !BitseryEngine::deserializeSafe(encoded, witness) || witness.response ||
-              !prodigyNametagQualificationSeedFaultValid(witness) || witness.deadlineAtMilliseconds <= Time::now<TimeResolution::ms>() ||
-              witness.authority.targetContainerUUID != uuid ||
-              witness.authority.targetClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              witness.authority.targetDeploymentID != live->second->plan.config.deploymentID() ||
-              witness.authority.applicationID != live->second->plan.config.applicationID) break;
-          Message::construct(live->second->wBuffer, ContainerTopic::nametagQualificationSeedFault, encoded);
-          if (streamIsActive(live->second)) Ring::queueSend(live->second);
-          break;
-        }
       case NeuronTopic::nametagQualificationReplay:
         {
           uint128_t uuid = 0; String encoded = {};
@@ -9033,25 +9231,6 @@ public:
           if (streamIsActive(live->second)) Ring::queueSend(live->second);
           break;
         }
-      case NeuronTopic::statefulStoreSourceCut:
-        {
-          uint128_t uuid = 0; String encoded = {};
-          Message::extractArg<ArgumentNature::fixed>(args, uuid); Message::extractToStringView(args, encoded);
-          ProdigyStatefulStoreSourceCut cut = {}; auto live = containers.find(uuid);
-          NeuronBrainControlStream *stream = brain;
-          if (args != terminal || !stream || !controlPeerCurrentlyAuthorized(stream->tlsPeerUUID) ||
-              !transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID) ||
-              live == containers.end() || !live->second || live->second->pendingDestroy ||
-              !BitseryEngine::deserializeSafe(encoded, cut) || cut.response || cut.memberRequestUUID == 0 ||
-              !prodigyStatefulStoreSourceCutValid(cut) || cut.sourceContainerUUID != uuid ||
-              cut.sourceClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              cut.sourceDeploymentID != live->second->plan.config.deploymentID() ||
-              cut.applicationID != live->second->plan.config.applicationID ||
-              cut.shardGroup != live->second->plan.shardGroup || cut.nShardGroups != live->second->plan.nShardGroups) break;
-          Message::construct(live->second->wBuffer, ContainerTopic::statefulStoreSourceCut, encoded);
-          if (streamIsActive(live->second)) Ring::queueSend(live->second);
-          break;
-        }
       case NeuronTopic::statefulDataAuthority:
         {
           uint128_t uuid = 0;
@@ -9092,46 +9271,6 @@ public:
           topology.servingMode = StatefulTopologyServingMode::applicationDataAuthority;
           topology.dataAuthority = command.authority;
           Message::construct(live->second->wBuffer, ContainerTopic::statefulDataAuthority, encoded);
-          Ring::queueSend(live->second);
-          break;
-        }
-      case NeuronTopic::globalSingleWriterControl:
-        {
-          uint128_t uuid = 0; String bytes;
-          Message::extractArg<ArgumentNature::fixed>(args,uuid); Message::extractToStringView(args,bytes);
-          auto live = containers.find(uuid);
-          ProdigyGlobalSingleWriterControl command{};
-          if (args != terminal || live == containers.end() || !live->second || live->second->pendingDestroy ||
-              !prodigyGlobalSingleWriterContainerPlanValid(live->second->plan) || !BitseryEngine::deserializeSafe(bytes,command) ||
-              !prodigyGlobalSingleWriterControlRequestValid(command) || !command.exchangeUUID || command.containerUUID != uuid ||
-              !prodigyGlobalSingleWriterControlForProjection(command,command.bindings) ||
-              command.membershipUUID != live->second->plan.globalSingleWriterMembership.membershipUUID ||
-              command.localClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              command.deploymentID != live->second->plan.config.deploymentID() ||
-              !streamIsActive(live->second)) {
-            basics_log("neuron globalSingleWriterControl reject stage=request-validation member=%d\n", command.memberID);
-            break;
-          }
-          Message::construct(live->second->wBuffer,ContainerTopic::globalSingleWriterControl,bytes);
-          Ring::queueSend(live->second);
-          break;
-        }
-      case NeuronTopic::statefulStoreProofRecovery:
-        {
-          uint128_t uuid = 0; String encoded = {};
-          Message::extractArg<ArgumentNature::fixed>(args, uuid);
-          Message::extractToStringView(args, encoded);
-          ProdigyStatefulStoreProofRecovery request = {};
-          auto live = containers.find(uuid);
-          if (args != terminal || live == containers.end() || !live->second ||
-              !BitseryEngine::deserializeSafe(encoded, request) || request.response ||
-              !prodigyStatefulStoreProofRecoveryValid(request) || request.authority.targetContainerUUID != uuid ||
-              request.authority.targetClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              request.authority.targetDeploymentID != live->second->plan.config.deploymentID() ||
-              request.authority.applicationID != live->second->plan.config.applicationID ||
-              request.authority.shardGroup != live->second->plan.shardGroup ||
-              request.authority.nShardGroups != live->second->plan.nShardGroups) break;
-          Message::construct(live->second->wBuffer, ContainerTopic::statefulStoreProofRecovery, encoded);
           Ring::queueSend(live->second);
           break;
         }
@@ -10588,22 +10727,34 @@ public:
     readiness.authenticatedMasqueQUICReady = frame.rebindReceipt.authenticatedMasqueQUICReady && frame.rebindReceipt.ready &&
         prodigyIsSHA256HexDigest(frame.rebindReceipt.routeSetSHA256);
     CrossClusterMasqueGatewayReadinessListener::PeerIdentity candidateIdentity = {};
-    const bool admissionCurrent = carrier->localPhase == ProdigyGatewayLocalCarrierPhase::rebindReceipt &&
+    const bool rebindCurrent = carrier->localPhase == ProdigyGatewayLocalCarrierPhase::rebindReceipt &&
         tupleMatches(frame.rebindReceipt.tuple, carrier->recoveryTuple) &&
         memcmp(frame.rebindReceipt.nonce, carrier->recoveryNonce, sizeof(carrier->recoveryNonce)) == 0 && runtime != nullptr &&
         runtime->systemPlanAdmitted && runtime->systemContainerUUID == carrier->containerUUID &&
-        tupleMatches(gatewayRecoveryTuple(runtime->authority), carrier->recoveryTuple) && found != pendingStateUploadRestores.end() && found->second != nullptr &&
+        tupleMatches(gatewayRecoveryTuple(runtime->authority), carrier->recoveryTuple) &&
+        carrier->capturePeerIdentity && carrier->capturePeerIdentity(carrier->peerPID, candidateIdentity) && candidateIdentity == carrier->retainedIdentity &&
+        carrier->recoveryEpoch == stateUploadRestoreEpoch && prodigyCrossClusterMasqueGatewayReadinessMatches(runtime->authority, readiness);
+    const bool pendingCurrent = rebindCurrent && found != pendingStateUploadRestores.end() && found->second != nullptr &&
         found->second->container != nullptr && found->second->settled && !found->second->terminalRetirementPending &&
         found->second->container->pid == carrier->peerPID && found->second->container->pidfd >= 0 &&
-        carrier->capturePeerIdentity && carrier->capturePeerIdentity(found->second->container->pid, candidateIdentity) && candidateIdentity == carrier->retainedIdentity &&
-        found->second->epoch == carrier->recoveryEpoch && carrier->recoveryEpoch == stateUploadRestoreEpoch && found->second->gatewayRecoveryTokenBound &&
-        found->second->boundGatewayRecoveryToken == carrier->recoveryToken &&
-        found->second->stream == brain && found->second->requestedStream == brain && brain != nullptr &&
-        found->second->streamGeneration == brain->ioGeneration && found->second->requestedGeneration == brain->ioGeneration &&
-        streamIsActive(brain) && memcmp(&found->second->fragment, &lcsubnet6, sizeof(lcsubnet6)) == 0 &&
-        pendingContainerLaunchIsCurrent(carrier->containerUUID, found->second->launchAdmissionGeneration) &&
-        prodigyCrossClusterMasqueGatewayReadinessMatches(runtime->authority, readiness);
-    if (!admissionCurrent || !publishRestoredStateUploadContainer(*found->second, carrier->containerUUID, carrier->recoveryEpoch)) { reject(); return; }
+        found->second->epoch == carrier->recoveryEpoch && found->second->gatewayRecoveryTokenBound &&
+        found->second->boundGatewayRecoveryToken == carrier->recoveryToken && found->second->stream == brain &&
+        found->second->requestedStream == brain && brain != nullptr && found->second->streamGeneration == brain->ioGeneration &&
+        found->second->requestedGeneration == brain->ioGeneration && streamIsActive(brain) &&
+        memcmp(&found->second->fragment, &lcsubnet6, sizeof(lcsubnet6)) == 0 &&
+        pendingContainerLaunchIsCurrent(carrier->containerUUID, found->second->launchAdmissionGeneration);
+    const auto published = containers.find(carrier->containerUUID);
+    const auto *listener = crossClusterMasqueGatewayListenerForContainer(carrier->containerUUID);
+    const bool publishedCurrent = rebindCurrent && (found == pendingStateUploadRestores.end() ||
+        (found->second != nullptr && found->second->settled && found->second->container == nullptr)) && published != containers.end() &&
+        published->second != nullptr && published->second->plan.uuid == carrier->containerUUID && !published->second->pendingDestroy &&
+        !published->second->killedOnPurpose && !isContainerLaunchRetired(carrier->containerUUID) && published->second->pid == carrier->peerPID &&
+        published->second->pidfd >= 0 && published->second->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway &&
+        listener != nullptr && listener->recovery && listener->fd >= 0 && listener->recoveryEpoch == carrier->recoveryEpoch &&
+        listener->recoveryToken == carrier->recoveryToken && tupleMatches(listener->recoveryTuple, carrier->recoveryTuple) &&
+        listener->retainedIdentity == carrier->retainedIdentity;
+    if ((!pendingCurrent && !publishedCurrent) ||
+        (pendingCurrent && !publishRestoredStateUploadContainer(*found->second, carrier->containerUUID, carrier->recoveryEpoch))) { reject(); return; }
     carrier->receiptAccepted = true; carrier->localPhase = ProdigyGatewayLocalCarrierPhase::established;
     carrier->rBuffer.consume(frameBytes, true);
     // The candidate is now owned by `containers`; a later readiness/BGP fence
@@ -11163,6 +11314,7 @@ public:
     {
       sendHandler(brain, result);
       flushCousinSessionControlReceipts();
+      flushCousinDiscoveryReceipts();
     }
     else if (closingBrainControls.contains(static_cast<NeuronBrainControlStream *>(socket)))
     {
@@ -11580,6 +11732,12 @@ public:
       return;
     }
 
+    if (packet == &privateBGPStartupRetryTick) {
+      privateBGPStartupRetryQueued = false;
+      if (result != -ECANCELED) servicePrivateBGPStartupRetry();
+      return;
+    }
+
     if (packet == &bundleExecRetryTick)
     {
       bundleExecRetryTickQueued = false;
@@ -11658,6 +11816,7 @@ public:
     }
 
     flushCousinSessionControlReceipts();
+    flushCousinDiscoveryReceipts();
 
     switch (NeuronTimeoutFlags(packet->flags))
     {

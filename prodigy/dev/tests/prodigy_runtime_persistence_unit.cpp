@@ -1133,6 +1133,9 @@ static void testProductionOrdinarySnapshotBackpressureCoalesces(TestSuite& suite
     brain.persistLocalRuntimeStateAsync();
     brain.brainConfig.bootstrapSshUser.assign("coalesced-latest-snapshot"_ctv);
     brain.persistLocalRuntimeStateAsync();
+    suite.expect(exactReceipt && !exactReceiptDurable && snapshotWrites == 0 &&
+                     brain.testPersistentSnapshotBuildCount() == 0,
+                 "runtime_ordinary_snapshot_job_capacity_skips_snapshot_construction");
     releaseFillers = true;
 
     ring.tickAction = [&] {
@@ -1154,8 +1157,100 @@ static void testProductionOrdinarySnapshotBackpressureCoalesces(TestSuite& suite
 
     suite.expect(!ring.timedOut && exactReceipt && !exactReceiptDurable && retried &&
                      snapshotWrites == 1 && havePersistedBrainSnapshot &&
+                     brain.testPersistentSnapshotBuildCount() == 1 &&
                      persistedBrainSnapshot.brainConfig.bootstrapSshUser.equals("coalesced-latest-snapshot"_ctv),
-                 "runtime_ordinary_snapshot_backpressure_coalesces_latest_no_receipt_retry");
+                 "runtime_ordinary_snapshot_backpressure_coalesces_one_latest_snapshot_after_retry");
+  }
+  writer.reset();
+  io->stop();
+  ring.drainStoppedIO();
+  io.reset();
+  (void)network.shutdown();
+  store.close();
+  persistentLocalBrainState = {};
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+}
+
+static void testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(TestSuite& suite)
+{
+  PersistenceRing ring;
+  ScopedPersistentRoot root;
+  ProdigyPersistentStateStore store(root.path);
+  auto io = ProdigyArtifactIO::startOwned();
+  suite.expect(io != nullptr, "runtime_local_recovery_backpressure_worker_starts");
+  if (!io) return;
+
+  std::atomic<bool> releaseFillers = false;
+  std::atomic<uint32_t> snapshotWrites = 0;
+  auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io,
+      [&](auto& backing, auto& request) {
+        if (!request.writeSnapshot) return;
+        ++snapshotWrites;
+        request.result.snapshotDurable = backing.saveBrainSnapshot(request.snapshot, &request.result.failure);
+        request.result.durable = request.result.snapshotDurable;
+        if (request.result.snapshotDurable)
+          request.result.bootStateDurable = backing.saveBootState(request.bootState, &request.result.failure);
+      });
+  persistentLocalBrainState = {};
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+  ProdigyHostControlNetwork network;
+  uint32_t fillersCompleted = 0;
+  bool completionCalled = false, recoveryDurable = false, retryDispatched = false;
+  {
+    ProdigyBrain brain(network, writer);
+    brain.brainConfig.clusterUUID = 0xA5520001ULL;
+    brain.brainConfig.bootstrapSshUser.assign("recovery-admission-retry"_ctv);
+    brain.weAreMaster = true;
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+    Machine machine = {};
+    machine.uuid = 0xA5520002ULL;
+    machine.state = MachineState::healthy;
+    machine.runtimeReady = true;
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+    brain.persistedMachineInventoryUploaded.insert(machine.uuid);
+    brain.persistedMachineStateUploadPlansByMachine.insert_or_assign(machine.uuid, Vector<String> {});
+    for (uint32_t index = 0; index < ProdigyArtifactIO::maximumJobs; ++index)
+    {
+      const bool admitted = io->submit(1,
+          [&] { while (!releaseFillers.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); },
+          [&] { ++fillersCompleted; },
+          [&](std::exception_ptr) { Ring::exit = true; });
+      suite.expect(admitted, "runtime_local_recovery_backpressure_fills_artifact_slots");
+    }
+    brain.prepareLocalBundleExecRecoveryAsync([&](bool durable) {
+      completionCalled = true;
+      recoveryDurable = durable;
+    });
+    suite.expect(!completionCalled && brain.updateSelfMachineRecoveryWitnesses.empty() &&
+                     brain.updateSelfWorkerFailure.empty(),
+                 "runtime_local_recovery_backpressure_defers_without_terminal_failure");
+    releaseFillers = true;
+    ring.tickAction = [&] {
+      if (fillersCompleted == ProdigyArtifactIO::maximumJobs)
+      {
+        retryDispatched = true;
+        brain.retryDeferredPersistenceBackpressureContinuations();
+      }
+      if (retryDispatched && completionCalled) { Ring::exit = true; return; }
+      ring.armTick(1);
+    };
+    ring.armTick(1);
+    ring.armDeadline(3000);
+    Ring::start();
+    suite.expect(!ring.timedOut && retryDispatched && completionCalled && recoveryDurable &&
+                     snapshotWrites == 1 && brain.recoveringPersistedNeuronInventory &&
+                     brain.updateSelfWorkerFailure.empty(),
+                 "runtime_local_recovery_backpressure_retries_durable_checkpoint");
+    brain.persistedMachineStateUploadPlansByMachine.erase(machine.uuid);
+    brain.persistedMachineInventoryUploaded.erase(machine.uuid);
+    brain.machinesByUUID.erase(machine.uuid);
+    brain.machines.erase(&machine);
   }
   writer.reset();
   io->stop();
@@ -1654,17 +1749,138 @@ static void testLocalBundleRecoveryDefersCheckpointUntilArtifactLeaseReleases(Te
   havePersistedBrainSnapshot = false;
 }
 
+static void testBundleExecPersistsResetRuntimeCoordinator(TestSuite& suite)
+{
+  PersistenceRing ring;
+  ScopedPersistentRoot root;
+  ProdigyPersistentStateStore store(root.path);
+  auto io = ProdigyArtifactIO::startOwned();
+  suite.expect(io != nullptr, "runtime_exec_snapshot_writer_starts");
+  if (!io) return;
+
+  persistentLocalBrainState = {};
+  persistentLocalBrainState.uuid = 0xA5514001ULL;
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+  auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io);
+  ProdigyHostControlNetwork network;
+  bool baselineCalled = false, baselineDurable = false;
+  bool completionCalled = false, completionDurable = false;
+  {
+    ProdigyBrain brain(network, writer);
+    brain.brainConfig.clusterUUID = 0xA5514002ULL;
+    brain.updateSelfState = Brain::UpdateSelfState::waitingForRelinquishEchos;
+    brain.updateSelfExpectedEchos = 2;
+    brain.updateSelfBundleEchos = 2;
+    brain.updateSelfRelinquishEchos = 2;
+    brain.updateSelfPlannedMasterPeerKey = 0xA5514005ULL;
+    brain.updateSelfUseStagedBundleOnly = true;
+    brain.updateSelfBundleBlob.assign("must-not-survive-final-exec-snapshot"_ctv);
+    for (uint128_t peerKey : {uint128_t(0xA5514004ULL), uint128_t(0xA5514005ULL)})
+    {
+      brain.updateSelfBundleEchoPeerKeys.insert(peerKey);
+      brain.updateSelfRelinquishEchoPeerKeys.insert(peerKey);
+      brain.updateSelfFollowerBootNsByPeerKey.insert_or_assign(peerKey, 1);
+      brain.updateSelfFollowerRebootedPeerKeys.insert(peerKey);
+    }
+    brain.updateSelfFollowerConcurrency = 1;
+    brain.updateSelfTransitionIssuedPeerKeys.insert(0xA5514004ULL);
+    brain.updateSelfFollowerReadyPeerKeys.insert(0xA5514004ULL);
+    brain.updateSelfWorkerExpectedBundleSHA256.assign(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+    for (uint128_t machineUUID : {uint128_t(0xA5514001ULL), uint128_t(0xA5514004ULL),
+                                  uint128_t(0xA5514005ULL)})
+    {
+      ProdigyPersistentUpdateSelfMachineRecoveryWitness witness = {};
+      witness.machineUUID = machineUUID;
+      brain.updateSelfMachineRecoveryWitnesses.push_back(std::move(witness));
+    }
+    brain.persistLocalRuntimeStateAsync([&](bool durable) {
+      baselineCalled = true;
+      baselineDurable = durable;
+      if (!durable)
+      {
+        Ring::exit = true;
+        return;
+      }
+      brain.resetUpdateSelfState();
+      suite.expect(brain.updateSelfState == Brain::UpdateSelfState::idle &&
+                       brain.updateSelfExpectedEchos == 0 && brain.updateSelfBundleEchos == 0 &&
+                       brain.updateSelfRelinquishEchos == 0 && brain.updateSelfMachineRecoveryWitnesses.size() == 3 &&
+                       brain.updateSelfWorkerExpectedBundleSHA256.equals(
+                           "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv) &&
+                       brain.updateSelfMachineRecoveryWitnesses[0].machineUUID == 0xA5514001ULL &&
+                       brain.updateSelfMachineRecoveryWitnesses[1].machineUUID == 0xA5514004ULL &&
+                       brain.updateSelfMachineRecoveryWitnesses[2].machineUUID == 0xA5514005ULL &&
+                       brain.updateSelfFollowerConcurrency == 0 &&
+                       brain.updateSelfTransitionIssuedPeerKeys.empty() && brain.updateSelfFollowerReadyPeerKeys.empty(),
+                   "runtime_exec_snapshot_fixture_models_reset_completed_relinquish_with_retained_witness");
+      brain.prepareForBundleExecAsync([&](bool finalDurable, String) {
+        completionCalled = true;
+        completionDurable = finalDurable;
+        Ring::exit = true;
+      });
+    });
+    ring.armDeadline(3000);
+    Ring::start();
+    suite.expect(!ring.timedOut && completionCalled && completionDurable && writer->drainForExec(),
+                 "runtime_exec_snapshot_and_local_projection_drain_before_exec");
+  }
+  writer.reset();
+  io->stop();
+  ring.drainStoppedIO();
+  io.reset();
+  (void)network.shutdown();
+  store.close();
+
+  ProdigyPersistentStateStore reopened(root.path);
+  ProdigyPersistentBrainSnapshot stored = {};
+  String failure = {};
+  suite.expect(reopened.loadBrainSnapshot(stored, &failure) &&
+                     stored.masterAuthority.runtimeState.updateSelf.state ==
+                         uint8_t(Brain::UpdateSelfState::idle) &&
+                     stored.masterAuthority.runtimeState.updateSelf.expectedEchos == 0 &&
+                     stored.masterAuthority.runtimeState.updateSelf.bundleEchos == 0 &&
+                     stored.masterAuthority.runtimeState.updateSelf.relinquishEchos == 0 &&
+                     stored.masterAuthority.runtimeState.updateSelf.machineRecoveryWitnesses.size() == 3 &&
+                     stored.masterAuthority.runtimeState.updateSelf.workerExpectedBundleSHA256.equals(
+                         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv) &&
+                     stored.masterAuthority.runtimeState.updateSelf.machineRecoveryWitnesses[0].machineUUID == 0xA5514001ULL &&
+                     stored.masterAuthority.runtimeState.updateSelf.machineRecoveryWitnesses[1].machineUUID == 0xA5514004ULL &&
+                     stored.masterAuthority.runtimeState.updateSelf.machineRecoveryWitnesses[2].machineUUID == 0xA5514005ULL &&
+                     stored.masterAuthority.runtimeState.updateSelfFollowerConcurrency == 0 &&
+                     stored.masterAuthority.runtimeState.updateSelfFollowerTransitionIssuedPeerKeys.empty() &&
+                     stored.masterAuthority.runtimeState.updateSelfFollowerReadyPeerKeys.empty(),
+                 "runtime_exec_snapshot_persists_reset_coordinator_and_retained_witness");
+  reopened.close();
+  persistentLocalBrainState = {};
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+}
+
 static void testAuthenticatedStateUploadInventoryDiagnostics(TestSuite& suite)
 {
   ProdigyHostControlNetwork network;
   ProdigyBrain brain(network, {});
   brain.weAreMaster = true;
+  brain.brainConfig.datacenterFragment = 1;
   brain.masterAuthorityRuntimeStateDurable = true;
   brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
   Machine machine = {};
   machine.uuid = 0xa5513001ULL;
+  machine.fragment = 1;
   machine.state = MachineState::healthy;
   machine.runtimeReady = true;
+  const auto fragmentAssignment = std::lower_bound(
+      brain.masterAuthorityRuntimeState.machineFragmentAssignments.begin(),
+      brain.masterAuthorityRuntimeState.machineFragmentAssignments.end(), machine.uuid,
+      [](const ProdigyMachineFragmentAssignment& assignment, uint128_t uuid) {
+        return assignment.machineUUID < uuid;
+      });
+  brain.masterAuthorityRuntimeState.machineFragmentAssignments.insert(
+      fragmentAssignment, {machine.uuid, machine.fragment});
   brain.machines.insert(&machine);
   brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
   brain.persistedMachineInventoryUploaded.insert(machine.uuid);
@@ -1680,6 +1896,8 @@ static void testAuthenticatedStateUploadInventoryDiagnostics(TestSuite& suite)
   ApplicationDeployment deployment = {};
   deployment.plan.config.applicationID = 0xa551;
   deployment.plan.config.versionID = 0x3003;
+  deployment.plan.config.containerBlobSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+  deployment.plan.config.containerBlobBytes = 1234;
   deployment.plan.hasApiCredentialPolicy = true;
   deployment.plan.apiCredentialPolicy.applicationID = deployment.plan.config.applicationID;
   const uint64_t deploymentID = deployment.plan.config.deploymentID();
@@ -1713,6 +1931,12 @@ static void testAuthenticatedStateUploadInventoryDiagnostics(TestSuite& suite)
                    std::strstr(brain.updateSelfWorkerFailure.c_str(), "machine=0xa5513001") != nullptr &&
                    std::strstr(brain.updateSelfWorkerFailure.c_str(), "category=authenticated-upload-set-mismatch") != nullptr,
                "runtime_stateupload_inventory_bundle_recovery_forwards_reason_without_checkpoint");
+  suite.expect(!machine.runtimeReady &&
+                   !brain.persistedMachineInventoryUploaded.contains(machine.uuid),
+               "runtime_stateupload_inventory_failed_bundle_recovery_invalidates_stale_authenticated_upload");
+  machine.runtimeReady = true;
+  brain.persistedMachineInventoryUploaded.insert(machine.uuid);
+  brain.persistedMachineStateUploadPlansByMachine[machine.uuid] = {};
 
   // Reproduce the EWR reservation: it has never acquired a runtime fragment.
   // Diagnostics must explain the blocker without exempting it from admission.
@@ -1733,14 +1957,53 @@ static void testAuthenticatedStateUploadInventoryDiagnostics(TestSuite& suite)
   uploadedPlan.config = deployment.plan.config;
   uploadedPlan.state = ContainerState::scheduled;
   uploadedPlan.fragment = 1;
+  IPPrefix uploadedAddress = {};
+  uploadedAddress.network.is6 = true;
+  uploadedAddress.cidr = 128;
+  std::memcpy(uploadedAddress.network.v6, container_network_subnet6.value,
+              sizeof(container_network_subnet6.value));
+  uploadedAddress.network.v6[11] = brain.brainConfig.datacenterFragment;
+  uploadedAddress.network.v6[12] = uint8_t((machine.fragment >> 16) & 0xffu);
+  uploadedAddress.network.v6[13] = uint8_t((machine.fragment >> 8) & 0xffu);
+  uploadedAddress.network.v6[14] = uint8_t(machine.fragment & 0xffu);
+  uploadedAddress.network.v6[15] = uploadedPlan.fragment;
+  uploadedPlan.addresses.push_back(uploadedAddress);
   String uploadedPlanBytes = {};
   BitseryEngine::serialize(uploadedPlanBytes, uploadedPlan);
   brain.persistedMachineStateUploadPlansByMachine[machine.uuid] = {uploadedPlanBytes};
   const bool matchingRuntimeAccepted =
       brain.collectAuthenticatedNeuronStateUploadBootstraps(&machine, bootstraps, &diagnostic);
-  suite.expect(matchingRuntimeAccepted && bootstraps.size() == 1 && diagnostic.empty(),
-               "runtime_stateupload_inventory_exact_authenticated_runtime_still_accepted");
+  suite.expect(matchingRuntimeAccepted && bootstraps.size() == 1 && diagnostic.empty() &&
+                   brain.deploymentPlans.empty(),
+               "runtime_stateupload_inventory_live_owner_without_deferred_plan_is_projectable");
 
+  NeuronContainerBootstrap uploadedBootstrap = {};
+  uploadedBootstrap.plan = uploadedPlan;
+  String serializedUploadedBootstrap = {};
+  BitseryEngine::serialize(serializedUploadedBootstrap, uploadedBootstrap);
+  String projectionFailure = {};
+  suite.expect(brain.durableRecoveryWitnessBootstrapsProjectable(
+                   &machine, Vector<String> {serializedUploadedBootstrap}, projectionFailure) &&
+                   projectionFailure.empty() && brain.deploymentPlans.empty(),
+               "runtime_stateupload_inventory_live_owner_projects_durable_witness_without_deferred_plan");
+
+  // Ordinary deployments are live owners rather than deferred entries in
+  // deploymentPlans. A stale stateUpload must therefore be checked against
+  // the aggregate canonical authority before it becomes a recovery witness.
+  uploadedPlan.config.containerBlobSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
+  uploadedPlan.config.containerBlobBytes = 4321;
+  uploadedPlanBytes.clear();
+  BitseryEngine::serialize(uploadedPlanBytes, uploadedPlan);
+  brain.persistedMachineStateUploadPlansByMachine[machine.uuid] = {uploadedPlanBytes};
+  const bool divergentMetadataAccepted =
+      brain.collectAuthenticatedNeuronStateUploadBootstraps(&machine, bootstraps, &diagnostic);
+  suite.expect(!divergentMetadataAccepted && bootstraps.empty() &&
+                   std::strstr(diagnostic.c_str(), "category=authenticated-upload-not-projectable") != nullptr,
+               "runtime_stateupload_inventory_rejects_uploaded_artifact_metadata_divergence_before_witness");
+
+  uploadedPlan.config = deployment.plan.config;
+  uploadedPlanBytes.clear();
+  BitseryEngine::serialize(uploadedPlanBytes, uploadedPlan);
   brain.persistedMachineStateUploadPlansByMachine[machine.uuid] = {uploadedPlanBytes, uploadedPlanBytes};
   const bool duplicateAccepted =
       brain.collectAuthenticatedNeuronStateUploadBootstraps(&machine, bootstraps, &diagnostic);
@@ -2805,6 +3068,99 @@ static void testNeuronForwardsFirstPairEpochProposalOnlyOnCurrentAuthorizedChann
   ::close(stream.fd); stream.fd = -1;
 }
 
+static void testNeuronDiscoveryReceiptRetriesAcrossBrainBackpressure(TestSuite& suite)
+{
+  constexpr uint128_t neuronUUID = uint128_t(0x72f1), brainUUID = uint128_t(0x72f2), remoteNodeUUID = uint128_t(0x72f3);
+  PersistenceRing ring = {};
+  (void)ring;
+  ProjectionReceiptTestNeuron neuron = {};
+  NeuronBrainControlStream stream = {};
+  ProdigyTransportTLSStream remote = {};
+  const auto credentials = projectionCredentialBootstrap(neuronUUID, brainUUID, 10);
+  reserveProjectionTransport(stream);
+  reserveProjectionTransport(remote);
+  const bool authenticated = beginProjectionBrainControlTransport(neuron, stream, remote, credentials);
+  suite.expect(authenticated, "runtime_discovery_retry_uses_authenticated_control_stream");
+  if (!authenticated) return;
+  stream.connected = true;
+  stream.tlsPeerVerified = true;
+  stream.tlsPeerUUID = brainUUID;
+  stream.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  neuron.brain = &stream;
+  ProdigyLocalClusterPairControlProjection remoteProjection = {};
+  const bool projectionBuilt = buildRuntimePairControlProjections(neuronUUID, remoteNodeUUID,
+      neuron.clusterPairControlProjection, remoteProjection);
+  neuron.pairControlRuntime = std::make_unique<SwitchboardPairControlRuntime>();
+
+  ProdigyCousinDiscoveryReceipt receipt = {};
+  receipt.localEndpoint = runtimePairControlEndpoint(uint128_t(0x7101), neuronUUID, "fd00:ffff:1234::1");
+  receipt.remoteEndpoint = runtimePairControlEndpoint(uint128_t(0x7201), remoteNodeUUID, "fd00:ffff:1234::2");
+  receipt.wireEpoch = 1;
+  receipt.projectionGeneration = neuron.clusterPairControlProjection.committedAuthorityGeneration;
+  receipt.connectionID = 0x72f4;
+  receipt.sequence = 1;
+  receipt.snapshot.protocolVersion = ProdigyCousinDiscoverySnapshot::federationVersion;
+  receipt.snapshot.pairUUID = uint128_t(0x72a1);
+  receipt.snapshot.sourceClusterUUID = receipt.remoteEndpoint.clusterUUID;
+  receipt.snapshot.peerClusterUUID = receipt.localEndpoint.clusterUUID;
+  receipt.snapshot.rootGeneration = 1;
+  receipt.snapshot.keyEpoch = receipt.wireEpoch;
+  receipt.snapshot.authorityGeneration = receipt.projectionGeneration;
+
+  stream.pendingSend = true;
+  neuron.forwardCousinDiscoveryReceipt(receipt);
+  const bool busyQueued = projectionBuilt && neuron.cousinDiscoveryReceiptPendings.size() == 1 && stream.wBuffer.empty();
+
+  auto withdrawal = receipt;
+  withdrawal.sequence = 2;
+  withdrawal.withdrawn = true;
+  neuron.forwardCousinDiscoveryReceipt(withdrawal);
+  const bool withdrawalCoalesced = neuron.cousinDiscoveryReceiptPendings.size() == 1 &&
+      neuron.cousinDiscoveryReceiptPendings.front().withdrawn &&
+      neuron.cousinDiscoveryReceiptPendings.front().sequence == withdrawal.sequence;
+
+  auto staleActive = receipt;
+  staleActive.sequence = withdrawal.sequence;
+  neuron.forwardCousinDiscoveryReceipt(staleActive);
+  auto priorIncarnation = receipt;
+  priorIncarnation.connectionID--;
+  priorIncarnation.sequence = withdrawal.sequence + 1;
+  neuron.forwardCousinDiscoveryReceipt(priorIncarnation);
+  const bool staleReplayRetainedWithdrawal = neuron.cousinDiscoveryReceiptPendings.size() == 1 &&
+      neuron.cousinDiscoveryReceiptPendings.front().withdrawn &&
+      neuron.cousinDiscoveryReceiptPendings.front().connectionID == withdrawal.connectionID &&
+      neuron.cousinDiscoveryReceiptPendings.front().sequence == withdrawal.sequence;
+
+  stream.pendingSend = false;
+  neuron.flushCousinDiscoveryReceipts();
+  // queueSend submits the frame to Ring immediately, so this fixture cannot
+  // safely inspect the consumed write buffer. The preceding coalescing check
+  // proves its exact terminal payload; this observes the real send admission.
+  const bool drainedWithdrawal = stream.pendingSend && stream.queuedSendOutstandingBytes() != 0 &&
+      neuron.cousinDiscoveryReceiptPendings.empty();
+
+  stream.wBuffer.clear();
+  stream.pendingSend = true;
+  auto replacement = receipt;
+  replacement.connectionID++;
+  replacement.sequence = 1;
+  neuron.forwardCousinDiscoveryReceipt(replacement);
+  ++stream.ioGeneration;
+  stream.pendingSend = false;
+  neuron.flushCousinDiscoveryReceipts();
+  const bool supersededDiscarded = neuron.cousinDiscoveryReceiptPendings.empty() && stream.wBuffer.empty();
+
+  suite.expect(busyQueued, "runtime_discovery_retry_queues_valid_receipt_while_brain_busy");
+  suite.expect(withdrawalCoalesced, "runtime_discovery_retry_replaces_busy_active_receipt_with_withdrawal");
+  suite.expect(staleReplayRetainedWithdrawal, "runtime_discovery_retry_rejects_stale_replay_after_withdrawal");
+  suite.expect(drainedWithdrawal, "runtime_discovery_retry_drains_queued_withdrawal_after_send");
+  suite.expect(supersededDiscarded, "runtime_discovery_retry_discards_pending_receipt_after_brain_incarnation_changes");
+  neuron.pairControlRuntime.reset();
+  neuron.brain = nullptr;
+  ::close(stream.fd);
+  stream.fd = -1;
+}
+
 static void testClusterPairRuntimeRequiresFreshDurableProjectionAfterRestart(TestSuite& suite)
 {
   if (const char *enabled = std::getenv("PRODIGY_TEST_PAIR_CONTROL_RING");
@@ -2957,6 +3313,13 @@ int main(void)
 {
   TestSuite suite;
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "bundle-exec-runtime-snapshot") == 0)
+  {
+    testBundleExecPersistsResetRuntimeCoordinator(suite);
+    std::printf("BUNDLE_EXEC_RUNTIME_SNAPSHOT_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? 0 : 1;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "reservation-profile-snapshot") == 0)
   {
     testSnapshotReservationProfileNormalizesTopologyCapacity(suite);
@@ -2995,6 +3358,13 @@ int main(void)
     return suite.failed == 0 ? 0 : 1;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "local-recovery-backpressure") == 0)
+  {
+    testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(suite);
+    std::printf("LOCAL_RECOVERY_BACKPRESSURE_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? 0 : 1;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "materialized-recovery-historical-cull") == 0)
   {
     testDurableMaterializedRecoveryHistoricalCull(suite);
@@ -3013,6 +3383,12 @@ int main(void)
     return suite.failed == 0 ? 0 : 1;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "discovery-retry-backpressure") == 0)
+  {
+    testNeuronDiscoveryReceiptRetriesAcrossBrainBackpressure(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "writer-schema-detachment") == 0)
   {
     testPersistentWriterPreservesTransportLifecycleSchema(suite);
@@ -3021,6 +3397,7 @@ int main(void)
   }
   testProductionUpdateProgressDefersReentrantPersistenceUntilArtifactLeaseReleases(suite);
   testLocalBundleRecoveryDefersCheckpointUntilArtifactLeaseReleases(suite);
+  testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(suite);
   testAuthenticatedStateUploadInventoryDiagnostics(suite);
   testVolatileStatelessPlannerReservationRecoveryBarrier(suite);
   testFollowerMetricIngestionTrimsBeforePersistence(suite);
@@ -3044,5 +3421,6 @@ int main(void)
   testLocalPairProjectionMarkerBindsProjectionVersion(suite);
   testPersistentLocalCousinServicePermissions(suite);
   testNeuronForwardsFirstPairEpochProposalOnlyOnCurrentAuthorizedChannel(suite);
+  testBundleExecPersistsResetRuntimeCoordinator(suite);
   return suite.failed == 0 ? 0 : 1;
 }

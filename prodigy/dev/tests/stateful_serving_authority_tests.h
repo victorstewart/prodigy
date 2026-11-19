@@ -82,7 +82,7 @@ static void testAllMastersSeedBootstrapSchema(TestSuite& suite)
     candidate.masterAuthorityRuntimeStateDurable = true; candidate.durableMasterAuthorityRuntimeStateGeneration = 1;
     candidate.hasAuthoritativeTopology = true; candidate.authoritativeTopology.machines.push_back(ClusterMachine {});
     candidate.authoritativeTopology.machines.back().uuid = self.uuid; candidate.authoritativeTopology.machines.back().isBrain = true;
-    auto initialPlan = plan; initialPlan.isStateful = true; initialPlan.stateful.writerMode = StatefulWriterMode::allMasters;
+    auto initialPlan = plan; initialPlan.isStateful = true; initialPlan.stateful.allMasters = true;
     initialPlan.canaryCount = 0; initialPlan.config = initial.targetConfig;
     String serializedPlan; BitseryEngine::serialize(serializedPlan, initialPlan);
     String planHash; prodigyComputeSHA256Hex(serializedPlan, planHash);
@@ -242,6 +242,207 @@ static void testRestoredRuntimeRequiresFreshInventory(TestSuite& suite)
     brain.deployments.erase(deployment->plan.config.deploymentID());
     brain.deploymentsByApp.erase(deployment->plan.config.applicationID);
   }
+  brain.neurons.erase(&machine.neuron);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+  thisBrain = previousBrain;
+}
+
+static void testRecoveredGraphRuntimeCardinality(TestSuite& suite)
+{
+  ScopedFreshRing ring = {};
+  TestBrain brain = {};
+  brain.weAreMaster = true;
+  brain.recoveringPersistedNeuronInventory = true;
+  brain.brainConfig.datacenterFragment = 1;
+  brain.masterAuthorityRuntimeState.generation = 1;
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = 1;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Machine machine = {};
+  machine.uuid = 0x6206001;
+  machine.private4 = 0x0a006201;
+  machine.fragment = 0x6201;
+  machine.state = MachineState::healthy;
+  machine.neuron.machine = &machine;
+  machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = 77;
+  machine.neuron.connected = true;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  brain.neurons.insert(&machine.neuron);
+  brain.masterAuthorityRuntimeState.machineFragmentAssignments.push_back({machine.uuid, machine.fragment});
+
+  ApplicationDeployment pulse = {}, radar = {}, hot = {};
+  ApplicationDeployment *deployments[] = {&pulse, &radar, &hot};
+  const uint16_t applications[] = {2, 5, 3};
+  Vector<String> serialized = {};
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    ApplicationDeployment& deployment = *deployments[index];
+    const uint16_t application = applications[index];
+    deployment.plan = makeDeploymentPlan(application, 0x62060 + index);
+    deployment.plan.isStateful = true;
+    deployment.plan.config.type = ApplicationType::stateful;
+    deployment.plan.canaryCount = 0;
+    deployment.plan.canariesMustLiveForMinutes = 0;
+    deployment.plan.stateful.neverShard = application != 3;
+    deployment.plan.stateful.allMasters = true;
+    deployment.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(application, 1);
+    deployment.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(application, 2);
+    deployment.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(application, 3);
+    deployment.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(application, 4);
+    deployment.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(application, 5);
+    if (application == 3) deployment.nShardGroups = 3;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    brain.deploymentPlans.insert_or_assign(deployment.plan.config.deploymentID(), deployment.plan);
+
+    ContainerPlan retained = {};
+    retained.uuid = uint128_t(0x6206100 + index);
+    retained.config = deployment.plan.config;
+    retained.state = ContainerState::scheduled;
+    retained.runtimeReady = true;
+    retained.fragment = uint8_t(index + 1);
+    IPPrefix address = {};
+    address.network.is6 = true;
+    address.cidr = 128;
+    std::memcpy(address.network.v6, container_network_subnet6.value, sizeof(container_network_subnet6.value));
+    address.network.v6[11] = brain.brainConfig.datacenterFragment;
+    address.network.v6[12] = uint8_t((machine.fragment >> 16) & 0xffu);
+    address.network.v6[13] = uint8_t((machine.fragment >> 8) & 0xffu);
+    address.network.v6[14] = uint8_t(machine.fragment & 0xffu);
+    address.network.v6[15] = retained.fragment;
+    retained.addresses.push_back(address);
+    retained.shardGroup = 0;
+    retained.isStateful = application == 3;
+    retained.nShardGroups = application == 3 ? 3 : 0;
+    prodigyPopulateDefaultStatefulTopology(retained.statefulTopology, 0, retained.config);
+    retained.statefulTopology.servingMode = StatefulTopologyServingMode::serve;
+    NeuronContainerBootstrap bootstrap = {};
+    bootstrap.plan = retained;
+    String bytes = {};
+    suite.require(BitseryEngine::serialize(bytes, bootstrap), "recovered_graph_witness_serializes_legacy_bootstrap");
+    serialized.push_back(std::move(bytes));
+
+    {
+      ContainerView *container = new ContainerView();
+      container->uuid = retained.uuid;
+      container->deploymentID = deployment.plan.config.deploymentID();
+      container->applicationID = application;
+      container->machine = &machine;
+      container->fragment = retained.fragment;
+      container->state = ContainerState::healthy;
+      container->addresses = retained.addresses;
+      container->lifetime = ApplicationLifetime::base;
+      container->isStateful = true;
+      container->shardGroup = 0;
+      container->explicitStatefulTopology = retained.statefulTopology;
+      deployment.containers.insert(container);
+      brain.containers.insert_or_assign(container->uuid, container);
+      machine.upsertContainerIndexEntry(container->deploymentID, container);
+    }
+  }
+  ProdigyPersistentUpdateSelfMachineRecoveryWitness witness = {};
+  witness.machineUUID = machine.uuid;
+  witness.bundleRegistered = true;
+  witness.containerBootstraps = serialized;
+  brain.updateSelfMachineRecoveryWitnesses.push_back(std::move(witness));
+
+  String projectionFailure = {};
+  suite.require(brain.durableRecoveryWitnessBootstrapsProjectable(&machine, serialized, projectionFailure),
+                "recovered_graph_fixture_has_valid_durable_witness");
+  Vector<NeuronContainerBootstrap> emitted = {};
+  auto replay = [&]() {
+    machine.neuron.wBuffer.clear();
+    machine.stateUploadRequestPending = false;
+    emitted.clear();
+    brain.queueNeuronStateUploadForMachine(&machine);
+    forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *frame) {
+      if (NeuronTopic(frame->topic) != NeuronTopic::stateUpload) return;
+      uint8_t *args = frame->args;
+      local_container_subnet6 ignored = {};
+      Message::extractBytes<Alignment::one>(args, reinterpret_cast<uint8_t*>(&ignored), sizeof(ignored));
+      while (args < frame->terminal())
+      {
+        String bytes = {};
+        Message::extractToStringView(args, bytes);
+        NeuronContainerBootstrap bootstrap = {};
+        if (BitseryEngine::deserializeSafe(bytes, bootstrap)) emitted.push_back(std::move(bootstrap));
+      }
+    });
+  };
+  replay();
+  const auto has = [&](uint16_t application, bool stateful, uint32_t nGroups) {
+    return std::any_of(emitted.begin(), emitted.end(), [&](const NeuronContainerBootstrap& bootstrap) {
+      return bootstrap.plan.config.applicationID == application && bootstrap.plan.isStateful == stateful &&
+          bootstrap.plan.nShardGroups == nGroups;
+    });
+  };
+  suite.expect(has(2, true, 1), "recovered_witness_restores_pulse_startup_cardinality");
+  suite.expect(has(5, true, 1), "recovered_witness_restores_radar_startup_cardinality");
+  suite.expect(has(3, true, 3), "recovered_witness_preserves_hot_three_groups");
+  suite.expect(brain.updateSelfMachineRecoveryWitnesses.front().containerBootstraps == serialized,
+               "recovered_witness_bytes_remain_unchanged");
+  bool completeFlags = true;
+  for (const auto& bootstrap : emitted)
+  {
+    if (bootstrap.plan.config.applicationID == 3) continue;
+    Vector<uint64_t> flags = {};
+    prodigyBuildContainerStartupFlags(bootstrap.plan, flags);
+    completeFlags = completeFlags && flags.size() == 3 && flags[0] == 0 && flags[1] == 1;
+  }
+  suite.expect(emitted.size() == 3 && completeFlags, "recovered_graph_startup_has_three_required_flags");
+
+  NeuronContainerBootstrap conflicting = {};
+  suite.require(BitseryEngine::deserializeSafe(serialized[0], conflicting), "recovered_conflict_fixture_decodes");
+  conflicting.plan.isStateful = true;
+  conflicting.plan.nShardGroups = 3;
+  String conflictingBytes = {};
+  suite.require(BitseryEngine::serialize(conflictingBytes, conflicting), "recovered_conflict_fixture_encodes");
+  brain.updateSelfMachineRecoveryWitnesses.front().containerBootstraps[0] = conflictingBytes;
+  replay();
+  suite.expect(has(2, true, 3), "recovered_graph_preserves_explicit_conflicting_count");
+  brain.updateSelfMachineRecoveryWitnesses.front().containerBootstraps = serialized;
+
+  NeuronContainerBootstrap foreign = {};
+  suite.require(BitseryEngine::deserializeSafe(serialized[0], foreign), "recovered_foreign_fixture_decodes");
+  foreign.plan.uuid += 0x1000;
+  String foreignBytes = {};
+  suite.require(BitseryEngine::serialize(foreignBytes, foreign), "recovered_foreign_fixture_encodes");
+  brain.updateSelfMachineRecoveryWitnesses.front().containerBootstraps[0] = foreignBytes;
+  replay();
+  suite.expect(has(2, false, 0), "recovered_graph_does_not_normalize_unindexed_uuid");
+  brain.updateSelfMachineRecoveryWitnesses.front().containerBootstraps = serialized;
+
+  const uint64_t pulseClient = pulse.plan.stateful.clientPrefix;
+  pulse.plan.stateful.clientPrefix = 0;
+  replay();
+  suite.expect(has(2, false, 0), "recovered_noncanonical_graph_is_unchanged");
+  pulse.plan.stateful.clientPrefix = pulseClient;
+  brain.recoveringPersistedNeuronInventory = false;
+  replay();
+  suite.expect(has(2, false, 0) && has(5, false, 0), "nonrecovery_bootstraps_are_unchanged");
+  brain.recoveringPersistedNeuronInventory = true;
+
+  // No bundle witness exists after an ordinary cold failover. The same queue
+  // owner must also project a live indexed inventory whose derived count is
+  // still zero before target calculation resumes.
+  brain.updateSelfMachineRecoveryWitnesses.clear();
+  replay();
+  suite.expect(has(2, true, 1), "recovered_live_projection_restores_pulse_count");
+  suite.expect(has(5, true, 1), "recovered_live_projection_restores_radar_count");
+  suite.expect(has(3, true, 3), "recovered_live_projection_preserves_hot_three_groups");
+
+  for (ApplicationDeployment *deployment : deployments)
+  {
+    for (ContainerView *container : deployment->containers) delete container;
+    deployment->containers.clear();
+    brain.deployments.erase(deployment->plan.config.deploymentID());
+    brain.deploymentPlans.erase(deployment->plan.config.deploymentID());
+  }
+  brain.containers.clear();
   brain.neurons.erase(&machine.neuron);
   brain.machinesByUUID.erase(machine.uuid);
   brain.machines.erase(&machine);

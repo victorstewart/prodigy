@@ -1,0 +1,91 @@
+diff a/prodigy/cousin.discovery.h b/prodigy/cousin.discovery.h	(rejected hunks)
+@@ -198,18 +247,86 @@ static inline bool prodigyCousinCounterpartValid(const ProdigyCousinCounterpart&
+   return true;
+ }
+ 
++static inline bool prodigyFederatedWorkloadAdvertisementValid(
++    const ProdigyFederatedWorkloadAdvertisement& value)
++{
++  if (value.workloadUUID == 0 || value.applicationID == 0 || value.deploymentID == 0 ||
++      cousinRouteServiceApplicationID(value.deploymentID) != value.applicationID ||
++      !prodigyIsSHA256HexDigest(value.canonicalPlanSHA256) ||
++      !prodigyIsSHA256HexDigest(value.artifactSHA256) || value.artifactBytes == 0 ||
++      value.shardGroups == 0 || value.shardGroups >= nStatefulServiceGroupSlots - 1 ||
++      (value.neverShard && value.shardGroups != 1)) return false;
++  return MeshServices::isPrefix(value.seedingPrefix) && MeshServices::isPrefix(value.siblingPrefix) &&
++      MeshServices::isPrefix(value.cousinPrefix) &&
++      cousinRouteServiceApplicationID(value.seedingPrefix) == value.applicationID &&
++      cousinRouteServiceApplicationID(value.siblingPrefix) == value.applicationID &&
++      cousinRouteServiceApplicationID(value.cousinPrefix) == value.applicationID;
++}
++
++static inline bool prodigyCousinDiscoveryRouteOfferPairBound(const ProdigyCousinDiscoverySnapshot& snapshot,
++                                                              const CousinRouteRecord& route)
++{
++  if (!cousinRouteStructurallyValid(route) || !cousinRouteCurrentContract(route) ||
++      route.version != 3 ||
++      route.endpointKind != CousinRouteEndpointKind::privateContainer ||
++      !prodigyCousinDirectIPv6AddressValid(route.destinationPublicAddress) ||
++      route.pairUUID != snapshot.pairUUID || route.rootGeneration != snapshot.rootGeneration ||
++      route.keyEpoch != snapshot.keyEpoch || route.sourceClusterUUID != snapshot.sourceClusterUUID ||
++      route.destinationClusterUUID != snapshot.peerClusterUUID) return false;
++  return true;
++}
++
++static inline bool prodigyCousinDiscoveryRouteOfferValid(const ProdigyCousinDiscoverySnapshot& snapshot,
++                                                          const CousinRouteRecord& route)
++{
++  if (!prodigyCousinDiscoveryRouteOfferPairBound(snapshot, route)) return false;
++  // A terminal record does not need a still-live workload advertisement. Its
++  // recipient may only apply it as a native transition of its exact durable
++  // route, so it removes authority and cannot create replacement authority.
++  if (cousinRouteTerminal(route)) return true;
++  // Restrict the advertised route to the source's exact declared workload
++  // namespace. A receiver must still authenticate its matching counterpart;
++  // this carrier cannot enlarge route authority.
++  return std::any_of(snapshot.workloads.begin(), snapshot.workloads.end(), [&](const auto& workload) {
++    return route.logicalWorkloadUUID == workload.workloadUUID &&
++        route.sourceApplicationID == workload.applicationID &&
++        route.destinationApplicationID == workload.applicationID &&
++        (route.sourceCousinServicePrefix == workload.seedingPrefix ||
++         route.sourceCousinServicePrefix == workload.siblingPrefix ||
++         route.sourceCousinServicePrefix == workload.cousinPrefix) &&
++        route.destinationCousinServicePrefix == route.sourceCousinServicePrefix;
++  });
++}
++
++// A receiver invokes this only against its locally persisted offer for the
++// same route.  The wire record itself remains an observation; this prevents a
++// delayed terminal offer from replacing a newer local generation.
++static inline bool prodigyCousinDiscoveryRouteOfferTransitionValid(
++    const ProdigyCousinDiscoverySnapshot& snapshot, const CousinRouteRecord& prior,
++    const CousinRouteRecord& next)
++{
++  return prodigyCousinDiscoveryRouteOfferPairBound(snapshot, prior) &&
++      prodigyCousinDiscoveryRouteOfferValid(snapshot, next) && prior.routeUUID == next.routeUUID &&
++      cousinRouteTransitionAllowed(prior, next);
++}
++
+ static inline bool prodigyCousinDiscoverySnapshotValid(const ProdigyCousinDiscoverySnapshot& snapshot)
+ {
+   if ((snapshot.protocolVersion != ProdigyCousinDiscoverySnapshot::version &&
+-       snapshot.protocolVersion != ProdigyCousinDiscoverySnapshot::privateContainerVersion) || snapshot.pairUUID == 0 ||
++       snapshot.protocolVersion != ProdigyCousinDiscoverySnapshot::privateContainerVersion &&
++       snapshot.protocolVersion != ProdigyCousinDiscoverySnapshot::federationVersion) || snapshot.pairUUID == 0 ||
+       snapshot.sourceClusterUUID == 0 || snapshot.peerClusterUUID == 0 ||
+       snapshot.sourceClusterUUID == snapshot.peerClusterUUID || snapshot.rootGeneration == 0 ||
+       snapshot.keyEpoch == 0 || snapshot.authorityGeneration == 0 ||
+-      snapshot.records.size() > ProdigyCousinDiscoveryMaximumRecords) return false;
++      snapshot.records.size() > ProdigyCousinDiscoveryMaximumRecords ||
++      snapshot.workloads.size() > ProdigyCousinDiscoveryMaximumFederatedWorkloads ||
++      snapshot.routeOffers.size() > ProdigyCousinDiscoveryMaximumRouteOffers ||
++      (snapshot.protocolVersion < ProdigyCousinDiscoverySnapshot::federationVersion &&
++       (!snapshot.workloads.empty() || !snapshot.routeOffers.empty()))) return false;
+   for (uint32_t index = 0; index < snapshot.records.size(); ++index)
+   {
+     const auto& record = snapshot.records[index];
+-    if (!prodigyCousinCounterpartValid(record, snapshot.protocolVersion == ProdigyCousinDiscoverySnapshot::privateContainerVersion) || record.permission.pairUUID != snapshot.pairUUID ||
++    if (!prodigyCousinCounterpartValid(record, snapshot.protocolVersion >= ProdigyCousinDiscoverySnapshot::privateContainerVersion) || record.permission.pairUUID != snapshot.pairUUID ||
+         record.permission.localClusterUUID != snapshot.sourceClusterUUID ||
+         record.permission.peerClusterUUID != snapshot.peerClusterUUID ||
+         record.permission.acceptedAuthorityGeneration > snapshot.authorityGeneration) return false;

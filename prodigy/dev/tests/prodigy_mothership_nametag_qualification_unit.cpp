@@ -1528,6 +1528,14 @@ int main()
     request.retainUntilMilliseconds = Time::now<TimeResolution::ms>() + 60000;
   }
   assert(mothershipNametagAllMastersRecordValid(cuts));
+  // Historical retained-cut records remain decodable for recovery/audit, but
+  // their intent is explicitly retired before the command can mutate a row.
+  String legacyCutBytes = {}; auto legacyCut = cuts;
+  MothershipNametagAllMastersRecord decodedLegacyCut = {};
+  assert(BitseryEngine::serialize(legacyCutBytes, legacyCut) &&
+      BitseryEngine::deserializeSafe(legacyCutBytes, decodedLegacyCut) &&
+      mothershipNametagAllMastersRecordValid(decodedLegacyCut) &&
+      mothershipNametagAllMastersIntentRetired(decodedLegacyCut.intent));
   MothershipNametagAllMastersRecord checkpoint;
   assert(registry->persistNametagAllMasters(cuts, checkpoint, resumed, &failure) && !resumed);
   assert(registry->updateNametagAllMastersSourceCut(cuts.intent.operationUUID, 0, true, nullptr, checkpoint, &failure));
@@ -2639,7 +2647,7 @@ int main()
   retainedTruthPlan.config.versionID = 0x42;
   retainedTruthPlan.config.type = ApplicationType::stateful;
   retainedTruthPlan.isStateful = true;
-  retainedTruthPlan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  retainedTruthPlan.stateful.allMasters = false;
   DeploymentIdentityReport retainedTruthIdentity = {};
   retainedTruthIdentity.version = 4; retainedTruthIdentity.found = retainedTruthIdentity.live = true;
   retainedTruthIdentity.applicationID = MeshRegistry::Truth::applicationID;
@@ -3078,7 +3086,7 @@ int main()
       item.artifactPath.assign("/task/initial-seed.blob"_ctv);
       item.artifactSHA256 = digest('a'); item.artifactBytes = 8192;
       DeploymentPlan plan = {};
-      plan.isStateful = true; plan.stateful.writerMode = StatefulWriterMode::allMasters;
+      plan.isStateful = true; plan.stateful.allMasters = true;
       plan.config.type = ApplicationType::stateful; plan.config.applicationID = app;
       plan.config.versionID = item.deploymentID & UINT64_C(0x0000ffffffffffff);
       plan.config.containerBlobSHA256 = item.artifactSHA256; plan.config.containerBlobBytes = item.artifactBytes;
@@ -3110,254 +3118,12 @@ int main()
   assert(mothershipNametagInitialSeedRecordValid(changedInitial));
   assert(!registry->persistNametagInitialSeed(changedInitial, resumed, &failure));
 
-  // An expired cut can only lead to one hash-linked management run. Its
-  // native operation remains the exact immutable remote bootstrap identity.
-  {
-    auto rootIntent = initialIntent; rootIntent.operationUUID = 0xa114;
-    auto bootstrap = initial; bootstrap.operationUUID = rootIntent.operationUUID;
-    bootstrap.intentBytes.clear();
-    assert(BitseryEngine::serialize(bootstrap.intentBytes, rootIntent));
-    assert(prodigyComputeSHA256Hex(bootstrap.intentBytes, bootstrap.intentSHA256));
-    assert(registry->persistNametagInitialSeed(bootstrap, resumed, &failure) && !resumed);
-    auto expired = cuts; expired.intent = rootIntent;
-    const auto expiredAt = Time::now<TimeResolution::ms>() - 1;
-    for (auto& item : expired.sourceCuts) {
-      item.request.operationUUID = rootIntent.operationUUID; item.request.retainUntilMilliseconds = expiredAt;
-      item.request.sourceDeploymentID = item.request.applicationID == 2 ? rootIntent.sites[0].pulseDeploymentID :
-          item.request.applicationID == 3 ? rootIntent.sites[0].hotDeploymentID :
-          item.request.applicationID == 4 ? rootIntent.sites[0].coldDeploymentID : rootIntent.sites[0].radarDeploymentID;
-    }
-    auto digestOf = [](auto value) { String bytes, hash; assert(BitseryEngine::serialize(bytes, value));
-      assert(prodigyComputeSHA256Hex(bytes, hash)); return hash; };
-    expired.requestSHA256 = digestOf(expired.intent);
-    assert(registry->persistNametagAllMasters(expired, checkpoint, resumed, &failure) && !resumed);
-    auto recovery = rootIntent; recovery.protocolVersion = recovery.expiredCutRecoveryVersion;
-    recovery.operationUUID = 0xa115; recovery.sourceBaselineOperationUUID = 0xa116;
-    recovery.predecessorOperationUUID = rootIntent.operationUUID;
-    recovery.predecessorRecordSHA256 = digestOf(expired);
-    recovery.predecessorBaselineSHA256 = digestOf(recordedBaseline);
-    for (uint16_t app : {uint16_t(3), uint16_t(4)}) {
-      MothershipNametagSourceRepairPlan plan; plan.applicationID = app;
-      plan.previousDeploymentID = app == 3 ? rootIntent.sites[0].hotDeploymentID : rootIntent.sites[0].coldDeploymentID;
-      plan.successorDeploymentID = plan.previousDeploymentID + 10;
-      auto& observed = plan.predecessor; observed.version = 6; observed.found = observed.live = observed.isStateful = true;
-      observed.clusterUUID = rootIntent.sites[0].clusterUUID; observed.applicationID = app;
-      observed.deploymentID = plan.previousDeploymentID; observed.nShardGroups = 3;
-      observed.nTarget = observed.nDeployed = observed.nHealthy = 9;
-      DeploymentPlan before; before.isStateful = before.stateful.allowUpdateInPlace = true; before.stateful.writerMode = StatefulWriterMode::allMasters;
-      before.config.type = ApplicationType::stateful; before.config.applicationID = app;
-      before.config.versionID = plan.previousDeploymentID & UINT64_C(0x0000ffffffffffff);
-      before.config.containerBlobSHA256 = digest('a'); before.config.containerBlobBytes = 8192;
-      observed.containerBlobSHA256 = before.config.containerBlobSHA256; observed.containerBlobBytes = before.config.containerBlobBytes;
-      assert(BitseryEngine::serialize(observed.normalizedDeploymentPlan, before));
-      observed.canonicalPlanSHA256 = digestOf(before);
-      for (uint32_t group = 0; group < 3; ++group) for (uint32_t replica = 0; replica < 3; ++replica) {
-        const auto old = std::find_if(expired.sourceCuts.begin(), expired.sourceCuts.end(), [&](const auto& cut) {
-          return cut.request.applicationID == app && cut.request.shardGroup == group; });
-        assert(old != expired.sourceCuts.end());
-        auto& member = observed.statefulRuntimeCohort.emplace_back(); member.storeKind = DeploymentIdentityStoreKind::kv;
-        member.clusterUUID = observed.clusterUUID; member.shardGroup = group; member.machineUUID = 0x900 + replica;
-        member.containerUUID = old->request.sourceContainerUUID + replica * 0x1000;
-        member.replicaUUID = member.containerUUID; member.allMasters = true;
-      }
-      auto next = before; next.config.versionID += 10; next.config.containerBlobSHA256 = digest('b'); next.config.containerBlobBytes = 9000;
-      plan.artifactSHA256 = next.config.containerBlobSHA256; plan.artifactBytes = next.config.containerBlobBytes;
-      assert(BitseryEngine::serialize(plan.normalizedPlan, next)); plan.planSHA256 = digestOf(next);
-      assert(mothershipNametagSourceRepairPlanValid(plan));
-      auto wrong = plan; next.config.storageMB += 1; wrong.normalizedPlan.clear();
-      assert(BitseryEngine::serialize(wrong.normalizedPlan, next)); wrong.planSHA256 = digestOf(next);
-      assert(!mothershipNametagSourceRepairPlanValid(wrong));
-      if (app == 3) recovery.sites[0].hotDeploymentID = plan.successorDeploymentID;
-      else recovery.sites[0].coldDeploymentID = plan.successorDeploymentID;
-      recovery.sourceRepairPlans.push_back(std::move(plan));
-    }
-    recovery.initialSeedRecordSHA256 = digestOf(bootstrap);
-    assert(mothershipNametagAllMastersIntentValid(recovery));
-
-    // v8 repairs only the expired Radar predecessor and preserves every remote
-    // plan and gateway binding from the original all-masters admission.
-    auto radarRecovery = rootIntent;
-    radarRecovery.protocolVersion = radarRecovery.radarExpiredCutRecoveryVersion;
-    radarRecovery.operationUUID = 0xa117; radarRecovery.sourceBaselineOperationUUID = 0xa118;
-    radarRecovery.predecessorOperationUUID = rootIntent.operationUUID;
-    radarRecovery.predecessorRecordSHA256 = digestOf(expired);
-    radarRecovery.predecessorBaselineSHA256 = digestOf(recordedBaseline);
-    radarRecovery.initialSeedRecordSHA256 = digestOf(bootstrap);
-    MothershipNametagSourceRepairPlan radarPlan = {};
-    radarPlan.applicationID = MeshRegistry::Radar::applicationID;
-    radarPlan.previousDeploymentID = rootIntent.sites[0].radarDeploymentID;
-    radarPlan.successorDeploymentID = radarPlan.previousDeploymentID + 10;
-    auto& radarObserved = radarPlan.predecessor;
-    radarObserved.version = 6; radarObserved.found = radarObserved.live = radarObserved.isStateful = true;
-    radarObserved.clusterUUID = rootIntent.sites[0].clusterUUID;
-    radarObserved.applicationID = MeshRegistry::Radar::applicationID;
-    radarObserved.deploymentID = radarPlan.previousDeploymentID; radarObserved.nShardGroups = 1;
-    radarObserved.nTarget = radarObserved.nDeployed = radarObserved.nHealthy = 3;
-    DeploymentPlan radarBefore = {}; radarBefore.isStateful = radarBefore.stateful.allowUpdateInPlace = true; radarBefore.stateful.writerMode = StatefulWriterMode::allMasters;
-    radarBefore.config.type = ApplicationType::stateful; radarBefore.config.applicationID = MeshRegistry::Radar::applicationID;
-    radarBefore.config.versionID = radarPlan.previousDeploymentID & UINT64_C(0x0000ffffffffffff);
-    radarBefore.config.containerBlobSHA256 = digest('a'); radarBefore.config.containerBlobBytes = 8192;
-    radarObserved.containerBlobSHA256 = radarBefore.config.containerBlobSHA256; radarObserved.containerBlobBytes = radarBefore.config.containerBlobBytes;
-    assert(BitseryEngine::serialize(radarObserved.normalizedDeploymentPlan, radarBefore));
-    radarObserved.canonicalPlanSHA256 = digestOf(radarBefore);
-    const auto radarCut = std::find_if(expired.sourceCuts.begin(), expired.sourceCuts.end(), [](const auto& cut) {
-      return cut.request.applicationID == MeshRegistry::Radar::applicationID && cut.request.shardGroup == 0;
-    });
-    assert(radarCut != expired.sourceCuts.end());
-    for (uint32_t replica = 0; replica < 3; ++replica) {
-      auto& radarMember = radarObserved.statefulRuntimeCohort.emplace_back();
-      radarMember.storeKind = DeploymentIdentityStoreKind::graph; radarMember.clusterUUID = radarObserved.clusterUUID;
-      radarMember.shardGroup = 0; radarMember.machineUUID = 0x901 + replica;
-      radarMember.containerUUID = radarCut->request.sourceContainerUUID + replica * 0x1000;
-      radarMember.replicaUUID = radarMember.containerUUID; radarMember.allMasters = true;
-    }
-    auto radarNext = radarBefore; radarNext.config.versionID += 10; radarNext.config.containerBlobSHA256 = digest('b'); radarNext.config.containerBlobBytes = 9000;
-    radarPlan.artifactSHA256 = radarNext.config.containerBlobSHA256; radarPlan.artifactBytes = radarNext.config.containerBlobBytes;
-    assert(BitseryEngine::serialize(radarPlan.normalizedPlan, radarNext)); radarPlan.planSHA256 = digestOf(radarNext);
-    assert(mothershipNametagSourceRepairPlanValid(radarPlan));
-    radarRecovery.sites[0].radarDeploymentID = radarPlan.successorDeploymentID;
-    radarRecovery.sourceRepairPlans.push_back(radarPlan);
-    assert(mothershipNametagAllMastersIntentValid(radarRecovery));
-    assert(!registry->persistNametagExpiredCutRecoveryPreparation(recovery, resumed, &failure));
-    for (uint32_t i = 0; i < 8; ++i) {
-      assert(registry->updateNametagInitialSeedProgress(bootstrap.operationUUID, i, false, &failure));
-      assert(registry->updateNametagInitialSeedProgress(bootstrap.operationUUID, i, true, &failure));
-    }
-    assert(registry->loadNametagInitialSeed(bootstrap.operationUUID, bootstrap, &failure));
-    recovery.initialSeedRecordSHA256 = digestOf(bootstrap);
-    assert(mothershipNametagExpiredCutRecoveryMatches(recovery, expired, bootstrap, expiredAt + 1));
-    radarRecovery.initialSeedRecordSHA256 = digestOf(bootstrap);
-    MothershipNametagAllMastersIntent decodedRadarRecovery; String radarRecoveryBytes;
-    assert(BitseryEngine::serialize(radarRecoveryBytes, radarRecovery) &&
-           BitseryEngine::deserializeSafe(radarRecoveryBytes, decodedRadarRecovery));
-    assert(mothershipNametagAllMastersIntentValid(decodedRadarRecovery) && digestOf(decodedRadarRecovery) == digestOf(radarRecovery));
-    assert(mothershipNametagExpiredCutRecoveryMatches(radarRecovery, expired, bootstrap, expiredAt + 1));
-    auto radarUnboundSource = radarRecovery; ++radarUnboundSource.sourceRepairPlans[0].predecessor.statefulRuntimeCohort[0].containerUUID;
-    assert(!mothershipNametagExpiredCutRecoveryMatches(radarUnboundSource, expired, bootstrap, expiredAt + 1));
-    auto radarSourceUnrelatedChanged = radarRecovery; ++radarSourceUnrelatedChanged.sites[0].hotDeploymentID;
-    assert(!mothershipNametagExpiredCutRecoveryMatches(radarSourceUnrelatedChanged, expired, bootstrap, expiredAt + 1));
-    auto radarRemotePlanChanged = radarRecovery; ++radarRemotePlanChanged.sites[1].radarDeploymentID;
-    assert(!mothershipNametagExpiredCutRecoveryMatches(radarRemotePlanChanged, expired, bootstrap, expiredAt + 1));
-    auto radarGatewayChanged = radarRecovery; radarGatewayChanged.directGatewayAuthorities.emplace_back();
-    assert(!mothershipNametagExpiredCutRecoveryMatches(radarGatewayChanged, expired, bootstrap, expiredAt + 1));
-    auto radarChallengeMissing = expired; radarChallengeMissing.sourceCuts[7].dispatched = true; radarChallengeMissing.sourceCuts[7].request.memberRequestUUID = 0;
-    assert(!mothershipNametagExpiredCutRecoveryMatches(radarRecovery, radarChallengeMissing, bootstrap, expiredAt + 1));
-    auto radarAlreadySeeded = expired; radarAlreadySeeded.phase = MothershipNametagAllMastersRecord::Phase::remoteSeeding;
-    assert(!mothershipNametagExpiredCutRecoveryMatches(radarRecovery, radarAlreadySeeded, bootstrap, expiredAt + 1));
-    auto radarNotExpired = expired; radarNotExpired.sourceCuts[7].request.retainUntilMilliseconds = expiredAt + 1000;
-    assert(!mothershipNametagExpiredCutRecoveryMatches(radarRecovery, radarNotExpired, bootstrap, expiredAt + 1));
-    auto notExpired = expired; notExpired.sourceCuts[7].request.retainUntilMilliseconds += 1000;
-    assert(!mothershipNametagExpiredCutRecoveryMatches(recovery, notExpired, bootstrap, expiredAt + 1));
-    auto ambiguous = expired; ambiguous.sourceCuts[1].dispatched = true;
-    assert(!mothershipNametagExpiredCutRecoveryMatches(recovery, ambiguous, bootstrap, expiredAt + 1));
-    auto wrongTarget = recovery; ++wrongTarget.sites[1].hotDeploymentID;
-    assert(!mothershipNametagExpiredCutRecoveryMatches(wrongTarget, expired, bootstrap, expiredAt + 1));
-    auto wrongApp = recovery; ++wrongApp.sites[0].app6DeploymentID;
-    assert(!mothershipNametagExpiredCutRecoveryMatches(wrongApp, expired, bootstrap, expiredAt + 1));
-    auto wrongHash = recovery; wrongHash.predecessorRecordSHA256 = digest('f');
-    assert(!registry->persistNametagExpiredCutRecoveryPreparation(wrongHash, resumed, &failure));
-    assert(registry->persistNametagExpiredCutRecoveryPreparation(recovery, resumed, &failure) && !resumed);
-    assert(registry->persistNametagExpiredCutRecoveryPreparation(recovery, resumed, &failure) && resumed);
-    auto second = recovery; ++second.operationUUID;
-    assert(!registry->persistNametagExpiredCutRecoveryPreparation(second, resumed, &failure));
-    assert(!registry->updateNametagAllMastersSourceCut(expired.intent.operationUUID, 0, true, nullptr, checkpoint, &failure));
-    assert(registry->loadNametagAllMasters(expired.intent.operationUUID, checkpoint, &failure));
-    assert(digestOf(checkpoint) == recovery.predecessorRecordSHA256);
-    MothershipNametagAllMastersIntent decodedRecovery; String recoveryBytes;
-    assert(BitseryEngine::serialize(recoveryBytes, recovery) && BitseryEngine::deserializeSafe(recoveryBytes, decodedRecovery));
-    assert(mothershipNametagAllMastersIntentValid(decodedRecovery) && digestOf(decodedRecovery) == digestOf(recovery));
-    auto run = expired; run.intent = recovery; run.requestSHA256 = digestOf(recovery);
-    for (auto& item : run.sourceCuts) {
-      item.request.requestUUID += 0x50000; item.request.retainUntilMilliseconds = expiredAt + 60000;
-      if (item.request.applicationID == 3 || item.request.applicationID == 4) {
-        item.request.sourceDeploymentID = item.request.applicationID == 3 ? recovery.sites[0].hotDeploymentID : recovery.sites[0].coldDeploymentID;
-        item.request.sourceContainerUUID += 0x100000;
-      }
-    }
-    assert(mothershipNametagAllMastersRecordValid(run));
-    assert(mothershipNametagSeedOperationUUID(run) == bootstrap.operationUUID && run.intent.operationUUID != bootstrap.operationUUID);
-    Vector<DeploymentIdentityReport> repairedReports[4] = {cutReports[0], cutReports[1], cutReports[2], cutReports[3]};
-    for (const auto& plan : bootstrap.plans) {
-      auto& observed = repairedReports[plan.applicationID - 2][plan.site];
-      observed.deploymentID = plan.deploymentID; observed.normalizedDeploymentPlan = plan.normalizedPlan;
-      observed.canonicalPlanSHA256 = plan.planSHA256; observed.containerBlobSHA256 = plan.artifactSHA256;
-      observed.containerBlobBytes = plan.artifactBytes;
-    }
-    for (const auto& plan : recovery.sourceRepairPlans) {
-      auto& observed = repairedReports[plan.applicationID - 2][0]; observed = plan.predecessor;
-      observed.deploymentID = plan.successorDeploymentID; observed.normalizedDeploymentPlan = plan.normalizedPlan;
-      observed.canonicalPlanSHA256 = plan.planSHA256; observed.containerBlobSHA256 = plan.artifactSHA256;
-      observed.containerBlobBytes = plan.artifactBytes;
-    }
-    assert(mothershipNametagExpiredCutRecoveryReportsMatch(recovery, bootstrap, repairedReports[0], repairedReports[1], repairedReports[2], repairedReports[3]));
-    repairedReports[1][1].containerBlobSHA256 = digest('f');
-    assert(!mothershipNametagExpiredCutRecoveryReportsMatch(recovery, bootstrap, repairedReports[0], repairedReports[1], repairedReports[2], repairedReports[3]));
-    repairedReports[1][1].containerBlobSHA256 = bootstrap.plans[1].artifactSHA256;
-    Vector<DeploymentIdentityReport> radarRepairedReports[4] = {cutReports[0], cutReports[1], cutReports[2], cutReports[3]};
-    for (const auto& plan : bootstrap.plans) {
-      auto& observed = radarRepairedReports[plan.applicationID - 2][plan.site];
-      observed.deploymentID = plan.deploymentID; observed.normalizedDeploymentPlan = plan.normalizedPlan;
-      observed.canonicalPlanSHA256 = plan.planSHA256; observed.containerBlobSHA256 = plan.artifactSHA256;
-      observed.containerBlobBytes = plan.artifactBytes;
-    }
-    auto& repairedRadar = radarRepairedReports[MeshRegistry::Radar::applicationID - 2][0];
-    repairedRadar = radarPlan.predecessor; repairedRadar.deploymentID = radarPlan.successorDeploymentID;
-    repairedRadar.normalizedDeploymentPlan = radarPlan.normalizedPlan; repairedRadar.canonicalPlanSHA256 = radarPlan.planSHA256;
-    repairedRadar.containerBlobSHA256 = radarPlan.artifactSHA256; repairedRadar.containerBlobBytes = radarPlan.artifactBytes;
-    assert(mothershipNametagExpiredCutRecoveryReportsMatch(radarRecovery, bootstrap, radarRepairedReports[0], radarRepairedReports[1], radarRepairedReports[2], radarRepairedReports[3]));
-    const auto savedRadarRemote = radarRepairedReports[3][1];
-    radarRepairedReports[3][1].containerBlobSHA256 = digest('e');
-    assert(!mothershipNametagExpiredCutRecoveryReportsMatch(radarRecovery, bootstrap, radarRepairedReports[0], radarRepairedReports[1], radarRepairedReports[2], radarRepairedReports[3]));
-    radarRepairedReports[3][1] = savedRadarRemote;
-    auto readyRecovery = run;
-    for (auto& cut : readyRecovery.sourceCuts) {
-      cut.dispatched = true; cut.request.memberRequestUUID = cut.request.requestUUID + 0x100;
-      cut.proof = cut.request; cut.proof.response = cut.proof.ready = true;
-      cut.proof.cutUUID = cut.request.requestUUID + 0x200; cut.proof.cutGeneration = 1;
-      cut.proof.contentSHA256 = digest('b'); cut.proof.headsSHA256 = digest('c');
-    }
-    assert(mothershipNametagSourceCutPlacementsSynthesize(readyRecovery, repairedReports[0], repairedReports[1], repairedReports[2], repairedReports[3], digest('f')));
-    assert(mothershipNametagAllMastersRecordValid(readyRecovery));
-    ProdigyStatefulStoreSeedAuthority recoveryAuthority;
-    assert(mothershipNametagSourceCutAuthority(readyRecovery, readyRecovery.seedPlacements.front(), recoveryAuthority));
-    assert(recoveryAuthority.operationUUID == bootstrap.operationUUID && recoveryAuthority.sourceBaselineOperationUUID == recovery.sourceBaselineOperationUUID &&
-        recoveryAuthority.sourceRequestUUID == run.sourceCuts.front().request.requestUUID);
-    assert(!registry->persistNametagAllMasters(run, checkpoint, resumed, &failure)); // fresh baseline still absent
-    auto freshBaseline = recordedBaseline; freshBaseline.command.operationUUID = recovery.sourceBaselineOperationUUID;
-    freshBaseline.command.hotDeploymentID = recovery.sites[0].hotDeploymentID;
-    freshBaseline.command.coldDeploymentID = recovery.sites[0].coldDeploymentID;
-    freshBaseline.receipt.operationUUID = freshBaseline.command.operationUUID;
-    MothershipNametagSourceBaselineRecord storedFresh;
-    assert(registry->recordNametagSourceBaseline(freshBaseline, storedFresh, resumed, &failure));
-    assert(registry->persistNametagAllMasters(run, checkpoint, resumed, &failure) && !resumed);
-    auto retry = run; for (auto& cut : retry.sourceCuts) ++cut.request.requestUUID;
-    assert(registry->persistNametagAllMasters(retry, checkpoint, resumed, &failure) && resumed);
-    assert(checkpoint.sourceCuts[0].request.requestUUID == run.sourceCuts[0].request.requestUUID);
-    auto reused = run; reused.sourceCuts[0].request.requestUUID = expired.sourceCuts[0].request.requestUUID;
-    assert(!registry->persistNametagAllMasters(reused, checkpoint, resumed, &failure));
-    assert(registry->updateNametagAllMastersSourceCut(run.intent.operationUUID, 0, true, nullptr, checkpoint, &failure));
-    auto pending = checkpoint.sourceCuts[0].request; pending.response = true; pending.memberRequestUUID = 0x333333;
-    assert(registry->updateNametagAllMastersSourceCut(run.intent.operationUUID, 0, false, &pending, checkpoint, &failure));
-    assert(registry->persistNametagAllMasters(retry, checkpoint, resumed, &failure) && resumed);
-    assert(checkpoint.sourceCuts[0].request.memberRequestUUID == pending.memberRequestUUID);
-    assert(registry->loadNametagAllMasters(expired.intent.operationUUID, checkpoint, &failure) && digestOf(checkpoint) == recovery.predecessorRecordSHA256);
-    assert(registry->loadNametagInitialSeed(bootstrap.operationUUID, bootstrap, &failure) && digestOf(bootstrap) == recovery.initialSeedRecordSHA256);
-    MothershipNametagSourceBaselineRecord unchangedBaseline; bool unchangedFound = false;
-    assert(registry->loadNametagSourceBaseline(rootIntent.sourceBaselineOperationUUID, unchangedBaseline, unchangedFound, &failure) && unchangedFound &&
-        digestOf(unchangedBaseline) == recovery.predecessorBaselineSHA256);
-  }
-
   registry.reset();
   {
     MothershipClusterRegistry reopened(path);
     MothershipNametagInitialSeedRecord reopenedInitial = {};
     assert(reopened.loadNametagInitialSeed(initial.operationUUID, reopenedInitial, &failure));
     assert(reopenedInitial.dispatchMask == 1 && reopenedInitial.completedMask == 1);
-    MothershipNametagAllMastersIntent reopenedRecovery; bool recoveryFound = false;
-    assert(reopened.loadNametagExpiredCutRecoveryPreparation(0xa114, reopenedRecovery, recoveryFound, &failure) && recoveryFound && reopenedRecovery.operationUUID == 0xa115);
-    MothershipNametagAllMastersRecord reopenedRun;
-    assert(reopened.loadNametagAllMasters(0xa115, reopenedRun, &failure) && reopenedRun.sourceCuts[0].request.memberRequestUUID == 0x333333 &&
-        mothershipNametagSeedOperationUUID(reopenedRun) == 0xa114);
     assert(reopened.loadNametagAllMasters(allMasters.intent.operationUUID, recordedAllMasters, &failure));
     assert(reopened.loadNametagQualificationIntent(adapter, intent.runUUID, resumedIntent, intentFound, &failure) && intentFound);
     assert(resumedIntent.executionGeneration == intent.executionGeneration &&

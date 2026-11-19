@@ -230,6 +230,22 @@ static ProdigySDK::MessageFrame parseFixtureFrame(const char *name)
 int main(void)
 {
   TestSuite suite;
+  ProdigySDK::Bytes topicFrame;
+  ProdigySDK::MessageFrame topicMessage;
+  for (const uint16_t retiredTopic : {uint16_t(27), uint16_t(28)})
+  {
+    topicFrame.clear();
+    ProdigySDK::buildMessageFrame(topicFrame, static_cast<ProdigySDK::ContainerTopic>(retiredTopic), {});
+    suite.expect(ProdigySDK::parseMessageFrame(topicFrame, topicMessage) == ProdigySDK::Result::protocol,
+        "retired source-cut topic rejected");
+  }
+  topicFrame.clear();
+  ProdigySDK::buildMessageFrame(topicFrame, ProdigySDK::ContainerTopic::nametagHandoffBarrier, {});
+  suite.expect(ProdigySDK::parseMessageFrame(topicFrame, topicMessage) == ProdigySDK::Result::ok &&
+      topicMessage.topic == ProdigySDK::ContainerTopic::nametagHandoffBarrier,
+      "handoff barrier topic preserved");
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "retired-source-cut") == 0)
+    return suite.failed == 0 ? 0 : 1;
 
   ProdigySDK::CredentialBundle bundle;
   suite.expect(

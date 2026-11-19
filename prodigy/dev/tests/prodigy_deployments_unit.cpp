@@ -10,10 +10,12 @@
 
 #include <cstdlib>
 #include <cstdio>
+#include <atomic>
 #include <deque>
 #include <filesystem>
 #include <functional>
 #include <signal.h>
+#include <thread>
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -68,6 +70,14 @@ public:
 
 };
 
+class ContainerManagerCredentialTransitionTestAccess {
+public:
+  static bool setIDs(uid_t uid, gid_t gid)
+  {
+    return ContainerManager::rawClonedChildSetresIDs(uid, gid);
+  }
+};
+
 class TestBrain final : public BrainBase {
 public:
 
@@ -120,7 +130,7 @@ public:
     servingDecision.applicationID = deployment->plan.config.applicationID;
     servingDecision.operationID = deployment->statefulWorkerTopologyUpgradeOperationID;
     servingDecision.phase = phase;
-    servingDecision.allMasters = (deployment->plan.stateful.writerMode == StatefulWriterMode::allMasters);
+    servingDecision.allMasters = deployment->plan.stateful.allMasters;
     servingDecision.targetConfig = deployment->statefulWorkerTopologyUpgradeTargetConfig();
     servingFixtureMachine.uuid = 1;
     for (ContainerView *container : deployment->containers)
@@ -1113,6 +1123,82 @@ static void testStorageParentTraversal(TestSuite& suite)
   }
 }
 
+static void testRawClonedChildCredentialTransition(TestSuite& suite)
+{
+  std::atomic<bool> stopSibling {false};
+  std::thread sibling([&] {
+    while (stopSibling.load(std::memory_order_relaxed) == false)
+      std::this_thread::yield();
+  });
+
+  int sync[2] = {-1, -1};
+  suite.expect(pipe2(sync, O_CLOEXEC) == 0, "raw_cloned_child_credentials_sync_pipe_created");
+  if (sync[0] < 0 || sync[1] < 0)
+  {
+    stopSibling.store(true, std::memory_order_relaxed);
+    sibling.join();
+    return;
+  }
+
+  struct clone_args args = {};
+  args.flags = CLONE_NEWUSER;
+  args.exit_signal = SIGCHLD;
+  const pid_t child = pid_t(syscall(SYS_clone3, &args, sizeof(args)));
+  suite.expect(child >= 0, "raw_cloned_child_credentials_clone3_created");
+  if (child == 0)
+  {
+    close(sync[1]);
+    char start = 0;
+    if (read(sync[0], &start, sizeof(start)) != ssize_t(sizeof(start)) || start != 'R') _exit(10);
+    close(sync[0]);
+    _exit(ContainerManagerCredentialTransitionTestAccess::setIDs(0, 0) ? 0 : 11);
+  }
+
+  if (child > 0)
+  {
+    auto writeMap = [&](const char *name, const char *contents) {
+      char path[96] = {};
+      std::snprintf(path, sizeof(path), "/proc/%d/%s", int(child), name);
+      const int fd = open(path, O_WRONLY | O_CLOEXEC);
+      if (fd < 0) return false;
+      const bool written = write(fd, contents, std::strlen(contents)) == ssize_t(std::strlen(contents));
+      close(fd);
+      return written;
+    };
+    char uidMap[64] = {}, gidMap[64] = {};
+    std::snprintf(uidMap, sizeof(uidMap), "0 %u 1\n", unsigned(getuid()));
+    std::snprintf(gidMap, sizeof(gidMap), "0 %u 1\n", unsigned(getgid()));
+    const bool mapped = writeMap("uid_map", uidMap) && writeMap("setgroups", "deny\n") && writeMap("gid_map", gidMap);
+    suite.expect(mapped, "raw_cloned_child_credentials_user_namespace_mapped");
+    const char start = 'R';
+    const bool released = mapped && write(sync[1], &start, sizeof(start)) == ssize_t(sizeof(start));
+    suite.expect(released, "raw_cloned_child_credentials_child_released_after_mapping");
+    close(sync[1]);
+    if (!released) kill(child, SIGKILL);
+    int status = 0;
+    pid_t completed = 0;
+    for (unsigned attempt = 0; released && attempt < 50 && completed == 0; ++attempt)
+    {
+      completed = waitpid(child, &status, WNOHANG);
+      if (completed == 0) usleep(100'000);
+    }
+    if (completed == 0)
+    {
+      kill(child, SIGKILL);
+      completed = waitpid(child, &status, 0);
+    }
+    suite.expect(completed == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                 "raw_cloned_child_credentials_multithreaded_parent_does_not_deadlock_setxid");
+  }
+  else
+  {
+    close(sync[0]);
+    close(sync[1]);
+  }
+  stopSibling.store(true, std::memory_order_relaxed);
+  sibling.join();
+}
+
 static void testInplacePairingOrder(TestSuite& suite)
 {
   // An in-place successor must not serialize the replaced local sibling into
@@ -1149,7 +1235,7 @@ static void testInplacePairingOrder(TestSuite& suite)
   previous.plan.config.type = ApplicationType::stateful;
   previous.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
   previous.plan.stateful.siblingPrefix = (uint64_t(19'208) << 48) | (uint64_t(2) << 40);
-  previous.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  previous.plan.stateful.allMasters = false;
   previous.plan.stateful.neverShard = false;
   previous.plan.stateful.allowUpdateInPlace = true;
   previous.state = DeploymentState::running;
@@ -1444,7 +1530,7 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
   predecessor->plan.stateful.cousinPrefix = (uint64_t(19'209) << 48) | (uint64_t(3) << 40);
   predecessor->plan.stateful.seedingPrefix = (uint64_t(19'209) << 48) | (uint64_t(4) << 40);
   predecessor->plan.stateful.shardingPrefix = (uint64_t(19'209) << 48) | (uint64_t(5) << 40);
-  predecessor->plan.stateful.writerMode = allMasters ? StatefulWriterMode::allMasters : StatefulWriterMode::localSingleWriter;
+  predecessor->plan.stateful.allMasters = allMasters;
   predecessor->plan.stateful.allowUpdateInPlace = true;
   predecessor->nShardGroups = 0;
 
@@ -1634,7 +1720,7 @@ static void testFreshStatefulFloor(TestSuite& suite)
     graph.plan.config.applicationID = app;
     graph.plan.config.type = ApplicationType::stateful;
     graph.plan.stateful.neverShard = true;
-    graph.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    graph.plan.stateful.allMasters = true;
     graph.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(app, 1);
     graph.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
     graph.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, 3);
@@ -1708,7 +1794,7 @@ static void testRecoveredStatefulHeadShardTarget(TestSuite& suite)
     ApplicationDeployment recovered = {};
     seedCommonPlan(recovered, true);
     recovered.plan.config.type = ApplicationType::stateful;
-    recovered.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    recovered.plan.stateful.allMasters = true;
     recovered.state = DeploymentState::running;
     brain.deployments.insert_or_assign(recovered.plan.config.deploymentID(), &recovered);
 
@@ -1769,7 +1855,7 @@ static void testRecoveredStatefulQuorumDataStrategy(TestSuite& suite)
   deployment.plan.config.applicationID = 19'210;
   deployment.plan.config.versionID = 1;
   deployment.plan.config.type = ApplicationType::stateful;
-  deployment.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  deployment.plan.stateful.allMasters = false;
 
   ContainerView master = {};
   master.deploymentID = deployment.plan.config.deploymentID();
@@ -1922,7 +2008,7 @@ static void testRecoveredStatefulMasterAdvertisementFence(TestSuite& suite)
     deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(19'211, 3);
     deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(19'211, 4);
     deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(19'211, 5);
-    deployment.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+    deployment.plan.stateful.allMasters = false;
   };
   auto generatedClientAdvertisement = [](const DeploymentPlan& plan, Advertisement& clientAdvertisement) {
     const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(
@@ -2112,7 +2198,7 @@ static void testMaterializedStatefulRecoveryInitialHealth(TestSuite& suite)
     deployment.plan.stateful.cousinPrefix = (uint64_t(991) << 48) | (uint64_t(3) << 40);
     deployment.plan.stateful.seedingPrefix = (uint64_t(991) << 48) | (uint64_t(4) << 40);
     deployment.plan.stateful.shardingPrefix = (uint64_t(991) << 48) | (uint64_t(5) << 40);
-    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    deployment.plan.stateful.allMasters = true;
     deployment.plan.stateful.neverShard = false;
     deployment.plan.stateful.seedingAlways = false;
     deployment.plan.stateful.allowUpdateInPlace = true;
@@ -2823,7 +2909,7 @@ static void testStatefulHorizontalAutoscaleDispatch(TestSuite& suite)
     deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(999, 3);
     deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(999, 4);
     deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(999, 5);
-    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    deployment.plan.stateful.allMasters = true;
     deployment.state = DeploymentState::running;
     deployment.nShardGroups = 1; deployment.recomputeStatefulBaseTargetFromShardGroups();
     brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
@@ -2909,7 +2995,7 @@ static void testStatefulHorizontalAutoscaleFloorDispatch(TestSuite& suite)
     deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(998, 3);
     deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(998, 4);
     deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(998, 5);
-    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    deployment.plan.stateful.allMasters = true;
     deployment.state = DeploymentState::running;
     deployment.nShardGroups = 1;
     deployment.recomputeStatefulBaseTargetFromShardGroups();
@@ -3861,7 +3947,7 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
     plan.config.versionID = 1;
     plan.config.type = ApplicationType::stateful;
     plan.isStateful = true;
-    plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    plan.stateful.allMasters = true;
     plan.stateful.clientPrefix = MeshServices::generateStatefulService(applicationID, 1);
     plan.stateful.siblingPrefix = MeshServices::generateStatefulService(applicationID, 2);
     plan.stateful.cousinPrefix = MeshServices::generateStatefulService(applicationID, 3);
@@ -3978,7 +4064,10 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
       verify(1, SubscriptionNature::all);
       context.topology.servingMode = StatefulTopologyServingMode::serve;
       context.dataStrategy = DataStrategy::genesis;
+      verify(1, SubscriptionNature::none);
+      plan.stateful.allMasters = false;
       verify(0, SubscriptionNature::none);
+      plan.stateful.allMasters = true;
       context.dataStrategy = DataStrategy::changelog;
       verify(1, SubscriptionNature::all);
     }
@@ -4098,92 +4187,108 @@ static void testBoundedFailureReport(TestSuite& suite)
                "failure_summary_display_preserves_human_report");
 }
 
-static void testGlobalSingleWriterPlacementShardInvariant(TestSuite& suite, uint16_t applicationID)
+static void testStatefulConstructiveDonorRetirement(TestSuite& suite)
 {
-  // Reconciliation may have to return through incomplete() before a local
-  // machine is eligible. That path must still initialize the launch-plan
-  // shard invariant consumed by Truth peer admission.
-  ScopedFreshRing ring;
-  TestBrain brain = {};
-  BrainBase *savedBrain = thisBrain;
-  thisBrain = &brain;
-  brain.brainConfig.clusterUUID = 17;
-  ApplicationDeployment deployment = {};
-  seedCommonPlan(deployment, true);
-  deployment.plan.config.applicationID = applicationID;
-  deployment.plan.config.type = ApplicationType::stateful;
-  deployment.plan.stateful.writerMode = StatefulWriterMode::globalSingleWriter;
-  deployment.plan.stateful.neverShard = true;
-  deployment.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 1);
-  deployment.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 11);
-  deployment.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 3);
-  deployment.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 4);
-  deployment.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 5);
-  deployment.nShardGroups = 0;
-  GlobalSingleWriterMembershipProjection group = {};
-  group.protocolVersion = 1; group.membershipUUID = 15; group.operationUUID = 16;
-  group.localClusterUUID = brain.brainConfig.clusterUUID;
-  group.deploymentID = deployment.plan.config.deploymentID(); group.generation = 1;
-  group.expectedCommittedConfigIndex = 22;
-  group.expectedCommittedConfigSHA256.assign("1111111111111111111111111111111111111111111111111111111111111111"_ctv);
-  group.genesisMemberIDs = {1, 2, 3}; group.highestAllocatedMemberID = 3;
-  for (int memberID = 1; memberID <= 3; ++memberID)
+  for (bool constructive : {false, true})
   {
-    GlobalSingleWriterMember member = {};
-    member.memberID = memberID; member.clusterUUID = group.localClusterUUID;
-    member.containerUUID = 100 + memberID; member.privateIPv6 = IPAddress(uint128_t(memberID));
-    group.members.push_back(member);
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+
+    ApplicationDeployment deployment;
+    seedCommonPlan(deployment, true);
+    deployment.plan.stateful.allMasters = true;
+    deployment.plan.moveConstructively = constructive;
+
+    Rack rack {};
+    rack.uuid = 1902;
+
+    Machine machine;
+    machine.slug = "dev-baremetal"_ctv;
+    machine.rack = &rack;
+    machine.state = MachineState::healthy;
+    machine.lifetime = MachineLifetime::owned;
+    machine.ownedLogicalCores = 12;
+    machine.ownedMemoryMB = 4512;
+    machine.ownedStorageMB = 2128;
+    machine.isolatedLogicalCoresCommitted = deployment.plan.config.nLogicalCores;
+    machine.nLogicalCores_available = 10;
+    machine.sharedCPUMillis_available = 0;
+    machine.memoryMB_available = 4000;
+    machine.storageMB_available = 2000;
+
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+    ContainerView *container = new ContainerView();
+    container->uuid = uint128_t(0xD351);
+    container->deploymentID = deployment.plan.config.deploymentID();
+    container->machine = &machine;
+    container->lifetime = ApplicationLifetime::base;
+    container->state = ContainerState::healthy;
+    container->runtimeReady = true;
+    container->isStateful = true;
+    container->shardGroup = 55;
+
+    deployment.containers.insert(container);
+    deployment.containersByShardGroup.insert(container->shardGroup, container);
+    brain.containers.insert_or_assign(container->uuid, container);
+    machine.upsertContainerIndexEntry(container->deploymentID, container);
+
+    deployment.nHealthyBase = 1;
+
+    const uint128_t uuid = container->uuid;
+    const int32_t coresBefore = machine.nLogicalCores_available;
+    const int32_t memoryBefore = machine.memoryMB_available;
+    const int32_t storageBefore = machine.storageMB_available;
+
+    deployment.planStatefulDestruction(container);
+    suite.expect(container->readyForPairingNotifications() == constructive,
+                 "stateful_donor_pairability_matches_construction_order");
+    suite.expect(container->state == (constructive ? ContainerState::healthy : ContainerState::aboutToDestroy),
+                 "stateful_donor_retirement_state_is_deferred_only_for_constructive_work");
+    suite.expect(deployment.nHealthyBase == 1 && machine.memoryMB_available == memoryBefore,
+                 "stateful_donor_planning_preserves_healthy_count_and_capacity");
+    deployment.destructContainer(container);
+    suite.expect(container->readyForPairingNotifications() == false,
+                 "stateful_donor_is_not_pairable_after_retirement_executes");
+
+    suite.expect(container->state == ContainerState::destroying, "destructContainer_moves_state_to_destroying");
+    suite.expect(deployment.nHealthyBase == 0, "destructContainer_decrements_healthy_counts");
+    suite.expect(machine.nLogicalCores_available == (coresBefore + int32_t(deployment.plan.config.nLogicalCores)), "destructContainer_restores_machine_cores");
+    suite.expect(machine.memoryMB_available == (memoryBefore + int32_t(deployment.plan.config.totalMemoryMB())), "destructContainer_restores_machine_memory");
+    suite.expect(machine.storageMB_available == (storageBefore + int32_t(deployment.plan.config.totalStorageMB())), "destructContainer_restores_machine_storage");
+    suite.expect(deployment.containers.contains(container) == false, "destructContainer_erases_from_deployment_container_set");
+    suite.expect(machine.containersByDeploymentID.size() == 0, "destructContainer_erases_machine_index_entry");
+
+    deployment.containerDestroyed(container);
+    suite.expect(brain.containers.contains(uuid) == false, "containerDestroyed_erases_brain_container_index");
+
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    thisBrain = savedBrain;
   }
-  suite.expect(prodigyGlobalSingleWriterMembershipProjectionValid(group) &&
-                   deployment.reconcileGlobalSingleWriterPlacement(group) == false && deployment.nShardGroups == 1,
-               "global_single_writer_reconcile_incomplete_path_initializes_one_shard_before_scheduler_launch");
-  suite.expect(deployment.nTarget() == 3,
-               "global_single_writer_reconcile_reports_all_three_local_voters_before_launch");
-  group.members[1].clusterUUID = 18;
-  group.members[2].clusterUUID = 19;
-  suite.expect(!deployment.reconcileGlobalSingleWriterPlacement(group) && deployment.nTarget() == 1,
-               "global_single_writer_reconcile_reports_only_local_projected_members");
-  GlobalSingleWriterMember learner = {};
-  learner.memberID = 4; learner.clusterUUID = group.localClusterUUID;
-  learner.containerUUID = 104; learner.privateIPv6 = IPAddress(uint128_t(4));
-  learner.role = GlobalSingleWriterMemberRole::learner;
-  group.members.push_back(learner);
-  group.highestAllocatedMemberID = 4; group.replacementPending = true;
-  suite.expect(!deployment.reconcileGlobalSingleWriterPlacement(group) && deployment.nTarget() == 2,
-               "global_single_writer_reconcile_counts_learner_before_its_session_admission");
-  group.members.erase(group.members.begin());
-  group.retiredMemberIDs.push_back(1);
-  suite.expect(!deployment.reconcileGlobalSingleWriterPlacement(group) && deployment.nTarget() == 1,
-               "global_single_writer_reconcile_excludes_retired_local_member_from_target");
-  group.members.back().clusterUUID = 18;
-  suite.expect(deployment.reconcileGlobalSingleWriterPlacement(group) && deployment.nTarget() == 0,
-               "global_single_writer_reconcile_retired_only_site_has_no_local_target");
-  ContainerView replay = {};
-  replay.uuid = 101;
-  const auto missingMembershipPlan = replay.generatePlan(deployment.plan, 1);
-  suite.expect(missingMembershipPlan.globalSingleWriterMembership.protocolVersion != 0 &&
-      !prodigyGlobalSingleWriterContainerPlanValid(missingMembershipPlan),
-      "global_replay_without_membership_cannot_fall_back_to_local_writer");
-  deployment.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  suite.expect(!deployment.reconcileGlobalSingleWriterPlacement(group), "global_reconcile_requires_explicit_plan_opt_in");
-  thisBrain = savedBrain;
+
 }
 
 int main(void)
 {
   TestSuite suite;
   const char *selector = std::getenv("PRODIGY_TEST_ONLY");
-  if (selector != nullptr && std::strcmp(selector, "truth-placement") == 0)
+  if (selector != nullptr && std::strcmp(selector, "constructive-stateful-donor") == 0)
   {
-    for (uint16_t app : {uint16_t(10), uint16_t(42)}) testGlobalSingleWriterPlacementShardInvariant(suite, app);
-    dprintf(STDOUT_FILENO, "truth_placement passed=%d failed=%d\n", suite.passed, suite.failed);
+    testStatefulConstructiveDonorRetirement(suite);
+    dprintf(STDOUT_FILENO, "constructive_stateful_donor passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (selector == nullptr) for (uint16_t app : {uint16_t(10), uint16_t(42)}) testGlobalSingleWriterPlacementShardInvariant(suite, app);
   if (selector != nullptr && std::strcmp(selector, "storage-parent-traversal") == 0)
   {
     testStorageParentTraversal(suite);
     dprintf(STDOUT_FILENO, "storage_parent_traversal passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (selector != nullptr && std::strcmp(selector, "raw-cloned-child-credentials") == 0)
+  {
+    testRawClonedChildCredentialTransition(suite);
+    dprintf(STDOUT_FILENO, "raw_cloned_child_credentials passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (selector == nullptr || std::strcmp(selector, "retained-store-failure") == 0)
@@ -7877,7 +7982,7 @@ int main(void)
     plan.stateful.allowUpdateInPlace = true;
     plan.stateful.seedingAlways = false;
     plan.stateful.neverShard = false;
-    plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    plan.stateful.allMasters = true;
     plan.useHostNetworkNamespace = true;
     plan.networkAccess = ContainerNetworkAccess::declaredOnly;
     plan.hasTlsIssuancePolicy = true;
@@ -7920,7 +8025,7 @@ int main(void)
                  "deployment_plan_roundtrip_preserves_isolated_child_memory");
     suite.expect(roundtrip.config.containerBlobSHA256.equals(plan.config.containerBlobSHA256), "deployment_plan_roundtrip_preserves_container_blob_sha256");
     suite.expect(roundtrip.config.containerBlobBytes == plan.config.containerBlobBytes, "deployment_plan_roundtrip_preserves_container_blob_bytes");
-    suite.expect(roundtrip.stateful.writerMode == StatefulWriterMode::allMasters, "deployment_plan_roundtrip_preserves_all_masters");
+    suite.expect(roundtrip.stateful.allMasters == true, "deployment_plan_roundtrip_preserves_all_masters");
     suite.expect(roundtrip.useHostNetworkNamespace == true, "deployment_plan_roundtrip_preserves_host_network_namespace");
     suite.expect(roundtrip.networkAccess == ContainerNetworkAccess::declaredOnly, "deployment_plan_roundtrip_preserves_network_access");
     suite.expect(roundtrip.hasTlsIssuancePolicy, "deployment_plan_roundtrip_preserves_tls_policy_flag");
@@ -14989,72 +15094,7 @@ int main(void)
     thisBrain = savedBrain;
   }
 
-  {
-    TestBrain brain;
-    BrainBase *savedBrain = thisBrain;
-    thisBrain = &brain;
-
-    ApplicationDeployment deployment;
-    seedCommonPlan(deployment, true);
-    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
-
-    Rack rack {};
-    rack.uuid = 1902;
-
-    Machine machine;
-    machine.slug = "dev-baremetal"_ctv;
-    machine.rack = &rack;
-    machine.state = MachineState::healthy;
-    machine.lifetime = MachineLifetime::owned;
-    machine.ownedLogicalCores = 12;
-    machine.ownedMemoryMB = 4512;
-    machine.ownedStorageMB = 2128;
-    machine.isolatedLogicalCoresCommitted = deployment.plan.config.nLogicalCores;
-    machine.nLogicalCores_available = 10;
-    machine.sharedCPUMillis_available = 0;
-    machine.memoryMB_available = 4000;
-    machine.storageMB_available = 2000;
-
-    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
-
-    ContainerView *container = new ContainerView();
-    container->uuid = uint128_t(0xD351);
-    container->deploymentID = deployment.plan.config.deploymentID();
-    container->machine = &machine;
-    container->lifetime = ApplicationLifetime::base;
-    container->state = ContainerState::aboutToDestroy;
-    container->isStateful = true;
-    container->shardGroup = 55;
-
-    deployment.containers.insert(container);
-    deployment.containersByShardGroup.insert(container->shardGroup, container);
-    brain.containers.insert_or_assign(container->uuid, container);
-    machine.upsertContainerIndexEntry(container->deploymentID, container);
-
-    deployment.nHealthyBase = 1;
-
-    const uint128_t uuid = container->uuid;
-    const int32_t coresBefore = machine.nLogicalCores_available;
-    const int32_t memoryBefore = machine.memoryMB_available;
-    const int32_t storageBefore = machine.storageMB_available;
-
-    deployment.planStatefulDestruction(container);
-    deployment.destructContainer(container);
-
-    suite.expect(container->state == ContainerState::destroying, "destructContainer_moves_state_to_destroying");
-    suite.expect(deployment.nHealthyBase == 0, "destructContainer_decrements_healthy_counts");
-    suite.expect(machine.nLogicalCores_available == (coresBefore + int32_t(deployment.plan.config.nLogicalCores)), "destructContainer_restores_machine_cores");
-    suite.expect(machine.memoryMB_available == (memoryBefore + int32_t(deployment.plan.config.totalMemoryMB())), "destructContainer_restores_machine_memory");
-    suite.expect(machine.storageMB_available == (storageBefore + int32_t(deployment.plan.config.totalStorageMB())), "destructContainer_restores_machine_storage");
-    suite.expect(deployment.containers.contains(container) == false, "destructContainer_erases_from_deployment_container_set");
-    suite.expect(machine.containersByDeploymentID.size() == 0, "destructContainer_erases_machine_index_entry");
-
-    deployment.containerDestroyed(container);
-    suite.expect(brain.containers.contains(uuid) == false, "containerDestroyed_erases_brain_container_index");
-
-    brain.deployments.erase(deployment.plan.config.deploymentID());
-    thisBrain = savedBrain;
-  }
+  testStatefulConstructiveDonorRetirement(suite);
 
   {
     TestBrain brain;
@@ -15117,7 +15157,7 @@ int main(void)
 
     ApplicationDeployment deployment;
     seedCommonPlan(deployment, true);
-    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    deployment.plan.stateful.allMasters = true;
 
     Rack rack {};
     rack.uuid = 1903;

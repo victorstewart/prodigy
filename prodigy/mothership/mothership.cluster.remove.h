@@ -27,6 +27,11 @@ public:
   virtual bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) = 0;
 };
 
+static inline bool mothershipProdigyRemovalPostconditionProof(const String& proof)
+{
+  return proof.equal("mothership-prodigy-removal-postcondition-complete\n"_ctv);
+}
+
 // This is deliberately the only thing the emergency reader is allowed to
 // return.  In particular it is not a BrainConfig or a persistent snapshot:
 // those also contain the credential and SSH-key sidecars needed to run a
@@ -237,6 +242,26 @@ static inline void mothershipAppendProdigyOwnedStorageCleanupCommand(String& com
   mothershipAppendProdigyStopAndDrainCommand(command);
   command.append(R"SH(
 img=/var/lib/prodigy/containers.btrfs.loop;
+isolation=/run/prodigy/containers.mount-isolation;
+visible_containers_mount() {
+  exec 9</containers || return 1;
+  mount_id=$(awk '$1 == "mnt_id:" { print $2; found=1; exit } END { if (!found) exit 1 }' /proc/self/fdinfo/9) || { exec 9<&-; return 1; };
+  awk -v mount_id="$mount_id" '$1 == mount_id { print; found=1; exit } END { if (!found) exit 1 }' /proc/self/mountinfo;
+  mount_status=$?; exec 9<&-; return "$mount_status";
+};
+remove_owned_isolation() {
+  [ -e "$isolation" ] || return 0;
+  [ -f "$isolation" ] && [ ! -L "$isolation" ] || { echo 'refusing unknown /containers isolation marker' >&2; exit 1; };
+  boot=$(cat /proc/sys/kernel/random/boot_id) || { echo 'failed to identify boot for /containers isolation' >&2; exit 1; };
+  mountns=$(readlink /proc/self/ns/mnt) || { echo 'failed to identify mount namespace for /containers isolation' >&2; exit 1; };
+  IFS=' ' read marker_boot marker_ns marker_line extra <"$isolation" || { echo 'failed to read /containers isolation marker' >&2; exit 1; };
+  [ -z "$extra" ] && [ "$marker_boot" = "$boot" ] && [ "$marker_ns" = "$mountns" ] && [ -n "$marker_line" ] || { echo 'refusing stale /containers isolation marker' >&2; exit 1; };
+  current_line=$(awk '$5 == "/containers" { print $1 ":" $3 ":" $4 ":" $5 ":" $6; found=1; exit } END { if (!found) exit 1 }' /proc/self/mountinfo) || { echo 'failed to identify /containers isolation mount' >&2; exit 1; };
+  [ "$current_line" = "$marker_line" ] || { echo 'refusing unowned /containers isolation mount' >&2; exit 1; };
+  umount /containers || { echo 'failed to unmount owned /containers isolation mount' >&2; exit 1; };
+  mountpoint -q /containers && { echo 'owned /containers isolation mount remained mounted' >&2; exit 1; };
+  rm -f "$isolation";
+};
 query_owned_loop() {
   loop=$(losetup -j "$img" --noheadings --output NAME) || { echo 'failed to query loop association' >&2; exit 1; };
   case "$loop" in
@@ -247,15 +272,27 @@ query_owned_loop() {
 };
 query_owned_loop;
 if mountpoint -q /containers; then
-  source=$(findmnt -rn -o SOURCE --target /containers) || { echo 'failed to identify /containers source' >&2; exit 1; };
-  fstype=$(findmnt -rn -o FSTYPE --target /containers) || { echo 'failed to identify /containers filesystem' >&2; exit 1; };
-  if [ -e "$img" ]; then
-    [ -n "$loop" ] && [ "$source" = "$loop" ] && [ "$fstype" = btrfs ] || { echo 'refusing ambiguous /containers loop mount' >&2; exit 1; };
-    umount /containers || { echo 'failed to unmount owned /containers loop mount' >&2; exit 1; };
-    if mountpoint -q /containers; then echo 'owned /containers loop mount remained mounted' >&2; exit 1; fi;
-    query_owned_loop;
+  if [ -e "$isolation" ] && [ ! -e "$img" ]; then
+    remove_owned_isolation;
   else
-    case "$source" in /dev/loop*) echo 'refusing unexpected /containers loop mount' >&2; exit 1;; esac;
+  # findmnt reports every overmount at the target. Resolve the mount ID of
+  # the directory we will unmount, then validate that exact kernel mount.
+  visible_mount=$(visible_containers_mount) || { echo 'failed to identify visible /containers mount' >&2; exit 1; };
+  top_mount=$(printf '%s\n' "$visible_mount" | awk '{ split($0, halves, " - "); if (length(halves) != 2) exit 1; count=split(halves[2], fields, " "); if (count < 2) exit 1; print fields[1] ":" fields[2]; }') || { echo 'failed to identify visible /containers mount' >&2; exit 1; };
+  top_fstype=${top_mount%%:*}; top_source=${top_mount#*:};
+  if [ -e "$img" ]; then
+    if [ -z "$loop" ] && [ -e "$isolation" ]; then
+      remove_owned_isolation;
+    else
+      [ -n "$loop" ] && [ "$top_source" = "$loop" ] && [ "$top_fstype" = btrfs ] || { echo 'refusing ambiguous /containers loop mount' >&2; exit 1; };
+      umount /containers || { echo 'failed to unmount owned /containers loop mount' >&2; exit 1; };
+      if mountpoint -q /containers; then remove_owned_isolation; fi;
+      if mountpoint -q /containers; then echo 'owned /containers loop mount remained mounted' >&2; exit 1; fi;
+      query_owned_loop;
+    fi;
+  else
+    case "$top_source" in /dev/loop*) echo 'refusing unexpected /containers loop mount' >&2; exit 1;; esac;
+  fi;
   fi;
 fi;
 if [ -n "$loop" ]; then
@@ -493,6 +530,60 @@ static inline void mothershipBuildRemoteProdigyUninstallCommand(const Mothership
   command.append(" "_ctv);
   prodigyAppendShellSingleQuoted(command, installPaths.installRootPrevious);
   command.append("; systemctl daemon-reload || true; systemctl reset-failed prodigy || true"_ctv);
+}
+
+// A transport close is not evidence that an uninstall reached its final rm.
+// In particular, a guest reboot can close an SSH channel after accepting the
+// command while leaving its old Prodigy state on disk.  Run this only from a
+// newly connected SSH session after the uninstall command has returned
+// successfully.  The remote mode owns the unit and install tree; the local
+// mode owns just its runtime/state tree and must not claim the remote unit was
+// removed.
+static inline void mothershipBuildProdigyRemovalPostconditionCommand(const MothershipProdigyCluster& cluster, String& command)
+{
+  command.assign("set -eu; "_ctv);
+  command.append(R"SH(for removed_path in /run/prodigy /var/lib/prodigy; do
+  test ! -e "$removed_path" && test ! -L "$removed_path" || { echo "prodigy removal left $removed_path" >&2; exit 1; };
+done;
+)SH"_ctv);
+
+  if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote)
+  {
+    String remoteProdigyPath = cluster.remoteProdigyPath.size() > 0 ? cluster.remoteProdigyPath : String(defaultMothershipRemoteProdigyPath());
+    ProdigyInstallRootPaths installPaths = {};
+    prodigyBuildInstallRootPaths(remoteProdigyPath, installPaths);
+    String remoteRootParent = {};
+    prodigyDirname(remoteProdigyPath, remoteRootParent);
+    String remoteUnitTempPath = remoteRootParent;
+    if (remoteUnitTempPath.size() > 0 && remoteUnitTempPath[remoteUnitTempPath.size() - 1] != '/') remoteUnitTempPath.append('/');
+    remoteUnitTempPath.append("prodigy.service.tmp"_ctv);
+    String remoteBundleTempPath = remoteRootParent;
+    if (remoteBundleTempPath.size() > 0 && remoteBundleTempPath[remoteBundleTempPath.size() - 1] != '/') remoteBundleTempPath.append('/');
+    remoteBundleTempPath.append("prodigy.bundle.tar.zst.tmp"_ctv);
+
+    command.append("for removed_path in /var/log/prodigy /etc/systemd/system/prodigy.service /etc/systemd/system/prodigy.service.tmp /etc/systemd/system/multi-user.target.wants/prodigy.service "_ctv);
+    prodigyAppendShellSingleQuoted(command, remoteUnitTempPath);
+    command.append(" "_ctv);
+    prodigyAppendShellSingleQuoted(command, remoteBundleTempPath);
+    command.append(" /root/prodigy.bundle.new.tar.zst "_ctv);
+    prodigyAppendShellSingleQuoted(command, installPaths.installRoot);
+    command.append(" "_ctv);
+    prodigyAppendShellSingleQuoted(command, installPaths.installRootTemp);
+    command.append(" "_ctv);
+    prodigyAppendShellSingleQuoted(command, installPaths.installRootPrevious);
+    command.append(R"SH(; do
+  test ! -e "$removed_path" && test ! -L "$removed_path" || { echo "prodigy removal left $removed_path" >&2; exit 1; };
+done;
+systemctl daemon-reload;
+load=$(systemctl show --property=LoadState --value prodigy) || { echo 'failed to query removed prodigy service' >&2; exit 1; };
+[ "$load" = not-found ] || { echo 'prodigy service unit remains installed' >&2; exit 1; };
+active=$(systemctl show --property=ActiveState --value prodigy) || { echo 'failed to query removed prodigy service activity' >&2; exit 1; };
+pid=$(systemctl show --property=MainPID --value prodigy) || { echo 'failed to query removed prodigy service pid' >&2; exit 1; };
+[ "$pid" = 0 ] && [ "$active" = inactive ] || { echo 'prodigy service remains active after removal' >&2; exit 1; };
+)SH"_ctv);
+  }
+
+  command.append("printf '%s\\n' mothership-prodigy-removal-postcondition-complete"_ctv);
 }
 
 static inline void mothershipRenderClusterRemoveMachineKey(const MothershipProdigyClusterMachine& machine, String& key)

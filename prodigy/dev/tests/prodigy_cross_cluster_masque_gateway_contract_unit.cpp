@@ -416,6 +416,8 @@ int main()
   Vector<CrossClusterMasqueGatewayAuthority> reusedHostAuthorities = {};
   reusedHostAuthorities.push_back(gatewayAuthority(1, 0xA001, 0xB001, 0, 0, "mtbgpaaaaaa"_ctv));
   reusedHostAuthorities.push_back(gatewayAuthority(2, 0xA001, 0xC001, 0, 1, "mtbgpbbbbbb"_ctv));
+  reusedHostAuthorities[0].runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
+  reusedHostAuthorities[1].runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond;
   auto launchAuthority = reusedHostAuthorities[0];
   launchAuthority.privateTunnelLocalIPv6.v6[15] = 0;
   launchAuthority.privateTunnelPeerIPv6.v6[15] = 1;
@@ -472,6 +474,7 @@ int main()
                "gateway_host_rejects_pair_interface_collision");
   auto thirdPair = reusedHostAuthorities;
   thirdPair.push_back(gatewayAuthority(3, 0xA001, 0xD001, 0, 2, "mtbgpcccccc"_ctv));
+  thirdPair[2].runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
   suite.expect(!prodigyCrossClusterMasqueGatewayAuthoritiesValid(thirdPair, 0xE001),
                "gateway_host_rejects_more_than_two_pair_authorities");
   auto retainedTombstone = thirdPair;
@@ -484,8 +487,9 @@ int main()
                        prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond &&
                    prodigyCrossClusterMasqueGatewayRuntimeFragment(
                        retainedTombstone, retainedTombstone[2].pairUUID,
-                       retainedTombstone[2].localMachineUUID) == 0,
-               "gateway_withdrawal_tombstone_retains_history_without_claiming_live_capacity");
+                       retainedTombstone[2].localMachineUUID) ==
+                       prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst,
+               "gateway_withdrawal_tombstone_does_not_renumber_live_replacement");
   ProdigyCrossClusterMasqueGatewayAuthorityProjection overfullProjection = {};
   overfullProjection.authorities = retainedTombstone;
   suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
@@ -497,6 +501,28 @@ int main()
   suite.expect(prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(withdrawOnePair, 0xE001, 0xA001) &&
                    withdrawOnePair.authorities[1].state == CrossClusterMasqueGatewayState::active,
                "gateway_one_pair_withdrawal_preserves_other_pair_authority");
+
+  // An established pair retains its reserved runtime /128 when a new pair
+  // whose UUID sorts before it joins the same host.
+  auto establishedHigherPair = gatewayAuthority(0xbcc3, 0xA001, 0xD001, 0, 0, "mtbgphigher"_ctv);
+  establishedHigherPair.runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
+  auto newLowerPair = gatewayAuthority(0x80eb, 0xA001, 0xE001, 0, 1, "mtbgplower"_ctv);
+  newLowerPair.runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond;
+  Vector<CrossClusterMasqueGatewayAuthority> reorderedPairs = {newLowerPair, establishedHigherPair};
+  String persistedHigher = {};
+  auto persistedHigherCopy = establishedHigherPair;
+  CrossClusterMasqueGatewayAuthority decodedHigher = {};
+  suite.expect(prodigyCrossClusterMasqueGatewayAuthoritiesValid(reorderedPairs, 0xE001) &&
+                   prodigyCrossClusterMasqueGatewayRuntimeFragment(reorderedPairs,
+                       establishedHigherPair.pairUUID, establishedHigherPair.localMachineUUID) ==
+                       prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst &&
+                   prodigyCrossClusterMasqueGatewayRuntimeFragment(reorderedPairs,
+                       newLowerPair.pairUUID, newLowerPair.localMachineUUID) ==
+                       prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond &&
+                   BitseryEngine::serialize(persistedHigher, persistedHigherCopy) &&
+                   BitseryEngine::deserializeSafe(persistedHigher, decodedHigher) &&
+                   decodedHigher.runtimeFragment == establishedHigherPair.runtimeFragment,
+               "gateway_fragment_is_stable_when_lower_pair_is_added_and_recovered");
 
   std::filesystem::create_directories(".run");
   char path[] = ".run/prodigy-cross-cluster-masque-contract-XXXXXX";

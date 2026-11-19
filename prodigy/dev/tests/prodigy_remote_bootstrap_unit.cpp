@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cerrno>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <netinet/in.h>
 #include <signal.h>
@@ -242,6 +243,96 @@ static bool runShellCommand(const String& command, int& exitStatus)
   }
   exitStatus = WIFEXITED(status) ? WEXITSTATUS(status) : 128;
   return true;
+}
+
+static bool runContainerRootOnlyFixture(const String& rendered, const char *scenario)
+{
+  char temporary[] = "/tmp/prodigy-container-root-unit-XXXXXX";
+  char *directory = ::mkdtemp(temporary);
+  if (directory == nullptr) return false;
+  const std::string root(directory), fake = root + "/fake", state = root + "/state";
+  const std::string containers = root + "/containers", run = root + "/run";
+  for (const std::string& path : {fake, state, containers, run, state + "/loop-module"})
+    std::filesystem::create_directories(path);
+  auto write = [&](const char *name, const char *body) {
+    std::ofstream file(fake + "/" + name); file << "#!/bin/sh\n" << body; file.close();
+    ::chmod((fake + "/" + name).c_str(), 0700);
+  };
+  // PATH contains only these mocks and harmless utilities. All writable paths
+  // in the emitted production command are redirected into this fixture.
+  for (const char *utility : {"awk", "cat", "mkdir", "mv", "rm"})
+    std::filesystem::create_symlink(std::string("/usr/bin/") + utility, fake + "/" + utility);
+  write("stat", "echo \"$MOCK_FS\"\n");
+  write("mountpoint", "[ -f \"$MOCK_ROOT/mounted\" ]\n");
+  write("mount", R"SH(echo "$*" >>"$MOCK_ROOT/log"
+if [ "$1" = --bind ]; then
+  : >"$MOCK_ROOT/mounted"
+  printf '42 1 0:1 / %s rw - ext4 /dev/root rw\n' "$MOCK_CONTAINERS" >"$MOCK_ROOT/mountinfo"
+  exit 0
+fi
+if [ "$1" = --make-private ]; then
+  [ "$MOCK_SCENARIO" = privatefail ] && exit 1
+  exit 0
+fi
+[ "$MOCK_SCENARIO" = loopfail ] && exit 1
+printf '43 42 7:7 / %s rw - btrfs /dev/loop7 rw\n' "$MOCK_CONTAINERS" >"$MOCK_ROOT/mountinfo"
+)SH");
+  write("umount", "echo umount >>\"$MOCK_ROOT/log\"\nrm -f \"$MOCK_ROOT/mounted\"\n");
+  write("readlink", "echo 'mnt:[1]'\n");
+  write("truncate", ": >\"$3\"\n");
+  write("mkfs.btrfs", "exit 0\n");
+  std::ofstream(state + "/boot") << "boot\n";
+  std::ofstream(state + "/mountinfo") << "1 0 0:1 / / rw - ext4 /dev/root rw\n";
+  const bool retry = std::strcmp(scenario, "retry") == 0;
+  const bool stale = std::strcmp(scenario, "stale") == 0;
+  const bool external = std::strcmp(scenario, "external") == 0;
+  if (retry || stale) {
+    std::ofstream(state + "/mounted").put('x');
+    std::ofstream(state + "/mountinfo") << "42 1 0:1 / " << containers << " rw - ext4 /dev/root rw\n";
+    std::ofstream(run + "/containers.mount-isolation")
+      << (stale ? "old-boot" : "boot") << " mnt:[1] 42:0:1:/:" << containers << ":rw\n";
+  }
+  if (external) std::ofstream(state + "/mounted").put('x');
+  String command = rendered, replacement = {};
+  auto replace = [&](const char *from, const std::string& to) {
+    replacement.assign(to.c_str()); replaceAllText(command, from, replacement);
+  };
+  replace("/var/lib/prodigy/containers.btrfs.loop", "__IMAGE__");
+  replace("/var/lib/prodigy", "__STATE__");
+  replace("/run/prodigy", "__RUN__");
+  replace("/containers", containers);
+  // The marker filename is not a mount path.
+  replace(("__RUN__" + containers + ".mount-isolation").c_str(), "__RUN__/containers.mount-isolation");
+  replace("__STATE__", state); replace("__RUN__", run);
+  replace("__IMAGE__", state + "/containers.btrfs.loop");
+  replace("/proc/sys/kernel/random/boot_id", state + "/boot");
+  replace("/proc/self/mountinfo", state + "/mountinfo");
+  replace("/sys/module/loop", state + "/loop-module");
+  replace("/dev/loop-control", "/dev/null");
+  std::string shell = "PATH=" + fake + " MOCK_ROOT=" + state + " MOCK_CONTAINERS=" + containers
+    + " MOCK_SCENARIO=" + scenario + " MOCK_FS=" + (external ? "btrfs" : "ext4") + " /bin/sh -c '";
+  std::string body(command.c_str());
+  for (size_t pos = 0; (pos = body.find('\'', pos)) != std::string::npos; pos += 4)
+    body.replace(pos, 1, "'\\''");
+  shell += body + "'";
+  const bool success = ::system(shell.c_str()) == 0;
+  std::ifstream log(state + "/log");
+  const std::string lines((std::istreambuf_iterator<char>(log)), {});
+  const auto bind = lines.find("--bind"), privateMount = lines.find("--make-private"), loop = lines.find("-o loop,nosuid,nodev");
+  const auto absent = std::string::npos;
+  const bool marker = std::filesystem::exists(run + "/containers.mount-isolation");
+  bool okay = false;
+  if (external) okay = success && lines.empty() && !marker;
+  else if (stale) okay = !success && lines.empty() && marker;
+  else if (retry) okay = success && bind == absent && privateMount == absent && loop != absent && marker;
+  else if (std::strcmp(scenario, "privatefail") == 0)
+    okay = !success && bind < privateMount && loop == absent && !marker && lines.find("umount") != absent;
+  else if (std::strcmp(scenario, "loopfail") == 0)
+    okay = !success && bind < privateMount && privateMount < loop && loop != absent && marker;
+  else okay = success && bind < privateMount && privateMount < loop && loop != absent && marker;
+  if (!okay) std::fprintf(stderr, "fixture %s: success=%d marker=%d log=%s\n", scenario, success, marker, lines.c_str());
+  std::filesystem::remove_all(root);
+  return okay;
 }
 
 static bool resolveSSHDExecutablePath(String& path)
@@ -615,9 +706,22 @@ public:
   }
 };
 
-int main(void)
+int main(int argc, char **argv)
 {
   TestSuite suite;
+
+  {
+    String command = {}; prodigyAppendRemoteContainerRootCommand(command);
+    suite.expect(runContainerRootOnlyFixture(command, "success"), "container_root_executes_private_bind_before_loop");
+    suite.expect(runContainerRootOnlyFixture(command, "privatefail"), "container_root_private_failure_rolls_back_bind");
+    suite.expect(runContainerRootOnlyFixture(command, "external"), "container_root_preserves_external_btrfs");
+    suite.expect(runContainerRootOnlyFixture(command, "retry"), "container_root_reuses_owned_bind_on_retry");
+    suite.expect(runContainerRootOnlyFixture(command, "stale"), "container_root_rejects_stale_marker");
+    suite.expect(runContainerRootOnlyFixture(command, "loopfail"), "container_root_reports_loop_mount_failure");
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--container-root-only") == 0)
+    return suite.failed == 0 ? 0 : 1;
+
 
   {
     int fd = 41;

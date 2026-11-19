@@ -31,7 +31,7 @@ static inline bool prodigyGraphDeploymentPlanCanonical(const DeploymentPlan& pla
       plan.canariesMustLiveForMinutes == 0 && !plan.useHostNetworkNamespace &&
       plan.advertisements.empty() && plan.subscriptions.empty() && plan.wormholes.empty() && plan.publicTLS.empty();
   if (!common) return false;
-  if (plan.stateful.writerMode == StatefulWriterMode::allMasters) {
+  if (plan.stateful.allMasters) {
     return !replica && !plan.stateful.seedingAlways && plan.whiteholes.empty() &&
         plan.stateful.clientPrefix == prodigyRuntimeStatefulServicePrefix(app, 1);
   }
@@ -77,12 +77,40 @@ static inline bool prodigyRetainedRecoveryFail(String *failure, const char *reas
   return false;
 }
 
+// The retained startup payload is the immutable projection of the original
+// ContainerPlan. Its first two flags bind the container's group and complete
+// deployment cardinality; do not infer a sharded topology from one member.
+// Older one-group neverShard records predate those flags and remain unambiguous.
+static inline bool prodigyRetainedRecoveryShardGroups(
+    const DeploymentPlan& deployment, const ContainerParameters& parameters,
+    uint32_t& nShardGroups)
+{
+  nShardGroups = 0;
+  if (!deployment.isStateful) return true;
+  if (parameters.flags.empty()) {
+    if (!deployment.stateful.neverShard || parameters.statefulTopology.shardGroup != 0) return false;
+    nShardGroups = 1;
+    return true;
+  }
+  if ((parameters.flags.size() != 2 && parameters.flags.size() != 3) ||
+      parameters.flags[0] != parameters.statefulTopology.shardGroup ||
+      parameters.flags[1] == 0 || parameters.flags[1] > UINT32_MAX ||
+      (parameters.flags.size() == 3 &&
+       parameters.flags[2] != uint64_t(StatefulInitialStoreDisposition::mustRecover) &&
+       parameters.flags[2] != uint64_t(StatefulInitialStoreDisposition::initialEmptyAuthorized))) return false;
+  nShardGroups = uint32_t(parameters.flags[1]);
+  return parameters.statefulTopology.shardGroup < nShardGroups &&
+      (!deployment.stateful.neverShard ||
+       (parameters.statefulTopology.shardGroup == 0 && nShardGroups == 1));
+}
+
 // ContainerView keeps a mesh role only if the generated launch services expose
 // it. Keep this projection beside the retained bootstrap builder so every
 // retained authority check validates the same role shape.
 static inline bool prodigyRetainedRecoveryGeneratedStatefulRoles(
     const DeploymentPlan& deployment,
     const StatefulTopology& topology,
+    uint32_t nShardGroups,
     bool advertiseClient,
     bool seedingData,
     StatefulMeshRoles& roles,
@@ -98,7 +126,7 @@ static inline bool prodigyRetainedRecoveryGeneratedStatefulRoles(
   context.advertiseClient = advertiseClient;
   context.seedingAlways = deployment.stateful.seedingAlways;
   context.dataStrategy = seedingData ? DataStrategy::seeding : DataStrategy::genesis;
-  context.nShardGroups = deployment.isStateful ? topology.shardGroup + 1 : 0;
+  context.nShardGroups = deployment.isStateful ? nShardGroups : 0;
   ProdigyContainerServiceDefinitions definitions = {};
   if (prodigyBuildContainerServiceDefinitions(deployment, context, definitions) == false)
   {
@@ -182,6 +210,9 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
   {
     return prodigyRetainedRecoveryFail(failure, "retained recovery resource snapshot differs from authoritative deployment");
   }
+  uint32_t retainedShardGroups = 0;
+  if (!prodigyRetainedRecoveryShardGroups(deployment, parameters, retainedShardGroups))
+    return prodigyRetainedRecoveryFail(failure, "retained recovery shard topology differs from its startup plan");
   const StatefulMeshRoles expectedRoles = deployment.isStateful
       ? StatefulMeshRoles::forShardGroup(deployment.stateful, deployment.config.applicationID, parameters.statefulTopology.shardGroup)
       : StatefulMeshRoles{};
@@ -189,9 +220,9 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
       parameters.statefulTopology.servingMode == StatefulTopologyServingMode::applicationDataAuthority;
   const bool graph = deployment.config.applicationID == 2 || deployment.config.applicationID == 5;
   const bool graphReplica = prodigyGraphDeploymentPlanCanonical(deployment, true);
-  if (graph && !prodigyGraphTopologyCanonical(deployment, parameters.statefulTopology, 1))
+  if (graph && !prodigyGraphTopologyCanonical(deployment, parameters.statefulTopology, retainedShardGroups))
     return prodigyRetainedRecoveryFail(failure, "graph recovery requires canonical group-zero owner or non-client replica");
-  if (graph && deployment.stateful.writerMode != StatefulWriterMode::allMasters &&
+  if (graph && !deployment.stateful.allMasters &&
       (parameters.whiteholes.size() != 1 || !resolvedWhiteholesValid(parameters.whiteholes) ||
       parameters.whiteholes[0].source != deployment.whiteholes[0].source))
     return prodigyRetainedRecoveryFail(failure, "graph recovery requires its exact resolved IPv6 egress binding");
@@ -213,7 +244,7 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
       (parameters.statefulTopology.configured() == false ||
        parameters.statefulTopology.operationID != 0 ||
        parameters.statefulTopology.bridgeMode != StatefulTopologyBridgeMode::none ||
-       parameters.statefulTopology.shardGroup != 0 ||
+       retainedShardGroups == 0 || parameters.statefulTopology.shardGroup >= retainedShardGroups ||
        parameters.statefulTopology.topologyEpoch == 0 ||
        parameters.statefulTopology.sourceEpoch != parameters.statefulTopology.topologyEpoch ||
        parameters.statefulTopology.targetEpoch != parameters.statefulTopology.topologyEpoch ||
@@ -221,15 +252,15 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
        parameters.statefulTopology.servingMode != (graphReplica ? StatefulTopologyServingMode::catchupOnly : StatefulTopologyServingMode::serve) ||
        (!graphReplica && expectedRoles.client == 0) || expectedRoles.sibling == 0 || expectedRoles.seeding == 0))
   {
-    return prodigyRetainedRecoveryFail(failure, "retained recovery permits only one-shard non-transitioning stateful deployment");
+    return prodigyRetainedRecoveryFail(failure, "retained recovery requires a non-transitioning stateful topology");
   }
   ProdigyContainerServiceDefinitions definitions = {};
   StatefulMeshRoles expectedRetainedRoles = {};
   const bool advertiseClient = deployment.isStateful && parameters.statefulMeshRoles.client != 0 && parameters.advertisesOnPorts.contains(expectedRoles.client);
-  if (deployment.isStateful && deployment.stateful.writerMode == StatefulWriterMode::allMasters && !advertiseClient)
+  if (deployment.isStateful && deployment.stateful.allMasters && !advertiseClient)
     return prodigyRetainedRecoveryFail(failure, "retained all-master replica is missing its client service");
   if (prodigyRetainedRecoveryGeneratedStatefulRoles(
-          deployment, parameters.statefulTopology, advertiseClient,
+          deployment, parameters.statefulTopology, retainedShardGroups, advertiseClient,
           parameters.subscriptionPairings.map.contains(expectedRoles.seeding),
           expectedRetainedRoles, &definitions) == false)
   {
@@ -292,8 +323,8 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
   plan.state = ContainerState::scheduled;
   plan.runtimeReady = false;
   plan.createdAtMs = observedCreatedAtMs;
-  plan.shardGroup = 0;
-  plan.nShardGroups = deployment.isStateful ? 1 : 0;
+  plan.shardGroup = deployment.isStateful ? parameters.statefulTopology.shardGroup : 0;
+  plan.nShardGroups = retainedShardGroups;
   plan.requiresDatacenterUniqueTag = deployment.requiresDatacenterUniqueTag;
   plan.isStateful = deployment.isStateful;
   plan.statefulMeshRoles = parameters.statefulMeshRoles;

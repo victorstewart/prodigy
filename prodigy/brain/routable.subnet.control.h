@@ -378,8 +378,17 @@ inline bool Brain::replicatedRuntimeStateCoversPendingElasticAddressOperations(
 {
   ProdigyMasterAuthorityRuntimeState expected = incoming;
   expected.updateSelf = {};
+  expected.updateSelfFollowerConcurrency = 0;
+  expected.updateSelfFollowerTransitionIssuedPeerKeys.clear();
+  expected.updateSelfFollowerReadyPeerKeys.clear();
   ProdigyMasterAuthorityRuntimeState observed = masterAuthorityRuntimeState;
   observed.updateSelf = {};
+  // Serial-upgrade progress is local to each Brain, just like updateSelf.
+  // Match the replication projection and inbound authority comparison so a
+  // retained local coordinator cannot suppress an otherwise durable ACK.
+  observed.updateSelfFollowerConcurrency = 0;
+  observed.updateSelfFollowerTransitionIssuedPeerKeys.clear();
+  observed.updateSelfFollowerReadyPeerKeys.clear();
   if (masterAuthorityRuntimeStateDurable == false ||
       durableMasterAuthorityRuntimeStateGeneration != incoming.generation ||
       observed != expected ||

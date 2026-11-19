@@ -1,0 +1,24 @@
+diff a/prodigy/dev/tests/prodigy_mothership_json_argument_unit.sh b/prodigy/dev/tests/prodigy_mothership_json_argument_unit.sh	(rejected hunks)
+@@ -188,6 +188,22 @@ cases.append(('global-opt-out', local_plan, 'no file exists at containerPath pro
+ all_masters = copy.deepcopy(global_plan)
+ all_masters['stateful']['writerMode'] = 'allMasters'
+ cases.append(('all-masters-enum', all_masters, 'no file exists at containerPath provided'))
++federated = copy.deepcopy(all_masters)
++federated['stateful']['federatedWorkloadUUID'] = '0x1'
++cases.append(('federated-all-masters', federated, 'no file exists at containerPath provided'))
++for value, message in [(0, 'stateful.federatedWorkloadUUID requires one nonzero canonical hexadecimal string'),
++                       ('0x0', 'stateful.federatedWorkloadUUID requires one nonzero canonical hexadecimal string'),
++                       ('1', 'stateful.federatedWorkloadUUID requires one nonzero canonical hexadecimal string')]:
++    candidate = copy.deepcopy(all_masters)
++    candidate['stateful']['federatedWorkloadUUID'] = value
++    cases.append(('invalid-federated-' + str(value), candidate, 'deploy failed: ' + message))
++wrong_federated_mode = copy.deepcopy(federated)
++wrong_federated_mode['stateful']['writerMode'] = 'localSingleWriter'
++cases.append(('federated-local-writer', wrong_federated_mode,
++              'deploy failed: federatedWorkloadUUID requires an allMasters stateful plan with one complete local registered role set'))
++wrong_federated_role = copy.deepcopy(federated)
++wrong_federated_role['stateful']['cousinPrefix'] = 0
++cases.append(('federated-missing-role', wrong_federated_role, 'deploy failed: stateful.cousinPrefix must be positive'))
+ legacy_plan = copy.deepcopy(global_plan)
+ del legacy_plan['stateful']['writerMode']
+ legacy_plan['stateful'].update(allMasters=False, globalSingleWriter=True)

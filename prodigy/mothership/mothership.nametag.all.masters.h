@@ -481,6 +481,14 @@ static inline bool mothershipNametagAllMastersIntentValid(const MothershipNameta
   return mothershipNametagAllMastersDirectGatewayTopologyValid(intent);
 }
 
+// Decode support remains necessary for old durable intent bytes.  Admission is
+// separate: retained-cut generations are retired and must not reach a registry
+// mutation or control-plane request.
+static inline bool mothershipNametagAllMastersIntentRetired(const MothershipNametagAllMastersIntent& intent)
+{
+  return intent.protocolVersion >= MothershipNametagAllMastersIntent::sourceCutVersion;
+}
+
 static inline bool mothershipNametagInitialSeedRecordValid(const MothershipNametagInitialSeedRecord& record) {
   MothershipNametagAllMastersIntent intent = {}; String digest;
   if (record.protocolVersion != record.version || !record.operationUUID || !record.baselineOperationUUID ||
@@ -496,7 +504,7 @@ static inline bool mothershipNametagInitialSeedRecordValid(const MothershipNamet
         item.nShardGroups != (item.applicationID == 3 || item.applicationID == 4 ? 3u : 1u) || item.artifactPath.empty() || item.artifactPath[0] != '/' ||
         !prodigyIsSHA256HexDigest(item.planSHA256) || !prodigyIsSHA256HexDigest(item.artifactSHA256) || !item.artifactBytes ||
         !BitseryEngine::deserializeSafe(item.normalizedPlan, plan) || !prodigyComputeSHA256Hex(item.normalizedPlan, planDigest) || planDigest != item.planSHA256 ||
-        !plan.isStateful || plan.config.type != ApplicationType::stateful || plan.stateful.writerMode != StatefulWriterMode::allMasters || plan.useHostNetworkNamespace ||
+        !plan.isStateful || plan.config.type != ApplicationType::stateful || !plan.stateful.allMasters || plan.useHostNetworkNamespace ||
         !plan.horizontalScalers.empty() || !plan.verticalScalers.empty() || plan.canaryCount || plan.canariesMustLiveForMinutes ||
         !plan.wormholes.empty() || !plan.whiteholes.empty() || plan.config.applicationID != item.applicationID ||
         plan.config.deploymentID() != item.deploymentID || plan.config.containerBlobSHA256 != item.artifactSHA256 || plan.config.containerBlobBytes != item.artifactBytes) return false;
@@ -568,7 +576,7 @@ static inline bool mothershipNametagSourceRepairPlanValid(const MothershipNameta
       !prodigyComputeSHA256Hex(value.normalizedPlan, digest) || digest != value.planSHA256 ||
       previous.config.deploymentID() != value.previousDeploymentID || next.config.deploymentID() != value.successorDeploymentID ||
       previous.config.applicationID != value.applicationID || next.config.applicationID != value.applicationID ||
-      !previous.isStateful || !next.isStateful || previous.stateful.writerMode != StatefulWriterMode::allMasters || next.stateful.writerMode != StatefulWriterMode::allMasters ||
+      !previous.isStateful || !next.isStateful || !previous.stateful.allMasters || !next.stateful.allMasters ||
       !previous.stateful.allowUpdateInPlace || !next.stateful.allowUpdateInPlace ||
       previous.useHostNetworkNamespace || next.useHostNetworkNamespace ||
       previous.config.containerBlobSHA256 != observed.containerBlobSHA256 ||
@@ -894,8 +902,8 @@ static inline bool mothershipNametagAllMastersSiteReadyForSeedSelection(const Mo
 
 class MothershipNametagSourceCutProgress {
 public:
-  // The original request is persisted before dispatch. A dispatched request
-  // without its returned challenge is intentionally not replayable.
+  // Legacy durable-record compatibility only. New operations reject this
+  // protocol before any side effect, but historical rows must still decode.
   ProdigyStatefulStoreSourceCut request;
   ProdigyStatefulStoreSourceCut proof;
   bool dispatched = false;
@@ -923,6 +931,7 @@ public:
   // without a target acknowledgement and retains per-target catch-up proof.
   enum class Phase : uint8_t { ewrBaselineObserved = 1, remoteSeeding = 2, remoteSeeded = 3, sourceCutsPreparing = 4 };
   Phase phase = Phase::ewrBaselineObserved;
+  // Legacy durable-record compatibility only; never populated by new work.
   Vector<MothershipNametagSourceCutProgress> sourceCuts;
 };
 
@@ -944,7 +953,8 @@ static void serialize(S&& serializer, MothershipNametagAllMastersRecord& value)
     serializer.container(value.sourceCuts, 8);
 }
 
-// Derive a command only from the immutable registry row and source cut.
+// Legacy-record validation only. New operations never derive an authority from
+// a retained source cut.
 static inline bool mothershipNametagSourceCutAuthority(const MothershipNametagAllMastersRecord& record,
     const MothershipNametagAllMastersSeedPlacement& row, ProdigyStatefulStoreSeedAuthority& authority)
 {
@@ -1454,11 +1464,13 @@ struct MothershipNametagSeedSuccessor {
   uint8_t site = 0;
   uint32_t heldTargetIndex = UINT32_MAX;
   Vector<MothershipNametagSeedSuccessorTarget> targets;
+  // Legacy durable-record compatibility only.
   Vector<MothershipNametagSourceCutProgress> sourceCuts;
   MothershipNametagSeedSuccessorStage stage = MothershipNametagSeedSuccessorStage::prepared;
   MothershipNametagSeedRebootFence sourceReboot, destinationReboot;
   ProdigyNametagQualificationSeedFault heldReceipt = {}, releaseReceipt = {};
   bool releaseDispatched = false;
+  // Legacy durable-record compatibility only.
   uint8_t sourceCutReleaseDispatchedMask = 0;
   Vector<ProdigyStatefulStoreSourceCut> sourceCutReleaseReceipts;
 };

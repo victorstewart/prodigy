@@ -704,6 +704,11 @@ public:
     return true;
   }
   using PersistenceCompletion = std::function<void(bool)>;
+  // A false durable receipt normally means an admitted write did not complete.
+  // The live writer also has a synchronous, bounded admission refusal.  Keep
+  // that fact scoped to the callback which observed it, rather than treating
+  // a later writer-state sample as evidence about an earlier request.
+  virtual bool persistenceCompletionWasBackpressured(void) const { return false; }
   // A completion is a durable receipt, never queue admission. The inline
   // adapter keeps startup-only and synchronous test stores on the same API.
   // Live runtimes override this with the single ordered persistent writer.
@@ -827,12 +832,6 @@ public:
   virtual bool statefulServingDecisionExists(uint64_t) const { return false; }
   virtual bool statefulServingRecoveryReady() const { return true; }
   virtual bool desiredStatefulDataAuthority(uint64_t, StatefulDataAuthority&, uint32_t = UINT32_MAX) const { return false; }
-  virtual bool desiredGlobalSingleWriterMembership(uint64_t, GlobalSingleWriterMembershipProjection&) const { return false; }
-  virtual const Vector<GlobalSingleWriterMembershipProjection>& globalSingleWriterMemberships() const
-  {
-    static const Vector<GlobalSingleWriterMembershipProjection> empty;
-    return empty;
-  }
   virtual bool desiredAllMastersSeedBootstrap(uint64_t, uint32_t, ProdigyAllMastersSeedBootstrap&) const { return false; }
   virtual bool allMastersSeedBootstrapAwaitingCancellation(uint64_t) const { return false; }
   virtual bool statefulCatchupCompensationFenced(uint64_t, uint32_t, uint128_t) const { return false; }
@@ -896,10 +895,10 @@ protected:
   {
     if (neuron == nullptr || neuron->fd < 0)
     {
-      PRODIGY_DEBUG_LOG(
-          "prodigy debug neuron-control-install-fail reason=missing-process-fd neuron=%p fd=%d\n",
+      std::fprintf(stderr,
+          "prodigy neuron-control-install-fail reason=missing-process-fd neuron=%p fd=%d\n",
           static_cast<void *>(neuron), neuron ? neuron->fd : -1);
-      PRODIGY_DEBUG_FLUSH();
+      std::fflush(stderr);
       return false;
     }
 
@@ -910,22 +909,22 @@ protected:
 
     if (neuron->daddrLen == 0)
     {
-      PRODIGY_DEBUG_LOG(
-          "prodigy debug neuron-control-install-fail reason=missing-destination uuid=%llu fd=%d saddrLen=%u daddrLen=%u\n",
+      std::fprintf(stderr,
+          "prodigy neuron-control-install-fail reason=missing-destination uuid=%llu fd=%d saddrLen=%u daddrLen=%u\n",
           (unsigned long long)(neuron->machine ? neuron->machine->uuid : 0),
           neuron->fd, unsigned(neuron->saddrLen), unsigned(neuron->daddrLen));
-      PRODIGY_DEBUG_FLUSH();
+      std::fflush(stderr);
       return false;
     }
 
     if (Ring::bindSourceAddressBeforeFixedFileInstall(neuron) == false)
     {
       const int bindErrno = errno;
-      PRODIGY_DEBUG_LOG(
-          "prodigy debug neuron-control-install-fail reason=bind-source uuid=%llu fd=%d saddrLen=%u daddrLen=%u errno=%d\n",
+      std::fprintf(stderr,
+          "prodigy neuron-control-install-fail reason=bind-source uuid=%llu fd=%d saddrLen=%u daddrLen=%u errno=%d\n",
           (unsigned long long)(neuron->machine ? neuron->machine->uuid : 0),
           neuron->fd, unsigned(neuron->saddrLen), unsigned(neuron->daddrLen), bindErrno);
-      PRODIGY_DEBUG_FLUSH();
+      std::fflush(stderr);
       return false;
     }
 
@@ -939,12 +938,13 @@ protected:
     if (slot < 0)
     {
       const int adoptErrno = errno;
-      PRODIGY_DEBUG_LOG(
-          "prodigy debug neuron-control-install-fail reason=adopt-fixed-file uuid=%llu fd=%d saddrLen=%u daddrLen=%u errno=%d\n",
+      std::fprintf(stderr,
+          "prodigy neuron-control-install-fail reason=adopt-fixed-file uuid=%llu fd=%d saddrLen=%u daddrLen=%u errno=%d\n",
           (unsigned long long)(neuron->machine ? neuron->machine->uuid : 0),
           processFD, unsigned(neuron->saddrLen), unsigned(neuron->daddrLen), adoptErrno);
-      PRODIGY_DEBUG_FLUSH();
+      std::fflush(stderr);
       ::close(processFD);
+      neuron->fd = -1;
       return false;
     }
 
@@ -1436,7 +1436,6 @@ public:
     DeploymentPlan deploymentPlan = {};
     if (brain == nullptr || BitseryEngine::deserializeSafe(serializedPlan, deploymentPlan) == false ||
         !deploymentReplicationAllowedForPeer(deploymentPlan.config.deploymentID(), brain) ||
-        (deploymentPlan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && brain->version < ProdigyGlobalSingleWriterMinimumVersion) ||
         (deploymentPlan.stateful.federatedWorkloadUUID != 0 && brain->version < ProdigyFederatedWorkloadMinimumVersion)) return false;
     const uint64_t appendBytes = (uint64_t(serializedPlan.size()) + uint64_t(containerBlob.size()) + brainPeerReplicationFrameHeadroomBytes);
     if (allowBrainPeerReplicationAppend(brain, appendBytes, "replicateDeployment-live"_ctv) == false)
@@ -1471,9 +1470,8 @@ public:
     if (brain == nullptr || brain->canQueueSend() == false ||
         !BitseryEngine::deserializeSafe(serializedPlan, deploymentPlan) ||
         deploymentPlan.config.deploymentID() != deploymentID ||
-        (deploymentPlan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && brain->version < ProdigyGlobalSingleWriterMinimumVersion) ||
         (deploymentPlan.stateful.federatedWorkloadUUID != 0 && brain->version < ProdigyFederatedWorkloadMinimumVersion) ||
-        !deploymentReplicationAllowedForPeer(deploymentID, brain)) return false;
+        !deploymentReplicationAllowedForPeer(deploymentPlan.config.deploymentID(), brain)) return false;
     const uint32_t transportEpoch = brain->transportEpoch;
     auto queued = brain->queuedStoreArtifactTransportEpochs.find(deploymentID);
     if (queued != brain->queuedStoreArtifactTransportEpochs.end())

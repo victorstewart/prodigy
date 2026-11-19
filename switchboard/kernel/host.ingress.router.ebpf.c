@@ -398,10 +398,7 @@ __attribute__((__always_inline__)) static inline int switchboardRouteSelectedWor
   {
     return TC_ACT_SHOT;
   }
-  int action = switchboardCompleteMasqueGatewayInjection(skb, route);
-  // A physical next hop needs transmission from this ingress hook. Passing
-  // the rewritten frame up would deliver our own outer source to the host stack.
-  return action == TC_ACT_OK ? bpf_redirect(skb->ifindex, 0) : action;
+  return switchboardCompleteMasqueGatewayInjection(skb, route);
 }
 
 __attribute__((__always_inline__)) static inline bool switchboardLearnAndRewriteLocalWormholeIPv6(struct __sk_buff *skb,

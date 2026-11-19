@@ -1,0 +1,75 @@
+diff a/prodigy/mothership/mothership.cpp b/prodigy/mothership/mothership.cpp	(rejected hunks)
+@@ -10531,6 +10531,22 @@ private:
+     socket.close(); return false;
+   }
+ 
++  bool requireFederatedWorkloadControlVersion(String& failure)
++  {
++    Message::construct(socket.wBuffer,MothershipTopic::pullClusterReport);
++    if (!socket.send()) { failure=socket.ioFailureDetail(); socket.close(); return false; }
++    auto* response=socket.recvExpectedTopic(MothershipTopic::pullClusterReport,1024);
++    String bytes; ClusterStatusReport report;
++    if (response) {
++      auto* args=response->args;
++      Message::extractToStringView(args,bytes);
++      if (args==response->terminal() && BitseryEngine::deserializeSafe(bytes,report) &&
++          mothershipFederatedWorkloadControlVersionSupported(report)) return true;
++    }
++    failure.assign("federated workload requires an authenticated current master running Prodigy 110 or newer"_ctv);
++    socket.close(); return false;
++  }
++
+   template <typename Request, typename Response>
+   bool requestTopicRoundTrip(MothershipTopic topic, const Request& request, Response& response, String& failure,
+                             bool requireGlobalSingleWriter = false)
+@@ -23974,6 +23996,7 @@ LOCAL_RUNTIME
+     }
+ 
+     if (plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && !requireGlobalSingleWriterControlVersion(result.failure)) return false;
++    if (plan.stateful.federatedWorkloadUUID != 0 && !requireFederatedWorkloadControlVersion(result.failure)) return false;
+ 
+     debugLog("socket_connected");
+     socket.wBuffer.reserve(socket.wBuffer.size() + 1024);
+@@ -24216,6 +24239,7 @@ LOCAL_RUNTIME
+     bool sawSubnet = false;
+     bool statefulClientPrefixPresent = false;
+     bool writerModePresent = false, legacyWriterModePresent = false;
++    bool federatedWorkloadUUIDPresent = false;
+     bool legacyAllMasters = false, legacyGlobalSingleWriter = false;
+     debugLog("json_parsed");
+ 
+@@ -25555,6 +25579,23 @@ LOCAL_RUNTIME
+             }
+             writerModePresent = true;
+           }
++          else if (key.equal("federatedWorkloadUUID"_ctv))
++          {
++            if (federatedWorkloadUUIDPresent || subfield.value.type() != simdjson::dom::element_type::STRING)
++            {
++              deploymentFailure.assign("stateful.federatedWorkloadUUID requires one nonzero canonical hexadecimal string"_ctv);
++              return false;
++            }
++            String value = {};
++            value.setInvariant(subfield.value.get_c_str());
++            if (!prodigyParseCanonicalHex128(value, plan.stateful.federatedWorkloadUUID) ||
++                plan.stateful.federatedWorkloadUUID == 0)
++            {
++              deploymentFailure.assign("stateful.federatedWorkloadUUID requires one nonzero canonical hexadecimal string"_ctv);
++              return false;
++            }
++            federatedWorkloadUUIDPresent = true;
++          }
+           else if (key.equal("globalSingleWriter"_ctv))
+           {
+             if (subfield.value.type() != simdjson::dom::element_type::BOOL)
+@@ -26968,6 +27009,10 @@ LOCAL_RUNTIME
+       deploymentFailure.assign("globalSingleWriter requires a stateful unsharded single-writer plan with distinct mesh roles and no hostnet or horizontal scalers"_ctv);
+       return false;
+     }
++    if (!prodigyFederatedWorkloadPlanValid(plan)) {
++      deploymentFailure.assign("federatedWorkloadUUID requires an allMasters stateful plan with one complete local registered role set"_ctv);
++      return false;
++    }
+     if (plan.stateful.clientPrefix == 0 && (plan.isStateful || statefulClientPrefixPresent) &&
+         !prodigyGraphDeploymentPlanCanonical(plan, true)) {
+       deploymentFailure.assign("only the canonical non-client graph replica may omit writer authority"_ctv);

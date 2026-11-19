@@ -5,6 +5,86 @@
 #include <prodigy/persistent.state.h>
 #include <prodigy/container.contract.h>
 #include <prodigy/retained.container.recovery.h>
+#include <prodigy/neuron/neuron.h>
+
+#include <filesystem>
+#include <fstream>
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+// This fixture deliberately stops before gateway recovery admission.  It
+// models the handoff after a Brain-control replacement: an exact retained
+// process still owns its cgroup, but it must not become restore-current until
+// the replacement stream supplies an authenticated stateUpload replay.
+class RetainedGatewayInventoryNeuron final : public Neuron {
+public:
+  String inventoryRoot = {};
+  NeuronBrainControlStream *retiredBrain = nullptr;
+
+  ~RetainedGatewayInventoryNeuron()
+  {
+    delete brain;
+    delete retiredBrain;
+  }
+
+  String containerCgroupInventoryRoot(void) const override { return inventoryRoot; }
+
+  bool installPendingRetainedGateway(const std::filesystem::path& root, uint128_t containerUUID,
+                                     pid_t pid)
+  {
+    inventoryRoot.assign(root.c_str());
+    brain = new NeuronBrainControlStream();
+    brain->connected = true;
+    brain->fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (brain->fd < 0) return false;
+
+    auto container = std::make_unique<Container>();
+    container->plan.uuid = containerUUID;
+    container->plan.system.kind = SystemContainerKind::crossClusterMasqueGateway;
+    container->name.assignItoa(containerUUID);
+    container->pid = pid;
+    const std::filesystem::path leaf = root / (std::to_string(uint64_t(containerUUID)) + ".slice") / "leaf";
+    container->cgroup = Filesystem::openDirectoryAt(-1, String(leaf.c_str()));
+    container->pidfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (container->cgroup < 0 || container->pidfd < 0) return false;
+
+    const uint64_t admission = beginPendingContainerLaunch(container->plan);
+    if (admission == 0) return false;
+    stateUploadRestoreEpoch = 1;
+    auto operation = std::make_unique<StateUploadRestoreOperation>();
+    operation->container = std::move(container);
+    operation->fragment = lcsubnet6;
+    operation->epoch = stateUploadRestoreEpoch;
+    operation->stream = brain;
+    operation->streamGeneration = brain->ioGeneration;
+    operation->requestedStream = brain;
+    operation->requestedGeneration = brain->ioGeneration;
+    operation->launchAdmissionGeneration = admission;
+    pendingStateUploadRestores.insert_or_assign(containerUUID, std::move(operation));
+    return true;
+  }
+
+  void replaceControlWithoutReplay(void)
+  {
+    fenceStateUploadRestoresForControl(brain);
+    resetContainerLaunchControlForBrainReplacement();
+    retiredBrain = brain;
+    brain = new NeuronBrainControlStream();
+    brain->connected = true;
+    brain->fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  }
+
+  bool inventoryCompleteForTest(String& failure) const { return liveContainerInventoryComplete(failure); }
+
+  bool restoreStillFencedForTest(uint128_t containerUUID)
+  {
+    const auto found = pendingStateUploadRestores.find(containerUUID);
+    return found != pendingStateUploadRestores.end() && found->second != nullptr &&
+        found->second->container != nullptr &&
+        !stateUploadRestoreCurrent(*found->second, containerUUID) &&
+        crossClusterMasqueGatewayListenerForContainer(containerUUID) == nullptr;
+  }
+};
 
 static DeploymentPlan deployment(bool stateful)
 {
@@ -24,7 +104,7 @@ static DeploymentPlan deployment(bool stateful)
     plan.stateful.seedingPrefix = 0x1400000000000000ULL;
     plan.stateful.shardingPrefix = 0x1500000000000000ULL;
     plan.stateful.neverShard = true;
-    plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    plan.stateful.allMasters = true;
   }
   return plan;
 }
@@ -99,18 +179,69 @@ static void expectValidStateful(void)
 
 static void expectReplicaAndShardableRecovery()
 {
-  DeploymentPlan plan=deployment(true);plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;plan.stateful.neverShard=false;
+  DeploymentPlan plan=deployment(true);plan.stateful.allMasters=false;plan.stateful.neverShard=false;
   auto parameters=parametersFor(plan);
   const auto roles=StatefulMeshRoles::forShardGroup(plan.stateful,plan.config.applicationID,0);
   parameters.statefulMeshRoles=roles;parameters.statefulMeshRoles.client=0;parameters.statefulMeshRoles.topologyBridge=0;
   parameters.advertisesOnPorts.erase(roles.client);
   parameters.advertisesOnPorts[roles.cousin]=12004;parameters.advertisesOnPorts[roles.sharding]=12005;
+  parameters.flags={0,1,uint64_t(StatefulInitialStoreDisposition::mustRecover)};
   NeuronContainerBootstrap bootstrap;String failure;
   const bool okay=prodigyBuildRetainedContainerBootstrap(plan,parameters,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure);
   if (!okay) std::fprintf(stderr,"replica reconstruction: %s\n",failure.c_str());
   assert(okay);
   assert(bootstrap.plan.statefulMeshRoles.client==0 && bootstrap.plan.advertisements.size()==4);
   parameters.statefulTopology.operationID=99;
+  assert(!prodigyBuildRetainedContainerBootstrap(plan,parameters,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
+}
+static void expectOrdinaryShardedRecovery()
+{
+  DeploymentPlan plan=deployment(true);plan.stateful.neverShard=false;
+  auto parameters=parametersFor(plan);
+  parameters.statefulMeshRoles=StatefulMeshRoles::forShardGroup(plan.stateful,plan.config.applicationID,0);
+  parameters.statefulMeshRoles.topologyBridge=0;
+  parameters.advertisesOnPorts[parameters.statefulMeshRoles.cousin]=12004;
+  parameters.advertisesOnPorts[parameters.statefulMeshRoles.sharding]=12005;
+  parameters.flags={0,3,uint64_t(StatefulInitialStoreDisposition::mustRecover)};
+  NeuronContainerBootstrap bootstrap;String failure;
+  assert(prodigyBuildRetainedContainerBootstrap(plan,parameters,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
+  assert(bootstrap.plan.shardGroup==0 && bootstrap.plan.nShardGroups==3);
+  parameters.statefulTopology.shardGroup=2;
+  parameters.statefulMeshRoles=StatefulMeshRoles::forShardGroup(plan.stateful,plan.config.applicationID,2);
+  parameters.statefulMeshRoles.topologyBridge=0;
+  parameters.advertisesOnPorts.clear();
+  parameters.advertisesOnPorts[parameters.statefulMeshRoles.sibling]=12001;
+  parameters.advertisesOnPorts[parameters.statefulMeshRoles.seeding]=12002;
+  parameters.advertisesOnPorts[parameters.statefulMeshRoles.client]=12003;
+  parameters.advertisesOnPorts[parameters.statefulMeshRoles.cousin]=12004;
+  parameters.advertisesOnPorts[parameters.statefulMeshRoles.sharding]=12005;
+  parameters.flags={2,3,uint64_t(StatefulInitialStoreDisposition::mustRecover)};
+  assert(prodigyBuildRetainedContainerBootstrap(plan,parameters,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
+  assert(bootstrap.plan.shardGroup==2 && bootstrap.plan.nShardGroups==3 &&
+      bootstrap.plan.statefulTopology.shardGroup==2 &&
+      bootstrap.plan.statefulMeshRoles.client==parameters.statefulMeshRoles.client &&
+      bootstrap.plan.statefulMeshRoles.sibling==parameters.statefulMeshRoles.sibling &&
+      bootstrap.plan.statefulMeshRoles.seeding==parameters.statefulMeshRoles.seeding &&
+      bootstrap.plan.statefulMeshRoles.cousin==parameters.statefulMeshRoles.cousin &&
+      bootstrap.plan.statefulMeshRoles.sharding==parameters.statefulMeshRoles.sharding);
+  auto compatible=parameters;
+  compatible.flags[2]=uint64_t(StatefulInitialStoreDisposition::initialEmptyAuthorized);
+  assert(prodigyBuildRetainedContainerBootstrap(plan,compatible,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
+  compatible.flags={2,3};
+  assert(prodigyBuildRetainedContainerBootstrap(plan,compatible,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
+  auto bad=parameters;bad.flags[0]=1;
+  assert(!prodigyBuildRetainedContainerBootstrap(plan,bad,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
+  bad=parameters;bad.flags[1]=2;
+  assert(!prodigyBuildRetainedContainerBootstrap(plan,bad,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
+  bad=parameters;bad.flags[1]=0;
+  assert(!prodigyBuildRetainedContainerBootstrap(plan,bad,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
+  bad=parameters;bad.flags[1]=uint64_t(UINT32_MAX)+1;
+  assert(!prodigyBuildRetainedContainerBootstrap(plan,bad,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
+  bad=parameters;bad.flags.clear();
+  assert(!prodigyBuildRetainedContainerBootstrap(plan,bad,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
+  bad=parameters;bad.flags[2]=99;
+  assert(!prodigyBuildRetainedContainerBootstrap(plan,bad,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
+  plan.stateful.neverShard=true;
   assert(!prodigyBuildRetainedContainerBootstrap(plan,parameters,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
 }
 static void expectCompactStartupCPURecovery()
@@ -128,7 +259,7 @@ static void expectGraphReplicaRecovery()
 {
   for (uint16_t app : {uint16_t(2), uint16_t(5)}) {
     DeploymentPlan plan = deployment(true);
-    plan.config.applicationID = app; plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+    plan.config.applicationID = app; plan.stateful.allMasters = false;
     plan.stateful.seedingAlways = true;
     plan.stateful.clientPrefix = 0;
     plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
@@ -172,7 +303,7 @@ static void expectGraphAllMastersRecovery()
   for (uint16_t app : {uint16_t(2), uint16_t(5)}) {
     DeploymentPlan plan = deployment(true);
     plan.config.applicationID = app;
-    plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    plan.stateful.allMasters = true;
     plan.stateful.seedingAlways = false;
     plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(app, 1);
     plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
@@ -215,7 +346,7 @@ static void expectLegacyGraphWriterEgressRecovery()
 {
   for (uint16_t app : {uint16_t(2), uint16_t(5)}) {
     DeploymentPlan plan = deployment(true);
-    plan.config.applicationID = app; plan.stateful.writerMode = StatefulWriterMode::localSingleWriter; plan.stateful.seedingAlways = true;
+    plan.config.applicationID = app; plan.stateful.allMasters = false; plan.stateful.seedingAlways = true;
     plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(app, 1);
     plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
     plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, 3);
@@ -279,14 +410,44 @@ static void expectColdInventoryRejectsRetainedUnownedProcesses()
   std::filesystem::remove_all(root);
 }
 
+static void expectRetainedGatewayRemainsInventoryOwnedAcrossControlReplacement()
+{
+  const auto scratch = std::filesystem::current_path() / ".run";
+  std::filesystem::create_directories(scratch);
+  std::string temporary = (scratch / "prodigy-retained-gateway-inventory-XXXXXX").string();
+  char *created = mkdtemp(temporary.data());
+  assert(created != nullptr);
+  const std::filesystem::path root = created;
+  constexpr uint128_t containerUUID = uint128_t(0x7711);
+  constexpr pid_t retainedPID = 4242;
+  const auto leaf = root / "30481.slice" / "leaf";
+  std::filesystem::create_directories(leaf);
+  std::ofstream(root / "30481.slice" / "cgroup.events") << "populated 1\nfrozen 0\n";
+  std::ofstream(leaf / "cgroup.procs") << retainedPID << "\n";
+
+  RetainedGatewayInventoryNeuron neuron = {};
+  assert(neuron.installPendingRetainedGateway(root, containerUUID, retainedPID));
+  neuron.replaceControlWithoutReplay();
+
+  String failure = {};
+  // The exact pending launch/PID/cgroup still owns the observed process, so
+  // the first stateUpload must be eligible to report it to the replacement
+  // stream.  It remains restore-fenced until that authenticated replay.
+  assert(neuron.inventoryCompleteForTest(failure));
+  assert(neuron.restoreStillFencedForTest(containerUUID));
+  std::filesystem::remove_all(root);
+}
+
 int main()
 {
   expectGraphReplicaRecovery();
   expectGraphAllMastersRecovery();
   expectLegacyGraphWriterEgressRecovery();
   expectColdInventoryRejectsRetainedUnownedProcesses();
+  expectRetainedGatewayRemainsInventoryOwnedAcrossControlReplacement();
   expectCompactStartupCPURecovery();
   expectReplicaAndShardableRecovery();
+  expectOrdinaryShardedRecovery();
   expectValidStateless();
   expectValidStateful();
 

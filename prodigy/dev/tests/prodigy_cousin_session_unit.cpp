@@ -18,10 +18,6 @@ static void expect(bool value, const char *name)
 #include "cousin_session_fixture.h"
 #include "cousin_session_fixture.h"
 
-struct ProdigyCousinSessionClientTestAccess {
-  static ProdigyCousinSessionClient::State state() { return {}; }
-};
-
 static bool pump(ProdigyCousinSessionStream& from, ProdigyCousinSessionStream& to)
 {
   if (!from.prepareTransportTLSSend()) return false;
@@ -54,31 +50,6 @@ int main()
       admitted = owner.applyCommand(command) && admitted;
     }
     expect(admitted, "three_site_source_cohort_fits_bounded_session_owner");
-  }
-  {
-    // Exercise the retirement owner directly: this is intentionally free of
-    // session KDF work so the regression covers realistic rotation volume,
-    // not cryptographic throughput.  Expiry is grouped, then drained once.
-    auto state = ProdigyCousinSessionClientTestAccess::state();
-    constexpr int64_t start = 1'000'000;
-    constexpr int64_t expiry = start + 24 * 60 * 60 * 1000;
-    state.advanceRetirements(start);
-    for (uint32_t index = 0; index < 180'000; ++index)
-      state.retire(uint128_t(0x100000) + index, expiry);
-    expect(state.retiredSessions.size() == 180'000 && state.retiredExpiryBatches.size() == 1 &&
-           state.retired(uint128_t(0x100000)) && state.retired(uint128_t(0x100000) + 179'999),
-           "retired_session_expiry_batches_bound_high_churn_exact_replay_table");
-    state.advanceRetirements(expiry - 1);
-    expect(state.retired(uint128_t(0x100000)), "retired_session_replay_protected_through_authenticated_route_expiry");
-    state.advanceRetirements(start); // A clock rollback never revives an expired or unexpired UUID.
-    expect(state.retirementNowFloorMs == expiry - 1 && state.retired(uint128_t(0x100000)),
-           "retired_session_clock_rollback_cannot_move_expiry_floor");
-    state.advanceRetirements(expiry);
-    expect(state.retiredSessions.empty() && state.retiredExpiryBatches.empty(),
-           "retired_session_expiry_batch_releases_only_after_authenticated_deadline");
-    state.retire(0x777, 0);
-    state.advanceRetirements(expiry + 1);
-    expect(state.retired(0x777), "legacy_unbounded_session_tombstone_never_becomes_fresh");
   }
   {
     ProdigyCousinAdmissionAck ack = {};
@@ -203,9 +174,8 @@ int main()
           source.session.sourceShardGroup == 0 && source.session.sourceShardGroups == 1 &&
           source.session.destination.shardGroup == group && source.session.destination.shardGroups == groups,
           "client_authority_sessions_cover_all_databases_and_exact_nonzero_hot_cold_shards");
-      const auto& route = source.session.route.authorizedRoute;
-      const int64_t now = Time::now<TimeResolution::ms>();
-      expect(prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, route, true, 1, now),
+      auto route = buildRouteForSession(source.session);
+      expect(prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, route, true, 1, 2000),
           "automatic_client_authority_session_uses_permission_owned_nonzero_logical_slot");
       String bytes = {}; ProdigyCousinSessionLocalCommand decoded = {};
       expect(BitseryEngine::serialize(bytes, source) && BitseryEngine::deserializeSafe(bytes, decoded) &&
@@ -218,27 +188,26 @@ int main()
       expect(!prodigyCousinSessionRecordValid(wrong), "client_authority_session_rejects_other_remote_shard_service");
       wrong = source.session; wrong.sourceShardGroup = 1; wrong.sourceShardGroups = 2;
       expect(!prodigyCousinSessionRecordValid(wrong), "client_authority_app6_source_remains_group_zero_of_one");
-      auto withdrawn = route; withdrawn.state = CousinRouteState::withdrawn; withdrawn.withdrawalGeneration = withdrawn.generation; withdrawn.withdrawnAtMs = now;
-      expect(!prodigyCousinSessionCurrentForRoute(source.session, withdrawn, now), "each_database_client_session_fails_closed_on_route_withdrawal");
+      auto withdrawn = route; withdrawn.state = CousinRouteState::withdrawn; withdrawn.withdrawalGeneration = withdrawn.generation; withdrawn.withdrawnAtMs = 2000;
+      expect(!prodigyCousinSessionCurrentForRoute(source.session, withdrawn, 2000), "each_database_client_session_fails_closed_on_route_withdrawal");
     }
   }
   for (auto purpose : {ProdigyCousinServicePurpose::clientAuthority, ProdigyCousinServicePurpose::sibling, ProdigyCousinServicePurpose::seeding}) {
     auto source = purposeFixture(CousinRouteHalf::source, purpose);
     auto destination = purposeFixture(CousinRouteHalf::destination, purpose);
-    const auto& route = source.session.route.authorizedRoute;
-    const int64_t now = Time::now<TimeResolution::ms>();
+    auto route = buildRouteForSession(source.session);
     expect(prodigyCousinSessionLocalCommandValid(source) && prodigyCousinSessionLocalCommandValid(destination) && source.psk == destination.psk,
         "nonlegacy_purpose_has_exact_authenticated_source_and_destination_commands");
-    expect(prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, route, true, 1, now) &&
-        !prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, route, false, 1, now) &&
-        !prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, route, true, 0, now) &&
-        !prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, route, true, 2, now),
+    expect(prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, route, true, 1, 2000) &&
+        !prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, route, false, 1, 2000) &&
+        !prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, route, true, 0, 2000) &&
+        !prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, route, true, 2, 2000),
         "automatic_session_requires_exact_live_plan_service_and_unique_usable_whitehole");
-    auto withdrawn = route; withdrawn.state = CousinRouteState::withdrawn; withdrawn.withdrawalGeneration = withdrawn.generation; withdrawn.withdrawnAtMs = now;
-    expect(!prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, withdrawn, true, 1, now) &&
-        !prodigyCousinSessionCurrentForRoute(source.session, withdrawn, now), "withdrawal_clears_desired_and_current_nonlegacy_session");
+    auto withdrawn = route; withdrawn.state = CousinRouteState::withdrawn; withdrawn.withdrawalGeneration = withdrawn.generation; withdrawn.withdrawnAtMs = 2000;
+    expect(!prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, withdrawn, true, 1, 2000) &&
+        !prodigyCousinSessionCurrentForRoute(source.session, withdrawn, 2000), "withdrawal_clears_desired_and_current_nonlegacy_session");
     auto revoked = source.session.sourcePermission; revoked.state = ProdigyLocalCousinServicePermissionState::revoked; revoked.generation = 2;
-    expect(!prodigyCousinAutomaticSessionDesired(revoked, route, true, 1, now), "permission_revoke_clears_automatic_desire");
+    expect(!prodigyCousinAutomaticSessionDesired(revoked, route, true, 1, 2000), "permission_revoke_clears_automatic_desire");
     auto wrong = source.session; wrong.destination.permission.peerArtifactBytes++;
     expect(!prodigyCousinSessionRecordValid(wrong), "session_rejects_peer_artifact_identity_substitution");
     wrong = source.session; wrong.sourceShardGroups = 2;
@@ -247,42 +216,6 @@ int main()
     expect(owner.applyCommand(source), "automatic_source_uses_existing_local_lease_owner");
     auto renew = source; renew.kind = ProdigyCousinSessionLocalKind::renew; renew.leaseGeneration = 2; renew.psk[31] ^= 1;
     expect(!owner.applyCommand(renew), "nonlegacy_renew_authenticates_final_psk_byte");
-  }
-  {
-    auto source = purposeFixture(CousinRouteHalf::source, ProdigyCousinServicePurpose::sibling, false, 10, 0, 1, 0xa100);
-    const auto& route = source.session.route.authorizedRoute;
-    const int64_t now = Time::now<TimeResolution::ms>();
-    expect(!prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, route, true, 2, now) &&
-        prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, route, true, 2, now, true) &&
-        prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, route, true, 3, now, true) &&
-        !prodigyCousinAutomaticSessionDesired(source.session.sourcePermission, route, true, 4, now, true),
-        "truth_global_sibling_pool_is_explicitly_bounded_without_relaxing_legacy_automatic_sessions");
-
-    auto first = purposeFixture(CousinRouteHalf::source, ProdigyCousinServicePurpose::sibling, false, 10, 0, 1, 0xa110);
-    auto second = purposeFixture(CousinRouteHalf::source, ProdigyCousinServicePurpose::sibling, false, 10, 0, 1, 0xa120);
-    // Model C -> A1 and C -> A4: same protected public portal, but each
-    // session owns a different declared Whitehole source tuple and target.
-    second.session.sourceBindingNonce = 2;
-    second.session.sourceTCPPort++;
-    second.session.destination.containerUUID++;
-    second.session.destination.containerID++;
-    auto rekey = [](ProdigyCousinSessionLocalCommand& command) {
-      auto route = buildRouteForSession(command.session);
-      route.issuedAtMs = Time::now<TimeResolution::ms>() / 1000 * 1000;
-      route.expiresAtMs = route.issuedAtMs + cousinRouteMaximumLifetimeMs;
-      ClusterPairRoot root = {}; root.pairUUID = command.session.sourcePermission.pairUUID;
-      root.firstClusterUUID = command.session.sourcePermission.localClusterUUID;
-      root.secondClusterUUID = command.session.destination.permission.localClusterUUID;
-      root.rootGeneration = command.session.rootGeneration;
-      for (unsigned i = 0; i < root.root.size(); ++i) root.root[i] = uint8_t(i + 1);
-      ClusterPairKeyContext context = {}; ClusterPairDerivedKey key = {};
-      return prodigyCousinSessionRouteBindingForRoute(route, command.session.route) &&
-          prodigyCousinSessionKeyContext(command.session, context) && clusterPairDeriveKey(root, context, key) && key.size == 32 &&
-          (std::memcpy(command.psk.data(), key.bytes.data(), 32), prodigyCousinSessionDigest(command.session, command.canonicalContext));
-    };
-    ProdigyCousinSessionClient owner(first.session.sourceContainerUUID);
-    expect(rekey(first) && rekey(second) && owner.applyCommand(first) && owner.applyCommand(second),
-        "truth_global_source_keeps_old_same_portal_session_while_admitting_distinct_whitehole_target");
   }
   {
     auto source = purposeFixture(CousinRouteHalf::source, ProdigyCousinServicePurpose::clientAuthority, true);
@@ -364,25 +297,10 @@ int main()
     }
   }
   auto source = fixture(CousinRouteHalf::source), destination = fixture(CousinRouteHalf::destination);
-  {
-    ProdigyCousinSessionClient expiryOwner(source.session.sourceContainerUUID);
-    auto expired = source;
-    expired.session.sessionUUID = 0x7f77; expired.session.requestUUID = 0x7f78; expired.requestUUID = expired.session.requestUUID;
-    expired.session.route.authorizedRoute.issuedAtMs = Time::now<TimeResolution::ms>() - 2;
-    expired.session.route.authorizedRoute.expiresAtMs = Time::now<TimeResolution::ms>() - 1;
-    prodigyCousinSessionRouteBindingForRoute(expired.session.route.authorizedRoute, expired.session.route);
-    prodigyCousinSessionDigest(expired.session, expired.canonicalContext);
-    auto terminal = expired; terminal.kind = ProdigyCousinSessionLocalKind::revoke;
-    terminal.psk.fill(0); terminal.canonicalContext.clear();
-    expect(!expiryOwner.applyCommand(expired) && expiryOwner.applyCommand(terminal) &&
-           !expiryOwner.applyCommand(expired),
-           "expired_new_command_rejected_while_authenticated_terminal_revoke_remains_idempotent");
-  }
-  const CousinRouteRecord liveRoute = source.session.route.authorizedRoute;
-  const int64_t routeNow = Time::now<TimeResolution::ms>();
-  expect(prodigyCousinSessionCurrentForRoute(source.session, liveRoute, routeNow),
+  const CousinRouteRecord liveRoute = buildRouteForSession(source.session);
+  expect(prodigyCousinSessionCurrentForRoute(source.session, liveRoute, 2000),
          "v2_session_binds_exact_live_route_authority");
-  expect(prodigyCousinSessionCanOpenForRoute(source.session, liveRoute, routeNow),
+  expect(prodigyCousinSessionCanOpenForRoute(source.session, liveRoute, 2000),
          "exact_active_route_can_open_new_session");
   {
     auto legacy = source.session;
@@ -391,45 +309,45 @@ int main()
     String legacyWire = {}; ProdigyCousinSessionRecord decoded = {};
     expect(prodigyCousinSessionRecordValid(legacy) && BitseryEngine::serialize(legacyWire, legacy) &&
              BitseryEngine::deserializeSafe(legacyWire, decoded) && decoded.protocolVersion == 1 &&
-             prodigyCousinSessionRecordValid(decoded) && !prodigyCousinSessionCurrentForRoute(decoded, liveRoute, routeNow),
+             prodigyCousinSessionRecordValid(decoded) && !prodigyCousinSessionCurrentForRoute(decoded, liveRoute, 2000),
            "v1_session_codec_remains_decodable_but_is_not_current_route_authority");
   }
   {
     auto stale = liveRoute; ++stale.generation;
-    expect(!prodigyCousinSessionCurrentForRoute(source.session, stale, routeNow),
+    expect(!prodigyCousinSessionCurrentForRoute(source.session, stale, 2000),
            "session_rejects_stale_route_generation");
     auto replaced = liveRoute; replaced.operationUUID++; ++replaced.generation;
-    expect(!prodigyCousinSessionCurrentForRoute(source.session, replaced, routeNow),
+    expect(!prodigyCousinSessionCurrentForRoute(source.session, replaced, 2000),
            "session_rejects_replaced_route_operation");
     auto draining = liveRoute;
     draining.operationUUID++;
     draining.priorOperationUUIDs.push_back(liveRoute.operationUUID);
     ++draining.generation;
     draining.state = CousinRouteState::draining;
-    expect(prodigyCousinSessionCurrentForRoute(source.session, draining, routeNow),
+    expect(prodigyCousinSessionCurrentForRoute(source.session, draining, 2000),
            "prior_active_session_survives_immediate_same_scope_draining_update");
-    expect(!prodigyCousinSessionCanOpenForRoute(source.session, draining, routeNow),
+    expect(!prodigyCousinSessionCanOpenForRoute(source.session, draining, 2000),
            "draining_successor_denies_new_session_from_prior_authority");
     expect(!prodigyCousinSessionCurrentForRoute(source.session, draining, liveRoute.expiresAtMs),
            "draining_route_does_not_extend_original_session_expiry");
     auto revived = draining; revived.state = CousinRouteState::active;
-    expect(!prodigyCousinSessionCurrentForRoute(source.session, revived, routeNow),
+    expect(!prodigyCousinSessionCurrentForRoute(source.session, revived, 2000),
            "active_revival_cannot_preserve_prior_session");
     auto epochChanged = draining; ++epochChanged.keyEpoch;
-    expect(!prodigyCousinSessionCurrentForRoute(source.session, epochChanged, routeNow),
+    expect(!prodigyCousinSessionCurrentForRoute(source.session, epochChanged, 2000),
            "epoch_change_invalidates_prior_session");
     auto scopeChanged = draining; ++scopeChanged.logicalServiceUUID;
-    expect(!prodigyCousinSessionCurrentForRoute(source.session, scopeChanged, routeNow),
+    expect(!prodigyCousinSessionCurrentForRoute(source.session, scopeChanged, 2000),
            "scope_change_invalidates_prior_session");
     auto withdrawn = liveRoute; withdrawn.state = CousinRouteState::withdrawn;
-    withdrawn.withdrawalGeneration = withdrawn.generation; withdrawn.withdrawnAtMs = routeNow;
-    expect(!prodigyCousinSessionCurrentForRoute(source.session, withdrawn, routeNow),
+    withdrawn.withdrawalGeneration = withdrawn.generation; withdrawn.withdrawnAtMs = 2000;
+    expect(!prodigyCousinSessionCurrentForRoute(source.session, withdrawn, 2000),
            "session_rejects_withdrawn_route");
     auto revoked = withdrawn; revoked.state = CousinRouteState::revoked;
-    expect(!prodigyCousinSessionCurrentForRoute(source.session, revoked, routeNow),
+    expect(!prodigyCousinSessionCurrentForRoute(source.session, revoked, 2000),
            "session_rejects_revoked_route");
     auto tampered = source.session; tampered.route.authorizationSHA256[0] = '0';
-    expect(!prodigyCousinSessionRecordValid(tampered) || !prodigyCousinSessionCurrentForRoute(tampered, liveRoute, routeNow),
+    expect(!prodigyCousinSessionRecordValid(tampered) || !prodigyCousinSessionCurrentForRoute(tampered, liveRoute, 2000),
            "session_rejects_tampered_route_binding");
   }
   expect(prodigyCousinSessionLocalCommandValid(source) && prodigyCousinSessionLocalCommandValid(destination) &&
@@ -498,10 +416,6 @@ int main()
   client.rBuffer.reserve(8192); server.rBuffer.reserve(8192);
   client.wBuffer.reserve(8192); server.wBuffer.reserve(8192);
   ok = ok && clientOwner.prepareOutbound(source.session.sessionUUID, client);
-  linger clientLinger = {}; socklen_t clientLingerLength = sizeof(clientLinger);
-  expect(ok && getsockopt(client.fd, SOL_SOCKET, SO_LINGER, &clientLinger, &clientLingerLength) == 0 &&
-         clientLingerLength == sizeof(clientLinger) && clientLinger.l_onoff == 1 && clientLinger.l_linger == 0,
-         "outbound_socket_is_abortive_before_ring_fixed_file_handoff");
   if (ok) {
     const int connected = connect(client.fd, client.daddr<sockaddr>(), client.daddrLen);
     ok = connected == 0 || errno == EINPROGRESS;
@@ -514,10 +428,6 @@ int main()
          std::memcmp(&reinterpret_cast<sockaddr_in6&>(observed).sin6_addr, source.session.sourceAddress.v6, 16) == 0,
          "native_connect_binds_allocated_whitehole_tuple");
   ok = ok && serverOwner.prepareInbound(server, observed, observedLength);
-  linger serverLinger = {}; socklen_t serverLingerLength = sizeof(serverLinger);
-  expect(ok && getsockopt(server.fd, SOL_SOCKET, SO_LINGER, &serverLinger, &serverLingerLength) == 0 &&
-         serverLingerLength == sizeof(serverLinger) && serverLinger.l_onoff == 1 && serverLinger.l_linger == 0,
-         "inbound_socket_is_abortive_before_ring_fixed_file_handoff");
   for (unsigned i = 0; ok && i < 10000 && (!client.isTransportNegotiated() || !server.isTransportNegotiated()); ++i)
     ok = pump(client, server) && pump(server, client);
   expect(ok && client.isTransportNegotiated() && server.isTransportNegotiated() &&
@@ -557,30 +467,28 @@ int main()
   expect(!unowned.abortOwnedSocket() && !fixed.abortOwnedSocket() && fixed.fd == 42,
          "abortive_close_rejects_unowned_and_ring_fixed_descriptors");
   fixed.fd = -1;
-  // This models Ring's later direct close at the kernel socket layer. The
-  // source stays live, so a FIN here would retain its exact tuple.
-  bool destinationDirectClosed = server.fd >= 0;
-  const int destinationFD = server.fd;
-  if (destinationDirectClosed) {
-    server.fd = -1;
-    destinationDirectClosed = close(destinationFD) == 0;
-  }
-  bool destinationResetSource = false;
-  for (unsigned attempt = 0; destinationDirectClosed && client.fd >= 0 && attempt < 500; ++attempt) {
-    char byte = 0;
-    const ssize_t received = recv(client.fd, &byte, sizeof(byte), MSG_DONTWAIT);
-    if (received < 0 && errno == ECONNRESET) { destinationResetSource = true; break; }
-    if (received == 0 || (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) break;
-    usleep(100);
-  }
-  expect(destinationDirectClosed && destinationResetSource,
-         "preinstalled_abortive_destination_close_resets_live_source_before_tuple_reuse");
-  if (client.fd >= 0) { close(client.fd); client.fd = -1; }
+  bool inboundClosed = false;
+  serverOwner.onSessionClosed = [&](uint128_t sessionUUID) {
+    if (server.sessionUUID() == sessionUUID)
+      inboundClosed = server.abortOwnedSocket();
+  };
   auto revokeDestination = destination;
   revokeDestination.kind = ProdigyCousinSessionLocalKind::revoke;
   revokeDestination.psk.fill(0); revokeDestination.canonicalContext.clear();
-  expect(serverOwner.applyCommand(revokeDestination) && server.sessionUUID() == destination.session.sessionUUID,
-         "destination_revocation_identifies_the_exact_accepted_stream_after_direct_close");
+  expect(serverOwner.applyCommand(revokeDestination) &&
+         server.sessionUUID() == destination.session.sessionUUID && inboundClosed && server.fd == -1,
+         "destination_revocation_identifies_and_aborts_the_exact_accepted_stream");
+  bool peerReset = false;
+  for (unsigned attempt = 0; client.fd >= 0 && attempt < 500; ++attempt) {
+    char byte = 0;
+    const ssize_t received = recv(client.fd, &byte, sizeof(byte), MSG_DONTWAIT);
+    if (received < 0 && errno == ECONNRESET) { peerReset = true; break; }
+    if (received == 0 || (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) break;
+    usleep(100);
+  }
+  expect(peerReset, "retired_inbound_socket_resets_peer_instead_of_leaving_a_fin_wait_tuple");
+  expect(client.abortOwnedSocket() && client.fd == -1,
+         "revoked_fixed_whitehole_outbound_uses_abortive_owner_close");
   if (server.fd >= 0) (void)server.abortOwnedSocket();
   auto reconnectSource = fixture(CousinRouteHalf::source, 0x7f11, 0x7f12);
   auto reconnectDestination = fixture(CousinRouteHalf::destination, 0x7f11, 0x7f12);

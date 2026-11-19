@@ -862,6 +862,23 @@ struct SystemContainerRuntimePlan {
   {
     return kind != SystemContainerKind::none;
   }
+
+  void clearGatewayLaunchMetadata(void)
+  {
+    if (kind != SystemContainerKind::crossClusterMasqueGateway) return;
+    // Neuron derives these observations after admitting the typed authority.
+    // They do not identify the Brain plan across a control-stream replacement.
+    gatewayReadinessSocket.clear();
+    gatewayLaunchToken.clear();
+    gatewayRecoverySocket.clear();
+    gatewayRecoveryToken.clear();
+    gatewayRole.clear();
+    gatewayRoutes.clear();
+    gatewayEndpoint.clear();
+    gatewayLocalIdentity.clear();
+    gatewayPeerIdentity.clear();
+    gatewayPeerTrust.clear();
+  }
 };
 
 // Neutral, credential-free identity for one private-BGP delivery.  It lives
@@ -4439,17 +4456,7 @@ static inline bool taskExecutionCommitAttempt(TaskExecutionRecord& record, const
   return true;
 }
 
-constexpr inline uint64_t ProdigyGlobalSingleWriterMinimumVersion = 67;
-// A nonzero federated workload UUID uses a tagged StatefulDeploymentPlan
-// extension. Older binaries reject the reserved tag instead of accepting a
-// plan whose cross-site identity they cannot enforce.
 constexpr inline uint64_t ProdigyFederatedWorkloadMinimumVersion = 110;
-
-enum class StatefulWriterMode : uint8_t {
-  localSingleWriter = 0,
-  allMasters = 1,
-  globalSingleWriter = 2
-};
 
 class StatefulDeploymentPlan {
 public:
@@ -4478,12 +4485,10 @@ public:
   // and then also when a new application version was submitted we'd have to choose the larger of the two
   bool neverShard;
 
-  // Global mode spans admitted datacenters; only the application's committed
-  // quorum grants writes. Sharding remains a separate placement constraint.
-  StatefulWriterMode writerMode = StatefulWriterMode::localSingleWriter;
+  // every instance accepts writes and reads
+  bool allMasters;
 
-  // Opt-in stable identity for one all-writer store product across sites.
-  // Route/service identities remain derived from the local registered roles.
+  // Opt-in stable identity for one native all-writer product across sites.
   uint128_t federatedWorkloadUUID = 0;
 };
 
@@ -4499,9 +4504,7 @@ static void serialize(S&& serializer, StatefulDeploymentPlan& plan)
   serializer.value1b(plan.allowUpdateInPlace);
   serializer.value1b(plan.seedingAlways);
   serializer.value1b(plan.neverShard);
-  // Keep the legacy encoding for ordinary plans. Federated plans begin with
-  // a reserved writer-mode tag. The all-member version gate also protects
-  // older readers that decoded this field as a boolean.
+  // Preserve the exact legacy allMasters byte (0/1) unless opted in.
   constexpr uint8_t federatedWorkloadExtensionTag = 3;
   constexpr uint8_t federatedWorkloadExtensionVersion = 1;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
@@ -4509,7 +4512,7 @@ static void serialize(S&& serializer, StatefulDeploymentPlan& plan)
   {
     if (plan.federatedWorkloadUUID == 0)
     {
-      serializer.value1b(plan.writerMode);
+      serializer.value1b(plan.allMasters);
     }
     else
     {
@@ -4517,7 +4520,7 @@ static void serialize(S&& serializer, StatefulDeploymentPlan& plan)
       uint8_t version = federatedWorkloadExtensionVersion;
       serializer.value1b(tag);
       serializer.value1b(version);
-      serializer.value1b(plan.writerMode);
+      serializer.value1b(plan.allMasters);
       serializer.value16b(plan.federatedWorkloadUUID);
     }
   }
@@ -4530,16 +4533,15 @@ static void serialize(S&& serializer, StatefulDeploymentPlan& plan)
     {
       uint8_t version = 0;
       serializer.value1b(version);
-      serializer.value1b(plan.writerMode);
+      serializer.value1b(plan.allMasters);
       serializer.value16b(plan.federatedWorkloadUUID);
-      if (version != federatedWorkloadExtensionVersion || plan.federatedWorkloadUUID == 0 ||
-          uint8_t(plan.writerMode) > uint8_t(StatefulWriterMode::globalSingleWriter))
+      if (version != federatedWorkloadExtensionVersion || plan.federatedWorkloadUUID == 0 || !plan.allMasters)
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
     }
     else
     {
-      plan.writerMode = StatefulWriterMode(tag);
-      if (tag > uint8_t(StatefulWriterMode::globalSingleWriter))
+      plan.allMasters = bool(tag);
+      if (tag > 1)
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
     }
   }
@@ -11467,7 +11469,7 @@ static inline bool prodigyContainerDatacenterSitePrefixValid(const IPPrefix& pre
 
 class CrossClusterMasqueGatewayAuthority {
 public:
-  static constexpr uint32_t version = 3;
+  static constexpr uint32_t version = 4;
   uint32_t protocolVersion = version;
   uint128_t pairUUID = 0, pairOperationUUID = 0;
   uint128_t localClusterUUID = 0, peerClusterUUID = 0;
@@ -11493,12 +11495,18 @@ public:
   CrossClusterMasqueGatewayRole localRole = CrossClusterMasqueGatewayRole::listener;
   CrossClusterMasqueGatewayState state = CrossClusterMasqueGatewayState::active;
   uint8_t gatewaySlot = 0;
+  // This is the durable local runtime identity, not the pair's tunnel slot.
+  // It must remain unchanged when another remote-site pair is added.
+  uint8_t runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
 };
 template <typename S> static void serialize(S&& s, CrossClusterMasqueGatewayAuthority& r) {
   s.value4b(r.protocolVersion); s.value16b(r.pairUUID); s.value16b(r.pairOperationUUID); s.value16b(r.localClusterUUID); s.value16b(r.peerClusterUUID); s.value16b(r.localMachineUUID); s.value16b(r.peerMachineUUID);
   s.value1b(r.localDatacenterFragment); s.value1b(r.peerDatacenterFragment); s.object(r.localSitePrefix); s.object(r.peerSitePrefix); s.text1b(r.artifactSHA256, 64); s.value8b(r.artifactBytes); s.object(r.listenerPublicUDPEndpoint); s.value2b(r.listenerPublicUDPPort); s.value1b(r.tunnelSlot); s.text1b(r.privateTunnelInterface, 15); s.object(r.privateTunnelLocalIPv6); s.object(r.privateTunnelPeerIPv6); s.value2b(r.privateLocalASN); s.value2b(r.privatePeerASN); s.value4b(r.privateLocalBGPID); s.value4b(r.privatePeerBGPID); s.text1b(r.privateSessionCredentialSHA256, 64); s.text1b(r.localIdentitySHA256, 64); s.text1b(r.peerIdentitySHA256, 64); s.text1b(r.peerTrustSHA256, 64); s.value8b(r.generation); s.value8b(r.pairAuthorityGeneration); s.value8b(r.keyGeneration); s.value1b(r.localRole); s.value1b(r.state);
   // Version three append: old records cannot silently acquire a host slot.
   s.value1b(r.gatewaySlot);
+  // Version four append: a persisted authority, rather than pair UUID order,
+  // owns its reserved gateway runtime identity.
+  if (r.protocolVersion >= 4) s.value1b(r.runtimeFragment);
 }
 
 enum class ProdigyCrossClusterPathFaultDirection : uint8_t { localToPeer = 1, peerToLocal = 2 };
@@ -11537,7 +11545,8 @@ static inline bool prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(co
       prodigyContainerDatacenterSitePrefixValid(a.localSitePrefix, a.localDatacenterFragment) &&
       prodigyContainerDatacenterSitePrefixValid(a.peerSitePrefix, a.peerDatacenterFragment) && !a.localSitePrefix.equals(a.peerSitePrefix) &&
       prodigyIsSHA256HexDigest(a.artifactSHA256) && a.artifactBytes != 0 && !a.listenerPublicUDPEndpoint.isNull() && a.listenerPublicUDPPort != 0 &&
-      a.tunnelSlot < 3 && a.gatewaySlot < 3 && a.privateTunnelInterface.size() != 0 && a.privateTunnelInterface.size() <= 15 &&
+      a.tunnelSlot < 3 && a.gatewaySlot < 3 && prodigyCrossClusterMasqueGatewayRuntimeFragmentValid(a.runtimeFragment) &&
+      a.privateTunnelInterface.size() != 0 && a.privateTunnelInterface.size() <= 15 &&
       a.privateTunnelLocalIPv6.is6 && a.privateTunnelPeerIPv6.is6 && !a.privateTunnelLocalIPv6.isNull() && !a.privateTunnelPeerIPv6.isNull() && !a.privateTunnelLocalIPv6.equals(a.privateTunnelPeerIPv6) &&
       a.privateLocalASN != 0 && a.privatePeerASN != 0 && a.privateLocalBGPID != 0 && a.privatePeerBGPID != 0 && prodigyIsSHA256HexDigest(a.privateSessionCredentialSHA256) &&
       prodigyIsSHA256HexDigest(a.localIdentitySHA256) && prodigyIsSHA256HexDigest(a.peerIdentitySHA256) &&
@@ -11671,7 +11680,7 @@ static inline bool prodigyAppendCrossClusterMasqueGatewayAuthorityEnvironment(
 static inline bool prodigyCrossClusterMasqueGatewayAuthorityScopeMatches(
     const CrossClusterMasqueGatewayAuthority& a,
     const CrossClusterMasqueGatewayAuthority& b,
-    bool allowCredentialRotation = false)
+    bool allowCredentialRotation = false, bool allowRuntimeFragmentChange = false)
 {
   return a.pairUUID == b.pairUUID && a.pairOperationUUID == b.pairOperationUUID &&
       a.localClusterUUID == b.localClusterUUID && a.peerClusterUUID == b.peerClusterUUID &&
@@ -11679,7 +11688,9 @@ static inline bool prodigyCrossClusterMasqueGatewayAuthorityScopeMatches(
       a.localDatacenterFragment == b.localDatacenterFragment &&
       a.peerDatacenterFragment == b.peerDatacenterFragment &&
       a.localSitePrefix.equals(b.localSitePrefix) && a.peerSitePrefix.equals(b.peerSitePrefix) &&
-      a.tunnelSlot == b.tunnelSlot && a.gatewaySlot == b.gatewaySlot && a.privateTunnelInterface == b.privateTunnelInterface &&
+      a.tunnelSlot == b.tunnelSlot && a.gatewaySlot == b.gatewaySlot &&
+      (allowRuntimeFragmentChange || a.runtimeFragment == b.runtimeFragment) &&
+      a.privateTunnelInterface == b.privateTunnelInterface &&
       a.privateTunnelLocalIPv6.equals(b.privateTunnelLocalIPv6) && a.privateTunnelPeerIPv6.equals(b.privateTunnelPeerIPv6) &&
       a.privateLocalASN == b.privateLocalASN && a.privatePeerASN == b.privatePeerASN &&
       a.privateLocalBGPID == b.privateLocalBGPID && a.privatePeerBGPID == b.privatePeerBGPID &&
@@ -11707,7 +11718,7 @@ static inline bool prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(
       prodigyCrossClusterMasqueGatewayPrivateBGPTupleMatches(next);
   if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(previous) ||
       !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(next) ||
-      (!prodigyCrossClusterMasqueGatewayAuthorityScopeMatches(previous, next, reactivation) && !peerReplacement) ||
+      (!prodigyCrossClusterMasqueGatewayAuthorityScopeMatches(previous, next, reactivation, reactivation) && !peerReplacement) ||
       (previous.state != CrossClusterMasqueGatewayState::active && !reactivation) ||
       next.generation <= previous.generation ||
       next.pairAuthorityGeneration < previous.pairAuthorityGeneration ||
@@ -11738,7 +11749,8 @@ static inline bool prodigyCrossClusterMasqueGatewayAuthoritiesValid(const Vector
       const auto& candidate = records[other];
       if (candidate.localMachineUUID != r.localMachineUUID ||
           candidate.state != CrossClusterMasqueGatewayState::active) continue;
-      if (candidate.pairUUID == r.pairUUID || candidate.privateTunnelInterface == r.privateTunnelInterface) return false;
+      if (candidate.pairUUID == r.pairUUID || candidate.privateTunnelInterface == r.privateTunnelInterface ||
+          candidate.runtimeFragment == r.runtimeFragment) return false;
       ++machineAuthorities;
     }
     if (machineAuthorities >= 2) return false;
@@ -11752,28 +11764,23 @@ static inline bool prodigyCrossClusterMasqueGatewayAuthoritiesEqual(const Vector
   return true;
 }
 
-// The durable ledger is sorted by pair UUID and retains withdrawal
-// tombstones. Ranking the supplied set keeps an existing process on its
-// reserved fragment while a withdrawn runtime is still terminally fenced.
-// Brain supplies its machine-local effective set after that fence; the raw
-// durable ledger deliberately does not reclaim or renumber a slot by itself.
+// The registry assigns and durably records the reserved fragment for each
+// machine-local authority.  Do not derive it from pair UUID ordering: adding a
+// lower UUID pair must not change an already-running gateway's /128 identity.
 static inline uint8_t prodigyCrossClusterMasqueGatewayRuntimeFragment(
     const Vector<CrossClusterMasqueGatewayAuthority>& records,
     uint128_t pairUUID,
     uint128_t localMachineUUID)
 {
   if (pairUUID == 0 || localMachineUUID == 0) return 0;
-  uint8_t rank = 0;
-  bool found = false;
   for (const auto& record : records)
   {
     if (record.localMachineUUID != localMachineUUID) continue;
-    if (record.pairUUID == pairUUID) found = true;
-    else if (record.pairUUID < pairUUID) ++rank;
+    if (record.pairUUID == pairUUID &&
+        prodigyCrossClusterMasqueGatewayRuntimeFragmentValid(record.runtimeFragment))
+      return record.runtimeFragment;
   }
-  if (!found || rank > 1) return 0;
-  return rank == 0 ? prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst :
-      prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond;
+  return 0;
 }
 
 static inline SystemContainerEgressPolicy prodigyCrossClusterMasqueGatewayEgressPolicy(
@@ -11889,290 +11896,6 @@ public:
 };
 template <typename S> static void serialize(S&& s, ProdigyCrossClusterMasqueGatewayAuthorityResponse& r) { s.value1b(r.success); s.text1b(r.failure, 4096); s.value16b(r.localClusterUUID); s.value8b(r.currentAuthorityGeneration); s.value1b(r.found); s.value1b(r.qualified); s.object(r.authority); }
 
-// An opt-in desired membership.  This is deliberately not a writer grant:
-// only the application's committed consensus configuration grants writes.
-#define PRODIGY_GLOBAL_SINGLE_WRITER_MEMBERSHIP_VERSION 1
-enum class GlobalSingleWriterMemberRole : uint8_t { voter = 1, learner = 2 };
-class GlobalSingleWriterMember {
-public:
-  int32_t memberID = 0;
-  uint128_t clusterUUID = 0, containerUUID = 0;
-  IPAddress privateIPv6 = {};
-  GlobalSingleWriterMemberRole role = GlobalSingleWriterMemberRole::voter;
-};
-template <typename S> static void serialize(S&& s, GlobalSingleWriterMember& v) {
-  s.value4b(v.memberID); s.value16b(v.clusterUUID); s.value16b(v.containerUUID); s.object(v.privateIPv6); s.value1b(v.role);
-}
-class GlobalSingleWriterMembershipProjection {
-public:
-  static constexpr uint32_t version = PRODIGY_GLOBAL_SINGLE_WRITER_MEMBERSHIP_VERSION;
-  uint32_t protocolVersion = version;
-  uint128_t membershipUUID = 0, operationUUID = 0, localClusterUUID = 0;
-  uint64_t deploymentID = 0, generation = 0, expectedCommittedConfigIndex = 0;
-  String expectedCommittedConfigSHA256;
-  // Stable for the lifetime of this group, including after voter replacement.
-  std::array<int32_t, 3> genesisMemberIDs{};
-  int32_t highestAllocatedMemberID = 0;
-  Vector<GlobalSingleWriterMember> members;
-  Vector<int32_t> retiredMemberIDs;
-  bool replacementPending = false;
-};
-template <typename S> static void serialize(S&& s, GlobalSingleWriterMembershipProjection& v) {
-  s.value4b(v.protocolVersion); s.value16b(v.membershipUUID); s.value16b(v.operationUUID); s.value16b(v.localClusterUUID);
-  s.value8b(v.deploymentID); s.value8b(v.generation); s.value8b(v.expectedCommittedConfigIndex);
-  s.text1b(v.expectedCommittedConfigSHA256, 64);
-  for (auto& id : v.genesisMemberIDs) s.value4b(id);
-  s.value4b(v.highestAllocatedMemberID);
-  s.container(v.members, 4); s.container4b(v.retiredMemberIDs, 256);
-  s.value1b(v.replacementPending);
-}
-static inline bool prodigyGlobalSingleWriterDeploymentIDValid(uint64_t deployment) {
-  return ApplicationConfig::extractApplicationID(deployment) != 0 && (deployment & 0x0000FFFFFFFFFFFFULL) != 0;
-}
-static inline bool prodigyGlobalSingleWriterMembershipProjectionValid(const GlobalSingleWriterMembershipProjection& v) {
-  if (v.protocolVersion != GlobalSingleWriterMembershipProjection::version || v.membershipUUID == 0 || v.localClusterUUID == 0 ||
-      !v.operationUUID || !prodigyGlobalSingleWriterDeploymentIDValid(v.deploymentID) || v.generation == 0 || v.expectedCommittedConfigIndex == 0 ||
-      !prodigyIsSHA256HexDigest(v.expectedCommittedConfigSHA256) || v.members.empty() || v.members.size() > 4 || v.retiredMemberIDs.size() > 256) return false;
-  if (v.genesisMemberIDs[0] <= 0 || v.genesisMemberIDs[0] >= v.genesisMemberIDs[1] ||
-      v.genesisMemberIDs[1] >= v.genesisMemberIDs[2] || v.highestAllocatedMemberID < v.genesisMemberIDs[2]) return false;
-  int32_t prior = 0; uint32_t voters = 0; bool local = false;
-  for (const auto& member : v.members) {
-    if (member.memberID <= 0 || member.memberID <= prior || member.memberID > v.highestAllocatedMemberID || member.clusterUUID == 0 ||
-        member.containerUUID == 0 || !member.privateIPv6.is6 || member.privateIPv6.isNull() ||
-        (member.role != GlobalSingleWriterMemberRole::voter && member.role != GlobalSingleWriterMemberRole::learner)) return false;
-    if (member.role == GlobalSingleWriterMemberRole::voter) ++voters;
-    if (member.clusterUUID == v.localClusterUUID) local = true;
-    for (const auto& earlier : v.members) {
-      if (earlier.memberID >= member.memberID) break;
-      if (earlier.containerUUID == member.containerUUID || earlier.privateIPv6.equals(member.privateIPv6)) return false;
-    }
-    prior = member.memberID;
-  }
-  prior = 0;
-  for (int32_t retired : v.retiredMemberIDs) {
-    if (retired <= 0 || retired <= prior || retired > v.highestAllocatedMemberID ||
-        std::any_of(v.members.begin(), v.members.end(), [retired](const auto& m) { return m.memberID == retired; })) return false;
-    prior = retired;
-  }
-  if (!local && v.retiredMemberIDs.empty()) return false;
-  if (voters == 3) return v.members.size() == 3 || v.replacementPending;
-  // The old voter has been removed and the caught-up learner is awaiting
-  // promotion. Both remaining voters must participate in this transition.
-  return v.replacementPending && voters == 2 && v.members.size() == 3;
-}
-// Distinct groups may share machines, but never an incarnation or endpoint.
-// These bindings reserve addresses before any container claims its fragment.
-static inline bool prodigyGlobalSingleWriterMembershipsDisjoint(const GlobalSingleWriterMembershipProjection& a,
-                                                               const GlobalSingleWriterMembershipProjection& b) {
-  if (a.membershipUUID == b.membershipUUID || a.deploymentID == b.deploymentID) return false;
-  for (const auto& first : a.members) for (const auto& second : b.members)
-    if (first.containerUUID == second.containerUUID || first.privateIPv6.equals(second.privateIPv6)) return false;
-  return true;
-}
-static inline bool prodigyGlobalSingleWriterMembershipProjectionsValid(const Vector<GlobalSingleWriterMembershipProjection>& groups) {
-  if (groups.size() > 64) return false;
-  for (size_t index = 0; index < groups.size(); ++index) {
-    if (!prodigyGlobalSingleWriterMembershipProjectionValid(groups[index])) return false;
-    for (size_t prior = 0; prior < index; ++prior)
-      if (!prodigyGlobalSingleWriterMembershipsDisjoint(groups[prior],groups[index]))
-        return false;
-  }
-  return true;
-}
-// Member IDs are storage incarnations. An endpoint cannot acquire an old
-// vote by changing the binding in a newer launch plan.
-static inline bool prodigyGlobalSingleWriterMembershipSuccessor(const GlobalSingleWriterMembershipProjection& old,
-                                                   const GlobalSingleWriterMembershipProjection& next) {
-  if (old.membershipUUID != next.membershipUUID || old.operationUUID != next.operationUUID || old.localClusterUUID != next.localClusterUUID ||
-      old.deploymentID != next.deploymentID || old.genesisMemberIDs != next.genesisMemberIDs ||
-      next.highestAllocatedMemberID < old.highestAllocatedMemberID ||
-      next.generation < old.generation || next.expectedCommittedConfigIndex < old.expectedCommittedConfigIndex ||
-      (next.expectedCommittedConfigIndex == old.expectedCommittedConfigIndex &&
-       !next.expectedCommittedConfigSHA256.equals(old.expectedCommittedConfigSHA256))) return false;
-  // The durable high-water mark keeps retired IDs fenced even after their
-  // individual cleanup receipts have aged out of the bounded projection.
-  for (const auto& member : next.members)
-    if (member.memberID <= old.highestAllocatedMemberID &&
-        std::none_of(old.members.begin(), old.members.end(), [&](const auto& m) { return m.memberID == member.memberID; }))
-      return false;
-  for (const auto& before : old.members) {
-    auto after = std::find_if(next.members.begin(), next.members.end(),
-                              [&](const auto& member) { return member.memberID == before.memberID; });
-    if (after == next.members.end()) {
-      if (!std::binary_search(next.retiredMemberIDs.begin(), next.retiredMemberIDs.end(), before.memberID)) return false;
-    } else if (after->containerUUID != before.containerUUID || after->clusterUUID != before.clusterUUID ||
-               !after->privateIPv6.equals(before.privateIPv6)) return false;
-  }
-  return true;
-}
-static inline bool prodigyGlobalSingleWriterLocalMember(const GlobalSingleWriterMembershipProjection& group, uint64_t deployment,
-    uint128_t container) {
-  if (group.deploymentID != deployment || !prodigyGlobalSingleWriterMembershipProjectionValid(group)) return false;
-  return std::any_of(group.members.begin(), group.members.end(), [&](const auto& m) {
-    return m.clusterUUID == group.localClusterUUID && m.containerUUID == container;
-  });
-}
-class CommitGlobalSingleWriterMembershipResponse : public MothershipResponse {
-public:
-  uint64_t durableGeneration = 0;
-  GlobalSingleWriterMembershipProjection projection;
-};
-template <typename S> static void serialize(S&& s, CommitGlobalSingleWriterMembershipResponse& v) {
-  s.value1b(v.success); s.text1b(v.failure, 4096); s.value8b(v.durableGeneration); s.object(v.projection);
-}
-
-// The application owns the Raft state. Brain and Neuron attest the transport
-// endpoints; a desired placement cannot supply a committed report.
-#define PRODIGY_GLOBAL_SINGLE_WRITER_CONTROL_VERSION 2
-enum class GlobalSingleWriterControlAction : uint8_t { inspect = 1, provisionOnce, addLearner, removeVoter, promoteLearner, inspectReservation };
-
-class ProdigyGlobalSingleWriterControl : public MothershipResponse {
-public:
-  // Version two preserves the complete version-one prefix.  It adds only the
-  // member-addressed, read-only receipt proof after the old payload, so a v1
-  // inspect/provision exchange remains byte-for-byte unchanged.
-  uint32_t protocolVersion = 1;
-  GlobalSingleWriterControlAction action = GlobalSingleWriterControlAction::inspect;
-  bool response = false, provisioned = false;
-  uint128_t membershipUUID = 0, operationUUID = 0, localClusterUUID = 0, containerUUID = 0, bootNonce = 0, exchangeUUID = 0;
-  uint64_t deploymentID = 0, generation = 0, expectedCommittedConfigIndex = 0, committedConfigIndex = 0, term = 0, appliedIndex = 0;
-  int32_t memberID = 0, targetMemberID = 0, leaderMemberID = 0;
-  String expectedCommittedConfigSHA256, committedConfigSHA256;
-  Vector<GlobalSingleWriterMember> members;
-  Vector<int32_t> reachableMemberIDs, caughtUpMemberIDs;
-  GlobalSingleWriterMembershipProjection bindings = {.protocolVersion = 0};
-  uint16_t reservationTopic = 0;
-  uint128_t reservationRequestUUID = 0;
-  uint64_t minimumAppliedIndex = 0;
-  bool reservationFound = false;
-  String reservationDigest;
-};
-template<typename S> static void serialize(S&& s, ProdigyGlobalSingleWriterControl& v) {
-  s.value4b(v.protocolVersion); s.value1b(v.action); s.value1b(v.response); s.value1b(v.success);
-  s.text1b(v.failure, 4096); s.value1b(v.provisioned);
-  s.value16b(v.membershipUUID); s.value16b(v.operationUUID); s.value16b(v.localClusterUUID); s.value16b(v.containerUUID);
-  s.value16b(v.bootNonce); s.value16b(v.exchangeUUID); s.value8b(v.deploymentID); s.value8b(v.generation); s.value8b(v.expectedCommittedConfigIndex);
-  s.value8b(v.committedConfigIndex); s.value8b(v.term); s.value8b(v.appliedIndex); s.value4b(v.memberID);
-  s.value4b(v.targetMemberID); s.value4b(v.leaderMemberID); s.text1b(v.expectedCommittedConfigSHA256,64);
-  s.text1b(v.committedConfigSHA256,64); s.container(v.members,4); s.container4b(v.reachableMemberIDs,4); s.container4b(v.caughtUpMemberIDs,4); s.object(v.bindings);
-  if (v.protocolVersion >= 2) {
-    s.value2b(v.reservationTopic); s.value16b(v.reservationRequestUUID); s.value8b(v.minimumAppliedIndex);
-    s.value1b(v.reservationFound); s.text1b(v.reservationDigest,64);
-  }
-}
-
-static inline bool prodigyGlobalSingleWriterCommittedConfigDigest(uint128_t group, uint64_t deployment, uint64_t index,
-    const Vector<GlobalSingleWriterMember>& members, String& digest) {
-  if (!group || !prodigyGlobalSingleWriterDeploymentIDValid(deployment) || !index || members.size() < 2 || members.size() > 4) return false;
-  // Retain the original domain tag so already committed configuration digests
-  // remain stable when the application-independent contract is upgraded.
-  String bytes; bytes.assign("Truth configuration v1"_ctv);
-  // All fields have fixed widths; integers are in network byte order.
-  auto append = [&](uint128_t value, size_t width) {
-    while (width) { --width; bytes.append(uint8_t(value >> (width * 8))); }
-  };
-  append(group,16); append(deployment,8); append(index,8); append(members.size(),1);
-  int32_t previous = 0;
-  size_t voters = 0;
-  for (const auto& m : members) {
-    if (m.memberID <= previous || !m.clusterUUID || !m.containerUUID || !m.privateIPv6.is6 || m.privateIPv6.isNull() ||
-        (m.role != GlobalSingleWriterMemberRole::voter && m.role != GlobalSingleWriterMemberRole::learner)) return false;
-    for (const auto& other : members) {
-      if (other.memberID == m.memberID) break;
-      if (other.containerUUID == m.containerUUID || other.privateIPv6.equals(m.privateIPv6)) return false;
-    }
-    previous = m.memberID;
-    voters += m.role == GlobalSingleWriterMemberRole::voter;
-    append(uint32_t(m.memberID),4); append(m.clusterUUID,16); append(m.containerUUID,16);
-    bytes.append(reinterpret_cast<const uint8_t *>(m.privateIPv6.v6),16); append(uint8_t(m.role),1);
-  }
-  return voters >= 2 && voters <= 3 && members.size()-voters <= 1 && prodigyComputeSHA256Hex(bytes,digest);
-}
-static inline bool prodigyGlobalSingleWriterControlAddressValid(const ProdigyGlobalSingleWriterControl& v) {
-  return (v.protocolVersion == 1 || v.protocolVersion == 2) && v.membershipUUID && v.operationUUID && v.localClusterUUID && v.containerUUID &&
-      prodigyGlobalSingleWriterDeploymentIDValid(v.deploymentID) && v.memberID > 0 &&
-      v.action >= GlobalSingleWriterControlAction::inspect && v.action <= GlobalSingleWriterControlAction::inspectReservation &&
-      (v.protocolVersion != 1 || v.action != GlobalSingleWriterControlAction::inspectReservation);
-}
-
-static inline bool prodigyGlobalSingleWriterControlRequestValid(const ProdigyGlobalSingleWriterControl& v) {
-  if (!prodigyGlobalSingleWriterControlAddressValid(v) || v.response || v.success || !v.failure.empty() ||
-      v.provisioned || v.committedConfigIndex || v.term || v.appliedIndex || v.leaderMemberID ||
-      !v.committedConfigSHA256.empty() || !v.members.empty() || !v.reachableMemberIDs.empty() || !v.caughtUpMemberIDs.empty() ||
-      v.reservationFound || !v.reservationDigest.empty())
-    return false;
-  if (v.action == GlobalSingleWriterControlAction::inspect)
-    return v.targetMemberID == 0 && !v.reservationTopic && !v.reservationRequestUUID && !v.minimumAppliedIndex;
-  if (v.action == GlobalSingleWriterControlAction::inspectReservation)
-    return v.protocolVersion == 2 && v.targetMemberID == 0 && v.reservationTopic != 0 && v.reservationRequestUUID != 0 &&
-        v.minimumAppliedIndex != 0 && !v.expectedCommittedConfigIndex && v.expectedCommittedConfigSHA256.empty() && !v.bootNonce;
-  if (v.reservationTopic || v.reservationRequestUUID || v.minimumAppliedIndex) return false;
-  if (!v.bootNonce || !v.generation) return false;
-  if (v.action == GlobalSingleWriterControlAction::provisionOnce) return v.targetMemberID == 0;
-  return v.targetMemberID > 0 && v.expectedCommittedConfigIndex && prodigyIsSHA256HexDigest(v.expectedCommittedConfigSHA256);
-}
-
-static inline bool prodigyGlobalSingleWriterControlReportValid(const ProdigyGlobalSingleWriterControl& v) {
-  if (!prodigyGlobalSingleWriterControlAddressValid(v) || !v.response || !v.exchangeUUID || v.bindings.protocolVersion) return false;
-  if (!v.success) return !v.failure.empty();
-  if (!v.failure.empty() || !v.generation || !v.bootNonce) return false;
-  const bool reservationInspection = v.action == GlobalSingleWriterControlAction::inspectReservation;
-  if (reservationInspection) {
-    if (v.protocolVersion != 2 || !v.reservationTopic || !v.reservationRequestUUID || !v.minimumAppliedIndex ||
-        v.appliedIndex < v.minimumAppliedIndex ||
-        (v.reservationFound ? !prodigyIsSHA256HexDigest(v.reservationDigest) : !v.reservationDigest.empty())) return false;
-  } else if (v.reservationTopic || v.reservationRequestUUID || v.minimumAppliedIndex || v.reservationFound || !v.reservationDigest.empty()) {
-    return false;
-  }
-  // A bound journal can be inspected before genesis or the first election.
-  if (!v.committedConfigIndex)
-    return v.leaderMemberID == 0 && v.members.empty() && v.committedConfigSHA256.empty() &&
-           v.reachableMemberIDs.empty() && v.caughtUpMemberIDs.empty();
-  String digest;
-  if (!v.provisioned || !v.term || v.appliedIndex < v.committedConfigIndex ||
-      !prodigyGlobalSingleWriterCommittedConfigDigest(v.membershipUUID,v.deploymentID,v.committedConfigIndex,v.members,digest) ||
-      !digest.equals(v.committedConfigSHA256)) return false;
-  auto present = [&](int32_t id, bool voter) {
-    return std::any_of(v.members.begin(),v.members.end(),[&](const auto& m) {
-      return m.memberID == id && (!voter || m.role == GlobalSingleWriterMemberRole::voter);
-    });
-  };
-  if (v.leaderMemberID && !present(v.leaderMemberID,true)) return false;
-  for (const auto* ids : {&v.reachableMemberIDs,&v.caughtUpMemberIDs}) {
-    int32_t previous = 0;
-    for (int32_t id : *ids) {
-      if (id <= previous || !present(id,false)) return false;
-      previous = id;
-    }
-  }
-  return true;
-}
-
-static inline bool prodigyGlobalSingleWriterControlForProjection(const ProdigyGlobalSingleWriterControl& v, const GlobalSingleWriterMembershipProjection& group) {
-  if (!prodigyGlobalSingleWriterLocalMember(group, v.deploymentID, v.containerUUID) || group.membershipUUID != v.membershipUUID ||
-      group.localClusterUUID != v.localClusterUUID || group.generation != v.generation) return false;
-  return std::any_of(group.members.begin(),group.members.end(),[&](const auto& m) {
-    return m.memberID == v.memberID && m.containerUUID == v.containerUUID && m.clusterUUID == v.localClusterUUID;
-  });
-}
-
-enum class GlobalSingleWriterPlacementAction : uint8_t { offerAddress = 1, reconcile, retire };
-class ProdigyGlobalSingleWriterPlacementExchange : public MothershipResponse {
-public:
-  GlobalSingleWriterPlacementAction action = GlobalSingleWriterPlacementAction::offerAddress;
-  uint128_t membershipUUID = 0, localClusterUUID = 0;
-  uint64_t deploymentID = 0, generation = 0, committedConfigIndex = 0;
-  String committedConfigSHA256;
-  GlobalSingleWriterMember member;
-  Vector<GlobalSingleWriterMember> reserved;
-};
-template<class S> static void serialize(S&& s, ProdigyGlobalSingleWriterPlacementExchange& r) {
-  s.value1b(r.action); s.value1b(r.success); s.text1b(r.failure,4096);
-  s.value16b(r.membershipUUID); s.value16b(r.localClusterUUID); s.value8b(r.deploymentID);
-  s.value8b(r.generation); s.value8b(r.committedConfigIndex); s.text1b(r.committedConfigSHA256,64);
-  s.object(r.member); s.container(r.reserved,4);
-}
-
 class ProdigyMasterAuthorityRuntimeState {
 public:
 
@@ -12211,9 +11934,6 @@ public:
   // Version-six master-authority tail.  This registry is deliberately separate
   // from positional DeploymentPlan bytes.
   Vector<ProdigyDeploymentPlacementPolicy> deploymentPlacementPolicies;
-  // Version-twenty-five desired global membership projections. Pending means
-  // exactly that: Brain must not turn this admin input into a voting config.
-  Vector<GlobalSingleWriterMembershipProjection> globalSingleWriterMembershipProjections;
   Vector<ProdigyStatelessDeploymentAdmission> statelessDeploymentAdmissions;
   Vector<ProdigyStatelessDeploymentRetirement> statelessDeploymentRetirements;
   // Zero is the pre-v21 unlimited follower behavior. Explicit requests use
@@ -12277,7 +11997,6 @@ public:
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
         prodigyCousinRoutesEqual(cousinRoutes, other.cousinRoutes) == false ||
         prodigyCrossClusterMasqueGatewayAuthoritiesEqual(crossClusterMasqueGatewayAuthorities, other.crossClusterMasqueGatewayAuthorities) == false ||
-        globalSingleWriterMembershipProjections.size() != other.globalSingleWriterMembershipProjections.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
         transportCredentialAuthorityRoot.keyEpoch != other.transportCredentialAuthorityRoot.keyEpoch ||
         transportCredentialAuthorityRoot.authorityGeneration != other.transportCredentialAuthorityRoot.authorityGeneration ||
@@ -12298,13 +12017,6 @@ public:
     {
       const auto& left = transportCredentialEnrollmentOperations[index]; const auto& right = other.transportCredentialEnrollmentOperations[index];
       if (!(left == right)) return false;
-    }
-    for (uint32_t index = 0; index < globalSingleWriterMembershipProjections.size(); ++index)
-    {
-      String left = {}, right = {};
-      auto a = globalSingleWriterMembershipProjections[index], b = other.globalSingleWriterMembershipProjections[index];
-      BitseryEngine::serialize(left, a); BitseryEngine::serialize(right, b);
-      if (left != right) return false;
     }
 
     for (const auto& [key, snapshot] : tlsResumptionSnapshotsByWormhole)
@@ -13123,9 +12835,6 @@ public:
   // Append-only seed authority. A zero protocolVersion is the explicit
   // absence until a remote seed is scheduled, including initial all-master boot.
   ProdigyStatefulStoreSeedAuthority statefulStoreSeedAuthority = {.protocolVersion = 0};
-  // Desired-only global membership. The application independently verifies
-  // its committed consensus configuration before making this active.
-  GlobalSingleWriterMembershipProjection globalSingleWriterMembership = {.protocolVersion = 0};
   uint64_t declaredStatefulClientService = 0;
   uint16_t declaredStatefulClientPort = 0;
 
@@ -13435,32 +13144,11 @@ public:
   NeuronContainerMetricPolicy metricPolicy;
 };
 
-static inline bool prodigyGlobalSingleWriterContainerPlanValid(const ContainerPlan& plan)
-{
-  return plan.isStateful && plan.config.type == ApplicationType::stateful && !plan.useHostNetworkNamespace &&
-      plan.config.applicationID != 0 && plan.config.versionID != 0 && plan.config.versionID <= 0x0000FFFFFFFFFFFFULL &&
-      plan.shardGroup == 0 && plan.nShardGroups == 1 && plan.statefulMeshRoles.sibling != 0 &&
-      ApplicationConfig::extractApplicationID(plan.statefulMeshRoles.sibling) == plan.config.applicationID &&
-      plan.statefulMeshRoles.hasDistinctServices() &&
-      prodigyGlobalSingleWriterLocalMember(plan.globalSingleWriterMembership,plan.config.deploymentID(),plan.uuid);
-}
-
 template <typename S>
 static void serialize(S&& serializer, NeuronContainerBootstrap& bootstrap)
 {
   serializer.object(bootstrap.plan);
   serializer.object(bootstrap.metricPolicy);
-  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); }) {
-    bootstrap.plan.globalSingleWriterMembership = {.protocolVersion = 0};
-    if (!serializer.adapter().isCompletedSuccessfully()) {
-      serializer.object(bootstrap.plan.globalSingleWriterMembership);
-      if (!prodigyGlobalSingleWriterContainerPlanValid(bootstrap.plan) ||
-          !serializer.adapter().isCompletedSuccessfully())
-        serializer.adapter().error(bitsery::ReaderError::InvalidData);
-    }
-  } else if (bootstrap.plan.globalSingleWriterMembership.protocolVersion) {
-    serializer.object(bootstrap.plan.globalSingleWriterMembership);
-  }
 }
 
 class BrainReplicatedContainerRuntimeState {
@@ -13526,7 +13214,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // retirement receipts; version 22 appends immutable retained-deployment
   // re-arm proofs beside the existing recovery-operation ledger. Versions
   // 23/24 are decode-only: their retired database-repair tails must be empty.
-  constexpr uint64_t explicitVersion = 25;
+  constexpr uint64_t explicitVersion = 24;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -13554,7 +13242,6 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasRetainedStatefulRearmProofs = false;
   bool hasRetiredStoreSelections = false;
   bool hasRetiredMemberRepairs = false;
-  bool hasGlobalSingleWriterMembershipProjections = false;
 
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
@@ -13592,8 +13279,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     hasCousinRoutes = state.cousinRoutes.empty() == false;
     hasPendingAddMachinesProvisioningIntents = state.pendingAddMachinesProvisioningIntents.empty() == false;
     hasStatelessDeploymentRetirements = !state.statelessDeploymentRetirements.empty();
-    hasGlobalSingleWriterMembershipProjections = !state.globalSingleWriterMembershipProjections.empty();
-    hasRetainedStatefulRearmProofs = !state.retainedStatefulRearmProofs.empty() || hasGlobalSingleWriterMembershipProjections;
+    hasRetainedStatefulRearmProofs = !state.retainedStatefulRearmProofs.empty();
     hasCrossClusterMasqueGatewayAuthorities = !state.crossClusterMasqueGatewayAuthorities.empty() || hasStatelessDeploymentRetirements;
     // Version 22 is cumulative through the v21 retirement container. Emit
     // every earlier tail, even when empty, before the re-arm proof sidecar.
@@ -13672,7 +13358,6 @@ static void prodigySerializeMasterAuthorityRuntimeState(
       if (hasCrossClusterMasqueGatewayAuthorities) version = 20;
       if (hasStatelessDeploymentRetirements) version = 21;
       if (hasRetainedStatefulRearmProofs) version = 22;
-      if (hasGlobalSingleWriterMembershipProjections) version = 25;
       serializer.value8b(version);
     }
     serializer.value8b(state.generation);
@@ -13723,9 +13408,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
       hasCrossClusterMasqueGatewayAuthorities = version >= 20;
       hasStatelessDeploymentRetirements = version >= 21;
       hasRetainedStatefulRearmProofs = version >= 22;
-      hasRetiredStoreSelections = version == 23 || version == 24;
-      hasRetiredMemberRepairs = version == 24;
-      hasGlobalSingleWriterMembershipProjections = version >= 25;
+      hasRetiredStoreSelections = version >= 23;
+      hasRetiredMemberRepairs = version >= 24;
     }
   }
 
@@ -13995,17 +13679,6 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   {
     state.retainedStatefulRearmProofs.clear();
   }
-  if (hasGlobalSingleWriterMembershipProjections)
-  {
-    serializer.container(state.globalSingleWriterMembershipProjections, 64);
-    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-      if (!prodigyGlobalSingleWriterMembershipProjectionsValid(state.globalSingleWriterMembershipProjections))
-        serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  }
-  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-  {
-    state.globalSingleWriterMembershipProjections.clear();
-  }
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     // v23/v24 appended application-database repair containers. Their writer
@@ -14077,16 +13750,6 @@ public:
   DeploymentApiCredentialPolicy apiCredentialPolicy;
 };
 
-static inline bool prodigyGlobalSingleWriterPlanValid(const DeploymentPlan& plan)
-{
-  if (plan.stateful.writerMode != StatefulWriterMode::globalSingleWriter || !plan.isStateful || plan.config.type != ApplicationType::stateful ||
-      plan.config.applicationID == 0 || plan.config.versionID == 0 || plan.config.versionID > 0x0000FFFFFFFFFFFFULL ||
-      !plan.stateful.neverShard || plan.useHostNetworkNamespace || !plan.horizontalScalers.empty() ||
-      !MeshServices::isPrefix(plan.stateful.siblingPrefix) ||
-      ApplicationConfig::extractApplicationID(plan.stateful.siblingPrefix) != plan.config.applicationID) return false;
-  return StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).hasDistinctServices();
-}
-
 // The UUID names the product, not an application number or a route. Require
 // the complete local role declaration so individual service purposes can be
 // derived below this boundary without turning an application ID into trust.
@@ -14096,7 +13759,7 @@ static inline bool prodigyFederatedWorkloadPlanValid(const DeploymentPlan& plan)
   if (!plan.isStateful || plan.config.type != ApplicationType::stateful ||
       plan.config.applicationID == 0 || plan.config.versionID == 0 ||
       plan.config.versionID > 0x0000FFFFFFFFFFFFULL ||
-      plan.stateful.writerMode != StatefulWriterMode::allMasters) return false;
+      !plan.stateful.allMasters) return false;
   for (uint64_t prefix : {plan.stateful.clientPrefix, plan.stateful.siblingPrefix,
                           plan.stateful.cousinPrefix, plan.stateful.seedingPrefix,
                           plan.stateful.shardingPrefix})
@@ -14139,8 +13802,7 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   serializer.value1b(plan.hasApiCredentialPolicy);
   serializer.object(plan.apiCredentialPolicy);
   if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
-    if ((plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && !prodigyGlobalSingleWriterPlanValid(plan)) ||
-        !prodigyFederatedWorkloadPlanValid(plan))
+    if (!prodigyFederatedWorkloadPlanValid(plan))
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
 }
 
@@ -14178,33 +13840,6 @@ static inline bool prodigyCousinAutomaticWhiteholePlanValid(const Vector<Whiteho
       whiteholes[0].family == ExternalAddressFamily::ipv6 && whiteholes[0].transport == ExternalAddressTransport::tcp;
 }
 
-// A global single-writer group has at most three remote members while a replacement
-// learner overlaps the three committed voters.  Its owner-driven sibling
-// sessions therefore need a bounded pool of independently leased public
-// source tuples.  This is deliberately narrower than the legacy automatic
-// COUSIN declaration: the runtime additionally requires the durable membership
-// projection before it can use a pool.
-constexpr static uint32_t prodigyGlobalSingleWriterSiblingMaximumWhiteholes = 3;
-
-static inline bool prodigyGlobalSingleWriterSiblingWhiteholePlanValid(
-    const ProdigyLocalCousinServicePermission& permission, const DeploymentPlan& plan)
-{
-  return permission.protocolVersion == ProdigyLocalCousinServicePermission::purposeVersion &&
-      permission.localHalf == CousinRouteHalf::source &&
-      permission.purpose == ProdigyCousinServicePurpose::sibling &&
-      prodigyGlobalSingleWriterPlanValid(plan) &&
-      permission.localApplicationID == plan.config.applicationID &&
-      permission.peerApplicationID == plan.config.applicationID &&
-      permission.localDeploymentID == plan.config.deploymentID() && permission.peerDeploymentID == plan.config.deploymentID() &&
-      permission.localCousinServicePrefix == plan.stateful.siblingPrefix &&
-      permission.peerCousinServicePrefix == plan.stateful.siblingPrefix &&
-      !plan.whiteholes.empty() && plan.whiteholes.size() <= prodigyGlobalSingleWriterSiblingMaximumWhiteholes &&
-      std::all_of(plan.whiteholes.begin(), plan.whiteholes.end(), [](const Whitehole& whitehole) {
-        return whiteholeDeclarationValid(whitehole) &&
-            whitehole.family == ExternalAddressFamily::ipv6 && whitehole.transport == ExternalAddressTransport::tcp;
-      });
-}
-
 static inline bool prodigyCousinProtectedWormholePlanValid(const DeploymentPlan& plan)
 {
   if (!plan.isStateful || plan.useHostNetworkNamespace || plan.wormholes.size() != 1 ||
@@ -14223,9 +13858,14 @@ static inline bool prodigyCousinProtectedWormholePlanValid(const DeploymentPlan&
       prodigyWormholeRequiresPairAdmission(desired, wormhole.containerPort, wormhole.layer4);
 }
 
+static inline bool prodigyOrdinarySeedApplication(uint16_t app)
+{
+  return app == 2 || app == 3 || app == 4 || app == 5;
+}
+
 static inline bool prodigyCousinSourceContainerStateEligible(
     const ProdigyLocalCousinServicePermission& permission, ContainerState state,
-    bool runtimeReady, const StatefulTopology& topology)
+    bool runtimeReady, const StatefulTopology& topology, bool privateDatabasePeer = false)
 {
   if (!runtimeReady) return false;
   if (state == ContainerState::healthy) return true;
@@ -14233,8 +13873,14 @@ static inline bool prodigyCousinSourceContainerStateEligible(
       (state != ContainerState::scheduled && state != ContainerState::crashedRestarting)) return false;
   if (permission.purpose == ProdigyCousinServicePurpose::clientAuthority)
     return permission.localHalf == CousinRouteHalf::source;
-  if (permission.purpose != ProdigyCousinServicePurpose::sibling &&
-      permission.purpose != ProdigyCousinServicePurpose::seeding) return false;
+  const bool seedOrSibling = permission.purpose == ProdigyCousinServicePurpose::sibling ||
+      permission.purpose == ProdigyCousinServicePurpose::seeding;
+  const bool kvChangeStream = permission.purpose == ProdigyCousinServicePurpose::statefulCousin &&
+      (permission.localApplicationID == MeshRegistry::Hot::applicationID || permission.localApplicationID == MeshRegistry::Cold::applicationID);
+  if (privateDatabasePeer && topology.servingMode == StatefulTopologyServingMode::serve &&
+      permission.localHalf == CousinRouteHalf::source && prodigyOrdinarySeedApplication(permission.localApplicationID) &&
+      permission.localApplicationID == permission.peerApplicationID && (seedOrSibling || kvChangeStream)) return true;
+  if (!seedOrSibling) return false;
   return topology.servingMode == StatefulTopologyServingMode::catchupOnly ||
       (topology.servingMode == StatefulTopologyServingMode::applicationDataAuthority &&
        prodigyStatefulDataAuthorityValid(topology.dataAuthority) && !prodigyStatefulTopologyServesClients(topology));
@@ -14279,16 +13925,6 @@ static inline bool prodigyCousinPermissionPlanServiceMatches(
   // permissions opt into the service and endpoint topology checks below.
   if (permission.protocolVersion < ProdigyLocalCousinServicePermission::purposeVersion)
     return plan.isStateful && plan.stateful.cousinPrefix == permission.localCousinServicePrefix;
-  if (permission.purpose == ProdigyCousinServicePurpose::sibling) {
-    if (plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter) {
-      if (!prodigyGlobalSingleWriterPlanValid(plan) || permission.peerDeploymentID != plan.config.deploymentID()) return false;
-    } else {
-      const uint64_t legacySibling = plan.config.applicationID == 2 ? MeshRegistry::Pulse::siblings :
-          (plan.config.applicationID == 5 ? MeshRegistry::Radar::siblings :
-           (plan.config.applicationID == 10 ? MeshRegistry::Truth::siblings : 0));
-      if (!legacySibling || permission.localCousinServicePrefix != legacySibling) return false;
-    }
-  }
   const bool automatic = permission.purpose != ProdigyCousinServicePurpose::statefulCousin;
   const bool source = permission.localHalf == CousinRouteHalf::source;
   if (!automatic) {
@@ -14302,8 +13938,7 @@ static inline bool prodigyCousinPermissionPlanServiceMatches(
                   : prodigyCousinProtectedWormholePlanValid(plan);
   }
   if (plan.useHostNetworkNamespace) return false;
-  if (source && !plan.whiteholes.empty() && !prodigyCousinAutomaticWhiteholePlanValid(plan.whiteholes) &&
-      !prodigyGlobalSingleWriterSiblingWhiteholePlanValid(permission, plan)) {
+  if (source && !plan.whiteholes.empty() && !prodigyCousinAutomaticWhiteholePlanValid(plan.whiteholes)) {
     if (permission.purpose != ProdigyCousinServicePurpose::clientAuthority ||
         !std::all_of(plan.whiteholes.begin(), plan.whiteholes.end(), [](const Whitehole& whitehole) {
           return whiteholeDeclarationValid(whitehole) && whitehole.transport == ExternalAddressTransport::quic;
@@ -14349,7 +13984,7 @@ static inline bool prodigyCousinPermissionContainerPlanMatches(
   if (!prodigyCousinServicePermissionGroupValid(permission, group, groups) ||
       service != prodigyCousinPermissionServiceForRoles(permission, plan.statefulMeshRoles)) return false;
   if (permission.localHalf == CousinRouteHalf::source ?
-      !prodigyCousinSourceContainerStateEligible(permission, plan.state, plan.runtimeReady, plan.statefulTopology) :
+      !prodigyCousinSourceContainerStateEligible(permission, plan.state, plan.runtimeReady, plan.statefulTopology, privateSession && plan.isStateful) :
       (plan.state != ContainerState::healthy || !plan.runtimeReady || !prodigyStatefulTopologyServesClients(plan.statefulTopology))) return false;
   if (permission.localHalf == CousinRouteHalf::source &&
       !prodigyCousinSourceSubscriptionMatches(permission, service, plan.subscriptions, plan.state)) return false;
@@ -14403,7 +14038,7 @@ static inline bool prodigyMaterializedStatefulRecoveryPlansAreCompatible(
          successor.stateful.seedingPrefix == active.stateful.seedingPrefix &&
          successor.stateful.shardingPrefix == active.stateful.shardingPrefix &&
          successor.stateful.seedingAlways == active.stateful.seedingAlways &&
-         successor.stateful.writerMode == active.stateful.writerMode &&
+         successor.stateful.allMasters == active.stateful.allMasters &&
          successor.stateful.federatedWorkloadUUID == active.stateful.federatedWorkloadUUID;
 }
 
@@ -14867,7 +14502,6 @@ public:
   // startup authority was supplied, including initial all-master boot and
   // legacy producers without the appended tail.
   ProdigyStatefulStoreSeedAuthority statefulStoreSeedAuthority = {.protocolVersion = 0};
-  GlobalSingleWriterMembershipProjection globalSingleWriterMembership = {.protocolVersion = 0};
 };
 
 enum class StatefulInitialStoreDisposition : uint64_t {
@@ -14918,8 +14552,11 @@ static inline StatefulInitialStoreDisposition prodigyStatefulInitialStoreDisposi
     }
     else if (role == StatefulMeshRole::seeding)
     {
+      const bool ordinaryRemoteOnly = plan.statefulTopology.servingMode == StatefulTopologyServingMode::serve &&
+          prodigyOrdinarySeedApplication(plan.config.applicationID) && subscription.service == service &&
+          subscription.startAt == ContainerState::scheduled && subscription.stopAt == ContainerState::destroying;
       if (subscription.nature != SubscriptionNature::none ||
-          !prodigyStatefulTopologyIsAllMastersSeedBootstrap(plan.statefulTopology))
+          (!ordinaryRemoteOnly && !prodigyStatefulTopologyIsAllMastersSeedBootstrap(plan.statefulTopology)))
       {
         return StatefulInitialStoreDisposition::mustRecover;
       }
@@ -15010,21 +14647,16 @@ static void serialize(S&& serializer, ContainerParameters& params)
       serializer.object(params.statefulStoreSeedAuthority);
       // A retired selected-home extension requires explicit migration; it
       // must never be ignored while launching against the canonical app home.
-      if (!serializer.adapter().isCompletedSuccessfully()) {
-        serializer.object(params.globalSingleWriterMembership);
-        if (!prodigyGlobalSingleWriterLocalMember(params.globalSingleWriterMembership,params.deploymentID,params.uuid) || !serializer.adapter().isCompletedSuccessfully())
-          serializer.adapter().error(bitsery::ReaderError::InvalidData);
-      } else params.globalSingleWriterMembership = {.protocolVersion = 0};
+      if (!serializer.adapter().isCompletedSuccessfully())
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
     }
     else
     {
       params.statefulStoreSeedAuthority = {.protocolVersion = 0};
-      params.globalSingleWriterMembership = {.protocolVersion = 0};
     }
   }
   else
   {
     serializer.object(params.statefulStoreSeedAuthority);
-    if (params.globalSingleWriterMembership.protocolVersion) serializer.object(params.globalSingleWriterMembership);
   }
 }

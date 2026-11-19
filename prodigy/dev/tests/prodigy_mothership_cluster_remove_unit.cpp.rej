@@ -1,0 +1,64 @@
+--- prodigy/dev/tests/prodigy_mothership_cluster_remove_unit.cpp
++++ prodigy/dev/tests/prodigy_mothership_cluster_remove_unit.cpp
+@@ -278,7 +278,8 @@ static bool runStorageCleanupScript(const String& rendered, const char *scenario
+   std::string containers = root + "/containers";
+   std::string cgroups = root + "/cgroups";
+   std::string run = root + "/run";
+-  ::mkdir(fake.c_str(), 0700); ::mkdir(state.c_str(), 0700); ::mkdir(containers.c_str(), 0700); ::mkdir(cgroups.c_str(), 0700); ::mkdir(run.c_str(), 0700);
++  std::string proc = root + "/proc";
++  ::mkdir(fake.c_str(), 0700); ::mkdir(state.c_str(), 0700); ::mkdir(containers.c_str(), 0700); ::mkdir(cgroups.c_str(), 0700); ::mkdir(run.c_str(), 0700); ::mkdir(proc.c_str(), 0700);
+   if (std::string(scenario) != "external") std::ofstream(state + "/containers.btrfs.loop").put('x');
+   auto write = [&](const char *name, const char *body) { std::ofstream file(fake + "/" + name); file << "#!/bin/sh\n" << body; file.close(); ::chmod((fake + "/" + name).c_str(), 0700); };
+   write("systemctl", R"SH(case "$*" in
+@@ -290,12 +291,26 @@ esac
+ exit 0
+ )SH");
+   write("mountpoint", "[ \"$2\" = \"$MOCK_CONTAINERS\" ] && [ -f \"$MOCK_ROOT/mounted\" ]\n");
+-  write("findmnt", R"SH(case "$*" in
++  write("findmnt", R"SH(if [ "$MOCK_ENTERED_NAMESPACE" = 1 ]; then
++  case "$*" in
++    *FSTYPE*) echo btrfs;;
++    *--target*) [ "$MOCK_SCENARIO" = inherited-ambiguous ] && echo /dev/loop8 || echo /dev/loop7;;
++    *) [ "$MOCK_SCENARIO" = inherited-ambiguous ] && echo "/containers /dev/loop8 btrfs" || echo "/containers /dev/loop7 btrfs";;
++  esac
++  exit 0
++fi
++case "$*" in
+   *FSTYPE*) echo btrfs;;
+   *--target*) [ "$MOCK_SCENARIO" = external ] && echo /dev/sda || echo /dev/loop7;;
+   *) echo /dev/sda; [ "$MOCK_SCENARIO" = elsewhere ] && echo /dev/loop7;;
+ esac
+ exit 0
++)SH");
++  write("readlink", R"SH(case "$1" in "$MOCK_PROC"/*/ns/mnt) echo 'mnt:[4026534215]';; *) exec /usr/bin/readlink "$@";; esac
++)SH");
++  write("nsenter", R"SH(while [ "$1" != -- ]; do shift; done
++shift
++MOCK_ENTERED_NAMESPACE=1 "$@"
+ )SH");
+   write("losetup", R"SH(if [ "$1" = -j ]; then
+   [ "$MOCK_SCENARIO" = lookupfail ] && exit 1;
+@@ -351,6 +366,11 @@ esac
+   }
+   std::ofstream(root + "/mounted").put('x');
+   if (std::string(scenario) != "external") std::ofstream(root + "/associated").put('x');
++  if (std::string(scenario) == "inherited" || std::string(scenario) == "inherited-ambiguous")
++  {
++    ::mkdir((proc + "/18123").c_str(), 0700); ::mkdir((proc + "/18123/ns").c_str(), 0700);
++    std::ofstream(proc + "/18123/ns/mnt").put('x');
++  }
+   String renderedCopy = rendered;
+   std::string command(renderedCopy.c_str());
+   replaceAll(command, "/var/lib/prodigy/containers.btrfs.loop", "@OWNED_LOOP_IMAGE@");
+@@ -358,9 +378,10 @@ esac
+   replaceAll(command, "/var/lib/prodigy", state);
+   replaceAll(command, "/containers", containers);
+   replaceAll(command, "/run/prodigy", run);
++  replaceAll(command, "/proc", proc);
+   replaceAll(command, "@OWNED_LOOP_IMAGE@", state + "/containers.btrfs.loop");
+   // A missing mock must fail closed rather than invoke a real host command.
+-  std::string invoke = "PATH=" + shellQuote(fake) + " MOCK_ROOT=" + shellQuote(root) + " MOCK_CONTAINERS=" + shellQuote(containers) + " MOCK_CGROUP=" + shellQuote(cgroups) + " MOCK_SCENARIO=" + shellQuote(scenario) + " /bin/sh -c " + shellQuote(command);
++  std::string invoke = "PATH=" + shellQuote(fake) + " MOCK_ROOT=" + shellQuote(root) + " MOCK_CONTAINERS=" + shellQuote(containers) + " MOCK_CGROUP=" + shellQuote(cgroups) + " MOCK_PROC=" + shellQuote(proc) + " MOCK_SCENARIO=" + shellQuote(scenario) + " /bin/sh -c " + shellQuote(command);
+   bool success = ::system(invoke.c_str()) == 0;
+   std::ifstream log(root + "/log"); std::string lines((std::istreambuf_iterator<char>(log)), {});
+   const size_t stop = lines.find("stop");

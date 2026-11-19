@@ -125,7 +125,11 @@ if (DEFINED PRODIGY_DEPOS_MANIFEST_FILE)
       set(materialized_masque_tunnel_namespace_suffix
          " NAMESPACE ${PRODIGY_DEPOS_MANIFEST_VISIBLE_NAMESPACE}")
    endif()
-   file(STRINGS "${PRODIGY_DEPOS_MANIFEST_FILE}" materialized_masque_tunnel_lines
+   file(STRINGS "${PRODIGY_DEPOS_MANIFEST_FILE}" materialized_masque_tunnel_lines)
+   list(TRANSFORM materialized_masque_tunnel_lines REPLACE
+      "^depos_require\\(masque_tunnel NAMESPACE ([^ )]+) VERSION ([^ )]+)\\)$"
+      "depos_require(masque_tunnel VERSION \\2 NAMESPACE \\1)")
+   list(FILTER materialized_masque_tunnel_lines INCLUDE
       REGEX "^depos_require\\(masque_tunnel VERSION ${PRODIGY_MASQUE_TUNNEL_VERSION}${materialized_masque_tunnel_namespace_suffix}\\)$")
    list(LENGTH materialized_masque_tunnel_lines materialized_masque_tunnel_count)
    if (NOT materialized_masque_tunnel_count EQUAL 1)

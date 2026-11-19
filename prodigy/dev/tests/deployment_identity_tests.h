@@ -231,14 +231,14 @@ static void testDeploymentIdentityReceipt(TestSuite& suite)
   String recoveryFrame = {}; Message::construct(recoveryFrame, NeuronTopic::statefulStoreProofRecovery,
       recovery.authority.targetContainerUUID, recoveryBytes);
   auto *recoveryMessage = reinterpret_cast<Message *>(recoveryFrame.data());
-  suite.expect(ProdigyIngressValidation::validateNeuronPayloadForNeuron(recoveryMessage->topic, recoveryMessage->args, recoveryMessage->terminal()) &&
+  suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForNeuron(recoveryMessage->topic, recoveryMessage->args, recoveryMessage->terminal()) &&
       !ProdigyIngressValidation::validateNeuronPayloadForNeuron(recoveryMessage->topic, recoveryMessage->args, recoveryMessage->terminal() - 1),
-      "stateful_proof_recovery_neuron_frame_bounded");
+      "retired_proof_recovery_neuron_rejected");
   recoveryFrame.clear(); Message::construct(recoveryFrame, ContainerTopic::statefulStoreProofRecovery, recoveryBytes);
   recoveryMessage = reinterpret_cast<Message *>(recoveryFrame.data());
-  suite.expect(ProdigyIngressValidation::validateContainerPayloadForHub(recoveryMessage->topic, recoveryMessage->args, recoveryMessage->terminal()) &&
+  suite.expect(!ProdigyIngressValidation::validateContainerPayloadForHub(recoveryMessage->topic, recoveryMessage->args, recoveryMessage->terminal()) &&
       !ProdigyIngressValidation::validateContainerPayloadForHub(recoveryMessage->topic, recoveryMessage->args, recoveryMessage->terminal() - 1),
-      "stateful_proof_recovery_container_frame_bounded");
+      "retired_proof_recovery_container_rejected");
   runtime.version = 5; runtime.statefulRuntimeCohort.front().nativeSourceCutReceipt = cutReceipt;
   runtimeBytes.clear(); decodedRuntime = {};
   suite.expect(BitseryEngine::serialize(runtimeBytes, runtime) && BitseryEngine::deserializeSafe(runtimeBytes, decodedRuntime) &&
@@ -269,15 +269,15 @@ static void testDeploymentIdentityReceipt(TestSuite& suite)
   String sourceCutFrame = {};
   Message::construct(sourceCutFrame, NeuronTopic::statefulStoreSourceCut, cut.sourceContainerUUID, cutBytes);
   Message *sourceCutMessage = reinterpret_cast<Message *>(sourceCutFrame.data());
-  suite.expect(ProdigyIngressValidation::validateNeuronPayloadForNeuron(sourceCutMessage->topic, sourceCutMessage->args, sourceCutMessage->terminal()) &&
-      ProdigyIngressValidation::validateNeuronPayloadForBrain(sourceCutMessage->topic, sourceCutMessage->args, sourceCutMessage->terminal()) &&
+  suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForNeuron(sourceCutMessage->topic, sourceCutMessage->args, sourceCutMessage->terminal()) &&
+      !ProdigyIngressValidation::validateNeuronPayloadForBrain(sourceCutMessage->topic, sourceCutMessage->args, sourceCutMessage->terminal()) &&
       !ProdigyIngressValidation::validateNeuronPayloadForNeuron(sourceCutMessage->topic, sourceCutMessage->args, sourceCutMessage->terminal() - 1),
-      "source_cut_neuron_wire_bounded_both_directions");
+      "retired_source_cut_neuron_rejected_both_directions");
   sourceCutFrame.clear(); Message::construct(sourceCutFrame, ContainerTopic::statefulStoreSourceCut, cutBytes);
   sourceCutMessage = reinterpret_cast<Message *>(sourceCutFrame.data());
-  suite.expect(ProdigyIngressValidation::validateContainerPayloadForNeuron(sourceCutMessage->topic, sourceCutMessage->args, sourceCutMessage->terminal()) &&
-      ProdigyIngressValidation::validateContainerPayloadForHub(sourceCutMessage->topic, sourceCutMessage->args, sourceCutMessage->terminal()),
-      "source_cut_container_wire_bounded_both_directions");
+  suite.expect(!ProdigyIngressValidation::validateContainerPayloadForNeuron(sourceCutMessage->topic, sourceCutMessage->args, sourceCutMessage->terminal()) &&
+      !ProdigyIngressValidation::validateContainerPayloadForHub(sourceCutMessage->topic, sourceCutMessage->args, sourceCutMessage->terminal()),
+      "retired_source_cut_container_rejected_both_directions");
   auto response = cut; response.response = true; response.ready = true; response.cutUUID = 5;
   response.cutGeneration = 6; response.contentSHA256 = expected; response.headsSHA256 = expected;
   suite.expect(prodigyStatefulStoreSourceCutResponseMatches(cut, response), "source_cut_ready_matches_prepare");

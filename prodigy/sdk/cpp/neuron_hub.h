@@ -275,8 +275,7 @@ enum class ContainerTopic : std::uint16_t {
   nametagQualificationApplicationReceipt = 24,
   nametagQualificationApplicationCommand = 25,
   nametagSourceBaseline = 26,
-  statefulStoreSourceCut = 27,
-  statefulStoreProofRecovery = 28,
+  // Slots 27 and 28 belonged to retired retained-source-cut operations.
   nametagHandoffBarrier = 29,
 };
 
@@ -1033,7 +1032,8 @@ static inline bool decodeResourceDeltaPayload(Reader& reader, ResourceDelta& del
 
 static inline bool validTopic(std::uint16_t rawTopic)
 {
-  return rawTopic <= static_cast<std::uint16_t>(ContainerTopic::statefulStoreProofRecovery);
+  return rawTopic <= static_cast<std::uint16_t>(ContainerTopic::nametagSourceBaseline) ||
+      rawTopic == static_cast<std::uint16_t>(ContainerTopic::nametagHandoffBarrier);
 }
 } // namespace Detail
 
@@ -1914,9 +1914,7 @@ public:
       case ContainerTopic::statefulStoreSeedAuthority:
       case ContainerTopic::nametagQualificationApplicationReceipt:
       case ContainerTopic::nametagQualificationApplicationCommand:
-      case ContainerTopic::statefulStoreProofRecovery:
       case ContainerTopic::nametagHandoffBarrier:
-      case ContainerTopic::statefulStoreSourceCut:
       case ContainerTopic::nametagSourceBaseline:
         {
           return Result::ok;

@@ -277,15 +277,9 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
 
   switch (MothershipTopic(rawTopic))
   {
-    case MothershipTopic::commitGlobalSingleWriterMembership:
-    case MothershipTopic::globalSingleWriterPlacement:
-    case MothershipTopic::globalSingleWriterControl:
-      return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
     case MothershipTopic::statefulDataAuthority:
       return consumeVariableBounded(cursor, terminal, 2 * 1024 * 1024) &&
              (cursor == terminal || consumeVariable(cursor, terminal)) && cursor == terminal;
-    case MothershipTopic::statefulStoreProofRecovery:
-    case MothershipTopic::statefulStoreSourceCut:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case MothershipTopic::applyNametagAllMastersSeedAuthority:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
@@ -773,8 +767,6 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
 
   switch (NeuronTopic(rawTopic))
   {
-    case NeuronTopic::globalSingleWriterControl:
-      return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
     case NeuronTopic::nametagQualificationMachineBoot:
       return consumeVariableBounded(cursor, terminal, 1024) && cursor == terminal;
     case NeuronTopic::crossClusterPathFault:
@@ -786,8 +778,6 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
     case NeuronTopic::nametagQualificationWriterIsolation:
     case NeuronTopic::nametagQualificationCousinTransport:
     case NeuronTopic::nametagQualificationReplay:
-    case NeuronTopic::nametagQualificationSeedFault:
-    case NeuronTopic::statefulStoreSourceCut:
     case NeuronTopic::statefulDataAuthority:
       {
         uint128_t containerUUID = 0;
@@ -805,7 +795,6 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
     case NeuronTopic::cousinAdmissionAck:
     case NeuronTopic::app6TruthMeshReceipt:
     case NeuronTopic::statefulStoreReceipt:
-    case NeuronTopic::statefulStoreProofRecovery:
     case NeuronTopic::nametagQualificationApplicationReceipt:
     case NeuronTopic::nametagHandoffBarrier:
     case NeuronTopic::nametagSourceBaseline:
@@ -1084,12 +1073,6 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
 
   switch (NeuronTopic(rawTopic))
   {
-    case NeuronTopic::globalSingleWriterControl:
-      {
-        uint128_t containerUUID = 0;
-        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
-            consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
-      }
     case NeuronTopic::nametagQualificationMachineBoot:
       return consumeVariableBounded(cursor, terminal, 1024) && cursor == terminal;
     case NeuronTopic::crossClusterPathFault:
@@ -1104,7 +1087,6 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
             consumeVariableBounded(cursor, terminal, ProdigyCousinSessionMaximumBytes) && cursor == terminal;
       }
-    case NeuronTopic::statefulStoreProofRecovery:
     case NeuronTopic::statefulStoreSeedAuthority:
       {
         uint128_t containerUUID = 0;
@@ -1143,8 +1125,6 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     case NeuronTopic::nametagQualificationWriterIsolation:
     case NeuronTopic::nametagQualificationCousinTransport:
     case NeuronTopic::nametagQualificationReplay:
-    case NeuronTopic::nametagQualificationSeedFault:
-    case NeuronTopic::statefulStoreSourceCut:
     case NeuronTopic::statefulDataAuthority:
       {
         uint128_t containerUUID = 0;
@@ -1485,15 +1465,10 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
 
   switch (ContainerTopic(rawTopic))
   {
-    case ContainerTopic::globalSingleWriterControl:
-      return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
     case ContainerTopic::nametagQualificationCousinTransport:
     case ContainerTopic::nametagQualificationReplay:
-    case ContainerTopic::nametagQualificationSeedFault:
-    case ContainerTopic::statefulStoreSourceCut:
     case ContainerTopic::statefulDataAuthority:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
-    case ContainerTopic::statefulStoreProofRecovery:
     case ContainerTopic::statefulStoreSeedAuthority:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::cousinSessionRequest:
@@ -1558,12 +1533,8 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
 
   switch (ContainerTopic(rawTopic))
   {
-    case ContainerTopic::globalSingleWriterControl:
-      return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
     case ContainerTopic::nametagQualificationCousinTransport:
     case ContainerTopic::nametagQualificationReplay:
-    case ContainerTopic::nametagQualificationSeedFault:
-    case ContainerTopic::statefulStoreSourceCut:
     case ContainerTopic::statefulDataAuthority:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreSeedAuthority:
@@ -1571,7 +1542,6 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
     case ContainerTopic::cousinSessionCommand:
     case ContainerTopic::app6TruthMeshReceipt:
     case ContainerTopic::statefulStoreReceipt:
-    case ContainerTopic::statefulStoreProofRecovery:
     case ContainerTopic::nametagQualificationApplicationReceipt:
     case ContainerTopic::nametagQualificationApplicationCommand:
     case ContainerTopic::nametagHandoffBarrier:

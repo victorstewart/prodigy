@@ -427,6 +427,11 @@ public:
     dispatchTimeout(packet);
   }
 
+  void testAttemptNeuronControlReconnectNow(NeuronView *neuron, const char *reason = "unit-test")
+  {
+    attemptNeuronControlReconnectNow(neuron, reason);
+  }
+
   void testRunBrainPeerHeartbeatTick(void)
   {
     runBrainPeerHeartbeatTick();
@@ -9803,7 +9808,7 @@ int main(void)
     suite.expect(brain.neurons.contains(&machine.neuron), "self_elect_as_master_rearms_unarmed_machine_neuron_registers_neuron");
     suite.expect(machine.neuron.reconnectAfterClose, "self_elect_as_master_rearms_unarmed_machine_neuron_sets_reconnect_flag");
     suite.expect(machine.neuron.nConnectionAttempts == 0, "self_elect_as_master_rearms_unarmed_machine_neuron_resets_attempts");
-    suite.expect(machine.neuron.nAttemptsBudget == 0, "self_elect_as_master_rearms_unarmed_machine_neuron_resets_budget");
+    suite.expect(machine.neuron.nAttemptsBudget > 0, "self_elect_as_master_rearms_unarmed_machine_neuron_arms_retry_budget_after_install_failure");
     suite.expect(machine.neuron.machine == &machine, "self_elect_as_master_rearms_unarmed_machine_neuron_preserves_machine_backpointer");
     suite.expect(Ring::socketIsClosing(&machine.neuron) == false, "self_elect_as_master_rearms_unarmed_machine_neuron_leaves_socket_open_for_reconnect");
 
@@ -9841,6 +9846,83 @@ int main(void)
     suite.expect(machine.neuron.reconnectAfterClose, "self_elect_as_master_connects_machine_neuron_keeps_reconnect_enabled");
     suite.expect(Ring::socketIsClosing(&machine.neuron) == false, "self_elect_as_master_connects_machine_neuron_leaves_socket_open");
 
+    brain.machines.erase(&machine);
+    brain.neurons.erase(&machine.neuron);
+    if (machine.neuron.fd >= 0)
+    {
+      ::close(machine.neuron.fd);
+      machine.neuron.fd = -1;
+    }
+  });
+
+  withUniqueMothershipSocket("self_elect_as_master_retries_neuron_control_install_failure_socket_dir_created", [&] {
+    ScopedRing scopedRing = {};
+
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    brain.boottimens = 10;
+    brain.overrideNeuronControlInstallFromBrain = true;
+    brain.forcedNeuronControlInstallFromBrain = false;
+
+    Machine machine = {};
+    machine.uuid = uint128_t(0x9031);
+    machine.creationTimeMs = Time::now<TimeResolution::ms>() - 1000;
+    machine.neuron.machine = &machine;
+    brain.machines.insert(&machine);
+
+    brain.testSelfElectAsMaster("unit-test");
+
+    suite.expect(brain.neuronControlInstallFromBrainCalls == 1,
+                 "self_elect_as_master_failed_neuron_install_invokes_install_seam");
+    suite.expect(machine.neuron.reconnectAfterClose && machine.neuron.nAttemptsBudget > 0 &&
+                     machine.neuron.attemptDeadlineMs > 0,
+                 "self_elect_as_master_failed_neuron_install_owns_retry_window");
+    suite.expect(brain.testHasNeuronReconnectWaiter(&machine.neuron),
+                 "self_elect_as_master_failed_neuron_install_arms_reconnect_waiter");
+
+    brain.testEraseNeuronReconnectWaiter(&machine.neuron);
+    brain.machines.erase(&machine);
+    brain.neurons.erase(&machine.neuron);
+    if (machine.neuron.fd >= 0)
+    {
+      ::close(machine.neuron.fd);
+      machine.neuron.fd = -1;
+    }
+  });
+
+  withUniqueMothershipSocket("neuron_control_reconnect_retries_repeated_install_failure_socket_dir_created", [&] {
+    ScopedRing scopedRing = {};
+
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    brain.boottimens = 10;
+    brain.weAreMaster = true;
+    brain.overrideNeuronControlInstallFromBrain = true;
+    brain.forcedNeuronControlInstallFromBrain = false;
+
+    Machine machine = {};
+    machine.uuid = uint128_t(0x9032);
+    machine.creationTimeMs = Time::now<TimeResolution::ms>() - 1000;
+    machine.neuron.machine = &machine;
+    machine.neuron.reconnectAfterClose = true;
+    brain.machines.insert(&machine);
+    brain.neurons.insert(&machine.neuron);
+
+    brain.testAttemptNeuronControlReconnectNow(&machine.neuron);
+    TimeoutPacket *firstRetry = brain.testGetNeuronReconnectWaiter(&machine.neuron);
+    suite.expect(brain.neuronControlInstallFromBrainCalls == 1 && firstRetry != nullptr,
+                 "neuron_control_reconnect_failed_install_arms_first_retry");
+
+    if (firstRetry != nullptr)
+    {
+      brain.testDispatchTimeout(firstRetry);
+    }
+    suite.expect(brain.neuronControlInstallFromBrainCalls == 2 &&
+                     brain.testHasNeuronReconnectWaiter(&machine.neuron) &&
+                     machine.neuron.nAttemptsBudget > 0,
+                 "neuron_control_reconnect_repeated_install_failure_rearms_retry");
+
+    brain.testEraseNeuronReconnectWaiter(&machine.neuron);
     brain.machines.erase(&machine);
     brain.neurons.erase(&machine.neuron);
     if (machine.neuron.fd >= 0)
