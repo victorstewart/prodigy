@@ -29662,7 +29662,9 @@ static void testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(TestSui
 
   BrainReplicatedContainerRuntimeState invalidRuntimeState = runtimeState;
   invalidRuntimeState.wormholeRuntimeRevision[0] = invalidRuntimeState.wormholeRuntimeRevision[0] == '0' ? '1' : '0';
-  suite.expect(brain.replicatedWormholeRuntimeStateValid(invalidRuntimeState, &machine) == false,
+  String routingFailure = {};
+  suite.expect(brain.replicatedWormholeRuntimeStateValid(invalidRuntimeState, &machine, &routingFailure) == false &&
+                   routingFailure.equals("revision-does-not-match-current-fragments"_ctv),
                "brain_replicated_runtime_state_rejects_mismatched_wormhole_digest");
   brain.applyReplicatedContainerRuntimeState(invalidRuntimeState);
   suite.expect(brain.pendingReplicatedContainerRuntimeStates.empty(),
@@ -29679,8 +29681,13 @@ static void testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(TestSui
   suite.expect(brain.pendingReplicatedContainerRuntimeStates.empty() && brain.containers.empty(),
                "brain_replicated_runtime_state_discards_malformed_payload_instead_of_deferring_it");
   invalidRuntimeState = runtimeState;
+  suite.require(invalidRuntimeState.wormholeRuntimeDesired.reserve(
+                    SwitchboardWormholeOperation::maximumDesiredBytes + 1u),
+                "brain_replicated_runtime_state_reserves_oversized_wormhole_desired_state");
   invalidRuntimeState.wormholeRuntimeDesired.resize(SwitchboardWormholeOperation::maximumDesiredBytes + 1u);
-  suite.expect(brain.replicatedWormholeRuntimeStateValid(invalidRuntimeState, &machine) == false,
+  routingFailure.clear();
+  suite.expect(brain.replicatedWormholeRuntimeStateValid(invalidRuntimeState, &machine, &routingFailure) == false &&
+                   routingFailure.equals("desired-bytes-over-limit"_ctv),
                "brain_replicated_runtime_state_rejects_oversized_wormhole_desired_state");
 
   String serialized = {};
@@ -47727,6 +47734,14 @@ static void testQualifiedLiveMasterConflictReconciliation(TestSuite& suite)
 
 int main(void)
 {
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "routing-state-rejection-diagnostics") == 0)
+  {
+    TestSuite suite;
+    testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(suite);
+    std::printf("ROUTING_STATE_REJECTION_DIAGNOSTICS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "allmasters-retained-cardinality") == 0)
   {

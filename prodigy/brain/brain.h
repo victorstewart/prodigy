@@ -15617,8 +15617,13 @@ public:
   }
 
   bool replicatedWormholeRuntimeStateValid(const BrainReplicatedContainerRuntimeState& state,
-                                            const Machine *machine) const
+                                            const Machine *machine, String *failure = nullptr) const
   {
+    auto reject = [failure](const char *reason) {
+      if (failure != nullptr) failure->assign(reason);
+      return false;
+    };
+    if (failure != nullptr) failure->clear();
     auto fragmentsValid = [](const Vector<uint32_t>& fragments) -> bool {
       uint32_t previous = 0;
       for (uint32_t fragment : fragments)
@@ -15632,10 +15637,13 @@ public:
       return true;
     };
 
-    if (fragmentsValid(state.wormholeRuntimePendingMachines) == false ||
-        fragmentsValid(state.wormholeRuntimeFailedMachines) == false)
+    if (fragmentsValid(state.wormholeRuntimePendingMachines) == false)
     {
-      return false;
+      return reject("pending-fragments-not-strict");
+    }
+    if (fragmentsValid(state.wormholeRuntimeFailedMachines) == false)
+    {
+      return reject("failed-fragments-not-strict");
     }
     uint32_t pendingIndex = 0;
     uint32_t failedIndex = 0;
@@ -15646,7 +15654,7 @@ public:
       uint32_t failed = state.wormholeRuntimeFailedMachines[failedIndex];
       if (pending == failed)
       {
-        return false;
+        return reject("fragment-pending-and-failed");
       }
       pendingIndex += pending < failed ? 1u : 0u;
       failedIndex += failed < pending ? 1u : 0u;
@@ -15658,18 +15666,21 @@ public:
     {
       return state.wormholeRuntimeDesired.empty() && unresolved == false &&
              state.wormholeRuntimeFailure.empty() &&
-             state.wormholeRuntimeFailureSuppressedReady == false;
+             state.wormholeRuntimeFailureSuppressedReady == false ? true :
+             reject("empty-revision-has-runtime-state");
     }
-    if (machine == nullptr || machine->fragment == 0 || state.plan.fragment == 0 ||
-        state.wormholeRuntimeDesired.size() > SwitchboardWormholeOperation::maximumDesiredBytes ||
-        prodigyIsSHA256HexDigest(state.wormholeRuntimeRevision) == false ||
-        (state.plan.runtimeReady &&
-         (unresolved || state.wormholeRuntimeFailureSuppressedReady || state.wormholeRuntimeFailure.empty() == false)) ||
-        (unresolved == false &&
-         (state.wormholeRuntimeFailureSuppressedReady || state.wormholeRuntimeFailure.empty() == false)))
-    {
-      return false;
-    }
+    if (machine == nullptr || machine->fragment == 0 || state.plan.fragment == 0)
+      return reject("missing-machine-or-container-fragment");
+    if (state.wormholeRuntimeDesired.size() > SwitchboardWormholeOperation::maximumDesiredBytes)
+      return reject("desired-bytes-over-limit");
+    if (prodigyIsSHA256HexDigest(state.wormholeRuntimeRevision) == false)
+      return reject("revision-not-sha256");
+    if (state.plan.runtimeReady &&
+        (unresolved || state.wormholeRuntimeFailureSuppressedReady || state.wormholeRuntimeFailure.empty() == false))
+      return reject("ready-with-unresolved-routing-state");
+    if (unresolved == false &&
+        (state.wormholeRuntimeFailureSuppressedReady || state.wormholeRuntimeFailure.empty() == false))
+      return reject("resolved-routing-has-failure-state");
 
     uint32_t containerID = 0;
     uint8_t *containerBytes = reinterpret_cast<uint8_t *>(&containerID);
@@ -15677,11 +15688,15 @@ public:
     std::memcpy(containerBytes + 3, &state.plan.fragment, 1);
     String expectedRevision = {};
     SwitchboardWormholeDesiredState desired = {};
-    return prodigyComputeWormholeDesiredStateRevision(containerID,
-                                                       state.wormholeRuntimeDesired,
-                                                       expectedRevision) &&
-           expectedRevision.equals(state.wormholeRuntimeRevision) &&
-           prodigyDecodeWormholeDesiredState(state.wormholeRuntimeDesired, desired);
+    if (!prodigyComputeWormholeDesiredStateRevision(containerID,
+                                                     state.wormholeRuntimeDesired,
+                                                     expectedRevision))
+      return reject("revision-computation-failed");
+    if (!expectedRevision.equals(state.wormholeRuntimeRevision))
+      return reject("revision-does-not-match-current-fragments");
+    if (!prodigyDecodeWormholeDesiredState(state.wormholeRuntimeDesired, desired))
+      return reject("desired-state-decode-failed");
+    return true;
   }
 
   enum class ReplicatedContainerRuntimeStateApplyResult : uint8_t {
@@ -15722,10 +15737,12 @@ public:
     {
       return ReplicatedContainerRuntimeStateApplyResult::deferred;
     }
-    if (replicatedWormholeRuntimeStateValid(state, machine) == false)
+    String routingFailure = {};
+    if (replicatedWormholeRuntimeStateValid(state, machine, &routingFailure) == false)
     {
       std::fprintf(stderr,
-                   "Prodigy rejected replicated container routing state uuid=%016llx%016llx deploymentID=%llu machineFragment=%u containerFragment=%u\n",
+                   "Prodigy rejected replicated container routing state reason=%s uuid=%016llx%016llx deploymentID=%llu machineFragment=%u containerFragment=%u\n",
+                   routingFailure.c_str(),
                    static_cast<unsigned long long>(state.plan.uuid >> 64),
                    static_cast<unsigned long long>(state.plan.uuid),
                    static_cast<unsigned long long>(deploymentID),
