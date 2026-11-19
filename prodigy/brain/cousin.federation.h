@@ -35,7 +35,11 @@ inline bool Brain::collectFederatedWorkloads(Vector<ProdigyFederatedWorkloadAdve
         if (deployment->state == DeploymentState::waitingToDeploy && !deployment->nTarget()) continue;
         break;
       }
-      if (deployment != head && (!hasInventory || !admitted)) break;
+      // A target-zero queued successor can retain a materialized predecessor
+      // while recovery has not restored derived grants. The predecessor's
+      // exact inventory and canonical plan must remain advertised, or
+      // reconciliation cannot derive the grant that resumes seeding.
+      if (deployment != head && !hasInventory) break;
       if (shardGroups >= nStatefulServiceGroupSlots - 1 || (plan.stateful.neverShard && shardGroups != 1)) return false;
 
       ProdigyFederatedWorkloadAdvertisement ad = {};

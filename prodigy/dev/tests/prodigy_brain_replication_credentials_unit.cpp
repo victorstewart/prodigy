@@ -45439,6 +45439,35 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
                          permissionBrain.appendFederatedDiscovery(predecessorSnapshot) && predecessorSnapshot.workloads.size() == 1 &&
                          predecessorSnapshot.workloads.front().deploymentID == live.plan.config.deploymentID(),
                          "federated_runtime_waiting_successor_keeps_admitted_materialized_predecessor_advertised");
+            // Recovery can retain the canonical predecessor inventory while
+            // losing its derived grants. It must still advertise that exact
+            // materialized predecessor, otherwise federation cannot derive
+            // the grant needed to resume seeding.
+            const auto predecessorPermissions = permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions;
+            permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.erase(
+                std::remove_if(permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
+                               permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end(),
+                               [&](const auto& permission) {
+                                 return permission.localDeploymentID == live.plan.config.deploymentID() &&
+                                     permission.logicalWorkloadUUID == live.plan.stateful.federatedWorkloadUUID &&
+                                     prodigyFederatedPermissionIsDerived(permission);
+                               }),
+                permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end());
+            ++permissionBrain.masterAuthorityRuntimeState.generation;
+            permissionBrain.durableMasterAuthorityRuntimeStateGeneration = permissionBrain.masterAuthorityRuntimeState.generation;
+            suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+                          "federated_runtime_qualifies_recovered_authority_without_derived_grant");
+            ProdigyCousinDiscoverySnapshot recoveredPredecessorSnapshot = {};
+            suite.expect(permissionBrain.buildCousinDiscoverySnapshot(cacheCredential.pairUUID, recoveredPredecessorSnapshot, true) &&
+                         permissionBrain.appendFederatedDiscovery(recoveredPredecessorSnapshot) &&
+                         recoveredPredecessorSnapshot.workloads.size() == 1 &&
+                         recoveredPredecessorSnapshot.workloads.front().deploymentID == live.plan.config.deploymentID(),
+                         "federated_runtime_waiting_successor_keeps_materialized_predecessor_advertised_without_grant");
+            permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions = predecessorPermissions;
+            ++permissionBrain.masterAuthorityRuntimeState.generation;
+            permissionBrain.durableMasterAuthorityRuntimeStateGeneration = permissionBrain.masterAuthorityRuntimeState.generation;
+            suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+                          "federated_runtime_requalifies_restored_grant_authority");
             auto recoveringPeer = remoteFederated;
             recoveringPeer.workloads.clear();
             recoveringPeer.records.clear();
