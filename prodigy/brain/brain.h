@@ -40490,7 +40490,8 @@ public:
   }
 
   bool buildCousinDiscoverySnapshot(uint128_t pairUUID, ProdigyCousinDiscoverySnapshot& snapshot,
-                                    bool includePrivateContainer = false, CousinAuthorityTurn *turn = nullptr) const
+                                    bool includePrivateContainer = false, CousinAuthorityTurn *turn = nullptr,
+                                    uint32_t *eligibleRecords = nullptr) const
   {
     snapshot = {};
     if (pairUUID == 0 || !clusterPairAuthorityQualified(turn) ||
@@ -40582,6 +40583,7 @@ public:
           counterpart.publicTCPPort = selected->externalPort;
           counterpart.wormholeRevision = revision;
           if (!prodigyCousinCounterpartValid(counterpart)) { snapshot.records.clear(); return false; }
+          if (eligibleRecords) ++*eligibleRecords;
           if (snapshot.records.size() >= ProdigyCousinDiscoveryMaximumRecords) { snapshot.records.clear(); return true; }
           snapshot.records.push_back(counterpart);
         }
@@ -40593,6 +40595,7 @@ public:
           counterpart.publicTCPPort = counterpart.servicePort;
           counterpart.wormholeRevision.clear();
           if (!prodigyCousinCounterpartValid(counterpart, true)) { snapshot.records.clear(); return false; }
+          if (eligibleRecords) ++*eligibleRecords;
           if (snapshot.records.size() >= ProdigyCousinDiscoveryMaximumRecords) { snapshot.records.clear(); return true; }
           snapshot.protocolVersion = ProdigyCousinDiscoverySnapshot::privateContainerVersion;
           snapshot.records.push_back(std::move(counterpart));
@@ -40819,7 +40822,9 @@ public:
     }
     if (response.destination && response.active && response.livePlan && response.enrollmentActive && response.operationCurrent) {
       ProdigyCousinDiscoverySnapshot snapshot = {};
-      if (buildCousinDiscoverySnapshot(permission->pairUUID, snapshot, true, turn)) {
+      uint32_t eligible = 0;
+      if (buildCousinDiscoverySnapshot(permission->pairUUID, snapshot, true, turn, &eligible)) {
+        response.eligibleRecords = uint16_t(std::min<uint32_t>(eligible, UINT16_MAX));
         for (const auto& record : snapshot.records) {
           if (record.permission.permissionUUID != permission->permissionUUID || !record.ownedSlots.contains(query.slot)) continue;
           if (record.routablePrefixUUID == 0) ++response.privateEligible;

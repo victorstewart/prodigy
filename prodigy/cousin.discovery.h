@@ -130,7 +130,7 @@ public:
   bool enrollmentActive = false, operationCurrent = false, deploymentStateful = false;
   uint16_t shardGroups = 0;
   uint16_t containers = 0, runtimeReady = 0, pairingReady = 0, healthyServing = 0;
-  uint16_t serviceMatched = 0, advertised = 0, slotOwned = 0, publicEligible = 0, privateEligible = 0;
+  uint16_t serviceMatched = 0, advertised = 0, slotOwned = 0, eligibleRecords = 0, publicEligible = 0, privateEligible = 0;
   uint16_t receiptCaches = 0, currentReceipts = 0, matchingReceipts = 0;
   String failure = {};
 };
@@ -247,7 +247,7 @@ static void serialize(S&& serializer, ProdigyCousinDiscoveryDiagnosticResponse& 
   serializer.value1b(value.enrollmentActive); serializer.value1b(value.operationCurrent); serializer.value1b(value.deploymentStateful);
   serializer.value2b(value.shardGroups); serializer.value2b(value.containers); serializer.value2b(value.runtimeReady);
   serializer.value2b(value.pairingReady); serializer.value2b(value.healthyServing); serializer.value2b(value.serviceMatched);
-  serializer.value2b(value.advertised); serializer.value2b(value.slotOwned); serializer.value2b(value.publicEligible);
+  serializer.value2b(value.advertised); serializer.value2b(value.slotOwned); serializer.value2b(value.eligibleRecords); serializer.value2b(value.publicEligible);
   serializer.value2b(value.privateEligible); serializer.value2b(value.receiptCaches); serializer.value2b(value.currentReceipts);
   serializer.value2b(value.matchingReceipts); serializer.text1b(value.failure, 1024);
 }
