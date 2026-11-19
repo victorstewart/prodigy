@@ -4862,6 +4862,25 @@ public:
   };
   Vector<CousinSessionReceiptPending> cousinSessionReceiptPendings = {};
 
+  // Discovery is a live observation, but the Brain has only a six-second
+  // cache for it.  Keep one newest observation per remote carrier identity
+  // while the authenticated Brain stream drains; generation and peer UUID
+  // fence it to that exact control-stream incarnation.
+  struct CousinDiscoveryReceiptPending {
+    String serialized = {};
+    uint64_t controlGeneration = 0;
+    uint128_t controlPeerUUID = 0;
+    uint64_t projectionGeneration = 0;
+    uint128_t pairUUID = 0;
+    ClusterPairControlEndpoint localEndpoint = {};
+    ClusterPairControlEndpoint remoteEndpoint = {};
+    uint64_t connectionID = 0;
+    uint64_t sequence = 0;
+    bool withdrawn = false;
+    int64_t expiresAtMs = 0;
+  };
+  Vector<CousinDiscoveryReceiptPending> cousinDiscoveryReceiptPendings = {};
+
   virtual bool installClusterPairControlProjection(const ProdigyLocalClusterPairControlProjection& projection)
   {
     return prodigyLocalClusterPairControlProjectionValid(projection, true) &&
@@ -4916,6 +4935,27 @@ public:
           !streamIsActive(stream) || Ring::socketIsClosing(stream)) return;
       Message::construct(stream->wBuffer, NeuronTopic::cousinSessionControlReceipt, pending.serialized);
       cousinSessionReceiptPendings.erase(cousinSessionReceiptPendings.begin());
+      Ring::queueSend(stream);
+      return;
+    }
+  }
+
+  void flushCousinDiscoveryReceipts()
+  {
+    const int64_t now = Time::msSinceBoot();
+    while (!cousinDiscoveryReceiptPendings.empty()) {
+      const auto& pending = cousinDiscoveryReceiptPendings.front();
+      NeuronBrainControlStream *stream = brain;
+      if (now >= pending.expiresAtMs ||
+          pending.projectionGeneration != clusterPairControlProjection.committedAuthorityGeneration ||
+          !cousinSessionCarrierCurrent(stream, pending.controlGeneration, pending.controlPeerUUID)) {
+        cousinDiscoveryReceiptPendings.erase(cousinDiscoveryReceiptPendings.begin());
+        continue;
+      }
+      if (stream->pendingSend || stream->wBuffer.outstandingBytes() != 0 ||
+          !streamIsActive(stream) || Ring::socketIsClosing(stream)) return;
+      Message::construct(stream->wBuffer, NeuronTopic::cousinDiscoveryReceipt, pending.serialized);
+      cousinDiscoveryReceiptPendings.erase(cousinDiscoveryReceiptPendings.begin());
       Ring::queueSend(stream);
       return;
     }
@@ -5529,14 +5569,40 @@ public:
         receipt.snapshot.peerClusterUUID != receipt.localEndpoint.clusterUUID || !credentialMatches ||
         !controlPeerCurrentlyAuthorized(peerUUID) ||
         !transportPeerProjectionControlCurrent(stream, generation, peerUUID)) return;
-    // Bound queued observations. Live snapshots repeat; if a one-shot close
-    // is dropped, Brain's independent receipt expiry still removes the view.
-    if (stream->pendingSend || stream->wBuffer.outstandingBytes() != 0) return;
-    String serialized = {};
-    BitseryEngine::serialize(serialized, receipt);
-    if (serialized.size() > ProdigyCousinDiscoveryMaximumBytes) return;
-    Message::construct(stream->wBuffer, NeuronTopic::cousinDiscoveryReceipt, serialized);
-    Ring::queueSend(stream);
+    CousinDiscoveryReceiptPending pending = {};
+    if (!BitseryEngine::serialize(pending.serialized, receipt) ||
+        pending.serialized.size() > ProdigyCousinDiscoveryMaximumBytes) return;
+    pending.controlGeneration = generation;
+    pending.controlPeerUUID = peerUUID;
+    pending.projectionGeneration = receipt.projectionGeneration;
+    pending.pairUUID = receipt.snapshot.pairUUID;
+    pending.localEndpoint = receipt.localEndpoint;
+    pending.remoteEndpoint = receipt.remoteEndpoint;
+    pending.connectionID = receipt.connectionID;
+    pending.sequence = receipt.sequence;
+    pending.withdrawn = receipt.withdrawn;
+    pending.expiresAtMs = Time::msSinceBoot() + ProdigyCousinDiscoveryMaximumAgeMs;
+
+    auto existing = std::find_if(cousinDiscoveryReceiptPendings.begin(), cousinDiscoveryReceiptPendings.end(),
+        [&](const auto& queued) {
+          return queued.pairUUID == pending.pairUUID &&
+              clusterPairControlEndpointEquals(queued.localEndpoint, pending.localEndpoint) &&
+              clusterPairControlEndpointEquals(queued.remoteEndpoint, pending.remoteEndpoint);
+        });
+    if (existing != cousinDiscoveryReceiptPendings.end()) {
+      // Match Brain's receipt ordering exactly: a prior carrier incarnation,
+      // an older sequence, or an equal active snapshot cannot resurrect the
+      // queued terminal withdrawal.
+      if (pending.connectionID < existing->connectionID ||
+          (pending.connectionID == existing->connectionID &&
+           (pending.sequence < existing->sequence ||
+            (pending.sequence == existing->sequence && !(pending.withdrawn && !existing->withdrawn))))) return;
+      *existing = std::move(pending);
+    } else {
+      if (cousinDiscoveryReceiptPendings.size() >= ProdigyCousinDiscoveryMaximumRecords) return;
+      cousinDiscoveryReceiptPendings.push_back(std::move(pending));
+    }
+    flushCousinDiscoveryReceipts();
   }
 
   bool controlPeerAuthorizedByBootstrap(uint128_t peerUUID, const ProdigyTransportCredentialBootstrap& bootstrap) const
@@ -11163,6 +11229,7 @@ public:
     {
       sendHandler(brain, result);
       flushCousinSessionControlReceipts();
+      flushCousinDiscoveryReceipts();
     }
     else if (closingBrainControls.contains(static_cast<NeuronBrainControlStream *>(socket)))
     {
@@ -11658,6 +11725,7 @@ public:
     }
 
     flushCousinSessionControlReceipts();
+    flushCousinDiscoveryReceipts();
 
     switch (NeuronTimeoutFlags(packet->flags))
     {

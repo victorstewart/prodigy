@@ -2805,6 +2805,99 @@ static void testNeuronForwardsFirstPairEpochProposalOnlyOnCurrentAuthorizedChann
   ::close(stream.fd); stream.fd = -1;
 }
 
+static void testNeuronDiscoveryReceiptRetriesAcrossBrainBackpressure(TestSuite& suite)
+{
+  constexpr uint128_t neuronUUID = uint128_t(0x72f1), brainUUID = uint128_t(0x72f2), remoteNodeUUID = uint128_t(0x72f3);
+  PersistenceRing ring = {};
+  (void)ring;
+  ProjectionReceiptTestNeuron neuron = {};
+  NeuronBrainControlStream stream = {};
+  ProdigyTransportTLSStream remote = {};
+  const auto credentials = projectionCredentialBootstrap(neuronUUID, brainUUID, 10);
+  reserveProjectionTransport(stream);
+  reserveProjectionTransport(remote);
+  const bool authenticated = beginProjectionBrainControlTransport(neuron, stream, remote, credentials);
+  suite.expect(authenticated, "runtime_discovery_retry_uses_authenticated_control_stream");
+  if (!authenticated) return;
+  stream.connected = true;
+  stream.tlsPeerVerified = true;
+  stream.tlsPeerUUID = brainUUID;
+  stream.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  neuron.brain = &stream;
+  ProdigyLocalClusterPairControlProjection remoteProjection = {};
+  const bool projectionBuilt = buildRuntimePairControlProjections(neuronUUID, remoteNodeUUID,
+      neuron.clusterPairControlProjection, remoteProjection);
+  neuron.pairControlRuntime = std::make_unique<SwitchboardPairControlRuntime>();
+
+  ProdigyCousinDiscoveryReceipt receipt = {};
+  receipt.localEndpoint = runtimePairControlEndpoint(uint128_t(0x7101), neuronUUID, "fd00:ffff:1234::1");
+  receipt.remoteEndpoint = runtimePairControlEndpoint(uint128_t(0x7201), remoteNodeUUID, "fd00:ffff:1234::2");
+  receipt.wireEpoch = 1;
+  receipt.projectionGeneration = neuron.clusterPairControlProjection.committedAuthorityGeneration;
+  receipt.connectionID = 0x72f4;
+  receipt.sequence = 1;
+  receipt.snapshot.protocolVersion = ProdigyCousinDiscoverySnapshot::federationVersion;
+  receipt.snapshot.pairUUID = uint128_t(0x72a1);
+  receipt.snapshot.sourceClusterUUID = receipt.remoteEndpoint.clusterUUID;
+  receipt.snapshot.peerClusterUUID = receipt.localEndpoint.clusterUUID;
+  receipt.snapshot.rootGeneration = 1;
+  receipt.snapshot.keyEpoch = receipt.wireEpoch;
+  receipt.snapshot.authorityGeneration = receipt.projectionGeneration;
+
+  stream.pendingSend = true;
+  neuron.forwardCousinDiscoveryReceipt(receipt);
+  const bool busyQueued = projectionBuilt && neuron.cousinDiscoveryReceiptPendings.size() == 1 && stream.wBuffer.empty();
+
+  auto withdrawal = receipt;
+  withdrawal.sequence = 2;
+  withdrawal.withdrawn = true;
+  neuron.forwardCousinDiscoveryReceipt(withdrawal);
+  const bool withdrawalCoalesced = neuron.cousinDiscoveryReceiptPendings.size() == 1 &&
+      neuron.cousinDiscoveryReceiptPendings.front().withdrawn &&
+      neuron.cousinDiscoveryReceiptPendings.front().sequence == withdrawal.sequence;
+
+  auto staleActive = receipt;
+  staleActive.sequence = withdrawal.sequence;
+  neuron.forwardCousinDiscoveryReceipt(staleActive);
+  auto priorIncarnation = receipt;
+  priorIncarnation.connectionID--;
+  priorIncarnation.sequence = withdrawal.sequence + 1;
+  neuron.forwardCousinDiscoveryReceipt(priorIncarnation);
+  const bool staleReplayRetainedWithdrawal = neuron.cousinDiscoveryReceiptPendings.size() == 1 &&
+      neuron.cousinDiscoveryReceiptPendings.front().withdrawn &&
+      neuron.cousinDiscoveryReceiptPendings.front().connectionID == withdrawal.connectionID &&
+      neuron.cousinDiscoveryReceiptPendings.front().sequence == withdrawal.sequence;
+
+  stream.pendingSend = false;
+  neuron.flushCousinDiscoveryReceipts();
+  // queueSend submits the frame to Ring immediately, so this fixture cannot
+  // safely inspect the consumed write buffer. The preceding coalescing check
+  // proves its exact terminal payload; this observes the real send admission.
+  const bool drainedWithdrawal = stream.pendingSend && stream.queuedSendOutstandingBytes() != 0 &&
+      neuron.cousinDiscoveryReceiptPendings.empty();
+
+  stream.wBuffer.clear();
+  stream.pendingSend = true;
+  auto replacement = receipt;
+  replacement.connectionID++;
+  replacement.sequence = 1;
+  neuron.forwardCousinDiscoveryReceipt(replacement);
+  ++stream.ioGeneration;
+  stream.pendingSend = false;
+  neuron.flushCousinDiscoveryReceipts();
+  const bool supersededDiscarded = neuron.cousinDiscoveryReceiptPendings.empty() && stream.wBuffer.empty();
+
+  suite.expect(busyQueued, "runtime_discovery_retry_queues_valid_receipt_while_brain_busy");
+  suite.expect(withdrawalCoalesced, "runtime_discovery_retry_replaces_busy_active_receipt_with_withdrawal");
+  suite.expect(staleReplayRetainedWithdrawal, "runtime_discovery_retry_rejects_stale_replay_after_withdrawal");
+  suite.expect(drainedWithdrawal, "runtime_discovery_retry_drains_queued_withdrawal_after_send");
+  suite.expect(supersededDiscarded, "runtime_discovery_retry_discards_pending_receipt_after_brain_incarnation_changes");
+  neuron.pairControlRuntime.reset();
+  neuron.brain = nullptr;
+  ::close(stream.fd);
+  stream.fd = -1;
+}
+
 static void testClusterPairRuntimeRequiresFreshDurableProjectionAfterRestart(TestSuite& suite)
 {
   if (const char *enabled = std::getenv("PRODIGY_TEST_PAIR_CONTROL_RING");
@@ -3010,6 +3103,12 @@ int main(void)
       std::strcmp(only, "ordinary-snapshot-backpressure") == 0)
   {
     testProductionOrdinarySnapshotBackpressureCoalesces(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "discovery-retry-backpressure") == 0)
+  {
+    testNeuronDiscoveryReceiptRetriesAcrossBrainBackpressure(suite);
     return suite.failed == 0 ? 0 : 1;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
