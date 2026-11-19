@@ -30071,7 +30071,9 @@ LOCAL_RUNTIME
         ProdigyClusterPairEnrollmentResponse enrollment = {};
         ProdigyClusterPairAuthorityRevokeResponse revocation = {};
         const MothershipProdigyCluster& cluster = firstSide ? first : second;
-        bool enrollmentOK = queryClusterPairEnrollment(cluster, operationUUID, enrollment, failure);
+        // The query command is observational: ask the signed v3 capability
+        // view, rather than advancing either private or federation discovery.
+        bool enrollmentOK = queryClusterPairEnrollment(cluster, operationUUID, enrollment, failure, true, true);
         if (enrollmentOK)
         {
           ProdigyClusterPairAuthorityRevokeResponse identity = {};
@@ -30085,13 +30087,25 @@ LOCAL_RUNTIME
           enrollmentOK = bindResponse(firstSide, identity);
         }
         const bool revocationOK = querySide(firstSide, revocation);
-        basics_log("revokeClusterPairQuerySide side=%s success=%u enrollmentQueryValid=%u revocationQueryValid=%u localClusterUUID=0x%016llx%016llx enrollmentState=%u enrollmentAuthorityGeneration=%llu activeQualified=%u initialProjection=%u revocationAuthorityGeneration=%llu qualifiedRevoked=%u projectionsWithdrawn=%u\n",
+        basics_log("revokeClusterPairQuerySide side=%s success=%u enrollmentQueryValid=%u revocationQueryValid=%u localClusterUUID=0x%016llx%016llx enrollmentProtocolVersion=%u enrollmentState=%u enrollmentAuthorityGeneration=%llu found=%u activeQualified=%u initialProjection=%u privateSupported=%u privateActivationUUID=0x%016llx%016llx privatePhase=%u privateAcknowledged=%u federationSupported=%u federationActivationUUID=0x%016llx%016llx federationPhase=%u federationAcknowledged=%u revocationAuthorityGeneration=%llu qualifiedRevoked=%u projectionsWithdrawn=%u\n",
             firstSide ? "first" : "second", unsigned(enrollmentOK && revocationOK), unsigned(enrollmentOK), unsigned(revocationOK),
             (unsigned long long)(cluster.clusterUUID >> 64), (unsigned long long)cluster.clusterUUID,
+            enrollmentOK ? unsigned(enrollment.protocolVersion) : 0u,
             enrollmentOK ? unsigned(enrollment.enrollment.state) : 0u,
             enrollmentOK ? (unsigned long long)enrollment.currentAuthorityGeneration : 0ull,
+            enrollmentOK ? unsigned(enrollment.found) : 0u,
             enrollmentOK ? unsigned(enrollment.qualified) : 0u,
             enrollmentOK ? unsigned(enrollment.initialProjectionDelivered) : 0u,
+            enrollmentOK ? unsigned(enrollment.privateDiscoverySupported) : 0u,
+            enrollmentOK ? (unsigned long long)(enrollment.privateDiscoveryActivationUUID >> 64) : 0ull,
+            enrollmentOK ? (unsigned long long)enrollment.privateDiscoveryActivationUUID : 0ull,
+            enrollmentOK ? unsigned(enrollment.privateDiscoveryPhase) : 0u,
+            enrollmentOK ? unsigned(enrollment.privateDiscoveryProjectionAcknowledged) : 0u,
+            enrollmentOK ? unsigned(enrollment.federationDiscoverySupported) : 0u,
+            enrollmentOK ? (unsigned long long)(enrollment.federationDiscoveryActivationUUID >> 64) : 0ull,
+            enrollmentOK ? (unsigned long long)enrollment.federationDiscoveryActivationUUID : 0ull,
+            enrollmentOK ? unsigned(enrollment.federationDiscoveryPhase) : 0u,
+            enrollmentOK ? unsigned(enrollment.federationDiscoveryProjectionAcknowledged) : 0u,
             revocationOK ? (unsigned long long)revocation.currentAuthorityGeneration : 0ull,
             revocationOK ? unsigned(revocation.qualifiedRevoked) : 0u,
             revocationOK ? unsigned(revocation.projectionsWithdrawn) : 0u);
