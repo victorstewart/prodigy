@@ -10059,8 +10059,14 @@ public:
 
   uint32_t desiredStatefulShardGroupCount(uint64_t deploymentID) const override
   {
+    return desiredStatefulShardGroupCount(deploymentID, nullptr);
+  }
+
+  uint32_t desiredStatefulShardGroupCount(uint64_t deploymentID, bool *hasDeclaredCardinality) const
+  {
     uint32_t declared = 0;
     uint32_t observed = 0;
+    if (hasDeclaredCardinality != nullptr) *hasDeclaredCardinality = false;
     for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities) {
       if (authority.deploymentID != deploymentID) continue;
       if (authority.phase == StatefulWorkerTopologyUpgradePhase::applicationDataAuthority) {
@@ -10085,6 +10091,7 @@ public:
       }
     }
     if (declared != 0 && observed > declared) return UINT32_MAX;
+    if (hasDeclaredCardinality != nullptr) *hasDeclaredCardinality = declared != 0;
     return declared != 0 ? declared : observed;
   }
 
@@ -15839,6 +15846,24 @@ public:
           if (created) delete container;
           return ReplicatedContainerRuntimeStateApplyResult::rejected;
         }
+      }
+    }
+    // A persisted all-masters inventory can carry the correct shard identity
+    // but an older zero cardinality.  Recover only the durable authority's
+    // declared cardinality; a maximum observed shard is not plan authority.
+    // The retained plan must receive it before it is reserialized as a Neuron
+    // stateUpload bootstrap.
+    if (recoveringPersistedNeuronInventory && plan.isStateful &&
+        deployment->plan.isStateful && deployment->plan.stateful.allMasters &&
+        plan.nShardGroups == 0)
+    {
+      bool authorityDeclaredCardinality = false;
+      const uint32_t desired = desiredStatefulShardGroupCount(deploymentID, &authorityDeclaredCardinality);
+      if (authorityDeclaredCardinality && desired != UINT32_MAX && plan.shardGroup < desired &&
+          (deployment->nShardGroups == 0 || deployment->nShardGroups == desired))
+      {
+        plan.nShardGroups = desired;
+        deployment->nShardGroups = desired;
       }
     }
     bool uploadedRuntimeReady = state.plan.runtimeReady && !desiredUpgraded;

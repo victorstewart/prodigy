@@ -29878,6 +29878,82 @@ static void testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(TestSui
   thisBrain = previousBrain;
 }
 
+static void testBrainReplicatedAllMastersRuntimeRestoresDurableCardinality(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = false;
+  brain.ignited = true;
+  brain.recoveringPersistedNeuronInventory = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {}; rack.uuid = 62'124;
+  Machine machine = {};
+  machine.uuid = uint128_t(0x5213); machine.private4 = 0x0A000032;
+  machine.state = MachineState::healthy; machine.runtimeReady = true;
+  machine.fragment = 0x1237; machine.rack = &rack;
+  machine.neuron.machine = &machine; machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = 44; machine.neuron.connected = true;
+  brain.machines.insert(&machine); brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  brain.neurons.insert(&machine.neuron);
+
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(62'124, 1);
+  deployment.plan.isStateful = true; deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.stateful.allMasters = true;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+  ContainerView seed = {};
+  seed.uuid = uint128_t(0x5214); seed.deploymentID = deployment.plan.config.deploymentID();
+  seed.applicationID = deployment.plan.config.applicationID; seed.machine = &machine;
+  seed.lifetime = ApplicationLifetime::base; seed.isStateful = true; seed.shardGroup = 0;
+  seed.state = ContainerState::scheduled; seed.fragment = 1; seed.createdAtMs = 123'463;
+
+  BrainReplicatedContainerRuntimeState retained = {};
+  retained.machineUUID = machine.uuid; retained.machinePrivate4 = machine.private4;
+  retained.plan = seed.generatePlan(deployment.plan, 3);
+  BrainReplicatedContainerRuntimeState durable = retained;
+  retained.plan.nShardGroups = 0;
+  ProdigyStatefulServingAuthority authority = {};
+  authority.deploymentID = deployment.plan.config.deploymentID();
+  authority.applicationID = deployment.plan.config.applicationID; authority.targetConfig = deployment.plan.config;
+  authority.phase = StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap;
+  authority.allMasters = true;
+  authority.initialAllMastersSeedBootstrap.nShardGroups = 3;
+  authority.initialAllMastersSeedBootstrap.bootstrap.shardGroup = 0;
+  authority.members.push_back({retained.plan.uuid, machine.uuid, 0});
+  brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(authority);
+  brain.statefulServingRuntimeStates.push_back(durable);
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+
+  suite.require(brain.applyReplicatedContainerRuntimeStateNow(retained) ==
+                    Brain::ReplicatedContainerRuntimeStateApplyResult::applied,
+                "allmasters_recovery_applies_zero_retained_cardinality");
+  Vector<String> replay = {};
+  NeuronContainerBootstrap bootstrap = {};
+  const bool replayed = brain.collectNeuronStateUploadBootstraps(&machine, replay) && replay.size() == 1 &&
+      BitseryEngine::deserializeSafe(replay.front(), bootstrap);
+  suite.expect(deployment.nShardGroups == 3 && replayed && bootstrap.plan.nShardGroups == 3,
+               "allmasters_recovery_restores_only_durable_declared_cardinality");
+
+  auto restored = brain.containers.find(retained.plan.uuid);
+  if (restored != brain.containers.end())
+  {
+    deployment.containers.erase(restored->second);
+    while (deployment.containersByShardGroup.eraseEntry(restored->second->shardGroup, restored->second)) {}
+    machine.removeContainerIndexEntry(restored->second->deploymentID, restored->second);
+    delete restored->second; brain.containers.erase(restored);
+  }
+  brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  brain.neurons.erase(&machine.neuron); brain.machinesByUUID.erase(machine.uuid); brain.machines.erase(&machine);
+  thisBrain = previousBrain;
+}
+
 static void testBrainReplicatedContainerRuntimeStateWaitsForDeployment(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -48293,6 +48369,12 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "allmasters-retained-cardinality") == 0)
+  {
+    testBrainReplicatedAllMastersRuntimeRestoresDurableCardinality(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "crash-recovery") == 0)
   {
     testPersistentRuntimeInventoryRestoresBeforeNeuronReplay(suite);
@@ -48930,6 +49012,7 @@ int main(void)
   testBrainReplicatedContainerHealthyMarksContainerHealthyOnMaster(suite);
   testBrainContainerHealthyReplicatesRuntimeStateToFollowers(suite);
   testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(suite);
+  testBrainReplicatedAllMastersRuntimeRestoresDurableCardinality(suite);
   testBrainReplicatedContainerRuntimeStateWaitsForDeployment(suite);
   testPersistentRuntimeInventoryRestoresBeforeNeuronReplay(suite);
   testFailedDeploymentCleanerDefersPendingCanonicalRuntime(suite);
