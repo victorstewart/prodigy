@@ -219,6 +219,39 @@ int main(int argc, char *argv[])
   String tempDirectory = {};
   tempDirectory.assign(tempDirectoryRaw);
   String failure = {};
+
+  // Keep size mismatches actionable when an immutable deployment ID finds a
+  // previous container blob.  The formatter requires explicit integer
+  // conversion; bare braces serialize uint64_t as raw bytes.
+  String sizeMismatchPath = {};
+  sizeMismatchPath.assign(tempDirectory);
+  sizeMismatchPath.append("/size-mismatch.fixture"_ctv);
+  FILE *sizeMismatchFile = std::fopen(sizeMismatchPath.c_str(), "wb");
+  suite.expect(sizeMismatchFile != nullptr, "size_mismatch_fixture_open");
+  if (sizeMismatchFile != nullptr)
+  {
+    suite.expect(std::fwrite("x", 1, 1, sizeMismatchFile) == 1,
+                 "size_mismatch_fixture_write");
+    suite.expect(std::fclose(sizeMismatchFile) == 0, "size_mismatch_fixture_close");
+  }
+  String sizeMismatchDigest = {};
+  String actualSizeMismatchDigest = {};
+  suite.expect(prodigyComputeFileSHA256Hex(sizeMismatchPath, sizeMismatchDigest, &failure),
+               "size_mismatch_fixture_sha256");
+  suite.expect(prodigyFileMatchesExpectedSHA256HexAndSize(
+                   sizeMismatchPath,
+                   sizeMismatchDigest,
+                   uint64_t(25842626),
+                   actualSizeMismatchDigest,
+                   nullptr,
+                   &failure) == false,
+               "size_mismatch_rejects_different_size");
+  String expectedSizeMismatchFailure = {};
+  expectedSizeMismatchFailure.snprintf<"blob size mismatch expected={itoa} actual={itoa} path={}"_ctv>(
+      uint64_t(25842626), uint64_t(1), sizeMismatchPath);
+  suite.expect(failure == expectedSizeMismatchFailure,
+               "size_mismatch_reports_human_readable_expected_actual_path");
+
   String resolvedBundlePath = {};
   suite.expect(prodigyResolveBuiltBundleArtifact(prodigyBinaryPath, resolvedBundlePath, &failure), "resolve_built_bundle_artifact");
   suite.expect(failure.size() == 0, "resolve_built_bundle_artifact_clears_failure");

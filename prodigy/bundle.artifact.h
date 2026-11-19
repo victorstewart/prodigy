@@ -822,7 +822,7 @@ static inline bool prodigyFileMatchesExpectedSHA256HexAndSize(
   {
     if (failure)
     {
-      failure->snprintf<"blob size mismatch expected={} actual={} path={}"_ctv>(expectedBytes, measuredBytes, path);
+      failure->snprintf<"blob size mismatch expected={itoa} actual={itoa} path={}"_ctv>(expectedBytes, measuredBytes, path);
     }
     return false;
   }
