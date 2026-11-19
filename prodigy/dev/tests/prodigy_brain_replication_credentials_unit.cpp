@@ -41723,7 +41723,8 @@ static bool authenticatePeer(TestBrain& brain, BrainView& peer, uint128_t peerUU
 #include <prodigy/dev/tests/federated_grant_failover_tests.h>
 
 static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handoffOnly = false,
-                                                   bool pairRevokeOnly = false)
+                                                   bool pairRevokeOnly = false,
+                                                   bool authorityTurnOnly = false)
 {
   const uint128_t selfUUID = uint128_t(0x9a01);
   const uint128_t peerAUUID = uint128_t(0x9a02);
@@ -44487,6 +44488,49 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
                                                                                  acknowledgedFingerprint),
                          "cousin_discovery_owner_builds_acknowledged_projection_before_policy_revision")) return;
       const uint64_t acknowledgedProjectionGeneration = acknowledgedProjection.committedAuthorityGeneration;
+      // A turn cache may reuse only a byte-exact projection for the current
+      // authority revision.  Capability and quorum remain live checks, and a
+      // durability or epoch change must discard every cached projection.
+      Brain::CousinAuthorityTurn projectionTurn = {};
+      ProdigyLocalClusterPairControlProjection cachedProjection = {}, repeatedProjection = {};
+      String cachedFingerprint = {}, repeatedFingerprint = {};
+      suite.require(permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, cachedProjection,
+                                                                            cachedFingerprint, &projectionTurn) &&
+                        permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, repeatedProjection,
+                                                                                repeatedFingerprint, &projectionTurn),
+                    "cousin_authority_turn_builds_same_revision_projection");
+      suite.expect(prodigyLocalClusterPairControlProjectionEqual(acknowledgedProjection, cachedProjection) &&
+                       prodigyLocalClusterPairControlProjectionEqual(cachedProjection, repeatedProjection) &&
+                       acknowledgedFingerprint == cachedFingerprint && cachedFingerprint == repeatedFingerprint &&
+                       projectionTurn.projections.size() == 1,
+                   "cousin_authority_turn_reuses_only_byte_exact_node_projection");
+      permissionPeerA.localCousinServicePermissionCapabilityAcknowledged = false;
+      suite.expect(!permissionBrain.localCousinServicePermissionAuthorityAcknowledged(&projectionTurn),
+                   "cousin_authority_turn_keeps_peer_capability_live");
+      permissionPeerA.localCousinServicePermissionCapabilityAcknowledged = true;
+      permissionBrain.masterAuthorityReplicationByPeer.erase(&permissionPeerA);
+      suite.expect(!permissionBrain.localCousinServicePermissionAuthorityAcknowledged(&projectionTurn),
+                   "cousin_authority_turn_rejects_lost_ack_despite_cached_projection");
+      suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+                    "cousin_authority_turn_restores_current_ack");
+      const uint64_t originalAuthorityEpoch = permissionBrain.masterAuthorityEpoch;
+      ++permissionBrain.masterAuthorityEpoch;
+      suite.expect(permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, repeatedProjection,
+                                                                            repeatedFingerprint, &projectionTurn) &&
+                       projectionTurn.masterAuthorityEpoch == permissionBrain.masterAuthorityEpoch &&
+                       projectionTurn.projections.size() == 1,
+                   "cousin_authority_turn_rebuilds_after_epoch_change");
+      permissionBrain.masterAuthorityEpoch = originalAuthorityEpoch;
+      permissionBrain.masterAuthorityRuntimeStateDurable = false;
+      suite.expect(!permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, repeatedProjection,
+                                                                             repeatedFingerprint, &projectionTurn) &&
+                       !projectionTurn.durable && projectionTurn.projections.empty() &&
+                       repeatedProjection.credentials.empty() && repeatedFingerprint.empty(),
+                   "cousin_authority_turn_fails_closed_when_not_durable");
+      permissionBrain.masterAuthorityRuntimeStateDurable = true;
+      suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+                    "cousin_authority_turn_restores_ack_after_durability_test");
+      if (authorityTurnOnly) { thisNeuron = previousNeuron; return; }
       selfMachine.neuron.clusterPairProjectionGeneration = acknowledgedProjectionGeneration;
       selfMachine.neuron.clusterPairProjectionFingerprint = acknowledgedFingerprint;
       selfMachine.neuron.clusterPairProjectionAcknowledgedFingerprint = acknowledgedFingerprint;
@@ -47798,6 +47842,12 @@ int main(void)
     TestSuite suite;
     testNeuronRegistrationKeepsLegacyCarrierUntilBundleProof(suite);
     testTransportCredentialEnrollmentOwner(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "cousin-authority-turn") == 0)
+  {
+    TestSuite suite;
+    testTransportCredentialEnrollmentOwner(suite, false, false, true);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "pair-revoke-federated-drain") == 0)
