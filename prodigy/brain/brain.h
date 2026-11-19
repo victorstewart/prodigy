@@ -24851,6 +24851,10 @@ public:
     if (failure != nullptr) failure->clear();
     if (missingOwnerObserved != nullptr) *missingOwnerObserved = false;
     serializedBootstraps.clear();
+    // These identities are retained only while validating the freshly
+    // serialized application projections below.  A decode failure otherwise
+    // loses the deployment/container context that identifies the bad view.
+    Vector<std::pair<uint64_t, uint128_t>> serializedBootstrapOrigins = {};
     if (machine == nullptr)
     {
       return reject("machine is unavailable");
@@ -24949,6 +24953,7 @@ public:
         String serializedBootstrap = {};
         BitseryEngine::serialize(serializedBootstrap, bootstrap);
         serializedBootstraps.push_back(std::move(serializedBootstrap));
+        serializedBootstrapOrigins.emplace_back(deploymentID, container->uuid);
       }
     }
 
@@ -24958,15 +24963,35 @@ public:
     // gateway cgroup. Unlike a checkpoint capture, this cannot require a
     // fresh stateUpload from that Neuron: receiving this plan is what makes
     // its complete inventory upload possible.
-    bytell_hash_set<uint128_t> replayedUUIDs = {};
-    for (const String& serializedBootstrap : serializedBootstraps)
+    bytell_hash_map<uint128_t, uint64_t> replayedDeploymentIDs = {};
+    for (size_t bootstrapIndex = 0; bootstrapIndex < serializedBootstraps.size(); ++bootstrapIndex)
     {
+      const String& serializedBootstrap = serializedBootstraps[bootstrapIndex];
+      const auto [sourceDeploymentID, sourceContainerUUID] = serializedBootstrapOrigins[bootstrapIndex];
       NeuronContainerBootstrap bootstrap = {};
-      if (!BitseryEngine::deserializeSafe(serializedBootstrap, bootstrap) ||
-          bootstrap.plan.uuid == 0 || !replayedUUIDs.insert(bootstrap.plan.uuid).second)
+      if (!BitseryEngine::deserializeSafe(serializedBootstrap, bootstrap))
       {
-        return reject("replayed bootstrap identity is invalid or duplicated");
+        if (failure != nullptr) failure->snprintf_add<
+            "stateUpload bootstrap invalid-serialization machine={} deployment={} container={} bytes={} predicate=deserializeSafe"_ctv>(
+            machine->uuid, sourceDeploymentID, sourceContainerUUID, serializedBootstrap.size());
+        return false;
       }
+      if (bootstrap.plan.uuid == 0)
+      {
+        if (failure != nullptr) failure->snprintf_add<
+            "stateUpload bootstrap zero-uuid machine={} deployment={} container={} predicate=plan-uuid-zero"_ctv>(
+            machine->uuid, bootstrap.plan.config.deploymentID(), bootstrap.plan.uuid);
+        return false;
+      }
+      const auto first = replayedDeploymentIDs.find(bootstrap.plan.uuid);
+      if (first != replayedDeploymentIDs.end())
+      {
+        if (failure != nullptr) failure->snprintf_add<
+            "stateUpload bootstrap duplicate-uuid machine={} deployment={} container={} firstDeployment={} predicate=duplicate-plan-uuid"_ctv>(
+            machine->uuid, bootstrap.plan.config.deploymentID(), bootstrap.plan.uuid, first->second);
+        return false;
+      }
+      replayedDeploymentIDs.insert_or_assign(bootstrap.plan.uuid, bootstrap.plan.config.deploymentID());
     }
     for (const auto& runtime : crossClusterMasqueGatewayBrainRuntimes)
     {
@@ -24991,10 +25016,11 @@ public:
           authority == nullptr ||
           !crossClusterMasqueGatewayAuthoritiesExactlyEqual(runtime.authority, *authority) ||
           !crossClusterMasqueGatewayPlanMatchesAuthority(runtime.plan, *authority, fragment) ||
-          !replayedUUIDs.insert(runtime.plan.uuid).second)
+          replayedDeploymentIDs.contains(runtime.plan.uuid))
       {
         return reject("gateway replay authority is unavailable or conflicts");
       }
+      replayedDeploymentIDs.insert_or_assign(runtime.plan.uuid, runtime.plan.config.deploymentID());
       NeuronContainerBootstrap bootstrap = {};
       bootstrap.plan = runtime.plan;
       String serializedBootstrap = {};
