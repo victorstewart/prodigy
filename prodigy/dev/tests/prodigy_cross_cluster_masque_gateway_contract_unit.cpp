@@ -468,6 +468,21 @@ int main()
   reusedProjection.authorities = reusedHostAuthorities;
   suite.expect(prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(reusedProjection, 0xE001, 0xA001),
                "gateway_projection_accepts_two_exact_pair_distinct_authorities");
+  auto legacyProjection = reusedProjection;
+  for (auto& row : legacyProjection.authorities) row.protocolVersion = 3;
+  String legacyProjectionWire;
+  ProdigyCrossClusterMasqueGatewayAuthorityProjection receivedLegacyProjection;
+  suite.expect(BitseryEngine::serialize(legacyProjectionWire, legacyProjection) &&
+                   BitseryEngine::deserializeSafe(legacyProjectionWire, receivedLegacyProjection) &&
+                   prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
+                       receivedLegacyProjection, 0xE001, 0xA001) &&
+                   !prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
+                       receivedLegacyProjection, 0xE001, 0xA002) &&
+                   receivedLegacyProjection.authorities[0].runtimeFragment ==
+                       prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst &&
+                   receivedLegacyProjection.authorities[1].runtimeFragment ==
+                       prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond,
+               "legacy_brain_projection_restores_both_scoped_gateway_fragments_on_receipt");
   auto interfaceCollision = reusedHostAuthorities;
   interfaceCollision[1].privateTunnelInterface = interfaceCollision[0].privateTunnelInterface;
   suite.expect(!prodigyCrossClusterMasqueGatewayAuthoritiesValid(interfaceCollision, 0xE001),

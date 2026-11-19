@@ -11912,6 +11912,11 @@ template <typename S> static void serialize(S&& s, ProdigyCrossClusterMasqueGate
   s.value4b(p.protocolVersion);
   s.container(p.authorities, ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords,
       [](auto& nested, CrossClusterMasqueGatewayAuthority& authority) { nested.object(authority); });
+  // During a serial upgrade an older Brain can send this complete projection
+  // to a newer Neuron before it performs its first authenticated state upload.
+  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+    if (!prodigyRestoreLegacyGatewayFragments(p.authorities))
+      s.adapter().error(bitsery::ReaderError::InvalidData);
 }
 static inline bool prodigyCrossClusterMasqueGatewayAuthorityProjectionValid(
     const ProdigyCrossClusterMasqueGatewayAuthorityProjection& projection,
