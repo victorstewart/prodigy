@@ -10978,10 +10978,10 @@ private:
     }
   }
 
-  void persistClusterRefreshSuccess(MothershipProdigyCluster& cluster)
+  void persistClusterRefreshSuccess(MothershipProdigyCluster& cluster, const ClusterTopology *observed)
   {
     cluster.lastRefreshMs = Time::now<TimeResolution::ms>();
-    cluster.lastRefreshFailure.clear();
+    mothershipApplyObservedClusterTopology(cluster, observed);
 
     String persistFailure;
     MothershipClusterRegistry clusterRegistry = openClusterRegistry();
@@ -13184,14 +13184,7 @@ private:
 
     if (hasStoredClusterTarget)
     {
-      if (report.hasTopology)
-      {
-        persistClusterTopology(storedCluster, report.topology);
-      }
-      else
-      {
-        persistClusterRefreshSuccess(storedCluster);
-      }
+      persistClusterRefreshSuccess(storedCluster, report.hasTopology ? &report.topology : nullptr);
     }
 
     String stringified = {};

@@ -1075,6 +1075,19 @@ static inline bool mothershipCanResumeVultrSeedCreation(const MothershipProdigyC
   });
 }
 
+// Reading the seed is possible before stand-up has configured its environment.
+// Preserve the failed creation while that exact adopted seed is still alone.
+static inline void mothershipApplyObservedClusterTopology(MothershipProdigyCluster& cluster,
+                                                         const ClusterTopology *observed)
+{
+  if (observed) cluster.topology = *observed;
+  if (cluster.topology.machines.size() == 1 &&
+      mothershipCanResumeVultrSeedCreation(cluster, cluster.clusterUUID,
+                                           cluster.topology.machines[0].cloud.cloudID)) return;
+  cluster.lastRefreshFailure.clear();
+}
+
+
 // A failed virtual-datacenter creation is resumable only before its seed has
 // become a durable cluster member.  The caller separately owns the provider
 // workspace, pair-boundary, bundle, and lifecycle locks.

@@ -797,6 +797,14 @@ int main(void)
     cluster.lastRefreshFailure = "initial bootstrap failed"_ctv;
     if (!mothershipCanResumeVultrSeedCreation(cluster, 123, "expected-seed"_ctv) ||
         mothershipCanResumeVultrSeedCreation(cluster, 123, "alien-seed"_ctv)) return 1;
+    ClusterTopology observedSeed = cluster.topology;
+    mothershipApplyObservedClusterTopology(cluster, &observedSeed);
+    mothershipApplyObservedClusterTopology(cluster, nullptr);
+    if (!mothershipCanResumeVultrSeedCreation(cluster, 123, "expected-seed"_ctv)) return 1;
+    MothershipProdigyCluster commissioned = cluster;
+    commissioned.environmentConfigured = true;
+    mothershipApplyObservedClusterTopology(commissioned, &observedSeed);
+    if (!commissioned.lastRefreshFailure.empty()) return 1;
     cluster.lastRefreshFailure.clear();
     if (mothershipCanResumeVultrSeedCreation(cluster, 123, "expected-seed"_ctv)) return 1;
     cluster.lastRefreshFailure = "initial bootstrap failed"_ctv;
