@@ -2248,6 +2248,18 @@ private:
     {
       error.assign("vultr retiring cluster membership tag is invalid"_ctv); co_return false;
     }
+    if (mutation == MachineTagMutation::retireExact)
+    {
+      bool hasRemainingMembership = false;
+      for (const String& tag : wanted)
+        hasRemainingMembership |= vultrIsProdigyClusterMembershipTag(std::string_view(reinterpret_cast<const char *>(tag.data()), size_t(tag.size())));
+      if (hasRemainingMembership == false)
+      {
+        Vector<String> withoutBaseMarker = {};
+        for (const String& tag : wanted) if (tag != "prodigy"_ctv) withoutBaseMarker.push_back(tag);
+        wanted = std::move(withoutBaseMarker);
+      }
+    }
     if (vultrExactMachineTagsMatch(existing, wanted)) co_return true;
     String body = {}; body.append("{\"tags\":["_ctv);
     for (uint32_t i = 0; i < wanted.size(); ++i) { if (i) body.append(","_ctv); prodigyAppendEscapedJSONStringLiteral(body, wanted[i]); }
