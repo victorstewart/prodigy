@@ -30239,6 +30239,74 @@ LOCAL_RUNTIME
         }
       }
     }
+    else if (valid && action == "projection"_ctv)
+    {
+      uint128_t pairUUID = 0, localMachineUUID = 0;
+      valid = argc == 3 && parseUUID(argv[1], pairUUID) && parseUUID(argv[2], localMachineUUID);
+      MothershipProdigyCluster localCluster = {};
+      bool registryFound = false;
+      if (valid)
+      {
+        // Keep the registry read separate from the Brain query.  The record
+        // chooses the only permitted control target; operator arguments never
+        // select a cluster or an authority generation.
+        MothershipClusterRegistry registry = openClusterRegistry();
+        valid = registry.loadCrossClusterMasqueGateway(pairUUID, localMachineUUID, recorded, &failure);
+        registryFound = valid;
+        String clusterIdentity = {};
+        if (valid)
+        {
+          clusterIdentity.assignItoh(recorded.localClusterUUID);
+          valid = registry.getClusterByIdentity(clusterIdentity, localCluster, &failure);
+        }
+      }
+      ProdigyCrossClusterMasqueGatewayAuthorityResponse projection = {};
+      bool transportOK = false;
+      if (valid)
+      {
+        ProdigyCrossClusterMasqueGatewayAuthorityQuery query = {};
+        query.pairUUID = recorded.pairUUID;
+        query.localMachineUUID = recorded.localMachineUUID;
+        String localName = localCluster.name;
+        transportOK = configureControlTarget(localName.c_str(), &failure) &&
+            requestTopicRoundTrip(MothershipTopic::pullCrossClusterMasqueGatewayAuthority, query, projection, failure);
+        if (transportOK && !projection.success)
+        {
+          failure = projection.failure;
+          if (failure.empty()) failure.assign("cross-cluster MASQUE gateway projection query was rejected"_ctv);
+        }
+        valid = transportOK && projection.success;
+      }
+      const bool brainIdentityMatchesRegistry = projection.found &&
+          projection.localClusterUUID == recorded.localClusterUUID &&
+          projection.authority.pairUUID == recorded.pairUUID &&
+          projection.authority.pairOperationUUID == recorded.pairOperationUUID &&
+          projection.authority.localClusterUUID == recorded.localClusterUUID &&
+          projection.authority.peerClusterUUID == recorded.peerClusterUUID &&
+          projection.authority.localMachineUUID == recorded.localMachineUUID &&
+          projection.authority.peerMachineUUID == recorded.peerMachineUUID;
+      basics_log("crossClusterMasqueGatewayProjection success=%u transportOK=%u queryProtocolVersion=%u registryFound=%u registryProtocolVersion=%u registryPairUUID=%016llx%016llx registryOperationUUID=%016llx%016llx registryLocalClusterUUID=%016llx%016llx registryPeerClusterUUID=%016llx%016llx registryLocalMachineUUID=%016llx%016llx registryPeerMachineUUID=%016llx%016llx registryGatewayGeneration=%llu registryPairAuthorityGeneration=%llu registryKeyGeneration=%llu registryState=%u brainProtocolVersion=%u brainFound=%u brainQualified=%u brainLocalClusterUUID=%016llx%016llx brainAuthorityGeneration=%llu brainIdentityMatchesRegistry=%u brainPairUUID=%016llx%016llx brainOperationUUID=%016llx%016llx brainLocalClusterUUID=%016llx%016llx brainPeerClusterUUID=%016llx%016llx brainLocalMachineUUID=%016llx%016llx brainPeerMachineUUID=%016llx%016llx brainGatewayGeneration=%llu brainPairAuthorityGeneration=%llu brainKeyGeneration=%llu brainState=%u failure=%s\n",
+          unsigned(valid), unsigned(transportOK), unsigned(ProdigyCrossClusterMasqueGatewayAuthorityQuery::version), unsigned(registryFound),
+          unsigned(recorded.protocolVersion), (unsigned long long)(recorded.pairUUID >> 64), (unsigned long long)recorded.pairUUID,
+          (unsigned long long)(recorded.pairOperationUUID >> 64), (unsigned long long)recorded.pairOperationUUID,
+          (unsigned long long)(recorded.localClusterUUID >> 64), (unsigned long long)recorded.localClusterUUID,
+          (unsigned long long)(recorded.peerClusterUUID >> 64), (unsigned long long)recorded.peerClusterUUID,
+          (unsigned long long)(recorded.localMachineUUID >> 64), (unsigned long long)recorded.localMachineUUID,
+          (unsigned long long)(recorded.peerMachineUUID >> 64), (unsigned long long)recorded.peerMachineUUID,
+          (unsigned long long)recorded.generation, (unsigned long long)recorded.pairAuthorityGeneration,
+          (unsigned long long)recorded.keyGeneration, unsigned(recorded.state),
+          projection.found ? unsigned(projection.authority.protocolVersion) : 0u, unsigned(projection.found), unsigned(projection.qualified),
+          (unsigned long long)(projection.localClusterUUID >> 64), (unsigned long long)projection.localClusterUUID,
+          (unsigned long long)projection.currentAuthorityGeneration, unsigned(brainIdentityMatchesRegistry),
+          (unsigned long long)(projection.authority.pairUUID >> 64), (unsigned long long)projection.authority.pairUUID,
+          (unsigned long long)(projection.authority.pairOperationUUID >> 64), (unsigned long long)projection.authority.pairOperationUUID,
+          (unsigned long long)(projection.authority.localClusterUUID >> 64), (unsigned long long)projection.authority.localClusterUUID,
+          (unsigned long long)(projection.authority.peerClusterUUID >> 64), (unsigned long long)projection.authority.peerClusterUUID,
+          (unsigned long long)(projection.authority.localMachineUUID >> 64), (unsigned long long)projection.authority.localMachineUUID,
+          (unsigned long long)(projection.authority.peerMachineUUID >> 64), (unsigned long long)projection.authority.peerMachineUUID,
+          (unsigned long long)projection.authority.generation, (unsigned long long)projection.authority.pairAuthorityGeneration,
+          (unsigned long long)projection.authority.keyGeneration, unsigned(projection.authority.state), failure.c_str());
+    }
     else if (valid && (action == "query"_ctv || action == "withdraw"_ctv))
     {
       uint128_t pairUUID = 0, localMachineUUID = 0;
@@ -30267,7 +30335,7 @@ LOCAL_RUNTIME
     else valid = false;
 
     if (!valid && failure.empty()) failure.assign(
-        "usage: crossClusterMasqueGateway configure|configurePair PAIR_OPERATION_UUID LOCAL_MACHINE_UUID PEER_MACHINE_UUID listener|connector LISTENER_UDP_IP LISTENER_UDP_PORT ARTIFACT_SHA256 ARTIFACT_BYTES LOCAL_ID_SHA256 PEER_ID_SHA256 PEER_TRUST_SHA256 GENERATION [ARTIFACT_BLOB] [--slots GATEWAY_SLOT TUNNEL_SLOT] | query PAIR_UUID LOCAL_MACHINE_UUID | withdraw PAIR_UUID LOCAL_MACHINE_UUID GENERATION"_ctv);
+        "usage: crossClusterMasqueGateway configure|configurePair PAIR_OPERATION_UUID LOCAL_MACHINE_UUID PEER_MACHINE_UUID listener|connector LISTENER_UDP_IP LISTENER_UDP_PORT ARTIFACT_SHA256 ARTIFACT_BYTES LOCAL_ID_SHA256 PEER_ID_SHA256 PEER_TRUST_SHA256 GENERATION [ARTIFACT_BLOB] [--slots GATEWAY_SLOT TUNNEL_SLOT] | query|projection PAIR_UUID LOCAL_MACHINE_UUID | withdraw PAIR_UUID LOCAL_MACHINE_UUID GENERATION"_ctv);
     basics_log("crossClusterMasqueGateway success=%u action=%s pairUUID=%016llx%016llx localMachineUUID=%016llx%016llx generation=%llu state=%u resumed=%u failure=%s\n",
         unsigned(valid), action.c_str(), (unsigned long long)(recorded.pairUUID >> 64), (unsigned long long)recorded.pairUUID,
         (unsigned long long)(recorded.localMachineUUID >> 64), (unsigned long long)recorded.localMachineUUID,
