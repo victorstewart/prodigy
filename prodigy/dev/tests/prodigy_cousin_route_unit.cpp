@@ -896,6 +896,43 @@ int main(void)
   terminalOffer.routeOffers[0].withdrawnAtMs = terminalOffer.routeOffers[0].issuedAtMs;
   suite.require(prodigyCousinDiscoverySnapshotValid(terminalOffer),
                 "cousin_discovery_federation_carries_authenticated_terminal_route_tombstone");
+  {
+    auto base = federatedDiscovery;
+    base.routeOffers.clear();
+    Vector<CousinRouteRecord> retired = {};
+    for (uint32_t i = 0; i < 19; ++i) {
+      auto route = federatedDiscovery.routeOffers.front();
+      route.routeUUID = 0x1000 + i;
+      base.routeOffers.push_back(route);
+    }
+    for (uint32_t i = 0; i < 46; ++i) {
+      auto route = terminalOffer.routeOffers.front();
+      route.routeUUID = 0x2000 + i;
+      retired.push_back(route);
+    }
+    Vector<const CousinRouteRecord *> withdrawals = {};
+    for (const auto& route : retired) withdrawals.push_back(&route);
+    auto first = base, second = base;
+    const bool pages = prodigyAppendCousinDiscoveryWithdrawals(first, withdrawals, 0) &&
+        prodigyAppendCousinDiscoveryWithdrawals(second, withdrawals, 1);
+    suite.require(pages && prodigyCousinDiscoverySnapshotValid(first) && prodigyCousinDiscoverySnapshotValid(second) &&
+        first.routeOffers.size() == 64 && second.routeOffers.size() == 64 &&
+        first.routeOffers.front().routeUUID == 0x1000 && second.routeOffers[18].routeUUID == 0x1012 &&
+        first.routeOffers[19].routeUUID == 0x2000 && second.routeOffers.back().routeUUID == 0x202d,
+        "cousin_discovery_publishes_all_live_offers_and_rotates_overflow_withdrawals");
+    auto large = base;
+    while (large.records.size() < ProdigyCousinDiscoveryMaximumRecords) {
+      auto record = base.records.front();
+      record.containerUUID += large.records.size();
+      large.records.push_back(record);
+    }
+    String bytes = {};
+    suite.require(prodigyAppendCousinDiscoveryWithdrawals(large, withdrawals, 0) &&
+        large.routeOffers.size() >= base.routeOffers.size() && large.routeOffers.size() < 64 &&
+        BitseryEngine::serialize(bytes, large) <= ProdigyCousinDiscoveryMaximumBytes &&
+        prodigyCousinDiscoverySnapshotValid(large),
+        "cousin_discovery_accounts_for_encoded_endpoint_and_route_bytes");
+  }
   auto retiredAdvertisementTombstone = terminalOffer;
   retiredAdvertisementTombstone.workloads.clear();
   suite.require(prodigyCousinDiscoverySnapshotValid(retiredAdvertisementTombstone),
