@@ -30293,6 +30293,32 @@ LOCAL_RUNTIME
     if (argc >= 2 && std::strcmp(argv[1], "discover") == 0) {
       runCousinDiscovery(argc, argv); return;
     }
+    if (argc >= 2 && std::strcmp(argv[1], "diagnose") == 0) {
+      String failure = {};
+      ProdigyCousinDiscoveryDiagnosticQuery query = {};
+      ProdigyCousinDiscoveryDiagnosticResponse response = {};
+      uint32_t slot = 0;
+      bool valid = argc == 5 && prodigyParseCanonicalHex128(String(argv[3]), query.permissionUUID) &&
+          query.permissionUUID != 0 && parseU32Arg(argv[4], slot) && slot < CousinRouteSlotBitmap::slotCount;
+      query.slot = uint16_t(slot);
+      if (!valid) failure.assign("usage: cousinPermission TARGET diagnose PERMISSION_UUID SLOT"_ctv);
+      if (valid) valid = configureControlTarget(argv[2], &failure) &&
+          requestTopicRoundTrip(MothershipTopic::pullCousinDiscoveryDiagnostic, query, response, failure);
+      if (valid && (response.protocolVersion != ProdigyCousinDiscoveryDiagnosticResponse::version || !response.success)) {
+        valid = false; if (failure.empty()) failure = response.failure;
+        if (failure.empty()) failure.assign("cousin discovery diagnostic returned an invalid response"_ctv);
+      }
+      basics_log("cousinPermission success=%u action=diagnose permissionUUID=%016llx%016llx slot=%u found=%u active=%u destination=%u pairQualified=%u permissionAuthorityAcknowledged=%u livePlan=%u enrollmentActive=%u operationCurrent=%u deploymentStateful=%u shardGroups=%u publicEligible=%u privateEligible=%u receiptCaches=%u currentReceipts=%u matchingReceipts=%u failure=%s\n",
+          unsigned(valid), (unsigned long long)(query.permissionUUID >> 64), (unsigned long long)query.permissionUUID,
+          unsigned(query.slot), unsigned(response.found), unsigned(response.active), unsigned(response.destination),
+          unsigned(response.pairQualified), unsigned(response.permissionAuthorityAcknowledged), unsigned(response.livePlan),
+          unsigned(response.enrollmentActive), unsigned(response.operationCurrent), unsigned(response.deploymentStateful),
+          unsigned(response.shardGroups), unsigned(response.publicEligible), unsigned(response.privateEligible),
+          unsigned(response.receiptCaches), unsigned(response.currentReceipts), unsigned(response.matchingReceipts),
+          valid ? "" : failure.c_str());
+      if (!valid) exit(EXIT_FAILURE);
+      return;
+    }
     String failure, action;
     ProdigyLocalCousinServicePermission permission;
     ProdigyLocalCousinServicePermissionQuery query;

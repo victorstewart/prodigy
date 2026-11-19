@@ -120,7 +120,10 @@ enum class MothershipTopic : uint16_t {
   rearmRetainedStatefulDeployment,
   // Read-only inspection and narrowly fenced retirement of a dormant local
   // bundle recovery witness. Appended so older Brains fail closed.
-  repairLocalBundleRecoveryWitness
+  repairLocalBundleRecoveryWitness,
+  // Bounded read-only publish/receipt gate observation.  Appended so older
+  // Brains reject this request rather than decode it as recovery control.
+  pullCousinDiscoveryDiagnostic
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -267,6 +270,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "rearmRetainedStatefulDeployment";
     case MothershipTopic::repairLocalBundleRecoveryWitness:
       return "repairLocalBundleRecoveryWitness";
+    case MothershipTopic::pullCousinDiscoveryDiagnostic:
+      return "pullCousinDiscoveryDiagnostic";
   }
 
   return "unknown";

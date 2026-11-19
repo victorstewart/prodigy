@@ -40782,6 +40782,66 @@ public:
     return true;
   }
 
+  ProdigyCousinDiscoveryDiagnosticResponse queryCousinDiscoveryDiagnostic(
+      const ProdigyCousinDiscoveryDiagnosticQuery& query, CousinAuthorityTurn *turn = nullptr) const
+  {
+    ProdigyCousinDiscoveryDiagnosticResponse response = {};
+    if (!prodigyCousinDiscoveryDiagnosticQueryValid(query)) {
+      response.failure.assign("invalid cousin discovery diagnostic query"_ctv); return response;
+    }
+    const auto permission = std::find_if(masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
+        masterAuthorityRuntimeState.localCousinServicePermissions.end(), [&](const auto& value) {
+          return value.permissionUUID == query.permissionUUID;
+        });
+    response.success = true;
+    if (permission == masterAuthorityRuntimeState.localCousinServicePermissions.end()) return response;
+    response.found = true;
+    response.active = permission->state == ProdigyLocalCousinServicePermissionState::active;
+    response.destination = permission->localHalf == CousinRouteHalf::destination;
+    response.pairQualified = clusterPairAuthorityQualified(turn);
+    response.permissionAuthorityAcknowledged = localCousinServicePermissionAuthorityAcknowledged(turn);
+    response.livePlan = localCousinServicePermissionMatchesCurrentLivePlan(*permission);
+    const auto enrollment = std::find_if(masterAuthorityRuntimeState.clusterPairEnrollments.begin(),
+        masterAuthorityRuntimeState.clusterPairEnrollments.end(), [&](const auto& value) {
+          return value.pairUUID == permission->pairUUID && value.localClusterUUID == brainConfig.clusterUUID &&
+              value.state == ProdigyClusterPairEnrollmentState::active && !prodigyClusterPairEnrollmentRootIsZero(value);
+        });
+    response.enrollmentActive = enrollment != masterAuthorityRuntimeState.clusterPairEnrollments.end();
+    response.operationCurrent = response.enrollmentActive && std::any_of(
+        masterAuthorityRuntimeState.clusterPairEnrollmentOperations.begin(),
+        masterAuthorityRuntimeState.clusterPairEnrollmentOperations.end(), [&](const auto& value) {
+          return value.operationUUID == enrollment->operationUUID && !value.revocationRequested;
+        });
+    const auto deployment = deployments.find(permission->localDeploymentID);
+    if (deployment != deployments.end() && deployment->second != nullptr) {
+      response.deploymentStateful = deployment->second->plan.isStateful;
+      response.shardGroups = uint16_t(std::min<uint32_t>(deployment->second->nShardGroups, UINT16_MAX));
+    }
+    if (response.destination && response.active && response.livePlan && response.enrollmentActive && response.operationCurrent) {
+      ProdigyCousinDiscoverySnapshot snapshot = {};
+      if (buildCousinDiscoverySnapshot(permission->pairUUID, snapshot, true, turn)) {
+        for (const auto& record : snapshot.records) {
+          if (record.permission.permissionUUID != permission->permissionUUID || !record.ownedSlots.contains(query.slot)) continue;
+          if (record.routablePrefixUUID == 0) ++response.privateEligible;
+          else ++response.publicEligible;
+        }
+      }
+    }
+    const int64_t now = Time::msSinceBoot();
+    for (const auto& cache : cousinDiscoveryReceipts) {
+      if (cache.receipt.snapshot.pairUUID != permission->pairUUID) continue;
+      ++response.receiptCaches;
+      if (!cousinDiscoveryReceiptCurrent(cache, now, turn)) continue;
+      ++response.currentReceipts;
+      if (permission->localHalf == CousinRouteHalf::source && std::any_of(cache.receipt.snapshot.records.begin(),
+          cache.receipt.snapshot.records.end(), [&](const auto& record) {
+            return prodigyCousinCounterpartMatchesPermission(record, *permission, query.slot,
+                cache.receipt.snapshot.protocolVersion >= ProdigyCousinDiscoverySnapshot::privateContainerVersion);
+          })) ++response.matchingReceipts;
+    }
+    return response;
+  }
+
   ProdigyCousinDiscoveryResponse queryCousinCounterparts(const ProdigyCousinDiscoveryQuery& query,
                                                           CousinAuthorityTurn *turn = nullptr) const
   {
@@ -54280,6 +54340,18 @@ public:
           else response.failure.assign("invalid cousin counterpart query"_ctv);
           String serialized = {}; BitseryEngine::serialize(serialized, response);
           Message::construct(mothership->wBuffer, MothershipTopic::pullCousinCounterparts, serialized);
+          break;
+        }
+      case MothershipTopic::pullCousinDiscoveryDiagnostic:
+        {
+          String encoded = {}; Message::extractToStringView(args, encoded);
+          ProdigyCousinDiscoveryDiagnosticQuery query = {};
+          ProdigyCousinDiscoveryDiagnosticResponse response = {};
+          if (args == message->terminal() && BitseryEngine::deserializeSafe(encoded, query))
+            response = queryCousinDiscoveryDiagnostic(query);
+          else response.failure.assign("invalid cousin discovery diagnostic query"_ctv);
+          String serialized = {}; BitseryEngine::serialize(serialized, response);
+          Message::construct(mothership->wBuffer, MothershipTopic::pullCousinDiscoveryDiagnostic, serialized);
           break;
         }
       case MothershipTopic::commitCousinRoute:

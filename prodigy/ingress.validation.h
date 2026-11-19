@@ -398,6 +398,7 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::commitLocalCousinServicePermission:
     case MothershipTopic::pullLocalCousinServicePermission:
     case MothershipTopic::pullCousinCounterparts:
+    case MothershipTopic::pullCousinDiscoveryDiagnostic:
     case MothershipTopic::requestTransportCredentialLifecycle:
     case MothershipTopic::pullTransportCredentialLifecycle:
     case MothershipTopic::commitCousinRoute:

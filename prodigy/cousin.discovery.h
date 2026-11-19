@@ -110,6 +110,31 @@ public:
   String failure = {};
 };
 
+// Read-only operator observation.  This deliberately reports only bounded
+// counters and current gates; it never serializes a carrier credential,
+// endpoint claim, or cached discovery payload.
+class ProdigyCousinDiscoveryDiagnosticQuery {
+public:
+  static constexpr uint32_t version = 1;
+  uint32_t protocolVersion = version;
+  uint128_t permissionUUID = 0;
+  uint16_t slot = 0;
+};
+
+class ProdigyCousinDiscoveryDiagnosticResponse {
+public:
+  static constexpr uint32_t version = 1;
+  uint32_t protocolVersion = version;
+  bool success = false, found = false, active = false, destination = false;
+  bool pairQualified = false, permissionAuthorityAcknowledged = false, livePlan = false;
+  bool enrollmentActive = false, operationCurrent = false, deploymentStateful = false;
+  uint16_t shardGroups = 0;
+  uint16_t containers = 0, runtimeReady = 0, pairingReady = 0, healthyServing = 0;
+  uint16_t serviceMatched = 0, advertised = 0, slotOwned = 0, publicEligible = 0, privateEligible = 0;
+  uint16_t receiptCaches = 0, currentReceipts = 0, matchingReceipts = 0;
+  String failure = {};
+};
+
 template <typename S>
 static void serialize(S&& serializer, ProdigyCousinCounterpart& value)
 {
@@ -205,6 +230,26 @@ static void serialize(S&& serializer, ProdigyCousinDiscoveryResponse& value)
   serializer.container(value.records, ProdigyCousinDiscoveryMaximumRecords,
       [](auto& nested, ProdigyCousinCounterpart& record) { nested.object(record); });
   serializer.text1b(value.failure, 1024);
+}
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyCousinDiscoveryDiagnosticQuery& value)
+{
+  serializer.value4b(value.protocolVersion); serializer.value16b(value.permissionUUID); serializer.value2b(value.slot);
+}
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyCousinDiscoveryDiagnosticResponse& value)
+{
+  serializer.value4b(value.protocolVersion); serializer.value1b(value.success); serializer.value1b(value.found);
+  serializer.value1b(value.active); serializer.value1b(value.destination); serializer.value1b(value.pairQualified);
+  serializer.value1b(value.permissionAuthorityAcknowledged); serializer.value1b(value.livePlan);
+  serializer.value1b(value.enrollmentActive); serializer.value1b(value.operationCurrent); serializer.value1b(value.deploymentStateful);
+  serializer.value2b(value.shardGroups); serializer.value2b(value.containers); serializer.value2b(value.runtimeReady);
+  serializer.value2b(value.pairingReady); serializer.value2b(value.healthyServing); serializer.value2b(value.serviceMatched);
+  serializer.value2b(value.advertised); serializer.value2b(value.slotOwned); serializer.value2b(value.publicEligible);
+  serializer.value2b(value.privateEligible); serializer.value2b(value.receiptCaches); serializer.value2b(value.currentReceipts);
+  serializer.value2b(value.matchingReceipts); serializer.text1b(value.failure, 1024);
 }
 
 static inline bool prodigyCousinDirectIPv6AddressValid(const IPAddress& value)
@@ -374,6 +419,12 @@ static inline bool prodigyCousinDiscoveryReceiptValid(const ProdigyCousinDiscove
 static inline bool prodigyCousinDiscoveryQueryValid(const ProdigyCousinDiscoveryQuery& query)
 {
   return query.protocolVersion == ProdigyCousinDiscoveryQuery::version && query.permissionUUID != 0 &&
+      query.slot < nStatefulServiceGroupSlots;
+}
+
+static inline bool prodigyCousinDiscoveryDiagnosticQueryValid(const ProdigyCousinDiscoveryDiagnosticQuery& query)
+{
+  return query.protocolVersion == ProdigyCousinDiscoveryDiagnosticQuery::version && query.permissionUUID != 0 &&
       query.slot < nStatefulServiceGroupSlots;
 }
 
