@@ -188,7 +188,7 @@ static inline bool prodigyBuildContainerServiceDefinitions(
   // creating local legacy-seeding fan-out among bootstrap replicas.
   const bool allMastersBootstrap = prodigyStatefulTopologyIsAllMastersSeedBootstrap(context.topology);
   const bool ordinaryGenesis = context.topology.servingMode == StatefulTopologyServingMode::serve &&
-      deployment.stateful.allMasters && prodigyOrdinarySeedApplication(deployment.config.applicationID) &&
+      deployment.stateful.writerMode == StatefulWriterMode::allMasters && prodigyOrdinarySeedApplication(deployment.config.applicationID) &&
       context.dataStrategy == DataStrategy::genesis;
   const bool seedingRequired = context.seedingAlways || allMastersBootstrap || ordinaryGenesis;
   const SubscriptionNature seedingNature =

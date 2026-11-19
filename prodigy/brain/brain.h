@@ -41062,7 +41062,7 @@ public:
     if (!prodigyCousinServicePermissionGroupValid(*permission, container->isStateful ? container->shardGroup : 0,
           container->isStateful ? deployment->nShardGroups : 1)) return reject();
     if (!prodigyCousinSourceContainerStateEligible(*permission, container->state, container->runtimeReady,
-          container->effectiveStatefulTopology(deployment->plan), privateRequest && deployment->plan.isStateful && deployment->plan.stateful.allMasters)) return reject();
+          container->effectiveStatefulTopology(deployment->plan), privateRequest && deployment->plan.isStateful && deployment->plan.stateful.writerMode == StatefulWriterMode::allMasters)) return reject();
     if (!prodigyCousinSourceSubscriptionMatches(*permission,
           prodigyCousinPermissionServiceForRoles(*permission, container->effectiveStatefulMeshRoles(deployment->plan)),
           container->subscriptions, container->state)) return reject();
@@ -41315,7 +41315,7 @@ public:
       if (machine->uuid != state.record.sourceNodeUUID || app->generateContainerID() != state.record.sourceContainerID ||
           deployment == deployments.end() || !deployment->second ||
           !prodigyCousinSourceContainerStateEligible(*permission, app->state, app->runtimeReady, app->effectiveStatefulTopology(deployment->second->plan),
-                                                      prodigyCousinSessionUsesPrivateContainerEndpoints(state.record) && deployment->second->plan.isStateful && deployment->second->plan.stateful.allMasters) ||
+                                                      prodigyCousinSessionUsesPrivateContainerEndpoints(state.record) && deployment->second->plan.isStateful && deployment->second->plan.stateful.writerMode == StatefulWriterMode::allMasters) ||
           !prodigyCousinSourceSubscriptionMatches(*permission, state.record.sourceService, app->subscriptions, app->state) ||
           prodigyCousinPermissionServiceForRoles(*permission, app->effectiveStatefulMeshRoles(deployment->second->plan)) != state.record.sourceService ||
           (app->isStateful ? deployment->second->nShardGroups : 1) != state.record.sourceShardGroups ||
