@@ -42912,6 +42912,65 @@ static void testPendingDesignatedMasterRetriesAfterAuthorityApply(TestSuite& sui
   brain.brains.erase(&designated);
 }
 
+static void testCousinRouteCapacityReclamation(TestSuite& suite)
+{
+  ProdigyMasterAuthorityRuntimeState state = {};
+  ProdigyClusterPairEnrollment current = {};
+  current.pairUUID = 0xc100; current.localClusterUUID = 0xc101; current.peerClusterUUID = 0xc102;
+  current.operationUUID = 0xc103; current.rootGeneration = 1; current.agreedKeyEpoch = 1;
+  current.localAuthorityGeneration = 7; current.state = ProdigyClusterPairEnrollmentState::active;
+  auto retired = current;
+  retired.pairUUID = 0xc200; retired.operationUUID = 0xc203;
+  retired.state = ProdigyClusterPairEnrollmentState::revoked;
+  state.clusterPairEnrollments = {current, retired};
+  ProdigyClusterPairEnrollmentOperation retiredOperation = {};
+  retiredOperation.protocolVersion = ProdigyClusterPairEnrollmentOperation::revocationVersion;
+  retiredOperation.pairUUID = retired.pairUUID; retiredOperation.operationUUID = retired.operationUUID;
+  retiredOperation.revocationRequested = true; retiredOperation.projectionsWithdrawn = true;
+  state.clusterPairEnrollmentOperations = {retiredOperation};
+
+  CousinRouteRecord protectedLive = {};
+  protectedLive.pairUUID = current.pairUUID; protectedLive.state = CousinRouteState::active;
+  CousinRouteRecord protectedManual = protectedLive; protectedManual.routeUUID = 2;
+  CousinRouteRecord safeTombstone = protectedLive; safeTombstone.routeUUID = 3;
+  safeTombstone.operationUUID = 4; safeTombstone.pairUUID = retired.pairUUID;
+  safeTombstone.state = CousinRouteState::withdrawn;
+  for (uint32_t index = 0; index < ProdigyCousinRouteMaximumRecords; ++index) {
+    auto route = index == 0 ? protectedLive : (index == 1 ? protectedManual : protectedLive);
+    route.routeUUID = uint128_t(index + 1); route.operationUUID = uint128_t(index + 0x1000);
+    if (index == 2) route = safeTombstone;
+    state.cousinRoutes.push_back(route);
+  }
+  const auto reclaim = std::find_if(state.cousinRoutes.begin(), state.cousinRoutes.end(), [&](const auto& route) {
+    return TestBrain::cousinRouteReclaimableAfterPairRevocation(state, route);
+  });
+  suite.expect(state.cousinRoutes.size() == ProdigyCousinRouteMaximumRecords &&
+      reclaim != state.cousinRoutes.end() && reclaim->routeUUID == safeTombstone.routeUUID &&
+      !TestBrain::cousinRouteReclaimableAfterPairRevocation(state, protectedLive) &&
+      !TestBrain::cousinRouteReclaimableAfterPairRevocation(state, protectedManual),
+      "cousin_route_capacity_reclaims_only_completed_revoked_pair_record");
+  auto incoming = state;
+  const auto incomingReclaim = std::find_if(incoming.cousinRoutes.begin(), incoming.cousinRoutes.end(), [&](const auto& route) {
+    return route.routeUUID == safeTombstone.routeUUID;
+  });
+  if (incomingReclaim != incoming.cousinRoutes.end()) incoming.cousinRoutes.erase(incomingReclaim);
+  CousinRouteRecord fresh = protectedLive; fresh.routeUUID = 0xc300; fresh.operationUUID = 0xc301;
+  incoming.cousinRoutes.push_back(fresh);
+  TestBrain replica = {};
+  replica.masterAuthorityRuntimeState = state;
+  suite.expect(incoming.cousinRoutes.size() == ProdigyCousinRouteMaximumRecords &&
+      incoming.clusterPairEnrollments[1].state == ProdigyClusterPairEnrollmentState::revoked &&
+      incoming.clusterPairEnrollmentOperations[0].revocationRequested &&
+      incoming.clusterPairEnrollmentOperations[0].projectionsWithdrawn &&
+      replica.incomingCousinRoutesTransitionAllowed(incoming),
+      "cousin_route_capacity_replica_accepts_fenced_deletion_and_fresh_route");
+  retiredOperation.projectionsWithdrawn = false;
+  incoming.clusterPairEnrollmentOperations[0] = retiredOperation;
+  suite.expect(!TestBrain::cousinRouteReclaimableAfterPairRevocation(incoming, safeTombstone) &&
+      !replica.incomingCousinRoutesTransitionAllowed(incoming),
+      "cousin_route_capacity_replica_rejects_stale_deletion_without_terminal_pair_fence");
+}
+
 static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handoffOnly = false)
 {
   const uint128_t selfUUID = uint128_t(0x9a01);
@@ -48738,6 +48797,12 @@ int main(void)
     TestSuite suite;
     testClusterPairEpochOperationCodec(suite);
     testTransportCredentialEnrollmentOwner(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "cousin-route-capacity") == 0)
+  {
+    TestSuite suite;
+    testCousinRouteCapacityReclamation(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (getenv("PRODIGY_TEST_TRANSPORT_CREDENTIALS_ONLY") != nullptr)

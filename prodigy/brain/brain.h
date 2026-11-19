@@ -12090,6 +12090,52 @@ public:
     return response;
   }
 
+  // A revoked pair enrollment is a durable non-resurrection fence: the
+  // transition validator retains both rows forever and rejects any later
+  // attempt to make that pair active.  Once its projection withdrawal is
+  // durable, route rows for that pair cannot be replayed or used by a peer.
+  // Only this completed pair-revocation state may release a route slot.
+  static bool cousinRouteReclaimableAfterPairRevocation(
+      const ProdigyMasterAuthorityRuntimeState& state, const CousinRouteRecord& route)
+  {
+    const auto enrollment = std::find_if(state.clusterPairEnrollments.begin(),
+        state.clusterPairEnrollments.end(), [&](const auto& value) {
+          return value.pairUUID == route.pairUUID;
+        });
+    if (enrollment == state.clusterPairEnrollments.end() ||
+        enrollment->state != ProdigyClusterPairEnrollmentState::revoked) return false;
+    const auto operation = std::find_if(state.clusterPairEnrollmentOperations.begin(),
+        state.clusterPairEnrollmentOperations.end(), [&](const auto& value) {
+          return value.pairUUID == enrollment->pairUUID &&
+              value.operationUUID == enrollment->operationUUID;
+        });
+    return operation != state.clusterPairEnrollmentOperations.end() &&
+        operation->protocolVersion >= ProdigyClusterPairEnrollmentOperation::revocationVersion &&
+        operation->revocationRequested && operation->projectionsWithdrawn;
+  }
+
+  bool incomingCousinRoutesTransitionAllowed(const ProdigyMasterAuthorityRuntimeState& incoming) const
+  {
+    for (const auto& previous : masterAuthorityRuntimeState.cousinRoutes)
+    {
+      const auto next = std::find_if(incoming.cousinRoutes.begin(), incoming.cousinRoutes.end(),
+          [&](const auto& route) { return route.routeUUID == previous.routeUUID; });
+      if (next == incoming.cousinRoutes.end())
+      {
+        if (!cousinRouteReclaimableAfterPairRevocation(incoming, previous)) return false;
+        continue;
+      }
+      if (next->operationUUID == previous.operationUUID && next->generation == previous.generation &&
+          next->priorOperationUUIDs == previous.priorOperationUUIDs && cousinRouteExactMatches(previous, *next)) continue;
+      if (!cousinRouteTransitionAllowed(previous, *next) ||
+          next->priorOperationUUIDs.size() != previous.priorOperationUUIDs.size() + 1 ||
+          !cousinRouteOperationUUIDWasUsed(*next, previous.operationUUID)) return false;
+      for (uint128_t prior : previous.priorOperationUUIDs)
+        if (!cousinRouteOperationUUIDWasUsed(*next, prior)) return false;
+    }
+    return true;
+  }
+
   bool commitCousinRoute(const ProdigyCousinRouteRequest& request,
                          ProdigyCousinRouteResponse& response)
   {
@@ -12119,6 +12165,7 @@ public:
         });
     auto existing = std::find_if(masterAuthorityRuntimeState.cousinRoutes.begin(),
         masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& value) { return value.routeUUID == route.routeUUID; });
+    const bool inserting = existing == masterAuthorityRuntimeState.cousinRoutes.end();
     const bool terminalTransition = existing != masterAuthorityRuntimeState.cousinRoutes.end() && cousinRouteTerminal(route);
     if (permission == masterAuthorityRuntimeState.localCousinServicePermissions.end() ||
         (!terminalTransition && (!localCousinServicePermissionScopeAllowsRoute(*permission, route) ||
@@ -12133,12 +12180,21 @@ public:
         enrollment->rootGeneration != route.rootGeneration || enrollment->agreedKeyEpoch != route.keyEpoch ||
         !cousinRouteMatchesCurrentDestination(route, request.localHalf)))
       return reject("cousin route endpoint, range, or pair epoch is not current");
-    if (existing == masterAuthorityRuntimeState.cousinRoutes.end())
+    auto reclaim = masterAuthorityRuntimeState.cousinRoutes.end();
+    if (inserting)
     {
       if (route.generation != 1 || route.state != CousinRouteState::active ||
-          !route.priorOperationUUIDs.empty() ||
-          masterAuthorityRuntimeState.cousinRoutes.size() >= ProdigyCousinRouteMaximumRecords)
+          !route.priorOperationUUIDs.empty())
         return reject("initial cousin route must be active generation one");
+      if (masterAuthorityRuntimeState.cousinRoutes.size() >= ProdigyCousinRouteMaximumRecords)
+      {
+        reclaim = std::find_if(masterAuthorityRuntimeState.cousinRoutes.begin(),
+            masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& candidate) {
+              return cousinRouteReclaimableAfterPairRevocation(masterAuthorityRuntimeState, candidate);
+            });
+        if (reclaim == masterAuthorityRuntimeState.cousinRoutes.end())
+          return reject("cousin route capacity reached: no durably revoked pair route is reclaimable");
+      }
     }
     else
     {
@@ -12161,7 +12217,9 @@ public:
           cousinRoutePeerRangeScopeMatches(other, route))
         return reject("cousin route peer/range is already owned by another live route");
     auto previous = masterAuthorityRuntimeState;
-    if (existing == masterAuthorityRuntimeState.cousinRoutes.end()) {
+    if (reclaim != masterAuthorityRuntimeState.cousinRoutes.end())
+      masterAuthorityRuntimeState.cousinRoutes.erase(reclaim);
+    if (inserting) {
       auto insert = masterAuthorityRuntimeState.cousinRoutes.begin();
       while (insert != masterAuthorityRuntimeState.cousinRoutes.end() && insert->routeUUID < route.routeUUID) ++insert;
       masterAuthorityRuntimeState.cousinRoutes.insert(insert, route);
@@ -14914,19 +14972,7 @@ public:
           (!cousinRouteTerminal(route) &&
            !localCousinServicePermissionScopeAllowsRoute(*permission, route))) return false;
     }
-    for (const auto& previous : masterAuthorityRuntimeState.cousinRoutes)
-    {
-      const auto next = std::find_if(incoming.cousinRoutes.begin(), incoming.cousinRoutes.end(),
-          [&](const auto& route) { return route.routeUUID == previous.routeUUID; });
-      if (next == incoming.cousinRoutes.end()) return false;
-      if (next->operationUUID == previous.operationUUID && next->generation == previous.generation &&
-          next->priorOperationUUIDs == previous.priorOperationUUIDs && cousinRouteExactMatches(previous, *next)) continue;
-      if (!cousinRouteTransitionAllowed(previous, *next) ||
-          next->priorOperationUUIDs.size() != previous.priorOperationUUIDs.size() + 1 ||
-          !cousinRouteOperationUUIDWasUsed(*next, previous.operationUUID)) return false;
-      for (uint128_t prior : previous.priorOperationUUIDs)
-        if (!cousinRouteOperationUUIDWasUsed(*next, prior)) return false;
-    }
+    if (!incomingCousinRoutesTransitionAllowed(incoming)) return false;
     for (const auto& previous : masterAuthorityRuntimeState.crossClusterMasqueGatewayAuthorities)
     {
       const auto next = std::find_if(incoming.crossClusterMasqueGatewayAuthorities.begin(),
