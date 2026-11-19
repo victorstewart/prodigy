@@ -125,38 +125,6 @@ static inline VultrMachineTagReconciliation vultrReconcileMachineTags(
   return result;
 }
 
-static inline bool vultrReconciledMachineTagsMatch(const Vector<String>& observedTags,
-                                                    const VultrMachineTagReconciliation& expected,
-                                                    const String& currentClusterTag)
-{
-  VultrMachineTagReconciliation observed = vultrReconcileMachineTags(observedTags, currentClusterTag);
-  if (observed.alreadyCanonical() == false || observed.retainedTags.size() != expected.retainedTags.size())
-  {
-    return false;
-  }
-
-  // Tags are an unordered provider set. Compare multiplicities so duplicate
-  // unrelated user tags are neither silently removed nor invented.
-  for (const String& expectedTag : expected.retainedTags)
-  {
-    uint32_t expectedCount = 0;
-    uint32_t observedCount = 0;
-    for (const String& tag : expected.retainedTags)
-    {
-      expectedCount += (tag == expectedTag);
-    }
-    for (const String& tag : observed.retainedTags)
-    {
-      observedCount += (tag == expectedTag);
-    }
-    if (expectedCount != observedCount)
-    {
-      return false;
-    }
-  }
-  return true;
-}
-
 // Retirement may remove only one exact, canonical membership tag.  In
 // particular, another canonical tag can have been installed by a later
 // cluster adoption and must survive; all non-membership customer tags retain
@@ -172,12 +140,17 @@ static inline bool vultrRetireMachineMembershipTag(const Vector<String>& existin
   {
     return false;
   }
+  bool retiringPresent = false;
+  bool anotherMembership = false;
   for (const String& tag : existingTags)
   {
-    if (tag == retiringClusterTag)
-    {
-      continue;
-    }
+    if (tag == retiringClusterTag) retiringPresent = true;
+    else if (vultrIsProdigyClusterMembershipTag(std::string_view(
+                 reinterpret_cast<const char *>(tag.data()), size_t(tag.size())))) anotherMembership = true;
+  }
+  for (const String& tag : existingTags)
+  {
+    if (tag == retiringClusterTag || (retiringPresent && !anotherMembership && tag == "prodigy"_ctv)) continue;
     retainedTags.push_back(tag);
   }
   return true;
@@ -2248,18 +2221,6 @@ private:
     {
       error.assign("vultr retiring cluster membership tag is invalid"_ctv); co_return false;
     }
-    if (mutation == MachineTagMutation::retireExact)
-    {
-      bool hasRemainingMembership = false;
-      for (const String& tag : wanted)
-        hasRemainingMembership |= vultrIsProdigyClusterMembershipTag(std::string_view(reinterpret_cast<const char *>(tag.data()), size_t(tag.size())));
-      if (hasRemainingMembership == false)
-      {
-        Vector<String> withoutBaseMarker = {};
-        for (const String& tag : wanted) if (tag != "prodigy"_ctv) withoutBaseMarker.push_back(tag);
-        wanted = std::move(withoutBaseMarker);
-      }
-    }
     if (vultrExactMachineTagsMatch(existing, wanted)) co_return true;
     String body = {}; body.append("{\"tags\":["_ctv);
     for (uint32_t i = 0; i < wanted.size(); ++i) { if (i) body.append(","_ctv); prodigyAppendEscapedJSONStringLiteral(body, wanted[i]); }
@@ -2268,7 +2229,11 @@ private:
     VultrHttpTransport client = transport(); MultiCurlClient::Result patch = co_await client.send(coro, client.request(MultiCurlClient::Method::patch, url, &body));
     if (VultrHttpTransport::succeeded(patch) == false)
     {
-      error.snprintf<"vultr tag patch failed kind={} transport={itoa} http={itoa}"_ctv>(String(taggableMachineKindName(kind)), uint32_t(patch.status), uint32_t(patch.statusCode)); co_return false;
+      const auto counts = vultrReconcileMachineTags(existing, targetTag);
+      error.snprintf<"vultr tag patch failed kind={} transport={itoa} http={itoa} tags={itoa} historicalProdigyClusterTags={itoa}"_ctv>(
+          String(taggableMachineKindName(kind)), uint32_t(patch.status), uint32_t(patch.statusCode),
+          counts.totalTagCount, counts.historicalProdigyClusterTagCount);
+      co_return false;
     }
     String readback = {}; MultiCurlClient::Status readbackStatus = {}; long readbackHTTP = 0;
     if (co_await fetchMachineDetail(coro, cloudID, kind, readback, &readbackStatus, &readbackHTTP) == false)

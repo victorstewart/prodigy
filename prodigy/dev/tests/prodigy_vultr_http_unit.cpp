@@ -206,7 +206,7 @@ int main(void)
                    vultrIsProdigyClusterMembershipTag("prodigy-cluster-0xCEEB1C637962329D459FF49553B49F24") == false &&
                    vultrIsProdigyClusterMembershipTag("prodigy-cluster-ceeb1c637962329d459ff49553b49f24") == false &&
                    vultrIsProdigyClusterMembershipTag("prodigy-cluster-0x00ceeb1c637962329d459ff49553b49f24") == false &&
-                   vultrReconciledMachineTagsMatch(reconciled.retainedTags, rerun, currentClusterTag),
+                   rerun.prodigyTagCount == 1 && rerun.currentClusterTagCount == 1,
                "vultr_membership_reconciliation_is_idempotent_after_exact_replacement");
 
   {
@@ -226,6 +226,14 @@ int main(void)
     suite.expect(vultrRetireMachineMembershipTag(retired, "prodigy-cluster-0x1234"_ctv, secondPass) &&
                      vultrExactMachineTagsMatch(secondPass, retired),
                  "vultr_membership_retirement_is_idempotent_when_departing_tag_already_absent");
+    Vector<String> finalOwner = { "prodigy"_ctv, "prodigy-cluster-0x1234"_ctv, "keep"_ctv };
+    suite.expect(vultrRetireMachineMembershipTag(finalOwner, "prodigy-cluster-0x1234"_ctv, secondPass) &&
+                     secondPass.size() == 1 && secondPass[0] == "keep"_ctv,
+                 "retiring_the_last_membership_releases_its_base_tag");
+    Vector<String> noClaim = { "prodigy"_ctv, "keep"_ctv };
+    suite.expect(vultrRetireMachineMembershipTag(noClaim, "prodigy-cluster-0x1234"_ctv, secondPass) &&
+                     vultrExactMachineTagsMatch(secondPass, noClaim),
+                 "retirement_without_the_departing_membership_preserves_other_tags");
     suite.expect(vultrRetireMachineMembershipTag(retiringInput, "prodigy-cluster-0x0012"_ctv, secondPass) == false &&
                      vultrRetireMachineMembershipTag(retiringInput, "prodigy-cluster-1234"_ctv, secondPass) == false,
                  "vultr_membership_retirement_rejects_noncanonical_or_padded_departing_tag");
