@@ -10983,7 +10983,29 @@ private:
       // The withdrawal acknowledgement is durable before the tombstone is
       // written.  A tombstone increments generation, so its scope must only
       // be re-fenced below, never used to withdraw the active BGP secret.
-      if (!withdrawCrossClusterPrivateBGPSecret(cluster, authority, failure)) return false;
+      if (!withdrawCrossClusterPrivateBGPSecret(cluster, authority, failure))
+      {
+        // A controller crash can persist this exact active authority before its
+        // first Brain projection.  Reconcile only the same fenced authority,
+        // then require the ordinary authenticated revocation receipt; never
+        // manufacture an acknowledgement or advance its generation here.
+        String withdrawalFailure = failure;
+        ProdigyCrossClusterMasqueGatewayAuthorityResponse projected = {};
+        if (!commitCrossClusterMasqueGatewayAuthority(cluster, authority, projected, failure) ||
+            !installCrossClusterPrivateBGPSecret(cluster, authority, failure) ||
+            !waitForCrossClusterMasqueGatewayReadiness(cluster, authority, failure, nullptr, nullptr, false) ||
+            !installCrossClusterPrivateBGPSecret(cluster, authority, failure) ||
+            !waitForCrossClusterMasqueGatewayReadiness(cluster, authority, failure) ||
+            !withdrawCrossClusterPrivateBGPSecret(cluster, authority, failure))
+        {
+          if (!withdrawalFailure.empty()) {
+            String detail = failure;
+            failure.assign("cross-cluster MASQUE withdrawal recovery failed after partial authority projection: "_ctv);
+            failure.append(detail.empty() ? withdrawalFailure : detail);
+          }
+          return false;
+        }
+      }
       CrossClusterMasqueGatewayAuthority tombstone = {};
       MothershipClusterRegistry registry = openClusterRegistry();
       if (!registry.withdrawCrossClusterMasqueGateway(authority.pairUUID,
