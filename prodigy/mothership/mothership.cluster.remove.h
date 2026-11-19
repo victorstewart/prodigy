@@ -605,6 +605,18 @@ static inline void mothershipBuildProdigyStateWipeCommand(const String& stateDBP
   mothershipBuildProdigyStateWipeCommand(stateDBPath, 0, command);
 }
 
+static inline void mothershipAppendEmptyRemoteRuntimeDirectoryCleanupCommand(String& command)
+{
+  // After detaching Prodigy's loop volume the backing filesystem can expose
+  // empty directories from earlier installs. Keep external mounts and data.
+  command.append(R"SH(
+if test -d /containers && test ! -L /containers && ! mountpoint -q /containers; then
+  rmdir /containers/storage /containers/store /containers 2>/dev/null || :;
+fi;
+rmdir /etc/systemd/system/prodigy.service.d 2>/dev/null || :;
+)SH"_ctv);
+}
+
 static inline void mothershipBuildRemoteProdigyUninstallCommand(const MothershipProdigyCluster& cluster, String& command)
 {
   String remoteProdigyPath = {};
@@ -693,6 +705,7 @@ static inline void mothershipBuildRemoteProdigyUninstallCommand(const Mothership
       durableParents.push_back(std::move(controlParent));
   }
   command.append("; "_ctv);
+  mothershipAppendEmptyRemoteRuntimeDirectoryCleanupCommand(command);
   mothershipAppendProdigyRemovalDurabilityBarrier(command, durableParents);
   command.append("systemctl daemon-reload || true; systemctl reset-failed prodigy || true"_ctv);
 }
