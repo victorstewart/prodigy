@@ -487,8 +487,9 @@ int main()
                        prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond &&
                    prodigyCrossClusterMasqueGatewayRuntimeFragment(
                        retainedTombstone, retainedTombstone[2].pairUUID,
-                       retainedTombstone[2].localMachineUUID) == 0,
-               "gateway_withdrawal_tombstone_retains_history_without_claiming_live_capacity");
+                       retainedTombstone[2].localMachineUUID) ==
+                       prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst,
+               "gateway_withdrawal_tombstone_retains_fragment_without_claiming_live_capacity");
   ProdigyCrossClusterMasqueGatewayAuthorityProjection overfullProjection = {};
   overfullProjection.authorities = retainedTombstone;
   suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
@@ -507,6 +508,29 @@ int main()
   establishedHigherPair.runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
   auto newLowerPair = gatewayAuthority(0x80eb, 0xA001, 0xE001, 0, 1, "mtbgplower"_ctv);
   newLowerPair.runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond;
+  auto legacyHigher = establishedHigherPair, legacyLower = newLowerPair;
+  legacyHigher.protocolVersion = legacyLower.protocolVersion = 3;
+  Vector<CrossClusterMasqueGatewayAuthority> oldLedger = {legacyHigher, legacyLower};
+  suite.expect(prodigyRestoreLegacyGatewayFragments(oldLedger) &&
+               oldLedger[0].runtimeFragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond &&
+               oldLedger[1].runtimeFragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst &&
+               oldLedger[0].protocolVersion == 4 && oldLedger[1].protocolVersion == 4,
+               "two_v3_active_pairs_keep_their_original_runtime_identities");
+  Vector<CrossClusterMasqueGatewayAuthority> mixedLedger = {legacyLower, establishedHigherPair};
+  suite.expect(prodigyRestoreLegacyGatewayFragments(mixedLedger) &&
+               mixedLedger[0].runtimeFragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond &&
+               mixedLedger[1].runtimeFragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst &&
+               prodigyRestoreLegacyGatewayFragments(mixedLedger),
+               "partial_v3_conversion_preserves_durable_v4_assignment");
+  auto terminalHigher = legacyHigher;
+  terminalHigher.state = CrossClusterMasqueGatewayState::withdrawn;
+  Vector<CrossClusterMasqueGatewayAuthority> retiredLedger = {terminalHigher, legacyLower};
+  suite.expect(prodigyRestoreLegacyGatewayFragments(retiredLedger) &&
+               retiredLedger[1].runtimeFragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst,
+               "terminal_v3_pair_does_not_consume_an_active_slot");
+  Vector<CrossClusterMasqueGatewayAuthority> duplicateLedger = {legacyHigher, legacyHigher};
+  suite.expect(!prodigyRestoreLegacyGatewayFragments(duplicateLedger),
+               "duplicate_active_legacy_pair_cannot_allocate_a_fragment");
   Vector<CrossClusterMasqueGatewayAuthority> reorderedPairs = {newLowerPair, establishedHigherPair};
   String persistedHigher = {};
   auto persistedHigherCopy = establishedHigherPair;
