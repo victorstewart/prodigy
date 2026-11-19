@@ -45351,6 +45351,8 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
           qualification.stage = ProdigyNametagQualificationCousinStage::arm;
           auto& qualificationSession = qualification.session;
           const auto& established = permissionBrain.cousinSessions.front();
+          const uint128_t establishedSessionUUID = established.record.sessionUUID;
+          const uint64_t establishedLeaseGeneration = established.leaseGeneration;
           qualificationSession.pairUUID = sessionRoute.pairUUID; qualificationSession.routeUUID = sessionRoute.routeUUID;
           qualificationSession.sourcePermissionUUID = established.record.sourcePermission.permissionUUID;
           qualificationSession.destinationPermissionUUID = established.record.destination.permission.permissionUUID;
@@ -45362,12 +45364,20 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
           qualificationSession.sourcePermissionAuthorityGeneration = established.record.sourcePermission.acceptedAuthorityGeneration;
           qualificationSession.successorRouteUUID = 0x9c61; qualificationSession.successorSourcePermissionUUID = 0x9c62;
           qualificationSession.successorRouteGeneration = sessionRoute.generation + 1;
+          // Keep an active but unrelated session ahead of the bound session. A
+          // session scan must identify the exact route before its expensive,
+          // live authority revalidation, then still revalidate the selected
+          // session before it can arm a transport request.
+          auto unrelated = established;
+          ++unrelated.record.route.authorizedRoute.routeUUID;
+          permissionBrain.cousinSessions.insert(permissionBrain.cousinSessions.begin(), unrelated);
           auto resolved = permissionBrain.nametagQualificationCousinTransportOperation(qualification);
           suite.expect(resolved.failure.empty() && resolved.memberRequestUUID &&
                            resolved.session.sourceContainerUUID == sourceApp.uuid &&
-                           resolved.session.sessionUUID == established.record.sessionUUID &&
-                           resolved.session.sessionGeneration == established.leaseGeneration,
-                       "qualification_transport_resolves_current_authenticated_source_session");
+                           resolved.session.sessionUUID == establishedSessionUUID &&
+                           resolved.session.sessionGeneration == establishedLeaseGeneration,
+                       "qualification_transport_skips_unrelated_session_before_revalidating_current_source_session");
+          permissionBrain.cousinSessions.erase(permissionBrain.cousinSessions.begin());
           auto boundQualification = resolved; boundQualification.response = false;
           selfMachine.neuron.wBuffer.clear();
           auto dispatchedQualification = permissionBrain.nametagQualificationCousinTransportOperation(boundQualification);
