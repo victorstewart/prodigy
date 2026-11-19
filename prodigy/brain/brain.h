@@ -25934,6 +25934,24 @@ public:
         }
         ApplicationConfig replayConfig = deployment->resourceConfigForContainer(container);
         ContainerPlan planToReplay = container->generatePlan(deployment->plan, deployment->nShardGroups, &replayConfig);
+        // ContainerView uses the ambient scheduling context to obtain this
+        // binding while constructing a normal launch. A stateUpload refresh is
+        // owned by this Brain directly, however, and can run after that
+        // ambient context has been cleared. Reconstruct the exact durable
+        // binding here rather than emitting a protocol-present but unbound
+        // global-writer bootstrap, which the Neuron decoder must reject.
+        if (deployment->plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter)
+        {
+          GlobalSingleWriterMembershipProjection membership = {};
+          if (!desiredGlobalSingleWriterMembership(deployment->plan.config.deploymentID(), membership) ||
+              !prodigyGlobalSingleWriterMembershipProjectionValid(membership) ||
+              !prodigyGlobalSingleWriterLocalMember(
+                  membership, deployment->plan.config.deploymentID(), container->uuid))
+          {
+            return reject("global single-writer membership is unavailable for container replay");
+          }
+          planToReplay.globalSingleWriterMembership = std::move(membership);
+        }
         if (planToReplay.fragment == 0)
         {
           return reject("container replay fragment is zero");

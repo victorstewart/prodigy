@@ -4299,6 +4299,113 @@ static void testGlobalSingleWriterEndpointReservations(TestSuite& suite)
   brain.machines.erase(&machine); thisBrain=previousBrain;
 }
 
+static void testGlobalSingleWriterStateUploadReplayUsesBrainMembership(TestSuite& suite)
+{
+  ScopedRing ring;
+  TestBrain brain = {};
+  BrainBase *previousBrain = thisBrain;
+  brain.brainConfig.clusterUUID = 17;
+  brain.brainConfig.datacenterFragment = 7;
+
+  Machine machine = {};
+  machine.uuid = 99;
+  machine.fragment = 0x12345;
+  machine.state = MachineState::healthy;
+  machine.runtimeReady = true;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, 10);
+  deployment.plan.config.versionID = 2026114201;
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::globalSingleWriter;
+  deployment.plan.stateful.neverShard = true;
+  deployment.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(10, 1);
+  deployment.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(10, 2);
+  deployment.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(10, 3);
+  deployment.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(10, 4);
+  deployment.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(10, 5);
+  deployment.nShardGroups = 1;
+
+  GlobalSingleWriterMembershipProjection membership = {};
+  membership.protocolVersion = GlobalSingleWriterMembershipProjection::version;
+  membership.membershipUUID = 100;
+  membership.operationUUID = 101;
+  membership.localClusterUUID = brain.brainConfig.clusterUUID;
+  membership.deploymentID = deployment.plan.config.deploymentID();
+  membership.generation = membership.expectedCommittedConfigIndex = 1;
+  membership.genesisMemberIDs = {1, 2, 3};
+  membership.highestAllocatedMemberID = 3;
+  for (uint64_t memberID = 1; memberID <= 3; ++memberID)
+  {
+    GlobalSingleWriterMember member = {};
+    member.memberID = memberID;
+    member.clusterUUID = membership.localClusterUUID;
+    member.containerUUID = 200 + memberID;
+    member.privateIPv6 = IPAddress(MeshNode::addressForFragment(
+        container_network_subnet6, brain.brainConfig.datacenterFragment, machine.fragment, uint8_t(80 + memberID)));
+    membership.members.push_back(member);
+  }
+  suite.require(prodigyGlobalSingleWriterCommittedConfigDigest(
+                    membership.membershipUUID, membership.deploymentID, membership.expectedCommittedConfigIndex,
+                    membership.members, membership.expectedCommittedConfigSHA256) &&
+                    prodigyGlobalSingleWriterMembershipProjectionValid(membership),
+                "truth_replay_fixture_has_durable_global_membership");
+  brain.masterAuthorityRuntimeState.globalSingleWriterMembershipProjections.push_back(membership);
+
+  ContainerView truth = {};
+  truth.uuid = membership.members.front().containerUUID;
+  truth.deploymentID = membership.deploymentID;
+  truth.applicationID = deployment.plan.config.applicationID;
+  truth.machine = &machine;
+  truth.fragment = membership.members.front().privateIPv6.v6[15];
+  truth.isStateful = true;
+  truth.state = ContainerState::scheduled;
+  truth.globalSingleWriterMemberID = membership.members.front().memberID;
+  truth.explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, 10, 0);
+  truth.subscriptions.insert_or_assign(
+      truth.explicitStatefulMeshRoles.sibling,
+      Subscription(truth.explicitStatefulMeshRoles.sibling, ContainerState::scheduled,
+                   ContainerState::destroying, SubscriptionNature::all));
+  deployment.containers.insert(&truth);
+  machine.containersByDeploymentID.insert_or_assign(membership.deploymentID, Vector<ContainerView *>{&truth});
+  brain.containers.insert_or_assign(truth.uuid, &truth);
+  brain.deployments.insert_or_assign(membership.deploymentID, &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+
+  // The normal scheduling context is absent when a replacement master asks a
+  // live Neuron for its next stateUpload. The raw ContainerView generator then
+  // has no authority source; the Brain-owned replay must supply it explicitly.
+  thisBrain = nullptr;
+  const ContainerPlan unbound = truth.generatePlan(deployment.plan, deployment.nShardGroups);
+  NeuronContainerBootstrap unboundBootstrap = {};
+  unboundBootstrap.plan = unbound;
+  String bytes = {};
+  BitseryEngine::serialize(bytes, unboundBootstrap);
+  NeuronContainerBootstrap decoded = {};
+  suite.expect(!BitseryEngine::deserializeSafe(bytes, decoded),
+               "truth_replay_without_brain_membership_is_rejected_by_bootstrap_codec");
+
+  Vector<String> replay = {};
+  String failure = {};
+  const bool accepted = brain.collectNeuronStateUploadBootstraps(&machine, replay, &failure) && replay.size() == 1 &&
+      BitseryEngine::deserializeSafe(replay.front(), decoded);
+  suite.expect(accepted && decoded.plan.globalSingleWriterMembership.membershipUUID == membership.membershipUUID &&
+                   prodigyGlobalSingleWriterLocalMember(decoded.plan.globalSingleWriterMembership,
+                                                        membership.deploymentID, truth.uuid),
+               "truth_replay_uses_brain_owned_global_membership_without_scheduler_context");
+
+  thisBrain = previousBrain;
+  brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+  brain.deployments.erase(membership.deploymentID);
+  brain.containers.erase(truth.uuid);
+  machine.containersByDeploymentID.erase(membership.deploymentID);
+  deployment.containers.erase(&truth);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+}
+
 static void testMalformedWriterModeRejectedBeforeAdmission(TestSuite& suite)
 {
   StreamingTestBrain brain = {};
@@ -48188,7 +48295,7 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char* only=getenv("PRODIGY_TEST_ONLY"); only && strcmp(only,"global-writer-reservations")==0) {
-    TestSuite suite; testGlobalSingleWriterEndpointReservations(suite);
+    TestSuite suite; testGlobalSingleWriterEndpointReservations(suite); testGlobalSingleWriterStateUploadReplayUsesBrainMembership(suite);
     std::printf("GLOBAL_WRITER_RESERVATIONS_RESULT passed=%d failed=%d\n",suite.passed,suite.failed);
     return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;
   }
@@ -49285,6 +49392,7 @@ int main(void)
   testReplicateMasterAuthorityRejectsClusterTakeover(suite);
   testSpinApplicationInvalidPlanUsesSingleTopicFrame(suite);
   testGlobalSingleWriterEndpointReservations(suite);
+  testGlobalSingleWriterStateUploadReplayUsesBrainMembership(suite);
   testMalformedWriterModeRejectedBeforeAdmission(suite);
   testSpinApplicationRejectsDuplicateNonTaskDeploymentIDWithoutMutation(suite);
   testSpinApplicationProgressAppendsAfterOkayFrame(suite);
