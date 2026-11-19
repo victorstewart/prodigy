@@ -121,6 +121,9 @@ enum class MothershipTopic : uint16_t {
   // Read-only inspection and narrowly fenced retirement of a dormant local
   // bundle recovery witness. Appended so older Brains fail closed.
   repairLocalBundleRecoveryWitness,
+  // Kept at its R123 ordinal: mixed peers must never decode this read-only
+  // discovery observation as a global-writer membership mutation.
+  pullCousinDiscoveryDiagnostic,
   // Desired-only global membership projection. This frame never grants a
   // writer or installs a committed application voting configuration.
   commitGlobalSingleWriterMembership,
@@ -272,6 +275,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "rearmRetainedStatefulDeployment";
     case MothershipTopic::repairLocalBundleRecoveryWitness:
       return "repairLocalBundleRecoveryWitness";
+    case MothershipTopic::pullCousinDiscoveryDiagnostic:
+      return "pullCousinDiscoveryDiagnostic";
     case MothershipTopic::commitGlobalSingleWriterMembership:
       return "commitGlobalSingleWriterMembership";
     case MothershipTopic::globalSingleWriterPlacement:
