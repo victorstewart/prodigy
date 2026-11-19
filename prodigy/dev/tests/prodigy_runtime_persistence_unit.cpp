@@ -1134,6 +1134,9 @@ static void testProductionOrdinarySnapshotBackpressureCoalesces(TestSuite& suite
     brain.persistLocalRuntimeStateAsync();
     brain.brainConfig.bootstrapSshUser.assign("coalesced-latest-snapshot"_ctv);
     brain.persistLocalRuntimeStateAsync();
+    suite.expect(exactReceipt && !exactReceiptDurable && snapshotWrites == 0 &&
+                     brain.testPersistentSnapshotBuildCount() == 0,
+                 "runtime_ordinary_snapshot_job_capacity_skips_snapshot_construction");
     releaseFillers = true;
 
     ring.tickAction = [&] {
@@ -1155,8 +1158,9 @@ static void testProductionOrdinarySnapshotBackpressureCoalesces(TestSuite& suite
 
     suite.expect(!ring.timedOut && exactReceipt && !exactReceiptDurable && retried &&
                      snapshotWrites == 1 && havePersistedBrainSnapshot &&
+                     brain.testPersistentSnapshotBuildCount() == 1 &&
                      persistedBrainSnapshot.brainConfig.bootstrapSshUser.equals("coalesced-latest-snapshot"_ctv),
-                 "runtime_ordinary_snapshot_backpressure_coalesces_latest_no_receipt_retry");
+                 "runtime_ordinary_snapshot_backpressure_coalesces_one_latest_snapshot_after_retry");
   }
   writer.reset();
   io->stop();
