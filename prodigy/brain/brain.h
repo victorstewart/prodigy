@@ -16736,10 +16736,26 @@ public:
       return ReplicatedContainerRuntimeStateApplyResult::deferred;
     }
     if (recoveringPersistedNeuronInventory && deployment->nShardGroups == 0)
-      for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
-        if (authority.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap &&
-            prodigyStatefulServingAuthorityMatchesShard(authority, deploymentID, plan.shardGroup))
-          deployment->nShardGroups = authority.initialAllMastersSeedBootstrap.nShardGroups;
+    {
+      GlobalSingleWriterMembershipProjection membership = {};
+      if (deployment->plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter &&
+          desiredGlobalSingleWriterMembership(deploymentID, membership) &&
+          prodigyGlobalSingleWriterMembershipProjectionValid(membership) &&
+          prodigyGlobalSingleWriterLocalMember(membership, deploymentID, state.plan.uuid))
+      {
+        // Global writer membership is the durable one-shard authority. It is
+        // separate from all-masters seed authority, so the latter cannot
+        // restore this counter during a cold inventory replay.
+        deployment->nShardGroups = 1;
+      }
+      else
+      {
+        for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
+          if (authority.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap &&
+              prodigyStatefulServingAuthorityMatchesShard(authority, deploymentID, plan.shardGroup))
+            deployment->nShardGroups = authority.initialAllMastersSeedBootstrap.nShardGroups;
+      }
+    }
     // Deployment mode is immutable plan authority; an older inventory plan
     // must not turn a protected stateful listener back into a stateless view.
     plan.isStateful = deployment->plan.isStateful;
@@ -26046,23 +26062,29 @@ public:
           return reject("recovered stateful whitehole bindings are unavailable");
         }
         ApplicationConfig replayConfig = deployment->resourceConfigForContainer(container);
-        ContainerPlan planToReplay = container->generatePlan(deployment->plan, deployment->nShardGroups, &replayConfig);
-        // ContainerView uses the ambient scheduling context to obtain this
-        // binding while constructing a normal launch. A stateUpload refresh is
-        // owned by this Brain directly, however, and can run after that
-        // ambient context has been cleared. Reconstruct the exact durable
-        // binding here rather than emitting a protocol-present but unbound
-        // global-writer bootstrap, which the Neuron decoder must reject.
-        if (deployment->plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter)
+        GlobalSingleWriterMembershipProjection membership = {};
+        const bool globalSingleWriter =
+            deployment->plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter;
+        if (globalSingleWriter &&
+            (!desiredGlobalSingleWriterMembership(deployment->plan.config.deploymentID(), membership) ||
+             !prodigyGlobalSingleWriterMembershipProjectionValid(membership) ||
+             !prodigyGlobalSingleWriterLocalMember(
+                 membership, deployment->plan.config.deploymentID(), container->uuid)))
         {
-          GlobalSingleWriterMembershipProjection membership = {};
-          if (!desiredGlobalSingleWriterMembership(deployment->plan.config.deploymentID(), membership) ||
-              !prodigyGlobalSingleWriterMembershipProjectionValid(membership) ||
-              !prodigyGlobalSingleWriterLocalMember(
-                  membership, deployment->plan.config.deploymentID(), container->uuid))
-          {
-            return reject("global single-writer membership is unavailable for container replay");
-          }
+          return reject("global single-writer membership is unavailable for container replay");
+        }
+        // A recovered global-writer deployment can temporarily report no
+        // scheduler target while its durable membership and container views
+        // are being re-attached.  Its validated admitted protocol has exactly
+        // one shard; do not serialize that transient zero into a bootstrap the
+        // Neuron rejects.
+        const uint32_t replayShardGroups = globalSingleWriter ? 1 : deployment->nShardGroups;
+        ContainerPlan planToReplay = container->generatePlan(deployment->plan, replayShardGroups, &replayConfig);
+        // State-upload replay owns its exact persisted membership rather than
+        // accepting a protocol-present but unbound projection from a stale
+        // scheduler view.  The Neuron decoder must reject the latter.
+        if (globalSingleWriter)
+        {
           planToReplay.globalSingleWriterMembership = std::move(membership);
         }
         if (planToReplay.fragment == 0)
