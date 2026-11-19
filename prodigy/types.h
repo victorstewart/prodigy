@@ -14292,9 +14292,14 @@ static inline bool prodigyCousinProtectedWormholePlanValid(const DeploymentPlan&
       prodigyWormholeRequiresPairAdmission(desired, wormhole.containerPort, wormhole.layer4);
 }
 
+static inline bool prodigyOrdinarySeedApplication(uint16_t app)
+{
+  return app == 2 || app == 3 || app == 4 || app == 5;
+}
+
 static inline bool prodigyCousinSourceContainerStateEligible(
     const ProdigyLocalCousinServicePermission& permission, ContainerState state,
-    bool runtimeReady, const StatefulTopology& topology)
+    bool runtimeReady, const StatefulTopology& topology, bool privateDatabasePeer = false)
 {
   if (!runtimeReady) return false;
   if (state == ContainerState::healthy) return true;
@@ -14302,8 +14307,12 @@ static inline bool prodigyCousinSourceContainerStateEligible(
       (state != ContainerState::scheduled && state != ContainerState::crashedRestarting)) return false;
   if (permission.purpose == ProdigyCousinServicePurpose::clientAuthority)
     return permission.localHalf == CousinRouteHalf::source;
-  if (permission.purpose != ProdigyCousinServicePurpose::sibling &&
-      permission.purpose != ProdigyCousinServicePurpose::seeding) return false;
+  const bool seedOrSibling = permission.purpose == ProdigyCousinServicePurpose::sibling || permission.purpose == ProdigyCousinServicePurpose::seeding;
+  const bool kvChangeStream = permission.purpose == ProdigyCousinServicePurpose::statefulCousin &&
+      (permission.localApplicationID == MeshRegistry::Hot::applicationID || permission.localApplicationID == MeshRegistry::Cold::applicationID);
+  if (privateDatabasePeer && topology.servingMode == StatefulTopologyServingMode::serve && permission.localHalf == CousinRouteHalf::source &&
+      prodigyOrdinarySeedApplication(permission.localApplicationID) && permission.localApplicationID == permission.peerApplicationID && (seedOrSibling || kvChangeStream)) return true;
+  if (!seedOrSibling) return false;
   return topology.servingMode == StatefulTopologyServingMode::catchupOnly ||
       (topology.servingMode == StatefulTopologyServingMode::applicationDataAuthority &&
        prodigyStatefulDataAuthorityValid(topology.dataAuthority) && !prodigyStatefulTopologyServesClients(topology));
@@ -14418,7 +14427,7 @@ static inline bool prodigyCousinPermissionContainerPlanMatches(
   if (!prodigyCousinServicePermissionGroupValid(permission, group, groups) ||
       service != prodigyCousinPermissionServiceForRoles(permission, plan.statefulMeshRoles)) return false;
   if (permission.localHalf == CousinRouteHalf::source ?
-      !prodigyCousinSourceContainerStateEligible(permission, plan.state, plan.runtimeReady, plan.statefulTopology) :
+      !prodigyCousinSourceContainerStateEligible(permission, plan.state, plan.runtimeReady, plan.statefulTopology, privateSession && plan.isStateful) :
       (plan.state != ContainerState::healthy || !plan.runtimeReady || !prodigyStatefulTopologyServesClients(plan.statefulTopology))) return false;
   if (permission.localHalf == CousinRouteHalf::source &&
       !prodigyCousinSourceSubscriptionMatches(permission, service, plan.subscriptions, plan.state)) return false;
