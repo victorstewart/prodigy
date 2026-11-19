@@ -41473,12 +41473,13 @@ public:
 
   bool app6PrivateTruthReceiptCurrent(const ProdigyApp6TruthMeshReceipt& receipt, NeuronView *neuron)
   {
+    CousinAuthorityTurn turn = {};
     return neuron && std::any_of(cousinSessions.begin(), cousinSessions.end(), [&](auto& session) {
       const auto& record = session.record;
       return session.sourceActivated && session.applicationIOGeneration == neuron->ioGeneration &&
           record.destination.permission.localApplicationID == MeshRegistry::Truth::applicationID &&
           prodigyApp6PrivateTruthReceiptMatchesSession(receipt, record, session.leaseGeneration) &&
-          cousinSessionLocalCurrent(session);
+          cousinSessionLocalCurrent(session, &turn);
     });
   }
 
@@ -41717,9 +41718,10 @@ public:
   bool nametagQualificationReplaySessionCurrent(const ProdigyNametagQualificationReplay& request)
   {
     const auto& s = request.session;
+    CousinAuthorityTurn turn = {};
     return std::any_of(cousinSessions.begin(), cousinSessions.end(), [&](const auto& candidate) {
       const auto& r = candidate.record; const auto& route = r.route.authorizedRoute;
-      return cousinSessionLocalCurrent(candidate) && (prodigyNametagQualificationReplayLocalHalf(request.store, request.targetSide) == CousinRouteHalf::source ? candidate.sourceActivated : candidate.destinationInstalled) &&
+      return (prodigyNametagQualificationReplayLocalHalf(request.store, request.targetSide) == CousinRouteHalf::source ? candidate.sourceActivated : candidate.destinationInstalled) &&
         route.routeUUID == s.routeUUID && route.generation == s.routeGeneration && route.pairUUID == s.pairUUID &&
         r.sourcePermission.permissionUUID == s.sourcePermissionUUID && r.destination.permission.permissionUUID == s.destinationPermissionUUID &&
         r.sourcePermission.acceptedAuthorityGeneration == s.sourcePermissionAuthorityGeneration &&
@@ -41727,7 +41729,8 @@ public:
         r.sourcePermission.localDeploymentID == s.sourceDeploymentID && r.destination.permission.localDeploymentID == s.destinationDeploymentID &&
         r.sourceShardGroup == request.shardGroup && r.destination.shardGroup == request.shardGroup &&
         r.sourceContainerUUID == s.sourceContainerUUID && r.destination.containerUUID == s.destinationContainerUUID &&
-        r.sessionUUID == s.sessionUUID && candidate.leaseGeneration >= s.sessionGeneration;
+        r.sessionUUID == s.sessionUUID && candidate.leaseGeneration >= s.sessionGeneration &&
+        cousinSessionLocalCurrent(candidate, &turn);
     });
   }
 
@@ -41762,15 +41765,17 @@ public:
       return reject("replay request has no active row-13 qualification");
     if (initial) {
       CousinSessionState *selected = nullptr;
+      CousinAuthorityTurn turn = {};
       for (auto& candidate : cousinSessions) {
         const auto& r = candidate.record; const auto& route = r.route.authorizedRoute;
-        if (!(localSourceHalf ? candidate.sourceActivated : candidate.destinationInstalled) || !cousinSessionLocalCurrent(candidate) ||
+        if (!(localSourceHalf ? candidate.sourceActivated : candidate.destinationInstalled) ||
             route.routeUUID != s.routeUUID || route.generation != s.routeGeneration || route.pairUUID != s.pairUUID ||
             r.sourcePermission.permissionUUID != s.sourcePermissionUUID || r.destination.permission.permissionUUID != s.destinationPermissionUUID ||
             r.sourcePermission.acceptedAuthorityGeneration != s.sourcePermissionAuthorityGeneration ||
             r.sourcePermission.localClusterUUID != s.sourceClusterUUID || r.destination.permission.localClusterUUID != s.destinationClusterUUID ||
             r.sourcePermission.localDeploymentID != s.sourceDeploymentID || r.destination.permission.localDeploymentID != s.destinationDeploymentID ||
-            r.sourceShardGroup != request.shardGroup || r.destination.shardGroup != request.shardGroup) continue;
+            r.sourceShardGroup != request.shardGroup || r.destination.shardGroup != request.shardGroup ||
+            !cousinSessionLocalCurrent(candidate, &turn)) continue;
         const uint128_t dataSource = localSourceHalf ? r.sourceContainerUUID : r.destination.containerUUID;
         const uint128_t dataTarget = localSourceHalf ? r.destination.containerUUID : r.sourceContainerUUID;
         if (!selected || prodigyNametagQualificationReplaySessionLess(dataSource, dataTarget, r.sessionUUID,
@@ -42014,9 +42019,10 @@ public:
       const auto& expected = request.session;
       CousinSessionState *selected = nullptr;
       std::set<uint128_t> sourceContainers = {};
+      CousinAuthorityTurn turn = {};
       for (auto& candidate : cousinSessions) {
         const auto& s = candidate.record; const auto& route = s.route.authorizedRoute;
-        if (!candidate.sourceActivated || !cousinSessionLocalCurrent(candidate) ||
+        if (!candidate.sourceActivated ||
             route.routeUUID != expected.routeUUID || route.generation != expected.routeGeneration ||
             route.pairUUID != expected.pairUUID || s.sourcePermission.permissionUUID != expected.sourcePermissionUUID ||
             s.destination.permission.permissionUUID != expected.destinationPermissionUUID ||
@@ -42024,7 +42030,8 @@ public:
             s.sourcePermission.localClusterUUID != expected.sourceClusterUUID ||
             s.destination.permission.localClusterUUID != expected.destinationClusterUUID ||
             s.sourcePermission.localDeploymentID != expected.sourceDeploymentID ||
-            s.destination.permission.localDeploymentID != expected.destinationDeploymentID) continue;
+            s.destination.permission.localDeploymentID != expected.destinationDeploymentID ||
+            !cousinSessionLocalCurrent(candidate, &turn)) continue;
         if (!sourceContainers.insert(s.sourceContainerUUID).second)
           return reject("qualification source container has multiple current route sessions");
         if (!selected || s.sourceContainerUUID < selected->record.sourceContainerUUID) selected = &candidate;
@@ -57392,11 +57399,11 @@ public:
           if (!captureReplicatedContainerRuntimeState(live->second, runtime) ||
               !prodigyStatefulServingRuntimeDigest(runtime, digest) || digest != cache->planSHA256) break;
           const auto& s = cache->request.session;
+          CousinAuthorityTurn turn = {};
           if (receipt.stage != ProdigyNametagQualificationReplayStage::release &&
               std::none_of(cousinSessions.begin(), cousinSessions.end(), [&](const auto& candidate) {
                 const auto& r = candidate.record; const auto& route = r.route.authorizedRoute;
-                return cousinSessionLocalCurrent(candidate) &&
-                    (prodigyNametagQualificationReplayLocalHalf(cache->request.store, cache->request.targetSide) == CousinRouteHalf::source ? candidate.sourceActivated : candidate.destinationInstalled) &&
+                return (prodigyNametagQualificationReplayLocalHalf(cache->request.store, cache->request.targetSide) == CousinRouteHalf::source ? candidate.sourceActivated : candidate.destinationInstalled) &&
                     route.routeUUID == s.routeUUID && route.generation == s.routeGeneration && route.pairUUID == s.pairUUID &&
                     r.sourcePermission.permissionUUID == s.sourcePermissionUUID && r.destination.permission.permissionUUID == s.destinationPermissionUUID &&
                     r.sourcePermission.acceptedAuthorityGeneration == s.sourcePermissionAuthorityGeneration &&
@@ -57404,7 +57411,8 @@ public:
                     r.sourcePermission.localDeploymentID == s.sourceDeploymentID && r.destination.permission.localDeploymentID == s.destinationDeploymentID &&
                     r.sourceShardGroup == cache->request.shardGroup && r.destination.shardGroup == cache->request.shardGroup &&
                     r.sourceContainerUUID == s.sourceContainerUUID && r.destination.containerUUID == s.destinationContainerUUID &&
-                    r.sessionUUID == s.sessionUUID && candidate.leaseGeneration >= s.sessionGeneration;
+                    r.sessionUUID == s.sessionUUID && candidate.leaseGeneration >= s.sessionGeneration &&
+                    cousinSessionLocalCurrent(candidate, &turn);
               })) break;
           if (!cache->receipt.ready && !receipt.targetSide && receipt.ready) {
             if (receipt.stage == ProdigyNametagQualificationReplayStage::query) {
