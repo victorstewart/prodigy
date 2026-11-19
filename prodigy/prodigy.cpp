@@ -925,6 +925,9 @@ class ProdigyBrain : public Brain {
   // admitted write that later reports false must remain distinguishable: it
   // can have failed I/O or its boot-state follow-up and is not retryable here.
   bool persistenceCompletionBackpressured = false;
+#ifdef PRODIGY_RUNTIME_PERSISTENCE_UNIT
+  uint32_t persistentSnapshotBuildCount = 0;
+#endif
   struct ExecPersistenceState { bool prepared = false, durable = false, closed = false; String failure; };
   std::shared_ptr<ExecPersistenceState> execPersistence = std::make_shared<ExecPersistenceState>();
 
@@ -1117,6 +1120,9 @@ public:
       const ClusterTopology *topologyOverride = nullptr,
       const BrainConfig *brainConfigOverride = nullptr)
   {
+#ifdef PRODIGY_RUNTIME_PERSISTENCE_UNIT
+    ++persistentSnapshotBuildCount;
+#endif
     prodigyRuntimeTrace(
         "prodigy persist snapshot-build-begin topologyOverride=%d havePersistedBrainSnapshot=%d bootTopology=%zu machines=%zu brains=%zu\n",
         int(topologyOverride != nullptr),
@@ -1728,6 +1734,11 @@ public:
   ProdigyBrain(ProdigyHostControlNetwork& network, std::shared_ptr<ProdigyPersistentStateWriter> writer)
       : hostControlNetwork(network), persistentWriter(std::move(writer)), runtimePersistenceStarted(true)
   {}
+
+  uint32_t testPersistentSnapshotBuildCount() const
+  {
+    return persistentSnapshotBuildCount;
+  }
 #endif
 
   explicit ProdigyBrain(ProdigyHostControlNetwork& hostControlNetwork)
