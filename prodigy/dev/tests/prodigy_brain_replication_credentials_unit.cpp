@@ -4369,7 +4369,7 @@ static void testGlobalSingleWriterStateUploadReplayUsesBrainMembership(TestSuite
       Subscription(truth.explicitStatefulMeshRoles.sibling, ContainerState::scheduled,
                    ContainerState::destroying, SubscriptionNature::all));
   deployment.containers.insert(&truth);
-  machine.containersByDeploymentID.insert_or_assign(membership.deploymentID, Vector<ContainerView *>{&truth});
+  machine.containersByDeploymentID.insert(membership.deploymentID, &truth);
   brain.containers.insert_or_assign(truth.uuid, &truth);
   brain.deployments.insert_or_assign(membership.deploymentID, &deployment);
   brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
