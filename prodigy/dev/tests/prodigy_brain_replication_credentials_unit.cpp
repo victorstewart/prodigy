@@ -45768,6 +45768,10 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
           permissionBrain.brainHandler(peer, buildBrainMessage(capabilityFrame, BrainTopic::acknowledgeCapabilities,
               uint64_t(2 | 32 | 64 | 256 | 512 | 1024 | 8192 | 32768 | 65536 | 524288)));
         }
+        // Capability acknowledgement advances the durable authority envelope.
+        // This fixture has no async persistence driver, so complete that
+        // owner before asking the peers to acknowledge its new digest.
+        permissionBrain.finishRuntimePersistence(true);
         suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
                       "federated_runtime_qualifies_v3_permission_and_federation_carrier_quorum");
         // A federated pair may already be present when a distinct ordinary
