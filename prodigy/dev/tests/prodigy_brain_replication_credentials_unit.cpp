@@ -36231,6 +36231,57 @@ static void testBundleCheckpointCapturesOnlyAcknowledgedNeuronInventory(TestSuit
                  "normal_state_upload_replay_preserves_scheduled_mesh_identity");
   }
 
+  // A stale global-single-writer view whose durable membership projection has
+  // not reached this Brain serializes an incomplete membership envelope.  The
+  // stateUpload projection must still fail closed, but its diagnostic must
+  // identify the exact local deployment and container rather than collapsing
+  // this case into the old ambiguous identity error.
+  const DeploymentPlan ordinaryDeploymentPlan = deployment.plan;
+  const bool ordinaryStateful = uploaded.isStateful;
+  const uint32_t ordinaryShardGroup = uploaded.shardGroup;
+  const uint32_t ordinaryShardGroups = deployment.nShardGroups;
+  Brain *previousBrain = thisBrain;
+  thisBrain = &brain;
+  seedStatefulDeployRequestPlan(deployment.plan, deploymentPlan.config.applicationID);
+  deployment.plan.config.versionID = deploymentPlan.config.versionID;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::globalSingleWriter;
+  deployment.plan.stateful.neverShard = true;
+  deployment.nShardGroups = 1;
+  uploaded.isStateful = true;
+  uploaded.shardGroup = 0;
+  Vector<String> malformedGlobalReplay = {};
+  String malformedGlobalFailure = {};
+  const bool malformedGlobalRejected =
+      !brain.collectNeuronStateUploadBootstraps(&machine, malformedGlobalReplay, &malformedGlobalFailure);
+  suite.expect(malformedGlobalRejected && malformedGlobalReplay.empty() &&
+                   std::string(malformedGlobalFailure.c_str()).find("invalid-serialization") != std::string::npos &&
+                   std::string(malformedGlobalFailure.c_str()).find("deployment=") != std::string::npos &&
+                   std::string(malformedGlobalFailure.c_str()).find("container=") != std::string::npos,
+               "normal_state_upload_replay_reports_incomplete_global_membership_serialization");
+  deployment.plan = ordinaryDeploymentPlan;
+  deployment.nShardGroups = ordinaryShardGroups;
+  uploaded.isStateful = ordinaryStateful;
+  uploaded.shardGroup = ordinaryShardGroup;
+  thisBrain = previousBrain;
+
+  // A duplicated local projection continues to fail closed; the diagnostic
+  // now distinguishes it from malformed plans and records both deployment
+  // identities.
+  ContainerView duplicate = uploaded;
+  duplicate.machine = &machine;
+  deployment.containers.insert(&duplicate);
+  machine.upsertContainerIndexEntry(deploymentID, &duplicate);
+  Vector<String> duplicateReplay = {};
+  String duplicateFailure = {};
+  const bool duplicateRejected =
+      !brain.collectNeuronStateUploadBootstraps(&machine, duplicateReplay, &duplicateFailure);
+  suite.expect(duplicateRejected && duplicateReplay.empty() &&
+                   std::string(duplicateFailure.c_str()).find("duplicate-uuid") != std::string::npos &&
+                   std::string(duplicateFailure.c_str()).find("firstDeployment=") != std::string::npos,
+               "normal_state_upload_replay_reports_duplicate_container_identity");
+  deployment.containers.erase(&duplicate);
+  machine.removeContainerIndexEntry(deploymentID, &duplicate);
+
   brain.noteMasterAuthorityTransitionSentToPeer(&peer, brain.masterAuthorityRuntimeState, currentDigest);
   brain.acknowledgeMasterAuthorityTransition(&peer, acknowledgement(brain.masterAuthorityRuntimeState.generation));
   suite.expect(brain.prepareLocalBundleExecRecovery() == false &&
