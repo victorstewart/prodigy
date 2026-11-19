@@ -11332,21 +11332,32 @@ private:
     }
     if (!acknowledged) {
       ProdigyPairPrivateBGPSecretWithdrawalResponse command = {}; command.scope = scope;
-      ProdigyPairPrivateBGPSecretWithdrawalResponse queued = {}; String clusterName = cluster.name;
-      if (!configureControlTarget(clusterName.c_str(), &failure) || !requestTopicRoundTrip(MothershipTopic::withdrawCrossClusterPrivateBGPSecret, command, queued, failure) ||
-          queued.protocolVersion != ProdigyPairPrivateBGPSecretWithdrawalResponse::version || !queued.success || !queued.acknowledged) {
-        if (failure.empty()) failure.assign("cross-cluster private BGP withdrawal command was rejected"_ctv); return false;
-      }
       ProdigyCrossClusterPrivateBGPWithdrawalReceiptQuery query = {}; query.scope = scope;
       bool received = false;
-      for (unsigned attempt = 0; attempt < 30; ++attempt) {
-        ProdigyCrossClusterPrivateBGPWithdrawalReceiptResponse receipt = {}; clusterName = cluster.name;
-        if (!configureControlTarget(clusterName.c_str(), &failure) || !requestTopicRoundTrip(MothershipTopic::pullCrossClusterPrivateBGPWithdrawalReceipt, query, receipt, failure)) return false;
-        if (receipt.protocolVersion != ProdigyCrossClusterPrivateBGPWithdrawalReceiptResponse::version || !receipt.success) {
-          if (failure.empty()) failure.assign("cross-cluster private BGP withdrawal receipt query was rejected"_ctv); return false;
+      // Neuron retains a pending fallback removal when its first terminal
+      // withdrawal cannot yet converge.  Reissue only this same fully-fenced
+      // terminal scope: an authority transition or any rejected command still
+      // fails closed instead of widening a retirement operation.
+      for (unsigned commandAttempt = 0; commandAttempt < 3 && !received; ++commandAttempt) {
+        ProdigyPairPrivateBGPSecretWithdrawalResponse queued = {}; String clusterName = cluster.name;
+        if (!configureControlTarget(clusterName.c_str(), &failure) ||
+            !requestTopicRoundTrip(MothershipTopic::withdrawCrossClusterPrivateBGPSecret, command, queued, failure) ||
+            queued.protocolVersion != ProdigyPairPrivateBGPSecretWithdrawalResponse::version ||
+            !queued.success || !queued.acknowledged) {
+          if (failure.empty()) failure.assign("cross-cluster private BGP withdrawal command was rejected"_ctv);
+          return false;
         }
-        if (receipt.found && prodigyPairPrivateBGPSecretScopeEqual(receipt.receipt, scope)) { received = true; break; }
-        ::usleep(100'000);
+        for (unsigned receiptAttempt = 0; receiptAttempt < 30; ++receiptAttempt) {
+          ProdigyCrossClusterPrivateBGPWithdrawalReceiptResponse receipt = {}; clusterName = cluster.name;
+          if (!configureControlTarget(clusterName.c_str(), &failure) ||
+              !requestTopicRoundTrip(MothershipTopic::pullCrossClusterPrivateBGPWithdrawalReceipt, query, receipt, failure)) return false;
+          if (receipt.protocolVersion != ProdigyCrossClusterPrivateBGPWithdrawalReceiptResponse::version || !receipt.success) {
+            if (failure.empty()) failure.assign("cross-cluster private BGP withdrawal receipt query was rejected"_ctv);
+            return false;
+          }
+          if (receipt.found && prodigyPairPrivateBGPSecretScopeEqual(receipt.receipt, scope)) { received = true; break; }
+          ::usleep(100'000);
+        }
       }
       if (!received) { failure.assign("timed out waiting for exact cross-cluster private BGP withdrawal receipt"_ctv); return false; }
       bool deleted = false;
