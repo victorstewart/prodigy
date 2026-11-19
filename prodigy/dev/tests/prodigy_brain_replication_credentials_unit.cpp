@@ -45755,6 +45755,17 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         const auto savedCarrierGeneration = selfMachine.neuron.clusterPairProjectionGeneration;
         const auto savedCarrierFingerprint = selfMachine.neuron.clusterPairProjectionFingerprint;
         const auto savedCarrierAcknowledgedFingerprint = selfMachine.neuron.clusterPairProjectionAcknowledgedFingerprint;
+        auto settleCurrentAuthority = [&]() {
+          String serialized = {}, digest = {};
+          permissionBrain.holdRuntimePersistence = true;
+          const bool serializedCurrent = permissionBrain.serializeCurrentMasterAuthorityTransition(serialized, digest);
+          const bool pending = !permissionBrain.pendingRuntimePersistence.empty();
+          permissionBrain.finishRuntimePersistence(true);
+          permissionBrain.holdRuntimePersistence = false;
+          return serializedCurrent && pending && permissionBrain.masterAuthorityRuntimeStateDurable &&
+              permissionBrain.durableMasterAuthorityRuntimeStateGeneration == permissionBrain.masterAuthorityRuntimeState.generation &&
+              permissionBrain.masterAuthorityPersistencePending == 0;
+        };
         // Federation is an explicit v5 enrollment and v4 projection carrier.
         // Keep the surrounding v1/v2 discovery fixture intact by changing the
         // carrier only inside this controller-offline exercise.
@@ -45768,10 +45779,11 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
           permissionBrain.brainHandler(peer, buildBrainMessage(capabilityFrame, BrainTopic::acknowledgeCapabilities,
               uint64_t(2 | 32 | 64 | 256 | 512 | 1024 | 8192 | 32768 | 65536 | 524288)));
         }
-        // Capability acknowledgement advances the durable authority envelope.
-        // This fixture has no async persistence driver, so complete that
-        // owner before asking the peers to acknowledge its new digest.
-        permissionBrain.finishRuntimePersistence(true);
+        // Capability acknowledgement changes the reflected authority state.
+        // Settle the same asynchronous owner production uses before the
+        // fixture asks peers to acknowledge its new digest.
+        suite.require(settleCurrentAuthority(),
+                      "federated_runtime_settles_capability_authority_before_quorum_ack");
         suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
                       "federated_runtime_qualifies_v3_permission_and_federation_carrier_quorum");
         // A federated pair may already be present when a distinct ordinary
@@ -45804,7 +45816,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         permissionBrain.masterAuthorityRuntimeState.clusterPairEnrollmentOperations.push_back(ordinaryOperation);
         ProdigyLocalClusterPairControlProjection mixedProjection = {};
         String mixedFingerprint = {};
-        suite.expect(acknowledgeCurrent(permissionBrain, permissionPeerA) &&
+        suite.expect(settleCurrentAuthority() && acknowledgeCurrent(permissionBrain, permissionPeerA) &&
                          permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, mixedProjection, mixedFingerprint) &&
                          mixedProjection.protocolVersion == ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion &&
                          mixedProjection.privateDiscoveryStatuses.size() == 1 && mixedProjection.credentials.size() == mixedCredentialCount,
@@ -45815,7 +45827,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         activatedOrdinaryOperation.privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::active;
         activatedOrdinaryOperation.privateDiscoveryTransitionGeneration = permissionBrain.masterAuthorityRuntimeState.generation;
         mixedProjection = {}; mixedFingerprint.clear();
-        suite.expect(acknowledgeCurrent(permissionBrain, permissionPeerA) &&
+        suite.expect(settleCurrentAuthority() && acknowledgeCurrent(permissionBrain, permissionPeerA) &&
                          permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, mixedProjection, mixedFingerprint) &&
                          mixedProjection.protocolVersion == ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion &&
                          mixedProjection.privateDiscoveryStatuses.size() == 2 && mixedProjection.credentials.size() == mixedCredentialCount &&
@@ -45829,7 +45841,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
                      "federated_runtime_keeps_v4_aggregate_for_later_private_pair");
         permissionBrain.masterAuthorityRuntimeState.clusterPairEnrollments = savedMixedPairEnrollments;
         permissionBrain.masterAuthorityRuntimeState.clusterPairEnrollmentOperations = savedMixedPairOperations;
-        suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+        suite.require(settleCurrentAuthority() && acknowledgeCurrent(permissionBrain, permissionPeerA),
                       "federated_runtime_restores_single_pair_authority_after_mixed_projection");
         constexpr uint16_t federationApplicationID = MeshRegistry::Hot::applicationID;
         live.plan.config.applicationID = federationApplicationID;
@@ -45848,7 +45860,8 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         selfMachine.neuron.clusterPairProjectionVersion = ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion;
         ProdigyLocalClusterPairControlProjection federationProjection = {};
         String federationFingerprint = {};
-        suite.require(permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, federationProjection, federationFingerprint),
+        suite.require(settleCurrentAuthority() &&
+                      permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, federationProjection, federationFingerprint),
                       "federated_runtime_builds_negotiated_v4_carrier_projection");
         selfMachine.neuron.clusterPairProjectionGeneration = federationProjection.committedAuthorityGeneration;
         selfMachine.neuron.clusterPairProjectionFingerprint = federationFingerprint;
@@ -45883,7 +45896,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         readinessBytes.clear(); readinessFrame.clear(); BitseryEngine::serialize(readinessBytes, bgp);
         permissionBrain.neuronHandler(&selfMachine.neuron, buildNeuronMessage(readinessFrame,
             NeuronTopic::crossClusterPrivateBGPReadinessReceipt, readinessBytes));
-        suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+        suite.require(settleCurrentAuthority() && acknowledgeCurrent(permissionBrain, permissionPeerA),
                       "federated_runtime_qualifies_ready_private_gateway_authority");
         ProdigyCousinDiscoverySnapshot localFederated = {};
         suite.require(permissionBrain.buildCousinDiscoverySnapshot(cacheCredential.pairUUID, localFederated, true) &&
