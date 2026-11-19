@@ -35,7 +35,11 @@ inline bool Brain::collectFederatedWorkloads(Vector<ProdigyFederatedWorkloadAdve
         if (deployment->state == DeploymentState::waitingToDeploy && !deployment->nTarget()) continue;
         break;
       }
-      if (deployment != head && (!hasInventory || !admitted)) break;
+      // A target-zero queued successor can retain a materialized predecessor
+      // while recovery has not restored derived grants. The predecessor's
+      // exact inventory and canonical plan must remain advertised, or
+      // reconciliation cannot derive the grant that resumes seeding.
+      if (deployment != head && !hasInventory) break;
       if (shardGroups >= nStatefulServiceGroupSlots - 1 || (plan.stateful.neverShard && shardGroups != 1)) return false;
 
       ProdigyFederatedWorkloadAdvertisement ad = {};
@@ -75,6 +79,7 @@ inline bool Brain::appendFederatedDiscovery(ProdigyCousinDiscoverySnapshot& snap
   if (!collectFederatedWorkloads(snapshot.workloads)) return false;
   const auto now = Time::now<TimeResolution::ms>();
   snapshot.protocolVersion = ProdigyCousinDiscoverySnapshot::federationVersion;
+  Vector<const CousinRouteRecord *> withdrawals = {};
   for (const auto& route : masterAuthorityRuntimeState.cousinRoutes) {
     if (route.pairUUID != snapshot.pairUUID || route.sourceClusterUUID != brainConfig.clusterUUID ||
         route.destinationClusterUUID != snapshot.peerClusterUUID) continue;
@@ -86,10 +91,15 @@ inline bool Brain::appendFederatedDiscovery(ProdigyCousinDiscoverySnapshot& snap
     if (!cousinRouteTerminal(route) && (!localCousinServicePermissionMatchesCurrentLivePlan(*source) ||
         route.keyEpoch != snapshot.keyEpoch || route.rootGeneration != snapshot.rootGeneration)) continue;
     if (route.expiresAtMs <= now || !prodigyCousinDiscoveryRouteOfferValid(snapshot, route)) continue;
+    if (cousinRouteTerminal(route)) {
+      withdrawals.push_back(&route);
+      continue;
+    }
     if (snapshot.routeOffers.size() == ProdigyCousinDiscoveryMaximumRouteOffers) return false;
     snapshot.routeOffers.push_back(route);
   }
-  return prodigyCousinDiscoverySnapshotValid(snapshot);
+  return prodigyAppendCousinDiscoveryWithdrawals(snapshot, withdrawals, uint64_t(now) / 2000) &&
+      prodigyCousinDiscoverySnapshotValid(snapshot);
 }
 
 // An elected Brain submits only its own half to the same durable validators

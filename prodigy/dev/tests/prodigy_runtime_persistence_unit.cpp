@@ -1169,6 +1169,97 @@ static void testProductionOrdinarySnapshotBackpressureCoalesces(TestSuite& suite
   havePersistedBrainSnapshot = false;
 }
 
+static void testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(TestSuite& suite)
+{
+  PersistenceRing ring;
+  ScopedPersistentRoot root;
+  ProdigyPersistentStateStore store(root.path);
+  auto io = ProdigyArtifactIO::startOwned();
+  suite.expect(io != nullptr, "runtime_local_recovery_backpressure_worker_starts");
+  if (!io) return;
+
+  std::atomic<bool> releaseFillers = false;
+  std::atomic<uint32_t> snapshotWrites = 0;
+  auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io,
+      [&](auto& backing, auto& request) {
+        if (!request.writeSnapshot) return;
+        ++snapshotWrites;
+        request.result.snapshotDurable = backing.saveBrainSnapshot(request.snapshot, &request.result.failure);
+        request.result.durable = request.result.snapshotDurable;
+        if (request.result.snapshotDurable)
+          request.result.bootStateDurable = backing.saveBootState(request.bootState, &request.result.failure);
+      });
+  persistentLocalBrainState = {};
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+  ProdigyHostControlNetwork network;
+  uint32_t fillersCompleted = 0;
+  bool completionCalled = false, recoveryDurable = false, retryDispatched = false;
+  {
+    ProdigyBrain brain(network, writer);
+    brain.brainConfig.clusterUUID = 0xA5520001ULL;
+    brain.brainConfig.bootstrapSshUser.assign("recovery-admission-retry"_ctv);
+    brain.weAreMaster = true;
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+    Machine machine = {};
+    machine.uuid = 0xA5520002ULL;
+    machine.state = MachineState::healthy;
+    machine.runtimeReady = true;
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+    brain.persistedMachineInventoryUploaded.insert(machine.uuid);
+    brain.persistedMachineStateUploadPlansByMachine.insert_or_assign(machine.uuid, Vector<String> {});
+    for (uint32_t index = 0; index < ProdigyArtifactIO::maximumJobs; ++index)
+    {
+      const bool admitted = io->submit(1,
+          [&] { while (!releaseFillers.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); },
+          [&] { ++fillersCompleted; },
+          [&](std::exception_ptr) { Ring::exit = true; });
+      suite.expect(admitted, "runtime_local_recovery_backpressure_fills_artifact_slots");
+    }
+    brain.prepareLocalBundleExecRecoveryAsync([&](bool durable) {
+      completionCalled = true;
+      recoveryDurable = durable;
+    });
+    suite.expect(!completionCalled && brain.updateSelfMachineRecoveryWitnesses.empty() &&
+                     brain.updateSelfWorkerFailure.empty(),
+                 "runtime_local_recovery_backpressure_defers_without_terminal_failure");
+    releaseFillers = true;
+    ring.tickAction = [&] {
+      if (fillersCompleted == ProdigyArtifactIO::maximumJobs)
+      {
+        retryDispatched = true;
+        brain.retryDeferredPersistenceBackpressureContinuations();
+      }
+      if (retryDispatched && completionCalled) { Ring::exit = true; return; }
+      ring.armTick(1);
+    };
+    ring.armTick(1);
+    ring.armDeadline(3000);
+    Ring::start();
+    suite.expect(!ring.timedOut && retryDispatched && completionCalled && recoveryDurable &&
+                     snapshotWrites == 1 && brain.recoveringPersistedNeuronInventory &&
+                     brain.updateSelfWorkerFailure.empty(),
+                 "runtime_local_recovery_backpressure_retries_durable_checkpoint");
+    brain.persistedMachineStateUploadPlansByMachine.erase(machine.uuid);
+    brain.persistedMachineInventoryUploaded.erase(machine.uuid);
+    brain.machinesByUUID.erase(machine.uuid);
+    brain.machines.erase(&machine);
+  }
+  writer.reset();
+  io->stop();
+  ring.drainStoppedIO();
+  io.reset();
+  (void)network.shutdown();
+  store.close();
+  persistentLocalBrainState = {};
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+}
+
 static ClusterTopology runtimePersistenceTopology(uint64_t version, uint128_t uuid)
 {
   ClusterTopology topology = {};
@@ -2805,6 +2896,99 @@ static void testNeuronForwardsFirstPairEpochProposalOnlyOnCurrentAuthorizedChann
   ::close(stream.fd); stream.fd = -1;
 }
 
+static void testNeuronDiscoveryReceiptRetriesAcrossBrainBackpressure(TestSuite& suite)
+{
+  constexpr uint128_t neuronUUID = uint128_t(0x72f1), brainUUID = uint128_t(0x72f2), remoteNodeUUID = uint128_t(0x72f3);
+  PersistenceRing ring = {};
+  (void)ring;
+  ProjectionReceiptTestNeuron neuron = {};
+  NeuronBrainControlStream stream = {};
+  ProdigyTransportTLSStream remote = {};
+  const auto credentials = projectionCredentialBootstrap(neuronUUID, brainUUID, 10);
+  reserveProjectionTransport(stream);
+  reserveProjectionTransport(remote);
+  const bool authenticated = beginProjectionBrainControlTransport(neuron, stream, remote, credentials);
+  suite.expect(authenticated, "runtime_discovery_retry_uses_authenticated_control_stream");
+  if (!authenticated) return;
+  stream.connected = true;
+  stream.tlsPeerVerified = true;
+  stream.tlsPeerUUID = brainUUID;
+  stream.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  neuron.brain = &stream;
+  ProdigyLocalClusterPairControlProjection remoteProjection = {};
+  const bool projectionBuilt = buildRuntimePairControlProjections(neuronUUID, remoteNodeUUID,
+      neuron.clusterPairControlProjection, remoteProjection);
+  neuron.pairControlRuntime = std::make_unique<SwitchboardPairControlRuntime>();
+
+  ProdigyCousinDiscoveryReceipt receipt = {};
+  receipt.localEndpoint = runtimePairControlEndpoint(uint128_t(0x7101), neuronUUID, "fd00:ffff:1234::1");
+  receipt.remoteEndpoint = runtimePairControlEndpoint(uint128_t(0x7201), remoteNodeUUID, "fd00:ffff:1234::2");
+  receipt.wireEpoch = 1;
+  receipt.projectionGeneration = neuron.clusterPairControlProjection.committedAuthorityGeneration;
+  receipt.connectionID = 0x72f4;
+  receipt.sequence = 1;
+  receipt.snapshot.protocolVersion = ProdigyCousinDiscoverySnapshot::federationVersion;
+  receipt.snapshot.pairUUID = uint128_t(0x72a1);
+  receipt.snapshot.sourceClusterUUID = receipt.remoteEndpoint.clusterUUID;
+  receipt.snapshot.peerClusterUUID = receipt.localEndpoint.clusterUUID;
+  receipt.snapshot.rootGeneration = 1;
+  receipt.snapshot.keyEpoch = receipt.wireEpoch;
+  receipt.snapshot.authorityGeneration = receipt.projectionGeneration;
+
+  stream.pendingSend = true;
+  neuron.forwardCousinDiscoveryReceipt(receipt);
+  const bool busyQueued = projectionBuilt && neuron.cousinDiscoveryReceiptPendings.size() == 1 && stream.wBuffer.empty();
+
+  auto withdrawal = receipt;
+  withdrawal.sequence = 2;
+  withdrawal.withdrawn = true;
+  neuron.forwardCousinDiscoveryReceipt(withdrawal);
+  const bool withdrawalCoalesced = neuron.cousinDiscoveryReceiptPendings.size() == 1 &&
+      neuron.cousinDiscoveryReceiptPendings.front().withdrawn &&
+      neuron.cousinDiscoveryReceiptPendings.front().sequence == withdrawal.sequence;
+
+  auto staleActive = receipt;
+  staleActive.sequence = withdrawal.sequence;
+  neuron.forwardCousinDiscoveryReceipt(staleActive);
+  auto priorIncarnation = receipt;
+  priorIncarnation.connectionID--;
+  priorIncarnation.sequence = withdrawal.sequence + 1;
+  neuron.forwardCousinDiscoveryReceipt(priorIncarnation);
+  const bool staleReplayRetainedWithdrawal = neuron.cousinDiscoveryReceiptPendings.size() == 1 &&
+      neuron.cousinDiscoveryReceiptPendings.front().withdrawn &&
+      neuron.cousinDiscoveryReceiptPendings.front().connectionID == withdrawal.connectionID &&
+      neuron.cousinDiscoveryReceiptPendings.front().sequence == withdrawal.sequence;
+
+  stream.pendingSend = false;
+  neuron.flushCousinDiscoveryReceipts();
+  // queueSend submits the frame to Ring immediately, so this fixture cannot
+  // safely inspect the consumed write buffer. The preceding coalescing check
+  // proves its exact terminal payload; this observes the real send admission.
+  const bool drainedWithdrawal = stream.pendingSend && stream.queuedSendOutstandingBytes() != 0 &&
+      neuron.cousinDiscoveryReceiptPendings.empty();
+
+  stream.wBuffer.clear();
+  stream.pendingSend = true;
+  auto replacement = receipt;
+  replacement.connectionID++;
+  replacement.sequence = 1;
+  neuron.forwardCousinDiscoveryReceipt(replacement);
+  ++stream.ioGeneration;
+  stream.pendingSend = false;
+  neuron.flushCousinDiscoveryReceipts();
+  const bool supersededDiscarded = neuron.cousinDiscoveryReceiptPendings.empty() && stream.wBuffer.empty();
+
+  suite.expect(busyQueued, "runtime_discovery_retry_queues_valid_receipt_while_brain_busy");
+  suite.expect(withdrawalCoalesced, "runtime_discovery_retry_replaces_busy_active_receipt_with_withdrawal");
+  suite.expect(staleReplayRetainedWithdrawal, "runtime_discovery_retry_rejects_stale_replay_after_withdrawal");
+  suite.expect(drainedWithdrawal, "runtime_discovery_retry_drains_queued_withdrawal_after_send");
+  suite.expect(supersededDiscarded, "runtime_discovery_retry_discards_pending_receipt_after_brain_incarnation_changes");
+  neuron.pairControlRuntime.reset();
+  neuron.brain = nullptr;
+  ::close(stream.fd);
+  stream.fd = -1;
+}
+
 static void testClusterPairRuntimeRequiresFreshDurableProjectionAfterRestart(TestSuite& suite)
 {
   if (const char *enabled = std::getenv("PRODIGY_TEST_PAIR_CONTROL_RING");
@@ -2995,6 +3179,13 @@ int main(void)
     return suite.failed == 0 ? 0 : 1;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "local-recovery-backpressure") == 0)
+  {
+    testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(suite);
+    std::printf("LOCAL_RECOVERY_BACKPRESSURE_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? 0 : 1;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "materialized-recovery-historical-cull") == 0)
   {
     testDurableMaterializedRecoveryHistoricalCull(suite);
@@ -3013,6 +3204,12 @@ int main(void)
     return suite.failed == 0 ? 0 : 1;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "discovery-retry-backpressure") == 0)
+  {
+    testNeuronDiscoveryReceiptRetriesAcrossBrainBackpressure(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "writer-schema-detachment") == 0)
   {
     testPersistentWriterPreservesTransportLifecycleSchema(suite);
@@ -3021,6 +3218,7 @@ int main(void)
   }
   testProductionUpdateProgressDefersReentrantPersistenceUntilArtifactLeaseReleases(suite);
   testLocalBundleRecoveryDefersCheckpointUntilArtifactLeaseReleases(suite);
+  testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(suite);
   testAuthenticatedStateUploadInventoryDiagnostics(suite);
   testVolatileStatelessPlannerReservationRecoveryBarrier(suite);
   testFollowerMetricIngestionTrimsBeforePersistence(suite);

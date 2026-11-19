@@ -11055,10 +11055,10 @@ private:
     }
   }
 
-  void persistClusterRefreshSuccess(MothershipProdigyCluster& cluster)
+  void persistClusterRefreshSuccess(MothershipProdigyCluster& cluster, const ClusterTopology *observed)
   {
     cluster.lastRefreshMs = Time::now<TimeResolution::ms>();
-    cluster.lastRefreshFailure.clear();
+    mothershipApplyObservedClusterTopology(cluster, observed);
 
     String persistFailure;
     MothershipClusterRegistry clusterRegistry = openClusterRegistry();
@@ -13261,14 +13261,7 @@ private:
 
     if (hasStoredClusterTarget)
     {
-      if (report.hasTopology)
-      {
-        persistClusterTopology(storedCluster, report.topology);
-      }
-      else
-      {
-        persistClusterRefreshSuccess(storedCluster);
-      }
+      persistClusterRefreshSuccess(storedCluster, report.hasTopology ? &report.topology : nullptr);
     }
 
     String stringified = {};
@@ -30653,6 +30646,66 @@ LOCAL_RUNTIME
     if (!valid) exit(EXIT_FAILURE);
   }
 
+  bool withdrawActiveCrossClusterPrivateBGPSecret(const MothershipProdigyCluster& cluster,
+                                               CrossClusterMasqueGatewayAuthority& authority, String& failure)
+  {
+      if (!withdrawCrossClusterPrivateBGPSecret(cluster, authority, failure))
+      {
+        // An interrupted earlier withdrawal can leave this Brain with its
+        // qualified tombstone while the controller still owns the immediate
+        // active successor.  Replaying that exact successor is safe only
+        // after an authenticated query proves the predecessor relationship;
+        // commitCrossClusterMasqueGatewayAuthority still verifies the active
+        // pair enrollment at the Brain before it changes anything.
+        const String withdrawalFailure = failure;
+        String recoveryFailure = {};
+        ProdigyCrossClusterMasqueGatewayAuthorityQuery query = {};
+        query.pairUUID = authority.pairUUID;
+        query.localMachineUUID = authority.localMachineUUID;
+        ProdigyCrossClusterMasqueGatewayAuthorityResponse observed = {};
+        String clusterName = cluster.name;
+        bool recovered = configureControlTarget(clusterName.c_str(), &recoveryFailure) &&
+            requestTopicRoundTrip(MothershipTopic::pullCrossClusterMasqueGatewayAuthority, query, observed, recoveryFailure);
+        if (recovered && !observed.success && recoveryFailure.empty())
+          recoveryFailure = observed.failure;
+        const bool exactPredecessor = recovered && observed.success && observed.found && observed.qualified &&
+            observed.localClusterUUID == cluster.clusterUUID &&
+            observed.authority.state == CrossClusterMasqueGatewayState::withdrawn &&
+            observed.authority.pairUUID == authority.pairUUID &&
+            observed.authority.pairOperationUUID == authority.pairOperationUUID &&
+            observed.authority.localClusterUUID == authority.localClusterUUID &&
+            observed.authority.peerClusterUUID == authority.peerClusterUUID &&
+            observed.authority.localMachineUUID == authority.localMachineUUID &&
+            observed.authority.peerMachineUUID == authority.peerMachineUUID &&
+            observed.authority.generation != UINT64_MAX && authority.generation == observed.authority.generation + 1 &&
+            observed.authority.pairAuthorityGeneration == authority.pairAuthorityGeneration &&
+            observed.authority.keyGeneration == authority.keyGeneration &&
+            prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(observed.authority, authority);
+        if (!exactPredecessor)
+        {
+          if (recoveryFailure.empty()) recoveryFailure.assign("current Brain authority is not the qualified exact withdrawn predecessor"_ctv);
+          failure.assign("cross-cluster MASQUE gateway withdrawal private BGP stage failed: "_ctv);
+          failure.append(withdrawalFailure); failure.append("; stale tombstone recovery query rejected: "_ctv); failure.append(recoveryFailure);
+          return false;
+        }
+        ProdigyCrossClusterMasqueGatewayAuthorityResponse replay = {};
+        if (!commitCrossClusterMasqueGatewayAuthority(cluster, authority, replay, recoveryFailure))
+        {
+          failure.assign("cross-cluster MASQUE gateway withdrawal private BGP stage failed: "_ctv);
+          failure.append(withdrawalFailure); failure.append("; stale tombstone recovery active replay failed: "_ctv); failure.append(recoveryFailure);
+          return false;
+        }
+        if (!withdrawCrossClusterPrivateBGPSecret(cluster, authority, recoveryFailure))
+        {
+          failure.assign("cross-cluster MASQUE gateway withdrawal private BGP stage failed: "_ctv);
+          failure.append(withdrawalFailure); failure.append("; stale tombstone recovery withdrawal retry failed: "_ctv); failure.append(recoveryFailure);
+          return false;
+        }
+      }
+    failure.clear();
+    return true;
+  }
+
   void runCrossClusterMasqueGateway(int argc, char *argv[])
   {
     String action = {}, failure = {};
@@ -30688,6 +30741,7 @@ LOCAL_RUNTIME
       const bool hasSlots = argc == 16 || argc == 17;
       const bool hasArtifactBlob = argc == 14 || argc == 17;
       valid = argc == 13 || argc == 14 || hasSlots;
+      if (!valid) failure.snprintf<"configurePair argument-count rejected argc={}"_ctv>(argc);
       uint128_t pairOperationUUID = 0;
       uint64_t parsed = 0;
       if (valid && hasSlots)
@@ -30695,9 +30749,11 @@ LOCAL_RUNTIME
         valid = String(argv[argc - 3]) == "--slots"_ctv &&
             parseSlot(argv[argc - 2], authority.gatewaySlot) &&
             parseSlot(argv[argc - 1], authority.tunnelSlot);
+        if (!valid) failure.assign("configurePair slots rejected: require --slots with canonical gateway and tunnel slots 0..2"_ctv);
       }
       if (valid) valid = parseUUID(argv[1], pairOperationUUID) && parseUUID(argv[2], authority.localMachineUUID) &&
           parseUUID(argv[3], authority.peerMachineUUID);
+      if (!valid && failure.empty()) failure.assign("configurePair requires nonzero canonical pair-operation, local-machine, and peer-machine UUIDs"_ctv);
       if (valid && String(argv[4]) == "listener"_ctv)
         authority.localRole = CrossClusterMasqueGatewayRole::listener;
       else if (valid && String(argv[4]) == "connector"_ctv)
@@ -30740,8 +30796,9 @@ LOCAL_RUNTIME
           }
         }
         if (valid) {
-          valid = queryClusterPairEnrollment(first, pairOperationUUID, firstEnrollment, failure) &&
-              queryClusterPairEnrollment(second, pairOperationUUID, secondEnrollment, failure) &&
+          const bool firstQuery = queryClusterPairEnrollment(first, pairOperationUUID, firstEnrollment, failure);
+          const bool secondQuery = firstQuery && queryClusterPairEnrollment(second, pairOperationUUID, secondEnrollment, failure);
+          valid = firstQuery && secondQuery &&
               firstEnrollment.found && firstEnrollment.qualified && secondEnrollment.found && secondEnrollment.qualified &&
               firstEnrollment.enrollment.state == ProdigyClusterPairEnrollmentState::active &&
               secondEnrollment.enrollment.state == ProdigyClusterPairEnrollmentState::active &&
@@ -30750,6 +30807,21 @@ LOCAL_RUNTIME
               secondEnrollment.enrollment.operationUUID == pairOperationUUID &&
               firstEnrollment.enrollment.rootGeneration == secondEnrollment.enrollment.rootGeneration &&
               firstEnrollment.enrollment.agreedKeyEpoch == secondEnrollment.enrollment.agreedKeyEpoch;
+          if (!valid && failure.empty()) {
+            String operation, firstPair, firstOperation, secondPair, secondOperation, intentPair;
+            operation.assignItoh(pairOperationUUID);
+            firstPair.assignItoh(firstEnrollment.enrollment.pairUUID);
+            firstOperation.assignItoh(firstEnrollment.enrollment.operationUUID);
+            secondPair.assignItoh(secondEnrollment.enrollment.pairUUID);
+            secondOperation.assignItoh(secondEnrollment.enrollment.operationUUID);
+            intentPair.assignItoh(intent.pairUUID);
+            failure.snprintf<"configurePair qualification rejected operation=0x{} first(found={} qualified={} state={} pair=0x{} operation=0x{} generation={} keyEpoch={}) second(found={} qualified={} state={} pair=0x{} operation=0x{} generation={} keyEpoch={}) intent(pair=0x{} firstQualified={} secondQualified={})"_ctv>(
+                operation, unsigned(firstEnrollment.found), unsigned(firstEnrollment.qualified), unsigned(firstEnrollment.enrollment.state),
+                firstPair, firstOperation, firstEnrollment.enrollment.rootGeneration, firstEnrollment.enrollment.agreedKeyEpoch,
+                unsigned(secondEnrollment.found), unsigned(secondEnrollment.qualified), unsigned(secondEnrollment.enrollment.state),
+                secondPair, secondOperation, secondEnrollment.enrollment.rootGeneration, secondEnrollment.enrollment.agreedKeyEpoch,
+                intentPair, unsigned(intent.firstQualified), unsigned(intent.secondQualified));
+          }
         }
         if (valid) {
           const auto hasMachine = [](const MothershipProdigyCluster& cluster, uint128_t machineUUID) {
@@ -30869,7 +30941,7 @@ LOCAL_RUNTIME
         // The Neuron's receipt means its private BGPHub peer, fallback and
         // credential cache are gone. Only then persist this half's vault ACK
         // and advance the durable authority to withdrawn.
-        valid = withdrawCrossClusterPrivateBGPSecret(localCluster, recorded, failure);
+        valid = withdrawActiveCrossClusterPrivateBGPSecret(localCluster, recorded, failure);
         if (valid) {
           MothershipClusterRegistry registry = openClusterRegistry();
           valid = registry.withdrawCrossClusterMasqueGateway(pairUUID, localMachineUUID, generation, recorded, &failure);

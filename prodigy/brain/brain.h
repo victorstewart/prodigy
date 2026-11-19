@@ -9242,7 +9242,8 @@ public:
   }
 
   void commitMasterAuthorityStateChangeAsync(PersistenceCompletion completion,
-                                             bool advanceGeneration = true)
+                                             bool advanceGeneration = true,
+                                             std::shared_ptr<bool> completionBackpressured = {})
   {
     refreshMasterAuthorityRuntimeStateFromLiveFields();
     if (advanceGeneration)
@@ -9260,9 +9261,13 @@ public:
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
     ++masterAuthorityPersistencePending;
     persistLocalRuntimeStateAsync([this, lifetime, epoch, generation,
-                                  completion = std::move(completion)](bool durable) mutable {
+                                  completion = std::move(completion), completionBackpressured](bool durable) mutable {
       if (lifetime.expired()) return;
       --masterAuthorityPersistencePending;
+      if (completionBackpressured)
+      {
+        *completionBackpressured = !durable && persistenceCompletionWasBackpressured();
+      }
       const bool currentAuthority = masterAuthorityEpoch == epoch;
       if (durable && currentAuthority && masterAuthorityRuntimeState.generation == generation)
       {
@@ -11159,6 +11164,30 @@ public:
     return response;
   }
 
+  // A revoked pair enrollment is a durable non-resurrection fence: the
+  // transition validator retains both rows forever and rejects any later
+  // attempt to make that pair active.  Once its projection withdrawal is
+  // durable, route rows for that pair cannot be replayed or used by a peer.
+  // Only this completed pair-revocation state may release a route slot.
+  static bool cousinRouteReclaimableAfterPairRevocation(
+      const ProdigyMasterAuthorityRuntimeState& state, const CousinRouteRecord& route)
+  {
+    const auto enrollment = std::find_if(state.clusterPairEnrollments.begin(),
+        state.clusterPairEnrollments.end(), [&](const auto& value) {
+          return value.pairUUID == route.pairUUID;
+        });
+    if (enrollment == state.clusterPairEnrollments.end() ||
+        enrollment->state != ProdigyClusterPairEnrollmentState::revoked) return false;
+    const auto operation = std::find_if(state.clusterPairEnrollmentOperations.begin(),
+        state.clusterPairEnrollmentOperations.end(), [&](const auto& value) {
+          return value.pairUUID == enrollment->pairUUID &&
+              value.operationUUID == enrollment->operationUUID;
+        });
+    return operation != state.clusterPairEnrollmentOperations.end() &&
+        operation->protocolVersion >= ProdigyClusterPairEnrollmentOperation::revocationVersion &&
+        operation->revocationRequested && operation->projectionsWithdrawn;
+  }
+
   bool commitCousinRoute(const ProdigyCousinRouteRequest& request,
                          ProdigyCousinRouteResponse& response, const ProdigyCousinDiscoverySnapshot *peer = nullptr)
   {
@@ -11188,6 +11217,7 @@ public:
         });
     auto existing = std::find_if(masterAuthorityRuntimeState.cousinRoutes.begin(),
         masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& value) { return value.routeUUID == route.routeUUID; });
+    const bool inserting = existing == masterAuthorityRuntimeState.cousinRoutes.end();
     const bool terminalTransition = existing != masterAuthorityRuntimeState.cousinRoutes.end() && cousinRouteTerminal(route);
     if (permission == masterAuthorityRuntimeState.localCousinServicePermissions.end() ||
         (!terminalTransition && (!localCousinServicePermissionScopeAllowsRoute(*permission, route) ||
@@ -11202,13 +11232,22 @@ public:
         enrollment->rootGeneration != route.rootGeneration || enrollment->agreedKeyEpoch != route.keyEpoch ||
         !cousinRouteMatchesCurrentDestination(route, request.localHalf)))
       return reject("cousin route endpoint, range, or pair epoch is not current");
-    if (existing == masterAuthorityRuntimeState.cousinRoutes.end())
+    auto reclaim = masterAuthorityRuntimeState.cousinRoutes.end();
+    if (inserting)
     {
       if (route.state != CousinRouteState::active ||
           ((route.generation != 1 || !route.priorOperationUUIDs.empty()) &&
-           !federatedRouteHistoryCurrent(peer, *permission, route)) ||
-          masterAuthorityRuntimeState.cousinRoutes.size() >= ProdigyCousinRouteMaximumRecords)
+           !federatedRouteHistoryCurrent(peer, *permission, route)))
         return reject("initial cousin route must be active generation one");
+      if (masterAuthorityRuntimeState.cousinRoutes.size() >= ProdigyCousinRouteMaximumRecords)
+      {
+        reclaim = std::find_if(masterAuthorityRuntimeState.cousinRoutes.begin(),
+            masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& candidate) {
+              return cousinRouteReclaimableAfterPairRevocation(masterAuthorityRuntimeState, candidate);
+            });
+        if (reclaim == masterAuthorityRuntimeState.cousinRoutes.end())
+          return reject("cousin route capacity reached: no durably revoked pair route is reclaimable");
+      }
     }
     else
     {
@@ -11232,7 +11271,9 @@ public:
           cousinRoutePeerRangeScopeMatches(other, route))
         return reject("cousin route peer/range is already owned by another live route");
     auto previous = masterAuthorityRuntimeState;
-    if (existing == masterAuthorityRuntimeState.cousinRoutes.end()) {
+    if (reclaim != masterAuthorityRuntimeState.cousinRoutes.end())
+      masterAuthorityRuntimeState.cousinRoutes.erase(reclaim);
+    if (inserting) {
       auto insert = masterAuthorityRuntimeState.cousinRoutes.begin();
       while (insert != masterAuthorityRuntimeState.cousinRoutes.end() && insert->routeUUID < route.routeUUID) ++insert;
       masterAuthorityRuntimeState.cousinRoutes.insert(insert, route);
@@ -13828,7 +13869,15 @@ public:
     {
       const auto next = std::find_if(incoming.cousinRoutes.begin(), incoming.cousinRoutes.end(),
           [&](const auto& route) { return route.routeUUID == previous.routeUUID; });
-      if (next == incoming.cousinRoutes.end()) return false;
+      // A route record can disappear only after the incoming authority has
+      // retained the pair's irrevocable revocation and completed projection
+      // withdrawal.  That fence rejects the old pair before a missing route
+      // could be treated as a fresh generation-one admission.
+      if (next == incoming.cousinRoutes.end())
+      {
+        if (!cousinRouteReclaimableAfterPairRevocation(incoming, previous)) return false;
+        continue;
+      }
       if (next->operationUUID == previous.operationUUID && next->generation == previous.generation &&
           next->priorOperationUUIDs == previous.priorOperationUUIDs && cousinRouteExactMatches(previous, *next)) continue;
       if (!cousinRouteTransitionAllowed(previous, *next) ||
@@ -39088,6 +39137,7 @@ public:
 
   static constexpr uint32_t maximumUpdateSelfPersistenceBackpressureDeferrals = 20;
   uint32_t updateSelfPersistenceBackpressureDeferrals = 0;
+  uint32_t bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
   size_t updateSelfPersistencePending = 0;
   bool updateSelfPersistenceFailed = false;
   Vector<std::function<void()>> updateSelfDurableContinuations;
@@ -39761,6 +39811,24 @@ public:
     return response;
   }
 
+  bool ownsFederatedRouteForRevocation(const CousinRouteRecord& route) const
+  {
+    if (route.version != 3 || route.endpointKind != CousinRouteEndpointKind::privateContainer ||
+        cousinRouteTerminal(route) || route.operationUUID != prodigyFederatedRouteOperationUUID(route)) return false;
+    const bool source = route.sourceClusterUUID == brainConfig.clusterUUID;
+    if (!source && route.destinationClusterUUID != brainConfig.clusterUUID) return false;
+    const uint128_t permissionUUID = source ? route.sourcePermissionUUID : route.destinationPermissionUUID;
+    const auto permission = std::find_if(masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
+        masterAuthorityRuntimeState.localCousinServicePermissions.end(), [&](const auto& value) {
+          return value.permissionUUID == permissionUUID;
+        });
+    return permission != masterAuthorityRuntimeState.localCousinServicePermissions.end() &&
+        permission->localHalf == (source ? CousinRouteHalf::source : CousinRouteHalf::destination) &&
+        prodigyFederatedPermissionIsDerived(*permission) &&
+        localCousinServicePermissionScopeAllowsRoute(*permission, route);
+  }
+
+
   bool revokeClusterPairAuthority(const ProdigyClusterPairAuthorityRevokeRequest& request,
                                   ProdigyClusterPairAuthorityRevokeResponse& response)
   {
@@ -39791,10 +39859,15 @@ public:
     if (enrollment->state == ProdigyClusterPairEnrollmentState::revoked ||
         !clusterPairAuthorityQualified() || request.expectedAuthorityGeneration != masterAuthorityRuntimeState.generation ||
         masterAuthorityRuntimeState.generation == UINT64_MAX) return reject("pair revocation awaits exact current qualified authority");
+    // A federation-owned route is reconstructed by the local Brain, rather
+    // than Mothership's explicit route ledger.  Fence its pair first, then
+    // let the durable revocation owner retire each exact local route before
+    // credentials or projections are withdrawn.  A manual route remains an
+    // explicit operator obligation and continues to block this request.
     if (std::any_of(masterAuthorityRuntimeState.cousinRoutes.begin(),
         masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& route) {
-          return route.pairUUID == request.pairUUID && !cousinRouteTerminal(route);
-        })) return reject("pair revocation requires all cousin routes withdrawn or revoked first");
+          return route.pairUUID == request.pairUUID && !cousinRouteTerminal(route) && !ownsFederatedRouteForRevocation(route);
+        })) return reject("pair revocation requires all manual cousin routes withdrawn or revoked first");
     Vector<uint128_t> electorate = clusterPairCurrentElectorate();
     if (!clusterPairRevocationElectorateCapable(electorate))
       return reject("pair revocation requires a current AEGIS revocation-capable voter majority");
@@ -40267,6 +40340,25 @@ public:
           String serialized, digest;
           if (!serializeCurrentMasterAuthorityTransition(serialized, digest) ||
               !clusterPairRevocationQualified(operation, enrollment, digest)) continue;
+          // RevocationRequested is the durable pair fence: discovery can no
+          // longer derive a successor for this pair.  Retire one exact,
+          // federation-derived local route per quorum-acknowledged authority
+          // transition before zeroing the pair root.  Never infer ownership
+          // for a manual route merely because it shares a pair UUID.
+          for (auto& route : masterAuthorityRuntimeState.cousinRoutes) {
+            if (route.pairUUID != enrollment.pairUUID || cousinRouteTerminal(route)) continue;
+            if (!ownsFederatedRouteForRevocation(route)) return;
+            CousinRouteRecord terminal = {};
+            if (!prodigyFederatedDeriveCousinRouteWithdrawal(route, Time::now<TimeResolution::ms>(),
+                    CousinRouteState::withdrawn, terminal)) return;
+            route = std::move(terminal);
+            operation.revocationTransitionGeneration = masterAuthorityRuntimeState.generation + 1;
+            const uint64_t epoch = masterAuthorityEpoch;
+            commitMasterAuthorityStateChangeAsync([this, epoch](bool durable) {
+              if (durable && weAreMaster && masterAuthorityEpoch == epoch) driveClusterPairEnrollmentOperations();
+            });
+            return;
+          }
           if (enrollment.state != ProdigyClusterPairEnrollmentState::revoked) {
             enrollment.state = ProdigyClusterPairEnrollmentState::revoked;
             OPENSSL_cleanse(enrollment.root, sizeof(enrollment.root));
@@ -44789,6 +44881,9 @@ public:
     });
     const Vector<ProdigyPersistentUpdateSelfMachineRecoveryWitness> previousWitnesses =
         updateSelfMachineRecoveryWitnesses;
+    const ProdigyMasterAuthorityRuntimeState previousRuntimeState = masterAuthorityRuntimeState;
+    const bool previousRuntimeStateDurable = masterAuthorityRuntimeStateDurable;
+    const uint64_t previousDurableGeneration = durableMasterAuthorityRuntimeStateGeneration;
     const uint128_t previousLocalMachineUUID = updateSelfLocalMachineUUID;
     const uint32_t previousLocalMachineFragment = updateSelfLocalMachineFragment;
     const bool previousLocalBundleRegistered = updateSelfLocalBundleRegistered;
@@ -44804,9 +44899,11 @@ public:
     updateSelfWorkerFailure.clear();
     const uint64_t epoch = masterAuthorityEpoch;
     const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
-    commitMasterAuthorityStateChangeAsync([this, epoch, generation, previousWitnesses,
+    auto completionBackpressured = std::make_shared<bool>(false);
+    commitMasterAuthorityStateChangeAsync([this, epoch, generation, previousWitnesses, previousRuntimeState,
+        previousRuntimeStateDurable, previousDurableGeneration,
         previousLocalMachineUUID, previousLocalMachineFragment, previousLocalBundleRegistered,
-        previousLocalBootstraps, completion = std::move(completion)](bool durable) mutable {
+        previousLocalBootstraps, completion = std::move(completion), completionBackpressured](bool durable) mutable {
       if (masterAuthorityEpoch != epoch) { completion(false); return; }
       if (!durable)
       {
@@ -44817,18 +44914,39 @@ public:
           updateSelfLocalMachineFragment = previousLocalMachineFragment;
           updateSelfLocalBundleRegistered = previousLocalBundleRegistered;
           updateSelfLocalContainerBootstraps = previousLocalBootstraps;
+          if (*completionBackpressured)
+          {
+            masterAuthorityRuntimeState = previousRuntimeState;
+            masterAuthorityRuntimeStateDurable = previousRuntimeStateDurable;
+            durableMasterAuthorityRuntimeStateGeneration = previousDurableGeneration;
+            if (++bundleExecRecoveryPersistenceBackpressureDeferrals <=
+                    maximumUpdateSelfPersistenceBackpressureDeferrals)
+            {
+              PersistenceCompletion retryCompletion = completion;
+              if (deferPersistenceBackpressureContinuation(
+                    [this, epoch, completion = std::move(retryCompletion)]() mutable {
+                      if (masterAuthorityEpoch != epoch) { completion(false); return; }
+                      prepareLocalBundleExecRecoveryAsync(std::move(completion));
+                    }))
+              {
+                return;
+              }
+            }
+          }
+          bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
           updateSelfWorkerFailure.assign("bundle-exec recovery state could not be persisted"_ctv);
         }
         completion(false); return;
       }
       // Begin the exact inventory barrier only after all-machine evidence is durable.
+      bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
       recoveringPersistedNeuronInventory = true;
       persistedMachineInventoryUploaded.clear();
       persistedMachineStateUploadPlansByMachine.clear();
       persistedInventoryConfirmedAbsentContainers.clear();
       recoveredNeuronPairingsUnified = false;
       completion(true);
-    });
+    }, true, completionBackpressured);
   }
 
   // Synchronous fixture adapter. Live callers use the completion above.

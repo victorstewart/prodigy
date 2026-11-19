@@ -862,6 +862,23 @@ struct SystemContainerRuntimePlan {
   {
     return kind != SystemContainerKind::none;
   }
+
+  void clearGatewayLaunchMetadata(void)
+  {
+    if (kind != SystemContainerKind::crossClusterMasqueGateway) return;
+    // Neuron derives these observations after admitting the typed authority.
+    // They do not identify the Brain plan across a control-stream replacement.
+    gatewayReadinessSocket.clear();
+    gatewayLaunchToken.clear();
+    gatewayRecoverySocket.clear();
+    gatewayRecoveryToken.clear();
+    gatewayRole.clear();
+    gatewayRoutes.clear();
+    gatewayEndpoint.clear();
+    gatewayLocalIdentity.clear();
+    gatewayPeerIdentity.clear();
+    gatewayPeerTrust.clear();
+  }
 };
 
 // Neutral, credential-free identity for one private-BGP delivery.  It lives

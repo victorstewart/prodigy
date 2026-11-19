@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
 #include <services/debug.h>
 #include <chrono>
@@ -1480,6 +1481,101 @@ protected:
     }
   }
 
+  template <typename Map>
+  static void canonicalizeContainerPlanIdentityMap(Map& map)
+  {
+    Vector<typename Map::value_type> entries = {};
+    entries.reserve(map.size());
+    for (const auto& entry : map)
+    {
+      entries.push_back(entry);
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto& left, const auto& right) {
+      return left.first < right.first;
+    });
+
+    Map canonical = {};
+    canonical.reserve(entries.size());
+    for (auto& entry : entries)
+    {
+      canonical.emplace(std::move(entry.first), std::move(entry.second));
+    }
+    map = std::move(canonical);
+  }
+
+  static void canonicalizeContainerPlanIdentityCapabilities(bytell_hash_set<int>& capabilities)
+  {
+    Vector<int> entries = {};
+    entries.reserve(capabilities.size());
+    for (const int capability : capabilities)
+    {
+      entries.push_back(capability);
+    }
+    std::sort(entries.begin(), entries.end());
+
+    bytell_hash_set<int> canonical = {};
+    canonical.reserve(entries.size());
+    for (const int capability : entries)
+    {
+      canonical.insert(capability);
+    }
+    capabilities = std::move(canonical);
+  }
+
+  static bool subscriptionPairingIdentityLess(const SubscriptionPairing& left,
+                                              const SubscriptionPairing& right)
+  {
+    if (left.address != right.address) return left.address < right.address;
+    if (left.service != right.service) return left.service < right.service;
+    if (left.port != right.port) return left.port < right.port;
+    return left.secret < right.secret;
+  }
+
+  static bool advertisementPairingIdentityLess(const AdvertisementPairing& left,
+                                               const AdvertisementPairing& right)
+  {
+    if (left.address != right.address) return left.address < right.address;
+    if (left.service != right.service) return left.service < right.service;
+    return left.secret < right.secret;
+  }
+
+  static void canonicalizeContainerPlanIdentity(ContainerPlan& plan)
+  {
+    plan.system.clearGatewayLaunchMetadata();
+    canonicalizeContainerPlanIdentityCapabilities(plan.config.capabilities);
+    canonicalizeContainerPlanIdentityMap(plan.subscriptions);
+    canonicalizeContainerPlanIdentityMap(plan.advertisements);
+    canonicalizeContainerPlanIdentityMap(plan.subscriptionPairings.map);
+    canonicalizeContainerPlanIdentityMap(plan.advertisementPairings.map);
+    for (auto& [service, pairings] : plan.subscriptionPairings.map)
+    {
+      (void)service;
+      std::sort(pairings.begin(), pairings.end(), subscriptionPairingIdentityLess);
+    }
+    for (auto& [service, pairings] : plan.advertisementPairings.map)
+    {
+      (void)service;
+      std::sort(pairings.begin(), pairings.end(), advertisementPairingIdentityLess);
+    }
+  }
+
+  static bool serializeCanonicalContainerPlanIdentity(String& identity, const ContainerPlan& plan)
+  {
+    ContainerPlan canonical = plan;
+    canonicalizeContainerPlanIdentity(canonical);
+    return BitseryEngine::serialize(identity, canonical);
+  }
+
+  static bool serializeCanonicalContainerLaunchReplayIdentity(
+      String& identity, const ContainerPlan& plan, const NeuronContainerMetricPolicy& metricPolicy)
+  {
+    NeuronContainerBootstrap bootstrap = {};
+    bootstrap.plan = plan;
+    bootstrap.metricPolicy = metricPolicy;
+    canonicalizeContainerPlanIdentity(bootstrap.plan);
+    return BitseryEngine::serialize(identity, bootstrap) && identity.size() != 0;
+  }
+
   bool queuePendingContainerLaunchReplay(ContainerPlan plan,
                                          NeuronContainerMetricPolicy metricPolicy)
   {
@@ -1489,20 +1585,17 @@ protected:
       return false;
     }
     String pendingIdentity = {};
-    if (!BitseryEngine::serialize(pendingIdentity, pending->second))
+    if (!serializeCanonicalContainerPlanIdentity(pendingIdentity, pending->second))
     {
       return false;
     }
     String replayIdentity = {};
-    NeuronContainerBootstrap bootstrap = {};
-    bootstrap.plan = plan;
-    bootstrap.metricPolicy = metricPolicy;
-    if (!BitseryEngine::serialize(replayIdentity, bootstrap) || replayIdentity.size() == 0)
+    if (!serializeCanonicalContainerLaunchReplayIdentity(replayIdentity, plan, metricPolicy))
     {
       return false;
     }
     String suppliedPlanIdentity = {};
-    if (!BitseryEngine::serialize(suppliedPlanIdentity, plan) || suppliedPlanIdentity != pendingIdentity)
+    if (!serializeCanonicalContainerPlanIdentity(suppliedPlanIdentity, plan) || suppliedPlanIdentity != pendingIdentity)
     {
       return false;
     }
@@ -4862,6 +4955,25 @@ public:
   };
   Vector<CousinSessionReceiptPending> cousinSessionReceiptPendings = {};
 
+  // Discovery is a live observation, but the Brain has only a six-second
+  // cache for it.  Keep one newest observation per remote carrier identity
+  // while the authenticated Brain stream drains; generation and peer UUID
+  // fence it to that exact control-stream incarnation.
+  struct CousinDiscoveryReceiptPending {
+    String serialized = {};
+    uint64_t controlGeneration = 0;
+    uint128_t controlPeerUUID = 0;
+    uint64_t projectionGeneration = 0;
+    uint128_t pairUUID = 0;
+    ClusterPairControlEndpoint localEndpoint = {};
+    ClusterPairControlEndpoint remoteEndpoint = {};
+    uint64_t connectionID = 0;
+    uint64_t sequence = 0;
+    bool withdrawn = false;
+    int64_t expiresAtMs = 0;
+  };
+  Vector<CousinDiscoveryReceiptPending> cousinDiscoveryReceiptPendings = {};
+
   virtual bool installClusterPairControlProjection(const ProdigyLocalClusterPairControlProjection& projection)
   {
     return prodigyLocalClusterPairControlProjectionValid(projection, true) &&
@@ -4916,6 +5028,27 @@ public:
           !streamIsActive(stream) || Ring::socketIsClosing(stream)) return;
       Message::construct(stream->wBuffer, NeuronTopic::cousinSessionControlReceipt, pending.serialized);
       cousinSessionReceiptPendings.erase(cousinSessionReceiptPendings.begin());
+      Ring::queueSend(stream);
+      return;
+    }
+  }
+
+  void flushCousinDiscoveryReceipts()
+  {
+    const int64_t now = Time::msSinceBoot();
+    while (!cousinDiscoveryReceiptPendings.empty()) {
+      const auto& pending = cousinDiscoveryReceiptPendings.front();
+      NeuronBrainControlStream *stream = brain;
+      if (now >= pending.expiresAtMs ||
+          pending.projectionGeneration != clusterPairControlProjection.committedAuthorityGeneration ||
+          !cousinSessionCarrierCurrent(stream, pending.controlGeneration, pending.controlPeerUUID)) {
+        cousinDiscoveryReceiptPendings.erase(cousinDiscoveryReceiptPendings.begin());
+        continue;
+      }
+      if (stream->pendingSend || stream->wBuffer.outstandingBytes() != 0 ||
+          !streamIsActive(stream) || Ring::socketIsClosing(stream)) return;
+      Message::construct(stream->wBuffer, NeuronTopic::cousinDiscoveryReceipt, pending.serialized);
+      cousinDiscoveryReceiptPendings.erase(cousinDiscoveryReceiptPendings.begin());
       Ring::queueSend(stream);
       return;
     }
@@ -5529,14 +5662,40 @@ public:
         receipt.snapshot.peerClusterUUID != receipt.localEndpoint.clusterUUID || !credentialMatches ||
         !controlPeerCurrentlyAuthorized(peerUUID) ||
         !transportPeerProjectionControlCurrent(stream, generation, peerUUID)) return;
-    // Bound queued observations. Live snapshots repeat; if a one-shot close
-    // is dropped, Brain's independent receipt expiry still removes the view.
-    if (stream->pendingSend || stream->wBuffer.outstandingBytes() != 0) return;
-    String serialized = {};
-    BitseryEngine::serialize(serialized, receipt);
-    if (serialized.size() > ProdigyCousinDiscoveryMaximumBytes) return;
-    Message::construct(stream->wBuffer, NeuronTopic::cousinDiscoveryReceipt, serialized);
-    Ring::queueSend(stream);
+    CousinDiscoveryReceiptPending pending = {};
+    if (!BitseryEngine::serialize(pending.serialized, receipt) ||
+        pending.serialized.size() > ProdigyCousinDiscoveryMaximumBytes) return;
+    pending.controlGeneration = generation;
+    pending.controlPeerUUID = peerUUID;
+    pending.projectionGeneration = receipt.projectionGeneration;
+    pending.pairUUID = receipt.snapshot.pairUUID;
+    pending.localEndpoint = receipt.localEndpoint;
+    pending.remoteEndpoint = receipt.remoteEndpoint;
+    pending.connectionID = receipt.connectionID;
+    pending.sequence = receipt.sequence;
+    pending.withdrawn = receipt.withdrawn;
+    pending.expiresAtMs = Time::msSinceBoot() + ProdigyCousinDiscoveryMaximumAgeMs;
+
+    auto existing = std::find_if(cousinDiscoveryReceiptPendings.begin(), cousinDiscoveryReceiptPendings.end(),
+        [&](const auto& queued) {
+          return queued.pairUUID == pending.pairUUID &&
+              clusterPairControlEndpointEquals(queued.localEndpoint, pending.localEndpoint) &&
+              clusterPairControlEndpointEquals(queued.remoteEndpoint, pending.remoteEndpoint);
+        });
+    if (existing != cousinDiscoveryReceiptPendings.end()) {
+      // Match Brain's receipt ordering exactly: a prior carrier incarnation,
+      // an older sequence, or an equal active snapshot cannot resurrect the
+      // queued terminal withdrawal.
+      if (pending.connectionID < existing->connectionID ||
+          (pending.connectionID == existing->connectionID &&
+           (pending.sequence < existing->sequence ||
+            (pending.sequence == existing->sequence && !(pending.withdrawn && !existing->withdrawn))))) return;
+      *existing = std::move(pending);
+    } else {
+      if (cousinDiscoveryReceiptPendings.size() >= ProdigyCousinDiscoveryMaximumRecords) return;
+      cousinDiscoveryReceiptPendings.push_back(std::move(pending));
+    }
+    flushCousinDiscoveryReceipts();
   }
 
   bool controlPeerAuthorizedByBootstrap(uint128_t peerUUID, const ProdigyTransportCredentialBootstrap& bootstrap) const
@@ -11163,6 +11322,7 @@ public:
     {
       sendHandler(brain, result);
       flushCousinSessionControlReceipts();
+      flushCousinDiscoveryReceipts();
     }
     else if (closingBrainControls.contains(static_cast<NeuronBrainControlStream *>(socket)))
     {
@@ -11658,6 +11818,7 @@ public:
     }
 
     flushCousinSessionControlReceipts();
+    flushCousinDiscoveryReceipts();
 
     switch (NeuronTimeoutFlags(packet->flags))
     {
