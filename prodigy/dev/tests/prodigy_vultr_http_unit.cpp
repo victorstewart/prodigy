@@ -209,6 +209,28 @@ int main(void)
                    vultrReconciledMachineTagsMatch(reconciled.retainedTags, rerun, currentClusterTag),
                "vultr_membership_reconciliation_is_idempotent_after_exact_replacement");
 
+  {
+    Vector<String> retiringInput = {};
+    for (const auto tag : {"prodigy"_ctv, "owner=platform"_ctv,
+                           "prodigy-cluster-0x1234"_ctv, "prodigy-cluster-0x5678"_ctv,
+                           "prodigy-cluster-0x1234"_ctv, "prodigy-cluster-1234"_ctv})
+    {
+      retiringInput.push_back(tag);
+    }
+    Vector<String> retired = {};
+    suite.expect(vultrRetireMachineMembershipTag(retiringInput, "prodigy-cluster-0x1234"_ctv, retired) &&
+                     retired.size() == 4 && retired[0] == "prodigy"_ctv && retired[1] == "owner=platform"_ctv &&
+                     retired[2] == "prodigy-cluster-0x5678"_ctv && retired[3] == "prodigy-cluster-1234"_ctv,
+                 "vultr_membership_retirement_removes_only_departing_exact_canonical_tag");
+    Vector<String> secondPass = {};
+    suite.expect(vultrRetireMachineMembershipTag(retired, "prodigy-cluster-0x1234"_ctv, secondPass) &&
+                     vultrExactMachineTagsMatch(secondPass, retired),
+                 "vultr_membership_retirement_is_idempotent_when_departing_tag_already_absent");
+    suite.expect(vultrRetireMachineMembershipTag(retiringInput, "prodigy-cluster-0x0012"_ctv, secondPass) == false &&
+                     vultrRetireMachineMembershipTag(retiringInput, "prodigy-cluster-1234"_ctv, secondPass) == false,
+                 "vultr_membership_retirement_rejects_noncanonical_or_padded_departing_tag");
+  }
+
   simdjson::dom::parser tagParser;
   simdjson::dom::element malformedTagDocument;
   simdjson::dom::element validEmptyTagDocument;
