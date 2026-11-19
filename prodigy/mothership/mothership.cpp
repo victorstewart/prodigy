@@ -32450,7 +32450,7 @@ LOCAL_RUNTIME
           !((argv[1][i] >= '0' && argv[1][i] <= '9') || (argv[1][i] >= 'a' && argv[1][i] <= 'f')))
       { basics_log("resumeClusterCreation invalid seed cloud UUID\n"); exit(EXIT_FAILURE); }
     if (!prodigyParseCanonicalHex128(identity, requestedUUID) || !found ||
-        !mothershipCanResumeVultrSeedCreation(cluster, requestedUUID))
+        !mothershipCanResumeVultrSeedCreation(cluster, requestedUUID, String(argv[1])))
     { basics_log("resumeClusterCreation success=0 failure=cluster is not an eligible incomplete Vultr creation\n"); exit(EXIT_FAILURE); }
     MothershipProviderCredential credential = {}, dnsCredential = {};
     if (!validateClusterProviderCredentialReference(cluster, failure, &credential) ||
