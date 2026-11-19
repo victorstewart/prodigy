@@ -19702,6 +19702,47 @@ LOCAL_RUNTIME
     return localRecoveryRuntimeObservation(cluster,target,record.request,observed,true,failure) && observed.beforeBootID==boot;
   }
 
+  // The normal three-boundary cold recovery intentionally retains the durable
+  // cluster and pair identities.  Gateway TLS/BGP material is ephemeral and
+  // is not part of a Brain snapshot, however.  Re-deliver it only through the
+  // existing registry/Vault and same-generation authority owners after the
+  // recovered cluster has proved its normal authority quorum.  The registry
+  // selects only active halves whose local cluster is this exact cohort.
+  bool restoreLocalRecoveryGatewayRuntime(const MothershipProdigyCluster& cluster, String& failure)
+  {
+    Vector<CrossClusterMasqueGatewayAuthority> gateways;
+    {
+      auto registry = openClusterRegistry();
+      if (!registry.loadLocalRecoveryGateways(cluster.clusterUUID, gateways, &failure)) return false;
+    }
+    for (const CrossClusterMasqueGatewayAuthority& authority : gateways)
+    {
+      ProdigyCrossClusterMasqueGatewayAuthorityResponse response = {};
+      if (!commitCrossClusterMasqueGatewayAuthority(cluster, authority, response, failure))
+      {
+        if (failure.empty()) failure.assign("local recovery gateway authority is pending qualified replay"_ctv);
+        return false;
+      }
+      const auto disposition = mothershipLocalRecoveryGatewayAuthorityDisposition(
+          cluster.clusterUUID, authority, response);
+      if (disposition != MothershipLocalRecoveryGatewayAuthorityDisposition::qualified)
+      {
+        if (failure.empty())
+        {
+          if (disposition == MothershipLocalRecoveryGatewayAuthorityDisposition::changed)
+            failure.assign("local recovery gateway authority changed"_ctv);
+          else failure.assign("local recovery gateway authority is pending qualified replay"_ctv);
+        }
+        return false;
+      }
+      if (!installCrossClusterPrivateBGPSecret(cluster, authority, failure) ||
+          !waitForCrossClusterMasqueGatewayReadiness(cluster, authority, failure, nullptr, nullptr, false) ||
+          !installCrossClusterPrivateBGPSecret(cluster, authority, failure) ||
+          !waitForCrossClusterMasqueGatewayReadiness(cluster, authority, failure)) return false;
+    }
+    return true;
+  }
+
   void runRecoverLocalClusterAuthority(int argc, char *argv[])
   {
     String failure = {};
@@ -19834,6 +19875,13 @@ LOCAL_RUNTIME
     }
     if (valid && record.phase == MothershipLocalAuthorityRecoveryPhase::recovered)
     {
+      if (!interruptedUpgrade && !restoreLocalRecoveryGatewayRuntime(cluster, failure))
+      {
+        basics_log("recoverLocalClusterAuthority success=0 pending=1 resumed=1 phase=%u operationUUID=%016llx%016llx clusterUUID=%016llx%016llx failure=gateway recovery pending: %s\n",
+          unsigned(record.phase), (unsigned long long)(operationUUID >> 64), (unsigned long long)operationUUID,
+          (unsigned long long)(cluster.clusterUUID >> 64), (unsigned long long)cluster.clusterUUID, failure.c_str());
+        exit(75);
+      }
       if(interruptedUpgrade) {
         for(uint32_t i=0;valid && i<targets.size();++i) {
           auto member=request.runtime.members[i];
@@ -19991,6 +20039,8 @@ LOCAL_RUNTIME
     ClusterStatusReport status = {};
     if (valid && !awaitLocalAuthorityRecoveryClusterHealth(
                      cluster, record, uint32_t(timeout), status, failure))
+    { valid = false; recoveryPending = true; }
+    if (valid && !interruptedUpgrade && !restoreLocalRecoveryGatewayRuntime(cluster, failure))
     { valid = false; recoveryPending = true; }
     if(valid && interruptedUpgrade && !localRecoveryRuntimeFreshAuthority(cluster,request,repairBundle,true,failure)) {
       valid=false;recoveryPending=true;
