@@ -39857,6 +39857,24 @@ public:
     return response;
   }
 
+  bool ownsFederatedRouteForRevocation(const CousinRouteRecord& route) const
+  {
+    if (route.version != 3 || route.endpointKind != CousinRouteEndpointKind::privateContainer ||
+        cousinRouteTerminal(route) || route.operationUUID != prodigyFederatedRouteOperationUUID(route)) return false;
+    const bool source = route.sourceClusterUUID == brainConfig.clusterUUID;
+    if (!source && route.destinationClusterUUID != brainConfig.clusterUUID) return false;
+    const uint128_t permissionUUID = source ? route.sourcePermissionUUID : route.destinationPermissionUUID;
+    const auto permission = std::find_if(masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
+        masterAuthorityRuntimeState.localCousinServicePermissions.end(), [&](const auto& value) {
+          return value.permissionUUID == permissionUUID;
+        });
+    return permission != masterAuthorityRuntimeState.localCousinServicePermissions.end() &&
+        permission->localHalf == (source ? CousinRouteHalf::source : CousinRouteHalf::destination) &&
+        prodigyFederatedPermissionIsDerived(*permission) &&
+        localCousinServicePermissionScopeAllowsRoute(*permission, route);
+  }
+
+
   bool revokeClusterPairAuthority(const ProdigyClusterPairAuthorityRevokeRequest& request,
                                   ProdigyClusterPairAuthorityRevokeResponse& response)
   {
@@ -39892,23 +39910,9 @@ public:
     // let the durable revocation owner retire each exact local route before
     // credentials or projections are withdrawn.  A manual route remains an
     // explicit operator obligation and continues to block this request.
-    const auto automaticRoute = [&](const CousinRouteRecord& route) {
-      if (route.pairUUID != request.pairUUID || cousinRouteTerminal(route)) return false;
-      const bool source = route.sourceClusterUUID == brainConfig.clusterUUID;
-      if (!source && route.destinationClusterUUID != brainConfig.clusterUUID) return false;
-      const uint128_t permissionUUID = source ? route.sourcePermissionUUID : route.destinationPermissionUUID;
-      const auto permission = std::find_if(masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
-          masterAuthorityRuntimeState.localCousinServicePermissions.end(), [&](const auto& value) {
-            return value.permissionUUID == permissionUUID;
-          });
-      return permission != masterAuthorityRuntimeState.localCousinServicePermissions.end() &&
-          permission->localHalf == (source ? CousinRouteHalf::source : CousinRouteHalf::destination) &&
-          prodigyFederatedPermissionIsDerived(*permission) &&
-          localCousinServicePermissionScopeAllowsRoute(*permission, route);
-    };
     if (std::any_of(masterAuthorityRuntimeState.cousinRoutes.begin(),
         masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& route) {
-          return route.pairUUID == request.pairUUID && !cousinRouteTerminal(route) && !automaticRoute(route);
+          return route.pairUUID == request.pairUUID && !cousinRouteTerminal(route) && !ownsFederatedRouteForRevocation(route);
         })) return reject("pair revocation requires all manual cousin routes withdrawn or revoked first");
     Vector<uint128_t> electorate = clusterPairCurrentElectorate();
     if (!clusterPairRevocationElectorateCapable(electorate))
@@ -40420,17 +40424,7 @@ public:
           // for a manual route merely because it shares a pair UUID.
           for (auto& route : masterAuthorityRuntimeState.cousinRoutes) {
             if (route.pairUUID != enrollment.pairUUID || cousinRouteTerminal(route)) continue;
-            const bool source = route.sourceClusterUUID == brainConfig.clusterUUID;
-            if (!source && route.destinationClusterUUID != brainConfig.clusterUUID) return;
-            const uint128_t permissionUUID = source ? route.sourcePermissionUUID : route.destinationPermissionUUID;
-            const auto permission = std::find_if(masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
-                masterAuthorityRuntimeState.localCousinServicePermissions.end(), [&](const auto& value) {
-                  return value.permissionUUID == permissionUUID;
-                });
-            if (permission == masterAuthorityRuntimeState.localCousinServicePermissions.end() ||
-                permission->localHalf != (source ? CousinRouteHalf::source : CousinRouteHalf::destination) ||
-                !prodigyFederatedPermissionIsDerived(*permission) ||
-                !localCousinServicePermissionScopeAllowsRoute(*permission, route)) return;
+            if (!ownsFederatedRouteForRevocation(route)) return;
             CousinRouteRecord terminal = {};
             if (!prodigyFederatedDeriveCousinRouteWithdrawal(route, Time::now<TimeResolution::ms>(),
                     CousinRouteState::withdrawn, terminal)) return;

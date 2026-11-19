@@ -42307,7 +42307,8 @@ static bool authenticatePeer(TestBrain& brain, BrainView& peer, uint128_t peerUU
 
 #include <prodigy/dev/tests/federated_grant_failover_tests.h>
 
-static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handoffOnly = false)
+static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handoffOnly = false,
+                                                   bool pairRevokeOnly = false)
 {
   const uint128_t selfUUID = uint128_t(0x9a01);
   const uint128_t peerAUUID = uint128_t(0x9a02);
@@ -44362,8 +44363,8 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     suite.expect(!legacyCapabilityQuery.qualified &&
                      legacyCapabilityQuery.failure.equal("pair enrollment peer capability is not current"_ctv),
                  "cluster_pair_owner_query_reports_current_peer_capability_blocker");
-    acknowledgePairCapabilities(pairPeerA, uint64_t(2 | 32 | 64));
-    acknowledgePairCapabilities(pairPeerB, uint64_t(2 | 32 | 64));
+    acknowledgePairCapabilities(pairPeerA, uint64_t(2 | 32 | 64 | 128 | 512 | 1024 | 8192));
+    acknowledgePairCapabilities(pairPeerB, uint64_t(2 | 32 | 64 | 512 | 1024 | 8192));
     suite.require(acknowledgeCurrent(pairBrain, pairPeerA) &&
                       pairBrain.clusterPairEnrollmentReady(localRoster, &enrollmentReadinessFailure) &&
                       enrollmentReadinessFailure.empty() && localRoster.size() == 3,
@@ -45750,7 +45751,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         permissionBrain.cousinDiscoveryReceipts.front().observedAtMs = Time::msSinceBoot() - ProdigyCousinDiscoveryMaximumAgeMs - 1;
       suite.expect(permissionBrain.queryCousinCounterparts({1, permission.permissionUUID, 3}).records.empty(),
                    "cousin_discovery_owner_expires_remote_receipts");
-      {
+      if (!pairRevokeOnly) {
         // Controller-offline federation: authenticated discovery is the only
         // input after the two sites have introduced their current plans.
         const auto savedAuthority = permissionBrain.masterAuthorityRuntimeState;
@@ -46185,8 +46186,8 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     // Revocation is an independent v2 operation phase. It captures the
     // current electorate, never the enrollment electorate, and only releases
     // empty projections after a new exact-transition majority.
-    acknowledgePairCapabilities(pairPeerA, uint64_t(2 | 32 | 64));
-    acknowledgePairCapabilities(pairPeerB, uint64_t(2 | 32 | 64));
+    acknowledgePairCapabilities(pairPeerA, uint64_t(2 | 32 | 64 | 512 | 1024 | 8192 | 32768));
+    acknowledgePairCapabilities(pairPeerB, uint64_t(2 | 32 | 64 | 512 | 1024 | 8192 | 32768));
     suite.require(acknowledgeCurrent(pairBrain, pairPeerA),
                   "cluster_pair_revoke_owner_records_pre_admission_exact_quorum");
     const auto preRevocationQuery = pairBrain.queryClusterPairAuthorityRevocation({1, request.enrollment.operationUUID});
@@ -46198,10 +46199,29 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     // derived permission is the authority marker that permits the native
     // revocation operation to drain it; an otherwise identical manual route
     // must remain a hard block.
+    ApplicationDeployment federatedLive = {};
+    federatedLive.plan.isStateful = true;
+    federatedLive.plan.config.type = ApplicationType::stateful;
+    federatedLive.plan.stateful.seedingPrefix = MeshRegistry::Hot::seeding;
+    federatedLive.plan.stateful.clientPrefix = MeshRegistry::Hot::clients;
+    federatedLive.plan.stateful.siblingPrefix = MeshRegistry::Hot::siblings;
+    federatedLive.plan.config.applicationID = MeshRegistry::Hot::applicationID;
+    federatedLive.plan.config.versionID = 1;
+    federatedLive.plan.config.containerBlobSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
+    federatedLive.plan.config.containerBlobBytes = 1;
+    federatedLive.plan.config.nLogicalCores = 1;
+    federatedLive.plan.config.memoryMB = 64;
+    federatedLive.plan.config.storageMB = 64;
+    federatedLive.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(MeshRegistry::Hot::applicationID, 3);
+    pairBrain.deployments.insert_or_assign(federatedLive.plan.config.deploymentID(), &federatedLive);
+    String federatedPlanBytes = {}, federatedPlanDigest = {}, federatedPlanFailure = {};
+    suite.require(BitseryEngine::serialize(federatedPlanBytes, federatedLive.plan) > 0 &&
+                      prodigyComputeSHA256Hex(federatedPlanBytes, federatedPlanDigest, &federatedPlanFailure),
+                  "cluster_pair_revoke_owner_hashes_live_federated_permission_plan");
     ProdigyFederatedWorkloadAdvertisement localWorkload = {};
     localWorkload.workloadUUID = 0x9b20; localWorkload.applicationID = MeshRegistry::Hot::applicationID;
     localWorkload.deploymentID = (uint64_t(localWorkload.applicationID) << 48) | 1;
-    localWorkload.canonicalPlanSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+    localWorkload.canonicalPlanSHA256 = federatedPlanDigest;
     localWorkload.artifactSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
     localWorkload.artifactBytes = 1; localWorkload.shardGroups = 1;
     localWorkload.seedingPrefix = MeshRegistry::Hot::seeding;
@@ -46216,39 +46236,55 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
                       request.enrollment.peerClusterUUID, localWorkload, remoteWorkload,
                       ProdigyCousinServicePurpose::seeding, 0, federatedPermissions),
                   "cluster_pair_revoke_owner_derives_exact_federated_route_permission");
-    federatedPermissions.source.baselineLogicalCores = 1;
-    federatedPermissions.source.baselineMemoryMB = 64;
-    federatedPermissions.source.baselineStorageMB = 64;
-    federatedPermissions.source.acceptedAuthorityGeneration = pairBrain.masterAuthorityRuntimeState.generation;
-    pairBrain.masterAuthorityRuntimeState.localCousinServicePermissions.push_back(federatedPermissions.source);
-    CousinRouteRecord federatedRoute = {};
-    federatedRoute.version = 3; federatedRoute.routeUUID = 0x9b21; federatedRoute.operationUUID = 0x9b22;
-    federatedRoute.pairUUID = request.enrollment.pairUUID;
-    federatedRoute.logicalWorkloadUUID = federatedPermissions.source.logicalWorkloadUUID;
-    federatedRoute.logicalServiceUUID = federatedPermissions.source.logicalServiceUUID;
-    federatedRoute.sourceClusterUUID = federatedPermissions.source.localClusterUUID;
-    federatedRoute.destinationClusterUUID = federatedPermissions.destination.localClusterUUID;
-    federatedRoute.sourceApplicationID = federatedPermissions.source.localApplicationID;
-    federatedRoute.destinationApplicationID = federatedPermissions.destination.localApplicationID;
-    federatedRoute.sourceCousinServicePrefix = federatedPermissions.source.localCousinServicePrefix;
-    federatedRoute.destinationCousinServicePrefix = federatedPermissions.destination.localCousinServicePrefix;
-    federatedRoute.sourcePermissionUUID = federatedPermissions.source.permissionUUID;
-    federatedRoute.destinationPermissionUUID = federatedPermissions.destination.permissionUUID;
-    federatedRoute.slots = federatedPermissions.source.slots;
-    federatedRoute.transportProtocol = IPPROTO_TCP; federatedRoute.destinationCIDR = 128;
-    federatedRoute.pathMTU = cousinRouteMinimumPathMTU; federatedRoute.endpointKind = CousinRouteEndpointKind::privateContainer;
-    suite.require(ClusterMachine::parseIPAddressLiteral("fd00:9b::21", federatedRoute.destinationPublicAddress),
+    ProdigyLocalCousinServicePermissionRequest federatedPermissionRequest = {};
+    pairBrain.boottimens = 191;
+    federatedPermissionRequest.expectedAuthorityGeneration = pairBrain.masterAuthorityRuntimeState.generation;
+    federatedPermissionRequest.expectedMasterUUID = selfUUID;
+    federatedPermissionRequest.expectedMasterBootNs = pairBrain.boottimens;
+    federatedPermissionRequest.permission = federatedPermissions.source;
+    ProdigyLocalCousinServicePermissionResponse federatedPermissionResponse = {};
+    pairBrain.holdRuntimePersistence = true;
+    if (!pairBrain.commitLocalCousinServicePermission(federatedPermissionRequest, federatedPermissionResponse)) {
+      std::fprintf(stderr, "Federated permission setup: %s\n", federatedPermissionResponse.failure.c_str());
+      suite.expect(false, "cluster_pair_revoke_owner_commits_derived_permission_through_native_owner");
+      return;
+    }
+    pairBrain.finishRuntimePersistence(true);
+    suite.require(acknowledgeCurrent(pairBrain, pairPeerA),
+                  "cluster_pair_revoke_owner_records_durable_derived_permission_quorum_before_revoke");
+    const auto installedSource = pairBrain.queryLocalCousinServicePermission(
+        {1, federatedPermissions.source.permissionUUID}).permission;
+    ProdigyCousinCounterpart counterpart = {};
+    counterpart.permission = federatedPermissions.destination;
+    counterpart.containerUUID = 0x9b21;
+    counterpart.shardGroups = 1;
+    counterpart.service = counterpart.permission.authorizedService;
+    counterpart.publicTCPPort = 9443;
+    suite.require(ClusterMachine::parseIPAddressLiteral("fd00:9b::21", counterpart.publicAddress),
                   "cluster_pair_revoke_owner_parses_federated_private_destination");
-    federatedRoute.destinationTCPPort = 9443; federatedRoute.keyEpoch = request.enrollment.agreedKeyEpoch;
-    federatedRoute.rootGeneration = request.enrollment.rootGeneration; federatedRoute.state = CousinRouteState::active;
-    federatedRoute.generation = 1;
-    federatedRoute.issuedAtMs = Time::now<TimeResolution::ms>();
-    federatedRoute.expiresAtMs = federatedRoute.issuedAtMs + cousinRouteMaximumLifetimeMs;
-    suite.require(cousinRouteStructurallyValid(federatedRoute),
+    CousinRouteRecord federatedRoute = {};
+    suite.require(prodigyFederatedDeriveCousinRoute(federatedPermissions, counterpart,
+                      request.enrollment.agreedKeyEpoch, request.enrollment.rootGeneration,
+                      Time::now<TimeResolution::ms>(), cousinRouteMaximumLifetimeMs, nullptr,
+                      CousinRouteState::active, federatedRoute),
                   "cluster_pair_revoke_owner_constructs_current_federated_route");
+    // Recover the previously committed route without a live remote carrier,
+    // just as the remaining cluster does when the old peer disappears.
+    auto recovered = pairBrain.masterAuthorityRuntimeState;
+    recovered.cousinRoutes.push_back(federatedRoute);
+    suite.require(prodigyCousinRoutesValid(recovered.cousinRoutes, clusterUUID) &&
+                      pairBrain.localCousinServicePermissionScopeAllowsRoute(installedSource, federatedRoute),
+                  "cluster_pair_revoke_owner_recovers_exact_durable_route");
+    pairBrain.masterAuthorityRuntimeState = std::move(recovered);
+    pairBrain.commitMasterAuthorityStateChangeAsync([](bool) {});
+    pairBrain.finishRuntimePersistence(true);
+    suite.require(acknowledgeCurrent(pairBrain, pairPeerA),
+                  "cluster_pair_revoke_owner_qualifies_recovered_route");
     auto manualRoute = federatedRoute; ++manualRoute.routeUUID; ++manualRoute.operationUUID;
-    ++manualRoute.sourcePermissionUUID;
-    pairBrain.masterAuthorityRuntimeState.cousinRoutes.push_back(manualRoute);
+    // A manual operation on the very same derived permission stays manual.
+    suite.expect(!pairBrain.ownsFederatedRouteForRevocation(manualRoute) &&
+                     pairBrain.ownsFederatedRouteForRevocation(federatedRoute),
+                 "cluster_pair_revoke_owner_distinguishes_a_manual_operation_on_the_same_permission");
     ProdigyClusterPairAuthorityRevokeRequest revoke = {};
     revoke.expectedAuthorityGeneration = pairBrain.masterAuthorityRuntimeState.generation;
     revoke.pairUUID = request.enrollment.pairUUID;
@@ -46259,12 +46295,8 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     suite.expect(!pairBrain.revokeClusterPairAuthority(staleRevoke, revokeResponse),
                  "cluster_pair_revoke_owner_rejects_stale_generation_before_admission");
     suite.expect(!pairBrain.revokeClusterPairAuthority(revoke, revokeResponse),
-                 "cluster_pair_revoke_owner_keeps_manual_route_as_hard_block");
-    pairBrain.masterAuthorityRuntimeState.cousinRoutes.clear();
-    pairBrain.masterAuthorityRuntimeState.cousinRoutes.push_back(federatedRoute);
-    suite.expect(!pairBrain.revokeClusterPairAuthority(revoke, revokeResponse),
                  "cluster_pair_revoke_owner_rejects_one_of_three_revocation_capabilities");
-    acknowledgePairCapabilities(pairPeerA, uint64_t(2 | 32 | 64 | 128));
+    acknowledgePairCapabilities(pairPeerA, uint64_t(2 | 32 | 64 | 512 | 1024 | 8192 | 32768 | 128));
     suite.require(pairBrain.revokeClusterPairAuthority(revoke, revokeResponse) && revokeResponse.found,
                   "cluster_pair_revoke_owner_admits_two_of_three_authenticated_capabilities");
     auto& revocationOperation = pairBrain.masterAuthorityRuntimeState.clusterPairEnrollmentOperations.front();
@@ -46369,14 +46401,16 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
                   "cluster_pair_revoke_owner_serializes_v2_tombstone_runtime")) return;
     std::memcpy(&v2Marker, v2RuntimeBytes.data(), sizeof(v2Marker));
     std::memcpy(&v2Version, v2RuntimeBytes.data() + sizeof(v2Marker), sizeof(v2Version));
-    suite.expect(v2Marker == UINT64_MAX && v2Version == 13 &&
+    suite.expect(v2Marker == UINT64_MAX && v2Version == 18 &&
+                     v2RuntimeRoundTrip.cousinRoutes.size() == 1 &&
+                     cousinRouteTerminal(v2RuntimeRoundTrip.cousinRoutes.front()) &&
                      v2RuntimeRoundTrip.clusterPairEnrollmentOperations.size() == 1 &&
                      v2RuntimeRoundTrip.clusterPairEnrollmentOperations.front().revocationRequested &&
                      v2RuntimeRoundTrip.clusterPairEnrollmentOperations.front().projectionsWithdrawn &&
                      v2RuntimeRoundTrip.clusterPairEnrollmentOperations.front().revocationFrozenElectorate ==
                          revocationOperation.revocationFrozenElectorate &&
                      v2RuntimeRoundTrip.clusterPairEnrollments.front().state == ProdigyClusterPairEnrollmentState::revoked,
-                 "cluster_pair_revoke_owner_runtime_v13_round_trips_tombstone_and_frozen_electorate");
+                 "cluster_pair_revoke_owner_runtime_v18_round_trips_route_tombstone_and_frozen_electorate");
     String masqueradingV12 = v2RuntimeBytes;
     const uint64_t forgedV12 = 12;
     std::memcpy(masqueradingV12.data() + sizeof(uint64_t), &forgedV12, sizeof(forgedV12));
@@ -46403,6 +46437,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     suite.expect(!pairBrain.prepareReplicatedMasterAuthorityTransition(resurrected, prepared),
                  "cluster_pair_revoke_owner_rejects_replayed_active_root_after_tombstone");
   }
+  if (pairRevokeOnly) { thisNeuron = previousNeuron; return; }
 
   {
     // The projection ACK is accepted only from the currently authenticated
@@ -47920,6 +47955,13 @@ int main(void)
   {
     TestSuite suite;
     testTransportCredentialEnrollmentOwner(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "pair-revoke-federated-drain") == 0)
+  {
+    TestSuite suite;
+    testTransportCredentialEnrollmentOwner(suite, false, true);
+    std::printf("PAIR_REVOKE_FEDERATED_DRAIN_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (getenv("PRODIGY_TEST_TRANSPORT_CREDENTIALS_ONLY") != nullptr)
