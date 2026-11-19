@@ -36,6 +36,127 @@ constexpr static inline uint32_t vultrManagedVPCDeleteRetryMs = 2'000u;
 constexpr static inline uint32_t vultrMachineDeleteMaxAttempts = 30u;
 constexpr static inline uint32_t vultrMachineDeleteRetryMs = 2'000u;
 
+// Vultr tags are a flat shared namespace.  This is the exact membership shape
+// written by this provider: the `0x` plus 2..32 lowercase hexadecimal digits
+// emitted by `assignItoh` for the cluster UUID.
+// Do not remove broader `prodigy-*` values: they may be user-managed tags.
+static inline bool vultrIsProdigyClusterMembershipTag(std::string_view value)
+{
+  constexpr std::string_view prefix = "prodigy-cluster-";
+  if (value.size() < prefix.size() + 4 || value.size() > prefix.size() + 34 ||
+      value.substr(0, prefix.size()) != prefix || value[prefix.size()] != '0' ||
+      value[prefix.size() + 1] != 'x' || ((value.size() - prefix.size() - 2) & 1u) != 0 ||
+      (value[prefix.size() + 2] == '0' && value[prefix.size() + 3] == '0'))
+  {
+    return false;
+  }
+
+  for (char ch : value.substr(prefix.size() + 2))
+  {
+    if ((ch < '0' || ch > '9') && (ch < 'a' || ch > 'f'))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct VultrMachineTagReconciliation {
+  Vector<String> retainedTags = {};
+  uint32_t totalTagCount = 0;
+  uint32_t historicalProdigyClusterTagCount = 0;
+  uint32_t prodigyTagCount = 0;
+  uint32_t currentClusterTagCount = 0;
+
+  bool alreadyCanonical(void) const
+  {
+    return prodigyTagCount == 1 && currentClusterTagCount == 1 && historicalProdigyClusterTagCount == 0;
+  }
+};
+
+static inline bool vultrExtractStringMachineTags(simdjson::dom::element machine, Vector<String>& tags)
+{
+  tags.clear();
+  auto values = machine["tags"];
+  if (values.is_array() == false)
+  {
+    return false;
+  }
+  for (auto value : values.get_array())
+  {
+    std::string_view text;
+    if (value.get(text))
+    {
+      tags.clear();
+      return false;
+    }
+    String tag = {};
+    tag.assign(text.data(), text.size());
+    tags.push_back(std::move(tag));
+  }
+  return true;
+}
+
+static inline VultrMachineTagReconciliation vultrReconcileMachineTags(
+    const Vector<String>& existingTags, const String& currentClusterTag)
+{
+  VultrMachineTagReconciliation result = {};
+  for (const String& tag : existingTags)
+  {
+    ++result.totalTagCount;
+    std::string_view value(reinterpret_cast<const char *>(tag.data()), size_t(tag.size()));
+    if (value == "prodigy")
+    {
+      ++result.prodigyTagCount;
+      continue;
+    }
+    if (value == std::string_view(reinterpret_cast<const char *>(currentClusterTag.data()), size_t(currentClusterTag.size())))
+    {
+      ++result.currentClusterTagCount;
+      continue;
+    }
+    if (vultrIsProdigyClusterMembershipTag(value))
+    {
+      ++result.historicalProdigyClusterTagCount;
+      continue;
+    }
+    result.retainedTags.push_back(tag);
+  }
+  return result;
+}
+
+static inline bool vultrReconciledMachineTagsMatch(const Vector<String>& observedTags,
+                                                    const VultrMachineTagReconciliation& expected,
+                                                    const String& currentClusterTag)
+{
+  VultrMachineTagReconciliation observed = vultrReconcileMachineTags(observedTags, currentClusterTag);
+  if (observed.alreadyCanonical() == false || observed.retainedTags.size() != expected.retainedTags.size())
+  {
+    return false;
+  }
+
+  // Tags are an unordered provider set. Compare multiplicities so duplicate
+  // unrelated user tags are neither silently removed nor invented.
+  for (const String& expectedTag : expected.retainedTags)
+  {
+    uint32_t expectedCount = 0;
+    uint32_t observedCount = 0;
+    for (const String& tag : expected.retainedTags)
+    {
+      expectedCount += (tag == expectedTag);
+    }
+    for (const String& tag : observed.retainedTags)
+    {
+      observedCount += (tag == expectedTag);
+    }
+    if (expectedCount != observedCount)
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
 static inline bool vultrVerifiedResourceNotFound(MultiCurlClient::Status status, long statusCode)
 {
   return status == MultiCurlClient::Status::success && statusCode == 404;
@@ -2084,55 +2205,30 @@ private:
 
     String clusterTag = {};
     clusterTag.snprintf<"prodigy-cluster-{}"_ctv>(clusterUUID);
-    std::string_view clusterTagView(reinterpret_cast<const char *>(clusterTag.data()), size_t(clusterTag.size()));
+    Vector<String> existingTags = {};
+    if (vultrExtractStringMachineTags(dev, existingTags) == false)
+    {
+      error.snprintf<"vultr tag detail-get invalid-tags kind={}"_ctv>(String(taggableMachineKindName(kind)));
+      co_return false;
+    }
 
-    bool hasProdigyTag = hasTag(dev, "prodigy");
-    bool hasClusterTag = hasTag(dev, clusterTagView);
-    if (hasProdigyTag && hasClusterTag)
+    VultrMachineTagReconciliation reconciliation = vultrReconcileMachineTags(existingTags, clusterTag);
+    if (reconciliation.alreadyCanonical())
     {
       co_return true;
     }
 
     String body = {};
     body.append("{\"tags\":["_ctv);
-
     bool first = true;
-    uint32_t tagCount = 0;
-    uint32_t historicalProdigyClusterTagCount = 0;
-    if (auto tags = dev["tags"]; tags.is_array())
+    for (const String& tag : reconciliation.retainedTags)
     {
-      for (auto tag : tags.get_array())
+      if (first == false)
       {
-        std::string_view value;
-        if (tag.get(value))
-        {
-          continue;
-        }
-
-        ++tagCount;
-        constexpr std::string_view prodigyClusterTagPrefix = "prodigy-cluster-";
-        if (value.size() >= prodigyClusterTagPrefix.size() &&
-            value.substr(0, prodigyClusterTagPrefix.size()) == prodigyClusterTagPrefix &&
-            value != clusterTagView)
-        {
-          ++historicalProdigyClusterTagCount;
-        }
-
-        if (value == "prodigy" || value == clusterTagView)
-        {
-          continue;
-        }
-
-        if (first == false)
-        {
-          body.append(","_ctv);
-        }
-
-        String tagText = {};
-        tagText.assign(value.data(), value.size());
-        prodigyAppendEscapedJSONStringLiteral(body, tagText);
-        first = false;
+        body.append(","_ctv);
       }
+      prodigyAppendEscapedJSONStringLiteral(body, tag);
+      first = false;
     }
 
     if (first == false)
@@ -2154,7 +2250,36 @@ private:
     {
       error.snprintf<"vultr tag patch failed kind={} transport={itoa} http={itoa} tags={itoa} historicalProdigyClusterTags={itoa}"_ctv>(
           String(taggableMachineKindName(kind)), uint32_t(response.status), uint32_t(response.statusCode),
-          tagCount, historicalProdigyClusterTagCount);
+          reconciliation.totalTagCount, reconciliation.historicalProdigyClusterTagCount);
+      co_return false;
+    }
+
+    String readbackResponse = {};
+    MultiCurlClient::Status readbackTransportStatus = {};
+    long readbackHTTPStatus = 0;
+    if (co_await fetchMachineDetail(coro, cloudID, kind, readbackResponse,
+                                    &readbackTransportStatus, &readbackHTTPStatus) == false)
+    {
+      error.snprintf<"vultr tag patch readback failed kind={} transport={itoa} http={itoa}"_ctv>(
+          String(taggableMachineKindName(kind)), uint32_t(readbackTransportStatus), uint32_t(readbackHTTPStatus));
+      co_return false;
+    }
+
+    simdjson::dom::parser readbackParser;
+    simdjson::dom::element readbackDocument;
+    simdjson::dom::element readbackMachine = {};
+    if (readbackParser.parse(readbackResponse.c_str(), readbackResponse.size()).get(readbackDocument) ||
+        extractResourceObject(readbackDocument, kind, readbackMachine) == false)
+    {
+      error.snprintf<"vultr tag patch readback invalid-response kind={}"_ctv>(String(taggableMachineKindName(kind)));
+      co_return false;
+    }
+    Vector<String> readbackTags = {};
+    if (vultrExtractStringMachineTags(readbackMachine, readbackTags) == false ||
+        vultrReconciledMachineTagsMatch(readbackTags, reconciliation, clusterTag) == false)
+    {
+      error.snprintf<"vultr tag patch readback mismatch kind={} retained={itoa}"_ctv>(
+          String(taggableMachineKindName(kind)), uint32_t(reconciliation.retainedTags.size()));
       co_return false;
     }
 
