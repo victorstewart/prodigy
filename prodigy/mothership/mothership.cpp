@@ -11682,6 +11682,8 @@ private:
       }
     }
 
+  public:
+
     bool ensureCloudMachinesTaggedLocally(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, String *failure = nullptr)
     {
       if (failure)
@@ -11802,8 +11804,6 @@ private:
 
       return true;
     }
-
-  public:
 
     explicit ClusterCreateHooks(Mothership *mothership, MothershipTunnelGatewayAuth tunnelProviderGatewayAuth = {},
                                 String initialTestBundlePath = {}, String initialTestBundleSHA256 = {})
@@ -34492,6 +34492,52 @@ LOCAL_RUNTIME
     printManagedCluster(stored);
   }
 
+  void runReconcileAdoptedVultrMachineTags(int argc, char *argv[])
+  {
+    String identity = {};
+    uint128_t clusterUUID = 0;
+    if (argc == 1) identity.assign(argv[0]);
+    if (!prodigyParseCanonicalHex128(identity, clusterUUID) || clusterUUID == 0)
+    {
+      basics_log("usage: reconcileAdoptedVultrMachineTags [exact cluster UUID]\n");
+      exit(EXIT_FAILURE);
+    }
+
+    String failure = {};
+    MothershipProdigyCluster cluster = {};
+    MothershipClusterRegistry registry = openClusterRegistry();
+    MothershipClusterRegistry::BGPOriginPolicyLock registryLock = {};
+    if (!registry.lockBGPOriginPolicy(registryLock, &failure) ||
+        !registry.getClusterByIdentity(identity, cluster, &failure))
+    {
+      basics_log("reconcileAdoptedVultrMachineTags success=0 failure=%s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    if (cluster.clusterUUID != clusterUUID || cluster.provider != MothershipClusterProvider::vultr)
+    {
+      basics_log("reconcileAdoptedVultrMachineTags success=0 failure=expected registered Vultr cluster\n");
+      exit(EXIT_FAILURE);
+    }
+
+    Vector<ClusterMachine> machines = {};
+    for (const MothershipProdigyClusterMachine& registered : cluster.machines)
+    {
+      if (registered.source != MothershipClusterMachineSource::adopted || registered.backing != ClusterMachineBacking::cloud)
+        continue;
+      ClusterMachine machine = {};
+      mothershipFillAdoptedClusterMachine(registered, machine);
+      machines.push_back(std::move(machine));
+    }
+    ClusterCreateHooks hooks(this);
+    if (!hooks.ensureCloudMachinesTaggedLocally(cluster, machines, &failure))
+    {
+      basics_log("reconcileAdoptedVultrMachineTags success=0 failure=%s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("reconcileAdoptedVultrMachineTags success=1 cluster=%s verifiedMachines=%llu\n",
+               identity.c_str(), static_cast<unsigned long long>(machines.size()));
+  }
+
   void runResumeClusterCreation(int argc, char *argv[])
   {
     if (argc != 2 || std::strlen(argv[0]) != 34 || std::strncmp(argv[0], "0x", 2) != 0)
@@ -41652,6 +41698,7 @@ public:
         {"queryPublicIPv6FleetPool",        &Mothership::runQueryPublicIPv6FleetPool       },
         {"rearmRetainedStatefulDeployment", &Mothership::runRearmRetainedStatefulDeployment},
         {"recommendClusterForApplications", &Mothership::runRecommendClusterForApplications},
+        {"reconcileAdoptedVultrMachineTags", &Mothership::runReconcileAdoptedVultrMachineTags},
         {"reconcileGlobalSingleWriter",                 &Mothership::runReconcileGlobalSingleWriter                 },
         {"recoverLocalClusterAuthority",    &Mothership::runRecoverLocalClusterAuthority   },
         {"recoverMaterializedStatefulDeployment", &Mothership::runRecoverMaterializedStatefulDeployment },
@@ -41811,6 +41858,7 @@ int main(int argc, char *argv[])
     message.append("\tenables complete DNS credential and ACME configuration exactly once on an existing unconfigured cluster through the durable configure acknowledgement; it does not restart or recreate machines\n");
     message.append("rotateClusterDNSCredential [name|clusterUUID] [expected old credential] [new credential] [--check]\n");
     message.append("\trotates only a complete cluster DNS credential reference through the configure acknowledgement and durable exact-old CAS; it does not restart or recreate machines\n");
+    message.append("reconcileAdoptedVultrMachineTags [exact cluster UUID]\n");
     message.append("resumeClusterCreation [exact 0x cluster UUID] [expected seed cloud UUID|approved test bundle.zst]\n");
     message.append("printClusters\n");
     message.append("\tlists all managed Prodigy cluster records with their clusterUUIDs\n");
