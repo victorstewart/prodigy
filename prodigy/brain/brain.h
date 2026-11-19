@@ -25136,13 +25136,38 @@ public:
           prodigyCrossClusterMasqueGatewayRuntimeFragment(
               effective,
               authority->pairUUID, authority->localMachineUUID);
-      if (!masterAuthorityRuntimeStateDurable ||
-          durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation ||
-          authority == nullptr ||
-          !crossClusterMasqueGatewayAuthoritiesExactlyEqual(runtime.authority, *authority) ||
-          !crossClusterMasqueGatewayPlanMatchesAuthority(runtime.plan, *authority, fragment) ||
-          replayedDeploymentIDs.contains(runtime.plan.uuid))
+      const char *gatewayReplayPredicate = nullptr;
+      if (!masterAuthorityRuntimeStateDurable)
+        gatewayReplayPredicate = "authority-state-not-durable";
+      else if (durableMasterAuthorityRuntimeStateGeneration !=
+               masterAuthorityRuntimeState.generation)
+        gatewayReplayPredicate = "authority-generation-not-durable";
+      else if (authority == nullptr)
+        gatewayReplayPredicate = "desired-active-authority-missing";
+      else if (!crossClusterMasqueGatewayAuthoritiesExactlyEqual(
+                   runtime.authority, *authority))
+        gatewayReplayPredicate = "runtime-authority-mismatch";
+      else if (!crossClusterMasqueGatewayPlanMatchesAuthority(
+                   runtime.plan, *authority, fragment))
+        gatewayReplayPredicate = "plan-authority-fragment-or-lease-mismatch";
+      else if (replayedDeploymentIDs.contains(runtime.plan.uuid))
+        gatewayReplayPredicate = "duplicate-plan-uuid";
+      if (gatewayReplayPredicate != nullptr)
       {
+        if (failure != nullptr)
+        {
+          String gatewayReplayPredicateText = {};
+          gatewayReplayPredicateText.assign(gatewayReplayPredicate);
+          failure->snprintf<
+              "stateUpload gateway replay rejected predicate={} machine={itoh} pair={itoh} runtimeGeneration={itoa} authorityGeneration={itoa} durableGeneration={itoa} currentGeneration={itoa} expectedFragment={itoa} planFragment={itoa} planUUID={itoh}"_ctv>(
+              gatewayReplayPredicateText, machine->uuid, runtime.authority.pairUUID,
+              runtime.authority.generation,
+              authority == nullptr ? 0 : authority->generation,
+              durableMasterAuthorityRuntimeStateGeneration,
+              masterAuthorityRuntimeState.generation, fragment,
+              runtime.plan.fragment, runtime.plan.uuid);
+          return false;
+        }
         return reject("gateway replay authority is unavailable or conflicts");
       }
       replayedDeploymentIDs.insert_or_assign(runtime.plan.uuid, runtime.plan.config.deploymentID());
