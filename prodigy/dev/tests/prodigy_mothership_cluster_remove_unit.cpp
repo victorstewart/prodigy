@@ -777,6 +777,28 @@ int main(void)
     suite.expect(stringContains(command, "/run/prodigy /var/lib/prodigy /var/log/prodigy"), "remove_remote_uninstall_removes_runtime_state_and_logs");
     suite.expect(stringContains(command, "/var/lib/prodigy-retained/0x1234/runtime-recovery"), "remove_remote_uninstall_preserves_runtime_recovery_evidence");
     suite.expect(stringContains(command, "systemctl daemon-reload || true; systemctl reset-failed prodigy || true"), "remove_remote_uninstall_reloads_systemd");
+    char directory[] = "/tmp/prodigy-empty-install-XXXXXX";
+    suite.expect(::mkdtemp(directory) != nullptr, "empty_uninstall_fixture_created");
+    const std::filesystem::path fixture(directory);
+    const auto containers = fixture / "containers";
+    const auto dropins = fixture / "prodigy.service.d";
+    std::filesystem::create_directories(containers / "storage");
+    std::filesystem::create_directories(containers / "store");
+    std::filesystem::create_directory(dropins);
+    std::ofstream(containers / "store" / "keep") << "retained";
+    String cleanup = {};
+    mothershipAppendEmptyRemoteRuntimeDirectoryCleanupCommand(cleanup);
+    std::string script(cleanup.c_str());
+    replaceAll(script, "/containers", containers.string());
+    replaceAll(script, "/etc/systemd/system/prodigy.service.d", dropins.string());
+    const auto run = [&]() { return ::system(("/bin/sh -c " + shellQuote(script)).c_str()) == 0; };
+    suite.expect(run() && !std::filesystem::exists(containers / "storage") &&
+                 !std::filesystem::exists(dropins) && std::filesystem::exists(containers / "store" / "keep"),
+                 "uninstall_preserves_nonempty_container_storage");
+    std::filesystem::remove(containers / "store" / "keep");
+    suite.expect(run() && !std::filesystem::exists(containers) && run(),
+                 "uninstall_clears_empty_storage_directories_idempotently");
+    std::filesystem::remove_all(fixture);
   }
 
   {
