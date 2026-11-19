@@ -10706,8 +10706,19 @@ static void testCrossClusterMasqueGatewayConnectorLeaseLifecycle(TestSuite& suit
       "masque_connector_normal_replay_does_not_require_fresh_gateway_upload");
   ++promoted.crossClusterMasqueGatewayBrainRuntimes[0].plan.system.gatewayGeneration;
   normalRecoveryBootstraps.clear();
-  suite.expect(!promoted.collectNeuronStateUploadBootstraps(&host, normalRecoveryBootstraps),
-      "masque_connector_normal_replay_rejects_wrong_gateway_authority");
+  String wrongGatewayReplayFailure = {};
+  const bool wrongGatewayReplayRejected =
+      !promoted.collectNeuronStateUploadBootstraps(
+          &host, normalRecoveryBootstraps, &wrongGatewayReplayFailure);
+  constexpr char gatewayReplayDiagnosticPrefix[] =
+      "stateUpload gateway replay rejected predicate=plan-authority-fragment-or-lease-mismatch";
+  suite.expect(wrongGatewayReplayRejected &&
+                   wrongGatewayReplayFailure.size() >=
+                       sizeof(gatewayReplayDiagnosticPrefix) - 1 &&
+                   std::memcmp(wrongGatewayReplayFailure.data(),
+                               gatewayReplayDiagnosticPrefix,
+                               sizeof(gatewayReplayDiagnosticPrefix) - 1) == 0,
+      "masque_connector_normal_replay_reports_wrong_gateway_authority_predicate");
   --promoted.crossClusterMasqueGatewayBrainRuntimes[0].plan.system.gatewayGeneration;
   promoted.crossClusterMasqueGatewayBrainRuntimes[0].authenticatedInventory = true;
 
