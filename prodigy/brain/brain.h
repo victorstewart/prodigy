@@ -15854,7 +15854,7 @@ public:
     // The retained plan must receive it before it is reserialized as a Neuron
     // stateUpload bootstrap.
     if (recoveringPersistedNeuronInventory && plan.isStateful &&
-        deployment->plan.isStateful && deployment->plan.stateful.allMasters &&
+        deployment->plan.stateful.writerMode == StatefulWriterMode::allMasters &&
         plan.nShardGroups == 0)
     {
       bool authorityDeclaredCardinality = false;

@@ -29903,7 +29903,7 @@ static void testBrainReplicatedAllMastersRuntimeRestoresDurableCardinality(TestS
   ApplicationDeployment deployment = {};
   deployment.plan = makeDeploymentPlan(62'124, 1);
   deployment.plan.isStateful = true; deployment.plan.config.type = ApplicationType::stateful;
-  deployment.plan.stateful.allMasters = true;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
   brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
   brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
   ContainerView seed = {};
