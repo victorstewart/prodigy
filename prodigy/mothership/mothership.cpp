@@ -10790,6 +10790,37 @@ private:
       failure.append(detail);
       return false;
     }
+    // A mixed-fleet retry can follow a successful legacy local commit and
+    // a rejected reciprocal commit. The read-only query already describes its
+    // wire version even when no record is present. Resume only an exact,
+    // qualified V3 active authority. V3 cannot install a new V4 identity.
+    ProdigyCrossClusterMasqueGatewayAuthorityQuery query = {};
+    query.pairUUID = authority.pairUUID;
+    query.localMachineUUID = authority.localMachineUUID;
+    if (!requestTopicRoundTrip(MothershipTopic::pullCrossClusterMasqueGatewayAuthority, query, response, failure))
+      return false;
+    if (!response.success || response.localClusterUUID != cluster.clusterUUID)
+    {
+      failure.assign("gateway authority probe returned an unexpected cluster"_ctv);
+      return false;
+    }
+    if (response.authority.protocolVersion == 3)
+    {
+      CrossClusterMasqueGatewayAuthority legacy = authority;
+      legacy.protocolVersion = 3;
+      String expectedLegacy, observedLegacy;
+      if (authority.state == CrossClusterMasqueGatewayState::active && response.found && response.qualified &&
+          BitseryEngine::serialize(expectedLegacy, legacy) &&
+          BitseryEngine::serialize(observedLegacy, response.authority) && expectedLegacy == observedLegacy)
+        return true;
+      failure.assign("legacy Brain has no exact qualified gateway authority to resume"_ctv);
+      return false;
+    }
+    if (response.authority.protocolVersion != CrossClusterMasqueGatewayAuthority::version)
+    {
+      failure.assign("gateway authority probe returned an unsupported version"_ctv);
+      return false;
+    }
     if (!requestCrossClusterMasqueGatewayAuthorityRoundTrip(
             request, artifactBlob, response, failure))
     {
@@ -10817,9 +10848,6 @@ private:
     // the durable generation. A withdrawal also waits for the exact gateway's
     // terminal kill acknowledgement or authenticated absence before its slot is
     // reusable. This makes a resumed configure or withdrawal idempotent.
-    ProdigyCrossClusterMasqueGatewayAuthorityQuery query = {};
-    query.pairUUID = authority.pairUUID;
-    query.localMachineUUID = authority.localMachineUUID;
     const unsigned attempts = authority.state ==
         CrossClusterMasqueGatewayState::withdrawn ? 300 : 30;
     for (unsigned attempt = 0; attempt < attempts; ++attempt)
