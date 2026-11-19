@@ -430,6 +430,33 @@ int main(void)
   static_assert(MeshRegistry::Radar::seeding == MeshServices::generateStatefulService(5, 4));
   static_assert(MeshRegistry::Pulse::seeders == MeshRegistry::Pulse::seeding);
   testFederatedDerivation(suite);
+  for (uint16_t app : {MeshRegistry::Hot::applicationID, MeshRegistry::Cold::applicationID}) {
+    auto peer = validLocalCousinPermission();
+    peer.protocolVersion = ProdigyLocalCousinServicePermission::purposeVersion;
+    peer.localHalf = CousinRouteHalf::source;
+    peer.purpose = ProdigyCousinServicePurpose::statefulCousin;
+    peer.localApplicationID = peer.peerApplicationID = app;
+    StatefulTopology ordinary = {};
+    ordinary.servingMode = StatefulTopologyServingMode::serve;
+    auto admits = [&](ContainerState state, bool ready, bool privatePeer) {
+      return prodigyCousinSourceContainerStateEligible(peer, state, ready, ordinary, privatePeer);
+    };
+    suite.require(admits(ContainerState::scheduled, true, true),
+        "ordinary_private_kv_writer_can_open_change_stream_before_seed");
+    suite.require(!admits(ContainerState::scheduled, false, true) && !admits(ContainerState::scheduled, true, false) &&
+        !admits(ContainerState::destroying, true, true), "kv_bootstrap_requires_live_private_runtime");
+    peer.peerApplicationID = MeshRegistry::Radar::applicationID;
+    suite.require(!admits(ContainerState::scheduled, true, true), "kv_bootstrap_rejects_cross_store");
+    peer.localApplicationID = peer.peerApplicationID;
+    suite.require(!admits(ContainerState::scheduled, true, true), "graph_cannot_use_kv_bootstrap_permission");
+    peer.localApplicationID = peer.peerApplicationID = app;
+    peer.localHalf = CousinRouteHalf::destination;
+    suite.require(!admits(ContainerState::scheduled, true, true), "kv_bootstrap_requires_source_half");
+    peer.localHalf = CousinRouteHalf::source;
+    peer.protocolVersion = 1;
+    suite.require(!admits(ContainerState::scheduled, true, true), "kv_bootstrap_rejects_legacy_permission");
+  }
+
   for (uint16_t app : {2, 5}) {
     const uint64_t canonical = app == 2 ? MeshRegistry::Pulse::seeding : MeshRegistry::Radar::seeding;
     const uint64_t legacy = app == 2 ? MeshRegistry::Pulse::legacySeedingSlot3 : MeshRegistry::Radar::legacySeedingSlot3;
@@ -554,6 +581,16 @@ int main(void)
     suite.require(prodigyCousinSourceContainerStateEligible(source, ContainerState::scheduled, true, catchup) ==
         (purpose == ProdigyCousinServicePurpose::clientAuthority),
         "prehealthy_writer_cannot_bypass_graph_source_gate");
+    if (purpose == ProdigyCousinServicePurpose::seeding || purpose == ProdigyCousinServicePurpose::sibling) {
+      suite.require(prodigyCousinSourceContainerStateEligible(source, ContainerState::scheduled, true, catchup, true),
+          "runtime_ready_private_writer_can_join_seed_and_replication_peers");
+      auto wrongPeer = source;
+      ++wrongPeer.peerApplicationID;
+      suite.require(!prodigyCousinSourceContainerStateEligible(wrongPeer, ContainerState::scheduled, true, catchup, true),
+          "private_writer_cannot_join_different_application");
+      suite.require(!prodigyCousinSourceContainerStateEligible(source, ContainerState::scheduled, false, catchup, true),
+          "private_writer_waits_for_runtime_readiness");
+    }
     if (purpose == ProdigyCousinServicePurpose::clientAuthority) {
       suite.require(prodigyCousinSourceContainerStateEligible(source, ContainerState::crashedRestarting, true, catchup),
           "client_authority_runtime_ready_restart_is_eligible");
