@@ -10077,7 +10077,10 @@ public:
     if(!db.listValues(crossClusterMasqueGatewaysColumnFamily,values,failure))return false;
     for(const auto& bytes:values) {
       CrossClusterMasqueGatewayAuthority authority;
-      if(!BitseryEngine::deserializeSafe(bytes,authority) || !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority)) {
+      if(!BitseryEngine::deserializeSafe(bytes,authority) ||
+         (authority.protocolVersion == 3 && authority.localClusterUUID == clusterUUID &&
+          !loadCrossClusterMasqueGateway(authority.pairUUID, authority.localMachineUUID, authority, failure)) ||
+         (authority.localClusterUUID == clusterUUID && !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority))) {
         if(failure)failure->assign("local runtime recovery encountered an invalid persisted gateway authority"_ctv);
         return false;
       }
@@ -11171,6 +11174,50 @@ public:
     return matches == 1 && endpointMatches;
   }
 
+  // Read one host's complete ledger before upgrading any legacy row. The
+  // operation lock surrounds callers that persist the conversion. An
+  // interrupted conversion leaves the already-written V4 fragments reserved.
+  bool restoreGatewayFragmentHistory(uint128_t clusterUUID, uint128_t machineUUID, bool persist,
+                                     Vector<CrossClusterMasqueGatewayAuthority>& history, String *failure)
+  {
+    history.clear();
+    Vector<String> values;
+    if (!db.listValues(crossClusterMasqueGatewaysColumnFamily, values, failure)) return false;
+    Vector<uint128_t> legacyPairs;
+    for (const auto& value : values)
+    {
+      CrossClusterMasqueGatewayAuthority row;
+      if (!BitseryEngine::deserializeSafe(value, row)) return false;
+      if (row.localClusterUUID != clusterUUID || row.localMachineUUID != machineUUID) continue;
+      if (row.protocolVersion == 3)
+      {
+        String key, stored;
+        key.snprintf<"{itoa}-{itoa}"_ctv>(row.pairUUID, row.localMachineUUID);
+        if (!db.read(crossClusterMasqueGatewaysColumnFamily, key, stored, failure) || stored != value)
+          return false;
+        legacyPairs.push_back(row.pairUUID);
+      }
+      history.push_back(std::move(row));
+    }
+    if (legacyPairs.empty()) return true;
+    std::sort(history.begin(), history.end(), [](const auto& a, const auto& b) { return a.pairUUID < b.pairUUID; });
+    if (!prodigyRestoreLegacyGatewayFragments(history) || !prodigyCrossClusterMasqueGatewayAuthoritiesValid(history, clusterUUID))
+    {
+      if (failure) failure->assign("legacy gateway fragment history is invalid"_ctv);
+      return false;
+    }
+    if (!persist) return true;
+    for (auto& row : history)
+    {
+      if (std::find(legacyPairs.begin(), legacyPairs.end(), row.pairUUID) == legacyPairs.end()) continue;
+      String key, encoded;
+      key.snprintf<"{itoa}-{itoa}"_ctv>(row.pairUUID, row.localMachineUUID);
+      if (!BitseryEngine::serialize(encoded, row) || !db.write(crossClusterMasqueGatewaysColumnFamily, key, encoded, failure))
+        return false;
+    }
+    return true;
+  }
+
   bool putCrossClusterMasqueGateway(CrossClusterMasqueGatewayAuthority requested,
                                     const ProdigyClusterPairEnrollment& enrollment,
                                     const MothershipProdigyCluster& localCluster,
@@ -11179,6 +11226,11 @@ public:
                                     bool& resumed, String *failure = nullptr)
   {
     recorded = {}; resumed = false;
+    // Fragment selection is a read-select-write allocation across all gateway
+    // records on this host. Serialize it with the durable registry operation
+    // lock so simultaneous pair admissions cannot claim one fragment.
+    G6OperationLock lock;
+    if (!lockG6Operations(lock, failure)) return false;
     const IPPrefix localPrefix = prodigyContainerDatacenterSitePrefix(localCluster.datacenterFragment);
     const IPPrefix peerPrefix = prodigyContainerDatacenterSitePrefix(peerCluster.datacenterFragment);
     const bool derivedFieldsAgree =
@@ -11241,6 +11293,8 @@ public:
     requested.keyGeneration = enrollment.agreedKeyEpoch;
     if (!prodigyDeriveCrossClusterMasquePrivateBGPTuple(requested))
     { if (failure) failure->assign("cross-cluster MASQUE private BGP tuple derivation failed"_ctv); return false; }
+    Vector<CrossClusterMasqueGatewayAuthority> history;
+    if (!restoreGatewayFragmentHistory(localCluster.clusterUUID, requested.localMachineUUID, true, history, failure)) return false;
     // A retired peer can be replaced only after its withdrawn local authority
     // has lost the retired topology identity.  Check before touching the
     // in-memory Vault so a rejected replacement cannot mint even transient
@@ -11273,6 +11327,78 @@ public:
       if (failure) *failure = predecessorFailure;
       return false;
     }
+    // The two reserved gateway fragments are durable per-machine identities.
+    // Retain a pair's original fragment across withdrawal/rejoin, and allocate
+    // a free one only for a genuinely new pair. Only an active authority in
+    // this cluster reserves a fragment: retired global history and a prior
+    // cold cluster must not exhaust the two local runtime identities.
+    uint8_t assignedFragment = 0;
+    const bool preservesPredecessorFragment = predecessorEncoded.size() != 0;
+    bool predecessorWasWithdrawn = false;
+    if (preservesPredecessorFragment)
+    {
+      CrossClusterMasqueGatewayAuthority predecessor = {};
+      if (!BitseryEngine::deserializeSafe(predecessorEncoded, predecessor) ||
+          predecessor.protocolVersion != CrossClusterMasqueGatewayAuthority::version ||
+          !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(predecessor))
+      {
+        if (failure) failure->assign("cross-cluster MASQUE gateway predecessor is unsupported"_ctv);
+        return false;
+      }
+      assignedFragment = predecessor.runtimeFragment;
+      predecessorWasWithdrawn = predecessor.state == CrossClusterMasqueGatewayState::withdrawn;
+    }
+    bool firstUsed = false, secondUsed = false;
+    for (const auto& existing : history)
+    {
+      if (existing.localMachineUUID != requested.localMachineUUID ||
+          existing.localClusterUUID != requested.localClusterUUID ||
+          existing.state != CrossClusterMasqueGatewayState::active ||
+          existing.pairUUID == requested.pairUUID) continue;
+      if (existing.protocolVersion == 3)
+      {
+        if (failure) failure->assign("cross-cluster MASQUE gateway active legacy authority is unsupported"_ctv);
+        return false;
+      }
+      if (existing.protocolVersion != CrossClusterMasqueGatewayAuthority::version ||
+          !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(existing))
+      {
+        if (failure) failure->assign("cross-cluster MASQUE gateway history is unsupported"_ctv);
+        return false;
+      }
+      firstUsed |= existing.runtimeFragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
+      secondUsed |= existing.runtimeFragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond;
+    }
+    if (preservesPredecessorFragment)
+    {
+      if ((assignedFragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst && firstUsed) ||
+          (assignedFragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond && secondUsed))
+      {
+        if (!predecessorWasWithdrawn)
+        {
+          if (failure) failure->assign("cross-cluster MASQUE gateway active fragment conflicts"_ctv);
+          return false;
+        }
+        assignedFragment = !firstUsed ? prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst :
+            (!secondUsed ? prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond : 0);
+        if (assignedFragment == 0)
+        {
+          if (failure) failure->assign("cross-cluster MASQUE gateway rejoin has no free durable runtime fragment"_ctv);
+          return false;
+        }
+      }
+    }
+    else
+    {
+      assignedFragment = !firstUsed ? prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst :
+          (!secondUsed ? prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond : 0);
+      if (assignedFragment == 0)
+      {
+        if (failure) failure->assign("cross-cluster MASQUE gateway host has no free durable runtime fragment"_ctv);
+        return false;
+      }
+    }
+    requested.runtimeFragment = assignedFragment;
     ProdigyPairPrivateBGPSecretScope secretScope = {};
     secretScope.pairUUID = requested.pairUUID; secretScope.operationUUID = requested.pairOperationUUID;
     secretScope.keyEpoch = requested.keyGeneration; secretScope.tunnelSlot = requested.tunnelSlot;
@@ -11326,10 +11452,29 @@ public:
   }
 
   bool loadCrossClusterMasqueGateway(uint128_t pairUUID, uint128_t localMachineUUID, CrossClusterMasqueGatewayAuthority& record, String *failure = nullptr)
-  { record = {}; String key = {}; key.snprintf<"{itoa}-{itoa}"_ctv>(pairUUID, localMachineUUID); String encoded = {}; if (!db.read(crossClusterMasqueGatewaysColumnFamily, key, encoded, failure)) return false; if (!BitseryEngine::deserializeSafe(encoded, record) || !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(record) || record.pairUUID != pairUUID || record.localMachineUUID != localMachineUUID) { if (failure) failure->assign("cross-cluster MASQUE gateway record is corrupt"_ctv); return false; } return true; }
+  {
+    record = {};
+    String key, encoded;
+    key.snprintf<"{itoa}-{itoa}"_ctv>(pairUUID, localMachineUUID);
+    if (!db.read(crossClusterMasqueGatewaysColumnFamily, key, encoded, failure)) return false;
+    if (BitseryEngine::deserializeSafe(encoded, record) && record.pairUUID == pairUUID && record.localMachineUUID == localMachineUUID)
+    {
+      if (record.protocolVersion == 3)
+      {
+        Vector<CrossClusterMasqueGatewayAuthority> history;
+        if (!restoreGatewayFragmentHistory(record.localClusterUUID, localMachineUUID, false, history, failure)) return false;
+        for (const auto& row : history) if (row.pairUUID == pairUUID) { record = row; return true; }
+      }
+      else if (prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(record)) return true;
+    }
+    if (failure) failure->assign("cross-cluster MASQUE gateway record is corrupt"_ctv);
+    return false;
+  }
 
   bool withdrawCrossClusterMasqueGateway(uint128_t pairUUID, uint128_t localMachineUUID, uint64_t generation, CrossClusterMasqueGatewayAuthority& record, String *failure = nullptr)
   {
+    G6OperationLock lock;
+    if (!lockG6Operations(lock, failure)) return false;
     if (!loadCrossClusterMasqueGateway(pairUUID, localMachineUUID, record, failure)) return false;
     if (generation == record.generation && record.state == CrossClusterMasqueGatewayState::withdrawn)
     {

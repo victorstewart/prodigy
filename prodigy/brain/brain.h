@@ -11317,9 +11317,9 @@ public:
     response.found = true; response.authority = *record;
     response.qualified = masterAuthorityRuntimeStateDurable &&
         durableMasterAuthorityRuntimeStateGeneration == masterAuthorityRuntimeState.generation &&
-        crossClusterMasqueGatewayAuthorityPairCurrent(*record) &&
-        (record->state == CrossClusterMasqueGatewayState::active ||
-         crossClusterMasqueGatewayAuthorityRuntimeRetired(*record));
+        (record->state == CrossClusterMasqueGatewayState::active
+             ? crossClusterMasqueGatewayAuthorityPairCurrent(*record)
+             : crossClusterMasqueGatewayAuthorityRuntimeRetired(*record));
     return response;
   }
 
@@ -11390,7 +11390,9 @@ public:
     if (request.protocolVersion != ProdigyCrossClusterMasqueGatewayAuthorityRequest::version ||
         !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority) || authority.localClusterUUID != brainConfig.clusterUUID ||
         !weAreMaster || masterAuthorityEpoch == 0 || masterAuthorityPersistencePending != 0 ||
-        masterAuthorityRuntimeState.generation == UINT64_MAX || !crossClusterMasqueGatewayAuthorityPairCurrent(authority))
+        masterAuthorityRuntimeState.generation == UINT64_MAX ||
+        (authority.state == CrossClusterMasqueGatewayState::active &&
+         !crossClusterMasqueGatewayAuthorityPairCurrent(authority)))
       return reject("cross-cluster MASQUE gateway authority is not current local pair authority");
     auto existing = std::find_if(masterAuthorityRuntimeState.crossClusterMasqueGatewayAuthorities.begin(),
         masterAuthorityRuntimeState.crossClusterMasqueGatewayAuthorities.end(), [&](const auto& value) {
@@ -11398,6 +11400,13 @@ public:
         });
     bool sameGenerationReplay = false;
     if (existing != masterAuthorityRuntimeState.crossClusterMasqueGatewayAuthorities.end()) {
+      // A revoked pair can still own a gateway admitted before revocation.
+      // Its exact durable predecessor authorizes terminal cleanup, while a
+      // live authority continues to require the current pair enrollment.
+      if (authority.state == CrossClusterMasqueGatewayState::withdrawn &&
+          (authority.pairAuthorityGeneration != existing->pairAuthorityGeneration ||
+           authority.keyGeneration != existing->keyGeneration))
+        return reject("gateway withdrawal must retain its admitted pair and key generations");
       if (authority.generation == existing->generation) {
         String lhs, rhs; auto left = *existing, right = authority; BitseryEngine::serialize(lhs, left); BitseryEngine::serialize(rhs, right);
         if (lhs != rhs) return reject("cross-cluster MASQUE gateway authority generation conflicts");
@@ -13431,6 +13440,21 @@ public:
         package.containerRuntimeStates.push_back(std::move(state));
       }
     }
+    // Gateway retained-runtime records use the existing package owner so a promoted Brain can replay an exact UUID before the Neuron state upload.
+    for (const CrossClusterMasqueGatewayBrainRuntime& runtime : crossClusterMasqueGatewayBrainRuntimes)
+    {
+      if (runtime.killPending || runtime.plan.system.kind != SystemContainerKind::crossClusterMasqueGateway || runtime.plan.uuid == 0 ||
+          runtime.plan.system.gatewayRecoverySocket.empty() == false || runtime.plan.system.gatewayRecoveryToken.empty() == false ||
+          runtime.plan.system.gatewayLaunchToken.empty() == false) continue;
+      const auto *authority = desiredCrossClusterMasqueGatewayAuthority(runtime.authority.pairUUID, runtime.authority.localMachineUUID);
+      if (authority == nullptr || !crossClusterMasqueGatewayAuthoritiesExactlyEqual(runtime.authority, *authority) ||
+          !crossClusterMasqueGatewayPlanCarriesAuthority(runtime.plan, *authority, runtime.plan.fragment)) continue;
+      BrainReplicatedContainerRuntimeState state = {};
+      state.machineUUID = runtime.authority.localMachineUUID;
+      if (const Machine *machine = findMachineByUUID(state.machineUUID)) state.machinePrivate4 = machine->private4;
+      state.plan = runtime.plan;
+      package.containerRuntimeStates.push_back(std::move(state));
+    }
     // Package application happens before deployment and machine objects are
     // rebuilt.  Keep deferred canonical records in the next snapshot too, so
     // an intervening writer receipt cannot erase the only recovery identity.
@@ -13559,7 +13583,20 @@ public:
     pendingRestoredContainerInventory.clear();
     restoredContainerInventoryReplayByMachine.clear();
     persistedInventoryConfirmedAbsentContainers.clear();
+    bytell_hash_set<uint128_t> retainedGatewayUUIDs = {};
+    for (const BrainReplicatedContainerRuntimeState& state : package.containerRuntimeStates)
+    {
+      if (state.plan.system.kind != SystemContainerKind::crossClusterMasqueGateway) continue;
+      if (state.plan.uuid == 0 || !retainedGatewayUUIDs.insert(state.plan.uuid).second)
+        return false;
+    }
+    for (const BrainReplicatedContainerRuntimeState& state : package.containerRuntimeStates)
+      if (state.plan.system.kind != SystemContainerKind::crossClusterMasqueGateway &&
+          retainedGatewayUUIDs.contains(state.plan.uuid)) return false;
+    for (const BrainReplicatedContainerRuntimeState& state : package.servingRuntimeStates)
+      if (retainedGatewayUUIDs.contains(state.plan.uuid)) return false;
     bytell_hash_set<uint128_t> restoredContainerUUIDs;
+    Vector<BrainReplicatedContainerRuntimeState> retainedGatewayRuntimeStates = {};
     auto retainRuntimeState = [&](const BrainReplicatedContainerRuntimeState& state) {
       // Retirement intent is authoritative before views are reconstructed: a
       // delayed healthy source may attest inventory but cannot re-enter live
@@ -13568,6 +13605,11 @@ public:
                                                                    state.plan.uuid) != nullptr ||
           !restoredContainerUUIDs.insert(state.plan.uuid).second)
       {
+        return;
+      }
+      if (state.plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
+      {
+        retainedGatewayRuntimeStates.push_back(state);
         return;
       }
       pendingReplicatedContainerRuntimeStates[state.plan.config.deploymentID()].push_back(state);
@@ -13579,6 +13621,8 @@ public:
     for (const auto& state : package.servingRuntimeStates) retainRuntimeState(state);
     statefulServingRuntimeStates = package.servingRuntimeStates;
     masterAuthorityRuntimeState = std::move(restoredRuntimeState);
+    for (const BrainReplicatedContainerRuntimeState& state : retainedGatewayRuntimeStates)
+      if (!applyReplicatedCrossClusterMasqueGatewayRuntimeState(state)) return false;
     if (restoreRetiredMachineIdentitiesFromRuntimeState() == false)
     {
       basics_log("persistent master-authority state rejected after apply: invalid machine-retirement journal\n");
@@ -15582,6 +15626,10 @@ public:
 
   ReplicatedContainerRuntimeStateApplyResult applyReplicatedContainerRuntimeStateNow(const BrainReplicatedContainerRuntimeState& state)
   {
+    if (state.plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
+      return applyReplicatedCrossClusterMasqueGatewayRuntimeState(state)
+          ? ReplicatedContainerRuntimeStateApplyResult::applied
+          : ReplicatedContainerRuntimeStateApplyResult::rejected;
     for (const auto& group : globalSingleWriterMemberships())
       if (!globalSingleWriterBindingsMatchRuntimePlan(group,state.plan)) return ReplicatedContainerRuntimeStateApplyResult::rejected;
     if (containerRuntimeStateRetired(masterAuthorityRuntimeState, state.plan.uuid) ||
@@ -30417,6 +30465,49 @@ public:
     return &*found;
   }
 
+  void replicateCrossClusterMasqueGatewayRuntimeStateToFollowers(const CrossClusterMasqueGatewayBrainRuntime& runtime)
+  {
+    if (!weAreMaster || runtime.killPending) return;
+    BrainReplicatedContainerRuntimeState state = {};
+    state.machineUUID = runtime.authority.localMachineUUID;
+    if (const Machine *machine = findMachineByUUID(state.machineUUID)) state.machinePrivate4 = machine->private4;
+    state.plan = runtime.plan;
+    String serialized = {};
+    if (BitseryEngine::serialize(serialized, state))
+      queueBrainReplication(BrainTopic::replicateContainerRuntimeState, serialized);
+  }
+
+  bool applyReplicatedCrossClusterMasqueGatewayRuntimeState(const BrainReplicatedContainerRuntimeState& state)
+  {
+    const ContainerPlan& plan = state.plan;
+    if (plan.system.kind != SystemContainerKind::crossClusterMasqueGateway || plan.uuid == 0 ||
+        state.machineUUID == 0 || plan.system.gatewayRecoverySocket.empty() == false ||
+        plan.system.gatewayRecoveryToken.empty() == false || plan.system.gatewayLaunchToken.empty() == false) return false;
+    const auto *authority = desiredCrossClusterMasqueGatewayAuthority(plan.system.gatewayPairUUID, state.machineUUID);
+    const auto effective = effectiveCrossClusterMasqueGatewayAuthorities(state.machineUUID);
+    const uint8_t fragment = authority == nullptr ? 0 :
+        prodigyCrossClusterMasqueGatewayRuntimeFragment(effective, authority->pairUUID, authority->localMachineUUID);
+    if (authority == nullptr || plan.system.gatewayLocalMachineUUID != state.machineUUID ||
+        !crossClusterMasqueGatewayPlanCarriesAuthority(plan, *authority, fragment)) return false;
+    auto *existing = crossClusterMasqueGatewayBrainRuntime(authority->pairUUID, state.machineUUID);
+    if (existing != nullptr)
+    {
+      if (existing->plan.uuid != plan.uuid || existing->killPending) return false;
+      existing->authority = *authority;
+      existing->plan = plan;
+      existing->neuronIOGeneration = 0;
+      existing->authenticatedInventoryIOGeneration = 0;
+      existing->authenticatedInventory = false;
+      existing->authenticatedInventoryPlan = {};
+      existing->launchDispatched = false;
+      return true;
+    }
+    CrossClusterMasqueGatewayBrainRuntime runtime = {};
+    runtime.authority = *authority; runtime.plan = plan;
+    crossClusterMasqueGatewayBrainRuntimes.push_back(std::move(runtime));
+    return true;
+  }
+
   CrossClusterMasqueGatewayBrainRuntime *crossClusterMasqueGatewayBrainRuntime(
       uint128_t pairUUID, uint128_t machineUUID)
   {
@@ -30676,6 +30767,7 @@ public:
       }
     }
 
+    bool createdRuntime = false;
     for (const auto& authority :
          masterAuthorityRuntimeState.crossClusterMasqueGatewayAuthorities)
     {
@@ -30697,7 +30789,14 @@ public:
       if (existing != nullptr)
       {
         if (!existing->launchDispatched)
+        {
+          // Queue the retained UUID behind the already-durable authority
+          // state before its first Neuron launch. The shared durability gate
+          // below is deliberately global: one reconciliation can create
+          // several gateway runtimes.
+          replicateCrossClusterMasqueGatewayRuntimeStateToFollowers(*existing);
           (void)dispatchCrossClusterMasqueGatewayPlan(machine, *existing);
+        }
         continue;
       }
       const auto effective = effectiveCrossClusterMasqueGatewayAuthorities(
@@ -30721,9 +30820,11 @@ public:
       runtime.authority = authority;
       runtime.plan = std::move(plan);
       crossClusterMasqueGatewayBrainRuntimes.push_back(std::move(runtime));
-      (void)dispatchCrossClusterMasqueGatewayPlan(
-          machine, crossClusterMasqueGatewayBrainRuntimes.back());
+      createdRuntime = true;
     }
+    // Persist the complete set before the durability callback reconciles and
+    // dispatches any first launch.
+    if (createdRuntime) noteMasterAuthorityRuntimeStateChanged();
   }
 
   void noteCrossClusterMasqueGatewayInventory(
@@ -30805,8 +30906,28 @@ public:
     return true;
   }
 
+  void persistUploadedCrossClusterMasqueGatewayAdoptions(
+      Vector<uint128_t> adoptedUUIDs)
+  {
+    if (adoptedUUIDs.empty()) return;
+    noteMasterAuthorityRuntimeStateChanged(true, true,
+        [this, adoptedUUIDs = std::move(adoptedUUIDs)](bool durable) {
+          if (!durable) return;
+          for (uint128_t uuid : adoptedUUIDs)
+          {
+            auto persisted = std::find_if(
+                crossClusterMasqueGatewayBrainRuntimes.begin(),
+                crossClusterMasqueGatewayBrainRuntimes.end(),
+                [&](const auto& candidate) { return candidate.plan.uuid == uuid; });
+            if (persisted != crossClusterMasqueGatewayBrainRuntimes.end())
+              replicateCrossClusterMasqueGatewayRuntimeStateToFollowers(*persisted);
+          }
+        });
+  }
+
   bool handleUploadedCrossClusterMasqueGatewayContainer(
-      NeuronView *neuron, const ContainerPlan& uploaded)
+      NeuronView *neuron, const ContainerPlan& uploaded,
+      Vector<uint128_t> *adoptedUUIDs = nullptr)
   {
     if (uploaded.system.kind != SystemContainerKind::crossClusterMasqueGateway)
       return false;
@@ -30843,6 +30964,10 @@ public:
         adopted.authenticatedInventory = true;
         adopted.launchDispatched = true;
         crossClusterMasqueGatewayBrainRuntimes.push_back(std::move(adopted));
+        if (adoptedUUIDs != nullptr)
+          adoptedUUIDs->push_back(uploaded.uuid);
+        else
+          persistUploadedCrossClusterMasqueGatewayAdoptions({uploaded.uuid});
       }
       else
       {

@@ -17207,8 +17207,7 @@ REMOTE_RUNTIME
   {
     report = {};
     socket.close();
-    String targetName = cluster.name;
-    if (!configureControlTarget(targetName.c_str(), &failure) || !socket.ensureConnected()) return false;
+    if (!socket.configureCluster(cluster, &failure) || !socket.ensureConnected()) return false;
     Message::construct(socket.wBuffer, MothershipTopic::pullClusterReport);
     if (!socket.send()) { failure = socket.ioFailureDetail(); socket.close(); return false; }
     Message *response = socket.recvExpectedTopic(MothershipTopic::pullClusterReport, 1024);
@@ -30815,12 +30814,16 @@ LOCAL_RUNTIME
             secondPair.assignItoh(secondEnrollment.enrollment.pairUUID);
             secondOperation.assignItoh(secondEnrollment.enrollment.operationUUID);
             intentPair.assignItoh(intent.pairUUID);
-            failure.snprintf<"configurePair qualification rejected operation=0x{} first(found={} qualified={} state={} pair=0x{} operation=0x{} generation={} keyEpoch={}) second(found={} qualified={} state={} pair=0x{} operation=0x{} generation={} keyEpoch={}) intent(pair=0x{} firstQualified={} secondQualified={})"_ctv>(
-                operation, unsigned(firstEnrollment.found), unsigned(firstEnrollment.qualified), unsigned(firstEnrollment.enrollment.state),
-                firstPair, firstOperation, firstEnrollment.enrollment.rootGeneration, firstEnrollment.enrollment.agreedKeyEpoch,
+            char diagnostic[1024];
+            std::snprintf(diagnostic, sizeof(diagnostic),
+                "configurePair qualification rejected operation=%s first(found=%u qualified=%u state=%u pair=%s operation=%s generation=%llu keyEpoch=%llu) "
+                "second(found=%u qualified=%u state=%u pair=%s operation=%s generation=%llu keyEpoch=%llu) intent(pair=%s firstQualified=%u secondQualified=%u)",
+                operation.c_str(), unsigned(firstEnrollment.found), unsigned(firstEnrollment.qualified), unsigned(firstEnrollment.enrollment.state),
+                firstPair.c_str(), firstOperation.c_str(), (unsigned long long)firstEnrollment.enrollment.rootGeneration, (unsigned long long)firstEnrollment.enrollment.agreedKeyEpoch,
                 unsigned(secondEnrollment.found), unsigned(secondEnrollment.qualified), unsigned(secondEnrollment.enrollment.state),
-                secondPair, secondOperation, secondEnrollment.enrollment.rootGeneration, secondEnrollment.enrollment.agreedKeyEpoch,
-                intentPair, unsigned(intent.firstQualified), unsigned(intent.secondQualified));
+                secondPair.c_str(), secondOperation.c_str(), (unsigned long long)secondEnrollment.enrollment.rootGeneration, (unsigned long long)secondEnrollment.enrollment.agreedKeyEpoch,
+                intentPair.c_str(), unsigned(intent.firstQualified), unsigned(intent.secondQualified));
+            failure.assign(diagnostic);
           }
         }
         if (valid) {

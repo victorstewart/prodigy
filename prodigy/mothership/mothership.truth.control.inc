@@ -4,7 +4,25 @@ template<class Request, class Response>
 bool globalSingleWriterExchange(MothershipTopic topic, uint128_t site, const Request& source, Response& response, String& failure) {
   String name;
   name.assignItoh(site);
-  return configureControlTarget(name.c_str(), &failure) && requestTopicRoundTrip(topic, source, response, failure, true);
+  MothershipProdigyCluster cluster;
+  {
+    auto registry = openClusterRegistry();
+    if (!registry.getClusterByIdentity(name, cluster, &failure)) return false;
+  }
+  // Release 125 preserves the older diagnostic opcode and appends the three
+  // membership operations. A previous Brain cannot interpret these commands.
+  ClusterStatusReport status;
+  if (!readManagedClusterStatus(cluster, status, failure)) return false;
+  if (status.nMachines == 0 || status.machineReports.size() != status.nMachines ||
+      !std::all_of(status.machineReports.begin(), status.machineReports.end(), [](const MachineStatusReport& machine) {
+        uint64_t version = 0;
+        String runningVersion = machine.runningProdigyVersion;
+        return mothershipParseUnsignedArgument(runningVersion.c_str(), UINT64_MAX, version) && version >= 125;
+      })) {
+    failure.assign("global membership operations require the version 125 topic mapping on every machine"_ctv);
+    return false;
+  }
+  return socket.configureCluster(cluster, &failure) && requestTopicRoundTrip(topic, source, response, failure, true);
 }
 
 bool globalSingleWriterControl(const ProdigyGlobalSingleWriterControl& q, ProdigyGlobalSingleWriterControl& r, String& failure) {
