@@ -100,7 +100,7 @@ static void expectValidStateful(void)
 static void expectLiveStatefulTopologyPreflight(void)
 {
   DeploymentIdentityReport identity = {};
-  identity.version = 7;
+  identity.version = 6;
   identity.found = true;
   identity.live = true;
   identity.clusterUUID = 0x101;
@@ -113,6 +113,10 @@ static void expectLiveStatefulTopologyPreflight(void)
   assert(prodigyRetainedRecoveryLiveStatefulTopologySupported(identity, &failure));
 
   identity.nShardGroups = 3;
+  assert(!prodigyRetainedRecoveryLiveStatefulTopologySupported(identity, &failure));
+  assert(failure == "retained recovery multi-shard runtime topology is unproven"_ctv);
+
+  identity.version = 7;
   identity.nDeployed = 3;
   identity.statefulRuntimeCohortConverged = true;
   for (uint32_t index = 0; index < identity.nDeployed; ++index)
