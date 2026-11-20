@@ -5498,6 +5498,22 @@ public:
     return true;
   }
 
+  // Read the serialized public record only.  This diagnostic path deliberately
+  // does not open the paired secrets database and must not be used to start a
+  // Brain or to authorize any lifecycle transition.
+  bool loadPublicBrainSnapshot(ProdigyPersistentBrainSnapshot& snapshot, String *failure = nullptr)
+  {
+    ProdigyPersistentStoredBrainSnapshot stored = {};
+    if (loadStoredBrainSnapshotRecord(stored, failure) == false)
+    {
+      return false;
+    }
+    snapshot = std::move(stored.state);
+    prodigyStripManagedCloudBootstrapCredentials(snapshot.brainConfig.runtimeEnvironment);
+    prodigyStripMachineHardwareCapturesFromClusterTopology(snapshot.topology);
+    return true;
+  }
+
   bool saveBrainSnapshot(const ProdigyPersistentBrainSnapshot& snapshot, String *failure = nullptr)
   {
     ProdigyPersistentBrainSnapshot canonicalSnapshot = snapshot;
