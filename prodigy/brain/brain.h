@@ -16950,7 +16950,16 @@ public:
     // Preserve the credential bundle that started this live container.  Fresh
     // validation belongs to launch and replay; an expired credential must not
     // make replicated runtime state uncapturable or erase its recovery record.
-    state.plan = container->generatePlan(deployment->plan, deployment->nShardGroups, &replayConfig);
+    uint32_t replayShardGroups = deployment->nShardGroups;
+    if (replayShardGroups == 0)
+    {
+      // Do not let a cold master's transiently empty indexed inventory replace
+      // a fixed, immutable all-master plan with zero groups.  This is a
+      // serialization guard only: variable plans and every topology/recovery
+      // transition remain fenced until their durable serving authority exists.
+      replayShardGroups = deployment->stableAllMastersRuntimePlanShardGroupFloor();
+    }
+    state.plan = container->generatePlan(deployment->plan, replayShardGroups, &replayConfig);
     state.runtimeLogicalCores = container->runtime_nLogicalCores;
     state.runtimeMemoryMB = container->runtime_memoryMB;
     state.runtimeStorageMB = container->runtime_storageMB;

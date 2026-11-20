@@ -4038,6 +4038,36 @@ public:
   using StatefulWorkerTopologyUpgradePhase = ::StatefulWorkerTopologyUpgradePhase;
   constexpr static uint64_t statefulWorkerTopologyRollbackWindowMs = uint64_t(prodigyBrainStatefulTopologyRollbackWindowSeconds) * 1000ull;
 
+  // Runtime inventory is allowed to be copied only from a stable deployment.
+  // In particular, a cold master may briefly have no indexed containers before
+  // the authenticated inventory barrier restores them.  For a fixed all-master
+  // plan, its complete base floor is immutable plan authority, not an inferred
+  // count of those transient rows.  Use it only to avoid serializing a zero
+  // cardinality while there is no topology transition or deferred scale intent.
+  uint32_t stableAllMastersRuntimePlanShardGroupFloor(void) const
+  {
+    if (!plan.isStateful || plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+        plan.stateful.neverShard || nShardGroups != 0 || previous != nullptr || next != nullptr ||
+        statefulWorkerTopologyUpgradePending ||
+        statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::none ||
+        deferredStatefulTargetShardGroups != 0 || materializedStatefulRecoveryOwnsTransition ||
+        hasRetainedStorageRecoverySource)
+    {
+      return 0;
+    }
+    uint32_t baseMin, baseMax, surgeMin, surgeMax;
+    horizontalScalerBounds(baseMin, baseMax, surgeMin, surgeMax);
+    const uint32_t floor = statefulFloorShardGroups(baseMin, baseMax);
+    // An elastic or incomplete base is not a safe replacement for a durable
+    // serving decision.  The serialized replay fallback applies solely to a
+    // fixed, complete all-master cohort such as 9 replicas / 3 shard groups.
+    if (floor == 0 || baseMin != baseMax || baseMin != floor * 3u)
+    {
+      return 0;
+    }
+    return floor;
+  }
+
   void applyCommittedPlacementPolicy(const ProdigyDeploymentPlacementPolicy& policy)
   {
     committedEligibleMachineUUIDs = policy.eligibleMachineUUIDs;
