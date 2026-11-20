@@ -12893,6 +12893,43 @@ private:
     }
   }
 
+  // Query-only evidence for whether a changed semantic binding is a real peer
+  // fact or only the unordered receiver-map iteration order.  This never feeds
+  // admission or changes the ordered production digest.
+  static void logUpgradeAdmissionPeerOrderDiagnostics(const MothershipUpgradeAdmissionReport& report,
+                                                       const MothershipUpgradeAdmissionRecord *admission)
+  {
+    String ordered = {}, canonical = {}, swapped = {}, failure = {};
+    const bool orderedOK = semanticUpgradeAdmissionReportDigest(report, ordered, failure);
+    MothershipUpgradeAdmissionReport sorted = report;
+    std::sort(sorted.peers.begin(), sorted.peers.end(), [](const auto& a, const auto& b) {
+      return a.brainUUID != b.brainUUID ? a.brainUUID < b.brainUUID : a.machineUUID < b.machineUUID;
+    });
+    const bool canonicalOK = semanticUpgradeAdmissionReportDigest(sorted, canonical, failure);
+    bool swappedOK = false;
+    if (report.peers.size() == 3)
+    {
+      MothershipUpgradeAdmissionReport alternate = report;
+      std::swap(alternate.peers[1], alternate.peers[2]);
+      swappedOK = semanticUpgradeAdmissionReportDigest(alternate, swapped, failure);
+    }
+    String admissionSemantic = admission ? admission->semanticObservationSHA256 : String{};
+    basics_log("planUpgradeQuery semantic ordered=%s canonical=%s followerSwap=%s admission=%s peerCount=%llu\n",
+               orderedOK ? ordered.c_str() : "invalid", canonicalOK ? canonical.c_str() : "invalid",
+               swappedOK ? swapped.c_str() : "n/a",
+               admission ? admissionSemantic.c_str() : "absent",
+               (unsigned long long)report.peers.size());
+    for (uint32_t index = 0; index < report.peers.size(); ++index)
+    {
+      const auto& peer = report.peers[index]; String brain = {}, machine = {};
+      brain.assignItoh(peer.brainUUID); machine.assignItoh(peer.machineUUID);
+      basics_log("planUpgradeQuery peer index=%u brain=%s machine=%s authority=%llu ioGeneration=%llu\n",
+                 unsigned(index), brain.c_str(), machine.c_str(),
+                 (unsigned long long)peer.authorityGeneration,
+                 (unsigned long long)peer.requesterTransportGeneration);
+    }
+  }
+
   bool readValidatedUpgradeAdmissionReport(const ProdigyUpgradeAdmissionReportRequest& request,
                                            MothershipUpgradeAdmissionReport& report, String& failure)
   {
@@ -13044,6 +13081,10 @@ private:
         exit(EXIT_FAILURE);
       }
       logUpgradeAdmissionReportFacts(report);
+      MothershipUpgradeAdmissionRecord admission = {};
+      MothershipClusterRegistry registry = openClusterRegistry();
+      if (!registry.loadUpgradeAdmission(report.clusterUUID, operationID, admission, &failure)) admission = {};
+      logUpgradeAdmissionPeerOrderDiagnostics(report, admission.operationID == operationID ? &admission : nullptr);
       basics_log("planUpgradeQuery success=1 complete=%u\n", unsigned(report.observationComplete));
       return;
     }
