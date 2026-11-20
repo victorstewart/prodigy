@@ -86,7 +86,7 @@ static inline bool prodigyRetainedRecoveryFail(String *failure, const char *reas
 static inline bool prodigyRetainedRecoveryLiveStatefulTopologySupported(
     const DeploymentIdentityReport& report, String *failure = nullptr)
 {
-  if (!prodigyDeploymentIdentityReportVersionSupported(report.version, 7) ||
+  if (!prodigyDeploymentIdentityReportVersionSupported(report.version, 2) ||
       !report.found || !report.live || !report.isStateful || report.clusterUUID == 0 ||
       report.deploymentID == 0 || report.applicationID == 0 ||
       report.versionID != (report.deploymentID & ((uint64_t(1) << 48) - 1)))
@@ -94,7 +94,8 @@ static inline bool prodigyRetainedRecoveryLiveStatefulTopologySupported(
     return prodigyRetainedRecoveryFail(failure, "retained recovery live stateful identity is incomplete");
   }
   if (report.nShardGroups == 1) return true;
-  if (report.nShardGroups == 0 || !report.statefulRuntimeCohortConverged ||
+  if (!prodigyDeploymentIdentityReportVersionSupported(report.version, 7) ||
+      report.nShardGroups == 0 || !report.statefulRuntimeCohortConverged ||
       report.nDeployed == 0 || report.statefulRuntimeCohort.size() != report.nDeployed)
   {
     return prodigyRetainedRecoveryFail(failure,
