@@ -4814,6 +4814,7 @@ public:
     nTargetSurge = nTargetCanary = 0;
 
     bool changed = false;
+    Vector<ContainerView *> existingLocalMembers = {};
     auto incomplete = [&]() -> bool {
       // Earlier exact constructions remain owned by the ordinary scheduler.
       // Start them before asking Brain to retry the still-missing binding.
@@ -4832,6 +4833,7 @@ public:
         if (container == nullptr || container->deploymentID != plan.config.deploymentID() ||
             container->shardGroup != 0 || (container->globalSingleWriterMemberID && container->globalSingleWriterMemberID != member.memberID) ||
             (container->meshAddress != address && container->requiredGlobalSingleWriterMeshAddress != address)) return incomplete();
+        existingLocalMembers.push_back(container);
         continue;
       }
 
@@ -4922,6 +4924,22 @@ public:
       }
     }
     if (changed) schedule();
+    // A durable placement retry after a cold Neuron restart commonly finds all
+    // exact member views already materialized.  Replay only those existing
+    // views' current pairings: the replay controls are receiver-idempotent and
+    // deliberately do not allocate, schedule, or update lifecycle state.
+    // New construction and retirement retain their separate acknowledged
+    // owners, so a retry cannot resurrect or duplicate a member.
+    else if (retired == nullptr)
+    {
+      for (ContainerView *container : existingLocalMembers)
+      {
+        if (container == nullptr ||
+            (container->state != ContainerState::scheduled && container->state != ContainerState::healthy)) continue;
+        container->replayActivePairingsToSelf(true);
+        container->replayActivePairingsToPeers(true);
+      }
+    }
     return true;
   }
 

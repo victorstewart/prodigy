@@ -4410,6 +4410,148 @@ static void testGlobalSingleWriterStateUploadReplayUsesBrainMembership(TestSuite
   brain.machines.erase(&machine);
 }
 
+static void testGlobalSingleWriterExistingPlacementReplaysSiblingRuntime(TestSuite& suite)
+{
+  ScopedRing ring;
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  Mesh mesh = {};
+  brain.iaas = &iaas;
+  brain.mesh = &mesh;
+  brain.weAreMaster = brain.ignited = true;
+  brain.brainConfig.clusterUUID = 0x711;
+  brain.brainConfig.datacenterFragment = 7;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Machine machine = {};
+  machine.uuid = 0x712;
+  machine.fragment = 0x12345;
+  machine.state = MachineState::healthy;
+  machine.runtimeReady = true;
+  machine.neuron.machine = &machine;
+  machine.neuron.connected = true;
+  machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = 9;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, 61);
+  deployment.plan.config.versionID = 1;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::globalSingleWriter;
+  deployment.plan.stateful.neverShard = true;
+  deployment.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(61, 1);
+  deployment.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(61, 2);
+  deployment.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(61, 3);
+  deployment.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(61, 4);
+  deployment.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(61, 5);
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 1;
+  deployment.nTargetBase = deployment.nDeployedBase = deployment.nHealthyBase = 3;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+
+  GlobalSingleWriterMembershipProjection group = {};
+  group.protocolVersion = GlobalSingleWriterMembershipProjection::version;
+  group.membershipUUID = 0x713;
+  group.operationUUID = 0x714;
+  group.localClusterUUID = brain.brainConfig.clusterUUID;
+  group.deploymentID = deployment.plan.config.deploymentID();
+  group.generation = group.expectedCommittedConfigIndex = 1;
+  group.genesisMemberIDs = {1, 2, 3};
+  group.highestAllocatedMemberID = 3;
+  for (uint64_t memberID = 1; memberID <= 3; ++memberID)
+  {
+    GlobalSingleWriterMember member = {};
+    member.memberID = memberID;
+    member.clusterUUID = group.localClusterUUID;
+    member.containerUUID = 0x720 + memberID;
+    member.privateIPv6 = IPAddress(MeshNode::addressForFragment(
+        container_network_subnet6, brain.brainConfig.datacenterFragment,
+        machine.fragment, uint8_t(80 + memberID)));
+    group.members.push_back(member);
+  }
+  suite.require(prodigyGlobalSingleWriterCommittedConfigDigest(
+                    group.membershipUUID, group.deploymentID, group.expectedCommittedConfigIndex,
+                    group.members, group.expectedCommittedConfigSHA256) &&
+                    prodigyGlobalSingleWriterMembershipProjectionValid(group),
+                "global_existing_placement_fixture_has_durable_membership");
+  brain.masterAuthorityRuntimeState.globalSingleWriterMembershipProjections.push_back(group);
+
+  const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, 61, 0);
+  std::array<ContainerView, 3> containers = {};
+  for (size_t index = 0; index < containers.size(); ++index)
+  {
+    auto &container = containers[index];
+    const auto &member = group.members[index];
+    container.uuid = member.containerUUID;
+    container.deploymentID = group.deploymentID;
+    container.applicationID = deployment.plan.config.applicationID;
+    container.machine = &machine;
+    container.fragment = member.privateIPv6.v6[15];
+    container.isStateful = true;
+    container.shardGroup = 0;
+    container.state = ContainerState::healthy;
+    container.runtimeReady = true;
+    container.globalSingleWriterMemberID = member.memberID;
+    std::memcpy(&container.meshAddress, member.privateIPv6.v6, sizeof(container.meshAddress));
+    container.addresses.emplace_back(container.meshAddress, uint8_t(128));
+    container.explicitStatefulMeshRoles = roles;
+    container.subscriptions.insert_or_assign(
+        roles.sibling, Subscription(roles.sibling, ContainerState::scheduled,
+                                    ContainerState::destroying, SubscriptionNature::all));
+    container.advertisements.insert_or_assign(
+        roles.sibling, Advertisement(roles.sibling, ContainerState::scheduled,
+                                      ContainerState::destroying, uint16_t(9300 + index)));
+    deployment.containers.insert(&container);
+    deployment.containersByShardGroup.insert(0, &container);
+    brain.containers.insert_or_assign(container.uuid, &container);
+    machine.upsertContainerIndexEntry(container.deploymentID, &container);
+  }
+  mesh.advertise(roles.sibling, &containers[0], 9300, false);
+  mesh.advertise(roles.sibling, &containers[1], 9301, false);
+  mesh.advertise(roles.sibling, &containers[2], 9302, false);
+  mesh.subscribe(roles.sibling, &containers[0], SubscriptionNature::all, false);
+  mesh.subscribe(roles.sibling, &containers[1], SubscriptionNature::all, false);
+  mesh.subscribe(roles.sibling, &containers[2], SubscriptionNature::all, false);
+  machine.neuron.wBuffer.clear();
+
+  suite.expect(deployment.reconcileGlobalSingleWriterPlacement(group),
+               "global_existing_placement_accepts_exact_current_members");
+  uint32_t replayFrames = 0;
+  forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) {
+    if (NeuronTopic(message->topic) == NeuronTopic::subscriptionPairing ||
+        NeuronTopic(message->topic) == NeuronTopic::advertisementPairing)
+      ++replayFrames;
+  });
+  suite.expect(replayFrames > 0,
+               "global_existing_placement_replays_live_sibling_pairings_after_cold_runtime_loss");
+  suite.expect(brain.containers.size() == containers.size() && deployment.containers.size() == containers.size() &&
+                   deployment.toSchedule.empty() && deployment.nDeployedBase == 3,
+               "global_existing_placement_replay_does_not_duplicate_or_reschedule_materialized_members");
+
+  machine.neuron.wBuffer.clear();
+  suite.expect(deployment.reconcileGlobalSingleWriterPlacement(group),
+               "global_existing_placement_retry_remains_admitted");
+  suite.expect(brain.containers.size() == containers.size() && deployment.containers.size() == containers.size() &&
+                   deployment.toSchedule.empty() && deployment.nDeployedBase == 3,
+               "global_existing_placement_retry_remains_non_materializing");
+
+  for (auto &container : containers)
+  {
+    machine.removeContainerIndexEntry(container.deploymentID, &container);
+    brain.containers.erase(container.uuid);
+    deployment.containersByShardGroup.eraseEntry(container.shardGroup, &container);
+    deployment.containers.erase(&container);
+  }
+  brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+  thisBrain = previousBrain;
+}
+
 static void testMalformedWriterModeRejectedBeforeAdmission(TestSuite& suite)
 {
   StreamingTestBrain brain = {};
@@ -48601,7 +48743,7 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char* only=getenv("PRODIGY_TEST_ONLY"); only && strcmp(only,"global-writer-reservations")==0) {
-    TestSuite suite; testGlobalSingleWriterEndpointReservations(suite); testGlobalSingleWriterStateUploadReplayUsesBrainMembership(suite);
+    TestSuite suite; testGlobalSingleWriterEndpointReservations(suite); testGlobalSingleWriterStateUploadReplayUsesBrainMembership(suite); testGlobalSingleWriterExistingPlacementReplaysSiblingRuntime(suite);
     std::printf("GLOBAL_WRITER_RESERVATIONS_RESULT passed=%d failed=%d\n",suite.passed,suite.failed);
     return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;
   }
@@ -49719,6 +49861,7 @@ int main(void)
   testSpinApplicationInvalidPlanUsesSingleTopicFrame(suite);
   testGlobalSingleWriterEndpointReservations(suite);
   testGlobalSingleWriterStateUploadReplayUsesBrainMembership(suite);
+  testGlobalSingleWriterExistingPlacementReplaysSiblingRuntime(suite);
   testMalformedWriterModeRejectedBeforeAdmission(suite);
   testSpinApplicationRejectsDuplicateNonTaskDeploymentIDWithoutMutation(suite);
   testSpinApplicationProgressAppendsAfterOkayFrame(suite);
