@@ -29904,95 +29904,6 @@ static void testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(TestSui
   thisBrain = previousBrain;
 }
 
-static void testPublicRetainedRoutingStateDiagnostic(TestSuite& suite, const String& statePath,
-                                                     uint64_t deploymentID)
-{
-  ProdigyPersistentStateStore store(statePath);
-  ProdigyPersistentBrainSnapshot snapshot = {};
-  String failure = {};
-  suite.require(store.loadPublicBrainSnapshot(snapshot, &failure),
-                "public_retained_routing_state_loads_without_secret_sidecar");
-
-  uint32_t matchingAuthorities = 0;
-  for (const ProdigyStatefulServingAuthority& authority :
-       snapshot.masterAuthority.runtimeState.statefulServingAuthorities)
-  {
-    if (authority.deploymentID != deploymentID)
-    {
-      continue;
-    }
-    std::set<uint32_t> shardGroups = {};
-    for (const ProdigyStatefulServingAuthorityMember& member : authority.members)
-    {
-      shardGroups.insert(member.shardGroup);
-    }
-    std::printf("PUBLIC_RETAINED_SERVING_AUTHORITY phase=%u allMasters=%d members=%zu declaredShardGroups=%zu "
-                "sourceEpoch=%u targetEpoch=%u\n", static_cast<unsigned>(authority.phase), authority.allMasters,
-                size_t(authority.members.size()), size_t(shardGroups.size()), authority.sourceEpoch, authority.targetEpoch);
-    matchingAuthorities += 1;
-  }
-
-  TestBrain brain = {};
-  uint32_t matched = 0;
-  for (const BrainReplicatedContainerRuntimeState& state : snapshot.masterAuthority.containerRuntimeStates)
-  {
-    if (state.plan.config.deploymentID() != deploymentID)
-    {
-      continue;
-    }
-    matched += 1;
-    Machine machine = {};
-    const Machine *machinePointer = nullptr;
-    for (const ProdigyMachineFragmentAssignment& assignment :
-         snapshot.masterAuthority.runtimeState.machineFragmentAssignments)
-    {
-      if (assignment.machineUUID == state.machineUUID)
-      {
-        machine.fragment = assignment.fragment;
-        machinePointer = &machine;
-        break;
-      }
-    }
-
-    String reason = {};
-    const bool valid = brain.replicatedWormholeRuntimeStateValid(state, machinePointer, &reason);
-    uint32_t containerID = machine.fragment;
-    uint8_t *containerBytes = reinterpret_cast<uint8_t *>(&containerID);
-    std::memcpy(containerBytes + 3, &state.plan.fragment, 1);
-    String expectedRevision = {};
-    const bool revisionComputed = machinePointer != nullptr &&
-        prodigyComputeWormholeDesiredStateRevision(containerID, state.wormholeRuntimeDesired, expectedRevision);
-    const bool revisionMatches = revisionComputed && expectedRevision.equals(state.wormholeRuntimeRevision);
-    const bool unresolved = state.wormholeRuntimePendingMachines.empty() == false ||
-                            state.wormholeRuntimeFailedMachines.empty() == false;
-    uint32_t activeSubscriptions = 0, activeAllSubscriptions = 0;
-    for (const auto& [service, subscription] : state.plan.subscriptions)
-    {
-      (void)service;
-      if (!serviceBlueprintActiveAtContainerState(subscription, state.plan.state))
-      {
-        continue;
-      }
-      activeSubscriptions += 1;
-      activeAllSubscriptions += subscription.nature == SubscriptionNature::all;
-    }
-    std::printf("PUBLIC_RETAINED_ROUTING valid=%d reason=%s machineFragmentFound=%d machineFragment=%u "
-                "containerFragment=%u desiredBytes=%llu revisionValid=%d revisionComputed=%d revisionMatches=%d "
-                "runtimeReady=%d state=%u shardGroup=%u nShardGroups=%u seedAuthority=%d activeSubscriptions=%u "
-                "activeAllSubscriptions=%u unresolved=%d failurePresent=%d suppressedReady=%d\n",
-                valid, reason.c_str(), machinePointer != nullptr, machine.fragment, state.plan.fragment,
-                static_cast<unsigned long long>(state.wormholeRuntimeDesired.size()),
-                prodigyIsSHA256HexDigest(state.wormholeRuntimeRevision), revisionComputed, revisionMatches,
-                state.plan.runtimeReady, static_cast<unsigned>(state.plan.state), state.plan.shardGroup,
-                state.plan.nShardGroups, state.plan.statefulStoreSeedAuthority.protocolVersion != 0,
-                activeSubscriptions, activeAllSubscriptions, unresolved, state.wormholeRuntimeFailure.empty() == false,
-                state.wormholeRuntimeFailureSuppressedReady);
-  }
-  std::printf("PUBLIC_RETAINED_ROUTING_SUMMARY matched=%u matchingAuthorities=%u\n", matched,
-              matchingAuthorities);
-  suite.expect(matched != 0, "public_retained_routing_state_finds_requested_deployment");
-}
-
 static void testBrainReplicatedAllMastersRuntimeRestoresDurableCardinality(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -47829,27 +47740,6 @@ int main(void)
     TestSuite suite;
     testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(suite);
     std::printf("ROUTING_STATE_REJECTION_DIAGNOSTICS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (const char *only = getenv("PRODIGY_TEST_ONLY");
-      only != nullptr && strcmp(only, "public-retained-routing-state") == 0)
-  {
-    const char *path = getenv("PRODIGY_PUBLIC_STATE_COPY");
-    const char *deployment = getenv("PRODIGY_ROUTING_DEPLOYMENT_ID");
-    if (path == nullptr || path[0] == '\0' || deployment == nullptr || deployment[0] == '\0')
-    {
-      std::fprintf(stderr, "public retained routing diagnostic requires public state path and deployment ID\n");
-      return EXIT_FAILURE;
-    }
-    char *terminal = nullptr;
-    const uint64_t deploymentID = std::strtoull(deployment, &terminal, 10);
-    if (terminal == deployment || *terminal != '\0' || deploymentID == 0)
-    {
-      std::fprintf(stderr, "public retained routing diagnostic deployment ID is invalid\n");
-      return EXIT_FAILURE;
-    }
-    TestSuite suite;
-    testPublicRetainedRoutingStateDiagnostic(suite, String(path), deploymentID);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
