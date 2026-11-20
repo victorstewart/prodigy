@@ -1523,6 +1523,22 @@ int main(void)
           state.stopRequested = true;
           echo.join();
           suite.expect(echoed && echoFailure.size() == 0, "remote_ssh_unix_streamlocal_round_trip_after_fallback");
+          suite.expect(fallbackSocket.unitTestPreferredRemoteMachineIndex() == 1,
+                       "remote_ssh_unix_streamlocal_remembers_authenticated_fallback_candidate");
+          ControlServerState reconnectState = {};
+          std::thread reconnectAccept([&]() {
+            int peer = -1;
+            if (acceptNextClient(remoteListener.fd, reconnectState, peer))
+            {
+              ::close(peer);
+            }
+          });
+          bool reconnected = fallbackSocket.connect() == 0;
+          suite.expect(reconnected && fallbackSocket.unitTestPreferredRemoteMachineIndex() == 1,
+                       "remote_ssh_unix_streamlocal_reconnect_prefers_authenticated_candidate");
+          fallbackSocket.close();
+          reconnectState.stopRequested = true;
+          reconnectAccept.join();
         }
 
         // Local clusters keep the local Unix socket as their preferred control

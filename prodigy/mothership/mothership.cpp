@@ -6605,6 +6605,10 @@ private:
   String lastIOFailure;
   Vector<String> controlPaths;
   Vector<MothershipProdigyClusterMachine> remoteMachines;
+  // A report poll closes its request-scoped SSH/Unix stream.  Remember the
+  // last authenticated control candidate for the next poll, while retaining
+  // the complete registered fallback set if that endpoint goes away.
+  uint32_t preferredRemoteMachineIndex = UINT32_MAX;
   String tunnelGatewayEndpoint;
   String tunnelGatewayAddress;
   MothershipTunnelGatewayTLSContext tunnelGatewayClientTLS;
@@ -6658,6 +6662,7 @@ private:
     sshTransportIOTimeoutMs = defaultSshTransportIOTimeoutMs;
     controlPaths.clear();
     remoteMachines.clear();
+    preferredRemoteMachineIndex = UINT32_MAX;
     tunnelGatewayEndpoint.clear();
     tunnelGatewayAddress.clear();
     tunnelGatewayClientTLS.clear();
@@ -6975,8 +6980,12 @@ private:
 
     for (const String& path : controlPaths)
     {
-      for (const MothershipProdigyClusterMachine& machine : remoteMachines)
+      for (uint32_t attempt = 0; attempt < remoteMachines.size(); ++attempt)
       {
+        const uint32_t index = preferredRemoteMachineIndex < remoteMachines.size()
+            ? (preferredRemoteMachineIndex + attempt) % uint32_t(remoteMachines.size())
+            : attempt;
+        const MothershipProdigyClusterMachine& machine = remoteMachines[index];
         String attemptFailure = {};
         basics_log("mothership control connect-attempt mode=%s target=%s ssh=%.*s:%u path=%.*s\n",
                    transportModeName(),
@@ -6989,6 +6998,7 @@ private:
         disconnectSSH();
         if (connectRemoteMachineUnixSocket(machine, path, &attemptFailure))
         {
+          preferredRemoteMachineIndex = index;
           return true;
         }
 
@@ -7522,6 +7532,11 @@ public:
   uint32_t unitTestLocalUnixConnectionAttempts(void) const
   {
     return unitTestLocalUnixConnectAttempts;
+  }
+
+  uint32_t unitTestPreferredRemoteMachineIndex(void) const
+  {
+    return preferredRemoteMachineIndex;
   }
 
   bool unitTestAdoptRemoteSshUnixTransportFD(int fd)
@@ -35372,7 +35387,27 @@ LOCAL_RUNTIME
         (freshPlan.inputSHA256 != admission.plannerInputSHA256 ||
          report.authorityGeneration != admission.authorityGeneration || report.masterUUID != admission.masterUUID ||
          report.masterBootNs != admission.masterBootNs || semanticSHA256 != admission.semanticObservationSHA256))
+    {
+      String plannedMaster = {}, observedMaster = {}, plannedCluster = {}, observedCluster = {};
+      String plannedInput = admission.plannerInputSHA256, plannedSemantic = admission.semanticObservationSHA256;
+      plannedMaster.assignItoh(admission.masterUUID); observedMaster.assignItoh(report.masterUUID);
+      plannedCluster.assignItoh(admission.clusterUUID); observedCluster.assignItoh(report.clusterUUID);
+      basics_log("updateProdigy admission-stale planned cluster=%s authority=%llu master=%s boot=%lld input=%s semantic=%s observed cluster=%s authority=%llu master=%s boot=%lld input=%s semantic=%s peers=",
+                 plannedCluster.c_str(), (unsigned long long)admission.authorityGeneration, plannedMaster.c_str(),
+                 (long long)admission.masterBootNs, plannedInput.c_str(), plannedSemantic.c_str(),
+                 observedCluster.c_str(), (unsigned long long)report.authorityGeneration, observedMaster.c_str(),
+                 (long long)report.masterBootNs, freshPlan.inputSHA256.c_str(), semanticSHA256.c_str());
+      for (const auto& peer : report.peers)
+      {
+        String brain = {}, machine = {};
+        brain.assignItoh(peer.brainUUID); machine.assignItoh(peer.machineUUID);
+        basics_log("[%s,%s,%llu,%llu]", brain.c_str(), machine.c_str(),
+                   (unsigned long long)peer.authorityGeneration,
+                   (unsigned long long)peer.requesterTransportGeneration);
+      }
+      basics_log("\n");
       failure.assign("fresh report or plan no longer matches the durable admission; re-plan required"_ctv);
+    }
     if (!failure.empty())
     {
       return false;
