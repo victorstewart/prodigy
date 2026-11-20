@@ -16810,6 +16810,20 @@ public:
           plan.nShardGroups == desired && plan.shardGroup < desired && recovered <= desired)
         deployment->nShardGroups = desired;
     }
+    if (recoveringPersistedNeuronInventory && plan.isStateful &&
+        deployment->nShardGroups == 0 && plan.nShardGroups != 0)
+    {
+      // The runtime row is not itself cardinality authority.  A fixed
+      // all-master deployment may nevertheless restore its exact immutable
+      // plan floor after its plan was serialized by the guarded sender above.
+      // Require equality with this deployment's own stable plan calculation;
+      // never derive a target from a peer's advertised rows or shard labels.
+      const uint32_t fixedPlanFloor = deployment->stableAllMastersRuntimePlanShardGroupFloor();
+      if (fixedPlanFloor != 0 && plan.nShardGroups == fixedPlanFloor)
+      {
+        deployment->nShardGroups = fixedPlanFloor;
+      }
+    }
     bool uploadedRuntimeReady = state.plan.runtimeReady && !desiredUpgraded;
     prodigyCancelWormholeRuntimeAckDeadline(container);
     detachContainerRuntimeState(container);

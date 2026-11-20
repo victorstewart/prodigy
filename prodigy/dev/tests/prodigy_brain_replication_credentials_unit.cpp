@@ -30967,6 +30967,12 @@ static void testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(TestSuit
   fixed.lifetime = ApplicationLifetime::base; fixed.minValue = fixed.maxValue = 9;
   deployment.plan.horizontalScalers = {fixed};
   deployment.nShardGroups = 0;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  brain.neurons.insert(&machine.neuron);
+  machine.neuron.machine = &machine; machine.neuron.connected = true;
   ContainerView retained = {};
   retained.uuid = uint128_t(0x5216);
   retained.deploymentID = deployment.plan.config.deploymentID();
@@ -30978,11 +30984,29 @@ static void testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(TestSuit
                    state.plan.nShardGroups == 3,
                "allmasters_replay_preserves_fixed_immutable_plan_floor");
 
+  brain.recoveringPersistedNeuronInventory = true;
+  suite.expect(brain.applyReplicatedContainerRuntimeStateNow(state) ==
+                   Brain::ReplicatedContainerRuntimeStateApplyResult::applied &&
+                   deployment.nShardGroups == 3,
+               "allmasters_replay_restores_fixed_immutable_plan_floor_on_receive");
+  if (auto restored = brain.containers.find(retained.uuid); restored != brain.containers.end())
+  {
+    deployment.containers.erase(restored->second);
+    while (deployment.containersByShardGroup.eraseEntry(restored->second->shardGroup, restored->second)) {}
+    machine.removeContainerIndexEntry(restored->second->deploymentID, restored->second);
+    delete restored->second; brain.containers.erase(restored);
+  }
+
+  deployment.nShardGroups = 0;
   deployment.deferredStatefulTargetShardGroups = 4;
   state = {};
   suite.expect(brain.captureReplicatedContainerRuntimeState(&retained, state) &&
                    state.plan.nShardGroups == 0,
                "allmasters_replay_does_not_substitute_floor_during_deferred_transition");
+  brain.neurons.erase(&machine.neuron);
+  brain.machinesByUUID.erase(machine.uuid); brain.machines.erase(&machine);
+  brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+  brain.deployments.erase(deployment.plan.config.deploymentID());
   thisBrain = previousBrain;
 }
 
