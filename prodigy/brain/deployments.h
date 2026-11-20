@@ -4047,13 +4047,21 @@ public:
   uint32_t stableAllMastersRuntimePlanShardGroupFloor(void) const
   {
     if (!plan.isStateful || plan.stateful.writerMode != StatefulWriterMode::allMasters ||
-        plan.stateful.neverShard || nShardGroups != 0 || previous != nullptr || next != nullptr ||
+        nShardGroups != 0 || previous != nullptr || next != nullptr ||
         statefulWorkerTopologyUpgradePending ||
         statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::none ||
         deferredStatefulTargetShardGroups != 0 || materializedStatefulRecoveryOwnsTransition ||
         hasRetainedStorageRecoverySource)
     {
       return 0;
+    }
+    // neverShard is itself the immutable one-group declaration.  It is not a
+    // missing topology and does not use horizontal scalers to decide its
+    // cardinality; preserve it for fixed all-master databases such as Pulse
+    // and Radar.  Global writers take their separate membership path above.
+    if (plan.stateful.neverShard)
+    {
+      return 1;
     }
     uint32_t baseMin, baseMax, surgeMin, surgeMax;
     horizontalScalerBounds(baseMin, baseMax, surgeMin, surgeMax);

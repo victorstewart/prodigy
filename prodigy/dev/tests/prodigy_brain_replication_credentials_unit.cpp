@@ -31003,6 +31003,25 @@ static void testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(TestSuit
   suite.expect(brain.captureReplicatedContainerRuntimeState(&retained, state) &&
                    state.plan.nShardGroups == 0,
                "allmasters_replay_does_not_substitute_floor_during_deferred_transition");
+  deployment.deferredStatefulTargetShardGroups = 0;
+  deployment.plan.stateful.neverShard = true;
+  deployment.plan.horizontalScalers.clear();
+  retained.shardGroup = 0;
+  state = {};
+  suite.expect(brain.captureReplicatedContainerRuntimeState(&retained, state) &&
+                   state.plan.nShardGroups == 1,
+               "allmasters_replay_preserves_immutable_never_shard_group");
+  suite.expect(brain.applyReplicatedContainerRuntimeStateNow(state) ==
+                   Brain::ReplicatedContainerRuntimeStateApplyResult::applied &&
+                   deployment.nShardGroups == 1,
+               "allmasters_replay_restores_immutable_never_shard_group_on_receive");
+  if (auto restored = brain.containers.find(retained.uuid); restored != brain.containers.end())
+  {
+    deployment.containers.erase(restored->second);
+    while (deployment.containersByShardGroup.eraseEntry(restored->second->shardGroup, restored->second)) {}
+    machine.removeContainerIndexEntry(restored->second->deploymentID, restored->second);
+    delete restored->second; brain.containers.erase(restored);
+  }
   brain.neurons.erase(&machine.neuron);
   brain.machinesByUUID.erase(machine.uuid); brain.machines.erase(&machine);
   brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
