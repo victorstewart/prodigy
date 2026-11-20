@@ -52805,7 +52805,7 @@ public:
             // v4 appends source-boundary evidence from the authenticated
             // native store receipt; Mothership rejects older projections for
             // cross-site staged seeding.
-            report.version = 6;
+            report.version = 7;
             String serializedPlan = {}, digestFailure = {};
             BitseryEngine::serialize(serializedPlan, *observedPlan);
             if (prodigyComputeSHA256Hex(serializedPlan, report.canonicalPlanSHA256, &digestFailure))
@@ -52911,6 +52911,7 @@ public:
                   member.clusterUUID = brainConfig.clusterUUID;
                   member.machineUUID = container->machine->uuid;
                   member.allMasters = (observedPlan->stateful.writerMode == StatefulWriterMode::allMasters);
+                member.servingMode = runtime.plan.statefulTopology.servingMode;
                   // Serving role is part of the authenticated current runtime
                   // plan, unlike native seed/watermark evidence below.  The
                   // source-baseline admission needs this role before any
