@@ -7776,6 +7776,7 @@ public:
   bool writable = false;
   bool clientServing = false;
   bool allMasters = false;
+  StatefulTopologyServingMode servingMode = StatefulTopologyServingMode::none;
   uint128_t siblingSessionUUID = 0;
   uint64_t siblingSessionGeneration = 0;
   bool siblingSessionHealthy = false;
@@ -7814,6 +7815,13 @@ static void serializeDeploymentIdentityStatefulMemberV4(S&& serializer, Deployme
   serialize(serializer, member);
   serializer.text1b(member.sourceContentWatermarkSHA256, 64);
   serializer.text1b(member.sourceCatchupWatermarkSHA256, 64);
+}
+
+template <typename S>
+static void serializeDeploymentIdentityStatefulMemberV7(S&& serializer, DeploymentIdentityStatefulMember& member)
+{
+  serializeDeploymentIdentityStatefulMemberV4(serializer, member);
+  serializer.value1b(member.servingMode);
 }
 
 // app6's persistent Truth mesh observation.  Each entry is emitted by the
@@ -7898,7 +7906,7 @@ public:
 // Supported versions are additive; consumers still enforce the minimum
 // version containing the fields on which their specific decision depends.
 static inline bool prodigyDeploymentIdentityReportVersionSupported(uint32_t version, uint32_t minimum = 1)
-{ return minimum >= 1 && minimum <= 6 && version >= minimum && version <= 6; }
+{ return minimum >= 1 && minimum <= 7 && version >= minimum && version <= 7; }
 
 template <typename S>
 static void serialize(S&& serializer, DeploymentIdentityReport& report)
@@ -7937,7 +7945,8 @@ static void serialize(S&& serializer, DeploymentIdentityReport& report)
   }
   if (report.version >= 3) {
     serializer.container(report.statefulRuntimeCohort, 64, [&](auto& nested, DeploymentIdentityStatefulMember& member) {
-      if (report.version >= 4) serializeDeploymentIdentityStatefulMemberV4(nested, member);
+      if (report.version >= 7) serializeDeploymentIdentityStatefulMemberV7(nested, member);
+      else if (report.version >= 4) serializeDeploymentIdentityStatefulMemberV4(nested, member);
       else serialize(nested, member);
       if (report.version >= 5) nested.object(member.nativeSourceCutReceipt);
     });

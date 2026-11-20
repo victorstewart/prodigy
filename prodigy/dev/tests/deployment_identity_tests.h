@@ -175,8 +175,9 @@ static void testDeploymentIdentityReceipt(TestSuite& suite)
 
   suite.expect(prodigyDeploymentIdentityReportVersionSupported(2, 2) &&
       prodigyDeploymentIdentityReportVersionSupported(4, 2) && prodigyDeploymentIdentityReportVersionSupported(5, 2) &&
-      !prodigyDeploymentIdentityReportVersionSupported(1, 2) && !prodigyDeploymentIdentityReportVersionSupported(6, 2) &&
-      !prodigyDeploymentIdentityReportVersionSupported(3, 4) && prodigyDeploymentIdentityReportVersionSupported(5, 4),
+      prodigyDeploymentIdentityReportVersionSupported(7, 2) && !prodigyDeploymentIdentityReportVersionSupported(1, 2) &&
+      !prodigyDeploymentIdentityReportVersionSupported(8, 2) && !prodigyDeploymentIdentityReportVersionSupported(3, 4) &&
+      prodigyDeploymentIdentityReportVersionSupported(5, 4),
       "deployment_identity_versions_keep_required_field_gates");
 
   ProdigyStatefulStoreReceipt storeReceipt = {};

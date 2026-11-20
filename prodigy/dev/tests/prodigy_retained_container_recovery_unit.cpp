@@ -100,7 +100,7 @@ static void expectValidStateful(void)
 static void expectLiveStatefulTopologyPreflight(void)
 {
   DeploymentIdentityReport identity = {};
-  identity.version = 2;
+  identity.version = 7;
   identity.found = true;
   identity.live = true;
   identity.clusterUUID = 0x101;
@@ -113,9 +113,23 @@ static void expectLiveStatefulTopologyPreflight(void)
   assert(prodigyRetainedRecoveryLiveStatefulTopologySupported(identity, &failure));
 
   identity.nShardGroups = 3;
-  assert(!prodigyRetainedRecoveryLiveStatefulTopologySupported(identity, &failure));
-  assert(failure == "retained recovery does not support an active multi-shard stateful deployment"_ctv);
+  identity.nDeployed = 3;
+  identity.statefulRuntimeCohortConverged = true;
+  for (uint32_t index = 0; index < identity.nDeployed; ++index)
+  {
+    DeploymentIdentityStatefulMember member = {};
+    member.containerUUID = 0x201 + index;
+    member.clusterUUID = identity.clusterUUID;
+    member.servingMode = StatefulTopologyServingMode::applicationDataAuthority;
+    identity.statefulRuntimeCohort.push_back(member);
+  }
+  assert(prodigyRetainedRecoveryLiveStatefulTopologySupported(identity, &failure));
 
+  identity.statefulRuntimeCohort[1].servingMode = StatefulTopologyServingMode::serve;
+  assert(!prodigyRetainedRecoveryLiveStatefulTopologySupported(identity, &failure));
+  assert(failure == "retained recovery does not support an active non-application multi-shard stateful deployment"_ctv);
+
+  identity.statefulRuntimeCohort[1].servingMode = StatefulTopologyServingMode::applicationDataAuthority;
   identity.nShardGroups = 1;
   identity.versionID += 1;
   assert(!prodigyRetainedRecoveryLiveStatefulTopologySupported(identity, &failure));
@@ -123,7 +137,7 @@ static void expectLiveStatefulTopologyPreflight(void)
   identity.versionID -= 1;
   identity.nShardGroups = 0;
   assert(!prodigyRetainedRecoveryLiveStatefulTopologySupported(identity, &failure));
-  assert(failure == "retained recovery live stateful shard cardinality is unproven"_ctv);
+  assert(failure == "retained recovery multi-shard runtime topology is unproven"_ctv);
 }
 
 static void expectReplicaAndShardableRecovery()
