@@ -30122,6 +30122,48 @@ static void testBrainReplicatedAllMastersRuntimeRestoresDurableCardinality(TestS
   thisBrain = previousBrain;
 }
 
+static void testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(TestSuite& suite)
+{
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {}; rack.uuid = 62'125;
+  Machine machine = {};
+  machine.uuid = uint128_t(0x5215); machine.private4 = 0x0A000033;
+  machine.state = MachineState::healthy; machine.runtimeReady = true;
+  machine.fragment = 0x1238; machine.rack = &rack;
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(62'125, 1);
+  deployment.plan.isStateful = true;
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.plan.stateful.neverShard = false;
+  HorizontalScaler fixed = {};
+  fixed.lifetime = ApplicationLifetime::base; fixed.minValue = fixed.maxValue = 9;
+  deployment.plan.horizontalScalers = {fixed};
+  deployment.nShardGroups = 0;
+  ContainerView retained = {};
+  retained.uuid = uint128_t(0x5216);
+  retained.deploymentID = deployment.plan.config.deploymentID();
+  retained.applicationID = deployment.plan.config.applicationID;
+  retained.machine = &machine; retained.isStateful = true;
+  retained.shardGroup = 2; retained.state = ContainerState::healthy; retained.fragment = 1;
+  BrainReplicatedContainerRuntimeState state = {};
+  suite.expect(brain.captureReplicatedContainerRuntimeState(&retained, state) &&
+                   state.plan.nShardGroups == 3,
+               "allmasters_replay_preserves_fixed_immutable_plan_floor");
+
+  deployment.deferredStatefulTargetShardGroups = 4;
+  state = {};
+  suite.expect(brain.captureReplicatedContainerRuntimeState(&retained, state) &&
+                   state.plan.nShardGroups == 0,
+               "allmasters_replay_does_not_substitute_floor_during_deferred_transition");
+  thisBrain = previousBrain;
+}
+
 static void testBrainReplicatedContainerRuntimeStateWaitsForDeployment(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -47889,6 +47931,7 @@ int main(void)
   {
     TestSuite suite;
     testBrainReplicatedAllMastersRuntimeRestoresDurableCardinality(suite);
+    testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(suite);
     std::printf("ALLMASTERS_RETAINED_CARDINALITY_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -49199,6 +49242,7 @@ int main(void)
   testBrainContainerHealthyReplicatesRuntimeStateToFollowers(suite);
   testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(suite);
   testBrainReplicatedAllMastersRuntimeRestoresDurableCardinality(suite);
+  testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(suite);
   testBrainReplicatedContainerRuntimeStateWaitsForDeployment(suite);
   testPersistentRuntimeInventoryRestoresBeforeNeuronReplay(suite);
   testFailedDeploymentCleanerDefersPendingCanonicalRuntime(suite);
