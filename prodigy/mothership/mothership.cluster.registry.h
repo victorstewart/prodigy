@@ -41,6 +41,45 @@ static inline bool mothershipProviderBGPOriginPrefixAllowed(const IPPrefix& pref
   return prefix.network.is6 == false || (prefix.network.v6[0] & 0xfeu) != 0xfcu;
 }
 
+// The fleet aggregate allocates one /48 from each durable datacenter tag.
+// Normal onboarding materializes only that slice in a BGP-enabled site's
+// origin policy; provider registration and advertisement remain separate.
+class MothershipPublicIPv6FleetPool {
+public:
+  static constexpr uint32_t version = 1;
+  uint32_t protocolVersion = version;
+  IPPrefix aggregate = {};
+};
+template <typename S> static void serialize(S&& s, MothershipPublicIPv6FleetPool& pool)
+{ s.value4b(pool.protocolVersion); s.object(pool.aggregate); }
+
+static inline bool mothershipPublicIPv6FleetAggregateValid(const IPPrefix& aggregate)
+{
+  // `mothershipProviderBGPOriginPrefixAllowed` deliberately permits IPv4 and
+  // non-ULA policy inputs.  A public IPv6 fleet aggregate is narrower: only
+  // canonical GUA /40 may allocate inter-cluster underlay space.
+  return aggregate.network.is6 && aggregate.cidr == 40 &&
+      (aggregate.network.v6[0] & 0xe0u) == 0x20u &&
+      aggregate.equals(aggregate.canonicalized());
+}
+
+static inline bool mothershipPublicIPv6DatacenterPrefix(
+    const IPPrefix& aggregate, uint8_t datacenterFragment, IPPrefix& prefix)
+{
+  if (datacenterFragment == 0 || !mothershipPublicIPv6FleetAggregateValid(aggregate)) return false;
+  prefix = aggregate;
+  prefix.network.v6[5] = datacenterFragment;
+  prefix.cidr = 48;
+  return prefix.equals(prefix.canonicalized());
+}
+
+
+static inline bool mothershipIPPrefixesOverlap(const IPPrefix& left, const IPPrefix& right)
+{
+  return left.network.is6 == right.network.is6 &&
+      (left.containsAddress(right.network) || right.containsAddress(left.network));
+}
+
 // Local endpoint qualification is an operation of the test provider, not a
 // migration receipt. In particular, selecting the target does not authorize
 // retirement of either application or cluster.
@@ -1385,6 +1424,7 @@ private:
   constexpr static auto cousinRouteReceiptsColumnFamily = "cousin_route_receipts"_ctv;
   constexpr static auto clusterPairEnrollmentsColumnFamily = "cluster_pair_enrollments"_ctv;
   constexpr static auto crossClusterMasqueGatewaysColumnFamily = "cross_cluster_masque_gateways"_ctv;
+  constexpr static auto publicIPv6FleetPoolColumnFamily = "public_ipv6_fleet_pool"_ctv;
   constexpr static auto crossClusterPathFaultLifecyclesColumnFamily = "cross_cluster_path_fault_lifecycles"_ctv;
   constexpr static auto crossClusterPathFaultLifecycleHistoryColumnFamily = "cross_cluster_path_fault_lifecycle_history"_ctv;
   constexpr static auto productionPairsColumnFamily = "production_pairs"_ctv;
@@ -4051,6 +4091,37 @@ public:
     return true;
   }
 
+  // The fleet aggregate has one authority: the durable datacenter fragment.
+  // Existing IPv4 and unrelated public-origin grants remain untouched, but a
+  // BGP-enabled cluster cannot independently claim the aggregate, another
+  // site's slice, or any overlapping fleet prefix.
+  bool reconcilePublicIPv6FleetCluster(const MothershipPublicIPv6FleetPool& pool,
+                                       MothershipProdigyCluster& cluster,
+                                       String *failure = nullptr) const
+  {
+    if (!mothershipClusterBGPEnabled(cluster)) return true;
+    IPPrefix slice = {};
+    if (!mothershipPublicIPv6DatacenterPrefix(pool.aggregate, cluster.datacenterFragment, slice))
+    {
+      if (failure) failure->assign("public IPv6 fleet pool cannot derive registered datacenter slice"_ctv);
+      return false;
+    }
+    for (const IPPrefix& prefix : cluster.bgpAuthorizedOriginPrefixes)
+      if (mothershipIPPrefixesOverlap(prefix, pool.aggregate) && !prefix.equals(slice))
+      {
+        if (failure) failure->assign("public IPv6 fleet origin policy may contain only this cluster's derived /48"_ctv);
+        return false;
+      }
+    if (mothershipClusterAuthorizesBGPOriginPrefix(cluster, slice)) return true;
+    if (cluster.bgpAuthorizedOriginPrefixes.size() >= 256)
+    {
+      if (failure) failure->assign("public IPv6 fleet origin policy is full"_ctv);
+      return false;
+    }
+    cluster.bgpAuthorizedOriginPrefixes.push_back(slice);
+    return true;
+  }
+
   // Recovery command processes are independently restartable. Serialize their
   // check/read/write sequence so an overlapping operation cannot pass the
   // unresolved-cohort check between another process's read and write.
@@ -4104,6 +4175,106 @@ public:
   const String& path(void)
   {
     return db.path();
+  }
+
+  bool registerPublicIPv6FleetPool(const MothershipPublicIPv6FleetPool& requested,
+                                   MothershipPublicIPv6FleetPool& recorded,
+                                   String *failure = nullptr)
+  {
+    recorded = {};
+    if (requested.protocolVersion != MothershipPublicIPv6FleetPool::version ||
+        !mothershipPublicIPv6FleetAggregateValid(requested.aggregate)) {
+      if (failure) failure->assign("public IPv6 fleet pool must be a canonical provider-routable /40"_ctv);
+      return false;
+    }
+    // The fleet pool changes effective BGP-origin authorization.  Use the
+    // same process-shared lock as normal cluster upserts and origin-policy
+    // replacement, rather than the unrelated G6 operation lock.
+    BGPOriginPolicyLock policyLock;
+    if (!lockBGPOriginPolicy(policyLock, failure)) return false;
+    String encoded = {}, priorBytes = {}, readFailure = {};
+    MothershipPublicIPv6FleetPool effective = requested;
+    bool createPool = false;
+    if (db.read(publicIPv6FleetPoolColumnFamily, "company"_ctv, priorBytes, &readFailure)) {
+      MothershipPublicIPv6FleetPool prior = {};
+      if (!BitseryEngine::deserializeSafe(priorBytes, prior) ||
+          prior.protocolVersion != MothershipPublicIPv6FleetPool::version ||
+          !prior.aggregate.equals(requested.aggregate)) {
+        if (failure) failure->assign("public IPv6 fleet pool is corrupt or conflicts"_ctv);
+        return false;
+      }
+      effective = prior;
+    } else if (readFailure.equal("record not found"_ctv)) {
+      createPool = true;
+    } else {
+      if (failure) *failure = readFailure;
+      return false;
+    }
+
+    // Preflight every durable cluster before publishing either the pool or a
+    // derived grant.  A repeated identical registration is deliberately a
+    // convergence operation: it repairs an interrupted older backfill.
+    Vector<MothershipProdigyCluster> clusters = {};
+    if (!listClusters(clusters, failure)) return false;
+    Vector<MothershipProdigyCluster> changed = {};
+    for (auto& cluster : clusters)
+    {
+      const uint32_t originsBefore = cluster.bgpAuthorizedOriginPrefixes.size();
+      if (!reconcilePublicIPv6FleetCluster(effective, cluster, failure)) return false;
+      if (cluster.bgpAuthorizedOriginPrefixes.size() != originsBefore) changed.push_back(cluster);
+    }
+
+    if (createPool) {
+      MothershipPublicIPv6FleetPool copy = effective;
+      if (!BitseryEngine::serialize(encoded, copy) ||
+          !db.write(publicIPv6FleetPoolColumnFamily, "company"_ctv, encoded, failure)) return false;
+    }
+    for (uint32_t written = 0; written < changed.size(); ++written)
+    {
+      String clusterBytes = {};
+      serializeClusterValue(changed[written], clusterBytes);
+      if (db.write(clustersColumnFamily, changed[written].name, clusterBytes, failure)) continue;
+      // The immutable pool remains durable after a storage failure.  Repeating
+      // the same command is a serialized, idempotent convergence pass, never
+      // an unsafe deletion of already-derived origin policy.
+      return false;
+    }
+    recorded = effective;
+    return true;
+  }
+
+  bool loadPublicIPv6FleetPool(MothershipPublicIPv6FleetPool& pool, String *failure = nullptr)
+  {
+    pool = {}; String encoded = {};
+    return db.read(publicIPv6FleetPoolColumnFamily, "company"_ctv, encoded, failure) &&
+        BitseryEngine::deserializeSafe(encoded, pool) &&
+        pool.protocolVersion == MothershipPublicIPv6FleetPool::version &&
+        mothershipPublicIPv6FleetAggregateValid(pool.aggregate);
+  }
+
+  // This is a read-only ownership question for administrative paths.  A site
+  // may have no BGP configuration yet and still has an assigned slice; only a
+  // BGP-enabled site's exact derived /48 is an automatically maintained grant.
+  bool publicIPv6FleetOwnsOrigin(const MothershipProdigyCluster& cluster,
+                                 const IPPrefix& prefix, bool& owns,
+                                 String *failure = nullptr)
+  {
+    owns = false;
+    MothershipPublicIPv6FleetPool pool = {}; String poolFailure = {};
+    if (!loadPublicIPv6FleetPool(pool, &poolFailure))
+    {
+      if (poolFailure.equal("record not found"_ctv)) return true;
+      if (failure) *failure = poolFailure;
+      return false;
+    }
+    IPPrefix slice = {};
+    if (!mothershipPublicIPv6DatacenterPrefix(pool.aggregate, cluster.datacenterFragment, slice))
+    {
+      if (failure) failure->assign("public IPv6 fleet pool cannot derive registered datacenter slice"_ctv);
+      return false;
+    }
+    owns = mothershipClusterBGPEnabled(cluster) && prefix.equals(slice);
+    return true;
   }
 
   bool loadLocalMembershipCleanup(uint128_t clusterUUID, MothershipLocalMembershipCleanupRecord& record, String *failure = nullptr)
@@ -10811,6 +10982,21 @@ public:
     }
     if (allocateDatacenterFragment(stored, hadExistingCluster, failure) == false)
     {
+      return false;
+    }
+
+    // Once a fleet aggregate exists, normal cluster onboarding owns the exact
+    // local /48 policy.  This is intentionally after tag allocation and
+    // before final storage validation, so a caller cannot substitute a peer
+    // site prefix and IPv4-only/old records remain unchanged without a pool.
+    MothershipPublicIPv6FleetPool fleetPool = {}; String fleetPoolFailure = {};
+    if (loadPublicIPv6FleetPool(fleetPool, &fleetPoolFailure))
+    {
+      if (!reconcilePublicIPv6FleetCluster(fleetPool, stored, failure)) return false;
+    }
+    else if (!fleetPoolFailure.equal("record not found"_ctv))
+    {
+      if (failure) *failure = fleetPoolFailure;
       return false;
     }
 

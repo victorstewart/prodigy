@@ -3210,6 +3210,50 @@ int main(int argc, char** argv)
   {
     String masquePath; masquePath.snprintf<"{}/masque"_ctv>(dbPath);
     MothershipClusterRegistry registry(masquePath); String failure = {};
+
+    MothershipPublicIPv6FleetPool fleetPool = {};
+    fleetPool.aggregate.network = IPAddress("2602:fac0::", true); fleetPool.aggregate.cidr = 40;
+    MothershipPublicIPv6FleetPool recordedFleetPool = {}, loadedFleetPool = {};
+    MothershipPublicIPv6FleetPool invalidFleetPool = {};
+    invalidFleetPool.aggregate.network = IPAddress("fd00::", true); invalidFleetPool.aggregate.cidr = 40;
+    suite.expect(!registry.registerPublicIPv6FleetPool(invalidFleetPool, recordedFleetPool, &failure),
+                 "public_ipv6_fleet_pool_rejects_non_gua_aggregate");
+    suite.expect(registry.registerPublicIPv6FleetPool(fleetPool, recordedFleetPool, &failure) &&
+                     registry.loadPublicIPv6FleetPool(loadedFleetPool, &failure) &&
+                     loadedFleetPool.aggregate.equals(fleetPool.aggregate),
+                 "public_ipv6_fleet_pool_is_durable_separate_from_site_origins");
+    {
+      String normalPath = {}; normalPath.snprintf<"{}/normal-onboarding"_ctv>(dbPath);
+      MothershipClusterRegistry normalRegistry(normalPath);
+      MothershipPublicIPv6FleetPool normalRecorded = {};
+      MothershipProdigyCluster normal = localAdopted, storedNormal = {}, loadedNormal = {};
+      normal.name = "public-ipv6-normal-onboarding"_ctv;
+      normal.controls[0].path = "/run/prodigy/public-ipv6-normal-onboarding.sock"_ctv;
+      suite.expect(normalRegistry.registerPublicIPv6FleetPool(fleetPool, normalRecorded, &failure) &&
+                        normalRegistry.createCluster(normal, &storedNormal, &failure) &&
+                        normalRegistry.getCluster(normal.name, loadedNormal, &failure),
+                    "public_ipv6_normal_onboarding_setup");
+      IPPrefix derived = {};
+      suite.expect(mothershipPublicIPv6DatacenterPrefix(fleetPool.aggregate, loadedNormal.datacenterFragment, derived) &&
+                       mothershipClusterAuthorizesBGPOriginPrefix(loadedNormal, derived),
+                   "public_ipv6_normal_onboarding_derives_exact_site_slice");
+      suite.expect(normalRegistry.registerPublicIPv6FleetPool(fleetPool, normalRecorded, &failure) &&
+                       normalRegistry.getCluster(normal.name, loadedNormal, &failure) &&
+                       mothershipClusterAuthorizesBGPOriginPrefix(loadedNormal, derived),
+                   "public_ipv6_normal_onboarding_identical_registration_converges");
+      bool fleetOwned = false, manualOwned = true;
+      suite.expect(normalRegistry.publicIPv6FleetOwnsOrigin(loadedNormal, derived, fleetOwned, &failure) && fleetOwned &&
+                       normalRegistry.publicIPv6FleetOwnsOrigin(loadedNormal, IPPrefix("8.8.8.0", false, 24), manualOwned, &failure) && !manualOwned,
+                   "public_ipv6_normal_onboarding_identifies_only_derived_grant_as_fleet_owned");
+      MothershipClusterRegistry::BGPOriginPolicyLock policyLock = {};
+      MothershipProdigyCluster wrongSlice = loadedNormal;
+      wrongSlice.bgpAuthorizedOriginPrefixes.push_back(IPPrefix("2602:fac0:fe::", true, 48));
+      suite.expect(normalRegistry.lockBGPOriginPolicy(policyLock, &failure) &&
+                       !normalRegistry.upsertClusterBGPOriginPolicy(wrongSlice, policyLock, nullptr, &failure) &&
+                       failure.equals("public IPv6 fleet origin policy may contain only this cluster's derived /48"_ctv),
+                   "public_ipv6_normal_onboarding_rejects_other_site_slice");
+    }
+
     ProdigyClusterPairEnrollment enrollment = {}; enrollment.pairUUID = 0x9001; enrollment.localClusterUUID = 0x9002; enrollment.peerClusterUUID = 0x9003; enrollment.operationUUID = 0x9007; enrollment.rootGeneration = 7; enrollment.agreedKeyEpoch = 9; enrollment.localAuthorityGeneration = 11; enrollment.state = ProdigyClusterPairEnrollmentState::active;
     MothershipProdigyCluster local = {}, peer = {};
     local.clusterUUID = enrollment.localClusterUUID; local.datacenterFragment = 17; local.topology.version = 1;

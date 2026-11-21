@@ -34802,6 +34802,40 @@ LOCAL_RUNTIME
     basics_log("authorizeBGPOriginPrefix success=1 created=%u\n", unsigned(created));
   }
 
+  void runRegisterPublicIPv6FleetPool(int argc, char *argv[])
+  {
+    if (argc != 1) { basics_log("usage: registerPublicIPv6FleetPool [canonical public IPv6 /40]\n"); exit(EXIT_FAILURE); }
+    MothershipPublicIPv6FleetPool requested = {}, recorded = {}; String failure = {};
+    char canonicalAggregate[INET6_ADDRSTRLEN + 8] = {};
+    if (!parseRoutablePrefixLiteral(argv[0], requested.aggregate) || std::strchr(argv[0], '/') == nullptr ||
+        !requested.aggregate.equals(requested.aggregate.canonicalized()) || requested.aggregate.cidr != 40 ||
+        !formatCIDRPrefix(requested.aggregate, canonicalAggregate, sizeof(canonicalAggregate)) ||
+        std::strcmp(argv[0], canonicalAggregate) != 0 ||
+        !mothershipPublicIPv6FleetAggregateValid(requested.aggregate) ||
+        !openClusterRegistry().registerPublicIPv6FleetPool(requested, recorded, &failure))
+    { basics_log("registerPublicIPv6FleetPool failed: %s\n", failure.c_str()); exit(EXIT_FAILURE); }
+    char text[INET6_ADDRSTRLEN + 8] = {}; formatCIDRPrefix(recorded.aggregate, text, sizeof(text));
+    basics_log("registerPublicIPv6FleetPool success=1 aggregate=%s\n", text);
+  }
+
+  void runQueryPublicIPv6FleetPool(int argc, char *argv[])
+  {
+    if (argc > 1) { basics_log("usage: queryPublicIPv6FleetPool [clusterName|clusterUUID]\n"); exit(EXIT_FAILURE); }
+    MothershipPublicIPv6FleetPool pool = {}; String failure = {};
+    if (!openClusterRegistry().loadPublicIPv6FleetPool(pool, &failure))
+    { basics_log("queryPublicIPv6FleetPool failed: %s\n", failure.c_str()); exit(EXIT_FAILURE); }
+    char text[INET6_ADDRSTRLEN + 8] = {}; formatCIDRPrefix(pool.aggregate, text, sizeof(text));
+    if (argc == 0) { basics_log("queryPublicIPv6FleetPool success=1 aggregate=%s\n", text); return; }
+    MothershipProdigyCluster cluster = {}; IPPrefix slice = {};
+    if (!openClusterRegistry().getClusterByIdentity(String(argv[0]), cluster, &failure) ||
+        !mothershipPublicIPv6DatacenterPrefix(pool.aggregate, cluster.datacenterFragment, slice))
+    { basics_log("queryPublicIPv6FleetPool cluster query failed: %s\n", failure.c_str()); exit(EXIT_FAILURE); }
+    char sliceText[INET6_ADDRSTRLEN + 8] = {}; formatCIDRPrefix(slice, sliceText, sizeof(sliceText));
+    basics_log("queryPublicIPv6FleetPool success=1 aggregate=%s cluster=%s datacenterTag=%u slice=%s bgpEnabled=%d originAuthorized=%d\n",
+               text, cluster.name.c_str(), unsigned(cluster.datacenterFragment), sliceText,
+               int(mothershipClusterBGPEnabled(cluster)), int(mothershipClusterAuthorizesBGPOriginPrefix(cluster, slice)));
+  }
+
   void runRevokeBGPOriginPrefix(int argc, char *argv[])
   {
     if (argc < 2) { basics_log("usage: revokeBGPOriginPrefix [cluster] [canonical CIDR]\n"); exit(EXIT_FAILURE); }
@@ -34818,6 +34852,11 @@ LOCAL_RUNTIME
     if (!registry.getClusterByIdentity(String(argv[0]), cluster, &failure) ||
         !mothershipClusterBGPEnabled(cluster))
     { basics_log("revokeBGPOriginPrefix requires a registered BGP-enabled cluster\n"); exit(EXIT_FAILURE); }
+    bool fleetOwned = false;
+    if (!registry.publicIPv6FleetOwnsOrigin(cluster, prefix, fleetOwned, &failure))
+    { basics_log("revokeBGPOriginPrefix cannot determine fleet-origin ownership: %s\n", failure.c_str()); exit(EXIT_FAILURE); }
+    if (fleetOwned)
+    { basics_log("revokeBGPOriginPrefix refuses a durable fleet-derived /48; withdraw its active BGP registration separately\n"); exit(EXIT_FAILURE); }
     RoutableSubnetRegistryReport active = {};
     if (!readRoutableSubnets(cluster, active, failure)) { basics_log("revokeBGPOriginPrefix cannot verify active prefixes: %s\n", failure.c_str()); exit(EXIT_FAILURE); }
     for (const auto& subnet : active.subnets)
@@ -39649,6 +39688,7 @@ public:
         {"pullProviderCredentials",         &Mothership::runPullProviderCredentials        },
         {"pullRoutableResourceLeases",      &Mothership::runPullRoutableResourceLeases     },
         {"pullRoutableSubnets",             &Mothership::runPullRoutableSubnets            },
+        {"queryPublicIPv6FleetPool",        &Mothership::runQueryPublicIPv6FleetPool       },
         {"rearmRetainedStatefulDeployment", &Mothership::runRearmRetainedStatefulDeployment},
         {"recommendClusterForApplications", &Mothership::runRecommendClusterForApplications},
         {"reconcileGlobalSingleWriter",                 &Mothership::runReconcileGlobalSingleWriter                 },
@@ -39660,6 +39700,7 @@ public:
         {"recoverTestClusterBundle",        &Mothership::runRecoverTestClusterBundle       },
         {"recoverTestClusterFollowerBrain", &Mothership::runRecoverTestClusterFollowerBrain},
         {"registerLocalVMBoundary",         &Mothership::runRegisterLocalVMBoundary        },
+        {"registerPublicIPv6FleetPool",     &Mothership::runRegisterPublicIPv6FleetPool    },
         {"registerRoutableSubnet",          &Mothership::runRegisterRoutableSubnet         },
         {"remoteRuntimeRecoveryLocal", &Mothership::runRemoteRuntimeRecoveryLocal},
         {"removeCluster",                   &Mothership::runRemoveCluster                  },
@@ -39942,6 +39983,8 @@ int main(int argc, char *argv[])
     message.append("\treserves and returns an applicationID for an application name\n");
     message.append("reserveServiceID [target: dev|prod|local|clusterName|clusterUUID] [json|-|@path]\n");
     message.append("\treserves and returns a serviceID for a reserved application service name\n");
+    message.append("registerPublicIPv6FleetPool [canonical public IPv6 /40] | queryPublicIPv6FleetPool [clusterName|clusterUUID]\n");
+    message.append("\tpersists the fleet-owned aggregate and converges each BGP-enabled site to its durable-tag-derived /48; query may read any site's assigned slice\n");
     message.append("authorizeBGPOriginPrefix [clusterName|clusterUUID] [canonical CIDR]\n");
     message.append("\tpersists one exact Mothership-owned prefix that the cluster may originate through fleet BGP\n");
     message.append("revokeBGPOriginPrefix [clusterName|clusterUUID] [canonical CIDR]\n");

@@ -10,3 +10,23 @@ Choose the provider-specific runbook:
 - [Vultr](../runbooks/vultr.3brain.cheap.md)
 
 Runbooks cover prerequisite permissions, create operations, health checks, cleanup, and residual-resource verification. See [IaaS adapters](../iaas-adapters.md) for responsibility boundaries and [Security](../security.md) for credentials and bootstrap identity.
+
+## Geographic fleets
+
+Use the same durable Mothership registry for every site. At fleet bootstrap,
+run `mothership registerPublicIPv6FleetPool <aggregate>` once with the
+canonical public IPv6 /40. A covering ROA with maximum length 48 lets a
+fleet originate its site /48s under one ASN.
+
+On `createCluster`, Mothership allocates the cluster's unique datacenter
+tag. The byte immediately following the /40 holds that tag and forms the
+site's /48. For a BGP-enabled cluster, Mothership automatically adds that
+exact prefix to its origin policy. Registering the pool also reconciles
+existing sites. Reuse the registry and cluster identity on redeployment to
+preserve the tag.
+
+Read the tag, slice, BGP enablement, and origin authorization with
+`mothership queryPublicIPv6FleetPool <cluster-name-or-uuid>`. A development
+site can hold a slice with BGP disabled. For production delivery, verify
+the site's active BGP registration, upstream acceptance, and reachability
+of its gateway before commissioning the cross-site service path.

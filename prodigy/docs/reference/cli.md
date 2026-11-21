@@ -15,3 +15,8 @@ removeCluster [name|clusterUUID]
 Targets are `local`, a cluster name, or a cluster UUID where supported. JSON arguments accept inline content, `-` for standard input, or `@path`. Use `@file` in scripts to avoid shell quoting and preserve plan readability.
 
 Additional commands manage provider credentials, machine schemas, budgets, application/service ID reservations, routable subnets, DNS bindings, TLS vault factories, and API credentials. Follow the task pages before invoking those operations.
+
+For a geographic fleet, use `registerPublicIPv6FleetPool <canonical-ipv6-/40>`
+at bootstrap. Use `queryPublicIPv6FleetPool` to read the pool or pass a
+cluster name or UUID to see its derived /48. The normal `createCluster`
+operation assigns new sites. See [geographic fleets](../run-clusters/cloud.md#geographic-fleets).
