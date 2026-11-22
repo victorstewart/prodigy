@@ -284,16 +284,58 @@ public:
   uint128_t privateDiscoveryActivationUUID = 0;
   ProdigyPairPrivateDiscoveryPhase privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::none;
 };
-class ProdigyClusterPairEnrollmentQuery { public: static constexpr uint32_t version = 1, capabilityVersion = 2; uint32_t protocolVersion = version; uint128_t operationUUID = 0; };
+class ProdigyClusterPairCloudWorker {
+public:
+  uint128_t machineUUID = 0;
+  uint32_t machineIdentity = 0;
+  IPAddress publicIPv6 = {};
+};
+template <typename S> static void serialize(S&& s, ProdigyClusterPairCloudWorker& value) {
+  s.value16b(value.machineUUID); s.value4b(value.machineIdentity); s.object(value.publicIPv6);
+}
+static inline bool prodigyClusterPairCloudWorkersValid(const Vector<ProdigyClusterPairCloudWorker>& workers,
+                                                       uint8_t datacenterFragment)
+{
+  if (datacenterFragment == 0 || workers.empty() || workers.size() > ProdigyClusterPairEnrollmentOperationMaximumEndpoints) return false;
+  uint128_t previousUUID = 0;
+  for (uint32_t i = 0; i < workers.size(); ++i) {
+    const auto& worker = workers[i];
+    if (!worker.machineUUID || worker.machineUUID <= previousUUID ||
+        !worker.machineIdentity || uint8_t(worker.machineIdentity >> 24) != datacenterFragment ||
+        !(worker.machineIdentity & 0x00ffffffu) || !worker.publicIPv6.is6 ||
+        worker.publicIPv6.v6[0] < 0x20 || worker.publicIPv6.v6[0] > 0x3f) return false;
+    for (uint32_t prior = 0; prior < i; ++prior)
+      if (workers[prior].machineIdentity == worker.machineIdentity ||
+          workers[prior].publicIPv6.equals(worker.publicIPv6)) return false;
+    previousUUID = worker.machineUUID;
+  }
+  return true;
+}
+static inline bool prodigyClusterPairCloudWorkersEqual(const Vector<ProdigyClusterPairCloudWorker>& left,
+                                                       const Vector<ProdigyClusterPairCloudWorker>& right)
+{
+  if (left.size() != right.size()) return false;
+  for (uint32_t i = 0; i < left.size(); ++i)
+    if (left[i].machineUUID != right[i].machineUUID || left[i].machineIdentity != right[i].machineIdentity ||
+        !left[i].publicIPv6.equals(right[i].publicIPv6)) return false;
+  return true;
+}
+
+class ProdigyClusterPairEnrollmentQuery { public: static constexpr uint32_t version = 1, capabilityVersion = 2, federationCapabilityVersion = 3, cloudWorkerInventoryVersion = 4; uint32_t protocolVersion = version; uint128_t operationUUID = 0; };
 class ProdigyClusterPairEnrollmentResponse {
 public:
-  static constexpr uint32_t version = 1, capabilityVersion = 2; uint32_t protocolVersion = version; bool success = false, found = false, qualified = false, initialProjectionDelivered = false;
+  static constexpr uint32_t version = 1, capabilityVersion = 2, federationCapabilityVersion = 3, cloudWorkerInventoryVersion = 4; uint32_t protocolVersion = version; bool success = false, found = false, qualified = false, initialProjectionDelivered = false;
   uint128_t localClusterUUID = 0; uint64_t currentAuthorityGeneration = 0; ProdigyClusterPairEnrollment enrollment;
   Vector<ClusterPairControlEndpoint> localEndpoints, peerEndpoints; String failure;
   bool privateDiscoverySupported = false;
   uint128_t privateDiscoveryActivationUUID = 0;
   ProdigyPairPrivateDiscoveryPhase privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::none;
   bool privateDiscoveryProjectionAcknowledged = false;
+  bool federationDiscoverySupported = false;
+  uint128_t federationDiscoveryActivationUUID = 0;
+  ProdigyPairPrivateDiscoveryPhase federationDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase::none;
+  bool federationDiscoveryProjectionAcknowledged = false;
+  Vector<ProdigyClusterPairCloudWorker> cloudWorkers;
 };
 static inline bool prodigyPairPrivateDiscoveryTransitionAcknowledged(
     const ProdigyClusterPairEnrollmentResponse& response, uint128_t activationUUID,
@@ -382,4 +424,12 @@ template <typename S> static void serialize(S&& serializer, ProdigyClusterPairEn
     uint8_t phase = uint8_t(response.privateDiscoveryPhase); serializer.value1b(phase); response.privateDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase(phase);
     serializer.value1b(response.privateDiscoveryProjectionAcknowledged);
   }
+  if (response.protocolVersion >= ProdigyClusterPairEnrollmentResponse::federationCapabilityVersion) {
+    serializer.value1b(response.federationDiscoverySupported); serializer.value16b(response.federationDiscoveryActivationUUID);
+    uint8_t phase = uint8_t(response.federationDiscoveryPhase); serializer.value1b(phase); response.federationDiscoveryPhase = ProdigyPairPrivateDiscoveryPhase(phase);
+    serializer.value1b(response.federationDiscoveryProjectionAcknowledged);
+  }
+  if (response.protocolVersion >= ProdigyClusterPairEnrollmentResponse::cloudWorkerInventoryVersion)
+    serializer.container(response.cloudWorkers, ProdigyClusterPairEnrollmentOperationMaximumEndpoints,
+        [](auto& nested, ProdigyClusterPairCloudWorker& worker) { nested.object(worker); });
 }

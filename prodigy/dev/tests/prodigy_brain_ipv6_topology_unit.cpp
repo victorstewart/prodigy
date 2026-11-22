@@ -56,6 +56,20 @@ static MachineNicHardwareProfile makeNic(const char *name,
   return nic;
 }
 
+static MachineNicHardwareProfile makePrivateOverlayNic(const char *name,
+                                                        const char *mac,
+                                                        const char *private4CIDR,
+                                                        const char *linkLocalCIDR)
+{
+  MachineNicHardwareProfile nic = makeNic(name, mac, private4CIDR);
+  nic.up = true;
+  nic.busAddress.assign("0000:00:08.0"_ctv);
+
+  MachineNicHardwareProfile linkLocal = makeNic(name, mac, linkLocalCIDR);
+  nic.subnets.push_back(linkLocal.subnets[0]);
+  return nic;
+}
+
 class TestNeuron final : public NeuronBase {
 public:
 
@@ -2507,6 +2521,155 @@ int main(void)
       suite.expect(config.machineRoutes[0].sourceAddress.equals(IPAddress("fd00:10::10", true)), "build_overlay_routing_config_dual_stack_prefers_private6_source");
       suite.expect(config.machineRoutes[0].useGatewayMAC == false, "build_overlay_routing_config_dual_stack_prefers_direct_mac");
     }
+  }
+
+  {
+    TestBrain brain = {};
+    brain.brainConfig.datacenterFragment = 1;
+    NoopBrainIaaS iaas = {};
+    brain.iaas = &iaas;
+
+    Machine local = {}, remote = {};
+    local.uuid = uint128_t(0x9443); local.fragment = 0x43;
+    remote.uuid = uint128_t(0x9444); remote.fragment = 0x44;
+    for (Machine *machine : {&local, &remote})
+    {
+      machine->hardware.inventoryComplete = true;
+      machine->hardware.cpu.logicalCores = 4;
+      machine->hardware.memory.totalMB = 4096;
+    }
+    local.peerAddresses.push_back({"2602:fac0:0:12ab:34cd::43"_ctv, 64, {}});
+    remote.peerAddresses.push_back({"2602:fac0:0:12ab:34cd::44"_ctv, 64, {}});
+    local.hardware.network.nics.push_back(makeNic("wan0", "5e:b7:78:2a:48:7b", "2602:fac0:0:12ab:34cd::43/64"));
+    remote.hardware.network.nics.push_back(makeNic("wan0", "fa:6d:18:7d:9f:5e", "2602:fac0:0:12ab:34cd::44/64"));
+    local.hardware.network.nics.push_back(makePrivateOverlayNic("vpc0", "5e:b7:78:2a:48:7c", "10.214.32.3/20", "fe80::43/64"));
+    remote.hardware.network.nics.push_back(makePrivateOverlayNic("vpc0", "fa:6d:18:7d:9f:5f", "10.214.32.4/20", "fe80::44/64"));
+    brain.machines.insert(&local);
+    brain.machines.insert(&remote);
+
+    Vector<ClusterMachinePeerAddress> ordinaryCandidates = {};
+    prodigyCollectMachineOverlayRouteAddresses(remote, ordinaryCandidates);
+    const bool linkLocalEscapedGenericCandidates = std::any_of(
+        ordinaryCandidates.begin(), ordinaryCandidates.end(), [](const auto& candidate) {
+          return candidate.address == "fe80::44"_ctv;
+        });
+    suite.expect(linkLocalEscapedGenericCandidates == false,
+                 "same_site_link_local_never_enters_generic_peer_candidates");
+
+    SwitchboardOverlayRoutingConfig config = {};
+    suite.expect(brain.testBuildSwitchboardOverlayRoutingConfig(&local, config),
+                 "same_site_link_local_accepts_attested_shared_vpc");
+    suite.expect(config.machineRoutes.size() == 1,
+                 "same_site_link_local_replaces_provider_global_route");
+    if (config.machineRoutes.size() == 1)
+    {
+      suite.expect(config.machineRoutes[0].sourceAddress.equals(IPAddress("fe80::43", true)),
+                   "same_site_link_local_uses_selected_local_link_local");
+      suite.expect(config.machineRoutes[0].nextHop.equals(IPAddress("fe80::44", true)),
+                   "same_site_link_local_uses_selected_remote_link_local");
+      suite.expect(config.machineRoutes[0].useGatewayMAC == false &&
+                       config.machineRoutes[0].nextHopMAC == "fa:6d:18:7d:9f:5f"_ctv,
+                   "same_site_link_local_requires_exact_remote_private_nic_mac");
+    }
+
+    remote.hardware.network.nics[1].subnets[0] = makeNic("vpc0", "fa:6d:18:7d:9f:5f", "10.215.32.4/20").subnets[0];
+    config = {};
+    suite.expect(brain.testBuildSwitchboardOverlayRoutingConfig(&local, config) &&
+                     config.machineRoutes.size() == 1 &&
+                     config.machineRoutes[0].nextHop.equals(IPAddress("2602:fac0:0:12ab:34cd::44", true)),
+                 "same_site_link_local_rejects_mismatched_private_segments");
+
+    remote.hardware.network.nics[1].subnets[0] = makeNic("vpc0", "fa:6d:18:7d:9f:5f", "10.214.32.4/20").subnets[0];
+    remote.hardware.network.nics[1].mac.assign("01:6d:18:7d:9f:5f"_ctv);
+    config = {};
+    suite.expect(brain.testBuildSwitchboardOverlayRoutingConfig(&local, config) &&
+                     config.machineRoutes.size() == 1 &&
+                     config.machineRoutes[0].nextHop.equals(IPAddress("2602:fac0:0:12ab:34cd::44", true)),
+                 "same_site_link_local_rejects_multicast_peer_mac");
+
+    remote.hardware.network.nics[1].mac.assign("fa:6d:18:7d:9f:5f"_ctv);
+    local.hardware.network.nics[1].subnets.push_back(makeNic("vpc0", "5e:b7:78:2a:48:7c", "10.215.32.3/20").subnets[0]);
+    remote.hardware.network.nics[1].subnets.push_back(makeNic("vpc0", "fa:6d:18:7d:9f:5f", "10.215.32.4/20").subnets[0]);
+    config = {};
+    suite.expect(brain.testBuildSwitchboardOverlayRoutingConfig(&local, config) &&
+                     config.machineRoutes.size() == 1 &&
+                     config.machineRoutes[0].nextHop.equals(IPAddress("2602:fac0:0:12ab:34cd::44", true)),
+                 "same_site_link_local_rejects_ambiguous_private_segments");
+
+    remote.peerAddresses.clear();
+    remote.hardware.network.nics.erase(remote.hardware.network.nics.begin());
+    config = {};
+    suite.expect(brain.testBuildSwitchboardOverlayRoutingConfig(&local, config) &&
+                     config.machineRoutes.empty(),
+                 "same_site_link_local_never_creates_a_route_without_ordinary_or_attested_fallback");
+  }
+
+  {
+    TestBrain brain = {};
+    brain.brainConfig.datacenterFragment = 1;
+    NoopBrainIaaS iaas = {};
+    brain.iaas = &iaas;
+
+    Machine local = {}, remote = {};
+    local.uuid = uint128_t(0x9445); local.fragment = 0x45;
+    remote.uuid = uint128_t(0x9446); remote.fragment = 0x46;
+    for (Machine *machine : {&local, &remote})
+    {
+      machine->hardware.inventoryComplete = true;
+      machine->hardware.cpu.logicalCores = 4;
+      machine->hardware.memory.totalMB = 4096;
+    }
+    local.peerAddresses.push_back({"2602:fac0:0:12ab:34cd::45"_ctv, 64, {}});
+    remote.peerAddresses.push_back({"2602:fac0:0:12ab:34cd::46"_ctv, 64, {}});
+    local.peerAddresses.push_back({"fd91:6ddb:71b::45"_ctv, 64, {}});
+    remote.peerAddresses.push_back({"fd91:6ddb:71b::46"_ctv, 64, {}});
+    local.hardware.network.nics.push_back(makeNic("wan0", "5e:b7:78:2a:48:7b", "2602:fac0:0:12ab:34cd::45/64"));
+    remote.hardware.network.nics.push_back(makeNic("wan0", "fa:6d:18:7d:9f:5e", "2602:fac0:0:12ab:34cd::46/64"));
+    local.hardware.network.nics.push_back(makePrivateOverlayNic("vpc0", "5e:b7:78:2a:48:7c", "10.66.7.1/24", "fe80::45/64"));
+    remote.hardware.network.nics.push_back(makePrivateOverlayNic("vpc0", "fa:6d:18:7d:9f:5f", "10.66.7.2/24", "fe80::46/64"));
+    local.hardware.network.nics[1].subnets.push_back(makeNic("vpc0", "5e:b7:78:2a:48:7c", "fd91:6ddb:71b::45/64").subnets[0]);
+    remote.hardware.network.nics[1].subnets.push_back(makeNic("vpc0", "fa:6d:18:7d:9f:5f", "fd91:6ddb:71b::46/64").subnets[0]);
+    brain.machines.insert(&local);
+    brain.machines.insert(&remote);
+
+    SwitchboardOverlayRoutingConfig config = {};
+    suite.expect(brain.testBuildSwitchboardOverlayRoutingConfig(&local, config) &&
+                     config.machineRoutes.size() == 1 &&
+                     config.machineRoutes[0].nextHop.equals(IPAddress("fd91:6ddb:71b::46", true)) &&
+                     config.machineRoutes[0].sourceAddress.equals(IPAddress("fd91:6ddb:71b::45", true)),
+                 "same_site_link_local_preserves_routed_private_ipv6_preference");
+  }
+
+  {
+    TestBrain brain = {};
+    brain.brainConfig.datacenterFragment = 1;
+    NoopBrainIaaS iaas = {};
+    brain.iaas = &iaas;
+
+    Machine local = {}, remote = {};
+    local.uuid = uint128_t(0x9447); local.fragment = 0x47;
+    remote.uuid = uint128_t(0x9448); remote.fragment = 0x48;
+    for (Machine *machine : {&local, &remote})
+    {
+      machine->hardware.inventoryComplete = true;
+      machine->hardware.cpu.logicalCores = 4;
+      machine->hardware.memory.totalMB = 4096;
+    }
+    local.peerAddresses.push_back({"2001:db8:47::1"_ctv, 64, {}});
+    remote.peerAddresses.push_back({"2001:db8:47::2"_ctv, 64, {}});
+    local.hardware.network.nics.push_back(makePrivateOverlayNic("vpc0", "5e:b7:78:2a:48:7c", "10.47.0.1/24", "fe80::47/64"));
+    remote.hardware.network.nics.push_back(makePrivateOverlayNic("vpc0", "fa:6d:18:7d:9f:5f", "10.47.0.2/24", "fe80::48/64"));
+    local.hardware.network.nics[0].subnets.push_back(makeNic("vpc0", "5e:b7:78:2a:48:7c", "2001:db8:47::1/64").subnets[0]);
+    remote.hardware.network.nics[0].subnets.push_back(makeNic("vpc0", "fa:6d:18:7d:9f:5f", "2001:db8:47::2/64").subnets[0]);
+    brain.machines.insert(&local);
+    brain.machines.insert(&remote);
+
+    SwitchboardOverlayRoutingConfig config = {};
+    suite.expect(brain.testBuildSwitchboardOverlayRoutingConfig(&local, config) &&
+                     config.machineRoutes.size() == 1 &&
+                     config.machineRoutes[0].nextHop.equals(IPAddress("2001:db8:47::2", true)) &&
+                     config.machineRoutes[0].sourceAddress.equals(IPAddress("2001:db8:47::1", true)),
+                 "same_site_link_local_preserves_routed_global_ipv6_on_private_nic");
   }
 
   {

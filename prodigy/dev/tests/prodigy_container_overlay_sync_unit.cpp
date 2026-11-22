@@ -749,6 +749,9 @@ static void testContainerPeerOverlayRoutingSyncPopulatesMapsAndRemovesStaleEntri
   siteRoute.nextHop = IPAddress("2001:db8::45", true);
   siteRoute.sourceAddress = IPAddress("2001:db8::11", true);
   siteRoute.useGatewayMAC = true;
+  SwitchboardOverlayMachineRoute alternateSiteRoute = siteRoute;
+  alternateSiteRoute.nextHop = IPAddress("2001:db8::47", true);
+  alternateSiteRoute.sourceAddress = IPAddress("2001:db8::13", true);
   route3.useGatewayMAC = true;
 
   SwitchboardOverlayMachineRoute invalidRoute = {};
@@ -760,6 +763,7 @@ static void testContainerPeerOverlayRoutingSyncPopulatesMapsAndRemovesStaleEntri
   config.machineRoutes.push_back(route2);
   config.machineRoutes.push_back(route3);
   config.machineRoutes.push_back(siteRoute);
+  config.machineRoutes.push_back(alternateSiteRoute);
   config.machineRoutes.push_back(invalidRoute);
 
   SwitchboardOverlayHostedIngressRoute hostedIngress4 = {};
@@ -841,12 +845,26 @@ static void testContainerPeerOverlayRoutingSyncPopulatesMapsAndRemovesStaleEntri
                                          switchboardMakeOverlayMachineRouteKey(route2.machineFragment),
                                          routeValue),
                  "container_peer_overlay_sync_populates_full_route_map");
-    switchboard_overlay_machine_route siteRouteValue = {};
+    switchboard_overlay_machine_route expectedSiteRoute = {};
+    switchboard_overlay_machine_route expectedAlternateSiteRoute = {};
+    switchboardBuildOverlayMachineRouteValue(siteRoute, expectedSiteRoute);
+    switchboardBuildOverlayMachineRouteValue(alternateSiteRoute, expectedAlternateSiteRoute);
+    switchboard_overlay_site_route_set siteRoutes = {};
+    const auto containsSiteRoute = [](const switchboard_overlay_site_route_set& routes,
+                                      const switchboard_overlay_machine_route& expected) {
+      for (uint32_t index = 0; index < routes.count; ++index)
+        if (switchboardOverlayMachineRouteEquals(routes.candidates[index], expected)) return true;
+      return false;
+    };
     suite.expect(lookupProgramMapElement(peerProgram,
-                                         "ovl_mach_full"_ctv,
+                                         "ovl_site_rts_v2"_ctv,
                                          switchboardMakeOverlayMachineRouteKey(siteRoute.machineFragment),
-                                         siteRouteValue),
-                 "container_peer_overlay_sync_populates_datacenter_96_fallback_route");
+                                         siteRoutes) &&
+                     siteRoutes.version == SWITCHBOARD_OVERLAY_SITE_ROUTE_SET_VERSION &&
+                     siteRoutes.count == 2 &&
+                     containsSiteRoute(siteRoutes, expectedSiteRoute) &&
+                     containsSiteRoute(siteRoutes, expectedAlternateSiteRoute),
+                 "container_peer_overlay_sync_populates_datacenter_v2_route_candidates");
     suite.expect(routeValue.family == SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6, "container_peer_overlay_sync_preserves_route_family");
     suite.expect(routeValue.use_gateway_mac == 0, "container_peer_overlay_sync_preserves_direct_mac_flag");
     suite.expect(std::memcmp(routeValue.next_hop6, route2.nextHop.v6, sizeof(routeValue.next_hop6)) == 0, "container_peer_overlay_sync_preserves_route_next_hop");
@@ -934,6 +952,11 @@ static void testContainerPeerOverlayRoutingSyncPopulatesMapsAndRemovesStaleEntri
                                          switchboardMakeOverlayMachineRouteKey(route1.machineFragment & 0xFFu),
                                          routeValue) == false,
                  "container_peer_overlay_sync_removes_low8_route_map_entries");
+    suite.expect(lookupProgramMapElement(peerProgram,
+                                         "ovl_site_rts_v2"_ctv,
+                                         switchboardMakeOverlayMachineRouteKey(siteRoute.machineFragment),
+                                         siteRoutes) == false,
+                 "container_peer_overlay_sync_removes_datacenter_v2_route_candidates");
     hostedIngressValue4 = {};
     suite.expect(lookupProgramMapElement(peerProgram,
                                          "ovl_host4"_ctv,
@@ -1370,8 +1393,11 @@ static void testContainerPeerEgressRouterPassesRemoteOverlayThroughHost(TestSuit
   objectPath.append("/container.egress.router.ebpf.o"_ctv);
 
   BPFProgram peerProgram = {};
+  BPFProgram netkitIngressProgram = {};
   suite.expect(peerProgram.load(objectPath, "ct_egress"_ctv),
                "container_peer_egress_router_remote_overlay_loads_program");
+  suite.expect(netkitIngressProgram.load(objectPath, "ct_link_ingress"_ctv),
+               "container_peer_egress_router_direct_overlay_handoff_loads_program");
 
   if (peerProgram.prog_fd >= 0)
   {
@@ -1393,10 +1419,13 @@ static void testContainerPeerEgressRouterPassesRemoteOverlayThroughHost(TestSuit
 
     switchboard_overlay_machine_route route = {};
     route.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
-    route.use_gateway_mac = 1;
+    // Keep the historical routed-ULA path as a separate regression: it must
+    // pass through the host stack and never acquire the direct-LL handoff.
+    route.use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC;
+    const uint8_t peerMAC[ETH_ALEN] = {0x02, 0, 0, 0, 0, 0x0b};
     parseIPv6Bytes("fd00:10::a", route.source6);
     parseIPv6Bytes("fd00:10::b", route.next_hop6);
-    switchboard_overlay_machine_route_key routeKey = switchboardMakeOverlayMachineRouteKey(0xe1607cu);
+    switchboard_overlay_machine_route_key routeKey = switchboardMakeOverlayMachineRouteKey(switchboardMakeOverlayMachineIdentity(1, 0xe1607cu));
     suite.expect(updateProgramMapElement(peerProgram, "ovl_mach_full"_ctv, routeKey, route),
                  "container_peer_egress_router_remote_overlay_sets_route");
 
@@ -1423,6 +1452,16 @@ static void testContainerPeerEgressRouterPassesRemoteOverlayThroughHost(TestSuit
                 .data_size_out = static_cast<__u32>(output.size()),
                 .repeat = 1, );
 
+    suite.expect(bpf_prog_test_run_opts(peerProgram.prog_fd, &opts) == 0 && opts.retval == NETKIT_PASS,
+                 "container_peer_egress_router_routed_ula_preserves_host_stack_pass");
+    route.use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_DIRECT_MAC;
+    std::memcpy(route.next_hop_mac, peerMAC, sizeof(peerMAC));
+    parseIPv6Bytes("fe80::a", route.source6);
+    parseIPv6Bytes("fe80::b", route.next_hop6);
+    suite.expect(updateProgramMapElement(peerProgram, "ovl_mach_full"_ctv, routeKey, route),
+                 "container_peer_egress_router_direct_link_local_replaces_routed_ula_route");
+    opts.data_size_out = static_cast<__u32>(output.size());
+
     int runResult = bpf_prog_test_run_opts(peerProgram.prog_fd, &opts);
     suite.expect(runResult == 0, "container_peer_egress_router_remote_overlay_test_run_succeeds");
     suite.expect(opts.retval == NETKIT_PASS,
@@ -1434,17 +1473,68 @@ static void testContainerPeerEgressRouterPassesRemoteOverlayThroughHost(TestSuit
     {
       uint8_t expectedSource[16] = {};
       uint8_t expectedDestination[16] = {};
-      parseIPv6Bytes("fd00:10::a", expectedSource);
-      parseIPv6Bytes("fd00:10::b", expectedDestination);
+      parseIPv6Bytes("fe80::a", expectedSource);
+      parseIPv6Bytes("fe80::b", expectedDestination);
       const struct ipv6hdr *outer6 = reinterpret_cast<const struct ipv6hdr *>(output.data() + sizeof(struct ethhdr));
       suite.expect(outer6->nexthdr == IPPROTO_IPV6 &&
                        std::memcmp(outer6->saddr.s6_addr, expectedSource, sizeof(expectedSource)) == 0 &&
                        std::memcmp(outer6->daddr.s6_addr, expectedDestination, sizeof(expectedDestination)) == 0,
                    "container_peer_egress_router_remote_overlay_preserves_outer_route");
     }
+    suite.expect(opts.retval == NETKIT_PASS && opts.data_size_out >= sizeof(struct ethhdr) + sizeof(struct ipv6hdr),
+                 "container_peer_egress_router_direct_overlay_reaches_host_netkit_handoff");
+    if (netkitIngressProgram.prog_fd >= 0)
+    {
+      switchboard_overlay_egress_device6_key egressKey = {};
+      parseIPv6Bytes("fe80::a", egressKey.source);
+      switchboard_overlay_egress_device6_value egress = {};
+      egress.ifindex = 7;
+      const uint8_t sourceMAC[ETH_ALEN] = {0x02, 0, 0, 0, 0, 0xaa};
+      std::memcpy(egress.source_mac, sourceMAC, sizeof(sourceMAC));
+      suite.expect(updateProgramMapElement(netkitIngressProgram, "ovl_egdev6"_ctv, egressKey, egress) &&
+                       updateProgramMapElement(netkitIngressProgram, "ovl_mach_full"_ctv, routeKey, route),
+                   "container_peer_egress_router_direct_overlay_installs_exact_physical_egress");
+      Vector<uint8_t> handoffOutput = {};
+      handoffOutput.resize(output.size());
+      struct __sk_buff context = {};
+      context.mark = SWITCHBOARD_OVERLAY_DIRECT_EGRESS_SKB_MARK;
+      LIBBPF_OPTS(bpf_test_run_opts, handoff,
+                  .data_in = output.data(), .data_out = handoffOutput.data(),
+                  .data_size_in = opts.data_size_out, .data_size_out = static_cast<__u32>(handoffOutput.size()),
+                  .ctx_in = &context, .ctx_size_in = sizeof(context), .repeat = 1, );
+      suite.expect(bpf_prog_test_run_opts(netkitIngressProgram.prog_fd, &handoff) == 0 && handoff.retval == TC_ACT_REDIRECT,
+                   "container_peer_egress_router_direct_handoff_redirects_exact_physical_egress");
+      suite.expect(std::memcmp(reinterpret_cast<const ethhdr *>(handoffOutput.data())->h_source,
+                               sourceMAC, sizeof(sourceMAC)) == 0 &&
+                       std::memcmp(reinterpret_cast<const ethhdr *>(handoffOutput.data())->h_dest,
+                                   peerMAC, sizeof(peerMAC)) == 0,
+                   "container_peer_egress_router_direct_handoff_preserves_peer_mac_and_sets_own_mac");
+      auto foreignRoute = route;
+      foreignRoute.next_hop_mac[ETH_ALEN - 1] ^= 1;
+      suite.expect(updateProgramMapElement(netkitIngressProgram, "ovl_mach_full"_ctv, routeKey, foreignRoute),
+                   "container_peer_egress_router_direct_handoff_installs_foreign_peer_mac_route");
+      struct __sk_buff replayContext = {};
+      replayContext.mark = SWITCHBOARD_OVERLAY_DIRECT_EGRESS_SKB_MARK;
+      handoff.ctx_in = &replayContext;
+      handoff.data_in = output.data();
+      handoff.data_size_in = opts.data_size_out;
+      suite.expect(bpf_prog_test_run_opts(netkitIngressProgram.prog_fd, &handoff) == 0 && handoff.retval == TC_ACT_SHOT,
+                   "container_peer_egress_router_direct_handoff_rejects_mark_with_foreign_peer_mac");
+    }
+    suite.expect(deleteProgramMapElement(peerProgram, "ovl_mach_full"_ctv, routeKey),
+                 "remote_container_withdraw_exact_route");
+    opts.data_size_out = static_cast<__u32>(output.size());
+    suite.expect(!bpf_prog_test_run_opts(peerProgram.prog_fd, &opts) && opts.retval == NETKIT_DROP,
+                 "remote_container_missing_machine_and_site_drops_before_encapsulation");
+    overlayConfig.container_network_enabled = 0;
+    peerProgram.setArrayElement("ovl_config"_ctv, 0, overlayConfig);
+    opts.data_size_out = static_cast<__u32>(output.size());
+    suite.expect(!bpf_prog_test_run_opts(peerProgram.prog_fd, &opts) && opts.retval == NETKIT_DROP,
+                 "remote_container_without_initial_overlay_snapshot_drops_before_encapsulation");
   }
 
   peerProgram.close();
+  netkitIngressProgram.close();
 }
 
 static void testWormholeEgressBindingReconcilePreservesDesiredKeysDuringStaleRemoval(TestSuite& suite)
@@ -1589,7 +1679,8 @@ static void testContainerPeerEgressRouterRewritesCrossMachineWormholeReplyForOve
     route.use_gateway_mac = 1;
     parseIPv6Bytes("fd00:10::c", route.source6);
     parseIPv6Bytes("fd00:10::a", route.next_hop6);
-    switchboard_overlay_machine_route_key routeKey = switchboardMakeOverlayMachineRouteKey(0xe1607cu);
+    switchboard_overlay_machine_route_key routeKey = switchboardMakeOverlayMachineRouteKey(
+        switchboardMakeOverlayMachineIdentity(1, 0xe1607cu));
     suite.expect(updateProgramMapElement(peerProgram, "ovl_mach_full"_ctv, routeKey, route),
                  "container_peer_egress_router_cross_machine_wormhole_reply_sets_overlay_route");
 
@@ -1808,7 +1899,7 @@ static void testContainerPeerEgressRouterEncapsulatesHostedIngress(TestSuite& su
     gatewayMAC.mac[5] = 0x01;
     peerProgram.setArrayElement("gw_mac_map"_ctv, 0, gatewayMAC);
 
-    const uint32_t machineFragment = 0x000002u;
+    const uint32_t machineFragment = switchboardMakeOverlayMachineIdentity(1, 0x000002u);
     if (ipv6)
     {
       switchboard_overlay_hosted_ingress_route6 hosted = {};
@@ -2154,7 +2245,8 @@ static void testContainerPeerEgressRouterRoutesIPv6QuicHighSlotPortal(TestSuite&
   route.use_gateway_mac = 1;
   parseIPv6Bytes("fd00:10::c", route.source6);
   parseIPv6Bytes("fd00:10::d", route.next_hop6);
-  switchboard_overlay_machine_route_key routeKey = switchboardMakeOverlayMachineRouteKey(0xad8c51u);
+  switchboard_overlay_machine_route_key routeKey = switchboardMakeOverlayMachineRouteKey(
+      switchboardMakeOverlayMachineIdentity(1, 0xad8c51u));
   expectNamed(updateProgramMapElement(peerProgram, "ovl_mach_full"_ctv, routeKey, route),
               "sets_remote_app_overlay_route");
 
@@ -2457,6 +2549,115 @@ static void testDeclaredNetworkIdleTCPFlowReauthorization(TestSuite& suite)
   egress.close();
 }
 
+static void testPairingForwardingTables(TestSuite& suite)
+{
+  OverlayTestNeuron neuron;
+  auto *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  neuron.lcsubnet6.dpfx = 1;
+  neuron.lcsubnet6.mpfx[2] = 1;
+  Container container = {};
+  container.plan.uuid = 41;
+  container.plan.fragment = 1;
+  container.plan.networkAccess = ContainerNetworkAccess::declaredOnly;
+  SwitchboardOverlayRoutingConfig config = {};
+  config.containerNetworkViaOverlay = true;
+  neuron.seedOverlayRoutingConfigForTest(config);
+
+  BPFProgram egress = {};
+  String path(PRODIGY_TEST_BINARY_DIR);
+  path.append("/container.egress.router.declared.ebpf.o"_ctv);
+  if (!suite.require(egress.load(path, "ct_egress"_ctv), "pairing_table_load_declared_egress")) {
+    thisNeuron = previousNeuron; return;
+  }
+  container.peer_program = &egress;
+  const auto address = [](const char *text) {
+    uint128_t value = 0; parseIPv6Bytes(text, reinterpret_cast<uint8_t *>(&value)); return value;
+  };
+  const uint128_t sameSite = address("fdf8:d94c:7c33:e26e:ca4b:f501:0:b01");
+  const uint128_t remote = address("fdf8:d94c:7c33:e26e:ca4b:f502:0:c01");
+  const auto exact = switchboardMakeOverlayMachineRouteKey(switchboardMakeOverlayMachineIdentity(1, 11));
+  const auto site = switchboardMakeOverlayMachineRouteKey(switchboardMakeOverlayDatacenterRouteKey(2));
+  constexpr uint64_t service = 0x7182, otherService = 0x7183;
+  const SubscriptionPairing localPair(1, sameSite, service, 43000);
+  const SubscriptionPairing first(2, remote, service, 43000), second(3, remote, otherService, 43001);
+  container.plan.applySubscriptionPairing(localPair, true);
+  container.plan.applySubscriptionPairing(first, true);
+  container.plan.applySubscriptionPairing(second, true);
+  suite.expect(!container.pairingForwardingReady(sameSite) && !container.pairingForwardingReady(remote),
+               "pairing_table_missing_machine_and_site_keep_pairing_pending");
+
+  SwitchboardOverlayMachineRoute machine = {};
+  machine.machineFragment = exact.fragment; machine.sourceAddress = IPAddress("fd00:1::1", true);
+  machine.nextHop = IPAddress("fd00:1::b", true); machine.useGatewayMAC = true;
+  SwitchboardOverlayMachineRoute gateway = {};
+  gateway.machineFragment = site.fragment; gateway.sourceAddress = IPAddress("2001:db8:1::1", true);
+  gateway.nextHop = IPAddress("2001:db8:2::1", true); gateway.useGatewayMAC = true;
+  config.machineRoutes = {machine, gateway}; neuron.seedOverlayRoutingConfigForTest(config);
+  suite.expect(container.pairingForwardingReady(sameSite) && container.pairingForwardingReady(remote),
+               "pairing_table_accepts_installed_machine_and_site");
+  switchboard_overlay_machine_route actual = {};
+  switchboard_overlay_site_route_set sites = {};
+  suite.expect(lookupProgramMapElement(egress, "ovl_mach_full"_ctv, exact, actual) &&
+               !std::memcmp(actual.next_hop6, machine.nextHop.v6, 16) &&
+               lookupProgramMapElement(egress, "ovl_site_rts_v2"_ctv, site, sites) && sites.count == 1 &&
+               !std::memcmp(sites.candidates[0].next_hop6, gateway.nextHop.v6, 16),
+               "pairing_table_selects_expected_underlay_and_remote_gateway");
+  suite.expect(deleteProgramMapElement(egress, "ovl_site_rts_v2"_ctv, site) &&
+               container.pairingForwardingReady(remote) &&
+               lookupProgramMapElement(egress, "ovl_site_rts_v2"_ctv, site, sites),
+               "pairing_replay_repairs_missing_entry_in_same_loaded_map");
+  container.plan.applySubscriptionPairing(first, false);
+  suite.expect(container.syncPeerOverlayRoutingProgram() &&
+               lookupProgramMapElement(egress, "ovl_site_rts_v2"_ctv, site, sites),
+               "pairing_table_retains_site_for_second_consumer");
+  container.plan.applySubscriptionPairing(second, false);
+  suite.expect(container.syncPeerOverlayRoutingProgram() &&
+               !lookupProgramMapElement(egress, "ovl_site_rts_v2"_ctv, site, sites) &&
+               lookupProgramMapElement(egress, "ovl_mach_full"_ctv, exact, actual),
+               "pairing_table_retires_site_preserves_unrelated_machine");
+  container.plan.applySubscriptionPairing(localPair, false);
+  suite.expect(container.syncPeerOverlayRoutingProgram() &&
+               !lookupProgramMapElement(egress, "ovl_mach_full"_ctv, exact, actual),
+               "pairing_table_retires_machine_after_final_consumer");
+  // This LAN worker holds no gateway authority. Only its target-bound delegated
+  // hop can turn the existing machine route into a remote-site candidate.
+  config.machineRoutes = {machine};
+  SwitchboardPublicIPv6TunnelLastHop hop = {};
+  hop.gatewayMachineIdentity = exact.fragment;
+  hop.delegatedGatewayMachineIdentity = exact.fragment;
+  hop.peerSitePrefix = makePrefix("fdf8:d94c:7c33:e26e:ca4b:f502::/96");
+  hop.localSitePrefix = makePrefix("fdf8:d94c:7c33:e26e:ca4b:f501::/96");
+  config.publicIPv6TunnelLastHops = {hop};
+  neuron.seedOverlayRoutingConfigForTest(config);
+  container.plan.applySubscriptionPairing(first, true);
+  suite.expect(container.pairingForwardingReady(remote) &&
+               lookupProgramMapElement(egress, "ovl_site_rts_v2"_ctv, site, sites) && sites.count == 1 &&
+               !std::memcmp(sites.candidates[0].next_hop6, machine.nextHop.v6, 16) &&
+               !std::memcmp(sites.candidates[0].source6, machine.sourceAddress.v6, 16),
+               "delegated_worker_without_gateway_authority_uses_own_source_and_selected_gateway");
+  config.publicIPv6TunnelLastHops.clear();
+  neuron.seedOverlayRoutingConfigForTest(config);
+  suite.expect(!container.pairingForwardingReady(remote) &&
+               !lookupProgramMapElement(egress, "ovl_site_rts_v2"_ctv, site, sites),
+               "delegated_worker_withdrawal_removes_site_even_while_pairing_remains");
+  config.cloudWorkerSiteRoutes = {gateway};
+  neuron.seedOverlayRoutingConfigForTest(config);
+  suite.expect(container.pairingForwardingReady(remote) &&
+               lookupProgramMapElement(egress, "ovl_site_rts_v2"_ctv, site, sites) && sites.count == 1 &&
+               !std::memcmp(sites.candidates[0].next_hop6, gateway.nextHop.v6, 16) &&
+               !std::memcmp(sites.candidates[0].source6, gateway.sourceAddress.v6, 16),
+               "cloud_worker_uses_registered_public_source_and_remote_endpoint");
+  config.cloudWorkerSiteRoutes.clear();
+  neuron.seedOverlayRoutingConfigForTest(config);
+  suite.expect(!container.pairingForwardingReady(remote) &&
+               !lookupProgramMapElement(egress, "ovl_site_rts_v2"_ctv, site, sites),
+               "cloud_worker_withdrawal_removes_last_site_candidate");
+  container.peer_program = nullptr;
+  thisNeuron = previousNeuron;
+  egress.close();
+}
+
 static void testDeclaredNetworkSharedPairingReferences(TestSuite& suite)
 {
   constexpr uint64_t firstService = 0x7182;
@@ -2657,6 +2858,19 @@ static void testPrivateSessionExactFlowLease(TestSuite& suite)
   targetSubnet.dpfx = 2; targetSubnet.mpfx[2] = 11;
   egress.setArrayElement("lc_subnet"_ctv, 0, sourceSubnet);
   ingress.setArrayElement("lc_subnet"_ctv, 0, targetSubnet);
+  switchboard_overlay_config config = {};
+  config.container_network_enabled = 1;
+  egress.setArrayElement("ovl_config"_ctv, 0, config);
+  switchboard_overlay_site_route_set routes = {};
+  routes.version = SWITCHBOARD_OVERLAY_SITE_ROUTE_SET_VERSION;
+  routes.count = 1;
+  routes.candidates[0].family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+  parseIPv6Bytes("2001:db8:1::a", routes.candidates[0].source6);
+  parseIPv6Bytes("2001:db8:2::b", routes.candidates[0].next_hop6);
+  routes.candidates[0].use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC;
+  suite.require(updateProgramMapElement(egress, "ovl_site_rts_v2"_ctv,
+              switchboardMakeOverlayMachineRouteKey(switchboardMakeOverlayDatacenterRouteKey(2)), routes),
+                "private_session_flow_uses_authorized_site_enclosure");
   constexpr const char *sourceIP = "fdf8:d94c:7c33:e26e:ca4b:f501:0:a01";
   constexpr const char *targetIP = "fdf8:d94c:7c33:e26e:ca4b:f502:0:b02";
   flow_key forward = {}, reverse = {};
@@ -2994,6 +3208,11 @@ int main(void)
       only != nullptr && std::strcmp(only, "adopted-host-ingress-overlay") == 0)
   {
     testAdoptedHostIngressOverlaySync(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  testPairingForwardingTables(suite);
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "pairing-forwarding-tables") == 0) {
+    testContainerPeerEgressRouterPassesRemoteOverlayThroughHost(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY");

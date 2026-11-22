@@ -24,10 +24,12 @@ constexpr static uint8_t BGP_SAFI_UNICAST = 1;
 constexpr static uint32_t BGP_IPV6_UNICAST_IMPORT_MAX_NLRI = 128;
 // CONNECT-IP forwards the connector's inner packet once before delivery.
 constexpr static uint8_t BGP_PRIVATE_MASQUE_HOP_LIMIT = 2;
+constexpr static uint8_t BGP_ROUTED_IPV6_HOP_LIMIT = 64;
+
+enum class BGPPrivateDeviceBinding : uint8_t { interface, routedAddress };
 #ifdef __linux__
-static inline bool bgpConfigurePrivateMasqueHopLimit(int fd)
+static inline bool bgpConfigurePrivateMasqueHopLimit(int fd, int hopLimit = BGP_PRIVATE_MASQUE_HOP_LIMIT)
 {
-  const int hopLimit = BGP_PRIVATE_MASQUE_HOP_LIMIT;
   return fd >= 0 && setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &hopLimit, sizeof(hopLimit)) == 0;
 }
 #endif
@@ -1087,7 +1089,7 @@ public:
     if (prefix.network.is6)
     {
       // MP_REACH_NLRI
-      message.append(uint8_t(0b1000'0000)); // optional + transitive
+      message.append(uint8_t(0b1000'0000)); // optional, non-transitive
       message.append(uint8_t(0x0e)); // MP_REACH_NLRI
       uint32_t attrib_len_idx = message.size();
       message.append(uint8_t(0x00));
@@ -1163,7 +1165,7 @@ private:
     if (prefix.network.is6)
     {
       // MP_UNREACH_NLRI
-      wBuffer.append(uint8_t(0b1100'0000)); // optional + transitive
+      wBuffer.append(uint8_t(0b1000'0000)); // optional, non-transitive
       wBuffer.append(uint8_t(0x0f)); // MP_UNREACH_NLRI
 
       uint32_t attrib_len_idx = wBuffer.size();
@@ -1181,7 +1183,7 @@ private:
     uint16_t len = reverseByteOrder(uint16_t(wBuffer.size() - total_attributes_len_idx - 2)); // -2 -> don't count this length in the total length
     memcpy(wBuffer.data() + total_attributes_len_idx, &len, 2);
 
-    uint16_t hlen = wBuffer.size();
+    uint16_t hlen = wBuffer.size() - header_offset;
     uint16_t nlen = reverseByteOrder(hlen);
     memcpy(wBuffer.data() + header_offset + sizeof(marker), &nlen, 2);
 
@@ -1191,11 +1193,26 @@ private:
   uint16_t fillEndOfRibMessage(Buffer& wBuffer)
   {
     wBuffer.append(marker, sizeof(marker));
+    if (is6)
+    {
+      // RFC 4724 section 2: IPv6 unicast EOR is an UPDATE carrying an
+      // empty MP_UNREACH_NLRI, rather than the legacy IPv4 marker.
+      wBuffer.append(reverseByteOrder(uint16_t(0x1d))); // message_len = 29
+      wBuffer.append(uint8_t(0x02)); // Update
+      wBuffer.append(uint16_t(0x00)); // withdrawn IPv4 routes length 0
+      wBuffer.append(reverseByteOrder(uint16_t(0x0006))); // attributes length
+      wBuffer.append(uint8_t(0x80)); // optional, non-transitive
+      wBuffer.append(uint8_t(0x0f)); // MP_UNREACH_NLRI
+      wBuffer.append(uint8_t(0x03)); // AFI + SAFI length
+      wBuffer.append(reverseByteOrder(uint16_t(BGP_AFI_IPV6)));
+      wBuffer.append(BGP_SAFI_UNICAST);
+      return 29;
+    }
+
     wBuffer.append(reverseByteOrder(uint16_t(0x17))); // message_len = 23
     wBuffer.append(uint8_t(0x02)); // Update
     wBuffer.append(uint16_t(0x00)); // withdrawn length 0
     wBuffer.append(uint16_t(0x00)); // attributes length 0
-
     return 23;
   }
 
@@ -1214,7 +1231,7 @@ private:
       wBuffer.append(message);
     }
 
-    wBuffer.need(23);
+    wBuffer.need(is6 ? 29 : 23);
     fillEndOfRibMessage(wBuffer);
 
     Ring::queueSend(this);
@@ -1252,13 +1269,15 @@ public:
   String transportInterface = {};
   IPAddress transportSourceAddress = {};
   bool strictPrivateTransport = false;
+  BGPPrivateDeviceBinding deviceBinding = BGPPrivateDeviceBinding::interface;
   // A peer accepted by a private listener is never eligible for the active
   // reconnect path.  Its listener owns admission and re-arms accept after the
   // child has fully closed.
   BGPPrivateListener *passiveOwner = nullptr;
 
   bool configurePrivateTransport(int networkNamespaceFD, const String& interface,
-                                 const IPAddress& sourceAddress)
+                                 const IPAddress& sourceAddress,
+                                 BGPPrivateDeviceBinding binding = BGPPrivateDeviceBinding::interface)
   {
 #ifdef __linux__
     if (networkNamespaceFD < 0 || interface.size() == 0 || interface.size() >= IFNAMSIZ ||
@@ -1269,10 +1288,11 @@ public:
     transportNetworkNamespaceFD = retained;
     transportInterface.assign(interface);
     transportSourceAddress = sourceAddress;
+    deviceBinding = binding;
     strictPrivateTransport = true;
     return true;
 #else
-    (void)networkNamespaceFD; (void)interface; (void)sourceAddress;
+    (void)networkNamespaceFD; (void)interface; (void)sourceAddress; (void)binding;
     return false;
 #endif
   }
@@ -1323,12 +1343,10 @@ public:
   bool hasMD5 = false;
 
 #ifdef __linux__
-  void applyMD5ToSocket()
+  bool applyMD5ToSocket()
   {
-    if (!hasMD5 || fd < 0)
-    {
-      return;
-    }
+    if (!hasMD5) return true;
+    if (fd < 0) return false;
 
     struct tcp_md5sig opt = {};
     // Copy destination address for matching
@@ -1346,23 +1364,28 @@ public:
     opt.tcpm_keylen = (uint32_t)std::min<size_t>(md5Key.size(), TCP_MD5SIG_MAXKEYLEN);
     memcpy(opt.tcpm_key, md5Key.data(), opt.tcpm_keylen);
     // Apply to this socket
-    if (setsockopt(fd, SOL_TCP, TCP_MD5SIG, &opt, sizeof(opt)) != 0)
+    const bool configured = setsockopt(fd, SOL_TCP, TCP_MD5SIG, &opt, sizeof(opt)) == 0;
+    if (!configured)
     {
       const int failure = errno;
       std::fprintf(stderr, "BGP TCP-MD5 socket configuration failed errno=%d\n", failure);
     }
     // Zeroize local copy of key buffer used for setsockopt stack struct
     memset(opt.tcpm_key, 0, sizeof(opt.tcpm_key));
+    return configured;
   }
 #else
-  void applyMD5ToSocket() {}
+  bool applyMD5ToSocket() { return true; }
 #endif
 
-  void setMD5Password(const String& key)
+  bool setMD5Password(const String& key)
   {
+#ifdef __linux__
+    if (strictPrivateTransport && (key.empty() || key.size() > TCP_MD5SIG_MAXKEYLEN)) return false;
+#endif
     md5Key = key;
     hasMD5 = (md5Key.size() > 0);
-    applyMD5ToSocket(); // if socket and daddr are ready, apply immediately
+    return applyMD5ToSocket(); // if socket and daddr are ready, apply immediately
   }
 
   void setHopLimit(uint8_t ttl)
@@ -1626,13 +1649,13 @@ public:
     if (strictPrivateTransport)
     {
 #ifdef __linux__
-      const bool boundToTunnel = fd >= 0 &&
+      const bool deviceReady = fd >= 0 && (deviceBinding == BGPPrivateDeviceBinding::routedAddress ||
           ::setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE,
-                       transportInterface.c_str(), socklen_t(transportInterface.size() + 1)) == 0;
+                       transportInterface.c_str(), socklen_t(transportInterface.size() + 1)) == 0);
       sockaddr_in6 source = {};
       source.sin6_family = AF_INET6;
       std::memcpy(&source.sin6_addr, transportSourceAddress.v6, sizeof(source.sin6_addr));
-      const bool sourceBound = boundToTunnel &&
+      const bool sourceBound = deviceReady &&
           ::bind(fd, reinterpret_cast<const sockaddr *>(&source), sizeof(source)) == 0;
       if (!sourceBound)
       {
@@ -1650,7 +1673,12 @@ public:
       return;
 #endif
     }
-    applyMD5ToSocket();
+    if (!applyMD5ToSocket() && strictPrivateTransport)
+    {
+      if (fd >= 0) ::close(fd);
+      fd = -1;
+      return;
+    }
     if (hopLimit > 0)
     {
       int v = hopLimit;
@@ -1674,6 +1702,8 @@ class BGPPrivateListener final : public TCPSocket {
 public:
   int transportNetworkNamespaceFD = -1;
   String transportInterface = {};
+  uint8_t hopLimit = BGP_PRIVATE_MASQUE_HOP_LIMIT;
+  BGPPrivateDeviceBinding deviceBinding = BGPPrivateDeviceBinding::interface;
   IPAddress localAddress = {};
   IPAddress peerAddress = {};
   uint16_t peerASN = 0;
@@ -1731,12 +1761,12 @@ private:
 
     const int ipv6Only = 1;
     bool configured =
-        bgpConfigurePrivateMasqueHopLimit(fd) &&
+        bgpConfigurePrivateMasqueHopLimit(fd, hopLimit) &&
         ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY,
                      &ipv6Only, sizeof(ipv6Only)) == 0 &&
-        ::setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE,
-                     transportInterface.c_str(),
-                     socklen_t(transportInterface.size() + 1)) == 0;
+        (deviceBinding == BGPPrivateDeviceBinding::routedAddress ||
+         ::setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, transportInterface.c_str(),
+                      socklen_t(transportInterface.size() + 1)) == 0);
 
     struct tcp_md5sig option = {};
     auto *peer = reinterpret_cast<struct sockaddr_in6 *>(&option.tcpm_addr);
@@ -1984,7 +2014,8 @@ public:
   bool addPeer(uint16_t peerASN, const IPAddress& peerAddress, const IPAddress& srcAddress, const String& md5Password, uint8_t hopLimit,
                BGPIPv6UnicastImportObserver importObserver, void *importContext,
                BGPSessionStateObserver stateObserver = nullptr, void *stateContext = nullptr,
-               int networkNamespaceFD = -1, const String *boundInterface = nullptr)
+               int networkNamespaceFD = -1, const String *boundInterface = nullptr,
+               BGPPrivateDeviceBinding binding = BGPPrivateDeviceBinding::interface)
   {
     constexpr static uint16_t BGP_PORT = 179;
 
@@ -1994,10 +2025,11 @@ public:
     peer->peerAddress = peerAddress;
 
     peer->localASN = ourASN;
-    const bool strictPrivateTransport = networkNamespaceFD >= 0 || boundInterface != nullptr;
+    const bool strictPrivateTransport = networkNamespaceFD >= 0 || boundInterface != nullptr ||
+        binding == BGPPrivateDeviceBinding::routedAddress;
     if (strictPrivateTransport &&
         (networkNamespaceFD < 0 || boundInterface == nullptr ||
-         !peer->configurePrivateTransport(networkNamespaceFD, *boundInterface, srcAddress)))
+         !peer->configurePrivateTransport(networkNamespaceFD, *boundInterface, srcAddress, binding)))
     {
       delete peer;
       return false;
@@ -2023,7 +2055,13 @@ public:
       return false;
     }
     peer->setDatacenterCongestion();
-    peer->setMD5Password(md5Password);
+    if (!peer->setMD5Password(md5Password) && strictPrivateTransport)
+    {
+      if (peer->fd >= 0) ::close(peer->fd);
+      peer->fd = -1;
+      delete peer;
+      return false;
+    }
     peer->setHopLimit(hopLimit);
     peer->setIPv6UnicastImportObserver(importObserver, importContext);
     peer->setSessionStateObserver(stateObserver, stateContext);
@@ -2044,7 +2082,9 @@ public:
       const IPAddress& localAddress, const String& md5Password,
       BGPIPv6UnicastImportObserver importObserver, void *importContext,
       BGPSessionStateObserver stateObserver, void *stateContext,
-      int networkNamespaceFD, const String& boundInterface)
+      int networkNamespaceFD, const String& boundInterface,
+      uint8_t hopLimit = BGP_PRIVATE_MASQUE_HOP_LIMIT,
+      BGPPrivateDeviceBinding binding = BGPPrivateDeviceBinding::interface)
   {
     if (!peerAddress.is6 || !localAddress.is6 || peerASN == 0 ||
         networkNamespaceFD < 0 || boundInterface.size() == 0) return false;
@@ -2054,6 +2094,8 @@ public:
       if (existing->peerAddress.equals(peerAddress)) return false;
 
     BGPPrivateListener *listener = new BGPPrivateListener();
+    listener->hopLimit = hopLimit;
+    listener->deviceBinding = binding;
     listener->peerASN = peerASN;
     listener->localBGPID = ourBGPID;
     listener->localASN = ourASN;

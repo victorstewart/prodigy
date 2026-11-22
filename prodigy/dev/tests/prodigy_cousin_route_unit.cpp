@@ -916,6 +916,95 @@ int main(void)
   malformedRoute.replace(malformedRoute.size() - 1, 1, ",\"pathMTU\":1500}");
   routeParserRejects(malformedRoute, "mothership_cousin_route_parser_rejects_duplicate_mtu");
 
+  const String privateRouteJSON = R"json({"routeUUID":"0x0101","operationUUID":"0x0201","logicalWorkloadUUID":"0x0301","logicalServiceUUID":"0x0302","sourcePermissionUUID":"0x0601","destinationPermissionUUID":"0x0602","slots":[3],"destinationRoutablePrefixUUID":"0x0","destinationPublicAddress":"::","transportProtocol":"TCP","destinationCIDR":128,"destinationTCPPort":0,"pathMTU":1500,"generation":1,"issuedAtMs":100,"expiresAtMs":200,"state":"active","endpointKind":"privateContainer"})json";
+  MothershipCousinRouteIntent privateRouteIntent = {};
+  suite.require(parseCousinRouteIntentJSON(privateRouteJSON, privateRouteIntent, parseFailure) &&
+                privateRouteIntent.endpointKind == CousinRouteEndpointKind::privateContainer &&
+                privateRouteIntent.destinationPublicAddress.isNull() && privateRouteIntent.destinationTCPPort == 0,
+                "mothership_private_route_parser_requires_unresolved_endpoint");
+  const std::string privateRouteText(reinterpret_cast<const char *>(privateRouteJSON.data()), privateRouteJSON.size());
+  std::string callerEndpoint = privateRouteText;
+  callerEndpoint.replace(callerEndpoint.find("\"destinationPublicAddress\":\"::\""), 31,
+                         "\"destinationPublicAddress\":\"fd42::1\"");
+  callerEndpoint.replace(callerEndpoint.find("\"destinationTCPPort\":0"), 22,
+                         "\"destinationTCPPort\":8443");
+  ProdigyCousinDiscoveryResponse privateDiscoveryResponse = {};
+  privateDiscoveryResponse.success = true;
+  auto privateCounterpart = validCousinCounterpart();
+  privateCounterpart.routablePrefixUUID = 0;
+  privateCounterpart.publicTCPPort = privateCounterpart.servicePort;
+  privateCounterpart.wormholeRevision.clear();
+  privateDiscoveryResponse.records.push_back(privateCounterpart);
+  auto memberFor = [](const ProdigyCousinCounterpart& peer) {
+    DeploymentIdentityStatefulMember member = {};
+    member.clusterUUID = peer.permission.localClusterUUID;
+    member.machineUUID = peer.nodeUUID;
+    member.containerUUID = member.replicaUUID = peer.containerUUID;
+    member.shardGroup = peer.shardGroup;
+    member.allMasters = true;
+    return member;
+  };
+  Vector<DeploymentIdentityStatefulMember> privateCohort = {memberFor(privateCounterpart)};
+  ProdigyCousinCounterpart selectedPrivateEndpoint = {};
+  suite.require(mothershipResolvePrivateCousinRouteEndpoint(privateRouteIntent, permission,
+                privateCounterpart.permission, privateDiscoveryResponse, privateCohort, selectedPrivateEndpoint) &&
+                selectedPrivateEndpoint.containerUUID == privateCounterpart.containerUUID &&
+                selectedPrivateEndpoint.publicAddress.equals(privateCounterpart.publicAddress) &&
+                selectedPrivateEndpoint.publicTCPPort == privateCounterpart.servicePort,
+                "mothership_private_route_derives_authenticated_live_endpoint");
+  MothershipCousinRouteIntent stalePrivateIntent = {};
+  suite.require(parseCousinRouteIntentJSON(String(callerEndpoint.c_str()), stalePrivateIntent, parseFailure) &&
+                !mothershipResolvePrivateCousinRouteEndpoint(stalePrivateIntent, permission,
+                    privateCounterpart.permission, privateDiscoveryResponse, privateCohort, selectedPrivateEndpoint),
+                "mothership_private_route_rejects_mismatched_legacy_endpoint");
+  std::string exactEndpoint = privateRouteText;
+  exactEndpoint.replace(exactEndpoint.find("\"destinationPublicAddress\":\"::\""), 31,
+                        "\"destinationPublicAddress\":\"fd42:4242:4242:2::44\"");
+  exactEndpoint.replace(exactEndpoint.find("\"destinationTCPPort\":0"), 22,
+                        "\"destinationTCPPort\":8443");
+  MothershipCousinRouteIntent exactPrivateIntent = {};
+  suite.require(parseCousinRouteIntentJSON(String(exactEndpoint.c_str()), exactPrivateIntent, parseFailure) &&
+                mothershipResolvePrivateCousinRouteEndpoint(exactPrivateIntent, permission,
+                    privateCounterpart.permission, privateDiscoveryResponse, privateCohort, selectedPrivateEndpoint),
+                "mothership_private_route_preserves_exact_legacy_endpoint");
+  privateDiscoveryResponse.records.push_back(privateCounterpart);
+  suite.require(!mothershipResolvePrivateCousinRouteEndpoint(privateRouteIntent, permission,
+                privateCounterpart.permission, privateDiscoveryResponse, privateCohort, selectedPrivateEndpoint),
+                "mothership_private_route_rejects_ambiguous_authenticated_endpoint");
+  privateDiscoveryResponse.records.resize(1);
+  ++privateDiscoveryResponse.records[0].permission.generation;
+  suite.require(!mothershipResolvePrivateCousinRouteEndpoint(privateRouteIntent, permission,
+                privateCounterpart.permission, privateDiscoveryResponse, privateCohort, selectedPrivateEndpoint),
+                "mothership_private_route_rejects_changed_destination_permission");
+
+  privateDiscoveryResponse.records[0] = privateCounterpart;
+  auto otherReplica = privateCounterpart;
+  ++otherReplica.containerUUID;
+  ++otherReplica.nodeUUID;
+  otherReplica.publicAddress = IPAddress("fd42:4242:4242:2::45", true);
+  privateCohort.push_back(memberFor(otherReplica));
+  privateDiscoveryResponse.records.push_back(otherReplica);
+  std::reverse(privateDiscoveryResponse.records.begin(), privateDiscoveryResponse.records.end());
+  suite.require(mothershipResolvePrivateCousinRouteEndpoint(privateRouteIntent, permission, privateCounterpart.permission,
+                privateDiscoveryResponse, privateCohort, selectedPrivateEndpoint) &&
+                selectedPrivateEndpoint.containerUUID == privateCounterpart.containerUUID,
+                "private_route_selects_stable_live_all_writer_replica_in_reversed_discovery");
+  exactPrivateIntent.destinationPublicAddress = otherReplica.publicAddress;
+  suite.require(mothershipResolvePrivateCousinRouteEndpoint(exactPrivateIntent, permission, privateCounterpart.permission,
+                privateDiscoveryResponse, privateCohort, selectedPrivateEndpoint) &&
+                selectedPrivateEndpoint.containerUUID == otherReplica.containerUUID,
+                "private_route_replays_a_current_authenticated_endpoint_across_replica_changes");
+  privateCohort[0].allMasters = false;
+  suite.require(!mothershipResolvePrivateCousinRouteEndpoint(privateRouteIntent, permission, privateCounterpart.permission,
+                privateDiscoveryResponse, privateCohort, selectedPrivateEndpoint),
+                "private_route_rejects_ambiguous_single_writer_endpoints");
+  privateCohort[0].allMasters = true;
+  privateCohort[0].machineUUID = 0;
+  suite.require(mothershipResolvePrivateCousinRouteEndpoint(privateRouteIntent, permission, privateCounterpart.permission,
+                privateDiscoveryResponse, privateCohort, selectedPrivateEndpoint) &&
+                selectedPrivateEndpoint.containerUUID == otherReplica.containerUUID,
+                "private_route_ignores_endpoint_missing_from_its_current_runtime_machine");
+
   String encodedPermission = {};
   ProdigyLocalCousinServicePermission permissionToEncode = permission;
   BitseryEngine::serialize(encodedPermission, permissionToEncode);
@@ -971,6 +1060,62 @@ int main(void)
   gateway.generation = 13;
   gateway.pairAuthorityGeneration = 7;
   gateway.keyGeneration = route.keyEpoch;
+  auto publicAuthority = gateway;
+  publicAuthority.protocolVersion = CrossClusterMasqueGatewayAuthority::ipv6InIpv6Version;
+  publicAuthority.transport = CrossClusterGatewayTransport::ipv6InIpv6;
+  publicAuthority.localIdentitySHA256.clear();
+  publicAuthority.peerIdentitySHA256.clear();
+  publicAuthority.peerTrustSHA256.clear();
+  publicAuthority.listenerPublicUDPEndpoint = {};
+  publicAuthority.listenerPublicUDPPort = 0;
+  publicAuthority.localPublicPrefix = IPPrefix("2602:fac0:1::", true, 48);
+  publicAuthority.peerPublicPrefix = IPPrefix("2602:fac0:2::", true, 48);
+  publicAuthority.localPublicEndpoint = IPAddress("2602:fac0:1:201::1", true);
+  publicAuthority.peerPublicEndpoint = IPAddress("2602:fac0:2:101::1", true);
+  auto cloudAuthority = publicAuthority;
+  cloudAuthority.protocolVersion = CrossClusterMasqueGatewayAuthority::cloudWorkerProjectionVersion;
+  cloudAuthority.localCloudWorkerAuthorityGeneration = 31;
+  cloudAuthority.peerCloudWorkerAuthorityGeneration = 37;
+  cloudAuthority.localCloudWorkers.push_back({cloudAuthority.localMachineUUID,
+      switchboardMakeOverlayMachineIdentity(cloudAuthority.localDatacenterFragment, 1),
+      IPAddress("2601:db8:1::10", true)});
+  cloudAuthority.peerCloudWorkers.push_back({cloudAuthority.peerMachineUUID,
+      switchboardMakeOverlayMachineIdentity(cloudAuthority.peerDatacenterFragment, 1),
+      IPAddress("2601:db8:2::10", true)});
+  String encodedCloudAuthority;
+  CrossClusterMasqueGatewayAuthority decodedCloudAuthority = {};
+  suite.require(prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(cloudAuthority) &&
+      BitseryEngine::serialize(encodedCloudAuthority, cloudAuthority) &&
+      BitseryEngine::deserializeSafe(encodedCloudAuthority, decodedCloudAuthority) &&
+      prodigyCrossClusterMasqueGatewayAuthorityScopeMatches(cloudAuthority, decodedCloudAuthority),
+      "cloud_worker_authority_binds_exact_gua_machine_identity_and_epoch");
+  decodedCloudAuthority.localCloudWorkers[0].machineIdentity ^= 1;
+  suite.require(!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(decodedCloudAuthority),
+      "cloud_worker_authority_rejects_changed_durable_machine_identity");
+  ProdigyCrossClusterMasqueGatewayAuthorityProjection cloudProjection = {};
+  cloudProjection.protocolVersion = cloudProjection.cloudWorkerProjectionVersion;
+  cloudProjection.targetClusterUUID = cloudAuthority.localClusterUUID;
+  cloudProjection.targetMachineUUID = cloudAuthority.localMachineUUID;
+  ProdigyCrossClusterMasqueGatewayAuthorityProjection::CloudWorkerGrant cloudGrant = {};
+  cloudGrant.pairUUID = cloudAuthority.pairUUID;
+  cloudGrant.pairAuthorityGeneration = cloudAuthority.pairAuthorityGeneration;
+  cloudGrant.localWorkerAuthorityGeneration = cloudAuthority.localCloudWorkerAuthorityGeneration;
+  cloudGrant.peerWorkerAuthorityGeneration = cloudAuthority.peerCloudWorkerAuthorityGeneration;
+  cloudGrant.gatewayGeneration = cloudAuthority.generation;
+  cloudGrant.localGatewayMachineUUID = cloudAuthority.localMachineUUID;
+  cloudGrant.localGatewayMachineIdentity = cloudAuthority.localCloudWorkers[0].machineIdentity;
+  cloudGrant.localSitePrefix = cloudAuthority.localSitePrefix; cloudGrant.peerSitePrefix = cloudAuthority.peerSitePrefix;
+  cloudGrant.localPublicEndpoint = cloudAuthority.localPublicEndpoint; cloudGrant.peerPublicEndpoint = cloudAuthority.peerPublicEndpoint;
+  cloudGrant.localWorker = cloudAuthority.localCloudWorkers[0];
+  cloudGrant.inboundPeerWorkers = cloudAuthority.peerCloudWorkers;
+  cloudProjection.cloudWorkerGrants.push_back(cloudGrant);
+  suite.require(prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(cloudProjection,
+      cloudAuthority.localClusterUUID, cloudAuthority.localMachineUUID),
+      "cloud_worker_projection_carries_exact_endpoint_and_inbound_roster");
+  cloudProjection.cloudWorkerGrants[0].localPublicEndpoint = cloudAuthority.peerPublicEndpoint;
+  suite.require(!prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(cloudProjection,
+      cloudAuthority.localClusterUUID, cloudAuthority.localMachineUUID),
+      "cloud_worker_projection_rejects_wrong_selected_endpoint");
   Vector<Wormhole> gatewayWormholes = {};
   suite.require(prodigyCrossClusterMasqueGatewayWormholes(gateway, gatewayWormholes) &&
                     gatewayWormholes.size() == 1 &&

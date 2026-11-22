@@ -368,6 +368,61 @@ static bool installOverlayIngressPeerIPv6(BPFProgram& program, const uint8_t sou
   return updateProgramMapElement(program, "ovl_peer6"_ctv, key, present);
 }
 
+static bool installPublicIPv6TunnelIngress(BPFProgram& program, const uint8_t source[16], const uint8_t destination[16],
+                                           const uint8_t peerSitePrefix[12], const uint8_t localSitePrefix[12])
+{
+  switchboard_public_ipv6_tunnel_ingress_key key = {};
+  switchboard_public_ipv6_tunnel_ingress_value value = {};
+  std::memcpy(key.source, source, sizeof(key.source));
+  std::memcpy(key.destination, destination, sizeof(key.destination));
+  std::memcpy(value.peer_site_prefix, peerSitePrefix, sizeof(value.peer_site_prefix));
+  std::memcpy(value.local_site_prefix, localSitePrefix, sizeof(value.local_site_prefix));
+  return updateProgramMapElement(program, "ovl_pubtun6"_ctv, key, value);
+}
+
+static bool installOverlayEgressDevice(BPFProgram& program, const uint8_t source[16], uint32_t ifindex, const uint8_t macBytes[6])
+{
+  switchboard_overlay_egress_device6_key key = {}; switchboard_overlay_egress_device6_value value = {};
+  std::memcpy(key.source, source, sizeof(key.source)); value.ifindex = ifindex; std::memcpy(value.source_mac, macBytes, sizeof(value.source_mac));
+  return updateProgramMapElement(program, "ovl_egdev6"_ctv, key, value);
+}
+
+static bool installPublicIPv6TunnelTransit(BPFProgram& program, const uint8_t source[16], const uint8_t destination[16],
+                                           const uint8_t peerSitePrefix[12], const uint8_t localSitePrefix[12],
+                                           uint32_t ownerMachine)
+{
+  switchboard_public_ipv6_tunnel_ingress_key key = {};
+  switchboard_public_ipv6_tunnel_ingress_value value = {};
+  std::memcpy(key.source, source, sizeof(key.source));
+  std::memcpy(key.destination, destination, sizeof(key.destination));
+  std::memcpy(value.peer_site_prefix, peerSitePrefix, sizeof(value.peer_site_prefix));
+  std::memcpy(value.local_site_prefix, localSitePrefix, sizeof(value.local_site_prefix));
+  value.owner_machine = ownerMachine;
+  return updateProgramMapElement(program, "ovl_pubtrans6"_ctv, key, value);
+}
+
+static bool installPublicIPv6TunnelLastHop(BPFProgram& program, const uint8_t source[16], const uint8_t destination[16],
+                                           const uint8_t peerSitePrefix[12], const uint8_t localSitePrefix[12])
+{
+  switchboard_public_ipv6_tunnel_last_hop_key key = {};
+  switchboard_public_ipv6_tunnel_last_hop_value value = {};
+  switchboard_public_ipv6_tunnel_last_hop_outer_key outer = {};
+  switchboard_public_ipv6_tunnel_site_key site = {};
+  std::memcpy(key.source, source, sizeof(key.source));
+  std::memcpy(key.destination, destination, sizeof(key.destination));
+  std::memcpy(key.peer_site_prefix, peerSitePrefix, sizeof(key.peer_site_prefix));
+  std::memcpy(outer.source, source, sizeof(outer.source));
+  std::memcpy(outer.destination, destination, sizeof(outer.destination));
+  std::memcpy(value.peer_site_prefix, peerSitePrefix, sizeof(value.peer_site_prefix));
+  std::memcpy(value.local_site_prefix, localSitePrefix, sizeof(value.local_site_prefix));
+  std::memcpy(site.peer_site_prefix, peerSitePrefix, sizeof(site.peer_site_prefix));
+  std::memcpy(site.local_site_prefix, localSitePrefix, sizeof(site.local_site_prefix));
+  __u8 present = 1;
+  return updateProgramMapElement(program, "ovl_publhop6"_ctv, key, value) &&
+      updateProgramMapElement(program, "ovl_plhopout6"_ctv, outer, present) &&
+      updateProgramMapElement(program, "ovl_pubsite6"_ctv, site, present);
+}
+
 template <typename Key>
 static void clearProgramMap(BPFProgram& program, StringType auto&& mapName)
 {
@@ -4401,14 +4456,14 @@ int main(int argc, char **argv)
       uint32_t redirectIfidx = 77;
       ingressProgram.setArrayElement("ct_dev_map"_ctv, 0x7e, redirectIfidx);
 
-      uint8_t outerSrc[16] = {0xfd, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0b};
-      uint8_t outerDst[16] = {0xfd, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0c};
+      uint8_t outerSrc[16] = {0x20, 0x01, 0x0d, 0xb8, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0b};
+      uint8_t outerDst[16] = {0x20, 0x01, 0x0d, 0xb8, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0c};
       uint8_t innerSrc[16] = {};
       uint8_t innerDst[16] = {};
       makeContainerIPv6(innerSrc, 0x01, 0x16, 0x25, 0x5b, 0x09);
       makeContainerIPv6(innerDst, 0x01, localSubnet.mpfx[0], localSubnet.mpfx[1], localSubnet.mpfx[2], 0x7e);
-      suite.expect(installOverlayIngressPeerIPv6(ingressProgram, outerSrc, outerDst),
-                   "switchboard_host_ingress_overlay_local_delivery_authorizes_exact_overlay_peer");
+      suite.expect(installPublicIPv6TunnelIngress(ingressProgram, outerSrc, outerDst, innerSrc, innerDst),
+                   "switchboard_host_ingress_public_tunnel_authorizes_exact_outer_and_site_prefixes");
 
       std::vector<uint8_t> frame = makeIPv6InIPv6EthernetFrame(outerSrc, outerDst, innerSrc, innerDst);
       std::vector<uint8_t> output(frame.size());
@@ -4426,6 +4481,73 @@ int main(int argc, char **argv)
       suite.expect(opts.data_size_out == (frame.size() - sizeof(struct ipv6hdr)),
                    "switchboard_host_ingress_overlay_local_delivery_decaps_outer_ipv6_before_redirect");
 
+      auto runTunnelFrame = [&](const std::vector<uint8_t>& candidate) -> int {
+        std::vector<uint8_t> candidateOutput(candidate.size());
+        struct __sk_buff context = {};
+        // The relay returns through the real ingress device.  Unlike a
+        // devmap redirect, bpf_redirect(skb->ifindex, ...) needs that device
+        // identity in a program-test context as well.
+        context.ifindex = 1;
+        context.ingress_ifindex = 1;
+        LIBBPF_OPTS(bpf_test_run_opts, candidateOpts,
+                    .data_in = candidate.data(), .data_out = candidateOutput.data(),
+                    .data_size_in = static_cast<__u32>(candidate.size()), .data_size_out = static_cast<__u32>(candidateOutput.size()),
+                    .ctx_in = &context, .ctx_size_in = sizeof(context), .repeat = 1, );
+        if (bpf_prog_test_run_opts(ingressProgram.prog_fd, &candidateOpts) != 0) return -1;
+        return candidateOpts.retval;
+      };
+      uint8_t wrongPeerPrefix[16] = {};
+      std::memcpy(wrongPeerPrefix, innerSrc, sizeof(wrongPeerPrefix));
+      wrongPeerPrefix[11] ^= 0x01;
+      suite.expect(runTunnelFrame(makeIPv6InIPv6EthernetFrame(outerSrc, outerDst, wrongPeerPrefix, innerDst)) == TC_ACT_SHOT,
+                   "switchboard_host_ingress_public_tunnel_rejects_wrong_peer_site_prefix");
+      uint8_t wrongLocalPrefix[16] = {};
+      std::memcpy(wrongLocalPrefix, innerDst, sizeof(wrongLocalPrefix));
+      wrongLocalPrefix[11] ^= 0x01;
+      suite.expect(runTunnelFrame(makeIPv6InIPv6EthernetFrame(outerSrc, outerDst, innerSrc, wrongLocalPrefix)) == TC_ACT_SHOT,
+                   "switchboard_host_ingress_public_tunnel_rejects_wrong_local_site_prefix");
+      uint8_t remoteLocalMachine[16] = {};
+      std::memcpy(remoteLocalMachine, innerDst, sizeof(remoteLocalMachine));
+      remoteLocalMachine[12] = 0x44;
+      remoteLocalMachine[13] = 0x55;
+      remoteLocalMachine[14] = 0x66;
+      const uint32_t remoteMachineIdentity = switchboardMakeOverlayMachineIdentity(
+          localSubnet.dpfx, (uint32_t(remoteLocalMachine[12]) << 16) | (uint32_t(remoteLocalMachine[13]) << 8) | remoteLocalMachine[14]);
+      switchboard_overlay_machine_route_key remoteMachineKey = {.fragment = remoteMachineIdentity};
+      switchboard_overlay_machine_route remoteMachineRoute = {};
+      remoteMachineRoute.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+      remoteMachineRoute.next_hop6[0] = 0x20; remoteMachineRoute.next_hop6[1] = 0x01;
+      remoteMachineRoute.next_hop6[2] = 0x0d; remoteMachineRoute.next_hop6[3] = 0xb8; remoteMachineRoute.next_hop6[15] = 0x44;
+      remoteMachineRoute.source6[0] = 0x20; remoteMachineRoute.source6[1] = 0x01;
+      remoteMachineRoute.source6[2] = 0x0d; remoteMachineRoute.source6[3] = 0xb8; remoteMachineRoute.source6[15] = 0x45;
+      remoteMachineRoute.next_hop_mac[0] = 0x02; remoteMachineRoute.next_hop_mac[5] = 0x44;
+      mac localMAC = {{0x02, 0x42, 0xac, 0x11, 0x00, 0x0a}};
+      ingressProgram.setArrayElement("mac_map"_ctv, 0, localMAC);
+      suite.expect(updateProgramMapElement(ingressProgram, "ovl_mach_full"_ctv, remoteMachineKey, remoteMachineRoute) &&
+                       installOverlayEgressDevice(ingressProgram, remoteMachineRoute.source6, 1, localMAC.mac) &&
+                       runTunnelFrame(makeIPv6InIPv6EthernetFrame(outerSrc, outerDst, innerSrc, remoteLocalMachine)) == TC_ACT_REDIRECT,
+                   "switchboard_host_ingress_public_tunnel_relays_other_local_machine_by_exact_overlay_route");
+      switchboard_public_ipv6_tunnel_ingress_key withdrawnKey = {};
+      std::memcpy(withdrawnKey.source, outerSrc, sizeof(withdrawnKey.source));
+      std::memcpy(withdrawnKey.destination, outerDst, sizeof(withdrawnKey.destination));
+      bool withdrawn = false;
+      ingressProgram.openMap("ovl_pubtun6"_ctv, [&](int mapFD) -> void {
+        withdrawn = mapFD >= 0 && bpf_map_delete_elem(mapFD, &withdrawnKey) == 0;
+      });
+      suite.expect(withdrawn && runTunnelFrame(frame) == TC_ACT_SHOT,
+                   "switchboard_host_ingress_public_tunnel_withdrawal_removes_authorization");
+      // Ordinary exact machine routes may use a public underlay. They are
+      // still admitted only through the exact ovl_peer6 tuple; configured
+      // public-pair tuples are deliberately projected through ovl_pubtun6.
+      suite.expect(installOverlayIngressPeerIPv6(ingressProgram, outerSrc, outerDst) &&
+                       runTunnelFrame(frame) == TC_ACT_REDIRECT,
+                   "switchboard_host_ingress_exact_ordinary_gua_peer_decaps_and_redirects");
+      uint8_t untrustedOuterSource[16] = {};
+      std::memcpy(untrustedOuterSource, outerSrc, sizeof(untrustedOuterSource));
+      untrustedOuterSource[15] ^= 0x01;
+      suite.expect(runTunnelFrame(makeIPv6InIPv6EthernetFrame(untrustedOuterSource, outerDst, innerSrc, innerDst)) == TC_ACT_SHOT,
+                   "switchboard_host_ingress_rejects_unmapped_ordinary_gua_peer");
+
       if (runResult == 0 && opts.data_size_out >= (sizeof(struct ethhdr) + sizeof(struct ipv6hdr)))
       {
         const struct ethhdr *outEth = reinterpret_cast<const struct ethhdr *>(output.data());
@@ -4439,6 +4561,289 @@ int main(int argc, char **argv)
                      "switchboard_host_ingress_overlay_local_delivery_preserves_inner_next_header");
       }
 
+      ingressProgram.close();
+    }
+  }
+
+  {
+    String ingressObjectPath = {};
+    ingressObjectPath.assign(PRODIGY_TEST_BINARY_DIR);
+    ingressObjectPath.append("/host.ingress.router.ebpf.o"_ctv);
+    BPFProgram ingressProgram = {};
+    suite.expect(ingressProgram.load(ingressObjectPath, "host_ingress"_ctv),
+                 "switchboard_host_ingress_public_tunnel_last_hop_loads_reconstructed_program");
+    if (ingressProgram.prog_fd >= 0)
+    {
+      local_container_subnet6 localSubnet = {};
+      localSubnet.dpfx = 0x01;
+      localSubnet.mpfx[0] = 0x6e;
+      localSubnet.mpfx[1] = 0xa2;
+      localSubnet.mpfx[2] = 0x7b;
+      ingressProgram.setArrayElement("lc_subnet"_ctv, 0, localSubnet);
+      uint32_t redirectIfidx = 77;
+      ingressProgram.setArrayElement("ct_dev_map"_ctv, 0x7e, redirectIfidx);
+
+      // Production programs the final-hop tuple without an ordinary peer.
+      // The negative cases below also exercise a stale ordinary peer grant.
+      uint8_t gatewayOuter[16] = {0xfd, 0x5a, 0x4d, 0x53, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x41};
+      uint8_t receiverOuter[16] = {0xfd, 0x5a, 0x4d, 0x53, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42};
+      uint8_t peerA[16] = {}, peerB[16] = {}, local[16] = {};
+      makeContainerIPv6(peerA, 0x02, 0x16, 0x25, 0x5b, 0x09);
+      makeContainerIPv6(peerB, 0x03, 0x16, 0x25, 0x5b, 0x09);
+      makeContainerIPv6(local, localSubnet.dpfx, localSubnet.mpfx[0], localSubnet.mpfx[1], localSubnet.mpfx[2], 0x7e);
+      suite.expect(installPublicIPv6TunnelLastHop(ingressProgram, gatewayOuter, receiverOuter, peerA, local) &&
+                       installPublicIPv6TunnelLastHop(ingressProgram, gatewayOuter, receiverOuter, peerB, local),
+                   "switchboard_host_ingress_public_tunnel_last_hop_installs_two_remote_sites_on_one_gateway");
+      switchboard_public_ipv6_tunnel_last_hop_key installedLastHop = {};
+      std::memcpy(installedLastHop.source, gatewayOuter, sizeof(installedLastHop.source));
+      std::memcpy(installedLastHop.destination, receiverOuter, sizeof(installedLastHop.destination));
+      std::memcpy(installedLastHop.peer_site_prefix, peerA, sizeof(installedLastHop.peer_site_prefix));
+      switchboard_public_ipv6_tunnel_last_hop_value installedLastHopValue = {};
+      bool exactLastHopInstalled = false;
+      ingressProgram.openMap("ovl_publhop6"_ctv, [&](int mapFD) -> void {
+        exactLastHopInstalled = mapFD >= 0 &&
+            bpf_map_lookup_elem(mapFD, &installedLastHop, &installedLastHopValue) == 0 &&
+            std::memcmp(installedLastHopValue.peer_site_prefix, peerA, sizeof(installedLastHopValue.peer_site_prefix)) == 0 &&
+            std::memcmp(installedLastHopValue.local_site_prefix, local, sizeof(installedLastHopValue.local_site_prefix)) == 0;
+      });
+      suite.expect(exactLastHopInstalled,
+                   "switchboard_host_ingress_public_tunnel_last_hop_retains_exact_first_remote_site");
+
+      auto runLastHopFrame = [&](const uint8_t outerSource[16], const uint8_t outerDestination[16],
+                                 const uint8_t innerSource[16], const uint8_t innerDestination[16]) -> int {
+        std::vector<uint8_t> frame = makeIPv6InIPv6EthernetFrame(outerSource, outerDestination, innerSource, innerDestination);
+        std::vector<uint8_t> output(frame.size());
+        LIBBPF_OPTS(bpf_test_run_opts, opts,
+                    .data_in = frame.data(), .data_out = output.data(),
+                    .data_size_in = static_cast<__u32>(frame.size()), .data_size_out = static_cast<__u32>(output.size()), .repeat = 1, );
+        return bpf_prog_test_run_opts(ingressProgram.prog_fd, &opts) == 0 ? opts.retval : -1;
+      };
+      suite.expect(runLastHopFrame(gatewayOuter, receiverOuter, peerA, local) == TC_ACT_REDIRECT,
+                   "switchboard_host_ingress_public_tunnel_last_hop_accepts_first_exact_remote_site");
+      suite.expect(runLastHopFrame(gatewayOuter, receiverOuter, peerB, local) == TC_ACT_REDIRECT,
+                   "switchboard_host_ingress_public_tunnel_last_hop_accepts_second_exact_remote_site");
+
+      uint8_t sameSiteSource[16];
+      makeContainerIPv6(sameSiteSource, localSubnet.dpfx, 0x11, 0x22, 0x33, 0x42);
+      switchboard_overlay_machine_route_key sameSiteKey = {};
+      switchboardExtractOverlayMachineIdentityFromIPv6(sameSiteSource, &sameSiteKey.fragment);
+      switchboard_overlay_machine_route sameSiteRoute = {};
+      sameSiteRoute.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+      std::memcpy(sameSiteRoute.source6, receiverOuter, 16);
+      std::memcpy(sameSiteRoute.next_hop6, gatewayOuter, 16);
+      suite.expect(updateProgramMapElement(ingressProgram, "ovl_mach_full"_ctv, sameSiteKey, sameSiteRoute) &&
+                   runLastHopFrame(gatewayOuter, receiverOuter, sameSiteSource, local) == TC_ACT_REDIRECT,
+                   "same_site_workload_on_gateway_shares_authorized_underlay_with_public_last_hop");
+      sameSiteSource[14] ^= 1;
+      suite.expect(runLastHopFrame(gatewayOuter, receiverOuter, sameSiteSource, local) == TC_ACT_SHOT,
+                   "same_site_gateway_tuple_requires_the_originating_machine");
+      suite.expect(installOverlayIngressPeerIPv6(ingressProgram, gatewayOuter, receiverOuter),
+                   "last_hop_add_stale_ordinary_peer_for_negative_cases");
+      uint8_t wrongPeer[16] = {};
+      std::memcpy(wrongPeer, peerA, sizeof(wrongPeer));
+      wrongPeer[11] ^= 0x08;
+      suite.expect(runLastHopFrame(gatewayOuter, receiverOuter, wrongPeer, local) == TC_ACT_SHOT,
+                   "switchboard_host_ingress_public_tunnel_last_hop_rejects_unlisted_peer_site_despite_peer_map");
+      uint8_t wrongLocal[16] = {};
+      std::memcpy(wrongLocal, local, sizeof(wrongLocal));
+      wrongLocal[11] ^= 0x08;
+      suite.expect(runLastHopFrame(gatewayOuter, receiverOuter, peerA, wrongLocal) == TC_ACT_SHOT,
+                   "switchboard_host_ingress_public_tunnel_last_hop_rejects_wrong_local_site");
+      uint8_t otherMachineOuter[16] = {};
+      std::memcpy(otherMachineOuter, gatewayOuter, sizeof(otherMachineOuter));
+      otherMachineOuter[15] ^= 0x01;
+      suite.expect(installOverlayIngressPeerIPv6(ingressProgram, otherMachineOuter, receiverOuter) &&
+                       runLastHopFrame(otherMachineOuter, receiverOuter, peerA, local) == TC_ACT_SHOT,
+                   "switchboard_host_ingress_public_tunnel_last_hop_rejects_wrong_gateway_machine_despite_peer_map");
+      ingressProgram.close();
+    }
+  }
+
+  {
+    String ingressObjectPath = {};
+    ingressObjectPath.assign(PRODIGY_TEST_BINARY_DIR);
+    ingressObjectPath.append("/host.ingress.router.ebpf.o"_ctv);
+    BPFProgram ingressProgram = {};
+    suite.expect(ingressProgram.load(ingressObjectPath, "host_ingress"_ctv),
+                 "switchboard_host_ingress_public_tunnel_transit_loads_program");
+    if (ingressProgram.prog_fd >= 0)
+    {
+      local_container_subnet6 localSubnet = {};
+      localSubnet.dpfx = 0x01;
+      localSubnet.mpfx[0] = 0x6e; localSubnet.mpfx[1] = 0xa2; localSubnet.mpfx[2] = 0x7b;
+      ingressProgram.setArrayElement("lc_subnet"_ctv, 0, localSubnet);
+      uint8_t peerEndpoint[16] = {0x26, 0x02, 0xfa, 0xc0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1};
+      uint32_t localTransitWorkerIfindex = 77;
+      ingressProgram.setArrayElement("ct_dev_map"_ctv, 0x52, localTransitWorkerIfindex);
+      uint8_t ownerEndpoint[16] = {0x26, 0x02, 0xfa, 0xc0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1};
+      uint8_t peerSite[16] = {}, localSite[16] = {}, innerPeer[16] = {}, innerLocal[16] = {};
+      makeContainerIPv6(peerSite, 0x02, 0x16, 0x25, 0x5b, 0x09);
+      makeContainerIPv6(localSite, localSubnet.dpfx, localSubnet.mpfx[0], localSubnet.mpfx[1], localSubnet.mpfx[2], 0x01);
+      std::memcpy(innerPeer, peerSite, sizeof(innerPeer)); innerPeer[15] = 0x51;
+      std::memcpy(innerLocal, localSite, sizeof(innerLocal)); innerLocal[15] = 0x52;
+
+      // Exercise the delegated worker -> gateway direction with the received
+      // Ethernet frame, then inspect the public enclosure and original payload.
+      uint8_t workerOuter[16] = {0xfd, 0x35}, gatewayOuter[16] = {0xfd, 0x35};
+      workerOuter[15] = 2; gatewayOuter[15] = 1;
+      switchboard_delegated_site_egress_key handoff = {};
+      std::memcpy(handoff.worker, workerOuter, 16); std::memcpy(handoff.gateway, gatewayOuter, 16);
+      std::memcpy(handoff.destination_site, innerPeer, 12);
+      switchboard_delegated_site_egress_value outbound = {};
+      switchboardExtractOverlayMachineIdentityFromIPv6(innerLocal, &outbound.worker_machine);
+      outbound.input_ifindex = 1;
+      std::memcpy(outbound.public_source, ownerEndpoint, 16);
+      std::memcpy(outbound.public_destination, peerEndpoint, 16);
+      auto runWorkerHandoff = [&](const uint8_t *source, bool inspect) {
+        auto frame = makeIPv6InIPv6EthernetFrame(workerOuter, gatewayOuter, source, innerPeer);
+        std::vector<uint8_t> output(frame.size());
+        struct __sk_buff context = {}; context.ifindex = 1; context.ingress_ifindex = 1;
+        LIBBPF_OPTS(bpf_test_run_opts, opts, .data_in = frame.data(), .data_out = output.data(),
+            .data_size_in = static_cast<__u32>(frame.size()), .data_size_out = static_cast<__u32>(output.size()),
+            .ctx_in = &context, .ctx_size_in = sizeof(context), .repeat = 1, );
+        if (bpf_prog_test_run_opts(ingressProgram.prog_fd, &opts) != 0) return -1;
+        if (inspect) {
+          auto *outer = reinterpret_cast<const ipv6hdr *>(output.data() + sizeof(ethhdr));
+          size_t payload = sizeof(ethhdr) + sizeof(ipv6hdr);
+          suite.expect(opts.data_size_out == frame.size() && !std::memcmp(outer->saddr.s6_addr, ownerEndpoint, 16) &&
+                       !std::memcmp(outer->daddr.s6_addr, peerEndpoint, 16) &&
+                       !std::memcmp(output.data() + payload, frame.data() + payload, frame.size() - payload),
+                       "delegated_worker_single_public_enclosure_preserves_inner_packet");
+        }
+        return int(opts.retval);
+      };
+      suite.expect(updateProgramMapElement(ingressProgram, "ovl_lanout6"_ctv, handoff, outbound) &&
+                   runWorkerHandoff(innerLocal, true) == TC_ACT_OK, "delegated_worker_uses_existing_relay_route");
+      uint8_t foreignWorker[16]; std::memcpy(foreignWorker, innerLocal, 16); foreignWorker[13] ^= 1;
+      suite.expect(runWorkerHandoff(foreignWorker, false) == TC_ACT_SHOT, "delegated_worker_requires_exact_inner_machine");
+      outbound.input_ifindex = 2;
+      suite.expect(updateProgramMapElement(ingressProgram, "ovl_lanout6"_ctv, handoff, outbound) &&
+                   runWorkerHandoff(innerLocal, false) == TC_ACT_SHOT, "delegated_worker_requires_gateway_private_interface");
+      auto runTransitFrame = [&](const uint8_t innerSource[16], const uint8_t innerDestination[16], size_t *outputBytes, const uint8_t *expectedNextHop = nullptr) -> int {
+        std::vector<uint8_t> frame = makeIPv6InIPv6EthernetFrame(peerEndpoint, ownerEndpoint, innerSource, innerDestination);
+        std::vector<uint8_t> output(frame.size());
+        struct __sk_buff context = {};
+        context.ifindex = 1;
+        context.ingress_ifindex = 1;
+        LIBBPF_OPTS(bpf_test_run_opts, opts,
+                    .data_in = frame.data(), .data_out = output.data(),
+                    .data_size_in = static_cast<__u32>(frame.size()), .data_size_out = static_cast<__u32>(output.size()),
+                    .ctx_in = &context, .ctx_size_in = sizeof(context), .repeat = 1, );
+        int result = bpf_prog_test_run_opts(ingressProgram.prog_fd, &opts) == 0 ? opts.retval : -1;
+        if (outputBytes != nullptr) *outputBytes = opts.data_size_out;
+        if (expectedNextHop) {
+          const auto *outer = reinterpret_cast<const ipv6hdr *>(output.data() + sizeof(ethhdr));
+          if (opts.data_size_out != frame.size() || std::memcmp(outer->daddr.s6_addr, expectedNextHop, 16)) return -1;
+        }
+        return result;
+      };
+      const uint32_t ownerMachine = switchboardMakeOverlayMachineIdentity(localSubnet.dpfx, 0x445566);
+      switchboard_overlay_machine_route_key ownerKey = {.fragment = ownerMachine};
+      switchboard_overlay_machine_route ownerRoute = {};
+      ownerRoute.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+      ownerRoute.next_hop6[0] = 0x20; ownerRoute.next_hop6[1] = 0x01;
+      ownerRoute.next_hop6[2] = 0x0d; ownerRoute.next_hop6[3] = 0xb8; ownerRoute.next_hop6[15] = 0x44;
+      ownerRoute.source6[0] = 0x20; ownerRoute.source6[1] = 0x01;
+      ownerRoute.source6[2] = 0x0d; ownerRoute.source6[3] = 0xb8; ownerRoute.source6[15] = 0x45;
+      ownerRoute.next_hop_mac[0] = 0x02; ownerRoute.next_hop_mac[5] = 0x44;
+      mac localMAC = {{0x02, 0x42, 0xac, 0x11, 0x00, 0x0a}};
+      ingressProgram.setArrayElement("mac_map"_ctv, 0, localMAC);
+      suite.expect(updateProgramMapElement(ingressProgram, "ovl_mach_full"_ctv, ownerKey, ownerRoute) &&
+                       installOverlayEgressDevice(ingressProgram, ownerRoute.source6, 1, localMAC.mac) &&
+                       installPublicIPv6TunnelTransit(ingressProgram, peerEndpoint, ownerEndpoint, peerSite, localSite, ownerMachine),
+                   "switchboard_host_ingress_public_tunnel_transit_installs_exact_non_owner_grant");
+      size_t preservedBytes = 0;
+      suite.expect(runTransitFrame(innerPeer, innerLocal, &preservedBytes) == TC_ACT_REDIRECT,
+                   "switchboard_host_ingress_public_tunnel_transit_decaps_to_exact_local_worker");
+      const size_t workerBytes = sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
+      suite.expect(preservedBytes == 0 || preservedBytes == workerBytes,
+                   "switchboard_host_ingress_public_tunnel_transit_removes_public_header_for_worker");
+      uint8_t otherWorkload[16]; std::memcpy(otherWorkload, innerLocal, 16);
+      otherWorkload[14] ^= 1;
+      uint32_t workloadIdentity = 0;
+      switchboardExtractOverlayMachineIdentityFromIPv6(otherWorkload, &workloadIdentity);
+      switchboard_overlay_machine_route_key workloadKey = {.fragment = workloadIdentity};
+      auto workloadRoute = ownerRoute;
+      workloadRoute.next_hop6[15] = 0x53;
+      suite.expect(runTransitFrame(innerPeer, otherWorkload, nullptr) == TC_ACT_SHOT &&
+                   updateProgramMapElement(ingressProgram, "ovl_mach_full"_ctv, workloadKey, workloadRoute) &&
+                   runTransitFrame(innerPeer, otherWorkload, nullptr, workloadRoute.next_hop6) == TC_ACT_REDIRECT,
+                   "nonowner_routes_data_to_exact_workload_machine_independent_of_endpoint_owner");
+      auto runTransitControl = [&](uint16_t sourcePort, uint16_t destinationPort) -> int {
+        std::vector<uint8_t> frame = makeIPv6L4EthernetFrame(peerEndpoint, ownerEndpoint, IPPROTO_TCP,
+                                                              sourcePort, destinationPort);
+        std::vector<uint8_t> output(frame.size() + sizeof(struct ipv6hdr));
+        struct __sk_buff context = {};
+        context.ifindex = 1;
+        context.ingress_ifindex = 1;
+        LIBBPF_OPTS(bpf_test_run_opts, opts,
+                    .data_in = frame.data(), .data_out = output.data(),
+                    .data_size_in = static_cast<__u32>(frame.size()), .data_size_out = static_cast<__u32>(output.size()),
+                    .ctx_in = &context, .ctx_size_in = sizeof(context), .repeat = 1, );
+        return bpf_prog_test_run_opts(ingressProgram.prog_fd, &opts) == 0 ? opts.retval : -1;
+      };
+      suite.expect(runTransitControl(49'152, 179) == TC_ACT_REDIRECT,
+                   "switchboard_host_ingress_public_tunnel_transit_relays_only_bgp_control_to_exact_owner");
+      suite.expect(runTransitControl(49'152, 180) == TC_ACT_SHOT,
+                   "switchboard_host_ingress_public_tunnel_transit_rejects_non_bgp_control_port");
+      // The public source and private machine form one DATA capability.
+      // A second machine in the same /96 has independent source authority.
+      switchboard_public_ipv6_tunnel_ingress_key workerKey = {};
+      std::memcpy(workerKey.source, peerEndpoint, 16);
+      std::memcpy(workerKey.destination, ownerEndpoint, 16);
+      switchboard_public_ipv6_tunnel_ingress_value workerGrant = {};
+      std::memcpy(workerGrant.peer_site_prefix, peerSite, 12);
+      std::memcpy(workerGrant.local_site_prefix, localSite, 12);
+      switchboardExtractOverlayMachineIdentityFromIPv6(innerPeer, &workerGrant.peer_machine);
+      workerGrant.owner_machine = ownerMachine;
+      uint8_t siblingSource[16]; std::memcpy(siblingSource, innerPeer, 16); siblingSource[14] ^= 1;
+      suite.expect(updateProgramMapElement(ingressProgram, "ovl_pubtrans6"_ctv, workerKey, workerGrant) &&
+                   runTransitFrame(innerPeer, innerLocal, nullptr) == TC_ACT_REDIRECT &&
+                   runTransitFrame(siblingSource, innerLocal, nullptr) == TC_ACT_SHOT &&
+                   runTransitControl(49'152, 179) == TC_ACT_SHOT,
+                   "cloud_worker_data_grant_binds_exact_source_machine_and_excludes_bgp");
+      suite.expect(installPublicIPv6TunnelTransit(ingressProgram, peerEndpoint, ownerEndpoint,
+                    peerSite, localSite, ownerMachine), "restore_gateway_endpoint_grant");
+      // The owner sees the relayed ordinary outer tuple. It may only decap the
+      // intact public TCP/179 after its own locally-owned endpoint grant and
+      // the exact ordinary peer are present.
+      suite.expect(installPublicIPv6TunnelIngress(ingressProgram, peerEndpoint, ownerEndpoint, peerSite, localSite) &&
+                       installOverlayIngressPeerIPv6(ingressProgram, ownerRoute.source6, ownerRoute.next_hop6),
+                   "switchboard_host_ingress_public_tunnel_transit_installs_owner_control_grant_and_exact_peer");
+      std::vector<uint8_t> control = makeIPv6L4EthernetFrame(peerEndpoint, ownerEndpoint, IPPROTO_TCP, 49'152, 179);
+      std::vector<uint8_t> ownerFrame(sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + sizeof(struct ipv6hdr) + sizeof(struct tcphdr));
+      std::memset(ownerFrame.data(), 0, ownerFrame.size());
+      std::memcpy(ownerFrame.data() + sizeof(struct ethhdr) + sizeof(struct ipv6hdr),
+                  control.data() + sizeof(struct ethhdr), control.size() - sizeof(struct ethhdr));
+      auto *ownerEth = reinterpret_cast<struct ethhdr *>(ownerFrame.data());
+      ownerEth->h_proto = htons(ETH_P_IPV6);
+      auto *ownerOuter = reinterpret_cast<struct ipv6hdr *>(ownerEth + 1);
+      ownerOuter->version = 6; ownerOuter->nexthdr = IPPROTO_IPV6; ownerOuter->hop_limit = 64;
+      ownerOuter->payload_len = htons(sizeof(struct ipv6hdr) + sizeof(struct tcphdr));
+      std::memcpy(ownerOuter->saddr.s6_addr, ownerRoute.source6, sizeof(ownerOuter->saddr.s6_addr));
+      std::memcpy(ownerOuter->daddr.s6_addr, ownerRoute.next_hop6, sizeof(ownerOuter->daddr.s6_addr));
+      std::vector<uint8_t> ownerOutput(ownerFrame.size());
+      LIBBPF_OPTS(bpf_test_run_opts, ownerOpts,
+                  .data_in = ownerFrame.data(), .data_out = ownerOutput.data(),
+                  .data_size_in = static_cast<__u32>(ownerFrame.size()), .data_size_out = static_cast<__u32>(ownerOutput.size()), .repeat = 1, );
+      suite.expect(bpf_prog_test_run_opts(ingressProgram.prog_fd, &ownerOpts) == 0 && ownerOpts.retval == TC_ACT_OK,
+                   "switchboard_host_ingress_public_tunnel_transit_owner_accepts_exact_relayed_bgp_control");
+      uint8_t wrongPeerSite[16] = {};
+      std::memcpy(wrongPeerSite, innerPeer, sizeof(wrongPeerSite)); wrongPeerSite[11] ^= 0x08;
+      suite.expect(runTransitFrame(wrongPeerSite, innerLocal, nullptr) == TC_ACT_SHOT,
+                   "switchboard_host_ingress_public_tunnel_transit_rejects_wrong_inner_site");
+      switchboard_public_ipv6_tunnel_ingress_key transitKey = {};
+      std::memcpy(transitKey.source, peerEndpoint, sizeof(transitKey.source));
+      std::memcpy(transitKey.destination, ownerEndpoint, sizeof(transitKey.destination));
+      bool withdrawn = false;
+      ingressProgram.openMap("ovl_pubtrans6"_ctv, [&](int mapFD) -> void {
+        withdrawn = mapFD >= 0 && bpf_map_delete_elem(mapFD, &transitKey) == 0;
+      });
+      ingressProgram.openMap("ovl_pubtun6"_ctv, [&](int mapFD) -> void {
+        withdrawn = withdrawn && mapFD >= 0 && bpf_map_delete_elem(mapFD, &transitKey) == 0;
+      });
+      suite.expect(withdrawn && runTransitFrame(innerPeer, innerLocal, nullptr) == TC_ACT_SHOT,
+                   "switchboard_host_ingress_public_tunnel_transit_withdrawal_restores_protocol41_drop");
       ingressProgram.close();
     }
   }
@@ -4521,6 +4926,39 @@ int main(int argc, char **argv)
         suite.expect(outIPv6->nexthdr == IPPROTO_ICMPV6,
                      "switchboard_host_ingress_overlay_local_delivery_live_packet_preserves_inner_next_header");
       }
+
+      const uint8_t remoteLink[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10};
+      const uint8_t localLink[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11};
+      const uint8_t localMAC[ETH_ALEN] = {2, 0, 0, 0, 0, 11};
+      switchboard_overlay_machine_route reverse = {};
+      reverse.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+      reverse.use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_DIRECT_MAC;
+      reverse.next_hop_mac[0] = 2;
+      reverse.next_hop_mac[5] = 10;
+      std::memcpy(reverse.source6, localLink, 16);
+      std::memcpy(reverse.next_hop6, remoteLink, 16);
+      switchboard_overlay_machine_route_key key = {};
+      switchboardExtractOverlayMachineIdentityFromIPv6(innerSrc, &key.fragment);
+      __sk_buff ingressContext = {};
+      ingressContext.ifindex = 1;
+      frame = makeICMPv6InIPv6EthernetFrame(remoteLink, localLink, innerSrc, innerDst);
+      auto *ethernet = reinterpret_cast<ethhdr *>(frame.data());
+      std::memcpy(ethernet->h_source, reverse.next_hop_mac, ETH_ALEN);
+      std::memcpy(ethernet->h_dest, localMAC, ETH_ALEN);
+      opts.data_in = frame.data();
+      opts.data_size_in = frame.size();
+      opts.data_size_out = output.size();
+      opts.ctx_in = &ingressContext;
+      opts.ctx_size_in = sizeof(ingressContext);
+      suite.expect(installOverlayIngressPeerIPv6(ingressProgram, remoteLink, localLink) &&
+                   updateProgramMapElement(ingressProgram, "ovl_mach_full"_ctv, key, reverse) &&
+                   installOverlayEgressDevice(ingressProgram, localLink, ingressContext.ifindex, localMAC) &&
+                   !bpf_prog_test_run_opts(ingressProgram.prog_fd, &opts) && opts.retval == TC_ACT_REDIRECT,
+                   "private_link_local_delivery_uses_registered_interface_and_machine");
+      opts.data_size_out = output.size();
+      suite.expect(installOverlayEgressDevice(ingressProgram, localLink, ingressContext.ifindex + 1, localMAC) &&
+                   !bpf_prog_test_run_opts(ingressProgram.prog_fd, &opts) && opts.retval == TC_ACT_SHOT,
+                   "private_link_local_tuple_on_a_different_interface_is_not_admitted");
 
       ingressProgram.close();
     }

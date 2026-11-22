@@ -12,6 +12,7 @@ public:
   bool stoppedLocalMachine = false;
   uint32_t removedDNSRecords = 0;
   uint32_t wipedAdoptedMachines = 0;
+  uint32_t removedNativeGatewayLoopbackAddresses = 0;
   uint32_t destroyedCreatedCloudMachines = 0;
 };
 
@@ -23,9 +24,120 @@ public:
   virtual bool removeDNSBindings(const MothershipProdigyCluster& cluster, uint32_t& removed, String *failure = nullptr) = 0;
   virtual bool stopTestCluster(const MothershipProdigyCluster& cluster, String *failure = nullptr) = 0;
   virtual bool stopAndWipeLocalMachine(const MothershipProdigyCluster& cluster, String *failure = nullptr) = 0;
+  virtual bool removeNativeGatewayLoopbackAddressesLocal(const MothershipProdigyCluster& cluster, uint32_t& removed, String *failure = nullptr) = 0;
   virtual bool stopAndWipeAdoptedMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) = 0;
+  virtual bool removeNativeGatewayLoopbackAddresses(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, uint32_t& removed, String *failure = nullptr) = 0;
   virtual bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) = 0;
 };
+
+// Inspect the opened policy on the machine that owns it. The local installer
+// creates mode 0600. The shared policy permits any root-owned regular file
+// with one link and no group or world writes.
+static inline String mothershipReadPrivateOverlayPolicyCommand()
+{
+  return "set -eu; p=/etc/prodigy/private-overlay-interface; test -f \"$p\"; test ! -L \"$p\"; exec 3<\"$p\"; fd=/proc/self/fd/3; test ! -L \"$p\"; test \"$p\" -ef \"$fd\"; test -f \"$fd\"; test \"$(stat -Lc %u:%h \"$fd\")\" = 0:1; mode=$(stat -Lc %a \"$fd\"); test $((0$mode & 022)) -eq 0; head -c 18 <&3"_ctv;
+}
+
+// The registry has already bound every input to one topology machine.  This
+// shell fragment deliberately has no prefix operation: it deletes only one
+// exact, globally rendered /128 from lo, and treats an already-absent address
+// as a successful replay.
+static inline bool mothershipBuildNativeGatewayLoopbackRemovalCommand(
+    const Vector<IPAddress>& endpoints, String& command, String *failure = nullptr)
+{
+  command.assign("set -eu; "_ctv);
+  for (const IPAddress& endpoint : endpoints)
+  {
+    if (!endpoint.is6 || endpoint.isNull())
+    {
+      if (failure) failure->assign("native gateway loopback cleanup requires exact IPv6 endpoints"_ctv);
+      return false;
+    }
+    String address = {};
+    if (!ClusterMachine::renderIPAddressLiteral(endpoint, address))
+    {
+      if (failure) failure->assign("native gateway loopback cleanup cannot render endpoint"_ctv);
+      return false;
+    }
+    for (const IPAddress& previous : endpoints)
+    {
+      if (&previous == &endpoint) break;
+      if (previous.equals(endpoint))
+      {
+        if (failure) failure->assign("native gateway loopback cleanup received duplicate endpoint"_ctv);
+        return false;
+      }
+    }
+    String cidr = address; cidr.append("/128"_ctv);
+    String marker = {}; marker.assign("inet6 "_ctv); marker.append(cidr); marker.append(" "_ctv);
+    String receipt = {}; receipt.assign("removed="_ctv); receipt.append(address);
+    command.append("if ip -o -6 addr show dev lo to "_ctv); prodigyAppendShellSingleQuoted(command, cidr);
+    command.append(" | grep -F "_ctv); prodigyAppendShellSingleQuoted(command, marker);
+    command.append(" >/dev/null; then ip -6 addr del "_ctv); prodigyAppendShellSingleQuoted(command, cidr);
+    command.append(" dev lo; if ip -o -6 addr show dev lo to "_ctv); prodigyAppendShellSingleQuoted(command, cidr);
+    command.append(" | grep -F "_ctv); prodigyAppendShellSingleQuoted(command, marker);
+    command.append(" >/dev/null; then echo 'native gateway loopback persisted after exact delete' >&2; exit 1; fi; printf '%s\\n' "_ctv);
+    prodigyAppendShellSingleQuoted(command, receipt); command.append("; fi; "_ctv);
+  }
+  if (failure) failure->clear();
+  return true;
+}
+
+static inline bool mothershipNativeGatewayLoopbackRemovalProof(
+    const String& output, const Vector<IPAddress>& endpoints, uint32_t& removed)
+{
+  removed = 0;
+  size_t begin = 0;
+  constexpr size_t noPosition = size_t(-1);
+  const auto nextNewline = [&](size_t offset) {
+    for (size_t index = offset; index < output.size(); ++index) if (output[index] == '\n') return index;
+    return noPosition;
+  };
+  while (begin < output.size())
+  {
+    const size_t end = nextNewline(begin);
+    const size_t size = end == noPosition ? output.size() - begin : end - begin;
+    if (size == 0) { begin = end == noPosition ? output.size() : end + 1; continue; }
+    constexpr static const char *prefix = "removed=";
+    if (size <= std::strlen(prefix) || std::memcmp(output.data() + begin, prefix, std::strlen(prefix)) != 0) return false;
+    String rendered = {}; rendered.append(output.data() + begin + std::strlen(prefix), size - std::strlen(prefix));
+    uint32_t matches = 0;
+    for (const IPAddress& endpoint : endpoints)
+    {
+      String expected = {};
+      if (!ClusterMachine::renderIPAddressLiteral(endpoint, expected) || !expected.equals(rendered)) continue;
+      ++matches;
+    }
+    if (matches != 1 || ++removed > endpoints.size()) return false;
+    for (size_t prior = 0; prior < begin; )
+    {
+      const size_t priorEnd = nextNewline(prior);
+      const size_t priorSize = priorEnd == noPosition ? output.size() - prior : priorEnd - prior;
+      if (priorSize == size && std::memcmp(output.data() + prior, output.data() + begin, size) == 0) return false;
+      prior = priorEnd == noPosition ? output.size() : priorEnd + 1;
+    }
+    begin = end == noPosition ? output.size() : end + 1;
+  }
+  return true;
+}
+
+// `sync -f` is the portable syncfs front end. Every supplied path is a
+// surviving parent of a removed Prodigy object, validated before the barrier.
+static inline void mothershipAppendProdigyRemovalDurabilityBarrier(
+    String& command, const Vector<String>& survivingParents)
+{
+  command.append("\nfor prodigy_removed_parent in"_ctv);
+  for (const String& parent : survivingParents)
+  {
+    command.append(" "_ctv);
+    prodigyAppendShellSingleQuoted(command, parent);
+  }
+  command.append(R"SH(; do
+  test -d "$prodigy_removed_parent" && test ! -L "$prodigy_removed_parent" || { echo 'unsafe Prodigy removal durability parent' >&2; exit 1; };
+  sync -f "$prodigy_removed_parent" || { echo 'failed to syncfs Prodigy removal parent' >&2; exit 1; };
+done
+)SH"_ctv);
+}
 
 // This is deliberately the only thing the emergency reader is allowed to
 // return.  In particular it is not a BrainConfig or a persistent snapshot:
@@ -464,15 +576,21 @@ static inline void mothershipBuildProdigyStateWipeCommand(const String& stateDBP
     command.append("; "_ctv);
   }
   command.append("rm -rf /run/prodigy /var/lib/prodigy"_ctv);
+  Vector<String> durableParents = {"/run"_ctv, "/var/lib"_ctv};
   constexpr static const char *defaultStatePrefix = "/var/lib/prodigy/";
   if (stateDBPath.size() < 17 || std::memcmp(stateDBPath.data(), defaultStatePrefix, 17) != 0) {
     command.append(" "_ctv);
     prodigyAppendShellSingleQuoted(command, stateDBPath);
+    String stateParent = {};
+    prodigyDirname(stateDBPath, stateParent);
+    if (stateParent.size() > 0) durableParents.push_back(std::move(stateParent));
   }
   if (clusterUUID != 0) {
     command.append("; "_ctv);
     mothershipAppendProdigyMigrationFenceCleanupCommand(command);
   }
+  command.append(" "_ctv);
+  mothershipAppendProdigyRemovalDurabilityBarrier(command, durableParents);
 }
 
 static inline void mothershipBuildProdigyStateWipeCommand(const String& stateDBPath, String& command)
@@ -548,7 +666,28 @@ static inline void mothershipBuildRemoteProdigyUninstallCommand(const Mothership
   prodigyAppendShellSingleQuoted(command, installPaths.installRootTemp);
   command.append(" "_ctv);
   prodigyAppendShellSingleQuoted(command, installPaths.installRootPrevious);
-  command.append("; systemctl daemon-reload || true; systemctl reset-failed prodigy || true"_ctv);
+  Vector<String> durableParents = {"/run"_ctv, "/var/lib"_ctv, "/var/log"_ctv, "/etc/systemd/system"_ctv, "/root"_ctv};
+  if (remoteRootParent.size() > 0) durableParents.push_back(remoteRootParent);
+  if (controlSocketPath.size() > 0)
+  {
+    String controlParent = {};
+    prodigyDirname(controlSocketPath, controlParent);
+    // The barrier already covers the surviving parent of each removed tree.
+    // Only an independently located socket needs its own directory synced.
+    const auto insideRemovedTree = [&](const String& tree) {
+      return !tree.empty() && controlParent.size() >= tree.size() &&
+          std::memcmp(controlParent.data(), tree.data(), tree.size()) == 0 &&
+          (controlParent.size() == tree.size() || controlParent[tree.size()] == '/');
+    };
+    if (!controlParent.empty() && !insideRemovedTree("/run/prodigy"_ctv) &&
+        !insideRemovedTree("/var/lib/prodigy"_ctv) && !insideRemovedTree("/var/log/prodigy"_ctv) &&
+        !insideRemovedTree(installPaths.installRoot) && !insideRemovedTree(installPaths.installRootTemp) &&
+        !insideRemovedTree(installPaths.installRootPrevious))
+      durableParents.push_back(std::move(controlParent));
+  }
+  command.append("; "_ctv);
+  mothershipAppendProdigyRemovalDurabilityBarrier(command, durableParents);
+  command.append("systemctl daemon-reload || true; systemctl reset-failed prodigy || true"_ctv);
 }
 
 static inline void mothershipRenderClusterRemoveMachineKey(const MothershipProdigyClusterMachine& machine, String& key)
@@ -618,6 +757,7 @@ static inline void mothershipPopulateRemoveMachineFromTopology(const ClusterMach
   target.ssh = source.ssh;
   target.addresses = source.addresses;
   target.ownership = source.ownership;
+  target.uuid = source.uuid;
 }
 
 static inline void mothershipCollectAdoptedClusterRemoveMachines(const MothershipProdigyCluster& cluster, Vector<MothershipProdigyClusterMachine>& machines)
@@ -815,6 +955,9 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     }
 
     summary.stoppedLocalMachine = true;
+    uint32_t removed = 0;
+    if (!hooks.removeNativeGatewayLoopbackAddressesLocal(cluster, removed, failure)) return false;
+    summary.removedNativeGatewayLoopbackAddresses += removed;
   }
 
   Vector<MothershipProdigyClusterMachine> adoptedMachines = {};
@@ -825,6 +968,9 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     {
       return false;
     }
+    uint32_t removed = 0;
+    if (!hooks.removeNativeGatewayLoopbackAddresses(cluster, machine, removed, failure)) return false;
+    summary.removedNativeGatewayLoopbackAddresses += removed;
 
     summary.wipedAdoptedMachines += 1;
   }

@@ -418,6 +418,8 @@ public:
   // A full Switchboard reset cannot overtake an outstanding route operation on
   // the same ordered control stream. Retain the strongest deferred request so
   // its exact acknowledgement can drive the reset instead of dropping it.
+  // Routes queued on this authenticated stream precede service activations.
+  uint64_t pairingOverlayStreamGeneration = 0;
   bool switchboardStateSyncPending = false;
   bool switchboardStateSyncReplayContainerRoutes = false;
   uint64_t switchboardStateSyncIOGeneration = 0;

@@ -349,12 +349,22 @@ static inline bool prodigyCousinServicePermissionPurposeValid(
     const uint64_t expected = sourceApp == 3 ? MeshRegistry::Hot::seeding : MeshRegistry::Cold::seeding;
     return sourceApp == destinationApp && sourcePrefix == expected && destinationPrefix == expected;
   }
-  // Sibling role identity comes from each admitted application plan. The
-  // structural permission binds equal application-owned services; plan
-  // admission separately requires global mode or an existing legacy profile.
-  if (permission.purpose == ProdigyCousinServicePurpose::sibling)
+  // Pulse and Radar retain registered role names from before generic plan
+  // siblings. Their sibling permission is never an alias for clients, either
+  // seeding slot, or another graph service. Other applications remain
+  // plan-authorized below, including generic global writers.
+  if (permission.purpose == ProdigyCousinServicePurpose::sibling) {
+    if (sourceApp == MeshRegistry::Pulse::applicationID || sourceApp == MeshRegistry::Radar::applicationID) {
+      const uint64_t expected = sourceApp == MeshRegistry::Pulse::applicationID ?
+          MeshRegistry::Pulse::siblings : MeshRegistry::Radar::siblings;
+      return destinationApp == sourceApp && sourcePrefix == expected && destinationPrefix == expected &&
+          permission.destinationShardGroup == 0 && permission.destinationShardGroups == 1 && slot == 0;
+    }
+    // Generic sibling identity comes from the admitted application plan. The
+    // structural permission only binds equal application-owned services.
     return destinationApp == sourceApp && destinationPrefix == sourcePrefix &&
         permission.destinationShardGroup == 0 && permission.destinationShardGroups == 1 && slot == 0;
+  }
   // Retained graph peers are one-group, same-application, non-client roles.
   if (sourceApp != destinationApp || (sourceApp != 2 && sourceApp != 5) || sourcePrefix != destinationPrefix ||
       permission.destinationShardGroup != 0 || permission.destinationShardGroups != 1 || slot != 0) return false;

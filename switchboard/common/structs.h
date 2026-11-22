@@ -230,6 +230,11 @@ struct switchboard_overlay_machine_route {
   __u8 source6[16];
 };
 
+// Kept separate from ovl_mach_full: a local source address selects the only
+// interface permitted to emit an exact machine route.
+struct switchboard_overlay_egress_device6_key { __u8 source[16]; };
+struct switchboard_overlay_egress_device6_value { __u32 ifindex; __u8 source_mac[6]; };
+
 // A separate, versioned map value for remote datacenter (/96) fallbacks.
 // Do not change switchboard_overlay_machine_route: old ovl_mach_full pins
 // retain that value ABI and continue to serve exact machine routes.
@@ -250,6 +255,55 @@ struct switchboard_overlay_ingress_peer4_key {
 struct switchboard_overlay_ingress_peer6_key {
   __u8 source[16];
   __u8 destination[16];
+};
+
+// Exact public underlay endpoints select one authenticated pair of inner
+// datacenter /96s.  Keep it separate from ovl_peer6 so private/intra-site
+// peers cannot accidentally authorize a public tunnel tuple.
+struct switchboard_public_ipv6_tunnel_ingress_key {
+  __u8 source[16];
+  __u8 destination[16];
+};
+
+struct switchboard_public_ipv6_tunnel_ingress_value {
+  __u8 peer_site_prefix[12];
+  __u8 local_site_prefix[12];
+  __u32 owner_machine; /* zero on the endpoint owner, exact overlay identity at other ingress */
+  __u32 peer_machine; /* optional exact inner source for a worker data grant */
+};
+
+struct switchboard_public_ipv6_tunnel_site_key {
+  __u8 peer_site_prefix[12];
+  __u8 local_site_prefix[12];
+};
+
+// A public tunnel may decapsulate on one authenticated gateway and take one
+// ordinary overlay hop to the receiving machine.  The receiver binds that
+// exact outer machine tuple to the original pair of site prefixes.
+// One selected LAN gateway may originate a native tunnel for an enrolled
+// worker. The outer LAN tuple and destination site identify the grant.
+struct switchboard_delegated_site_egress_key {
+  __u8 worker[16], gateway[16], destination_site[12];
+};
+struct switchboard_delegated_site_egress_value {
+  __u32 worker_machine, input_ifindex;
+  __u8 public_source[16], public_destination[16];
+};
+
+struct switchboard_public_ipv6_tunnel_last_hop_key {
+  __u8 source[16];
+  __u8 destination[16];
+  __u8 peer_site_prefix[12];
+};
+
+struct switchboard_public_ipv6_tunnel_last_hop_outer_key {
+  __u8 source[16];
+  __u8 destination[16];
+};
+
+struct switchboard_public_ipv6_tunnel_last_hop_value {
+  __u8 peer_site_prefix[12];
+  __u8 local_site_prefix[12];
 };
 
 struct switchboard_overlay_config {

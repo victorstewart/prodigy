@@ -135,7 +135,7 @@ public:
     machine->queueSend(topic, std::forward<Args>(args)...);
   }
 
-  void proxySendPairingPayload(NeuronTopic topic, const String& payload)
+  void proxySendPairingPayload(NeuronTopic topic, const String& payload, uint128_t address, bool activate)
   {
     if (canProxySendToNeuron() == false)
     {
@@ -148,6 +148,8 @@ public:
       return;
     }
 
+    if (activate && (!thisBrain ||
+        !thisBrain->prepareNeuronPairingOverlay(machine, reinterpret_cast<const uint8_t *>(&address)))) return;
     uint32_t headerOffset = Message::appendHeader(machine->neuron.wBuffer, topic);
     Message::append(machine->neuron.wBuffer, uuid);
     if (payloadBytes > 0)
@@ -168,7 +170,7 @@ public:
     String payload;
     if (ProdigyWire::serializeAdvertisementPairingPayload(payload, secret, address, service, applicationID, activate))
     {
-      proxySendPairingPayload(NeuronTopic::advertisementPairing, payload);
+      proxySendPairingPayload(NeuronTopic::advertisementPairing, payload, address, activate);
     }
   }
 
@@ -182,7 +184,7 @@ public:
     String payload;
     if (ProdigyWire::serializeAdvertisementPairingControlPayload(payload, secret, address, service, applicationID, true, true))
     {
-      proxySendPairingPayload(NeuronTopic::advertisementPairing, payload);
+      proxySendPairingPayload(NeuronTopic::advertisementPairing, payload, address, true);
     }
   }
 
@@ -210,7 +212,7 @@ public:
     String payload;
     if (ProdigyWire::serializeSubscriptionPairingPayload(payload, secret, address, service, port, applicationID, activate))
     {
-      proxySendPairingPayload(NeuronTopic::subscriptionPairing, payload);
+      proxySendPairingPayload(NeuronTopic::subscriptionPairing, payload, address, activate);
     }
   }
 
@@ -224,7 +226,7 @@ public:
     String payload;
     if (ProdigyWire::serializeSubscriptionPairingControlPayload(payload, secret, address, service, port, applicationID, true, true))
     {
-      proxySendPairingPayload(NeuronTopic::subscriptionPairing, payload);
+      proxySendPairingPayload(NeuronTopic::subscriptionPairing, payload, address, true);
     }
   }
 

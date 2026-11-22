@@ -1,5 +1,7 @@
 #include <networking/includes.h>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <services/debug.h>
 
@@ -84,9 +86,63 @@ static MothershipUpgradePlannerInput validInput(void)
   return i;
 }
 
+static void testRetainedRuntimeBPF(UpgradeContractSuite& suite)
+{
+  char directory[] = "/tmp/prodigy-upgrade-bpf-unit-XXXXXX";
+  if (!::mkdtemp(directory)) { suite.expect(false, "runtime_bpf_fixture_directory"); return; }
+  const std::filesystem::path root(directory);
+  const char *object = "container.egress.router.ebpf.o";
+  auto writeObject = [&](const char *name, const char *contents) {
+    std::ofstream file(root / name, std::ios::binary);
+    file << contents;
+    return file.good();
+  };
+  auto archive = [&](const char *stem, const char *members, ProdigyApprovedUpgradeBundle& bundle) {
+    String path, command;
+    path.assign((root / stem).c_str());
+    command.assign("tar --zstd -cf "_ctv);
+    prodigyAppendShellSingleQuoted(command, path);
+    command.append(" -C "_ctv);
+    command.append(directory); // mkdtemp generated this path from the fixed template above.
+    command.append(' ');
+    command.append(members);
+    bundle.retainedSnapshotPath.assign(path);
+    return prodigyRunLocalShellCommand(command);
+  };
+  ProdigyApprovedUpgradeBundle source, same, changed, omitted, duplicate, emptyMember, invalid;
+  String failure;
+  const bool prepared =
+      writeObject(object, "old-program") &&
+      archive("source.zst", "container.egress.router.ebpf.o", source) &&
+      archive("same.zst", "./container.egress.router.ebpf.o", same) &&
+      writeObject(object, "new-program") &&
+      archive("changed.zst", "./container.egress.router.ebpf.o", changed) &&
+      archive("duplicate.zst", "container.egress.router.ebpf.o ./container.egress.router.ebpf.o", duplicate) &&
+      writeObject(object, "") && archive("empty.zst", object, emptyMember) &&
+      writeObject("host.ingress.router.dev.ebpf.o", "test-only") &&
+      archive("omitted.zst", "host.ingress.router.dev.ebpf.o", omitted) &&
+      writeObject("invalid.zst", "this is not a tar archive");
+  suite.expect(prepared, "runtime_bpf_fixture_archives");
+  if (prepared)
+  {
+    invalid.retainedSnapshotPath.assign((root / "invalid.zst").c_str());
+    suite.expect(prodigySameClusterRuntimeBPFIdentical(source, same, &failure), "runtime_bpf_identical_even_with_dot_prefix");
+    suite.expect(!prodigySameClusterRuntimeBPFIdentical(source, changed, &failure) &&
+                 std::strstr(failure.c_str(), object), "runtime_bpf_changed_bytes_reject_warm_upgrade_and_identify_member");
+    suite.expect(!prodigySameClusterRuntimeBPFIdentical(source, omitted, &failure), "runtime_bpf_removed_member_rejects_warm_upgrade");
+    suite.expect(!prodigySameClusterRuntimeBPFIdentical(omitted, source, &failure), "runtime_bpf_added_member_rejects_warm_upgrade");
+    suite.expect(prodigySameClusterRuntimeBPFIdentical(omitted, omitted, &failure), "runtime_bpf_ignores_development_only_assets");
+    suite.expect(!prodigySameClusterRuntimeBPFIdentical(duplicate, same, &failure), "runtime_bpf_duplicate_member_is_ambiguous");
+    suite.expect(!prodigySameClusterRuntimeBPFIdentical(emptyMember, emptyMember, &failure), "runtime_bpf_failed_extraction_cannot_be_treated_as_absent");
+    suite.expect(!prodigySameClusterRuntimeBPFIdentical(invalid, omitted, &failure), "runtime_bpf_unreadable_archive_cannot_be_treated_as_absent");
+  }
+  std::filesystem::remove_all(root);
+}
+
 int main(void)
 {
   UpgradeContractSuite suite;
+  testRetainedRuntimeBPF(suite);
   char capacityDirectory[] = "/tmp/prodigy-upgrade-capacity-XXXXXX";
   char *capacityRoot = ::mkdtemp(capacityDirectory);
   suite.expect(capacityRoot != nullptr, "capacity_probe_fixture_directory");

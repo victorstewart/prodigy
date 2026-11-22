@@ -190,17 +190,22 @@ static inline bool prodigyCrossClusterPrivateBGPReadinessMatchesAuthority(
 
 class ProdigyCrossClusterMasqueGatewayReadinessResponse : public MothershipResponse {
 public:
-  static constexpr uint32_t version = 2;
+  static constexpr uint32_t version = 3;
   uint32_t protocolVersion = version;
   bool found = false;
   ProdigyCrossClusterMasqueGatewayReadiness receipt;
+  // This is an exact Neuron receipt for a current scoped private BGP path;
+  // unlike privateBGPFound it does not claim session, import, or FIB readiness.
+  bool privateBGPPendingFound = false;
+  ProdigyCrossClusterPrivateBGPReadiness privateBGPPendingReceipt;
   bool privateBGPFound = false;
   ProdigyCrossClusterPrivateBGPReadiness privateBGPReceipt;
 };
 template <typename S> static void serialize(S&& s, ProdigyCrossClusterMasqueGatewayReadinessResponse& value)
 {
   s.value4b(value.protocolVersion); s.value1b(value.success); s.text1b(value.failure, 1024);
-  s.value1b(value.found); s.object(value.receipt); s.value1b(value.privateBGPFound);
+  s.value1b(value.found); s.object(value.receipt); s.value1b(value.privateBGPPendingFound);
+  s.object(value.privateBGPPendingReceipt); s.value1b(value.privateBGPFound);
   s.object(value.privateBGPReceipt);
 }
 class ProdigyCrossClusterPrivateBGPWithdrawalReceiptQuery { public: static constexpr uint32_t version = 1; uint32_t protocolVersion = version; ProdigyPairPrivateBGPSecretScope scope; };
@@ -241,6 +246,36 @@ public:
   ProdigyPairPrivateBGPSecretDeliveryResponse(const ProdigyPairPrivateBGPSecretDeliveryResponse&) = delete;
   ProdigyPairPrivateBGPSecretDeliveryResponse& operator=(const ProdigyPairPrivateBGPSecretDeliveryResponse&) = delete;
 };
+
+static inline bool prodigyPairPrivateBGPSecretScopeMatchesAuthority(
+    const ProdigyPairPrivateBGPSecretScope& scope,
+    const CrossClusterMasqueGatewayAuthority& authority)
+{
+  return prodigyPairPrivateBGPSecretScopeValid(scope) && authority.state == CrossClusterMasqueGatewayState::active &&
+      scope.pairUUID == authority.pairUUID && scope.operationUUID == authority.pairOperationUUID &&
+      scope.clusterUUID == authority.localClusterUUID && scope.machineUUID == authority.localMachineUUID &&
+      scope.keyEpoch == authority.keyGeneration && scope.tunnelSlot == authority.tunnelSlot &&
+      scope.authorityGeneration == authority.pairAuthorityGeneration && scope.gatewayGeneration == authority.generation;
+}
+
+// Validate against this machine's durable authority before forwarding or
+// caching a secret. A direct carrier only needs its pair-scoped TCP key.
+static inline bool prodigyPairPrivateBGPSecretMatchesCarrier(
+    const CrossClusterMasqueGatewayAuthority& authority,
+    const ProdigyPairPrivateBGPSecretDeliveryResponse& response)
+{
+  if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority) ||
+      !prodigyPairPrivateBGPSecretScopeMatchesAuthority(response.scope, authority) ||
+      response.credential.size() != 32) return false;
+  String digest;
+  if (!prodigyComputeSHA256Hex(response.credential, digest) || digest != authority.privateSessionCredentialSHA256)
+    return false;
+  if (authority.transport == CrossClusterGatewayTransport::ipv6InIpv6)
+    return response.gatewayRootCertPem.empty() && response.localLeafCertPem.empty() &&
+        response.localLeafKeyPem.empty() && response.peerLeafCertDERHex.empty();
+  return !response.gatewayRootCertPem.empty() && !response.localLeafCertPem.empty() &&
+      !response.localLeafKeyPem.empty() && !response.peerLeafCertDERHex.empty();
+}
 
 // These codecs are used solely by the live Mothership<->Brain mTLS RPC. They
 // are intentionally not members of persistent state and clear their buffer
@@ -339,7 +374,7 @@ private:
   static bool normalizeRecordDeliveries(Record& record)
   {
     if (!prodigyPairPrivateBGPSecretScopeValid(record.scope) || record.digest.size() != 64 ||
-        record.tlsCiphertext.empty() || record.authorizedDeliveries.empty()) return false;
+        record.authorizedDeliveries.empty()) return false;
     Vector<ProdigyPairPrivateBGPSecretScope> normalized = {};
     for (const auto& candidate : record.authorizedDeliveries)
     {
@@ -506,8 +541,36 @@ public:
     if (localLeafSHA256.size() != 64 || peerLeafSHA256.size() != 64 || rootSHA256.size() != 64) { clearRecord(record); return false; }
     record.authorizedDeliveries.push_back(scope); digest = record.digest; records.push_back(std::move(record)); return true;
   }
+  // Native IPv6-in-IPv6 carries the same scoped 32-byte BGP key but has no
+  // carrier process, so no TLS root or leaf material may be minted or sent.
+  bool mintNativeAfterActiveEnrollment(const ProdigyPairPrivateBGPSecretScope& scope,
+                                       uint128_t peerMachineUUID, String& digest, String *failure = nullptr)
+  {
+    digest.clear();
+    if (!prodigyPairPrivateBGPSecretScopeValid(scope) || peerMachineUUID == 0 || peerMachineUUID == scope.machineUUID) return false;
+    for (auto& record : records) if (sameKey(record.scope, scope)) {
+      if (record.scope.operationUUID != scope.operationUUID) return false;
+      auto delivery = std::find_if(record.authorizedDeliveries.begin(), record.authorizedDeliveries.end(), [&](const auto& allowed) { return sameDeliveryHalf(allowed, scope); });
+      if (delivery == record.authorizedDeliveries.end()) {
+        if (record.authorizedDeliveries.size() >= 2) return false;
+        record.authorizedDeliveries.push_back(scope);
+      } else if (!sameDeliveryScope(*delivery, scope)) {
+        if (!deliveryScopeNewer(scope, *delivery)) return false;
+        *delivery = scope;
+      }
+      digest = record.digest; return true;
+    }
+    Record record = {}; record.scope = scope; uint8_t material[32] = {};
+    bool ok = RAND_bytes(material, sizeof(material)) == 1 && RAND_bytes(record.nonce.data(), int(record.nonce.size())) == 1;
+    String plaintext = {}; plaintext.assign(reinterpret_cast<const char *>(material), sizeof(material));
+    if (ok) ok = prodigyComputeSHA256Hex(plaintext, record.digest) && crypt(true, record, material, failure);
+    OPENSSL_cleanse(material, sizeof(material)); Vault::secureClearString(plaintext);
+    if (!ok) { clearRecord(record); return false; }
+    record.authorizedDeliveries.push_back(scope); digest = record.digest; records.push_back(std::move(record)); return true;
+  }
   bool deliver(const ProdigyPairPrivateBGPSecretDeliveryRequest& request, const String& expectedControlIdentitySHA256,
-               const String& expectedDigest, ProdigyPairPrivateBGPSecretDeliveryResponse& response, String *failure = nullptr) const
+               const String& expectedDigest, ProdigyPairPrivateBGPSecretDeliveryResponse& response,
+               bool includeCarrierTLS = true, String *failure = nullptr) const
   {
     response.accepted = false; Vault::secureClearString(response.credential); Vault::secureClearString(response.gatewayRootCertPem); Vault::secureClearString(response.localLeafCertPem); Vault::secureClearString(response.localLeafKeyPem); Vault::secureClearString(response.peerLeafCertDERHex); response.scope = {};
     if (request.protocolVersion != ProdigyPairPrivateBGPSecretDeliveryRequest::version || !prodigyPairPrivateBGPSecretScopeValid(request.scope) ||
@@ -523,12 +586,13 @@ public:
       if (record.digest != expectedDigest || std::none_of(record.authorizedDeliveries.begin(), record.authorizedDeliveries.end(),
           [&](const auto& allowed) { return sameDeliveryScope(allowed, request.scope); })) return false;
       uint8_t material[32] = {}; if (!crypt(false, record, material, failure)) { OPENSSL_cleanse(material, sizeof(material)); return false; }
+      response.credential.assign(reinterpret_cast<const char *>(material), sizeof(material)); OPENSSL_cleanse(material, sizeof(material));
+      if (!includeCarrierTLS || stored.tlsCiphertext.empty()) { response.scope = request.scope; response.accepted = true; return true; }
       MothershipPairPrivateGatewayTLSMaterial tls = {};
-      if (!loadTLS(stored, tls, failure)) { OPENSSL_cleanse(material, sizeof(material)); return false; }
+      if (!loadTLS(stored, tls, failure)) return false;
       const bool firstLocal = tls.firstMachineUUID == request.scope.machineUUID;
       const bool secondLocal = tls.secondMachineUUID == request.scope.machineUUID;
-      if (firstLocal == secondLocal) { OPENSSL_cleanse(material, sizeof(material)); return false; }
-      response.credential.assign(reinterpret_cast<const char *>(material), sizeof(material)); OPENSSL_cleanse(material, sizeof(material));
+      if (firstLocal == secondLocal) return false;
       response.gatewayRootCertPem = std::move(tls.rootCertPem);
       response.localLeafCertPem = firstLocal ? std::move(tls.firstLeafCertPem) : std::move(tls.secondLeafCertPem);
       response.localLeafKeyPem = firstLocal ? std::move(tls.firstLeafKeyPem) : std::move(tls.secondLeafKeyPem);

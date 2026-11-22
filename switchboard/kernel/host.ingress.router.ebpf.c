@@ -233,7 +233,10 @@ __attribute__((__always_inline__)) static inline bool overlay_minimum_linear_byt
   {
     struct ipv6hdr *outer6 = (void *)(eth + 1);
     if ((void *)(outer6 + 1) > data_end ||
-        overlayIngressPeerAuthorizedIPv6(skb, outer6->saddr.s6_addr, outer6->daddr.s6_addr, localSubnet) == false)
+        (overlayPublicIPv6TunnelIngressLookup(outer6->saddr.s6_addr, outer6->daddr.s6_addr) == NULL &&
+         overlayPublicIPv6TunnelTransitLookup(outer6->saddr.s6_addr, outer6->daddr.s6_addr) == NULL &&
+         !overlayPublicIPv6TunnelLastHopOuterKnown(outer6->saddr.s6_addr, outer6->daddr.s6_addr) &&
+         overlayIngressPeerAuthorizedIPv6(skb, outer6->saddr.s6_addr, outer6->daddr.s6_addr, localSubnet) == false))
     {
       return false;
     }
@@ -788,8 +791,16 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_wormhole_ove
                                               packet);
 }
 
-__attribute__((__always_inline__)) static inline bool maybe_decap_overlay_packet(struct __sk_buff *skb)
+__attribute__((__always_inline__)) static inline bool maybe_decap_overlay_packet(struct __sk_buff *skb,
+                                                                                  bool *publicTunnel,
+                                                                                  __u8 publicPeerOuter[16])
 {
+  if (publicTunnel == NULL || publicPeerOuter == NULL)
+  {
+    return false;
+  }
+  *publicTunnel = false;
+  bpf_memset(publicPeerOuter, 0, 16);
   void *data_end = (void *)(long)skb->data_end;
   struct ethhdr *eth = (struct ethhdr *)(long)skb->data;
   if ((void *)(eth + 1) > data_end)
@@ -810,8 +821,160 @@ __attribute__((__always_inline__)) static inline bool maybe_decap_overlay_packet
       return false;
     }
 
+    __u32 zero = 0;
+    struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zero);
+    const bool sourceOnLink = ipv6h->saddr.s6_addr[0] == 0xfe &&
+                              (ipv6h->saddr.s6_addr[1] & 0xc0) == 0x80;
+    const bool destinationOnLink = ipv6h->daddr.s6_addr[0] == 0xfe &&
+                                   (ipv6h->daddr.s6_addr[1] & 0xc0) == 0x80;
+    if (sourceOnLink || destinationOnLink)
+    {
+      // A link-local address identifies a peer only on one physical link.
+      // The reverse machine route supplies that peer's authenticated MAC.
+      struct ipv6hdr *inner = (void *)(ipv6h + 1);
+      if (!sourceOnLink || !destinationOnLink || !localSubnet ||
+          ipv6h->nexthdr != IPPROTO_IPV6 || (void *)(inner + 1) > data_end) return false;
+      const struct switchboard_overlay_egress_device6_value *device =
+          overlayEgressDevice6Lookup(ipv6h->daddr.s6_addr);
+      if (!device || !device->ifindex || skb->ifindex != device->ifindex ||
+          bpf_memcmp(eth->h_dest, device->source_mac, ETH_ALEN)) return false;
+      if (switchboardContainerNetworkPrefixMatchesIPv6(inner->saddr.s6_addr) &&
+          inner->saddr.s6_addr[11] == localSubnet->dpfx)
+      {
+        struct switchboard_overlay_machine_route_key peerKey = {};
+        if (!switchboardExtractOverlayMachineIdentityFromIPv6(inner->saddr.s6_addr, &peerKey.fragment))
+          return false;
+        const struct switchboard_overlay_machine_route *peer = lookupOverlayMachineRouteFull(&peerKey);
+        if (!peer || peer->family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 ||
+            peer->use_gateway_mac != SWITCHBOARD_OVERLAY_ROUTE_ACTION_DIRECT_MAC ||
+            bpf_memcmp(peer->source6, ipv6h->daddr.s6_addr, 16) ||
+            bpf_memcmp(peer->next_hop6, ipv6h->saddr.s6_addr, 16) ||
+            bpf_memcmp(eth->h_source, peer->next_hop_mac, ETH_ALEN)) return false;
+      }
+    }
+    struct switchboard_public_ipv6_tunnel_ingress_value *publicGrant =
+        overlayPublicIPv6TunnelIngressLookup(ipv6h->saddr.s6_addr, ipv6h->daddr.s6_addr);
+    if (publicGrant == NULL)
+      publicGrant = overlayPublicIPv6TunnelTransitLookup(ipv6h->saddr.s6_addr, ipv6h->daddr.s6_addr);
+    struct ipv6hdr *lastHopInner6 = (void *)(ipv6h + 1);
+    struct switchboard_public_ipv6_tunnel_last_hop_value *lastHopGrant = NULL;
+    if (ipv6h->nexthdr == IPPROTO_IPV6 && (void *)(lastHopInner6 + 1) <= data_end)
+    {
+      lastHopGrant = overlayPublicIPv6TunnelLastHopLookup(ipv6h->saddr.s6_addr, ipv6h->daddr.s6_addr,
+                                                          lastHopInner6->saddr.s6_addr);
+    }
+    if (publicGrant != NULL)
+    {
+      if (ipv6h->nexthdr != IPPROTO_IPV6)
+      {
+        return false;
+      }
+      *publicTunnel = true;
+      bpf_memcpy(publicPeerOuter, ipv6h->saddr.s6_addr, 16);
+      struct ipv6hdr *inner6 = (void *)(ipv6h + 1);
+      if ((void *)(inner6 + 1) > data_end ||
+          overlayPublicIPv6TunnelIngressInnerAuthorized(publicGrant, inner6->saddr.s6_addr,
+                                                         inner6->daddr.s6_addr, localSubnet) == false)
+      {
+        return false;
+      }
+    }
+    else if (lastHopGrant != NULL)
+    {
+      // A receiver on another local machine sees the gateway's ordinary
+      // overlay tuple.  It is a public-tunnel relay only when that exact tuple
+      // is bound to the authenticated pair of inner site /96s.  This must run
+      // before ovl_peer6 so broad peer admission cannot authorize a bad relay.
+      if (ipv6h->nexthdr != IPPROTO_IPV6)
+      {
+        return false;
+      }
+      *publicTunnel = true;
+      if (overlayPublicIPv6TunnelLastHopInnerAuthorized(lastHopGrant, lastHopInner6->saddr.s6_addr,
+                                                         lastHopInner6->daddr.s6_addr, localSubnet) == false)
+      {
+        return false;
+      }
+    }
+    else if (overlayPublicIPv6TunnelLastHopOuterKnown(ipv6h->saddr.s6_addr, ipv6h->daddr.s6_addr))
+    {
+      // A gateway also hosts ordinary same-site workloads and may relay the
+      // public BGP socket. Both share its underlay tuple with the final hop.
+      // Bind ordinary DATA to that exact source machine; the common control
+      // check below verifies the inner endpoint grant and TCP port.
+      if (ipv6h->nexthdr != IPPROTO_IPV6 || (void *)(lastHopInner6 + 1) > data_end || !localSubnet)
+        return false;
+      bool control = lastHopInner6->nexthdr == IPPROTO_TCP &&
+          switchboardIPv6IsGUA(lastHopInner6->saddr.s6_addr) &&
+          switchboardIPv6IsGUA(lastHopInner6->daddr.s6_addr);
+      if (!control)
+      {
+        struct switchboard_overlay_machine_route_key key = {};
+        if (lastHopInner6->saddr.s6_addr[11] != localSubnet->dpfx ||
+            !switchboardExtractOverlayMachineIdentityFromIPv6(lastHopInner6->saddr.s6_addr, &key.fragment))
+          return false;
+        struct switchboard_overlay_machine_route *source = lookupOverlayMachineRouteFull(&key);
+        if (!source || source->family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 ||
+            bpf_memcmp(source->next_hop6, ipv6h->saddr.s6_addr, 16) ||
+            bpf_memcmp(source->source6, ipv6h->daddr.s6_addr, 16)) return false;
+      }
+    }
+    else
+    {
+      // A registered native pair is never admissible through an arbitrary
+      // ordinary peer.  `ovl_pubsite6` is a deny marker here: the
+      // pair must have matched either its public ingress grant or one exact
+      // authenticated final-hop tuple above.
+      if (ipv6h->nexthdr == IPPROTO_IPV6 && localSubnet != NULL &&
+          (void *)((struct ipv6hdr *)(ipv6h + 1) + 1) <= data_end &&
+          overlayPublicIPv6TunnelSiteAuthorized(((struct ipv6hdr *)(ipv6h + 1))->saddr.s6_addr,
+                                                 ((struct ipv6hdr *)(ipv6h + 1))->daddr.s6_addr, localSubnet))
+      {
+        return false;
+      }
+      if (overlayIngressPeerAuthorizedIPv6(skb, ipv6h->saddr.s6_addr, ipv6h->daddr.s6_addr, localSubnet) == false)
+      {
+        return false;
+      }
+      // The exact ordinary-machine route map owns this tuple.  Its underlay
+      // may be globally routed; public-pair and last-hop tuples are excluded
+      // from ovl_peer6 when the map is projected, so this does not broaden
+      // public tunnel admission.
+    }
+
+    // TCP/179 for a public endpoint may be carried from a sibling ingress
+    // over an ordinary exact-machine route.  The outer peer was authenticated
+    // above; require the matching endpoint grant before exposing that TCP
+    // packet to the host stack. The connector binds its address but leaves an
+    // ephemeral source port, so exactly one TCP endpoint must be BGP/179.
+    bool ownerPublicTransitTCP = false;
+    if (*publicTunnel == false && ipv6h->nexthdr == IPPROTO_IPV6)
+    {
+      struct ipv6hdr *inner6 = (void *)(ipv6h + 1);
+      if ((void *)(inner6 + 1) <= data_end && inner6->nexthdr == IPPROTO_TCP &&
+          switchboardIPv6IsGUA(inner6->saddr.s6_addr) && switchboardIPv6IsGUA(inner6->daddr.s6_addr))
+      {
+        struct switchboard_l4_ports ports = {};
+        struct switchboard_public_ipv6_tunnel_ingress_value *ingress =
+            overlayPublicIPv6TunnelIngressLookup(inner6->saddr.s6_addr, inner6->daddr.s6_addr);
+        if (ingress == NULL || ingress->peer_machine != 0 ||
+            switchboard_parse_l4_ports((void *)(inner6 + 1), data_end, IPPROTO_TCP, 0, &ports) == false ||
+            (ports.source != bpf_htons(179) && ports.dest != bpf_htons(179)))
+        {
+          return false;
+        }
+        ownerPublicTransitTCP = true;
+      }
+    }
+
     void *inner_l3 = (void *)(ipv6h + 1);
-    if (overlay_inner_targets_local(ipv6h->nexthdr, inner_l3, data_end) == false)
+    // The generic overlay path only decapsulates packets that already target
+    // this machine or a declared local endpoint. An exact public/last-hop
+    // grant also authenticates the local site /96, and may intentionally
+    // target another machine in that site; the exact ovl_mach_full lookup
+    // below is then its required final admission gate.
+    if (*publicTunnel == false && ownerPublicTransitTCP == false &&
+        overlay_inner_targets_local(ipv6h->nexthdr, inner_l3, data_end) == false)
     {
       return false;
     }
@@ -854,6 +1017,86 @@ __attribute__((__always_inline__)) static inline bool maybe_decap_overlay_packet
   }
 
   return false;
+}
+
+__attribute__((__always_inline__)) static inline int redirect_exact_ipv6_underlay(
+    struct __sk_buff *skb, const struct switchboard_overlay_machine_route *route)
+{
+  struct switchboard_overlay_egress_device6_value *egress = overlayEgressDevice6Lookup(route->source6);
+  if (egress == NULL || !egress->ifindex) return TC_ACT_SHOT;
+  void *end = (void *)(long)skb->data_end;
+  struct ethhdr *eth = (void *)(long)skb->data;
+  if ((void *)(eth + 1) > end) return TC_ACT_SHOT;
+  bpf_memcpy(eth->h_source, egress->source_mac, ETH_ALEN);
+  return bpf_redirect(egress->ifindex, 0);
+}
+
+// The delegated site's private NIC receives the one IPv6 enclosure made by
+// its worker. Replace only the two outer addresses; the installed public
+// endpoint route and normal IPv6 forwarding carry it through the LAN relay.
+__attribute__((__always_inline__)) static inline int delegated_site_egress(struct __sk_buff *skb)
+{
+  void *end = (void *)(long)skb->data_end;
+  struct ethhdr *eth = (void *)(long)skb->data;
+  if ((void *)(eth + 1) > end || eth->h_proto != BE_ETH_P_IPV6) return 0;
+  struct ipv6hdr *outer = (void *)(eth + 1), *inner = outer + 1;
+  if ((void *)(inner + 1) > end || outer->nexthdr != IPPROTO_IPV6 ||
+      !switchboardContainerNetworkPrefixMatchesIPv6(inner->daddr.s6_addr)) return 0;
+  struct switchboard_delegated_site_egress_key key = {};
+  bpf_memcpy(key.worker, outer->saddr.s6_addr, 16);
+  bpf_memcpy(key.gateway, outer->daddr.s6_addr, 16);
+  bpf_memcpy(key.destination_site, inner->daddr.s6_addr, 12);
+  struct switchboard_delegated_site_egress_value *grant = bpf_map_lookup_elem(&ovl_lanout6, &key);
+  if (!grant) return 0;
+  __u32 worker = 0, destination = 0;
+  if (skb->ifindex != grant->input_ifindex || inner->version != 6 || outer->version != 6 ||
+      !switchboardExtractOverlayMachineIdentityFromIPv6(inner->saddr.s6_addr, &worker) ||
+      !switchboardExtractOverlayMachineIdentityFromIPv6(inner->daddr.s6_addr, &destination) ||
+      worker != grant->worker_machine || (worker >> 24) == (destination >> 24)) return -1;
+  // IP-in-IPv6 has no outer transport checksum. Keep the inner packet intact.
+  __u8 endpoints[32];
+  bpf_memcpy(endpoints, grant->public_source, 16);
+  bpf_memcpy(endpoints + 16, grant->public_destination, 16);
+  if (bpf_skb_store_bytes(skb, sizeof(*eth) + __builtin_offsetof(struct ipv6hdr, saddr),
+                          endpoints, sizeof(endpoints), BPF_F_INVALIDATE_HASH) < 0) return -1;
+  return 1;
+}
+
+// A provider may ECMP an owned public endpoint onto another site machine. A
+// sibling never passes it to its host stack: it reuses the ordinary exact
+// machine path to the endpoint owner after validating the public grant.
+__attribute__((__always_inline__)) static inline int public_ipv6_tunnel_transit_action(struct __sk_buff *skb)
+{
+  void *data_end = (void *)(long)skb->data_end;
+  struct ethhdr *eth = (struct ethhdr *)(long)skb->data;
+  if ((void *)(eth + 1) > data_end || eth->h_proto != BE_ETH_P_IPV6) return 0;
+  struct ipv6hdr *outer = (struct ipv6hdr *)(eth + 1);
+  if ((void *)(outer + 1) > data_end) return 0;
+  struct switchboard_public_ipv6_tunnel_ingress_value *grant =
+      overlayPublicIPv6TunnelTransitLookup(outer->saddr.s6_addr, outer->daddr.s6_addr);
+  if (grant == NULL)
+  {
+    struct switchboard_public_ipv6_tunnel_ingress_value *local =
+        overlayPublicIPv6TunnelIngressLookup(outer->saddr.s6_addr, outer->daddr.s6_addr);
+    return local && local->peer_machine && outer->nexthdr != IPPROTO_IPV6 ? -1 : 0;
+  }
+  if (!switchboardOverlayMachineIdentityIsValid(grant->owner_machine)) return -1;
+  // DATA continues into the authenticated public decapsulator; only the BGP
+  // socket is pinned to the registered endpoint owner.
+  if (outer->nexthdr == IPPROTO_IPV6) return 0;
+  if (grant->peer_machine || outer->nexthdr != IPPROTO_TCP) return -1;
+  struct switchboard_l4_ports ports = {};
+  if (!switchboard_parse_l4_ports((void *)(outer + 1), data_end, IPPROTO_TCP, 0, &ports) ||
+      (ports.source != bpf_htons(179) && ports.dest != bpf_htons(179))) return -1;
+  const __u32 owner = grant->owner_machine;
+  struct switchboard_overlay_machine_route_key ownerKey = {.fragment = owner};
+  struct switchboard_overlay_machine_route *route = lookupOverlayMachineRouteFull(&ownerKey);
+  if (route == NULL || route->family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 ||
+      route->use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT ||
+      skb->len <= sizeof(struct ethhdr) || skb->len - sizeof(struct ethhdr) > 0xffffu) return -1;
+  __u16 innerBytes = (__u16)(skb->len - sizeof(struct ethhdr));
+  if (switchboardEncapSKBV6(skb, innerBytes, IPPROTO_IPV6, route) == false) return -1;
+  return redirect_exact_ipv6_underlay(skb, route);
 }
 
 // A registered hosted prefix normally belongs to the overlay.  A host may also
@@ -1197,6 +1440,23 @@ int host_ingress(struct __sk_buff *skb)
 
   struct packet_description portalPacket = {};
 
+  // Handle the delegated LAN egress and endpoint-owner BGP socket before
+  // generic host classification. Public DATA shares the checked decapsulation
+  // path and selects its workload by the original container destination.
+  const int delegated = delegated_site_egress(skb);
+  if (delegated != 0) return delegated > 0 ? TC_ACT_OK : TC_ACT_SHOT;
+  const int publicTransit = public_ipv6_tunnel_transit_action(skb);
+  if (publicTransit != 0)
+  {
+    return publicTransit > 0 ? publicTransit : TC_ACT_SHOT;
+  }
+
+  // The native forwarding classifiers may write or resize the skb. Refresh
+  // packet pointers before any ordinary classifier dereferences them.
+  data_end = (void *)(long)skb->data_end;
+  eth = (struct ethhdr *)(long)skb->data;
+  if ((void *)(eth + 1) > data_end) return TC_ACT_SHOT;
+
   bool handledWhiteholeReply = false;
   int whiteholeReplyAction = whiteholeClassifierAllowed
                                 ? maybe_redirect_whitehole_reply(eth, data_end, &handledWhiteholeReply)
@@ -1260,7 +1520,20 @@ int host_ingress(struct __sk_buff *skb)
     return TC_ACT_SHOT;
   }
 
-  bool decapped = minimum_linear_bytes != 0u && maybe_decap_overlay_packet(skb);
+  bool publicTunnel = false;
+  // The portal parser has not retained a packet after an unhandled lookup.
+  // Reuse its existing flow storage for the public outer source until the
+  // relay decision below; this avoids extending the caller stack over the
+  // BPF verifier's 512-byte cross-call limit.
+  bool decapped = minimum_linear_bytes != 0u &&
+      maybe_decap_overlay_packet(skb, &publicTunnel, (__u8 *)portalPacket.flow.srcv6);
+  // A packet recognized as IPv4/IPv6-in-IP must either pass the complete
+  // ingress authorization and decapsulation path or die here.  Falling
+  // through with its outer GUA header would create a host-stack bypass.
+  if (minimum_linear_bytes != 0u && decapped == false)
+  {
+    return TC_ACT_SHOT;
+  }
 
   // maybe_decap_overlay_packet() can call bpf_skb_adjust_room(), which invalidates
   // all previously derived packet pointers regardless of whether we ended up
@@ -1307,6 +1580,36 @@ int host_ingress(struct __sk_buff *skb)
     }
 
     __be8 *daddr6 = ipv6h->daddr.s6_addr;
+
+    // A public tunnel can terminate on any authenticated gateway machine in
+    // the destination site.  If the selected workload lives on another local
+    // machine, relay only through that machine's exact canonical overlay
+    // route—never a datacenter fallback—and emit it from this ingress hook.
+    if (decapped && publicTunnel && localSubnetContainsDaddr(daddr6) == false)
+    {
+      struct container_id target = {.value = {0}, .hasID = false};
+      if (setContainerIDFromDistributedIPv6(&target, ipv6h->daddr.s6_addr32) == false ||
+          skb->len <= sizeof(struct ethhdr) || skb->len - sizeof(struct ethhdr) > 0xffffu)
+      {
+        return TC_ACT_SHOT;
+      }
+      __u32 targetMachine = switchboardMakeOverlayMachineIdentity(target.value[0],
+          ((__u32)target.value[1] << 16) | ((__u32)target.value[2] << 8) | (__u32)target.value[3]);
+      struct switchboard_overlay_machine_route_key targetKey = {.fragment = targetMachine};
+      struct switchboard_overlay_machine_route *route = lookupOverlayMachineRouteFull(&targetKey);
+      if (route == NULL || route->family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 ||
+          route->use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT ||
+          bpf_memcmp(route->next_hop6, portalPacket.flow.srcv6, sizeof(route->next_hop6)) == 0)
+      {
+        return TC_ACT_SHOT;
+      }
+      __u16 innerBytes = (__u16)(skb->len - sizeof(struct ethhdr));
+      if (switchboardEncapSKBV6(skb, innerBytes, IPPROTO_IPV6, route) == false)
+      {
+        return TC_ACT_SHOT;
+      }
+      return redirect_exact_ipv6_underlay(skb, route);
+    }
 
     if (localSubnetContainsDaddr(daddr6))
     {

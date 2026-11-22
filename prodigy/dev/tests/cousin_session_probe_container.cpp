@@ -98,6 +98,7 @@ class CousinSessionProbeContainer final : public NeuronHubDispatch, public Timeo
   bool lifecycleProfile = false;
   bool lifecycleBothSides = false;
   bool graphProfile = false;
+  bool automaticSource = false;
   int64_t firstPayloadAtMs = 0;
   int64_t nextScaleMetricAtMs = 0;
 
@@ -226,7 +227,7 @@ class CousinSessionProbeContainer final : public NeuronHubDispatch, public Timeo
   void requestIfNeeded()
   {
     const int64_t now = Time::msSinceBoot();
-    if (!source || outbound || !sourceWhitehole || permissionUUID == 0 || now < nextRequestAtMs ||
+    if (!source || automaticSource || outbound || !sourceWhitehole || permissionUUID == 0 || now < nextRequestAtMs ||
         requestAttempts >= (graphProfile ? 512 : maximumRequests) ||
         now - startedAtMs > (graphProfile ? 1800000 : (lifecycleProfile ? (lifecycleBothSides ? 600000 : 360000) : maximumDurationMs))) return;
     ProdigyCousinSessionRequest request = {};
@@ -398,13 +399,22 @@ public:
     for (const Whitehole& whitehole : hub->parameters.whiteholes)
       if (validSourceWhitehole(whitehole)) { sourceWhitehole = &whitehole; ++matches; }
     if (matches > 1) { failClosed("ambiguous_source_whiteholes"); std::exit(EXIT_FAILURE); }
-    source = matches == 1;
+    const char *automatic = std::getenv("COUSIN_PROBE_AUTOMATIC_SOURCE");
+    automaticSource = automatic && std::strcmp(automatic, "1") == 0;
+    if (automaticSource && matches != 0) {
+      failClosed("automatic_source_has_whitehole");
+      std::exit(EXIT_FAILURE);
+    }
+    source = automaticSource || matches == 1;
     const char *lifecycle = std::getenv("COUSIN_PROBE_LIFECYCLE");
     lifecycleProfile = lifecycle && (std::strcmp(lifecycle, "1") == 0 || std::strcmp(lifecycle, "both") == 0);
     lifecycleBothSides = lifecycle && std::strcmp(lifecycle, "both") == 0;
     const char *graph = std::getenv("COUSIN_PROBE_GRAPH");
     graphProfile = graph && std::strcmp(graph, "1") == 0;
-    if (source && !readPermissionUUID(permissionUUID)) { failClosed("source_config"); std::exit(EXIT_FAILURE); }
+    if (source && !automaticSource && !readPermissionUUID(permissionUUID)) {
+      failClosed("source_config");
+      std::exit(EXIT_FAILURE);
+    }
     startedAtMs = Time::msSinceBoot();
     sessions = std::make_unique<ProdigyCousinSessionClient>(hub->parameters.uuid);
     sessions->onSessionClosed = [this](uint128_t sessionUUID) {

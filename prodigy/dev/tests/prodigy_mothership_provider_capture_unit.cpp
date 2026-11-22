@@ -182,6 +182,55 @@ int main()
     expect(mothershipTCXWitnessLinksStageValid(complete.links,
                                                MothershipTCXWitnessVerificationStage::activeTarget, false, false),
            "TCX recovery active target preserves exact retained source pair");
+
+    MothershipFrozenServiceTCXWitness privateOverlay = {};
+    privateOverlay.primaryInterface.assign("enp8s0"_ctv);
+    for (uint32_t index = 0; index != 2; ++index)
+    {
+      privateOverlay.links[index] = complete.links[index];
+      privateOverlay.links[index].ifindex = 31;
+    }
+    expect(!mothershipPrivateOverlayTCXWitnessMatchesPolicy(
+                "enp8s0"_ctv, "enp1s0"_ctv, false, privateOverlay),
+           "TCX recovery rejects configured private overlay without its witness");
+    expect(mothershipPrivateOverlayTCXWitnessMatchesPolicy(
+               "enp8s0"_ctv, "enp1s0"_ctv, true, privateOverlay),
+           "TCX recovery accepts exact distinct private overlay witness");
+    MothershipFrozenServiceTCXWitness wrongPrivateOverlay = privateOverlay;
+    wrongPrivateOverlay.primaryInterface.assign("enp7s0"_ctv);
+    expect(!mothershipPrivateOverlayTCXWitnessMatchesPolicy(
+                "enp8s0"_ctv, "enp1s0"_ctv, true, wrongPrivateOverlay),
+           "TCX recovery rejects private overlay device identity drift");
+    expect(!mothershipPrivateOverlayTCXWitnessMatchesPolicy(
+                "enp8s0"_ctv, "enp8s0"_ctv, true, privateOverlay),
+           "TCX recovery rejects private overlay aliasing primary device");
+    privateOverlay.links[1].wormholePendingFlowMapID = 0;
+    expect(!mothershipPrivateOverlayTCXWitnessMatchesPolicy(
+                "enp8s0"_ctv, "enp1s0"_ctv, true, privateOverlay),
+           "TCX recovery rejects incomplete private overlay map witness");
+
+    MothershipRemoteRuntimeRecoveryProof legacyProof = {};
+    legacyProof.version = 1;
+    String encodedLegacy = {};
+    MothershipRemoteRuntimeRecoveryProof decodedLegacy = {};
+    expect(BitseryEngine::serialize(encodedLegacy, legacyProof) &&
+               BitseryEngine::deserializeSafe(encodedLegacy, decodedLegacy) &&
+               decodedLegacy.version == 1 && !decodedLegacy.privateOverlayTCXPresent,
+           "TCX recovery decodes legacy stopped proof without private overlay field");
+
+    MothershipRemoteRuntimeRecoveryProof privateProof = {};
+    privateProof.privateOverlayTCXPresent = true;
+    privateProof.privateOverlayNetwork.primaryInterface.assign("enp8s0"_ctv);
+    for (uint32_t index = 0; index != 2; ++index)
+      privateProof.privateOverlayNetwork.links[index] = complete.links[index];
+    String encodedPrivate = {};
+    MothershipRemoteRuntimeRecoveryProof decodedPrivate = {};
+    expect(BitseryEngine::serialize(encodedPrivate, privateProof) &&
+               BitseryEngine::deserializeSafe(encodedPrivate, decodedPrivate) &&
+               decodedPrivate.version == 2 && decodedPrivate.privateOverlayTCXPresent &&
+               decodedPrivate.privateOverlayNetwork.primaryInterface == "enp8s0"_ctv &&
+               mothershipTCXWitnessLinksAdmissible(decodedPrivate.privateOverlayNetwork.links),
+           "TCX recovery persists versioned private overlay witness");
   }
 
   // The low-level provider collector appends chunks. The recovery inspector

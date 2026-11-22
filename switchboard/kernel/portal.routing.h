@@ -258,7 +258,10 @@ __attribute__((__always_inline__)) static inline bool switchboardRewriteWormhole
     return false;
   }
 
-  if (switchboardResolveIPv6SKBLayout(data, data_end, skb->protocol, &layout) == false)
+  // All callers have already parsed an Ethernet IPv6 portal packet. Use that
+  // established protocol fact rather than re-reading skb context after the
+  // inlined portal path has formed packet pointers.
+  if (switchboardResolveIPv6SKBLayout(data, data_end, BE_ETH_P_IPV6, &layout) == false)
   {
     return false;
   }

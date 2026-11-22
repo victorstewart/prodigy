@@ -1113,9 +1113,9 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     case NeuronTopic::crossClusterPrivateBGPSecretDelivery:
       {
         // Scope (pair/op/epoch/slot/cluster/machine/generations), followed by
-        // the 32-byte transient credential and ephemeral gateway mTLS bundle.
-        // This is accepted only over the already-authenticated Brain ->
-        // selected Neuron control stream.
+        // the 32-byte credential and four TLS fields. Native IPv6 leaves all
+        // four empty. The receiver authenticates the carrier and key against
+        // this machine's installed authority before starting the private peer.
         uint128_t pair = 0, operation = 0, cluster = 0, machine = 0;
         uint64_t epoch = 0, authorityGeneration = 0, gatewayGeneration = 0;
         uint8_t slot = 0; String credential = {}, rootCert = {}, localCert = {}, localKey = {}, peerCertDERHex = {};
@@ -1124,11 +1124,12 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
             extractFixed(cursor, terminal, cluster) && cluster != 0 && extractFixed(cursor, terminal, machine) && machine != 0 &&
             extractFixed(cursor, terminal, authorityGeneration) && authorityGeneration != 0 && extractFixed(cursor, terminal, gatewayGeneration) && gatewayGeneration != 0 &&
             extractVariableStringView(cursor, terminal, credential) && credential.size() == 32 &&
-            extractVariableStringView(cursor, terminal, rootCert) && rootCert.size() != 0 && rootCert.size() <= 4096 &&
-            extractVariableStringView(cursor, terminal, localCert) && localCert.size() != 0 && localCert.size() <= 4096 &&
-            extractVariableStringView(cursor, terminal, localKey) && localKey.size() != 0 && localKey.size() <= 4096 &&
-            extractVariableStringView(cursor, terminal, peerCertDERHex) && peerCertDERHex.size() != 0 && peerCertDERHex.size() <= 4096 &&
-            cursor == terminal;
+            extractVariableStringView(cursor, terminal, rootCert) && rootCert.size() <= 4096 &&
+            extractVariableStringView(cursor, terminal, localCert) && localCert.size() <= 4096 &&
+            extractVariableStringView(cursor, terminal, localKey) && localKey.size() <= 4096 &&
+            extractVariableStringView(cursor, terminal, peerCertDERHex) && peerCertDERHex.size() <= 4096 &&
+            cursor == terminal && rootCert.empty() == localCert.empty() &&
+            rootCert.empty() == localKey.empty() && rootCert.empty() == peerCertDERHex.empty();
       }
     case NeuronTopic::withdrawCrossClusterPrivateBGPSecret:
       {

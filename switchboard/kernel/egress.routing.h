@@ -349,7 +349,8 @@ __attribute__((__always_inline__)) static inline int switchboardMaybeEncapOverla
     return TC_ACT_OK;
   }
 
-  bool container_overlay = containsContainerNetworkIPv6(ip6h->daddr.s6_addr32) && overlayContainerNetworkEnabled();
+  bool container_overlay = containsContainerNetworkIPv6(ip6h->daddr.s6_addr32);
+  if (container_overlay && !overlayContainerNetworkEnabled()) return TC_ACT_SHOT;
   bool routable_overlay = overlayRoutablePrefixesContainIPv6(ip6h->daddr.s6_addr32);
   if (container_overlay == false && routable_overlay == false)
   {

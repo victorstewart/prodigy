@@ -1659,12 +1659,14 @@ public:
     (void)machine;
   }
   void sendNeuronCrossClusterMasqueGatewayAuthorities(void);
-  bool sendNeuronCrossClusterPrivateBGPSecret(Machine *machine, ProdigyPairPrivateBGPSecretDeliveryResponse& response);
+  bool sendNeuronCrossClusterPrivateBGPSecret(Machine *machine, const CrossClusterMasqueGatewayAuthority& authority,
+                                               ProdigyPairPrivateBGPSecretDeliveryResponse& response);
   void sendNeuronSwitchboardRoutableSubnets(void);
   void sendNeuronSwitchboardHostedIngressPrefixes(void);
   void sendNeuronSwitchboardHostedIngressPrefixes(Machine *machine);
   void sendNeuronSwitchboardOverlayRoutes(void);
   void sendNeuronSwitchboardOverlayRoutes(Machine *machine);
+  bool prepareNeuronPairingOverlay(Machine *machine, const uint8_t *peer);
   void sendNeuronSwitchboardStateSync(Machine *machine, bool replayContainerRoutes = true);
   void buildSwitchboardFleetRoutableSubnets(Vector<DistributableExternalSubnet>& subnets) const;
   void buildHostedSwitchboardIngressPrefixes(Machine *machine, Vector<IPPrefix>& prefixes) const;

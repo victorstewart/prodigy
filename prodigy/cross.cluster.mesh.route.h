@@ -363,6 +363,18 @@ static inline bool prodigyCrossClusterSiteBGPRoutePlanValid(
 // plan.  Likewise, readiness loss withdraws an already-originated local /96.
 // Calling code may safely discard a `none` action after recording the desired
 // state, making repeated authority/readiness snapshots idempotent.
+static inline bool prodigyBuildCrossClusterSiteBGPRoutePlanForCarrier(
+    const CrossClusterMasqueGatewayAuthority& authority, bool carrierReady,
+    bool currentlyAdvertised, ProdigyCrossClusterSiteBGPRoutePlan& plan)
+{
+  plan = {};
+  if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority)) return false;
+  plan.localSitePrefix = authority.localSitePrefix;
+  plan.action = carrierReady ? (currentlyAdvertised ? BGPIPv6UnicastAdvertisementAction::none : BGPIPv6UnicastAdvertisementAction::announce) :
+      (currentlyAdvertised ? BGPIPv6UnicastAdvertisementAction::withdraw : BGPIPv6UnicastAdvertisementAction::none);
+  return true;
+}
+
 static inline bool prodigyBuildCrossClusterSiteBGPRoutePlan(
     const CrossClusterMasqueGatewayAuthority& authority,
     const ProdigyCrossClusterMasqueGatewayReadiness* readiness,

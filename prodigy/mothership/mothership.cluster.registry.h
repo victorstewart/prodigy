@@ -53,6 +53,33 @@ public:
 template <typename S> static void serialize(S&& s, MothershipPublicIPv6FleetPool& pool)
 { s.value4b(pool.protocolVersion); s.object(pool.aggregate); }
 
+// A delegated origin is distinct from a site's provider-BGP policy. The site
+// never originates the prefix itself; its separately enrolled relay advertises
+// the exact derived /48 and forwards to the site's authenticated link-local
+// router. Keeping this out of the cluster record avoids turning an operator
+// input into an on-machine provider grant.
+class MothershipDelegatedPublicIPv6Origin {
+public:
+  static constexpr uint32_t version = 1;
+  uint32_t protocolVersion = version;
+  uint128_t siteClusterUUID = 0;
+  uint8_t leasedDatacenterFragment = 0;
+  IPPrefix leasedPrefix = {};
+  uint128_t relayMachineUUID = 0;
+  IPAddress siteRouterLinkLocalIPv6 = {};
+};
+template <typename S> static void serialize(S&& s, MothershipDelegatedPublicIPv6Origin& origin)
+{
+  s.value4b(origin.protocolVersion); s.value16b(origin.siteClusterUUID);
+  s.value1b(origin.leasedDatacenterFragment); s.object(origin.leasedPrefix);
+  s.value16b(origin.relayMachineUUID); s.object(origin.siteRouterLinkLocalIPv6);
+}
+
+static inline bool mothershipLinkLocalIPv6(const IPAddress& address)
+{
+  return address.is6 && address.v6[0] == 0xfeu && (address.v6[1] & 0xc0u) == 0x80u;
+}
+
 static inline bool mothershipPublicIPv6FleetAggregateValid(const IPPrefix& aggregate)
 {
   // `mothershipProviderBGPOriginPrefixAllowed` deliberately permits IPv4 and
@@ -71,6 +98,18 @@ static inline bool mothershipPublicIPv6DatacenterPrefix(
   prefix.network.v6[5] = datacenterFragment;
   prefix.cidr = 48;
   return prefix.equals(prefix.canonicalized());
+}
+
+static inline bool mothershipCompanyPublicIPv6GatewayEndpoint(
+    const IPPrefix& prefix, uint8_t remoteDatacenterFragment, uint8_t gatewaySlot,
+    uint8_t tunnelSlot, IPAddress& endpoint)
+{
+  if (!prefix.network.is6 || prefix.cidr != 48 || remoteDatacenterFragment == 0 || gatewaySlot >= 3 || tunnelSlot >= 3) return false;
+  endpoint = prefix.network;
+  endpoint.v6[6] = remoteDatacenterFragment;
+  endpoint.v6[7] = uint8_t(gatewaySlot + 1);
+  endpoint.v6[15] = uint8_t(tunnelSlot + 1);
+  return !endpoint.isNull() && prefix.containsAddress(endpoint);
 }
 
 
@@ -506,7 +545,7 @@ static void serialize(S&& serializer, MothershipUpgradeRejectedObservation& obse
 // than the authorization identity consumed by updateProdigy.
 class MothershipUpgradeAdmissionRecord {
 public:
-  uint32_t version = 3;
+  uint32_t version = 4;
   uint128_t clusterUUID = 0;
   uint128_t operationID = 0;
   // These approved identities never change for a cluster/operation key.
@@ -529,10 +568,27 @@ public:
   uint64_t observationReceiptVersion = 0;
   String observationReportSHA256 = {};
   String plannerInputSHA256 = {};
+  // Version 4 binds the exact retained source/target runtime BPF inventories
+  // before warm dispatch may re-adopt live TCX programs.
+  bool runtimeBPFInventoryIdentical = false;
   bool eligible = false;
   String firstStopGate = {};
   Vector<MothershipUpgradeRejectedObservation> rejectedObservations = {};
 };
+
+// A release receipt is deliberately site-scoped.  Gateway commissioning may
+// pair sites on different qualified releases, so a controller-global bundle is
+// not an authority for either site.
+class MothershipClusterApprovedBundleReceipt {
+public:
+  uint32_t version = 1;
+  uint128_t clusterUUID = 0;
+  String bundleSHA256 = {};
+  uint64_t bundleBytes = 0;
+};
+template <typename S>
+static void serialize(S&& s, MothershipClusterApprovedBundleReceipt& v)
+{ s.value4b(v.version); s.value16b(v.clusterUUID); s.text1b(v.bundleSHA256, 64); s.value8b(v.bundleBytes); }
 
 // The unready-VM repair uses the cluster report to prove which registered peer
 // needs its sealed reboot and the admission report to bind current authority,
@@ -685,6 +741,7 @@ static void serialize(S&& serializer, MothershipUpgradeAdmissionRecord& record)
   serializer.value8b(record.observationReceiptVersion);
   serializer.text1b(record.observationReportSHA256, UINT32_MAX);
   serializer.text1b(record.plannerInputSHA256, UINT32_MAX);
+  if (record.version >= 4) serializer.value1b(record.runtimeBPFInventoryIdentical);
   serializer.value1b(record.eligible);
   serializer.text1b(record.firstStopGate, UINT32_MAX);
   serializer.object(record.rejectedObservations);
@@ -1417,6 +1474,7 @@ private:
   constexpr static auto clustersColumnFamily = "clusters"_ctv;
   constexpr static auto clustersByUUIDColumnFamily = "clusters_by_uuid"_ctv;
   constexpr static auto upgradeAdmissionsColumnFamily = "upgrade_admissions"_ctv;
+  constexpr static auto approvedClusterBundlesColumnFamily = "approved_cluster_bundles"_ctv;
   constexpr static auto remoteRuntimeRecoveryCohortsColumnFamily = "remote_runtime_recovery_cohorts"_ctv;
   constexpr static auto remoteRuntimeRecoveryHandoffsColumnFamily = "remote_runtime_recovery_handoffs"_ctv;
   constexpr static auto testPairBoundariesColumnFamily = "test_pair_boundaries"_ctv;
@@ -1425,6 +1483,7 @@ private:
   constexpr static auto clusterPairEnrollmentsColumnFamily = "cluster_pair_enrollments"_ctv;
   constexpr static auto crossClusterMasqueGatewaysColumnFamily = "cross_cluster_masque_gateways"_ctv;
   constexpr static auto publicIPv6FleetPoolColumnFamily = "public_ipv6_fleet_pool"_ctv;
+  constexpr static auto delegatedPublicIPv6OriginsColumnFamily = "delegated_public_ipv6_origins"_ctv;
   constexpr static auto crossClusterPathFaultLifecyclesColumnFamily = "cross_cluster_path_fault_lifecycles"_ctv;
   constexpr static auto crossClusterPathFaultLifecycleHistoryColumnFamily = "cross_cluster_path_fault_lifecycle_history"_ctv;
   constexpr static auto productionPairsColumnFamily = "production_pairs"_ctv;
@@ -3073,8 +3132,19 @@ private:
       return false;
     }
 
+    IPAddress internalSource4 = {};
+    IPAddress internalSource6 = {};
     for (const NeuronBGPPeerConfig& peer : config.peers)
     {
+      if (!neuronBGPPeerScopeValid(peer.scope))
+      {
+        if (failure)
+        {
+          failure->assign("bgp.peers require a valid scope");
+        }
+        return false;
+      }
+
       if (peer.peerASN == 0)
       {
         if (failure)
@@ -3100,6 +3170,32 @@ private:
           failure->assign("bgp.peers require sourceAddress");
         }
         return false;
+      }
+
+      if (peer.peerAddress.is6 != peer.sourceAddress.is6)
+      {
+        if (failure)
+        {
+          failure->assign("bgp.peers require matching peer and source address families");
+        }
+        return false;
+      }
+
+      if (peer.scope == NeuronBGPPeerScope::internalMachine)
+      {
+        IPAddress& internalSource = peer.sourceAddress.is6 ? internalSource6 : internalSource4;
+        if (internalSource.isNull())
+        {
+          internalSource = peer.sourceAddress;
+        }
+        else if (internalSource.equals(peer.sourceAddress) == false)
+        {
+          if (failure)
+          {
+            failure->assign("internal bgp peers require one source address per family");
+          }
+          return false;
+        }
       }
     }
 
@@ -4277,6 +4373,114 @@ public:
     return true;
   }
 
+  // Delegation is admitted only for the current derived slice of a
+  // non-originating site. Pair configuration reloads this record and rejects
+  // it after a pool, tag, or cluster-identity change.
+  bool registerDelegatedPublicIPv6Origin(const MothershipDelegatedPublicIPv6Origin& requested,
+                                         MothershipDelegatedPublicIPv6Origin& recorded,
+                                         String *failure = nullptr)
+  {
+    recorded = {};
+    BGPOriginPolicyLock policyLock = {};
+    if (!lockBGPOriginPolicy(policyLock, failure)) return false;
+    MothershipPublicIPv6FleetPool pool = {}; MothershipProdigyCluster cluster = {};
+    String identity = {}; identity.assignItoh(requested.siteClusterUUID);
+    if (!loadPublicIPv6FleetPool(pool, failure) || !getClusterByIdentity(identity, cluster, failure)) return false;
+    IPPrefix expected = {};
+    if (requested.protocolVersion != MothershipDelegatedPublicIPv6Origin::version ||
+        requested.siteClusterUUID == 0 || requested.relayMachineUUID == 0 ||
+        requested.relayMachineUUID == requested.siteClusterUUID || mothershipClusterBGPEnabled(cluster) ||
+        requested.siteClusterUUID != cluster.clusterUUID ||
+        requested.leasedDatacenterFragment != cluster.datacenterFragment ||
+        !mothershipPublicIPv6DatacenterPrefix(pool.aggregate, cluster.datacenterFragment, expected) ||
+        !requested.leasedPrefix.equals(expected) || !mothershipLinkLocalIPv6(requested.siteRouterLinkLocalIPv6))
+    {
+      if (failure) failure->assign("delegated public IPv6 origin does not match the non-BGP site's current leased slice or link-local router"_ctv);
+      return false;
+    }
+    String key = {}; key.assignItoh(cluster.clusterUUID);
+    String encoded = {}, prior = {}, readFailure = {};
+    if (db.read(delegatedPublicIPv6OriginsColumnFamily, key, prior, &readFailure))
+    {
+      MothershipDelegatedPublicIPv6Origin existing = {};
+      if (!BitseryEngine::deserializeSafe(prior, existing) ||
+          existing.protocolVersion != MothershipDelegatedPublicIPv6Origin::version || existing.siteClusterUUID != cluster.clusterUUID)
+      { if (failure) failure->assign("delegated public IPv6 origin record is corrupt"_ctv); return false; }
+      auto copy = requested;
+      if (!BitseryEngine::serialize(encoded, copy) || !encoded.equals(prior))
+      { if (failure) failure->assign("delegated public IPv6 origin already belongs to another relay or router"_ctv); return false; }
+      recorded = existing;
+      return true;
+    }
+    auto copy = requested;
+    if (!readFailure.equal("record not found"_ctv) || !BitseryEngine::serialize(encoded, copy) ||
+        !db.write(delegatedPublicIPv6OriginsColumnFamily, key, encoded, failure)) return false;
+    recorded = requested;
+    return true;
+  }
+
+  bool loadDelegatedPublicIPv6Origin(uint128_t siteClusterUUID, MothershipDelegatedPublicIPv6Origin& origin,
+                                     String *failure = nullptr)
+  {
+    origin = {}; String key = {}, encoded = {}; key.assignItoh(siteClusterUUID);
+    if (!db.read(delegatedPublicIPv6OriginsColumnFamily, key, encoded, failure) ||
+        !BitseryEngine::deserializeSafe(encoded, origin) ||
+        origin.protocolVersion != MothershipDelegatedPublicIPv6Origin::version || origin.siteClusterUUID != siteClusterUUID)
+    {
+      if (failure && failure->empty()) failure->assign("delegated public IPv6 origin record is corrupt or unsupported"_ctv);
+      origin = {};
+      return false;
+    }
+    return true;
+  }
+
+  bool revokeDelegatedPublicIPv6Origin(uint128_t siteClusterUUID, bool& removed, String *failure = nullptr)
+  {
+    removed = false;
+    BGPOriginPolicyLock policyLock = {};
+    if (!lockBGPOriginPolicy(policyLock, failure)) return false;
+    String key = {}, encoded = {}, readFailure = {}; key.assignItoh(siteClusterUUID);
+    if (!db.read(delegatedPublicIPv6OriginsColumnFamily, key, encoded, &readFailure)) {
+      if (readFailure.equal("record not found"_ctv)) return true;
+      if (failure) *failure = readFailure;
+      return false;
+    }
+    MothershipDelegatedPublicIPv6Origin origin = {};
+    if (!BitseryEngine::deserializeSafe(encoded, origin) || origin.siteClusterUUID != siteClusterUUID)
+    { if (failure) failure->assign("delegated public IPv6 origin record is corrupt"_ctv); return false; }
+    Vector<CrossClusterMasqueGatewayAuthority> gateways;
+    if (!loadLocalRecoveryGateways(siteClusterUUID, gateways, failure)) return false;
+    for (const auto& gateway : gateways) if (gateway.publicRelayUUID) {
+      if (failure) failure->assign("withdraw active delegated gateway authorities before revoking the relay"_ctv);
+      return false;
+    }
+    if (!db.remove(delegatedPublicIPv6OriginsColumnFamily, key, failure)) return false;
+    removed = true;
+    return true;
+  }
+
+  bool authorizesNativeGatewayPrefix(const MothershipProdigyCluster& cluster, const IPPrefix& prefix,
+                                     MothershipDelegatedPublicIPv6Origin *delegationOut = nullptr,
+                                     String *failure = nullptr)
+  {
+    if (delegationOut) *delegationOut = {};
+    MothershipPublicIPv6FleetPool pool = {};
+    if (!loadPublicIPv6FleetPool(pool, failure)) return false;
+    IPPrefix expected = {};
+    if (!mothershipPublicIPv6DatacenterPrefix(pool.aggregate, cluster.datacenterFragment, expected) || !prefix.equals(expected)) return false;
+    if (mothershipClusterBGPEnabled(cluster) && mothershipClusterAuthorizesBGPOriginPrefix(cluster, prefix)) return true;
+    MothershipDelegatedPublicIPv6Origin delegation = {}; String readFailure = {};
+    if (!loadDelegatedPublicIPv6Origin(cluster.clusterUUID, delegation, &readFailure)) {
+      if (!readFailure.equal("record not found"_ctv) && failure) *failure = readFailure;
+      return false;
+    }
+    if (mothershipClusterBGPEnabled(cluster) || delegation.siteClusterUUID != cluster.clusterUUID ||
+        delegation.leasedDatacenterFragment != cluster.datacenterFragment || !delegation.leasedPrefix.equals(expected) ||
+        delegation.relayMachineUUID == 0 || !mothershipLinkLocalIPv6(delegation.siteRouterLinkLocalIPv6)) return false;
+    if (delegationOut) *delegationOut = delegation;
+    return true;
+  }
+
   bool loadLocalMembershipCleanup(uint128_t clusterUUID, MothershipLocalMembershipCleanupRecord& record, String *failure = nullptr)
   {
     record = {}; String key = {}, encoded = {}; key.assignItoh(clusterUUID);
@@ -4952,7 +5156,7 @@ public:
   static bool upgradeAdmissionRequestIdentityMatches(const MothershipUpgradeAdmissionRecord& lhs,
                                                      const MothershipUpgradeAdmissionRecord& rhs)
   {
-    return lhs.version == 3 && rhs.version == 3 && lhs.clusterUUID == rhs.clusterUUID &&
+    return (lhs.version == 3 || lhs.version == 4) && rhs.version == 4 && lhs.clusterUUID == rhs.clusterUUID &&
            lhs.operationID == rhs.operationID && lhs.sourceBundleSHA256 == rhs.sourceBundleSHA256 &&
            lhs.sourceContractSHA256 == rhs.sourceContractSHA256 && lhs.sourceReleaseID == rhs.sourceReleaseID &&
            lhs.sourceProdigySHA256 == rhs.sourceProdigySHA256 && lhs.sourceMothershipSHA256 == rhs.sourceMothershipSHA256 &&
@@ -4966,7 +5170,9 @@ public:
   {
     resumed = false;
     recorded = {};
-    if (requested.version != 3 || requested.clusterUUID == 0 || requested.operationID == 0 ||
+    if (requested.version != 4 || requested.clusterUUID == 0 || requested.operationID == 0 ||
+        (requested.eligible && requested.approvedPath == uint8_t(MothershipUpgradePath::sameLogicalRollout) &&
+         !requested.runtimeBPFInventoryIdentical) ||
         requested.authorityGeneration == 0 || requested.masterUUID == 0 || requested.masterBootNs <= 0 ||
         requested.observationReceiptVersion == 0 || requested.sourceReleaseID.empty() ||
         !prodigyIsSHA256HexDigest(requested.sourceBundleSHA256) ||
@@ -4995,7 +5201,9 @@ public:
         if (failure) failure->assign("upgrade admission operation identity conflicts with existing immutable record"_ctv);
         return false;
       }
-      if (recorded.observationReceiptVersion == requested.observationReceiptVersion &&
+      if (recorded.version == requested.version &&
+          recorded.runtimeBPFInventoryIdentical == requested.runtimeBPFInventoryIdentical &&
+          recorded.observationReceiptVersion == requested.observationReceiptVersion &&
           recorded.observationReportSHA256 == requested.observationReportSHA256 &&
           recorded.plannerInputSHA256 == requested.plannerInputSHA256)
       {
@@ -5050,7 +5258,7 @@ public:
     clusterKey.assignItoh(clusterUUID); operationKey.assignItoh(operationID);
     key.append(clusterKey); key.append('/'); key.append(operationKey);
     if (!db.read(upgradeAdmissionsColumnFamily, key, encoded, failure)) return false;
-    if (!BitseryEngine::deserializeSafe(encoded, record) || record.version != 3 ||
+    if (!BitseryEngine::deserializeSafe(encoded, record) || (record.version != 3 && record.version != 4) ||
         record.clusterUUID != clusterUUID || record.operationID != operationID)
     {
       record = {};
@@ -5059,6 +5267,46 @@ public:
     }
     if (failure) failure->clear();
     return true;
+  }
+
+  bool recordApprovedClusterBundle(uint128_t clusterUUID, const String& digest, uint64_t bytes,
+                                   String *failure = nullptr)
+  {
+    if (clusterUUID == 0 || !prodigyIsSHA256HexDigest(digest) || bytes == 0) {
+      if (failure) failure->assign("approved cluster bundle receipt is invalid"_ctv); return false;
+    }
+    String clusterKey = {}, key = {}, encoded = {}, readFailure = {};
+    clusterKey.assignItoh(clusterUUID); key.append(clusterKey); key.append('/'); key.append(digest);
+    MothershipClusterApprovedBundleReceipt receipt;
+    if (db.read(approvedClusterBundlesColumnFamily, key, encoded, &readFailure)) {
+      if (!BitseryEngine::deserializeSafe(encoded, receipt) || receipt.version != 1 ||
+          receipt.clusterUUID != clusterUUID || receipt.bundleSHA256 != digest || receipt.bundleBytes != bytes) {
+        if (failure) failure->assign("approved cluster bundle receipt conflicts with immutable digest"_ctv);
+        return false;
+      }
+      if (failure) failure->clear(); return true;
+    }
+    if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
+    receipt.clusterUUID = clusterUUID; receipt.bundleSHA256 = digest; receipt.bundleBytes = bytes;
+    BitseryEngine::serialize(encoded, receipt);
+    return db.write(approvedClusterBundlesColumnFamily, key, encoded, failure);
+  }
+
+  bool loadApprovedClusterBundle(uint128_t clusterUUID, const String& digest,
+                                 MothershipClusterApprovedBundleReceipt& receipt,
+                                 String *failure = nullptr)
+  {
+    receipt = {}; if (clusterUUID == 0 || !prodigyIsSHA256HexDigest(digest)) {
+      if (failure) failure->assign("approved cluster bundle receipt key is invalid"_ctv); return false;
+    }
+    String clusterKey = {}, key = {}, encoded = {}; clusterKey.assignItoh(clusterUUID);
+    key.append(clusterKey); key.append('/'); key.append(digest);
+    if (!db.read(approvedClusterBundlesColumnFamily, key, encoded, failure)) return false;
+    if (!BitseryEngine::deserializeSafe(encoded, receipt) || receipt.version != 1 ||
+        receipt.clusterUUID != clusterUUID || receipt.bundleSHA256 != digest || receipt.bundleBytes == 0) {
+      receipt = {}; if (failure) failure->assign("approved cluster bundle receipt is corrupt"_ctv); return false;
+    }
+    if (failure) failure->clear(); return true;
   }
 
   static bool remoteRuntimeRecoveryMemberIdentityValid(const MothershipRemoteRuntimeRecoveryMember& member)
@@ -10272,6 +10520,26 @@ public:
     return true;
   }
 
+  // Retirement needs the same complete per-machine ledger as allocation: a
+  // withdrawn native endpoint can still be installed on lo after its pair is
+  // gone.  This read-only form intentionally never upgrades or rewrites rows.
+  bool restoreGatewayFragmentHistory(uint128_t clusterUUID, uint128_t machineUUID, bool persist,
+                                     Vector<CrossClusterMasqueGatewayAuthority>& history, String *failure)
+  {
+    (void)persist;
+    history.clear(); Vector<String> values;
+    if (!db.listValues(crossClusterMasqueGatewaysColumnFamily, values, failure)) return false;
+    for (const auto& bytes : values)
+    {
+      CrossClusterMasqueGatewayAuthority authority = {};
+      if (!BitseryEngine::deserializeSafe(bytes, authority) || !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority))
+      { if (failure) failure->assign("gateway history contains an invalid authority"_ctv); return false; }
+      if (authority.localClusterUUID == clusterUUID && authority.localMachineUUID == machineUUID) history.push_back(std::move(authority));
+    }
+    std::sort(history.begin(), history.end(), [](const auto& a, const auto& b) { return a.pairUUID == b.pairUUID ? a.localMachineUUID < b.localMachineUUID : a.pairUUID < b.pairUUID; });
+    return true;
+  }
+
   // Each boundary advances independently.  The cohort phase is the minimum
   // durable boundary phase, which makes a crash between executor receipts
   // resumable without authorizing a skipped cohort transition.
@@ -11368,6 +11636,20 @@ public:
     return matches == 1 && endpointMatches;
   }
 
+  bool crossClusterIPv6InIPv6EndpointRegistered(
+      const MothershipProdigyCluster& cluster, uint128_t machineUUID,
+      const IPPrefix& fleetAggregate, uint8_t remoteDatacenterFragment,
+      uint8_t gatewaySlot, uint8_t tunnelSlot, const IPPrefix& requiredPrefix,
+      const IPAddress& requiredEndpoint)
+  {
+    IPPrefix allocated = {}; IPAddress endpoint = {};
+    if (!mothershipPublicIPv6DatacenterPrefix(fleetAggregate, cluster.datacenterFragment, allocated) ||
+        !mothershipCompanyPublicIPv6GatewayEndpoint(allocated, remoteDatacenterFragment, gatewaySlot, tunnelSlot, endpoint) ||
+        !authorizesNativeGatewayPrefix(cluster, allocated) || !allocated.equals(requiredPrefix) || !endpoint.equals(requiredEndpoint)) return false;
+    return std::count_if(cluster.topology.machines.begin(), cluster.topology.machines.end(),
+        [&](const ClusterMachine& machine) { return machine.uuid == machineUUID; }) == 1;
+  }
+
   bool putCrossClusterMasqueGateway(CrossClusterMasqueGatewayAuthority requested,
                                     const ProdigyClusterPairEnrollment& enrollment,
                                     const MothershipProdigyCluster& localCluster,
@@ -11397,14 +11679,45 @@ public:
     const uint128_t listenerMachineUUID =
         requested.localRole == CrossClusterMasqueGatewayRole::listener ?
             requested.localMachineUUID : requested.peerMachineUUID;
-    if (!derivedFieldsAgree || requested.protocolVersion != CrossClusterMasqueGatewayAuthority::version ||
+    const bool nativeIPv6 = (requested.protocolVersion == CrossClusterMasqueGatewayAuthority::ipv6InIpv6Version || requested.protocolVersion == CrossClusterMasqueGatewayAuthority::cloudWorkerProjectionVersion) &&
+        requested.transport == CrossClusterGatewayTransport::ipv6InIpv6;
+    const bool masque = requested.protocolVersion == CrossClusterMasqueGatewayAuthority::version &&
+        requested.transport == CrossClusterGatewayTransport::masqueQuic;
+    IPPrefix derivedLocalPublicPrefix = {}, derivedPeerPublicPrefix = {};
+    IPAddress derivedLocalPublicEndpoint = {}, derivedPeerPublicEndpoint = {};
+    MothershipPublicIPv6FleetPool fleetPool = {};
+    const auto registeredCloudWorkers = [](const MothershipProdigyCluster& cluster, const Vector<ProdigyClusterPairCloudWorker>& workers) {
+      for (const auto& worker : workers) {
+        const auto found = std::find_if(cluster.topology.machines.begin(), cluster.topology.machines.end(),
+            [&](const auto& machine) { return machine.uuid == worker.machineUUID; });
+        if (found == cluster.topology.machines.end()) return false;
+        const auto *address = prodigyFleetPublicWorkerIPv6(found->hardware);
+        if (!address || !address->equals(worker.publicIPv6)) return false;
+      }
+      return true;
+    };
+    const bool cloudWorkerAuthority = requested.protocolVersion == CrossClusterMasqueGatewayAuthority::cloudWorkerProjectionVersion;
+    const bool nativePublicAllocation = !nativeIPv6 ||
+        (loadPublicIPv6FleetPool(fleetPool, nullptr) &&
+         mothershipPublicIPv6DatacenterPrefix(fleetPool.aggregate, localCluster.datacenterFragment, derivedLocalPublicPrefix) &&
+         mothershipPublicIPv6DatacenterPrefix(fleetPool.aggregate, peerCluster.datacenterFragment, derivedPeerPublicPrefix) &&
+         mothershipCompanyPublicIPv6GatewayEndpoint(derivedLocalPublicPrefix, peerCluster.datacenterFragment,
+             requested.gatewaySlot, requested.tunnelSlot, derivedLocalPublicEndpoint) &&
+         mothershipCompanyPublicIPv6GatewayEndpoint(derivedPeerPublicPrefix, localCluster.datacenterFragment,
+             requested.gatewaySlot, requested.tunnelSlot, derivedPeerPublicEndpoint) &&
+         (requested.localPublicPrefix.cidr == 0 || requested.localPublicPrefix.equals(derivedLocalPublicPrefix)) &&
+         (requested.peerPublicPrefix.cidr == 0 || requested.peerPublicPrefix.equals(derivedPeerPublicPrefix)) &&
+         (requested.localPublicEndpoint.isNull() || requested.localPublicEndpoint.equals(derivedLocalPublicEndpoint)) &&
+         (requested.peerPublicEndpoint.isNull() || requested.peerPublicEndpoint.equals(derivedPeerPublicEndpoint)));
+    if (!derivedFieldsAgree || (!nativeIPv6 && !masque) || !nativePublicAllocation ||
         requested.localMachineUUID == 0 || requested.peerMachineUUID == 0 ||
         requested.localMachineUUID == requested.peerMachineUUID ||
         !prodigyIsSHA256HexDigest(requested.artifactSHA256) || requested.artifactBytes == 0 ||
-        (!prodigyIsSHA256HexDigest(requested.localIdentitySHA256) && requested.localIdentitySHA256 != "-"_ctv) ||
-        (!prodigyIsSHA256HexDigest(requested.peerIdentitySHA256) && requested.peerIdentitySHA256 != "-"_ctv) ||
-        (!prodigyIsSHA256HexDigest(requested.peerTrustSHA256) && requested.peerTrustSHA256 != "-"_ctv) ||
-        requested.listenerPublicUDPEndpoint.isNull() || requested.listenerPublicUDPPort == 0 ||
+        (masque && ((!prodigyIsSHA256HexDigest(requested.localIdentitySHA256) && requested.localIdentitySHA256 != "-"_ctv) ||
+                    (!prodigyIsSHA256HexDigest(requested.peerIdentitySHA256) && requested.peerIdentitySHA256 != "-"_ctv) ||
+                    (!prodigyIsSHA256HexDigest(requested.peerTrustSHA256) && requested.peerTrustSHA256 != "-"_ctv))) ||
+        (nativeIPv6 && (!requested.localIdentitySHA256.empty() || !requested.peerIdentitySHA256.empty() || !requested.peerTrustSHA256.empty())) ||
+        (masque && (requested.listenerPublicUDPEndpoint.isNull() || requested.listenerPublicUDPPort == 0)) ||
         requested.generation == 0 ||
         (requested.localRole != CrossClusterMasqueGatewayRole::listener &&
          requested.localRole != CrossClusterMasqueGatewayRole::connector) ||
@@ -11419,9 +11732,20 @@ public:
         localCluster.datacenterFragment == peerCluster.datacenterFragment ||
         !crossClusterMasqueGatewayMachineRegistered(localCluster, requested.localMachineUUID) ||
         !crossClusterMasqueGatewayMachineRegistered(peerCluster, requested.peerMachineUUID) ||
-        !crossClusterMasqueGatewayMachineRegistered(
-            listenerCluster, listenerMachineUUID, &requested.listenerPublicUDPEndpoint))
-    { if (failure) failure->assign("cross-cluster MASQUE gateway authority is invalid or stale"_ctv); return false; }
+        (masque && !crossClusterMasqueGatewayMachineRegistered(
+            listenerCluster, listenerMachineUUID, &requested.listenerPublicUDPEndpoint)) ||
+        (nativeIPv6 && (!crossClusterIPv6InIPv6EndpointRegistered(
+            localCluster, requested.localMachineUUID, fleetPool.aggregate, peerCluster.datacenterFragment, requested.gatewaySlot, requested.tunnelSlot,
+            derivedLocalPublicPrefix, derivedLocalPublicEndpoint) ||
+          !crossClusterIPv6InIPv6EndpointRegistered(
+            peerCluster, requested.peerMachineUUID, fleetPool.aggregate, localCluster.datacenterFragment, requested.gatewaySlot, requested.tunnelSlot,
+            derivedPeerPublicPrefix, derivedPeerPublicEndpoint)))
+        || (cloudWorkerAuthority && ((!requested.localCloudWorkers.empty() &&
+              (!prodigyClusterPairCloudWorkersValid(requested.localCloudWorkers, localCluster.datacenterFragment) || !registeredCloudWorkers(localCluster, requested.localCloudWorkers))) ||
+            (!requested.peerCloudWorkers.empty() &&
+              (!prodigyClusterPairCloudWorkersValid(requested.peerCloudWorkers, peerCluster.datacenterFragment) || !registeredCloudWorkers(peerCluster, requested.peerCloudWorkers))) ||
+            (requested.localCloudWorkers.empty() && requested.peerCloudWorkers.empty()))))
+    { if (failure) failure->assign("cross-cluster gateway authority is invalid, stale, or lacks registered IPv6 prefix proof"_ctv); return false; }
 
     // The registry, not an operator or a route payload, owns every address
     // component.  Pair enrollment selects the two clusters; their registered
@@ -11436,6 +11760,17 @@ public:
     requested.peerSitePrefix = peerPrefix;
     requested.pairAuthorityGeneration = enrollment.localAuthorityGeneration;
     requested.keyGeneration = enrollment.agreedKeyEpoch;
+    if (nativeIPv6) {
+      MothershipDelegatedPublicIPv6Origin delegation = {};
+      if (!authorizesNativeGatewayPrefix(localCluster, derivedLocalPublicPrefix, &delegation, failure)) return false;
+      if (delegation.relayMachineUUID) {
+        if (!cloudWorkerAuthority) requested.protocolVersion = CrossClusterMasqueGatewayAuthority::delegatedIPv6Version;
+        requested.publicRelayUUID = delegation.relayMachineUUID;
+        requested.siteRouterLinkLocalIPv6 = delegation.siteRouterLinkLocalIPv6;
+      }
+      requested.localPublicPrefix = derivedLocalPublicPrefix; requested.peerPublicPrefix = derivedPeerPublicPrefix;
+      requested.localPublicEndpoint = derivedLocalPublicEndpoint; requested.peerPublicEndpoint = derivedPeerPublicEndpoint;
+    }
     if (!prodigyDeriveCrossClusterMasquePrivateBGPTuple(requested))
     { if (failure) failure->assign("cross-cluster MASQUE private BGP tuple derivation failed"_ctv); return false; }
     // A retired peer can be replaced only after its withdrawn local authority
@@ -11448,7 +11783,7 @@ public:
     {
       CrossClusterMasqueGatewayAuthority predecessor = {};
       if (!BitseryEngine::deserializeSafe(predecessorEncoded, predecessor) ||
-          predecessor.protocolVersion != CrossClusterMasqueGatewayAuthority::version)
+          !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(predecessor))
       {
         if (failure) failure->assign("cross-cluster MASQUE gateway record is corrupt"_ctv);
         return false;
@@ -11484,26 +11819,41 @@ public:
     // BGP-only entries are intentionally discarded.  Any new gateway commit
     // upgrades the durable envelope before storing the TLS-bearing record.
     privateIntent.protocolVersion = MothershipClusterPairEnrollmentIntent::version;
-    String derivedLocalIdentity = {}, derivedPeerIdentity = {}, derivedTrust = {};
-    if (!privateBGPVault.mintAfterActiveEnrollment(secretScope, requested.peerMachineUUID, listenerMachineUUID,
-        requested.listenerPublicUDPEndpoint, requested.privateSessionCredentialSHA256, derivedLocalIdentity,
-        derivedPeerIdentity, derivedTrust, failure))
-    { if (failure && failure->empty()) failure->assign("cross-cluster MASQUE private BGP vault mint failed"_ctv); return false; }
-    if ((requested.localIdentitySHA256 != "-"_ctv && requested.localIdentitySHA256 != derivedLocalIdentity) ||
-        (requested.peerIdentitySHA256 != "-"_ctv && requested.peerIdentitySHA256 != derivedPeerIdentity) ||
-        (requested.peerTrustSHA256 != "-"_ctv && requested.peerTrustSHA256 != derivedTrust))
-    { if (failure) failure->assign("cross-cluster MASQUE gateway TLS identity digest does not match Vault material"_ctv); return false; }
-    requested.localIdentitySHA256 = std::move(derivedLocalIdentity);
-    requested.peerIdentitySHA256 = std::move(derivedPeerIdentity);
-    requested.peerTrustSHA256 = std::move(derivedTrust);
+    if (nativeIPv6) {
+      if (!privateBGPVault.mintNativeAfterActiveEnrollment(secretScope, requested.peerMachineUUID,
+          requested.privateSessionCredentialSHA256, failure))
+      { if (failure && failure->empty()) failure->assign("cross-cluster native private BGP vault mint failed"_ctv); return false; }
+    } else {
+      String derivedLocalIdentity = {}, derivedPeerIdentity = {}, derivedTrust = {};
+      if (!privateBGPVault.mintAfterActiveEnrollment(secretScope, requested.peerMachineUUID, listenerMachineUUID,
+          requested.listenerPublicUDPEndpoint, requested.privateSessionCredentialSHA256, derivedLocalIdentity,
+          derivedPeerIdentity, derivedTrust, failure))
+      { if (failure && failure->empty()) failure->assign("cross-cluster MASQUE private BGP vault mint failed"_ctv); return false; }
+      if ((requested.localIdentitySHA256 != "-"_ctv && requested.localIdentitySHA256 != derivedLocalIdentity) ||
+          (requested.peerIdentitySHA256 != "-"_ctv && requested.peerIdentitySHA256 != derivedPeerIdentity) ||
+          (requested.peerTrustSHA256 != "-"_ctv && requested.peerTrustSHA256 != derivedTrust))
+      { if (failure) failure->assign("cross-cluster MASQUE gateway TLS identity digest does not match Vault material"_ctv); return false; }
+      requested.localIdentitySHA256 = std::move(derivedLocalIdentity);
+      requested.peerIdentitySHA256 = std::move(derivedPeerIdentity);
+      requested.peerTrustSHA256 = std::move(derivedTrust);
+    }
     if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(requested))
     { if (failure) failure->assign("cross-cluster MASQUE gateway authority derivation failed"_ctv); return false; }
     String key = {}; key.snprintf<"{itoa}-{itoa}"_ctv>(requested.pairUUID, requested.localMachineUUID);
     String encoded = {}, readFailure = {};
     if (db.read(crossClusterMasqueGatewaysColumnFamily, key, encoded, &readFailure)) {
       CrossClusterMasqueGatewayAuthority prior = {};
-      if (!BitseryEngine::deserializeSafe(encoded, prior) || prior.protocolVersion != CrossClusterMasqueGatewayAuthority::version) { if (failure) failure->assign("cross-cluster MASQUE gateway record is corrupt"_ctv); return false; }
+      if (!BitseryEngine::deserializeSafe(encoded, prior) || !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(prior)) { if (failure) failure->assign("cross-cluster MASQUE gateway record is corrupt"_ctv); return false; }
       if (requested.generation < prior.generation) { if (failure) failure->assign("cross-cluster MASQUE gateway generation is stale"_ctv); return false; }
+      // Re-reading an identical roster after another Brain operation advances
+      // the global epoch must resume the same durable gateway generation.
+      if (cloudWorkerAuthority && requested.generation == prior.generation &&
+          requested.protocolVersion == prior.protocolVersion &&
+          prodigyClusterPairCloudWorkersEqual(requested.localCloudWorkers, prior.localCloudWorkers) &&
+          prodigyClusterPairCloudWorkersEqual(requested.peerCloudWorkers, prior.peerCloudWorkers)) {
+        requested.localCloudWorkerAuthorityGeneration = prior.localCloudWorkerAuthorityGeneration;
+        requested.peerCloudWorkerAuthorityGeneration = prior.peerCloudWorkerAuthorityGeneration;
+      }
       if (requested.generation == prior.generation) { String requestedEncoded = {}, priorEncoded = {}; CrossClusterMasqueGatewayAuthority requestedCopy = requested, priorCopy = prior; BitseryEngine::serialize(requestedEncoded, requestedCopy); BitseryEngine::serialize(priorEncoded, priorCopy); if (requestedEncoded != priorEncoded) { if (failure) failure->assign("cross-cluster MASQUE gateway generation conflicts"_ctv); return false; } recorded = prior; resumed = true; return true; }
       if (!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(prior, requested)) { if (failure) failure->assign("cross-cluster MASQUE gateway transition is invalid"_ctv); return false; }
     } else if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
@@ -11575,7 +11925,8 @@ public:
         authority.pairAuthorityGeneration != request.scope.authorityGeneration || authority.generation != request.scope.gatewayGeneration)
       return false;
     return privateBGPVault.deliver(request, authenticatedControlIdentitySHA256,
-        authority.privateSessionCredentialSHA256, response, failure);
+        authority.privateSessionCredentialSHA256, response,
+        authority.transport == CrossClusterGatewayTransport::masqueQuic, failure);
   }
 
   // Withdrawal/rotation is terminal only after both enrolled halves have

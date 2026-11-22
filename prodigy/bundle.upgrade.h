@@ -2,6 +2,7 @@
 
 // Shared artifact approval owner. Mothership calls this before planning;
 // Brain calls it on its ArtifactIO worker before publishing an admitted bundle.
+#include <array>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/mothership/mothership.upgrade.contract.h>
 
@@ -65,6 +66,90 @@ static inline bool prodigyExtractFlatBundleEntryEitherPrefix(const String& bundl
   String prefixed;
   prefixed.append("./"_ctv); prefixed.append(entry);
   return prodigyExtractFlatBundleEntry(bundlePath, prefixed, path, maximumBytes, failure);
+}
+
+// Warm exec retains these kernel programs. A rollout is safe only if the
+// bytecode that would be loaded on a cold start is identical at both ends.
+inline constexpr const char *prodigyRetainedRuntimeObjects[] = {
+  "balancer.ebpf.o", "host.ingress.router.ebpf.o", "host.egress.router.ebpf.o",
+  "container.ingress.router.ebpf.o", "container.ingress.router.declared.ebpf.o",
+  "container.egress.router.ebpf.o", "container.egress.router.declared.ebpf.o",
+  "tunnel_to_nic.ebpf.o"
+};
+
+using ProdigyRuntimeBundleMembers = std::array<String, std::size(prodigyRetainedRuntimeObjects)>;
+
+static inline bool prodigyListRuntimeBundleMembers(const String& bundle,
+                                                    ProdigyRuntimeBundleMembers& entries,
+                                                    String *failure)
+{
+  String command;
+  command.assign("tar --zstd -tf "_ctv);
+  prodigyAppendShellSingleQuoted(command, bundle);
+  FILE *listing = ::popen(command.c_str(), "r");
+  bool valid = listing != nullptr;
+  if (listing)
+  {
+    char line[4096];
+    while (valid && std::fgets(line, sizeof(line), listing))
+    {
+      char *end = std::strchr(line, '\n');
+      if (!end) { valid = false; break; }
+      *end = '\0';
+      const char *name = std::strncmp(line, "./", 2) == 0 ? line + 2 : line;
+      for (size_t i = 0; i < entries.size(); ++i)
+      {
+        if (std::strcmp(name, prodigyRetainedRuntimeObjects[i]) != 0) continue;
+        valid = entries[i].empty();
+        entries[i].assign(line);
+        break;
+      }
+    }
+    const bool readable = std::ferror(listing) == 0;
+    const int status = ::pclose(listing);
+    valid = valid && readable && status == 0;
+  }
+  if (!valid && failure) failure->assign("could not read unambiguous runtime BPF member list from approved bundle"_ctv);
+  return valid;
+}
+
+static inline bool prodigyRuntimeBundleMemberDigest(const String& bundle, const String& entry,
+                                                    String& digest, String *failure)
+{
+  String path;
+  if (!prodigyExtractFlatBundleEntry(bundle, entry, path, 64ULL * 1024 * 1024, failure)) return false;
+  const bool hashed = prodigyComputeFileSHA256Hex(path, digest, failure);
+  (void)::unlink(path.c_str());
+  return hashed;
+}
+
+static inline bool prodigySameClusterRuntimeBPFIdentical(const ProdigyApprovedUpgradeBundle& source,
+                                                         const ProdigyApprovedUpgradeBundle& target,
+                                                         String *failure = nullptr)
+{
+  if (failure) failure->clear();
+  ProdigyRuntimeBundleMembers before = {}, after = {};
+  if (!prodigyListRuntimeBundleMembers(source.retainedSnapshotPath, before, failure) ||
+      !prodigyListRuntimeBundleMembers(target.retainedSnapshotPath, after, failure)) return false;
+  for (size_t i = 0; i < before.size(); ++i)
+  {
+    if (before[i].empty() && after[i].empty()) continue;
+    if (!before[i].empty() && !after[i].empty())
+    {
+      String sourceDigest, targetDigest;
+      if (!prodigyRuntimeBundleMemberDigest(source.retainedSnapshotPath, before[i], sourceDigest, failure) ||
+          !prodigyRuntimeBundleMemberDigest(target.retainedSnapshotPath, after[i], targetDigest, failure)) return false;
+      if (sourceDigest == targetDigest) continue;
+    }
+    if (failure)
+    {
+      failure->assign("same-cluster warm upgrade would retain a different runtime BPF object: "_ctv);
+      failure->append(prodigyRetainedRuntimeObjects[i]);
+      failure->append("; use a fresh cluster deployment"_ctv);
+    }
+    return false;
+  }
+  return true;
 }
 
 static inline bool prodigyApproveBundleUpgradeContract(const String& bundlePath,

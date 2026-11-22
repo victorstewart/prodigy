@@ -49,6 +49,33 @@ static inline bool prodigySetTCPMaxSegmentSize(int fd, uint32_t maxSegmentSize)
   return ::setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &maxSeg, sizeof(maxSeg)) == 0;
 }
 
+enum class NeuronBGPPeerScope : uint8_t {
+  // The default deliberately preserves the legacy provider-peer meaning. A
+  // machine prefix is never exported to this scope.
+  upstreamPublic = 0,
+  // This is an explicitly provisioned site-private BGP session. It is the
+  // only scope eligible to receive a machine /120.
+  internalMachine = 1
+};
+
+static inline bool neuronBGPPeerScopeValid(NeuronBGPPeerScope scope)
+{
+  return scope == NeuronBGPPeerScope::upstreamPublic ||
+      scope == NeuronBGPPeerScope::internalMachine;
+}
+
+static inline const char *neuronBGPPeerScopeName(NeuronBGPPeerScope scope)
+{
+  return scope == NeuronBGPPeerScope::internalMachine ? "internalMachine" : "upstreamPublic";
+}
+
+static inline bool neuronParseBGPPeerScope(const String& text, NeuronBGPPeerScope& scope)
+{
+  if (text == "upstreamPublic"_ctv) { scope = NeuronBGPPeerScope::upstreamPublic; return true; }
+  if (text == "internalMachine"_ctv) { scope = NeuronBGPPeerScope::internalMachine; return true; }
+  return false;
+}
+
 class NeuronBGPPeerConfig {
 public:
 
@@ -57,10 +84,11 @@ public:
   IPAddress sourceAddress;
   String md5Password;
   uint8_t hopLimit = 0;
+  NeuronBGPPeerScope scope = NeuronBGPPeerScope::upstreamPublic;
 
   bool operator==(const NeuronBGPPeerConfig& other) const
   {
-    return peerASN == other.peerASN && peerAddress.equals(other.peerAddress) && sourceAddress.equals(other.sourceAddress) && md5Password.equals(other.md5Password) && hopLimit == other.hopLimit;
+    return peerASN == other.peerASN && peerAddress.equals(other.peerAddress) && sourceAddress.equals(other.sourceAddress) && md5Password.equals(other.md5Password) && hopLimit == other.hopLimit && scope == other.scope;
   }
 
   bool operator!=(const NeuronBGPPeerConfig& other) const
@@ -499,6 +527,7 @@ static inline void prodigyOwnRuntimeEnvironmentConfig(const ProdigyRuntimeEnviro
     ownedPeer.sourceAddress = sourcePeer.sourceAddress;
     ownedPeer.md5Password.assign(sourcePeer.md5Password);
     ownedPeer.hopLimit = sourcePeer.hopLimit;
+    ownedPeer.scope = sourcePeer.scope;
     owned.bgp.config.peers.push_back(std::move(ownedPeer));
   }
   owned.test = source.test;

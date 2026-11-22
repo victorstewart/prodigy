@@ -3469,6 +3469,11 @@ int main(int argc, char** argv)
       auto replacementPeerScope = replacementLocalScope;
       replacementPeerScope.clusterUUID = peer.clusterUUID; replacementPeerScope.machineUUID = peerMachine.uuid;
       bool replacementDeleted = false;
+      CrossClusterMasqueGatewayAuthority prematureTeardown = {};
+      suite.expect(!replacementRegistry.withdrawCrossClusterMasqueGateway(replacementEnrollment.pairUUID,
+                       localMachine.uuid, replacementInitial.generation, prematureTeardown, &replacementFailure) &&
+                       replacementFailure.equals("cross-cluster MASQUE gateway withdrawal generation is stale"_ctv),
+                   "masque_gateway_pair_teardown_rejects_nonmonotone_active_generation");
       suite.expect(replacementRegistry.acknowledgeCrossClusterPrivateBGPSecretRevocation(
                        replacementLocalScope, replacementDeleted) && !replacementDeleted,
                    "masque_gateway_peer_replacement_local_secret_revoked");
@@ -3477,6 +3482,10 @@ int main(int argc, char** argv)
                        localMachine.uuid, 2, replacementWithdrawn, &replacementFailure) &&
                        replacementWithdrawn.state == CrossClusterMasqueGatewayState::withdrawn,
                    "masque_gateway_peer_replacement_local_withdrawn");
+      suite.expect(replacementRegistry.withdrawCrossClusterMasqueGateway(replacementEnrollment.pairUUID,
+                       localMachine.uuid, replacementWithdrawn.generation, replacementWithdrawn, &replacementFailure) &&
+                       replacementWithdrawn.state == CrossClusterMasqueGatewayState::withdrawn,
+                   "masque_gateway_pair_teardown_replays_terminal_local_fragment");
       suite.expect(replacementRegistry.acknowledgeCrossClusterPrivateBGPSecretRevocation(
                        replacementPeerScope, replacementDeleted) && replacementDeleted,
                    "masque_gateway_peer_replacement_bilateral_secret_deleted");

@@ -1152,7 +1152,8 @@ enum class ExternalSubnetUsage : uint8_t {
 
   wormholes = 0,
   whiteholes = 1,
-  both = 2
+  both = 2,
+  interCluster = 3
 };
 
 enum class RoutableIngressScope : uint8_t {
@@ -1543,6 +1544,47 @@ static void serialize(S&& serializer, SwitchboardOverlayHostedIngressRoute& rout
   serializer.value4b(route.machineFragment);
 }
 
+// Local, authenticated projections of a native IPv6-in-IPv6 authority.  They
+// are deliberately not part of the serialized Brain overlay configuration:
+// only Neuron's current authority/path owner may program public underlay
+// admission.
+class SwitchboardPublicIPv6TunnelIngress {
+public:
+  IPAddress peerEndpoint = {}, localEndpoint = {};
+  IPPrefix peerSitePrefix = {}, localSitePrefix = {};
+  uint32_t ownerMachineIdentity = 0, peerMachineIdentity = 0;
+
+  bool operator==(const SwitchboardPublicIPv6TunnelIngress& other) const
+  {
+    return ownerMachineIdentity == other.ownerMachineIdentity && peerMachineIdentity == other.peerMachineIdentity && peerEndpoint.equals(other.peerEndpoint) && localEndpoint.equals(other.localEndpoint) &&
+        peerSitePrefix.equals(other.peerSitePrefix) && localSitePrefix.equals(other.localSitePrefix);
+  }
+  bool operator!=(const SwitchboardPublicIPv6TunnelIngress& other) const { return !(*this == other); }
+};
+
+// Granted to one receiving Neuron.  The local overlay route resolves this
+// selected gateway identity to the final-hop IPv6 tuple.
+class SwitchboardPublicIPv6TunnelLastHop {
+public:
+  uint32_t gatewayMachineIdentity = 0;
+  IPPrefix peerSitePrefix = {}, localSitePrefix = {};
+  // V5 projection-only scope: a delegated LAN worker may consume this exact
+  // otherwise-native gateway hop. Zero retains the direct gateway contract.
+  uint32_t delegatedGatewayMachineIdentity = 0;
+  bool operator==(const SwitchboardPublicIPv6TunnelLastHop& other) const
+  {
+    return gatewayMachineIdentity == other.gatewayMachineIdentity &&
+        delegatedGatewayMachineIdentity == other.delegatedGatewayMachineIdentity &&
+        peerSitePrefix.equals(other.peerSitePrefix) && localSitePrefix.equals(other.localSitePrefix);
+  }
+};
+template <typename S> static void serialize(S&& s, SwitchboardPublicIPv6TunnelLastHop& hop)
+{
+  s.value4b(hop.gatewayMachineIdentity);
+  s.object(hop.peerSitePrefix);
+  s.object(hop.localSitePrefix);
+}
+
 class SwitchboardOverlayRoutingConfig {
 public:
 
@@ -1550,10 +1592,16 @@ public:
   Vector<IPPrefix> overlaySubnets;
   Vector<SwitchboardOverlayMachineRoute> machineRoutes;
   Vector<SwitchboardOverlayHostedIngressRoute> hostedIngressRoutes;
+  Vector<SwitchboardPublicIPv6TunnelIngress> publicIPv6TunnelIngress;
+  Vector<SwitchboardPublicIPv6TunnelIngress> publicIPv6TunnelTransit;
+  // Local projection from current pair authority, never serialized in the
+  // generic overlay topology or retained across control-stream incarnations.
+  Vector<SwitchboardOverlayMachineRoute> cloudWorkerSiteRoutes;
+  Vector<SwitchboardPublicIPv6TunnelLastHop> publicIPv6TunnelLastHops;
 
   bool operator==(const SwitchboardOverlayRoutingConfig& other) const
   {
-    if (containerNetworkViaOverlay != other.containerNetworkViaOverlay || overlaySubnets.size() != other.overlaySubnets.size() || machineRoutes.size() != other.machineRoutes.size() || hostedIngressRoutes.size() != other.hostedIngressRoutes.size())
+    if (containerNetworkViaOverlay != other.containerNetworkViaOverlay || overlaySubnets.size() != other.overlaySubnets.size() || machineRoutes.size() != other.machineRoutes.size() || hostedIngressRoutes.size() != other.hostedIngressRoutes.size() || publicIPv6TunnelIngress.size() != other.publicIPv6TunnelIngress.size() || publicIPv6TunnelLastHops != other.publicIPv6TunnelLastHops)
     {
       return false;
     }
@@ -1582,6 +1630,9 @@ public:
       }
     }
 
+    for (uint32_t index = 0; index < publicIPv6TunnelIngress.size(); ++index)
+      if (publicIPv6TunnelIngress[index] != other.publicIPv6TunnelIngress[index]) return false;
+
     return true;
   }
 
@@ -1598,6 +1649,8 @@ static void serialize(S&& serializer, SwitchboardOverlayRoutingConfig& config)
   serializer.container(config.overlaySubnets, UINT32_MAX);
   serializer.container(config.machineRoutes, UINT32_MAX);
   serializer.container(config.hostedIngressRoutes, UINT32_MAX);
+  // The two public-tunnel vectors are Neuron-local authority projections, not
+  // persisted Brain configuration. Their owner reconciles them before map sync.
 }
 
 class MachineConfig {
@@ -9196,9 +9249,18 @@ static inline bool distributableExternalSubnetAllowsWhiteholes(const Distributab
   return subnet.usage == ExternalSubnetUsage::whiteholes || subnet.usage == ExternalSubnetUsage::both;
 }
 
+static inline bool interClusterRoutableSubnetValid(const DistributableExternalSubnet& subnet)
+{
+  return subnet.kind == RoutablePrefixKind::BGP && subnet.routing == ExternalSubnetRouting::switchboardBGP &&
+      subnet.ingressScope == RoutableIngressScope::switchboardFleet && subnet.machineUUID == 0 &&
+      subnet.subnet.network.is6 && (subnet.subnet.network.v6[0] & 0xe0u) == 0x20u &&
+      subnet.subnet.cidr == 48 && subnet.subnet.equals(subnet.subnet.canonicalized());
+}
+
 static inline bool externalSubnetUsageIsValid(ExternalSubnetUsage usage)
 {
-  return usage == ExternalSubnetUsage::wormholes || usage == ExternalSubnetUsage::whiteholes || usage == ExternalSubnetUsage::both;
+  return usage == ExternalSubnetUsage::wormholes || usage == ExternalSubnetUsage::whiteholes || usage == ExternalSubnetUsage::both ||
+      usage == ExternalSubnetUsage::interCluster;
 }
 
 static inline bool routableIngressScopeIsValid(RoutableIngressScope scope)
@@ -11389,6 +11451,7 @@ static inline bool prodigyCousinRoutesEqual(const Vector<CousinRouteRecord>& lhs
 
 enum class CrossClusterMasqueGatewayState : uint8_t { active = 1, withdrawn = 2 };
 enum class CrossClusterMasqueGatewayRole : uint8_t { listener = 1, connector = 2 };
+enum class CrossClusterGatewayTransport : uint8_t { masqueQuic = 1, ipv6InIpv6 = 2 };
 
 static inline IPPrefix prodigyContainerDatacenterSitePrefix(uint8_t datacenterFragment)
 {
@@ -11409,7 +11472,10 @@ static inline bool prodigyContainerDatacenterSitePrefixValid(const IPPrefix& pre
 
 class CrossClusterMasqueGatewayAuthority {
 public:
-  static constexpr uint32_t version = 3;
+  static constexpr uint32_t version = 4;
+  static constexpr uint32_t ipv6InIpv6Version = 5;
+  static constexpr uint32_t delegatedIPv6Version = 6;
+  static constexpr uint32_t cloudWorkerProjectionVersion = 7;
   uint32_t protocolVersion = version;
   uint128_t pairUUID = 0, pairOperationUUID = 0;
   uint128_t localClusterUUID = 0, peerClusterUUID = 0;
@@ -11435,12 +11501,35 @@ public:
   CrossClusterMasqueGatewayRole localRole = CrossClusterMasqueGatewayRole::listener;
   CrossClusterMasqueGatewayState state = CrossClusterMasqueGatewayState::active;
   uint8_t gatewaySlot = 0;
+  uint8_t runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
+  // Native public-carrier identity is registry-derived, never CLI-selected.
+  CrossClusterGatewayTransport transport = CrossClusterGatewayTransport::masqueQuic;
+  IPPrefix localPublicPrefix = {}, peerPublicPrefix = {};
+  IPAddress localPublicEndpoint = {}, peerPublicEndpoint = {};
+  // Delegated sites use their registered relay and link-local Ethernet router.
+  uint128_t publicRelayUUID = 0;
+  IPAddress siteRouterLinkLocalIPv6 = {};
+  uint64_t localCloudWorkerAuthorityGeneration = 0, peerCloudWorkerAuthorityGeneration = 0;
+  Vector<ProdigyClusterPairCloudWorker> localCloudWorkers, peerCloudWorkers;
 };
 template <typename S> static void serialize(S&& s, CrossClusterMasqueGatewayAuthority& r) {
   s.value4b(r.protocolVersion); s.value16b(r.pairUUID); s.value16b(r.pairOperationUUID); s.value16b(r.localClusterUUID); s.value16b(r.peerClusterUUID); s.value16b(r.localMachineUUID); s.value16b(r.peerMachineUUID);
   s.value1b(r.localDatacenterFragment); s.value1b(r.peerDatacenterFragment); s.object(r.localSitePrefix); s.object(r.peerSitePrefix); s.text1b(r.artifactSHA256, 64); s.value8b(r.artifactBytes); s.object(r.listenerPublicUDPEndpoint); s.value2b(r.listenerPublicUDPPort); s.value1b(r.tunnelSlot); s.text1b(r.privateTunnelInterface, 15); s.object(r.privateTunnelLocalIPv6); s.object(r.privateTunnelPeerIPv6); s.value2b(r.privateLocalASN); s.value2b(r.privatePeerASN); s.value4b(r.privateLocalBGPID); s.value4b(r.privatePeerBGPID); s.text1b(r.privateSessionCredentialSHA256, 64); s.text1b(r.localIdentitySHA256, 64); s.text1b(r.peerIdentitySHA256, 64); s.text1b(r.peerTrustSHA256, 64); s.value8b(r.generation); s.value8b(r.pairAuthorityGeneration); s.value8b(r.keyGeneration); s.value1b(r.localRole); s.value1b(r.state);
   // Version three append: old records cannot silently acquire a host slot.
   s.value1b(r.gatewaySlot);
+  if (r.protocolVersion >= 4) s.value1b(r.runtimeFragment);
+  if (r.protocolVersion >= CrossClusterMasqueGatewayAuthority::ipv6InIpv6Version) {
+    s.value1b(r.transport); s.object(r.localPublicPrefix); s.object(r.peerPublicPrefix);
+    s.object(r.localPublicEndpoint); s.object(r.peerPublicEndpoint);
+    if (r.protocolVersion >= CrossClusterMasqueGatewayAuthority::delegatedIPv6Version) {
+      s.value16b(r.publicRelayUUID); s.object(r.siteRouterLinkLocalIPv6);
+    }
+    if (r.protocolVersion >= CrossClusterMasqueGatewayAuthority::cloudWorkerProjectionVersion) {
+      s.value8b(r.localCloudWorkerAuthorityGeneration); s.value8b(r.peerCloudWorkerAuthorityGeneration);
+      s.container(r.localCloudWorkers, ProdigyClusterPairEnrollmentOperationMaximumEndpoints, [](auto& n, ProdigyClusterPairCloudWorker& v) { n.object(v); });
+      s.container(r.peerCloudWorkers, ProdigyClusterPairEnrollmentOperationMaximumEndpoints, [](auto& n, ProdigyClusterPairCloudWorker& v) { n.object(v); });
+    }
+  }
 }
 
 enum class ProdigyCrossClusterPathFaultDirection : uint8_t { localToPeer = 1, peerToLocal = 2 };
@@ -11472,18 +11561,47 @@ template <typename S> static void serialize(S&& s, ProdigyCrossClusterMasqueGate
 
 static inline bool prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(const CrossClusterMasqueGatewayAuthority& a)
 {
-  return a.protocolVersion == CrossClusterMasqueGatewayAuthority::version && a.pairUUID != 0 && a.pairOperationUUID != 0 &&
+  const bool legacyMasque = a.protocolVersion == CrossClusterMasqueGatewayAuthority::version;
+  const bool delegated = (a.protocolVersion == CrossClusterMasqueGatewayAuthority::delegatedIPv6Version ||
+      a.protocolVersion == CrossClusterMasqueGatewayAuthority::cloudWorkerProjectionVersion) && a.publicRelayUUID != 0;
+  const bool cloudWorkers = a.protocolVersion == CrossClusterMasqueGatewayAuthority::cloudWorkerProjectionVersion;
+  if ((!delegated && a.publicRelayUUID) || (a.protocolVersion == CrossClusterMasqueGatewayAuthority::delegatedIPv6Version && !delegated) ||
+      (delegated ? (!a.siteRouterLinkLocalIPv6.is6 || a.siteRouterLinkLocalIPv6.v6[0] != 0xfe ||
+                    (a.siteRouterLinkLocalIPv6.v6[1] & 0xc0) != 0x80) : !a.siteRouterLinkLocalIPv6.isNull())) return false;
+  const bool nativeIPv6 = (a.protocolVersion == CrossClusterMasqueGatewayAuthority::ipv6InIpv6Version || delegated || cloudWorkers) &&
+      a.transport == CrossClusterGatewayTransport::ipv6InIpv6 &&
+      a.localPublicPrefix.network.is6 && a.peerPublicPrefix.network.is6 &&
+      a.localPublicPrefix.cidr > 0 && a.localPublicPrefix.cidr <= 128 &&
+      a.peerPublicPrefix.cidr > 0 && a.peerPublicPrefix.cidr <= 128 &&
+      a.localPublicPrefix.equals(a.localPublicPrefix.canonicalized()) &&
+      a.peerPublicPrefix.equals(a.peerPublicPrefix.canonicalized()) &&
+      a.localPublicEndpoint.is6 && a.peerPublicEndpoint.is6 &&
+      !a.localPublicEndpoint.isNull() && !a.peerPublicEndpoint.isNull() &&
+      !a.localPublicEndpoint.equals(a.peerPublicEndpoint) &&
+      a.localPublicPrefix.containsAddress(a.localPublicEndpoint) &&
+      a.peerPublicPrefix.containsAddress(a.peerPublicEndpoint);
+  const bool masqueTransport = legacyMasque && a.transport == CrossClusterGatewayTransport::masqueQuic &&
+      !a.listenerPublicUDPEndpoint.isNull() && a.listenerPublicUDPPort != 0;
+  const bool carrierIdentity = masqueTransport ?
+      (prodigyIsSHA256HexDigest(a.localIdentitySHA256) && prodigyIsSHA256HexDigest(a.peerIdentitySHA256) && prodigyIsSHA256HexDigest(a.peerTrustSHA256)) :
+      (a.localIdentitySHA256.empty() && a.peerIdentitySHA256.empty() && a.peerTrustSHA256.empty());
+  const bool workerScope = !cloudWorkers ? (a.localCloudWorkerAuthorityGeneration == 0 && a.peerCloudWorkerAuthorityGeneration == 0 && a.localCloudWorkers.empty() && a.peerCloudWorkers.empty()) :
+      (a.localCloudWorkerAuthorityGeneration && a.peerCloudWorkerAuthorityGeneration &&
+       (!a.localCloudWorkers.empty() ? prodigyClusterPairCloudWorkersValid(a.localCloudWorkers, a.localDatacenterFragment) : delegated) &&
+       (!a.peerCloudWorkers.empty() ? prodigyClusterPairCloudWorkersValid(a.peerCloudWorkers, a.peerDatacenterFragment) : true) &&
+       (!a.localCloudWorkers.empty() || !a.peerCloudWorkers.empty()));
+  return (legacyMasque || nativeIPv6) && workerScope && a.pairUUID != 0 && a.pairOperationUUID != 0 &&
       a.localClusterUUID != 0 && a.peerClusterUUID != 0 && a.localClusterUUID != a.peerClusterUUID &&
       a.localMachineUUID != 0 && a.peerMachineUUID != 0 && a.localMachineUUID != a.peerMachineUUID &&
       a.localDatacenterFragment != 0 && a.peerDatacenterFragment != 0 && a.localDatacenterFragment != a.peerDatacenterFragment &&
       prodigyContainerDatacenterSitePrefixValid(a.localSitePrefix, a.localDatacenterFragment) &&
       prodigyContainerDatacenterSitePrefixValid(a.peerSitePrefix, a.peerDatacenterFragment) && !a.localSitePrefix.equals(a.peerSitePrefix) &&
-      prodigyIsSHA256HexDigest(a.artifactSHA256) && a.artifactBytes != 0 && !a.listenerPublicUDPEndpoint.isNull() && a.listenerPublicUDPPort != 0 &&
-      a.tunnelSlot < 3 && a.gatewaySlot < 3 && a.privateTunnelInterface.size() != 0 && a.privateTunnelInterface.size() <= 15 &&
+      prodigyIsSHA256HexDigest(a.artifactSHA256) && a.artifactBytes != 0 && (masqueTransport || nativeIPv6) &&
+      a.tunnelSlot < 3 && a.gatewaySlot < 3 && prodigyCrossClusterMasqueGatewayRuntimeFragmentValid(a.runtimeFragment) &&
+      a.privateTunnelInterface.size() != 0 && a.privateTunnelInterface.size() <= 15 &&
       a.privateTunnelLocalIPv6.is6 && a.privateTunnelPeerIPv6.is6 && !a.privateTunnelLocalIPv6.isNull() && !a.privateTunnelPeerIPv6.isNull() && !a.privateTunnelLocalIPv6.equals(a.privateTunnelPeerIPv6) &&
       a.privateLocalASN != 0 && a.privatePeerASN != 0 && a.privateLocalBGPID != 0 && a.privatePeerBGPID != 0 && prodigyIsSHA256HexDigest(a.privateSessionCredentialSHA256) &&
-      prodigyIsSHA256HexDigest(a.localIdentitySHA256) && prodigyIsSHA256HexDigest(a.peerIdentitySHA256) &&
-      prodigyIsSHA256HexDigest(a.peerTrustSHA256) && a.generation != 0 && a.pairAuthorityGeneration != 0 && a.keyGeneration != 0 &&
+      carrierIdentity && a.generation != 0 && a.pairAuthorityGeneration != 0 && a.keyGeneration != 0 &&
       (a.localRole == CrossClusterMasqueGatewayRole::listener || a.localRole == CrossClusterMasqueGatewayRole::connector) &&
       (a.state == CrossClusterMasqueGatewayState::active || a.state == CrossClusterMasqueGatewayState::withdrawn);
 }
@@ -11621,6 +11739,10 @@ static inline bool prodigyCrossClusterMasqueGatewayAuthorityScopeMatches(
       a.localDatacenterFragment == b.localDatacenterFragment &&
       a.peerDatacenterFragment == b.peerDatacenterFragment &&
       a.localSitePrefix.equals(b.localSitePrefix) && a.peerSitePrefix.equals(b.peerSitePrefix) &&
+      a.localCloudWorkerAuthorityGeneration == b.localCloudWorkerAuthorityGeneration &&
+      a.peerCloudWorkerAuthorityGeneration == b.peerCloudWorkerAuthorityGeneration &&
+      prodigyClusterPairCloudWorkersEqual(a.localCloudWorkers, b.localCloudWorkers) &&
+      prodigyClusterPairCloudWorkersEqual(a.peerCloudWorkers, b.peerCloudWorkers) &&
       a.tunnelSlot == b.tunnelSlot && a.gatewaySlot == b.gatewaySlot && a.privateTunnelInterface == b.privateTunnelInterface &&
       a.privateTunnelLocalIPv6.equals(b.privateTunnelLocalIPv6) && a.privateTunnelPeerIPv6.equals(b.privateTunnelPeerIPv6) &&
       a.privateLocalASN == b.privateLocalASN && a.privatePeerASN == b.privatePeerASN &&
@@ -11781,23 +11903,209 @@ static inline bool prodigyCrossClusterMasqueGatewayWhiteholesValid(
 // This is a Brain-to-selected-Neuron control projection, not another durable
 // ledger.  The empty snapshot is deliberately valid so a removed/stale record
 // withdraws the local /96 rather than surviving a control reconnect.
+//
+// A commissioned Switchboard gateway may originate its site's public prefix
+// once TCX can reach the enrolled machines through the ordinary overlay.
+class ProdigyPublicIPv6EndpointOwnerRoute {
+public:
+  uint128_t pairUUID = 0, ownerMachineUUID = 0;
+  uint32_t ownerMachineIdentity = 0;
+  uint64_t authorityGeneration = 0, gatewayGeneration = 0;
+  IPPrefix ownerPublicPrefix = {};
+  IPAddress peerEndpoint = {}, endpoint = {}, ownerLinkLocalIPv6 = {};
+  IPPrefix peerSitePrefix = {}, localSitePrefix = {};
+
+  bool operator==(const ProdigyPublicIPv6EndpointOwnerRoute& other) const
+  {
+    return pairUUID == other.pairUUID && ownerMachineUUID == other.ownerMachineUUID && ownerMachineIdentity == other.ownerMachineIdentity &&
+        authorityGeneration == other.authorityGeneration && gatewayGeneration == other.gatewayGeneration &&
+        ownerPublicPrefix.equals(other.ownerPublicPrefix) && peerEndpoint.equals(other.peerEndpoint) &&
+        endpoint.equals(other.endpoint) && ownerLinkLocalIPv6.equals(other.ownerLinkLocalIPv6) &&
+        peerSitePrefix.equals(other.peerSitePrefix) && localSitePrefix.equals(other.localSitePrefix);
+  }
+};
+static inline bool prodigyPublicIPv6RouterOwnsEndpoint(const CrossClusterMasqueGatewayAuthority& authority,
+    const ProdigyPublicIPv6EndpointOwnerRoute& route, uint128_t machineUUID)
+{
+  return machineUUID && authority.localMachineUUID == machineUUID && route.ownerMachineUUID == machineUUID &&
+      authority.state == CrossClusterMasqueGatewayState::active && authority.transport == CrossClusterGatewayTransport::ipv6InIpv6 &&
+      !authority.publicRelayUUID && authority.pairUUID == route.pairUUID &&
+      authority.pairAuthorityGeneration == route.authorityGeneration && authority.generation == route.gatewayGeneration &&
+      authority.localPublicEndpoint.equals(route.endpoint) && authority.localPublicPrefix.equals(route.ownerPublicPrefix);
+}
+
+template <typename S> static void serialize(S&& s, ProdigyPublicIPv6EndpointOwnerRoute& r) {
+  s.value16b(r.pairUUID); s.value16b(r.ownerMachineUUID); s.value8b(r.authorityGeneration);
+  s.value8b(r.gatewayGeneration); s.object(r.ownerPublicPrefix); s.object(r.peerEndpoint); s.object(r.endpoint);
+  s.object(r.ownerLinkLocalIPv6); s.object(r.peerSitePrefix); s.object(r.localSitePrefix);
+}
+// The authenticated Brain projection supplies the exact inner and outer tuples
+// accepted by each ingress. Learned private routes separately control egress.
+static inline void prodigyProjectPublicIPv6EndpointIngress(uint128_t machineUUID,
+    const Vector<ProdigyPublicIPv6EndpointOwnerRoute>& owners, SwitchboardOverlayRoutingConfig& config)
+{
+  config.publicIPv6TunnelIngress.clear();
+  config.publicIPv6TunnelTransit.clear();
+  for (const auto& owner : owners)
+  {
+    auto& grants = owner.ownerMachineUUID == machineUUID ? config.publicIPv6TunnelIngress : config.publicIPv6TunnelTransit;
+    grants.push_back({owner.peerEndpoint, owner.endpoint, owner.peerSitePrefix, owner.localSitePrefix,
+                      owner.ownerMachineUUID == machineUUID ? 0u : owner.ownerMachineIdentity});
+  }
+}
+
+static inline bool prodigyPublicIPv6EndpointOwnerRouteValid(const ProdigyPublicIPv6EndpointOwnerRoute& route)
+{
+  return route.pairUUID != 0 && route.ownerMachineUUID != 0 && route.authorityGeneration != 0 &&
+      route.gatewayGeneration != 0 && route.ownerPublicPrefix.network.is6 && route.ownerPublicPrefix.cidr == 48 &&
+      route.ownerPublicPrefix.equals(route.ownerPublicPrefix.canonicalized()) &&
+      route.ownerPublicPrefix.network.v6[0] >= 0x20 && route.ownerPublicPrefix.network.v6[0] <= 0x3f &&
+      route.peerEndpoint.is6 && !route.peerEndpoint.isNull() && route.peerEndpoint.v6[0] >= 0x20 &&
+      route.peerEndpoint.v6[0] <= 0x3f && route.endpoint.is6 && !route.endpoint.isNull() &&
+      !route.peerEndpoint.equals(route.endpoint) && route.ownerPublicPrefix.containsAddress(route.endpoint) &&
+      route.peerSitePrefix.network.is6 && route.localSitePrefix.network.is6 && route.peerSitePrefix.cidr == 96 &&
+      route.localSitePrefix.cidr == 96 && route.peerSitePrefix.equals(route.peerSitePrefix.canonicalized()) &&
+      route.localSitePrefix.equals(route.localSitePrefix.canonicalized()) && !route.peerSitePrefix.equals(route.localSitePrefix) &&
+      ((route.ownerMachineIdentity && (route.ownerMachineIdentity & 0xffffffu) &&
+        (route.ownerMachineIdentity >> 24) == route.localSitePrefix.network.v6[11]) ||
+       (!route.ownerMachineIdentity && route.ownerLinkLocalIPv6.is6 && route.ownerLinkLocalIPv6.v6[0] == 0xfe &&
+        (route.ownerLinkLocalIPv6.v6[1] & 0xc0) == 0x80));
+}
+
 class ProdigyCrossClusterMasqueGatewayAuthorityProjection {
 public:
   static constexpr uint32_t version = 1;
+  static constexpr uint32_t lastHopVersion = 2;
+  static constexpr uint32_t endpointOwnerRouteVersion = 3;
+  static constexpr uint32_t endpointOwnerIdentityVersion = 4;
+  static constexpr uint32_t delegatedLastHopVersion = 5;
+  // v6 adds exact cloud-worker grants.  It is intentionally independent of
+  // the gateway selection list: an ordinary worker receives only rows whose
+  // local source identity is its own, while the selected local gateway gets
+  // the peer source rows required for authenticated ingress.
+  static constexpr uint32_t cloudWorkerProjectionVersion = 6;
+  static constexpr uint32_t maximumEndpointOwnerRoutes = 6;
+  uint128_t targetMachineUUID = 0, targetClusterUUID = 0;
+  Vector<SwitchboardPublicIPv6TunnelLastHop> lastHops;
+  Vector<ProdigyPublicIPv6EndpointOwnerRoute> endpointOwnerRoutes;
+  class CloudWorkerGrant {
+  public:
+    uint128_t pairUUID = 0;
+    uint64_t pairAuthorityGeneration = 0, localWorkerAuthorityGeneration = 0,
+        peerWorkerAuthorityGeneration = 0, gatewayGeneration = 0;
+    uint128_t localGatewayMachineUUID = 0;
+    uint32_t localGatewayMachineIdentity = 0;
+    IPPrefix localSitePrefix = {}, peerSitePrefix = {};
+    IPAddress localPublicEndpoint = {}, peerPublicEndpoint = {};
+    // Empty for an ingress-only ECMP router. A nonempty source is exactly the
+    // receiving Neuron's registered worker identity, never a site prefix.
+    ProdigyClusterPairCloudWorker localWorker;
+    Vector<ProdigyClusterPairCloudWorker> inboundPeerWorkers;
+  };
+  Vector<CloudWorkerGrant> cloudWorkerGrants;
   uint32_t protocolVersion = version;
   Vector<CrossClusterMasqueGatewayAuthority> authorities;
 };
+template <typename S> static void serialize(S&& s, ProdigyCrossClusterMasqueGatewayAuthorityProjection::CloudWorkerGrant& grant) {
+  s.value16b(grant.pairUUID); s.value8b(grant.pairAuthorityGeneration); s.value8b(grant.localWorkerAuthorityGeneration);
+  s.value8b(grant.peerWorkerAuthorityGeneration); s.value8b(grant.gatewayGeneration); s.value16b(grant.localGatewayMachineUUID);
+  s.value4b(grant.localGatewayMachineIdentity); s.object(grant.localSitePrefix); s.object(grant.peerSitePrefix);
+  s.object(grant.localPublicEndpoint); s.object(grant.peerPublicEndpoint); s.object(grant.localWorker);
+  s.container(grant.inboundPeerWorkers, ProdigyClusterPairEnrollmentOperationMaximumEndpoints,
+      [](auto& nested, ProdigyClusterPairCloudWorker& worker) { nested.object(worker); });
+}
 template <typename S> static void serialize(S&& s, ProdigyCrossClusterMasqueGatewayAuthorityProjection& p) {
   s.value4b(p.protocolVersion);
   s.container(p.authorities, ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords,
       [](auto& nested, CrossClusterMasqueGatewayAuthority& authority) { nested.object(authority); });
+  if (p.protocolVersion >= ProdigyCrossClusterMasqueGatewayAuthorityProjection::lastHopVersion)
+  {
+    s.value16b(p.targetClusterUUID);
+    s.value16b(p.targetMachineUUID);
+    s.container(p.lastHops, ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords,
+        [&](auto& nested, SwitchboardPublicIPv6TunnelLastHop& hop) {
+          nested.object(hop);
+          if (p.protocolVersion >= p.delegatedLastHopVersion) nested.value4b(hop.delegatedGatewayMachineIdentity);
+        });
+    if (p.protocolVersion >= ProdigyCrossClusterMasqueGatewayAuthorityProjection::endpointOwnerRouteVersion)
+      s.container(p.endpointOwnerRoutes, ProdigyCrossClusterMasqueGatewayAuthorityProjection::maximumEndpointOwnerRoutes,
+          [&](auto& nested, ProdigyPublicIPv6EndpointOwnerRoute& route) {
+            nested.object(route);
+            if (p.protocolVersion >= p.endpointOwnerIdentityVersion) nested.value4b(route.ownerMachineIdentity);
+          });
+    if (p.protocolVersion >= ProdigyCrossClusterMasqueGatewayAuthorityProjection::cloudWorkerProjectionVersion)
+      s.container(p.cloudWorkerGrants, ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords *
+              ProdigyClusterPairEnrollmentOperationMaximumEndpoints,
+          [](auto& nested, ProdigyCrossClusterMasqueGatewayAuthorityProjection::CloudWorkerGrant& grant) { nested.object(grant); });
+  }
+
 }
 static inline bool prodigyCrossClusterMasqueGatewayAuthorityProjectionValid(
     const ProdigyCrossClusterMasqueGatewayAuthorityProjection& projection,
     uint128_t localClusterUUID)
 {
-  return projection.protocolVersion == ProdigyCrossClusterMasqueGatewayAuthorityProjection::version &&
-      prodigyCrossClusterMasqueGatewayAuthoritiesValid(projection.authorities, localClusterUUID);
+  using Projection = ProdigyCrossClusterMasqueGatewayAuthorityProjection;
+  if (!prodigyCrossClusterMasqueGatewayAuthoritiesValid(projection.authorities, localClusterUUID)) return false;
+  if (projection.protocolVersion == Projection::version)
+    return projection.lastHops.empty() && projection.endpointOwnerRoutes.empty() && projection.cloudWorkerGrants.empty() &&
+        !projection.targetClusterUUID && !projection.targetMachineUUID;
+  if ((projection.protocolVersion != Projection::lastHopVersion &&
+       projection.protocolVersion != Projection::endpointOwnerRouteVersion &&
+       projection.protocolVersion != Projection::endpointOwnerIdentityVersion &&
+       projection.protocolVersion != Projection::delegatedLastHopVersion &&
+       projection.protocolVersion != Projection::cloudWorkerProjectionVersion) || !projection.targetMachineUUID ||
+      !localClusterUUID || projection.targetClusterUUID != localClusterUUID ||
+      projection.lastHops.size() > ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords) return false;
+  for (auto it = projection.lastHops.begin(); it != projection.lastHops.end(); ++it)
+  {
+    const auto localTag = uint8_t(it->gatewayMachineIdentity >> 24);
+    if (!(it->gatewayMachineIdentity & 0xffffffu) ||
+        (projection.protocolVersion < Projection::delegatedLastHopVersion && it->delegatedGatewayMachineIdentity != 0) ||
+        (it->delegatedGatewayMachineIdentity &&
+         (!(it->delegatedGatewayMachineIdentity & 0xffffffu) || it->delegatedGatewayMachineIdentity != it->gatewayMachineIdentity)) ||
+        !prodigyContainerDatacenterSitePrefixValid(it->localSitePrefix, localTag) ||
+        !prodigyContainerDatacenterSitePrefixValid(it->peerSitePrefix, it->peerSitePrefix.network.v6[11]) ||
+        it->localSitePrefix.equals(it->peerSitePrefix) ||
+        std::find(projection.lastHops.begin(), it, *it) != it) return false;
+  }
+  if (projection.protocolVersion >= Projection::endpointOwnerRouteVersion)
+  {
+    if (projection.endpointOwnerRoutes.size() > Projection::maximumEndpointOwnerRoutes) return false;
+    for (auto it = projection.endpointOwnerRoutes.begin(); it != projection.endpointOwnerRoutes.end(); ++it)
+      if (!prodigyPublicIPv6EndpointOwnerRouteValid(*it) ||
+          (projection.protocolVersion >= Projection::endpointOwnerIdentityVersion && !it->ownerMachineIdentity) ||
+          std::find(projection.endpointOwnerRoutes.begin(), it, *it) != it ||
+          std::any_of(projection.endpointOwnerRoutes.begin(), it, [&](const auto& prior) {
+            return prior.endpoint.equals(it->endpoint);
+          })) return false;
+  }
+  else if (!projection.endpointOwnerRoutes.empty()) return false;
+  if (projection.protocolVersion < Projection::cloudWorkerProjectionVersion) return projection.cloudWorkerGrants.empty();
+  if (projection.cloudWorkerGrants.size() > ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords *
+          ProdigyClusterPairEnrollmentOperationMaximumEndpoints) return false;
+  for (uint32_t grantIndex = 0; grantIndex < projection.cloudWorkerGrants.size(); ++grantIndex) {
+    const auto& grant = projection.cloudWorkerGrants[grantIndex];
+    if (!grant.pairUUID || !grant.pairAuthorityGeneration || !grant.localWorkerAuthorityGeneration ||
+        !grant.peerWorkerAuthorityGeneration || !grant.gatewayGeneration || !grant.localGatewayMachineUUID ||
+        !grant.localGatewayMachineIdentity || !(grant.localGatewayMachineIdentity & 0x00ffffffu) ||
+        !prodigyContainerDatacenterSitePrefixValid(grant.localSitePrefix,
+            uint8_t(grant.localGatewayMachineIdentity >> 24)) ||
+        !prodigyContainerDatacenterSitePrefixValid(grant.peerSitePrefix, grant.peerSitePrefix.network.v6[11]) ||
+        grant.localSitePrefix.equals(grant.peerSitePrefix) || !grant.localPublicEndpoint.is6 ||
+        !grant.peerPublicEndpoint.is6 || (grant.localPublicEndpoint.v6[0] & 0xe0u) != 0x20u ||
+        (grant.peerPublicEndpoint.v6[0] & 0xe0u) != 0x20u ||
+        grant.localPublicEndpoint.equals(grant.peerPublicEndpoint) ||
+        (!grant.localWorker.machineUUID && grant.inboundPeerWorkers.empty()) ||
+        (grant.localWorker.machineUUID &&
+          !prodigyClusterPairCloudWorkersValid(Vector<ProdigyClusterPairCloudWorker>{grant.localWorker},
+              uint8_t(grant.localSitePrefix.network.v6[11]))) ||
+        (!grant.inboundPeerWorkers.empty() && !prodigyClusterPairCloudWorkersValid(grant.inboundPeerWorkers,
+            uint8_t(grant.peerSitePrefix.network.v6[11])))) return false;
+    for (uint32_t prior = 0; prior < grantIndex; ++prior)
+      if (projection.cloudWorkerGrants[prior].pairUUID == grant.pairUUID &&
+          projection.cloudWorkerGrants[prior].localGatewayMachineUUID == grant.localGatewayMachineUUID) return false;
+  }
+  return true;
 }
 
 static inline bool prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
@@ -11805,9 +12113,12 @@ static inline bool prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMa
     uint128_t localClusterUUID, uint128_t localMachineUUID)
 {
   if (localMachineUUID == 0 || projection.authorities.size() > 2 ||
+      (projection.protocolVersion >= projection.lastHopVersion && projection.targetMachineUUID != localMachineUUID) ||
       !prodigyCrossClusterMasqueGatewayAuthorityProjectionValid(projection, localClusterUUID)) return false;
   for (const auto& authority : projection.authorities)
     if (authority.localMachineUUID != localMachineUUID) return false;
+  for (const auto& grant : projection.cloudWorkerGrants)
+    if (grant.localWorker.machineUUID && grant.localWorker.machineUUID != localMachineUUID) return false;
   return true;
 }
 

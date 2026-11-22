@@ -343,6 +343,15 @@ public:
     (void)container;
   }
 
+  // Private cousin leases share the normal container overlay table. Its desired
+  // destinations come from the same session records that own their TCP grants.
+  virtual void deferStartupPairing(uint128_t, bool, const String&) {}
+  virtual bool hasPendingStartupPairings(uint128_t) const { return false; }
+
+  virtual void appendPrivateCousinOverlayKeys(uint128_t, uint128_t, Vector<uint32_t>&) const {}
+
+  virtual uint32_t readyPrivateOverlayInterfaceIndex() const { return 0; }
+
   virtual const SwitchboardOverlayRoutingConfig *overlayRoutingConfigForContainerNetworking(void) const
   {
     return nullptr;

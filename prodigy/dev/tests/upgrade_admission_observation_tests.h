@@ -436,8 +436,143 @@ static void testAdmittedUpdateRejectsUnfencedRequests(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+static void testAdmittedUpdateExpiredArtifactObservationRenewal(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing ring = {};
+  TestNeuron localNeuron = {};
+  localNeuron.uuid = uint128_t(0xA559);
+  String sourceDigest = {};
+  for (uint32_t index = 0; index < 64; ++index) sourceDigest.append('a');
+  localNeuron.setInstalledBundleDigestForTest(sourceDigest);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &localNeuron;
+  TestBrain brain = {};
+  brain.weAreMaster = true; brain.noMasterYet = false; brain.nBrains = 1;
+  brain.boottimens = 99; brain.brainConfig.clusterUUID = uint128_t(0xA55A);
+  brain.masterAuthorityRuntimeState.generation = 25;
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = 25;
+  Machine local = {};
+  local.uuid = localNeuron.uuid; local.isThisMachine = true; local.isBrain = true;
+  local.state = MachineState::healthy; local.runtimeReady = true;
+  brain.machines.insert(&local); brain.machinesByUUID.insert_or_assign(local.uuid, &local);
+  brain.persistedMachineInventoryUploaded.insert(local.uuid);
+  brain.persistedMachineStateUploadPlansByMachine.insert_or_assign(local.uuid, Vector<String>{});
+  ScopedSocketPair sockets = {};
+  Mothership mothership = {};
+  if (!suite.require(sockets.create(suite, "admitted_update_renewal_socket_pair"),
+                     "admitted_update_renewal_requires_socket_pair") ||
+      !suite.require((mothership.isFixedFile = true, mothership.fslot = sockets.adoptLeftIntoFixedFileSlot(),
+                      mothership.fslot >= 0 && brain.activateMothershipConnection(&mothership)),
+                     "admitted_update_renewal_activates_mothership"))
+  {
+    brain.machinesByUUID.erase(local.uuid); brain.machines.erase(&local); thisNeuron = previousNeuron;
+    return;
+  }
+
+  String target = "admitted-renewal-candidate"_ctv, targetDigest = {}, contractDigest = {}, hashFailure = {};
+  if (!suite.require(prodigyComputeSHA256Hex(target, targetDigest, &hashFailure),
+                     "admitted_update_renewal_hashes_target"))
+  {
+    brain.activeMotherships.erase(&mothership); brain.machinesByUUID.erase(local.uuid); brain.machines.erase(&local);
+    thisNeuron = previousNeuron;
+    return;
+  }
+  for (uint32_t index = 0; index < 64; ++index) contractDigest.append('c');
+  ProdigyAdmittedUpdateRequest external = {};
+  external.operationID.assignItoh(uint128_t(9)); external.sourceBundleSHA256 = sourceDigest;
+  external.targetBundleSHA256 = targetDigest; external.targetContractSHA256 = contractDigest;
+  external.requiredStagingBytes = 4096;
+  ProdigyUpgradeAdmissionReportRequest capacity = {};
+  capacity.operationID.assign(external.operationID); capacity.targetBundleSHA256.assign(targetDigest);
+  capacity.targetContractSHA256.assign(contractDigest); capacity.requiredStagingBytes = external.requiredStagingBytes;
+  brain.testUpgradeAdmissionCapacityAvailableBytes = external.requiredStagingBytes;
+  brain.beginUpgradeAdmissionObservation(&capacity);
+  for (uint32_t attempt = 0; attempt < 20 && !brain.upgradeAdmissionObservation.localCapacityMeasurementComplete; ++attempt)
+    ring.runFor(10);
+  MothershipUpgradeAdmissionReport report = {};
+  brain.collectUpgradeAdmissionReport(report);
+  if (!suite.require(report.observationComplete && report.stagingCapacityComplete,
+                     "admitted_update_renewal_fixture_has_complete_initial_observation"))
+  {
+    if (brain.artifactIO) { (void)quiesceArtifactIOForTest(brain.artifactIO.get()); brain.artifactIO.reset(); }
+    brain.activeMotherships.erase(&mothership); brain.machinesByUUID.erase(local.uuid); brain.machines.erase(&local);
+    thisNeuron = previousNeuron;
+    return;
+  }
+  external.authorityGeneration = report.authorityGeneration; external.masterUUID = report.masterUUID;
+  external.masterBootNs = report.masterBootNs; external.receiptVersion = report.observationReceiptVersion;
+  external.nonce = report.observationNonce;
+  String retryFrame = {};
+  Message::construct(retryFrame, MothershipTopic::updateProdigy, target);
+  auto pending = std::make_shared<Brain::PendingMothershipUpdateArtifact>();
+  pending->stream = &mothership; pending->streamIncarnation = mothership.connectionIncarnation;
+  pending->authorityEpoch = brain.masterAuthorityEpoch; pending->requestFrame = retryFrame;
+  pending->admitted = true; pending->admittedRequest = external;
+  pending->phase = Brain::PendingMothershipUpdateArtifact::Phase::preparing;
+  brain.pendingMothershipUpdateArtifact = pending;
+  if (!suite.require(brain.capturePendingAdmittedUpdateCohort(*pending),
+                     "admitted_update_renewal_captures_accepted_complete_authority"))
+  {
+    brain.pendingMothershipUpdateArtifact.reset();
+    if (brain.artifactIO) { (void)quiesceArtifactIOForTest(brain.artifactIO.get()); brain.artifactIO.reset(); }
+    brain.activeMotherships.erase(&mothership); brain.machinesByUUID.erase(local.uuid); brain.machines.erase(&local);
+    thisNeuron = previousNeuron;
+    return;
+  }
+
+  const uint64_t acceptedReceipt = external.receiptVersion, acceptedNonce = external.nonce;
+  brain.upgradeAdmissionObservation.requestedAtMs = Time::msSinceBoot() - 30'001;
+  suite.expect(brain.beginPendingAdmittedUpdateObservationRenewal(pending) &&
+                   pending->admissionObservationRenewalPending,
+               "admitted_update_expired_prepared_artifact_starts_same_authority_renewal");
+  for (uint32_t attempt = 0; attempt < 20 && brain.upgradeAdmissionObservation.localCapacityMeasurementComplete == false; ++attempt)
+    ring.runFor(10);
+  brain.reconcilePendingAdmittedUpdateObservationRenewal();
+  suite.expect(brain.pendingMothershipUpdateArtifact == pending &&
+                   !pending->admissionObservationRenewalPending &&
+                   pending->admittedRequest.receiptVersion != acceptedReceipt &&
+                   pending->admittedRequest.nonce != acceptedNonce &&
+                   !brain.admittedUpdateObservationIsCurrent(external),
+               "admitted_update_same_complete_authority_renews_pending_artifact_without_external_replay");
+
+  MothershipUpgradeAdmissionReport changedPeer = {};
+  brain.collectUpgradeAdmissionReport(changedPeer);
+  changedPeer.commissionedBrainCount += 1;
+  suite.expect(!brain.pendingAdmittedUpdateCohortMatches(*pending, changedPeer),
+               "admitted_update_renewal_rejects_changed_commissioned_peer_cohort");
+
+  auto capacityPending = std::make_shared<Brain::PendingMothershipUpdateArtifact>();
+  capacityPending->stream = &mothership;
+  capacityPending->streamIncarnation = mothership.connectionIncarnation;
+  capacityPending->authorityEpoch = brain.masterAuthorityEpoch;
+  capacityPending->requestFrame = retryFrame;
+  capacityPending->admitted = true;
+  capacityPending->admittedRequest = pending->admittedRequest;
+  capacityPending->phase = Brain::PendingMothershipUpdateArtifact::Phase::preparing;
+  brain.pendingMothershipUpdateArtifact = capacityPending;
+  suite.expect(brain.capturePendingAdmittedUpdateCohort(*capacityPending),
+               "admitted_update_renewal_capacity_fixture_recaptures_current_authority");
+  brain.upgradeAdmissionObservation.requestedAtMs = Time::msSinceBoot() - 30'001;
+  brain.testUpgradeAdmissionCapacityAvailableBytes = 0;
+  suite.expect(brain.beginPendingAdmittedUpdateObservationRenewal(capacityPending),
+               "admitted_update_renewal_starts_capacity_recheck");
+  for (uint32_t attempt = 0; attempt < 20 && !brain.upgradeAdmissionObservation.localCapacityMeasurementComplete; ++attempt)
+    ring.runFor(10);
+  brain.reconcilePendingAdmittedUpdateObservationRenewal();
+  capacityPending->admissionRenewalDeadlineMs = 0;
+  brain.reconcilePendingAdmittedUpdateObservationRenewal();
+  suite.expect(brain.pendingMothershipUpdateArtifact == nullptr,
+               "admitted_update_renewal_capacity_loss_never_continues_pending_artifact");
+
+  if (brain.artifactIO) { (void)quiesceArtifactIOForTest(brain.artifactIO.get()); brain.artifactIO.reset(); }
+  brain.activeMotherships.erase(&mothership); brain.machinesByUUID.erase(local.uuid); brain.machines.erase(&local);
+  thisNeuron = previousNeuron;
+}
+
 static void testAdmittedUpdateCanonicalOperationPassesFreshFence(TestSuite& suite)
 {
+  testAdmittedUpdateExpiredArtifactObservationRenewal(suite);
   ScopedAsyncMothershipRing ring = {};
   TestNeuron localNeuron = {};
   localNeuron.uuid = uint128_t(0xA552);

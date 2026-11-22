@@ -3032,6 +3032,15 @@ public:
     return bpf_router;
   }
 
+  bool primaryBoundaryRouterAttached(void) const
+  {
+    const uint32_t expected = kernelProgramID(bpf_router);
+    if (expected == 0 || eth.ifidx == 0) return false;
+    uint32_t programID = 0;
+    return (bpf_xdp_query_id(eth.ifidx, XDP_FLAGS_DRV_MODE, &programID) == 0 && programID == expected) ||
+           (bpf_xdp_query_id(eth.ifidx, XDP_FLAGS_SKB_MODE, &programID) == 0 && programID == expected);
+  }
+
   bool setPrivateBGPBoundaryConsumer(bool required)
   {
     privateBGPBoundaryConsumer = required;
@@ -3118,6 +3127,33 @@ public:
     syncOwnedRoutablePrefixMaps();
 
     maybeDetachBoundaryRouter();
+  }
+
+  void confirmedOrdinaryRoutableSubnets(Vector<IPPrefix>& confirmed) const
+  {
+    confirmed.clear();
+    if (!primaryBoundaryRouterAttached()) return;
+    for (const DistributableExternalSubnet& subnet : routableSubnets)
+    {
+      if (subnet.usage == ExternalSubnetUsage::interCluster || subnet.kind != RoutablePrefixKind::BGP ||
+          subnet.routing != ExternalSubnetRouting::switchboardBGP || subnet.ingressScope != RoutableIngressScope::switchboardFleet ||
+          subnet.machineUUID) continue;
+      const auto& delivery = distributableExternalSubnetSwitchboardSubnet(subnet);
+      bool installed;
+      if (delivery.network.is6)
+      {
+        const auto key = switchboardMakeOwnedRoutablePrefix6Key(delivery);
+        installed = std::any_of(installedOwnedRoutablePrefixes6.begin(), installedOwnedRoutablePrefixes6.end(),
+            [&](const auto& candidate) { return switchboardOwnedRoutablePrefix6Equals(candidate, key); });
+      }
+      else
+      {
+        const auto key = switchboardMakeOwnedRoutablePrefix4Key(delivery);
+        installed = std::any_of(installedOwnedRoutablePrefixes4.begin(), installedOwnedRoutablePrefixes4.end(),
+            [&](const auto& candidate) { return switchboardOwnedRoutablePrefix4Equals(candidate, key); });
+      }
+      if (installed) confirmed.push_back(subnet.subnet);
+    }
   }
 
   void setHostedIngressPrefixes(const Vector<IPPrefix>& desiredPrefixes)

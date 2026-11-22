@@ -129,6 +129,7 @@ int main(void)
   request.masterBootNs = 8;
   request.semanticObservationSHA256 = digest('1');
   request.approvedPath = 1;
+  request.runtimeBPFInventoryIdentical = true;
   request.observationReceiptVersion = 1;
   request.observationReportSHA256 = digest('2');
   request.plannerInputSHA256 = digest('3');
@@ -137,6 +138,16 @@ int main(void)
   MothershipUpgradeAdmissionRecord recorded = {};
   bool resumed = false;
   String failure = {};
+  // Mixed site releases are valid: records are keyed by the site identity and
+  // immutable digest, not by the controller's current bootstrap artifact.
+  MothershipClusterApprovedBundleReceipt bundleReceipt = {};
+  assert(registry.recordApprovedClusterBundle(uint128_t(0xA11), digest('9'), 1234, &failure));
+  assert(registry.recordApprovedClusterBundle(uint128_t(0xA11), digest('9'), 1234, &failure));
+  assert(registry.loadApprovedClusterBundle(uint128_t(0xA11), digest('9'), bundleReceipt, &failure));
+  assert(bundleReceipt.bundleBytes == 1234 && bundleReceipt.bundleSHA256 == digest('9'));
+  assert(!registry.recordApprovedClusterBundle(uint128_t(0xA11), digest('9'), 1235, &failure));
+  assert(failure == "approved cluster bundle receipt conflicts with immutable digest"_ctv);
+  assert(!registry.loadApprovedClusterBundle(uint128_t(0xA12), digest('9'), bundleReceipt, &failure));
   if (!registry.recordUpgradeAdmission(request, recorded, resumed, &failure)) {
     std::fprintf(stderr,"initial upgrade admission failure: %s\n",failure.c_str()); assert(false);
   }
@@ -159,6 +170,21 @@ int main(void)
   assert(registry.loadUpgradeAdmission(request.clusterUUID, request.operationID, loaded, &failure));
   assert(loaded.semanticObservationSHA256 == request.semanticObservationSHA256 &&
          loaded.authorityGeneration == request.authorityGeneration && loaded.masterUUID == request.masterUUID);
+  assert(loaded.version == 4 && loaded.runtimeBPFInventoryIdentical);
+  MothershipUpgradeAdmissionRecord missingInventory = request;
+  missingInventory.runtimeBPFInventoryIdentical = false;
+  assert(!registry.recordUpgradeAdmission(missingInventory, recorded, resumed, &failure));
+  MothershipUpgradeAdmissionRecord legacy = request;
+  legacy.version = 3;
+  String legacyBytes;
+  assert(BitseryEngine::serialize(legacyBytes, legacy));
+  MothershipUpgradeAdmissionRecord decodedLegacy;
+  assert(BitseryEngine::deserializeSafe(legacyBytes, decodedLegacy));
+  assert(decodedLegacy.version == 3 && !decodedLegacy.runtimeBPFInventoryIdentical);
+  assert(decodedLegacy.eligible && decodedLegacy.targetBundleSHA256 == request.targetBundleSHA256);
+  assert(registry.upgradeAdmissionRequestIdentityMatches(decodedLegacy, request));
+  decodedLegacy.sourceBundleSHA256 = digest('7');
+  assert(!registry.upgradeAdmissionRequestIdentityMatches(decodedLegacy, request));
   request.targetBundleSHA256 = digest('6');
   assert(!registry.recordUpgradeAdmission(request, recorded, resumed, &failure));
   assert(failure == "upgrade admission operation identity conflicts with existing immutable record"_ctv);

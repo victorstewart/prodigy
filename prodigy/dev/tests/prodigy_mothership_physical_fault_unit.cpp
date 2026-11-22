@@ -57,6 +57,21 @@ int main(void)
   const auto mothershipSource = sourceRoot / "mothership" / "mothership.cpp";
   std::ifstream sourceFile(mothershipSource);
   const std::string source((std::istreambuf_iterator<char>(sourceFile)), std::istreambuf_iterator<char>());
+  const size_t nativeSecretReceipt = source.find("crossClusterPrivateBGPSecretReceiptAcknowledged");
+  const size_t nativeSecretDelivery = source.find(
+      "if (authority.transport == CrossClusterGatewayTransport::ipv6InIpv6)", nativeSecretReceipt);
+  const size_t nativeSecretRetry = source.find("for (unsigned attempt = 0; attempt < 30", nativeSecretDelivery);
+  const size_t nativePrefixAck = source.find("response.privateBGPPendingReceipt.localSitePrefixAnnounced", nativeSecretReceipt);
+  const size_t nativeBilateralReadiness = source.find(
+      "return waitForCrossClusterMasqueGatewayReadiness(site, gateway, failure);", nativeSecretRetry);
+  suite.expect(nativeSecretReceipt != std::string::npos && nativeSecretDelivery != std::string::npos &&
+                   nativeSecretRetry != std::string::npos && nativePrefixAck != std::string::npos &&
+                   nativeBilateralReadiness != std::string::npos && nativeSecretReceipt < nativeSecretDelivery &&
+                   nativeSecretDelivery < nativeSecretRetry && nativeSecretRetry < nativeBilateralReadiness &&
+                   source.find("response.privateBGPPendingFound") != std::string::npos &&
+                   source.find("if (!localAcknowledged) localSent = installSecret(local, authority);") != std::string::npos &&
+                   source.find("if (!peerAcknowledged) peerSent = installSecret(*peer, reciprocal);") != std::string::npos,
+               "native_private_bgp_secret_delivery_waits_for_exact_neuron_socket_receipt_before_bilateral_routing");
   suite.expect(source.find("exactUDPLinkNetdev") != std::string::npos &&
                    source.find("exactUDPHubport") != std::string::npos &&
                    source.find("hubport,id=clusterlan,hubid=0") != std::string::npos &&

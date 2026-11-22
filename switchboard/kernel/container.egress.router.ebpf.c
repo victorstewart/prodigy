@@ -3,7 +3,47 @@
 
 #include <switchboard/kernel/egress.routing.h>
 #include <switchboard/kernel/container.egress.policy.h>
+#include <switchboard/kernel/overlay.egress.device.h>
 #include <switchboard/kernel/portal.routing.h>
+
+__attribute__((__always_inline__)) static inline bool switchboardPrivateDirectLinkLocalRouteMatches(
+    struct ethhdr *eth, void *end, struct ipv6hdr *outer)
+{
+  if ((void *)(outer + 2) > end || outer->nexthdr != IPPROTO_IPV6 ||
+      outer->saddr.s6_addr[0] != 0xfe || (outer->saddr.s6_addr[1] & 0xc0) != 0x80 ||
+      outer->daddr.s6_addr[0] != 0xfe || (outer->daddr.s6_addr[1] & 0xc0) != 0x80) return false;
+  struct ipv6hdr *inner = outer + 1;
+  if (!switchboardContainerNetworkPrefixMatchesIPv6(inner->saddr.s6_addr) ||
+      !switchboardContainerNetworkPrefixMatchesIPv6(inner->daddr.s6_addr)) return false;
+  struct switchboard_overlay_machine_route_key key = {};
+  if (!overlayRouteKeyFromIPv6(inner->daddr.s6_addr32, &key)) return false;
+  struct switchboard_overlay_machine_route *route = lookupOverlayMachineRouteByFragment(key.fragment);
+  return route != NULL && route->family == SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 &&
+      route->use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_DIRECT_MAC &&
+      bpf_memcmp(outer->saddr.s6_addr, route->source6, sizeof(route->source6)) == 0 &&
+      bpf_memcmp(outer->daddr.s6_addr, route->next_hop6, sizeof(route->next_hop6)) == 0 &&
+      bpf_memcmp(eth->h_dest, route->next_hop_mac, sizeof(route->next_hop_mac)) == 0;
+}
+
+// Runs on the host endpoint after NETKIT_PASS. The peer only creates this
+// marker after the same exact link-local direct route has passed this check.
+// This hook repeats the proof before choosing the physical device, so a mark
+// from untrusted traffic cannot authorize transit.
+SEC("tcx/ingress")
+int ct_link_ingress(struct __sk_buff *skb)
+{
+  if (skb->mark != SWITCHBOARD_OVERLAY_DIRECT_EGRESS_SKB_MARK) return TC_ACT_OK;
+  skb->mark = 0;
+  void *end = (void *)(long)skb->data_end;
+  struct ethhdr *eth = (void *)(long)skb->data;
+  if ((void *)(eth + 1) > end || eth->h_proto != BE_ETH_P_IPV6) return TC_ACT_SHOT;
+  struct ipv6hdr *outer = (void *)(eth + 1);
+  if (!switchboardPrivateDirectLinkLocalRouteMatches(eth, end, outer)) return TC_ACT_SHOT;
+  struct switchboard_overlay_egress_device6_value *egress = overlayEgressDevice6Lookup(outer->saddr.s6_addr);
+  if (egress == NULL || !egress->ifindex) return TC_ACT_SHOT;
+  bpf_memcpy(eth->h_source, egress->source_mac, ETH_ALEN);
+  return bpf_redirect(egress->ifindex, 0);
+}
 
 __attribute__((__always_inline__)) static inline bool containerMasqueGatewayRemoteTransitIPv6(
     struct ipv6hdr *ip6h, void *data_end)
@@ -485,6 +525,15 @@ forward_to_host: ;
   int outbound_action = switchboardRouteOutboundEthFrame(skb, eth, data_end);
   if (outbound_action == TC_ACT_REDIRECT) return NETKIT_REDIRECT;
   if (outbound_action != TC_ACT_OK) return NETKIT_DROP;
+
+  data_end = (void *)(long)skb->data_end;
+  eth = (struct ethhdr *)(long)skb->data;
+  if ((void *)(eth + 1) > data_end) return NETKIT_DROP;
+  // Only the ordinary private, direct, link-local route crosses this handoff.
+  // Routed ULA/global paths retain their established host-stack behavior.
+  if (eth->h_proto == BE_ETH_P_IPV6 &&
+      switchboardPrivateDirectLinkLocalRouteMatches(eth, data_end, (struct ipv6hdr *)(eth + 1)))
+    skb->mark = SWITCHBOARD_OVERLAY_DIRECT_EGRESS_SKB_MARK;
 
   // L3 netkit packets carry only a synthetic Ethernet placeholder, so a
   // direct bpf_redirect() to a MAC device is rejected by skb_do_redirect().

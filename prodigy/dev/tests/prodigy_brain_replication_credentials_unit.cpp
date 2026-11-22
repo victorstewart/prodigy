@@ -1614,6 +1614,39 @@ public:
     return withdrawCrossClusterPrivateBGPSecret(scope);
   }
 
+  bool overlayRoutingProgramsConvergedForTest(void)
+  {
+    return syncOverlayRoutingPrograms();
+  }
+
+  bool switchboardBoundaryRouterPresentForTest(void) const
+  {
+    return switchboard != nullptr && switchboard->boundaryRouterProgram() != nullptr;
+  }
+
+  void markPrivateBGPFallbackPreviouslyProgrammedForTest(uint128_t pairUUID)
+  {
+    auto *runtime = crossClusterMasqueGatewayRuntimeForPair(pairUUID);
+    if (runtime != nullptr)
+    {
+      runtime->privateBGPFallbackInstalled = true;
+      runtime->privateBGPFallbackProgrammed = true;
+    }
+  }
+
+  bool privateBGPFallbackRemovalPendingForTest(uint128_t pairUUID)
+  {
+    const auto *runtime = crossClusterMasqueGatewayRuntimeForPair(pairUUID);
+    return runtime != nullptr && runtime->privateBGPFallbackRemovalPending;
+  }
+
+  bool subtractRetainedOverlayCandidateForTest(switchboard_overlay_site_route_set& routes,
+                                               const switchboard_overlay_machine_route& candidate,
+                                               bool& changed)
+  {
+    return subtractOverlaySiteRouteCandidate(routes, candidate, changed);
+  }
+
   bool advancePrivateBGPStartupRetryAuthorityForTest(CrossClusterMasqueGatewayAuthority authority)
   {
     return reconcileCrossClusterMasqueGatewayAuthority(authority);
@@ -2601,6 +2634,16 @@ public:
   {
     uint8_t *start = payload.data();
     queuePendingPairing(pendingSubscriptionPairings, containerUUID, start, start + payload.size());
+  }
+
+  void cancelPendingAdvertisementActivationForTest(uint128_t containerUUID, uint128_t secret, uint128_t address, uint64_t service)
+  {
+    cancelPendingPairingActivation(pendingAdvertisementPairings, containerUUID, true, secret, address, service);
+  }
+
+  void cancelPendingSubscriptionActivationForTest(uint128_t containerUUID, uint128_t secret, uint128_t address, uint64_t service)
+  {
+    cancelPendingPairingActivation(pendingSubscriptionPairings, containerUUID, false, secret, address, service);
   }
 
   void queuePendingCredentialRefreshPayloadForTest(uint128_t containerUUID, uint32_t limitPerContainer, const String& payload)
@@ -12253,7 +12296,9 @@ static void testMachineSchemaMutationsQueueRuntimeStateReplication(TestSuite& su
 
       uint8_t *args = queued->args;
       String serialized = {};
-      Message::extractToStringView(args, serialized);
+      String view = {};
+      Message::extractToStringView(args, view);
+      serialized.assign(view);
 
       ProdigyMasterAuthorityRuntimeState decoded = {};
       if (deserializeMasterAuthorityTransition(serialized, decoded))
@@ -21344,6 +21389,165 @@ static void testMasterAuthorityHeartbeatRetriesCurrentDurableTransition(TestSuit
   thisNeuron = previousNeuron;
 }
 
+static void testMasterAuthorityPersistenceRetryReplaysCapturedRevisionAfterBackpressure(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  TestNeuron masterSelf = {};
+  masterSelf.uuid = uint128_t(0x76'1001);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &masterSelf;
+
+  TestBrain master = {};
+  master.weAreMaster = true;
+  master.noMasterYet = false;
+  master.nBrains = 2;
+  master.boottimens = 76'101;
+  master.brainConfig.clusterUUID = uint128_t(0x76'10ff);
+  master.masterAuthorityRuntimeState.generation = 73;
+  master.masterAuthorityRuntimeStateDurable = true;
+  master.durableMasterAuthorityRuntimeStateGeneration = 73;
+
+  TestNeuron followerSelf = {};
+  followerSelf.uuid = uint128_t(0x76'1002);
+  BrainView follower = {};
+  follower.uuid = followerSelf.uuid;
+  follower.boottimens = 76'102;
+  follower.ioGeneration = 2;
+  follower.transportEpoch = 2;
+  follower.connected = true;
+  follower.isFixedFile = true;
+  follower.fslot = 76;
+  follower.registrationFresh = true;
+  follower.existingMasterUUID = masterSelf.uuid;
+  follower.pendingSend = true;
+  master.brains.insert(&follower);
+
+  TestBrain receiver = {};
+  receiver.asyncMasterAuthorityPersistence = true;
+  receiver.holdRuntimePersistence = true;
+  receiver.boottimens = follower.boottimens;
+  BrainView receiverMaster = {};
+  authorizeMasterPeerForTest(receiver, receiverMaster, 77, masterSelf.uuid, master.boottimens);
+  receiverMaster.ioGeneration = 2;
+  receiverMaster.transportEpoch = 2;
+  receiverMaster.pendingSend = true;
+  receiver.brains.insert(&receiverMaster);
+
+  auto extractAuthority = [](BrainView& peer, String& serialized) {
+    bool found = false;
+    forEachMessageInBuffer(peer.wBuffer, [&](Message *message) {
+      if (BrainTopic(message->topic) != BrainTopic::replicateMasterAuthorityState || found) return;
+      uint8_t *args = message->args;
+      String view = {};
+      Message::extractToStringView(args, view);
+      serialized.assign(view);
+      found = true;
+    });
+    return found;
+  };
+  auto extractAcknowledgement = [](BrainView& peer,
+                                   ProdigyMasterAuthorityStateTransitionAck& acknowledgement) {
+    bool found = false;
+    forEachMessageInBuffer(peer.wBuffer, [&](Message *message) {
+      if (BrainTopic(message->topic) != BrainTopic::replicateMasterAuthorityState || found) return;
+      uint8_t *args = message->args;
+      String encoded = {};
+      Message::extractToStringView(args, encoded);
+      found = BitseryEngine::deserializeSafe(encoded, acknowledgement);
+    });
+    return found;
+  };
+  auto deliverAndAcknowledge = [&](const String& serialized, bool acknowledgeMaster) {
+    String frame = {};
+    thisNeuron = &followerSelf;
+    receiver.brainHandler(&receiverMaster,
+        buildBrainMessage(frame, BrainTopic::replicateMasterAuthorityState, serialized));
+    if (receiver.pendingRuntimePersistence.size() > 1) return false;
+    if (receiver.pendingRuntimePersistence.size() == 1)
+    {
+      receiver.finishRuntimePersistence(true);
+    }
+    ProdigyMasterAuthorityStateTransitionAck acknowledgement = {};
+    if (!extractAcknowledgement(receiverMaster, acknowledgement)) return false;
+    thisNeuron = &masterSelf;
+    if (acknowledgeMaster)
+    {
+      master.acknowledgeMasterAuthorityTransition(&follower, acknowledgement);
+    }
+    receiverMaster.wBuffer.clear();
+    receiverMaster.clearQueuedSendBytes();
+    receiverMaster.pendingSend = true;
+    return true;
+  };
+
+  master.queueMasterAuthorityRuntimeStateReplication();
+  String firstSerialized = {};
+  suite.require(extractAuthority(follower, firstSerialized) &&
+                    deliverAndAcknowledge(firstSerialized, false) &&
+                    receiver.masterAuthorityRuntimeState.generation == 73,
+                "authority_persistence_retry_follower_applies_initial_revision_before_lost_ack");
+  follower.wBuffer.clear();
+  follower.clearQueuedSendBytes();
+  follower.pendingSend = true;
+
+  // The changed live field has no revision until its own normal owner commits
+  // it. A rejected non-advancing write must retry the captured revision 73,
+  // rather than turn it into conflicting same-generation authority content.
+  master.hasCompletedInitialMasterElection = true;
+  master.holdRuntimePersistence = true;
+  master.persistSucceeds = false;
+  master.commitMasterAuthorityStateChangeAsync({}, false);
+  master.finishRuntimePersistence(false);
+  master.persistSucceeds = true;
+  master.retryMasterAuthorityRuntimeStatePersistence();
+  suite.require(master.masterAuthorityRuntimeState.generation == 73 &&
+                    master.masterAuthorityPersistencePending == 1,
+                "authority_persistence_retry_keeps_captured_generation_after_rejected_write");
+
+  String backpressureFailure = {};
+  suite.require(follower.artifacts.reserveOutbound(
+                    BrainBase::brainPeerReplicationBufferedBytesLimit, &backpressureFailure) &&
+                    master.brainPeerBufferedBytes(&follower) ==
+                        BrainBase::brainPeerReplicationBufferedBytesLimit,
+                "authority_persistence_retry_sets_valid_busy_peer_backpressure");
+  uint32_t authorityFramesBefore = 0;
+  forEachMessageInBuffer(follower.wBuffer, [&](Message *message) {
+    authorityFramesBefore +=
+        BrainTopic(message->topic) == BrainTopic::replicateMasterAuthorityState;
+  });
+  master.finishRuntimePersistence(true);
+  uint32_t authorityFramesAfter = 0;
+  forEachMessageInBuffer(follower.wBuffer, [&](Message *message) {
+    authorityFramesAfter +=
+        BrainTopic(message->topic) == BrainTopic::replicateMasterAuthorityState;
+  });
+  suite.expect(authorityFramesAfter == authorityFramesBefore &&
+                   master.brainPeerBufferedBytes(&follower) ==
+                       BrainBase::brainPeerReplicationBufferedBytesLimit,
+               "authority_persistence_retry_does_not_emit_new_revision_to_busy_peer");
+  follower.artifacts.discardOutboundReservation(
+      BrainBase::brainPeerReplicationBufferedBytesLimit);
+  follower.clearQueuedSendBytes();
+  follower.pendingSend = true;
+  master.queueMasterAuthorityRuntimeStateReplication(true);
+
+  String retriedSerialized = {};
+  const bool replayed = extractAuthority(follower, retriedSerialized);
+  const bool acknowledged = replayed && deliverAndAcknowledge(retriedSerialized, true);
+  suite.expect(replayed, "authority_persistence_retry_drained_peer_replays_captured_revision");
+  suite.expect(replayed && retriedSerialized.equals(firstSerialized),
+               "authority_persistence_retry_drained_peer_keeps_captured_bytes");
+  suite.expect(acknowledged && receiver.masterAuthorityRuntimeState.generation == 73 &&
+                   receiver.masterAuthorityRuntimeState.hasCompletedInitialMasterElection == false,
+               "authority_persistence_retry_follower_applies_captured_revision");
+  suite.expect(acknowledged && master.masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers(),
+               "authority_persistence_retry_sender_accepts_follower_ack");
+
+  receiver.brains.erase(&receiverMaster);
+  master.brains.erase(&follower);
+  thisNeuron = previousNeuron;
+}
+
 static void testMasterAuthorityPersistenceRetryAfterRejectedReceipt(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -24009,6 +24213,8 @@ static void testNeuronOverlayRefreshReconcilesUsablePrivateBGPFallback(TestSuite
       NeuronTopic::configureSwitchboardOverlayRoutes, encoded));
   suite.expect(!neuron.privateBGPFallbackPresentForTest(authority.pairUUID),
                "overlay_refresh_withdraws_unusable_private_bgp_site_fallback");
+  suite.expect(neuron.privateBGPFallbackRemovalPendingForTest(authority.pairUUID),
+               "overlay_refresh_path_loss_retains_private_bgp_removal_fence_without_map_confirmation");
   neuron.clearOverlayRefreshPrivateBGPFixtureForTest(authority.pairUUID);
   Vault::secureClearString(credential);
 }
@@ -24313,6 +24519,29 @@ static void testPrivateBGPStartupRetryFences(TestSuite& suite)
   {
     ScopedRing ring = {};
     TestNeuron neuron = {};
+    neuron.ensureSwitchboardForTest();
+    const bool unrelatedGlobalUnavailable = !neuron.overlayRoutingProgramsConvergedForTest();
+    const bool scheduled = schedule(neuron);
+    const bool withdrawn = neuron.withdrawPrivateBGPStartupRetrySecretForTest(authority.pairUUID);
+    suite.expect(unrelatedGlobalUnavailable && scheduled && withdrawn &&
+                     !neuron.privateBGPStartupRetryPendingForTest(authority.pairUUID) &&
+                     !neuron.switchboardBoundaryRouterPresentForTest(),
+                 "private_bgp_never_programmed_withdrawal_does_not_require_detached_boundary_router");
+  }
+  {
+    ScopedRing ring = {};
+    TestNeuron neuron = {};
+    neuron.ensureSwitchboardForTest();
+    const bool scheduled = schedule(neuron);
+    neuron.markPrivateBGPFallbackPreviouslyProgrammedForTest(authority.pairUUID);
+    const bool withdrawn = neuron.withdrawPrivateBGPStartupRetrySecretForTest(authority.pairUUID);
+    suite.expect(scheduled && !withdrawn &&
+                     neuron.privateBGPFallbackRemovalPendingForTest(authority.pairUUID),
+                 "private_bgp_previously_programmed_withdrawal_requires_route_removal_confirmation");
+  }
+  {
+    ScopedRing ring = {};
+    TestNeuron neuron = {};
     const bool scheduled = schedule(neuron);
     auto nextAuthority = authority;
     nextAuthority.generation += 1;
@@ -24330,6 +24559,34 @@ static void testPrivateBGPStartupRetryFences(TestSuite& suite)
     suite.expect(scheduled && faulted && !neuron.privateBGPStartupRetryPendingForTest(authority.pairUUID),
                  "private_bgp_startup_retry_fault_fence_cancels_pending_retry");
   }
+}
+
+static void testRetainedOverlaySiteCandidateRemoval(TestSuite& suite)
+{
+  TestNeuron neuron = {};
+  switchboard_overlay_machine_route stale = {};
+  stale.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+  stale.use_gateway_mac = 1;
+  stale.next_hop6[0] = 0x20; stale.next_hop6[15] = 3;
+  stale.source6[0] = 0x20; stale.source6[15] = 2;
+  stale.next_hop_mac[0] = 2;
+  switchboard_overlay_machine_route retained = stale;
+  retained.next_hop6[15] = 4;
+  retained.source6[15] = 5;
+  retained.next_hop_mac[5] = 7;
+  switchboard_overlay_site_route_set routes = {};
+  routes.version = SWITCHBOARD_OVERLAY_SITE_ROUTE_SET_VERSION;
+  routes.count = 2;
+  routes.candidates[0] = stale;
+  routes.candidates[1] = retained;
+  bool changed = false;
+  suite.expect(neuron.subtractRetainedOverlayCandidateForTest(routes, stale, changed) && changed &&
+                   routes.count == 1 && switchboardOverlayMachineRouteEquals(routes.candidates[0], retained),
+               "retained_overlay_site_candidate_removal_subtracts_only_exact_orphan");
+  changed = true;
+  suite.expect(neuron.subtractRetainedOverlayCandidateForTest(routes, stale, changed) && !changed &&
+                   routes.count == 1 && switchboardOverlayMachineRouteEquals(routes.candidates[0], retained),
+               "retained_overlay_site_candidate_removal_keeps_nonmatching_candidate");
 }
 
 static void testGatewayReadinessReplayAfterCompleteStateUpload(TestSuite& suite)
@@ -25243,6 +25500,41 @@ static void testNeuronPendingReplayHelpers(TestSuite& suite)
   neuron.queuePendingSubscriptionPayloadForTest(container.plan.uuid, "broken"_ctv);
   neuron.queuePendingSubscriptionPayloadForTest(container.plan.uuid, subscriptionPayload);
   suite.expect(neuron.pendingSubscriptionPayloadCountForTest(container.plan.uuid) == 2, "neuron_pending_replay_queues_subscription_payloads");
+
+  // Model pairings arriving before their route-table entry.  The later exact
+  // teardown must remove only its deferred capability; a second pairing stays
+  // queued and is the only one applied once forwarding becomes ready.
+  Container delayed = {};
+  delayed.plan.uuid = uint128_t(0x7110);
+  neuron.registerContainerForTest(&delayed);
+  String staleAdvertisement = {}, retainedAdvertisement = {};
+  suite.expect(ProdigyWire::serializeAdvertisementPairingPayload(staleAdvertisement, uint128_t(0xa111), uint128_t(0xa222),
+      uint64_t(0xa333), uint16_t(62'022), true) &&
+      ProdigyWire::serializeAdvertisementPairingPayload(retainedAdvertisement, uint128_t(0xb111), uint128_t(0xb222),
+      uint64_t(0xb333), uint16_t(62'022), true), "neuron_pending_route_order_serializes_advertisement_pairings");
+  neuron.queuePendingAdvertisementPayloadForTest(delayed.plan.uuid, staleAdvertisement);
+  neuron.queuePendingAdvertisementPayloadForTest(delayed.plan.uuid, retainedAdvertisement);
+  neuron.cancelPendingAdvertisementActivationForTest(delayed.plan.uuid, uint128_t(0xa111), uint128_t(0xdead), uint64_t(0xa333));
+  suite.expect(neuron.pendingAdvertisementPayloadCountForTest(delayed.plan.uuid) == 1,
+      "neuron_pending_route_order_teardown_cancels_only_exact_stale_advertisement");
+
+  String staleSubscription = {}, retainedSubscription = {};
+  suite.expect(ProdigyWire::serializeSubscriptionPairingPayload(staleSubscription, uint128_t(0xc111), uint128_t(0xc222),
+      uint64_t(0xc333), uint16_t(9443), uint16_t(62'022), true) &&
+      ProdigyWire::serializeSubscriptionPairingPayload(retainedSubscription, uint128_t(0xd111), uint128_t(0xd222),
+      uint64_t(0xd333), uint16_t(10443), uint16_t(62'022), true), "neuron_pending_route_order_serializes_subscription_pairings");
+  neuron.queuePendingSubscriptionPayloadForTest(delayed.plan.uuid, staleSubscription);
+  neuron.queuePendingSubscriptionPayloadForTest(delayed.plan.uuid, retainedSubscription);
+  neuron.cancelPendingSubscriptionActivationForTest(delayed.plan.uuid, uint128_t(0xc111), uint128_t(0xdead), uint64_t(0xc333));
+  suite.expect(neuron.pendingSubscriptionPayloadCountForTest(delayed.plan.uuid) == 1,
+      "neuron_pending_route_order_teardown_cancels_only_exact_stale_subscription");
+  neuron.applyPendingPairingsForTest(&delayed);
+  suite.expect(delayed.plan.advertisementPairings.hasEntryFor(uint64_t(0xb333), AdvertisementPairing(uint128_t(0xb111), uint128_t(0xb222), uint64_t(0xb333))) &&
+      !delayed.plan.advertisementPairings.hasEntryFor(uint64_t(0xa333), AdvertisementPairing(uint128_t(0xa111), uint128_t(0xa222), uint64_t(0xa333))),
+      "neuron_pending_route_order_stale_advertisement_never_resurrects");
+  suite.expect(delayed.plan.subscriptionPairings.hasEntryFor(uint64_t(0xd333), SubscriptionPairing(uint128_t(0xd111), uint128_t(0xd222), uint64_t(0xd333), uint16_t(10443))) &&
+      !delayed.plan.subscriptionPairings.hasEntryFor(uint64_t(0xc333), SubscriptionPairing(uint128_t(0xc111), uint128_t(0xc222), uint64_t(0xc333), uint16_t(9443))),
+      "neuron_pending_route_order_second_active_pairing_survives_exact_teardown");
 
   const uint128_t overflowContainerUUID = uint128_t(0x7109);
   neuron.queuePendingCredentialRefreshPayloadForTest(overflowContainerUUID, 2, "first"_ctv);
@@ -37447,6 +37739,63 @@ static void testCompletedLocalRecoveryWitnessSupersedesNewerAuthority(TestSuite&
                  "completed_local_recovery_witness_requires_incoming_local_witness");
   }
 
+
+  // On ORD the former master had already executed its old installed bundle.
+  // Its last durable record still contained every follower's relinquish receipt.
+  auto nextUpgradeAfterHandoff = [&](const char *name, auto alter, bool expectAccepted) {
+    TestBrain follower = {};
+    initializeOldWitness(follower);
+    follower.updateSelfWorkerFailure.clear();
+    const uint128_t secondPeer = 0x5219a003;
+    auto incoming = makeIncoming(15, newDigest);
+    ProdigyPersistentUpdateSelfMachineRecoveryWitness third = {};
+    third.machineUUID = secondPeer;
+    third.containerBootstraps.push_back(serializeCapturedBootstrap(secondPeer, 0x521903));
+    follower.updateSelfMachineRecoveryWitnesses.push_back(third);
+    incoming.updateSelf.machineRecoveryWitnesses.push_back(third);
+    follower.updateSelfState = Brain::UpdateSelfState::waitingForRelinquishEchos;
+    follower.updateSelfExpectedEchos = 2;
+    follower.updateSelfBundleEchos = 2;
+    follower.updateSelfRelinquishEchos = 2;
+    follower.updateSelfPlannedMasterPeerKey = remoteUUID;
+    follower.updateSelfFollowerConcurrency = 2;
+    for (uint128_t peer : {remoteUUID, secondPeer})
+    {
+      follower.updateSelfBundleEchoPeerKeys.insert(peer);
+      follower.updateSelfFollowerBootNsByPeerKey.insert_or_assign(peer, 123);
+      follower.updateSelfFollowerRebootedPeerKeys.insert(peer);
+      follower.updateSelfRelinquishEchoPeerKeys.insert(peer);
+      follower.updateSelfTransitionIssuedPeerKeys.insert(peer);
+      follower.updateSelfFollowerReadyPeerKeys.insert(peer);
+    }
+    BrainView successor = {};
+    authorizeMasterPeerForTest(follower, successor, 94, remoteUUID, 123);
+    follower.brains.insert(&successor);
+    localNeuron.setInstalledBundleDigestForTest(oldDigest);
+    alter(follower);
+    const bool accepted = follower.applyReplicatedMasterAuthorityRuntimeState(incoming, true);
+    suite.expect(accepted == expectAccepted && follower.transitionToNewBundleCalls == 0 &&
+                     (accepted ? follower.masterAuthorityRuntimeState.generation == 15 &&
+                                     follower.updateSelfWorkerExpectedBundleSHA256 == newDigest &&
+                                     follower.updateSelfState == Brain::UpdateSelfState::idle &&
+                                     follower.updateSelfRelinquishEchoPeerKeys.empty() &&
+                                     follower.updateSelfFollowerConcurrency == 0 &&
+                                     follower.updateSelfTransitionIssuedPeerKeys.empty() &&
+                                     follower.updateSelfFollowerReadyPeerKeys.empty()
+                               : follower.masterAuthorityRuntimeState.generation == 10 &&
+                                     follower.updateSelfWorkerExpectedBundleSHA256 == oldDigest),
+                 name);
+    follower.brains.erase(&successor);
+  };
+  nextUpgradeAfterHandoff("installed_former_master_accepts_next_target_without_second_exec",
+      [](TestBrain&) {}, true);
+  nextUpgradeAfterHandoff("installed_former_master_requires_full_relinquish_cohort",
+      [&](TestBrain& brain) { brain.updateSelfRelinquishEchoPeerKeys.erase(remoteUUID); }, false);
+  nextUpgradeAfterHandoff("installed_former_master_preserves_pending_exec",
+      [](TestBrain& brain) { brain.bundleExecRetryTickQueued = true; }, false);
+  nextUpgradeAfterHandoff("installed_former_master_preserves_unrelated_worker_progress",
+      [&](TestBrain& brain) { brain.updateSelfWorkerMachineUUIDs.insert(remoteUUID); }, false);
+
   thisNeuron = previousNeuron;
 }
 
@@ -47166,6 +47515,8 @@ static void testInitialControlPlaneBootstrapBarrier(TestSuite& suite)
   RingDispatcher::eraseMultiplexee(&fallback);
   suite.expect(brain.ignited,
                "initial_bootstrap_fallback_timer_is_idempotent_after_event_ignition");
+}
+
 static void testLegacyCoordinatorMigration(TestSuite& suite)
 {
   ScopedFreshRing ring = {};
@@ -47565,6 +47916,13 @@ static void testLegacyCoordinatorMigration(TestSuite& suite)
 
 int main(void)
 {
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "neuron-pending-pairing-route-order") == 0)
+  {
+    TestSuite suite = {};
+    testNeuronPendingReplayHelpers(suite);
+    return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;
+  }
+
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only &&
       std::strcmp(only, "initial-bootstrap-barrier") == 0)
   {
@@ -48110,6 +48468,13 @@ int main(void)
     std::printf("AUTHORITY_PERSISTENCE_RETRY_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only &&
+      strcmp(only, "authority-persistence-captured-retry") == 0)
+  {
+    testMasterAuthorityPersistenceRetryReplaysCapturedRevisionAfterBackpressure(suite);
+    std::printf("AUTHORITY_PERSISTENCE_CAPTURED_RETRY_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "authority-durable-replay-reconnect") == 0)
   {
     testDurableAuthorityReplayAcknowledgesReconnectedMasterPeer(suite);
@@ -48579,6 +48944,14 @@ int main(void)
     return suite.failed == 0 ? 0 : 1;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "retained-overlay-site-candidate-removal") == 0)
+  {
+    testRetainedOverlaySiteCandidateRemoval(suite);
+    std::printf("RETAINED_OVERLAY_SITE_CANDIDATE_REMOVAL_RESULT failed_assertions=%d\n", suite.failed);
+    if (createdRing) Ring::shutdownForExec();
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "operator-cancellation") == 0)
   {
     testBoundedOperatorDeploymentCancellation(suite);
@@ -48768,6 +49141,7 @@ int main(void)
     testDurableAuthorityReplayAcknowledgesReconnectedMasterPeer(suite);
     testMasterAuthorityHeartbeatRetriesCurrentDurableTransition(suite);
     testMasterAuthorityPersistenceRetryAfterRejectedReceipt(suite);
+    testMasterAuthorityPersistenceRetryReplaysCapturedRevisionAfterBackpressure(suite);
     testElasticCombinedTransitionAndQuarantine(suite);
     testElasticReplicationIdentityAndDivergenceGuards(suite);
     testElasticMutationHeadroomAndFenceReconciliation(suite);
@@ -48800,6 +49174,7 @@ int main(void)
   testNeuronQueuesCachedHardwareProfileWhenBrainStreamBecomesActive(suite);
   testNeuronOverlayRoutingSyncWithoutPrograms(suite);
   testNeuronOverlayRefreshReconcilesUsablePrivateBGPFallback(suite);
+  testRetainedOverlaySiteCandidateRemoval(suite);
   testNeuronWhiteholeBindingBookkeepingWithoutPrograms(suite);
   testRetainedGatewayStateUploadReplaysWhiteholes(suite);
   testGatewayReadinessReplayAfterCompleteStateUpload(suite);

@@ -24,7 +24,9 @@
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <net/if.h>
+#include <linux/if_packet.h>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -833,12 +835,48 @@ static bool prodigySyncOverlayValueMap(BPFProgram *program,
   return mapInfoAvailable && converged;
 }
 
+// Derive the worker's outbound site candidate from the authenticated target
+// snapshot and the existing local machine route. No candidate survives either
+// input, and a gateway's own direct site candidates keep precedence.
+static void prodigyAppendWorkerSiteRoutes(const SwitchboardOverlayRoutingConfig& config,
+                                                  Vector<SwitchboardOverlayMachineRoute>& result)
+{
+  for (const auto& candidate : config.cloudWorkerSiteRoutes)
+  {
+    if (std::none_of(config.machineRoutes.begin(), config.machineRoutes.end(),
+        [&](const auto& route) { return route.machineFragment == candidate.machineFragment; }))
+      result.push_back(candidate);
+  }
+  for (const auto& hop : config.publicIPv6TunnelLastHops)
+  {
+    if (!hop.delegatedGatewayMachineIdentity || hop.delegatedGatewayMachineIdentity != hop.gatewayMachineIdentity) continue;
+    const auto site = switchboardMakeOverlayDatacenterRouteKey(hop.peerSitePrefix.network.v6[11]);
+    if (std::any_of(config.machineRoutes.begin(), config.machineRoutes.end(),
+                    [&](const auto& route) { return route.machineFragment == site; })) continue;
+    auto gateway = std::find_if(config.machineRoutes.begin(), config.machineRoutes.end(),
+        [&](const auto& route) { return route.machineFragment == hop.gatewayMachineIdentity; });
+    if (gateway == config.machineRoutes.end() || !gateway->nextHop.is6 || gateway->nextHop.isNull() ||
+        !gateway->sourceAddress.is6 || gateway->sourceAddress.isNull() || gateway->localContainerRedirectFragment) continue;
+    auto candidate = *gateway;
+    candidate.machineFragment = site;
+    result.push_back(std::move(candidate));
+  }
+}
+
 static void prodigyBuildOverlayDesiredRoutes(const SwitchboardOverlayRoutingConfig& config,
                                              Vector<std::pair<switchboard_overlay_machine_route_key, switchboard_overlay_machine_route>>& desiredRoutesFull,
                                              Vector<std::pair<switchboard_overlay_machine_route_key, switchboard_overlay_machine_route>>& desiredRoutesLow8,
                                              Vector<std::pair<switchboard_overlay_machine_route_key, switchboard_overlay_site_route_set>>& desiredSiteRoutes)
 {
   uint8_t low8Counts[256] = {0};
+  Vector<SwitchboardOverlayMachineRoute> delegated;
+  prodigyAppendWorkerSiteRoutes(config, delegated);
+  const auto *routes = &config.machineRoutes;
+  if (!delegated.empty())
+  {
+    delegated.insert(delegated.end(), config.machineRoutes.begin(), config.machineRoutes.end());
+    routes = &delegated;
+  }
 
   desiredRoutesFull.clear();
   desiredRoutesLow8.clear();
@@ -846,7 +884,7 @@ static void prodigyBuildOverlayDesiredRoutes(const SwitchboardOverlayRoutingConf
   desiredRoutesFull.reserve(config.machineRoutes.size());
   desiredRoutesLow8.reserve(config.machineRoutes.size());
 
-  for (const SwitchboardOverlayMachineRoute& route : config.machineRoutes)
+  for (const SwitchboardOverlayMachineRoute& route : *routes)
   {
     switchboard_overlay_machine_route value = {};
     if (switchboardBuildOverlayMachineRouteValue(route, value) == false)
@@ -897,7 +935,7 @@ static void prodigyBuildOverlayDesiredRoutes(const SwitchboardOverlayRoutingConf
     if (!switchboardOverlaySiteRouteSetValid(routes)) routes = {};
   }
 
-  for (const SwitchboardOverlayMachineRoute& route : config.machineRoutes)
+  for (const SwitchboardOverlayMachineRoute& route : *routes)
   {
     uint32_t low8 = route.machineFragment & 0xFFu;
     if (low8 == 0 || low8Counts[low8] != 1)
@@ -913,6 +951,28 @@ static void prodigyBuildOverlayDesiredRoutes(const SwitchboardOverlayRoutingConf
 
     desiredRoutesLow8.emplace_back(switchboardMakeOverlayMachineRouteKey(low8), value);
   }
+}
+
+static void prodigyAppendPairingOverlayKeys(const uint8_t *address, Vector<uint32_t>& keys)
+{
+  uint32_t machine = 0;
+  if (!switchboardExtractOverlayMachineIdentityFromIPv6(address, &machine)) return;
+  keys.push_back(machine);
+  keys.push_back(switchboardMakeOverlayDatacenterRouteKey(uint8_t(machine >> 24)));
+}
+
+static void prodigyCollectDeclaredOverlayKeys(const ContainerPlan& plan, Vector<uint32_t>& keys)
+{
+  auto collect = [&](const auto& pairings) {
+    for (const auto& [service, members] : pairings.map)
+      for (const auto& member : members)
+        prodigyAppendPairingOverlayKeys(reinterpret_cast<const uint8_t *>(&member.address), keys);
+  };
+  collect(plan.subscriptionPairings);
+  collect(plan.advertisementPairings);
+  // Replicated membership is another consumer even before service discovery.
+  for (const auto& member : plan.globalSingleWriterMembership.members)
+    if (member.privateIPv6.is6) prodigyAppendPairingOverlayKeys(member.privateIPv6.v6, keys);
 }
 
 static bool prodigyOverlaySiteRouteMirrorContains(
@@ -957,6 +1017,338 @@ static bool prodigyOverlayIngressPeer6KeyLess(const switchboard_overlay_ingress_
   return sourceOrder != 0 ? sourceOrder < 0 : std::memcmp(lhs.destination, rhs.destination, sizeof(lhs.destination)) < 0;
 }
 
+static bool prodigyIPv6AddressIsGUA(const uint8_t address[16])
+{
+  return address != nullptr && (address[0] & 0xe0u) == 0x20u;
+}
+
+static bool prodigyPublicIPv6TunnelIngressKeyLess(const switchboard_public_ipv6_tunnel_ingress_key& lhs,
+                                                  const switchboard_public_ipv6_tunnel_ingress_key& rhs)
+{
+  int sourceOrder = std::memcmp(lhs.source, rhs.source, sizeof(lhs.source));
+  return sourceOrder != 0 ? sourceOrder < 0 : std::memcmp(lhs.destination, rhs.destination, sizeof(lhs.destination)) < 0;
+}
+
+static bool prodigyPublicIPv6TunnelIngressValueEquals(const switchboard_public_ipv6_tunnel_ingress_value& lhs,
+                                                      const switchboard_public_ipv6_tunnel_ingress_value& rhs)
+{
+  return std::memcmp(&lhs, &rhs, sizeof(lhs)) == 0;
+}
+
+static bool prodigyPublicIPv6TunnelSiteKeyLess(const switchboard_public_ipv6_tunnel_site_key& lhs,
+                                               const switchboard_public_ipv6_tunnel_site_key& rhs)
+{
+  int peerOrder = std::memcmp(lhs.peer_site_prefix, rhs.peer_site_prefix, sizeof(lhs.peer_site_prefix));
+  return peerOrder != 0 ? peerOrder < 0 : std::memcmp(lhs.local_site_prefix, rhs.local_site_prefix, sizeof(lhs.local_site_prefix)) < 0;
+}
+
+static bool prodigyBuildPublicIPv6TunnelIngressEntries(
+    const Vector<SwitchboardPublicIPv6TunnelIngress>& grants,
+    Vector<std::pair<switchboard_public_ipv6_tunnel_ingress_key, switchboard_public_ipv6_tunnel_ingress_value>>& entries)
+{
+  entries.clear();
+  entries.reserve(grants.size());
+  for (const SwitchboardPublicIPv6TunnelIngress& grant : grants)
+  {
+    if (!grant.peerEndpoint.is6 || !grant.localEndpoint.is6 || grant.peerEndpoint.isNull() || grant.localEndpoint.isNull() ||
+        prodigyIPv6AddressIsGUA(grant.peerEndpoint.v6) == false || prodigyIPv6AddressIsGUA(grant.localEndpoint.v6) == false ||
+        grant.peerEndpoint.equals(grant.localEndpoint) || !grant.peerSitePrefix.network.is6 || !grant.localSitePrefix.network.is6 ||
+        grant.peerSitePrefix.cidr != 96 || grant.localSitePrefix.cidr != 96 ||
+        grant.peerSitePrefix.equals(grant.peerSitePrefix.canonicalized()) == false ||
+        grant.localSitePrefix.equals(grant.localSitePrefix.canonicalized()) == false ||
+        grant.peerSitePrefix.equals(grant.localSitePrefix))
+    {
+      entries.clear();
+      return false;
+    }
+
+    switchboard_public_ipv6_tunnel_ingress_key key = {};
+    switchboard_public_ipv6_tunnel_ingress_value value = {};
+    std::memcpy(key.source, grant.peerEndpoint.v6, sizeof(key.source));
+    std::memcpy(key.destination, grant.localEndpoint.v6, sizeof(key.destination));
+    std::memcpy(value.peer_site_prefix, grant.peerSitePrefix.network.v6, sizeof(value.peer_site_prefix));
+    std::memcpy(value.local_site_prefix, grant.localSitePrefix.network.v6, sizeof(value.local_site_prefix));
+    if (grant.peerMachineIdentity && (!switchboardOverlayMachineIdentityIsValid(grant.peerMachineIdentity) ||
+        (grant.peerMachineIdentity >> 24) != grant.peerSitePrefix.network.v6[11])) { entries.clear(); return false; }
+    value.peer_machine = grant.peerMachineIdentity;
+    value.owner_machine = grant.ownerMachineIdentity;
+    entries.emplace_back(key, value);
+  }
+
+  std::sort(entries.begin(), entries.end(), [](const auto& lhs, const auto& rhs) {
+    return prodigyPublicIPv6TunnelIngressKeyLess(lhs.first, rhs.first);
+  });
+  for (uint32_t index = 1; index < entries.size(); ++index)
+  {
+    if (prodigyPublicIPv6TunnelIngressKeyLess(entries[index - 1].first, entries[index].first) == false &&
+        prodigyPublicIPv6TunnelIngressKeyLess(entries[index].first, entries[index - 1].first) == false)
+    {
+      // One public /128 pair has exactly one authenticated source/destination
+      // site pair.  Ambiguity must fail closed, including duplicate records.
+      entries.clear();
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool prodigyPublicIPv6TunnelIngressContainsOuterPair(const SwitchboardOverlayRoutingConfig& config,
+                                                            const switchboard_overlay_ingress_peer6_key& peer)
+{
+  for (const SwitchboardPublicIPv6TunnelIngress& grant : config.publicIPv6TunnelIngress)
+  {
+    if (grant.peerEndpoint.is6 && grant.localEndpoint.is6 &&
+        std::memcmp(peer.source, grant.peerEndpoint.v6, sizeof(peer.source)) == 0 &&
+        std::memcmp(peer.destination, grant.localEndpoint.v6, sizeof(peer.destination)) == 0)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool prodigyPublicIPv6TunnelLastHopKeyLess(const switchboard_public_ipv6_tunnel_last_hop_key& lhs,
+                                                  const switchboard_public_ipv6_tunnel_last_hop_key& rhs)
+{
+  int sourceOrder = std::memcmp(lhs.source, rhs.source, sizeof(lhs.source));
+  if (sourceOrder != 0) return sourceOrder < 0;
+  int destinationOrder = std::memcmp(lhs.destination, rhs.destination, sizeof(lhs.destination));
+  return destinationOrder != 0 ? destinationOrder < 0 :
+      std::memcmp(lhs.peer_site_prefix, rhs.peer_site_prefix, sizeof(lhs.peer_site_prefix)) < 0;
+}
+
+static bool prodigyPublicIPv6TunnelLastHopValueEquals(const switchboard_public_ipv6_tunnel_last_hop_value& lhs,
+                                                      const switchboard_public_ipv6_tunnel_last_hop_value& rhs)
+{
+  return std::memcmp(&lhs, &rhs, sizeof(lhs)) == 0;
+}
+
+static bool prodigyPublicIPv6TunnelLastHopOuterKeyLess(const switchboard_public_ipv6_tunnel_last_hop_outer_key& lhs,
+                                                       const switchboard_public_ipv6_tunnel_last_hop_outer_key& rhs)
+{
+  int sourceOrder = std::memcmp(lhs.source, rhs.source, sizeof(lhs.source));
+  return sourceOrder != 0 ? sourceOrder < 0 :
+      std::memcmp(lhs.destination, rhs.destination, sizeof(lhs.destination)) < 0;
+}
+
+static bool prodigyBuildPublicIPv6TunnelLastHopEntries(
+    const SwitchboardOverlayRoutingConfig& config,
+    Vector<std::pair<switchboard_public_ipv6_tunnel_last_hop_key, switchboard_public_ipv6_tunnel_last_hop_value>>& entries)
+{
+  entries.clear();
+  entries.reserve(config.publicIPv6TunnelLastHops.size());
+  for (const SwitchboardPublicIPv6TunnelLastHop& hop : config.publicIPv6TunnelLastHops)
+  {
+    if (hop.gatewayMachineIdentity == 0 || !hop.peerSitePrefix.network.is6 || !hop.localSitePrefix.network.is6 ||
+        hop.peerSitePrefix.cidr != 96 || hop.localSitePrefix.cidr != 96 ||
+        hop.peerSitePrefix.equals(hop.peerSitePrefix.canonicalized()) == false ||
+        hop.localSitePrefix.equals(hop.localSitePrefix.canonicalized()) == false ||
+        hop.peerSitePrefix.equals(hop.localSitePrefix))
+    {
+      entries.clear();
+      return false;
+    }
+
+    const SwitchboardOverlayMachineRoute *gatewayRoute = nullptr;
+    for (const SwitchboardOverlayMachineRoute& route : config.machineRoutes)
+    {
+      if (route.machineFragment != hop.gatewayMachineIdentity) continue;
+      if (gatewayRoute != nullptr || route.localContainerRedirectFragment != 0 || !route.nextHop.is6 ||
+          !route.sourceAddress.is6 || route.nextHop.isNull() || route.sourceAddress.isNull() ||
+          route.nextHop.equals(route.sourceAddress))
+      {
+        entries.clear();
+        return false;
+      }
+      gatewayRoute = &route;
+    }
+    if (gatewayRoute == nullptr)
+    {
+      entries.clear();
+      return false;
+    }
+
+    switchboard_public_ipv6_tunnel_last_hop_key key = {};
+    switchboard_public_ipv6_tunnel_last_hop_value value = {};
+    std::memcpy(key.source, gatewayRoute->nextHop.v6, sizeof(key.source));
+    std::memcpy(key.destination, gatewayRoute->sourceAddress.v6, sizeof(key.destination));
+    std::memcpy(key.peer_site_prefix, hop.peerSitePrefix.network.v6, sizeof(key.peer_site_prefix));
+    std::memcpy(value.peer_site_prefix, hop.peerSitePrefix.network.v6, sizeof(value.peer_site_prefix));
+    std::memcpy(value.local_site_prefix, hop.localSitePrefix.network.v6, sizeof(value.local_site_prefix));
+    entries.emplace_back(key, value);
+  }
+
+  std::sort(entries.begin(), entries.end(), [](const auto& lhs, const auto& rhs) {
+    return prodigyPublicIPv6TunnelLastHopKeyLess(lhs.first, rhs.first);
+  });
+  for (uint32_t index = 1; index < entries.size(); ++index)
+  {
+    if (!prodigyPublicIPv6TunnelLastHopKeyLess(entries[index - 1].first, entries[index].first) &&
+        !prodigyPublicIPv6TunnelLastHopKeyLess(entries[index].first, entries[index - 1].first))
+    {
+      entries.clear();
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool prodigyPublicIPv6TunnelLastHopContainsOuterPair(
+    const Vector<std::pair<switchboard_public_ipv6_tunnel_last_hop_key, switchboard_public_ipv6_tunnel_last_hop_value>>& entries,
+    const switchboard_overlay_ingress_peer6_key& peer)
+{
+  for (const auto& entry : entries)
+  {
+    if (std::memcmp(entry.first.source, peer.source, sizeof(peer.source)) == 0 &&
+        std::memcmp(entry.first.destination, peer.destination, sizeof(peer.destination)) == 0)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool prodigySyncPublicIPv6TunnelIngress(BPFProgram *program, const SwitchboardOverlayRoutingConfig& config,
+                                               ProdigyOverlayValueMirror<switchboard_public_ipv6_tunnel_ingress_key,
+                                                                         switchboard_public_ipv6_tunnel_ingress_value>& installed)
+{
+  Vector<std::pair<switchboard_public_ipv6_tunnel_ingress_key, switchboard_public_ipv6_tunnel_ingress_value>> desired = {};
+  if (prodigyBuildPublicIPv6TunnelIngressEntries(config.publicIPv6TunnelIngress, desired) == false)
+  {
+    return false;
+  }
+  return prodigySyncOverlayValueMap(program, "ovl_pubtun6"_ctv, installed, desired,
+                                    prodigyPublicIPv6TunnelIngressKeyLess, prodigyPublicIPv6TunnelIngressValueEquals);
+}
+
+static bool prodigySyncPublicIPv6TunnelTransit(BPFProgram *program, const SwitchboardOverlayRoutingConfig& config,
+                                               ProdigyOverlayValueMirror<switchboard_public_ipv6_tunnel_ingress_key,
+                                                                         switchboard_public_ipv6_tunnel_ingress_value>& installed)
+{
+  Vector<std::pair<switchboard_public_ipv6_tunnel_ingress_key, switchboard_public_ipv6_tunnel_ingress_value>> desired = {};
+  if (prodigyBuildPublicIPv6TunnelIngressEntries(config.publicIPv6TunnelTransit, desired) == false) return false;
+  return prodigySyncOverlayValueMap(program, "ovl_pubtrans6"_ctv, installed, desired,
+                                    prodigyPublicIPv6TunnelIngressKeyLess, prodigyPublicIPv6TunnelIngressValueEquals);
+}
+
+static bool prodigyUsesScopedPrivateOverlay(const SwitchboardOverlayMachineRoute& route)
+{
+  auto linkLocal = [](const IPAddress& ip) {
+    return ip.is6 && ip.v6[0] == 0xfe && (ip.v6[1] & 0xc0) == 0x80;
+  };
+  return switchboardOverlayMachineIdentityIsValid(route.machineFragment) &&
+         !route.useGatewayMAC && !route.localContainerRedirectFragment &&
+         linkLocal(route.sourceAddress) && linkLocal(route.nextHop);
+}
+
+static bool prodigySyncOverlayEgressDevices(BPFProgram *program, const SwitchboardOverlayRoutingConfig& config,
+    ProdigyOverlayValueMirror<switchboard_overlay_egress_device6_key, switchboard_overlay_egress_device6_value>& installed)
+{
+  using Key = switchboard_overlay_egress_device6_key;
+  using Value = switchboard_overlay_egress_device6_value;
+  Vector<std::pair<Key, Value>> desired = {};
+  ifaddrs *interfaces = nullptr;
+  const bool needed = !config.publicIPv6TunnelIngress.empty() || !config.publicIPv6TunnelTransit.empty() ||
+      std::any_of(config.machineRoutes.begin(), config.machineRoutes.end(), prodigyUsesScopedPrivateOverlay);
+  bool valid = !needed || getifaddrs(&interfaces) == 0;
+  if (needed && valid) for (const auto& route : config.machineRoutes)
+  {
+    if (!switchboardOverlayMachineIdentityIsValid(route.machineFragment) || !route.sourceAddress.is6 ||
+        route.sourceAddress.isNull() || route.localContainerRedirectFragment) continue;
+    const char *name = nullptr;
+    for (auto *item = interfaces; item; item = item->ifa_next)
+    {
+      if (!item->ifa_name || !item->ifa_addr || item->ifa_addr->sa_family != AF_INET6 ||
+          std::memcmp(&reinterpret_cast<sockaddr_in6 *>(item->ifa_addr)->sin6_addr, route.sourceAddress.v6, 16)) continue;
+      if (name && std::strcmp(item->ifa_name, name)) { valid = false; break; }
+      name = item->ifa_name;
+    }
+    if (!valid || !name) { valid = false; break; }
+    Value device = {};
+    device.ifindex = if_nametoindex(name);
+    for (auto *item = interfaces; item; item = item->ifa_next)
+    {
+      if (!item->ifa_name || std::strcmp(name, item->ifa_name) || !item->ifa_addr ||
+          item->ifa_addr->sa_family != AF_PACKET) continue;
+      const auto *link = reinterpret_cast<const sockaddr_ll *>(item->ifa_addr);
+      if (link->sll_halen == ETH_ALEN) std::memcpy(device.source_mac, link->sll_addr, ETH_ALEN);
+    }
+    if (!device.ifindex || std::all_of(device.source_mac, device.source_mac + ETH_ALEN, [](__u8 b) { return !b; }))
+    {
+      valid = false; break;
+    }
+    Key key = {};
+    std::memcpy(key.source, route.sourceAddress.v6, 16);
+    desired.emplace_back(key, device);
+  }
+  if (interfaces) freeifaddrs(interfaces);
+  if (!valid) desired.clear();
+  return prodigySyncOverlayValueMap(program, "ovl_egdev6"_ctv, installed, desired,
+      [](const Key& a, const Key& b) { return std::memcmp(a.source, b.source, 16) < 0; },
+      [](const Value& a, const Value& b) { return !std::memcmp(&a, &b, sizeof(a)); }) && valid;
+}
+
+static bool prodigySyncPublicIPv6TunnelLastHops(BPFProgram *program, const SwitchboardOverlayRoutingConfig& config,
+                                                ProdigyOverlayValueMirror<switchboard_public_ipv6_tunnel_last_hop_key,
+                                                                          switchboard_public_ipv6_tunnel_last_hop_value>& installed)
+{
+  Vector<std::pair<switchboard_public_ipv6_tunnel_last_hop_key, switchboard_public_ipv6_tunnel_last_hop_value>> desired = {};
+  if (prodigyBuildPublicIPv6TunnelLastHopEntries(config, desired) == false) return false;
+  return prodigySyncOverlayValueMap(program, "ovl_publhop6"_ctv, installed, desired,
+                                    prodigyPublicIPv6TunnelLastHopKeyLess, prodigyPublicIPv6TunnelLastHopValueEquals);
+}
+
+static bool prodigySyncPublicIPv6TunnelLastHopOuters(
+    BPFProgram *program, const SwitchboardOverlayRoutingConfig& config,
+    ProdigyOverlayPresenceMirror<switchboard_public_ipv6_tunnel_last_hop_outer_key>& installed)
+{
+  Vector<std::pair<switchboard_public_ipv6_tunnel_last_hop_key, switchboard_public_ipv6_tunnel_last_hop_value>> entries = {};
+  if (prodigyBuildPublicIPv6TunnelLastHopEntries(config, entries) == false) return false;
+  Vector<switchboard_public_ipv6_tunnel_last_hop_outer_key> outers = {};
+  outers.reserve(entries.size());
+  for (const auto& entry : entries)
+  {
+    switchboard_public_ipv6_tunnel_last_hop_outer_key outer = {};
+    std::memcpy(outer.source, entry.first.source, sizeof(outer.source));
+    std::memcpy(outer.destination, entry.first.destination, sizeof(outer.destination));
+    outers.push_back(outer);
+  }
+  std::sort(outers.begin(), outers.end(), prodigyPublicIPv6TunnelLastHopOuterKeyLess);
+  outers.erase(std::unique(outers.begin(), outers.end(), [](const auto& lhs, const auto& rhs) {
+    return !prodigyPublicIPv6TunnelLastHopOuterKeyLess(lhs, rhs) &&
+        !prodigyPublicIPv6TunnelLastHopOuterKeyLess(rhs, lhs);
+  }), outers.end());
+  return prodigySyncOverlayPresenceMap(program, "ovl_plhopout6"_ctv, installed, outers,
+                                       prodigyPublicIPv6TunnelLastHopOuterKeyLess);
+}
+
+static bool prodigySyncPublicIPv6TunnelSites(BPFProgram *program, const SwitchboardOverlayRoutingConfig& config,
+                                             ProdigyOverlayPresenceMirror<switchboard_public_ipv6_tunnel_site_key>& installed)
+{
+  Vector<std::pair<switchboard_public_ipv6_tunnel_ingress_key, switchboard_public_ipv6_tunnel_ingress_value>> ingress = {};
+  if (prodigyBuildPublicIPv6TunnelIngressEntries(config.publicIPv6TunnelIngress, ingress) == false) return false;
+  Vector<std::pair<switchboard_public_ipv6_tunnel_last_hop_key, switchboard_public_ipv6_tunnel_last_hop_value>> lastHops = {};
+  if (prodigyBuildPublicIPv6TunnelLastHopEntries(config, lastHops) == false) return false;
+  Vector<switchboard_public_ipv6_tunnel_site_key> sites = {};
+  sites.reserve(ingress.size() + lastHops.size());
+  for (const auto& entry : ingress)
+  {
+    switchboard_public_ipv6_tunnel_site_key key = {};
+    std::memcpy(key.peer_site_prefix, entry.second.peer_site_prefix, sizeof(key.peer_site_prefix));
+    std::memcpy(key.local_site_prefix, entry.second.local_site_prefix, sizeof(key.local_site_prefix));
+    sites.push_back(key);
+  }
+  for (const auto& entry : lastHops)
+  {
+    switchboard_public_ipv6_tunnel_site_key key = {};
+    std::memcpy(key.peer_site_prefix, entry.first.peer_site_prefix, sizeof(key.peer_site_prefix));
+    std::memcpy(key.local_site_prefix, entry.second.local_site_prefix, sizeof(key.local_site_prefix));
+    sites.push_back(key);
+  }
+  return prodigySyncOverlayPresenceMap(program, "ovl_pubsite6"_ctv, installed, sites,
+                                       prodigyPublicIPv6TunnelSiteKeyLess);
+}
+
 static bool prodigySyncOverlayIngressPeers(BPFProgram *program,
                                            const SwitchboardOverlayRoutingConfig& config,
                                            ProdigyOverlayPresenceMirror<switchboard_overlay_ingress_peer4_key>& installed4,
@@ -964,6 +1356,8 @@ static bool prodigySyncOverlayIngressPeers(BPFProgram *program,
 {
   Vector<switchboard_overlay_ingress_peer4_key> peers4 = {};
   Vector<switchboard_overlay_ingress_peer6_key> peers6 = {};
+  Vector<std::pair<switchboard_public_ipv6_tunnel_last_hop_key, switchboard_public_ipv6_tunnel_last_hop_value>> lastHops = {};
+  if (prodigyBuildPublicIPv6TunnelLastHopEntries(config, lastHops) == false) return false;
   for (const SwitchboardOverlayMachineRoute& route : config.machineRoutes)
   {
     if (route.localContainerRedirectFragment != 0) continue;
@@ -982,7 +1376,11 @@ static bool prodigySyncOverlayIngressPeers(BPFProgram *program,
       switchboard_overlay_ingress_peer6_key key = {};
       std::memcpy(key.source, value.next_hop6, sizeof(key.source));
       std::memcpy(key.destination, value.source6, sizeof(key.destination));
-      peers6.push_back(key);
+      if (prodigyPublicIPv6TunnelIngressContainsOuterPair(config, key) == false &&
+          prodigyPublicIPv6TunnelLastHopContainsOuterPair(lastHops, key) == false)
+      {
+        peers6.push_back(key);
+      }
     }
   }
 
@@ -1576,7 +1974,10 @@ public:
   }
 
   BPFProgram *peer_program = nullptr;
+  BPFProgram *netkit_ingress_program = nullptr;
   BPFProgram *primary_program = nullptr;
+  ProdigyOverlayValueMirror<switchboard_overlay_egress_device6_key, switchboard_overlay_egress_device6_value> installedNetkitIngressEgressDevices = {};
+  ProdigyOverlayValueMirror<switchboard_overlay_machine_route_key, switchboard_overlay_machine_route> installedNetkitIngressRoutesFull = {};
   ProdigyOverlayPresenceMirror<switchboard_overlay_prefix4_key> installedPeerOverlayPrefixes4 = {};
   ProdigyOverlayPresenceMirror<switchboard_overlay_prefix6_key> installedPeerOverlayPrefixes6 = {};
   ProdigyOverlayValueMirror<switchboard_overlay_machine_route_key, switchboard_overlay_machine_route> installedPeerOverlayRouteKeysFull = {};
@@ -1839,7 +2240,7 @@ private:
 
 public:
 
-  bool syncPeerOverlayRoutingProgram(void)
+  bool syncPeerOverlayRoutingProgram(const uint8_t *activatingPeer = nullptr, uint128_t removingSession = 0)
   {
     if (thisNeuron == nullptr)
     {
@@ -1852,7 +2253,29 @@ public:
       return false;
     }
 
-    return prodigySyncOverlayEgressRoutingProgram(peer_program,
+    SwitchboardOverlayRoutingConfig scoped = {};
+    if (plan.networkAccess == ContainerNetworkAccess::declaredOnly)
+    {
+      Vector<uint32_t> keys = {};
+      prodigyCollectDeclaredOverlayKeys(plan, keys);
+      thisNeuron->appendPrivateCousinOverlayKeys(plan.uuid, removingSession, keys);
+      if (activatingPeer) prodigyAppendPairingOverlayKeys(activatingPeer, keys);
+      std::sort(keys.begin(), keys.end());
+      scoped.containerNetworkViaOverlay = overlayConfig->containerNetworkViaOverlay;
+      scoped.overlaySubnets = overlayConfig->overlaySubnets;
+      scoped.hostedIngressRoutes = overlayConfig->hostedIngressRoutes;
+      for (const auto& route : overlayConfig->machineRoutes)
+        if (std::binary_search(keys.begin(), keys.end(), route.machineFragment))
+          scoped.machineRoutes.push_back(route);
+      Vector<SwitchboardOverlayMachineRoute> delegated;
+      prodigyAppendWorkerSiteRoutes(*overlayConfig, delegated);
+      for (auto& route : delegated)
+        if (std::binary_search(keys.begin(), keys.end(), route.machineFragment))
+          scoped.machineRoutes.push_back(std::move(route));
+      overlayConfig = &scoped;
+    }
+
+    const bool routesReady = prodigySyncOverlayEgressRoutingProgram(peer_program,
                                                   *overlayConfig,
                                                   installedPeerOverlayPrefixes4,
                                                   installedPeerOverlayPrefixes6,
@@ -1861,6 +2284,122 @@ public:
                                                   installedPeerOverlaySiteRouteSets,
                                                   installedPeerHostedIngressRouteKeys4,
                                                   installedPeerHostedIngressRouteKeys6);
+    // The host-netkit TCX handoff has a distinct BPF object. Keep its exact
+    // physical-device receipt synchronized with the peer's route receipt.
+    SwitchboardOverlayRoutingConfig directConfig = {};
+    Vector<std::pair<switchboard_overlay_machine_route_key, switchboard_overlay_machine_route>> bridgeRoutes = {};
+    for (const auto& route : overlayConfig->machineRoutes)
+    {
+      if (!prodigyUsesScopedPrivateOverlay(route)) continue;
+      switchboard_overlay_machine_route value = {};
+      if (!switchboardBuildOverlayMachineRouteValue(route, value)) return false;
+      bridgeRoutes.emplace_back(switchboardMakeOverlayMachineRouteKey(route.machineFragment), value);
+      directConfig.machineRoutes.push_back(route);
+    }
+    if (bridgeRoutes.empty() && installedNetkitIngressRoutesFull.entries.empty() &&
+        installedNetkitIngressEgressDevices.entries.empty()) return routesReady;
+    const bool bridgeRoutesReady = prodigySyncOverlayValueMap(netkit_ingress_program, "ovl_mach_full"_ctv,
+        installedNetkitIngressRoutesFull, bridgeRoutes, prodigyOverlayMachineRouteKeyLess,
+        switchboardOverlayMachineRouteEquals);
+    return prodigySyncOverlayEgressDevices(netkit_ingress_program, directConfig,
+                                           installedNetkitIngressEgressDevices) && bridgeRoutesReady && routesReady;
+  }
+
+  bool privateHandoffReady(uint32_t machine)
+  {
+    const auto& routes = installedNetkitIngressRoutesFull.entries;
+    const auto selected = std::find_if(routes.begin(), routes.end(),
+        [&](const auto& row) { return row.first.fragment == machine; });
+    if (selected == routes.end()) return true;
+    if (!netkit_ingress_program) return false;
+    const auto& devices = installedNetkitIngressEgressDevices.entries;
+    const auto device = std::find_if(devices.begin(), devices.end(), [&](const auto& row) {
+      return !std::memcmp(row.first.source, selected->second.source6, sizeof(row.first.source));
+    });
+    if (device == devices.end() || !device->second.ifindex ||
+        device->second.ifindex != thisNeuron->readyPrivateOverlayInterfaceIndex()) return false;
+    // An attached map can lose one row while retaining its map ID. Restore and
+    // read back the selected row before the application receives its pairing.
+    auto confirm = [&](auto mapName, const auto& row) {
+      bool ready = false;
+      netkit_ingress_program->openMap(mapName, [&](int fd) {
+        if (fd < 0) return;
+        decltype(row.second) observed = {};
+        auto matches = [&] {
+          return !bpf_map_lookup_elem(fd, &row.first, &observed) &&
+                 !std::memcmp(&observed, &row.second, sizeof(observed));
+        };
+        ready = matches() || (!bpf_map_update_elem(fd, &row.first, &row.second, BPF_ANY) && matches());
+      });
+      return ready;
+    };
+    return confirm("ovl_mach_full"_ctv, *selected) && confirm("ovl_egdev6"_ctv, *device);
+  }
+
+  // Pair activation reads the actual selected entry. A stale or missing row in
+  // a still-attached map must not be hidden by the map-ID reconciliation cache.
+  bool pairingForwardingReady(uint128_t address)
+  {
+    const auto *peer = reinterpret_cast<const uint8_t *>(&address);
+    if (!switchboardContainerNetworkPrefixMatchesIPv6(peer)) return true;
+    uint32_t machine = 0;
+    if (!thisNeuron || !peer_program || !switchboardExtractOverlayMachineIdentityFromIPv6(peer, &machine))
+      return false;
+    if (switchboardContainerIPv6TargetsLocalMachine(peer, &thisNeuron->lcsubnet6))
+    {
+      const uint32_t fragment = peer[15];
+      const auto reservation = thisNeuron->containerDeviceMaps.reservation(peer[15]);
+      bool ready = false;
+      if (reservation.active() && !reservation.retiring && !reservation.quarantined && reservation.ifindex)
+        peer_program->openMap("ct_dev_map"_ctv, [&](int fd) {
+          uint32_t current = 0;
+          ready = fd >= 0 && !bpf_map_lookup_elem(fd, &fragment, &current) && current == reservation.ifindex;
+        });
+      return ready;
+    }
+
+    if (!syncPeerOverlayRoutingProgram(peer)) return false;
+    bool enabled = false;
+    const uint32_t zero = 0;
+    peer_program->openMap("ovl_config"_ctv, [&](int fd) {
+      switchboard_overlay_config config = {};
+      enabled = fd >= 0 && !bpf_map_lookup_elem(fd, &zero, &config) && config.container_network_enabled;
+    });
+    if (!enabled) return false;
+
+    // Exact entries precede site entries in the TCX lookup. Remove any stale
+    // exact entry before accepting the desired datacenter fallback.
+    bool exact = false, matched = false;
+    auto key = switchboardMakeOverlayMachineRouteKey(machine);
+    peer_program->openMap("ovl_mach_full"_ctv, [&](int fd) {
+      if (fd < 0) return;
+      auto expected = std::find_if(installedPeerOverlayRouteKeysFull.entries.begin(),
+          installedPeerOverlayRouteKeysFull.entries.end(), [&](const auto& row) { return row.first.fragment == machine; });
+      exact = expected != installedPeerOverlayRouteKeysFull.entries.end();
+      switchboard_overlay_machine_route observed = {};
+      const int status = bpf_map_lookup_elem(fd, &key, &observed);
+      if (status && errno != ENOENT) return;
+      if (!exact) { matched = status != 0 || bpf_map_delete_elem(fd, &key) == 0; return; }
+      if (expected->second.family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6) return;
+      matched = (!status && switchboardOverlayMachineRouteEquals(observed, expected->second)) ||
+          bpf_map_update_elem(fd, &key, &expected->second, BPF_ANY) == 0;
+    });
+    if (!matched || exact) return matched && privateHandoffReady(machine);
+    if (peer[11] == thisNeuron->lcsubnet6.dpfx) return false;
+    key = switchboardMakeOverlayMachineRouteKey(switchboardMakeOverlayDatacenterRouteKey(peer[11]));
+    auto site = std::find_if(installedPeerOverlaySiteRouteSets.entries.begin(), installedPeerOverlaySiteRouteSets.entries.end(),
+        [&](const auto& row) { return row.first.fragment == key.fragment; });
+    if (site == installedPeerOverlaySiteRouteSets.entries.end() || !switchboardOverlaySiteRouteSetValid(site->second)) return false;
+    for (uint32_t i = 0; i < site->second.count; ++i)
+      if (site->second.candidates[i].family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6) return false;
+    bool ready = false;
+    peer_program->openMap("ovl_site_rts_v2"_ctv, [&](int fd) {
+      if (fd < 0) return;
+      switchboard_overlay_site_route_set observed = {};
+      ready = (!bpf_map_lookup_elem(fd, &key, &observed) && switchboardOverlaySiteRouteSetEquals(observed, site->second)) ||
+          bpf_map_update_elem(fd, &key, &site->second, BPF_ANY) == 0;
+    });
+    return ready;
   }
 
   bool peerOverlaySiteRouteInstalled(const SwitchboardOverlayMachineRoute& route) const
@@ -2132,6 +2671,14 @@ public:
     flow_key flow = {};
     if (!privateSessionTCPFlow(session, half, flow) || !peer_program || !primary_program ||
         (!revoke && expiresAtNs == 0)) return false;
+    uint128_t peerAddress = 0;
+    std::memcpy(&peerAddress, flow.dstv6, sizeof(peerAddress));
+    if (!revoke && !pairingForwardingReady(peerAddress))
+    {
+      if (plan.networkAccess == ContainerNetworkAccess::declaredOnly)
+        (void)syncPeerOverlayRoutingProgram(nullptr, session.sessionUUID);
+      return false;
+    }
     const uint64_t hi = uint64_t(session.sessionUUID >> 64), lo = uint64_t(session.sessionUUID);
     bool applied = false;
     // The two directions may have separate learned-flow caches. Session
@@ -2175,6 +2722,13 @@ public:
         }
       });
     });
+    if (plan.networkAccess == ContainerNetworkAccess::declaredOnly && (revoke || !applied))
+    {
+      // Revocation runs before the Neuron erases its session record. Exclude
+      // that exact lease while retaining other consumers of the same route.
+      const bool reconciled = syncPeerOverlayRoutingProgram(nullptr, session.sessionUUID);
+      return applied && reconciled;
+    }
     return applied;
   }
 
@@ -2763,6 +3317,20 @@ public:
       return false;
     }
     peer_program = netdevs.host.loadPreattachedProgram(prodigyContainerEgressNetkitAttachType(), path);
+    // The ordinary direct-link-local handoff is a host-side TCX attachment,
+    // separate from the netkit peer link. Re-adopt it during retained-netkit
+    // recovery; a missing or foreign handoff remains fail-closed.
+    const auto handoffState = containerPreattachedProgramState(netdevs.host, BPF_TCX_INGRESS);
+    if (handoffState == ContainerPreattachedProgramState::present)
+      netkit_ingress_program = netdevs.host.loadPreattachedProgram(BPF_TCX_INGRESS, path);
+    else if (handoffState == ContainerPreattachedProgramState::absent && peer_program != nullptr)
+      netkit_ingress_program = netdevs.host.attachBPF(BPF_TCX_INGRESS, path, "ct_link_ingress"_ctv);
+    if (netkit_ingress_program == nullptr || netkit_ingress_program->prog == nullptr ||
+        std::strcmp(bpf_program__name(netkit_ingress_program->prog), "ct_link_ingress") != 0)
+    {
+      if (failureReport) failureReport->assign("container netkit ingress handoff unavailable"_ctv);
+      return false;
+    }
 
     if (prodigyResolveContainerRouterBPFPath(plan.networkAccess, true, path, failureReport) == false)
     {
@@ -3329,8 +3897,18 @@ public:
     peer_program->setArrayElement("gw_mac_map"_ctv, 0, thisNeuron->eth.gateway_mac);
     peer_program->setArrayElement("ct_net_policy"_ctv, 0, networkPolicy);
 
+    netkit_ingress_program = host.attachBPF(BPF_TCX_INGRESS, path, "ct_link_ingress"_ctv);
+    if (netkit_ingress_program == nullptr)
+    {
+      host.detachBPF(prodigyContainerEgressNetkitAttachType());
+      peer_program = nullptr;
+      if (failureReport) failureReport->assign("failed to attach container netkit ingress handoff"_ctv);
+      return false;
+    }
+
     if (syncSystemEgressAllowlist(failureReport) == false)
     {
+      (void)containerBPFDetached(host, netkit_ingress_program, BPF_TCX_INGRESS);
       if (peernetnsfd >= 0)
       {
         ::close(peernetnsfd);
@@ -3346,6 +3924,7 @@ public:
     if (plan.networkAccess == ContainerNetworkAccess::declaredOnly &&
         switchboardPinContainerTCPFlowMap(peer_program, netdevs.host.ifidx) == false)
     {
+      (void)containerBPFDetached(host, netkit_ingress_program, BPF_TCX_INGRESS);
       if (failureReport)
       {
         failureReport->assign("failed to pin declared-network TCP flow state"_ctv);
@@ -3735,7 +4314,8 @@ public:
     {
       switchboardUnpinContainerTCPFlowMap(netdevs.host.ifidx);
     }
-    bool detached = containerBPFDetached(netdevs.host, peer_program, prodigyContainerEgressNetkitAttachType());
+    bool detached = containerBPFDetached(netdevs.host, netkit_ingress_program, BPF_TCX_INGRESS);
+    detached = containerBPFDetached(netdevs.host, peer_program, prodigyContainerEgressNetkitAttachType()) && detached;
     detached = containerBPFDetached(netdevs.host, primary_program, prodigyContainerIngressNetkitAttachType()) && detached;
     if (detached == false)
     {
@@ -12501,7 +13081,9 @@ public:
                 applicationID,
                 true))
         {
-          ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::advertisementPairing, payload);
+          if (container->pairingForwardingReady(pairing.address))
+            ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::advertisementPairing, payload);
+          else thisNeuron->deferStartupPairing(container->plan.uuid, true, payload);
         }
       }
     }
@@ -12523,7 +13105,9 @@ public:
                 applicationID,
                 true))
         {
-          ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::subscriptionPairing, payload);
+          if (container->pairingForwardingReady(pairing.address))
+            ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::subscriptionPairing, payload);
+          else thisNeuron->deferStartupPairing(container->plan.uuid, false, payload);
         }
       }
     }
@@ -13712,6 +14296,7 @@ public:
 
     struct StartupSyncPayload {
       uint8_t startSignal = 0;
+      bool initialPairingsReady = false;
       pid_t idMapPID = -1;
     };
 
@@ -14026,8 +14611,11 @@ public:
           parameters.advertisesOnPorts[service] = advertisement.port;
         }
 
-        parameters.subscriptionPairings = container->plan.subscriptionPairings;
-        parameters.advertisementPairings = container->plan.advertisementPairings;
+        if (startupPayload.initialPairingsReady)
+        {
+          parameters.subscriptionPairings = container->plan.subscriptionPairings;
+          parameters.advertisementPairings = container->plan.advertisementPairings;
+        }
         parameters.wormholes = container->plan.wormholes;
         parameters.whiteholes = container->plan.whiteholes;
         parameters.statefulMeshRoles = container->plan.statefulMeshRoles;
@@ -14444,6 +15032,16 @@ public:
         }
       }
 
+      // The forked child's plan predates pending control messages. Use socket
+      // replay for that snapshot if a pairing is pending or its table is late.
+      auto mapped = [&](const auto& byService) {
+        for (const auto& [service, pairings] : byService.map)
+          for (const auto& pairing : pairings)
+            if (!container->pairingForwardingReady(pairing.address)) return false;
+        return true;
+      };
+      const bool initialPairingsReady = !thisNeuron->hasPendingStartupPairings(container->plan.uuid) &&
+          mapped(container->plan.subscriptionPairings) && mapped(container->plan.advertisementPairings);
       prodigyTraceContainerStage("neuron-network-prepared", container->plan.config.deploymentID(), container->plan.uuid);
       thisNeuron->pushContainer(container);
       if (container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway &&
@@ -14486,6 +15084,7 @@ public:
       }
       StartupSyncPayload startupPayload;
       startupPayload.startSignal = 1;
+      startupPayload.initialPairingsReady = initialPairingsReady;
       startupPayload.idMapPID = useUserNamespace ? container->pid : -1;
       iovec startupIO = {&startupPayload, sizeof(startupPayload)};
       msghdr startupMessage = {}; startupMessage.msg_iov = &startupIO; startupMessage.msg_iovlen = 1;

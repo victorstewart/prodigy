@@ -660,6 +660,54 @@ public:
   }
 };
 
+// Resolve the physical Internet source shared by enrollment and gateway admission.
+static inline const IPAddress *prodigyFleetPublicWorkerIPv6(const MachineHardwareProfile& hardware)
+{
+  if (!hardware.inventoryComplete) return nullptr;
+  const IPAddress *address = nullptr;
+  for (const auto& nic : hardware.network.nics)
+  {
+    if (!nic.up || nic.busAddress.empty()) continue;
+    for (const auto& subnet : nic.subnets)
+    {
+      if (!subnet.internetReachable || !subnet.address.is6 || (subnet.address.v6[0] & 0xe0u) != 0x20u) continue;
+      if (address) return nullptr;
+      address = &subnet.address;
+    }
+  }
+  return address;
+}
+
+// The site ingress host and the Brain projecting its neighbours must select
+// the same physical link. Workload netkit devices have no hardware bus.
+static inline const MachineNicHardwareProfile *prodigyFleetPrivateOverlayNIC(
+    const MachineHardwareProfile& hardware, IPAddress& linkLocal)
+{
+  linkLocal = {};
+  if (!hardware.inventoryComplete) return nullptr;
+  const MachineNicSubnetHardwareProfile *selected = nullptr;
+  const MachineNicHardwareProfile *selectedNic = nullptr;
+  for (const MachineNicHardwareProfile& nic : hardware.network.nics)
+  {
+    if (!nic.up || nic.busAddress.empty()) continue;
+    bool internet = false;
+    const MachineNicSubnetHardwareProfile *candidate = nullptr;
+    for (const MachineNicSubnetHardwareProfile& subnet : nic.subnets)
+    {
+      internet = internet || subnet.internetReachable;
+      if (!subnet.address.is6 || subnet.address.v6[0] != 0xfe || (subnet.address.v6[1] & 0xc0) != 0x80) continue;
+      if (candidate != nullptr) return nullptr;
+      candidate = &subnet;
+    }
+    if (candidate == nullptr || internet) continue;
+    if (selected != nullptr) return nullptr;
+    selected = candidate; selectedNic = &nic;
+  }
+  if (selected == nullptr) return nullptr;
+  linkLocal = selected->address;
+  return selectedNic;
+}
+
 template <typename S>
 static void serialize(S&& serializer, MachineHardwareProfile& profile)
 {

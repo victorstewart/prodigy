@@ -1,6 +1,7 @@
 #include <prodigy/mothership/mothership.cluster.remove.h>
 #include <prodigy/mothership/mothership.additional.ingress.retire.h>
 #include <prodigy/mothership/mothership.machine.resize.h>
+#include <prodigy/additional.ingress.h>
 #include <services/debug.h>
 
 #include <cstdio>
@@ -85,6 +86,7 @@ public:
   uint32_t stopTestClusterCalls = 0;
   uint32_t stopLocalCalls = 0;
   uint32_t stopAdoptedCalls = 0;
+  uint32_t removeNativeGatewayLoopbackCalls = 0;
   uint32_t destroyCreatedCalls = 0;
 
   Vector<String> stoppedAdoptedSSHAddresses = {};
@@ -137,6 +139,9 @@ public:
     return true;
   }
 
+  bool removeNativeGatewayLoopbackAddressesLocal(const MothershipProdigyCluster& cluster, uint32_t& removed, String *failure = nullptr) override
+  { (void)cluster; removed = 0; if (failure) failure->clear(); return true; }
+
   bool stopAndWipeAdoptedMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) override
   {
     (void)cluster;
@@ -158,6 +163,9 @@ public:
     }
     return true;
   }
+
+  bool removeNativeGatewayLoopbackAddresses(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, uint32_t& removed, String *failure = nullptr) override
+  { (void)cluster; (void)machine; ++removeNativeGatewayLoopbackCalls; removed = 0; if (failure) failure->clear(); return true; }
 
   bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) override
   {
@@ -298,7 +306,7 @@ esac
 exit 0
 )SH");
   write("btrfs", R"SH(case "$*" in
-  *"subvolume list"*) [ "$MOCK_SCENARIO" = native ] && { echo "ID 9 gen 1 top level 5 path containers/child"; echo "ID 10 gen 1 top level 5 path containers/child/nested"; };;
+  *"subvolume list"*) case "$MOCK_SCENARIO" in native|nativeabsentruntime) echo "ID 9 gen 1 top level 5 path containers/child"; echo "ID 10 gen 1 top level 5 path containers/child/nested";; esac;;
   *"subvolume delete"*) echo "btrfs-delete $*" >>"$MOCK_ROOT/log";;
 esac
 exit 0
@@ -321,6 +329,7 @@ exit 0
 )SH");
   write("rm", "case \"$3\" in \"$MOCK_RUN\"/.owned-native-subvolumes.*) exit 0;; esac\necho rm >>\"$MOCK_ROOT/log\"\n");
   write("mkdir", "exec /bin/mkdir \"$@\"\n");
+  write("sync", "exit 0\n");
   write("sleep", "exit 0\n");
   write("cat", R"SH(case "$1" in
   "$MOCK_CGROUP"/*.slice/leaf/cgroup.procs)
@@ -795,7 +804,19 @@ int main(void)
     suite.expect(stringContains(command, "/root/prodigy.bundle.new.tar.zst"), "remove_remote_uninstall_removes_staged_bundle");
     suite.expect(stringContains(command, "/run/prodigy /var/lib/prodigy /var/log/prodigy"), "remove_remote_uninstall_removes_runtime_state_and_logs");
     suite.expect(stringContains(command, "/var/lib/prodigy-retained/0x1234/runtime-recovery"), "remove_remote_uninstall_preserves_runtime_recovery_evidence");
+    suite.expect(stringContains(command, "sync -f \"$prodigy_removed_parent\"") &&
+                     stringContains(command, "'/var/lib'") && stringContains(command, "'/etc/systemd/system'"),
+                 "remove_remote_uninstall_syncfs_barriers_surviving_state_and_unit_parents");
     suite.expect(stringContains(command, "systemctl daemon-reload || true; systemctl reset-failed prodigy || true"), "remove_remote_uninstall_reloads_systemd");
+    suite.expect(stringContains(command, "'/srv/prodigy/run'"), "remove_uninstall_syncs_separate_socket_parent");
+    cluster.controls[0].path = "/run/prodigy/control.sock"_ctv;
+    mothershipBuildRemoteProdigyUninstallCommand(cluster, command);
+    suite.expect(!stringContains(command, "'/run/prodigy'") && stringContains(command, "'/run'"),
+                 "remove_uninstall_syncs_surviving_run_for_owned_socket");
+    cluster.controls[0].path = "/srv/prodigy/current/run/control.sock"_ctv;
+    mothershipBuildRemoteProdigyUninstallCommand(cluster, command);
+    suite.expect(!stringContains(command, "'/srv/prodigy/current/run'") && stringContains(command, "'/srv/prodigy'"),
+                 "remove_uninstall_syncs_surviving_install_parent_for_nested_socket");
   }
 
   {
@@ -807,10 +828,16 @@ int main(void)
     suite.expect(stringContains(command, "/var/lib/prodigy-retained/0x1234") &&
                  stringContains(command, "rm -rf /run/prodigy /var/lib/prodigy"),
                  "remove_local_state_wipe_default_command_preserves_then_wipes_owned_state");
+    suite.expect(stringContains(command, "sync -f \"$prodigy_removed_parent\"") &&
+                     stringContains(command, "'/run'") && stringContains(command, "'/var/lib'"),
+                 "remove_local_state_wipe_syncfs_barriers_surviving_default_parents");
 
     mothershipBuildProdigyStateWipeCommand("/srv/prodigy/state"_ctv, clusterUUID, command);
     suite.expect(::system(("/bin/sh -n -c " + shellQuote(std::string(command.c_str()))).c_str()) == 0,
                  "remove_local_state_wipe_complete_external_command_has_valid_shell_syntax");
+    suite.expect(stringContains(command, "'/srv/prodigy'") &&
+                     stringContains(command, "sync -f \"$prodigy_removed_parent\""),
+                 "remove_local_state_wipe_syncfs_barriers_external_state_parent");
     suite.expect(stringContains(command, "'/srv/prodigy/state'") &&
                  stringContains(command, "rm -rf /run/prodigy /var/lib/prodigy"),
                  "remove_local_state_wipe_external_command_removes_bound_external_state");
@@ -1107,6 +1134,137 @@ int main(void)
     suite.expect(mothershipValidateMachineResizeReceipt(receipt, parsed, MothershipMachineResizePhase::resize, failure), "machine_resize_accepts_bound_new_runtime_receipt");
     parsed.expectedPID = 99;
     suite.expect(!mothershipValidateMachineResizeReceipt(receipt, parsed, MothershipMachineResizePhase::resize, failure), "machine_resize_rejects_receipt_for_other_process");
+  }
+
+  {
+    auto appendNIC = [](MachineHardwareProfile& hardware, const char *name, const char *busAddress,
+                        const char *linkLocal, bool internetReachable) {
+      MachineNicHardwareProfile& nic = hardware.network.nics.emplace_back();
+      nic.name.assign(name); nic.busAddress.assign(busAddress); nic.up = true;
+      MachineNicSubnetHardwareProfile& subnet = nic.subnets.emplace_back();
+      subnet.address = IPAddress(linkLocal, true); subnet.internetReachable = internetReachable;
+    };
+    MachineHardwareProfile hardware = {};
+    hardware.inventoryComplete = true;
+    appendNIC(hardware, "enp1s0", "0000:01:00.0", "fe80::101", true);
+    appendNIC(hardware, "netkit0", "", "fe80::102", false);
+    appendNIC(hardware, "enp8s0", "0000:08:00.0", "fe80::108", false);
+    IPAddress selectedLinkLocal = {};
+    const MachineNicHardwareProfile *selected = prodigyFleetPrivateOverlayNIC(hardware, selectedLinkLocal);
+    suite.expect(selected != nullptr && selected->name == "enp8s0"_ctv && selectedLinkLocal.equals(IPAddress("fe80::108", true)),
+                 "private_overlay_selects_unique_attested_nonpublic_physical_nic");
+
+    MachineHardwareProfile netkitOnly = {};
+    netkitOnly.inventoryComplete = true;
+    appendNIC(netkitOnly, "netkit0", "", "fe80::109", false);
+    suite.expect(prodigyFleetPrivateOverlayNIC(netkitOnly, selectedLinkLocal) == nullptr,
+                 "private_overlay_rejects_virtual_netkit_link_local");
+
+    appendNIC(hardware, "lan0", "virtio1", "fe80::103", false);
+    suite.expect(prodigyFleetPrivateOverlayNIC(hardware, selectedLinkLocal) == nullptr,
+                 "private_overlay_rejects_ambiguous_private_physical_nics");
+
+    char temporary[] = "/tmp/prodigy-private-overlay-policy-XXXXXX";
+    char *directory = ::mkdtemp(temporary);
+    suite.expect(directory != nullptr, "private_overlay_policy_creates_isolated_temporary_directory");
+    if (directory != nullptr)
+    {
+      String configured = {};
+      std::string policy = std::string(directory) + "/private-overlay-interface";
+      const bool installed = prodigyInstallFleetPrivateOverlayDevice(directory, "enp8s0"_ctv) &&
+          prodigyResolveOptionalInterfaceDevice(policy.c_str(), configured) && configured == "enp8s0"_ctv;
+      suite.expect(installed, "private_overlay_policy_atomically_installs_selected_physical_nic");
+      suite.expect(prodigyInstallFleetPrivateOverlayDevice(directory, "enp8s0"_ctv),
+                   "private_overlay_policy_replay_keeps_identical_selection");
+      bool onlyFinalPolicy = true;
+      for (const auto& entry : std::filesystem::directory_iterator(directory))
+        if (entry.path().filename() != "private-overlay-interface") onlyFinalPolicy = false;
+      suite.expect(onlyFinalPolicy, "private_overlay_policy_replay_leaves_no_temporary_selection_file");
+      std::error_code error = {}; std::filesystem::remove_all(directory, error);
+    }
+
+    char conflictTemporary[] = "/tmp/prodigy-private-overlay-conflict-XXXXXX";
+    char *conflictDirectory = ::mkdtemp(conflictTemporary);
+    suite.expect(conflictDirectory != nullptr, "private_overlay_policy_creates_explicit_conflict_directory");
+    if (conflictDirectory != nullptr)
+    {
+      std::string policy = std::string(conflictDirectory) + "/private-overlay-interface";
+      std::ofstream explicitPolicy(policy); explicitPolicy << "operator0\n"; explicitPolicy.close();
+      ::chmod(policy.c_str(), 0644);
+      String configured = {};
+      suite.expect(!prodigyInstallFleetPrivateOverlayDevice(conflictDirectory, "enp8s0"_ctv) &&
+                       prodigyResolveOptionalInterfaceDevice(policy.c_str(), configured) && configured == "operator0"_ctv,
+                   "private_overlay_policy_preserves_explicit_conflicting_selection");
+      std::error_code error = {}; std::filesystem::remove_all(conflictDirectory, error);
+    }
+  }
+
+  {
+    Vector<IPAddress> endpoints = {
+        IPAddress("fd42:147:7::101", true), IPAddress("fd42:147:7::102", true)};
+    String command = {}, failure = {};
+    suite.expect(mothershipBuildNativeGatewayLoopbackRemovalCommand(endpoints, command, &failure) &&
+                     stringContains(command, "'inet6 fd42:147:7::101/128 '") &&
+                     stringContains(command, "'inet6 fd42:147:7::102/128 '") &&
+                     stringContains(command, "'removed=fd42:147:7::101'") &&
+                     stringContains(command, "'removed=fd42:147:7::102'"),
+                 "remove_native_gateway_loopback_emits_exact_address_receipts");
+  }
+
+  {
+    if (::geteuid() != 0)
+    {
+      suite.expect(true, "private_overlay_policy_reader_requires_root_fixture_skipped");
+    }
+    else
+    {
+      char temporary[] = "/tmp/prodigy-private-overlay-reader-XXXXXX";
+      char *directory = ::mkdtemp(temporary);
+      suite.expect(directory != nullptr, "private_overlay_policy_reader_creates_isolated_fixture");
+      if (directory != nullptr)
+      {
+        const std::string policy = std::string(directory) + "/private-overlay-interface";
+        const std::string target = std::string(directory) + "/target";
+        const std::string hardlink = std::string(directory) + "/private-overlay-interface.link";
+        const auto writePolicy = [&](const std::string& path) {
+          std::ofstream output(path); output << "enp8s0\n"; output.close();
+          return output.good();
+        };
+        const auto readPolicy = [&]() {
+          std::string command(mothershipReadPrivateOverlayPolicyCommand().c_str());
+          replaceAll(command, "/etc/prodigy/private-overlay-interface", shellQuote(policy));
+          FILE *pipe = ::popen(("/bin/sh -c " + shellQuote(command)).c_str(), "r");
+          std::string output = {};
+          if (pipe == nullptr) return std::pair<bool, std::string>(false, output);
+          char buffer[32] = {};
+          while (const size_t size = std::fread(buffer, 1, sizeof(buffer), pipe)) output.append(buffer, size);
+          return std::pair<bool, std::string>(::pclose(pipe) == 0, output);
+        };
+        const auto createRegular = [&](mode_t mode) {
+          std::error_code error = {}; std::filesystem::remove(policy, error);
+          std::filesystem::remove(hardlink, error); std::filesystem::remove(target, error);
+          return writePolicy(policy) && ::chmod(policy.c_str(), mode) == 0;
+        };
+        const auto private0600 = createRegular(0600) ? readPolicy() : std::pair<bool, std::string>(false, {});
+        suite.expect(private0600.first && private0600.second == "enp8s0\n",
+                     "private_overlay_policy_reader_accepts_root_owned_0600");
+        const auto readable0644 = createRegular(0644) ? readPolicy() : std::pair<bool, std::string>(false, {});
+        suite.expect(readable0644.first && readable0644.second == "enp8s0\n",
+                     "private_overlay_policy_reader_accepts_root_owned_0644");
+        std::error_code error = {}; std::filesystem::remove(policy, error);
+        const bool symlinkPrepared = writePolicy(target) && ::chmod(target.c_str(), 0600) == 0 &&
+            ::symlink(target.c_str(), policy.c_str()) == 0;
+        suite.expect(symlinkPrepared && !readPolicy().first,
+                     "private_overlay_policy_reader_rejects_symlink");
+        const bool hardlinkPrepared = createRegular(0600) && ::link(policy.c_str(), hardlink.c_str()) == 0;
+        suite.expect(hardlinkPrepared && !readPolicy().first,
+                     "private_overlay_policy_reader_rejects_extra_hardlink");
+        const auto groupWritable = createRegular(0660) ? readPolicy() : std::pair<bool, std::string>(true, {});
+        suite.expect(!groupWritable.first,
+                     "private_overlay_policy_reader_rejects_group_writable_policy");
+        std::filesystem::remove_all(directory, error);
+      }
+    }
   }
 
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

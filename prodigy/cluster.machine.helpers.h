@@ -148,6 +148,91 @@ static inline void prodigyCollectMachineOverlayRouteAddresses(const Machine& mac
   candidates = std::move(underlay);
 }
 
+// A link-local IPv6 address is never a generic peer or control-plane endpoint:
+// its scope is the physical link.  The overlay dataplane is different: it has
+// already selected that physical TCX device and emits to an attested peer MAC.
+// Permit this narrow same-site fallback only when both inventories prove one
+// selected non-Internet NIC and one shared RFC1918 L2 segment.  It deliberately
+// does not add either address to ClusterMachinePeerAddress candidates.
+static inline bool prodigyResolveSameSitePrivateLinkLocalOverlayRoute(
+    const Machine& local, const Machine& remote, IPAddress& sourceAddress,
+    IPAddress& nextHop, String& nextHopMAC)
+{
+  sourceAddress = {};
+  nextHop = {};
+  nextHopMAC.clear();
+
+  IPAddress localLinkLocal = {}, remoteLinkLocal = {};
+  const MachineNicHardwareProfile *localNIC =
+      prodigyFleetPrivateOverlayNIC(local.hardware, localLinkLocal);
+  const MachineNicHardwareProfile *remoteNIC =
+      prodigyFleetPrivateOverlayNIC(remote.hardware, remoteLinkLocal);
+  if (localNIC == nullptr || remoteNIC == nullptr || localLinkLocal.equals(remoteLinkLocal) ||
+      remoteNIC->mac.empty())
+  {
+    return false;
+  }
+
+  auto privateIPv4Subnet = [](const MachineNicSubnetHardwareProfile& subnet,
+                               IPPrefix& prefix) -> bool {
+    prefix = {};
+    if (subnet.address.is6 || subnet.address.isNull() || subnet.subnet.network.is6 ||
+        subnet.subnet.cidr == 0 || subnet.subnet.cidr > 30 ||
+        subnet.subnet.containsAddress(subnet.address) == false)
+    {
+      return false;
+    }
+
+    String addressText = {};
+    if (ClusterMachine::renderIPAddressLiteral(subnet.address, addressText) == false ||
+        prodigyClusterMachinePeerAddressIsPrivate(
+            ClusterMachinePeerAddress {addressText, subnet.subnet.cidr, {}}) == false)
+    {
+      return false;
+    }
+
+    prefix = subnet.subnet.canonicalized();
+    return prefix.network.isNull() == false;
+  };
+
+  uint32_t sharedSegments = 0;
+  for (const MachineNicSubnetHardwareProfile& localSubnet : localNIC->subnets)
+  {
+    IPPrefix localPrefix = {};
+    if (privateIPv4Subnet(localSubnet, localPrefix) == false)
+    {
+      continue;
+    }
+
+    for (const MachineNicSubnetHardwareProfile& remoteSubnet : remoteNIC->subnets)
+    {
+      IPPrefix remotePrefix = {};
+      if (privateIPv4Subnet(remoteSubnet, remotePrefix) == false ||
+          localPrefix.equals(remotePrefix) == false ||
+          localPrefix.containsAddress(remoteSubnet.address) == false ||
+          remotePrefix.containsAddress(localSubnet.address) == false)
+      {
+        continue;
+      }
+
+      if (++sharedSegments != 1)
+      {
+        return false;
+      }
+    }
+  }
+
+  if (sharedSegments != 1)
+  {
+    return false;
+  }
+
+  sourceAddress = localLinkLocal;
+  nextHop = remoteLinkLocal;
+  nextHopMAC.assign(remoteNIC->mac);
+  return true;
+}
+
 static inline bool prodigyMachinePeerAddressMatches(const Machine& machine, const IPAddress& address, const String *addressText = nullptr)
 {
   if (address.isNull())

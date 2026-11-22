@@ -2108,6 +2108,20 @@ int main(void)
     message = reinterpret_cast<Message *>(frame.data());
     suite.expect(ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
                  "cross_cluster_private_bgp_secret_delivery_ingress_accepts_exact_tls_bundle");
+    auto acceptsGatewayMaterial = [&](const String& root, const String& cert, const String& key, const String& peer) {
+      frame.clear();
+      Message::construct(frame, NeuronTopic::crossClusterPrivateBGPSecretDelivery,
+                         liveScope.pairUUID, liveScope.operationUUID, liveScope.keyEpoch, liveScope.tunnelSlot,
+                         liveScope.clusterUUID, liveScope.machineUUID, liveScope.authorityGeneration,
+                         liveScope.gatewayGeneration, privateBGPSecret, root, cert, key, peer);
+      auto *wire = reinterpret_cast<Message *>(frame.data());
+      return ProdigyIngressValidation::validateNeuronPayloadForNeuron(wire->topic, wire->args, wire->terminal());
+    };
+    const String emptyMaterial = {};
+    suite.expect(acceptsGatewayMaterial(emptyMaterial, emptyMaterial, emptyMaterial, emptyMaterial),
+                 "native_ipv6_private_bgp_delivery_accepts_key_only_frame");
+    suite.expect(!acceptsGatewayMaterial(gatewayRootCert, gatewayLocalCert, gatewayLocalKey, emptyMaterial),
+                 "private_bgp_delivery_rejects_partial_tls_material");
     frame.clear(); Message::construct(frame, NeuronTopic::crossClusterPrivateBGPSecretDelivery,
                                       liveScope.pairUUID, liveScope.operationUUID, liveScope.keyEpoch, liveScope.tunnelSlot,
                                       liveScope.clusterUUID, liveScope.machineUUID, liveScope.authorityGeneration,

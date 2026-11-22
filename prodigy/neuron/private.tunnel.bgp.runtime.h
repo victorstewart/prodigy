@@ -3,12 +3,12 @@
 // Private-site BGP is intentionally a different plane from NeuronBGPRuntime.
 // The latter owns provider peers and must never receive a container /96 from a
 // cross-cluster gateway.  This owner is deliberately desired-state first: the
-// MASQUE owner supplies the authenticated tunnel tuple before a socket is ever
-// permitted to exist.
+// enrolled gateway authority selects the carrier and both BGP endpoints.
 
 #include <prodigy/cross.cluster.mesh.route.h>
 #include <prodigy/cross.cluster.path.fault.h>
 #include <prodigy/pair.private.bgp.secret.h>
+#include <prodigy/neuron/private.bgp.firewall.h>
 #include <networking/bgp.h>
 
 class ProdigyCrossClusterPrivateTunnelBGPDesiredState {
@@ -40,12 +40,24 @@ public:
   // Only the transient Vault delivery response populates this field.  The
   // authority contains the digest reference, never this value.
   String sessionKey;
+  CrossClusterGatewayTransport transport = CrossClusterGatewayTransport::masqueQuic;
   bool masqueReady = false;
 };
 
 static inline bool prodigyCrossClusterPrivateTunnelBGPDesiredStateValid(
     const ProdigyCrossClusterPrivateTunnelBGPDesiredState& state)
 {
+  const bool native = state.transport == CrossClusterGatewayTransport::ipv6InIpv6;
+  const bool carrierValid = native ?
+      state.localInsideIPv6.is6 && state.peerInsideIPv6.is6 &&
+      (state.localInsideIPv6.v6[0] & 0xe0) == 0x20 && (state.peerInsideIPv6.v6[0] & 0xe0) == 0x20 &&
+      state.localGatewayInjectionFragment == 0 && state.localGatewayInjectionIPv6.isNull() &&
+      state.localGatewaySourceIPv6.isNull() :
+      state.transport == CrossClusterGatewayTransport::masqueQuic && state.masqueReady &&
+      state.localGatewayInjectionIPv6.is6 && !state.localGatewayInjectionIPv6.isNull() &&
+      state.localGatewaySourceIPv6.is6 && !state.localGatewaySourceIPv6.isNull() &&
+      !state.localGatewayInjectionIPv6.equals(state.localGatewaySourceIPv6) &&
+      switchboardMasqueGatewayContainerFragmentValid(state.localGatewayInjectionFragment);
   return state.pairUUID != 0 && state.pairOperationUUID != 0 && state.localMachineUUID != 0 && state.peerMachineUUID != 0 &&
       state.localMachineUUID != state.peerMachineUUID && state.keyEpoch != 0 &&
       state.authorityGeneration != 0 && state.gatewayGeneration != 0 &&
@@ -57,12 +69,7 @@ static inline bool prodigyCrossClusterPrivateTunnelBGPDesiredStateValid(
       state.tunnelInterface.size() <= 15 && state.localInsideIPv6.is6 && state.peerInsideIPv6.is6 &&
       !state.localInsideIPv6.isNull() && !state.peerInsideIPv6.isNull() &&
       !state.localInsideIPv6.equals(state.peerInsideIPv6) && state.localASN != 0 && state.peerASN != 0 &&
-      state.localBGPID != 0 && state.localGatewayInjectionIPv6.is6 &&
-      !state.localGatewayInjectionIPv6.isNull() && state.localGatewaySourceIPv6.is6 &&
-      !state.localGatewaySourceIPv6.isNull() &&
-      !state.localGatewayInjectionIPv6.equals(state.localGatewaySourceIPv6) &&
-      switchboardMasqueGatewayContainerFragmentValid(state.localGatewayInjectionFragment) &&
-      state.sessionKey.size() >= 32 && state.masqueReady;
+      state.localBGPID != 0 && state.sessionKey.size() == 32 && carrierValid;
 }
 
 static inline bool prodigyCrossClusterPrivateTunnelBGPMatchesAuthority(
@@ -70,7 +77,17 @@ static inline bool prodigyCrossClusterPrivateTunnelBGPMatchesAuthority(
     const ProdigyCrossClusterMasqueGatewayReadiness* readiness,
     const ProdigyCrossClusterPrivateTunnelBGPDesiredState& state)
 {
-  return prodigyCrossClusterMasqueGatewayReady(authority, readiness) &&
+  const bool native = authority.transport == CrossClusterGatewayTransport::ipv6InIpv6;
+  const bool carrierMatches = native ?
+      prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority) &&
+      authority.state == CrossClusterMasqueGatewayState::active &&
+      state.localInsideIPv6.equals(authority.localPublicEndpoint) &&
+      state.peerInsideIPv6.equals(authority.peerPublicEndpoint) :
+      prodigyCrossClusterMasqueGatewayReady(authority, readiness) &&
+      state.tunnelInterface == authority.privateTunnelInterface &&
+      state.localInsideIPv6.equals(authority.privateTunnelLocalIPv6) &&
+      state.peerInsideIPv6.equals(authority.privateTunnelPeerIPv6);
+  return carrierMatches && state.transport == authority.transport &&
       prodigyCrossClusterPrivateTunnelBGPDesiredStateValid(state) &&
       state.pairUUID == authority.pairUUID && state.pairOperationUUID == authority.pairOperationUUID &&
       state.localMachineUUID == authority.localMachineUUID &&
@@ -78,8 +95,7 @@ static inline bool prodigyCrossClusterPrivateTunnelBGPMatchesAuthority(
       state.authorityGeneration == authority.pairAuthorityGeneration &&
       state.gatewayGeneration == authority.generation && state.gatewaySlot == authority.gatewaySlot &&
       state.localSitePrefix.equals(authority.localSitePrefix) &&
-      state.peerSitePrefix.equals(authority.peerSitePrefix) && state.tunnelInterface == authority.privateTunnelInterface &&
-      state.localInsideIPv6.equals(authority.privateTunnelLocalIPv6) && state.peerInsideIPv6.equals(authority.privateTunnelPeerIPv6) &&
+      state.peerSitePrefix.equals(authority.peerSitePrefix) &&
       state.localASN == authority.privateLocalASN && state.peerASN == authority.privatePeerASN && state.localBGPID == authority.privateLocalBGPID &&
       state.sessionKey.size() == 32 && [&]() { String digest = {}; const bool ok = prodigyComputeSHA256Hex(state.sessionKey, digest) &&
           digest == authority.privateSessionCredentialSHA256; Vault::secureClearString(digest); return ok; }();
@@ -96,7 +112,7 @@ static inline bool prodigyCrossClusterPrivateTunnelBGPImportAllowed(
       reportingPeer.equals(state.peerInsideIPv6) && prefix.equals(state.peerSitePrefix) &&
       // A withdrawal is legal only for that same exact NLRI; callers use it
       // to remove the Switchboard fallback immediately.
-      (withdrawn || state.masqueReady);
+      (withdrawn || state.masqueReady || state.transport == CrossClusterGatewayTransport::ipv6InIpv6);
 }
 
 class ProdigyCrossClusterPrivateTunnelBGPPath {
@@ -172,7 +188,7 @@ static inline bool prodigyBuildCrossClusterPrivateTunnelSwitchboardFallback(
   readiness.keyEpoch = authority.keyGeneration;
   readiness.authorityGeneration = authority.pairAuthorityGeneration;
   readiness.gatewayGeneration = authority.generation;
-  readiness.authenticatedMasqueQUICReady = true;
+  readiness.authenticatedMasqueQUICReady = path.state.masqueReady;
   if (!prodigyCrossClusterPrivateTunnelBGPMatchesAuthority(authority, &readiness, path.state)) return false;
   ProdigyCrossClusterMeshRoute mesh = {};
   if (!prodigyBuildCrossClusterMeshRoute(authority, mesh)) return false;
@@ -183,11 +199,9 @@ static inline bool prodigyBuildCrossClusterPrivateTunnelSwitchboardFallback(
   underlay.keyEpoch = path.state.keyEpoch;
   underlay.authorityGeneration = path.state.authorityGeneration;
   underlay.gatewayGeneration = path.state.gatewayGeneration;
-  // The encapsulated packet must enter the local gateway's veth.  The
-  // authenticated private /127 remains exclusively the BGP/TUN binding and
-  // must never be emitted as an outer Switchboard address.
-  underlay.nextHop = path.state.localGatewayInjectionIPv6;
-  underlay.sourceAddress = path.state.localGatewaySourceIPv6;
+  const bool native = authority.transport == CrossClusterGatewayTransport::ipv6InIpv6;
+  underlay.nextHop = native ? authority.peerPublicEndpoint : path.state.localGatewayInjectionIPv6;
+  underlay.sourceAddress = native ? authority.localPublicEndpoint : path.state.localGatewaySourceIPv6;
   if (!prodigyBuildCrossClusterOverlayDatacenterRoute(mesh, underlay, route)) return false;
   route.localContainerRedirectFragment = path.state.localGatewayInjectionFragment;
   return true;
@@ -237,6 +251,7 @@ class NeuronPrivateTunnelBGPRuntime {
   ProdigyCrossClusterPathFaultRequest pathFaultRequest = {};
   ProdigyCrossClusterPathFaultRequest completedPathFaultRequest = {};
   ProdigyCrossClusterPrivateTunnelBGPDesiredState pathFaultPausedState = {};
+  ProdigyPrivateBGPFirewallAdmission nativeListenerFirewall = {};
   void (*pathChanged)(void *) = nullptr;
   void *pathChangedContext = nullptr;
   static void imported(void *context, const BGPIPv6UnicastImport& update)
@@ -248,7 +263,11 @@ class NeuronPrivateTunnelBGPRuntime {
     std::memcpy(prefixAddress.v6, update.prefix.data(), sizeof(prefixAddress.v6));
     IPPrefix prefix = {}; prefix.network = prefixAddress; prefix.cidr = update.cidr;
     if (!prodigyCrossClusterPrivateTunnelBGPImportAllowed(path.state, path.state.peerInsideIPv6, prefix, update.withdrawn)) return;
-    path.peerPrefixImported = !update.withdrawn;
+    // This two-peer carrier always originates its own site. A replacement
+    // UPDATE with an unrelated next hop must revoke an earlier usable route.
+    path.peerPrefixImported = !update.withdrawn &&
+        (path.state.transport != CrossClusterGatewayTransport::ipv6InIpv6 ||
+         std::memcmp(update.nextHop.data(), path.state.peerInsideIPv6.v6, 16) == 0);
     runtime->notifyPathChanged();
   }
   static void sessionChanged(void *context, const IPAddress& peer, bool established)
@@ -262,11 +281,19 @@ class NeuronPrivateTunnelBGPRuntime {
     runtime->notifyPathChanged();
   }
   void notifyPathChanged(void) { if (pathChanged) pathChanged(pathChangedContext); }
+  static bool privateBGPFirewallAddress(const IPAddress& address, String& text)
+  {
+    text.clear(); char buffer[INET6_ADDRSTRLEN] = {};
+    if (!address.is6 || inet_ntop(AF_INET6, address.v6, buffer, sizeof(buffer)) == nullptr) return false;
+    text.assign(buffer); return true;
+  }
 public:
   ~NeuronPrivateTunnelBGPRuntime() { withdrawAll(); }
   void withdrawAll(void) { clearPaths(); Vault::secureClearString(deliveredSecret); deliveredScope = {}; pathFaultPaused = false; pathFaultRequest = {}; completedPathFaultRequest = {}; Vault::secureClearString(pathFaultPausedState.sessionKey); pathFaultPausedState = {}; }
   void setPathChangedObserver(void (*observer)(void *), void *context)
   { pathChanged = observer; pathChangedContext = context; }
+  void setHostFirewallExecutor(ProdigyPrivateBGPFirewallCommandExecutor executor, void *context)
+  { nativeListenerFirewall.setExecutor(executor, context); }
   bool installDeliveredSecret(ProdigyPairPrivateBGPSecretDeliveryResponse& response)
   {
     if (!response.accepted || !prodigyPairPrivateBGPSecretScopeValid(response.scope) || response.credential.size() != 32) return false;
@@ -363,56 +390,83 @@ public:
                  const ProdigyCrossClusterPrivateTunnelBGPDesiredState* state,
                  int gatewayNetworkNamespaceFD)
   {
-    if (state == nullptr || !sameDeliveredScope(authority))
-    { if (pathFaultPaused) clearPaths(); else withdrawAll(); return false; }
+    if (state == nullptr || authority.state != CrossClusterMasqueGatewayState::active || !sameDeliveredScope(authority))
+    { withdrawAll(); return false; }
+    const bool native = authority.transport == CrossClusterGatewayTransport::ipv6InIpv6;
+    if (!native && readiness != nullptr && !prodigyCrossClusterMasqueGatewayReady(authority, readiness))
+    { withdrawAll(); return false; }
     // Neuron obtains this descriptor from the live gateway immediately before
     // reconciliation. A transient acquisition failure removes any stale path
     // and fallback while retaining only the authenticated in-memory scope for
     // Neuron's tuple-bound retry; authority or scope loss above remains
     // terminal and clears that scope too.
-    if (gatewayNetworkNamespaceFD < 0) { clearPaths(); return false; }
+    if ((!native && readiness == nullptr) || gatewayNetworkNamespaceFD < 0) { clearPaths(); return false; }
     ProdigyCrossClusterPrivateTunnelBGPDesiredState resolved = *state;
     Vault::secureClearString(resolved.sessionKey); resolved.sessionKey = deliveredSecret;
     if (!prodigyCrossClusterPrivateTunnelBGPMatchesAuthority(authority, readiness, resolved))
-    { Vault::secureClearString(resolved.sessionKey); if (pathFaultPaused) clearPaths(); else withdrawAll(); return false; }
+    { Vault::secureClearString(resolved.sessionKey); withdrawAll(); return false; }
+    const bool nativeListener = native && authority.localRole == CrossClusterMasqueGatewayRole::listener;
     // Only an exact current tuple counts as retained.  A new generation may
     // keep the same pair identity while rotating the peer, key, or local /96;
     // treating that old UPDATE as current would suppress the required replace.
     const bool currentlyAdvertised = paths.size() == 1 &&
         prodigyCrossClusterPrivateTunnelBGPPathUsable(paths[0]) &&
-        paths[0].state.sessionKey == deliveredSecret &&
+        paths[0].state.sessionKey == deliveredSecret && paths[0].state.tunnelInterface == resolved.tunnelInterface &&
         prodigyCrossClusterPrivateTunnelBGPMatchesAuthority(authority, readiness, paths[0].state);
     ProdigyCrossClusterSiteBGPRoutePlan routePlan = {};
-    if (!prodigyBuildCrossClusterSiteBGPRoutePlan(authority, readiness, currentlyAdvertised, routePlan))
-    { Vault::secureClearString(resolved.sessionKey); if (pathFaultPaused) clearPaths(); else withdrawAll(); return false; }
+    if (!prodigyBuildCrossClusterSiteBGPRoutePlanForCarrier(authority, native || prodigyCrossClusterMasqueGatewayReady(authority, readiness), currentlyAdvertised, routePlan))
+    { Vault::secureClearString(resolved.sessionKey); withdrawAll(); return false; }
     // A matching retained publication is idempotent.  Its route remains on
     // this authenticated private peer; it is never handed to provider BGP.
     if (routePlan.action == BGPIPv6UnicastAdvertisementAction::none)
-    { Vault::secureClearString(resolved.sessionKey); return true; }
+    {
+      if (nativeListener) {
+        String peer = {}, local = {};
+        if (!privateBGPFirewallAddress(resolved.peerInsideIPv6, peer) ||
+            !privateBGPFirewallAddress(resolved.localInsideIPv6, local) ||
+            !nativeListenerFirewall.reconcile(resolved.pairUUID, resolved.localMachineUUID, peer, local)) {
+          Vault::secureClearString(resolved.sessionKey); clearPaths(); return false;
+        }
+      } else if (!nativeListenerFirewall.withdraw()) { Vault::secureClearString(resolved.sessionKey); return false; }
+      Vault::secureClearString(resolved.sessionKey); return true;
+    }
     if (routePlan.action != BGPIPv6UnicastAdvertisementAction::announce ||
         !routePlan.localSitePrefix.equals(resolved.localSitePrefix))
-    { Vault::secureClearString(resolved.sessionKey); if (pathFaultPaused) clearPaths(); else withdrawAll(); return false; }
+    { Vault::secureClearString(resolved.sessionKey); withdrawAll(); return false; }
+    // Retire the old listener and its exact host admission before creating a
+    // replacement.  The new admission must be installed afterwards; otherwise
+    // clearPaths would remove it immediately before bind/listen.
     clearPaths();
+    if (nativeListener) {
+      String peer = {}, local = {};
+      if (!privateBGPFirewallAddress(resolved.peerInsideIPv6, peer) ||
+          !privateBGPFirewallAddress(resolved.localInsideIPv6, local) ||
+          !nativeListenerFirewall.reconcile(resolved.pairUUID, resolved.localMachineUUID, peer, local)) {
+        Vault::secureClearString(resolved.sessionKey); return false;
+      }
+    } else if (!nativeListenerFirewall.withdraw()) { Vault::secureClearString(resolved.sessionKey); return false; }
     ProdigyCrossClusterPrivateTunnelBGPPath path = {};
     path.state = std::move(resolved);
     path.siteRoutePlan = routePlan;
-    // This is the only point a socket can be created: a matching MASQUE
-    // receipt and authenticated Vault secret have both been admitted.  The
-    // common BGPHub owns the peer and closes it again on any loss above.
+    // Bind the admitted carrier and Vault credential before starting the peer.
     hub.ourBGPID = path.state.localBGPID;
     hub.ourASN = path.state.localASN;
+    const uint8_t hopLimit = native ? BGP_ROUTED_IPV6_HOP_LIMIT : BGP_PRIVATE_MASQUE_HOP_LIMIT;
+    const auto binding = native && authority.publicRelayUUID == 0 ?
+        BGPPrivateDeviceBinding::routedAddress : BGPPrivateDeviceBinding::interface;
     const bool transportStarted = authority.localRole == CrossClusterMasqueGatewayRole::listener ?
         hub.listenPrivatePeer(path.state.peerASN, path.state.peerInsideIPv6,
                               path.state.localInsideIPv6, path.state.sessionKey,
                               &imported, this, &sessionChanged, this,
-                              gatewayNetworkNamespaceFD, path.state.tunnelInterface) :
+                              gatewayNetworkNamespaceFD, path.state.tunnelInterface, hopLimit, binding) :
         authority.localRole == CrossClusterMasqueGatewayRole::connector &&
         hub.addPeer(path.state.peerASN, path.state.peerInsideIPv6,
-                    path.state.localInsideIPv6, path.state.sessionKey, BGP_PRIVATE_MASQUE_HOP_LIMIT,
+                    path.state.localInsideIPv6, path.state.sessionKey, hopLimit,
                     &imported, this, &sessionChanged, this,
-                    gatewayNetworkNamespaceFD, &path.state.tunnelInterface);
+                    gatewayNetworkNamespaceFD, &path.state.tunnelInterface, binding);
     if (!transportStarted)
     {
+      if (nativeListener) (void)nativeListenerFirewall.withdraw();
       Vault::secureClearString(path.state.sessionKey);
       return false;
     }
@@ -434,7 +488,7 @@ public:
   bool hasCrossClusterPathFault(const ProdigyCrossClusterPathFaultRequest& request) const
   { return pathFaultPaused && prodigyCrossClusterPathFaultRequestEqual(pathFaultRequest, request); }
 private:
-  void clearPaths(void) { for (auto& path : paths) { if (path.localPrefixAnnounced) hub.withdrawPrefix(path.siteRoutePlan.localSitePrefix); hub.withdrawPeer(path.state.peerInsideIPv6); Vault::secureClearString(path.state.sessionKey); } paths.clear(); notifyPathChanged(); }
+  void clearPaths(void) { if (!nativeListenerFirewall.withdraw()) basics_log("private BGP firewall withdrawal deferred\n"); for (auto& path : paths) { if (path.localPrefixAnnounced) hub.withdrawPrefix(path.siteRoutePlan.localSitePrefix); hub.withdrawPeer(path.state.peerInsideIPv6); Vault::secureClearString(path.state.sessionKey); } paths.clear(); notifyPathChanged(); }
   bool sameDeliveredScope(const CrossClusterMasqueGatewayAuthority& authority) const
   { return deliveredSecret.size() == 32 && deliveredScope.pairUUID == authority.pairUUID && deliveredScope.operationUUID == authority.pairOperationUUID &&
       deliveredScope.keyEpoch == authority.keyGeneration && deliveredScope.tunnelSlot == authority.tunnelSlot &&

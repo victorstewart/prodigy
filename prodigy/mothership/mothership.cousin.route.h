@@ -7,6 +7,8 @@
 #include <string_view>
 
 #include <prodigy/cousin.route.h>
+#include <prodigy/cousin.discovery.h>
+#include <prodigy/types.h>
 
 // Caller-owned fields for one retry-stable route generation.  Mothership
 // derives the pair, cluster, application, and service identities from the
@@ -94,8 +96,7 @@ static inline bool mothershipParseCousinRouteIntentJSON(
       std::memcpy(text, value.data(), value.size());
       intent.destinationPublicAddress = {};
       intent.destinationPublicAddress.is6 = true;
-      if (::inet_pton(AF_INET6, text, intent.destinationPublicAddress.v6) != 1 ||
-          intent.destinationPublicAddress.isNull()) return reject();
+      if (::inet_pton(AF_INET6, text, intent.destinationPublicAddress.v6) != 1) return reject();
       char canonical[INET6_ADDRSTRLEN] = {};
       if (::inet_ntop(AF_INET6, intent.destinationPublicAddress.v6, canonical, sizeof(canonical)) == nullptr ||
           value != std::string_view(canonical)) return reject();
@@ -131,7 +132,7 @@ static inline bool mothershipParseCousinRouteIntentJSON(
     else
     {
       uint64_t value = 0;
-      if (field.value.get(value) != simdjson::SUCCESS || value == 0) return reject();
+      if (field.value.get(value) != simdjson::SUCCESS || (index != 11 && value == 0)) return reject();
       if (index == 10) {
         if (value > UINT8_MAX) return reject();
         intent.destinationCIDR = uint8_t(value);
@@ -148,11 +149,82 @@ static inline bool mothershipParseCousinRouteIntentJSON(
   constexpr uint32_t required = (uint32_t(1) << 17) - 1;
   if ((seen & required) != required ||
       (intent.endpointKind == CousinRouteEndpointKind::privateContainer ?
-       (intent.destinationRoutablePrefixUUID != 0 || intent.destinationCIDR != 128) :
-       intent.destinationRoutablePrefixUUID == 0) || intent.expiresAtMs <= intent.issuedAtMs ||
+       (intent.destinationRoutablePrefixUUID != 0 || intent.destinationCIDR != 128 ||
+        (intent.destinationPublicAddress.isNull() != (intent.destinationTCPPort == 0))) :
+       (intent.destinationRoutablePrefixUUID == 0 || intent.destinationPublicAddress.isNull() ||
+        intent.destinationTCPPort == 0)) || intent.expiresAtMs <= intent.issuedAtMs ||
       intent.expiresAtMs - intent.issuedAtMs > cousinRouteMaximumLifetimeMs ||
       intent.destinationCIDR == 0 || intent.destinationCIDR > 128 ||
       intent.pathMTU < cousinRouteMinimumPathMTU || intent.pathMTU > cousinRouteMaximumPathMTU)
     return reject();
+  return true;
+}
+
+// A private-container request may omit its endpoint or preserve one from a
+// prior authenticated observation.  The destination Brain's current discovery
+// record remains authoritative in both cases.
+static inline bool mothershipResolvePrivateCousinRouteEndpoint(
+    const MothershipCousinRouteIntent& intent,
+    const ProdigyLocalCousinServicePermission& source,
+    const ProdigyLocalCousinServicePermission& destination,
+    const ProdigyCousinDiscoveryResponse& discovery,
+    const Vector<DeploymentIdentityStatefulMember>& cohort,
+    ProdigyCousinCounterpart& endpoint)
+{
+  endpoint = {};
+  if (intent.endpointKind != CousinRouteEndpointKind::privateContainer ||
+      intent.destinationRoutablePrefixUUID != 0 || intent.destinationCIDR != 128 ||
+      (intent.destinationPublicAddress.isNull() != (intent.destinationTCPPort == 0)) ||
+      !prodigyLocalCousinServicePermissionValid(source) ||
+      !prodigyLocalCousinServicePermissionValid(destination) ||
+      discovery.protocolVersion != ProdigyCousinDiscoveryResponse::version || !discovery.success ||
+      discovery.records.size() > ProdigyCousinDiscoveryMaximumRecords) return false;
+
+  uint16_t querySlot = CousinRouteSlotBitmap::slotCount;
+  for (uint16_t slot = 0; slot < CousinRouteSlotBitmap::slotCount; ++slot)
+    if (intent.slots.contains(slot)) { querySlot = slot; break; }
+  if (querySlot == CousinRouteSlotBitmap::slotCount) return false;
+
+  const ProdigyCousinCounterpart *selected = nullptr;
+  Vector<const ProdigyCousinCounterpart *> eligible = {};
+  for (const auto& candidate : discovery.records)
+  {
+    if (candidate.routablePrefixUUID != 0 ||
+        !prodigyCousinCounterpartMatchesPermission(candidate, source, querySlot, true) ||
+        !prodigyLocalCousinServicePermissionEqual(candidate.permission, destination)) continue;
+    bool ownsEveryRequestedSlot = true;
+    for (uint16_t slot = 0; slot < CousinRouteSlotBitmap::slotCount; ++slot)
+      if (intent.slots.contains(slot) && !candidate.ownedSlots.contains(slot)) {
+        ownsEveryRequestedSlot = false;
+        break;
+      }
+    if (!ownsEveryRequestedSlot) continue;
+
+    const DeploymentIdentityStatefulMember *member = nullptr;
+    for (const auto& row : cohort) {
+      if (row.clusterUUID != destination.localClusterUUID || row.containerUUID != candidate.containerUUID ||
+          row.machineUUID != candidate.nodeUUID || row.shardGroup != candidate.shardGroup) continue;
+      if (member) return false;
+      member = &row;
+    }
+    if (!member) continue;
+    // Multiple advertisements are interchangeable only for live replicas of
+    // one all-writers shard. Conflicting endpoint identities stay ambiguous.
+    for (const auto *previous : eligible) {
+      if (previous->containerUUID == candidate.containerUUID ||
+          (previous->publicAddress.equals(candidate.publicAddress) && previous->publicTCPPort == candidate.publicTCPPort) ||
+          previous->shardGroup != candidate.shardGroup) return false;
+    }
+    eligible.push_back(&candidate);
+    if (!intent.destinationPublicAddress.isNull() &&
+        (!intent.destinationPublicAddress.equals(candidate.publicAddress) || intent.destinationTCPPort != candidate.publicTCPPort)) continue;
+    if (!selected || candidate.containerUUID < selected->containerUUID) selected = &candidate;
+  }
+  if (!selected) return false;
+  if (eligible.size() > 1) {
+    for (const auto& row : cohort)
+      if (row.clusterUUID == destination.localClusterUUID && row.shardGroup == selected->shardGroup && !row.allMasters) return false;
+  }
+  endpoint = *selected;
   return true;
 }

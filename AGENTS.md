@@ -1,5 +1,35 @@
 # Prodigy Host Safety Rules
 
+## Switchboard packet delivery and BGP ownership
+
+- Services exchange globally unique private IPv6 container addresses. For
+  containers on different machines in one cluster, Switchboard's egress TCX
+  path wraps the packet in IPv6 addressed to the destination machine's
+  reachable underlay address. Ingress on that machine validates the envelope,
+  decapsulates it and delivers the original packet to the destination container.
+- Use the site's existing private subnet routes and next hops for the outer
+  packet. Where the subnet is routed, the Ethernet next hop is the router and
+  the outer IPv6 destination remains the destination machine. Same-site delivery
+  must work without container-prefix BGP peering, per-sibling host routes, or an
+  extra forwarding VM.
+- A machine may originate only prefixes it owns or consumes. A machine serving
+  as a working Switchboard router may also originate registered prefixes owned by
+  its cluster while it can forward traffic for them. Withdraw the cluster
+  advertisement when that forwarding path is lost.
+- Across sites, use the same IPv6 encapsulation routine with an authorized
+  gateway in the destination site's public IPv6 slice as the outer destination.
+  Routers forward on that outer address in both cases. Mothership derives the
+  slice from the registered fleet prefix and the durable datacenter tag. Inside
+  the destination site, use the same machine encapsulation path when the
+  workload is on another host. LAN's delegated public relay and backhaul are
+  specific to its Internet edge.
+- Send the forwarding information before service pairing notifications. Verify
+  the Switchboard encapsulation table on both sending endpoints before the
+  application can dial. TCX must drop packets with no eligible mapping. On teardown, revoke the
+  pairing and retire entries after their last consumer leaves. Apply the same
+  lifecycle within and across sites. Existing subnet routes belong to the
+  underlay and have their own lifetime.
+
 ## Shared Network Service Restarts
 
 Before restarting a shared network or underlay service, inspect its reverse

@@ -466,6 +466,128 @@ int main()
   reusedProjection.authorities = reusedHostAuthorities;
   suite.expect(prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(reusedProjection, 0xE001, 0xA001),
                "gateway_projection_accepts_two_exact_pair_distinct_authorities");
+  ProdigyCrossClusterMasqueGatewayAuthorityProjection relay = {};
+  relay.protocolVersion = relay.lastHopVersion;
+  relay.targetClusterUUID = 0xE001;
+  relay.targetMachineUUID = 0xA002;
+  const auto localSite = prodigyContainerDatacenterSitePrefix(1);
+  const auto peerSite = prodigyContainerDatacenterSitePrefix(2);
+  relay.lastHops.push_back({0x01000042u, peerSite, localSite});
+  String relayWire;
+  ProdigyCrossClusterMasqueGatewayAuthorityProjection receivedRelay;
+  suite.expect(BitseryEngine::serialize(relayWire, relay) &&
+               BitseryEngine::deserializeSafe(relayWire, receivedRelay) &&
+               prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(receivedRelay, 0xE001, 0xA002) &&
+               !prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(receivedRelay, 0xE001, 0xA003) &&
+               !prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(receivedRelay, 0xE002, 0xA002),
+               "native_last_hop_only_reaches_named_machine_in_named_cluster");
+  relay.lastHops.push_back({0x01000042u, peerSite, localSite});
+  suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityProjectionValid(relay, 0xE001),
+               "native_last_hop_rejects_duplicate_grant");
+  relay.lastHops.pop_back();
+  relay.lastHops[0].gatewayMachineIdentity = 0x02000042u;
+  suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityProjectionValid(relay, 0xE001),
+               "native_last_hop_rejects_foreign_gateway_identity");
+  auto publicEndpointOwnerRoute = [](uint128_t pairUUID, uint128_t ownerMachineUUID,
+                                     uint16_t site, uint16_t endpointHost, uint8_t ownerNic) {
+    ProdigyPublicIPv6EndpointOwnerRoute route = {};
+    route.pairUUID = pairUUID; route.ownerMachineUUID = ownerMachineUUID;
+    route.authorityGeneration = 7; route.gatewayGeneration = 11;
+    route.ownerPublicPrefix.network.is6 = true;
+    route.ownerPublicPrefix.network.v6[0] = 0x26; route.ownerPublicPrefix.network.v6[1] = 0x02;
+    route.ownerPublicPrefix.network.v6[2] = 0xfa; route.ownerPublicPrefix.network.v6[3] = 0xc0;
+    route.ownerPublicPrefix.network.v6[4] = uint8_t(site >> 8); route.ownerPublicPrefix.network.v6[5] = uint8_t(site);
+    route.ownerPublicPrefix.cidr = 48;
+    route.peerEndpoint.is6 = true; route.peerEndpoint.v6[0] = 0x26; route.peerEndpoint.v6[1] = 0x02;
+    route.peerEndpoint.v6[2] = 0xfa; route.peerEndpoint.v6[3] = 0xc0; route.peerEndpoint.v6[5] = 2;
+    route.peerEndpoint.v6[8] = 1;
+    route.endpoint = route.ownerPublicPrefix.network; route.endpoint.v6[8] = uint8_t(endpointHost >> 8);
+    route.endpoint.v6[9] = uint8_t(endpointHost);
+    route.peerSitePrefix = prodigyContainerDatacenterSitePrefix(2);
+    route.localSitePrefix = prodigyContainerDatacenterSitePrefix(1);
+    route.ownerLinkLocalIPv6.is6 = true; route.ownerLinkLocalIPv6.v6[0] = 0xfe;
+    route.ownerLinkLocalIPv6.v6[1] = 0x80; route.ownerLinkLocalIPv6.v6[15] = ownerNic;
+    return route;
+  };
+  ProdigyCrossClusterMasqueGatewayAuthorityProjection endpointOwners = {};
+  endpointOwners.protocolVersion = endpointOwners.endpointOwnerRouteVersion;
+  endpointOwners.targetClusterUUID = 0xE001; endpointOwners.targetMachineUUID = 0xA003;
+  endpointOwners.endpointOwnerRoutes.push_back(publicEndpointOwnerRoute(0x111, 0xA001, 1, 0x201, 1));
+  endpointOwners.endpointOwnerRoutes.push_back(publicEndpointOwnerRoute(0x222, 0xA002, 1, 0x202, 2));
+  String endpointOwnerWire;
+  ProdigyCrossClusterMasqueGatewayAuthorityProjection receivedEndpointOwners;
+  suite.expect(BitseryEngine::serialize(endpointOwnerWire, endpointOwners) &&
+                   BitseryEngine::deserializeSafe(endpointOwnerWire, receivedEndpointOwners) &&
+                   prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
+                       receivedEndpointOwners, 0xE001, 0xA003) &&
+                   receivedEndpointOwners.endpointOwnerRoutes.size() == 2,
+               "public_endpoint_owner_routes_reach_non_owner_ingress");
+  auto routedOwners = endpointOwners;
+  routedOwners.protocolVersion = routedOwners.endpointOwnerIdentityVersion;
+  for (auto& route : routedOwners.endpointOwnerRoutes)
+  {
+    route.ownerMachineIdentity = 0x01000000u | static_cast<uint32_t>(route.ownerMachineUUID);
+    route.ownerLinkLocalIPv6 = {};
+  }
+  ProdigyCrossClusterMasqueGatewayAuthorityProjection decodedRoutedOwners;
+  String routedWire;
+  suite.expect(BitseryEngine::serialize(routedWire, routedOwners) && BitseryEngine::deserializeSafe(routedWire, decodedRoutedOwners) &&
+               prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(decodedRoutedOwners, 0xE001, 0xA003) &&
+               decodedRoutedOwners.endpointOwnerRoutes == routedOwners.endpointOwnerRoutes, "native_endpoint_owner_uses_ordinary_machine_identity");
+  auto wrongSite = routedOwners;
+  wrongSite.endpointOwnerRoutes[0].ownerMachineIdentity ^= 0x03000000u;
+  suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityProjectionValid(wrongSite, 0xE001),
+               "endpoint_owner_rejects_foreign_underlay_machine");
+  const auto& ownRoute = receivedEndpointOwners.endpointOwnerRoutes.front();
+  CrossClusterMasqueGatewayAuthority router = {};
+  router.state = CrossClusterMasqueGatewayState::active;
+  router.transport = CrossClusterGatewayTransport::ipv6InIpv6;
+  router.localMachineUUID = ownRoute.ownerMachineUUID;
+  router.pairUUID = ownRoute.pairUUID;
+  router.localPublicPrefix = ownRoute.ownerPublicPrefix;
+  router.localPublicEndpoint = ownRoute.endpoint;
+  router.pairAuthorityGeneration = ownRoute.authorityGeneration;
+  router.generation = ownRoute.gatewayGeneration;
+  suite.expect(prodigyPublicIPv6RouterOwnsEndpoint(router, ownRoute, ownRoute.ownerMachineUUID) &&
+               !prodigyPublicIPv6RouterOwnsEndpoint(router, ownRoute, 0xA003), "site_origin_requires_exact_active_gateway_owner");
+  auto staleRouter = router;
+  ++staleRouter.generation;
+  auto delegatedRouter = router;
+  delegatedRouter.publicRelayUUID = 7;
+  auto withdrawnRouter = router;
+  withdrawnRouter.state = CrossClusterMasqueGatewayState::withdrawn;
+  suite.expect(!prodigyPublicIPv6RouterOwnsEndpoint(staleRouter, ownRoute, ownRoute.ownerMachineUUID) &&
+               !prodigyPublicIPv6RouterOwnsEndpoint(delegatedRouter, ownRoute, ownRoute.ownerMachineUUID) &&
+               !prodigyPublicIPv6RouterOwnsEndpoint(withdrawnRouter, ownRoute, ownRoute.ownerMachineUUID),
+               "delegated_withdrawn_and_superseded_gateways_do_not_originate");
+  SwitchboardOverlayRoutingConfig initialCarrier = {};
+  prodigyProjectPublicIPv6EndpointIngress(0xA001, decodedRoutedOwners.endpointOwnerRoutes, initialCarrier);
+  suite.expect(initialCarrier.publicIPv6TunnelIngress.size() == 1 && initialCarrier.publicIPv6TunnelTransit.size() == 1 &&
+                   initialCarrier.publicIPv6TunnelIngress.front().localEndpoint.equals(receivedEndpointOwners.endpointOwnerRoutes[0].endpoint) &&
+                   initialCarrier.publicIPv6TunnelTransit.front().localEndpoint.equals(receivedEndpointOwners.endpointOwnerRoutes[1].endpoint) &&
+                   initialCarrier.publicIPv6TunnelTransit.front().ownerMachineIdentity == 0x0100A002u &&
+                   initialCarrier.machineRoutes.empty(), "native_public_endpoints_forward_before_private_bgp_or_balancer");
+  prodigyProjectPublicIPv6EndpointIngress(0xA001, {}, initialCarrier);
+  suite.expect(initialCarrier.publicIPv6TunnelIngress.empty() && initialCarrier.publicIPv6TunnelTransit.empty(),
+               "native_public_endpoint_projection_withdraws_both_map_grants");
+  auto duplicatePublicEndpoint = endpointOwners;
+  duplicatePublicEndpoint.endpointOwnerRoutes[1].endpoint = duplicatePublicEndpoint.endpointOwnerRoutes[0].endpoint;
+  suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityProjectionValid(duplicatePublicEndpoint, 0xE001),
+               "public_endpoint_owner_routes_reject_duplicate_endpoint");
+  auto endpointOutsideOwnerPrefix = endpointOwners;
+  endpointOutsideOwnerPrefix.endpointOwnerRoutes[0].endpoint.v6[5] = 2;
+  suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityProjectionValid(endpointOutsideOwnerPrefix, 0xE001),
+               "public_endpoint_owner_routes_reject_endpoint_outside_owner_prefix");
+  auto withdrawnEndpointOwners = endpointOwners;
+  withdrawnEndpointOwners.endpointOwnerRoutes.clear();
+  String withdrawnEndpointOwnerWire;
+  ProdigyCrossClusterMasqueGatewayAuthorityProjection receivedWithdrawnEndpointOwners;
+  suite.expect(BitseryEngine::serialize(withdrawnEndpointOwnerWire, withdrawnEndpointOwners) &&
+                   BitseryEngine::deserializeSafe(withdrawnEndpointOwnerWire, receivedWithdrawnEndpointOwners) &&
+                   prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
+                       receivedWithdrawnEndpointOwners, 0xE001, 0xA003) &&
+                   receivedWithdrawnEndpointOwners.endpointOwnerRoutes.empty(),
+               "public_endpoint_owner_route_snapshot_withdrawal_is_valid");
   auto interfaceCollision = reusedHostAuthorities;
   interfaceCollision[1].privateTunnelInterface = interfaceCollision[0].privateTunnelInterface;
   suite.expect(!prodigyCrossClusterMasqueGatewayAuthoritiesValid(interfaceCollision, 0xE001),
