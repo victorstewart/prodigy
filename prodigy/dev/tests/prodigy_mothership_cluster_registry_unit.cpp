@@ -48,6 +48,22 @@ static String recoveryDigest(char byte)
   return result;
 }
 
+static MothershipProdigyCluster crossClusterFixtureCluster(const String& name, uint128_t uuid)
+{
+  MothershipProdigyCluster cluster = {};
+  cluster.name = name; cluster.clusterUUID = uuid;
+  cluster.deploymentMode = MothershipClusterDeploymentMode::test;
+  cluster.architecture = nametagCurrentBuildMachineArchitecture();
+  cluster.test.specified = true;
+  cluster.test.workspaceRoot.snprintf<"/tmp/prodigy-cross-cluster-fixture-{itoh}"_ctv>(uuid);
+  cluster.test.machineCount = 1; cluster.test.enableFakeIpv4Boundary = false;
+  cluster.nBrains = 1; cluster.includeLocalMachine = false; cluster.topology.version = 1;
+  ClusterMachine machine = {}; machine.uuid = uuid + 0x10000; machine.isBrain = true;
+  machine.kind = MachineConfig::MachineKind::vm; machine.backing = ClusterMachineBacking::owned;
+  machine.lifetime = MachineLifetime::owned; cluster.topology.machines.push_back(machine);
+  return cluster;
+}
+
 static MothershipLocalAuthorityRecoveryCohortRequest planBoundRecoveryFixture(uint32_t gatewaysPerMember)
 {
   MothershipLocalAuthorityRecoveryCohortRequest request = {};
@@ -722,6 +738,19 @@ static void testTruthRegistry(TestSuite& suite, const String& directory)
   grant.bootNonce = 75;
   {
     MothershipClusterRegistry registry(path);
+    // A global writer group spanning sites is now an explicitly opt-in
+    // cross-cluster operation.  The registry, not its group payload, owns
+    // those opt-ins.
+    for (uint128_t uuid : {uint128_t(73), uint128_t(74)})
+    {
+      String name = {};
+      name.assign(uuid == 73 ? "truth-a" : "truth-b");
+      MothershipProdigyCluster cluster = crossClusterFixtureCluster(name, uuid);
+      MothershipProdigyCluster stored = {}; bool resumed = false;
+      suite.expect(registry.createCluster(cluster, &stored, &failure) &&
+          registry.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled,
+              stored, resumed, &failure), "Truth global writer site explicitly enables cross-cluster mode");
+    }
     suite.expect(registry.saveGlobalSingleWriterGroup(0, state, &failure) && state.revision == 1, "Truth durable genesis");
     auto independent = state;
     independent.group.membershipUUID = 171; independent.group.operationUUID = 172;
@@ -937,7 +966,16 @@ static void testGlobalSingleWriterCompatibility(TestSuite& suite, const String& 
   { TidesDB database(migrated);
     suite.expect(database.write("application_placements"_ctv,"truth/global"_ctv,bytes,&failure),"write original singleton storage fixture"); }
   { MothershipClusterRegistry registry(migrated); MothershipGlobalSingleWriterGroup recovered;
-    suite.expect(registry.loadGlobalSingleWriterGroup(71,recovered,&failure) && recovered.revision==legacy.revision &&
+    bool sitesEnabled = true;
+    for (uint128_t site : legacy.sites) {
+      String name = {}; name.snprintf<"migrated-global-{itoh}"_ctv>(site);
+      MothershipProdigyCluster cluster = crossClusterFixtureCluster(name, site);
+      MothershipProdigyCluster stored = {}; bool modeResumed = false;
+      sitesEnabled = sitesEnabled && registry.createCluster(cluster, &stored, &failure) &&
+          registry.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled,
+                                              stored, modeResumed, &failure);
+    }
+    suite.expect(sitesEnabled && registry.loadGlobalSingleWriterGroup(71,recovered,&failure) && recovered.revision==legacy.revision &&
         registry.saveGlobalSingleWriterGroup(recovered.revision,recovered,&failure),"legacy singleton migrates to its typed group key on save"); }
   { MothershipClusterRegistry registry(migrated); MothershipGlobalSingleWriterGroup recovered;
     Vector<MothershipGlobalSingleWriterGroup> groups;
@@ -1000,6 +1038,14 @@ static void testTruthPrivateRoutes(TestSuite& suite, const String& directory, ui
       "Truth private member coverage rejects ambiguous endpoint owners");
   String path, failure;
   path.snprintf<"{}/global-private-routes-{itoa}"_ctv>(directory,applicationID);
+  auto enableFixtureCluster = [&](MothershipClusterRegistry& registry, uint128_t uuid) {
+    String name = {}; name.snprintf<"private-route-{itoh}"_ctv>(uuid);
+    MothershipProdigyCluster cluster = crossClusterFixtureCluster(name, uuid);
+    MothershipProdigyCluster stored = {}; bool resumed = false;
+    return registry.createCluster(cluster, &stored, &failure) &&
+        registry.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled,
+                                            stored, resumed, &failure);
+  };
   auto record = [&](auto& registry,const auto& route) {
     CousinRouteRecord saved; bool resumed = false;
     return registry.recordCousinRoute(route,saved,resumed,&failure);
@@ -1016,6 +1062,8 @@ static void testTruthPrivateRoutes(TestSuite& suite, const String& directory, ui
   };
   {
     MothershipClusterRegistry registry(path);
+    suite.expect(enableFixtureCluster(registry, 73) && enableFixtureCluster(registry, 74),
+        "Truth private routes explicitly opt both clusters into intercluster work");
     suite.expect(record(registry,seed) && record(registry,second) && record(registry,learner),
         "Truth private member routes share the admitted permission contract without replacing a surviving endpoint");
     auto duplicate = learner; duplicate.routeUUID++; duplicate.operationUUID++;
@@ -1147,6 +1195,15 @@ int main(int argc, char** argv)
     const auto seeding = makeRoute(0x5406, 5, 4, 0, false);
     {
       MothershipClusterRegistry routes(graphRoutePath);
+      auto enableGraphCluster = [&](uint128_t uuid) {
+        String name = {}; name.snprintf<"graph-route-{itoh}"_ctv>(uuid);
+        MothershipProdigyCluster cluster = crossClusterFixtureCluster(name, uuid);
+        MothershipProdigyCluster stored = {}; bool resumed = false;
+        return routes.createCluster(cluster, &stored, &failure) &&
+            routes.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled, stored, resumed, &failure);
+      };
+      suite.expect(enableGraphCluster(owner) && enableGraphCluster(replica),
+          "graph route fixture explicitly opts both clusters into intercluster work");
       suite.expect(!routes.loadGraphReplicaRouteBindings(5, owner, replica, now, bindings, &failure), "graph_route_absent_rejected");
       suite.expect(recordRoute(routes, makeRoute(0x5401, 2, 2, 0, false)) &&
           !routes.loadGraphReplicaRouteBindings(5, owner, replica, now, bindings, &failure), "graph_route_wrong_app_rejected");
@@ -2486,6 +2543,7 @@ int main(int argc, char** argv)
 
   {
     constexpr auto v8Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=8\n\n"_ctv;
+    constexpr auto v10Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=10\n\n"_ctv;
     String encoded = {};
     String failure = {};
     {
@@ -2493,9 +2551,9 @@ int main(int argc, char** argv)
       suite.expect(database.read("clusters"_ctv, remoteVultrBGP.name, encoded, &failure),
                    "provider_managed_bgp_v8_record_read");
     }
-    const bool hasV8Header = encoded.size() >= v8Header.size() &&
-        std::memcmp(encoded.data(), v8Header.data(), v8Header.size()) == 0;
-    suite.expect(hasV8Header, "provider_managed_bgp_v8_header");
+    const bool hasV10Header = encoded.size() >= v10Header.size() &&
+        std::memcmp(encoded.data(), v10Header.data(), v10Header.size()) == 0;
+    suite.expect(hasV10Header, "provider_managed_bgp_v10_header");
 
     MothershipProdigyCluster loaded = {};
     suite.expect(MothershipClusterRegistry(dbPath).getCluster(remoteVultrBGP.name, loaded, &failure) &&
@@ -2669,8 +2727,9 @@ int main(int argc, char** argv)
       TidesDB database(spareDbPath);
       suite.expect(database.read("clusters"_ctv, spare.name, encoded, &failure), "test_spare_v6_record_read");
     }
-    const bool hasV6Header = encoded.size() >= v6Header.size() && std::memcmp(encoded.data(), v6Header.data(), v6Header.size()) == 0;
-    suite.expect(hasV6Header, "test_spare_v6_header");
+    constexpr auto v10Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=10\n\n"_ctv;
+    const bool hasV10Header = encoded.size() >= v10Header.size() && std::memcmp(encoded.data(), v10Header.data(), v10Header.size()) == 0;
+    suite.expect(hasV10Header, "test_spare_v10_header");
     MothershipProdigyCluster loadedSpare = {};
     suite.expect(MothershipClusterRegistry(spareDbPath).getCluster(spare.name, loadedSpare, &failure) && equalClusters(storedSpare, loadedSpare), "test_spare_v6_roundtrip");
     suite.expect(loadedSpare.bgpAuthorizedOriginPrefixes.empty(), "test_spare_v6_defaults_empty_bgp_origin_policy");
@@ -2743,9 +2802,10 @@ int main(int argc, char** argv)
     }
     constexpr auto v5Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=5\n\n"_ctv;
     constexpr auto v4Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=4\n\n"_ctv;
-    bool hasV4Header = encodedOriginal.size() >= v4Header.size() &&
-                       std::memcmp(encodedOriginal.data(), v4Header.data(), v4Header.size()) == 0;
-    suite.expect(hasV4Header, "tls_profile_retains_v4_record_header");
+    constexpr auto v10Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=10\n\n"_ctv;
+    bool hasV10Header = encodedOriginal.size() >= v10Header.size() &&
+                        std::memcmp(encodedOriginal.data(), v10Header.data(), v10Header.size()) == 0;
+    suite.expect(hasV10Header, "tls_profile_migrates_to_v10_record_header");
 
     MothershipProdigyClusterRecordV5 aegisRecord = {};
     aegisRecord.cluster = storedLocalAdopted;
@@ -3214,6 +3274,15 @@ int main(int argc, char** argv)
     MothershipProdigyCluster local = {}, peer = {};
     local.clusterUUID = enrollment.localClusterUUID; local.datacenterFragment = 17; local.topology.version = 1;
     peer.clusterUUID = enrollment.peerClusterUUID; peer.datacenterFragment = 29; peer.topology.version = 1;
+    auto enableGatewayFixtureCluster = [&](uint128_t uuid) {
+      String name = {}; name.snprintf<"masque-{itoh}"_ctv>(uuid);
+      MothershipProdigyCluster cluster = crossClusterFixtureCluster(name, uuid);
+      MothershipProdigyCluster stored = {}; bool resumed = false;
+      return registry.createCluster(cluster, &stored, &failure) &&
+          registry.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled, stored, resumed, &failure);
+    };
+    suite.expect(enableGatewayFixtureCluster(local.clusterUUID) && enableGatewayFixtureCluster(peer.clusterUUID),
+                 "masque gateway fixture explicitly opts both clusters into intercluster work");
     ClusterMachine localMachine = {}, peerMachine = {};
     localMachine.uuid = 0x9005; localMachine.isBrain = true;
     localMachine.addresses.publicAddresses.push_back(ClusterMachineAddress {"2001:db8::1"_ctv, 128, {}});
@@ -3392,6 +3461,16 @@ int main(int argc, char** argv)
       // retired peer before its withdrawn local authority can be reactivated.
       String replacementPath = {}; replacementPath.snprintf<"{}/masque-peer-replacement"_ctv>(dbPath);
       MothershipClusterRegistry replacementRegistry(replacementPath); String replacementFailure = {};
+      auto enableReplacementFixtureCluster = [&](uint128_t uuid) {
+        String name = {}; name.snprintf<"masque-replacement-{itoh}"_ctv>(uuid);
+        MothershipProdigyCluster cluster = crossClusterFixtureCluster(name, uuid);
+        MothershipProdigyCluster stored = {}; bool replacementModeResumed = false;
+        return replacementRegistry.createCluster(cluster, &stored, &replacementFailure) &&
+            replacementRegistry.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled,
+                                                           stored, replacementModeResumed, &replacementFailure);
+      };
+      suite.expect(enableReplacementFixtureCluster(local.clusterUUID) && enableReplacementFixtureCluster(peer.clusterUUID),
+                   "masque replacement fixture explicitly opts both clusters into intercluster work");
       auto replacementEnrollment = enrollment; replacementEnrollment.pairUUID = 0xa001;
       replacementEnrollment.operationUUID = 0xa007;
       auto replacementIntent = privateIntent; replacementIntent.pairUUID = replacementEnrollment.pairUUID;

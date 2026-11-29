@@ -4720,6 +4720,16 @@ static void serialize(S&& serializer, StatefulDataAuthority& authority)
   }
 }
 
+static inline bool prodigyStatefulRetainedSourceOwnsWrites(const StatefulDataAuthority& authority)
+{
+  if (authority.mode != StatefulDataAuthorityMode::retainedSource) return false;
+  // Co-resident deployments have the same cluster UUID. Only the post-fence
+  // retained-source command carries the replacement's required final watermark.
+  return authority.contractVersion == StatefulDataAuthority::sameClusterContractVersion
+      ? authority.requiredAppliedWatermarkSHA256.empty()
+      : authority.writeOwnerClusterUUID == authority.sourceClusterUUID;
+}
+
 static inline bool prodigyStatefulDataAuthorityValid(const StatefulDataAuthority& authority)
 {
   const bool sameCluster = authority.contractVersion == StatefulDataAuthority::sameClusterContractVersion;
@@ -4749,7 +4759,7 @@ static inline bool prodigyStatefulDataAuthorityValid(const StatefulDataAuthority
   if (authority.mode == StatefulDataAuthorityMode::retainedSource)
     return authority.localClusterUUID == authority.sourceClusterUUID &&
         (authority.snapshotBoundarySHA256.empty() || prodigyIsSHA256HexDigest(authority.snapshotBoundarySHA256)) &&
-        (authority.writeOwnerClusterUUID == authority.sourceClusterUUID ? authority.requiredAppliedWatermarkSHA256.empty() :
+        (prodigyStatefulRetainedSourceOwnsWrites(authority) ? authority.requiredAppliedWatermarkSHA256.empty() :
          (prodigyIsSHA256HexDigest(authority.snapshotBoundarySHA256) && prodigyIsSHA256HexDigest(authority.requiredAppliedWatermarkSHA256)));
   if (!prodigyIsSHA256HexDigest(authority.snapshotBoundarySHA256) ||
       (authority.mode != StatefulDataAuthorityMode::fenced &&
@@ -4806,7 +4816,7 @@ static inline bool prodigyStatefulDataAuthoritySourceNonwriter(const StatefulDat
 {
   return value.localClusterUUID == value.sourceClusterUUID &&
       (value.mode == StatefulDataAuthorityMode::fenced ||
-       (value.mode == StatefulDataAuthorityMode::retainedSource && value.writeOwnerClusterUUID == value.targetClusterUUID));
+       (value.mode == StatefulDataAuthorityMode::retainedSource && !prodigyStatefulRetainedSourceOwnsWrites(value)));
 }
 
 static inline bool prodigyStatefulDataAuthorityCanAdvance(const StatefulDataAuthority& previous,
@@ -4823,13 +4833,13 @@ static inline bool prodigyStatefulDataAuthorityCanAdvance(const StatefulDataAuth
     if (next.previousOperationUUID != previous.operationUUID ||
         (next.previousAuthorityEpoch < previous.authorityEpoch &&
          !(previous.mode == StatefulDataAuthorityMode::retainedSource &&
-           previous.writeOwnerClusterUUID == previous.targetClusterUUID && next.previousAuthorityEpoch != 0))) return false;
+           !prodigyStatefulRetainedSourceOwnsWrites(previous) && next.previousAuthorityEpoch != 0))) return false;
     const bool reversed = next.sourceClusterUUID == previous.targetClusterUUID && next.targetClusterUUID == previous.sourceClusterUUID;
     if (prodigyStatefulDataAuthoritySourceNonwriter(previous) && next.mode == StatefulDataAuthorityMode::catchupOnly)
       return reversed && next.localClusterUUID == next.targetClusterUUID;
     if (previous.mode == StatefulDataAuthorityMode::catchupOnly && next.mode == StatefulDataAuthorityMode::catchupOnly)
       return next.sourceClusterUUID == previous.sourceClusterUUID && next.targetClusterUUID == previous.targetClusterUUID;
-    if (previous.mode == StatefulDataAuthorityMode::retainedSource && previous.writeOwnerClusterUUID == previous.sourceClusterUUID &&
+    if (prodigyStatefulRetainedSourceOwnsWrites(previous) &&
         next.mode == StatefulDataAuthorityMode::snapshotPreparing)
       return next.sourceClusterUUID == previous.sourceClusterUUID && next.targetClusterUUID == previous.targetClusterUUID;
     return previous.mode == StatefulDataAuthorityMode::writeOwner &&
@@ -4844,9 +4854,9 @@ static inline bool prodigyStatefulDataAuthorityCanAdvance(const StatefulDataAuth
       next.snapshotUUID != previous.snapshotUUID) return false;
   if (previous.mode == StatefulDataAuthorityMode::snapshotPreparing)
     return next.mode == StatefulDataAuthorityMode::fenced ||
-        (next.mode == StatefulDataAuthorityMode::retainedSource && next.writeOwnerClusterUUID == next.sourceClusterUUID);
+        prodigyStatefulRetainedSourceOwnsWrites(next);
   if (previous.mode == StatefulDataAuthorityMode::fenced)
-    return next.mode == StatefulDataAuthorityMode::retainedSource && next.writeOwnerClusterUUID == next.targetClusterUUID &&
+    return next.mode == StatefulDataAuthorityMode::retainedSource && !prodigyStatefulRetainedSourceOwnsWrites(next) &&
         next.snapshotBoundarySHA256 == previous.snapshotBoundarySHA256;
   if (previous.mode == StatefulDataAuthorityMode::catchupOnly)
     return next.snapshotBoundarySHA256 == previous.snapshotBoundarySHA256 &&
@@ -4890,7 +4900,7 @@ static inline bool prodigyStatefulDataAuthorityReceiptValid(const StatefulDataAu
   if (!prodigyStatefulDataAuthorityValid(receipt.authority) || !receipt.ready) return false;
   if (receipt.authority.mode == StatefulDataAuthorityMode::retainedSource)
     return prodigyIsSHA256HexDigest(receipt.cleanupReceiptSHA256) && prodigyIsSHA256HexDigest(receipt.appliedWatermarkSHA256) &&
-        (receipt.authority.writeOwnerClusterUUID == receipt.authority.sourceClusterUUID ? receipt.fenceReceiptSHA256.empty() :
+        (prodigyStatefulRetainedSourceOwnsWrites(receipt.authority) ? receipt.fenceReceiptSHA256.empty() :
          (prodigyIsSHA256HexDigest(receipt.fenceReceiptSHA256) && receipt.appliedWatermarkSHA256 == receipt.authority.requiredAppliedWatermarkSHA256)) &&
         receipt.snapshotReceiptSHA256 == receipt.authority.snapshotBoundarySHA256;
   if (!receipt.cleanupReceiptSHA256.empty() || !prodigyIsSHA256HexDigest(receipt.snapshotReceiptSHA256)) return false;
@@ -5046,8 +5056,7 @@ static inline bool prodigyStatefulTopologyServesClients(const StatefulTopology& 
   if (topology.servingMode == StatefulTopologyServingMode::applicationDataAuthority)
     return prodigyStatefulDataAuthorityValid(topology.dataAuthority) &&
         (topology.dataAuthority.mode == StatefulDataAuthorityMode::writeOwner ||
-         (topology.dataAuthority.mode == StatefulDataAuthorityMode::retainedSource &&
-          topology.dataAuthority.writeOwnerClusterUUID == topology.dataAuthority.localClusterUUID) ||
+         prodigyStatefulRetainedSourceOwnsWrites(topology.dataAuthority) ||
          topology.dataAuthority.mode == StatefulDataAuthorityMode::snapshotPreparing);
   return topology.servingMode == StatefulTopologyServingMode::serve ||
       prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology);
@@ -5320,15 +5329,17 @@ static void serialize(S&& serializer, StatefulDataAuthorityMemberReceipt& value)
 }
 
 // Read-only application declaration on the existing stateful-authority topic.
-// Version three is distinct from authority receipts' leading v1/v2.
+// Descriptor versions are distinct from authority receipts' leading v1/v2.
 // The authenticated container socket supplies container/machine identity; the
 // application echoes only this challenge and the selected deployment scope.
 class StatefulDataAuthorityPreparation {
 public:
   // v4 adds the otherwise ambiguous successor identity for a co-resident
-  // source/target handoff.  v3 preparation remains the cross-cluster wire.
-  static constexpr uint32_t currentVersion = 4;
-  uint32_t version = currentVersion;
+  // source/target handoff. v5 appends an explicit, read-only local-execution
+  // capability acknowledgement; v4 payloads remain decodable as unsupported.
+  static constexpr uint32_t descriptorVersion = 4;
+  static constexpr uint32_t currentVersion = 5;
+  uint32_t version = descriptorVersion;
   bool response = false;
   uint128_t requestUUID = 0;
   uint128_t memberRequestUUID = 0; // Brain-minted anew for each process incarnation.
@@ -5350,6 +5361,8 @@ public:
   uint64_t durableWatermark = 0;
   String durableWatermarkSHA256;
   bool supported = false;
+  bool executionCapabilityQuery = false;
+  bool executionCapable = false;
   String failure;
 };
 
@@ -5367,6 +5380,9 @@ static void serialize(S&& serializer, StatefulDataAuthorityPreparation& value)
   serializer.value1b(value.mode); serializer.value16b(value.writeOwnerClusterUUID);
   serializer.value1b(value.hasDurableWatermark); serializer.value8b(value.durableWatermark);
   serializer.text1b(value.durableWatermarkSHA256, 64); serializer.value1b(value.supported);
+  if (value.version >= 5) {
+    serializer.value1b(value.executionCapabilityQuery); serializer.value1b(value.executionCapable);
+  }
   serializer.text1b(value.failure, 1024);
 }
 
@@ -5375,14 +5391,16 @@ static inline bool prodigyStatefulDataAuthorityPreparationContextEqual(
 {
   return a.version == b.version && a.requestUUID == b.requestUUID && a.memberRequestUUID == b.memberRequestUUID && a.clusterUUID == b.clusterUUID &&
       a.applicationID == b.applicationID && a.deploymentID == b.deploymentID && a.targetDeploymentID == b.targetDeploymentID &&
-      a.shardGroup == b.shardGroup && a.nShardGroups == b.nShardGroups;
+      a.shardGroup == b.shardGroup && a.nShardGroups == b.nShardGroups && a.contractVersion == b.contractVersion &&
+      a.executionCapabilityQuery == b.executionCapabilityQuery;
 }
 
 static inline bool prodigyStatefulDataAuthorityPreparationValid(const StatefulDataAuthorityPreparation& value)
 {
   StatefulDataAuthority empty;
   const bool sameCluster = value.contractVersion == StatefulDataAuthority::sameClusterContractVersion;
-  if (value.version != StatefulDataAuthorityPreparation::currentVersion ||
+  if ((value.version != StatefulDataAuthorityPreparation::descriptorVersion &&
+       value.version != StatefulDataAuthorityPreparation::currentVersion) ||
       value.requestUUID == 0 || value.clusterUUID == 0 ||
       (value.applicationID != 3 && value.applicationID != 4) ||
       uint16_t(value.deploymentID >> 48) != value.applicationID || value.nShardGroups == 0 ||
@@ -5392,12 +5410,15 @@ static inline bool prodigyStatefulDataAuthorityPreparationValid(const StatefulDa
                        uint16_t(value.targetDeploymentID >> 48) != value.applicationID)) ||
       (!sameCluster && value.targetDeploymentID != 0) || value.failure.size() > 1024) return false;
   if (value.response && value.memberRequestUUID == 0) return false;
-  if (!value.response || !value.supported)
+  if (value.executionCapabilityQuery && (!sameCluster || value.version != StatefulDataAuthorityPreparation::currentVersion)) return false;
+  if (value.executionCapable && (!value.executionCapabilityQuery || !value.supported)) return false;
+  if (!value.response || !value.supported || value.executionCapabilityQuery)
     return !value.hasAuthority && prodigyStatefulDataAuthorityEqual(value.currentAuthority, empty) &&
         value.contractSHA256.empty() && value.shardManifestSHA256.empty() && value.datasetUUID == 0 &&
         value.mode == StatefulDataAuthorityMode::retainedSource && value.writeOwnerClusterUUID == 0 &&
         !value.hasDurableWatermark && value.durableWatermark == 0 && value.durableWatermarkSHA256.empty() &&
-        (value.response ? !value.failure.empty() : (!value.supported && value.failure.empty()));
+        (value.response ? (value.supported ? value.executionCapable && value.failure.empty() : !value.failure.empty()) :
+                          (!value.supported && value.failure.empty()));
   if (!value.failure.empty() || !prodigyIsSHA256HexDigest(value.contractSHA256) ||
       !prodigyIsSHA256HexDigest(value.shardManifestSHA256) || value.writeOwnerClusterUUID == 0 ||
       (value.mode != StatefulDataAuthorityMode::writeOwner && value.mode != StatefulDataAuthorityMode::retainedSource &&
@@ -5447,15 +5468,16 @@ static inline bool prodigyStatefulDataAuthorityPreparationMembersAgree(
   for (uint32_t index = 0; index < observations.size(); ++index) {
     const auto& observed = observations[index];
     const auto& proof = observed.preparation;
+    auto challenge = request;
+    challenge.memberRequestUUID = proof.memberRequestUUID;
     if (observed.member != cohort[index] || observed.member.containerUUID <= previousContainerUUID ||
-        !proof.response || !proof.supported || !proof.hasDurableWatermark ||
+        !proof.response || !proof.supported ||
         !prodigyStatefulDataAuthorityPreparationValid(proof) ||
-        proof.requestUUID != request.requestUUID || proof.clusterUUID != request.clusterUUID ||
-      proof.applicationID != request.applicationID || proof.deploymentID != request.deploymentID ||
-      proof.targetDeploymentID != request.targetDeploymentID ||
-        proof.shardGroup != request.shardGroup || proof.nShardGroups != request.nShardGroups)
+        !prodigyStatefulDataAuthorityPreparationContextEqual(challenge, proof) ||
+        (request.executionCapabilityQuery ? !proof.executionCapable : !proof.hasDurableWatermark))
       return false;
     previousContainerUUID = observed.member.containerUUID;
+    if (request.executionCapabilityQuery) continue;
     if (!first) { first = &proof; continue; }
     if (proof.contractVersion != first->contractVersion || proof.contractSHA256 != first->contractSHA256 ||
         proof.shardManifestSHA256 != first->shardManifestSHA256 || proof.datasetUUID != first->datasetUUID ||
@@ -5465,7 +5487,7 @@ static inline bool prodigyStatefulDataAuthorityPreparationMembersAgree(
         proof.durableWatermarkSHA256 != first->durableWatermarkSHA256)
       return false;
   }
-  return first != nullptr;
+  return request.executionCapabilityQuery || first != nullptr;
 }
 
 // One request/response payload on one authenticated Mothership topic. Direction

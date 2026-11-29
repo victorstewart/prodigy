@@ -203,9 +203,13 @@ static MothershipProductionPairIntent sameClusterStatefulIntent()
   value.route = {}; value.sourcePermission = {}; value.destinationPermission = {};
   value.sourceRouteReceipt = {}; value.destinationRouteReceipt = {};
   value.stateful.contractVersion = StatefulDataAuthority::sameClusterContractVersion;
+  value.stateful.shardGroup = 0;
+  value.stateful.nShardGroups = 1;
+  for (auto& member : value.stateful.cohort) member.shardGroup = 0;
   DeploymentPlan targetPlan = {};
   assert(BitseryEngine::deserializeSafe(value.stateful.targetDeploymentPlan, targetPlan));
   targetPlan.whiteholes.clear(); targetPlan.stateful.cousinPrefix = 0;
+  targetPlan.stateful.neverShard = true;
   value.stateful.targetDeploymentPlan.clear();
   BitseryEngine::serialize(value.stateful.targetDeploymentPlan, targetPlan);
   assert(prodigyComputeSHA256Hex(value.stateful.targetDeploymentPlan,
@@ -345,6 +349,33 @@ static void testStatefulPreparationEvidence()
   assert(BitseryEngine::serialize(sameClusterWire, sameClusterCopy) &&
       BitseryEngine::deserializeSafe(sameClusterWire, sameClusterDecoded) &&
       prodigyStatefulDataAuthorityPreparationContextEqual(sameClusterRequest, sameClusterDecoded));
+  // v4 remains a decodable preparation wire, but cannot accidentally opt a
+  // workload into the later v5 local-execution capability contract.
+  auto v4 = sameClusterRequest; v4.version = 4;
+  String v4Wire; StatefulDataAuthorityPreparation v4Decoded = {};
+  assert(BitseryEngine::serialize(v4Wire, v4) && BitseryEngine::deserializeSafe(v4Wire, v4Decoded) &&
+      v4Decoded.version == 4 && !v4Decoded.executionCapabilityQuery && !v4Decoded.executionCapable);
+  auto capabilityRequest = sameClusterRequest;
+  capabilityRequest.version = StatefulDataAuthorityPreparation::currentVersion;
+  capabilityRequest.executionCapabilityQuery = true;
+  auto capabilityObservations = sameClusterObservations;
+  for (auto& observed : capabilityObservations) {
+    const auto nonce = observed.preparation.memberRequestUUID;
+    observed.preparation = capabilityRequest;
+    observed.preparation.memberRequestUUID = nonce;
+    observed.preparation.response = true;
+    observed.preparation.supported = true;
+    observed.preparation.executionCapable = true;
+  }
+  assert(prodigyStatefulDataAuthorityPreparationMembersAgree(
+      capabilityRequest, cohort, capabilityObservations));
+  capabilityObservations[1].preparation.executionCapable = false;
+  assert(!prodigyStatefulDataAuthorityPreparationMembersAgree(
+      capabilityRequest, cohort, capabilityObservations));
+  auto malformedCapability = capabilityRequest;
+  malformedCapability.executionCapabilityQuery = false;
+  malformedCapability.executionCapable = true;
+  assert(!prodigyStatefulDataAuthorityPreparationValid(malformedCapability));
   sameClusterObservations[1].preparation.targetDeploymentID++;
   assert(!prodigyStatefulDataAuthorityPreparationMembersAgree(
       sameClusterRequest, cohort, sameClusterObservations));
@@ -519,7 +550,35 @@ static void testStatefulPair()
   // route/selector shortcut.  It cannot reach selection without the normal
   // authenticated source fence and target final-readback receipts.
   auto sameCluster = sameClusterStatefulIntent();
+  auto& replacement = sameCluster.targetWorkload;
+  const auto& predecessor = sameCluster.sourceWorkload;
+  replacement.artifactSHA256 = digest('d');
+  replacement.artifactBytes = predecessor.artifactBytes + 4096;
+  DeploymentPlan replacementPlan;
+  assert(BitseryEngine::deserializeSafe(sameCluster.stateful.targetDeploymentPlan, replacementPlan));
+  replacementPlan.config.containerBlobSHA256 = replacement.artifactSHA256;
+  replacementPlan.config.containerBlobBytes = replacement.artifactBytes;
+  sameCluster.stateful.targetDeploymentPlan.clear();
+  assert(BitseryEngine::serialize(sameCluster.stateful.targetDeploymentPlan, replacementPlan));
+  assert(prodigyComputeSHA256Hex(sameCluster.stateful.targetDeploymentPlan, replacement.canonicalPlanSHA256));
   assert(mothershipProductionPairIntentValid(sameCluster));
+  DeploymentIdentityReport observedSource;
+  observedSource.found = observedSource.live = observedSource.isStateful = true;
+  observedSource.clusterUUID = predecessor.clusterUUID;
+  observedSource.applicationID = predecessor.applicationID;
+  observedSource.deploymentID = predecessor.deploymentID;
+  observedSource.canonicalPlanSHA256 = predecessor.canonicalPlanSHA256;
+  observedSource.containerBlobSHA256 = predecessor.artifactSHA256;
+  observedSource.containerBlobBytes = predecessor.artifactBytes;
+  assert(mothershipProductionStatefulSourceMatches(predecessor, observedSource));
+  observedSource.containerBlobBytes = replacement.artifactBytes;
+  assert(!mothershipProductionStatefulSourceMatches(predecessor, observedSource));
+  observedSource.containerBlobBytes = predecessor.artifactBytes;
+  observedSource.containerBlobSHA256 = replacement.artifactSHA256;
+  assert(!mothershipProductionStatefulSourceMatches(predecessor, observedSource));
+  observedSource.containerBlobSHA256 = predecessor.artifactSHA256;
+  observedSource.deploymentID = replacement.deploymentID;
+  assert(!mothershipProductionStatefulSourceMatches(predecessor, observedSource));
   MothershipProductionPairRecord sameRecord;
   assert(mothershipProductionPairBegin(sameCluster, 200, sameRecord));
   assert(mothershipProductionPairAdvance(sameRecord, MothershipProductionPairPhase::targetAdmitted, digest('4'), 201));
@@ -535,6 +594,22 @@ static void testStatefulPair()
     assert(mothershipProductionPairApplyStatefulReceipt(sameRecord, statefulProof(sameCluster, phases[index]), 203 + index));
   }
   assert(mothershipProductionPairAdvance(sameRecord, MothershipProductionPairPhase::targetSelected, digest('5'), 210));
+  StatefulDataAuthorityOperation localCleanup;
+  assert(mothershipProductionPairStatefulCommand(sameRecord, MothershipProductionPairPhase::sourceCleanupVerified, localCleanup));
+  StatefulTopology retainedTopology;
+  retainedTopology.servingMode = StatefulTopologyServingMode::applicationDataAuthority;
+  retainedTopology.dataAuthority = localCleanup.authority;
+  assert(prodigyStatefulDataAuthoritySourceNonwriter(localCleanup.authority));
+  assert(!prodigyStatefulTopologyServesClients(retainedTopology));
+  const auto& fence = sameRecord.statefulReceipts[2].members.front().receipt.authority;
+  assert(prodigyStatefulDataAuthorityCanAdvance(fence, localCleanup.authority));
+  retainedTopology.dataAuthority.requiredAppliedWatermarkSHA256.clear();
+  assert(prodigyStatefulTopologyServesClients(retainedTopology));
+  assert(!prodigyStatefulDataAuthorityCanAdvance(fence, retainedTopology.dataAuthority));
+  sameRecord.hasPendingStatefulCommand = true;
+  sameRecord.pendingStatefulPhase = MothershipProductionPairPhase::sourceCleanupVerified;
+  assert(mothershipProductionPairApplyStatefulReceipt(sameRecord,
+      statefulProof(sameCluster, MothershipProductionPairPhase::sourceCleanupVerified), 211));
   assert(!mothershipProductionPairMarkTransitApplied(record, digest('5'), 111));
 
   for (uint32_t selected = 0; selected < 3; ++selected) {

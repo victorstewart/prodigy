@@ -30,6 +30,9 @@ public:
   // Read-only challenge. Accepted asynchronous work publishes its descriptor
   // through the same Hub/topic; false explicitly reports unsupported.
   virtual bool prepareStatefulDataAuthority(const StatefulDataAuthorityPreparation&) { return false; }
+  // A separate, read-only acknowledgement is required before Mothership may
+  // send a same-cluster authority command. Existing workloads deny by default.
+  virtual bool statefulDataAuthorityExecutionCapable(const StatefulDataAuthorityPreparation&) { return false; }
   // Return true only after the native workload installed, activated, renewed, or
   // revoked the exact private session command.
   virtual bool cousinSessionCommand(const ProdigyCousinSessionLocalCommand&) { return false; }
@@ -1008,9 +1011,18 @@ public:
             if (preparation.deploymentID != parameters.deploymentID ||
                 preparation.shardGroup != parameters.statefulTopology.shardGroup) break;
             statefulPreparationRequest = preparation;
-            if (!target->prepareStatefulDataAuthority(preparation)) {
+            const bool capable = preparation.executionCapabilityQuery
+                ? target->statefulDataAuthorityExecutionCapable(preparation)
+                : target->prepareStatefulDataAuthority(preparation);
+            if (!capable) {
               preparation.response = true;
-              preparation.failure.assign("application does not support read-only stateful preparation"_ctv);
+              preparation.failure.assign(preparation.executionCapabilityQuery
+                  ? "application does not support read-only same-cluster execution capability"
+                  : "application does not support read-only stateful preparation");
+              (void)publishStatefulDataAuthorityPreparation(preparation);
+            }
+            else if (preparation.executionCapabilityQuery) {
+              preparation.response = true; preparation.supported = true; preparation.executionCapable = true;
               (void)publishStatefulDataAuthorityPreparation(preparation);
             }
             break;

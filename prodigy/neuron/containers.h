@@ -49,6 +49,8 @@
 #include <prodigy/child.process.signal.h>
 #include <prodigy/command.capture.h>
 
+#include <prodigy/neuron/container.btrfs.grow.h>
+#include <prodigy/neuron/container.memory.limit.h>
 #include <prodigy/neuron/container.storage.layout.h>
 #include <switchboard/overlay.route.h>
 #include <switchboard/kernel/structs.h>
@@ -9868,9 +9870,9 @@ public:
       return true;
     }
 
+    Vector<uint64_t> newSizes;
     if (targetStorageMB > currentStorageMB)
     {
-      Vector<uint64_t> newSizes;
       if (prodigySplitContainerStorageAcrossDevices(targetStorageMB, uint32_t(container->storageLoopDevices.size()), newSizes) == false)
       {
         if (failureReport)
@@ -9880,53 +9882,55 @@ public:
         return false;
       }
 
-      for (uint32_t index = 0; index < container->storageLoopDevices.size(); ++index)
+      const int rootFD = open(container->storageRootPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+      if (rootFD < 0)
       {
-        Container::StorageLoopDevice& device = container->storageLoopDevices[index];
-        uint64_t targetDeviceMB = newSizes[index];
-        if (targetDeviceMB <= device.sizeMB)
-        {
-          continue;
-        }
-
-        if (ensureSizedBackingFile(device.backingFilePath, storageBytesForMB(targetDeviceMB), failureReport) == false)
-        {
-          return false;
-        }
-
-        if (refreshLoopDeviceCapacity(device.loopDevicePath, failureReport) == false)
-        {
-          return false;
-        }
-
-        device.sizeMB = targetDeviceMB;
-      }
-
-      std::vector<char *> resizeArgv;
-      resizeArgv.push_back((char *)"btrfs");
-      resizeArgv.push_back((char *)"filesystem");
-      resizeArgv.push_back((char *)"resize");
-      resizeArgv.push_back((char *)"max");
-      resizeArgv.push_back((char *)container->storageRootPath.c_str());
-      resizeArgv.push_back(nullptr);
-      if (runExternalCommand("btrfs_filesystem_resize", "btrfs", resizeArgv, nullptr, failureReport) == false)
-      {
+        if (failureReport) failureReport->assign("failed to open the mounted container filesystem"_ctv);
         return false;
       }
+      const bool grown = growContainerStorageDevices(rootFD, container->storageLoopDevices, newSizes, failureReport);
+      close(rootFD);
+      if (grown == false) return false;
     }
 
-    String quotaFailure;
-    bool strictQuota = (targetStorageMB < currentStorageMB);
-    if (applyLoopBackedStorageQuota(container, targetStorageMB, strictQuota, &quotaFailure) == false)
-    {
-      if (failureReport && quotaFailure.size() > 0)
-      {
-        failureReport->assign(quotaFailure);
-      }
+    if (targetStorageMB != currentStorageMB &&
+        applyLoopBackedStorageQuota(container, targetStorageMB, true, failureReport) == false)
       return false;
-    }
+
+    for (uint32_t index = 0; index < newSizes.size(); ++index)
+      container->storageLoopDevices[index].sizeMB = std::max(container->storageLoopDevices[index].sizeMB, newSizes[index]);
 
     return true;
+  }
+
+  static bool growContainerStorageDevices(int rootFD, Vector<Container::StorageLoopDevice>& devices,
+                                          const Vector<uint64_t>& newSizes, String *failureReport)
+  {
+    auto fail = [&](const char *detail) {
+      if (failureReport) failureReport->assign(reinterpret_cast<const uint8_t *>(detail), strlen(detail));
+      return false;
+    };
+    std::vector<ProdigyBtrfsGrowthTarget> targets;
+    targets.reserve(devices.size());
+    for (uint32_t index = 0; index < devices.size(); ++index)
+    {
+      Container::StorageLoopDevice& device = devices[index];
+      const uint64_t targetBytes = storageBytesForMB(newSizes[index]);
+      const uint64_t oldBytes = storageBytesForMB(device.sizeMB);
+      if (targetBytes > oldBytes)
+      {
+        const int backingFD = open(device.backingFilePath.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        if (backingFD < 0) return fail("could not open the backing file for storage reservation");
+        const bool reserved = posix_fallocate(backingFD, off_t(oldBytes), off_t(targetBytes - oldBytes)) == 0 &&
+                              fdatasync(backingFD) == 0;
+        close(backingFD);
+        if (reserved == false) return fail("could not reserve growth on the backing filesystem");
+        if (refreshLoopDeviceCapacity(device.loopDevicePath, failureReport) == false) return false;
+      }
+      targets.push_back({device.loopDevicePath.c_str(), targetBytes});
+    }
+    const char *failure = prodigyGrowContainerBtrfsAt(rootFD, targets);
+    return failure == nullptr || fail(failure);
   }
 
   static void teardownContainerStorage(Container *container)
@@ -10840,7 +10844,8 @@ public:
     return true;
   }
 
-  static bool applyContainerCPUCoreTarget(Container *container, uint16_t targetCores, String *failureReport = nullptr)
+  static bool applyContainerCPUCoreTarget(Container *container, uint16_t currentCores, uint16_t targetCores,
+                                          String *failureReport = nullptr)
   {
     if (targetCores == 0 || targetCores > 256)
     {
@@ -10851,7 +10856,6 @@ public:
       return false;
     }
 
-    uint16_t currentCores = uint16_t(container->plan.config.nLogicalCores);
     if (currentCores == targetCores)
     {
       return true;
@@ -10882,9 +10886,10 @@ public:
       uint16_t reservedCores = prodigyContainerReservedCoreCount(thisNeuron->lcoreCount);
       uint16_t firstContainerCore = (reservedCores < thisNeuron->lcoreCount) ? reservedCores : (thisNeuron->lcoreCount - 1);
       cpuset.snprintf<"{itoa}-{itoa}"_ctv>(firstContainerCore, uint16_t(thisNeuron->lcoreCount - 1));
-      Filesystem::openWriteAtClose(sliceFD, "cpuset.cpus"_ctv, cpuset);
+      const bool written = Filesystem::openWriteAtClose(sliceFD, "cpuset.cpus"_ctv, cpuset) == int(cpuset.size());
       close(sliceFD);
-      return true;
+      if (written == false && failureReport) failureReport->assign("failed to set container CPU affinity"_ctv);
+      return written;
     }
 
     uint16_t lowCore = container->lcores[0];
@@ -10926,8 +10931,13 @@ public:
 
     String cpuset;
     cpuset.snprintf<"{itoa}-{itoa}"_ctv>(lowCore, uint16_t(lowCore + targetCores - 1));
-    Filesystem::openWriteAtClose(sliceFD, "cpuset.cpus"_ctv, cpuset);
+    const bool written = Filesystem::openWriteAtClose(sliceFD, "cpuset.cpus"_ctv, cpuset) == int(cpuset.size());
     close(sliceFD);
+    if (written == false)
+    {
+      if (failureReport) failureReport->assign("failed to set container CPU affinity"_ctv);
+      return false;
+    }
 
     if (targetCores > currentCores)
     {
@@ -10971,13 +10981,11 @@ public:
       return false;
     }
 
-    String memoryLimit;
-    memoryLimit.snprintf<"{itoa}M"_ctv>(targetMemoryMB);
-    Filesystem::openWriteAtClose(sliceFD, "memory.low"_ctv, memoryLimit);
-    Filesystem::openWriteAtClose(sliceFD, "memory.high"_ctv, memoryLimit);
+    const char *failure = prodigyApplyContainerMemoryLimitAt(sliceFD, targetMemoryMB);
     close(sliceFD);
-
-    return true;
+    if (failure != nullptr && failureReport)
+      failureReport->assign(reinterpret_cast<const uint8_t *>(failure), strlen(failure));
+    return failure == nullptr;
   }
 
   static bool applyContainerResourceTargets(Container *container, uint16_t targetCores, uint32_t targetMemoryMB, uint32_t targetStorageMB, String *failureReport = nullptr)
@@ -10991,24 +10999,25 @@ public:
       return false;
     }
 
-    uint16_t oldCores = uint16_t(container->plan.config.nLogicalCores);
-    if (applyContainerCPUCoreTarget(container, targetCores, failureReport) == false)
+    const uint16_t oldCores = uint16_t(container->plan.config.nLogicalCores);
+    if (applyContainerCPUCoreTarget(container, oldCores, targetCores, failureReport) == false)
     {
+      return false;
+    }
+
+    // Storage growth is retriable. Finish it before changing the memory cap
+    // so a failed storage change cannot force a running cgroup back down.
+    if (resizeContainerStorage(container, targetStorageMB, failureReport) == false)
+    {
+      String rollbackFailure;
+      (void)applyContainerCPUCoreTarget(container, targetCores, oldCores, &rollbackFailure);
       return false;
     }
 
     if (applyContainerMemoryTarget(container, targetMemoryMB, failureReport) == false)
     {
       String rollbackFailure;
-      (void)applyContainerCPUCoreTarget(container, oldCores, &rollbackFailure);
-      return false;
-    }
-
-    if (resizeContainerStorage(container, targetStorageMB, failureReport) == false)
-    {
-      String rollbackFailure;
-      (void)applyContainerMemoryTarget(container, container->plan.config.memoryMB, &rollbackFailure);
-      (void)applyContainerCPUCoreTarget(container, oldCores, &rollbackFailure);
+      (void)applyContainerCPUCoreTarget(container, targetCores, oldCores, &rollbackFailure);
       return false;
     }
 

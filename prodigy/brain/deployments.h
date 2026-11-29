@@ -1403,7 +1403,25 @@ private:
 
   friend struct ProdigyDeploymentTargetTestAccess;
 
-  static inline Pool<DeploymentWork, true> workPool;
+  // Scheduling work can outlive the caller that planned it while a coroutine
+  // is suspended. Track outstanding entries so a cancellation/measure cleanup
+  // cannot return the same record twice and later alias independent queued
+  // construct/destruct operations.
+  static inline Pool<DeploymentWork, true, true> workPool {1};
+
+  static void relinquishDeploymentWork(DeploymentWork *work)
+  {
+    if (work == nullptr)
+    {
+      return;
+    }
+    if (workPool.contains(work) == false)
+    {
+      basics_log("deployment ignored duplicate work release work=%p\n", static_cast<void *>(work));
+      return;
+    }
+    workPool.relinquish(work);
+  }
 
   TimeoutPacket canaryTimer;
   TimeoutPacket shardTimer;
@@ -4350,9 +4368,31 @@ private:
 
   ContainerView *constructOnMachine(Machine *machine, ApplicationLifetime lifetime, Vector<uint32_t> assignedGPUMemoryMBs = {}, Vector<AssignedGPUDevice> assignedGPUDevices = {}, uint128_t fixedUUID = 0)
   {
+    // Fixed UUIDs are durable recovery/global-membership identities.  Unlike a
+    // random collision, they cannot be adjusted: replacing a live view would
+    // silently transfer its machine and readiness ownership to another
+    // deployment in release builds.  Callers must treat rejection as a
+    // preflight failure and retain the existing owner.
+    if (machine == nullptr || thisBrain == nullptr ||
+        (fixedUUID != 0 && thisBrain->containers.contains(fixedUUID)))
+    {
+      return nullptr;
+    }
     ContainerView *container = new ContainerView();
     container->createdAtMs = Time::now<TimeResolution::ms>();
     container->uuid = fixedUUID ? fixedUUID : Random::generateNumberWithNBits<128, uint128_t>();
+    // Brain indexes live containers by UUID.  A collision must not overwrite
+    // an earlier planned sibling: that collapses readiness accounting and can
+    // let a constructive stateful group appear as one member.  Normal random
+    // generation makes this branch vanishingly rare; advancing only on a
+    // collision also keeps deterministic/unit generators from aliasing work.
+    if (!fixedUUID)
+    {
+      while (container->uuid == 0 || thisBrain->containers.contains(container->uuid))
+      {
+        ++container->uuid;
+      }
+    }
     container->state = ContainerState::planned;
     container->deploymentID = plan.config.deploymentID();
     container->applicationID = plan.config.applicationID;
@@ -4533,7 +4573,20 @@ public:
       nDeployedBase += 1;
       countPerMachine[selected] += 1;
       countPerRack[selected->rack] += 1;
-      ContainerView* container = constructOnMachine(selected, ApplicationLifetime::base, std::move(gpuMemory), std::move(gpuDevices), member.containerUUID);
+      ContainerView* container = constructOnMachine(selected, ApplicationLifetime::base, gpuMemory, gpuDevices, member.containerUUID);
+      if (container == nullptr)
+      {
+        // A fixed identity collision must not consume this member's capacity
+        // or fragment claim.  Keep the durable projection pending so its
+        // existing owner can be reconciled explicitly.
+        prodigyCreditMachineScalarResources(selected, plan.config, 1);
+        prodigyReleaseWholeGPUSlots(selected, gpuMemory, &gpuDevices);
+        selected->relinquishContainerFragment(endpoint[15]);
+        nDeployedBase -= 1;
+        countPerMachine[selected] -= 1;
+        countPerRack[selected->rack] -= 1;
+        return incomplete();
+      }
       container->shardGroup = 0;
       containersByShardGroup.insert(0, container);
       container->explicitStatefulMeshRoles = statefulMeshRolesForShardGroup(0);
@@ -5839,6 +5892,11 @@ private:
             // is a failed durable receipt, even when another request happens
             // to fill the shared writer by the time it returns.
             failDurableContainerSpinPersistence(brain, deferred, container);
+            return;
+          }
+          if (routineStatefulVersionChangeLacksQualifiedHandoff())
+          {
+            failDurableContainerSpinPersistence(brain, deferred, container, routineStatefulHandoffFailure());
             return;
           }
           if (deferred.replaceContainerUUID != 0)
@@ -7470,7 +7528,7 @@ public:
     if (meta != currentlyExecutingWork)
     {
       toSchedule.erase(meta);
-      workPool.relinquish(meta);
+      relinquishDeploymentWork(meta);
     }
   }
 
@@ -10246,6 +10304,7 @@ public:
     {
       co_return;
     }
+    if (rejectRoutineStatefulVersionChangeWithoutQualifiedHandoff()) co_return;
 
     String credentialFailure = {};
     if (operatorCancellationOwnsTransition == false &&
@@ -10797,7 +10856,7 @@ public:
         currentlyExecutingWork = nullptr;
         Vector<DeploymentWork *> abandonedWork = toSchedule;
         toSchedule.erase(workAnon);
-        workPool.relinquish(workAnon);
+        relinquishDeploymentWork(workAnon);
         for (DeploymentWork *abandoned : abandonedWork)
         {
           if (abandoned != workAnon)
@@ -10809,7 +10868,7 @@ public:
       }
 
       currentlyExecutingWork = nullptr;
-      workPool.relinquish(workAnon);
+      relinquishDeploymentWork(workAnon);
     }
 
     if (waitingOnContainers.size() > 0)
@@ -10881,6 +10940,53 @@ public:
     }
   }
 
+  // A routine version successor has no generic copy/readback receipt.  Its
+  // legacy update-in-place executor retires the predecessor before dispatching
+  // the successor's spin; the constructive executor retains a predecessor
+  // only through health, without binding a native data readback to that exact
+  // source. Qualified topology and retained-storage recovery own their
+  // distinct durable handoff protocols and identify themselves below.
+  bool routineStatefulVersionChangeLacksQualifiedHandoff(void) const
+  {
+    if (!plan.isStateful || plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter ||
+        previous == nullptr || !previous->plan.isStateful ||
+        plan.config.applicationID != previous->plan.config.applicationID ||
+        plan.config.versionID == previous->plan.config.versionID ||
+        materializedStatefulRecoveryOwnsTransition || hasRetainedStorageRecoverySource ||
+        statefulWorkerTopologyUpgradePending || previous->statefulWorkerTopologyUpgradePending ||
+        operatorCancellationOwnsTransition || previous->operatorCancellationOwnsTransition)
+    {
+      return false;
+    }
+
+    // Runtime inventory can be stale across a controller restart.  Until the
+    // predecessor has reached the terminal destroyed state, it may still own
+    // storage or serve a route; do not infer that a missing ready observation
+    // permits the legacy source-first executor.
+    return std::any_of(previous->containers.begin(), previous->containers.end(),
+                       [](const ContainerView *container) {
+                         return container != nullptr && container->state != ContainerState::destroyed;
+                       });
+  }
+
+  static String routineStatefulHandoffFailure()
+  {
+    return String("routine stateful version change lacks a qualified constructive copy and verified data readback; use a qualified retained-storage recovery or topology handoff"_ctv);
+  }
+
+  bool rejectRoutineStatefulVersionChangeWithoutQualifiedHandoff()
+  {
+    if (!routineStatefulVersionChangeLacksQualifiedHandoff()) return false;
+    if (state != DeploymentState::failed)
+    {
+      state = DeploymentState::failed;
+      stateChangedAtMs = Time::now<TimeResolution::ms>();
+      thisBrain->deploymentFailed(this, plan.config.applicationID, plan.config.deploymentID(),
+                                  routineStatefulHandoffFailure(), generateReport());
+    }
+    return true;
+  }
+
   // map over machines, including potential compactions
   // this calculates a deployment of an application over a cluster, including transitioning from the last version(s) to this most recent
   void architect(CoroutineStack *coro, bool onlyMeasure, bool allowCompactionForScheduling = true, bool allowNewMachinesForScheduling = true)
@@ -10947,6 +11053,7 @@ public:
       }
       co_return;
     }
+    if (!onlyMeasure && rejectRoutineStatefulVersionChangeWithoutQualifiedHandoff()) co_return;
     if (plan.isStateful)
     {
       prodigyLogDeployHeapSnapshot(
@@ -11806,7 +11913,7 @@ public:
   bool beginRetainedStorageRecoverySlot(Machine *machine, uint128_t retryUUID,
                                         const RetainedContainerStorageSource& source)
   {
-    if (machine == nullptr || retryUUID == 0 || source.machineUUID != machine->uuid ||
+    if (machine == nullptr || retryUUID == 0 || thisBrain == nullptr || thisBrain->containers.contains(retryUUID) || source.machineUUID != machine->uuid ||
         source.sourceContainerUUID == 0 || source.failedSuccessorContainerUUID == 0 ||
         source.sourceDevice == 0 || source.sourceInode == 0 || source.sourcePID == 0 ||
         source.captureSHA256.size() == 0 || previous == nullptr || containers.empty() == false ||
@@ -11821,6 +11928,7 @@ public:
     calculateTargets();
     if (nTarget() != 3) return false;
     ContainerView *container = constructOnMachine(machine, ApplicationLifetime::base, {}, {}, retryUUID);
+    if (container == nullptr) return false;
     container->shardGroup = 0;
     containersByShardGroup.insert(0, container);
     nDeployedBase = 1;
@@ -12477,7 +12585,7 @@ public:
       if (work != nullptr && originalScheduledWorkSet.contains(work) == false && measureWorks.contains(work) == false)
       {
         measureWorks.insert(work);
-        workPool.relinquish(work);
+        relinquishDeploymentWork(work);
       }
     }
 

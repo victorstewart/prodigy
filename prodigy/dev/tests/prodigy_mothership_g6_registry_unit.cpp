@@ -13,6 +13,25 @@ static String digest(char value)
   return result;
 }
 
+static void enableCrossClusterFixtureCluster(MothershipClusterRegistry& registry, uint128_t uuid,
+                                             String& failure)
+{
+  MothershipProdigyCluster cluster = {};
+  cluster.name.snprintf<"cross-cluster-fixture-{itoh}"_ctv>(uuid); cluster.clusterUUID = uuid;
+  cluster.deploymentMode = MothershipClusterDeploymentMode::test;
+  cluster.architecture = nametagCurrentBuildMachineArchitecture();
+  cluster.test.specified = true; cluster.test.workspaceRoot.snprintf<"/tmp/prodigy-cross-cluster-fixture-{itoh}"_ctv>(uuid);
+  cluster.test.machineCount = 1; cluster.test.enableFakeIpv4Boundary = false;
+  cluster.nBrains = 1; cluster.includeLocalMachine = false; cluster.topology.version = 1;
+  ClusterMachine machine = {}; machine.uuid = uuid + 0x10000; machine.isBrain = true;
+  machine.kind = MachineConfig::MachineKind::vm; machine.backing = ClusterMachineBacking::owned;
+  machine.lifetime = MachineLifetime::owned; cluster.topology.machines.push_back(machine);
+  MothershipProdigyCluster stored = {}; bool resumed = false;
+  assert(registry.createCluster(cluster, &stored, &failure));
+  assert(registry.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled,
+                                              stored, resumed, &failure));
+}
+
 static void truthRetirementRegressions(const String& path, bool adoptedMode = false)
 {
   String failure;
@@ -325,6 +344,9 @@ static void graphMembershipRegressions(const String& path)
       if (!registry.createCluster(cluster, &cluster, &failure)) {
         std::fprintf(stderr, "graph fixture createCluster: %s\n", failure.c_str()); assert(false);
       }
+      bool modeResumed = false;
+      assert(registry.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled,
+                                                  cluster, modeResumed, &failure));
       if (uuid == 0x202) { String bytes; BitseryEngine::serialize(bytes, cluster.topology);
         assert(prodigyComputeSHA256Hex(bytes, topologyDigest)); }
       if (uuid == 0x203) { String bytes; BitseryEngine::serialize(bytes, cluster.topology);
@@ -475,6 +497,9 @@ static void graphMembershipRegressions(const String& path)
     fresh.test.workspaceRoot.snprintf<"{}/graph-204"_ctv>(path);
     fresh.controls.clear(); fresh.topology.machines[0].uuid = 0x1204;
     assert(registry.createCluster(fresh, &fresh, &failure));
+    bool freshModeResumed = false;
+    assert(registry.setClusterCrossClusterMode(fresh.name, 0, MothershipCrossClusterMode::enabled,
+                                                fresh, freshModeResumed, &failure));
     assert(fresh.datacenterFragment != 0 &&
         fresh.datacenterFragment != siblingDatacenterFragment);
     String bytes, freshDigest; BitseryEngine::serialize(bytes, fresh.topology);
@@ -534,7 +559,9 @@ static CousinRouteRecord makeRoute()
   CousinRouteRecord value = {};
   value.routeUUID = 0x101; value.operationUUID = 0x102; value.pairUUID = 0x103;
   value.logicalWorkloadUUID = 0x104; value.logicalServiceUUID = 0x105;
-  value.sourceClusterUUID = 0x201; value.destinationClusterUUID = 0x202;
+  // Keep the production-pair fixture independent of the graph-placement
+  // fixture below, which owns 0x201/0x202 in this shared registry path.
+  value.sourceClusterUUID = 0x301; value.destinationClusterUUID = 0x302;
   value.sourceApplicationID = 7; value.destinationApplicationID = 19;
   value.sourceCousinServicePrefix = MeshServices::generateStatefulService(7, 3);
   value.destinationCousinServicePrefix = MeshServices::generateStatefulService(19, 3);
@@ -1219,6 +1246,8 @@ int main()
     MothershipClusterRegistry registry(path);
     CousinRouteRecord storedRoute = {}; CousinRouteApplyReceipt storedReceipt = {};
     bool resumed = false;
+    enableCrossClusterFixtureCluster(registry, intent.route.sourceClusterUUID, failure);
+    enableCrossClusterFixtureCluster(registry, intent.route.destinationClusterUUID, failure);
 
     MothershipLocalMembershipCleanupRecord cleanupIntent = {};
     cleanupIntent.clusterUUID = 0xa01;

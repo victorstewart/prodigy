@@ -16701,6 +16701,56 @@ REMOTE_RUNTIME
     return true;
   }
 
+  // This is deliberately a read-only execution gate, separate from intent
+  // preparation.  Same-cluster handoff has no Cousin route to fall back on:
+  // require a fresh exact native source cohort before the driver can issue its
+  // first source-side command.  The subsequent v3 authority exchange itself
+  // remains the capability check for the native local transport; failure
+  // there is before any desired source authority is committed.
+  bool sameClusterStatefulExecutionReady(const MothershipProductionPairIntent& intent,
+                                         String& failure)
+  {
+    if (!mothershipProductionPairIntentIsSameClusterStateful(intent)) return true;
+    String identity = {}; identity.assignItoh(intent.sourceWorkload.clusterUUID);
+    MothershipProdigyCluster cluster = {}; ClusterStatusReport status = {};
+    DeploymentIdentityReport source = {};
+    auto registry = openClusterRegistry();
+    if (!registry.getClusterByIdentity(identity, cluster, &failure) ||
+        cluster.clusterUUID != intent.targetWorkload.clusterUUID ||
+        cluster.deploymentMode == MothershipClusterDeploymentMode::test ||
+        !productionClusterHealthy(cluster, status, failure) ||
+        !readDeploymentIdentity(cluster, intent.sourceWorkload.deploymentID, source, failure) ||
+        !mothershipProductionStatefulSourceMatches(intent.sourceWorkload, source) ||
+        !prodigyDeploymentIdentityReportVersionSupported(source.version, 2) ||
+        !source.statefulCohortReady ||
+        source.nShardGroups != intent.stateful.nShardGroups ||
+        intent.stateful.shardGroup >= source.nShardGroups ||
+        source.selectedShardGroup != intent.stateful.shardGroup ||
+        source.statefulCohort.size() != 3 || source.statefulCohortRuntimeStates.size() != 3)
+    {
+      if (failure.empty()) failure.assign("same-cluster stateful execution requires a current converged native source cohort"_ctv);
+      return false;
+    }
+    bytell_hash_set<uint128_t> machines, containers;
+    uint32_t clients = 0;
+    for (const auto& member : source.statefulCohort)
+      if (member.shardGroup != intent.stateful.shardGroup || !member.isSource ||
+          member.containerUUID == 0 || member.machineUUID == 0 ||
+          !machines.insert(member.machineUUID).second || !containers.insert(member.containerUUID).second ||
+          !prodigyIsSHA256HexDigest(member.planSHA256))
+        {
+          failure.assign("same-cluster stateful execution lacks an exact native source cohort"_ctv);
+          return false;
+        }
+      else if (member.advertiseClient) ++clients;
+    if (clients != 1)
+      {
+        failure.assign("same-cluster stateful execution lacks one exact native source client role"_ctv);
+        return false;
+      }
+    return true;
+  }
+
   bool productionPairDataClusters(const MothershipProductionPairRecord& record,
                                   const MothershipProdigyCluster& routeSource,
                                   const MothershipProdigyCluster& routeDestination,
@@ -21045,7 +21095,10 @@ LOCAL_RUNTIME
     {
       DeploymentIdentityReport sourceReport = {};
       MothershipProductionWorkloadIdentity sourceIdentity = {};
-      const bool stateful = record.intent.protocolVersion == MothershipProductionPairIntent::statefulVersion;
+      // Same-cluster stateful handoff is route-free, not stateless. It must
+      // retain the data-authority retirement path and must never fall through
+      // to provider/selector draining merely because it uses the v9 envelope.
+      const bool stateful = mothershipProductionPairIntentIsStateful(record.intent);
       if (stateful) {
         valid = readDeploymentIdentity(source, record.intent.sourceWorkload.deploymentID, sourceReport, failure) &&
             sourceReport.isStateful && sourceReport.canonicalPlanSHA256 == record.intent.sourceWorkload.canonicalPlanSHA256 &&
@@ -21199,6 +21252,49 @@ LOCAL_RUNTIME
     return prodigyComputeSHA256Hex(receipt.scopedFence, receiptSHA256);
   }
 
+  bool sameClusterStatefulExecutionCapabilityReady(const MothershipProductionPairRecord& record,
+                                                   String& failure)
+  {
+    if (!mothershipProductionPairIntentIsSameClusterStateful(record.intent)) return true;
+    MothershipProdigyCluster source = {}, target = {};
+    if (!productionPairTransportReady(record, source, target, failure)) return false;
+    const auto& intent = record.intent;
+    StatefulDataAuthorityOperation request = {}, response = {};
+    request.version = 2; request.query = true; request.preparationQuery = true;
+    request.deploymentID = intent.sourceWorkload.deploymentID;
+    request.preparation.version = StatefulDataAuthorityPreparation::currentVersion;
+    request.preparation.requestUUID = Random::generateNumberWithNBits<128, uint128_t>();
+    request.preparation.clusterUUID = source.clusterUUID;
+    request.preparation.applicationID = intent.sourceWorkload.applicationID;
+    request.preparation.deploymentID = intent.sourceWorkload.deploymentID;
+    request.preparation.targetDeploymentID = intent.targetWorkload.deploymentID;
+    request.preparation.shardGroup = intent.stateful.shardGroup;
+    request.preparation.nShardGroups = intent.stateful.nShardGroups;
+    request.preparation.contractVersion = StatefulDataAuthority::sameClusterContractVersion;
+    request.preparation.executionCapabilityQuery = true;
+    if (request.preparation.requestUUID == 0) return false;
+    // The first round has no side effects and learns the current master fence.
+    (void)exchangeStatefulDataAuthority(source, request, response, nullptr, failure);
+    request.expectedAuthorityGeneration = response.expectedAuthorityGeneration;
+    request.expectedMasterUUID = response.expectedMasterUUID;
+    request.expectedMasterBootNs = response.expectedMasterBootNs;
+    request.cohort = intent.stateful.cohort;
+    failure.clear();
+    if (request.expectedAuthorityGeneration == 0 || request.expectedMasterUUID == 0 ||
+        !exchangeStatefulDataAuthority(source, request, response, nullptr, failure) || !response.accepted)
+      return false;
+    for (uint32_t poll = 0; poll < 300 && !response.ready; ++poll) {
+      ::usleep(100'000);
+      if (!exchangeStatefulDataAuthority(source, request, response, nullptr, failure)) return false;
+    }
+    if (!response.ready || !prodigyStatefulDataAuthorityPreparationMembersAgree(
+          request.preparation, request.cohort, response.preparationMembers)) {
+      failure.assign("same-cluster stateful execution capability is not attested by every native source member"_ctv);
+      return false;
+    }
+    return true;
+  }
+
   bool abortNametagStatefulPairBeforeFence(MothershipProductionPairRecord& record, String& failure)
   {
     if (record.phase == MothershipProductionPairPhase::statefulAbortedBeforeFence) return true;
@@ -21299,8 +21395,7 @@ LOCAL_RUNTIME
     if (record.phase == MothershipProductionPairPhase::prepared) {
       DeploymentIdentityReport observed;
       if (!readDeploymentIdentity(source, intent.sourceWorkload.deploymentID, observed, failure) ||
-          !observed.live || !observed.isStateful || observed.canonicalPlanSHA256 != intent.sourceWorkload.canonicalPlanSHA256 ||
-          observed.containerBlobSHA256 != intent.sourceWorkload.artifactSHA256 || observed.containerBlobBytes != artifactBytes) {
+          !mothershipProductionStatefulSourceMatches(intent.sourceWorkload, observed)) {
         failure.assign("stateful declaration does not bind the authenticated current source deployment"_ctv); return false;
       }
       String evidence, digest; BitseryEngine::serialize(evidence, observed);
@@ -21413,6 +21508,14 @@ LOCAL_RUNTIME
         if (!valid && failure.empty()) failure.assign("same-cluster stateful pair lacks its exact durable preparation evidence"_ctv);
       }
       if (valid) valid = registry.admitProductionPair(intent, Time::now<TimeResolution::ms>(), record, resumed, &failure); }
+    // Admission is durable but has no source effect.  Perform the native
+    // readiness observation only before the prepared pair can issue its first
+    // stateful command; later resumes must not require a source that this same
+    // pair has already fenced into its retained non-writer role.
+    if (valid && record.phase == MothershipProductionPairPhase::prepared &&
+        mothershipProductionPairIntentIsSameClusterStateful(intent))
+      valid = sameClusterStatefulExecutionReady(intent, failure) &&
+          sameClusterStatefulExecutionCapabilityReady(record, failure);
     if (valid && abort && record.phase == MothershipProductionPairPhase::prepared)
       valid = advanceNametagStatefulPair(record, String(argv[1]), failure);
     if (valid) valid = abort ? abortNametagStatefulPairBeforeFence(record, failure) : advanceNametagStatefulPair(record, String(argv[1]), failure);
@@ -21426,25 +21529,30 @@ LOCAL_RUNTIME
     String failure = {}, requestBytes = {}, artifactPath = {};
     MothershipNametagStatefulPreparationRequest request = {};
     uint64_t sourceDeploymentID = 0, shardGroup = 0;
+    const bool sameCluster = argc == 9 && String(argv[1]) == "local"_ctv;
+    if (sameCluster) request.protocolVersion = MothershipNametagStatefulPreparationRequest::sameClusterVersion;
     bool valid = argc == 9 &&
         prodigyParseCanonicalHex128(String(argv[0]), request.operationUUID) && request.operationUUID != 0 &&
-        prodigyParseCanonicalHex128(String(argv[1]), request.routeUUID) && request.routeUUID != 0 &&
+        (sameCluster || (prodigyParseCanonicalHex128(String(argv[1]), request.routeUUID) && request.routeUUID != 0)) &&
         mothershipParseUnsignedArgument(argv[3], UINT64_MAX, sourceDeploymentID) && sourceDeploymentID != 0 &&
         mothershipParseUnsignedArgument(argv[4], UINT16_MAX, shardGroup);
-    if (!valid) failure.assign("usage: prepareNametagStatefulPair OPERATION_UUID ROUTE_UUID SOURCE_CLUSTER SOURCE_DEPLOYMENT_ID SHARD_GROUP TARGET_CLUSTER TARGET_PLAN_JSON TARGET_ARTIFACT OUTPUT_INTENT_BIN"_ctv);
+    if (!valid) failure.assign("usage: prepareNametagStatefulPair OPERATION_UUID local|ROUTE_UUID SOURCE_CLUSTER SOURCE_DEPLOYMENT_ID SHARD_GROUP TARGET_CLUSTER TARGET_PLAN_JSON TARGET_ARTIFACT OUTPUT_INTENT_BIN"_ctv);
 
     MothershipProdigyCluster source = {}, target = {};
     CousinRouteRecord route = {}; CousinRouteApplyReceipt routeSourceReceipt = {}, routeDestinationReceipt = {};
     if (valid) {
       auto registry = openClusterRegistry();
       valid = registry.getClusterByIdentity(String(argv[2]), source, &failure) &&
-          registry.getClusterByIdentity(String(argv[5]), target, &failure) &&
+          registry.getClusterByIdentity(String(argv[5]), target, &failure);
+      if (valid && sameCluster && source.clusterUUID != target.clusterUUID) {
+        failure.assign("local stateful preparation requires the same source and target cluster"_ctv);
+        valid = false;
+      }
+      if (valid && !sameCluster) valid = registry.crossClusterActiveAuthorized(source.clusterUUID, target.clusterUUID, &failure) &&
           registry.loadUsableCousinRoute(request.routeUUID, Time::now<TimeResolution::ms>(), route, &failure) &&
-          registry.loadCurrentCousinRouteApplyReceipt(route.routeUUID, CousinRouteHalf::source,
-                                                       routeSourceReceipt, &failure) &&
-          registry.loadCurrentCousinRouteApplyReceipt(route.routeUUID, CousinRouteHalf::destination,
-                                                       routeDestinationReceipt, &failure);
-      if (valid && (source.clusterUUID == target.clusterUUID || source.deploymentMode == MothershipClusterDeploymentMode::test ||
+          registry.loadCurrentCousinRouteApplyReceipt(route.routeUUID, CousinRouteHalf::source, routeSourceReceipt, &failure) &&
+          registry.loadCurrentCousinRouteApplyReceipt(route.routeUUID, CousinRouteHalf::destination, routeDestinationReceipt, &failure);
+      if (valid && !sameCluster && (source.clusterUUID == target.clusterUUID || source.deploymentMode == MothershipClusterDeploymentMode::test ||
           target.deploymentMode == MothershipClusterDeploymentMode::test || source.nBrains != 3 || target.nBrains != 3 ||
           route.sourceClusterUUID != target.clusterUUID || route.destinationClusterUUID != source.clusterUUID)) {
         failure.assign("Nametag stateful preparation requires an outbound target-to-source route across distinct non-test three-Brain clusters"_ctv);
@@ -21481,23 +21589,23 @@ LOCAL_RUNTIME
     }
     ProdigyLocalCousinServicePermissionResponse routeSourcePermission = {}, routeDestinationPermission = {};
     ClusterStatusReport sourceStatus = {}, targetStatus = {}; DeploymentIdentityReport sourceReport = {};
-    if (valid) valid = source.deploymentMode != MothershipClusterDeploymentMode::test && target.deploymentMode != MothershipClusterDeploymentMode::test &&
+    if (valid && !sameCluster) valid =
         productionClusterHealthy(source, sourceStatus, failure) && productionClusterHealthy(target, targetStatus, failure) &&
         readLocalCousinServicePermission(target, route.sourcePermissionUUID, routeSourcePermission, failure) &&
         readLocalCousinServicePermission(source, route.destinationPermissionUUID, routeDestinationPermission, failure) &&
         routeSourcePermission.permission.purpose == ProdigyCousinServicePurpose::statefulCousin &&
-        routeDestinationPermission.permission.purpose == ProdigyCousinServicePurpose::statefulCousin &&
-        readDeploymentIdentity(source, request.sourceDeploymentID, sourceReport, failure);
+        routeDestinationPermission.permission.purpose == ProdigyCousinServicePurpose::statefulCousin;
+    if (valid) valid = readDeploymentIdentity(source, request.sourceDeploymentID, sourceReport, failure);
     MothershipProductionWorkloadIdentity sourceWorkload = {}, targetWorkload = {};
     String artifactDigest = {}; uint64_t artifactBytes = 0;
     if (valid) {
       String targetPlanDigest = {};
       const uint64_t selectedShardReplicaCount = uint64_t(sourceReport.nShardGroups) * 3;
       valid = sourceReport.isStateful && sourceReport.applicationID >= 3 && sourceReport.applicationID <= 4 &&
-          prodigyDeploymentIdentityReportVersionSupported(sourceReport.version, 2) && sourceReport.nShardGroups == 3 &&
+          prodigyDeploymentIdentityReportVersionSupported(sourceReport.version, 2) &&
           request.shardGroup < sourceReport.nShardGroups && selectedShardReplicaCount <= UINT32_MAX &&
-          sourceReport.nTarget == selectedShardReplicaCount && sourceReport.nDeployed == selectedShardReplicaCount &&
-          sourceReport.nHealthy == selectedShardReplicaCount &&
+          (sameCluster || (sourceReport.nShardGroups == 3 && sourceReport.nTarget == selectedShardReplicaCount &&
+           sourceReport.nDeployed == selectedShardReplicaCount && sourceReport.nHealthy == selectedShardReplicaCount)) &&
           sourceReport.clusterUUID == source.clusterUUID &&
           mothershipValidateDiscombobulatorContainerBlobContract(artifactPath, &failure) &&
           prodigyComputeFileSHA256Hex(artifactPath, artifactDigest, &artifactBytes, &failure) &&
@@ -21505,7 +21613,7 @@ LOCAL_RUNTIME
           targetPlan.isStateful && targetPlan.config.type == ApplicationType::stateful &&
           targetPlan.config.applicationID == sourceReport.applicationID && targetPlan.config.containerBlobSHA256 == artifactDigest &&
           targetPlan.config.containerBlobBytes == artifactBytes &&
-          !targetPlan.stateful.neverShard &&
+          (sameCluster ? !targetPlan.stateful.neverShard || sourceReport.nShardGroups == 1 : !targetPlan.stateful.neverShard) &&
           StatefulMeshRoles::forShardGroup(targetPlan.stateful, targetPlan.config.applicationID,
               request.shardGroup).hasDistinctServices();
       sourceWorkload.clusterUUID = source.clusterUUID; sourceWorkload.applicationID = sourceReport.applicationID;
@@ -21518,7 +21626,10 @@ LOCAL_RUNTIME
           mothershipProductionWorkloadIdentityValid(targetWorkload, true);
     }
     Vector<uint128_t> targetMachines = {};
-    if (valid) { for (const auto& machine : targetStatus.topology.machines) targetMachines.push_back(machine.uuid); std::sort(targetMachines.begin(), targetMachines.end()); }
+    if (valid && !sameCluster) {
+      for (const auto& machine : targetStatus.topology.machines) targetMachines.push_back(machine.uuid);
+      std::sort(targetMachines.begin(), targetMachines.end());
+    }
     StatefulDataAuthorityOperation challenge = {}, response = {};
     if (valid) {
       challenge.version = 2; challenge.query = true; challenge.preparationQuery = true;
@@ -21526,6 +21637,10 @@ LOCAL_RUNTIME
       challenge.preparation.clusterUUID = source.clusterUUID; challenge.preparation.applicationID = sourceReport.applicationID;
       challenge.preparation.deploymentID = request.sourceDeploymentID;
       challenge.preparation.shardGroup = request.shardGroup; challenge.preparation.nShardGroups = sourceReport.nShardGroups;
+      if (sameCluster) {
+        challenge.preparation.contractVersion = StatefulDataAuthority::sameClusterContractVersion;
+        challenge.preparation.targetDeploymentID = targetWorkload.deploymentID;
+      }
       // A stale first round is intentionally used only to learn current master
       // identity; no member is addressed until the canonical cohort is returned.
       (void)exchangeStatefulDataAuthority(source, challenge, response, nullptr, failure);
@@ -21536,7 +21651,13 @@ LOCAL_RUNTIME
           std::all_of(response.cohort.begin(), response.cohort.end(), [&](const auto& member) {
             return member.isSource && member.shardGroup == request.shardGroup;
           });
-      if (valid) challenge.cohort = response.cohort;
+      if (valid) {
+        challenge.cohort = response.cohort;
+        if (sameCluster) {
+          for (const auto& member : challenge.cohort) targetMachines.push_back(member.machineUUID);
+          std::sort(targetMachines.begin(), targetMachines.end());
+        }
+      }
       for (uint32_t poll = 0; valid && poll < 300; ++poll) {
         valid = exchangeStatefulDataAuthority(source, challenge, response, nullptr, failure);
         if (valid && response.ready) break;
@@ -21549,9 +21670,12 @@ LOCAL_RUNTIME
       const auto& proof = response.preparationMembers.front().preparation;
       const uint128_t dataset = proof.hasAuthority ? 0 : Random::generateNumberWithNBits<128, uint128_t>();
       const uint128_t snapshot = Random::generateNumberWithNBits<128, uint128_t>();
-      valid = mothershipSynthesizeNametagStatefulPreparation(request, route, routeSourcePermission.permission, routeDestinationPermission.permission,
-          routeSourceReceipt, routeDestinationReceipt, sourceWorkload, targetWorkload, challenge.preparation, challenge.cohort,
-          response.preparationMembers, targetMachines, dataset, snapshot, intent, &failure);
+      valid = sameCluster
+          ? mothershipSynthesizeNametagSameClusterStatefulPreparation(request, sourceWorkload, targetWorkload,
+                challenge.preparation, challenge.cohort, response.preparationMembers, targetMachines, dataset, snapshot, intent, &failure)
+          : mothershipSynthesizeNametagStatefulPreparation(request, route, routeSourcePermission.permission,
+                routeDestinationPermission.permission, routeSourceReceipt, routeDestinationReceipt, sourceWorkload, targetWorkload,
+                challenge.preparation, challenge.cohort, response.preparationMembers, targetMachines, dataset, snapshot, intent, &failure);
       prepared.requestSHA256 = requestSHA256; prepared.intent = intent;
       if (valid) { auto registry = openClusterRegistry(); valid = registry.persistNametagStatefulPreparation(prepared, recorded, resumed, &failure); }
     }
@@ -29960,6 +30084,39 @@ LOCAL_RUNTIME
     return mothershipClusterPairEnrollmentIntentValid(intent);
   }
 
+  void runClusterMode(int argc, char *argv[])
+  {
+    if (argc != 1 && argc != 3) {
+      basics_log("usage: clusterMode CLUSTER [single-cluster|multi-cluster EXPECTED_GENERATION]\n");
+      exit(EXIT_FAILURE);
+    }
+    auto registry = openClusterRegistry();
+    MothershipProdigyCluster cluster;
+    String failure;
+    bool valid = false, resumed = false;
+    if (argc == 1) {
+      valid = registry.getClusterByIdentity(String(argv[0]), cluster, &failure);
+    } else {
+      const String mode(argv[1]);
+      uint64_t generation = 0;
+      valid = (mode == "single-cluster"_ctv || mode == "multi-cluster"_ctv) &&
+          mothershipParseUnsignedArgument(argv[2], UINT64_MAX, generation);
+      if (valid) {
+        const auto requested = mode == "multi-cluster"_ctv ? MothershipCrossClusterMode::enabled :
+            MothershipCrossClusterMode::disabled;
+        valid = registry.setClusterCrossClusterMode(String(argv[0]), generation, requested, cluster, resumed, &failure);
+      } else failure.assign("invalid cluster mode or expected generation"_ctv);
+    }
+    if (valid) {
+      basics_log("clusterMode cluster=%s mode=%s generation=%llu resumed=%u\n", cluster.name.c_str(),
+          cluster.crossClusterMode == MothershipCrossClusterMode::enabled ? "multi-cluster" : "single-cluster",
+          (unsigned long long)cluster.crossClusterModeGeneration, unsigned(resumed));
+    } else {
+      basics_log("clusterMode failed: %s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+  }
+
   void runEnrollClusterPair(int argc, char *argv[])
   {
     String failure = {};
@@ -29977,6 +30134,7 @@ LOCAL_RUNTIME
               requestedFirst.internalTransportProfile == MothershipInternalTransportProfile::aegisX25519V1 &&
               requestedSecond.internalTransportProfile == MothershipInternalTransportProfile::aegisX25519V1;
       if (!valid && failure.empty()) failure.assign("cluster pair enrollment requires two distinct aegis-x25519-v1 clusters"_ctv);
+      if (valid) valid = registry.crossClusterActiveAuthorized(requestedFirst.clusterUUID, requestedSecond.clusterUUID, &failure);
       if (valid)
       {
         String loadFailure = {};
@@ -30379,6 +30537,8 @@ LOCAL_RUNTIME
       firstID.assignItoh(intent.firstClusterUUID); secondID.assignItoh(intent.secondClusterUUID);
       if (valid) valid = registry.getClusterByIdentity(firstID, first, &failure) &&
                          registry.getClusterByIdentity(secondID, second, &failure);
+      if (valid && action == "request"_ctv)
+        valid = registry.crossClusterActiveAuthorized(first.clusterUUID, second.clusterUUID, &failure);
     }
     auto bindResponse = [&](bool firstSide, const ProdigyClusterPairEpochRotateResponse& response) {
       const uint128_t local = firstSide ? intent.firstClusterUUID : intent.secondClusterUUID;
@@ -30475,6 +30635,10 @@ LOCAL_RUNTIME
           unsigned(member.allMasters || selected == &member));
     }
     if (seedDetails) {
+      const uint32_t configuredOtherBrains = cluster.nBrains > 0 ? cluster.nBrains - 1 : 0;
+      basics_log("deploymentIdentityArtifactAcknowledgements deploymentID=%llu acknowledgedBrains=%u configuredOtherBrains=%u configuredCountKnown=%u\n",
+          (unsigned long long)report.deploymentID, unsigned(report.acknowledgedPeerCount),
+          unsigned(configuredOtherBrains), unsigned(cluster.nBrains > 0));
       String serializedReport, reportSHA256, reportHex;
       const bool serialized = BitseryEngine::serialize(serializedReport, report) &&
           prodigyComputeSHA256Hex(serializedReport, reportSHA256, nullptr);
@@ -30542,6 +30706,11 @@ LOCAL_RUNTIME
         valid = false;
         failure.assign("counterpart observation requires a qualified active source permission for this slot"_ctv);
       }
+    }
+    if (valid) {
+      auto registry = openClusterRegistry();
+      valid = registry.crossClusterActiveAuthorized(permission.permission.localClusterUUID,
+          permission.permission.peerClusterUUID, &failure);
     }
     if (valid) {
       valid = requestTopicRoundTrip(MothershipTopic::pullCousinCounterparts, query, response, failure);
@@ -30672,6 +30841,13 @@ LOCAL_RUNTIME
                         ProdigyCousinRouteResponse& destinationResponse,
                         String& failure)
   {
+    {
+      auto registry = openClusterRegistry();
+      const bool authorized = cousinRouteTerminal(route)
+          ? registry.crossClusterCleanupAuthorized(route.sourceClusterUUID, route.destinationClusterUUID, &failure)
+          : registry.crossClusterActiveAuthorized(route.sourceClusterUUID, route.destinationClusterUUID, &failure);
+      if (!authorized) return false;
+    }
     if (!applyCousinRouteSide(source, route, CousinRouteHalf::source, sourceResponse, failure)) return false;
     const char *interrupt = std::getenv("PRODIGY_MOTHERSHIP_TEST_COUSIN_ROUTE_INTERRUPT_AFTER_SOURCE");
     if (interrupt != nullptr && std::strcmp(interrupt, "1") == 0 &&
@@ -30952,7 +31128,8 @@ LOCAL_RUNTIME
             firstID.assignItoh(intent.firstClusterUUID); secondID.assignItoh(intent.secondClusterUUID);
             valid = intent.firstQualified && intent.secondQualified &&
                 registry.getClusterByIdentity(firstID, first, &failure) &&
-                registry.getClusterByIdentity(secondID, second, &failure);
+                registry.getClusterByIdentity(secondID, second, &failure) &&
+                registry.crossClusterActiveAuthorized(intent.firstClusterUUID, intent.secondClusterUUID, &failure);
           }
         }
         if (valid) {
@@ -31203,6 +31380,12 @@ LOCAL_RUNTIME
         permission.generation = 2;
         permission.acceptedAuthorityGeneration = 0;
       } else failure.assign("cousin permission not found"_ctv);
+    }
+    if (valid && action != "query"_ctv) {
+      auto registry = openClusterRegistry();
+      valid = action == "revoke"_ctv
+          ? registry.crossClusterCleanupAuthorized(permission.localClusterUUID, permission.peerClusterUUID, &failure)
+          : registry.crossClusterActiveAuthorized(permission.localClusterUUID, permission.peerClusterUUID, &failure);
     }
     if (valid && action != "query"_ctv) {
       ProdigyLocalCousinServicePermissionRequest request;
@@ -32647,11 +32830,9 @@ LOCAL_RUNTIME
       String& failure)
   {
     failure.clear();
-    if (acme.configured() == false || cluster.remoteProdigyPath.size() == 0 ||
-        cluster.remoteProdigyPath[0] != '/' ||
-        prodigyMachineCpuArchitectureSupportedTarget(cluster.architecture) == false)
+    if (acme.configured() == false || prodigyMachineCpuArchitectureSupportedTarget(cluster.architecture) == false)
     {
-      failure.assign("existing cluster ACME provisioning requires configured ACME, an absolute runtime root, and a supported architecture"_ctv);
+      failure.assign("existing cluster ACME provisioning requires configured ACME and a supported architecture"_ctv);
       return false;
     }
     if (cluster.deploymentMode != MothershipClusterDeploymentMode::remote)
@@ -32660,6 +32841,11 @@ LOCAL_RUNTIME
       // the existing configure protocol; they have no adopted remote Brain to
       // repair over SSH.
       return true;
+    }
+    if (cluster.remoteProdigyPath.empty() || cluster.remoteProdigyPath[0] != '/')
+    {
+      failure.assign("remote ACME provisioning requires an absolute runtime root"_ctv);
+      return false;
     }
 
     String localExecutablePath = {};
@@ -39442,6 +39628,7 @@ public:
         {"captureBrainState",               &Mothership::runCaptureBrainState              },
         {"captureBrainStateLocal",          &Mothership::runCaptureBrainStateLocal         },
         {"checkClusterProviderPlan",        &Mothership::runCheckClusterProviderPlan       },
+        {"clusterMode",                     &Mothership::runClusterMode                    },
         {"clusterReport",                   &Mothership::runClusterReport                  },
         {"configureGlobalSingleWriterGroup",             &Mothership::configureGlobalSingleWriterGroup                },
         {"configureLocalVMClusterLANIPv6",  &Mothership::runConfigureLocalVMClusterLANIPv6 },

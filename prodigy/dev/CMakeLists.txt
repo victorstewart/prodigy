@@ -844,6 +844,7 @@ add_executable(prodigy_mothership_cluster_reconcile_unit ${CMAKE_CURRENT_SOURCE_
 add_executable(prodigy_mothership_cluster_remove_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_cluster_remove_unit.cpp)
 add_executable(prodigy_mothership_cluster_create_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_cluster_create_unit.cpp)
 add_executable(prodigy_mothership_production_pair_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_production_pair_unit.cpp)
+add_executable(prodigy_mothership_cross_cluster_mode_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_cross_cluster_mode_unit.cpp)
 add_executable(prodigy_mothership_physical_fault_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_physical_fault_unit.cpp)
 add_executable(prodigy_mothership_nametag_qualification_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_nametag_qualification_unit.cpp)
 add_executable(prodigy_mothership_g6_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_g6_registry_unit.cpp)
@@ -964,6 +965,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_mothership_cluster_remove_unit
    prodigy_mothership_cluster_create_unit
    prodigy_mothership_production_pair_unit
+   prodigy_mothership_cross_cluster_mode_unit
    prodigy_mothership_physical_fault_unit
    prodigy_mothership_nametag_qualification_unit
    prodigy_mothership_g6_registry_unit
@@ -1278,6 +1280,7 @@ target_compile_options(prodigy_mothership_cluster_reconcile_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_cluster_remove_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_cluster_create_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_production_pair_unit PRIVATE -O2 -UNDEBUG)
+target_compile_options(prodigy_mothership_cross_cluster_mode_unit PRIVATE -O2 -UNDEBUG)
 target_compile_options(prodigy_mothership_physical_fault_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_nametag_qualification_unit PUBLIC -O2 -UNDEBUG)
 target_compile_options(prodigy_mothership_g6_registry_unit PRIVATE -O2 -UNDEBUG)
@@ -1820,6 +1823,11 @@ if (PROJECT_ENABLE_TESTS)
    set_tests_properties(prodigy_dev_kvm_boundary_unit PROPERTIES TIMEOUT 30)
 
    add_test(
+      NAME prodigy_dev_native_elf_context_unit
+      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prepare_native_elf_context_unit.py
+   )
+
+   add_test(
       NAME prodigy_g6_physical_observe_unit
       COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_g6_physical_observe_unit.py
    )
@@ -2249,6 +2257,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_dev_deployments_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_deployments_unit
    )
+   add_test(NAME prodigy_dev_stateful_rollout_guard_unit
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=routine-stateful-rollout $<TARGET_FILE:prodigy_deployments_unit>)
 
    add_test(
       NAME prodigy_brain_config_ssh_replication_unit
@@ -2285,6 +2295,9 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_neuron_hub_unit
    )
    add_test(NAME prodigy_neuron_artifact_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_neuron_artifact_unit)
+   add_executable(prodigy_container_memory_limit_unit tests/prodigy_container_memory_limit_unit.cpp)
+   target_include_directories(prodigy_container_memory_limit_unit PRIVATE "${PRODIGY_ROOT}")
+   add_test(NAME prodigy_container_memory_limit_unit COMMAND prodigy_container_memory_limit_unit)
    add_test(NAME prodigy_storage_telemetry
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=storage-telemetry $<TARGET_FILE:prodigy_neuron_artifact_unit>)
    set_tests_properties(
@@ -2959,6 +2972,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(
       NAME prodigy_mothership_production_pair_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_production_pair_unit
+   )
+
+   add_test(
+      NAME prodigy_mothership_cross_cluster_mode_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_cross_cluster_mode_unit
    )
 
    add_test(

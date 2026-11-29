@@ -90,6 +90,12 @@ def stage_native_elf(binary: pathlib.Path, root: pathlib.Path, destination: str,
         if not relative.parts or ".." in relative.parts:
             raise RuntimeError(f"unsafe runtime dependency path: {dependency}")
         copy_regular(dependency, root / relative)
+        # A usr-merged workspace can resolve /lib64 through /usr/lib before
+        # Discombobulator walks the closure. Keep the name used by the ELF
+        # record and also stage it under the native directory's resolved path.
+        resolved_directory = dependency.parent.resolve(strict=True)
+        if resolved_directory != dependency.parent:
+            copy_regular(dependency, root / resolved_directory.relative_to("/") / dependency.name)
     return sha256(app)
 
 

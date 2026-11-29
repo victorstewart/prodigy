@@ -329,14 +329,64 @@ valid_workspace()
    [[ "${canonical}" == "$1" && "$1" == /*/* && "$1" != */ ]]
 }
 
+vdc_interface_suffix()
+{
+   [[ "$#" -eq 1 && "$1" =~ ^[1-9][0-9]*$ ]] || return 2
+   # Bash's negative slice is empty when the value is shorter than the offset.
+   # Retain a short identity in full so it cannot collapse to the shared vdh/vdp
+   # names used by legacy provider instances.
+   if [[ "${#1}" -le 8 ]]
+   then
+      printf '%s\n' "$1"
+   else
+      printf '%s\n' "${1: -8}"
+   fi
+}
+
+vdc_boundary_pair_owned()
+{
+   [[ "$#" -eq 3 ]] || return 2
+   local runtime="$1" host_edge="$2" parent_edge="$3" parent_ns="pvd-p-${1}"
+   local host_ifindex="" host_iflink="" parent_ifindex="" parent_iflink=""
+   [[ "$runtime" =~ ^[1-9][0-9]*$ && -e "/run/netns/${parent_ns}" ]] || return 1
+   command -v ip >/dev/null || return 1
+   ip -d -j link show dev "$host_edge" | python3 -c 'import json,sys; x=json.load(sys.stdin); assert len(x)==1 and x[0]["linkinfo"]["info_kind"]=="veth"' || return 1
+   ip netns exec "$parent_ns" ip -d -j link show dev "$parent_edge" | python3 -c 'import json,sys; x=json.load(sys.stdin); assert len(x)==1 and x[0]["linkinfo"]["info_kind"]=="veth"' || return 1
+   host_ifindex="$(<"/sys/class/net/${host_edge}/ifindex")"
+   host_iflink="$(<"/sys/class/net/${host_edge}/iflink")"
+   parent_ifindex="$(ip netns exec "$parent_ns" cat "/sys/class/net/${parent_edge}/ifindex")" || return 1
+   parent_iflink="$(ip netns exec "$parent_ns" cat "/sys/class/net/${parent_edge}/iflink")" || return 1
+   [[ "$host_ifindex" =~ ^[1-9][0-9]*$ && "$host_iflink" == "$parent_ifindex" && "$parent_iflink" == "$host_ifindex" ]]
+}
+
+vdc_resolve_owned_boundary()
+{
+   [[ "$#" -eq 3 ]] || return 2
+   local runtime="$1" host_variable="$2" parent_variable="$3" suffix="" host_edge="" parent_edge=""
+   suffix="$(vdc_interface_suffix "$runtime")" || return 2
+   host_edge="vdh${suffix}"
+   parent_edge="vdp${suffix}"
+   if ! vdc_boundary_pair_owned "$runtime" "$host_edge" "$parent_edge"
+   then
+      # Older providers used bare vdh/vdp when their identity was shorter than
+      # eight digits.  Retain removal/configuration compatibility only after
+      # proving that those interfaces pair with this exact runtime namespace.
+      [[ "${#runtime}" -le 8 ]] || return 1
+      host_edge=vdh
+      parent_edge=vdp
+      vdc_boundary_pair_owned "$runtime" "$host_edge" "$parent_edge" || return 1
+   fi
+   printf -v "$host_variable" '%s' "$host_edge"
+   printf -v "$parent_variable" '%s' "$parent_edge"
+}
+
 disable_owned_boundary_host_tx_checksum()
 {
-   local runtime="$1" parent_ns="$2" suffix="${1: -8}" host_ifindex host_iflink parent_ifindex parent_iflink
-   local host_edge="vdh${suffix}" parent_edge="vdp${suffix}"
+   local runtime="$1" parent_ns="$2" host_ifindex host_iflink parent_ifindex parent_iflink
+   local host_edge="" parent_edge=""
    [[ "$runtime" =~ ^[1-9][0-9]*$ && "$parent_ns" == "pvd-p-${runtime}" ]] || return 2
+   vdc_resolve_owned_boundary "$runtime" host_edge parent_edge || return 1
    command -v ethtool >/dev/null && command -v ip >/dev/null || return 1
-   ip -d -j link show dev "$host_edge" | python3 -c 'import json,sys; x=json.load(sys.stdin); assert len(x)==1 and x[0]["linkinfo"]["info_kind"]=="veth"'
-   ip netns exec "$parent_ns" ip -d -j link show dev "$parent_edge" | python3 -c 'import json,sys; x=json.load(sys.stdin); assert len(x)==1 and x[0]["linkinfo"]["info_kind"]=="veth"'
    host_ifindex="$(<"/sys/class/net/${host_edge}/ifindex")"; host_iflink="$(<"/sys/class/net/${host_edge}/iflink")"
    parent_ifindex="$(ip netns exec "$parent_ns" cat "/sys/class/net/${parent_edge}/ifindex")"
    parent_iflink="$(ip netns exec "$parent_ns" cat "/sys/class/net/${parent_edge}/iflink")"
@@ -510,7 +560,12 @@ restore_cgroup_scope_if_idle()
    if [[ -n "${1:-}" ]]
    then
       cgroup_scope="$1"
-      [[ ( "${cgroup_scope}" == /sys/fs/cgroup || "${cgroup_scope}" == /sys/fs/cgroup/* ) && -d "${cgroup_scope}" ]] || return 1
+      [[ "${cgroup_scope}" == /sys/fs/cgroup || "${cgroup_scope}" == /sys/fs/cgroup/* ]] || return 1
+      # Killing the final owned VDC cgroup can make systemd remove its empty
+      # service scope before this best-effort delegation restoration runs.
+      # Absence is therefore already-clean, but an existing invalid scope must
+      # retain the normal failure behavior below.
+      [[ -d "${cgroup_scope}" ]] || return 0
       cgroup_control="${cgroup_scope}/prodigy-vdc-control"
       cgroup_lock="/run/prodigy-vdc-cgroup-$(stat -Lc %i "${cgroup_scope}").lock"
    else
@@ -743,7 +798,9 @@ public_ingress_policy()
 {
    [[ "$#" -eq 4 ]] || return 2
    local workspace="$1" runtime="$2" previous="$3" selected="$4"
-   python3 - "${workspace}" "${runtime}" "${previous}" "${selected}" "vdh${runtime: -8}" "vdp${runtime: -8}" <<'PUBLIC_INGRESS_POLICY'
+   local host_edge="" parent_edge=""
+   vdc_resolve_owned_boundary "${runtime}" host_edge parent_edge || return 1
+   python3 - "${workspace}" "${runtime}" "${previous}" "${selected}" "${host_edge}" "${parent_edge}" <<'PUBLIC_INGRESS_POLICY'
 import ipaddress, json, os, pathlib, shlex, subprocess, sys
 workspace, runtime, previous, selected, edge, parent_edge = sys.argv[1:]
 parent = 'pvd-p-' + runtime
@@ -4071,6 +4128,7 @@ stop_datacenter_locked()
    if [[ "${provider_pid}" =~ ^[0-9]+$ && "${provider_pid}" -gt 1 ]]
    then
       local cgroup_root="${retained_cgroup_root}"
+      local host_edge="" parent_edge=""
       [[ ! -w "${cgroup_root}/cgroup.kill" ]] || printf '1\n' > "${cgroup_root}/cgroup.kill"
       for _ in $(seq 1 50)
       do
@@ -4079,7 +4137,10 @@ stop_datacenter_locked()
          sleep 0.02
       done
       [[ ! -d "${cgroup_root}" ]] || cleanup_receipt_ok=0
-      ip link del "vdh${runtime_identity: -8}" >/dev/null 2>&1 || true
+      if vdc_resolve_owned_boundary "${runtime_identity}" host_edge parent_edge
+      then
+         ip link del "${host_edge}" >/dev/null 2>&1 || true
+      fi
    fi
    [[ -z "${retained_scope}" ]] || restore_cgroup_scope_if_idle "${retained_scope}"
    rm -f -- "${control_socket_path}" || cleanup_receipt_ok=0
@@ -4561,8 +4622,9 @@ manifest_path="${workspace}/test-cluster-manifest.json"
 cleanup_receipt_path="${workspace}/virtual-datacenter.cleanup"
 boundary_lock="/run/prodigy-virtual-datacenter.boundary.lock"
 boundary_bpffs="${workspace}/boundary-bpffs"
-host_edge="vdh${runtime_identity: -8}"
-parent_edge="vdp${runtime_identity: -8}"
+interface_suffix="$(vdc_interface_suffix "${runtime_identity}")" || exit 2
+host_edge="vdh${interface_suffix}"
+parent_edge="vdp${interface_suffix}"
 child_names=()
 machine_pids=()
 machine_exit_held=()
@@ -4706,7 +4768,11 @@ cleanup()
       ip6tables -t nat -D POSTROUTING -s fd00:31::2/128 -j MASQUERADE >/dev/null 2>&1 || true
       [[ -z "${host_ipv4_forward}" ]] || sysctl -q -w "net.ipv4.ip_forward=${host_ipv4_forward}" >/dev/null 2>&1 || true
       [[ -z "${host_ipv6_forward}" ]] || sysctl -q -w "net.ipv6.conf.all.forwarding=${host_ipv6_forward}" >/dev/null 2>&1 || true
-      ip link del "${host_edge}" >/dev/null 2>&1 || true
+      local owned_host_edge="" owned_parent_edge=""
+      if vdc_resolve_owned_boundary "${runtime_identity}" owned_host_edge owned_parent_edge
+      then
+         ip link del "${owned_host_edge}" >/dev/null 2>&1 || true
+      fi
       mountpoint -q "${boundary_bpffs}" && umount "${boundary_bpffs}" >/dev/null 2>&1 || true
       rm -rf "${boundary_bpffs}" "${boundary_lock}" >/dev/null 2>&1 || true
    fi

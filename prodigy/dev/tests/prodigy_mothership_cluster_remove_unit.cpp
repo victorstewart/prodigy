@@ -159,6 +159,7 @@ public:
     return true;
   }
 
+
   bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) override
   {
     (void)cluster;

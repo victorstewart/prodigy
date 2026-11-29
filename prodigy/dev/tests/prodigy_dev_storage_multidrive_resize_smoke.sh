@@ -1793,17 +1793,24 @@ then
    exit 1
 fi
 
-"${brain_mount_exec[@]}" btrfs filesystem show "${storage_root}" >"${btrfs_show_log}" 2>&1 || {
+"${brain_mount_exec[@]}" btrfs filesystem show --raw "${storage_root}" >"${btrfs_show_log}" 2>&1 || {
    archive_workspace=1
    echo "FAIL: btrfs filesystem show failed"
    sed -n '1,200p' "${btrfs_show_log}" || true
    exit 1
 }
 
-if [[ "$(rg -c 'devid' "${btrfs_show_log}")" -lt 2 ]]
+if ! python3 - "${btrfs_show_log}" "${min_bytes}" <<'PY_BTRFS_RESIZE'
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as log:
+    sizes = re.findall(r"^\s*devid\s+\d+\s+size\s+(\d+)\b", log.read(), re.MULTILINE)
+sys.exit(0 if len(sizes) == 2 and min(map(int, sizes)) >= int(sys.argv[2]) else 1)
+PY_BTRFS_RESIZE
 then
    archive_workspace=1
-   echo "FAIL: live btrfs filesystem did not expose multiple devices"
+   echo "FAIL: live Btrfs did not observe the resized capacity on both devices"
    sed -n '1,200p' "${btrfs_show_log}" || true
    exit 1
 fi

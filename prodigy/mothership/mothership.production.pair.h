@@ -125,6 +125,16 @@ static inline bool mothershipProductionWorkloadIdentityValid(
            (::inet_pton(AF_INET, endpoint.c_str(), &address4) == 1 || ::inet_pton(AF_INET6, endpoint.c_str(), &address6) == 1)));
 }
 
+static inline bool mothershipProductionStatefulSourceMatches(
+    const MothershipProductionWorkloadIdentity& source, const DeploymentIdentityReport& observed)
+{
+  return observed.found && observed.live && observed.isStateful &&
+      observed.clusterUUID == source.clusterUUID && observed.applicationID == source.applicationID &&
+      observed.deploymentID == source.deploymentID &&
+      observed.canonicalPlanSHA256 == source.canonicalPlanSHA256 &&
+      observed.containerBlobSHA256 == source.artifactSHA256 && observed.containerBlobBytes == source.artifactBytes;
+}
+
 class MothershipProductionCredentialIdentity {
 public:
   uint128_t clusterUUID = 0;
@@ -464,10 +474,10 @@ static inline bool mothershipProductionPairIntentValid(const MothershipProductio
     // Hot/Cold is the fixed three-group production topology.  Keeping this at
     // the durable intent owner makes both fresh preparation and resume reject
     // a differently-cardinalized transfer before any phase can advance.
-    const bool exactShardSlot = data.nShardGroups == 3 &&
-        (sameCluster ? data.shardGroup < data.nShardGroups :
-         (prodigyCousinServicePermissionSingleSlot(source, routeSlot) &&
-          statefulServiceGroupOwnerForSlot(routeSlot, uint16_t(data.nShardGroups)) == data.shardGroup));
+    const bool exactShardSlot = sameCluster
+        ? data.shardGroup < data.nShardGroups && data.nShardGroups <= nStatefulServiceGroupSlots
+        : data.nShardGroups == 3 && prodigyCousinServicePermissionSingleSlot(source, routeSlot) &&
+          statefulServiceGroupOwnerForSlot(routeSlot, uint16_t(data.nShardGroups)) == data.shardGroup;
     if ((intent.sourceWorkload.applicationID != 3 && intent.sourceWorkload.applicationID != 4) ||
         !reversed ||
         (!sameCluster && (source.localDeploymentID != routeSourceWorkload.deploymentID ||
@@ -548,7 +558,8 @@ static inline bool mothershipProductionPairIntentValid(const MothershipProductio
         (sameCluster ? !targetPlan.whiteholes.empty() : !prodigyCousinAutomaticWhiteholePlanValid(targetPlan.whiteholes)) ||
         !targetPlan.horizontalScalers.empty() || !targetPlan.verticalScalers.empty() ||
         targetPlan.canaryCount != 0)
-      return reject("Nametag target admission requires the exact outbound IPv6/TCP COUSIN deployment and Discombobulator artifact plan");
+      return reject(sameCluster ? "Nametag local target requires the exact deployment and Discombobulator artifact plan without a COUSIN route" :
+          "Nametag target admission requires the exact outbound IPv6/TCP COUSIN deployment and Discombobulator artifact plan");
   }
   return true;
 }
@@ -768,7 +779,7 @@ static inline bool mothershipSynthesizeNametagSameClusterStatefulPreparation(
       (sourceWorkload.applicationID != 3 && sourceWorkload.applicationID != 4) ||
       challenge.contractVersion != StatefulDataAuthority::sameClusterContractVersion ||
       challenge.targetDeploymentID != targetWorkload.deploymentID || request.shardGroup != challenge.shardGroup ||
-      challenge.nShardGroups != 3 || challenge.shardGroup >= challenge.nShardGroups ||
+      challenge.shardGroup >= challenge.nShardGroups || challenge.nShardGroups > nStatefulServiceGroupSlots ||
       !prodigyStatefulDataAuthorityPreparationMembersAgree(challenge, cohort, observations) || targetMachines.size() != 3 ||
       !mothershipProductionWorkloadIdentityValid(sourceWorkload, true) ||
       !mothershipProductionWorkloadIdentityValid(targetWorkload, true))

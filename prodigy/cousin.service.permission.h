@@ -349,12 +349,15 @@ static inline bool prodigyCousinServicePermissionPurposeValid(
     const uint64_t expected = sourceApp == 3 ? MeshRegistry::Hot::seeding : MeshRegistry::Cold::seeding;
     return sourceApp == destinationApp && sourcePrefix == expected && destinationPrefix == expected;
   }
-  // Sibling role identity comes from each admitted application plan. The
-  // structural permission binds equal application-owned services; plan
-  // admission separately requires global mode or an existing legacy profile.
-  if (permission.purpose == ProdigyCousinServicePurpose::sibling)
+  // Pulse and Radar have fixed sibling roles. Other applications derive the
+  // role from each admitted plan, which must still bind both sides to it.
+  if (permission.purpose == ProdigyCousinServicePurpose::sibling) {
+    const uint64_t expected = sourceApp == 2 ? MeshRegistry::Pulse::siblings :
+                              sourceApp == 5 ? MeshRegistry::Radar::siblings : sourcePrefix;
     return destinationApp == sourceApp && destinationPrefix == sourcePrefix &&
-        permission.destinationShardGroup == 0 && permission.destinationShardGroups == 1 && slot == 0;
+        sourcePrefix == expected && permission.destinationShardGroup == 0 &&
+        permission.destinationShardGroups == 1 && slot == 0;
+  }
   // Retained graph peers are one-group, same-application, non-client roles.
   if (sourceApp != destinationApp || (sourceApp != 2 && sourceApp != 5) || sourcePrefix != destinationPrefix ||
       permission.destinationShardGroup != 0 || permission.destinationShardGroups != 1 || slot != 0) return false;

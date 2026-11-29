@@ -16,6 +16,19 @@ enum class MothershipClusterDeploymentMode : uint8_t {
   test = 2
 };
 
+// This is deliberately independent of deploymentMode.  The latter describes
+// how Mothership provisions a cluster; it must never imply permission to form
+// an inter-cluster trust, route, or workload relationship.
+enum class MothershipCrossClusterMode : uint8_t {
+  disabled = 0,
+  enabled = 1,
+};
+
+static inline bool mothershipCrossClusterModeValid(MothershipCrossClusterMode mode)
+{
+  return mode == MothershipCrossClusterMode::disabled || mode == MothershipCrossClusterMode::enabled;
+}
+
 enum class MothershipClusterProvider : uint8_t {
   unknown = 0,
   gcp = 1,
@@ -277,6 +290,10 @@ public:
   String name;
   uint128_t clusterUUID = 0;
   MothershipClusterDeploymentMode deploymentMode = MothershipClusterDeploymentMode::local;
+  // Mothership-only durable policy.  Older records decode as disabled; a
+  // pair, route, or migration record never implicitly enables it.
+  MothershipCrossClusterMode crossClusterMode = MothershipCrossClusterMode::disabled;
+  uint64_t crossClusterModeGeneration = 0;
   MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
   bool includeLocalMachine = true;
   MothershipClusterProvider provider = MothershipClusterProvider::unknown;
