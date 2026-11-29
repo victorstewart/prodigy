@@ -195,6 +195,24 @@ static MothershipProductionPairIntent statefulIntent()
   return value;
 }
 
+static MothershipProductionPairIntent sameClusterStatefulIntent()
+{
+  auto value = statefulIntent();
+  value.protocolVersion = MothershipProductionPairIntent::sameClusterStatefulVersion;
+  value.targetWorkload.clusterUUID = value.sourceWorkload.clusterUUID;
+  value.route = {}; value.sourcePermission = {}; value.destinationPermission = {};
+  value.sourceRouteReceipt = {}; value.destinationRouteReceipt = {};
+  value.stateful.contractVersion = StatefulDataAuthority::sameClusterContractVersion;
+  DeploymentPlan targetPlan = {};
+  assert(BitseryEngine::deserializeSafe(value.stateful.targetDeploymentPlan, targetPlan));
+  targetPlan.whiteholes.clear(); targetPlan.stateful.cousinPrefix = 0;
+  value.stateful.targetDeploymentPlan.clear();
+  BitseryEngine::serialize(value.stateful.targetDeploymentPlan, targetPlan);
+  assert(prodigyComputeSHA256Hex(value.stateful.targetDeploymentPlan,
+                                 value.targetWorkload.canonicalPlanSHA256));
+  return value;
+}
+
 static MothershipProductionStatefulReceipt statefulProof(const MothershipProductionPairIntent& intent,
                                                         MothershipProductionPairPhase phase)
 {
@@ -215,7 +233,12 @@ static MothershipProductionStatefulReceipt statefulProof(const MothershipProduct
     auto& receipt = member.receipt;
     auto& authority = receipt.authority;
     authority.operationUUID = intent.operationUUID;
+    authority.contractVersion = intent.stateful.contractVersion;
     authority.sourceClusterUUID = intent.sourceWorkload.clusterUUID; authority.targetClusterUUID = intent.targetWorkload.clusterUUID;
+    if (mothershipProductionPairIntentIsSameClusterStateful(intent)) {
+      authority.sourceDeploymentID = intent.sourceWorkload.deploymentID;
+      authority.targetDeploymentID = intent.targetWorkload.deploymentID;
+    }
     authority.localClusterUUID = source ? authority.sourceClusterUUID : authority.targetClusterUUID;
     authority.writeOwnerClusterUUID = active || postCleanup ? authority.targetClusterUUID : authority.sourceClusterUUID;
     authority.datasetUUID = intent.stateful.datasetUUID; authority.snapshotUUID = intent.stateful.snapshotUUID;
@@ -303,6 +326,28 @@ static void testStatefulPreparationEvidence()
   assert(prodigyStatefulDataAuthorityPreparationMembersAgree(request, cohort, virgin));
   auto virginLineage = virgin; virginLineage[1].preparation.datasetUUID = 0x1401;
   assert(!prodigyStatefulDataAuthorityPreparationMembersAgree(request, cohort, virginLineage));
+  auto sameClusterRequest = request;
+  sameClusterRequest.contractVersion = StatefulDataAuthority::sameClusterContractVersion;
+  sameClusterRequest.targetDeploymentID = (uint64_t(3) << 48) | 12;
+  auto sameClusterObservations = observations;
+  for (auto& observed : sameClusterObservations) {
+    observed.preparation.contractVersion = StatefulDataAuthority::sameClusterContractVersion;
+    observed.preparation.targetDeploymentID = sameClusterRequest.targetDeploymentID;
+    // The currently serving predecessor remains the v2 authority until the
+    // v3 handoff begins; preparation is the typed bridge between the two.
+    assert(observed.preparation.currentAuthority.contractVersion == StatefulDataAuthority::version);
+  }
+  assert(prodigyStatefulDataAuthorityPreparationMembersAgree(
+      sameClusterRequest, cohort, sameClusterObservations));
+  String sameClusterWire = {};
+  auto sameClusterCopy = sameClusterRequest;
+  StatefulDataAuthorityPreparation sameClusterDecoded = {};
+  assert(BitseryEngine::serialize(sameClusterWire, sameClusterCopy) &&
+      BitseryEngine::deserializeSafe(sameClusterWire, sameClusterDecoded) &&
+      prodigyStatefulDataAuthorityPreparationContextEqual(sameClusterRequest, sameClusterDecoded));
+  sameClusterObservations[1].preparation.targetDeploymentID++;
+  assert(!prodigyStatefulDataAuthorityPreparationMembersAgree(
+      sameClusterRequest, cohort, sameClusterObservations));
   auto source = statefulIntent();
   MothershipNametagStatefulPreparationRequest operatorRequest = {};
   operatorRequest.operationUUID = source.operationUUID; operatorRequest.routeUUID = source.route.routeUUID;
@@ -469,6 +514,27 @@ static void testStatefulPair()
     record = restored; // Coordinator cold/master recovery preserves each exact gate.
     if (index != 0) assert(!mothershipProductionPairApplyStatefulReceipt(record, statefulProof(request, phases[index - 1]), 110));
   }
+
+  // Same-cluster state remains in this exact durable pair record, but has no
+  // route/selector shortcut.  It cannot reach selection without the normal
+  // authenticated source fence and target final-readback receipts.
+  auto sameCluster = sameClusterStatefulIntent();
+  assert(mothershipProductionPairIntentValid(sameCluster));
+  MothershipProductionPairRecord sameRecord;
+  assert(mothershipProductionPairBegin(sameCluster, 200, sameRecord));
+  assert(mothershipProductionPairAdvance(sameRecord, MothershipProductionPairPhase::targetAdmitted, digest('4'), 201));
+  assert(!mothershipProductionPairAdvance(sameRecord, MothershipProductionPairPhase::targetSelected, digest('5'), 202));
+  for (unsigned index = 0; index < 5; ++index) {
+    StatefulDataAuthorityOperation command;
+    assert(mothershipProductionPairStatefulCommand(sameRecord, phases[index], command));
+    assert(command.version == 3 && command.authority.contractVersion == StatefulDataAuthority::sameClusterContractVersion &&
+        command.authority.sourceDeploymentID == sameCluster.sourceWorkload.deploymentID &&
+        command.authority.targetDeploymentID == sameCluster.targetWorkload.deploymentID);
+    sameRecord.hasPendingStatefulCommand = true; sameRecord.pendingStatefulPhase = phases[index];
+    assert(mothershipProductionPairRecordValid(sameRecord));
+    assert(mothershipProductionPairApplyStatefulReceipt(sameRecord, statefulProof(sameCluster, phases[index]), 203 + index));
+  }
+  assert(mothershipProductionPairAdvance(sameRecord, MothershipProductionPairPhase::targetSelected, digest('5'), 210));
   assert(!mothershipProductionPairMarkTransitApplied(record, digest('5'), 111));
 
   for (uint32_t selected = 0; selected < 3; ++selected) {

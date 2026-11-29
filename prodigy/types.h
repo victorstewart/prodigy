@@ -4662,8 +4662,12 @@ class StatefulDataAuthority {
 public:
   // Version one is the exact legacy authority wire. Version two appends the
   // immutable shard-group cardinality without changing any v1 byte offset.
+  // Version three is only for a constructive handoff within one cluster.  It
+  // appends both deployment identities; a cluster UUID alone cannot identify
+  // which of two co-resident cohorts is still the writer.
   static constexpr uint32_t legacyContractVersion = 1;
   static constexpr uint32_t version = 2;
+  static constexpr uint32_t sameClusterContractVersion = 3;
   uint32_t contractVersion = version;
   uint128_t operationUUID = 0;
   uint128_t previousOperationUUID = 0;
@@ -4679,6 +4683,8 @@ public:
   // The immutable global cardinality used by jump-hash ownership.  A paired
   // migration moves one group, but its target must retain this full topology.
   uint32_t nShardGroups = 0;
+  uint64_t sourceDeploymentID = 0;
+  uint64_t targetDeploymentID = 0;
   StatefulDataAuthorityMode mode = StatefulDataAuthorityMode::catchupOnly;
   String contractSHA256;
   String shardManifestSHA256;
@@ -4708,21 +4714,30 @@ static void serialize(S&& serializer, StatefulDataAuthority& authority)
   serializer.text1b(authority.requiredAppliedWatermarkSHA256, 64);
   if (authority.contractVersion >= StatefulDataAuthority::version)
     serializer.value4b(authority.nShardGroups);
+  if (authority.contractVersion >= StatefulDataAuthority::sameClusterContractVersion) {
+    serializer.value8b(authority.sourceDeploymentID);
+    serializer.value8b(authority.targetDeploymentID);
+  }
 }
 
 static inline bool prodigyStatefulDataAuthorityValid(const StatefulDataAuthority& authority)
 {
+  const bool sameCluster = authority.contractVersion == StatefulDataAuthority::sameClusterContractVersion;
   if ((authority.contractVersion != StatefulDataAuthority::legacyContractVersion &&
-       authority.contractVersion != StatefulDataAuthority::version) ||
+       authority.contractVersion != StatefulDataAuthority::version && !sameCluster) ||
       authority.operationUUID == 0 ||
       authority.datasetUUID == 0 || authority.snapshotUUID == 0 ||
       ((authority.previousOperationUUID == 0) != (authority.previousAuthorityEpoch == 0)) ||
       (authority.previousAuthorityEpoch != 0 && authority.authorityEpoch <= authority.previousAuthorityEpoch) ||
       authority.sourceClusterUUID == 0 || authority.targetClusterUUID == 0 ||
-      authority.sourceClusterUUID == authority.targetClusterUUID || authority.authorityEpoch == 0 ||
+      ((!sameCluster && authority.sourceClusterUUID == authority.targetClusterUUID) ||
+       (sameCluster && (authority.sourceClusterUUID != authority.targetClusterUUID ||
+                        authority.sourceDeploymentID == 0 || authority.targetDeploymentID == 0 ||
+                        authority.sourceDeploymentID == authority.targetDeploymentID))) || authority.authorityEpoch == 0 ||
       (authority.contractVersion == StatefulDataAuthority::legacyContractVersion
         ? authority.nShardGroups != 0
         : (authority.nShardGroups == 0 || authority.shardGroup >= authority.nShardGroups)) ||
+      (!sameCluster && (authority.sourceDeploymentID != 0 || authority.targetDeploymentID != 0)) ||
       (authority.localClusterUUID != authority.sourceClusterUUID && authority.localClusterUUID != authority.targetClusterUUID) ||
       (authority.writeOwnerClusterUUID != authority.sourceClusterUUID && authority.writeOwnerClusterUUID != authority.targetClusterUUID) ||
       !prodigyIsSHA256HexDigest(authority.contractSHA256) ||
@@ -4754,6 +4769,27 @@ static inline bool prodigyStatefulDataAuthorityValid(const StatefulDataAuthority
     case StatefulDataAuthorityMode::snapshotPreparing: return false;
   }
   return false;
+}
+
+// A same-cluster handoff is never identified from the cluster UUID: both
+// cohorts share it.  Callers that select a side must use these exact bound
+// deployment identities.  Validation intentionally does not make this an
+// admitted runtime mode; Brain keeps it closed until Mothership has supplied
+// the authenticated application-dispatch evidence.
+static inline bool prodigyStatefulDataAuthorityIsSameClusterHandoff(const StatefulDataAuthority& authority)
+{
+  return authority.contractVersion == StatefulDataAuthority::sameClusterContractVersion &&
+      authority.sourceClusterUUID == authority.targetClusterUUID &&
+      authority.sourceDeploymentID != 0 && authority.targetDeploymentID != 0 &&
+      authority.sourceDeploymentID != authority.targetDeploymentID;
+}
+
+static inline bool prodigyStatefulDataAuthorityHandoffBindsDeployment(
+    const StatefulDataAuthority& authority, uint64_t deploymentID, bool *source = nullptr)
+{
+  if (!prodigyStatefulDataAuthorityIsSameClusterHandoff(authority) || deploymentID == 0) return false;
+  if (source != nullptr) *source = deploymentID == authority.sourceDeploymentID;
+  return deploymentID == authority.sourceDeploymentID || deploymentID == authority.targetDeploymentID;
 }
 
 static inline bool prodigyStatefulDataAuthorityEqual(const StatefulDataAuthority& a,
@@ -4804,6 +4840,7 @@ static inline bool prodigyStatefulDataAuthorityCanAdvance(const StatefulDataAuth
   }
   if (next.previousOperationUUID != previous.previousOperationUUID || next.previousAuthorityEpoch != previous.previousAuthorityEpoch ||
       next.sourceClusterUUID != previous.sourceClusterUUID || next.targetClusterUUID != previous.targetClusterUUID ||
+      next.sourceDeploymentID != previous.sourceDeploymentID || next.targetDeploymentID != previous.targetDeploymentID ||
       next.snapshotUUID != previous.snapshotUUID) return false;
   if (previous.mode == StatefulDataAuthorityMode::snapshotPreparing)
     return next.mode == StatefulDataAuthorityMode::fenced ||
@@ -5288,7 +5325,9 @@ static void serialize(S&& serializer, StatefulDataAuthorityMemberReceipt& value)
 // application echoes only this challenge and the selected deployment scope.
 class StatefulDataAuthorityPreparation {
 public:
-  static constexpr uint32_t currentVersion = 3;
+  // v4 adds the otherwise ambiguous successor identity for a co-resident
+  // source/target handoff.  v3 preparation remains the cross-cluster wire.
+  static constexpr uint32_t currentVersion = 4;
   uint32_t version = currentVersion;
   bool response = false;
   uint128_t requestUUID = 0;
@@ -5296,6 +5335,7 @@ public:
   uint128_t clusterUUID = 0;
   uint16_t applicationID = 0;
   uint64_t deploymentID = 0;
+  uint64_t targetDeploymentID = 0;
   uint32_t shardGroup = 0;
   uint32_t nShardGroups = 0;
   uint32_t contractVersion = StatefulDataAuthority::version;
@@ -5319,6 +5359,7 @@ static void serialize(S&& serializer, StatefulDataAuthorityPreparation& value)
   serializer.value4b(value.version); serializer.value1b(value.response);
   serializer.value16b(value.requestUUID); serializer.value16b(value.memberRequestUUID); serializer.value16b(value.clusterUUID);
   serializer.value2b(value.applicationID); serializer.value8b(value.deploymentID);
+  if (value.version >= 4) serializer.value8b(value.targetDeploymentID);
   serializer.value4b(value.shardGroup); serializer.value4b(value.nShardGroups);
   serializer.value4b(value.contractVersion); serializer.text1b(value.contractSHA256, 64);
   serializer.text1b(value.shardManifestSHA256, 64); serializer.value16b(value.datasetUUID);
@@ -5333,19 +5374,23 @@ static inline bool prodigyStatefulDataAuthorityPreparationContextEqual(
     const StatefulDataAuthorityPreparation& a, const StatefulDataAuthorityPreparation& b)
 {
   return a.version == b.version && a.requestUUID == b.requestUUID && a.memberRequestUUID == b.memberRequestUUID && a.clusterUUID == b.clusterUUID &&
-      a.applicationID == b.applicationID && a.deploymentID == b.deploymentID &&
+      a.applicationID == b.applicationID && a.deploymentID == b.deploymentID && a.targetDeploymentID == b.targetDeploymentID &&
       a.shardGroup == b.shardGroup && a.nShardGroups == b.nShardGroups;
 }
 
 static inline bool prodigyStatefulDataAuthorityPreparationValid(const StatefulDataAuthorityPreparation& value)
 {
   StatefulDataAuthority empty;
+  const bool sameCluster = value.contractVersion == StatefulDataAuthority::sameClusterContractVersion;
   if (value.version != StatefulDataAuthorityPreparation::currentVersion ||
       value.requestUUID == 0 || value.clusterUUID == 0 ||
       (value.applicationID != 3 && value.applicationID != 4) ||
       uint16_t(value.deploymentID >> 48) != value.applicationID || value.nShardGroups == 0 ||
       value.shardGroup >= value.nShardGroups || value.shardGroup > UINT16_MAX ||
-      value.contractVersion != StatefulDataAuthority::version || value.failure.size() > 1024) return false;
+      (value.contractVersion != StatefulDataAuthority::version && !sameCluster) ||
+      (sameCluster && (value.targetDeploymentID == 0 || value.targetDeploymentID == value.deploymentID ||
+                       uint16_t(value.targetDeploymentID >> 48) != value.applicationID)) ||
+      (!sameCluster && value.targetDeploymentID != 0) || value.failure.size() > 1024) return false;
   if (value.response && value.memberRequestUUID == 0) return false;
   if (!value.response || !value.supported)
     return !value.hasAuthority && prodigyStatefulDataAuthorityEqual(value.currentAuthority, empty) &&
@@ -5364,7 +5409,8 @@ static inline bool prodigyStatefulDataAuthorityPreparationValid(const StatefulDa
     return value.datasetUUID == 0 && prodigyStatefulDataAuthorityEqual(value.currentAuthority, empty) &&
         value.mode == StatefulDataAuthorityMode::writeOwner && value.writeOwnerClusterUUID == value.clusterUUID;
   return prodigyStatefulDataAuthorityValid(value.currentAuthority) &&
-      value.currentAuthority.contractVersion == value.contractVersion &&
+      (value.currentAuthority.contractVersion == value.contractVersion ||
+       (sameCluster && value.currentAuthority.contractVersion == StatefulDataAuthority::version)) &&
       value.currentAuthority.localClusterUUID == value.clusterUUID &&
       value.currentAuthority.shardGroup == value.shardGroup &&
       value.currentAuthority.nShardGroups == value.nShardGroups &&
@@ -5405,7 +5451,8 @@ static inline bool prodigyStatefulDataAuthorityPreparationMembersAgree(
         !proof.response || !proof.supported || !proof.hasDurableWatermark ||
         !prodigyStatefulDataAuthorityPreparationValid(proof) ||
         proof.requestUUID != request.requestUUID || proof.clusterUUID != request.clusterUUID ||
-        proof.applicationID != request.applicationID || proof.deploymentID != request.deploymentID ||
+      proof.applicationID != request.applicationID || proof.deploymentID != request.deploymentID ||
+      proof.targetDeploymentID != request.targetDeploymentID ||
         proof.shardGroup != request.shardGroup || proof.nShardGroups != request.nShardGroups)
       return false;
     previousContainerUUID = observed.member.containerUUID;

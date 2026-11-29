@@ -10482,7 +10482,7 @@ public:
     response.expectedMasterUUID = getExistingMasterUUID();
     response.expectedMasterBootNs = response.expectedMasterUUID == selfBrainUUID() ? boottimens : 0;
     auto reject = [&](const char *reason) { response.failure.assign(reason); return response; };
-    if (request.version != 1 || !weAreMaster || !statefulDataAuthorityPeersCapable() ||
+    if ((request.version != 1 && request.version != 3) || !weAreMaster || !statefulDataAuthorityPeersCapable() ||
         !statefulServingRecoveryReady() || masterAuthorityPersistencePending != 0 ||
         !containerRetirementAuthorityAcknowledged())
       return reject("stateful data operation requires settled, capable current authority");
@@ -10520,6 +10520,18 @@ public:
         !prodigyIsSHA256HexDigest(request.pairIntentSHA256) || !prodigyStatefulDataAuthorityValid(request.authority) ||
         request.authority.localClusterUUID != brainConfig.clusterUUID)
       return reject("stateful data command does not bind the exact application, cluster and authority");
+    const bool sameClusterHandoff = prodigyStatefulDataAuthorityIsSameClusterHandoff(request.authority);
+    bool sourceSide = !sameClusterHandoff;
+    if (sameClusterHandoff && !prodigyStatefulDataAuthorityHandoffBindsDeployment(
+        request.authority, request.deploymentID, &sourceSide))
+      return reject("same-cluster stateful command does not bind either declared deployment");
+    // Version three is emitted only by Mothership's durable same-cluster pair
+    // command owner.  Do not let a legacy authority request acquire a second,
+    // co-resident deployment merely because its embedded contract is v3.
+    if (sameClusterHandoff && request.version != 3)
+      return reject("same-cluster stateful authority requires Mothership-qualified application dispatch");
+    if (!sameClusterHandoff && request.version != 1)
+      return reject("cross-cluster stateful authority requires the legacy command envelope");
     if (statefulCatchupCompensationFenced(request.deploymentID, request.authority.shardGroup, request.authority.operationUUID))
       return reject("this exact target operation is durably compensated; only a fresh lineage may be admitted");
     if (current != authorities.end() && current->phase == StatefulWorkerTopologyUpgradePhase::applicationDataAuthority) {
@@ -10586,7 +10598,7 @@ public:
       if (selected.size() != 3 && !(selected.empty() && request.authority.mode == StatefulDataAuthorityMode::catchupOnly))
         return reject("stateful command requires one exact three-member shard or an unlaunched catchup target");
       ContainerView *clientOwner = selected.empty() ? nullptr : selected.front();
-      if (request.authority.localClusterUUID == request.authority.sourceClusterUUID)
+      if (sourceSide)
         for (const auto& declared : request.cohort)
           if (declared.advertiseClient)
             for (auto *candidate : selected) if (candidate->uuid == declared.containerUUID) clientOwner = candidate;
@@ -10597,7 +10609,7 @@ public:
         if (!captureReplicatedContainerRuntimeState(container, state)) return reject("stateful data cohort capture failed");
         if (state.plan.nShardGroups != request.authority.nShardGroups)
           return reject("stateful data cohort launch projection has a different shard-group cardinality");
-        if (request.authority.localClusterUUID == request.authority.sourceClusterUUID) {
+        if (sourceSide) {
           auto declared = std::find_if(request.cohort.begin(), request.cohort.end(), [&](const auto& value) {
             return value.containerUUID == container->uuid && value.machineUUID == container->machine->uuid &&
                    value.shardGroup == container->shardGroup;
@@ -10627,7 +10639,7 @@ public:
         state.plan.statefulMeshRoles.client = serving && container == clientOwner ? client : 0;
         ProdigyStatefulServingAuthorityMember member;
         member.containerUUID = container->uuid; member.machineUUID = container->machine->uuid;
-        member.shardGroup = container->shardGroup; member.isSource = request.authority.localClusterUUID == request.authority.sourceClusterUUID;
+        member.shardGroup = container->shardGroup; member.isSource = sourceSide;
         member.advertiseClient = state.plan.advertisements.contains(client);
         if (!prodigyStatefulServingRuntimeDigest(state, member.planSHA256)) return reject("stateful data member digest failed");
         next.members.push_back(member); states.push_back(std::move(state));
@@ -10636,7 +10648,7 @@ public:
       return reject("source stateful authority requires a live materialized shard");
     if (!prodigyValidateStatefulServingAuthority(next, states, next.revision)) return reject("stateful data desired package is invalid");
     if (current == authorities.end() && deployment != deployments.end() && deployment->second &&
-        request.authority.localClusterUUID == request.authority.sourceClusterUUID) {
+        sourceSide) {
       ProdigyStatefulServingAuthority siblings;
       siblings.deploymentID = request.deploymentID; siblings.applicationID = plan.config.applicationID;
       siblings.operationID = 1; siblings.revision = next.revision;

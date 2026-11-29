@@ -167,6 +167,32 @@ static void testStatefulDataAuthorityWireCompatibility()
       "stateful authority v2 appends cardinality after the legacy wire");
   authority.contractVersion = StatefulDataAuthority::legacyContractVersion;
   check(!prodigyStatefulDataAuthorityValid(authority), "legacy authority cannot smuggle an unserialized cardinality");
+
+  authority.contractVersion = StatefulDataAuthority::sameClusterContractVersion;
+  authority.sourceClusterUUID = authority.targetClusterUUID = 14;
+  authority.localClusterUUID = authority.writeOwnerClusterUUID = 14;
+  authority.sourceDeploymentID = (uint64_t(3) << 48) | 41;
+  authority.targetDeploymentID = (uint64_t(3) << 48) | 42;
+  authority.mode = StatefulDataAuthorityMode::writeOwner;
+  authority.nShardGroups = 3;
+  String sameClusterBytes;
+  StatefulDataAuthority decodedSameCluster;
+  BitseryEngine::serialize(sameClusterBytes, authority);
+  check(prodigyStatefulDataAuthorityValid(authority) &&
+      BitseryEngine::deserializeSafe(sameClusterBytes, decodedSameCluster) &&
+      prodigyStatefulDataAuthorityEqual(decodedSameCluster, authority) &&
+      prodigyStatefulDataAuthorityIsSameClusterHandoff(decodedSameCluster),
+      "stateful authority v3 binds distinct same-cluster deployments");
+  bool source = false;
+  check(prodigyStatefulDataAuthorityHandoffBindsDeployment(decodedSameCluster,
+            decodedSameCluster.sourceDeploymentID, &source) && source &&
+      prodigyStatefulDataAuthorityHandoffBindsDeployment(decodedSameCluster,
+            decodedSameCluster.targetDeploymentID, &source) && !source &&
+      !prodigyStatefulDataAuthorityHandoffBindsDeployment(decodedSameCluster, 0x999, nullptr),
+      "same-cluster handoff identifies each bound cohort without cluster inference");
+  authority.targetDeploymentID = authority.sourceDeploymentID;
+  check(!prodigyStatefulDataAuthorityValid(authority),
+      "same-cluster authority rejects an ambiguous self deployment");
 }
 
 static ProdigyStatefulServingAuthority applicationAuthority(uint32_t shard, StatefulDataAuthorityMode mode,

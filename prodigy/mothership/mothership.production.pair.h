@@ -178,6 +178,7 @@ public:
 class MothershipNametagStatefulPreparationRequest {
 public:
   static constexpr uint32_t version = 3;
+  static constexpr uint32_t sameClusterVersion = 4;
   uint32_t protocolVersion = version;
   uint128_t operationUUID = 0;
   uint128_t routeUUID = 0;
@@ -202,9 +203,10 @@ static void serialize(S&& serializer, MothershipNametagStatefulPreparationReques
 static inline bool mothershipNametagStatefulPreparationRequestValid(
     const MothershipNametagStatefulPreparationRequest& request)
 {
-  if (request.protocolVersion != MothershipNametagStatefulPreparationRequest::version || request.operationUUID == 0 ||
-      request.routeUUID == 0 || request.sourceClusterUUID == 0 || request.targetClusterUUID == 0 ||
-      request.sourceClusterUUID == request.targetClusterUUID || request.sourceDeploymentID == 0 ||
+  const bool sameCluster = request.protocolVersion == MothershipNametagStatefulPreparationRequest::sameClusterVersion;
+  if ((request.protocolVersion != MothershipNametagStatefulPreparationRequest::version && !sameCluster) || request.operationUUID == 0 ||
+      (sameCluster ? request.routeUUID != 0 : request.routeUUID == 0) || request.sourceClusterUUID == 0 || request.targetClusterUUID == 0 ||
+      (sameCluster ? request.sourceClusterUUID != request.targetClusterUUID : request.sourceClusterUUID == request.targetClusterUUID) || request.sourceDeploymentID == 0 ||
       request.shardGroup > UINT16_MAX ||
       request.targetDeploymentPlan.empty()) return false;
   const MothershipProductionCredentialIdentity *previous = nullptr;
@@ -292,6 +294,9 @@ class MothershipProductionPairIntent {
 public:
   static constexpr uint32_t version = 6;
   static constexpr uint32_t statefulVersion = 8;
+  // This deliberately has its own immutable intent version: it has no Cousin
+  // route and binds two deployments in one cluster through authority v3.
+  static constexpr uint32_t sameClusterStatefulVersion = 9;
 
   uint32_t protocolVersion = version;
   uint128_t operationUUID = 0;
@@ -342,8 +347,20 @@ static void serialize(S&& serializer, MothershipProductionPairIntent& intent)
   serializer.value1b(intent.ingressWitnessExecutorKind);
   serializer.value16b(intent.ingressWitnessLocalVMBoundaryUUID);
   serializer.text1b(intent.ingressWitnessCloudID, 1024);
-  if (intent.protocolVersion == MothershipProductionPairIntent::statefulVersion)
+  if (intent.protocolVersion == MothershipProductionPairIntent::statefulVersion ||
+      intent.protocolVersion == MothershipProductionPairIntent::sameClusterStatefulVersion)
     serializer.object(intent.stateful);
+}
+
+static inline bool mothershipProductionPairIntentIsStateful(const MothershipProductionPairIntent& intent)
+{
+  return intent.protocolVersion == MothershipProductionPairIntent::statefulVersion ||
+      intent.protocolVersion == MothershipProductionPairIntent::sameClusterStatefulVersion;
+}
+
+static inline bool mothershipProductionPairIntentIsSameClusterStateful(const MothershipProductionPairIntent& intent)
+{
+  return intent.protocolVersion == MothershipProductionPairIntent::sameClusterStatefulVersion;
 }
 
 // The relay must be one concrete address on the admitted source machine.  A
@@ -377,14 +394,14 @@ static inline bool mothershipProductionPairIntentValid(const MothershipProductio
   const auto& route = intent.route;
   const auto& source = intent.sourcePermission;
   const auto& destination = intent.destinationPermission;
-  const bool stateful = intent.protocolVersion == MothershipProductionPairIntent::statefulVersion;
+  const bool stateful = mothershipProductionPairIntentIsStateful(intent);
+  const bool sameCluster = mothershipProductionPairIntentIsSameClusterStateful(intent);
   if ((!stateful && intent.protocolVersion != MothershipProductionPairIntent::version) || intent.operationUUID == 0 ||
-      !cousinRouteStructurallyValid(route) || !cousinRouteCurrentContract(route) ||
-      route.state != CousinRouteState::active ||
-      !prodigyLocalCousinServicePermissionValid(source) ||
-      !prodigyLocalCousinServicePermissionValid(destination) ||
-      source.state != ProdigyLocalCousinServicePermissionState::active ||
-      destination.state != ProdigyLocalCousinServicePermissionState::active ||
+      (!sameCluster && (!cousinRouteStructurallyValid(route) || !cousinRouteCurrentContract(route) ||
+       route.state != CousinRouteState::active || !prodigyLocalCousinServicePermissionValid(source) ||
+       !prodigyLocalCousinServicePermissionValid(destination) ||
+       source.state != ProdigyLocalCousinServicePermissionState::active ||
+       destination.state != ProdigyLocalCousinServicePermissionState::active)) ||
       !mothershipProductionWorkloadIdentityValid(intent.sourceWorkload, stateful) ||
       !mothershipProductionWorkloadIdentityValid(intent.targetWorkload, stateful) ||
       (!stateful && (intent.physicalBoundaryUUID == 0 ||
@@ -403,7 +420,7 @@ static inline bool mothershipProductionPairIntentValid(const MothershipProductio
        intent.ingressWitnessLocalVMBoundaryUUID != 0 || !intent.ingressWitnessCloudID.empty())))
     return reject("production pair intent has an invalid operation, active route, or active permission");
 
-  if (source.localHalf != CousinRouteHalf::source || destination.localHalf != CousinRouteHalf::destination ||
+  if ((!sameCluster && (source.localHalf != CousinRouteHalf::source || destination.localHalf != CousinRouteHalf::destination ||
       source.pairUUID != route.pairUUID || destination.pairUUID != route.pairUUID ||
       source.logicalWorkloadUUID != route.logicalWorkloadUUID || destination.logicalWorkloadUUID != route.logicalWorkloadUUID ||
       source.logicalServiceUUID != route.logicalServiceUUID || destination.logicalServiceUUID != route.logicalServiceUUID ||
@@ -426,17 +443,21 @@ static inline bool mothershipProductionPairIntentValid(const MothershipProductio
       intent.sourceWorkload.applicationID != intent.targetWorkload.applicationID ||
       intent.sourceWorkload.artifactSHA256 != intent.targetWorkload.artifactSHA256 ||
       intent.sourceWorkload.artifactBytes != intent.targetWorkload.artifactBytes ||
-      (!stateful && intent.sourceWorkload.endpointIPv4 == intent.targetWorkload.endpointIPv4))
+      (!stateful && intent.sourceWorkload.endpointIPv4 == intent.targetWorkload.endpointIPv4))) ||
+      (sameCluster && (route.routeUUID != 0 || source.permissionUUID != 0 || destination.permissionUUID != 0 ||
+       intent.sourceRouteReceipt.routeUUID != 0 || intent.destinationRouteReceipt.routeUUID != 0 ||
+       intent.sourceWorkload.clusterUUID != intent.targetWorkload.clusterUUID ||
+       intent.sourceWorkload.deploymentID == intent.targetWorkload.deploymentID)))
     return reject("production pair intent permissions do not exactly bind the route scope");
 
-  if (!cousinRouteReceiptsAcknowledgedAt(route, intent.sourceRouteReceipt, intent.destinationRouteReceipt,
-                                         route.issuedAtMs))
+  if (!sameCluster && !cousinRouteReceiptsAcknowledgedAt(route, intent.sourceRouteReceipt, intent.destinationRouteReceipt,
+                                                          route.issuedAtMs))
     return reject("production pair intent route receipts do not acknowledge the exact active route");
   if (stateful)
   {
     const auto& data = intent.stateful;
-    const bool reversed = route.sourceClusterUUID == intent.targetWorkload.clusterUUID &&
-        route.destinationClusterUUID == intent.sourceWorkload.clusterUUID;
+    const bool reversed = sameCluster || (route.sourceClusterUUID == intent.targetWorkload.clusterUUID &&
+        route.destinationClusterUUID == intent.sourceWorkload.clusterUUID);
     const auto& routeSourceWorkload = intent.targetWorkload;
     const auto& routeDestinationWorkload = intent.sourceWorkload;
     uint16_t routeSlot = 0;
@@ -444,19 +465,20 @@ static inline bool mothershipProductionPairIntentValid(const MothershipProductio
     // the durable intent owner makes both fresh preparation and resume reject
     // a differently-cardinalized transfer before any phase can advance.
     const bool exactShardSlot = data.nShardGroups == 3 &&
-        prodigyCousinServicePermissionSingleSlot(source, routeSlot) &&
-        statefulServiceGroupOwnerForSlot(routeSlot, uint16_t(data.nShardGroups)) == data.shardGroup;
+        (sameCluster ? data.shardGroup < data.nShardGroups :
+         (prodigyCousinServicePermissionSingleSlot(source, routeSlot) &&
+          statefulServiceGroupOwnerForSlot(routeSlot, uint16_t(data.nShardGroups)) == data.shardGroup));
     if ((intent.sourceWorkload.applicationID != 3 && intent.sourceWorkload.applicationID != 4) ||
         !reversed ||
-        source.localDeploymentID != routeSourceWorkload.deploymentID ||
+        (!sameCluster && (source.localDeploymentID != routeSourceWorkload.deploymentID ||
         source.localApplicationID != routeSourceWorkload.applicationID ||
         source.canonicalPlanSHA256 != routeSourceWorkload.canonicalPlanSHA256 ||
         source.artifactSHA256 != routeSourceWorkload.artifactSHA256 || source.artifactBytes != routeSourceWorkload.artifactBytes ||
         destination.localDeploymentID != routeDestinationWorkload.deploymentID ||
         destination.localApplicationID != routeDestinationWorkload.applicationID ||
         destination.canonicalPlanSHA256 != routeDestinationWorkload.canonicalPlanSHA256 ||
-        destination.artifactSHA256 != routeDestinationWorkload.artifactSHA256 || destination.artifactBytes != routeDestinationWorkload.artifactBytes ||
-        data.contractVersion != StatefulDataAuthority::version || !prodigyIsSHA256HexDigest(data.contractSHA256) ||
+        destination.artifactSHA256 != routeDestinationWorkload.artifactSHA256 || destination.artifactBytes != routeDestinationWorkload.artifactBytes)) ||
+        data.contractVersion != (sameCluster ? StatefulDataAuthority::sameClusterContractVersion : StatefulDataAuthority::version) || !prodigyIsSHA256HexDigest(data.contractSHA256) ||
         !prodigyIsSHA256HexDigest(data.shardManifestSHA256) || data.datasetUUID == 0 || data.snapshotUUID == 0 ||
         (!data.snapshotBoundarySHA256.empty() && !prodigyIsSHA256HexDigest(data.snapshotBoundarySHA256)) ||
         (!data.sourceDurableWatermarkSHA256.empty() && !prodigyIsSHA256HexDigest(data.sourceDurableWatermarkSHA256)) || data.sourceFenceEpoch == 0 ||
@@ -495,15 +517,16 @@ static inline bool mothershipProductionPairIntentValid(const MothershipProductio
     const MothershipProductionCredentialIdentity *previousCredential = nullptr;
     bool sourceCredentials = false, targetCredentials = false;
     for (const auto& credential : data.credentials) {
-      if ((credential.clusterUUID != route.sourceClusterUUID && credential.clusterUUID != route.destinationClusterUUID) ||
+      if ((credential.clusterUUID != (sameCluster ? intent.sourceWorkload.clusterUUID : route.sourceClusterUUID) &&
+           credential.clusterUUID != (sameCluster ? intent.targetWorkload.clusterUUID : route.destinationClusterUUID)) ||
           credential.name.empty() || credential.name.size() > 256 || credential.generation == 0 ||
           !prodigyIsSHA256HexDigest(credential.applyReceiptSHA256) || (previousCredential &&
           (credential.clusterUUID < previousCredential->clusterUUID || (credential.clusterUUID == previousCredential->clusterUUID &&
            !prodigyPersistentStringComesBefore(previousCredential->name, credential.name)))))
         return reject("Nametag stateful credential application identities are invalid or noncanonical");
       previousCredential = &credential;
-      sourceCredentials |= credential.clusterUUID == route.sourceClusterUUID;
-      targetCredentials |= credential.clusterUUID == route.destinationClusterUUID;
+      sourceCredentials |= credential.clusterUUID == (sameCluster ? intent.sourceWorkload.clusterUUID : route.sourceClusterUUID);
+      targetCredentials |= credential.clusterUUID == (sameCluster ? intent.targetWorkload.clusterUUID : route.destinationClusterUUID);
     }
     if (!data.credentials.empty() && (!sourceCredentials || !targetCredentials))
       return reject("Nametag credentials require application receipts on both clusters");
@@ -522,7 +545,7 @@ static inline bool mothershipProductionPairIntentValid(const MothershipProductio
         targetPlan.config.containerBlobSHA256 != intent.targetWorkload.artifactSHA256 ||
         targetPlan.config.containerBlobBytes != intent.targetWorkload.artifactBytes ||
         targetPlan.stateful.writerMode == StatefulWriterMode::allMasters || targetPlan.useHostNetworkNamespace || !targetPlan.wormholes.empty() ||
-        !prodigyCousinAutomaticWhiteholePlanValid(targetPlan.whiteholes) ||
+        (sameCluster ? !targetPlan.whiteholes.empty() : !prodigyCousinAutomaticWhiteholePlanValid(targetPlan.whiteholes)) ||
         !targetPlan.horizontalScalers.empty() || !targetPlan.verticalScalers.empty() ||
         targetPlan.canaryCount != 0)
       return reject("Nametag target admission requires the exact outbound IPv6/TCP COUSIN deployment and Discombobulator artifact plan");
@@ -533,7 +556,7 @@ static inline bool mothershipProductionPairIntentValid(const MothershipProductio
 static inline uint8_t mothershipProductionPairPhaseOrder(const MothershipProductionPairIntent& intent,
                                                          MothershipProductionPairPhase phase)
 {
-  if (intent.protocolVersion != MothershipProductionPairIntent::statefulVersion)
+  if (!mothershipProductionPairIntentIsStateful(intent))
     return uint8_t(phase);
   switch (phase) {
     case MothershipProductionPairPhase::prepared: return 1;
@@ -556,7 +579,7 @@ static inline bool mothershipProductionStatefulReceiptValid(const MothershipProd
 {
   String encoded, intentDigest;
   auto copy = intent;
-  if (intent.protocolVersion != MothershipProductionPairIntent::statefulVersion ||
+  if (!mothershipProductionPairIntentIsStateful(intent) ||
       !mothershipProductionPairIntentValid(intent) || proof.operationUUID != intent.operationUUID ||
       !BitseryEngine::serialize(encoded, copy) || !prodigyComputeSHA256Hex(encoded, intentDigest) ||
       proof.intentSHA256 != intentDigest || proof.observedMasterUUID == 0 ||
@@ -608,6 +631,10 @@ static inline bool mothershipProductionStatefulReceiptValid(const MothershipProd
         data.operationUUID != intent.operationUUID || data.datasetUUID != intent.stateful.datasetUUID ||
         data.snapshotUUID != intent.stateful.snapshotUUID || data.shardGroup != intent.stateful.shardGroup ||
         data.nShardGroups != intent.stateful.nShardGroups ||
+        data.contractVersion != intent.stateful.contractVersion ||
+        (mothershipProductionPairIntentIsSameClusterStateful(intent) &&
+         (data.sourceDeploymentID != intent.sourceWorkload.deploymentID ||
+          data.targetDeploymentID != intent.targetWorkload.deploymentID)) ||
         data.previousOperationUUID != intent.stateful.previousOperationUUID || data.sourceClusterUUID != intent.sourceWorkload.clusterUUID ||
         data.previousAuthorityEpoch != intent.stateful.previousAuthorityEpoch ||
         data.targetClusterUUID != intent.targetWorkload.clusterUUID ||
@@ -646,7 +673,7 @@ static inline bool mothershipNametagStatefulPreparationRecordValid(
 {
   return record.protocolVersion == MothershipNametagStatefulPreparationRecord::version &&
       prodigyIsSHA256HexDigest(record.requestSHA256) &&
-      record.intent.protocolVersion == MothershipProductionPairIntent::statefulVersion &&
+      mothershipProductionPairIntentIsStateful(record.intent) &&
       mothershipProductionPairIntentValid(record.intent);
 }
 
@@ -718,6 +745,73 @@ static inline bool mothershipSynthesizeNametagStatefulPreparation(
   return mothershipProductionPairIntentValid(intent, failure);
 }
 
+// Same-site uses the same application evidence and durable pair record as the
+// routed handoff, but deliberately has neither a Cousin route nor a provider
+// shortcut.  Both deployment identities are carried by authority v3.
+static inline bool mothershipSynthesizeNametagSameClusterStatefulPreparation(
+    const MothershipNametagStatefulPreparationRequest& request,
+    const MothershipProductionWorkloadIdentity& sourceWorkload,
+    const MothershipProductionWorkloadIdentity& targetWorkload,
+    const StatefulDataAuthorityPreparation& challenge,
+    const Vector<ProdigyStatefulServingAuthorityMember>& cohort,
+    const Vector<StatefulDataAuthorityPreparationMember>& observations,
+    const Vector<uint128_t>& targetMachines, uint128_t mintedDatasetUUID, uint128_t mintedSnapshotUUID,
+    MothershipProductionPairIntent& intent, String *failure = nullptr)
+{
+  if (failure) failure->clear();
+  auto reject = [&](const char *reason) { if (failure) failure->assign(reason); return false; };
+  if (!mothershipNametagStatefulPreparationRequestValid(request) ||
+      request.protocolVersion != MothershipNametagStatefulPreparationRequest::sameClusterVersion ||
+      request.sourceClusterUUID != sourceWorkload.clusterUUID || request.targetClusterUUID != targetWorkload.clusterUUID ||
+      sourceWorkload.clusterUUID != targetWorkload.clusterUUID || request.sourceDeploymentID != sourceWorkload.deploymentID ||
+      sourceWorkload.deploymentID == targetWorkload.deploymentID || sourceWorkload.applicationID != targetWorkload.applicationID ||
+      (sourceWorkload.applicationID != 3 && sourceWorkload.applicationID != 4) ||
+      challenge.contractVersion != StatefulDataAuthority::sameClusterContractVersion ||
+      challenge.targetDeploymentID != targetWorkload.deploymentID || request.shardGroup != challenge.shardGroup ||
+      challenge.nShardGroups != 3 || challenge.shardGroup >= challenge.nShardGroups ||
+      !prodigyStatefulDataAuthorityPreparationMembersAgree(challenge, cohort, observations) || targetMachines.size() != 3 ||
+      !mothershipProductionWorkloadIdentityValid(sourceWorkload, true) ||
+      !mothershipProductionWorkloadIdentityValid(targetWorkload, true))
+    return reject("same-cluster preparation requires exact Hot/Cold identities and unanimous source evidence");
+  uint128_t previousMachine = 0;
+  for (const auto machine : targetMachines) {
+    if (machine == 0 || machine <= previousMachine) return reject("same-cluster preparation target cohort is not canonical");
+    previousMachine = machine;
+  }
+  const auto& proof = observations.front().preparation;
+  const bool established = proof.hasAuthority;
+  if (established && (proof.datasetUUID == 0 || proof.currentAuthority.localClusterUUID != sourceWorkload.clusterUUID ||
+                      proof.currentAuthority.writeOwnerClusterUUID != sourceWorkload.clusterUUID ||
+                      proof.currentAuthority.mode != StatefulDataAuthorityMode::writeOwner))
+    return reject("same-cluster preparation source is not the current writer lineage");
+  if (!established && (mintedDatasetUUID == 0 || proof.datasetUUID != 0 ||
+                       proof.mode != StatefulDataAuthorityMode::writeOwner ||
+                       proof.writeOwnerClusterUUID != sourceWorkload.clusterUUID))
+    return reject("same-cluster preparation virgin source evidence is invalid");
+  if (mintedSnapshotUUID == 0) return reject("same-cluster preparation cannot mint snapshot identity");
+  const uint64_t baseEpoch = established ? proof.currentAuthority.authorityEpoch : 0;
+  if (baseEpoch > UINT64_MAX - 6) return reject("same-cluster preparation authority epoch exhausted");
+  intent = {}; intent.protocolVersion = MothershipProductionPairIntent::sameClusterStatefulVersion;
+  intent.operationUUID = request.operationUUID; intent.sourceWorkload = sourceWorkload; intent.targetWorkload = targetWorkload;
+  auto& data = intent.stateful;
+  data.contractVersion = StatefulDataAuthority::sameClusterContractVersion; data.contractSHA256 = proof.contractSHA256;
+  data.shardManifestSHA256 = proof.shardManifestSHA256; data.datasetUUID = established ? proof.datasetUUID : mintedDatasetUUID;
+  data.snapshotUUID = mintedSnapshotUUID; data.sourceDurableWatermark = proof.durableWatermark;
+  data.sourceDurableWatermarkSHA256 = proof.durableWatermarkSHA256;
+  data.snapshotPreparingEpoch = baseEpoch + 1; data.initialCatchupEpoch = baseEpoch + 2;
+  data.sourceFenceEpoch = baseEpoch + 3; data.fencedCatchupEpoch = baseEpoch + 4;
+  data.targetOwnershipEpoch = baseEpoch + 5; data.sourceRetainedEpoch = baseEpoch + 6;
+  data.shardGroup = challenge.shardGroup; data.nShardGroups = challenge.nShardGroups;
+  data.previousOperationUUID = established ? proof.currentAuthority.operationUUID : 0;
+  data.previousAuthorityEpoch = established ? proof.currentAuthority.authorityEpoch : 0;
+  data.cohort = cohort; data.targetMachineUUIDs = targetMachines; data.credentials = request.credentials;
+  data.credentialCount = data.credentials.size(); data.targetDeploymentPlan = request.targetDeploymentPlan;
+  String credentials; auto copy = data.credentials;
+  if (!BitseryEngine::serialize(credentials, copy) || !prodigyComputeSHA256Hex(credentials, data.credentialManifestSHA256))
+    return reject("same-cluster preparation cannot hash credential manifest");
+  return mothershipProductionPairIntentValid(intent, failure);
+}
+
 class MothershipProductionPairRecord {
 public:
   static constexpr uint32_t version = 2;
@@ -778,7 +872,7 @@ static inline bool mothershipProductionPairRecordValid(const MothershipProductio
 {
   if (failure) failure->clear();
   auto reject = [&](const char *reason) { if (failure) failure->assign(reason); return false; };
-  const bool stateful = record.intent.protocolVersion == MothershipProductionPairIntent::statefulVersion;
+  const bool stateful = mothershipProductionPairIntentIsStateful(record.intent);
   if (record.protocolVersion != (stateful ? MothershipProductionPairRecord::statefulVersion : MothershipProductionPairRecord::version) ||
       !mothershipProductionPairIntentValid(record.intent) || !mothershipProductionPairPhaseValid(record.phase) ||
       record.transitionGeneration == 0 || record.transitionedAtMs <= 0)
@@ -941,7 +1035,7 @@ static inline bool mothershipProductionPairStatefulCommand(const MothershipProdu
 {
   command = {};
   if (!mothershipProductionPairRecordValid(record) ||
-      record.intent.protocolVersion != MothershipProductionPairIntent::statefulVersion) return false;
+      !mothershipProductionPairIntentIsStateful(record.intent)) return false;
   const auto& intent = record.intent; const auto& data = intent.stateful;
   const bool preparing = phase == MothershipProductionPairPhase::snapshotVerified;
   const bool cleanup = phase == MothershipProductionPairPhase::sourceCleanupVerified;
@@ -952,6 +1046,10 @@ static inline bool mothershipProductionPairStatefulCommand(const MothershipProdu
   if (!preparing && record.statefulReceipts.empty()) return false;
   if ((active || cleanup || phase == MothershipProductionPairPhase::fencedCatchupVerified) && record.statefulReceipts.size() < 3) return false;
   auto& authority = command.authority;
+  // v3 is a Mothership-only same-site dispatch envelope.  Brain retains the
+  // authority durably before projection; legacy v1 callers cannot enter this
+  // branch merely by placing v3 fields in an otherwise ordinary command.
+  command.version = mothershipProductionPairIntentIsSameClusterStateful(intent) ? 3 : 1;
   command.deploymentID = source ? intent.sourceWorkload.deploymentID : intent.targetWorkload.deploymentID;
   auto copy = intent; String bytes; BitseryEngine::serialize(bytes, copy);
   if (!prodigyComputeSHA256Hex(bytes, command.pairIntentSHA256)) return false;
@@ -962,6 +1060,10 @@ static inline bool mothershipProductionPairStatefulCommand(const MothershipProdu
   authority.previousAuthorityEpoch = data.previousAuthorityEpoch;
   authority.datasetUUID = data.datasetUUID; authority.snapshotUUID = data.snapshotUUID;
   authority.sourceClusterUUID = intent.sourceWorkload.clusterUUID; authority.targetClusterUUID = intent.targetWorkload.clusterUUID;
+  if (mothershipProductionPairIntentIsSameClusterStateful(intent)) {
+    authority.sourceDeploymentID = intent.sourceWorkload.deploymentID;
+    authority.targetDeploymentID = intent.targetWorkload.deploymentID;
+  }
   authority.localClusterUUID = source ? authority.sourceClusterUUID : authority.targetClusterUUID;
   authority.writeOwnerClusterUUID = active || cleanup ? authority.targetClusterUUID : authority.sourceClusterUUID;
   authority.shardGroup = data.shardGroup; authority.nShardGroups = data.nShardGroups;
@@ -1032,7 +1134,7 @@ static inline bool mothershipProductionPairAbortStatefulBeforeFence(MothershipPr
   const auto requested = completed ? MothershipProductionPairPhase::statefulAbortedBeforeFence :
                                     MothershipProductionPairPhase::statefulAbortBeforeFencePending;
   if (!mothershipProductionPairRecordValid(record) ||
-      record.intent.protocolVersion != MothershipProductionPairIntent::statefulVersion ||
+      !mothershipProductionPairIntentIsStateful(record.intent) ||
       !mothershipProductionPairReceiptValid(receiptSHA256) || nowMs < record.transitionedAtMs) return false;
   if (record.hasPendingStatefulCommand &&
       mothershipProductionPairPhaseOrder(record.intent, record.pendingStatefulPhase) >= 5) {
@@ -1135,7 +1237,7 @@ static inline bool mothershipProductionPairBegin(const MothershipProductionPairI
     return false;
   }
   record = {};
-  if (intent.protocolVersion == MothershipProductionPairIntent::statefulVersion)
+  if (mothershipProductionPairIntentIsStateful(intent))
     record.protocolVersion = MothershipProductionPairRecord::statefulVersion;
   record.intent = intent;
   record.transitionedAtMs = nowMs;
@@ -1284,7 +1386,7 @@ static inline bool mothershipProductionPairMarkTransitApplied(MothershipProducti
                                                               String *failure = nullptr)
 {
   if (failure) failure->clear();
-  if (record.intent.protocolVersion == MothershipProductionPairIntent::statefulVersion ||
+  if (mothershipProductionPairIntentIsStateful(record.intent) ||
       !mothershipProductionPairRecordValid(record) || nowMs < record.transitionedAtMs ||
       !mothershipProductionPairReceiptValid(receiptSHA256)) {
     if (failure) failure->assign("production pair transit requires the durably admitted target");
@@ -1295,7 +1397,7 @@ static inline bool mothershipProductionPairMarkTransitApplied(MothershipProducti
     if (failure) failure->assign("production pair transit retry receipt conflicts with durable receipt");
     return false;
   }
-  const auto expected = record.intent.protocolVersion == MothershipProductionPairIntent::statefulVersion
+  const auto expected = mothershipProductionPairIntentIsStateful(record.intent)
       ? MothershipProductionPairPhase::targetOwnershipActive : MothershipProductionPairPhase::targetAdmitted;
   if (record.phase != expected) {
     if (failure) failure->assign("production pair transit requires the durably admitted target");

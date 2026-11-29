@@ -7790,8 +7790,8 @@ public:
       }
       if (!mothershipProductionPairTerminal(prior.phase) &&
           (prior.intent.route.routeUUID == intent.route.routeUUID ||
-           ((prior.intent.protocolVersion == MothershipProductionPairIntent::statefulVersion ||
-             intent.protocolVersion == MothershipProductionPairIntent::statefulVersion) &&
+           ((mothershipProductionPairIntentIsStateful(prior.intent) ||
+             mothershipProductionPairIntentIsStateful(intent)) &&
             prior.intent.sourceWorkload.applicationID == intent.sourceWorkload.applicationID &&
             prior.intent.stateful.shardGroup == intent.stateful.shardGroup) ||
            (prior.intent.route.sourceClusterUUID == intent.route.sourceClusterUUID &&
@@ -7801,7 +7801,7 @@ public:
         if (failure) failure->assign("production pair route or workload scope already has an open coordinator"_ctv);
         return false;
       }
-      if (prior.intent.protocolVersion == MothershipProductionPairIntent::statefulVersion &&
+      if (mothershipProductionPairIntentIsStateful(prior.intent) &&
           prior.intent.sourceWorkload.applicationID == intent.sourceWorkload.applicationID &&
           prior.intent.stateful.shardGroup == intent.stateful.shardGroup &&
           (prior.phase == MothershipProductionPairPhase::cleanupComplete ||
@@ -7816,7 +7816,7 @@ public:
     }
     const bool priorAborted = hasStatefulHistory && latestStateful.phase == MothershipProductionPairPhase::statefulAbortedBeforeFence;
     if (hasStatefulHistory &&
-        (intent.protocolVersion != MothershipProductionPairIntent::statefulVersion ||
+        (!mothershipProductionPairIntentIsStateful(intent) ||
          intent.stateful.previousOperationUUID != latestStateful.intent.operationUUID ||
          intent.stateful.previousAuthorityEpoch != (priorAborted ? latestStateful.intent.stateful.sourceRetainedEpoch : latestStateful.intent.stateful.targetOwnershipEpoch) ||
          intent.sourceWorkload.clusterUUID != (priorAborted ? latestStateful.intent.sourceWorkload.clusterUUID : latestStateful.intent.targetWorkload.clusterUUID) ||
@@ -7831,7 +7831,7 @@ public:
       if (failure) failure->assign("stateful ownership transfer requires the latest owner, exact reverse lineage, newer epochs and no watermark regression"_ctv);
       return false;
     }
-    if (!hasStatefulHistory && intent.protocolVersion == MothershipProductionPairIntent::statefulVersion &&
+    if (!hasStatefulHistory && mothershipProductionPairIntentIsStateful(intent) &&
         intent.stateful.previousOperationUUID != 0)
     {
       if (failure) failure->assign("stateful pair predecessor is absent from durable ownership history"_ctv);

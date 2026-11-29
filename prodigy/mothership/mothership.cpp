@@ -16624,6 +16624,20 @@ REMOTE_RUNTIME
                                     String& failure)
   {
     const auto& expected = record.intent;
+    if (mothershipProductionPairIntentIsSameClusterStateful(expected)) {
+      String identity = {}; identity.assignItoh(expected.sourceWorkload.clusterUUID);
+      auto registry = openClusterRegistry();
+      if (!registry.getClusterByIdentity(identity, source, &failure)) return false;
+      target = source;
+      ClusterStatusReport status = {};
+      if (source.deploymentMode == MothershipClusterDeploymentMode::test ||
+          source.clusterUUID != expected.targetWorkload.clusterUUID ||
+          !productionClusterHealthy(source, status, failure)) {
+        if (failure.empty()) failure.assign("same-cluster stateful handoff requires its exact healthy production cluster"_ctv);
+        return false;
+      }
+      return true;
+    }
     CousinRouteRecord route = {};
     CousinRouteApplyReceipt sourceReceipt = {}, targetReceipt = {};
     auto receiptCurrent = [&](const CousinRouteApplyReceipt& observed,
@@ -16696,6 +16710,16 @@ REMOTE_RUNTIME
   {
     dataSource = {}; dataTarget = {};
     const auto& intent = record.intent;
+    if (mothershipProductionPairIntentIsSameClusterStateful(intent)) {
+      if (routeSource.clusterUUID != intent.sourceWorkload.clusterUUID ||
+          routeDestination.clusterUUID != routeSource.clusterUUID ||
+          intent.targetWorkload.clusterUUID != routeSource.clusterUUID) {
+        failure.assign("same-cluster data handoff does not resolve one exact durable cluster"_ctv);
+        return false;
+      }
+      dataSource = routeSource; dataTarget = routeSource;
+      return true;
+    }
     if (intent.protocolVersion != MothershipProductionPairIntent::statefulVersion ||
         routeSource.clusterUUID != intent.route.sourceClusterUUID ||
         routeDestination.clusterUUID != intent.route.destinationClusterUUID)
@@ -21104,7 +21128,7 @@ LOCAL_RUNTIME
         (preparation
          ? (response.version != 2 || !response.preparationQuery ||
             !prodigyStatefulDataAuthorityPreparationContextEqual(response.preparation, request.preparation))
-         : (response.version != 1 || response.pairIntentSHA256 != request.pairIntentSHA256 ||
+         : (response.version != request.version || response.pairIntentSHA256 != request.pairIntentSHA256 ||
             !prodigyStatefulDataAuthorityEqual(response.authority, request.authority)))) {
       failure.assign("stateful owner returned a mismatched operation receipt"_ctv); return false;
     }
@@ -21379,10 +21403,16 @@ LOCAL_RUNTIME
     const bool abort = argc == 3 && String(argv[2]) == "abortBeforeFence"_ctv;
     if (argc == 2 || abort) Filesystem::openReadAtClose(-1, String(argv[0]), encoded, 2 * 1024 * 1024);
     bool valid = (argc == 2 || abort) && !encoded.empty() &&
-        BitseryEngine::deserializeSafe(encoded, intent) && intent.protocolVersion == MothershipProductionPairIntent::statefulVersion &&
+        BitseryEngine::deserializeSafe(encoded, intent) && mothershipProductionPairIntentIsStateful(intent) &&
         mothershipProductionPairIntentValid(intent, &failure);
     if (valid) { auto registry = openClusterRegistry();
-      valid = registry.admitProductionPair(intent, Time::now<TimeResolution::ms>(), record, resumed, &failure); }
+      if (mothershipProductionPairIntentIsSameClusterStateful(intent)) {
+        MothershipNametagStatefulPreparationRecord prepared = {};
+        valid = registry.loadNametagStatefulPreparation(intent.operationUUID, prepared, &failure) &&
+            mothershipProductionPairIntentExactMatches(prepared.intent, intent);
+        if (!valid && failure.empty()) failure.assign("same-cluster stateful pair lacks its exact durable preparation evidence"_ctv);
+      }
+      if (valid) valid = registry.admitProductionPair(intent, Time::now<TimeResolution::ms>(), record, resumed, &failure); }
     if (valid && abort && record.phase == MothershipProductionPairPhase::prepared)
       valid = advanceNametagStatefulPair(record, String(argv[1]), failure);
     if (valid) valid = abort ? abortNametagStatefulPairBeforeFence(record, failure) : advanceNametagStatefulPair(record, String(argv[1]), failure);
