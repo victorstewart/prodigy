@@ -4292,10 +4292,119 @@ static void testStatefulShardHandoffGraceSafety(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+static void testDrainMachineIndex(TestSuite& suite)
+{
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+
+  ApplicationDeployment deployment;
+  seedCommonPlan(deployment, true);
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+
+  Rack rack {};
+  rack.uuid = 1903;
+
+  Machine machine;
+  machine.slug = "dev-baremetal"_ctv;
+  machine.rack = &rack;
+  machine.state = MachineState::healthy;
+  machine.lifetime = MachineLifetime::owned;
+  machine.nLogicalCores_available = 10;
+  machine.memoryMB_available = 4000;
+  machine.storageMB_available = 2000;
+
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+  const uint128_t first(0xD352), second(0xD353), third(0xD354);
+  for (uint128_t uuid : {first, second, third})
+  {
+    ContainerView *container = new ContainerView();
+    container->uuid = uuid;
+    container->deploymentID = deployment.plan.config.deploymentID();
+    container->machine = &machine;
+    container->lifetime = ApplicationLifetime::base;
+    container->state = ContainerState::aboutToDestroy;
+    container->isStateful = true;
+    container->shardGroup = 8;
+    deployment.containers.insert(container);
+    deployment.containersByShardGroup.insert(container->shardGroup, container);
+    brain.containers.insert_or_assign(uuid, container);
+    machine.upsertContainerIndexEntry(container->deploymentID, container);
+  }
+  deployment.nHealthyBase = 3;
+
+  bytell_hash_set<uint128_t> missing;
+  missing.insert(second);
+  deployment.drainMachine(&machine, true, false, &missing);
+  suite.expect(!brain.containers.contains(second) && brain.containers.contains(first) && brain.containers.contains(third),
+               "drainMachine_filtered_failure_removes_only_missing_container");
+  suite.expect(deployment.nHealthyBase == 2, "drainMachine_filtered_failure_keeps_siblings_healthy");
+
+  deployment.drainMachine(&machine, true);
+  suite.expect(deployment.containers.size() == 0, "drainMachine_failed_culls_about_to_destroy_containers");
+  suite.expect(!brain.containers.contains(first) && !brain.containers.contains(third),
+               "drainMachine_failed_removes_siblings_from_brain_index");
+  suite.expect(machine.containersByDeploymentID.size() == 0, "drainMachine_failed_clears_machine_container_bin");
+  suite.expect(deployment.nHealthyBase == 0, "drainMachine_failed_updates_healthy_counts");
+
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  thisBrain = savedBrain;
+}
+
+static void testReceiveScratchRetry(TestSuite& suite)
+{
+  TemporaryDirectory receiveStore;
+  suite.expect(receiveStore.create(), "receive_scratch_retry_store_fixture_mkdtemp_created");
+
+  if (receiveStore.path.size() == 0)
+  {
+    return;
+  }
+
+  const std::filesystem::path storePath = filesystemPathFromString(receiveStore.path);
+  suite.expect(
+      createDirectoryFixture(storePath / ".receive.artifact.container"),
+      "receive_scratch_retry_stale_legacy_path_created");
+
+  String firstScratch = {};
+  String secondScratch = {};
+  String failure = {};
+  bool firstCreated = ContainerManager::debugCreateUniqueContainerReceiveScratch(
+      receiveStore.path, firstScratch, &failure);
+  suite.expect(firstCreated, "receive_scratch_retry_first_unique_directory_created");
+  suite.expect(failure.size() == 0, "receive_scratch_retry_first_unique_directory_has_no_failure");
+
+  failure.clear();
+  bool secondCreated = ContainerManager::debugCreateUniqueContainerReceiveScratch(
+      receiveStore.path, secondScratch, &failure);
+  suite.expect(secondCreated, "receive_scratch_retry_second_unique_directory_created");
+  suite.expect(failure.size() == 0, "receive_scratch_retry_second_unique_directory_has_no_failure");
+  suite.expect(firstScratch != secondScratch, "receive_scratch_retry_never_reuses_interrupted_receive_directory");
+  suite.expect(
+      firstScratch != stringFromFilesystemPath(storePath / ".receive.artifact.container") &&
+          secondScratch != stringFromFilesystemPath(storePath / ".receive.artifact.container"),
+      "receive_scratch_retry_does_not_collide_with_stale_legacy_directory");
+  suite.expect(
+      std::filesystem::is_directory(filesystemPathFromString(firstScratch)) &&
+          std::filesystem::is_directory(filesystemPathFromString(secondScratch)),
+      "receive_scratch_retry_unique_directories_exist");
+}
+
 int main(void)
 {
   TestSuite suite;
   const char *selector = std::getenv("PRODIGY_TEST_ONLY");
+  if (selector != nullptr && std::strcmp(selector, "drain-machine-index") == 0)
+  {
+    testDrainMachineIndex(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (selector != nullptr && std::strcmp(selector, "receive-scratch-retry") == 0)
+  {
+    testReceiveScratchRetry(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (selector == nullptr || std::strcmp(selector, "retained-hot-chain") == 0)
   {
     testRecoveredPlannedStatefulIntermediateTarget(suite);
@@ -7275,6 +7384,8 @@ int main(void)
           "receive_scratch_selector_reports_multiple_entries");
     }
   }
+
+  testReceiveScratchRetry(suite);
 
   {
     TemporaryDirectory containersRoot;
@@ -15262,57 +15373,7 @@ int main(void)
     thisBrain = savedBrain;
   }
 
-  {
-    TestBrain brain;
-    BrainBase *savedBrain = thisBrain;
-    thisBrain = &brain;
-
-    ApplicationDeployment deployment;
-    seedCommonPlan(deployment, true);
-    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
-
-    Rack rack {};
-    rack.uuid = 1903;
-
-    Machine machine;
-    machine.slug = "dev-baremetal"_ctv;
-    machine.rack = &rack;
-    machine.state = MachineState::healthy;
-    machine.lifetime = MachineLifetime::owned;
-    machine.nLogicalCores_available = 10;
-    machine.memoryMB_available = 4000;
-    machine.storageMB_available = 2000;
-
-    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
-
-    ContainerView *container = new ContainerView();
-    container->uuid = uint128_t(0xD352);
-    container->deploymentID = deployment.plan.config.deploymentID();
-    container->machine = &machine;
-    container->lifetime = ApplicationLifetime::base;
-    container->state = ContainerState::aboutToDestroy;
-    container->isStateful = true;
-    container->shardGroup = 8;
-
-    deployment.containers.insert(container);
-    deployment.containersByShardGroup.insert(container->shardGroup, container);
-    brain.containers.insert_or_assign(container->uuid, container);
-    machine.upsertContainerIndexEntry(container->deploymentID, container);
-
-    deployment.nHealthyBase = 1;
-
-    const uint128_t uuid = container->uuid;
-
-    deployment.drainMachine(&machine, true);
-
-    suite.expect(deployment.containers.size() == 0, "drainMachine_failed_culls_about_to_destroy_container");
-    suite.expect(brain.containers.contains(uuid) == false, "drainMachine_failed_removes_container_from_brain_index");
-    suite.expect(machine.containersByDeploymentID.size() == 0, "drainMachine_failed_clears_machine_container_bin");
-    suite.expect(deployment.nHealthyBase == 0, "drainMachine_failed_updates_healthy_counts");
-
-    brain.deployments.erase(deployment.plan.config.deploymentID());
-    thisBrain = savedBrain;
-  }
+  testDrainMachineIndex(suite);
 
   {
     TestBrain brain;

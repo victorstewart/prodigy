@@ -9103,6 +9103,7 @@ public:
   {
     Vector<ContainerView *> containersToRedeploy;
     Vector<ContainerView *> skippedScheduledContainers;
+    Vector<ContainerView *> drainedContainers;
     bytell_hash_set<ContainerView *> seenContainers;
 
     if (scheduledHealthyWaitersOnly)
@@ -9133,6 +9134,9 @@ public:
                int(failed),
                (unsigned long long)bin.size());
 
+    // Detach the selected index entries before any callback can destroy a
+    // container. Container destruction removes its machine index entry and can
+    // erase this deployment's now-empty outer bin, invalidating bin/it.
     for (auto it = bin.begin(); it != bin.end();)
     {
       ContainerView *container = *it;
@@ -9161,7 +9165,13 @@ public:
       }
 
       it = bin.erase(it);
+      drainedContainers.push_back(container);
+    }
 
+    // No iterator or reference into containersByDeploymentID survives into
+    // lifecycle work below; callbacks may now safely change sibling indexes.
+    for (ContainerView *container : drainedContainers)
+    {
       if (container == nullptr)
       {
         continue;
@@ -9403,7 +9413,10 @@ public:
 
     for (ContainerView *container : skippedScheduledContainers)
     {
-      machine->upsertContainerIndexEntry(plan.config.deploymentID(), container);
+      if (containers.contains(container))
+      {
+        machine->upsertContainerIndexEntry(plan.config.deploymentID(), container);
+      }
     }
 
     if (containersToRedeploy.size() > 0)

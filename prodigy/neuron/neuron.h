@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
 #include <services/debug.h>
 #include <chrono>
@@ -1620,6 +1621,83 @@ protected:
     }
   }
 
+  template <typename Map>
+  static void canonicalizeContainerPlanIdentityMap(Map& map)
+  {
+    Vector<typename Map::value_type> entries = {};
+    entries.reserve(map.size());
+    for (const auto& entry : map)
+    {
+      entries.push_back(entry);
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto& left, const auto& right) {
+      return left.first < right.first;
+    });
+
+    Map canonical = {};
+    canonical.reserve(entries.size());
+    for (auto& entry : entries)
+    {
+      canonical.emplace(std::move(entry.first), std::move(entry.second));
+    }
+    map = std::move(canonical);
+  }
+
+  static void canonicalizeContainerPlanIdentityCapabilities(bytell_hash_set<int>& capabilities)
+  {
+    Vector<int> entries = {};
+    entries.reserve(capabilities.size());
+    for (const int capability : capabilities)
+    {
+      entries.push_back(capability);
+    }
+    std::sort(entries.begin(), entries.end());
+
+    bytell_hash_set<int> canonical = {};
+    canonical.reserve(entries.size());
+    for (const int capability : entries)
+    {
+      canonical.insert(capability);
+    }
+    capabilities = std::move(canonical);
+  }
+
+  static bool subscriptionPairingIdentityLess(const SubscriptionPairing& left,
+                                              const SubscriptionPairing& right)
+  {
+    if (left.address != right.address) return left.address < right.address;
+    if (left.service != right.service) return left.service < right.service;
+    if (left.port != right.port) return left.port < right.port;
+    return left.secret < right.secret;
+  }
+
+  static bool advertisementPairingIdentityLess(const AdvertisementPairing& left,
+                                               const AdvertisementPairing& right)
+  {
+    if (left.address != right.address) return left.address < right.address;
+    if (left.service != right.service) return left.service < right.service;
+    return left.secret < right.secret;
+  }
+
+  static void canonicalizeContainerPlanIdentity(ContainerPlan& plan)
+  {
+    canonicalizeContainerPlanIdentityCapabilities(plan.config.capabilities);
+    canonicalizeContainerPlanIdentityMap(plan.subscriptions);
+    canonicalizeContainerPlanIdentityMap(plan.advertisements);
+    canonicalizeContainerPlanIdentityMap(plan.subscriptionPairings.map);
+    canonicalizeContainerPlanIdentityMap(plan.advertisementPairings.map);
+    for (auto& [service, pairings] : plan.subscriptionPairings.map)
+    {
+      (void)service;
+      std::sort(pairings.begin(), pairings.end(), subscriptionPairingIdentityLess);
+    }
+    for (auto& [service, pairings] : plan.advertisementPairings.map)
+    {
+      (void)service;
+      std::sort(pairings.begin(), pairings.end(), advertisementPairingIdentityLess);
+    }
+  }
+
   bool queuePendingContainerLaunchReplay(ContainerPlan plan,
                                          NeuronContainerMetricPolicy metricPolicy)
   {
@@ -1628,21 +1706,18 @@ protected:
     {
       return false;
     }
-    String pendingIdentity = {};
-    if (!BitseryEngine::serialize(pendingIdentity, pending->second))
-    {
-      return false;
-    }
-    String replayIdentity = {};
+    ContainerPlan pendingPlan = pending->second;
+    canonicalizeContainerPlanIdentity(pendingPlan);
     NeuronContainerBootstrap bootstrap = {};
     bootstrap.plan = plan;
     bootstrap.metricPolicy = metricPolicy;
-    if (!BitseryEngine::serialize(replayIdentity, bootstrap) || replayIdentity.size() == 0)
-    {
-      return false;
-    }
-    String suppliedPlanIdentity = {};
-    if (!BitseryEngine::serialize(suppliedPlanIdentity, plan) || suppliedPlanIdentity != pendingIdentity)
+    canonicalizeContainerPlanIdentity(bootstrap.plan);
+
+    String pendingIdentity = {}, suppliedIdentity = {}, replayIdentity = {};
+    if (!BitseryEngine::serialize(pendingIdentity, pendingPlan) ||
+        !BitseryEngine::serialize(suppliedIdentity, bootstrap.plan) ||
+        suppliedIdentity != pendingIdentity ||
+        !BitseryEngine::serialize(replayIdentity, bootstrap) || replayIdentity.size() == 0)
     {
       return false;
     }

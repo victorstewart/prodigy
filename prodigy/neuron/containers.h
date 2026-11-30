@@ -5559,6 +5559,13 @@ public:
         failureReport);
   }
 
+  static bool debugCreateUniqueContainerReceiveScratch(
+      const String& storePath, String& receiveScratchPath,
+      String *failureReport = nullptr)
+  {
+    return createUniqueContainerReceiveScratch(storePath, receiveScratchPath, failureReport);
+  }
+
   static bool debugVerifyCompressedContainerBlob(
       const String& compressedContainerPath,
       const String& expectedDigest,
@@ -7691,6 +7698,37 @@ private:
     });
 
     (void)eraseDirectoryTree(scratchPath);
+  }
+
+  static bool createUniqueContainerReceiveScratch(
+      const String& storePath, String& receiveScratchPath,
+      String *failureReport = nullptr)
+  {
+    receiveScratchPath.clear();
+
+    std::string scratchTemplate(
+        reinterpret_cast<const char *>(storePath.data()),
+        storePath.size());
+    if (scratchTemplate.empty() == false && scratchTemplate.back() != '/')
+    {
+      scratchTemplate.push_back('/');
+    }
+    scratchTemplate.append(".receive.XXXXXX");
+
+    char *created = ::mkdtemp(scratchTemplate.data());
+    if (created == nullptr)
+    {
+      if (failureReport)
+      {
+        failureReport->snprintf<"failed to create unique container receive scratch errno={}({})"_ctv>(
+            errno,
+            String(strerror(errno)));
+      }
+      return false;
+    }
+
+    receiveScratchPath.assign(created);
+    return true;
   }
 
   static bool selectReceivedContainerArtifactFromScratch(
@@ -12506,18 +12544,11 @@ public:
     }
 
     String receiveScratchPath = {};
-    receiveScratchPath.assign("/containers/store/.receive."_ctv);
-    receiveScratchPath.append(artifactKey);
-    receiveScratchPath.append("."_ctv);
-    receiveScratchPath.append(container->name);
-    if (createDirectoryTree(receiveScratchPath) == false)
+    if (!createUniqueContainerReceiveScratch("/containers/store"_ctv, receiveScratchPath, failure))
     {
-      if (failure)
-      {
-        failure->snprintf<"failed to create container receive scratch: {}"_ctv>(String(strerror(errno)));
-      }
-      basics_log("createContainer failed to create receive scratch path=%s errno=%d(%s)\n",
-                 receiveScratchPath.c_str(),
+      basics_log("createContainer failed to create unique receive scratch artifact=%s container=%s errno=%d(%s)\n",
+                 artifactKey.c_str(),
+                 container->name.c_str(),
                  errno,
                  strerror(errno));
       return false;

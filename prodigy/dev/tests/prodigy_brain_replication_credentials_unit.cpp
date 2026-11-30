@@ -28420,6 +28420,43 @@ static void testNeuronPendingLaunchControlReplacementReissuesAuthenticatedReplay
                    mismatched.pendingContainerLaunchIsDrained(pending.uuid),
                "neuron_control_replacement_rejects_mismatched_replay_without_releasing_old_cleanup_owner");
 
+  ContainerPlan pairingOrder = pending;
+  pairingOrder.uuid = uint128_t(0x51aa07);
+  pairingOrder.subscriptionPairings.map[71] = {
+      {uint128_t(0x1001), uint128_t(0x2001), 71, 8080},
+      {uint128_t(0x1002), uint128_t(0x2002), 71, 8081}};
+  pairingOrder.advertisementPairings.map[72] = {
+      {uint128_t(0x3001), uint128_t(0x4001), 72},
+      {uint128_t(0x3002), uint128_t(0x4002), 72}};
+  pairingOrder.system.gatewayLaunchToken = "authenticated-launch-token"_ctv;
+  TestNeuron pairingReplay = {};
+  pairingReplay.interceptContainerLaunchForTest = true;
+  pairingReplay.seedBrainStreamForTest(false);
+  pairingReplay.seedLocalContainerSubnetForTest(1, 0x123c);
+  const uint64_t pairingAdmission = pairingReplay.beginPendingContainerLaunch(pairingOrder);
+  pairingReplay.replaceBrainControlForPendingLaunchTest();
+  ContainerPlan reorderedPairings = pairingOrder;
+  std::reverse(reorderedPairings.subscriptionPairings.map[71].begin(),
+               reorderedPairings.subscriptionPairings.map[71].end());
+  std::reverse(reorderedPairings.advertisementPairings.map[72].begin(),
+               reorderedPairings.advertisementPairings.map[72].end());
+  suite.expect(pairingAdmission != 0 &&
+                   pairingReplay.queuePendingContainerLaunchReplayForTest(
+                       reorderedPairings, bootstrap.metricPolicy),
+               "neuron_control_replacement_accepts_same_pairing_membership_in_different_vector_order");
+  ContainerPlan changedPairing = reorderedPairings;
+  changedPairing.subscriptionPairings.map[71][0].port += 1;
+  suite.expect(!pairingReplay.queuePendingContainerLaunchReplayForTest(
+                   changedPairing, bootstrap.metricPolicy) &&
+                   pairingReplay.isPendingContainerLaunch(pairingOrder.uuid),
+               "neuron_control_replacement_rejects_changed_pairing_endpoint_after_vector_canonicalization");
+  ContainerPlan changedGatewayAuthorization = reorderedPairings;
+  changedGatewayAuthorization.system.gatewayLaunchToken = "substituted-launch-token"_ctv;
+  suite.expect(!pairingReplay.queuePendingContainerLaunchReplayForTest(
+                   changedGatewayAuthorization, bootstrap.metricPolicy) &&
+                   pairingReplay.isPendingContainerLaunch(pairingOrder.uuid),
+               "neuron_control_replacement_rejects_changed_system_gateway_authorization");
+
   TestNeuron retained = {};
   retained.interceptContainerLaunchForTest = true;
   retained.seedBrainStreamForTest(false);
