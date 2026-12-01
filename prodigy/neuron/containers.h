@@ -47,6 +47,7 @@
 #include <prodigy/container.mesh.identity.h>
 #include <prodigy/cousin.session.h>
 #include <prodigy/declared.network.policy.h>
+#include <prodigy/machine.hardware.h>
 #include <prodigy/system.container.policy.h>
 #include <prodigy/wire.h>
 #include <prodigy/child.process.signal.h>
@@ -9880,6 +9881,17 @@ public:
 
     if (thisNeuron == nullptr)
     {
+      return;
+    }
+
+    // A VDC machine inherits the VM's system disk in its inventory. The
+    // provider's explicit list, including an empty list for direct storage,
+    // defines which devices this test machine owns for container storage.
+    if (prodigyMachineHardwareDevModeEnabled() && getenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS") != nullptr)
+    {
+      Vector<MachineDiskHardwareProfile> configuredDisks;
+      prodigyAppendDevContainerStorageMountPaths(configuredDisks);
+      prodigyCollectUniqueContainerStorageMountPaths(configuredDisks, configuredMountPaths);
       return;
     }
 

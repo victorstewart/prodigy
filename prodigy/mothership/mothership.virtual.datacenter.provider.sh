@@ -74,7 +74,7 @@ run_machine()
    then
       environment+=("PRODIGY_DEV_CANCEL_TEST_DIR=/mnt/prodigy-vdc-workspace/cancel-deployment-test")
    fi
-   [[ -z "${storage_mounts}" ]] || environment+=("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS=${storage_mounts}")
+   environment+=("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS=${storage_mounts}")
    if [[ -n "${fake_ingress}" ]]
    then
       environment+=(
@@ -4337,8 +4337,449 @@ if mode == "--apply" and pending:
 PYSTORAGE
 }
 
+# This deliberately handles only the no-device test backend on VDC machines.
+# The ordinary loop-backed backend is a Neuron
+# resource (and can span devices), so it must never be copied or replaced here.
+# Mothership admits the authenticated cohort and exact ContainerView UUID before
+# calling this provider verb; this code proves that the admitted live process
+# still owns the one canonical direct-storage directory before it freezes it.
+fault_member_storage()
+{
+   [[ "$#" -eq 5 && "${EUID}" -eq 0 ]] || return 2
+   local workspace="$1" action="$2" index="$3" uuid="$4" operation="$5"
+   valid_workspace "${workspace}" || return 2
+   [[ "${action}" == capture || "${action}" == restore ]] || return 2
+   [[ "${index}" =~ ^[1-9][0-9]*$ && "${uuid}" =~ ^[1-9][0-9]{0,38}$ ]] || return 2
+   [[ "${operation}" =~ ^(0x)?[0-9a-f]{1,32}$ ]] || return 2
+
+   local pid_path="${workspace}/virtual-datacenter.pid"
+   local runtime_path="${workspace}/virtual-datacenter.runtime"
+   [[ -r "${pid_path}" && -r "${runtime_path}" ]] || return 1
+   local provider_pid="$(<"${pid_path}")"
+   provider_process "${provider_pid}" "${workspace}" || return 1
+   local runtime_identity=""
+   runtime_identity="$(runtime_identity_for_workspace "${workspace}" "${provider_pid}")" || return 1
+   local -a machine_pids=()
+   mapfile -t machine_pids < "${runtime_path}"
+   [[ "${index}" -le "${#machine_pids[@]}" ]] || return 2
+   local machine_pid="${machine_pids[$((index - 1))]}"
+   [[ "${machine_pid}" =~ ^[1-9][0-9]*$ && -r "/proc/${machine_pid}/stat" ]] || return 1
+
+   # The provider's mount namespace owns the VDC Btrfs filesystem.  The Python
+   # side then joins only the selected machine's mount/cgroup namespaces to
+   # prove and freeze the exact container cgroup; it never joins a container.
+   nsenter -t "${provider_pid}" -m -- python3 - "${workspace}" "${runtime_identity}" \
+      "${action}" "${index}" "${uuid}" "${operation}" "${machine_pid}" <<'PYMEMBERSTORAGE'
+import ctypes
+import errno
+import fcntl
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+BTRFS_SUPER_MAGIC = 0x9123683e
+RENAME_EXCHANGE = 2
+AT_FDCWD = -100
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+def identity_fd(fd):
+    value = os.fstat(fd)
+    return value.st_dev, value.st_ino
+
+def identity(path):
+    value = os.stat(path, follow_symlinks=False)
+    return value.st_dev, value.st_ino
+
+def statfs_type(fd):
+    class StatFS(ctypes.Structure):
+        _fields_ = [("f_type", ctypes.c_long), ("_rest", ctypes.c_byte * 248)]
+    result = StatFS()
+    libc = ctypes.CDLL(None, use_errno=True)
+    require(libc.fstatfs(fd, ctypes.byref(result)) == 0, "could not inspect storage filesystem")
+    return ctypes.c_ulong(result.f_type).value
+
+def atomic_text(directory, name, value):
+    temporary = name + ".tmp-" + str(os.getpid())
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600, dir_fd=directory)
+    try:
+        data = value.encode()
+        require(os.write(fd, data) == len(data), "short journal write")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    os.fsync(directory)
+
+def read_text(directory, name):
+    fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=directory)
+    try:
+        return os.read(fd, 4096).decode()
+    finally:
+        os.close(fd)
+
+def file_exists(directory, name):
+    try:
+        os.stat(name, dir_fd=directory, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+def directory_fd(parent, name, create=False):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+    return os.open(name, flags, dir_fd=parent)
+
+def proc_start(pid):
+    return int((Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[19])
+
+def proc_cgroup(pid):
+    rows = (Path("/proc") / str(pid) / "cgroup").read_text().splitlines()
+    require(len(rows) == 1 and rows[0].startswith("0::"), "container cgroup is ambiguous")
+    return rows[0][3:]
+
+def mount_for_storage(pid):
+    matches = []
+    for line in (Path("/proc") / str(pid) / "mountinfo").read_text().splitlines():
+        fields = line.split()
+        separator = fields.index("-")
+        if fields[4] == "/storage":
+            matches.append((fields[3], fields[separator + 1], fields[separator + 2]))
+    require(len(matches) == 1, "container storage mount is ambiguous")
+    origin, filesystem, device = matches[0]
+    # The VDC's *outer* Btrfs is itself deliberately loop-mounted.  What
+    # distinguishes the unsupported per-member backend is its different
+    # mounted storage identity, checked against the authoritative direct path.
+    require(filesystem == "btrfs", "member storage is not Btrfs")
+
+def cgroup_pids(cgroup):
+    values = (cgroup / "cgroup.procs").read_text().split()
+    require(len(values) == 1 and values[0].isdigit() and int(values[0]) > 0,
+            "exact member cgroup must contain one live process")
+    return int(values[0])
+
+def cgroup_frozen(cgroup):
+    rows = dict(line.split(None, 1) for line in (cgroup / "cgroup.events").read_text().splitlines() if " " in line)
+    return rows.get("frozen") == "1"
+
+def freeze(cgroup):
+    (cgroup / "cgroup.freeze").write_text("1")
+    for _ in range(1000):
+        if cgroup_frozen(cgroup):
+            return
+        time.sleep(.001)
+    (cgroup / "cgroup.freeze").write_text("0")
+    raise RuntimeError("container cgroup did not freeze")
+
+def unfreeze(cgroup):
+    (cgroup / "cgroup.freeze").write_text("0")
+    for _ in range(1000):
+        if not cgroup_frozen(cgroup):
+            return
+        time.sleep(.001)
+    raise RuntimeError("container cgroup did not resume")
+
+def copy_reflink(source_fd, operation_fd, destination):
+    require(not file_exists(operation_fd, destination), "operation clone path already exists")
+    # Pass both descriptors across exec.  The trailing '/.' dereferences the
+    # proc descriptor as a directory rather than copying its symlink spelling.
+    source = "/proc/self/fd/" + str(source_fd) + "/."
+    target = "/proc/self/fd/{}/{}".format(operation_fd, destination)
+    completed = subprocess.run(["cp", "--reflink=always", "-a", "--no-target-directory", source, target],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               pass_fds=(source_fd, operation_fd))
+    require(completed.returncode == 0, "reflink clone failed: " + completed.stderr.decode(errors="replace")[:256])
+    fd = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=operation_fd)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.fsync(operation_fd)
+
+def current_storage_identity(storage_parent_fd, uuid):
+    fd = os.open(uuid, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=storage_parent_fd)
+    try:
+        return identity_fd(fd)
+    finally:
+        os.close(fd)
+
+def exchange(storage_parent_fd, uuid, operation_fd, clone):
+    libc = ctypes.CDLL(None, use_errno=True)
+    left = uuid.encode()
+    right = ("/proc/self/fd/{}/{}".format(operation_fd, clone)).encode()
+    result = libc.renameat2(storage_parent_fd, ctypes.c_char_p(left), AT_FDCWD, ctypes.c_char_p(right), RENAME_EXCHANGE)
+    require(result == 0, "storage exchange failed errno={}".format(ctypes.get_errno()))
+    os.sync()
+
+def kill_exact(pid, pid_start):
+    require(proc_start(pid) == pid_start, "container PID identity changed before kill")
+    pidfd = os.pidfd_open(pid)
+    try:
+        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        waiter = select.poll()
+        waiter.register(pidfd, select.POLLIN)
+        require(bool(waiter.poll(1000)), "exact container did not report pidfd exit")
+    finally:
+        os.close(pidfd)
+    for _ in range(1000):
+        if not (Path("/proc") / str(pid)).exists():
+            return
+        time.sleep(.001)
+    raise RuntimeError("exact container PID remained after pidfd exit")
+
+def inspect_live(cgroup, uuid, source_identity):
+    pid = cgroup_pids(cgroup)
+    expected = "/containers.slice/{}.slice/leaf".format(uuid)
+    require(proc_cgroup(pid).endswith(expected), "container cgroup identity changed")
+    mount_for_storage(pid)
+    payload = identity(Path("/proc") / str(pid) / "root/storage")
+    require(payload == source_identity, "live container storage identity differs from authoritative storage")
+    return pid, proc_start(pid)
+
+def verify_member_restart(cgroup, uuid, restored_identity, old_pid, old_start, machine_pid, machine_start):
+    # The VDC runtime PID is the machine's Prodigy/Neuron owner.  It must not
+    # have restarted while the child replacement was being observed.
+    for _ in range(300):
+        require(proc_start(machine_pid) == machine_start and
+                proc_cgroup(machine_pid) == "/prodigy-runtime",
+                "machine or Neuron runtime changed during member restart")
+        if not (Path("/proc") / str(old_pid)).exists():
+            try:
+                new_pid, new_start = inspect_live(cgroup, uuid, restored_identity)
+                if (new_pid, new_start) != (old_pid, old_start):
+                    return new_pid, new_start
+            except (FileNotFoundError, ProcessLookupError, RuntimeError):
+                pass
+        time.sleep(.01)
+    raise RuntimeError("timed out waiting for same-UUID member restart on restored storage")
+
+def record_old_pidfd_exit(operation_fd, pid, pid_start):
+    atomic_text(operation_fd, "old-pidfd-exited", "{} {}\n".format(pid, pid_start))
+
+def read_old_pidfd_exit(operation_fd, pid, pid_start):
+    require(file_exists(operation_fd, "old-pidfd-exited") and
+            read_text(operation_fd, "old-pidfd-exited") == "{} {}\n".format(pid, pid_start),
+            "restore lacks an exact old-pidfd exit receipt")
+
+def parse_pair(text, label):
+    fields = text.strip().split()
+    require(len(fields) == 2 and all(x.isdigit() for x in fields), "malformed " + label)
+    return int(fields[0]), int(fields[1])
+
+try:
+    require(len(sys.argv) == 8, "expected workspace, runtime, action, machine, UUID, operation, and machine PID")
+    workspace_text, runtime, action, index, uuid, operation_text, machine_pid_text = sys.argv[1:]
+    require(action in ("capture", "restore") and index.isdecimal() and int(index) > 0 and
+            re.fullmatch(r"[1-9][0-9]{0,38}", uuid) is not None and int(uuid) < 1 << 128,
+            "invalid member storage request")
+    require(re.fullmatch(r"(?:0x)?[0-9a-f]{1,32}", operation_text) is not None,
+            "invalid operation UUID")
+    operation = "{:032x}".format(int(operation_text, 16))
+    workspace = Path(workspace_text)
+    require(workspace.is_absolute() and workspace.resolve() == workspace, "invalid workspace")
+    ready = (workspace / "virtual-datacenter.ready").read_text()
+    require(re.search(r"(?:^|\s)storageDeviceCount=0(?:\s|$)", ready) is not None,
+            "member storage fault requires direct VDC storage")
+    runtime_lines = (workspace / "virtual-datacenter.runtime").read_text().splitlines()
+    require(int(index) <= len(runtime_lines) and runtime_lines[int(index) - 1] == machine_pid_text,
+            "machine runtime changed")
+    machine_pid = int(machine_pid_text)
+    machine = Path("/proc") / str(machine_pid)
+    machine_start = proc_start(machine_pid)
+    machine_group = proc_cgroup(machine_pid)
+    require(machine_group.endswith("/machine{}/prodigy-runtime".format(index)), "machine cgroup changed")
+    machine_mount = os.open(machine / "ns/mnt", os.O_RDONLY | os.O_CLOEXEC)
+    machine_cgroup_ns = os.open(machine / "ns/cgroup", os.O_RDONLY | os.O_CLOEXEC)
+
+    filesystem = Path("/mnt/prodigy-vdc-" + runtime)
+    machine_root = filesystem / "machines" / index
+    for parent in (filesystem, filesystem / "machines", machine_root):
+        metadata = parent.lstat()
+        require(stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode), "storage parent is unsafe")
+    # An initial machine mounts the machine subvolume directly at /containers;
+    # a spare mounts its runtime-containers directory there. Prove the live
+    # mount resolves to one of those two provider-owned locations before use.
+    owner_fd = os.open(machine / "root/containers", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    owner_identity = identity_fd(owner_fd)
+    if owner_identity != identity(machine_root):
+        spare_root = machine_root / "runtime-containers"
+        require(stat.S_ISDIR(spare_root.lstat().st_mode) and owner_identity == identity(spare_root),
+                "machine containers mount is outside its VDC storage owner")
+    storage_parent_fd = directory_fd(owner_fd, "storage")
+    storage_fd = directory_fd(storage_parent_fd, uuid)
+    source_identity = identity_fd(storage_fd)
+    require(statfs_type(storage_fd) == BTRFS_SUPER_MAGIC, "authoritative storage is not Btrfs")
+    show = subprocess.run(["btrfs", "subvolume", "show", "/proc/self/fd/" + str(storage_fd)],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          pass_fds=(storage_fd,))
+    require(show.returncode != 0, "storage subvolume requires Neuron-owned handling")
+
+    operation_parent = directory_fd(owner_fd, ".mothership-member-storage-faults", True)
+    operation_fd = directory_fd(operation_parent, operation, True)
+    lock_fd = os.open("lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600, dir_fd=operation_fd)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    request = "machine={} uuid={} operation={}\n".format(index, uuid, operation)
+    if file_exists(operation_fd, "request"):
+        require(read_text(operation_fd, "request") == request, "operation UUID was bound to another request")
+    else:
+        require(set(os.listdir("/proc/self/fd/" + str(operation_fd))) == {"lock"}, "operation directory is not empty")
+        atomic_text(operation_fd, "request", request)
+
+    # Join the machine only after all VDC paths have been opened by descriptor.
+    os.setns(machine_mount, os.CLONE_NEWNS)
+    os.setns(machine_cgroup_ns, os.CLONE_NEWCGROUP)
+    cgroup = Path("/sys/fs/cgroup/containers.slice/{}.slice/leaf".format(uuid))
+    require(cgroup.is_dir() and not cgroup.is_symlink(), "exact member cgroup is unavailable")
+    # setns(machine_cgroup_ns) rebases /proc/<pid>/cgroup at this machine's
+    # cgroup root; its global /machineN prefix is no longer visible here.
+    require(proc_start(machine_pid) == machine_start and proc_cgroup(machine_pid) == "/prodigy-runtime",
+            "machine identity changed before member operation")
+
+    if action == "capture":
+        if file_exists(operation_fd, "capture"):
+            require(file_exists(operation_fd, "snapshot") and read_text(operation_fd, "state") == "captured\n",
+                    "capture receipt is incomplete")
+            print("fault-member-storage action=capture replay=1 operation={} uuid={}".format(operation, uuid))
+            raise SystemExit(0)
+        require(not file_exists(operation_fd, "state") and not file_exists(operation_fd, "snapshot"),
+                "incomplete capture requires explicit cleanup")
+        pid, pid_start = inspect_live(cgroup, uuid, source_identity)
+        freeze(cgroup)
+        try:
+            require(inspect_live(cgroup, uuid, source_identity) == (pid, pid_start), "member changed while freezing")
+            os.sync()
+            copy_reflink(storage_fd, operation_fd, "snapshot")
+            atomic_text(operation_fd, "capture", "{} {}\n".format(*source_identity))
+            atomic_text(operation_fd, "state", "captured\n")
+        finally:
+            unfreeze(cgroup)
+        print("fault-member-storage action=capture replay=0 operation={} uuid={}".format(operation, uuid))
+        raise SystemExit(0)
+
+    require(file_exists(operation_fd, "capture") and file_exists(operation_fd, "snapshot"), "restore requires captured snapshot")
+    captured_identity = parse_pair(read_text(operation_fd, "capture"), "capture receipt")
+    state = read_text(operation_fd, "state") if file_exists(operation_fd, "state") else ""
+    if state == "restored\n":
+        require(file_exists(operation_fd, "original-after-restore") and file_exists(operation_fd, "cleanup-required") and
+                file_exists(operation_fd, "member-restart-verified"),
+                "restore receipt is incomplete")
+        print(read_text(operation_fd, "member-restart-verified").strip() + " replay=1")
+        raise SystemExit(0)
+    require(state in ("captured\n", "restoring\n"), "restore state is invalid")
+
+    if state == "captured\n":
+        require(source_identity == captured_identity, "current storage differs from captured original")
+        pid, pid_start = inspect_live(cgroup, uuid, source_identity)
+        freeze(cgroup)
+        restore_journaled = False
+        try:
+            require(inspect_live(cgroup, uuid, source_identity) == (pid, pid_start), "member changed while freezing")
+            copy_reflink(os.open("snapshot", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=operation_fd),
+                         operation_fd, "restore-clone")
+            clone_fd = os.open("restore-clone", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=operation_fd)
+            try:
+                clone_identity = identity_fd(clone_fd)
+            finally:
+                os.close(clone_fd)
+            restore_fields = (pid, pid_start, *captured_identity, *clone_identity)
+            atomic_text(operation_fd, "restore", " ".join(map(str, restore_fields)) + "\n")
+            atomic_text(operation_fd, "state", "restoring\n")
+            restore_journaled = True
+            exchange(storage_parent_fd, uuid, operation_fd, "restore-clone")
+            require(current_storage_identity(storage_parent_fd, uuid) == clone_identity,
+                    "exchange did not publish the captured clone")
+            kill_exact(pid, pid_start)
+            record_old_pidfd_exit(operation_fd, pid, pid_start)
+            unfreeze(cgroup)
+        except BaseException:
+            # A restoring journal is intentionally replayable: if exchange
+            # happened before an interruption, the next invocation sees the
+            # pinned identities and completes only the exact old PID's kill.
+            if not restore_journaled and cgroup_frozen(cgroup):
+                unfreeze(cgroup)
+            raise
+    else:
+        fields = read_text(operation_fd, "restore").strip().split()
+        require(len(fields) == 6 and all(x.isdigit() for x in fields), "malformed restore journal")
+        old_pid, old_start, old_dev, old_ino, clone_dev, clone_ino = map(int, fields)
+        clone_fd = os.open("restore-clone", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=operation_fd)
+        try:
+            require(identity_fd(clone_fd) == (old_dev, old_ino), "original storage preservation changed")
+        finally:
+            os.close(clone_fd)
+        current_identity = current_storage_identity(storage_parent_fd, uuid)
+        require(current_identity in ((old_dev, old_ino), (clone_dev, clone_ino)),
+                "restore replay storage identity changed")
+        # If the old member survived an interruption, it must still be frozen
+        # and is the only process this replay may kill.  A different process is
+        # already Neuron's replacement and is merely checked against restored
+        # storage; provider lifecycle work stops here.
+        try:
+            pid = cgroup_pids(cgroup)
+        except RuntimeError:
+            pid = 0
+        if pid == old_pid:
+            require(cgroup_frozen(cgroup) and proc_start(pid) == old_start,
+                    "old member is not safely frozen for restore replay")
+            require(inspect_live(cgroup, uuid, (old_dev, old_ino)) == (pid, old_start),
+                    "old member storage changed during restore replay")
+            if current_identity == (old_dev, old_ino):
+                exchange(storage_parent_fd, uuid, operation_fd, "restore-clone")
+                current_identity = current_storage_identity(storage_parent_fd, uuid)
+                require(current_identity == (clone_dev, clone_ino), "restore replay did not publish clone")
+            kill_exact(pid, old_start)
+            record_old_pidfd_exit(operation_fd, pid, old_start)
+            unfreeze(cgroup)
+        elif pid != 0:
+            require(current_identity == (clone_dev, clone_ino) and
+                    inspect_live(cgroup, uuid, current_identity)[0] == pid,
+                    "replacement member does not serve restored storage")
+        elif cgroup_frozen(cgroup):
+            require(current_identity == (clone_dev, clone_ino), "frozen replay did not publish clone")
+            unfreeze(cgroup)
+
+    fields = read_text(operation_fd, "restore").strip().split()
+    require(len(fields) == 6 and all(x.isdigit() for x in fields), "malformed restore journal")
+    old_pid, old_start, old_dev, old_ino, clone_dev, clone_ino = map(int, fields)
+    restored_identity = (clone_dev, clone_ino)
+    require(current_storage_identity(storage_parent_fd, uuid) == restored_identity,
+            "restored storage identity changed before restart proof")
+    read_old_pidfd_exit(operation_fd, old_pid, old_start)
+    replacement_pid, replacement_start = verify_member_restart(
+        cgroup, uuid, restored_identity, old_pid, old_start, machine_pid, machine_start)
+    require(current_storage_identity(storage_parent_fd, uuid) != captured_identity,
+            "restored storage was not published")
+    atomic_text(operation_fd, "original-after-restore", "{} {}\n".format(*captured_identity))
+    atomic_text(operation_fd, "cleanup-required", "Mothership must explicitly retire operation {} after qualification\n".format(operation))
+    atomic_text(operation_fd, "member-restart-verified",
+                "memberRestartVerified=1 operation={} uuid={} machinePID={} machineStart={} neuronPID={} neuronStart={} oldPID={} oldStart={} replacementPID={} replacementStart={} storageDevice={} storageInode={}\n".format(
+                    operation, uuid, machine_pid, machine_start, machine_pid, machine_start,
+                    old_pid, old_start, replacement_pid, replacement_start, *restored_identity))
+    atomic_text(operation_fd, "state", "restored\n")
+    print(read_text(operation_fd, "member-restart-verified").strip() + " replay=0")
+except SystemExit:
+    raise
+except BaseException as error:
+    print("fault-member-storage failed: {}".format(error), file=sys.stderr)
+    raise SystemExit(1)
+PYMEMBERSTORAGE
+}
+
 case "${1:-}" in
    --recover-storage-mounts) shift; recover_storage_mounts "$@"; exit ;;
+   --fault-member-storage) shift; fault_member_storage "$@"; exit ;;
    --enter-spare) shift; enter_spare_machine "$@"; exit ;;
    --run-spare) shift; run_spare_machine "$@"; exit ;;
    --pair-launch) shift; pair_launch "$@"; exit ;;

@@ -16050,6 +16050,80 @@ REMOTE_RUNTIME
     basics_log("faultTestCluster success=1 identity=%s mode=%s machineIndices=%s\n", identity.c_str(), mode.c_str(), machineIndices.c_str());
   }
 
+  void runFaultTestClusterMemberStorage(int argc, char *argv[])
+  {
+    if (argc != 6)
+    {
+      basics_log("usage: faultTestClusterMemberStorage CLUSTER capture|restore MACHINE_INDEX DEPLOYMENT_ID CONTAINER_UUID OPERATION_UUID\n");
+      exit(EXIT_FAILURE);
+    }
+
+    String identity(argv[0]), action(argv[1]), failure;
+    MothershipProdigyCluster cluster;
+    uint64_t machineIndex = 0, deploymentID = 0;
+    uint128_t memberUUID = 0, operationUUID = 0;
+    auto parseUUID = [](std::string_view value, uint128_t& uuid) {
+      if (!value.starts_with("0x") || value.size() > 34 || value.size() < 3 ||
+          value.substr(2).find_first_not_of("0123456789abcdef") != std::string_view::npos) return false;
+      uuid = String::numberFromHexString<uint128_t>(String(value.data()));
+      return uuid != 0;
+    };
+    auto reject = [&](const char *reason) {
+      basics_log("faultTestClusterMemberStorage success=0 identity=%s action=%s failure=%s\n",
+                identity.c_str(), action.c_str(), failure.empty() ? reason : failure.c_str());
+      exit(EXIT_FAILURE);
+    };
+    if ((action != "capture"_ctv && action != "restore"_ctv) ||
+        !mothershipParseUnsignedArgument(argv[3], UINT64_MAX, deploymentID) ||
+        (deploymentID >> 48) != MeshRegistry::Cold::applicationID || !parseUUID(argv[4], memberUUID) || !parseUUID(argv[5], operationUUID))
+      reject("invalid Cold member fault identity");
+    if (!loadClusterForScopedMutation("faultTestClusterMemberStorage", identity, cluster, failure) ||
+        cluster.deploymentMode != MothershipClusterDeploymentMode::test || cluster.test.storageDeviceCount != 0 ||
+        !mothershipParseUnsignedArgument(argv[2], cluster.test.initialMachineCount(), machineIndex) || machineIndex == 0)
+      reject("requires a disposable VDC with direct container storage and an exact machine");
+
+    const auto machine = std::find_if(cluster.topology.machines.begin(), cluster.topology.machines.end(),
+        [&](const ClusterMachine& value) { return value.rackUUID == machineIndex; });
+    if (machine == cluster.topology.machines.end() || !machine->uuid ||
+        std::count_if(cluster.topology.machines.begin(), cluster.topology.machines.end(),
+                     [&](const ClusterMachine& value) { return value.rackUUID == machineIndex; }) != 1)
+      reject("provider index does not identify one admitted machine");
+
+    DeploymentIdentityReport view;
+    if (!readDeploymentIdentity(cluster, deploymentID, view, failure) || !view.isStateful ||
+        view.applicationID != MeshRegistry::Cold::applicationID)
+      reject("Cold deployment identity is unavailable");
+    const auto member = std::find_if(view.statefulRuntimeCohort.begin(), view.statefulRuntimeCohort.end(),
+        [&](const DeploymentIdentityStatefulMember& candidate) {
+          return candidate.containerUUID == memberUUID && candidate.machineUUID == machine->uuid &&
+              candidate.clusterUUID == cluster.clusterUUID && candidate.storeKind == DeploymentIdentityStoreKind::kv &&
+              candidate.allMasters && candidate.clientServing && candidate.shardGroup < view.nShardGroups;
+        });
+    if (member == view.statefulRuntimeCohort.end())
+      reject("target UUID is not a live Cold member on the admitted VDC machine");
+
+    String indexText, memberText, operationText;
+    indexText.assignItoa(machineIndex);
+    memberText.assignItoa(memberUUID);
+    operationText.assignItoh(operationUUID);
+    Vector<String> arguments;
+    arguments.emplace_back("--fault-member-storage"_ctv);
+    arguments.push_back(cluster.test.workspaceRoot);
+    arguments.push_back(action);
+    arguments.push_back(std::move(indexText));
+    arguments.push_back(std::move(memberText));
+    arguments.push_back(operationText);
+    String receipt;
+    if (!mothershipRunVirtualDatacenterProvider(std::move(arguments), &receipt, &failure, 4096, 30'000, true))
+      reject("VDC member storage fault was rejected");
+    if (action == "restore"_ctv &&
+        std::string_view(reinterpret_cast<const char *>(receipt.data()), receipt.size()).find("memberRestartVerified=1 ") == std::string_view::npos)
+      reject("VDC member restore did not prove a same-UUID process restart");
+    std::fwrite(receipt.data(), 1, receipt.size(), stdout);
+    basics_log("faultTestClusterMemberStorage success=1 action=%s deploymentID=%llu containerUUID=%s operationUUID=%s\n",
+              action.c_str(), static_cast<unsigned long long>(deploymentID), argv[4], argv[5]);
+  }
+
   void runRepairTestClusterTransport(int argc, char *argv[])
   {
     if (argc != 3)
@@ -41048,6 +41122,7 @@ public:
         {"faultLocalClusterMachine",       &Mothership::runFaultLocalClusterMachine      },
         {"faultRemoteCloudMachine",         &Mothership::runFaultRemoteCloudMachine        },
         {"faultTestCluster",                &Mothership::runFaultTestCluster               },
+        {"faultTestClusterMemberStorage",   &Mothership::runFaultTestClusterMemberStorage },
         {"faultTestClusters",               &Mothership::runFaultTestClusters              },
         {"globalSingleWriterControl",              &Mothership::runGlobalSingleWriterControl              },
         {"growContainerPool",              &Mothership::runGrowContainerPool              },
@@ -41289,6 +41364,7 @@ int main(int argc, char *argv[])
     message.append("\tretires an untouched recovery admission only while every original source process and unfenced machine identity still match\n");
     message.append("faultTestCluster [name|clusterUUID] [link|crash|flap] [machine indices csv] [durationMs] [cycles] [downMs] [upMs]\n");
     message.append("\trequests a bounded virtual-datacenter machine fault through the Mothership-owned test provider\n");
+    message.append("faultTestClusterMemberStorage CLUSTER capture|restore MACHINE_INDEX DEPLOYMENT_ID CONTAINER_UUID OPERATION_UUID\n");
     message.append("faultTestClusters [first name|clusterUUID] [first machineIndex] [second name|clusterUUID] [second machineIndex] [durationMs]\n");
     message.append("\trequests exactly two concurrent crash faults after Mothership validates both distinct test clusters\n");
     message.append("growContainerPool [clusterUUID] [machineUUID] [sizeGiB]\n");
