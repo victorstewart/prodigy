@@ -25831,7 +25831,7 @@ LOCAL_RUNTIME
                 deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
               }
-              else if (subkey.equal("msTilHealthy"_ctv)) // maximum 32 seconds
+              else if (subkey.equal("msTilHealthy"_ctv)) // maximum 15 minutes
               {
                 if (subfield.value.type() != simdjson::dom::element_type::INT64)
                 {
@@ -25843,7 +25843,7 @@ LOCAL_RUNTIME
                 int64_t value = 0;
                 (void)subfield.value.get(value);
 
-                if (value <= 0 || value > 32'000)
+                if (value <= 0 || value > 900'000)
                 {
                   basics_log("config.msTilHealthy value invalid\n");
                   deploymentFailure.assign("deployment request rejected"_ctv);
