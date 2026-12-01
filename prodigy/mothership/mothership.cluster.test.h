@@ -44,11 +44,31 @@ static inline bool mothershipTestClusterWorkspaceRootValid(const String& workspa
 static inline bool mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(const String& value)
 {
   if (value.empty()) return true;
-  String terminated = value;
-  in_addr address = {};
-  if (::inet_pton(AF_INET, terminated.c_str(), &address) != 1) return false;
-  const uint32_t host = ntohl(address.s_addr);
-  return (host & 0xffff0000u) == 0xc6120000u && (host & 0xffu) != 0 && (host & 0xffu) != 0xff;
+  // The original scalar spelling remains valid.  A comma-separated pair is
+  // canonical only when both members are distinct, ordered test-boundary
+  // hosts; this lets one Mothership policy own native and web preservation.
+  size_t start = 0;
+  uint32_t previous = 0;
+  uint32_t count = 0;
+  while (start < value.size())
+  {
+    size_t end = start;
+    while (end < value.size() && value[end] != ',') ++end;
+    const bool hasComma = end != value.size();
+    if (end == start || count == 2) return false;
+    String terminated;
+    terminated.assign(value.data() + start, end - start);
+    in_addr address = {};
+    if (::inet_pton(AF_INET, terminated.c_str(), &address) != 1) return false;
+    const uint32_t host = ntohl(address.s_addr);
+    if ((host & 0xffff0000u) != 0xc6120000u || (host & 0xffu) == 0 ||
+        (host & 0xffu) == 0xff || (count != 0 && host <= previous)) return false;
+    previous = host;
+    ++count;
+    if (!hasComma) return true;
+    start = end + 1;
+  }
+  return false;
 }
 
 static inline void mothershipResolveTestClusterControlSocketPath(const MothershipProdigyCluster& cluster, String& path)

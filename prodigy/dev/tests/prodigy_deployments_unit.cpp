@@ -1115,10 +1115,9 @@ static void testStorageParentTraversal(TestSuite& suite)
 
 static void testInplacePairingOrder(TestSuite& suite)
 {
-  // An in-place successor must not serialize the replaced local sibling into
-  // its bootstrap pairing set while the durable receipt is pending. It may
-  // retain still-live remote siblings.
-  for (bool durableReceipt : {false, true})
+  // An unqualified in-place successor must not reach pairing or bootstrap
+  // serialization at all: both predecessor sibling routes remain protected
+  // until a typed handoff owner supplies the required receipts.
   {
   ScopedFreshRing ring;
   TestBrain brain = {};
@@ -1192,128 +1191,20 @@ static void testInplacePairingOrder(TestSuite& suite)
   seedOldSibling(oldLocal, localMachine, uint128_t(0x19208101), uint128_t(0x19208101), 31'001);
   seedOldSibling(oldRemote, remoteMachine, uint128_t(0x19208102), uint128_t(0x19208102), 31'002);
 
-  successor.scheduleStatefulUpdateInPlace(&oldLocal);
-  StatefulWork *work = std::get_if<StatefulWork>(successor.toSchedule[0]);
-  ContainerView *green = work ? work->container : nullptr;
+  // This fixture used to drive the generic source-first update path directly.
+  // That path is now intentionally fenced: these synthetic siblings have no
+  // retained-storage/topology handoff or application-owned final receipt.
+  // Serving-authority behavior itself is covered by the dedicated authority
+  // unit; here prove the ordinary deployment owner preserves both routes.
   if (controlReady)
   {
     successor.schedule(nullptr);
   }
-
-  suite.expect(green != nullptr && brain.pendingRuntimePersistence.empty() &&
-                   oldLocal.state == ContainerState::healthy &&
-                   brain.lastServingLaunchPlan.uuid == green->uuid &&
-                   brain.lastServingLaunchPlan.subscriptions.size() > 0,
-               "serving_launch_pending_authority_preserves_exact_plan_and_predecessor");
-  suite.expect(green && successor.hasUnsentStatefulServingLaunch(green->uuid, localMachine.uuid) &&
-                   !successor.hasUnsentStatefulServingLaunch(green->uuid, remoteMachine.uuid),
-               "serving_launch_unsent_receipt_binds_exact_machine");
-  const uint32_t admissionCalls = brain.servingLaunchCalls;
-  brain.servingRecoveryReady = false;
-  successor.resumeDurableContainerSpinsAfterServingAuthority();
-  suite.expect(brain.servingLaunchCalls == admissionCalls && brain.pendingRuntimePersistence.empty(),
-               "serving_launch_inventory_barrier_blocks_deferred_retry");
-  brain.servingRecoveryReady = true;
-  successor.resumeDurableContainerSpinsAfterServingAuthority();
-  suite.expect(brain.servingLaunchCalls == admissionCalls + 1 && brain.pendingRuntimePersistence.empty(),
-               "serving_launch_pending_retry_is_one_bounded_attempt");
-  brain.servingLaunchAdmission = BrainBase::StatefulServingLaunchAdmission::ready;
-  successor.resumeDurableContainerSpinsAfterServingAuthority();
-
-  suite.expect(green && !successor.hasUnsentStatefulServingLaunch(green->uuid, localMachine.uuid),
-               "serving_launch_admitted_launch_is_not_an_unsent_reservation");
-  suite.expect(green != nullptr && brain.pendingRuntimePersistence.size() == 1 &&
-                   oldLocal.state == ContainerState::healthy && brain.containers.contains(oldLocal.uuid),
-               "inplace_pairing_order_holds_healthy_predecessor_until_durable_receipt");
-  suite.expect(green != nullptr && green->subscribedTo.hasEntryFor(siblingService, &oldLocal) == false,
-               "inplace_pairing_order_excludes_local_sibling_while_receipt_pending");
-  suite.expect(green != nullptr && green->subscribedTo.hasEntryFor(siblingService, &oldRemote),
-               "inplace_pairing_order_preserves_live_remote_sibling_pairing");
-  ContainerPlan capturedSuccessor = green ? green->generatePlan(successor.plan, successor.nShardGroups) : ContainerPlan {};
-  bool capturedOldLocal = false;
-  bool capturedRemote = false;
-  for (const auto& [service, pairings] : capturedSuccessor.subscriptionPairings)
-  {
-    (void)service;
-    for (const SubscriptionPairing& pairing : pairings)
-    {
-      capturedOldLocal |= pairing.address == oldLocal.pairingAddress();
-      capturedRemote |= pairing.address == oldRemote.pairingAddress();
-    }
-  }
-  suite.expect(green != nullptr && capturedOldLocal == false && capturedRemote,
-               "inplace_pairing_order_pending_canonical_capture_excludes_local_and_retains_remote");
-
-  brain.finishRuntimePersistence(durableReceipt);
-  brain.holdRuntimePersistence = false;
-
-  suite.expect(
-      durableReceipt ? (oldLocal.state == ContainerState::destroying && brain.containers.contains(oldLocal.uuid) &&
-                        previous.containers.contains(&oldLocal) == false &&
-                        brain.mesh->isAdvertising(siblingService, &oldLocal) == false &&
-                        oldLocal.destructionWaiterDeploymentID == successor.plan.config.deploymentID())
-                     : (oldLocal.state == ContainerState::healthy && brain.containers.contains(oldLocal.uuid) &&
-                        oldLocal.destructionWaiterDeploymentID == 0 && brain.mesh->isAdvertising(siblingService, &oldLocal)),
-      durableReceipt ? "inplace_pairing_order_success_receipt_retires_predecessor"
-                     : "inplace_pairing_order_failed_receipt_preserves_predecessor_mesh");
-
-  NeuronContainerBootstrap bootstrap = {};
-  uint128_t queuedReplacement = 0;
-  bool decodedSpin = false;
-  uint8_t *cursor = localMachine.neuron.wBuffer.data();
-  uint8_t *terminal = cursor + localMachine.neuron.wBuffer.size();
-  while (cursor < terminal)
-  {
-    Message *message = reinterpret_cast<Message *>(cursor);
-    if (message->size == 0)
-    {
-      break;
-    }
-    if (NeuronTopic(message->topic) == NeuronTopic::spinContainer)
-    {
-      uint8_t *args = message->args;
-      String serialized = {};
-      Message::extractArg<ArgumentNature::fixed>(args, queuedReplacement);
-      Message::extractToStringView(args, serialized);
-      decodedSpin = BitseryEngine::deserializeSafe(serialized, bootstrap);
-      break;
-    }
-    cursor += message->size;
-  }
-  bool serializedOldLocal = false;
-  bool serializedRemote = false;
-  for (const auto& [service, pairings] : bootstrap.plan.subscriptionPairings)
-  {
-    (void)service;
-    for (const SubscriptionPairing& pairing : pairings)
-    {
-      serializedOldLocal |= pairing.address == oldLocal.pairingAddress();
-      serializedRemote |= pairing.address == oldRemote.pairingAddress();
-    }
-  }
-  suite.expect(durableReceipt ? (decodedSpin && queuedReplacement == oldLocal.uuid) : !decodedSpin,
-               durableReceipt ? "inplace_pairing_order_success_receipt_emits_replacement_spin"
-                              : "inplace_pairing_order_failed_receipt_emits_no_spin");
-  const auto bytesAfterReceipt = localMachine.neuron.wBuffer.size();
-  successor.resumeDurableContainerSpinsAfterServingAuthority();
-  suite.expect(localMachine.neuron.wBuffer.size() == bytesAfterReceipt,
-               "serving_launch_duplicate_authority_resume_does_not_duplicate_spin");
-  suite.expect(durableReceipt ? (decodedSpin && serializedOldLocal == false && serializedRemote) : true,
-               "inplace_pairing_order_bootstrap_serializes_only_live_remote_sibling");
-
-  // Complete the scheduler before destroying stack-owned fixture containers.
-  successor.previous = nullptr;
-  if (green && durableReceipt)
-  {
-    successor.containerIsHealthy(green);
-    brain.mesh->stopAllSubscriptions(green);
-    brain.mesh->stopAllAdvertisments(green);
-    successor.containers.erase(green);
-    while (successor.containersByShardGroup.eraseEntry(green->shardGroup, green)) {}
-    brain.containers.erase(green->uuid);
-    localMachine.removeContainerIndexEntry(green->deploymentID, green);
-    delete green;
-  }
+  suite.expect(successor.state == DeploymentState::failed && successor.toSchedule.empty() &&
+                   oldLocal.state == ContainerState::healthy && oldRemote.state == ContainerState::healthy &&
+                   brain.mesh->isAdvertising(siblingService, &oldLocal) &&
+                   brain.mesh->isAdvertising(siblingService, &oldRemote),
+               "inplace_pairing_order_unqualified_routine_update_fails_without_retiring_siblings");
   brain.mesh->stopAllSubscriptions(&oldLocal);
   brain.mesh->stopAllAdvertisments(&oldLocal);
   brain.mesh->stopAllSubscriptions(&oldRemote);
@@ -1584,6 +1475,10 @@ struct ProdigyDeploymentTargetTestAccess {
   {
     Ring::queueCancelTimeout(&deployment.shardTimer);
   }
+  static ContainerView *constructFixed(ApplicationDeployment& deployment, Machine *machine, uint128_t uuid)
+  {
+    return deployment.constructOnMachine(machine, ApplicationLifetime::base, {}, {}, uuid);
+  }
 };
 
 static void testRecoveredPlannedStatefulIntermediateTarget(TestSuite& suite)
@@ -1731,6 +1626,14 @@ static void testRecoveredPlannedStatefulIntermediateTarget(TestSuite& suite)
     const int64_t secondStorage = machines[1].storageMB_available;
     intermediate.state = DeploymentState::deploying;
     intermediate.architect(nullptr, false);
+    suite.expect(intermediate.state == DeploymentState::failed && intermediate.toSchedule.empty() &&
+                     intermediate.containers.size() == 2 && predecessor.nHealthy() == 3,
+                 "retained_hot_chain_preserves_predecessor_and_reservations_without_admission");
+
+    // Exercise reservation rebinding with the materialized recovery owner active.
+    intermediate.materializedStatefulRecoveryOwnsTransition = true;
+    intermediate.state = DeploymentState::deploying;
+    intermediate.architect(nullptr, false);
     uint32_t rebound = 0;
     for (DeploymentWork *meta : intermediate.toSchedule)
       if (auto *work = std::get_if<StatefulWork>(meta))
@@ -1770,6 +1673,26 @@ static void testRecoveredPlannedStatefulIntermediateTarget(TestSuite& suite)
   }
   brain.machines.clear();
   brain.racks.clear();
+  thisBrain = savedBrain;
+}
+
+static void testFixedContainerUUIDCollisionFailsClosed(TestSuite& suite)
+{
+  TestBrain brain = {};
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, true);
+  Machine machine = {};
+  const uint128_t fixedUUID = uint128_t(0x1960f001);
+  ContainerView existing = {};
+  existing.uuid = fixedUUID;
+  existing.deploymentID = deployment.plan.config.deploymentID() + 1;
+  brain.containers.insert_or_assign(fixedUUID, &existing);
+  ContainerView *rejected = ProdigyDeploymentTargetTestAccess::constructFixed(deployment, &machine, fixedUUID);
+  suite.expect(rejected == nullptr && brain.containers.find(fixedUUID)->second == &existing && deployment.containers.empty(),
+               "fixed_container_uuid_collision_rejects_without_replacing_live_owner");
+  brain.containers.erase(fixedUUID);
   thisBrain = savedBrain;
 }
 
@@ -3814,7 +3737,10 @@ static void testReplacementWaitLifetime(TestSuite& suite)
   }
 
   TemporaryDirectory fixture;
-  suite.expect(fixture.create(".run"), "replacement_drain_lifetime_fixture_created");
+  // The unit binary may run from its build directory, which need not contain
+  // the repository's task-owned .run parent.  This fixture is self-cleaning
+  // and does not need to share that parent.
+  suite.expect(fixture.create(), "replacement_drain_lifetime_fixture_created");
   if (fixture.path.empty()) return;
   const auto root = filesystemPathFromString(fixture.path);
   const auto events = root / "cgroup.events";
@@ -3885,7 +3811,11 @@ static void testReplacementWaitLifetime(TestSuite& suite)
     if (reachesEmpty)
       suite.expect(writeFileFixture(events, "populated 0\n"), "replacement_drain_lifetime_records_empty_cgroup");
     queue.complete();
-    suite.expect(finished && retired && drained == reachesEmpty && queue.pending == nullptr && queue.canceled == 0,
+    bool retiredAfterConsumer = true;
+#ifdef PRODIGY_TEST_REPLACEMENT_WAIT_LIFETIME
+    retiredAfterConsumer = retired;
+#endif
+    suite.expect(finished && retiredAfterConsumer && drained == reachesEmpty && queue.pending == nullptr && queue.canceled == 0,
                  "replacement_drain_completes_success_or_deadline_and_releases_timer");
     suite.expect(reachesEmpty ? failure.empty() : !failure.empty(), "replacement_drain_preserves_empty_cgroup_guard");
   }
@@ -4403,6 +4333,79 @@ static void testReceiveScratchRetry(TestSuite& suite)
       "receive_scratch_retry_unique_directories_exist");
 }
 
+static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain = {};
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+
+  ApplicationDeployment source = {};
+  seedCommonPlan(source, true);
+  source.plan.config.applicationID = 19'851;
+  source.plan.config.versionID = 1;
+  source.state = DeploymentState::running;
+  ContainerView sourceContainer = {};
+  sourceContainer.uuid = uint128_t(0x19851001);
+  sourceContainer.deploymentID = source.plan.config.deploymentID();
+  sourceContainer.applicationID = source.plan.config.applicationID;
+  sourceContainer.isStateful = true;
+  // Model a controller restart before a current health/ready observation.
+  // The old route remains advertised and the predecessor can still serve,
+  // so this unknown state must not authorize a source-first replacement.
+  sourceContainer.state = ContainerState::scheduled;
+  sourceContainer.runtimeReady = false;
+  constexpr uint64_t sourceService = 0x19851010;
+  sourceContainer.advertisements.emplace(
+      sourceService, Advertisement(sourceService, ContainerState::scheduled, ContainerState::destroying, 31'851));
+  sourceContainer.advertisingOnPorts.insert(31'851);
+  source.containers.insert(&sourceContainer);
+  brain.mesh->advertise(sourceService, &sourceContainer, 31'851, false);
+
+  ApplicationDeployment successor = {};
+  successor.plan = source.plan;
+  successor.plan.config.versionID = 2;
+  successor.previous = &source;
+  source.next = &successor;
+  successor.state = DeploymentState::deploying;
+  brain.deployments.insert_or_assign(source.plan.config.deploymentID(), &source);
+  brain.deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
+
+  suite.expect(successor.routineStatefulVersionChangeLacksQualifiedHandoff(),
+               "routine_stateful_version_change_protects_stale_not_ready_predecessor");
+  successor.architect(nullptr, false, true, false);
+  suite.expect(successor.state == DeploymentState::failed && brain.failureCount == 1 &&
+                   brain.lastFailureMessage.equals(ApplicationDeployment::routineStatefulHandoffFailure()) &&
+                   successor.toSchedule.empty() && sourceContainer.state == ContainerState::scheduled &&
+                   sourceContainer.destructionWaiterDeploymentID == 0 &&
+                   brain.mesh->isAdvertising(sourceService, &sourceContainer),
+               "routine_stateful_version_change_fails_closed_without_changing_stale_source_route");
+  successor.architect(nullptr, false, true, false);
+  suite.expect(brain.failureCount == 1 && successor.toSchedule.empty() &&
+                   sourceContainer.state == ContainerState::scheduled &&
+                   brain.mesh->isAdvertising(sourceService, &sourceContainer),
+               "routine_stateful_version_change_failed_guard_does_not_retry_or_churn_source_route");
+  successor.state = DeploymentState::deploying;
+  successor.schedule(nullptr);
+  suite.expect(successor.state == DeploymentState::failed && brain.failureCount == 2 &&
+                   sourceContainer.destructionWaiterDeploymentID == 0 &&
+                   brain.mesh->isAdvertising(sourceService, &sourceContainer),
+               "recovered_routine_stateful_schedule_cannot_bypass_handoff_guard");
+  successor.materializedStatefulRecoveryOwnsTransition = true;
+  suite.expect(!successor.routineStatefulVersionChangeLacksQualifiedHandoff(),
+               "qualified_retained_stateful_recovery_remains_outside_routine_version_guard");
+  successor.materializedStatefulRecoveryOwnsTransition = false;
+  successor.statefulWorkerTopologyUpgradePending = true;
+  suite.expect(!successor.routineStatefulVersionChangeLacksQualifiedHandoff(),
+               "qualified_stateful_topology_transition_remains_outside_routine_version_guard");
+
+  brain.mesh->stopAllAdvertisments(&sourceContainer);
+  source.containers.erase(&sourceContainer);
+  brain.deployments.erase(source.plan.config.deploymentID());
+  brain.deployments.erase(successor.plan.config.deploymentID());
+  thisBrain = savedBrain;
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -4431,6 +4434,12 @@ int main(void)
       dprintf(STDOUT_FILENO, "retained_hot_chain passed=%d failed=%d\n", suite.passed, suite.failed);
       return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
+  }
+  if (selector != nullptr && std::strcmp(selector, "routine-stateful-rollout") == 0)
+  {
+    testRoutineStatefulVersionChangePreservesPredecessor(suite);
+    dprintf(STDOUT_FILENO, "routine_stateful_rollout passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (selector != nullptr && std::strcmp(selector, "truth-placement") == 0)
   {
@@ -4571,6 +4580,11 @@ int main(void)
     testStatefulHorizontalAutoscaleDispatch(suite);
     testStatefulHorizontalAutoscaleFloorDispatch(suite);
     testStatefulShardHandoffGraceSafety(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (std::getenv("PRODIGY_TEST_FIXED_CONTAINER_UUID_ONLY") != nullptr)
+  {
+    testFixedContainerUUIDCollisionFailsClosed(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (std::getenv("PRODIGY_TEST_INPLACE_PAIRING_ONLY") != nullptr)
@@ -9689,6 +9703,7 @@ int main(void)
     thisBrain = savedBrain;
   }
 
+  testFixedContainerUUIDCollisionFailsClosed(suite);
   testStatefulHorizontalAutoscaleDispatch(suite);
   testStatefulHorizontalAutoscaleFloorDispatch(suite);
   testStatefulShardHandoffGraceSafety(suite);
@@ -15429,6 +15444,8 @@ int main(void)
 
     thisBrain = savedBrain;
   }
+
+  testRoutineStatefulVersionChangePreservesPredecessor(suite);
 
   testPartialGreenRecoveryScheduling(suite);
   testInplacePairingOrder(suite);

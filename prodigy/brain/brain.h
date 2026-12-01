@@ -12954,8 +12954,18 @@ public:
     return true;
   }
 
-  bool containerRetirementAuthorityAcknowledged() const
+  bool containerRetirementAuthorityAcknowledged(uint32_t *acknowledgedPeers = nullptr,
+                                                uint32_t *requiredPeers = nullptr) const
   {
+    if (acknowledgedPeers != nullptr) *acknowledgedPeers = 0;
+    if (requiredPeers != nullptr) *requiredPeers = 0;
+    ClusterTopology topology = {};
+    if (!loadAuthoritativeClusterTopology(topology)) return false;
+    if (requiredPeers != nullptr)
+    {
+      for (const ClusterMachine& member : topology.machines)
+        if (member.isBrain && !clusterMachineMatchesThisBrain(member)) ++*requiredPeers;
+    }
     if (!statefulTopologyRetirementPeersCapable() ||
         (!masterAuthorityRuntimeState.statefulServingAuthorities.empty() && !statefulServingPeersCapable())) return false;
     ProdigyContainerRetirementJournal retirementJournal = {};
@@ -12963,15 +12973,21 @@ public:
         (!retirementJournal.pairedSourceFences.empty() && !pairedSourceRetirementPeersCapable()) ||
         (retirementJournal.version >= ProdigyContainerRetirementJournal::qualificationVersion && !qualificationCancellationPeersCapable())) return false;
     String serialized, digest;
-    ClusterTopology topology = {};
-    if (!serializeCurrentMasterAuthorityTransition(serialized, digest) ||
-        !loadAuthoritativeClusterTopology(topology)) return false;
+    if (!serializeCurrentMasterAuthorityTransition(serialized, digest)) return false;
+    bool allAcknowledged = true;
     for (const ClusterMachine& member : topology.machines)
     {
       if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
-      if (!peerHasAcknowledgedCurrentMasterAuthority(brainPeerForTopologyMember(member), digest)) return false;
+      if (peerHasAcknowledgedCurrentMasterAuthority(brainPeerForTopologyMember(member), digest))
+      {
+        if (acknowledgedPeers != nullptr) ++*acknowledgedPeers;
+      }
+      else
+      {
+        allAcknowledged = false;
+      }
     }
-    return true;
+    return allAcknowledged;
   }
 
   bool statefulTopologyRetirementSettled(uint64_t deploymentID, uint64_t operationID) const override
@@ -13282,7 +13298,6 @@ public:
     const bool stateful = owner != deployments.end() && owner->second && owner->second->plan.isStateful &&
         statefulDataAuthorityPeersCapable() &&
         desired.mode == StatefulDataAuthorityMode::retainedSource &&
-        desired.writeOwnerClusterUUID == desired.targetClusterUUID &&
         prodigyStatefulDataAuthoritySourceNonwriter(desired) && desired.operationUUID == request.operationID &&
         desired.sourceClusterUUID == request.sourceClusterUUID && desired.targetClusterUUID == request.targetClusterUUID;
     if (owner == deployments.end() || owner->second == nullptr ||
@@ -13518,13 +13533,16 @@ public:
         if (deployment == nullptr || !deployment->statefulWorkerTopologyUpgradePending) continue;
         ProdigyContainerRetirementJournal journal = {};
         const bool journalValid = decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal);
-        traceContainerRetirement("retirement progress deployment=%llu phase=%u rollbackEligible=%u activation=%u durable=%u generation=%llu durableGeneration=%llu peersAcknowledged=%u journalValid=%u entries=%zu\n",
+        uint32_t acknowledgedPeers = 0;
+        uint32_t requiredPeers = 0;
+        const bool peersAcknowledged = containerRetirementAuthorityAcknowledged(&acknowledgedPeers, &requiredPeers);
+        traceContainerRetirement("retirement progress deployment=%llu phase=%u rollbackEligible=%u activation=%u durable=%u generation=%llu durableGeneration=%llu peersAcknowledged=%u peerAcks=%u/%u journalValid=%u entries=%zu\n",
             (unsigned long long)id, unsigned(deployment->statefulWorkerTopologyUpgradePhase),
             unsigned(deployment->statefulWorkerTopologyUpgradeRollbackEligible()),
             unsigned(statefulTopologyRetirementActivationEnabled()), unsigned(masterAuthorityRuntimeStateDurable),
             (unsigned long long)masterAuthorityRuntimeState.generation,
             (unsigned long long)durableMasterAuthorityRuntimeStateGeneration,
-            unsigned(containerRetirementAuthorityAcknowledged()), unsigned(journalValid), size_t(journal.intents.size()));
+            unsigned(peersAcknowledged), unsigned(acknowledgedPeers), unsigned(requiredPeers), unsigned(journalValid), size_t(journal.intents.size()));
       }
     }
     // Paired stateless source retirements share this durable owner but do not

@@ -38,6 +38,25 @@ static String digest(char value)
   return result;
 }
 
+static bool enableCrossClusterFixtureCluster(MothershipClusterRegistry& registry, uint128_t uuid,
+                                             String& failure)
+{
+  MothershipProdigyCluster cluster = {};
+  cluster.name.snprintf<"cross-cluster-fixture-{itoh}"_ctv>(uuid); cluster.clusterUUID = uuid;
+  cluster.deploymentMode = MothershipClusterDeploymentMode::test;
+  cluster.architecture = nametagCurrentBuildMachineArchitecture();
+  cluster.test.specified = true; cluster.test.workspaceRoot.snprintf<"/tmp/prodigy-cross-cluster-fixture-{itoh}"_ctv>(uuid);
+  cluster.test.machineCount = 1; cluster.test.enableFakeIpv4Boundary = false;
+  cluster.nBrains = 1; cluster.includeLocalMachine = false; cluster.topology.version = 1;
+  ClusterMachine machine = {}; machine.uuid = uuid + 0x10000; machine.isBrain = true;
+  machine.kind = MachineConfig::MachineKind::vm; machine.backing = ClusterMachineBacking::owned;
+  machine.lifetime = MachineLifetime::owned; cluster.topology.machines.push_back(machine);
+  MothershipProdigyCluster stored = {}; bool resumed = false;
+  return registry.createCluster(cluster, &stored, &failure) &&
+      registry.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled,
+                                          stored, resumed, &failure);
+}
+
 static ProdigyLocalCousinServicePermission validLocalCousinPermission(bool accepted = true)
 {
   ProdigyLocalCousinServicePermission permission = {};
@@ -1845,6 +1864,9 @@ int main(void)
                 "route_brain_response_rejects_wrong_half_cluster_when_unqualified");
   {
     MothershipClusterRegistry registry {String(directory)};
+    suite.require(enableCrossClusterFixtureCluster(registry, route.sourceClusterUUID, failure) &&
+                  enableCrossClusterFixtureCluster(registry, route.destinationClusterUUID, failure),
+                  "registry_fixture_explicitly_opts_both_clusters_into_intercluster_work");
     suite.require(!registry.recordCousinRoute(legacyRoute, recorded, resumed, &failure),
                   "registry_rejects_new_legacy_route_admission");
     suite.require(registry.recordCousinRoute(route, recorded, resumed, &failure), "registry_writes_initial_route");
@@ -2084,6 +2106,9 @@ int main(void)
   bool pairResumed = false;
   {
     MothershipClusterRegistry pairRegistry {String(pairDirectory)};
+    suite.require(enableCrossClusterFixtureCluster(pairRegistry, pairIntent.firstClusterUUID, failure) &&
+                  enableCrossClusterFixtureCluster(pairRegistry, pairIntent.secondClusterUUID, failure),
+                  "pair_enrollment_fixture_explicitly_opts_both_clusters_into_intercluster_work");
     suite.require(pairRegistry.recordClusterPairEnrollmentIntent(pairIntent, pairIntent, pairResumed, &failure) && !pairResumed &&
                   pairIntent.pairUUID != 0 && mothershipClusterPairEnrollmentIntentRootValid(pairIntent),
                   "pair_enrollment_registry_alias_safe_initial_private_intent");
@@ -2465,6 +2490,9 @@ int main(void)
   bool legacyResumed = false;
   {
     MothershipClusterRegistry pairRegistry {String(legacyPairDirectory)};
+    suite.require(enableCrossClusterFixtureCluster(pairRegistry, legacyIntent.firstClusterUUID, failure) &&
+                  enableCrossClusterFixtureCluster(pairRegistry, legacyIntent.secondClusterUUID, failure),
+                  "legacy_pair_fixture_explicitly_opts_both_clusters_into_intercluster_work");
     suite.require(pairRegistry.recordClusterPairEnrollmentIntent(legacyIntent, legacyRecorded, legacyResumed, &failure) && !legacyResumed &&
                   legacyRecorded.protocolVersion == 1,
                   "pair_control_boundary_persists_legacy_v1_enrollment_wire");

@@ -14177,7 +14177,7 @@ private:
         loadClusterForScopedMutation("configureTestClusterPublicIngressSource", identity, cluster, failure) &&
         cluster.deploymentMode == MothershipClusterDeploymentMode::test && cluster.test.enableFakeIpv4Boundary;
     if (!valid) {
-      if (failure.empty()) failure.assign("usage: configureTestClusterPublicIngressSource [name|clusterUUID] [198.18.x.y|--disable]; requires test fake IPv4 boundary"_ctv);
+      if (failure.empty()) failure.assign("usage: configureTestClusterPublicIngressSource [name|clusterUUID] [198.18.x.y[,198.18.x.y]|--disable]; requires test fake IPv4 boundary"_ctv);
       basics_log("configureTestClusterPublicIngressSource success=0 identity=%s failure=%s\n", identity.c_str(), failure.c_str()); exit(EXIT_FAILURE);
     }
     if (requested == "--disable"_ctv) requested.clear();
@@ -22009,6 +22009,7 @@ LOCAL_RUNTIME
       auto registry = openClusterRegistry();
       valid = registry.getClusterByIdentity(String(argv[2]), source, &failure) &&
           registry.getClusterByIdentity(String(argv[5]), target, &failure) &&
+          registry.crossClusterActiveAuthorized(source.clusterUUID, target.clusterUUID, &failure) &&
           registry.loadUsableCousinRoute(request.routeUUID, Time::now<TimeResolution::ms>(), route, &failure) &&
           registry.loadCurrentCousinRouteApplyReceipt(route.routeUUID, CousinRouteHalf::source,
                                                        routeSourceReceipt, &failure) &&
@@ -31336,6 +31337,39 @@ LOCAL_RUNTIME
     return true;
   }
 
+  void runClusterMode(int argc, char *argv[])
+  {
+    if (argc != 1 && argc != 3) {
+      basics_log("usage: clusterMode CLUSTER [single-cluster|multi-cluster EXPECTED_GENERATION]\n");
+      exit(EXIT_FAILURE);
+    }
+    auto registry = openClusterRegistry();
+    MothershipProdigyCluster cluster;
+    String failure;
+    bool valid = false, resumed = false;
+    if (argc == 1) {
+      valid = registry.getClusterByIdentity(String(argv[0]), cluster, &failure);
+    } else {
+      const String mode(argv[1]);
+      uint64_t generation = 0;
+      valid = (mode == "single-cluster"_ctv || mode == "multi-cluster"_ctv) &&
+          mothershipParseUnsignedArgument(argv[2], UINT64_MAX, generation);
+      if (valid) {
+        const auto requested = mode == "multi-cluster"_ctv ? MothershipCrossClusterMode::enabled :
+            MothershipCrossClusterMode::disabled;
+        valid = registry.setClusterCrossClusterMode(String(argv[0]), generation, requested, cluster, resumed, &failure);
+      } else failure.assign("invalid cluster mode or expected generation"_ctv);
+    }
+    if (valid) {
+      basics_log("clusterMode cluster=%s mode=%s generation=%llu resumed=%u\n", cluster.name.c_str(),
+          cluster.crossClusterMode == MothershipCrossClusterMode::enabled ? "multi-cluster" : "single-cluster",
+          (unsigned long long)cluster.crossClusterModeGeneration, unsigned(resumed));
+    } else {
+      basics_log("clusterMode failed: %s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+  }
+
   void runEnrollClusterPair(int argc, char *argv[])
   {
     String failure = {};
@@ -31355,6 +31389,7 @@ LOCAL_RUNTIME
               requestedFirst.internalTransportProfile == MothershipInternalTransportProfile::aegisX25519V1 &&
               requestedSecond.internalTransportProfile == MothershipInternalTransportProfile::aegisX25519V1;
       if (!valid && failure.empty()) failure.assign("cluster pair enrollment requires two distinct aegis-x25519-v1 clusters"_ctv);
+      if (valid) valid = registry.crossClusterActiveAuthorized(requestedFirst.clusterUUID, requestedSecond.clusterUUID, &failure);
       if (valid)
       {
         String loadFailure = {};
@@ -31769,6 +31804,8 @@ LOCAL_RUNTIME
       firstID.assignItoh(intent.firstClusterUUID); secondID.assignItoh(intent.secondClusterUUID);
       if (valid) valid = registry.getClusterByIdentity(firstID, first, &failure) &&
                          registry.getClusterByIdentity(secondID, second, &failure);
+      if (valid && action == "request"_ctv)
+        valid = registry.crossClusterActiveAuthorized(first.clusterUUID, second.clusterUUID, &failure);
     }
     auto bindResponse = [&](bool firstSide, const ProdigyClusterPairEpochRotateResponse& response) {
       const uint128_t local = firstSide ? intent.firstClusterUUID : intent.secondClusterUUID;
@@ -31875,6 +31912,10 @@ LOCAL_RUNTIME
           unsigned(member.allMasters || selected == &member));
     }
     if (seedDetails) {
+      const uint32_t configuredOtherBrains = cluster.nBrains > 0 ? cluster.nBrains - 1 : 0;
+      basics_log("deploymentIdentityArtifactAcknowledgements deploymentID=%llu acknowledgedBrains=%u configuredOtherBrains=%u configuredCountKnown=%u\n",
+          (unsigned long long)report.deploymentID, unsigned(report.acknowledgedPeerCount),
+          unsigned(configuredOtherBrains), unsigned(cluster.nBrains > 0));
       String serializedReport, reportSHA256, reportHex;
       const bool serialized = BitseryEngine::serialize(serializedReport, report) &&
           prodigyComputeSHA256Hex(serializedReport, reportSHA256, nullptr);
@@ -31942,6 +31983,11 @@ LOCAL_RUNTIME
         valid = false;
         failure.assign("counterpart observation requires a qualified active source permission for this slot"_ctv);
       }
+    }
+    if (valid) {
+      auto registry = openClusterRegistry();
+      valid = registry.crossClusterActiveAuthorized(permission.permission.localClusterUUID,
+          permission.permission.peerClusterUUID, &failure);
     }
     if (valid) {
       valid = requestTopicRoundTrip(MothershipTopic::pullCousinCounterparts, query, response, failure);
@@ -32072,6 +32118,13 @@ LOCAL_RUNTIME
                         ProdigyCousinRouteResponse& destinationResponse,
                         String& failure)
   {
+    {
+      auto registry = openClusterRegistry();
+      const bool authorized = cousinRouteTerminal(route)
+          ? registry.crossClusterCleanupAuthorized(route.sourceClusterUUID, route.destinationClusterUUID, &failure)
+          : registry.crossClusterActiveAuthorized(route.sourceClusterUUID, route.destinationClusterUUID, &failure);
+      if (!authorized) return false;
+    }
     if (!applyCousinRouteSide(source, route, CousinRouteHalf::source, sourceResponse, failure)) return false;
     const char *interrupt = std::getenv("PRODIGY_MOTHERSHIP_TEST_COUSIN_ROUTE_INTERRUPT_AFTER_SOURCE");
     if (interrupt != nullptr && std::strcmp(interrupt, "1") == 0 &&
@@ -32415,7 +32468,8 @@ LOCAL_RUNTIME
             firstID.assignItoh(intent.firstClusterUUID); secondID.assignItoh(intent.secondClusterUUID);
             valid = intent.firstQualified && intent.secondQualified &&
                 registry.getClusterByIdentity(firstID, first, &failure) &&
-                registry.getClusterByIdentity(secondID, second, &failure);
+                registry.getClusterByIdentity(secondID, second, &failure) &&
+                registry.crossClusterActiveAuthorized(intent.firstClusterUUID, intent.secondClusterUUID, &failure);
             if (valid && configureIPv6Pair) {
               MothershipPublicIPv6FleetPool pool = {}; IPPrefix firstPrefix = {}, secondPrefix = {};
               MothershipDelegatedPublicIPv6Origin firstOrigin = {}, secondOrigin = {};
@@ -32653,6 +32707,12 @@ LOCAL_RUNTIME
         permission.generation = 2;
         permission.acceptedAuthorityGeneration = 0;
       } else failure.assign("cousin permission not found"_ctv);
+    }
+    if (valid && action != "query"_ctv) {
+      auto registry = openClusterRegistry();
+      valid = action == "revoke"_ctv
+          ? registry.crossClusterCleanupAuthorized(permission.localClusterUUID, permission.peerClusterUUID, &failure)
+          : registry.crossClusterActiveAuthorized(permission.localClusterUUID, permission.peerClusterUUID, &failure);
     }
     if (valid && action != "query"_ctv) {
       ProdigyLocalCousinServicePermissionRequest request;
@@ -41102,6 +41162,7 @@ public:
         {"captureBrainState",               &Mothership::runCaptureBrainState              },
         {"captureBrainStateLocal",          &Mothership::runCaptureBrainStateLocal         },
         {"checkClusterProviderPlan",        &Mothership::runCheckClusterProviderPlan       },
+        {"clusterMode",                     &Mothership::runClusterMode                    },
         {"clusterReport",                   &Mothership::runClusterReport                  },
         {"compareDeploymentPlan",           &Mothership::runCompareDeploymentPlan          },
         {"configureGlobalSingleWriterGroup",             &Mothership::configureGlobalSingleWriterGroup                },
@@ -41463,6 +41524,7 @@ int main(int argc, char *argv[])
     message.append("\treads a versioned Brain admission report and records an immutable no-dispatch compatibility decision\n");
     message.append("updateProdigy [target: local|clusterName|clusterUUID] [approved bundle] [operationID canonical hex] [--brain-concurrency 1|2] [--accept-active-workload-interruption]\n");
     message.append("\tdispatches only an approved retained snapshot through the typed Brain-side operation binding\n");
+    message.append("clusterMode CLUSTER [single-cluster|multi-cluster EXPECTED_GENERATION]\n");
     message.append("inspectUpgradeBundle [path to prodigy binary or bundle]\n");
     message.append("\tread-only: verifies the approved flat bundle and prints its embedded upgrade compatibility policy\n");
     message.append("reserveApplicationID [target: local|clusterName|clusterUUID] [json|-|@path]\n");

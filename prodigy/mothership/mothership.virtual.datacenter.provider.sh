@@ -329,14 +329,71 @@ valid_workspace()
    [[ "${canonical}" == "$1" && "$1" == /*/* && "$1" != */ ]]
 }
 
+vdc_interface_suffix()
+{
+   [[ "$#" -eq 1 && "$1" =~ ^[1-9][0-9]*$ ]] || return 2
+   # Bash's negative slice is empty when the value is shorter than the offset.
+   # Retain a short identity in full so it cannot collapse to the shared vdh/vdp
+   # names used by legacy provider instances.
+   if [[ "${#1}" -le 8 ]]
+   then
+      printf '%s\n' "$1"
+   else
+      printf '%s\n' "${1: -8}"
+   fi
+}
+
+vdc_boundary_pair_owned()
+{
+   [[ "$#" -eq 3 ]] || return 2
+   local runtime="$1" host_edge="$2" parent_edge="$3" parent_ns="pvd-p-${1}"
+   local host_link peer_link
+   [[ "$runtime" =~ ^[1-9][0-9]*$ && -e "/run/netns/${parent_ns}" ]] || return 1
+   host_link="$(ip -d -j link show dev "$host_edge")" || return 1
+   peer_link="$(ip netns exec "$parent_ns" ip -d -j link show dev "$parent_edge")" || return 1
+   python3 - "$host_link" "$peer_link" <<'PY'
+import json
+import sys
+
+try:
+    host, = json.loads(sys.argv[1])
+    peer, = json.loads(sys.argv[2])
+    owned = (host['linkinfo']['info_kind'] == peer['linkinfo']['info_kind'] == 'veth'
+             and host['ifindex'] == peer['link_index'] and host['link_index'] == peer['ifindex'])
+except (KeyError, TypeError, ValueError):
+    owned = False
+raise SystemExit(0 if owned else 1)
+PY
+}
+
+vdc_resolve_owned_boundary()
+{
+   [[ "$#" -eq 3 ]] || return 2
+   local runtime="$1" host_variable="$2" parent_variable="$3" suffix="" candidate_host="" candidate_parent=""
+   suffix="$(vdc_interface_suffix "$runtime")" || return 2
+   candidate_host="vdh${suffix}"
+   candidate_parent="vdp${suffix}"
+   if ! vdc_boundary_pair_owned "$runtime" "$candidate_host" "$candidate_parent"
+   then
+      # Older providers used bare vdh/vdp when their identity was shorter than
+      # eight digits.  Retain removal/configuration compatibility only after
+      # proving that those interfaces pair with this exact runtime namespace.
+      [[ "${#runtime}" -le 8 ]] || return 1
+      candidate_host=vdh
+      candidate_parent=vdp
+      vdc_boundary_pair_owned "$runtime" "$candidate_host" "$candidate_parent" || return 1
+   fi
+   printf -v "$host_variable" '%s' "$candidate_host"
+   printf -v "$parent_variable" '%s' "$candidate_parent"
+}
+
 disable_owned_boundary_host_tx_checksum()
 {
-   local runtime="$1" parent_ns="$2" suffix="${1: -8}" host_ifindex host_iflink parent_ifindex parent_iflink
-   local host_edge="vdh${suffix}" parent_edge="vdp${suffix}"
+   local runtime="$1" parent_ns="$2" host_ifindex host_iflink parent_ifindex parent_iflink
+   local host_edge="" parent_edge=""
    [[ "$runtime" =~ ^[1-9][0-9]*$ && "$parent_ns" == "pvd-p-${runtime}" ]] || return 2
+   vdc_resolve_owned_boundary "$runtime" host_edge parent_edge || return 1
    command -v ethtool >/dev/null && command -v ip >/dev/null || return 1
-   ip -d -j link show dev "$host_edge" | python3 -c 'import json,sys; x=json.load(sys.stdin); assert len(x)==1 and x[0]["linkinfo"]["info_kind"]=="veth"'
-   ip netns exec "$parent_ns" ip -d -j link show dev "$parent_edge" | python3 -c 'import json,sys; x=json.load(sys.stdin); assert len(x)==1 and x[0]["linkinfo"]["info_kind"]=="veth"'
    host_ifindex="$(<"/sys/class/net/${host_edge}/ifindex")"; host_iflink="$(<"/sys/class/net/${host_edge}/iflink")"
    parent_ifindex="$(ip netns exec "$parent_ns" cat "/sys/class/net/${parent_edge}/ifindex")"
    parent_iflink="$(ip netns exec "$parent_ns" cat "/sys/class/net/${parent_edge}/iflink")"
@@ -510,7 +567,12 @@ restore_cgroup_scope_if_idle()
    if [[ -n "${1:-}" ]]
    then
       cgroup_scope="$1"
-      [[ ( "${cgroup_scope}" == /sys/fs/cgroup || "${cgroup_scope}" == /sys/fs/cgroup/* ) && -d "${cgroup_scope}" ]] || return 1
+      [[ "${cgroup_scope}" == /sys/fs/cgroup || "${cgroup_scope}" == /sys/fs/cgroup/* ]] || return 1
+      # Killing the final owned VDC cgroup can make systemd remove its empty
+      # service scope before this best-effort delegation restoration runs.
+      # Absence is therefore already-clean, but an existing invalid scope must
+      # retain the normal failure behavior below.
+      [[ -d "${cgroup_scope}" ]] || return 0
       cgroup_control="${cgroup_scope}/prodigy-vdc-control"
       cgroup_lock="/run/prodigy-vdc-cgroup-$(stat -Lc %i "${cgroup_scope}").lock"
    else
@@ -737,13 +799,16 @@ fault_datacenter()
    return 1
 }
 
-# One selected fake-public listener keeps its peer address in both directions.
+# One or two selected fake-public listeners keep their peer addresses in both
+# directions.  The scalar form remains accepted for existing callers.
 # This runs in the retained provider's mount namespace, including its netns handles.
 public_ingress_policy()
 {
    [[ "$#" -eq 4 ]] || return 2
    local workspace="$1" runtime="$2" previous="$3" selected="$4"
-   python3 - "${workspace}" "${runtime}" "${previous}" "${selected}" "vdh${runtime: -8}" "vdp${runtime: -8}" <<'PUBLIC_INGRESS_POLICY'
+   local host_edge="" parent_edge=""
+   vdc_resolve_owned_boundary "${runtime}" host_edge parent_edge || return 1
+   python3 - "${workspace}" "${runtime}" "${previous}" "${selected}" "${host_edge}" "${parent_edge}" <<'PUBLIC_INGRESS_POLICY'
 import ipaddress, json, os, pathlib, shlex, subprocess, sys
 workspace, runtime, previous, selected, edge, parent_edge = sys.argv[1:]
 parent = 'pvd-p-' + runtime
@@ -757,8 +822,17 @@ def run(*args, data=None):
     if result.returncode: raise RuntimeError(f'{shlex.join(args)} failed: {result.stderr.strip()}')
     return result.stdout
 def load(*args): return json.loads(run(*args))
-for address in (previous, selected):
-    require(not address or (str(ipaddress.IPv4Address(address)) == address and address.startswith('198.18.') and 0 < int(address.split('.')[-1]) < 255), 'invalid selected listener')
+def addresses(value):
+    if not value: return []
+    result = value.split(',')
+    require(1 <= len(result) <= 2 and len(set(result)) == len(result), 'invalid selected listener list')
+    numeric = []
+    for address in result:
+        require(str(ipaddress.IPv4Address(address)) == address and address.startswith('198.18.') and 0 < int(address.split('.')[-1]) < 255, 'invalid selected listener')
+        numeric.append(int(ipaddress.IPv4Address(address)))
+    require(numeric == sorted(numeric), 'selected listener list is not canonical')
+    return result
+previous_addresses, selected_addresses = addresses(previous), addresses(selected)
 require(runtime.isdigit() and int(runtime) > 1, 'invalid runtime identity')
 require(not receipt.is_symlink(), 'policy receipt is a symlink')
 require((receipt.read_text().strip() if receipt.exists() else '') == previous, 'persisted provider policy differs')
@@ -776,60 +850,89 @@ generic = ['!', '-s', '172.31.0.0/30', '-d', '198.18.0.0/16', '-o', edge, '-j', 
 run(*base, '-C', 'POSTROUTING', *generic)
 def rule(address, protocol):
     return ['!', '-s', '172.31.0.0/30', '-d', address+'/32', '-o', edge, '-p', protocol, '-m', protocol, '--dport', '443', '-m', 'comment', '--comment', tag, '-j', 'ACCEPT']
-def audit(address):
+def audit(addresses):
     nat = [shlex.split(line) for line in run(*base, '-S', 'POSTROUTING').splitlines()]
     owned = [line for line in nat if tag in line]
-    expected = [['-A', 'POSTROUTING', *rule(address, p)] for p in ('tcp', 'udp')] if address else []
+    expected = [['-A', 'POSTROUTING', *rule(address, p)] for address in addresses for p in ('tcp', 'udp')]
     require(sorted(owned) == sorted(expected), 'owned ingress NAT rules differ')
-    if address:
+    if addresses:
         generic_index = next(i for i, line in enumerate(nat) if line == ['-A', 'POSTROUTING', *generic])
         require(all(nat.index(line) < generic_index for line in owned), 'ingress exemption follows generic SNAT')
-    all_rows = load(*prefix, 'tc', '-j', 'filter', 'show', 'dev', parent_edge, 'egress', 'pref', '100')
-    require(all(f.get('kind') == 'flower' for f in all_rows) and (bool(address) or not all_rows), 'reply filter preference is occupied')
-    rows = [f for f in all_rows if f.get('options', {}).get('handle') is not None]
-    require(len(rows) == (2 if address else 0), 'owned reply filter count differs')
-    for f in rows:
-        opt = f.get('options', {}); keys = opt.get('keys', {}); handle = int(str(opt.get('handle')), 0)
-        require(f.get('kind') == 'flower' and f.get('protocol') == 'ip' and handle in (1, 2), 'reply filter owner differs')
-        require(str(ipaddress.ip_interface(keys.get('src_ip', '0.0.0.0')).ip) == address and keys.get('ip_proto') == ('tcp' if handle == 1 else 'udp') and int(keys.get('src_port', 0)) == 443, 'reply filter selector differs')
-        require(set(keys) <= {'eth_type', 'ip_proto', 'src_ip', 'src_port'}, 'reply filter has unexpected selectors')
-        require(len(opt.get('actions', [])) == 1 and opt['actions'][0].get('kind') == 'gact' and opt['actions'][0].get('control_action', {}).get('type') == 'pass', 'reply filter action differs')
-def tc_set(address):
-    if not address:
+    expected_pairs = {(address, protocol) for address in addresses for protocol in ('tcp', 'udp')}
+    require(set(tc_rows()) == expected_pairs, 'reply filter address/protocol coverage differs')
+def tc_rows():
+    rows = load(*prefix, 'tc', '-j', 'filter', 'show', 'dev', parent_edge, 'egress', 'pref', '100')
+    result = {}
+    for row in rows:
+        require(row.get('kind') == 'flower' and row.get('protocol') == 'ip', 'reply filter owner differs')
+        opt = row.get('options', {})
+        if 'handle' not in opt:
+            continue
+        keys = opt.get('keys', {})
+        handle = int(str(opt['handle']), 0)
+        selector = ipaddress.IPv4Interface(keys['src_ip'])
+        address = str(selector.ip)
+        protocol = keys.get('ip_proto')
+        require(1 <= handle <= 8 and selector.network.prefixlen == 32 and addresses(address)
+                and protocol in ('tcp', 'udp') and int(keys.get('src_port', 0)) == 443
+                and set(keys) <= {'eth_type', 'ip_proto', 'src_ip', 'src_port'}, 'reply filter selector differs')
+        actions = opt.get('actions', [])
+        require(len(actions) == 1 and actions[0].get('kind') == 'gact'
+                and actions[0].get('control_action', {}).get('type') == 'pass', 'reply filter action differs')
+        require((address, protocol) not in result and handle not in result.values(), 'reply filter identity overlaps')
+        result[(address, protocol)] = handle
+    return result
+def tc_set(addresses, prune=False):
+    if not addresses:
         # Preflight has proved that this preference belongs exclusively to us.
         if load(*prefix, 'tc', '-j', 'filter', 'show', 'dev', parent_edge, 'egress', 'pref', '100'):
             run(*prefix, 'tc', 'filter', 'del', 'dev', parent_edge, 'egress', 'pref', '100')
     else:
-        for handle, protocol in ((1, 'tcp'), (2, 'udp')):
+        current = tc_rows()
+        used = set(current.values())
+        desired = [(address, protocol) for address in addresses for protocol in ('tcp', 'udp')]
+        for address, protocol in desired:
+            if (address, protocol) in current:
+                continue
+            # Old and new selections can contain two different addresses each.
+            handle = next((candidate for candidate in range(1, 9) if candidate not in used), None)
+            require(handle is not None, 'reply filter handles are exhausted')
+            used.add(handle)
             run(*prefix, 'tc', 'filter', 'replace', 'dev', parent_edge, 'egress', 'protocol', 'ip', 'pref', '100', 'handle', str(handle), 'flower', 'skip_hw', 'src_ip', address+'/32', 'ip_proto', protocol, 'src_port', '443', 'action', 'pass')
+        if prune:
+            for (address, protocol), handle in tc_rows().items():
+                if (address, protocol) not in desired:
+                    run(*prefix, 'tc', 'filter', 'del', 'dev', parent_edge, 'egress', 'protocol', 'ip', 'pref', '100', 'handle', str(handle), 'flower')
 def nat_set(old, new):
     lines = ['*nat']
-    if old: lines += [' '.join(['-D', 'POSTROUTING', *rule(old, p)]) for p in ('tcp', 'udp')]
-    if new: lines += [' '.join(['-I', 'POSTROUTING', '1', *rule(new, p)]) for p in ('udp', 'tcp')]
+    lines += [' '.join(['-D', 'POSTROUTING', *rule(address, p)]) for address in old for p in ('tcp', 'udp')]
+    lines += [' '.join(['-I', 'POSTROUTING', '1', *rule(address, p)]) for address in new for p in ('udp', 'tcp')]
     run('iptables-restore', '--wait', '5', '--noflush', data='\n'.join(lines + ['COMMIT', '']))
-audit(previous)
+audit(previous_addresses)
 nat_changed = False
 try:
     # Prepare replies before admitting preserved ingress; restore SNAT before
     # removing reply exceptions. Each NAT pair commits as one table transaction.
-    if selected: tc_set(selected)
-    nat_set(previous, selected); nat_changed = True
-    if not selected: tc_set('')
-    audit(selected)
+    if selected_addresses: tc_set(selected_addresses)
+    nat_set(previous_addresses, selected_addresses); nat_changed = True
+    if selected_addresses: tc_set(selected_addresses, prune=True)
+    else: tc_set([])
+    audit(selected_addresses)
     temporary = receipt.with_name(receipt.name + '.' + str(os.getpid()) + '.tmp')
     with temporary.open('x') as out: out.write(selected + '\n')
     os.replace(temporary, receipt)
 except BaseException:
-    if previous: tc_set(previous)
-    if nat_changed: nat_set(selected, previous)
-    if not previous: tc_set('')
-    audit(previous)
+    if previous_addresses: tc_set(previous_addresses)
+    if nat_changed: nat_set(selected_addresses, previous_addresses)
+    if previous_addresses: tc_set(previous_addresses, prune=True)
+    else: tc_set([])
+    audit(previous_addresses)
     raise
-print(f'PUBLIC_INGRESS_SOURCE runtimeIdentity={runtime} ipv4={selected} tcp443={int(bool(selected))} udp443={int(bool(selected))}')
+print(f'PUBLIC_INGRESS_SOURCE runtimeIdentity={runtime} ipv4={selected} tcp443={int(bool(selected_addresses))} udp443={int(bool(selected_addresses))}')
 PUBLIC_INGRESS_POLICY
 }
 
-# C++ supplies only one validated listener; the provider binds the operation to
+# C++ supplies one validated canonical listener list; the provider binds the operation to
 # the retained supervisor, its mount namespace, and its fake-boundary veth pair.
 configure_public_ingress_source()
 {
@@ -849,7 +952,7 @@ configure_public_ingress_source()
    # during stop, so this is deliberately separate from the workspace stop lock.
    exec {lock_fd}>"${workspace}/virtual-datacenter.public-ingress-source.lock"
    flock -n "${lock_fd}" || return 1
-   { declare -f public_ingress_policy; printf '\npublic_ingress_policy "$@"\n'; } |
+   { declare -f vdc_interface_suffix vdc_boundary_pair_owned vdc_resolve_owned_boundary public_ingress_policy; printf '\npublic_ingress_policy "$@"\n'; } |
       timeout --foreground 25s nsenter -t "${provider_pid}" -m -- bash -s -- "${workspace}" "${runtime}" "${previous}" "${selected}"
 }
 
@@ -4071,6 +4174,7 @@ stop_datacenter_locked()
    if [[ "${provider_pid}" =~ ^[0-9]+$ && "${provider_pid}" -gt 1 ]]
    then
       local cgroup_root="${retained_cgroup_root}"
+      local host_edge="" parent_edge=""
       [[ ! -w "${cgroup_root}/cgroup.kill" ]] || printf '1\n' > "${cgroup_root}/cgroup.kill"
       for _ in $(seq 1 50)
       do
@@ -4079,7 +4183,10 @@ stop_datacenter_locked()
          sleep 0.02
       done
       [[ ! -d "${cgroup_root}" ]] || cleanup_receipt_ok=0
-      ip link del "vdh${runtime_identity: -8}" >/dev/null 2>&1 || true
+      if vdc_resolve_owned_boundary "${runtime_identity}" host_edge parent_edge
+      then
+         ip link del "${host_edge}" >/dev/null 2>&1 || true
+      fi
    fi
    [[ -z "${retained_scope}" ]] || restore_cgroup_scope_if_idle "${retained_scope}"
    rm -f -- "${control_socket_path}" || cleanup_receipt_ok=0
@@ -4908,7 +5015,7 @@ if ! valid_workspace "${workspace}" ||
    ! [[ "${storage_device_count}" =~ ^[0-9]+$ ]] || [[ "${storage_device_count}" -gt 16 ]] ||
    ! [[ "${storage_device_mb}" =~ ^[0-9]+$ ]] || [[ "${storage_device_mb}" -lt 1 || "${storage_device_mb}" -gt 1048576 ]] ||
    [[ "${bgp_underlay}" != "0" && "${bgp_underlay}" != "1" ]] ||
-   ! [[ -z "${public_ingress_source}" || "${public_ingress_source}" =~ ^198\.18\.([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.([1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])$ ]] ||
+   ! [[ -z "${public_ingress_source}" || "${public_ingress_source}" =~ ^198\.18\.([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.([1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4])(,198\.18\.([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.([1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-4]))?$ ]] ||
    ! valid_control_socket_path "${control_socket_path}"
 then
    echo "invalid virtual datacenter provider arguments" >&2
@@ -5003,8 +5110,9 @@ manifest_path="${workspace}/test-cluster-manifest.json"
 cleanup_receipt_path="${workspace}/virtual-datacenter.cleanup"
 boundary_lock="/run/prodigy-virtual-datacenter.boundary.lock"
 boundary_bpffs="${workspace}/boundary-bpffs"
-host_edge="vdh${runtime_identity: -8}"
-parent_edge="vdp${runtime_identity: -8}"
+interface_suffix="$(vdc_interface_suffix "${runtime_identity}")" || exit 2
+host_edge="vdh${interface_suffix}"
+parent_edge="vdp${interface_suffix}"
 child_names=()
 machine_pids=()
 machine_exit_held=()
@@ -5148,7 +5256,11 @@ cleanup()
       ip6tables -t nat -D POSTROUTING -s fd00:31::2/128 -j MASQUERADE >/dev/null 2>&1 || true
       [[ -z "${host_ipv4_forward}" ]] || sysctl -q -w "net.ipv4.ip_forward=${host_ipv4_forward}" >/dev/null 2>&1 || true
       [[ -z "${host_ipv6_forward}" ]] || sysctl -q -w "net.ipv6.conf.all.forwarding=${host_ipv6_forward}" >/dev/null 2>&1 || true
-      ip link del "${host_edge}" >/dev/null 2>&1 || true
+      local owned_host_edge="" owned_parent_edge=""
+      if vdc_resolve_owned_boundary "${runtime_identity}" owned_host_edge owned_parent_edge
+      then
+         ip link del "${owned_host_edge}" >/dev/null 2>&1 || true
+      fi
       mountpoint -q "${boundary_bpffs}" && umount "${boundary_bpffs}" >/dev/null 2>&1 || true
       rm -rf "${boundary_bpffs}" "${boundary_lock}" >/dev/null 2>&1 || true
    fi

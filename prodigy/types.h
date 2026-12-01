@@ -5377,7 +5377,7 @@ static void serialize(S&& serializer, StatefulDataAuthorityMemberReceipt& value)
 }
 
 // Read-only application declaration on the existing stateful-authority topic.
-// Version three is distinct from authority receipts' leading v1/v2.
+// Descriptor versions are distinct from authority receipts' leading v1/v2.
 // The authenticated container socket supplies container/machine identity; the
 // application echoes only this challenge and the selected deployment scope.
 class StatefulDataAuthorityPreparation {

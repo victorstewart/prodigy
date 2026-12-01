@@ -454,6 +454,38 @@ public:
   String fakePublicIngressSourcePreservingIPv4;
 };
 
+// V10 makes the Mothership-owned cross-cluster permission durable without
+// changing the Brain/runtime cluster codec.  In particular, no old record
+// receives an inferred opt-in merely because it has a pair or route record.
+class MothershipProdigyClusterRecordV10 {
+public:
+  MothershipProdigyCluster cluster;
+  Vector<uint32_t> adoptedMachineRackUUIDs;
+  Vector<uint128_t> adoptedMachineUUIDs;
+  MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
+  uint32_t spareMachineCount = 0;
+  Vector<IPPrefix> bgpAuthorizedOriginPrefixes;
+  bool providerManagedBGP = false;
+  String fakePublicIngressSourcePreservingIPv4;
+  MothershipCrossClusterMode crossClusterMode = MothershipCrossClusterMode::disabled;
+  uint64_t crossClusterModeGeneration = 0;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipProdigyClusterRecordV10& record)
+{
+  serializer.object(record.cluster);
+  serializer.container4b(record.adoptedMachineRackUUIDs, UINT32_MAX);
+  serializer.object(record.adoptedMachineUUIDs);
+  serializer.value1b(record.internalTransportProfile);
+  serializer.value4b(record.spareMachineCount);
+  serializer.container(record.bgpAuthorizedOriginPrefixes, 256);
+  serializer.value1b(record.providerManagedBGP);
+  serializer.text1b(record.fakePublicIngressSourcePreservingIPv4, 31);
+  serializer.value1b(record.crossClusterMode);
+  serializer.value8b(record.crossClusterModeGeneration);
+}
+
 template <typename S>
 static void serialize(S&& serializer, MothershipProdigyClusterRecordV9& record)
 {
@@ -464,7 +496,7 @@ static void serialize(S&& serializer, MothershipProdigyClusterRecordV9& record)
   serializer.value4b(record.spareMachineCount);
   serializer.container(record.bgpAuthorizedOriginPrefixes, 256);
   serializer.value1b(record.providerManagedBGP);
-  serializer.text1b(record.fakePublicIngressSourcePreservingIPv4, 15);
+  serializer.text1b(record.fakePublicIngressSourcePreservingIPv4, 31);
 }
 
 template <typename S>
@@ -1510,6 +1542,7 @@ private:
   constexpr static auto clusterRecordV7Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=7\n\n"_ctv;
   constexpr static auto clusterRecordV8Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=8\n\n"_ctv;
   constexpr static auto clusterRecordV9Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=9\n\n"_ctv;
+  constexpr static auto clusterRecordV10Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=10\n\n"_ctv;
 
   static void resolveDefaultDBPath(String& path)
   {
@@ -1551,6 +1584,11 @@ private:
     ~G6OperationLock() { if (fd >= 0) ::close(fd); }
   };
 
+  struct CrossClusterModeLock {
+    int fd = -1;
+    ~CrossClusterModeLock() { if (fd >= 0) ::close(fd); }
+  };
+
   bool lockClusterPairEnrollment(ClusterPairEnrollmentLock& lock, String *failure) const
   {
     String path = db.path();
@@ -1585,6 +1623,19 @@ private:
     if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX) != 0)
     {
       if (failure) failure->assign("G6 operation registry lock unavailable"_ctv);
+      return false;
+    }
+    return true;
+  }
+
+  bool lockCrossClusterMode(CrossClusterModeLock& lock, String *failure) const
+  {
+    String path = db.path();
+    path.append(".cross-cluster-mode.lock"_ctv);
+    lock.fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX) != 0)
+    {
+      if (failure) failure->assign("cross-cluster mode registry lock unavailable"_ctv);
       return false;
     }
     return true;
@@ -1789,6 +1840,35 @@ private:
     cluster = {};
     String serialized;
     serialized.append(value, valueSize);
+
+    if (recordHasHeader(serialized, clusterRecordV10Header))
+    {
+      String payload = {};
+      payload.assign(serialized.substr(clusterRecordV10Header.size(), serialized.size() - clusterRecordV10Header.size(), Copy::yes));
+      MothershipProdigyClusterRecordV10 record = {};
+      if (!BitseryEngine::deserializeSafe(payload, record) ||
+          record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() ||
+          record.adoptedMachineUUIDs.size() != record.cluster.machines.size() ||
+          (!record.fakePublicIngressSourcePreservingIPv4.empty() &&
+           (!mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(record.fakePublicIngressSourcePreservingIPv4) ||
+            record.cluster.deploymentMode != MothershipClusterDeploymentMode::test || !record.cluster.test.enableFakeIpv4Boundary)) ||
+          !mothershipCrossClusterModeValid(record.crossClusterMode) ||
+          (record.crossClusterMode == MothershipCrossClusterMode::enabled && record.crossClusterModeGeneration == 0)) return false;
+      for (uint32_t index = 0; index < record.cluster.machines.size(); ++index)
+      {
+        record.cluster.machines[index].rackUUID = record.adoptedMachineRackUUIDs[index];
+        record.cluster.machines[index].uuid = record.adoptedMachineUUIDs[index];
+      }
+      record.cluster.internalTransportProfile = record.internalTransportProfile;
+      record.cluster.test.spareMachineCount = record.spareMachineCount;
+      record.cluster.test.fakePublicIngressSourcePreservingIPv4 = std::move(record.fakePublicIngressSourcePreservingIPv4);
+      record.cluster.providerManagedBGP = record.providerManagedBGP;
+      record.cluster.bgpAuthorizedOriginPrefixes = std::move(record.bgpAuthorizedOriginPrefixes);
+      record.cluster.crossClusterMode = record.crossClusterMode;
+      record.cluster.crossClusterModeGeneration = record.crossClusterModeGeneration;
+      cluster = std::move(record.cluster);
+      return validateClusterEnvironmentBGP(cluster, nullptr);
+    }
 
     if (recordHasHeader(serialized, clusterRecordV9Header))
     {
@@ -2028,72 +2108,22 @@ private:
       record.adoptedMachineUUIDs.push_back(machine.uuid);
     }
 
+    // Every write upgrades to V10. Older decoders remain supported above, but
+    // must never be used to preserve an implicit cross-cluster authorization.
+    MothershipProdigyClusterRecordV10 recordV10 = {};
+    recordV10.cluster = std::move(record.cluster);
+    recordV10.adoptedMachineRackUUIDs = std::move(record.adoptedMachineRackUUIDs);
+    recordV10.adoptedMachineUUIDs = std::move(record.adoptedMachineUUIDs);
+    recordV10.internalTransportProfile = record.internalTransportProfile;
+    recordV10.spareMachineCount = cluster.test.spareMachineCount;
+    recordV10.bgpAuthorizedOriginPrefixes = cluster.bgpAuthorizedOriginPrefixes;
+    recordV10.providerManagedBGP = cluster.providerManagedBGP;
+    recordV10.fakePublicIngressSourcePreservingIPv4 = cluster.test.fakePublicIngressSourcePreservingIPv4;
+    recordV10.crossClusterMode = cluster.crossClusterMode;
+    recordV10.crossClusterModeGeneration = cluster.crossClusterModeGeneration;
     String payload = {};
-    if (!cluster.test.fakePublicIngressSourcePreservingIPv4.empty())
-    {
-      MothershipProdigyClusterRecordV9 recordV9 = {};
-      recordV9.cluster = std::move(record.cluster);
-      recordV9.adoptedMachineRackUUIDs = std::move(record.adoptedMachineRackUUIDs);
-      recordV9.adoptedMachineUUIDs = std::move(record.adoptedMachineUUIDs);
-      recordV9.internalTransportProfile = record.internalTransportProfile;
-      recordV9.spareMachineCount = cluster.test.spareMachineCount;
-      recordV9.bgpAuthorizedOriginPrefixes = cluster.bgpAuthorizedOriginPrefixes;
-      recordV9.providerManagedBGP = cluster.providerManagedBGP;
-      recordV9.fakePublicIngressSourcePreservingIPv4 = cluster.test.fakePublicIngressSourcePreservingIPv4;
-      BitseryEngine::serialize(payload, recordV9);
-      serialized.assign(clusterRecordV9Header);
-    }
-    else if (cluster.providerManagedBGP)
-    {
-      MothershipProdigyClusterRecordV8 recordV8 = {};
-      recordV8.cluster = std::move(record.cluster);
-      recordV8.adoptedMachineRackUUIDs = std::move(record.adoptedMachineRackUUIDs);
-      recordV8.adoptedMachineUUIDs = std::move(record.adoptedMachineUUIDs);
-      recordV8.internalTransportProfile = record.internalTransportProfile;
-      recordV8.spareMachineCount = cluster.test.spareMachineCount;
-      recordV8.bgpAuthorizedOriginPrefixes = cluster.bgpAuthorizedOriginPrefixes;
-      recordV8.providerManagedBGP = true;
-      BitseryEngine::serialize(payload, recordV8);
-      serialized.assign(clusterRecordV8Header);
-    }
-    else if (cluster.bgpAuthorizedOriginPrefixes.empty() == false)
-    {
-      MothershipProdigyClusterRecordV7 recordV7 = {};
-      recordV7.cluster = std::move(record.cluster);
-      recordV7.adoptedMachineRackUUIDs = std::move(record.adoptedMachineRackUUIDs);
-      recordV7.adoptedMachineUUIDs = std::move(record.adoptedMachineUUIDs);
-      recordV7.internalTransportProfile = record.internalTransportProfile;
-      recordV7.spareMachineCount = cluster.test.spareMachineCount;
-      recordV7.bgpAuthorizedOriginPrefixes = cluster.bgpAuthorizedOriginPrefixes;
-      BitseryEngine::serialize(payload, recordV7);
-      serialized.assign(clusterRecordV7Header);
-    }
-    else if (cluster.test.spareMachineCount > 0)
-    {
-      MothershipProdigyClusterRecordV6 spareRecord = {};
-      spareRecord.cluster = std::move(record.cluster);
-      spareRecord.adoptedMachineRackUUIDs = std::move(record.adoptedMachineRackUUIDs);
-      spareRecord.adoptedMachineUUIDs = std::move(record.adoptedMachineUUIDs);
-      spareRecord.internalTransportProfile = record.internalTransportProfile;
-      spareRecord.spareMachineCount = cluster.test.spareMachineCount;
-      BitseryEngine::serialize(payload, spareRecord);
-      serialized.assign(clusterRecordV6Header);
-    }
-    else if (cluster.internalTransportProfile == MothershipInternalTransportProfile::tls)
-    {
-      // Ordinary TLS clusters retain the record understood by older binaries.
-      MothershipProdigyClusterRecordV4 legacy;
-      legacy.cluster = std::move(record.cluster);
-      legacy.adoptedMachineRackUUIDs = std::move(record.adoptedMachineRackUUIDs);
-      legacy.adoptedMachineUUIDs = std::move(record.adoptedMachineUUIDs);
-      BitseryEngine::serialize(payload, legacy);
-      serialized.assign(clusterRecordV4Header);
-    }
-    else
-    {
-      BitseryEngine::serialize(payload, record);
-      serialized.assign(clusterRecordV5Header);
-    }
+    BitseryEngine::serialize(payload, recordV10);
+    serialized.assign(clusterRecordV10Header);
     serialized.append(payload);
   }
 
@@ -3439,7 +3469,7 @@ private:
       if (!mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(cluster.test.fakePublicIngressSourcePreservingIPv4) ||
           (!cluster.test.fakePublicIngressSourcePreservingIPv4.empty() && !cluster.test.enableFakeIpv4Boundary))
       {
-        if (failure) failure->assign("test fake public ingress source requires fake IPv4 boundary and one canonical 198.18/16 host IPv4"_ctv);
+        if (failure) failure->assign("test fake public ingress source requires fake IPv4 boundary and one or two canonical 198.18/16 host IPv4 addresses"_ctv);
         return false;
       }
 
@@ -4091,6 +4121,10 @@ public:
   bool saveGlobalSingleWriterGroup(uint64_t expectedRevision, MothershipGlobalSingleWriterGroup& state, String* failure) {
     G6OperationLock lock;
     if (!lockG6Operations(lock,failure) || expectedRevision == UINT64_MAX) return false;
+    // Genesis has revision zero until this method assigns its first durable
+    // revision below, so gate its declared sites without prematurely applying
+    // the full persisted-record validity predicate.
+    if (!crossClusterScopeActiveAuthorized(state.sites, failure)) return false;
     MothershipGlobalSingleWriterGroup previous{};
     String reason;
     if (loadGlobalSingleWriterGroup(state.group.membershipUUID,previous,&reason)) {
@@ -6268,6 +6302,7 @@ public:
       if (failure) failure->assign("cluster pair enrollment intent is invalid"_ctv);
       return false;
     }
+    if (!crossClusterActiveAuthorized(candidate.firstClusterUUID, candidate.secondClusterUUID, failure)) return false;
     ClusterPairEnrollmentLock lock;
     if (!lockClusterPairEnrollment(lock, failure)) return false;
 
@@ -8258,6 +8293,8 @@ public:
   {
     recorded = {}; resumed = false;
     if (!mothershipProductionPairIntentValid(intent, failure) || nowMs <= 0) return false;
+    if (intent.sourceWorkload.clusterUUID != intent.targetWorkload.clusterUUID &&
+        !crossClusterActiveAuthorized(intent.sourceWorkload.clusterUUID, intent.targetWorkload.clusterUUID, failure)) return false;
     G6OperationLock lock;
     if (!lockG6Operations(lock, failure)) return false;
 
@@ -8447,6 +8484,17 @@ public:
     }
     G6OperationLock lock;
     if (!lockG6Operations(lock, failure) || !loadProductionPair(operationUUID, recorded, failure)) return false;
+    if (recorded.intent.sourceWorkload.clusterUUID != recorded.intent.targetWorkload.clusterUUID)
+    {
+      const bool cleanup = phase == MothershipProductionPairPhase::sourceCleanupVerified ||
+          phase == MothershipProductionPairPhase::sourceRetired || phase == MothershipProductionPairPhase::cleanupComplete ||
+          phase == MothershipProductionPairPhase::abortedBeforeTransit || phase == MothershipProductionPairPhase::abortedBeforeCutover ||
+          phase == MothershipProductionPairPhase::statefulAbortedBeforeFence;
+      if (!(cleanup ? crossClusterCleanupAuthorized(recorded.intent.sourceWorkload.clusterUUID,
+                                                     recorded.intent.targetWorkload.clusterUUID, failure) :
+                       crossClusterActiveAuthorized(recorded.intent.sourceWorkload.clusterUUID,
+                                                    recorded.intent.targetWorkload.clusterUUID, failure))) return false;
+    }
     MothershipProductionPairRecord updated = recorded;
     const bool wasSamePhase = updated.phase == phase;
     const bool advanced = phase == MothershipProductionPairPhase::transitApplied ?
@@ -10709,6 +10757,9 @@ public:
       if (failure) failure->assign("cousin route record is invalid or not current"_ctv);
       return false;
     }
+    if (!(cousinRouteTerminal(requested) ?
+          crossClusterCleanupAuthorized(requested.sourceClusterUUID, requested.destinationClusterUUID, failure) :
+          crossClusterActiveAuthorized(requested.sourceClusterUUID, requested.destinationClusterUUID, failure))) return false;
     CousinRouteLock lock;
     if (!lockCousinRoutes(lock, failure)) return false;
     if (!requested.priorOperationUUIDs.empty())
@@ -10857,6 +10908,11 @@ public:
   bool loadUsableCousinRoute(uint128_t routeUUID, int64_t nowMs, CousinRouteRecord& route, String *failure = nullptr)
   {
     if (!loadCousinRoute(routeUUID, route, failure)) return false;
+    if (!crossClusterActiveAuthorized(route.sourceClusterUUID, route.destinationClusterUUID, failure))
+    {
+      route = {};
+      return false;
+    }
     if (!cousinRouteUsableAt(route, nowMs))
     {
       route = {};
@@ -11281,7 +11337,8 @@ public:
                                              MothershipProdigyCluster *storedCluster = nullptr,
                                              String *failure = nullptr,
                                              bool allowInitialDNSACMEEnablement = false,
-                                             bool allowDNSCredentialRotation = false)
+                                             bool allowDNSCredentialRotation = false,
+                                             bool replaceCrossClusterMode = false)
   {
     BGPOriginPolicyLock ownedPolicyLock = {};
     if (heldPolicyLock == nullptr)
@@ -11320,6 +11377,15 @@ public:
     if (hadExistingCluster && replaceBGPOriginPolicy == false)
     {
       stored.bgpAuthorizedOriginPrefixes = existingCluster.bgpAuthorizedOriginPrefixes;
+    }
+
+    // Cross-cluster enablement is owned exclusively by its generation-fenced
+    // setter. An ordinary full-record update may be stale, so it must retain
+    // the durable mode rather than erase an opt-in or manufacture one.
+    if (hadExistingCluster && replaceCrossClusterMode == false)
+    {
+      stored.crossClusterMode = existingCluster.crossClusterMode;
+      stored.crossClusterModeGeneration = existingCluster.crossClusterModeGeneration;
     }
 
     if (hadExistingCluster && mothershipClusterUsesVirtualDatacenter(stored))
@@ -11593,6 +11659,171 @@ public:
     return false;
   }
 
+  // Active inter-cluster work requires two independently explicit opt-ins.
+  // Cleanup intentionally has a weaker predicate: disabling a cluster must
+  // never strand the already-authorized route/gateway that needs withdrawal.
+  bool crossClusterAuthorized(uint128_t firstClusterUUID, uint128_t secondClusterUUID,
+                              bool cleanup, String *failure = nullptr)
+  {
+    if (firstClusterUUID == 0 || secondClusterUUID == 0 || firstClusterUUID == secondClusterUUID)
+    {
+      if (failure) failure->assign("cross-cluster authorization requires two distinct cluster identities"_ctv);
+      return false;
+    }
+    String firstIdentity = {}, secondIdentity = {};
+    firstIdentity.assignItoh(firstClusterUUID); secondIdentity.assignItoh(secondClusterUUID);
+    MothershipProdigyCluster first = {}, second = {};
+    if (!getClusterByIdentity(firstIdentity, first, failure) || !getClusterByIdentity(secondIdentity, second, failure)) return false;
+    if (first.clusterUUID != firstClusterUUID || second.clusterUUID != secondClusterUUID)
+    {
+      if (failure) failure->assign("cross-cluster authorization resolved an unexpected cluster identity"_ctv);
+      return false;
+    }
+    if (!cleanup && (first.crossClusterMode != MothershipCrossClusterMode::enabled ||
+                     second.crossClusterMode != MothershipCrossClusterMode::enabled))
+    {
+      if (failure) failure->assign("cross-cluster active operation requires explicit enablement on both clusters"_ctv);
+      return false;
+    }
+    if (failure) failure->clear();
+    return true;
+  }
+
+  bool crossClusterActiveAuthorized(uint128_t firstClusterUUID, uint128_t secondClusterUUID,
+                                    String *failure = nullptr)
+  {
+    return crossClusterAuthorized(firstClusterUUID, secondClusterUUID, false, failure);
+  }
+
+  // Use this before a controller has materialized a complete global-writer
+  // member set.  It deliberately checks every distinct declared site, rather
+  // than accepting the first enabled pair in a larger requested scope.
+  bool crossClusterScopeActiveAuthorized(const Vector<uint128_t>& sites, String *failure = nullptr)
+  {
+    if (sites.empty())
+    {
+      if (failure) failure->assign("cross-cluster scope requires at least one cluster identity"_ctv);
+      return false;
+    }
+    Vector<uint128_t> unique = {};
+    for (uint128_t site : sites)
+    {
+      if (site == 0 || std::find(unique.begin(), unique.end(), site) != unique.end())
+      {
+        if (failure) failure->assign("cross-cluster scope contains an invalid or duplicate cluster identity"_ctv);
+        return false;
+      }
+      unique.push_back(site);
+    }
+    if (unique.size() == 1) { if (failure) failure->clear(); return true; }
+    for (uint128_t site : unique)
+    {
+      String identity = {}; identity.assignItoh(site);
+      MothershipProdigyCluster cluster = {};
+      if (!getClusterByIdentity(identity, cluster, failure) || cluster.clusterUUID != site ||
+          cluster.crossClusterMode != MothershipCrossClusterMode::enabled)
+      {
+        if (failure && failure->empty()) failure->assign("cross-cluster active operation requires explicit enablement on every declared cluster"_ctv);
+        return false;
+      }
+    }
+    if (failure) failure->clear();
+    return true;
+  }
+
+  bool crossClusterCleanupAuthorized(uint128_t firstClusterUUID, uint128_t secondClusterUUID,
+                                     String *failure = nullptr)
+  {
+    return crossClusterAuthorized(firstClusterUUID, secondClusterUUID, true, failure);
+  }
+
+  // expectedGeneration makes the CLI setter a durable compare-and-swap.  A
+  // successful state transition always gets a newer generation; replays of
+  // the exact state retain their observed generation.
+  bool setClusterCrossClusterMode(const String& identity, uint64_t expectedGeneration,
+                                  MothershipCrossClusterMode requested,
+                                  MothershipProdigyCluster& stored, bool& resumed,
+                                  String *failure = nullptr)
+  {
+    // `stored` may alias a caller's cluster object whose `name` was passed as
+    // identity. Preserve that input before resetting the output.
+    String requestedIdentity = identity;
+    stored = {}; resumed = false;
+    if (requestedIdentity.empty() || !mothershipCrossClusterModeValid(requested))
+    {
+      if (failure) failure->assign("invalid cross-cluster mode request"_ctv);
+      return false;
+    }
+    CrossClusterModeLock lock;
+    if (!lockCrossClusterMode(lock, failure)) return false;
+    MothershipProdigyCluster current = {};
+    if (!getClusterByIdentity(requestedIdentity, current, failure)) return false;
+    // A client may lose the transition response after Mothership has durably
+    // advanced it.  Accept only that exact one-generation replay; it cannot
+    // be used to alter a newer mode or to revive an old request.
+    if (expectedGeneration != current.crossClusterModeGeneration &&
+        !(current.crossClusterMode == requested && expectedGeneration != UINT64_MAX &&
+          expectedGeneration + 1 == current.crossClusterModeGeneration))
+    {
+      if (failure) failure->assign("cross-cluster mode generation conflicts with durable cluster state"_ctv);
+      return false;
+    }
+    if (current.crossClusterMode == requested)
+    {
+      stored = current; resumed = true;
+      if (failure) failure->clear();
+      return true;
+    }
+    if (current.crossClusterMode == MothershipCrossClusterMode::disabled &&
+        requested == MothershipCrossClusterMode::enabled && current.crossClusterModeGeneration != 0)
+    {
+      Vector<String> intents = {};
+      if (!db.listValues(clusterPairEnrollmentsColumnFamily, intents, failure)) return false;
+      for (const auto& encoded : intents)
+      {
+        MothershipClusterPairEnrollmentIntent intent = {};
+        if (!BitseryEngine::deserializeSafe(encoded, intent) || !mothershipClusterPairEnrollmentIntentValid(intent))
+        {
+          if (failure) failure->assign("cross-cluster re-enable found a corrupt or unsupported pair enrollment"_ctv);
+          return false;
+        }
+        if (intent.firstClusterUUID == current.clusterUUID || intent.secondClusterUUID == current.clusterUUID)
+        {
+          // Existing enrollment records predate the mode generation and may
+          // still have an active Brain projection.  There is no safe way to
+          // bind them to a new enablement epoch, so fail closed until their
+          // durable retirement protocol has a generation-bearing successor.
+          if (failure) failure->assign("cross-cluster re-enable is blocked by a legacy pair enrollment; retire it before a new generation can be enabled"_ctv);
+          return false;
+        }
+      }
+    }
+    if (current.crossClusterModeGeneration == UINT64_MAX)
+    {
+      if (failure) failure->assign("cross-cluster mode generation is exhausted"_ctv);
+      return false;
+    }
+    current.crossClusterMode = requested;
+    ++current.crossClusterModeGeneration;
+    if (!upsertClusterWithBGPOriginPolicyMode(current, false, nullptr, &stored, failure,
+                                               false, false, true)) { stored = {}; return false; }
+    return true;
+  }
+
+  // A global single-writer group only becomes an inter-cluster operation when
+  // it names more than one cluster.  The caller can use this before its first
+  // durable write without making legacy single-cluster groups opt in.
+  bool globalSingleWriterCrossClusterActiveAuthorized(const MothershipGlobalSingleWriterGroup& group,
+                                                       String *failure = nullptr)
+  {
+    if (!mothershipGlobalSingleWriterGroupValid(group))
+    {
+      if (failure) failure->assign("global single-writer group is invalid"_ctv);
+      return false;
+    }
+    return crossClusterScopeActiveAuthorized(group.sites, failure);
+  }
+
   bool removeClusterByIdentity(const String& identity, String *failure = nullptr)
   {
     MothershipProdigyCluster cluster = {};
@@ -11759,6 +11990,7 @@ public:
                                     bool& resumed, String *failure = nullptr)
   {
     recorded = {}; resumed = false;
+    if (!crossClusterActiveAuthorized(localCluster.clusterUUID, peerCluster.clusterUUID, failure)) return false;
     const IPPrefix localPrefix = prodigyContainerDatacenterSitePrefix(localCluster.datacenterFragment);
     const IPPrefix peerPrefix = prodigyContainerDatacenterSitePrefix(peerCluster.datacenterFragment);
     const bool derivedFieldsAgree =

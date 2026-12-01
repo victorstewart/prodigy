@@ -2,8 +2,8 @@
 """Kernel regression for the retained-VDC public ingress source policy.
 
 Run only in the verified Linux KVM test guest.  The test creates all network
-namespaces, veth pairs, NAT rules, bpffs pins, and sockets inside an unshared
-network and mount namespaces; it never touches the caller's network namespace.
+namespaces, veth pairs, NAT rules, bpffs pins, and sockets inside private
+network and mount namespaces.
 """
 
 import pathlib
@@ -45,9 +45,11 @@ workspace="${root}/workspace"
 bpffs="${workspace}/boundary-bpffs"
 bin="${root}/bin"
 server_pid=""
+fixture_provider_pid=""
 mkdir -p "${workspace}" "${bin}" "${bpffs}"
 
 cleanup() {
+  [[ -z "${fixture_provider_pid}" ]] || { kill "${fixture_provider_pid}" 2>/dev/null || true; wait "${fixture_provider_pid}" 2>/dev/null || true; }
   [[ -z "${server_pid}" ]] || { kill "${server_pid}" 2>/dev/null || true; wait "${server_pid}" 2>/dev/null || true; }
   ip netns del "${parent}" 2>/dev/null || true
   ip link del "${edge}" 2>/dev/null || true
@@ -55,10 +57,18 @@ cleanup() {
 }
 trap cleanup EXIT
 [[ "$(stat -Lc %i /proc/self/ns/net)" != "$(stat -Lc %i /proc/1/ns/net)" ]]
+[[ "$(stat -Lc %i /proc/self/ns/mnt)" != "$(stat -Lc %i /proc/1/ns/mnt)" ]]
+# `sysfs` follows the original namespace unless it is remounted after unshare.
+# The provider's ownership helper intentionally reads /sys interface indices,
+# so mount a private instance before constructing the fixture veth pair.
+mount -t sysfs sysfs /sys
 
-# Extract precisely the provider operation under test, instead of maintaining a
-# second implementation in the test fixture.
-awk '/^public_ingress_policy\(\)/ {on=1} on {print} /^configure_public_ingress_source\(\)/ {exit}' "${provider}" | sed '$d' > "${root}/policy.sh"
+# Extract the provider operation under test together with its real
+# source-owned boundary resolver.  The fixture supplies the same veth/netns
+# ownership facts that resolver verifies; it must not substitute one.
+awk '/^vdc_interface_suffix\(\)/ {on=1} on {print} /^disable_owned_boundary_host_tx_checksum\(\)/ {exit}' "${provider}" | sed '$d' > "${root}/policy.sh"
+awk '/^public_ingress_policy\(\)/ {on=1} on {print} /^repair_transport\(\)/ {exit}' "${provider}" | sed '$d' >> "${root}/policy.sh"
+grep -q '^vdc_resolve_owned_boundary()' "${root}/policy.sh"
 grep -q '^public_ingress_policy()' "${root}/policy.sh"
 
 mount -t bpf bpf "${bpffs}"
@@ -75,6 +85,7 @@ ip link set "${parent_edge}" netns "${parent}"
 ip addr add 172.31.0.1/30 dev "${edge}"
 ip link set "${edge}" up
 ip addr add 203.0.113.2/32 dev lo
+ip addr add 203.0.113.3/32 dev lo
 ip route add 198.18.0.0/16 via 172.31.0.2 dev "${edge}"
 sysctl -q -w net.ipv4.ip_forward=1
 iptables -t nat -A POSTROUTING ! -s 172.31.0.0/30 -d 198.18.0.0/16 -o "${edge}" -j SNAT --to-source 172.31.0.1
@@ -113,13 +124,13 @@ if any(t.is_alive() for t in threads): raise SystemExit('server timeout')
 PY
 cat > "${root}/client.py" <<'PY'
 import pathlib,socket,sys
-host,port,label,out=sys.argv[1:]
+host,port,label,out,source=sys.argv[1:]
 out=pathlib.Path(out)
 for kind in ('tcp','udp'):
  if kind=='tcp':
-  s=socket.socket(); s.bind(('203.0.113.2',0)); s.settimeout(10); s.connect((host,int(port))); assert s.recv(2)==b'ok'; peer=s.getpeername()[0]
+  s=socket.socket(); s.bind((source,0)); s.settimeout(10); s.connect((host,int(port))); assert s.recv(2)==b'ok'; peer=s.getpeername()[0]
  else:
-  s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(('203.0.113.2',0)); s.settimeout(10); s.sendto(b'x',(host,int(port))); data,peeraddr=s.recvfrom(8); assert data==b'ok'; peer=peeraddr[0]
+  s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind((source,0)); s.settimeout(10); s.sendto(b'x',(host,int(port))); data,peeraddr=s.recvfrom(8); assert data==b'ok'; peer=peeraddr[0]
  (out/(label+'.'+kind+'.reply')).write_text(peer+'\n'); s.close()
 PY
 
@@ -128,14 +139,18 @@ start_servers() {
   ip netns exec "${parent}" python3 "${root}/server.py" "${root}/observed" "$1" "$2" "$3" & server_pid=$!
   sleep .2
 }
-run_client() { python3 "${root}/client.py" "$1" "$2" "$3" "${root}/observed"; wait "${server_pid}"; }
+run_client() { python3 "${root}/client.py" "$1" "$2" "$3" "${root}/observed" "${4:-203.0.113.2}"; wait "${server_pid}"; }
 assert_eq() { [[ "$(<"$1")" == "$2" ]] || { echo "expected $1=$2 got $(<"$1")" >&2; exit 1; }; }
 assert_policy() {
   local selected="$1"
   iptables -t nat -C POSTROUTING ! -s 172.31.0.0/30 -d 198.18.0.0/16 -o "${edge}" -j SNAT --to-source 172.31.0.1
   if [[ -n "${selected}" ]]; then
-    for p in tcp udp; do iptables -t nat -C POSTROUTING ! -s 172.31.0.0/30 -d "${selected}/32" -o "${edge}" -p "$p" -m "$p" --dport 443 -m comment --comment "prodigy-public-ingress-${runtime}" -j ACCEPT; done
-    ip netns exec "${parent}" tc -j filter show dev "${parent_edge}" egress pref 100 | python3 -c $'import json,sys\nx=[r for r in json.load(sys.stdin) if r.get("options",{}).get("handle") is not None]; want=sys.argv[1]\nassert len(x)==2\nfor r in x:\n o=r["options"]; k=o["keys"]\n assert int(str(o["handle"]),0) in (1,2) and k["src_ip"].split("/")[0] == want and k["src_port"] == 443' "${selected}"
+    local address p
+    IFS=',' read -r -a addresses <<<"${selected}"
+    for address in "${addresses[@]}"; do
+      for p in tcp udp; do iptables -t nat -C POSTROUTING ! -s 172.31.0.0/30 -d "${address}/32" -o "${edge}" -p "$p" -m "$p" --dport 443 -m comment --comment "prodigy-public-ingress-${runtime}" -j ACCEPT; done
+    done
+    ip netns exec "${parent}" tc -j filter show dev "${parent_edge}" egress pref 100 | python3 -c $'import json,sys\nx=[r for r in json.load(sys.stdin) if r.get("options",{}).get("handle") is not None]; want={(a,p) for a in sys.argv[1].split(",") for p in ("tcp","udp")}\nassert len(x)==len(want)\ngot={(r["options"]["keys"]["src_ip"].split("/")[0], r["options"]["keys"]["ip_proto"]) for r in x}\nassert got == want and all(1 <= int(str(r["options"]["handle"]),0) <= 8 and r["options"]["keys"]["src_port"] == 443 for r in x)' "${selected}"
   else
     ! iptables -t nat -S POSTROUTING | grep -q "prodigy-public-ingress-${runtime}"
     [[ "$(ip netns exec "${parent}" tc -j filter show dev "${parent_edge}" egress pref 100)" == "[]" ]]
@@ -144,7 +159,22 @@ assert_policy() {
 
 export PATH="${bin}:$PATH"
 source "${root}/policy.sh"
-public_ingress_policy "${workspace}" "${runtime}" '' 198.18.0.2
+# The real configure operation emits the policy into a fresh Bash after
+# entering the retained provider's mount namespace. Fake only the supervisor
+# identity so an omitted helper cannot pass in the fixture's original shell.
+mkfifo "${root}/fixture-provider-idle"
+bash -c 'exec 3<>"$1"; read -r -t 90 unused <&3' fixture "${root}/fixture-provider-idle" unused unused 1 &
+fixture_provider_pid=$!
+printf '%s\n' "${fixture_provider_pid}" > "${workspace}/virtual-datacenter.pid"
+valid_workspace() { [[ "$1" == "${workspace}" ]]; }
+provider_process() { [[ "$1" == "${fixture_provider_pid}" && "$2" == "${workspace}" ]]; }
+fixture_runtime="$runtime"
+runtime_identity_for_workspace() { printf '%s\n' "$fixture_runtime"; }
+for _ in {1..20}; do
+  grep -aq 'fixture' "/proc/${fixture_provider_pid}/cmdline" && break
+  sleep .01
+done
+configure_public_ingress_source "${workspace}" '' 198.18.0.2
 assert_policy 198.18.0.2
 # Idempotence must leave exactly the owned pair of NAT and TC rules.
 public_ingress_policy "${workspace}" "${runtime}" 198.18.0.2 198.18.0.2
@@ -166,6 +196,29 @@ start_servers 198.18.0.2 444 otherport
 run_client 198.18.0.2 444 otherport
 for row in otherport.tcp.peer otherport.udp.peer; do assert_eq "${root}/observed/${row}" 172.31.0.1; done
 for row in otherport.tcp.reply otherport.udp.reply; do assert_eq "${root}/observed/${row}" 198.18.0.2; done
+
+# A canonical pair preserves both native and web fake-public listeners.
+public_ingress_policy "${workspace}" "${runtime}" 198.18.0.2 198.18.0.1,198.18.0.2
+assert_policy 198.18.0.1,198.18.0.2
+start_servers 198.18.0.1 443 native
+run_client 198.18.0.1 443 native
+assert_eq "${root}/observed/native.tcp.peer" 203.0.113.2
+assert_eq "${root}/observed/native.udp.peer" 203.0.113.2
+assert_eq "${root}/observed/native.tcp.reply" 198.18.0.1
+assert_eq "${root}/observed/native.udp.reply" 198.18.0.1
+start_servers 198.18.0.1 443 native-second-client
+run_client 198.18.0.1 443 native-second-client 203.0.113.3
+assert_eq "${root}/observed/native-second-client.tcp.peer" 203.0.113.3
+assert_eq "${root}/observed/native-second-client.udp.peer" 203.0.113.3
+
+# Existing web filters stay assigned while native is added, and shrink back
+# without a web reply-path interruption.
+public_ingress_policy "${workspace}" "${runtime}" 198.18.0.1,198.18.0.2 198.18.0.2
+assert_policy 198.18.0.2
+start_servers 198.18.0.2 443 web-after-native
+run_client 198.18.0.2 443 web-after-native
+assert_eq "${root}/observed/web-after-native.tcp.peer" 203.0.113.2
+assert_eq "${root}/observed/web-after-native.udp.peer" 203.0.113.2
 
 # A failed transactional transition restores the prior destination's exact
 # exemptions and reply filters rather than leaving a partially switched policy.

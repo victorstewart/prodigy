@@ -371,6 +371,23 @@ create_cluster "$SECOND" "$SECOND_WORKSPACE" "$ROOT/create-second.log"
 wait_ready "$FIRST" first
 wait_ready "$SECOND" second
 
+for cluster in "$FIRST" "$SECOND"; do
+  m "mode-$cluster" 10 "$ROOT/mode-$cluster.log" clusterMode "$cluster"
+  rg -q 'mode=single-cluster generation=0' "$ROOT/mode-$cluster.log"
+done
+if m enroll-without-opt-in 10 "$ROOT/enroll-without-opt-in.log" enrollClusterPair "$FIRST" "$SECOND" "$OPERATION"; then
+  echo 'FAIL: default single-cluster mode admitted a pair' >&2
+  exit 1
+fi
+rg -q 'failure=cross-cluster active operation requires explicit enablement on both clusters' "$ROOT/enroll-without-opt-in.log"
+m mode-enable-first 10 "$ROOT/mode-enable-first.log" clusterMode "$FIRST" multi-cluster 0
+if m enroll-with-one-opt-in 10 "$ROOT/enroll-with-one-opt-in.log" enrollClusterPair "$FIRST" "$SECOND" "$OPERATION"; then
+  echo 'FAIL: one-sided multi-cluster enablement admitted a pair' >&2
+  exit 1
+fi
+rg -q 'failure=cross-cluster active operation requires explicit enablement on both clusters' "$ROOT/enroll-with-one-opt-in.log"
+m mode-enable-second 10 "$ROOT/mode-enable-second.log" clusterMode "$SECOND" multi-cluster 0
+
 enroll_pair
 m enroll-reversed-retry 45 "$ROOT/enroll-reversed-retry.log" enrollClusterPair "$SECOND" "$FIRST" "$OPERATION"
 enrollment_complete "$ROOT/enroll-reversed-retry.log"

@@ -331,13 +331,14 @@ static void testFaultDatacenterBindsResetTicketToKilledPID(TestSuite& suite)
   if (mothershipVDCRead(String(sourcePath.c_str()), source, 1024 * 1024) == false)
   { suite.expect(false, "fault_ticket_fixture_reads_provider_owner"); return; }
   std::string text(reinterpret_cast<const char *>(source.data()), source.size());
-  size_t begin = text.find("fault_datacenter()\n{\n");
-  size_t end = text.find("\nprobe_datacenter()\n", begin);
-  if (begin == std::string::npos || end == std::string::npos)
+  const size_t helpersBegin = text.find("runtime_identity_for_workspace()\n{\n");
+  const size_t begin = text.find("fault_datacenter()\n{\n", helpersBegin);
+  const size_t end = text.find("\nprobe_datacenter()\n", begin);
+  if (helpersBegin == std::string::npos || begin == std::string::npos || end == std::string::npos)
   { suite.expect(false, "fault_ticket_fixture_extracts_provider_owner"); return; }
   // Execute the real fault issuer with process, network, and delay operations
   // mocked. This verifies its ticket is atomically derived before the kill.
-  std::string script = "set -euo pipefail\n" + text.substr(begin, end - begin) + R"TEST(
+  std::string script = "set -euo pipefail\n" + text.substr(helpersBegin, end - helpersBegin) + R"TEST(
 workspace="$PWD/workspace"
 mkdir -p "$workspace"
 printf '44\n' > "$workspace/virtual-datacenter.pid"
@@ -398,6 +399,9 @@ static void testFaultLinkRebindsPublishedProvider(TestSuite& suite)
   if (mothershipVDCRead(String(sourcePath.c_str()), source, 1024 * 1024) == false)
   { suite.expect(false, "fault_fixture_reads_provider_owner"); return; }
   std::string text(reinterpret_cast<const char *>(source.data()), source.size());
+  // fault_link_set depends on both the published-owner resolver and the
+  // BOOTTIME witness helper; extract the whole adjacent helper block rather
+  // than assuming the resolver is immediately followed by the fault owner.
   size_t begin = text.find("runtime_identity_for_workspace()\n{\n");
   size_t end = text.find("\nfault_datacenter()\n", begin);
   if (begin == std::string::npos || end == std::string::npos)
@@ -677,6 +681,105 @@ static void testStopCleanupContractFailsClosed(TestSuite& suite)
                "stop_verifies_exact_provider_before_cleaning_stalled_partial_bootstrap");
 }
 
+static void testAbsentCgroupScopeRestorationIsIdempotent(TestSuite& suite)
+{
+  std::string sourcePath = __FILE__;
+  const size_t root = sourcePath.rfind("/dev/tests/");
+  if (root == std::string::npos) { suite.expect(false, "cgroup_scope_restore_fixture_locates_provider_owner"); return; }
+  sourcePath.resize(root); sourcePath += "/mothership/mothership.virtual.datacenter.provider.sh";
+  String source = {};
+  if (!mothershipVDCRead(String(sourcePath.c_str()), source, 1024 * 1024))
+  { suite.expect(false, "cgroup_scope_restore_fixture_reads_provider_owner"); return; }
+  std::string text(reinterpret_cast<const char *>(source.data()), source.size());
+  const size_t begin = text.find("restore_cgroup_scope_if_idle()\n{\n");
+  const size_t end = text.find("\nprovider_process()\n", begin);
+  suite.expect(begin != std::string::npos && end != std::string::npos,
+               "cgroup_scope_restore_fixture_extracts_owner");
+  if (begin == std::string::npos || end == std::string::npos) return;
+  const std::string owner = text.substr(begin, end - begin);
+  const size_t scopeValidation = owner.find("[[ \"${cgroup_scope}\" == /sys/fs/cgroup");
+  const size_t absentSuccess = owner.find("[[ -d \"${cgroup_scope}\" ]] || return 0");
+  const size_t existingScopeSetup = owner.find("cgroup_control=\"${cgroup_scope}/prodigy-vdc-control\"");
+  suite.expect(scopeValidation != std::string::npos && absentSuccess != std::string::npos &&
+               existingScopeSetup != std::string::npos && scopeValidation < absentSuccess &&
+               absentSuccess < existingScopeSetup,
+               "cgroup_scope_restore_accepts_only_absent_valid_delegated_scope");
+  std::string script = "set -euo pipefail\n" + owner + R"TEST(
+missing="/sys/fs/cgroup/prodigy-vdc-unit-missing-${RANDOM}-${RANDOM}"
+[[ ! -e "$missing" && ! -L "$missing" ]]
+restore_cgroup_scope_if_idle "$missing"
+! restore_cgroup_scope_if_idle "$PWD/not-a-cgroup-scope"
+)TEST";
+  char temporary[] = "./vdc-cgroup-scope-restore-unit.XXXXXX";
+  if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "cgroup_scope_restore_fixture_creates_directory"); return; }
+  String path = {}, failure = {};
+  mothershipVirtualDatacenterPath(String(temporary), "probe.sh", path);
+  const bool written = mothershipVirtualDatacenterWriteFile(path, String(script.c_str()), 0700, &failure);
+  const pid_t child = written ? ::fork() : -1;
+  if (child == 0) { if (::chdir(temporary) != 0) _exit(125); ::execl("/bin/bash", "bash", "probe.sh", static_cast<char *>(nullptr)); _exit(127); }
+  int status = 0; pid_t waited = -1;
+  if (child > 0) do { waited = ::waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+  suite.expect(written && child > 0 && waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+               "cgroup_scope_restore_treats_absent_valid_scope_as_idempotent_only");
+  std::error_code error;
+  std::filesystem::remove_all(temporary, error);
+}
+
+static void testShortRuntimeBoundaryNamesRemainOwned(TestSuite& suite)
+{
+  std::string sourcePath = __FILE__;
+  const size_t root = sourcePath.rfind("/dev/tests/");
+  if (root == std::string::npos) { suite.expect(false, "boundary_name_fixture_locates_provider_owner"); return; }
+  sourcePath.resize(root); sourcePath += "/mothership/mothership.virtual.datacenter.provider.sh";
+  String source = {};
+  if (!mothershipVDCRead(String(sourcePath.c_str()), source, 1024 * 1024))
+  { suite.expect(false, "boundary_name_fixture_reads_provider_owner"); return; }
+  std::string text(reinterpret_cast<const char *>(source.data()), source.size());
+  const size_t begin = text.find("vdc_interface_suffix()\n{\n");
+  const size_t end = text.find("\ndisable_owned_boundary_host_tx_checksum()\n", begin);
+  suite.expect(begin != std::string::npos && end != std::string::npos,
+               "boundary_name_fixture_extracts_provider_owner");
+  if (begin == std::string::npos || end == std::string::npos) return;
+  const std::string owner = text.substr(begin, end - begin);
+  const size_t fullShortIdentity = owner.find("[[ \"${#1}\" -le 8 ]]");
+  const size_t provenLegacyFallback = owner.find("vdc_boundary_pair_owned \"$runtime\" \"$candidate_host\" \"$candidate_parent\" || return 1");
+  const size_t checkedDeletion = text.find("if vdc_resolve_owned_boundary \"${runtime_identity}\" host_edge parent_edge");
+  const size_t ownedDeletion = text.find("ip link del \"${host_edge}\"");
+  suite.expect(fullShortIdentity != std::string::npos && provenLegacyFallback != std::string::npos &&
+               text.find("ip link del \"vdh${runtime_identity: -8}\"") == std::string::npos &&
+               checkedDeletion != std::string::npos && ownedDeletion != std::string::npos &&
+               checkedDeletion < ownedDeletion,
+               "boundary_name_owner_preserves_short_identity_and_forbids_unverified_delete");
+  std::string script = "set -euo pipefail\n" + owner + R"TEST(
+[[ "$(vdc_interface_suffix 1981)" == 1981 ]]
+[[ "$(vdc_interface_suffix 123456789)" == 23456789 ]]
+vdc_boundary_pair_owned() { [[ "$2:$3" == vdh1981:vdp1981 ]]; }
+host=""; parent=""
+vdc_resolve_owned_boundary 1981 host parent
+[[ "$host:$parent" == vdh1981:vdp1981 ]]
+vdc_boundary_pair_owned() { [[ "$2:$3" == vdh:vdp ]]; }
+host=""; parent=""
+vdc_resolve_owned_boundary 1981 host parent
+[[ "$host:$parent" == vdh:vdp ]]
+! vdc_resolve_owned_boundary 123456789 host parent
+vdc_boundary_pair_owned() { return 1; }
+! vdc_resolve_owned_boundary 1981 host parent
+)TEST";
+  char temporary[] = "./vdc-boundary-name-unit.XXXXXX";
+  if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "boundary_name_fixture_creates_directory"); return; }
+  String path = {}, failure = {};
+  mothershipVirtualDatacenterPath(String(temporary), "probe.sh", path);
+  const bool written = mothershipVirtualDatacenterWriteFile(path, String(script.c_str()), 0700, &failure);
+  const pid_t child = written ? ::fork() : -1;
+  if (child == 0) { if (::chdir(temporary) != 0) _exit(125); ::execl("/bin/bash", "bash", "probe.sh", static_cast<char *>(nullptr)); _exit(127); }
+  int status = 0; pid_t waited = -1;
+  if (child > 0) do { waited = ::waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+  suite.expect(written && child > 0 && waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+               "boundary_name_short_identity_and_legacy_fallback_require_exact_ownership");
+  std::error_code error;
+  std::filesystem::remove_all(temporary, error);
+}
+
 static void testFrozenServiceCgroupUsesOwnedFixtureRoot(TestSuite& suite)
 {
   MothershipVDCProcessIdentity self = {};
@@ -720,6 +823,8 @@ int main(void)
   testCleanupReceiptBindsExactOwnedRuntime(suite);
   testCleanupResourceVerifierRejectsOwnedResidue(suite);
   testStopCleanupContractFailsClosed(suite);
+  testAbsentCgroupScopeRestorationIsIdempotent(suite);
+  testShortRuntimeBoundaryNamesRemainOwned(suite);
   testFrozenServiceCgroupUsesOwnedFixtureRoot(suite);
 
   suite.expect(mothershipTestClusterWorkspaceRootValid("/tmp/vdc"_ctv), "workspace_accepts_nested_absolute_path");

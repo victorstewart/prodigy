@@ -35,7 +35,9 @@ bool provisionGlobalSingleWriter(const MothershipGlobalSingleWriterGroup& state,
   MothershipGlobalSingleWriterGrant grant;
   grant.membershipUUID=q.membershipUUID; grant.operationUUID=q.operationUUID; grant.localClusterUUID=q.localClusterUUID;
   grant.containerUUID=q.containerUUID; grant.bootNonce=q.bootNonce; grant.deploymentID=q.deploymentID; grant.memberID=q.memberID;
-  { auto registry=openClusterRegistry(); if (!registry.recordGlobalSingleWriterGrantBeforeDispatch(grant,&failure)) return false; }
+  { auto registry=openClusterRegistry();
+    if (!registry.globalSingleWriterCrossClusterActiveAuthorized(state, &failure) ||
+        !registry.recordGlobalSingleWriterGrantBeforeDispatch(grant, &failure)) return false; }
   ProdigyGlobalSingleWriterControl reply{};
   return globalSingleWriterControl(q,reply,failure) && reply.provisioned;
 }
@@ -92,6 +94,9 @@ void configureGlobalSingleWriterGroup(int argc,char** argv) {
   bool resumed=false;
   Vector<MothershipProdigyCluster> inventory;
   { auto registry=openClusterRegistry(); MothershipGlobalSingleWriterGroup saved;
+    if (!registry.crossClusterScopeActiveAuthorized(state.sites, &failure)) {
+      basics_log("global single-writer configuration denied: %s\n", failure.c_str()); exit(EXIT_FAILURE);
+    }
     if (registry.loadGlobalSingleWriterGroup(g.membershipUUID,saved,&failure)) {
       if (saved.group.membershipUUID!=g.membershipUUID || saved.group.operationUUID!=g.operationUUID ||
           saved.group.deploymentID!=g.deploymentID || saved.graceMs!=state.graceMs || saved.sites!=state.sites) exit(EXIT_FAILURE);
@@ -170,6 +175,8 @@ void runGlobalSingleWriterControl(int argc,char** argv) {
 }
 
 bool reconcileGlobalSingleWriterOnce(MothershipGlobalSingleWriterGroup state, String& failure) {
+  { auto registry = openClusterRegistry();
+    if (!registry.globalSingleWriterCrossClusterActiveAuthorized(state, &failure)) return false; }
   auto save = [&]() { auto registry=openClusterRegistry(); return registry.saveGlobalSingleWriterGroup(state.revision,state,&failure); };
   auto& g=state.group;
   // An unreachable site cannot veto an existing majority. A projection is

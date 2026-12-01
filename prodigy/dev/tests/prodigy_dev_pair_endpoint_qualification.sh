@@ -518,6 +518,8 @@ prepare_g5_cousin() {
    export PRODIGY_DEV_COUSIN_FIRST_CREATE_LOG="$ROOT/create-source.log"
    export PRODIGY_DEV_COUSIN_SECOND_CREATE_LOG="$ROOT/create-target.log"
    export PRODIGY_DEV_COUSIN_FIRST_REPORT_LOG="$ROOT/source-report.log"
+   m mode-enable-source 10 "$ROOT/mode-enable-source.log" clusterMode "$S" multi-cluster 0 || return 1
+   m mode-enable-target 10 "$ROOT/mode-enable-target.log" clusterMode "$T" multi-cluster 0 || return 1
    retry_pair_enrollment || return 1
    m pair-control-prepare 45 "$ROOT/pair-control-prepare.log" testClusterPairControl "$OP" prepare || return 1
    ok "$ROOT/pair-control-prepare.log" testClusterPairControl || return 1
