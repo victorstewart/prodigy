@@ -22028,6 +22028,12 @@ LOCAL_RUNTIME
     if (valid) valid = prepareDeploymentPlan(target.name.c_str(), argv[6], argv[7], targetPlan,
                                              artifactPath, returnAfterOkay, failure);
     socket.close();
+    // Stateful preparation persists this normalized plan before it asks the
+    // source cohort to reserve the handoff.  Bind the exact artifact first,
+    // just as the normal artifact owner does before hashing a plan.
+    if (valid) valid = mothershipValidateDiscombobulatorContainerBlobContract(artifactPath, &failure) &&
+        prodigyComputeFileSHA256Hex(artifactPath, targetPlan.config.containerBlobSHA256,
+                                    &targetPlan.config.containerBlobBytes, &failure);
     if (valid) {
       auto planCopy = targetPlan;
       valid = BitseryEngine::serialize(request.targetDeploymentPlan, planCopy) &&
