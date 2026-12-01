@@ -1654,6 +1654,9 @@ public:
   // neuron-owned switchboard activity
   static bool neuronControlSocketArmed(const Machine *machine);
   static bool neuronControlStreamActive(const Machine *machine);
+  void rebindMissingScheduledContainerMeshIdentitiesForReplay(
+      Machine *machine,
+      const bytell_hash_set<uint128_t>& reportedMachineContainerUUIDs);
   void sendNeuronRuntimeEnvironmentConfig(void);
   virtual void sendNeuronCrossClusterMasqueGatewayAuthority(Machine *machine)
   {

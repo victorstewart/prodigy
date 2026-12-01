@@ -83,6 +83,14 @@ public:
   bool holdRuntimePersistence = false;
   bool persistSucceeds = true;
   std::deque<PersistenceCompletion> pendingRuntimePersistence;
+  std::function<void()> deferredPersistenceContinuation;
+
+  bool deferPersistenceBackpressureContinuation(std::function<void()> continuation) override
+  {
+    if (!holdRuntimePersistence || deferredPersistenceContinuation) return false;
+    deferredPersistenceContinuation = std::move(continuation);
+    return true;
+  }
   // Deployment algorithm fixtures explicitly supply the runtime owner's
   // decisions. The concrete Brain durability/TLS gates have separate tests.
   bool retirementActivation = false;
@@ -93,6 +101,23 @@ public:
   uint32_t desiredGroups = 0;
   uint32_t desiredStatefulShardGroupCount(uint64_t) const override { return desiredGroups; }
   bool statefulServingRecoveryReady() const override { return servingRecoveryReady; }
+  bool exposeAllMastersSeedBootstrap = false;
+  uint64_t allMastersSeedBootstrapDeploymentID = 0;
+  uint32_t allMastersSeedBootstrapShardGroup = 0;
+  ProdigyAllMastersSeedBootstrap allMastersSeedBootstrap = {};
+  bool desiredAllMastersSeedBootstrap(
+      uint64_t deploymentID,
+      uint32_t shardGroup,
+      ProdigyAllMastersSeedBootstrap& bootstrap) const override
+  {
+    if (!exposeAllMastersSeedBootstrap || deploymentID != allMastersSeedBootstrapDeploymentID ||
+        shardGroup != allMastersSeedBootstrapShardGroup)
+    {
+      return false;
+    }
+    bootstrap = allMastersSeedBootstrap;
+    return true;
+  }
   uint32_t servingPreparationCalls = 0;
   StatefulServingLaunchAdmission servingLaunchAdmission = StatefulServingLaunchAdmission::ready;
   ContainerPlan lastServingLaunchPlan;
@@ -1293,6 +1318,46 @@ static void testInplacePairingOrder(TestSuite& suite)
   }
 }
 
+struct ProdigyDeploymentTargetTestAccess {
+  static void calculate(ApplicationDeployment& deployment) { deployment.calculateTargets(); }
+  static bool shardHandoffTimerInitialized(const ApplicationDeployment& deployment)
+  {
+    return deployment.shardTimer.dispatcher != nullptr;
+  }
+  static void cancelShardHandoffTimeout(ApplicationDeployment& deployment)
+  {
+    Ring::queueCancelTimeout(&deployment.shardTimer);
+  }
+  static ContainerView *constructFixed(ApplicationDeployment& deployment, Machine *machine, uint128_t uuid)
+  {
+    return deployment.constructOnMachine(machine, ApplicationLifetime::base, {}, {}, uuid);
+  }
+  static size_t deferredSpinCount(const ApplicationDeployment& deployment)
+  {
+    return deployment.deferredDurableContainerSpins.size();
+  }
+  static bool onlyDeferredSpinWaitsForMachineIdentity(const ApplicationDeployment& deployment)
+  {
+    return deployment.deferredDurableContainerSpins.size() == 1 &&
+        deployment.deferredDurableContainerSpins[0].waitingForMachineIdentity;
+  }
+  static bool deferredSpinBootstrapMatchesMachineIdentity(
+      const ApplicationDeployment& deployment,
+      const local_container_subnet6& subnet)
+  {
+    if (deployment.deferredDurableContainerSpins.size() != 1)
+    {
+      return false;
+    }
+    const auto& deferred = deployment.deferredDurableContainerSpins[0];
+    NeuronContainerBootstrap bootstrap = {};
+    return prodigyValidateContainerPlanMeshIdentity(deferred.launchPlan, subnet) &&
+        BitseryEngine::deserializeSafe(deferred.bootstrap, bootstrap) &&
+        bootstrap.plan.uuid == deferred.containerUUID &&
+        prodigyValidateContainerPlanMeshIdentity(bootstrap.plan, subnet);
+  }
+};
+
 static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestSuite& suite, bool allMasters)
 {
   ScopedFreshRing ring;
@@ -1301,6 +1366,7 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
   thisBrain = brain;
   brain->brainConfig.runtimeEnvironment.test.enabled = true;
   brain->brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+  brain->brainConfig.datacenterFragment = 1;
 
   Rack racks[3] = {};
   Machine machines[3] = {};
@@ -1317,6 +1383,9 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
       slug.snprintf<"recovered-stateful-{itoa}"_ctv>(uint64_t(index));
       machinesReady = seedSchedulableMachine(*brain, racks[index], machines[index], uint128_t(0x19209001 + index),
                                              0x0a000191 + index, slug, sockets[index]) && machinesReady;
+      machines[index].fragment = 0x192100 + index;
+      machines[index].reportedDatacenterFragment = brain->brainConfig.datacenterFragment;
+      machines[index].reportedFragment = machines[index].fragment;
     }
   }
   suite.expect(machinesReady, "recovered_stateful_target_arms_control_streams");
@@ -1326,16 +1395,18 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
   // delete a stack object.
   ApplicationDeployment *predecessor = new ApplicationDeployment();
   seedCommonPlan(*predecessor, true);
-  predecessor->plan.config.applicationID = 19'209;
+  predecessor->plan.config.applicationID = allMasters ? 5 : 19'209;
   predecessor->plan.config.versionID = 1;
   predecessor->plan.config.type = ApplicationType::stateful;
   predecessor->plan.config.architecture = nametagCurrentBuildMachineArchitecture();
-  predecessor->plan.stateful.clientPrefix = (uint64_t(19'209) << 48) | (uint64_t(1) << 40);
-  predecessor->plan.stateful.siblingPrefix = (uint64_t(19'209) << 48) | (uint64_t(2) << 40);
-  predecessor->plan.stateful.cousinPrefix = (uint64_t(19'209) << 48) | (uint64_t(3) << 40);
-  predecessor->plan.stateful.seedingPrefix = (uint64_t(19'209) << 48) | (uint64_t(4) << 40);
-  predecessor->plan.stateful.shardingPrefix = (uint64_t(19'209) << 48) | (uint64_t(5) << 40);
+  const uint16_t applicationID = predecessor->plan.config.applicationID;
+  predecessor->plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 1);
+  predecessor->plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 2);
+  predecessor->plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 3);
+  predecessor->plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 4);
+  predecessor->plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 5);
   predecessor->plan.stateful.writerMode = allMasters ? StatefulWriterMode::allMasters : StatefulWriterMode::localSingleWriter;
+  predecessor->plan.stateful.neverShard = allMasters;
   predecessor->plan.stateful.allowUpdateInPlace = true;
   predecessor->nShardGroups = 0;
 
@@ -1347,6 +1418,14 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
   const uint64_t predecessorDeploymentID = predecessor->plan.config.deploymentID();
   brain->deployments.insert_or_assign(predecessorDeploymentID, predecessor);
   brain->deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
+  if (allMasters)
+  {
+    brain->exposeAllMastersSeedBootstrap = true;
+    brain->allMastersSeedBootstrapDeploymentID = successor.plan.config.deploymentID();
+    brain->allMastersSeedBootstrapShardGroup = 0;
+    brain->allMastersSeedBootstrap.targetDeploymentID = successor.plan.config.deploymentID();
+    brain->allMastersSeedBootstrap.shardGroup = 0;
+  }
 
   const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(
       successor.plan.stateful, successor.plan.config.applicationID, 0);
@@ -1365,6 +1444,22 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
     retained[index].state = index == 0 ? ContainerState::healthy : ContainerState::scheduled;
     retained[index].runtimeReady = true;
     retained[index].shardGroup = 0;
+    if (allMasters)
+    {
+      const uint16_t seedingPort = uint16_t(31'200 + index);
+      retained[index].advertisements.emplace(
+          roles.seeding,
+          Advertisement(
+              roles.seeding,
+              ContainerState::healthy,
+              ContainerState::destroying,
+              seedingPort));
+      retained[index].advertisingOnPorts.insert(seedingPort);
+      if (retained[index].state == ContainerState::healthy)
+      {
+        brain->mesh->advertise(roles.seeding, &retained[index], seedingPort, false);
+      }
+    }
     if (allMasters == false)
     {
       retained[index].explicitStatefulMeshRoles = roles;
@@ -1399,6 +1494,9 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
                "recovered_stateful_target_rehydrates_one_shard_and_schedules_missing_replica");
   suite.expect(replacement != nullptr && replacement->machine == &machines[2] &&
                    replacement->shardGroup == 0 && replacement->subscriptions.contains(roles.seeding) &&
+                   (!allMasters || replacement->subscriptions[roles.seeding].nature == SubscriptionNature::all) &&
+                   (!allMasters || !prodigyStatefulTopologyIsAllMastersSeedBootstrap(
+                       replacement->effectiveStatefulTopology(successor.plan))) &&
                    replacement->advertisements.contains(roles.client) == allMasters &&
                    (allMasters || successor.masterForShardGroup[0] == &retained[0]),
                "recovered_stateful_target_preserves_client_master_assignment");
@@ -1414,8 +1512,120 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
     brain->deployments.erase(predecessorDeploymentID);
     successor.containerIsHealthy(&retained[1]);
     successor.containerIsHealthy(replacement);
-    successor.destructContainer(replacement);
-    successor.containerDestroyed(replacement);
+    if (allMasters)
+    {
+      const uint128_t failedUUID = replacement->uuid;
+      brain->holdRuntimePersistence = true;
+      const uint32_t launchBytesBeforeFailure = machines[2].neuron.wBuffer.size();
+      successor.containerFailed(replacement, 1234, SIGKILL, String("retained storage unavailable"_ctv), false);
+      replacement = nullptr;
+      for (ContainerView *container : successor.containers)
+        if (container != &retained[0] && container != &retained[1]) replacement = container;
+      suite.expect(successor.nDeployed() == 3 && successor.nHealthy() == 2 &&
+                       replacement != nullptr && replacement->uuid != failedUUID,
+                   "running_all_masters_graph_replenishes_terminal_replica_failure");
+      suite.expect(replacement != nullptr && replacement->subscriptions.contains(roles.seeding) &&
+                       !prodigyStatefulTopologyIsAllMastersSeedBootstrap(
+                           replacement->effectiveStatefulTopology(successor.plan)) &&
+                       replacement->state == ContainerState::scheduled,
+                   "running_all_masters_graph_replacement_waits_for_seed_health");
+      auto seedPairings = brain->lastServingLaunchPlan.subscriptionPairings.find(roles.seeding);
+      suite.expect(seedPairings != brain->lastServingLaunchPlan.subscriptionPairings.end() &&
+                       seedPairings->second.size() == 2,
+                   "running_all_masters_graph_replacement_carries_two_live_seed_pairings");
+      // First prove a missing durable owner cannot publish a new address.
+      // Then re-attest while the original persistence write is still in flight:
+      // the callback must re-persist the rebound bootstrap, not strand it.
+      const uint128_t replacementUUID = replacement->uuid;
+      const uint128_t addressBeforeMissingOwnerRebind = replacement->pairingAddress();
+      const uint32_t peerPairingBytesBeforeRebind =
+          machines[0].neuron.wBuffer.size() + machines[1].neuron.wBuffer.size();
+      machines[2].fragment += 0x100;
+      machines[2].runtimeReady = true;
+      machines[2].reportedDatacenterFragment = brain->brainConfig.datacenterFragment;
+      machines[2].reportedFragment = machines[2].fragment;
+      brain->deployments.erase(successor.plan.config.deploymentID());
+      const bytell_hash_set<uint128_t> absentReplacementInventory = {};
+      brain->rebindMissingScheduledContainerMeshIdentitiesForReplay(
+          &machines[2], absentReplacementInventory);
+      suite.expect(replacement->pairingAddress() == addressBeforeMissingOwnerRebind &&
+                       machines[0].neuron.wBuffer.size() + machines[1].neuron.wBuffer.size() ==
+                           peerPairingBytesBeforeRebind,
+                   "running_all_masters_graph_missing_durable_owner_keeps_identity_unpublished");
+      brain->deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
+      const bool cancellationOwnedBeforeRebind = successor.operatorCancellationOwnsTransition;
+      successor.operatorCancellationOwnsTransition = true;
+      brain->rebindMissingScheduledContainerMeshIdentitiesForReplay(
+          &machines[2], absentReplacementInventory);
+      suite.expect(replacement->pairingAddress() == addressBeforeMissingOwnerRebind &&
+                       machines[0].neuron.wBuffer.size() + machines[1].neuron.wBuffer.size() ==
+                           peerPairingBytesBeforeRebind,
+                   "running_all_masters_graph_cancelled_durable_owner_keeps_identity_unpublished");
+      successor.operatorCancellationOwnsTransition = cancellationOwnedBeforeRebind;
+      local_container_subnet6 reattestedSubnet = {};
+      reattestedSubnet.dpfx = machines[2].reportedDatacenterFragment;
+      reattestedSubnet.mpfx[0] = uint8_t(machines[2].reportedFragment >> 16);
+      reattestedSubnet.mpfx[1] = uint8_t(machines[2].reportedFragment >> 8);
+      reattestedSubnet.mpfx[2] = uint8_t(machines[2].reportedFragment);
+      brain->rebindMissingScheduledContainerMeshIdentitiesForReplay(
+          &machines[2], absentReplacementInventory);
+      suite.expect(
+          ProdigyDeploymentTargetTestAccess::deferredSpinBootstrapMatchesMachineIdentity(
+              successor, reattestedSubnet) &&
+              machines[0].neuron.wBuffer.size() + machines[1].neuron.wBuffer.size() >
+                  peerPairingBytesBeforeRebind,
+          "running_all_masters_graph_inflight_replacement_rebinds_before_publication");
+      suite.expect(successor.ownsDeferredDurableContainerSpin(&machines[2], replacementUUID),
+                   "running_all_masters_graph_deferred_launch_retains_dispatch_ownership");
+      brain->finishRuntimePersistence(true);
+      auto retry = std::move(brain->deferredPersistenceContinuation);
+      suite.expect(bool(retry), "running_all_masters_graph_rebind_defers_until_persistence_turn");
+      if (retry) retry();
+      suite.expect(brain->pendingRuntimePersistence.size() == 1 &&
+                       machines[2].neuron.wBuffer.size() == launchBytesBeforeFailure,
+                   "running_all_masters_graph_inflight_rebind_repersistence_precedes_dispatch");
+      brain->finishRuntimePersistence(true);
+      suite.expect(ProdigyDeploymentTargetTestAccess::deferredSpinCount(successor) == 0 &&
+                       machines[2].neuron.wBuffer.size() > launchBytesBeforeFailure,
+                   "running_all_masters_graph_replacement_dispatches_once_after_fragment_reattestation");
+      brain->holdRuntimePersistence = false;
+      const auto currentReplacement = brain->containers.find(replacementUUID);
+      replacement = currentReplacement == brain->containers.end() ? nullptr : currentReplacement->second;
+      if (replacement)
+      {
+        const uint128_t persistedAddress = replacement->pairingAddress();
+        machines[2].fragment += 0x100;
+        brain->rebindMissingScheduledContainerMeshIdentitiesForReplay(
+            &machines[2], absentReplacementInventory);
+        suite.expect(replacement->pairingAddress() != persistedAddress &&
+                         replacement->pairingAddress() == MeshNode::addressForFragment(
+                             container_network_subnet6, brain->brainConfig.datacenterFragment,
+                             machines[2].fragment, replacement->fragment) &&
+                         !successor.ownsDeferredDurableContainerSpin(&machines[2], replacementUUID) &&
+                         brain->pendingRuntimePersistence.empty(),
+                     "restored_scheduled_graph_owner_rebinds_without_a_deferred_launch");
+        successor.containerIsHealthy(replacement);
+      }
+      successor.state = DeploymentState::running;
+      retained[0].runtimeReady = false;
+      retained[1].runtimeReady = false;
+      if (replacement)
+      {
+        successor.containerFailed(replacement, 1235, SIGKILL, String("no seed source"_ctv), false);
+        replacement = nullptr;
+      }
+      for (ContainerView *container : successor.containers)
+        if (container != &retained[0] && container != &retained[1]) replacement = container;
+      suite.expect(successor.nDeployed() == 2 && replacement == nullptr && successor.toSchedule.empty(),
+                   "running_all_masters_graph_without_live_seed_source_stays_degraded");
+      retained[0].runtimeReady = true;
+      retained[1].runtimeReady = true;
+    }
+    if (replacement)
+    {
+      successor.destructContainer(replacement);
+      successor.containerDestroyed(replacement);
+    }
   }
   suite.expect(successor.previous == nullptr && successor.waitingOnContainers.empty() && successor.schedulingStack.execution == nullptr,
                "recovered_stateful_target_cleans_pending_scheduler_before_stack_views_die");
@@ -1431,7 +1641,13 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
   }
   ApplicationDeployment emptyPredecessor = {};
   emptyPredecessor.plan = successor.plan;
+  emptyPredecessor.plan.config.applicationID = 19'209;
   emptyPredecessor.plan.config.versionID = 3;
+  emptyPredecessor.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(19'209, 1);
+  emptyPredecessor.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(19'209, 2);
+  emptyPredecessor.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(19'209, 3);
+  emptyPredecessor.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(19'209, 4);
+  emptyPredecessor.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(19'209, 5);
   emptyPredecessor.nShardGroups = 0;
   ApplicationDeployment emptySuccessor = {};
   emptySuccessor.plan = emptyPredecessor.plan;
@@ -1465,21 +1681,70 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
   delete brain;
 }
 
-struct ProdigyDeploymentTargetTestAccess {
-  static void calculate(ApplicationDeployment& deployment) { deployment.calculateTargets(); }
-  static bool shardHandoffTimerInitialized(const ApplicationDeployment& deployment)
-  {
-    return deployment.shardTimer.dispatcher != nullptr;
-  }
-  static void cancelShardHandoffTimeout(ApplicationDeployment& deployment)
-  {
-    Ring::queueCancelTimeout(&deployment.shardTimer);
-  }
-  static ContainerView *constructFixed(ApplicationDeployment& deployment, Machine *machine, uint128_t uuid)
-  {
-    return deployment.constructOnMachine(machine, ApplicationLifetime::base, {}, {}, uuid);
-  }
-};
+static void testConfirmedAbsentRecoveredContainerReleasesStatefulRack(TestSuite& suite)
+{
+  TestBrain brain = {};
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, true);
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+
+  Rack rack = {};
+  Machine machine = {};
+  machine.rack = &rack;
+  rack.machines.insert(&machine);
+
+  auto addRecovered = [&](uint128_t uuid) -> ContainerView * {
+    ContainerView *container = new ContainerView {};
+    container->uuid = uuid;
+    container->deploymentID = deployment.plan.config.deploymentID();
+    container->applicationID = deployment.plan.config.applicationID;
+    container->machine = &machine;
+    container->lifetime = ApplicationLifetime::base;
+    container->isStateful = true;
+    container->shardGroup = 0;
+    container->state = ContainerState::healthy;
+    container->runtimeReady = true;
+    deployment.containers.insert(container);
+    deployment.containersByShardGroup.insert(0, container);
+    deployment.countPerMachine[&machine] += 1;
+    deployment.countPerRack[&rack] += 1;
+    deployment.racksByShardGroup[0].insert(&rack);
+    deployment.nDeployedBase += 1;
+    deployment.nHealthyBase += 1;
+    brain.containers.insert_or_assign(container->uuid, container);
+    machine.upsertContainerIndexEntry(container->deploymentID, container);
+    return container;
+  };
+
+  ContainerView *first = addRecovered(uint128_t(0x1920a001));
+  ContainerView *second = addRecovered(uint128_t(0x1920a002));
+  const uint128_t firstUUID = first->uuid;
+  const uint128_t secondUUID = second->uuid;
+
+  suite.expect(deployment.discardConfirmedAbsentRecoveredContainer(first),
+               "confirmed_absent_recovered_container_discards_first_canonical_view");
+  suite.expect(brain.containers.contains(firstUUID) == false &&
+                   deployment.nDeployedBase == 1 && deployment.nHealthyBase == 1 &&
+                   deployment.racksByShardGroup[0].contains(&rack) &&
+                   deployment.replicaCountForShardGroupOnRack(0, &rack) == 1,
+               "confirmed_absent_recovered_container_preserves_shared_stateful_rack");
+
+  suite.expect(deployment.discardConfirmedAbsentRecoveredContainer(second),
+               "confirmed_absent_recovered_container_discards_last_canonical_view");
+  suite.expect(brain.containers.contains(secondUUID) == false &&
+                   deployment.countPerMachine.getIf(&machine) == 0 &&
+                   deployment.countPerRack.getIf(&rack) == 0 &&
+                   deployment.nDeployedBase == 0 && deployment.nHealthyBase == 0,
+               "confirmed_absent_recovered_container_releases_placement_counts");
+  suite.expect(deployment.racksByShardGroup[0].contains(&rack) == false &&
+                   deployment.replicaCountForShardGroupOnRack(0, &rack) == 0,
+               "confirmed_absent_recovered_container_releases_last_stateful_rack");
+
+  thisBrain = savedBrain;
+}
 
 static void testRecoveredPlannedStatefulIntermediateTarget(TestSuite& suite)
 {
@@ -1917,6 +2182,38 @@ static void testRecoveredStatefulQuorumDataStrategy(TestSuite& suite)
   suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::genesis,
                "removed_recovered_stateful_master_remains_genesis");
   deployment.masterForShardGroup.clear();
+
+  for (const uint16_t app : {uint16_t(2), uint16_t(5)})
+  {
+    deployment.state = DeploymentState::none;
+    deployment.plan.config.applicationID = app;
+    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    deployment.plan.stateful.neverShard = true;
+    deployment.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(app, 1);
+    deployment.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
+    deployment.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, 3);
+    deployment.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, 4);
+    deployment.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
+    suite.expect(prodigyGraphDeploymentPlanCanonical(deployment.plan, false) &&
+                     deployment.topologyUpgradeConstructionDataStrategy(0) == DataStrategy::genesis,
+                 "initial_all_masters_graph_uses_genesis_without_a_prior_replica");
+
+    master.deploymentID = deployment.plan.config.deploymentID();
+    master.runtimeReady = true;
+    deployment.containers.insert(&master);
+    suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding &&
+                     deployment.topologyUpgradeConstructionDataStrategy(0) == DataStrategy::seeding,
+                 "missing_all_masters_graph_replica_uses_existing_live_seed");
+    deployment.state = DeploymentState::running;
+    master.runtimeReady = false;
+    suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding &&
+                     deployment.canonicalGraphSeedSourceAvailable(0) == false,
+                 "running_all_masters_graph_without_ready_seed_never_authorizes_genesis");
+    master.runtimeReady = true;
+    suite.expect(deployment.canonicalGraphSeedSourceAvailable(0),
+                 "running_all_masters_graph_repair_requires_a_live_seed_source");
+    deployment.containers.clear();
+  }
 }
 
 static void testProtectedCousinServiceDefinitions(TestSuite& suite)
@@ -4597,6 +4894,7 @@ int main(void)
     testFreshStatefulFloor(suite);
     testRecoveredStatefulSuccessorTarget(suite, true);
     testRecoveredStatefulSuccessorTarget(suite, false);
+    testConfirmedAbsentRecoveredContainerReleasesStatefulRack(suite);
     testRecoveredStatefulHeadShardTarget(suite);
     testRecoveredStatefulQuorumDataStrategy(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

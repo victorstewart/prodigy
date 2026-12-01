@@ -25163,53 +25163,6 @@ public:
     containerRetirementInventoryByMachine.erase(machine->uuid);
   }
 
-  void rebindMissingScheduledContainerMeshIdentitiesForReplay(
-      Machine *machine,
-      const bytell_hash_set<uint128_t>& reportedMachineContainerUUIDs)
-  {
-    if (machine == nullptr || brainConfig.datacenterFragment == 0 ||
-        machine->fragment == 0)
-    {
-      return;
-    }
-
-    for (const auto& [deploymentID, machineContainers] :
-         machine->containersByDeploymentID)
-    {
-      (void)deploymentID;
-      for (ContainerView *container : machineContainers)
-      {
-        if (container == nullptr || container->state != ContainerState::scheduled ||
-            container->fragment == 0 ||
-            container->fragment == prodigyMothershipTunnelProviderRuntimeFragment ||
-            reportedMachineContainerUUIDs.contains(container->uuid))
-        {
-          continue;
-        }
-
-        // A fresh authenticated inventory proves this scheduled UUID never
-        // became a live process.  Its retained launch record can predate an
-        // authoritative machine-fragment recovery, so derive the replay
-        // address from the now-attested machine identity before resubmitting
-        // that same UUID.  No live container identity is rewritten here.
-        container->setMeshAddress(container_network_subnet6,
-                                  brainConfig.datacenterFragment,
-                                  machine->fragment,
-                                  container->fragment);
-        container->addresses.erase(
-            std::remove_if(container->addresses.begin(), container->addresses.end(),
-                           [](const IPPrefix& address) {
-                             return address.network.is6 && address.cidr == 128 &&
-                                    std::memcmp(address.network.v6,
-                                                container_network_subnet6.value,
-                                                sizeof(container_network_subnet6.value)) == 0;
-                           }),
-            container->addresses.end());
-        container->addresses.emplace_back(container->meshAddress, uint8_t(128));
-      }
-    }
-  }
-
   // Normal registration/state-upload replay is scheduler-owned. It must retain
   // the original generated-plan path so a fresh Neuron, or a post-close replay
   // of a scheduled UUID, can receive its first bootstrap before any accepted
@@ -25362,6 +25315,9 @@ public:
         // mesh identity are assigned when scheduling commits, so it is not a
         // launchable Neuron bootstrap yet.
         if (container->state == ContainerState::planned) continue;
+        // The deferred launch's persistence receipt owns its first dispatch.
+        // Rebuilding it here would bypass admission during a reconnect.
+        if (deployment->ownsDeferredDurableContainerSpin(machine, container->uuid)) continue;
         if (containerRuntimeStateRetired(masterAuthorityRuntimeState, container->uuid)) continue;
         if (container->state == ContainerState::scheduled && container->isStateful &&
             deployment->hydrateOwnedRecoveryWhiteholeBindings(machine, container) == false)
@@ -59582,6 +59538,8 @@ public:
           bool replayMissingExactOwners = false;
           if (postCloseInventory)
           {
+            rebindMissingScheduledContainerMeshIdentitiesForReplay(
+                neuron->machine, reportedMachineContainerUUIDs);
             // A fresh inventory can prove only that the first launch did not
             // become a live local container. Re-submit the same canonical
             // bootstrap, never a replacement UUID; Neuron re-adopts an
@@ -59589,13 +59547,15 @@ public:
             // if that UUID is truly absent.
             for (const auto& [deploymentID, machineContainers] : neuron->machine->containersByDeploymentID)
             {
-              (void)deploymentID;
+              const auto owner = deployments.find(deploymentID);
+              if (owner == deployments.end() || owner->second == nullptr) continue;
               for (ContainerView *container : machineContainers)
               {
                 if (container != nullptr &&
                     (container->state == ContainerState::scheduled ||
                      container->state == ContainerState::crashedRestarting) &&
-                    reportedMachineContainerUUIDs.contains(container->uuid) == false)
+                    reportedMachineContainerUUIDs.contains(container->uuid) == false &&
+                    owner->second->ownsDeferredDurableContainerSpin(neuron->machine, container->uuid) == false)
                 {
                   replayMissingExactOwners = true;
                   break;
@@ -59634,8 +59594,6 @@ public:
           }
           if (replayMissingExactOwners)
           {
-            rebindMissingScheduledContainerMeshIdentitiesForReplay(
-                neuron->machine, reportedMachineContainerUUIDs);
             queueNeuronStateUploadForMachine(neuron->machine);
             refreshNeuronControlHandshakeWatchdog(neuron, "state-upload-replay");
             noteWorkerStateUpload(neuron);
@@ -59645,6 +59603,15 @@ public:
           if (neuron->machine->runtimeReady)
             prodigyTraceMachineStage("brain-neuron-runtime-ready", neuron->machine->uuid, neuron->ioGeneration);
           promoteMachineToHealthyIfReady(neuron->machine);
+          for (const auto& [deploymentID, deployment] : deployments)
+          {
+            (void)deploymentID;
+            if (deployment != nullptr)
+            {
+              deployment->resumeDurableContainerSpinsAfterMachineIdentity(
+                  neuron->machine);
+            }
+          }
           refreshNeuronControlHandshakeWatchdog(neuron, "state-upload");
           // A resource observation can be older/larger than the sealed desired
           // plan. Reserve it before claims resume, even while the ordinary

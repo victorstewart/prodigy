@@ -31,6 +31,11 @@ ordinary_observer_mothership=
 two_cluster_coexistence=0
 workspace_root=
 manifest_path=
+existing_cluster_name=
+existing_workspace_root=
+existing_manifest_path=
+keep_existing_cluster=0
+cleanup_receipt_path=
 machines=3
 brains=3
 test_machine_logical_cores="${PRODIGY_DEV_TEST_MACHINE_LOGICAL_CORES:-8}"
@@ -60,6 +65,8 @@ master_index=0
 fault_mode=link
 fault_targets=
 fault_start=2
+fault_wait_file=
+fault_wait_timeout=60
 fault_start_on_ready=0
 fault_duration=0
 fault_cycles=0
@@ -154,8 +161,29 @@ do
       --require-brain-log-substring=*)
          required_log_substrings+=("${1#*=}")
          ;;
+      --existing-cluster-name=*)
+         existing_cluster_name="${1#*=}"
+         ;;
+      --existing-workspace-root=*)
+         existing_workspace_root="${1#*=}"
+         ;;
+      --existing-manifest-path=*)
+         existing_manifest_path="${1#*=}"
+         ;;
+      --keep-existing-cluster=*)
+         keep_existing_cluster="${1#*=}"
+         ;;
+      --cleanup-receipt-path=*)
+         cleanup_receipt_path="${1#*=}"
+         ;;
       --tunnel-ebpf=*|--host-ingress-ebpf=*|--host-egress-ebpf=*|--fake-ipv4-boundary-ebpf=*|--private-ipv4-prefix=*|--switchboard-gateway-index=*)
          fail "runtime-owned artifact and network overrides are no longer harness options: ${1%%=*}"
+         ;;
+      --fault-wait-file=*)
+         fault_wait_file="${1#*=}"
+         ;;
+      --fault-wait-timeout=*)
+         fault_wait_timeout="${1#*=}"
          ;;
       --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*)
          key="${1%%=*}"
@@ -195,11 +223,17 @@ boolean()
    [[ "$1" == 0 || "$1" == 1 ]]
 }
 
-for value in "${machines}" "${brains}" "${test_machine_logical_cores}" "${test_machine_memory_mb}" "${test_machine_storage_mb}" "${duration}" "${inter_container_mtu}" "${mothership_autoscale_interval_seconds}" "${update_command_timeout}" "${update_continuity_probe_interval_ms}" "${update_continuity_max_failures}" "${fault_start}" "${fault_duration}" "${fault_cycles}" "${fault_down}" "${fault_up}" "${post_fault_window}" "${deploy_fourth_start}" "${deploy_ping_port}" "${deploy_report_attempts}" "${deploy_report_poll_interval_ms}"
+for value in "${machines}" "${brains}" "${test_machine_logical_cores}" "${test_machine_memory_mb}" "${test_machine_storage_mb}" "${duration}" "${inter_container_mtu}" "${mothership_autoscale_interval_seconds}" "${update_command_timeout}" "${update_continuity_probe_interval_ms}" "${update_continuity_max_failures}" "${fault_start}" "${fault_wait_timeout}" "${fault_duration}" "${fault_cycles}" "${fault_down}" "${fault_up}" "${post_fault_window}" "${deploy_fourth_start}" "${deploy_ping_port}" "${deploy_report_attempts}" "${deploy_report_poll_interval_ms}"
 do
    unsigned "${value}" || fail "numeric option is invalid: ${value}"
 done
 [[ "${machines}" -ge 1 && "${machines}" -le 128 && "${brains}" -ge 1 && "${brains}" -le "${machines}" ]] || fail "machines/brains shape is invalid"
+if [[ -n "${fault_wait_file}" ]]
+then
+   [[ "${fault_wait_file}" == /* && ! -e "${fault_wait_file}" &&
+      -d "$(dirname "${fault_wait_file}")" && ! -L "$(dirname "${fault_wait_file}")" ]] ||
+      fail "fault wait file must name a new file in a non-symlink absolute directory"
+fi
 [[ "${runner_mode}" == oneshot || "${runner_mode}" == persistent ]] || fail "runner mode must be oneshot or persistent"
 [[ "${brain_bootstrap_family}" =~ ^(ipv4|private6|public6|multihome6)$ ]] || fail "brain bootstrap family is invalid"
 [[ "${fault_mode}" =~ ^(link|crash|flap)$ ]] || fail "fault mode is invalid"
@@ -207,6 +241,35 @@ for value in "${two_cluster_coexistence}" "${enable_fake_ipv4_boundary}" "${upda
 do
    boolean "${value}" || fail "boolean option is invalid: ${value}"
 done
+boolean "${keep_existing_cluster}" || fail "keep-existing-cluster must be boolean"
+if [[ -n "${cleanup_receipt_path}" ]]
+then
+   [[ "${cleanup_receipt_path}" == /* && ! -e "${cleanup_receipt_path}" &&
+      -d "$(dirname "${cleanup_receipt_path}")" && ! -L "$(dirname "${cleanup_receipt_path}")" ]] ||
+      fail "cleanup receipt must name a new file in a non-symlink absolute directory"
+fi
+attach_existing_cluster=0
+if [[ -n "${existing_cluster_name}" || -n "${existing_workspace_root}" || -n "${existing_manifest_path}" || "${keep_existing_cluster}" == 1 ]]
+then
+   [[ -n "${existing_cluster_name}" && -n "${existing_workspace_root}" && -n "${existing_manifest_path}" &&
+      "${keep_existing_cluster}" == 1 ]] ||
+      fail "existing cluster attach requires name, workspace, manifest, and keep-existing-cluster=1"
+   [[ "${existing_cluster_name}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || fail "existing cluster name is invalid"
+   [[ "${existing_workspace_root}" == /* && "${existing_manifest_path}" == /* ]] ||
+      fail "existing cluster workspace and manifest must be absolute"
+   [[ -d "${existing_workspace_root}" && ! -L "${existing_workspace_root}" ]] ||
+      fail "existing cluster workspace must be a non-symlink directory"
+   [[ -f "${existing_manifest_path}" && ! -L "${existing_manifest_path}" ]] ||
+      fail "existing cluster manifest must be a non-symlink regular file"
+   [[ "$(readlink -f "${existing_manifest_path}")" == "$(readlink -f "${existing_workspace_root}")/test-cluster-manifest.json" ]] ||
+      fail "existing cluster manifest must be the workspace test-cluster manifest"
+   [[ -n "${PRODIGY_MOTHERSHIP_TIDESDB_PATH:-}" && "${PRODIGY_MOTHERSHIP_TIDESDB_PATH}" == /* &&
+      -d "${PRODIGY_MOTHERSHIP_TIDESDB_PATH}" && ! -L "${PRODIGY_MOTHERSHIP_TIDESDB_PATH}" ]] ||
+      fail "existing cluster attach requires a non-symlink absolute Mothership state directory"
+   [[ "${runner_mode}" == oneshot && -z "${runtime_qualification}" && "${two_cluster_coexistence}" == 0 ]] ||
+      fail "existing cluster attach only supports normal one-shot harness trials"
+   attach_existing_cluster=1
+fi
 if [[ -n "${update_fault_receipt}" ]]
 then
    fail "receipt-gated update faults require the typed per-member rollout receipt report; descriptive clusterReport updateStage is not a receipt"
@@ -330,19 +393,28 @@ then
 fi
 
 tmpdir="$(mktemp -d "${repo_root}/.run/prodigy-dev-harness.XXXXXX")"
-if [[ -z "${workspace_root}" ]]
+if [[ "${attach_existing_cluster}" == 1 ]]
 then
-   workspace_root="${tmpdir}/workspace"
+   workspace_root="${existing_workspace_root}"
+   provider_manifest="${existing_manifest_path}"
+   manifest_path="${existing_manifest_path}"
+   cluster_name="${existing_cluster_name}"
+   create_log="${tmpdir}/attach.log"
+else
+   if [[ -z "${workspace_root}" ]]
+   then
+      workspace_root="${tmpdir}/workspace"
+   fi
+   [[ "${workspace_root}" == /* ]] || fail "workspace root must be absolute"
+   provider_manifest="${workspace_root}/test-cluster-manifest.json"
+   if [[ -z "${manifest_path}" ]]
+   then
+      manifest_path="${provider_manifest}"
+   fi
+   cluster_name="harness-$$-${RANDOM}"
+   export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${PRODIGY_MOTHERSHIP_TIDESDB_PATH:-${tmpdir}/mothership.tidesdb}"
+   create_log="${tmpdir}/create.log"
 fi
-[[ "${workspace_root}" == /* ]] || fail "workspace root must be absolute"
-provider_manifest="${workspace_root}/test-cluster-manifest.json"
-if [[ -z "${manifest_path}" ]]
-then
-   manifest_path="${provider_manifest}"
-fi
-cluster_name="harness-$$-${RANDOM}"
-export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${PRODIGY_MOTHERSHIP_TIDESDB_PATH:-${tmpdir}/mothership.tidesdb}"
-create_log="${tmpdir}/create.log"
 cluster_created=0
 keep_tmp="${PRODIGY_DEV_KEEP_TMP:-0}"
 update_command_pid=
@@ -395,6 +467,9 @@ cleanup()
       elif ! rg -q '(^|[[:space:]])removeCluster success=1([[:space:]]|$)' "${tmpdir}/remove.log"
       then
          cleanup_failure="removeCluster did not report exact success receipt"
+      elif [[ -n "${cleanup_receipt_path}" ]] && ! cp "${tmpdir}/remove.log" "${cleanup_receipt_path}"
+      then
+         cleanup_failure="could not preserve exact removeCluster receipt"
       fi
       if [[ -n "${cleanup_failure}" ]]
       then
@@ -436,6 +511,8 @@ then
 fi
 jq -e 'type == "array"' <<< "${policies}" >/dev/null || fail "OS update policies JSON is invalid"
 
+if [[ "${attach_existing_cluster}" == 0 ]]
+then
 create_request="$(jq -nc \
    --arg name "${cluster_name}" \
    --arg workspace "${workspace_root}" \
@@ -487,6 +564,10 @@ then
 fi
 cluster_created=1
 
+else
+   printf 'MOTHERSHIP_ATTACH cluster=%s workspace=%s\n' "${cluster_name}" "${workspace_root}" >"${create_log}"
+fi
+
 for _ in $(seq 1 600)
 do
    [[ -s "${provider_manifest}" ]] && break
@@ -499,10 +580,23 @@ then
    ln -sfn "${provider_manifest}" "${manifest_path}"
 fi
 
+mothership_locked_retry()
+{
+   local output="$1" attempt
+   shift
+   for ((attempt = 0; attempt < 20; ++attempt))
+   do
+      if "$@" >"${output}" 2>&1; then return 0; fi
+      grep -Fq 'tidesdb_open failed: locked (-12)' "${output}" || return 1
+      sleep 0.1
+   done
+   return 1
+}
+
 cluster_report()
 {
    local output="$1"
-   timeout 8s "${mothership_bin}" clusterReport "${cluster_name}" >"${output}" 2>&1
+   mothership_locked_retry "${output}" timeout 8s "${mothership_bin}" clusterReport "${cluster_name}"
 }
 
 application_report()
@@ -1154,6 +1248,17 @@ resolve_fault_targets()
    local master
    master="$(master_index_from_report "${report}")"
    case "${specification}" in
+      probe-other)
+         [[ -n "${fault_wait_file}" && -s "${fault_wait_file}" && ! -L "${fault_wait_file}" ]] || return 1
+         local receipt selected probe_indices
+         receipt="$(cat "${fault_wait_file}")"
+         [[ "${receipt}" =~ ^GRAPH_TWO_PROBE_SEEDED\ seal=[0-9a-f]+\ machines=([0-9,]+)\ fault_machine=([0-9]+)$ ]] || return 1
+         probe_indices=",${BASH_REMATCH[1]},"
+         selected="${BASH_REMATCH[2]}"
+         [[ "${selected}" =~ ^[1-9][0-9]*$ && "${selected}" -le "${machines}" ]] || return 1
+         [[ "${probe_indices}" != *",${selected},"* ]] || return 1
+         echo "${selected}"
+         ;;
       master)
          [[ -n "${master}" ]] || return 1
          echo "${master}"
@@ -1186,6 +1291,17 @@ resolve_fault_targets()
 
 if [[ -n "${fault_targets}" ]]
 then
+   if [[ -n "${fault_wait_file}" ]]
+   then
+      fault_wait_deadline=$(( $(date +%s) + fault_wait_timeout ))
+      while [[ ! -s "${fault_wait_file}" ]]
+      do
+         [[ ! -L "${fault_wait_file}" ]] || fail "fault wait file became a symlink"
+         [[ $(date +%s) -lt ${fault_wait_deadline} ]] || fail "fault wait file was not published within ${fault_wait_timeout}s: ${fault_wait_file}"
+         sleep 0.1
+      done
+      echo "FAULT_BARRIER path=${fault_wait_file}"
+   fi
    sleep "${fault_start}"
    fault_report="${tmpdir}/fault-baseline.log"
    cluster_report "${fault_report}" || fail "could not report cluster before fault"
@@ -1199,7 +1315,7 @@ then
    up_ms=$((fault_up * 1000))
    fault_log="${tmpdir}/fault.log"
    fault_started="$(date +%s%3N)"
-   "${mothership_bin}" faultTestCluster "${cluster_name}" "${fault_mode}" "${resolved_fault_targets}" "${duration_ms}" "${fault_cycles}" "${down_ms}" "${up_ms}" >"${fault_log}" 2>&1 &
+   mothership_locked_retry "${fault_log}" "${mothership_bin}" faultTestCluster "${cluster_name}" "${fault_mode}" "${resolved_fault_targets}" "${duration_ms}" "${fault_cycles}" "${down_ms}" "${up_ms}" &
    fault_pid="$!"
    echo "FAULT_APPLIED mode=${fault_mode} targets=${resolved_fault_targets}"
    sleep 0.2

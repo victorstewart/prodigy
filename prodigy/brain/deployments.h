@@ -3,6 +3,7 @@
 #include <services/debug.h>
 #include <prodigy/debug.h>
 #include <prodigy/runtime.trace.h>
+#include <prodigy/container.mesh.identity.h>
 #include <prodigy/container.services.h>
 #include <prodigy/retained.container.recovery.h>
 #include <prodigy/brain/timing.knobs.h>
@@ -1431,9 +1432,9 @@ private:
   bool durableContainerLaunchPersistenceContinuationQueued = false;
 
   // A scheduled container already owns its placement reservation.  When the
-  // shared persistence writer is temporarily at capacity, retain only the
-  // existing launch request and retry it from Brain's existing post-completion
-  // heartbeat owner.
+  // shared persistence writer is temporarily at capacity, or the target
+  // machine loses its attested identity before dispatch, retain only the
+  // existing launch request and retry it from the corresponding Brain owner.
   // The request is discarded as soon as its scheduled owner is no longer
   // current; it never becomes a second deployment state machine.
   struct DeferredDurableContainerSpin {
@@ -1443,6 +1444,9 @@ private:
     String bootstrap = {};
     ContainerPlan launchPlan = {};
     bool waitingForServingAuthority = false;
+    bool waitingForMachineIdentity = false;
+    bool persistenceInFlight = false;
+    bool repersistAfterIdentityRebind = false;
     bool retainedStorageRecoveryLaunch = false;
     String retainedSourceBootstrap = {};
     uint64_t deploymentID = 0;
@@ -1514,6 +1518,30 @@ private:
     return containerIt->second;
   }
 
+  bool durableContainerSpinMachineIdentityCurrent(
+      BrainBase *brain,
+      const DeferredDurableContainerSpin& deferred) const
+  {
+    Machine *machine = deferred.machine;
+    if (brain == nullptr || machine == nullptr ||
+        brain->neuronControlStreamActive(machine) == false ||
+        machine->state != MachineState::healthy ||
+        machine->runtimeReady == false ||
+        machine->reportedDatacenterFragment != brain->brainConfig.datacenterFragment ||
+        machine->reportedFragment != machine->fragment)
+    {
+      return false;
+    }
+
+    local_container_subnet6 reportedSubnet = {};
+    reportedSubnet.dpfx = machine->reportedDatacenterFragment;
+    reportedSubnet.mpfx[0] = uint8_t(machine->reportedFragment >> 16);
+    reportedSubnet.mpfx[1] = uint8_t(machine->reportedFragment >> 8);
+    reportedSubnet.mpfx[2] = uint8_t(machine->reportedFragment);
+    return prodigyValidateContainerPlanMeshIdentity(
+        deferred.launchPlan, reportedSubnet);
+  }
+
   void failDurableContainerSpinPersistence(
       BrainBase *brain,
       const DeferredDurableContainerSpin& deferred,
@@ -1550,9 +1578,15 @@ private:
 
   void armDurableContainerLaunchPersistenceContinuation(void)
   {
+    auto retryable = std::find_if(
+        deferredDurableContainerSpins.begin(), deferredDurableContainerSpins.end(),
+        [](const auto& pending) {
+          return !pending.waitingForServingAuthority &&
+                 !pending.waitingForMachineIdentity &&
+                 !pending.persistenceInFlight;
+        });
     if (durableContainerLaunchPersistenceContinuationQueued ||
-        std::none_of(deferredDurableContainerSpins.begin(), deferredDurableContainerSpins.end(),
-                     [](const auto& pending) { return !pending.waitingForServingAuthority; }))
+        retryable == deferredDurableContainerSpins.end())
     {
       return;
     }
@@ -1578,8 +1612,8 @@ private:
     }) == false)
     {
       durableContainerLaunchPersistenceContinuationQueued = false;
-      DeferredDurableContainerSpin rejected = std::move(deferredDurableContainerSpins.back());
-      deferredDurableContainerSpins.pop_back();
+      DeferredDurableContainerSpin rejected = std::move(*retryable);
+      deferredDurableContainerSpins.erase(retryable);
       failDurableContainerSpinPersistence(brain, rejected, currentDurableContainerSpin(brain, rejected));
     }
   }
@@ -1614,6 +1648,19 @@ private:
         continue;
       }
 
+      if (deferred.waitingForMachineIdentity &&
+          durableContainerSpinMachineIdentityCurrent(brain, deferred) == false)
+      {
+        deferredDurableContainerSpins.push_back(std::move(deferred));
+        continue;
+      }
+      if (deferred.persistenceInFlight)
+      {
+        deferredDurableContainerSpins.push_back(std::move(deferred));
+        continue;
+      }
+      deferred.waitingForMachineIdentity = false;
+
       const BrainBase::UpdateSelfPersistenceAdmission admission = brain->updateSelfPersistenceAdmission();
       if (admission == BrainBase::UpdateSelfPersistenceAdmission::backpressured)
       {
@@ -1640,6 +1687,106 @@ private:
     armDurableContainerLaunchPersistenceContinuation();
   }
 
+  bool rebindDurableContainerSpinMeshIdentity(
+      DeferredDurableContainerSpin& deferred,
+      uint128_t containerUUID,
+      uint8_t datacenterFragment,
+      uint32_t machineFragment,
+      uint8_t containerFragment)
+  {
+    const uint128_t meshAddress = MeshNode::addressForFragment(
+        container_network_subnet6, datacenterFragment, machineFragment, containerFragment);
+    ContainerPlan updatedPlan = deferred.launchPlan;
+    updatedPlan.addresses.erase(
+        std::remove_if(updatedPlan.addresses.begin(), updatedPlan.addresses.end(),
+                       [](const IPPrefix& address) {
+                         return address.network.is6 && address.cidr == 128 &&
+                                std::memcmp(address.network.v6,
+                                            container_network_subnet6.value,
+                                            sizeof(container_network_subnet6.value)) == 0;
+                       }),
+        updatedPlan.addresses.end());
+    updatedPlan.addresses.emplace_back(meshAddress, uint8_t(128));
+
+    NeuronContainerBootstrap bootstrap = {};
+    if (BitseryEngine::deserializeSafe(deferred.bootstrap, bootstrap) == false ||
+        bootstrap.plan.uuid != containerUUID)
+    {
+      return false;
+    }
+    bootstrap.plan = updatedPlan;
+    String updatedBootstrap = {};
+    if (BitseryEngine::serialize(updatedBootstrap, bootstrap) == false)
+    {
+      return false;
+    }
+
+    // Do not expose either representation until both replacements are valid.
+    deferred.launchPlan = std::move(updatedPlan);
+    deferred.bootstrap = std::move(updatedBootstrap);
+    deferred.repersistAfterIdentityRebind |= deferred.persistenceInFlight;
+    return true;
+  }
+
+public:
+  bool ownsDeferredDurableContainerSpin(const Machine *machine, uint128_t containerUUID) const
+  {
+    return std::any_of(
+        deferredDurableContainerSpins.begin(), deferredDurableContainerSpins.end(),
+        [machine, containerUUID](const DeferredDurableContainerSpin& deferred) {
+          return deferred.machine == machine && deferred.containerUUID == containerUUID;
+        });
+  }
+
+  // A deferred launch retains both its decoded plan and its exact wire
+  // bootstrap. An ordinary restored launch has no deferred wire record and
+  // will regenerate its bootstrap from the re-attested container view.
+  bool rebindDeferredDurableContainerSpinMeshIdentity(
+      Machine *machine,
+      uint128_t containerUUID,
+      uint8_t datacenterFragment,
+      uint32_t machineFragment,
+      uint8_t containerFragment)
+  {
+    if (machine == nullptr || containerUUID == 0 || datacenterFragment == 0 ||
+        machineFragment == 0 || containerFragment == 0)
+    {
+      return false;
+    }
+
+    for (DeferredDurableContainerSpin& deferred : deferredDurableContainerSpins)
+    {
+      if (deferred.machine == machine && deferred.containerUUID == containerUUID)
+      {
+        if (currentDurableContainerSpin(thisBrain, deferred) == nullptr)
+        {
+          return false;
+        }
+        return rebindDurableContainerSpinMeshIdentity(
+            deferred, containerUUID, datacenterFragment, machineFragment, containerFragment);
+      }
+    }
+    return true;
+  }
+
+  void resumeDurableContainerSpinsAfterMachineIdentity(Machine *machine)
+  {
+    if (machine == nullptr)
+    {
+      return;
+    }
+    const bool hasWaitingLaunch = std::any_of(
+        deferredDurableContainerSpins.begin(), deferredDurableContainerSpins.end(),
+        [machine](const DeferredDurableContainerSpin& deferred) {
+          return deferred.waitingForMachineIdentity && deferred.machine == machine;
+        });
+    if (hasWaitingLaunch)
+    {
+      retryDeferredDurableContainerSpins();
+    }
+  }
+
+private:
   uint64_t configuredAutoscalePeriodSeconds(void) const
   {
     const uint32_t configuredSeconds = thisBrain->brainConfig.autoscaleIntervalSeconds;
@@ -4117,7 +4264,23 @@ public:
 
   DataStrategy topologyUpgradeConstructionDataStrategy(uint32_t shardGroup) const
   {
+    if (plan.stateful.writerMode == StatefulWriterMode::allMasters && prodigyGraphDeploymentPlanCanonical(plan, false))
+    {
+      return architectedStatefulConstructionDataStrategy(shardGroup);
+    }
     return statefulWorkerTopologyUpgradeLocksShardGroup(shardGroup) ? DataStrategy::seeding : DataStrategy::sharding;
+  }
+
+  bool canonicalGraphSeedSourceAvailable(uint32_t shardGroup) const
+  {
+    return plan.stateful.writerMode == StatefulWriterMode::allMasters &&
+        prodigyGraphDeploymentPlanCanonical(plan, false) &&
+        std::any_of(containers.begin(), containers.end(), [&](ContainerView *container) {
+          return container != nullptr && container->deploymentID == plan.config.deploymentID() &&
+              container->isStateful && container->shardGroup == shardGroup &&
+              container->lifetime == ApplicationLifetime::base &&
+              container->state == ContainerState::healthy && container->runtimeReady;
+        });
   }
 
   DataStrategy architectedStatefulConstructionDataStrategy(uint32_t shardGroup) const
@@ -4132,23 +4295,29 @@ public:
       return DataStrategy::seeding;
     }
 
-    // A predecessor-free deployment normally begins from genesis.  Recovery
-    // can instead reconstruct a canonical healthy client for this shard after
-    // an accepted handoff's predecessor was already culled.  Seed only from
-    // that exact live owner; a null or stale transient master entry must not
-    // change fresh deployment semantics.
-    auto master = masterForShardGroup.find(shardGroup);
-    if (master != masterForShardGroup.end())
-    {
-      ContainerView *container = master->second;
-      if (container != nullptr && containers.contains(container) &&
+    const auto canSeed = [&](ContainerView *container) {
+      return container != nullptr && containers.contains(container) &&
           container->deploymentID == plan.config.deploymentID() &&
           container->isStateful && container->shardGroup == shardGroup &&
           container->lifetime == ApplicationLifetime::base &&
-          container->state == ContainerState::healthy && container->runtimeReady)
-      {
-        return DataStrategy::seeding;
-      }
+          container->state == ContainerState::healthy && container->runtimeReady;
+    };
+    // All-masters graphs never populate masterForShardGroup. A missing slot in
+    // an established graph must subscribe to its surviving same-deployment
+    // seeders before receiving the ordinary client role at health.
+    if (plan.stateful.writerMode == StatefulWriterMode::allMasters &&
+        prodigyGraphDeploymentPlanCanonical(plan, false) &&
+        (state == DeploymentState::running || canonicalGraphSeedSourceAvailable(shardGroup)))
+    {
+      return DataStrategy::seeding;
+    }
+
+    // Single-writer recovery can reconstruct a canonical client after the
+    // predecessor was culled. A null or stale master cannot authorize a seed.
+    auto master = masterForShardGroup.find(shardGroup);
+    if (master != masterForShardGroup.end() && canSeed(master->second))
+    {
+      return DataStrategy::seeding;
     }
     return DataStrategy::genesis;
   }
@@ -5869,21 +6038,35 @@ private:
     }
 
     const std::weak_ptr<uint8_t> lifetime = brain->persistenceLifetime;
+    deferred.persistenceInFlight = true;
+    deferredDurableContainerSpins.push_back(std::move(deferred));
     brain->persistLocalRuntimeStateAsync(
-        [brain, lifetime, this, deferred = std::move(deferred)](bool durable) mutable {
+        [brain, lifetime, this, deploymentID, containerUUID, replaceContainerUUID](bool durable) {
           if (lifetime.expired())
           {
             return;
           }
-          // The callback retains only a raw deployment identity.  Prove the
-          // Brain still indexes this exact owner before any member access.
-          auto deploymentIt = brain->deployments.find(deferred.deploymentID);
+          // The callback resolves the retained record rather than a stale
+          // capture: a state upload may have rebound it while this write ran.
+          auto deploymentIt = brain->deployments.find(deploymentID);
           if (deploymentIt == brain->deployments.end() || deploymentIt->second != this)
           {
-            ApplicationDeployment::releaseDurableContainerSpinReplacementWaiter(
-                brain, deferred.deploymentID, deferred.replaceContainerUUID);
+            releaseDurableContainerSpinReplacementWaiter(brain, deploymentID, replaceContainerUUID);
             return;
           }
+          auto deferredIt = std::find_if(
+              this->deferredDurableContainerSpins.begin(), this->deferredDurableContainerSpins.end(),
+              [containerUUID](const DeferredDurableContainerSpin& pending) {
+                return pending.containerUUID == containerUUID && pending.persistenceInFlight;
+              });
+          if (deferredIt == this->deferredDurableContainerSpins.end())
+          {
+            releaseDurableContainerSpinReplacementWaiter(brain, deploymentID, replaceContainerUUID);
+            return;
+          }
+          DeferredDurableContainerSpin deferred = std::move(*deferredIt);
+          this->deferredDurableContainerSpins.erase(deferredIt);
+          deferred.persistenceInFlight = false;
           ContainerView *container = currentDurableContainerSpin(brain, deferred);
           if (container == nullptr)
           {
@@ -5898,9 +6081,28 @@ private:
             failDurableContainerSpinPersistence(brain, deferred, container);
             return;
           }
+          if (deferred.repersistAfterIdentityRebind)
+          {
+            // This receipt persisted the predecessor identity. Seal the
+            // rebound bootstrap before a Neuron can receive it.
+            deferred.repersistAfterIdentityRebind = false;
+            deferDurableContainerSpinForPersistence(std::move(deferred));
+            return;
+          }
           if (routineStatefulVersionChangeLacksQualifiedHandoff())
           {
             failDurableContainerSpinPersistence(brain, deferred, container, routineStatefulHandoffFailure());
+            return;
+          }
+          if (durableContainerSpinMachineIdentityCurrent(brain, deferred) == false)
+          {
+            // The durable scheduled owner is replayable, but a reconnect can
+            // invalidate the machine identity between persistence admission
+            // and dispatch. Keep this exact launch queued until an accepted
+            // state upload re-attests the target fragment. Neuron remains the
+            // independent final validator and never sees a stale plan.
+            deferred.waitingForMachineIdentity = true;
+            deferDurableContainerSpinForPersistence(std::move(deferred));
             return;
           }
           if (deferred.replaceContainerUUID != 0)
@@ -7558,7 +7760,8 @@ public:
     }
     StatefulDataAuthority desired;
     ProdigyAllMastersSeedBootstrap bootstrap;
-    if (thisBrain && thisBrain->desiredAllMastersSeedBootstrap(plan.config.deploymentID(), container->shardGroup, bootstrap)) {
+    if (dataStrategy != DataStrategy::seeding && thisBrain &&
+        thisBrain->desiredAllMastersSeedBootstrap(plan.config.deploymentID(), container->shardGroup, bootstrap)) {
       prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, container->shardGroup, plan.config);
       container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
       container->explicitStatefulTopology.allMastersSeedBootstrap = bootstrap;
@@ -10050,8 +10253,58 @@ public:
     if (plan.isStateful)
     {
       const uint32_t shardGroup = container->shardGroup;
+      Rack *rack = machine->rack;
       while (containersByShardGroup.eraseEntry(shardGroup, container))
       {
+      }
+
+      // racksByShardGroup is a presence set, so release the recovered
+      // container's placement fence only after every other same-shard owner
+      // and outstanding machine claim on this rack is gone. Leaving an empty
+      // recovered rack behind makes replicaCountForShardGroupOnRack report a
+      // phantom member and can prevent the ordinary deficit scheduler from
+      // constructing a replacement.
+      bool rackStillReserved = false;
+      if (rack != nullptr)
+      {
+        for (ContainerView *remaining : containersByShardGroup[shardGroup])
+        {
+          if (remaining != nullptr && remaining->machine != nullptr &&
+              remaining->machine->rack == rack &&
+              remaining->state != ContainerState::destroyed)
+          {
+            rackStillReserved = true;
+            break;
+          }
+        }
+        if (rackStillReserved == false)
+        {
+          for (Machine *rackMachine : rack->machines)
+          {
+            if (rackMachine == nullptr)
+            {
+              continue;
+            }
+            for (const Machine::Claim& claim : rackMachine->claims)
+            {
+              if (claim.ticket != nullptr && claim.ticket->deployment == this &&
+                  std::find(claim.shardGroups.begin(), claim.shardGroups.end(), shardGroup) !=
+                      claim.shardGroups.end())
+              {
+                rackStillReserved = true;
+                break;
+              }
+            }
+            if (rackStillReserved)
+            {
+              break;
+            }
+          }
+        }
+        if (rackStillReserved == false)
+        {
+          racksByShardGroup[shardGroup].erase(rack);
+        }
       }
 
       auto master = masterForShardGroup.find(shardGroup);
@@ -10274,6 +10527,13 @@ public:
       waitingOnContainers.clear();
     }
 
+    const uint32_t failedShardGroup = container->shardGroup;
+    const bool replenishCanonicalGraphReplica =
+        restarted == false && container->deploymentID == plan.config.deploymentID() &&
+        container->lifetime == ApplicationLifetime::base && state == DeploymentState::running &&
+        plan.stateful.writerMode == StatefulWriterMode::allMasters &&
+        prodigyGraphDeploymentPlanCanonical(plan, false);
+
     if (restarted == false)
     {
       if (failedBeforeDeployHealthy)
@@ -10282,8 +10542,15 @@ public:
         stateChangedAtMs = Time::now<TimeResolution::ms>();
       }
 
-      countPerMachine[container->machine] -= 1;
-      countPerRack[container->machine->rack] -= 1;
+      if (replenishCanonicalGraphReplica)
+      {
+        releaseContainerPlacementCounts(container);
+      }
+      else
+      {
+        countPerMachine[container->machine] -= 1;
+        countPerRack[container->machine->rack] -= 1;
+      }
 
       if (plan.isStateful)
       {
@@ -10294,6 +10561,20 @@ public:
       // non restartable container could've had services exposed
       destructContainer(container);
       containerDestroyed(container);
+
+      // Radar and Pulse are fixed three-replica all-master graphs. If a
+      // retained runtime cannot be restarted, retire that exact slot and let
+      // ordinary placement construct a fresh same-deployment replica. Its
+      // construction strategy is seeding, so it cannot advertise healthy
+      // until a surviving peer has supplied the graph.
+      if (replenishCanonicalGraphReplica && canonicalGraphSeedSourceAvailable(failedShardGroup))
+      {
+        architect(nullptr, false, false, false);
+        if (toSchedule.size() > 0)
+        {
+          schedule(nullptr);
+        }
+      }
 
       if (failedCanary)
       {
@@ -10646,7 +10927,8 @@ public:
               }
               StatefulDataAuthority desired;
               ProdigyAllMastersSeedBootstrap bootstrap;
-              if (thisBrain->desiredAllMastersSeedBootstrap(plan.config.deploymentID(), container->shardGroup, bootstrap)) {
+              if (work.data != DataStrategy::seeding &&
+                  thisBrain->desiredAllMastersSeedBootstrap(plan.config.deploymentID(), container->shardGroup, bootstrap)) {
                 prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, container->shardGroup, plan.config);
                 container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
                 container->explicitStatefulTopology.allMastersSeedBootstrap = bootstrap;
@@ -12940,6 +13222,127 @@ public:
     next = nullptr;
   }
 };
+
+inline void BrainBase::rebindMissingScheduledContainerMeshIdentitiesForReplay(
+    Machine *machine,
+    const bytell_hash_set<uint128_t>& reportedMachineContainerUUIDs)
+{
+  if (machine == nullptr || brainConfig.datacenterFragment == 0 ||
+      machine->fragment == 0)
+  {
+    return;
+  }
+
+  for (const auto& [deploymentID, machineContainers] :
+       machine->containersByDeploymentID)
+  {
+    (void)deploymentID;
+    for (ContainerView *container : machineContainers)
+    {
+      if (container == nullptr || container->state != ContainerState::scheduled ||
+          container->fragment == 0 ||
+          container->fragment == prodigyMothershipTunnelProviderRuntimeFragment ||
+          reportedMachineContainerUUIDs.contains(container->uuid))
+      {
+        continue;
+      }
+
+      // A fresh authenticated inventory proves this scheduled UUID never
+      // became a live process.  Its retained launch record can predate an
+      // authoritative machine-fragment recovery, so derive the replay
+      // address from the now-attested machine identity before resubmitting
+      // that same UUID.  No live container identity is rewritten here.
+      const uint128_t previousPairingAddress = container->pairingAddress();
+      auto deploymentIt = deployments.find(container->deploymentID);
+      if (deploymentIt == deployments.end() || deploymentIt->second == nullptr ||
+          deploymentIt->second->rebindDeferredDurableContainerSpinMeshIdentity(
+              machine, container->uuid, brainConfig.datacenterFragment,
+              machine->fragment, container->fragment) == false)
+      {
+        // An unavailable deployment or a malformed deferred bootstrap must
+        // leave the canonical view and peer policies untouched.
+        continue;
+      }
+
+      // Publish only after the durable wire record accepted the same tuple.
+      container->setMeshAddress(container_network_subnet6,
+                                brainConfig.datacenterFragment,
+                                machine->fragment,
+                                container->fragment);
+      container->addresses.erase(
+          std::remove_if(container->addresses.begin(), container->addresses.end(),
+                         [](const IPPrefix& address) {
+                           return address.network.is6 && address.cidr == 128 &&
+                                  std::memcmp(address.network.v6,
+                                              container_network_subnet6.value,
+                                              sizeof(container_network_subnet6.value)) == 0;
+                         }),
+          container->addresses.end());
+      container->addresses.emplace_back(container->meshAddress, uint8_t(128));
+
+      if (previousPairingAddress == container->pairingAddress() || mesh == nullptr)
+      {
+        continue;
+      }
+
+      // The scheduled owner may already have been announced to a ready
+      // peer before its target Neuron disconnected. Endpoint address is
+      // part of the pairing key, so withdraw the old address before adding
+      // the re-attested address; an activate-only update would leave both
+      // policies live. Peers that are not ready receive the current
+      // endpoint through their ordinary readiness replay.
+      for (const auto& [service, advertisers] : container->subscribedTo)
+      {
+        for (MeshNode *advertiserNode : advertisers)
+        {
+          ContainerView *advertiser = static_cast<ContainerView *>(advertiserNode);
+          if (advertiser == nullptr || advertiser->readyForPairingNotifications() == false)
+          {
+            continue;
+          }
+          const uint128_t secret = mesh->pairingSecretFor(advertiser, container, service);
+          if (secret == 0)
+          {
+            continue;
+          }
+          advertiser->advertisementPairing(secret, previousPairingAddress, service,
+                                           container->applicationID, false);
+          advertiser->advertisementPairing(secret, container->pairingAddress(), service,
+                                           container->applicationID, true);
+        }
+      }
+
+      for (const auto& [service, subscribers] : container->advertisingTo)
+      {
+        auto advertisementIt = container->advertisements.find(service);
+        if (advertisementIt == container->advertisements.end())
+        {
+          continue;
+        }
+        for (MeshNode *subscriberNode : subscribers)
+        {
+          ContainerView *subscriber = static_cast<ContainerView *>(subscriberNode);
+          if (subscriber == nullptr ||
+              subscriber->readyForSubscriptionPairingNotifications() == false)
+          {
+            continue;
+          }
+          const uint128_t secret = mesh->pairingSecretFor(container, subscriber, service);
+          if (secret == 0)
+          {
+            continue;
+          }
+          subscriber->subscriptionPairing(secret, previousPairingAddress, service,
+                                           advertisementIt->second.port,
+                                           container->applicationID, false);
+          subscriber->subscriptionPairing(secret, container->pairingAddress(), service,
+                                           advertisementIt->second.port,
+                                           container->applicationID, true);
+        }
+      }
+    }
+  }
+}
 
 inline uint32_t BrainBase::expireFailedDeployments(int64_t nowMs)
 {
