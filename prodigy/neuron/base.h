@@ -343,6 +343,8 @@ public:
     (void)container;
   }
 
+  virtual void retryPendingPairingsAfterDeviceRegistration() {}
+
   // Private cousin leases share the normal container overlay table. Its desired
   // destinations come from the same session records that own their TCP grants.
   virtual void deferStartupPairing(uint128_t, bool, const String&) {}

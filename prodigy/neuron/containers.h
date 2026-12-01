@@ -2215,6 +2215,7 @@ private:
       {
         container->networkCleanupComplete = false;
         container->networkCleanupAttempts = 0;
+        thisNeuron->retryPendingPairingsAfterDeviceRegistration();
       }
       return true;
     }

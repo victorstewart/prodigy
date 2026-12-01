@@ -3228,6 +3228,18 @@ protected:
     return pendingAdvertisementPairings.contains(container) || pendingSubscriptionPairings.contains(container);
   }
 
+  void retryPendingPairingsAfterDeviceRegistration() override
+  {
+    if (pendingAdvertisementPairings.empty() && pendingSubscriptionPairings.empty()) return;
+    // Registration installs the device in existing peers' maps. A running
+    // peer can already have the opposite half of a pairing queued for it.
+    for (const auto& [uuid, container] : containers)
+    {
+      if (container != nullptr && !container->pendingDestroy && streamIsActive(container) &&
+          hasPendingStartupPairings(uuid)) applyPendingPairings(container);
+    }
+  }
+
   void applyPendingPairings(Container *container)
   {
     if (container == nullptr)
