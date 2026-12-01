@@ -204,7 +204,7 @@ trap 'exit 143' TERM
 
 request() {
   local name=$1 workspace=$2
-  local machine_cores=4
+  local machine_cores=${3:-4}
   [[ ${PRODIGY_DEV_COUSIN_GRAPH:-0} != 1 ]] || machine_cores=8
   # Fleet prefixes require the ordinary BGP-enabled environment. The inactive
   # peer is confined to each fake machine's loopback; this scenario qualifies
@@ -218,7 +218,7 @@ request() {
 
 create_cluster() {
   local name=$1 workspace=$2 log=$3 request_json
-  request_json=$(request "$name" "$workspace")
+  request_json=$(request "$name" "$workspace" "${4:-}")
   printf '%s\n' "$request_json" >"$ROOT/$name-request.json"
   m "create-$name" 180 "$log" createCluster "$request_json"
   ok "$log" createCluster

@@ -845,6 +845,7 @@ add_executable(prodigy_mothership_cluster_remove_unit ${CMAKE_CURRENT_SOURCE_DIR
 add_executable(prodigy_mothership_cluster_create_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_cluster_create_unit.cpp)
 add_executable(prodigy_mothership_production_pair_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_production_pair_unit.cpp)
 add_executable(prodigy_mothership_physical_fault_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_physical_fault_unit.cpp)
+add_executable(prodigy_stateful_reseed_encode EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_stateful_reseed_encode.cpp)
 add_executable(prodigy_mothership_nametag_qualification_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_nametag_qualification_unit.cpp)
 add_executable(prodigy_mothership_g6_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_g6_registry_unit.cpp)
 add_executable(prodigy_mothership_addmachines_progress_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_addmachines_progress_unit.cpp)
@@ -966,6 +967,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_mothership_production_pair_unit
    prodigy_mothership_physical_fault_unit
    prodigy_mothership_nametag_qualification_unit
+   prodigy_stateful_reseed_encode
    prodigy_mothership_g6_registry_unit
    prodigy_mothership_addmachines_progress_unit
    prodigy_mothership_unix_connect_unit
