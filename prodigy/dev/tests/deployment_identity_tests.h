@@ -76,7 +76,7 @@ static void testDeploymentIdentityReceipt(TestSuite& suite)
   String serialized = {}, expected = {}, failure = {};
   BitseryEngine::serialize(serialized, plan);
   const bool hashed = prodigyComputeSHA256Hex(serialized, expected, &failure);
-  suite.expect(persistedDecoded && parsedEndpoint && hashed && persisted.version == 5 && persisted.found && !persisted.live &&
+  suite.expect(persistedDecoded && parsedEndpoint && hashed && persisted.version == 6 && persisted.found && !persisted.live &&
                    persisted.applicationID == applicationID && persisted.deploymentID == deploymentID &&
                    persisted.versionID == 9 && persisted.clusterUUID == clusterUUID &&
                    persisted.canonicalPlanSHA256 == expected &&
@@ -148,6 +148,20 @@ static void testDeploymentIdentityReceipt(TestSuite& suite)
                    uint16_t(MothershipTopic::pullDeploymentIdentity), malformed, malformed + sizeof(malformed)),
                "deployment_identity_ingress_rejects_truncated_request");
 
+  String identityRequest;
+  auto validatesIdentityRequest = [&] {
+    auto *frame = reinterpret_cast<Message *>(identityRequest.data());
+    return ProdigyIngressValidation::validateMothershipPayload(frame->topic, frame->args, frame->terminal());
+  };
+  Message::construct(identityRequest, MothershipTopic::pullDeploymentIdentity, deploymentID);
+  suite.expect(validatesIdentityRequest(), "deployment_identity_ingress_accepts_legacy_request");
+  identityRequest.clear();
+  Message::construct(identityRequest, MothershipTopic::pullDeploymentIdentity, deploymentID, uint32_t(7));
+  suite.expect(validatesIdentityRequest(), "deployment_identity_ingress_accepts_ipv6_endpoint_request");
+  identityRequest.clear();
+  Message::construct(identityRequest, MothershipTopic::pullDeploymentIdentity, deploymentID, uint32_t(8));
+  suite.expect(!validatesIdentityRequest(), "deployment_identity_ingress_rejects_unsupported_request_version");
+
   DeploymentIdentityReport runtime = {};
   runtime.version = 4; runtime.found = runtime.live = runtime.isStateful = true;
   runtime.clusterUUID = clusterUUID; runtime.statefulRuntimeCohortConverged = true;
@@ -175,7 +189,8 @@ static void testDeploymentIdentityReceipt(TestSuite& suite)
 
   suite.expect(prodigyDeploymentIdentityReportVersionSupported(2, 2) &&
       prodigyDeploymentIdentityReportVersionSupported(4, 2) && prodigyDeploymentIdentityReportVersionSupported(5, 2) &&
-      !prodigyDeploymentIdentityReportVersionSupported(1, 2) && !prodigyDeploymentIdentityReportVersionSupported(6, 2) &&
+      prodigyDeploymentIdentityReportVersionSupported(6, 2) && prodigyDeploymentIdentityReportVersionSupported(7, 2) &&
+      !prodigyDeploymentIdentityReportVersionSupported(1, 2) && !prodigyDeploymentIdentityReportVersionSupported(8, 2) &&
       !prodigyDeploymentIdentityReportVersionSupported(3, 4) && prodigyDeploymentIdentityReportVersionSupported(5, 4),
       "deployment_identity_versions_keep_required_field_gates");
 

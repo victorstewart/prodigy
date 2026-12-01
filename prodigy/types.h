@@ -7770,6 +7770,7 @@ public:
   uint128_t clusterUUID = 0;
   uint128_t machineUUID = 0;
   uint128_t containerUUID = 0;
+  uint128_t clientMeshAddress = 0; // v7, an opted-in diagnostic on the authenticated identity pull
   bool writable = false;
   bool clientServing = false;
   bool allMasters = false;
@@ -7895,7 +7896,7 @@ public:
 // Supported versions are additive; consumers still enforce the minimum
 // version containing the fields on which their specific decision depends.
 static inline bool prodigyDeploymentIdentityReportVersionSupported(uint32_t version, uint32_t minimum = 1)
-{ return minimum >= 1 && minimum <= 6 && version >= minimum && version <= 6; }
+{ return minimum >= 1 && minimum <= 7 && version >= minimum && version <= 7; }
 
 template <typename S>
 static void serialize(S&& serializer, DeploymentIdentityReport& report)
@@ -7937,6 +7938,7 @@ static void serialize(S&& serializer, DeploymentIdentityReport& report)
       if (report.version >= 4) serializeDeploymentIdentityStatefulMemberV4(nested, member);
       else serialize(nested, member);
       if (report.version >= 5) nested.object(member.nativeSourceCutReceipt);
+      if (report.version >= 7) nested.value16b(member.clientMeshAddress);
     });
     serializer.value1b(report.statefulRuntimeCohortConverged);
     serializer.container(report.app6TruthMeshReceipts, 3, [&](auto& nested, DeploymentIdentityApp6TruthMeshReceipt& receipt) {

@@ -369,14 +369,18 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
         return consumeVariable(cursor, terminal) && consumeVariable(cursor, terminal) && cursor == terminal;
       }
     case MothershipTopic::pullTaskReport:
+      {
+        uint64_t deploymentID = 0;
+        return extractFixed(cursor, terminal, deploymentID) && cursor == terminal;
+      }
     case MothershipTopic::pullDeploymentIdentity:
       {
         uint64_t deploymentID = 0;
-        if (extractFixed(cursor, terminal, deploymentID) == false)
-        {
-          return false;
-        }
-        return (cursor == terminal);
+        if (!extractFixed(cursor, terminal, deploymentID) || deploymentID == 0) return false;
+        if (cursor == terminal) return true;
+        uint32_t requestedVersion = 0;
+        return extractFixed(cursor, terminal, requestedVersion) && cursor == terminal &&
+            (requestedVersion == 6 || requestedVersion == 7);
       }
     case MothershipTopic::admitStatelessDeployment:
       {

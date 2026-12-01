@@ -16658,13 +16658,14 @@ REMOTE_RUNTIME
 
   bool readDeploymentIdentity(const MothershipProdigyCluster& cluster, uint64_t deploymentID,
                               DeploymentIdentityReport& report, String& failure, bool requireLive = true,
-                              bool allowMissing = false)
+                              bool allowMissing = false, bool clientEndpoints = false)
   {
     report = {};
     socket.close();
     String targetName = cluster.name;
     if (!configureControlTarget(targetName.c_str(), &failure) || !socket.ensureConnected()) return false;
-    Message::construct(socket.wBuffer, MothershipTopic::pullDeploymentIdentity, deploymentID);
+    if (clientEndpoints) Message::construct(socket.wBuffer, MothershipTopic::pullDeploymentIdentity, deploymentID, uint32_t(7));
+    else Message::construct(socket.wBuffer, MothershipTopic::pullDeploymentIdentity, deploymentID);
     if (!socket.send()) { failure = socket.ioFailureDetail(); socket.close(); return false; }
     Message *response = socket.recvExpectedTopic(MothershipTopic::pullDeploymentIdentity);
     if (!response) { failure.assign("deployment identity observation unavailable"_ctv); socket.close(); return false; }
@@ -31376,7 +31377,10 @@ LOCAL_RUNTIME
       valid = registry.getClusterByIdentity(String(argv[0]), cluster, &failure);
     }
     if (valid) {
-      valid = readDeploymentIdentity(cluster, deploymentID, report, failure) &&
+      valid = (seedDetails && readDeploymentIdentity(cluster, deploymentID, report, failure, true, false, true)) ||
+          readDeploymentIdentity(cluster, deploymentID, report, failure);
+      if (valid) failure.clear();
+      valid = valid &&
           prodigyIsSHA256HexDigest(report.canonicalPlanSHA256) &&
           prodigyIsSHA256HexDigest(report.containerBlobSHA256) && report.containerBlobBytes != 0;
     }
@@ -31387,6 +31391,13 @@ LOCAL_RUNTIME
         report.containerBlobSHA256.c_str(), (unsigned long long)report.containerBlobBytes, failure.c_str());
     if (!valid) exit(EXIT_FAILURE);
     for (const auto& member : report.statefulRuntimeCohort) {
+      if (seedDetails && member.clientMeshAddress) {
+        char address[INET6_ADDRSTRLEN] = {};
+        if (::inet_ntop(AF_INET6, &member.clientMeshAddress, address, sizeof(address)))
+          basics_log("deploymentIdentityClient containerUUID=%016llx%016llx machineUUID=%016llx%016llx ipv6=%s\n",
+              (unsigned long long)(member.containerUUID >> 64), (unsigned long long)member.containerUUID,
+              (unsigned long long)(member.machineUUID >> 64), (unsigned long long)member.machineUUID, address);
+      }
       const auto* selected = nametagSourceCutMember(report, member.shardGroup);
       // A single-writer shard has one deterministic cut source. Every
       // all-masters replica is independently writable and carries its own

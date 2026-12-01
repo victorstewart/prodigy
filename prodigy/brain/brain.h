@@ -52817,7 +52817,10 @@ public:
           uint64_t deploymentID = 0;
           Message::extractArg<ArgumentNature::fixed>(args, deploymentID);
           DeploymentIdentityReport report = {};
-          if (args != message->terminal() || deploymentID == 0)
+          uint32_t requestedVersion = 6;
+          if (size_t(message->terminal() - args) == sizeof(uint32_t))
+            Message::extractArg<ArgumentNature::fixed>(args, requestedVersion);
+          if (args != message->terminal() || deploymentID == 0 || (requestedVersion != 6 && requestedVersion != 7))
           {
             String serialized = {};
             BitseryEngine::serialize(serialized, report);
@@ -52840,7 +52843,7 @@ public:
             // v4 appends source-boundary evidence from the authenticated
             // native store receipt; Mothership rejects older projections for
             // cross-site staged seeding.
-            report.version = 6;
+            report.version = requestedVersion;
             String serializedPlan = {}, digestFailure = {};
             BitseryEngine::serialize(serializedPlan, *observedPlan);
             if (prodigyComputeSHA256Hex(serializedPlan, report.canonicalPlanSHA256, &digestFailure))
@@ -52952,6 +52955,7 @@ public:
                   // cross-site store receipt exists.
                   member.clientServing = runtime.plan.statefulMeshRoles.client != 0 &&
                       runtime.plan.advertisements.contains(runtime.plan.statefulMeshRoles.client);
+                  if (requestedVersion >= 7 && member.clientServing) member.clientMeshAddress = container->meshAddress;
                   // Do not reconstruct seed/session evidence from desired
                   // topology.  Only an authenticated store receipt from this
                   // exact current Neuron incarnation may populate it.
