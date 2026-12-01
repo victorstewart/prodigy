@@ -1927,6 +1927,17 @@ int main(void)
         ProdigyIngressValidation::validateContainerPayloadForNeuron, false);
     globalControlCapChecks("global_single_writer_control_neuron_to_container_accepts_16k", ContainerTopic::globalSingleWriterControl,
         ProdigyIngressValidation::validateContainerPayloadForHub, false);
+    String storeReceiptPayload;
+    ProdigyStatefulStoreReceipt storeReceipt;
+    storeReceipt.protocolVersion = ProdigyStatefulStoreReceipt::localSourceCutVersion;
+    suite.expect(BitseryEngine::serialize(storeReceiptPayload, storeReceipt), "local_store_receipt_fixture_encodes");
+    frame.clear(); Message::construct(frame, ContainerTopic::statefulStoreReceipt, storeReceiptPayload);
+    message = reinterpret_cast<Message *>(frame.data());
+    suite.expect(ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()),
+                 "local_store_receipt_container_to_neuron_accepts_encoded_frame");
+    suite.expect(!ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal() - 1),
+                 "local_store_receipt_container_to_neuron_rejects_truncated_frame");
+
     // New control topics use the ordinary bounded variable framing. These
     // tests pass explicit frame bounds so truncation/trailing bytes cannot be
     // hidden by a stale Message::size field.

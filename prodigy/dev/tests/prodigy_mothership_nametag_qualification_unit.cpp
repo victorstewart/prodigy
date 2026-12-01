@@ -1,9 +1,11 @@
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <iterator>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <prodigy/mothership/mothership.cluster.registry.h>
@@ -615,8 +617,214 @@ static void replayWorkloadRoutingContract()
   assert(!prodigyNametagQualificationReplayRelayTimely(release, 1001));
 }
 
-int main()
+static int testStatefulReseedRegistry()
 {
+  auto directory = (std::filesystem::temp_directory_path() / "prodigy-stateful-reseed-XXXXXX").string();
+  assert(::mkdtemp(directory.data()) != nullptr);
+  String path(directory.c_str()), failure;
+  auto registry = std::make_unique<MothershipClusterRegistry>(path);
+  MothershipStatefulReseedRecord reseed;
+  auto& recovery = reseed.intent;
+  recovery.stale.targetClusterUUID = 0x310;
+  recovery.stale.targetDeploymentID = (uint64_t(3) << 48) | 1;
+  recovery.stale.targetContainerUUID = 0x311;
+  recovery.stale.applicationID = 3;
+  recovery.stale.storeKind = DeploymentIdentityStoreKind::kv;
+  recovery.stale.shardGroup = 1; recovery.stale.nShardGroups = 3;
+  recovery.replacementDeploymentID = recovery.stale.targetDeploymentID;
+  recovery.replacementContainerUUID = 0x312;
+  recovery.replacementPlanSHA256 = digest('d');
+  recovery.seedGeneration = 2;
+  auto& donor = recovery.source;
+  donor.operationUUID = 0x316; donor.requestUUID = 0x317;
+  donor.sourceClusterUUID = recovery.stale.targetClusterUUID;
+  donor.sourceDeploymentID = recovery.stale.targetDeploymentID;
+  donor.sourceContainerUUID = 0x319; donor.applicationID = 3;
+  donor.storeKind = DeploymentIdentityStoreKind::kv;
+  donor.shardGroup = 1; donor.nShardGroups = 3;
+  donor.retainUntilMilliseconds = Time::now<TimeResolution::ms>() + 30'000;
+  assert(mothershipStatefulReseedRecordValid(reseed));
+  auto localWithRoute = recovery; localWithRoute.seedRouteUUID = 0x31b;
+  assert(!mothershipStatefulReseedIntentValid(localWithRoute));
+  auto localSelfSeed = recovery; localSelfSeed.source.sourceContainerUUID = localSelfSeed.stale.targetContainerUUID;
+  assert(!mothershipStatefulReseedIntentValid(localSelfSeed));
+  auto remote = recovery; remote.source.sourceClusterUUID = 0x318;
+  remote.seedRouteUUID = 0x313; remote.targetGatewayMachineUUID = 0x314; remote.sourceGatewayMachineUUID = 0x315;
+  assert(!mothershipStatefulReseedIntentValid(remote));
+  MothershipStatefulReseedRecord localRecord; localRecord.intent = recovery;
+  localRecord.cut = recovery.source; localRecord.cut.response = localRecord.cut.ready = true;
+  localRecord.cut.memberRequestUUID = 0x31c; localRecord.cut.cutUUID = 0x31d; localRecord.cut.cutGeneration = 1;
+  localRecord.cut.contentSHA256 = digest('a'); localRecord.cut.headsSHA256 = digest('b');
+  ProdigyStatefulStoreSeedAuthority localAuthority;
+  assert(mothershipStatefulReseedAuthority(localRecord, localAuthority) &&
+      localAuthority.protocolVersion == ProdigyStatefulStoreSeedAuthority::localSourceCutVersion &&
+      localAuthority.sourceClusterUUID == localAuthority.targetClusterUUID && !localAuthority.seedRouteUUID);
+  ProdigyStatefulStoreReceipt localReceipt;
+  localReceipt.protocolVersion = ProdigyStatefulStoreReceipt::localSourceCutVersion;
+  localReceipt.localContainerUUID = localAuthority.targetContainerUUID;
+  localReceipt.localClusterUUID = localAuthority.targetClusterUUID;
+  localReceipt.deploymentID = localAuthority.targetDeploymentID;
+  localReceipt.storeKind = localAuthority.storeKind; localReceipt.shardGroup = localAuthority.shardGroup;
+  localReceipt.nShardGroups = localAuthority.nShardGroups; localReceipt.writable = true;
+  localReceipt.siblingSessionUUID = 0x31e; localReceipt.siblingSessionGeneration = localAuthority.seedGeneration;
+  localReceipt.siblingSessionHealthy = true; localReceipt.seededFromClusterUUID = localAuthority.sourceClusterUUID;
+  localReceipt.seededFromContainerUUID = localAuthority.sourceContainerUUID;
+  localReceipt.seedGeneration = localAuthority.seedGeneration; localReceipt.seedFixtureSHA256 = localAuthority.fixtureSHA256;
+  localReceipt.appliedWatermarkSHA256 = digest('c');
+  localReceipt.sourceContentWatermarkSHA256 = localReceipt.materializedContentSHA256 = localAuthority.sourceContentWatermarkSHA256;
+  localReceipt.sourceCatchupWatermarkSHA256 = localReceipt.materializedHeadsSHA256 = localAuthority.sourceCatchupWatermarkSHA256;
+  localReceipt.operationUUID = localAuthority.operationUUID;
+  localReceipt.sourceBaselineOperationUUID = localAuthority.sourceBaselineOperationUUID;
+  localReceipt.sourceRequestUUID = localAuthority.sourceRequestUUID;
+  localReceipt.sourceMemberRequestUUID = localAuthority.sourceMemberRequestUUID;
+  localReceipt.sourceDeploymentID = localAuthority.sourceDeploymentID;
+  localReceipt.cutUUID = localAuthority.cutUUID; localReceipt.cutGeneration = localAuthority.cutGeneration;
+  localReceipt.sourceCutScope = localAuthority.sourceCutScope;
+  localReceipt.retainUntilMilliseconds = localAuthority.retainUntilMilliseconds;
+  localReceipt.cutMaterialized = localReceipt.committedHeadsDominateCut = true;
+  assert(prodigyStatefulStoreReceiptMatchesSourceCutAuthority(localReceipt, localAuthority));
+  localReceipt.seedRouteUUID = 0x31f;
+  assert(!prodigyStatefulStoreReceiptMatchesSourceCutAuthority(localReceipt, localAuthority));
+  localReceipt.seedRouteUUID = 0;
+  auto query = mothershipStatefulReseedStagingQuery(recovery);
+  assert(prodigyStatefulStoreReseedValid(query) && query.checksBootstrap() && !query.staged &&
+         query.targetContainerUUID == recovery.replacementContainerUUID && query.shardGroup == 1 && query.nShardGroups == 3);
+  auto response = query;
+  response.staged = response.response = true;
+  String encodedStaging;
+  ProdigyStatefulStoreReseed decodedStaging;
+  assert(prodigyStatefulStoreReseedValid(response) && BitseryEngine::serialize(encodedStaging, response) &&
+         encodedStaging.size() <= 128 && BitseryEngine::deserializeSafe(encodedStaging, decodedStaging) &&
+         decodedStaging == response && !prodigyStatefulStoreReseedValid(decodedStaging, true));
+  auto retirement = mothershipStatefulReseedRetirementQuery(recovery);
+  assert(prodigyStatefulStoreReseedValid(retirement) && retirement.retiresMember() && !retirement.completed &&
+      retirement.targetContainerUUID == recovery.replacementContainerUUID);
+  auto retirementResponse = retirement; retirementResponse.response = retirementResponse.completed = true;
+  String encodedRetirement; ProdigyStatefulStoreReseed decodedRetirement;
+  assert(prodigyStatefulStoreReseedValid(retirementResponse) && BitseryEngine::serialize(encodedRetirement, retirementResponse) &&
+      BitseryEngine::deserializeSafe(encodedRetirement, decodedRetirement) && decodedRetirement == retirementResponse);
+  localRecord.authorityDispatched = true; localRecord.receipt = localReceipt; localRecord.retirementConfirmed = true;
+  assert(mothershipStatefulReseedRecordValid(localRecord));
+  auto prematureRetirement = localRecord; prematureRetirement.receipt = {.protocolVersion = 0};
+  assert(!mothershipStatefulReseedRecordValid(prematureRetirement));
+  query.bootstrapOperationUUID = 0;
+  assert(!prodigyStatefulStoreReseedValid(query));
+  auto memberStage = recovery.stale;
+  memberStage.protocolVersion = memberStage.memberStageVersion;
+  memberStage.bootstrapSourceClusterUUID = recovery.source.sourceClusterUUID;
+  memberStage.bootstrapOperationUUID = recovery.source.operationUUID;
+  memberStage.bootstrapSeedGeneration = recovery.seedGeneration;
+  assert(prodigyStatefulStoreReseedValid(memberStage));
+  auto memberPending = memberStage; memberPending.response = true;
+  assert(prodigyStatefulStoreReseedValid(memberPending) && !memberPending.staged && !memberPending.replacementContainerUUID);
+  auto memberReady = memberPending; memberReady.staged = true; memberReady.replacementContainerUUID = recovery.replacementContainerUUID;
+  assert(prodigyStatefulStoreReseedValid(memberReady));
+  ++memberReady.replacementContainerUUID;
+  assert(prodigyStatefulStoreReseedValid(memberReady));
+  auto stagedAsStale = recovery; stagedAsStale.stale = memberStage;
+  assert(!mothershipStatefulReseedIntentValid(stagedAsStale));
+  auto retirementAsStale = recovery; retirementAsStale.stale = retirement;
+  assert(!mothershipStatefulReseedIntentValid(retirementAsStale));
+  MothershipStatefulReseedStageRecord stage;
+  stage.intent.stale = recovery.stale;
+  stage.intent.source = recovery.source;
+  stage.intent.replacementDeploymentID = recovery.stale.targetDeploymentID;
+  stage.intent.seedRouteUUID = recovery.seedRouteUUID;
+  stage.intent.targetGatewayMachineUUID = recovery.targetGatewayMachineUUID;
+  stage.intent.sourceGatewayMachineUUID = recovery.sourceGatewayMachineUUID;
+  stage.intent.seedGeneration = recovery.seedGeneration;
+  DeploymentPlan plan;
+  plan.config.applicationID = recovery.stale.applicationID;
+  plan.config.versionID = 1;
+  plan.config.type = ApplicationType::stateful;
+  plan.isStateful = true;
+  plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  assert(BitseryEngine::serialize(stage.intent.replacementPlan, plan));
+  assert(prodigyComputeSHA256Hex(stage.intent.replacementPlan, stage.intent.replacementPlanSHA256));
+  bool resumed = false;
+  assert(registry->persistStatefulReseedStage(stage, resumed, &failure) && !resumed);
+  auto invalidStage = stage;
+  invalidStage.intent.stale = memberStage;
+  assert(!registry->persistStatefulReseedStage(invalidStage, resumed, &failure));
+  invalidStage = stage;
+  invalidStage.replacementContainerUUID = recovery.stale.targetContainerUUID;
+  assert(!registry->persistStatefulReseedStage(invalidStage, resumed, &failure));
+  stage.replacementContainerUUID = recovery.replacementContainerUUID;
+  assert(registry->persistStatefulReseedStage(stage, resumed, &failure) && resumed);
+  invalidStage = stage;
+  ++invalidStage.replacementContainerUUID;
+  assert(!registry->persistStatefulReseedStage(invalidStage, resumed, &failure));
+  auto wrongShard = recovery;
+  ++wrongShard.source.shardGroup;
+  assert(!mothershipStatefulReseedIntentValid(wrongShard));
+  assert(registry->persistStatefulReseed(reseed, &failure));
+  auto changed = reseed;
+  ++changed.intent.replacementContainerUUID;
+  assert(!registry->persistStatefulReseed(changed, &failure));
+  reseed.cut = donor;
+  reseed.cut.response = reseed.cut.ready = true;
+  reseed.cut.memberRequestUUID = 0x320;
+  reseed.cut.cutUUID = 0x321; reseed.cut.cutGeneration = 1;
+  reseed.cut.contentSHA256 = digest('e'); reseed.cut.headsSHA256 = digest('f');
+  assert(registry->persistStatefulReseed(reseed, &failure));
+  auto conflictingCut = reseed;
+  ++conflictingCut.cut.cutGeneration;
+  assert(!registry->persistStatefulReseed(conflictingCut, &failure));
+  reseed.authorityDispatched = true;
+  assert(registry->persistStatefulReseed(reseed, &failure));
+  ProdigyStatefulStoreSeedAuthority reseedAuthority;
+  assert(mothershipStatefulReseedAuthority(reseed, reseedAuthority));
+  auto persistedReceipt = localReceipt;
+  persistedReceipt.localContainerUUID = reseedAuthority.targetContainerUUID;
+  persistedReceipt.localClusterUUID = reseedAuthority.targetClusterUUID;
+  persistedReceipt.deploymentID = reseedAuthority.targetDeploymentID;
+  persistedReceipt.seededFromClusterUUID = reseedAuthority.sourceClusterUUID;
+  persistedReceipt.seededFromContainerUUID = reseedAuthority.sourceContainerUUID;
+  persistedReceipt.seedGeneration = persistedReceipt.siblingSessionGeneration = reseedAuthority.seedGeneration;
+  persistedReceipt.seedFixtureSHA256 = reseedAuthority.fixtureSHA256;
+  persistedReceipt.sourceContentWatermarkSHA256 = persistedReceipt.materializedContentSHA256 = reseedAuthority.sourceContentWatermarkSHA256;
+  persistedReceipt.sourceCatchupWatermarkSHA256 = persistedReceipt.materializedHeadsSHA256 = reseedAuthority.sourceCatchupWatermarkSHA256;
+  persistedReceipt.operationUUID = reseedAuthority.operationUUID;
+  persistedReceipt.sourceBaselineOperationUUID = reseedAuthority.sourceBaselineOperationUUID;
+  persistedReceipt.sourceRequestUUID = reseedAuthority.sourceRequestUUID;
+  persistedReceipt.sourceMemberRequestUUID = reseedAuthority.sourceMemberRequestUUID;
+  persistedReceipt.sourceDeploymentID = reseedAuthority.sourceDeploymentID;
+  persistedReceipt.cutUUID = reseedAuthority.cutUUID; persistedReceipt.cutGeneration = reseedAuthority.cutGeneration;
+  persistedReceipt.sourceCutScope = reseedAuthority.sourceCutScope;
+  persistedReceipt.retainUntilMilliseconds = reseedAuthority.retainUntilMilliseconds;
+  assert(prodigyStatefulStoreReceiptMatchesSourceCutAuthority(persistedReceipt, reseedAuthority));
+  reseed.receipt = persistedReceipt;
+  assert(registry->persistStatefulReseed(reseed, &failure));
+  reseed.retirementConfirmed = true;
+  assert(registry->persistStatefulReseed(reseed, &failure));
+  MothershipStatefulReseedRecord confirmed;
+  bool confirmedFound = false;
+  assert(registry->loadStatefulReseed(reseed.intent.stale.targetContainerUUID, confirmed, confirmedFound, &failure) &&
+      confirmedFound && confirmed.retirementConfirmed && confirmed.receipt == persistedReceipt);
+
+  registry.reset();
+  {
+    MothershipClusterRegistry reopened(path);
+    MothershipStatefulReseedStageRecord recoveredStage;
+    bool stageFound = false;
+    assert(reopened.loadStatefulReseedStage(recovery.stale.targetContainerUUID, recoveredStage, stageFound, &failure) &&
+           stageFound && recoveredStage.intent == stage.intent && recoveredStage.replacementContainerUUID == stage.replacementContainerUUID);
+    MothershipStatefulReseedRecord recoveredReseed;
+    bool reseedFound = false;
+    assert(reopened.loadStatefulReseed(reseed.intent.stale.targetContainerUUID, recoveredReseed, reseedFound, &failure) && reseedFound);
+    assert(recoveredReseed.authorityDispatched && mothershipStatefulReseedAuthority(recoveredReseed, reseedAuthority) &&
+           reseedAuthority.targetContainerUUID == recovery.replacementContainerUUID &&
+           reseedAuthority.sourceCatchupWatermarkSHA256 == reseed.cut.headsSHA256 &&
+           recoveredReseed.retirementConfirmed);
+  }
+  std::filesystem::remove_all(directory);
+  std::puts("PASS: held member binding, source cut and reseed dispatch survive registry reopen");
+  return 0;
+}
+
+int main(int argc, char **argv)
+{
+  if (argc == 2 && std::string_view(argv[1]) == "--stateful-reseed-only") return testStatefulReseedRegistry();
   {
     ProdigyNametagQualificationMachineBoot request = {};
     request.runUUID = 1; request.challengeUUID = 2; request.clusterUUID = 3; request.machineUUID = 4;

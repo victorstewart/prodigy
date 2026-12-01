@@ -287,6 +287,8 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::statefulStoreProofRecovery:
     case MothershipTopic::statefulStoreSourceCut:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
+    case MothershipTopic::statefulStoreReseed:
+      return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
     case MothershipTopic::applyNametagAllMastersSeedAuthority:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case MothershipTopic::nametagQualification:
@@ -797,6 +799,8 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
             consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
       }
+    case NeuronTopic::statefulStoreReseed:
+      return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
     case NeuronTopic::cousinSessionRequest:
     case NeuronTopic::cousinSessionAck:
       {
@@ -1489,6 +1493,8 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
 
   switch (ContainerTopic(rawTopic))
   {
+    case ContainerTopic::statefulStoreReseed:
+      return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
     case ContainerTopic::globalSingleWriterControl:
       return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
     case ContainerTopic::nametagQualificationCousinTransport:
@@ -1497,6 +1503,7 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
     case ContainerTopic::statefulStoreSourceCut:
     case ContainerTopic::statefulDataAuthority:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
+    case ContainerTopic::statefulStoreReceipt:
     case ContainerTopic::statefulStoreProofRecovery:
     case ContainerTopic::statefulStoreSeedAuthority:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;

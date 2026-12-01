@@ -6218,6 +6218,15 @@ public:
         transportPeerProjectionControlCurrent(stream, generation, peerUUID);
   }
 
+  bool statefulStoreProofControlCurrent(NeuronBrainControlStream *stream, bool localSourceCut) const
+  {
+    // A same-cluster proof stays on the authenticated Neuron control path.
+    if (localSourceCut)
+      return controlPeerCurrentlyAuthorized(stream->tlsPeerUUID) &&
+          transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID);
+    return cousinSessionCarrierCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID);
+  }
+
   void flushCousinSessionControlReceipts()
   {
     const int64_t now = Time::msSinceBoot();
@@ -8141,6 +8150,25 @@ public:
           if (streamIsActive(stream)) Ring::queueSend(stream);
           break;
         }
+      case ContainerTopic::statefulStoreReseed:
+        {
+          String encoded; Message::extractToStringView(args, encoded);
+          ProdigyStatefulStoreReseed report;
+          NeuronBrainControlStream *stream = brain;
+          if (args != terminal || !stream || !BitseryEngine::deserializeSafe(encoded, report) ||
+              !prodigyStatefulStoreReseedValid(report, true) || report.targetContainerUUID != container->plan.uuid ||
+              report.targetDeploymentID != container->plan.config.deploymentID() ||
+              report.applicationID != container->plan.config.applicationID ||
+              report.shardGroup != container->plan.shardGroup || report.nShardGroups != container->plan.nShardGroups ||
+              !controlPeerCurrentlyAuthorized(stream->tlsPeerUUID) ||
+              !transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID)) break;
+          report.targetClusterUUID = controlTransportCredentials.self.clusterUUID;
+          encoded.clear();
+          if (!prodigyStatefulStoreReseedValid(report) || !BitseryEngine::serialize(encoded, report)) break;
+          Message::construct(stream->wBuffer, NeuronTopic::statefulStoreReseed, encoded);
+          if (streamIsActive(stream)) Ring::queueSend(stream);
+          break;
+        }
       case ContainerTopic::statefulStoreSourceCut:
         {
           String encoded = {}; Message::extractToStringView(args, encoded);
@@ -8318,7 +8346,8 @@ public:
               response.authority.targetContainerUUID != container->plan.uuid ||
               response.authority.targetDeploymentID != container->plan.config.deploymentID() ||
               response.authority.targetClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              !cousinSessionCarrierCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID)) break;
+              !statefulStoreProofControlCurrent(stream,
+                  prodigyStatefulStoreSeedAuthorityUsesLocalSourceCut(response.authority.protocolVersion))) break;
           Message::construct(stream->wBuffer, NeuronTopic::statefulStoreProofRecovery, encoded);
           Ring::queueSend(stream);
           break;
@@ -8334,7 +8363,8 @@ public:
               !prodigyStatefulStoreReceiptValid(receipt) || receipt.localContainerUUID != container->plan.uuid ||
               receipt.deploymentID != container->plan.config.deploymentID() ||
               receipt.localClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              !cousinSessionCarrierCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID)) break;
+              !statefulStoreProofControlCurrent(stream,
+                  receipt.protocolVersion == ProdigyStatefulStoreReceipt::localSourceCutVersion)) break;
           Message::construct(stream->wBuffer, NeuronTopic::statefulStoreReceipt, encoded);
           Ring::queueSend(stream);
           break;

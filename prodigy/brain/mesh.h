@@ -875,6 +875,16 @@ private:
 
 public:
 
+  bool ensureExactPairing(MeshNode *advertiser, MeshNode *subscriber, uint64_t service)
+  {
+    if (!advertiser->readyForPairingNotifications() || !subscriber->readyForSubscriptionPairingNotifications())
+      return false;
+    createPairing(advertiser, subscriber, service, true, true);
+    return pairingSecretFor(advertiser, subscriber, service) != 0 &&
+        advertiser->advertisingTo.hasEntryFor(service, subscriber) &&
+        subscriber->subscribedTo.hasEntryFor(service, advertiser);
+  }
+
   uint128_t pairingSecretFor(MeshNode *advertiser, MeshNode *subscriber, uint64_t service)
   {
     if (auto it = pairingSecrets.find(ServicePairing {advertiser, subscriber, service}); it != pairingSecrets.end())

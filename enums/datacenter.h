@@ -125,7 +125,8 @@ enum class MothershipTopic : uint16_t {
   // writer or installs a committed application voting configuration.
   commitGlobalSingleWriterMembership,
   globalSingleWriterPlacement,
-  globalSingleWriterControl
+  globalSingleWriterControl,
+  statefulStoreReseed
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -278,6 +279,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "globalSingleWriterPlacement";
     case MothershipTopic::globalSingleWriterControl:
       return "globalSingleWriterControl";
+    case MothershipTopic::statefulStoreReseed:
+      return "statefulStoreReseed";
   }
 
   return "unknown";
@@ -417,7 +420,8 @@ enum class NeuronTopic : uint16_t {
   nametagQualificationWriterIsolation,
   nametagQualificationSeedFault,
   nametagQualificationMachineBoot,
-  globalSingleWriterControl
+  globalSingleWriterControl,
+  statefulStoreReseed
 };
 
 enum class ContainerTopic : uint16_t {
@@ -459,7 +463,8 @@ enum class ContainerTopic : uint16_t {
   nametagQualificationCousinTransport,
   nametagQualificationReplay,
   nametagQualificationSeedFault,
-  globalSingleWriterControl
+  globalSingleWriterControl,
+  statefulStoreReseed
 };
 
 enum class PulseTopic : uint16_t {

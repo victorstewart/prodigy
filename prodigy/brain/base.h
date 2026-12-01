@@ -112,6 +112,7 @@ public:
   bool qualificationCancellationCapabilityAcknowledged = false;
   bool allMastersSeedBootstrapCapabilityAcknowledged = false;
   bool initialAllMastersSeedBootstrapCapabilityAcknowledged = false;
+  bool memberSeedBootstrapCapabilityAcknowledged = false;
   bool clusterPairEnrollmentCapabilityAcknowledged = false;
   bool clusterPairOperationsCapabilityAcknowledged = false;
   bool clusterPairRevocationCapabilityAcknowledged = false;
@@ -221,6 +222,7 @@ public:
     qualificationCancellationCapabilityAcknowledged = false;
     allMastersSeedBootstrapCapabilityAcknowledged = false;
     initialAllMastersSeedBootstrapCapabilityAcknowledged = false;
+    memberSeedBootstrapCapabilityAcknowledged = false;
     clusterPairEnrollmentCapabilityAcknowledged = false;
     clusterPairOperationsCapabilityAcknowledged = false;
     clusterPairRevocationCapabilityAcknowledged = false;
@@ -832,6 +834,9 @@ public:
     return empty;
   }
   virtual bool desiredAllMastersSeedBootstrap(uint64_t, uint32_t, ProdigyAllMastersSeedBootstrap&) const { return false; }
+  // A member-reseed authority names a quarantined predecessor which remains
+  // locally retained for evidence, but must not rejoin the serving mesh.
+  virtual bool statefulReseedPredecessorExcluded(const ContainerView *) const { return false; }
   virtual bool allMastersSeedBootstrapAwaitingCancellation(uint64_t) const { return false; }
   virtual bool statefulCatchupCompensationFenced(uint64_t, uint32_t, uint128_t) const { return false; }
   virtual bool desiredStatefulReplicaCount(uint64_t, uint32_t, uint32_t&) const { return false; }

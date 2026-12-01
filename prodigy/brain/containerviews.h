@@ -29,6 +29,9 @@ public:
   int32_t globalSingleWriterMemberID = 0;
 
   uint32_t nCrashes;
+  uint64_t statefulReseedControlGeneration = 0;
+  uint64_t statefulReseedAuthorityEpoch = 0;
+  uint32_t statefulReseedCrashCount = 0;
 
   DeploymentWork *plannedWork = nullptr;
   uint64_t destructionWaiterDeploymentID = 0;

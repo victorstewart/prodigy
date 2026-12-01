@@ -233,6 +233,23 @@ static void testDeploymentIdentityReceipt(TestSuite& suite)
       BitseryEngine::serialize(authorityBytes, cutAuthority) && BitseryEngine::deserializeSafe(authorityBytes, decodedAuthority) &&
       BitseryEngine::serialize(proofBytes, cutReceipt) && BitseryEngine::deserializeSafe(proofBytes, decodedProof) &&
       prodigyStatefulStoreReceiptMatchesSourceCutAuthority(decodedProof, decodedAuthority), "stateful_source_cut_native_proof_roundtrip");
+  auto localAuthority = cutAuthority;
+  localAuthority.protocolVersion = ProdigyStatefulStoreSeedAuthority::localSourceCutVersion;
+  localAuthority.sourceClusterUUID = localAuthority.targetClusterUUID;
+  localAuthority.seedRouteUUID = 0;
+  auto localReceipt = cutReceipt;
+  localReceipt.protocolVersion = ProdigyStatefulStoreReceipt::localSourceCutVersion;
+  localReceipt.seededFromClusterUUID = localReceipt.localClusterUUID;
+  localReceipt.seedRouteUUID = 0;
+  const uint128_t pairingKey = cutReceipt.siblingSessionUUID;
+  localReceipt.siblingSessionUUID = prodigyLocalStatefulSeedPairingID(pairingKey);
+  suite.expect(localReceipt.siblingSessionUUID != 0 && localReceipt.siblingSessionUUID != pairingKey &&
+      localReceipt.siblingSessionUUID != prodigyLocalStatefulSeedPairingID(pairingKey + 1) &&
+      prodigyLocalStatefulSeedPairingID(0) == 0, "stateful_local_source_cut_receipt_pairing_id_hides_key");
+  suite.expect(prodigyStatefulStoreSeedAuthorityValid(localAuthority) &&
+      prodigyStatefulStoreReceiptValid(localReceipt) &&
+      prodigyStatefulStoreReceiptMatchesSourceCutAuthority(localReceipt, localAuthority),
+      "stateful_local_source_cut_v6_authority_accepts_v5_native_receipt");
   ProdigyStatefulStoreProofRecovery recovery = {}; recovery.authority = cutAuthority; recovery.expected = cutReceipt; recovery.nonce = 1;
   String recoveryBytes = {}; ProdigyStatefulStoreProofRecovery decodedRecovery = {};
   suite.expect(prodigyStatefulStoreProofRecoveryValid(recovery) && BitseryEngine::serialize(recoveryBytes, recovery) &&

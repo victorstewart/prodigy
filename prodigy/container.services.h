@@ -169,7 +169,10 @@ static inline bool prodigyBuildContainerServiceDefinitions(
                              SubscriptionNature nature = SubscriptionNature::all) {
     definitions.subscriptions.emplace_back(service, startAt, stopAt, nature);
   };
-  addAdvertisement(context.roles.sibling, ContainerState::scheduled);
+  const bool localMemberBootstrap = prodigyStatefulTopologyIsLocalMemberSeedBootstrap(context.topology);
+  // An empty replacement can only enter ordinary replay after the exact cut.
+  const ContainerState siblingStart = localMemberBootstrap ? ContainerState::healthy : ContainerState::scheduled;
+  addAdvertisement(context.roles.sibling, siblingStart);
   addAdvertisement(context.roles.seeding, ContainerState::healthy);
   if (context.roles.topologyBridge != 0 && prodigyStatefulTopologyShouldAdvertiseBridge(context.topology))
     addAdvertisement(context.roles.topologyBridge, ContainerState::scheduled);
@@ -180,7 +183,7 @@ static inline bool prodigyBuildContainerServiceDefinitions(
       addAdvertisement(context.roles.cousin, ContainerState::scheduled);
     addAdvertisement(context.roles.sharding, ContainerState::healthy);
   }
-  addSubscription(context.roles.sibling, ContainerState::scheduled, ContainerState::destroying);
+  addSubscription(context.roles.sibling, siblingStart, ContainerState::destroying);
   if (context.roles.topologyBridge != 0 && prodigyStatefulTopologyShouldSubscribeBridge(context.topology))
     addSubscription(context.roles.topologyBridge, ContainerState::scheduled, ContainerState::destroying);
   // Bootstrap starts with an empty store, then pulls its authorized source cut
@@ -188,9 +191,9 @@ static inline bool prodigyBuildContainerServiceDefinitions(
   // creating local legacy-seeding fan-out among bootstrap replicas.
   const bool allMastersBootstrap = prodigyStatefulTopologyIsAllMastersSeedBootstrap(context.topology);
   const bool seedingRequired = context.seedingAlways || allMastersBootstrap;
-  const SubscriptionNature seedingNature =
-      allMastersBootstrap && context.dataStrategy == DataStrategy::genesis && !context.seedingAlways
-          ? SubscriptionNature::none : SubscriptionNature::all;
+  const bool holdForExactSeedPair = localMemberBootstrap ||
+      (allMastersBootstrap && context.dataStrategy == DataStrategy::genesis && !context.seedingAlways);
+  const SubscriptionNature seedingNature = holdForExactSeedPair ? SubscriptionNature::none : SubscriptionNature::all;
   if (seedingRequired)
     addSubscription(context.roles.seeding, ContainerState::scheduled, ContainerState::destroying, seedingNature);
   switch (context.dataStrategy) {

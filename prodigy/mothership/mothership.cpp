@@ -22501,6 +22501,385 @@ LOCAL_RUNTIME
         cousinRouteApplyReceiptMatchesCurrentRoute(sourceResponse.applyReceipt, route);
   }
 
+  bool validateStatefulReseedDonor(const MothershipProdigyCluster& source,
+                                   const ProdigyStatefulStoreSourceCut& required, String& failure)
+  {
+    DeploymentIdentityReport donor;
+    if (!readDeploymentIdentity(source, required.sourceDeploymentID, donor, failure) || !donor.isStateful ||
+        donor.applicationID != required.applicationID || donor.nShardGroups != required.nShardGroups ||
+        std::none_of(donor.statefulRuntimeCohort.begin(), donor.statefulRuntimeCohort.end(), [&](const auto& member) {
+          return member.containerUUID == required.sourceContainerUUID && member.clusterUUID == source.clusterUUID &&
+              member.shardGroup == required.shardGroup && member.storeKind == required.storeKind &&
+              member.clientServing;
+        })) {
+      if (failure.empty()) failure.assign("verified donor is not a current healthy serving member of the shard"_ctv);
+      return false;
+    }
+    return true;
+  }
+
+  bool reseedStatefulStore(MothershipStatefulReseedRecord& record, String& failure)
+  {
+    auto& intent = record.intent;
+    MothershipProdigyCluster target, source;
+    String targetID, sourceID;
+    targetID.assignItoh(intent.stale.targetClusterUUID);
+    sourceID.assignItoh(intent.source.sourceClusterUUID);
+    bool resumed = false, durableStage = false;
+    {
+      auto registry = openClusterRegistry();
+      MothershipStatefulReseedRecord existing;
+      if (!registry.getClusterByIdentity(targetID, target, &failure) ||
+          !registry.getClusterByIdentity(sourceID, source, &failure) ||
+          !registry.loadStatefulReseed(intent.stale.targetContainerUUID, existing, resumed, &failure)) return false;
+      resumed = resumed && existing.intent == intent;
+      if (resumed) record = std::move(existing);
+      if (!resumed) {
+        MothershipStatefulReseedStageRecord staged; bool stagedFound = false;
+        if (!registry.loadStatefulReseedStage(intent.stale.targetContainerUUID, staged, stagedFound, &failure)) return false;
+        durableStage = stagedFound && staged.replacementContainerUUID == intent.replacementContainerUUID &&
+            staged.intent.stale == intent.stale && staged.intent.source == intent.source &&
+            staged.intent.replacementDeploymentID == intent.replacementDeploymentID &&
+            staged.intent.replacementPlanSHA256 == intent.replacementPlanSHA256 &&
+            staged.intent.seedRouteUUID == intent.seedRouteUUID &&
+            staged.intent.targetGatewayMachineUUID == intent.targetGatewayMachineUUID &&
+            staged.intent.sourceGatewayMachineUUID == intent.sourceGatewayMachineUUID && staged.intent.seedGeneration == intent.seedGeneration;
+      }
+    }
+    const auto now = Time::now<TimeResolution::ms>();
+    if (!resumed && (intent.source.retainUntilMilliseconds <= now ||
+        intent.source.retainUntilMilliseconds - now > 3'600'000)) {
+      failure.assign("new reseed requires a source-cut deadline within the next hour"_ctv);
+      return false;
+    }
+    auto observeTarget = [&](DeploymentIdentityReport& report) {
+      if (!readDeploymentIdentity(target, intent.replacementDeploymentID, report, failure, false) ||
+          !report.isStateful || report.applicationID != intent.stale.applicationID ||
+          report.nShardGroups != intent.stale.nShardGroups || report.canonicalPlanSHA256 != intent.replacementPlanSHA256) {
+        if (failure.empty()) failure.assign("replacement deployment differs from the admitted plan"_ctv);
+        return false;
+      }
+      return true;
+    };
+    auto observeReceipt = [&](const DeploymentIdentityReport& report, const ProdigyStatefulStoreSeedAuthority& authority) {
+      // Brain includes only healthy, runtime-ready members in this report.
+      for (const auto& member : report.statefulRuntimeCohort) {
+        if (member.containerUUID != authority.targetContainerUUID || member.shardGroup != authority.shardGroup ||
+            member.clusterUUID != authority.targetClusterUUID || member.storeKind != authority.storeKind ||
+            !member.writable || !member.clientServing || !member.siblingSessionHealthy ||
+            !prodigyStatefulStoreReceiptMatchesSourceCutAuthority(member.nativeSourceCutReceipt, authority)) continue;
+        record.receipt = member.nativeSourceCutReceipt;
+        return true;
+      }
+      return false;
+    };
+    auto confirmRetirement = [&]() {
+      if (record.retirementConfirmed) return true;
+      auto request = mothershipStatefulReseedRetirementQuery(intent);
+      auto pending = request;
+      pending.response = true;
+      auto completed = pending;
+      completed.completed = true;
+      if (!configureControlTarget(target.name.c_str(), &failure)) return false;
+      const auto deadline = Time::now<TimeResolution::ms>() + 60'000;
+      do {
+        ProdigyStatefulStoreReseed reply;
+        if (!requestTopicRoundTrip(MothershipTopic::statefulStoreReseed, request, reply, failure)) return false;
+        if (reply == completed) {
+          record.retirementConfirmed = true;
+          auto registry = openClusterRegistry();
+          return registry.persistStatefulReseed(record, &failure);
+        }
+        if (reply != pending) break;
+        ::usleep(100'000);
+      } while (Time::now<TimeResolution::ms>() < deadline);
+      if (failure.empty()) {
+        failure.assign("durably verified reseed did not observe predecessor retirement acknowledgement"_ctv);
+      }
+      return false;
+    };
+
+    DeploymentIdentityReport replacement;
+    if (!observeTarget(replacement)) return false;
+    if (record.receipt.protocolVersion) {
+      ProdigyStatefulStoreSeedAuthority authority;
+      if (!mothershipStatefulReseedAuthority(record, authority)) {
+        failure.assign("completed reseed has no exact durable source-cut authority"_ctv);
+        return false;
+      }
+      return confirmRetirement();
+    }
+    if (record.authorityDispatched) {
+      ProdigyStatefulStoreSeedAuthority authority;
+      if (mothershipStatefulReseedAuthority(record, authority) && observeReceipt(replacement, authority)) {
+        {
+          auto registry = openClusterRegistry();
+          if (!registry.persistStatefulReseed(record, &failure)) return false;
+        }
+        return confirmRetirement();
+      }
+    }
+
+    // The new process must already be held for this exact controller-owned
+    // bootstrap operation. A remote fallback validates its route below; a
+    // local donor stays on the cluster's ordinary authenticated seeding mesh.
+    const auto staging = mothershipStatefulReseedStagingQuery(intent);
+    auto expectedStaging = staging;
+    expectedStaging.response = expectedStaging.staged = true;
+    ProdigyStatefulStoreReseed observedStaging;
+    if (!configureControlTarget(target.name.c_str(), &failure) ||
+        !requestTopicRoundTrip(MothershipTopic::statefulStoreReseed, staging, observedStaging, failure) ||
+        observedStaging != expectedStaging) {
+      if (failure.empty()) failure.assign("replacement is not held for the exact reseed operation"_ctv);
+      return false;
+    }
+    if (intent.replacementDeploymentID == intent.stale.targetDeploymentID && !durableStage && !resumed) {
+      failure.assign("same-deployment reseed requires its durable positive member-stage proof"_ctv);
+      return false;
+    }
+
+    if (!validateStatefulReseedDonor(source, intent.source, failure)) return false;
+    if (!resumed && !durableStage) {
+      ProdigyStatefulStoreReseed report;
+      auto expected = intent.stale;
+      expected.response = expected.required = true;
+      if (!configureControlTarget(target.name.c_str(), &failure) ||
+          !requestTopicRoundTrip(MothershipTopic::statefulStoreReseed, intent.stale, report, failure) || report != expected) {
+        if (failure.empty()) failure.assign("stale target has no authenticated history-gap report"_ctv);
+        return false;
+      }
+    }
+    if (!resumed) {
+      auto registry = openClusterRegistry();
+      if (!registry.persistStatefulReseed(record, &failure)) return false;
+    }
+    const auto deadline = intent.source.retainUntilMilliseconds;
+    while (!record.cut.protocolVersion && Time::now<TimeResolution::ms>() < deadline) {
+      ProdigyStatefulStoreSourceCut reply;
+      if (!configureControlTarget(source.name.c_str(), &failure) ||
+          !requestTopicRoundTrip(MothershipTopic::statefulStoreSourceCut, intent.source, reply, failure)) return false;
+      auto expected = intent.source;
+      expected.memberRequestUUID = reply.memberRequestUUID;
+      if (!prodigyStatefulStoreSourceCutResponseMatches(expected, reply)) {
+        failure.assign("verified donor returned a mismatched source-cut challenge"_ctv);
+        return false;
+      }
+      if (!reply.failure.empty()) {
+        failure.assign("verified donor rejected the source-cut challenge: "_ctv);
+        failure.append(reply.failure);
+        return false;
+      }
+      if (reply.ready) {
+        record.cut = std::move(reply);
+        auto registry = openClusterRegistry();
+        if (!registry.persistStatefulReseed(record, &failure)) return false;
+      } else ::usleep(100'000);
+    }
+    ProdigyStatefulStoreSeedAuthority authority;
+    if (Time::now<TimeResolution::ms>() >= deadline || !mothershipStatefulReseedAuthority(record, authority)) {
+      failure.assign("verified donor cut is unavailable or expired"_ctv);
+      return false;
+    }
+    auto query = intent.source;
+    query.action = ProdigyStatefulStoreSourceCutAction::query;
+    query.memberRequestUUID = record.cut.memberRequestUUID;
+    query.cutUUID = record.cut.cutUUID;
+    query.cutGeneration = record.cut.cutGeneration;
+    ProdigyStatefulStoreSourceCut current;
+    if (!configureControlTarget(source.name.c_str(), &failure) ||
+        !requestTopicRoundTrip(MothershipTopic::statefulStoreSourceCut, query, current, failure) ||
+        !prodigyStatefulStoreSourceCutResponseMatches(query, current) || !current.ready ||
+        current.contentSHA256 != record.cut.contentSHA256 || current.headsSHA256 != record.cut.headsSHA256) {
+      if (failure.empty()) failure.assign("verified donor cut changed before delivery"_ctv);
+      return false;
+    }
+
+    if (!configureControlTarget(target.name.c_str(), &failure) || !socket.ensureConnected()) return false;
+    record.authorityDispatched = true;
+    {
+      auto registry = openClusterRegistry();
+      if (!registry.persistStatefulReseed(record, &failure)) return false;
+    }
+    String encoded;
+    if (!BitseryEngine::serialize(encoded, authority)) return false;
+    Message::construct(socket.wBuffer, MothershipTopic::applyNametagAllMastersSeedAuthority, encoded);
+    if (!socket.send()) return false;
+    auto* response = socket.recvExpectedTopic(MothershipTopic::applyNametagAllMastersSeedAuthority);
+    if (!response || response->terminal() - response->args != 1 || *response->args != 1) {
+      failure.assign("replacement did not accept the exact verified seed authority"_ctv);
+      return false;
+    }
+    while (Time::now<TimeResolution::ms>() < deadline) {
+      if (!observeTarget(replacement)) return false;
+      if (!observeReceipt(replacement, authority)) { ::usleep(100'000); continue; }
+      {
+        auto registry = openClusterRegistry();
+        if (!registry.persistStatefulReseed(record, &failure)) return false;
+      }
+      if (!confirmRetirement()) return false;
+      query.action = ProdigyStatefulStoreSourceCutAction::release;
+      String releaseFailure;
+      if (!configureControlTarget(source.name.c_str(), &releaseFailure) ||
+          !requestTopicRoundTrip(MothershipTopic::statefulStoreSourceCut, query, current, releaseFailure) ||
+          !prodigyStatefulStoreSourceCutResponseMatches(query, current) || !current.released)
+        basics_log("verified reseed is serving; donor cut release awaits expiry\n");
+      return true;
+    }
+    failure.assign("replacement did not reach verified native receipt and serving readiness"_ctv);
+    return false;
+  }
+
+  void runReseedStatefulStore(int argc, char *argv[])
+  {
+    String bytes, failure;
+    bool valid = argc == 1;
+    const int fd = valid ? ::open(argv[0], O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
+    struct stat info = {};
+    valid = fd >= 0 && ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0 && info.st_size <= 4096;
+    while (valid) {
+      char buffer[4096]; const auto n = ::read(fd, buffer, sizeof(buffer));
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 || (n > 0 && bytes.size() + size_t(n) > sizeof(buffer))) { valid = false; break; }
+      if (n == 0) break;
+      bytes.append(reinterpret_cast<const uint8_t *>(buffer), size_t(n));
+    }
+    if (fd >= 0) ::close(fd);
+    MothershipStatefulReseedRecord record;
+    valid = valid && BitseryEngine::deserializeSafe(bytes, record.intent) && mothershipStatefulReseedIntentValid(record.intent);
+    if (valid) valid = reseedStatefulStore(record, failure);
+    if (valid) {
+      basics_log("reseedStatefulStore verified replacement is serving target=%016llx%016llx receipt=%016llx%016llx cut=%016llx%016llx generation=%llu content=%s heads=%s\n",
+          (unsigned long long)(record.intent.replacementContainerUUID >> 64), (unsigned long long)record.intent.replacementContainerUUID,
+          (unsigned long long)(record.receipt.localContainerUUID >> 64), (unsigned long long)record.receipt.localContainerUUID,
+          (unsigned long long)(record.cut.cutUUID >> 64), (unsigned long long)record.cut.cutUUID,
+          (unsigned long long)record.cut.cutGeneration, record.cut.contentSHA256.c_str(), record.cut.headsSHA256.c_str());
+    }
+    else {
+      if (failure.empty()) failure.assign("reseedStatefulStore requires an exact typed reseed intent and a held replacement"_ctv);
+      basics_log("reseedStatefulStore failed: %s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+  }
+
+  bool stageStatefulReseedReplacement(MothershipStatefulReseedStageRecord& record, String& failure)
+  {
+    auto& intent = record.intent;
+    MothershipProdigyCluster target, source; String targetID, sourceID;
+    targetID.assignItoh(intent.stale.targetClusterUUID); sourceID.assignItoh(intent.source.sourceClusterUUID);
+    {
+      auto registry = openClusterRegistry();
+      if (!registry.getClusterByIdentity(targetID, target, &failure) ||
+          !registry.getClusterByIdentity(sourceID, source, &failure)) return false;
+      MothershipStatefulReseedStageRecord stored; bool found = false;
+      if (!registry.loadStatefulReseedStage(intent.stale.targetContainerUUID, stored, found, &failure)) return false;
+      if (found && stored.replacementContainerUUID != 0) {
+        if (!(stored.intent.stale == intent.stale) || !(stored.intent.source == intent.source) ||
+            stored.intent.seedRouteUUID != intent.seedRouteUUID ||
+            stored.intent.targetGatewayMachineUUID != intent.targetGatewayMachineUUID ||
+            stored.intent.sourceGatewayMachineUUID != intent.sourceGatewayMachineUUID || stored.intent.seedGeneration != intent.seedGeneration) {
+          failure.assign("reseed staging conflicts with its durable binding"_ctv); return false;
+        }
+        record = std::move(stored); return true;
+      }
+    }
+    // Do not quarantine or admit a target until the exact donor is currently
+    // serving.  A stale or wrong donor must have no target-side effect.
+    if (!validateStatefulReseedDonor(source, intent.source, failure)) return false;
+    DeploymentIdentityReport current;
+    if (!readDeploymentIdentity(target, intent.stale.targetDeploymentID, current, failure) || !current.isStateful ||
+        current.applicationID != intent.stale.applicationID || current.nShardGroups != intent.stale.nShardGroups ||
+        current.normalizedDeploymentPlan.empty() || !prodigyIsSHA256HexDigest(current.canonicalPlanSHA256)) {
+      if (failure.empty()) failure.assign("reseed staging requires the exact live all-masters deployment"_ctv);
+      return false;
+    }
+    DeploymentPlan plan;
+    if (!BitseryEngine::deserializeSafe(current.normalizedDeploymentPlan, plan) || !plan.isStateful ||
+        plan.stateful.writerMode != StatefulWriterMode::allMasters || plan.config.deploymentID() != intent.stale.targetDeploymentID)
+      { failure.assign("reseed staging deployment is not the original all-masters plan"_ctv); return false; }
+    intent.replacementDeploymentID = intent.stale.targetDeploymentID;
+    intent.replacementPlan = current.normalizedDeploymentPlan;
+    intent.replacementPlanSHA256 = current.canonicalPlanSHA256;
+    if (!mothershipStatefulReseedStageRecordValid(record)) {
+      failure.assign("invalid member reseed staging intent"_ctv);
+      return false;
+    }
+    // Verify quarantine before journaling the exact v3 request for retry.
+    ProdigyStatefulStoreReseed quarantine, expectedQuarantine = intent.stale;
+    expectedQuarantine.response = expectedQuarantine.required = true;
+    if (!configureControlTarget(target.name.c_str(), &failure) ||
+        !requestTopicRoundTrip(MothershipTopic::statefulStoreReseed, intent.stale, quarantine, failure) ||
+        quarantine != expectedQuarantine) { if (failure.empty()) failure.assign("stale target has no authenticated reseed quarantine"_ctv); return false; }
+    String staleUUID;
+    staleUUID.assignItoh(intent.stale.targetContainerUUID);
+    basics_log("stageStatefulReseedReplacement quarantineAuthenticated=1 staleContainerUUID=%s shardGroup=%u\n",
+               staleUUID.c_str(), unsigned(intent.stale.shardGroup));
+    std::fflush(stdout);
+    bool resumed = false;
+    { auto registry = openClusterRegistry(); if (!registry.persistStatefulReseedStage(record, resumed, &failure)) return false; }
+    auto request = intent.stale;
+    request.protocolVersion = request.memberStageVersion;
+    request.bootstrapSourceClusterUUID = intent.source.sourceClusterUUID;
+    request.bootstrapOperationUUID = intent.source.operationUUID;
+    request.bootstrapSeedGeneration = intent.seedGeneration;
+    const auto deadline = intent.source.retainUntilMilliseconds;
+    while (Time::now<TimeResolution::ms>() < deadline) {
+      ProdigyStatefulStoreReseed reply;
+      if (!configureControlTarget(target.name.c_str(), &failure) ||
+          !requestTopicRoundTrip(MothershipTopic::statefulStoreReseed, request, reply, failure)) return false;
+      auto expected = request; expected.response = true;
+      if (reply.staged) { auto compared = reply; compared.staged = false; compared.replacementContainerUUID = 0;
+        if (compared != expected) { failure.assign("member staging returned a mismatched ready response"_ctv); return false; } }
+      else if (reply != expected) { failure.assign("member staging returned a mismatched pending response"_ctv); return false; }
+      if (!reply.staged) { ::usleep(100'000); continue; }
+      if (!prodigyStatefulStoreReseedValid(reply) || !reply.replacementContainerUUID) { failure.assign("member staging returned an invalid replacement identity"_ctv); return false; }
+      record.replacementContainerUUID = reply.replacementContainerUUID;
+      { auto registry = openClusterRegistry(); if (!registry.persistStatefulReseedStage(record, resumed, &failure)) return false; }
+      return true;
+    }
+    failure.assign("member staging did not reach a held replacement before source deadline"_ctv);
+    return false;
+  }
+
+  void runStageStatefulReseedReplacement(int argc, char *argv[])
+  {
+    String bytes, failure; bool valid = argc == 2;
+    const int fd = valid ? ::open(argv[0], O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
+    struct stat info = {};
+    valid = fd >= 0 && ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0 && info.st_size <= 1024 * 1024;
+    while (valid) { char buffer[4096]; const auto n = ::read(fd, buffer, sizeof(buffer));
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 || (n > 0 && bytes.size() + size_t(n) > 1024 * 1024)) { valid = false; break; }
+      if (n == 0) break; bytes.append(reinterpret_cast<const uint8_t *>(buffer), size_t(n)); }
+    if (fd >= 0) ::close(fd);
+    MothershipStatefulReseedIntent unbound;
+    valid = valid && BitseryEngine::deserializeSafe(bytes, unbound) && unbound.replacementContainerUUID == 0 &&
+        unbound.replacementPlanSHA256.empty() && unbound.replacementDeploymentID == unbound.stale.targetDeploymentID;
+    MothershipStatefulReseedStageRecord record;
+    if (valid) {
+      record.intent.stale = unbound.stale; record.intent.source = unbound.source;
+      record.intent.replacementDeploymentID = unbound.replacementDeploymentID;
+      record.intent.seedRouteUUID = unbound.seedRouteUUID; record.intent.targetGatewayMachineUUID = unbound.targetGatewayMachineUUID;
+      record.intent.sourceGatewayMachineUUID = unbound.sourceGatewayMachineUUID; record.intent.seedGeneration = unbound.seedGeneration;
+    }
+    if (valid) valid = stageStatefulReseedReplacement(record, failure);
+    if (valid) {
+      MothershipStatefulReseedIntent bound = {};
+      bound.stale = record.intent.stale; bound.source = record.intent.source;
+      bound.replacementDeploymentID = record.intent.replacementDeploymentID;
+      bound.replacementContainerUUID = record.replacementContainerUUID;
+      bound.replacementPlanSHA256 = record.intent.replacementPlanSHA256;
+      bound.seedRouteUUID = record.intent.seedRouteUUID; bound.targetGatewayMachineUUID = record.intent.targetGatewayMachineUUID;
+      bound.sourceGatewayMachineUUID = record.intent.sourceGatewayMachineUUID; bound.seedGeneration = record.intent.seedGeneration;
+      String encoded; valid = mothershipStatefulReseedIntentValid(bound) && BitseryEngine::serialize(encoded, bound) &&
+          ContainerStore::atomicWriteRuntimeFile(String(argv[1]), encoded, &failure);
+      if (valid) basics_log("stageStatefulReseedReplacement held container=%016llx%016llx deployment=%llu\n",
+          (unsigned long long)(record.replacementContainerUUID >> 64), (unsigned long long)record.replacementContainerUUID,
+          (unsigned long long)record.intent.replacementDeploymentID);
+    }
+    else { if (failure.empty()) failure.assign("reseed staging requires an exact typed intent and authenticated quarantine"_ctv);
+      basics_log("stageStatefulReseedReplacement failed: %s\n", failure.c_str()); exit(EXIT_FAILURE); }
+  }
+
   void runNametagAllMasters(int argc, char *argv[])
   {
     String failure = {}, bytes = {}, baselineFixture = {};
@@ -40728,6 +41107,7 @@ public:
         {"repairRemoteCloudMachineRuntime", &Mothership::runRepairRemoteCloudMachineRuntime},
         {"repairTestClusterStorageMounts",  &Mothership::runRepairTestClusterStorageMounts },
         {"repairTestClusterTransport",      &Mothership::runRepairTestClusterTransport     },
+        {"reseedStatefulStore",              &Mothership::runReseedStatefulStore             },
         {"reserveApplicationID",            &Mothership::runReserveApplicationID           },
         {"reserveServiceID",                &Mothership::runReserveServiceID               },
         {"resizeKvmMachine",               &Mothership::runResizeKvmMachine               },
@@ -40742,6 +41122,7 @@ public:
         {"rotateClusterPairEpoch",          &Mothership::runRotateClusterPairEpoch         },
         {"setLocalClusterMembership",       &Mothership::runSetLocalClusterMembership      },
         {"setTestClusterMachineCount",      &Mothership::runSetTestClusterMachineCount     },
+        {"stageStatefulReseedReplacement",  &Mothership::runStageStatefulReseedReplacement },
         {"surveyProviderMachineOffers",     &Mothership::runSurveyProviderMachineOffers    },
         {"taskReport",                      &Mothership::runTaskReport                     },
         {"testClusterPairControl",          &Mothership::runTestClusterPairControl         },
@@ -40823,7 +41204,11 @@ int main(int argc, char *argv[])
     message.append("bootstrapNametagAllMasters [versioned intent path] [eight-plan JSON path]\n");
     message.append("\tjournals and launches the exact remote all-masters cohorts with native client access fenced until their retained source cut is applied\n");
     message.append("observeStatefulStoreSourceCut [cluster] [Hot deploymentID] [containerUUID] [operationUUID] [shardGroup] [shardCount]\n");
-    message.append("\tcaptures, freshly queries, and releases one exact healthy Hot native source-cut proof; it does not deploy, reseed, reset, or alter serving state\n");
+    message.append("\tcaptures, checks, and releases one exact healthy Hot native source-cut proof\n");
+    message.append("reseedStatefulStore [serialized MothershipStatefulReseedIntent path]\n");
+    message.append("\tverifies a history-gap report, seeds a held replacement from one exact local member, and checks native serving readiness\n");
+    message.append("stageStatefulReseedReplacement [unbound reseed intent] [bound intent output]\n");
+    message.append("\tquarantines and member-stages one replacement in the existing exact all-masters deployment\n");
     message.append("configureGlobalSingleWriterGroup GROUP OPERATION DEPLOYMENT GRACE_MS CLUSTER [CLUSTER [CLUSTER]]\n");
     message.append("globalSingleWriterControl GROUP inspect|provisionOnce MEMBER\n");
     message.append("reconcileGlobalSingleWriter GROUP [--watch]\n");

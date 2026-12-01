@@ -23,6 +23,30 @@ static void testAllMastersSeedBootstrapSchema(TestSuite& suite)
   suite.expect(prodigyValidateStatefulServingAuthority(authority, states, 1), "bootstrap_empty_scope_valid");
   suite.expect(prodigyStatefulServingAuthorityMatchesShard(authority, authority.deploymentID, 0) &&
       !prodigyStatefulServingAuthorityMatchesShard(authority, authority.deploymentID, 1), "bootstrap_empty_scope_matches_only_selected_shard");
+  auto repair = authority;
+  repair.phase = StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
+  repair.allMastersSeedBootstrap.sourceClusterUUID = repair.allMastersSeedBootstrap.targetClusterUUID;
+  repair.replacementContainerUUID = 0x91;
+  String reservation; ProdigyStatefulServingAuthority restored;
+  suite.expect(BitseryEngine::serialize(reservation, repair) && BitseryEngine::deserializeSafe(reservation, restored) &&
+      restored == repair && prodigyValidateStatefulServingAuthority(repair, states, 1), "member_reseed_reservation_roundtrip");
+  suite.expect(prodigyStatefulServingAuthorityCoversLaunch(repair, repair.deploymentID, 0, 0x91) &&
+      !prodigyStatefulServingAuthorityCoversLaunch(repair, repair.deploymentID, 0, 0x92) &&
+      !prodigyStatefulServingAuthorityCoversLaunch(repair, repair.deploymentID, 1, 0x91), "member_reseed_seals_only_reserved_incarnation");
+  auto sealedRepair = repair;
+  sealedRepair.members.emplace_back().containerUUID = 0x91;
+  suite.expect(!prodigyStatefulServingMemberReseedRetirementMatches(
+                   repair, repair.deploymentID, 0, b.qualificationRunUUID, 0x91) &&
+      prodigyStatefulServingMemberReseedRetirementMatches(
+          sealedRepair, repair.deploymentID, 0, b.qualificationRunUUID, 0x91) &&
+      !prodigyStatefulServingMemberReseedRetirementMatches(
+          sealedRepair, repair.deploymentID, 0, 0x92, 0x91) &&
+      !prodigyStatefulServingMemberReseedRetirementMatches(
+          sealedRepair, repair.deploymentID, 0, b.qualificationRunUUID, 0x92),
+      "member_reseed_retirement_is_bound_to_exact_predecessor_and_replacement");
+  suite.expect(!prodigyValidateStatefulServingAuthorities({repair, authority}, states, 1), "member_reseed_rejects_cohort_overlap");
+  repair.replacementContainerUUID = b.qualificationRunUUID;
+  suite.expect(!prodigyValidateStatefulServingAuthority(repair, states, 1), "member_reseed_cannot_reuse_stale_identity");
   String bytes; auto original = authority; ProdigyStatefulServingAuthority decoded;
   suite.expect(BitseryEngine::serialize(bytes, original) && BitseryEngine::deserializeSafe(bytes, decoded) &&
       decoded == authority && prodigyValidateStatefulServingAuthority(decoded, states, 1), "bootstrap_authority_roundtrip");
@@ -31,10 +55,16 @@ static void testAllMastersSeedBootstrapSchema(TestSuite& suite)
   auto other = authority; other.allMastersSeedBootstrap.shardGroup = 1;
   suite.expect(!prodigyStatefulServingAuthoritySameScope(authority, other), "bootstrap_shards_are_distinct_scopes");
   ProdigyAllMastersSeedBootstrapOperation op; op.bootstrap = b; op.qualificationCancellation = q;
-  String wire; ProdigyAllMastersSeedBootstrapOperation restored;
-  suite.expect(BitseryEngine::serialize(wire, op) && BitseryEngine::deserializeSafe(wire, restored) &&
-      restored.protocolVersion == op.version && restored.bootstrap == b, "bootstrap_operation_roundtrip");
+  String wire; ProdigyAllMastersSeedBootstrapOperation bootstrapRestored;
+  suite.expect(BitseryEngine::serialize(wire, op) && BitseryEngine::deserializeSafe(wire, bootstrapRestored) &&
+      bootstrapRestored.protocolVersion == op.version && bootstrapRestored.bootstrap == b, "bootstrap_operation_roundtrip");
   StatefulTopology topology; topology.shardGroup = 0; topology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
+  topology.allMastersSeedBootstrap = b;
+  suite.expect(prodigyStatefulTopologyIsRemoteAllMastersSeedBootstrap(topology) &&
+      !prodigyStatefulTopologyIsLocalMemberSeedBootstrap(topology), "remote_bootstrap_is_explicit");
+  topology.allMastersSeedBootstrap.sourceClusterUUID = topology.allMastersSeedBootstrap.targetClusterUUID;
+  suite.expect(prodigyStatefulTopologyIsLocalMemberSeedBootstrap(topology) &&
+      !prodigyStatefulTopologyIsRemoteAllMastersSeedBootstrap(topology), "local_member_bootstrap_is_explicit");
   topology.allMastersSeedBootstrap = b;
   suite.expect(prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology) && prodigyStatefulTopologyServesClients(topology),
       "bootstrap_listener_remains_published");

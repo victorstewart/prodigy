@@ -116,29 +116,42 @@ static inline bool prodigyValidateStatefulServingAuthority(
   if (authority.deploymentID == 0 || authority.applicationID == 0 || authority.revision == 0 ||
       authority.revision > generation || authority.targetConfig.deploymentID() != authority.deploymentID ||
       authority.targetConfig.applicationID != authority.applicationID ||
-      uint8_t(authority.phase) > uint8_t(StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap)) return false;
+      uint8_t(authority.phase) > uint8_t(StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap)) return false;
   const bool application = authority.phase == StatefulWorkerTopologyUpgradePhase::applicationDataAuthority;
   const bool initial = authority.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap;
-  const bool bootstrap = authority.phase == StatefulWorkerTopologyUpgradePhase::allMastersSeedBootstrap || initial;
+  const bool memberRepair = authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
+  const bool bootstrap = authority.phase == StatefulWorkerTopologyUpgradePhase::allMastersSeedBootstrap || initial || memberRepair;
+  if (memberRepair) {
+    const auto& binding = authority.allMastersSeedBootstrap;
+    StatefulTopology topology;
+    topology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
+    topology.shardGroup = binding.shardGroup;
+    topology.allMastersSeedBootstrap = binding;
+    if (!authority.allMasters || (authority.applicationID != 3 && authority.applicationID != 4) ||
+        !prodigyStatefulTopologyIsLocalMemberSeedBootstrap(topology) || binding.targetDeploymentID != authority.deploymentID ||
+        !authority.replacementContainerUUID || authority.replacementContainerUUID == binding.qualificationRunUUID ||
+        authority.members.size() > 1 || (!authority.members.empty() && authority.members.front().containerUUID != authority.replacementContainerUUID))
+      return false;
+  }
   if (initial) {
     const auto& scope = authority.initialAllMastersSeedBootstrap;
     StatefulTopology topology; topology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
     topology.shardGroup = scope.bootstrap.shardGroup; topology.allMastersSeedBootstrap = scope.bootstrap;
     if (!authority.allMasters || authority.applicationID < 2 || authority.applicationID > 5 ||
-        !prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology) || scope.baselineOperationUUID == 0 ||
+        !prodigyStatefulTopologyIsRemoteAllMastersSeedBootstrap(topology) || scope.baselineOperationUUID == 0 ||
         scope.bootstrap.targetDeploymentID != authority.deploymentID || scope.nShardGroups == 0 || scope.nShardGroups > UINT16_MAX ||
         ((authority.applicationID == 2 || authority.applicationID == 5) && scope.nShardGroups != 1) ||
         scope.bootstrap.shardGroup >= scope.nShardGroups || !prodigyIsSHA256HexDigest(scope.planSHA256) ||
         !prodigyIsSHA256HexDigest(scope.artifactSHA256) || scope.artifactSHA256 != authority.targetConfig.containerBlobSHA256 ||
         scope.artifactBytes == 0 || scope.artifactBytes != authority.targetConfig.containerBlobBytes || authority.members.size() > 3) return false;
   }
-  if (bootstrap && !initial) {
+  if (bootstrap && !initial && !memberRepair) {
     StatefulTopology topology; topology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
     topology.shardGroup = authority.allMastersSeedBootstrap.shardGroup;
     topology.allMastersSeedBootstrap = authority.allMastersSeedBootstrap;
     const auto& scope = authority.qualificationCancellation;
     if (!authority.allMasters || authority.applicationID < 2 || authority.applicationID > 5 ||
-        !prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology) ||
+        !prodigyStatefulTopologyIsRemoteAllMastersSeedBootstrap(topology) ||
         !prodigyQualificationStatefulCancellationValid(scope) ||
         scope.sourceClusterUUID != authority.allMastersSeedBootstrap.sourceClusterUUID ||
         scope.qualificationRunUUID != authority.allMastersSeedBootstrap.qualificationRunUUID ||
@@ -221,7 +234,8 @@ static inline bool prodigyValidateStatefulServingAuthority(
       // Bootstrap listeners use their serialized client advertisement. Private
       // listener declarations belong to applicationDataAuthority plans only.
       if (member->isSource || member->shardGroup != binding.shardGroup ||
-          !prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology) ||
+          !(memberRepair ? prodigyStatefulTopologyIsLocalMemberSeedBootstrap(topology)
+                         : prodigyStatefulTopologyIsRemoteAllMastersSeedBootstrap(topology)) ||
           !(topology.allMastersSeedBootstrap == binding) ||
           !advertised || plan.advertisements.at(plan.statefulMeshRoles.client).port < 1024) return false;
       continue;
@@ -295,6 +309,22 @@ static inline bool prodigyValidateStatefulServingAuthority(
   return !groups.empty() && payloadUUIDs.size() == memberUUIDs.size();
 }
 
+// A member-reseed authority is the durable fence for one stale incarnation.
+// Keep this identity check shared by the receipt and kill-ACK owners: neither
+// is allowed to retire a sibling or a replacement from another repair.
+static inline bool prodigyStatefulServingMemberReseedRetirementMatches(
+    const ProdigyStatefulServingAuthority& authority, uint64_t deploymentID,
+    uint32_t shardGroup, uint128_t staleContainerUUID,
+    uint128_t replacementContainerUUID)
+{
+  return authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap &&
+      authority.deploymentID == deploymentID &&
+      authority.allMastersSeedBootstrap.shardGroup == shardGroup &&
+      authority.allMastersSeedBootstrap.qualificationRunUUID == staleContainerUUID &&
+      authority.replacementContainerUUID == replacementContainerUUID &&
+      authority.members.size() == 1 && authority.members.front().containerUUID == replacementContainerUUID;
+}
+
 // The caller has selected a healthy member in this exact authority scope.
 // Change only its serving projection; data authority and sibling scopes stay
 // immutable. Application targets reuse the listener installed before readiness.
@@ -343,11 +373,19 @@ static inline bool prodigyValidateStatefulServingAuthorities(
   for (uint32_t index = 0; index < authorities.size(); ++index)
   {
     const auto& authority = authorities[index];
-    for (uint32_t prior = 0; prior < index; ++prior)
-      if (prodigyStatefulServingAuthoritySameScope(authorities[prior], authority)) return false;
+    for (uint32_t prior = 0; prior < index; ++prior) {
+      const auto& other = authorities[prior];
+      if (prodigyStatefulServingAuthoritySameScope(other, authority)) return false;
+      const auto repairConflicts = [](const auto& repair, const auto& candidate) {
+        return repair.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap &&
+            ((candidate.phase == repair.phase && repair.replacementContainerUUID == candidate.replacementContainerUUID) ||
+             prodigyStatefulServingAuthorityMatchesShard(candidate, repair.deploymentID, repair.allMastersSeedBootstrap.shardGroup));
+      };
+      if (repairConflicts(authority, other) || repairConflicts(other, authority)) return false;
+    }
     Vector<BrainReplicatedContainerRuntimeState> states;
     for (const auto& state : payload) {
-      if (!prodigyStatefulServingAuthorityMatchesShard(authority, state.plan.config.deploymentID(), state.plan.shardGroup)) continue;
+      if (!prodigyStatefulServingAuthorityCoversLaunch(authority, state.plan.config.deploymentID(), state.plan.shardGroup, state.plan.uuid)) continue;
       if (!covered.insert(state.plan.uuid).second) return false;
       states.push_back(state);
     }

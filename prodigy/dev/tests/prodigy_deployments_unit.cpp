@@ -3975,9 +3975,18 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
           startup.subscriptions.emplace(subscription.service, subscription);
         Vector<uint64_t> startupFlags = {};
         prodigyBuildContainerStartupFlags(startup, startupFlags);
-        const auto expectedDisposition = (expected == 0 || expectedNature == SubscriptionNature::none)
+        const bool localMember = prodigyStatefulTopologyIsLocalMemberSeedBootstrap(context.topology);
+        const auto expectedDisposition = (!localMember && (expected == 0 || expectedNature == SubscriptionNature::none))
             ? StatefulInitialStoreDisposition::initialEmptyAuthorized
             : StatefulInitialStoreDisposition::mustRecover;
+        const auto sibling = subscriptions.find(context.roles.sibling);
+        const auto siblingAdvertisement = std::find_if(definitions.advertisements.begin(), definitions.advertisements.end(),
+            [&](const Advertisement& advertisement) { return advertisement.service == context.roles.sibling; });
+        const auto expectedSiblingStart = localMember ? ContainerState::healthy : ContainerState::scheduled;
+        suite.expect(sibling != subscriptions.end() && sibling->second.startAt == expectedSiblingStart &&
+                     siblingAdvertisement != definitions.advertisements.end() &&
+                     siblingAdvertisement->startAt == expectedSiblingStart,
+                     "bootstrap_local_member_holds_sibling_pairings_until_healthy");
         ProdigyLocalCousinServicePermission permission;
         permission.protocolVersion = ProdigyLocalCousinServicePermission::purposeVersion;
         permission.purpose = ProdigyCousinServicePurpose::seeding;
@@ -4042,6 +4051,9 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
       verify(1, SubscriptionNature::none);
       context.seedingAlways = true;
       verify(1, SubscriptionNature::all);
+      bootstrap.sourceClusterUUID = bootstrap.targetClusterUUID;
+      verify(1, SubscriptionNature::none);
+      bootstrap.sourceClusterUUID = 11;
       context.seedingAlways = false;
       context.dataStrategy = DataStrategy::seeding;
       verify(1, SubscriptionNature::all);

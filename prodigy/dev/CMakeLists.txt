@@ -2973,6 +2973,10 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_mothership_nametag_qualification_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_nametag_qualification_unit
    )
+   add_test(
+      NAME prodigy_mothership_stateful_reseed_unit
+      COMMAND prodigy_mothership_nametag_qualification_unit --stateful-reseed-only
+   )
 
    add_test(
       NAME prodigy_mothership_g6_registry_unit

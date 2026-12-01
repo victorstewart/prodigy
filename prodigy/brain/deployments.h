@@ -4676,7 +4676,8 @@ public:
           (*live)->machine->uuid != member.machineUUID || (*live)->shardGroup != member.shardGroup)) return false;
     }
     const bool applicationAuthority = authority.phase == StatefulWorkerTopologyUpgradePhase::applicationDataAuthority;
-    const bool phaseChanged = !applicationAuthority && statefulWorkerTopologyUpgradePhase != authority.phase;
+    const bool memberRepair = authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
+    const bool phaseChanged = !applicationAuthority && !memberRepair && statefulWorkerTopologyUpgradePhase != authority.phase;
     if (authority.phase == StatefulWorkerTopologyUpgradePhase::none)
     {
       plan.config = authority.targetConfig;
@@ -4687,11 +4688,12 @@ public:
       statefulWorkerTopologyUpgradePhase = authority.phase;
       statefulWorkerTopologyUpgradePhaseChangedAtMs = Time::now<TimeResolution::ms>();
     }
-    for (const auto& member : authority.members) masterForShardGroup.erase(member.shardGroup);
+    if (!memberRepair)
+      for (const auto& member : authority.members) masterForShardGroup.erase(member.shardGroup);
     for (const auto& desired : states)
     {
       if (desired.plan.config.deploymentID() != authority.deploymentID) continue;
-      if (!prodigyStatefulServingAuthorityMatchesShard(authority, authority.deploymentID, desired.plan.shardGroup)) continue;
+      if (!prodigyStatefulServingAuthorityCoversLaunch(authority, authority.deploymentID, desired.plan.shardGroup, desired.plan.uuid)) continue;
       auto live = std::find_if(containers.begin(), containers.end(), [&](ContainerView *container) {
         return container != nullptr && container->uuid == desired.plan.uuid;
       });
@@ -7502,8 +7504,9 @@ public:
       prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, container->shardGroup, plan.config);
       container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
       container->explicitStatefulTopology.allMastersSeedBootstrap = bootstrap;
-      // The empty successor launches normally; authenticated remote seeding is
-      // started separately after the process has reached ordinary readiness.
+      // Every bootstrap successor launches empty and held. Remote delivery is
+      // activated by its protected route; local member repair is paired only
+      // to the exact Brain-authorized sibling after seed authority arrives.
       dataStrategy = DataStrategy::genesis;
     }
     if (thisBrain && thisBrain->desiredStatefulDataAuthority(plan.config.deploymentID(), desired, container->shardGroup) &&
@@ -9487,7 +9490,18 @@ public:
 
   void handleContainerStateChange(ContainerView *container, bool notifyContainer)
   {
-    container->reconcileMeshAgainstState(notifyContainer);
+    // Keep every local mesh edge withdrawn through liveness replay until
+    // the verified replacement permits normal predecessor retirement.
+    if (container != nullptr && thisBrain != nullptr && thisBrain->mesh != nullptr &&
+        thisBrain->statefulReseedPredecessorExcluded(container))
+    {
+      thisBrain->mesh->stopAllSubscriptions(container);
+      thisBrain->mesh->stopAllAdvertisments(container);
+    }
+    else
+    {
+      container->reconcileMeshAgainstState(notifyContainer);
+    }
     handleContainerWaiters(container);
   }
 
@@ -11894,6 +11908,61 @@ public:
       containerDestroyed(container);
     }
     rebuildRecoveredContainerCounts();
+    return true;
+  }
+
+  bool beginStatefulReseedMember(ContainerView *stale, uint128_t reservedUUID, const ProdigyAllMastersSeedBootstrap& binding)
+  {
+    if (!stale || stale->uuid != binding.qualificationRunUUID || !containers.contains(stale) ||
+        stale->shardGroup != binding.shardGroup || stale->plannedWork || !stale->machine ||
+        !prodigyMachineReadyForScheduling(stale->machine) || !reservedUUID || state != DeploymentState::running ||
+        currentlyExecutingWork || !toSchedule.empty() || plan.config.gpuMemoryGB ||
+        nFitOnMachine(this, stale->machine, 1) == 0) return false;
+    auto *machine = stale->machine;
+    auto *container = constructOnMachine(machine, ApplicationLifetime::base, {}, {}, reservedUUID);
+    if (!container) return false;
+    container->shardGroup = binding.shardGroup;
+    prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, binding.shardGroup, plan.config);
+    container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
+    container->explicitStatefulTopology.allMastersSeedBootstrap = binding;
+    containersByShardGroup.insert(binding.shardGroup, container);
+    prodigyDebitMachineScalarResources(machine, plan.config, 1);
+    ++nDeployedBase;
+    ++countPerMachine[machine];
+    ++countPerRack[machine->rack];
+    racksByShardGroup[binding.shardGroup].insert(machine->rack);
+    // Launch empty and held. Only the exact local pairing activated by the
+    // authenticated donor-cut authority may fill the replacement.
+    toSchedule.push_back(planStatefulConstruction(machine, container, DataStrategy::genesis));
+    schedule(nullptr);
+    return true;
+  }
+
+  // Brain has already authenticated the replacement's exact source-cut
+  // receipt. Use the ordinary destruction owner so the stale process is not
+  // merely hidden from the mesh: Neuron must acknowledge its physical exit.
+  bool retireStatefulReseedPredecessor(ContainerView *stale, ContainerView *replacement)
+  {
+    if (!stale || !replacement || stale == replacement || thisBrain == nullptr ||
+        !containers.contains(stale) || !containers.contains(replacement) ||
+        stale->deploymentID != plan.config.deploymentID() ||
+        replacement->deploymentID != plan.config.deploymentID() ||
+        stale->shardGroup != replacement->shardGroup || !stale->machine ||
+        stale->plannedWork != nullptr || stale->state == ContainerState::aboutToDestroy ||
+        stale->state == ContainerState::destroying || stale->state == ContainerState::destroyed ||
+        replacement->state != ContainerState::healthy || !replacement->runtimeReady ||
+        !thisBrain->statefulReseedPredecessorExcluded(stale))
+      return false;
+    const uint128_t staleUUID = stale->uuid;
+    Machine *machine = stale->machine;
+    stale->destructionWaiterDeploymentID = plan.config.deploymentID();
+    // The ordinary destruction path decrements the healthy cohort from this
+    // transitional state before it waits for Neuron's kill acknowledgement.
+    if (stale->state == ContainerState::healthy) stale->state = ContainerState::aboutToDestroy;
+    releaseContainerPlacementCounts(stale);
+    destructContainer(stale, false);
+    queueSend(machine, NeuronTopic::killContainer, staleUUID);
+    waitingOnContainers.insert_or_assign(stale, ContainerState::destroyed);
     return true;
   }
 
