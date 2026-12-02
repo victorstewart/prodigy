@@ -10305,6 +10305,24 @@ public:
     return ready;
   }
 
+  // A retained root proves the direct layout only when it has application
+  // content and no loop payload mountpoint. Reuse this check for observed
+  // processes and cold restarts when the eligible mount inventory changes.
+  static bool hasRetainedDirectStorageLayout(const String& root)
+  {
+    int fd = Filesystem::openDirectoryAt(
+        -1, root, O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+        RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS);
+    if (fd < 0) return false;
+    Vector<String> entries = {};
+    const bool listed = listDirectoryEntriesAt(fd, entries);
+    close(fd);
+    if (!listed || entries.empty()) return false;
+    for (const String& entry : entries)
+      if (entry.equal("data"_ctv)) return false;
+    return true;
+  }
+
   // A process-present state upload re-adopts the existing container rather
   // than creating its storage again.  Record only an already canonical,
   // complete backend so a later crash-backoff handoff has the same ownership
@@ -10337,6 +10355,9 @@ public:
 
     if (devicePlans.empty())
     {
+      if (!hasRetainedDirectStorageLayout(root))
+        return fail("observed container storage backend is ambiguous");
+
       container->storageRootPath = root;
       container->storagePayloadPath = root;
       container->storageUsesLoopFilesystem = false;
@@ -10471,36 +10492,20 @@ public:
     {
       Vector<Container::StorageLoopDevice> expectedLoopDevices = {};
       fillStorageLoopDevicesFromPlans(devicePlans, expectedLoopDevices);
-      if (anyContainerStorageBackingFileExists(expectedLoopDevices) == false)
+      if (anyContainerStorageBackingFileExists(expectedLoopDevices) == false &&
+          hasRetainedDirectStorageLayout(container->storageRootPath))
       {
-        int directFD = Filesystem::openDirectoryAt(
-            -1, container->storageRootPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC,
-            RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS);
-        if (directFD >= 0)
+        if (chown(container->storageRootPath.c_str(), uid_t(container->executionHostID),
+                  gid_t(container->executionHostID)) != 0)
         {
-          Vector<String> retainedEntries = {};
-          bool entriesListed = listDirectoryEntriesAt(directFD, retainedEntries);
-          close(directFD);
-          bool hasLoopPayload = false;
-          for (const String& entry : retainedEntries)
-          {
-            hasLoopPayload |= entry.equal("data"_ctv);
-          }
-          if (entriesListed && retainedEntries.size() > 0 && hasLoopPayload == false)
-          {
-            if (chown(container->storageRootPath.c_str(), uid_t(container->executionHostID),
-                      gid_t(container->executionHostID)) != 0)
-            {
-              basics_log("createContainer retained direct storage chown failed uuid=%llu path=%s executionHostID=%u errno=%d(%s)\n",
-                         (unsigned long long)container->plan.uuid,
-                         container->storageRootPath.c_str(),
-                         unsigned(container->executionHostID),
-                         errno,
-                         strerror(errno));
-            }
-            return true;
-          }
+          basics_log("createContainer retained direct storage chown failed uuid=%llu path=%s executionHostID=%u errno=%d(%s)\n",
+                     (unsigned long long)container->plan.uuid,
+                     container->storageRootPath.c_str(),
+                     unsigned(container->executionHostID),
+                     errno,
+                     strerror(errno));
         }
+        return true;
       }
     }
 
@@ -10513,6 +10518,16 @@ public:
         if (failureReport)
         {
           failureReport->assign("retained direct storage is unavailable"_ctv);
+        }
+        return false;
+      }
+      // An unavailable mount inventory is not evidence that a retained
+      // backend was direct. Preserve an ambiguous root for a later retry.
+      if (requireExistingBackend && !hasRetainedDirectStorageLayout(container->storageRootPath))
+      {
+        if (failureReport)
+        {
+          failureReport->assign("retained storage backend is ambiguous"_ctv);
         }
         return false;
       }

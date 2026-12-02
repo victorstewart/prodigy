@@ -4979,6 +4979,82 @@ int main(void)
       std::filesystem::remove_all(retainedDirectRoot);
     }
     thisNeuron = savedStorageNeuron;
+    // A cold restart must not infer a direct backend when the live inventory
+    // temporarily exposes no eligible loop mount. A populated direct root is
+    // still the valid no-device compatibility case.
+    TestNeuron noMountNeuron = {};
+    noMountNeuron.hardwareProfile.inventoryComplete = true;
+    thisNeuron = &noMountNeuron;
+    auto retainedNoMount = [](uint128_t uuid) {
+      Container container = {};
+      container.plan.uuid = uuid;
+      container.plan.config.applicationID = 77;
+      container.plan.config.versionID = 9;
+      container.plan.config.type = ApplicationType::stateful;
+      container.plan.config.storageMB = 256;
+      container.executionHostID = uint32_t(geteuid());
+      container.name.assignItoa(container.plan.uuid);
+      return container;
+    };
+    auto storageRootFor = [](const Container& container) {
+      String path = {};
+      prodigyContainerStorageRootPathForName(container.name, path);
+      return filesystemPathFromString(path);
+    };
+
+    Container retainedDirectNoMount = retainedNoMount(uint128_t(0xC025));
+    const auto retainedDirectNoMountRoot = storageRootFor(retainedDirectNoMount);
+    String retainedDirectNoMountFailure = {};
+    suite.expect(!std::filesystem::exists(retainedDirectNoMountRoot) &&
+                     writeFileFixture(retainedDirectNoMountRoot / "kvdb" / "sentinel", "retained-direct") &&
+                     ContainerManagerStorageTestAccess::prepare(
+                         &retainedDirectNoMount, &retainedDirectNoMountFailure, true) &&
+                     !retainedDirectNoMount.storageUsesLoopFilesystem &&
+                     std::filesystem::exists(retainedDirectNoMountRoot / "kvdb" / "sentinel"),
+                 "cold_restart_no_mount_preserves_proven_direct_backend");
+    std::filesystem::remove_all(retainedDirectNoMountRoot);
+
+    Container retainedLoopNoMount = retainedNoMount(uint128_t(0xC026));
+    const auto retainedLoopNoMountRoot = storageRootFor(retainedLoopNoMount);
+    String retainedLoopNoMountFailure = {};
+    suite.expect(!std::filesystem::exists(retainedLoopNoMountRoot) &&
+                     writeFileFixture(retainedLoopNoMountRoot / "data" / "kvdb" / "sentinel", "retained-loop") &&
+                     !ContainerManagerStorageTestAccess::prepare(
+                         &retainedLoopNoMount, &retainedLoopNoMountFailure, true) &&
+                     retainedLoopNoMountFailure.equals("retained storage backend is ambiguous"_ctv) &&
+                     std::filesystem::exists(retainedLoopNoMountRoot / "data" / "kvdb" / "sentinel"),
+                 "cold_restart_no_mount_rejects_retained_loop_backend");
+    std::filesystem::remove_all(retainedLoopNoMountRoot);
+
+    Container retainedEmptyNoMount = retainedNoMount(uint128_t(0xC027));
+    const auto retainedEmptyNoMountRoot = storageRootFor(retainedEmptyNoMount);
+    String retainedEmptyNoMountFailure = {};
+    suite.expect(!std::filesystem::exists(retainedEmptyNoMountRoot) &&
+                     std::filesystem::create_directories(retainedEmptyNoMountRoot) &&
+                     !ContainerManagerStorageTestAccess::prepare(
+                         &retainedEmptyNoMount, &retainedEmptyNoMountFailure, true) &&
+                     retainedEmptyNoMountFailure.equals("retained storage backend is ambiguous"_ctv) &&
+                     std::filesystem::is_empty(retainedEmptyNoMountRoot),
+                 "cold_restart_no_mount_rejects_empty_direct_backend");
+    std::filesystem::remove_all(retainedEmptyNoMountRoot);
+    // Process-present recovery records only a proven direct backend too; it
+    // must leave loop-backed state unclassified while its mounts are absent.
+    Container observedLoopNoMount = retainedNoMount(uint128_t(0xC028));
+    const auto observedLoopNoMountRoot = storageRootFor(observedLoopNoMount);
+    String observedLoopNoMountFailure = {};
+    suite.expect(!std::filesystem::exists(observedLoopNoMountRoot) &&
+                     writeFileFixture(observedLoopNoMountRoot / "data" / "kvdb" / "sentinel", "observed-loop") &&
+                     !ContainerManager::hydrateObservedContainerStorageBackend(
+                         &observedLoopNoMount, &observedLoopNoMountFailure) &&
+                     observedLoopNoMountFailure.equals("observed container storage backend is ambiguous"_ctv) &&
+                     observedLoopNoMount.storageRootPath.empty() &&
+                     observedLoopNoMount.storagePayloadPath.empty() &&
+                     std::filesystem::exists(observedLoopNoMountRoot / "data" / "kvdb" / "sentinel"),
+                 "observed_no_mount_rejects_retained_loop_backend");
+    std::filesystem::remove_all(observedLoopNoMountRoot);
+
+    thisNeuron = savedStorageNeuron;
+
 
     // Process-present re-adoption must record an existing direct backend
     // without altering it, so a later observed crash-backoff replacement has
