@@ -4005,7 +4005,7 @@ static inline bool prodigyExtractPersistentBrainSnapshotSecrets(
           snapshot.masterAuthority.runtimeState.transportCredentialEnrollments,
           snapshot.masterAuthority.runtimeState.generation, failure)) return false;
   if (!prodigyValidateStatefulServingAuthorities(snapshot.masterAuthority.runtimeState.statefulServingAuthorities,
-        snapshot.masterAuthority.servingRuntimeStates, snapshot.masterAuthority.runtimeState.generation) ||
+        snapshot.masterAuthority.servingRuntimeStates, snapshot.masterAuthority.runtimeState.generation, snapshot.masterAuthority.runtimeState.localTopologySiblingReplayMarkers) ||
       !prodigyStatefulRetirementTombstonesWitnessed(snapshot.masterAuthority.runtimeState))
   {
     if (failure) failure->assign("persistent brain snapshot serving authority is incomplete or invalid"_ctv);
@@ -4695,7 +4695,7 @@ static inline bool prodigyApplyPersistentBrainSnapshotSecrets(
   }
 
   if (!prodigyValidateStatefulServingAuthorities(snapshot.masterAuthority.runtimeState.statefulServingAuthorities,
-        snapshot.masterAuthority.servingRuntimeStates, snapshot.masterAuthority.runtimeState.generation) ||
+        snapshot.masterAuthority.servingRuntimeStates, snapshot.masterAuthority.runtimeState.generation, snapshot.masterAuthority.runtimeState.localTopologySiblingReplayMarkers) ||
       !prodigyStatefulRetirementTombstonesWitnessed(snapshot.masterAuthority.runtimeState))
   {
     if (failure) failure->assign("persistent brain snapshot serving authority is incomplete or invalid"_ctv);

@@ -4655,22 +4655,61 @@ def inspect_live(cgroup, uuid, source_identity):
     require(payload == source_identity, "live container storage identity differs from authoritative storage")
     return pid, proc_start(pid)
 
+def restart_observation(cgroup, old_pid):
+    try:
+        members = [value for value in (cgroup / "cgroup.procs").read_text().split() if value.isdigit()]
+        member_text = ",".join(members)[:128] if members else "none"
+    except (FileNotFoundError, ProcessLookupError, OSError):
+        return "cgroupPids=unreadable"
+    result = "cgroupPids=" + member_text
+    if len(members) != 1:
+        return result + " storageMounts=unavailable"
+    pid = int(members[0])
+    try:
+        comm = (Path("/proc") / str(pid) / "comm").read_text().strip().replace("\n", " ")[:64]
+    except (FileNotFoundError, ProcessLookupError, OSError):
+        comm = "unreadable"
+    try:
+        mount_namespace = os.readlink("/proc/{}/ns/mnt".format(pid))[:64]
+    except (FileNotFoundError, ProcessLookupError, OSError):
+        mount_namespace = "unreadable"
+    try:
+        root = os.stat("/proc/{}/root".format(pid))
+        root_state = "{}:{}".format(root.st_dev, root.st_ino)
+    except (FileNotFoundError, ProcessLookupError, OSError):
+        root_state = "unreadable"
+    try:
+        matches = 0
+        for line in (Path("/proc") / str(pid) / "mountinfo").read_text().splitlines():
+            fields = line.split()
+            if len(fields) > 4 and fields[4] == "/storage":
+                matches += 1
+        mount_state = str(matches)
+    except (FileNotFoundError, ProcessLookupError, OSError):
+        mount_state = "unreadable"
+    old = "gone" if not (Path("/proc") / str(old_pid)).exists() else "present"
+    return "{} comm={} mountNS={} rootDevIno={} storageMounts={} old={}".format(
+        result, comm, mount_namespace, root_state, mount_state, old)
+
 def verify_member_restart(cgroup, uuid, restored_identity, old_pid, old_start, machine_pid, machine_start):
-    # The VDC runtime PID is the machine's Prodigy/Neuron owner.  It must not
-    # have restarted while the child replacement was being observed.
-    for _ in range(300):
+    # The provider command has a 70-second controller envelope. Reserve time
+    # for the restore journal and result transfer, but let a real Neuron finish
+    # its process and mount initialization rather than sampling for 3 seconds.
+    deadline = time.monotonic_ns() + 60_000_000_000
+    last = "no replacement observation"
+    while time.monotonic_ns() < deadline:
         require(proc_start(machine_pid) == machine_start and
                 proc_cgroup(machine_pid) == "/prodigy-runtime",
                 "machine or Neuron runtime changed during member restart")
-        if not (Path("/proc") / str(old_pid)).exists():
-            try:
-                new_pid, new_start = inspect_live(cgroup, uuid, restored_identity)
-                if (new_pid, new_start) != (old_pid, old_start):
-                    return new_pid, new_start
-            except (FileNotFoundError, ProcessLookupError, RuntimeError):
-                pass
-        time.sleep(.01)
-    raise RuntimeError("timed out waiting for same-UUID member restart on restored storage")
+        try:
+            new_pid, new_start = inspect_live(cgroup, uuid, restored_identity)
+            if (new_pid, new_start) != (old_pid, old_start):
+                return new_pid, new_start
+            last = "cgroup still resolves old process pid={} start={}".format(new_pid, new_start)
+        except (FileNotFoundError, ProcessLookupError, RuntimeError) as error:
+            last = "{} {}".format(str(error)[:160], restart_observation(cgroup, old_pid))
+        time.sleep(.05)
+    raise RuntimeError("timed out waiting for same-UUID member restart on restored storage; last=" + last)
 
 def record_old_pidfd_exit(operation_fd, pid, pid_start):
     atomic_text(operation_fd, "old-pidfd-exited", "{} {}\n".format(pid, pid_start))

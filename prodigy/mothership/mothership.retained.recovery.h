@@ -214,7 +214,7 @@ static inline bool mothershipInitialSeedRuntimeRepairSnapshotValid(
   String scopeBytes,scopeSHA; auto scopeCopy=scope;
   if (!BitseryEngine::serialize(scopeBytes,scopeCopy) || !prodigyComputeSHA256Hex(scopeBytes,scopeSHA) ||
       scopeSHA!=b.initialSeedScopeSHA256 ||
-      !prodigyValidateStatefulServingAuthorities(r.statefulServingAuthorities,a.servingRuntimeStates,r.generation)) return false;
+      !prodigyValidateStatefulServingAuthorities(r.statefulServingAuthorities,a.servingRuntimeStates,r.generation, r.localTopologySiblingReplayMarkers)) return false;
   if (authority.phase!=StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap ||
       authority.deploymentID!=b.deploymentID || !authority.allMasters ||
       authority.members.size()!=(populated ? 3u : (replicatedScope || b.localMachineUUID==b.masterMachineUUID ? 1u : 0u)) ||
@@ -1172,15 +1172,25 @@ static inline bool mothershipPrepareRetainedRecoverySnapshot(
               existing->second, plan.statefulTopology,
               plan.advertisements.contains(rawRoles.client),
               plan.subscriptionPairings.map.contains(rawRoles.seeding),
-              expectedRoles) == false ||
-          serializedLeft != serializedRight ||
+              expectedRoles) == false)
+      {
+        if (failure) failure->assign("cold canonical runtime service projection is ambiguous"_ctv);
+        return false;
+      }
+      // A sealed, idle legacy record may retain the reserved bridge role. It is
+      // not a live edge: all bridge services and pairings must be absent.
+      const bool dormantLegacyBridge = expectedRoles.topologyBridge == 0 &&
+          plan.statefulMeshRoles.topologyBridge == rawRoles.topologyBridge &&
+          prodigyStatefulBridgeServicesAbsent(rawRoles.topologyBridge, plan.advertisements, plan.subscriptions,
+              plan.advertisementPairings.map, plan.subscriptionPairings.map);
+      if (serializedLeft != serializedRight ||
           (!prodigyGraphDeploymentPlanCanonical(existing->second, true) && plan.statefulMeshRoles.client == 0) ||
           plan.statefulMeshRoles.client != expectedRoles.client ||
           plan.statefulMeshRoles.sibling != expectedRoles.sibling ||
           plan.statefulMeshRoles.seeding != expectedRoles.seeding ||
           plan.statefulMeshRoles.cousin != expectedRoles.cousin ||
           plan.statefulMeshRoles.sharding != expectedRoles.sharding ||
-          plan.statefulMeshRoles.topologyBridge != expectedRoles.topologyBridge ||
+          (plan.statefulMeshRoles.topologyBridge != expectedRoles.topologyBridge && !dormantLegacyBridge) ||
           plan.networkAccess != existing->second.networkAccess || plan.useHostNetworkNamespace ||
           plan.lifetime != ApplicationLifetime::base ||
           plan.statefulTopology.configured() == false || plan.statefulTopology.operationID != 0 ||

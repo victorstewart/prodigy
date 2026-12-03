@@ -4694,7 +4694,19 @@ static void serialize(S&& serializer, StatefulMeshRoles& roles)
   serializer.value8b(roles.cousin);
   serializer.value8b(roles.seeding);
   serializer.value8b(roles.sharding);
+  // Reserved legacy bridge slot. Active retained transitions still need its original value.
   serializer.value8b(roles.topologyBridge);
+}
+
+template <typename... ServiceMaps>
+static inline bool prodigyStatefulBridgeServicesAbsent(uint64_t bridge, const ServiceMaps&... maps)
+{
+  const auto usesBridge = [bridge](const auto& map) {
+    return std::any_of(map.begin(), map.end(), [bridge](const auto& entry) {
+      return entry.first == bridge || MeshRegistry::prefixContains(bridge, entry.first);
+    });
+  };
+  return bridge != 0 && (... && !usesBridge(maps));
 }
 
 enum class StatefulTopologyServingMode : uint8_t {
@@ -4975,6 +4987,8 @@ static void serialize(S&& s, ProdigyAllMastersSeedBootstrap& v)
 // distinct wire scope so legacy qualified-successor records remain unchanged.
 static constexpr uint64_t ProdigyInitialAllMastersSeedBootstrapCapability = 524288;
 static constexpr uint64_t ProdigyMemberSeedBootstrapCapability = uint64_t(1) << 21;
+static constexpr uint64_t ProdigyDormantBridgeSlotNormalizationCapability = uint64_t(1) << 22;
+static constexpr uint64_t ProdigyLocalTopologyHandoffCapability = uint64_t(1) << 23;
 class ProdigyInitialAllMastersSeedBootstrapScope {
 public:
   ProdigyAllMastersSeedBootstrap bootstrap;
@@ -5020,7 +5034,11 @@ static void serialize(S&& serializer, StatefulTopology& topology)
   serializer.value1b(topology.servingMode);
   serializer.value4b(topology.sourceEpoch);
   serializer.value4b(topology.targetEpoch);
+  // Keep this byte before the serving-mode-specific tails.
   serializer.value1b(topology.bridgeMode);
+  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+    if (uint8_t(topology.bridgeMode) > uint8_t(StatefulTopologyBridgeMode::bidirectional))
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
   if (topology.servingMode == StatefulTopologyServingMode::applicationDataAuthority)
     serializer.object(topology.dataAuthority);
   if (topology.servingMode == StatefulTopologyServingMode::allMastersSeedBootstrap)
@@ -6152,6 +6170,7 @@ enum class ProdigyStatefulStoreSourceCutScope : uint8_t { fullShardGroup = 1 };
 class ProdigyStatefulStoreSourceCut {
 public:
   static constexpr uint32_t version = 1;
+  static constexpr uint32_t manifestVersion = 2;
   uint32_t protocolVersion = version;
   ProdigyStatefulStoreSourceCutAction action = ProdigyStatefulStoreSourceCutAction::prepare;
   bool response = false;
@@ -6167,6 +6186,8 @@ public:
   uint128_t cutUUID = 0;
   uint64_t cutGeneration = 0;
   String contentSHA256, headsSHA256;
+  // v2: native immutable snapshot manifest, emitted only by the source.
+  String manifestSHA256;
   bool ready = false, released = false;
   String failure;
   bool operator==(const ProdigyStatefulStoreSourceCut&) const = default;
@@ -6177,29 +6198,33 @@ template <typename S> static void serialize(S&& s, ProdigyStatefulStoreSourceCut
   s.value16b(v.sourceClusterUUID); s.value8b(v.sourceDeploymentID); s.value16b(v.sourceContainerUUID);
   s.value2b(v.applicationID); s.value1b(v.storeKind); s.value4b(v.shardGroup); s.value4b(v.nShardGroups);
   s.value1b(v.scope); s.value8b(v.retainUntilMilliseconds); s.value16b(v.cutUUID); s.value8b(v.cutGeneration);
-  s.text1b(v.contentSHA256, 64); s.text1b(v.headsSHA256, 64); s.value1b(v.ready); s.value1b(v.released);
+  s.text1b(v.contentSHA256, 64); s.text1b(v.headsSHA256, 64);
+  if (v.protocolVersion >= ProdigyStatefulStoreSourceCut::manifestVersion) s.text1b(v.manifestSHA256, 64);
+  s.value1b(v.ready); s.value1b(v.released);
   s.text1b(v.failure, 1024);
 }
 static inline bool prodigyStatefulStoreSourceCutValid(const ProdigyStatefulStoreSourceCut& v) {
   const bool kind = ((v.applicationID == 2 || v.applicationID == 5) && v.storeKind == DeploymentIdentityStoreKind::graph) ||
       ((v.applicationID == 3 || v.applicationID == 4) && v.storeKind == DeploymentIdentityStoreKind::kv);
-  if (v.protocolVersion != v.version || !kind || v.operationUUID == 0 || v.requestUUID == 0 ||
+  if (((v.protocolVersion != v.version && v.protocolVersion != v.manifestVersion) || !kind) || v.operationUUID == 0 || v.requestUUID == 0 ||
       v.sourceClusterUUID == 0 || v.sourceContainerUUID == 0 || v.sourceDeploymentID == 0 ||
       uint16_t(v.sourceDeploymentID >> 48) != v.applicationID || v.nShardGroups == 0 || v.shardGroup >= v.nShardGroups ||
       v.scope != ProdigyStatefulStoreSourceCutScope::fullShardGroup || v.retainUntilMilliseconds <= 0 ||
-      v.failure.size() > 1024 || (v.cutUUID == 0) != (v.cutGeneration == 0)) return false;
+      v.failure.size() > 1024 || (v.cutUUID == 0) != (v.cutGeneration == 0) ||
+      (v.protocolVersion < v.manifestVersion && !v.manifestSHA256.empty())) return false;
   if (v.action != ProdigyStatefulStoreSourceCutAction::prepare && v.action != ProdigyStatefulStoreSourceCutAction::query &&
       v.action != ProdigyStatefulStoreSourceCutAction::release) return false;
-  if (!v.response) return !v.ready && !v.released && v.failure.empty() && v.contentSHA256.empty() && v.headsSHA256.empty() &&
+  if (!v.response) return !v.ready && !v.released && v.failure.empty() && v.contentSHA256.empty() && v.headsSHA256.empty() && v.manifestSHA256.empty() &&
       (v.action == ProdigyStatefulStoreSourceCutAction::prepare ? v.cutUUID == 0 : v.cutUUID != 0);
   if (v.memberRequestUUID == 0 && (v.failure.empty() || v.action != ProdigyStatefulStoreSourceCutAction::prepare)) return false;
-  if (!v.failure.empty()) return !v.ready && !v.released && v.contentSHA256.empty() && v.headsSHA256.empty() &&
+  if (!v.failure.empty()) return !v.ready && !v.released && v.contentSHA256.empty() && v.headsSHA256.empty() && v.manifestSHA256.empty() &&
       (v.action == ProdigyStatefulStoreSourceCutAction::prepare ? v.cutUUID == 0 : v.cutUUID != 0);
   if (v.action == ProdigyStatefulStoreSourceCutAction::release)
-    return v.cutUUID != 0 && !v.ready && v.contentSHA256.empty() && v.headsSHA256.empty();
+    return v.cutUUID != 0 && !v.ready && v.contentSHA256.empty() && v.headsSHA256.empty() && v.manifestSHA256.empty();
   if (v.released || (v.action == ProdigyStatefulStoreSourceCutAction::query && v.cutUUID == 0)) return false;
-  if (v.ready) return v.cutUUID != 0 && prodigyIsSHA256HexDigest(v.contentSHA256) && prodigyIsSHA256HexDigest(v.headsSHA256);
-  return v.contentSHA256.empty() && v.headsSHA256.empty() &&
+  if (v.ready) return v.cutUUID != 0 && prodigyIsSHA256HexDigest(v.contentSHA256) && prodigyIsSHA256HexDigest(v.headsSHA256) &&
+      (v.protocolVersion < v.manifestVersion || prodigyIsSHA256HexDigest(v.manifestSHA256));
+  return v.contentSHA256.empty() && v.headsSHA256.empty() && v.manifestSHA256.empty() &&
       (v.action != ProdigyStatefulStoreSourceCutAction::prepare || v.cutUUID == 0);
 }
 static inline bool prodigyStatefulStoreSourceCutContextEqual(const ProdigyStatefulStoreSourceCut& a, const ProdigyStatefulStoreSourceCut& b) {
@@ -6218,6 +6243,28 @@ static inline bool prodigyStatefulStoreSourceCutResponseMatches(const ProdigySta
 
 enum class ProdigyStatefulStoreReceiptState : uint8_t { active = 1, withdrawn = 2 };
 
+// v7 partitions one immutable native manifest into bounded deterministic ranges.
+class ProdigyStatefulStoreSeedCandidateAuthorization {
+public:
+  static constexpr uint32_t normalizedRangeCount = 999;
+  uint128_t sourceClusterUUID = 0; uint64_t sourceDeploymentID = 0; uint128_t sourceContainerUUID = 0;
+  uint128_t seedRouteUUID = 0, targetGatewayMachineUUID = 0, sourceGatewayMachineUUID = 0;
+  uint128_t pairingID = 0;
+  uint128_t sourceRequestUUID = 0, sourceMemberRequestUUID = 0, cutUUID = 0;
+  uint64_t cutGeneration = 0;
+  // Local donors carry a pairing hash; remote donors carry their authenticated
+  // Cousin session UUID here and bind its currently acknowledged lease below.
+  uint64_t leaseGeneration = 0;
+  uint32_t firstRange = UINT32_MAX, rangeCount = 0;
+};
+template <typename S> static void serialize(S&& s, ProdigyStatefulStoreSeedCandidateAuthorization& value) {
+  s.value16b(value.sourceClusterUUID); s.value8b(value.sourceDeploymentID); s.value16b(value.sourceContainerUUID);
+  s.value16b(value.seedRouteUUID); s.value16b(value.targetGatewayMachineUUID); s.value16b(value.sourceGatewayMachineUUID);
+  s.value16b(value.pairingID);
+  s.value16b(value.sourceRequestUUID); s.value16b(value.sourceMemberRequestUUID); s.value16b(value.cutUUID); s.value8b(value.cutGeneration);
+  s.value8b(value.leaseGeneration); s.value4b(value.firstRange); s.value4b(value.rangeCount);
+}
+
 // The persisted all-masters placement is projected as this bounded desired
 // authority.  It is neither a receipt nor an alternative placement record:
 // Mothership copies it only from its durable registry row and every hop
@@ -6228,6 +6275,7 @@ public:
   static constexpr uint32_t sourceCutVersion = 4;
   static constexpr uint32_t qualificationSeedFaultVersion = 5;
   static constexpr uint32_t localSourceCutVersion = 6;
+  static constexpr uint32_t candidateAuthorizationVersion = 7;
   uint32_t protocolVersion = version;
   uint64_t authorityGeneration = 0;
   uint128_t operationUUID = 0;
@@ -6262,14 +6310,24 @@ public:
   uint128_t qualificationRunUUID = 0, qualificationChallengeUUID = 0;
   uint64_t qualificationExecutionGeneration = 0;
   int64_t qualificationDeadlineAtMilliseconds = 0;
+  // v7 is the actual native snapshot manifest, not a content watermark.
+  String manifestSHA256;
+  Vector<ProdigyStatefulStoreSeedCandidateAuthorization> candidateAuthorizations;
 };
 static inline bool prodigyStatefulStoreSeedAuthorityHasSourceCut(uint32_t version) {
   return version == ProdigyStatefulStoreSeedAuthority::sourceCutVersion ||
       version == ProdigyStatefulStoreSeedAuthority::qualificationSeedFaultVersion ||
-      version == ProdigyStatefulStoreSeedAuthority::localSourceCutVersion;
+      version == ProdigyStatefulStoreSeedAuthority::localSourceCutVersion ||
+      version == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
 }
 static inline bool prodigyStatefulStoreSeedAuthorityUsesLocalSourceCut(uint32_t version) {
-  return version == ProdigyStatefulStoreSeedAuthority::localSourceCutVersion;
+  return version == ProdigyStatefulStoreSeedAuthority::localSourceCutVersion ||
+      version == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
+}
+static inline bool prodigyStatefulStoreSeedPrimaryIsLocal(const ProdigyStatefulStoreSeedAuthority& authority) {
+  return authority.protocolVersion == ProdigyStatefulStoreSeedAuthority::localSourceCutVersion ||
+      (authority.protocolVersion == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion &&
+       authority.sourceClusterUUID != 0 && authority.sourceClusterUUID == authority.targetClusterUUID);
 }
 template <typename S> static void serialize(S&& s, ProdigyStatefulStoreSeedAuthority& value) {
   s.value4b(value.protocolVersion); s.value8b(value.authorityGeneration); s.value16b(value.operationUUID);
@@ -6287,9 +6345,39 @@ template <typename S> static void serialize(S&& s, ProdigyStatefulStoreSeedAutho
     s.value16b(value.qualificationRunUUID); s.value16b(value.qualificationChallengeUUID);
     s.value8b(value.qualificationExecutionGeneration); s.value8b(value.qualificationDeadlineAtMilliseconds);
   }
+  if (value.protocolVersion >= ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion) {
+    s.text1b(value.manifestSHA256, 64); s.container(value.candidateAuthorizations, 64);
+  }
 }
 static inline bool prodigyStatefulStoreSeedAuthorityValid(const ProdigyStatefulStoreSeedAuthority& value) {
-  const bool local = prodigyStatefulStoreSeedAuthorityUsesLocalSourceCut(value.protocolVersion);
+  const bool local = prodigyStatefulStoreSeedPrimaryIsLocal(value);
+  if (value.protocolVersion == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion) {
+    if (!prodigyIsSHA256HexDigest(value.manifestSHA256) || value.candidateAuthorizations.empty() || value.candidateAuthorizations.size() > 64) return false;
+    Vector<bool> assigned(ProdigyStatefulStoreSeedCandidateAuthorization::normalizedRangeCount, false);
+    bytell_hash_set<uint128_t> pairings, containers;
+    for (const auto& candidate : value.candidateAuthorizations) {
+      if (!pairings.insert(candidate.pairingID).second || !containers.insert(candidate.sourceContainerUUID).second) return false;
+      const bool sameCluster = candidate.sourceClusterUUID == value.targetClusterUUID;
+      if (!candidate.sourceClusterUUID || !candidate.sourceDeploymentID || !candidate.sourceContainerUUID || !candidate.pairingID ||
+          !candidate.sourceRequestUUID || !candidate.sourceMemberRequestUUID || !candidate.cutUUID || !candidate.cutGeneration ||
+          (sameCluster ? candidate.leaseGeneration != 0 : candidate.leaseGeneration == 0) ||
+          candidate.sourceContainerUUID == value.targetContainerUUID || candidate.firstRange >= assigned.size() ||
+          !candidate.rangeCount || candidate.rangeCount > assigned.size() - candidate.firstRange ||
+          (sameCluster ? (candidate.seedRouteUUID || candidate.targetGatewayMachineUUID || candidate.sourceGatewayMachineUUID) :
+           (!candidate.seedRouteUUID || !candidate.targetGatewayMachineUUID || !candidate.sourceGatewayMachineUUID))) return false;
+      for (uint32_t range = candidate.firstRange; range < candidate.firstRange + candidate.rangeCount; ++range) {
+        if (assigned[range]) return false; assigned[range] = true;
+      }
+    }
+    if (!std::all_of(assigned.begin(), assigned.end(), [](bool assigned) { return assigned; })) return false;
+    if (std::none_of(value.candidateAuthorizations.begin(), value.candidateAuthorizations.end(), [&](const auto& candidate) {
+          return candidate.sourceClusterUUID == value.sourceClusterUUID &&
+              candidate.sourceDeploymentID == value.sourceDeploymentID &&
+              candidate.sourceContainerUUID == value.sourceContainerUUID && candidate.seedRouteUUID == value.seedRouteUUID &&
+              candidate.sourceRequestUUID == value.sourceRequestUUID && candidate.sourceMemberRequestUUID == value.sourceMemberRequestUUID &&
+              candidate.cutUUID == value.cutUUID && candidate.cutGeneration == value.cutGeneration;
+        })) return false;
+  }
   return (value.protocolVersion == ProdigyStatefulStoreSeedAuthority::version || prodigyStatefulStoreSeedAuthorityHasSourceCut(value.protocolVersion)) && value.authorityGeneration != 0 &&
       value.operationUUID != 0 && value.applicationID != 0 && value.storeKind != DeploymentIdentityStoreKind::unknown &&
       value.shardGroup < value.nShardGroups && value.targetClusterUUID != 0 && value.targetDeploymentID != 0 &&
@@ -6311,6 +6399,12 @@ static inline bool prodigyStatefulStoreSeedAuthorityValid(const ProdigyStatefulS
         value.qualificationDeadlineAtMilliseconds == 0));
 }
 
+class ProdigyStatefulStoreSeedPairingPreflight { public:
+  static constexpr uint32_t version = 1; uint32_t protocolVersion = version; bool response = false, accepted = false;
+  ProdigyStatefulStoreSeedAuthority authority; Vector<uint128_t> pairingIDs; String failure;
+};
+template <typename S> static void serialize(S&& s, ProdigyStatefulStoreSeedPairingPreflight& v) { s.value4b(v.protocolVersion); s.value1b(v.response); s.value1b(v.accepted); s.object(v.authority); s.container(v.pairingIDs, 64, [](auto& archive, auto& id) { archive.value16b(id); }); s.text1b(v.failure, 1024); }
+
 // Native store observation relayed through the existing container -> Neuron
 // -> Brain receipt channel.  It is deliberately an observation, not launch
 // authority: every field is emitted by the store after its own apply/session
@@ -6320,6 +6414,7 @@ public:
   static constexpr uint32_t version = 3;
   static constexpr uint32_t sourceCutVersion = 4;
   static constexpr uint32_t localSourceCutVersion = 5;
+  static constexpr uint32_t localHandoffSeedVersion = 6;
   uint32_t protocolVersion = version;
   ProdigyStatefulStoreReceiptState state = ProdigyStatefulStoreReceiptState::active;
   uint128_t localContainerUUID = 0;
@@ -6358,6 +6453,13 @@ public:
   String materializedHeadsSHA256;
   bool cutMaterialized = false;
   bool committedHeadsDominateCut = false;
+  uint128_t seedJobUUID = 0;
+  String seedManifestSHA256, seedReceiptSHA256, terminalFrontierSHA256;
+
+  bool usesLocalSeedPairing() const
+  {
+    return protocolVersion == localSourceCutVersion || protocolVersion == localHandoffSeedVersion;
+  }
 
   bool operator==(const ProdigyStatefulStoreReceipt&) const = default;
 };
@@ -6385,6 +6487,9 @@ static void serialize(S&& serializer, ProdigyStatefulStoreReceipt& value)
     serializer.text1b(value.materializedContentSHA256, 64); serializer.text1b(value.materializedHeadsSHA256, 64);
     serializer.value1b(value.cutMaterialized); serializer.value1b(value.committedHeadsDominateCut);
   }
+  if (value.protocolVersion >= ProdigyStatefulStoreReceipt::localHandoffSeedVersion) {
+    serializer.value16b(value.seedJobUUID); serializer.text1b(value.seedManifestSHA256,64); serializer.text1b(value.seedReceiptSHA256,64); serializer.text1b(value.terminalFrontierSHA256,64);
+  }
 }
 
 static inline uint128_t prodigyLocalStatefulSeedPairingID(uint128_t secret)
@@ -6403,31 +6508,40 @@ static inline uint128_t prodigyLocalStatefulSeedPairingID(uint128_t secret)
 static inline bool prodigyStatefulStoreReceiptValid(const ProdigyStatefulStoreReceipt& value)
 {
   const bool local = value.protocolVersion == ProdigyStatefulStoreReceipt::localSourceCutVersion;
-  return (value.protocolVersion == ProdigyStatefulStoreReceipt::version || value.protocolVersion == ProdigyStatefulStoreReceipt::sourceCutVersion || local) &&
+  const bool localHandoff = value.protocolVersion == ProdigyStatefulStoreReceipt::localHandoffSeedVersion;
+  return (value.protocolVersion == ProdigyStatefulStoreReceipt::version || value.protocolVersion == ProdigyStatefulStoreReceipt::sourceCutVersion || local || localHandoff) &&
       (value.state == ProdigyStatefulStoreReceiptState::active || value.state == ProdigyStatefulStoreReceiptState::withdrawn) &&
       value.localContainerUUID != 0 && value.localClusterUUID != 0 && value.deploymentID != 0 &&
-      value.storeKind != DeploymentIdentityStoreKind::unknown && value.shardGroup < value.nShardGroups && value.writable &&
+      value.storeKind != DeploymentIdentityStoreKind::unknown && value.shardGroup < value.nShardGroups &&
+      (localHandoff ? !value.writable : value.writable) &&
       value.siblingSessionUUID != 0 && value.siblingSessionGeneration != 0 &&
       (value.state == ProdigyStatefulStoreReceiptState::active ? value.siblingSessionHealthy : !value.siblingSessionHealthy) &&
       value.seededFromClusterUUID != 0 && value.seededFromContainerUUID != 0 && value.seedGeneration != 0 &&
       prodigyIsSHA256HexDigest(value.seedFixtureSHA256) && prodigyIsSHA256HexDigest(value.appliedWatermarkSHA256) &&
       prodigyIsSHA256HexDigest(value.sourceContentWatermarkSHA256) && prodigyIsSHA256HexDigest(value.sourceCatchupWatermarkSHA256) &&
-      ((value.protocolVersion != ProdigyStatefulStoreReceipt::sourceCutVersion && !local) ||
+      ((value.protocolVersion != ProdigyStatefulStoreReceipt::sourceCutVersion && !local && !localHandoff) ||
        (value.operationUUID != 0 && value.sourceBaselineOperationUUID != 0 && value.sourceRequestUUID != 0 &&
-        value.sourceMemberRequestUUID != 0 && (local ? value.seedRouteUUID == 0 : value.seedRouteUUID != 0) &&
-        (local ? value.seededFromClusterUUID == value.localClusterUUID : value.seededFromClusterUUID != value.localClusterUUID) &&
+        value.sourceMemberRequestUUID != 0 && (local || localHandoff ? value.seedRouteUUID == 0 : value.seedRouteUUID != 0) &&
+        (local || localHandoff ? value.seededFromClusterUUID == value.localClusterUUID : value.seededFromClusterUUID != value.localClusterUUID) &&
         value.sourceDeploymentID != 0 && value.cutUUID != 0 && value.cutGeneration != 0 &&
         value.sourceCutScope == ProdigyStatefulStoreSourceCutScope::fullShardGroup && value.retainUntilMilliseconds != 0 &&
         prodigyIsSHA256HexDigest(value.materializedContentSHA256) && prodigyIsSHA256HexDigest(value.materializedHeadsSHA256) &&
-        value.cutMaterialized && value.committedHeadsDominateCut));
+        value.cutMaterialized && value.committedHeadsDominateCut)) &&
+      (!localHandoff || (value.seedJobUUID != 0 && prodigyIsSHA256HexDigest(value.seedManifestSHA256) &&
+        prodigyIsSHA256HexDigest(value.seedReceiptSHA256) && prodigyIsSHA256HexDigest(value.terminalFrontierSHA256)));
 }
 
 // A native proof is usable only for the exact durable authority that requested it.
 static inline bool prodigyStatefulStoreReceiptMatchesSourceCutAuthority(
-    const ProdigyStatefulStoreReceipt& receipt, const ProdigyStatefulStoreSeedAuthority& authority)
+    const ProdigyStatefulStoreReceipt& receipt, const ProdigyStatefulStoreSeedAuthority& authority,
+    bool handoffStaging = false)
 {
-  const bool local = prodigyStatefulStoreSeedAuthorityUsesLocalSourceCut(authority.protocolVersion);
-  return receipt.protocolVersion == (local ? ProdigyStatefulStoreReceipt::localSourceCutVersion : ProdigyStatefulStoreReceipt::sourceCutVersion) &&
+  const bool local = prodigyStatefulStoreSeedPrimaryIsLocal(authority);
+  if (handoffStaging && (!local || authority.sourceDeploymentID != authority.targetDeploymentID ||
+                         receipt.seedJobUUID != authority.cutUUID)) return false;
+  const auto requiredVersion = handoffStaging ? ProdigyStatefulStoreReceipt::localHandoffSeedVersion :
+      (local ? ProdigyStatefulStoreReceipt::localSourceCutVersion : ProdigyStatefulStoreReceipt::sourceCutVersion);
+  return receipt.protocolVersion == requiredVersion &&
       prodigyStatefulStoreSeedAuthorityHasSourceCut(authority.protocolVersion) &&
       prodigyStatefulStoreReceiptValid(receipt) && prodigyStatefulStoreSeedAuthorityValid(authority) &&
       receipt.operationUUID == authority.operationUUID && receipt.sourceBaselineOperationUUID == authority.sourceBaselineOperationUUID &&
@@ -12549,6 +12663,118 @@ template<class S> static void serialize(S&& s, ProdigyGlobalSingleWriterPlacemen
   s.object(r.member); s.container(r.reserved,4);
 }
 
+// Versioned, same-deployment topology handoff authority. It intentionally does
+// not reuse StatefulDataAuthority, whose proof transfers cross-cluster data
+// ownership rather than local serving incarnations.
+static constexpr uint32_t prodigyStatefulLocalTopologyHandoffVersion = 1;
+static constexpr uint32_t prodigyStatefulLocalTopologyHandoffCohortSize = 3;
+static constexpr uint32_t prodigyStatefulLocalTopologyHandoffMaxMembers =
+    2 * prodigyStatefulLocalTopologyHandoffCohortSize;
+
+enum class StatefulLocalTopologyHandoffPhase : uint8_t {
+  sourceFenceRequested = 1, sourceFenced = 2, targetStaged = 3, targetActivated = 4
+};
+enum class StatefulLocalTopologyHandoffMemberRole : uint8_t { source = 1, target = 2 };
+
+class StatefulLocalTopologyHandoffMember {
+public:
+  StatefulLocalTopologyHandoffMemberRole role = StatefulLocalTopologyHandoffMemberRole::source;
+  uint128_t memberUUID = 0, containerUUID = 0, machineUUID = 0;
+  uint32_t topologyEpoch = 0;
+  bool operator==(const StatefulLocalTopologyHandoffMember&) const = default;
+};
+template <typename S> static void serialize(S&& s, StatefulLocalTopologyHandoffMember& v) {
+  s.value1b(v.role); s.value16b(v.memberUUID); s.value16b(v.containerUUID); s.value16b(v.machineUUID); s.value4b(v.topologyEpoch);
+}
+
+class StatefulLocalTopologyHandoffAuthority {
+public:
+  uint32_t version = prodigyStatefulLocalTopologyHandoffVersion;
+  uint128_t operationUUID = 0, seedJobUUID = 0;
+  uint64_t authorityRevision = 0, previousAuthorityRevision = 0, deploymentID = 0;
+  uint32_t shardGroup = 0, nShardGroups = 0, sourceTopologyEpoch = 0, targetTopologyEpoch = 0;
+  StatefulLocalTopologyHandoffPhase phase = StatefulLocalTopologyHandoffPhase::sourceFenceRequested;
+  String seedManifestSHA256, seedReceiptSHA256, terminalFrontierSHA256, sourceFenceReceiptSHA256, targetStagingReceiptSHA256;
+  Vector<StatefulLocalTopologyHandoffMember> members;
+  bool operator==(const StatefulLocalTopologyHandoffAuthority&) const = default;
+};
+template <typename S> static void serialize(S&& s, StatefulLocalTopologyHandoffAuthority& v) {
+  s.value4b(v.version); s.value16b(v.operationUUID); s.value8b(v.authorityRevision);
+  s.value8b(v.previousAuthorityRevision); s.value8b(v.deploymentID);
+  s.value4b(v.shardGroup); s.value4b(v.nShardGroups); s.value4b(v.sourceTopologyEpoch); s.value4b(v.targetTopologyEpoch);
+  s.value1b(v.phase); s.value16b(v.seedJobUUID); s.text1b(v.seedManifestSHA256, 64); s.text1b(v.seedReceiptSHA256, 64);
+  s.text1b(v.terminalFrontierSHA256, 64); s.text1b(v.sourceFenceReceiptSHA256, 64); s.text1b(v.targetStagingReceiptSHA256, 64);
+  s.container(v.members, prodigyStatefulLocalTopologyHandoffMaxMembers, [](auto& n, auto& m) { n.object(m); });
+}
+
+static inline bool prodigyStatefulLocalTopologyHandoffAuthorityValid(const StatefulLocalTopologyHandoffAuthority& a) {
+  if (a.version != prodigyStatefulLocalTopologyHandoffVersion || a.operationUUID == 0 || a.authorityRevision == 0 ||
+      a.deploymentID == 0 || a.nShardGroups == 0 || a.shardGroup >= a.nShardGroups || a.sourceTopologyEpoch == 0 ||
+      a.targetTopologyEpoch == 0 || a.sourceTopologyEpoch == a.targetTopologyEpoch || a.seedJobUUID == 0 ||
+      !prodigyIsSHA256HexDigest(a.seedManifestSHA256) || a.members.empty() || a.members.size() > prodigyStatefulLocalTopologyHandoffMaxMembers ||
+      uint8_t(a.phase) < uint8_t(StatefulLocalTopologyHandoffPhase::sourceFenceRequested) || uint8_t(a.phase) > uint8_t(StatefulLocalTopologyHandoffPhase::targetActivated)) return false;
+  const bool requested = a.phase == StatefulLocalTopologyHandoffPhase::sourceFenceRequested;
+  if (requested ? a.previousAuthorityRevision != 0
+                : a.previousAuthorityRevision == 0 || a.previousAuthorityRevision >= a.authorityRevision)
+    return false;
+
+  if (a.members.size() != prodigyStatefulLocalTopologyHandoffMaxMembers) return false;
+  for (uint32_t index = 0; index < a.members.size(); ++index)
+  {
+    const auto& member = a.members[index];
+    const bool source = index < prodigyStatefulLocalTopologyHandoffCohortSize;
+    const auto requiredRole = source ? StatefulLocalTopologyHandoffMemberRole::source
+                                     : StatefulLocalTopologyHandoffMemberRole::target;
+    const auto requiredEpoch = source ? a.sourceTopologyEpoch : a.targetTopologyEpoch;
+    if (!member.memberUUID || !member.containerUUID || !member.machineUUID ||
+        member.role != requiredRole || member.topologyEpoch != requiredEpoch) return false;
+    if (index > 0 && a.members[index - 1].role == requiredRole &&
+        a.members[index - 1].containerUUID >= member.containerUUID) return false;
+    for (uint32_t previous = 0; previous < index; ++previous)
+    {
+      const auto& peer = a.members[previous];
+      if (peer.memberUUID == member.memberUUID || peer.containerUUID == member.containerUUID ||
+          (peer.role == member.role && peer.machineUUID == member.machineUUID)) return false;
+    }
+  }
+
+  const bool staged = uint8_t(a.phase) >= uint8_t(StatefulLocalTopologyHandoffPhase::targetStaged);
+  const auto digestInPhase = [](bool present, const String& digest) {
+    return present ? prodigyIsSHA256HexDigest(digest) : digest.empty();
+  };
+  return digestInPhase(!requested, a.terminalFrontierSHA256) &&
+      digestInPhase(!requested, a.sourceFenceReceiptSHA256) &&
+      digestInPhase(staged, a.seedReceiptSHA256) && digestInPhase(staged, a.targetStagingReceiptSHA256);
+}
+
+class ProdigyLocalTopologySiblingReplayMarker {
+public:
+  uint64_t deploymentID = 0;
+  uint64_t operationID = 0;
+  uint32_t sourceEpoch = 0;
+  uint32_t targetEpoch = 0;
+  bool operator==(const ProdigyLocalTopologySiblingReplayMarker& other) const {
+    return deploymentID == other.deploymentID && operationID == other.operationID &&
+        sourceEpoch == other.sourceEpoch && targetEpoch == other.targetEpoch;
+  }
+  bool operator!=(const ProdigyLocalTopologySiblingReplayMarker& other) const { return !(*this == other); }
+};
+template <typename S>
+static void serialize(S&& serializer, ProdigyLocalTopologySiblingReplayMarker& marker)
+{
+  serializer.value8b(marker.deploymentID); serializer.value8b(marker.operationID);
+  serializer.value4b(marker.sourceEpoch); serializer.value4b(marker.targetEpoch);
+}
+static inline bool prodigyLocalTopologySiblingReplayMarkersValid(const Vector<ProdigyLocalTopologySiblingReplayMarker>& markers)
+{
+  for (uint32_t index = 0; index < markers.size(); ++index) {
+    const auto& marker = markers[index];
+    if (!marker.deploymentID || !marker.operationID || !marker.sourceEpoch || !marker.targetEpoch || marker.sourceEpoch == marker.targetEpoch ||
+        (index && std::tie(markers[index - 1].deploymentID, markers[index - 1].operationID) >= std::tie(marker.deploymentID, marker.operationID))) return false;
+  }
+  return true;
+}
+
 class ProdigyMasterAuthorityRuntimeState {
 public:
 
@@ -12568,6 +12794,8 @@ public:
   Vector<ProdigyPendingElasticAddressRelease> pendingElasticAddressReleases;
   Vector<ProdigyStatefulWorkerTopologyUpgradeOperation> statefulWorkerTopologyUpgradeOperations;
   Vector<ProdigyStatefulServingAuthority> statefulServingAuthorities;
+  Vector<StatefulLocalTopologyHandoffAuthority> statefulLocalTopologyHandoffs;
+  Vector<ProdigyLocalTopologySiblingReplayMarker> localTopologySiblingReplayMarkers;
   Vector<ProdigyDeferredStatefulScaleIntent> deferredStatefulScaleIntents;
   Vector<ProdigyMaterializedStatefulRecoveryOperation> materializedStatefulRecoveryOperations;
   Vector<ProdigyMaterializedStatefulRecoveryRetry> materializedStatefulRecoveryRetries;
@@ -12641,7 +12869,7 @@ public:
 
   bool operator==(const ProdigyMasterAuthorityRuntimeState& other) const
   {
-    if (generation != other.generation || hasCompletedInitialMasterElection != other.hasCompletedInitialMasterElection || transportTLSAuthority != other.transportTLSAuthority || nextMintedClientTlsGeneration != other.nextMintedClientTlsGeneration || nextTlsResumptionGeneration != other.nextTlsResumptionGeneration || nextPendingAddMachinesOperationID != other.nextPendingAddMachinesOperationID || nextPendingElasticAddressOperationID != other.nextPendingElasticAddressOperationID || nextDNSIntentRevision != other.nextDNSIntentRevision || tlsResumptionSnapshotsByWormhole.size() != other.tlsResumptionSnapshotsByWormhole.size() || pendingAddMachinesOperations.size() != other.pendingAddMachinesOperations.size() || pendingAddMachinesProvisioningIntents.size() != other.pendingAddMachinesProvisioningIntents.size() || pendingAutonomousProvisioningOperations.size() != other.pendingAutonomousProvisioningOperations.size() || pendingElasticAddressAssignments.size() != other.pendingElasticAddressAssignments.size() || pendingElasticAddressReleases.size() != other.pendingElasticAddressReleases.size() || statefulWorkerTopologyUpgradeOperations.size() != other.statefulWorkerTopologyUpgradeOperations.size() || statefulServingAuthorities.size() != other.statefulServingAuthorities.size() || deferredStatefulScaleIntents.size() != other.deferredStatefulScaleIntents.size() || materializedStatefulRecoveryOperations.size() != other.materializedStatefulRecoveryOperations.size() || materializedStatefulRecoveryRetries.size() != other.materializedStatefulRecoveryRetries.size() || retainedStatefulRearmProofs.size() != other.retainedStatefulRearmProofs.size() || apiCredentialExpiryNotices.size() != other.apiCredentialExpiryNotices.size() || machineSchemas.size() != other.machineSchemas.size() || routableResourceLeases.size() != other.routableResourceLeases.size() || publicTlsCertificates.size() != other.publicTlsCertificates.size() || privateTlsVaultLifecycles.size() != other.privateTlsVaultLifecycles.size() || taskExecutions.size() != other.taskExecutions.size() || mothershipTunnelProviderDesiredState != other.mothershipTunnelProviderDesiredState || updateSelf != other.updateSelf || updateSelfFollowerConcurrency != other.updateSelfFollowerConcurrency || updateSelfFollowerTransitionIssuedPeerKeys != other.updateSelfFollowerTransitionIssuedPeerKeys || updateSelfFollowerReadyPeerKeys != other.updateSelfFollowerReadyPeerKeys ||
+    if (generation != other.generation || hasCompletedInitialMasterElection != other.hasCompletedInitialMasterElection || transportTLSAuthority != other.transportTLSAuthority || nextMintedClientTlsGeneration != other.nextMintedClientTlsGeneration || nextTlsResumptionGeneration != other.nextTlsResumptionGeneration || nextPendingAddMachinesOperationID != other.nextPendingAddMachinesOperationID || nextPendingElasticAddressOperationID != other.nextPendingElasticAddressOperationID || nextDNSIntentRevision != other.nextDNSIntentRevision || tlsResumptionSnapshotsByWormhole.size() != other.tlsResumptionSnapshotsByWormhole.size() || pendingAddMachinesOperations.size() != other.pendingAddMachinesOperations.size() || pendingAddMachinesProvisioningIntents.size() != other.pendingAddMachinesProvisioningIntents.size() || pendingAutonomousProvisioningOperations.size() != other.pendingAutonomousProvisioningOperations.size() || pendingElasticAddressAssignments.size() != other.pendingElasticAddressAssignments.size() || pendingElasticAddressReleases.size() != other.pendingElasticAddressReleases.size() || localTopologySiblingReplayMarkers.size() != other.localTopologySiblingReplayMarkers.size() || statefulWorkerTopologyUpgradeOperations.size() != other.statefulWorkerTopologyUpgradeOperations.size() || statefulServingAuthorities.size() != other.statefulServingAuthorities.size() || deferredStatefulScaleIntents.size() != other.deferredStatefulScaleIntents.size() || materializedStatefulRecoveryOperations.size() != other.materializedStatefulRecoveryOperations.size() || materializedStatefulRecoveryRetries.size() != other.materializedStatefulRecoveryRetries.size() || retainedStatefulRearmProofs.size() != other.retainedStatefulRearmProofs.size() || apiCredentialExpiryNotices.size() != other.apiCredentialExpiryNotices.size() || machineSchemas.size() != other.machineSchemas.size() || routableResourceLeases.size() != other.routableResourceLeases.size() || publicTlsCertificates.size() != other.publicTlsCertificates.size() || privateTlsVaultLifecycles.size() != other.privateTlsVaultLifecycles.size() || taskExecutions.size() != other.taskExecutions.size() || mothershipTunnelProviderDesiredState != other.mothershipTunnelProviderDesiredState || updateSelf != other.updateSelf || updateSelfFollowerConcurrency != other.updateSelfFollowerConcurrency || updateSelfFollowerTransitionIssuedPeerKeys != other.updateSelfFollowerTransitionIssuedPeerKeys || updateSelfFollowerReadyPeerKeys != other.updateSelfFollowerReadyPeerKeys ||
         prodigyDeploymentPlacementPoliciesEqual(deploymentPlacementPolicies, other.deploymentPlacementPolicies) == false ||
         prodigyStatelessDeploymentAdmissionsEqual(statelessDeploymentAdmissions, other.statelessDeploymentAdmissions) == false ||
         prodigyStatelessDeploymentRetirementsEqual(statelessDeploymentRetirements, other.statelessDeploymentRetirements) == false ||
@@ -12740,6 +12968,8 @@ public:
       }
     }
 
+    if (statefulLocalTopologyHandoffs != other.statefulLocalTopologyHandoffs) return false;
+    if (localTopologySiblingReplayMarkers != other.localTopologySiblingReplayMarkers) return false;
     for (uint32_t index = 0; index < statefulServingAuthorities.size(); ++index)
     {
       if (statefulServingAuthorities[index] != other.statefulServingAuthorities[index]) return false;
@@ -13874,7 +14104,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // retirement receipts; version 22 appends immutable retained-deployment
   // re-arm proofs beside the existing recovery-operation ledger. Versions
   // 23/24 are decode-only: their retired database-repair tails must be empty.
-  constexpr uint64_t explicitVersion = 25;
+  // Version 26 appends the scoped, local topology handoff authorities. Version 27 appends immutable native sibling-replay operation markers.
+  constexpr uint64_t explicitVersion = 27;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -13903,6 +14134,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasRetiredStoreSelections = false;
   bool hasRetiredMemberRepairs = false;
   bool hasGlobalSingleWriterMembershipProjections = false;
+  bool hasStatefulLocalTopologyHandoffs = false;
+  bool hasLocalTopologySiblingReplayMarkers = false;
 
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
@@ -13940,7 +14173,11 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     hasCousinRoutes = state.cousinRoutes.empty() == false;
     hasPendingAddMachinesProvisioningIntents = state.pendingAddMachinesProvisioningIntents.empty() == false;
     hasStatelessDeploymentRetirements = !state.statelessDeploymentRetirements.empty();
-    hasGlobalSingleWriterMembershipProjections = !state.globalSingleWriterMembershipProjections.empty();
+    hasLocalTopologySiblingReplayMarkers = !state.localTopologySiblingReplayMarkers.empty();
+    // v27 appends the replay marker after the cumulative v26 handoff table.
+    hasStatefulLocalTopologyHandoffs = !state.statefulLocalTopologyHandoffs.empty() || hasLocalTopologySiblingReplayMarkers;
+    hasGlobalSingleWriterMembershipProjections =
+        !state.globalSingleWriterMembershipProjections.empty() || hasStatefulLocalTopologyHandoffs;
     hasRetainedStatefulRearmProofs = !state.retainedStatefulRearmProofs.empty() || hasGlobalSingleWriterMembershipProjections;
     hasCrossClusterMasqueGatewayAuthorities = !state.crossClusterMasqueGatewayAuthorities.empty() || hasStatelessDeploymentRetirements;
     // Version 22 is cumulative through the v21 retirement container. Emit
@@ -14021,6 +14258,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
       if (hasStatelessDeploymentRetirements) version = 21;
       if (hasRetainedStatefulRearmProofs) version = 22;
       if (hasGlobalSingleWriterMembershipProjections) version = 25;
+      if (hasStatefulLocalTopologyHandoffs) version = 26;
+      if (hasLocalTopologySiblingReplayMarkers) version = 27;
       serializer.value8b(version);
     }
     serializer.value8b(state.generation);
@@ -14074,6 +14313,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
       hasRetiredStoreSelections = version == 23 || version == 24;
       hasRetiredMemberRepairs = version == 24;
       hasGlobalSingleWriterMembershipProjections = version >= 25;
+      hasStatefulLocalTopologyHandoffs = version >= 26;
+      hasLocalTopologySiblingReplayMarkers = version >= 27;
     }
   }
 
@@ -14354,6 +14595,36 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   {
     state.globalSingleWriterMembershipProjections.clear();
   }
+  if (hasStatefulLocalTopologyHandoffs)
+  {
+    serializer.container(state.statefulLocalTopologyHandoffs, 4096);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    {
+      const auto& handoffs = state.statefulLocalTopologyHandoffs;
+      for (uint32_t index = 0; index < handoffs.size(); ++index)
+      {
+        const auto& current = handoffs[index];
+        if (!prodigyStatefulLocalTopologyHandoffAuthorityValid(current) ||
+            (index && std::pair(handoffs[index - 1].deploymentID, handoffs[index - 1].shardGroup) >=
+                      std::pair(current.deploymentID, current.shardGroup)))
+        {
+          serializer.adapter().error(bitsery::ReaderError::InvalidData);
+          return;
+        }
+      }
+    }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    state.statefulLocalTopologyHandoffs.clear();
+  }
+  if (hasLocalTopologySiblingReplayMarkers)
+  {
+    serializer.container(state.localTopologySiblingReplayMarkers, 4096);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      if (!prodigyLocalTopologySiblingReplayMarkersValid(state.localTopologySiblingReplayMarkers)) { serializer.adapter().error(bitsery::ReaderError::InvalidData); return; }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value) state.localTopologySiblingReplayMarkers.clear();
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     // v23/v24 appended application-database repair containers. Their writer

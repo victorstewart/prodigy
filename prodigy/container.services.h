@@ -179,9 +179,10 @@ static inline bool prodigyBuildContainerServiceDefinitions(
   if (context.advertiseClient && prodigyStatefulTopologyServesClients(context.topology))
     addAdvertisement(context.roles.client, ContainerState::healthy);
   if (!deployment.stateful.neverShard) {
-    if (!materializedProtectedCousin)
+    if (context.roles.cousin != 0 && !materializedProtectedCousin)
       addAdvertisement(context.roles.cousin, ContainerState::scheduled);
-    addAdvertisement(context.roles.sharding, ContainerState::healthy);
+    if (context.roles.sharding != 0)
+      addAdvertisement(context.roles.sharding, ContainerState::healthy);
   }
   addSubscription(context.roles.sibling, siblingStart, ContainerState::destroying);
   if (context.roles.topologyBridge != 0 && prodigyStatefulTopologyShouldSubscribeBridge(context.topology))
@@ -190,8 +191,18 @@ static inline bool prodigyBuildContainerServiceDefinitions(
   // after ordinary readiness. Keep that direct remote route available without
   // creating local legacy-seeding fan-out among bootstrap replicas.
   const bool allMastersBootstrap = prodigyStatefulTopologyIsAllMastersSeedBootstrap(context.topology);
-  const bool seedingRequired = context.seedingAlways || allMastersBootstrap;
-  const bool holdForExactSeedPair = localMemberBootstrap ||
+  // Native sibling replay marks the green target by removing the historical
+  // bridge route. That target must declare one exact local seed peer before it
+  // can materialize the authenticated source cut, regardless of worker count.
+  const bool nativeGreenExactSeed = (deployment.config.applicationID == 3 || deployment.config.applicationID == 4) &&
+      context.topology.servingMode == StatefulTopologyServingMode::catchupOnly &&
+      context.topology.bridgeMode == StatefulTopologyBridgeMode::none &&
+      context.topology.operationID != 0 && context.topology.sourceEpoch != 0 &&
+      context.topology.targetEpoch != 0 &&
+      context.topology.sourceEpoch != context.topology.targetEpoch &&
+      context.topology.topologyEpoch == context.topology.targetEpoch;
+  const bool seedingRequired = context.seedingAlways || allMastersBootstrap || nativeGreenExactSeed;
+  const bool holdForExactSeedPair = localMemberBootstrap || nativeGreenExactSeed ||
       (allMastersBootstrap && context.dataStrategy == DataStrategy::genesis && !context.seedingAlways);
   const SubscriptionNature seedingNature = holdForExactSeedPair ? SubscriptionNature::none : SubscriptionNature::all;
   if (seedingRequired)
@@ -210,8 +221,10 @@ static inline bool prodigyBuildContainerServiceDefinitions(
       // Feed from every prior shard group; lifecycle removes these subscriptions
       // only after the new shards are healthy and their clients have connected.
       for (const StatefulMeshRoles& roles : context.priorShardRoles) {
-        addSubscription(roles.sharding, ContainerState::scheduled, ContainerState::none);
-        addSubscription(roles.cousin, ContainerState::scheduled, ContainerState::none);
+        if (roles.sharding != 0)
+          addSubscription(roles.sharding, ContainerState::scheduled, ContainerState::none);
+        if (roles.cousin != 0)
+          addSubscription(roles.cousin, ContainerState::scheduled, ContainerState::none);
       }
       break;
   }

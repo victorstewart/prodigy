@@ -63,7 +63,29 @@ public:
   static bool prepare(Container *container, String *failureReport = nullptr,
                       bool requireExistingBackend = false)
   {
-    return ContainerManager::prepareContainerStorage(container, failureReport, requireExistingBackend);
+    const bool prepared = ContainerManager::prepareContainerStorage(container, failureReport, requireExistingBackend);
+    if (!prepared && failureReport && !failureReport->empty()) std::fprintf(stderr, "storage fixture prepare: %s\n", failureReport->c_str());
+    return prepared;
+  }
+
+  static bool hasDirectProvenance(const Container *container)
+  {
+    return ContainerManager::hasDirectStorageProvenance(container);
+  }
+
+  static bool writeDirectProvenance(const Container *container, String *failureReport = nullptr)
+  {
+    return ContainerManager::writeDirectStorageProvenance(container, failureReport);
+  }
+
+  static void removeDirectProvenance(const Container *container)
+  {
+    ContainerManager::removeDirectStorageProvenance(container);
+  }
+
+  static bool directProvenanceExists(const Container *container)
+  {
+    return ContainerManager::directStorageProvenanceExists(container);
   }
 
 };
@@ -98,6 +120,10 @@ public:
   bool retirementSettled = false;
   bool servingPreparationApproved = true;
   bool servingRecoveryReady = true;
+  bool nativeSiblingReplay = false;
+  bool useStatefulLocalTopologySiblingReplay(uint64_t, uint64_t, uint32_t, uint32_t) const override { return nativeSiblingReplay; }
+  uint32_t deferredIntentChanges = 0;
+  void noteDeferredStatefulScaleIntentRuntimeStateChanged() override { ++deferredIntentChanges; }
   uint32_t desiredGroups = 0;
   uint32_t desiredStatefulShardGroupCount(uint64_t) const override { return desiredGroups; }
   bool statefulServingRecoveryReady() const override { return servingRecoveryReady; }
@@ -4325,6 +4351,123 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
   verifyApplication.template operator()<5>();
 }
 
+static void testNativeGreenExactSeedSubscription(TestSuite& suite)
+{
+  DeploymentPlan plan = {};
+  constexpr uint16_t applicationID = 4;
+  plan.config.applicationID = applicationID;
+  plan.config.versionID = 1;
+  plan.config.type = ApplicationType::stateful;
+  plan.isStateful = true;
+  plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  plan.stateful.clientPrefix = MeshServices::generateStatefulService(applicationID, 1);
+  plan.stateful.siblingPrefix = MeshServices::generateStatefulService(applicationID, 2);
+  plan.stateful.cousinPrefix = MeshServices::generateStatefulService(applicationID, 3);
+  plan.stateful.seedingPrefix = MeshServices::generateStatefulService(applicationID, 4);
+  plan.stateful.shardingPrefix = MeshServices::generateStatefulService(applicationID, 5);
+
+  for (uint32_t workerCount : { uint32_t(1), uint32_t(2), uint32_t(5) }) {
+    ProdigyContainerServiceDefinitionContext context = {};
+    context.isStateful = true;
+    context.roles = StatefulMeshRoles::forShardGroup(plan.stateful, applicationID, 0);
+    context.nShardGroups = 1;
+    context.dataStrategy = DataStrategy::seeding;
+    context.topology.operationID = 71;
+    context.topology.shardGroup = 0;
+    context.topology.topologyEpoch = 17;
+    context.topology.workerCount = workerCount;
+    context.topology.servingMode = StatefulTopologyServingMode::catchupOnly;
+    context.topology.sourceEpoch = 13;
+    context.topology.targetEpoch = 17;
+    context.topology.bridgeMode = StatefulTopologyBridgeMode::none;
+    auto verify = [&](uint32_t expected, SubscriptionNature nature, const char *name) {
+      ProdigyContainerServiceDefinitions definitions = {};
+      const bool built = prodigyBuildContainerServiceDefinitions(plan, context, definitions);
+      const Subscription *seeding = nullptr;
+      uint32_t count = 0;
+      for (const auto& subscription : definitions.subscriptions) {
+        if (subscription.service == context.roles.seeding) { ++count; seeding = &subscription; }
+      }
+      suite.expect(built && count == expected &&
+                       (expected == 0 || (seeding != nullptr && seeding->nature == nature &&
+                                          seeding->startAt == ContainerState::scheduled &&
+                                          seeding->stopAt == ContainerState::destroying)), name);
+    };
+    verify(1, SubscriptionNature::none,
+           "native_green_target_declares_one_exact_seed_subscription_for_each_worker_count");
+    context.seedingAlways = true;
+    verify(1, SubscriptionNature::none,
+           "native_green_target_never_auto_pairs_an_unbound_donor");
+    context.seedingAlways = false;
+    context.topology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;
+    verify(1, SubscriptionNature::all,
+           "historical_bridge_green_target_preserves_ordinary_seeding_subscription");
+    context.dataStrategy = DataStrategy::genesis;
+    verify(0, SubscriptionNature::none,
+           "historical_bridge_genesis_preserves_absent_seed_subscription");
+  }
+}
+
+static void testCousinAuthorizationIndependentOfShardGrowth(TestSuite& suite)
+{
+  DeploymentPlan plan = {};
+  constexpr uint16_t applicationID = 19213;
+  plan.config.applicationID = applicationID;
+  plan.config.versionID = 1;
+  plan.config.type = ApplicationType::stateful;
+  plan.isStateful = true;
+  plan.stateful.clientPrefix = MeshServices::generateStatefulService(applicationID, 1);
+  plan.stateful.siblingPrefix = MeshServices::generateStatefulService(applicationID, 2);
+  plan.stateful.cousinPrefix = MeshServices::generateStatefulService(applicationID, 3);
+  plan.stateful.seedingPrefix = MeshServices::generateStatefulService(applicationID, 4);
+  plan.stateful.shardingPrefix = MeshServices::generateStatefulService(applicationID, 5);
+  plan.stateful.neverShard = true;
+
+  ProdigyContainerServiceDefinitionContext context = {};
+  context.isStateful = true;
+  context.roles = StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0);
+  context.nShardGroups = 1;
+  prodigyPopulateDefaultStatefulTopology(context.topology, 0, plan.config);
+  ProdigyContainerServiceDefinitions definitions = {};
+  const auto hasAdvertisement = [&](uint64_t service) {
+    return std::any_of(definitions.advertisements.begin(), definitions.advertisements.end(),
+        [&](const Advertisement& advertisement) { return advertisement.service == service; });
+  };
+  const auto hasSubscription = [&](uint64_t service) {
+    return std::any_of(definitions.subscriptions.begin(), definitions.subscriptions.end(),
+        [&](const Subscription& subscription) { return subscription.service == service; });
+  };
+  const bool built = prodigyBuildContainerServiceDefinitions(plan, context, definitions);
+  suite.expect(built && !hasAdvertisement(context.roles.cousin) &&
+                   !hasAdvertisement(context.roles.sharding),
+               "never_shard_keeps_builtin_cousin_and_sharding_roles_inactive");
+
+  plan.advertisements.emplace_back(context.roles.cousin, ContainerState::scheduled, ContainerState::destroying, 0);
+  definitions = {};
+  suite.expect(prodigyBuildContainerServiceDefinitions(plan, context, definitions) &&
+                   hasAdvertisement(context.roles.cousin) && !hasAdvertisement(context.roles.sharding),
+               "explicit_cousin_authorization_remains_available_when_never_shard");
+
+  plan.advertisements.clear();
+  plan.stateful.cousinPrefix = 0;
+  plan.stateful.neverShard = false;
+  context.roles = StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0);
+  definitions = {};
+  const bool noCousinBuilt = prodigyBuildContainerServiceDefinitions(plan, context, definitions);
+  suite.expect(noCousinBuilt && context.roles.cousin == 0 && !hasAdvertisement(0) &&
+                   hasAdvertisement(context.roles.sharding),
+               "shard_growth_keeps_local_sharding_service_without_zero_cousin_advertisement");
+
+  ProdigyContainerServiceDefinitionContext sharding = context;
+  sharding.nShardGroups = 2;
+  sharding.dataStrategy = DataStrategy::sharding;
+  sharding.priorShardRoles.emplace_back(context.roles);
+  definitions = {};
+  suite.expect(prodigyBuildContainerServiceDefinitions(plan, sharding, definitions) &&
+                   hasSubscription(context.roles.sharding) && !hasSubscription(0),
+               "sharding_omits_absent_cousin_subscription_without_dropping_sharding_tail");
+}
+
 static void testRetainedStatefulFilesAfterFailure(TestSuite& suite)
 {
   TemporaryDirectory fixture;
@@ -4770,6 +4913,8 @@ int main(void)
   if (selector == nullptr || std::strcmp(selector, "bootstrap-seeding-subscription") == 0)
   {
     testAllMastersBootstrapSeedingSubscription(suite);
+    testNativeGreenExactSeedSubscription(suite);
+    testCousinAuthorizationIndependentOfShardGrowth(suite);
     if (selector != nullptr) {
       dprintf(STDOUT_FILENO, "bootstrap_seeding_subscription passed=%d failed=%d\n", suite.passed, suite.failed);
       return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -4964,9 +5109,9 @@ int main(void)
     if (!std::filesystem::exists(retainedDirectRoot) &&
         !std::filesystem::exists(filesystemPathFromString(refreshedBackingPath)))
     {
+      String retainedDirectFailure = {};
       suite.expect(writeFileFixture(retainedDirectSentinel, "retained-database"),
                    "cold_restart_layout_drift_direct_backend_created");
-      String retainedDirectFailure = {};
       suite.expect(ContainerManagerStorageTestAccess::prepare(
                        &retainedDirect, &retainedDirectFailure, true) &&
                        retainedDirect.storageUsesLoopFilesystem == false &&
@@ -4976,12 +5121,13 @@ int main(void)
                        std::filesystem::exists(retainedDirectSentinel) &&
                        !std::filesystem::exists(filesystemPathFromString(refreshedBackingPath)),
                    "cold_restart_layout_drift_preserves_proven_direct_backend");
+      ContainerManagerStorageTestAccess::removeDirectProvenance(&retainedDirect);
       std::filesystem::remove_all(retainedDirectRoot);
     }
     thisNeuron = savedStorageNeuron;
-    // A cold restart must not infer a direct backend when the live inventory
-    // temporarily exposes no eligible loop mount. A populated direct root is
-    // still the valid no-device compatibility case.
+    // A historical populated direct root remains compatible only with the
+    // old strict proof (nonempty and no loop payload directory), then receives
+    // a durable marker for its next cold reconstruction.
     TestNeuron noMountNeuron = {};
     noMountNeuron.hardwareProfile.inventoryComplete = true;
     thisNeuron = &noMountNeuron;
@@ -5006,12 +5152,14 @@ int main(void)
     const auto retainedDirectNoMountRoot = storageRootFor(retainedDirectNoMount);
     String retainedDirectNoMountFailure = {};
     suite.expect(!std::filesystem::exists(retainedDirectNoMountRoot) &&
-                     writeFileFixture(retainedDirectNoMountRoot / "kvdb" / "sentinel", "retained-direct") &&
+                     writeFileFixture(retainedDirectNoMountRoot / "kvdb" / "sentinel", "legacy-direct") &&
                      ContainerManagerStorageTestAccess::prepare(
                          &retainedDirectNoMount, &retainedDirectNoMountFailure, true) &&
+                     ContainerManagerStorageTestAccess::hasDirectProvenance(&retainedDirectNoMount) &&
                      !retainedDirectNoMount.storageUsesLoopFilesystem &&
                      std::filesystem::exists(retainedDirectNoMountRoot / "kvdb" / "sentinel"),
-                 "cold_restart_no_mount_preserves_proven_direct_backend");
+                 "cold_restart_no_mount_backfills_legacy_direct_backend");
+    ContainerManagerStorageTestAccess::removeDirectProvenance(&retainedDirectNoMount);
     std::filesystem::remove_all(retainedDirectNoMountRoot);
 
     Container retainedLoopNoMount = retainedNoMount(uint128_t(0xC026));
@@ -5025,6 +5173,45 @@ int main(void)
                      std::filesystem::exists(retainedLoopNoMountRoot / "data" / "kvdb" / "sentinel"),
                  "cold_restart_no_mount_rejects_retained_loop_backend");
     std::filesystem::remove_all(retainedLoopNoMountRoot);
+
+    // Direct allocation durably proves its canonical root before a later cold
+    // reconstruction. The reconstructed object has none of the original
+    // runtime storage fields, and the payload deliberately contains data/ so
+    // the old layout heuristic could not accept it.
+    Container createdDirectNoMount = retainedNoMount(uint128_t(0xC029));
+    const auto createdDirectNoMountRoot = storageRootFor(createdDirectNoMount);
+    ContainerManagerStorageTestAccess::removeDirectProvenance(&createdDirectNoMount);
+    suite.expect(!ContainerManagerStorageTestAccess::directProvenanceExists(&createdDirectNoMount),
+                 "cold_restart_no_mount_removes_uuid_specific_direct_provenance");
+    std::filesystem::remove_all(createdDirectNoMountRoot);
+    String createdDirectNoMountFailure = {};
+    const bool createdDirect = ContainerManagerStorageTestAccess::prepare(
+        &createdDirectNoMount, &createdDirectNoMountFailure, false);
+    Container reconstructedEmptyDirectNoMount = retainedNoMount(uint128_t(0xC029));
+    String reconstructedEmptyDirectNoMountFailure = {};
+    const bool recoveredEmptyDirect = ContainerManagerStorageTestAccess::prepare(
+        &reconstructedEmptyDirectNoMount, &reconstructedEmptyDirectNoMountFailure, true);
+    Container malformedMarkerDirectNoMount = retainedNoMount(uint128_t(0xC029));
+    malformedMarkerDirectNoMount.plan.config.storageMB = 512;
+    String malformedMarkerDirectNoMountFailure = {};
+    const bool rejectedMalformedMarker = !ContainerManagerStorageTestAccess::prepare(
+        &malformedMarkerDirectNoMount, &malformedMarkerDirectNoMountFailure, true);
+    Container reconstructedDataDirectNoMount = retainedNoMount(uint128_t(0xC029));
+    String reconstructedDataDirectNoMountFailure = {};
+    suite.expect(createdDirect &&
+                     ContainerManagerStorageTestAccess::hasDirectProvenance(&createdDirectNoMount) &&
+                     recoveredEmptyDirect && !reconstructedEmptyDirectNoMount.storageUsesLoopFilesystem &&
+                     rejectedMalformedMarker && malformedMarkerDirectNoMountFailure.equals("retained storage backend is ambiguous"_ctv) &&
+                     writeFileFixture(createdDirectNoMountRoot / "data" / "kvdb" / "sentinel", "durable-direct") &&
+                     ContainerManagerStorageTestAccess::prepare(
+                         &reconstructedDataDirectNoMount, &reconstructedDataDirectNoMountFailure, true) &&
+                     !reconstructedDataDirectNoMount.storageUsesLoopFilesystem &&
+                     std::filesystem::exists(createdDirectNoMountRoot / "data" / "kvdb" / "sentinel"),
+                 "cold_restart_no_mount_recovers_durably_proven_empty_and_data_direct_backend");
+    ContainerManagerStorageTestAccess::removeDirectProvenance(&createdDirectNoMount);
+    suite.expect(!ContainerManagerStorageTestAccess::directProvenanceExists(&createdDirectNoMount),
+                 "cold_restart_no_mount_removes_created_uuid_specific_direct_provenance");
+    std::filesystem::remove_all(createdDirectNoMountRoot);
 
     Container retainedEmptyNoMount = retainedNoMount(uint128_t(0xC027));
     const auto retainedEmptyNoMountRoot = storageRootFor(retainedEmptyNoMount);
@@ -5056,9 +5243,8 @@ int main(void)
     thisNeuron = savedStorageNeuron;
 
 
-    // Process-present re-adoption must record an existing direct backend
-    // without altering it, so a later observed crash-backoff replacement has
-    // ownership evidence after the original process exits.
+    // Process-present re-adoption preserves the historical strict direct proof
+    // and backfills durable provenance for the next reconstruction.
     Container observed = {};
     observed.plan.uuid = uint128_t(0xC021);
     observed.plan.config.applicationID = 77;
@@ -5091,6 +5277,7 @@ int main(void)
                        &selectionFailure) &&
                        selectedPayload.equals(observedStoragePath) && renameLoopArtifacts == false,
                    "observed_direct_storage_hydration_admits_crash_backoff_selection");
+      ContainerManagerStorageTestAccess::removeDirectProvenance(&observed);
       std::filesystem::remove_all(observedStorage);
     }
     Container missingObserved = observed;
@@ -10287,6 +10474,13 @@ int main(void)
         brain.deferredStatefulScaleIntentRuntimeState.size() == 1 && brain.deferredStatefulScaleIntentRuntimeState[0].targetLogicalCores == 4,
         "stateful_autoscale_topology_upgrade_during_shard_growth_persists_deferred_topology_intent");
 
+    const auto intentChanges = brain.deferredIntentChanges;
+    const auto intentTime = deployment.statefulDeferredScaleIntentUpdatedAtMs;
+    deployment.dispatchTimeout(&autoscalePacket);
+    suite.expect(intentChanges > 0 && brain.deferredIntentChanges == intentChanges &&
+                 deployment.statefulDeferredScaleIntentUpdatedAtMs == intentTime,
+                 "repeated_scale_sample_preserves_pending_authority_revision");
+
     deployment.deployingNewShardGroup = false;
     suite.expect(!deployment.dispatchDeferredStatefulScaleIntent(), "stateful_deferred_topology_waits_for_capable_runtime_owner");
     brain.retirementActivation = true;
@@ -10398,6 +10592,28 @@ int main(void)
     suite.expect(topology.bridgeMode == StatefulTopologyBridgeMode::sourceToTarget, "stateful_worker_topology_upgrade_green_construction_sets_source_to_target_bridge");
     suite.expect(topology.topologyEpoch == deployment.statefulWorkerTopologyUpgradeTargetEpoch, "stateful_worker_topology_upgrade_green_construction_sets_target_epoch");
     suite.expect(roles.topologyBridge != 0, "stateful_worker_topology_upgrade_green_construction_derives_bridge_role");
+
+    brain.nativeSiblingReplay = true;
+    DeploymentWork *nativeWork = deployment.planStatefulConstruction(&machine, uint32_t(0), DataStrategy::seeding);
+    StatefulWork *nativeStateful = std::get_if<StatefulWork>(nativeWork);
+    ContainerView *nativeContainer = nativeStateful ? nativeStateful->container : nullptr;
+    StatefulTopology nativeTopology = nativeContainer ? nativeContainer->effectiveStatefulTopology(deployment.plan) : StatefulTopology {};
+    suite.expect(nativeTopology.servingMode == StatefulTopologyServingMode::catchupOnly &&
+                 nativeTopology.bridgeMode == StatefulTopologyBridgeMode::none &&
+                 nativeTopology.operationID == deployment.statefulWorkerTopologyUpgradeOperationID &&
+                 nativeTopology.topologyEpoch == deployment.statefulWorkerTopologyUpgradeTargetEpoch &&
+                 nativeTopology.sourceEpoch == deployment.statefulWorkerTopologyUpgradeSourceEpoch,
+                 "stateful_worker_topology_upgrade_native_sibling_target_is_exact_and_bridge_free");
+    brain.nativeSiblingReplay = false;
+    if (nativeContainer)
+    {
+      deployment.cancelDeploymentWork(nativeContainer->plannedWork);
+      deployment.containers.erase(nativeContainer);
+      while (deployment.containersByShardGroup.eraseEntry(nativeContainer->shardGroup, nativeContainer)) {}
+      machine.removeContainerIndexEntry(nativeContainer->deploymentID, nativeContainer);
+      brain.containers.erase(nativeContainer->uuid);
+      delete nativeContainer;
+    }
 
     if (container)
     {
@@ -11656,8 +11872,10 @@ int main(void)
     thisBrain = savedBrain;
   }
 
+  for (bool nativeSiblingReplay : {false, true})
   {
     TestBrain brain;
+    brain.nativeSiblingReplay = nativeSiblingReplay;
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
 
@@ -11722,6 +11940,35 @@ int main(void)
                  "stateful_worker_topology_upgrade_expired_window_waits_for_durable_preparation");
     brain.retirementPrepared = true;
     deployment.resumeStatefulTopologyRetirement();
+    if (nativeSiblingReplay)
+    {
+      suite.expect(source.state == ContainerState::healthy && source.plannedWork == nullptr,
+                   "native_topology_reconcile_owns_durable_source_retirement");
+      // An older controller could leave an admitted destructor behind green
+      // readiness. Reconcile that exact view without releasing green's waiter.
+      deployment.scheduleStatefulDestruction(&source);
+      deployment.waitingOnContainers.insert_or_assign(&target, ContainerState::healthy);
+      deployment.nDeployedBase = 2;
+      deployment.nHealthyBase = 2;
+      auto retireSource = [&](uint64_t id) {
+        return deployment.reconcileStatefulWorkerTopologySourceRetirement(
+            &source, id, operation.sourceEpoch, operation.targetEpoch, true);
+      };
+      suite.expect(!retireSource(operation.operationID + 1) && source.state == ContainerState::aboutToDestroy,
+                   "native_topology_retirement_rejects_foreign_operation");
+      suite.expect(retireSource(operation.operationID) && source.state == ContainerState::destroying &&
+                       !deployment.containers.contains(&source) && deployment.toSchedule.empty() &&
+                       deployment.waitingOnContainers.contains(&source) &&
+                       deployment.waitingOnContainers.find(&source)->second == ContainerState::destroyed &&
+                       deployment.waitingOnContainers.contains(&target) &&
+                       deployment.waitingOnContainers.find(&target)->second == ContainerState::healthy &&
+                       deployment.nDeployedBase == 1 && deployment.nHealthyBase == 1,
+                   "native_topology_retirement_detaches_exact_source_while_green_waits");
+      suite.expect(!retireSource(operation.operationID) && deployment.nDeployedBase == 1,
+                   "native_topology_retirement_retry_does_not_release_placement_twice");
+      deployment.waitingOnContainers.erase(&source);
+      deployment.waitingOnContainers.erase(&target);
+    }
 
     suite.expect(restored, "stateful_worker_topology_upgrade_restore_blue_draining_expired_window_recovers_operation");
     suite.expect(deployment.statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining, "stateful_worker_topology_upgrade_expired_window_does_not_roll_back");

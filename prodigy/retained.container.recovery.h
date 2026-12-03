@@ -236,13 +236,21 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
     return prodigyRetainedRecoveryFail(failure, "retained recovery service definition is ambiguous");
   }
 
+  // Validate the historical slot as sealed, but do not normalize it here.
+  // The serving-authority revision owner performs that only after every peer
+  // has acknowledged the capability and its replacement is materialized.
+  const bool dormantLegacyBridge = deployment.isStateful && !application &&
+      expectedRetainedRoles.topologyBridge == 0 &&
+      parameters.statefulMeshRoles.topologyBridge == expectedRoles.topologyBridge &&
+      prodigyStatefulBridgeServicesAbsent(expectedRoles.topologyBridge, parameters.advertisesOnPorts,
+          parameters.advertisementPairings.map, parameters.subscriptionPairings.map);
   if (deployment.isStateful &&
       (parameters.statefulMeshRoles.client != expectedRetainedRoles.client ||
        parameters.statefulMeshRoles.sibling != expectedRetainedRoles.sibling ||
        parameters.statefulMeshRoles.cousin != expectedRetainedRoles.cousin ||
        parameters.statefulMeshRoles.seeding != expectedRetainedRoles.seeding ||
        parameters.statefulMeshRoles.sharding != expectedRetainedRoles.sharding ||
-       parameters.statefulMeshRoles.topologyBridge != expectedRetainedRoles.topologyBridge))
+       (parameters.statefulMeshRoles.topologyBridge != expectedRetainedRoles.topologyBridge && !dormantLegacyBridge)))
   {
     return prodigyRetainedRecoveryFail(failure, "retained recovery stateful roles differ from generated launch services");
   }

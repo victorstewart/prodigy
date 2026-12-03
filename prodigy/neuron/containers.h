@@ -42,6 +42,7 @@
 #include <prodigy/build.identity.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/container.contract.h>
+#include <prodigy/stateful.local.topology.handoff.h>
 #include <prodigy/runtime.trace.h>
 #include <prodigy/gateway.recovery.record.h>
 #include <prodigy/container.mesh.identity.h>
@@ -1735,6 +1736,8 @@ public:
 
   ContainerPlan plan;
   StatefulDataAuthorityPreparation statefulPreparationRequest;
+  StatefulLocalTopologyHandoffFrame statefulLocalTopologyHandoffRequest;
+  uint64_t statefulLocalTopologyHandoffBrainGeneration = 0;
   ProdigyNametagQualificationWriterIsolation qualificationIsolationArm = {};
   uint64_t qualificationIsolationDeadlineNs = 0;
   uint64_t neuronScalingDimensionsMask = 0;
@@ -10305,9 +10308,146 @@ public:
     return ready;
   }
 
-  // A retained root proves the direct layout only when it has application
-  // content and no loop payload mountpoint. Reuse this check for observed
-  // processes and cold restarts when the eligible mount inventory changes.
+  static void directStorageProvenancePath(const Container *container, String& path)
+  {
+    path.snprintf<"/containers/.storage-provenance/{itoa}"_ctv>(container->plan.uuid);
+  }
+
+  static bool directStorageProvenancePayload(const Container *container, String& payload)
+  {
+    if (container == nullptr || container->plan.uuid == 0 || container->plan.config.deploymentID() == 0 ||
+        container->plan.config.storageMB == 0) return false;
+    payload.snprintf<"v1 {itoa} {itoa} {itoa}\n"_ctv>(container->plan.uuid,
+        container->plan.config.deploymentID(), uint64_t(container->plan.config.storageMB));
+    return true;
+  }
+
+  static bool directStorageRecordMatches(int fd, uid_t owner, const String& expected)
+  {
+    struct stat metadata = {};
+    if (fd < 0 || fstat(fd, &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != owner || (metadata.st_mode & 077) != 0 ||
+        metadata.st_size != off_t(expected.size())) return false;
+    char buffer[128];
+    size_t offset = 0;
+    while (offset < expected.size()) {
+      const size_t length = std::min(sizeof(buffer), size_t(expected.size()) - offset);
+      const ssize_t n = read(fd, buffer, length);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0 || std::memcmp(buffer, expected.data() + offset, size_t(n)) != 0) return false;
+      offset += size_t(n);
+    }
+    return true;
+  }
+
+  static bool hasDirectStorageProvenance(const Container *container)
+  {
+    String path = {}, expected = {}, expectedName = {}, expectedRoot = {};
+    if (!directStorageProvenancePayload(container, expected)) return false;
+    expectedName.assignItoa(container->plan.uuid);
+    if (container->name != expectedName) return false;
+    prodigyContainerStorageRootPathForName(expectedName, expectedRoot);
+    struct stat rootMetadata = {}, containersMetadata = {}, parentMetadata = {};
+    const char *parent = "/containers/.storage-provenance";
+    directStorageProvenancePath(container, path);
+    if (lstat("/containers", &containersMetadata) != 0 || !S_ISDIR(containersMetadata.st_mode) ||
+        lstat(expectedRoot.c_str(), &rootMetadata) != 0 || !S_ISDIR(rootMetadata.st_mode) ||
+        lstat(parent, &parentMetadata) != 0 || !S_ISDIR(parentMetadata.st_mode) ||
+        parentMetadata.st_uid != containersMetadata.st_uid || (parentMetadata.st_mode & 077) != 0) return false;
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    const bool valid = directStorageRecordMatches(fd, containersMetadata.st_uid, expected);
+    if (fd >= 0) close(fd);
+    return valid;
+  }
+
+  static bool writeDirectStorageProvenance(const Container *container, String *failureReport = nullptr)
+  {
+    String payload = {}, name = {};
+    if (!directStorageProvenancePayload(container, payload))
+    {
+      if (failureReport) failureReport->assign("direct storage provenance payload is invalid"_ctv);
+      return false;
+    }
+    name.assignItoa(container->plan.uuid);
+    auto failErrno = [&](const char *stage, int error) {
+      if (failureReport) failureReport->snprintf<"direct storage provenance {} errno={itoa}({})"_ctv>(
+          String(stage), uint64_t(error), String(strerror(error)));
+      return false;
+    };
+    int containersFD = open("/containers", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (containersFD < 0) return failErrno("open container root failed", errno);
+    struct stat containersMetadata = {};
+    if (fstat(containersFD, &containersMetadata) != 0 || !S_ISDIR(containersMetadata.st_mode))
+    { const int error = errno; close(containersFD); return failErrno("stat container root failed", error); }
+    if (mkdirat(containersFD, ".storage-provenance", 0700) != 0 && errno != EEXIST)
+    {
+      const int error = errno; close(containersFD); return failErrno("create parent failed", error);
+    }
+    int parentFD = openat(containersFD, ".storage-provenance", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    close(containersFD);
+    if (parentFD < 0) return failErrno("open parent failed", errno);
+    struct stat parent = {};
+    if (fstat(parentFD, &parent) != 0)
+    { const int error = errno; close(parentFD); return failErrno("stat parent failed", error); }
+    if (!S_ISDIR(parent.st_mode) || parent.st_uid != containersMetadata.st_uid || (parent.st_mode & 022) != 0)
+    {
+      if (failureReport) failureReport->snprintf<"direct storage provenance parent owner differs from container root owner={itoa} parent={itoa}"_ctv>(
+          uint64_t(containersMetadata.st_uid), uint64_t(parent.st_uid));
+      close(parentFD); return false;
+    }
+    if (fchmod(parentFD, 0700) != 0)
+    { const int error = errno; close(parentFD); return failErrno("chmod parent failed", error); }
+    String temporary = {};
+    temporary.snprintf<".storage-provenance.{itoh}.tmp"_ctv>(Random::generateNumberWithNBits<128, uint128_t>());
+    int fd = openat(parentFD, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) { const int error = errno; close(parentFD); return failErrno("create temporary record failed", error); }
+    int writeError = 0;
+    bool ready = fchown(fd, containersMetadata.st_uid, containersMetadata.st_gid) == 0;
+    if (!ready) writeError = errno;
+    if (ready && fchmod(fd, 0600) != 0) { ready = false; writeError = errno; }
+    if (ready && write(fd, payload.data(), payload.size()) != ssize_t(payload.size()))
+    { ready = false; writeError = errno ? errno : EIO; }
+    if (ready && fsync(fd) != 0) { ready = false; writeError = errno; }
+    if (close(fd) != 0 && ready) { ready = false; }
+    if (!ready)
+    {
+      const int error = writeError ? writeError : errno;
+      (void)unlinkat(parentFD, temporary.c_str(), 0); close(parentFD);
+      return failErrno("write temporary record failed", error);
+    }
+    if (renameat2(parentFD, temporary.c_str(), parentFD, name.c_str(), RENAME_NOREPLACE) != 0)
+    {
+      const int error = errno;
+      (void)unlinkat(parentFD, temporary.c_str(), 0);
+      if (error == EEXIST)
+      {
+        const int existing = openat(parentFD, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        const bool identical = directStorageRecordMatches(existing, containersMetadata.st_uid, payload);
+        if (existing >= 0) close(existing);
+        if (identical && fsync(parentFD) == 0) { close(parentFD); return true; }
+      }
+      close(parentFD); return failErrno("publish record failed", error);
+    }
+    if (fsync(parentFD) != 0) { const int error = errno; close(parentFD); return failErrno("sync parent failed", error); }
+    close(parentFD);
+    return true;
+  }
+
+  static void removeDirectStorageProvenance(const Container *container)
+  {
+    String path = {};
+    if (container != nullptr) { directStorageProvenancePath(container, path); (void)unlink(path.c_str()); }
+  }
+
+  static bool directStorageProvenanceExists(const Container *container)
+  {
+    if (container == nullptr) return false;
+    String path = {};
+    directStorageProvenancePath(container, path);
+    struct stat metadata = {};
+    return lstat(path.c_str(), &metadata) == 0 || errno != ENOENT;
+  }
+
   static bool hasRetainedDirectStorageLayout(const String& root)
   {
     int fd = Filesystem::openDirectoryAt(
@@ -10326,8 +10466,8 @@ public:
   // A process-present state upload re-adopts the existing container rather
   // than creating its storage again.  Record only an already canonical,
   // complete backend so a later crash-backoff handoff has the same ownership
-  // evidence as a locally created Container.  This deliberately performs no
-  // mkdir, chown, mount, quota, or rename operation.
+  // evidence as a locally created Container. It may only backfill root-owned
+  // provenance; it never changes the payload, mount, quota, or root name.
   static bool hydrateObservedContainerStorageBackend(Container *container, String *failureReport = nullptr)
   {
     auto fail = [&](const char *message) {
@@ -10355,7 +10495,9 @@ public:
 
     if (devicePlans.empty())
     {
-      if (!hasRetainedDirectStorageLayout(root))
+      if (!hasDirectStorageProvenance(container) &&
+          (directStorageProvenanceExists(container) || !hasRetainedDirectStorageLayout(root) ||
+           !writeDirectStorageProvenance(container, failureReport)))
         return fail("observed container storage backend is ambiguous");
 
       container->storageRootPath = root;
@@ -10449,7 +10591,9 @@ public:
       return true;
     }
 
-    prodigyContainerStorageRootPathForName(container->name, container->storageRootPath);
+    String canonicalStorageRoot = {};
+    prodigyContainerStorageRootPathForName(container->name, canonicalStorageRoot);
+    container->storageRootPath = canonicalStorageRoot;
     container->storagePayloadPath.assign(container->storageRootPath);
     container->storageUsesLoopFilesystem = false;
     container->storageLoopDevices.clear();
@@ -10480,30 +10624,26 @@ public:
       return false;
     }
 
-    // A reboot can change the inventoried mount set without changing the
-    // backend which owns a retained container.  In particular, firmware
-    // mounts discovered after the original direct allocation must not make a
-    // cold restart reinterpret that populated direct backend as a missing
-    // loop-backed one.  Adopt the direct layout only when it is unambiguous:
-    // it has retained content, no loop payload directory, and none of the
-    // currently-derived backing files exists.  Partial or mixed layouts keep
-    // following the strict loop-backed checks below.
+    // Inventory may differ after restart. A direct backend is recoverable with
+    // its root-owned creation marker, or through the historical strict direct
+    // layout proof which is immediately backfilled; an absent backing file
+    // alone never proves direct storage.
     if (requireExistingBackend && devicePlans.size() > 0)
     {
       Vector<Container::StorageLoopDevice> expectedLoopDevices = {};
       fillStorageLoopDevicesFromPlans(devicePlans, expectedLoopDevices);
+      const bool markedDirect = hasDirectStorageProvenance(container);
+      const bool legacyDirect = !markedDirect && !directStorageProvenanceExists(container) &&
+          hasRetainedDirectStorageLayout(container->storageRootPath);
       if (anyContainerStorageBackingFileExists(expectedLoopDevices) == false &&
-          hasRetainedDirectStorageLayout(container->storageRootPath))
+          (markedDirect || (legacyDirect && writeDirectStorageProvenance(container, failureReport))))
       {
         if (chown(container->storageRootPath.c_str(), uid_t(container->executionHostID),
                   gid_t(container->executionHostID)) != 0)
         {
           basics_log("createContainer retained direct storage chown failed uuid=%llu path=%s executionHostID=%u errno=%d(%s)\n",
-                     (unsigned long long)container->plan.uuid,
-                     container->storageRootPath.c_str(),
-                     unsigned(container->executionHostID),
-                     errno,
-                     strerror(errno));
+                     (unsigned long long)container->plan.uuid, container->storageRootPath.c_str(),
+                     unsigned(container->executionHostID), errno, strerror(errno));
         }
         return true;
       }
@@ -10523,7 +10663,21 @@ public:
       }
       // An unavailable mount inventory is not evidence that a retained
       // backend was direct. Preserve an ambiguous root for a later retry.
-      if (requireExistingBackend && !hasRetainedDirectStorageLayout(container->storageRootPath))
+      const bool markedDirect = requireExistingBackend && hasDirectStorageProvenance(container);
+      const bool legacyDirect = requireExistingBackend && !markedDirect &&
+          !directStorageProvenanceExists(container) && hasRetainedDirectStorageLayout(container->storageRootPath);
+      if (markedDirect || (legacyDirect && writeDirectStorageProvenance(container, failureReport)))
+      {
+        if (chown(container->storageRootPath.c_str(), uid_t(container->executionHostID),
+                  gid_t(container->executionHostID)) != 0)
+        {
+          basics_log("createContainer retained direct storage chown failed uuid=%llu path=%s executionHostID=%u errno=%d(%s)\n",
+                     (unsigned long long)container->plan.uuid, container->storageRootPath.c_str(),
+                     unsigned(container->executionHostID), errno, strerror(errno));
+        }
+        return true;
+      }
+      if (requireExistingBackend)
       {
         if (failureReport)
         {
@@ -10545,6 +10699,7 @@ public:
                    strerror(errno));
       }
 
+      if (!requireExistingBackend && !writeDirectStorageProvenance(container, failureReport)) return false;
       return true;
     }
 
@@ -10743,6 +10898,11 @@ public:
       if (runExternalCommand("btrfs_storage_subvolume_delete", "btrfs", argv, &ignored, nullptr) == false)
       {
         (void)eraseDirectoryTree(container->storageRootPath);
+      }
+      struct stat rootMetadata = {};
+      if (lstat(container->storageRootPath.c_str(), &rootMetadata) != 0 && errno == ENOENT)
+      {
+        removeDirectStorageProvenance(container);
       }
     }
   }

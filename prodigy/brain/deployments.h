@@ -4092,6 +4092,10 @@ public:
     }
 
     seedStatefulDeferredScaleIntentFromCurrentState();
+    // An unchanged metric sample must leave the pending authority revision available for peer ACKs.
+    if (deferredStatefulTargetLogicalCores == targetLogicalCores &&
+        deferredStatefulTargetMemoryMB == targetMemoryMB &&
+        deferredStatefulTargetStorageMB == targetStorageMB) return;
     deferredStatefulTargetLogicalCores = targetLogicalCores;
     deferredStatefulTargetMemoryMB = targetMemoryMB;
     deferredStatefulTargetStorageMB = targetStorageMB;
@@ -4623,9 +4627,11 @@ private:
                                : StatefulTopologyServingMode::serve;
     topology.sourceEpoch = statefulWorkerTopologyUpgradeSourceEpoch;
     topology.targetEpoch = statefulWorkerTopologyUpgradeTargetEpoch;
-    topology.bridgeMode = (statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining)
-                              ? StatefulTopologyBridgeMode::targetToSource
-                              : StatefulTopologyBridgeMode::sourceToTarget;
+    topology.bridgeMode = statefulWorkerTopologyUpgradeUsesNativeSiblingReplay()
+                              ? StatefulTopologyBridgeMode::none
+                              : ((statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining)
+                                     ? StatefulTopologyBridgeMode::targetToSource
+                                     : StatefulTopologyBridgeMode::sourceToTarget);
     return topology;
   }
 
@@ -4641,9 +4647,11 @@ private:
                                : StatefulTopologyServingMode::catchupOnly;
     topology.sourceEpoch = statefulWorkerTopologyUpgradeSourceEpoch;
     topology.targetEpoch = statefulWorkerTopologyUpgradeTargetEpoch;
-    topology.bridgeMode = (statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining)
-                              ? StatefulTopologyBridgeMode::targetToSource
-                              : StatefulTopologyBridgeMode::sourceToTarget;
+    topology.bridgeMode = statefulWorkerTopologyUpgradeUsesNativeSiblingReplay()
+                              ? StatefulTopologyBridgeMode::none
+                              : ((statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining)
+                                     ? StatefulTopologyBridgeMode::targetToSource
+                                     : StatefulTopologyBridgeMode::sourceToTarget);
     return topology;
   }
 
@@ -4875,6 +4883,13 @@ public:
       reconcileLiveStatefulTopologyServices(&detached, false, client ? 1 : 0);
       candidate.advertisements = std::move(detached.advertisements);
       candidate.subscriptions = std::move(detached.subscriptions);
+      // Pairings in the captured plan are historical. Revocation of live
+      // routes follows publication of the new durable serving decision.
+      const uint64_t bridge = candidate.statefulMeshRoles.topologyBridge;
+      if (bridge != 0 && !candidate.advertisements.contains(bridge))
+        candidate.advertisementPairings.map.erase(bridge);
+      if (bridge != 0 && !candidate.subscriptions.contains(bridge))
+        candidate.subscriptionPairings.map.erase(bridge);
     }
     return true;
   }
@@ -4959,11 +4974,12 @@ public:
       armStatefulWorkerTopologyUpgradeRollbackTimer();
     }
     if (phaseChanged && authority.phase == StatefulWorkerTopologyUpgradePhase::blueDraining)
-      autoscaleTrace("autoscale topologyCutover deploymentID=%llu operationID=%llu authorityRevision=%llu sourceEpoch=%u targetEpoch=%u\n",
+      autoscaleTrace("autoscale topologyCutover deploymentID=%llu operationID=%llu authorityRevision=%llu sourceEpoch=%u targetEpoch=%u nativeSiblingReplay=%u\n",
                      (unsigned long long)authority.deploymentID,
                      (unsigned long long)authority.operationID,
                      (unsigned long long)authority.revision,
-                     unsigned(authority.sourceEpoch), unsigned(authority.targetEpoch));
+                     unsigned(authority.sourceEpoch), unsigned(authority.targetEpoch), unsigned(thisBrain->useStatefulLocalTopologySiblingReplay(
+                         authority.deploymentID, authority.operationID, authority.sourceEpoch, authority.targetEpoch)));
     return true;
   }
 
@@ -5031,6 +5047,41 @@ public:
         return false;
       sources.push_back(container);
     }
+    return true;
+  }
+
+  bool reconcileStatefulWorkerTopologySourceRetirement(ContainerView *container,
+      uint64_t operationID, uint32_t sourceEpoch, uint32_t targetEpoch, bool killAcked)
+  {
+    if (!killAcked && !statefulWorkerTopologyUpgradeUsesNativeSiblingReplay()) return true;
+    if (container == nullptr || container->machine == nullptr || !containers.contains(container) ||
+        statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::blueDraining ||
+        statefulWorkerTopologyUpgradeOperationID != operationID ||
+        statefulWorkerTopologyUpgradeSourceEpoch != sourceEpoch || statefulWorkerTopologyUpgradeTargetEpoch != targetEpoch ||
+        !statefulWorkerTopologyLockedShardGroups.contains(container->shardGroup) ||
+        !containerUsesStatefulWorkerTopologyUpgradeSource(container)) return false;
+
+    switch (container->state) {
+      case ContainerState::scheduled:
+      case ContainerState::healthy:
+      case ContainerState::crashedRestarting:
+      case ContainerState::aboutToDestroy:
+        break;
+      default:
+        return false;
+    }
+
+    if (container->plannedWork) {
+      const auto *work = std::get_if<StatefulWork>(container->plannedWork);
+      if (work == nullptr || work->lifecycle != LifecycleOp::destruct ||
+          work->oldContainer != container || work->prev || work->next) return false;
+      cancelStatefulWorkForContainer(container);
+    }
+    releaseContainerPlacementCounts(container);
+    container->state = ContainerState::aboutToDestroy;
+    container->destructionWaiterDeploymentID = plan.config.deploymentID();
+    waitingOnContainers.insert_or_assign(container, ContainerState::destroyed);
+    destructContainer(container, false, /*deferWaitersUntilDestroyed=*/true);
     return true;
   }
 
@@ -5463,6 +5514,15 @@ private:
     return topology;
   }
 
+  bool statefulWorkerTopologyUpgradeUsesNativeSiblingReplay(void) const
+  {
+    return thisBrain != nullptr &&
+        thisBrain->useStatefulLocalTopologySiblingReplay(plan.config.deploymentID(),
+            statefulWorkerTopologyUpgradeOperationID,
+            statefulWorkerTopologyUpgradeSourceEpoch,
+            statefulWorkerTopologyUpgradeTargetEpoch);
+  }
+
   void updateVerticalAdjustmentForStatefulWorkerTopologyTarget(const ApplicationConfig& targetConfig)
   {
     if (verticalResourceBaseInitialized == false)
@@ -5645,6 +5705,11 @@ private:
       return;
     }
 
+    // Native activation has already fenced the source and established target
+    // authority. Its durable retirement owner can remove source routes while
+    // the ordinary scheduler is still waiting for the new siblings.
+    if (statefulWorkerTopologyUpgradeUsesNativeSiblingReplay()) return;
+
     bool queued = false;
     for (ContainerView *container : containers)
     {
@@ -5680,6 +5745,17 @@ private:
     if (statefulWorkerTopologyUpgradePendingForAnyShardGroup() == false || statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::greenBootstrap)
     {
       return false;
+    }
+
+    if (statefulWorkerTopologyUpgradeUsesNativeSiblingReplay()) {
+      // Each activated target acknowledged the durable native frontier after
+      // the source cohort fenced writes. The historical bridge metric has no
+      // publisher on an operation that never installed that service.
+      for (uint32_t group : statefulWorkerTopologyLockedShardGroups)
+        if (!thisBrain->localTopologyTargetCohortActivated(plan.config.deploymentID(),
+                statefulWorkerTopologyUpgradeOperationID, group, statefulWorkerTopologyUpgradeSourceEpoch,
+                statefulWorkerTopologyUpgradeTargetEpoch)) return false;
+      return !statefulWorkerTopologyLockedShardGroups.empty();
     }
 
     const uint32_t expectedTargets = uint32_t(statefulWorkerTopologyLockedShardGroups.size() * 3);
@@ -8905,11 +8981,7 @@ public:
     }
   }
 
-  // The paired retirement journal has already fenced this exact shard. Views
-  // absent from its admitted cohort never passed the durable launch gate, so
-  // release them locally through the ordinary deployment owner, without a
-  // fabricated Neuron kill/ACK or cancelling sibling shards.
-  void cancelCompensatedStatefulWork(ContainerView *container)
+  void cancelStatefulWorkForContainer(ContainerView *container)
   {
     if (!container || !container->plannedWork) return;
     auto *meta = container->plannedWork; auto *work = meta->getBase();
@@ -8937,7 +9009,7 @@ public:
         selected.push_back(container);
     for (auto *container : selected) {
       if ((container->state != ContainerState::planned && container->state != ContainerState::scheduled) || container->runtimeReady) return false;
-      cancelCompensatedStatefulWork(container);
+      cancelStatefulWorkForContainer(container);
       std::erase_if(deferredDurableContainerSpins, [&](const auto& spin) { return spin.containerUUID == container->uuid; });
       waitingOnContainers.erase(container);
       releaseContainerPlacementCounts(container);

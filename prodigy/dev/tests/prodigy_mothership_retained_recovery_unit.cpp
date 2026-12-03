@@ -235,6 +235,9 @@ static void assertEmptyMachineColdCanonicalRuntimeRecovery(void)
     }
     ContainerParameters original = parametersFor(
         plan, 0x2000 + deploymentIndex, 1, uint8_t(deploymentIndex + 1), true);
+    if (deploymentIndex == 0)
+      original.statefulMeshRoles.topologyBridge = StatefulMeshRoles::forShardGroup(
+          plan.stateful, plan.config.applicationID, 0).topologyBridge;
     NeuronContainerBootstrap coldBootstrap = {};
     String failure = {};
     assert(prodigyBuildRetainedContainerBootstrap(

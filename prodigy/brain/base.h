@@ -105,6 +105,8 @@ public:
   bool placementPolicyCapabilityAcknowledged = false;
   bool containerRetirementCapabilityAcknowledged = false;
   bool statefulServingAuthorityCapabilityAcknowledged = false;
+  bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
+  bool localTopologyHandoffCapabilityAcknowledged = false;
   bool statefulDataAuthorityCapabilityAcknowledged = false;
   bool statelessDeploymentAdmissionCapabilityAcknowledged = false;
   bool statelessDeploymentRetirementCapabilityAcknowledged = false;
@@ -215,6 +217,8 @@ public:
     placementPolicyCapabilityAcknowledged = false;
     containerRetirementCapabilityAcknowledged = false;
     statefulServingAuthorityCapabilityAcknowledged = false;
+    dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
+    localTopologyHandoffCapabilityAcknowledged = false;
     statefulDataAuthorityCapabilityAcknowledged = false;
     statelessDeploymentAdmissionCapabilityAcknowledged = false;
     statelessDeploymentRetirementCapabilityAcknowledged = false;
@@ -826,6 +830,12 @@ public:
   enum class StatefulServingResourceAdjustmentAdmission : uint8_t { ready, pending, rejected };
   virtual bool statefulServingDecisionExists(uint64_t) const { return false; }
   virtual bool statefulServingRecoveryReady() const { return true; }
+  // A topology upgrade may reuse the ordinary sibling service for its
+  // one-way local replay only after the concrete authority owner has
+  // durably selected that operation and every Brain can understand it.
+  // The conservative default preserves the historical bridge-slot route.
+  virtual bool useStatefulLocalTopologySiblingReplay(uint64_t, uint64_t, uint32_t, uint32_t) const { return false; }
+  virtual bool localTopologyTargetCohortActivated(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t) const { return false; }
   virtual bool desiredStatefulDataAuthority(uint64_t, StatefulDataAuthority&, uint32_t = UINT32_MAX) const { return false; }
   virtual bool desiredGlobalSingleWriterMembership(uint64_t, GlobalSingleWriterMembershipProjection&) const { return false; }
   virtual const Vector<GlobalSingleWriterMembershipProjection>& globalSingleWriterMemberships() const

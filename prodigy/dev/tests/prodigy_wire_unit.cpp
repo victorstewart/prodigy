@@ -821,6 +821,49 @@ int main(void)
   testGlobalSingleWriterPlan(suite);
 
   {
+    String frame;
+    static_assert(uint16_t(NeuronTopic::statefulLocalTopologyHandoff) == uint16_t(NeuronTopic::statefulStoreReseed) + 1);
+    static_assert(uint16_t(ContainerTopic::statefulLocalTopologyHandoff) == uint16_t(ContainerTopic::statefulStoreReseed) + 1);
+    using namespace ProdigyIngressValidation;
+
+    const auto brainWireAccepted = [&](uint128_t uuid, const String& payload) {
+      frame.clear();
+      Message::construct(frame, NeuronTopic::statefulLocalTopologyHandoff, uuid, payload);
+      auto *message = reinterpret_cast<Message *>(frame.data());
+      return validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) &&
+             validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
+    };
+    const auto containerWireAccepted = [&](const String& payload) {
+      frame.clear();
+      Message::construct(frame, ContainerTopic::statefulLocalTopologyHandoff, payload);
+      auto *message = reinterpret_cast<Message *>(frame.data());
+      return validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
+             validateContainerPayloadForHub(message->topic, message->args, message->terminal());
+    };
+    String payload;
+    payload.assign("authority"_ctv);
+    suite.expect(brainWireAccepted(1, payload), "local_handoff_bidirectional_neuron_frame");
+    suite.expect(containerWireAccepted(payload), "local_handoff_bidirectional_container_frame");
+    suite.expect(!brainWireAccepted(0, payload), "local_handoff_neuron_requires_container_uuid");
+
+    frame.clear();
+    Message::construct(frame, NeuronTopic::statefulLocalTopologyHandoff, uint128_t(1), payload, uint32_t(123));
+    auto *message = reinterpret_cast<Message *>(frame.data());
+    suite.expect(!validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) &&
+                 !validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
+                 "local_handoff_neuron_rejects_trailing_fields");
+    frame.clear();
+    Message::construct(frame, ContainerTopic::statefulLocalTopologyHandoff, payload, uint32_t(123));
+    message = reinterpret_cast<Message *>(frame.data());
+    suite.expect(!validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
+                 !validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
+                 "local_handoff_container_rejects_trailing_fields");
+    while (payload.size() < 4097) payload.append('a');
+    suite.expect(!brainWireAccepted(1, payload), "local_handoff_neuron_payload_bounded");
+    suite.expect(!containerWireAccepted(payload), "local_handoff_container_payload_bounded");
+  }
+
+  {
     ProdigyStatelessDeploymentAdmission admission = {};
     admission.operationID = uint128_t(1);
     admission.clusterUUID = uint128_t(2);
@@ -869,6 +912,21 @@ int main(void)
     BitseryEngine::serialize(malformed, state);
     suite.expect(!BitseryEngine::deserializeSafe(malformed, decoded), "stateless_retirement_unmatched_admission_rejected_on_decode");
     state.statelessDeploymentRetirements[0] = retirement;
+    String preMarker = {}; BitseryEngine::serialize(preMarker, state);
+    ProdigyLocalTopologySiblingReplayMarker marker = {uint64_t(3) << 48 | 9, 701, 41, 42};
+    state.localTopologySiblingReplayMarkers.push_back(marker);
+    bytes.clear(); BitseryEngine::serialize(bytes, state);
+    suite.expect(BitseryEngine::deserializeSafe(bytes, decoded) &&
+                 decoded.localTopologySiblingReplayMarkers == state.localTopologySiblingReplayMarkers,
+                 "local_topology_sibling_replay_v27_roundtrip");
+    state.localTopologySiblingReplayMarkers[0].targetEpoch = state.localTopologySiblingReplayMarkers[0].sourceEpoch;
+    bytes.clear(); BitseryEngine::serialize(bytes, state);
+    suite.expect(!BitseryEngine::deserializeSafe(bytes, decoded),
+                 "local_topology_sibling_replay_v27_rejects_degenerate_epochs");
+    state.localTopologySiblingReplayMarkers[0] = marker;
+    state.localTopologySiblingReplayMarkers.clear();
+    String withoutMarker = {}; BitseryEngine::serialize(withoutMarker, state);
+    suite.expect(withoutMarker == preMarker, "local_topology_sibling_replay_empty_sidecar_preserves_pre_v27_wire");
     state.statelessDeploymentRetirements[0].completedAuthorityGeneration = 4;
     suite.expect(!prodigyStatelessDeploymentRetirementsValid(state.statelessDeploymentRetirements, state.statelessDeploymentAdmissions, state.generation),
                  "stateless_retirement_future_generation_rejected");
@@ -1359,6 +1417,30 @@ int main(void)
                  decoded.statefulStoreSeedAuthority.sourceContainerUUID == authority.sourceContainerUUID &&
                  decoded.statefulStoreSeedAuthority.sourceContentWatermarkSHA256 == authority.sourceContentWatermarkSHA256,
                  "container_params_populated_authority_roundtrip");
+
+    auto candidateAuthority = authority;
+    candidateAuthority.protocolVersion = ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
+    candidateAuthority.sourceClusterUUID = 23;
+    candidateAuthority.sourceDeploymentID = 24;
+    candidateAuthority.sourceContainerUUID = 25;
+    candidateAuthority.expectedCatchupWatermarkSHA256.clear();
+    candidateAuthority.sourceBaselineOperationUUID = candidateAuthority.operationUUID;
+    candidateAuthority.sourceRequestUUID = 30; candidateAuthority.sourceMemberRequestUUID = 31;
+    candidateAuthority.seedRouteUUID = 26; candidateAuthority.cutUUID = 32; candidateAuthority.cutGeneration = 33;
+    candidateAuthority.sourceCutScope = ProdigyStatefulStoreSourceCutScope::fullShardGroup;
+    candidateAuthority.retainUntilMilliseconds = 22; candidateAuthority.manifestSHA256 = authority.fixtureSHA256;
+    ProdigyStatefulStoreSeedCandidateAuthorization remote = {};
+    remote.sourceClusterUUID = 23; remote.sourceDeploymentID = 24; remote.sourceContainerUUID = 25;
+    remote.seedRouteUUID = 26; remote.targetGatewayMachineUUID = 27; remote.sourceGatewayMachineUUID = 28;
+    remote.pairingID = 29; remote.sourceRequestUUID = 30; remote.sourceMemberRequestUUID = 31;
+    remote.cutUUID = 32; remote.cutGeneration = 33; remote.leaseGeneration = 4;
+    remote.firstRange = 0; remote.rangeCount = ProdigyStatefulStoreSeedCandidateAuthorization::normalizedRangeCount;
+    candidateAuthority.candidateAuthorizations.push_back(remote);
+    suite.expect(prodigyStatefulStoreSeedAuthorityValid(candidateAuthority),
+                 "remote_candidate_requires_session_commitment_and_lease");
+    candidateAuthority.candidateAuthorizations.front().leaseGeneration = 0;
+    suite.expect(!prodigyStatefulStoreSeedAuthorityValid(candidateAuthority),
+                 "remote_candidate_rejects_missing_session_lease");
   }
 
   {
@@ -1929,6 +2011,14 @@ int main(void)
         ProdigyIngressValidation::validateContainerPayloadForHub, false);
     String storeReceiptPayload;
     ProdigyStatefulStoreReceipt storeReceipt;
+    // A native catch-up receipt uses the authenticated local control stream
+    // in a cluster with no enrolled cousins. Routed proofs keep their carrier.
+    for (uint32_t version = 1; version <= 7; ++version) {
+      auto receipt = storeReceipt;
+      receipt.protocolVersion = version;
+      suite.expect(receipt.usesLocalSeedPairing() == (version == 5 || version == 6),
+                   "store_receipt_uses_local_control_only_for_local_cut_and_native_handoff");
+    }
     storeReceipt.protocolVersion = ProdigyStatefulStoreReceipt::localSourceCutVersion;
     suite.expect(BitseryEngine::serialize(storeReceiptPayload, storeReceipt), "local_store_receipt_fixture_encodes");
     frame.clear(); Message::construct(frame, ContainerTopic::statefulStoreReceipt, storeReceiptPayload);
@@ -2071,7 +2161,7 @@ int main(void)
     {
       const bool hasContainer = topic != NeuronTopic::crossClusterMasqueGatewayAuthoritySnapshot;
       const uint32_t limit = !hasContainer ? 262144 :
-          (topic == NeuronTopic::statefulStoreSeedAuthority ? 4096 : ProdigyCousinSessionMaximumBytes);
+          (topic == NeuronTopic::statefulStoreSeedAuthority ? 16384 : ProdigyCousinSessionMaximumBytes);
       String payload = {};
       payload.reserve(limit + 1);
       payload.resize(limit);

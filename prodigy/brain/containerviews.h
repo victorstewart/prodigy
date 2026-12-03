@@ -1,6 +1,7 @@
 #pragma once
 
 #include <prodigy/debug.h>
+#include <prodigy/stateful.local.topology.handoff.h>
 
 class DeploymentWork;
 
@@ -70,6 +71,16 @@ public:
   uint64_t statefulDataAuthorityReceiptIOGeneration = 0;
   uint64_t statefulDataAuthorityReceiptAuthorityEpoch = 0;
   uint32_t statefulDataAuthorityReceiptCrashCount = 0;
+  // Per-Neuron incarnation only: the durable topology authority remains in
+  // Brain's serving owner. A reconnect/crash always requires a fresh reply.
+  StatefulLocalTopologyHandoffFrame statefulLocalTopologyHandoffRequest;
+  StatefulLocalTopologyHandoffFrame statefulLocalTopologyHandoffReceipt;
+  ProdigyStatefulStoreReceipt localTopologySeedReceipt = {.protocolVersion = 0};
+  uint64_t localTopologySeedMasterEpoch = 0, localTopologySeedIOGeneration = 0;
+  uint32_t localTopologySeedCrashCount = 0, localTopologySeedTargetEpoch = 0;
+  uint64_t statefulLocalTopologyHandoffIOGeneration = 0;
+  uint64_t statefulLocalTopologyHandoffAuthorityGeneration = 0;
+  uint32_t statefulLocalTopologyHandoffCrashCount = 0;
   StatefulDataAuthorityPreparation statefulPreparationRequest;
   StatefulDataAuthorityPreparation statefulPreparationReceipt;
   String statefulPreparationPlanSHA256;

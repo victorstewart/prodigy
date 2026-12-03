@@ -7154,6 +7154,15 @@ public:
     }
     found = BitseryEngine::deserializeSafe(encoded, record) && mothershipStatefulReseedRecordValid(record) &&
         record.intent.stale.targetContainerUUID == target;
+    if (!found) {
+      MothershipStatefulReseedRecordLegacy legacy = {};
+      if (BitseryEngine::deserializeSafe(encoded, legacy)) {
+        record.intent = std::move(legacy.intent); record.cut = std::move(legacy.cut);
+        record.authorityDispatched = legacy.authorityDispatched; record.receipt = std::move(legacy.receipt);
+        record.retirementConfirmed = legacy.retirementConfirmed; record.manifestVersion = 0;
+        found = mothershipStatefulReseedRecordValid(record) && record.intent.stale.targetContainerUUID == target;
+      }
+    }
     if (!found && failure) failure->assign("stored reseed record is invalid"_ctv);
     return found;
   }
@@ -7166,6 +7175,10 @@ public:
     const auto target = proposed.intent.stale.targetContainerUUID;
     if (!loadStatefulReseed(target, current, found, failure)) return false;
     if (found && current.intent == proposed.intent) {
+      if (current.manifestVersion != proposed.manifestVersion || current.donors != proposed.donors) {
+        if (failure) failure->assign("reseed donor manifest differs from durable job"_ctv);
+        return false;
+      }
       if (current.cut.protocolVersion && proposed.cut.protocolVersion && current.cut != proposed.cut) {
         if (failure) failure->assign("reseed conflicts with the durable target or source cut"_ctv);
         return false;
@@ -7196,6 +7209,68 @@ public:
     return BitseryEngine::serialize(encoded, proposed) && db.write(nametagAllMastersColumnFamily, key, encoded, failure);
   }
 
+  bool loadStatefulReseedRemoteStage(uint128_t target, MothershipStatefulReseedRemoteStage& record,
+                                     bool& found, String *failure = nullptr) {
+    record = {}; found = false;
+    if (!target) return false;
+    String key, encoded, error;
+    key.snprintf<"stateful-reseed-remote-stage:{itoh}"_ctv>(target);
+    if (!db.read(nametagAllMastersColumnFamily, key, encoded, &error)) {
+      if (error == "record not found"_ctv) return true;
+      if (failure) *failure = error;
+      return false;
+    }
+    found = BitseryEngine::deserializeSafe(encoded, record) && mothershipStatefulReseedRemoteStageValid(record) &&
+        record.stale.targetContainerUUID == target;
+    if (!found && failure) failure->assign("stored remote reseed stage is invalid"_ctv);
+    return found;
+  }
+
+  bool persistStatefulReseedRemoteStage(const MothershipStatefulReseedRemoteStage& proposed, String *failure = nullptr) {
+    G6OperationLock lock;
+    if (!mothershipStatefulReseedRemoteStageValid(proposed) || !lockG6Operations(lock, failure)) return false;
+    MothershipStatefulReseedRemoteStage current;
+    bool found = false;
+    if (!loadStatefulReseedRemoteStage(proposed.stale.targetContainerUUID, current, found, failure)) return false;
+    if (found) {
+      if (current.stale != proposed.stale || current.source != proposed.source ||
+          current.routeUUID != proposed.routeUUID || current.pairUUID != proposed.pairUUID ||
+          current.targetGatewayMachineUUID != proposed.targetGatewayMachineUUID ||
+          current.sourceGatewayMachineUUID != proposed.sourceGatewayMachineUUID ||
+          (current.replacementContainerUUID && proposed.replacementContainerUUID &&
+           current.replacementContainerUUID != proposed.replacementContainerUUID) ||
+          (current.sessionUUID && proposed.sessionUUID && (current.sessionUUID != proposed.sessionUUID ||
+           current.sessionLeaseGeneration != proposed.sessionLeaseGeneration))) {
+        if (failure) failure->assign("remote reseed stage conflicts with its durable binding"_ctv);
+        return false;
+      }
+      if (current.sessionUUID && !proposed.sessionUUID) return true;
+    } else {
+      MothershipStatefulReseedStageRecord prior;
+      bool alreadyStaged = false;
+      if (!loadStatefulReseedStage(proposed.stale.targetContainerUUID, prior, alreadyStaged, failure) || alreadyStaged)
+        return false;
+    }
+    String key, encoded;
+    key.snprintf<"stateful-reseed-remote-stage:{itoh}"_ctv>(proposed.stale.targetContainerUUID);
+    auto value = proposed;
+    return BitseryEngine::serialize(encoded, value) && db.write(nametagAllMastersColumnFamily, key, encoded, failure);
+  }
+
+  bool statefulReseedStageAuthorized(const MothershipStatefulReseedStageRecord& record, String *failure) {
+    MothershipStatefulReseedRemoteStage remote;
+    bool found = false;
+    const auto& intent = record.intent;
+    if (!loadStatefulReseedRemoteStage(intent.stale.targetContainerUUID, remote, found, failure)) return false;
+    if (!found) return mothershipStatefulReseedStageRecordValid(record);
+    return mothershipStatefulReseedStageRecordValid(record, true) &&
+        remote.stale == intent.stale && remote.source == intent.source &&
+        remote.routeUUID == intent.seedRouteUUID &&
+        remote.targetGatewayMachineUUID == intent.targetGatewayMachineUUID &&
+        remote.sourceGatewayMachineUUID == intent.sourceGatewayMachineUUID &&
+        (!record.replacementContainerUUID || record.replacementContainerUUID == remote.replacementContainerUUID);
+  }
+
   bool loadStatefulReseedStage(uint128_t target, MothershipStatefulReseedStageRecord& record, bool& found,
                                String *failure = nullptr) {
     record = {}; found = false;
@@ -7207,7 +7282,7 @@ public:
       if (failure) *failure = readFailure;
       return false;
     }
-    found = BitseryEngine::deserializeSafe(encoded, record) && mothershipStatefulReseedStageRecordValid(record) &&
+    found = BitseryEngine::deserializeSafe(encoded, record) && statefulReseedStageAuthorized(record, failure) &&
         record.intent.stale.targetContainerUUID == target;
     if (!found && failure) failure->assign("stored reseed staging record is invalid"_ctv);
     return found;
@@ -7216,7 +7291,7 @@ public:
   bool persistStatefulReseedStage(MothershipStatefulReseedStageRecord& proposed, bool& resumed,
                                   String *failure = nullptr) {
     resumed = false; G6OperationLock lock;
-    if (!mothershipStatefulReseedStageRecordValid(proposed) || !lockG6Operations(lock, failure)) return false;
+    if (!lockG6Operations(lock, failure) || !statefulReseedStageAuthorized(proposed, failure)) return false;
     MothershipStatefulReseedStageRecord current; bool found = false;
     const auto target = proposed.intent.stale.targetContainerUUID;
     if (!loadStatefulReseedStage(target, current, found, failure)) return false;
@@ -7237,7 +7312,7 @@ public:
     }
     String key = "stateful-reseed-stage:"_ctv, identity, encoded;
     identity.assignItoh(target); key.append(identity);
-    return mothershipStatefulReseedStageRecordValid(proposed) && BitseryEngine::serialize(encoded, proposed) &&
+    return statefulReseedStageAuthorized(proposed, failure) && BitseryEngine::serialize(encoded, proposed) &&
         db.write(nametagAllMastersColumnFamily, key, encoded, failure);
   }
 

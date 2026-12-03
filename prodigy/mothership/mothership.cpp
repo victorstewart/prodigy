@@ -5300,7 +5300,7 @@ static bool mothershipRepairVirtualDatacenterTransport(const MothershipProdigyCl
   arguments.push_back(cluster.test.workspaceRoot);
   arguments.push_back(passELF);
   arguments.push_back(expectedSHA256);
-  return mothershipRunVirtualDatacenterProvider(std::move(arguments), &receipt, failure, 4096, 30'000, true);
+  return mothershipRunVirtualDatacenterProvider(std::move(arguments), &receipt, failure, 4096, 70000, true);
 }
 
 static bool mothershipProbeVirtualDatacenterProvider(
@@ -16114,7 +16114,7 @@ REMOTE_RUNTIME
     arguments.push_back(std::move(memberText));
     arguments.push_back(operationText);
     String receipt;
-    if (!mothershipRunVirtualDatacenterProvider(std::move(arguments), &receipt, &failure, 4096, 30'000, true))
+    if (!mothershipRunVirtualDatacenterProvider(std::move(arguments), &receipt, &failure, 4096, 70000, true))
       reject("VDC member storage fault was rejected");
     if (action == "restore"_ctv &&
         std::string_view(reinterpret_cast<const char *>(receipt.data()), receipt.size()).find("memberRestartVerified=1 ") == std::string_view::npos)
@@ -22509,6 +22509,19 @@ LOCAL_RUNTIME
     if (reference == record.intent.seedRoutes.end() || reference->routeUUID != authority.seedRouteUUID) {
       failure.assign("missing exact seed route reference"_ctv); return false;
     }
+    auto registeredPair = [&](const CousinRouteRecord& route) {
+      const auto& gateways = record.intent.directGatewayAuthorities;
+      return std::any_of(gateways.begin(), gateways.end(),
+      [&](const auto& gateway) { return gateway.pairUUID == route.pairUUID && gateway.localClusterUUID == row.targetClusterUUID &&
+          gateway.peerClusterUUID == row.sourceClusterUUID && gateway.state == CrossClusterMasqueGatewayState::active; });
+    };
+    return validateSeedPlacementRoute(row, authority, registeredPair, failure);
+  }
+
+  template <typename GatewayProof>
+  bool validateSeedPlacementRoute(const MothershipNametagAllMastersSeedPlacement& row,
+      const ProdigyStatefulStoreSeedAuthority& authority, GatewayProof&& gatewayProof, String& failure)
+  {
     CousinRouteRecord route = {};
     CousinRouteApplyReceipt sourceReceipt = {}, destinationReceipt = {};
     MothershipProdigyCluster target = {}, source = {}; String targetID = {}, sourceID = {};
@@ -22516,14 +22529,12 @@ LOCAL_RUNTIME
     {
       auto registry = openClusterRegistry();
       if (!registry.getClusterByIdentity(targetID, target, &failure) || !registry.getClusterByIdentity(sourceID, source, &failure) ||
-          !registry.loadUsableCousinRoute(reference->routeUUID, Time::now<TimeResolution::ms>(), route, &failure) ||
+          !registry.loadUsableCousinRoute(authority.seedRouteUUID, Time::now<TimeResolution::ms>(), route, &failure) ||
           !registry.loadCurrentCousinRouteApplyReceipt(route.routeUUID, CousinRouteHalf::source, sourceReceipt, &failure) ||
           !registry.loadCurrentCousinRouteApplyReceipt(route.routeUUID, CousinRouteHalf::destination, destinationReceipt, &failure)) return false;
     }
     const uint64_t service = prodigyRuntimeStatefulServicePrefix(row.applicationID, 4);
-    const bool gatewayPair = std::any_of(record.intent.directGatewayAuthorities.begin(), record.intent.directGatewayAuthorities.end(),
-      [&](const auto& gateway) { return gateway.pairUUID == route.pairUUID && gateway.localClusterUUID == row.targetClusterUUID &&
-          gateway.peerClusterUUID == row.sourceClusterUUID && gateway.state == CrossClusterMasqueGatewayState::active; });
+    const bool gatewayPair = gatewayProof(route);
     if (!gatewayPair || route.sourceClusterUUID != row.targetClusterUUID || route.destinationClusterUUID != row.sourceClusterUUID ||
         route.sourceApplicationID != row.applicationID || route.destinationApplicationID != row.applicationID ||
         !service || route.sourceCousinServicePrefix != service || route.destinationCousinServicePrefix != service ||
@@ -22582,6 +22593,97 @@ LOCAL_RUNTIME
         cousinRouteApplyReceiptMatchesCurrentRoute(sourceResponse.applyReceipt, route);
   }
 
+  bool validateRemoteReseedRoute(MothershipStatefulReseedRemoteStage& stage, String& failure)
+  {
+    const auto& donor = stage.source;
+    MothershipNametagAllMastersSeedPlacement row = {};
+    row.targetClusterUUID = stage.stale.targetClusterUUID;
+    row.targetDeploymentID = stage.stale.targetDeploymentID;
+    row.sourceClusterUUID = donor.sourceClusterUUID;
+    row.sourceDeploymentID = donor.sourceDeploymentID;
+    row.sourceContainerUUID = donor.sourceContainerUUID;
+    row.applicationID = donor.applicationID;
+    row.shardGroup = donor.shardGroup;
+    row.storeKind = donor.storeKind;
+    ProdigyStatefulStoreSeedAuthority scope = {};
+    scope.sourceClusterUUID = row.sourceClusterUUID;
+    scope.sourceDeploymentID = row.sourceDeploymentID;
+    scope.sourceContainerUUID = row.sourceContainerUUID;
+    scope.applicationID = row.applicationID;
+    scope.storeKind = row.storeKind;
+    scope.shardGroup = row.shardGroup;
+    scope.nShardGroups = donor.nShardGroups;
+    scope.retainUntilMilliseconds = donor.retainUntilMilliseconds;
+    scope.seedRouteUUID = stage.routeUUID;
+    auto registeredPair = [&](const CousinRouteRecord& route) {
+      if (!route.pairUUID || (stage.pairUUID && stage.pairUUID != route.pairUUID)) return false;
+      auto registry = openClusterRegistry();
+      auto current = [&](uint128_t machine, uint128_t peer, uint128_t cluster, uint128_t peerCluster) {
+        CrossClusterMasqueGatewayAuthority gateway = {};
+        return registry.loadCrossClusterMasqueGateway(route.pairUUID, machine, gateway, &failure) &&
+            prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(gateway) &&
+            gateway.state == CrossClusterMasqueGatewayState::active && gateway.pairUUID == route.pairUUID &&
+            gateway.localMachineUUID == machine && gateway.peerMachineUUID == peer &&
+            gateway.localClusterUUID == cluster && gateway.peerClusterUUID == peerCluster;
+      };
+      if (!current(stage.targetGatewayMachineUUID, stage.sourceGatewayMachineUUID, row.targetClusterUUID, row.sourceClusterUUID) ||
+          !current(stage.sourceGatewayMachineUUID, stage.targetGatewayMachineUUID, row.sourceClusterUUID, row.targetClusterUUID)) return false;
+      stage.pairUUID = route.pairUUID;
+      return true;
+    };
+    return validateSeedPlacementRoute(row, scope, registeredPair, failure);
+  }
+
+  bool attestRemoteReseedSession(MothershipStatefulReseedRemoteStage& stage, MothershipProdigyCluster& target,
+                                MothershipProdigyCluster& source, String& failure)
+  {
+    ProdigyStatefulStoreSeedPairingPreflight request, reply;
+    auto& scope = request.authority;
+    scope.protocolVersion = ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
+    scope.targetClusterUUID = target.clusterUUID;
+    scope.targetContainerUUID = stage.replacementContainerUUID;
+    scope.targetDeploymentID = stage.stale.targetDeploymentID;
+    scope.applicationID = stage.stale.applicationID;
+    scope.storeKind = stage.stale.storeKind;
+    scope.shardGroup = stage.stale.shardGroup;
+    scope.nShardGroups = stage.stale.nShardGroups;
+    ProdigyStatefulStoreSeedCandidateAuthorization member = {};
+    member.sourceClusterUUID = source.clusterUUID;
+    member.sourceContainerUUID = stage.source.sourceContainerUUID;
+    member.sourceDeploymentID = stage.source.sourceDeploymentID;
+    member.seedRouteUUID = stage.routeUUID;
+    member.targetGatewayMachineUUID = stage.targetGatewayMachineUUID;
+    member.sourceGatewayMachineUUID = stage.sourceGatewayMachineUUID;
+    scope.candidateAuthorizations.push_back(member);
+    auto ask = [&](MothershipProdigyCluster& cluster) {
+      return configureControlTarget(cluster.name.c_str(), &failure) &&
+          requestTopicRoundTrip(MothershipTopic::statefulStoreSeedPairingPreflight, request, reply, failure) &&
+          reply.protocolVersion == request.protocolVersion && reply.response && reply.accepted && reply.failure.empty() &&
+          reply.authority.candidateAuthorizations.size() == 1 && reply.pairingIDs.size() == 1 &&
+          reply.pairingIDs[0] && reply.authority.candidateAuthorizations[0].pairingID == reply.pairingIDs[0];
+    };
+    if (!ask(target)) return false;
+    auto expected = scope;
+    const auto& observed = reply.authority.candidateAuthorizations[0];
+    if (!observed.leaseGeneration || (stage.sessionUUID && (observed.pairingID != stage.sessionUUID ||
+        observed.leaseGeneration < stage.sessionLeaseGeneration))) return false;
+    expected.candidateAuthorizations[0].pairingID = observed.pairingID;
+    expected.candidateAuthorizations[0].leaseGeneration = observed.leaseGeneration;
+    auto sameAuthority = [](auto& left, auto& right) {
+      String a, b;
+      return BitseryEngine::serialize(a, left) && BitseryEngine::serialize(b, right) && a == b;
+    };
+    if (!sameAuthority(expected, reply.authority)) return false;
+    scope = expected;
+    reply = {};
+    if (!ask(source) || !sameAuthority(scope, reply.authority)) return false;
+    if (!stage.sessionUUID) {
+      stage.sessionUUID = scope.candidateAuthorizations[0].pairingID;
+      stage.sessionLeaseGeneration = scope.candidateAuthorizations[0].leaseGeneration;
+    }
+    return true;
+  }
+
   bool validateStatefulReseedDonor(const MothershipProdigyCluster& source,
                                    const ProdigyStatefulStoreSourceCut& required, String& failure)
   {
@@ -22626,6 +22728,21 @@ LOCAL_RUNTIME
             staged.intent.targetGatewayMachineUUID == intent.targetGatewayMachineUUID &&
             staged.intent.sourceGatewayMachineUUID == intent.sourceGatewayMachineUUID && staged.intent.seedGeneration == intent.seedGeneration;
       }
+    }
+    const bool remote = !mothershipStatefulReseedUsesLocalDonor(intent.stale, intent.source);
+    MothershipStatefulReseedRemoteStage remoteStage;
+    if (remote) {
+      bool found = false;
+      {
+        auto registry = openClusterRegistry();
+        if (!registry.loadStatefulReseedRemoteStage(intent.stale.targetContainerUUID, remoteStage, found, &failure) ||
+            !found || remoteStage.stale != intent.stale || remoteStage.source != intent.source ||
+            remoteStage.routeUUID != intent.seedRouteUUID || remoteStage.targetGatewayMachineUUID != intent.targetGatewayMachineUUID ||
+            remoteStage.sourceGatewayMachineUUID != intent.sourceGatewayMachineUUID ||
+            remoteStage.replacementContainerUUID != intent.replacementContainerUUID || !remoteStage.sessionUUID) return false;
+      }
+      if (!record.retirementConfirmed && (!validateRemoteReseedRoute(remoteStage, failure) ||
+          !attestRemoteReseedSession(remoteStage, target, source, failure))) return false;
     }
     const auto now = Time::now<TimeResolution::ms>();
     if (!resumed && (intent.source.retainUntilMilliseconds <= now ||
@@ -22719,7 +22836,75 @@ LOCAL_RUNTIME
       return false;
     }
 
-    if (!validateStatefulReseedDonor(source, intent.source, failure)) return false;
+    if (!resumed) {
+      Vector<MothershipStatefulReseedDonor> requested = record.donors;
+      if (requested.empty())
+        requested.push_back({intent.source, intent.seedRouteUUID, intent.targetGatewayMachineUUID, intent.sourceGatewayMachineUUID});
+      Vector<MothershipStatefulReseedDonor> qualified;
+      ProdigyStatefulStoreSeedPairingPreflight preflight;
+      auto& scope = preflight.authority;
+      scope.protocolVersion = ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
+      scope.targetClusterUUID = target.clusterUUID;
+      scope.targetDeploymentID = intent.replacementDeploymentID;
+      scope.targetContainerUUID = intent.replacementContainerUUID;
+      scope.applicationID = intent.stale.applicationID;
+      scope.storeKind = intent.stale.storeKind;
+      scope.shardGroup = intent.stale.shardGroup;
+      scope.nShardGroups = intent.stale.nShardGroups;
+      // A remote donor may participate only in the stage which authenticated
+      // that replacement's route and current session at both ends.
+      for (const bool localPass : {true, false}) {
+        if (!qualified.empty()) break;
+        for (const auto& donor : requested) {
+          const bool local = mothershipStatefulReseedUsesLocalDonor(intent.stale, donor.source);
+          if (local != localPass) continue;
+          if (remote && (local || donor.source != remoteStage.source || donor.seedRouteUUID != remoteStage.routeUUID ||
+              donor.targetGatewayMachineUUID != remoteStage.targetGatewayMachineUUID ||
+              donor.sourceGatewayMachineUUID != remoteStage.sourceGatewayMachineUUID)) continue;
+          if (!remote && !local) continue;
+          MothershipProdigyCluster donorCluster = {}; String donorID = {}; donorID.assignItoh(donor.source.sourceClusterUUID);
+          { auto registry = openClusterRegistry(); if (!registry.getClusterByIdentity(donorID, donorCluster, &failure)) return false; }
+          String unavailable;
+          if (donor.source.retainUntilMilliseconds != intent.source.retainUntilMilliseconds ||
+              !validateStatefulReseedDonor(donorCluster, donor.source, unavailable)) continue;
+          ProdigyStatefulStoreSeedCandidateAuthorization member;
+          member.sourceClusterUUID = donor.source.sourceClusterUUID;
+          member.sourceDeploymentID = donor.source.sourceDeploymentID;
+          member.sourceContainerUUID = donor.source.sourceContainerUUID;
+          member.seedRouteUUID = donor.seedRouteUUID; member.targetGatewayMachineUUID = donor.targetGatewayMachineUUID;
+          member.sourceGatewayMachineUUID = donor.sourceGatewayMachineUUID;
+          scope.candidateAuthorizations.push_back(member);
+          qualified.push_back(donor);
+        }
+      }
+      ProdigyStatefulStoreSeedPairingPreflight reply;
+      if (qualified.empty() || !configureControlTarget(target.name.c_str(), &failure) ||
+          !requestTopicRoundTrip(MothershipTopic::statefulStoreSeedPairingPreflight, preflight, reply, failure) ||
+          !reply.response || !reply.accepted || reply.protocolVersion != preflight.protocolVersion ||
+          !reply.failure.empty() || reply.pairingIDs.size() != qualified.size()) {
+        if (failure.empty()) failure.assign("no staged donor could authenticate its seeding session"_ctv);
+        return false;
+      }
+      if (reply.authority.candidateAuthorizations.size() != scope.candidateAuthorizations.size()) return false;
+      for (size_t index = 0; index < scope.candidateAuthorizations.size(); ++index) {
+        const auto& asked = scope.candidateAuthorizations[index]; const auto& attested = reply.authority.candidateAuthorizations[index];
+        if (asked.sourceClusterUUID != attested.sourceClusterUUID || asked.sourceDeploymentID != attested.sourceDeploymentID ||
+            asked.sourceContainerUUID != attested.sourceContainerUUID || asked.seedRouteUUID != attested.seedRouteUUID ||
+            asked.targetGatewayMachineUUID != attested.targetGatewayMachineUUID || asked.sourceGatewayMachineUUID != attested.sourceGatewayMachineUUID ||
+            !attested.pairingID || (asked.sourceClusterUUID == target.clusterUUID ? attested.leaseGeneration != 0 : attested.leaseGeneration == 0)) return false;
+      }
+      record.manifestVersion = MothershipStatefulReseedRecord::donorEvidenceVersion;
+      record.donors = std::move(qualified);
+      record.donorEvidence.clear();
+      for (size_t index = 0; index < reply.pairingIDs.size(); ++index) {
+        const auto& attested = reply.authority.candidateAuthorizations[index];
+        if (remote && (attested.pairingID != remoteStage.sessionUUID || attested.leaseGeneration < remoteStage.sessionLeaseGeneration)) return false;
+        if (!reply.pairingIDs[index] || reply.pairingIDs[index] != attested.pairingID) return false;
+        MothershipStatefulReseedDonorEvidence evidence;
+        evidence.pairingID = attested.pairingID; evidence.leaseGeneration = attested.leaseGeneration;
+        record.donorEvidence.push_back(evidence);
+      }
+    }
     if (!resumed && !durableStage) {
       ProdigyStatefulStoreReseed report;
       auto expected = intent.stale;
@@ -22735,54 +22920,82 @@ LOCAL_RUNTIME
       if (!registry.persistStatefulReseed(record, &failure)) return false;
     }
     const auto deadline = intent.source.retainUntilMilliseconds;
-    while (!record.cut.protocolVersion && Time::now<TimeResolution::ms>() < deadline) {
-      ProdigyStatefulStoreSourceCut reply;
-      if (!configureControlTarget(source.name.c_str(), &failure) ||
-          !requestTopicRoundTrip(MothershipTopic::statefulStoreSourceCut, intent.source, reply, failure)) return false;
-      auto expected = intent.source;
-      expected.memberRequestUUID = reply.memberRequestUUID;
-      if (!prodigyStatefulStoreSourceCutResponseMatches(expected, reply)) {
-        failure.assign("verified donor returned a mismatched source-cut challenge"_ctv);
-        return false;
-      }
-      if (!reply.failure.empty()) {
-        failure.assign("verified donor rejected the source-cut challenge: "_ctv);
-        failure.append(reply.failure);
-        return false;
-      }
-      if (reply.ready) {
-        record.cut = std::move(reply);
+    const bool verifiedRoster = record.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion;
+    const size_t donorCount = verifiedRoster ? record.donors.size() : 1;
+    Vector<ProdigyStatefulStoreSourceCut> currentQueries;
+    auto donorControl = [&](uint128_t clusterUUID, MothershipProdigyCluster& donor) {
+      String id = {}; id.assignItoh(clusterUUID); auto registry = openClusterRegistry();
+      return registry.getClusterByIdentity(id, donor, &failure);
+    };
+    for (size_t index = 0; index < donorCount; ++index) {
+      auto request = verifiedRoster ? record.donors[index].source : intent.source;
+      auto& retained = verifiedRoster ? record.donorEvidence[index].cut : record.cut;
+      if (verifiedRoster) request.protocolVersion = ProdigyStatefulStoreSourceCut::manifestVersion;
+      MothershipProdigyCluster donor = {};
+      if (!donorControl(request.sourceClusterUUID, donor) || !validateStatefulReseedDonor(donor, request, failure)) return false;
+      while (!retained.protocolVersion && Time::now<TimeResolution::ms>() < deadline) {
+        ProdigyStatefulStoreSourceCut observed;
+        if (!configureControlTarget(donor.name.c_str(), &failure) ||
+            !requestTopicRoundTrip(MothershipTopic::statefulStoreSourceCut, request, observed, failure)) return false;
+        auto expected = request;
+        expected.memberRequestUUID = observed.memberRequestUUID;
+        if (!prodigyStatefulStoreSourceCutResponseMatches(expected, observed) || !observed.failure.empty()) {
+          failure.assign("donor rejected or mismatched the source-cut challenge"_ctv);
+          return false;
+        }
+        if (!observed.ready) { ::usleep(100'000); continue; }
+        retained = observed;
+        if (verifiedRoster && index && observed.manifestSHA256 != record.donorEvidence[0].cut.manifestSHA256) {
+          failure.assign("donor retained a different base manifest"_ctv);
+          return false;
+        }
+        if (verifiedRoster && index + 1 == donorCount) record.cut = record.donorEvidence[0].cut;
         auto registry = openClusterRegistry();
         if (!registry.persistStatefulReseed(record, &failure)) return false;
-      } else ::usleep(100'000);
+      }
+      if (!retained.ready) { failure.assign("verified donor cut expired"_ctv); return false; }
+      request.action = ProdigyStatefulStoreSourceCutAction::query;
+      request.memberRequestUUID = retained.memberRequestUUID;
+      request.cutUUID = retained.cutUUID;
+      request.cutGeneration = retained.cutGeneration;
+      ProdigyStatefulStoreSourceCut current;
+      if (!configureControlTarget(donor.name.c_str(), &failure) ||
+          !requestTopicRoundTrip(MothershipTopic::statefulStoreSourceCut, request, current, failure) ||
+          !prodigyStatefulStoreSourceCutResponseMatches(request, current) || !current.ready ||
+          current.manifestSHA256 != retained.manifestSHA256 || current.contentSHA256 != retained.contentSHA256 ||
+          current.headsSHA256 != retained.headsSHA256) {
+        if (failure.empty()) failure.assign("verified donor cut changed before delivery"_ctv);
+        return false;
+      }
+      currentQueries.push_back(request);
     }
     ProdigyStatefulStoreSeedAuthority authority;
     if (Time::now<TimeResolution::ms>() >= deadline || !mothershipStatefulReseedAuthority(record, authority)) {
-      failure.assign("verified donor cut is unavailable or expired"_ctv);
-      return false;
-    }
-    auto query = intent.source;
-    query.action = ProdigyStatefulStoreSourceCutAction::query;
-    query.memberRequestUUID = record.cut.memberRequestUUID;
-    query.cutUUID = record.cut.cutUUID;
-    query.cutGeneration = record.cut.cutGeneration;
-    ProdigyStatefulStoreSourceCut current;
-    if (!configureControlTarget(source.name.c_str(), &failure) ||
-        !requestTopicRoundTrip(MothershipTopic::statefulStoreSourceCut, query, current, failure) ||
-        !prodigyStatefulStoreSourceCutResponseMatches(query, current) || !current.ready ||
-        current.contentSHA256 != record.cut.contentSHA256 || current.headsSHA256 != record.cut.headsSHA256) {
-      if (failure.empty()) failure.assign("verified donor cut changed before delivery"_ctv);
+      failure.assign("verified donor authority is unavailable or expired"_ctv);
       return false;
     }
 
+    String encoded;
+    if (!BitseryEngine::serialize(encoded, authority)) return false;
+    // Remote donors accept the same authority only after their own Brain has
+    // matched the session UUID and lease recorded by the target preflight.
+    for (const auto& candidate : authority.candidateAuthorizations) {
+      if (candidate.sourceClusterUUID == target.clusterUUID) continue;
+      MothershipProdigyCluster donor = {};
+      if (!donorControl(candidate.sourceClusterUUID, donor) || !configureControlTarget(donor.name.c_str(), &failure) || !socket.ensureConnected()) return false;
+      Message::construct(socket.wBuffer, MothershipTopic::applyNametagAllMastersSeedAuthority, encoded);
+      if (!socket.send()) return false;
+      auto* acknowledged = socket.recvExpectedTopic(MothershipTopic::applyNametagAllMastersSeedAuthority);
+      if (!acknowledged || acknowledged->terminal() - acknowledged->args != 1 || *acknowledged->args != 1) {
+        failure.assign("remote donor Brain rejected the authenticated seed session"_ctv); return false;
+      }
+    }
     if (!configureControlTarget(target.name.c_str(), &failure) || !socket.ensureConnected()) return false;
     record.authorityDispatched = true;
     {
       auto registry = openClusterRegistry();
       if (!registry.persistStatefulReseed(record, &failure)) return false;
     }
-    String encoded;
-    if (!BitseryEngine::serialize(encoded, authority)) return false;
     Message::construct(socket.wBuffer, MothershipTopic::applyNametagAllMastersSeedAuthority, encoded);
     if (!socket.send()) return false;
     auto* response = socket.recvExpectedTopic(MothershipTopic::applyNametagAllMastersSeedAuthority);
@@ -22798,12 +23011,16 @@ LOCAL_RUNTIME
         if (!registry.persistStatefulReseed(record, &failure)) return false;
       }
       if (!confirmRetirement()) return false;
-      query.action = ProdigyStatefulStoreSourceCutAction::release;
-      String releaseFailure;
-      if (!configureControlTarget(source.name.c_str(), &releaseFailure) ||
-          !requestTopicRoundTrip(MothershipTopic::statefulStoreSourceCut, query, current, releaseFailure) ||
-          !prodigyStatefulStoreSourceCutResponseMatches(query, current) || !current.released)
-        basics_log("verified reseed is serving; donor cut release awaits expiry\n");
+      for (auto& query : currentQueries) {
+        query.action = ProdigyStatefulStoreSourceCutAction::release;
+        String releaseFailure;
+        ProdigyStatefulStoreSourceCut current;
+        MothershipProdigyCluster donor = {};
+        if (!donorControl(query.sourceClusterUUID, donor) || !configureControlTarget(donor.name.c_str(), &releaseFailure) ||
+            !requestTopicRoundTrip(MothershipTopic::statefulStoreSourceCut, query, current, releaseFailure) ||
+            !prodigyStatefulStoreSourceCutResponseMatches(query, current) || !current.released)
+          basics_log("verified reseed is serving; donor cut release awaits expiry\n");
+      }
       return true;
     }
     failure.assign("replacement did not reach verified native receipt and serving readiness"_ctv);
@@ -22813,20 +23030,31 @@ LOCAL_RUNTIME
   void runReseedStatefulStore(int argc, char *argv[])
   {
     String bytes, failure;
+    constexpr size_t maxIntentBytes = 64 * 1024;
     bool valid = argc == 1;
     const int fd = valid ? ::open(argv[0], O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
     struct stat info = {};
-    valid = fd >= 0 && ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0 && info.st_size <= 4096;
+    valid = fd >= 0 && ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0 && uint64_t(info.st_size) <= maxIntentBytes;
     while (valid) {
       char buffer[4096]; const auto n = ::read(fd, buffer, sizeof(buffer));
       if (n < 0 && errno == EINTR) continue;
-      if (n < 0 || (n > 0 && bytes.size() + size_t(n) > sizeof(buffer))) { valid = false; break; }
+      if (n < 0 || (n > 0 && bytes.size() + size_t(n) > maxIntentBytes)) { valid = false; break; }
       if (n == 0) break;
       bytes.append(reinterpret_cast<const uint8_t *>(buffer), size_t(n));
     }
     if (fd >= 0) ::close(fd);
     MothershipStatefulReseedRecord record;
-    valid = valid && BitseryEngine::deserializeSafe(bytes, record.intent) && mothershipStatefulReseedIntentValid(record.intent);
+    if (valid) {
+      if (BitseryEngine::deserializeSafe(bytes, record)) {
+        valid = mothershipStatefulReseedRecordValid(record) &&
+            record.manifestVersion == MothershipStatefulReseedRecord::donorManifestVersion &&
+            !record.cut.protocolVersion && !record.authorityDispatched && !record.receipt.protocolVersion &&
+            !record.retirementConfirmed && record.donorEvidence.empty();
+      } else {
+        record = {};
+        valid = BitseryEngine::deserializeSafe(bytes, record.intent) && mothershipStatefulReseedIntentValid(record.intent, record.intent.seedRouteUUID != 0);
+      }
+    }
     if (valid) valid = reseedStatefulStore(record, failure);
     if (valid) {
       basics_log("reseedStatefulStore verified replacement is serving target=%016llx%016llx receipt=%016llx%016llx cut=%016llx%016llx generation=%llu content=%s heads=%s\n",
@@ -22845,8 +23073,16 @@ LOCAL_RUNTIME
   bool stageStatefulReseedReplacement(MothershipStatefulReseedStageRecord& record, String& failure)
   {
     auto& intent = record.intent;
+    const bool remote = !mothershipStatefulReseedUsesLocalDonor(intent.stale, intent.source);
+    MothershipStatefulReseedRemoteStage remoteStage;
+    remoteStage.stale = intent.stale;
+    remoteStage.source = intent.source;
+    remoteStage.routeUUID = intent.seedRouteUUID;
+    remoteStage.targetGatewayMachineUUID = intent.targetGatewayMachineUUID;
+    remoteStage.sourceGatewayMachineUUID = intent.sourceGatewayMachineUUID;
     MothershipProdigyCluster target, source; String targetID, sourceID;
     targetID.assignItoh(intent.stale.targetClusterUUID); sourceID.assignItoh(intent.source.sourceClusterUUID);
+    bool restored = false;
     {
       auto registry = openClusterRegistry();
       if (!registry.getClusterByIdentity(targetID, target, &failure) ||
@@ -22860,9 +23096,16 @@ LOCAL_RUNTIME
             stored.intent.sourceGatewayMachineUUID != intent.sourceGatewayMachineUUID || stored.intent.seedGeneration != intent.seedGeneration) {
           failure.assign("reseed staging conflicts with its durable binding"_ctv); return false;
         }
-        record = std::move(stored); return true;
+        if (remote) {
+          bool bound = false;
+          if (!registry.loadStatefulReseedRemoteStage(intent.stale.targetContainerUUID, remoteStage, bound, &failure) ||
+              !bound || !remoteStage.sessionUUID) return false;
+        }
+        record = std::move(stored); restored = true;
       }
     }
+    if (restored) return !remote || (validateRemoteReseedRoute(remoteStage, failure) &&
+        attestRemoteReseedSession(remoteStage, target, source, failure));
     // Do not quarantine or admit a target until the exact donor is currently
     // serving.  A stale or wrong donor must have no target-side effect.
     if (!validateStatefulReseedDonor(source, intent.source, failure)) return false;
@@ -22880,9 +23123,20 @@ LOCAL_RUNTIME
     intent.replacementDeploymentID = intent.stale.targetDeploymentID;
     intent.replacementPlan = current.normalizedDeploymentPlan;
     intent.replacementPlanSHA256 = current.canonicalPlanSHA256;
-    if (!mothershipStatefulReseedStageRecordValid(record)) {
+    if (!mothershipStatefulReseedStageRecordValid(record, remote)) {
       failure.assign("invalid member reseed staging intent"_ctv);
       return false;
+    }
+    if (remote) {
+      const bool hasLocal = std::any_of(current.statefulRuntimeCohort.begin(), current.statefulRuntimeCohort.end(),
+          [&](const auto& member) {
+            return member.containerUUID != intent.stale.targetContainerUUID && member.clusterUUID == target.clusterUUID &&
+                member.storeKind == intent.stale.storeKind && member.shardGroup == intent.stale.shardGroup && member.clientServing;
+          });
+      if (hasLocal) { failure.assign("a serving local donor is available for this shard"_ctv); return false; }
+      if (!validateRemoteReseedRoute(remoteStage, failure)) return false;
+      auto registry = openClusterRegistry();
+      if (!registry.persistStatefulReseedRemoteStage(remoteStage, &failure)) return false;
     }
     // Verify quarantine before journaling the exact v3 request for retry.
     ProdigyStatefulStoreReseed quarantine, expectedQuarantine = intent.stale;
@@ -22914,6 +23168,13 @@ LOCAL_RUNTIME
       if (!reply.staged) { ::usleep(100'000); continue; }
       if (!prodigyStatefulStoreReseedValid(reply) || !reply.replacementContainerUUID) { failure.assign("member staging returned an invalid replacement identity"_ctv); return false; }
       record.replacementContainerUUID = reply.replacementContainerUUID;
+      if (remote) {
+        remoteStage.replacementContainerUUID = reply.replacementContainerUUID;
+        if (!validateRemoteReseedRoute(remoteStage, failure) ||
+            !attestRemoteReseedSession(remoteStage, target, source, failure)) return false;
+        auto registry = openClusterRegistry();
+        if (!registry.persistStatefulReseedRemoteStage(remoteStage, &failure)) return false;
+      }
       { auto registry = openClusterRegistry(); if (!registry.persistStatefulReseedStage(record, resumed, &failure)) return false; }
       return true;
     }
@@ -22951,7 +23212,7 @@ LOCAL_RUNTIME
       bound.replacementPlanSHA256 = record.intent.replacementPlanSHA256;
       bound.seedRouteUUID = record.intent.seedRouteUUID; bound.targetGatewayMachineUUID = record.intent.targetGatewayMachineUUID;
       bound.sourceGatewayMachineUUID = record.intent.sourceGatewayMachineUUID; bound.seedGeneration = record.intent.seedGeneration;
-      String encoded; valid = mothershipStatefulReseedIntentValid(bound) && BitseryEngine::serialize(encoded, bound) &&
+      String encoded; valid = mothershipStatefulReseedIntentValid(bound, record.intent.seedRouteUUID != 0) && BitseryEngine::serialize(encoded, bound) &&
           ContainerStore::atomicWriteRuntimeFile(String(argv[1]), encoded, &failure);
       if (valid) basics_log("stageStatefulReseedReplacement held container=%016llx%016llx deployment=%llu\n",
           (unsigned long long)(record.replacementContainerUUID >> 64), (unsigned long long)record.replacementContainerUUID,
@@ -26715,9 +26976,9 @@ LOCAL_RUNTIME
             int64_t value = 0;
             (void)subfield.value.get(value);
 
-            if (value <= 0)
+            if (value < 0)
             {
-              basics_log("stateful.cousinPrefix must be positive\n");
+              basics_log("stateful.cousinPrefix must be nonnegative\n");
               deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
             }
@@ -26864,13 +27125,6 @@ LOCAL_RUNTIME
         if (plan.stateful.siblingPrefix == 0)
         {
           basics_log("stateful.siblingPrefix required\n");
-          deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-        }
-
-        if (plan.stateful.cousinPrefix == 0)
-        {
-          basics_log("stateful.cousinPrefix required\n");
           deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
         }

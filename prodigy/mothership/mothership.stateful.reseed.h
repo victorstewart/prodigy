@@ -2,6 +2,27 @@
 
 #include <prodigy/types.h>
 
+// Versioned remote-stage sidecar. Legacy stage bytes remain untouched.
+struct MothershipStatefulReseedRemoteStage {
+  static constexpr uint32_t version = 1; uint32_t protocolVersion = version;
+  ProdigyStatefulStoreReseed stale; ProdigyStatefulStoreSourceCut source;
+  uint128_t routeUUID = 0, pairUUID = 0, targetGatewayMachineUUID = 0, sourceGatewayMachineUUID = 0;
+  uint128_t replacementContainerUUID = 0, sessionUUID = 0; uint64_t sessionLeaseGeneration = 0;
+};
+template <typename S> static void serialize(S&& s, MothershipStatefulReseedRemoteStage& v) { s.value4b(v.protocolVersion); s.object(v.stale); s.object(v.source); s.value16b(v.routeUUID); s.value16b(v.pairUUID); s.value16b(v.targetGatewayMachineUUID); s.value16b(v.sourceGatewayMachineUUID); s.value16b(v.replacementContainerUUID); s.value16b(v.sessionUUID); s.value8b(v.sessionLeaseGeneration); }
+static inline bool mothershipStatefulReseedRemoteStageValid(const MothershipStatefulReseedRemoteStage& v) {
+ return v.protocolVersion == v.version && prodigyStatefulStoreReseedValid(v.stale) && !v.stale.response &&
+   prodigyStatefulStoreSourceCutValid(v.source) && !v.source.response && !v.source.memberRequestUUID &&
+   v.source.action == ProdigyStatefulStoreSourceCutAction::prepare &&
+   v.source.sourceClusterUUID && v.source.sourceClusterUUID != v.stale.targetClusterUUID &&
+   v.source.sourceContainerUUID && v.source.sourceContainerUUID != v.stale.targetContainerUUID &&
+   v.source.applicationID == v.stale.applicationID && v.source.storeKind == v.stale.storeKind &&
+   v.source.shardGroup == v.stale.shardGroup && v.source.nShardGroups == v.stale.nShardGroups &&
+   v.routeUUID && v.pairUUID && v.targetGatewayMachineUUID && v.sourceGatewayMachineUUID &&
+   v.targetGatewayMachineUUID != v.sourceGatewayMachineUUID &&
+   (!v.sessionUUID ? v.sessionLeaseGeneration == 0 && v.replacementContainerUUID == 0 :
+    v.replacementContainerUUID && v.replacementContainerUUID != v.stale.targetContainerUUID && v.sessionLeaseGeneration); }
+
 // The replacement is provisioned by the existing deployment owner. Member
 // repair uses one same-cluster seeding donor and therefore carries no route,
 // gateway, or cousin-pairing identity.
@@ -42,6 +63,17 @@ static inline bool mothershipStatefulReseedLocalTransportBindingValid(
 {
   return !route && !targetGateway && !sourceGateway;
 }
+template <typename Intent>
+static inline bool mothershipStatefulReseedTransportValid(const Intent& intent, bool remoteStage)
+{
+  if (mothershipStatefulReseedUsesLocalDonor(intent.stale, intent.source))
+    return intent.source.sourceDeploymentID == intent.stale.targetDeploymentID &&
+        mothershipStatefulReseedLocalTransportBindingValid(intent.seedRouteUUID,
+            intent.targetGatewayMachineUUID, intent.sourceGatewayMachineUUID);
+  return remoteStage && intent.seedRouteUUID && intent.targetGatewayMachineUUID &&
+      intent.sourceGatewayMachineUUID && intent.targetGatewayMachineUUID != intent.sourceGatewayMachineUUID;
+}
+
 template <typename S> static void serialize(S&& s, MothershipStatefulReseedStageIntent& value) {
   s.object(value.stale); s.object(value.source); s.value8b(value.replacementDeploymentID);
   s.text1b(value.replacementPlan, 1024 * 1024); s.text1b(value.replacementPlanSHA256, 64);
@@ -49,20 +81,17 @@ template <typename S> static void serialize(S&& s, MothershipStatefulReseedStage
   s.value16b(value.targetGatewayMachineUUID); s.value16b(value.sourceGatewayMachineUUID);
   s.value8b(value.seedGeneration);
 }
-static inline bool mothershipStatefulReseedStageIntentValid(const MothershipStatefulReseedStageIntent& value) {
-  const bool local = mothershipStatefulReseedUsesLocalDonor(value.stale, value.source);
-  if (!local || !prodigyStatefulStoreReseedValid(value.stale) || value.stale.response || value.stale.protocolVersion != ProdigyStatefulStoreReseed::version ||
+static inline bool mothershipStatefulReseedStageIntentValid(const MothershipStatefulReseedStageIntent& value, bool remoteStage = false) {
+  if ( !prodigyStatefulStoreReseedValid(value.stale) || value.stale.response || value.stale.protocolVersion != ProdigyStatefulStoreReseed::version ||
       !prodigyStatefulStoreSourceCutValid(value.source) || value.source.response || value.source.memberRequestUUID ||
       value.source.action != ProdigyStatefulStoreSourceCutAction::prepare ||
       value.source.applicationID != value.stale.applicationID ||
       value.source.storeKind != value.stale.storeKind || value.source.shardGroup != value.stale.shardGroup ||
       value.source.nShardGroups != value.stale.nShardGroups ||
-      value.source.sourceDeploymentID != value.stale.targetDeploymentID ||
       value.source.sourceContainerUUID == value.stale.targetContainerUUID ||
       value.replacementDeploymentID != value.stale.targetDeploymentID || value.replacementPlan.empty() ||
       !prodigyIsSHA256HexDigest(value.replacementPlanSHA256) ||
-      !mothershipStatefulReseedLocalTransportBindingValid(value.seedRouteUUID,
-          value.targetGatewayMachineUUID, value.sourceGatewayMachineUUID) || !value.seedGeneration) return false;
+      !mothershipStatefulReseedTransportValid(value, remoteStage) || !value.seedGeneration) return false;
   DeploymentPlan plan; String digest;
   return BitseryEngine::deserializeSafe(value.replacementPlan, plan) &&
       prodigyComputeSHA256Hex(value.replacementPlan, digest) && digest == value.replacementPlanSHA256 &&
@@ -78,9 +107,9 @@ struct MothershipStatefulReseedStageRecord {
 template <typename S> static void serialize(S&& s, MothershipStatefulReseedStageRecord& value) {
   s.object(value.intent); s.value16b(value.replacementContainerUUID);
 }
-static inline bool mothershipStatefulReseedStageRecordValid(const MothershipStatefulReseedStageRecord& value) {
+static inline bool mothershipStatefulReseedStageRecordValid(const MothershipStatefulReseedStageRecord& value, bool remoteStage = false) {
   return value.replacementContainerUUID != value.intent.stale.targetContainerUUID &&
-      mothershipStatefulReseedStageIntentValid(value.intent);
+      mothershipStatefulReseedStageIntentValid(value.intent, remoteStage);
 }
 
 template <typename S> static void serialize(S&& s, MothershipStatefulReseedIntent& value) {
@@ -91,24 +120,21 @@ template <typename S> static void serialize(S&& s, MothershipStatefulReseedInten
   s.value8b(value.seedGeneration);
 }
 
-static inline bool mothershipStatefulReseedIntentValid(const MothershipStatefulReseedIntent& intent) {
+static inline bool mothershipStatefulReseedIntentValid(const MothershipStatefulReseedIntent& intent, bool remoteStage = false) {
   const auto& stale = intent.stale;
   const auto& source = intent.source;
-  const bool local = mothershipStatefulReseedUsesLocalDonor(stale, source);
-  return local && stale.protocolVersion == ProdigyStatefulStoreReseed::version &&
+  return stale.protocolVersion == ProdigyStatefulStoreReseed::version &&
       prodigyStatefulStoreReseedValid(stale) && !stale.response && !stale.checksBootstrap() && !stale.stagesMember() && !stale.retiresMember() &&
       prodigyStatefulStoreSourceCutValid(source) && !source.response && !source.memberRequestUUID &&
       source.action == ProdigyStatefulStoreSourceCutAction::prepare &&
       source.applicationID == stale.applicationID &&
       source.storeKind == stale.storeKind && source.shardGroup == stale.shardGroup &&
       source.nShardGroups == stale.nShardGroups &&
-      source.sourceDeploymentID == stale.targetDeploymentID &&
       source.sourceContainerUUID != stale.targetContainerUUID &&
       uint16_t(intent.replacementDeploymentID >> 48) == stale.applicationID &&
       intent.replacementContainerUUID && intent.replacementContainerUUID != stale.targetContainerUUID &&
       prodigyIsSHA256HexDigest(intent.replacementPlanSHA256) &&
-      mothershipStatefulReseedLocalTransportBindingValid(intent.seedRouteUUID,
-          intent.targetGatewayMachineUUID, intent.sourceGatewayMachineUUID) && intent.seedGeneration;
+      mothershipStatefulReseedTransportValid(intent, remoteStage) && intent.seedGeneration;
 }
 
 static inline ProdigyStatefulStoreReseed mothershipStatefulReseedStagingQuery(const MothershipStatefulReseedIntent& intent) {
@@ -135,25 +161,104 @@ static inline ProdigyStatefulStoreReseed mothershipStatefulReseedRetirementQuery
   return query;
 }
 
+struct MothershipStatefulReseedDonor {
+  ProdigyStatefulStoreSourceCut source;
+  uint128_t seedRouteUUID = 0, targetGatewayMachineUUID = 0, sourceGatewayMachineUUID = 0;
+  bool operator==(const MothershipStatefulReseedDonor&) const = default;
+};
+template <typename S> static void serialize(S&& s, MothershipStatefulReseedDonor& value) {
+  s.object(value.source); s.value16b(value.seedRouteUUID);
+  s.value16b(value.targetGatewayMachineUUID); s.value16b(value.sourceGatewayMachineUUID);
+}
+static inline bool mothershipStatefulReseedDonorValid(const MothershipStatefulReseedDonor& value,
+                                                      const MothershipStatefulReseedIntent& intent) {
+  const bool local = mothershipStatefulReseedUsesLocalDonor(intent.stale, value.source);
+  return prodigyStatefulStoreSourceCutValid(value.source) && !value.source.response &&
+      !value.source.memberRequestUUID && value.source.action == ProdigyStatefulStoreSourceCutAction::prepare &&
+      value.source.operationUUID == intent.source.operationUUID && value.source.applicationID == intent.stale.applicationID &&
+      value.source.storeKind == intent.stale.storeKind && value.source.shardGroup == intent.stale.shardGroup &&
+      value.source.nShardGroups == intent.stale.nShardGroups && value.source.sourceContainerUUID != intent.stale.targetContainerUUID &&
+      (local ? mothershipStatefulReseedLocalTransportBindingValid(value.seedRouteUUID, value.targetGatewayMachineUUID, value.sourceGatewayMachineUUID) :
+               value.seedRouteUUID != 0 && value.targetGatewayMachineUUID != 0 && value.sourceGatewayMachineUUID != 0);
+}
+
+struct MothershipStatefulReseedDonorEvidence {
+  ProdigyStatefulStoreSourceCut cut = {.protocolVersion = 0};
+  uint128_t pairingID = 0;
+  uint64_t leaseGeneration = 0;
+};
+template <typename S> static void serialize(S&& s, MothershipStatefulReseedDonorEvidence& value) { s.object(value.cut); s.value16b(value.pairingID); s.value8b(value.leaseGeneration); }
+
 struct MothershipStatefulReseedRecord {
+  static constexpr uint32_t donorManifestVersion = 1;
+  static constexpr uint32_t donorEvidenceVersion = 2;
   MothershipStatefulReseedIntent intent;
   ProdigyStatefulStoreSourceCut cut = {.protocolVersion = 0};
   bool authorityDispatched = false;
   ProdigyStatefulStoreReceipt receipt = {.protocolVersion = 0};
   bool retirementConfirmed = false;
+  uint32_t manifestVersion = 0;
+  Vector<MothershipStatefulReseedDonor> donors;
+  Vector<MothershipStatefulReseedDonorEvidence> donorEvidence;
 };
 
 template <typename S> static void serialize(S&& s, MothershipStatefulReseedRecord& value) {
-  s.object(value.intent);
-  s.object(value.cut);
-  s.value1b(value.authorityDispatched);
-  s.object(value.receipt);
-  s.value1b(value.retirementConfirmed);
+  s.object(value.intent); s.object(value.cut); s.value1b(value.authorityDispatched);
+  s.object(value.receipt); s.value1b(value.retirementConfirmed);
+  s.value4b(value.manifestVersion);
+  if (value.manifestVersion == MothershipStatefulReseedRecord::donorManifestVersion ||
+      value.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion) s.container(value.donors, 64);
+  if (value.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion) s.container(value.donorEvidence, 64);
+}
+
+struct MothershipStatefulReseedRecordLegacy {
+  MothershipStatefulReseedIntent intent; ProdigyStatefulStoreSourceCut cut = {.protocolVersion = 0};
+  bool authorityDispatched = false; ProdigyStatefulStoreReceipt receipt = {.protocolVersion = 0}; bool retirementConfirmed = false;
+};
+template <typename S> static void serialize(S&& s, MothershipStatefulReseedRecordLegacy& value) {
+  s.object(value.intent); s.object(value.cut); s.value1b(value.authorityDispatched); s.object(value.receipt); s.value1b(value.retirementConfirmed);
+}
+
+template <typename Qualifies>
+static inline bool mothershipStatefulReseedSelectAuthorizedDonor(
+    const MothershipStatefulReseedRecord& record, Qualifies&& qualifies, MothershipStatefulReseedDonor& selected)
+{
+  Vector<MothershipStatefulReseedDonor> candidates;
+  if (record.manifestVersion == MothershipStatefulReseedRecord::donorManifestVersion || record.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion) candidates = record.donors;
+  else candidates.push_back({record.intent.source, record.intent.seedRouteUUID,
+                             record.intent.targetGatewayMachineUUID, record.intent.sourceGatewayMachineUUID});
+  for (const bool local : {true, false})
+    for (const auto& candidate : candidates)
+      if (mothershipStatefulReseedUsesLocalDonor(record.intent.stale, candidate.source) == local && qualifies(candidate)) {
+        selected = candidate; return true;
+      }
+  return false;
 }
 
 static inline bool mothershipStatefulReseedAuthority(const MothershipStatefulReseedRecord& record,
                                                      ProdigyStatefulStoreSeedAuthority& authority) {
   const auto& intent = record.intent;
+  if (record.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion) {
+    if (record.donors.empty() || record.donors.size() != record.donorEvidence.size()) return false;
+    const auto& first = record.donors[0]; const auto& firstEvidence = record.donorEvidence[0];
+    auto firstRequest = first.source; firstRequest.protocolVersion = ProdigyStatefulStoreSourceCut::manifestVersion; firstRequest.memberRequestUUID = firstEvidence.cut.memberRequestUUID;
+    if (!firstEvidence.pairingID || !firstEvidence.cut.ready || firstEvidence.cut.protocolVersion != ProdigyStatefulStoreSourceCut::manifestVersion ||
+        !prodigyStatefulStoreSourceCutResponseMatches(firstRequest, firstEvidence.cut)) return false;
+    authority = {}; authority.protocolVersion = ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
+    authority.authorityGeneration = authority.seedGeneration = intent.seedGeneration;
+    authority.operationUUID = authority.sourceBaselineOperationUUID = first.source.operationUUID;
+    authority.sourceRequestUUID = first.source.requestUUID; authority.sourceMemberRequestUUID = firstEvidence.cut.memberRequestUUID;
+    authority.targetClusterUUID = intent.stale.targetClusterUUID; authority.targetDeploymentID = intent.replacementDeploymentID; authority.targetContainerUUID = intent.replacementContainerUUID;
+    authority.sourceClusterUUID = first.source.sourceClusterUUID; authority.sourceDeploymentID = first.source.sourceDeploymentID; authority.sourceContainerUUID = first.source.sourceContainerUUID;
+    authority.applicationID = first.source.applicationID; authority.storeKind = first.source.storeKind; authority.shardGroup = first.source.shardGroup; authority.nShardGroups = first.source.nShardGroups;
+    authority.seedRouteUUID = first.seedRouteUUID; authority.cutUUID = firstEvidence.cut.cutUUID; authority.cutGeneration = firstEvidence.cut.cutGeneration; authority.sourceCutScope = firstEvidence.cut.scope; authority.retainUntilMilliseconds = firstEvidence.cut.retainUntilMilliseconds;
+    authority.fixtureSHA256 = authority.sourceContentWatermarkSHA256 = firstEvidence.cut.contentSHA256; authority.sourceCatchupWatermarkSHA256 = firstEvidence.cut.headsSHA256; authority.manifestSHA256 = firstEvidence.cut.manifestSHA256;
+    uint32_t offset = 0; const uint32_t count = record.donors.size();
+    for (uint32_t index = 0; index < count; ++index) { const auto& donor = record.donors[index]; const auto& evidence = record.donorEvidence[index]; auto request = donor.source; request.protocolVersion = ProdigyStatefulStoreSourceCut::manifestVersion; request.memberRequestUUID = evidence.cut.memberRequestUUID;
+      if (!evidence.pairingID || !evidence.cut.ready || evidence.cut.protocolVersion != ProdigyStatefulStoreSourceCut::manifestVersion || !prodigyStatefulStoreSourceCutResponseMatches(request, evidence.cut) || evidence.cut.manifestSHA256 != authority.manifestSHA256 || evidence.cut.retainUntilMilliseconds != authority.retainUntilMilliseconds) return false;
+      ProdigyStatefulStoreSeedCandidateAuthorization candidate = {}; candidate.sourceClusterUUID = donor.source.sourceClusterUUID; candidate.sourceDeploymentID = donor.source.sourceDeploymentID; candidate.sourceContainerUUID = donor.source.sourceContainerUUID; candidate.seedRouteUUID = donor.seedRouteUUID; candidate.targetGatewayMachineUUID = donor.targetGatewayMachineUUID; candidate.sourceGatewayMachineUUID = donor.sourceGatewayMachineUUID; candidate.pairingID = evidence.pairingID; candidate.sourceRequestUUID = donor.source.requestUUID; candidate.sourceMemberRequestUUID = evidence.cut.memberRequestUUID; candidate.cutUUID = evidence.cut.cutUUID; candidate.cutGeneration = evidence.cut.cutGeneration; candidate.leaseGeneration = evidence.leaseGeneration; candidate.firstRange = offset; candidate.rangeCount = (ProdigyStatefulStoreSeedCandidateAuthorization::normalizedRangeCount / count) + (index < ProdigyStatefulStoreSeedCandidateAuthorization::normalizedRangeCount % count); offset += candidate.rangeCount; authority.candidateAuthorizations.push_back(std::move(candidate)); }
+    return prodigyStatefulStoreSeedAuthorityValid(authority);
+  }
   const auto& cut = record.cut;
   auto request = intent.source;
   request.memberRequestUUID = cut.memberRequestUUID;
@@ -185,7 +290,33 @@ static inline bool mothershipStatefulReseedAuthority(const MothershipStatefulRes
 }
 
 static inline bool mothershipStatefulReseedRecordValid(const MothershipStatefulReseedRecord& value) {
-  if (!mothershipStatefulReseedIntentValid(value.intent)) return false;
+  if (!mothershipStatefulReseedIntentValid(value.intent, value.manifestVersion != 0) ||
+      (value.manifestVersion != 0 && value.manifestVersion != MothershipStatefulReseedRecord::donorManifestVersion &&
+       value.manifestVersion != MothershipStatefulReseedRecord::donorEvidenceVersion)) return false;
+  if (value.manifestVersion == MothershipStatefulReseedRecord::donorManifestVersion ||
+      value.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion) {
+    if (value.donors.empty() || value.donors.size() > 64) return false;
+    bytell_hash_set<uint128_t> identities;
+    for (const auto& donor : value.donors)
+      if (!mothershipStatefulReseedDonorValid(donor, value.intent) || !identities.insert(donor.source.sourceContainerUUID).second) return false;
+  } else if (!value.donors.empty() || !value.donorEvidence.empty()) return false;
+  if (value.manifestVersion != MothershipStatefulReseedRecord::donorEvidenceVersion && !value.donorEvidence.empty()) return false;
+  if (value.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion) {
+    if (value.donorEvidence.size() != value.donors.size()) return false;
+    String manifest;
+    for (uint32_t index = 0; index < value.donors.size(); ++index) {
+      auto request = value.donors[index].source; const auto& evidence = value.donorEvidence[index];
+      request.protocolVersion = ProdigyStatefulStoreSourceCut::manifestVersion; request.memberRequestUUID = evidence.cut.memberRequestUUID;
+      if (!evidence.pairingID ||
+          (mothershipStatefulReseedUsesLocalDonor(value.intent.stale, value.donors[index].source)
+             ? evidence.leaseGeneration != 0 : evidence.leaseGeneration == 0)) return false;
+      if (!evidence.cut.protocolVersion) continue;
+      if (!evidence.cut.ready || evidence.cut.protocolVersion != ProdigyStatefulStoreSourceCut::manifestVersion ||
+          !prodigyStatefulStoreSourceCutResponseMatches(request, evidence.cut) ||
+          (!manifest.empty() && evidence.cut.manifestSHA256 != manifest)) return false;
+      manifest = evidence.cut.manifestSHA256;
+    }
+  }
   if (!value.cut.protocolVersion) return !value.authorityDispatched && !value.receipt.protocolVersion && !value.retirementConfirmed;
   ProdigyStatefulStoreSeedAuthority authority;
   return mothershipStatefulReseedAuthority(value, authority) &&

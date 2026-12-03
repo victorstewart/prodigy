@@ -289,8 +289,10 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case MothershipTopic::statefulStoreReseed:
       return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
+    case MothershipTopic::statefulStoreSeedPairingPreflight:
+      return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
     case MothershipTopic::applyNametagAllMastersSeedAuthority:
-      return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
+      return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
     case MothershipTopic::nametagQualification:
     case MothershipTopic::crossClusterPathFault:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
@@ -794,6 +796,7 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
     case NeuronTopic::nametagQualificationSeedFault:
     case NeuronTopic::statefulStoreSourceCut:
     case NeuronTopic::statefulDataAuthority:
+    case NeuronTopic::statefulLocalTopologyHandoff:
       {
         uint128_t containerUUID = 0;
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
@@ -1112,11 +1115,16 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
             consumeVariableBounded(cursor, terminal, ProdigyCousinSessionMaximumBytes) && cursor == terminal;
       }
     case NeuronTopic::statefulStoreProofRecovery:
-    case NeuronTopic::statefulStoreSeedAuthority:
       {
         uint128_t containerUUID = 0;
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
             consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
+      }
+    case NeuronTopic::statefulStoreSeedAuthority:
+      {
+        uint128_t containerUUID = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+            consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
       }
     case NeuronTopic::crossClusterPrivateBGPSecretDelivery:
       {
@@ -1154,6 +1162,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     case NeuronTopic::nametagQualificationSeedFault:
     case NeuronTopic::statefulStoreSourceCut:
     case NeuronTopic::statefulDataAuthority:
+    case NeuronTopic::statefulLocalTopologyHandoff:
       {
         uint128_t containerUUID = 0;
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
@@ -1502,11 +1511,13 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
     case ContainerTopic::nametagQualificationSeedFault:
     case ContainerTopic::statefulStoreSourceCut:
     case ContainerTopic::statefulDataAuthority:
+    case ContainerTopic::statefulLocalTopologyHandoff:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreReceipt:
     case ContainerTopic::statefulStoreProofRecovery:
-    case ContainerTopic::statefulStoreSeedAuthority:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
+    case ContainerTopic::statefulStoreSeedAuthority:
+      return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
     case ContainerTopic::cousinSessionRequest:
     case ContainerTopic::cousinSessionAck:
     case ContainerTopic::nametagSourceBaseline:
@@ -1576,9 +1587,10 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
     case ContainerTopic::nametagQualificationSeedFault:
     case ContainerTopic::statefulStoreSourceCut:
     case ContainerTopic::statefulDataAuthority:
+    case ContainerTopic::statefulLocalTopologyHandoff:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreSeedAuthority:
-      return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
+      return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
     case ContainerTopic::cousinSessionCommand:
     case ContainerTopic::app6TruthMeshReceipt:
     case ContainerTopic::statefulStoreReceipt:

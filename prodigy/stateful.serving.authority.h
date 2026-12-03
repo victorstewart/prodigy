@@ -74,6 +74,16 @@ static inline bool prodigyStatefulServingRuntimeDigest(
   return valid;
 }
 
+// Green members establish live sibling and seed pairings while this cut is
+// retained. Pairing state has its own authentication and lifetime checks.
+static inline bool prodigyStatefulSourceCutIncarnationDigest(
+    BrainReplicatedContainerRuntimeState& state, String& digest)
+{
+  state.plan.advertisementPairings.clear();
+  state.plan.subscriptionPairings.clear();
+  return prodigyStatefulServingRuntimeDigest(state, digest);
+}
+
 // Desired writer permission is not an application activation acknowledgement.
 // The existing serving package seals that observation before discovery may
 // expose its desired client advertisement. Legacy/source serving is unchanged.
@@ -108,10 +118,30 @@ static inline bool prodigyStatefulServingOwnershipReadyReceiptsValid(const Prodi
   return true;
 }
 
+// The terminal serving package replaces a handoff only when it names every
+// activated target in that shard. Both records are persisted in one transaction.
+static inline bool prodigyStatefulServingCompletesHandoff(const ProdigyStatefulServingAuthority& serving,
+                                                          const StatefulLocalTopologyHandoffAuthority& handoff)
+{
+  if (serving.phase != StatefulWorkerTopologyUpgradePhase::none ||
+      handoff.phase != StatefulLocalTopologyHandoffPhase::targetActivated ||
+      serving.deploymentID != handoff.deploymentID || serving.operationID != handoff.operationUUID ||
+      serving.sourceEpoch != handoff.sourceTopologyEpoch || serving.targetEpoch != handoff.targetTopologyEpoch ||
+      !prodigyStatefulLocalTopologyHandoffAuthorityValid(handoff)) return false;
+  for (const auto& target : handoff.members) {
+    if (target.role != StatefulLocalTopologyHandoffMemberRole::target) continue;
+    if (std::none_of(serving.members.begin(), serving.members.end(), [&](const auto& member) {
+          return !member.isSource && member.shardGroup == handoff.shardGroup &&
+              member.containerUUID == target.containerUUID && member.machineUUID == target.machineUUID;
+        })) return false;
+  }
+  return true;
+}
+
 static inline bool prodigyValidateStatefulServingAuthority(
     const ProdigyStatefulServingAuthority& authority,
     const Vector<BrainReplicatedContainerRuntimeState>& payload,
-    uint64_t generation)
+    uint64_t generation, const Vector<ProdigyLocalTopologySiblingReplayMarker>& replayMarkers = {})
 {
   if (authority.deploymentID == 0 || authority.applicationID == 0 || authority.revision == 0 ||
       authority.revision > generation || authority.targetConfig.deploymentID() != authority.deploymentID ||
@@ -119,6 +149,10 @@ static inline bool prodigyValidateStatefulServingAuthority(
       uint8_t(authority.phase) > uint8_t(StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap)) return false;
   const bool application = authority.phase == StatefulWorkerTopologyUpgradePhase::applicationDataAuthority;
   const bool initial = authority.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap;
+  const ProdigyLocalTopologySiblingReplayMarker marker = {authority.deploymentID, authority.operationID,
+      authority.sourceEpoch, authority.targetEpoch};
+  const bool nativeReplay = !authority.allMasters && (authority.applicationID == 3 || authority.applicationID == 4) &&
+      std::find(replayMarkers.begin(), replayMarkers.end(), marker) != replayMarkers.end();
   const bool memberRepair = authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
   const bool bootstrap = authority.phase == StatefulWorkerTopologyUpgradePhase::allMastersSeedBootstrap || initial || memberRepair;
   if (memberRepair) {
@@ -269,7 +303,8 @@ static inline bool prodigyValidateStatefulServingAuthority(
       const auto mode = member->isSource
           ? (blue ? StatefulTopologyServingMode::drainOnly : StatefulTopologyServingMode::serve)
           : (blue ? StatefulTopologyServingMode::serve : StatefulTopologyServingMode::catchupOnly);
-      const auto bridge = blue ? StatefulTopologyBridgeMode::targetToSource : StatefulTopologyBridgeMode::sourceToTarget;
+      const auto bridge = nativeReplay ? StatefulTopologyBridgeMode::none :
+          (blue ? StatefulTopologyBridgeMode::targetToSource : StatefulTopologyBridgeMode::sourceToTarget);
       if (topology.servingMode != mode || topology.bridgeMode != bridge) return false;
     }
   }
@@ -325,12 +360,59 @@ static inline bool prodigyStatefulServingMemberReseedRetirementMatches(
       authority.members.size() == 1 && authority.members.front().containerUUID == replacementContainerUUID;
 }
 
+// Called for a new serving revision after validating the input package and its
+// original member digests. The retained reader must validate historical bytes as
+// they were sealed. A live bridge edge requires the ordinary pairing teardown.
+// `allPeersCapabilityAcknowledged` is the authoritative Brain-peer proof: it
+// must be computed from the current authenticated acknowledgement of every
+// serving peer, rather than inferred from container membership or discovery.
+static inline bool prodigyNormalizeSteadyStatefulBridgeSlots(
+    ProdigyStatefulServingAuthority& authority,
+    Vector<BrainReplicatedContainerRuntimeState>& payload,
+    bool historicalAuthorityValidated,
+    bool allPeersCapabilityAcknowledged,
+    bool replacementMaterialized)
+{
+  if (authority.phase != StatefulWorkerTopologyUpgradePhase::none) return true;
+  if (!historicalAuthorityValidated || !allPeersCapabilityAcknowledged || !replacementMaterialized ||
+      payload.size() != authority.members.size()) return false;
+  bytell_hash_set<uint128_t> materializedMembers;
+  for (const auto& state : payload)
+  {
+    const ContainerPlan& plan = state.plan;
+    if (!materializedMembers.insert(plan.uuid).second ||
+        std::find_if(authority.members.begin(), authority.members.end(), [&](const auto& value) {
+          return value.containerUUID == plan.uuid;
+        }) == authority.members.end()) return false;
+    const uint64_t reserved = MeshServices::constrainPrefixToGroup(
+        prodigyDefaultStatefulTopologyBridgePrefix(authority.applicationID), plan.shardGroup);
+    const uint64_t legacy = plan.statefulMeshRoles.topologyBridge;
+    if ((legacy != 0 && legacy != reserved) ||
+        !prodigyStatefulBridgeServicesAbsent(reserved, plan.advertisements, plan.subscriptions,
+            plan.advertisementPairings.map, plan.subscriptionPairings.map))
+      return false;
+  }
+
+  for (auto& state : payload)
+  {
+    if (state.plan.statefulMeshRoles.topologyBridge == 0) continue;
+    auto member = std::find_if(authority.members.begin(), authority.members.end(), [&](const auto& value) {
+      return value.containerUUID == state.plan.uuid;
+    });
+    if (member == authority.members.end()) return false;
+    state.plan.statefulMeshRoles.topologyBridge = 0;
+    if (!prodigyStatefulServingRuntimeDigest(state, member->planSHA256)) return false;
+  }
+  return true;
+}
+
 // The caller has selected a healthy member in this exact authority scope.
 // Change only its serving projection; data authority and sibling scopes stay
 // immutable. Application targets reuse the listener installed before readiness.
 static inline bool prodigyStatefulServingSelectClient(ProdigyStatefulServingAuthority& authority,
     Vector<BrainReplicatedContainerRuntimeState>& states, uint32_t shardGroup, uint128_t selectedUUID,
-    uint64_t legacyClientService = 0, uint16_t legacyClientPort = 0)
+    uint64_t legacyClientService = 0, uint16_t legacyClientPort = 0,
+    const Vector<ProdigyLocalTopologySiblingReplayMarker>& replayMarkers = {})
 {
   auto selected = std::find_if(authority.members.begin(), authority.members.end(), [&](const auto& member) {
     return member.shardGroup == shardGroup && member.containerUUID == selectedUUID;
@@ -356,13 +438,13 @@ static inline bool prodigyStatefulServingSelectClient(ProdigyStatefulServingAuth
         if (!prodigyStatefulServingRuntimeDigest(state, member.planSHA256)) return false;
       }
   }
-  return prodigyValidateStatefulServingAuthority(authority, states, authority.revision);
+  return prodigyValidateStatefulServingAuthority(authority, states, authority.revision, replayMarkers);
 }
 
 static inline bool prodigyValidateStatefulServingAuthorities(
     const Vector<ProdigyStatefulServingAuthority>& authorities,
     const Vector<BrainReplicatedContainerRuntimeState>& payload,
-    uint64_t generation)
+    uint64_t generation, const Vector<ProdigyLocalTopologySiblingReplayMarker>& replayMarkers = {})
 {
   bytell_hash_set<uint128_t> payloadUUIDs = {};
   for (const BrainReplicatedContainerRuntimeState& state : payload)
@@ -389,7 +471,7 @@ static inline bool prodigyValidateStatefulServingAuthorities(
       if (!covered.insert(state.plan.uuid).second) return false;
       states.push_back(state);
     }
-    if (!prodigyValidateStatefulServingAuthority(authority, states, generation)) return false;
+    if (!prodigyValidateStatefulServingAuthority(authority, states, generation, replayMarkers)) return false;
   }
   return covered.size() == payloadUUIDs.size();
 }

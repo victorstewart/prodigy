@@ -177,6 +177,33 @@ static void expectValidStateful(void)
   assert(bootstrap.plan.statefulMeshRoles.cousin == 0 && bootstrap.plan.statefulMeshRoles.sharding == 0);
 }
 
+static void expectDormantBridgeRecovery()
+{
+  const DeploymentPlan plan = deployment(true);
+  auto parameters = parametersFor(plan);
+  const auto bridge = StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).topologyBridge;
+  assert(bridge);
+  parameters.statefulMeshRoles.topologyBridge = bridge;
+  NeuronContainerBootstrap bootstrap;
+  String failure;
+  const auto recover = [&] {
+    return prodigyBuildRetainedContainerBootstrap(plan, parameters, machineFragment, datacenterFragment,
+        observedCreatedAtMs, bootstrap, &failure);
+  };
+  assert(recover());
+  assert(parameters.statefulMeshRoles.topologyBridge == bridge);
+  assert(bootstrap.plan.statefulMeshRoles.topologyBridge == bridge);
+
+  parameters.advertisementPairings.emplace(bridge, uint128_t(1), uint128_t(2), bridge);
+  assert(!recover());
+  parameters.advertisementPairings.map.clear();
+  parameters.subscriptionPairings.emplace(bridge, uint128_t(1), uint128_t(2), bridge, uint16_t(1234));
+  assert(!recover());
+  parameters.subscriptionPairings.map.clear();
+  parameters.statefulTopology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;
+  assert(!recover());
+}
+
 static void expectReplicaAndShardableRecovery()
 {
   DeploymentPlan plan=deployment(true);plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;plan.stateful.neverShard=false;
@@ -396,6 +423,7 @@ int main()
   expectRetainedGatewayRemainsInventoryOwnedAcrossControlReplacement();
   expectCompactStartupCPURecovery();
   expectReplicaAndShardableRecovery();
+  expectDormantBridgeRecovery();
   expectValidStateless();
   expectValidStateful();
 

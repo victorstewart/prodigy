@@ -30488,6 +30488,7 @@ static void testBrainReplicatedStatefulRuntimeRestoresDeclaredCardinality(TestSu
   deployment.plan = makeDeploymentPlan(62'123, 1);
   deployment.plan.isStateful = true;
   deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.config.nLogicalCores = 2;
   deployment.state = DeploymentState::none;
   brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
   brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
@@ -30520,6 +30521,10 @@ static void testBrainReplicatedStatefulRuntimeRestoresDeclaredCardinality(TestSu
   authority.members.push_back({runtimeState.plan.uuid, machine.uuid, 0});
   brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(authority);
   brain.statefulServingRuntimeStates.push_back(runtimeState);
+  auto& sealed = brain.statefulServingRuntimeStates.back().plan;
+  sealed.config.nLogicalCores = 4;
+  sealed.statefulTopology.workerCount = prodigyStatefulWorkerCountForLogicalCores(4);
+  brain.masterAuthorityRuntimeState.statefulServingAuthorities.back().targetConfig = sealed.config;
   brain.masterAuthorityRuntimeStateDurable = true;
   brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
 
@@ -30532,6 +30537,19 @@ static void testBrainReplicatedStatefulRuntimeRestoresDeclaredCardinality(TestSu
       BitseryEngine::deserializeSafe(replay.front(), bootstrap);
   suite.expect(deployment.nShardGroups == 3 && replayed && bootstrap.plan.nShardGroups == 3,
                "stateful replicated runtime restores declared cardinality for replay");
+
+  suite.expect(deployment.plan.config.nLogicalCores == 2 && replayed &&
+                 bootstrap.plan.config.nLogicalCores == 4 &&
+                 bootstrap.plan.statefulTopology.workerCount == 2,
+               "cold state upload replays durable worker geometry before deployment projection");
+  deployment.nShardGroups = 0;
+  suite.expect(brain.collectNeuronStateUploadBootstraps(&machine, replay) && replay.size() == 1 &&
+                 BitseryEngine::deserializeSafe(replay.front(), bootstrap) && bootstrap.plan.nShardGroups == 3,
+               "cold state upload replays durable shard cardinality before inventory recovery");
+  brain.masterAuthorityRuntimeStateDurable = false;
+  suite.expect(!brain.collectNeuronStateUploadBootstraps(&machine, replay),
+               "cold state upload refuses uncommitted serving geometry");
+  brain.masterAuthorityRuntimeStateDurable = true;
 
   // Positive local cardinality keeps the historical replay path unchanged;
   // recovery does not turn this zero-only repair into a sharding admission rule.

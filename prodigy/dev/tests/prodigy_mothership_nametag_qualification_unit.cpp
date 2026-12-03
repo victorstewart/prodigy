@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <iterator>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -12,6 +13,7 @@
 #include <enums/datacenter.h>
 #include <networking/message.h>
 #include <prodigy/cousin.session.h>
+#include "cross_cluster_fixture.h"
 
 static String digest(char value)
 {
@@ -644,6 +646,11 @@ static int testStatefulReseedRegistry()
   donor.shardGroup = 1; donor.nShardGroups = 3;
   donor.retainUntilMilliseconds = Time::now<TimeResolution::ms>() + 30'000;
   assert(mothershipStatefulReseedRecordValid(reseed));
+  auto missingCommitments = reseed;
+  missingCommitments.manifestVersion = MothershipStatefulReseedRecord::donorEvidenceVersion;
+  missingCommitments.donors.push_back({donor, 0, 0, 0});
+  assert(!mothershipStatefulReseedRecordValid(missingCommitments));
+
   auto localWithRoute = recovery; localWithRoute.seedRouteUUID = 0x31b;
   assert(!mothershipStatefulReseedIntentValid(localWithRoute));
   auto localSelfSeed = recovery; localSelfSeed.source.sourceContainerUUID = localSelfSeed.stale.targetContainerUUID;
@@ -651,6 +658,41 @@ static int testStatefulReseedRegistry()
   auto remote = recovery; remote.source.sourceClusterUUID = 0x318;
   remote.seedRouteUUID = 0x313; remote.targetGatewayMachineUUID = 0x314; remote.sourceGatewayMachineUUID = 0x315;
   assert(!mothershipStatefulReseedIntentValid(remote));
+  assert(mothershipStatefulReseedIntentValid(remote, true));
+  MothershipStatefulReseedRemoteStage remoteStage;
+  remoteStage.stale = remote.stale;
+  ++remoteStage.stale.targetContainerUUID;
+  remoteStage.source = remote.source;
+  remoteStage.routeUUID = remote.seedRouteUUID;
+  remoteStage.targetGatewayMachineUUID = remote.targetGatewayMachineUUID;
+  remoteStage.sourceGatewayMachineUUID = remote.sourceGatewayMachineUUID;
+  remoteStage.pairUUID = 0x401;
+  assert(registry->persistStatefulReseedRemoteStage(remoteStage, &failure));
+  auto changedRoute = remoteStage; ++changedRoute.pairUUID;
+  assert(!registry->persistStatefulReseedRemoteStage(changedRoute, &failure));
+  auto badShard = remoteStage; ++badShard.source.shardGroup;
+  assert(!mothershipStatefulReseedRemoteStageValid(badShard));
+  auto qualified = remoteStage;
+  qualified.replacementContainerUUID = 0x410;
+  qualified.sessionUUID = 0x411;
+  assert(!mothershipStatefulReseedRemoteStageValid(qualified));
+  qualified.sessionLeaseGeneration = 3;
+  assert(registry->persistStatefulReseedRemoteStage(qualified, &failure));
+  assert(registry->persistStatefulReseedRemoteStage(remoteStage, &failure));
+  auto changedSession = qualified; ++changedSession.sessionUUID;
+  assert(!registry->persistStatefulReseedRemoteStage(changedSession, &failure));
+  auto changedTarget = qualified; ++changedTarget.replacementContainerUUID;
+  assert(!registry->persistStatefulReseedRemoteStage(changedTarget, &failure));
+  bool remoteFound = false;
+  MothershipStatefulReseedRemoteStage restoredRemote;
+  assert(registry->loadStatefulReseedRemoteStage(remoteStage.stale.targetContainerUUID, restoredRemote, remoteFound, &failure) &&
+      remoteFound && restoredRemote.sessionUUID == qualified.sessionUUID &&
+      restoredRemote.sessionLeaseGeneration == qualified.sessionLeaseGeneration);
+  auto legacyGraph = recovery;
+  legacyGraph.stale.applicationID = 2; legacyGraph.stale.storeKind = DeploymentIdentityStoreKind::graph;
+  legacyGraph.stale.targetDeploymentID = (uint64_t(2) << 48) | 1; legacyGraph.replacementDeploymentID = legacyGraph.stale.targetDeploymentID;
+  legacyGraph.source.applicationID = 2; legacyGraph.source.storeKind = DeploymentIdentityStoreKind::graph; legacyGraph.source.sourceDeploymentID = legacyGraph.stale.targetDeploymentID;
+  assert(!mothershipStatefulReseedIntentValid(legacyGraph));
   MothershipStatefulReseedRecord localRecord; localRecord.intent = recovery;
   localRecord.cut = recovery.source; localRecord.cut.response = localRecord.cut.ready = true;
   localRecord.cut.memberRequestUUID = 0x31c; localRecord.cut.cutUUID = 0x31d; localRecord.cut.cutGeneration = 1;
@@ -683,6 +725,27 @@ static int testStatefulReseedRegistry()
   localReceipt.retainUntilMilliseconds = localAuthority.retainUntilMilliseconds;
   localReceipt.cutMaterialized = localReceipt.committedHeadsDominateCut = true;
   assert(prodigyStatefulStoreReceiptMatchesSourceCutAuthority(localReceipt, localAuthority));
+  auto routed = localAuthority;
+  routed.protocolVersion = ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
+  routed.manifestSHA256 = digest('d');
+  routed.sourceClusterUUID = 0xabc; routed.seedRouteUUID = 0x31f;
+  ProdigyStatefulStoreSeedCandidateAuthorization routedCandidate;
+  routedCandidate.sourceClusterUUID = routed.sourceClusterUUID; routedCandidate.sourceDeploymentID = routed.sourceDeploymentID;
+  routedCandidate.sourceContainerUUID = routed.sourceContainerUUID; routedCandidate.seedRouteUUID = routed.seedRouteUUID;
+  routedCandidate.sourceRequestUUID = routed.sourceRequestUUID; routedCandidate.sourceMemberRequestUUID = routed.sourceMemberRequestUUID;
+  routedCandidate.cutUUID = routed.cutUUID; routedCandidate.cutGeneration = routed.cutGeneration;
+  routedCandidate.firstRange = 0;
+  routedCandidate.rangeCount = routedCandidate.normalizedRangeCount; routedCandidate.targetGatewayMachineUUID = 20; routedCandidate.sourceGatewayMachineUUID = 21;
+  routedCandidate.pairingID = 22; routedCandidate.leaseGeneration = 23;
+  routed.candidateAuthorizations.push_back(routedCandidate);
+  auto routedReceipt = localReceipt;
+  routedReceipt.protocolVersion = ProdigyStatefulStoreReceipt::sourceCutVersion;
+  routedReceipt.seededFromClusterUUID = routed.sourceClusterUUID;
+  routedReceipt.seedRouteUUID = routed.seedRouteUUID;
+  routedReceipt.siblingSessionUUID = routedCandidate.pairingID; routedReceipt.siblingSessionGeneration = routedCandidate.leaseGeneration;
+  assert(prodigyStatefulStoreReceiptMatchesSourceCutAuthority(routedReceipt, routed));
+  routedReceipt.protocolVersion = ProdigyStatefulStoreReceipt::localSourceCutVersion;
+  assert(!prodigyStatefulStoreReceiptMatchesSourceCutAuthority(routedReceipt, routed));
   localReceipt.seedRouteUUID = 0x31f;
   assert(!prodigyStatefulStoreReceiptMatchesSourceCutAuthority(localReceipt, localAuthority));
   localReceipt.seedRouteUUID = 0;
@@ -2313,6 +2376,12 @@ int main(int argc, char **argv)
     assert(durable.persistNametagSeedSuccessorPlacementIntent(repair, resumedRepair, &failure));
     MothershipNametagSeedSuccessorPlacementIntent recovered = {};
     assert(durable.loadNametagSeedSuccessorPlacementIntent(repair.operationUUID, recovered, &failure));
+    std::set<uint128_t> routeSites;
+    for (const auto& item : plannedPlacement.routePlan) {
+      routeSites.insert(item.previousRoute.sourceClusterUUID);
+      routeSites.insert(item.previousRoute.destinationClusterUUID);
+    }
+    for (auto site : routeSites) assert(enableCrossClusterFixtureCluster(durable, site, failure));
     for (const auto& item : plannedPlacement.routePlan) {
       CousinRouteRecord recordedRoute = {}; CousinRouteApplyReceipt recordedReceipt = {}; bool resumedRoute = false;
       assert(durable.recordCousinRoute(item.previousRoute, recordedRoute, resumedRoute, &failure));
@@ -2464,6 +2533,8 @@ int main(int argc, char **argv)
     for (auto *receipt : {&binding.sourceReceipt, &binding.destinationReceipt})
       assert(cousinRouteAuthorizationDigest(binding.route, receipt->authorizationSHA256));
     CousinRouteRecord route = {};
+    assert(enableCrossClusterFixtureCluster(*registry, binding.route.sourceClusterUUID, failure));
+    assert(enableCrossClusterFixtureCluster(*registry, binding.route.destinationClusterUUID, failure));
     assert(registry->recordCousinRoute(binding.route, route, resumed, &failure));
     CousinRouteApplyReceipt receipt = {};
     assert(registry->recordCousinRouteApplyReceipt(binding.sourceReceipt, receipt, resumed, &failure));

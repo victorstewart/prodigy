@@ -1075,7 +1075,10 @@ wait_application_report()
          elapsed=$((now - started))
          if [[ "${current_ok}" == 1 && "${elapsed}" -ge "${deploy_report_floor_min_runtime_ms}" ]]
          then
-            [[ "${stable_since}" -gt 0 ]] || stable_since="${now}"
+            if [[ "${stable_since}" -eq 0 ]]; then
+               stable_since="${now}"
+               echo "APPLICATION_HOLD_START phase=${phase} elapsedMs=${elapsed} requiredMs=${deploy_report_success_hold_ms} peakDeployed=${peak_deployed}"
+            fi
             stable=$((now - stable_since))
             if [[ "${stable}" -ge "${deploy_report_success_hold_ms}" ]]
             then
@@ -1087,9 +1090,15 @@ wait_application_report()
                return 0
             fi
          else
+            if ((stable_since > 0)); then
+               echo "APPLICATION_HOLD_RESET phase=${phase} heldMs=$((now - stable_since)) healthy=${healthy} target=${target} deployed=${deployed} crashes=${crashes}"
+            fi
             stable_since=0
          fi
       else
+         if ((stable_since > 0)); then
+            echo "APPLICATION_HOLD_RESET phase=${phase} reason=missing-report"
+         fi
          # A missing observation breaks the continuous healthy hold window.
          stable_since=0
       fi

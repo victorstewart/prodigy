@@ -126,7 +126,9 @@ enum class MothershipTopic : uint16_t {
   commitGlobalSingleWriterMembership,
   globalSingleWriterPlacement,
   globalSingleWriterControl,
-  statefulStoreReseed
+  statefulStoreReseed,
+  // v7 local mesh-pair commitment preflight; request/response share one payload.
+  statefulStoreSeedPairingPreflight
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -421,7 +423,8 @@ enum class NeuronTopic : uint16_t {
   nametagQualificationSeedFault,
   nametagQualificationMachineBoot,
   globalSingleWriterControl,
-  statefulStoreReseed
+  statefulStoreReseed,
+  statefulLocalTopologyHandoff
 };
 
 enum class ContainerTopic : uint16_t {
@@ -464,7 +467,8 @@ enum class ContainerTopic : uint16_t {
   nametagQualificationReplay,
   nametagQualificationSeedFault,
   globalSingleWriterControl,
-  statefulStoreReseed
+  statefulStoreReseed,
+  statefulLocalTopologyHandoff
 };
 
 enum class PulseTopic : uint16_t {

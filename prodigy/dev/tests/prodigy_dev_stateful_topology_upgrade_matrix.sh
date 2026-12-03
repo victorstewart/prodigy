@@ -79,6 +79,23 @@ cleanup()
 }
 trap cleanup EXIT
 
+# The default payload qualifies controller scheduling. Supplying the native
+# Cold binary runs the same load/hold/fault assertions through the HSE path.
+topology_application=Nametag
+topology_application_id=6
+topology_metric=pingpong.requests
+native_cold=${PRODIGY_DEV_TOPOLOGY_COLD_BIN:-}
+native_harness_options=()
+if [[ -n "$native_cold" ]]; then
+   [[ -x "$native_cold" && -r "${NAMETAG_ROOT:?}/infrastructure/prodigy/dev/tests/discombobulator_container_packaging.sh" ]]
+   source "$NAMETAG_ROOT/infrastructure/prodigy/dev/tests/discombobulator_container_packaging.sh"
+   discombobulator_prepare "$tmpdir"
+   topology_application=Cold
+   topology_application_id=4
+   topology_metric=kv.battery.shardPressure
+   native_harness_options+=(--internal-transport-profile=aegis-x25519-v1 --require-brain-log-substring="nativeSiblingReplay=1")
+fi
+
 next_version_id()
 {
    local version_id=$(( ($(date +%s%N) & 281474976710655) ))
@@ -96,6 +113,17 @@ build_blob_with_binary()
    local version_id="$3"
    local project_dir="${tmpdir}/artifact-${app_id}-${version_id}"
    local discombobulator_file="${project_dir}/PingPong.DiscombobuFile"
+
+   if [[ -n "$native_cold" ]]; then
+      local soname arrow path rest
+      local -a libraries=()
+      while read -r soname arrow path rest; do
+         [[ "$arrow" == '=>' && "$path" == /* && "$soname" != */* ]] || continue
+         libraries+=("$(readlink -e "$path")" "/usr/lib/$soname")
+      done < <(ldd "$native_cold")
+      discombobulator_package_binary "$native_cold" /root/cold "$app_id" "$version_id" "$out_blob" "${libraries[@]}"
+      return
+   fi
 
    rm -rf "${project_dir}" >/dev/null 2>&1 || true
    mkdir -p "${project_dir}"
@@ -128,6 +156,12 @@ write_stateful_topology_upgrade_plan()
    local max_value="${6:-4}"
    local memory_mb="${7:-256}"
    local storage_mb="${8:-64}"
+   local filesystem_mb=64
+   if [[ -n "$native_cold" ]]; then
+      filesystem_mb=256
+      storage_mb=1024
+      memory_mb=1024
+   fi
 
    # This is the durable Mothership stateful-service identity layout used by
    # materializeReservedService(): application in bits 48..63, service slot
@@ -149,7 +183,7 @@ write_stateful_topology_upgrade_plan()
     "applicationID": ${app_id},
     "versionID": ${version_id},
     "architecture": "${target_arch}",
-    "filesystemMB": 64,
+    "filesystemMB": ${filesystem_mb},
     "storageMB": ${storage_mb},
     "memoryMB": ${memory_mb},
     "nLogicalCores": ${n_logical_cores},
@@ -176,7 +210,7 @@ write_stateful_topology_upgrade_plan()
   },
   "verticalScalers": [
     {
-      "name": "pingpong.requests",
+      "name": "${topology_metric}",
       "resource": "ScalingDimension::cpu",
       "increment": ${increment},
       "maxValue": ${max_value},
@@ -219,11 +253,16 @@ run_case()
    total_cases=$((total_cases + 1))
    echo "=== STATEFUL_TOPOLOGY_CASE ${case_name} ==="
 
+   local case_timeout=420
+   if [[ -n "$native_cold" && "$case_name" == stateful_repeated_topology_raise_soak ]]; then
+      # The native store must complete both cutovers before the five-minute hold.
+      case_timeout=900
+   fi
    if PRODIGY_AUTOSCALE_TRACE=1 \
       PRODIGY_STATEFUL_TOPOLOGY_ROLLBACK_WINDOW_SECONDS=0 \
       PRODIGY_DEV_REQUIRE_BRAIN_LOG_ATTEMPTS=240 \
-      timeout --preserve-status -k 8s "${PRODIGY_DEV_STATEFUL_TOPOLOGY_CASE_TIMEOUT_SECONDS:-420}s" \
-      "${HARNESS}" "${PRODIGY_BIN}" "$@"
+      timeout --preserve-status -k 8s "${PRODIGY_DEV_STATEFUL_TOPOLOGY_CASE_TIMEOUT_SECONDS:-${case_timeout}}s" \
+      "${HARNESS}" "${PRODIGY_BIN}" "$@" "${native_harness_options[@]}"
    then
       echo "STATEFUL_TOPOLOGY_CASE_PASS ${case_name}"
       return
@@ -238,7 +277,7 @@ run_case()
    fi
 }
 
-build_case_artifacts "even_worker_raise" 6 2 2 4
+build_case_artifacts "even_worker_raise" "$topology_application_id" 2 2 4
 run_case "stateful_vertical_core_raise_blue_green_cutover" \
    --brains=3 \
    --test-machine-logical-cores=32 \
@@ -248,7 +287,7 @@ run_case "stateful_vertical_core_raise_blue_green_cutover" \
    --mothership-autoscale-interval-seconds=3 \
    --deploy-plan-json="${case_plan_json}" \
    --deploy-container-zstd="${case_container_blob}" \
-   --deploy-report-application="Nametag" \
+   --deploy-report-application="$topology_application" \
    --deploy-report-version-id="${case_version_id}" \
    --deploy-report-attempts=800 \
    --deploy-report-min-healthy=3 \
@@ -261,14 +300,14 @@ run_case "stateful_vertical_core_raise_blue_green_cutover" \
    --deploy-report-max-crashes-max=0 \
    --deploy-report-runtime-cores-min=2 \
    --deploy-report-runtime-cores-max-min=4 \
-   --deploy-report-require-scaler="pingpong.requests" \
+   --deploy-report-require-scaler="$topology_metric" \
    --deploy-report-require-scaler-value-min=1 \
    --deploy-skip-probe=1 \
    --require-brain-log-substring="stateful topology upgrade arm" \
    --require-brain-log-substring="autoscale topologyCutover" \
    --require-brain-log-substring="cores=2->4 workers=1->2"
 
-build_case_artifacts "odd_worker_raise" 6 3 2 5
+build_case_artifacts "odd_worker_raise" "$topology_application_id" 3 2 5
 run_case "stateful_odd_core_raise_blue_green_cutover" \
    --brains=3 \
    --test-machine-logical-cores=32 \
@@ -278,7 +317,7 @@ run_case "stateful_odd_core_raise_blue_green_cutover" \
    --mothership-autoscale-interval-seconds=3 \
    --deploy-plan-json="${case_plan_json}" \
    --deploy-container-zstd="${case_container_blob}" \
-   --deploy-report-application="Nametag" \
+   --deploy-report-application="$topology_application" \
    --deploy-report-version-id="${case_version_id}" \
    --deploy-report-attempts=800 \
    --deploy-report-min-healthy=3 \
@@ -291,14 +330,14 @@ run_case "stateful_odd_core_raise_blue_green_cutover" \
    --deploy-report-max-crashes-max=0 \
    --deploy-report-runtime-cores-min=3 \
    --deploy-report-runtime-cores-max-min=5 \
-   --deploy-report-require-scaler="pingpong.requests" \
+   --deploy-report-require-scaler="$topology_metric" \
    --deploy-report-require-scaler-value-min=1 \
    --deploy-skip-probe=1 \
    --require-brain-log-substring="stateful topology upgrade arm" \
    --require-brain-log-substring="autoscale topologyCutover" \
    --require-brain-log-substring="cores=3->5 workers=1->3"
 
-build_case_artifacts "topology_crash_recovery" 6 2 2 4
+build_case_artifacts "topology_crash_recovery" "$topology_application_id" 2 2 4
 run_case "stateful_topology_upgrade_crash_recovery" \
    --brains=3 \
    --test-machine-logical-cores=32 \
@@ -315,7 +354,7 @@ run_case "stateful_topology_upgrade_crash_recovery" \
    --mothership-autoscale-interval-seconds=3 \
    --deploy-plan-json="${case_plan_json}" \
    --deploy-container-zstd="${case_container_blob}" \
-   --deploy-report-application="Nametag" \
+   --deploy-report-application="$topology_application" \
    --deploy-report-version-id="${case_version_id}" \
    --deploy-report-attempts=900 \
    --deploy-report-min-healthy=3 \
@@ -327,13 +366,13 @@ run_case "stateful_topology_upgrade_crash_recovery" \
    --deploy-report-final-deployed-max=3 \
    --deploy-report-runtime-cores-min=2 \
    --deploy-report-runtime-cores-max-min=4 \
-   --deploy-report-require-scaler="pingpong.requests" \
+   --deploy-report-require-scaler="$topology_metric" \
    --deploy-report-require-scaler-value-min=1 \
    --deploy-skip-probe=1 \
    --require-brain-log-substring="stateful topology upgrade arm" \
    --require-brain-log-substring="autoscale topologyCutover"
 
-build_case_artifacts "repeated_odd_soak" 6 1 2 5
+build_case_artifacts "repeated_odd_soak" "$topology_application_id" 1 2 5
 run_case "stateful_repeated_topology_raise_soak" \
    --deploy-report-success-hold-ms=300000 \
    --brains=3 \
@@ -344,9 +383,9 @@ run_case "stateful_repeated_topology_raise_soak" \
    --mothership-autoscale-interval-seconds=3 \
    --deploy-plan-json="${case_plan_json}" \
    --deploy-container-zstd="${case_container_blob}" \
-   --deploy-report-application="Nametag" \
+   --deploy-report-application="$topology_application" \
    --deploy-report-version-id="${case_version_id}" \
-   --deploy-report-attempts=1200 \
+   --deploy-report-attempts=3000 \
    --deploy-report-min-healthy=3 \
    --deploy-report-final-healthy-min=3 \
    --deploy-report-final-healthy-max=3 \
@@ -357,7 +396,7 @@ run_case "stateful_repeated_topology_raise_soak" \
    --deploy-report-max-crashes-max=0 \
    --deploy-report-runtime-cores-min=1 \
    --deploy-report-runtime-cores-max-min=5 \
-   --deploy-report-require-scaler="pingpong.requests" \
+   --deploy-report-require-scaler="$topology_metric" \
    --deploy-report-require-scaler-value-min=1 \
    --deploy-skip-probe=1 \
    --require-brain-log-substring="stateful topology upgrade arm" \
