@@ -91,7 +91,11 @@ for public_root in prodigy switchboard macros enums services; do
     cp "${source_file}" "${destination}"
   done < <(find "${repo_root}/${public_root}" -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.clang' \) -not -path '*/target/*' -print0)
 done
-cp "${repo_root}/pinger.h" "${source_root}/pinger.h"
+public_files=(pinger.h ebpf/common/structs.h networking/bgp.h)
+for public_file in "${public_files[@]}"; do
+  mkdir -p "$(dirname "${source_root}/${public_file}")"
+  cp "${repo_root}/${public_file}" "${source_root}/${public_file}"
+done
 
 noise_root="${repo_root}/prodigy/crypto/noise"
 noise_stage="${source_root}/prodigy/crypto/noise"
@@ -143,6 +147,12 @@ if ! grep -q '^source-root/prodigy/crypto/noise/vendor/registry/' "${archive_mem
   echo "package-source-dependency: archive is missing the locked Noise registry closure." >&2
   exit 1
 fi
+for public_file in "${public_files[@]}"; do
+  grep -Fxq "source-root/${public_file}" "${archive_members}" || {
+    echo "package-source-dependency: archive is missing ${public_file}." >&2
+    exit 1
+  }
+done
 archive_sha256="$(sha256sum "${archive}" | awk '{print $1}')"
 
 cat > "${depofile}" <<EOF
@@ -164,7 +174,11 @@ STAGE_TREE SOURCE switchboard include/switchboard
 STAGE_TREE SOURCE macros include/macros
 STAGE_TREE SOURCE enums include/enums
 STAGE_TREE SOURCE services include/services
-STAGE_FILE SOURCE pinger.h include/pinger.h
+EOF
+for public_file in "${public_files[@]}"; do
+  printf 'STAGE_FILE SOURCE %s include/%s\n' "${public_file}" "${public_file}" >> "${depofile}"
+done
+cat >> "${depofile}" <<EOF
 TARGET prodigy::noise STATIC lib/libprodigy_noise.a
 TARGET prodigy::prodigy INTERFACE include
 LINK prodigy::prodigy prodigy::noise basics::basics dl

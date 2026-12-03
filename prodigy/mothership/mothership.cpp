@@ -22720,13 +22720,7 @@ LOCAL_RUNTIME
       if (!resumed) {
         MothershipStatefulReseedStageRecord staged; bool stagedFound = false;
         if (!registry.loadStatefulReseedStage(intent.stale.targetContainerUUID, staged, stagedFound, &failure)) return false;
-        durableStage = stagedFound && staged.replacementContainerUUID == intent.replacementContainerUUID &&
-            staged.intent.stale == intent.stale && staged.intent.source == intent.source &&
-            staged.intent.replacementDeploymentID == intent.replacementDeploymentID &&
-            staged.intent.replacementPlanSHA256 == intent.replacementPlanSHA256 &&
-            staged.intent.seedRouteUUID == intent.seedRouteUUID &&
-            staged.intent.targetGatewayMachineUUID == intent.targetGatewayMachineUUID &&
-            staged.intent.sourceGatewayMachineUUID == intent.sourceGatewayMachineUUID && staged.intent.seedGeneration == intent.seedGeneration;
+        durableStage = stagedFound && mothershipStatefulReseedStageMatchesIntent(staged, intent);
       }
     }
     const bool remote = !mothershipStatefulReseedUsesLocalDonor(intent.stale, intent.source);
@@ -22745,8 +22739,7 @@ LOCAL_RUNTIME
           !attestRemoteReseedSession(remoteStage, target, source, failure))) return false;
     }
     const auto now = Time::now<TimeResolution::ms>();
-    if (!resumed && (intent.source.retainUntilMilliseconds <= now ||
-        intent.source.retainUntilMilliseconds - now > 3'600'000)) {
+    if (!resumed && !mothershipStatefulReseedDeadlineValid(intent.source.retainUntilMilliseconds, now)) {
       failure.assign("new reseed requires a source-cut deadline within the next hour"_ctv);
       return false;
     }
@@ -23090,22 +23083,33 @@ LOCAL_RUNTIME
       MothershipStatefulReseedStageRecord stored; bool found = false;
       if (!registry.loadStatefulReseedStage(intent.stale.targetContainerUUID, stored, found, &failure)) return false;
       if (found && stored.replacementContainerUUID != 0) {
-        if (!(stored.intent.stale == intent.stale) || !(stored.intent.source == intent.source) ||
-            stored.intent.seedRouteUUID != intent.seedRouteUUID ||
-            stored.intent.targetGatewayMachineUUID != intent.targetGatewayMachineUUID ||
-            stored.intent.sourceGatewayMachineUUID != intent.sourceGatewayMachineUUID || stored.intent.seedGeneration != intent.seedGeneration) {
-          failure.assign("reseed staging conflicts with its durable binding"_ctv); return false;
-        }
         if (remote) {
+          if (!(stored.intent.stale == intent.stale) || !(stored.intent.source == intent.source) ||
+              stored.intent.seedRouteUUID != intent.seedRouteUUID ||
+              stored.intent.targetGatewayMachineUUID != intent.targetGatewayMachineUUID ||
+              stored.intent.sourceGatewayMachineUUID != intent.sourceGatewayMachineUUID || stored.intent.seedGeneration != intent.seedGeneration) {
+            failure.assign("reseed staging conflicts with its durable binding"_ctv); return false;
+          }
           bool bound = false;
           if (!registry.loadStatefulReseedRemoteStage(intent.stale.targetContainerUUID, remoteStage, bound, &failure) ||
               !bound || !remoteStage.sessionUUID) return false;
+          record = std::move(stored); restored = true;
+        } else {
+          intent.replacementPlan = std::move(stored.intent.replacementPlan);
+          intent.replacementPlanSHA256 = std::move(stored.intent.replacementPlanSHA256);
+          bool resumed = false;
+          if (!registry.persistStatefulReseedStage(record, resumed, &failure) || !record.replacementContainerUUID) return false;
+          restored = true;
         }
-        record = std::move(stored); restored = true;
       }
     }
     if (restored) return !remote || (validateRemoteReseedRoute(remoteStage, failure) &&
         attestRemoteReseedSession(remoteStage, target, source, failure));
+    if (!remote && !mothershipStatefulReseedDeadlineValid(intent.source.retainUntilMilliseconds,
+                                                        Time::now<TimeResolution::ms>())) {
+      failure.assign("reseed staging requires a source-cut deadline within the next hour"_ctv);
+      return false;
+    }
     // Do not quarantine or admit a target until the exact donor is currently
     // serving.  A stale or wrong donor must have no target-side effect.
     if (!validateStatefulReseedDonor(source, intent.source, failure)) return false;
@@ -23212,14 +23216,26 @@ LOCAL_RUNTIME
       bound.replacementPlanSHA256 = record.intent.replacementPlanSHA256;
       bound.seedRouteUUID = record.intent.seedRouteUUID; bound.targetGatewayMachineUUID = record.intent.targetGatewayMachineUUID;
       bound.sourceGatewayMachineUUID = record.intent.sourceGatewayMachineUUID; bound.seedGeneration = record.intent.seedGeneration;
-      String encoded; valid = mothershipStatefulReseedIntentValid(bound, record.intent.seedRouteUUID != 0) && BitseryEngine::serialize(encoded, bound) &&
-          ContainerStore::atomicWriteRuntimeFile(String(argv[1]), encoded, &failure);
-      if (valid) basics_log("stageStatefulReseedReplacement held container=%016llx%016llx deployment=%llu\n",
-          (unsigned long long)(record.replacementContainerUUID >> 64), (unsigned long long)record.replacementContainerUUID,
-          (unsigned long long)record.intent.replacementDeploymentID);
+      String encoded;
+      if (!mothershipStatefulReseedIntentValid(bound, record.intent.seedRouteUUID != 0)) {
+        failure.assign("staged replacement has an invalid bound reseed intent"_ctv);
+        valid = false;
+      } else if (!BitseryEngine::serialize(encoded, bound)) {
+        failure.assign("failed to encode bound reseed intent"_ctv);
+        valid = false;
+      } else {
+        valid = ContainerStore::atomicWriteRuntimeFile(String(argv[1]), encoded, &failure);
+      }
+      if (valid) {
+        basics_log("stageStatefulReseedReplacement held container=%016llx%016llx deployment=%llu\n",
+            (unsigned long long)(record.replacementContainerUUID >> 64), (unsigned long long)record.replacementContainerUUID,
+            (unsigned long long)record.intent.replacementDeploymentID);
+        return;
+      }
     }
-    else { if (failure.empty()) failure.assign("reseed staging requires an exact typed intent and authenticated quarantine"_ctv);
-      basics_log("stageStatefulReseedReplacement failed: %s\n", failure.c_str()); exit(EXIT_FAILURE); }
+    if (failure.empty()) failure.assign("reseed staging requires an exact typed intent and authenticated quarantine"_ctv);
+    basics_log("stageStatefulReseedReplacement failed: %s\n", failure.c_str());
+    exit(EXIT_FAILURE);
   }
 
   void runNametagAllMasters(int argc, char *argv[])

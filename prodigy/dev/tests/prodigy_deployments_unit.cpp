@@ -5191,17 +5191,17 @@ int main(void)
     String reconstructedEmptyDirectNoMountFailure = {};
     const bool recoveredEmptyDirect = ContainerManagerStorageTestAccess::prepare(
         &reconstructedEmptyDirectNoMount, &reconstructedEmptyDirectNoMountFailure, true);
-    Container malformedMarkerDirectNoMount = retainedNoMount(uint128_t(0xC029));
-    malformedMarkerDirectNoMount.plan.config.storageMB = 512;
-    String malformedMarkerDirectNoMountFailure = {};
-    const bool rejectedMalformedMarker = !ContainerManagerStorageTestAccess::prepare(
-        &malformedMarkerDirectNoMount, &malformedMarkerDirectNoMountFailure, true);
+    Container resizedDirectNoMount = retainedNoMount(uint128_t(0xC029));
+    resizedDirectNoMount.plan.config.storageMB = 512;
+    String resizedDirectNoMountFailure = {};
+    const bool recoveredResizedDirect = ContainerManagerStorageTestAccess::prepare(
+        &resizedDirectNoMount, &resizedDirectNoMountFailure, true);
     Container reconstructedDataDirectNoMount = retainedNoMount(uint128_t(0xC029));
     String reconstructedDataDirectNoMountFailure = {};
     suite.expect(createdDirect &&
                      ContainerManagerStorageTestAccess::hasDirectProvenance(&createdDirectNoMount) &&
                      recoveredEmptyDirect && !reconstructedEmptyDirectNoMount.storageUsesLoopFilesystem &&
-                     rejectedMalformedMarker && malformedMarkerDirectNoMountFailure.equals("retained storage backend is ambiguous"_ctv) &&
+                     recoveredResizedDirect && !resizedDirectNoMount.storageUsesLoopFilesystem &&
                      writeFileFixture(createdDirectNoMountRoot / "data" / "kvdb" / "sentinel", "durable-direct") &&
                      ContainerManagerStorageTestAccess::prepare(
                          &reconstructedDataDirectNoMount, &reconstructedDataDirectNoMountFailure, true) &&
@@ -5212,6 +5212,132 @@ int main(void)
     suite.expect(!ContainerManagerStorageTestAccess::directProvenanceExists(&createdDirectNoMount),
                  "cold_restart_no_mount_removes_created_uuid_specific_direct_provenance");
     std::filesystem::remove_all(createdDirectNoMountRoot);
+
+    Container freshLoopNoMount = retainedNoMount(uint128_t(0xC026));
+    String freshLoopNoMountFailure = {};
+    suite.expect(writeFileFixture(retainedLoopNoMountRoot / "data" / "kvdb" / "sentinel", "retained-loop") &&
+                     !ContainerManagerStorageTestAccess::prepare(
+                         &freshLoopNoMount, &freshLoopNoMountFailure, false) &&
+                     freshLoopNoMountFailure.equals("new direct storage root already exists or cannot be created"_ctv) &&
+                     !freshLoopNoMount.deleteStorageOnCleanUp &&
+                     std::filesystem::exists(retainedLoopNoMountRoot / "data" / "kvdb" / "sentinel"),
+                 "fresh_no_mount_does_not_stamp_retained_loop_backend");
+    std::filesystem::remove_all(retainedLoopNoMountRoot);
+
+    // `data` is a valid application-owned child of a direct /storage mount.
+    // Create the receipt through the ordinary new-backend path, then prove
+    // cold and observed adoption rather than manufacturing receipt state.
+    Container createdDirectDataNoMount = retainedNoMount(uint128_t(0xC029));
+    const auto createdDirectDataNoMountRoot = storageRootFor(createdDirectDataNoMount);
+    String createdDirectDataNoMountFailure = {};
+    ContainerManagerStorageTestAccess::removeDirectProvenance(&createdDirectDataNoMount);
+    suite.expect(!std::filesystem::exists(createdDirectDataNoMountRoot) &&
+                     ContainerManagerStorageTestAccess::prepare(
+                         &createdDirectDataNoMount, &createdDirectDataNoMountFailure, false) &&
+                     writeFileFixture(createdDirectDataNoMountRoot / "data" / "kvdb" / "sentinel", "retained-direct"),
+                 "direct_storage_creation_publishes_receipt_before_data");
+    // The receipt wins even once a later inventory reports eligible loop
+    // devices, provided no existing receipt identity has changed.
+    thisNeuron = &storageNeuron;
+    Container coldDirectDataNoMount = retainedNoMount(uint128_t(0xC029));
+    String coldDirectDataNoMountFailure = {};
+    suite.expect(ContainerManagerStorageTestAccess::prepare(
+                         &coldDirectDataNoMount, &coldDirectDataNoMountFailure, true) &&
+                     !coldDirectDataNoMount.storageUsesLoopFilesystem &&
+                     coldDirectDataNoMount.storagePayloadPath.equals(String(createdDirectDataNoMountRoot.c_str())) &&
+                     std::filesystem::exists(createdDirectDataNoMountRoot / "data" / "kvdb" / "sentinel"),
+                 "cold_restart_no_mount_receipt_preserves_direct_data_directory");
+    Container observedDirectDataNoMount = retainedNoMount(uint128_t(0xC029));
+    String observedDirectDataNoMountFailure = {};
+    suite.expect(ContainerManager::hydrateObservedContainerStorageBackend(
+                         &observedDirectDataNoMount, &observedDirectDataNoMountFailure) &&
+                     !observedDirectDataNoMount.storageUsesLoopFilesystem &&
+                     observedDirectDataNoMount.storagePayloadPath.equals(String(createdDirectDataNoMountRoot.c_str())) &&
+                     std::filesystem::exists(createdDirectDataNoMountRoot / "data" / "kvdb" / "sentinel"),
+                 "observed_no_mount_receipt_preserves_direct_data_directory");
+    thisNeuron = &noMountNeuron;
+    std::filesystem::remove_all(createdDirectDataNoMountRoot);
+    ContainerManagerStorageTestAccess::removeDirectProvenance(&createdDirectDataNoMount);
+
+    Container legacyLiveDirect = retainedNoMount(uint128_t(0xC02C));
+    const auto legacyLiveRoot = storageRootFor(legacyLiveDirect);
+    const auto processRoot = root / "legacy-live-process";
+    const auto processPayload = processRoot / "storage";
+    ContainerManagerStorageTestAccess::removeDirectProvenance(&legacyLiveDirect);
+    const auto legacyProvenance = std::filesystem::path("/containers/.storage-provenance") /
+        legacyLiveDirect.name.c_str();
+    const std::string legacyPayload = "v1 " + std::to_string(uint64_t(legacyLiveDirect.plan.uuid)) + " " +
+        std::to_string(legacyLiveDirect.plan.config.deploymentID()) + " " +
+        std::to_string(legacyLiveDirect.plan.config.storageMB) + "\n";
+    const bool legacyFixture = writeFileFixture(legacyLiveRoot / "data" / "sentinel", "legacy-direct") &&
+        writeFileFixture(legacyProvenance, legacyPayload.c_str()) && chmod(legacyProvenance.c_str(), 0600) == 0;
+    Container legacyColdDirect = retainedNoMount(uint128_t(0xC02C));
+    String legacyColdFailure;
+    suite.expect(legacyFixture && !ContainerManagerStorageTestAccess::prepare(&legacyColdDirect, &legacyColdFailure, true) &&
+                     legacyColdFailure.equals("retained storage backend is ambiguous"_ctv),
+                 "cold_restart_requires_live_proof_for_ambiguous_v1_provenance");
+    bool boundFixture = legacyFixture && std::filesystem::create_directories(processPayload) &&
+        mount(legacyLiveRoot.c_str(), processPayload.c_str(), nullptr, MS_BIND, nullptr) == 0;
+    int ready[2] = {-1, -1};
+    int release[2] = {-1, -1};
+    bool adopted = false;
+    if (boundFixture && pipe2(ready, O_CLOEXEC) == 0 && pipe2(release, O_CLOEXEC) == 0)
+    {
+      pid_t child = fork();
+      if (child == 0)
+      {
+        close(ready[0]);
+        close(release[1]);
+        char signal = '1';
+        if (chroot(processRoot.c_str()) != 0 || chdir("/") != 0 ||
+            write(ready[1], &signal, 1) != 1) _exit(1);
+        (void)read(release[0], &signal, 1);
+        _exit(0);
+      }
+      close(ready[1]);
+      ready[1] = -1;
+      close(release[0]);
+      release[0] = -1;
+      char signal = 0;
+      if (child > 0 && read(ready[0], &signal, 1) == 1)
+      {
+        legacyLiveDirect.pid = child;
+        String failure;
+        adopted = ContainerManager::hydrateObservedContainerStorageBackend(&legacyLiveDirect, &failure);
+      }
+      close(release[1]);
+      release[1] = -1;
+      if (child > 0) (void)waitpid(child, nullptr, 0);
+    }
+    for (int fd : {ready[0], ready[1], release[0], release[1]}) if (fd >= 0) close(fd);
+    if (boundFixture) (void)umount2(processPayload.c_str(), MNT_DETACH);
+    Container migratedColdDirect = retainedNoMount(uint128_t(0xC02C));
+    String migratedColdFailure;
+    suite.expect(adopted &&
+                     ContainerManagerStorageTestAccess::prepare(&migratedColdDirect, &migratedColdFailure, true) &&
+                     std::filesystem::exists(legacyLiveRoot / "data" / "sentinel"),
+                 "verified_live_legacy_direct_mount_publishes_receipt_for_cold_recovery");
+    std::filesystem::remove_all(legacyLiveRoot);
+    ContainerManagerStorageTestAccess::removeDirectProvenance(&legacyLiveDirect);
+
+    Container staleReceiptNoMount = retainedNoMount(uint128_t(0xC02B));
+    const auto staleReceiptNoMountRoot = storageRootFor(staleReceiptNoMount);
+    String staleReceiptNoMountFailure = {};
+    ContainerManagerStorageTestAccess::removeDirectProvenance(&staleReceiptNoMount);
+    bool staleReceiptCreated = !std::filesystem::exists(staleReceiptNoMountRoot) &&
+        ContainerManagerStorageTestAccess::prepare(&staleReceiptNoMount, &staleReceiptNoMountFailure, false);
+    const auto movedRoot = staleReceiptNoMountRoot.string() + ".previous";
+    std::filesystem::rename(staleReceiptNoMountRoot, movedRoot);
+    Container staleReceiptCold = retainedNoMount(uint128_t(0xC02B));
+    suite.expect(staleReceiptCreated &&
+                     writeFileFixture(staleReceiptNoMountRoot / "data" / "kvdb" / "sentinel", "replacement") &&
+                     !ContainerManagerStorageTestAccess::prepare(
+                         &staleReceiptCold, &staleReceiptNoMountFailure, true) &&
+                     staleReceiptNoMountFailure.equals("retained direct storage provenance does not match"_ctv),
+                 "cold_restart_no_mount_rejects_stale_direct_receipt");
+    std::filesystem::remove_all(staleReceiptNoMountRoot);
+    std::filesystem::remove_all(movedRoot);
+    ContainerManagerStorageTestAccess::removeDirectProvenance(&staleReceiptNoMount);
 
     Container retainedEmptyNoMount = retainedNoMount(uint128_t(0xC027));
     const auto retainedEmptyNoMountRoot = storageRootFor(retainedEmptyNoMount);

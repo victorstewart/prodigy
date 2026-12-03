@@ -10313,12 +10313,44 @@ public:
     path.snprintf<"/containers/.storage-provenance/{itoa}"_ctv>(container->plan.uuid);
   }
 
-  static bool directStorageProvenancePayload(const Container *container, String& payload)
+  static bool directStorageProvenancePayload(const Container *container, String& payload, bool legacy = false)
   {
     if (container == nullptr || container->plan.uuid == 0 || container->plan.config.deploymentID() == 0 ||
         container->plan.config.storageMB == 0) return false;
-    payload.snprintf<"v1 {itoa} {itoa} {itoa}\n"_ctv>(container->plan.uuid,
-        container->plan.config.deploymentID(), uint64_t(container->plan.config.storageMB));
+    if (legacy)
+    {
+      payload.snprintf<"v1 {itoa} {itoa} {itoa}\n"_ctv>(container->plan.uuid,
+          container->plan.config.deploymentID(), uint64_t(container->plan.config.storageMB));
+      return true;
+    }
+
+    String name, root;
+    name.assignItoa(container->plan.uuid);
+    if (container->name != name) return false;
+    prodigyContainerStorageRootPathForName(name, root);
+    const int rootFD = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (rootFD < 0) return false;
+    struct stat identity = {};
+    struct statfs filesystemType = {};
+    uint128_t filesystem = 0;
+    uint64_t subvolume = 0;
+    bool ready = fstat(rootFD, &identity) == 0 && fstatfs(rootFD, &filesystemType) == 0;
+    if (ready && filesystemType.f_type == BTRFS_SUPER_MAGIC)
+    {
+      ready = ProdigyStorageOwnership::filesystemID(rootFD, filesystem) &&
+          (subvolume = ProdigyStorageOwnership::subvolumeID(rootFD)) != 0;
+    }
+    else if (ready)
+    {
+      // Development roots may use a different filesystem.
+      std::memcpy(&filesystem, &filesystemType.f_fsid, sizeof(filesystemType.f_fsid));
+    }
+    close(rootFD);
+    if (!ready) return false;
+    // Device numbers can change across boots. The filesystem, subvolume,
+    // and inode identify the directory Neuron originally exposed.
+    payload.snprintf<"v2 {itoa} {itoh} {itoa} {itoa}\n"_ctv>(
+        container->plan.uuid, filesystem, subvolume, uint64_t(identity.st_ino));
     return true;
   }
 
@@ -10326,7 +10358,7 @@ public:
   {
     struct stat metadata = {};
     if (fd < 0 || fstat(fd, &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
-        metadata.st_uid != owner || (metadata.st_mode & 077) != 0 ||
+        metadata.st_uid != owner || metadata.st_nlink != 1 || (metadata.st_mode & 077) != 0 ||
         metadata.st_size != off_t(expected.size())) return false;
     char buffer[128];
     size_t offset = 0;
@@ -10340,10 +10372,10 @@ public:
     return true;
   }
 
-  static bool hasDirectStorageProvenance(const Container *container)
+  static bool hasDirectStorageProvenance(const Container *container, bool legacy = false)
   {
     String path = {}, expected = {}, expectedName = {}, expectedRoot = {};
-    if (!directStorageProvenancePayload(container, expected)) return false;
+    if (!directStorageProvenancePayload(container, expected, legacy)) return false;
     expectedName.assignItoa(container->plan.uuid);
     if (container->name != expectedName) return false;
     prodigyContainerStorageRootPathForName(expectedName, expectedRoot);
@@ -10360,7 +10392,8 @@ public:
     return valid;
   }
 
-  static bool writeDirectStorageProvenance(const Container *container, String *failureReport = nullptr)
+  static bool writeDirectStorageProvenance(const Container *container, String *failureReport = nullptr,
+                                           bool replace = false)
   {
     String payload = {}, name = {};
     if (!directStorageProvenancePayload(container, payload))
@@ -10379,7 +10412,12 @@ public:
     struct stat containersMetadata = {};
     if (fstat(containersFD, &containersMetadata) != 0 || !S_ISDIR(containersMetadata.st_mode))
     { const int error = errno; close(containersFD); return failErrno("stat container root failed", error); }
-    if (mkdirat(containersFD, ".storage-provenance", 0700) != 0 && errno != EEXIST)
+    if (mkdirat(containersFD, ".storage-provenance", 0700) == 0)
+    {
+      if (fsync(containersFD) != 0)
+      { const int error = errno; close(containersFD); return failErrno("sync new parent failed", error); }
+    }
+    else if (errno != EEXIST)
     {
       const int error = errno; close(containersFD); return failErrno("create parent failed", error);
     }
@@ -10415,7 +10453,7 @@ public:
       (void)unlinkat(parentFD, temporary.c_str(), 0); close(parentFD);
       return failErrno("write temporary record failed", error);
     }
-    if (renameat2(parentFD, temporary.c_str(), parentFD, name.c_str(), RENAME_NOREPLACE) != 0)
+    if (renameat2(parentFD, temporary.c_str(), parentFD, name.c_str(), replace ? 0 : RENAME_NOREPLACE) != 0)
     {
       const int error = errno;
       (void)unlinkat(parentFD, temporary.c_str(), 0);
@@ -10463,6 +10501,17 @@ public:
     return true;
   }
 
+  static bool observedProcessUsesDirectStorage(const Container& container, const struct stat& rootIdentity)
+  {
+    if (container.pid <= 0) return false;
+    struct stat parent = {}, livePayload = {};
+    if (stat("/containers/storage", &parent) != 0 || parent.st_dev != rootIdentity.st_dev) return false;
+    String livePath;
+    livePath.snprintf<"/proc/{itoa}/root/storage"_ctv>(uint64_t(container.pid));
+    return stat(livePath.c_str(), &livePayload) == 0 && S_ISDIR(livePayload.st_mode) &&
+        livePayload.st_dev == rootIdentity.st_dev && livePayload.st_ino == rootIdentity.st_ino;
+  }
+
   // A process-present state upload re-adopts the existing container rather
   // than creating its storage again.  Record only an already canonical,
   // complete backend so a later crash-backoff handoff has the same ownership
@@ -10493,19 +10542,21 @@ public:
     if (lstat(rootPath.c_str(), &rootIdentity) != 0 || S_ISDIR(rootIdentity.st_mode) == false)
       return fail("observed container storage root is unavailable");
 
-    if (devicePlans.empty())
+    const bool marked = hasDirectStorageProvenance(container);
+    const bool recorded = marked || directStorageProvenanceExists(container);
+    const bool legacy = recorded && !marked && hasDirectStorageProvenance(container, true);
+    if (recorded && !marked && !legacy) return fail("observed direct storage provenance does not match");
+    const bool liveDirect = !marked && observedProcessUsesDirectStorage(*container, rootIdentity);
+    if (marked || liveDirect || (devicePlans.empty() && hasRetainedDirectStorageLayout(root)))
     {
-      if (!hasDirectStorageProvenance(container) &&
-          (directStorageProvenanceExists(container) || !hasRetainedDirectStorageLayout(root) ||
-           !writeDirectStorageProvenance(container, failureReport)))
-        return fail("observed container storage backend is ambiguous");
-
+      if (!marked && !writeDirectStorageProvenance(container, failureReport, legacy)) return false;
       container->storageRootPath = root;
       container->storagePayloadPath = root;
       container->storageUsesLoopFilesystem = false;
       container->storageLoopDevices.clear();
       return true;
     }
+    if (devicePlans.empty() || legacy) return fail("observed container storage backend is ambiguous");
 
     Vector<Container::StorageLoopDevice> loopDevices = {};
     fillStorageLoopDevicesFromPlans(devicePlans, loopDevices);
@@ -10624,70 +10675,52 @@ public:
       return false;
     }
 
-    // Inventory may differ after restart. A direct backend is recoverable with
-    // its root-owned creation marker, or through the historical strict direct
-    // layout proof which is immediately backfilled; an absent backing file
-    // alone never proves direct storage.
-    if (requireExistingBackend && devicePlans.size() > 0)
+    const bool marked = hasDirectStorageProvenance(container);
+    const bool recorded = marked || directStorageProvenanceExists(container);
+    const bool legacy = recorded && !marked && hasDirectStorageProvenance(container, true);
+    if (recorded && !marked && (!legacy || !requireExistingBackend))
     {
-      Vector<Container::StorageLoopDevice> expectedLoopDevices = {};
-      fillStorageLoopDevicesFromPlans(devicePlans, expectedLoopDevices);
-      const bool markedDirect = hasDirectStorageProvenance(container);
-      const bool legacyDirect = !markedDirect && !directStorageProvenanceExists(container) &&
-          hasRetainedDirectStorageLayout(container->storageRootPath);
-      if (anyContainerStorageBackingFileExists(expectedLoopDevices) == false &&
-          (markedDirect || (legacyDirect && writeDirectStorageProvenance(container, failureReport))))
-      {
-        if (chown(container->storageRootPath.c_str(), uid_t(container->executionHostID),
-                  gid_t(container->executionHostID)) != 0)
-        {
-          basics_log("createContainer retained direct storage chown failed uuid=%llu path=%s executionHostID=%u errno=%d(%s)\n",
-                     (unsigned long long)container->plan.uuid, container->storageRootPath.c_str(),
-                     unsigned(container->executionHostID), errno, strerror(errno));
-        }
-        return true;
-      }
+      container->deleteStorageOnCleanUp = false;
+      if (failureReport) failureReport->assign("retained direct storage provenance does not match"_ctv);
+      return false;
     }
 
-    if (devicePlans.size() == 0)
+    bool adoptLegacy = false;
+    if (requireExistingBackend && !marked && hasRetainedDirectStorageLayout(container->storageRootPath))
     {
-      struct stat metadata = {};
-      if (requireExistingBackend &&
-          (lstat(container->storageRootPath.c_str(), &metadata) != 0 || !S_ISDIR(metadata.st_mode)))
+      Vector<Container::StorageLoopDevice> expectedLoopDevices;
+      fillStorageLoopDevicesFromPlans(devicePlans, expectedLoopDevices);
+      adoptLegacy = !anyContainerStorageBackingFileExists(expectedLoopDevices);
+    }
+    if (legacy && !adoptLegacy)
+    {
+      container->deleteStorageOnCleanUp = false;
+      if (failureReport) failureReport->assign("retained storage backend is ambiguous"_ctv);
+      return false;
+    }
+
+    if (marked || adoptLegacy || devicePlans.empty())
+    {
+      if (marked || adoptLegacy) container->deleteStorageOnCleanUp = false;
+      if (!marked && !adoptLegacy)
       {
-        if (failureReport)
+        if (requireExistingBackend)
         {
-          failureReport->assign("retained direct storage is unavailable"_ctv);
+          struct stat metadata = {};
+          const bool available = lstat(container->storageRootPath.c_str(), &metadata) == 0 && S_ISDIR(metadata.st_mode);
+          if (failureReport)
+          {
+            if (available) failureReport->assign("retained storage backend is ambiguous"_ctv);
+            else failureReport->assign("retained direct storage is unavailable"_ctv);
+          }
+          return false;
         }
-        return false;
-      }
-      // An unavailable mount inventory is not evidence that a retained
-      // backend was direct. Preserve an ambiguous root for a later retry.
-      const bool markedDirect = requireExistingBackend && hasDirectStorageProvenance(container);
-      const bool legacyDirect = requireExistingBackend && !markedDirect &&
-          !directStorageProvenanceExists(container) && hasRetainedDirectStorageLayout(container->storageRootPath);
-      if (markedDirect || (legacyDirect && writeDirectStorageProvenance(container, failureReport)))
-      {
-        if (chown(container->storageRootPath.c_str(), uid_t(container->executionHostID),
-                  gid_t(container->executionHostID)) != 0)
+        if (Filesystem::createDirectoryAt(-1, container->storageRootPath) != 0)
         {
-          basics_log("createContainer retained direct storage chown failed uuid=%llu path=%s executionHostID=%u errno=%d(%s)\n",
-                     (unsigned long long)container->plan.uuid, container->storageRootPath.c_str(),
-                     unsigned(container->executionHostID), errno, strerror(errno));
+          container->deleteStorageOnCleanUp = false;
+          if (failureReport) failureReport->assign("new direct storage root already exists or cannot be created"_ctv);
+          return false;
         }
-        return true;
-      }
-      if (requireExistingBackend)
-      {
-        if (failureReport)
-        {
-          failureReport->assign("retained storage backend is ambiguous"_ctv);
-        }
-        return false;
-      }
-      if (requireExistingBackend == false)
-      {
-        Filesystem::createDirectoryAt(-1, container->storageRootPath);
       }
       if (chown(container->storageRootPath.c_str(), uid_t(container->executionHostID), gid_t(container->executionHostID)) != 0)
       {
@@ -10698,9 +10731,7 @@ public:
                    errno,
                    strerror(errno));
       }
-
-      if (!requireExistingBackend && !writeDirectStorageProvenance(container, failureReport)) return false;
-      return true;
+      return marked || writeDirectStorageProvenance(container, failureReport, legacy);
     }
 
     fillStorageLoopDevicesFromPlans(devicePlans, container->storageLoopDevices);
@@ -15802,6 +15833,14 @@ public:
         container->deleteStorageOnCleanUp = false;
         cleanupContainerAfterFailedCreate(container);
         reportSpinContainerFailure(plan, "legacy storage publication sync failed; original and new storage retained"_ctv);
+        co_return;
+      }
+      String provenanceFailure;
+      if (!writeDirectStorageProvenance(container, &provenanceFailure, true))
+      {
+        container->deleteStorageOnCleanUp = false;
+        cleanupContainerAfterFailedCreate(container);
+        reportSpinContainerFailure(plan, provenanceFailure);
         co_return;
       }
     }

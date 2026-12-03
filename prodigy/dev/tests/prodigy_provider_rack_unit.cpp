@@ -135,6 +135,24 @@ static void configureVultrProviderForTest(VultrBrainIaaS& provider, ScriptedVult
   provider.configureRuntimeEnvironment(runtime);
 }
 
+static String scriptedVultrRecoveryLabel(void)
+{
+  String label, hostname, cluster;
+  cluster.assignItoh(uint128_t(0x1234));
+  (void)vultrBuildProvisioningMachineIdentity(
+      cluster, 7, 0, "recovery-metal"_ctv,
+      MachineConfig::MachineKind::bareMetal, false, 0, label, hostname);
+  return label;
+}
+
+static void completeVultrRecoveryCreate(ScriptedVultrHttp& http)
+{
+  http.complete(MultiCurlClient::Status::success, 200,
+      R"json({"vpcs":[{"id":"scoped","region":"ewr","description":"prodigy-managed-vpc-ewr-0x1234","v4_subnet":"10.214.32.0","v4_subnet_mask":20}]})json"_ctv);
+  http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[]})json"_ctv);
+  http.complete(MultiCurlClient::Status::success, 202, R"json({})json"_ctv);
+}
+
 class BlockingProvisioningProgressSink final : public BrainIaaSMachineProvisioningProgressSink {
 public:
 
@@ -151,6 +169,20 @@ public:
     entered = true;
     changed.notify_all();
     changed.wait(lock, [&] { return release; });
+  }
+
+  void reportMachineProvisioningProgress(const Vector<MachineProvisioningProgress>&) override
+  {}
+};
+
+class CountingProvisioningProgressSink final : public BrainIaaSMachineProvisioningProgressSink {
+public:
+
+  uint32_t acceptedCalls = 0;
+
+  void reportMachineProvisioningAccepted(const String&) override
+  {
+    ++acceptedCalls;
   }
 
   void reportMachineProvisioningProgress(const Vector<MachineProvisioningProgress>&) override
@@ -955,6 +987,130 @@ int main(void)
         "vultr_machine_provisioning_changed_phase_polls_immediately");
   }
 
+  for (unsigned scenario = 0; scenario < 2; ++scenario)
+  {
+    ScriptedVultrHttp http = {};
+    ScriptedVultrDelay delay = {};
+    VultrBrainIaaS provider = {};
+    configureVultrProviderForTest(provider, http, "ewr"_ctv, &delay);
+    provider.configureProvisioningClusterUUID(uint128_t(0x1234));
+    provider.configureProvisioningOperationID(7);
+    CountingProvisioningProgressSink progress = {};
+    provider.configureProvisioningProgressSink(&progress);
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::bareMetal;
+    config.slug = "recovery-metal"_ctv;
+    config.providerMachineType = "vbm-4c-32gb"_ctv;
+    config.vmImageURI = "os:387"_ctv;
+    String label = scriptedVultrRecoveryLabel();
+    String firstPage = {};
+    firstPage.append(R"json({"bare_metals":[{"id":"partial-id","label":)json"_ctv);
+    prodigyAppendEscapedJSONStringLiteral(firstPage, label);
+    firstPage.append(R"json(}],"meta":{"links":{"next":"next-page"}}})json"_ctv);
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.spinMachines(&stack, MachineLifetime::ondemand, config, 1, machines, failure);
+    completeVultrRecoveryCreate(http);
+    http.complete(MultiCurlClient::Status::success, 200, firstPage);
+    if (scenario == 0)
+    {
+      http.complete(MultiCurlClient::Status::transportFailure, 503);
+      for (uint32_t attempt = 1; attempt < vultrCreateRecoveryMaxAttempts; ++attempt)
+      {
+        const bool retried = delay.complete();
+        suite.expect(retried, "vultr_create_recovery_transient_failure_retries");
+        if (!retried) break;
+        http.complete(MultiCurlClient::Status::transportFailure, 503);
+      }
+    }
+    else
+    {
+      http.complete(MultiCurlClient::Status::transportFailure, 503);
+      stack.reset();
+    }
+    suite.expect(progress.acceptedCalls == 0 &&
+                     http.requests.size() ==
+                         (scenario == 0 ? 4 + vultrCreateRecoveryMaxAttempts : 5) &&
+                     http.requests[2].method == MultiCurlClient::Method::post &&
+                     (scenario == 1 || failure == "vultr provisioning inventory failed http=503"_ctv),
+                 "vultr_create_recovery_partial_page_never_accepts_or_recreates");
+  }
+
+  {
+    ScriptedVultrHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultrProviderForTest(provider, http, "ewr"_ctv);
+    provider.configureProvisioningClusterUUID(uint128_t(0x1234));
+    provider.configureProvisioningOperationID(7);
+    CountingProvisioningProgressSink progress = {};
+    provider.configureProvisioningProgressSink(&progress);
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::bareMetal;
+    config.slug = "recovery-metal"_ctv;
+    config.providerMachineType = "vbm-4c-32gb"_ctv;
+    config.vmImageURI = "os:387"_ctv;
+    String label = scriptedVultrRecoveryLabel();
+    String firstPage = {};
+    firstPage.append(R"json({"bare_metals":[{"id":"first-id","label":)json"_ctv);
+    prodigyAppendEscapedJSONStringLiteral(firstPage, label);
+    firstPage.append(R"json(}],"meta":{"links":{"next":"next-page"}}})json"_ctv);
+    String secondPage = {};
+    secondPage.append(R"json({"bare_metals":[{"id":"second-id","label":)json"_ctv);
+    prodigyAppendEscapedJSONStringLiteral(secondPage, label);
+    secondPage.append(R"json(}]})json"_ctv);
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.spinMachines(&stack, MachineLifetime::ondemand, config, 1, machines, failure);
+    completeVultrRecoveryCreate(http);
+    http.complete(MultiCurlClient::Status::success, 200, firstPage);
+    http.complete(MultiCurlClient::Status::success, 200, secondPage);
+    suite.expect(!stack.hasSuspendedCoroutines() && progress.acceptedCalls == 0 &&
+                     http.requests.size() == 5 &&
+                     stringContains(failure, "matched 2 machines"),
+                 "vultr_create_recovery_duplicate_later_page_fails_closed");
+  }
+
+  {
+    ScriptedVultrHttp http = {};
+    ScriptedVultrDelay delay = {};
+    VultrBrainIaaS provider = {};
+    configureVultrProviderForTest(provider, http, "ewr"_ctv, &delay);
+    provider.configureProvisioningClusterUUID(uint128_t(0x1234));
+    provider.configureProvisioningOperationID(7);
+    CountingProvisioningProgressSink progress = {};
+    provider.configureProvisioningProgressSink(&progress);
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::bareMetal;
+    config.slug = "recovery-metal"_ctv;
+    config.providerMachineType = "vbm-4c-32gb"_ctv;
+    config.vmImageURI = "os:387"_ctv;
+    String label = scriptedVultrRecoveryLabel();
+    String partialPage = {};
+    partialPage.append(R"json({"bare_metals":[{"id":"partial-id","label":)json"_ctv);
+    prodigyAppendEscapedJSONStringLiteral(partialPage, label);
+    partialPage.append(R"json(}],"meta":{"links":{"next":"next-page"}}})json"_ctv);
+    String exactPage = {};
+    exactPage.append(R"json({"bare_metals":[{"id":"recovered-id","label":)json"_ctv);
+    prodigyAppendEscapedJSONStringLiteral(exactPage, label);
+    exactPage.append(R"json(}]})json"_ctv);
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.spinMachines(&stack, MachineLifetime::ondemand, config, 1, machines, failure);
+    completeVultrRecoveryCreate(http);
+    http.complete(MultiCurlClient::Status::success, 200, partialPage);
+    http.complete(MultiCurlClient::Status::transportFailure, 503);
+    bool resumed = delay.complete();
+    http.complete(MultiCurlClient::Status::success, 200, exactPage);
+    suite.expect(resumed && progress.acceptedCalls == 1 && failure.empty() &&
+                     stack.hasSuspendedCoroutines() && http.requests.size() == 7 &&
+                     http.requests[6].method == MultiCurlClient::Method::get,
+                 "vultr_create_recovery_retries_after_partial_inventory_failure");
+    stack.reset();
+  }
+
   {
     ScriptedVultrHttp http = {};
     VultrBrainIaaS provider = {};
@@ -1119,6 +1275,74 @@ int main(void)
     http.complete(MultiCurlClient::Status::success, 404);
     suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() && destroyed == 0,
                  "vultr_cluster_cleanup_scoped_vpc_not_found_delete_is_idempotent");
+  }
+
+  {
+    ScriptedVultrHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultrProviderForTest(provider, http, "ewr"_ctv);
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    provider.destroyClusterMachines(&stack, "0123456789abcdef0123456789abcdef"_ctv, destroyed, failure);
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"instances":[]})json"_ctv);
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[]})json"_ctv);
+    http.complete(MultiCurlClient::Status::success, 200,
+                  R"json({"vpcs":[{"id":"other","region":"ewr","description":"other"}],"meta":{"links":{"next":"page-two"}}})json"_ctv);
+    const bool cursorRequested = http.requests.size() == 4 &&
+        http.requests[3].method == MultiCurlClient::Method::get &&
+        stringContains(http.requests[3].url, "cursor=page-two");
+    if (http.requests.size() == 4 && !cursorRequested)
+      std::fprintf(stderr, "Vultr VPC next-page request URL: %s\n", http.requests[3].url.c_str());
+    suite.expect(stack.hasSuspendedCoroutines() && cursorRequested,
+                 "vultr_cluster_cleanup_scans_next_vpc_page_before_delete");
+    http.complete(MultiCurlClient::Status::success, 200,
+                  R"json({"vpcs":[{"id":"scoped","region":"ewr","description":"prodigy-managed-vpc-ewr-0123456789abcdef0123456789abcdef","v4_subnet":"10.214.32.0","v4_subnet_mask":20}]})json"_ctv);
+    suite.expect(stack.hasSuspendedCoroutines() && http.requests.size() == 5 &&
+                     http.requests[4].method == MultiCurlClient::Method::delete_ &&
+                     stringContains(http.requests[4].url, "/vpcs/scoped"),
+                 "vultr_cluster_cleanup_deletes_exact_later_page_vpc");
+    http.complete(MultiCurlClient::Status::success, 204);
+    suite.expect(!stack.hasSuspendedCoroutines() && failure.empty(),
+                 "vultr_cluster_cleanup_later_page_delete_completes");
+  }
+
+  for (unsigned scenario = 0; scenario < 3; ++scenario)
+  {
+    ScriptedVultrHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultrProviderForTest(provider, http, "ewr"_ctv);
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    provider.destroyClusterMachines(&stack, "0123456789abcdef0123456789abcdef"_ctv, destroyed, failure);
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"instances":[]})json"_ctv);
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[]})json"_ctv);
+    if (scenario == 2)
+    {
+      http.complete(MultiCurlClient::Status::success, 200,
+                    R"json({"vpcs":[],"meta":{"links":{"next":"cycle"}}})json"_ctv);
+      http.complete(MultiCurlClient::Status::success, 200,
+                    R"json({"vpcs":[],"meta":{"links":{"next":"cycle"}}})json"_ctv);
+    }
+    else
+    {
+      http.complete(MultiCurlClient::Status::success, 200,
+                    R"json({"vpcs":[{"id":"scoped","region":"ewr","description":"prodigy-managed-vpc-ewr-0123456789abcdef0123456789abcdef","v4_subnet":"10.214.32.0","v4_subnet_mask":20}],"meta":{"links":{"next":"page-two"}}})json"_ctv);
+      if (scenario == 0)
+      {
+        http.complete(MultiCurlClient::Status::transportFailure, 503);
+      }
+      else
+      {
+        http.complete(MultiCurlClient::Status::success, 200,
+                      R"json({"vpcs":[{"id":"duplicate","region":"ewr","description":"prodigy-managed-vpc-ewr-0123456789abcdef0123456789abcdef","v4_subnet":"10.214.32.0","v4_subnet_mask":20}]})json"_ctv);
+      }
+    }
+    suite.expect(!stack.hasSuspendedCoroutines() && failure.empty() == false &&
+                     http.requests.size() == 4 &&
+                     http.requests[3].method == MultiCurlClient::Method::get,
+                 "vultr_cluster_cleanup_full_vpc_scan_failure_never_deletes");
   }
 
   {

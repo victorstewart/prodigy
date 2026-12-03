@@ -3007,6 +3007,12 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
 
    add_test(
+      NAME prodigy_mothership_stateful_reseed_handoff_unit
+      COMMAND prodigy_mothership_nametag_qualification_unit --stateful-reseed-only $<TARGET_FILE:mothership>
+   )
+   set_tests_properties(prodigy_mothership_stateful_reseed_handoff_unit PROPERTIES TIMEOUT 30)
+
+   add_test(
       NAME prodigy_mothership_g6_registry_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_g6_registry_unit
    )

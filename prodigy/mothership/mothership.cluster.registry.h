@@ -7204,6 +7204,18 @@ public:
       if (failure) failure->assign("reseed already owns the target or dispatched authority"_ctv);
       return false;
     }
+    if ((!found || !(current.intent == proposed.intent)) &&
+        mothershipStatefulReseedUsesLocalDonor(proposed.intent.stale, proposed.intent.source)) {
+      MothershipStatefulReseedStageRecord staged;
+      bool stagedFound = false;
+      if (!loadStatefulReseedStage(target, staged, stagedFound, failure)) return false;
+      if (stagedFound && (!mothershipStatefulReseedStageMatchesIntent(staged, proposed.intent) ||
+          !mothershipStatefulReseedDeadlineValid(proposed.intent.source.retainUntilMilliseconds,
+                                               Time::now<TimeResolution::ms>()))) {
+        if (failure) failure->assign("reseed intent differs from the active stage or its deadline has expired"_ctv);
+        return false;
+      }
+    }
     String key = "stateful-reseed:"_ctv, identity, encoded;
     identity.assignItoh(target); key.append(identity);
     return BitseryEngine::serialize(encoded, proposed) && db.write(nametagAllMastersColumnFamily, key, encoded, failure);
@@ -7289,7 +7301,7 @@ public:
   }
 
   bool persistStatefulReseedStage(MothershipStatefulReseedStageRecord& proposed, bool& resumed,
-                                  String *failure = nullptr) {
+                                  String *failure = nullptr, uint64_t now = 0) {
     resumed = false; G6OperationLock lock;
     if (!lockG6Operations(lock, failure) || !statefulReseedStageAuthorized(proposed, failure)) return false;
     MothershipStatefulReseedStageRecord current; bool found = false;
@@ -7297,8 +7309,25 @@ public:
     if (!loadStatefulReseedStage(target, current, found, failure)) return false;
     if (found) {
       if (!(current.intent == proposed.intent)) {
-        if (failure) failure->assign("reseed staging already owns the stale target"_ctv);
-        return false;
+        const auto previousDeadline = current.intent.source.retainUntilMilliseconds;
+        const auto proposedDeadline = proposed.intent.source.retainUntilMilliseconds;
+        current.intent.source.retainUntilMilliseconds = proposedDeadline;
+        if (!now) now = Time::now<TimeResolution::ms>();
+        if (!mothershipStatefulReseedUsesLocalDonor(proposed.intent.stale, proposed.intent.source) ||
+            !(current.intent == proposed.intent) || previousDeadline > now ||
+            !mothershipStatefulReseedDeadlineValid(proposedDeadline, now)) {
+          if (failure) failure->assign("reseed staging already owns the stale target"_ctv);
+          return false;
+        }
+        // Brain's member-stage binding does not contain the source-cut deadline.
+        // Only an operation that has yet to enter reseeding may renew it.
+        MothershipStatefulReseedRecord admitted;
+        bool admittedFound = false;
+        if (!loadStatefulReseed(target, admitted, admittedFound, failure)) return false;
+        if (admittedFound) {
+          if (failure) failure->assign("reseed is already admitted; its source-cut deadline is fixed"_ctv);
+          return false;
+        }
       }
       resumed = true;
       // The runtime-assigned identity is append-only.

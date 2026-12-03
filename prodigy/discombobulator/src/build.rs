@@ -2729,7 +2729,13 @@ fn assemble_app_tree(
         );
     }
 
-    copy_elf_runtime_closure(workspace_root, final_tree, &matched, &resolved.env)?;
+    copy_elf_runtime_closure(
+        workspace_root,
+        final_tree,
+        &matched,
+        &resolved.env,
+        resolved.from.arch,
+    )?;
     Ok(())
 }
 
@@ -3019,6 +3025,7 @@ fn copy_elf_runtime_closure(
     final_tree: &Path,
     matched: &[PathBuf],
     environment: &[(String, String)],
+    target_arch: Architecture,
 ) -> Result<()> {
     let mut copied = BTreeSet::new();
     let mut copying = BTreeSet::new();
@@ -3054,6 +3061,7 @@ fn copy_elf_runtime_closure(
         if !is_elf(&source)? {
             continue;
         }
+        ensure_elf_matches_target_architecture(&source, target_arch)?;
         if let Some(interpreter) = read_elf_interpreter(&source)? {
             let interpreter = copy_runtime_path(
                 workspace_root,
@@ -3064,7 +3072,9 @@ fn copy_elf_runtime_closure(
             )?;
             pending.insert(interpreter);
         }
-        for dependency in resolve_elf_needed_libraries(workspace_root, &path, environment)? {
+        for dependency in
+            resolve_elf_needed_libraries(workspace_root, &path, environment, target_arch)?
+        {
             let dependency = copy_runtime_path(
                 workspace_root,
                 &dependency,
@@ -3079,8 +3089,43 @@ fn copy_elf_runtime_closure(
 }
 
 fn is_elf(path: &Path) -> Result<bool> {
-    let output = Command::new("readelf").arg("-h").arg(path).output()?;
-    Ok(output.status.success())
+    let mut file = fs::File::open(path)?;
+    let mut magic = [0u8; 4];
+    Ok(file.read(&mut magic)? == magic.len() && magic == *b"\x7fELF")
+}
+
+fn elf_architecture(path: &Path) -> Result<Option<Architecture>> {
+    let mut file = fs::File::open(path)?;
+    let mut bytes = [0u8; 20];
+    match file.read_exact(&mut bytes) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    if !bytes.starts_with(b"\x7fELF") || bytes[4] != 2 || bytes[5] != 1 {
+        return Ok(None);
+    }
+    Ok(match u16::from_le_bytes([bytes[18], bytes[19]]) {
+        62 => Some(Architecture::X86_64),
+        183 => Some(Architecture::Arm64),
+        243 => Some(Architecture::Riscv64),
+        _ => None,
+    })
+}
+
+fn elf_matches_target_architecture(path: &Path, target_arch: Architecture) -> Result<bool> {
+    Ok(path.is_file() && elf_architecture(path)? == Some(target_arch))
+}
+
+fn ensure_elf_matches_target_architecture(path: &Path, target_arch: Architecture) -> Result<()> {
+    if !elf_matches_target_architecture(path, target_arch)? {
+        bail!(
+            "target ELF architecture mismatch for {}: expected {}",
+            path.display(),
+            target_arch.as_str()
+        );
+    }
+    Ok(())
 }
 
 fn read_elf_interpreter(path: &Path) -> Result<Option<String>> {
@@ -3267,6 +3312,7 @@ fn runtime_search_paths(
     environment: &[(String, String)],
     rpath: &[String],
     runpath: &[String],
+    target_arch: Architecture,
 ) -> Result<Vec<PathBuf>> {
     let origin = elf_path.parent().unwrap_or_else(|| Path::new("/"));
     let expand = |entry: &str| -> Result<PathBuf> {
@@ -3307,7 +3353,10 @@ fn runtime_search_paths(
     if !runpath.is_empty() {
         append(runpath.to_vec())?;
     }
+    let multiarch = target_multiarch_directory(target_arch);
     append(vec![
+        format!("/lib/{multiarch}"),
+        format!("/usr/lib/{multiarch}"),
         "/lib".into(),
         "/lib64".into(),
         "/usr/lib".into(),
@@ -3316,28 +3365,47 @@ fn runtime_search_paths(
     Ok(result)
 }
 
+fn target_multiarch_directory(target_arch: Architecture) -> &'static str {
+    match target_arch {
+        Architecture::X86_64 => "x86_64-linux-gnu",
+        Architecture::Arm64 => "aarch64-linux-gnu",
+        Architecture::Riscv64 => "riscv64-linux-gnu",
+    }
+}
+
 fn resolve_elf_needed_libraries(
     workspace_root: &Path,
     elf_path: &Path,
     environment: &[(String, String)],
+    target_arch: Architecture,
 ) -> Result<Vec<PathBuf>> {
     let source = workspace_runtime_path(workspace_root, elf_path, true)?;
     let needed = read_elf_needed_libraries(&source)?;
     let (rpath, runpath) = read_elf_dynamic_search_paths(&source)?;
-    let search = runtime_search_paths(elf_path, environment, &rpath, &runpath)?;
+    let search = runtime_search_paths(elf_path, environment, &rpath, &runpath, target_arch)?;
     let mut resolved = Vec::new();
     for library in needed {
         let direct = Path::new(&library);
         let candidate = if direct.is_absolute() {
             let path = PathBuf::from(normalize_absolute_path(direct)?);
-            workspace_runtime_path(workspace_root, &path, true)
-                .ok()
-                .map(|_| path)
+            match workspace_runtime_path(workspace_root, &path, true) {
+                Ok(source) => {
+                    elf_matches_target_architecture(&source, target_arch)?.then_some(path)
+                }
+                Err(_) => None,
+            }
         } else {
-            search
-                .iter()
-                .map(|directory| directory.join(&library))
-                .find(|path| workspace_runtime_path(workspace_root, path, true).is_ok())
+            let mut selected = None;
+            for path in search.iter().map(|directory| directory.join(&library)) {
+                let Ok(source) = workspace_runtime_path(workspace_root, &path, true) else {
+                    continue;
+                };
+                if elf_matches_target_architecture(&source, target_arch)? {
+                    selected = Some(path);
+                    break;
+                }
+            }
+            selected
         };
         let Some(path) = candidate else {
             bail!(
@@ -3650,18 +3718,26 @@ mod runtime_closure_tests {
             )],
             &[],
             &["$ORIGIN/lib".to_string()],
+            Architecture::X86_64,
         )
         .unwrap();
         assert_eq!(paths[0], PathBuf::from("/root/database-runtime"));
         assert_eq!(paths[1], PathBuf::from("/app/lib"));
-        let error = runtime_search_paths(Path::new("/app/server"), &[], &[], &["relative".into()])
-            .unwrap_err();
+        let error = runtime_search_paths(
+            Path::new("/app/server"),
+            &[],
+            &[],
+            &["relative".into()],
+            Architecture::X86_64,
+        )
+        .unwrap_err();
         assert!(format!("{error:#}").contains("relative target runtime search path"));
     }
 
     #[test]
     fn runtime_closure_resolves_recursive_workspace_needed_chain() {
         let workspace = tempfile::tempdir().unwrap();
+        let target_arch = host_architecture().unwrap();
         let runtime = workspace.path().join("root/database-runtime");
         fs::create_dir_all(&runtime).unwrap();
         let grandchild_source = runtime.join("grandchild.c");
@@ -3717,6 +3793,7 @@ mod runtime_closure_tests {
             output.path(),
             &[runtime.join("libparent.so")],
             &environment,
+            target_arch,
         )
         .unwrap();
         assert!(output
@@ -3727,6 +3804,111 @@ mod runtime_closure_tests {
             .path()
             .join("root/database-runtime/libgrandchild.so")
             .is_file());
+    }
+
+    #[test]
+    fn runtime_closure_resolves_target_multiarch_library_directory() {
+        let workspace = tempfile::tempdir().unwrap();
+        let target_arch = host_architecture().unwrap();
+        let multiarch = workspace
+            .path()
+            .join("usr/lib")
+            .join(target_multiarch_directory(target_arch));
+        fs::create_dir_all(&multiarch).unwrap();
+        let library_source = multiarch.join("closure.c");
+        let executable_source = workspace.path().join("app.c");
+        fs::write(&library_source, "int closure(void) { return 7; }\n").unwrap();
+        fs::write(
+            &executable_source,
+            "extern int closure(void); int app_closure(void) { return closure(); }\n",
+        )
+        .unwrap();
+        let library = multiarch.join("libclosure.so");
+        assert!(Command::new("cc")
+            .args(["-shared", "-fPIC", "-nostdlib"])
+            .arg(&library_source)
+            .args(["-o"])
+            .arg(&library)
+            .status()
+            .unwrap()
+            .success());
+
+        let wrong_dir = workspace.path().join("root/wrong-abi");
+        fs::create_dir_all(&wrong_dir).unwrap();
+        let wrong_arch = match target_arch {
+            Architecture::X86_64 => Architecture::Arm64,
+            Architecture::Arm64 | Architecture::Riscv64 => Architecture::X86_64,
+        };
+        let wrong_machine = match wrong_arch {
+            Architecture::X86_64 => 62u16,
+            Architecture::Arm64 => 183u16,
+            Architecture::Riscv64 => 243u16,
+        };
+        let mut wrong_header = vec![0u8; 20];
+        wrong_header[..4].copy_from_slice(b"\x7fELF");
+        wrong_header[4] = 2;
+        wrong_header[5] = 1;
+        wrong_header[18..20].copy_from_slice(&wrong_machine.to_le_bytes());
+        fs::write(wrong_dir.join("libclosure.so"), wrong_header).unwrap();
+        let executable = workspace.path().join("app");
+        assert!(Command::new("cc")
+            .args(["-shared", "-fPIC", "-nostdlib"])
+            .arg(&executable_source)
+            .args(["-L"])
+            .arg(&multiarch)
+            .args(["-lclosure", "-o"])
+            .arg(&executable)
+            .status()
+            .unwrap()
+            .success());
+
+        let output = tempfile::tempdir().unwrap();
+        fs::copy(&executable, output.path().join("app")).unwrap();
+        let environment = vec![("LD_LIBRARY_PATH".to_string(), "/root/wrong-abi".to_string())];
+        copy_elf_runtime_closure(
+            workspace.path(),
+            output.path(),
+            &[executable],
+            &environment,
+            target_arch,
+        )
+        .unwrap();
+        assert!(output
+            .path()
+            .join("usr/lib")
+            .join(target_multiarch_directory(target_arch))
+            .join("libclosure.so")
+            .is_file());
+
+        fs::remove_file(&library).unwrap();
+        let missing_output = tempfile::tempdir().unwrap();
+        fs::copy(
+            workspace.path().join("app"),
+            missing_output.path().join("app"),
+        )
+        .unwrap();
+        let error = copy_elf_runtime_closure(
+            workspace.path(),
+            missing_output.path(),
+            &[workspace.path().join("app")],
+            &environment,
+            target_arch,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unable to resolve target ELF dependency libclosure.so")
+        );
+    }
+
+    #[test]
+    fn runtime_closure_rejects_elf_for_the_wrong_target_architecture() {
+        let executable = std::env::current_exe().unwrap();
+        let target = match host_architecture().unwrap() {
+            Architecture::X86_64 => Architecture::Arm64,
+            Architecture::Arm64 | Architecture::Riscv64 => Architecture::X86_64,
+        };
+        let error = ensure_elf_matches_target_architecture(&executable, target).unwrap_err();
+        assert!(format!("{error:#}").contains("target ELF architecture mismatch"));
     }
 
     #[test]

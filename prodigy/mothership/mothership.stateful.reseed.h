@@ -107,6 +107,25 @@ struct MothershipStatefulReseedStageRecord {
 template <typename S> static void serialize(S&& s, MothershipStatefulReseedStageRecord& value) {
   s.object(value.intent); s.value16b(value.replacementContainerUUID);
 }
+static inline bool mothershipStatefulReseedStageMatchesIntent(
+    const MothershipStatefulReseedStageRecord& stage, const MothershipStatefulReseedIntent& intent)
+{
+  const auto& staged = stage.intent;
+  return stage.replacementContainerUUID == intent.replacementContainerUUID &&
+      staged.stale == intent.stale && staged.source == intent.source &&
+      staged.replacementDeploymentID == intent.replacementDeploymentID &&
+      staged.replacementPlanSHA256 == intent.replacementPlanSHA256 &&
+      staged.seedRouteUUID == intent.seedRouteUUID &&
+      staged.targetGatewayMachineUUID == intent.targetGatewayMachineUUID &&
+      staged.sourceGatewayMachineUUID == intent.sourceGatewayMachineUUID &&
+      staged.seedGeneration == intent.seedGeneration;
+}
+
+static inline bool mothershipStatefulReseedDeadlineValid(uint64_t deadline, uint64_t now)
+{
+  return deadline > now && deadline - now <= 3'600'000;
+}
+
 static inline bool mothershipStatefulReseedStageRecordValid(const MothershipStatefulReseedStageRecord& value, bool remoteStage = false) {
   return value.replacementContainerUUID != value.intent.stale.targetContainerUUID &&
       mothershipStatefulReseedStageIntentValid(value.intent, remoteStage);

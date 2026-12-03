@@ -218,6 +218,25 @@ REPLACEMENT_CONTAINER=$(sed -n \
 [[ $REPLACEMENT_CONTAINER =~ ^0x[0-9a-f]{32}$ &&
    $REPLACEMENT_CONTAINER != "$STALE_CONTAINER" ]] || { echo 'FAIL: invalid replacement UUID' >&2; exit 1; }
 
+# A regular file in the parent position produces ENOTDIR even as root.
+: > "$ROOT/reseed-output-parent"
+BAD_BOUND="$ROOT/reseed-output-parent/bound.bin"
+if m stage-unwritable-output 30 "$ROOT/stage-unwritable-output.log" \
+    stageStatefulReseedReplacement "$UNBOUND" "$BAD_BOUND"; then
+  echo 'FAIL: staging reported success without publishing the bound intent' >&2
+  exit 1
+fi
+[[ ! -e $BAD_BOUND ]]
+rg -Fq 'stageStatefulReseedReplacement failed:' "$ROOT/stage-unwritable-output.log"
+rg -Fq "$BAD_BOUND" "$ROOT/stage-unwritable-output.log"
+if rg -q 'stageStatefulReseedReplacement held container=' "$ROOT/stage-unwritable-output.log"; then
+  echo 'FAIL: staging logged success after the handoff write failed' >&2
+  exit 1
+fi
+m stage-retry-output 30 "$ROOT/stage-retry-output.log" \
+  stageStatefulReseedReplacement "$UNBOUND" "$ROOT/reseed-bound-retry.bin"
+cmp "$BOUND" "$ROOT/reseed-bound-retry.bin"
+
 rg '^stageStatefulReseedReplacement (quarantineAuthenticated=1|held container=)' "$ROOT/stage.log"
 if m reseed 180 "$ROOT/reseed.log" reseedStatefulStore "$BOUND"; then
   reseed_status=0

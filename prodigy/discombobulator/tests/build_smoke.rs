@@ -499,25 +499,32 @@ fn cross_cluster_masque_gateway_build_emits_distinct_system_contract_header() {
     let project = temp.path();
     let source_dir = project.join("srcctx");
     fs::create_dir_all(&source_dir).unwrap();
-    fs::copy(
-        if Path::new("/bin/true").exists() {
-            "/bin/true"
-        } else {
-            "/usr/bin/true"
-        },
-        source_dir.join("gateway"),
-    )
-    .unwrap();
-
+    let source = source_dir.join("gateway.c");
+    let executable = source_dir.join("gateway");
+    fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+    assert!(Command::new("cc")
+        .arg("-static")
+        .arg(&source)
+        .arg("-o")
+        .arg(&executable)
+        .status()
+        .unwrap()
+        .success());
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
     let discombobulator_file = project.join("MasqueGateway.DiscombobuFile");
     fs::write(
         &discombobulator_file,
-        r#"
-      FROM scratch for x86_64
-      COPY {src} ./gateway /gateway/masque
-      SURVIVE /gateway/masque
-      EXECUTE ["/gateway/masque"]
-      "#,
+        format!(
+            r#"
+      FROM scratch for {arch}
+      COPY {{src}} ./gateway /gateway/masque-tunnel
+      SURVIVE /gateway/masque-tunnel
+      EXECUTE ["/gateway/masque-tunnel"]
+      "#
+        ),
     )
     .unwrap();
 
@@ -538,8 +545,46 @@ fn cross_cluster_masque_gateway_build_emits_distinct_system_contract_header() {
     let rows = query_artifacts_by_kind(&connection, "cross-cluster-masque-gateway");
     assert_eq!(rows.len(), 1);
     assert!(PathBuf::from(&rows[0].path).starts_with(
-        project.join(".discombobulator/artifacts/cross-cluster-masque-gateways/x86_64")
+        project
+            .join(".discombobulator/artifacts/cross-cluster-masque-gateways")
+            .join(arch)
     ));
+
+    let scratch = project.join(".run");
+    fs::create_dir(&scratch).unwrap();
+    let receipt = project.join("gateway-receipt.json");
+    let artifact = fs::read(&output_blob).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&artifact));
+    let inspect = |expected: &str| {
+        Command::new(env!("CARGO_BIN_EXE_discombobulator"))
+            .arg("inspect-gateway-artifact")
+            .arg("--artifact")
+            .arg(&output_blob)
+            .args(["--expected-sha256", expected])
+            .arg("--expected-bytes")
+            .arg(artifact.len().to_string())
+            .arg("--scratch-root")
+            .arg(&scratch)
+            .arg("--output")
+            .arg(&receipt)
+            .output()
+            .unwrap()
+    };
+    let invalid = inspect(&"0".repeat(64));
+    assert!(!invalid.status.success());
+    assert!(!receipt.exists());
+    let valid = inspect(&digest);
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+    assert_eq!(report["artifactSHA256"], digest);
+    assert_eq!(
+        report["executableSHA256"],
+        format!("{:x}", Sha256::digest(fs::read(executable).unwrap()))
+    );
 }
 
 #[test]

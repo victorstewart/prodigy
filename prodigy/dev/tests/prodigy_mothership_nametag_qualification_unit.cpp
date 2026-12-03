@@ -7,8 +7,10 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <sys/wait.h>
 #include <vector>
 
+#include <prodigy/containerstore.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
 #include <enums/datacenter.h>
 #include <networking/message.h>
@@ -619,11 +621,12 @@ static void replayWorkloadRoutingContract()
   assert(!prodigyNametagQualificationReplayRelayTimely(release, 1001));
 }
 
-static int testStatefulReseedRegistry()
+static int testStatefulReseedRegistry(const char *mothership = nullptr)
 {
   auto directory = (std::filesystem::temp_directory_path() / "prodigy-stateful-reseed-XXXXXX").string();
   assert(::mkdtemp(directory.data()) != nullptr);
-  String path(directory.c_str()), failure;
+  const auto registryPath = directory + "/clusters";
+  String path(registryPath.c_str()), failure;
   auto registry = std::make_unique<MothershipClusterRegistry>(path);
   MothershipStatefulReseedRecord reseed;
   auto& recovery = reseed.intent;
@@ -804,8 +807,26 @@ static int testStatefulReseedRegistry()
   plan.stateful.writerMode = StatefulWriterMode::allMasters;
   assert(BitseryEngine::serialize(stage.intent.replacementPlan, plan));
   assert(prodigyComputeSHA256Hex(stage.intent.replacementPlan, stage.intent.replacementPlanSHA256));
+  recovery.replacementPlanSHA256 = stage.intent.replacementPlanSHA256;
   bool resumed = false;
   assert(registry->persistStatefulReseedStage(stage, resumed, &failure) && !resumed);
+
+  // The expired attempt can have reached Brain before its reply was lost.
+  const uint64_t expiredAt = stage.intent.source.retainUntilMilliseconds;
+  auto renewedStage = stage;
+  renewedStage.intent.source.retainUntilMilliseconds += 10'000;
+  assert(!registry->persistStatefulReseedStage(renewedStage, resumed, &failure, expiredAt - 1));
+  auto changedOperation = renewedStage;
+  ++changedOperation.intent.source.operationUUID;
+  assert(!registry->persistStatefulReseedStage(changedOperation, resumed, &failure, expiredAt));
+  registry.reset();
+  registry = std::make_unique<MothershipClusterRegistry>(path);
+  assert(registry->persistStatefulReseedStage(renewedStage, resumed, &failure, expiredAt) && resumed);
+  assert(!renewedStage.replacementContainerUUID);
+  auto lateStageReply = stage;
+  lateStageReply.replacementContainerUUID = recovery.replacementContainerUUID;
+  assert(!registry->persistStatefulReseedStage(lateStageReply, resumed, &failure, expiredAt));
+  stage = std::move(renewedStage);
   auto invalidStage = stage;
   invalidStage.intent.stale = memberStage;
   assert(!registry->persistStatefulReseedStage(invalidStage, resumed, &failure));
@@ -820,7 +841,85 @@ static int testStatefulReseedRegistry()
   auto wrongShard = recovery;
   ++wrongShard.source.shardGroup;
   assert(!mothershipStatefulReseedIntentValid(wrongShard));
+  auto heldRenewal = stage;
+  heldRenewal.replacementContainerUUID = 0;
+  heldRenewal.intent.source.retainUntilMilliseconds += 10'000;
+  assert(registry->persistStatefulReseedStage(heldRenewal, resumed, &failure,
+                                             stage.intent.source.retainUntilMilliseconds) && resumed);
+  assert(heldRenewal.replacementContainerUUID == recovery.replacementContainerUUID);
+  assert(!registry->persistStatefulReseed(reseed, &failure));
+  stage = heldRenewal;
+  donor.retainUntilMilliseconds = stage.intent.source.retainUntilMilliseconds;
+  if (mothership)
+  {
+    // The exact held stage is durable by this point. Exercise the real CLI
+    // handoff without any donor traffic or deployment lifecycle operations.
+    MothershipProdigyCluster cluster = {};
+    cluster.name.assign("reseed-handoff-test"_ctv);
+    cluster.clusterUUID = recovery.stale.targetClusterUUID;
+    cluster.deploymentMode = MothershipClusterDeploymentMode::test;
+    cluster.architecture = nametagCurrentBuildMachineArchitecture();
+    cluster.test.specified = true;
+    cluster.test.workspaceRoot.assign((directory + "/workspace").c_str());
+    cluster.test.machineCount = 1;
+    cluster.nBrains = 1;
+    cluster.topology.version = 1;
+    ClusterMachine machine = {};
+    machine.uuid = 0x10000;
+    machine.isBrain = true;
+    machine.kind = MachineConfig::MachineKind::vm;
+    machine.backing = ClusterMachineBacking::owned;
+    machine.lifetime = MachineLifetime::owned;
+    cluster.topology.machines.push_back(machine);
+    assert(registry->createCluster(cluster, nullptr, &failure));
+
+    auto unbound = recovery;
+    unbound.replacementContainerUUID = 0;
+    unbound.replacementPlanSHA256.clear();
+    String unboundBytes, expectedBoundBytes;
+    assert(BitseryEngine::serialize(unboundBytes, unbound));
+    assert(BitseryEngine::serialize(expectedBoundBytes, recovery));
+    const auto input = directory + "/unbound.bin";
+    const auto mismatchedInput = directory + "/mismatched-unbound.bin";
+    auto mismatched = unbound;
+    ++mismatched.seedGeneration;
+    String mismatchedBytes;
+    assert(BitseryEngine::serialize(mismatchedBytes, mismatched));
+    assert(ContainerStore::atomicWriteRuntimeFile(String(mismatchedInput.c_str()), mismatchedBytes, &failure));
+    const auto blockedParent = directory + "/regular-file";
+    const auto badOutput = blockedParent + "/bound.bin";
+    const auto goodOutput = directory + "/bound.bin";
+    assert(ContainerStore::atomicWriteRuntimeFile(String(input.c_str()), unboundBytes, &failure));
+    assert(ContainerStore::atomicWriteRuntimeFile(String(blockedParent.c_str()), unboundBytes, &failure));
+    registry.reset();
+    auto runStage = [&](const std::string& inputPath, const std::string& output) {
+      const pid_t child = fork();
+      assert(child >= 0);
+      if (child == 0)
+      {
+        if (setenv("PRODIGY_MOTHERSHIP_TIDESDB_PATH", directory.c_str(), 1) != 0) _exit(127);
+        execl(mothership, mothership, "stageStatefulReseedReplacement", inputPath.c_str(), output.c_str(), nullptr);
+        _exit(127);
+      }
+      int status = 0;
+      assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
+      return WEXITSTATUS(status);
+    };
+    assert(runStage(mismatchedInput, goodOutput) == EXIT_FAILURE);
+    assert(!std::filesystem::exists(goodOutput));
+    assert(runStage(input, badOutput) == EXIT_FAILURE);
+    assert(!std::filesystem::exists(badOutput));
+    assert(runStage(input, goodOutput) == EXIT_SUCCESS);
+    String actualBoundBytes;
+    Filesystem::openReadAtClose(-1, String(goodOutput.c_str()), actualBoundBytes);
+    assert(actualBoundBytes == expectedBoundBytes);
+    registry = std::make_unique<MothershipClusterRegistry>(path);
+  }
   assert(registry->persistStatefulReseed(reseed, &failure));
+  auto postAdmissionRenewal = heldRenewal;
+  postAdmissionRenewal.intent.source.retainUntilMilliseconds += 10'000;
+  assert(!registry->persistStatefulReseedStage(postAdmissionRenewal, resumed, &failure,
+                                              donor.retainUntilMilliseconds));
   auto changed = reseed;
   ++changed.intent.replacementContainerUUID;
   assert(!registry->persistStatefulReseed(changed, &failure));
@@ -887,7 +986,8 @@ static int testStatefulReseedRegistry()
 
 int main(int argc, char **argv)
 {
-  if (argc == 2 && std::string_view(argv[1]) == "--stateful-reseed-only") return testStatefulReseedRegistry();
+  if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--stateful-reseed-only")
+    return testStatefulReseedRegistry(argc == 3 ? argv[2] : nullptr);
   {
     ProdigyNametagQualificationMachineBoot request = {};
     request.runUUID = 1; request.challengeUUID = 2; request.clusterUUID = 3; request.machineUUID = 4;

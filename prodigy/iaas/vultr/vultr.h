@@ -1451,6 +1451,7 @@ private:
     String cursor = {};
     std::string_view wantedLabel(
         reinterpret_cast<const char *>(label.data()), size_t(label.size()));
+    String candidateID = {};
     for (uint32_t page = 0; page < 10'000; ++page)
     {
       String url = {};
@@ -1478,17 +1479,20 @@ private:
         error.assign("vultr provisioning inventory parse failed"_ctv);
         co_return false;
       }
-      vultrAccumulateMachineIDsByLabel(doc, kind, wantedLabel, createdID, matchCount);
+      vultrAccumulateMachineIDsByLabel(doc, kind, wantedLabel, candidateID, matchCount);
       if (matchCount > 1)
       {
-        createdID.clear();
         error.snprintf<"vultr provisioning identity '{}' matched {itoa} machines"_ctv>(
             label, matchCount);
         co_return false;
       }
       String nextCursor = {};
       (void)vultrExtractPaginationNextCursor(doc, nextCursor);
-      if (nextCursor.empty()) co_return true;
+      if (nextCursor.empty())
+      {
+        createdID = std::move(candidateID);
+        co_return true;
+      }
       if (nextCursor.equals(cursor))
       {
         error.assign("vultr provisioning inventory pagination did not advance"_ctv);
@@ -1503,31 +1507,54 @@ private:
   ProdigyHostTask<bool> recoverCreatedMachineIDByLabel(CoroutineStack *coro,
                                                        MachineConfig::MachineKind kind,
                                                        const String& label,
-                                                       String& createdID)
+                                                       String& createdID,
+                                                       String& error)
   {
     createdID.clear();
+    error.clear();
+    String lastFailure = {};
 
     for (uint32_t attempt = 0; attempt < vultrCreateRecoveryMaxAttempts; ++attempt)
     {
       uint32_t matchCount = 0;
       String inventoryFailure = {};
+      String recoveredID = {};
       if (co_await findMachineIDByLabelAcrossInventory(
-              coro, kind, label, createdID, matchCount, inventoryFailure))
+              coro, kind, label, recoveredID, matchCount, inventoryFailure))
       {
-        if (matchCount == 1) co_return true;
+        if (matchCount == 1)
+        {
+          createdID = std::move(recoveredID);
+          co_return true;
+        }
       }
-      else if (matchCount > 1)
+      else
       {
-        co_return false;
+        if (matchCount > 1)
+        {
+          error = std::move(inventoryFailure);
+          co_return false;
+        }
+        lastFailure = std::move(inventoryFailure);
       }
 
+      if (attempt + 1 == vultrCreateRecoveryMaxAttempts) break;
       VultrHttpTransport client = transport();
       if (co_await client.wait(coro, std::chrono::milliseconds(vultrCreateRecoveryPollSleepMs)) == false)
       {
+        error.assign("vultr create recovery interrupted"_ctv);
         co_return false;
       }
     }
 
+    if (lastFailure.empty())
+    {
+      error.assign("timed out recovering vultr created machine identity"_ctv);
+    }
+    else
+    {
+      error = std::move(lastFailure);
+    }
     co_return false;
   }
 
@@ -2694,10 +2721,16 @@ public:
 
       if (createdID.empty())
       {
-        (void)(co_await recoverCreatedMachineIDByLabel(coro,
-                                                       config.kind,
-                                                       submission.label,
-                                                       createdID));
+        String recoveryFailure = {};
+        if (!co_await recoverCreatedMachineIDByLabel(coro,
+                                                     config.kind,
+                                                     submission.label,
+                                                     createdID,
+                                                     recoveryFailure))
+        {
+          createdID.clear();
+          if (!recoveryFailure.empty()) createFailure = std::move(recoveryFailure);
+        }
       }
       if (createdID.empty())
       {
@@ -3255,60 +3288,99 @@ private:
     String targetVPCID = {};
     {
       VultrHttpTransport client = transport();
-      String listURL = "https://api.vultr.com/v2/vpcs?per_page=200"_ctv;
-      MultiCurlClient::Result listResult = co_await client.send(
-          coro, client.request(MultiCurlClient::Method::get, listURL, nullptr,
-                               VultrHttpTransport::getTimeout));
-      if (VultrHttpTransport::succeeded(listResult) == false)
-      {
-        error.assign("vultr managed vpc cleanup list failed"_ctv);
-        co_return false;
-      }
-      simdjson::dom::parser parser;
-      simdjson::dom::element doc = {};
-      if (parser.parse(listResult.body.c_str(), listResult.body.size()).get(doc))
-      {
-        error.assign("vultr managed vpc cleanup list parse failed"_ctv);
-        co_return false;
-      }
-      simdjson::dom::array vpcs = {};
-      if (doc["vpcs"].get(vpcs) != simdjson::SUCCESS)
-      {
-        error.assign("vultr managed vpc cleanup list missing vpcs array"_ctv);
-        co_return false;
-      }
       uint32_t matches = 0;
-      for (auto vpc : vpcs)
+      String cursor = {};
+      Vector<String> scannedCursors = {};
+      bool inventoryComplete = false;
+      for (uint32_t page = 0; page < 10'000; ++page)
       {
-        std::string_view region = {}, candidateDescription = {}, id = {};
-        if (vpc["region"].get(region) != simdjson::SUCCESS ||
-            vpc["description"].get(candidateDescription) != simdjson::SUCCESS ||
-            vpc["id"].get(id) != simdjson::SUCCESS || id.empty() ||
-            region != std::string_view(reinterpret_cast<const char *>(runtimeEnvironment.providerScope.data()), size_t(runtimeEnvironment.providerScope.size())) ||
-            candidateDescription != std::string_view(reinterpret_cast<const char *>(description.data()), size_t(description.size())))
+        String listURL;
+        listURL.assign("https://api.vultr.com/v2/vpcs?per_page=200"_ctv);
+        if (cursor.empty() == false)
         {
-          continue;
+          listURL.append("&cursor="_ctv);
+          if (vultrAppendURLEncodedQueryValue(listURL, cursor, &error) == false)
+          {
+            co_return false;
+          }
         }
-        String subnet = {};
-        uint32_t prefixLength = 0;
-        if (vultrExtractVPCSubnetPlan(vpc, subnet, prefixLength) == false ||
-            subnet != wantedSubnet || prefixLength != wantedPrefixLength)
+        MultiCurlClient::Result listResult = co_await client.send(
+            coro, client.request(MultiCurlClient::Method::get, listURL, nullptr,
+                                 VultrHttpTransport::getTimeout));
+        if (VultrHttpTransport::succeeded(listResult) == false)
         {
-          error.snprintf<"vultr managed vpc cleanup '{}' does not match its subnet identity"_ctv>(description);
+          error.assign("vultr managed vpc cleanup list failed"_ctv);
           co_return false;
         }
-        targetVPCID.assign(id);
-        matches += 1;
+        simdjson::dom::parser parser;
+        simdjson::dom::element doc = {};
+        if (parser.parse(listResult.body.c_str(), listResult.body.size()).get(doc))
+        {
+          error.assign("vultr managed vpc cleanup list parse failed"_ctv);
+          co_return false;
+        }
+        simdjson::dom::array vpcs = {};
+        if (doc["vpcs"].get(vpcs) != simdjson::SUCCESS)
+        {
+          error.assign("vultr managed vpc cleanup list missing vpcs array"_ctv);
+          co_return false;
+        }
+        for (auto vpc : vpcs)
+        {
+          std::string_view region = {}, candidateDescription = {}, id = {};
+          if (vpc["region"].get(region) != simdjson::SUCCESS ||
+              vpc["description"].get(candidateDescription) != simdjson::SUCCESS ||
+              vpc["id"].get(id) != simdjson::SUCCESS || id.empty() ||
+              region != std::string_view(reinterpret_cast<const char *>(runtimeEnvironment.providerScope.data()), size_t(runtimeEnvironment.providerScope.size())) ||
+              candidateDescription != std::string_view(reinterpret_cast<const char *>(description.data()), size_t(description.size())))
+          {
+            continue;
+          }
+          String subnet = {};
+          uint32_t prefixLength = 0;
+          if (vultrExtractVPCSubnetPlan(vpc, subnet, prefixLength) == false ||
+              subnet != wantedSubnet || prefixLength != wantedPrefixLength)
+          {
+            error.snprintf<"vultr managed vpc cleanup '{}' does not match its subnet identity"_ctv>(description);
+            co_return false;
+          }
+          targetVPCID.assign(id);
+          matches += 1;
+        }
+        if (matches > 1)
+        {
+          error.snprintf<"vultr managed vpc cleanup '{}' is ambiguous"_ctv>(description);
+          co_return false;
+        }
+        String nextCursor = {};
+        (void)vultrExtractPaginationNextCursor(doc, nextCursor);
+        if (nextCursor.empty())
+        {
+          inventoryComplete = true;
+          break;
+        }
+        for (const String& scannedCursor : scannedCursors)
+        {
+          if (nextCursor == scannedCursor)
+          {
+            error.assign("vultr managed vpc cleanup pagination cycle"_ctv);
+            co_return false;
+          }
+        }
+        scannedCursors.push_back(cursor);
+        if (nextCursor == cursor)
+        {
+          error.assign("vultr managed vpc cleanup pagination did not advance"_ctv);
+          co_return false;
+        }
+        cursor = std::move(nextCursor);
       }
-      if (matches > 1)
+      if (inventoryComplete == false)
       {
-        error.snprintf<"vultr managed vpc cleanup '{}' is ambiguous"_ctv>(description);
+        error.assign("vultr managed vpc cleanup pagination limit exceeded"_ctv);
         co_return false;
       }
-      if (matches == 0)
-      {
-        co_return true;
-      }
+      if (matches == 0) co_return true;
       String deleteURL = {};
       deleteURL.snprintf<"https://api.vultr.com/v2/vpcs/{}"_ctv>(targetVPCID);
       MultiCurlClient::Result deleteResult = {};
