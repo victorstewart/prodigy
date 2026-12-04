@@ -172,6 +172,18 @@ int ct_egress(struct __sk_buff *skb)
     l3_data = (void *)(eth + 1);
   }
 
+  // The container/netkit MTU protects private overlay delivery.  Public
+  // Wormhole replies have a narrower route-specific contract: they may leave
+  // the private jumbo path only after exact flow authentication, and must fit
+  // the same 1448-byte inner budget used for remote public ingress.
+  l3Offset = (__u32)((const __u8 *)l3_data - (const __u8 *)data);
+  l3Length = ((__u32)skb->len > l3Offset) ? ((__u32)skb->len - l3Offset) : 0u;
+  if (wormholeReply == SWITCHBOARD_WORMHOLE_REPLY_PUBLIC &&
+      l3Length > WORMHOLE_PUBLIC_INGRESS_L3_MTU)
+  {
+    return NETKIT_DROP;
+  }
+
   // A reply is authenticated against the selected server's exact public
   // wormhole flow before reaching this point.  Its destination is the
   // originating whitehole tuple, whose binding is the authoritative client

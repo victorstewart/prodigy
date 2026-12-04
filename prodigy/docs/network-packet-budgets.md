@@ -52,7 +52,29 @@ Worked examples:
 - A non-wormhole `interContainerMTU = 9000` with IPv6 overlay requires at least `9040` bytes of underlay L3 MTU, or `9054` Ethernet-frame bytes before VLAN/FCS.
 - A public wormhole on a standard `1500`-byte underlay supports up to `1448` bytes of external L3 traffic when delivery crosses machines: Prodigy adds the `52`-byte IPv6 plus provenance header, producing an exact `1500`-byte outer L3 packet. Admission rejects a smaller underlay, and the balancer enforces the paired `1448`-byte external L3 contract before remote encapsulation.
 
-Current caveat: the `interContainerMTU` gate runs before route classification in the container egress program. A workload with a wormhole therefore uses the static `1448`-byte budget for both its public ingress contract and its private/container egress, even on a jumbo underlay, although public egress itself adds `0` bytes. Preserving a larger public ingress MTU on jumbo hosts requires a separately synchronized per-host BPF ingress budget and matching container MTU; it is not provided by this contract.
+`interContainerMTU` owns the private container-overlay budget only. It uses the
+IPv6 overlay calculation (`underlay - 40`) even for a container that has a
+Wormhole, so a `9040`-byte underlay may carry `9000`-byte private traffic. The
+Wormhole's public contract is enforced only after its route is authenticated:
+the ingress portal bounds remote delivery to `1448` L3 bytes, and the exact
+authenticated reply route applies the same bound before it leaves the
+container. This prevents a public path from inheriting a private jumbo budget
+without shrinking unrelated private traffic.
+
+A container with a Wormhole also installs an `RTAX_MTU=1448` metric on its
+IPv4 and IPv6 default routes. The more-specific private container `/88` route
+continues to select the jumbo private-overlay MTU. This is the smallest safe
+kernel PMTU split: unmatched external destinations use the public budget,
+while mesh and any other more-specific destination retain their own route
+metrics. The default metric is installed with route replacement so retained
+container network namespaces cannot preserve the former jumbo default route.
+
+The control-plane `TCP_MAXSEG` value is derived from `interContainerMTU` and
+therefore applies only to Prodigy's private control-plane sockets. It is not a
+public-Wormhole MSS clamp. The Wormhole default-route metric presents the
+`1448`-byte L3 contract to public application TCP and UDP/QUIC, while IPv6 Path
+MTU discovery must retain valid ICMPv6 Packet Too Big handling rather than
+assuming the private jumbo budget applies to an external path.
 
 ## Source paths
 

@@ -1161,7 +1161,7 @@ static void testSystemEgressPolicyConstrainsIPv4(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
-static void testContainerNetworkPolicyReservesWormholeProvenanceBudget(TestSuite& suite)
+static void testContainerNetworkPolicySeparatesWormholePrivateAndPublicBudgets(TestSuite& suite)
 {
   OverlayTestNeuron neuron = {};
   NeuronBase *previousNeuron = thisNeuron;
@@ -1175,23 +1175,28 @@ static void testContainerNetworkPolicyReservesWormholeProvenanceBudget(TestSuite
 
   container_network_policy policy = {};
   String failure = {};
-  suite.expect(container.buildContainerNetworkPolicy(policy, &failure) == false,
-               "container_network_policy_rejects_private_mtu_that_exceeds_wormhole_provenance_budget");
-  suite.expect(failure.equals("inter-container mtu 9000 exceeds safe underlay budget 1448 for container 36864"_ctv),
-               "container_network_policy_reports_wormhole_provenance_budget_rejection");
+  suite.expect(container.buildContainerNetworkPolicy(policy, &failure),
+               "container_network_policy_accepts_9000_private_mtu_for_wormhole_on_9040_underlay");
+  suite.expect(policy.interContainerMTU == switchboardPacketBudgetRemoteInnerMTU(neuron.eth.mtu, false) &&
+                   policy.interContainerMTU == 9000u && failure.size() == 0,
+               "container_network_policy_keeps_private_wormhole_traffic_at_exact_9000_budget");
+  suite.expect(switchboardPacketBudgetExternalIngressUnderlayMTUValid(neuron.eth.mtu) &&
+                   switchboardPacketBudgetExternalIngressRequiredUnderlayMTU() == 1500u &&
+                   WORMHOLE_PUBLIC_INGRESS_L3_MTU == 1448u,
+               "container_network_policy_keeps_public_wormhole_admission_at_1448_on_1500_underlay");
 
-  neuron.configuredInterContainerMTU = 1448;
+  neuron.configuredInterContainerMTU = 9001;
   policy = {};
   failure.clear();
-  suite.expect(container.buildContainerNetworkPolicy(policy, &failure),
-               "container_network_policy_accepts_exact_wormhole_provenance_budget");
-  suite.expect(policy.interContainerMTU == 1448,
-               "container_network_policy_keeps_jumbo_wormhole_private_traffic_within_public_ingress_budget");
+  suite.expect(container.buildContainerNetworkPolicy(policy, &failure) == false,
+               "container_network_policy_rejects_private_mtu_above_9000_underlay_budget");
+  suite.expect(failure.equals("inter-container mtu 9001 exceeds safe underlay budget 9000 for container 36864"_ctv),
+               "container_network_policy_reports_private_wormhole_budget_rejection");
 
   thisNeuron = previousNeuron;
 }
 
-static void testContainerNetworkPolicyFitsWormholeInStandardUnderlay(TestSuite& suite)
+static void testContainerNetworkPolicyKeepsPrivateAndPublicStandardUnderlayBudgetsDistinct(TestSuite& suite)
 {
   OverlayTestNeuron neuron = {};
   NeuronBase *previousNeuron = thisNeuron;
@@ -1206,25 +1211,31 @@ static void testContainerNetworkPolicyFitsWormholeInStandardUnderlay(TestSuite& 
   String failure = {};
   suite.expect(container.buildContainerNetworkPolicy(policy, &failure),
                "container_network_policy_accepts_wormhole_on_standard_underlay");
-  suite.expect(policy.interContainerMTU == 1448u,
-               "container_network_policy_clamps_wormhole_to_standard_underlay_inner_budget");
+  suite.expect(policy.interContainerMTU == switchboardPacketBudgetRemoteInnerMTU(neuron.eth.mtu, false) &&
+                   policy.interContainerMTU == 1460u,
+               "container_network_policy_preserves_private_standard_underlay_inner_budget");
   suite.expect(failure.size() == 0,
                "container_network_policy_standard_underlay_wormhole_keeps_failure_empty");
+  suite.expect(switchboardPacketBudgetExternalIngressUnderlayMTUValid(neuron.eth.mtu) &&
+                   switchboardPacketBudgetExternalIngressUnderlayMTUValid(neuron.eth.mtu - 1u) == false &&
+                   switchboardPacketBudgetExternalIngressRequiredUnderlayMTU() == 1500u &&
+                   WORMHOLE_PUBLIC_INGRESS_L3_MTU == 1448u,
+               "container_network_policy_admits_public_wormhole_only_at_1500_underlay_with_1448_l3_cap");
 
-  neuron.configuredInterContainerMTU = 1448;
+  neuron.configuredInterContainerMTU = 1460;
   policy = {};
   failure.clear();
   suite.expect(container.buildContainerNetworkPolicy(policy, &failure),
                "container_network_policy_accepts_exact_wormhole_standard_underlay_budget");
-  suite.expect(policy.interContainerMTU == 1448u,
+  suite.expect(policy.interContainerMTU == 1460u,
                "container_network_policy_preserves_exact_wormhole_standard_underlay_budget");
 
-  neuron.configuredInterContainerMTU = 1449;
+  neuron.configuredInterContainerMTU = 1461;
   policy = {};
   failure.clear();
   suite.expect(container.buildContainerNetworkPolicy(policy, &failure) == false,
                "container_network_policy_rejects_wormhole_budget_above_standard_underlay");
-  suite.expect(failure.equals("inter-container mtu 1449 exceeds safe underlay budget 1448 for container 5376"_ctv),
+  suite.expect(failure.equals("inter-container mtu 1461 exceeds safe underlay budget 1460 for container 5376"_ctv),
                "container_network_policy_reports_wormhole_standard_underlay_budget_rejection");
 
   thisNeuron = previousNeuron;
@@ -1437,11 +1448,18 @@ static void testContainerPeerEgressRouterPassesRemoteOverlayThroughHost(TestSuit
     gatewayMAC.mac[5] = 0x01;
     peerProgram.setArrayElement("gw_mac_map"_ctv, 0, gatewayMAC);
 
-    Vector<uint8_t> frame = makeIPv6UDPFrame(
+    Vector<uint8_t> payload = {};
+    payload.resize(9000u - sizeof(struct ipv6hdr) - sizeof(struct udphdr));
+    for (uint32_t index = 0; index < payload.size(); index += 1)
+    {
+      payload[index] = static_cast<uint8_t>((index * 29u + 7u) & 0xffu);
+    }
+    Vector<uint8_t> frame = makeIPv6UDPFrameWithPayload(
         "fdf8:d94c:7c33:e26e:ca4b:f501:f454:a6ee",
         "fdf8:d94c:7c33:e26e:ca4b:f501:e160:7c7b",
         8443,
         47'156,
+        payload,
         true);
     Vector<uint8_t> output = {};
     output.resize(frame.size() + sizeof(struct ipv6hdr) + 64u);
@@ -1454,6 +1472,8 @@ static void testContainerPeerEgressRouterPassesRemoteOverlayThroughHost(TestSuit
 
     suite.expect(bpf_prog_test_run_opts(peerProgram.prog_fd, &opts) == 0 && opts.retval == NETKIT_PASS,
                  "container_peer_egress_router_routed_ula_preserves_host_stack_pass");
+    suite.expect(frame.size() - sizeof(struct ethhdr) == 9000u,
+                 "container_peer_egress_router_private_overlay_allows_exact_9000_l3_mtu");
     route.use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_DIRECT_MAC;
     std::memcpy(route.next_hop_mac, peerMAC, sizeof(peerMAC));
     parseIPv6Bytes("fe80::a", route.source6);
@@ -1695,7 +1715,7 @@ static void testContainerPeerEgressRouterRewritesCrossMachineWormholeReplyForOve
                  "container_peer_egress_router_cross_machine_wormhole_reply_sets_binding");
 
     Vector<uint8_t> payload = {};
-    payload.resize(2044u - sizeof(struct udphdr));
+    payload.resize(WORMHOLE_PUBLIC_INGRESS_L3_MTU - sizeof(struct ipv6hdr) - sizeof(struct udphdr));
     for (uint32_t index = 0; index < payload.size(); index += 1)
     {
       payload[index] = static_cast<uint8_t>((index * 41u + 23u) & 0xffu);
@@ -1754,7 +1774,9 @@ static void testContainerPeerEgressRouterRewritesCrossMachineWormholeReplyForOve
     int runResult = bpf_prog_test_run_opts(peerProgram.prog_fd, &opts);
     suite.expect(runResult == 0, "container_peer_egress_router_cross_machine_wormhole_reply_test_run_succeeds");
     suite.expect(opts.retval == NETKIT_PASS,
-                 "container_peer_egress_router_cross_machine_wormhole_reply_passes_to_host");
+                 "container_peer_egress_router_cross_machine_wormhole_reply_at_public_l3_cap_passes_to_host");
+    suite.expect(frame.size() - sizeof(struct ethhdr) == WORMHOLE_PUBLIC_INGRESS_L3_MTU,
+                 "container_peer_egress_router_cross_machine_wormhole_reply_has_exact_public_l3_cap");
     suite.expect(opts.data_size_out == frame.size() + sizeof(struct ipv6hdr),
                  "container_peer_egress_router_cross_machine_wormhole_reply_adds_outer_ipv6_header");
 
@@ -1847,6 +1869,29 @@ static void testContainerPeerEgressRouterRewritesCrossMachineWormholeReplyForOve
       suite.expect(checksumMatches,
                    "container_peer_egress_router_cross_machine_wormhole_reply_recomputes_udp_checksum");
     }
+
+    Vector<uint8_t> oversizedPayload = payload;
+    oversizedPayload.push_back(0x7fu);
+    Vector<uint8_t> oversizedFrame = makeIPv6UDPFrameWithPayload(
+        "fdf8:d94c:7c33:e26e:ca4b:f501:f454:a6ee",
+        "fdf8:d94c:7c33:e26e:ca4b:f501:e160:7c7b",
+        8443,
+        47'156,
+        oversizedPayload,
+        true);
+    Vector<uint8_t> oversizedOutput = {};
+    oversizedOutput.resize(oversizedFrame.size() + sizeof(struct ipv6hdr) + 64u);
+    LIBBPF_OPTS(bpf_test_run_opts, oversizedOpts,
+                .data_in = oversizedFrame.data(),
+                .data_out = oversizedOutput.data(),
+                .data_size_in = static_cast<__u32>(oversizedFrame.size()),
+                .data_size_out = static_cast<__u32>(oversizedOutput.size()),
+                .repeat = 1, );
+    suite.expect(bpf_prog_test_run_opts(peerProgram.prog_fd, &oversizedOpts) == 0,
+                 "container_peer_egress_router_cross_machine_wormhole_reply_over_public_l3_cap_test_run_succeeds");
+    suite.expect(oversizedFrame.size() - sizeof(struct ethhdr) == WORMHOLE_PUBLIC_INGRESS_L3_MTU + 1u &&
+                     oversizedOpts.retval == NETKIT_DROP,
+                 "container_peer_egress_router_cross_machine_wormhole_reply_over_public_l3_cap_drops");
 
     peerProgram.close();
   }
@@ -3248,8 +3293,8 @@ int main(void)
   testContainerPeerOverlayRoutingSyncPopulatesMapsAndRemovesStaleEntries(suite);
   testContainerPeerRuntimeSyncPopulatesAndClearsWormholeEgressBindings(suite);
   testSystemEgressPolicyConstrainsIPv4(suite);
-  testContainerNetworkPolicyReservesWormholeProvenanceBudget(suite);
-  testContainerNetworkPolicyFitsWormholeInStandardUnderlay(suite);
+  testContainerNetworkPolicySeparatesWormholePrivateAndPublicBudgets(suite);
+  testContainerNetworkPolicyKeepsPrivateAndPublicStandardUnderlayBudgetsDistinct(suite);
   testContainerPeerEgressRouterLoadsAfterWormholeSourceRewrite(suite);
   testContainerPeerEgressRouterDropsPacketsOverConfiguredMTU(suite);
   testContainerPeerEgressRouterEnforcesSystemAllowlist(suite);

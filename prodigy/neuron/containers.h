@@ -492,6 +492,79 @@ static void installContainerMeshRoutes(NetDevice& device)
   addContainerNetworkRoute(container_network_subnet6);
 }
 
+// Netlink owns route construction. The pinned Netlink API intentionally
+// exposes addRoute rather than route metrics, so append the standard nested
+// RTAX_MTU attribute to its completed request before it is queued. This is
+// limited to the two default routes below; the more-specific container /88
+// route keeps the private overlay's jumbo packet budget.
+static bool appendContainerDefaultRouteMTU(NetlinkMessage *request, uint32_t mtu)
+{
+  if (request == nullptr || mtu == 0)
+  {
+    return false;
+  }
+
+  auto *header = reinterpret_cast<nlmsghdr *>(request->data);
+  if (header->nlmsg_type != RTM_NEWROUTE || header->nlmsg_len < NLMSG_LENGTH(sizeof(rtmsg)))
+  {
+    return false;
+  }
+
+  const uint32_t metricLength = RTA_LENGTH(sizeof(mtu));
+  const uint32_t metricsLength = RTA_LENGTH(RTA_ALIGN(metricLength));
+  const uint32_t offset = NLMSG_ALIGN(header->nlmsg_len);
+  const uint32_t nextLength = offset + RTA_ALIGN(metricsLength);
+  if (nextLength > sizeof(request->data))
+  {
+    return false;
+  }
+
+  auto *metrics = reinterpret_cast<rtattr *>(request->data + offset);
+  std::memset(metrics, 0, RTA_ALIGN(metricsLength));
+  metrics->rta_type = RTA_METRICS | NLA_F_NESTED;
+  metrics->rta_len = metricsLength;
+  auto *metric = reinterpret_cast<rtattr *>(RTA_DATA(metrics));
+  metric->rta_type = RTAX_MTU;
+  metric->rta_len = metricLength;
+  std::memcpy(RTA_DATA(metric), &mtu, sizeof(mtu));
+
+  // Reconcile a retained netns as well as a new one: replace the existing
+  // family/default-route tuple when present, or create it when it is absent.
+  header->nlmsg_flags |= NLM_F_REPLACE;
+  header->nlmsg_len = nextLength;
+  request->setPayloadLen(nextLength);
+  return true;
+}
+
+static bool installContainerWormholeDefaultRouteMTU(NetDevice& device, bool hasWormholes)
+{
+  if (hasWormholes == false)
+  {
+    return true;
+  }
+
+  for (const int family : {AF_INET6, AF_INET})
+  {
+    IPPrefix defaultRoute = {};
+    defaultRoute.network.is6 = family == AF_INET6;
+    const bool generated = device.generateRequest([&](NetlinkMessage *request) {
+      IPAddress none = {};
+      device.socket.addRoute(request, 0, device.ifidx, defaultRoute, none, none);
+      if (appendContainerDefaultRouteMTU(request, WORMHOLE_PUBLIC_INGRESS_L3_MTU) == false)
+      {
+        auto *header = reinterpret_cast<nlmsghdr *>(request->data);
+        header->nlmsg_type = NLMSG_ERROR;
+      }
+    });
+    if (generated == false)
+    {
+      return false;
+    }
+  }
+
+  return device.flushDiscardChecked();
+}
+
 template <typename Key>
 struct ProdigyOverlayPresenceMirror {
   Vector<Key> keys = {};
@@ -3025,9 +3098,11 @@ public:
     const uint32_t configuredMTU = thisNeuron->configuredInterContainerMTU;
     const uint32_t hostMTU = thisNeuron->eth.mtu;
     const bool hasWormholes = plan.wormholes.empty() == false;
-    const uint32_t safeMTU = hasWormholes
-                                 ? switchboardPacketBudgetWormholeInnerMTU(hostMTU)
-                                 : switchboardPacketBudgetRemoteInnerMTU(hostMTU, false);
+    // The netkit MTU owns private container delivery.  A Wormhole's public
+    // ingress and authenticated reply paths enforce their own 1448-byte
+    // contract after routing has identified them; applying that public
+    // contract here would incorrectly shrink every private overlay flow.
+    const uint32_t safeMTU = switchboardPacketBudgetRemoteInnerMTU(hostMTU, false);
     if (hasWormholes && switchboardPacketBudgetExternalIngressUnderlayMTUValid(hostMTU) == false)
     {
       basics_log("container wormhole mtu budget mismatch uuid=%llu hostMTU=%u required=%u hostIfidx=%u\n",
@@ -3627,6 +3702,11 @@ public:
     if (plan.system.kind == SystemContainerKind::crossClusterMasqueGateway &&
         configureCrossClusterMasqueGatewayIPv6Forwarding(namespaces.peer, namespaces.host, netdevs.peer.name, plan.uuid, failureReport) == false)
       co_return false;
+    if (installContainerWormholeDefaultRouteMTU(netdevs.peer, plan.wormholes.empty() == false) == false)
+    {
+      if (failureReport) failureReport->snprintf<"failed to restore public default-route mtu for container {itoa}"_ctv>(plan.uuid);
+      co_return false;
+    }
     co_return finishNetworkRestore(failureReport);
   }
 
@@ -3802,6 +3882,16 @@ public:
     // Mesh subscriptions target datacenter-scoped container IPv6s (prefix11 + dpfx + machine + fragment).
     // Add datacenter-wide /96 routes so cross-machine container traffic is routable from this netns.
     installContainerMeshRoutes(peer);
+    if (installContainerWormholeDefaultRouteMTU(peer, plan.wormholes.empty() == false) == false)
+    {
+      if (failureReport)
+      {
+        failureReport->snprintf<"failed to install public default-route mtu for container {itoa}"_ctv>(plan.uuid);
+      }
+      ::close(peernetnsfd);
+      ::close(hostnetnsfd);
+      return false;
+    }
 
     struct container_network_policy networkPolicy = {};
     if (buildContainerNetworkPolicy(networkPolicy, failureReport) == false)
