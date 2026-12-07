@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <condition_variable>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -900,6 +901,11 @@ public:
     return nullptr;
   }
   static bool privateBGPConsumer(const Switchboard& board) { return board.privateBGPBoundaryConsumer; }
+  static String resolveBalancerObjectPath(void)
+  {
+    return Switchboard::resolveBalancerObjectPath();
+  }
+
   static void installPrograms(Switchboard& board, BPFProgram& router, BPFProgram& ingress)
   {
     router.obj = reinterpret_cast<struct bpf_object *>(uintptr_t(routerRingMapFD));
@@ -1060,6 +1066,64 @@ public:
     ingress.obj = nullptr;
   }
 };
+
+static void verifyExecutableSiblingBalancerObjectPath(TestSuite& suite)
+{
+  const char *savedOverride = std::getenv("SWITCHBOARD_BALANCER_OBJ");
+  String savedOverrideText = {};
+  if (savedOverride)
+  {
+    savedOverrideText.assign(savedOverride);
+  }
+  ::unsetenv("SWITCHBOARD_BALANCER_OBJ");
+
+  String executablePath = {};
+  String siblingPath = {};
+  bool fixtureCreated = false;
+  bool fixtureOwned = false;
+  const bool executableResolved = prodigyResolveCurrentExecutablePath(executablePath);
+  if (executableResolved)
+  {
+    prodigyDirname(executablePath, siblingPath);
+    if (siblingPath.size() > 0 && siblingPath[siblingPath.size() - 1] != '/')
+    {
+      siblingPath.append('/');
+    }
+    siblingPath.append("balancer.ebpf.o"_ctv);
+    int fixture = ::open(siblingPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fixture >= 0)
+    {
+      fixtureOwned = true;
+      fixtureCreated = ::write(fixture, "bpf", 3) == 3;
+      ::close(fixture);
+    }
+    else if (errno == EEXIST)
+    {
+      fixtureCreated = true;
+    }
+  }
+
+  char originalCwd[PATH_MAX] = {};
+  const bool cwdCaptured = ::getcwd(originalCwd, sizeof(originalCwd)) != nullptr;
+  const bool switchedToRoot = cwdCaptured && ::chdir("/") == 0;
+  String resolvedPath = {};
+  if (switchedToRoot)
+  {
+    resolvedPath = SwitchboardRingTestAccess::resolveBalancerObjectPath();
+    (void)::chdir(originalCwd);
+  }
+
+  suite.expect(executableResolved && fixtureCreated && switchedToRoot && resolvedPath.equals(siblingPath),
+               "switchboard_balancer_object_resolves_executable_sibling_from_root_cwd");
+  if (fixtureOwned && siblingPath.size() > 0)
+  {
+    (void)::unlink(siblingPath.c_str());
+  }
+  if (savedOverride)
+  {
+    ::setenv("SWITCHBOARD_BALANCER_OBJ", savedOverrideText.c_str(), 1);
+  }
+}
 
 static bool runQuicUntilSettled(TestRing& ring, bool& receipt, bool& receiptValue)
 {
@@ -2565,6 +2629,7 @@ int main()
     suite.expect(board.setPrivateBGPBoundaryConsumer(false) && !SwitchboardRingTestAccess::privateBGPConsumer(board),
                  "private_bgp_boundary_consumer_released_after_last_fallback");
   }
+  verifyExecutableSiblingBalancerObjectPath(suite);
   runOwnerPublicationSuccess(suite);
   runOwnerStaleGeneration(suite);
   runOwnerResetCancelsLateWorker(suite);

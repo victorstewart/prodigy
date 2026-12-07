@@ -1005,6 +1005,22 @@ private:
       return resolvedPath;
     }
 
+    String executablePath = {};
+    if (prodigyResolveCurrentExecutablePath(executablePath))
+    {
+      String executableDirectory = {};
+      prodigyDirname(executablePath, executableDirectory);
+      if (executableDirectory.size() > 0 && executableDirectory[executableDirectory.size() - 1] != '/')
+      {
+        executableDirectory.append('/');
+      }
+      executableDirectory.append("balancer.ebpf.o"_ctv);
+      if (fileReadable(executableDirectory.c_str()))
+      {
+        return executableDirectory;
+      }
+    }
+
     if (fileReadable("/root/balancer.ebpf.o"))
     {
       resolvedPath.assign("/root/balancer.ebpf.o");
