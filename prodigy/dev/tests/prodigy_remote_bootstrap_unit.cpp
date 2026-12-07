@@ -1566,7 +1566,11 @@ int main(void)
   suite.expect(stringContains(socketDiagnosticsCommand, expectedDiagnosticsTimeoutNeedle.c_str()), "control_socket_failure_diagnostics_use_timeout_knob");
 
   suite.expect(stringContains(singleSeedPlan.installCommand, "tar --zstd -xf"), "plan_install_command_extract_bundle");
-  suite.expect(stringContains(singleSeedPlan.installCommand, "tar --no-same-owner --same-permissions -xf"), "plan_install_command_extract_stage_payload");
+  suite.expect(stringContains(singleSeedPlan.installCommand, "tar --no-same-owner --same-permissions --no-overwrite-dir -xf"), "plan_install_command_extract_stage_payload");
+  suite.expect(stringContains(singleSeedPlan.installCommand, "install -d -m 0700 /var/lib/prodigy"), "plan_install_command_private_state_directory");
+  suite.expect(stringContains(singleSeedPlan.installCommand, "mkdir -p /var/lib/prodigy") == false &&
+                   stringContains(singleSeedPlan.installCommand, " /var/lib/prodigy /containers") == false,
+               "plan_install_command_never_creates_public_state_directory");
   suite.expect(stringContains(singleSeedPlan.installCommand, "/tmp/prodigy.remote-bootstrap.payload.tar"), "plan_install_command_stage_payload_path");
   suite.expect(stringContains(singleSeedPlan.installCommand, "rm -f '/tmp/prodigy.remote-bootstrap.payload.tar'"), "plan_install_command_removes_stage_payload");
   suite.expect(stringContains(singleSeedPlan.installCommand, "command -v zstd"), "plan_install_command_zstd_preflight");
@@ -1801,7 +1805,10 @@ int main(void)
                "plan_systemd_proves_loop_support");
   suite.expect(stringContains(plan.systemdUnit, "loop device support is unavailable"), "plan_systemd_fails_without_loop_support");
   suite.expect(stringContains(plan.systemdUnit, "mount -o loop,nosuid,nodev"), "plan_systemd_container_root_mount");
-  suite.expect(stringContains(plan.systemdUnit, "ExecStartPre=/usr/bin/mkdir -p /run/prodigy /var/lib/prodigy /opt/prodigy-root/lib"), "plan_systemd_execstartpre");
+  suite.expect(stringContains(plan.systemdUnit, "ExecStartPre=/usr/bin/mkdir -p /run/prodigy /opt/prodigy-root/lib"), "plan_systemd_execstartpre");
+  suite.expect(stringContains(plan.systemdUnit, "ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/prodigy\n"), "plan_systemd_private_state_directory");
+  suite.expect(stringContains(plan.systemdUnit, "\nUMask=0077\n"), "plan_systemd_owner_only_umask");
+  suite.expect(stringContains(plan.systemdUnit, "mkdir -p /var/lib/prodigy") == false, "plan_systemd_never_creates_public_state_directory");
   suite.expect(stringContains(plan.systemdUnit, "WantedBy=multi-user.target"), "plan_systemd_wanted_by");
 
   {

@@ -744,6 +744,7 @@ add_executable(prodigy_brain_spot_async_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/p
 add_executable(prodigy_pairing_parser_adversarial_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_pairing_parser_adversarial_unit.cpp)
 add_executable(prodigy_bootstrap_config_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bootstrap_config_unit.cpp)
 add_executable(prodigy_persistent_state_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_persistent_state_unit.cpp)
+add_executable(prodigy_private_state_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_private_state_unit.cpp)
 add_executable(prodigy_stateful_serving_authority_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_stateful_serving_authority_unit.cpp)
 add_executable(prodigy_async_persistence_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_async_persistence_unit.cpp)
 add_executable(prodigy_brain_async_authority_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_async_authority_unit.cpp)
@@ -809,6 +810,7 @@ add_executable(prodigy_host_control_network_unit ${CMAKE_CURRENT_SOURCE_DIR}/tes
 add_executable(prodigy_host_delay_operation_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_host_delay_operation_unit.cpp)
 add_executable(prodigy_mothership_host_runtime_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_host_runtime_unit.cpp ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
 add_executable(prodigy_remote_bootstrap_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_remote_bootstrap_unit.cpp)
+add_executable(prodigy_local_secret_files_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_local_secret_files_unit.cpp)
 add_executable(prodigy_remote_bootstrap_smoke ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_remote_bootstrap_smoke.cpp)
 add_executable(prodigy_mothership_cluster_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_cluster_registry_unit.cpp)
 add_executable(prodigy_mothership_registry_store_format_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_registry_store_format_unit.cpp)
@@ -883,6 +885,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_pairing_parser_adversarial_unit
    prodigy_bootstrap_config_unit
    prodigy_persistent_state_unit
+   prodigy_private_state_unit
    prodigy_stateful_serving_authority_unit
    prodigy_async_persistence_unit
    prodigy_brain_async_authority_unit
@@ -945,6 +948,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_host_delay_operation_unit
    prodigy_mothership_host_runtime_unit
    prodigy_remote_bootstrap_unit
+   prodigy_local_secret_files_unit
    prodigy_remote_bootstrap_smoke
    prodigy_mothership_cluster_registry_unit
    prodigy_mothership_registry_store_format_unit
@@ -1274,6 +1278,8 @@ target_compile_options(prodigy_persistent_state_unit PUBLIC -O0 -fno-lto)
 target_compile_options(prodigy_test_cluster_boot_json PUBLIC -O2)
 target_compile_options(prodigy_bundle_artifact_unit PUBLIC -O2)
 target_compile_options(prodigy_remote_bootstrap_unit PUBLIC -O2)
+target_compile_options(prodigy_local_secret_files_unit PUBLIC -O2)
+target_compile_options(prodigy_private_state_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_host_runtime_unit PUBLIC -O2)
 target_compile_options(prodigy_remote_bootstrap_smoke PUBLIC -O2)
 target_compile_options(prodigy_mothership_cluster_registry_unit PUBLIC -O2)
@@ -2306,6 +2312,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
 
    add_test(
+      NAME prodigy_private_state_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_private_state_unit
+   )
+
+   add_test(
       NAME prodigy_runtime_environment_bgp_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_runtime_environment_bgp_unit
    )
@@ -2901,6 +2912,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(
       NAME prodigy_remote_bootstrap_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_remote_bootstrap_unit
+   )
+
+   add_test(
+      NAME prodigy_local_secret_files_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_local_secret_files_unit
    )
 
    add_test(

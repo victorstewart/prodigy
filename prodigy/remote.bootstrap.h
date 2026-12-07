@@ -1910,7 +1910,9 @@ static inline bool prodigyBuildRemoteBootstrapTransportTLSState(
 
 static inline void prodigyAppendRemoteContainerRootCommand(String& command, bool systemdUnit = false)
 {
-  command.append("mkdir -p /var/lib/prodigy /containers; fs=$(stat -f -c "_ctv);
+  // /var/lib/prodigy holds boot state, TLS keys, and credentials. install -d
+  // also tightens a directory that an older release created world-readable.
+  command.append("install -d -m 0700 /var/lib/prodigy; mkdir -p /containers; fs=$(stat -f -c "_ctv);
   command.append(systemdUnit ? "%%T" : "%T");
   command.append(" /containers 2>/dev/null || true); if [ \"$fs\" != btrfs ]; then if mountpoint -q /containers; then echo '/containers must be btrfs' >&2; exit 1; fi; if [ ! -e /sys/module/loop ]; then command -v modprobe >/dev/null 2>&1 || { echo 'loop module loader is unavailable' >&2; exit 1; }; modprobe loop || { echo 'could not load the loop device driver' >&2; exit 1; }; fi; if [ ! -e /sys/module/loop ] || [ ! -c /dev/loop-control ]; then echo 'loop device support is unavailable' >&2; exit 1; fi; img=/var/lib/prodigy/containers.btrfs.loop; if [ ! -e \"$img\" ]; then truncate -s 16G \"$img\" && mkfs.btrfs -f \"$img\" >/dev/null; fi; mount -o loop,nosuid,nodev \"$img\" /containers; fi; mkdir -p /containers/store /containers/storage"_ctv);
 }
@@ -1958,6 +1960,7 @@ static inline void renderProdigySystemdUnit(const String& remoteBinaryPath, cons
   unit.append("Wants=network-online.target\n\n"_ctv);
   unit.append("[Service]\n"_ctv);
   unit.append("Type=simple\n"_ctv);
+  unit.append("UMask=0077\n"_ctv);
   unit.append("Environment=LD_LIBRARY_PATH="_ctv);
   unit.append(remoteLibraryDirectory);
   unit.append("\n"_ctv);
@@ -1979,9 +1982,10 @@ static inline void renderProdigySystemdUnit(const String& remoteBinaryPath, cons
   unit.append("ExecStartPre=/bin/sh -lc "_ctv);
   prodigyAppendShellSingleQuoted(unit, containerRootCommand);
   unit.append("\n"_ctv);
+  unit.append("ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/prodigy\n"_ctv);
   unit.append("ExecStartPre=/usr/bin/mkdir -p "_ctv);
   unit.append(controlSocketDirectory);
-  unit.append(" /var/lib/prodigy "_ctv);
+  unit.append(" "_ctv);
   unit.append(remoteLibraryDirectory);
   unit.append("\n"_ctv);
   unit.append("ExecStart="_ctv);
@@ -2400,7 +2404,7 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
 
   plan.mkdirCommand.assign("mkdir -p "_ctv);
   prodigyAppendShellSingleQuoted(plan.mkdirCommand, remoteRootParent);
-  plan.mkdirCommand.append(" /var/lib/prodigy /containers/store /containers/storage"_ctv);
+  plan.mkdirCommand.append(" /containers/store /containers/storage"_ctv);
   if (plan.controlSocketDirectory.size() > 0)
   {
     plan.mkdirCommand.append(" "_ctv);
@@ -2413,6 +2417,7 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
     plan.mkdirCommand.append(" && chmod 700 "_ctv);
     prodigyAppendShellSingleQuoted(plan.mkdirCommand, plan.bootstrapSSHDirectory);
   }
+  plan.mkdirCommand.append(" && install -d -m 0700 /var/lib/prodigy"_ctv);
   plan.mkdirCommand.append(
       " || { rc=$?; (id || true) >&2; (pwd || true) >&2; (ls -ld / /root /var/lib /run || true) >&2; exit $rc; }"_ctv);
 
@@ -2425,7 +2430,9 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   plan.installCommand.append(plan.mkdirCommand);
   plan.installCommand.append("; "_ctv);
   prodigyAppendRemoteContainerRootCommand(plan.installCommand);
-  plan.installCommand.append("; tar --no-same-owner --same-permissions -xf "_ctv);
+  // Staged parents such as /root, /var, and /var/lib already exist remotely;
+  // their archived modes must never rewrite the host's directory modes.
+  plan.installCommand.append("; tar --no-same-owner --same-permissions --no-overwrite-dir -xf "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteStagePayloadPath);
   plan.installCommand.append(" -C /; sync -f "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, remoteRootParent);
@@ -2567,15 +2574,54 @@ static inline bool prodigyEnsureLocalDirectoryPath(const String& path, mode_t pe
 
   String pathText = {};
   pathText.assign(path);
-  std::error_code error = {};
-  std::filesystem::create_directories(std::filesystem::path(pathText.c_str()), error);
-  if (error)
+
+  // Staged trees are archived with their modes, so missing parents get an
+  // explicit public 0755 rather than whatever the process umask produces.
+  for (uint64_t index = 1; index < path.size(); ++index)
+  {
+    if (path[index] != '/')
+    {
+      continue;
+    }
+
+    String component = {};
+    component.assign(path.substr(0, index, Copy::yes));
+    if (::mkdir(component.c_str(), 0755) == 0)
+    {
+      if (::chmod(component.c_str(), 0755) != 0)
+      {
+        if (failure)
+        {
+          failure->snprintf<"failed to chmod local directory {} errno={itoa}"_ctv>(component, uint64_t(errno));
+        }
+        return false;
+      }
+    }
+    else if (errno != EEXIST)
+    {
+      if (failure)
+      {
+        failure->snprintf<"failed to create local directory {} errno={itoa}"_ctv>(component, uint64_t(errno));
+      }
+      return false;
+    }
+  }
+
+  if (::mkdir(pathText.c_str(), permissions) != 0 && errno != EEXIST)
   {
     if (failure)
     {
-      String errorText = {};
-      errorText.assign(error.message().c_str());
-      failure->snprintf<"failed to create local directory {} error={}"_ctv>(path, errorText);
+      failure->snprintf<"failed to create local directory {} errno={itoa}"_ctv>(path, uint64_t(errno));
+    }
+    return false;
+  }
+
+  struct stat directoryStatus = {};
+  if (::stat(pathText.c_str(), &directoryStatus) != 0 || S_ISDIR(directoryStatus.st_mode) == false)
+  {
+    if (failure)
+    {
+      failure->snprintf<"local directory path is not a directory {}"_ctv>(path);
     }
     return false;
   }

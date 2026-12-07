@@ -5776,10 +5776,10 @@ static bool bootstrapLocalProdigy(
   }
 
   String mkdirCommand = {};
-  mkdirCommand.assign("mkdir -p /var/lib/prodigy"_ctv);
+  mkdirCommand.assign("install -d -m 0700 /var/lib/prodigy"_ctv);
   if (controlSocketDirectory.size() > 0)
   {
-    mkdirCommand.append(" "_ctv);
+    mkdirCommand.append(" && mkdir -p "_ctv);
     prodigyAppendShellSingleQuoted(mkdirCommand, controlSocketDirectory);
   }
 
@@ -5796,7 +5796,10 @@ static bool bootstrapLocalProdigy(
   String systemdUnit;
   renderProdigySystemdUnit(installPaths.binaryPath, installPaths.libraryDirectory, controlSocketDirectory, systemdUnit);
   Filesystem::eraseFile("/etc/systemd/system/prodigy.service.tmp"_ctv);
-  if (Filesystem::openWriteAtClose(-1, "/etc/systemd/system/prodigy.service.tmp"_ctv, systemdUnit) < 0)
+  // The unit carries no secrets; keep it world-readable under Mothership's
+  // owner-only umask like every other system unit.
+  if (Filesystem::openWriteAtClose(-1, "/etc/systemd/system/prodigy.service.tmp"_ctv, systemdUnit) < 0 ||
+      ::chmod("/etc/systemd/system/prodigy.service.tmp", 0644) != 0)
   {
     if (failure)
     {
@@ -42017,6 +42020,10 @@ public:
 
 int main(int argc, char *argv[])
 {
+  // Mothership stages credentials, boot state, and SSH keys. Files and
+  // directories it creates are owner-only unless a caller sets a mode.
+  ::umask(S_IRWXG | S_IRWXO);
+
   if (argc < 2)
   {
     constexpr static char usage[] =

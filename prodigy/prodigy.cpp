@@ -2264,6 +2264,10 @@ public:
 #ifndef PRODIGY_RUNTIME_PERSISTENCE_UNIT
 int main(int argc, char *argv[])
 {
+  // Runtime state holds TLS keys and credentials. Make owner-only the default
+  // before any store, socket, or worker thread can create a file.
+  ::umask(S_IRWXG | S_IRWXO);
+
   String bootJSON;
   String bootJSONPath;
   String transportTLSJSONPath;

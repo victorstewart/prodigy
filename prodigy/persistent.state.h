@@ -10,6 +10,7 @@
 #include <networking/includes.h>
 #include <types/types.containers.h>
 #include <databases/embedded/tidesdb.h>
+#include <prodigy/private.tidesdb.h>
 #include <prodigy/bootstrap.config.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
 #include <prodigy/mothership/mothership.tunnel.auth.h>
@@ -5139,8 +5140,9 @@ private:
   constexpr static uint64_t snapshotFlushBytes = 64ULL * 1024 * 1024;
   // Boot authority and its secrets must survive a machine crash. TidesDB's
   // inherited default does not synchronize writes, including SST publication.
-  TidesDB db{""_ctv, TidesDB::Durability::full, snapshotFlushBytes};
-  TidesDB secretsDb{""_ctv, TidesDB::Durability::full, snapshotFlushBytes};
+  // Both stores are owner-only: public records still carry cluster authority.
+  ProdigyPrivateTidesDB db{""_ctv, TidesDB::Durability::full, snapshotFlushBytes};
+  ProdigyPrivateTidesDB secretsDb{""_ctv, TidesDB::Durability::full, snapshotFlushBytes};
 
   bool loadStoredBootStateRecord(ProdigyPersistentStoredBootState& record, String *failure = nullptr)
   {
