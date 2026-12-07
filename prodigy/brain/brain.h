@@ -42537,7 +42537,9 @@ public:
   // never later than the decision that relied on it.
   void reconcileUpdateSelfRolloutReceipts(void)
   {
-    if (weAreMaster == false || updateSelfState == UpdateSelfState::idle) return;
+    // Nothing is recorded after the master transfer: the log is then closed.
+    if (weAreMaster == false || updateSelfState == UpdateSelfState::idle ||
+        updateSelfState == UpdateSelfState::waitingForRelinquishEchos) return;
     String serialized = {}, authorityDigest = {};
     const bool authorityCurrent = serializeCurrentMasterAuthorityTransition(serialized, authorityDigest);
     for (BrainView *peer : brains)

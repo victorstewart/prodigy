@@ -87,8 +87,8 @@ no external IPv4 boundary and a fresh zero-workload observation. An exact regist
 Mothership-managed deployment. Neither receipt claims a healthy public application
 baseline. Brain checks the empty-workload condition again before publication,
 including admitted plans and pending artifact requests. A late workload fences the
-operation. Workload-bearing production clusters still require public-continuity
-evidence, which the candidate does not yet collect. The empty registered-cluster receipt and
+operation. Workload-bearing clusters require the live workload evidence and, for any
+non-test cluster, the serial-upgrade release gate described below. The empty registered-cluster receipt and
 the new capacity observations still require exact-artifact real-runtime qualification.
 
 Placement policy is a durable, operation-keyed authority record for one selected
@@ -106,6 +106,75 @@ they do not create a gateway, bridge two clusters, shift traffic, replicate an
 application, or retire a source. Independent-cluster migration remains unavailable
 until an application-specific bridge, identity/credential transfer procedure,
 fencing, and cutover owner exist.
+
+## Serial-upgrade release gate
+
+This gate is permanent. Mothership accepts a `same-cluster-rollout` target only
+with a passing serial-upgrade qualification receipt for that exact target
+bundle and the exact source bundle being upgraded. `planUpgrade` and
+`updateProdigy` both enforce it on every cluster except a registered
+Mothership-owned disposable test cluster (`deploymentMode: "test"`), where
+receipts are produced. No environment variable, flag or configuration
+disables it. `assert_upgrade_release_gate_contract.cmake` fails the build's
+test suite if the gate, its required cases or its exemption are removed or
+widened.
+
+A receipt lives beside the target bundle:
+
+```text
+<target bundle>.upgrade-qualification/<source bundle SHA-256>.<case>.receipt
+```
+
+It is canonical text bound to the target bundle, contract and release IDs, the
+source bundle, contract and release IDs, and the scenario version. It also
+records the probe counts and the SHA-256 of the Mothership that sealed it. Every
+required case must be present: `serial-normal`, `follower-link-flap` and
+`controller-crash`. Raising `ProdigyUpgradeQualificationScenarioVersion`
+invalidates every older receipt. The receipt is a release artifact, not a
+signature. It stops an unqualified candidate from being admitted by mistake,
+but it does not authenticate a publisher.
+
+Only `mothership sealUpgradeQualification` writes a receipt. It evaluates
+journals that Mothership wrote under `<test workspace>/upgrade-qualification/`
+while running its own operations:
+
+- `probeTestCluster` sampled the application endpoint;
+- `faultTestCluster` injected a fault;
+- `updateProdigy` dispatched the operation;
+- `upgradeRolloutReport` observed typed rollout receipts and cluster completion.
+
+The harness schedules these operations and never reads or edits the journals.
+
+A case passes only if all of the following hold:
+
+- Every rollout coordinator incarnation's typed receipts satisfy the serial
+  contract.
+- Every follower transitioned and reached `followerReady`.
+- The master transfer was issued, and Mothership then observed every Brain
+  runtime-ready on the target bundle.
+- Every machine's application endpoint was sampled with no gap over 3 s from
+  dispatch to completion. It served before dispatch and after completion.
+- No probe failed, except on the one faulted endpoint, from the fault until
+  that endpoint recovered.
+- A fault case injected exactly one fault of its mode, after the first
+  `followerReady` and before the master transfer. A link flap must hit that
+  first follower. A crash must hit the coordinator.
+
+The typed receipts come from the coordinating master (`upgradeRolloutReport`):
+`bundleStaged`, `followerTransitionIssued`, `registration`,
+`installedBundleDigestVerified`, `stateUploaded`, `authorityAcknowledged`,
+`followerReady` and `masterTransferIssued`. Each receipt carries a monotonic
+sequence number, the member Brain and machine, the member boot, and the
+authority generation. The master records each one no later than the gate that
+consumed it.
+
+Live workload evidence now replaces the planner's hard-coded rejection.
+Overlap capacity, the public continuity baseline and per-workload endpoint
+strategy are derived from the master's cluster report. A workload is admitted
+only if it is stateless, every instance is healthy and deployed, it runs on at
+least two machines, and the source and target runtime BPF objects are
+identical. Any unclassified, stateful, degraded or single-machine workload
+keeps admission closed.
 
 ## Stateful source retirement
 
@@ -220,7 +289,8 @@ Run these only against the exact candidate build being qualified.
 | Observation and admitted-update fences | `PRODIGY_TEST_UPGRADE_ADMISSION_OBSERVATION_ONLY=1 prodigy_brain_replication_credentials_unit` | nonce/master/boot/generation/transport/staleness rejection; admitted request fence and async contract-proof rejection | positive staging and update on a real bundle/fleet |
 | Placement policy | `PRODIGY_TEST_ONLY=placement-policy prodigy_brain_replication_credentials_unit` | durable-before-success ordering; failure rollback; idempotent replay/conflict; capability guard; restored selected-app eligibility; stateful rejection | actual workload movement, traffic cutover, provider capacity |
 | Container retirement journal | `prodigy_container_retirement_unit` and `prodigy_container_retirement_authority_unit` | immutable source identity; monotonic terminal acknowledgement; durability failures; adoption-only recovery; pending/terminal quarantine and delayed-report rejection; cold package restoration; valid unordered-map bootstrap encodings | cross-cluster storage/volume fencing, WAN behavior, production traffic continuity |
-| Serial-update harness contract | `prodigy_dev_serial_upgrade_runtime_qualification_unit` | launcher and receipt-contract checks | a completed serial update on a real cluster |
+| Serial-update harness contract | `prodigy_dev_serial_upgrade_runtime_qualification_unit` | launcher, case and receipt-scheduling contract checks | a completed serial update on a real cluster |
+| Release gate, receipts, workload owners, evaluator | `prodigy_upgrade_release_gate_unit`, `prodigy_upgrade_release_gate_contract` | receipt log prerequisites, serial validator, workload overlap/baseline derivation, receipt format and gate, journal evaluator, no-override source contract | a live rollout; run the qualification driver for that |
 | Provider host runtime | `prodigy_mothership_host_runtime_unit` | bounded host-Ring execution and deferred provider operation sequencing | a provider API result, VM lifecycle, routes, or cleanup on an account |
 
 The existing `prodigy_dev_os_update_reimage_matrix.sh` is not currently a valid

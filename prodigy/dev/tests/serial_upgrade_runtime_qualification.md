@@ -2,35 +2,58 @@
 
 ## Status
 
-This is a **blocked scenario specification**, not a runnable qualification yet. It
-uses only Mothership test-cluster operations and Discombobulator app artifacts.
-It does not authorize direct guest, machine, network, process, or filesystem
-control.
+This scenario is the **hard Prodigy release gate** for in-place upgrades. A
+`same-cluster-rollout` target is admitted on any non-test cluster only with a
+passing receipt for every case below. The receipts must name this exact target
+bundle and this exact source bundle. See
+[upgrade-and-relocation.md](../../docs/run-clusters/upgrade-and-relocation.md#serial-upgrade-release-gate).
 
-The serial-normal driver has pre-dispatch `planUpgrade` admission and
-concurrent Mothership application probes, but admission remains blocked as
-described below. A true `live19b -> candidate`, receipt-gated
-faults, and a post-exec digest-mismatch gate still require the owner changes
-listed below.
+The driver runs one case per disposable test cluster:
 
-## Current driver limit
+```bash
+prodigy_dev_serial_upgrade_runtime_qualification.sh SOURCE_PRODIGY SOURCE_MOTHERSHIP \
+   TARGET_BUNDLE SOURCE_BUNDLE APP_PLAN APP_ARTIFACT OPERATION_ID \
+   serial-normal|follower-link-flap|controller-crash
+```
 
-`prodigy_dev_serial_upgrade_runtime_qualification.sh` submits source and target
-bundles through `planUpgrade` and the admitted update path. It also requests
-Mothership application reports and probes during the update. The current planner
-rejects execution because live overlap capacity, target trust compatibility and
-public continuity evidence have no implemented owner yet. An unsupported local
-build cannot satisfy admission. No same-release or mixed-release runtime update
-has passed this driver; its shell contract tests do not establish such a pass.
+The harness performs these steps:
 
-The driver must use the application's actual client endpoint. A machine address
-and port do not identify an isolated application's endpoint. The existing
-placement scenario proves placement and retirement through reports only, and
-provides no uninterrupted client-traffic evidence.
+1. Requests `planUpgrade`.
+2. Starts a sequential `probeTestCluster` stream against every machine's
+   endpoint.
+3. Dispatches `updateProdigy`.
+4. Polls `upgradeRolloutReport` until Mothership observes the master transfer
+   and every Brain runtime-ready on the target bundle.
+5. Asks Mothership to `sealUpgradeQualification`.
 
-The `follower-link-reconnect` case exits 77 until a typed per-member rollout
-receipt is available. It must not infer that receipt from a stage string or a
-fixed sleep.
+For the fault cases, it calls `faultTestCluster` once, at the first
+`followerReady` receipt:
+
+- `follower-link-flap` runs two 1 s link flaps on that follower;
+- `controller-crash` performs a 2 s whole-machine crash of the coordinator.
+
+Mothership owns every observation journal and the evaluation. The harness only
+schedules Mothership operations.
+
+Implemented owners:
+
+- Typed per-member rollout receipts come from the coordinating master
+  (`pullUpgradeRolloutReport`). They are validated against the serial contract
+  by `prodigyValidateSerialRolloutReceipts`.
+- Live overlap capacity, public continuity baseline and endpoint strategy are
+  derived from the master's cluster report
+  (`mothership.upgrade.workload.h`).
+- Mothership-owned journals and the evaluator are in
+  `prodigy/upgrade.qualification.h`.
+
+Still open:
+
+- Step 4 below, the `postExecBundleDigestMismatch` fault, has no test-provider
+  operation yet. It is not a required case.
+- A source release that predates typed rollout receipts cannot produce a
+  qualifying run, because its coordinator emits no receipts. The live
+  `runtime19b` coordinator also restarts every follower in one continuation.
+  See "First hop from runtime19b" in the upgrade guide.
 
 ## Required qualification once admission is available
 
@@ -127,6 +150,7 @@ They are useful diagnostics, but not a typed runtime-qualification interface.
    The event-driven extension must run probes and application reports during
    the update and preserve their timestamped outcomes.
 
-Until those five items exist, this scenario must remain an unqualified plan.
-The current serial coordinator's gating is covered by focused unit tests, but
-that is not a mixed-version test-cluster qualification.
+Items 2, 3 and 5 are now implemented: receipt-scheduled faults, typed
+per-member receipts, and Mothership-journaled continuity evidence. Item 1
+remains for sources that predate typed receipts. Item 4 remains open and is not
+yet a required case.
