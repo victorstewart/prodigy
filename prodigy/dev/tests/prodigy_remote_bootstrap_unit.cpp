@@ -15,6 +15,7 @@
 #include <string>
 #include <netinet/in.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -299,6 +300,17 @@ static uint16_t reserveLoopbackPort(void)
   return port;
 }
 
+// Fixture children must not outlive the test process. A timeout or crash kills
+// the test without running destructors, so the kernel delivers SIGKILL to the
+// child when its parent dies.
+static void bindFixtureChildToParent(pid_t parent)
+{
+  if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent)
+  {
+    _exit(126);
+  }
+}
+
 class ScopedSilentTCPPeer {
 public:
   uint16_t port = 0;
@@ -326,9 +338,11 @@ public:
       return;
     }
     port = ntohs(address.sin_port);
+    const pid_t parent = ::getpid();
     pid = ::fork();
     if (pid == 0)
     {
+      bindFixtureChildToParent(parent);
       int peer = ::accept(listener, nullptr, nullptr);
       if (peer >= 0)
       {
@@ -456,9 +470,11 @@ public:
       return;
     }
 
+    const pid_t parent = ::getpid();
     pid = ::fork();
     if (pid == 0)
     {
+      bindFixtureChildToParent(parent);
       execl(sshdPath.c_str(), sshdPath.c_str(), "-D", "-e", "-f", configPath.c_str(), "-E", logPath.c_str(), nullptr);
       _exit(127);
     }
@@ -616,6 +632,90 @@ public:
   }
 };
 
+static bool processGone(pid_t pid)
+{
+  char statPath[64] = {};
+  std::snprintf(statPath, sizeof(statPath), "/proc/%d/stat", int(pid));
+  FILE *file = std::fopen(statPath, "r");
+  if (file == nullptr)
+  {
+    return true;
+  }
+  char line[512] = {};
+  const bool readLine = std::fgets(line, sizeof(line), file) != nullptr;
+  std::fclose(file);
+  const char *closing = readLine ? std::strrchr(line, ')') : nullptr;
+  return closing != nullptr && closing[1] == ' ' && closing[2] == 'Z';
+}
+
+// Kill a process that owns a ScopedSSHD without letting its destructor run,
+// then require the sshd listener to die with it.
+static bool sshdFixtureDiesWithOwner(String& failure)
+{
+  int pipeFds[2] = {-1, -1};
+  if (::pipe(pipeFds) != 0)
+  {
+    failure.assign("pipe failed"_ctv);
+    return false;
+  }
+  const pid_t owner = ::fork();
+  if (owner == 0)
+  {
+    ::close(pipeFds[0]);
+    ScopedSSHD fixture = {};
+    const pid_t sshdPid = fixture.ready() ? fixture.pid : -1;
+    char root[256] = {};
+    std::snprintf(root, sizeof(root), "%.*s", int(fixture.root.size()), reinterpret_cast<const char *>(fixture.root.data()));
+    (void)::write(pipeFds[1], &sshdPid, sizeof(sshdPid));
+    (void)::write(pipeFds[1], root, sizeof(root));
+    ::close(pipeFds[1]);
+    ::raise(SIGKILL);
+    _exit(1);
+  }
+  ::close(pipeFds[1]);
+  pid_t sshdPid = -1;
+  char root[256] = {};
+  const ssize_t got = (owner > 0) ? ::read(pipeFds[0], &sshdPid, sizeof(sshdPid)) : -1;
+  if (got == ssize_t(sizeof(sshdPid)))
+  {
+    (void)::read(pipeFds[0], root, sizeof(root));
+    root[sizeof(root) - 1] = '\0';
+  }
+  ::close(pipeFds[0]);
+  struct RootCleanup {
+    const char *path;
+    ~RootCleanup()
+    {
+      if (path[0] == '/')
+      {
+        std::error_code ignored = {};
+        std::filesystem::remove_all(std::filesystem::path(path), ignored);
+      }
+    }
+  } rootCleanup = {root};
+  if (owner > 0)
+  {
+    (void)::waitpid(owner, nullptr, 0);
+  }
+  if (got != ssize_t(sizeof(sshdPid)) || sshdPid <= 0)
+  {
+    failure.assign("owner did not start an sshd fixture"_ctv);
+    return false;
+  }
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline)
+  {
+    if (processGone(sshdPid))
+    {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  (void)::kill(sshdPid, SIGKILL);
+  failure.assign("sshd outlived its killed owner"_ctv);
+  return false;
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -735,6 +835,16 @@ int main(void)
   String customPortKnownHost = {};
   suite.expect(renderOpenSSHKnownHostLine("127.0.0.1"_ctv, 2222, bootstrapHostKeyPackage.publicKeyOpenSSH, customPortKnownHost, &failure), "openssh_known_host_renders_custom_port");
   suite.expect(stringContains(customPortKnownHost, "[127.0.0.1]:2222 ssh-ed25519"), "openssh_known_host_custom_port_is_bracketed");
+
+  {
+    String leakFailure = {};
+    const bool reaped = sshdFixtureDiesWithOwner(leakFailure);
+    suite.expect(reaped, "sshd_fixture_dies_with_killed_owner");
+    if (reaped == false)
+    {
+      std::fprintf(stderr, "DETAIL: sshd_fixture_leak='%s'\n", leakFailure.c_str());
+    }
+  }
 
   ScopedSSHD sshd = {};
   suite.expect(sshd.ready(), "blocking_ssh_fixture_ready");
