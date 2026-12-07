@@ -37,6 +37,10 @@ grep -Fx -- "--mothership-plan-upgrade-source-bundle=${work}/source.bundle" "${a
 grep -Fx -- '--mothership-plan-upgrade-operation-id=0x01' "${args}"
 grep -Fx -- "--upgrade-qualification-case=serial-normal" "${args}"
 grep -Fx -- '--enable-fake-ipv4-boundary=1' "${args}"
+# Three Brains and two workers: worker transitions are part of the gate.
+grep -Fx -- '--machines=5' "${args}"
+grep -Fx -- '--brains=3' "${args}"
+rg -Fq 'brains=${brains} brainsReady=${brains} bundle=${target}' "${harness}"
 [[ "$(rg -F -c -- '"${mothership_bin}" updateProdigy "${cluster_name}" "${mothership_update_prodigy_input}" "${mothership_plan_upgrade_operation_id}"' "${harness}")" == 3 ]]
 rg -Fq 'fail "updateProdigy requires a nonzero lower-case 0x hex operation ID"' "${harness}"
 for case_name in follower-link-flap controller-crash

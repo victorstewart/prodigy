@@ -22,9 +22,19 @@ static void testUpgradeAdmissionObservationFences(TestSuite& suite)
   pending.requestedAtMs = Time::msSinceBoot();
   pending.expectedPeerGenerations.insert_or_assign(peer.uuid, peer.ioGeneration);
   pending.commissionedPeerUUIDs.insert(peer.uuid); pending.requiredPeerCount = 1;
-  auto send = [&](ProdigyUpgradeAdmissionPeerObservation response) {
-    String payload = {}, frame = {}; BitseryEngine::serialize(payload, response);
+  auto sendPayload = [&](String payload) {
+    String frame = {};
     brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::observeUpgradeAdmissionResponse, payload));
+  };
+  auto send = [&](ProdigyUpgradeAdmissionPeerObservation observation) {
+    ProdigyUpgradeAdmissionPeerResponse response = {};
+    response.storage.brainUUID = observation.brainUUID;
+    response.storage.machineUUID = observation.machineUUID;
+    response.storage.observed = true;
+    response.storage.declaredStorageContainers = 2;
+    response.observation = std::move(observation);
+    String payload = {}; BitseryEngine::serialize(payload, response);
+    sendPayload(std::move(payload));
   };
   auto valid = [&] {
     ProdigyUpgradeAdmissionPeerObservation r = {};
@@ -38,8 +48,26 @@ static void testUpgradeAdmissionObservationFences(TestSuite& suite)
     r.stagingCapacityProbeComplete = r.stagingCapacityVerified = true; r.stagingAvailableBytes = 4096;
     return r;
   };
+  // Mixed versions fail closed: this master asked for version 3, so a bare
+  // version-2 observation from an older peer does not decode, and a storage
+  // record bound to another member is refused with its observation.
+  {
+    String bare = {}; BitseryEngine::serialize(bare, valid());
+    sendPayload(std::move(bare));
+    ProdigyUpgradeAdmissionPeerResponse misbound = {};
+    misbound.observation = valid();
+    misbound.storage.brainUUID = peer.uuid + 1; misbound.storage.machineUUID = peer.uuid + 1;
+    misbound.storage.observed = true;
+    String encoded = {}; BitseryEngine::serialize(encoded, misbound);
+    sendPayload(std::move(encoded));
+  }
+  suite.expect(pending.received.empty() && pending.receivedStorage.empty(),
+               "upgrade_observation_rejects_mixed_version_or_misbound_storage_response");
   auto r = valid(); send(r);
-  suite.expect(pending.received.size() == 1, "upgrade_observation_accepts_exact_fence");
+  suite.expect(pending.received.size() == 1 && pending.receivedStorage.size() == 1 &&
+                   pending.receivedStorage.at(peer.uuid).observed &&
+                   pending.receivedStorage.at(peer.uuid).declaredStorageContainers == 2,
+               "upgrade_observation_accepts_exact_fence");
   const uint64_t acceptedNonce = pending.nonce;
   r.nonce += 1; send(r);
   suite.expect(pending.received.size() == 1 && pending.received.contains(peer.uuid) &&
@@ -737,7 +765,8 @@ static void testUpgradeAdmissionTargetBoundStagingCapacity(TestSuite& suite)
   for (uint32_t i = 0; i < 20 && !brain.upgradeAdmissionObservation.localCapacityMeasurementComplete; ++i) ring.runFor(10);
   MothershipUpgradeAdmissionReport report = {};
   brain.collectUpgradeAdmissionReport(report);
-  suite.expect(report.version == 4 && report.operationID == request.operationID &&
+  suite.expect(report.version == MothershipUpgradeAdmissionReportStorageVersion && report.storage.size() == report.peers.size() &&
+                   report.operationID == request.operationID &&
                    report.targetBundleSHA256 == request.targetBundleSHA256 &&
                    report.targetContractSHA256 == request.targetContractSHA256 &&
                    report.requiredStagingBytes == request.requiredStagingBytes &&

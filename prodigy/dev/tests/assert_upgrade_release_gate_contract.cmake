@@ -57,6 +57,19 @@ foreach (NEEDLE IN ITEMS
    require_text("${GATE_TEXT}" "${NEEDLE}" "gate check")
 endforeach()
 
+# The evaluator keeps the in-place evidence: both workers, unchanged
+# processes and containers, and the balancer handoff phase on every machine.
+foreach (NEEDLE IN ITEMS
+      "ProdigyUpgradeQualificationMinimumWorkers = 2;"
+      "if (input.expectedWorkers < ProdigyUpgradeQualificationMinimumWorkers)"
+      "if (issuedWorkers.size() != input.expectedWorkers) return fail("
+      "if (!crashed && (before->pid != after->pid || before->startTime != after->startTime))"
+      "if (!controllerCrash && input.containersFinal != input.containersBaseline)"
+      "if (input.handoffs.size() != input.machineAddresses.size()) return fail("
+      "(phase != Phase::verified && phase != Phase::committed))")
+   require_text("${GATE_TEXT}" "${NEEDLE}" "in-place evidence check")
+endforeach()
+
 # Mothership calls the gate from both planUpgrade and updateProdigy, and the
 # only exemption is a registered disposable test cluster.
 require_text("${MOTHERSHIP_TEXT}" "return prodigyRequireUpgradeQualification(targetBundlePath, pair, &failure);" "gate call")

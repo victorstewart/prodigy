@@ -14,7 +14,9 @@ struct ProdigyPrimaryBalancerHandoffJournal {
 
   static String path()
   {
-    return "/var/lib/prodigy/primary-balancer-handoff.v1"_ctv;
+    String result = "/var/lib/"_ctv;
+    result.append(ProdigyPrimaryBalancerHandoffJournalVarLibPath);
+    return result;
   }
 
   bool persist(const String& journalPath, String& failure);
@@ -50,10 +52,7 @@ struct ProdigyPrimaryBalancerHandoffJournal {
 template <typename S>
 static void serialize(S&& serializer, ProdigyPrimaryBalancerHandoffJournal& journal)
 {
-  serializer.text1b(journal.sourceBundleSHA256, 64);
-  serializer.text1b(journal.targetBundleSHA256, 64);
-  serializer.text1b(journal.sourceObjectSHA256, 64);
-  serializer.object(journal.receipt);
+  prodigySerializePrimaryBalancerHandoffJournal(serializer, journal);
 }
 
 inline bool ProdigyPrimaryBalancerHandoffJournal::persist(const String& journalPath, String& failure)
@@ -71,7 +70,7 @@ inline ProdigyPrimaryBalancerHandoffJournal::LoadResult ProdigyPrimaryBalancerHa
     String journalPath, ProdigyPrimaryBalancerHandoffJournal& result, String& failure)
 {
   using Phase = Switchboard::PrimaryBalancerHandoffReceipt::Phase;
-  constexpr size_t maximumBytes = 512;
+  constexpr size_t maximumBytes = ProdigyPrimaryBalancerHandoffJournalMaximumBytes;
   const int fd = ::open(journalPath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0 && errno == ENOENT) return LoadResult::absent;
 

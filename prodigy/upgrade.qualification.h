@@ -26,7 +26,12 @@
 // Every older receipt then stops admitting a rollout.
 // Version 2: probes target balancer-served public (wormhole) endpoints, so
 // the primary balancer and its upgrade handoff are under client load.
-inline constexpr uint32_t ProdigyUpgradeQualificationScenarioVersion = 2;
+// Version 3: at least two workers transition serially before the followers,
+// each machine's primary-balancer handoff journal is checked, and every
+// Prodigy process must be upgraded in place (same process and namespaces,
+// target executable) with the original container set still running.
+inline constexpr uint32_t ProdigyUpgradeQualificationScenarioVersion = 3;
+inline constexpr uint32_t ProdigyUpgradeQualificationMinimumWorkers = 2;
 inline constexpr uint32_t ProdigyUpgradeQualificationReceiptVersion = 1;
 inline constexpr const char *ProdigyUpgradeQualificationRequiredCases[] = {
   "serial-normal",
@@ -298,6 +303,28 @@ struct ProdigyUpgradeQualificationIncarnation {
   Vector<int64_t> observedAtMs = {}; // parallel to report.receipts
 };
 
+// One provider-owned Prodigy process of a test machine, observed by
+// Mothership from the provider's runtime PID list and /proc.
+struct ProdigyUpgradeQualificationRuntime {
+  uint32_t machineIndex = 0;
+  uint64_t pid = 0;
+  uint64_t startTime = 0;
+  uint64_t mountNamespace = 0;
+  uint64_t networkNamespace = 0;
+  uint64_t cgroupNamespace = 0;
+  String executableSHA256 = {};
+};
+
+enum class ProdigyUpgradeQualificationHandoffState : uint8_t { absent, valid, invalid };
+
+// One test machine's durable primary-balancer handoff journal, read by
+// Mothership from that machine's provider-owned /var/lib.
+struct ProdigyUpgradeQualificationMachineHandoff {
+  uint32_t machineIndex = 0;
+  ProdigyUpgradeQualificationHandoffState state = ProdigyUpgradeQualificationHandoffState::absent;
+  ProdigyPrimaryBalancerHandoffJournalRecord record = {};
+};
+
 struct ProdigyUpgradeQualificationInput {
   String caseName = {};
   String targetBundleSHA256 = {};
@@ -316,9 +343,38 @@ struct ProdigyUpgradeQualificationInput {
   Vector<ProdigyUpgradeQualificationFault> faults = {};
   Vector<ProdigyUpgradeQualificationIncarnation> incarnations = {};
   uint32_t expectedFollowers = 0;
+  uint32_t expectedWorkers = 0;
   bool finalClusterOnTarget = false;
   bool finalWorkloadsHealthy = false;
+  // In-place continuity: the provider runtime and the running container set
+  // journaled just before the update was dispatched, and observed again by
+  // the sealing Mothership after completion.
+  String sourceExecutableSHA256 = {};
+  String targetExecutableSHA256 = {};
+  Vector<ProdigyUpgradeQualificationRuntime> runtimeBaseline = {};
+  Vector<ProdigyUpgradeQualificationRuntime> runtimeFinal = {};
+  bool containersBaselineObserved = false;
+  String containersBaseline = {};
+  String containersFinal = {};
+  // Primary-balancer handoff: whether the admitted operation carried a
+  // balancer delta, and every machine's journal after completion.
+  uint128_t operationID = 0;
+  bool primaryBalancerDelta = false;
+  Vector<ProdigyUpgradeQualificationMachineHandoff> handoffs = {};
 };
+
+static inline const ProdigyUpgradeQualificationRuntime *prodigyUpgradeQualificationRuntimeAt(
+    const Vector<ProdigyUpgradeQualificationRuntime>& runtimes, uint32_t machineIndex)
+{
+  const ProdigyUpgradeQualificationRuntime *found = nullptr;
+  for (const ProdigyUpgradeQualificationRuntime& runtime : runtimes)
+    if (runtime.machineIndex == machineIndex)
+    {
+      if (found != nullptr) return nullptr;
+      found = &runtime;
+    }
+  return found;
+}
 
 struct ProdigyUpgradeQualificationVerdict {
   bool pass = false;
@@ -365,7 +421,11 @@ static inline ProdigyUpgradeQualificationVerdict prodigyEvaluateUpgradeQualifica
     return fail("qualification lacks an update dispatch, completion or three-machine topology");
   if (input.endpointAddresses.empty())
     return fail("qualification has no balancer-served public endpoint to probe");
-  if (!input.finalClusterOnTarget) return fail("final cluster report does not show every Brain healthy on the target bundle");
+  if (input.expectedWorkers < ProdigyUpgradeQualificationMinimumWorkers)
+    return fail("qualification topology lacks two worker machines");
+  if (input.expectedFollowers + 1 + input.expectedWorkers != input.machineAddresses.size())
+    return fail("qualification topology does not account for every test machine");
+  if (!input.finalClusterOnTarget) return fail("final cluster report does not show every machine healthy on the target bundle");
   if (!input.finalWorkloadsHealthy) return fail("final application report is not fully healthy");
 
   // Rollout receipts: every incarnation must obey the serial contract, and
@@ -399,6 +459,7 @@ static inline ProdigyUpgradeQualificationVerdict prodigyEvaluateUpgradeQualifica
     if (input.incarnations.size() != 1) return fail("serial-normal rollout changed coordinator before the master transfer");
     ProdigyUpgradeRolloutReport report = input.incarnations[0].report;
     report.expectedFollowers = input.expectedFollowers;
+    report.expectedWorkers = input.expectedWorkers;
     String reason = {};
     if (!prodigyValidateSerialRolloutReceipts(report, true, &reason))
     {
@@ -413,6 +474,16 @@ static inline ProdigyUpgradeQualificationVerdict prodigyEvaluateUpgradeQualifica
       return fail("a transitioned follower never reached a ready receipt");
   if (!masterTransferIssued) return fail("rollout never issued the master transfer");
   verdict.followerTransitions = issuedFollowers.size();
+  Vector<uint128_t> issuedWorkers = {};
+  for (const ProdigyUpgradeQualificationIncarnation& incarnation : input.incarnations)
+    for (const ProdigyUpgradeRolloutReceipt& receipt : incarnation.report.receipts)
+      if (receipt.kind == uint8_t(ProdigyUpgradeRolloutReceiptKind::workerTransitionIssued) &&
+          std::find(issuedWorkers.begin(), issuedWorkers.end(), receipt.brainUUID) == issuedWorkers.end())
+        issuedWorkers.push_back(receipt.brainUUID);
+  if (issuedWorkers.size() != input.expectedWorkers) return fail("rollout did not transition every worker");
+  for (uint128_t worker : issuedWorkers)
+    if (prodigyUpgradeQualificationFirstObserved(input, ProdigyUpgradeRolloutReceiptKind::workerStateUploaded, worker) == 0)
+      return fail("a transitioned worker never uploaded its target state");
 
   // Faults: none for the normal case; exactly one bounded fault at the first
   // follower's ready receipt for the fault cases.
@@ -505,6 +576,70 @@ static inline ProdigyUpgradeQualificationVerdict prodigyEvaluateUpgradeQualifica
   }
   if (verdict.probeSamples == 0) return fail("no probe sample covered the rollout");
   if (verdict.probeFailures != 0) return fail("application probes failed outside the injected fault");
+
+  // In place: every machine's Prodigy process keeps its PID, start time and
+  // namespaces across the upgrade and now runs the target executable. A
+  // deliberately crashed controller restarts as a new process, but in the
+  // same machine namespaces.
+  if (!prodigyIsSHA256HexDigest(input.sourceExecutableSHA256) || !prodigyIsSHA256HexDigest(input.targetExecutableSHA256) ||
+      input.sourceExecutableSHA256 == input.targetExecutableSHA256)
+    return fail("qualification lacks distinct source and target Prodigy executable digests");
+  for (uint32_t index = 1; index <= input.machineAddresses.size(); ++index)
+  {
+    const ProdigyUpgradeQualificationRuntime *before = prodigyUpgradeQualificationRuntimeAt(input.runtimeBaseline, index);
+    const ProdigyUpgradeQualificationRuntime *after = prodigyUpgradeQualificationRuntimeAt(input.runtimeFinal, index);
+    if (before == nullptr || after == nullptr) return fail("a machine's Prodigy process was not observed before and after the rollout");
+    if (before->executableSHA256 != input.sourceExecutableSHA256)
+      return fail("a machine was not running the source Prodigy executable before the rollout");
+    if (after->executableSHA256 != input.targetExecutableSHA256)
+      return fail("a machine is not running the target Prodigy executable after the rollout");
+    if (before->mountNamespace != after->mountNamespace || before->networkNamespace != after->networkNamespace ||
+        before->cgroupNamespace != after->cgroupNamespace)
+      return fail("a machine's Prodigy process left its machine namespaces");
+    const bool crashed = controllerCrash && fault != nullptr && fault->machineIndex == index;
+    if (!crashed && (before->pid != after->pid || before->startTime != after->startTime))
+      return fail("a machine's Prodigy process was replaced instead of upgraded in place");
+  }
+  // The original containers keep running through the upgrade. A crashed
+  // controller may legitimately reschedule; its case requires only health.
+  if (!input.containersBaselineObserved || input.containersBaseline.empty())
+    return fail("the running container set was not observed before the rollout");
+  if (input.containersFinal.empty()) return fail("no container is running after the rollout");
+  if (!controllerCrash && input.containersFinal != input.containersBaseline)
+    return fail("the original container set did not survive the upgrade");
+
+  // Primary balancer: an admitted balancer delta must end verified or
+  // committed for this operation on every machine; without a delta no
+  // machine may hold this operation's journal or an unfinished handoff.
+  if (input.handoffs.size() != input.machineAddresses.size()) return fail("a machine's balancer handoff journal was not observed");
+  for (uint32_t index = 1; index <= input.machineAddresses.size(); ++index)
+  {
+    const ProdigyUpgradeQualificationMachineHandoff *handoff = nullptr;
+    for (const ProdigyUpgradeQualificationMachineHandoff& candidate : input.handoffs)
+      if (candidate.machineIndex == index)
+      {
+        if (handoff != nullptr) return fail("a machine's balancer handoff journal was observed twice");
+        handoff = &candidate;
+      }
+    if (handoff == nullptr) return fail("a machine's balancer handoff journal was not observed");
+    if (handoff->state == ProdigyUpgradeQualificationHandoffState::invalid)
+      return fail("a machine's balancer handoff journal is invalid");
+    using Phase = ProdigyPrimaryBalancerHandoffReceipt::Phase;
+    const bool present = handoff->state == ProdigyUpgradeQualificationHandoffState::valid;
+    const Phase phase = handoff->record.receipt.phase;
+    if (input.primaryBalancerDelta)
+    {
+      if (!present || handoff->record.receipt.operationID != input.operationID ||
+          handoff->record.targetBundleSHA256 != input.targetBundleSHA256 ||
+          (phase != Phase::verified && phase != Phase::committed))
+        return fail("a machine did not verify the primary balancer handoff for this operation");
+    }
+    else if (present && (handoff->record.receipt.operationID == input.operationID ||
+                         (phase != Phase::verified && phase != Phase::committed)))
+    {
+      return fail("a machine holds a primary balancer handoff the operation did not admit");
+    }
+  }
   verdict.pass = true;
   return verdict;
 }
@@ -521,6 +656,7 @@ struct ProdigyUpgradeQualificationJournals {
   String probes = {};
   String faults = {};
   String cluster = {};
+  String continuity = {};
 };
 
 static inline void prodigyUpgradeQualificationSplitLines(const String& text, Vector<String>& lines)
@@ -626,8 +762,8 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
   prodigyUpgradeQualificationSplitLines(journals.rollout, lines);
   for (const String& line : lines)
   {
-    uint64_t observedAtMs = 0, coordinatorBootNs = 0, expectedFollowers = 0, sequence = 0, kind = 0, memberBootNs = 0,
-             authorityGeneration = 0;
+    uint64_t observedAtMs = 0, coordinatorBootNs = 0, expectedFollowers = 0, expectedWorkers = 0, sequence = 0, kind = 0,
+             memberBootNs = 0, authorityGeneration = 0;
     uint128_t coordinator = 0, member = 0, machine = 0;
     String target = {}, bundle = {}, machineText = {};
     if (!prodigyUpgradeQualificationJournalRecord(line, "receipt") ||
@@ -635,6 +771,7 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
         !prodigyUpgradeQualificationJournalHex128(line, "coordinator", coordinator) ||
         !prodigyUpgradeQualificationJournalUnsigned(line, "coordinatorBootNs", coordinatorBootNs) ||
         !prodigyUpgradeQualificationJournalUnsigned(line, "expectedFollowers", expectedFollowers) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "expectedWorkers", expectedWorkers) ||
         !prodigyUpgradeQualificationJournalField(line, "target", target) ||
         !prodigyUpgradeQualificationJournalUnsigned(line, "sequence", sequence) ||
         !prodigyUpgradeQualificationJournalUnsigned(line, "kind", kind) || kind > UINT8_MAX ||
@@ -661,7 +798,9 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
       incarnation->report.coordinatorUUID = coordinator;
       incarnation->report.coordinatorBootNs = int64_t(coordinatorBootNs);
       incarnation->report.master = true;
+      incarnation->report.version = ProdigyUpgradeRolloutReport::currentVersion;
       incarnation->report.expectedFollowers = uint32_t(std::min<uint64_t>(expectedFollowers, UINT32_MAX));
+      incarnation->report.expectedWorkers = uint32_t(std::min<uint64_t>(expectedWorkers, UINT32_MAX));
       if (!target.equal("-"_ctv)) incarnation->report.targetBundleSHA256 = target;
     }
     else if (!(target.equal("-"_ctv) ? incarnation->report.targetBundleSHA256.empty()
@@ -714,6 +853,11 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
   }
   if (lastTransferObservedAtMs == 0) return fail("Mothership never observed the rollout's master transfer receipt");
 
+  // Completion counts Brains only: workers are not rollout coordinators. The
+  // Brain count is the coordinator's own expected follower count plus itself.
+  uint64_t expectedBrains = 0;
+  for (const ProdigyUpgradeQualificationIncarnation& incarnation : input.incarnations)
+    expectedBrains = std::max<uint64_t>(expectedBrains, uint64_t(incarnation.report.expectedFollowers) + 1);
   prodigyUpgradeQualificationSplitLines(journals.cluster, lines);
   for (const String& line : lines)
   {
@@ -725,7 +869,7 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
         !prodigyUpgradeQualificationJournalUnsigned(line, "brainsReady", brainsReady) ||
         !prodigyUpgradeQualificationJournalField(line, "bundle", bundle))
       return fail("cluster journal contains a malformed record");
-    if (int64_t(observedAtMs) <= lastTransferObservedAtMs || brains != input.machineAddresses.size() ||
+    if (int64_t(observedAtMs) <= lastTransferObservedAtMs || expectedBrains < 3 || brains != expectedBrains ||
         brainsReady != brains || bundle != input.targetBundleSHA256) continue;
     if (input.completionObservedAtMs == 0 || int64_t(observedAtMs) < input.completionObservedAtMs)
       input.completionObservedAtMs = int64_t(observedAtMs);
@@ -782,6 +926,65 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
       fault.endMs = int64_t(endMs);
       input.faults.push_back(std::move(fault));
       start = index + 1;
+    }
+  }
+
+  // Continuity baseline: the last runtime and container observation at or
+  // before the dispatch of this operation.
+  input.runtimeBaseline.clear();
+  input.containersBaselineObserved = false;
+  input.containersBaseline.clear();
+  int64_t containersAtMs = -1;
+  Vector<int64_t> runtimeAtMs = {};
+  prodigyUpgradeQualificationSplitLines(journals.continuity, lines);
+  for (const String& line : lines)
+  {
+    uint64_t observedAtMs = 0;
+    if (!prodigyUpgradeQualificationJournalUnsigned(line, "observedAtMs", observedAtMs))
+      return fail("continuity journal contains a malformed record");
+    if (prodigyUpgradeQualificationJournalRecord(line, "runtime"))
+    {
+      ProdigyUpgradeQualificationRuntime runtime = {};
+      uint64_t machineIndex = 0;
+      if (!prodigyUpgradeQualificationJournalUnsigned(line, "machine", machineIndex) || machineIndex == 0 ||
+          machineIndex > UINT32_MAX ||
+          !prodigyUpgradeQualificationJournalUnsigned(line, "pid", runtime.pid) ||
+          !prodigyUpgradeQualificationJournalUnsigned(line, "start", runtime.startTime) ||
+          !prodigyUpgradeQualificationJournalUnsigned(line, "mnt", runtime.mountNamespace) ||
+          !prodigyUpgradeQualificationJournalUnsigned(line, "net", runtime.networkNamespace) ||
+          !prodigyUpgradeQualificationJournalUnsigned(line, "cgroup", runtime.cgroupNamespace) ||
+          !prodigyUpgradeQualificationJournalField(line, "exe", runtime.executableSHA256) ||
+          !prodigyIsSHA256HexDigest(runtime.executableSHA256))
+        return fail("continuity journal contains a malformed runtime record");
+      runtime.machineIndex = uint32_t(machineIndex);
+      if (int64_t(observedAtMs) > input.updateDispatchedAtMs) continue;
+      size_t position = 0;
+      for (; position < input.runtimeBaseline.size(); ++position)
+        if (input.runtimeBaseline[position].machineIndex == runtime.machineIndex) break;
+      if (position == input.runtimeBaseline.size())
+      {
+        input.runtimeBaseline.push_back(std::move(runtime));
+        runtimeAtMs.push_back(int64_t(observedAtMs));
+      }
+      else if (int64_t(observedAtMs) >= runtimeAtMs[position])
+      {
+        input.runtimeBaseline[position] = std::move(runtime);
+        runtimeAtMs[position] = int64_t(observedAtMs);
+      }
+    }
+    else if (prodigyUpgradeQualificationJournalRecord(line, "containers"))
+    {
+      String set = {};
+      if (!prodigyUpgradeQualificationJournalField(line, "set", set))
+        return fail("continuity journal contains a malformed container record");
+      if (int64_t(observedAtMs) > input.updateDispatchedAtMs || int64_t(observedAtMs) < containersAtMs) continue;
+      containersAtMs = int64_t(observedAtMs);
+      input.containersBaselineObserved = true;
+      input.containersBaseline = set.equal("-"_ctv) ? String() : set;
+    }
+    else
+    {
+      return fail("continuity journal contains an unknown record");
     }
   }
   return true;

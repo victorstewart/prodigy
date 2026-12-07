@@ -53,7 +53,7 @@ grep -q '__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__' "${application_plan}" |
 
 exec "${launcher}" "${source_prodigy}" \
    "--mothership-bin=${source_mothership}" \
-   --machines=3 --brains=3 --enable-fake-ipv4-boundary=1 \
+   --machines=5 --brains=3 --enable-fake-ipv4-boundary=1 \
    "--deploy-plan-json=${application_plan}" \
    "--deploy-container-zstd=${application_artifact}" \
    --deploy-report-application=SerialUpgradeApp \

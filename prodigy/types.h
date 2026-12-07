@@ -8885,9 +8885,17 @@ static void serialize(S&& serializer, ProdigyUpgradeAdmissionReportRequest& requ
   serializer.value8b(request.requiredStagingBytes);
 }
 
+// Version 3 asks the peer to answer with a ProdigyUpgradeAdmissionPeerResponse,
+// which adds its container storage observation. A version-2 requester (an
+// older master) still receives the bare observation it can decode, and an
+// older peer drops a version-3 request, so the master's observation stays
+// incomplete and admission fails closed rather than misreading either shape.
+inline constexpr uint32_t ProdigyUpgradeAdmissionObservationLegacyRequestVersion = 2;
+inline constexpr uint32_t ProdigyUpgradeAdmissionObservationStorageRequestVersion = 3;
+
 class ProdigyUpgradeAdmissionObservationRequest {
 public:
-  uint32_t version = 2;
+  uint32_t version = ProdigyUpgradeAdmissionObservationStorageRequestVersion;
   uint64_t receiptVersion = 0;
   uint64_t authorityGeneration = 0;
   uint64_t requesterTransportGeneration = 0;
@@ -8938,13 +8946,6 @@ public:
   bool stagingCapacityProbeComplete = false;
   bool stagingCapacityVerified = false;
   String installedBundleSHA256 = {};
-  // Containers on this member's machine that declare storageMB, and how many
-  // of those run on storage whose quota the current runtime cannot enforce.
-  // A warm or cold restart refuses such a container, so a rollout that
-  // restarts or re-adopts it would take it down. Unobserved means unproven.
-  bool containerStorageObserved = false;
-  uint32_t declaredStorageContainers = 0;
-  uint32_t unenforceableStorageContainers = 0;
 };
 
 template <typename S>
@@ -8970,9 +8971,43 @@ static void serialize(S&& serializer, ProdigyUpgradeAdmissionPeerObservation& ob
   serializer.value1b(observation.stagingCapacityProbeComplete);
   serializer.value1b(observation.stagingCapacityVerified);
   serializer.text1b(observation.installedBundleSHA256, UINT32_MAX);
-  serializer.value1b(observation.containerStorageObserved);
-  serializer.value4b(observation.declaredStorageContainers);
-  serializer.value4b(observation.unenforceableStorageContainers);
+}
+
+// Containers on one member's machine that declare storageMB, and how many of
+// those run on storage whose quota the current runtime cannot enforce. A warm
+// or cold restart refuses such a container, so a rollout that restarts or
+// re-adopts it would take it down. Unobserved means unproven.
+class ProdigyUpgradeAdmissionStorageObservation {
+public:
+  uint128_t brainUUID = 0;
+  uint128_t machineUUID = 0;
+  bool observed = false;
+  uint32_t declaredStorageContainers = 0;
+  uint32_t unenforceableStorageContainers = 0;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyUpgradeAdmissionStorageObservation& storage)
+{
+  serializer.value16b(storage.brainUUID);
+  serializer.value16b(storage.machineUUID);
+  serializer.value1b(storage.observed);
+  serializer.value4b(storage.declaredStorageContainers);
+  serializer.value4b(storage.unenforceableStorageContainers);
+}
+
+// A peer's answer to a version-3 observation request.
+class ProdigyUpgradeAdmissionPeerResponse {
+public:
+  ProdigyUpgradeAdmissionPeerObservation observation = {};
+  ProdigyUpgradeAdmissionStorageObservation storage = {};
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyUpgradeAdmissionPeerResponse& response)
+{
+  serializer.object(response.observation);
+  serializer.object(response.storage);
 }
 
 // A classified runtime object delta is authorization data, not a request to
@@ -9075,10 +9110,15 @@ public:
   String masterRunningProdigyVersion = {};
   Vector<ProdigyUpgradeAdmissionPeerObservation> peers = {};
   String retainedPrivateWorkloadSHA256;
-  // Every container on a non-Brain machine is outside the peer observations;
-  // a declared-storage container there keeps storage enforcement unproven.
+  // Version 6: the retained digest is always carried (empty when unused),
+  // followed by each observed member's container storage, in peer order,
+  // and the count of non-Brain machines hosting declared-storage containers,
+  // which no member observation covers. Versions 4 and 5 carry neither.
+  Vector<ProdigyUpgradeAdmissionStorageObservation> storage = {};
   uint32_t unobservedDeclaredStorageMachines = 0;
 };
+
+inline constexpr uint32_t MothershipUpgradeAdmissionReportStorageVersion = 6;
 
 template <typename S>
 static void serialize(S&& serializer, MothershipUpgradeAdmissionReport& report)
@@ -9109,7 +9149,11 @@ static void serialize(S&& serializer, MothershipUpgradeAdmissionReport& report)
   serializer.text1b(report.masterRunningProdigyVersion, UINT32_MAX);
   serializer.container(report.peers, 256);
   if (report.version >= 5) serializer.text1b(report.retainedPrivateWorkloadSHA256, 64);
-  serializer.value4b(report.unobservedDeclaredStorageMachines);
+  if (report.version >= MothershipUpgradeAdmissionReportStorageVersion)
+  {
+    serializer.container(report.storage, 256);
+    serializer.value4b(report.unobservedDeclaredStorageMachines);
+  }
 }
 
 // Typed per-member serial-rollout receipts. The coordinating master records
@@ -9126,7 +9170,15 @@ enum class ProdigyUpgradeRolloutReceiptKind : uint8_t {
   authorityAcknowledged = 6,
   followerReady = 7,
   masterTransferIssued = 8,
+  // Worker machines transition before any follower Brain. A worker has no
+  // Brain, so its receipts name the worker's machine UUID as the member.
+  workerBundleStaged = 9,
+  workerTransitionIssued = 10,
+  workerRegistration = 11,
+  workerStateUploaded = 12,
 };
+
+inline constexpr uint8_t ProdigyUpgradeRolloutReceiptKindMaximum = 12;
 
 static inline const char *prodigyUpgradeRolloutReceiptKindName(ProdigyUpgradeRolloutReceiptKind kind)
 {
@@ -9140,6 +9192,10 @@ static inline const char *prodigyUpgradeRolloutReceiptKindName(ProdigyUpgradeRol
     case ProdigyUpgradeRolloutReceiptKind::authorityAcknowledged: return "authorityAcknowledged";
     case ProdigyUpgradeRolloutReceiptKind::followerReady: return "followerReady";
     case ProdigyUpgradeRolloutReceiptKind::masterTransferIssued: return "masterTransferIssued";
+    case ProdigyUpgradeRolloutReceiptKind::workerBundleStaged: return "workerBundleStaged";
+    case ProdigyUpgradeRolloutReceiptKind::workerTransitionIssued: return "workerTransitionIssued";
+    case ProdigyUpgradeRolloutReceiptKind::workerRegistration: return "workerRegistration";
+    case ProdigyUpgradeRolloutReceiptKind::workerStateUploaded: return "workerStateUploaded";
     case ProdigyUpgradeRolloutReceiptKind::none: break;
   }
   return "none";
@@ -9178,12 +9234,69 @@ static void serialize(S&& serializer, ProdigyUpgradeRolloutReceipt& receipt)
   serializer.text1b(receipt.bundleSHA256, 64);
 }
 
+// A machine's durable primary-balancer handoff. Neuron owns the journal under
+// /var/lib/prodigy; bpffs retains only the program pins. The receipt and the
+// journal record live here so that a reader that does not own Switchboard
+// (Mothership observing a disposable test machine's filesystem) decodes the
+// exact bytes Neuron persists.
+struct ProdigyPrimaryBalancerHandoffReceipt {
+  enum class Phase : uint8_t { prepared, applied, verified, rolledBack, committed };
+  uint128_t operationID = 0;
+  String operationBindingSHA256 = {}, targetObjectSHA256 = {};
+  uint32_t primaryIfindex = 0, primaryXDPFlags = 0, predecessorPrimaryProgramID = 0, successorPrimaryProgramID = 0;
+  uint32_t secondaryIfindex = 0, predecessorSecondaryProgramID = 0, successorSecondaryProgramID = 0;
+  uint64_t predecessorTag = 0, successorTag = 0;
+  bool secondaryOwned = false;
+  Phase phase = Phase::prepared;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyPrimaryBalancerHandoffReceipt& receipt)
+{
+  serializer.value16b(receipt.operationID);
+  serializer.text1b(receipt.operationBindingSHA256, 64);
+  serializer.text1b(receipt.targetObjectSHA256, 64);
+  serializer.value4b(receipt.primaryIfindex); serializer.value4b(receipt.primaryXDPFlags);
+  serializer.value4b(receipt.predecessorPrimaryProgramID); serializer.value4b(receipt.successorPrimaryProgramID);
+  serializer.value4b(receipt.secondaryIfindex); serializer.value4b(receipt.predecessorSecondaryProgramID);
+  serializer.value4b(receipt.successorSecondaryProgramID); serializer.value1b(receipt.secondaryOwned);
+  serializer.value8b(receipt.predecessorTag); serializer.value8b(receipt.successorTag);
+  serializer.value1b(receipt.phase);
+}
+
+// Path of the journal relative to the machine's /var/lib.
+inline constexpr const char ProdigyPrimaryBalancerHandoffJournalVarLibPath[] = "prodigy/primary-balancer-handoff.v1";
+inline constexpr uint64_t ProdigyPrimaryBalancerHandoffJournalMaximumBytes = 512;
+
+// The single journal layout, shared by Neuron's owner and every reader.
+template <typename S, typename Journal>
+static void prodigySerializePrimaryBalancerHandoffJournal(S&& serializer, Journal& journal)
+{
+  serializer.text1b(journal.sourceBundleSHA256, 64);
+  serializer.text1b(journal.targetBundleSHA256, 64);
+  serializer.text1b(journal.sourceObjectSHA256, 64);
+  serializer.object(journal.receipt);
+}
+
+struct ProdigyPrimaryBalancerHandoffJournalRecord {
+  String sourceBundleSHA256, targetBundleSHA256, sourceObjectSHA256;
+  ProdigyPrimaryBalancerHandoffReceipt receipt;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyPrimaryBalancerHandoffJournalRecord& record)
+{
+  prodigySerializePrimaryBalancerHandoffJournal(serializer, record);
+}
+
 // One coordinator incarnation's receipt log. Sequences are strictly increasing
 // within (coordinatorUUID, coordinatorBootNs); a restarted or replacement
 // coordinator starts a new incarnation and never reuses an earlier log.
+// Version 2 adds worker receipts and the expected worker count.
 class ProdigyUpgradeRolloutReport {
 public:
-  uint32_t version = 1;
+  static constexpr uint32_t currentVersion = 2;
+  uint32_t version = currentVersion;
   uint128_t clusterUUID = 0;
   uint128_t coordinatorUUID = 0;
   int64_t coordinatorBootNs = 0;
@@ -9193,6 +9306,7 @@ public:
   String targetBundleSHA256 = {};
   String failure = {};
   Vector<ProdigyUpgradeRolloutReceipt> receipts = {};
+  uint32_t expectedWorkers = 0;
 };
 
 template <typename S>
@@ -9208,6 +9322,7 @@ static void serialize(S&& serializer, ProdigyUpgradeRolloutReport& report)
   serializer.text1b(report.targetBundleSHA256, 64);
   serializer.text1b(report.failure, 4096);
   serializer.container(report.receipts, 4096);
+  if (report.version >= 2) serializer.value4b(report.expectedWorkers);
 }
 
 static inline void prodigyStripMachineHardwareCapturesForClusterReport(MachineHardwareProfile& hardware)

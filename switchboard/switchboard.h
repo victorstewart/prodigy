@@ -606,16 +606,7 @@ public:
   enum class RingConsumer : uint32_t { brainReceipt, containerRefresh, workerReset };
   // The receipt is serialized by Neuron in its fsync'd runtime journal.  bpffs
   // holds only the predecessor/successor program pins named by operationID.
-  struct PrimaryBalancerHandoffReceipt {
-    enum class Phase : uint8_t { prepared, applied, verified, rolledBack, committed };
-    uint128_t operationID = 0;
-    String operationBindingSHA256 = {}, targetObjectSHA256 = {};
-    uint32_t primaryIfindex = 0, primaryXDPFlags = 0, predecessorPrimaryProgramID = 0, successorPrimaryProgramID = 0;
-    uint32_t secondaryIfindex = 0, predecessorSecondaryProgramID = 0, successorSecondaryProgramID = 0;
-    uint64_t predecessorTag = 0, successorTag = 0;
-    bool secondaryOwned = false;
-    Phase phase = Phase::prepared;
-  };
+  using PrimaryBalancerHandoffReceipt = ProdigyPrimaryBalancerHandoffReceipt;
 private:
 
   EthDevice& eth;
@@ -4932,19 +4923,6 @@ static void serialize(S&& serializer, Switchboard::RetainedWormholeEndpoint& row
       [](auto& nested, auto& id) { nested.value4b(id); });
 }
 
-template <typename S>
-static void serialize(S&& serializer, Switchboard::PrimaryBalancerHandoffReceipt& receipt)
-{
-  serializer.value16b(receipt.operationID);
-  serializer.text1b(receipt.operationBindingSHA256, 64);
-  serializer.text1b(receipt.targetObjectSHA256, 64);
-  serializer.value4b(receipt.primaryIfindex); serializer.value4b(receipt.primaryXDPFlags);
-  serializer.value4b(receipt.predecessorPrimaryProgramID); serializer.value4b(receipt.successorPrimaryProgramID);
-  serializer.value4b(receipt.secondaryIfindex); serializer.value4b(receipt.predecessorSecondaryProgramID);
-  serializer.value4b(receipt.successorSecondaryProgramID); serializer.value1b(receipt.secondaryOwned);
-  serializer.value8b(receipt.predecessorTag); serializer.value8b(receipt.successorTag);
-  serializer.value1b(receipt.phase);
-}
 
 #undef appendCurrentXDPState
 #undef appendAttachLogf

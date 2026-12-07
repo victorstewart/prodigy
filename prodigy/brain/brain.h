@@ -2430,6 +2430,9 @@ public:
   // Typed per-member rollout receipts of this coordinator incarnation. They
   // are evidence, never an input to the transition gates they record.
   ProdigyUpgradeRolloutReceiptLog updateSelfRolloutReceipts;
+  // Set when a new worker cohort starts the rollout's receipt log, so the
+  // follower phase that follows continues the same log.
+  bool updateSelfRolloutReceiptsCarryWorkers = false;
   String updateSelfWorkerExpectedBundleSHA256;
   ProdigyWorkerBundleTransitionBinding updateSelfWorkerBundleTransition;
   String updateSelfBootstrapCheckpointSHA256;
@@ -2570,6 +2573,8 @@ public:
     uint32_t requiredPeerCount = 0;
     bytell_hash_map<uint128_t, uint64_t> expectedPeerGenerations;
     bytell_hash_map<uint128_t, ProdigyUpgradeAdmissionPeerObservation> received;
+    // Container storage each peer reported with its version-3 response.
+    bytell_hash_map<uint128_t, ProdigyUpgradeAdmissionStorageObservation> receivedStorage;
   };
   PendingUpgradeAdmissionObservation upgradeAdmissionObservation;
   uint64_t nextUpgradeAdmissionReceiptVersion = 1;
@@ -42532,6 +42537,15 @@ public:
                                    peer->boottimens, digest);
   }
 
+  // A worker has no Brain: its machine UUID is the receipt member. Worker
+  // receipts are recorded where the master's own worker gates rely on them.
+  void recordUpdateSelfWorkerRolloutReceipt(ProdigyUpgradeRolloutReceiptKind kind, const Machine *machine,
+                                            const String& digest = String())
+  {
+    if (machine == nullptr || machine->uuid == 0 || !updateSelfWorkerMachineUUIDs.contains(machine->uuid)) return;
+    recordUpdateSelfRolloutReceipt(kind, machine->uuid, machine->uuid, 0, digest);
+  }
+
   // Record every member fact that is currently true, in per-member causal
   // order. Called before each gate that consumes those facts, so a receipt is
   // never later than the decision that relied on it.
@@ -42589,6 +42603,7 @@ public:
       report.targetBundleSHA256.assign(updateSelfWorkerExpectedBundleSHA256);
     report.failure.assign(updateSelfWorkerFailure);
     report.receipts = updateSelfRolloutReceipts.receipts;
+    report.expectedWorkers = uint32_t(std::min<size_t>(updateSelfWorkerMachineUUIDs.size(), UINT32_MAX));
   }
 
   void maybeQueueUpdateSelfFollowerTransition()
@@ -43003,7 +43018,8 @@ public:
     bool useStagedBundleOnly = updateSelfUseStagedBundleOnly;
     uint8_t followerConcurrency = updateSelfFollowerConcurrency;
     resetUpdateSelfState(false);
-    updateSelfRolloutReceipts.reset();
+    if (!updateSelfRolloutReceiptsCarryWorkers) updateSelfRolloutReceipts.reset();
+    updateSelfRolloutReceiptsCarryWorkers = false;
     updateSelfUseStagedBundleOnly = useStagedBundleOnly;
     updateSelfFollowerConcurrency = followerConcurrency;
     // We're collecting echos from other brains that they received and saved the new bundle.
@@ -48310,6 +48326,7 @@ public:
         if (!BitseryEngine::serialize(encoded, binding)) return;
       }
       updateSelfWorkerTransitionIssuedMachineUUIDs.insert(machine->uuid);
+      recordUpdateSelfWorkerRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::workerTransitionIssued, machine);
       machine->inBinaryUpdate = true;
       const uint128_t machineUUID = machine->uuid;
       const uint64_t streamGeneration = machine->neuron.ioGeneration;
@@ -49723,6 +49740,8 @@ public:
     neuron->workerBundleCarrierRetirementCapable =
         status == ProdigyIngressValidation::workerBundleTransitionStageCapability;
     traceUpdateSelfWorkerStage("bundle-stage-ack", neuron->machine);
+    recordUpdateSelfWorkerRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::workerBundleStaged, neuron->machine,
+                                         updateSelfWorkerExpectedBundleSHA256);
     if (updateSelfWorkerStagedMachineUUIDs.insert(neuron->machine->uuid).second)
     {
       updateSelfWorkerFailure.clear();
@@ -49816,6 +49835,8 @@ public:
       return;
     }
     traceUpdateSelfWorkerStage("successor-registration", neuron->machine);
+    recordUpdateSelfWorkerRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::workerRegistration, neuron->machine,
+                                         installedDigest);
     if (updateSelfWorkerRebootedMachineUUIDs.insert(neuron->machine->uuid).second)
     {
       persistUpdateSelfProgress();
@@ -50046,6 +50067,7 @@ public:
          (neuron->machine->switchboardStateSyncPending &&
           neuron->machine->switchboardStateSyncIOGeneration == neuron->ioGeneration))) return;
     if (!updateSelfWorkerStateUploadedMachineUUIDs.insert(neuron->machine->uuid).second) return;
+    recordUpdateSelfWorkerRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::workerStateUploaded, neuron->machine);
     traceUpdateSelfWorkerStage("successor-inventory-accepted", neuron->machine);
     const uint128_t uploadedMachineUUID = neuron->machine->uuid;
     persistUpdateSelfProgress([this, uploadedMachineUUID] {
@@ -52278,7 +52300,9 @@ public:
           ProdigyUpgradeAdmissionObservationRequest request = {};
           uint128_t operationID = 0;
           if (args != message->terminal() || !BitseryEngine::deserializeSafe(serialized, request) ||
-              request.version != 2 || request.receiptVersion == 0 || request.nonce == 0 ||
+              (request.version != ProdigyUpgradeAdmissionObservationLegacyRequestVersion &&
+               request.version != ProdigyUpgradeAdmissionObservationStorageRequestVersion) ||
+              request.receiptVersion == 0 || request.nonce == 0 ||
               request.masterUUID != bv->uuid || request.masterBootNs != bv->boottimens ||
               request.requestedAtMs <= 0 || request.requesterTransportGeneration == 0 ||
               (request.requiredStagingBytes != 0 &&
@@ -52300,7 +52324,7 @@ public:
             response.authorityAcknowledged = masterAuthorityRuntimeStateDurable &&
                                              durableMasterAuthorityRuntimeStateGeneration == request.authorityGeneration;
             response.recoveryWitnessAcknowledged = !hasUpdateSelfRecoveryWitness(capturePersistentUpdateSelfState()) || response.authorityAcknowledged;
-            String encoded = {}; BitseryEngine::serialize(encoded, response);
+            String encoded = {}; encodeUpgradeAdmissionPeerResponse(request.version, response, encoded);
             Message::construct(bv->wBuffer, BrainTopic::observeUpgradeAdmissionResponse, encoded);
             Ring::queueSend(bv);
             break;
@@ -52339,7 +52363,7 @@ public:
                     response.authorityAcknowledged = masterAuthorityRuntimeStateDurable &&
                                                      durableMasterAuthorityRuntimeStateGeneration == request.authorityGeneration;
                     response.recoveryWitnessAcknowledged = !hasUpdateSelfRecoveryWitness(capturePersistentUpdateSelfState()) || response.authorityAcknowledged;
-                    String encoded = {}; BitseryEngine::serialize(encoded, response);
+                    String encoded = {}; encodeUpgradeAdmissionPeerResponse(request.version, response, encoded);
                     Message::construct(master->wBuffer, BrainTopic::observeUpgradeAdmissionResponse, encoded);
                     Ring::queueSend(master);
                   },
@@ -52355,7 +52379,7 @@ public:
                     response.requesterTransportGeneration = request.requesterTransportGeneration;
                     response.masterUUID = request.masterUUID; response.masterBootNs = request.masterBootNs;
                     response.nonce = request.nonce; response.observedAtMs = Time::msSinceBoot();
-                    String encoded = {}; BitseryEngine::serialize(encoded, response);
+                    String encoded = {}; encodeUpgradeAdmissionPeerResponse(request.version, response, encoded);
                     Message::construct(master->wBuffer, BrainTopic::observeUpgradeAdmissionResponse, encoded);
                     Ring::queueSend(master);
                   }) == false)
@@ -52372,8 +52396,12 @@ public:
           }
           String serialized = {};
           Message::extractToStringView(args, serialized);
-          ProdigyUpgradeAdmissionPeerObservation response = {};
-          if (args != message->terminal() || !BitseryEngine::deserializeSafe(serialized, response) ||
+          // This master asked for version 3, so only the storage-bearing
+          // shape is accepted; a bare observation does not decode.
+          ProdigyUpgradeAdmissionPeerResponse decoded = {};
+          if (args != message->terminal() || !BitseryEngine::deserializeSafe(serialized, decoded)) break;
+          ProdigyUpgradeAdmissionPeerObservation& response = decoded.observation;
+          if (decoded.storage.brainUUID != response.brainUUID || decoded.storage.machineUUID != response.machineUUID ||
               response.brainUUID == 0 || response.brainUUID != bv->uuid ||
               response.machineUUID != response.brainUUID || response.receiptVersion == 0 ||
               response.requesterTransportGeneration != bv->ioGeneration || response.masterUUID != selfBrainUUID() ||
@@ -52402,6 +52430,7 @@ public:
           // harmless; a conflicting second response cannot replace evidence.
           if (upgradeAdmissionObservation.received.find(bv->uuid) == upgradeAdmissionObservation.received.end())
           {
+            upgradeAdmissionObservation.receivedStorage.insert_or_assign(bv->uuid, decoded.storage);
             upgradeAdmissionObservation.received.insert_or_assign(bv->uuid, std::move(response));
             maybeReplyPendingMothershipUpgradeAdmissionReport();
           }
@@ -55668,9 +55697,6 @@ public:
     }
     Machine *machine = observation.machineUUID == 0 ? nullptr : findMachineByUUID(observation.machineUUID);
     observation.stateUploadFresh = upgradeAdmissionMachineInventoryFresh(machine);
-    if (thisNeuron != nullptr)
-      observation.containerStorageObserved = thisNeuron->observeContainerStorageEnforcement(
-          observation.declaredStorageContainers, observation.unenforceableStorageContainers);
     if (capacityRequest != nullptr)
     {
       observation.operationID.assign(capacityRequest->operationID);
@@ -56132,6 +56158,34 @@ public:
     return prodigyComputeSHA256Hex(evidence, digest);
   }
 
+  void observeLocalUpgradeAdmissionStorage(ProdigyUpgradeAdmissionStorageObservation& storage) const
+  {
+    storage = {};
+    storage.brainUUID = selfBrainUUID();
+    storage.machineUUID = storage.brainUUID;
+    if (thisNeuron != nullptr)
+      storage.observed = thisNeuron->observeContainerStorageEnforcement(
+          storage.declaredStorageContainers, storage.unenforceableStorageContainers);
+  }
+
+  // A version-2 requester is an older master that decodes only the bare
+  // observation; a version-3 requester also receives this member's storage.
+  void encodeUpgradeAdmissionPeerResponse(uint32_t requestVersion, const ProdigyUpgradeAdmissionPeerObservation& observation,
+                                          String& encoded) const
+  {
+    encoded.clear();
+    if (requestVersion != ProdigyUpgradeAdmissionObservationStorageRequestVersion)
+    {
+      ProdigyUpgradeAdmissionPeerObservation bare = observation;
+      BitseryEngine::serialize(encoded, bare);
+      return;
+    }
+    ProdigyUpgradeAdmissionPeerResponse response = {};
+    response.observation = observation;
+    observeLocalUpgradeAdmissionStorage(response.storage);
+    BitseryEngine::serialize(encoded, response);
+  }
+
   // Non-Brain machines have no peer observation of their storage backing.
   uint32_t upgradeAdmissionUnobservedDeclaredStorageMachines(void) const
   {
@@ -56224,6 +56278,9 @@ public:
     {
       local.authorityAcknowledged = authorityDurable;
       local.recoveryWitnessAcknowledged = report.recoveryWitnessAcknowledged;
+      ProdigyUpgradeAdmissionStorageObservation localStorage = {};
+      observeLocalUpgradeAdmissionStorage(localStorage);
+      report.storage.push_back(localStorage);
       report.peers.push_back(std::move(local));
     }
     for (const auto& [uuid, generation] : upgradeAdmissionObservation.expectedPeerGenerations)
@@ -56241,6 +56298,11 @@ public:
       }
       ProdigyUpgradeAdmissionPeerObservation observation = found->second;
       if (!bindMasterUpgradeAdmissionInventory(peer, observation)) continue;
+      ProdigyUpgradeAdmissionStorageObservation peerStorage = {};
+      if (auto storage = upgradeAdmissionObservation.receivedStorage.find(uuid);
+          storage != upgradeAdmissionObservation.receivedStorage.end())
+        peerStorage = storage->second;
+      report.storage.push_back(peerStorage);
       report.peers.push_back(std::move(observation));
     }
     const bool observationFresh = upgradeAdmissionObservation.requestedAtMs > 0 &&
@@ -56281,8 +56343,9 @@ public:
       report.masterApprovedBundleSHA256.assign(*digest);
     }
     if (version > 0) report.masterRunningProdigyVersion.snprintf<"{itoa}"_ctv>(version);
-    if (collectPrivateRetainedUpgradeWorkloads(report, report.retainedPrivateWorkloadSHA256))
-      report.version = 5;
+    if (!collectPrivateRetainedUpgradeWorkloads(report, report.retainedPrivateWorkloadSHA256))
+      report.retainedPrivateWorkloadSHA256.clear();
+    report.version = MothershipUpgradeAdmissionReportStorageVersion;
   }
 
   bool prepareAdmittedWorkerBundleTransitionBinding(const PendingMothershipUpdateArtifact& pending,
@@ -56381,7 +56444,7 @@ public:
     MothershipUpgradeAdmissionReport report = {};
     collectUpgradeAdmissionReport(report);
     if (report.operationID != request.operationID ||
-        (request.version >= 4 && (report.version != 5 ||
+        (request.version >= 4 && (!prodigyIsSHA256HexDigest(report.retainedPrivateWorkloadSHA256) ||
          report.retainedPrivateWorkloadSHA256 != request.retainedPrivateWorkloadSHA256)) ||
         (request.requiresEmptyWorkloadSet && report.activeDeploymentCount != 0) ||
         report.healthyCommissionedBrainCount < minimumHealthyBrains ||
@@ -58698,6 +58761,8 @@ public:
                 updateSelfWorkerTransitionIssuedMachineUUIDs.clear();
                 updateSelfWorkerRebootedMachineUUIDs.clear();
                 updateSelfWorkerStateUploadedMachineUUIDs.clear();
+                updateSelfRolloutReceipts.reset();
+                updateSelfRolloutReceiptsCarryWorkers = true;
               }
               updateSelfBundleBlob.assign(newBundle);
               // Authenticated admission of the same operation explicitly retries

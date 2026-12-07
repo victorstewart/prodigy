@@ -51,6 +51,15 @@ public:
             !has(ProdigyUpgradeRolloutReceiptKind::stateUploaded, brainUUID) ||
             !has(ProdigyUpgradeRolloutReceiptKind::authorityAcknowledged, brainUUID)) return false;
         break;
+      case ProdigyUpgradeRolloutReceiptKind::workerTransitionIssued:
+        if (!has(ProdigyUpgradeRolloutReceiptKind::workerBundleStaged, brainUUID)) return false;
+        break;
+      case ProdigyUpgradeRolloutReceiptKind::workerRegistration:
+        if (!has(ProdigyUpgradeRolloutReceiptKind::workerTransitionIssued, brainUUID)) return false;
+        break;
+      case ProdigyUpgradeRolloutReceiptKind::workerStateUploaded:
+        if (!has(ProdigyUpgradeRolloutReceiptKind::workerRegistration, brainUUID)) return false;
+        break;
       default:
         break;
     }
@@ -87,8 +96,13 @@ static inline const ProdigyUpgradeRolloutReceipt *prodigyFindRolloutReceipt(
 //    upload and authority ACK precede its followerReady, and the verified
 //    digest equals the target bundle digest;
 //  - masterTransferIssued follows followerReady of every follower.
+//  - workers transition one at a time: each worker stages the target, then
+//    its transition is issued, then it registers on the verified target
+//    digest and uploads its state before any other worker or follower
+//    transition is issued, and before the master transfer.
 // `requireComplete` additionally demands that every expected follower reached
-// followerReady and that the master transfer was issued.
+// followerReady, every expected worker uploaded its state and the master
+// transfer was issued.
 static inline bool prodigyValidateSerialRolloutReceipts(
     const ProdigyUpgradeRolloutReport& report,
     bool requireComplete,
@@ -99,25 +113,33 @@ static inline bool prodigyValidateSerialRolloutReceipts(
     return false;
   };
   if (failure) failure->clear();
-  if (report.version != 1 || report.clusterUUID == 0 || report.coordinatorUUID == 0 ||
+  if ((report.version != 1 && report.version != ProdigyUpgradeRolloutReport::currentVersion) || report.clusterUUID == 0 || report.coordinatorUUID == 0 ||
       report.coordinatorBootNs <= 0 || report.targetBundleSHA256.size() != 64)
     return fail("rollout report lacks a coordinator incarnation or target digest");
 
   uint64_t previousSequence = 0;
-  Vector<uint128_t> followers = {};
+  Vector<uint128_t> followers = {}, workers = {};
   for (const ProdigyUpgradeRolloutReceipt& receipt : report.receipts)
   {
     if (receipt.sequence <= previousSequence) return fail("rollout receipt sequence is not strictly increasing");
     previousSequence = receipt.sequence;
-    if (receipt.brainUUID == 0 || receipt.kind == 0 ||
-        receipt.kind > uint8_t(ProdigyUpgradeRolloutReceiptKind::masterTransferIssued))
+    if (receipt.brainUUID == 0 || receipt.kind == 0 || receipt.kind > ProdigyUpgradeRolloutReceiptKindMaximum)
       return fail("rollout receipt has no member or an unknown kind");
+    if (report.version < 2 && receipt.kind > uint8_t(ProdigyUpgradeRolloutReceiptKind::masterTransferIssued))
+      return fail("rollout report version 1 cannot carry worker receipts");
     if (receipt.kind == uint8_t(ProdigyUpgradeRolloutReceiptKind::followerTransitionIssued) &&
         std::find(followers.begin(), followers.end(), receipt.brainUUID) == followers.end())
       followers.push_back(receipt.brainUUID);
+    if (receipt.kind == uint8_t(ProdigyUpgradeRolloutReceiptKind::workerTransitionIssued) &&
+        std::find(workers.begin(), workers.end(), receipt.brainUUID) == workers.end())
+      workers.push_back(receipt.brainUUID);
   }
+  auto precedes = [&](ProdigyUpgradeRolloutReceiptKind kind, uint128_t member, uint64_t sequence) {
+    const ProdigyUpgradeRolloutReceipt *prior = prodigyFindRolloutReceipt(report.receipts, kind, member);
+    return prior != nullptr && prior->sequence < sequence;
+  };
 
-  uint128_t inFlight = 0;
+  uint128_t inFlight = 0, workerInFlight = 0;
   bool masterTransferIssued = false;
   for (const ProdigyUpgradeRolloutReceipt& receipt : report.receipts)
   {
@@ -126,7 +148,26 @@ static inline bool prodigyValidateSerialRolloutReceipts(
       return fail("member receipt follows the master transfer");
     switch (kind)
     {
+      case ProdigyUpgradeRolloutReceiptKind::workerTransitionIssued:
+        if (workerInFlight != 0) return fail("second worker transition issued before the first worker uploaded its state");
+        if (inFlight != 0) return fail("worker transition issued while a follower is transitioning");
+        if (!precedes(ProdigyUpgradeRolloutReceiptKind::workerBundleStaged, receipt.brainUUID, receipt.sequence))
+          return fail("worker transition issued before that worker staged the target bundle");
+        workerInFlight = receipt.brainUUID;
+        break;
+      case ProdigyUpgradeRolloutReceiptKind::workerRegistration:
+        if (!precedes(ProdigyUpgradeRolloutReceiptKind::workerTransitionIssued, receipt.brainUUID, receipt.sequence))
+          return fail("worker registered on the target before its transition was issued");
+        if (receipt.bundleSHA256 != report.targetBundleSHA256)
+          return fail("worker registered on a bundle other than the target");
+        break;
+      case ProdigyUpgradeRolloutReceiptKind::workerStateUploaded:
+        if (!precedes(ProdigyUpgradeRolloutReceiptKind::workerRegistration, receipt.brainUUID, receipt.sequence))
+          return fail("worker uploaded state before its target registration");
+        if (workerInFlight == receipt.brainUUID) workerInFlight = 0;
+        break;
       case ProdigyUpgradeRolloutReceiptKind::followerTransitionIssued:
+        if (workerInFlight != 0) return fail("follower transition issued while a worker is transitioning");
         if (inFlight != 0) return fail("second follower transition issued before the first follower was ready");
         if (!prodigyFindRolloutReceipt(report.receipts, ProdigyUpgradeRolloutReceiptKind::bundleStaged, receipt.brainUUID) ||
             prodigyFindRolloutReceipt(report.receipts, ProdigyUpgradeRolloutReceiptKind::bundleStaged, receipt.brainUUID)->sequence > receipt.sequence)
@@ -159,6 +200,10 @@ static inline bool prodigyValidateSerialRolloutReceipts(
         }
       case ProdigyUpgradeRolloutReceiptKind::masterTransferIssued:
         if (inFlight != 0) return fail("master transfer issued while a follower is still transitioning");
+        if (workerInFlight != 0) return fail("master transfer issued while a worker is still transitioning");
+        for (uint128_t worker : workers)
+          if (!precedes(ProdigyUpgradeRolloutReceiptKind::workerStateUploaded, worker, receipt.sequence))
+            return fail("master transfer issued before every worker uploaded its target state");
         for (uint128_t follower : followers)
           if (!prodigyFindRolloutReceipt(report.receipts, ProdigyUpgradeRolloutReceiptKind::followerReady, follower))
             return fail("master transfer issued before every follower was ready");
@@ -176,6 +221,11 @@ static inline bool prodigyValidateSerialRolloutReceipts(
     for (uint128_t follower : followers)
       if (!prodigyFindRolloutReceipt(report.receipts, ProdigyUpgradeRolloutReceiptKind::followerReady, follower))
         return fail("rollout follower never reached ready");
+    if (workers.size() != report.expectedWorkers)
+      return fail("rollout did not issue a transition to every expected worker");
+    for (uint128_t worker : workers)
+      if (!prodigyFindRolloutReceipt(report.receipts, ProdigyUpgradeRolloutReceiptKind::workerStateUploaded, worker))
+        return fail("rollout worker never uploaded its target state");
     if (!masterTransferIssued) return fail("rollout never issued the master transfer");
   }
   return true;

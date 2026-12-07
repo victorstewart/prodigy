@@ -14718,8 +14718,22 @@ private:
     mothershipUpgradeAppendBool(encoded, report.stagingCapacityComplete);
     mothershipUpgradeAppendField(encoded, report.masterApprovedBundleSHA256);
     mothershipUpgradeAppendField(encoded, report.masterRunningProdigyVersion);
-    if (report.version == 5)
+    if (!report.retainedPrivateWorkloadSHA256.empty())
       mothershipUpgradeAppendField(encoded, report.retainedPrivateWorkloadSHA256);
+    if (report.version >= MothershipUpgradeAdmissionReportStorageVersion)
+    {
+      mothershipUpgradeAppendField(encoded, "containerStorage"_ctv);
+      mothershipUpgradeAppendUInt(encoded, report.storage.size());
+      for (const ProdigyUpgradeAdmissionStorageObservation& storage : report.storage)
+      {
+        mothershipUpgradeAppendUUID(encoded, storage.brainUUID);
+        mothershipUpgradeAppendUUID(encoded, storage.machineUUID);
+        mothershipUpgradeAppendBool(encoded, storage.observed);
+        mothershipUpgradeAppendUInt(encoded, storage.declaredStorageContainers);
+        mothershipUpgradeAppendUInt(encoded, storage.unenforceableStorageContainers);
+      }
+      mothershipUpgradeAppendUInt(encoded, report.unobservedDeclaredStorageMachines);
+    }
     mothershipUpgradeAppendUInt(encoded, report.peers.size());
     for (const ProdigyUpgradeAdmissionPeerObservation& peer : report.peers)
     {
@@ -14756,7 +14770,9 @@ private:
   static bool upgradeAdmissionReportVersionValid(const MothershipUpgradeAdmissionReport& report)
   {
     return (report.version == 4 && report.retainedPrivateWorkloadSHA256.empty()) ||
-        (report.version == 5 && prodigyIsSHA256HexDigest(report.retainedPrivateWorkloadSHA256));
+        (report.version == 5 && prodigyIsSHA256HexDigest(report.retainedPrivateWorkloadSHA256)) ||
+        (report.version == MothershipUpgradeAdmissionReportStorageVersion &&
+         (report.retainedPrivateWorkloadSHA256.empty() || prodigyIsSHA256HexDigest(report.retainedPrivateWorkloadSHA256)));
   }
 
   static void buildUpgradePlannerInput(const ProdigyApprovedUpgradeBundle& targetBundle,
@@ -14810,7 +14826,8 @@ private:
     if (registeredIsolatedTestCluster && report.activeDeploymentCount != 0 &&
         registeredCluster->test.fakePublicIngressSourcePreservingIPv4.empty() &&
         registeredCluster->bgpAuthorizedOriginPrefixes.empty() &&
-        !operatorAcceptedActiveWorkloadInterruption && report.version == 5 && upgradeAdmissionReportVersionValid(report) &&
+        !operatorAcceptedActiveWorkloadInterruption && !report.retainedPrivateWorkloadSHA256.empty() &&
+        upgradeAdmissionReportVersionValid(report) &&
         prodigyUpgradeVersionAtLeast(report.masterRunningProdigyVersion, ProdigyPrivateRetainedAdmissionMinimumVersion) &&
         prodigyUpgradeVersionAtLeast(targetBundle.contract.binaryVersion, ProdigyPrivateRetainedAdmissionMinimumVersion))
       input.retainedPrivateWorkloadSHA256 = report.retainedPrivateWorkloadSHA256;
@@ -15251,7 +15268,8 @@ private:
     Message *response = socket.recvExpectedTopic(MothershipTopic::pullUpgradeRolloutReport, ProdigyWire::maxControlFrameBytes);
     if (response == nullptr) { failure = socket.ioFailureDetail(); socket.close(); if (failure.empty()) failure.assign("upgrade rollout report unavailable (controller does not support typed rollout receipts)"_ctv); return false; }
     uint8_t *args = response->args; String serialized = {}; Message::extractToStringView(args, serialized);
-    const bool valid = args == response->terminal() && BitseryEngine::deserializeSafe(serialized, report) && report.version == 1;
+    const bool valid = args == response->terminal() && BitseryEngine::deserializeSafe(serialized, report) &&
+        (report.version == 1 || report.version == ProdigyUpgradeRolloutReport::currentVersion);
     socket.close();
     if (!valid) { failure.assign("upgrade rollout report is invalid or unsupported"_ctv); return false; }
     return true;
@@ -15283,8 +15301,9 @@ private:
         String member = {}, machine = {}, record = {};
         member.assignItoh(receipt.brainUUID);
         machine.assignItoh(receipt.machineUUID);
-        record.snprintf<"receipt observedAtMs={itoa} coordinator={} coordinatorBootNs={itoa} expectedFollowers={itoa} target={} sequence={itoa} kind={itoa} member={} machine={} memberBootNs={itoa} authorityGeneration={itoa} bundle={}"_ctv>(
+        record.snprintf<"receipt observedAtMs={itoa} coordinator={} coordinatorBootNs={itoa} expectedFollowers={itoa} expectedWorkers={itoa} target={} sequence={itoa} kind={itoa} member={} machine={} memberBootNs={itoa} authorityGeneration={itoa} bundle={}"_ctv>(
             uint64_t(observedAtMs), coordinatorText, uint64_t(report.coordinatorBootNs), uint64_t(report.expectedFollowers),
+            uint64_t(report.expectedWorkers),
             report.targetBundleSHA256.empty() ? String("-"_ctv) : report.targetBundleSHA256,
             receipt.sequence, uint64_t(receipt.kind), member, machine, uint64_t(receipt.memberBootNs),
             receipt.authorityGeneration, receipt.bundleSHA256.empty() ? String("-"_ctv) : receipt.bundleSHA256);
@@ -15346,6 +15365,141 @@ private:
                  bundleText.c_str());
     }
     if (!valid) exit(EXIT_FAILURE);
+  }
+
+  // In-place continuity evidence of a disposable test cluster, observed by
+  // Mothership itself: each machine's provider-owned Prodigy process (PID,
+  // start time, namespaces, executable digest) and the running containers.
+  static bool observeUpgradeQualificationRuntimes(const MothershipProdigyCluster& cluster,
+                                                  Vector<ProdigyUpgradeQualificationRuntime>& runtimes,
+                                                  String& failure)
+  {
+    runtimes.clear();
+    String runtimePath = {}, text = {};
+    mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, mothershipVirtualDatacenterRuntimeFilename, runtimePath);
+    if (!mothershipVDCRead(runtimePath, text, 1024 * 1024))
+    {
+      failure.assign("provider runtime PID list is unreadable"_ctv);
+      return false;
+    }
+    const char *cursor = text.c_str(), *terminal = cursor + text.size();
+    for (uint32_t index = 1; index <= cluster.test.machineCount; ++index)
+    {
+      const char *end = cursor;
+      while (end != terminal && *end != '\n') ++end;
+      uint64_t pid = 0;
+      MothershipVDCProcessIdentity before = {}, after = {};
+      String executable = {}, digest = {};
+      if (end == terminal || !mothershipVDCParseUnsigned(cursor, end, pid) || pid < 2 ||
+          !mothershipVDCReadProcess(pid, before))
+      {
+        failure.assign("provider runtime PID list does not name a live process per machine"_ctv);
+        return false;
+      }
+      executable.snprintf<"/proc/{itoa}/exe"_ctv>(pid);
+      // The digest belongs to this process only if it did not exit or exec
+      // into a different identity while it was hashed.
+      if (!prodigyComputeFileSHA256Hex(executable, digest, &failure) ||
+          !mothershipVDCReadProcess(pid, after) || !mothershipVDCSameProcess(before, after))
+      {
+        if (failure.empty()) failure.assign("provider runtime changed while its executable was hashed"_ctv);
+        return false;
+      }
+      ProdigyUpgradeQualificationRuntime runtime = {};
+      runtime.machineIndex = index;
+      runtime.pid = before.pid;
+      runtime.startTime = before.startTime;
+      runtime.mountNamespace = before.mountNamespace;
+      runtime.networkNamespace = before.networkNamespace;
+      runtime.cgroupNamespace = before.cgroupNamespace;
+      runtime.executableSHA256 = digest;
+      runtimes.push_back(std::move(runtime));
+      cursor = end + 1;
+    }
+    if (cursor != terminal)
+    {
+      failure.assign("provider runtime PID list does not match the machine count"_ctv);
+      return false;
+    }
+    return true;
+  }
+
+  // Canonical set of the containers of every active deployment: sorted,
+  // comma-separated container UUIDs.
+  static void upgradeQualificationContainerSet(const ClusterStatusReport& report, String& set)
+  {
+    Vector<uint128_t> uuids = {};
+    for (const ApplicationStatusReport& application : report.applicationReports)
+      for (const DeploymentStatusReport& deployment : application.deploymentReports)
+        if (mothershipUpgradeDeploymentActive(deployment.state))
+          for (const DeploymentStatusReport::ContainerRuntime& runtime : deployment.containerRuntimes)
+            uuids.push_back(runtime.uuid);
+    std::sort(uuids.begin(), uuids.end());
+    set.clear();
+    for (uint128_t uuid : uuids)
+    {
+      String text = {};
+      text.assignItoh(uuid);
+      if (!set.empty()) set.append(',');
+      set.append(text);
+    }
+  }
+
+  static void journalUpgradeQualificationContinuity(const MothershipProdigyCluster& cluster,
+                                                    const ClusterStatusReport& report)
+  {
+    const uint64_t observedAtMs = uint64_t(upgradeQualificationRealtimeMs());
+    Vector<ProdigyUpgradeQualificationRuntime> runtimes = {};
+    String failure = {};
+    if (observeUpgradeQualificationRuntimes(cluster, runtimes, failure))
+      for (const ProdigyUpgradeQualificationRuntime& runtime : runtimes)
+      {
+        String record = {};
+        record.snprintf<"runtime observedAtMs={itoa} machine={itoa} pid={itoa} start={itoa} mnt={itoa} net={itoa} cgroup={itoa} exe={}"_ctv>(
+            observedAtMs, uint64_t(runtime.machineIndex), runtime.pid, runtime.startTime, runtime.mountNamespace,
+            runtime.networkNamespace, runtime.cgroupNamespace, runtime.executableSHA256);
+        appendUpgradeQualificationJournal(cluster, "continuity", record);
+      }
+    else
+      basics_log("upgrade qualification continuity runtime unobserved: %s\n", failure.c_str());
+    String set = {}, record = {};
+    upgradeQualificationContainerSet(report, set);
+    record.snprintf<"containers observedAtMs={itoa} set={}"_ctv>(observedAtMs, set.empty() ? String("-"_ctv) : set);
+    appendUpgradeQualificationJournal(cluster, "continuity", record);
+  }
+
+  // A test machine's durable primary-balancer handoff journal, read from the
+  // provider-owned machine /var/lib without following links.
+  static void readUpgradeQualificationHandoff(const MothershipProdigyCluster& cluster, uint32_t machineIndex,
+                                              ProdigyUpgradeQualificationMachineHandoff& handoff)
+  {
+    handoff = {};
+    handoff.machineIndex = machineIndex;
+    String path = {};
+    path.snprintf<"{}/machines/{itoa}/var/lib/{}"_ctv>(cluster.test.workspaceRoot, uint64_t(machineIndex),
+                                                       String(ProdigyPrimaryBalancerHandoffJournalVarLibPath));
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+    {
+      handoff.state = errno == ENOENT ? ProdigyUpgradeQualificationHandoffState::absent
+                                      : ProdigyUpgradeQualificationHandoffState::invalid;
+      return;
+    }
+    struct stat metadata = {};
+    uint8_t bytes[ProdigyPrimaryBalancerHandoffJournalMaximumBytes + 1];
+    const bool regular = ::fstat(fd, &metadata) == 0 && S_ISREG(metadata.st_mode) && metadata.st_size > 0 &&
+        uint64_t(metadata.st_size) <= ProdigyPrimaryBalancerHandoffJournalMaximumBytes;
+    const ssize_t size = regular ? ::read(fd, bytes, sizeof(bytes)) : -1;
+    (void)::close(fd);
+    String contents = {};
+    if (size > 0 && size == metadata.st_size) contents.assign(bytes, size_t(size));
+    handoff.state = !contents.empty() && BitseryEngine::deserializeSafe(contents, handoff.record) &&
+            handoff.record.receipt.operationID != 0 &&
+            handoff.record.receipt.phase <= ProdigyPrimaryBalancerHandoffReceipt::Phase::committed &&
+            prodigyIsSHA256HexDigest(handoff.record.sourceBundleSHA256) &&
+            prodigyIsSHA256HexDigest(handoff.record.targetBundleSHA256)
+        ? ProdigyUpgradeQualificationHandoffState::valid
+        : ProdigyUpgradeQualificationHandoffState::invalid;
   }
 
   static bool readUpgradeQualificationJournal(const MothershipProdigyCluster& cluster, const char *journal, String& text)
@@ -15436,7 +15590,8 @@ private:
         !readUpgradeQualificationJournal(cluster, "rollout", journals.rollout) ||
         !readUpgradeQualificationJournal(cluster, "probes", journals.probes) ||
         !readUpgradeQualificationJournal(cluster, "faults", journals.faults) ||
-        !readUpgradeQualificationJournal(cluster, "cluster", journals.cluster))
+        !readUpgradeQualificationJournal(cluster, "cluster", journals.cluster) ||
+        !readUpgradeQualificationJournal(cluster, "continuity", journals.continuity))
       reject("qualification journal is unreadable");
     if (!prodigyBuildUpgradeQualificationInput(journals, operationText, cluster.clusterUUID, input, failure)) reject(failure.c_str());
 
@@ -15444,18 +15599,34 @@ private:
     if (!configureControlTarget(argv[0], &failure)) reject(failure.empty() ? "control target unavailable" : failure.c_str());
     ClusterStatusReport finalReport = {};
     if (!pullMachineResizeClusterReport(finalReport, failure)) reject(failure.c_str());
-    uint32_t brains = 0;
+    uint32_t brains = 0, workers = 0;
     input.finalClusterOnTarget = true;
     for (const MachineStatusReport& machine : finalReport.machineReports)
     {
-      if (!machine.isBrain) continue;
-      ++brains;
+      if (machine.isBrain) ++brains;
+      else ++workers;
       if (!machine.runtimeReady || !machine.controlPlaneReachable ||
           machine.approvedBundleSHA256 != targetBundle.bundleSHA256)
         input.finalClusterOnTarget = false;
     }
-    if (brains != cluster.test.machineCount || brains < 3) input.finalClusterOnTarget = false;
+    if (brains + workers != cluster.test.machineCount || brains < 3) input.finalClusterOnTarget = false;
     input.expectedFollowers = brains > 0 ? brains - 1 : 0;
+    input.expectedWorkers = workers;
+
+    // In-place continuity and balancer handoff, observed now by this
+    // Mothership from the provider-owned machines.
+    input.sourceExecutableSHA256 = sourceBundle.envelope.prodigySHA256;
+    input.targetExecutableSHA256 = targetBundle.envelope.prodigySHA256;
+    if (!observeUpgradeQualificationRuntimes(cluster, input.runtimeFinal, failure)) reject(failure.c_str());
+    upgradeQualificationContainerSet(finalReport, input.containersFinal);
+    input.operationID = operationID;
+    input.primaryBalancerDelta = admission.primaryBalancerHandoff();
+    for (uint32_t index = 1; index <= cluster.test.machineCount; ++index)
+    {
+      ProdigyUpgradeQualificationMachineHandoff handoff = {};
+      readUpgradeQualificationHandoff(cluster, index, handoff);
+      input.handoffs.push_back(std::move(handoff));
+    }
     uint32_t activeDeployments = 0;
     for (const ApplicationStatusReport& application : finalReport.applicationReports)
       for (const DeploymentStatusReport& deployment : application.deploymentReports)
@@ -15506,11 +15677,19 @@ private:
     receipt.faultExcusedFailures = verdict.faultExcusedFailures;
     receipt.result.assign("pass"_ctv);
     String evidence = {};
-    for (const String *journal : {&journals.update, &journals.rollout, &journals.probes, &journals.faults, &journals.cluster})
+    for (const String *journal : {&journals.update, &journals.rollout, &journals.probes, &journals.faults, &journals.cluster,
+                                  &journals.continuity})
     {
       evidence.snprintf_add<"{itoa}:"_ctv>(journal->size());
       evidence.append(*journal);
     }
+    for (const ProdigyUpgradeQualificationRuntime& runtime : input.runtimeFinal)
+      evidence.snprintf_add<"final runtime machine={itoa} pid={itoa} start={itoa} exe={}\n"_ctv>(
+          uint64_t(runtime.machineIndex), runtime.pid, runtime.startTime, runtime.executableSHA256);
+    evidence.snprintf_add<"final containers={}\n"_ctv>(input.containersFinal);
+    for (const ProdigyUpgradeQualificationMachineHandoff& handoff : input.handoffs)
+      evidence.snprintf_add<"final handoff machine={itoa} state={itoa} phase={itoa}\n"_ctv>(
+          uint64_t(handoff.machineIndex), uint64_t(handoff.state), uint64_t(handoff.record.receipt.phase));
     if (!prodigyComputeSHA256Hex(evidence, receipt.rolloutEvidenceSHA256, &failure) ||
         !prodigyComputeFileSHA256Hex("/proc/self/exe"_ctv, receipt.sealedByMothershipSHA256, nullptr, &failure))
       reject(failure.c_str());
@@ -38981,6 +39160,17 @@ LOCAL_RUNTIME
     }
     String serializedRequest = {};
     BitseryEngine::serialize(serializedRequest, request);
+    if (hasUpgradeCluster && upgradeCluster.deploymentMode == MothershipClusterDeploymentMode::test &&
+        upgradeCluster.test.specified)
+    {
+      // Continuity baseline, observed immediately before the dispatch.
+      ClusterStatusReport baseline = {};
+      String baselineFailure = {};
+      if (pullMachineResizeClusterReport(baseline, baselineFailure))
+        journalUpgradeQualificationContinuity(upgradeCluster, baseline);
+      else
+        basics_log("upgrade qualification continuity baseline unobserved: %s\n", baselineFailure.c_str());
+    }
     if (socket.connect() != 0)
     {
       basics_log("updateProdigy success=0 failure=failed to connect for admitted update\n");

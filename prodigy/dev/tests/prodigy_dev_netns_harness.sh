@@ -1334,7 +1334,7 @@ run_upgrade_qualification()
          upgrade_fault_pid="$!"
       fi
       if [[ "${transfer_seen}" == 1 && -n "${target}" ]] &&
-         rg -q "^upgradeRolloutCluster cluster observedAtMs=[0-9]+ brains=${machines} brainsReady=${machines} bundle=${target}\$" "${out}"
+         rg -q "^upgradeRolloutCluster cluster observedAtMs=[0-9]+ brains=${brains} brainsReady=${brains} bundle=${target}\$" "${out}"
       then
          completed=1
          break

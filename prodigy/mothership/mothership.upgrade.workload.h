@@ -138,18 +138,34 @@ static inline void mothershipApplyUpgradeWorkloadEvidence(const MothershipUpgrad
 // cold restart or redeploy. Admission is proven only when every observed
 // member reported its containers and none is unenforceable, and no non-Brain
 // machine hosts a declared-storage container outside those observations.
+//
+// Mixed versions fail closed: a controller older than report version 6
+// carries no storage observation, so a cluster with active deployments is
+// unproven; a member storage record that does not bind its peer observation
+// is unproven. Only an empty cluster needs no storage proof.
 static inline bool mothershipUpgradeContainerStorageEnforceable(const MothershipUpgradeAdmissionReport& report,
                                                                 String *failure = nullptr)
 {
   auto fail = [&](const char *reason) { if (failure) failure->assign(reason); return false; };
   if (failure) failure->clear();
-  if (report.peers.empty()) return fail("no member reported its container storage");
-  for (const ProdigyUpgradeAdmissionPeerObservation& peer : report.peers)
+  if (report.version < MothershipUpgradeAdmissionReportStorageVersion)
   {
-    if (!peer.containerStorageObserved) return fail("a member did not report its container storage backing");
-    if (peer.unenforceableStorageContainers > peer.declaredStorageContainers)
+    if (report.activeDeploymentCount == 0) return true;
+    return fail("the controller predates container storage observation; storage enforcement is unproven");
+  }
+  if (report.peers.empty()) return fail("no member reported its container storage");
+  if (report.storage.size() != report.peers.size())
+    return fail("member container storage observations do not match the observed members");
+  for (size_t index = 0; index < report.peers.size(); ++index)
+  {
+    const ProdigyUpgradeAdmissionPeerObservation& peer = report.peers[index];
+    const ProdigyUpgradeAdmissionStorageObservation& storage = report.storage[index];
+    if (storage.brainUUID != peer.brainUUID || storage.machineUUID != peer.machineUUID)
+      return fail("a member container storage observation is bound to another member");
+    if (!storage.observed) return fail("a member did not report its container storage backing");
+    if (storage.unenforceableStorageContainers > storage.declaredStorageContainers)
       return fail("a member reported an inconsistent container storage count");
-    if (peer.unenforceableStorageContainers != 0)
+    if (storage.unenforceableStorageContainers != 0)
       return fail("a member hosts a container whose declared storage quota cannot be enforced");
   }
   if (report.unobservedDeclaredStorageMachines != 0)

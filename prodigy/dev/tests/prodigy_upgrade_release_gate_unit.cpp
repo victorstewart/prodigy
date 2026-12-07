@@ -41,6 +41,10 @@ static const char *evidenceDigest = "6666666666666666666666666666666666666666666
 static constexpr uint128_t masterUUID = 0xa1;
 static constexpr uint128_t followerA = 0xb2;
 static constexpr uint128_t followerB = 0xc3;
+static constexpr uint128_t workerA = 0xd4;
+static constexpr uint128_t workerB = 0xe5;
+static const char *sourceExecutable = "7777777777777777777777777777777777777777777777777777777777777777";
+static const char *targetExecutable = "8888888888888888888888888888888888888888888888888888888888888888";
 
 static String text(const char *value)
 {
@@ -63,11 +67,25 @@ static void recordFollower(ProdigyUpgradeRolloutReceiptLog& log, uint128_t follo
   log.record(Kind::followerReady, follower, follower, 2, ++now, 7, String());
 }
 
-static ProdigyUpgradeRolloutReport serialReport(const char *installedDigest = targetDigest)
+static void recordWorker(ProdigyUpgradeRolloutReceiptLog& log, uint128_t worker, const char *digest, int64_t& now)
+{
+  using Kind = ProdigyUpgradeRolloutReceiptKind;
+  log.record(Kind::workerTransitionIssued, worker, worker, 0, ++now, 7, String());
+  log.record(Kind::workerRegistration, worker, worker, 0, ++now, 7, text(digest));
+  log.record(Kind::workerStateUploaded, worker, worker, 0, ++now, 7, String());
+}
+
+static ProdigyUpgradeRolloutReport serialReport(const char *installedDigest = targetDigest,
+                                                const char *workerDigest = targetDigest, uint32_t workers = 2)
 {
   using Kind = ProdigyUpgradeRolloutReceiptKind;
   ProdigyUpgradeRolloutReceiptLog log = {};
   int64_t now = 1000;
+  // Workers transition one at a time before any follower.
+  log.record(Kind::workerBundleStaged, workerA, workerA, 0, ++now, 7, text(targetDigest));
+  if (workers > 1) log.record(Kind::workerBundleStaged, workerB, workerB, 0, ++now, 7, text(targetDigest));
+  recordWorker(log, workerA, workerDigest, now);
+  if (workers > 1) recordWorker(log, workerB, targetDigest, now);
   log.record(Kind::bundleStaged, followerA, followerA, 1, ++now, 7, String());
   log.record(Kind::bundleStaged, followerB, followerB, 1, ++now, 7, String());
   log.record(Kind::bundleStaged, masterUUID, masterUUID, 1, ++now, 7, String());
@@ -80,9 +98,26 @@ static ProdigyUpgradeRolloutReport serialReport(const char *installedDigest = ta
   report.coordinatorBootNs = 1;
   report.master = true;
   report.expectedFollowers = 2;
+  report.expectedWorkers = workers;
   report.targetBundleSHA256 = text(targetDigest);
   report.receipts = log.receipts;
   return report;
+}
+
+static void reorder(ProdigyUpgradeRolloutReport& report, ProdigyUpgradeRolloutReceiptKind kind, uint128_t member,
+                    ProdigyUpgradeRolloutReceiptKind beforeKind, uint128_t beforeMember)
+{
+  size_t from = 0, to = 0;
+  for (size_t index = 0; index < report.receipts.size(); ++index)
+  {
+    if (report.receipts[index].kind == uint8_t(kind) && report.receipts[index].brainUUID == member) from = index;
+    if (report.receipts[index].kind == uint8_t(beforeKind) && report.receipts[index].brainUUID == beforeMember) to = index;
+  }
+  ProdigyUpgradeRolloutReceipt moved = report.receipts[from];
+  report.receipts.erase(report.receipts.begin() + from);
+  if (from < to) --to;
+  report.receipts.insert(report.receipts.begin() + to, moved);
+  for (size_t index = 0; index < report.receipts.size(); ++index) report.receipts[index].sequence = index + 1;
 }
 
 static void testReceiptLog(void)
@@ -109,6 +144,17 @@ static void testReceiptLog(void)
   expect(!log.record(Kind::none, followerA, followerA, 1, 6, 1, String()) &&
              !log.record(Kind::bundleStaged, 0, 0, 1, 6, 1, String()),
          "receipt log refuses an untyped or memberless receipt");
+  expect(!log.record(Kind::workerTransitionIssued, workerA, workerA, 0, 7, 1, String()),
+         "receipt log refuses a worker transition before that worker staged the target");
+  log.record(Kind::workerBundleStaged, workerA, workerA, 0, 7, 1, text(targetDigest));
+  expect(!log.record(Kind::workerRegistration, workerA, workerA, 0, 8, 1, text(targetDigest)),
+         "receipt log refuses a worker registration before its transition");
+  log.record(Kind::workerTransitionIssued, workerA, workerA, 0, 8, 1, String());
+  expect(!log.record(Kind::workerStateUploaded, workerA, workerA, 0, 9, 1, String()),
+         "receipt log refuses a worker state upload before its target registration");
+  expect(log.record(Kind::workerRegistration, workerA, workerA, 0, 9, 1, text(targetDigest)) &&
+             log.record(Kind::workerStateUploaded, workerA, workerA, 0, 10, 1, String()),
+         "receipt log records a worker's registration and state upload in order");
 }
 
 static void testSerialValidator(void)
@@ -175,6 +221,47 @@ static void testSerialValidator(void)
   missingFollower.expectedFollowers = 3;
   expect(!prodigyValidateSerialRolloutReceipts(missingFollower, true, &failure),
          "a rollout that skipped an expected follower is not complete");
+
+  // Workers.
+  expect(!prodigyValidateSerialRolloutReceipts(serialReport(targetDigest, otherDigest), false, &failure),
+         "validator rejects a worker registered on a bundle other than the target");
+  ProdigyUpgradeRolloutReport overlappingWorkers = valid;
+  reorder(overlappingWorkers, Kind::workerTransitionIssued, workerB, Kind::workerStateUploaded, workerA);
+  expect(!prodigyValidateSerialRolloutReceipts(overlappingWorkers, false, &failure),
+         "validator rejects a second worker transition before the first worker uploaded its state");
+  ProdigyUpgradeRolloutReport followerDuringWorker = valid;
+  reorder(followerDuringWorker, Kind::bundleStaged, followerA, Kind::workerStateUploaded, workerB);
+  reorder(followerDuringWorker, Kind::followerTransitionIssued, followerA, Kind::workerStateUploaded, workerB);
+  expect(!prodigyValidateSerialRolloutReceipts(followerDuringWorker, false, &failure),
+         "validator rejects a follower transition while a worker is transitioning");
+  ProdigyUpgradeRolloutReport transferBeforeWorker = valid;
+  {
+    // workerB transitions after the followers and has not uploaded its
+    // state when the master transfer is issued.
+    Vector<ProdigyUpgradeRolloutReceipt> moved = {}, kept = {};
+    for (const ProdigyUpgradeRolloutReceipt& receipt : transferBeforeWorker.receipts)
+    {
+      bool workerBTransition = receipt.brainUUID == workerB && receipt.kind != uint8_t(Kind::workerBundleStaged);
+      (workerBTransition ? moved : kept).push_back(receipt);
+    }
+    ProdigyUpgradeRolloutReceipt transfer = kept.back();
+    kept.pop_back();
+    kept.push_back(moved[0]);
+    kept.push_back(moved[1]);
+    kept.push_back(transfer);
+    for (size_t index = 0; index < kept.size(); ++index) kept[index].sequence = index + 1;
+    transferBeforeWorker.receipts = kept;
+  }
+  expect(!prodigyValidateSerialRolloutReceipts(transferBeforeWorker, false, &failure),
+         "validator rejects a master transfer before every worker uploaded its target state");
+  ProdigyUpgradeRolloutReport missingWorker = valid;
+  missingWorker.expectedWorkers = 3;
+  expect(!prodigyValidateSerialRolloutReceipts(missingWorker, true, &failure),
+         "a rollout that skipped an expected worker is not complete");
+  ProdigyUpgradeRolloutReport legacyWithWorkers = valid;
+  legacyWithWorkers.version = 1;
+  expect(!prodigyValidateSerialRolloutReceipts(legacyWithWorkers, false, &failure),
+         "a version-1 rollout report cannot carry worker receipts");
 }
 
 // ---------------------------------------------------------------------------
@@ -251,22 +338,28 @@ static void testWorkloadOwners(void)
 static void testContainerStorageEnforcement(void)
 {
   MothershipUpgradeAdmissionReport report = {};
+  report.version = MothershipUpgradeAdmissionReportStorageVersion;
+  report.activeDeploymentCount = 1;
   for (uint32_t index = 0; index < 3; ++index)
   {
     ProdigyUpgradeAdmissionPeerObservation peer = {};
-    peer.containerStorageObserved = true;
-    peer.declaredStorageContainers = 2;
+    peer.brainUUID = peer.machineUUID = uint128_t(0x100 + index);
+    ProdigyUpgradeAdmissionStorageObservation storage = {};
+    storage.brainUUID = storage.machineUUID = peer.brainUUID;
+    storage.observed = true;
+    storage.declaredStorageContainers = 2;
     report.peers.push_back(peer);
+    report.storage.push_back(storage);
   }
   String failure = {};
   expect(mothershipUpgradeContainerStorageEnforceable(report, &failure),
          "every member observed with only quota-enforced declared storage is admissible");
   MothershipUpgradeAdmissionReport unenforceable = report;
-  unenforceable.peers[1].unenforceableStorageContainers = 1;
+  unenforceable.storage[1].unenforceableStorageContainers = 1;
   expect(!mothershipUpgradeContainerStorageEnforceable(unenforceable, &failure),
          "one unenforceable declared-storage container refuses admission");
   MothershipUpgradeAdmissionReport unobserved = report;
-  unobserved.peers[2].containerStorageObserved = false;
+  unobserved.storage[2].observed = false;
   expect(!mothershipUpgradeContainerStorageEnforceable(unobserved, &failure),
          "a member that did not report storage backing keeps admission closed");
   MothershipUpgradeAdmissionReport worker = report;
@@ -274,8 +367,85 @@ static void testContainerStorageEnforcement(void)
   expect(!mothershipUpgradeContainerStorageEnforceable(worker, &failure),
          "a declared-storage container on an unobserved worker keeps admission closed");
   MothershipUpgradeAdmissionReport empty = {};
+  empty.version = MothershipUpgradeAdmissionReportStorageVersion;
   expect(!mothershipUpgradeContainerStorageEnforceable(empty, &failure),
          "a report with no member observations proves nothing");
+  MothershipUpgradeAdmissionReport missing = report;
+  missing.storage.pop_back();
+  expect(!mothershipUpgradeContainerStorageEnforceable(missing, &failure),
+         "a member without a storage record keeps admission closed");
+  MothershipUpgradeAdmissionReport misbound = report;
+  misbound.storage[0].brainUUID = misbound.storage[0].machineUUID = uint128_t(0x999);
+  expect(!mothershipUpgradeContainerStorageEnforceable(misbound, &failure),
+         "a storage record bound to another member keeps admission closed");
+}
+
+// Mixed-version peer observation fails closed in both directions and at
+// every hop: Brain peer to master, and master to Mothership.
+static void testMixedVersionAdmissionObservation(void)
+{
+  // A controller older than report version 6 carries no storage section.
+  MothershipUpgradeAdmissionReport legacy = {};
+  legacy.version = 5;
+  legacy.clusterUUID = 7;
+  legacy.activeDeploymentCount = 2;
+  legacy.retainedPrivateWorkloadSHA256 = text(sourceDigest);
+  ProdigyUpgradeAdmissionPeerObservation peer = {};
+  peer.brainUUID = peer.machineUUID = 0x100;
+  legacy.peers.push_back(peer);
+  String legacyBytes = {};
+  BitseryEngine::serialize(legacyBytes, legacy);
+  MothershipUpgradeAdmissionReport decoded = {};
+  expect(BitseryEngine::deserializeSafe(legacyBytes, decoded) && decoded.version == 5 && decoded.storage.empty() &&
+             decoded.retainedPrivateWorkloadSHA256 == legacy.retainedPrivateWorkloadSHA256 && decoded.peers.size() == 1,
+         "a version-5 report decodes in its own shape, without a storage section");
+  String failure = {};
+  expect(!mothershipUpgradeContainerStorageEnforceable(decoded, &failure) &&
+             failure.equal("the controller predates container storage observation; storage enforcement is unproven"_ctv),
+         "a workload-bearing cluster under a pre-storage controller is refused with an explicit reason");
+  decoded.activeDeploymentCount = 0;
+  expect(mothershipUpgradeContainerStorageEnforceable(decoded, &failure),
+         "an empty cluster under a pre-storage controller needs no storage proof");
+
+  // A version-6 report round-trips its storage and retained fields.
+  MothershipUpgradeAdmissionReport current = legacy;
+  current.version = MothershipUpgradeAdmissionReportStorageVersion;
+  current.retainedPrivateWorkloadSHA256.clear();
+  ProdigyUpgradeAdmissionStorageObservation storage = {};
+  storage.brainUUID = storage.machineUUID = 0x100;
+  storage.observed = true;
+  current.storage.push_back(storage);
+  current.unobservedDeclaredStorageMachines = 3;
+  String currentBytes = {};
+  BitseryEngine::serialize(currentBytes, current);
+  MothershipUpgradeAdmissionReport roundTrip = {};
+  expect(BitseryEngine::deserializeSafe(currentBytes, roundTrip) && roundTrip.version == current.version &&
+             roundTrip.storage.size() == 1 && roundTrip.storage[0].observed &&
+             roundTrip.unobservedDeclaredStorageMachines == 3 && roundTrip.retainedPrivateWorkloadSHA256.empty(),
+         "a version-6 report carries member storage and the unobserved worker count");
+
+  // Brain peer wire: a version-3 requester decodes only the storage-bearing
+  // response; a bare version-2 observation must not decode as one.
+  ProdigyUpgradeAdmissionPeerObservation observation = {};
+  observation.brainUUID = observation.machineUUID = 0x100;
+  observation.receiptVersion = 9;
+  observation.installedBundleSHA256 = text(sourceDigest);
+  String bare = {};
+  BitseryEngine::serialize(bare, observation);
+  ProdigyUpgradeAdmissionPeerResponse wrapped = {};
+  expect(!BitseryEngine::deserializeSafe(bare, wrapped),
+         "a version-2 bare peer observation does not decode as a version-3 response");
+  ProdigyUpgradeAdmissionPeerResponse response = {};
+  response.observation = observation;
+  response.storage = storage;
+  String responseBytes = {};
+  BitseryEngine::serialize(responseBytes, response);
+  ProdigyUpgradeAdmissionPeerObservation olderMaster = {};
+  expect(!BitseryEngine::deserializeSafe(responseBytes, olderMaster),
+         "a version-3 response is never decoded as a bare observation by an older master");
+  expect(BitseryEngine::deserializeSafe(responseBytes, wrapped) && wrapped.storage.observed &&
+             wrapped.observation.installedBundleSHA256 == observation.installedBundleSHA256,
+         "a version-3 response decodes with its storage observation");
 }
 
 // ---------------------------------------------------------------------------
@@ -413,11 +583,30 @@ struct JournalScenario {
   bool secondIncarnation = false;
   uint32_t endpoints = 1;
   uint32_t probedEndpoints = 0; // 0: every endpoint
+  // Topology: machines = master + followers + workers.
+  uint32_t machines = 5;
+  uint32_t expectedWorkers = 2;
+  uint32_t reportWorkers = 2; // workers the coordinator actually transitioned
+  // In-place continuity, observed by Mothership.
+  uint32_t replacedMachine = 0;     // final PID differs on this machine index
+  uint32_t namespaceMachine = 0;    // final network namespace differs
+  uint32_t staleExecutableMachine = 0; // final executable is still the source
+  uint32_t unobservedMachine = 0;   // no baseline runtime for this machine
+  bool baselineAfterDispatch = false;
+  const char *containersBaseline = "0x10,0x11";
+  const char *containersFinal = "0x10,0x11";
+  bool unknownContinuityRecord = false;
+  // Primary balancer handoff.
+  bool primaryBalancerDelta = false;
+  uint32_t handoffMachine = 0; // 0: every machine when a delta is admitted
+  ProdigyPrimaryBalancerHandoffReceipt::Phase handoffPhase = ProdigyPrimaryBalancerHandoffReceipt::Phase::committed;
+  uint128_t handoffOperation = 0x1234;
+  bool invalidHandoff = false;
 };
 
 static const char *machineAddress(uint32_t index)
 {
-  static const char *addresses[] = {"10.0.0.10", "10.0.0.11", "10.0.0.12"};
+  static const char *addresses[] = {"10.0.0.10", "10.0.0.11", "10.0.0.12", "10.0.0.13", "10.0.0.14"};
   return addresses[index - 1];
 }
 
@@ -429,8 +618,8 @@ static const char *publicEndpoint(uint32_t index)
 
 static ProdigyUpgradeQualificationVerdict evaluateScenario(const JournalScenario& scenario, String *buildFailure = nullptr)
 {
-  // Machine 1 = masterUUID, 2 = followerA, 3 = followerB.
-  const ProdigyUpgradeRolloutReport report = serialReport();
+  // Machine 1 = masterUUID, 2 = followerA, 3 = followerB, 4 = workerA, 5 = workerB.
+  const ProdigyUpgradeRolloutReport report = serialReport(targetDigest, targetDigest, scenario.reportWorkers);
   ProdigyUpgradeQualificationJournals journals = {};
   journals.update.snprintf<"update operationID=0x1234 targetBundleSHA256={} sourceBundleSHA256={} atMs=10000\n"_ctv>(
       String(targetDigest), String(sourceDigest));
@@ -448,15 +637,15 @@ static ProdigyUpgradeQualificationVerdict evaluateScenario(const JournalScenario
       String member = {}, coordinator = {};
       member.assignItoh(receipt.brainUUID);
       coordinator.assignItoh(report.coordinatorUUID);
-      journals.rollout.snprintf_add<"receipt observedAtMs={itoa} coordinator={} coordinatorBootNs=1 expectedFollowers=2 target={} sequence={itoa} kind={itoa} member={} machine={} memberBootNs={itoa} authorityGeneration=7 bundle={}\n"_ctv>(
-          uint64_t(observedAt), coordinator, String(targetDigest), receipt.sequence, uint64_t(receipt.kind), member, member,
+      journals.rollout.snprintf_add<"receipt observedAtMs={itoa} coordinator={} coordinatorBootNs=1 expectedFollowers=2 expectedWorkers={itoa} target={} sequence={itoa} kind={itoa} member={} machine={} memberBootNs={itoa} authorityGeneration=7 bundle={}\n"_ctv>(
+          uint64_t(observedAt), coordinator, uint64_t(report.expectedWorkers), String(targetDigest), receipt.sequence, uint64_t(receipt.kind), member, member,
           uint64_t(receipt.memberBootNs), receipt.bundleSHA256.empty() ? String("-"_ctv) : receipt.bundleSHA256);
     }
     if (report.receipts[poll].kind == uint8_t(ProdigyUpgradeRolloutReceiptKind::masterTransferIssued)) transferAt = observedAt;
   }
   if (scenario.secondIncarnation)
   {
-    journals.rollout.snprintf_add<"receipt observedAtMs=30000 coordinator=0xb2 coordinatorBootNs=9 expectedFollowers=2 target={} sequence=1 kind=1 member=0xa1 machine=0xa1 memberBootNs=1 authorityGeneration=8 bundle=-\n"_ctv>(
+    journals.rollout.snprintf_add<"receipt observedAtMs=30000 coordinator=0xb2 coordinatorBootNs=9 expectedFollowers=2 expectedWorkers=2 target={} sequence=1 kind=1 member=0xa1 machine=0xa1 memberBootNs=1 authorityGeneration=8 bundle=-\n"_ctv>(
         String(targetDigest));
   }
   const int64_t completedAt = transferAt + 2000;
@@ -482,18 +671,78 @@ static ProdigyUpgradeQualificationVerdict evaluateScenario(const JournalScenario
     journals.faults.snprintf_add<"fault mode={} indices={itoa} startMs={itoa} endMs={itoa} success=1\n"_ctv>(
         String(scenario.faultMode), uint64_t(scenario.faultIndex), uint64_t(scenario.faultStart), uint64_t(scenario.faultEnd));
 
+  // Continuity baseline, journaled by Mothership before dispatch (10000ms).
+  // An older observation from a previous run must be superseded.
+  auto runtimeLine = [&](uint64_t at, uint32_t index, uint64_t pid, uint64_t net, const char *exe) {
+    journals.continuity.snprintf_add<"runtime observedAtMs={itoa} machine={itoa} pid={itoa} start={itoa} mnt={itoa} net={itoa} cgroup={itoa} exe={}\n"_ctv>(
+        at, uint64_t(index), pid, uint64_t(5000 + index), uint64_t(4026531840ull + index), net, uint64_t(4026531900ull + index),
+        String(exe));
+  };
+  const uint64_t baselineAt = scenario.baselineAfterDispatch ? 10001 : 9000;
+  for (uint32_t index = 1; index <= scenario.machines; ++index)
+  {
+    if (index == scenario.unobservedMachine) continue;
+    runtimeLine(100, index, 99, 1, otherDigest);
+    runtimeLine(baselineAt, index, 100 + index, 4026532000ull + index, sourceExecutable);
+  }
+  journals.continuity.append("containers observedAtMs=100 set=0x99\n"_ctv);
+  journals.continuity.snprintf_add<"containers observedAtMs={itoa} set={}\n"_ctv>(baselineAt, String(scenario.containersBaseline));
+  if (scenario.unknownContinuityRecord) journals.continuity.append("process observedAtMs=9000 machine=1\n"_ctv);
+
   ProdigyUpgradeQualificationInput input = {};
   input.caseName = scenario.caseName;
   input.targetBundleSHA256 = text(targetDigest);
-  for (uint32_t index = 1; index <= 3; ++index) input.machineAddresses.push_back(text(machineAddress(index)));
+  for (uint32_t index = 1; index <= scenario.machines; ++index) input.machineAddresses.push_back(text(machineAddress(index)));
   for (uint32_t index = 1; index <= scenario.endpoints; ++index) input.endpointAddresses.push_back(text(publicEndpoint(index)));
-  input.machineUUIDs.push_back(masterUUID);
-  input.machineUUIDs.push_back(followerA);
-  input.machineUUIDs.push_back(followerB);
+  const uint128_t uuids[] = {masterUUID, followerA, followerB, workerA, workerB};
+  for (uint32_t index = 1; index <= scenario.machines; ++index) input.machineUUIDs.push_back(uuids[index - 1]);
   input.expectedFollowers = 2;
+  input.expectedWorkers = scenario.expectedWorkers;
   input.finalClusterOnTarget = true;
   input.finalWorkloadsHealthy = true;
+  input.sourceExecutableSHA256 = text(sourceExecutable);
+  input.targetExecutableSHA256 = text(targetExecutable);
+  const bool crashCase = scenario.caseName.equal("controller-crash"_ctv);
+  for (uint32_t index = 1; index <= scenario.machines; ++index)
+  {
+    ProdigyUpgradeQualificationRuntime runtime = {};
+    runtime.machineIndex = index;
+    runtime.pid = 100 + index;
+    runtime.startTime = 5000 + index;
+    runtime.mountNamespace = 4026531840ull + index;
+    runtime.networkNamespace = 4026532000ull + index;
+    runtime.cgroupNamespace = 4026531900ull + index;
+    runtime.executableSHA256 = text(index == scenario.staleExecutableMachine ? sourceExecutable : targetExecutable);
+    // The deliberately crashed coordinator restarts as a new process.
+    if (index == scenario.replacedMachine || (crashCase && index == scenario.faultIndex))
+    {
+      runtime.pid += 1000;
+      runtime.startTime += 1000;
+    }
+    if (index == scenario.namespaceMachine) runtime.networkNamespace += 1;
+    input.runtimeFinal.push_back(runtime);
+  }
+  input.containersFinal = text(scenario.containersFinal);
+  input.primaryBalancerDelta = scenario.primaryBalancerDelta;
+  for (uint32_t index = 1; index <= scenario.machines; ++index)
+  {
+    ProdigyUpgradeQualificationMachineHandoff handoff = {};
+    handoff.machineIndex = index;
+    const bool holds = scenario.primaryBalancerDelta ? (scenario.handoffMachine == 0 || scenario.handoffMachine != index)
+                                                     : scenario.handoffMachine == index;
+    if (holds)
+    {
+      handoff.state = ProdigyUpgradeQualificationHandoffState::valid;
+      handoff.record.sourceBundleSHA256 = text(sourceDigest);
+      handoff.record.targetBundleSHA256 = text(targetDigest);
+      handoff.record.receipt.operationID = scenario.handoffOperation;
+      handoff.record.receipt.phase = scenario.handoffPhase;
+    }
+    if (scenario.invalidHandoff && index == 1) handoff.state = ProdigyUpgradeQualificationHandoffState::invalid;
+    input.handoffs.push_back(handoff);
+  }
   String failure = {};
+  input.operationID = 0x1234;
   if (!prodigyBuildUpgradeQualificationInput(journals, text("0x1234"), 0x99, input, failure))
   {
     if (buildFailure) *buildFailure = failure;
@@ -515,7 +764,10 @@ static int64_t firstFollowerReadyObservedAt(void)
 static void testEvaluator(void)
 {
   JournalScenario normal = {};
-  ProdigyUpgradeQualificationVerdict verdict = evaluateScenario(normal);
+  String normalBuildFailure = {};
+  ProdigyUpgradeQualificationVerdict verdict = evaluateScenario(normal, &normalBuildFailure);
+  if (!verdict.pass)
+    std::fprintf(stderr, "serial-normal fixture failure: %s %s\n", normalBuildFailure.c_str(), verdict.failure.c_str());
   expect(verdict.pass && verdict.followerTransitions == 2 && verdict.probeFailures == 0 && verdict.probeSamples > 0,
          "serial-normal with continuous successful probes passes");
 
@@ -594,6 +846,96 @@ static void testEvaluator(void)
   changedCoordinator.secondIncarnation = true;
   expect(!evaluateScenario(changedCoordinator).pass, "serial-normal rejects a coordinator change");
 
+  // Workers and topology.
+  JournalScenario oneWorker = normal;
+  oneWorker.machines = 4;
+  oneWorker.expectedWorkers = 1;
+  oneWorker.reportWorkers = 1;
+  expect(!evaluateScenario(oneWorker).pass, "a topology with fewer than two worker machines fails qualification");
+  JournalScenario uncountedMachine = normal;
+  uncountedMachine.expectedWorkers = 3;
+  expect(!evaluateScenario(uncountedMachine).pass, "a worker count that does not account for every machine fails");
+
+  // In-place continuity.
+  JournalScenario replaced = normal;
+  replaced.replacedMachine = 4;
+  expect(!evaluateScenario(replaced).pass, "a worker whose Prodigy process was replaced fails in-place continuity");
+  JournalScenario replacedFollower = normal;
+  replacedFollower.replacedMachine = 2;
+  expect(!evaluateScenario(replacedFollower).pass, "a follower whose Prodigy process was replaced fails in-place continuity");
+  JournalScenario crashReplacedOther = crash;
+  crashReplacedOther.replacedMachine = 3;
+  expect(!evaluateScenario(crashReplacedOther).pass, "controller-crash excuses only the crashed coordinator's new process");
+  JournalScenario leftNamespace = normal;
+  leftNamespace.namespaceMachine = 5;
+  expect(!evaluateScenario(leftNamespace).pass, "a Prodigy process in a different network namespace fails continuity");
+  JournalScenario crashLeftNamespace = crash;
+  crashLeftNamespace.namespaceMachine = 1;
+  expect(!evaluateScenario(crashLeftNamespace).pass, "a crashed coordinator must restart inside its machine namespaces");
+  JournalScenario staleExecutable = normal;
+  staleExecutable.staleExecutableMachine = 5;
+  expect(!evaluateScenario(staleExecutable).pass, "a machine still executing the source Prodigy fails qualification");
+  JournalScenario unobserved = normal;
+  unobserved.unobservedMachine = 3;
+  expect(!evaluateScenario(unobserved).pass, "a machine without a pre-dispatch runtime observation fails qualification");
+  JournalScenario lateBaseline = normal;
+  lateBaseline.baselineAfterDispatch = true;
+  expect(!evaluateScenario(lateBaseline).pass, "continuity observed only after dispatch is not a baseline");
+  JournalScenario lostContainer = normal;
+  lostContainer.containersFinal = "0x10";
+  expect(!evaluateScenario(lostContainer).pass, "a container lost during the in-place upgrade fails qualification");
+  JournalScenario replacedContainer = normal;
+  replacedContainer.containersFinal = "0x10,0x12";
+  expect(!evaluateScenario(replacedContainer).pass, "a container replaced during the in-place upgrade fails qualification");
+  JournalScenario noContainers = normal;
+  noContainers.containersBaseline = "-";
+  noContainers.containersFinal = "-";
+  expect(!evaluateScenario(noContainers).pass, "a run with no container to keep running proves nothing");
+  JournalScenario crashRescheduled = crash;
+  crashRescheduled.containersFinal = "0x10,0x12";
+  expect(evaluateScenario(crashRescheduled).pass, "controller-crash may reschedule containers but must stay healthy");
+  JournalScenario unknownRecord = normal;
+  unknownRecord.unknownContinuityRecord = true;
+  String continuityFailure = {};
+  expect(!evaluateScenario(unknownRecord, &continuityFailure).pass && !continuityFailure.empty(),
+         "an unknown continuity record fails closed");
+
+  // Primary balancer handoff phase.
+  JournalScenario delta = normal;
+  delta.primaryBalancerDelta = true;
+  expect(evaluateScenario(delta).pass, "an admitted balancer delta committed on every machine passes");
+  JournalScenario deltaVerified = delta;
+  deltaVerified.handoffPhase = ProdigyPrimaryBalancerHandoffReceipt::Phase::verified;
+  expect(evaluateScenario(deltaVerified).pass, "an admitted balancer delta verified on every machine passes");
+  for (ProdigyPrimaryBalancerHandoffReceipt::Phase phase : {ProdigyPrimaryBalancerHandoffReceipt::Phase::prepared,
+                                                             ProdigyPrimaryBalancerHandoffReceipt::Phase::applied,
+                                                             ProdigyPrimaryBalancerHandoffReceipt::Phase::rolledBack})
+  {
+    JournalScenario unfinished = delta;
+    unfinished.handoffPhase = phase;
+    expect(!evaluateScenario(unfinished).pass, "a balancer handoff left prepared, applied or rolled back fails qualification");
+  }
+  JournalScenario deltaMissing = delta;
+  deltaMissing.handoffMachine = 4;
+  expect(!evaluateScenario(deltaMissing).pass, "a machine without the admitted balancer handoff fails qualification");
+  JournalScenario deltaOtherOperation = delta;
+  deltaOtherOperation.handoffOperation = 0x5555;
+  expect(!evaluateScenario(deltaOtherOperation).pass, "a balancer handoff for another operation does not satisfy this one");
+  JournalScenario unadmitted = normal;
+  unadmitted.handoffMachine = 2;
+  expect(!evaluateScenario(unadmitted).pass, "a balancer handoff the operation did not admit fails qualification");
+  JournalScenario staleUnfinished = normal;
+  staleUnfinished.handoffMachine = 2;
+  staleUnfinished.handoffOperation = 0x5555;
+  staleUnfinished.handoffPhase = ProdigyPrimaryBalancerHandoffReceipt::Phase::applied;
+  expect(!evaluateScenario(staleUnfinished).pass, "an unfinished handoff from another operation fails qualification");
+  JournalScenario staleFinished = staleUnfinished;
+  staleFinished.handoffPhase = ProdigyPrimaryBalancerHandoffReceipt::Phase::committed;
+  expect(evaluateScenario(staleFinished).pass, "a committed handoff from an earlier operation does not block qualification");
+  JournalScenario invalidJournal = normal;
+  invalidJournal.invalidHandoff = true;
+  expect(!evaluateScenario(invalidJournal).pass, "an unreadable balancer handoff journal fails closed");
+
   String buildFailure = {};
   ProdigyUpgradeQualificationJournals tampered = {};
   tampered.update.assign("update operationID=0x1234 atMs=10000\n"_ctv);
@@ -609,6 +951,7 @@ int main(void)
   testSerialValidator();
   testWorkloadOwners();
   testContainerStorageEnforcement();
+  testMixedVersionAdmissionObservation();
   testReceiptAndGate();
   testEvaluator();
   if (failures != 0)
