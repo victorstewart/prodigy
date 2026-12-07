@@ -14991,7 +14991,7 @@ private:
   // Hard release gate. A same-cluster rollout target is admitted on any
   // cluster other than a Mothership-owned disposable test cluster only with a
   // passing serial-upgrade qualification receipt for this exact source and
-  // target pair. There is intentionally no override.
+  // target pair. There is intentionally no bypass.
   bool requireSerialUpgradeQualification(const char *clusterTarget,
                                                 const String& targetBundlePath,
                                                 const ProdigyApprovedUpgradeBundle& targetBundle,

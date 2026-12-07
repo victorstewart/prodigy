@@ -830,6 +830,8 @@ target_compile_options(prodigy_mothership_retained_recovery_unit PRIVATE -UNDEBU
 add_executable(prodigy_container_retirement_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_retirement_unit.cpp)
 target_compile_options(prodigy_container_retirement_unit PRIVATE -O0 -fno-lto -UNDEBUG)
 add_executable(prodigy_mothership_upgrade_contract_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_upgrade_contract_unit.cpp)
+add_executable(prodigy_upgrade_release_gate_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_upgrade_release_gate_unit.cpp)
+target_compile_options(prodigy_upgrade_release_gate_unit PRIVATE -UNDEBUG)
 add_executable(prodigy_mothership_upgrade_admission_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_upgrade_admission_registry_unit.cpp)
 target_compile_options(prodigy_mothership_upgrade_admission_registry_unit PRIVATE -UNDEBUG)
 add_executable(prodigy_cousin_route_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cousin_route_unit.cpp)
@@ -961,6 +963,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_mothership_retained_recovery_unit
    prodigy_container_retirement_unit
    prodigy_mothership_upgrade_contract_unit
+   prodigy_upgrade_release_gate_unit
    prodigy_mothership_upgrade_admission_registry_unit
    prodigy_cousin_route_unit
    prodigy_cluster_pair_keys_unit
@@ -3000,6 +3003,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
               $<TARGET_FILE:prodigy_brain_replication_credentials_unit>)
    set_tests_properties(prodigy_stateless_admission_behavior_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_mothership_upgrade_contract_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_upgrade_contract_unit)
+   add_test(NAME prodigy_upgrade_release_gate_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_upgrade_release_gate_unit)
+   add_test(
+      NAME prodigy_upgrade_release_gate_contract
+      COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_upgrade_release_gate_contract.cmake
+   )
    add_test(NAME prodigy_mothership_upgrade_admission_registry_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_upgrade_admission_registry_unit)
    add_test(NAME prodigy_upgrade_admission_inventory_owner_unit
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=upgrade-admission-inventory
