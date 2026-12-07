@@ -522,6 +522,20 @@ static void serialize(S&& serializer, MothershipProdigyClusterRecordV11& record)
   serializer.text1b(record.acmeAccountName, 64);
 }
 
+// V12 adds explicit test-cluster public ingress bindings to the V11 record.
+// Binding-free clusters keep writing V11.
+struct MothershipProdigyClusterRecordV12 {
+  MothershipProdigyClusterRecordV11 prior;
+  Vector<MothershipTestPublicIngressBinding> publicIngressBindings;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipProdigyClusterRecordV12& record)
+{
+  serializer.object(record.prior);
+  serializer.container(record.publicIngressBindings, 2);
+}
+
 template <typename S>
 static void serialize(S&& serializer, MothershipProdigyClusterRecordV9& record)
 {
@@ -640,6 +654,17 @@ public:
   // Version 4 binds the exact retained source/target runtime BPF inventories
   // before warm dispatch may re-adopt live TCX programs.
   bool runtimeBPFInventoryIdentical = false;
+  // A v5 admission binds the one object the installed receiver can replace.
+  ProdigyRuntimeBPFDelta runtimeBPFDelta = {};
+
+  bool primaryBalancerHandoff() const
+  {
+    return version == 5 && !runtimeBPFInventoryIdentical &&
+        runtimeBPFDelta.kind == ProdigyRuntimeBPFDeltaClass::primaryBalancer &&
+        prodigyIsSHA256HexDigest(runtimeBPFDelta.sourceSHA256) &&
+        prodigyIsSHA256HexDigest(runtimeBPFDelta.targetSHA256) &&
+        runtimeBPFDelta.sourceSHA256 != runtimeBPFDelta.targetSHA256;
+  }
   bool eligible = false;
   String firstStopGate = {};
   Vector<MothershipUpgradeRejectedObservation> rejectedObservations = {};
@@ -811,6 +836,7 @@ static void serialize(S&& serializer, MothershipUpgradeAdmissionRecord& record)
   serializer.text1b(record.observationReportSHA256, UINT32_MAX);
   serializer.text1b(record.plannerInputSHA256, UINT32_MAX);
   if (record.version >= 4) serializer.value1b(record.runtimeBPFInventoryIdentical);
+  if (record.version >= 5) serializer.object(record.runtimeBPFDelta);
   serializer.value1b(record.eligible);
   serializer.text1b(record.firstStopGate, UINT32_MAX);
   serializer.object(record.rejectedObservations);
@@ -1558,6 +1584,7 @@ private:
   constexpr static auto crossClusterPathFaultLifecycleHistoryColumnFamily = "cross_cluster_path_fault_lifecycle_history"_ctv;
   constexpr static auto productionPairsColumnFamily = "production_pairs"_ctv;
   constexpr static auto nametagStatefulPreparationsColumnFamily = "nametag_stateful_preparations"_ctv;
+  constexpr static auto hotRetainedPreparationsColumnFamily = "hot_retained_preparations"_ctv;
   constexpr static auto nametagAllMastersColumnFamily = "nametag_all_masters"_ctv;
   constexpr static auto applicationPlacementsColumnFamily = "application_placements"_ctv;
   constexpr static auto physicalTransitBoundariesColumnFamily = "physical_transit_boundaries"_ctv;
@@ -1581,6 +1608,7 @@ private:
   constexpr static auto clusterRecordV9Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=9\n\n"_ctv;
   constexpr static auto clusterRecordV10Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=10\n\n"_ctv;
   constexpr static auto clusterRecordV11Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=11\n\n"_ctv;
+  constexpr static auto clusterRecordV12Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=12\n\n"_ctv;
 
   static void resolveDefaultDBPath(String& path)
   {
@@ -1879,12 +1907,18 @@ private:
     String serialized;
     serialized.append(value, valueSize);
 
-    if (recordHasHeader(serialized, clusterRecordV11Header))
+    const bool hasIngressBindings = recordHasHeader(serialized, clusterRecordV12Header);
+    if (hasIngressBindings || recordHasHeader(serialized, clusterRecordV11Header))
     {
       String payload = {};
-      payload.assign(serialized.substr(clusterRecordV11Header.size(), serialized.size() - clusterRecordV11Header.size(), Copy::yes));
-      MothershipProdigyClusterRecordV11 record = {};
-      if (!BitseryEngine::deserializeSafe(payload, record) ||
+      const size_t headerSize = hasIngressBindings ? clusterRecordV12Header.size() : clusterRecordV11Header.size();
+      payload.assign(serialized.substr(headerSize, serialized.size() - headerSize, Copy::yes));
+      MothershipProdigyClusterRecordV12 decoded = {};
+      auto& record = decoded.prior;
+      const bool valid = hasIngressBindings ? BitseryEngine::deserializeSafe(payload, decoded) :
+                                              BitseryEngine::deserializeSafe(payload, record);
+      if (!valid ||
+          !mothershipTestPublicIngressBindingsValid(record.cluster, decoded.publicIngressBindings) ||
           record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() ||
           record.adoptedMachineUUIDs.size() != record.cluster.machines.size() ||
           (!record.fakePublicIngressSourcePreservingIPv4.empty() &&
@@ -1902,6 +1936,7 @@ private:
       record.cluster.internalTransportProfile = record.internalTransportProfile;
       record.cluster.test.spareMachineCount = record.spareMachineCount;
       record.cluster.test.fakePublicIngressSourcePreservingIPv4 = std::move(record.fakePublicIngressSourcePreservingIPv4);
+      record.cluster.test.fakePublicIngressBindings = std::move(decoded.publicIngressBindings);
       record.cluster.providerManagedBGP = record.providerManagedBGP;
       record.cluster.bgpAuthorizedOriginPrefixes = std::move(record.bgpAuthorizedOriginPrefixes);
       record.cluster.crossClusterMode = record.crossClusterMode;
@@ -2178,8 +2213,10 @@ private:
       record.adoptedMachineUUIDs.push_back(machine.uuid);
     }
 
-    // Every write upgrades to V11. Older decoders remain supported above, but
-    // must never be used to preserve an implicit cross-cluster authorization.
+    // Every write upgrades to at least V11. Older decoders remain supported
+    // above, but must never be used to preserve an implicit cross-cluster
+    // authorization. The V12 tail is required whenever the persisted source
+    // policy also owns explicit kernel routes.
     MothershipProdigyClusterRecordV11 recordV11 = {};
     recordV11.cluster = std::move(record.cluster);
     recordV11.adoptedMachineRackUUIDs = std::move(record.adoptedMachineRackUUIDs);
@@ -2193,8 +2230,17 @@ private:
     recordV11.crossClusterModeGeneration = cluster.crossClusterModeGeneration;
     recordV11.acmeAccountName = cluster.acmeAccountName;
     String payload = {};
-    BitseryEngine::serialize(payload, recordV11);
-    serialized.assign(clusterRecordV11Header);
+    if (cluster.test.fakePublicIngressBindings.empty())
+    {
+      BitseryEngine::serialize(payload, recordV11);
+      serialized.assign(clusterRecordV11Header);
+    }
+    else
+    {
+      MothershipProdigyClusterRecordV12 recordV12 = {std::move(recordV11), cluster.test.fakePublicIngressBindings};
+      BitseryEngine::serialize(payload, recordV12);
+      serialized.assign(clusterRecordV12Header);
+    }
     serialized.append(payload);
   }
 
@@ -3553,6 +3599,7 @@ private:
       }
 
       if (!mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(cluster.test.fakePublicIngressSourcePreservingIPv4) ||
+          !mothershipTestPublicIngressBindingsValid(cluster, cluster.test.fakePublicIngressBindings) ||
           (!cluster.test.fakePublicIngressSourcePreservingIPv4.empty() && !cluster.test.enableFakeIpv4Boundary))
       {
         if (failure) failure->assign("test fake public ingress source requires fake IPv4 boundary and one or two canonical 198.18/16 host IPv4 addresses"_ctv);
@@ -3642,7 +3689,7 @@ private:
       }
       mothershipResolveTestClusterControlRecord(cluster.controls, cluster);
     }
-    else if (!cluster.test.fakePublicIngressSourcePreservingIPv4.empty())
+    else if (!cluster.test.fakePublicIngressSourcePreservingIPv4.empty() || !cluster.test.fakePublicIngressBindings.empty())
     {
       if (failure)
       {
@@ -4445,6 +4492,7 @@ public:
         crossClusterPathFaultLifecycleHistoryColumnFamily,
         productionPairsColumnFamily,
         nametagStatefulPreparationsColumnFamily,
+        hotRetainedPreparationsColumnFamily,
         nametagAllMastersColumnFamily,
         applicationPlacementsColumnFamily,
         physicalTransitBoundariesColumnFamily,
@@ -5356,7 +5404,11 @@ public:
   static bool upgradeAdmissionRequestIdentityMatches(const MothershipUpgradeAdmissionRecord& lhs,
                                                      const MothershipUpgradeAdmissionRecord& rhs)
   {
-    return (lhs.version == 3 || lhs.version == 4) && rhs.version == 4 && lhs.clusterUUID == rhs.clusterUUID &&
+    return ((lhs.version >= 3 && lhs.version <= 4 && rhs.version == 4) ||
+            (lhs.primaryBalancerHandoff() && rhs.primaryBalancerHandoff() &&
+             lhs.runtimeBPFDelta.sourceSHA256 == rhs.runtimeBPFDelta.sourceSHA256 &&
+             lhs.runtimeBPFDelta.targetSHA256 == rhs.runtimeBPFDelta.targetSHA256)) &&
+           lhs.clusterUUID == rhs.clusterUUID &&
            lhs.operationID == rhs.operationID && lhs.sourceBundleSHA256 == rhs.sourceBundleSHA256 &&
            lhs.sourceContractSHA256 == rhs.sourceContractSHA256 && lhs.sourceReleaseID == rhs.sourceReleaseID &&
            lhs.sourceProdigySHA256 == rhs.sourceProdigySHA256 && lhs.sourceMothershipSHA256 == rhs.sourceMothershipSHA256 &&
@@ -5370,9 +5422,12 @@ public:
   {
     resumed = false;
     recorded = {};
-    if (requested.version != 4 || requested.clusterUUID == 0 || requested.operationID == 0 ||
+    if ((requested.version != 4 && !requested.primaryBalancerHandoff()) ||
+        (requested.version == 4 && (!requested.runtimeBPFDelta.empty() ||
+          !requested.runtimeBPFDelta.sourceSHA256.empty() || !requested.runtimeBPFDelta.targetSHA256.empty())) ||
+        requested.clusterUUID == 0 || requested.operationID == 0 ||
         (requested.eligible && requested.approvedPath == uint8_t(MothershipUpgradePath::sameLogicalRollout) &&
-         !requested.runtimeBPFInventoryIdentical) ||
+         !requested.runtimeBPFInventoryIdentical && !requested.primaryBalancerHandoff()) ||
         requested.authorityGeneration == 0 || requested.masterUUID == 0 || requested.masterBootNs <= 0 ||
         requested.observationReceiptVersion == 0 || requested.sourceReleaseID.empty() ||
         !prodigyIsSHA256HexDigest(requested.sourceBundleSHA256) ||
@@ -5458,7 +5513,7 @@ public:
     clusterKey.assignItoh(clusterUUID); operationKey.assignItoh(operationID);
     key.append(clusterKey); key.append('/'); key.append(operationKey);
     if (!db.read(upgradeAdmissionsColumnFamily, key, encoded, failure)) return false;
-    if (!BitseryEngine::deserializeSafe(encoded, record) || (record.version != 3 && record.version != 4) ||
+    if (!BitseryEngine::deserializeSafe(encoded, record) || (record.version != 3 && record.version != 4 && !record.primaryBalancerHandoff()) ||
         record.clusterUUID != clusterUUID || record.operationID != operationID)
     {
       record = {};
@@ -7272,40 +7327,6 @@ public:
     return true;
   }
 
-  bool persistNametagStatefulPreparation(const MothershipNametagStatefulPreparationRecord& proposed,
-                                         MothershipNametagStatefulPreparationRecord& recorded,
-                                         bool& resumed, String *failure = nullptr)
-  {
-    recorded = {}; resumed = false;
-    if (!mothershipNametagStatefulPreparationRecordValid(proposed)) {
-      if (failure) failure->assign("Nametag stateful preparation record is invalid"_ctv);
-      return false;
-    }
-    G6OperationLock lock;
-    if (!lockG6Operations(lock, failure)) return false;
-    String key, encoded, readFailure; key.assignItoh(proposed.intent.operationUUID);
-    if (db.read(nametagStatefulPreparationsColumnFamily, key, encoded, &readFailure)) {
-      if (!BitseryEngine::deserializeSafe(encoded, recorded) ||
-          !mothershipNametagStatefulPreparationRecordValid(recorded) ||
-          recorded.intent.operationUUID != proposed.intent.operationUUID ||
-          recorded.requestSHA256 != proposed.requestSHA256) {
-        recorded = {};
-        if (failure) failure->assign("Nametag stateful preparation conflicts with its durable request"_ctv);
-        return false;
-      }
-      resumed = true;
-      if (failure) failure->clear();
-      return true;
-    }
-    if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
-    recorded = proposed;
-    MothershipNametagStatefulPreparationRecord copy = recorded;
-    BitseryEngine::serialize(encoded, copy);
-    if (!db.write(nametagStatefulPreparationsColumnFamily, key, encoded, failure)) { recorded = {}; return false; }
-    if (failure) failure->clear();
-    return true;
-  }
-
   bool loadNametagStatefulPreparation(uint128_t operationUUID, MothershipNametagStatefulPreparationRecord& record,
                                       String *failure = nullptr)
   {
@@ -7317,6 +7338,71 @@ public:
     }
     if (failure) failure->clear();
     return true;
+  }
+
+  bool findHotRetainedPreparation(uint128_t operationUUID, const String& requestSHA256,
+                                 MothershipHotRetainedPreparationRecord& recorded, bool& found,
+                                 String *failure = nullptr)
+  {
+    recorded = {};
+    found = false;
+    String key, encoded, readFailure;
+    key.assignItoh(operationUUID);
+    if (!db.read(hotRetainedPreparationsColumnFamily, key, encoded, &readFailure)) {
+      if (readFailure.equal("record not found"_ctv)) {
+        if (failure) failure->clear();
+        return true;
+      }
+      if (failure) *failure = readFailure;
+      return false;
+    }
+    if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipHotRetainedPreparationRecordValid(recorded, true) ||
+        recorded.request.operationUUID != operationUUID || recorded.requestSHA256 != requestSHA256) {
+      recorded = {};
+      if (failure) failure->assign("Hot retained preparation conflicts with its durable request"_ctv);
+      return false;
+    }
+    // An earlier request-only row authorizes recovery of the exact input.
+    // Complete it only after observing the live predecessor through Brain.
+    found = recorded.protocolVersion == MothershipHotRetainedPreparationRecord::version;
+    if (failure) failure->clear();
+    return true;
+  }
+
+  bool persistHotRetainedPreparation(const MothershipHotRetainedPreparationRecord& proposed,
+                                     MothershipHotRetainedPreparationRecord& recorded, bool& resumed,
+                                     String *failure = nullptr)
+  {
+    recorded = {};
+    resumed = false;
+    if (!mothershipHotRetainedPreparationRecordValid(proposed)) {
+      if (failure) failure->assign("Hot retained discovery receipt is invalid"_ctv);
+      return false;
+    }
+    G6OperationLock lock;
+    if (!lockG6Operations(lock, failure)) return false;
+    bool found = false;
+    if (!findHotRetainedPreparation(proposed.request.operationUUID, proposed.requestSHA256, recorded, found, failure))
+      return false;
+    if (found) {
+      if (recorded.discoverySHA256 != proposed.discoverySHA256) {
+        recorded = {};
+        if (failure) failure->assign("Hot retained preparation already records a different discovery receipt"_ctv);
+        return false;
+      }
+      resumed = true;
+      return true;
+    }
+    String key, encoded;
+    key.assignItoh(proposed.request.operationUUID);
+    auto copy = proposed;
+    if (!BitseryEngine::serialize(encoded, copy)) {
+      if (failure) failure->assign("Hot retained discovery receipt cannot be serialized"_ctv);
+      return false;
+    }
+    if (!db.write(hotRetainedPreparationsColumnFamily, key, encoded, failure)) return false;
+    recorded = proposed;
+    if (failure) failure->clear(); return true;
   }
 
   bool loadStatefulReseed(uint128_t target, MothershipStatefulReseedRecord& record, bool& found,
@@ -7552,6 +7638,7 @@ public:
         !mothershipNametagExpiredCutRecoveryMatches(intent, prior, bootstrap, Time::now<TimeResolution::ms>()) ||
         !matchesDigest(prior, intent.predecessorRecordSHA256) || !matchesDigest(bootstrap, intent.initialSeedRecordSHA256) ||
         !loadNametagSourceBaseline(prior.intent.sourceBaselineOperationUUID, baseline, found, failure) || !found ||
+        !mothershipNametagAllMastersSourceBaselineMatches(prior.intent, baseline.command) ||
         !matchesDigest(baseline, intent.predecessorBaselineSHA256)) {
       if (failure && failure->empty()) failure->assign("expired-cut recovery does not match its immutable expired predecessor and completed bootstrap"_ctv);
       return false;
@@ -7574,6 +7661,10 @@ public:
       resumed = BitseryEngine::serialize(previous, existing) && previous == bytes;
       if (!resumed && failure) failure->assign("expired-cut predecessor already has a different immutable successor"_ctv);
       return resumed;
+    }
+    if (!intent.usesSingleShardStores()) {
+      if (failure) failure->assign("new Nametag cut recovery requires a single-shard intent"_ctv);
+      return false;
     }
     String runKey, runBytes, readFailure; runKey.assignItoh(intent.operationUUID);
     if (db.read(nametagAllMastersColumnFamily, runKey, runBytes, &readFailure) || !readFailure.equal("record not found"_ctv)) {
@@ -7601,12 +7692,10 @@ public:
           !loadNametagExpiredCutRecoveryPreparation(intent.predecessorOperationUUID, claim, found, failure) || !found ||
           !BitseryEngine::serialize(a, intent) || !BitseryEngine::serialize(b, claim) || a != b) return false;
       MothershipNametagSourceBaselineRecord baseline, oldBaseline; bool baselineFound = false, oldFound = false;
-      const auto& source = intent.sites[0];
       if (!loadNametagSourceBaseline(intent.sourceBaselineOperationUUID, baseline, baselineFound, failure) || !baselineFound ||
           !loadNametagSourceBaseline(prior.intent.sourceBaselineOperationUUID, oldBaseline, oldFound, failure) || !oldFound ||
-          baseline.command.ewrClusterUUID != source.clusterUUID || baseline.command.hotDeploymentID != source.hotDeploymentID ||
-          baseline.command.coldDeploymentID != source.coldDeploymentID || baseline.command.pulseDeploymentID != source.pulseDeploymentID ||
-          baseline.command.radarDeploymentID != source.radarDeploymentID || baseline.command.truthDeploymentID != source.truthDeploymentID ||
+          !mothershipNametagAllMastersSourceBaselineMatches(intent, baseline.command) ||
+          !mothershipNametagAllMastersSourceBaselineMatches(prior.intent, oldBaseline.command) ||
           baseline.command.probeDeploymentID != oldBaseline.command.probeDeploymentID) return false;
       for (size_t i = 0; i < proposed.sourceCuts.size(); ++i) {
         const auto& cut = proposed.sourceCuts[i];
@@ -7632,6 +7721,22 @@ public:
       return resumed;
     }
     if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
+    if (!proposed.intent.usesSingleShardStores()) {
+      if (failure) failure->assign("new Nametag all-masters admission requires a single-shard intent"_ctv);
+      return false;
+    }
+    if (proposed.intent.usesSingleShardStores()) {
+      MothershipNametagSourceBaselineRecord baseline; bool found = false;
+      if (!loadNametagSourceBaseline(proposed.intent.sourceBaselineOperationUUID, baseline, found, failure) || !found ||
+          !mothershipNametagAllMastersSourceBaselineMatches(proposed.intent, baseline.command)) return false;
+      if (proposed.intent.isInitialSeed()) {
+        MothershipNametagInitialSeedRecord bootstrap;
+        auto intent = proposed.intent; String intentBytes;
+        if (!loadNametagInitialSeed(intent.operationUUID, bootstrap, failure) ||
+            bootstrap.completedMask != 0xff || bootstrap.intentSHA256 != proposed.requestSHA256 ||
+            !BitseryEngine::serialize(intentBytes, intent) || intentBytes != bootstrap.intentBytes) return false;
+      }
+    }
     recorded = proposed; auto copy = recorded; BitseryEngine::serialize(encoded, copy);
     if (!db.write(nametagAllMastersColumnFamily, key, encoded, failure)) { recorded = {}; return false; }
     if (failure) failure->clear(); return true;
@@ -7886,11 +7991,7 @@ public:
     MothershipNametagAllMastersIntent intent = {}; String bytes, digest;
     if (!BitseryEngine::deserializeSafe(proposed.intentBytes, intent) ||
         !loadNametagSourceBaseline(proposed.baselineOperationUUID, baseline, found, failure) || !found ||
-        !prodigyNametagSourceBaselineReceiptValid(baseline.receipt) ||
-        baseline.receipt.ewrClusterUUID != intent.sites[0].clusterUUID ||
-        baseline.command.ewrClusterUUID != intent.sites[0].clusterUUID || baseline.command.pulseDeploymentID != intent.sites[0].pulseDeploymentID ||
-        baseline.command.hotDeploymentID != intent.sites[0].hotDeploymentID || baseline.command.coldDeploymentID != intent.sites[0].coldDeploymentID ||
-        baseline.command.radarDeploymentID != intent.sites[0].radarDeploymentID || baseline.command.truthDeploymentID != intent.sites[0].truthDeploymentID ||
+        !mothershipNametagAllMastersSourceBaselineMatches(intent, baseline.command) ||
         !BitseryEngine::serialize(bytes, baseline.receipt) || !prodigyComputeSHA256Hex(bytes, digest, failure) || digest != proposed.baselineReceiptSHA256) return false;
     String key, op, encoded, existing, readFailure; key.assign("initial-seed-bootstrap:"_ctv); op.assignItoh(proposed.operationUUID); key.append(op);
     auto copy = proposed; if (!BitseryEngine::serialize(encoded, copy)) return false;
@@ -7901,7 +8002,12 @@ public:
       if (!BitseryEngine::serialize(initial, current) || initial != encoded) return false;
       resumed = true; if (failure) failure->clear(); return true;
     }
-    if (!readFailure.equal("record not found"_ctv) || !db.write(nametagAllMastersColumnFamily, key, encoded, failure)) return false;
+    if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
+    if (!intent.usesSingleShardStores()) {
+      if (failure) failure->assign("new Nametag remote bootstrap requires a single-shard intent"_ctv);
+      return false;
+    }
+    if (!db.write(nametagAllMastersColumnFamily, key, encoded, failure)) return false;
     if (failure) failure->clear(); return true;
   }
 
@@ -8000,8 +8106,7 @@ public:
     return loadNametagSeedSuccessorPrior(rootOperation, rootDigest, latestSuccessor, latestSHA256, current, failure);
   }
 
-  // Store successors in the existing all-masters registry while preserving the
-  // predecessor bytes and all 48 native receipts unchanged.
+  // Preserve the predecessor bytes and native receipts.
   // Persist the exact disposable-site plan before any cancellation is sent.
   bool persistNametagSeedSuccessorPlacementIntent(const MothershipNametagSeedSuccessorPlacementIntent& proposed,
       bool& resumed, String *failure = nullptr) {
@@ -8024,23 +8129,21 @@ public:
     op.assignItoh(proposed.operationUUID); key.append(op); auto copy = proposed;
     if (!BitseryEngine::serialize(encoded, copy)) return false;
     if (proposed.cancellationDispatchedMask || proposed.cancellationCompletedMask || !proposed.cancellationReceipts.empty() || !proposed.routePlan.empty()) return false;
-    // An expired run cannot begin another replacement, but an exact retry may
-    // repair the gap between a durable head claim and its operation record.
-    if (qualification.deadlineAtMilliseconds <= Time::now<TimeResolution::ms>()) {
-      String headKey, headOp, headBytes; headKey.assign("seed-successor-head:"_ctv);
-      headOp.assignItoh(proposed.predecessorOperationUUID); headKey.append(headOp);
-      if (!db.read(nametagAllMastersColumnFamily, headKey, headBytes, failure) || headBytes != encoded) return false;
-    }
+    const bool expired = qualification.deadlineAtMilliseconds <= Time::now<TimeResolution::ms>();
     if (db.read(nametagAllMastersColumnFamily, key, existing, &readFailure)) {
       MothershipNametagSeedSuccessorPlacementIntent current = {};
       if (!BitseryEngine::deserializeSafe(existing, current) || !mothershipNametagSeedSuccessorPlacementIntentValid(current, prior)) return false;
       current.cancellationDispatchedMask = current.cancellationCompletedMask = 0; current.cancellationReceipts.clear();
       current.routePlan.clear();
       String initial; if (!BitseryEngine::serialize(initial, current) || initial != encoded) return false;
-      if (!claimNametagSeedSuccessorHead(proposed, encoded, failure)) return false;
+      if (!claimNametagSeedSuccessorHead(proposed, encoded, failure, expired)) return false;
       resumed = true; if (failure) failure->clear(); return true;
     }
-    if (!readFailure.equal("record not found"_ctv) || !claimNametagSeedSuccessorHead(proposed, encoded, failure) || !db.write(nametagAllMastersColumnFamily, key, encoded, failure)) return false;
+    // Historical roots and expired runs may repair the existing exact head's
+    // missing placement record. Neither may claim a new head.
+    if (!readFailure.equal("record not found"_ctv) ||
+        !claimNametagSeedSuccessorHead(proposed, encoded, failure, expired || !prior.intent.usesSingleShardStores()) ||
+        !db.write(nametagAllMastersColumnFamily, key, encoded, failure)) return false;
     if (failure) failure->clear(); return true;
   }
 
@@ -8482,7 +8585,7 @@ private:
   // before the operation record makes a crash between writes repairable only
   // by an exact retry, while preventing another branch from being admitted.
   bool claimNametagSeedSuccessorHead(const MothershipNametagSeedSuccessorPlacementIntent& proposed,
-      const String& initialBytes, String *failure) {
+      const String& initialBytes, String *failure, bool requireExactHead) {
     String key, op, existing, readFailure; key.assign("seed-successor-head:"_ctv);
     op.assignItoh(proposed.predecessorOperationUUID); key.append(op);
     if (db.read(nametagAllMastersColumnFamily, key, existing, &readFailure)) {
@@ -8490,6 +8593,10 @@ private:
       if (!BitseryEngine::deserializeSafe(existing, head) || head.predecessorOperationUUID != proposed.predecessorOperationUUID ||
           head.predecessorSHA256 != proposed.predecessorSHA256) return false;
       if (head.operationUUID == proposed.operationUUID) return existing == initialBytes;
+      if (requireExactHead) {
+        if (failure) failure->assign("seed successor retry requires its exact durable head"_ctv);
+        return false;
+      }
       if (head.operationUUID != proposed.predecessorSuccessorUUID) return false;
       String previousKey, previousBytes, digest; previousKey.assign("seed-successor:"_ctv);
       op.assignItoh(head.operationUUID); previousKey.append(op);
@@ -8498,7 +8605,13 @@ private:
           !BitseryEngine::deserializeSafe(previousBytes, previous) || previous.operationUUID != head.operationUUID ||
           previous.stage != MothershipNametagSeedSuccessorStage::complete ||
           !prodigyComputeSHA256Hex(previousBytes, digest, failure) || digest != proposed.predecessorSuccessorSHA256) return false;
-    } else if (!readFailure.equal("record not found"_ctv) || proposed.predecessorSuccessorUUID) return false;
+    } else {
+      if (!readFailure.equal("record not found"_ctv) || proposed.predecessorSuccessorUUID) return false;
+      if (requireExactHead) {
+        if (failure) failure->assign("seed successor retry requires its exact durable head"_ctv);
+        return false;
+      }
+    }
     return db.write(nametagAllMastersColumnFamily, key, initialBytes, failure);
   }
 
@@ -8612,6 +8725,10 @@ public:
     if (!readFailure.equal("record not found"_ctv))
     {
       if (failure) *failure = readFailure;
+      return false;
+    }
+    if (intent.protocolVersion == MothershipProductionPairIntent::statefulVersion) {
+      if (failure) failure->assign("historical Nametag stateful pair requires its existing durable admission"_ctv);
       return false;
     }
 
@@ -9430,7 +9547,7 @@ public:
       if (execution.seedSuccessors.size() != execution.intent.seedSuccessorOperationUUIDs.size()) return reject("seed successor set incomplete");
       MothershipNametagSourceBaselineRecord baseline; bool found = false;
       if (!loadNametagSourceBaseline(original.intent.sourceBaselineOperationUUID, baseline, found, failure) || !found ||
-          !prodigyNametagSourceBaselineReceiptValid(baseline.receipt) ||
+          !mothershipNametagAllMastersSourceBaselineMatches(original.intent, baseline.command) ||
           execution.seedBaselineOperationUUID != original.intent.sourceBaselineOperationUUID ||
           execution.seedBaselineFixtureSHA256 != baseline.receipt.fixtureManifestSHA256 ||
           execution.seedBaselineReadbackSHA256 != baseline.receipt.canonicalReadbackDigest) return reject("seed source baseline mismatch or missing");
@@ -10559,6 +10676,10 @@ public:
       return resumed;
     }
     if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
+    if (proposed.command.protocolVersion != proposed.command.singleShardVersion) {
+      if (failure) failure->assign("new Nametag source baseline requires the single-shard protocol"_ctv);
+      return false;
+    }
     recorded = proposed; auto copy = recorded;
     return BitseryEngine::serialize(encoded, copy) && db.write(nametagSourceBaselineIntentsColumnFamily, key, encoded, failure);
   }
@@ -10598,6 +10719,12 @@ public:
       return resumed;
     }
     if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
+    MothershipNametagSourceBaselineIntent intent; bool found = false;
+    if (!loadNametagSourceBaselineIntent(requested.command.operationUUID, intent, found, failure) || !found ||
+        !prodigyNametagSourceBaselineCommandSameOperation(requested.command, intent.command)) {
+      if (failure && failure->empty()) failure->assign("source baseline receipt requires its exact admitted intent"_ctv);
+      return false;
+    }
     recorded = requested; auto copy = recorded;
     return BitseryEngine::serialize(encoded, copy) && db.write(nametagSourceBaselineRecordsColumnFamily, key, encoded, failure);
   }
@@ -11506,6 +11633,33 @@ public:
     return upsertClusterWithBGPOriginPolicyMode(cluster, false, nullptr, storedCluster, failure);
   }
 
+  bool persistTestPublicIngressPolicy(const MothershipProdigyCluster& expected,
+      const String& source, const Vector<MothershipTestPublicIngressBinding>& bindings,
+      const BGPOriginPolicyLock& heldPolicyLock, String& failure)
+  {
+    MothershipProdigyCluster current = {};
+    if (heldPolicyLock.fd < 0 || !getCluster(expected.name, current, &failure) ||
+        current.clusterUUID == 0 || current.clusterUUID != expected.clusterUUID ||
+        current.deploymentMode != MothershipClusterDeploymentMode::test || !current.test.enableFakeIpv4Boundary ||
+        current.datacenterFragment != expected.datacenterFragment ||
+        !current.test.workspaceRoot.equals(expected.test.workspaceRoot) || current.topology != expected.topology ||
+        !current.test.fakePublicIngressSourcePreservingIPv4.equals(expected.test.fakePublicIngressSourcePreservingIPv4) ||
+        current.test.fakePublicIngressBindings != expected.test.fakePublicIngressBindings ||
+        !mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(source) ||
+        !mothershipTestPublicIngressBindingsValid(current, bindings))
+    {
+      if (failure.empty()) failure.assign("test public ingress policy or cluster ownership changed"_ctv);
+      return false;
+    }
+    if (source.equals(current.test.fakePublicIngressSourcePreservingIPv4) &&
+        bindings == current.test.fakePublicIngressBindings) return true;
+    current.test.fakePublicIngressSourcePreservingIPv4 = source;
+    current.test.fakePublicIngressBindings = bindings;
+    String serialized = {};
+    serializeClusterValue(current, serialized);
+    return db.write(clustersColumnFamily, current.name, serialized, &failure);
+  }
+
   // DNS and ACME are normally immutable cluster identity.  A cluster created
   // without either may make one initial, complete enablement through the
   // explicit administration command below; it cannot rotate, disable, or
@@ -11704,6 +11858,12 @@ public:
       stored.clusterUUID = existingCluster.clusterUUID;
     }
 
+    if (!hadExistingCluster && !stored.test.fakePublicIngressBindings.empty())
+    {
+      if (failure) failure->assign("new clusters require live public ingress binding configuration"_ctv);
+      return false;
+    }
+
     if (hadExistingCluster && replaceBGPOriginPolicy == false)
     {
       stored.bgpAuthorizedOriginPrefixes = existingCluster.bgpAuthorizedOriginPrefixes;
@@ -11733,6 +11893,8 @@ public:
       // Existing callers carry a synthesized control path.  Validate the rest
       // of the update normally, then regenerate this derived field below.
       stored.controls.clear();
+      stored.test.fakePublicIngressSourcePreservingIPv4 = existingCluster.test.fakePublicIngressSourcePreservingIPv4;
+      stored.test.fakePublicIngressBindings = existingCluster.test.fakePublicIngressBindings;
     }
 
     // Preserve the established configuration-error ordering.  Fragment

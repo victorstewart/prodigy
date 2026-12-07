@@ -2788,7 +2788,7 @@ static bool resolveServiceName(String serviceName, uint64_t& service)
     }
 
     service = MeshServices::constrainPrefixToGroup(it->second, uint16_t(group));
-    return true;
+    return MeshServices::isShard(service);
   }
 
   return false;
@@ -3793,7 +3793,7 @@ static bool mothershipCaptureVirtualDatacenterProviderOutput(
 
 static bool mothershipRunVirtualDatacenterProvider(Vector<String> arguments, String *output, String *failure,
                                                     uint64_t maximumOutputBytes = 64 * 1024, uint64_t timeoutMilliseconds = 30'000,
-                                                    bool killProcessGroup = false)
+                                                    bool killProcessGroup = false, int inheritedLifecycleLock = -1)
 {
   int providerFD = -1;
   if (output) output->clear();
@@ -3818,6 +3818,9 @@ static bool mothershipRunVirtualDatacenterProvider(Vector<String> arguments, Str
   pid_t pid = ::fork();
   if (pid == 0)
   {
+    // The ingress authority lock remains held if Mothership exits while its
+    // already-authorized provider invocation is still running.
+    if (inheritedLifecycleLock >= 0 && ::fcntl(inheritedLifecycleLock, F_SETFD, 0) != 0) _exit(127);
     if (killProcessGroup && ::setpgid(0, 0) != 0) _exit(127);
     if (output && (::dup2(stdoutPipe[1], STDOUT_FILENO) < 0)) _exit(127);
     if (output) { ::close(stdoutPipe[0]); ::close(stdoutPipe[1]); }
@@ -4048,13 +4051,46 @@ static bool mothershipVDCFreezeCheckpoint(void *opaque, ProdigyLocalContainerChe
   return true;
 }
 
+static bool mothershipVDCReadCheckpointWorkerBinding(
+    const String& workspace, uint128_t clusterUUID, uint32_t index,
+    const MothershipVDCProcessIdentity& process, MothershipVDCLegacyWorkerBinding& binding,
+    ProdigyPersistentLocalBrainState *transportState = nullptr)
+{
+  Vector<String> arguments = {};
+  String expectedPath = {}, actualPath = {}, json = {}, digest = {};
+  expectedPath.snprintf<"{}/transport-tls/{itoa}.json"_ctv>(workspace, uint64_t(index));
+  if (index == 0 || !mothershipVDCProcessMatches(process) ||
+      !mothershipVDCReadArguments(process.pid, arguments)) return false;
+  const auto prefix = "--transport-tls-json-path="_ctv;
+  for (const String& argument : arguments)
+    if (argument.size() >= prefix.size() && std::memcmp(argument.data(), prefix.data(), prefix.size()) == 0) {
+      if (!actualPath.empty()) return false;
+      actualPath.assign(argument.data() + prefix.size(), argument.size() - prefix.size());
+    }
+  if (actualPath != expectedPath || !mothershipVDCRead(actualPath, json, 1024 * 1024) ||
+      !prodigyComputeSHA256Hex(json, digest, nullptr) || !mothershipVDCProcessMatches(process)) return false;
+  ProdigyPersistentLocalBrainState local = {};
+  String parseFailure = {};
+  if (!parseProdigyPersistentLocalBrainStateJSON(json, local, &parseFailure) || local.uuid == 0 ||
+      local.ownerClusterUUID != clusterUUID ||
+      (!local.transportCredentials.enabled && !local.transportTLS.configured())) return false;
+  binding.machineIndex = index;
+  binding.machineUUID = local.uuid;
+  binding.process = process;
+  binding.transportCredentialSeedSHA256 = std::move(digest);
+  if (transportState) *transportState = std::move(local);
+  return true;
+}
+
 // Run only under the existing provider-recovery lock and frozen provider.
 // The temporary state copy is opened through the canonical persistence owner;
 // the live databases are never opened or modified by the recovery client.
 static bool mothershipVDCCaptureLocalCheckpoint(MothershipVDCBundleRecovery& operation,
-    const String& directory, String *failure)
+    const String& workspace, const String& directory, String *failure)
 {
   auto reject = [&](const char *message) { if (failure) failure->assign(message); return false; };
+  const bool boundSupersession = operation.version == 9;
+  const bool rawAuthorityCheckpoint = operation.version >= 8;
   if (std::getenv("PRODIGY_STATE_SECRETS_DB") != nullptr)
     return reject("explicit secrets DB override is incompatible with isolated recovery state capture");
   MothershipVDCProcessResumeGuard resume(operation.worker);
@@ -4062,11 +4098,16 @@ static bool mothershipVDCCaptureLocalCheckpoint(MothershipVDCBundleRecovery& ope
   MothershipVDCCheckpointContext context = {};
   context.runtime = operation.worker;
   if (mothershipVDCReadApplicationIdentities(operation.worker, context.applications, failure) == false) return false;
-  String source = {}, copy = {}, copySecrets = {};
+  String source = {}, copy = {}, copySecrets = {}, frozenCopy = {}, frozenCopySecrets = {};
   source.snprintf<"/proc/{itoa}/root/containers/prodigy.state"_ctv>(operation.worker.pid);
   uint64_t nonce = Random::generateNumberWithNBits<64, uint64_t>();
   copy.snprintf<"{}/checkpoint-state-{itoa}"_ctv>(directory, nonce);
   copySecrets = copy; copySecrets.append(".secrets"_ctv);
+  // Bind the authority envelope to the state at the
+  // authenticated checkpoint fence, rather than the useful-but-earlier copy
+  // used to ask the source for that checkpoint.
+  frozenCopy.snprintf<"{}/checkpoint-frozen-state-{itoa}"_ctv>(directory, nonce);
+  frozenCopySecrets = frozenCopy; frozenCopySecrets.append(".secrets"_ctv);
   struct RemoveCopies {
     String primary, secrets;
     ~RemoveCopies() {
@@ -4075,6 +4116,14 @@ static bool mothershipVDCCaptureLocalCheckpoint(MothershipVDCBundleRecovery& ope
       std::filesystem::remove_all(secrets.c_str(), error);
     }
   } cleanup {copy, copySecrets};
+  struct RemoveFrozenCopies {
+    String primary, secrets;
+    ~RemoveFrozenCopies() {
+      std::error_code error;
+      std::filesystem::remove_all(primary.c_str(), error);
+      std::filesystem::remove_all(secrets.c_str(), error);
+    }
+  } frozenCleanup {frozenCopy, frozenCopySecrets};
   String sourceSecrets = source; sourceSecrets.append(".secrets"_ctv);
   if (!mothershipVDCCopyPrivateStateTree(source, copy, failure) ||
       !mothershipVDCCopyPrivateStateTree(sourceSecrets, copySecrets, failure))
@@ -4096,15 +4145,23 @@ static bool mothershipVDCCaptureLocalCheckpoint(MothershipVDCBundleRecovery& ope
       bool stateMatches = state.loadLocalBrainState(local, &childFailure) && state.loadBrainSnapshot(snapshot, &childFailure);
       if (stateMatches)
       {
+        const bool legacyBootstrap = (operation.version == 5 || operation.version == 6 ||
+                                      operation.version == 7 || operation.version == 8) &&
+            operation.testOnlyLegacyBootstrap;
         if (local.ownerClusterUUID != operation.clusterUUID)
           childFailure.assign("checkpoint local state owner cluster mismatch"_ctv);
         else if (local.uuid == 0)
           childFailure.assign("checkpoint local state has no machine identity"_ctv);
         else if (snapshot.brainConfig.clusterUUID != operation.clusterUUID)
           childFailure.assign("checkpoint snapshot cluster mismatch"_ctv);
-        else if (snapshot.masterAuthority.runtimeState.updateSelf.workerExpectedBundleSHA256 != operation.expectedIncompleteWorkerBundle)
+        else if (legacyBootstrap && snapshot.masterAuthority.runtimeState.updateSelf.active())
+          childFailure.assign("legacy bootstrap requires an idle bundle-update authority"_ctv);
+        else if (legacyBootstrap && clusterTopologyBrainCount(snapshot.topology) != 1)
+          childFailure.assign("legacy bootstrap requires the exact sole-Brain topology"_ctv);
+        else if (!legacyBootstrap &&
+                 snapshot.masterAuthority.runtimeState.updateSelf.workerExpectedBundleSHA256 != operation.expectedIncompleteWorkerBundle)
           childFailure.assign("checkpoint pending worker bundle mismatch"_ctv);
-        else if (snapshot.masterAuthority.runtimeState.updateSelf.workerMachineUUIDs.empty())
+        else if (!legacyBootstrap && snapshot.masterAuthority.runtimeState.updateSelf.workerMachineUUIDs.empty())
           childFailure.assign("checkpoint has no pending worker cohort"_ctv);
         stateMatches = childFailure.empty();
       }
@@ -4121,7 +4178,135 @@ static bool mothershipVDCCaptureLocalCheckpoint(MothershipVDCBundleRecovery& ope
                                                checkpoint, mothershipVDCFreezeCheckpoint, &context, &childFailure))
           {
             String serialized = {};
-            BitseryEngine::serialize(serialized, checkpoint);
+            if (operation.testOnlyLegacyBootstrap || boundSupersession)
+            {
+              // The callback has frozen the exact authenticated worker. Copy
+              // both stores only now: its authority snapshot is what the
+              // successor will validate, so an earlier pre-upload copy cannot
+              // be used to construct the legacy envelope.
+              ProdigyPersistentLocalBrainState frozenLocal = {};
+              ProdigyPersistentBrainSnapshot frozenSnapshot = {};
+              String frozenAuthorityRecordsSHA256 = {};
+              if (mothershipVDCWaitStopped(operation.worker) == false ||
+                  mothershipVDCCopyPrivateStateTree(source, frozenCopy, &childFailure) == false ||
+                  mothershipVDCCopyPrivateStateTree(sourceSecrets, frozenCopySecrets, &childFailure) == false)
+              {
+                if (childFailure.empty()) childFailure.assign("legacy bootstrap could not capture both stores at the authenticated fence"_ctv);
+              }
+              else
+              {
+                ProdigyPersistentStateStore frozenState(frozenCopy);
+                const bool loaded = frozenState.loadLocalBrainState(frozenLocal, &childFailure) &&
+                    frozenState.loadBrainSnapshot(frozenSnapshot, &childFailure) &&
+                    (!rawAuthorityCheckpoint || frozenState.brainSnapshotAuthorityRecordsSHA256(
+                        frozenAuthorityRecordsSHA256, &childFailure));
+                frozenState.close();
+                const auto& update = frozenSnapshot.masterAuthority.runtimeState.updateSelf;
+                const bool coordinatorMatches = boundSupersession
+                    ? update.workerExpectedBundleSHA256 == operation.expectedIncompleteWorkerBundle &&
+                          update.workerFailure.empty() &&
+                          update.workerMachineUUIDs.size() == operation.legacyWorkerBindings.size() &&
+                          std::all_of(operation.legacyWorkerBindings.begin(), operation.legacyWorkerBindings.end(),
+                              [&](const auto& worker) {
+                                return std::find(update.workerMachineUUIDs.begin(), update.workerMachineUUIDs.end(),
+                                                 worker.machineUUID) != update.workerMachineUUIDs.end();
+                              })
+                    : !update.active();
+                const auto& authority = frozenSnapshot.masterAuthority.runtimeState;
+                const auto *brainEnrollment = mothershipVDCFrozenTransportEnrollment(
+                    frozenLocal, authority, operation.clusterUUID, ProdigyTransportCredentialNodeRole::brain);
+                const bool credentialsMatch = brainEnrollment &&
+                    std::all_of(operation.legacyWorkerBindings.begin(), operation.legacyWorkerBindings.end(),
+                        [&](const auto& worker) {
+                          MothershipVDCLegacyWorkerBinding observed = {};
+                          ProdigyPersistentLocalBrainState transportState = {};
+                          return mothershipVDCReadCheckpointWorkerBinding(workspace, operation.clusterUUID,
+                                     worker.machineIndex, worker.process, observed, &transportState) &&
+                              observed.machineUUID == worker.machineUUID &&
+                              observed.transportCredentialSeedSHA256 == worker.transportCredentialSeedSHA256 &&
+                              mothershipVDCFrozenTransportEnrollment(transportState, authority,
+                                  operation.clusterUUID, ProdigyTransportCredentialNodeRole::neuron) &&
+                              std::find(transportState.transportCredentials.authorizedPeers.begin(),
+                                        transportState.transportCredentials.authorizedPeers.end(),
+                                        *brainEnrollment) != transportState.transportCredentials.authorizedPeers.end();
+                        });
+                if (loaded && !credentialsMatch && childFailure.empty())
+                  childFailure.assign("protected supersession requires the frozen Brain and worker AEGIS credentials"_ctv);
+                if (!loaded || frozenLocal.ownerClusterUUID != operation.clusterUUID || frozenLocal.uuid != local.uuid ||
+                    frozenSnapshot.brainConfig.clusterUUID != operation.clusterUUID ||
+                    !coordinatorMatches || !credentialsMatch ||
+                    clusterTopologyBrainCount(frozenSnapshot.topology) != 1)
+                {
+                  if (childFailure.empty()) childFailure.assign("checkpoint fenced stores do not preserve the expected authority"_ctv);
+                }
+              }
+              if (!childFailure.empty()) { /* fail closed below */ }
+              else
+              {
+              ProdigyLegacyControllerBootstrapCheckpoint legacy = {};
+              legacy.protocolVersion = rawAuthorityCheckpoint
+                  ? ProdigyLegacyControllerBootstrapCheckpoint::version : 2;
+              legacy.local = std::move(checkpoint);
+              legacy.sourceBundleSHA256 = boundSupersession
+                  ? operation.expectedIncompleteWorkerBundle : operation.expectedOldBundle;
+              legacy.masterAuthorityGeneration = frozenSnapshot.masterAuthority.runtimeState.generation;
+              if (rawAuthorityCheckpoint)
+              {
+                legacy.sourceAuthorityRecordsSHA256 = frozenAuthorityRecordsSHA256;
+              }
+              else
+              {
+                String snapshotBytes = {};
+                BitseryEngine::serialize(snapshotBytes, frozenSnapshot);
+                (void)prodigyComputeSHA256Hex(
+                    snapshotBytes, legacy.sourceSnapshotSHA256, &childFailure);
+              }
+              if (legacy.masterAuthorityGeneration == 0 ||
+                  !prodigyIsSHA256HexDigest(
+                      prodigyLegacyControllerBootstrapSourceAuthoritySHA256(legacy)))
+              {
+                if (childFailure.empty()) childFailure.assign("legacy bootstrap source authority has no durable generation"_ctv);
+              }
+              else
+              {
+                bytell_hash_set<uint128_t> workers = {};
+                bool sawLocalBrain = false;
+                for (const ClusterMachine& machine : frozenSnapshot.topology.machines)
+                {
+                  if (machine.isBrain)
+                  {
+                    if (machine.uuid == local.uuid) sawLocalBrain = true;
+                    else { childFailure.assign("legacy bootstrap topology has a different Brain authority"_ctv); break; }
+                    continue;
+                  }
+                  if (machine.uuid == 0 || workers.insert(machine.uuid).second == false)
+                  {
+                    childFailure.assign("legacy bootstrap topology has an invalid worker cohort"_ctv);
+                    break;
+                  }
+                  legacy.workerMachineUUIDs.push_back(machine.uuid);
+                }
+                std::sort(legacy.workerMachineUUIDs.begin(), legacy.workerMachineUUIDs.end());
+                if (childFailure.empty() && (!sawLocalBrain || legacy.workerMachineUUIDs.empty() ||
+                    legacy.workerMachineUUIDs.size() != (operation.version >= 6
+                        ? operation.legacyWorkerBindings.size() : operation.legacyWorkerProcesses.size())))
+                  childFailure.assign("legacy bootstrap topology differs from the retained worker cohort"_ctv);
+                if (childFailure.empty() && (operation.version == 7 ||
+                    (operation.version == 8 && operation.sourceRestoreOperationID != 0)))
+                {
+                  legacy.sourceRestoreOperationID = operation.sourceRestoreOperationID;
+                  legacy.restoredSourceOperationID = operation.restoredSourceOperationID;
+                  legacy.restoredSuccessorBundleSHA256 = operation.restoredSuccessorBundleSHA256;
+                }
+                if (childFailure.empty()) BitseryEngine::serialize(serialized, legacy);
+              }
+              }
+            }
+            else
+            {
+              BitseryEngine::serialize(serialized, checkpoint);
+            }
+            if (serialized.empty() == false)
             okay = mothershipVDCDurableWrite(directory, "local-checkpoint.bin", serialized, &childFailure);
           }
         }
@@ -4158,7 +4343,96 @@ static bool mothershipVDCCaptureLocalCheckpoint(MothershipVDCBundleRecovery& ope
   String originalPath = {}, original = {}, checkpoint = {}, successorBoot = {};
   mothershipVirtualDatacenterPath(directory, "previous-boot.json", originalPath);
   if (mothershipVDCRead(originalPath, original, 32 * 1024 * 1024) == false ||
-      mothershipVDCRead(checkpointPath, checkpoint, 32 * 1024 * 1024) == false ||
+      mothershipVDCRead(checkpointPath, checkpoint, 32 * 1024 * 1024) == false)
+    return false;
+  if (operation.testOnlyLegacyBootstrap || boundSupersession)
+  {
+    ProdigyLegacyControllerBootstrapCheckpoint legacy = {};
+    bytell_hash_set<uint128_t> uniqueWorkers = {};
+    if (BitseryEngine::deserializeSafe(checkpoint, legacy) == false ||
+        legacy.protocolVersion < 1 ||
+        legacy.protocolVersion > ProdigyLegacyControllerBootstrapCheckpoint::version ||
+        legacy.sourceBundleSHA256 != (boundSupersession
+            ? operation.expectedIncompleteWorkerBundle : operation.expectedOldBundle) ||
+        !prodigyIsSHA256HexDigest(prodigyLegacyControllerBootstrapSourceAuthoritySHA256(legacy)) ||
+        (legacy.protocolVersion == 3 && (!legacy.sourceSnapshotSHA256.empty() ||
+                                        !prodigyIsSHA256HexDigest(legacy.sourceAuthorityRecordsSHA256))) ||
+        (legacy.protocolVersion < 3 && (!legacy.sourceAuthorityRecordsSHA256.empty() ||
+                                       !prodigyIsSHA256HexDigest(legacy.sourceSnapshotSHA256))) ||
+        legacy.masterAuthorityGeneration == 0 || legacy.workerMachineUUIDs.empty() ||
+        legacy.workerMachineUUIDs.size() != (operation.version >= 6
+            ? operation.legacyWorkerBindings.size() : operation.legacyWorkerProcesses.size()) ||
+        std::any_of(legacy.workerMachineUUIDs.begin(), legacy.workerMachineUUIDs.end(),
+                    [&](uint128_t uuid) { return uuid == 0 || !uniqueWorkers.insert(uuid).second; }) ||
+        !std::is_sorted(legacy.workerMachineUUIDs.begin(), legacy.workerMachineUUIDs.end()) ||
+        prodigyComputeSHA256Hex(checkpoint, operation.legacyCheckpointSHA256, failure) == false)
+      return reject("legacy bootstrap checkpoint does not bind the exact retained worker cohort");
+    if (legacy.protocolVersion >= 2)
+    {
+      const bool hasRestore = legacy.sourceRestoreOperationID != 0;
+      const bool hasSource = legacy.restoredSourceOperationID != 0;
+      if (hasRestore != hasSource ||
+          (!hasRestore && !legacy.restoredSuccessorBundleSHA256.empty()) ||
+          (hasRestore && (legacy.sourceRestoreOperationID == legacy.restoredSourceOperationID ||
+                          !prodigyIsSHA256HexDigest(legacy.restoredSuccessorBundleSHA256) ||
+                          legacy.restoredSuccessorBundleSHA256 == operation.expectedOldBundle)))
+        return reject("legacy bootstrap checkpoint inverse-restore authorization is incomplete");
+    }
+    if (operation.version == 6 || operation.version == 7)
+    {
+      if (legacy.protocolVersion > 2 || !operation.legacySourceAuthorityRecordsSHA256.empty())
+        return reject("legacy bootstrap checkpoint authority protocol differs from the recorded operation");
+      if (operation.legacySourceSnapshotSHA256.empty()) operation.legacySourceSnapshotSHA256 = legacy.sourceSnapshotSHA256;
+      if (operation.legacySourceSnapshotSHA256 != legacy.sourceSnapshotSHA256)
+        return reject("legacy bootstrap checkpoint source snapshot differs from the recorded operation");
+      if (operation.version == 7 &&
+          (legacy.protocolVersion != 2 || legacy.sourceRestoreOperationID == 0 ||
+           legacy.restoredSourceOperationID == 0 ||
+           legacy.sourceRestoreOperationID != operation.sourceRestoreOperationID ||
+           legacy.restoredSourceOperationID != operation.restoredSourceOperationID ||
+           legacy.restoredSuccessorBundleSHA256 != operation.restoredSuccessorBundleSHA256 ||
+           !prodigyIsSHA256HexDigest(legacy.restoredSuccessorBundleSHA256) ||
+           legacy.restoredSuccessorBundleSHA256 == operation.expectedOldBundle))
+        return reject("legacy bootstrap checkpoint inverse-restore authorization differs from the recorded operation");
+    }
+    else if (rawAuthorityCheckpoint)
+    {
+      if (legacy.protocolVersion != 3 || !operation.legacySourceSnapshotSHA256.empty())
+        return reject("legacy bootstrap checkpoint raw authority protocol differs from the recorded operation");
+      const String& authoritySHA = prodigyLegacyControllerBootstrapSourceAuthoritySHA256(legacy);
+      if (operation.legacySourceAuthorityRecordsSHA256.empty())
+        operation.legacySourceAuthorityRecordsSHA256 = authoritySHA;
+      if (operation.legacySourceAuthorityRecordsSHA256 != authoritySHA)
+        return reject("legacy bootstrap checkpoint raw authority differs from the recorded operation");
+      const bool restoredSource = operation.sourceRestoreOperationID != 0;
+      if ((operation.sourceRestoreOperationID == 0) != (operation.restoredSourceOperationID == 0) ||
+          (!restoredSource && (!legacy.restoredSuccessorBundleSHA256.empty() ||
+                              legacy.sourceRestoreOperationID != 0 || legacy.restoredSourceOperationID != 0)) ||
+          (restoredSource &&
+           (legacy.sourceRestoreOperationID != operation.sourceRestoreOperationID ||
+            legacy.restoredSourceOperationID != operation.restoredSourceOperationID ||
+            legacy.restoredSuccessorBundleSHA256 != operation.restoredSuccessorBundleSHA256 ||
+            operation.sourceRestoreOperationID == operation.restoredSourceOperationID ||
+            !prodigyIsSHA256HexDigest(operation.restoredSuccessorBundleSHA256) ||
+            operation.restoredSuccessorBundleSHA256 == operation.expectedOldBundle)))
+        return reject("legacy bootstrap checkpoint inverse-restore authorization differs from the recorded operation");
+    }
+    if (operation.version >= 6)
+    {
+      bytell_hash_set<uint128_t> bindings = {};
+      for (const auto& binding : operation.legacyWorkerBindings)
+        if (binding.machineIndex == 0 || binding.machineUUID == 0 ||
+            !prodigyIsSHA256HexDigest(binding.transportCredentialSeedSHA256) ||
+            !bindings.insert(binding.machineUUID).second ||
+            !std::binary_search(legacy.workerMachineUUIDs.begin(), legacy.workerMachineUUIDs.end(), binding.machineUUID))
+          return reject("legacy bootstrap checkpoint worker topology differs from typed bindings");
+    }
+    else
+    {
+      operation.legacyWorkerMachineUUIDs = std::move(legacy.workerMachineUUIDs);
+    }
+  }
+  if (
       mothershipVDCPrepareSupersessionBoot(original, operation, successorBoot, failure, &checkpoint) == false ||
       prodigyComputeSHA256Hex(successorBoot, operation.successorBootSHA256, failure) == false ||
       mothershipVDCDurableWrite(directory, "successor-boot.json", successorBoot, failure) == false)
@@ -4646,6 +4920,7 @@ static void mothershipVDCAdopterReadinessFailure(bool timedOut, bool exited, int
 static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyCluster& cluster,
     const String& bundlePath, const String& successorSHA, uint32_t machineIndex,
     const String& expectedOldSHA, const String& expectedIncompleteWorkerSHA,
+    bool legacyControllerBootstrap,
     const MothershipVDCBundleRecovery *followerPreflight, MothershipVDCTestRecoveryFaultPhase testFaultAfterPhase,
     uint128_t *completedOperationID, String *failure)
 {
@@ -4653,10 +4928,12 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
   if (cluster.test.spareMachineCount != 0)
     return reject("retained-provider bundle recovery does not support SSH spare machines");
   const bool followerReplacement = followerPreflight != nullptr;
+  const bool boundSupersession = !expectedIncompleteWorkerSHA.empty();
+  const bool checkpointedSupersession = expectedIncompleteWorkerSHA.empty() == false || legacyControllerBootstrap;
   // A follower retains its unchanged boot record and restarts under the old
   // master, which remains the plan owner.  Bootstrap supersession/checkpoint
   // is reserved for the existing sole-Brain path.
-  if (mothershipVDCRecoveryTargetIsSupported(machineIndex, cluster.nBrains, expectedIncompleteWorkerSHA.empty() == false,
+  if (mothershipVDCRecoveryTargetIsSupported(machineIndex, cluster.nBrains, checkpointedSupersession,
                                               followerReplacement) == false)
     return reject("Brain replacement is unsupported without an authoritative local-container checkpoint");
   if (followerReplacement && expectedIncompleteWorkerSHA.empty() == false)
@@ -4666,6 +4943,15 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
   if (expectedIncompleteWorkerSHA.empty() == false && ((!followerReplacement && (machineIndex != 1 || cluster.nBrains != 1)) ||
       prodigyIsSHA256HexDigest(expectedIncompleteWorkerSHA) == false || expectedIncompleteWorkerSHA.equals(successorSHA)))
     return reject("incomplete bundle supersession requires the sole Brain and a distinct expected pending digest");
+  if (legacyControllerBootstrap && (followerReplacement || !expectedIncompleteWorkerSHA.empty() ||
+      machineIndex != 1 || cluster.nBrains != 1 || cluster.deploymentMode != MothershipClusterDeploymentMode::test ||
+      expectedOldSHA.equals(successorSHA)))
+    return reject("legacy controller bootstrap requires a distinct target for the sole test Brain");
+  if (checkpointedSupersession &&
+      (cluster.deploymentMode != MothershipClusterDeploymentMode::test || cluster.test.enableFakeIpv4Boundary ||
+       !cluster.test.fakePublicIngressSourcePreservingIPv4.empty() ||
+       !cluster.bgpAuthorizedOriginPrefixes.empty()))
+    return reject("checkpointed supersession requires an isolated test cluster without a public boundary");
   if (followerReplacement && (cluster.nBrains != 3 || machineIndex > 3 || machineIndex == 0 ||
       mothershipVDCTestFollowerRecoveryMatches(*followerPreflight, cluster.clusterUUID, machineIndex,
                                                expectedOldSHA, successorSHA) == false))
@@ -4681,10 +4967,21 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
   if (::mkdir(recoveryRoot.c_str(), 0700) != 0 && errno != EEXIST) return reject("cannot create provider recovery owner");
   String recoveryPrefix = {};
   if (followerReplacement) recoveryPrefix.assign("follower-"_ctv);
+  else if (legacyControllerBootstrap) recoveryPrefix.assign("legacy-brain-"_ctv);
   directoryName.snprintf<"{}machine{itoa}-{}-{}"_ctv>(recoveryPrefix, uint64_t(machineIndex), expectedOldSHA, successorSHA);
   mothershipVirtualDatacenterPath(recoveryRoot, directoryName.c_str(), directory);
   String activePath = {}, active = {};
   MothershipVDCProcessIdentity refusedWorker = {}, refusedSupervisor = {};
+  // A v7 bootstrap may start only from the immutable source left active by a
+  // completed exact inverse restore.  A protocol-v1 source with the historical
+  // pre-fence snapshot timing is instead recaptured as a fresh v6 operation.
+  // Keep either completed restore in scope through the normal pre-handoff
+  // identity checks below.
+  bool restoredSourceBootstrap = false;
+  MothershipVDCLegacyBootstrapRestoreDisposition restoredSourceDisposition =
+      MothershipVDCLegacyBootstrapRestoreDisposition::reject;
+  MothershipVDCBundleRecovery restoredSourceOperation = {};
+  MothershipVDCLegacyBootstrapSourceRestore restoredSource = {};
   mothershipVirtualDatacenterPath(recoveryRoot, "active", activePath);
   if (::access(activePath.c_str(), F_OK) == 0)
   {
@@ -4711,11 +5008,17 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
         mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, "boot", bootDirectory);
         bootName.snprintf<"{itoa}.json"_ctv>(uint64_t(machineIndex));
         mothershipVirtualDatacenterPath(bootDirectory, bootName.c_str(), bootPath);
-        bool retryableRefusal = expectedIncompleteWorkerSHA.empty() == false &&
+        String refusalPath = {}, refusal = {};
+        mothershipVirtualDatacenterPath(priorDirectory, "checkpoint-failure", refusalPath);
+        const bool replaceIdleRefusal = boundSupersession && !legacyControllerBootstrap &&
+            mothershipVDCPrivateDirectory(priorDirectory) && mothershipVDCRead(refusalPath, refusal, 1024) &&
+            mothershipVDCMayReplaceIdleCheckpointRefusal(prior, expectedOldSHA, expectedIncompleteWorkerSHA, refusal);
+        bool retryableRefusal = checkpointedSupersession &&
             (prior.phase == MothershipVDCRecoveryPhase::accepted || prior.phase == MothershipVDCRecoveryPhase::frozen) &&
             prior.clusterUUID == cluster.clusterUUID && prior.machineIndex == machineIndex &&
             prior.expectedOldBundle.equals(expectedOldSHA) &&
-            prior.expectedIncompleteWorkerBundle.equals(expectedIncompleteWorkerSHA) &&
+            (replaceIdleRefusal || (prior.expectedIncompleteWorkerBundle.equals(expectedIncompleteWorkerSHA) &&
+                                   prior.testOnlyLegacyBootstrap == legacyControllerBootstrap)) &&
             prior.successorBundle.equals(successorSHA) == false && prior.adopter.pid <= 1 && prior.replacement.pid <= 1 &&
             mothershipVDCReadNumber(pidPath, supervisorPID) && supervisorPID == prior.supervisor.pid &&
             mothershipVDCProcessMatches(prior.supervisor, &supervisorState) && supervisorState != 'T' && supervisorState != 't' &&
@@ -4740,6 +5043,42 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
       }
     }
   }
+  if (legacyControllerBootstrap && !active.empty() && active != directoryName)
+  {
+    String activeDirectory = {};
+    mothershipVirtualDatacenterPath(recoveryRoot, active.c_str(), activeDirectory);
+    MothershipVDCBundleRecovery source = {};
+    if (!mothershipVDCReadRecovery(activeDirectory, source))
+      return reject("active provider recovery source is unreadable");
+    const bool sourceCandidate = source.testOnlyLegacyBootstrap && source.machineIndex == 1 &&
+        source.phase == MothershipVDCRecoveryPhase::complete &&
+        source.clusterUUID == cluster.clusterUUID && source.expectedOldBundle == expectedOldSHA &&
+        (source.version == 6 || source.version == 7 || source.version == 8);
+    if (sourceCandidate)
+    {
+      String sourceID = {}, restoreName = {}, restoreDirectory = {}, expectedActive = {};
+      String checkpointPath = {}, checkpointBytes = {}, checkpointSHA = {}, sourceJournalPath = {}, sourceJournalSHA = {};
+      ProdigyLegacyControllerBootstrapCheckpoint checkpoint = {};
+      sourceID.assignItoh(source.operationID);
+      expectedActive.snprintf<"legacy-brain-machine1-{}-{}"_ctv>(source.expectedOldBundle, source.successorBundle);
+      restoreName.snprintf<"legacy-restore-machine1-{}-{}-{}"_ctv>(source.expectedOldBundle, source.successorBundle, sourceID);
+      mothershipVirtualDatacenterPath(recoveryRoot, restoreName.c_str(), restoreDirectory);
+      mothershipVirtualDatacenterPath(activeDirectory, "local-checkpoint.bin", checkpointPath);
+      mothershipVirtualDatacenterPath(activeDirectory, "operation", sourceJournalPath);
+      if (active != expectedActive || !mothershipVDCReadLegacyBootstrapSourceRestore(restoreDirectory, restoredSource) ||
+          !mothershipVDCRead(checkpointPath, checkpointBytes, 32 * 1024 * 1024) ||
+          !prodigyComputeSHA256Hex(checkpointBytes, checkpointSHA, failure) ||
+          !BitseryEngine::deserializeSafe(checkpointBytes, checkpoint) ||
+          !prodigyComputeFileSHA256Hex(sourceJournalPath, sourceJournalSHA, failure))
+        return reject("completed inverse source restore does not exactly authorize the next legacy bootstrap");
+      restoredSourceDisposition = mothershipVDCLegacyBootstrapRestoreAdmission(
+          source, restoredSource, checkpoint, checkpointSHA, sourceJournalSHA);
+      if (restoredSourceDisposition == MothershipVDCLegacyBootstrapRestoreDisposition::reject)
+        return reject("completed inverse source restore does not exactly authorize the next legacy bootstrap");
+      restoredSourceBootstrap = true;
+      restoredSourceOperation = std::move(source);
+    }
+  }
   if (::mkdir(directory.c_str(), 0700) != 0 && errno != EEXIST) return reject("cannot create provider recovery operation");
   String operationPath = {}, stagedRoot = {}, installedRoot = {}, previousRoot = {}, runtimePath = {}, pidPath = {};
   mothershipVirtualDatacenterPath(directory, "operation", operationPath);
@@ -4762,11 +5101,59 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
     path.snprintf<"/proc/{itoa}/exe"_ctv>(process.pid);
     return mothershipVDCProcessMatches(process) && prodigyComputeFileSHA256Hex(path, observed, failure) && observed.equals(digest);
   };
+  auto retainedWorkersMatch = [&]() {
+    if (machineIndex == 0 || machineIndex > cluster.test.machineCount ||
+        operation.legacyWorkerBindings.size() + 1 != cluster.test.machineCount) return false;
+    String runtime = {};
+    if (operation.providerCgroup.size() < 9 || !mothershipVDCRead(runtimePath, runtime)) return false;
+    Vector<uint64_t> runtimePIDs;
+    const char *cursor = runtime.c_str(), *end = cursor + runtime.size();
+    while (cursor != end)
+    {
+      const char *lineEnd = std::find(cursor, end, '\n');
+      uint64_t pid = 0;
+      if (lineEnd == end || !mothershipVDCParseUnsigned(cursor, lineEnd, pid) ||
+          runtimePIDs.size() == cluster.test.machineCount) return false;
+      runtimePIDs.push_back(pid);
+      cursor = lineEnd + 1;
+    }
+    if (runtimePIDs.size() != cluster.test.machineCount || runtimePIDs[machineIndex - 1] != operation.worker.pid)
+      return false;
+    bytell_hash_set<uint128_t> uuids = {};
+    bytell_hash_set<uint32_t> indices = {};
+    bytell_hash_set<uint64_t> pids = {operation.worker.pid};
+    const String& bundle = boundSupersession ? operation.expectedIncompleteWorkerBundle : operation.expectedOldBundle;
+    const String& executable = boundSupersession ? operation.retainedWorkerExecutableSHA256 : operation.oldExecutable;
+    for (const auto& worker : operation.legacyWorkerBindings)
+    {
+      MothershipVDCLegacyWorkerBinding observed = {};
+      String root = {}, bundleDigest = {}, installedExecutable = {}, expectedCgroup = {}, cgroup = {}, leaf = {};
+      root.snprintf<"/proc/{itoa}/root/root/prodigy"_ctv>(worker.process.pid);
+      expectedCgroup.assign(operation.providerCgroup.data(), operation.providerCgroup.size() - 9);
+      leaf.snprintf<"machine{itoa}/prodigy-runtime\n"_ctv>(uint64_t(worker.machineIndex));
+      expectedCgroup.append(leaf);
+      if (worker.machineIndex == 0 || worker.machineIndex > cluster.test.machineCount ||
+          worker.machineIndex == machineIndex || worker.machineUUID == 0 ||
+          !indices.insert(worker.machineIndex).second || !uuids.insert(worker.machineUUID).second ||
+          runtimePIDs[worker.machineIndex - 1] != worker.process.pid || !pids.insert(worker.process.pid).second ||
+          !mothershipVDCReadProcessFile(worker.process.pid, "cgroup", cgroup) || cgroup != expectedCgroup ||
+          !executableMatches(worker.process, executable) ||
+          !fileDigest(root, "prodigy.bundle.tar.zst", bundleDigest) || bundleDigest != bundle ||
+          !fileDigest(root, "prodigy", installedExecutable) || installedExecutable != executable ||
+          !mothershipVDCReadCheckpointWorkerBinding(cluster.test.workspaceRoot, cluster.clusterUUID,
+              worker.machineIndex, worker.process, observed) ||
+          observed.machineUUID != worker.machineUUID ||
+          observed.transportCredentialSeedSHA256 != worker.transportCredentialSeedSHA256)
+        return false;
+    }
+    return true;
+  };
   auto save = [&]() { return mothershipVDCWriteRecovery(directory, operation, failure); };
   if (::access(operationPath.c_str(), F_OK) == 0)
   {
     if (mothershipVDCReadRecovery(directory, operation) == false || operation.clusterUUID != cluster.clusterUUID ||
         operation.machineIndex != machineIndex || operation.testOnlyFollowerReplacement != followerReplacement ||
+        operation.testOnlyLegacyBootstrap != legacyControllerBootstrap ||
         operation.expectedOldBundle.equals(expectedOldSHA) == false ||
         operation.expectedIncompleteWorkerBundle.equals(expectedIncompleteWorkerSHA) == false ||
         operation.successorBundle.equals(successorSHA) == false ||
@@ -4777,6 +5164,8 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
       return reject("provider recovery operation identity mismatch");
     if (followerReplacement && operation.version < 4 && operation.phase >= MothershipVDCRecoveryPhase::workerKilled)
       return reject("legacy follower recovery journal has no retained routing identities; cannot attest this retry");
+    if (boundSupersession && operation.version != 9 && operation.phase != MothershipVDCRecoveryPhase::complete)
+      return reject("older incomplete recovery journal lacks a frozen worker and authority proof");
   }
   else
   {
@@ -4786,6 +5175,18 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
     operation.expectedOldBundle = expectedOldSHA;
     operation.successorBundle = successorSHA;
     operation.expectedIncompleteWorkerBundle = expectedIncompleteWorkerSHA;
+    if (boundSupersession) operation.version = 9;
+    if (legacyControllerBootstrap)
+    {
+      operation.version = 8;
+      operation.testOnlyLegacyBootstrap = true;
+      if (restoredSourceBootstrap)
+      {
+        operation.sourceRestoreOperationID = restoredSource.restoreOperationID;
+        operation.restoredSourceOperationID = restoredSourceOperation.operationID;
+        operation.restoredSuccessorBundleSHA256 = restoredSource.successorBundleSHA256;
+      }
+    }
     if (followerReplacement)
     {
       operation.version = 3;
@@ -4828,6 +5229,17 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
         if (followerReplacement) operation.worker = operation.commissionedBrains[index - 1];
         else if (mothershipVDCReadProcess(worker, operation.worker) == false) return reject("selected worker identity unavailable");
       }
+      else if (checkpointedSupersession)
+      {
+        MothershipVDCProcessIdentity retained = {};
+        if (mothershipVDCReadProcess(worker, retained) == false)
+          return reject("legacy bootstrap retained worker identity unavailable");
+        MothershipVDCLegacyWorkerBinding binding = {};
+        if (!mothershipVDCReadCheckpointWorkerBinding(cluster.test.workspaceRoot, cluster.clusterUUID,
+                index, retained, binding))
+          return reject("legacy bootstrap worker transport credential binding is unavailable");
+        operation.legacyWorkerBindings.push_back(std::move(binding));
+      }
       cursor = end + 1;
     }
     if (cursor != terminal) return reject("retained worker inventory has unexpected entries");
@@ -4860,11 +5272,93 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
     if (fileDigest(installedRoot, "prodigy.bundle.tar.zst", installedDigest) == false || installedDigest.equals(expectedOldSHA) == false ||
         fileDigest(installedRoot, "prodigy", operation.oldExecutable) == false || executableMatches(operation.worker, operation.oldExecutable) == false)
       return reject("selected worker installed bundle or executable differs from expected old artifact");
-    // The existing installer validates/extracts the approved Discombobulator
-    // artifact into this operation's private staging root before any signal.
-    if (prodigyInstallBundleToRoot(bundlePath, stagedRoot, failure) == false ||
-        fileDigest(stagedRoot, "prodigy", operation.successorExecutable) == false) return false;
-    if (expectedIncompleteWorkerSHA.empty() == false)
+    if (restoredSourceBootstrap)
+    {
+      String liveBootSHA = {}, statePath = {}, secretsPath = {};
+      struct stat state = {}, secrets = {};
+      statePath.snprintf<"/proc/{itoa}/root/containers/prodigy.state"_ctv>(operation.worker.pid);
+      secretsPath = statePath; secretsPath.append(".secrets"_ctv);
+      if (!mothershipVDCSameProcess(operation.supervisor, restoredSource.adopter) ||
+          !mothershipVDCSameProcess(operation.worker, restoredSource.replacement) ||
+          !prodigyComputeFileSHA256Hex(bootPath, liveBootSHA, failure) ||
+          liveBootSHA != restoredSource.sourceBootSHA256 ||
+          ::stat(statePath.c_str(), &state) != 0 || ::stat(secretsPath.c_str(), &secrets) != 0 ||
+          uint64_t(state.st_dev) != restoredSource.stateDevice || uint64_t(state.st_ino) != restoredSource.stateInode ||
+          uint64_t(secrets.st_dev) != restoredSource.secretsDevice || uint64_t(secrets.st_ino) != restoredSource.secretsInode)
+        return reject("completed inverse source restore current Brain, boot, or durable stores differ from its receipt");
+      for (uint64_t index = 0; index < restoredSource.workerBindings.size(); ++index)
+      {
+        const auto& prior = restoredSource.workerBindings[index];
+        if (index >= operation.legacyWorkerBindings.size() ||
+            prior.machineIndex != operation.legacyWorkerBindings[index].machineIndex ||
+            prior.machineUUID != operation.legacyWorkerBindings[index].machineUUID ||
+            !mothershipVDCSameProcess(prior.process, operation.legacyWorkerBindings[index].process) ||
+            prior.transportCredentialSeedSHA256 != operation.legacyWorkerBindings[index].transportCredentialSeedSHA256)
+          return reject("completed inverse source restore worker transport bindings differ from its receipt");
+      }
+    }
+    ProdigyApprovedUpgradeBundle approvedTarget;
+    String expectedTargetExecutable = {};
+    if (checkpointedSupersession)
+    {
+      if (operation.legacyWorkerBindings.empty()) return reject("supersession has no retained workers");
+      const String& workerSourceSHA = boundSupersession ? expectedIncompleteWorkerSHA : expectedOldSHA;
+      String workerArchive = {};
+      workerArchive.snprintf<"/proc/{itoa}/root/root/prodigy/prodigy.bundle.tar.zst"_ctv>(
+          operation.legacyWorkerBindings.front().process.pid);
+      ProdigyApprovedUpgradeBundle approvedSource;
+      if (!prodigyApproveBundleUpgradeContract(workerArchive, approvedSource, failure) ||
+          approvedSource.bundleSHA256 != workerSourceSHA ||
+          !prodigyUpgradeVersionAtLeast(approvedSource.contract.binaryVersion,
+              ProdigyWorkerBundleTransitionBindingMinimumVersion) ||
+          !prodigyApproveBundleUpgradeContract(bundlePath, approvedTarget, failure) ||
+          approvedTarget.bundleSHA256 != successorSHA ||
+          !prodigyUpgradeVersionAtLeast(approvedTarget.contract.binaryVersion,
+              ProdigyAuthenticatedSupersessionCheckpointMinimumVersion) ||
+          !prodigyValidateSameClusterUpgradeTarget(approvedTarget, approvedSource.contract.architecture,
+              cluster.clusterUUID, failure))
+        return reject("supersession requires exact protected source and frozen-checkpoint successor releases");
+      const MothershipUpgradeIdentity sourceIdentity = {
+          approvedSource.contract.releaseID, approvedSource.envelope.contractSHA256,
+          approvedSource.envelope.prodigySHA256, approvedSource.envelope.mothershipSHA256};
+      ProdigyRuntimeBPFDelta delta = {};
+      if (!mothershipUpgradeDeclaredSource(approvedTarget.contract, sourceIdentity) ||
+          !prodigyClassifySameClusterRuntimeBPFDelta(approvedSource, approvedTarget, delta, failure) ||
+          !delta.empty())
+        return reject("supersession must declare the exact worker source and preserve packet objects");
+      if (expectedOldSHA != workerSourceSHA)
+      {
+        String controllerArchive = {};
+        mothershipVirtualDatacenterPath(installedRoot, "prodigy.bundle.tar.zst", controllerArchive);
+        ProdigyApprovedUpgradeBundle controllerSource;
+        if (!prodigyApproveBundleUpgradeContract(controllerArchive, controllerSource, failure) ||
+            controllerSource.bundleSHA256 != expectedOldSHA ||
+            controllerSource.envelope.prodigySHA256 != operation.oldExecutable ||
+            controllerSource.contract.architecture != approvedTarget.contract.architecture)
+          return reject("supersession cannot verify the distinct controller source artifact");
+        const MothershipUpgradeIdentity controllerIdentity = {
+            controllerSource.contract.releaseID, controllerSource.envelope.contractSHA256,
+            controllerSource.envelope.prodigySHA256, controllerSource.envelope.mothershipSHA256};
+        if (!mothershipUpgradeDeclaredSource(approvedTarget.contract, controllerIdentity) ||
+            !prodigyClassifySameClusterRuntimeBPFDelta(controllerSource, approvedTarget, delta, failure) ||
+            !delta.empty())
+          return reject("supersession must also declare the controller source and preserve its packet objects");
+      }
+      else if (approvedSource.envelope.prodigySHA256 != operation.oldExecutable)
+        return reject("installed controller executable differs from the approved worker source archive");
+      if (boundSupersession) operation.retainedWorkerExecutableSHA256 = approvedSource.envelope.prodigySHA256;
+      expectedTargetExecutable = approvedTarget.envelope.prodigySHA256;
+    }
+    if (checkpointedSupersession && !retainedWorkersMatch())
+      return reject("checkpoint recovery worker artifacts, processes or credential seeds differ");
+    String stagedDigest = {};
+    if (!prodigyInstallBundleToRoot(bundlePath, stagedRoot, failure) ||
+        !fileDigest(stagedRoot, "prodigy", operation.successorExecutable) ||
+        !fileDigest(stagedRoot, "prodigy.bundle.tar.zst", stagedDigest) ||
+        stagedDigest != successorSHA ||
+        (checkpointedSupersession && operation.successorExecutable != expectedTargetExecutable))
+      return reject("staged recovery artifact differs from the approved bundle");
+    if (checkpointedSupersession)
     {
       String originalBoot = {}, successorBoot = {};
       if (mothershipVDCRead(bootPath, originalBoot) == false ||
@@ -4897,6 +5391,31 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
         return reject("commissioned Brain identity changed before retained follower handoff");
     }
   }
+  if (legacyControllerBootstrap && operation.version == 5)
+  {
+    // V5 never bound a worker UUID to its exact process. It may not advance,
+    // but a precommit retry must still restore the stopped source rather than
+    // strand the provider behind a journal that the safer binary refuses.
+    if (operation.phase >= MothershipVDCRecoveryPhase::committed)
+      return reject("v5 legacy bootstrap journal cannot advance irreversibly");
+    if (operation.adopter.pid > 1 && mothershipVDCProcessMatches(operation.adopter))
+      (void)mothershipVDCSignal(operation.adopter, SIGKILL);
+    auto resumeV5Source = [&](const MothershipVDCProcessIdentity& process) {
+      char state = 0;
+      if (!mothershipVDCProcessMatches(process, &state)) return false;
+      if ((state == 'T' || state == 't') && !mothershipVDCSignal(process, SIGCONT)) return false;
+      for (unsigned attempt = 0; attempt < 100; ++attempt)
+      {
+        if (!mothershipVDCProcessMatches(process, &state)) return false;
+        if (state != 'T' && state != 't') return true;
+        ::usleep(10000);
+      }
+      return false;
+    };
+    if (!resumeV5Source(operation.worker) || !resumeV5Source(operation.supervisor))
+      return reject("v5 legacy bootstrap journal lacks pairwise proof and its source could not be restored");
+    return reject("v5 legacy bootstrap journal lacks pairwise proof; source serving state restored");
+  }
   if (refusedWorker.pid > 1 &&
       (operation.phase != MothershipVDCRecoveryPhase::accepted ||
        mothershipVDCSameProcess(operation.worker, refusedWorker) == false ||
@@ -4921,6 +5440,9 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
       }
     }
   } rollback {operation};
+  if (checkpointedSupersession && operation.phase < MothershipVDCRecoveryPhase::committed &&
+      !retainedWorkersMatch())
+    return reject("checkpoint recovery worker identity changed before controller handoff");
   auto waitStopped = [&](const MothershipVDCProcessIdentity& process) {
     for (unsigned i = 0; i < 100; ++i) {
       char state = 0;
@@ -4943,15 +5465,17 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
     if (mothershipVDCReadProcessFile(operation.supervisor.pid, "cgroup", currentCgroup) == false || currentCgroup.equals(operation.providerCgroup) == false ||
         executableMatches(operation.worker, operation.oldExecutable) == false)
       return reject("retained process identity changed before provider handoff");
-    if (expectedIncompleteWorkerSHA.empty() == false || followerReplacement)
+    if (checkpointedSupersession && !retainedWorkersMatch())
+      return reject("checkpoint recovery worker cohort changed while the provider was frozen");
+    if (checkpointedSupersession || followerReplacement)
     {
       String observedBootSHA = {};
       if (prodigyComputeFileSHA256Hex(bootPath, observedBootSHA, failure) == false || observedBootSHA.equals(operation.previousBootSHA256) == false)
         return reject("retained Brain boot identity changed before provider handoff");
     }
-    if (expectedIncompleteWorkerSHA.empty() == false)
+    if (checkpointedSupersession)
     {
-      if (mothershipVDCCaptureLocalCheckpoint(operation, directory, failure) == false || save() == false) return false;
+      if (mothershipVDCCaptureLocalCheckpoint(operation, cluster.test.workspaceRoot, directory, failure) == false || save() == false) return false;
     }
     String readyPath = {}; mothershipVirtualDatacenterPath(directory, "ready", readyPath);
     auto readReady = [&]() {
@@ -5071,6 +5595,19 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
     }
     operation.phase = MothershipVDCRecoveryPhase::ready;
     if (save() == false || mothershipVDCProcessMatches(operation.supervisor) == false || mothershipVDCProcessMatches(operation.adopter) == false) return false;
+    if (checkpointedSupersession)
+    {
+      String archive = {}, executable = {}, boot = {}, successorBootPath = {}, sourceArchive = {}, sourceBoot = {};
+      mothershipVirtualDatacenterPath(directory, "successor-boot.json", successorBootPath);
+      if (!mothershipVDCWaitStopped(operation.worker) || !retainedWorkersMatch() ||
+          !executableMatches(operation.worker, operation.oldExecutable) ||
+          !fileDigest(installedRoot, "prodigy.bundle.tar.zst", sourceArchive) || sourceArchive != operation.expectedOldBundle ||
+          !prodigyComputeFileSHA256Hex(bootPath, sourceBoot, failure) || sourceBoot != operation.previousBootSHA256 ||
+          !fileDigest(stagedRoot, "prodigy.bundle.tar.zst", archive) || archive != operation.successorBundle ||
+          !fileDigest(stagedRoot, "prodigy", executable) || executable != operation.successorExecutable ||
+          !prodigyComputeFileSHA256Hex(successorBootPath, boot, failure) || boot != operation.successorBootSHA256)
+        return reject("checkpoint, staged artifact or retained worker identity changed before commitment");
+    }
     operation.phase = MothershipVDCRecoveryPhase::committed;
     if (save() == false) { operation.phase = MothershipVDCRecoveryPhase::ready; return false; }
   }
@@ -5138,7 +5675,7 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
   }
   if (operation.phase == MothershipVDCRecoveryPhase::rootInstalled)
   {
-    if (expectedIncompleteWorkerSHA.empty() == false)
+    if (checkpointedSupersession)
     {
       String currentSHA = {}, stagedBoot = {}, stagedSHA = {}, stagedPath = {};
       mothershipVirtualDatacenterPath(directory, "successor-boot.json", stagedPath);
@@ -5158,7 +5695,7 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
   }
   if (operation.phase == MothershipVDCRecoveryPhase::launchRequested)
   {
-    if (expectedIncompleteWorkerSHA.empty() == false)
+    if (checkpointedSupersession)
     {
       String observedBootSHA = {};
       if (prodigyComputeFileSHA256Hex(bootPath, observedBootSHA, failure) == false || observedBootSHA.equals(operation.successorBootSHA256) == false)
@@ -5192,6 +5729,828 @@ static bool mothershipRecoverVirtualDatacenterBundle(const MothershipProdigyClus
   operation.phase = MothershipVDCRecoveryPhase::complete;
   if (save() == false || mothershipVDCDurableWrite(directory, "complete", directoryName, failure) == false) return false;
   if (completedOperationID) *completedOperationID = operation.operationID;
+  if (failure) failure->clear();
+  return true;
+}
+
+// The inverse legacy-controller transaction may proceed only while the failed
+// successor has not consumed either half of the one-shot authority receipt.
+// Open only private copies of the stopped worker's paired stores; this helper
+// never writes the live database.
+static bool mothershipVDCProveLegacyBootstrapNonConsumption(
+    const MothershipVDCBundleRecovery& sourceOperation,
+    const MothershipVDCProcessIdentity& worker,
+    const String& sourceDirectory,
+    const String& restoreDirectory,
+    MothershipVDCLegacyBootstrapSourceRestore& restore,
+    String *failure)
+{
+  auto reject = [&](const char *message) { if (failure) failure->assign(message); return false; };
+  char workerState = 0;
+  if ((sourceOperation.version != 6 && sourceOperation.version != 7 && sourceOperation.version != 8) ||
+      !sourceOperation.testOnlyLegacyBootstrap ||
+      sourceOperation.phase != MothershipVDCRecoveryPhase::complete ||
+      sourceOperation.legacyWorkerBindings.empty() ||
+      !mothershipVDCProcessMatches(worker, &workerState) ||
+      (workerState != 'T' && workerState != 't'))
+    return reject("legacy source restore requires the exact stopped failed successor");
+
+  String checkpointPath = {}, checkpointBytes = {}, checkpointSHA = {};
+  mothershipVirtualDatacenterPath(sourceDirectory, "local-checkpoint.bin", checkpointPath);
+  ProdigyLegacyControllerBootstrapCheckpoint checkpoint = {};
+  if (!mothershipVDCRead(checkpointPath, checkpointBytes, 32 * 1024 * 1024) ||
+      !prodigyComputeSHA256Hex(checkpointBytes, checkpointSHA, failure) ||
+      checkpointSHA != sourceOperation.legacyCheckpointSHA256 ||
+      !BitseryEngine::deserializeSafe(checkpointBytes, checkpoint))
+    return reject("legacy source restore checkpoint identity is invalid");
+  const String& checkpointAuthoritySHA =
+      prodigyLegacyControllerBootstrapSourceAuthoritySHA256(checkpoint);
+  const bool rawAuthorityProtocol = sourceOperation.version == 8;
+  if (checkpoint.protocolVersion < 1 ||
+      checkpoint.protocolVersion > ProdigyLegacyControllerBootstrapCheckpoint::version ||
+      checkpoint.sourceBundleSHA256 != sourceOperation.expectedOldBundle ||
+      !prodigyIsSHA256HexDigest(checkpointAuthoritySHA) ||
+      (rawAuthorityProtocol &&
+       (checkpoint.protocolVersion != 3 || !checkpoint.sourceSnapshotSHA256.empty() ||
+        checkpointAuthoritySHA != sourceOperation.legacySourceAuthorityRecordsSHA256 ||
+        !sourceOperation.legacySourceSnapshotSHA256.empty())) ||
+      (!rawAuthorityProtocol &&
+       (checkpoint.protocolVersion > 2 || !checkpoint.sourceAuthorityRecordsSHA256.empty() ||
+        checkpoint.sourceSnapshotSHA256 != sourceOperation.legacySourceSnapshotSHA256 ||
+        !sourceOperation.legacySourceAuthorityRecordsSHA256.empty())) ||
+      checkpoint.masterAuthorityGeneration == 0 || checkpoint.local.machineUUID == 0 ||
+      checkpoint.local.datacenterFragment == 0 || checkpoint.local.machineFragment == 0 ||
+      checkpoint.local.machineFragment > 0xffffff || checkpoint.workerMachineUUIDs.empty() ||
+      !std::is_sorted(checkpoint.workerMachineUUIDs.begin(), checkpoint.workerMachineUUIDs.end()))
+    return reject("legacy source restore checkpoint identity is invalid");
+
+  const bool restoredBootstrap = sourceOperation.version == 7 ||
+      (sourceOperation.version == 8 && sourceOperation.sourceRestoreOperationID != 0);
+  if (checkpoint.protocolVersion >= 2 &&
+      ((checkpoint.sourceRestoreOperationID == 0) != (checkpoint.restoredSourceOperationID == 0)))
+    return reject("legacy source restore checkpoint inverse-restore authorization is incomplete");
+  if (sourceOperation.version == 8 && !restoredBootstrap &&
+      (checkpoint.sourceRestoreOperationID != 0 || checkpoint.restoredSourceOperationID != 0 ||
+       !checkpoint.restoredSuccessorBundleSHA256.empty() ||
+       sourceOperation.restoredSourceOperationID != 0 ||
+       !sourceOperation.restoredSuccessorBundleSHA256.empty()))
+    return reject("legacy source restore checkpoint has unexpected inverse-restore authorization");
+  if (restoredBootstrap &&
+      (checkpoint.protocolVersion != (sourceOperation.version == 8 ? 3 : 2) ||
+       checkpoint.sourceRestoreOperationID == 0 ||
+       checkpoint.restoredSourceOperationID == 0 ||
+       checkpoint.sourceRestoreOperationID == checkpoint.restoredSourceOperationID ||
+       checkpoint.sourceRestoreOperationID != sourceOperation.sourceRestoreOperationID ||
+       checkpoint.restoredSourceOperationID != sourceOperation.restoredSourceOperationID ||
+       checkpoint.restoredSuccessorBundleSHA256 != sourceOperation.restoredSuccessorBundleSHA256 ||
+       !prodigyIsSHA256HexDigest(checkpoint.restoredSuccessorBundleSHA256) ||
+       checkpoint.restoredSuccessorBundleSHA256 == sourceOperation.expectedOldBundle))
+    return reject("legacy source restore checkpoint inverse-restore authorization is invalid");
+
+  String statePath = {}, secretsPath = {};
+  statePath.snprintf<"/proc/{itoa}/root/containers/prodigy.state"_ctv>(worker.pid);
+  secretsPath = statePath; secretsPath.append(".secrets"_ctv);
+  struct stat stateBefore = {}, secretsBefore = {}, stateAfter = {}, secretsAfter = {};
+  if (::lstat(statePath.c_str(), &stateBefore) != 0 || ::lstat(secretsPath.c_str(), &secretsBefore) != 0 ||
+      !S_ISDIR(stateBefore.st_mode) || !S_ISDIR(secretsBefore.st_mode))
+    return reject("legacy source restore durable store pair is unavailable");
+
+  uint64_t nonce = Random::generateNumberWithNBits<64, uint64_t>();
+  String copy = {}, copySecrets = {};
+  copy.snprintf<"{}/no-consumption-state-{itoa}"_ctv>(restoreDirectory, nonce);
+  copySecrets = copy; copySecrets.append(".secrets"_ctv);
+  struct RemoveCopies {
+    String primary, secrets;
+    ~RemoveCopies() {
+      std::error_code error;
+      std::filesystem::remove_all(primary.c_str(), error);
+      std::filesystem::remove_all(secrets.c_str(), error);
+    }
+  } cleanup {copy, copySecrets};
+  if (!mothershipVDCCopyPrivateStateTree(statePath, copy, failure) ||
+      !mothershipVDCCopyPrivateStateTree(secretsPath, copySecrets, failure))
+    return reject("legacy source restore could not copy both stopped durable stores");
+
+  ProdigyPersistentLocalBrainState local = {};
+  ProdigyPersistentBrainSnapshot snapshot = {};
+  ProdigyPersistentConsumedBootstrapBundleSupersessionReceipt consumed = {};
+  ProdigyPersistentLegacyControllerBootstrapConsumptionWitness witness = {};
+  String loadFailure = {}, authorityRecordsSHA = {};
+  ProdigyPersistentStateStore store(copy);
+  bool valid = store.loadLocalBrainState(local, &loadFailure) &&
+      store.loadBrainSnapshot(snapshot, &loadFailure);
+  if (valid && rawAuthorityProtocol)
+    valid = store.brainSnapshotAuthorityRecordsSHA256(authorityRecordsSHA, &loadFailure);
+  if (valid)
+  {
+    loadFailure.clear();
+    if (store.loadConsumedBootstrapBundleSupersessionReceipt(consumed, &loadFailure) ||
+        loadFailure != "record not found"_ctv)
+    {
+      valid = false;
+      if (loadFailure.empty()) loadFailure.assign("consumed bootstrap receipt is present"_ctv);
+    }
+  }
+  if (valid)
+  {
+    loadFailure.clear();
+    if (store.loadLegacyControllerBootstrapConsumptionWitness(witness, &loadFailure) ||
+        loadFailure != "record not found"_ctv)
+    {
+      valid = false;
+      if (loadFailure.empty()) loadFailure.assign("legacy bootstrap consumption witness is present"_ctv);
+    }
+  }
+  store.close();
+  if (!valid)
+  {
+    if (failure) {
+      failure->assign("legacy source restore cannot prove unconsumed authority: "_ctv);
+      failure->append(loadFailure);
+    }
+    return false;
+  }
+
+  String snapshotBytes = {}, snapshotSHA = {};
+  if (!rawAuthorityProtocol)
+  {
+    BitseryEngine::serialize(snapshotBytes, snapshot);
+    if (!prodigyComputeSHA256Hex(snapshotBytes, snapshotSHA, failure)) return false;
+  }
+  if ((rawAuthorityProtocol && authorityRecordsSHA != checkpointAuthoritySHA) ||
+      (!rawAuthorityProtocol && snapshotSHA != checkpointAuthoritySHA) ||
+      local.ownerClusterUUID != sourceOperation.clusterUUID ||
+      local.uuid != checkpoint.local.machineUUID ||
+      snapshot.brainConfig.clusterUUID != sourceOperation.clusterUUID ||
+      snapshot.brainConfig.datacenterFragment != checkpoint.local.datacenterFragment ||
+      snapshot.masterAuthority.runtimeState.generation != checkpoint.masterAuthorityGeneration ||
+      snapshot.masterAuthority.runtimeState.updateSelf.active() ||
+      clusterTopologyBrainCount(snapshot.topology) != 1)
+    return reject("legacy source restore durable authority differs from the fenced source checkpoint");
+
+  bytell_hash_set<uint128_t> topologyWorkers = {};
+  Vector<uint128_t> workerUUIDs = {};
+  bool sawLocalBrain = false;
+  for (const ClusterMachine& machine : snapshot.topology.machines)
+  {
+    if (machine.isBrain)
+    {
+      if (sawLocalBrain || machine.uuid != local.uuid)
+        return reject("legacy source restore topology has a different Brain authority");
+      sawLocalBrain = true;
+      continue;
+    }
+    if (machine.uuid == 0 || machine.uuid == local.uuid || !topologyWorkers.insert(machine.uuid).second)
+      return reject("legacy source restore topology has an invalid worker cohort");
+    workerUUIDs.push_back(machine.uuid);
+  }
+  std::sort(workerUUIDs.begin(), workerUUIDs.end());
+  Vector<uint128_t> boundUUIDs = {};
+  for (const auto& binding : sourceOperation.legacyWorkerBindings) boundUUIDs.push_back(binding.machineUUID);
+  std::sort(boundUUIDs.begin(), boundUUIDs.end());
+  if (!sawLocalBrain || workerUUIDs != checkpoint.workerMachineUUIDs || workerUUIDs != boundUUIDs)
+    return reject("legacy source restore worker topology differs from the retained v6 bindings");
+
+  if (!mothershipVDCProcessMatches(worker, &workerState) ||
+      (workerState != 'T' && workerState != 't') ||
+      ::lstat(statePath.c_str(), &stateAfter) != 0 || ::lstat(secretsPath.c_str(), &secretsAfter) != 0 ||
+      stateBefore.st_dev != stateAfter.st_dev || stateBefore.st_ino != stateAfter.st_ino ||
+      secretsBefore.st_dev != secretsAfter.st_dev || secretsBefore.st_ino != secretsAfter.st_ino)
+    return reject("legacy source restore durable stores changed during the stopped proof");
+
+  restore.checkpointSHA256 = checkpointSHA;
+  restore.protocolVersion = rawAuthorityProtocol ? 2 : 1;
+  restore.noConsumptionSnapshotSHA256 = rawAuthorityProtocol ? String{} : snapshotSHA;
+  restore.noConsumptionAuthorityRecordsSHA256 = rawAuthorityProtocol ? authorityRecordsSHA : String{};
+  restore.noConsumptionAuthorityGeneration = snapshot.masterAuthority.runtimeState.generation;
+  restore.stateDevice = uint64_t(stateBefore.st_dev);
+  restore.stateInode = uint64_t(stateBefore.st_ino);
+  restore.secretsDevice = uint64_t(secretsBefore.st_dev);
+  restore.secretsInode = uint64_t(secretsBefore.st_ino);
+  if (failure) failure->clear();
+  return true;
+}
+
+static bool mothershipRestoreVirtualDatacenterLegacyControllerSource(
+    const MothershipProdigyCluster& cluster,
+    const String& sourceName,
+    const String& sourceDirectory,
+    const MothershipVDCBundleRecovery& sourceOperation,
+    const String& sourceJournalSHA256,
+    MothershipVDCLegacyBootstrapSourceRestore *completedRestore,
+    String *failure)
+{
+  auto reject = [&](const char *message) { if (failure) failure->assign(message); return false; };
+  if (cluster.deploymentMode != MothershipClusterDeploymentMode::test || cluster.nBrains != 1 ||
+      cluster.test.machineCount < 2 || cluster.test.spareMachineCount != 0 ||
+      (sourceOperation.version != 6 && sourceOperation.version != 7 && sourceOperation.version != 8) ||
+      !sourceOperation.testOnlyLegacyBootstrap ||
+      sourceOperation.phase != MothershipVDCRecoveryPhase::complete || sourceOperation.machineIndex != 1 ||
+      sourceOperation.clusterUUID != cluster.clusterUUID || sourceOperation.operationID == 0 ||
+      sourceOperation.legacyWorkerBindings.size() + 1 != cluster.test.machineCount ||
+      !prodigyIsSHA256HexDigest(sourceJournalSHA256))
+    return reject("legacy source restore requires one exact completed typed test bootstrap");
+
+  String recoveryRoot = {}, lockPath = {};
+  mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, "virtual-datacenter.recovery", recoveryRoot);
+  mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, "virtual-datacenter.recovery.lock", lockPath);
+  struct CloseFD { int fd = -1; ~CloseFD() { if (fd >= 0) ::close(fd); } } lock;
+  lock.fd = ::open(lockPath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX | LOCK_NB) != 0)
+    return reject("another provider recovery owns the workspace");
+
+  String sourceID = {}, restoreName = {}, restoreDirectory = {};
+  sourceID.assignItoh(sourceOperation.operationID);
+  restoreName.snprintf<"legacy-restore-machine1-{}-{}-{}"_ctv>(
+      sourceOperation.expectedOldBundle, sourceOperation.successorBundle, sourceID);
+  mothershipVirtualDatacenterPath(recoveryRoot, restoreName.c_str(), restoreDirectory);
+  if (::mkdir(restoreDirectory.c_str(), 0700) != 0 && errno != EEXIST)
+    return reject("cannot create legacy source restore operation");
+  if (!mothershipVDCPrivateDirectory(restoreDirectory))
+    return reject("legacy source restore operation directory is unsafe");
+
+  String activePath = {}, active = {};
+  mothershipVirtualDatacenterPath(recoveryRoot, "active", activePath);
+  if (!mothershipVDCRead(activePath, active) ||
+      (active != sourceName && active != restoreName))
+    return reject("legacy source restore active recovery identity differs from its immutable source");
+
+  String installedRoot = {}, previousRoot = {}, runtimePath = {}, pidPath = {}, identityPath = {};
+  String bootDirectory = {}, bootPath = {}, sourceBootPath = {};
+  installedRoot.snprintf<"{}/machines/1/root/prodigy"_ctv>(cluster.test.workspaceRoot);
+  mothershipVirtualDatacenterPath(sourceDirectory, "previous-root", previousRoot);
+  mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, mothershipVirtualDatacenterRuntimeFilename, runtimePath);
+  mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, mothershipVirtualDatacenterPIDFilename, pidPath);
+  mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, "virtual-datacenter.identity", identityPath);
+  mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, "boot", bootDirectory);
+  mothershipVirtualDatacenterPath(bootDirectory, "1.json", bootPath);
+  mothershipVirtualDatacenterPath(sourceDirectory, "previous-boot.json", sourceBootPath);
+
+  auto fileDigest = [&](const String& root, const char *name, String& digest) {
+    String path = {};
+    mothershipVirtualDatacenterPath(root, name, path);
+    return prodigyComputeFileSHA256Hex(path, digest, failure);
+  };
+  auto executableMatches = [&](const MothershipVDCProcessIdentity& process, const String& digest) {
+    String path = {}, observed = {};
+    path.snprintf<"/proc/{itoa}/exe"_ctv>(process.pid);
+    return mothershipVDCProcessMatches(process) &&
+        prodigyComputeFileSHA256Hex(path, observed, failure) && observed == digest;
+  };
+  auto readRuntime = [&](Vector<MothershipVDCProcessIdentity>& processes) {
+    String runtime = {};
+    if (!mothershipVDCRead(runtimePath, runtime, 1024 * 1024)) return false;
+    processes.clear();
+    const char *cursor = runtime.c_str(), *terminal = cursor + runtime.size();
+    for (uint32_t index = 1; index <= cluster.test.machineCount; ++index)
+    {
+      const char *end = cursor;
+      while (end != terminal && *end != '\n') ++end;
+      uint64_t pid = 0;
+      MothershipVDCProcessIdentity process = {};
+      if (end == terminal || !mothershipVDCParseUnsigned(cursor, end, pid) || pid < 2 ||
+          !mothershipVDCReadProcess(pid, process)) return false;
+      processes.push_back(process);
+      cursor = end + 1;
+    }
+    return cursor == terminal;
+  };
+  auto retainedWorkersMatch = [&](const Vector<MothershipVDCProcessIdentity>& processes) {
+    if (processes.size() != cluster.test.machineCount) return false;
+    for (uint64_t i = 0; i < sourceOperation.legacyWorkerBindings.size(); ++i)
+    {
+      const auto& expected = sourceOperation.legacyWorkerBindings[i];
+      if (expected.machineIndex < 2 || expected.machineIndex > processes.size() ||
+          !mothershipVDCSameProcess(processes[expected.machineIndex - 1], expected.process) ||
+          !executableMatches(expected.process, sourceOperation.oldExecutable)) return false;
+      MothershipVDCLegacyWorkerBinding observed = {};
+      if (!mothershipVDCReadCheckpointWorkerBinding(cluster.test.workspaceRoot, cluster.clusterUUID,
+              expected.machineIndex, expected.process, observed) ||
+          observed.machineUUID != expected.machineUUID ||
+          observed.transportCredentialSeedSHA256 != expected.transportCredentialSeedSHA256) return false;
+      String root = {}, bundle = {}, executable = {};
+      root.snprintf<"{}/machines/{itoa}/root/prodigy"_ctv>(cluster.test.workspaceRoot, uint64_t(expected.machineIndex));
+      if (!fileDigest(root, "prodigy.bundle.tar.zst", bundle) || bundle != sourceOperation.expectedOldBundle ||
+          !fileDigest(root, "prodigy", executable) || executable != sourceOperation.oldExecutable) return false;
+    }
+    return true;
+  };
+  auto retainedWorkerProcessesMatch = [&](const Vector<MothershipVDCProcessIdentity>& processes) {
+    if (processes.size() != cluster.test.machineCount) return false;
+    for (const auto& expected : sourceOperation.legacyWorkerBindings)
+      if (expected.machineIndex < 2 || expected.machineIndex > processes.size() ||
+          !mothershipVDCSameProcess(processes[expected.machineIndex - 1], expected.process)) return false;
+    return true;
+  };
+
+  MothershipVDCLegacyBootstrapSourceRestore restore = {};
+  String restoreOperationPath = {};
+  mothershipVirtualDatacenterPath(restoreDirectory, "source-restore.operation", restoreOperationPath);
+  struct stat restoreOperationMetadata = {};
+  const int restoreStatResult = ::lstat(restoreOperationPath.c_str(), &restoreOperationMetadata);
+  if (restoreStatResult != 0 && errno != ENOENT)
+    return reject("legacy source restore journal path cannot be inspected");
+  const bool restoreFileExists = restoreStatResult == 0;
+  if (restoreFileExists && (!S_ISREG(restoreOperationMetadata.st_mode) || S_ISLNK(restoreOperationMetadata.st_mode)))
+    return reject("legacy source restore journal path is unsafe");
+  const bool restoreExists = mothershipVDCReadLegacyBootstrapSourceRestore(restoreDirectory, restore);
+  if (restoreFileExists && !restoreExists)
+    return reject("legacy source restore journal exists but is malformed; refusing replacement");
+  if (restoreExists && (restore.clusterUUID != cluster.clusterUUID ||
+      restore.sourceOperationID != sourceOperation.operationID ||
+      restore.sourceJournalSHA256 != sourceJournalSHA256 ||
+      restore.sourceBundleSHA256 != sourceOperation.expectedOldBundle ||
+      restore.successorBundleSHA256 != sourceOperation.successorBundle ||
+      restore.protocolVersion != (sourceOperation.version == 8 ? 2 : 1)))
+    return reject("legacy source restore durable identity differs from its immutable source");
+
+  if (restoreExists && restore.phase == MothershipVDCLegacyBootstrapSourceRestorePhase::complete)
+  {
+    if (active != sourceName && !mothershipVDCDurableWrite(recoveryRoot, "active", sourceName, failure)) return false;
+    if (completedRestore) *completedRestore = restore;
+    if (failure) failure->clear();
+    return true;
+  }
+
+  auto save = [&]() { return mothershipVDCWriteLegacyBootstrapSourceRestore(restoreDirectory, restore, failure); };
+  String selected = {}; selected.assignItoa(1);
+  if (!mothershipVDCDurableWrite(restoreDirectory, "selected-machine", selected, failure)) return false;
+
+  // Until commit, the exact failed successor and provider are protected by
+  // independent watchdogs. A controller exit resumes both instead of leaving
+  // the private VDC silently stopped.
+  std::unique_ptr<MothershipVDCProcessResumeGuard> workerGuard;
+  std::unique_ptr<MothershipVDCProcessResumeGuard> providerGuard;
+  if (!restoreExists || restore.phase < MothershipVDCLegacyBootstrapSourceRestorePhase::committed)
+  {
+    struct PrecommitAdopterCleanup {
+      MothershipVDCLegacyBootstrapSourceRestore& restore;
+      bool committed = false;
+      ~PrecommitAdopterCleanup() {
+        if (!committed && restore.adopter.pid > 1 && mothershipVDCProcessMatches(restore.adopter))
+          (void)mothershipVDCSignal(restore.adopter, SIGKILL);
+      }
+    } precommitCleanup {restore};
+    uint64_t providerPID = 0, runtimeIdentity = 0;
+    MothershipVDCProcessIdentity provider = {};
+    Vector<String> arguments = {};
+    String canonical[12] = {}, providerCgroup = {};
+    if (!mothershipVDCReadNumber(pidPath, providerPID) ||
+        !mothershipVDCReadProcess(providerPID, provider) ||
+        !mothershipVDCSameProcess(provider, sourceOperation.adopter) ||
+        !mothershipVDCReadNumber(identityPath, runtimeIdentity) || runtimeIdentity != sourceOperation.runtimeIdentity ||
+        !mothershipVDCReadArguments(providerPID, arguments) ||
+        !mothershipVDCProviderArguments(arguments, cluster.test.workspaceRoot, runtimeIdentity, canonical) ||
+        !mothershipVDCReadProcessFile(providerPID, "cgroup", providerCgroup) ||
+        providerCgroup != sourceOperation.providerCgroup)
+      return reject("legacy source restore provider no longer matches the completed source operation");
+    for (uint64_t i = 0; i < 12; ++i)
+      if (canonical[i] != sourceOperation.providerArguments[i])
+        return reject("legacy source restore provider arguments differ from the completed source operation");
+
+    String installedBundle = {}, installedExecutable = {};
+    if (!fileDigest(installedRoot, "prodigy.bundle.tar.zst", installedBundle) ||
+        installedBundle != sourceOperation.successorBundle ||
+        !fileDigest(installedRoot, "prodigy", installedExecutable) ||
+        installedExecutable != sourceOperation.successorExecutable)
+      return reject("legacy source restore failed successor root identity changed before admission");
+    String liveBootSHA = {};
+    if (!prodigyComputeFileSHA256Hex(bootPath, liveBootSHA, failure) ||
+        liveBootSHA != sourceOperation.successorBootSHA256)
+      return reject("legacy source restore failed successor boot identity changed before admission");
+    if (!mothershipVDCProcessMatches(sourceOperation.replacement))
+      return reject("legacy source restore requires the recorded successor to prove nonconsumption");
+
+    Vector<MothershipVDCProcessIdentity> processes = {};
+    MothershipVDCProcessIdentity worker = {};
+    String workerCgroup = {};
+    bool frozenWorker = false;
+    for (unsigned attempt = 0; attempt < 300 && !frozenWorker; ++attempt)
+    {
+      processes.clear();
+      if (!readRuntime(processes) || !retainedWorkerProcessesMatch(processes)) { ::usleep(10000); continue; }
+      worker = processes[0];
+      String candidateCgroup = {};
+      if (!mothershipVDCSameProcess(worker, sourceOperation.replacement) ||
+          worker.networkNamespace != sourceOperation.worker.networkNamespace ||
+          !mothershipVDCReadProcessFile(worker.pid, "cgroup", candidateCgroup) ||
+          candidateCgroup != sourceOperation.workerCgroup) { ::usleep(10000); continue; }
+      auto guard = std::make_unique<MothershipVDCProcessResumeGuard>(worker);
+      String freezeFailure = {};
+      if (!guard->freeze(&freezeFailure)) { ::usleep(10000); continue; }
+      Vector<MothershipVDCProcessIdentity> stoppedProcesses = {};
+      char state = 0;
+      if (readRuntime(stoppedProcesses) && retainedWorkerProcessesMatch(stoppedProcesses) &&
+          mothershipVDCSameProcess(stoppedProcesses[0], worker) &&
+          mothershipVDCProcessMatches(worker, &state) && (state == 'T' || state == 't') &&
+          executableMatches(worker, sourceOperation.successorExecutable))
+      {
+        workerGuard = std::move(guard);
+        workerCgroup = std::move(candidateCgroup);
+        frozenWorker = true;
+      }
+    }
+    if (!frozenWorker) return reject("legacy source restore could not bind and stop the volatile failed successor");
+
+    providerGuard = std::make_unique<MothershipVDCProcessResumeGuard>(provider);
+    if (!providerGuard->freeze(failure)) return false;
+    Vector<MothershipVDCProcessIdentity> frozenProcesses = {};
+    if (!readRuntime(frozenProcesses) || !retainedWorkersMatch(frozenProcesses) ||
+        !mothershipVDCSameProcess(frozenProcesses[0], worker))
+      return reject("legacy source restore cohort changed while its provider was frozen");
+
+    if (!restoreExists)
+    {
+      restore.protocolVersion = sourceOperation.version == 8 ? 2 : 1;
+      do { restore.restoreOperationID = Random::generateNumberWithNBits<128, uint128_t>(); }
+      while (restore.restoreOperationID == 0 || restore.restoreOperationID == sourceOperation.operationID);
+      restore.clusterUUID = cluster.clusterUUID;
+      restore.sourceOperationID = sourceOperation.operationID;
+      restore.runtimeIdentity = sourceOperation.runtimeIdentity;
+      restore.machineIndex = 1;
+      restore.sourceJournalSHA256 = sourceJournalSHA256;
+      restore.sourceBundleSHA256 = sourceOperation.expectedOldBundle;
+      restore.successorBundleSHA256 = sourceOperation.successorBundle;
+      restore.sourceExecutableSHA256 = sourceOperation.oldExecutable;
+      restore.successorExecutableSHA256 = sourceOperation.successorExecutable;
+      restore.sourceBootSHA256 = sourceOperation.previousBootSHA256;
+      restore.successorBootSHA256 = sourceOperation.successorBootSHA256;
+      restore.workerBindings = sourceOperation.legacyWorkerBindings;
+      restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::accepted;
+    }
+    else if (restore.phase > MothershipVDCLegacyBootstrapSourceRestorePhase::frozen)
+      return reject("legacy source restore precommit journal cannot safely reacquire its stopped source");
+    restore.provider = provider;
+    restore.worker = worker;
+    restore.adopter = {};
+    restore.replacement = {};
+    restore.providerCgroup = providerCgroup;
+    restore.workerCgroup = workerCgroup;
+    for (uint64_t i = 0; i < 12; ++i) restore.providerArguments[i] = canonical[i];
+    auto exactSourcesStopped = [&]() {
+      char providerState = 0, workerState = 0;
+      String observedProviderCgroup = {}, observedWorkerCgroup = {};
+      Vector<String> observedArguments = {};
+      String observedCanonical[12] = {};
+      if (!mothershipVDCProcessMatches(restore.provider, &providerState) ||
+          !mothershipVDCProcessMatches(restore.worker, &workerState) ||
+          (providerState != 'T' && providerState != 't') || (workerState != 'T' && workerState != 't') ||
+          !mothershipVDCReadProcessFile(restore.provider.pid, "cgroup", observedProviderCgroup) ||
+          !mothershipVDCReadProcessFile(restore.worker.pid, "cgroup", observedWorkerCgroup) ||
+          observedProviderCgroup != restore.providerCgroup || observedWorkerCgroup != restore.workerCgroup ||
+          !mothershipVDCReadArguments(restore.provider.pid, observedArguments) ||
+          !mothershipVDCProviderArguments(observedArguments, cluster.test.workspaceRoot,
+                                          restore.runtimeIdentity, observedCanonical) ||
+          !executableMatches(restore.worker, restore.successorExecutableSHA256)) return false;
+      for (uint64_t i = 0; i < 12; ++i)
+        if (observedCanonical[i] != restore.providerArguments[i]) return false;
+      return true;
+    };
+    if (!mothershipVDCProveLegacyBootstrapNonConsumption(
+            sourceOperation, worker, sourceDirectory, restoreDirectory, restore, failure)) return false;
+    if (!exactSourcesStopped())
+      return reject("legacy source restore watchdog fence elapsed during no-consumption proof");
+    if (!save()) return false;
+    if (!mothershipVDCDurableWrite(recoveryRoot, "active", restoreName, failure)) return false;
+    restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::frozen;
+    if (!save()) return false;
+
+    String readyPath = {};
+    mothershipVirtualDatacenterPath(restoreDirectory, "ready", readyPath);
+    auto readReady = [&]() {
+      String receipt = {};
+      if (!mothershipVDCRead(readyPath, receipt, 256)) return false;
+      unsigned long long pid = 0, start = 0, mount = 0, runtime = 0;
+      char extra = 0;
+      if (std::sscanf(receipt.c_str(), "%llu %llu %llu %llu %c", &pid, &start, &mount, &runtime, &extra) != 4 ||
+          runtime != restore.runtimeIdentity || mount != restore.provider.mountNamespace) return false;
+      MothershipVDCProcessIdentity observed = {};
+      Vector<String> adopterArguments = {};
+      String adopterCanonical[12] = {};
+      if (!mothershipVDCReadProcess(pid, observed) || observed.startTime != start ||
+          observed.mountNamespace != mount || observed.networkNamespace != restore.provider.networkNamespace ||
+          observed.cgroupNamespace != restore.provider.cgroupNamespace ||
+          !mothershipVDCReadArguments(pid, adopterArguments) || adopterArguments.size() < 17 ||
+          adopterArguments.size() > 19 || adopterArguments[2] != "--serve-adopt"_ctv ||
+          adopterArguments[4] != restoreDirectory ||
+          !mothershipVDCProviderArguments(adopterArguments, cluster.test.workspaceRoot,
+                                          restore.runtimeIdentity, adopterCanonical)) return false;
+      for (uint64_t i = 0; i < 12; ++i) if (adopterCanonical[i] != restore.providerArguments[i]) return false;
+      restore.adopter = observed;
+      return true;
+    };
+    if (!readReady())
+    {
+      int providerFD = -1;
+      if (!mothershipCreateVirtualDatacenterProviderFD(providerFD, failure)) return false;
+      CloseFD image {providerFD}, mount, retainedCgroup;
+      String mountPath = {}, cgroupNamespacePath = {};
+      mountPath.snprintf<"/proc/{itoa}/ns/mnt"_ctv>(restore.provider.pid);
+      cgroupNamespacePath.snprintf<"/proc/{itoa}/ns/cgroup"_ctv>(restore.worker.pid);
+      mount.fd = ::open(mountPath.c_str(), O_RDONLY | O_CLOEXEC);
+      retainedCgroup.fd = ::open(cgroupNamespacePath.c_str(), O_RDONLY);
+      struct stat cgroupNamespace = {};
+      if (mount.fd < 0 || retainedCgroup.fd < 0 || ::fstat(retainedCgroup.fd, &cgroupNamespace) != 0 ||
+          uint64_t(cgroupNamespace.st_ino) != restore.worker.cgroupNamespace ||
+          !mothershipVDCProcessMatches(restore.provider) || !mothershipVDCProcessMatches(restore.worker))
+        return reject("legacy source restore retained namespaces are unavailable for provider adoption");
+      String providerPath = {}, runtime = {}, retainedCgroupFD = {}, logPath = {}, preexecPath = {}, scriptFailurePath = {};
+      providerPath.snprintf<"/proc/self/fd/{itoa}"_ctv>(uint64_t(providerFD));
+      runtime.assignItoa(restore.runtimeIdentity);
+      retainedCgroupFD.assignItoa(retainedCgroup.fd);
+      mothershipVirtualDatacenterPath(restoreDirectory, "provider.log", logPath);
+      mothershipVirtualDatacenterPath(restoreDirectory, "adopter-preexec-failure", preexecPath);
+      mothershipVirtualDatacenterPath(restoreDirectory, "adopter-pre-ready-failure", scriptFailurePath);
+      (void)::unlink(preexecPath.c_str());
+      (void)::unlink(scriptFailurePath.c_str());
+      Vector<char *> argv = {};
+      argv.push_back(const_cast<char *>("/bin/bash"));
+      argv.push_back(const_cast<char *>(providerPath.c_str()));
+      argv.push_back(const_cast<char *>("--serve-adopt"));
+      argv.push_back(const_cast<char *>(runtime.c_str()));
+      argv.push_back(const_cast<char *>(restoreDirectory.c_str()));
+      for (String& argument : restore.providerArguments) argv.push_back(const_cast<char *>(argument.c_str()));
+      const bool requirePublicIngressMTU = !cluster.test.enableFakeIpv4Boundary && mothershipClusterBGPEnabled(cluster);
+      String recoverySpare = {}, recoveryBGPUnderlay = {};
+      if (cluster.test.spareMachineCount != 0 || requirePublicIngressMTU) {
+        recoverySpare.assignItoa(cluster.test.spareMachineCount);
+        argv.push_back(const_cast<char *>(recoverySpare.c_str()));
+      }
+      if (requirePublicIngressMTU) {
+        recoveryBGPUnderlay.assign("1"_ctv);
+        argv.push_back(const_cast<char *>(recoveryBGPUnderlay.c_str()));
+      }
+      argv.push_back(nullptr);
+      pid_t child = ::fork();
+      if (child == 0)
+      {
+        const auto preexecFailure = [&](const char *stage, int exitCode = 125) {
+          const int savedErrno = errno;
+          const int fd = ::open(preexecPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+          if (fd >= 0) {
+            char message[128] = {};
+            const int bytes = std::snprintf(message, sizeof(message), "stage=%s errno=%d\n", stage, savedErrno);
+            if (bytes > 0) (void)::write(fd, message, size_t(std::min<int>(bytes, sizeof(message) - 1)));
+            ::close(fd);
+          }
+          _exit(exitCode);
+        };
+        if (::setsid() < 0) preexecFailure("setsid");
+        if (::setns(mount.fd, CLONE_NEWNS) != 0) preexecFailure("setns-mount");
+        if (::setenv("PRODIGY_VDC_RECOVERY_CGROUP_FD", retainedCgroupFD.c_str(), 1) != 0)
+          preexecFailure("setenv-cgroup-fd");
+        const int log = ::open(logPath.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+        const int input = ::open("/dev/null", O_RDONLY);
+        if (log < 0) preexecFailure("open-provider-log");
+        if (input < 0) preexecFailure("open-dev-null");
+        if (::dup2(log, STDOUT_FILENO) < 0) preexecFailure("dup2-stdout");
+        if (::dup2(log, STDERR_FILENO) < 0) preexecFailure("dup2-stderr");
+        if (::dup2(input, STDIN_FILENO) < 0) preexecFailure("dup2-stdin");
+        ::execv("/bin/bash", argv.data());
+        preexecFailure("execv-bash", 127);
+      }
+      if (child < 0) return reject("cannot launch legacy source restore provider adopter");
+      bool ready = false, exited = false;
+      int status = 0, waitError = 0;
+      for (unsigned attempt = 0; attempt < 200; ++attempt) {
+        if (readReady()) { ready = true; break; }
+        const pid_t waited = ::waitpid(child, &status, WNOHANG);
+        if (waited == child) { exited = true; break; }
+        if (waited < 0 && errno != EINTR) { waitError = errno; break; }
+        ::usleep(50000);
+      }
+      if (!ready) {
+        MothershipVDCProcessIdentity pending = {};
+        if (mothershipVDCReadProcess(child, pending)) (void)mothershipVDCSignal(pending, SIGKILL);
+        String diagnostic = {};
+        if (!mothershipVDCRead(preexecPath, diagnostic, 256) || !mothershipVDCAdopterDiagnosticValid(diagnostic)) {
+          diagnostic.clear();
+          if (!mothershipVDCRead(scriptFailurePath, diagnostic, 256) || !mothershipVDCAdopterDiagnosticValid(diagnostic))
+            diagnostic.clear();
+        }
+        if (failure) mothershipVDCAdopterReadinessFailure(!exited && waitError == 0, exited, status, waitError, diagnostic, *failure);
+        return false;
+      }
+    }
+    if (!exactSourcesStopped())
+      return reject("legacy source restore watchdog fence elapsed before provider commit");
+    restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::ready;
+    if (!save() || !mothershipVDCProcessMatches(restore.adopter)) return false;
+    if (!exactSourcesStopped())
+      return reject("legacy source restore source identities resumed after ready receipt");
+    restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::committed;
+    if (!save()) return false;
+    precommitCleanup.committed = true;
+    if (workerGuard && !workerGuard->holdStopped(failure))
+    {
+      if (mothershipVDCProcessMatches(restore.worker)) (void)mothershipVDCSignal(restore.worker, SIGKILL);
+    }
+    workerGuard.reset();
+  }
+
+  if (!mothershipVDCProcessMatches(restore.adopter))
+    return reject("committed legacy source restore provider adopter is unavailable");
+  if (mothershipVDCProcessMatches(restore.provider) && !mothershipVDCSignal(restore.provider, SIGKILL))
+    return reject("cannot retire exact failed-successor provider during source restore");
+  for (unsigned attempt = 0; attempt < 100 && mothershipVDCProcessMatches(restore.provider); ++attempt) ::usleep(10000);
+  if (mothershipVDCProcessMatches(restore.provider))
+    return reject("failed-successor provider did not exit after committed source restore handoff");
+  providerGuard.reset();
+  if (!mothershipVDCDurableWrite(restoreDirectory, "commit", restoreName, failure)) return false;
+  bool providerOwns = false;
+  for (unsigned attempt = 0; attempt < 100; ++attempt) {
+    uint64_t owner = 0;
+    if (mothershipVDCReadNumber(pidPath, owner) && owner == restore.adopter.pid) { providerOwns = true; break; }
+    ::usleep(50000);
+  }
+  if (!providerOwns) return reject("committed legacy source restore provider did not publish ownership");
+
+  auto selectedWorkerProcesses = [&](Vector<MothershipVDCProcessIdentity>& selectedProcesses,
+                                     const Vector<MothershipVDCProcessIdentity> *terminating = nullptr) {
+    selectedProcesses.clear();
+    DIR *processes = ::opendir("/proc");
+    if (processes == nullptr) return false;
+    bool okay = true;
+    while (dirent *entry = ::readdir(processes))
+    {
+      const char *begin = entry->d_name, *end = begin + std::strlen(begin);
+      uint64_t pid = 0;
+      if (begin == end || !mothershipVDCParseUnsigned(begin, end, pid) || pid < 2) continue;
+      String cgroup = {};
+      if (!mothershipVDCReadProcessFile(pid, "cgroup", cgroup) || cgroup != restore.workerCgroup) continue;
+      MothershipVDCProcessIdentity process = {};
+      if (terminating != nullptr)
+      {
+        const MothershipVDCProcessIdentity *expected = nullptr;
+        for (const auto& candidate : *terminating)
+          if (candidate.pid == pid) { expected = &candidate; break; }
+        if (expected == nullptr ||
+            (!(mothershipVDCReadProcess(pid, process) && mothershipVDCSameProcess(process, *expected)) &&
+             !mothershipVDCTerminatingProcessMatchesStat(*expected)))
+        {
+          okay = false;
+          break;
+        }
+        selectedProcesses.push_back(*expected);
+        continue;
+      }
+      if (!mothershipVDCReadProcess(pid, process) ||
+          process.networkNamespace != restore.worker.networkNamespace ||
+          !executableMatches(process, restore.successorExecutableSHA256))
+      {
+        okay = false;
+        break;
+      }
+      selectedProcesses.push_back(process);
+    }
+    ::closedir(processes);
+    return okay;
+  };
+
+  if (restore.phase == MothershipVDCLegacyBootstrapSourceRestorePhase::committed)
+  {
+    Vector<MothershipVDCProcessIdentity> selectedProcesses = {};
+    if (!selectedWorkerProcesses(selectedProcesses))
+      return reject("selected failed-successor cgroup contains an unknown process identity");
+    for (const auto& process : selectedProcesses)
+    {
+      char state = 0;
+      if (!mothershipVDCProcessMatches(process, &state) ||
+          ((state != 'T' && state != 't') &&
+           (!mothershipVDCSignal(process, SIGSTOP) || !mothershipVDCWaitForStoppedState(process, true))))
+        return reject("failed successor worker could not be stopped for inverse replacement");
+    }
+    restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::workerStopped;
+    if (!save()) return false;
+  }
+  if (restore.phase == MothershipVDCLegacyBootstrapSourceRestorePhase::workerStopped)
+  {
+    Vector<MothershipVDCProcessIdentity> selectedProcesses = {};
+    if (!selectedWorkerProcesses(selectedProcesses))
+      return reject("selected failed-successor cgroup changed before termination");
+    for (const auto& process : selectedProcesses)
+    {
+      char state = 0;
+      if (!mothershipVDCProcessMatches(process, &state) || (state != 'T' && state != 't') ||
+          !mothershipVDCSignal(process, SIGKILL))
+        return reject("cannot terminate exact stopped failed-successor worker");
+    }
+    for (unsigned attempt = 0; attempt < 100; ++attempt)
+    {
+      Vector<MothershipVDCProcessIdentity> terminatingProcesses = {};
+      terminatingProcesses.swap(selectedProcesses);
+      if (!selectedWorkerProcesses(selectedProcesses, &terminatingProcesses))
+        return reject("selected failed-successor cgroup changed while awaiting termination");
+      if (selectedProcesses.empty()) break;
+      ::usleep(10000);
+    }
+    if (!selectedProcesses.empty()) return reject("failed successor worker did not exit");
+    restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::workerKilled;
+    if (!save()) return false;
+  }
+  if (restore.phase == MothershipVDCLegacyBootstrapSourceRestorePhase::workerKilled)
+  {
+    String installedBundle = {}, previousBundle = {}, installedExecutable = {}, previousExecutable = {};
+    if (!fileDigest(installedRoot, "prodigy.bundle.tar.zst", installedBundle) ||
+        !fileDigest(previousRoot, "prodigy.bundle.tar.zst", previousBundle) ||
+        !fileDigest(installedRoot, "prodigy", installedExecutable) ||
+        !fileDigest(previousRoot, "prodigy", previousExecutable)) return false;
+    const bool alreadyRestored = installedBundle == restore.sourceBundleSHA256 &&
+        installedExecutable == restore.sourceExecutableSHA256 &&
+        previousBundle == restore.successorBundleSHA256 && previousExecutable == restore.successorExecutableSHA256;
+    if (!alreadyRestored)
+    {
+      if (installedBundle != restore.successorBundleSHA256 || installedExecutable != restore.successorExecutableSHA256 ||
+          previousBundle != restore.sourceBundleSHA256 || previousExecutable != restore.sourceExecutableSHA256)
+        return reject("legacy source restore roots differ from both valid exchange states");
+      if (!mothershipVDCAtomicExchangeDirectories(installedRoot, previousRoot, failure)) return false;
+      if (!fileDigest(installedRoot, "prodigy.bundle.tar.zst", installedBundle) ||
+          !fileDigest(previousRoot, "prodigy.bundle.tar.zst", previousBundle) ||
+          installedBundle != restore.sourceBundleSHA256 || previousBundle != restore.successorBundleSHA256)
+        return reject("legacy source restore atomic root exchange did not produce exact source and retained successor");
+    }
+    restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::rootRestored;
+    if (!save()) return false;
+  }
+  if (restore.phase == MothershipVDCLegacyBootstrapSourceRestorePhase::rootRestored)
+  {
+    String sourceBoot = {}, sourceBootSHA = {}, liveBootSHA = {};
+    if (!mothershipVDCRead(sourceBootPath, sourceBoot, 32 * 1024 * 1024) ||
+        !prodigyComputeSHA256Hex(sourceBoot, sourceBootSHA, failure) || sourceBootSHA != restore.sourceBootSHA256 ||
+        !prodigyComputeFileSHA256Hex(bootPath, liveBootSHA, failure)) return false;
+    if (liveBootSHA != restore.sourceBootSHA256)
+    {
+      if (liveBootSHA != restore.successorBootSHA256)
+        return reject("legacy source restore live boot differs from both valid states");
+      if (!mothershipVDCDurableWrite(bootDirectory, "1.json", sourceBoot, failure) ||
+          !prodigyComputeFileSHA256Hex(bootPath, liveBootSHA, failure) || liveBootSHA != restore.sourceBootSHA256)
+        return reject("legacy source restore could not durably reinstate the source boot");
+    }
+    restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::bootRestored;
+    if (!save()) return false;
+  }
+  if (restore.phase == MothershipVDCLegacyBootstrapSourceRestorePhase::bootRestored)
+  {
+    restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::launchRequested;
+    if (!save()) return false;
+  }
+  if (restore.phase == MothershipVDCLegacyBootstrapSourceRestorePhase::launchRequested)
+  {
+    if (!mothershipVDCDurableWrite(restoreDirectory, "launch", restoreName, failure)) return false;
+    String replacedPath = {};
+    mothershipVirtualDatacenterPath(restoreDirectory, "replaced", replacedPath);
+    bool replaced = false;
+    for (unsigned attempt = 0; attempt < 300; ++attempt)
+    {
+      String receipt = {}, cgroup = {};
+      unsigned long long pid = 0, start = 0, net = 0;
+      char extra = 0;
+      MothershipVDCProcessIdentity observed = {};
+      Vector<MothershipVDCProcessIdentity> processes = {};
+      if (mothershipVDCRead(replacedPath, receipt, 256) &&
+          std::sscanf(receipt.c_str(), "%llu %llu %llu %c", &pid, &start, &net, &extra) == 3 &&
+          pid != restore.worker.pid && mothershipVDCReadProcess(pid, observed) && observed.startTime == start &&
+          observed.networkNamespace == restore.worker.networkNamespace &&
+          observed.cgroupNamespace == restore.worker.cgroupNamespace &&
+          executableMatches(observed, restore.sourceExecutableSHA256) &&
+          mothershipVDCReadProcessFile(pid, "cgroup", cgroup) && cgroup == restore.workerCgroup &&
+          readRuntime(processes) && mothershipVDCSameProcess(processes[0], observed) && retainedWorkersMatch(processes))
+      {
+        restore.replacement = observed;
+        replaced = true;
+        break;
+      }
+      ::usleep(50000);
+    }
+    if (!replaced) return reject("restored source worker was not observed in the exact retained machine");
+    restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::replaced;
+    if (!save()) return false;
+  }
+  if (restore.phase == MothershipVDCLegacyBootstrapSourceRestorePhase::replaced)
+  {
+    String statePath = {}, secretsPath = {}, installedBundle = {}, liveBootSHA = {};
+    statePath.snprintf<"/proc/{itoa}/root/containers/prodigy.state"_ctv>(restore.replacement.pid);
+    secretsPath = statePath; secretsPath.append(".secrets"_ctv);
+    struct stat state = {}, secrets = {};
+    Vector<MothershipVDCProcessIdentity> processes = {};
+    if (!executableMatches(restore.replacement, restore.sourceExecutableSHA256) ||
+        !fileDigest(installedRoot, "prodigy.bundle.tar.zst", installedBundle) || installedBundle != restore.sourceBundleSHA256 ||
+        !prodigyComputeFileSHA256Hex(bootPath, liveBootSHA, failure) || liveBootSHA != restore.sourceBootSHA256 ||
+        ::stat(statePath.c_str(), &state) != 0 || ::stat(secretsPath.c_str(), &secrets) != 0 ||
+        uint64_t(state.st_dev) != restore.stateDevice || uint64_t(state.st_ino) != restore.stateInode ||
+        uint64_t(secrets.st_dev) != restore.secretsDevice || uint64_t(secrets.st_ino) != restore.secretsInode ||
+        !readRuntime(processes) || !mothershipVDCSameProcess(processes[0], restore.replacement) ||
+        !retainedWorkersMatch(processes))
+      return reject("restored source worker does not preserve the exact root, boot, stores, and cohort");
+    ::usleep(1000000);
+    if (!mothershipVDCProcessMatches(restore.replacement))
+      return reject("restored source worker did not remain resident after launch");
+    restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::complete;
+    if (!save() || !mothershipVDCDurableWrite(restoreDirectory, "complete", restoreName, failure) ||
+        !mothershipVDCDurableWrite(recoveryRoot, "active", sourceName, failure)) return false;
+  }
+
+  if (completedRestore) *completedRestore = restore;
   if (failure) failure->clear();
   return true;
 }
@@ -5371,14 +6730,20 @@ static bool mothershipFaultVirtualDatacenterProvider(
 }
 
 static bool mothershipConfigureVirtualDatacenterPublicIngressSource(
-    const MothershipProdigyCluster& cluster, const String& previous, const String& source, String& receipt, String *failure = nullptr)
+    const MothershipProdigyClusterTestConfig& previous, const MothershipProdigyClusterTestConfig& selected,
+    String& receipt, String& failure, int lifecycleLock, bool inverse)
 {
   Vector<String> arguments = {};
   arguments.emplace_back("--configure-public-ingress-source"_ctv);
-  arguments.push_back(cluster.test.workspaceRoot);
-  arguments.push_back(previous);
-  arguments.push_back(source);
-  return mothershipRunVirtualDatacenterProvider(std::move(arguments), &receipt, failure, 1024, 30'000, true);
+  arguments.push_back(previous.workspaceRoot);
+  arguments.push_back(previous.fakePublicIngressSourcePreservingIPv4);
+  arguments.push_back(selected.fakePublicIngressSourcePreservingIPv4);
+  arguments.emplace_back();
+  mothershipFormatTestPublicIngressBindings(previous.fakePublicIngressBindings, arguments.back());
+  arguments.emplace_back();
+  mothershipFormatTestPublicIngressBindings(selected.fakePublicIngressBindings, arguments.back());
+  if (inverse) arguments.emplace_back("inverse"_ctv);
+  return mothershipRunVirtualDatacenterProvider(std::move(arguments), &receipt, &failure, 1024, 30'000, true, lifecycleLock);
 }
 
 static bool mothershipRepairVirtualDatacenterTransport(const MothershipProdigyCluster& cluster,
@@ -7620,6 +8985,25 @@ public:
     return expectedClusterUUID;
   }
 
+  bool configuredControlUsesPath(const String& path) const
+  {
+    String targetPath = {};
+    targetPath.assign(path);
+    struct stat target = {};
+    const bool targetExists = ::stat(targetPath.c_str(), &target) == 0 && S_ISSOCK(target.st_mode);
+    for (const String& candidate : controlPaths)
+    {
+      if (candidate.equals(path)) return true;
+      if (!targetExists) continue;
+      String candidatePath = {};
+      candidatePath.assign(candidate);
+      struct stat observed = {};
+      if (::stat(candidatePath.c_str(), &observed) == 0 && S_ISSOCK(observed.st_mode) &&
+          target.st_dev == observed.st_dev && target.st_ino == observed.st_ino) return true;
+    }
+    return false;
+  }
+
 #ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
   const Vector<MothershipProdigyClusterMachine>& unitTestRemoteMachines(void) const
   {
@@ -8694,6 +10078,7 @@ public:
       }
 
       service = MeshServices::constrainPrefixToGroup(service, group);
+      if (!MeshServices::isShard(service)) return false;
     }
 
     return true;
@@ -13296,7 +14681,7 @@ private:
                                                     String& digest,
                                                     String& failure)
   {
-    if (report.version != 4 || report.clusterUUID == 0 || report.authorityGeneration == 0 ||
+    if (!upgradeAdmissionReportVersionValid(report) || report.clusterUUID == 0 || report.authorityGeneration == 0 ||
         report.masterUUID == 0 || report.masterBootNs <= 0 || report.masterApprovedBundleSHA256.empty())
     {
       failure.assign("upgrade admission report lacks a generation-fenced authority identity"_ctv);
@@ -13330,6 +14715,8 @@ private:
     mothershipUpgradeAppendBool(encoded, report.stagingCapacityComplete);
     mothershipUpgradeAppendField(encoded, report.masterApprovedBundleSHA256);
     mothershipUpgradeAppendField(encoded, report.masterRunningProdigyVersion);
+    if (report.version == 5)
+      mothershipUpgradeAppendField(encoded, report.retainedPrivateWorkloadSHA256);
     mothershipUpgradeAppendUInt(encoded, report.peers.size());
     for (const ProdigyUpgradeAdmissionPeerObservation& peer : report.peers)
     {
@@ -13363,6 +14750,12 @@ private:
     return true;
   }
 
+  static bool upgradeAdmissionReportVersionValid(const MothershipUpgradeAdmissionReport& report)
+  {
+    return (report.version == 4 && report.retainedPrivateWorkloadSHA256.empty()) ||
+        (report.version == 5 && prodigyIsSHA256HexDigest(report.retainedPrivateWorkloadSHA256));
+  }
+
   static void buildUpgradePlannerInput(const ProdigyApprovedUpgradeBundle& targetBundle,
                                        const MothershipUpgradeIdentity& sourceIdentity,
                                        const MothershipUpgradeAdmissionReport& report,
@@ -13389,15 +14782,13 @@ private:
     for (const auto& peer : report.peers)
       input.freeBytes = std::min(input.freeBytes, peer.stagingAvailableBytes);
     if (report.peers.empty()) input.freeBytes = 0;
-    // A workload-bearing fleet still needs its own overlap and endpoint proof.
-    // Empty isolated test clusters and exact registered local or remote clusters with no
-    // Mothership-managed deployments have no public app to probe.  The latter
-    // is a distinct planner receipt, not a synthetic healthy-public-baseline.
-    input.emptyIsolatedTestCluster = registeredCluster != nullptr &&
+    // Keep the private receipt bound to the exact registered test runtime.
+    // Public active deployments still require the public continuity evidence.
+    const bool registeredIsolatedTestCluster = registeredCluster != nullptr &&
         registeredCluster->clusterUUID == report.clusterUUID &&
         registeredCluster->deploymentMode == MothershipClusterDeploymentMode::test &&
-        registeredCluster->test.specified && !registeredCluster->test.enableFakeIpv4Boundary &&
-        report.activeDeploymentCount == 0;
+        registeredCluster->test.specified && !registeredCluster->test.enableFakeIpv4Boundary;
+    input.emptyIsolatedTestCluster = registeredIsolatedTestCluster && report.activeDeploymentCount == 0;
     input.noManagedPublicWorkloads = registeredCluster != nullptr &&
         registeredCluster->clusterUUID == report.clusterUUID &&
         (registeredCluster->deploymentMode == MothershipClusterDeploymentMode::remote ||
@@ -13412,8 +14803,16 @@ private:
         report.activeDeploymentCount != 0;
     if (operatorAcceptedActiveWorkloadInterruption && !input.operatorAcceptedActiveWorkloadInterruption)
       failure.assign("active-workload interruption acceptance requires an exact registered cluster with active deployments"_ctv);
+    if (registeredIsolatedTestCluster && report.activeDeploymentCount != 0 &&
+        registeredCluster->test.fakePublicIngressSourcePreservingIPv4.empty() &&
+        registeredCluster->bgpAuthorizedOriginPrefixes.empty() &&
+        !operatorAcceptedActiveWorkloadInterruption && report.version == 5 && upgradeAdmissionReportVersionValid(report) &&
+        prodigyUpgradeVersionAtLeast(report.masterRunningProdigyVersion, ProdigyPrivateRetainedAdmissionMinimumVersion) &&
+        prodigyUpgradeVersionAtLeast(targetBundle.contract.binaryVersion, ProdigyPrivateRetainedAdmissionMinimumVersion))
+      input.retainedPrivateWorkloadSHA256 = report.retainedPrivateWorkloadSHA256;
     input.overlapCapacityAvailable =
-        (report.activeDeploymentCount == 0 || input.operatorAcceptedActiveWorkloadInterruption) &&
+        (report.activeDeploymentCount == 0 || input.operatorAcceptedActiveWorkloadInterruption ||
+         !input.retainedPrivateWorkloadSHA256.empty()) &&
         report.stagingCapacityComplete && report.requiredStagingBytes == targetBundle.contract.requiredFreeBytes &&
         report.targetBundleSHA256 == targetBundle.bundleSHA256 &&
         report.targetContractSHA256 == targetBundle.contract.contractSHA256;
@@ -13505,7 +14904,7 @@ private:
     uint8_t *args = response->args;
     Message::extractToStringView(args, serialized);
     const bool valid = args == response->terminal() && BitseryEngine::deserializeSafe(serialized, report) &&
-        report.version == 4 && report.clusterUUID != 0 &&
+        upgradeAdmissionReportVersionValid(report) && report.clusterUUID != 0 &&
         (!report.master || report.observationReceiptVersion != 0);
     socket.close();
     if (!valid)
@@ -13565,6 +14964,24 @@ private:
         report, admission, cluster, machineUUID, completed, minimumReceiptVersion, &failure);
   }
 
+  static bool primaryBalancerHandoffMachine(const MothershipUpgradePlannerInput& input,
+                                              const MothershipUpgradeAdmissionReport& report,
+                                              const MothershipProdigyCluster *cluster)
+  {
+    return input.emptyIsolatedTestCluster && cluster && cluster->nBrains == 1 &&
+        cluster->test.machineCount == 1 && report.peers.size() == 1;
+  }
+
+  static bool privateRetainedPrimaryBalancerHandoff(const MothershipUpgradePlannerInput& input,
+      const MothershipUpgradeAdmissionReport& report, const MothershipUpgradeContract& target)
+  {
+    return !input.retainedPrivateWorkloadSHA256.empty() &&
+        prodigyUpgradeVersionAtLeast(report.masterRunningProdigyVersion,
+            ProdigyPrivateRetainedPrimaryBalancerMinimumVersion) &&
+        prodigyUpgradeVersionAtLeast(target.binaryVersion,
+            ProdigyPrivateRetainedPrimaryBalancerMinimumVersion);
+  }
+
   void runPlanUpgrade(int argc, char *argv[])
   {
     const bool queryOnly = argc == 5 && String(argv[4]) == "--query"_ctv;
@@ -13600,7 +15017,9 @@ private:
       exit(EXIT_FAILURE);
     }
     const bool warmRollout = targetBundle.contract.disposition == MothershipUpgradeDisposition::sameClusterRollout;
-    if (!queryOnly && warmRollout && !prodigySameClusterRuntimeBPFIdentical(sourceBundle, targetBundle, &failure))
+    ProdigyRuntimeBPFDelta bpfDelta;
+    if (!queryOnly && warmRollout &&
+        !prodigyClassifySameClusterRuntimeBPFDelta(sourceBundle, targetBundle, bpfDelta, &failure))
     {
       basics_log("planUpgrade success=0 failure=%s\n", failure.c_str());
       exit(EXIT_FAILURE);
@@ -13688,6 +15107,12 @@ private:
           failure.assign("observed peer bundle digest does not match approved source bundle"_ctv);
           break;
         }
+    if (failure.empty() && !bpfDelta.empty() &&
+        ((!primaryBalancerHandoffMachine(input, report, hasUpgradeCluster ? &upgradeCluster : nullptr) &&
+          !privateRetainedPrimaryBalancerHandoff(input, report, targetBundle.contract)) ||
+         sourceBundle.contract.primaryBalancerHandoffVersion != 1 ||
+         targetBundle.contract.primaryBalancerHandoffVersion != 1))
+      failure.assign("primary balancer handoff requires compatible receivers in an admitted private runtime"_ctv);
     MothershipUpgradePlan plan = mothershipPlanUpgrade(targetBundle.contract, input);
     if (!failure.empty())
     {
@@ -13721,7 +15146,12 @@ private:
     requested.observationReceiptVersion = report.observationReceiptVersion;
     requested.observationReportSHA256 = observedReportSHA256;
     requested.plannerInputSHA256 = plan.inputSHA256;
-    requested.runtimeBPFInventoryIdentical = warmRollout;
+    requested.runtimeBPFInventoryIdentical = warmRollout && bpfDelta.empty();
+    if (!bpfDelta.empty())
+    {
+      requested.version = 5;
+      requested.runtimeBPFDelta = bpfDelta;
+    }
     requested.eligible = plan.eligible;
     requested.firstStopGate = plan.firstStopGate;
     MothershipUpgradeAdmissionRecord recorded = {};
@@ -14417,26 +15847,80 @@ private:
     String identity = argc > 0 ? String(argv[0]) : String();
     String requested = argc > 1 ? String(argv[1]) : String();
     String failure = {}, receipt = {};
+    const auto reject = [&] {
+      basics_log("configureTestClusterPublicIngressSource success=0 identity=%s failure=%s\n", identity.c_str(), failure.c_str());
+      exit(EXIT_FAILURE);
+    };
+    const bool keepSource = requested == "--keep"_ctv;
+    const bool disableSource = requested == "--disable"_ctv;
+    if (identity.empty() || (argc != 2 && argc != 4) ||
+        (!keepSource && !disableSource && (requested.empty() || !mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(requested))))
+    {
+      failure.assign("usage: configureTestClusterPublicIngressSource [name|clusterUUID] [IPv4[,IPv4]|--keep|--disable] [--bind IPv4/32[,IPv4/32]|--bind --clear]"_ctv);
+      reject();
+    }
+    Vector<String> addresses = {};
+    if (argc == 4 && (std::strcmp(argv[2], "--bind") != 0 ||
+        (std::strcmp(argv[3], "--clear") != 0 &&
+         (argv[3][0] == '\0' || !mothershipParseTestPublicIngressPrefixes(String(argv[3]), addresses)))))
+    {
+      failure.assign("public ingress bindings require one or two canonical 198.18/16 /32 prefixes in ascending order, or --clear"_ctv);
+      reject();
+    }
+
+    TestPairLifecycleLock lifecycleLock;
+    if (!lockTestPairLifecycle(lifecycleLock, failure)) reject();
+    MothershipClusterRegistry registry = openClusterRegistry();
+    MothershipClusterRegistry::BGPOriginPolicyLock clusterLock = {};
     MothershipProdigyCluster cluster = {};
-    const bool valid = argc == 2 && (requested == "--disable"_ctv || (!requested.empty() && mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(requested))) &&
-        loadClusterForScopedMutation("configureTestClusterPublicIngressSource", identity, cluster, failure) &&
-        cluster.deploymentMode == MothershipClusterDeploymentMode::test && cluster.test.enableFakeIpv4Boundary;
-    if (!valid) {
-      if (failure.empty()) failure.assign("usage: configureTestClusterPublicIngressSource [name|clusterUUID] [198.18.x.y[,198.18.x.y]|--disable]; requires test fake IPv4 boundary"_ctv);
-      basics_log("configureTestClusterPublicIngressSource success=0 identity=%s failure=%s\n", identity.c_str(), failure.c_str()); exit(EXIT_FAILURE);
+    if (!registry.lockBGPOriginPolicy(clusterLock, &failure) ||
+        !registry.getClusterByIdentity(identity, cluster, &failure)) reject();
+    if (cluster.deploymentMode != MothershipClusterDeploymentMode::test || !cluster.test.enableFakeIpv4Boundary)
+    {
+      failure.assign("public ingress requires a test cluster with a fake IPv4 boundary"_ctv);
+      reject();
     }
-    if (requested == "--disable"_ctv) requested.clear();
-    if (!mothershipConfigureVirtualDatacenterPublicIngressSource(cluster, cluster.test.fakePublicIngressSourcePreservingIPv4, requested, receipt, &failure)) {
-      basics_log("configureTestClusterPublicIngressSource success=0 identity=%s failure=%s\n", identity.c_str(), failure.c_str()); exit(EXIT_FAILURE);
+    MothershipProdigyClusterTestConfig selected = cluster.test;
+    if (disableSource) selected.fakePublicIngressSourcePreservingIPv4.clear();
+    else if (!keepSource) selected.fakePublicIngressSourcePreservingIPv4 = requested;
+    if (argc == 4) selected.fakePublicIngressBindings.clear();
+    uint64_t topologyVersion = 0;
+    const auto observeBindings = [&](Vector<MothershipTestPublicIngressBinding>& bindings, uint64_t& version) {
+      RoutableSubnetRegistryReport registered = {};
+      ClusterStatusReport status = {};
+      if (!readRoutableSubnets(cluster, registered, failure) || !socket.configureCluster(cluster, &failure) ||
+          !socket.ensureConnected() || !readConnectedManagedClusterStatus(status, failure) ||
+          !mothershipResolveTestPublicIngressBindings(cluster, addresses, registered, status, bindings, failure))
+        return false;
+      version = status.topology.version;
+      return true;
+    };
+    if (!addresses.empty() && !observeBindings(selected.fakePublicIngressBindings, topologyVersion))
+    {
+      if (failure.empty()) failure.assign("public ingress ownership observation unavailable"_ctv);
+      reject();
     }
-    MothershipProdigyCluster desired = cluster; desired.test.fakePublicIngressSourcePreservingIPv4 = requested; desired.controls.clear();
-    MothershipClusterRegistry registry = openClusterRegistry(); MothershipProdigyCluster persisted = {};
-    if (!registry.upsertCluster(desired, &persisted, &failure)) {
-      String rollback = {}; (void)mothershipConfigureVirtualDatacenterPublicIngressSource(cluster, requested, cluster.test.fakePublicIngressSourcePreservingIPv4, rollback, nullptr);
-      basics_log("configureTestClusterPublicIngressSource success=0 identity=%s failure=persistence failed; provider rollback attempted: %s\n", identity.c_str(), failure.c_str()); exit(EXIT_FAILURE);
-    }
+    if (!mothershipApplyTestPublicIngressPolicy(cluster.test, selected,
+        [&](const auto& previous, const auto& next, String& receipt, String& failure, bool inverse) {
+          return mothershipConfigureVirtualDatacenterPublicIngressSource(previous, next, receipt, failure, clusterLock.fd, inverse);
+        }, [&](String& failure) {
+          if (!addresses.empty())
+          {
+            Vector<MothershipTestPublicIngressBinding> confirmed = {};
+            uint64_t confirmedVersion = 0;
+            if (!observeBindings(confirmed, confirmedVersion) || confirmedVersion != topologyVersion ||
+                confirmed != selected.fakePublicIngressBindings)
+            {
+              if (failure.empty()) failure.assign("public ingress ownership changed while installing routes"_ctv);
+              return false;
+            }
+          }
+          return registry.persistTestPublicIngressPolicy(cluster, selected.fakePublicIngressSourcePreservingIPv4,
+                                                        selected.fakePublicIngressBindings, clusterLock, failure);
+        }, receipt, failure)) reject();
     basics_log("%s", receipt.c_str());
-    basics_log("configureTestClusterPublicIngressSource success=1 identity=%s ipv4=%s\n", identity.c_str(), requested.c_str());
+    basics_log("configureTestClusterPublicIngressSource success=1 identity=%s ipv4=%s bindings=%u\n", identity.c_str(),
+               selected.fakePublicIngressSourcePreservingIPv4.c_str(), unsigned(selected.fakePublicIngressBindings.size()));
   }
 
   void runAdoptTestClusterSpare(int argc, char *argv[])
@@ -16318,6 +17802,59 @@ REMOTE_RUNTIME
     basics_log("faultTestCluster success=1 identity=%s mode=%s machineIndices=%s\n", identity.c_str(), mode.c_str(), machineIndices.c_str());
   }
 
+  void runArmTestWorkerExecFault(int argc, char *argv[])
+  {
+    if (argc != 7)
+    {
+      basics_log("usage: armTestWorkerExecFault CLUSTER MACHINE_UUID MACHINE_INDEX OPERATION_UUID SOURCE_SHA256 TARGET_SHA256 late-revocation|target-exec-failed\n");
+      exit(EXIT_FAILURE);
+    }
+    String identity(argv[0]), machineText(argv[1]), operationText(argv[3]), source(argv[4]), target(argv[5]), mode(argv[6]), failure;
+    MothershipProdigyCluster cluster = {};
+    uint64_t machineIndex = 0;
+    const auto parseUUID = [](const String& value, uint128_t& uuid) {
+      if (value.size() < 3 || value.size() > 34 || value[0] != '0' || value[1] != 'x') return false;
+      for (uint64_t index = 2; index < value.size(); ++index)
+        if ((value[index] < '0' || value[index] > '9') &&
+            (value[index] < 'a' || value[index] > 'f')) return false;
+      uuid = String::numberFromHexString<uint128_t>(value); return uuid != 0;
+    };
+    uint128_t machineUUID = 0, operationUUID = 0;
+    if (!loadClusterForScopedMutation("armTestWorkerExecFault", identity, cluster, failure) ||
+        cluster.deploymentMode != MothershipClusterDeploymentMode::test ||
+        !mothershipParseUnsignedArgument(argv[2], cluster.test.initialMachineCount(), machineIndex) || machineIndex == 0 ||
+        !parseUUID(machineText, machineUUID) || !parseUUID(operationText, operationUUID) ||
+        !prodigyIsSHA256HexDigest(source) || !prodigyIsSHA256HexDigest(target) || source == target ||
+        (mode != "late-revocation"_ctv && mode != "target-exec-failed"_ctv))
+    {
+      basics_log("armTestWorkerExecFault success=0 identity=%s failure=%s\n", identity.c_str(),
+                 failure.empty() ? "requires exact test VDC transition identity" : failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    const auto machine = std::find_if(cluster.topology.machines.begin(), cluster.topology.machines.end(),
+        [&](const ClusterMachine& candidate) { return candidate.rackUUID == machineIndex && candidate.uuid == machineUUID; });
+    if (machine == cluster.topology.machines.end() ||
+        std::count_if(cluster.topology.machines.begin(), cluster.topology.machines.end(),
+          [&](const ClusterMachine& candidate) { return candidate.rackUUID == machineIndex; }) != 1)
+    {
+      basics_log("armTestWorkerExecFault success=0 identity=%s failure=machine UUID and VDC index are not one admitted member\n", identity.c_str());
+      exit(EXIT_FAILURE);
+    }
+    String indexText, clusterText, workerText;
+    indexText.assignItoa(machineIndex); clusterText.assignItoh(cluster.clusterUUID); workerText.assignItoh(machineUUID);
+    Vector<String> arguments = {"--arm-worker-exec-fault"_ctv, cluster.test.workspaceRoot, indexText, clusterText,
+        workerText, operationText, source, target, mode};
+    String receipt;
+    if (!mothershipRunVirtualDatacenterProvider(std::move(arguments), &receipt, &failure, 1024, 30'000, true))
+    {
+      basics_log("armTestWorkerExecFault success=0 identity=%s failure=%s\n", identity.c_str(), failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    std::fwrite(receipt.data(), 1, receipt.size(), stdout);
+    basics_log("armTestWorkerExecFault success=1 identity=%s machineUUID=%s machineIndex=%llu operationUUID=%s mode=%s\n",
+               identity.c_str(), machineText.c_str(), (unsigned long long)machineIndex, operationText.c_str(), mode.c_str());
+  }
+
   void runFaultTestClusterMemberStorage(int argc, char *argv[])
   {
     if (argc != 6)
@@ -16829,7 +18366,7 @@ REMOTE_RUNTIME
     if (resolveProdigyBundleTargetArchitecture(argv[0], architecture, &failure) == false ||
         prodigyResolveBundleArtifactInput(input, architecture, bundle, &failure) == false ||
         prodigyApproveBundleArtifact(bundle, successorSHA, &failure) == false || successorSHA.equals(oldSHA) ||
-        mothershipRecoverVirtualDatacenterBundle(cluster, bundle, successorSHA, uint32_t(index), oldSHA, incompleteWorkerSHA,
+        mothershipRecoverVirtualDatacenterBundle(cluster, bundle, successorSHA, uint32_t(index), oldSHA, incompleteWorkerSHA, false,
                                                  nullptr, MothershipVDCTestRecoveryFaultPhase::none, nullptr, &failure) == false)
     {
       basics_log("recoverTestClusterBundle accepted=0 failure=%s\n", failure.empty() ? "recovery identity validation failed" : failure.c_str());
@@ -16837,6 +18374,255 @@ REMOTE_RUNTIME
     }
     basics_log("recoverTestClusterBundle accepted=1 phase=workerReplaced machineIndex=%u successorSHA256=%s applicationHealthAttested=0\n",
                unsigned(index), successorSHA.c_str());
+  }
+
+  // A legacy sole Brain has no pending update receipt to recover. This
+  // separate test-provider operation captures its idle authority, exact worker
+  // cohort, both persistent stores, and live local container inventory before
+  // committing the provider handoff. The successor then owns the ordinary
+  // protected worker transitions; this command never fabricates an admission
+  // receipt or weakens the public rollout guard.
+  void runBootstrapTestClusterLegacyController(int argc, char *argv[])
+  {
+    if (argc != 3)
+    {
+      basics_log("bootstrapTestClusterLegacyController expects [name|clusterUUID] [approved bundle] [expected installed bundle SHA256]\n");
+      exit(EXIT_FAILURE);
+    }
+    String identity = {}; identity.assign(argv[0]);
+    String input = {}; input.assign(argv[1]);
+    String oldSHA = {}; oldSHA.assign(argv[2]);
+    String failure = {};
+    MothershipProdigyCluster cluster = {};
+    if (!loadClusterForScopedMutation("bootstrapTestClusterLegacyController", identity, cluster, failure) ||
+        cluster.deploymentMode != MothershipClusterDeploymentMode::test || cluster.nBrains != 1 ||
+        cluster.test.machineCount < 2 || cluster.test.spareMachineCount != 0 ||
+        !prodigyIsSHA256HexDigest(oldSHA))
+    {
+      basics_log("bootstrapTestClusterLegacyController accepted=0 failure=%s\n",
+                 failure.empty() ? "invalid legacy controller bootstrap request" : failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    MachineCpuArchitecture architecture = MachineCpuArchitecture::unknown;
+    String bundle = {}, successorSHA = {}, noIncompleteBundle = {};
+    uint128_t operationID = 0;
+    if (!resolveProdigyBundleTargetArchitecture(argv[0], architecture, &failure) ||
+        !prodigyResolveBundleArtifactInput(input, architecture, bundle, &failure) ||
+        !prodigyApproveBundleArtifact(bundle, successorSHA, &failure) || successorSHA == oldSHA ||
+        !mothershipRecoverVirtualDatacenterBundle(cluster, bundle, successorSHA, 1, oldSHA,
+            noIncompleteBundle, true, nullptr, MothershipVDCTestRecoveryFaultPhase::none,
+            &operationID, &failure))
+    {
+      basics_log("bootstrapTestClusterLegacyController accepted=0 failure=%s\n",
+                 failure.empty() ? "legacy controller bootstrap identity validation failed" : failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    String operation = {}; operation.assignItoh(operationID);
+    basics_log("bootstrapTestClusterLegacyController accepted=1 phase=workerReplaced operationID=%s successorSHA256=%s applicationHealthAttested=0\n",
+               operation.c_str(), successorSHA.c_str());
+  }
+
+  // This inverse transaction is deliberately a distinct test-provider command.
+  // It never makes a completed bootstrap journal mutable: the retained source
+  // operation is its immutable authority and the restore journal is the sole
+  // owner of resumable inverse state.
+  void runRestoreTestClusterLegacyControllerSource(int argc, char *argv[])
+  {
+    const bool status = argc == 5 && std::strcmp(argv[4], "--status") == 0;
+    if (argc != 4 && !status)
+    {
+      basics_log("restoreTestClusterLegacyControllerSource expects [name|clusterUUID] [source operation UUID] [source bundle SHA256] [successor bundle SHA256] [--status]\n");
+      exit(EXIT_FAILURE);
+    }
+    String identity = {}, sourceText = {}, sourceBundle = {}, successorBundle = {}, failure = {};
+    identity.assign(argv[0]); sourceText.assign(argv[1]); sourceBundle.assign(argv[2]); successorBundle.assign(argv[3]);
+    uint128_t sourceOperationID = 0;
+    MothershipProdigyCluster cluster = {};
+    if (!loadClusterForScopedMutation("restoreTestClusterLegacyControllerSource", identity, cluster, failure) ||
+        cluster.deploymentMode != MothershipClusterDeploymentMode::test || cluster.nBrains != 1 ||
+        !prodigyParseCanonicalHex128(sourceText, sourceOperationID) || sourceOperationID == 0 ||
+        !prodigyIsSHA256HexDigest(sourceBundle) || !prodigyIsSHA256HexDigest(successorBundle) ||
+        sourceBundle.equals(successorBundle))
+    {
+      basics_log("restoreTestClusterLegacyControllerSource success=0 failure=%s\n",
+                 failure.empty() ? "invalid exact test legacy-source restore request" : failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    String recoveryRoot = {}, sourceName = {}, sourceDirectory = {}, restoreName = {}, restoreDirectory = {};
+    mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, "virtual-datacenter.recovery", recoveryRoot);
+    sourceName.snprintf<"legacy-brain-machine1-{}-{}"_ctv>(sourceBundle, successorBundle);
+    mothershipVirtualDatacenterPath(recoveryRoot, sourceName.c_str(), sourceDirectory);
+    String sourceBytes = {};
+    MothershipVDCBundleRecovery source = {};
+    if (!mothershipVDCReadRecovery(sourceDirectory, source) ||
+        (source.version != 6 && source.version != 7 && source.version != 8) ||
+        !source.testOnlyLegacyBootstrap || source.phase != MothershipVDCRecoveryPhase::complete ||
+        source.clusterUUID != cluster.clusterUUID || source.machineIndex != 1 ||
+        source.operationID != sourceOperationID || source.expectedOldBundle != sourceBundle ||
+        source.successorBundle != successorBundle || source.legacyWorkerBindings.empty())
+    {
+      basics_log("restoreTestClusterLegacyControllerSource success=0 failure=completed typed source bootstrap journal does not exactly match request\n");
+      exit(EXIT_FAILURE);
+    }
+    String sourceOperationPath = {};
+    mothershipVirtualDatacenterPath(sourceDirectory, "operation", sourceOperationPath);
+    if (!mothershipVDCRead(sourceOperationPath, sourceBytes, 16 * 1024 * 1024) ||
+        prodigyComputeSHA256Hex(sourceBytes, failure, nullptr) == false)
+    {
+      basics_log("restoreTestClusterLegacyControllerSource success=0 failure=source journal digest is unavailable\n");
+      exit(EXIT_FAILURE);
+    }
+    const String sourceJournalSHA = failure;
+    failure.clear();
+    String sourceID = {}; sourceID.assignItoh(sourceOperationID);
+    restoreName.snprintf<"legacy-restore-machine1-{}-{}-{}"_ctv>(sourceBundle, successorBundle, sourceID);
+    mothershipVirtualDatacenterPath(recoveryRoot, restoreName.c_str(), restoreDirectory);
+    MothershipVDCLegacyBootstrapSourceRestore restore = {};
+    const bool restoreExists = mothershipVDCReadLegacyBootstrapSourceRestore(restoreDirectory, restore);
+    if (restoreExists && (!mothershipVDCLegacyBootstrapSourceRestoreValid(restore) ||
+        restore.clusterUUID != cluster.clusterUUID || restore.sourceOperationID != sourceOperationID ||
+        restore.sourceBundleSHA256 != sourceBundle || restore.successorBundleSHA256 != successorBundle ||
+        restore.sourceJournalSHA256 != sourceJournalSHA))
+    {
+      basics_log("restoreTestClusterLegacyControllerSource success=0 failure=restore journal identity differs from exact source bootstrap\n");
+      exit(EXIT_FAILURE);
+    }
+    if (!status)
+    {
+      MothershipVDCLegacyBootstrapSourceRestore completed = {};
+      if (!mothershipRestoreVirtualDatacenterLegacyControllerSource(
+              cluster, sourceName, sourceDirectory, source, sourceJournalSHA, &completed, &failure))
+      {
+        basics_log("restoreTestClusterLegacyControllerSource success=0 sourceOperationID=%s phase=%u failure=%s\n",
+                   sourceID.c_str(), unsigned(completed.phase),
+                   failure.empty() ? "legacy source restore did not complete" : failure.c_str());
+        exit(EXIT_FAILURE);
+      }
+      String restoreID = {}; restoreID.assignItoh(completed.restoreOperationID);
+      basics_log("restoreTestClusterLegacyControllerSource success=1 sourceOperationID=%s restoreOperationID=%s phase=complete applicationHealthAttested=0\n",
+                 sourceID.c_str(), restoreID.c_str());
+      return;
+    }
+    String installedRoot = {}, previousRoot = {}, bootDirectory = {}, bootPath = {}, activePath = {}, active = {}, observedBundle = {}, observedBoot = {};
+    installedRoot.snprintf<"{}/machines/1/root/prodigy"_ctv>(cluster.test.workspaceRoot);
+    mothershipVirtualDatacenterPath(sourceDirectory, "previous-root", previousRoot);
+    mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, "boot", bootDirectory);
+    mothershipVirtualDatacenterPath(bootDirectory, "1.json", bootPath);
+    mothershipVirtualDatacenterPath(recoveryRoot, "active", activePath);
+    String bundlePath = {}; mothershipVirtualDatacenterPath(installedRoot, "prodigy.bundle.tar.zst", bundlePath);
+    bool complete = restoreExists && restore.phase == MothershipVDCLegacyBootstrapSourceRestorePhase::complete &&
+        mothershipVDCRead(activePath, active) && active == sourceName &&
+        prodigyComputeFileSHA256Hex(bundlePath, observedBundle, &failure) && observedBundle == sourceBundle &&
+        prodigyComputeFileSHA256Hex(bootPath, observedBoot, &failure) && observedBoot == source.previousBootSHA256 &&
+        ::access(previousRoot.c_str(), F_OK) == 0;
+    auto statusFailure = [&](const char *message) {
+      if (failure.empty()) failure.assign(message);
+      complete = false;
+    };
+    if (complete)
+    {
+      String previousBundlePath = {}, previousBundle = {}, pidPath = {}, runtimePath = {}, providerCgroup = {};
+      mothershipVirtualDatacenterPath(previousRoot, "prodigy.bundle.tar.zst", previousBundlePath);
+      mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, mothershipVirtualDatacenterPIDFilename, pidPath);
+      mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, mothershipVirtualDatacenterRuntimeFilename, runtimePath);
+      uint64_t providerPID = 0;
+      Vector<String> providerArguments = {};
+      String canonical[12] = {};
+      if (!prodigyComputeFileSHA256Hex(previousBundlePath, previousBundle, &failure) ||
+          previousBundle != successorBundle || !mothershipVDCReadNumber(pidPath, providerPID) ||
+          providerPID != restore.adopter.pid || !mothershipVDCProcessMatches(restore.adopter) ||
+          !mothershipVDCReadProcessFile(providerPID, "cgroup", providerCgroup) ||
+          providerCgroup != restore.providerCgroup || !mothershipVDCReadArguments(providerPID, providerArguments) ||
+          !mothershipVDCProviderArguments(providerArguments, cluster.test.workspaceRoot,
+                                          restore.runtimeIdentity, canonical))
+        statusFailure("restored provider or retained successor root identity changed");
+      for (uint64_t i = 0; complete && i < 12; ++i)
+        if (canonical[i] != restore.providerArguments[i])
+          statusFailure("restored provider arguments changed");
+
+      Vector<MothershipVDCProcessIdentity> processes = {};
+      if (complete)
+      {
+        String runtime = {};
+        if (!mothershipVDCRead(runtimePath, runtime, 1024 * 1024))
+          statusFailure("restored runtime inventory is unavailable");
+        const char *cursor = runtime.c_str(), *terminal = cursor + runtime.size();
+        for (uint32_t index = 1; complete && index <= cluster.test.machineCount; ++index)
+        {
+          const char *end = cursor;
+          while (end != terminal && *end != '\n') ++end;
+          uint64_t pid = 0;
+          MothershipVDCProcessIdentity process = {};
+          if (end == terminal || !mothershipVDCParseUnsigned(cursor, end, pid) || pid < 2 ||
+              !mothershipVDCReadProcess(pid, process))
+            statusFailure("restored runtime inventory is malformed or stale");
+          else processes.push_back(process);
+          cursor = end == terminal ? terminal : end + 1;
+        }
+        if (complete && cursor != terminal) statusFailure("restored runtime inventory has unexpected entries");
+      }
+      if (complete && (processes.size() != cluster.test.machineCount ||
+          !mothershipVDCSameProcess(processes[0], restore.replacement)))
+        statusFailure("restored source worker identity changed");
+      if (complete)
+      {
+        String executablePath = {}, executableSHA = {}, workerCgroup = {}, statePath = {}, secretsPath = {};
+        executablePath.snprintf<"/proc/{itoa}/exe"_ctv>(restore.replacement.pid);
+        statePath.snprintf<"/proc/{itoa}/root/containers/prodigy.state"_ctv>(restore.replacement.pid);
+        secretsPath = statePath; secretsPath.append(".secrets"_ctv);
+        struct stat state = {}, secrets = {};
+        if (!prodigyComputeFileSHA256Hex(executablePath, executableSHA, &failure) ||
+            executableSHA != restore.sourceExecutableSHA256 ||
+            !mothershipVDCReadProcessFile(restore.replacement.pid, "cgroup", workerCgroup) ||
+            workerCgroup != restore.workerCgroup || ::stat(statePath.c_str(), &state) != 0 ||
+            ::stat(secretsPath.c_str(), &secrets) != 0 || uint64_t(state.st_dev) != restore.stateDevice ||
+            uint64_t(state.st_ino) != restore.stateInode || uint64_t(secrets.st_dev) != restore.secretsDevice ||
+            uint64_t(secrets.st_ino) != restore.secretsInode)
+          statusFailure("restored source worker executable, cgroup, or durable stores changed");
+      }
+      for (const auto& binding : restore.workerBindings)
+      {
+        if (!complete) break;
+        if (binding.machineIndex < 2 || binding.machineIndex > processes.size() ||
+            !mothershipVDCSameProcess(processes[binding.machineIndex - 1], binding.process))
+        {
+          statusFailure("restored retained worker process binding changed");
+          break;
+        }
+        Vector<String> arguments = {};
+        String expectedPath = {}, actualPath = {}, json = {}, digest = {}, executablePath = {}, executableSHA = {};
+        expectedPath.snprintf<"{}/transport-tls/{itoa}.json"_ctv>(cluster.test.workspaceRoot, uint64_t(binding.machineIndex));
+        const auto prefix = "--transport-tls-json-path="_ctv;
+        if (!mothershipVDCReadArguments(binding.process.pid, arguments)) {
+          statusFailure("restored retained worker arguments are unavailable");
+          break;
+        }
+        for (const String& argument : arguments)
+          if (argument.size() >= prefix.size() && std::memcmp(argument.data(), prefix.data(), prefix.size()) == 0) {
+            if (!actualPath.empty()) { statusFailure("restored retained worker has ambiguous transport identity"); break; }
+            actualPath.assign(argument.data() + prefix.size(), argument.size() - prefix.size());
+          }
+        ProdigyPersistentLocalBrainState local = {};
+        String parseFailure = {};
+        executablePath.snprintf<"/proc/{itoa}/exe"_ctv>(binding.process.pid);
+        if (!complete || actualPath != expectedPath || !mothershipVDCRead(actualPath, json, 1024 * 1024) ||
+            !prodigyComputeSHA256Hex(json, digest, nullptr) || digest != binding.transportCredentialSeedSHA256 ||
+            !parseProdigyPersistentLocalBrainStateJSON(json, local, &parseFailure) ||
+            local.uuid != binding.machineUUID || local.ownerClusterUUID != cluster.clusterUUID ||
+            !prodigyComputeFileSHA256Hex(executablePath, executableSHA, &failure) ||
+            executableSHA != restore.sourceExecutableSHA256)
+        {
+          statusFailure("restored retained worker transport or executable binding changed");
+          break;
+        }
+      }
+    }
+    String restoreID = {}; if (restoreExists) restoreID.assignItoh(restore.restoreOperationID);
+    basics_log("restoreTestClusterLegacyControllerSource success=%u status=1 sourceOperationID=%s restoreOperationID=%s phase=%u activeSource=%u failure=%s\n",
+               unsigned(complete), sourceID.c_str(), restoreID.c_str(),
+               unsigned(restoreExists ? restore.phase : MothershipVDCLegacyBootstrapSourceRestorePhase::accepted),
+               unsigned(complete), complete ? "" : (failure.empty() ? "post-restore state does not match immutable source" : failure.c_str()));
+    if (!complete) exit(EXIT_FAILURE);
   }
 
   void runRepairTestClusterStorageMounts(int argc, char *argv[])
@@ -16924,7 +18710,7 @@ REMOTE_RUNTIME
           const bool wasComplete = completed.phase == MothershipVDCRecoveryPhase::complete;
           uint128_t resumedOperationID = 0;
           String noIncompleteBundle = {};
-          if (mothershipRecoverVirtualDatacenterBundle(cluster, completedBundle, completedSHA, uint32_t(index), oldSHA, noIncompleteBundle,
+          if (mothershipRecoverVirtualDatacenterBundle(cluster, completedBundle, completedSHA, uint32_t(index), oldSHA, noIncompleteBundle, false,
                                                        &completed, MothershipVDCTestRecoveryFaultPhase::none, &resumedOperationID, &failure) == false)
           {
             basics_log("recoverTestClusterFollowerBrain accepted=0 resumed=1 failure=%s\n", failure.empty() ? "retained follower recovery could not resume" : failure.c_str());
@@ -17012,7 +18798,7 @@ REMOTE_RUNTIME
     preflight.successorBundle = successorSHA;
     uint128_t operationID = 0;
     String noIncompleteBundle = {};
-    if (mothershipRecoverVirtualDatacenterBundle(cluster, bundle, successorSHA, uint32_t(index), oldSHA, noIncompleteBundle,
+    if (mothershipRecoverVirtualDatacenterBundle(cluster, bundle, successorSHA, uint32_t(index), oldSHA, noIncompleteBundle, false,
                                                  &preflight, testFaultAfterPhase, &operationID, &failure) == false)
     {
       basics_log("recoverTestClusterFollowerBrain accepted=0 failure=%s\n", failure.empty() ? "test follower recovery validation failed" : failure.c_str());
@@ -17119,8 +18905,8 @@ REMOTE_RUNTIME
     Message *response = socket.recvExpectedTopic(MothershipTopic::pullRoutableSubnets);
     if (!response) { failure.assign("routable prefix observation unavailable"_ctv); socket.close(); return false; }
     uint8_t *args = response->args; String encoded = {};
-    Message::extractToStringView(args, encoded);
-    const bool valid = args == response->terminal() && BitseryEngine::deserializeSafe(encoded, report) && report.success;
+    const bool valid = ProdigyIngressValidation::extractVariableStringView(args, response->terminal(), encoded) &&
+                       args == response->terminal() && BitseryEngine::deserializeSafe(encoded, report) && report.success;
     socket.close();
     if (!valid) failure.assign("routable prefix observation is invalid"_ctv);
     return valid;
@@ -18170,6 +19956,12 @@ REMOTE_RUNTIME
     socket.close();
     String targetName = cluster.name;
     if (!configureControlTarget(targetName.c_str(), &failure) || !socket.ensureConnected()) return false;
+    return readConnectedManagedClusterStatus(report, failure);
+  }
+
+  bool readConnectedManagedClusterStatus(ClusterStatusReport& report, String& failure)
+  {
+    report = {};
     Message::construct(socket.wBuffer, MothershipTopic::pullClusterReport);
     if (!socket.send()) { failure = socket.ioFailureDetail(); socket.close(); return false; }
     Message *response = socket.recvExpectedTopic(MothershipTopic::pullClusterReport, 1024);
@@ -22188,7 +23980,7 @@ LOCAL_RUNTIME
         (preparation
          ? (response.version != 2 || !response.preparationQuery ||
             !prodigyStatefulDataAuthorityPreparationContextEqual(response.preparation, request.preparation))
-         : (response.version != 1 || response.pairIntentSHA256 != request.pairIntentSHA256 ||
+         : (response.version != request.version || response.pairIntentSHA256 != request.pairIntentSHA256 ||
             !prodigyStatefulDataAuthorityEqual(response.authority, request.authority)))) {
       failure.assign("stateful owner returned a mismatched operation receipt"_ctv); return false;
     }
@@ -22259,12 +24051,9 @@ LOCAL_RUNTIME
     return prodigyComputeSHA256Hex(receipt.scopedFence, receiptSHA256);
   }
 
-  bool abortNametagStatefulPairBeforeFence(MothershipProductionPairRecord& record, String& failure)
+  bool abortNametagStatefulPairBeforeFence(MothershipProductionPairRecord& record,
+      const MothershipProdigyCluster& source, const MothershipProdigyCluster& target, String& failure)
   {
-    if (record.phase == MothershipProductionPairPhase::statefulAbortedBeforeFence) return true;
-    MothershipProdigyCluster routeSource, routeDestination, source, target;
-    if (!productionPairTransportReady(record, routeSource, routeDestination, failure) ||
-        !productionPairDataClusters(record, routeSource, routeDestination, source, target, failure)) return false;
     const auto operation = record.intent.operationUUID;
     if (record.phase != MothershipProductionPairPhase::statefulAbortBeforeFencePending) {
       auto copy = record.intent; String bytes, digest;
@@ -22301,25 +24090,18 @@ LOCAL_RUNTIME
       if (!mothershipProductionPairStatefulCommand(record, MothershipProductionPairPhase::snapshotVerified, preparing) ||
           !observe(preparing, MothershipProductionPairPhase::snapshotVerified, snapshot)) return false;
     }
-    String targetReceipt;
-    if (record.statefulAbortTargetAdmissionIssued) {
+    String targetReceipt = record.statefulTargetCompensationReceiptSHA256;
+    if (targetReceipt.empty() && record.statefulAbortTargetAdmissionIssued) {
       StatefulDataAuthorityOperation catchup, response;
       if (!mothershipProductionPairStatefulCommand(record, MothershipProductionPairPhase::catchupVerified, catchup)) return false;
       auto query = catchup; query.query = true;
       if (!exchangeStatefulDataAuthority(target, query, response, nullptr, failure)) return false;
       if (!response.accepted) {
-        // A lost initial command may have had no effects. Re-establish only
-        // its empty non-writer admission, never the artifact launch substep.
-        catchup.expectedAuthorityGeneration = response.expectedAuthorityGeneration; catchup.expectedMasterUUID = response.expectedMasterUUID;
-        catchup.expectedMasterBootNs = response.expectedMasterBootNs;
-        if (!exchangeStatefulDataAuthority(target, catchup, response, nullptr, failure)) return false;
-        for (uint32_t poll = 0; poll < 300 && !response.accepted; ++poll) {
-          ::usleep(100'000); if (!exchangeStatefulDataAuthority(target, query, response, nullptr, failure)) return false;
-        }
-        if (!response.accepted) return false;
+        failure.assign("historical Nametag stateful compensation is blocked without the exact target Brain authority"_ctv);
+        return false;
       }
       if (!compensateNametagStatefulTarget(record, source, target, catchup, targetReceipt, failure)) return false;
-    } else {
+    } else if (targetReceipt.empty()) {
       String evidence; auto snapshot = record.statefulReceipts.front();
       BitseryEngine::serialize(evidence, snapshot); evidence.append("no-target-command-issued"_ctv);
       if (!prodigyComputeSHA256Hex(evidence, targetReceipt)) return false;
@@ -22345,11 +24127,10 @@ LOCAL_RUNTIME
         record, &failure, &cleanup, &targetReceipt);
   }
 
-  bool advanceNametagStatefulPair(MothershipProductionPairRecord& record, const String& artifactPath, String& failure)
+  bool advanceNametagStatefulPair(MothershipProductionPairRecord& record, const String& artifactPath,
+      MothershipProdigyCluster& routeSource, MothershipProdigyCluster& routeDestination,
+      MothershipProdigyCluster& source, MothershipProdigyCluster& target, String& failure)
   {
-    MothershipProdigyCluster routeSource, routeDestination, source, target;
-    if (!productionPairTransportReady(record, routeSource, routeDestination, failure) ||
-        !productionPairDataClusters(record, routeSource, routeDestination, source, target, failure)) return false;
     const auto& intent = record.intent;
     String artifactDigest; uint64_t artifactBytes = 0;
     if (!mothershipValidateDiscombobulatorContainerBlobContract(artifactPath, &failure) ||
@@ -22377,14 +24158,32 @@ LOCAL_RUNTIME
     const auto order = mothershipProductionPairPhaseOrder(intent, record.phase);
     if ((order >= 2 && order < 7) || record.phase == MothershipProductionPairPhase::targetSelected) {
       const auto phase = order == 8 ? MothershipProductionPairPhase::sourceCleanupVerified : phases[order - 2];
-      { auto registry = openClusterRegistry();
-        if (!registry.prepareProductionPairStatefulCommand(intent.operationUUID, phase, Time::now<TimeResolution::ms>(), record, &failure)) return false; }
       StatefulDataAuthorityOperation command, response;
       if (!mothershipProductionPairStatefulCommand(record, phase, command)) return false;
       const auto& cluster = command.authority.localClusterUUID == source.clusterUUID ? source : target;
       auto query = command; query.query = true;
       if (!exchangeStatefulDataAuthority(cluster, query, response, nullptr, failure)) return false;
-      if (!response.accepted) {
+      const bool alreadyCommitted = response.accepted;
+      if (!alreadyCommitted) {
+        bool predecessorAccepted = false;
+        for (size_t index = record.statefulReceipts.size(); index > 0 && !predecessorAccepted; --index) {
+          StatefulDataAuthorityOperation predecessor;
+          if (!mothershipProductionPairStatefulCommand(record, record.statefulReceipts[index - 1].phase, predecessor) ||
+              predecessor.deploymentID != command.deploymentID ||
+              predecessor.authority.localClusterUUID != command.authority.localClusterUUID ||
+              !prodigyStatefulDataAuthorityCanAdvance(predecessor.authority, command.authority)) continue;
+          predecessor.query = true;
+          if (!exchangeStatefulDataAuthority(cluster, predecessor, response, nullptr, failure)) return false;
+          predecessorAccepted = response.accepted;
+        }
+        if (!predecessorAccepted) {
+          failure.assign("historical Nametag stateful phase is blocked without its exact committed phase or predecessor"_ctv);
+          return false;
+        }
+      }
+      { auto registry = openClusterRegistry();
+        if (!registry.prepareProductionPairStatefulCommand(intent.operationUUID, phase, Time::now<TimeResolution::ms>(), record, &failure)) return false; }
+      if (!alreadyCommitted) {
         command.expectedAuthorityGeneration = response.expectedAuthorityGeneration;
         command.expectedMasterUUID = response.expectedMasterUUID; command.expectedMasterBootNs = response.expectedMasterBootNs;
         if (!exchangeStatefulDataAuthority(cluster, command, response, nullptr, failure)) return false;
@@ -22453,6 +24252,27 @@ LOCAL_RUNTIME
     return record.phase == MothershipProductionPairPhase::cleanupComplete;
   }
 
+  bool resumeNametagStatefulPair(MothershipProductionPairRecord& record, const String& artifactPath, bool abort, String& failure)
+  {
+    if (record.phase == (abort ? MothershipProductionPairPhase::statefulAbortedBeforeFence :
+                               MothershipProductionPairPhase::cleanupComplete)) return true;
+    MothershipProdigyCluster routeSource, routeDestination, source, target;
+    if (!productionPairTransportReady(record, routeSource, routeDestination, failure) ||
+        !productionPairDataClusters(record, routeSource, routeDestination, source, target, failure)) return false;
+    return mothershipResumeHistoricalNametagStatefulPair(record,
+        [&](const StatefulDataAuthorityOperation& query, bool& accepted, String& reason) {
+          const auto& cluster = query.authority.localClusterUUID == source.clusterUUID ? source : target;
+          StatefulDataAuthorityOperation response;
+          if (!exchangeStatefulDataAuthority(cluster, query, response, nullptr, reason)) return false;
+          accepted = response.accepted;
+          return true;
+        },
+        [&] {
+          return abort ? abortNametagStatefulPairBeforeFence(record, source, target, failure) :
+              advanceNametagStatefulPair(record, artifactPath, routeSource, routeDestination, source, target, failure);
+        }, failure);
+  }
+
   // Versioned declaration input contains immutable intent/plan, never app
   // receipts. Every data, route and retirement proof is collected from owners.
   void runNametagStatefulPair(int argc, char *argv[])
@@ -22467,9 +24287,7 @@ LOCAL_RUNTIME
         mothershipProductionPairIntentValid(intent, &failure);
     if (valid) { auto registry = openClusterRegistry();
       valid = registry.admitProductionPair(intent, Time::now<TimeResolution::ms>(), record, resumed, &failure); }
-    if (valid && abort && record.phase == MothershipProductionPairPhase::prepared)
-      valid = advanceNametagStatefulPair(record, String(argv[1]), failure);
-    if (valid) valid = abort ? abortNametagStatefulPairBeforeFence(record, failure) : advanceNametagStatefulPair(record, String(argv[1]), failure);
+    if (valid) valid = resumeNametagStatefulPair(record, String(argv[1]), abort, failure);
     basics_log("nametagStatefulPair success=%u phase=%u complete=%u failure=%s\n", unsigned(valid), unsigned(record.phase),
         unsigned(valid && mothershipProductionPairTerminal(record.phase)), failure.c_str());
     if (!valid) exit(EXIT_FAILURE);
@@ -22488,136 +24306,682 @@ LOCAL_RUNTIME
     if (!valid) failure.assign("usage: prepareNametagStatefulPair OPERATION_UUID ROUTE_UUID SOURCE_CLUSTER SOURCE_DEPLOYMENT_ID SHARD_GROUP TARGET_CLUSTER TARGET_PLAN_JSON TARGET_ARTIFACT OUTPUT_INTENT_BIN"_ctv);
 
     MothershipProdigyCluster source = {}, target = {};
-    CousinRouteRecord route = {}; CousinRouteApplyReceipt routeSourceReceipt = {}, routeDestinationReceipt = {};
+    MothershipNametagStatefulPreparationRecord prior;
     if (valid) {
       auto registry = openClusterRegistry();
-      valid = registry.getClusterByIdentity(String(argv[2]), source, &failure) &&
-          registry.getClusterByIdentity(String(argv[5]), target, &failure) &&
-          registry.crossClusterActiveAuthorized(source.clusterUUID, target.clusterUUID, &failure) &&
-          registry.loadUsableCousinRoute(request.routeUUID, Time::now<TimeResolution::ms>(), route, &failure) &&
-          registry.loadCurrentCousinRouteApplyReceipt(route.routeUUID, CousinRouteHalf::source,
-                                                       routeSourceReceipt, &failure) &&
-          registry.loadCurrentCousinRouteApplyReceipt(route.routeUUID, CousinRouteHalf::destination,
-                                                       routeDestinationReceipt, &failure);
-      if (valid && (source.clusterUUID == target.clusterUUID || source.deploymentMode == MothershipClusterDeploymentMode::test ||
-          target.deploymentMode == MothershipClusterDeploymentMode::test || source.nBrains != 3 || target.nBrains != 3 ||
-          route.sourceClusterUUID != target.clusterUUID || route.destinationClusterUUID != source.clusterUUID)) {
-        failure.assign("Nametag stateful preparation requires an outbound target-to-source route across distinct non-test three-Brain clusters"_ctv);
+      valid = registry.loadNametagStatefulPreparation(request.operationUUID, prior, &failure);
+      if (!valid && failure.equal("record not found"_ctv))
+        failure.assign("historical Nametag stateful preparation requires its existing durable receipt"_ctv);
+      valid = valid && registry.getClusterByIdentity(String(argv[2]), source, &failure) &&
+          registry.getClusterByIdentity(String(argv[5]), target, &failure);
+    }
+    request.sourceClusterUUID = source.clusterUUID;
+    request.targetClusterUUID = target.clusterUUID;
+    request.sourceDeploymentID = sourceDeploymentID;
+    request.shardGroup = uint32_t(shardGroup);
+
+    DeploymentPlan targetPlan = {};
+    bool returnAfterOkay = false;
+    if (valid) valid = prepareDeploymentPlan(target.name.c_str(), argv[6], argv[7], targetPlan, artifactPath,
+                                            returnAfterOkay, failure);
+    socket.close();
+    String requestSHA256;
+    if (valid) {
+      valid = mothershipValidateDiscombobulatorContainerBlobContract(artifactPath, &failure) &&
+          prodigyComputeFileSHA256Hex(artifactPath, targetPlan.config.containerBlobSHA256,
+              &targetPlan.config.containerBlobBytes, &failure) &&
+          BitseryEngine::serialize(request.targetDeploymentPlan, targetPlan) &&
+          mothershipNametagStatefulPreparationRequestValid(request) && BitseryEngine::serialize(requestBytes, request) &&
+          prodigyComputeSHA256Hex(requestBytes, requestSHA256, &failure);
+    }
+    if (valid && prior.requestSHA256 != requestSHA256) {
+      failure.assign("Nametag stateful preparation retry conflicts with its immutable request"_ctv);
+      valid = false;
+    }
+    if (valid) {
+      String encoded;
+      valid = BitseryEngine::serialize(encoded, prior.intent) && ContainerStore::atomicWriteRuntimeFile(String(argv[8]), encoded, &failure);
+    }
+    basics_log("prepareNametagStatefulPair success=%u resumed=%u operationUUID=%s failure=%s\n",
+        unsigned(valid), unsigned(valid), argc ? argv[0] : "", failure.c_str());
+    if (!valid) exit(EXIT_FAILURE);
+  }
+
+  bool exchangeHotRetainedHandoff(const MothershipProdigyCluster& cluster,
+      ProdigyHotRetainedHandoffOperation request, ProdigyHotRetainedHandoffOperation& response,
+      std::chrono::steady_clock::time_point deadline, String& failure, const String *artifactPath = nullptr)
+  {
+    const auto budget = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    if (budget.count() <= 0) {
+      failure.assign("Hot authority request timed out"_ctv);
+      return false;
+    }
+    if (!socket.configureCluster(cluster, &failure)) return false;
+    socket.setRemoteIOTimeoutMs(int(budget.count()));
+    if (artifactPath) {
+      String encoded;
+      auto copy = request;
+      if (!BitseryEngine::serialize(encoded, copy)) {
+        failure.assign("Hot artifact stage request could not be encoded"_ctv);
+        return false;
+      }
+      if (socket.connect() != 0) {
+        failure = socket.connectFailureDetail();
+        return false;
+      }
+      const uint32_t offset = Message::appendHeader(socket.wBuffer, MothershipTopic::statefulDataAuthority);
+      Message::appendValue(socket.wBuffer, encoded);
+      Message::appendFile(socket.wBuffer, *artifactPath);
+      Message::finish(socket.wBuffer, offset);
+      if (!socket.send()) {
+        failure = socket.ioFailureDetail();
+        socket.close();
+        return false;
+      }
+      Message *message = socket.recvExpectedTopic(MothershipTopic::statefulDataAuthority);
+      String payload;
+      auto *args = message ? message->args : nullptr;
+      const bool decoded = message && MothershipTopic(message->topic) == MothershipTopic::statefulDataAuthority &&
+          ProdigyIngressValidation::extractVariableStringView(args, message->terminal(), payload) &&
+          args == message->terminal() && BitseryEngine::deserializeSafe(payload, response);
+      socket.close();
+      if (!decoded) {
+        failure.assign("Hot artifact stage outcome is unknown; query the exact handoff before retrying"_ctv);
+        return false;
+      }
+    } else if (!requestTopicRoundTrip(MothershipTopic::statefulDataAuthority, request, response, failure)) return false;
+    if (!response.response || response.operationUUID != request.operationUUID ||
+        response.protocolVersion != request.protocolVersion || response.query != request.query || response.cancel != request.cancel) {
+      failure.assign("Hot authority response changed operation or protocol"_ctv);
+      return false;
+    }
+    if (!response.failure.empty()) { failure = response.failure; return false; }
+    return true;
+  }
+
+  bool hotRetainedStatusMatches(const ProdigyHotRetainedHandoffOperation& status,
+      const ProdigyHotRetainedHandoff& expected, String& failure)
+  {
+    if (!status.handoff.sameIdentity(expected) ||
+        status.handoff.receipt.phase < expected.receipt.phase || !status.expectedAuthorityGeneration ||
+        !status.expectedMasterUUID || status.expectedMasterBootNs <= 0) {
+      failure.assign("Hot status does not bind the exact handoff, authority, and monotonic phase"_ctv);
+      return false;
+    }
+    return true;
+  }
+
+  // This is the only recovery path after an artifact-bearing v8 request may
+  // have reached Brain but its reply did not reach Mothership. It makes one
+  // exact status/query attempt per iteration and never receives an artifact
+  // path, so a retry cannot remutate the stage operation.
+  bool pollHotRetainedArtifactStage(const MothershipProdigyCluster& cluster,
+      const ProdigyHotRetainedHandoff& expected, uint64_t authorityGeneration,
+      uint128_t masterUUID, int64_t masterBootNs, std::chrono::steady_clock::time_point deadline,
+      ProdigyHotRetainedHandoffOperation& settled, String& failure)
+  {
+    using Operation = ProdigyHotRetainedHandoffOperation;
+    String lastQueryFailure;
+    while (std::chrono::steady_clock::now() < deadline) {
+      Operation status, observed, query;
+      status.protocolVersion = Operation::statusVersion;
+      status.operationUUID = expected.operationUUID;
+      if (!exchangeHotRetainedHandoff(cluster, status, observed, deadline, failure)) {
+        lastQueryFailure = failure;
+        failure.clear();
+        ::usleep(100'000);
+        continue;
+      }
+      if (!observed.handoff.sameIdentity(expected) ||
+          observed.handoff.receipt.phase < expected.receipt.phase ||
+          observed.handoff.receipt.generation < expected.receipt.generation ||
+          !observed.expectedAuthorityGeneration || !observed.expectedMasterUUID || observed.expectedMasterBootNs <= 0 ||
+          !observed.cancellation.sameValue({}) ||
+          (masterUUID && (observed.expectedMasterUUID != masterUUID || observed.expectedMasterBootNs != masterBootNs))) {
+        if (failure.empty()) failure.assign("Hot artifact recovery status changed the exact handoff or authority"_ctv);
+        return false;
+      }
+      if (prodigyHotRetainedArtifactStageDurablyComplete(expected, observed.handoff)) {
+        if (authorityGeneration && observed.expectedAuthorityGeneration < authorityGeneration) {
+          failure.assign("Hot artifact recovery durable phase regressed its authority generation"_ctv);
+          return false;
+        }
+        settled = std::move(observed);
+        settled.accepted = true;
+        return true;
+      }
+      if ((authorityGeneration && observed.expectedAuthorityGeneration != authorityGeneration) ||
+          (authorityGeneration && !observed.handoff.receipt.sameValue(expected.receipt))) {
+        failure.assign("Hot artifact recovery changed authority before durable readback completion"_ctv);
+        return false;
+      }
+      if (!authorityGeneration) {
+        authorityGeneration = observed.expectedAuthorityGeneration;
+        masterUUID = observed.expectedMasterUUID;
+        masterBootNs = observed.expectedMasterBootNs;
+      }
+      if (!prodigyMakeHotRetainedArtifactStageRecoveryQuery(observed.handoff,
+              observed.expectedAuthorityGeneration, observed.expectedMasterUUID, observed.expectedMasterBootNs, query) ||
+          !exchangeHotRetainedHandoff(cluster, query, settled, deadline, failure)) {
+        lastQueryFailure = failure;
+        failure.clear();
+        ::usleep(100'000);
+        continue;
+      }
+      if (!prodigyHotRetainedArtifactStageRecoveryReplyMatches(query, settled)) {
+        // A nonmutating v8 query may race the autonomous durable transition.
+        // Re-read status; only readbacksVerified or a later exact phase can
+        // turn that race into success.
+        lastQueryFailure.assign("Hot artifact recovery query raced a changed receipt or authority"_ctv);
+        ::usleep(100'000);
+        continue;
+      }
+      if (settled.accepted) return true;
+      ::usleep(100'000);
+    }
+    failure = lastQueryFailure;
+    if (failure.empty()) failure.assign("Hot artifact stage did not reach the full cohort before its deadline"_ctv);
+    return false;
+  }
+
+  void runStageHotRetainedArtifact(int argc, char *argv[])
+  {
+    using Operation = ProdigyHotRetainedHandoffOperation;
+    String failure, output, digest, artifactPath;
+    Operation status, reply, request;
+    MothershipProdigyCluster cluster = {};
+    bool valid = argc == 5 && prodigyParseCanonicalHex128(String(argv[0]), request.operationUUID) && request.operationUUID;
+    if (!valid) failure.assign("usage: stageHotRetainedArtifact OPERATION_UUID CLUSTER RECEIPT_BIN ARTIFACT OUTPUT_STAGE_BIN"_ctv);
+    if (valid) { auto registry = openClusterRegistry(); valid = registry.getClusterByIdentity(String(argv[1]), cluster, &failure); }
+    if (valid) valid = loadHotRetainedHandoffReceipt(argv[2], request.operationUUID, cluster, request.handoff, failure);
+    if (valid) artifactPath.assign(argv[3]);
+    if (valid) valid = mothershipValidateDiscombobulatorContainerBlobContract(artifactPath, &failure) &&
+        prodigyComputeFileSHA256Hex(artifactPath, digest, nullptr, &failure) &&
+        digest == request.handoff.successorArtifactSHA256;
+    if (valid) {
+      uint64_t artifactBytes = 0;
+      valid = prodigyComputeFileSHA256Hex(artifactPath, digest, &artifactBytes, &failure) &&
+          artifactBytes == request.handoff.successorArtifactBytes;
+    }
+    if (valid) {
+      status.protocolVersion = Operation::statusVersion;
+      status.operationUUID = request.operationUUID;
+      valid = exchangeHotRetainedHandoff(cluster, status, reply,
+          std::chrono::steady_clock::now() + std::chrono::seconds(12), failure) &&
+          hotRetainedStatusMatches(reply, request.handoff, failure);
+    }
+    if (valid) {
+      request.protocolVersion = Operation::artifactStageVersion;
+      request.handoff = reply.handoff;
+      request.expectedAuthorityGeneration = reply.expectedAuthorityGeneration;
+      request.expectedMasterUUID = reply.expectedMasterUUID;
+      request.expectedMasterBootNs = reply.expectedMasterBootNs;
+      request.query = false;
+      request.response = request.accepted = request.cancel = false;
+      valid = exchangeHotRetainedHandoff(cluster, request, reply,
+          std::chrono::steady_clock::now() + std::chrono::seconds(12), failure, &artifactPath) &&
+          reply.handoff.sameIdentity(request.handoff) &&
+          reply.expectedAuthorityGeneration == request.expectedAuthorityGeneration &&
+          reply.expectedMasterUUID == request.expectedMasterUUID &&
+          reply.expectedMasterBootNs == request.expectedMasterBootNs;
+      if (!valid && failure.empty()) failure.assign("Hot artifact stage changed its current authority binding"_ctv);
+    }
+    // Even a failed request may have been accepted after its response was
+    // lost. Recover exclusively through the exact status/query helper; it
+    // never passes artifactPath and therefore can never submit v8 again.
+    const String stageFailure = failure;
+    failure.clear();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    if (request.expectedAuthorityGeneration && request.expectedMasterUUID && request.expectedMasterBootNs > 0) {
+      valid = pollHotRetainedArtifactStage(cluster, request.handoff, request.expectedAuthorityGeneration,
+          request.expectedMasterUUID, request.expectedMasterBootNs, deadline, reply, failure);
+    }
+    if (!valid && failure.empty()) failure = stageFailure;
+    if (valid) valid = BitseryEngine::serialize(output, reply.handoff) &&
+        ContainerStore::atomicWriteRuntimeFile(String(argv[4]), output, &failure);
+    if (!valid && failure.empty()) failure.assign("Hot artifact stage did not bind the exact retained handoff"_ctv);
+    basics_log("stageHotRetainedArtifact success=%u operationUUID=%s phase=%u failure=%s\n", unsigned(valid),
+        argc ? argv[0] : "", unsigned(reply.handoff.receipt.phase), failure.c_str());
+    if (!valid) exit(EXIT_FAILURE);
+  }
+
+  void runStatusHotRetainedHandoff(int argc, char *argv[])
+  {
+    using Operation = ProdigyHotRetainedHandoffOperation;
+    String failure, output;
+    Operation status, reply;
+    MothershipProdigyCluster cluster = {};
+    ProdigyHotRetainedHandoff expected = {};
+    bool valid = argc == 4 && prodigyParseCanonicalHex128(String(argv[0]), status.operationUUID) && status.operationUUID;
+    if (!valid) failure.assign("usage: statusHotRetainedHandoff OPERATION_UUID CLUSTER EXPECTED_RECORD_BIN OUTPUT_RECORD_BIN"_ctv);
+    if (valid) { auto registry = openClusterRegistry(); valid = registry.getClusterByIdentity(String(argv[1]), cluster, &failure); }
+    if (valid) valid = loadHotRetainedHandoffReceipt(argv[2], status.operationUUID, cluster, expected, failure);
+    if (valid) {
+      status.protocolVersion = Operation::statusVersion;
+      valid = exchangeHotRetainedHandoff(cluster, status, reply,
+          std::chrono::steady_clock::now() + std::chrono::seconds(12), failure) &&
+          hotRetainedStatusMatches(reply, expected, failure);
+    }
+    if (valid) valid = BitseryEngine::serialize(output, reply.handoff) &&
+        ContainerStore::atomicWriteRuntimeFile(String(argv[3]), output, &failure);
+    if (!valid && failure.empty()) failure.assign("Hot handoff status does not bind the exact expected record"_ctv);
+    basics_log("statusHotRetainedHandoff success=%u operationUUID=%s phase=%u failure=%s\n", unsigned(valid),
+        argc ? argv[0] : "", unsigned(reply.handoff.receipt.phase), failure.c_str());
+    if (!valid) exit(EXIT_FAILURE);
+  }
+
+  void runStatusHotRetainedArtifact(int argc, char *argv[])
+  {
+    String failure, output;
+    ProdigyHotRetainedHandoff expected;
+    ProdigyHotRetainedHandoffOperation settled;
+    MothershipProdigyCluster cluster;
+    uint128_t operationUUID = 0;
+    bool valid = argc == 4 && prodigyParseCanonicalHex128(String(argv[0]), operationUUID) && operationUUID;
+    if (!valid) failure.assign("usage: statusHotRetainedArtifact OPERATION_UUID CLUSTER EXPECTED_RECORD_BIN OUTPUT_STAGE_BIN"_ctv);
+    if (valid) { auto registry = openClusterRegistry(); valid = registry.getClusterByIdentity(String(argv[1]), cluster, &failure); }
+    if (valid) valid = loadHotRetainedHandoffReceipt(argv[2], operationUUID, cluster, expected, failure);
+    if (valid) valid = pollHotRetainedArtifactStage(cluster, expected, 0, 0, 0,
+        std::chrono::steady_clock::now() + std::chrono::seconds(30), settled, failure);
+    if (valid) valid = BitseryEngine::serialize(output, settled.handoff) &&
+        ContainerStore::atomicWriteRuntimeFile(String(argv[3]), output, &failure);
+    if (!valid && failure.empty()) failure.assign("Hot artifact status did not bind the exact staged handoff"_ctv);
+    basics_log("statusHotRetainedArtifact success=%u operationUUID=%s phase=%u failure=%s\n", unsigned(valid),
+        argc ? argv[0] : "", unsigned(settled.handoff.receipt.phase), failure.c_str());
+    if (!valid) exit(EXIT_FAILURE);
+  }
+
+  bool pollHotRetainedDiscovery(const MothershipProdigyCluster& cluster,
+      const ProdigyHotRetainedHandoffOperation& query, ProdigyHotRetainedHandoffOperation& observation, String& failure)
+  {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (!exchangeHotRetainedHandoff(cluster, query, observation, deadline, failure)) return false;
+      if (!prodigyHotRetainedDiscoveryReplyMatches(query, observation)) {
+        failure.assign("Hot discovery response changed its master, authority, attempt, source or target identity"_ctv);
+        return false;
+      }
+      if (observation.accepted) return true;
+      ::usleep(100'000);
+    }
+    failure.assign("Hot discovery timed out awaiting three live Neuron observations"_ctv);
+    return false;
+  }
+
+  bool settleHotRetainedMutation(const MothershipProdigyCluster& cluster,
+      ProdigyHotRetainedHandoffOperation request, ProdigyHotRetainedHandoffOperation& response, String& failure)
+  {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    auto matches = [&] {
+      return request.cancel ? response.handoff.sameIdentity(request.handoff) &&
+          response.handoff.receipt.sameValue(request.handoff.receipt) &&
+          prodigyHotRetainedCancellationMatches(response.handoff, response.cancellation) :
+          prodigyHotRetainedReservationMatchesDiscovery(response.handoff, request.handoff);
+    };
+    if (!exchangeHotRetainedHandoff(cluster, request, response, deadline, failure)) return false;
+    ProdigyHotRetainedHandoffOperation query;
+    query.operationUUID = request.operationUUID;
+    query.protocolVersion = request.protocolVersion;
+    for (;;) {
+      if (!matches()) {
+        failure.assign("Hot authority returned a different prepared reservation or release proof"_ctv);
+        return false;
+      }
+      if (response.accepted) return true;
+      ::usleep(100'000);
+      if (!exchangeHotRetainedHandoff(cluster, query, response, deadline, failure)) return false;
+    }
+  }
+
+  bool reserveHotRetainedPreparation(const MothershipProdigyCluster& cluster,
+      const MothershipHotRetainedPreparationRecord& recorded, ProdigyHotRetainedHandoff& reserved, String& failure)
+  {
+    using Operation = ProdigyHotRetainedHandoffOperation;
+    Operation status, reply;
+    status.protocolVersion = Operation::reservationVersion;
+    status.operationUUID = recorded.request.operationUUID;
+    if (!exchangeHotRetainedHandoff(cluster, status, reply,
+          std::chrono::steady_clock::now() + std::chrono::seconds(12), failure)) return false;
+    if (reply.handoff.operationUUID) {
+      if (!reply.accepted || !prodigyHotRetainedReservationMatchesDiscovery(reply.handoff, recorded.discovery.handoff)) {
+        failure.assign("Hot reservation status is pending or differs from the recorded discovery"_ctv);
+        return false;
+      }
+      reserved = std::move(reply.handoff);
+      return true;
+    }
+    DeploymentIdentityReport source;
+    Operation query, observed;
+    if (!readDeploymentIdentity(cluster, recorded.request.sourceDeploymentID, source, failure, true, false, true) ||
+        !mothershipProjectHotRetainedDiscovery(recorded.request, source, recorded.discovery.discoveryAttempt, query) ||
+        !pollHotRetainedDiscovery(cluster, query, observed, failure)) return false;
+    if (!observed.handoff.sameIdentity(recorded.discovery.handoff)) {
+      failure.assign("Hot source identity changed since the immutable preparation"_ctv);
+      return false;
+    }
+    auto reserve = observed;
+    reserve.protocolVersion = Operation::reservationVersion;
+    reserve.query = reserve.response = reserve.accepted = false;
+    reserve.successorDeploymentPlan = recorded.request.successorDeploymentPlan;
+    if (!settleHotRetainedMutation(cluster, reserve, reply, failure)) return false;
+    reserved = std::move(reply.handoff);
+    return true;
+  }
+
+  // Discovery observes the source without fencing. An explicit reservation
+  // binds three successor identities and has a separately callable release.
+  void runPrepareHotRetainedHandoff(int argc, char *argv[])
+  {
+    String failure = {}, artifactPath = {}, requestBytes = {}, output = {};
+    MothershipHotRetainedPreparationRequest request = {};
+    uint64_t sourceDeploymentID = 0;
+    const bool reserve = argc == 7 && std::strcmp(argv[6], "--reserve") == 0;
+    bool valid = (argc == 6 || reserve) && prodigyParseCanonicalHex128(String(argv[0]), request.operationUUID) &&
+        request.operationUUID != 0 && mothershipParseUnsignedArgument(argv[2], UINT64_MAX, sourceDeploymentID) && sourceDeploymentID != 0;
+    if (!valid) failure.assign("usage: prepareHotRetainedHandoff OPERATION_UUID CLUSTER SOURCE_DEPLOYMENT_ID SUCCESSOR_PLAN_JSON DISCOMBOBULATOR_APP_ARTIFACT OUTPUT_RECORD_BIN [--reserve]"_ctv);
+    MothershipProdigyCluster cluster = {};
+    if (valid) { auto registry = openClusterRegistry(); valid = registry.getClusterByIdentity(String(argv[1]), cluster, &failure); }
+    DeploymentPlan plan = {}; bool returnAfterOkay = false;
+    if (valid) valid = prepareDeploymentPlan(cluster.name.c_str(), argv[3], argv[4], plan, artifactPath, returnAfterOkay, failure);
+    socket.close();
+    request.clusterUUID = cluster.clusterUUID; request.sourceDeploymentID = sourceDeploymentID;
+    if (valid) valid = mothershipValidateDiscombobulatorContainerBlobContract(artifactPath, &failure) &&
+        prodigyComputeFileSHA256Hex(artifactPath, plan.config.containerBlobSHA256, &plan.config.containerBlobBytes, &failure);
+    if (valid) {
+      request.successorArtifactSHA256 = plan.config.containerBlobSHA256;
+      request.successorArtifactBytes = plan.config.containerBlobBytes;
+      valid = BitseryEngine::serialize(request.successorDeploymentPlan, plan) &&
+          prodigyComputeSHA256Hex(request.successorDeploymentPlan, request.successorPlanSHA256, &failure) &&
+          mothershipHotRetainedPreparationRequestValid(request) && BitseryEngine::serialize(requestBytes, request);
+      if (!valid && failure.empty())
+        failure.assign("Hot retained storage import requires an exact local-single-writer Hot successor plan"_ctv);
+    }
+    MothershipHotRetainedPreparationRecord proposed = {}, recorded = {};
+    bool resumed = false;
+    if (valid) {
+      valid = prodigyComputeSHA256Hex(requestBytes, proposed.requestSHA256, &failure);
+      proposed.request = request;
+      if (valid) {
+        auto registry = openClusterRegistry();
+        valid = registry.findHotRetainedPreparation(request.operationUUID, proposed.requestSHA256, recorded, resumed, &failure);
+      }
+    }
+    if (valid && !resumed) {
+      DeploymentIdentityReport source;
+      // The opted-in v7 identity report carries the single Hot writer shard.
+      valid = readDeploymentIdentity(cluster, sourceDeploymentID, source, failure, true, false, true);
+      ProdigyHotRetainedHandoffOperation query;
+      uint64_t attempt = 0;
+      if (valid && (RAND_priv_bytes(reinterpret_cast<unsigned char*>(&attempt), sizeof(attempt)) != 1 ||
+                    !mothershipProjectHotRetainedDiscovery(request, source, attempt, query))) {
+        failure = source.statefulCohortFailure;
+        if (failure.empty()) failure.assign("exact live Hot shard 0 identity is unavailable"_ctv);
         valid = false;
       }
+      if (valid) valid = pollHotRetainedDiscovery(cluster, query, proposed.discovery, failure);
+      if (valid) proposed.sourceDeploymentPlan = std::move(source.normalizedDeploymentPlan);
+      if (valid && mothershipHotRetainedPreparationDigest(proposed, proposed.discoverySHA256)) {
+        auto registry = openClusterRegistry();
+        valid = registry.persistHotRetainedPreparation(proposed, recorded, resumed, &failure);
+      } else valid = false;
     }
-    request.sourceClusterUUID = source.clusterUUID; request.targetClusterUUID = target.clusterUUID;
-    request.sourceDeploymentID = sourceDeploymentID; request.shardGroup = uint32_t(shardGroup);
+    ProdigyHotRetainedHandoff reserved;
+    if (valid && reserve) valid = reserveHotRetainedPreparation(cluster, recorded, reserved, failure);
+    if (valid) valid = (reserve ? BitseryEngine::serialize(output, reserved) : BitseryEngine::serialize(output, recorded)) &&
+        ContainerStore::atomicWriteRuntimeFile(String(argv[5]), output, &failure);
+    if (!valid && failure.empty()) failure.assign("Hot preparation request or receipt is invalid"_ctv);
+    basics_log("prepareHotRetainedHandoff success=%u resumed=%u operationUUID=%s observedMembers=%u discoverySHA256=%s reservedGeneration=%llu failure=%s\n",
+               unsigned(valid), unsigned(resumed), argc ? argv[0] : "", unsigned(recorded.discovery.handoff.members.size()),
+               recorded.discoverySHA256.c_str(), (unsigned long long)reserved.receipt.generation, failure.c_str());
+    if (!valid) exit(EXIT_FAILURE);
+  }
 
-    DeploymentPlan targetPlan = {}; bool returnAfterOkay = false;
-    if (valid) valid = prepareDeploymentPlan(target.name.c_str(), argv[6], argv[7], targetPlan,
-                                             artifactPath, returnAfterOkay, failure);
-    socket.close();
-    // Stateful preparation persists this normalized plan before it asks the
-    // source cohort to reserve the handoff.  Bind the exact artifact first,
-    // just as the normal artifact owner does before hashing a plan.
-    if (valid) valid = mothershipValidateDiscombobulatorContainerBlobContract(artifactPath, &failure) &&
-        prodigyComputeFileSHA256Hex(artifactPath, targetPlan.config.containerBlobSHA256,
-                                    &targetPlan.config.containerBlobBytes, &failure);
+  void runCancelHotRetainedPreparation(int argc, char *argv[])
+  {
+    using Operation = ProdigyHotRetainedHandoffOperation;
+    Operation request, status;
+    request.protocolVersion = Operation::cancellationVersion;
+    String failure, bytes, output;
+    bool valid = argc == 4 && prodigyParseCanonicalHex128(String(argv[0]), request.operationUUID) && request.operationUUID;
+    if (!valid) failure.assign("usage: cancelHotRetainedPreparation OPERATION_UUID CLUSTER PREPARED_RECORD_BIN OUTPUT_RELEASE_BIN"_ctv);
+    MothershipProdigyCluster cluster;
     if (valid) {
-      auto planCopy = targetPlan;
-      valid = BitseryEngine::serialize(request.targetDeploymentPlan, planCopy) &&
-          mothershipNametagStatefulPreparationRequestValid(request) &&
-          BitseryEngine::serialize(requestBytes, request);
-      if (!valid && failure.empty()) failure.assign("Nametag stateful preparation request could not be canonicalized"_ctv);
-    }
-    String requestSHA256 = {};
-    if (valid) valid = prodigyComputeSHA256Hex(requestBytes, requestSHA256, &failure);
-    if (valid) {
-      MothershipNametagStatefulPreparationRecord prior = {}; String readFailure = {};
       auto registry = openClusterRegistry();
-      if (registry.loadNametagStatefulPreparation(request.operationUUID, prior, &readFailure)) {
-        if (prior.requestSHA256 != requestSHA256) { failure.assign("Nametag stateful preparation retry conflicts with its immutable request"_ctv); valid = false; }
-        else { String encoded = {}; auto copy = prior.intent; BitseryEngine::serialize(encoded, copy);
-          valid = ContainerStore::atomicWriteRuntimeFile(String(argv[8]), encoded, &failure);
-          basics_log("prepareNametagStatefulPair success=%u resumed=1 operationUUID=%s failure=%s\n", unsigned(valid), argv[0], failure.c_str());
-          if (!valid) exit(EXIT_FAILURE); return;
-        }
-      } else if (!readFailure.equal("record not found"_ctv)) { failure = readFailure; valid = false; }
+      valid = registry.getClusterByIdentity(String(argv[1]), cluster, &failure);
     }
-    ProdigyLocalCousinServicePermissionResponse routeSourcePermission = {}, routeDestinationPermission = {};
-    ClusterStatusReport sourceStatus = {}, targetStatus = {}; DeploymentIdentityReport sourceReport = {};
-    if (valid) valid = source.deploymentMode != MothershipClusterDeploymentMode::test && target.deploymentMode != MothershipClusterDeploymentMode::test &&
-        productionClusterHealthy(source, sourceStatus, failure) && productionClusterHealthy(target, targetStatus, failure) &&
-        readLocalCousinServicePermission(target, route.sourcePermissionUUID, routeSourcePermission, failure) &&
-        readLocalCousinServicePermission(source, route.destinationPermissionUUID, routeDestinationPermission, failure) &&
-        routeSourcePermission.permission.purpose == ProdigyCousinServicePurpose::statefulCousin &&
-        routeDestinationPermission.permission.purpose == ProdigyCousinServicePurpose::statefulCousin &&
-        readDeploymentIdentity(source, request.sourceDeploymentID, sourceReport, failure);
-    MothershipProductionWorkloadIdentity sourceWorkload = {}, targetWorkload = {};
-    String artifactDigest = {}; uint64_t artifactBytes = 0;
     if (valid) {
-      String targetPlanDigest = {};
-      const uint64_t selectedShardReplicaCount = uint64_t(sourceReport.nShardGroups) * 3;
-      valid = sourceReport.isStateful && sourceReport.applicationID >= 3 && sourceReport.applicationID <= 4 &&
-          prodigyDeploymentIdentityReportVersionSupported(sourceReport.version, 2) && sourceReport.nShardGroups == 3 &&
-          request.shardGroup < sourceReport.nShardGroups && selectedShardReplicaCount <= UINT32_MAX &&
-          sourceReport.nTarget == selectedShardReplicaCount && sourceReport.nDeployed == selectedShardReplicaCount &&
-          sourceReport.nHealthy == selectedShardReplicaCount &&
-          sourceReport.clusterUUID == source.clusterUUID &&
-          mothershipValidateDiscombobulatorContainerBlobContract(artifactPath, &failure) &&
-          prodigyComputeFileSHA256Hex(artifactPath, artifactDigest, &artifactBytes, &failure) &&
-          prodigyComputeSHA256Hex(request.targetDeploymentPlan, targetPlanDigest, &failure) &&
-          targetPlan.isStateful && targetPlan.config.type == ApplicationType::stateful &&
-          targetPlan.config.applicationID == sourceReport.applicationID && targetPlan.config.containerBlobSHA256 == artifactDigest &&
-          targetPlan.config.containerBlobBytes == artifactBytes &&
-          !targetPlan.stateful.neverShard &&
-          StatefulMeshRoles::forShardGroup(targetPlan.stateful, targetPlan.config.applicationID,
-              request.shardGroup).hasDistinctServices();
-      sourceWorkload.clusterUUID = source.clusterUUID; sourceWorkload.applicationID = sourceReport.applicationID;
-      sourceWorkload.deploymentID = sourceReport.deploymentID; sourceWorkload.canonicalPlanSHA256 = sourceReport.canonicalPlanSHA256;
-      sourceWorkload.artifactSHA256 = sourceReport.containerBlobSHA256; sourceWorkload.artifactBytes = sourceReport.containerBlobBytes; sourceWorkload.replicas = 3;
-      targetWorkload.clusterUUID = target.clusterUUID; targetWorkload.applicationID = targetPlan.config.applicationID;
-      targetWorkload.deploymentID = targetPlan.config.deploymentID(); targetWorkload.canonicalPlanSHA256 = targetPlanDigest;
-      targetWorkload.artifactSHA256 = artifactDigest; targetWorkload.artifactBytes = artifactBytes; targetWorkload.replicas = 3;
-      valid = valid && mothershipProductionWorkloadIdentityValid(sourceWorkload, true) &&
-          mothershipProductionWorkloadIdentityValid(targetWorkload, true);
+      constexpr size_t maximumPreparedBytes = 32 * 1024;
+      Filesystem::openReadAtClose(-1, String(argv[2]), bytes, maximumPreparedBytes + 1);
+      valid = !bytes.empty() && bytes.size() <= maximumPreparedBytes &&
+          BitseryEngine::deserializeSafe(bytes, request.handoff) && prodigyHotRetainedHandoffValid(request.handoff) &&
+          request.handoff.receipt.phase == ProdigyHotRetainedHandoffPhase::prepared &&
+          request.handoff.operationUUID == request.operationUUID && request.handoff.clusterUUID == cluster.clusterUUID;
     }
-    Vector<uint128_t> targetMachines = {};
-    if (valid) { for (const auto& machine : targetStatus.topology.machines) targetMachines.push_back(machine.uuid); std::sort(targetMachines.begin(), targetMachines.end()); }
-    StatefulDataAuthorityOperation challenge = {}, response = {};
+    if (valid) valid = exchangeHotRetainedHandoff(cluster, request, status,
+        std::chrono::steady_clock::now() + std::chrono::seconds(12), failure) &&
+        status.handoff.sameIdentity(request.handoff) && status.handoff.receipt.sameValue(request.handoff.receipt);
     if (valid) {
-      challenge.version = 2; challenge.query = true; challenge.preparationQuery = true;
-      challenge.deploymentID = request.sourceDeploymentID; challenge.preparation.requestUUID = Random::generateNumberWithNBits<128, uint128_t>();
-      challenge.preparation.clusterUUID = source.clusterUUID; challenge.preparation.applicationID = sourceReport.applicationID;
-      challenge.preparation.deploymentID = request.sourceDeploymentID;
-      challenge.preparation.shardGroup = request.shardGroup; challenge.preparation.nShardGroups = sourceReport.nShardGroups;
-      // A stale first round is intentionally used only to learn current master
-      // identity; no member is addressed until the canonical cohort is returned.
-      (void)exchangeStatefulDataAuthority(source, challenge, response, nullptr, failure);
-      challenge.expectedAuthorityGeneration = response.expectedAuthorityGeneration; challenge.expectedMasterUUID = response.expectedMasterUUID;
-      challenge.expectedMasterBootNs = response.expectedMasterBootNs; failure.clear();
-      valid = challenge.preparation.requestUUID != 0 && challenge.expectedAuthorityGeneration != 0 && challenge.expectedMasterUUID != 0 &&
-          exchangeStatefulDataAuthority(source, challenge, response, nullptr, failure) && response.accepted && response.cohort.size() == 3 &&
-          std::all_of(response.cohort.begin(), response.cohort.end(), [&](const auto& member) {
-            return member.isSource && member.shardGroup == request.shardGroup;
-          });
-      if (valid) challenge.cohort = response.cohort;
-      for (uint32_t poll = 0; valid && poll < 300; ++poll) {
-        valid = exchangeStatefulDataAuthority(source, challenge, response, nullptr, failure);
-        if (valid && response.ready) break;
-        if (valid) ::usleep(100'000);
+      request.query = false;
+      request.cancel = true;
+      request.expectedAuthorityGeneration = status.expectedAuthorityGeneration;
+      request.expectedMasterUUID = status.expectedMasterUUID;
+      request.expectedMasterBootNs = status.expectedMasterBootNs;
+      valid = settleHotRetainedMutation(cluster, request, status, failure) &&
+          BitseryEngine::serialize(output, status.cancellation) &&
+          ContainerStore::atomicWriteRuntimeFile(String(argv[3]), output, &failure);
+    }
+    if (!valid && failure.empty()) failure.assign("Hot cancellation does not bind the exact prepared reservation"_ctv);
+    basics_log("cancelHotRetainedPreparation success=%u operationUUID=%s generation=%llu failure=%s\n",
+               unsigned(valid), argc ? argv[0] : "", (unsigned long long)status.cancellation.generation, failure.c_str());
+    if (!valid) exit(EXIT_FAILURE);
+  }
+
+  bool loadHotRetainedHandoffReceipt(const char *path, uint128_t operationUUID,
+      const MothershipProdigyCluster& cluster, ProdigyHotRetainedHandoff& handoff, String& failure)
+  {
+    String bytes;
+    constexpr size_t maximumReceiptBytes = 32 * 1024;
+    Filesystem::openReadAtClose(-1, String(path), bytes, maximumReceiptBytes + 1);
+    if (bytes.empty() || bytes.size() > maximumReceiptBytes ||
+        !BitseryEngine::deserializeSafe(bytes, handoff) || !prodigyHotRetainedHandoffValid(handoff) ||
+        handoff.operationUUID != operationUUID || handoff.clusterUUID != cluster.clusterUUID)
+    {
+      failure.assign("Hot lifecycle receipt does not bind the requested operation and cluster"_ctv);
+      return false;
+    }
+    return true;
+  }
+
+  bool pollHotRetainedLifecycleReceipt(const MothershipProdigyCluster& cluster,
+      const ProdigyHotRetainedHandoff& expected, uint64_t authorityGeneration, uint128_t masterUUID,
+      int64_t masterBootNs, ProdigyHotRetainedHandoffPhase phase, ProdigyHotRetainedHandoff& settled,
+      String& failure)
+  {
+    using Operation = ProdigyHotRetainedHandoffOperation;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+      Operation status, reply;
+      status.protocolVersion = Operation::statusVersion;
+      status.operationUUID = expected.operationUUID;
+      if (!exchangeHotRetainedHandoff(cluster, status, reply, deadline, failure)) return false;
+      if (!reply.handoff.sameIdentity(expected) || reply.expectedAuthorityGeneration < authorityGeneration ||
+          reply.expectedMasterUUID != masterUUID || reply.expectedMasterBootNs != masterBootNs)
+      {
+        failure.assign("Hot lifecycle authority or prepared handoff changed while awaiting settlement"_ctv);
+        return false;
       }
-      valid = valid && response.ready && prodigyStatefulDataAuthorityPreparationMembersAgree(challenge.preparation, challenge.cohort, response.preparationMembers);
+      settled = reply.handoff;
+      if (reply.accepted && reply.handoff.receipt.phase >= phase)
+      {
+        return true;
+      }
+      ::usleep(100'000);
     }
-    MothershipProductionPairIntent intent = {}; MothershipNametagStatefulPreparationRecord prepared = {}, recorded = {}; bool resumed = false;
+    failure.assign("Hot lifecycle receipt did not settle before its deadline"_ctv);
+    return false;
+  }
+
+  bool advanceHotRetainedLifecycle(const MothershipProdigyCluster& cluster,
+      ProdigyHotRetainedHandoffOperation request, ProdigyHotRetainedHandoffPhase prerequisite,
+      ProdigyHotRetainedHandoffPhase phase,
+      ProdigyHotRetainedHandoff& settled, String& failure)
+  {
+    using Operation = ProdigyHotRetainedHandoffOperation;
+    Operation status, reply;
+    status.protocolVersion = Operation::statusVersion;
+    status.operationUUID = request.operationUUID;
+    if (!exchangeHotRetainedHandoff(cluster, status, reply,
+          std::chrono::steady_clock::now() + std::chrono::seconds(12), failure) ||
+        !reply.handoff.sameIdentity(request.handoff) || !reply.expectedAuthorityGeneration ||
+        !reply.expectedMasterUUID || reply.expectedMasterBootNs <= 0)
+    {
+      if (failure.empty()) failure.assign("Hot lifecycle status does not bind the exact prepared handoff and authority"_ctv);
+      return false;
+    }
+    request.handoff = reply.handoff;
+    request.expectedAuthorityGeneration = reply.expectedAuthorityGeneration;
+    request.expectedMasterUUID = reply.expectedMasterUUID;
+    request.expectedMasterBootNs = reply.expectedMasterBootNs;
+    if (reply.handoff.receipt.phase < prerequisite) {
+      if (!pollHotRetainedLifecycleReceipt(cluster, request.handoff, request.expectedAuthorityGeneration,
+          request.expectedMasterUUID, request.expectedMasterBootNs, prerequisite, request.handoff, failure)) return false;
+      status = {};
+      status.protocolVersion = Operation::statusVersion;
+      status.operationUUID = request.operationUUID;
+      if (!exchangeHotRetainedHandoff(cluster, status, reply,
+            std::chrono::steady_clock::now() + std::chrono::seconds(12), failure) ||
+          !reply.handoff.sameIdentity(request.handoff) || !reply.expectedAuthorityGeneration ||
+          !reply.expectedMasterUUID || reply.expectedMasterBootNs <= 0) {
+        if (failure.empty()) failure.assign("Hot lifecycle fresh status does not bind the exact settled prerequisite"_ctv);
+        return false;
+      }
+      request.handoff = reply.handoff;
+      request.expectedAuthorityGeneration = reply.expectedAuthorityGeneration;
+      request.expectedMasterUUID = reply.expectedMasterUUID;
+      request.expectedMasterBootNs = reply.expectedMasterBootNs;
+    }
+    // A prior invocation can have committed after its reply was lost.  Never
+    // repeat a mutation when an authenticated status has already reached it.
+    if (request.handoff.receipt.phase >= phase) {
+      settled = request.handoff;
+      if (reply.accepted) return true;
+      return pollHotRetainedLifecycleReceipt(cluster, request.handoff, request.expectedAuthorityGeneration,
+          request.expectedMasterUUID, request.expectedMasterBootNs, phase, settled, failure);
+    }
+    if (request.handoff.receipt.phase != prerequisite) {
+      failure.assign("Hot lifecycle observed an impossible phase before mutation"_ctv);
+      return false;
+    }
+    if (!exchangeHotRetainedHandoff(cluster, request, reply,
+          std::chrono::steady_clock::now() + std::chrono::seconds(12), failure)) {
+      const String mutationFailure = failure;
+      Operation recovery, observed;
+      recovery.protocolVersion = Operation::statusVersion;
+      recovery.operationUUID = request.operationUUID;
+      failure.clear();
+      if (!exchangeHotRetainedHandoff(cluster, recovery, observed,
+            std::chrono::steady_clock::now() + std::chrono::seconds(12), failure) ||
+          !observed.handoff.sameIdentity(request.handoff) ||
+          observed.expectedMasterUUID != request.expectedMasterUUID ||
+          observed.expectedMasterBootNs != request.expectedMasterBootNs ||
+          observed.expectedAuthorityGeneration < request.expectedAuthorityGeneration) {
+        if (failure.empty()) failure = mutationFailure;
+        return false;
+      }
+      if (observed.handoff.receipt.phase >= phase) {
+        settled = std::move(observed.handoff);
+        if (observed.accepted) return true;
+        return pollHotRetainedLifecycleReceipt(cluster, settled, observed.expectedAuthorityGeneration,
+            observed.expectedMasterUUID, observed.expectedMasterBootNs, phase, settled, failure);
+      }
+      if (observed.handoff.receipt.phase != prerequisite) {
+        failure.assign("Hot lifecycle observed an impossible phase after a lost mutation acknowledgement"_ctv);
+        return false;
+      }
+      failure = mutationFailure;
+      if (failure.empty()) failure.assign("Hot lifecycle mutation acknowledgement was lost; status remains at its prerequisite"_ctv);
+      return false;
+    }
+    if (!reply.handoff.sameIdentity(request.handoff) || request.expectedAuthorityGeneration == UINT64_MAX ||
+        reply.expectedAuthorityGeneration != request.expectedAuthorityGeneration + 1 ||
+        reply.expectedMasterUUID != request.expectedMasterUUID || reply.expectedMasterBootNs != request.expectedMasterBootNs)
+    {
+      failure.assign("Hot lifecycle mutation changed its prepared handoff or authority binding"_ctv);
+      return false;
+    }
+    request.handoff = std::move(reply.handoff);
+    request.expectedAuthorityGeneration = reply.expectedAuthorityGeneration;
+    request.expectedMasterUUID = reply.expectedMasterUUID;
+    request.expectedMasterBootNs = reply.expectedMasterBootNs;
+    return pollHotRetainedLifecycleReceipt(cluster, request.handoff, request.expectedAuthorityGeneration,
+        request.expectedMasterUUID, request.expectedMasterBootNs, phase, settled, failure);
+  }
+
+  void runActivateHotRetainedHandoff(int argc, char *argv[])
+  {
+    using Operation = ProdigyHotRetainedHandoffOperation;
+    String failure, output;
+    Operation request;
+    bool valid = argc == 4 && prodigyParseCanonicalHex128(String(argv[0]), request.operationUUID) && request.operationUUID;
+    if (!valid) failure.assign("usage: activateHotRetainedHandoff OPERATION_UUID CLUSTER PREPARED_RECORD_BIN OUTPUT_FENCE_BIN"_ctv);
+    MothershipProdigyCluster cluster;
+    if (valid) { auto registry = openClusterRegistry(); valid = registry.getClusterByIdentity(String(argv[1]), cluster, &failure); }
+    if (valid) valid = loadHotRetainedHandoffReceipt(argv[2], request.operationUUID, cluster, request.handoff, failure) &&
+        request.handoff.receipt.phase == ProdigyHotRetainedHandoffPhase::prepared;
+    request.protocolVersion = Operation::activationVersion;
+    request.query = request.response = request.accepted = false;
+    request.successorDeploymentPlan.clear();
+    request.discoveryAttempt = 0;
+    request.sourceStreamGenerations = {};
+    ProdigyHotRetainedHandoff settled;
+    if (valid) valid = advanceHotRetainedLifecycle(cluster, request, ProdigyHotRetainedHandoffPhase::prepared,
+        ProdigyHotRetainedHandoffPhase::writerFenced, settled, failure) &&
+        BitseryEngine::serialize(output, settled) && ContainerStore::atomicWriteRuntimeFile(String(argv[3]), output, &failure);
+    if (!valid && failure.empty()) failure.assign("Hot activation did not settle the exact prepared writer fence"_ctv);
+    basics_log("activateHotRetainedHandoff success=%u operationUUID=%s phase=%u generation=%llu failure=%s\n", unsigned(valid),
+        argc ? argv[0] : "", unsigned(settled.receipt.phase), (unsigned long long)settled.receipt.generation, failure.c_str());
+    if (!valid) exit(EXIT_FAILURE);
+  }
+
+  void runAdmitHotRetainedHandoff(int argc, char *argv[])
+  {
+    using Operation = ProdigyHotRetainedHandoffOperation;
+    String failure, output;
+    Operation request;
+    bool valid = argc == 5 && prodigyParseCanonicalHex128(String(argv[0]), request.operationUUID) && request.operationUUID;
+    if (!valid) failure.assign("usage: admitHotRetainedHandoff OPERATION_UUID CLUSTER FENCED_RECORD_BIN PREPARED_RECORD_BIN OUTPUT_ADMISSION_BIN"_ctv);
+    MothershipProdigyCluster cluster;
+    if (valid) { auto registry = openClusterRegistry(); valid = registry.getClusterByIdentity(String(argv[1]), cluster, &failure); }
+    MothershipHotRetainedPreparationRecord prepared;
+    if (valid) valid = loadHotRetainedHandoffReceipt(argv[2], request.operationUUID, cluster, request.handoff, failure) &&
+        request.handoff.receipt.phase >= ProdigyHotRetainedHandoffPhase::writerFenced;
     if (valid) {
-      const auto& proof = response.preparationMembers.front().preparation;
-      const uint128_t dataset = proof.hasAuthority ? 0 : Random::generateNumberWithNBits<128, uint128_t>();
-      const uint128_t snapshot = Random::generateNumberWithNBits<128, uint128_t>();
-      valid = mothershipSynthesizeNametagStatefulPreparation(request, route, routeSourcePermission.permission, routeDestinationPermission.permission,
-          routeSourceReceipt, routeDestinationReceipt, sourceWorkload, targetWorkload, challenge.preparation, challenge.cohort,
-          response.preparationMembers, targetMachines, dataset, snapshot, intent, &failure);
-      prepared.requestSHA256 = requestSHA256; prepared.intent = intent;
-      if (valid) { auto registry = openClusterRegistry(); valid = registry.persistNametagStatefulPreparation(prepared, recorded, resumed, &failure); }
+      String bytes;
+      constexpr size_t maximumPreparedBytes = 32 * 1024;
+      Filesystem::openReadAtClose(-1, String(argv[3]), bytes, maximumPreparedBytes + 1);
+      valid = !bytes.empty() && bytes.size() <= maximumPreparedBytes &&
+          BitseryEngine::deserializeSafe(bytes, prepared) && mothershipHotRetainedPreparationRecordValid(prepared) &&
+          prepared.request.operationUUID == request.operationUUID && prepared.request.clusterUUID == cluster.clusterUUID;
     }
-    if (valid) { String encoded = {}; auto copy = recorded.intent; BitseryEngine::serialize(encoded, copy); valid = ContainerStore::atomicWriteRuntimeFile(String(argv[8]), encoded, &failure); }
-    basics_log("prepareNametagStatefulPair success=%u resumed=%u operationUUID=%s failure=%s\n", unsigned(valid), unsigned(resumed), argc ? argv[0] : "", failure.c_str());
+    if (valid && !prodigyHotRetainedAllocatedScopeMatchesDiscovery(
+          request.handoff, prepared.discovery.handoff))
+    {
+      failure.assign("Hot admission record differs from the durable prepared successor plan"_ctv);
+      valid = false;
+    }
+    request.protocolVersion = Operation::admissionVersion;
+    request.query = request.response = request.accepted = false;
+    if (valid) request.successorDeploymentPlan = prepared.request.successorDeploymentPlan;
+    request.discoveryAttempt = 0;
+    request.sourceStreamGenerations = {};
+    ProdigyHotRetainedHandoff settled;
+    if (valid) valid = advanceHotRetainedLifecycle(cluster, request, ProdigyHotRetainedHandoffPhase::readbacksVerified,
+        ProdigyHotRetainedHandoffPhase::successorAdmitted, settled, failure) &&
+        BitseryEngine::serialize(output, settled) && ContainerStore::atomicWriteRuntimeFile(String(argv[4]), output, &failure);
+    if (!valid && failure.empty()) failure.assign("Hot admission did not settle the exact fenced successor"_ctv);
+    basics_log("admitHotRetainedHandoff success=%u operationUUID=%s phase=%u generation=%llu failure=%s\n", unsigned(valid),
+        argc ? argv[0] : "", unsigned(settled.receipt.phase), (unsigned long long)settled.receipt.generation, failure.c_str());
     if (!valid) exit(EXIT_FAILURE);
   }
 
@@ -22659,6 +25023,18 @@ LOCAL_RUNTIME
     }
     DeploymentPlan plan;
     if (!BitseryEngine::deserializeSafe(bound.normalizedPlan, plan)) return false;
+    const auto matches = [&](const DeploymentIdentityReport& observed) {
+      return observed.found && observed.clusterUUID == cluster.clusterUUID &&
+          observed.deploymentID == bound.deploymentID && observed.applicationID == bound.applicationID &&
+          observed.canonicalPlanSHA256 == bound.planSHA256 && observed.containerBlobSHA256 == bound.artifactSHA256 &&
+          observed.containerBlobBytes == bound.artifactBytes && observed.normalizedDeploymentPlan == bound.normalizedPlan;
+    };
+    DeploymentIdentityReport observed;
+    if (!intent.usesSingleShardStores() &&
+        (!readDeploymentIdentity(cluster, bound.deploymentID, observed, failure, false, true) || !matches(observed))) {
+      if (failure.empty()) failure.assign("historical bootstrap reconciliation requires the already launched deployment"_ctv);
+      return false;
+    }
     const int64_t deadline = Time::now<TimeResolution::ms>() + 15 * 60 * 1000;
     for (uint32_t group = 0; group < bound.nShardGroups; ++group) {
       ProdigyInitialAllMastersSeedBootstrapOperation request;
@@ -22686,6 +25062,9 @@ LOCAL_RUNTIME
           failure.assign("initial bootstrap master incarnation changed during admission"_ctv); return false;
         }
         if (reply.accepted && reply.ready) { ready = true; break; }
+        if (!intent.usesSingleShardStores() && !reply.accepted) {
+          failure.assign("historical bootstrap requires the already admitted authority"_ctv); return false;
+        }
         request.expectedAuthorityGeneration = reply.expectedAuthorityGeneration;
         request.expectedMasterUUID = reply.expectedMasterUUID; request.expectedMasterBootNs = reply.expectedMasterBootNs;
         request.query = reply.accepted;
@@ -22693,20 +25072,16 @@ LOCAL_RUNTIME
       }
       if (!ready) { failure.assign("initial bootstrap authority peer acknowledgement timed out"_ctv); return false; }
     }
-    auto matches = [&](const DeploymentIdentityReport& observed) {
-      return observed.found && observed.clusterUUID == cluster.clusterUUID &&
-          observed.deploymentID == bound.deploymentID && observed.applicationID == bound.applicationID &&
-          observed.canonicalPlanSHA256 == bound.planSHA256 && observed.containerBlobSHA256 == bound.artifactSHA256 &&
-          observed.containerBlobBytes == bound.artifactBytes &&
-          observed.normalizedDeploymentPlan == bound.normalizedPlan;
-    };
-    DeploymentIdentityReport observed;
     if (!readDeploymentIdentity(cluster, bound.deploymentID, observed, failure, false, true)) return false;
     if (observed.found && !matches(observed)) {
       failure.assign("existing initial deployment differs from durable plan or artifact"_ctv); return false;
     }
     const uint8_t bit = uint8_t(1u << index);
     if (!observed.found) {
+      if (!intent.usesSingleShardStores()) {
+        failure.assign("historical bootstrap lost its already launched deployment"_ctv);
+        return false;
+      }
       String artifactDigest; uint64_t artifactBytes = 0;
       if (!mothershipValidateDiscombobulatorContainerBlobContract(bound.artifactPath, &failure) ||
           !prodigyComputeFileSHA256Hex(bound.artifactPath, artifactDigest, &artifactBytes, &failure) ||
@@ -22730,7 +25105,7 @@ LOCAL_RUNTIME
       auto registry = openClusterRegistry();
       if (!registry.updateNametagInitialSeedProgress(record.operationUUID, index, false, &failure)) return false;
     }
-    const auto kind = bound.nShardGroups == 3 ? DeploymentIdentityStoreKind::kv : DeploymentIdentityStoreKind::graph;
+    const auto kind = mothershipNametagAllMastersStoreKind(bound.applicationID);
     while (Time::now<TimeResolution::ms>() < deadline) {
       if (!readDeploymentIdentity(cluster, bound.deploymentID, observed, failure, false, true)) return false;
       if (observed.found && !matches(observed)) {
@@ -22768,7 +25143,7 @@ LOCAL_RUNTIME
     MothershipNametagInitialSeedRecord proposed, recorded; bool resumed = false;
     bool valid = argc == 2 && readBounded(argv[0], intentBytes, 1024 * 1024) &&
         BitseryEngine::deserializeSafe(intentBytes, intent) && mothershipNametagAllMastersIntentValid(intent) &&
-        intent.protocolVersion == MothershipNametagAllMastersIntent::seedRouteVersion &&
+        intent.isInitialSeed() &&
         readBounded(argv[1], planBytes, 65536);
     simdjson::dom::parser parser; simdjson::dom::element document; simdjson::dom::array entries;
     valid = valid && parser.parse(planBytes.data(), planBytes.size()).get(document) == simdjson::SUCCESS &&
@@ -22780,7 +25155,8 @@ LOCAL_RUNTIME
       valid = prodigyComputeSHA256Hex(intentBytes, proposed.intentSHA256, &failure);
       MothershipNametagSourceBaselineRecord baseline; bool found = false; String encoded;
       { auto registry = openClusterRegistry();
-        valid = valid && registry.loadNametagSourceBaseline(intent.sourceBaselineOperationUUID, baseline, found, &failure) && found;
+        valid = valid && registry.loadNametagSourceBaseline(intent.sourceBaselineOperationUUID, baseline, found, &failure) && found &&
+            mothershipNametagAllMastersSourceBaselineMatches(intent, baseline.command);
         for (uint32_t site = 0; valid && site < 3; ++site) {
           MothershipProdigyCluster cluster; String id; id.assignItoh(intent.sites[site].clusterUUID);
           valid = registry.getClusterByIdentity(id, cluster, &failure) &&
@@ -22807,7 +25183,7 @@ LOCAL_RUNTIME
       if (!valid) break;
       deployment.config.containerBlobSHA256 = bound.artifactSHA256; deployment.config.containerBlobBytes = bound.artifactBytes;
       bound.site = uint8_t(site); bound.applicationID = uint16_t(app); bound.deploymentID = deployment.config.deploymentID();
-      bound.nShardGroups = app == 3 || app == 4 ? 3 : 1;
+      bound.nShardGroups = mothershipNametagAllMastersShardGroups(intent, bound.applicationID);
       valid = BitseryEngine::serialize(bound.normalizedPlan, deployment) &&
           prodigyComputeSHA256Hex(bound.normalizedPlan, bound.planSHA256, &failure);
       if (!valid) break;
@@ -22877,7 +25253,7 @@ LOCAL_RUNTIME
           return false;
         }
       }
-      if (!mothershipNametagSourceRepairPlanValid(bound)) { failure.assign("source repair permits only exact predecessor image and version replacement"_ctv); return false; }
+      if (!mothershipNametagSourceRepairPlanValid(bound, intent.usesSingleShardStores())) { failure.assign("source repair permits only exact predecessor image and version replacement"_ctv); return false; }
       intent.sourceRepairPlans.push_back(std::move(bound));
     }
     std::sort(intent.sourceRepairPlans.begin(), intent.sourceRepairPlans.end(), [](const auto& a, const auto& b) { return a.applicationID < b.applicationID; });
@@ -22983,7 +25359,7 @@ LOCAL_RUNTIME
       const MothershipNametagAllMastersSeedPlacement& row, const ProdigyStatefulStoreSeedAuthority& authority,
       String& failure)
   {
-    if (record.intent.protocolVersion != MothershipNametagAllMastersIntent::seedRouteVersion &&
+    if (!record.intent.isInitialSeed() &&
         !record.intent.isExpiredCutRecovery()) {
       failure.assign("source-cut seeding requires versioned durable seed route references"_ctv); return false;
     }
@@ -23739,6 +26115,15 @@ LOCAL_RUNTIME
     if (fd >= 0) ::close(fd);
     valid = valid && BitseryEngine::deserializeSafe(bytes, intent) && mothershipNametagAllMastersIntentValid(intent);
     if (!valid) failure.assign("usage: nametagAllMasters VERSIONED_INTENT_BIN (valid exact all-masters intent required)"_ctv);
+    if (valid && !intent.usesSingleShardStores()) {
+      MothershipNametagAllMastersRecord prior;
+      String expected, digest;
+      auto registry = openClusterRegistry();
+      valid = registry.loadNametagAllMasters(intent.operationUUID, prior, &failure) &&
+          BitseryEngine::serialize(expected, prior.intent) && expected == bytes &&
+          prodigyComputeSHA256Hex(expected, digest, &failure) && digest == prior.requestSHA256;
+      if (!valid) failure.assign("historical Nametag seeding requires its exact previously admitted operation"_ctv);
+    }
     MothershipNametagAllMastersRecord proposed = {}, recorded = {}; bool resumed = false;
     Vector<DeploymentIdentityReport> pulseObservations = {}, hotObservations = {}, coldObservations = {}, radarObservations = {};
     Vector<MothershipProdigyCluster> siteClusters = {};
@@ -23761,12 +26146,13 @@ LOCAL_RUNTIME
             readDeploymentIdentity(cluster, intent.sites[index].coldDeploymentID, cold, failure) &&
             readDeploymentIdentity(cluster, intent.sites[index].radarDeploymentID, radar, failure) &&
             readDeploymentIdentity(cluster, intent.sites[index].app6DeploymentID, app6, failure) &&
+            (!intent.usesSingleShardStores() || mothershipNametagCanonicalPlanObserved(app6)) &&
             (index != 0 || readDeploymentIdentity(cluster, intent.sites[index].truthDeploymentID, truth, failure)) &&
             // A new source-cut operation starts before any remote seed receipt.
             (index == 0 && intent.protocolVersion == MothershipNametagAllMastersIntent::version ?
-             mothershipNametagAllMastersSiteObserved(intent.sites[index], pulse, hot, cold, radar, &truth) :
-             index == 0 ? mothershipNametagAllMastersSiteReadyForSeedSelection(intent.sites[index], pulse, hot, cold, radar, &truth) :
-             mothershipNametagAllMastersSiteReadyForSeedSelection(intent.sites[index], pulse, hot, cold, radar, nullptr));
+             mothershipNametagAllMastersSiteObserved(intent.sites[index], pulse, hot, cold, radar, &truth, intent.hotColdShardGroups()) :
+             index == 0 ? mothershipNametagAllMastersSiteReadyForSeedSelection(intent.sites[index], pulse, hot, cold, radar, &truth, intent.hotColdShardGroups()) :
+             mothershipNametagAllMastersSiteReadyForSeedSelection(intent.sites[index], pulse, hot, cold, radar, nullptr, intent.hotColdShardGroups()));
         if (valid) {
           // Keep the authenticated reports until the bounded seed placement is
           // synthesized.  The caller supplied no container identities.
@@ -23831,17 +26217,15 @@ LOCAL_RUNTIME
       }
       if (valid && intent.protocolVersion >= MothershipNametagAllMastersIntent::sourceCutVersion) {
         MothershipNametagSourceBaselineRecord baseline = {}; bool found = false;
-        const auto& site = intent.sites[0];
         {
           auto registry = openClusterRegistry();
           valid = registry.loadNametagSourceBaseline(intent.sourceBaselineOperationUUID, baseline, found, &failure) && found &&
-              baseline.command.ewrClusterUUID == site.clusterUUID && baseline.command.pulseDeploymentID == site.pulseDeploymentID &&
-              baseline.command.hotDeploymentID == site.hotDeploymentID && baseline.command.coldDeploymentID == site.coldDeploymentID &&
-              baseline.command.radarDeploymentID == site.radarDeploymentID && baseline.command.truthDeploymentID == site.truthDeploymentID;
+              mothershipNametagAllMastersSourceBaselineMatches(intent, baseline.command);
           if (valid && intent.isExpiredCutRecovery()) {
             MothershipNametagAllMastersRecord prior; MothershipNametagSourceBaselineRecord oldBaseline; bool oldFound = false;
             valid = registry.loadNametagAllMasters(intent.predecessorOperationUUID, prior, &failure) &&
                 registry.loadNametagSourceBaseline(prior.intent.sourceBaselineOperationUUID, oldBaseline, oldFound, &failure) && oldFound &&
+                mothershipNametagAllMastersSourceBaselineMatches(prior.intent, oldBaseline.command) &&
                 baseline.command.probeDeploymentID == oldBaseline.command.probeDeploymentID;
           }
         }
@@ -23851,8 +26235,8 @@ LOCAL_RUNTIME
         proposed.phase = MothershipNametagAllMastersRecord::Phase::sourceCutsPreparing;
         struct Source { uint16_t app; DeploymentIdentityStoreKind kind; uint32_t groups; const Vector<DeploymentIdentityReport> *reports; };
         const Source sources[] = {{MeshRegistry::Pulse::applicationID, DeploymentIdentityStoreKind::graph, 1, &pulseObservations},
-          {MeshRegistry::Hot::applicationID, DeploymentIdentityStoreKind::kv, 3, &hotObservations},
-          {MeshRegistry::Cold::applicationID, DeploymentIdentityStoreKind::kv, 3, &coldObservations},
+          {MeshRegistry::Hot::applicationID, DeploymentIdentityStoreKind::kv, intent.hotColdShardGroups(), &hotObservations},
+          {MeshRegistry::Cold::applicationID, DeploymentIdentityStoreKind::kv, intent.hotColdShardGroups(), &coldObservations},
           {MeshRegistry::Radar::applicationID, DeploymentIdentityStoreKind::graph, 1, &radarObservations}};
         // Keep the frozen source copy available across bounded delivery and recovery.
         const int64_t retainUntil = Time::now<TimeResolution::ms>() + 3'600'000;
@@ -23966,7 +26350,7 @@ LOCAL_RUNTIME
         if (valid) {
           authority.authorityGeneration = row.seedGeneration; authority.operationUUID = recorded.intent.operationUUID;
           authority.applicationID = row.applicationID; authority.storeKind = row.storeKind; authority.shardGroup = row.shardGroup;
-          authority.nShardGroups = (row.applicationID == MeshRegistry::Hot::applicationID || row.applicationID == MeshRegistry::Cold::applicationID) ? 3 : 1;
+          authority.nShardGroups = mothershipNametagAllMastersShardGroups(recorded.intent, row.applicationID);
           authority.targetClusterUUID = row.targetClusterUUID; authority.targetDeploymentID = row.targetDeploymentID; authority.targetContainerUUID = row.targetContainerUUID;
           authority.sourceClusterUUID = row.sourceClusterUUID; authority.sourceDeploymentID = row.sourceDeploymentID; authority.sourceContainerUUID = row.sourceContainerUUID;
           authority.seedGeneration = row.seedGeneration; authority.fixtureSHA256 = row.fixtureSHA256;
@@ -24052,13 +26436,14 @@ LOCAL_RUNTIME
               readDeploymentIdentity(siteClusters[site], recorded.intent.sites[site].coldDeploymentID, oneCold, failure) &&
               readDeploymentIdentity(siteClusters[site], recorded.intent.sites[site].radarDeploymentID, oneRadar, failure) &&
               readDeploymentIdentity(siteClusters[site], recorded.intent.sites[site].app6DeploymentID, oneApp6, failure) &&
+              (!recorded.intent.usesSingleShardStores() || mothershipNametagCanonicalPlanObserved(oneApp6)) &&
               (site != 0 || readDeploymentIdentity(siteClusters[site], recorded.intent.sites[site].truthDeploymentID, oneTruth, failure)) &&
               // Keep EWR's baseline live while recording each remote target
               // independently; requiring all remote rows here would lose
               // restart-resume progress until the final target catches up.
-              (site == 0 && recorded.protocolVersion < MothershipNametagAllMastersRecord::sourceCutVersion ? mothershipNametagAllMastersSiteObserved(recorded.intent.sites[site], onePulse, oneHot, oneCold, oneRadar, &oneTruth) :
-               site == 0 ? mothershipNametagAllMastersSiteReadyForSeedSelection(recorded.intent.sites[site], onePulse, oneHot, oneCold, oneRadar, &oneTruth) :
-               mothershipNametagAllMastersSiteReadyForSeedSelection(recorded.intent.sites[site], onePulse, oneHot, oneCold, oneRadar, nullptr));
+              (site == 0 && recorded.protocolVersion < MothershipNametagAllMastersRecord::sourceCutVersion ? mothershipNametagAllMastersSiteObserved(recorded.intent.sites[site], onePulse, oneHot, oneCold, oneRadar, &oneTruth, recorded.intent.hotColdShardGroups()) :
+               site == 0 ? mothershipNametagAllMastersSiteReadyForSeedSelection(recorded.intent.sites[site], onePulse, oneHot, oneCold, oneRadar, &oneTruth, recorded.intent.hotColdShardGroups()) :
+               mothershipNametagAllMastersSiteReadyForSeedSelection(recorded.intent.sites[site], onePulse, oneHot, oneCold, oneRadar, nullptr, recorded.intent.hotColdShardGroups()));
           pulse.push_back(std::move(onePulse)); hot.push_back(std::move(oneHot)); cold.push_back(std::move(oneCold));
           radar.push_back(std::move(oneRadar)); app6.push_back(std::move(oneApp6)); if (site == 0) truth = std::move(oneTruth);
         }
@@ -24095,7 +26480,7 @@ LOCAL_RUNTIME
         // the same still-live EWR baseline proof.
         converged = converged && recorded.phase == MothershipNametagAllMastersRecord::Phase::remoteSeeded &&
             (recorded.protocolVersion >= MothershipNametagAllMastersRecord::sourceCutVersion ||
-             mothershipNametagAllMastersSeedPlacementsObserved(recorded.seedPlacements, pulse, hot, cold, radar));
+             mothershipNametagAllMastersSeedPlacementsObserved(recorded.seedPlacements, pulse, hot, cold, radar, recorded.intent.sourceGroupCount()));
         converged = converged && mothershipNametagApp6TruthMeshSetObserved(app6, recorded.intent.sites, truth);
         if (converged) break;
         if (poll == 299) { valid = false; failure.assign("Nametag all-masters timed out waiting for native seed receipts and current app6 Truth traffic"_ctv); break; }
@@ -25970,6 +28355,14 @@ LOCAL_RUNTIME
       }
     };
     result = {};
+    if (prodigyNametagDatabaseApplication(plan.config.applicationID) && !prodigyNametagCurrentDatabasePlanValid(plan)) {
+      result.failure.assign("current Nametag database admission requires canonical roles, writer mode and fixed topology"_ctv);
+      return false;
+    }
+    if (plan.config.applicationID == MeshRegistry::Nametag::applicationID && !prodigyNametagCurrentApp6PlanValid(plan)) {
+      result.failure.assign("current App6 admission requires one canonical scheduled-to-destroying any subscription to each database"_ctv);
+      return false;
+    }
     MothershipTruthLifecycleLock truthLifecycleLock;
     if (plan.config.applicationID == 10) {
       String path;
@@ -26027,9 +28420,16 @@ LOCAL_RUNTIME
     uint8_t *args = response->args;
     if (Message::extractArg<ArgumentNature::fixed>(args, result.nBase) == false ||
         Message::extractArg<ArgumentNature::fixed>(args, result.nSurge) == false ||
-        Message::extractArg<ArgumentNature::fixed>(args, result.nFit) == false || args != response->terminal())
+        Message::extractArg<ArgumentNature::fixed>(args, result.nFit) == false)
     {
       result.failure.assign("measureApplication response is malformed"_ctv);
+      return false;
+    }
+    if (args != response->terminal()) {
+      String failure;
+      Message::extractToStringView(args, failure);
+      if (args == response->terminal() && !failure.empty()) result.failure.assign(failure);
+      else result.failure.assign("measureApplication response is malformed"_ctv);
       return false;
     }
     if (result.nFit < result.nBase + result.nSurge)
@@ -28598,21 +30998,12 @@ LOCAL_RUNTIME
       return false;
           }
 
-          bool replacedSubscription = false;
-          for (uint32_t i = 0; i < plan.subscriptions.size(); i++)
-          {
-            if (plan.subscriptions[i].service == subscription.service)
-            {
-              plan.subscriptions[i] = subscription;
-              replacedSubscription = true;
-              break;
-            }
+          if (std::any_of(plan.subscriptions.begin(), plan.subscriptions.end(),
+                  [&](const auto& declared) { return declared.service == subscription.service; })) {
+            deploymentFailure.assign("deployment plan contains a duplicate resolved subscription service"_ctv);
+            return false;
           }
-
-          if (replacedSubscription == false)
-          {
-            plan.subscriptions.push_back(subscription);
-          }
+          plan.subscriptions.push_back(subscription);
         }
       }
       else if (key.equal("advertisements"_ctv))
@@ -28987,6 +31378,14 @@ LOCAL_RUNTIME
     }
     if (plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && !prodigyGlobalSingleWriterPlanValid(plan)) {
       deploymentFailure.assign("globalSingleWriter requires a stateful unsharded single-writer plan with distinct mesh roles and no hostnet or horizontal scalers"_ctv);
+      return false;
+    }
+    if (!prodigyNametagDatabaseClientSubscriptionsValid(plan)) {
+      deploymentFailure.assign("Nametag database client subscriptions require SubscriptionNature::any"_ctv);
+      return false;
+    }
+    if (!prodigyNametagDatabaseShardingModeValid(plan)) {
+      deploymentFailure.assign("Nametag database plan has an invalid stateful.neverShard setting"_ctv);
       return false;
     }
     if (plan.stateful.clientPrefix == 0 && (plan.isStateful || statefulClientPrefixPresent) &&
@@ -36044,7 +38443,7 @@ LOCAL_RUNTIME
       basics_log("updateProdigy rejected by upgrade admission: %s\n", failure.c_str());
       exit(EXIT_FAILURE);
     }
-    if (admission.version < 4 || !admission.runtimeBPFInventoryIdentical)
+    if (admission.version < 4 || (!admission.runtimeBPFInventoryIdentical && !admission.primaryBalancerHandoff()))
     {
       basics_log("updateProdigy rejected by upgrade admission: rerun planUpgrade to verify retained runtime BPF objects for these bundles\n");
       exit(EXIT_FAILURE);
@@ -36114,6 +38513,33 @@ LOCAL_RUNTIME
     request.requiresEmptyWorkloadSet = input.emptyIsolatedTestCluster || input.noManagedPublicWorkloads;
     request.version = brainConcurrency == 0 ? 1 : 2;
     request.brainConcurrency = brainConcurrency;
+    if (!input.retainedPrivateWorkloadSHA256.empty())
+    {
+      if (brainConcurrency > ProdigyUpdateSelfMinimumConcurrency ||
+          (admission.primaryBalancerHandoff() &&
+           (!privateRetainedPrimaryBalancerHandoff(input, report, approvedBundle.contract) ||
+            approvedBundle.contract.primaryBalancerHandoffVersion != 1)))
+      {
+        basics_log("updateProdigy rejected: retained private workload rollout scope changed after admission\n");
+        exit(EXIT_FAILURE);
+      }
+      request.version = admission.primaryBalancerHandoff() ? 5 : 4;
+      request.brainConcurrency = ProdigyUpdateSelfMinimumConcurrency;
+      request.retainedPrivateWorkloadSHA256 = input.retainedPrivateWorkloadSHA256;
+      if (admission.primaryBalancerHandoff()) request.runtimeBPFDelta = admission.runtimeBPFDelta;
+    }
+    else if (admission.primaryBalancerHandoff())
+    {
+      if (!primaryBalancerHandoffMachine(input, report, hasUpgradeCluster ? &upgradeCluster : nullptr) ||
+          brainConcurrency > ProdigyUpdateSelfMinimumConcurrency || approvedBundle.contract.primaryBalancerHandoffVersion != 1)
+      {
+        basics_log("updateProdigy rejected: primary balancer receiver scope changed after admission\n");
+        exit(EXIT_FAILURE);
+      }
+      request.version = 3;
+      request.brainConcurrency = ProdigyUpdateSelfMinimumConcurrency;
+      request.runtimeBPFDelta = admission.runtimeBPFDelta;
+    }
     String serializedRequest = {};
     BitseryEngine::serialize(serializedRequest, request);
     if (socket.connect() != 0)
@@ -37487,6 +39913,42 @@ LOCAL_RUNTIME
     for (const IPPrefix& prefix : cluster.bgpAuthorizedOriginPrefixes) { char text[INET6_ADDRSTRLEN + 8] = {}; formatCIDRPrefix(prefix, text, sizeof(text)); basics_log("  %s\n", text); }
   }
 
+  bool allowBoundTestIngressSubnetMutation(const MothershipProdigyCluster& cluster, const String& name,
+                                          const DistributableExternalSubnet* replacement, String& failure)
+  {
+    if (!mothershipClusterUsesVirtualDatacenter(cluster) || !cluster.test.enableFakeIpv4Boundary) return true;
+    if (!mothershipTestPublicIngressReceiptMatchesRegistry(cluster.test))
+    {
+      failure.assign("reconcile the pending test public ingress policy before changing routable subnets"_ctv);
+      return false;
+    }
+    if (cluster.test.fakePublicIngressBindings.empty()) return true;
+    RoutableSubnetRegistryReport registered = {};
+    if (!readRoutableSubnets(cluster, registered, failure)) return false;
+    if (mothershipTestPublicIngressAllowsSubnetMutation(cluster.test, registered, name, replacement)) return true;
+    failure.assign("clear the test public ingress binding before changing its routable subnet"_ctv);
+    return false;
+  }
+
+  bool lockConfiguredRoutableSubnetMutation(MothershipClusterRegistry::BGPOriginPolicyLock& lock,
+                                            const String& name, const DistributableExternalSubnet* replacement,
+                                            String& failure)
+  {
+    MothershipClusterRegistry registry = openClusterRegistry();
+    Vector<MothershipProdigyCluster> clusters = {};
+    if (!registry.lockBGPOriginPolicy(lock, &failure) || !registry.listClusters(clusters, &failure)) return false;
+    for (const auto& cluster : clusters)
+    {
+      if (!mothershipClusterUsesVirtualDatacenter(cluster) || !cluster.test.enableFakeIpv4Boundary) continue;
+      String path = {};
+      mothershipResolveTestClusterControlSocketPath(cluster, path);
+      // The local alias can be configured by socket path without a local UUID.
+      if (socket.configuredClusterUUID() == cluster.clusterUUID || socket.configuredControlUsesPath(path))
+        return allowBoundTestIngressSubnetMutation(cluster, name, replacement, failure);
+    }
+    return true;
+  }
+
   void runRegisterRoutableSubnet(int argc, char *argv[])
   {
     if (argc < 2)
@@ -37827,6 +40289,11 @@ LOCAL_RUNTIME
           basics_log("registerRoutableSubnet exact fleet native gateway prefix is not authorized\n");
           exit(EXIT_FAILURE);
         }
+        if (!allowBoundTestIngressSubnetMutation(cluster, request.subnet.name, &request.subnet, failure))
+        {
+          basics_log("registerRoutableSubnet refused: %s\n", failure.c_str());
+          exit(EXIT_FAILURE);
+        }
       }
 
       if (!localTarget && !socket.configureCluster(cluster, &failure))
@@ -37835,9 +40302,15 @@ LOCAL_RUNTIME
         exit(EXIT_FAILURE);
       }
     }
-    else if (configureControlTarget(argv[0]) == false)
+    else
     {
-      exit(EXIT_FAILURE);
+      String failure = {};
+      if (!configureControlTarget(argv[0], &failure) ||
+          !lockConfiguredRoutableSubnetMutation(originPolicyLock, request.subnet.name, &request.subnet, failure))
+      {
+        basics_log("registerRoutableSubnet refused: %s\n", failure.c_str());
+        exit(EXIT_FAILURE);
+      }
     }
 
     if (socket.connect() != 0)
@@ -37918,6 +40391,14 @@ LOCAL_RUNTIME
     if (request.name.size() == 0)
     {
       basics_log("unregisterRoutableSubnet.name required\n");
+      exit(EXIT_FAILURE);
+    }
+
+    String failure = {};
+    MothershipClusterRegistry::BGPOriginPolicyLock originPolicyLock = {};
+    if (!lockConfiguredRoutableSubnetMutation(originPolicyLock, request.name, nullptr, failure))
+    {
+      basics_log("unregisterRoutableSubnet refused: %s\n", failure.c_str());
       exit(EXIT_FAILURE);
     }
 
@@ -39661,10 +42142,11 @@ private:
           !readDeploymentIdentity(cluster, desired.coldDeploymentID, oneCold, failure) ||
           !readDeploymentIdentity(cluster, desired.radarDeploymentID, oneRadar, failure) ||
           !readDeploymentIdentity(cluster, desired.app6DeploymentID, oneApp6, failure) ||
+          (allMasters.intent.usesSingleShardStores() && !mothershipNametagCanonicalPlanObserved(oneApp6)) ||
           !readDeploymentIdentity(cluster, intent.probeTargets[site].probeDeploymentID, oneProbe, failure) ||
           (site == 0 && !readDeploymentIdentity(cluster, desired.truthDeploymentID, oneTruth, failure)) ||
           !mothershipNametagAllMastersSiteObserved(desired, onePulse, oneHot, oneCold, oneRadar,
-                                                   site == 0 ? &oneTruth : nullptr) ||
+                                                   site == 0 ? &oneTruth : nullptr, allMasters.intent.hotColdShardGroups()) ||
           oneProbe.applicationID != 11 || oneProbe.isStateful || oneProbe.nTarget != 1 ||
           oneProbe.nDeployed != 1 || oneProbe.nHealthy != 1)
       {
@@ -39681,7 +42163,7 @@ private:
     }
 
     if (!mothershipNametagApp6TruthMeshSetObserved(app6, allMasters.intent.sites, truth) ||
-        !mothershipNametagAllMastersSeedPlacementsObserved(allMasters.seedPlacements, pulse, hot, cold, radar))
+        !mothershipNametagAllMastersSeedPlacementsObserved(allMasters.seedPlacements, pulse, hot, cold, radar, allMasters.intent.sourceGroupCount()))
     {
       failure.assign("qualification lacks current native seed/catch-up or persistent remote Truth-carrier evidence"_ctv);
       return false;
@@ -39789,7 +42271,12 @@ private:
       for (auto field : document.get_object()) {
         uint32_t index = 0; while (index < std::size(fields) && fields[index] != field.key) ++index;
         if (index == std::size(fields) || (seen & (1u << index))) { reject(); break; } seen |= 1u << index;
-        if (index == 0) { std::string_view value; if (field.value.get(value) != simdjson::SUCCESS || value != "mothership.nametag-source-baseline.v1") { reject(); break; } }
+        if (index == 0) {
+          std::string_view value;
+          if (field.value.get(value) != simdjson::SUCCESS) { reject(); break; }
+          if (value == "mothership.nametag-source-baseline.v2") command.protocolVersion = command.singleShardVersion;
+          else if (value != "mothership.nametag-source-baseline.v1") { reject(); break; }
+        }
         else if (index == 1 || index == 3) { std::string_view value; String text = {}; if (field.value.get(value) != simdjson::SUCCESS) { reject(); break; } text.setInvariant(value.data(), value.size()); if (!prodigyParseCanonicalHex128(text, index == 1 ? command.operationUUID : suppliedUUID) || (index == 1 ? command.operationUUID : suppliedUUID) == 0) { reject(); break; } }
         else if (index == 2) { std::string_view value; if (field.value.get(value) != simdjson::SUCCESS || value.empty() || value.size() > 256) { reject(); break; } suppliedName.setInvariant(value.data(), value.size()); }
         else { uint64_t value = 0; if (field.value.get(value) != simdjson::SUCCESS || value == 0) { reject(); break; }
@@ -39805,7 +42292,8 @@ private:
     }
     if (valid) command.ewrClusterUUID = suppliedUUID;
     const auto sameInput = [](const ProdigyNametagSourceBaselineCommand& left, const ProdigyNametagSourceBaselineCommand& right) {
-      return left.operationUUID == right.operationUUID && left.ewrClusterUUID == right.ewrClusterUUID &&
+      return left.protocolVersion == right.protocolVersion &&
+          left.operationUUID == right.operationUUID && left.ewrClusterUUID == right.ewrClusterUUID &&
           left.probeDeploymentID == right.probeDeploymentID && left.hotDeploymentID == right.hotDeploymentID &&
           left.coldDeploymentID == right.coldDeploymentID && left.radarDeploymentID == right.radarDeploymentID &&
           left.pulseDeploymentID == right.pulseDeploymentID && left.truthDeploymentID == right.truthDeploymentID &&
@@ -39833,23 +42321,19 @@ private:
     // for the later native source receipt owner.
     if (valid && !found) {
       DeploymentIdentityReport pulse = {}, hot = {}, cold = {}, radar = {}, truth = {};
-      MothershipNametagAllMastersSite truthSite = {};
-      truthSite.clusterUUID = command.ewrClusterUUID;
-      truthSite.truthDeploymentID = command.truthDeploymentID;
+      MothershipNametagAllMastersSite sourceSite = {};
+      sourceSite.clusterUUID = command.ewrClusterUUID;
+      sourceSite.pulseDeploymentID = command.pulseDeploymentID;
+      sourceSite.hotDeploymentID = command.hotDeploymentID;
+      sourceSite.coldDeploymentID = command.coldDeploymentID;
+      sourceSite.radarDeploymentID = command.radarDeploymentID;
+      sourceSite.truthDeploymentID = command.truthDeploymentID;
       valid = readDeploymentIdentity(ewr, command.pulseDeploymentID, pulse, failure) && readDeploymentIdentity(ewr, command.hotDeploymentID, hot, failure) && readDeploymentIdentity(ewr, command.coldDeploymentID, cold, failure) && readDeploymentIdentity(ewr, command.radarDeploymentID, radar, failure) && readDeploymentIdentity(ewr, command.truthDeploymentID, truth, failure) &&
-          mothershipNametagAllMastersDeploymentReadyForSeedSelection(pulse, command.ewrClusterUUID, command.pulseDeploymentID,
-              MeshRegistry::Pulse::applicationID, 1, DeploymentIdentityStoreKind::graph) &&
-          mothershipNametagAllMastersDeploymentReadyForSeedSelection(hot, command.ewrClusterUUID, command.hotDeploymentID,
-              MeshRegistry::Hot::applicationID, 3, DeploymentIdentityStoreKind::kv) &&
-          mothershipNametagAllMastersDeploymentReadyForSeedSelection(cold, command.ewrClusterUUID, command.coldDeploymentID,
-              MeshRegistry::Cold::applicationID, 3, DeploymentIdentityStoreKind::kv) &&
-          mothershipNametagAllMastersDeploymentReadyForSeedSelection(radar, command.ewrClusterUUID, command.radarDeploymentID,
-              MeshRegistry::Radar::applicationID, 1, DeploymentIdentityStoreKind::graph) &&
-          mothershipNametagTruthWriterObserved(truth, truthSite);
+          mothershipNametagAllMastersSiteReadyForSeedSelection(sourceSite, pulse, hot, cold, radar, &truth, command.hotColdShardGroups());
       if (!valid && failure.empty()) failure.assign("source baseline requires ready EWR Hot/Cold/graph cohorts and the exact global Truth placement"_ctv);
     }
     MothershipNametagSourceBaselineExchange request = {}; request.command = command;
-    if (valid && !found) {
+    if (valid && !found && command.protocolVersion == command.singleShardVersion) {
       MothershipNametagSourceBaselineExchange accepted = {};
       valid = configureControlTarget(ewr.name.c_str(), &failure) &&
           requestTopicRoundTrip(MothershipTopic::nametagSourceBaseline, request, accepted, failure) &&
@@ -40043,10 +42527,14 @@ private:
       MothershipNametagQualificationExecutionRecord& execution, MothershipProdigyCluster& ewr,
       MothershipProdigyCluster& ord, size_t index, String& failure)
   {
-    if (index < execution.replayWitnesses.size()) return true;
+    const uint32_t replayVersion = allMasters.intent.usesSingleShardStores() ?
+        ProdigyNametagQualificationReplay::singleShardVersion : ProdigyNametagQualificationReplay::version;
+    if (index < execution.replayWitnesses.size())
+      return execution.replayWitnesses[index].sourceChallenge.protocolVersion == replayVersion;
     if (index != execution.replayWitnesses.size() || index >= 2) return false;
     const auto store = index == 0 ? ProdigyNametagQualificationReplayStore::kv : ProdigyNametagQualificationReplayStore::graph;
     const uint16_t app = prodigyNametagQualificationReplayApplicationID(store);
+    const uint32_t groups = mothershipNametagAllMastersShardGroups(allMasters.intent, app);
     if (allMasters.intent.sites.size() != 3) return false;
     MothershipProdigyCluster& source = index == 0 ? ord : ewr;
     MothershipProdigyCluster& destination = index == 0 ? ewr : ord;
@@ -40068,7 +42556,7 @@ private:
               [&](const auto& ref) { return ref.routeUUID == candidate.routeUUID; })) continue;
       bool coversGroup = false;
       for (uint16_t slot = 0; slot < CousinRouteSlotBitmap::slotCount; ++slot)
-        if (candidate.slots.contains(slot) && (index == 0 ? statefulServiceGroupOwnerForSlot(slot, 3) == 0 : slot == 0)) coversGroup = true;
+        if (candidate.slots.contains(slot) && (index == 0 ? statefulServiceGroupOwnerForSlot(slot, groups) == 0 : slot == 0)) coversGroup = true;
       if (!coversGroup) continue;
       ProdigyLocalCousinServicePermissionResponse left = {}, right = {};
       if (!readLocalCousinServicePermission(source, candidate.sourcePermissionUUID, left, failure) ||
@@ -40076,6 +42564,8 @@ private:
       if (!left.found || !right.found || !left.qualified || !right.qualified ||
           left.permission.localDeploymentID != sourceDID || right.permission.localDeploymentID != destinationDID ||
           left.permission.purpose != purpose || right.permission.purpose != purpose ||
+          (allMasters.intent.usesSingleShardStores() && index != 0 && (left.permission.destinationShardGroup != 0 ||
+            left.permission.destinationShardGroups != groups)) ||
           !mothershipSeedSuccessorRoutePermissionPairValid(candidate, left.permission, right.permission, true)) continue;
       if (!cousinRouteAllowsNewAdmissionAt(candidate, Time::now<TimeResolution::ms>())) {
         failure.assign("replay ordinary route is expired or withdrawn"_ctv); return false;
@@ -40097,12 +42587,14 @@ private:
     }
     if (matches != 1) { failure.assign("replay requires exactly one current authenticated ordinary route for the requested group"_ctv); return false; }
     ProdigyNametagQualificationReplay initial = {}, resolved = {};
+    initial.protocolVersion = replayVersion;
     initial.runUUID = intent.runUUID; initial.executionGeneration = intent.executionGeneration;
     initial.deadlineAtMilliseconds = std::min<int64_t>(intent.deadlineAtMilliseconds, Time::now<TimeResolution::ms>() + 29000);
     initial.direction = 1; initial.stage = ProdigyNametagQualificationReplayStage::arm;
     initial.store = store;
     initial.applicationID = app; initial.shardGroup = 0;
-    if (!prodigyNametagQualificationReplayWorkloadName(intent.runUUID, initial.store, 0, initial.workloadName)) return false;
+    if (!prodigyNametagQualificationReplayWorkloadName(intent.runUUID, initial.store, 0,
+          initial.workloadName, initial.hotShardGroups())) return false;
     auto& session = initial.session; session.pairUUID = route.pairUUID; session.routeUUID = route.routeUUID;
     session.sourcePermissionUUID = route.sourcePermissionUUID; session.destinationPermissionUUID = route.destinationPermissionUUID;
     session.sourceClusterUUID = route.sourceClusterUUID; session.destinationClusterUUID = route.destinationClusterUUID;
@@ -40535,6 +43027,7 @@ private:
             one.plan, one.artifactPath, returnEarly, failure) ||
           !mothershipValidateDiscombobulatorContainerBlobContract(one.artifactPath, &failure)) return false;
       if (!one.plan.isStateful || one.plan.stateful.writerMode != StatefulWriterMode::allMasters || one.plan.useHostNetworkNamespace ||
+          (prior.intent.usesSingleShardStores() && !prodigyNametagCurrentDatabasePlanValid(one.plan)) ||
           one.plan.config.applicationID != bound.applicationID ||
           one.plan.config.deploymentID() != bound.successorDeploymentID ||
           bound.successorDeploymentID <= bound.previousDeploymentID ||
@@ -40555,9 +43048,10 @@ private:
       } else {
         bound.planSHA256 = planDigest; bound.artifactSHA256 = one.plan.config.containerBlobSHA256;
         DeploymentIdentityReport old;
-        const uint32_t groups = bound.applicationID == 3 || bound.applicationID == 4 ? 3 : 1;
-        const auto kind = groups == 3 ? DeploymentIdentityStoreKind::kv : DeploymentIdentityStoreKind::graph;
+        const uint32_t groups = mothershipNametagAllMastersShardGroups(prior.intent, bound.applicationID);
+        const auto kind = mothershipNametagAllMastersStoreKind(bound.applicationID);
         if (!readDeploymentIdentity(cluster, bound.previousDeploymentID, old, failure) ||
+            (prior.intent.usesSingleShardStores() && !mothershipNametagCanonicalPlanObserved(old)) ||
             !mothershipNametagAllMastersDeploymentReadyForSeedSelection(old, cluster.clusterUUID,
                 bound.previousDeploymentID, bound.applicationID, groups, kind)) return false;
         bound.previousMembers.clear();
@@ -40632,7 +43126,8 @@ private:
     identity.assignItoh(prior.intent.sites[placement.site].clusterUUID);
     { auto registry = openClusterRegistry(); if (!registry.getClusterByIdentity(identity, cluster, &failure)) return false; }
     const auto& plan = placement.plans[index];
-    const uint32_t groups = plan.applicationID == 3 || plan.applicationID == 4 ? 3 : 1;
+    const uint32_t groups = mothershipNametagAllMastersShardGroups(prior.intent, plan.applicationID);
+    if (!groups) return false;
     for (uint32_t group = 0; group < groups; ++group) {
       auto old = std::find_if(prior.seedPlacements.begin(), prior.seedPlacements.end(), [&](const auto& value) {
         return value.site == placement.site && value.applicationID == plan.applicationID && value.shardGroup == group;
@@ -40667,6 +43162,10 @@ private:
           failure.assign("seed bootstrap master incarnation changed during admission"_ctv); return false;
         }
         if (reply.accepted && reply.ready) { ready = true; break; }
+        if (!prior.intent.usesSingleShardStores() && !reply.accepted) {
+          failure.assign("historical seed successor requires its already admitted bootstrap authority"_ctv);
+          return false;
+        }
         request.expectedAuthorityGeneration = reply.expectedAuthorityGeneration;
         request.expectedMasterUUID = reply.expectedMasterUUID; request.expectedMasterBootNs = reply.expectedMasterBootNs;
         request.query = reply.accepted;
@@ -41047,8 +43546,10 @@ bool captureNametagSeedSuccessorRoutes(MothershipNametagSeedSuccessorPlacementIn
           if (!mint(cut.request.requestUUID)) return false;
           cut.request.sourceClusterUUID = permission.localClusterUUID; cut.request.sourceDeploymentID = permission.localDeploymentID;
           cut.request.sourceContainerUUID = path.sourceContainerUUID; cut.request.applicationID = path.desiredRoute.destinationApplicationID;
-          cut.request.storeKind = cut.request.applicationID == 3 || cut.request.applicationID == 4 ? DeploymentIdentityStoreKind::kv : DeploymentIdentityStoreKind::graph;
-          cut.request.shardGroup = permission.destinationShardGroup; cut.request.nShardGroups = cut.request.storeKind == DeploymentIdentityStoreKind::kv ? 3 : 1;
+          cut.request.storeKind = mothershipNametagAllMastersStoreKind(cut.request.applicationID);
+          cut.request.shardGroup = permission.destinationShardGroup;
+          cut.request.nShardGroups = mothershipNametagAllMastersShardGroups(current.intent, cut.request.applicationID);
+          if (cut.request.nShardGroups != permission.destinationShardGroups) return false;
           cut.request.retainUntilMilliseconds = intent.convergenceDeadlineAtMilliseconds;
           if (!prodigyStatefulStoreSourceCutValid(cut.request)) return false;
           successor.sourceCuts.push_back(std::move(cut));
@@ -41121,6 +43622,7 @@ bool captureNametagSeedSuccessorRoutes(MothershipNametagSeedSuccessorPlacementIn
     { auto registry = openClusterRegistry();
       if (!registry.loadNametagAllMasters(intent.allMastersOperationUUID, root, &failure) ||
           !registry.loadNametagSourceBaseline(root.intent.sourceBaselineOperationUUID, baseline, found, &failure) || !found ||
+          !mothershipNametagAllMastersSourceBaselineMatches(root.intent, baseline.command) ||
           !registry.loadNametagAllMastersCurrentView(intent.allMastersOperationUUID, current, last, lastDigest, &failure)) return false;
     }
     if (last != execution.seedSuccessors.back().operationUUID || lastDigest != execution.seedSuccessors.back().sha256) {
@@ -42274,12 +44776,17 @@ public:
         {"acme-cleanup-dns-01",             &Mothership::runACMECleanupDNS01ChallengeHook  },
         {"acme-import-lineage",             &Mothership::runACMELineageImportHook          },
         {"acme-present-dns-01",             &Mothership::runACMEPresentDNS01ChallengeHook  },
+        {"activateHotRetainedHandoff",      &Mothership::runActivateHotRetainedHandoff     },
+        {"admitHotRetainedHandoff",         &Mothership::runAdmitHotRetainedHandoff        },
         {"admitTestPairTarget",             &Mothership::runAdmitTestPairTarget            },
         {"adoptTestClusterSpare",            &Mothership::runAdoptTestClusterSpare           },
         {"applicationReport",               &Mothership::runApplicationReport              },
+        {"armTestWorkerExecFault",          &Mothership::runArmTestWorkerExecFault         },
         {"authorizeBGPOriginPrefix",        &Mothership::runAuthorizeBGPOriginPrefix       },
         {"bootstrapNametagAllMasters",      &Mothership::runBootstrapNametagAllMasters     },
+        {"bootstrapTestClusterLegacyController", &Mothership::runBootstrapTestClusterLegacyController},
         {"cancelDeployment",                &Mothership::runCancelDeployment               },
+        {"cancelHotRetainedPreparation",  &Mothership::runCancelHotRetainedPreparation  },
         {"captureBrainState",               &Mothership::runCaptureBrainState              },
         {"captureBrainStateLocal",          &Mothership::runCaptureBrainStateLocal         },
         {"checkClusterProviderPlan",        &Mothership::runCheckClusterProviderPlan       },
@@ -42330,6 +44837,7 @@ public:
         {"pairBoundary",                    &Mothership::runPairBoundary                   },
         {"placementPolicy",                 &Mothership::runCommitDeploymentPlacementPolicy },
         {"planUpgrade",                     &Mothership::runPlanUpgrade                     },
+        {"prepareHotRetainedHandoff",       &Mothership::runPrepareHotRetainedHandoff      },
         {"prepareNametagAllMasters",        &Mothership::runPrepareNametagAllMasters       },
         {"prepareNametagStatefulPair",      &Mothership::runPrepareNametagStatefulPair     },
         {"prepareProductionPair",           &Mothership::runPrepareProductionPair          },
@@ -42380,6 +44888,7 @@ public:
         {"reserveApplicationID",            &Mothership::runReserveApplicationID           },
         {"reserveServiceID",                &Mothership::runReserveServiceID               },
         {"resizeKvmMachine",               &Mothership::runResizeKvmMachine               },
+        {"restoreTestClusterLegacyControllerSource", &Mothership::runRestoreTestClusterLegacyControllerSource},
         {"resumeBrainStateCaptureLocal",    &Mothership::runResumeBrainStateCaptureLocal   },
         {"resumeClusterCreation",           &Mothership::runResumeClusterCreation          },
         {"retireAdditionalIngressLocal",    &Mothership::runRetireAdditionalIngressLocal   },
@@ -42391,7 +44900,10 @@ public:
         {"rotateClusterPairEpoch",          &Mothership::runRotateClusterPairEpoch         },
         {"setLocalClusterMembership",       &Mothership::runSetLocalClusterMembership      },
         {"setTestClusterMachineCount",      &Mothership::runSetTestClusterMachineCount     },
+        {"stageHotRetainedArtifact",        &Mothership::runStageHotRetainedArtifact       },
         {"stageStatefulReseedReplacement",  &Mothership::runStageStatefulReseedReplacement },
+        {"statusHotRetainedArtifact",       &Mothership::runStatusHotRetainedArtifact      },
+        {"statusHotRetainedHandoff",        &Mothership::runStatusHotRetainedHandoff       },
         {"surveyProviderMachineOffers",     &Mothership::runSurveyProviderMachineOffers    },
         {"taskReport",                      &Mothership::runTaskReport                     },
         {"testClusterPairControl",          &Mothership::runTestClusterPairControl         },
@@ -42463,7 +44975,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, bootstrapNametagAllMasters, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultClusterNetwork, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, faultTestClusters, prepareProductionPair, productionPair, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, rearmRetainedStatefulDeployment, recoverLocalClusterAuthority, recoverMaterializedStatefulDeployment, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, bootstrapNametagAllMasters, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultClusterNetwork, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, faultTestClusters, prepareProductionPair, productionPair, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, rearmRetainedStatefulDeployment, recoverLocalClusterAuthority, recoverMaterializedStatefulDeployment, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -42477,6 +44989,10 @@ int main(int argc, char *argv[])
     message.append("the following operations are available:\n"_ctv);
     message.append("bootstrapNametagAllMasters [versioned intent path] [eight-plan JSON path]\n");
     message.append("\tjournals and launches the exact remote all-masters cohorts with native client access fenced until their retained source cut is applied\n");
+    message.append("bootstrapTestClusterLegacyController [name|clusterUUID] [approved bundle] [expected installed bundle SHA256]\n");
+    message.append("restoreTestClusterLegacyControllerSource [name|clusterUUID] [source operation UUID] [source bundle SHA256] [successor bundle SHA256] [--status]\n");
+    message.append("\tvalidates or reports a retained, test-only v6 legacy bootstrap source restore; a lifecycle transaction fails closed until its durable restore journal is admitted\n");
+    message.append("\treplaces an idle sole test Brain through the retained provider and reconciles its exact worker cohort to the approved bundle\n");
     message.append("observeStatefulStoreSourceCut [cluster] [Hot deploymentID] [containerUUID] [operationUUID] [shardGroup] [shardCount]\n");
     message.append("\tcaptures, checks, and releases one exact healthy Hot native source-cut proof\n");
     message.append("reseedStatefulStore [serialized MothershipStatefulReseedIntent path]\n");
@@ -42573,6 +45089,8 @@ int main(int argc, char *argv[])
     message.append("\tretires an untouched recovery admission only while every original source process and unfenced machine identity still match\n");
     message.append("faultTestCluster [name|clusterUUID] [link|crash|flap] [machine indices csv] [durationMs] [cycles] [downMs] [upMs]\n");
     message.append("\trequests a bounded virtual-datacenter machine fault through the Mothership-owned test provider\n");
+    message.append("armTestWorkerExecFault CLUSTER MACHINE_UUID MACHINE_INDEX OPERATION_UUID SOURCE_SHA256 TARGET_SHA256 late-revocation|target-exec-failed\n");
+    message.append("\ttest-VDC-only one-shot worker transition fault, bound to one admitted machine and exact protected transition\n");
     message.append("faultTestClusterMemberStorage CLUSTER capture|restore MACHINE_INDEX DEPLOYMENT_ID CONTAINER_UUID OPERATION_UUID\n");
     message.append("faultTestClusters [first name|clusterUUID] [first machineIndex] [second name|clusterUUID] [second machineIndex] [durationMs]\n");
     message.append("\trequests exactly two concurrent crash faults after Mothership validates both distinct test clusters\n");
@@ -42586,6 +45104,19 @@ int main(int argc, char *argv[])
     message.append("\tadmits two exact non-test stateless workloads, their production COUSIN transport, and one durable source-machine ingress relay\n");
     message.append("prepareNametagStatefulPair [operationUUID] [routeUUID] [sourceCluster] [sourceDeploymentID] [shardGroup] [targetCluster] [target plan JSON] [Discombobulator app artifact] [output intent binary]\n");
     message.append("\tconstructs a typed target-to-source Hot/Cold transfer request, collects unanimous source evidence, and durably prepares without admitting or advancing it\n");
+    message.append("prepareHotRetainedHandoff [operationUUID] [cluster] [sourceDeploymentID] [successor plan JSON] [Discombobulator app artifact] [output record binary] [--reserve]\n");
+    message.append("cancelHotRetainedPreparation [operationUUID] [cluster] [prepared record binary] [output release binary]\n");
+    message.append("\tsaves a read-only discovery receipt for the three live Hot predecessors and the exact same-cluster successor plan and artifact\n");
+    message.append("stageHotRetainedArtifact [operationUUID] [cluster] [receipt binary] [Discombobulator app artifact] [output stage binary]\n");
+    message.append("\tstages only the exact retained successor artifact after binding the current Hot authority and waiting for its full cohort\n");
+    message.append("statusHotRetainedHandoff [operationUUID] [cluster] [expected record binary] [output record binary]\n");
+    message.append("\treads one exact retained handoff without mutation and requires its phase to be monotonic\n");
+    message.append("statusHotRetainedArtifact [operationUUID] [cluster] [expected record binary] [output stage binary]\n");
+    message.append("\trecovers a possibly interrupted Hot artifact stage using only exact status and v8 query frames\n");
+    message.append("activateHotRetainedHandoff [operationUUID] [cluster] [prepared record binary] [output fence binary]\n");
+    message.append("\tfences only the exact prepared Hot writer after matching current authority, then waits for its settled durable receipt\n");
+    message.append("admitHotRetainedHandoff [operationUUID] [cluster] [fenced record binary] [prepared record binary] [output admission binary]\n");
+    message.append("\tadmits only the exact prepared successor after authoritative readback settlement; the prepared record supplies its canonical plan\n");
     message.append("productionPair [operationUUID] [query|selectTarget|drain|retireSource|cleanup|abortBeforeTransit|abortBeforeCutover]\n");
     message.append("nametagStatefulPair [versioned intent binary path] [Discombobulator app artifact path] [abortBeforeFence]\n");
     message.append("\tadvances exactly one durable Hot/Cold shard gate using authenticated runtime receipts; no physical IPv4 selector\n");
@@ -42690,6 +45221,7 @@ int main(int argc, char *argv[])
     message.append("unregisterRoutableSubnet [target: local|clusterName|clusterUUID] [name]\n");
     message.append("\tremoves a routable prefix from the replicated registry by name\n");
     message.append("pullRoutableSubnets [target: local|clusterName|clusterUUID]\n");
+    message.append("configureTestClusterPublicIngressSource [name|clusterUUID] [IPv4[,IPv4]|--keep|--disable] [--bind IPv4/32[,IPv4/32]|--bind --clear]\n");
     message.append("\tlists the currently registered routable prefixes\n");
     message.append("pullRoutableResourceLeases [target: local|clusterName|clusterUUID]\n");
     message.append("\tlists live routable ownership leases for wormhole addresses, whitehole IP:port tuples, and DNS records\n");

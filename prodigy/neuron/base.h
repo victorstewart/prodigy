@@ -405,6 +405,15 @@ public:
     return true;
   }
 
+  virtual bool retirePrimaryBalancerForNextAdmission(const String&, uint128_t, String&) { return true; }
+
+  virtual bool applyApprovedPrimaryBalancerHandoff(const class ProdigyPreparedPrimaryRuntimeBPFHandoff&,
+                                                     String& failure, bool)
+  {
+    failure.assign("this Neuron cannot apply a primary balancer handoff"_ctv);
+    return false;
+  }
+
   // The Neuron computes this from the installed bundle in its ArtifactIO
   // worker before it registers with Brain.  Consumers may only observe the
   // ready cached attestation; they must never trigger filesystem work here.

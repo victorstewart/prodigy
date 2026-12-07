@@ -11,6 +11,10 @@
 #include <climits>
 #include <cstring>
 
+#if defined(__linux__) && !defined(RENAME_EXCHANGE)
+#define RENAME_EXCHANGE (1U << 1)
+#endif
+
 // Workers retain the live Brain as their plan owner. A sole Brain requires
 // the authenticated checkpoint path plus an exact incomplete-update receipt.
 static inline bool mothershipVDCRecoveryTargetIsSupported(uint32_t machineIndex, uint32_t brainCount,
@@ -87,6 +91,26 @@ static void serialize(S&& serializer, MothershipVDCRetainedTCX& link)
   for (uint8_t& byte : link.programTag) serializer.value1b(byte);
 }
 
+// Version six binds every retained worker to the namespace process that
+// supplied its transport credential.  Keeping this as one typed record avoids
+// the positional UUID/process association used by the v5 bootstrap journal.
+class MothershipVDCLegacyWorkerBinding {
+public:
+  uint32_t machineIndex = 0;
+  uint128_t machineUUID = 0;
+  MothershipVDCProcessIdentity process = {};
+  String transportCredentialSeedSHA256;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipVDCLegacyWorkerBinding& binding)
+{
+  serializer.value4b(binding.machineIndex);
+  serializer.value16b(binding.machineUUID);
+  serializer.object(binding.process);
+  serializer.text1b(binding.transportCredentialSeedSHA256, 64);
+}
+
 class MothershipVDCBundleRecovery {
 public:
   // Version three binds the test-only three-Brain follower preflight to the
@@ -108,6 +132,29 @@ public:
   String preflightReportSHA256;
   MothershipVDCProcessIdentity commissionedBrains[3];
   MothershipVDCRetainedTCX retainedTCX[2];
+  // Version five adds the test-VDC-only, no-pending-update sole-Brain
+  // bootstrap. The exact remote cohort is bound both to its authenticated
+  // UUIDs and to the source process identities that Mothership observed.
+  bool testOnlyLegacyBootstrap = false;
+  Vector<uint128_t> legacyWorkerMachineUUIDs;
+  Vector<MothershipVDCProcessIdentity> legacyWorkerProcesses;
+  String legacyCheckpointSHA256;
+  // Version six replaces the loose v5 parallel vectors for newly-created
+  // bootstrap journals. V5 remains readable solely for source rollback.
+  // Version seven is the same typed cohort, with its checkpoint carrying an
+  // immutable completed inverse-source-restore authorization.
+  Vector<MothershipVDCLegacyWorkerBinding> legacyWorkerBindings;
+  String legacySourceSnapshotSHA256;
+  // V7 only: immutable evidence that this source was restored by the inverse
+  // v6 transaction before this next bootstrap was admitted.
+  uint128_t sourceRestoreOperationID = 0;
+  uint128_t restoredSourceOperationID = 0;
+  String restoredSuccessorBundleSHA256;
+  // V8 binds the completed source and inverse restore to the exact raw
+  // authority-record digest captured by checkpoint protocol V3.
+  String legacySourceAuthorityRecordsSHA256;
+  // V9 binds the protected worker source independently of the Brain image.
+  String retainedWorkerExecutableSHA256;
 };
 
 template <typename S>
@@ -144,6 +191,91 @@ static void serialize(S&& serializer, MothershipVDCBundleRecovery& operation)
   }
   if (operation.version == 4)
     for (MothershipVDCRetainedTCX& link : operation.retainedTCX) serializer.object(link);
+  if (operation.version == 5)
+  {
+    for (MothershipVDCRetainedTCX& link : operation.retainedTCX) serializer.object(link);
+    serializer.value1b(operation.testOnlyLegacyBootstrap);
+    serializer.container(operation.legacyWorkerMachineUUIDs, 4096,
+        [](auto& nested, uint128_t& uuid) { nested.value16b(uuid); });
+    serializer.container(operation.legacyWorkerProcesses, 4096,
+        [](auto& nested, MothershipVDCProcessIdentity& identity) { nested.object(identity); });
+    serializer.text1b(operation.legacyCheckpointSHA256, 64);
+  }
+  if (operation.version >= 6 && operation.version <= 9)
+  {
+    for (MothershipVDCRetainedTCX& link : operation.retainedTCX) serializer.object(link);
+    serializer.value1b(operation.testOnlyLegacyBootstrap);
+    serializer.container(operation.legacyWorkerBindings, 4096,
+        [](auto& nested, MothershipVDCLegacyWorkerBinding& binding) { nested.object(binding); });
+    serializer.text1b(operation.legacyCheckpointSHA256, 64);
+    serializer.text1b(operation.legacySourceSnapshotSHA256, 64);
+  }
+  if (operation.version == 7 || operation.version == 8)
+  {
+    serializer.value16b(operation.sourceRestoreOperationID);
+    serializer.value16b(operation.restoredSourceOperationID);
+    serializer.text1b(operation.restoredSuccessorBundleSHA256, 64);
+  }
+  if (operation.version == 8 || operation.version == 9)
+    serializer.text1b(operation.legacySourceAuthorityRecordsSHA256, 64);
+  if (operation.version == 9)
+    serializer.text1b(operation.retainedWorkerExecutableSHA256, 64);
+}
+
+static inline bool mothershipVDCMayReplaceIdleCheckpointRefusal(
+    const MothershipVDCBundleRecovery& prior, const String& expectedOld,
+    const String& expectedWorker, const String& checkpointFailure)
+{
+  return prior.version == 8 && prior.testOnlyLegacyBootstrap &&
+      prior.phase == MothershipVDCRecoveryPhase::frozen &&
+      prior.adopter.pid <= 1 && prior.replacement.pid <= 1 &&
+      prior.expectedIncompleteWorkerBundle.empty() &&
+      prior.legacyCheckpointSHA256.empty() && prior.legacySourceAuthorityRecordsSHA256.empty() &&
+      prior.expectedOldBundle == expectedOld && expectedOld == expectedWorker &&
+      checkpointFailure == "legacy bootstrap requires an idle bundle-update authority"_ctv;
+}
+
+// Inverse recovery is a separate durable protocol: it never reinterprets a
+// forward v6 operation or discards its evidence.
+enum class MothershipVDCLegacyBootstrapSourceRestorePhase : uint8_t {
+  accepted, frozen, ready, committed, workerStopped, workerKilled,
+  rootRestored, bootRestored, launchRequested, replaced, complete
+};
+
+class MothershipVDCLegacyBootstrapSourceRestore {
+public:
+  static constexpr uint8_t version = 2;
+  uint8_t protocolVersion = version;
+  MothershipVDCLegacyBootstrapSourceRestorePhase phase = MothershipVDCLegacyBootstrapSourceRestorePhase::accepted;
+  uint128_t clusterUUID = 0, sourceOperationID = 0, restoreOperationID = 0;
+  uint64_t runtimeIdentity = 0; uint32_t machineIndex = 0;
+  MothershipVDCProcessIdentity provider, worker, adopter, replacement;
+  String sourceJournalSHA256, sourceBundleSHA256, successorBundleSHA256, sourceExecutableSHA256, successorExecutableSHA256;
+  String sourceBootSHA256, successorBootSHA256, checkpointSHA256, noConsumptionSnapshotSHA256;
+  uint64_t noConsumptionAuthorityGeneration = 0, stateDevice = 0, stateInode = 0, secretsDevice = 0, secretsInode = 0;
+  String providerCgroup, workerCgroup, providerArguments[12];
+  Vector<MothershipVDCLegacyWorkerBinding> workerBindings;
+  // V2 appends the raw authority record proof without changing V1's layout.
+  String noConsumptionAuthorityRecordsSHA256;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipVDCLegacyBootstrapSourceRestore& restore)
+{
+  serializer.value1b(restore.protocolVersion); serializer.value1b(restore.phase);
+  serializer.value16b(restore.clusterUUID); serializer.value16b(restore.sourceOperationID); serializer.value16b(restore.restoreOperationID);
+  serializer.value8b(restore.runtimeIdentity); serializer.value4b(restore.machineIndex);
+  serializer.object(restore.provider); serializer.object(restore.worker); serializer.object(restore.adopter); serializer.object(restore.replacement);
+  serializer.text1b(restore.sourceJournalSHA256,64); serializer.text1b(restore.sourceBundleSHA256,64); serializer.text1b(restore.successorBundleSHA256,64);
+  serializer.text1b(restore.sourceExecutableSHA256,64); serializer.text1b(restore.successorExecutableSHA256,64);
+  serializer.text1b(restore.sourceBootSHA256,64); serializer.text1b(restore.successorBootSHA256,64); serializer.text1b(restore.checkpointSHA256,64);
+  serializer.text1b(restore.noConsumptionSnapshotSHA256,64); serializer.value8b(restore.noConsumptionAuthorityGeneration);
+  serializer.value8b(restore.stateDevice); serializer.value8b(restore.stateInode); serializer.value8b(restore.secretsDevice); serializer.value8b(restore.secretsInode);
+  serializer.text1b(restore.providerCgroup,4096); serializer.text1b(restore.workerCgroup,4096);
+  for (String& argument : restore.providerArguments) serializer.text1b(argument,4096);
+  serializer.container(restore.workerBindings,4096,[](auto& nested,MothershipVDCLegacyWorkerBinding& binding){nested.object(binding);});
+  if (restore.protocolVersion >= 2)
+    serializer.text1b(restore.noConsumptionAuthorityRecordsSHA256,64);
 }
 
 static inline bool mothershipVDCRead(const String& path, String& output, uint64_t maximum = 65536)
@@ -252,10 +384,95 @@ static inline bool mothershipVDCSameProcess(const MothershipVDCProcessIdentity& 
          a.mountNamespace == b.mountNamespace && a.networkNamespace == b.networkNamespace && a.cgroupNamespace == b.cgroupNamespace;
 }
 
+enum class MothershipVDCLegacyBootstrapRestoreDisposition : uint8_t {
+  reject,
+  exactInverseRestore,
+  freshFencedCheckpoint
+};
+
+// A completed v6 inverse restore can prove the exact journal, authority
+// generation, cohort, roots, stores and absence of both consumption records
+// while carrying a different full-snapshot digest.  That digest is never
+// allowed to authorize a v7 reuse.  The restored legacy release may only
+// return to the v6 path, which captures a new fenced checkpoint before any
+// lifecycle mutation.  A v7 mismatch always fails closed.
+static inline MothershipVDCLegacyBootstrapRestoreDisposition
+mothershipVDCLegacyBootstrapRestoreAdmission(
+    const MothershipVDCBundleRecovery& source,
+    const MothershipVDCLegacyBootstrapSourceRestore& restore,
+    const ProdigyLegacyControllerBootstrapCheckpoint& checkpoint,
+    const String& checkpointSHA256,
+    const String& sourceJournalSHA256)
+{
+  if ((source.version != 6 && source.version != 7 && source.version != 8) || !source.testOnlyLegacyBootstrap ||
+      source.phase != MothershipVDCRecoveryPhase::complete || source.operationID == 0 ||
+      source.machineIndex != 1 || source.clusterUUID == 0 || source.legacyWorkerBindings.empty() ||
+      restore.phase != MothershipVDCLegacyBootstrapSourceRestorePhase::complete ||
+      restore.clusterUUID != source.clusterUUID || restore.sourceOperationID != source.operationID ||
+      restore.sourceBundleSHA256 != source.expectedOldBundle ||
+      restore.successorBundleSHA256 != source.successorBundle ||
+      restore.checkpointSHA256 != checkpointSHA256 || restore.sourceJournalSHA256 != sourceJournalSHA256 ||
+      source.legacyCheckpointSHA256 != checkpointSHA256 ||
+      !prodigyIsSHA256HexDigest(checkpointSHA256) || !prodigyIsSHA256HexDigest(sourceJournalSHA256) ||
+      (source.version != 8 && (!prodigyIsSHA256HexDigest(source.legacySourceSnapshotSHA256) ||
+                               !prodigyIsSHA256HexDigest(restore.noConsumptionSnapshotSHA256))) ||
+      (checkpoint.protocolVersion != 1 && checkpoint.protocolVersion != 2 &&
+       checkpoint.protocolVersion != ProdigyLegacyControllerBootstrapCheckpoint::version) ||
+      checkpoint.sourceBundleSHA256 != source.expectedOldBundle ||
+      (source.version != 8 && checkpoint.sourceSnapshotSHA256 != source.legacySourceSnapshotSHA256) ||
+      checkpoint.masterAuthorityGeneration == 0 ||
+      restore.noConsumptionAuthorityGeneration != checkpoint.masterAuthorityGeneration ||
+      checkpoint.workerMachineUUIDs.size() != source.legacyWorkerBindings.size() ||
+      restore.workerBindings.size() != source.legacyWorkerBindings.size())
+    return MothershipVDCLegacyBootstrapRestoreDisposition::reject;
+
+  if (source.version == 8 &&
+      (checkpoint.protocolVersion != 3 || restore.protocolVersion != 2 ||
+       !prodigyIsSHA256HexDigest(source.legacySourceAuthorityRecordsSHA256) ||
+       !prodigyIsSHA256HexDigest(restore.noConsumptionAuthorityRecordsSHA256) ||
+       prodigyLegacyControllerBootstrapSourceAuthoritySHA256(checkpoint) != source.legacySourceAuthorityRecordsSHA256 ||
+       restore.noConsumptionAuthorityRecordsSHA256 != source.legacySourceAuthorityRecordsSHA256))
+    return MothershipVDCLegacyBootstrapRestoreDisposition::reject;
+
+  for (uint64_t index = 0; index < source.legacyWorkerBindings.size(); ++index)
+  {
+    const auto& expected = source.legacyWorkerBindings[index];
+    const auto& observed = restore.workerBindings[index];
+    if (expected.machineIndex != observed.machineIndex || expected.machineUUID != observed.machineUUID ||
+        !mothershipVDCSameProcess(expected.process, observed.process) ||
+        expected.transportCredentialSeedSHA256 != observed.transportCredentialSeedSHA256)
+      return MothershipVDCLegacyBootstrapRestoreDisposition::reject;
+  }
+
+  if (source.version == 8 || restore.noConsumptionSnapshotSHA256 == source.legacySourceSnapshotSHA256)
+    return MothershipVDCLegacyBootstrapRestoreDisposition::exactInverseRestore;
+  if (source.version == 6)
+    return MothershipVDCLegacyBootstrapRestoreDisposition::freshFencedCheckpoint;
+  return MothershipVDCLegacyBootstrapRestoreDisposition::reject;
+}
+
 static inline bool mothershipVDCProcessMatches(const MothershipVDCProcessIdentity& expected, char *state = nullptr)
 {
   MothershipVDCProcessIdentity actual = {};
   return mothershipVDCReadProcess(expected.pid, actual, state) && mothershipVDCSameProcess(expected, actual);
+}
+
+// A SIGKILLed process remains in its cgroup until its supervisor reaps the
+// zombie. Namespace links are already gone then, so the normal exact-process
+// reader intentionally rejects it. A termination fence may still recognize
+// only the pid/start-time pair that it bound before signaling; no live or
+// reused pid is admitted through this narrower terminal-state witness.
+static inline bool mothershipVDCTerminatingProcessMatchesStat(
+    const MothershipVDCProcessIdentity& expected)
+{
+  if (expected.pid < 2 || expected.pid > INT_MAX || expected.startTime == 0) return false;
+  String path = {}, text = {};
+  path.snprintf<"/proc/{itoa}/stat"_ctv>(expected.pid);
+  uint64_t startTime = 0;
+  char state = 0;
+  return mothershipVDCRead(path, text, 4096) &&
+      mothershipVDCParseStat(text, expected.pid, startTime, state) &&
+      startTime == expected.startTime && (state == 'Z' || state == 'X' || state == 'x');
 }
 
 static inline bool mothershipVDCSignal(const MothershipVDCProcessIdentity& expected, int signal)
@@ -431,6 +648,36 @@ public:
     return true;
   }
 
+  // Commit transfers lifecycle ownership while intentionally keeping this
+  // exact process stopped. Disarm the rescue watchdog without SIGCONT so a
+  // later committed-phase error cannot revive an owner whose supervisor has
+  // already been retired.
+  bool holdStopped(String *failure = nullptr)
+  {
+    if (!armed || !mothershipVDCWaitForStoppedState(process, true))
+    {
+      if (failure) failure->assign("cannot commit a capture guard for a process that is not exactly stopped"_ctv);
+      return false;
+    }
+    const char command = 'D';
+    const bool sent = ::send(watchdogSocket, &command, 1, MSG_NOSIGNAL) == 1;
+    (void)::close(watchdogSocket);
+    watchdogSocket = -1;
+    int status = 0;
+    pid_t waited = -1;
+    do { waited = ::waitpid(watchdogPID, &status, 0); } while (waited < 0 && errno == EINTR);
+    const bool disarmed = sent && waited == watchdogPID && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    watchdogPID = -1;
+    armed = false;
+    if (!disarmed || !mothershipVDCWaitForStoppedState(process, true))
+    {
+      if (failure) failure->assign("capture guard could not durably retain the exact stopped process"_ctv);
+      return false;
+    }
+    if (failure) failure->clear();
+    return true;
+  }
+
   ~MothershipVDCProcessResumeGuard()
   {
     if (armed) (void)resume(nullptr);
@@ -503,6 +750,38 @@ static inline bool mothershipVDCBrainCaptureStatePaths(
   return true;
 }
 
+// Copy through ordinary file I/O so recovery also works on shared filesystems
+// that support read/write but lack the native file-copy operation.
+static inline bool mothershipVDCCopyPrivateStateFile(
+    const std::filesystem::path& source, const std::filesystem::path& destination)
+{
+  const int input = ::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (input < 0) return false;
+  struct stat state = {};
+  const int output = ::fstat(input, &state) == 0 && S_ISREG(state.st_mode)
+      ? ::open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)
+      : -1;
+  bool copied = output >= 0 && ::fstat(output, &state) == 0 &&
+      ((state.st_mode & 0777) == 0600 || ::fchmod(output, 0600) == 0);
+  char buffer[64 * 1024];
+  while (copied) {
+    const ssize_t count = ::read(input, buffer, sizeof(buffer));
+    if (count < 0 && errno == EINTR) continue;
+    if (count == 0) break;
+    if (count < 0) { copied = false; break; }
+    ssize_t offset = 0;
+    while (offset < count) {
+      const ssize_t written = ::write(output, buffer + offset, size_t(count - offset));
+      if (written < 0 && errno == EINTR) continue;
+      if (written <= 0) { copied = false; break; }
+      offset += written;
+    }
+  }
+  if (output >= 0 && ::close(output) != 0) copied = false;
+  ::close(input);
+  return copied;
+}
+
 static inline bool mothershipVDCCopyPrivateStateTree(
     const String& source, const String& destination, String *failure = nullptr)
 {
@@ -540,9 +819,7 @@ static inline bool mothershipVDCCopyPrivateStateTree(
     }
     else if (std::filesystem::is_regular_file(status))
     {
-      if (!std::filesystem::copy_file(it->path(), target,
-              std::filesystem::copy_options::none, error) || error ||
-          ::chmod(target.c_str(), 0600) != 0)
+      if (!mothershipVDCCopyPrivateStateFile(it->path(), target))
         return reject("private state file copy failed");
     }
     else return reject("private state tree contains an unsupported entry");
@@ -642,9 +919,138 @@ static inline bool mothershipVDCReadRecovery(const String& directory, Mothership
   String path = {}, serialized = {};
   mothershipVirtualDatacenterPath(directory, "operation", path);
   return mothershipVDCRead(path, serialized) && BitseryEngine::deserializeSafe(serialized, operation) &&
-         (operation.version == 2 || operation.version == 3 || operation.version == 4) && operation.clusterUUID != 0 && operation.operationID != 0 &&
+         operation.version >= 2 && operation.version <= 9 && operation.clusterUUID != 0 && operation.operationID != 0 &&
          operation.runtimeIdentity > 1 && operation.machineIndex > 0 &&
-         operation.phase <= MothershipVDCRecoveryPhase::complete;
+         operation.phase <= MothershipVDCRecoveryPhase::complete &&
+         (operation.version != 7 || (operation.testOnlyLegacyBootstrap &&
+             operation.sourceRestoreOperationID != 0 && operation.restoredSourceOperationID != 0 &&
+             operation.sourceRestoreOperationID != operation.restoredSourceOperationID &&
+             prodigyIsSHA256HexDigest(operation.restoredSuccessorBundleSHA256) &&
+             operation.restoredSuccessorBundleSHA256 != operation.expectedOldBundle)) &&
+         (operation.version != 8 || (operation.testOnlyLegacyBootstrap &&
+             ((operation.phase <= MothershipVDCRecoveryPhase::frozen &&
+               operation.legacyCheckpointSHA256.empty() && operation.legacySourceAuthorityRecordsSHA256.empty()) ||
+              (prodigyIsSHA256HexDigest(operation.legacyCheckpointSHA256) &&
+               prodigyIsSHA256HexDigest(operation.legacySourceAuthorityRecordsSHA256))) &&
+             ((operation.sourceRestoreOperationID == 0 && operation.restoredSourceOperationID == 0 &&
+               operation.restoredSuccessorBundleSHA256.empty()) ||
+              (operation.sourceRestoreOperationID != 0 && operation.restoredSourceOperationID != 0 &&
+               operation.sourceRestoreOperationID != operation.restoredSourceOperationID &&
+               prodigyIsSHA256HexDigest(operation.restoredSuccessorBundleSHA256) &&
+               operation.restoredSuccessorBundleSHA256 != operation.expectedOldBundle)))) &&
+         (operation.version != 9 || (!operation.testOnlyLegacyBootstrap &&
+             operation.machineIndex == 1 &&
+             prodigyIsSHA256HexDigest(operation.expectedIncompleteWorkerBundle) &&
+             prodigyIsSHA256HexDigest(operation.retainedWorkerExecutableSHA256) &&
+             !operation.legacyWorkerBindings.empty() && operation.legacySourceSnapshotSHA256.empty() &&
+             ((operation.phase <= MothershipVDCRecoveryPhase::frozen &&
+               operation.legacyCheckpointSHA256.empty() && operation.legacySourceAuthorityRecordsSHA256.empty()) ||
+              (prodigyIsSHA256HexDigest(operation.legacyCheckpointSHA256) &&
+               prodigyIsSHA256HexDigest(operation.legacySourceAuthorityRecordsSHA256)))));
+}
+
+static inline bool mothershipVDCLegacyBootstrapSourceRestoreValid(const MothershipVDCLegacyBootstrapSourceRestore& restore)
+{
+  if ((restore.protocolVersion != 1 && restore.protocolVersion != MothershipVDCLegacyBootstrapSourceRestore::version) ||
+      restore.phase > MothershipVDCLegacyBootstrapSourceRestorePhase::complete || restore.clusterUUID == 0 ||
+      restore.sourceOperationID == 0 || restore.restoreOperationID == 0 || restore.sourceOperationID == restore.restoreOperationID ||
+      restore.runtimeIdentity < 2 || restore.machineIndex != 1 || restore.provider.pid < 2 || restore.worker.pid < 2 ||
+      restore.sourceOperationID == 0 || !prodigyIsSHA256HexDigest(restore.sourceJournalSHA256) ||
+      !prodigyIsSHA256HexDigest(restore.sourceBundleSHA256) || !prodigyIsSHA256HexDigest(restore.successorBundleSHA256) ||
+      restore.sourceBundleSHA256 == restore.successorBundleSHA256 || !prodigyIsSHA256HexDigest(restore.sourceExecutableSHA256) ||
+      !prodigyIsSHA256HexDigest(restore.successorExecutableSHA256) || !prodigyIsSHA256HexDigest(restore.sourceBootSHA256) ||
+      !prodigyIsSHA256HexDigest(restore.successorBootSHA256) || !prodigyIsSHA256HexDigest(restore.checkpointSHA256) ||
+      (restore.protocolVersion == 1 && !prodigyIsSHA256HexDigest(restore.noConsumptionSnapshotSHA256)) ||
+      restore.noConsumptionAuthorityGeneration == 0 ||
+      restore.stateDevice == 0 || restore.stateInode == 0 || restore.secretsDevice == 0 || restore.secretsInode == 0 ||
+      restore.providerCgroup.empty() || restore.workerCgroup.empty() || restore.workerBindings.empty()) return false;
+  if (restore.protocolVersion == 2 && !prodigyIsSHA256HexDigest(restore.noConsumptionAuthorityRecordsSHA256)) return false;
+  const auto processValid = [](const MothershipVDCProcessIdentity& process) {
+    return process.pid > 1 && process.startTime != 0 && process.mountNamespace != 0 &&
+        process.networkNamespace != 0 && process.cgroupNamespace != 0;
+  };
+  if (!processValid(restore.provider) || !processValid(restore.worker) ||
+      restore.provider.networkNamespace == restore.worker.networkNamespace ||
+      (restore.phase >= MothershipVDCLegacyBootstrapSourceRestorePhase::ready && !processValid(restore.adopter)) ||
+      (restore.phase >= MothershipVDCLegacyBootstrapSourceRestorePhase::replaced && !processValid(restore.replacement)))
+    return false;
+  for (const String& argument : restore.providerArguments) if (argument.empty()) return false;
+  bytell_hash_set<uint128_t> workers = {};
+  bytell_hash_set<uint32_t> indices = {};
+  for (const auto& binding : restore.workerBindings)
+    if (binding.machineIndex < 2 || binding.machineUUID == 0 || binding.process.pid < 2 ||
+        !prodigyIsSHA256HexDigest(binding.transportCredentialSeedSHA256) ||
+        !workers.insert(binding.machineUUID).second || !indices.insert(binding.machineIndex).second) return false;
+  return true;
+}
+
+static inline bool mothershipVDCWriteLegacyBootstrapSourceRestore(const String& directory,
+    MothershipVDCLegacyBootstrapSourceRestore& restore, String *failure)
+{
+  if (!mothershipVDCLegacyBootstrapSourceRestoreValid(restore)) { if (failure) failure->assign("invalid legacy source restore journal"_ctv); return false; }
+  String bytes = {}; BitseryEngine::serialize(bytes, restore);
+  return mothershipVDCDurableWrite(directory, "source-restore.operation", bytes, failure);
+}
+
+static inline bool mothershipVDCReadLegacyBootstrapSourceRestore(const String& directory,
+    MothershipVDCLegacyBootstrapSourceRestore& restore)
+{
+  restore = {}; String path = {}, bytes = {};
+  mothershipVirtualDatacenterPath(directory, "source-restore.operation", path);
+  return mothershipVDCRead(path, bytes, 1024 * 1024) && BitseryEngine::deserializeSafe(bytes, restore) &&
+      mothershipVDCLegacyBootstrapSourceRestoreValid(restore);
+}
+
+static inline bool mothershipVDCLegacyBootstrapRestoreMayAdvance(const MothershipVDCLegacyBootstrapSourceRestore& restore,
+    MothershipVDCLegacyBootstrapSourceRestorePhase expected)
+{
+  return mothershipVDCLegacyBootstrapSourceRestoreValid(restore) && restore.phase == expected;
+}
+
+// Exchange two owned directories without a delete/recreate window. Refuse
+// links, cross-device names, or parents that cannot both be durably synced.
+static inline bool mothershipVDCAtomicExchangeDirectories(String first, String second, String *failure = nullptr)
+{
+  struct stat a = {}, b = {};
+  if (first.empty() || second.empty() || first[0] != '/' || second[0] != '/' ||
+      ::lstat(first.c_str(), &a) != 0 || ::lstat(second.c_str(), &b) != 0 ||
+      !S_ISDIR(a.st_mode) || !S_ISDIR(b.st_mode) || a.st_dev != b.st_dev || a.st_ino == b.st_ino)
+  { if (failure) failure->assign("restore root exchange identity is invalid"_ctv); return false; }
+  const char *slash = std::strrchr(first.c_str(), '/');
+  if (slash == nullptr || std::strrchr(second.c_str(), '/') == nullptr) { if (failure) failure->assign("restore root exchange requires absolute directories"_ctv); return false; }
+  String firstParent = {}; firstParent.assign(first.c_str(), uint64_t(slash - first.c_str()));
+  const char *other = std::strrchr(second.c_str(), '/');
+  String secondParent = {}; secondParent.assign(second.c_str(), uint64_t(other - second.c_str()));
+  if (firstParent.empty() || secondParent.empty())
+  { if (failure) failure->assign("restore root exchange parents are invalid"_ctv); return false; }
+  const int firstFD = ::open(firstParent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  const int secondFD = firstParent == secondParent ? ::dup(firstFD) :
+      ::open(secondParent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (firstFD < 0 || secondFD < 0)
+  {
+    if (firstFD >= 0) ::close(firstFD);
+    if (secondFD >= 0) ::close(secondFD);
+    if (failure) failure->assign("restore root exchange parents are unavailable"_ctv);
+    return false;
+  }
+#if defined(__APPLE__)
+  if (::renamex_np(first.c_str(), second.c_str(), RENAME_SWAP) != 0)
+#elif defined(SYS_renameat2)
+  if (::syscall(SYS_renameat2, AT_FDCWD, first.c_str(), AT_FDCWD, second.c_str(), RENAME_EXCHANGE) != 0)
+#else
+  if (true)
+#endif
+  {
+    ::close(firstFD); ::close(secondFD);
+    if (failure) failure->assign("atomic restore root exchange failed"_ctv);
+    return false;
+  }
+  const bool firstSynced = ::fsync(firstFD) == 0;
+  const bool secondSynced = ::fsync(secondFD) == 0;
+  const bool synced = firstSynced && secondSynced;
+  ::close(firstFD); ::close(secondFD);
+  if (!synced && failure) failure->assign("atomic restore root exchange parent fsync failed"_ctv);
+  return synced;
 }
 
 static inline bool mothershipVDCTestFollowerRecoveryMatches(const MothershipVDCBundleRecovery& operation,
@@ -668,10 +1074,14 @@ static inline bool mothershipVDCPrepareSupersessionBoot(const String& original,
     const String *localCheckpoint = nullptr)
 {
   ProdigyPersistentBootState boot = {};
+  const bool legacyBootstrap = (operation.version == 5 || operation.version == 6 || operation.version == 7 || operation.version == 8) && operation.testOnlyLegacyBootstrap;
   if (operation.machineIndex != 1 || operation.operationID == 0 || operation.clusterUUID == 0 ||
-      prodigyIsSHA256HexDigest(operation.expectedIncompleteWorkerBundle) == false ||
+      (legacyBootstrap ? (!operation.expectedIncompleteWorkerBundle.empty() ||
+                           prodigyIsSHA256HexDigest(operation.expectedOldBundle) == false) :
+                         prodigyIsSHA256HexDigest(operation.expectedIncompleteWorkerBundle) == false) ||
       prodigyIsSHA256HexDigest(operation.successorBundle) == false ||
-      operation.expectedIncompleteWorkerBundle.equals(operation.successorBundle) ||
+      (legacyBootstrap ? operation.expectedOldBundle.equals(operation.successorBundle) :
+                         operation.expectedIncompleteWorkerBundle.equals(operation.successorBundle)) ||
       parseProdigyPersistentBootStateJSON(original, boot, failure) == false ||
       boot.bootstrapConfig.nodeRole != ProdigyBootstrapNodeRole::brain ||
       boot.bootstrapConfig.controlSocketPath.empty() ||
@@ -681,13 +1091,19 @@ static inline bool mothershipVDCPrepareSupersessionBoot(const String& original,
     return false;
   }
   auto& receipt = boot.bootstrapBundleSupersession;
+  receipt = {};
+  receipt.mode = legacyBootstrap
+      ? ProdigyBootstrapBundleSupersessionMode::legacyControllerBootstrap
+      : ProdigyBootstrapBundleSupersessionMode::incompleteUpdate;
   receipt.operationID = operation.operationID;
   receipt.clusterUUID = operation.clusterUUID;
-  receipt.expectedIncompleteWorkerBundleSHA256 = operation.expectedIncompleteWorkerBundle;
+  receipt.expectedIncompleteWorkerBundleSHA256 = legacyBootstrap
+      ? operation.expectedOldBundle : operation.expectedIncompleteWorkerBundle;
   receipt.successorBundleSHA256 = operation.successorBundle;
   receipt.targetControlSocketPath = boot.bootstrapConfig.controlSocketPath;
   if (localCheckpoint != nullptr)
   {
+    receipt.authenticatedSourceCheckpoint = operation.version == 9;
     receipt.localContainerCheckpoint = *localCheckpoint;
     if (prodigyComputeSHA256Hex(*localCheckpoint, receipt.localContainerCheckpointSHA256, failure) == false) return false;
   }
@@ -700,6 +1116,31 @@ static inline bool mothershipVDCReadProcessFile(uint64_t pid, const char *name, 
   String path = {};
   path.snprintf<"/proc/{itoa}/{}"_ctv>(pid, String(name));
   return mothershipVDCRead(path, result);
+}
+
+static inline const ProdigyTransportCredentialEnrollment *mothershipVDCFrozenTransportEnrollment(
+    const ProdigyPersistentLocalBrainState& local,
+    const ProdigyMasterAuthorityRuntimeState& authority,
+    uint128_t clusterUUID, ProdigyTransportCredentialNodeRole role)
+{
+  const auto& credential = local.transportCredentials.self;
+  if (!local.transportCredentials.enabled || !prodigyLocalTransportCredentialStateValid(local) ||
+      !credential.valid() || local.ownerClusterUUID != clusterUUID || credential.role != role)
+    return nullptr;
+  const auto& root = authority.transportCredentialAuthorityRoot;
+  if (credential.rootAuthorityGeneration != root.authorityGeneration) return nullptr;
+  const ProdigyTransportCredentialEnrollment *matched = nullptr;
+  for (const auto& enrollment : authority.transportCredentialEnrollments)
+  {
+    if (enrollment.state != ProdigyTransportCredentialEnrollmentState::active ||
+        !prodigyTransportNodeCredentialMatchesEnrollment(credential, enrollment)) continue;
+    if (matched) return nullptr;
+    matched = &enrollment;
+  }
+  ProdigyTransportNodeCredential derived;
+  if (!matched || !prodigyDeriveTransportNodeCredential(root, *matched, derived) ||
+      CRYPTO_memcmp(credential.secret, derived.secret, sizeof(derived.secret)) != 0) return nullptr;
+  return matched;
 }
 
 // A same-boot recovery may capture only after the source service's own cgroup

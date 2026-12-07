@@ -38,12 +38,23 @@ public:
   uint64_t destructionWaiterDeploymentID = 0;
   bool suppressStartupPairingNotifications = false;
   bool runtimeReady = false;
+  // An authenticated current-stream readiness event can identify a process
+  // started after the worker's last full inventory. Never use it for absence.
+  uint64_t workerReadinessIOGeneration = 0;
+  uint64_t workerReadinessAuthorityEpoch = 0;
+  uint32_t workerReadinessCrashCount = 0;
   bool hasCredentialBundle = false;
   bool hasPendingCredentialBundle = false;
   int64_t pendingCredentialBundleSinceMs = 0;
   CredentialBundle credentialBundle;
   CredentialBundle pendingCredentialBundle;
   String credentialRefreshFailure;
+  // Restored from the revision-bound desired bytes, never from a terminal ACK.
+  uint64_t replacementTCPDrain = 0;
+  bytell_hash_map<uint32_t, uint64_t> replacementTCPRouterAcks;
+  uint64_t replacementTCPStopGeneration = 0;
+  int64_t replacementTCPStopSentAtMs = 0;
+  bool replacementTCPStopSent = false;
   String wormholeRuntimeRevision;
   String wormholeRuntimeDesired;
   bytell_hash_set<uint32_t> wormholeRuntimePendingMachines;
@@ -188,7 +199,7 @@ public:
     }
   }
 
-  void replayAdvertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID)
+  void replayAdvertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID) override
   {
     if (suppressStartupPairingNotifications)
     {
@@ -230,7 +241,7 @@ public:
     }
   }
 
-  void replaySubscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID)
+  void replaySubscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID) override
   {
     if (suppressStartupPairingNotifications)
     {
@@ -297,6 +308,30 @@ public:
   uint64_t pairingDeploymentID(void) const override
   {
     return deploymentID;
+  }
+
+  uint32_t pairingShardGroup() const override { return shardGroup; }
+
+  uint64_t canonicalSingletonSubscriptionFor(uint64_t service) const override
+  {
+    if (applicationID != MeshRegistry::Nametag::applicationID || !thisBrain) return 0;
+    const auto plan = thisBrain->deploymentPlans.find(deploymentID);
+    if (plan != thisBrain->deploymentPlans.end() && !prodigyNametagCurrentApp6PlanValid(plan->second)) return 0;
+    for (uint64_t prefix : ProdigyNametagDatabaseClientPrefixes)
+      if (MeshServices::prefixContainsShard(prefix, service)) return prefix;
+    return 0;
+  }
+
+  bool acceptsSubscriptionPairingFrom(const MeshNode *advertiser, uint64_t service) const override
+  {
+    const uint64_t prefix = canonicalSingletonSubscriptionFor(service);
+    if (!prefix) return true;
+    return thisBrain->deploymentPlans.contains(deploymentID) && advertiser &&
+        service == MeshServices::constrainPrefixToGroup(prefix, 0) &&
+        advertiser->applicationID == ApplicationConfig::extractApplicationID(prefix) &&
+        advertiser->pairingShardGroup() == 0 &&
+        advertiser->readyForPairingNotifications() &&
+        thisBrain->currentNametagDatabaseAdvertiser(advertiser);
   }
 
   const void *pairingMachineIdentity(void) const override

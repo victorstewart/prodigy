@@ -494,6 +494,185 @@ static inline void mothershipVirtualDatacenterMachineAddresses(
   }
 }
 
+static inline bool mothershipResolveTestPublicIngressBindings(
+    const MothershipProdigyCluster& cluster, const Vector<String>& addresses,
+    const RoutableSubnetRegistryReport& registered, const ClusterStatusReport& status,
+    Vector<MothershipTestPublicIngressBinding>& bindings, String& failure)
+{
+  bindings.clear();
+  if (!registered.success || !status.hasTopology || status.topology.version == 0 ||
+      status.topology.version < cluster.topology.version)
+  {
+    failure.assign("public ingress requires a live registry and current cluster topology"_ctv);
+    return false;
+  }
+  Vector<MothershipTestPublicIngressBinding> resolved = {};
+  for (const String& address : addresses)
+  {
+    IPPrefix prefix = {};
+    if (!ClusterMachine::parseIPAddressLiteral(address, prefix.network) || prefix.network.is6)
+      return false;
+    prefix.cidr = 32;
+    const DistributableExternalSubnet* owner = nullptr;
+    for (const auto& subnet : registered.subnets)
+    {
+      if (!ipPrefixesOverlap(subnet.subnet, prefix)) continue;
+      if (owner != nullptr)
+      {
+        failure.assign("public ingress registration ownership is ambiguous"_ctv);
+        return false;
+      }
+      owner = &subnet;
+    }
+    if (!owner || !owner->subnet.equals(prefix) || owner->uuid == 0 || owner->machineUUID == 0 ||
+        owner->kind != RoutablePrefixKind::BGP || owner->routing != ExternalSubnetRouting::switchboardBGP ||
+        owner->ingressScope != RoutableIngressScope::singleMachine ||
+        (owner->usage != ExternalSubnetUsage::wormholes && owner->usage != ExternalSubnetUsage::both) ||
+        !distributableExternalSubnetSwitchboardSubnet(*owner).equals(prefix))
+    {
+      failure.assign("public ingress requires an exact single-machine wormhole registration"_ctv);
+      return false;
+    }
+
+    const ClusterMachine* machine = nullptr;
+    unsigned topologyMatches = 0, statusMatches = 0, registrationMatches = 0;
+    for (const auto& candidate : status.topology.machines)
+      if (candidate.uuid == owner->machineUUID) { machine = &candidate; ++topologyMatches; }
+    for (const auto& candidate : registered.subnets)
+      if (candidate.uuid == owner->uuid) ++registrationMatches;
+    const MachineStatusReport* live = nullptr;
+    String identity = {}; identity.assignItoh(owner->machineUUID);
+    for (const auto& candidate : status.machineReports)
+      if (candidate.machineUUID.equals(identity)) { live = &candidate; ++statusMatches; }
+    if (registrationMatches != 1 || topologyMatches != 1 || statusMatches != 1 ||
+        live->state != "healthy"_ctv || live->isBrain != machine->isBrain || !live->controlPlaneReachable ||
+        !live->runtimeReady || live->bootTimeMs <= 0 || live->decommissioning || live->rebooting ||
+        live->updatingOS || live->hardwareFailure)
+    {
+      failure.assign("public ingress registration does not identify one live cluster machine"_ctv);
+      return false;
+    }
+
+    MothershipTestPublicIngressBinding binding = {address, {}, owner->uuid, owner->machineUUID};
+    unsigned nextHopMatches = 0;
+    for (const auto& candidate : machine->addresses.privateAddresses)
+    {
+      if (candidate.cidr != 24) continue;
+      for (const auto& active : live->addresses.privateAddresses)
+      {
+        if (active.address.equals(candidate.address))
+        {
+          binding.nextHopIPv4 = candidate.address;
+          ++nextHopMatches;
+          break;
+        }
+      }
+    }
+    if (nextHopMatches != 1)
+    {
+      failure.assign("public ingress machine lacks one current VDC IPv4 next hop"_ctv);
+      return false;
+    }
+    for (const auto& other : status.topology.machines)
+    {
+      if (other.uuid == machine->uuid) continue;
+      for (const auto& candidate : other.addresses.privateAddresses)
+        if (candidate.address.equals(binding.nextHopIPv4))
+        {
+          failure.assign("public ingress VDC next hop is shared by multiple machines"_ctv);
+          return false;
+        }
+    }
+    resolved.push_back(std::move(binding));
+  }
+  if (!mothershipTestPublicIngressBindingsValid(cluster, resolved))
+  {
+    failure.assign("public ingress binding is outside the selected VDC"_ctv);
+    return false;
+  }
+  bindings = std::move(resolved);
+  return true;
+}
+
+static inline bool mothershipTestPublicIngressAllowsSubnetMutation(
+    const MothershipProdigyClusterTestConfig& config, const RoutableSubnetRegistryReport& registered,
+    const String& name, const DistributableExternalSubnet* replacement)
+{
+  for (const auto& binding : config.fakePublicIngressBindings)
+  {
+    bool exactRegistration = false;
+    for (const auto& subnet : registered.subnets)
+    {
+      if (subnet.uuid != binding.subnetUUID || !subnet.name.equals(name)) continue;
+      if (!replacement || (replacement->uuid != 0 && replacement->uuid != subnet.uuid) ||
+          replacement->kind != subnet.kind || !replacement->subnet.equals(subnet.subnet) ||
+          replacement->routing != subnet.routing || replacement->usage != subnet.usage ||
+          replacement->ingressScope != subnet.ingressScope || replacement->machineUUID != subnet.machineUUID)
+        return false;
+      exactRegistration = true;
+    }
+    if (exactRegistration) continue;
+    // Keep the durable prefix reserved even if a stale live view loses its row.
+    IPPrefix prefix = {};
+    if (replacement && ClusterMachine::parseIPAddressLiteral(binding.publicIPv4, prefix.network))
+    {
+      prefix.cidr = 32;
+      if (ipPrefixesOverlap(replacement->subnet, prefix) || replacement->uuid == binding.subnetUUID) return false;
+    }
+  }
+  return true;
+}
+
+static inline bool mothershipTestPublicIngressReceiptMatchesRegistry(const MothershipProdigyClusterTestConfig& config)
+{
+  String path = {};
+  path.snprintf<"{}/virtual-datacenter.public-ingress-source"_ctv>(config.workspaceRoot);
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0)
+    return errno == ENOENT && config.fakePublicIngressSourcePreservingIPv4.empty() && config.fakePublicIngressBindings.empty();
+  struct stat receipt = {};
+  char bytes[256] = {};
+  size_t count = 0;
+  bool okay = ::fstat(fd, &receipt) == 0 && S_ISREG(receipt.st_mode) && receipt.st_nlink == 1 &&
+              (receipt.st_uid == 0 || receipt.st_uid == ::geteuid());
+  while (okay && count < sizeof(bytes))
+  {
+    const ssize_t read = ::read(fd, bytes + count, sizeof(bytes) - count);
+    if (read < 0 && errno == EINTR) continue;
+    if (read <= 0) { okay = read == 0; break; }
+    count += size_t(read);
+  }
+  ::close(fd);
+  if (!okay || count == sizeof(bytes)) return false;
+  String expected = config.fakePublicIngressSourcePreservingIPv4;
+  expected.append('\n');
+  if (!config.fakePublicIngressBindings.empty())
+  {
+    String routes = {};
+    mothershipFormatTestPublicIngressBindings(config.fakePublicIngressBindings, routes);
+    expected.append(routes);
+    expected.append('\n');
+  }
+  // A pending receipt or an applied receipt ahead of the registry holds the
+  // relevant subnet mutations until exact retry commits, or teardown clears it.
+  return expected.size() == count && std::memcmp(expected.data(), bytes, count) == 0;
+}
+
+template <typename Apply, typename Persist>
+static bool mothershipApplyTestPublicIngressPolicy(
+    const MothershipProdigyClusterTestConfig& previous, const MothershipProdigyClusterTestConfig& selected,
+    Apply&& apply, Persist&& persist, String& receipt, String& failure)
+{
+  if (!apply(previous, selected, receipt, failure, false)) return false;
+  if (persist(failure)) return true;
+  String reverted = {}, rollbackFailure = {};
+  if (apply(selected, previous, reverted, rollbackFailure, true))
+    failure.append("; previous routes and source policy restored"_ctv);
+  else
+    failure.snprintf_add<"; prior ingress rollback failed: {}"_ctv>(rollbackFailure);
+  return false;
+}
+
 static inline void mothershipAppendVirtualDatacenterPeerAddresses(
     const MothershipProdigyCluster& cluster, ClusterMachine& machine,
     const String& private4, const String& private6, const String& public6)

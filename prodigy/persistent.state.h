@@ -43,11 +43,77 @@ static void serialize(S&& serializer, ProdigyLocalContainerCheckpoint& checkpoin
   serializer.container(checkpoint.plans, 4096);
 }
 
+// A sole-Brain legacy bootstrap has no incomplete update from which the
+// successor can recover the remote worker cohort. Mothership captures this
+// typed envelope from the frozen authority instead. It remains inside the
+// existing one-shot checkpoint field so the durable consumed witness binds
+// the mode, source snapshot, and cohort through the checkpoint digest.
+class ProdigyLegacyControllerBootstrapCheckpoint {
+public:
+  // V2 adds immutable provenance for a bootstrap which starts from a source
+  // that Mothership has already inverse-restored. V3 binds the exact raw
+  // public/secret authority records. Keep V1/V2 decodable: these
+  // fields are deliberately a versioned tail rather than a second checkpoint
+  // format.
+  static constexpr uint8_t version = 3;
+
+  uint8_t protocolVersion = version;
+  ProdigyLocalContainerCheckpoint local;
+  Vector<uint128_t> workerMachineUUIDs;
+  String sourceBundleSHA256;
+  String sourceSnapshotSHA256;
+  uint64_t masterAuthorityGeneration = 0;
+  uint128_t sourceRestoreOperationID = 0;
+  uint128_t restoredSourceOperationID = 0;
+  String restoredSuccessorBundleSHA256;
+  String sourceAuthorityRecordsSHA256;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyLegacyControllerBootstrapCheckpoint& checkpoint)
+{
+  serializer.value1b(checkpoint.protocolVersion);
+  serializer.object(checkpoint.local);
+  serializer.container(checkpoint.workerMachineUUIDs, 4096,
+      [](auto& nested, uint128_t& uuid) { nested.value16b(uuid); });
+  serializer.text1b(checkpoint.sourceBundleSHA256, 64);
+  serializer.text1b(checkpoint.sourceSnapshotSHA256, 64);
+  serializer.value8b(checkpoint.masterAuthorityGeneration);
+  if (checkpoint.protocolVersion >= 2)
+  {
+    serializer.value16b(checkpoint.sourceRestoreOperationID);
+    serializer.value16b(checkpoint.restoredSourceOperationID);
+    serializer.text1b(checkpoint.restoredSuccessorBundleSHA256, 64);
+  }
+  if (checkpoint.protocolVersion >= 3)
+  {
+    serializer.text1b(checkpoint.sourceAuthorityRecordsSHA256, 64);
+  }
+}
+
+static inline const String& prodigyLegacyControllerBootstrapSourceAuthoritySHA256(
+    const ProdigyLegacyControllerBootstrapCheckpoint& checkpoint)
+{
+  return checkpoint.protocolVersion >= 3 ? checkpoint.sourceAuthorityRecordsSHA256 :
+                                           checkpoint.sourceSnapshotSHA256;
+}
+
+enum class ProdigyBootstrapBundleSupersessionMode : uint8_t {
+  incompleteUpdate = 1,
+  legacyControllerBootstrap = 2
+};
+
+// First release that can consume the frozen-authority checkpoint in generic
+// recovery. Older readers must never be installed with this boot input.
+inline constexpr uint64_t ProdigyAuthenticatedSupersessionCheckpointMinimumVersion = 128;
+
 class ProdigyBootstrapBundleSupersessionReceipt {
 public:
 
   // Input-only boot receipt. Mothership supplies it on replacement startup;
   // accepted state is committed through the existing brain snapshot.
+  ProdigyBootstrapBundleSupersessionMode mode =
+      ProdigyBootstrapBundleSupersessionMode::incompleteUpdate;
   uint128_t operationID = 0;
   uint128_t clusterUUID = 0;
   String expectedIncompleteWorkerBundleSHA256;
@@ -55,6 +121,7 @@ public:
   String targetControlSocketPath;
   String localContainerCheckpoint;
   String localContainerCheckpointSHA256;
+  bool authenticatedSourceCheckpoint = false;
 
   bool present(void) const { return operationID != 0; }
 };
@@ -896,6 +963,73 @@ static void serialize(S&& serializer, ProdigyPersistentConsumedBootstrapBundleSu
   serializer.text1b(receipt.expectedIncompleteWorkerBundleSHA256, UINT32_MAX);
   serializer.text1b(receipt.successorBundleSHA256, UINT32_MAX);
   serializer.text1b(receipt.localContainerCheckpointSHA256, UINT32_MAX);
+}
+
+// The original consumed-receipt record predates typed bootstrap modes and its
+// unversioned layout is already installed. Keep that record byte-compatible.
+// A legacy-controller bootstrap additionally requires this versioned witness;
+// an old receipt without it can still prove an ordinary incomplete update but
+// can never be reinterpreted as the newer bootstrap operation.
+class ProdigyPersistentLegacyControllerBootstrapConsumptionWitness {
+public:
+  static constexpr uint8_t version = 1;
+
+  uint8_t protocolVersion = version;
+  ProdigyBootstrapBundleSupersessionMode mode =
+      ProdigyBootstrapBundleSupersessionMode::legacyControllerBootstrap;
+  uint128_t operationID = 0;
+  uint128_t clusterUUID = 0;
+  uint128_t localMachineUUID = 0;
+  String targetControlSocketPath;
+  String expectedSourceBundleSHA256;
+  String successorBundleSHA256;
+  String localContainerCheckpointSHA256;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyPersistentLegacyControllerBootstrapConsumptionWitness& witness)
+{
+  serializer.value1b(witness.protocolVersion);
+  serializer.value1b(witness.mode);
+  serializer.value16b(witness.operationID);
+  serializer.value16b(witness.clusterUUID);
+  serializer.value16b(witness.localMachineUUID);
+  serializer.text1b(witness.targetControlSocketPath, UINT32_MAX);
+  serializer.text1b(witness.expectedSourceBundleSHA256, UINT32_MAX);
+  serializer.text1b(witness.successorBundleSHA256, UINT32_MAX);
+  serializer.text1b(witness.localContainerCheckpointSHA256, UINT32_MAX);
+}
+
+static inline ProdigyPersistentLegacyControllerBootstrapConsumptionWitness
+prodigyLegacyControllerBootstrapConsumptionWitness(
+    const ProdigyPersistentConsumedBootstrapBundleSupersessionReceipt& receipt)
+{
+  ProdigyPersistentLegacyControllerBootstrapConsumptionWitness witness = {};
+  witness.operationID = receipt.operationID;
+  witness.clusterUUID = receipt.clusterUUID;
+  witness.localMachineUUID = receipt.localMachineUUID;
+  witness.targetControlSocketPath = receipt.targetControlSocketPath;
+  witness.expectedSourceBundleSHA256 = receipt.expectedIncompleteWorkerBundleSHA256;
+  witness.successorBundleSHA256 = receipt.successorBundleSHA256;
+  witness.localContainerCheckpointSHA256 = receipt.localContainerCheckpointSHA256;
+  return witness;
+}
+
+static inline bool prodigyLegacyControllerBootstrapConsumptionWitnessMatches(
+    const ProdigyPersistentLegacyControllerBootstrapConsumptionWitness& witness,
+    const ProdigyPersistentConsumedBootstrapBundleSupersessionReceipt& receipt)
+{
+  return witness.protocolVersion ==
+             ProdigyPersistentLegacyControllerBootstrapConsumptionWitness::version &&
+      witness.mode == ProdigyBootstrapBundleSupersessionMode::legacyControllerBootstrap &&
+      witness.operationID != 0 && witness.operationID == receipt.operationID &&
+      witness.clusterUUID != 0 && witness.clusterUUID == receipt.clusterUUID &&
+      witness.localMachineUUID != 0 && witness.localMachineUUID == receipt.localMachineUUID &&
+      !witness.targetControlSocketPath.empty() &&
+      witness.targetControlSocketPath == receipt.targetControlSocketPath &&
+      witness.expectedSourceBundleSHA256 == receipt.expectedIncompleteWorkerBundleSHA256 &&
+      witness.successorBundleSHA256 == receipt.successorBundleSHA256 &&
+      witness.localContainerCheckpointSHA256 == receipt.localContainerCheckpointSHA256;
 }
 
 static inline void resolveProdigyPersistentStateDBPath(String& path)
@@ -1964,7 +2098,19 @@ static inline bool parseProdigyBootstrapBundleSupersessionReceiptJSONElement(
       return false;
     }
     String text = {}; text.assign(field.value.get_c_str());
-    if (key == "operationID"_ctv) { operationID = std::move(text); sawOperationID = true; }
+    if (key == "mode"_ctv)
+    {
+      if (text == "incompleteUpdate"_ctv)
+        parsed.mode = ProdigyBootstrapBundleSupersessionMode::incompleteUpdate;
+      else if (text == "legacyControllerBootstrap"_ctv)
+        parsed.mode = ProdigyBootstrapBundleSupersessionMode::legacyControllerBootstrap;
+      else
+      {
+        if (failure) failure->assign("invalid bootstrapBundleSupersession mode"_ctv);
+        return false;
+      }
+    }
+    else if (key == "operationID"_ctv) { operationID = std::move(text); sawOperationID = true; }
     else if (key == "clusterUUID"_ctv) { clusterUUID = std::move(text); sawClusterUUID = true; }
     else if (key == "expectedIncompleteWorkerBundleSHA256"_ctv) { parsed.expectedIncompleteWorkerBundleSHA256 = std::move(text); sawExpected = true; }
     else if (key == "successorBundleSHA256"_ctv) { parsed.successorBundleSHA256 = std::move(text); sawSuccessor = true; }
@@ -1975,6 +2121,8 @@ static inline bool parseProdigyBootstrapBundleSupersessionReceiptJSONElement(
       Base64::decode(text, parsed.localContainerCheckpoint);
     }
     else if (key == "localContainerCheckpointSHA256"_ctv) { parsed.localContainerCheckpointSHA256 = std::move(text); }
+    else if (key == "sourceCheckpoint"_ctv && text == "frozenAuthorityV3"_ctv &&
+             !parsed.authenticatedSourceCheckpoint) { parsed.authenticatedSourceCheckpoint = true; }
     else { if (failure) failure->assign("invalid bootstrapBundleSupersession field"_ctv); return false; }
   }
   if (!(sawOperationID && sawClusterUUID && sawExpected && sawSuccessor && sawSocket) ||
@@ -1983,6 +2131,9 @@ static inline bool parseProdigyBootstrapBundleSupersessionReceiptJSONElement(
       prodigySHA256HexIsCanonical(parsed.expectedIncompleteWorkerBundleSHA256) == false ||
       prodigySHA256HexIsCanonical(parsed.successorBundleSHA256) == false ||
       parsed.targetControlSocketPath.empty() ||
+      (parsed.authenticatedSourceCheckpoint &&
+       (parsed.mode != ProdigyBootstrapBundleSupersessionMode::incompleteUpdate ||
+        parsed.localContainerCheckpoint.empty())) ||
       (parsed.localContainerCheckpoint.empty() != parsed.localContainerCheckpointSHA256.empty()) ||
       (parsed.localContainerCheckpoint.empty() == false && prodigySHA256HexIsCanonical(parsed.localContainerCheckpointSHA256) == false))
   {
@@ -2542,11 +2693,17 @@ static inline void renderProdigyPersistentBootStateJSON(const ProdigyPersistentB
     String operationID = {}, clusterUUID = {};
     operationID.assignItoh(receipt.operationID);
     clusterUUID.assignItoh(receipt.clusterUUID);
-    json.append(",\"bootstrapBundleSupersession\":{\"operationID\":"_ctv); appendEscapedJSONString(json, operationID);
+    json.append(",\"bootstrapBundleSupersession\":{\"mode\":"_ctv);
+    appendEscapedJSONString(json,
+        receipt.mode == ProdigyBootstrapBundleSupersessionMode::legacyControllerBootstrap
+            ? String("legacyControllerBootstrap"_ctv) : String("incompleteUpdate"_ctv));
+    json.append(",\"operationID\":"_ctv); appendEscapedJSONString(json, operationID);
     json.append(",\"clusterUUID\":"_ctv); appendEscapedJSONString(json, clusterUUID);
     json.append(",\"expectedIncompleteWorkerBundleSHA256\":"_ctv); appendEscapedJSONString(json, receipt.expectedIncompleteWorkerBundleSHA256);
     json.append(",\"successorBundleSHA256\":"_ctv); appendEscapedJSONString(json, receipt.successorBundleSHA256);
     json.append(",\"targetControlSocketPath\":"_ctv); appendEscapedJSONString(json, receipt.targetControlSocketPath);
+    if (receipt.authenticatedSourceCheckpoint)
+      json.append(",\"sourceCheckpoint\":\"frozenAuthorityV3\""_ctv);
     if (receipt.localContainerCheckpoint.empty() == false)
     {
       String encodedCheckpoint = {};
@@ -3430,8 +3587,9 @@ static bool prodigyParsePersistentContainerRetirementDescriptor(
       carrier.fingerprint.size() > prodigyContainerRetirementJournalMaximumPayloadBytes ||
       BitseryEngine::deserializeSafe(carrier.fingerprint, journal) == false ||
       !prodigyContainerRetirementJournalVersionSupported(
-          journal.version, ProdigyContainerRetirementJournal::statefulVersion) ||
-      (journal.intents.empty() && journal.pairedSourceFences.empty()) ||
+          journal.version, ProdigyContainerRetirementJournal::hotRetainedVersion) ||
+      (journal.intents.empty() && journal.pairedSourceFences.empty() &&
+       journal.hotRetainedHandoffs.empty()) ||
       journal.intents.size() > prodigyContainerRetirementJournalMaximumEntries)
   {
     return false;
@@ -5134,6 +5292,8 @@ private:
   constexpr static const char *brainSnapshotKey = "snapshot";
   constexpr static const char *localBrainStateKey = "local_brain_state";
   constexpr static const char *consumedBootstrapBundleSupersessionReceiptKey = "consumed_bootstrap_bundle_supersession_receipt";
+  constexpr static const char *legacyControllerBootstrapConsumptionWitnessKey =
+      "legacy_controller_bootstrap_consumption_witness";
 
   // Separated snapshot values contribute only references to TidesDB's memtable
   // limit. Bound committed value bytes as well so frequent overwrites cannot
@@ -5396,6 +5556,102 @@ public:
   const String& secretsPath(void) const
   {
     return secretsDb.path();
+  }
+
+  // Bind a bootstrap to exactly the on-disk authority records, not a
+  // re-serialization of their decoded projections. The sidecar bytes are
+  // included only when the public record names a nonzero secret version.
+  bool brainSnapshotAuthorityRecordsSHA256(String& digest, String *failure = nullptr)
+  {
+    digest.clear();
+    String publicRecord = {};
+    String secretRecord = {};
+    String framed = {};
+    ProdigyPersistentStoredBrainSnapshot stored = {};
+    ProdigyPersistentBrainSnapshotSecrets secrets = {};
+    ProdigyPersistentBrainSnapshot validatedPublic = {};
+    ProdigyPersistentBrainSnapshotSecrets validatedSecrets = {};
+    auto clearSecrets = [&]() {
+      Vault::secureClearString(secretRecord);
+      Vault::secureClearString(framed);
+      secrets.clear();
+      validatedSecrets.clear();
+    };
+    auto reject = [&](const char *message) {
+      digest.clear();
+      if (failure) failure->assign(message);
+      clearSecrets();
+      return false;
+    };
+
+    if (!db.read(brainColumnFamily, brainSnapshotKey, publicRecord, failure))
+      return false;
+    if (!prodigyLoadPersistentStoredRecord(publicRecord, stored) || !stored.checkpoint.valid() ||
+        (stored.checkpoint.slot && !stored.state.metricSamples.empty()))
+      return reject("invalid persistent brain snapshot");
+
+    if (stored.secretVersion != 0)
+    {
+      String secretKey = {};
+      prodigyBuildPersistentSecretRecordKey(brainSnapshotKey, stored.secretVersion, secretKey);
+      if (!secretsDb.read(brainColumnFamily, secretKey, secretRecord, failure))
+      {
+        clearSecrets();
+        return false;
+      }
+      if (!BitseryEngine::deserializeSafe(secretRecord, secrets) ||
+          !prodigyApplyPersistentBrainSnapshotSecrets(stored.state, secrets, failure))
+      {
+        if (failure && failure->empty()) failure->assign("invalid persistent brain snapshot secrets"_ctv);
+        clearSecrets();
+        return false;
+      }
+      if (!prodigyExtractPersistentBrainSnapshotSecrets(
+              std::move(stored.state), validatedPublic, validatedSecrets, failure))
+      {
+        clearSecrets();
+        return false;
+      }
+    }
+    else if (!prodigyMachineFragmentAssignmentsValid(
+                 stored.state.masterAuthority.runtimeState.machineFragmentAssignments) ||
+             !prodigyPersistentSnapshotRetirementDescriptorsNeedNoSecrets(stored.state, failure) ||
+             !prodigyPersistentSnapshotServingRuntimeDescriptorsNeedNoSecrets(stored.state, failure) ||
+             !prodigyPersistentSnapshotClusterPairEnrollmentsNeedNoSecrets(stored.state, failure) ||
+             !prodigyPersistentSnapshotTransportCredentialEnrollmentsNeedNoSecrets(stored.state, failure) ||
+             (!stored.state.masterAuthority.runtimeState.localCousinServicePermissions.empty() &&
+              !prodigyLocalCousinServicePermissionsValid(
+                  stored.state.masterAuthority.runtimeState.localCousinServicePermissions,
+                  stored.state.brainConfig.clusterUUID,
+                  stored.state.masterAuthority.runtimeState.generation)))
+    {
+      if (failure && failure->empty()) failure->assign("persistent brain snapshot has invalid zero-version secrets"_ctv);
+      clearSecrets();
+      return false;
+    }
+
+    Vector<ProdigyMetricSample> metricSamples = {};
+    if (!loadMetricCheckpoint(stored.checkpoint, metricSamples, failure))
+    {
+      clearSecrets();
+      return false;
+    }
+
+    auto appendFrame = [&](const void *bytes, uint64_t size) {
+      uint8_t length[sizeof(uint64_t)] = {};
+      for (size_t index = 0; index < sizeof(length); ++index)
+        length[index] = uint8_t(size >> (index * 8));
+      framed.append(reinterpret_cast<const char *>(length), sizeof(length));
+      if (size) framed.append(reinterpret_cast<const char *>(bytes), size);
+    };
+    constexpr static char domain[] = "prodigy.persistent.brain-authority-records.v1";
+    appendFrame(domain, sizeof(domain) - 1);
+    appendFrame(publicRecord.data(), publicRecord.size());
+    appendFrame(secretRecord.data(), secretRecord.size());
+    const bool ok = prodigyComputeSHA256Hex(framed, digest, failure);
+    clearSecrets();
+    if (!ok) digest.clear();
+    return ok;
   }
 
   // Reads only the public stored snapshot record. This intentionally does not
@@ -5819,6 +6075,48 @@ public:
     String serialized = {};
     BitseryEngine::serialize(serialized, receipt);
     const bool ok = db.write(brainColumnFamily, consumedBootstrapBundleSupersessionReceiptKey, serialized, failure);
+    Vault::secureClearString(serialized);
+    return ok;
+  }
+
+  bool loadLegacyControllerBootstrapConsumptionWitness(
+      ProdigyPersistentLegacyControllerBootstrapConsumptionWitness& witness,
+      String *failure = nullptr)
+  {
+    String serialized = {};
+    if (db.read(brainColumnFamily, legacyControllerBootstrapConsumptionWitnessKey,
+                serialized, failure) == false)
+      return false;
+    if (!BitseryEngine::deserializeSafe(serialized, witness) ||
+        witness.protocolVersion !=
+            ProdigyPersistentLegacyControllerBootstrapConsumptionWitness::version ||
+        witness.mode != ProdigyBootstrapBundleSupersessionMode::legacyControllerBootstrap)
+    {
+      witness = {};
+      if (failure) failure->assign("invalid legacy controller bootstrap consumption witness");
+      return false;
+    }
+    return true;
+  }
+
+  bool saveLegacyControllerBootstrapConsumptionWitness(
+      const ProdigyPersistentLegacyControllerBootstrapConsumptionWitness& witness,
+      String *failure = nullptr)
+  {
+    if (witness.protocolVersion !=
+            ProdigyPersistentLegacyControllerBootstrapConsumptionWitness::version ||
+        witness.mode != ProdigyBootstrapBundleSupersessionMode::legacyControllerBootstrap ||
+        witness.operationID == 0 || witness.clusterUUID == 0 ||
+        witness.localMachineUUID == 0 || witness.targetControlSocketPath.empty())
+    {
+      if (failure) failure->assign("invalid legacy controller bootstrap consumption witness");
+      return false;
+    }
+    String serialized = {};
+    BitseryEngine::serialize(serialized, witness);
+    const bool ok = db.write(brainColumnFamily,
+                             legacyControllerBootstrapConsumptionWitnessKey,
+                             serialized, failure);
     Vault::secureClearString(serialized);
     return ok;
   }

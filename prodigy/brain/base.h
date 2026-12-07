@@ -19,6 +19,8 @@
 #include <prodigy/containerstore.h>
 #include <prodigy/brain/rack.h>
 #include <prodigy/brain/machine.h>
+#include <prodigy/container.retirement.h>
+#include <prodigy/hot.retained.control.h>
 #include <prodigy/brain/timing.knobs.h>
 #include <prodigy/cluster.machine.helpers.h>
 #include <prodigy/brain/metrics.h>
@@ -33,6 +35,7 @@ class ContainerPlan;
 class ApplicationDeployment;
 class MachineTicket;
 class Mesh;
+class MeshNode;
 class Wormhole;
 class TlsResumptionApplyAck;
 
@@ -112,6 +115,8 @@ public:
   bool statelessDeploymentRetirementCapabilityAcknowledged = false;
   bool pairedSourceRetirementCapabilityAcknowledged = false;
   bool qualificationCancellationCapabilityAcknowledged = false;
+  bool hotRetainedHandoffCapabilityAcknowledged = false;
+  bool hotRetainedCancellationCapabilityAcknowledged = false;
   bool allMastersSeedBootstrapCapabilityAcknowledged = false;
   bool initialAllMastersSeedBootstrapCapabilityAcknowledged = false;
   bool memberSeedBootstrapCapabilityAcknowledged = false;
@@ -266,6 +271,8 @@ public:
     statelessDeploymentRetirementCapabilityAcknowledged = false;
     pairedSourceRetirementCapabilityAcknowledged = false;
     qualificationCancellationCapabilityAcknowledged = false;
+    hotRetainedHandoffCapabilityAcknowledged = false;
+    hotRetainedCancellationCapabilityAcknowledged = false;
     allMastersSeedBootstrapCapabilityAcknowledged = false;
     initialAllMastersSeedBootstrapCapabilityAcknowledged = false;
     memberSeedBootstrapCapabilityAcknowledged = false;
@@ -465,6 +472,16 @@ public:
     return false;
   }
 
+  // Update progress is fenced behind one particular durable receipt. Unlike
+  // ordinary best-effort persistence, its owner must learn if an ArtifactIO
+  // wait is stopped so it can retain the command fence rather than strand an
+  // operation with no future completion edge.
+  virtual bool deferUpdateSelfPersistenceBackpressureContinuation(std::function<void(bool)> continuation)
+  {
+    (void)continuation;
+    return false;
+  }
+
   virtual UpdateSelfPersistenceAdmission updateSelfPersistenceAdmission(void)
   {
     return UpdateSelfPersistenceAdmission::admitted;
@@ -638,6 +655,7 @@ public:
   bytell_hash_set<Machine *> machines;
   bytell_hash_set<BrainView *> brains;
   bytell_hash_map<uint128_t, ContainerView *> containers;
+  bytell_hash_set<uint128_t> pendingReplacementTCPRetirements;
   bytell_hash_map<uint64_t, ApplicationDeployment *> deployments;
   bytell_hash_map<uint16_t, ApplicationDeployment *> deploymentsByApp; // when not master we only fill this
   // these are were non master brains store deployment plans
@@ -735,6 +753,7 @@ public:
   virtual void pushSpinApplicationProgressToMothership(ApplicationDeployment *deployment, const String& message) = 0;
   virtual void spinApplicationFailed(ApplicationDeployment *deployment, const String& message) = 0;
   virtual void spinApplicationFin(ApplicationDeployment *deployment) = 0;
+  virtual bool prepareHotRetainedSuccessorCompletion(ApplicationDeployment *) { return true; }
   virtual bool prepareStatelessDeploymentRetirement(ApplicationDeployment *) { return true; }
   virtual void cleanupStatelessRetiredArtifact(uint64_t deploymentID) { ContainerStore::destroy(deploymentID); }
   virtual void operatorCancellationContainersTerminated(ApplicationDeployment *deployment)
@@ -898,6 +917,46 @@ public:
     static const Vector<GlobalSingleWriterMembershipProjection> empty;
     return empty;
   }
+  virtual bool containerAllocationJournal(ProdigyContainerRetirementJournal&) const { return true; }
+  virtual bool hotRetainedReleasesAcknowledged() const { return true; }
+
+  std::bitset<256> containerFragmentReservations(uint128_t machineUUID) const
+  {
+    ProdigyContainerRetirementJournal journal;
+    if (containerAllocationJournal(journal)) return prodigyHotRetainedFragmentReservations(
+        journal, machineUUID, hotRetainedReleasesAcknowledged());
+    return ~std::bitset<256>();
+  }
+
+  uint128_t allocateContainerUUID(uint128_t fixedUUID, const Vector<uint128_t>& staged = {}) const
+  {
+    ProdigyContainerRetirementJournal journal;
+    if (!containerAllocationJournal(journal)) return 0;
+    const auto unavailable = [&](uint128_t uuid) {
+      if (!uuid || containers.contains(uuid) || prodigyHotRetainedSuccessorUUIDReserved(journal, uuid) ||
+          (!fixedUUID && prodigyFindContainerRetirementIntentInValidatedJournal(journal, uuid)) ||
+          std::find(staged.begin(), staged.end(), uuid) != staged.end()) return true;
+      if (fixedUUID) return false;
+      for (const auto& group : globalSingleWriterMemberships()) for (const auto& member : group.members)
+        if (member.containerUUID == uuid) return true;
+      return false;
+    };
+    if (fixedUUID) return unavailable(fixedUUID) ? 0 : fixedUUID;
+    uint128_t uuid = Random::generateNumberWithNBits<128, uint128_t>();
+    // Keep the ordinary allocator's deterministic collision recovery.
+    while (unavailable(uuid)) ++uuid;
+    return uuid;
+  }
+
+  uint128_t allocateHotRetainedSuccessorUUID(const DeploymentPlan& plan, uint128_t machineUUID,
+                                              uint128_t containerUUID, uint8_t fragment) const
+  {
+    ProdigyContainerRetirementJournal journal;
+    if (!containerUUID || containers.contains(containerUUID) || !containerAllocationJournal(journal) ||
+        prodigyFindContainerRetirementIntentInValidatedJournal(journal, containerUUID) ||
+        !prodigyHotRetainedSuccessorIdentityAllowed(journal, plan, machineUUID, containerUUID, fragment)) return 0;
+    return containerUUID;
+  }
   virtual bool desiredAllMastersSeedBootstrap(uint64_t, uint32_t, ProdigyAllMastersSeedBootstrap&) const { return false; }
   // A member-reseed authority names a quarantined predecessor which remains
   // locally retained for evidence, but must not rejoin the serving mesh.
@@ -906,6 +965,8 @@ public:
   virtual bool statefulCatchupCompensationFenced(uint64_t, uint32_t, uint128_t) const { return false; }
   virtual bool desiredStatefulReplicaCount(uint64_t, uint32_t, uint32_t&) const { return false; }
   virtual uint32_t desiredStatefulShardGroupCount(uint64_t) const { return 0; }
+  virtual uint32_t historicalNametagRecoveryShardGroups(const DeploymentPlan&) const { return 0; }
+  virtual bool currentNametagDatabaseAdvertiser(const MeshNode *) const { return false; }
   virtual StatefulServingResourceAdjustmentAdmission prepareStatefulServingResourceAdjustment(
       ApplicationDeployment *, const ApplicationConfig&)
   {
@@ -1740,14 +1801,20 @@ public:
   void sendNeuronSwitchboardOverlayRoutes(void);
   void sendNeuronSwitchboardOverlayRoutes(Machine *machine);
   bool prepareNeuronPairingOverlay(Machine *machine, const uint8_t *peer);
-  void sendNeuronSwitchboardStateSync(Machine *machine, bool replayContainerRoutes = true);
+  // An empty proof permits ordinary local/legacy reset semantics. Returning
+  // false holds a protected reset without allowing the ordinary fallback.
+  virtual bool prepareWorkerBundleSwitchboardReset(Machine *, String&, bool&) { return true; }
+  void sendNeuronSwitchboardStateSync(Machine *machine, bool replayContainerRoutes = true,
+      const bytell_hash_set<uint128_t> *checkpointLocalOwners = nullptr);
   void buildSwitchboardFleetRoutableSubnets(Vector<DistributableExternalSubnet>& subnets) const;
   void buildHostedSwitchboardIngressPrefixes(Machine *machine, Vector<IPPrefix>& prefixes) const;
   bool whiteholeTargetsNeuronMachine(ContainerView *container, Machine *targetMachine, const Whitehole& whitehole) const;
   void collectWhiteholesForNeuronMachine(ContainerView *container, Machine *targetMachine, const Vector<Whitehole>& sourceWhiteholes, Vector<Whitehole>& whiteholes) const;
-  bool buildSwitchboardOverlayRoutingConfig(Machine *machine, SwitchboardOverlayRoutingConfig& config) const;
+  bool buildSwitchboardOverlayRoutingConfig(Machine *machine, SwitchboardOverlayRoutingConfig& config,
+                                            Machine *onlyPeer = nullptr) const;
+  bool hasSwitchboardWormholeForwardingPath(Machine *owner, Machine *backend) const;
   bool environmentBGPEnabled(void) const;
-  bool neuronSwitchboardStateSyncBlocked(Machine *machine) const;
+  bool neuronSwitchboardStateSyncBlocked(const Machine *machine) const;
   void driveDeferredNeuronSwitchboardStateSync(Machine *machine);
   void sendNeuronOpenSwitchboardWormholes(ContainerView *container, const Vector<Wormhole>& wormholes);
   void sendNeuronRefreshContainerWormholes(ContainerView *container, const Vector<Wormhole>& wormholes);

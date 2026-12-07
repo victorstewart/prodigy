@@ -34,6 +34,13 @@ public:
 
   enum class Admission : uint8_t { admitted, oversize, stopping, jobCapacity, byteCapacity, submissionRejected };
 
+  struct AdmissionState {
+    Admission admission = Admission::submissionRejected;
+    uint64_t requestedBytes = 0;
+    uint64_t retainedBytes = 0;
+    uint32_t retainedJobs = 0;
+  };
+
 private:
   struct Job {
     uint64_t generation = 0;
@@ -67,6 +74,11 @@ private:
   // retain a worker lease. Shutdown wakes the waiters with a negative result.
   std::deque<std::function<void(bool)>> slotWaiters;
   bool notifyingWaiters = false;
+  // A retained-byte miss can clear before a job slot does (and vice versa).
+  // Callers waiting for an admission retry therefore wait for a completion
+  // release, rather than polling one particular capacity dimension.
+  std::deque<std::function<void(bool)>> admissionWaiters;
+  bool notifyingAdmissionWaiters = false;
 
   void notifySlotWaiters()
   {
@@ -81,6 +93,17 @@ private:
       resume(state == Admission::admitted);
     }
     notifyingWaiters = false;
+  }
+
+  void notifyAdmissionWaiters()
+  {
+    if (notifyingAdmissionWaiters || admissionWaiters.empty()) return;
+    notifyingAdmissionWaiters = true;
+    auto waiters = std::move(admissionWaiters);
+    admissionWaiters.clear();
+    const bool available = admission(0) != Admission::stopping;
+    for (auto& resume : waiters) resume(available);
+    notifyingAdmissionWaiters = false;
   }
 
   Admission admissionLocked(uint64_t bytes) const
@@ -240,6 +263,13 @@ public:
     return admissionLocked(bytes);
   }
 
+  AdmissionState admissionState(uint64_t bytes) const
+  {
+    std::lock_guard lock(mutex);
+    return {.admission = admissionLocked(bytes), .requestedBytes = bytes,
+            .retainedBytes = retainedBytes, .retainedJobs = retainedJobs};
+  }
+
   // Ring-thread only. A resumed caller can submit before the next waiter is
   // notified. A stopped worker rejects all outstanding waits.
   void whenJobSlotAvailable(std::function<void(bool)> resume)
@@ -247,6 +277,17 @@ public:
     const Admission state = admission(0);
     if (state == Admission::jobCapacity) slotWaiters.push_back(std::move(resume));
     else resume(state == Admission::admitted);
+  }
+
+  // Ring-thread only. This wakes once for the next completed ArtifactIO lease
+  // without promising that a particular byte or job request now fits. The
+  // owner re-checks its exact admission and can wait again after another FIFO
+  // request has consumed the released capacity.
+  void whenAdmissionMayChange(std::function<void(bool)> resume)
+  {
+    if (!resume) return;
+    if (stopping) { resume(false); return; }
+    admissionWaiters.push_back(std::move(resume));
   }
 
   // Ring-callback only. Replaces the current job in-place and preserves its
@@ -319,6 +360,7 @@ public:
       for (const Job& job : completed) releaseJobLocked(job);
       completed.clear();
     }
+    notifyAdmissionWaiters();
     notifySlotWaiters();
     condition.notify_all();
     if (wakePoll == Ring::invalidRawPollTicket)
@@ -383,6 +425,7 @@ public:
         releaseJobLocked(job);
       }
     }
+    notifyAdmissionWaiters();
     notifySlotWaiters();
     armWakePoll();
   }
@@ -404,6 +447,7 @@ public:
       for (const Job& job : completed) releaseJobLocked(job);
       completed.clear();
     }
+    notifyAdmissionWaiters();
     notifySlotWaiters();
     if (wakePoll != Ring::invalidRawPollTicket) (void)Ring::cancelRawFDPoll(wakePoll);
     wakePoll = Ring::invalidRawPollTicket;

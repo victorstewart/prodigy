@@ -33,6 +33,7 @@
 static ProdigyPersistentStateStore persistentStateStore;
 static ProdigyPersistentBootState persistentBootState;
 static ProdigyPersistentBrainSnapshot persistedBrainSnapshot;
+static String persistedBrainSnapshotAuthoritySHA256;
 static ProdigyPersistentLocalBrainState persistentLocalBrainState;
 static bool havePersistedBrainSnapshot = false;
 static ProdigyBootstrapConfig effectiveBootstrapConfig;
@@ -474,6 +475,35 @@ static bool loadProdigyStartupState(
   effectiveBootstrapConfig = persistentBootState.bootstrapConfig;
 
   ProdigyPersistentBrainSnapshot storedBrainSnapshot = {};
+  persistedBrainSnapshotAuthoritySHA256.clear();
+  const auto& receipt = persistentBootState.bootstrapBundleSupersession;
+  const bool hasSourceCheckpoint = receipt.present() && (receipt.authenticatedSourceCheckpoint ||
+      receipt.mode == ProdigyBootstrapBundleSupersessionMode::legacyControllerBootstrap);
+  ProdigyLegacyControllerBootstrapCheckpoint sourceCheckpoint = {};
+  const bool v3Checkpoint = hasSourceCheckpoint &&
+      BitseryEngine::deserializeSafe(receipt.localContainerCheckpoint, sourceCheckpoint) &&
+      sourceCheckpoint.protocolVersion == 3;
+  const bool rawAuthority = v3Checkpoint &&
+      prodigyIsSHA256HexDigest(
+          prodigyLegacyControllerBootstrapSourceAuthoritySHA256(sourceCheckpoint));
+  // V3 names the stored authority bytes, so bind those bytes before decoding
+  // or normalizing the snapshot. V1/V2 retain their installed reserialization
+  // contract below.
+  if ((receipt.authenticatedSourceCheckpoint || v3Checkpoint) && !rawAuthority)
+  {
+    failure.assign("bootstrap v3 source authority checkpoint is invalid"_ctv);
+    return false;
+  }
+  if (rawAuthority && resetBrainSnapshot == false)
+  {
+    String digestFailure = {};
+    if (!stateStore.brainSnapshotAuthorityRecordsSHA256(
+            persistedBrainSnapshotAuthoritySHA256, &digestFailure))
+    {
+      failure.assign("could not bind bootstrap checkpoint to persisted source authority"_ctv);
+      return false;
+    }
+  }
   if (resetBrainSnapshot == false)
   {
     String storedSnapshotFailure;
@@ -493,6 +523,19 @@ static bool loadProdigyStartupState(
 
   if (havePersistedBrainSnapshot)
   {
+    if (hasSourceCheckpoint && !v3Checkpoint)
+    {
+      String serializedSourceSnapshot = {};
+      String digestFailure = {};
+      BitseryEngine::serialize(serializedSourceSnapshot, storedBrainSnapshot);
+      if (!prodigyComputeSHA256Hex(serializedSourceSnapshot,
+                                   persistedBrainSnapshotAuthoritySHA256,
+                                   &digestFailure))
+      {
+        failure.assign("could not bind legacy bootstrap to persisted source authority"_ctv);
+        return false;
+      }
+    }
     prodigyReplaceCachedBrainSnapshot(persistedBrainSnapshot, std::move(storedBrainSnapshot));
     prodigyStripMachineHardwareCapturesFromClusterTopology(persistedBrainSnapshot.topology);
 
@@ -876,6 +919,12 @@ class ProdigyBrain : public Brain {
 #ifdef PRODIGY_RUNTIME_PERSISTENCE_UNIT
   uint32_t persistentSnapshotBuildCount = 0;
 #endif
+#if PRODIGY_DEBUG
+  ProdigyArtifactIO::Admission lastUpdateSelfAdmission = ProdigyArtifactIO::Admission::submissionRejected;
+  uint64_t lastUpdateSelfAdmissionBytes = 0;
+  uint64_t lastUpdateSelfAdmissionRetainedBytes = 0;
+  uint32_t lastUpdateSelfAdmissionJobs = 0;
+#endif
   struct ExecPersistenceState { bool prepared = false, durable = false, closed = false; String failure; };
   std::shared_ptr<ExecPersistenceState> execPersistence = std::make_shared<ExecPersistenceState>();
 
@@ -959,6 +1008,12 @@ public:
   }
 
   bool usesAsyncMasterAuthorityPersistence() const override { return true; }
+
+  bool deferUpdateSelfPersistenceBackpressureContinuation(std::function<void(bool)> continuation) override
+  {
+    if (!continuation || !ensurePersistentWriter()) return false;
+    return persistentWriter->whenAdmissionMayChange(std::move(continuation));
+  }
 
   UpdateSelfPersistenceAdmission claimLocalClusterOwnershipAsync(
       uint128_t clusterUUID, PersistenceCompletion completion) override
@@ -1465,6 +1520,11 @@ public:
     applyPersistedTransportTLSAuthorityAsync({});
   }
 
+  const ProdigyPersistentMasterAuthorityPackage *committedWorkerTransitionPackage(void) const override
+  {
+    return havePersistedBrainSnapshot ? &persistedBrainSnapshot.masterAuthority : nullptr;
+  }
+
   bool persistLocalRuntimeState(void) override
   {
     // Bootstrap supersession commits during construction, before the live
@@ -1487,7 +1547,27 @@ public:
       std::fflush(stderr);
       return UpdateSelfPersistenceAdmission::rejected;
     }
+#if PRODIGY_DEBUG
+    // The release path must retain the writer's established admission owner
+    // without reading diagnostic accounting or consulting the trace gate.
+    const ProdigyArtifactIO::AdmissionState state = persistentWriter->admissionState(retainedBytes);
+    const ProdigyArtifactIO::Admission admission = state.admission;
+    if (admission != lastUpdateSelfAdmission || state.requestedBytes != lastUpdateSelfAdmissionBytes ||
+        state.retainedBytes != lastUpdateSelfAdmissionRetainedBytes || state.retainedJobs != lastUpdateSelfAdmissionJobs)
+    {
+      prodigyRuntimeTrace("updateProdigy persistence admission=%s requestedBytes=%llu retainedBytes=%llu retainedJobs=%u writerPending=%u\n",
+                          prodigyArtifactIOAdmissionName(admission),
+                          static_cast<unsigned long long>(state.requestedBytes),
+                          static_cast<unsigned long long>(state.retainedBytes), unsigned(state.retainedJobs),
+                          unsigned(persistentWriter->hasPending()));
+      lastUpdateSelfAdmission = admission;
+      lastUpdateSelfAdmissionBytes = state.requestedBytes;
+      lastUpdateSelfAdmissionRetainedBytes = state.retainedBytes;
+      lastUpdateSelfAdmissionJobs = state.retainedJobs;
+    }
+#else
     const ProdigyArtifactIO::Admission admission = persistentWriter->admission(retainedBytes);
+#endif
     if (admission == ProdigyArtifactIO::Admission::admitted)
     {
       return UpdateSelfPersistenceAdmission::admitted;
@@ -1777,6 +1857,7 @@ public:
     String bootstrapSupersessionFailure = {};
     const auto& bootstrapReceipt = persistentBootState.bootstrapBundleSupersession;
     ProdigyPersistentConsumedBootstrapBundleSupersessionReceipt expectedReceipt = {}, consumedReceipt = {};
+    ProdigyPersistentLegacyControllerBootstrapConsumptionWitness legacyConsumptionWitness = {};
     bool matchingConsumedReceipt = false;
     if (bootstrapReceipt.present())
     {
@@ -1803,21 +1884,66 @@ public:
           consumedReceipt.expectedIncompleteWorkerBundleSHA256.equals(expectedReceipt.expectedIncompleteWorkerBundleSHA256) &&
           consumedReceipt.successorBundleSHA256.equals(expectedReceipt.successorBundleSHA256) &&
           consumedReceipt.localContainerCheckpointSHA256.equals(expectedReceipt.localContainerCheckpointSHA256);
+      if (haveConsumedReceipt && consumedReceipt.operationID == expectedReceipt.operationID && !matchingConsumedReceipt)
+      {
+        std::fprintf(stderr, "prodigy startup rejected changed identity for a consumed bootstrap operation\n");
+        _exit(EXIT_FAILURE);
+      }
+      if (matchingConsumedReceipt &&
+          bootstrapReceipt.mode == ProdigyBootstrapBundleSupersessionMode::legacyControllerBootstrap)
+      {
+        String witnessFailure = {};
+        const bool haveWitness = persistentStateStore.loadLegacyControllerBootstrapConsumptionWitness(
+            legacyConsumptionWitness, &witnessFailure);
+        if (haveWitness && !prodigyLegacyControllerBootstrapConsumptionWitnessMatches(
+                               legacyConsumptionWitness, expectedReceipt))
+        {
+          std::fprintf(stderr, "prodigy startup rejected mismatched legacy bootstrap consumption witness\n");
+          _exit(EXIT_FAILURE);
+        }
+        if (!haveWitness && !witnessFailure.empty() && witnessFailure != "record not found"_ctv)
+        {
+          std::fprintf(stderr, "prodigy startup could not load legacy bootstrap consumption witness: %s\n",
+                       witnessFailure.c_str());
+          _exit(EXIT_FAILURE);
+        }
+        matchingConsumedReceipt = haveWitness;
+      }
     }
     if (consumeBootstrapBundleSupersessionReceipt(persistentBootState, bootstrapSupersessionSingleBrain,
                                                  persistentLocalBrainState.uuid, persistentLocalBrainState.ownerClusterUUID,
-                                                 &bootstrapSupersessionFailure, nullptr, matchingConsumedReceipt) == false)
+                                                 &bootstrapSupersessionFailure, nullptr, matchingConsumedReceipt,
+                                                 persistedBrainSnapshotAuthoritySHA256.empty()
+                                                     ? nullptr : &persistedBrainSnapshotAuthoritySHA256) == false)
     {
       std::fprintf(stderr, "prodigy startup rejected bootstrap bundle supersession: %s\n", bootstrapSupersessionFailure.c_str());
       _exit(EXIT_FAILURE);
     }
     // Persist only after receipt validation and durable authority acceptance.
     // The provider may keep the original inline boot input across later execs.
-    if (bootstrapReceipt.present() && !matchingConsumedReceipt &&
-        !persistentStateStore.saveConsumedBootstrapBundleSupersessionReceipt(expectedReceipt, &bootstrapSupersessionFailure))
+    if (bootstrapReceipt.present() && !matchingConsumedReceipt)
     {
-      std::fprintf(stderr, "prodigy startup could not persist consumed bootstrap receipt: %s\n", bootstrapSupersessionFailure.c_str());
-      _exit(EXIT_FAILURE);
+      // Write the versioned companion first. Either possible torn ordering is
+      // safe: matching requires the old identity record and this exact witness.
+      if (bootstrapReceipt.mode == ProdigyBootstrapBundleSupersessionMode::legacyControllerBootstrap)
+      {
+        legacyConsumptionWitness =
+            prodigyLegacyControllerBootstrapConsumptionWitness(expectedReceipt);
+        if (!persistentStateStore.saveLegacyControllerBootstrapConsumptionWitness(
+                legacyConsumptionWitness, &bootstrapSupersessionFailure))
+        {
+          std::fprintf(stderr, "prodigy startup could not persist legacy bootstrap consumption witness: %s\n",
+                       bootstrapSupersessionFailure.c_str());
+          _exit(EXIT_FAILURE);
+        }
+      }
+      if (!persistentStateStore.saveConsumedBootstrapBundleSupersessionReceipt(
+              expectedReceipt, &bootstrapSupersessionFailure))
+      {
+        std::fprintf(stderr, "prodigy startup could not persist consumed bootstrap receipt: %s\n",
+                     bootstrapSupersessionFailure.c_str());
+        _exit(EXIT_FAILURE);
+      }
     }
     runtimePersistenceStarted = true;
     runtimeAwareIaaS->setAsyncBootStatePersistence(
@@ -2034,6 +2160,11 @@ public:
       std::fprintf(stderr, "prodigy startup rejected local Neuron transport enrollment\n");
       _exit(EXIT_FAILURE);
     }
+    if (!verifyInheritedWorkerBundleExecCarrier())
+    {
+      std::fprintf(stderr, "prodigy startup rejected the protected worker exec identity\n");
+      _exit(EXIT_FAILURE);
+    }
     runtimeAwareIaaS = new RuntimeAwareNeuronIaaS(&persistentStateStore,
                                       effectiveBootstrapConfig,
                                       persistentBootState,
@@ -2045,6 +2176,11 @@ public:
           if (!ensurePersistentWriter()) return false;
           return prodigySubmitLiveBootState(std::move(state), retainedBytes, std::move(completion));
         });
+  }
+
+  uint128_t persistedOwnerClusterUUID() const override
+  {
+    return persistentLocalBrainState.ownerClusterUUID;
   }
 
   bool refreshDurableControlTransportCredentials()
@@ -2224,6 +2360,13 @@ int main(int argc, char *argv[])
   // Runtime state holds TLS keys and credentials. Make owner-only the default
   // before any store, socket, or worker thread can create a file.
   ::umask(S_IRWXG | S_IRWXO);
+  // Claim the predecessor's sealed exec carrier before any runtime work or
+  // child launch; a malformed selector fails startup closed.
+  if (!Neuron::claimInheritedWorkerBundleExecCarrier())
+  {
+    std::fprintf(stderr, "prodigy startup rejected the worker exec carrier\n");
+    return EXIT_FAILURE;
+  }
 
   String bootJSON;
   String failure;

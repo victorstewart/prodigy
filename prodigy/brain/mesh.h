@@ -235,7 +235,8 @@ private:
 
         for (MeshNode *advertiser : advertisers)
         {
-          if (pairingExcludedByReplacementWaiter(advertiser, subscriber) == false)
+          if (!pairingExcludedByReplacementWaiter(advertiser, subscriber) &&
+              subscriber->acceptsSubscriptionPairingFrom(advertiser, advertisedService))
           {
             fn(advertisedService, advertiser);
           }
@@ -249,7 +250,8 @@ private:
     {
       for (MeshNode *advertiser : it->second)
       {
-        if (pairingExcludedByReplacementWaiter(advertiser, subscriber) == false)
+        if (!pairingExcludedByReplacementWaiter(advertiser, subscriber) &&
+            subscriber->acceptsSubscriptionPairingFrom(advertiser, subscriptionService))
         {
           fn(subscriptionService, advertiser);
         }
@@ -629,10 +631,14 @@ private:
 
   void createPairing(MeshNode *advertiser, MeshNode *subscriber, uint64_t service, bool notifyAdvertiser, bool notifySubscriber)
   {
-    if (advertiser == subscriber || pairingExcludedByReplacementWaiter(advertiser, subscriber))
+    if (advertiser == subscriber || pairingExcludedByReplacementWaiter(advertiser, subscriber) ||
+        !subscriber->acceptsSubscriptionPairingFrom(advertiser, service))
     {
       return;
     }
+    const uint64_t singleton = subscriber->canonicalSingletonSubscriptionFor(service);
+    if (singleton && subscriberPairingCountForService(subscriber, singleton) &&
+        pairingSecretFor(advertiser, subscriber, service) == 0) return;
 
     bool advertiserReady = advertiser->readyForPairingNotifications();
     bool subscriberReady = subscriber->readyForSubscriptionPairingNotifications();
@@ -826,20 +832,12 @@ private:
 
   struct BootingPairing {
 
-    MeshNode *advertiser;
-    MeshNode *subscriber;
-
-    uint64_t service;
-    uint128_t subscriberAddress;
-    uint128_t advertiserAddress;
-    uint16_t advertisingPort;
-
-    BootingPairing(MeshNode *_advertiser, MeshNode *_subscriber, uint64_t _service)
-        : advertiser(_advertiser),
-          subscriber(_subscriber),
-          service(_service)
-    {}
-    BootingPairing() = default;
+    MeshNode *advertiser = nullptr;
+    MeshNode *subscriber = nullptr;
+    uint64_t service = 0, advertisementService = 0, subscriptionService = 0;
+    uint128_t subscriberAddress = 0, advertiserAddress = 0;
+    uint16_t advertisingPort = 0;
+    bool advertiserCharged = false, conflicting = false;
   };
 
   bytell_hash_map<uint128_t, BootingPairing> bootingPairings; // gathering these when a new brain feeds on neurons
@@ -854,6 +852,7 @@ private:
       if (advertisement)
       {
         pairing.service = advertisement->service;
+        pairing.advertisementService = advertisement->service;
         pairing.subscriberAddress = advertisement->address;
       }
     }
@@ -863,6 +862,7 @@ private:
       pairing.subscriber = subscriber;
       if (subscription)
       {
+        pairing.subscriptionService = subscription->service;
         if (!advertisement)
         {
           pairing.service = subscription->service;
@@ -871,6 +871,27 @@ private:
         pairing.advertisingPort = subscription->port;
       }
     }
+  }
+
+  bool canonicalRecoveredPairingValid(const BootingPairing& pairing, uint64_t prefix)
+  {
+    return pairing.advertiser && pairing.subscriber && !pairing.conflicting &&
+        pairing.advertisementService == pairing.service && pairing.subscriptionService == pairing.service &&
+        pairing.advertiserAddress && pairing.subscriberAddress && pairing.advertisingPort &&
+        pairing.advertiserAddress == pairing.advertiser->pairingAddress() &&
+        pairing.subscriberAddress == pairing.subscriber->pairingAddress() &&
+        pairing.advertiser->readyForPairingNotifications() &&
+        advertising.hasEntryFor(pairing.service, pairing.advertiser) &&
+        anySubscribers.hasEntryFor(prefix, pairing.subscriber) &&
+        advertiserPortOrZero(pairing.advertiser, pairing.service) == pairing.advertisingPort &&
+        pairing.subscriber->acceptsSubscriptionPairingFrom(pairing.advertiser, pairing.service);
+  }
+
+  static uint16_t recoveredSubscriptionPeerApplicationID(const MeshNode *subscriber, uint64_t service,
+      uint16_t fallbackApplicationID)
+  {
+    const uint64_t prefix = subscriber->canonicalSingletonSubscriptionFor(service);
+    return prefix ? ApplicationConfig::extractApplicationID(prefix) : fallbackApplicationID;
   }
 
 public:
@@ -895,18 +916,49 @@ public:
     return 0;
   }
 
-  void logAdvertisementPairing(uint128_t secret, MeshNode *advertiser, const AdvertisementPairing& pairing)
+  void logAdvertisementPairing(uint128_t secret, MeshNode *advertiser, const AdvertisementPairing& pairing,
+      bool chargeCapacity = false)
   {
+    auto& saved = bootingPairings[secret];
+    if (saved.advertiser && (saved.advertiser != advertiser || saved.advertisementService != pairing.service ||
+        saved.subscriberAddress != pairing.address)) {
+      saved.conflicting = true;
+      advertiser->advertisementPairing(secret, pairing.address, pairing.service, advertiser->applicationID, false);
+      return;
+    }
+    if (chargeCapacity && !saved.advertiserCharged) {
+      --advertiser->remainingSubscriberCapacity;
+      saved.advertiserCharged = true;
+    }
     logPairing(secret, advertiser, &pairing, nullptr, nullptr);
   }
 
   void logSubscriptionPairing(uint128_t secret, MeshNode *subscriber, const SubscriptionPairing& pairing)
   {
+    auto& saved = bootingPairings[secret];
+    if (saved.subscriber && (saved.subscriber != subscriber || saved.subscriptionService != pairing.service ||
+        saved.advertiserAddress != pairing.address || saved.advertisingPort != pairing.port)) {
+      saved.conflicting = true;
+      const auto peerApplicationID = recoveredSubscriptionPeerApplicationID(subscriber, pairing.service, subscriber->applicationID);
+      subscriber->subscriptionPairing(secret, pairing.address, pairing.service, pairing.port, peerApplicationID, false);
+      return;
+    }
     logPairing(secret, nullptr, nullptr, subscriber, &pairing);
   }
 
   void unifyPairingHalves(void) // when brain feeds on all neurons to reconstruct the mesh
   {
+    struct RecoveredSingleton { uint128_t secret = 0; bool replay = false; };
+    bytell_hash_map<MeshNode *, bytell_hash_map<uint64_t, RecoveredSingleton>> singletons;
+    for (const auto& [secret, pairing] : bootingPairings) {
+      if (!pairing.subscriber) continue;
+      const auto singleton = pairing.subscriber->canonicalSingletonSubscriptionFor(pairing.subscriptionService);
+      if (!singleton) continue;
+      auto& selected = singletons[pairing.subscriber][singleton];
+      if (!secret || !canonicalRecoveredPairingValid(pairing, singleton)) { selected.replay = true; continue; }
+      if (selected.secret) selected.replay = true;
+      if (!selected.secret || secret < selected.secret) selected.secret = secret;
+    }
     for (auto& [secret, pairing] : bootingPairings)
     {
       if (!pairing.advertiser || !pairing.subscriber) // one or both halves is broken
@@ -929,6 +981,7 @@ public:
                        (unsigned long long)uint64_t(secret >> 64));
           PRODIGY_DEBUG_FLUSH();
           pairing.advertiser->advertisementPairing(secret, pairing.subscriberAddress, pairing.service, pairing.advertiser->applicationID, false);
+          if (pairing.advertiserCharged) ++pairing.advertiser->remainingSubscriberCapacity;
         }
 
         if (pairing.subscriber && !pairing.advertiser)
@@ -950,12 +1003,15 @@ public:
                        (unsigned long long)uint64_t(secret),
                        (unsigned long long)uint64_t(secret >> 64));
           PRODIGY_DEBUG_FLUSH();
-          pairing.subscriber->subscriptionPairing(secret, pairing.advertiserAddress, pairing.service, pairing.advertisingPort, pairing.subscriber->applicationID, false);
+          const auto peerApplicationID = recoveredSubscriptionPeerApplicationID(
+              pairing.subscriber, pairing.service, pairing.subscriber->applicationID);
+          pairing.subscriber->subscriptionPairing(secret, pairing.advertiserAddress, pairing.service,
+              pairing.advertisingPort, peerApplicationID, false);
 
           // this won't work unless we seed every advertisers
 
           uint64_t subscriptionService = subscriptionServiceForPairing(pairing.subscriber, pairing.service);
-          if (subscriptionService != 0)
+          if (subscriptionService != 0 && !pairing.subscriber->canonicalSingletonSubscriptionFor(pairing.service))
           {
             auto subsIt = pairing.subscriber->subscriptions.find(subscriptionService);
             Subscription& subscription = subsIt->second;
@@ -969,6 +1025,17 @@ public:
       }
       else // two halves, good to go
       {
+        const auto singleton = pairing.subscriber->canonicalSingletonSubscriptionFor(pairing.subscriptionService);
+        if (pairing.conflicting || (singleton && (!secret || singletons[pairing.subscriber][singleton].secret != secret))) {
+          pairing.advertiser->advertisementPairing(secret, pairing.subscriberAddress, pairing.advertisementService,
+              pairing.subscriber->applicationID, false);
+          const auto peerApplicationID = recoveredSubscriptionPeerApplicationID(
+              pairing.subscriber, pairing.subscriptionService, pairing.advertiser->applicationID);
+          pairing.subscriber->subscriptionPairing(secret, pairing.advertiserAddress, pairing.subscriptionService,
+              pairing.advertisingPort, peerApplicationID, false);
+          if (pairing.advertiserCharged) ++pairing.advertiser->remainingSubscriberCapacity;
+          continue;
+        }
         pairing.advertiser->advertisingTo.insert(pairing.service, pairing.subscriber);
         pairing.subscriber->subscribedTo.insert(pairing.service, pairing.advertiser);
 
@@ -977,8 +1044,6 @@ public:
             PairingState {secret, pairing.advertisingPort});
       }
     }
-
-    bootingPairings.clear();
 
     // Pairing secrets and adjacency sets have been reconstructed; rebuild anyCounts to match.
     rebuildAnyCounts();
@@ -1010,6 +1075,18 @@ public:
       }
       rebuildSomeHeaps(service);
     }
+    for (const auto& [subscriber, services] : singletons)
+      for (const auto& [prefix, selected] : services) {
+        (void)prefix;
+        if (!selected.replay || !selected.secret) continue;
+        const auto& keeper = bootingPairings.find(selected.secret)->second;
+        keeper.advertiser->replayAdvertisementPairing(selected.secret, keeper.subscriberAddress, keeper.service,
+            subscriber->applicationID);
+        if (subscriber->readyForSubscriptionPairingNotifications())
+          subscriber->replaySubscriptionPairing(selected.secret, keeper.advertiserAddress, keeper.service,
+              keeper.advertisingPort, keeper.advertiser->applicationID);
+      }
+    bootingPairings.clear();
 
     // Pair only after every recovered half has been installed. Replaying the
     // registered subscriptions is idempotent for complete persisted pairings

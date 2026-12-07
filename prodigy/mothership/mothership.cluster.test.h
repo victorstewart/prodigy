@@ -94,6 +94,18 @@ static inline bool mothershipNormalizeTestClusterWorkspaceRoot(MothershipProdigy
   return true;
 }
 
+static inline bool mothershipParseCanonicalIPv4(const String& value, uint32_t& host)
+{
+  String terminated = {};
+  terminated.assign(value);
+  in_addr address = {};
+  char canonical[INET_ADDRSTRLEN] = {};
+  if (::inet_pton(AF_INET, terminated.c_str(), &address) != 1 ||
+      !::inet_ntop(AF_INET, &address, canonical, sizeof(canonical)) || !value.equals(String(canonical))) return false;
+  host = ntohl(address.s_addr);
+  return true;
+}
+
 static inline bool mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(const String& value)
 {
   if (value.empty()) return true;
@@ -111,9 +123,8 @@ static inline bool mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(c
     if (end == start || count == 2) return false;
     String terminated;
     terminated.assign(value.data() + start, end - start);
-    in_addr address = {};
-    if (::inet_pton(AF_INET, terminated.c_str(), &address) != 1) return false;
-    const uint32_t host = ntohl(address.s_addr);
+    uint32_t host = 0;
+    if (!mothershipParseCanonicalIPv4(terminated, host)) return false;
     if ((host & 0xffff0000u) != 0xc6120000u || (host & 0xffu) == 0 ||
         (host & 0xffu) == 0xff || (count != 0 && host <= previous)) return false;
     previous = host;
@@ -122,6 +133,62 @@ static inline bool mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(c
     start = end + 1;
   }
   return false;
+}
+
+static inline bool mothershipParseTestPublicIngressPrefixes(const String& value, Vector<String>& addresses)
+{
+  addresses.clear();
+  if (value.empty()) return true;
+  String listeners = {};
+  size_t start = 0;
+  for (size_t end = 0; end <= value.size(); ++end)
+  {
+    if (end < value.size() && value[end] != ',') continue;
+    if (end - start <= 3 || value[end - 3] != '/' || value[end - 2] != '3' ||
+        value[end - 1] != '2' || addresses.size() == 2) return false;
+    addresses.emplace_back();
+    addresses.back().assign(value.data() + start, end - start - 3);
+    if (!listeners.empty()) listeners.append(',');
+    listeners.append(addresses.back());
+    start = end + 1;
+  }
+  return mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(listeners);
+}
+
+static inline bool mothershipTestPublicIngressBindingsValid(
+    const MothershipProdigyCluster& cluster, const Vector<MothershipTestPublicIngressBinding>& bindings)
+{
+  if (bindings.empty()) return true;
+  if (!mothershipClusterUsesVirtualDatacenter(cluster) || !cluster.test.enableFakeIpv4Boundary ||
+      cluster.datacenterFragment == 0 || bindings.size() > 2) return false;
+  String listeners = {};
+  uint128_t previousSubnet = 0;
+  for (const auto& binding : bindings)
+  {
+    uint32_t host = 0, publicHost = 0;
+    if (binding.subnetUUID == 0 || binding.subnetUUID == previousSubnet || binding.machineUUID == 0 ||
+        !mothershipParseCanonicalIPv4(binding.publicIPv4, publicHost) ||
+        !mothershipParseCanonicalIPv4(binding.nextHopIPv4, host)) return false;
+    const uint32_t domain = uint32_t(cluster.datacenterFragment) - 1;
+    const uint32_t octet = host & 0xffu;
+    if ((host >> 8) != (0x0a0000u | domain) || octet < 10 ||
+        octet == 255 || octet - 9 > cluster.test.machineCount) return false;
+    if (!listeners.empty()) listeners.append(',');
+    listeners.append(binding.publicIPv4);
+    previousSubnet = binding.subnetUUID;
+  }
+  return mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(listeners);
+}
+
+static inline void mothershipFormatTestPublicIngressBindings(
+    const Vector<MothershipTestPublicIngressBinding>& bindings, String& output)
+{
+  output.clear();
+  for (const auto& binding : bindings)
+  {
+    if (!output.empty()) output.append(',');
+    output.snprintf_add<"{}/32={}"_ctv>(binding.publicIPv4, binding.nextHopIPv4);
+  }
 }
 
 static inline void mothershipResolveTestClusterControlSocketPath(const MothershipProdigyCluster& cluster, String& path)

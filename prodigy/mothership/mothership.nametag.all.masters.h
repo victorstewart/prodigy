@@ -55,7 +55,8 @@ template <typename S> static void serialize(S&& s, MothershipNametagSourceRepair
   s.text1b(v.normalizedPlan, 1024 * 1024); s.text1b(v.planSHA256, 64); s.text1b(v.artifactSHA256, 64);
   s.value8b(v.artifactBytes); s.object(v.predecessor);
 }
-static inline bool mothershipNametagSourceRepairPlanValid(const MothershipNametagSourceRepairPlan& value);
+static inline bool mothershipNametagSourceRepairPlanValid(const MothershipNametagSourceRepairPlan& value,
+    bool singleShardStores = false);
 
 class MothershipNametagAllMastersIntent {
 public:
@@ -64,9 +65,29 @@ public:
   static constexpr uint32_t seedRouteVersion = 6;
   static constexpr uint32_t expiredCutRecoveryVersion = 7;
   static constexpr uint32_t radarExpiredCutRecoveryVersion = 8;
+  static constexpr uint32_t singleShardSeedVersion = 9;
+  static constexpr uint32_t singleShardExpiredCutRecoveryVersion = 10;
+  static constexpr uint32_t singleShardRadarExpiredCutRecoveryVersion = 11;
+  static constexpr uint32_t legacyHotColdShardGroups = 3;
   uint32_t protocolVersion = version;
+  constexpr bool usesSingleShardStores() const {
+    return protocolVersion >= singleShardSeedVersion && protocolVersion <= singleShardRadarExpiredCutRecoveryVersion;
+  }
+  constexpr bool isInitialSeed() const {
+    return protocolVersion == seedRouteVersion || protocolVersion == singleShardSeedVersion;
+  }
+  constexpr bool isRadarExpiredCutRecovery() const {
+    return protocolVersion == radarExpiredCutRecoveryVersion || protocolVersion == singleShardRadarExpiredCutRecoveryVersion;
+  }
   constexpr bool isExpiredCutRecovery() const {
-    return protocolVersion == expiredCutRecoveryVersion || protocolVersion == radarExpiredCutRecoveryVersion;
+    return protocolVersion == expiredCutRecoveryVersion || protocolVersion == singleShardExpiredCutRecoveryVersion ||
+        isRadarExpiredCutRecovery();
+  }
+  constexpr uint32_t hotColdShardGroups() const { return usesSingleShardStores() ? 1u : legacyHotColdShardGroups; }
+  constexpr uint32_t sourceGroupCount() const { return 2 + 2 * hotColdShardGroups(); }
+  constexpr uint32_t sourceBaselineVersion() const {
+    return usesSingleShardStores() ? ProdigyNametagSourceBaselineCommand::singleShardVersion :
+        ProdigyNametagSourceBaselineCommand::version;
   }
   uint128_t operationUUID = 0;
   uint128_t sourceBaselineOperationUUID = 0;
@@ -155,7 +176,10 @@ static inline bool mothershipParseNametagAllMastersPreparationJSON(
     if (index == 0) {
       std::string_view schema;
       if (field.value.get(schema) != simdjson::SUCCESS) return reject();
-      if (schema == "mothership.nametag-all-masters.prepare.v6") output.intent.protocolVersion = MothershipNametagAllMastersIntent::radarExpiredCutRecoveryVersion;
+      if (schema == "mothership.nametag-all-masters.prepare.v9") output.intent.protocolVersion = MothershipNametagAllMastersIntent::singleShardRadarExpiredCutRecoveryVersion;
+      else if (schema == "mothership.nametag-all-masters.prepare.v8") output.intent.protocolVersion = MothershipNametagAllMastersIntent::singleShardExpiredCutRecoveryVersion;
+      else if (schema == "mothership.nametag-all-masters.prepare.v7") output.intent.protocolVersion = MothershipNametagAllMastersIntent::singleShardSeedVersion;
+      else if (schema == "mothership.nametag-all-masters.prepare.v6") output.intent.protocolVersion = MothershipNametagAllMastersIntent::radarExpiredCutRecoveryVersion;
       else if (schema == "mothership.nametag-all-masters.prepare.v5") output.intent.protocolVersion = MothershipNametagAllMastersIntent::expiredCutRecoveryVersion;
       else if (schema == "mothership.nametag-all-masters.prepare.v4") output.intent.protocolVersion = MothershipNametagAllMastersIntent::seedRouteVersion;
       else if (schema == "mothership.nametag-all-masters.prepare.v3") output.intent.protocolVersion = MothershipNametagAllMastersIntent::sourceCutVersion;
@@ -245,23 +269,22 @@ static inline bool mothershipParseNametagAllMastersPreparationJSON(
   }
   if (output.intent.isExpiredCutRecovery()) {
     const auto& apps = output.sourceRepairApplications;
-    if (output.intent.protocolVersion == MothershipNametagAllMastersIntent::radarExpiredCutRecoveryVersion) {
+    if (output.intent.isRadarExpiredCutRecovery()) {
       if (apps.size() != 1 || apps[0] != MeshRegistry::Radar::applicationID) return reject();
     } else if (apps.size() != 2 || std::count(apps.begin(), apps.end(), uint16_t(3)) != 1 ||
                std::count(apps.begin(), apps.end(), uint16_t(4)) != 1) return reject();
   }
   return ((seen == 15 && output.intent.protocolVersion == MothershipNametagAllMastersIntent::version) ||
           ((seen == 31 && output.intent.protocolVersion == MothershipNametagAllMastersIntent::sourceCutVersion ||
-            seen == 63 && output.intent.protocolVersion == MothershipNametagAllMastersIntent::seedRouteVersion ||
+            seen == 63 && output.intent.isInitialSeed() ||
             seen == 511 && output.intent.isExpiredCutRecovery()) &&
            output.intent.sourceBaselineOperationUUID != 0)) && output.intent.operationUUID != 0 && output.intent.sites.size() == 3 &&
       output.siteNames.size() == 3 && output.pairOperationUUIDs.size() == 3 ? true : reject();
 }
 
 // Mothership, rather than a caller, selects every seed edge after it has
-// authenticated the live deployment reports.  There are four logical stores
-// (Pulse, Hot, Cold, Radar), with 1 + 3 + 3 + 1 shard groups respectively,
-// across the later ORD/LAN sites and three replicas: exactly 48 rows.  EWR is
+// authenticated the live deployment reports. Each group has one ORD and one
+// LAN route, and each route seeds three replicas. EWR is
 // the populated baseline and is never instructed to seed itself. Keeping the target
 // identity in the row prevents a later reschedule from silently inheriting a
 // seed receipt for a different process.
@@ -332,11 +355,37 @@ static void serialize(S&& serializer, MothershipNametagAllMastersIntent& value)
     serializer.value16b(value.sourceBaselineOperationUUID);
   if (value.protocolVersion >= MothershipNametagAllMastersIntent::seedRouteVersion)
     serializer.container(value.seedRoutes, 16, [](auto& nested, MothershipNametagSeedRouteReference& reference) { nested.object(reference); });
-  if (value.protocolVersion >= MothershipNametagAllMastersIntent::expiredCutRecoveryVersion) {
+  if (value.isExpiredCutRecovery()) {
     serializer.value16b(value.predecessorOperationUUID); serializer.text1b(value.predecessorRecordSHA256, 64);
     serializer.text1b(value.initialSeedRecordSHA256, 64); serializer.text1b(value.predecessorBaselineSHA256, 64);
     serializer.container(value.sourceRepairPlans, 2);
   }
+}
+
+static inline uint32_t mothershipNametagAllMastersStoreIndex(uint16_t applicationID)
+{
+  switch (applicationID) {
+    case MeshRegistry::Pulse::applicationID: return 0;
+    case MeshRegistry::Hot::applicationID: return 1;
+    case MeshRegistry::Cold::applicationID: return 2;
+    case MeshRegistry::Radar::applicationID: return 3;
+    default: return UINT32_MAX;
+  }
+}
+
+static inline uint32_t mothershipNametagAllMastersShardGroups(
+    const MothershipNametagAllMastersIntent& intent, uint16_t applicationID)
+{
+  const auto store = mothershipNametagAllMastersStoreIndex(applicationID);
+  if (store == UINT32_MAX) return 0;
+  return store == 1 || store == 2 ? intent.hotColdShardGroups() : 1;
+}
+
+static inline DeploymentIdentityStoreKind mothershipNametagAllMastersStoreKind(uint16_t applicationID)
+{
+  const auto store = mothershipNametagAllMastersStoreIndex(applicationID);
+  if (store == UINT32_MAX) return DeploymentIdentityStoreKind::unknown;
+  return store == 1 || store == 2 ? DeploymentIdentityStoreKind::kv : DeploymentIdentityStoreKind::graph;
 }
 
 static inline bool mothershipNametagAllMastersSiteIdentityMatches(uint32_t site,
@@ -420,7 +469,7 @@ static inline bool mothershipNametagAllMastersIntentValid(const MothershipNameta
 {
   if ((intent.protocolVersion != MothershipNametagAllMastersIntent::version &&
        intent.protocolVersion != MothershipNametagAllMastersIntent::sourceCutVersion &&
-       intent.protocolVersion != MothershipNametagAllMastersIntent::seedRouteVersion &&
+       !intent.isInitialSeed() &&
        !intent.isExpiredCutRecovery()) ||
       (intent.protocolVersion >= MothershipNametagAllMastersIntent::sourceCutVersion && intent.sourceBaselineOperationUUID == 0) ||
       (intent.protocolVersion == MothershipNametagAllMastersIntent::version && intent.sourceBaselineOperationUUID != 0) ||
@@ -440,21 +489,19 @@ static inline bool mothershipNametagAllMastersIntentValid(const MothershipNameta
       if (intent.sites[other].clusterUUID == value.clusterUUID) return false;
   }
   if (intent.protocolVersion >= MothershipNametagAllMastersIntent::seedRouteVersion) {
-    if (intent.seedRoutes.size() != 16) return false;
+    if (intent.seedRoutes.size() != 2 * intent.sourceGroupCount()) return false;
     for (uint32_t i = 0; i < intent.seedRoutes.size(); ++i) {
       const auto& route = intent.seedRoutes[i];
       if (route.site < 1 || route.site > 2 || route.routeUUID == 0 ||
-          ((route.applicationID == 3 || route.applicationID == 4) ? route.shardGroup >= 3 :
-           (route.applicationID != 2 && route.applicationID != 5) || route.shardGroup != 0)) return false;
+          route.shardGroup >= mothershipNametagAllMastersShardGroups(intent, route.applicationID)) return false;
       for (uint32_t j = 0; j < i; ++j)
         if (intent.seedRoutes[j].routeUUID == route.routeUUID ||
             (intent.seedRoutes[j].site == route.site && intent.seedRoutes[j].applicationID == route.applicationID &&
              intent.seedRoutes[j].shardGroup == route.shardGroup)) return false;
     }
   } else if (!intent.seedRoutes.empty()) return false;
-  if (intent.protocolVersion == MothershipNametagAllMastersIntent::expiredCutRecoveryVersion ||
-      intent.protocolVersion == MothershipNametagAllMastersIntent::radarExpiredCutRecoveryVersion) {
-    const bool radarOnly = intent.protocolVersion == MothershipNametagAllMastersIntent::radarExpiredCutRecoveryVersion;
+  if (intent.isExpiredCutRecovery()) {
+    const bool radarOnly = intent.isRadarExpiredCutRecovery();
     if (!intent.predecessorOperationUUID || intent.predecessorOperationUUID == intent.operationUUID ||
         !prodigyIsSHA256HexDigest(intent.predecessorRecordSHA256) || !prodigyIsSHA256HexDigest(intent.initialSeedRecordSHA256) ||
         !prodigyIsSHA256HexDigest(intent.predecessorBaselineSHA256) || intent.sourceRepairPlans.size() != (radarOnly ? 1 : 2)) return false;
@@ -462,12 +509,45 @@ static inline bool mothershipNametagAllMastersIntentValid(const MothershipNameta
       const auto& plan = intent.sourceRepairPlans[i];
       const uint16_t app = radarOnly ? MeshRegistry::Radar::applicationID : uint16_t(i + 3);
       const uint64_t deployment = radarOnly ? intent.sites[0].radarDeploymentID : (i ? intent.sites[0].coldDeploymentID : intent.sites[0].hotDeploymentID);
-      if (plan.applicationID != app || !mothershipNametagSourceRepairPlanValid(plan) ||
+      if (plan.applicationID != app || !mothershipNametagSourceRepairPlanValid(plan, intent.usesSingleShardStores()) ||
+          plan.predecessor.nShardGroups != mothershipNametagAllMastersShardGroups(intent, app) ||
           plan.predecessor.clusterUUID != intent.sites[0].clusterUUID || plan.successorDeploymentID != deployment) return false;
     }
   } else if (intent.predecessorOperationUUID || !intent.predecessorRecordSHA256.empty() || !intent.initialSeedRecordSHA256.empty() ||
              !intent.predecessorBaselineSHA256.empty() || !intent.sourceRepairPlans.empty()) return false;
   return mothershipNametagAllMastersDirectGatewayTopologyValid(intent);
+}
+
+static inline bool mothershipNametagAllMastersSourceBaselineMatches(const MothershipNametagAllMastersIntent& intent,
+    const ProdigyNametagSourceBaselineCommand& command)
+{
+  if (intent.sites.empty()) return false;
+  const auto& site = intent.sites[0];
+  return command.protocolVersion == intent.sourceBaselineVersion() &&
+      command.operationUUID == intent.sourceBaselineOperationUUID && command.ewrClusterUUID == site.clusterUUID &&
+      command.pulseDeploymentID == site.pulseDeploymentID && command.hotDeploymentID == site.hotDeploymentID &&
+      command.coldDeploymentID == site.coldDeploymentID && command.radarDeploymentID == site.radarDeploymentID &&
+      command.truthDeploymentID == site.truthDeploymentID;
+}
+
+static inline bool mothershipNametagCanonicalPlanObserved(const DeploymentIdentityReport& report)
+{
+  DeploymentPlan plan; String digest;
+  if (!BitseryEngine::deserializeSafe(report.normalizedDeploymentPlan, plan) ||
+      !prodigyComputeSHA256Hex(report.normalizedDeploymentPlan, digest) || digest != report.canonicalPlanSHA256 ||
+      plan.config.applicationID != report.applicationID || plan.config.deploymentID() != report.deploymentID) return false;
+  if (report.applicationID != MeshRegistry::Nametag::applicationID)
+    return report.nShardGroups == 1 && prodigyNametagCurrentDatabasePlanValid(plan);
+  return prodigyNametagCurrentApp6PlanValid(plan);
+}
+
+static inline bool mothershipNametagCanonicalDatabasePlansObserved(const DeploymentIdentityReport& pulse,
+    const DeploymentIdentityReport& hot, const DeploymentIdentityReport& cold,
+    const DeploymentIdentityReport& radar, const DeploymentIdentityReport *truth)
+{
+  return mothershipNametagCanonicalPlanObserved(pulse) && mothershipNametagCanonicalPlanObserved(hot) &&
+      mothershipNametagCanonicalPlanObserved(cold) && mothershipNametagCanonicalPlanObserved(radar) &&
+      (!truth || mothershipNametagCanonicalPlanObserved(*truth));
 }
 
 static inline bool mothershipNametagInitialSeedRecordValid(const MothershipNametagInitialSeedRecord& record) {
@@ -476,16 +556,17 @@ static inline bool mothershipNametagInitialSeedRecordValid(const MothershipNamet
       record.intentBytes.empty() || !prodigyIsSHA256HexDigest(record.intentSHA256) ||
       !prodigyIsSHA256HexDigest(record.baselineReceiptSHA256) || record.plans.size() != 8 ||
       (record.completedMask & ~record.dispatchMask) || !BitseryEngine::deserializeSafe(record.intentBytes, intent) ||
-      !mothershipNametagAllMastersIntentValid(intent) || intent.protocolVersion != intent.seedRouteVersion ||
+      !mothershipNametagAllMastersIntentValid(intent) || !intent.isInitialSeed() ||
       intent.operationUUID != record.operationUUID || intent.sourceBaselineOperationUUID != record.baselineOperationUUID ||
       !prodigyComputeSHA256Hex(record.intentBytes, digest) || digest != record.intentSHA256) return false;
   for (size_t i = 0; i < record.plans.size(); ++i) {
     const auto& item = record.plans[i]; DeploymentPlan plan = {}; String planDigest;
     if (item.site < 1 || item.site > 2 || (item.applicationID != 2 && item.applicationID != 3 && item.applicationID != 4 && item.applicationID != 5) ||
-        item.nShardGroups != (item.applicationID == 3 || item.applicationID == 4 ? 3u : 1u) || item.artifactPath.empty() || item.artifactPath[0] != '/' ||
+        item.nShardGroups != mothershipNametagAllMastersShardGroups(intent, item.applicationID) || item.artifactPath.empty() || item.artifactPath[0] != '/' ||
         !prodigyIsSHA256HexDigest(item.planSHA256) || !prodigyIsSHA256HexDigest(item.artifactSHA256) || !item.artifactBytes ||
         !BitseryEngine::deserializeSafe(item.normalizedPlan, plan) || !prodigyComputeSHA256Hex(item.normalizedPlan, planDigest) || planDigest != item.planSHA256 ||
         !plan.isStateful || plan.config.type != ApplicationType::stateful || plan.stateful.writerMode != StatefulWriterMode::allMasters || plan.useHostNetworkNamespace ||
+        (intent.usesSingleShardStores() && !prodigyNametagCurrentDatabasePlanValid(plan)) ||
         !plan.horizontalScalers.empty() || !plan.verticalScalers.empty() || plan.canaryCount || plan.canariesMustLiveForMinutes ||
         !plan.wormholes.empty() || !plan.whiteholes.empty() || plan.config.applicationID != item.applicationID ||
         plan.config.deploymentID() != item.deploymentID || plan.config.containerBlobSHA256 != item.artifactSHA256 || plan.config.containerBlobBytes != item.artifactBytes) return false;
@@ -507,18 +588,6 @@ static inline bool mothershipNametagAllMastersTruthDeploymentCardinalityObserved
   return count == (expectOne ? 1u : 0u);
 }
 
-// Stable index into the eight logical EWR baseline groups.  It deliberately
-// distinguishes the otherwise same-kind Hot/Cold and Pulse/Radar deployments.
-static inline uint32_t mothershipNametagAllMastersStoreIndex(uint16_t applicationID)
-{
-  switch (applicationID) {
-    case MeshRegistry::Pulse::applicationID: return 0;
-    case MeshRegistry::Hot::applicationID: return 1;
-    case MeshRegistry::Cold::applicationID: return 4;
-    case MeshRegistry::Radar::applicationID: return 7;
-    default: return UINT32_MAX;
-  }
-}
 
 static inline bool mothershipNametagAllMastersDeploymentReadyForSeedSelection(const DeploymentIdentityReport& report,
     uint128_t clusterUUID, uint64_t deploymentID, uint16_t applicationID, uint32_t groups,
@@ -541,16 +610,19 @@ static inline bool mothershipNametagAllMastersDeploymentReadyForSeedSelection(co
   return true;
 }
 
-static inline bool mothershipNametagSourceRepairPlanValid(const MothershipNametagSourceRepairPlan& value)
+static inline bool mothershipNametagSourceRepairPlanValid(const MothershipNametagSourceRepairPlan& value,
+    bool singleShardStores)
 {
   DeploymentPlan previous, next; String previousBytes, nextBytes, digest;
   const auto& observed = value.predecessor;
+  const auto kind = mothershipNametagAllMastersStoreKind(value.applicationID);
   if ((value.applicationID != 3 && value.applicationID != 4 && value.applicationID != MeshRegistry::Radar::applicationID) || !value.previousDeploymentID ||
       value.successorDeploymentID <= value.previousDeploymentID || !value.artifactBytes ||
       !prodigyIsSHA256HexDigest(value.artifactSHA256) || !prodigyIsSHA256HexDigest(value.planSHA256) ||
+      (observed.nShardGroups != 1 && (singleShardStores || kind != DeploymentIdentityStoreKind::kv ||
+          observed.nShardGroups != MothershipNametagAllMastersIntent::legacyHotColdShardGroups)) ||
       !mothershipNametagAllMastersDeploymentReadyForSeedSelection(observed, observed.clusterUUID,
-          value.previousDeploymentID, value.applicationID, value.applicationID == MeshRegistry::Radar::applicationID ? 1 : 3,
-          value.applicationID == MeshRegistry::Radar::applicationID ? DeploymentIdentityStoreKind::graph : DeploymentIdentityStoreKind::kv) ||
+          value.previousDeploymentID, value.applicationID, observed.nShardGroups, kind) ||
       !BitseryEngine::deserializeSafe(observed.normalizedDeploymentPlan, previous) ||
       !BitseryEngine::deserializeSafe(value.normalizedPlan, next) ||
       !prodigyComputeSHA256Hex(observed.normalizedDeploymentPlan, digest) || digest != observed.canonicalPlanSHA256 ||
@@ -558,6 +630,7 @@ static inline bool mothershipNametagSourceRepairPlanValid(const MothershipNameta
       previous.config.deploymentID() != value.previousDeploymentID || next.config.deploymentID() != value.successorDeploymentID ||
       previous.config.applicationID != value.applicationID || next.config.applicationID != value.applicationID ||
       !previous.isStateful || !next.isStateful || previous.stateful.writerMode != StatefulWriterMode::allMasters || next.stateful.writerMode != StatefulWriterMode::allMasters ||
+      (singleShardStores && (!prodigyNametagCurrentDatabasePlanValid(previous) || !prodigyNametagCurrentDatabasePlanValid(next))) ||
       !previous.stateful.allowUpdateInPlace || !next.stateful.allowUpdateInPlace ||
       previous.useHostNetworkNamespace || next.useHostNetworkNamespace ||
       previous.config.containerBlobSHA256 != observed.containerBlobSHA256 ||
@@ -610,8 +683,8 @@ static inline bool mothershipNametagAllMastersSeedPlacementsSynthesize(
   struct Store { uint16_t applicationID; DeploymentIdentityStoreKind kind; uint32_t groups; const Vector<DeploymentIdentityReport> *reports; };
   const Store stores[] = {
       {MeshRegistry::Pulse::applicationID, DeploymentIdentityStoreKind::graph, 1, &pulse},
-      {MeshRegistry::Hot::applicationID, DeploymentIdentityStoreKind::kv, 3, &hot},
-      {MeshRegistry::Cold::applicationID, DeploymentIdentityStoreKind::kv, 3, &cold},
+      {MeshRegistry::Hot::applicationID, DeploymentIdentityStoreKind::kv, intent.hotColdShardGroups(), &hot},
+      {MeshRegistry::Cold::applicationID, DeploymentIdentityStoreKind::kv, intent.hotColdShardGroups(), &cold},
       {MeshRegistry::Radar::applicationID, DeploymentIdentityStoreKind::graph, 1, &radar}};
   for (const auto& store : stores) for (uint32_t group = 0; group < store.groups; ++group) {
     const auto& ewr = store.reports->front();
@@ -643,7 +716,7 @@ static inline bool mothershipNametagAllMastersSeedPlacementsSynthesize(
       if (replicas != 3) return false;
     }
   }
-  return placements.size() == 48;
+  return placements.size() == 6 * intent.sourceGroupCount();
 }
 
 // DeploymentIdentityReport is the existing Mothership pull payload.  It has
@@ -779,11 +852,12 @@ static inline bool mothershipNametagApp6TruthMeshSetObserved(const Vector<Deploy
 static inline bool mothershipNametagAllMastersSiteObserved(const MothershipNametagAllMastersSite& site,
     const DeploymentIdentityReport& pulse, const DeploymentIdentityReport& hot,
     const DeploymentIdentityReport& cold, const DeploymentIdentityReport& radar,
-    const DeploymentIdentityReport *truth)
+    const DeploymentIdentityReport *truth, uint32_t hotColdGroups)
 {
-  return mothershipNametagAllMastersDeploymentObserved(pulse, site.clusterUUID, site.pulseDeploymentID, MeshRegistry::Pulse::applicationID, 1, DeploymentIdentityStoreKind::graph) &&
-      mothershipNametagAllMastersDeploymentObserved(hot, site.clusterUUID, site.hotDeploymentID, MeshRegistry::Hot::applicationID, 3, DeploymentIdentityStoreKind::kv) &&
-      mothershipNametagAllMastersDeploymentObserved(cold, site.clusterUUID, site.coldDeploymentID, MeshRegistry::Cold::applicationID, 3, DeploymentIdentityStoreKind::kv) &&
+  return (hotColdGroups != 1 || mothershipNametagCanonicalDatabasePlansObserved(pulse, hot, cold, radar, truth)) &&
+      mothershipNametagAllMastersDeploymentObserved(pulse, site.clusterUUID, site.pulseDeploymentID, MeshRegistry::Pulse::applicationID, 1, DeploymentIdentityStoreKind::graph) &&
+      mothershipNametagAllMastersDeploymentObserved(hot, site.clusterUUID, site.hotDeploymentID, MeshRegistry::Hot::applicationID, hotColdGroups, DeploymentIdentityStoreKind::kv) &&
+      mothershipNametagAllMastersDeploymentObserved(cold, site.clusterUUID, site.coldDeploymentID, MeshRegistry::Cold::applicationID, hotColdGroups, DeploymentIdentityStoreKind::kv) &&
       mothershipNametagAllMastersDeploymentObserved(radar, site.clusterUUID, site.radarDeploymentID, MeshRegistry::Radar::applicationID, 1, DeploymentIdentityStoreKind::graph) &&
       ((site.truthDeploymentID == 0 && truth == nullptr) || (site.truthDeploymentID != 0 && truth != nullptr &&
        mothershipNametagTruthWriterObserved(*truth, site)));
@@ -795,9 +869,10 @@ static inline bool mothershipNametagAllMastersSiteObserved(const MothershipNamet
 static inline bool mothershipNametagAllMastersSeedPlacementsObserved(
     const Vector<MothershipNametagAllMastersSeedPlacement>& placements,
     const Vector<DeploymentIdentityReport>& pulse, const Vector<DeploymentIdentityReport>& hot,
-    const Vector<DeploymentIdentityReport>& cold, const Vector<DeploymentIdentityReport>& radar)
+    const Vector<DeploymentIdentityReport>& cold, const Vector<DeploymentIdentityReport>& radar,
+    uint32_t sourceGroups)
 {
-  if (placements.size() != 48 || pulse.size() != 3 || hot.size() != 3 || cold.size() != 3 || radar.size() != 3) return false;
+  if (placements.size() != 6 * sourceGroups || pulse.size() != 3 || hot.size() != 3 || cold.size() != 3 || radar.size() != 3) return false;
   for (const auto& row : placements) {
     const Vector<DeploymentIdentityReport> *reports = nullptr;
     if (row.applicationID == MeshRegistry::Pulse::applicationID) reports = &pulse;
@@ -867,14 +942,15 @@ static inline bool mothershipNametagAllMastersSeedPlacementObserved(
 static inline bool mothershipNametagAllMastersSiteReadyForSeedSelection(const MothershipNametagAllMastersSite& site,
     const DeploymentIdentityReport& pulse, const DeploymentIdentityReport& hot,
     const DeploymentIdentityReport& cold, const DeploymentIdentityReport& radar,
-    const DeploymentIdentityReport *truth)
+    const DeploymentIdentityReport *truth, uint32_t hotColdGroups)
 {
-  return mothershipNametagAllMastersDeploymentReadyForSeedSelection(pulse, site.clusterUUID, site.pulseDeploymentID,
+  return (hotColdGroups != 1 || mothershipNametagCanonicalDatabasePlansObserved(pulse, hot, cold, radar, truth)) &&
+      mothershipNametagAllMastersDeploymentReadyForSeedSelection(pulse, site.clusterUUID, site.pulseDeploymentID,
              MeshRegistry::Pulse::applicationID, 1, DeploymentIdentityStoreKind::graph) &&
       mothershipNametagAllMastersDeploymentReadyForSeedSelection(hot, site.clusterUUID, site.hotDeploymentID,
-             MeshRegistry::Hot::applicationID, 3, DeploymentIdentityStoreKind::kv) &&
+             MeshRegistry::Hot::applicationID, hotColdGroups, DeploymentIdentityStoreKind::kv) &&
       mothershipNametagAllMastersDeploymentReadyForSeedSelection(cold, site.clusterUUID, site.coldDeploymentID,
-             MeshRegistry::Cold::applicationID, 3, DeploymentIdentityStoreKind::kv) &&
+             MeshRegistry::Cold::applicationID, hotColdGroups, DeploymentIdentityStoreKind::kv) &&
       mothershipNametagAllMastersDeploymentReadyForSeedSelection(radar, site.clusterUUID, site.radarDeploymentID,
              MeshRegistry::Radar::applicationID, 1, DeploymentIdentityStoreKind::graph) &&
       ((site.truthDeploymentID == 0 && truth == nullptr) || (site.truthDeploymentID != 0 && truth != nullptr &&
@@ -981,11 +1057,12 @@ static inline bool mothershipNametagSourceCutPlacementsSynthesize(MothershipName
   for (const auto *report : reports) if (report->size() != 3) return false;
   Vector<MothershipNametagAllMastersSeedPlacement> placements;
   for (const auto& cut : record.sourceCuts) {
-    const uint32_t base = mothershipNametagAllMastersStoreIndex(cut.request.applicationID);
-    const uint32_t index = base == 0 ? 0 : (base == 1 ? 1 : (base == 4 ? 2 : (base == 7 ? 3 : UINT32_MAX)));
+    const uint32_t index = mothershipNametagAllMastersStoreIndex(cut.request.applicationID);
     if (index == UINT32_MAX || !cut.proof.ready || cut.released) return false;
     for (uint32_t site = 1; site < 3; ++site) {
       const auto& report = (*reports[index])[site]; uint32_t count = 0;
+      if (record.intent.usesSingleShardStores() &&
+          (report.nShardGroups != cut.request.nShardGroups || report.statefulRuntimeCohort.size() != 3)) return false;
       for (const auto& target : report.statefulRuntimeCohort) {
         if (target.shardGroup != cut.request.shardGroup) continue;
         if (++count > 3 || target.containerUUID == 0 || target.storeKind != cut.request.storeKind) return false;
@@ -1000,13 +1077,14 @@ static inline bool mothershipNametagSourceCutPlacementsSynthesize(MothershipName
       if (count != 3) return false;
     }
   }
-  if (placements.size() != 48) return false;
+  if (placements.size() != 6 * record.intent.sourceGroupCount()) return false;
   record.seedPlacements = std::move(placements); record.phase = MothershipNametagAllMastersRecord::Phase::ewrBaselineObserved;
   return true;
 }
 
 static inline bool mothershipNametagAllMastersRecordValid(const MothershipNametagAllMastersRecord& record)
 {
+  constexpr auto maxShardGroups = MothershipNametagAllMastersIntent::legacyHotColdShardGroups;
   if ((record.protocolVersion != MothershipNametagAllMastersRecord::version &&
        record.protocolVersion != MothershipNametagAllMastersRecord::sourceCutVersion &&
        record.protocolVersion != MothershipNametagAllMastersRecord::qualificationSeedFaultVersion) ||
@@ -1016,26 +1094,26 @@ static inline bool mothershipNametagAllMastersRecordValid(const MothershipNameta
        record.phase != MothershipNametagAllMastersRecord::Phase::remoteSeeded &&
        record.phase != MothershipNametagAllMastersRecord::Phase::sourceCutsPreparing)) return false;
   if (record.protocolVersion >= MothershipNametagAllMastersRecord::sourceCutVersion) {
-    if ((record.intent.protocolVersion != MothershipNametagAllMastersIntent::sourceCutVersion &&
-         record.intent.protocolVersion != MothershipNametagAllMastersIntent::seedRouteVersion &&
-         record.intent.protocolVersion != MothershipNametagAllMastersIntent::expiredCutRecoveryVersion &&
-         record.intent.protocolVersion != MothershipNametagAllMastersIntent::radarExpiredCutRecoveryVersion) || record.sourceCuts.size() != 8) return false;
-    bool seen[8] = {};
+    if (record.intent.protocolVersion < MothershipNametagAllMastersIntent::sourceCutVersion ||
+        record.sourceCuts.size() != record.intent.sourceGroupCount()) return false;
+    bool seen[4][maxShardGroups] = {};
     for (const auto& cut : record.sourceCuts) {
       const auto& request = cut.request;
-      const uint32_t base = mothershipNametagAllMastersStoreIndex(request.applicationID);
+      const uint32_t store = mothershipNametagAllMastersStoreIndex(request.applicationID);
+      const uint32_t groups = mothershipNametagAllMastersShardGroups(record.intent, request.applicationID);
       const auto& site = record.intent.sites[0];
-      const uint64_t sourceDeployment = base == 0 ? site.pulseDeploymentID :
-          (base == 1 ? site.hotDeploymentID : (base == 4 ? site.coldDeploymentID : site.radarDeploymentID));
-      if (base == UINT32_MAX || request.shardGroup >= ((base == 1 || base == 4) ? 3u : 1u) ||
-          request.nShardGroups != ((base == 1 || base == 4) ? 3u : 1u) || seen[base + request.shardGroup] ||
+      const uint64_t sourceDeployment = store == 0 ? site.pulseDeploymentID :
+          (store == 1 ? site.hotDeploymentID : (store == 2 ? site.coldDeploymentID : site.radarDeploymentID));
+      if (store == UINT32_MAX || request.shardGroup >= groups ||
+          request.nShardGroups != groups || seen[store][request.shardGroup] ||
+          request.storeKind != mothershipNametagAllMastersStoreKind(request.applicationID) ||
           !prodigyStatefulStoreSourceCutValid(request) || request.response ||
           request.action != ProdigyStatefulStoreSourceCutAction::prepare ||
           request.operationUUID != mothershipNametagSeedOperationUUID(record) ||
           request.sourceClusterUUID != record.intent.sites[0].clusterUUID ||
           request.sourceDeploymentID != sourceDeployment ||
           (request.memberRequestUUID != 0 && !cut.dispatched)) return false;
-      seen[base + request.shardGroup] = true;
+      seen[store][request.shardGroup] = true;
       if (cut.proof.response) {
         if (!cut.dispatched || request.memberRequestUUID == 0 ||
             !prodigyStatefulStoreSourceCutResponseMatches(request, cut.proof) || !cut.proof.ready) return false;
@@ -1047,11 +1125,12 @@ static inline bool mothershipNametagAllMastersRecordValid(const MothershipNameta
     if (record.phase == MothershipNametagAllMastersRecord::Phase::sourceCutsPreparing)
       return record.seedPlacements.empty();
     for (const auto& cut : record.sourceCuts) if (!cut.proof.ready) return false;
-  } else if (record.phase == MothershipNametagAllMastersRecord::Phase::sourceCutsPreparing || !record.sourceCuts.empty()) return false;
-  if (record.seedPlacements.size() != 48) return false;
-  uint32_t targetCounts[3][4][3] = {};
-  uint128_t sourceContainers[4][3] = {};
-  String sourceContents[4][3] = {}, sourceWatermarks[4][3] = {};
+  } else if (record.intent.usesSingleShardStores() || record.phase == MothershipNametagAllMastersRecord::Phase::sourceCutsPreparing ||
+             !record.sourceCuts.empty()) return false;
+  if (record.seedPlacements.size() != 6 * record.intent.sourceGroupCount()) return false;
+  uint32_t targetCounts[3][4][maxShardGroups] = {};
+  uint128_t sourceContainers[4][maxShardGroups] = {};
+  String sourceContents[4][maxShardGroups] = {}, sourceWatermarks[4][maxShardGroups] = {};
   bool anyDelivered = false, allObserved = true;
   for (uint32_t index = 0; index < record.seedPlacements.size(); ++index) {
     const auto& row = record.seedPlacements[index];
@@ -1062,7 +1141,7 @@ static inline bool mothershipNametagAllMastersRecordValid(const MothershipNameta
         row.qualificationDeadlineAtMilliseconds <= 0 || row.storeKind != DeploymentIdentityStoreKind::kv)) return false;
     if (record.protocolVersion >= MothershipNametagAllMastersRecord::qualificationSeedFaultVersion &&
         row.deliveryApplied && !row.deliveryDispatched) return false;
-    if (row.site == 0 || row.site >= 3 || row.storeKind == DeploymentIdentityStoreKind::unknown || row.shardGroup >= 3 ||
+    if (row.site == 0 || row.site >= 3 || row.storeKind == DeploymentIdentityStoreKind::unknown || row.shardGroup >= maxShardGroups ||
         row.targetClusterUUID == 0 || row.targetDeploymentID == 0 || row.targetContainerUUID == 0 ||
         row.sourceClusterUUID != record.intent.sites[0].clusterUUID || row.sourceDeploymentID == 0 ||
         row.sourceContainerUUID == 0 || row.seedGeneration == 0 || !prodigyIsSHA256HexDigest(row.fixtureSHA256) ||
@@ -1072,9 +1151,9 @@ static inline bool mothershipNametagAllMastersRecordValid(const MothershipNameta
         !prodigyIsSHA256HexDigest(row.sourceCatchupWatermarkSHA256) || (row.catchupObserved && !row.deliveryApplied)) return false;
     const auto& targetSite = record.intent.sites[row.site];
     uint64_t targetDeploymentID = 0;
-    uint32_t maxGroups = 0;
-    DeploymentIdentityStoreKind expectedKind = DeploymentIdentityStoreKind::unknown;
-    const uint32_t storeIndex = mothershipNametagAllMastersStoreIndex(row.applicationID);
+    const uint32_t storeSlot = mothershipNametagAllMastersStoreIndex(row.applicationID);
+    const uint32_t maxGroups = mothershipNametagAllMastersShardGroups(record.intent, row.applicationID);
+    const auto expectedKind = mothershipNametagAllMastersStoreKind(row.applicationID);
     if (record.protocolVersion >= MothershipNametagAllMastersRecord::sourceCutVersion) {
       auto cut = std::find_if(record.sourceCuts.begin(), record.sourceCuts.end(), [&](const auto& value) {
         return value.request.applicationID == row.applicationID && value.request.shardGroup == row.shardGroup;
@@ -1087,11 +1166,11 @@ static inline bool mothershipNametagAllMastersRecordValid(const MothershipNameta
           (row.catchupObserved && !prodigyStatefulStoreReceiptMatchesSourceCutAuthority(row.nativeSourceCutReceipt, authority)) ||
           (!row.catchupObserved && row.nativeSourceCutReceipt.protocolVersion != 0)) return false;
     }
-    switch (storeIndex) {
-      case 0: targetDeploymentID = targetSite.pulseDeploymentID; maxGroups = 1; expectedKind = DeploymentIdentityStoreKind::graph; break;
-      case 1: targetDeploymentID = targetSite.hotDeploymentID; maxGroups = 3; expectedKind = DeploymentIdentityStoreKind::kv; break;
-      case 4: targetDeploymentID = targetSite.coldDeploymentID; maxGroups = 3; expectedKind = DeploymentIdentityStoreKind::kv; break;
-      case 7: targetDeploymentID = targetSite.radarDeploymentID; maxGroups = 1; expectedKind = DeploymentIdentityStoreKind::graph; break;
+    switch (storeSlot) {
+      case 0: targetDeploymentID = targetSite.pulseDeploymentID; break;
+      case 1: targetDeploymentID = targetSite.hotDeploymentID; break;
+      case 2: targetDeploymentID = targetSite.coldDeploymentID; break;
+      case 3: targetDeploymentID = targetSite.radarDeploymentID; break;
       default: return false;
     }
     const auto& sourceSite = record.intent.sites[0];
@@ -1102,7 +1181,6 @@ static inline bool mothershipNametagAllMastersRecordValid(const MothershipNameta
         row.targetClusterUUID != targetSite.clusterUUID || row.targetDeploymentID != targetDeploymentID ||
         row.sourceDeploymentID != sourceDeploymentID || row.sourceClusterUUID == row.targetClusterUUID ||
         row.sourceContainerUUID == row.targetContainerUUID) return false;
-    const uint32_t storeSlot = storeIndex == 0 ? 0 : (storeIndex == 1 ? 1 : (storeIndex == 4 ? 2 : 3));
     if (++targetCounts[row.site][storeSlot][row.shardGroup] > 3) return false;
     uint128_t& sourceContainer = sourceContainers[storeSlot][row.shardGroup];
     if (sourceContainer == 0) sourceContainer = row.sourceContainerUUID;
@@ -1119,7 +1197,7 @@ static inline bool mothershipNametagAllMastersRecordValid(const MothershipNameta
           before.targetContainerUUID == row.targetContainerUUID) return false;
     }
   }
-  constexpr uint32_t groupsByStore[] = {1, 3, 3, 1};
+  const uint32_t groupsByStore[] = {1, record.intent.hotColdShardGroups(), record.intent.hotColdShardGroups(), 1};
   for (uint32_t site = 1; site < 3; ++site)
     for (uint32_t store = 0; store < 4; ++store)
       for (uint32_t group = 0; group < groupsByStore[store]; ++group)
@@ -1131,16 +1209,17 @@ static inline bool mothershipNametagAllMastersRecordValid(const MothershipNameta
 }
 
 // Recovery is restricted to an expired, unseeded first admission. Its remote
-// bootstrap and site identities remain the authority. Version 7 replaces only
-// Hot/Cold; version 8 replaces only Radar through its explicit repair plan.
+// bootstrap, topology and site identities remain the authority. The intent
+// selects either a Hot/Cold or a Radar repair.
 static inline bool mothershipNametagExpiredCutRecoveryMatches(const MothershipNametagAllMastersIntent& next,
     const MothershipNametagAllMastersRecord& prior, const MothershipNametagInitialSeedRecord& bootstrap, int64_t now)
 {
   if (!mothershipNametagAllMastersIntentValid(next) || !mothershipNametagAllMastersRecordValid(prior) ||
-      !next.isExpiredCutRecovery() || prior.intent.protocolVersion != prior.intent.seedRouteVersion ||
+      !next.isExpiredCutRecovery() || !prior.intent.isInitialSeed() ||
+      next.usesSingleShardStores() != prior.intent.usesSingleShardStores() ||
       next.predecessorOperationUUID != prior.intent.operationUUID || next.sourceBaselineOperationUUID == prior.intent.sourceBaselineOperationUUID ||
       prior.phase != MothershipNametagAllMastersRecord::Phase::sourceCutsPreparing || !prior.seedPlacements.empty() ||
-      prior.sourceCuts.size() != 8 || now <= 0 || !mothershipNametagInitialSeedRecordValid(bootstrap) ||
+      prior.sourceCuts.size() != prior.intent.sourceGroupCount() || now <= 0 || !mothershipNametagInitialSeedRecordValid(bootstrap) ||
       bootstrap.operationUUID != prior.intent.operationUUID || bootstrap.baselineOperationUUID != prior.intent.sourceBaselineOperationUUID ||
       bootstrap.dispatchMask != 0xff || bootstrap.completedMask != 0xff) return false;
   for (const auto& cut : prior.sourceCuts)
@@ -1152,11 +1231,12 @@ static inline bool mothershipNametagExpiredCutRecoveryMatches(const MothershipNa
             member.shardGroup == cut.request.shardGroup && member.clusterUUID == cut.request.sourceClusterUUID; }) != 1) return false;
   }
   MothershipNametagAllMastersIntent initial;
-  if (!BitseryEngine::deserializeSafe(bootstrap.intentBytes, initial)) return false;
+  if (!BitseryEngine::deserializeSafe(bootstrap.intentBytes, initial) ||
+      initial.protocolVersion != prior.intent.protocolVersion) return false;
   for (uint32_t i = 0; i < 3; ++i) {
     auto old = prior.intent.sites[i], proposed = next.sites[i], first = initial.sites[i]; String a, b, c;
     if (i == 0) {
-      if (next.protocolVersion == next.radarExpiredCutRecoveryVersion) {
+      if (next.isRadarExpiredCutRecovery()) {
         if (next.sourceRepairPlans.size() != 1 || next.sourceRepairPlans[0].previousDeploymentID != old.radarDeploymentID) return false;
         proposed.radarDeploymentID = old.radarDeploymentID;
       } else {
@@ -1290,7 +1370,8 @@ static inline bool mothershipNametagSeedSuccessorPlacementIntentValid(
        v.qualificationRow != uint8_t(ProdigyNametagQualificationRow::brainHardRebootCatchup)) ||
       v.site < 1 || v.site > 2 || !prodigyIsSHA256HexDigest(v.predecessorSHA256) ||
       (v.predecessorSuccessorUUID ? (v.predecessorSuccessorUUID == v.operationUUID || !prodigyIsSHA256HexDigest(v.predecessorSuccessorSHA256)) : !v.predecessorSuccessorSHA256.empty()) ||
-      v.predecessorIndices.size() != 24 || v.plans.size() != 4 || prior.seedPlacements.size() != 48 || prior.intent.sites.size() != 3 ||
+      v.predecessorIndices.size() != 3 * prior.intent.sourceGroupCount() || v.plans.size() != 4 ||
+      prior.seedPlacements.size() != 6 * prior.intent.sourceGroupCount() || prior.intent.sites.size() != 3 ||
       (v.cancellationDispatchedMask & 0xf0) || (v.cancellationCompletedMask & ~v.cancellationDispatchedMask)) return false;
   for (uint32_t i = 0; i < v.predecessorIndices.size(); ++i) {
     const auto index = v.predecessorIndices[i];
@@ -1402,7 +1483,7 @@ static inline bool mothershipNametagSeedSuccessorPlacementIntentValid(
             v.routePlan[j].desiredDestination.permissionUUID == x.desiredSource.permissionUUID ||
             v.routePlan[j].desiredSource.permissionUUID == x.desiredDestination.permissionUUID) return false;
     }
-    if (seedCount != 8) return false;
+    if (seedCount != prior.intent.sourceGroupCount()) return false;
   }
   return true;
 }
@@ -1493,7 +1574,9 @@ static inline bool mothershipNametagSeedSuccessorAuthority(const MothershipNamet
   return prodigyStatefulStoreSeedAuthorityValid(a);
 }
 static inline bool mothershipNametagSeedSuccessorNativeComplete(const MothershipNametagSeedSuccessor& v) {
-  return v.targets.size() == 24 && std::all_of(v.targets.begin(), v.targets.end(), [](const auto& t) {
+  return (v.sourceCuts.size() == 4 || v.sourceCuts.size() == 8) &&
+      v.targets.size() == 3 * v.sourceCuts.size() &&
+      std::all_of(v.targets.begin(), v.targets.end(), [](const auto& t) {
     return t.deliveryDispatched && t.deliveryApplied &&
         t.nativeReceipt.state == ProdigyStatefulStoreReceiptState::active &&
         prodigyStatefulStoreReceiptMatchesSourceCutAuthority(t.nativeReceipt, t.authority);
@@ -1508,8 +1591,9 @@ static inline bool mothershipNametagSeedSuccessorValid(const MothershipNametagSe
       v.operationUUID == v.predecessorOperationUUID || v.predecessorOperationUUID != prior.intent.operationUUID ||
       !prodigyIsSHA256HexDigest(v.predecessorSHA256) || v.site < 1 || v.site > 2 ||
       (v.kind != MothershipNametagSeedSuccessorKind::replica && v.kind != MothershipNametagSeedSuccessorKind::site) ||
-      v.targets.size() != 24 ||
-      v.heldTargetIndex >= v.targets.size() || v.sourceCuts.size() != 8 ||
+      v.targets.size() != 3 * prior.intent.sourceGroupCount() ||
+      v.heldTargetIndex >= v.targets.size() || v.sourceCuts.size() != prior.intent.sourceGroupCount() ||
+      uint32_t(v.sourceCutReleaseDispatchedMask) >= (1u << prior.intent.sourceGroupCount()) ||
       v.stage < MothershipNametagSeedSuccessorStage::prepared || v.stage > MothershipNametagSeedSuccessorStage::complete ||
       (!requireLiveReports && v.stage != MothershipNametagSeedSuccessorStage::complete) ||
       (v.qualificationRow != uint8_t(ProdigyNametagQualificationRow::seedInterruptionResume) &&
@@ -1528,7 +1612,9 @@ static inline bool mothershipNametagSeedSuccessorValid(const MothershipNametagSe
     const auto report = std::find_if(reports.begin(), reports.end(), [&](const auto& r) {
       return r.found && r.live && r.clusterUUID == old.targetClusterUUID && r.deploymentID == t.targetDeploymentID && r.applicationID == old.applicationID;
     });
-    if (requireLiveReports && (report == reports.end() || std::count_if(report->statefulRuntimeCohort.begin(), report->statefulRuntimeCohort.end(), [&](const auto& member) {
+    if (requireLiveReports && (report == reports.end() ||
+        (prior.intent.usesSingleShardStores() && (report->nShardGroups != 1 || report->statefulRuntimeCohort.size() != 3)) ||
+        std::count_if(report->statefulRuntimeCohort.begin(), report->statefulRuntimeCohort.end(), [&](const auto& member) {
           return member.clusterUUID == old.targetClusterUUID && member.containerUUID == t.containerUUID && member.machineUUID == t.machineUUID &&
               member.storeKind == old.storeKind && member.shardGroup == old.shardGroup;
         }) != 1)) return false;
@@ -1539,7 +1625,7 @@ static inline bool mothershipNametagSeedSuccessorValid(const MothershipNametagSe
         cut->request.action != ProdigyStatefulStoreSourceCutAction::prepare ||
         cut->request.sourceClusterUUID != old.sourceClusterUUID || cut->request.sourceDeploymentID != old.sourceDeploymentID ||
         cut->request.storeKind != old.storeKind ||
-        cut->request.nShardGroups != (old.storeKind == DeploymentIdentityStoreKind::kv ? 3u : 1u) ||
+        cut->request.nShardGroups != mothershipNametagAllMastersShardGroups(prior.intent, old.applicationID) ||
         !prodigyStatefulStoreSourceCutValid(cut->request) || cut->request.response ||
         (cut->request.memberRequestUUID && !cut->dispatched) ||
         (cut->released && (v.stage < MothershipNametagSeedSuccessorStage::resumed || !mothershipNametagSeedSuccessorNativeComplete(v))) ||
@@ -1636,7 +1722,7 @@ static inline bool mothershipNametagSeedSuccessorValid(const MothershipNametagSe
         return std::none_of(v.sourceCuts.begin(), v.sourceCuts.end(), [&](const auto& c) { return c.request.requestUUID == r.requestUUID; });
       }) || (v.sourceCutReleaseDispatchedMask && !mothershipNametagSeedSuccessorNativeComplete(v)) ||
       (v.stage == MothershipNametagSeedSuccessorStage::complete &&
-       (!mothershipNametagSeedSuccessorNativeComplete(v) || v.sourceCutReleaseReceipts.size() != 8))) return false;
+       (!mothershipNametagSeedSuccessorNativeComplete(v) || v.sourceCutReleaseReceipts.size() != v.sourceCuts.size()))) return false;
   for (const auto& cut : v.sourceCuts) {
     if (std::none_of(v.targets.begin(), v.targets.end(), [&](const auto& target) {
           const auto& old = prior.seedPlacements[target.predecessorIndex];

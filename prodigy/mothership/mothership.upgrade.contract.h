@@ -4,6 +4,7 @@
 // side effects. The existing bundle/release approval owner supplies the envelope.
 #include <networking/includes.h>
 #include <simdjson.h>
+#include <prodigy/container.retirement.version.h>
 
 static inline bool prodigyIsSHA256HexDigest(const String& digest);
 static inline bool prodigyComputeSHA256Hex(const String& payload, String& digest, String *failure);
@@ -84,6 +85,7 @@ struct MothershipUpgradeContract {
   uint32_t manifestVersion = 0;
   uint32_t minimumHealthyBrains = 0;
   uint32_t containerRetirementJournalVersion = 0;
+  uint32_t primaryBalancerHandoffVersion = 0;
   uint64_t requiredFreeBytes = 0;
   String releaseID = {};
   String contractSHA256 = {};
@@ -138,6 +140,7 @@ struct MothershipUpgradePlannerInput {
   // continuity claim and is never inferred from deployment inventory.
   bool operatorAcceptedActiveWorkloadInterruption = false;
   bool emptyIsolatedTestCluster = false;
+  String retainedPrivateWorkloadSHA256;
   uint32_t healthyBrains = 0;
   uint64_t freeBytes = 0;
   Vector<MothershipUpgradeWorkloadInput> workloads = {};
@@ -273,6 +276,17 @@ static inline bool mothershipParseUpgradeContract(const String& json,
   contract.minimumHealthyBrains = uint32_t(minimumHealthyBrains);
   contract.requiredFreeBytes = requiredFreeBytes;
   contract.contractSHA256 = envelope.contractSHA256;
+  const auto handoffVersion = document["primaryBalancerHandoffVersion"];
+  if (handoffVersion.error() != simdjson::NO_SUCH_FIELD)
+  {
+    uint64_t value = 0;
+    if (handoffVersion.get_uint64().get(value) != simdjson::SUCCESS || value > 1)
+    {
+      if (failure) failure->assign("unsupported primary balancer handoff version"_ctv);
+      return false;
+    }
+    contract.primaryBalancerHandoffVersion = uint32_t(value);
+  }
   const auto retirementVersion = document["containerRetirementJournalVersion"];
   if (retirementVersion.error() != simdjson::NO_SUCH_FIELD)
   {
@@ -508,6 +522,11 @@ static inline bool mothershipUpgradePlanInputDigest(const MothershipUpgradeContr
   mothershipUpgradeAppendBool(encoded, input.noManagedPublicWorkloads);
   mothershipUpgradeAppendBool(encoded, input.operatorAcceptedActiveWorkloadInterruption);
   mothershipUpgradeAppendBool(encoded, input.emptyIsolatedTestCluster);
+  if (!input.retainedPrivateWorkloadSHA256.empty())
+  {
+    mothershipUpgradeAppendField(encoded, "retainedPrivateWorkloads"_ctv);
+    mothershipUpgradeAppendField(encoded, input.retainedPrivateWorkloadSHA256);
+  }
   mothershipUpgradeAppendUInt(encoded, input.healthyBrains);
   mothershipUpgradeAppendUInt(encoded,
                               mothershipUpgradeCapacityEvidenceBytes(contract.requiredFreeBytes,
@@ -600,8 +619,18 @@ static inline MothershipUpgradePlan mothershipPlanUpgrade(const MothershipUpgrad
     mothershipUpgradeReject(plan, "active-workload interruption acceptance conflicts with continuity or relocation evidence"_ctv);
     return plan;
   }
+  const bool retainedPrivateWorkloads = !input.retainedPrivateWorkloadSHA256.empty();
+  if (retainedPrivateWorkloads &&
+      (!prodigyIsSHA256HexDigest(input.retainedPrivateWorkloadSHA256) ||
+       input.emptyIsolatedTestCluster || input.noManagedPublicWorkloads || !input.workloads.empty() ||
+       input.operatorAcceptedActiveWorkloadInterruption || input.requestSeparateCluster ||
+       input.requestProviderRelocation || contract.disposition != MothershipUpgradeDisposition::sameClusterRollout))
+  {
+    mothershipUpgradeReject(plan, "private retained workload proof does not match the rollout scope"_ctv);
+    return plan;
+  }
   if (!input.publicBaselineHealthy && !input.emptyIsolatedTestCluster && !input.noManagedPublicWorkloads &&
-      !input.operatorAcceptedActiveWorkloadInterruption)
+      !input.operatorAcceptedActiveWorkloadInterruption && !retainedPrivateWorkloads)
   {
     mothershipUpgradeReject(plan, "public baseline is unqualified"_ctv);
     return plan;
@@ -688,6 +717,8 @@ static inline MothershipUpgradePlan mothershipPlanUpgrade(const MothershipUpgrad
   {
     plan.path = MothershipUpgradePath::sameLogicalRollout;
     plan.requiredPreconditions.push_back("serial follower update capability verified"_ctv);
+    if (retainedPrivateWorkloads)
+      plan.requiredPreconditions.push_back("authenticated private retained workload inventory verified"_ctv);
     if (input.operatorAcceptedActiveWorkloadInterruption)
     {
       plan.requiredPreconditions.push_back("operator accepted interruption of disposable active workloads"_ctv);

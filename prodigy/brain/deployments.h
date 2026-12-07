@@ -5,6 +5,7 @@
 #include <prodigy/runtime.trace.h>
 #include <prodigy/container.mesh.identity.h>
 #include <prodigy/container.services.h>
+#include <prodigy/hot.retained.control.h>
 #include <prodigy/retained.container.recovery.h>
 #include <prodigy/brain/timing.knobs.h>
 #include <algorithm>
@@ -15,11 +16,8 @@
 #include <limits>
 #include <string>
 
-// Admission must reject only topology contradictions which cannot become
-// schedulable later. Resource capacity and ordinary machine health remain a
-// scheduler concern. A single-machine registered prefix is a durable ingress
-// constraint, however, so a static replica spread that cannot fit on that one
-// owner would otherwise wait forever after the predecessor is retired.
+// Host-bound ingress must fit on its owner before the predecessor is retired.
+// A routed service can use remote backends while retaining that same owner.
 static inline uint32_t prodigyStaticPlacementMaximum(uint32_t replicas, float ratio)
 {
   if (replicas == 0 || ratio <= 0.0f)
@@ -46,6 +44,54 @@ static inline uint32_t prodigyClampPlacementBudget(uint32_t nToFit, uint32_t rac
   return std::min({nToFit, rackBudget, machineBudget});
 }
 
+struct ProdigyRegisteredWormholePlacement {
+  uint128_t owner = 0;
+  bool routed = false;
+};
+
+static inline bool prodigyResolveRegisteredWormholePlacement(
+    const DeploymentPlan& plan, const Vector<DistributableExternalSubnet>& registeredPrefixes,
+    ProdigyRegisteredWormholePlacement& placement, String *failure = nullptr)
+{
+  placement = {};
+  if (failure) failure->clear();
+  bool routed = !plan.isStateful && plan.config.type == ApplicationType::stateless;
+  const auto reject = [&](const auto& detail) {
+    if (failure) failure->assign(detail);
+    return false;
+  };
+  for (const Wormhole& wormhole : plan.wormholes)
+  {
+    if (wormhole.source != ExternalAddressSource::registeredRoutablePrefix)
+    {
+      continue;
+    }
+
+    const DistributableExternalSubnet *prefix = nullptr;
+    for (const auto& registered : registeredPrefixes)
+    {
+      if (!wormhole.routablePrefixUUID || registered.uuid != wormhole.routablePrefixUUID) continue;
+      if (prefix) return reject("registered routable prefix identity has multiple owners"_ctv);
+      prefix = &registered;
+    }
+    if (!prefix) return reject("registered routable prefix is missing"_ctv);
+    if (prefix->ingressScope != RoutableIngressScope::singleMachine) continue;
+    if (!prefix->machineUUID) return reject("registered routable prefix single-machine ingress has no machine owner"_ctv);
+    if (placement.owner && placement.owner != prefix->machineUUID)
+      return reject("registered routable prefixes require incompatible single-machine owners"_ctv);
+
+    placement.owner = prefix->machineUUID;
+    // Switchboard can forward a public host portal over the machine overlay.
+    // A provider-delivered or pinned range still binds the workload to its owner.
+    routed = routed && prefix->kind == RoutablePrefixKind::BGP &&
+        prefix->routing == ExternalSubnetRouting::switchboardBGP && prefix->usage == ExternalSubnetUsage::wormholes &&
+        !prefix->subnet.network.isNull() && distributableExternalSubnetIsHostPrefix(*prefix) &&
+        distributableExternalSubnetSwitchboardSubnet(*prefix).equals(prefix->subnet);
+  }
+  placement.routed = placement.owner && routed;
+  return true;
+}
+
 static inline bool prodigyStatelessWormholePlacementAdmissionFeasible(
     const DeploymentPlan& plan,
     uint32_t steadyTarget,
@@ -53,53 +99,26 @@ static inline bool prodigyStatelessWormholePlacementAdmissionFeasible(
     const ProdigyDeploymentPlacementPolicy *placementPolicy,
     String *failure = nullptr)
 {
-  if (failure != nullptr)
-  {
-    failure->clear();
-  }
+  if (failure) failure->clear();
   if (plan.isStateful || plan.config.type != ApplicationType::stateless || (steadyTarget == 0 && plan.canaryCount == 0))
   {
     return true;
   }
+  ProdigyRegisteredWormholePlacement ingress = {};
+  if (!prodigyResolveRegisteredWormholePlacement(plan, registeredPrefixes, ingress, failure)) return false;
+  if (!ingress.owner || ingress.routed) return true;
 
-  uint128_t requiredMachineUUID = 0;
-  for (const Wormhole& wormhole : plan.wormholes)
-  {
-    if (wormhole.source != ExternalAddressSource::registeredRoutablePrefix)
-    {
-      continue;
-    }
-    const DistributableExternalSubnet *prefix = findRegisteredRoutablePrefix(
-        registeredPrefixes, wormhole.routablePrefixUUID);
-    // Prefix existence and wormhole suitability are validated by the ordinary
-    // resolver immediately before this check. Do not duplicate its errors.
-    if (prefix == nullptr || prefix->ingressScope != RoutableIngressScope::singleMachine)
-    {
-      continue;
-    }
-    if (prefix->machineUUID == 0)
-    {
-      if (failure != nullptr) failure->assign("registered routable prefix single-machine ingress has no machine owner"_ctv);
-      return false;
-    }
-    if (requiredMachineUUID != 0 && requiredMachineUUID != prefix->machineUUID)
-    {
-      if (failure != nullptr) failure->assign("registered routable prefixes require incompatible single-machine owners"_ctv);
-      return false;
-    }
-    requiredMachineUUID = prefix->machineUUID;
-  }
-  if (requiredMachineUUID == 0)
-  {
-    return true;
-  }
   if (placementPolicy != nullptr && placementPolicy->eligibleMachineUUIDs.empty() == false &&
       std::binary_search(placementPolicy->eligibleMachineUUIDs.begin(),
-                         placementPolicy->eligibleMachineUUIDs.end(), requiredMachineUUID) == false)
+                         placementPolicy->eligibleMachineUUIDs.end(), ingress.owner) == false)
   {
-    if (failure != nullptr) failure->assign("committed placement policy excludes registered routable prefix machine owner"_ctv);
+    if (failure != nullptr)
+    {
+      failure->assign("committed placement policy excludes registered routable prefix machine owner"_ctv);
+    }
     return false;
   }
+
   // deployCanaries temporarily sets the base and surge targets to zero.
   // Its concentration limit therefore uses the size of the canary cohort.
   const auto fitsBothPhases = [&](float ratio) {
@@ -108,14 +127,22 @@ static inline bool prodigyStatelessWormholePlacementAdmissionFeasible(
   };
   if (!fitsBothPhases(plan.stateless.maxPerMachineRatio))
   {
-    if (failure != nullptr) failure->assign("stateless maxPerMachineRatio cannot satisfy single-machine registered routable prefix ingress"_ctv);
+    if (failure != nullptr)
+    {
+      failure->assign("stateless maxPerMachineRatio cannot satisfy single-machine registered routable prefix ingress"_ctv);
+    }
     return false;
   }
+
   if (!fitsBothPhases(plan.stateless.maxPerRackRatio))
   {
-    if (failure != nullptr) failure->assign("stateless maxPerRackRatio cannot satisfy single-machine registered routable prefix ingress"_ctv);
+    if (failure != nullptr)
+    {
+      failure->assign("stateless maxPerRackRatio cannot satisfy single-machine registered routable prefix ingress"_ctv);
+    }
     return false;
   }
+
   return true;
 }
 
@@ -3701,6 +3728,7 @@ private:
   }
 
   bool statelessRetirementCompletionPending = false;
+  bool hotRetainedCompletionPending = false;
 
   bool setDeploymentRunning(void)
   {
@@ -3725,6 +3753,14 @@ private:
         return false;
       }
     }
+    if (!thisBrain->prepareHotRetainedSuccessorCompletion(this))
+    {
+      hotRetainedCompletionPending = true;
+      thisBrain->pushSpinApplicationProgressToMothership(
+          this, "waiting for durable Hot retained successor reconciliation"_ctv);
+      return false;
+    }
+    hotRetainedCompletionPending = false;
     if (!thisBrain->prepareStatelessDeploymentRetirement(this))
     {
       statelessRetirementCompletionPending = true;
@@ -3938,8 +3974,7 @@ private:
 
   uint32_t statefulFloorShardGroups(uint32_t baseMin, uint32_t baseMax) const
   {
-    if (!plan.isStateful || plan.stateful.neverShard ||
-        plan.config.applicationID == 2 || plan.config.applicationID == 5) return 0;
+    if (!plan.isStateful || plan.stateful.neverShard || prodigyNametagDatabaseApplication(plan.config.applicationID)) return 0;
     uint32_t groups = uint32_t((uint64_t(baseMin) + 2ull) / 3ull);
     // A partial group is not constructible, so the maximum wins over an
     // incompatible minimum at the next complete group.
@@ -3998,6 +4033,12 @@ private:
           return;
         }
         nShardGroups = std::max(nShardGroups, authoritativeGroups);
+      }
+      const uint32_t previousGroups = previous ? std::max(previous->nShardGroups, previous->recoveredStatefulShardGroupCount()) : 0;
+      if (!nametagRecoveredShardCardinalityValid(std::max(nShardGroups, previousGroups))) {
+        nShardGroups = nTargetBase = 0;
+        state = DeploymentState::failed;
+        return;
       }
       // Only a genuinely empty genesis can choose its final floor before any
       // server advertises ownership. Existing and authority-owned topologies
@@ -4065,6 +4106,13 @@ public:
       recovered = std::max(recovered, container->shardGroup + 1);
     }
     return recovered;
+  }
+
+  bool nametagRecoveredShardCardinalityValid(uint32_t proposedGroups) const
+  {
+    if (!prodigyNametagDatabaseApplication(plan.config.applicationID)) return true;
+    const uint32_t groups = std::max(proposedGroups, recoveredStatefulShardGroupCount());
+    return groups <= 1 || (thisBrain && thisBrain->historicalNametagRecoveryShardGroups(plan) >= groups);
   }
 
   using StatefulWorkerTopologyUpgradePhase = ::StatefulWorkerTopologyUpgradePhase;
@@ -4239,7 +4287,7 @@ public:
 
   void requestDeferredStatefulShardGrowth(uint32_t additionalShardGroups = 1)
   {
-    if (plan.isStateful == false || additionalShardGroups == 0)
+    if (plan.isStateful == false || additionalShardGroups == 0 || prodigyNametagDatabaseApplication(plan.config.applicationID))
     {
       return;
     }
@@ -4261,7 +4309,7 @@ public:
                                              uint32_t targetMemoryMB,
                                              uint32_t targetStorageMB)
   {
-    if (plan.isStateful == false || targetLogicalCores == 0)
+    if (plan.isStateful == false || targetLogicalCores == 0 || prodigyNametagDatabaseApplication(plan.config.applicationID))
     {
       return;
     }
@@ -4382,9 +4430,10 @@ public:
   bool admitApplicationDataAuthorityShard(uint32_t shardGroup)
   {
     StatefulDataAuthority desired;
-    if (!thisBrain || !plan.isStateful ||
+    if (!thisBrain || !plan.isStateful || plan.stateful.writerMode != StatefulWriterMode::localSingleWriter ||
         !thisBrain->desiredStatefulDataAuthority(plan.config.deploymentID(), desired, shardGroup) ||
-        desired.mode != StatefulDataAuthorityMode::catchupOnly || !thisBrain->statefulServingRecoveryReady()) return false;
+        desired.mode != StatefulDataAuthorityMode::catchupOnly || shardGroup >= desired.nShardGroups ||
+        nShardGroups > desired.nShardGroups || !thisBrain->statefulServingRecoveryReady()) return false;
     uint32_t materialized = 0;
     for (auto *container : containers)
       if (container && container->shardGroup == shardGroup) ++materialized;
@@ -4719,39 +4768,37 @@ private:
     rollback();
   }
 
-  ContainerView *constructOnMachine(Machine *machine, ApplicationLifetime lifetime, Vector<uint32_t> assignedGPUMemoryMBs = {}, Vector<AssignedGPUDevice> assignedGPUDevices = {}, uint128_t fixedUUID = 0)
+  ContainerView *constructOnMachine(Machine *machine, ApplicationLifetime lifetime,
+                                    Vector<uint32_t> assignedGPUMemoryMBs = {},
+                                    Vector<AssignedGPUDevice> assignedGPUDevices = {},
+                                    uint128_t fixedUUID = 0, uint8_t retainedFragment = 0)
   {
     // Fixed UUIDs are durable recovery/global-membership identities.  Unlike a
     // random collision, they cannot be adjusted: replacing a live view would
     // silently transfer its machine and readiness ownership to another
     // deployment in release builds.  Callers must treat rejection as a
     // preflight failure and retain the existing owner.
-    if (machine == nullptr || thisBrain == nullptr ||
-        (fixedUUID != 0 && thisBrain->containers.contains(fixedUUID)))
-    {
-      return nullptr;
+    if (machine == nullptr || thisBrain == nullptr) return nullptr;
+    if (retainedFragment && !fixedUUID) return nullptr;
+    const bool retainedSuccessor = fixedUUID && retainedFragment;
+    const uint128_t uuid = retainedSuccessor
+        ? thisBrain->allocateHotRetainedSuccessorUUID(plan, machine->uuid, fixedUUID, retainedFragment)
+        : thisBrain->allocateContainerUUID(fixedUUID);
+    if (!uuid) return nullptr;
+    if (retainedSuccessor) {
+      if (machine->usedContainerFragments.contains(retainedFragment)) return nullptr;
+      machine->usedContainerFragments.insert(retainedFragment);
     }
     ContainerView *container = new ContainerView();
     container->createdAtMs = Time::now<TimeResolution::ms>();
-    container->uuid = fixedUUID ? fixedUUID : Random::generateNumberWithNBits<128, uint128_t>();
-    // Brain indexes live containers by UUID.  A collision must not overwrite
-    // an earlier planned sibling: that collapses readiness accounting and can
-    // let a constructive stateful group appear as one member.  Normal random
-    // generation makes this branch vanishingly rare; advancing only on a
-    // collision also keeps deterministic/unit generators from aliasing work.
-    if (!fixedUUID)
-    {
-      while (container->uuid == 0 || thisBrain->containers.contains(container->uuid))
-      {
-        ++container->uuid;
-      }
-    }
+    container->uuid = uuid;
     container->state = ContainerState::planned;
     container->deploymentID = plan.config.deploymentID();
     container->applicationID = plan.config.applicationID;
     container->lifetime = lifetime;
     container->machine = machine;
     container->isStateful = plan.isStateful;
+    if (retainedSuccessor) container->fragment = retainedFragment;
     if (plan.config.type == ApplicationType::task)
     {
       container->taskAttemptNumber = thisBrain->nextTaskAttemptNumber(plan);
@@ -4764,6 +4811,88 @@ private:
     containers.insert(container);
 
     return container;
+  }
+
+  bool hotRetainedSuccessorTransition(ProdigyHotRetainedHandoff& observed) const
+  {
+    observed = {};
+    if (thisBrain == nullptr || previous == nullptr) return false;
+    ProdigyContainerRetirementJournal journal = {};
+    if (!thisBrain->containerAllocationJournal(journal)) return false;
+    DeploymentPlan normalizedSource = previous->plan;
+    DeploymentPlan normalizedSuccessor = plan;
+    String serializedSource = {};
+    String serializedSuccessor = {};
+    if (!BitseryEngine::serialize(serializedSource, normalizedSource) ||
+        !BitseryEngine::serialize(serializedSuccessor, normalizedSuccessor)) return false;
+    bool matched = false;
+    for (const auto& candidate : journal.hotRetainedHandoffs)
+    {
+      if (candidate.successorDeploymentID != plan.config.deploymentID()) continue;
+      if (matched || candidate.sourceDeploymentID != previous->plan.config.deploymentID() ||
+          (candidate.receipt.phase != ProdigyHotRetainedHandoffPhase::successorAdmitted &&
+           candidate.receipt.phase != ProdigyHotRetainedHandoffPhase::terminal) ||
+          prodigyHotRetainedCancellationFor(journal, candidate.operationUUID) ||
+          !prodigyHotRetainedHandoffValid(candidate) ||
+          !prodigyHotRetainedDiscoveryPlanMatches(serializedSource, candidate.sourceDeploymentID,
+              candidate.sourcePlanSHA256, candidate.sourceArtifactSHA256, candidate.sourceArtifactBytes) ||
+          !prodigyHotRetainedDiscoveryPlanMatches(serializedSuccessor, candidate.successorDeploymentID,
+              candidate.successorPlanSHA256, candidate.successorArtifactSHA256,
+              candidate.successorArtifactBytes)) return false;
+      observed = candidate;
+      matched = true;
+    }
+    return matched;
+  }
+
+  // Hot retained reservation is a completed control-plane decision, not a
+  // second scheduler. The ordinary constructor may consume only the exact
+  // current machine/UUID/fragment row; every other construction remains on
+  // the normal placement path.
+  bool hotRetainedSuccessorForMachine(Machine *machine, ProdigyHotRetainedHandoff& handoff,
+                                      ProdigyHotRetainedHandoffMember& member,
+                                      bool requireUnmaterialized = true) const
+  {
+    handoff = {};
+    member = {};
+    if (machine == nullptr || !hotRetainedSuccessorTransition(handoff) ||
+        handoff.receipt.phase != ProdigyHotRetainedHandoffPhase::successorAdmitted) return false;
+    const auto candidate = std::find_if(handoff.members.begin(), handoff.members.end(), [&](const auto& row) {
+      return row.machineUUID == machine->uuid;
+    });
+    if (candidate == handoff.members.end() || !candidate->successorContainerUUID ||
+        !candidate->successorFragment || machine->usedContainerFragments.contains(candidate->successorFragment) ||
+        (requireUnmaterialized && thisBrain->containers.contains(candidate->successorContainerUUID))) return false;
+    member = *candidate;
+    return true;
+  }
+
+  bool hotRetainedSuccessorRequired(void) const
+  {
+    ProdigyHotRetainedHandoff handoff = {};
+    return hotRetainedSuccessorTransition(handoff) &&
+        handoff.receipt.phase == ProdigyHotRetainedHandoffPhase::successorAdmitted;
+  }
+
+  bool hotRetainedSuccessorTransitionQualified(void) const
+  {
+    ProdigyHotRetainedHandoff handoff = {};
+    return hotRetainedSuccessorTransition(handoff);
+  }
+
+  bool hotRetainedSuccessorIdentityForContainer(Machine *machine, uint128_t containerUUID,
+                                                ProdigyHotRetainedHandoff& handoff,
+                                                ProdigyHotRetainedHandoffMember& member) const
+  {
+    handoff = {};
+    member = {};
+    if (machine == nullptr || !containerUUID || !hotRetainedSuccessorTransition(handoff)) return false;
+    const auto candidate = std::find_if(handoff.members.begin(), handoff.members.end(), [&](const auto& row) {
+      return row.machineUUID == machine->uuid && row.successorContainerUUID == containerUUID;
+    });
+    if (candidate == handoff.members.end()) return false;
+    member = *candidate;
+    return true;
   }
 
   static uint64_t generateTopologyUpgradeOperationID(void)
@@ -4919,7 +5048,8 @@ public:
         break;
       }
       if (selected == nullptr || !selected->claimContainerFragment(endpoint[15],thisBrain->globalSingleWriterMemberships(),
-          thisBrain->brainConfig.clusterUUID,plan.config.deploymentID(),member.containerUUID)) return incomplete();
+          thisBrain->brainConfig.clusterUUID,plan.config.deploymentID(),member.containerUUID,
+          thisBrain->containerFragmentReservations(selected->uuid))) return incomplete();
 
       Vector<uint32_t> gpuMemory = {};
       Vector<AssignedGPUDevice> gpuDevices = {};
@@ -5450,7 +5580,8 @@ public:
 
   bool restoreDeferredStatefulScaleIntent(const ProdigyDeferredStatefulScaleIntent& intent)
   {
-    if (intent.deploymentID != plan.config.deploymentID() || intent.applicationID != plan.config.applicationID)
+    if (intent.deploymentID != plan.config.deploymentID() || intent.applicationID != plan.config.applicationID ||
+        prodigyNametagDatabaseApplication(plan.config.applicationID))
     {
       return false;
     }
@@ -5543,6 +5674,7 @@ public:
     {
       return false;
     }
+    if (prodigyNametagDatabaseApplication(plan.config.applicationID)) return false;
 
     if (statefulDeferredScaleIntentPending() == false)
     {
@@ -6398,7 +6530,42 @@ private:
           }
           brain->replicateContainerRuntimeStateToFollowers(container);
           prodigyTraceContainerStage("brain-launch-dispatch", deferred.deploymentID, deferred.containerUUID);
-          if (deferred.retainedStorageRecoveryLaunch)
+          ProdigyHotRetainedHandoff hotHandoff = {};
+          ProdigyHotRetainedHandoffMember hotMember = {};
+          const bool retainedIdentity = hotRetainedSuccessorIdentityForContainer(
+              deferred.machine, deferred.containerUUID, hotHandoff, hotMember);
+          const bool hotSuccessor = retainedIdentity &&
+              hotHandoff.receipt.phase == ProdigyHotRetainedHandoffPhase::successorAdmitted &&
+              prodigyHotRetainedHandoffValid(hotHandoff) &&
+              deferred.launchPlan.fragment == hotMember.successorFragment;
+          if (retainedIdentity && !hotSuccessor)
+          {
+            failDurableContainerSpinPersistence(brain, deferred, container,
+                "Hot retained successor reservation is no longer exactly admitted"_ctv);
+            return;
+          }
+          if (hotSuccessor)
+          {
+            NeuronContainerBootstrap ordinary = {};
+            if (!BitseryEngine::deserializeSafe(deferred.bootstrap, ordinary) || ordinary.plan.uuid != deferred.containerUUID)
+            {
+              failDurableContainerSpinPersistence(brain, deferred, container,
+                  "Hot retained successor bootstrap no longer matches its durable reservation"_ctv);
+              return;
+            }
+            ProdigyHotRetainedSuccessorBootstrap wrapped = {};
+            wrapped.bootstrap = std::move(ordinary);
+            wrapped.handoff = std::move(hotHandoff);
+            String encoded = {};
+            if (!BitseryEngine::serialize(encoded, wrapped))
+            {
+              failDurableContainerSpinPersistence(brain, deferred, container,
+                  "Hot retained successor bootstrap serialization failed"_ctv);
+              return;
+            }
+            queueSend(deferred.machine, NeuronTopic::spinContainer, uint128_t(0), encoded);
+          }
+          else if (deferred.retainedStorageRecoveryLaunch)
           {
             queueSend(deferred.machine, NeuronTopic::spinContainer, deferred.replaceContainerUUID,
                       deferred.bootstrap, deferred.retainedSourceBootstrap);
@@ -6441,6 +6608,10 @@ private:
     if (isDecommissioning())
     {
       co_return; // if we're decommissoning we obviously aren't going to spin up more instances due to load
+    }
+    if (prodigyNametagDatabaseApplication(plan.config.applicationID)) {
+      lastScalerStates.clear();
+      co_return;
     }
 
     uint64_t queryTimeMs = Time::now<TimeResolution::ms>();
@@ -6878,6 +7049,7 @@ private:
 
       if (plan.isStateful)
       {
+        if (prodigyNametagDatabaseApplication(plan.config.applicationID)) co_return;
         baseDown = false;
         surgeDown = false;
 
@@ -7462,6 +7634,18 @@ private:
 
 public:
 
+  bool hotRetainedCompletionAwaitingAuthority(void) const
+  {
+    return hotRetainedCompletionPending;
+  }
+
+  void resumeHotRetainedCompletion()
+  {
+    if (!hotRetainedCompletionPending || state == DeploymentState::failed ||
+        nDeployed() < nTarget() || nHealthy() < nTarget()) return;
+    if (setDeploymentRunning()) thisBrain->spinApplicationFin(this);
+  }
+
   void resumeStatelessRetirementCompletion()
   {
     if (!statelessRetirementCompletionPending || state == DeploymentState::failed ||
@@ -7793,6 +7977,11 @@ public:
   void recoverAfterReboot(void)
   {
     if (thisBrain->deploymentLaunchFenced(plan.config.deploymentID())) return;
+    if (!nametagRecoveredShardCardinalityValid(std::max(nShardGroups,
+            thisBrain->desiredStatefulShardGroupCount(plan.config.deploymentID())))) {
+      state = DeploymentState::failed;
+      return;
+    }
     if (thisBrain != nullptr && thisBrain->statefulServingDecisionExists(plan.config.deploymentID()) &&
         !thisBrain->restoreStatefulServingDecision(this)) return;
     autoscaleTrace("deployment recovery inspect deploymentID=%llu state=%u containers=%llu topologyPhase=%u lockedGroups=%llu\n",
@@ -8096,18 +8285,47 @@ public:
 
   DeploymentWork *planStatefulConstruction(Machine *machine, uint32_t shardGroup, DataStrategy dataStrategy, Vector<uint32_t> assignedGPUMemoryMBs = {}, Vector<AssignedGPUDevice> assignedGPUDevices = {})
   {
-    ContainerView *container = constructOnMachine(machine, ApplicationLifetime::base, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
+    ProdigyHotRetainedHandoff handoff = {};
+    ProdigyHotRetainedHandoffMember member = {};
+    const bool retainedSuccessor = hotRetainedSuccessorForMachine(machine, handoff, member);
+    ContainerView *container = constructOnMachine(machine, ApplicationLifetime::base, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices),
+                                                   retainedSuccessor ? member.successorContainerUUID : 0,
+                                                   retainedSuccessor ? member.successorFragment : 0);
+    if (container == nullptr) return nullptr;
     container->shardGroup = shardGroup;
+    if (retainedSuccessor) container->fragment = member.successorFragment;
 
     containersByShardGroup.insert(container->shardGroup, container);
 
     return planStatefulConstruction(machine, container, dataStrategy);
   }
 
+  DeploymentWork *planHotRetainedStatefulConstruction(
+      Machine *machine, uint32_t shardGroup, const ProdigyHotRetainedHandoffMember& member,
+      Vector<uint32_t> assignedGPUMemoryMBs = {}, Vector<AssignedGPUDevice> assignedGPUDevices = {})
+  {
+    if (machine == nullptr || member.machineUUID != machine->uuid || !member.successorContainerUUID ||
+        !member.successorFragment) return nullptr;
+    ContainerView *container = constructOnMachine(
+        machine, ApplicationLifetime::base, std::move(assignedGPUMemoryMBs),
+        std::move(assignedGPUDevices), member.successorContainerUUID, member.successorFragment);
+    if (container == nullptr) return nullptr;
+    container->shardGroup = shardGroup;
+    containersByShardGroup.insert(container->shardGroup, container);
+    return planStatefulConstruction(machine, container, DataStrategy::genesis);
+  }
+
   DeploymentWork *planStatefulConstruction(Machine *machine, uint32_t shardGroup, uint32_t topologyEpoch, DataStrategy dataStrategy, Vector<uint32_t> assignedGPUMemoryMBs = {}, Vector<AssignedGPUDevice> assignedGPUDevices = {})
   {
-    ContainerView *container = constructOnMachine(machine, ApplicationLifetime::base, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
+    ProdigyHotRetainedHandoff handoff = {};
+    ProdigyHotRetainedHandoffMember member = {};
+    const bool retainedSuccessor = hotRetainedSuccessorForMachine(machine, handoff, member);
+    ContainerView *container = constructOnMachine(machine, ApplicationLifetime::base, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices),
+                                                   retainedSuccessor ? member.successorContainerUUID : 0,
+                                                   retainedSuccessor ? member.successorFragment : 0);
+    if (container == nullptr) return nullptr;
     container->shardGroup = shardGroup;
+    if (retainedSuccessor) container->fragment = member.successorFragment;
     configureStatefulPlacement(container, topologyEpoch);
 
     containersByShardGroup.insert(container->shardGroup, container);
@@ -8246,7 +8464,8 @@ public:
     }
   }
 
-  void scheduleConstructionDestruction(DeploymentWork *cwork, DeploymentWork *dwork)
+  void scheduleConstructionDestruction(
+      DeploymentWork *cwork, DeploymentWork *dwork, bool forceConstructive = false)
   {
     if (dwork)
     {
@@ -8272,7 +8491,7 @@ public:
         }
       };
 
-      if (plan.moveConstructively)
+      if (plan.moveConstructively || forceConstructive)
       {
         assignNext(cwork, dwork);
         assignPrev(dwork, cwork);
@@ -9239,45 +9458,8 @@ public:
       return 0;
     };
 
-    for (const Wormhole& wormhole : deployment->plan.wormholes)
-    {
-      if (wormhole.source != ExternalAddressSource::registeredRoutablePrefix)
-      {
-        continue;
-      }
-
-      const DistributableExternalSubnet *registered = findRegisteredRoutablePrefix(
-          thisBrain->brainConfig.distributableExternalSubnets,
-          wormhole.routablePrefixUUID);
-      if (registered == nullptr)
-      {
-        return logWormholeReject("registered-routable-prefix-missing");
-      }
-
-      if (registered->ingressScope != RoutableIngressScope::singleMachine)
-      {
-        continue;
-      }
-
-      if (registered->machineUUID == 0)
-      {
-        return logWormholeReject("registered-routable-prefix-machine-missing");
-      }
-
-      if (requiredWormholeMachineUUID == 0)
-      {
-        requiredWormholeMachineUUID = registered->machineUUID;
-      }
-      else if (requiredWormholeMachineUUID != registered->machineUUID)
-      {
-        return logWormholeReject("registered-routable-prefix-machine-conflict");
-      }
-
-      if (requiredWormholeMachineUUID != machine->uuid)
-      {
-        return logWormholeReject("registered-routable-prefix-machine-mismatch");
-      }
-    }
+    if (const char* failure = registeredWormholePlacementRejection(deployment->plan, machine, requiredWormholeMachineUUID))
+      return logWormholeReject(failure);
 
     uint128_t requiredWhiteholeMachineUUID = 0;
     auto logWhiteholeReject = [&](const char *reason) -> uint32_t {
@@ -9383,53 +9565,36 @@ public:
     return fit;
   }
 
+  static const char* registeredWormholePlacementRejection(const DeploymentPlan& plan, Machine *backend,
+                                                          uint128_t& ingressOwner)
+  {
+    ingressOwner = 0;
+    if (plan.wormholes.empty()) return nullptr;
+    ProdigyRegisteredWormholePlacement ingress = {};
+    if (!thisBrain || !prodigyResolveRegisteredWormholePlacement(
+                         plan, thisBrain->brainConfig.distributableExternalSubnets, ingress))
+      return "registered-routable-prefix-authority-invalid";
+    ingressOwner = ingress.owner;
+    if (!ingress.owner || ingress.owner == backend->uuid) return nullptr;
+    if (!ingress.routed) return "registered-routable-prefix-machine-mismatch";
+    Machine *owner = nullptr;
+    for (Machine *candidate : thisBrain->machines)
+    {
+      if (!candidate || candidate->uuid != ingress.owner) continue;
+      if (owner) return "registered-routable-prefix-owner-ambiguous";
+      owner = candidate;
+    }
+    if (!prodigyMachineReadyForScheduling(owner)) return "registered-routable-prefix-owner-unavailable";
+    if (!thisBrain->hasSwitchboardWormholeForwardingPath(owner, backend))
+      return "registered-routable-prefix-forwarding-unavailable";
+    return nullptr;
+  }
+
   static bool machineSatisfiesExternalPlacementForDeployment(ApplicationDeployment *deployment, Machine *machine)
   {
-    if (deployment == nullptr || machine == nullptr)
-    {
-      return false;
-    }
-
-    uint128_t requiredWormholeMachineUUID = 0;
-    for (const Wormhole& wormhole : deployment->plan.wormholes)
-    {
-      if (wormhole.source != ExternalAddressSource::registeredRoutablePrefix)
-      {
-        continue;
-      }
-
-      const DistributableExternalSubnet *registered = findRegisteredRoutablePrefix(
-          thisBrain->brainConfig.distributableExternalSubnets,
-          wormhole.routablePrefixUUID);
-      if (registered == nullptr)
-      {
-        return false;
-      }
-
-      if (registered->ingressScope != RoutableIngressScope::singleMachine)
-      {
-        continue;
-      }
-
-      if (registered->machineUUID == 0)
-      {
-        return false;
-      }
-
-      if (requiredWormholeMachineUUID == 0)
-      {
-        requiredWormholeMachineUUID = registered->machineUUID;
-      }
-      else if (requiredWormholeMachineUUID != registered->machineUUID)
-      {
-        return false;
-      }
-
-      if (requiredWormholeMachineUUID != machine->uuid)
-      {
-        return false;
-      }
-    }
+    if (!deployment || !machine) return false;
+    uint128_t ingressOwner = 0;
+    if (registeredWormholePlacementRejection(deployment->plan, machine, ingressOwner)) return false;
 
     for (const Whitehole& whiteholeTemplate : deployment->plan.whiteholes)
     {
@@ -10163,6 +10328,7 @@ public:
       shardTimer.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
       Ring::queueTimeout(&shardTimer);
     }
+    resumeHotRetainedSourceRetirement(container);
   }
 
   void containerIsRuntimeReady(ContainerView *container)
@@ -10185,6 +10351,7 @@ public:
     }
 
     commitStatefulWorkerTopologyUpgradeCutover();
+    resumeHotRetainedSourceRetirement(container);
   }
 
   bool hasUnsentStatefulServingLaunch(uint128_t uuid, uint128_t machineUUID) const
@@ -11110,7 +11277,27 @@ public:
             container->state = ContainerState::scheduled;
             container->remainingSubscriberCapacity = plan.minimumSubscriberCapacity;
 
-            if (container->requiredGlobalSingleWriterMeshAddress)
+            ProdigyHotRetainedHandoff hotHandoff = {};
+            ProdigyHotRetainedHandoffMember hotMember = {};
+            const bool retainedIdentity = hotRetainedSuccessorIdentityForContainer(
+                machine, container->uuid, hotHandoff, hotMember);
+            const bool hotSuccessor = retainedIdentity &&
+                hotHandoff.receipt.phase == ProdigyHotRetainedHandoffPhase::successorAdmitted &&
+                prodigyHotRetainedHandoffValid(hotHandoff);
+            if (retainedIdentity && !hotSuccessor)
+            {
+              basics_log("Hot retained successor reservation is no longer exactly admitted\n");
+              return;
+            }
+            if (hotSuccessor)
+            {
+              if (container->fragment != hotMember.successorFragment)
+              {
+                basics_log("Hot retained successor fragment no longer matches its durable reservation\n");
+                return;
+              }
+            }
+            else if (container->requiredGlobalSingleWriterMeshAddress)
             {
               const uint8_t *expected = reinterpret_cast<const uint8_t *>(&container->requiredGlobalSingleWriterMeshAddress);
               const uint8_t *prefix = container_network_subnet6.value;
@@ -11125,7 +11312,8 @@ public:
                 return;
               }
             }
-            else container->fragment = machine->getContainerFragment(thisBrain->globalSingleWriterMemberships(),thisBrain->brainConfig.clusterUUID);
+            else container->fragment = machine->getContainerFragment(thisBrain->globalSingleWriterMemberships(),
+                thisBrain->brainConfig.clusterUUID, thisBrain->containerFragmentReservations(machine->uuid));
             if (container->fragment == 0)
             {
               basics_log("container fragment allocation returned reserved fragment zero\n");
@@ -11326,12 +11514,25 @@ public:
             ApplicationDeployment *destructionOwner = containerDeploymentOwner(container);
 
             container->destructionWaiterDeploymentID = plan.config.deploymentID();
-            destructionOwner->destructContainer(container, false);
-
-            queueSend(machine, NeuronTopic::killContainer, container->uuid);
-
-            waitingOnContainers.insert_or_assign(container, ContainerState::destroyed);
-            container->plannedWork = nullptr;
+            if (container->applicationID == 6 && destructionOwner->plan.config.type == ApplicationType::stateless &&
+                destructionOwner->next && destructionOwner->state == DeploymentState::decommissioning &&
+                std::any_of(container->wormholes.begin(), container->wormholes.end(),
+                    [](const Wormhole& w) { return w.layer4 == IPPROTO_TCP; }))
+            {
+              // Keep placement, pairings, ports and the exact process alive until
+              // every router has withdrawn new admissions and the owner exits.
+              waitingOnContainers.insert_or_assign(container, ContainerState::destroyed);
+              container->plannedWork = nullptr;
+              container->replacementTCPDrain = destructionOwner->next->plan.config.deploymentID();
+              thisBrain->sendNeuronOpenSwitchboardWormholes(container, container->wormholes);
+            }
+            else
+            {
+              destructionOwner->destructContainer(container, false);
+              queueSend(machine, NeuronTopic::killContainer, container->uuid);
+              waitingOnContainers.insert_or_assign(container, ContainerState::destroyed);
+              container->plannedWork = nullptr;
+            }
 
             break;
           }
@@ -11553,6 +11754,7 @@ public:
         plan.config.applicationID != previous->plan.config.applicationID ||
         plan.config.versionID == previous->plan.config.versionID ||
         materializedStatefulRecoveryOwnsTransition || hasRetainedStorageRecoverySource ||
+        hotRetainedSuccessorTransitionQualified() ||
         statefulWorkerTopologyUpgradePending || previous->statefulWorkerTopologyUpgradePending ||
         operatorCancellationOwnsTransition || previous->operatorCancellationOwnsTransition)
     {
@@ -11585,6 +11787,195 @@ public:
                                   routineStatefulHandoffFailure(), generateReport());
     }
     return true;
+  }
+
+  // An admitted Hot handoff already owns all three placement identities. This
+  // is deliberately a narrow replayable planner: it either consumes those
+  // exact rows or holds the transition for a later authenticated inventory.
+  // It never asks generic placement to invent a fourth identity.
+  bool architectHotRetainedSuccessor(bool onlyMeasure)
+  {
+    ProdigyHotRetainedHandoff handoff = {};
+    if (!hotRetainedSuccessorTransition(handoff) ||
+        handoff.receipt.phase != ProdigyHotRetainedHandoffPhase::successorAdmitted) return false;
+
+    auto hold = [&](const char *reason) -> bool {
+      basics_log("Hot retained successor planning held deploymentID=%llu reason=%s\n",
+                 (unsigned long long)plan.config.deploymentID(), reason ? reason : "unknown");
+      return true;
+    };
+
+    // This storage import restores a fixed three-member local-single-writer
+    // Hot cohort. Runtime rollover of serving all-masters cohorts does not
+    // stop or import their application stores through this planner.
+    // Whole-GPU ownership cannot be constructively transferred while the old
+    // ContainerView still owns the device, so reject such a plan until that is
+    // represented by the authority protocol rather than double-advertising it.
+    if (!plan.isStateful || plan.config.applicationID != 3 ||
+        plan.stateful.writerMode != StatefulWriterMode::localSingleWriter ||
+        nShardGroups != 1 || desiredReplicaCountForShardGroup(0) != handoff.members.size() ||
+        applicationRequiredWholeGPUs(plan.config) != 0)
+      return hold("storage import requires a fixed local-single-writer Hot cohort");
+
+    enum class Action : uint8_t {
+      none,
+      construct,
+      resumeConstruct,
+      retireSource
+    };
+    struct Placement {
+      ProdigyHotRetainedHandoffMember member = {};
+      Machine *machine = nullptr;
+      ContainerView *source = nullptr;
+      ContainerView *target = nullptr;
+      Action action = Action::none;
+    };
+
+    Vector<Placement> placements = {};
+    placements.reserve(handoff.members.size());
+    bytell_hash_set<ContainerView *> exactSources = {};
+    bytell_hash_set<ContainerView *> exactTargets = {};
+
+    for (const auto& member : handoff.members)
+    {
+      Placement placement = {};
+      placement.member = member;
+      auto machineIt = std::find_if(thisBrain->machines.begin(), thisBrain->machines.end(), [&](Machine *candidate) {
+        return candidate != nullptr && candidate->uuid == member.machineUUID;
+      });
+      if (machineIt == thisBrain->machines.end()) return hold("admitted machine is absent");
+      placement.machine = *machineIt;
+
+      auto sourceIt = std::find_if(previous->containers.begin(), previous->containers.end(), [&](ContainerView *candidate) {
+        return candidate != nullptr && candidate->uuid == member.sourceContainerUUID;
+      });
+      if (sourceIt != previous->containers.end())
+      {
+        placement.source = *sourceIt;
+        if (placement.source->deploymentID != handoff.sourceDeploymentID ||
+            placement.source->applicationID != plan.config.applicationID ||
+            !placement.source->isStateful || placement.source->machine != placement.machine ||
+            placement.source->shardGroup != 0 ||
+            placement.source->state == ContainerState::destroying ||
+            placement.source->state == ContainerState::destroyed)
+          return hold("source row no longer matches admitted identity");
+        auto globalSource = thisBrain->containers.find(member.sourceContainerUUID);
+        if (globalSource == thisBrain->containers.end() || globalSource->second != placement.source)
+          return hold("source row is absent from canonical inventory");
+        exactSources.insert(placement.source);
+      }
+
+      auto globalTarget = thisBrain->containers.find(member.successorContainerUUID);
+      if (globalTarget != thisBrain->containers.end())
+      {
+        placement.target = globalTarget->second;
+        if (placement.target == nullptr || !containers.contains(placement.target) ||
+            placement.target->deploymentID != handoff.successorDeploymentID ||
+            placement.target->applicationID != plan.config.applicationID ||
+            !placement.target->isStateful || placement.target->machine != placement.machine ||
+            placement.target->shardGroup != 0 || placement.target->fragment != member.successorFragment ||
+            !placement.machine->usedContainerFragments.contains(member.successorFragment) ||
+            placement.target->state == ContainerState::none ||
+            placement.target->state == ContainerState::aboutToDestroy ||
+            placement.target->state == ContainerState::destroying ||
+            placement.target->state == ContainerState::destroyed)
+          return hold("successor row no longer matches admitted identity");
+        exactTargets.insert(placement.target);
+      }
+
+      if (placement.source == nullptr && placement.target == nullptr)
+        return hold("neither side of an admitted row is materialized");
+
+      if (placement.source && placement.source->plannedWork)
+      {
+        // An active or restored linked operation remains the sole lifecycle
+        // owner. Replanning it would make two destructors race for the source.
+        placement.action = Action::none;
+      }
+      else if (placement.target == nullptr)
+      {
+        if (!prodigyMachineReadyForScheduling(placement.machine) ||
+            placement.machine->usedContainerFragments.contains(member.successorFragment))
+          return hold("admitted machine is not ready for exact construction");
+        MachineResourcesDelta credited = {};
+        prodigyApplyPlannedMachineScalarDelta(credited, previous->plan.config, -1);
+        prodigyAppendGPUMemoryMBs(credited.gpuMemoryMBs, placement.source->assignedGPUMemoryMBs);
+        prodigyAppendAssignedGPUDevices(credited.gpuDevices, placement.source->assignedGPUDevices);
+        if (nFitOnMachine(this, placement.machine, 1, credited) == 0)
+          return hold("exact successor does not fit with predecessor credit");
+        placement.action = Action::construct;
+      }
+      else if (placement.target->state == ContainerState::planned &&
+               placement.target->plannedWork == nullptr)
+      {
+        if (!prodigyMachineReadyForScheduling(placement.machine))
+          return hold("recovered planned successor machine is not ready");
+        placement.action = Action::resumeConstruct;
+      }
+      else if (placement.target->state == ContainerState::healthy && placement.target->runtimeReady &&
+               placement.source != nullptr)
+      {
+        if (!prodigyMachineReadyForScheduling(placement.machine))
+          return hold("healthy successor source machine is not ready for retirement");
+        placement.action = Action::retireSource;
+      }
+
+      placements.push_back(std::move(placement));
+    }
+
+    for (ContainerView *source : previous->containers)
+      if (source != nullptr && source->state != ContainerState::destroyed && !exactSources.contains(source))
+        return hold("predecessor contains an unadmitted container");
+    for (ContainerView *target : containers)
+      if (target != nullptr && target->state != ContainerState::destroyed && !exactTargets.contains(target))
+        return hold("successor contains an unadmitted container");
+
+    if (onlyMeasure)
+    {
+      for (const Placement& placement : placements)
+        if (placement.action == Action::construct) ++nDeployedBase;
+      return true;
+    }
+
+    for (Placement& placement : placements)
+    {
+      if (placement.action == Action::none) continue;
+      if (placement.action == Action::retireSource)
+      {
+        toSchedule.push_back(planStatefulDestruction(placement.source));
+        continue;
+      }
+
+      DeploymentWork *cwork = nullptr;
+      if (placement.action == Action::resumeConstruct)
+      {
+        cwork = planStatefulConstruction(placement.machine, placement.target, DataStrategy::genesis);
+      }
+      else
+      {
+        cwork = planHotRetainedStatefulConstruction(
+            placement.machine, 0, placement.member, {}, {});
+        if (cwork == nullptr) return hold("exact successor identity allocation failed");
+        placement.target = cwork->getBase()->container;
+        prodigyDebitMachineScalarResources(placement.machine, plan.config, 1);
+        ++nDeployedBase;
+        ++countPerMachine[placement.machine];
+        ++countPerRack[placement.machine->rack];
+        racksByShardGroup[0].insert(placement.machine->rack);
+      }
+
+      DeploymentWork *dwork = placement.source ? planStatefulDestruction(placement.source) : nullptr;
+      scheduleConstructionDestruction(cwork, dwork, true);
+    }
+    return true;
+  }
+
+  void resumeHotRetainedSourceRetirement(ContainerView *target)
+  {
+    if (target == nullptr || target->state != ContainerState::healthy || !target->runtimeReady ||
+        state != DeploymentState::deploying || schedulingStack.execution != nullptr ||
+        !toSchedule.empty()) return;
+    if (architectHotRetainedSuccessor(false) && !toSchedule.empty()) schedule(nullptr);
   }
 
   // map over machines, including potential compactions
@@ -11631,7 +12022,8 @@ public:
           Machine* selected = nullptr;
           for (Machine* machine : thisBrain->machines) {
             if (!prodigyMachineReadyForScheduling(machine) || !machine->containerFragmentAvailable(endpoint[15],
-                thisBrain->globalSingleWriterMemberships(),thisBrain->brainConfig.clusterUUID,plan.config.deploymentID(),member.containerUUID) ||
+                thisBrain->globalSingleWriterMemberships(),thisBrain->brainConfig.clusterUUID,plan.config.deploymentID(),member.containerUUID,
+                thisBrain->containerFragmentReservations(machine->uuid)) ||
                 endpoint[11] != thisBrain->brainConfig.datacenterFragment ||
                 endpoint[12] != uint8_t(machine->fragment >> 16) || endpoint[13] != uint8_t(machine->fragment >> 8) ||
                 endpoint[14] != uint8_t(machine->fragment) || nFitOnMachine(this, machine, 1, deltas[machine]) == 0) continue;
@@ -11678,6 +12070,11 @@ public:
                         unsigned(nHealthy()), unsigned(previous ? previous->containers.size() : 0));
 #endif
     }
+
+    // Once authority admits a retained Hot cohort, this exact planner owns the
+    // whole transition, including partial controller replay. Never fall through
+    // into generic update-in-place, placement, or predecessor selection.
+    if (architectHotRetainedSuccessor(onlyMeasure)) co_return;
 
     auto replacementFit = [&](ContainerView *container, const MachineResourcesDelta& existing, MachineResourcesDelta& credited) -> uint32_t {
       if (previous == nullptr || container == nullptr || container->machine == nullptr ||
@@ -11985,6 +12382,18 @@ public:
           if (prodigyMachineReadyForScheduling(machine) == false)
           {
             continue;
+          }
+          // An admitted retained successor has already committed all three
+          // target rows. Do not let generic placement consume a different
+          // machine while that exact durable handoff remains pending.
+          if (hotRetainedSuccessorRequired())
+          {
+            ProdigyHotRetainedHandoff handoff = {};
+            ProdigyHotRetainedHandoffMember member = {};
+            if (!hotRetainedSuccessorForMachine(machine, handoff, member))
+            {
+              continue;
+            }
           }
           if (machine->lifetime == MachineLifetime::spot)
           {

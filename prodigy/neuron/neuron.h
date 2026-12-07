@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <services/debug.h>
 #include <chrono>
@@ -17,6 +18,8 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
+#include <sys/statfs.h>
+#include <linux/magic.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -47,7 +50,11 @@
 #include <prodigy/neuron/private.tunnel.bgp.runtime.h>
 #include <prodigy/neuron/masque.gateway.launch.h>
 #include <prodigy/neuron/containers.h>
+#include <prodigy/hot.retained.control.h>
+#include <prodigy/neuron/primary.balancer.handoff.h>
+#include <prodigy/neuron/worker.bundle.exec.carrier.h>
 #include <prodigy/bundle.artifact.h>
+#include <prodigy/bundle.upgrade.h>
 #include <prodigy/artifact.io.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/machine.hardware.h>
@@ -66,12 +73,29 @@
 #include <prodigy/additional.ingress.h>
 #include <prodigy/wire.h>
 
+struct ProdigyWorkerStagedRuntimeBPF {
+  String sourceBundleSHA256;
+  String targetContractSHA256;
+  ProdigyRuntimeBPFDelta delta;
+};
+
 class NeuronBrainControlStream : public RingInterface, public ProdigyArtifactStream {
 public:
 
   bool connected = false;
   bool initialMachineHardwareProfileQueued = false;
   bool transitionAfterBundleAck = false;
+  String durableWorkerBundleStageSHA256;
+  String durableWorkerBundleStageExecutableSHA256;
+  ProdigyWorkerStagedRuntimeBPF durableWorkerStagedRuntimeBPF;
+  bool isolatedTestRuntime = false;
+  bool workerBundleTransitionAdvertised = false;
+  bool workerBundleResetSolicitationAnswered = false;
+  bool closeAfterWorkerBundleResetFailure = false;
+  uint64_t pendingWorkerBundleResetSequence = 0;
+  uint64_t acceptedWorkerBundleResetSequence = 0;
+  ProdigyBoundWorkerSwitchboardReset acceptedWorkerBundleResetProof;
+  uint64_t pendingWorkerBundleRetirementSequence = 0;
   bool transportLifecycleCandidate = false;
   bool closeAfterTransportLifecycleAck = false;
   bool commandsRejected = false;
@@ -84,6 +108,17 @@ public:
     connected = false;
     initialMachineHardwareProfileQueued = false;
     transitionAfterBundleAck = false;
+    durableWorkerBundleStageSHA256.clear();
+    durableWorkerBundleStageExecutableSHA256.clear();
+    durableWorkerStagedRuntimeBPF = {};
+    isolatedTestRuntime = false;
+    workerBundleTransitionAdvertised = false;
+    workerBundleResetSolicitationAnswered = false;
+    closeAfterWorkerBundleResetFailure = false;
+    pendingWorkerBundleResetSequence = 0;
+    acceptedWorkerBundleResetSequence = 0;
+    acceptedWorkerBundleResetProof = {};
+    pendingWorkerBundleRetirementSequence = 0;
     transportLifecycleCandidate = false;
     closeAfterTransportLifecycleAck = false;
     commandsRejected = false;
@@ -416,6 +451,11 @@ protected:
     String bundle = {};
     String expectedDigest = {};
     String actualDigest = {};
+    String approvedExecutableSHA256;
+    uint128_t workerExecClusterUUID = 0;
+    String workerInstalledBundlePath;
+    ProdigyWorkerStagedRuntimeBPF workerRuntimeBPF;
+    bool verifyWorkerRuntimeBPF = false;
     String failure = {};
     ProdigyPreparedBundleArtifact prepared = {};
     bool durable = false;
@@ -602,6 +642,197 @@ protected:
   String installedBundleDigest = {};
   bool installedBundleDigestReady = false;
   bool installedBundleDigestInFlight = false;
+  ProdigyWorkerBundleTransitionBinding validatedWorkerBundleTransition;
+  ProdigyWorkerBundleTransitionBinding refusedWorkerBundlePreparation;
+  uint128_t acceptedWorkerBundleTransitionOperationID = 0;
+  uint64_t validatedWorkerBundleTransitionIOGeneration = 0;
+
+  struct WorkerExecEndpointProof {
+    Switchboard::RetainedWormholeEndpoint endpoint;
+    CrossClusterMasqueGatewayReadinessListener::PeerIdentity process;
+    uint64_t cgroupDevice = 0, cgroupInode = 0;
+    uint64_t deploymentID = 0;
+    String containerArtifactSHA256;
+
+    template <typename S>
+    friend void serialize(S&& serializer, WorkerExecEndpointProof& proof)
+    {
+      serializer.object(proof.endpoint);
+      serializer.value4b(proof.process.pid);
+      serializer.value8b(proof.process.startTime);
+      serializer.text1b(proof.process.cgroupLeaf, 511);
+      serializer.value8b(proof.process.netnsDevice);
+      serializer.value8b(proof.process.netnsInode);
+      serializer.value8b(proof.cgroupDevice);
+      serializer.value8b(proof.cgroupInode);
+      serializer.value8b(proof.deploymentID);
+      serializer.text1b(proof.containerArtifactSHA256, 64);
+    }
+  };
+
+  struct WorkerExecSnapshot {
+    static constexpr uint8_t legacyVersion = 4;
+    static constexpr uint8_t version = 5;
+    uint8_t protocolVersion = version;
+    ProdigyWorkerBundleTransitionBinding binding;
+    uint128_t workerUUID = 0;
+    pid_t pid = -1;
+    uint64_t startTime = 0;
+    String bootID;
+    String sourceExecutableSHA256;
+    String targetExecutableSHA256;
+    Vector<WorkerExecEndpointProof> endpoints;
+    Vector<Switchboard::RetainedWormholeEndpoint> replicatedEndpoints;
+    String predecessorStageRoot;
+    uint64_t predecessorDevice = 0;
+    uint64_t predecessorInode = 0;
+
+    template <typename S>
+    friend void serialize(S&& serializer, WorkerExecSnapshot& snapshot)
+    {
+      serializer.value1b(snapshot.protocolVersion);
+      serializer.object(snapshot.binding);
+      serializer.value16b(snapshot.workerUUID);
+      serializer.value4b(snapshot.pid);
+      serializer.value8b(snapshot.startTime);
+      serializer.text1b(snapshot.bootID, 36);
+      serializer.text1b(snapshot.sourceExecutableSHA256, 64);
+      serializer.text1b(snapshot.targetExecutableSHA256, 64);
+      serializer.container(snapshot.endpoints, size_t(SwitchboardWormholeDesiredState::maximumWormholes),
+          [](auto& rowSerializer, auto& endpoint) { rowSerializer.object(endpoint); });
+      serializer.container(snapshot.replicatedEndpoints, size_t(SwitchboardWormholeDesiredState::maximumWormholes),
+          [](auto& rowSerializer, auto& endpoint) { rowSerializer.object(endpoint); });
+      if (snapshot.protocolVersion >= version)
+      {
+        serializer.text1b(snapshot.predecessorStageRoot, PATH_MAX - 1);
+        serializer.value8b(snapshot.predecessorDevice);
+        serializer.value8b(snapshot.predecessorInode);
+      }
+    }
+  };
+
+  static inline String pendingInheritedWorkerExecCarrier;
+  std::optional<WorkerExecSnapshot> inheritedWorkerExecSnapshot;
+  // Observation only: retired rows may verify an existing attachment on a new
+  // authenticated stream, but cannot reopen an endpoint or retire a root.
+  std::optional<WorkerExecSnapshot> retiredWorkerExecEvidence;
+  bytell_hash_set<uint128_t> inheritedWorkerExecEndpointsTaken;
+  bytell_hash_set<uint32_t> inheritedWorkerReplicatedOwnersTaken;
+  // The carrier itself is intentionally one-shot, but a completed local
+  // retirement must survive a lost result frame on a replacement control
+  // stream. This in-process tombstone is bound to the exact process identity
+  // that consumed the carrier; it naturally disappears on exec or exit.
+  ProdigyWorkerBundleTransitionBinding retiredWorkerBundleBinding;
+  uint64_t retiredWorkerBundleSequence = 0;
+  bool retiredWorkerBundleResumedSource = false;
+  pid_t retiredWorkerBundlePID = -1;
+  uint64_t retiredWorkerBundleStartTime = 0;
+  String retiredWorkerBundleBootID;
+  ProdigyBundleArtifactFD workerExecCarrierFD;
+  String workerExecCarrierMemo;
+  String workerExecSourceExecutableSHA256;
+  bool inheritedWorkerExecResumedSource = false;
+  std::shared_ptr<ProdigyPreparedBundleInstall> workerExecInstall;
+  ProdigyBundleArtifactFD workerExecSourceExecutable;
+  ProdigyBundleArtifactFD workerExecTargetExecutable;
+  String workerExecBinaryPath;
+  Vector<char *> workerExecArguments;
+  std::vector<std::string> workerExecEnvironment;
+  std::vector<char *> workerExecEnvironmentPointers;
+  bool workerExecResumeSource = false;
+  bool workerExecForceTargetExecFailure = false;
+
+  enum class WorkerExecFault : uint8_t { none, lateRevocation, targetExecFailed };
+
+  // This is intentionally not a general fault interface.  The disposable VDC
+  // provider writes one exact descriptor and the protected worker transition
+  // consumes it only after every ordinary exec-quiescence owner has drained.
+  static bool parseWorkerExecFaultDescriptor(const String& value, uint128_t expectedCluster,
+                                             uint128_t expectedWorker, uint32_t expectedMachineIndex,
+                                             const ProdigyWorkerBundleTransitionBinding& binding,
+                                             WorkerExecFault& fault)
+  {
+    fault = WorkerExecFault::none;
+    std::array<String, 8> fields = {};
+    const std::string_view descriptor(reinterpret_cast<const char *>(value.data()), value.size());
+    size_t begin = 0;
+    for (size_t index = 0; index < fields.size(); ++index)
+    {
+      const size_t end = descriptor.find('|', begin);
+      if (index + 1 == fields.size())
+      {
+        if (end != std::string_view::npos || begin >= descriptor.size() || descriptor.back() != '\n') return false;
+        fields[index].assign(descriptor.data() + begin, descriptor.size() - begin - 1);
+      }
+      else
+      {
+        if (end == std::string_view::npos) return false;
+        fields[index].assign(descriptor.data() + begin, end - begin);
+        begin = end + 1;
+      }
+    }
+    auto parseIndex = [](const String& text, uint64_t& number) {
+      number = 0;
+      if (text.empty()) return false;
+      for (const char byte : text) {
+        if (byte < '0' || byte > '9' || number > (UINT32_MAX - uint64_t(byte - '0')) / 10) return false;
+        number = number * 10 + uint64_t(byte - '0');
+      }
+      return true;
+    };
+    uint64_t machineIndex = 0;
+    const uint128_t cluster = String::numberFromHexString<uint128_t>(fields[2]);
+    const uint128_t worker = String::numberFromHexString<uint128_t>(fields[3]);
+    const uint128_t operation = String::numberFromHexString<uint128_t>(fields[5]);
+    if (fields[0] != "v1"_ctv || !parseIndex(fields[4], machineIndex) ||
+        cluster != expectedCluster || worker != expectedWorker || machineIndex != expectedMachineIndex ||
+        operation != binding.operationID || fields[6] != binding.sourceBundleSHA256 ||
+        fields[7] != binding.targetBundleSHA256 || !prodigyIsSHA256HexDigest(fields[6]) ||
+        !prodigyIsSHA256HexDigest(fields[7])) return false;
+    if (fields[1] == "late-revocation"_ctv) fault = WorkerExecFault::lateRevocation;
+    else if (fields[1] == "target-exec-failed"_ctv) fault = WorkerExecFault::targetExecFailed;
+    else return false;
+    return true;
+  }
+
+  static WorkerExecFault takeWorkerExecFaultDescriptor(const char *path, uint128_t clusterUUID,
+                                                       uint128_t workerUUID, uint32_t machineIndex,
+                                                       const ProdigyWorkerBundleTransitionBinding& binding)
+  {
+    int fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return WorkerExecFault::none;
+    struct stat state = {};
+    String descriptor;
+    char bytes[512];
+    ssize_t count = ::read(fd, bytes, sizeof(bytes));
+    const bool readable = ::fstat(fd, &state) == 0 && S_ISREG(state.st_mode) && state.st_nlink == 1 &&
+        state.st_size > 0 && state.st_size < off_t(sizeof(bytes)) && count == state.st_size;
+    if (readable) descriptor.append(bytes, size_t(count));
+    ::close(fd);
+    WorkerExecFault fault = WorkerExecFault::none;
+    if (!readable || !parseWorkerExecFaultDescriptor(descriptor, clusterUUID, workerUUID, machineIndex, binding, fault))
+      return WorkerExecFault::none;
+    // unlink after exact validation makes a rejected/stale descriptor inert and
+    // makes a valid descriptor unrepeatable even if this process re-enters.
+    if (::unlink(path) != 0) return WorkerExecFault::none;
+    return fault;
+  }
+
+  WorkerExecFault consumeWorkerExecFault()
+  {
+    const char *path = std::getenv("PRODIGY_VDC_WORKER_EXEC_FAULT_PATH");
+    const char *indexText = std::getenv("PRODIGY_VDC_MACHINE_INDEX");
+    if (!path || !indexText || !workerBundleTransitionBindingCurrent()) return WorkerExecFault::none;
+    uint64_t machineIndex = 0;
+    for (const char *cursor = indexText; *cursor; ++cursor) {
+      if (*cursor < '0' || *cursor > '9' || machineIndex > (UINT32_MAX - uint64_t(*cursor - '0')) / 10)
+        return WorkerExecFault::none;
+      machineIndex = machineIndex * 10 + uint64_t(*cursor - '0');
+    }
+    if (machineIndex == 0) return WorkerExecFault::none;
+    return takeWorkerExecFaultDescriptor(path, controlTransportCredentials.self.clusterUUID, uuid,
+                                         uint32_t(machineIndex), validatedWorkerBundleTransition);
+  }
   bytell_hash_map<uint128_t, Vector<String>> pendingAdvertisementPairings;
   bytell_hash_map<uint128_t, Vector<String>> pendingSubscriptionPairings;
   bytell_hash_map<uint128_t, Vector<String>> pendingCredentialRefreshes;
@@ -1791,6 +2022,7 @@ protected:
 
     if (stream == brain)
     {
+      validatedWorkerBundleTransitionIOGeneration = 0;
       // Frames and suspended launches belong to this exact control stream.
       // A replacement stream starts a new bounded launch generation; stale
       // coroutines verify their generation before they can publish.
@@ -3555,7 +3787,15 @@ protected:
   {
     if (!switchboard)
     {
-      switchboard = std::make_unique<Switchboard>(eth);
+      bytell_hash_set<uint32_t> retainedOwners;
+      if (inheritedWorkerExecSnapshot)
+      {
+        for (const auto& proof : inheritedWorkerExecSnapshot->endpoints)
+          retainedOwners.insert(proof.endpoint.containerID);
+        for (const auto& row : inheritedWorkerExecSnapshot->replicatedEndpoints)
+          retainedOwners.insert(row.containerID);
+      }
+      switchboard = std::make_unique<Switchboard>(eth, std::move(retainedOwners));
       // Direct retained startup has already accepted this fragment before the
       // first optional ingress asks for Switchboard. Seed it on creation so
       // boundary-router setup does not observe the default empty subnet.
@@ -3595,6 +3835,27 @@ protected:
     }
 
     return nullptr;
+  }
+
+  uint64_t nextSwitchboardRuntimeIncarnation = 0;
+
+  SwitchboardLocalWormholeOwner localSwitchboardWormholeOwner(Container *container, bool recordProcess = false,
+      const WorkerExecSnapshot *observation = nullptr)
+  {
+    if (!brain || !streamIsActive(brain) || !container || container->pendingDestroy ||
+        container->pid <= 0 || container->pidfd < 0 || !container->plan.uuid || !container->plan.fragment ||
+        container->plan.system.kind != SystemContainerKind::none) return {};
+    if (isBrain)
+    {
+      if (brain->transportEncryptionEnabled() && (!brain->isTransportNegotiated() ||
+          !brain->tlsPeerVerified || brain->tlsPeerUUID != uuid)) return {};
+    }
+    else if (!inheritedEndpointProcessStillMatches(container->plan.uuid, observation) ||
+        !transportPeerProjectionControlCurrent(brain, brain->ioGeneration, brain->tlsPeerUUID) ||
+        !controlPeerCurrentlyAuthorized(brain->tlsPeerUUID)) return {};
+    if (!container->switchboardRuntimeIncarnation && recordProcess && nextSwitchboardRuntimeIncarnation < UINT64_MAX)
+      container->switchboardRuntimeIncarnation = ++nextSwitchboardRuntimeIncarnation;
+    return {container->plan.uuid, container->switchboardRuntimeIncarnation, brain->ioGeneration, brain->connectionLifetime, lcsubnet6};
   }
 
   std::function<void(bool)> wormholeOperationReply(SwitchboardWormholeOperation operation)
@@ -3725,7 +3986,8 @@ protected:
       gatewayListener = runtime->authority.localRole == CrossClusterMasqueGatewayRole::listener;
     }
     activeSwitchboard->setLocalContainerSubnet(lcsubnet6);
-    SwitchboardWormholeOperationStatus status = activeSwitchboard->openWormholes(containerID, desired, gatewayListener);
+    SwitchboardWormholeOperationStatus status =
+        openWorkerWormholes(*activeSwitchboard, containerID, desired, gatewayListener, container);
     if (status != SwitchboardWormholeOperationStatus::applied)
     {
       basics_log("neuron wormhole refresh failed containerID=%u count=%u\n",
@@ -5390,10 +5652,148 @@ protected:
     return true;
   }
 
+  bool primaryBalancerHandoffReconciled = false;
+
+  bool recoverPrimaryBalancerHandoffOnStart(String& failure)
+  {
+    using Journal = ProdigyPrimaryBalancerHandoffJournal;
+    using Phase = Switchboard::PrimaryBalancerHandoffReceipt::Phase;
+    if (primaryBalancerHandoffReconciled) return true;
+    String path = Journal::path();
+    Journal journal;
+    const auto state = Journal::load(path, journal, failure);
+    if (state == Journal::LoadResult::invalid) return false;
+    if (state == Journal::LoadResult::absent)
+    {
+      primaryBalancerHandoffReconciled = true;
+      return true;
+    }
+
+    String root, bundle, installedDigest;
+    if (!prodigyResolveCurrentInstallRoot(root, &failure)) return false;
+    prodigyResolveInstalledBundlePathForRoot(root, bundle);
+    if (!prodigyComputeFileSHA256Hex(bundle, installedDigest, &failure)) return false;
+    const bool useTarget = installedDigest == journal.targetBundleSHA256;
+    if (!useTarget && installedDigest != journal.sourceBundleSHA256)
+    {
+      failure.assign("installed bundle differs from the durable primary balancer handoff"_ctv);
+      return false;
+    }
+    String object;
+    object.assign(root);
+    object.append("/balancer.ebpf.o"_ctv);
+    String objectDigest;
+    if (!prodigyComputeFileSHA256Hex(object, objectDigest, &failure) ||
+        objectDigest != (useTarget ? journal.receipt.targetObjectSHA256 : journal.sourceObjectSHA256))
+    {
+      if (failure.empty()) failure.assign("installed primary balancer object differs from the handoff"_ctv);
+      return false;
+    }
+    Switchboard *owner = ensureSwitchboard();
+    if (journal.receipt.phase == Phase::committed)
+    {
+      if (!useTarget)
+      {
+        failure.assign("installed bundle differs from committed primary balancer successor"_ctv);
+        return false;
+      }
+      // Pins may already be gone after a crash during retirement. The live
+      // attachment IDs must still match the durable terminal decision.
+      if (!journal.retire(*owner, path, failure)) return false;
+    }
+    else
+    {
+      if (journal.receipt.phase != Phase::rolledBack || useTarget)
+      {
+        if (!owner->reconcilePrimaryBalancerHandoff(journal.receipt, useTarget, object, &failure) ||
+            !journal.persist(path, failure)) return false;
+      }
+      if (!useTarget && !journal.retire(*owner, path, failure)) return false;
+    }
+    primaryBalancerHandoffReconciled = true;
+    return true;
+  }
+
+  bool retirePrimaryBalancerForNextAdmission(const String& sourceDigest, uint128_t operationID, String& failure) override
+  {
+    using Journal = ProdigyPrimaryBalancerHandoffJournal;
+    Journal journal;
+    String path = Journal::path();
+    const auto state = Journal::load(path, journal, failure);
+    if (state == Journal::LoadResult::absent) return true;
+    if (state == Journal::LoadResult::invalid) return false;
+    if (journal.receipt.operationID == operationID) return true;
+    const String *installed = readyInstalledBundleDigest();
+    if (!installed || *installed != sourceDigest || !switchboard)
+    {
+      failure.assign("cannot retire prior primary balancer without the admitted installed source"_ctv);
+      return false;
+    }
+    return journal.commitForNextAdmission(*switchboard, path, sourceDigest, operationID, failure);
+  }
+
+  bool applyApprovedPrimaryBalancerHandoff(const ProdigyPreparedPrimaryRuntimeBPFHandoff& prepared,
+                                           String& failure, bool exchangeNow) override
+  {
+    using Journal = ProdigyPrimaryBalancerHandoffJournal;
+    using Phase = Switchboard::PrimaryBalancerHandoffReceipt::Phase;
+    const String *installed = readyInstalledBundleDigest();
+    if (!installed || *installed != prepared.sourceBundleSHA256 || !switchboard)
+    {
+      failure.assign("primary balancer handoff lacks the running source bundle or Switchboard owner"_ctv);
+      return false;
+    }
+    String path = Journal::path();
+    Journal journal;
+    const auto state = Journal::load(path, journal, failure);
+    if (state == Journal::LoadResult::invalid) return false;
+    if (state == Journal::LoadResult::valid)
+    {
+      if (journal.receipt.operationID != prepared.operationID ||
+          journal.receipt.operationBindingSHA256 != prepared.bindingSHA256 ||
+          journal.sourceBundleSHA256 != prepared.sourceBundleSHA256 || journal.targetBundleSHA256 != prepared.targetBundleSHA256)
+      {
+        failure.assign("another primary balancer handoff owns the durable journal"_ctv);
+        return false;
+      }
+    }
+    else
+    {
+      journal.sourceBundleSHA256 = prepared.sourceBundleSHA256;
+      journal.targetBundleSHA256 = prepared.targetBundleSHA256;
+      journal.sourceObjectSHA256 = prepared.sourceObjectSHA256;
+      if (!switchboard->preparePrimaryBalancerHandoff(prepared.operationID, prepared.bindingSHA256,
+          prepared.sourceObjectPath, prepared.sourceObjectSHA256, prepared.targetObjectPath,
+          prepared.targetObjectSHA256, journal.receipt, &failure)) return false;
+      if (!journal.persist(path, failure))
+      {
+        journal.receipt.phase = Phase::rolledBack;
+        (void)switchboard->releasePrimaryBalancerHandoff(journal.receipt);
+        return false;
+      }
+    }
+    if (!exchangeNow) return true;
+    if (switchboard->reconcilePrimaryBalancerHandoff(journal.receipt, true, prepared.targetObjectPath, &failure) &&
+        journal.persist(path, failure)) return true;
+
+    String rollbackFailure;
+    if (!switchboard->reconcilePrimaryBalancerHandoff(journal.receipt, false, prepared.sourceObjectPath, &rollbackFailure) ||
+        !journal.persist(path, rollbackFailure))
+      basics_log("primary balancer handoff rollback was unverified: %s\n", rollbackFailure.c_str());
+    return false;
+  }
+
   // we don't run this until after the brain sends us our fragment and any container plans, because we use
   // haveFragments as a test of whether it was a spurious connection break or a neuron crash/update or machine crash/update
   void setupNetworking(String *failureReport = nullptr)
   {
+    String balancerRecoveryFailure;
+    if (!recoverPrimaryBalancerHandoffOnStart(balancerRecoveryFailure))
+    {
+      if (failureReport) failureReport->assign(balancerRecoveryFailure);
+      basics_log("primary balancer handoff recovery blocked networking: %s\n", balancerRecoveryFailure.c_str());
+      return;
+    }
     IPPrefix containerSubnet6 = generateAddress(container_network_subnet6, 0, 120);
     Vector<IPPrefix> localPrefixes;
     localPrefixes.push_back(containerSubnet6);
@@ -6106,6 +6506,175 @@ public:
     additionalIngressEth.reset();
   }
 
+  static bool claimInheritedWorkerBundleExecCarrier()
+  {
+    return ProdigyWorkerBundleExecCarrier::takeInherited(pendingInheritedWorkerExecCarrier);
+  }
+
+  bool verifyInheritedWorkerBundleExecCarrier()
+  {
+    String encoded = std::exchange(pendingInheritedWorkerExecCarrier, String{});
+    if (encoded.empty()) return true;
+
+    WorkerExecSnapshot snapshot;
+    String currentBootID, executable, installRoot, actualExecutableSHA256, actualBundleSHA256;
+    CrossClusterMasqueGatewayReadinessListener::PeerIdentity worker;
+    if (!BitseryEngine::deserializeSafe(encoded, snapshot) ||
+        (snapshot.protocolVersion != WorkerExecSnapshot::legacyVersion &&
+         snapshot.protocolVersion != WorkerExecSnapshot::version) ||
+        !prodigyWorkerBundleTransitionBindingValid(snapshot.binding) ||
+        !controlTransportCredentials.enabled ||
+        snapshot.binding.clusterUUID != controlTransportCredentials.self.clusterUUID ||
+        !snapshot.workerUUID || snapshot.workerUUID != controlTransportCredentials.self.nodeUUID ||
+        (persistedOwnerClusterUUID() && persistedOwnerClusterUUID() != snapshot.binding.clusterUUID) ||
+        snapshot.pid != ::getpid() ||
+        !CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(snapshot.pid, worker) ||
+        worker.startTime != snapshot.startTime ||
+        !ProdigyWorkerBundleExecCarrier::readKernelBootID(currentBootID) || snapshot.bootID != currentBootID ||
+        !workerExecSnapshotRowsValid(snapshot) ||
+        !prodigyResolveCurrentExecutablePath(executable) ||
+        !prodigyResolveInstallRootForExecutable(executable, installRoot) ||
+        !prodigyResolveInstalledBundleDigestForExecutable(executable, actualBundleSHA256) ||
+        !prodigyComputeFileSHA256Hex("/proc/self/exe"_ctv, actualExecutableSHA256)) return false;
+
+    const bool target = actualBundleSHA256 == snapshot.binding.targetBundleSHA256 &&
+        actualExecutableSHA256 == snapshot.targetExecutableSHA256;
+    const bool source = actualBundleSHA256 == snapshot.binding.sourceBundleSHA256 &&
+        actualExecutableSHA256 == snapshot.sourceExecutableSHA256;
+    if (!target && !source) return false;
+    if (snapshot.protocolVersion == WorkerExecSnapshot::version)
+    {
+      if (!prodigyPreparedBundleInstallPredecessorRecordValid(installRoot,
+              snapshot.predecessorStageRoot, snapshot.predecessorDevice, snapshot.predecessorInode)) return false;
+      if (target)
+      {
+        if (!prodigyPreparedBundleInstallPredecessorCurrent(installRoot,
+                snapshot.predecessorStageRoot, snapshot.predecessorDevice, snapshot.predecessorInode)) return false;
+      }
+      else
+      {
+        struct stat sourceRoot = {};
+        if (::lstat(installRoot.c_str(), &sourceRoot) != 0 || !S_ISDIR(sourceRoot.st_mode) ||
+            uint64_t(sourceRoot.st_dev) != snapshot.predecessorDevice ||
+            uint64_t(sourceRoot.st_ino) != snapshot.predecessorInode) return false;
+      }
+    }
+    inheritedWorkerExecResumedSource = source;
+
+    // The existing registration owner can reuse the verified archive readback.
+    installedBundleDigest = std::move(actualBundleSHA256);
+    installedBundleDigestReady = true;
+    inheritedWorkerExecSnapshot = std::move(snapshot);
+    return true;
+  }
+
+  const ProdigyWorkerBundleTransitionBinding *inheritedWorkerBundleResetBinding() const
+  {
+    // Both images can prove which live endpoint rows they inherited. The
+    // verified installed archive tells Brain whether this is a rollback.
+    return inheritedWorkerExecSnapshot ? &inheritedWorkerExecSnapshot->binding : nullptr;
+  }
+
+  const ProdigyWorkerBundleTransitionBinding *inheritedWorkerBundleTransitionBinding() const
+  {
+    return inheritedWorkerExecResumedSource ? nullptr : inheritedWorkerBundleResetBinding();
+  }
+
+  static Vector<uint128_t> inheritedEndpointUUIDs(const WorkerExecSnapshot& snapshot)
+  {
+    Vector<uint128_t> owners;
+    for (const auto& proof : snapshot.endpoints)
+      if (owners.empty() || owners.back() != proof.endpoint.containerUUID)
+        owners.push_back(proof.endpoint.containerUUID);
+    return owners;
+  }
+
+  bool inheritedEndpointProcessStillMatches(uint128_t containerUUID, const WorkerExecSnapshot *snapshot = nullptr) const
+  {
+    if (!snapshot && inheritedWorkerExecSnapshot) snapshot = &*inheritedWorkerExecSnapshot;
+    if (!snapshot) return false;
+    const auto found = containers.find(containerUUID);
+    if (found == containers.end() || !found->second || found->second->pendingDestroy) return false;
+    const auto& container = *found->second;
+    const auto currentPIDOwner = containerByPid.find(container.pid);
+    if (currentPIDOwner == containerByPid.end() || currentPIDOwner->second != &container) return false;
+
+    CrossClusterMasqueGatewayReadinessListener::PeerIdentity identity;
+    uint64_t cgroupDevice = 0, cgroupInode = 0;
+    if (!readWorkerExecEndpointProcess(container, identity, cgroupDevice, cgroupInode)) return false;
+    bool matched = false;
+    for (const auto& proof : snapshot->endpoints)
+    {
+      const auto& row = proof.endpoint;
+      if (row.containerUUID != containerUUID) continue;
+      if (row.containerID != generateLocalContainerID(container.plan.fragment) ||
+          row.datacenterFragment != lcsubnet6.dpfx ||
+          proof.deploymentID != container.plan.config.deploymentID() ||
+          proof.containerArtifactSHA256 != container.plan.config.containerBlobSHA256 ||
+          proof.process != identity || proof.cgroupDevice != cgroupDevice ||
+          proof.cgroupInode != cgroupInode) return false;
+      matched = true;
+    }
+    return matched;
+  }
+
+  SwitchboardWormholeOperationStatus openWorkerWormholes(
+      Switchboard& board, uint32_t containerID, const SwitchboardWormholeDesiredState& desired,
+      bool gatewayListener, Container *container)
+  {
+    Vector<Switchboard::RetainedWormholeEndpoint> rows;
+    if (inheritedWorkerExecSnapshot)
+      for (const auto& proof : inheritedWorkerExecSnapshot->endpoints)
+        if (proof.endpoint.containerID == containerID) rows.push_back(proof.endpoint);
+
+    if (!rows.empty())
+    {
+      if (!container || container->plan.uuid != rows.front().containerUUID ||
+          !inheritedEndpointProcessStillMatches(container->plan.uuid))
+        return SwitchboardWormholeOperationStatus::rejected;
+
+      const auto status = board.openWormholes(containerID, desired, gatewayListener,
+          localSwitchboardWormholeOwner(container, true),
+          inheritedWorkerExecEndpointsTaken.contains(container->plan.uuid) ? nullptr : &rows);
+      if (status == SwitchboardWormholeOperationStatus::applied)
+        inheritedWorkerExecEndpointsTaken.insert(container->plan.uuid);
+      return status;
+    }
+
+    if (inheritedWorkerExecSnapshot && !inheritedWorkerReplicatedOwnersTaken.contains(containerID))
+      for (const auto& row : inheritedWorkerExecSnapshot->replicatedEndpoints)
+        if (row.containerID == containerID) rows.push_back(row);
+    if (!rows.empty())
+    {
+      if (container || !workerBundleResetCarrierCurrent(inheritedWorkerExecSnapshot->binding))
+        return SwitchboardWormholeOperationStatus::rejected;
+      const auto status = board.openWormholes(containerID, desired, gatewayListener, {}, &rows);
+      if (status == SwitchboardWormholeOperationStatus::applied)
+        inheritedWorkerReplicatedOwnersTaken.insert(containerID);
+      return status;
+    }
+    return board.openWormholes(containerID, desired, gatewayListener, localSwitchboardWormholeOwner(container, true));
+  }
+
+  void retireInheritedWorkerBundleTransitionBinding()
+  {
+    inheritedWorkerExecSnapshot.reset();
+    inheritedWorkerExecEndpointsTaken.clear();
+    inheritedWorkerReplicatedOwnersTaken.clear();
+  }
+
+  void retireInheritedEndpointProcess(uint128_t containerUUID)
+  {
+    if (inheritedWorkerExecSnapshot)
+    {
+      auto& endpoints = inheritedWorkerExecSnapshot->endpoints;
+      endpoints.erase(std::remove_if(endpoints.begin(), endpoints.end(), [containerUUID](const auto& proof) {
+        return proof.endpoint.containerUUID == containerUUID;
+      }), endpoints.end());
+    }
+    inheritedWorkerExecEndpointsTaken.erase(containerUUID);
+  }
+
   const String *readyInstalledBundleDigest(void) const override
   {
     return installedBundleDigestReady ? &installedBundleDigest : nullptr;
@@ -6115,6 +6684,19 @@ public:
   TCPSocket brainListener;
   NeuronBrainControlStream *brain = nullptr;
   ProdigyTransportCredentialBootstrap controlTransportCredentials;
+
+  virtual uint128_t persistedOwnerClusterUUID() const { return 0; }
+
+  bool statefulPreparationClusterMatches(uint128_t clusterUUID) const
+  {
+    const auto owner = persistedOwnerClusterUUID();
+    if (controlTransportCredentials.enabled)
+      return controlTransportCredentials.self.clusterUUID == clusterUUID &&
+          (owner == 0 || owner == clusterUUID);
+    // Legacy mutual TLS authenticates the Brain but has no credential
+    // bootstrap projection. Bind this read-only query to the boot owner.
+    return brain && brain->tlsPeerVerified && owner != 0 && owner == clusterUUID;
+  }
   ProdigyTransportCredentialLifecycleProjection controlTransportCredentialLifecycleProjection;
   bool tryStagedTransportCredentialOnNextAccept = false;
   bool transportPeerProjectionPersistencePending = false;
@@ -6191,6 +6773,17 @@ public:
     int64_t expiresAtMs = 0;
   };
   Vector<CousinSessionReceiptPending> cousinSessionReceiptPendings = {};
+
+  struct DrainedReplacementReceipt {
+    uint128_t containerUUID = 0;
+    uint64_t deploymentID = 0;
+    uint32_t containerID = 0;
+    uint64_t successorID = 0;
+  };
+  // A completed graceful replacement can outlive the container/control socket
+  // that proved it.  Retain only the bounded exact terminal identity so an
+  // authenticated Brain retry can obtain the same positive receipt.
+  Vector<DrainedReplacementReceipt> drainedReplacementReceipts = {};
 
   virtual bool installClusterPairControlProjection(const ProdigyLocalClusterPairControlProjection& projection)
   {
@@ -7548,6 +8141,37 @@ public:
     }
   }
 
+  void queueDrainedReplacementAck(Container *container)
+  {
+    if (container == nullptr || !container->pendingDrainedReplacementAck ||
+        !container->app6GracefulDrainObserved)
+    {
+      return;
+    }
+
+    const uint32_t containerID = generateLocalContainerID(container->plan.fragment);
+    const DrainedReplacementReceipt receipt = {
+        container->plan.uuid, container->plan.config.deploymentID(), containerID,
+        container->pendingDrainedReplacementSuccessorID};
+    const bool known = std::any_of(drainedReplacementReceipts.begin(), drainedReplacementReceipts.end(),
+        [&](const DrainedReplacementReceipt& current) {
+          return current.containerUUID == receipt.containerUUID && current.deploymentID == receipt.deploymentID &&
+                 current.containerID == receipt.containerID && current.successorID == receipt.successorID;
+        });
+    if (!known)
+    {
+      drainedReplacementReceipts.push_back(receipt);
+    }
+    if (brain == nullptr || !streamIsActive(brain))
+    {
+      return;
+    }
+    Message::construct(brain->wBuffer, NeuronTopic::stopDrainedReplacement,
+                       receipt.containerUUID, receipt.deploymentID, receipt.containerID,
+                       receipt.successorID, uint8_t(1));
+    Ring::queueSend(brain);
+  }
+
   void rawFDPollHandler(void *owner, uint64_t generation, uint64_t ticket, int result) override
   {
     Container *container = reinterpret_cast<Container *>(owner);
@@ -7596,6 +8220,7 @@ public:
     {
       containerUUID = container->plan.uuid;
       pendingDestroyBeforeWait = container->pendingDestroy;
+      container->switchboardRuntimeIncarnation = 0;
       container->waitidPending = false;
       container->pidfdExitStatusUnknown = false;
       if (container->pidfd > 0)
@@ -7609,6 +8234,10 @@ public:
       resumeAfterShutdown = container->resumeAfterShutdown;
       destroyAfterWait = (killedOnPurpose || container->plan.restartOnFailure == false || nonRestartableStartupFailure);
     }
+
+    // Preserve the exact waitid result for a pending Hot handoff before the
+    // normal destroyed-container path releases its lifecycle owner.
+    recordHotRetainedStopExit(container, infop, killedOnPurpose);
 
     bool restart = (destroyAfterWait == false);
     if (restart)
@@ -7651,6 +8280,16 @@ public:
                            int(killedOnPurpose),
                            int(restart),
                            int(nonRestartableStartupFailure));
+
+    // The replacement receipt is deliberately later than the routing ACK and
+    // later than App6's own drained receipt: only the observed process exit
+    // permits Brain to withdraw the old target.  A lost Brain connection
+    // retains the exact receipt on the live Container for replay.
+    if (killedOnPurpose && container->replacementTCPStopIssued &&
+        container->pendingDrainedReplacementAck && container->app6GracefulDrainObserved)
+    {
+      queueDrainedReplacementAck(container);
+    }
 
     int64_t failureTimeMs = Time::now<TimeResolution::ms>();
     if (killedOnPurpose == false)
@@ -8030,6 +8669,11 @@ public:
           if (!container->plan.runtimeReady)
             prodigyTraceContainerStage("neuron-runtime-ready", container->plan.config.deploymentID(), container->plan.uuid);
           container->plan.runtimeReady = true;
+          // A new/reconnected App6 session must positively re-advertise its
+          // graceful-stop capability.  Do not carry a receipt across a
+          // runtime session boundary.
+          container->app6GracefulDrainCapable = false;
+          container->app6GracefulDrainObserved = false;
 
           bool controllingBrainActive = (brain != nullptr && streamIsActive(brain));
           if (thisBrain != nullptr && (thisBrain->canControlNeurons() || controllingBrainActive == false))
@@ -8046,6 +8690,36 @@ public:
             }
           }
 
+          break;
+        }
+      case ContainerTopic::app6GracefulDrain:
+        {
+          uint8_t version = 0;
+          uint8_t phase = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, version);
+          Message::extractArg<ArgumentNature::fixed>(args, phase);
+          if (args != terminal || version != 1 || container->plan.config.applicationID != 6 ||
+              container->pendingDestroy || container->pid <= 0)
+          {
+            break;
+          }
+
+          if (phase == 1)
+          {
+            // A capability is meaningful only for the live authenticated
+            // App6 control stream associated with this Container object.
+            container->app6GracefulDrainCapable = true;
+          }
+          else if (phase == 2 && container->replacementTCPStopIssued)
+          {
+            // The process remains the sole authority for exiting.  This is an
+            // observation, not an acknowledgement that permits a forced kill.
+            container->app6GracefulDrainObserved = true;
+            // Local write completion cannot order the App6 exit against our
+            // waitid callback. Allow exit only once we consumed its receipt.
+            Message::construct(container->wBuffer, ContainerTopic::app6GracefulDrain, uint8_t(1), uint8_t(3));
+            Ring::queueSend(container);
+          }
           break;
         }
       case ContainerTopic::taskResult:
@@ -8774,59 +9448,776 @@ public:
     bundleExecRetryTickQueued = true;
   }
 
+  bool workerExecContainerControlsReady() const
+  {
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container && container->pid > 0 && !container->pendingDestroy && container->exposesNeuronSocket() &&
+          (!streamIsActive(container) || !container->pendingRecv)) return false;
+    }
+    return true;
+  }
+
+  bool retainBoundWorkerWormholes(const ProdigyBoundWorkerSwitchboardReset& proof)
+  {
+    const bool retired = !inheritedWorkerExecSnapshot;
+    const auto& snapshot = retired ? retiredWorkerExecEvidence : inheritedWorkerExecSnapshot;
+    if (!snapshot || snapshot->binding != proof.binding || !workerExecContainerControlsReady()) return false;
+    const auto& expected = snapshot->endpoints;
+    const auto& replicated = snapshot->replicatedEndpoints;
+    if (expected.empty() && replicated.empty())
+    {
+      if (!proof.owners.owners.empty() || !proof.replicatedOwners.empty()) return false;
+      Vector<Switchboard::RetainedWormholeEndpoint> local, remote;
+      return !retired || !switchboard ||
+          (switchboard->captureRetainedWormholeEndpoints(local, remote) && local.empty() && remote.empty());
+    }
+    if (!switchboard || (!retired && proof.replicatedOwners.size() != inheritedWorkerReplicatedOwnersTaken.size()))
+      return false;
+
+    const auto expectedOwners = inheritedEndpointUUIDs(*snapshot);
+    if (proof.owners.owners.size() != expectedOwners.size()) return false;
+    for (const auto& owner : proof.owners.owners)
+    {
+      const auto match = std::find_if(expected.begin(), expected.end(), [&](const WorkerExecEndpointProof& row) {
+        return row.endpoint.containerUUID == owner.containerUUID &&
+            row.endpoint.containerID == owner.containerID && row.endpoint.revision == owner.revision;
+      });
+      if (match == expected.end() || (!retired && !inheritedWorkerExecEndpointsTaken.contains(owner.containerUUID))) return false;
+    }
+    for (const auto& owner : proof.replicatedOwners)
+    {
+      const auto match = std::find_if(replicated.begin(), replicated.end(), [&](const auto& row) {
+        return row.containerID == owner.containerID && row.revision == owner.revision;
+      });
+      if (match == replicated.end() || (!retired && !inheritedWorkerReplicatedOwnersTaken.contains(owner.containerID))) return false;
+    }
+    for (const auto& row : replicated)
+      if (retired ? std::none_of(proof.replicatedOwners.begin(), proof.replicatedOwners.end(),
+              [&](const auto& owner) { return owner.containerID == row.containerID; })
+          : !inheritedWorkerReplicatedOwnersTaken.contains(row.containerID)) return false;
+    auto rows = replicated;
+    rows.reserve(expected.size() + replicated.size());
+    for (const auto& row : expected) rows.push_back(row.endpoint);
+    return switchboard->canRetainLocalWormholes(proof.owners, [this, &snapshot](const auto& owner) {
+      return localSwitchboardWormholeOwner(findTrackedContainerByLocalID(owner.containerID), false, &*snapshot);
+    }, proof.replicatedOwners, &rows, retired);
+  }
+
+  bool workerBundleResetCarrierCurrent(const ProdigyWorkerBundleTransitionBinding& binding) const
+  {
+    const auto *inherited = inheritedWorkerBundleResetBinding();
+    const String& expected = inheritedWorkerExecResumedSource
+        ? binding.sourceBundleSHA256 : binding.targetBundleSHA256;
+    return inherited && *inherited == binding &&
+        brain && controlTransportCredentials.enabled && !brain->transportLifecycleCandidate &&
+        !brain->commandsRejected && !Ring::socketIsClosing(brain) &&
+        transportPeerProjectionControlCurrent(brain, brain->ioGeneration, binding.masterUUID) &&
+        controlPeerCurrentlyAuthorized(binding.masterUUID) &&
+        binding.clusterUUID == controlTransportCredentials.self.clusterUUID &&
+        installedBundleDigestReady && installedBundleDigest == expected;
+  }
+
+  bool workerBundleRetirementTombstoneProcessMatches(const ProdigyWorkerBundleTransitionBinding& binding,
+                                                     uint64_t sequence) const
+  {
+    if (retiredWorkerBundleSequence != sequence || sequence == 0 ||
+        retiredWorkerBundleBinding != binding || retiredWorkerBundlePID != ::getpid()) return false;
+    CrossClusterMasqueGatewayReadinessListener::PeerIdentity identity;
+    String bootID;
+    return CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(::getpid(), identity) &&
+        ProdigyWorkerBundleExecCarrier::readKernelBootID(bootID) &&
+        identity.startTime == retiredWorkerBundleStartTime && bootID == retiredWorkerBundleBootID;
+  }
+
+  bool workerBundleRetirementTombstoneCurrent(const ProdigyWorkerBundleTransitionBinding& binding,
+                                              uint64_t sequence) const
+  {
+    const String& expected = retiredWorkerBundleResumedSource
+        ? binding.sourceBundleSHA256 : binding.targetBundleSHA256;
+    return workerBundleRetirementTombstoneProcessMatches(binding, sequence) &&
+        brain && controlTransportCredentials.enabled && !brain->transportLifecycleCandidate &&
+        !brain->commandsRejected && !Ring::socketIsClosing(brain) &&
+        transportPeerProjectionControlCurrent(brain, brain->ioGeneration, binding.masterUUID) &&
+        controlPeerCurrentlyAuthorized(binding.masterUUID) &&
+        binding.clusterUUID == controlTransportCredentials.self.clusterUUID &&
+        installedBundleDigestReady && installedBundleDigest == expected;
+  }
+
+  bool queueWorkerBundleResetReceipt(const ProdigyWorkerBundleTransitionBinding& binding,
+                                    uint64_t sequence = 0, bool applied = false)
+  {
+    auto wireBinding = binding;
+    String encoded;
+    if (!BitseryEngine::serialize(encoded, wireBinding)) return false;
+    if (sequence)
+      Message::construct(brain->wBuffer, NeuronTopic::transitionToNewBundle,
+                         ProdigyIngressValidation::workerBundleResetResult, encoded, sequence, uint8_t(applied));
+    else
+      Message::construct(brain->wBuffer, NeuronTopic::transitionToNewBundle,
+                         ProdigyIngressValidation::solicitWorkerBundleResetReceipt, encoded);
+    Ring::queueSend(brain);
+    return true;
+  }
+
+  bool queueWorkerBundleRetirementReceipt(const ProdigyWorkerBundleTransitionBinding& binding,
+                                          uint64_t sequence, bool retired)
+  {
+    if (!brain || sequence == 0) return false;
+    String encoded;
+    auto wireBinding = binding;
+    if (!BitseryEngine::serialize(encoded, wireBinding)) return false;
+    Message::construct(brain->wBuffer, NeuronTopic::transitionToNewBundle,
+                       ProdigyIngressValidation::workerBundleResetRetirementResult,
+                       encoded, sequence, uint8_t(retired));
+    Ring::queueSend(brain);
+    return true;
+  }
+
+  const ProdigyWorkerBundleTransitionBinding *currentWorkerBundleResetEvidence() const
+  {
+    if (const auto *binding = inheritedWorkerBundleResetBinding())
+      return workerBundleResetCarrierCurrent(*binding) ? binding : nullptr;
+    if (retiredWorkerExecEvidence && retiredWorkerExecEvidence->binding == retiredWorkerBundleBinding &&
+        workerBundleRetirementTombstoneCurrent(retiredWorkerBundleBinding, retiredWorkerBundleSequence))
+      return &retiredWorkerBundleBinding;
+    return nullptr;
+  }
+
+  void receiveWorkerBundleResetSolicitation(void)
+  {
+    if (reportRefusedWorkerBundlePreparation(refusedWorkerBundlePreparation)) return;
+    const auto *binding = currentWorkerBundleResetEvidence();
+    if (!binding || brain->workerBundleResetSolicitationAnswered) return;
+    if (queueWorkerBundleResetReceipt(*binding)) brain->workerBundleResetSolicitationAnswered = true;
+  }
+
+  void rejectWorkerBundleReset(const ProdigyBoundWorkerSwitchboardReset *proof)
+  {
+    std::fprintf(stderr, "neuron rejected bound Switchboard reset proof\n");
+    if (!brain) return;
+    // Prevent every already-queued route replay frame on this stream from
+    // reopening fresh endpoints after an unaccepted retaining reset.
+    brain->commandsRejected = true;
+    if (proof && queueWorkerBundleResetReceipt(proof->binding, proof->sequence, false))
+      brain->closeAfterWorkerBundleResetFailure = true;
+    else
+      queueCloseIfActive(brain);
+  }
+
+  bool workerBundleCarrierRetirementContextCurrent(
+      NeuronBrainControlStream *stream, uint64_t generation,
+      const ProdigyWorkerBundleTransitionBinding& binding, uint64_t sequence,
+      const ProdigyBoundWorkerSwitchboardReset& proof) const
+  {
+    const auto *current = currentWorkerBundleResetEvidence();
+    return brain == stream && stream && stream->ioGeneration == generation &&
+        stream->pendingWorkerBundleRetirementSequence == sequence &&
+        stream->acceptedWorkerBundleResetSequence == sequence &&
+        stream->acceptedWorkerBundleResetProof.binding == binding &&
+        stream->acceptedWorkerBundleResetProof.sequence == sequence &&
+        proof.binding == binding && proof.sequence == sequence &&
+        current && *current == binding;
+  }
+
+  void completeWorkerBundleCarrierRetirement(
+      NeuronBrainControlStream *stream, uint64_t generation,
+      const ProdigyWorkerBundleTransitionBinding& binding, uint64_t sequence,
+      const ProdigyBoundWorkerSwitchboardReset& proof, bool ready)
+  {
+    if (!workerBundleCarrierRetirementContextCurrent(stream, generation, binding, sequence, proof)) return;
+    stream->pendingWorkerBundleRetirementSequence = 0;
+    if (!ready || !retainBoundWorkerWormholes(proof))
+    {
+      (void)queueWorkerBundleRetirementReceipt(binding, sequence, false);
+      return;
+    }
+    const auto& snapshot = inheritedWorkerExecSnapshot ? inheritedWorkerExecSnapshot : retiredWorkerExecEvidence;
+    if (snapshot && snapshot->protocolVersion == WorkerExecSnapshot::version && !inheritedWorkerExecResumedSource)
+    {
+      String root;
+      if (!prodigyResolveCurrentInstallRoot(root) ||
+          !prodigyPreparedBundleInstallPredecessorCurrent(root,
+              snapshot->predecessorStageRoot, snapshot->predecessorDevice, snapshot->predecessorInode))
+      {
+        (void)queueWorkerBundleRetirementReceipt(binding, sequence, false);
+        return;
+      }
+    }
+    CrossClusterMasqueGatewayReadinessListener::PeerIdentity identity;
+    String bootID;
+    if (!CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(::getpid(), identity) ||
+        !ProdigyWorkerBundleExecCarrier::readKernelBootID(bootID))
+    {
+      (void)queueWorkerBundleRetirementReceipt(binding, sequence, false);
+      return;
+    }
+    retiredWorkerBundleBinding = binding;
+    retiredWorkerBundleSequence = sequence;
+    retiredWorkerBundleResumedSource = inheritedWorkerExecResumedSource;
+    retiredWorkerBundlePID = ::getpid();
+    retiredWorkerBundleStartTime = identity.startTime;
+    retiredWorkerBundleBootID = std::move(bootID);
+    if (inheritedWorkerExecSnapshot)
+    {
+      retiredWorkerExecEvidence = std::move(inheritedWorkerExecSnapshot);
+      retireInheritedWorkerBundleTransitionBinding();
+    }
+    // Keep this stream's proof for lost-receipt retries. Observation of
+    // the retired rows can re-prove living owners but cannot adopt them.
+    if (!queueWorkerBundleRetirementReceipt(binding, sequence, true))
+    {
+      // The acknowledgement is part of retirement authority. Close this
+      // control generation so Brain obtains a fresh inventory.
+      queueCloseIfActive(stream);
+    }
+  }
+
+  // A bound reset only proves that the existing endpoint map can survive the
+  // reset.  Retiring its carrier is a later, separately authenticated action:
+  // re-check the same exact owner rows after the asynchronous ring barrier so
+  // a disconnect or route revocation leaves the carrier fence in place.
+  void receiveWorkerBundleCarrierRetirement(
+      const ProdigyWorkerBundleTransitionBinding& binding, uint64_t sequence)
+  {
+    NeuronBrainControlStream *stream = brain;
+    const auto *inherited = currentWorkerBundleResetEvidence();
+    const bool acceptable = stream && inherited && *inherited == binding && sequence != 0 &&
+        stream->acceptedWorkerBundleResetSequence == sequence &&
+        stream->acceptedWorkerBundleResetProof.binding == binding &&
+        stream->acceptedWorkerBundleResetProof.sequence == sequence &&
+        stream->pendingWorkerBundleResetSequence == 0 &&
+        stream->pendingWorkerBundleRetirementSequence == 0;
+    if (!acceptable)
+    {
+      if (stream && streamIsActive(stream) && workerBundleResetCarrierCurrent(binding))
+        (void)queueWorkerBundleRetirementReceipt(binding, sequence, false);
+      return;
+    }
+    stream->pendingWorkerBundleRetirementSequence = sequence;
+    const uint64_t generation = stream->ioGeneration;
+    const std::weak_ptr<uint8_t> lifetime = asyncOperationLifetime;
+    const auto proof = stream->acceptedWorkerBundleResetProof;
+    const uint32_t firstOwner = !proof.owners.owners.empty() ? proof.owners.owners.front().containerID :
+        proof.replicatedOwners.empty() ? 0 : proof.replicatedOwners.front().containerID;
+    auto finish = [this, lifetime, stream, generation, binding, sequence, proof](bool ready) {
+      if (lifetime.expired() ||
+          !workerBundleCarrierRetirementContextCurrent(stream, generation, binding, sequence, proof)) return;
+      // Brain uses this receipt as an input to its terminal decision. It
+      // retires endpoint adoption authority, never the predecessor on disk.
+      completeWorkerBundleCarrierRetirement(stream, generation, binding, sequence, proof, ready);
+    };
+    if (firstOwner && switchboard)
+      switchboard->whenRingsReady(firstOwner, std::move(finish), Switchboard::RingConsumer::workerReset);
+    else
+      finish(firstOwner == 0);
+  }
+
+  void applySwitchboardStateReset(bool retainLocalWormholes)
+  {
+    if (!retainLocalWormholes)
+    {
+      privateOverlayHostRoutingReady = false;
+      publicIPv6EndpointTransitProgrammed = false;
+      publishUpstreamIngressForwardingReadiness();
+      if (bgp) bgp->resetPublicRoutablePrefixes();
+      publicIPv6TunnelLastHops.clear();
+      overlayRoutingConfig = {};
+      syncOverlayRoutingPrograms();
+    }
+    cloudWorkerGrants.clear();
+    whiteholeBindingsByContainer.clear();
+    syncWhiteholeBindingsProgram();
+
+    invalidateCousinAdmissionsForSwitchboardReset();
+    Switchboard *routing = ensureSwitchboard();
+    routing->setLocalContainerSubnet(lcsubnet6);
+    routing->resetState(retainLocalWormholes);
+  }
+
+  void applyBoundWorkerSwitchboardReset(ProdigyBoundWorkerSwitchboardReset proof)
+  {
+    NeuronBrainControlStream *stream = brain;
+    const uint64_t generation = stream->ioGeneration;
+    const std::weak_ptr<uint8_t> lifetime = asyncOperationLifetime;
+    const uint32_t firstOwner = !proof.owners.owners.empty() ? proof.owners.owners.front().containerID :
+        proof.replicatedOwners.empty() ? 0 : proof.replicatedOwners.front().containerID;
+    stream->pendingWorkerBundleResetSequence = proof.sequence;
+    auto finish = [this, lifetime, stream, generation, proof = std::move(proof)](bool ready) {
+      if (lifetime.expired() || brain != stream || stream->ioGeneration != generation ||
+          stream->pendingWorkerBundleResetSequence != proof.sequence) return;
+      const auto *binding = currentWorkerBundleResetEvidence();
+      if (!binding || *binding != proof.binding) return;
+      stream->pendingWorkerBundleResetSequence = 0;
+      if (!ready || !retainBoundWorkerWormholes(proof))
+      {
+        rejectWorkerBundleReset(&proof);
+        return;
+      }
+      const bool retainLocalWormholes = !proof.owners.owners.empty() || !proof.replicatedOwners.empty();
+      PRODIGY_DEBUG_LOG("neuron switchboard reset localOwnerProof=1 retainedLocalWormholes=%d\n",
+                        int(retainLocalWormholes));
+      applySwitchboardStateReset(retainLocalWormholes);
+      stream->acceptedWorkerBundleResetSequence = proof.sequence;
+      stream->acceptedWorkerBundleResetProof = proof;
+      if (!queueWorkerBundleResetReceipt(proof.binding, proof.sequence, true))
+        rejectWorkerBundleReset(nullptr);
+    };
+    // Reuse the ordered routing barrier for asynchronous ring and map work.
+    // It drains its waiters before validating the exact live owner proof.
+    if (firstOwner && switchboard)
+      switchboard->whenRingsReady(firstOwner, std::move(finish), Switchboard::RingConsumer::workerReset);
+    else
+      finish(firstOwner == 0);
+  }
+
+  bool workerBundleTransitionSourceCurrent(const ProdigyWorkerBundleTransitionBinding& binding,
+                                          uint64_t streamGeneration) const
+  {
+    const bool requiresRuntimeBPFProof = workerStageRequiresRuntimeBPFProof();
+    return ProdigyBinaryVersion >= ProdigyWorkerBundleTransitionBindingMinimumVersion &&
+        controlTransportCredentials.enabled && brain && !brain->commandsRejected &&
+        !brain->transportLifecycleCandidate && !Ring::socketIsClosing(brain) &&
+        transportPeerProjectionControlCurrent(brain, streamGeneration, binding.masterUUID) &&
+        controlPeerCurrentlyAuthorized(binding.masterUUID) &&
+        binding.clusterUUID == controlTransportCredentials.self.clusterUUID &&
+        installedBundleDigestReady && binding.sourceBundleSHA256 == installedBundleDigest &&
+        pendingBundleArtifact == nullptr && brain->workerBundleTransitionAdvertised &&
+        binding.targetBundleSHA256 == brain->durableWorkerBundleStageSHA256 &&
+        (requiresRuntimeBPFProof ?
+         (brain->durableWorkerStagedRuntimeBPF.sourceBundleSHA256 == binding.sourceBundleSHA256 &&
+          prodigyIsSHA256HexDigest(brain->durableWorkerStagedRuntimeBPF.targetContractSHA256)) :
+         brain->durableWorkerStagedRuntimeBPF.sourceBundleSHA256.empty()) &&
+        prodigyIsSHA256HexDigest(brain->durableWorkerBundleStageExecutableSHA256);
+  }
+
+  bool workerBundleTransitionBindingCurrent(void) const
+  {
+    return !validatedWorkerBundleTransition.empty() &&
+        acceptedWorkerBundleTransitionOperationID == validatedWorkerBundleTransition.operationID &&
+        workerBundleTransitionSourceCurrent(validatedWorkerBundleTransition,
+                                            validatedWorkerBundleTransitionIOGeneration);
+  }
+
+  static bool readWorkerExecEndpointProcess(
+      const Container& container, CrossClusterMasqueGatewayReadinessListener::PeerIdentity& identity,
+      uint64_t& cgroupDevice, uint64_t& cgroupInode)
+  {
+    String expectedLeaf, path;
+    prodigyContainerCgroupProcLeafSuffix(container.name, expectedLeaf);
+    if (!CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(container.pid, identity) ||
+        identity.cgroupLeaf != expectedLeaf) return false;
+    path.assign("/sys/fs/cgroup"_ctv);
+    path.append(expectedLeaf);
+    const int fd = ::open(path.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct statfs filesystem = {};
+    struct stat cgroup = {};
+    const bool observed = ::fstat(fd, &cgroup) == 0 && ::fstatfs(fd, &filesystem) == 0 &&
+        filesystem.f_type == CGROUP2_SUPER_MAGIC && cgroup.st_dev != 0 && cgroup.st_ino != 0;
+    ::close(fd);
+    CrossClusterMasqueGatewayReadinessListener::PeerIdentity confirmed;
+    if (!observed ||
+        !CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(container.pid, confirmed) ||
+        confirmed != identity) return false;
+    cgroupDevice = uint64_t(cgroup.st_dev);
+    cgroupInode = uint64_t(cgroup.st_ino);
+    return true;
+  }
+
+  static bool workerExecSnapshotRowsValid(const WorkerExecSnapshot& snapshot)
+  {
+    bytell_hash_map<uint32_t, uint128_t> ownersByContainerID;
+    uint128_t previousUUID = 0;
+    uint32_t previousID = 0;
+    std::pair<uint16_t, uint8_t> previousEndpoint = {};
+    auto validEndpoint = [](const Switchboard::RetainedWormholeEndpoint& row) {
+      if (!row.containerID || !row.containerPort || !row.externalPort || !row.ownerGeneration ||
+          !prodigyIsSHA256HexDigest(row.revision) || !row.mapIDs[0] || !row.mapIDs[1] ||
+          !row.mapIDs[2] || !row.mapIDs[4] || !row.mapIDs[5] || bool(row.mapIDs[3]) != bool(row.containerUUID))
+        return false;
+      const auto& decryptMaps = row.quicDecryptMapIDs;
+      if (row.protocol == IPPROTO_TCP) return decryptMaps.empty();
+      return row.protocol == IPPROTO_UDP && !decryptMaps.empty() && decryptMaps.front() != 0 &&
+          std::adjacent_find(decryptMaps.begin(), decryptMaps.end(), std::greater_equal<uint32_t>{}) == decryptMaps.end();
+    };
+    for (const auto& proof : snapshot.endpoints)
+    {
+      const auto& row = proof.endpoint;
+      const std::pair endpoint{row.containerPort, row.protocol};
+      if (!row.containerUUID || !validEndpoint(row) ||
+          proof.process.pid <= 0 || !proof.process.startTime || !proof.process.netnsDevice ||
+          !proof.process.netnsInode || proof.process.cgroupLeaf.empty() || !proof.cgroupDevice ||
+          !proof.cgroupInode || !proof.deploymentID || !prodigyIsSHA256HexDigest(proof.containerArtifactSHA256) ||
+          row.containerUUID < previousUUID ||
+          (row.containerUUID == previousUUID && (row.containerID != previousID || endpoint <= previousEndpoint))) return false;
+      auto owner = ownersByContainerID.find(row.containerID);
+      if (owner != ownersByContainerID.end() && owner->second != row.containerUUID) return false;
+      ownersByContainerID.insert_or_assign(row.containerID, row.containerUUID);
+      previousUUID = row.containerUUID;
+      previousID = row.containerID;
+      previousEndpoint = endpoint;
+    }
+    uint32_t previousReplicatedID = 0;
+    previousEndpoint = {};
+    if (snapshot.endpoints.size() + snapshot.replicatedEndpoints.size() > SwitchboardWormholeDesiredState::maximumWormholes)
+      return false;
+    for (const auto& row : snapshot.replicatedEndpoints)
+    {
+      const std::pair endpoint{row.containerPort, row.protocol};
+      if (row.containerUUID || !validEndpoint(row) ||
+          ownersByContainerID.contains(row.containerID) || row.containerID < previousReplicatedID ||
+          (row.containerID == previousReplicatedID && endpoint <= previousEndpoint)) return false;
+      previousReplicatedID = row.containerID;
+      previousEndpoint = endpoint;
+    }
+    return true;
+  }
+
+  bool captureWorkerExecSnapshot(String& encoded, const ProdigyPreparedBundleInstall *install)
+  {
+    encoded.clear();
+    if (!workerBundleTransitionBindingCurrent() || !install) return false;
+    WorkerExecSnapshot snapshot;
+    snapshot.sourceExecutableSHA256 = workerExecSourceExecutableSHA256;
+    snapshot.binding = validatedWorkerBundleTransition;
+    snapshot.workerUUID = controlTransportCredentials.self.nodeUUID;
+    if (!snapshot.workerUUID || snapshot.workerUUID != uuid) return false;
+    snapshot.targetExecutableSHA256 = brain->durableWorkerBundleStageExecutableSHA256;
+    snapshot.pid = ::getpid();
+    CrossClusterMasqueGatewayReadinessListener::PeerIdentity worker;
+    if (!CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(snapshot.pid, worker) ||
+        !ProdigyWorkerBundleExecCarrier::readKernelBootID(snapshot.bootID)) return false;
+    snapshot.startTime = worker.startTime;
+
+    Vector<Switchboard::RetainedWormholeEndpoint> rows;
+    if (switchboard)
+    {
+      if (!switchboard->captureRetainedWormholeEndpoints(rows, snapshot.replicatedEndpoints)) return false;
+    }
+    else
+    {
+      for (const auto& [containerUUID, container] : containers)
+      {
+        (void)containerUUID;
+        if (container && !container->plan.wormholes.empty()) return false;
+      }
+    }
+    if (rows.size() > SwitchboardWormholeDesiredState::maximumWormholes) return false;
+    for (auto& row : rows)
+    {
+      const auto found = containers.find(row.containerUUID);
+      if (found == containers.end() || !found->second || found->second->pendingDestroy) return false;
+      const auto& container = *found->second;
+      WorkerExecEndpointProof proof;
+      if (!readWorkerExecEndpointProcess(container, proof.process, proof.cgroupDevice, proof.cgroupInode)) return false;
+      proof.deploymentID = container.plan.config.deploymentID();
+      proof.containerArtifactSHA256 = container.plan.config.containerBlobSHA256;
+      proof.endpoint = std::move(row);
+      snapshot.endpoints.push_back(std::move(proof));
+    }
+    if (!prodigyCapturePreparedBundleInstallPredecessor(*install,
+            snapshot.predecessorStageRoot, snapshot.predecessorDevice, snapshot.predecessorInode)) return false;
+    return workerExecSnapshotRowsValid(snapshot) && BitseryEngine::serialize(encoded, snapshot);
+  }
+
+  bool reportRefusedWorkerBundlePreparation(const ProdigyWorkerBundleTransitionBinding& binding)
+  {
+    if (binding.empty() || !brain || brain->commandsRejected || brain->transportLifecycleCandidate ||
+        Ring::socketIsClosing(brain) || !controlTransportCredentials.enabled ||
+        !transportPeerProjectionControlCurrent(brain, brain->ioGeneration, binding.masterUUID) ||
+        !controlPeerCurrentlyAuthorized(binding.masterUUID) ||
+        controlTransportCredentials.self.clusterUUID != binding.clusterUUID || !installedBundleDigestReady ||
+        installedBundleDigest != binding.sourceBundleSHA256) return false;
+    const String status = ProdigyIngressValidation::workerBundlePreparationRefusal(binding.operationID);
+    Message::construct(brain->wBuffer, NeuronTopic::updateBundle, false, binding.targetBundleSHA256, status);
+    Ring::queueSend(brain);
+    return true;
+  }
+
+  void cancelPreparedWorkerExec(const char *reason)
+  {
+    workerExecCarrierFD = -1;
+    workerExecCarrierMemo.clear();
+    workerExecSourceExecutableSHA256.clear();
+    workerExecInstall.reset();
+    workerExecSourceExecutable = -1;
+    workerExecTargetExecutable = -1;
+    workerExecBinaryPath.clear();
+    workerExecArguments.clear();
+    workerExecEnvironmentPointers.clear();
+    workerExecEnvironment.clear();
+    workerExecResumeSource = false;
+    workerExecForceTargetExecFailure = false;
+    refusedWorkerBundlePreparation = validatedWorkerBundleTransition;
+    (void)reportRefusedWorkerBundlePreparation(refusedWorkerBundlePreparation);
+    acceptedWorkerBundleTransitionOperationID = 0;
+    validatedWorkerBundleTransition = {};
+    validatedWorkerBundleTransitionIOGeneration = 0;
+    std::fprintf(stderr, "neuron protected bundle exec refused before quiescence: %s\n", reason);
+  }
+
+  void prepareProtectedWorkerExec()
+  {
+    String installRoot;
+    if (!artifactIO || osUpdateProcess.active || !workerBundleTransitionBindingCurrent() ||
+        inheritedWorkerExecSnapshot || !prodigyResolveCurrentInstallRoot(installRoot))
+    {
+      cancelPreparedWorkerExec("cannot resolve the serving worker");
+      return;
+    }
+
+    struct Preparation {
+      std::shared_ptr<ProdigyPreparedBundleInstall> install = std::make_shared<ProdigyPreparedBundleInstall>();
+      String installRoot;
+      String expectedBundle;
+      String expectedExecutable;
+      String failure;
+      bool ready = false;
+    };
+    auto preparation = std::make_shared<Preparation>();
+    preparation->installRoot = std::move(installRoot);
+    preparation->expectedBundle = validatedWorkerBundleTransition.targetBundleSHA256;
+    preparation->expectedExecutable = brain->durableWorkerBundleStageExecutableSHA256;
+    workerExecInstall = preparation->install;
+    if (!artifactIO->submitFinal(0, [preparation] {
+          preparation->ready = prodigyPrepareSelfExecBundleInstall(
+              prodigyStagedBundlePath(), preparation->installRoot, preparation->expectedBundle,
+              preparation->expectedExecutable, *preparation->install, &preparation->failure);
+        },
+        [this, preparation] {
+          if (workerExecInstall != preparation->install) return;
+          if (!preparation->ready)
+          {
+            cancelPreparedWorkerExec(preparation->failure.c_str());
+            return;
+          }
+          if (!workerBundleTransitionBindingCurrent() || osUpdateProcess.active ||
+              !prodigyComputeFileSHA256Hex("/proc/self/exe"_ctv, workerExecSourceExecutableSHA256) ||
+              !captureWorkerExecSnapshot(workerExecCarrierMemo, preparation->install.get()) ||
+              (workerExecCarrierFD = ProdigyWorkerBundleExecCarrier::create(workerExecCarrierMemo)) < 0 ||
+              !prepareWorkerExecLaunch(workerExecSourceExecutableSHA256))
+          {
+            cancelPreparedWorkerExec("cannot seal the prepared worker transition");
+            return;
+          }
+          transitionToNewBundle();
+        },
+        [this, preparation](std::exception_ptr) {
+          if (workerExecInstall == preparation->install)
+            cancelPreparedWorkerExec("successor installation preparation failed");
+        }))
+      cancelPreparedWorkerExec("successor installation preparation could not be queued");
+  }
+
+  bool workerExecSealStillMatches()
+  {
+    String current;
+    return workerExecInstall &&
+        prodigyPreparedBundleInstallExecutableCurrent(workerExecInstall->sourceRootFD, workerExecSourceExecutable) &&
+        prodigyPreparedBundleInstallExecutableCurrent(workerExecInstall->stageRootFD, workerExecTargetExecutable) &&
+        captureWorkerExecSnapshot(current, workerExecInstall.get()) && current == workerExecCarrierMemo;
+  }
+
+  bool prepareWorkerExecLaunch(const String& sourceExecutableSHA256)
+  {
+    const auto& install = *workerExecInstall;
+    String selector;
+    if (!ProdigyWorkerBundleExecCarrier::prepareExecSelector(workerExecCarrierFD, selector) ||
+        !prodigyPinPreparedBundleInstallExecutable(install.sourceRootFD,
+            sourceExecutableSHA256, workerExecSourceExecutable) ||
+        !prodigyPinPreparedBundleInstallExecutable(install.stageRootFD,
+            install.executableDigest, workerExecTargetExecutable)) return false;
+
+    ProdigyInstallRootPaths paths;
+    prodigyBuildInstallRootPaths(install.sourceRoot, paths);
+    workerExecBinaryPath = std::move(paths.binaryPath);
+    if (!BrainBase::buildLaunchArgumentsForExec(workerExecBinaryPath, workerExecArguments))
+    {
+      workerExecArguments.push_back(const_cast<char *>(workerExecBinaryPath.c_str()));
+      workerExecArguments.push_back(nullptr);
+    }
+
+    // Leave the incumbent environment and descriptor inheritance untouched.
+    // During quiescence other owners can still be completing their own execs.
+    extern char **environ;
+    for (char **entry = environ; entry && *entry; ++entry)
+      if (std::strncmp(*entry, "LD_LIBRARY_PATH=", sizeof("LD_LIBRARY_PATH=") - 1) != 0 &&
+          !ProdigyWorkerBundleExecCarrier::isExecSelector(*entry))
+        workerExecEnvironment.emplace_back(*entry);
+    workerExecEnvironment.emplace_back(std::string("LD_LIBRARY_PATH=") + paths.libraryDirectory.c_str());
+    workerExecEnvironment.emplace_back(selector.c_str());
+    workerExecEnvironmentPointers.reserve(workerExecEnvironment.size() + 1);
+    for (auto& entry : workerExecEnvironment) workerExecEnvironmentPointers.push_back(entry.data());
+    workerExecEnvironmentPointers.push_back(nullptr);
+    return true;
+  }
+
+  bool applyStagedWorkerRuntimeBPF(String& failure)
+  {
+    if (!workerStageRequiresRuntimeBPFProof()) return true;
+    const auto& binding = validatedWorkerBundleTransition;
+    const auto& proof = brain->durableWorkerStagedRuntimeBPF;
+    if (!retirePrimaryBalancerForNextAdmission(binding.sourceBundleSHA256, binding.operationID, failure)) return false;
+    if (proof.delta.empty()) return true;
+
+    // The authenticated, durable transition binds both complete archives.
+    // Stage approval re-derived the one allowed delta from those exact bytes.
+    ProdigyAdmittedUpdateRequest request;
+    request.version = 5;
+    request.operationID.assignItoh(binding.operationID);
+    request.sourceBundleSHA256 = binding.sourceBundleSHA256;
+    request.targetBundleSHA256 = binding.targetBundleSHA256;
+    request.targetContractSHA256 = proof.targetContractSHA256;
+    request.runtimeBPFDelta = proof.delta;
+    ProdigyPreparedPrimaryRuntimeBPFHandoff handoff;
+    if (!prodigyPrimaryRuntimeBPFOperationBinding(request, binding.clusterUUID,
+                                                  binding.operationID, handoff.bindingSHA256))
+    {
+      failure.assign("staged worker primary balancer operation does not match the accepted transition"_ctv);
+      return false;
+    }
+    handoff.operationID = binding.operationID;
+    handoff.sourceBundleSHA256 = binding.sourceBundleSHA256;
+    handoff.targetBundleSHA256 = binding.targetBundleSHA256;
+    handoff.sourceObjectSHA256 = proof.delta.sourceSHA256;
+    handoff.targetObjectSHA256 = proof.delta.targetSHA256;
+    handoff.ownsObjectPaths = false;
+    handoff.sourceObjectPath = workerExecInstall->sourceRoot;
+    handoff.sourceObjectPath.append("/balancer.ebpf.o"_ctv);
+    handoff.targetObjectPath = workerExecInstall->stageRoot;
+    handoff.targetObjectPath.append("/balancer.ebpf.o"_ctv);
+    return applyApprovedPrimaryBalancerHandoff(handoff, failure, true);
+  }
+
+  [[noreturn]] void execWorkerBundle(bool useTarget)
+  {
+    auto& install = *workerExecInstall;
+    Ring::shutdownForExec();
+    long maxFD = sysconf(_SC_OPEN_MAX);
+    if (maxFD < 0) maxFD = 4096;
+    for (int fd = 3; fd < maxFD; ++fd)
+      if (fd != workerExecCarrierFD && fd != workerExecSourceExecutable && fd != workerExecTargetExecutable &&
+          fd != install.sourceRootFD && fd != install.stageRootFD) ::close(fd);
+
+    char **argv = workerExecArguments.data();
+    char **envp = workerExecEnvironmentPointers.data();
+    if (useTarget)
+    {
+      if (workerExecForceTargetExecFailure)
+        (void)::fchmod(workerExecTargetExecutable, 0644);
+      ::fexecve(workerExecTargetExecutable, argv, envp);
+      const int failure = errno;
+      std::fprintf(stderr, "neuron successor exec failed (%s); restarting incumbent\n", std::strerror(failure));
+    }
+
+    String failure;
+    bool discardStage = !install.published || prodigyRestorePreparedBundleInstall(install, &failure);
+    if (!discardStage)
+    {
+      if (!prodigyPreparedBundleInstallSourceRestored(install))
+      {
+        std::fprintf(stderr, "neuron could not restore the incumbent bundle: %s\n", failure.c_str());
+        _exit(EXIT_FAILURE);
+      }
+      // The exchange succeeded. Retry its durability fence without swapping
+      // again. If the retry fails, resume serving with both roots retained.
+      discardStage = prodigyRestorePreparedBundleInstall(install, &failure);
+      if (!discardStage)
+        std::fprintf(stderr, "neuron resumed the incumbent with both roots retained: %s\n", failure.c_str());
+    }
+    if (!prodigyPreparedBundleInstallIdentityMatchesPath(install.sourceRoot, install.sourceRootFD,
+            install.sourceDevice, install.sourceInode) ||
+        !prodigyPreparedBundleInstallExecutableCurrent(install.sourceRootFD, workerExecSourceExecutable))
+    {
+      std::fprintf(stderr, "neuron cannot prove the incumbent install root and executable\n");
+      _exit(EXIT_FAILURE);
+    }
+    if (discardStage && !prodigyDiscardPreparedBundleInstall(install, &failure))
+      std::fprintf(stderr, "neuron could not clean up the rejected successor: %s\n", failure.c_str());
+    ::fexecve(workerExecSourceExecutable, argv, envp);
+    const int error = errno;
+    std::fprintf(stderr, "neuron incumbent exec failed: %s\n", std::strerror(error));
+    _exit(EXIT_FAILURE);
+  }
+
   virtual void transitionToNewBundle(void)
   {
-    // Host-control HTTP, DNS and artifact I/O own raw-fd polls. Their asynchronous shutdown
-    // callbacks are the lifetime barrier required by Ring::shutdownForExec().
-    // Retry from this Neuron-owned timer after cancellation CQEs are dispatched.
+    if (bundleExecQuiescing && workerExecEnvironmentPointers.empty()) return;
+    if (!bundleExecQuiescing)
+    {
+      if (acceptedWorkerBundleTransitionOperationID == 0)
+      {
+        std::fprintf(stderr,
+            "neuron rejected unbound live bundle transition; use the protected worker transition\n");
+        return;
+      }
+      if (!workerExecInstall)
+      {
+        prepareProtectedWorkerExec();
+        return;
+      }
+      if (workerExecEnvironmentPointers.empty()) return;
+      if (!workerExecSealStillMatches())
+      {
+        cancelPreparedWorkerExec("authority or retained endpoints changed during preparation");
+        return;
+      }
+    }
+
+    // The drain owns subsequent turns even when its transition authority is
+    // revoked. Revocation chooses the source permanently for this attempt.
+    if (!workerBundleTransitionBindingCurrent()) workerExecResumeSource = true;
     const bool containerControlsQuiesced = quiesceContainerControlSocketsForBundleExec();
     const bool processQuiesced = quiesceProcessForBundleExec();
     const bool artifactIOQuiesced = quiesceArtifactIOForBundleExec();
-    if (containerControlsQuiesced == false || processQuiesced == false || artifactIOQuiesced == false)
+    if (!containerControlsQuiesced || !processQuiesced || !artifactIOQuiesced)
     {
       queueBundleExecRetry();
       return;
     }
 
-    String failure = {};
-    String installRoot = {};
-    if (prodigyResolveCurrentInstallRoot(installRoot, &failure) == false)
-    {
-      basics_log("neuron transitionToNewBundle current install root resolution failed: %s\n", failure.c_str());
-      _exit(EXIT_FAILURE);
-    }
-    if (prodigyInstallBundleToRoot(prodigyStagedBundlePath(), installRoot, &failure) == false)
-    {
-      basics_log("neuron transitionToNewBundle install failed: %s\n", failure.c_str());
-      _exit(EXIT_FAILURE);
+    if (!workerExecResumeSource && !workerExecSealStillMatches()) workerExecResumeSource = true;
+
+    switch (consumeWorkerExecFault()) {
+      case WorkerExecFault::lateRevocation:
+        acceptedWorkerBundleTransitionOperationID = 0;
+        validatedWorkerBundleTransitionIOGeneration = 0;
+        workerExecResumeSource = true;
+        break;
+      case WorkerExecFault::targetExecFailed: workerExecForceTargetExecFailure = true; break;
+      case WorkerExecFault::none: break;
     }
 
-    ProdigyInstallRootPaths paths = {};
-    prodigyBuildInstallRootPaths(installRoot, paths);
-    String libraryDirectory = {};
-    libraryDirectory.assign(paths.libraryDirectory);
-    (void)setenv("LD_LIBRARY_PATH", libraryDirectory.c_str(), 1);
-    Ring::shutdownForExec();
-
-    long maxFD = sysconf(_SC_OPEN_MAX);
-    if (maxFD < 0)
+    if (!ProdigyWorkerBundleExecCarrier::makeInheritable(workerExecCarrierFD))
     {
-      maxFD = 4096;
-    }
-    for (int fd = 3; fd < maxFD; ++fd)
-    {
-      close(fd);
+      if (!workerExecResumeSource)
+        std::fprintf(stderr, "neuron could not pass the worker exec carrier; retrying incumbent recovery\n");
+      workerExecResumeSource = true;
+      queueBundleExecRetry();
+      return;
     }
 
-    String binaryPath = {};
-    binaryPath.assign(paths.binaryPath);
-    Vector<char *> argv = {};
-    if (BrainBase::buildLaunchArgumentsForExec(binaryPath, argv))
+    String failure;
+    if (!workerExecResumeSource && !applyStagedWorkerRuntimeBPF(failure))
     {
-      execv(binaryPath.c_str(), argv.data());
+      std::fprintf(stderr, "neuron could not apply the staged runtime program: %s\n", failure.c_str());
+      workerExecResumeSource = true;
     }
-    execl(binaryPath.c_str(), binaryPath.c_str(), (char *)NULL);
-    _exit(EXIT_FAILURE);
+    if (!workerExecResumeSource && !prodigyPublishPreparedBundleInstall(*workerExecInstall, &failure))
+    {
+      std::fprintf(stderr, "neuron could not publish the successor: %s\n", failure.c_str());
+      workerExecResumeSource = true;
+    }
+    // Re-observe the exact seal after the root exchange and its sync. Both
+    // root descriptors remain pinned, including when the exchange succeeded
+    // but publication did not report durability.
+    if (!workerExecResumeSource && !workerExecSealStillMatches()) workerExecResumeSource = true;
+
+    if (workerExecResumeSource)
+      std::fprintf(stderr, "neuron restarting the incumbent after revocation or failed publication\n");
+    execWorkerBundle(!workerExecResumeSource);
   }
 
   bool receivedBundleSourceIsCurrent(const PendingReceivedBundleArtifact& operation) const
@@ -8851,12 +10242,68 @@ public:
     {
       return;
     }
-    Message::construct(operation->stream->wBuffer,
-                       NeuronTopic::updateBundle,
-                       success,
-                       operation->actualDigest,
-                       operation->failure);
+    const bool advertiseWorkerBundleTransition =
+        success && ProdigyBinaryVersion >= ProdigyWorkerBundleTransitionBindingMinimumVersion &&
+        controlTransportCredentials.enabled &&
+        transportPeerProjectionControlCurrent(operation->stream, operation->streamGeneration, operation->peerUUID) &&
+        controlPeerCurrentlyAuthorized(operation->peerUUID) &&
+        operation->actualDigest == operation->stream->durableWorkerBundleStageSHA256 &&
+        prodigyIsSHA256HexDigest(operation->actualDigest) &&
+        prodigyIsSHA256HexDigest(operation->stream->durableWorkerBundleStageExecutableSHA256);
+    const String capability = ProdigyIngressValidation::workerBundleTransitionStageCapability;
+    const String& status = advertiseWorkerBundleTransition ? capability : operation->failure;
+    Message::construct(operation->stream->wBuffer, NeuronTopic::updateBundle, success, operation->actualDigest, status);
+    operation->stream->workerBundleTransitionAdvertised = advertiseWorkerBundleTransition;
     Ring::queueSend(operation->stream);
+  }
+
+  bool workerStageRequiresRuntimeBPFProof() const
+  {
+    return !isBrain && ProdigyBinaryVersion >= ProdigyPrivateRetainedPrimaryBalancerMinimumVersion &&
+        brain && brain->isolatedTestRuntime && controlTransportCredentials.enabled;
+  }
+
+  static bool verifyWorkerStageRuntimeBPF(PendingReceivedBundleArtifact& operation,
+      const ProdigyApprovedUpgradeBundle& target, String& failure)
+  {
+    ProdigyApprovedUpgradeBundle source;
+    auto& proof = operation.workerRuntimeBPF;
+    if (!prodigyIsSHA256HexDigest(proof.sourceBundleSHA256) ||
+        operation.workerInstalledBundlePath.empty() ||
+        !prodigyApproveBundleUpgradeContract(operation.workerInstalledBundlePath, source, &failure) ||
+        source.bundleSHA256 != proof.sourceBundleSHA256 ||
+        !prodigyClassifySameClusterRuntimeBPFDelta(source, target, proof.delta, &failure)) return false;
+    if (!proof.delta.empty() &&
+        (source.contract.primaryBalancerHandoffVersion != 1 || target.contract.primaryBalancerHandoffVersion != 1 ||
+         !prodigyUpgradeVersionAtLeast(target.contract.binaryVersion, ProdigyPrivateRetainedPrimaryBalancerMinimumVersion)))
+    {
+      failure.assign("staged private worker pair cannot read the primary balancer handoff"_ctv);
+      return false;
+    }
+    proof.targetContractSHA256 = target.contract.contractSHA256;
+    return true;
+  }
+
+  static bool approveExactWorkerBundleStage(PendingReceivedBundleArtifact& operation)
+  {
+    if (operation.workerExecClusterUUID == 0) return true;
+    ProdigyApprovedUpgradeBundle approved;
+    String failure;
+    const String architecture(machineCpuArchitectureName(nametagCurrentBuildMachineArchitecture()));
+    if (prodigyApproveBundleUpgradeContract(operation.prepared.stageBundlePath, approved, &failure) &&
+        approved.bundleSHA256 == operation.actualDigest &&
+        prodigyValidateSameClusterUpgradeTarget(
+            approved, architecture, operation.workerExecClusterUUID, &failure) &&
+        (!operation.verifyWorkerRuntimeBPF || verifyWorkerStageRuntimeBPF(operation, approved, failure)))
+    {
+      operation.approvedExecutableSHA256 = approved.envelope.prodigySHA256;
+      return true;
+    }
+    operation.failure = failure.empty() ?
+        String("worker bundle upgrade contract approval failed"_ctv) : std::move(failure);
+    std::fprintf(stderr, "neuron worker bundle target executable approval failed: %s\n",
+                 operation.failure.c_str());
+    return false;
   }
 
   // Bundle payloads are release-sized. The worker writes only a private,
@@ -8868,6 +10315,7 @@ public:
     String expectedDigest = {};
     Message::extractToStringView(args, bundle);
     Message::extractToStringView(args, expectedDigest);
+    if (acceptedWorkerBundleTransitionOperationID != 0) return;
     if (artifactIO == nullptr || brain == nullptr || streamIsActive(brain) == false ||
         pendingBundleArtifact != nullptr || bundle.size() == 0 || bundle.size() > ProdigyArtifactIO::maximumBytes)
     {
@@ -8876,12 +10324,29 @@ public:
       return;
     }
 
+    brain->durableWorkerBundleStageSHA256.clear();
+    brain->durableWorkerBundleStageExecutableSHA256.clear();
+    brain->durableWorkerStagedRuntimeBPF = {};
+    brain->workerBundleTransitionAdvertised = false;
     auto operation = std::make_shared<PendingReceivedBundleArtifact>();
     operation->stream = brain;
     operation->streamGeneration = brain->ioGeneration;
     operation->peerUUID = brain->tlsPeerUUID;
     operation->bundle.assign(bundle);
     operation->expectedDigest.assign(expectedDigest);
+    if (!isBrain && ProdigyBinaryVersion >= ProdigyWorkerBundleTransitionBindingMinimumVersion &&
+        controlTransportCredentials.enabled && prodigyIsSHA256HexDigest(expectedDigest))
+      operation->workerExecClusterUUID = controlTransportCredentials.self.clusterUUID;
+    operation->verifyWorkerRuntimeBPF = operation->workerExecClusterUUID && workerStageRequiresRuntimeBPFProof();
+    if (operation->verifyWorkerRuntimeBPF)
+    {
+      String installRoot;
+      if (installedBundleDigestReady && prodigyResolveCurrentInstallRoot(installRoot))
+      {
+        operation->workerRuntimeBPF.sourceBundleSHA256 = installedBundleDigest;
+        prodigyResolveInstalledBundlePathForRoot(installRoot, operation->workerInstalledBundlePath);
+      }
+    }
     pendingBundleArtifact = operation;
     const uint64_t bytes = operation->bundle.size();
     if (artifactIO->submit(
@@ -8895,10 +10360,14 @@ public:
               {
                 operation->actualDigest.assign(operation->prepared.sha256);
                 operation->bundle.reset();
+                if (operation->workerExecClusterUUID)
+                  (void)approveExactWorkerBundleStage(*operation);
               }
             },
             [this, operation] {
-              if (operation->prepared.prepared == false || receivedBundleSourceIsCurrent(*operation) == false)
+              if (operation->prepared.prepared == false ||
+                  (operation->workerExecClusterUUID && !operation->failure.empty()) ||
+                  receivedBundleSourceIsCurrent(*operation) == false)
               {
                 queueBundleArtifactResponse(operation, false);
                 clearPendingBundleArtifact(operation);
@@ -8938,6 +10407,14 @@ public:
                                 [operation](std::exception_ptr) {});
                           }
                           return;
+                        }
+                        if (prodigyIsSHA256HexDigest(operation->expectedDigest) &&
+                            operation->actualDigest == operation->expectedDigest)
+                        {
+                          operation->stream->durableWorkerBundleStageSHA256.assign(operation->actualDigest);
+                          operation->stream->durableWorkerBundleStageExecutableSHA256 =
+                              std::move(operation->approvedExecutableSHA256);
+                          operation->stream->durableWorkerStagedRuntimeBPF = std::move(operation->workerRuntimeBPF);
                         }
                         const bool transitionAfterAck = deferredBundleTransition;
                         deferredBundleTransition = false;
@@ -9128,6 +10605,12 @@ public:
     ContainerManager::spinContainer(std::move(plan), replaceContainerUUID, metricPolicy, retainedSource);
   }
 
+  virtual void launchHotRetainedContainerFromBrain(ProdigyHotRetainedSuccessorBootstrap bootstrap)
+  {
+    ContainerManager::spinContainerWithHotHandoff(std::move(bootstrap.bootstrap.plan), 0,
+        bootstrap.bootstrap.metricPolicy, {}, std::move(bootstrap.handoff));
+  }
+
   // Production keeps received application artifacts in the canonical store.
   // Tests override only the root to exercise the identical prepared lifecycle.
   virtual String containerArtifactStoreRoot(void) const
@@ -9161,7 +10644,11 @@ protected:
     }
 
     String inventoryFailure;
-    if (!liveContainerInventoryComplete(inventoryFailure))
+    // Publishing a retained process only queues its Unix control connect.
+    // The successful connect CQE re-arms receive before releasing inventory.
+    if (inheritedWorkerExecSnapshot && !workerExecContainerControlsReady())
+      inventoryFailure.assign("waiting for retained worker application controls"_ctv);
+    if (!inventoryFailure.empty() || !liveContainerInventoryComplete(inventoryFailure))
     {
       // Launch completion wakes the withheld reply. A cgroup may also drain
       // independently, so revisit the inventory on the same control stream.
@@ -10050,6 +11537,177 @@ protected:
 
 public:
 
+  bytell_hash_set<uint128_t> hotRetainedReadbacksPending;
+
+  // This is a short-lived local lifecycle receipt, not a second handoff
+  // authority. The durable handoff stays in Brain's retirement journal; this
+  // cache merely preserves waitid's exact exit observation after its ordinary
+  // Container owner has been destroyed and until the next authenticated
+  // retain-and-stop probe consumes it.
+  struct HotRetainedStopReceipt {
+    ProdigyHotRetainedHandoff handoff;
+    uint32_t memberIndex = UINT32_MAX;
+    pid_t pid = -1;
+    siginfo_t infop = {};
+  };
+  bytell_hash_map<uint128_t, HotRetainedStopReceipt> hotRetainedStopReceipts;
+
+  void recordHotRetainedStopExit(Container *container, const siginfo_t& infop, bool killedOnPurpose)
+  {
+    if (!container || !killedOnPurpose) return;
+    auto found = hotRetainedStopReceipts.find(container->plan.uuid);
+    if (found == hotRetainedStopReceipts.end() || found->second.memberIndex >= found->second.handoff.members.size()) return;
+    const auto& member = found->second.handoff.members[found->second.memberIndex];
+    if (!ContainerManager::hotSourceLifecycleExitObserved(container->pid, killedOnPurpose, false,
+        infop, member)) return;
+    String failure;
+    if (!ContainerManager::writeHotSourceStoppedReceipt(found->second.handoff, member, infop, &failure)) {
+      basics_log("Hot retained stop receipt persistence failed uuid=%llu reason=%s\n",
+          (unsigned long long)container->plan.uuid, failure.c_str());
+      return;
+    }
+    found->second.pid = container->pid;
+    found->second.infop = infop;
+  }
+
+  void replyHotRetainedMemberControl(ProdigyHotRetainedMemberControl& reply)
+  {
+    String encoded;
+    if (brain && BitseryEngine::serialize(encoded, reply)) {
+      Message::construct(brain->wBuffer, NeuronTopic::hotRetainedHandoff, encoded);
+      Ring::queueSend(brain);
+    }
+  }
+
+  bool scheduleHotRetainedReadback(ProdigyHotRetainedMemberControl request)
+  {
+    const uint128_t sourceUUID = request.handoff.members[request.memberIndex].sourceContainerUUID;
+    if (hotRetainedReadbacksPending.contains(sourceUUID)) return true;
+    if (!artifactIO || !brain) return false;
+    const auto generation = brain->ioGeneration;
+    const std::weak_ptr<uint8_t> lifetime = brain->connectionLifetime;
+    const std::weak_ptr<uint8_t> operationLifetime = asyncOperationLifetime;
+    auto reply = std::make_shared<ProdigyHotRetainedMemberControl>(std::move(request));
+    hotRetainedReadbacksPending.insert(sourceUUID);
+    auto complete = [this, operationLifetime, lifetime, generation, sourceUUID, reply] {
+      // The artifact worker can finish after Neuron teardown.  Do not touch
+      // its pending set or control stream unless its owning operation still
+      // exists; the durable handoff will be retried by the next owner.
+      if (operationLifetime.expired()) return;
+      hotRetainedReadbacksPending.erase(sourceUUID);
+      if (!lifetime.expired() && brain && brain->ioGeneration == generation && streamIsActive(brain))
+        replyHotRetainedMemberControl(*reply);
+    };
+    if (artifactIO->submit(0,
+        [reply] {
+          reply->ready = ContainerManager::stageHotRetainedReadback(reply->handoff,
+              reply->handoff.members[reply->memberIndex], reply->successorConfig, reply->proof, &reply->failure);
+        }, complete, [complete, reply](std::exception_ptr) {
+          reply->failure.assign("Hot retained readback worker failed"_ctv);
+          complete();
+        })) return true;
+    hotRetainedReadbacksPending.erase(sourceUUID);
+    return false;
+  }
+
+  void handleHotRetainedMemberControl(ProdigyHotRetainedMemberControl request)
+  {
+    using Action = ProdigyHotRetainedMemberAction;
+    using Phase = ProdigyHotRetainedHandoffPhase;
+    if (!brain || !streamIsActive(brain) || !brain->tlsPeerVerified || request.response || request.ready ||
+        request.protocolVersion != ProdigyHotRetainedMemberControl::version || !request.failure.empty() ||
+        request.memberIndex >= request.handoff.members.size()) return;
+    if (request.action == Action::discover) {
+      auto& scope = request.handoff;
+      auto& local = scope.members[request.memberIndex];
+      if (scope.protocolVersion != ProdigyHotRetainedHandoff::version || !scope.operationUUID ||
+          !statefulPreparationClusterMatches(scope.clusterUUID) || scope.members.size() != 3 ||
+          scope.receipt.phase != Phase::prepared || scope.receipt.generation != 0 || !scope.memberProofs.empty() ||
+          !scope.receipt.proofSHA256.empty() || !request.challenge || local.machineUUID != uuid ||
+          !local.sourceContainerUUID || !local.runtimeIncarnation || !prodigyIsSHA256HexDigest(local.runtimePlanSHA256) ||
+          local.sourcePID || local.sourceStartTicks || local.sourceDevice || local.sourceInode ||
+          local.sourceUID || local.sourceGID || !local.sourceBootID.empty()) return;
+      request.response = true;
+      const auto found = containers.find(local.sourceContainerUUID);
+      auto* source = found == containers.end() ? nullptr : found->second;
+      if (!source || source->killedOnPurpose || source->plan.config.containerBlobSHA256 != scope.sourceArtifactSHA256 ||
+          source->plan.config.containerBlobBytes != scope.sourceArtifactBytes)
+        request.failure.assign("Hot discovery source artifact or running process changed"_ctv);
+      else
+        request.ready = Container::observeHotSource(source, scope, local, &request.failure);
+      replyHotRetainedMemberControl(request);
+      return;
+    }
+    if (request.challenge != request.handoff.receipt.generation || !prodigyHotRetainedHandoffValid(request.handoff)) return;
+    const auto& handoff = request.handoff;
+    const auto& member = handoff.members[request.memberIndex];
+    if (member.machineUUID != uuid || !statefulPreparationClusterMatches(handoff.clusterUUID)) return;
+    if (request.action == Action::artifactReady) {
+      request.response = true;
+      request.ready = ContainerStore::containsAppArtifactBytes(
+          handoff.successorDeploymentID, handoff.successorArtifactBytes, nullptr,
+          &handoff.successorArtifactSHA256);
+      if (!request.ready)
+        request.failure.assign("Hot successor artifact is not present in the exact local cache"_ctv);
+      replyHotRetainedMemberControl(request);
+      return;
+    }
+    auto position = containers.find(member.sourceContainerUUID);
+    auto* live = position == containers.end() ? nullptr : position->second;
+    request.response = true;
+    if (request.action == Action::inspect && handoff.receipt.phase == Phase::prepared) {
+      request.ready = ContainerManager::hotSourceMatches(live, handoff, member, &request.failure);
+    } else if (request.action == Action::retainAndStop && handoff.receipt.phase == Phase::writerFenced) {
+      if (live) {
+        if (!live->killedOnPurpose && ContainerManager::sealHotSourceStop(live, handoff, member, &request.failure)) {
+          if (!retireContainerLaunch(member.sourceContainerUUID)) {
+            request.failure.assign("Hot source restart gate cannot retire the current launch"_ctv);
+          } else {
+            HotRetainedStopReceipt pending = {};
+            pending.handoff = handoff;
+            pending.memberIndex = request.memberIndex;
+            pending.pid = live->pid;
+            hotRetainedStopReceipts.insert_or_assign(member.sourceContainerUUID, std::move(pending));
+            live->stop();
+          }
+        }
+        // Stopping is asynchronous.  Do not acknowledge this phase merely
+        // because a signal was sent or /proc happened to be absent: waitid
+        // must have reaped the exact recorded PID and the retained direct
+        // store/cgroup must still match the sealed handoff identity.
+        if (live->killedOnPurpose && request.failure.empty()) {
+          request.ready = ContainerManager::hotSourceLifecycleStopped(live, member, &request.failure) &&
+              ContainerManager::hotSourceFenceMatches(handoff, member);
+        }
+      } else {
+        const auto receipt = hotRetainedStopReceipts.find(member.sourceContainerUUID);
+        if (receipt != hotRetainedStopReceipts.end() && receipt->second.memberIndex == request.memberIndex &&
+            receipt->second.handoff.sameIdentity(handoff) &&
+            ContainerManager::hotSourceLifecycleExitObserved(receipt->second.pid, true, false,
+                receipt->second.infop, member, &request.failure)) {
+          request.ready = ContainerManager::hotSourceStopped(member, &request.failure) &&
+              ContainerManager::hotSourceFenceMatches(handoff, member);
+        } else if (ContainerManager::hotSourceStoppedReceiptMatches(handoff, member, &request.failure)) {
+          request.ready = ContainerManager::hotSourceStopped(member, &request.failure) &&
+              ContainerManager::hotSourceFenceMatches(handoff, member);
+        } else if (!isPendingContainerLaunch(member.sourceContainerUUID)) {
+          // A Neuron restart cannot infer a writer exit from PID absence; hold
+          // the handoff for explicit recovery rather than advancing a
+          // potentially live source.
+          request.failure.assign("Hot source lifecycle owner is unavailable for stop attestation"_ctv);
+        }
+      }
+    } else if (request.action == Action::readback && handoff.receipt.phase == Phase::sourceStopped) {
+      if (live || isPendingContainerLaunch(member.sourceContainerUUID)) return;
+      // sourceStopped is now durably replicated by Brain; the prior local
+      // waitid receipt has served its only purpose.
+      hotRetainedStopReceipts.erase(member.sourceContainerUUID);
+      if (scheduleHotRetainedReadback(request)) return;
+      request.failure.assign("Hot retained readback worker is unavailable"_ctv);
+    } else return;
+    replyHotRetainedMemberControl(request);
+  }
+
   void neuronHandler(Message *message)
   {
     if (brain != nullptr && brain->commandsRejected)
@@ -10078,7 +11736,14 @@ public:
     uint8_t *args = message->args;
     uint8_t *terminal = message->terminal();
 
-    if (ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, args, terminal) == false)
+    ProdigyWorkerBundleTransitionBinding workerBinding;
+    uint8_t workerTransitionMarker = 0;
+    uint64_t workerTransitionSequence = 0;
+    const bool payloadValid = topic == NeuronTopic::transitionToNewBundle
+        ? ProdigyIngressValidation::decodeWorkerBundleTransitionPayload(
+            args, terminal, workerBinding, &workerTransitionMarker, &workerTransitionSequence)
+        : ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, args, terminal);
+    if (!payloadValid)
     {
       PRODIGY_DEBUG_LOG(
           "neuron brain control reject reason=invalid-payload topic=%u argsBytes=%llu emptyPayload=%d\n",
@@ -10508,6 +12173,15 @@ public:
           Ring::queueSend(container);
           break;
         }
+      case NeuronTopic::hotRetainedHandoff:
+        {
+          String encoded;
+          Message::extractToStringView(args, encoded);
+          ProdigyHotRetainedMemberControl request;
+          if (args == terminal && BitseryEngine::deserializeSafe(encoded, request))
+            handleHotRetainedMemberControl(std::move(request));
+          break;
+        }
       case NeuronTopic::statefulDataAuthority:
         {
           uint128_t uuid = 0;
@@ -10523,7 +12197,7 @@ public:
                 current->second->plan.config.deploymentID() != preparation.deploymentID ||
                 current->second->plan.shardGroup != preparation.shardGroup ||
                 current->second->plan.nShardGroups != preparation.nShardGroups ||
-                preparation.clusterUUID != controlTransportCredentials.self.clusterUUID) break;
+                !statefulPreparationClusterMatches(preparation.clusterUUID)) break;
             current->second->statefulPreparationRequest = preparation;
             Message::construct(current->second->wBuffer, ContainerTopic::statefulDataAuthority, encoded);
             Ring::queueSend(current->second);
@@ -11097,18 +12771,55 @@ public:
         }
       case NeuronTopic::transitionToNewBundle:
         {
-          uint8_t marker = 0;
-          Message::extractArg<ArgumentNature::fixed>(args, marker);
-          if (marker == 1)
+          if (workerTransitionMarker == ProdigyIngressValidation::solicitWorkerBundleResetReceipt)
           {
-            if (pendingBundleArtifact != nullptr)
+            receiveWorkerBundleResetSolicitation();
+            break;
+          }
+          if (workerTransitionMarker == ProdigyIngressValidation::retireWorkerBundleResetCarrier)
+          {
+            receiveWorkerBundleCarrierRetirement(workerBinding, workerTransitionSequence);
+            break;
+          }
+          // Drain and recovery ownership survive a revoked command and a
+          // control-stream replacement. The same rollback operation cannot
+          // start a second drain in the resumed process.
+          if (bundleExecQuiescing || acceptedWorkerBundleTransitionOperationID != 0 ||
+              inheritedWorkerExecSnapshot) break;
+          if (!workerBinding.empty())
+          {
+            if (refusedWorkerBundlePreparation.operationID == workerBinding.operationID ||
+                (retiredWorkerBundleResumedSource &&
+                 retiredWorkerBundleBinding.operationID == workerBinding.operationID))
             {
-              deferredBundleTransition = true;
+              (void)reportRefusedWorkerBundlePreparation(workerBinding);
+              break;
             }
-            else
+            const uint64_t streamGeneration = brain ? brain->ioGeneration : 0;
+            if (!workerBundleTransitionSourceCurrent(workerBinding, streamGeneration))
             {
-              transitionToNewBundle();
+              basics_log("neuron rejected bound bundle transition without a current source and durable stage\n");
+              // Only the current enrolled master on the exact source archive
+              // can receive a refusal. A stale command cannot displace the
+              // retained refusal for another operation.
+              if ((refusedWorkerBundlePreparation.empty() || refusedWorkerBundlePreparation == workerBinding) &&
+                  reportRefusedWorkerBundlePreparation(workerBinding))
+                refusedWorkerBundlePreparation = workerBinding;
+              break;
             }
+            acceptedWorkerBundleTransitionOperationID = workerBinding.operationID;
+            refusedWorkerBundlePreparation = {};
+            validatedWorkerBundleTransitionIOGeneration = streamGeneration;
+            validatedWorkerBundleTransition = std::move(workerBinding);
+            transitionToNewBundle();
+          }
+          else if (pendingBundleArtifact != nullptr)
+          {
+            deferredBundleTransition = true;
+          }
+          else
+          {
+            transitionToNewBundle();
           }
           break;
         }
@@ -11182,6 +12893,7 @@ public:
             prodigyApplyInternalRuntimeEnvironmentDefaults(config);
             configuredInterContainerMTU = config.test.enabled ? config.test.interContainerMTU : 0;
             configuredFakeIpv4Boundary = config.test.enabled && config.test.enableFakeIpv4Boundary;
+            if (brain) brain->isolatedTestRuntime = config.test.enabled && !config.test.enableFakeIpv4Boundary;
             if (uint32_t maxSegmentSize = controlPlaneTCPMaxSegmentSize(AF_INET6); maxSegmentSize > 0)
             {
               if (brainListener.isFixedFile && brainListener.fslot >= 0)
@@ -11285,7 +12997,22 @@ public:
           ContainerPlan plan;
           NeuronContainerMetricPolicy metricPolicy;
           NeuronContainerBootstrap bootstrap;
-          if (BitseryEngine::deserializeSafe(buffer, bootstrap))
+          ProdigyHotRetainedSuccessorBootstrap hotBootstrap;
+          const bool hotSuccessor = BitseryEngine::deserializeSafe(buffer, hotBootstrap) &&
+              hotBootstrap.protocolVersion == ProdigyHotRetainedSuccessorBootstrap::version;
+          if (hotSuccessor)
+          {
+            plan = hotBootstrap.bootstrap.plan;
+            metricPolicy = hotBootstrap.bootstrap.metricPolicy;
+            if (replaceContainerUUID || !prodigyHotRetainedHandoffValid(hotBootstrap.handoff) ||
+                hotBootstrap.handoff.receipt.phase < ProdigyHotRetainedHandoffPhase::successorAdmitted ||
+                plan.config.deploymentID() != hotBootstrap.handoff.successorDeploymentID)
+            {
+              basics_log("neuron spinContainer Hot successor handoff is not admitted or exact\n");
+              break;
+            }
+          }
+          else if (BitseryEngine::deserializeSafe(buffer, bootstrap))
           {
             plan = std::move(bootstrap.plan);
             metricPolicy = bootstrap.metricPolicy;
@@ -11306,6 +13033,11 @@ public:
           RetainedContainerStorageSource retainedSource;
           if (args != terminal)
           {
+            if (hotSuccessor)
+            {
+              basics_log("neuron spinContainer Hot successor cannot carry a legacy retained source\n");
+              break;
+            }
             String serializedSource;
             Message::extractToStringView(args, serializedSource);
             if (args != terminal || BitseryEngine::deserializeSafe(serializedSource, retainedSource) == false ||
@@ -11315,7 +13047,10 @@ public:
               break;
             }
           }
-          launchContainerFromBrain(std::move(plan), replaceContainerUUID, metricPolicy, retainedSource);
+          if (hotSuccessor)
+            launchHotRetainedContainerFromBrain(std::move(hotBootstrap));
+          else
+            launchContainerFromBrain(std::move(plan), replaceContainerUUID, metricPolicy, retainedSource);
           // Replacement is asynchronous and can reject before stopping the old
           // owner. Its destruction finalizer, not dispatch, acknowledges removal.
 
@@ -11419,6 +13154,54 @@ public:
 
           break;
         }
+      case NeuronTopic::stopDrainedReplacement:
+        {
+          uint128_t containerUUID = 0;
+          uint64_t deploymentID = 0;
+          uint32_t containerID = 0;
+          uint64_t successorID = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          Message::extractArg<ArgumentNature::fixed>(args, deploymentID);
+          Message::extractArg<ArgumentNature::fixed>(args, containerID);
+          Message::extractArg<ArgumentNature::fixed>(args, successorID);
+
+          auto current = containers.find(containerUUID);
+          if (current == containers.end() || !current->second)
+          {
+            const bool completed = std::any_of(drainedReplacementReceipts.begin(), drainedReplacementReceipts.end(),
+                [&](const DrainedReplacementReceipt& receipt) {
+                  return receipt.containerUUID == containerUUID && receipt.deploymentID == deploymentID &&
+                         receipt.containerID == containerID && receipt.successorID == successorID;
+                });
+            if (completed && brain != nullptr && streamIsActive(brain))
+            {
+              Message::construct(brain->wBuffer, NeuronTopic::stopDrainedReplacement,
+                                 containerUUID, deploymentID, containerID, successorID, uint8_t(1));
+              Ring::queueSend(brain);
+            }
+            break;
+          }
+          Container *container = current->second;
+          if (args != terminal || container->pendingDestroy || container->pid <= 0 || !streamIsActive(container) ||
+              container->plan.config.type != ApplicationType::stateless ||
+              container->plan.config.applicationID != 6 ||
+              container->plan.config.deploymentID() != deploymentID ||
+              generateLocalContainerID(container->plan.fragment) != containerID ||
+              !container->replacementTCPDrainPublished ||
+              container->replacementTCPSuccessorDeploymentID != successorID ||
+              !container->app6GracefulDrainCapable || !retireContainerLaunch(containerUUID))
+          {
+            break;
+          }
+
+          // The durable all-router drain has converged and this exact App6
+          // session advertised capability.  A duplicate command only retains
+          // the pending exact receipt; it never creates a forced-stop timer.
+          container->pendingDrainedReplacementAck = true;
+          container->pendingDrainedReplacementSuccessorID = successorID;
+          container->stopDrainedReplacement();
+          break;
+        }
       case NeuronTopic::killContainer:
         {
           // containerUUID(16)
@@ -11487,24 +13270,66 @@ public:
         }
       case NeuronTopic::resetSwitchboardState:
         {
-          privateOverlayHostRoutingReady = false;
-          publicIPv6EndpointTransitProgrammed = false;
-          publishUpstreamIngressForwardingReadiness();
-          if (bgp)
+          // Check the installed evidence before the reset's router setters
+          // deliberately mark the data plane dirty for reconciliation.
+          bool retainLocalWormholes = false;
+          ProdigyBoundWorkerSwitchboardReset boundProof;
+          String serialized;
+          const bool hasLocalOwnerProof = args != terminal;
+          if (hasLocalOwnerProof) Message::extractToStringView(args, serialized);
+          const bool hasBoundProof = !serialized.empty() &&
+              uint8_t(serialized[0]) == ProdigyBoundWorkerSwitchboardReset::version;
+          if (!hasBoundProof && inheritedWorkerBundleResetBinding() && brain &&
+              brain->acceptedWorkerBundleResetSequence == 0)
           {
-            bgp->resetPublicRoutablePrefixes();
+            rejectWorkerBundleReset(nullptr);
+            break;
           }
-
-          publicIPv6TunnelLastHops.clear();
-          cloudWorkerGrants.clear();
-          overlayRoutingConfig = {};
-          syncOverlayRoutingPrograms();
-          whiteholeBindingsByContainer.clear();
-          syncWhiteholeBindingsProgram();
-
-          invalidateCousinAdmissionsForSwitchboardReset();
-          ensureSwitchboard()->setLocalContainerSubnet(lcsubnet6);
-          ensureSwitchboard()->resetState();
+          if (hasBoundProof)
+          {
+            const auto *binding = currentWorkerBundleResetEvidence();
+            if (serialized.size() > SwitchboardLocalWormholeSnapshot::maximumBytes ||
+                !BitseryEngine::deserializeSafe(serialized, boundProof) ||
+                !prodigyBoundWorkerSwitchboardResetValid(boundProof) || !binding || boundProof.binding != *binding ||
+                boundProof.machineUUID != controlTransportCredentials.self.nodeUUID ||
+                !brain->workerBundleResetSolicitationAnswered ||
+                brain->pendingWorkerBundleResetSequence != 0 ||
+                boundProof.sequence != brain->acceptedWorkerBundleResetSequence + 1)
+            {
+              rejectWorkerBundleReset(nullptr);
+              break;
+            }
+            applyBoundWorkerSwitchboardReset(std::move(boundProof));
+            break;
+          }
+          else if (brain && brain->workerBundleResetSolicitationAnswered &&
+                   brain->acceptedWorkerBundleResetSequence == 0)
+          {
+            rejectWorkerBundleReset(nullptr);
+            break;
+          }
+          else if (hasLocalOwnerProof && switchboard)
+          {
+            SwitchboardLocalWormholeSnapshot snapshot;
+            if (serialized.size() > SwitchboardLocalWormholeSnapshot::maximumBytes ||
+                !BitseryEngine::deserializeSafe(serialized, snapshot))
+              basics_log("neuron switchboard reset received malformed local owner proof\n");
+            else
+              retainLocalWormholes = switchboard->canRetainLocalWormholes(snapshot, [this](const auto& expected) {
+                Container *container = findTrackedContainerByLocalID(expected.containerID);
+                SwitchboardWormholeDesiredState desired;
+                String encoded, revision;
+                if (!container || container->plan.state != ContainerState::healthy || !container->plan.runtimeReady ||
+                    !buildContainerWormholeDesiredState(container->plan, container->plan.wormholes, desired) ||
+                    !prodigyEncodeWormholeDesiredState(desired, encoded) ||
+                    !prodigyComputeWormholeDesiredStateRevision(expected.containerID, encoded, revision) ||
+                    revision != expected.revision) return SwitchboardLocalWormholeOwner{};
+                return localSwitchboardWormholeOwner(container);
+              });
+          }
+          PRODIGY_DEBUG_LOG("neuron switchboard reset localOwnerProof=%d retainedLocalWormholes=%d\n",
+                            int(hasLocalOwnerProof), int(retainLocalWormholes));
+          applySwitchboardStateReset(retainLocalWormholes);
           break;
         }
       case NeuronTopic::configureSwitchboardRoutableSubnets:
@@ -11580,9 +13405,21 @@ public:
             valid = false;
           if (valid)
           {
-            if (Container *container = findTrackedContainerByLocalID(operation.containerID); container != nullptr)
+            Container *container = findTrackedContainerByLocalID(operation.containerID);
+            if (desired.protocolVersion == 2 && !container &&
+                generateLocalContainerID(uint8_t(operation.containerID >> 24)) == operation.containerID)
+              valid = false;
+            if (container != nullptr)
             {
               valid = strengthenWormholeDesiredStateForLocalPlan(container->plan, desired);
+              const bool retiring = desired.protocolVersion == 2;
+              valid = valid && (!retiring ||
+                  (container->plan.uuid == desired.replacementSourceUUID &&
+                   container->plan.config.type == ApplicationType::stateless &&
+                   container->plan.config.applicationID == 6));
+              // Once this incarnation has been removed from new-flow rings,
+              // an unmarked refresh must not silently re-admit it.
+              valid = valid && (retiring || !container->replacementTCPDrainPublished);
               // The operation revision covers the sender's exact desired
               // bytes.  Do not acknowledge an applied local strengthening as
               // that older/raw revision: Brain must retry with its own
@@ -11599,15 +13436,23 @@ public:
           else
           {
             ensureSwitchboard()->setLocalContainerSubnet(lcsubnet6);
-            operation.status = ensureSwitchboard()->openWormholes(operation.containerID, desired);
-            syncSwitchboardBalancerOverlayRoutingProgram();
+            // A v2 operation is a retirement marker over the already-applied
+            // endpoint set.  Reopening it could rebind targets or erase TCP
+            // affinity on a non-owner router.
+            operation.status = desired.protocolVersion == 2
+                ? SwitchboardWormholeOperationStatus::applied
+                : openWorkerWormholes(*ensureSwitchboard(), operation.containerID, desired, false,
+                    findTrackedContainerByLocalID(operation.containerID));
+            if (desired.protocolVersion != 2)
+              syncSwitchboardBalancerOverlayRoutingProgram();
 
             // The open topic must converge the live local peer runtime immediately
             // for the owning container, otherwise first in-cluster packets can race
             // ahead of the peer-program map update and miss the wormhole binding.
-            if (Container *container = findTrackedContainerByLocalID(operation.containerID); container != nullptr)
+            if (desired.protocolVersion != 2)
             {
-              syncContainerSwitchboardRuntime(container);
+              if (Container *container = findTrackedContainerByLocalID(operation.containerID))
+                syncContainerSwitchboardRuntime(container);
             }
           }
           if (valid == false)
@@ -11616,8 +13461,32 @@ public:
           }
           const uint32_t requestContainerID = operation.containerID;
           const bool admitted = valid && operation.status == SwitchboardWormholeOperationStatus::applied;
+          const bool retiring = admitted && desired.protocolVersion == 2;
+          const uint128_t retiringUUID = desired.replacementSourceUUID;
+          const uint64_t successorID = desired.replacementTCPDrain;
+          const uint64_t waiterID = desired.replacementWaiterDeploymentID;
           auto respond = wormholeOperationReply(std::move(operation));
-          if (admitted)
+          if (retiring)
+          {
+            const bool localOwner = generateLocalContainerID(uint8_t(requestContainerID >> 24)) == requestContainerID;
+            ensureSwitchboard()->drainTCPWormholes(requestContainerID, desired,
+                  [this, localOwner, requestContainerID, retiringUUID, successorID, waiterID, respond = std::move(respond)](bool ready) mutable {
+                    if (ready && localOwner)
+                    {
+                      Container *current = findTrackedContainerByLocalID(requestContainerID);
+                      if (!current || current->plan.uuid != retiringUUID)
+                      {
+                        respond(false);
+                        return;
+                      }
+                      current->replacementTCPDrainPublished = true;
+                      current->replacementTCPSuccessorDeploymentID = successorID;
+                      current->replacementTCPWaiterDeploymentID = waiterID;
+                    }
+                    respond(ready);
+                  });
+          }
+          else if (admitted)
             ensureSwitchboard()->whenRingsReady(requestContainerID, std::move(respond));
           else
             respond(false);
@@ -11673,6 +13542,11 @@ public:
 
           ensureSwitchboard()->setLocalContainerSubnet(lcsubnet6);
           ensureSwitchboard()->closeWormholesToContainer(containerID);
+          // Brain sends terminal close after consuming the exact exit proof.
+          // Ordered control delivery allows Neuron to retire its replay copy.
+          for (auto it = drainedReplacementReceipts.begin(); it != drainedReplacementReceipts.end();)
+            if (it->containerID == containerID) it = drainedReplacementReceipts.erase(it);
+            else ++it;
           if (Container *container = findTrackedContainerByLocalID(containerID); container != nullptr)
           {
             syncContainerSwitchboardRuntime(container);
@@ -12582,6 +14456,13 @@ public:
 
       if constexpr (std::is_same_v<T, NeuronBrainControlStream>)
       {
+        if (stream->closeAfterWorkerBundleResetFailure && !queueAnotherSend &&
+            stream->wBuffer.outstandingBytes() == 0 && stream == brain && streamIsActive(stream))
+        {
+          stream->closeAfterWorkerBundleResetFailure = false;
+          queueCloseIfActive(stream);
+          return;
+        }
         if (stream->closeAfterTransportLifecycleAck && !queueAnotherSend && stream->wBuffer.outstandingBytes() == 0 &&
             stream == brain && streamIsActive(stream))
         {
@@ -13059,6 +14940,8 @@ public:
       {
         Ring::queueSend(container);
       }
+      if (inheritedWorkerExecSnapshot && container->pendingRecv)
+        pendingContainerInventorySettled();
     }
     else
     {
@@ -13321,6 +15204,7 @@ public:
 
   void popContainer(Container *container) override
   {
+    retireInheritedEndpointProcess(container->plan.uuid);
     if (container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
     {
       (void)revokeCrossClusterMasqueGatewayReadiness(container->plan.uuid);

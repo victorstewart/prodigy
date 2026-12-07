@@ -769,6 +769,44 @@ static bool extractContainerResourceObservation(uint8_t *& cursor, uint8_t *term
       extractFixed(cursor, terminal, applied) && applied <= 1 && cursor == terminal;
 }
 
+constexpr inline uint8_t solicitWorkerBundleResetReceipt = 3;
+constexpr inline uint8_t workerBundleResetResult = 4;
+// A retaining reset deliberately keeps the inherited exec carrier alive until
+// Brain has replayed its authoritative routes and inventory.  This separate,
+// directional round trip is the only way a worker may subsequently discard
+// that carrier.
+constexpr inline uint8_t retireWorkerBundleResetCarrier = 5;
+constexpr inline uint8_t workerBundleResetRetirementResult = 6;
+
+static bool decodeWorkerBundleBinding(uint8_t *& args, uint8_t *terminal,
+    ProdigyWorkerBundleTransitionBinding& binding)
+{
+  String encoded;
+  constexpr uint32_t bindingBytes = 3 * 16 + 2 * (1 + 64) + 2 * 8;
+  return extractVariableStringView(args, terminal, encoded) && encoded.size() == bindingBytes &&
+      BitseryEngine::deserializeSafe(encoded, binding) && prodigyWorkerBundleTransitionBindingValid(binding);
+}
+
+struct WorkerBundleResetReceipt {
+  uint8_t marker = 0;
+  ProdigyWorkerBundleTransitionBinding binding;
+  uint64_t sequence = 0;
+  uint8_t applied = 0;
+};
+
+static bool decodeWorkerBundleResetReceipt(uint8_t *args, uint8_t *terminal, WorkerBundleResetReceipt& receipt)
+{
+  receipt = {};
+  if (!args || !terminal || args >= terminal ||
+      !extractFixed(args, terminal, receipt.marker) ||
+      (receipt.marker != solicitWorkerBundleResetReceipt && receipt.marker != workerBundleResetResult &&
+       receipt.marker != workerBundleResetRetirementResult) ||
+      !decodeWorkerBundleBinding(args, terminal, receipt.binding)) return false;
+  if (receipt.marker == solicitWorkerBundleResetReceipt) return args == terminal;
+  return extractFixed(args, terminal, receipt.sequence) && receipt.sequence != 0 &&
+      extractFixed(args, terminal, receipt.applied) && receipt.applied <= 1 && args == terminal;
+}
+
 static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint8_t *terminal)
 {
   if (args == nullptr || terminal == nullptr || args > terminal)
@@ -780,6 +818,8 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
 
   switch (NeuronTopic(rawTopic))
   {
+    case NeuronTopic::hotRetainedHandoff:
+      return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
     case NeuronTopic::globalSingleWriterControl:
       return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
     case NeuronTopic::nametagQualificationMachineBoot:
@@ -943,6 +983,19 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         }
         return (cursor == terminal);
       }
+    case NeuronTopic::stopDrainedReplacement:
+      {
+        uint128_t containerUUID = 0;
+        uint64_t deploymentID = 0;
+        uint32_t containerID = 0;
+        uint64_t successorID = 0;
+        uint8_t applied = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+               extractFixed(cursor, terminal, deploymentID) && deploymentID != 0 &&
+               extractFixed(cursor, terminal, containerID) && containerID != 0 &&
+               extractFixed(cursor, terminal, successorID) && successorID != 0 &&
+               extractFixed(cursor, terminal, applied) && applied <= 1 && cursor == terminal;
+      }
     case NeuronTopic::openSwitchboardWormholes:
       {
         return consumeVariable(cursor, terminal) && cursor == terminal;
@@ -1074,13 +1127,57 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
       }
     case NeuronTopic::transitionToNewBundle:
       {
-        return false;
+        WorkerBundleResetReceipt receipt;
+        return decodeWorkerBundleResetReceipt(cursor, terminal, receipt);
       }
     default:
       {
         return false;
       }
   }
+}
+
+constexpr inline uint8_t legacyWorkerBundleTransition = 1;
+constexpr inline uint8_t boundWorkerBundleTransition = 2;
+// The legacy updateBundle decoder accepts a variable status field on
+// success, and the legacy Brain only reads its contents on failure.
+constexpr inline auto workerBundleTransitionStageCapabilityV1 = "worker-bundle-transition/1"_ctv;
+// Version 2 adds the authenticated post-replay carrier-retirement exchange.
+// Keep v1 named for mixed-cohort admission, while fixed workers advertise v2.
+constexpr inline auto workerBundleTransitionStageCapability = "worker-bundle-transition/2"_ctv;
+
+// A refusal before quiescence is a negative acknowledgment on the existing
+// updateBundle reply, which older Brains already understand as a failure.
+constexpr inline char workerBundlePreparationRefusalPrefix[] = "worker refused bundle preparation before quiescence for ";
+static inline String workerBundlePreparationRefusal(uint128_t operation)
+{
+  String status(workerBundlePreparationRefusalPrefix);
+  status.append(String::toHex(operation));
+  return status;
+}
+
+static bool decodeWorkerBundleTransitionPayload(uint8_t *args, uint8_t *terminal,
+    ProdigyWorkerBundleTransitionBinding& binding, uint8_t *decodedMarker = nullptr,
+    uint64_t *decodedSequence = nullptr)
+{
+  binding = {};
+  if (decodedSequence) *decodedSequence = 0;
+  if (!args || !terminal || args >= terminal) return false;
+  uint8_t marker = 0;
+  if (!extractFixed(args, terminal, marker)) return false;
+  if (decodedMarker) *decodedMarker = marker;
+  if (marker == legacyWorkerBundleTransition || marker == solicitWorkerBundleResetReceipt) return args == terminal;
+  if (marker == boundWorkerBundleTransition)
+    return decodeWorkerBundleBinding(args, terminal, binding) && args == terminal;
+  if (marker == retireWorkerBundleResetCarrier)
+  {
+    uint64_t sequence = 0;
+    if (!decodeWorkerBundleBinding(args, terminal, binding) || !extractFixed(args, terminal, sequence) ||
+        sequence == 0 || args != terminal) return false;
+    if (decodedSequence) *decodedSequence = sequence;
+    return true;
+  }
+  return false;
 }
 
 static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uint8_t *terminal)
@@ -1094,6 +1191,8 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
 
   switch (NeuronTopic(rawTopic))
   {
+    case NeuronTopic::hotRetainedHandoff:
+      return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
     case NeuronTopic::globalSingleWriterControl:
       {
         uint128_t containerUUID = 0;
@@ -1334,6 +1433,17 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         }
         return (cursor == terminal);
       }
+    case NeuronTopic::stopDrainedReplacement:
+      {
+        uint128_t containerUUID = 0;
+        uint64_t deploymentID = 0;
+        uint32_t containerID = 0;
+        uint64_t successorID = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+               extractFixed(cursor, terminal, deploymentID) && deploymentID != 0 &&
+               extractFixed(cursor, terminal, containerID) && containerID != 0 &&
+               extractFixed(cursor, terminal, successorID) && successorID != 0 && cursor == terminal;
+      }
     case NeuronTopic::taskAttemptTerminalAck:
       {
         uint64_t deploymentID = 0;
@@ -1374,8 +1484,8 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
       }
     case NeuronTopic::transitionToNewBundle:
       {
-        uint8_t marker = 0;
-        return extractFixed(cursor, terminal, marker) && cursor == terminal;
+        ProdigyWorkerBundleTransitionBinding binding;
+        return decodeWorkerBundleTransitionPayload(cursor, terminal, binding);
       }
     case NeuronTopic::advertisementPairing:
       {
@@ -1397,7 +1507,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
       }
     case NeuronTopic::resetSwitchboardState:
       {
-        return (cursor == terminal);
+        return cursor == terminal || (consumeVariable(cursor, terminal) && cursor == terminal);
       }
     case NeuronTopic::configureRuntimeEnvironment:
     case NeuronTopic::pullContainerLogs:
@@ -1533,6 +1643,13 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
       {
         return (cursor == terminal);
       }
+    case ContainerTopic::app6GracefulDrain:
+      {
+        uint8_t version = 0;
+        uint8_t phase = 0;
+        return extractFixed(cursor, terminal, version) && version == 1 &&
+               extractFixed(cursor, terminal, phase) && (phase == 1 || phase == 2) && cursor == terminal;
+      }
     case ContainerTopic::statistics:
       {
         return consumeMetricPairs(cursor, terminal);
@@ -1602,6 +1719,8 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
       return consumeVariableBounded(cursor, terminal, ProdigyCousinSessionMaximumBytes) && cursor == terminal;
     case ContainerTopic::cousinCarrierFrame:
       return consumeVariableBounded(cursor, terminal, ProdigyCousinCarrierMaximumPayloadBytes + 128) && cursor == terminal;
+    case ContainerTopic::app6GracefulDrain:
+      return terminal - cursor == 2 && cursor[0] == 1 && (cursor[1] == 2 || cursor[1] == 3);
     case ContainerTopic::none:
     case ContainerTopic::ping:
     case ContainerTopic::pong:

@@ -131,6 +131,28 @@ static void serialize(S&& serializer, MothershipProdigyClusterAzureConfig& confi
   serializer.text1b(config.managedIdentityResourceID, UINT32_MAX);
 }
 
+struct MothershipTestPublicIngressBinding {
+  String publicIPv4;
+  String nextHopIPv4;
+  uint128_t subnetUUID = 0;
+  uint128_t machineUUID = 0;
+
+  bool operator==(const MothershipTestPublicIngressBinding& other) const
+  {
+    return publicIPv4.equals(other.publicIPv4) && nextHopIPv4.equals(other.nextHopIPv4) &&
+           subnetUUID == other.subnetUUID && machineUUID == other.machineUUID;
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipTestPublicIngressBinding& binding)
+{
+  serializer.text1b(binding.publicIPv4, 15);
+  serializer.text1b(binding.nextHopIPv4, 15);
+  serializer.value16b(binding.subnetUUID);
+  serializer.value16b(binding.machineUUID);
+}
+
 class MothershipProdigyClusterTestConfig {
 public:
 
@@ -150,6 +172,8 @@ public:
   bool enableFakeIpv4Boundary = false;
   // Kept out of this nested codec: V9 owns its versioned tail.
   String fakePublicIngressSourcePreservingIPv4;
+  // Mothership registry V11 records the applied routes with their source policy.
+  Vector<MothershipTestPublicIngressBinding> fakePublicIngressBindings;
   uint32_t interContainerMTU = 0;
 
   uint32_t initialMachineCount() const

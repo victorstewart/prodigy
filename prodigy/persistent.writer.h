@@ -442,6 +442,33 @@ public:
     return io.admission(retainedBytes);
   }
 
+  ProdigyArtifactIO::AdmissionState admissionState(uint64_t retainedBytes) const
+  {
+    ProdigyArtifactIO::AdmissionState state = io.admissionState(retainedBytes);
+    if (accepting == false)
+    {
+      state.admission = ProdigyArtifactIO::Admission::stopping;
+    }
+    else if (commitFailureLatched || retainedBytes == 0)
+    {
+      state.admission = ProdigyArtifactIO::Admission::submissionRejected;
+    }
+    else if (pendingRequests == maximumPendingRequests)
+    {
+      state.admission = ProdigyArtifactIO::Admission::jobCapacity;
+    }
+    return state;
+  }
+
+  // This is an edge notification, not an admission promise: a different FIFO
+  // request can consume the released byte or slot before the caller retries.
+  bool whenAdmissionMayChange(std::function<void(bool)> resume)
+  {
+    if (!resume || !accepting || commitFailureLatched) return false;
+    io.whenAdmissionMayChange(std::move(resume));
+    return true;
+  }
+
   bool submitSnapshot(ProdigyPersistentBrainSnapshot snapshot, ProdigyPersistentBootState bootState,
                       uint64_t retainedBytes, Completion completion)
   {

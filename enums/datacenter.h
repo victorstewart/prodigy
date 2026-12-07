@@ -424,7 +424,9 @@ enum class NeuronTopic : uint16_t {
   nametagQualificationMachineBoot,
   globalSingleWriterControl,
   statefulStoreReseed,
-  statefulLocalTopologyHandoff
+  statefulLocalTopologyHandoff = 78,
+  stopDrainedReplacement = 79,
+  hotRetainedHandoff = 80
 };
 
 enum class ContainerTopic : uint16_t {
@@ -468,7 +470,10 @@ enum class ContainerTopic : uint16_t {
   nametagQualificationSeedFault,
   globalSingleWriterControl,
   statefulStoreReseed,
-  statefulLocalTopologyHandoff
+  statefulLocalTopologyHandoff = 35,
+  // App6 -> authenticated local Neuron capability/drain receipt.  The
+  // payload is the exact two-byte { version=1, phase } contract.
+  app6GracefulDrain = 36
 };
 
 enum class PulseTopic : uint16_t {

@@ -1270,12 +1270,7 @@ static inline bool mothershipNametagSourceBaselineExchangeResponseValid(
       !prodigyNametagSourceBaselineCommandSameOperation(request.command, response.command)) return false;
   if (request.command.action == ProdigyNametagSourceBaselineAction::execute)
     return !response.completed && prodigyNametagSourceBaselineReceiptEmpty(response.receipt);
-  const auto& receipt = response.receipt;
-  return response.completed && prodigyNametagSourceBaselineReceiptValid(receipt) &&
-      receipt.operationUUID == request.command.operationUUID && receipt.ewrClusterUUID == request.command.ewrClusterUUID &&
-      receipt.probeDeploymentID == request.command.probeDeploymentID &&
-      receipt.fixtureManifestSHA256 == request.command.fixtureManifestSHA256 &&
-      receipt.deadlineAtMilliseconds == request.command.deadlineAtMilliseconds;
+  return response.completed && prodigyNametagSourceBaselineReceiptMatches(request.command, response.receipt);
 }
 
 class MothershipNametagSourceBaselineRecord {
@@ -1306,12 +1301,9 @@ static void serialize(S&& serializer, MothershipNametagSourceBaselineRecord& val
 { serializer.value4b(value.protocolVersion); serializer.object(value.command); serializer.object(value.receipt); }
 static inline bool mothershipNametagSourceBaselineRecordValid(const MothershipNametagSourceBaselineRecord& value)
 { return value.protocolVersion == MothershipNametagSourceBaselineRecord::version &&
-      prodigyNametagSourceBaselineCommandValid(value.command) && prodigyNametagSourceBaselineReceiptValid(value.receipt) &&
+      prodigyNametagSourceBaselineCommandValid(value.command) &&
       value.command.action == ProdigyNametagSourceBaselineAction::execute &&
-      value.receipt.operationUUID == value.command.operationUUID && value.receipt.ewrClusterUUID == value.command.ewrClusterUUID &&
-      value.receipt.probeDeploymentID == value.command.probeDeploymentID &&
-      value.receipt.fixtureManifestSHA256 == value.command.fixtureManifestSHA256 &&
-      value.receipt.deadlineAtMilliseconds == value.command.deadlineAtMilliseconds; }
+      prodigyNametagSourceBaselineReceiptMatches(value.command, value.receipt); }
 
 class MothershipNametagQualificationSiteRequest {
 public:

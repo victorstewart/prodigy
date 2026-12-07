@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bitset>
 #include <services/bitsery.h>
 #include <services/crypto.h>
 #include <services/filesystem.h>
@@ -60,6 +61,36 @@ public:
   String verifiedInstalledBundleSHA256 = {};
   uint64_t verifiedInstalledBundleIOGeneration = 0;
   uint64_t verifiedInstalledBundleAuthorityEpoch = 0;
+  uint64_t workerBundleStageIOGeneration = 0;
+  bool workerBundleTransitionCapable = false;
+  bool workerBundleCarrierRetirementCapable = false;
+  uint128_t workerBundleResetSolicitedOperation = 0;
+  uint128_t workerBundleResetReadyOperation = 0;
+  uint128_t workerBundleResetAppliedOperation = 0;
+  // The inverse-restore preflight advertises the predecessor's carrier before
+  // this Brain issues its own worker transition.  Keep that untrusted value
+  // connection-local until Brain validates every immutable receipt field.
+  ProdigyWorkerBundleTransitionBinding legacySourceCarrierBinding;
+  // A same-generation state upload may already be in flight when the
+  // predecessor carrier identifies itself. Drain that response before
+  // accepting the specifically requested post-receipt inventory.
+  bool legacySourceCarrierFreshInventoryBarrierPending = false;
+  bool legacySourceCarrierFreshInventoryRequested = false;
+  bool legacySourceCarrierFreshInventoryAccepted = false;
+  uint64_t legacySourceCarrierFreshInventoryIOGeneration = 0;
+  uint64_t legacySourceCarrierFreshInventoryRequestSequence = 0;
+  uint64_t workerBundleResetSequence = 0;
+  bool workerBundleResetOwnerProofPending = false;
+  bool workerBundleResetPending = false;
+  bool workerBundleResetRejected = false;
+  bool workerBundleRetirementPending = false;
+  bool workerBundleRetirementRejected = false;
+  uint128_t workerBundleRetiredOperation = 0;
+  uint64_t workerBundleRetirementSequence = 0;
+  bool workerBundleRetirementFreshInventoryRequested = false;
+  bool workerBundleRetirementFreshInventoryAccepted = false;
+  uint64_t workerBundleRetirementFreshInventoryIOGeneration = 0;
+  uint64_t workerBundleRetirementInventoryAfterSequence = 0;
   // Monotonically fences asynchronous local-digest checks for repeated
   // registration frames on one still-live transport generation.
   uint64_t artifactCapabilityValidationGeneration = 0;
@@ -115,6 +146,30 @@ public:
     verifiedInstalledBundleSHA256.clear();
     verifiedInstalledBundleIOGeneration = 0;
     verifiedInstalledBundleAuthorityEpoch = 0;
+    workerBundleStageIOGeneration = 0;
+    workerBundleTransitionCapable = false;
+    workerBundleCarrierRetirementCapable = false;
+    workerBundleResetSolicitedOperation = 0;
+    workerBundleResetReadyOperation = 0;
+    workerBundleResetAppliedOperation = 0;
+    legacySourceCarrierBinding = {};
+    legacySourceCarrierFreshInventoryBarrierPending = false;
+    legacySourceCarrierFreshInventoryRequested = false;
+    legacySourceCarrierFreshInventoryAccepted = false;
+    legacySourceCarrierFreshInventoryIOGeneration = 0;
+    legacySourceCarrierFreshInventoryRequestSequence = 0;
+    workerBundleResetSequence = 0;
+    workerBundleResetOwnerProofPending = false;
+    workerBundleResetPending = false;
+    workerBundleResetRejected = false;
+    workerBundleRetirementPending = false;
+    workerBundleRetirementRejected = false;
+    workerBundleRetiredOperation = 0;
+    workerBundleRetirementSequence = 0;
+    workerBundleRetirementFreshInventoryRequested = false;
+    workerBundleRetirementFreshInventoryAccepted = false;
+    workerBundleRetirementFreshInventoryIOGeneration = 0;
+    workerBundleRetirementInventoryAfterSequence = 0;
     if (++artifactCapabilityValidationGeneration == 0)
     {
       ++artifactCapabilityValidationGeneration;
@@ -415,6 +470,13 @@ public:
   // before Neuron has answered the first authoritative inventory request.
   bool stateUploadRequestPending = false;
   uint64_t stateUploadRequestIOGeneration = 0;
+  // The stateUpload wire format predates request identifiers. Brain therefore
+  // binds each accepted response to the locally ordered request which was
+  // outstanding on this exact control stream. Consumers may use the sequence
+  // only together with stateUploadRequestIOGeneration/the Neuron generation.
+  uint64_t stateUploadRequestSequence = 0;
+  uint64_t stateUploadPendingRequestSequence = 0;
+  uint64_t stateUploadAcceptedRequestSequence = 0;
   // A full Switchboard reset cannot overtake an outstanding route operation on
   // the same ordered control stream. Retain the strongest deferred request so
   // its exact acknowledgement can drive the reset instead of dropping it.
@@ -427,10 +489,12 @@ public:
 
   bool containerFragmentAvailable(uint8_t fragment,
       const Vector<GlobalSingleWriterMembershipProjection>& memberships = {}, uint128_t localClusterUUID = 0,
-      uint64_t deploymentID = 0, uint128_t containerUUID = 0) const
+      uint64_t deploymentID = 0, uint128_t containerUUID = 0,
+      const std::bitset<256>& reserved = {}) const
   {
     if (fragment == 0 || prodigyCrossClusterMasqueGatewayRuntimeFragmentValid(fragment) ||
-        fragment == prodigyMothershipTunnelProviderRuntimeFragment || usedContainerFragments.contains(fragment)) return false;
+        fragment == prodigyMothershipTunnelProviderRuntimeFragment || usedContainerFragments.contains(fragment) ||
+        reserved.test(fragment)) return false;
     // Consult the current authority directly. Physical inventory release must
     // not erase an unlaunched or recovering member's durable reservation.
     for (const auto& group : memberships) for (const auto& member : group.members) {
@@ -442,21 +506,24 @@ public:
     return true;
   }
 
-  uint8_t getContainerFragment(const Vector<GlobalSingleWriterMembershipProjection>& memberships = {}, uint128_t localClusterUUID = 0)
+  uint8_t selectContainerFragment(const Vector<GlobalSingleWriterMembershipProjection>& memberships,
+                                  uint128_t localClusterUUID, const std::bitset<256>& reserved) const
   {
     uint8_t fragment = Random::generateNumberWithNBits<8, uint8_t>();
     for (uint32_t checked = 0; checked < 256; ++checked, ++fragment)
     {
-      if (containerFragmentAvailable(fragment,memberships,localClusterUUID) == false)
-      {
-        continue;
-      }
-
-      usedContainerFragments.insert(fragment);
-      return fragment;
+      if (containerFragmentAvailable(fragment, memberships, localClusterUUID, 0, 0, reserved)) return fragment;
     }
 
     return 0;
+  }
+
+  uint8_t getContainerFragment(const Vector<GlobalSingleWriterMembershipProjection>& memberships = {},
+                               uint128_t localClusterUUID = 0, const std::bitset<256>& reserved = {})
+  {
+    const uint8_t fragment = selectContainerFragment(memberships, localClusterUUID, reserved);
+    if (fragment) usedContainerFragments.insert(fragment);
+    return fragment;
   }
 
   // A durable placement may carry an already allocated mesh endpoint.  Claim
@@ -464,9 +531,10 @@ public:
   // never manufacture a parallel address allocation path.
   bool claimContainerFragment(uint8_t fragment,
       const Vector<GlobalSingleWriterMembershipProjection>& memberships = {}, uint128_t localClusterUUID = 0,
-      uint64_t deploymentID = 0, uint128_t containerUUID = 0)
+      uint64_t deploymentID = 0, uint128_t containerUUID = 0,
+      const std::bitset<256>& reserved = {})
   {
-    if (containerFragmentAvailable(fragment,memberships,localClusterUUID,deploymentID,containerUUID) == false)
+    if (containerFragmentAvailable(fragment,memberships,localClusterUUID,deploymentID,containerUUID,reserved) == false)
     {
       return false;
     }

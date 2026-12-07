@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+readonly public_ingress_mtu=1500
 
 enter_machine()
 {
-   [[ "$#" -eq 13 || "$#" -eq 14 ]]
+   [[ "$#" -eq 14 || "$#" -eq 15 ]]
    local machine_cgroup="$1"
    shift
-   if [[ "$#" -eq 13 ]]
+   if [[ "$#" -eq 14 ]]
    then
       local retained_cgroup_fd="$1"
       shift
@@ -19,7 +20,7 @@ enter_machine()
 }
 run_machine()
 {
-   [[ "$#" -eq 12 ]]
+   [[ "$#" -eq 13 ]]
    local workspace="$1"
    local machine_root="$2"
    local containers_root="$3"
@@ -32,18 +33,23 @@ run_machine()
    local brain_count="${10}"
    local fake_ingress="${11}"
    local machine_bpffs="${12}"
+   local machine_index="${13}"
+   [[ "${machine_index}" =~ ^[1-9][0-9]*$ ]]
 
    [[ "${machine_bpffs}" == /mnt/prodigy-vdc-*/machine-bpffs/machine* && -d "${machine_bpffs}" && ! -L "${machine_bpffs}" ]]
    mountpoint -q "${machine_bpffs}"
    [[ "$(findmnt -n -o FSTYPE -T "${machine_bpffs}")" == "bpf" ]]
 
-   mkdir -p /mnt/prodigy-vdc-workspace /containers /root /sys/fs/cgroup /sys/fs/bpf /var/log/prodigy "${machine_root}/var/log/prodigy"
+   mkdir -p /mnt/prodigy-vdc-workspace /containers /root /sys/fs/cgroup /sys/fs/bpf /var/log/prodigy \
+      "${machine_root}/var/log/prodigy" "${machine_root}/var/lib"
    mount --bind "${workspace}" /mnt/prodigy-vdc-workspace
    mount --bind "${machine_root}/var/log/prodigy" /var/log/prodigy
+   # Runtime journals, credentials, and lifecycle receipts are machine-owned
+   # even when the fixture has no SSH bootstrap directory. Bind them while
+   # the workspace can still be reached through the guest's /root.
+   mount --bind "${machine_root}/var/lib" /var/lib
+   [[ "${machine_root}/var/lib" -ef /var/lib ]]
    mount --bind "${machine_root}/root" /root
-   if [[ -d "${machine_root}/var/lib/prodigy/ssh" ]]; then
-      mount --bind "${machine_root}/var/lib" /var/lib
-   fi
    mount --bind "${containers_root}" /containers
    mkdir -p "${workspace}" /containers/store
    mount --bind /mnt/prodigy-vdc-workspace "${workspace}"
@@ -67,6 +73,8 @@ run_machine()
       "PRODIGY_CRASH_REPORT_PATH=/root/prodigy-crashreport.txt"
       "PRODIGY_STATE_DB=/containers/prodigy.state"
       "PRODIGY_VDC_MACHINE_BPFFS=${machine_bpffs}"
+      "PRODIGY_VDC_MACHINE_INDEX=${machine_index}"
+      "PRODIGY_VDC_WORKER_EXEC_FAULT_PATH=/mnt/prodigy-vdc-workspace/worker-exec-fault-${machine_index}"
    )
    if [[ "${PRODIGY_DEV_CANCEL_TEST_DIR:-}" == "/mnt/prodigy-vdc-workspace/cancel-deployment-test" ]]
    then
@@ -813,18 +821,43 @@ fault_datacenter()
    return 1
 }
 
+arm_worker_exec_fault()
+{
+   [[ "$#" -eq 8 && "${EUID}" -eq 0 ]] || return 2
+   local workspace="$1" index="$2" cluster_uuid="$3" worker_uuid="$4" operation_uuid="$5" source_sha="$6" target_sha="$7" mode="$8"
+   valid_workspace "${workspace}" || return 2
+   [[ "${index}" =~ ^[1-9][0-9]*$ && "${cluster_uuid}" =~ ^0x[0-9a-f]+$ && "${worker_uuid}" =~ ^0x[0-9a-f]+$ &&
+      "${operation_uuid}" =~ ^0x[0-9a-f]+$ && "${source_sha}" =~ ^[0-9a-f]{64}$ && "${target_sha}" =~ ^[0-9a-f]{64}$ &&
+      "${source_sha}" != "${target_sha}" && ( "${mode}" == late-revocation || "${mode}" == target-exec-failed ) ]] || return 2
+   local runtime_path="${workspace}/virtual-datacenter.runtime" provider_pid="" marker="${workspace}/worker-exec-fault-${index}"
+   [[ -r "${workspace}/virtual-datacenter.pid" && -r "${runtime_path}" && ! -e "${marker}" && ! -L "${marker}" ]] || return 1
+   provider_pid="$(<"${workspace}/virtual-datacenter.pid")"
+   provider_process "${provider_pid}" "${workspace}" || return 1
+   local -a machine_pids=()
+   mapfile -t machine_pids < "${runtime_path}"
+   [[ "${index}" -le "${#machine_pids[@]}" && "${machine_pids[$((index - 1))]}" =~ ^[0-9]+$ ]] || return 1
+   # The provider is the sole external mutator.  The no-clobber link makes an
+   # already armed or stale descriptor a hard failure rather than a wildcard.
+   local temporary="${marker}.$$.tmp"
+   (umask 077; printf 'v1|%s|%s|%s|%s|%s|%s|%s\n' "${mode}" "${cluster_uuid}" "${worker_uuid}" "${index}" "${operation_uuid}" "${source_sha}" "${target_sha}" > "${temporary}") || return 1
+   ln "${temporary}" "${marker}" 2>/dev/null || { rm -f -- "${temporary}"; return 1; }
+   rm -f -- "${temporary}"
+   printf 'worker-exec-fault armed=1 machine=%s mode=%s operation=%s source=%s target=%s\n' "${index}" "${mode}" "${operation_uuid}" "${source_sha}" "${target_sha}"
+}
+
 # One or two selected fake-public listeners keep their peer addresses in both
 # directions.  The scalar form remains accepted for existing callers.
 # This runs in the retained provider's mount namespace, including its netns handles.
 public_ingress_policy()
 {
-   [[ "$#" -eq 4 ]] || return 2
+   [[ "$#" -eq 4 || "$#" -eq 6 || ( "$#" -eq 7 && ( -z "$7" || "$7" == cleanup || "$7" == inverse ) ) ]] || return 2
    local workspace="$1" runtime="$2" previous="$3" selected="$4"
+   local previous_bindings="${5:-}" selected_bindings="${6:-}"
    local host_edge="" parent_edge=""
    vdc_resolve_owned_boundary "${runtime}" host_edge parent_edge || return 1
-   python3 - "${workspace}" "${runtime}" "${previous}" "${selected}" "${host_edge}" "${parent_edge}" <<'PUBLIC_INGRESS_POLICY'
-import ipaddress, json, os, pathlib, shlex, subprocess, sys
-workspace, runtime, previous, selected, edge, parent_edge = sys.argv[1:]
+   python3 - "${workspace}" "${runtime}" "${previous}" "${selected}" "${host_edge}" "${parent_edge}" "${previous_bindings}" "${selected_bindings}" "${7:-}" "${public_ingress_mtu}" <<'PUBLIC_INGRESS_POLICY'
+import ipaddress, json, os, pathlib, shlex, subprocess, sys, tempfile
+workspace, runtime, previous, selected, edge, parent_edge, previous_routes, selected_routes, mode, expected_mtu = sys.argv[1:]
 parent = 'pvd-p-' + runtime
 prefix = ['ip', 'netns', 'exec', parent]
 tag = 'prodigy-public-ingress-' + runtime
@@ -832,7 +865,7 @@ receipt = pathlib.Path(workspace) / 'virtual-datacenter.public-ingress-source'
 def require(condition, message):
     if not condition: raise RuntimeError(message)
 def run(*args, data=None):
-    result = subprocess.run(args, input=data, text=True, capture_output=True)
+    result = subprocess.run(args, input=data, text=True, capture_output=True, timeout=6)
     if result.returncode: raise RuntimeError(f'{shlex.join(args)} failed: {result.stderr.strip()}')
     return result.stdout
 def load(*args): return json.loads(run(*args))
@@ -846,10 +879,64 @@ def addresses(value):
         numeric.append(int(ipaddress.IPv4Address(address)))
     require(numeric == sorted(numeric), 'selected listener list is not canonical')
     return result
+def bindings(value):
+    if not value: return {}
+    result = {}
+    listeners = []
+    for field in value.split(','):
+        destination, gateway = field.split('=')
+        address, length = destination.split('/')
+        require(length == '32' and destination not in result and str(ipaddress.IPv4Address(gateway)) == gateway,
+                'invalid ingress route binding')
+        listeners.append(address)
+        result[destination] = gateway
+    addresses(','.join(listeners))
+    return result
+def receipt_text(source, routes):
+    return source + '\n' + (routes + '\n' if routes else '')
+def read_receipt():
+    require(not receipt.is_symlink(), 'policy receipt is a symlink')
+    return receipt.read_text() if receipt.exists() else None
+stored_receipt = read_receipt()
+prior_receipt = stored_receipt
+pending_inverse = stored_receipt is not None and stored_receipt.startswith('pending-inverse\n')
+pending = pending_inverse or (stored_receipt is not None and stored_receipt.startswith('pending\n'))
+interrupted_source, interrupted_routes = '', ''
+if pending:
+    lines = stored_receipt.splitlines()
+    require(len(lines) == 6 and lines[1] in ('present', 'absent'), 'invalid pending ingress receipt')
+    saved_source, saved_routes, interrupted_source, interrupted_routes = lines[2:]
+    require(lines[1] == 'present' or (not saved_source and not saved_routes), 'invalid pending prior ingress receipt')
+    prior_receipt = receipt_text(saved_source, saved_routes) if lines[1] == 'present' else None
+    if pending_inverse:
+        # The destination of a failed inverse is the registry's committed
+        # policy. Recover it, even if the next request selects another policy.
+        if mode == 'cleanup' or (mode == 'inverse' and
+                (previous, previous_routes, selected, selected_routes) == tuple(lines[2:])):
+            previous, previous_routes = interrupted_source, interrupted_routes
+        require((previous, previous_routes) == (interrupted_source, interrupted_routes),
+                'pending ingress inverse must match the committed registry policy')
+        prior_receipt = receipt_text(previous, previous_routes)
+        interrupted_source, interrupted_routes = saved_source, saved_routes
+    elif mode == 'cleanup':
+        previous, previous_routes = saved_source, saved_routes
+    else:
+        require((previous, previous_routes, selected, selected_routes) == tuple(lines[2:]),
+                'retry must match the exact pending ingress receipt')
+elif mode == 'cleanup' and prior_receipt is not None:
+    lines = prior_receipt.splitlines()
+    require(len(lines) in (1, 2), 'invalid committed ingress receipt')
+    previous = lines[0]
+    previous_routes = lines[1] if len(lines) == 2 else ''
 previous_addresses, selected_addresses = addresses(previous), addresses(selected)
+old_routes, new_routes = bindings(previous_routes), bindings(selected_routes)
+interrupted_addresses, interrupted = addresses(interrupted_source), bindings(interrupted_routes)
+expected_receipt = receipt_text(previous, previous_routes)
+target_receipt = receipt_text(selected, selected_routes)
 require(runtime.isdigit() and int(runtime) > 1, 'invalid runtime identity')
-require(not receipt.is_symlink(), 'policy receipt is a symlink')
-require((receipt.read_text().strip() if receipt.exists() else '') == previous, 'persisted provider policy differs')
+already_applied = not pending and prior_receipt == target_receipt
+require(already_applied or prior_receipt == expected_receipt or
+        (prior_receipt is None and not previous and not previous_routes), 'persisted provider policy differs')
 # Prove that the selected interfaces are the retained VDC's veth pair.
 host = load('ip', '-d', '-j', 'link', 'show', 'dev', edge)[0]
 peer = load(*prefix, 'ip', '-d', '-j', 'link', 'show', 'dev', parent_edge)[0]
@@ -864,14 +951,18 @@ generic = ['!', '-s', '172.31.0.0/30', '-d', '198.18.0.0/16', '-o', edge, '-j', 
 run(*base, '-C', 'POSTROUTING', *generic)
 def rule(address, protocol):
     return ['!', '-s', '172.31.0.0/30', '-d', address+'/32', '-o', edge, '-p', protocol, '-m', protocol, '--dport', '443', '-m', 'comment', '--comment', tag, '-j', 'ACCEPT']
-def audit(addresses):
-    nat = [shlex.split(line) for line in run(*base, '-S', 'POSTROUTING').splitlines()]
+def nat_matches(addresses, nat):
     owned = [line for line in nat if tag in line]
     expected = [['-A', 'POSTROUTING', *rule(address, p)] for address in addresses for p in ('tcp', 'udp')]
-    require(sorted(owned) == sorted(expected), 'owned ingress NAT rules differ')
+    if sorted(owned) != sorted(expected): return False
     if addresses:
         generic_index = next(i for i, line in enumerate(nat) if line == ['-A', 'POSTROUTING', *generic])
-        require(all(nat.index(line) < generic_index for line in owned), 'ingress exemption follows generic SNAT')
+        return all(nat.index(line) < generic_index for line in owned)
+    return True
+def nat_rows():
+    return [shlex.split(line) for line in run(*base, '-S', 'POSTROUTING').splitlines()]
+def audit(addresses):
+    require(nat_matches(addresses, nat_rows()), 'owned ingress NAT rules differ')
     expected_pairs = {(address, protocol) for address in addresses for protocol in ('tcp', 'udp')}
     require(set(tc_rows()) == expected_pairs, 'reply filter address/protocol coverage differs')
 def tc_rows():
@@ -922,27 +1013,163 @@ def nat_set(old, new):
     lines += [' '.join(['-D', 'POSTROUTING', *rule(address, p)]) for address in old for p in ('tcp', 'udp')]
     lines += [' '.join(['-I', 'POSTROUTING', '1', *rule(address, p)]) for address in new for p in ('udp', 'tcp')]
     run('iptables-restore', '--wait', '5', '--noflush', data='\n'.join(lines + ['COMMIT', '']))
+
+# Only this operation's /32s carry this protocol in the VDC main table.
+# An existing automatic or foreign route at the same destination is a conflict.
+route = [*prefix, 'ip', '-4', '-N']
+protocol = '242'
+destinations = list(dict.fromkeys([*old_routes, *new_routes, *interrupted]))
+route_attributes = []
+def route_mtu(row):
+    metrics = row.get('metrics', {})
+    if isinstance(metrics, dict): metrics = [metrics]
+    values = [metric['mtu'] for metric in metrics if 'mtu' in metric]
+    if 'mtu' in row: values.append(row['mtu'])
+    require(len(set(values)) <= 1, 'conflicting route MTU readback')
+    return values[0] if values else None
+if destinations:
+    fallback = load(*route, '-j', 'route', 'show', 'table', 'main', 'exact', '198.18.0.0/16')
+    require(len(fallback) == 1 and fallback[0].get('dev') == 'vdcbr0' and
+            'gateway' in fallback[0] and 'prefsrc' in fallback[0], 'ingress fallback route differs')
+    source = ipaddress.IPv4Address(fallback[0]['prefsrc'])
+    network = ipaddress.IPv4Network((source, 24), strict=False)
+    require(source == network.network_address + 1 and
+            ipaddress.IPv4Address(fallback[0]['gateway']) == network.network_address + 10,
+            'ingress fallback subnet differs')
+    mtu = route_mtu(fallback[0])
+    require(mtu == int(expected_mtu), 'ingress fallback route MTU differs')
+    route_attributes = ['dev', 'vdcbr0', 'src', str(source), 'mtu', str(mtu)]
+    for gateway in set(old_routes.values()) | set(new_routes.values()) | set(interrupted.values()):
+        require(10 <= int(ipaddress.IPv4Address(gateway)) - int(network.network_address) <= 254,
+                'ingress next hop is outside the owned VDC')
+    for gateway in set(new_routes.values()):
+        index = int(ipaddress.IPv4Address(gateway)) - int(network.network_address) - 9
+        child = 'pvd-m' + str(index) + '-' + runtime
+        child_links = load('ip', 'netns', 'exec', child, 'ip', '-j', '-4', 'addr', 'show', 'dev', 'bond0')
+        parent_links = load(*prefix, 'ip', '-j', 'link', 'show', 'dev', 'vp'+str(index))
+        require(len(child_links) == 1 and len(parent_links) == 1 and parent_links[0].get('master') == 'vdcbr0' and
+                child_links[0].get('link_index') == parent_links[0].get('ifindex') and
+                parent_links[0].get('link_index') == child_links[0].get('ifindex') and
+                any(row.get('local') == gateway and row.get('prefixlen') == 24
+                    for row in child_links[0].get('addr_info', [])),
+                f'ingress next hop {gateway} differs from its VDC machine link')
+def current_route(destination):
+    rows = load(*route, '-j', 'route', 'show', 'table', 'main', 'exact', destination)
+    if not rows: return None
+    row = rows[0]
+    require(len(rows) == 1 and row.get('dev') == 'vdcbr0' and str(row.get('protocol')) == protocol and
+            row.get('prefsrc') == str(source) and route_mtu(row) == mtu and
+            'gateway' in row and not row.get('multipath') and row.get('metric', 0) == 0,
+            f'foreign or conflicting ingress route for {destination}')
+    return row['gateway']
+def audit_routes(expected):
+    for destination in destinations:
+        gateway = expected.get(destination)
+        require(current_route(destination) == gateway, f'ingress route readback differs for {destination}')
+        if gateway:
+            rows = load(*route, '-j', 'route', 'get', destination.split('/')[0])
+            require(len(rows) == 1 and rows[0].get('dev') == 'vdcbr0' and rows[0].get('gateway') == gateway,
+                    f'ingress forwarding lookup differs for {destination}')
+def set_route(destination, current, desired):
+    if current == desired: return
+    if desired is None:
+        run(*route, 'route', 'del', destination, 'table', 'main', 'proto', protocol, 'via', current, 'dev', 'vdcbr0')
+    else:
+        run(*route, 'route', 'replace' if current else 'add', destination, 'table', 'main', 'proto', protocol,
+            'via', desired, *route_attributes)
+def fsync_receipt_directory():
+    fd = os.open(receipt.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+def publish(value):
+    temporary = None
+    try:
+        if value is None:
+            receipt.unlink()
+        else:
+            with tempfile.NamedTemporaryFile(mode='w', dir=receipt.parent, prefix=receipt.name+'.', delete=False) as out:
+                temporary = pathlib.Path(out.name)
+                out.write(value)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temporary, receipt)
+        fsync_receipt_directory()
+    finally:
+        if temporary is not None: temporary.unlink(missing_ok=True)
+def report():
+    print(f'PUBLIC_INGRESS_SOURCE runtimeIdentity={runtime} ipv4={selected} tcp443={int(bool(selected_addresses))} udp443={int(bool(selected_addresses))} bindings={selected_routes}')
+def restore_prior(target_addresses, target_routes):
+    errors = []
+    for destination in reversed(destinations):
+        try:
+            current = current_route(destination)
+            require(current in (old_routes.get(destination), target_routes.get(destination)),
+                    f'ingress route changed during rollback for {destination}')
+            set_route(destination, current, old_routes.get(destination))
+        except Exception as error:
+            errors.append(str(error))
+    try:
+        nat = nat_rows()
+        was_previous = nat_matches(previous_addresses, nat)
+        require(was_previous or nat_matches(target_addresses, nat), 'ingress NAT changed during rollback')
+        allowed_replies = {(address, protocol) for address in previous_addresses + target_addresses
+                           for protocol in ('tcp', 'udp')}
+        require(set(tc_rows()) <= allowed_replies, 'ingress reply filters changed during rollback')
+        if previous_addresses: tc_set(previous_addresses)
+        if not was_previous: nat_set(target_addresses, previous_addresses)
+        if previous_addresses: tc_set(previous_addresses, prune=True)
+        else: tc_set([])
+        audit(previous_addresses)
+        audit_routes(old_routes)
+    except Exception as error:
+        errors.append(str(error))
+    require(not errors, f'ingress rollback incomplete: {errors}')
+    if read_receipt() != prior_receipt: publish(prior_receipt)
+if pending:
+    restore_prior(interrupted_addresses, interrupted)
+if already_applied:
+    audit(selected_addresses)
+    audit_routes(new_routes)
+    fsync_receipt_directory()
+    report()
+    sys.exit(0)
 audit(previous_addresses)
-nat_changed = False
+audit_routes(old_routes)
+if previous_addresses == selected_addresses and old_routes == new_routes:
+    report()
+    sys.exit(0)
+
+pending_receipt = '\n'.join(('pending-inverse' if mode == 'inverse' else 'pending',
+                              'absent' if prior_receipt is None else 'present',
+                              previous, previous_routes, selected, selected_routes, ''))
 try:
+    # Persist the exact inverse before either route or the source policy can change.
+    publish(pending_receipt)
     # Prepare replies before admitting preserved ingress; restore SNAT before
     # removing reply exceptions. Each NAT pair commits as one table transaction.
-    if selected_addresses: tc_set(selected_addresses)
-    nat_set(previous_addresses, selected_addresses); nat_changed = True
-    if selected_addresses: tc_set(selected_addresses, prune=True)
-    else: tc_set([])
+    for destination, gateway in new_routes.items():
+        set_route(destination, old_routes.get(destination), gateway)
+    if previous_addresses != selected_addresses:
+        if selected_addresses: tc_set(selected_addresses)
+        nat_set(previous_addresses, selected_addresses)
+        if selected_addresses: tc_set(selected_addresses, prune=True)
+        else: tc_set([])
+    for destination in old_routes:
+        if destination in new_routes: continue
+        set_route(destination, old_routes[destination], None)
     audit(selected_addresses)
-    temporary = receipt.with_name(receipt.name + '.' + str(os.getpid()) + '.tmp')
-    with temporary.open('x') as out: out.write(selected + '\n')
-    os.replace(temporary, receipt)
-except BaseException:
-    if previous_addresses: tc_set(previous_addresses)
-    if nat_changed: nat_set(selected_addresses, previous_addresses)
-    if previous_addresses: tc_set(previous_addresses, prune=True)
-    else: tc_set([])
-    audit(previous_addresses)
+    audit_routes(new_routes)
+    publish(target_receipt)
+except BaseException as failure:
+    if mode == 'inverse' and read_receipt() == pending_receipt:
+        # Keep custody of the already-committed target for the next invocation.
+        raise RuntimeError(f'{failure}; committed ingress policy inverse remains pending') from failure
+    try:
+        restore_prior(selected_addresses, new_routes)
+    except Exception as error:
+        raise RuntimeError(f'{failure}; ingress rollback failed: {error}') from failure
     raise
-print(f'PUBLIC_INGRESS_SOURCE runtimeIdentity={runtime} ipv4={selected} tcp443={int(bool(selected_addresses))} udp443={int(bool(selected_addresses))}')
+report()
 PUBLIC_INGRESS_POLICY
 }
 
@@ -950,8 +1177,9 @@ PUBLIC_INGRESS_POLICY
 # the retained supervisor, its mount namespace, and its fake-boundary veth pair.
 configure_public_ingress_source()
 {
-   [[ "$#" -eq 3 && "${EUID}" -eq 0 ]] || return 2
+   [[ ( "$#" -eq 3 || "$#" -eq 5 || ( "$#" -eq 6 && ( "$6" == cleanup || "$6" == inverse ) ) ) && "${EUID}" -eq 0 ]] || return 2
    local workspace="$1" previous="$2" selected="$3" provider_pid="" runtime="" lock_fd=""
+   local previous_bindings="${4:-}" selected_bindings="${5:-}"
    valid_workspace "${workspace}" || return 2
    [[ -f "${workspace}/virtual-datacenter.pid" && ! -L "${workspace}/virtual-datacenter.pid" ]] || return 1
    provider_pid="$(<"${workspace}/virtual-datacenter.pid")"
@@ -966,8 +1194,8 @@ configure_public_ingress_source()
    # during stop, so this is deliberately separate from the workspace stop lock.
    exec {lock_fd}>"${workspace}/virtual-datacenter.public-ingress-source.lock"
    flock -n "${lock_fd}" || return 1
-   { declare -f vdc_interface_suffix vdc_boundary_pair_owned vdc_resolve_owned_boundary public_ingress_policy; printf '\npublic_ingress_policy "$@"\n'; } |
-      timeout --foreground 25s nsenter -t "${provider_pid}" -m -- bash -s -- "${workspace}" "${runtime}" "${previous}" "${selected}"
+   { declare -p public_ingress_mtu; declare -f vdc_interface_suffix vdc_boundary_pair_owned vdc_resolve_owned_boundary public_ingress_policy; printf '\npublic_ingress_policy "$@"\n'; } |
+      timeout --foreground 25s nsenter -t "${provider_pid}" -m -- bash -s -- "${workspace}" "${runtime}" "${previous}" "${selected}" "${previous_bindings}" "${selected_bindings}" "${6:-}"
 }
 
 repair_transport()
@@ -4169,8 +4397,7 @@ stop_datacenter_locked()
    if provider_process "${provider_pid}" "${workspace}"
    then
       if [[ -s "${workspace}/virtual-datacenter.public-ingress-source" ]]; then
-         local selected="$(<"${workspace}/virtual-datacenter.public-ingress-source")"
-         [[ -z "${selected}" ]] || configure_public_ingress_source "${workspace}" "${selected}" "" || return 1
+         configure_public_ingress_source "${workspace}" "" "" "" "" cleanup || return 1
       fi
       kill -TERM -- "-${provider_pid}"
       for _ in $(seq 1 150)
@@ -4979,6 +5206,11 @@ case "${1:-}" in
       fault_datacenter "$@"
       exit
       ;;
+   --arm-worker-exec-fault)
+      shift
+      arm_worker_exec_fault "$@"
+      exit
+      ;;
    --configure-public-ingress-source)
       shift
       configure_public_ingress_source "$@"
@@ -5135,7 +5367,6 @@ then
    runtime_identity="${adopted_runtime_identity}"
 fi
 underlay_mtu=$((inter_container_mtu + 40))
-public_ingress_mtu=1500
 # Public wormholes and Mothership-authorized private BGP/MASQUE carriers require
 # a standard 1500-byte underlay even when their containers use the 1448-byte
 # inner budget. Other private-only fixtures retain the selected inner MTU plus
@@ -5294,8 +5525,7 @@ cleanup()
    if [[ "${boundary_owned}" == 1 ]]
    then
       if [[ -s "${workspace}/virtual-datacenter.public-ingress-source" ]]; then
-         public_ingress_source="$(<"${workspace}/virtual-datacenter.public-ingress-source")"
-         [[ -z "${public_ingress_source}" ]] || public_ingress_policy "${workspace}" "${runtime_identity}" "${public_ingress_source}" ""
+         public_ingress_policy "${workspace}" "${runtime_identity}" "" "" "" "" cleanup
       fi
       iptables -D FORWARD -i "${host_edge}" ! -o "${host_edge}" -j ACCEPT >/dev/null 2>&1 || true
       iptables -D FORWARD ! -i "${host_edge}" -o "${host_edge}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1 || true
@@ -5619,7 +5849,7 @@ start_machine()
    then
       enter_arguments+=( "${PRODIGY_VDC_RECOVERY_CGROUP_FD}" )
    fi
-   enter_arguments+=( "${workspace}" "${machine_root}" "${containers_root}" "${storage_root}" "${storage_device_count}" "${child_ns}" "${boot_path}" "${transport_tls_path}" "${host_netns_inode}" "${brain_count}" "${fake_ingress}" "${machine_bpffs}" )
+   enter_arguments+=( "${workspace}" "${machine_root}" "${containers_root}" "${storage_root}" "${storage_device_count}" "${child_ns}" "${boot_path}" "${transport_tls_path}" "${host_netns_inode}" "${brain_count}" "${fake_ingress}" "${machine_bpffs}" "${index}" )
    setsid bash "$0" --enter-machine "${enter_arguments[@]}" \
       > >(bash "$0" --bounded-log "${log_path}" 2 67108864 4194304) 2>&1 &
    machine_pids[$((index - 1))]="$!"
