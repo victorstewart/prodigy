@@ -953,3 +953,94 @@ static inline const char *defaultMothershipRemoteProdigyPath(void)
 {
   return "/root/prodigy";
 }
+
+// Paths that become shell deletion targets must already be lexically
+// canonical.  Never normalize them: validating one spelling and deleting
+// another after it is joined with a suffix is exactly the failure mode.
+static inline bool mothershipCanonicalAbsolutePathValid(const String& path)
+{
+  if (path.size() < 2 || path.size() > 4095 || path[0] != '/' || path[path.size() - 1] == '/')
+  {
+    return false;
+  }
+
+  uint64_t componentStart = 1;
+  for (uint64_t index = 1; index <= path.size(); ++index)
+  {
+    if (index < path.size())
+    {
+      const uint8_t byte = uint8_t(path[index]);
+      if (byte < 0x20 || byte == 0x7f)
+      {
+        return false;
+      }
+      if (byte != '/')
+      {
+        continue;
+      }
+    }
+
+    const uint64_t size = index - componentStart;
+    if (size == 0 ||
+        (size == 1 && path[componentStart] == '.') ||
+        (size == 2 && path[componentStart] == '.' && path[componentStart + 1] == '.'))
+    {
+      return false;
+    }
+    componentStart = index + 1;
+  }
+  return true;
+}
+
+// Registry strings and environment overrides are configuration, not proof
+// that a directory belongs to Prodigy.  A tree that cluster removal deletes
+// recursively must be canonical, at least two levels deep, outside kernel and
+// system-configuration trees, not a home directory itself, and inside a path
+// component named for Prodigy (for example /root/prodigy or /srv/prodigy/x).
+static inline bool mothershipProdigyRemovalRootValid(const String& path)
+{
+  if (mothershipCanonicalAbsolutePathValid(path) == false)
+  {
+    return false;
+  }
+
+  uint32_t components = 0;
+  bool prodigyNamed = false;
+  String first = {};
+  uint64_t componentStart = 1;
+  for (uint64_t index = 1; index <= path.size(); ++index)
+  {
+    if (index < path.size() && path[index] != '/')
+    {
+      continue;
+    }
+    const uint64_t size = index - componentStart;
+    if (components == 0)
+    {
+      first.assign(path.data() + componentStart, size);
+    }
+    for (uint64_t offset = componentStart; offset + 7 <= index; ++offset)
+    {
+      if (std::memcmp(path.data() + offset, "prodigy", 7) == 0)
+      {
+        prodigyNamed = true;
+        break;
+      }
+    }
+    components += 1;
+    componentStart = index + 1;
+  }
+
+  if (components < 2 || prodigyNamed == false)
+  {
+    return false;
+  }
+  for (const char *protectedRoot : {"proc", "sys", "dev", "boot", "etc"})
+  {
+    if (first.equal(String(protectedRoot)))
+    {
+      return false;
+    }
+  }
+  return (components == 2 && first.equal("home"_ctv)) == false;
+}

@@ -835,7 +835,7 @@ int main(void)
         .path = "/srv/prodigy/run/control.sock"_ctv});
 
     String command = {};
-    mothershipBuildRemoteProdigyUninstallCommand(cluster, command);
+    suite.expect(mothershipBuildRemoteProdigyUninstallCommand(cluster, command), "remove_remote_uninstall_accepts_custom_prodigy_root");
     suite.expect(::system(("/bin/sh -n -c " + shellQuote(std::string(command.c_str()))).c_str()) == 0,
                  "remove_remote_uninstall_complete_command_has_valid_shell_syntax");
     suite.expect(stringContains(command, "systemctl show --property=LoadState --value prodigy") && stringContains(command, "failed to stop prodigy"), "remove_remote_uninstall_stops_and_verifies");
@@ -931,6 +931,99 @@ int main(void)
     suite.expect(stringContains(command, "'/srv/prodigy/state'") &&
                  stringContains(command, "rm -rf /run/prodigy /var/lib/prodigy"),
                  "remove_local_state_wipe_external_command_removes_bound_external_state");
+  }
+
+  {
+    // Recursive-delete targets taken from PRODIGY_STATE_DB or the registry
+    // must be canonical Prodigy-owned trees; anything else fails closed.
+    String command = {};
+    String failure = {};
+    suite.expect(mothershipBuildProdigyStateWipeCommand("/var/lib/prodigy/state"_ctv, 0x1234, command, &failure) &&
+                     failure.empty() && command.size() > 0,
+                 "remove_local_state_wipe_accepts_default_state_root");
+    suite.expect(mothershipBuildProdigyStateWipeCommand("/srv/prodigy/state"_ctv, 0x1234, command, &failure) &&
+                     stringContains(command, "'/srv/prodigy/state'"),
+                 "remove_local_state_wipe_accepts_prodigy_named_override");
+    for (const char *hostile : {"/", "/home/alice", "/home/prodigy", "/root", "/tmp/state", "/var/lib/x",
+                                "/var/lib/prodigy/../../etc", "/srv/prodigy/../../home/alice", "/srv/./prodigy/state",
+                                "/srv//prodigy/state", "/srv/prodigy/state/", "relative/prodigy/state", "",
+                                "/etc/prodigy", "/proc/prodigy", "/srv/prodigy\n/state"})
+    {
+      std::string label = std::string("remove_local_state_wipe_refuses_hostile_path:") + hostile;
+      failure.clear();
+      command.assign("stale"_ctv);
+      const bool built = mothershipBuildProdigyStateWipeCommand(String(hostile), 0x1234, command, &failure);
+      suite.expect(built == false && command.empty() && stringContains(failure, "refusing to remove local prodigy state"),
+                   label.c_str());
+    }
+    String newline = {};
+    newline.assign("/srv/prodigy"_ctv);
+    newline.append('\n');
+    newline.append("/state"_ctv);
+    suite.expect(mothershipBuildProdigyStateWipeCommand(newline, 0x1234, command, &failure) == false,
+                 "remove_local_state_wipe_refuses_control_bytes");
+
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.clusterUUID = 0x1234;
+    cluster.controls.push_back(MothershipProdigyClusterControl {
+        .kind = MothershipClusterControlKind::unixSocket,
+        .path = "/run/prodigy/control.sock"_ctv});
+    suite.expect(mothershipBuildRemoteProdigyUninstallCommand(cluster, command, &failure) &&
+                     stringContains(command, "'/root/prodigy'") && stringContains(command, "'/root/prodigy.prev'"),
+                 "remove_remote_uninstall_accepts_default_install_root");
+    suite.expect(stringContains(command, "if test -S '/run/prodigy/control.sock'; then rm -f -- '/run/prodigy/control.sock'; fi"),
+                 "remove_remote_uninstall_removes_control_path_only_while_socket");
+    for (const char *hostile : {"/", "/root", "/home/alice", "/home/prodigy", "/opt/app", "/usr",
+                                "/root/prodigy/../outside", "/srv/prodigy/../../etc", "/etc/prodigy", "/sys/prodigy",
+                                "/root/prodigy/", "relative/prodigy", "/root//prodigy"})
+    {
+      std::string label = std::string("remove_remote_uninstall_refuses_hostile_install_root:") + hostile;
+      MothershipProdigyCluster hostileCluster = cluster;
+      hostileCluster.remoteProdigyPath = String(hostile);
+      failure.clear();
+      command.assign("stale"_ctv);
+      const bool built = mothershipBuildRemoteProdigyUninstallCommand(hostileCluster, command, &failure);
+      suite.expect(built == false && command.empty() && stringContains(failure, "refusing to remove remote prodigy install root"),
+                   label.c_str());
+    }
+    for (const char *hostile : {"relative.sock", "/run/prodigy/../../etc/passwd", "/run//control.sock"})
+    {
+      std::string label = std::string("remove_remote_uninstall_refuses_hostile_control_socket:") + hostile;
+      MothershipProdigyCluster hostileCluster = cluster;
+      hostileCluster.controls[0].path = String(hostile);
+      failure.clear();
+      const bool built = mothershipBuildRemoteProdigyUninstallCommand(hostileCluster, command, &failure);
+      suite.expect(built == false && command.empty() && stringContains(failure, "refusing to remove remote control socket"),
+                   label.c_str());
+    }
+
+    // The runtime refuses before DNS teardown or any machine wipe.
+    MothershipProdigyCluster hostileRemote = cluster;
+    hostileRemote.remoteProdigyPath = "/home/alice"_ctv;
+    hostileRemote.machines.push_back(makeAdoptedMachine("10.0.9.10"_ctv, true));
+    FakeRemoveHooks hooks = {};
+    MothershipClusterRemoveSummary summary = {};
+    failure.clear();
+    suite.expect(mothershipRemoveClusterRuntime(hostileRemote, hooks, summary, &failure) == false &&
+                     hooks.removeDNSCalls == 0 && hooks.stopAdoptedCalls == 0 && hooks.destroyCreatedCalls == 0 &&
+                     summary.dnsTeardownCompleted == false &&
+                     stringContains(failure, "refusing to remove remote prodigy install root"),
+                 "remove_runtime_refuses_hostile_remote_root_before_any_side_effect");
+
+    MothershipProdigyCluster hostileLocal = {};
+    hostileLocal.deploymentMode = MothershipClusterDeploymentMode::local;
+    hostileLocal.includeLocalMachine = true;
+    const char *previousStateDB = std::getenv("PRODIGY_STATE_DB");
+    const std::string savedStateDB = previousStateDB ? previousStateDB : "";
+    ::setenv("PRODIGY_STATE_DB", "/home/alice", 1);
+    FakeRemoveHooks localHooks = {};
+    failure.clear();
+    const bool localRemoved = mothershipRemoveClusterRuntime(hostileLocal, localHooks, summary, &failure);
+    if (previousStateDB) ::setenv("PRODIGY_STATE_DB", savedStateDB.c_str(), 1); else ::unsetenv("PRODIGY_STATE_DB");
+    suite.expect(localRemoved == false && localHooks.removeDNSCalls == 0 && localHooks.stopLocalCalls == 0 &&
+                     stringContains(failure, "refusing to remove local prodigy state /home/alice"),
+                 "remove_runtime_refuses_hostile_state_db_env_before_any_side_effect");
   }
 
   {

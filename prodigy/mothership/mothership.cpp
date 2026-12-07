@@ -9673,7 +9673,10 @@ private:
     resolveProdigyPersistentStateDBPath(stateDBPath);
 
     String command = {};
-    mothershipBuildProdigyStateWipeCommand(stateDBPath, cluster.clusterUUID, command);
+    if (mothershipBuildProdigyStateWipeCommand(stateDBPath, cluster.clusterUUID, command, &failure) == false)
+    {
+      return false;
+    }
     return prodigyRunLocalShellCommand(command, &failure);
   }
 
@@ -9783,13 +9786,13 @@ private:
     }
 
     String command = {};
-    if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote)
+    const bool built = cluster.deploymentMode == MothershipClusterDeploymentMode::remote
+        ? mothershipBuildRemoteProdigyUninstallCommand(cluster, command, &failure)
+        : mothershipBuildProdigyStateWipeCommand(String(defaultProdigyPersistentStateDBPath()), cluster.clusterUUID, command, &failure);
+    if (built == false)
     {
-      mothershipBuildRemoteProdigyUninstallCommand(cluster, command);
-    }
-    else
-    {
-      mothershipBuildProdigyStateWipeCommand(defaultProdigyPersistentStateDBPath(), cluster.clusterUUID, command);
+      mothershipCloseSSHSession(session, fd);
+      return false;
     }
     bool ok = prodigyRunBlockingSSHCommand(session, fd, command, nullptr, &failure, 120'000);
     mothershipCloseSSHSession(session, fd);

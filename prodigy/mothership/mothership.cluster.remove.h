@@ -629,8 +629,36 @@ if test "${removed_runtime_recovery_dropin:-0}" = 1; then systemctl daemon-reloa
 )SH"_ctv);
 }
 
-static inline void mothershipBuildProdigyStateWipeCommand(const String& stateDBPath, uint128_t clusterUUID, String& command)
+static inline bool mothershipProdigyStateDBPathInsideDefaultRoot(const String& stateDBPath)
 {
+  constexpr static const char *defaultStatePrefix = "/var/lib/prodigy/";
+  return stateDBPath.size() > 17 && std::memcmp(stateDBPath.data(), defaultStatePrefix, 17) == 0;
+}
+
+// PRODIGY_STATE_DB is an environment override, so it is never ownership proof
+// by itself.  A state path inside /var/lib/prodigy is covered by that fixed
+// root; any other path must be a canonical Prodigy-named removal root.
+static inline bool mothershipValidateLocalProdigyStateDBRemovalPath(const String& stateDBPath, String *failure = nullptr)
+{
+  if (mothershipCanonicalAbsolutePathValid(stateDBPath) &&
+      (mothershipProdigyStateDBPathInsideDefaultRoot(stateDBPath) || mothershipProdigyRemovalRootValid(stateDBPath)))
+  {
+    return true;
+  }
+  if (failure)
+  {
+    failure->snprintf<"refusing to remove local prodigy state {}: PRODIGY_STATE_DB must be a canonical absolute path inside /var/lib/prodigy or another Prodigy-named directory (not /, a home directory, or a system tree)"_ctv>(stateDBPath);
+  }
+  return false;
+}
+
+static inline bool mothershipBuildProdigyStateWipeCommand(const String& stateDBPath, uint128_t clusterUUID, String& command, String *failure = nullptr)
+{
+  command.clear();
+  if (mothershipValidateLocalProdigyStateDBRemovalPath(stateDBPath, failure) == false)
+  {
+    return false;
+  }
   command.assign("set -eu; "_ctv);
   mothershipAppendProdigyOwnedStorageCleanupCommand(command);
   command.append("; "_ctv);
@@ -640,8 +668,7 @@ static inline void mothershipBuildProdigyStateWipeCommand(const String& stateDBP
   }
   command.append("rm -rf /run/prodigy /var/lib/prodigy"_ctv);
   Vector<String> durableParents = {"/run"_ctv, "/var/lib"_ctv};
-  constexpr static const char *defaultStatePrefix = "/var/lib/prodigy/";
-  if (stateDBPath.size() < 17 || std::memcmp(stateDBPath.data(), defaultStatePrefix, 17) != 0) {
+  if (mothershipProdigyStateDBPathInsideDefaultRoot(stateDBPath) == false) {
     command.append(" "_ctv);
     prodigyAppendShellSingleQuoted(command, stateDBPath);
     String stateParent = {};
@@ -654,11 +681,13 @@ static inline void mothershipBuildProdigyStateWipeCommand(const String& stateDBP
   }
   command.append(" "_ctv);
   mothershipAppendProdigyRemovalDurabilityBarrier(command, durableParents);
+  if (failure) failure->clear();
+  return true;
 }
 
-static inline void mothershipBuildProdigyStateWipeCommand(const String& stateDBPath, String& command)
+static inline bool mothershipBuildProdigyStateWipeCommand(const String& stateDBPath, String& command, String *failure = nullptr)
 {
-  mothershipBuildProdigyStateWipeCommand(stateDBPath, 0, command);
+  return mothershipBuildProdigyStateWipeCommand(stateDBPath, 0, command, failure);
 }
 
 static inline void mothershipAppendEmptyRemoteRuntimeDirectoryCleanupCommand(String& command)
@@ -673,9 +702,8 @@ rmdir /etc/systemd/system/prodigy.service.d 2>/dev/null || :;
 )SH"_ctv);
 }
 
-static inline void mothershipBuildRemoteProdigyUninstallCommand(const MothershipProdigyCluster& cluster, String& command)
+static inline void mothershipResolveRemoteProdigyRemovalRoot(const MothershipProdigyCluster& cluster, String& remoteProdigyPath)
 {
-  String remoteProdigyPath = {};
   if (cluster.remoteProdigyPath.size() > 0)
   {
     remoteProdigyPath = cluster.remoteProdigyPath;
@@ -684,6 +712,78 @@ static inline void mothershipBuildRemoteProdigyUninstallCommand(const Mothership
   {
     remoteProdigyPath.assign(defaultMothershipRemoteProdigyPath());
   }
+}
+
+static inline const MothershipProdigyClusterControl *mothershipFindRemovalControlSocket(const MothershipProdigyCluster& cluster)
+{
+  for (const MothershipProdigyClusterControl& control : cluster.controls)
+  {
+    if (control.kind == MothershipClusterControlKind::unixSocket && control.path.size() > 0)
+    {
+      return &control;
+    }
+  }
+  return nullptr;
+}
+
+// The registry's install root and control record drive deletions on remote
+// machines.  Reject a corrupted or hostile record before any removal step.
+static inline bool mothershipValidateRemoteProdigyRemovalPaths(const MothershipProdigyCluster& cluster, String *failure = nullptr)
+{
+  String remoteProdigyPath = {};
+  mothershipResolveRemoteProdigyRemovalRoot(cluster, remoteProdigyPath);
+  if (mothershipProdigyRemovalRootValid(remoteProdigyPath) == false)
+  {
+    if (failure)
+    {
+      failure->snprintf<"refusing to remove remote prodigy install root {}: remoteProdigyPath must be a canonical absolute Prodigy-named directory (not /, a home directory, or a system tree)"_ctv>(remoteProdigyPath);
+    }
+    return false;
+  }
+  if (const MothershipProdigyClusterControl *control = mothershipFindRemovalControlSocket(cluster);
+      control != nullptr && mothershipCanonicalAbsolutePathValid(control->path) == false)
+  {
+    if (failure)
+    {
+      failure->snprintf<"refusing to remove remote control socket {}: unixSocket control path must be canonical and absolute"_ctv>(control->path);
+    }
+    return false;
+  }
+  if (failure) failure->clear();
+  return true;
+}
+
+// Validate every removal target derived from Mothership's registry record or
+// environment before the first side effect (DNS teardown, wipes, deletes).
+static inline bool mothershipValidateClusterRemovalPaths(const MothershipProdigyCluster& cluster, String *failure = nullptr)
+{
+  if (cluster.deploymentMode == MothershipClusterDeploymentMode::local && mothershipClusterIncludesLocalMachine(cluster))
+  {
+    String stateDBPath = {};
+    resolveProdigyPersistentStateDBPath(stateDBPath);
+    if (mothershipValidateLocalProdigyStateDBRemovalPath(stateDBPath, failure) == false)
+    {
+      return false;
+    }
+  }
+  if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote)
+  {
+    return mothershipValidateRemoteProdigyRemovalPaths(cluster, failure);
+  }
+  if (failure) failure->clear();
+  return true;
+}
+
+static inline bool mothershipBuildRemoteProdigyUninstallCommand(const MothershipProdigyCluster& cluster, String& command, String *failure = nullptr)
+{
+  command.clear();
+  if (mothershipValidateRemoteProdigyRemovalPaths(cluster, failure) == false)
+  {
+    return false;
+  }
+
+  String remoteProdigyPath = {};
+  mothershipResolveRemoteProdigyRemovalRoot(cluster, remoteProdigyPath);
 
   ProdigyInstallRootPaths installPaths = {};
   prodigyBuildInstallRootPaths(remoteProdigyPath, installPaths);
@@ -708,13 +808,9 @@ static inline void mothershipBuildRemoteProdigyUninstallCommand(const Mothership
   remoteBundleTempPath.append("prodigy.bundle.tar.zst.tmp"_ctv);
 
   String controlSocketPath = {};
-  for (const MothershipProdigyClusterControl& control : cluster.controls)
+  if (const MothershipProdigyClusterControl *control = mothershipFindRemovalControlSocket(cluster))
   {
-    if (control.kind == MothershipClusterControlKind::unixSocket && control.path.size() > 0)
-    {
-      controlSocketPath = control.path;
-      break;
-    }
+    controlSocketPath = control->path;
   }
 
   command.assign("set -eu; "_ctv);
@@ -732,8 +828,13 @@ static inline void mothershipBuildRemoteProdigyUninstallCommand(const Mothership
   command.append(" /root/prodigy.bundle.new.tar.zst"_ctv);
   if (controlSocketPath.size() > 0)
   {
-    command.append(" "_ctv);
+    // A control record is connection metadata, not ownership of an arbitrary
+    // remote file: remove it only while it is still a socket.
+    command.append("; if test -S "_ctv);
     prodigyAppendShellSingleQuoted(command, controlSocketPath);
+    command.append("; then rm -f -- "_ctv);
+    prodigyAppendShellSingleQuoted(command, controlSocketPath);
+    command.append("; fi"_ctv);
   }
   command.append("; rm -rf /run/prodigy /var/lib/prodigy /var/log/prodigy "_ctv);
   prodigyAppendShellSingleQuoted(command, installPaths.installRoot);
@@ -764,6 +865,8 @@ static inline void mothershipBuildRemoteProdigyUninstallCommand(const Mothership
   mothershipAppendEmptyRemoteRuntimeDirectoryCleanupCommand(command);
   mothershipAppendProdigyRemovalDurabilityBarrier(command, durableParents);
   command.append("systemctl daemon-reload || true; systemctl reset-failed prodigy || true"_ctv);
+  if (failure) failure->clear();
+  return true;
 }
 
 // A transport close is not evidence that an uninstall reached its final rm.
@@ -783,7 +886,8 @@ done;
 
   if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote)
   {
-    String remoteProdigyPath = cluster.remoteProdigyPath.size() > 0 ? cluster.remoteProdigyPath : String(defaultMothershipRemoteProdigyPath());
+    String remoteProdigyPath = {};
+    mothershipResolveRemoteProdigyRemovalRoot(cluster, remoteProdigyPath);
     ProdigyInstallRootPaths installPaths = {};
     prodigyBuildInstallRootPaths(remoteProdigyPath, installPaths);
     String remoteRootParent = {};
@@ -931,6 +1035,10 @@ static inline bool mothershipRunOfflineDNSRecovery(const MothershipProdigyCluste
     if (failure) failure->assign("offline DNS recovery requires an identified SSH-only cluster"_ctv);
     return false;
   }
+  if (mothershipValidateClusterRemovalPaths(cluster, failure) == false)
+  {
+    return false;
+  }
   for (const MothershipProdigyClusterMachine& machine : cluster.machines)
   {
     if (machine.source != MothershipClusterMachineSource::adopted || machine.ssh.address.size() == 0 || machine.ssh.user.size() == 0)
@@ -1051,6 +1159,11 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   if (failure)
   {
     failure->clear();
+  }
+
+  if (mothershipValidateClusterRemovalPaths(cluster, failure) == false)
+  {
+    return false;
   }
 
   if (completedDNSClusterUUID != nullptr)

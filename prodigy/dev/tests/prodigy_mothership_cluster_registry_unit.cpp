@@ -2366,6 +2366,18 @@ int main(int argc, char** argv)
     suite.expect(createRemoteBootstrapUser == false, "create_remote_bootstrap_user_rejected");
     suite.expect(failure.equals("automatic bootstrap requires bootstrapSshUser=root"_ctv), "create_remote_bootstrap_user_reason");
 
+    for (const char *hostile : {"/", "/root", "/home/alice", "/root/prodigy/../outside", "/etc/prodigy", "/opt/app", "/root/prodigy/"})
+    {
+      std::string label = std::string("create_remote_rejects_hostile_remote_prodigy_path:") + hostile;
+      MothershipProdigyCluster hostileRemote = remoteCreated;
+      hostileRemote.name = "remote-hostile-prodigy-path"_ctv;
+      hostileRemote.remoteProdigyPath = String(hostile);
+      failure.clear();
+      suite.expect(!registry.createCluster(hostileRemote, nullptr, &failure) &&
+                       failure.equals("remoteProdigyPath must be a canonical absolute Prodigy-named directory (not /, a home directory, or a system tree)"_ctv),
+                   label.c_str());
+    }
+
     bool createRemoteMissingShape = registry.createCluster(invalidRemoteMissingShape, nullptr, &failure);
     suite.expect(createRemoteMissingShape == false, "create_remote_missing_shape_rejected");
     suite.expect(failure.equals("remote clusters require adopted machines or machineSchemas"_ctv), "create_remote_missing_shape_reason");

@@ -3521,6 +3521,14 @@ private:
         {
           cluster.remoteProdigyPath.assign(defaultMothershipRemoteProdigyPath());
         }
+        if (mothershipProdigyRemovalRootValid(cluster.remoteProdigyPath) == false)
+        {
+          if (failure)
+          {
+            failure->assign("remoteProdigyPath must be a canonical absolute Prodigy-named directory (not /, a home directory, or a system tree)"_ctv);
+          }
+          return false;
+        }
       }
 
       if (cluster.controls.empty() == false)
@@ -3787,6 +3795,14 @@ private:
         {
           cluster.remoteProdigyPath.assign(defaultMothershipRemoteProdigyPath());
         }
+        if (mothershipProdigyRemovalRootValid(cluster.remoteProdigyPath) == false)
+        {
+          if (failure)
+          {
+            failure->assign("remoteProdigyPath must be a canonical absolute Prodigy-named directory (not /, a home directory, or a system tree)"_ctv);
+          }
+          return false;
+        }
       }
 
       if (effectiveBrainMachineCapacity(cluster) < cluster.nBrains)
@@ -3891,6 +3907,14 @@ private:
       if (cluster.remoteProdigyPath.size() == 0)
       {
         cluster.remoteProdigyPath.assign(defaultMothershipRemoteProdigyPath());
+      }
+      if (mothershipProdigyRemovalRootValid(cluster.remoteProdigyPath) == false)
+      {
+        if (failure)
+        {
+          failure->assign("remoteProdigyPath must be a canonical absolute Prodigy-named directory (not /, a home directory, or a system tree)"_ctv);
+        }
+        return false;
       }
 
       if (normalizeRemoteAwsInstanceProfileContract(cluster, failure) == false)
