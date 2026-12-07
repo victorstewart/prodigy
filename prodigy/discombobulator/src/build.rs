@@ -2177,9 +2177,11 @@ fn resolve_remote_image(
             }
         }
         let child_response = client.fetch_manifest(&repository, &selected.digest)?;
-        let child_digest = child_response
-            .digest
-            .unwrap_or_else(|| selected.digest.clone());
+        let child_digest = verify_manifest_digest(
+            &child_response.bytes,
+            Some(&selected.digest),
+            child_response.digest.as_deref(),
+        )?;
         return resolve_remote_manifest(
             client,
             &repository,
@@ -2189,9 +2191,11 @@ fn resolve_remote_image(
         );
     }
 
-    let manifest_digest = manifest_response
-        .digest
-        .unwrap_or_else(|| sha256_prefixed(&manifest_response.bytes));
+    let manifest_digest = verify_manifest_digest(
+        &manifest_response.bytes,
+        reference_digest(&image.reference),
+        manifest_response.digest.as_deref(),
+    )?;
     resolve_remote_manifest(
         client,
         &repository,
@@ -2388,6 +2392,59 @@ fn oci_architecture_matches(value: Option<&str>, target_arch: Architecture) -> b
 
 fn sha256_prefixed(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
+
+fn reference_digest(reference: &str) -> Option<&str> {
+    reference.contains(':').then_some(reference)
+}
+
+// A manifest's identity is the hash of the bytes we received.  Neither the
+// referencing descriptor nor the registry's Docker-Content-Digest header may
+// substitute for it: an index or a pinned reference binds the child's exact
+// bytes, and that binding is what makes layer digests trustworthy.
+fn verify_manifest_digest(
+    bytes: &[u8],
+    expected: Option<&str>,
+    advertised: Option<&str>,
+) -> Result<String> {
+    let actual = sha256_prefixed(bytes);
+    for (label, digest) in [("referenced", expected), ("advertised", advertised)] {
+        let Some(digest) = digest else { continue };
+        if digest.starts_with("sha256:") == false {
+            bail!("unsupported {label} manifest digest algorithm {digest}");
+        }
+        if digest != actual {
+            bail!("{label} manifest digest {digest} does not match received manifest {actual}");
+        }
+    }
+    Ok(actual)
+}
+
+#[cfg(test)]
+mod manifest_digest_tests {
+    use super::*;
+
+    #[test]
+    fn manifest_digest_binds_received_bytes() {
+        let bytes = br#"{"schemaVersion":2}"#;
+        let actual = sha256_prefixed(bytes);
+        assert_eq!(verify_manifest_digest(bytes, None, None).unwrap(), actual);
+        assert_eq!(
+            verify_manifest_digest(bytes, Some(&actual), Some(&actual)).unwrap(),
+            actual
+        );
+        let other = sha256_prefixed(b"tampered");
+        assert!(verify_manifest_digest(bytes, Some(&other), None).is_err());
+        assert!(verify_manifest_digest(bytes, Some(&actual), Some(&other)).is_err());
+        assert!(verify_manifest_digest(bytes, None, Some(&other)).is_err());
+        assert!(verify_manifest_digest(bytes, Some("sha512:00"), None).is_err());
+    }
+
+    #[test]
+    fn only_digest_references_pin_manifest_bytes() {
+        assert_eq!(reference_digest("sha256:abc"), Some("sha256:abc"));
+        assert_eq!(reference_digest("latest"), None);
+    }
 }
 
 fn unpack_oci_layer(bytes: &[u8], media_type: Option<&str>, rootfs: &Path) -> Result<()> {
