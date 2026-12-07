@@ -76,16 +76,33 @@ __attribute__((__always_inline__)) static inline __u64 switchboardAdjustRoomPres
 
 __attribute__((__always_inline__)) static inline __u64 switchboardOverlayEncapAdjustRoomFlagsIPv6(void)
 {
-  // Once we wrap an inner packet in outer L3, preserving the inner UDP GSO
-  // metadata lets the kernel segment the encapsulated packet into multiple
-  // bogus partial inner datagrams. Keep checksum state, but force the outer
-  // overlay packet to travel as one packet.
+  // Keep checksum offload state across the outer header insertion.
   return BPF_F_ADJ_ROOM_ENCAP_L3_IPV6 | BPF_F_ADJ_ROOM_NO_CSUM_RESET;
 }
 
 __attribute__((__always_inline__)) static inline __u64 switchboardOverlayEncapAdjustRoomFlagsIPv4(void)
 {
   return BPF_F_ADJ_ROOM_ENCAP_L3_IPV4 | BPF_F_ADJ_ROOM_NO_CSUM_RESET;
+}
+
+// GRO and TSO super-packets are encapsulated whole; the kernel cuts them into
+// wire packets afterwards, and each must be a valid tunnel packet.
+// - A wormhole provenance header is a GRE header (key and sequence present).
+//   Without ENCAP_L4_GRE the super-packet is labelled IP-in-IP, so a NIC that
+//   segments IP-in-IP tunnels in hardware would cut at the wrong header.
+// - The kernel refuses to shrink a UDP GSO size, which delimits datagrams.
+// - Wormhole callers have already proven every segment fits the public
+//   budget, so they keep the segment size rather than let the kernel lower
+//   the TCP MSS by the added header. Other TCP keeps the kernel's MSS shrink.
+__attribute__((__always_inline__)) static inline __u64 switchboardOverlayEncapOffloadFlags(bool gso, bool wormhole, __u8 innerTransport)
+{
+  __u64 flags = wormhole ? BPF_F_ADJ_ROOM_ENCAP_L4_GRE : 0;
+  const __u8 udp = 17; // IPPROTO_UDP, without pulling in <linux/in.h>
+  if (gso && (wormhole || innerTransport == udp))
+  {
+    flags |= BPF_F_ADJ_ROOM_FIXED_GSO;
+  }
+  return flags;
 }
 
 __attribute__((__always_inline__)) static inline __u16 fold_l4_checksum_sum16(__u64 csum)

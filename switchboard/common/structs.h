@@ -466,6 +466,21 @@ static inline __u32 switchboardPacketBudgetWormholeInnerMTU(__u32 underlayMTU)
              : WORMHOLE_PUBLIC_INGRESS_L3_MTU;
 }
 
+// GRO and TSO hand Switchboard one super-packet whose length spans many wire
+// packets. Each segment the kernel later cuts from it carries the L3 and L4
+// headers plus at most gsoSize payload bytes, so every MTU budget applies to
+// that segment, never to the aggregate length.
+static inline __u32 switchboardPacketBudgetLargestL3Packet(__u32 l3Bytes, __u32 l3HeaderBytes, __u32 l4HeaderBytes, __u32 gsoSize)
+{
+  if (gsoSize == 0u)
+  {
+    return l3Bytes;
+  }
+
+  __u32 segment = l3HeaderBytes + l4HeaderBytes + gsoSize;
+  return segment < l3Bytes ? segment : l3Bytes;
+}
+
 static inline __u32 switchboardPacketBudgetTransportHeaderBytes(__u8 protocol)
 {
   if (protocol == SWITCHBOARD_IP_PROTOCOL_TCP)

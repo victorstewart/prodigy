@@ -396,7 +396,10 @@ __attribute__((__always_inline__)) static inline int switchboardRouteSelectedWor
     return TC_ACT_SHOT;
   }
   __u16 innerBytes = (__u16)(skb->len - sizeof(struct ethhdr));
-  if (innerBytes > WORMHOLE_PUBLIC_INGRESS_L3_MTU || route == NULL ||
+  // GRO merges bulk TCP into one skb; budget each wire segment, not the merge.
+  __u32 largestInnerPacket = 0;
+  if (switchboardSKBLargestL3Packet(skb, sizeof(struct ethhdr), &largestInnerPacket) == false ||
+      largestInnerPacket > WORMHOLE_PUBLIC_INGRESS_L3_MTU || route == NULL ||
       switchboardEncapWormholeSKB(skb, innerBytes, isIPv6 ? IPPROTO_IPV6 : IPPROTO_IPIP, route, containerID) == false)
   {
     return TC_ACT_SHOT;

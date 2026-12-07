@@ -56,7 +56,10 @@ __attribute__((__always_inline__)) static inline bool switchboardEncapSKBV6Inter
   }
 
   __u32 provenanceBytes = wormhole == NULL ? 0u : sizeof(*wormhole);
-  if (bpf_skb_adjust_room(skb, (__s32)(sizeof(struct ipv6hdr) + provenanceBytes), BPF_ADJ_ROOM_NET, switchboardOverlayEncapAdjustRoomFlagsIPv6()))
+  __u8 innerTransport = inner_proto == IPPROTO_IPV6 ? inner6.nexthdr : inner4.protocol;
+  __u64 encapFlags = switchboardOverlayEncapAdjustRoomFlagsIPv6() |
+                     switchboardOverlayEncapOffloadFlags(skb->gso_size != 0, wormhole != NULL, innerTransport);
+  if (bpf_skb_adjust_room(skb, (__s32)(sizeof(struct ipv6hdr) + provenanceBytes), BPF_ADJ_ROOM_NET, encapFlags))
   {
     return false;
   }
@@ -179,7 +182,10 @@ __attribute__((__always_inline__)) static inline bool switchboardEncapSKBV4Inter
   }
 
   __u32 provenanceBytes = wormhole == NULL ? 0u : sizeof(*wormhole);
-  if (bpf_skb_adjust_room(skb, (__s32)(sizeof(struct iphdr) + provenanceBytes), BPF_ADJ_ROOM_NET, switchboardOverlayEncapAdjustRoomFlagsIPv4()))
+  __u8 innerTransport = inner_proto == IPPROTO_IPV6 ? inner6.nexthdr : inner4.protocol;
+  __u64 encapFlags = switchboardOverlayEncapAdjustRoomFlagsIPv4() |
+                     switchboardOverlayEncapOffloadFlags(skb->gso_size != 0, wormhole != NULL, innerTransport);
+  if (bpf_skb_adjust_room(skb, (__s32)(sizeof(struct iphdr) + provenanceBytes), BPF_ADJ_ROOM_NET, encapFlags))
   {
     return false;
   }
@@ -260,6 +266,88 @@ __attribute__((__always_inline__)) static inline bool switchboardEncapSKBV4(stru
                                                                             const struct switchboard_overlay_machine_route *route)
 {
   return switchboardEncapSKBV4Internal(skb, inner_packet_len, inner_proto, route, NULL);
+}
+
+// The L3 length of the largest packet this skb becomes on the wire. A GRO or
+// TSO super-packet is measured per segment (headers plus gso_size), never by
+// its aggregate skb->len. Unparsable GSO headers fail closed.
+__attribute__((__always_inline__)) static inline bool switchboardSKBLargestL3Packet(struct __sk_buff *skb, __u32 l3Offset, __u32 *l3Bytes)
+{
+  if (skb == NULL || l3Bytes == NULL || skb->len <= l3Offset)
+  {
+    return false;
+  }
+
+  __u32 total = skb->len - l3Offset;
+  __u32 gsoSize = skb->gso_size;
+  if (gsoSize == 0)
+  {
+    *l3Bytes = total;
+    return true;
+  }
+
+  __u8 version = 0;
+  if (bpf_skb_load_bytes(skb, l3Offset, &version, sizeof(version)) != 0)
+  {
+    return false;
+  }
+
+  __u32 l3HeaderBytes = 0;
+  __u8 transport = 0;
+  if ((version >> 4) == 6)
+  {
+    struct ipv6hdr ip6 = {};
+    if (bpf_skb_load_bytes(skb, l3Offset, &ip6, sizeof(ip6)) != 0)
+    {
+      return false;
+    }
+    l3HeaderBytes = sizeof(ip6);
+    transport = ip6.nexthdr;
+  }
+  else if ((version >> 4) == 4)
+  {
+    struct iphdr ip4 = {};
+    if (bpf_skb_load_bytes(skb, l3Offset, &ip4, sizeof(ip4)) != 0)
+    {
+      return false;
+    }
+    l3HeaderBytes = (__u32)ip4.ihl * 4u;
+    transport = ip4.protocol;
+    if (l3HeaderBytes < sizeof(ip4))
+    {
+      return false;
+    }
+  }
+  else
+  {
+    return false;
+  }
+
+  __u32 l4HeaderBytes = 0;
+  if (transport == IPPROTO_TCP)
+  {
+    struct tcphdr tcp = {};
+    if (bpf_skb_load_bytes(skb, l3Offset + l3HeaderBytes, &tcp, sizeof(tcp)) != 0)
+    {
+      return false;
+    }
+    l4HeaderBytes = (__u32)tcp.doff * 4u;
+    if (l4HeaderBytes < sizeof(tcp))
+    {
+      return false;
+    }
+  }
+  else if (transport == IPPROTO_UDP)
+  {
+    l4HeaderBytes = sizeof(struct udphdr);
+  }
+  else
+  {
+    return false;
+  }
+
+  *l3Bytes = switchboardPacketBudgetLargestL3Packet(total, l3HeaderBytes, l4HeaderBytes, gsoSize);
+  return true;
 }
 
 __attribute__((__always_inline__)) static inline bool switchboardEncapWormholeSKB(struct __sk_buff *skb,

@@ -58,6 +58,7 @@ mount -t bpf bpf /sys/fs/bpf
 cleanup()
 {
    ip link delete pwhsyn0 >/dev/null 2>&1 || true
+   ip link delete pwhgso0 >/dev/null 2>&1 || true
    umount /sys/fs/bpf >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -81,5 +82,13 @@ ip link add pwhsyn0 type veth peer name pwhsink0
 ip addr add 198.18.0.1/24 dev pwhsyn0
 ip link set pwhsyn0 up
 ip link set pwhsink0 up
+
+# Remote public ingress GRO coverage: a GSO frame crosses into pwhgso1, whose
+# single-segment GSO budget makes the kernel software-segment the program's
+# redirected tunnel output back onto pwhgso0.
+ip link add pwhgso0 type veth peer name pwhgso1
+ip link set pwhgso1 gso_max_segs 1
+ip link set pwhgso0 up
+ip link set pwhgso1 up
 
 "${unit}" "$@"

@@ -31,6 +31,11 @@
 #include <linux/pkt_cls.h>
 #include <netinet/tcp.h>
 #include <netinet/udp.h>
+#include <linux/if_packet.h>
+#include <net/if.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 
 #ifndef PRODIGY_TEST_BINARY_DIR
 #define PRODIGY_TEST_BINARY_DIR ""
@@ -52,6 +57,12 @@ public:
       std::fprintf(stderr, "FAIL: %s\n", name);
       failed += 1;
     }
+  }
+
+  bool require(bool condition, const char *name)
+  {
+    expect(condition, name);
+    return condition;
   }
 };
 
@@ -1863,6 +1874,237 @@ static void exerciseHostIngressRemotePortalRoute(TestSuite& suite, bool ipv6, ui
   targetProgram.close();
 
   ingressProgram.close();
+}
+
+// The legacy virtio-net header PACKET_VNET_HDR prepends (little-endian on
+// this guest). <linux/virtio_net.h> does not compile as C++.
+struct WhiteholeVirtioNetHeader
+{
+  uint8_t flags;
+  uint8_t gso_type;
+  uint16_t hdr_len;
+  uint16_t gso_size;
+  uint16_t csum_start;
+  uint16_t csum_offset;
+};
+static_assert(sizeof(WhiteholeVirtioNetHeader) == 10);
+static constexpr uint8_t whiteholeVirtioNetNeedsChecksum = 1;
+static constexpr uint8_t whiteholeVirtioNetGSOTCPv4 = 1;
+
+// GRO hands host ingress one skb for a whole burst of public TCP segments.
+// Remote public ingress must budget each wire segment, mark the provenance
+// header as GRE, and keep the segment size, so the kernel can cut the
+// encapsulated super-packet into valid tunnel packets that fit the underlay.
+// This runs the real kernel path: a virtio-net GSO frame crosses a veth into
+// the attached program, and the redirected output is software-segmented
+// (gso_max_segs 1) back onto the sender's side, where every segment is read.
+static void exerciseHostIngressRemotePortalGROSegments(TestSuite& suite)
+{
+  const char *isolated = std::getenv("PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_ISOLATED");
+  if (isolated == nullptr || std::strcmp(isolated, "1") != 0)
+  {
+    std::printf("SKIP: remote public ingress GRO segmentation needs the isolated whitehole wrapper\n");
+    return;
+  }
+
+  const unsigned senderIfindex = if_nametoindex("pwhgso0");
+  const unsigned hostIfindex = if_nametoindex("pwhgso1");
+  if (!suite.require(senderIfindex != 0 && hostIfindex != 0, "switchboard_host_ingress_gro_links_exist"))
+  {
+    return;
+  }
+
+  String ingressObjectPath = {};
+  ingressObjectPath.assign(PRODIGY_TEST_BINARY_DIR);
+  ingressObjectPath.append("/host.ingress.router.dev.ebpf.o"_ctv);
+  BPFProgram ingressProgram = {};
+  if (!suite.require(ingressProgram.load(ingressObjectPath, "host_ingress"_ctv) && ingressProgram.prog_fd >= 0,
+                     "switchboard_host_ingress_gro_loads_program"))
+  {
+    return;
+  }
+
+  local_container_subnet6 localSubnet = {};
+  localSubnet.dpfx = 0x01;
+  localSubnet.mpfx[0] = 0x52;
+  localSubnet.mpfx[1] = 0xdf;
+  localSubnet.mpfx[2] = 0x39;
+  ingressProgram.setArrayElement("lc_subnet"_ctv, 0, localSubnet);
+
+  uint8_t remoteContainerID[5] = {0x01, 0x16, 0x25, 0x5b, 0x4e};
+  const uint32_t remoteMachineFragment = switchboardMakeOverlayMachineIdentity(1, 0x0016255bu);
+  portal_meta meta = {};
+  meta.slot = 21u;
+  bool installed = installSingleContainerPortalRing(ingressProgram, meta.slot, remoteContainerID);
+  const uint16_t externalPort = 443;
+  struct in_addr external4 = parseIPv4Address("198.18.7.1");
+  struct in_addr client4 = parseIPv4Address("203.0.113.99");
+  portal_definition portal = {};
+  portal.port = htons(externalPort);
+  portal.proto = IPPROTO_TCP;
+  portal.addr4 = external4.s_addr;
+  switchboard_overlay_hosted_ingress_route4 hosted = {};
+  hosted.machine_fragment = remoteMachineFragment;
+  switchboard_overlay_prefix4_key hostedKey = switchboardMakeOverlayPrefix4Key(makePrefix("198.18.7.1/32"));
+  installed = updateProgramMapElement(ingressProgram, "ovl_host4"_ctv, hostedKey, hosted) && installed;
+  installed = updateProgramMapElement(ingressProgram, "ext_portals"_ctv, portal, meta) && installed;
+  switchboard_wormhole_target_key targetKey = {};
+  targetKey.slot = meta.slot;
+  std::memcpy(targetKey.container, remoteContainerID, sizeof(targetKey.container));
+  __be16 targetPort = htons(18'443);
+  installed = updateProgramMapElement(ingressProgram, "wh_targets"_ctv, targetKey, targetPort) && installed;
+  switchboard_overlay_machine_route route = {};
+  route.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+  route.use_gateway_mac = 1;
+  parseIPv6Bytes("fd00:10::a", route.source6);
+  parseIPv6Bytes("fd00:10::b", route.next_hop6);
+  switchboard_overlay_machine_route_key routeKey = switchboardMakeOverlayMachineRouteKey(remoteMachineFragment);
+  installed = updateProgramMapElement(ingressProgram, "ovl_mach_full"_ctv, routeKey, route) && installed;
+  if (!suite.require(installed, "switchboard_host_ingress_gro_installs_remote_portal"))
+  {
+    return;
+  }
+
+  if (!suite.require(bpf_prog_attach_opts(ingressProgram.prog_fd, int(hostIfindex), BPF_TCX_INGRESS, nullptr) == 0,
+                     "switchboard_host_ingress_gro_attaches_tcx_ingress"))
+  {
+    return;
+  }
+
+  int sender = socket(AF_PACKET, SOCK_RAW, 0);
+  int capture = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+  int vnet = 1;
+  struct sockaddr_ll senderAddress = {};
+  senderAddress.sll_family = AF_PACKET;
+  senderAddress.sll_ifindex = int(senderIfindex);
+  senderAddress.sll_protocol = htons(ETH_P_ALL);
+  bool sockets = sender >= 0 && capture >= 0 &&
+                 setsockopt(sender, SOL_PACKET, PACKET_VNET_HDR, &vnet, sizeof(vnet)) == 0 &&
+                 bind(capture, reinterpret_cast<struct sockaddr *>(&senderAddress), sizeof(senderAddress)) == 0;
+
+  uint8_t hostMAC[ETH_ALEN] = {};
+  struct ifreq request = {};
+  std::snprintf(request.ifr_name, sizeof(request.ifr_name), "%s", "pwhgso1");
+  sockets = sockets && ioctl(capture, SIOCGIFHWADDR, &request) == 0;
+  std::memcpy(hostMAC, request.ifr_hwaddr.sa_data, sizeof(hostMAC));
+
+  struct Capture
+  {
+    uint32_t segments = 0;
+    uint64_t payloadBytes = 0;
+    bool allFit = true;
+    bool allTunnels = true;
+    bool contiguous = true;
+  };
+
+  // Sends one virtio-net TCP GSO super-packet and reads back every segment.
+  auto sendSuperPacket = [&](uint16_t gsoSize, uint32_t segmentCount) -> Capture {
+    Capture captured = {};
+    const size_t headerBytes = sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct tcphdr);
+    const size_t payloadBytes = size_t(gsoSize) * segmentCount;
+    std::vector<uint8_t> packet(sizeof(WhiteholeVirtioNetHeader) + headerBytes + payloadBytes, 0);
+    WhiteholeVirtioNetHeader *gso = reinterpret_cast<WhiteholeVirtioNetHeader *>(packet.data());
+    gso->flags = whiteholeVirtioNetNeedsChecksum;
+    gso->gso_type = whiteholeVirtioNetGSOTCPv4;
+    gso->hdr_len = uint16_t(headerBytes);
+    gso->gso_size = gsoSize;
+    gso->csum_start = uint16_t(sizeof(struct ethhdr) + sizeof(struct iphdr));
+    gso->csum_offset = uint16_t(offsetof(struct tcphdr, check));
+    uint8_t *frame = packet.data() + sizeof(WhiteholeVirtioNetHeader);
+    struct ethhdr *eth = reinterpret_cast<struct ethhdr *>(frame);
+    std::memcpy(eth->h_dest, hostMAC, sizeof(hostMAC));
+    eth->h_source[0] = 0x02;
+    eth->h_source[5] = 0x99;
+    eth->h_proto = htons(ETH_P_IP);
+    struct iphdr *ip4 = reinterpret_cast<struct iphdr *>(eth + 1);
+    ip4->version = 4;
+    ip4->ihl = 5;
+    ip4->ttl = 64;
+    ip4->protocol = IPPROTO_TCP;
+    ip4->tot_len = htons(uint16_t(headerBytes - sizeof(struct ethhdr) + payloadBytes));
+    ip4->saddr = client4.s_addr;
+    ip4->daddr = external4.s_addr;
+    struct tcphdr *tcp = reinterpret_cast<struct tcphdr *>(ip4 + 1);
+    tcp->source = htons(49'300);
+    tcp->dest = htons(externalPort);
+    tcp->seq = htonl(1'000);
+    tcp->ack_seq = htonl(1);
+    tcp->doff = 5;
+    tcp->ack = 1;
+    tcp->window = htons(512);
+    for (size_t index = 0; index < payloadBytes; ++index)
+    {
+      frame[headerBytes + index] = uint8_t(index);
+    }
+
+    if (sendto(sender, packet.data(), packet.size(), 0, reinterpret_cast<struct sockaddr *>(&senderAddress),
+               sizeof(senderAddress)) != ssize_t(packet.size()))
+    {
+      captured.allTunnels = false;
+      return captured;
+    }
+
+    const size_t underlayFrameLimit = sizeof(struct ethhdr) + WORMHOLE_PUBLIC_INGRESS_L3_MTU +
+                                      switchboardPacketBudgetExternalIngressRemoteDeliveryAddedBytes();
+    uint32_t expectedSeq = 1'000;
+    std::vector<uint8_t> buffer(65'536);
+    for (;;)
+    {
+      struct pollfd ready = {.fd = capture, .events = POLLIN, .revents = 0};
+      if (poll(&ready, 1, 300) <= 0)
+      {
+        break;
+      }
+      struct sockaddr_ll from = {};
+      socklen_t fromLength = sizeof(from);
+      ssize_t received = recvfrom(capture, buffer.data(), buffer.size(), 0, reinterpret_cast<struct sockaddr *>(&from), &fromLength);
+      if (received <= 0 || from.sll_pkttype == PACKET_OUTGOING)
+      {
+        continue;
+      }
+      captured.segments += 1;
+      captured.allFit = captured.allFit && size_t(received) <= underlayFrameLimit;
+      const struct ethhdr *outEth = reinterpret_cast<const struct ethhdr *>(buffer.data());
+      const struct ipv6hdr *outer = reinterpret_cast<const struct ipv6hdr *>(outEth + 1);
+      const auto *provenance = reinterpret_cast<const struct switchboard_wormhole_overlay_header *>(outer + 1);
+      const struct iphdr *inner = reinterpret_cast<const struct iphdr *>(provenance + 1);
+      const size_t minimum = sizeof(*outEth) + sizeof(*outer) + sizeof(*provenance) + sizeof(*inner) + sizeof(struct tcphdr);
+      if (size_t(received) < minimum || outEth->h_proto != htons(ETH_P_IPV6) || outer->nexthdr != IPPROTO_GRE ||
+          switchboardWormholeOverlayHeaderValid(provenance) == false || inner->protocol != IPPROTO_TCP ||
+          inner->daddr != external4.s_addr)
+      {
+        captured.allTunnels = false;
+        continue;
+      }
+      const struct tcphdr *innerTCP = reinterpret_cast<const struct tcphdr *>(inner + 1);
+      const uint32_t innerPayload = uint32_t(ntohs(inner->tot_len)) - uint32_t(inner->ihl) * 4u - uint32_t(innerTCP->doff) * 4u;
+      captured.payloadBytes += innerPayload;
+      captured.allFit = captured.allFit && ntohs(inner->tot_len) <= WORMHOLE_PUBLIC_INGRESS_L3_MTU;
+      captured.contiguous = captured.contiguous && ntohl(innerTCP->seq) == expectedSeq;
+      expectedSeq += innerPayload;
+    }
+    return captured;
+  };
+
+  if (suite.require(sockets, "switchboard_host_ingress_gro_opens_packet_sockets"))
+  {
+    // 20 + 20 + 1408 = 1448: every segment exactly fills the public budget.
+    const uint32_t segmentCount = 8;
+    Capture fits = sendSuperPacket(1'408, segmentCount);
+    suite.expect(fits.segments == segmentCount, "switchboard_host_ingress_gro_super_packet_reaches_remote_as_every_segment");
+    suite.expect(fits.payloadBytes == uint64_t(1'408) * segmentCount, "switchboard_host_ingress_gro_super_packet_delivers_all_payload");
+    suite.expect(fits.allTunnels, "switchboard_host_ingress_gro_segments_are_valid_wormhole_tunnels");
+    suite.expect(fits.allFit, "switchboard_host_ingress_gro_segments_fit_public_budget_and_underlay");
+    suite.expect(fits.contiguous, "switchboard_host_ingress_gro_segments_keep_tcp_sequence");
+
+    // One byte over the per-segment budget is still refused.
+    Capture oversized = sendSuperPacket(1'409, segmentCount);
+    suite.expect(oversized.segments == 0, "switchboard_host_ingress_gro_rejects_segments_above_public_budget");
+  }
+
+  if (sender >= 0) close(sender);
+  if (capture >= 0) close(capture);
+  (void)bpf_prog_detach_opts(ingressProgram.prog_fd, int(hostIfindex), BPF_TCX_INGRESS, nullptr);
 }
 
 static void exerciseBalancerRemotePortalRoutesWithOverlay(TestSuite& suite)
@@ -4908,6 +5150,7 @@ int main(int argc, char **argv)
   exerciseHostIngressRemotePortalRoute(suite, false, IPPROTO_TCP, true);
   exerciseHostIngressRemotePortalRoute(suite, true, IPPROTO_UDP, false);
   exerciseHostIngressRemotePortalRoute(suite, true, IPPROTO_TCP, true);
+  exerciseHostIngressRemotePortalGROSegments(suite);
   exerciseBalancerOwnedRoutableMissPassesToKernel(suite);
   exerciseBalancerLocalIPv6PortalPassesUnchangedToHostIngress(suite);
   exerciseBalancerRemotePortalRoutesWithOverlay(suite);
@@ -5073,6 +5316,20 @@ int main(int argc, char **argv)
   suite.expect((switchboardOverlayEncapAdjustRoomFlagsIPv4() & BPF_F_ADJ_ROOM_ENCAP_L3_IPV4) != 0, "switchboard_overlay_encap_ipv4_sets_l3_flag");
   suite.expect((switchboardOverlayEncapAdjustRoomFlagsIPv4() & BPF_F_ADJ_ROOM_NO_CSUM_RESET) != 0, "switchboard_overlay_encap_ipv4_preserves_checksum_offload");
   suite.expect((switchboardOverlayEncapAdjustRoomFlagsIPv4() & BPF_F_ADJ_ROOM_FIXED_GSO) == 0, "switchboard_overlay_encap_ipv4_clears_gso");
+  suite.expect(switchboardOverlayEncapOffloadFlags(true, true, IPPROTO_TCP) == (BPF_F_ADJ_ROOM_ENCAP_L4_GRE | BPF_F_ADJ_ROOM_FIXED_GSO),
+               "switchboard_overlay_wormhole_gso_encap_marks_gre_and_keeps_segment_size");
+  suite.expect(switchboardOverlayEncapOffloadFlags(false, true, IPPROTO_TCP) == BPF_F_ADJ_ROOM_ENCAP_L4_GRE,
+               "switchboard_overlay_wormhole_encap_marks_gre_header");
+  suite.expect(switchboardOverlayEncapOffloadFlags(true, false, IPPROTO_UDP) == BPF_F_ADJ_ROOM_FIXED_GSO,
+               "switchboard_overlay_udp_gso_encap_keeps_datagram_size");
+  suite.expect(switchboardOverlayEncapOffloadFlags(true, false, IPPROTO_TCP) == 0,
+               "switchboard_overlay_private_tcp_gso_encap_lets_kernel_lower_mss");
+  suite.expect(switchboardPacketBudgetLargestL3Packet(64'000u, 20u, 32u, 1'396u) == 1'448u,
+               "switchboard_packet_budget_measures_gso_super_packet_per_segment");
+  suite.expect(switchboardPacketBudgetLargestL3Packet(1'200u, 20u, 20u, 0u) == 1'200u,
+               "switchboard_packet_budget_measures_plain_packet_whole");
+  suite.expect(switchboardPacketBudgetLargestL3Packet(900u, 20u, 20u, 1'400u) == 900u,
+               "switchboard_packet_budget_caps_single_short_gso_segment_at_packet_length");
 
   {
     uint8_t wormholeSource[16] = {};
