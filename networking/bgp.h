@@ -177,6 +177,121 @@ constexpr static inline T reverseByteOrder(T value)
   return reversed;
 }
 
+// Bounded big-endian cursor over one region of a received BGP frame.  Every
+// accessor fails (and latches ok = false) instead of reading past the region.
+class BGPMessageReader {
+public:
+
+  const uint8_t *cursor = nullptr;
+  const uint8_t *tail = nullptr;
+  bool ok = true;
+
+  BGPMessageReader() = default;
+  BGPMessageReader(const uint8_t *bytes, size_t length) : cursor(bytes), tail(bytes == nullptr ? nullptr : bytes + length) {}
+
+  size_t remaining(void) const { return ok ? size_t(tail - cursor) : 0; }
+  bool empty(void) const { return remaining() == 0; }
+
+  bool skip(size_t count)
+  {
+    if (remaining() < count) { ok = false; return false; }
+    cursor += count;
+    return true;
+  }
+
+  bool read(void *out, size_t count)
+  {
+    if (remaining() < count) { ok = false; return false; }
+    if (count > 0) memcpy(out, cursor, count);
+    cursor += count;
+    return true;
+  }
+
+  bool u8(uint8_t& value) { return read(&value, 1); }
+
+  bool u16(uint16_t& value)
+  {
+    uint8_t bytes[2] = {};
+    if (!read(bytes, sizeof(bytes))) return false;
+    value = uint16_t(uint16_t(bytes[0]) << 8 | bytes[1]);
+    return true;
+  }
+
+  // Splits off the next count bytes as their own bounded region.
+  bool sub(size_t count, BGPMessageReader& region)
+  {
+    if (remaining() < count) { ok = false; return false; }
+    region = BGPMessageReader(cursor, count);
+    cursor += count;
+    return true;
+  }
+};
+
+// Reads one path attribute header (honoring the Extended Length flag) and
+// splits off its value, which must fit inside the enclosing attribute block.
+static inline bool bgpReadPathAttribute(BGPMessageReader& attributes, uint8_t& flags, uint8_t& typeCode, BGPMessageReader& value)
+{
+  uint16_t valueLength = 0;
+  if (!attributes.u8(flags) || !attributes.u8(typeCode)) return false;
+  if (flags & 0x10)
+  {
+    if (!attributes.u16(valueLength)) return false;
+  }
+  else
+  {
+    uint8_t shortLength = 0;
+    if (!attributes.u8(shortLength)) return false;
+    valueLength = shortLength;
+  }
+  return attributes.sub(valueLength, value);
+}
+
+static inline const char *bgpCapabilityName(uint8_t code)
+{
+  switch (code)
+  {
+    case 1: return "MP-BGP";
+    case 2: return "Route Refresh";
+    case 3: return "Outbound Route Filtering";
+    case 5: return "Extended Next Hop Encoding";
+    case 6: return "BGP Extended Message";
+    case 7: return "BGPsec";
+    case 8: return "Multiple Labels";
+    case 9: return "BGP Role";
+    case 64: return "Graceful Restart";
+    case 65: return "4-octet AS number";
+    case 67: return "Dynamic Capability";
+    case 68: return "Multisession BGP";
+    case 69: return "ADD-PATH";
+    case 70: return "Enhanced Route Refresh";
+    case 71: return "Long-Lived Graceful Restart";
+    case 72: return "Routing Policy Distribution";
+    case 73: return "FQDN";
+    case 74: return "BFD";
+    case 75: return "Software Version";
+    case 76: return "PATHS-LIMIT";
+    default: return "other capability";
+  }
+}
+
+static inline const char *bgpPathAttributeName(uint8_t typeCode)
+{
+  switch (typeCode)
+  {
+    case 1: return "ORIGIN";
+    case 2: return "AS_PATH";
+    case 3: return "NEXT_HOP";
+    case 4: return "MULTI_EXIT_DISC";
+    case 5: return "LOCAL_PREF";
+    case 6: return "ATOMIC_AGGREGATE";
+    case 7: return "AGGREGATOR";
+    case 8: return "COMMUNITY";
+    case 14: return "MP_REACH_NLRI";
+    case 15: return "MP_UNREACH_NLRI";
+    default: return "other path attribute";
+  }
+}
+
 class BGPPrivateListener;
 
 class BGPPeer : public StreamBase, public TCPSocket {
@@ -193,750 +308,253 @@ private:
     return nBytes;
   }
 
-  void printMessage(const String& message) // auto assume the message is valid
+public:
+
+  // Diagnostic decoder for one BGP frame.  It treats the frame as hostile:
+  // every read is bounded by the frame and by each enclosing length field, and
+  // it returns false as soon as a declared length runs past its region.  Live
+  // traffic is only decoded in BASICS_DEBUG builds.
+  static bool printMessage(const uint8_t *bytes, size_t length)
   {
-    uint8_t *cursor = message.data();
-    const uint8_t *tail = message.pTail();
+    BGPMessageReader frame(bytes, length);
+    uint16_t message_len = 0;
+    uint8_t message_type = 0;
 
-    // basics_log_hex("message:", cursor, tail - cursor);
+    if (bytes == nullptr || !frame.skip(16) || !frame.u16(message_len) || !frame.u8(message_type) || message_len != length)
+    {
+      return false;
+    }
 
-    auto extractLambda = [&]<typename T, bool reverse = true, typename Lambda>(Lambda&& lambda) -> void {
-      T value;
-      memcpy(&value, cursor, sizeof(T));
-      if constexpr (reverse && sizeof(T) > 1)
+    auto printAFISAFI = [](BGPMessageReader& reader, bool reserved, const char *shift, uint16_t& AFI) -> bool {
+      uint8_t SAFI = 0;
+      if (!reader.u16(AFI) || (reserved && !reader.skip(1)) || !reader.u8(SAFI)) return false;
+      basics_log("%sAFI: %s (%hu)\n", shift, AFI == 1 ? "IPv4" : (AFI == 2 ? "IPv6" : "other"), AFI);
+      basics_log("%sSAFI: %s (%hhu)\n", shift, SAFI == 1 ? "unicast" : (SAFI == 2 ? "multicast" : "other"), SAFI);
+      return true;
+    };
+
+    auto printPrefix = [](BGPMessageReader& reader, bool is6, const char *shift) -> bool {
+      uint8_t cidr = 0;
+      uint8_t address[16] = {};
+      if (!reader.u8(cidr) || cidr > (is6 ? 128 : 32) || !reader.read(address, (size_t(cidr) + 7) / 8))
       {
-        value = reverseByteOrder(value);
+        reader.ok = false;
+        return false;
       }
-      cursor += sizeof(T);
-      lambda(value);
+      char str[INET6_ADDRSTRLEN] = {};
+      inet_ntop(is6 ? AF_INET6 : AF_INET, address, str, sizeof(str));
+      basics_log("%s%s/%hhu\n", shift, str, cidr);
+      return true;
     };
-
-    auto extract = [&]<typename T, bool reverse = true>(void) -> T {
-      T value;
-      memcpy(&value, cursor, sizeof(T));
-      if constexpr (reverse && sizeof(T) > 1)
-      {
-        value = reverseByteOrder(value);
-      }
-      cursor += sizeof(T);
-      return value;
-    };
-
-    auto extractPrint = [&]<typename T>(const char *format) -> void {
-      extractLambda.template operator()<T>([&](T value) -> void {
-        basics_log(format, value);
-      });
-    };
-
-    auto extractPrintAFI = [&](const char *shift) -> uint16_t {
-      uint16_t value = 0;
-
-      extractLambda.template operator()<uint16_t>([&](uint16_t AFI) -> void {
-        switch (AFI)
-        {
-          case 1:
-            {
-              basics_log("%sAFI: IPv4\n", shift);
-              break;
-            }
-          case 2:
-            {
-              basics_log("%sAFI: IPv6\n", shift);
-              break;
-            }
-          default:
-            {
-              basics_log("%sAFI: other = %hu\n", shift, AFI);
-              break;
-            }
-        }
-
-        value = AFI;
-      });
-
-      return value;
-    };
-
-    auto extractPrintSAFI = [&](const char *shift) -> void {
-      extractLambda.template operator()<uint8_t>([&](uint8_t SAFI) -> void {
-        switch (SAFI)
-        {
-          case 1:
-            {
-              basics_log("%sSAFI: unicast\n", shift);
-              break;
-            }
-          case 2:
-            {
-              basics_log("%sSAFI: multicast\n", shift);
-              break;
-            }
-          default:
-            {
-              basics_log("%sSAFI: other = %hhu\n", shift, SAFI);
-              break;
-            }
-        }
-      });
-    };
-
-    cursor += 16; // marker
-
-    uint16_t message_len = extract.template operator()<uint16_t>();
-    uint8_t message_type = extract.template operator()<uint8_t>();
 
     switch (message_type)
     {
       case 1: // Open
         {
-          basics_log("Open Message\n");
-
-          extractPrint.template operator()<uint8_t>("\tVersion: %hhu\n");
-          extractPrint.template operator()<uint16_t>("\tASN: %hu\n");
-          extractPrint.template operator()<uint16_t>("\tHold Time: %hu\n");
-
-          extractLambda.template operator()<struct in_addr, false>([&](struct in_addr bgpid) -> void {
-            basics_log("\tBGP ID: %s\n", inet_ntoa(bgpid));
-          });
-
-          uint8_t options_len = extract.template operator()<uint8_t>();
-
-          if (options_len > 0)
+          uint8_t version = 0, optionsLen = 0;
+          uint16_t asn = 0, holdTime = 0;
+          uint8_t bgpid[4] = {};
+          BGPMessageReader options;
+          if (!frame.u8(version) || !frame.u16(asn) || !frame.u16(holdTime) || !frame.read(bgpid, sizeof(bgpid)) ||
+              !frame.u8(optionsLen) || !frame.sub(optionsLen, options))
           {
-            uint8_t optional_code = extract.template operator()<uint8_t>();
-            uint8_t optional_len = extract.template operator()<uint8_t>();
+            return false;
+          }
 
-            if (optional_code == 2) // capbilities
+          char id[INET_ADDRSTRLEN] = {};
+          inet_ntop(AF_INET, bgpid, id, sizeof(id));
+          basics_log("Open Message\n\tVersion: %hhu\n\tASN: %hu\n\tHold Time: %hu\n\tBGP ID: %s\n", version, asn, holdTime, id);
+
+          while (!options.empty())
+          {
+            uint8_t optionCode = 0, optionLen = 0;
+            BGPMessageReader option;
+            if (!options.u8(optionCode) || !options.u8(optionLen) || !options.sub(optionLen, option)) return false;
+            if (optionCode != 2) continue; // only capabilities are decoded
+
+            while (!option.empty())
             {
-              do
-              {
-                uint8_t capability_code = extract.template operator()<uint8_t>();
-                uint8_t capability_len = extract.template operator()<uint8_t>();
+              uint8_t capabilityCode = 0, capabilityLen = 0;
+              BGPMessageReader capability;
+              if (!option.u8(capabilityCode) || !option.u8(capabilityLen) || !option.sub(capabilityLen, capability)) return false;
+              basics_log("\t%s (%hhu)\n", bgpCapabilityName(capabilityCode), capabilityCode);
 
-                // ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:00:39:01:04:ff:fa:00:b4:56:6d:0d:13:1c:02:1a:02:00:46:00:41:04:00:00:ff:fa:01:04:00:02:00:01:40:02:41:2c:45:04:00:02:01:01
-
-                // https://www.rfc-editor.org/rfc/rfc2918.html
-                // "This capability is advertised using the Capability code 2 and Capability length 0"
-                switch (capability_code)
-                {
-                  case 1:
-                    {
-                      basics_log("\tMP-BGP\n");
-
-                      extractPrintAFI("\t\t");
-
-                      cursor += 1; // reserved
-
-                      extractPrintSAFI("\t\t");
-                      break;
-                    }
-                  case 2:
-                    {
-                      basics_log("\tRoute Refresh\n");
-                      break;
-                    }
-                  case 3:
-                    {
-                      basics_log("\tOutbound Route Filtering\n");
-                      break;
-                    }
-                  case 5:
-                    {
-                      basics_log("\tExtended Next Hop Encoding\n");
-                      break;
-                    }
-                  case 6:
-                    {
-                      basics_log("\tBGP Extended Message\n");
-                      break;
-                    }
-                  case 7:
-                    {
-                      basics_log("\tBGPsec\n");
-                      break;
-                    }
-                  case 8:
-                    {
-                      basics_log("\tMultiple Labels\n");
-                      break;
-                    }
-                  case 9:
-                    {
-                      basics_log("\tBGP Role\n");
-                      break;
-                    }
-                  case 64:
-                    {
-                      basics_log("\tGraceful Restart\n");
-                      break;
-                    }
-                  case 65:
-                    {
-                      basics_log("\t4-octet AS number\n");
-                      break;
-                    }
-                  case 67:
-                    {
-                      basics_log("\tDynamic Capability\n");
-                      break;
-                    }
-                  case 68:
-                    {
-                      basics_log("\tMultisession BGP\n");
-                      break;
-                    }
-                  case 69:
-                    {
-                      basics_log("\tADD-PATH\n");
-                      break;
-                    }
-                  case 70:
-                    {
-                      basics_log("\tEnhanced Route Refresh\n");
-                      break;
-                    }
-                  case 71:
-                    {
-                      basics_log("\tLong-Lived Graceful Restart\n");
-                      break;
-                    }
-                  case 72:
-                    {
-                      basics_log("\tRouting Policy Distribution\n");
-                      break;
-                    }
-                  case 73:
-                    {
-                      basics_log("\tFQDN\n");
-                      break;
-                    }
-                  case 74:
-                    {
-                      basics_log("\tBFD\n");
-                      break;
-                    }
-                  case 75:
-                    {
-                      basics_log("\tSoftware Version \n");
-                      break;
-                    }
-                  case 76:
-                    {
-                      basics_log("\tPATHS-LIMIT\n");
-                      break;
-                    }
-                  default:
-                    {
-                      basics_log("\tother capability = %hhu\n", capability_code);
-                      break;
-                    }
-                }
-
-                switch (capability_code)
-                {
-                  case 1:
-                    {
-                      break;
-                    }
-                  default:
-                    {
-                      cursor += capability_len;
-                      break;
-                    }
-                }
-
-              } while (cursor < tail);
-            }
-            else
-            {
-              cursor += optional_len;
+              uint16_t AFI = 0;
+              if (capabilityCode == 1 && !printAFISAFI(capability, true, "\t\t", AFI)) return false;
             }
           }
 
-          break;
+          return frame.empty();
         }
       case 2: // Update
         {
           basics_log("Update Message:\n");
-          uint16_t withdrawn_len = extract.template operator()<uint16_t>();
 
-          if (withdrawn_len > 0)
+          uint16_t withdrawnLen = 0, attributesLen = 0;
+          BGPMessageReader withdrawn, attributes;
+          if (!frame.u16(withdrawnLen) || !frame.sub(withdrawnLen, withdrawn)) return false;
+
+          if (!withdrawn.empty()) basics_log("\tWithdrawn IPv4 Routes:\n");
+          while (!withdrawn.empty())
           {
-            const uint8_t *withdrawn_tail = cursor + withdrawn_len;
+            if (!printPrefix(withdrawn, false, "\t\t")) return false;
+          }
 
-            basics_log("\tWithdrawn IPv4 Routes:\n");
+          if (!frame.u16(attributesLen) || !frame.sub(attributesLen, attributes)) return false;
 
-            do
+          if (!attributes.empty()) basics_log("\tPath Attributes:\n");
+          while (!attributes.empty())
+          {
+            uint8_t flags = 0, typeCode = 0;
+            BGPMessageReader attribute;
+            if (!bgpReadPathAttribute(attributes, flags, typeCode, attribute)) return false;
+
+            basics_log("\t\t%s (%hhu) flags=0x%02hhx\n", bgpPathAttributeName(typeCode), typeCode, flags);
+
+            switch (typeCode)
             {
-              uint8_t cidr = extract.template operator()<uint8_t>();
-
-              struct in_addr prefix = {};
-
-              if (cidr > 0)
-              {
-                uint8_t byte_len = cidr / 8;
-                if (cidr % 8 > 0)
+              case 1: // ORIGIN
                 {
-                  byte_len += 1;
+                  uint8_t origin = 0;
+                  if (!attribute.u8(origin)) return false;
+                  basics_log("\t\t\t%s\n", origin == 0 ? "IGP" : (origin == 1 ? "EGP" : (origin == 2 ? "Incomplete" : "other")));
+                  break;
                 }
-
-                memcpy(&prefix, cursor, byte_len);
-                cursor += byte_len;
-              }
-
-              basics_log("\t\t%s/%s\n", inet_ntoa(prefix), cidr);
-
-            } while (cursor < withdrawn_tail);
-          }
-
-          uint16_t pathattributes_len = extract.template operator()<uint16_t>();
-
-          if (pathattributes_len > 0)
-          {
-            const uint8_t *pathattributes_tail = cursor + pathattributes_len;
-
-            basics_log("\tPath Attributes:\n");
-
-            auto printFlags = [](uint8_t flags) -> void {
-              basics_log("\t\t\tFlags: ");
-
-              if (flags & 0x80)
-              {
-                basics_log("Optional ");
-              }
-              if (flags & 0x40)
-              {
-                basics_log("Transitive ");
-              }
-              if (flags & 0x20)
-              {
-                basics_log("Partial ");
-              }
-              if (flags & 0x10)
-              {
-                basics_log("Extended Length ");
-              }
-
-              basics_log("\n");
-            };
-
-            do
-            {
-              uint8_t flags = extract.template operator()<uint8_t>();
-              uint8_t type_code = extract.template operator()<uint8_t>();
-              uint8_t attrib_len = extract.template operator()<uint8_t>();
-
-              switch (type_code)
-              {
-                case 1:
+              case 2: // AS_PATH
+                {
+                  while (!attribute.empty())
                   {
-                    basics_log("\t\tORIGIN:\n");
-                    printFlags(flags);
+                    uint8_t segmentType = 0, nASNs = 0;
+                    if (!attribute.u8(segmentType) || !attribute.u8(nASNs)) return false;
+                    basics_log("\t\t\t%s\n", segmentType == 1 ? "AS_SET" : (segmentType == 2 ? "AS_SEQUENCE" : "other"));
 
-                    extractLambda.template operator()<uint8_t>([&](uint8_t origin) -> void {
-                      switch (origin)
-                      {
-                        case 0:
-                          {
-                            basics_log("\t\t\tIGP");
-                            break;
-                          }
-                        case 1:
-                          {
-                            basics_log("\t\t\tEGP");
-                            break;
-                          }
-                        case 2:
-                          {
-                            basics_log("\t\t\tIncomplete");
-                            break;
-                          }
-                      }
-
-                      basics_log("\n");
-                    });
-
-                    basics_log("\n");
-
-                    break;
-                  }
-                case 2:
-                  {
-                    basics_log("\t\tAS_PATH:\n");
-                    printFlags(flags);
-
-                    extractLambda.template operator()<uint8_t>([&](uint8_t sequence) -> void {
-                      switch (sequence)
-                      {
-                        case 1:
-                          {
-                            basics_log("\t\t\tAS_SET");
-                            break;
-                          }
-                        case 2:
-                          {
-                            basics_log("\t\t\tAS_SEQUENCE");
-                            break;
-                          }
-                      }
-
-                      basics_log("\n");
-                    });
-
-                    uint8_t nASNs = extract.template operator()<uint8_t>();
-
-                    do
+                    for (uint8_t index = 0; index < nASNs; ++index)
                     {
-                      extractPrint.template operator()<uint16_t>("\t\t\t%hu\n");
-
-                    } while (--nASNs > 0);
-
-                    basics_log("\n");
-
-                    break;
-                  }
-                case 3:
-                  {
-                    basics_log("\t\tNEXT_HOP:\n"); // ipv4 only
-                    printFlags(flags);
-
-                    extractLambda.template operator()<struct in_addr, false>([&](struct in_addr next_hop) -> void {
-                      basics_log("\t\t\t%s\n", inet_ntoa(next_hop));
-                    });
-
-                    basics_log("\n");
-
-                    break;
-                  }
-                case 4:
-                  {
-                    basics_log("\t\tMULTI_EXIT_DISC:\n");
-                    cursor += attrib_len;
-                    break;
-                  }
-                case 5:
-                  {
-                    basics_log("\t\tLOCAL_PREF:\n");
-                    cursor += attrib_len;
-                    break;
-                  }
-                case 6:
-                  {
-                    basics_log("\t\tATOMIC_AGGREGATE:\n");
-                    cursor += attrib_len;
-                    break;
-                  }
-                case 7:
-                  {
-                    basics_log("\t\tAGGREGATOR:\n"); // ipv4 only
-                    cursor += attrib_len;
-                    break;
-                  }
-                case 8:
-                  {
-                    basics_log("\t\tCOMMUNITY:\n");
-
-                    cursor += attrib_len;
-                    break;
-                  }
-                case 14: // Optional + Transitive, ipv6 only. requires ORIGIN and AS_PATH. and no NEXT_HOP
-                  {
-                    basics_log("\t\tMP_REACH_NLRI:\n");
-                    printFlags(flags);
-
-                    uint8_t *attrib_tail = cursor + attrib_len;
-
-                    uint16_t AFI = extractPrintAFI("\t\t\t");
-                    extractPrintSAFI("\t\t\t");
-
-                    uint8_t next_hop_len = extract.template operator()<uint8_t>();
-
-                    if (AFI == 2) // ipv6
-                    {
-                      char str[INET6_ADDRSTRLEN];
-                      inet_ntop(AF_INET6, cursor, str, INET6_ADDRSTRLEN);
-
-                      basics_log("\t\t\tNext Hop: %s\n", str);
+                      uint16_t asn = 0;
+                      if (!attribute.u16(asn)) return false;
+                      basics_log("\t\t\t%hu\n", asn);
                     }
-
-                    cursor += next_hop_len;
-
-                    cursor += 1; // reserved
-
-                    do
-                    {
-                      uint8_t cidr = extract.template operator()<uint8_t>();
-                      uint8_t nlri_len = nBytesForCIDR(cidr);
-
-                      if (AFI == 2) // ipv6
-                      {
-                        uint8_t address[16];
-                        memset(address, 0, 16);
-                        memcpy(address, cursor, nlri_len);
-
-                        char str[INET6_ADDRSTRLEN];
-                        inet_ntop(AF_INET6, address, str, INET6_ADDRSTRLEN);
-                        basics_log("\t\t\tNLRI: %s/%hhu\n", str, cidr);
-                      }
-
-                      cursor += nlri_len;
-
-                    } while (cursor < attrib_tail);
-
-                    break;
                   }
-                case 15: // Optional + Non-Transitive, ipv6 only. requires no other path attributes
+                  break;
+                }
+              case 3: // NEXT_HOP (IPv4 only)
+                {
+                  uint8_t nextHop[4] = {};
+                  if (!attribute.read(nextHop, sizeof(nextHop))) return false;
+                  char str[INET_ADDRSTRLEN] = {};
+                  inet_ntop(AF_INET, nextHop, str, sizeof(str));
+                  basics_log("\t\t\t%s\n", str);
+                  break;
+                }
+              case 14: // MP_REACH_NLRI
+                {
+                  uint16_t AFI = 0;
+                  uint8_t nextHopLen = 0;
+                  BGPMessageReader nextHop;
+                  if (!printAFISAFI(attribute, false, "\t\t\t", AFI) || !attribute.u8(nextHopLen) ||
+                      !attribute.sub(nextHopLen, nextHop) || !attribute.skip(1))
                   {
-                    basics_log("\t\tMP_UNREACH_NLRI:\n");
-                    printFlags(flags);
-
-                    uint8_t *attrib_tail = cursor + attrib_len;
-
-                    uint16_t AFI = extractPrintAFI("\t\t\t");
-                    extractPrintSAFI("\t\t\t");
-
-                    while (cursor < attrib_tail)
-                    {
-                      uint8_t cidr = extract.template operator()<uint8_t>();
-                      uint8_t nlri_len = nBytesForCIDR(cidr);
-
-                      if (AFI == 2) // ipv6
-                      {
-                        uint8_t address[16];
-                        memset(address, 0, 16);
-                        memcpy(address, cursor, nlri_len);
-
-                        char str[INET6_ADDRSTRLEN];
-                        inet_ntop(AF_INET6, address, str, INET6_ADDRSTRLEN);
-                        basics_log("\t\t\tNLRI: %s/%hhu\n", str, cidr);
-                      }
-
-                      cursor += nlri_len;
-                    }
-
-                    break;
+                    return false;
                   }
-                default:
+
+                  uint8_t address[16] = {};
+                  if (AFI == 2 && nextHop.read(address, sizeof(address)))
                   {
-                    basics_log("\t\tother path attribute = %hhu\n", type_code);
-                    cursor += attrib_len;
-                    break;
+                    char str[INET6_ADDRSTRLEN] = {};
+                    inet_ntop(AF_INET6, address, str, sizeof(str));
+                    basics_log("\t\t\tNext Hop: %s\n", str);
                   }
-              }
 
-            } while (cursor < pathattributes_tail);
+                  while (!attribute.empty())
+                  {
+                    if (!printPrefix(attribute, AFI != 1, "\t\t\tNLRI: ")) return false;
+                  }
+                  break;
+                }
+              case 15: // MP_UNREACH_NLRI
+                {
+                  uint16_t AFI = 0;
+                  if (!printAFISAFI(attribute, false, "\t\t\t", AFI)) return false;
+
+                  while (!attribute.empty())
+                  {
+                    if (!printPrefix(attribute, AFI != 1, "\t\t\tNLRI: ")) return false;
+                  }
+                  break;
+                }
+              default:
+                break;
+            }
           }
 
-          uint32_t total_nlri_len = message_len - 23 - pathattributes_len - withdrawn_len;
-
-          if (total_nlri_len > 0) // ipv4 only
+          if (!frame.empty()) basics_log("\nNLRI:\n");
+          while (!frame.empty())
           {
-            basics_log("\nNLRI:\n");
-
-            do
-            {
-              uint8_t cidr = extract.template operator()<uint8_t>();
-              uint8_t nlri_len = nBytesForCIDR(cidr);
-
-              uint8_t address[4];
-              memset(address, 0, 4);
-              memcpy(address, cursor, nlri_len);
-
-              char str[INET_ADDRSTRLEN];
-              inet_ntop(AF_INET, address, str, INET_ADDRSTRLEN);
-              basics_log("\t\t%s/%hhu\n", str, cidr);
-
-              cursor += nlri_len;
-
-            } while (cursor < tail);
+            if (!printPrefix(frame, false, "\t\t")) return false;
           }
 
-          break;
+          return true;
         }
       case 3: // Notification
         {
-          basics_log("Notification Message\n");
-
-          uint8_t error_code = extract.template operator()<uint8_t>();
-          uint8_t error_subcode = extract.template operator()<uint8_t>();
-
-          switch (error_code)
-          {
-            case 1:
-              {
-                basics_log("\tMessage Header Error\n");
-
-                switch (error_subcode)
-                {
-                  case 1:
-                    {
-                      basics_log("\tConnection Not Synchronized\n");
-                      break;
-                    }
-                  case 2:
-                    {
-                      basics_log("\tBad Message Length\n");
-                      break;
-                    }
-                  case 3:
-                    {
-                      basics_log("\tBad Message Type\n");
-                      break;
-                    }
-                  default:
-                    {
-                      basics_log("\tother error subcode = %hhu\n", error_subcode);
-                      break;
-                    }
-                }
-
-                break;
-              }
-            case 2:
-              {
-                basics_log("\tOpen Message Error\n");
-
-                switch (error_subcode)
-                {
-                  case 1:
-                    {
-                      basics_log("\tUnsupported Version Number\n");
-                      break;
-                    }
-                  case 2:
-                    {
-                      basics_log("\tBad Peer AS\n");
-                      break;
-                    }
-                  case 3:
-                    {
-                      basics_log("\tBad BGP Identifier\n");
-                      break;
-                    }
-                  case 4:
-                    {
-                      basics_log("\tUnsupported Optional Parameter\n");
-                      break;
-                    }
-                  case 6:
-                    {
-                      basics_log("\tUnacceptable Hold Time\n");
-                      break;
-                    }
-                  case 7:
-                    {
-                      basics_log("\tUnsupported Capability\n");
-                      break;
-                    }
-                  default:
-                    {
-                      basics_log("\tother error subcode = %hhu\n", error_subcode);
-                      break;
-                    }
-                }
-
-                break;
-              }
-            case 3:
-              {
-                basics_log("\tUpdate Message Error\n");
-
-                switch (error_subcode)
-                {
-                  case 1:
-                    {
-                      basics_log("\tMalformed Attribute List\n");
-                      break;
-                    }
-                  case 2:
-                    {
-                      basics_log("\tUnrecognized Well-known Attribute\n");
-                      break;
-                    }
-                  case 3:
-                    {
-                      basics_log("\tMissing Well-known Attribute\n");
-                      break;
-                    }
-                  case 4:
-                    {
-                      basics_log("\tAttribute Flags Error\n");
-                      break;
-                    }
-                  case 5:
-                    {
-                      basics_log("\tAttribute Length Error\n");
-                      break;
-                    }
-                  case 6:
-                    {
-                      basics_log("\tInvalid ORIGIN Attribute\n");
-                      break;
-                    }
-                  case 8:
-                    {
-                      basics_log("\tInvalid NEXT_HOP Attribute\n");
-                      break;
-                    }
-                  case 9:
-                    {
-                      basics_log("\tOptional Attribute Error\n");
-                      break;
-                    }
-                  case 10:
-                    {
-                      basics_log("\tInvalid Network Field\n");
-                      break;
-                    }
-                  case 11:
-                    {
-                      basics_log("\tMalformed AS_PATH\n");
-                      break;
-                    }
-                  default:
-                    {
-                      basics_log("\tother error subcode = %hhu\n", error_subcode);
-                      break;
-                    }
-                }
-
-                break;
-              }
-            case 4:
-              {
-                basics_log("\tHold Timer Expired\n");
-                break;
-              }
-            case 5:
-              {
-                basics_log("\tFinite State Machine Error\n");
-                break;
-              }
-            case 6:
-              {
-                basics_log("\tCease\n");
-                break;
-              }
-            default:
-              {
-                basics_log("\tother error = %hhu\n", error_code);
-                break;
-              }
-          }
-
-          break;
+          uint8_t errorCode = 0, errorSubcode = 0;
+          if (!frame.u8(errorCode) || !frame.u8(errorSubcode)) return false;
+          basics_log("Notification Message\n\terror=%hhu subcode=%hhu\n", errorCode, errorSubcode);
+          return true;
         }
       case 4: // Keepalive
         {
           basics_log("Keepalive Message\n");
-
-          // A KEEPALIVE message consists of only the message header and has a length of 19 octets.
-          break;
+          return frame.empty();
+        }
+      case 5: // Route Refresh
+        {
+          uint16_t AFI = 0;
+          basics_log("Route Refresh Message\n");
+          return printAFISAFI(frame, true, "\t", AFI);
         }
       default:
-        break;
+        return false;
     }
   }
+
+  // RFC 4271 section 6.3: an UPDATE whose withdrawn-routes, path-attribute or
+  // NLRI fields do not exactly tile the message cannot be resynchronized.
+  // Returns 0 when the framing is sound, otherwise the UPDATE Message Error
+  // subcode to report.
+  static uint8_t updateFramingError(const uint8_t *message, uint16_t message_len)
+  {
+    BGPMessageReader frame(message, message_len);
+    uint16_t withdrawnLen = 0, attributesLen = 0;
+    BGPMessageReader withdrawn, attributes;
+
+    if (!frame.skip(19) || !frame.u16(withdrawnLen) || !frame.sub(withdrawnLen, withdrawn) ||
+        !frame.u16(attributesLen) || !frame.sub(attributesLen, attributes))
+    {
+      return 1; // Malformed Attribute List
+    }
+
+    while (!attributes.empty())
+    {
+      uint8_t flags = 0, typeCode = 0;
+      BGPMessageReader attribute;
+      if (!bgpReadPathAttribute(attributes, flags, typeCode, attribute)) return 1; // Malformed Attribute List
+    }
+
+    auto prefixesValid = [](BGPMessageReader& reader) -> bool {
+      while (!reader.empty())
+      {
+        uint8_t cidr = 0;
+        if (!reader.u8(cidr) || cidr > 32 || !reader.skip((size_t(cidr) + 7) / 8)) return false;
+      }
+      return true;
+    };
+
+    if (!prefixesValid(withdrawn) || !prefixesValid(frame)) return 10; // Invalid Network Field
+    return 0;
+  }
+
+private:
 
   constexpr static uint8_t marker[16] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 
@@ -1226,7 +844,9 @@ private:
   {
     for (const auto& [prefix, message] : routes)
     {
-      printMessage(message);
+#if BASICS_DEBUG
+      (void)printMessage(message.data(), message.size());
+#endif
       wBuffer.need(message.size());
       wBuffer.append(message);
     }
@@ -1310,6 +930,8 @@ public:
 
   void clearSessionBuffers(void)
   {
+    receiveErrorCode = 0;
+    receiveErrorSubcode = 0;
     rBuffer.clear();
     wBuffer.clear();
   }
@@ -1413,10 +1035,11 @@ public:
     wBuffer.need(128);
 
     uint32_t len = fillOpenMesage(wBuffer, bgpid, is6, localASN);
-
-    String message;
-    message.setInvariant(wBuffer.pTail() - len, len);
-    printMessage(message);
+#if BASICS_DEBUG
+    (void)printMessage(wBuffer.pTail() - len, len);
+#else
+    (void)len;
+#endif
 
     Ring::queueSend(this);
     state = BGPState::opensent;
@@ -1448,7 +1071,9 @@ public:
 
     if (state == BGPState::established)
     {
-      printMessage(message);
+#if BASICS_DEBUG
+      (void)printMessage(message.data(), message.size());
+#endif
 
       wBuffer.need(message.size());
       wBuffer.append(message);
@@ -1475,11 +1100,11 @@ public:
       wBuffer.need(128);
 
       uint32_t len = fillWithdrawPrefixMessage(wBuffer, prefix);
-
-      String message;
-      message.setInvariant(wBuffer.pTail() - len, len);
-
-      printMessage(message);
+#if BASICS_DEBUG
+      (void)printMessage(wBuffer.pTail() - len, len);
+#else
+      (void)len;
+#endif
       Ring::queueSend(this);
     }
   }
@@ -1490,106 +1115,152 @@ public:
         (expectedASN == 0 || (uint16_t(open[20]) << 8 | uint16_t(open[21])) == expectedASN);
   }
 
+  // RFC 4271 section 4.1 bounds every BGP message to 19..4096 octets.  This
+  // speaker never advertises the BGP Extended Message capability (RFC 8654),
+  // so a peer may not send anything larger.
+  static constexpr uint16_t messageHeaderLength = 19;
+  static constexpr uint16_t maximumMessageLength = 4096;
+
+  // RFC 4271 section 6 error (code, subcode) for the last frame this peer
+  // rejected.  No NOTIFICATION is transmitted: the session is closed at once.
+  uint8_t receiveErrorCode = 0;
+  uint8_t receiveErrorSubcode = 0;
+
+  bool failReceivedMessage(uint8_t code, uint8_t subcode, const char *reason, uint32_t value)
+  {
+    std::fprintf(stderr, "BGP message rejected: %s value=%u error=%u/%u\n", reason, value, unsigned(code), unsigned(subcode));
+    receiveErrorCode = code;
+    receiveErrorSubcode = subcode;
+    // The byte stream is no longer synchronized; never parse any more of it.
+    rBuffer.consume(rBuffer.outstandingBytes(), false);
+    state = BGPState::failed;
+    notifySessionState(false);
+    Ring::queueClose(this);
+    return false;
+  }
+
   bool handleMessage(void)
   {
     while (rBuffer.outstandingBytes() >= 18)
     {
       // messages are not aligned, so we can't make any assumptions
 
-      uint8_t *cursor = rBuffer.pHead();
+      const uint8_t *cursor = rBuffer.pHead();
 
-      uint16_t message_len = (uint16_t)(cursor[16] << 8 | cursor[17]);
-
-      if (message_len < 19)
+      if (memcmp(cursor, marker, sizeof(marker)) != 0)
       {
-        std::fprintf(stderr, "BGP message rejected: invalid length %hu\n", message_len);
-        state = BGPState::failed;
-        notifySessionState(false);
-        Ring::queueClose(this);
-        return false;
+        return failReceivedMessage(1, 1, "marker is not all ones (Connection Not Synchronized)", 0);
       }
 
-      if (rBuffer.outstandingBytes() < message_len) return true;
+      const uint16_t message_len = uint16_t(uint16_t(cursor[16]) << 8 | cursor[17]);
+
+      if (message_len < messageHeaderLength || message_len > maximumMessageLength)
       {
-        String message;
-        message.setInvariant(cursor, message_len);
-        printMessage(message);
+        return failReceivedMessage(1, 2, "invalid length (Bad Message Length)", message_len);
+      }
 
-        cursor += 18;
-        uint8_t message_type = *cursor;
+      if (rBuffer.outstandingBytes() < messageHeaderLength) return true;
 
-        switch (message_type)
+      const uint8_t message_type = cursor[18];
+
+      if (message_type < 1 || message_type > 5)
+      {
+        return failReceivedMessage(1, 3, "invalid type (Bad Message Type)", message_type);
+      }
+
+      if ((message_type == 1 && message_len < 29) ||
+          (message_type == 2 && message_len < 23) ||
+          (message_type == 3 && message_len < 21) ||
+          (message_type == 4 && message_len != 19) ||
+          (message_type == 5 && message_len < 23))
+      {
+        return failReceivedMessage(1, 2, "invalid length for type (Bad Message Length)", message_len);
+      }
+
+      if (rBuffer.outstandingBytes() < message_len)
+      {
+        // Ring::queueRecv only grows a completely full buffer.  The declared
+        // length is bounded above, so guarantee the whole frame can arrive
+        // rather than waiting forever on a frame that cannot fit.
+        if (rBuffer.tentativeCapacity() < maximumMessageLength && rBuffer.reserve(maximumMessageLength) == false)
         {
-          case 1: // Open
-            {
-              if (message_len < 29)
-              {
-                state = BGPState::failed;
-                notifySessionState(false);
-                Ring::queueClose(this);
-                return false;
-              }
-              const uint8_t *open = message.data();
-              const uint16_t openedASN = uint16_t(open[20]) << 8 | uint16_t(open[21]);
-              if (!openASNMatches(open, message_len, peerASN))
-              {
-                std::fprintf(stderr, "BGP OPEN rejected expected peer AS=%hu received AS=%hu\n", peerASN, openedASN);
-                state = BGPState::failed;
-                notifySessionState(false);
-                Ring::queueClose(this);
-                return false;
-              }
-              sendKeepalive();
-              state = BGPState::openconfirm;
-
-              break;
-            }
-          case 2: // Update
-            {
-              if (ipv6UnicastImportObserver != nullptr && message_len >= 19)
-              {
-                // The observer sees only a wholly valid MP IPv6-unicast
-                // UPDATE and cannot install routes through this parser path.
-                (void)bgpObserveIPv6UnicastUpdate(message.data() + 19, message_len - 19,
-                                                   ipv6UnicastImportObserver, ipv6UnicastImportContext);
-              }
-              break;
-            }
-          case 3: // Notification
-            {
-              // we might receive these if an error, they'll already be printed though
-              state = BGPState::failed;
-              notifySessionState(false);
-              Ring::queueClose(this);
-              return false;
-            }
-          case 4: // Keepalive
-            {
-              if (state == BGPState::openconfirm)
-              {
-                state = BGPState::established;
-                reconnectFailures = 0;
-                basics_log("BGP peer session established\n");
-                notifySessionState(true);
-                pushRoutes();
-              }
-              else
-              {
-                // something is screwed up with our timer but if we send keepalives when we get one we should be good and never expire
-                sendKeepalive();
-              }
-
-              break;
-            }
-          default:
-            {
-              // ipc_printf("handleMessage: unknown/bad message_type = %hhu\n", message_type);
-              break;
-            }
+          return failReceivedMessage(1, 2, "frame exceeds receive buffer (Bad Message Length)", message_len);
         }
-
-        rBuffer.consume(message_len, false);
+        return true;
       }
+
+      cursor = rBuffer.pHead();
+#if BASICS_DEBUG
+      (void)printMessage(cursor, message_len);
+#endif
+
+      switch (message_type)
+      {
+        case 1: // Open
+          {
+            const uint16_t openedASN = uint16_t(uint16_t(cursor[20]) << 8 | cursor[21]);
+            if (!openASNMatches(cursor, message_len, peerASN))
+            {
+              std::fprintf(stderr, "BGP OPEN rejected expected peer AS=%hu received AS=%hu\n", peerASN, openedASN);
+              return failReceivedMessage(2, 2, "unexpected peer AS (Bad Peer AS)", openedASN);
+            }
+            sendKeepalive();
+            state = BGPState::openconfirm;
+
+            break;
+          }
+        case 2: // Update
+          {
+            if (const uint8_t subcode = updateFramingError(cursor, message_len); subcode != 0)
+            {
+              return failReceivedMessage(3, subcode, "malformed UPDATE framing (UPDATE Message Error)", message_len);
+            }
+
+            if (ipv6UnicastImportObserver != nullptr)
+            {
+              // The observer sees only a wholly valid MP IPv6-unicast
+              // UPDATE and cannot install routes through this parser path.
+              (void)bgpObserveIPv6UnicastUpdate(cursor + messageHeaderLength, message_len - messageHeaderLength,
+                                                 ipv6UnicastImportObserver, ipv6UnicastImportContext);
+            }
+            break;
+          }
+        case 3: // Notification
+          {
+            std::fprintf(stderr, "BGP NOTIFICATION received error=%u/%u\n", unsigned(cursor[19]), unsigned(cursor[20]));
+            rBuffer.consume(rBuffer.outstandingBytes(), false);
+            state = BGPState::failed;
+            notifySessionState(false);
+            Ring::queueClose(this);
+            return false;
+          }
+        case 4: // Keepalive
+          {
+            if (state == BGPState::openconfirm)
+            {
+              state = BGPState::established;
+              reconnectFailures = 0;
+              basics_log("BGP peer session established\n");
+              notifySessionState(true);
+              pushRoutes();
+            }
+            else
+            {
+              // something is screwed up with our timer but if we send keepalives when we get one we should be good and never expire
+              sendKeepalive();
+            }
+
+            break;
+          }
+        case 5: // Route Refresh
+        default:
+          {
+            // RFC 2918: we never advertise Route Refresh, so ignore it.
+            break;
+          }
+      }
+
+      rBuffer.consume(message_len, false);
     }
     return true;
   }
@@ -1601,7 +1272,7 @@ public:
 
   BGPPeer()
   {
-    rBuffer.reserve(4_KB);
+    rBuffer.reserve(maximumMessageLength);
     wBuffer.reserve(4_KB);
   }
 

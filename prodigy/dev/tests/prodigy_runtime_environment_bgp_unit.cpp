@@ -10,6 +10,7 @@
 #include <vector>
 #ifdef __linux__
 #include <arpa/inet.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <fcntl.h>
@@ -265,6 +266,160 @@ static void testBGPCoalescedUpdates(TestSuite& suite)
                    observed.size() == 4 && peer.rBuffer.outstandingBytes() == 0,
                "bgp_reconnect_discards_previous_session_bytes");
 }
+
+#ifdef __linux__
+// Hostile BGP framing must fail the session closed (RFC 4271 section 6.1/6.3)
+// and must never be decoded past the bytes the peer actually declared.
+class FramingHub final : public BGPHub {
+public:
+  void hasShutdownBGP(void) override {}
+};
+
+static std::vector<uint8_t> bgpFrame(uint16_t declaredLength, uint8_t type, const std::vector<uint8_t>& body = {})
+{
+  std::vector<uint8_t> frame(16, 0xff);
+  appendBGP16(frame, declaredLength);
+  frame.push_back(type);
+  frame.insert(frame.end(), body.begin(), body.end());
+  return frame;
+}
+
+static std::vector<uint8_t> bgpUpdate(const std::vector<uint8_t>& body)
+{
+  return bgpFrame(uint16_t(19 + body.size()), 2, body);
+}
+
+static void observeSessionDown(void *context, const IPAddress&, bool established)
+{
+  if (!established) *static_cast<int *>(context) += 1;
+}
+
+// Decodes a frame that ends exactly at a PROT_NONE page, so any read past the
+// frame faults instead of silently reading neighbouring heap memory.
+static bool bgpDecodeAgainstGuardPage(const std::vector<uint8_t>& frame, bool& decoded)
+{
+  const size_t page = size_t(::sysconf(_SC_PAGESIZE));
+  if (frame.size() > page) return false;
+  void *mapping = ::mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (mapping == MAP_FAILED) return false;
+  uint8_t *region = static_cast<uint8_t *>(mapping);
+  if (::mprotect(region + page, page, PROT_NONE) != 0) { ::munmap(mapping, page * 2); return false; }
+  uint8_t *start = region + page - frame.size();
+  std::memcpy(start, frame.data(), frame.size());
+  decoded = BGPPeer::printMessage(start, frame.size());
+  ::munmap(mapping, page * 2);
+  return true;
+}
+
+static void testBGPReceiveFramingFailsClosed(TestSuite& suite)
+{
+  RingDispatcher dispatcher;
+  Ring::interfacer = &dispatcher; Ring::lifecycler = &dispatcher;
+  Ring::exit = false; Ring::shuttingDown = false;
+  // One self-created fixed-file slot per crafted peer; closes are never reaped here.
+  Ring::createRing(64, 128, 64, 48, -1, -1, 0);
+  FramingHub hub;
+
+  auto feed = [&](const std::vector<uint8_t>& bytes, int& downs, bool& ready) -> BGPPeer * {
+    BGPPeer *peer = new BGPPeer();
+    peer->setIPVersion(AF_INET6);
+    ready = peer->fd >= 0;
+    if (!ready) return peer;
+    RingDispatcher::installMultiplexee(peer, &hub);
+    Ring::installFDIntoFixedFileSlot(peer);
+    peer->setSessionStateObserver(observeSessionDown, &downs);
+    peer->state = BGPState::established;
+    peer->rBuffer.append(bytes.data(), uint32_t(bytes.size()));
+    return peer;
+  };
+
+  auto expectRejected = [&](const std::vector<uint8_t>& bytes, uint8_t code, uint8_t subcode, const char *name) {
+    int downs = 0;
+    bool ready = false;
+    BGPPeer *peer = feed(bytes, downs, ready);
+    const bool accepted = ready && peer->handleMessage();
+    // The peer is closed (or leaked if setup failed); it is never reused.
+    suite.expect(ready && !accepted && peer->state == BGPState::failed && downs == 1 &&
+                     Ring::socketIsClosing(peer) && peer->rBuffer.outstandingBytes() == 0 &&
+                     peer->receiveErrorCode == code && peer->receiveErrorSubcode == subcode,
+                 name);
+  };
+
+  std::vector<uint8_t> badMarker = bgpFrame(19, 4);
+  badMarker[7] = 0xfe;
+  expectRejected(badMarker, 1, 1, "bgp_rejects_bad_marker_connection_not_synchronized");
+  std::vector<uint8_t> badMarkerPrefix(badMarker.begin(), badMarker.begin() + 18);
+  expectRejected(badMarkerPrefix, 1, 1, "bgp_rejects_bad_marker_before_type_arrives");
+  expectRejected(bgpFrame(18, 4), 1, 2, "bgp_rejects_length_18_bad_message_length");
+  expectRejected(bgpFrame(4097, 2), 1, 2, "bgp_rejects_length_4097_without_extended_message");
+  expectRejected(bgpFrame(65535, 2), 1, 2, "bgp_rejects_length_beyond_receive_buffer");
+  expectRejected(bgpFrame(0, 0), 1, 2, "bgp_rejects_zero_length_header");
+  expectRejected(bgpFrame(19, 0), 1, 3, "bgp_rejects_type_0_bad_message_type");
+  expectRejected(bgpFrame(19, 6), 1, 3, "bgp_rejects_type_6_bad_message_type");
+  expectRejected(bgpFrame(20, 4, {0}), 1, 2, "bgp_rejects_keepalive_with_body");
+  expectRejected(bgpFrame(28, 1, std::vector<uint8_t>(9, 0)), 1, 2, "bgp_rejects_short_open");
+  expectRejected(bgpUpdate({0xff, 0xff, 0x00, 0x00}), 3, 1, "bgp_rejects_update_withdrawn_length_past_message");
+  expectRejected(bgpUpdate({0x00, 0x00, 0x00, 0x40}), 3, 1, "bgp_rejects_update_attribute_length_past_message");
+  expectRejected(bgpUpdate({0x00, 0x00, 0x00, 0x03, 0x40, 0x01, 0x20}), 3, 1,
+                 "bgp_rejects_update_inner_attribute_length_past_block");
+  expectRejected(bgpUpdate({0x00, 0x00, 0x00, 0x05, 0x90, 0x0e, 0x01, 0x00, 0x00}), 3, 1,
+                 "bgp_rejects_update_extended_attribute_length_past_block");
+  expectRejected(bgpUpdate({0x00, 0x02, 0x21, 0x0a, 0x00, 0x00}), 3, 10, "bgp_rejects_update_withdrawn_prefix_over_32_bits");
+  expectRejected(bgpUpdate({0x00, 0x00, 0x00, 0x00, 0x18, 0x0a}), 3, 10, "bgp_rejects_update_nlri_past_message");
+
+  // A valid frame ahead of a malformed one is processed before the session fails.
+  std::vector<uint8_t> keepaliveThenBad = bgpFrame(19, 4);
+  const std::vector<uint8_t> badType = bgpFrame(19, 9);
+  keepaliveThenBad.insert(keepaliveThenBad.end(), badType.begin(), badType.end());
+  expectRejected(keepaliveThenBad, 1, 3, "bgp_rejects_bad_frame_after_valid_frame");
+
+  // A well-formed header that has not fully arrived keeps waiting.
+  {
+    int downs = 0;
+    bool ready = false;
+    std::vector<uint8_t> partial = bgpFrame(19, 4);
+    partial.pop_back();
+    BGPPeer *peer = feed(partial, downs, ready);
+    suite.expect(ready && peer->handleMessage() && peer->state == BGPState::established && downs == 0 &&
+                     peer->rBuffer.outstandingBytes() == 18 && !Ring::socketIsClosing(peer),
+                 "bgp_valid_partial_header_waits_for_type");
+    std::vector<uint8_t> refresh = bgpFrame(23, 5, {0x00, 0x02, 0x00, 0x01});
+    int refreshDowns = 0;
+    BGPPeer *refreshPeer = feed(refresh, refreshDowns, ready);
+    suite.expect(ready && refreshPeer->handleMessage() && refreshPeer->state == BGPState::established &&
+                     refreshDowns == 0 && refreshPeer->rBuffer.outstandingBytes() == 0,
+                 "bgp_ignores_unadvertised_route_refresh");
+  }
+
+  Ring::shutdownForExec();
+  Ring::interfacer = nullptr; Ring::lifecycler = nullptr;
+  Ring::exit = false; Ring::shuttingDown = false; RingDispatcher::dispatcher = nullptr;
+
+  // The diagnostic decoder never reads past the frame, whatever lengths it declares.
+  struct DecodeCase { std::vector<uint8_t> frame; bool valid; const char *name; };
+  const std::vector<DecodeCase> decodeCases = {
+      {bgpFrame(19, 4), true, "bgp_decode_accepts_keepalive"},
+      {bgpUpdate(makeBGPIPv6MPAttribute(14, {{96, {0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0}}})), true,
+       "bgp_decode_accepts_ipv6_mp_reach_update"},
+      {bgpUpdate({0x00, 0x02, 0x08, 0x0a, 0x00, 0x00}), true, "bgp_decode_accepts_ipv4_withdrawal"},
+      {bgpUpdate({0xff, 0xff, 0x00, 0x00}), false, "bgp_decode_bounds_withdrawn_length"},
+      {bgpUpdate({0x00, 0x00, 0xff, 0xff}), false, "bgp_decode_bounds_attribute_length"},
+      {bgpUpdate({0x00, 0x00, 0x00, 0x03, 0x40, 0x01, 0xff}), false, "bgp_decode_bounds_inner_attribute_length"},
+      {bgpUpdate({0x00, 0x00, 0x00, 0x05, 0x40, 0x02, 0x02, 0x02, 0xff}), false, "bgp_decode_bounds_as_path_count"},
+      {bgpUpdate({0x00, 0x00, 0x00, 0x06, 0x80, 0x0e, 0x03, 0x00, 0x02, 0x01}), false, "bgp_decode_bounds_mp_reach_next_hop"},
+      {bgpUpdate({0x00, 0x00, 0x00, 0x08, 0x80, 0x0f, 0x05, 0x00, 0x02, 0x01, 0xff, 0x20}), false, "bgp_decode_bounds_mp_prefix_length"},
+      {bgpUpdate({0x00, 0x00, 0x00, 0x00, 0xff}), false, "bgp_decode_bounds_trailing_nlri"},
+      {bgpFrame(29, 1, {0x04, 0x00, 0x01, 0x00, 0xb4, 0x0a, 0x00, 0x00, 0x01, 0xff}), false, "bgp_decode_bounds_open_parameters"},
+      {bgpFrame(4096, 2, {0x00, 0x00}), false, "bgp_decode_rejects_declared_length_mismatch"},
+  };
+  for (const DecodeCase& decodeCase : decodeCases)
+  {
+    bool decoded = !decodeCase.valid;
+    const bool ran = bgpDecodeAgainstGuardPage(decodeCase.frame, decoded);
+    suite.expect(ran && decoded == decodeCase.valid, decodeCase.name);
+  }
+}
+#endif
 
 static void testBGPEndOfRibEncoding(TestSuite& suite)
 {
@@ -736,6 +891,9 @@ int main(int argc, char **argv)
   if (argc != 1) return 2;
   TestSuite suite = {};
   testBGPCoalescedUpdates(suite);
+#ifdef __linux__
+  testBGPReceiveFramingFailsClosed(suite);
+#endif
   testPrivateBGPFirewallAdmissionLifecycle(suite);
 
   const std::vector<std::pair<uint8_t, std::vector<uint8_t>>> exact96 = {
