@@ -15,7 +15,9 @@
 #include <limits.h>
 #include <poll.h>
 #include <openssl/rand.h>
+#include <string>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <networking/includes.h>
@@ -2638,6 +2640,11 @@ static inline bool prodigyEnsureLocalDirectoryPath(const String& path, mode_t pe
   return true;
 }
 
+// Writes staged secrets and unit files. The content lands in an owner-only
+// temporary file that is never reached through a symlink, is synced, and then
+// atomically replaces the destination, so a pre-planted symlink at the
+// destination is replaced rather than followed and readers never observe a
+// partial file.
 static inline bool prodigyWriteLocalFile(const String& path, const uint8_t *bytes, uint64_t size, mode_t permissions, String *failure = nullptr)
 {
   if (failure)
@@ -2647,14 +2654,37 @@ static inline bool prodigyWriteLocalFile(const String& path, const uint8_t *byte
 
   String parent = {};
   prodigyDirname(path, parent);
-  if (prodigyEnsureLocalDirectoryPath(parent, 0755, failure) == false)
+  String parentText = {};
+  if (parent.size() > 0)
   {
+    parentText.assign(parent);
+  }
+  else
+  {
+    parentText.assign("."_ctv);
+  }
+  struct stat parentStatus = {};
+  if (::stat(parentText.c_str(), &parentStatus) != 0)
+  {
+    // Only create a missing parent; an existing directory keeps the mode its
+    // owner chose (for example a 0700 SSH directory).
+    if (prodigyEnsureLocalDirectoryPath(parent, 0755, failure) == false)
+    {
+      return false;
+    }
+  }
+  else if (S_ISDIR(parentStatus.st_mode) == false)
+  {
+    if (failure)
+    {
+      failure->snprintf<"local file parent is not a directory {}"_ctv>(parent);
+    }
     return false;
   }
 
-  String pathText = {};
-  pathText.assign(path);
-  int fd = ::open(pathText.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, permissions);
+  std::string temporary(reinterpret_cast<const char *>(path.data()), size_t(path.size()));
+  temporary.append(".tmp.XXXXXX");
+  int fd = ::mkostemp(temporary.data(), O_CLOEXEC | O_NOFOLLOW);
   if (fd < 0)
   {
     if (failure)
@@ -2664,18 +2694,30 @@ static inline bool prodigyWriteLocalFile(const String& path, const uint8_t *byte
     return false;
   }
 
+  auto reject = [&](const char *operation, int error) -> bool {
+    if (fd >= 0)
+    {
+      ::close(fd);
+    }
+    ::unlink(temporary.c_str());
+    if (failure)
+    {
+      failure->snprintf<"failed to {} local file {} errno={itoa}"_ctv>(String(operation), path, uint64_t(error));
+    }
+    return false;
+  };
+
   uint64_t offset = 0;
   while (offset < size)
   {
     ssize_t result = ::write(fd, bytes + offset, size_t(size - offset));
+    if (result < 0 && errno == EINTR)
+    {
+      continue;
+    }
     if (result <= 0)
     {
-      if (failure)
-      {
-        failure->snprintf<"failed to write local file {} errno={itoa}"_ctv>(path, uint64_t(errno));
-      }
-      ::close(fd);
-      return false;
+      return reject("write", result < 0 ? errno : EIO);
     }
 
     offset += uint64_t(result);
@@ -2683,22 +2725,44 @@ static inline bool prodigyWriteLocalFile(const String& path, const uint8_t *byte
 
   if (::fchmod(fd, permissions) != 0)
   {
-    if (failure)
-    {
-      failure->snprintf<"failed to chmod local file {} errno={itoa}"_ctv>(path, uint64_t(errno));
-    }
-    ::close(fd);
-    return false;
+    return reject("chmod", errno);
+  }
+
+  if (::fsync(fd) != 0)
+  {
+    return reject("sync", errno);
   }
 
   if (::close(fd) != 0)
   {
+    const int error = errno;
+    fd = -1;
+    return reject("close", error);
+  }
+  fd = -1;
+
+  String pathText = {};
+  pathText.assign(path);
+  if (::rename(temporary.c_str(), pathText.c_str()) != 0)
+  {
+    return reject("replace", errno);
+  }
+
+  int parentFD = ::open(parentText.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (parentFD < 0 || ::fsync(parentFD) != 0)
+  {
+    const int error = errno;
+    if (parentFD >= 0)
+    {
+      ::close(parentFD);
+    }
     if (failure)
     {
-      failure->snprintf<"failed to close local file {} errno={itoa}"_ctv>(path, uint64_t(errno));
+      failure->snprintf<"failed to sync local file directory {} errno={itoa}"_ctv>(parent, uint64_t(error));
     }
     return false;
   }
+  ::close(parentFD);
 
   return true;
 }

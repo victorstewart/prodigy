@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -52,6 +53,93 @@ static void testStagedDirectoryModesIgnoreUmask(TestSuite& suite, const std::str
   ::umask(previous);
 }
 
+static std::string readAll(const std::string& path)
+{
+  std::string contents;
+  FILE *file = std::fopen(path.c_str(), "rb");
+  if (file == nullptr)
+  {
+    return "<missing>";
+  }
+  char buffer[256];
+  size_t bytes = 0;
+  while ((bytes = std::fread(buffer, 1, sizeof(buffer), file)) > 0)
+  {
+    contents.append(buffer, bytes);
+  }
+  std::fclose(file);
+  return contents;
+}
+
+static bool directoryHasOnly(const std::string& directory, std::initializer_list<const char *> names)
+{
+  size_t count = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(directory))
+  {
+    bool expected = false;
+    for (const char *name : names)
+    {
+      expected = expected || entry.path().filename() == name;
+    }
+    if (expected == false)
+    {
+      std::fprintf(stderr, "unexpected entry %s\n", entry.path().c_str());
+      return false;
+    }
+    count += 1;
+  }
+  return count == names.size();
+}
+
+static void testWriteLocalFileIsPrivateAndAtomic(TestSuite& suite, const std::string& root)
+{
+  const mode_t previous = ::umask(022);
+  const std::string directory = root + "/write";
+  std::filesystem::create_directories(directory);
+  ::chmod(directory.c_str(), 0700);
+  String failure = {};
+
+  const std::string secret = directory + "/bootstrap_ed25519";
+  suite.expect(prodigyWriteLocalFile(text(secret), "private-key"_ctv, 0600, &failure), "write_secret_file");
+  suite.expect(readAll(secret) == "private-key" && modeOf(secret) == 0600, "secret_file_owner_only");
+  suite.expect(modeOf(directory) == 0700, "write_keeps_existing_private_parent_mode");
+
+  // A planted symlink at the destination is replaced, never followed.
+  const std::string victim = root + "/victim";
+  {
+    FILE *file = std::fopen(victim.c_str(), "wb");
+    if (file) { std::fputs("victim", file); std::fclose(file); }
+  }
+  const std::string planted = directory + "/boot.json";
+  suite.expect(::symlink(victim.c_str(), planted.c_str()) == 0, "planted_symlink_fixture");
+  suite.expect(prodigyWriteLocalFile(text(planted), "boot-state"_ctv, 0600, &failure), "write_over_planted_symlink");
+  struct stat plantedStatus = {};
+  suite.expect(::lstat(planted.c_str(), &plantedStatus) == 0 && S_ISREG(plantedStatus.st_mode), "planted_symlink_replaced_by_regular_file");
+  suite.expect(readAll(victim) == "victim", "planted_symlink_target_untouched");
+  suite.expect(readAll(planted) == "boot-state" && modeOf(planted) == 0600, "planted_destination_owner_only");
+
+  // An existing public file is replaced with the requested mode.
+  const std::string existing = directory + "/transport.tls.json";
+  {
+    FILE *file = std::fopen(existing.c_str(), "wb");
+    if (file) { std::fputs("old-public-contents-that-are-longer", file); std::fclose(file); }
+    ::chmod(existing.c_str(), 0644);
+  }
+  suite.expect(prodigyWriteLocalFile(text(existing), "new"_ctv, 0600, &failure), "replace_existing_file");
+  suite.expect(readAll(existing) == "new" && modeOf(existing) == 0600, "replaced_file_owner_only");
+
+  const std::string unit = directory + "/prodigy.service.tmp";
+  suite.expect(prodigyWriteLocalFile(text(unit), "[Unit]\n"_ctv, 0644, &failure), "write_public_file");
+  suite.expect(modeOf(unit) == 0644, "public_file_keeps_requested_mode");
+
+  suite.expect(directoryHasOnly(directory, {"bootstrap_ed25519", "boot.json", "transport.tls.json", "prodigy.service.tmp"}),
+               "write_leaves_no_temporary_files");
+
+  suite.expect(prodigyWriteLocalFile(text(directory), "x"_ctv, 0600, &failure) == false && modeOf(directory) == 0700,
+               "write_refuses_to_replace_directory");
+  ::umask(previous);
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -65,6 +153,7 @@ int main(void)
   const std::string root(scratch);
 
   testStagedDirectoryModesIgnoreUmask(suite, root);
+  testWriteLocalFileIsPrivateAndAtomic(suite, root);
 
   std::error_code cleanupError = {};
   std::filesystem::remove_all(root, cleanupError);
