@@ -13,8 +13,8 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 use flate2::read::GzDecoder;
 use metalor::runtime::{
-    build_unshare_reexec_command, helper_binary_path, run_isolated_container_command,
-    ContainerRunCommand, RUN_HELPER_DIR,
+    build_unshare_reexec_command, helper_binary_path, prepare_runtime_emulator,
+    run_isolated_container_command, ContainerRunCommand, RUN_HELPER_DIR,
 };
 use reqwest::blocking::Client as HttpClient;
 use reqwest::header::{ACCEPT, AUTHORIZATION, WWW_AUTHENTICATE};
@@ -1652,31 +1652,26 @@ fn install_run_emulator(
     }
 
     let required_qemu = required_qemu_binary(target_arch);
-    let host_qemu_path = find_tool_in_path(required_qemu).with_context(|| {
-        format!(
+    if find_tool_in_path(required_qemu).is_none() {
+        bail!(
             "RUN execution for target architecture {} on host {} requires {} because this build step executes foreign-architecture binaries inside the target rootfs. Install qemu-user-static or otherwise make {} available in PATH. Cross-architecture builds that do not execute foreign-architecture RUN steps do not require QEMU.",
             target_arch.as_str(),
             host_arch.as_str(),
             required_qemu,
             required_qemu
-        )
-    })?;
-    let resolved_host_qemu = host_qemu_path.canonicalize().unwrap_or(host_qemu_path);
-    let emulator_path = helper_binary_path(required_qemu);
-    let host_destination = workspace_root.join(emulator_path.trim_start_matches('/'));
-    if let Some(parent) = host_destination.parent() {
-        fs::create_dir_all(parent)?;
+        );
     }
-    fs::copy(&resolved_host_qemu, &host_destination).with_context(|| {
-        format!(
-            "failed to install {} into build root at {}",
-            required_qemu,
-            host_destination.display()
-        )
-    })?;
-    let mode = fs::metadata(&resolved_host_qemu)?.permissions().mode();
-    fs::set_permissions(&host_destination, fs::Permissions::from_mode(mode))?;
-    Ok(Some(emulator_path))
+    // The target rootfs comes from a base image, so its helper directory may be
+    // a symlink.  Metalor stages the emulator through its confined mount-target
+    // walk, which refuses symlinked components instead of writing through them.
+    prepare_runtime_emulator(workspace_root, host_arch.as_str(), target_arch.as_str())
+        .with_context(|| {
+            format!(
+                "failed to install {} into build root {}",
+                required_qemu,
+                workspace_root.display()
+            )
+        })
 }
 
 fn cleanup_run_emulator(workspace_root: &Path) -> Result<()> {
@@ -2418,6 +2413,41 @@ fn verify_manifest_digest(
         }
     }
     Ok(actual)
+}
+
+#[cfg(test)]
+mod run_emulator_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn run_emulator_refuses_a_symlinked_helper_directory_in_the_rootfs() {
+        let temp = tempfile::tempdir().unwrap();
+        let tools = temp.path().join("tools");
+        let outside = temp.path().join("outside");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let (host, target) = match host_architecture().unwrap() {
+            Architecture::X86_64 => (Architecture::X86_64, Architecture::Arm64),
+            host => (host, Architecture::X86_64),
+        };
+        let qemu = tools.join(required_qemu_binary(target));
+        fs::write(&qemu, b"fake qemu").unwrap();
+        fs::set_permissions(&qemu, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&outside, workspace.join(RUN_HELPER_DIR.trim_start_matches('/'))).unwrap();
+
+        let original = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![tools.clone()];
+        paths.extend(std::env::split_paths(&original));
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        let result = install_run_emulator(&workspace, host, target);
+        std::env::set_var("PATH", original);
+
+        assert!(result.is_err(), "symlinked helper directory was written through");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
 }
 
 #[cfg(test)]
