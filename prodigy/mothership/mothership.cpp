@@ -117,20 +117,7 @@ static void mothershipCliLog(const char *format, Args&&...args)
 
 static bool parseU32Arg(const char *text, uint32_t& value)
 {
-  if (text == nullptr || text[0] == '\0')
-  {
-    return false;
-  }
-
-  char *end = nullptr;
-  unsigned long parsed = std::strtoul(text, &end, 10);
-  if (end == text || *end != '\0')
-  {
-    return false;
-  }
-
-  value = static_cast<uint32_t>(parsed);
-  return true;
+  return prodigyParseStrictDecimalU32(text, value);
 }
 
 static bool mothershipValidateDiscombobulatorContainerBlobContract(
@@ -6846,7 +6833,7 @@ private:
     address.sun_family = AF_UNIX;
     if (socketPath.size() >= sizeof(address.sun_path))
     {
-      lastConnectFailure.snprintf<"failed to connect local unix socket {}: path too long ({} >= {})"_ctv>(
+      lastConnectFailure.snprintf<"failed to connect local unix socket {}: path too long ({itoa} >= {itoa})"_ctv>(
           path,
           uint64_t(socketPath.size()),
           uint64_t(sizeof(address.sun_path)));
@@ -17666,8 +17653,10 @@ REMOTE_RUNTIME
     String encoded = {}; auto immutableIntent = record.intent;
     BitseryEngine::serialize(encoded, immutableIntent); evidence.push_back(encoded);
     String beforeCounters = {}, afterCounters = {};
+    // raw-bytes-format: fixed-width counter bytes inside a hashed receipt, not text.
     beforeCounters.snprintf<"{}:{}:{}:{}:{}"_ctv>(before.sourceConnections, before.targetConnections,
         before.sourceRequestBytes, before.targetRequestBytes, before.generation);
+    // raw-bytes-format: fixed-width counter bytes inside a hashed receipt, not text.
     afterCounters.snprintf<"{}:{}:{}:{}:{}"_ctv>(after.sourceConnections, after.targetConnections,
         after.sourceRequestBytes, after.targetRequestBytes, after.generation);
     evidence.push_back(beforeCounters); evidence.push_back(afterCounters);
@@ -25612,7 +25601,7 @@ LOCAL_RUNTIME
       {
         basics_log("deploy failed: unexpected initial spinApplication frame %u\n", responseCode);
       }
-      if (responseMessage.empty()) result.failure.snprintf<"deploy failed: unexpected initial spinApplication frame {}"_ctv>(unsigned(responseCode));
+      if (responseMessage.empty()) result.failure.snprintf<"deploy failed: unexpected initial spinApplication frame {itoa}"_ctv>(unsigned(responseCode));
       else result.failure.assign(responseMessage);
       return false;
     }
@@ -25686,7 +25675,7 @@ LOCAL_RUNTIME
           return false;
         case SpinApplicationResponseCode::okay:
         default:
-          result.failure.snprintf<"unexpected terminal spinApplication frame {}"_ctv>(unsigned(responseCode));
+          result.failure.snprintf<"unexpected terminal spinApplication frame {itoa}"_ctv>(unsigned(responseCode));
           return false;
       }
     }
@@ -32683,7 +32672,7 @@ LOCAL_RUNTIME
       const bool hasSlots = configureIPv6Pair ? argc == 11 : (argc == 16 || argc == 17);
       const bool hasArtifactBlob = !configureIPv6Pair && (argc == 14 || argc == 17);
       valid = configureIPv6Pair ? (argc == 8 || hasSlots) : (argc == 13 || argc == 14 || hasSlots);
-      if (!valid) failure.snprintf<"configurePair argument-count rejected argc={}"_ctv>(argc);
+      if (!valid) failure.snprintf<"configurePair argument-count rejected argc={itoa}"_ctv>(argc);
       uint128_t pairOperationUUID = 0;
       uint64_t parsed = 0;
       if (valid && hasSlots)

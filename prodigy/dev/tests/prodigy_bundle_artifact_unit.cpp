@@ -544,6 +544,66 @@ int main(int argc, char *argv[])
   suite.expect(predecessorBytes == "predecessor-runtime"_ctv,
                "durability_failure_installer_preserves_predecessor");
 
+  // A reset between the installer's two renames leaves ROOT.prev and no ROOT.
+  // The next start, or the next install, must restore the last good copy
+  // instead of failing forever or deleting it.
+  {
+    String crashRoot = {};
+    crashRoot.assign(tempDirectory);
+    crashRoot.append("/crashed-swap-root"_ctv);
+    ProdigyInstallRootPaths crashPaths = {};
+    prodigyBuildInstallRootPaths(crashRoot, crashPaths);
+    auto stageCrashedSwap = [&]() -> bool {
+      std::error_code error = {};
+      std::filesystem::remove_all(std::filesystem::path(crashRoot.c_str()), error);
+      std::filesystem::remove_all(std::filesystem::path(crashPaths.installRootPrevious.c_str()), error);
+      String previousBinary = crashPaths.installRootPrevious;
+      previousBinary.append("/prodigy"_ctv);
+      return std::filesystem::create_directories(std::filesystem::path(crashPaths.installRootPrevious.c_str()), error) &&
+             Filesystem::openWriteAtClose(-1, previousBinary, "predecessor-runtime"_ctv) == 19;
+    };
+
+    suite.expect(stageCrashedSwap(), "crashed_swap_fixture_staged");
+    String recovery = {};
+    recovery.assign("set -eu; "_ctv);
+    prodigyAppendInstallRootRecoveryCommand(crashRoot, recovery);
+    String recoveredBytes = {};
+    bool recoveryRan = prodigyRunLocalShellCommand(recovery, &failure);
+    if (recoveryRan)
+    {
+      Filesystem::openReadAtClose(-1, crashPaths.binaryPath, recoveredBytes);
+    }
+    suite.expect(recoveryRan && recoveredBytes == "predecessor-runtime"_ctv &&
+                     fileExists(crashPaths.installRootPrevious) == false,
+                 "crashed_swap_recovery_restores_previous_root");
+    suite.expect(prodigyRunLocalShellCommand(recovery, &failure) && fileExists(crashPaths.binaryPath),
+                 "crashed_swap_recovery_is_idempotent_with_live_root");
+
+    // The installer must restore before it clears ROOT.prev: a failing
+    // durability barrier stops it after the restore, and the predecessor must
+    // still be the live root.
+    suite.expect(stageCrashedSwap(), "crashed_swap_installer_fixture_staged");
+    String crashInstaller = {};
+    crashInstaller.assign("PATH="_ctv);
+    prodigyAppendShellSingleQuoted(crashInstaller, failingPath);
+    crashInstaller.append("; export PATH; "_ctv);
+    String generatedCrashInstaller = {};
+    prodigyBuildBundleInstallCommand(bundlePath, crashRoot, generatedCrashInstaller);
+    crashInstaller.append(generatedCrashInstaller);
+    suite.expect(prodigyRunLocalShellCommand(crashInstaller, &failure) == false,
+                 "crashed_swap_installer_stops_at_failing_barrier");
+    recoveredBytes.clear();
+    Filesystem::openReadAtClose(-1, crashPaths.binaryPath, recoveredBytes);
+    suite.expect(recoveredBytes == "predecessor-runtime"_ctv,
+                 "crashed_swap_installer_restores_previous_before_clearing_it");
+
+    suite.expect(stageCrashedSwap(), "crashed_swap_full_install_fixture_staged");
+    suite.expect(prodigyInstallBundleToRoot(bundlePath, crashRoot, &failure) && fileExists(crashPaths.binaryPath) &&
+                     fileExists(crashPaths.installRootPrevious) == false,
+                 "crashed_swap_install_publishes_replacement");
+
+  }
+
   String bundleBytes = {};
   Filesystem::openReadAtClose(-1, bundlePath, bundleBytes);
   suite.expect(bundleBytes.empty() == false, "bundle_bytes_available_for_normal_stage");

@@ -380,7 +380,21 @@ private:
     String headerText = prodigyDiscombobulatorBlobHeaderText();
     String header = {};
     header.assign(containerBlob.substr(0, headerText.size(), Copy::yes));
-    return prodigyValidateDiscombobulatorBlobHeaderText(header, failureReport);
+    if (prodigyValidateDiscombobulatorBlobHeaderText(header, failureReport) == false)
+    {
+      return false;
+    }
+    // A blob that is exactly the contract header carries no zstd/Btrfs
+    // payload; system artifacts already reject this shape.
+    if (containerBlob.size() <= headerText.size())
+    {
+      if (failureReport)
+      {
+        failureReport->assign("app container artifact payload required"_ctv);
+      }
+      return false;
+    }
+    return true;
   }
 
   static bool storeAppContainerBlobAtPath(

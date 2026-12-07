@@ -1124,16 +1124,20 @@ static inline bool parseProdigyPersistentLocalBrainStateJSON(const String& json,
     }
     else if (key == "generation"_ctv)
     {
-      if (field.value.type() != simdjson::dom::element_type::INT64 && field.value.type() != simdjson::dom::element_type::UINT64)
+      // A negative INT64 has no uint64 value; value_unsafe() would read it
+      // as generation 0 instead of rejecting the state.
+      uint64_t generation = 0;
+      if ((field.value.type() != simdjson::dom::element_type::INT64 && field.value.type() != simdjson::dom::element_type::UINT64) ||
+          field.value.get_uint64().get(generation) != simdjson::SUCCESS)
       {
         if (failure)
         {
-          failure->assign("local brain state generation requires integer");
+          failure->assign("local brain state generation requires non-negative integer");
         }
         return false;
       }
 
-      parsed.transportTLS.generation = uint64_t(field.value.get_uint64().value_unsafe());
+      parsed.transportTLS.generation = generation;
     }
     else if (key == "clusterRootCertPem"_ctv)
     {

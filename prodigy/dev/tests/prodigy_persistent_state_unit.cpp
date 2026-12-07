@@ -1,3 +1,4 @@
+#include <string_view>
 #include <prodigy/persistent.state.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <prodigy/brain/brain.h>
@@ -3900,6 +3901,29 @@ int main(void)
   ProdigyPersistentLocalBrainState parsedLocalBrainState = {};
   suite.expect(parseProdigyPersistentLocalBrainStateJSON(localBrainStateJSON, parsedLocalBrainState, &parseFailure), "parse_local_brain_state_json");
   suite.expect(equalLocalBrainStates(storedLocalBrainState, parsedLocalBrainState), "parse_local_brain_state_json_roundtrip");
+
+  {
+    // A negative generation must be rejected, not read back as generation 0.
+    String negativeGenerationJSON = {};
+    negativeGenerationJSON.assign(localBrainStateJSON);
+    std::string_view view(reinterpret_cast<const char *>(negativeGenerationJSON.data()), negativeGenerationJSON.size());
+    size_t at = view.find("\"generation\":7");
+    suite.expect(at != std::string_view::npos, "local_brain_state_negative_generation_fixture_found");
+    if (at != std::string_view::npos)
+    {
+      String rewritten = {};
+      rewritten.append(negativeGenerationJSON.substr(0, at, Copy::yes));
+      rewritten.append("\"generation\":-7"_ctv);
+      rewritten.append(negativeGenerationJSON.substr(at + std::strlen("\"generation\":7"),
+                                                     negativeGenerationJSON.size() - (at + std::strlen("\"generation\":7")),
+                                                     Copy::yes));
+      ProdigyPersistentLocalBrainState negativeState = {};
+      String negativeFailure = {};
+      suite.expect(parseProdigyPersistentLocalBrainStateJSON(rewritten, negativeState, &negativeFailure) == false &&
+                       stringContains(negativeFailure, "non-negative"),
+                   "parse_local_brain_state_json_rejects_negative_generation");
+    }
+  }
 
   {
     ProdigyPersistentLocalBrainState backfilledLocalBrainState = {};

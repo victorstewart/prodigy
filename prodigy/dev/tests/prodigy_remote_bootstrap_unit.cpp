@@ -1,3 +1,4 @@
+#include <string_view>
 #include <prodigy/remote.bootstrap.h>
 #include <prodigy/mothership/mothership.ssh.h>
 #include <services/debug.h>
@@ -1774,6 +1775,24 @@ int main(void)
   suite.expect(stringContains(plan.systemdUnit, "Environment=PRODIGY_HOST_EGRESS_EBPF=/opt/prodigy-root/host.egress.router.ebpf.o"), "plan_systemd_host_egress_ebpf");
   suite.expect(stringContains(plan.systemdUnit, "ExecStart=/opt/prodigy-root/prodigy"), "plan_systemd_execstart");
   suite.expect(stringContains(plan.systemdUnit, "ExecStartPre=/bin/sh -lc"), "plan_systemd_container_root_execstartpre");
+  {
+    // A reset between the installer's two renames leaves only ROOT.prev; the
+    // unit must restore it before anything execs from ROOT.
+    String recoveryCommand = {};
+    prodigyAppendInstallRootRecoveryCommand("/opt/prodigy-root"_ctv, recoveryCommand);
+    String recoveryLine = {};
+    recoveryLine.assign("ExecStartPre=/bin/sh -c "_ctv);
+    prodigyAppendShellSingleQuoted(recoveryLine, recoveryCommand);
+    recoveryLine.append("\n"_ctv);
+    std::string_view unitView(reinterpret_cast<const char *>(plan.systemdUnit.data()), plan.systemdUnit.size());
+    std::string_view recoveryView(reinterpret_cast<const char *>(recoveryLine.data()), recoveryLine.size());
+    size_t recoveryAt = unitView.find(recoveryView);
+    size_t containerRootAt = unitView.find("ExecStartPre=/bin/sh -lc");
+    size_t execAt = unitView.find("ExecStart=/opt/prodigy-root/prodigy");
+    suite.expect(stringContains(recoveryCommand, "/opt/prodigy-root.prev") && recoveryAt != std::string_view::npos &&
+                     recoveryAt < containerRootAt && recoveryAt < execAt,
+                 "plan_systemd_restores_interrupted_install_swap_first");
+  }
   suite.expect(stringContains(plan.systemdUnit, "stat -f -c %%T /containers"), "plan_systemd_escapes_stat_percent");
   suite.expect(stringContains(plan.systemdUnit, "stat -f -c /tmp /containers") == false, "plan_systemd_never_expands_stat_percent");
   suite.expect(stringContains(plan.systemdUnit, "mkfs.btrfs -f"), "plan_systemd_container_root_mkfs");
@@ -1784,6 +1803,20 @@ int main(void)
   suite.expect(stringContains(plan.systemdUnit, "mount -o loop,nosuid,nodev"), "plan_systemd_container_root_mount");
   suite.expect(stringContains(plan.systemdUnit, "ExecStartPre=/usr/bin/mkdir -p /run/prodigy /var/lib/prodigy /opt/prodigy-root/lib"), "plan_systemd_execstartpre");
   suite.expect(stringContains(plan.systemdUnit, "WantedBy=multi-user.target"), "plan_systemd_wanted_by");
+
+  {
+    uint32_t parsed = 7;
+    suite.expect(prodigyParseStrictDecimalU32("0", parsed) && parsed == 0, "strict_u32_parses_zero");
+    suite.expect(prodigyParseStrictDecimalU32("4294967295", parsed) && parsed == UINT32_MAX, "strict_u32_parses_maximum");
+    parsed = 7;
+    suite.expect(prodigyParseStrictDecimalU32("4294967296", parsed) == false && parsed == 7, "strict_u32_rejects_wrap_to_zero");
+    suite.expect(prodigyParseStrictDecimalU32("18446744073709551616", parsed) == false, "strict_u32_rejects_u64_overflow");
+    suite.expect(prodigyParseStrictDecimalU32("-1", parsed) == false, "strict_u32_rejects_negative");
+    suite.expect(prodigyParseStrictDecimalU32("+1", parsed) == false && prodigyParseStrictDecimalU32(" 1", parsed) == false &&
+                     prodigyParseStrictDecimalU32("1 ", parsed) == false && prodigyParseStrictDecimalU32("", parsed) == false &&
+                     prodigyParseStrictDecimalU32(nullptr, parsed) == false && prodigyParseStrictDecimalU32("12a", parsed) == false,
+                 "strict_u32_rejects_sign_whitespace_and_garbage");
+  }
 
   String probeCommand;
   prodigyRenderRemoteMachineResourceProbeCommand(probeCommand);

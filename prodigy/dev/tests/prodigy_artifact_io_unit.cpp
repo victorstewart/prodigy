@@ -142,6 +142,21 @@ int main()
                  "artifact_io_rejects_malformed_artifact_before_temporary_staging");
     suite.expect(prepared.prepared == false, "artifact_io_rejection_has_no_prepared_metadata");
 
+    // Malformed on purpose: the exact contract header with no payload. It
+    // must be rejected like a header-only system artifact.
+    String headerOnly = prodigyDiscombobulatorBlobHeaderText();
+    String headerOnlyDigest = {};
+    String headerOnlyFailure = {};
+    (void)prodigyComputeSHA256Hex(headerOnly, headerOnlyDigest, &headerOnlyFailure);
+    ContainerStore::PreparedAppArtifact headerOnlyPrepared = {};
+    String headerOnlyStage = storeRoot.path;
+    headerOnlyStage.append("/.artifact-io-header-only.stage"_ctv);
+    suite.expect(ContainerStore::prepareAppArtifactAtPath(headerOnlyPrepared, deploymentID, headerOnlyStage, headerOnly,
+                                                          headerOnlyDigest, headerOnly.size(), &headerOnlyFailure, &storeRoot.path) == false &&
+                     headerOnlyFailure == "app container artifact payload required"_ctv &&
+                     headerOnlyPrepared.prepared == false,
+                 "artifact_io_rejects_header_only_app_artifact");
+
     String masqueGatewayBlob = prodigyDiscombobulatorCrossClusterMasqueGatewayBlobHeaderText();
     masqueGatewayBlob.append("masque gateway payload"_ctv);
     String masqueDigest = {};

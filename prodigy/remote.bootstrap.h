@@ -871,6 +871,34 @@ static inline void prodigyRenderRemoteMachineResourceProbeCommand(String& comman
       "} | awk '!seen[$0]++'"_ctv);
 }
 
+// Strict CLI form: only ASCII digits, no sign, whitespace or wraparound.
+// strtoul accepts "-1" and silently truncates values above UINT32_MAX, so a
+// slot of 4294967296 would otherwise become slot 0.
+static inline bool prodigyParseStrictDecimalU32(const char *text, uint32_t& value)
+{
+  if (text == nullptr || text[0] == '\0')
+  {
+    return false;
+  }
+
+  uint64_t parsed = 0;
+  for (const char *cursor = text; *cursor != '\0'; ++cursor)
+  {
+    if (*cursor < '0' || *cursor > '9')
+    {
+      return false;
+    }
+    parsed = parsed * 10u + uint64_t(*cursor - '0');
+    if (parsed > UINT32_MAX)
+    {
+      return false;
+    }
+  }
+
+  value = uint32_t(parsed);
+  return true;
+}
+
 static inline bool prodigyParseUnsignedDecimalString(const String& value, uint32_t& parsed)
 {
   uint64_t start = 0;
@@ -1943,6 +1971,11 @@ static inline void renderProdigySystemdUnit(const String& remoteBinaryPath, cons
   unit.append("Environment=PRODIGY_HOST_EGRESS_EBPF="_ctv);
   unit.append(installRoot);
   unit.append("/host.egress.router.ebpf.o\n"_ctv);
+  String installRootRecoveryCommand = {};
+  prodigyAppendInstallRootRecoveryCommand(installRoot, installRootRecoveryCommand);
+  unit.append("ExecStartPre=/bin/sh -c "_ctv);
+  prodigyAppendShellSingleQuoted(unit, installRootRecoveryCommand);
+  unit.append("\n"_ctv);
   unit.append("ExecStartPre=/bin/sh -lc "_ctv);
   prodigyAppendShellSingleQuoted(unit, containerRootCommand);
   unit.append("\n"_ctv);

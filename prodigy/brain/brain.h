@@ -9125,6 +9125,7 @@ public:
         tag.assign(prefix);
         tag.append("/credential/"_ctv);
         String indexText = {};
+        // raw-bytes-format: canonical election-frontier tag bytes; changing them changes the frontier digest compared across masters.
         indexText.snprintf<"{}"_ctv>(credentialIndex);
         tag.append(indexText);
         tag.append("/metadata"_ctv);
@@ -9163,6 +9164,7 @@ public:
       String prefix = {};
       prefix.assign("stateful-authority/"_ctv);
       String indexText = {};
+      // raw-bytes-format: canonical election-frontier tag bytes; changing them changes the frontier digest compared across masters.
       indexText.snprintf<"{}"_ctv>(index);
       prefix.append(indexText);
       appendApplicationCapabilities(prefix.c_str(), transition.runtimeState.statefulServingAuthorities[index].targetConfig);
@@ -9172,6 +9174,7 @@ public:
       String prefix = {};
       prefix.assign("serving/"_ctv);
       String indexText = {};
+      // raw-bytes-format: canonical election-frontier tag bytes; changing them changes the frontier digest compared across masters.
       indexText.snprintf<"{}"_ctv>(index);
       prefix.append(indexText);
       appendContainerPlanMaps(prefix.c_str(), transition.servingRuntimeStates[index].plan);
@@ -9181,6 +9184,7 @@ public:
       String prefix = {};
       prefix.assign("stateless-admission/"_ctv);
       String indexText = {};
+      // raw-bytes-format: canonical election-frontier tag bytes; changing them changes the frontier digest compared across masters.
       indexText.snprintf<"{}"_ctv>(index);
       prefix.append(indexText);
       appendApplicationCapabilities(prefix.c_str(), transition.statelessAdmissionPlans[index].config);
@@ -31164,13 +31168,15 @@ public:
     {
       String brainState;
       int fd = -1;
+      // Only an explicitly handed-off descriptor is restored. Probing fd 4
+      // would read whatever the service manager happened to leave there.
       if (char *env = getenv("PRODIGY_BRAIN_STATE_FD"); env && env[0] != '\0')
       {
-        fd = atoi(env);
-      }
-      else if (fcntl(4, F_GETFD) != -1)
-      {
-        fd = 4;
+        uint32_t parsedFD = 0;
+        if (prodigyParseStrictDecimalU32(env, parsedFD) && parsedFD <= uint32_t(INT32_MAX))
+        {
+          fd = int(parsedFD);
+        }
       }
 
       if (fd >= 0 && fcntl(fd, F_GETFD) != -1 && Memfd::readAll(fd, brainState))
@@ -31178,7 +31184,8 @@ public:
         MemfdBlobHeader header = {};
         const uint8_t *payload = nullptr;
         size_t payloadSize = 0;
-        if (parseMemfdBlob(brainState, header, payload, payloadSize) && header.kind == uint16_t(MemfdBlobKind::brainPlans))
+        if (parseMemfdBlob(brainState, header, payload, payloadSize) && header.kind == uint16_t(MemfdBlobKind::brainPlans) &&
+            header.version == ProdigyBinaryVersion)
         {
           String serializedPlans = {};
           serializedPlans.assign(reinterpret_cast<uint8_t *>(const_cast<uint8_t *>(payload)), payloadSize);
@@ -57104,7 +57111,7 @@ public:
               {
                 bindSpinApplicationMothership(liveIt->second, stream);
                 String progress = {};
-                progress.snprintf<"attached to existing task execution state={} attempt={}"_ctv>(String(prodigyTaskExecutionStateName(existing.state)), existing.currentAttemptNumber);
+                progress.snprintf<"attached to existing task execution state={} attempt={itoa}"_ctv>(String(prodigyTaskExecutionStateName(existing.state)), existing.currentAttemptNumber);
                 pushSpinApplicationProgressToMothership(liveIt->second, progress);
               }
               else

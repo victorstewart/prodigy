@@ -316,7 +316,7 @@ static inline bool prodigyComputeFileSHA256Hex(const String& path, String& diges
   {
     if (failure)
     {
-      failure->snprintf<"open failed for sha256 source: {} errno={}"_ctv>(path, errno);
+      failure->snprintf<"open failed for sha256 source: {} errno={itoa}"_ctv>(path, errno);
     }
     return false;
   }
@@ -362,7 +362,7 @@ static inline bool prodigyComputeFileSHA256Hex(const String& path, String& diges
       ok = false;
       if (failure)
       {
-        failure->snprintf<"read failed for sha256 source: {} errno={}"_ctv>(path, errno);
+        failure->snprintf<"read failed for sha256 source: {} errno={itoa}"_ctv>(path, errno);
       }
       break;
     }
@@ -822,7 +822,7 @@ static inline bool prodigyFileMatchesExpectedSHA256HexAndSize(
   {
     if (failure)
     {
-      failure->snprintf<"blob size mismatch expected={} actual={} path={}"_ctv>(expectedBytes, measuredBytes, path);
+      failure->snprintf<"blob size mismatch expected={itoa} actual={itoa} path={}"_ctv>(expectedBytes, measuredBytes, path);
     }
     return false;
   }
@@ -1310,6 +1310,30 @@ static inline bool prodigyResolveBundleArtifactInput(const String& inputPath, St
   return prodigyResolveBundleArtifactInput(inputPath, nametagCurrentBuildMachineArchitecture(), bundlePath, failure);
 }
 
+// The installer publishes a replacement with two renames (ROOT -> ROOT.prev,
+// ROOT.new -> ROOT). A reset between them durably leaves no ROOT, only the
+// last good copy in ROOT.prev. Put that copy back before anything else may
+// delete ROOT.prev or exec from ROOT. Both the installer and the service's
+// ExecStartPre run this, so the machine recovers without a reinstall.
+static inline void prodigyAppendInstallRootRecoveryCommand(const String& installRoot, String& command)
+{
+  ProdigyInstallRootPaths paths = {};
+  prodigyBuildInstallRootPaths(installRoot, paths);
+  String installParent = {};
+  prodigyDirname(paths.installRoot, installParent);
+  command.append("if [ ! -e "_ctv);
+  prodigyAppendShellSingleQuoted(command, paths.installRoot);
+  command.append(" ] && [ -d "_ctv);
+  prodigyAppendShellSingleQuoted(command, paths.installRootPrevious);
+  command.append(" ]; then mv "_ctv);
+  prodigyAppendShellSingleQuoted(command, paths.installRootPrevious);
+  command.append(" "_ctv);
+  prodigyAppendShellSingleQuoted(command, paths.installRoot);
+  command.append(" && sync -f "_ctv);
+  prodigyAppendShellSingleQuoted(command, installParent);
+  command.append("; fi"_ctv);
+}
+
 // Render the shared installer for execution locally or by Mothership's SSH owner.
 // The caller must approve the bundle first. Remote callers additionally compare
 // its uploaded digest before executing this command.
@@ -1324,7 +1348,9 @@ static inline void prodigyBuildBundleInstallCommand(const String& bundlePath, co
   String tempBundleSHA256Path = {};
   prodigyResolveBundleSHA256Path(tempBundlePath, tempBundleSHA256Path);
 
-  command.assign("set -eu; rm -rf "_ctv);
+  command.assign("set -eu; "_ctv);
+  prodigyAppendInstallRootRecoveryCommand(installRoot, command);
+  command.append("; rm -rf "_ctv);
   prodigyAppendShellSingleQuoted(command, paths.installRootTemp);
   command.append(" "_ctv);
   prodigyAppendShellSingleQuoted(command, paths.installRootPrevious);
