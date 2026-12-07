@@ -4048,6 +4048,7 @@ public:
   bool loadGlobalSingleWriterGroup(uint128_t groupUUID, MothershipGlobalSingleWriterGroup& state, String* failure) {
     state = {};
     String key, bytes, reason;
+    // raw-bytes-format: persisted registry key; existing records are keyed by these raw bytes.
     key.snprintf<"global-single-writer/group/{}"_ctv>(groupUUID);
     bool legacy = false;
     if (!db.read(applicationPlacementsColumnFamily,key,bytes,&reason)) {
@@ -4184,6 +4185,7 @@ public:
         })) return false;
     String key, bytes, prior, reason;
     // Retain the existing grant key so migration cannot reprovision an identity.
+    // raw-bytes-format: persisted registry key; existing records are keyed by these raw bytes.
     key.snprintf<"truth/grant/{}/{}"_ctv>(grant.membershipUUID,uint32_t(grant.memberID));
     auto copy = grant;
     if (!BitseryEngine::serialize(bytes,copy)) return false;

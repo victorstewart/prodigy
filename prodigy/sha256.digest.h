@@ -45,7 +45,7 @@ static inline bool prodigyComputeSHA256Hex(const uint8_t *data, uint64_t size,
   EVP_MD_CTX_free(ctx);
   if (!ok || rawDigestSize != 32)
   {
-    if (ok && failure) failure->snprintf<"unexpected sha256 size: {}"_ctv>(rawDigestSize);
+    if (ok && failure) failure->snprintf<"unexpected sha256 size: {itoa}"_ctv>(rawDigestSize);
     digest.clear();
     return false;
   }

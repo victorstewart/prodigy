@@ -50,7 +50,7 @@ static inline bool mothershipParseWhiteholeCount(
   {
     if (failure)
     {
-      failure->snprintf<"whiteholes.count must be between 1 and {}"_ctv>(mothershipMaximumWhiteholes);
+      failure->snprintf<"whiteholes.count must be between 1 and {itoa}"_ctv>(mothershipMaximumWhiteholes);
     }
     return false;
   }
@@ -76,7 +76,7 @@ static inline bool mothershipAppendWhiteholeDeclaration(
   {
     if (failure)
     {
-      failure->snprintf<"whiteholes expands beyond the {} binding map capacity"_ctv>(mothershipMaximumWhiteholes);
+      failure->snprintf<"whiteholes expands beyond the {itoa} binding map capacity"_ctv>(mothershipMaximumWhiteholes);
     }
     return false;
   }
@@ -719,7 +719,7 @@ static inline bool mothershipValidateApplicationRuntimeRequirements(
   {
     if (failure)
     {
-      failure->snprintf<"{}.isolatedChildMemoryMB requires maxPids between 2 and {}"_ctv>(
+      failure->snprintf<"{}.isolatedChildMemoryMB requires maxPids between 2 and {itoa}"_ctv>(
           contextPrefix,
           prodigyContainerRuntimeLimits.maxIsolatedChildCgroups + 1);
     }
@@ -1187,7 +1187,7 @@ static inline bool mothershipParseApplicationMaxPids(
   {
     if (failure)
     {
-      failure->snprintf<"{}.maxPids must be between 1 and {}"_ctv>(
+      failure->snprintf<"{}.maxPids must be between 1 and {itoa}"_ctv>(
           context,
           prodigyContainerRuntimeLimits.maxPids);
     }
@@ -1214,7 +1214,7 @@ static inline bool mothershipParseApplicationIsolatedChildMemoryMB(
   {
     if (failure)
     {
-      failure->snprintf<"{}.isolatedChildMemoryMB must be 0 or between 1 and {} with maxPids >= 2"_ctv>(
+      failure->snprintf<"{}.isolatedChildMemoryMB must be 0 or between 1 and {itoa} with maxPids >= 2"_ctv>(
           context,
           prodigyContainerRuntimeLimits.maxIsolatedChildMemoryMB);
     }

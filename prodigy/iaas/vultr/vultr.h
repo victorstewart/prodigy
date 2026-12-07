@@ -1624,7 +1624,7 @@ private:
           }
           if (provisioningClusterUUIDTagValue.empty() && hasSubnetPlan && existingPrefixLength > wantedPrefixLength)
           {
-            error.snprintf<"vultr managed vpc '{}' in region '{}' is too small: {}/{} requires at least /{itoa}"_ctv>(
+            error.snprintf<"vultr managed vpc '{}' in region '{}' is too small: {}/{itoa} requires at least /{itoa}"_ctv>(
                 description,
                 region,
                 existingSubnet,

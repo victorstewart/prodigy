@@ -1862,6 +1862,12 @@ if (PROJECT_ENABLE_TESTS)
    set_tests_properties(prodigy_mothership_local_vm_boundary_contract PROPERTIES TIMEOUT 30)
 
    add_test(
+      NAME prodigy_source_regression_contract
+      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_source_regression_contract.py
+   )
+   set_tests_properties(prodigy_source_regression_contract PROPERTIES TIMEOUT 60)
+
+   add_test(
       NAME prodigy_mothership_production_pair_provider_unit
       COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_production_pair_provider_unit.py
    )

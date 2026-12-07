@@ -3494,7 +3494,7 @@ private:
     for (uint32_t index = 0; index < cloudIDs.size(); ++index)
     {
       String key = {};
-      key.snprintf<"InstanceId.{}"_ctv>(index + 1);
+      key.snprintf<"InstanceId.{itoa}"_ctv>(index + 1);
       awsAppendQueryParam(body, key, cloudIDs[index], first);
     }
 
