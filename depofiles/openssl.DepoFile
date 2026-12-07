@@ -1,9 +1,9 @@
 # Copyright 2026 Victor Stewart
 # SPDX-License-Identifier: Apache-2.0
 NAME openssl
-VERSION 4.0.0
-SOURCE URL https://github.com/openssl/openssl/releases/download/openssl-4.0.0/openssl-4.0.0.tar.gz
-SHA256 c32cf49a959c4f345f9606982dd36e7d28f7c58b19c2e25d75624d2b3d2f79ac
+VERSION 4.0.4
+SOURCE URL https://github.com/openssl/openssl/releases/download/openssl-4.0.4/openssl-4.0.4.tar.gz
+SHA256 88224ea8adb1e1802465e2c9095decc7ab8b44b55b9bcf734745bfc2acfa4cd2
 BUILD_SYSTEM AUTOCONF
 AUTOCONF_CONFIGURE_SH <<'EOF'
 case "$(uname -s):${DEPO_TARGET_ARCH}" in

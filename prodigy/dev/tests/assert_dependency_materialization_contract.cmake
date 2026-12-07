@@ -42,7 +42,7 @@ endforeach()
 
 set(openssl "${PRODIGY_ROOT}/depofiles/openssl.DepoFile")
 foreach(contract IN ITEMS
-   "SHA256 c32cf49a959c4f345f9606982dd36e7d28f7c58b19c2e25d75624d2b3d2f79ac"
+   "SHA256 88224ea8adb1e1802465e2c9095decc7ab8b44b55b9bcf734745bfc2acfa4cd2"
    "Darwin:aarch64|Darwin:arm64) openssl_target=darwin64-arm64-cc"
    "Darwin:x86_64|Darwin:amd64) openssl_target=darwin64-x86_64-cc"
    "Linux:*) openssl_target=\"linux-\${DEPO_TARGET_ARCH}\""

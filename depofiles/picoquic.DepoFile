@@ -1,7 +1,7 @@
 NAME picoquic
 VERSION master-6a14757
 SYSTEM_LIBS ALLOW
-DEPENDS openssl VERSION 4.0.0
+DEPENDS openssl VERSION 4.0.4
 DEPENDS picotls VERSION master-bfa6787
 SOURCE GIT https://github.com/private-octopus/picoquic.git 6a14757829ea31fe08d29b61e1947331da54fb1c
 BUILD_SYSTEM CMAKE
