@@ -32,10 +32,7 @@ the cluster to a different DNS provider.
   "providerCredentialName": "prod-vultr",
   "dnsProvider": "cloudflare",
   "dnsProviderCredentialName": "prod-dns",
-  "acme": {
-    "accountEmail": "ops@example.com",
-    "termsAgreed": true
-  }
+  "acmeAccountName": "letsencrypt-ops"
 }
 ```
 
@@ -61,10 +58,71 @@ DNS credentials use the existing Mothership provider credential registry:
 `createProviderCredential`, `pullProviderCredential`,
 `pullProviderCredentials`, and `removeProviderCredential`.
 
-`acme.accountEmail` and `acme.termsAgreed=true` enable master-brain-managed
-Let's Encrypt public TLS for DNS-backed wormholes. ACME requires cluster DNS and
-is selected at cluster creation; change account contact by creating a new
-cluster, not by mutating the existing cluster record.
+## ACME Accounts
+
+`acmeAccountName` enables master-brain-managed Let's Encrypt public TLS for
+DNS-backed wormholes. It names an ACME account that Mothership holds durably in
+its own registry, so the contact address never appears in cluster requests,
+deployment plans, or repositories. Register the account once per Mothership:
+
+```sh
+mothership createACMEAccount '{"name":"letsencrypt-ops","accountEmail":"ops@example.com","termsAgreed":true}'
+```
+
+`accountEmail` must be `local@domain` with a dotted DNS name (and may not
+start with `-`), and
+`termsAgreed` must be `true` (acceptance of the Let's Encrypt subscriber
+agreement). Rerunning `createACMEAccount` with the identical contact succeeds;
+a different contact for an existing name is rejected. Then reference the
+account from every cluster that should obtain certificates, either in
+`createCluster` (above) or once on an existing cluster:
+
+```sh
+mothership enableClusterDNSACME prod '{"dnsProvider":"cloudflare","dnsProviderCredentialName":"prod-dns","acmeAccountName":"letsencrypt-ops"}'
+```
+
+ACME requires cluster DNS. Mothership resolves the name into the cluster's
+stored ACME configuration (adding the managed Certbot install, path, and
+version) and remembers which account it came from. From there Prodigy owns the
+certificate lifetime: issuance, distribution, and renewal.
+
+To change the contact for every cluster using the account:
+
+```sh
+mothership updateACMEAccount '{"name":"letsencrypt-ops","accountEmail":"security@example.com","termsAgreed":true}'
+```
+
+`updateACMEAccount` stores the new contact, updates each referencing cluster
+record, and pushes the configuration to that cluster's Brains through the
+normal Mothership configure. It prints one line per cluster with
+`configured=1` or `configured=0 failure=...` and exits nonzero if any cluster
+could not be configured; it is idempotent, so rerun it once an unreachable
+cluster is back. When the master Brain applies a changed contact and Certbot
+already has a registered account in the cluster's isolated config directory,
+it runs `certbot update_account --email <new> --non-interactive --quiet` with the same
+config/work/log directories (adding `--test-cert` for a staging account),
+retrying with backoff and logging failures; later `certonly` runs pass the new
+`--email`. The Brain records a digest of the contact it last applied beside
+Certbot's config (`prodigy-acme-contact-<production|staging>.sha256`), so an
+account registered before that record existed is re-registered once with the
+current contact. Mothership never registers or updates an account without the
+operator's contact. The cluster's ACME account reference itself cannot be
+changed.
+
+Accounts live in their own Mothership store beside the cluster registry
+(`~/.prodigy/mothership/acme_accounts`, or `$PRODIGY_MOTHERSHIP_TIDESDB_PATH/acme_accounts`),
+created owner-only and kept inline like the other Mothership stores;
+`mothership repairRegistryStore` covers it.
+
+`pullACMEAccount <name>` and `pullACMEAccounts` show stored accounts
+(including the contact; this output stays on the operator host), and
+`removeACMEAccount <name>` deletes an account that no cluster references.
+
+Clusters created before named accounts used an inline `"acme":
+{"accountEmail": ..., "termsAgreed": true}` object. That form is still
+accepted so existing clusters and records remain valid, but it cannot be
+combined with `acmeAccountName`, and its contact is immutable: a cluster with
+an inline contact keeps it for its lifetime.
 
 Certbot runs under Prodigy's control. The generated certonly command uses
 isolated cluster config/work/log directories, `--no-directory-hooks`, and these
@@ -297,7 +355,7 @@ setting `wormhole.publicTLS.staging=true`.
 Required inputs:
 
 - a Prodigy cluster created with `dnsProvider`, `dnsProviderCredentialName`,
-  `acme.accountEmail`, and `acme.termsAgreed=true`
+  and `acmeAccountName` naming a `createACMEAccount` account
 - a provider credential whose DNS permissions can edit the target zone
 - a deployment built from a real Discombobulator `--kind app` artifact
 - a DNS-backed wormhole with `publicTLS.enabled=true`
