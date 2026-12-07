@@ -25,6 +25,27 @@ const FRAME_HEADER_SIZE = 8
 const FRAME_ALIGNMENT = 16
 const METRIC_PAIR_SIZE = 16
 
+// Decoder limits shared by every Prodigy SDK. A frame larger than
+// MAX_MESSAGE_FRAME_BYTES (the neuron's own control-frame ceiling) is rejected
+// before its body is buffered, and a collection count is rejected before any
+// allocation when it exceeds MAX_WIRE_COLLECTION_ELEMENTS or when the remaining
+// payload is too short to encode that many elements.
+export const MAX_MESSAGE_FRAME_BYTES = 256 * 1024 * 1024
+export const MAX_WIRE_COLLECTION_ELEMENTS = 16 * 1024
+
+// Smallest wire encoding of one element of each decoded collection.
+const WIRE_STRING_MIN_BYTES = 4 // u32 length
+const WIRE_STRING_PAIR_MIN_BYTES = 8 // two strings
+const WIRE_IP_ADDRESS_MIN_BYTES = 17 // 16 bytes + bool
+const WIRE_TLS_IDENTITY_MIN_BYTES = 52 // 4 strings, u64, 2 i64, 3 arrays
+const WIRE_API_CREDENTIAL_MIN_BYTES = 48 // 3 strings, u64, 3 i64, map
+const WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES = 73 // u64, u8, 16, 32, 2 i64
+const WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES = 16 // u64, string, array
+const WIRE_ADVERTISED_PORT_MIN_BYTES = 10 // u64, u16
+const WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES = 42 // 2 u128, u64, u16
+const WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES = 40 // 2 u128, u64
+const WIRE_FLAG_MIN_BYTES = 8 // u64
+
 export class ProtocolError extends Error
 {
    constructor(message: string)
@@ -428,6 +449,21 @@ class Reader
       return this.raw(4).readUInt32LE(0)
    }
 
+   collectionCount(minElementBytes: number): number
+   {
+      const count = this.u32()
+      if (count > MAX_WIRE_COLLECTION_ELEMENTS)
+      {
+         throw new ProtocolError("wire collection exceeds limit")
+      }
+      if (count > Math.floor((this.data.length - this.offset) / minElementBytes))
+      {
+         throw new ProtocolError("wire collection exceeds remaining payload")
+      }
+
+      return count
+   }
+
    i32(): number
    {
       return this.raw(4).readInt32LE(0)
@@ -537,7 +573,7 @@ function decodeIPPrefix(reader: Reader): IPPrefix
 function decodeStringArray(reader: Reader): string[]
 {
    const values: string[] = []
-   const count = reader.u32()
+   const count = reader.collectionCount(WIRE_STRING_MIN_BYTES)
    for (let index = 0; index < count; index += 1)
    {
       values.push(reader.string())
@@ -548,7 +584,7 @@ function decodeStringArray(reader: Reader): string[]
 
 function skipStringArray(reader: Reader): void
 {
-   const count = reader.u32()
+   const count = reader.collectionCount(WIRE_STRING_MIN_BYTES)
    for (let index = 0; index < count; index += 1)
    {
       reader.string()
@@ -576,7 +612,7 @@ function decodeTlsResumptionKeyEpoch(reader: Reader): TlsResumptionKeyEpoch
 function decodeTlsResumptionSnapshots(reader: Reader): TlsResumptionSnapshot[]
 {
    const snapshots: TlsResumptionSnapshot[] = []
-   const count = reader.u32()
+   const count = reader.collectionCount(WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES)
    for (let index = 0; index < count; index += 1)
    {
       const generation = reader.u64()
@@ -584,7 +620,7 @@ function decodeTlsResumptionSnapshots(reader: Reader): TlsResumptionSnapshot[]
       snapshots.push({
          generation,
          wormholeName,
-         keyRing: Array.from({ length: reader.u32() }, () => decodeTlsResumptionKeyEpoch(reader))
+         keyRing: Array.from({ length: reader.collectionCount(WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES) }, () => decodeTlsResumptionKeyEpoch(reader))
       })
    }
    return snapshots
@@ -593,7 +629,7 @@ function decodeTlsResumptionSnapshots(reader: Reader): TlsResumptionSnapshot[]
 function decodeIPAddressArray(reader: Reader): IPAddress[]
 {
    const values: IPAddress[] = []
-   const count = reader.u32()
+   const count = reader.collectionCount(WIRE_IP_ADDRESS_MIN_BYTES)
    for (let index = 0; index < count; index += 1)
    {
       values.push(decodeIPAddress(reader))
@@ -628,7 +664,7 @@ function decodeApiCredential(reader: Reader): ApiCredential
    const activeFromMs = reader.i64()
    const sunsetAtMs = reader.i64()
    const material = reader.string()
-   const metadataCount = reader.u32()
+   const metadataCount = reader.collectionCount(WIRE_STRING_PAIR_MIN_BYTES)
 
    for (let index = 0; index < metadataCount; index += 1)
    {
@@ -651,14 +687,14 @@ function decodeCredentialBundleFields(reader: Reader): CredentialBundle
 {
    const tlsIdentities: TlsIdentity[] = []
    const apiCredentials: ApiCredential[] = []
-   const tlsCount = reader.u32()
+   const tlsCount = reader.collectionCount(WIRE_TLS_IDENTITY_MIN_BYTES)
 
    for (let index = 0; index < tlsCount; index += 1)
    {
       tlsIdentities.push(decodeTLSIdentity(reader))
    }
 
-   const apiCount = reader.u32()
+   const apiCount = reader.collectionCount(WIRE_API_CREDENTIAL_MIN_BYTES)
    for (let index = 0; index < apiCount; index += 1)
    {
       apiCredentials.push(decodeApiCredential(reader))
@@ -701,7 +737,7 @@ export function decodeCredentialDelta(data: Uint8Array): CredentialDelta
       removedResumptionWormholeNames: [],
       reason: ""
    }
-   const updatedTLSCount = reader.u32()
+   const updatedTLSCount = reader.collectionCount(WIRE_TLS_IDENTITY_MIN_BYTES)
 
    for (let index = 0; index < updatedTLSCount; index += 1)
    {
@@ -710,7 +746,7 @@ export function decodeCredentialDelta(data: Uint8Array): CredentialDelta
 
    delta.removedTLSNames = decodeStringArray(reader)
 
-   const updatedAPICount = reader.u32()
+   const updatedAPICount = reader.collectionCount(WIRE_API_CREDENTIAL_MIN_BYTES)
    for (let index = 0; index < updatedAPICount; index += 1)
    {
       delta.updatedAPI.push(decodeApiCredential(reader))
@@ -751,7 +787,7 @@ export function decodeContainerParameters(data: Uint8Array): ContainerParameters
       flags: [],
       credentialBundle: null
    }
-   const advertiseCount = reader.u32()
+   const advertiseCount = reader.collectionCount(WIRE_ADVERTISED_PORT_MIN_BYTES)
 
    for (let index = 0; index < advertiseCount; index += 1)
    {
@@ -761,7 +797,7 @@ export function decodeContainerParameters(data: Uint8Array): ContainerParameters
       })
    }
 
-   const subscriptionPairingCount = reader.u32()
+   const subscriptionPairingCount = reader.collectionCount(WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES)
    for (let index = 0; index < subscriptionPairingCount; index += 1)
    {
       const secret = reader.u128()
@@ -777,7 +813,7 @@ export function decodeContainerParameters(data: Uint8Array): ContainerParameters
       })
    }
 
-   const advertisementPairingCount = reader.u32()
+   const advertisementPairingCount = reader.collectionCount(WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES)
    for (let index = 0; index < advertisementPairingCount; index += 1)
    {
       const secret = reader.u128()
@@ -796,7 +832,7 @@ export function decodeContainerParameters(data: Uint8Array): ContainerParameters
    parameters.justCrashed = reader.boolean()
    parameters.datacenterUniqueTag = reader.u8()
 
-   const flagCount = reader.u32()
+   const flagCount = reader.collectionCount(WIRE_FLAG_MIN_BYTES)
    for (let index = 0; index < flagCount; index += 1)
    {
       parameters.flags.push(reader.u64())
@@ -835,6 +871,10 @@ function readAllFromFD(fd: number): Buffer
 
       chunks.push(buffer.subarray(0, bytesRead))
       position += bytesRead
+      if (position > MAX_MESSAGE_FRAME_BYTES)
+      {
+         throw new ProtocolError("bootstrap payload exceeds limit")
+      }
    }
 }
 
@@ -905,6 +945,10 @@ function writeAll(fd: number, data: Uint8Array): void
 
 export function buildMessageFrame(topic: ContainerTopic, payload: Uint8Array = Buffer.alloc(0)): Buffer
 {
+   if (payload.length > MAX_MESSAGE_FRAME_BYTES - FRAME_HEADER_SIZE)
+   {
+      throw new ProtocolError("frame exceeds limit")
+   }
    const padding = (FRAME_ALIGNMENT - ((FRAME_HEADER_SIZE + payload.length) % FRAME_ALIGNMENT)) % FRAME_ALIGNMENT
    const size = FRAME_HEADER_SIZE + payload.length + padding
    const frame = Buffer.alloc(size)
@@ -995,6 +1039,14 @@ function validateAegisFrameBytes(frameBytes: number): void
    }
 }
 
+function validateMessageFrameSize(size: number): void
+{
+   if (size < FRAME_HEADER_SIZE || size > MAX_MESSAGE_FRAME_BYTES || size % FRAME_ALIGNMENT !== 0)
+   {
+      throw new ProtocolError("invalid frame size")
+   }
+}
+
 export function parseMessageFrame(data: Uint8Array): MessageFrame
 {
    const frame = Buffer.from(data)
@@ -1013,10 +1065,7 @@ export function parseMessageFrame(data: Uint8Array): MessageFrame
       throw new ProtocolError(`unexpected frame header size ${headerSize}`)
    }
 
-   if (size < FRAME_HEADER_SIZE || size % FRAME_ALIGNMENT !== 0)
-   {
-      throw new ProtocolError("invalid frame size")
-   }
+   validateMessageFrameSize(size)
 
    if (size !== frame.length)
    {
@@ -1072,10 +1121,7 @@ export class FrameDecoder
       {
          throw new ProtocolError(`unexpected frame header size ${headerSize}`)
       }
-      if (size < FRAME_HEADER_SIZE || size % FRAME_ALIGNMENT !== 0)
-      {
-         throw new ProtocolError("invalid frame size")
-      }
+      validateMessageFrameSize(size)
       if (size > this.buffer.length)
       {
          return null
@@ -1098,10 +1144,7 @@ function readMessageFrame(fd: number): MessageFrame
       throw new ProtocolError(`unexpected frame header size ${headerSize}`)
    }
 
-   if (size < FRAME_HEADER_SIZE || size % FRAME_ALIGNMENT !== 0)
-   {
-      throw new ProtocolError("invalid frame size")
-   }
+   validateMessageFrameSize(size)
 
    const bodyLength = size - FRAME_HEADER_SIZE
    if (padding > bodyLength)

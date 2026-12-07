@@ -3,6 +3,7 @@
 
 import * as assert from "node:assert/strict"
 import * as fs from "node:fs"
+import * as os from "node:os"
 import * as path from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -89,6 +90,192 @@ function demoSubscriptionPairing(): sdk.SubscriptionPairing
    }
 }
 
+// Each decoded collection with its minimum encoded element size. A minimal
+// element of every collection is that many zero bytes.
+const limitParamsCollections: Array<[string, number]> = [
+   ["advertises", 10],
+   ["subscriptionPairings", 42],
+   ["advertisementPairings", 40],
+   ["flags", 8],
+   ["tlsIdentities", 52],
+   ["dnsSANs", 4],
+   ["ipSANs", 17],
+   ["tags", 4],
+   ["apiCredentials", 48],
+   ["metadata", 8],
+   ["tlsResumptionSnapshots", 16],
+   ["keyRing", 73],
+]
+const limitDeltaCollections: Array<[string, number]> = [
+   ["updatedTLS", 52],
+   ["removedTLSNames", 4],
+   ["updatedAPI", 48],
+   ["removedAPINames", 4],
+   ["updatedResumptionSnapshots", 16],
+   ["removedResumptionWormholeNames", 4],
+]
+
+function u32Bytes(value: number): Buffer
+{
+   const bytes = Buffer.alloc(4)
+   bytes.writeUInt32LE(value, 0)
+   return bytes
+}
+
+function limitCollection(parts: Buffer[], name: string, minBytes: number, target: string, count: number, elements: boolean): void
+{
+   if (name !== target)
+   {
+      parts.push(u32Bytes(0))
+      return
+   }
+   parts.push(u32Bytes(count))
+   if (elements)
+   {
+      parts.push(Buffer.alloc(count * minBytes))
+   }
+}
+
+function encodeLimitContainerParameters(target: string, count: number, elements = true): Buffer
+{
+   const minimum = new Map(limitParamsCollections)
+   const collection = (name: string): void => limitCollection(parts, name, minimum.get(name)!, target, count, elements)
+   const parts: Buffer[] = [Buffer.from("PRDPAR01", "ascii"), Buffer.alloc(16)]
+   const scalars = Buffer.alloc(22)
+   scalars.writeUInt32LE(1, 0)
+   scalars.writeUInt32LE(1, 4)
+   scalars.writeUInt16LE(1, 8)
+   scalars.writeInt32LE(3, 10)
+   parts.push(scalars)
+   collection("advertises")
+   collection("subscriptionPairings")
+   collection("advertisementPairings")
+   parts.push(Buffer.alloc(18 + 2)) // private6 prefix, justCrashed, datacenter tag
+   collection("flags")
+   parts.push(Buffer.from([1])) // credential bundle present
+   if (target === "tlsIdentities")
+   {
+      collection("tlsIdentities")
+   }
+   else
+   {
+      parts.push(u32Bytes(1), Buffer.alloc(4 + 8 + 8 + 8 + 12))
+      collection("dnsSANs")
+      collection("ipSANs")
+      collection("tags")
+   }
+   if (target === "apiCredentials")
+   {
+      collection("apiCredentials")
+   }
+   else
+   {
+      parts.push(u32Bytes(1), Buffer.alloc(4 + 4 + 8 + 24 + 4))
+      collection("metadata")
+   }
+   parts.push(Buffer.alloc(8)) // bundle generation
+   if (target === "tlsResumptionSnapshots")
+   {
+      collection("tlsResumptionSnapshots")
+   }
+   else
+   {
+      parts.push(u32Bytes(1), Buffer.alloc(8 + 4))
+      collection("keyRing")
+   }
+   return Buffer.concat(parts)
+}
+
+function encodeLimitCredentialDelta(target: string, count: number, elements = true): Buffer
+{
+   const minimum = new Map(limitDeltaCollections)
+   const parts: Buffer[] = [Buffer.from("PRDDEL01", "ascii"), Buffer.alloc(8)]
+   const collection = (name: string): void => limitCollection(parts, name, minimum.get(name)!, target, count, elements)
+   collection("updatedTLS")
+   collection("removedTLSNames")
+   collection("updatedAPI")
+   collection("removedAPINames")
+   parts.push(Buffer.alloc(4)) // reason
+   collection("updatedResumptionSnapshots")
+   collection("removedResumptionWormholeNames")
+   return Buffer.concat(parts)
+}
+
+function testCollectionLimits(): void
+{
+   const limit = sdk.MAX_WIRE_COLLECTION_ELEMENTS
+   assert.equal(limit, 16 * 1024)
+   const cases: Array<[string, (target: string, count: number, elements?: boolean) => Buffer, (data: Uint8Array) => unknown]> = [
+      ...limitParamsCollections.map(([name]): [string, typeof encodeLimitContainerParameters, typeof sdk.decodeContainerParameters] =>
+         [name, encodeLimitContainerParameters, sdk.decodeContainerParameters]),
+      ...limitDeltaCollections.map(([name]): [string, typeof encodeLimitCredentialDelta, typeof sdk.decodeCredentialDelta] =>
+         [name, encodeLimitCredentialDelta, sdk.decodeCredentialDelta]),
+   ]
+   for (const [name, encode, decode] of cases)
+   {
+      // Exactly at the limit with every element present still decodes.
+      decode(encode(name, limit))
+      // One past the limit is rejected even though every element is present.
+      assert.throws(() => decode(encode(name, limit + 1)), sdk.ProtocolError, `${name} over limit`)
+      // Counts the remaining bytes cannot encode are rejected up front.
+      assert.throws(() => decode(encode(name, limit, false)), sdk.ProtocolError, `${name} past remaining bytes`)
+      assert.throws(() => decode(encode(name, 0xffffffff, false)), sdk.ProtocolError, `${name} u32 max count`)
+   }
+
+   const flags = sdk.decodeContainerParameters(encodeLimitContainerParameters("flags", limit))
+   assert.equal(flags.flags.length, limit)
+   assert.equal(flags.credentialBundle?.tlsResumptionSnapshots[0]?.keyRing.length, 0)
+}
+
+function oversizedFrameHeader(): Buffer
+{
+   const header = Buffer.alloc(8)
+   header.writeUInt32LE(sdk.MAX_MESSAGE_FRAME_BYTES + 16, 0)
+   header.writeUInt16LE(sdk.ContainerTopic.Message, 4)
+   header[7] = 8
+   return header
+}
+
+function testFrameSizeLimit(parameters: sdk.ContainerParameters): void
+{
+   assert.equal(sdk.MAX_MESSAGE_FRAME_BYTES, 256 * 1024 * 1024)
+   const header = oversizedFrameHeader()
+
+   // The streaming decoder rejects the header instead of waiting to buffer 256 MiB.
+   assert.throws(() => new sdk.FrameDecoder().feed(header), sdk.ProtocolError)
+   const split = new sdk.FrameDecoder()
+   assert.deepEqual(split.feed(header.subarray(0, 5)), [])
+   assert.throws(() => split.feed(header.subarray(5)), sdk.ProtocolError)
+
+   // Blocking reads reject the header before allocating the body.
+   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "prodigy-sdk-frame-"))
+   try
+   {
+      const headerPath = path.join(directory, "oversized")
+      fs.writeFileSync(headerPath, header)
+      const fd = fs.openSync(headerPath, "r")
+      try
+      {
+         const hub = sdk.NeuronHub.borrowedTransport(new sdk.NeuronHubDispatch(), parameters, fd)
+         assert.throws(() => hub.runOnce(), /invalid frame size/)
+      }
+      finally
+      {
+         fs.closeSync(fd)
+      }
+   }
+   finally
+   {
+      fs.rmSync(directory, { recursive: true, force: true })
+   }
+
+   // Valid frames, including back-to-back frames in one chunk, still decode.
+   const message = sdk.buildMessageFrame(sdk.ContainerTopic.Message, Buffer.from("hello", "ascii"))
+   const frames = new sdk.FrameDecoder().feed(Buffer.concat([message, fixtureBytes("frame.ping.empty.bin"), message]))
+   assert.deepEqual(frames.map((frame) => frame.topic), [sdk.ContainerTopic.Message, sdk.ContainerTopic.Ping, sdk.ContainerTopic.Message])
+   assert.deepEqual(frames[0]?.payload, Buffer.from("hello", "ascii"))
+}
+
 async function main(): Promise<void>
 {
    const bundle = sdk.decodeCredentialBundle(fixtureBytes("startup.credential_bundle.full.bin"))
@@ -152,6 +339,8 @@ async function main(): Promise<void>
    assert.deepEqual(decoder.feed(ping.subarray(0, 5)), [])
    const decoded = decoder.feed(ping.subarray(5))
    assert.equal(decoded.length, 1)
+   testCollectionLimits()
+   testFrameSizeLimit(parameters)
    class Dispatch extends sdk.NeuronHubDispatch
    {
       wormholesPayloads: Buffer[] = []
