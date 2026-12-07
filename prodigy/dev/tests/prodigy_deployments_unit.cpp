@@ -10,10 +10,12 @@
 
 #include <cstdlib>
 #include <cstdio>
+#include <atomic>
 #include <deque>
 #include <filesystem>
 #include <functional>
 #include <signal.h>
+#include <thread>
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/socket.h>
@@ -88,6 +90,14 @@ public:
     return ContainerManager::directStorageProvenanceExists(container);
   }
 
+};
+
+class ContainerManagerCredentialTransitionTestAccess {
+public:
+  static bool setIDs(uid_t uid, gid_t gid)
+  {
+    return ContainerManager::rawClonedChildSetresIDs(uid, gid);
+  }
 };
 
 class TestBrain final : public BrainBase {
@@ -1164,6 +1174,82 @@ static void testStorageParentTraversal(TestSuite& suite)
   }
 }
 
+static void testRawClonedChildCredentialTransition(TestSuite& suite)
+{
+  std::atomic<bool> stopSibling {false};
+  std::thread sibling([&] {
+    while (stopSibling.load(std::memory_order_relaxed) == false)
+      std::this_thread::yield();
+  });
+
+  int sync[2] = {-1, -1};
+  suite.expect(pipe2(sync, O_CLOEXEC) == 0, "raw_cloned_child_credentials_sync_pipe_created");
+  if (sync[0] < 0 || sync[1] < 0)
+  {
+    stopSibling.store(true, std::memory_order_relaxed);
+    sibling.join();
+    return;
+  }
+
+  struct clone_args args = {};
+  args.flags = CLONE_NEWUSER;
+  args.exit_signal = SIGCHLD;
+  const pid_t child = pid_t(syscall(SYS_clone3, &args, sizeof(args)));
+  suite.expect(child >= 0, "raw_cloned_child_credentials_clone3_created");
+  if (child == 0)
+  {
+    close(sync[1]);
+    char start = 0;
+    if (read(sync[0], &start, sizeof(start)) != ssize_t(sizeof(start)) || start != 'R') _exit(10);
+    close(sync[0]);
+    _exit(ContainerManagerCredentialTransitionTestAccess::setIDs(0, 0) ? 0 : 11);
+  }
+
+  if (child > 0)
+  {
+    auto writeMap = [&](const char *name, const char *contents) {
+      char path[96] = {};
+      std::snprintf(path, sizeof(path), "/proc/%d/%s", int(child), name);
+      const int fd = open(path, O_WRONLY | O_CLOEXEC);
+      if (fd < 0) return false;
+      const bool written = write(fd, contents, std::strlen(contents)) == ssize_t(std::strlen(contents));
+      close(fd);
+      return written;
+    };
+    char uidMap[64] = {}, gidMap[64] = {};
+    std::snprintf(uidMap, sizeof(uidMap), "0 %u 1\n", unsigned(getuid()));
+    std::snprintf(gidMap, sizeof(gidMap), "0 %u 1\n", unsigned(getgid()));
+    const bool mapped = writeMap("uid_map", uidMap) && writeMap("setgroups", "deny\n") && writeMap("gid_map", gidMap);
+    suite.expect(mapped, "raw_cloned_child_credentials_user_namespace_mapped");
+    const char start = 'R';
+    const bool released = mapped && write(sync[1], &start, sizeof(start)) == ssize_t(sizeof(start));
+    suite.expect(released, "raw_cloned_child_credentials_child_released_after_mapping");
+    close(sync[1]);
+    if (!released) kill(child, SIGKILL);
+    int status = 0;
+    pid_t completed = 0;
+    for (unsigned attempt = 0; released && attempt < 50 && completed == 0; ++attempt)
+    {
+      completed = waitpid(child, &status, WNOHANG);
+      if (completed == 0) usleep(100'000);
+    }
+    if (completed == 0)
+    {
+      kill(child, SIGKILL);
+      completed = waitpid(child, &status, 0);
+    }
+    suite.expect(completed == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                 "raw_cloned_child_credentials_multithreaded_parent_does_not_deadlock_setxid");
+  }
+  else
+  {
+    close(sync[0]);
+    close(sync[1]);
+  }
+  stopSibling.store(true, std::memory_order_relaxed);
+  sibling.join();
+}
+
 static void testInplacePairingOrder(TestSuite& suite)
 {
   // An unqualified in-place successor must not reach pairing or bootstrap
@@ -1346,6 +1432,7 @@ static void testInplacePairingOrder(TestSuite& suite)
 
 struct ProdigyDeploymentTargetTestAccess {
   static void calculate(ApplicationDeployment& deployment) { deployment.calculateTargets(); }
+  static bool complete(ApplicationDeployment& deployment) { return deployment.setDeploymentRunning(); }
   static bool shardHandoffTimerInitialized(const ApplicationDeployment& deployment)
   {
     return deployment.shardTimer.dispatcher != nullptr;
@@ -4011,6 +4098,135 @@ static void testStatefulInplaceCapacity(TestSuite& suite)
   }
 }
 
+static void testStatefulPreviousRetirement(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {};
+  rack.uuid = 19'511'001;
+  Machine machine = {};
+  ScopedSocketPair socket = {};
+  const bool ready = socket.create(suite, "stateful_previous_retirement_control_socket") &&
+      seedSchedulableMachine(brain, rack, machine, uint128_t(0x19511001),
+                             0x0a000151, "stateful-retirement"_ctv, socket);
+  suite.expect(ready, "stateful_previous_retirement_machine_ready");
+
+  auto *previous = new ApplicationDeployment();
+  seedCommonPlan(*previous, true);
+  previous->plan.config.versionID = 71;
+  previous->plan.stateful.allowUpdateInPlace = false;
+  previous->state = DeploymentState::decommissioning;
+  previous->nShardGroups = 1;
+  previous->nTargetBase = previous->nDeployedBase = previous->nHealthyBase = 1;
+
+  auto *successor = new ApplicationDeployment();
+  successor->plan = previous->plan;
+  successor->plan.config.versionID = 72;
+  successor->plan.moveConstructively = true;
+  successor->state = DeploymentState::deploying;
+  successor->nShardGroups = 1;
+  successor->nTargetBase = successor->nDeployedBase = successor->nHealthyBase = 1;
+  successor->previous = previous;
+  previous->next = successor;
+  // Main rejects a routine stateful version change that lacks a qualified
+  // handoff. Model the recovered constructive transition this retention
+  // guard protects.
+  successor->materializedStatefulRecoveryOwnsTransition = true;
+
+  auto *old = new ContainerView();
+  old->uuid = uint128_t(0x19511071);
+  old->deploymentID = previous->plan.config.deploymentID();
+  old->applicationID = previous->plan.config.applicationID;
+  old->machine = &machine;
+  old->state = ContainerState::healthy;
+  old->isStateful = true;
+  old->shardGroup = 0;
+  old->lifetime = ApplicationLifetime::base;
+  previous->containers.insert(old);
+  previous->containersByShardGroup.insert(0, old);
+  brain.containers.insert_or_assign(old->uuid, old);
+  machine.upsertContainerIndexEntry(old->deploymentID, old);
+
+  auto *current = new ContainerView();
+  current->uuid = uint128_t(0x19511072);
+  current->deploymentID = successor->plan.config.deploymentID();
+  current->applicationID = successor->plan.config.applicationID;
+  current->machine = &machine;
+  current->state = ContainerState::healthy;
+  current->isStateful = true;
+  current->shardGroup = 0;
+  current->lifetime = ApplicationLifetime::base;
+  successor->containers.insert(current);
+  successor->containersByShardGroup.insert(0, current);
+  brain.containers.insert_or_assign(current->uuid, current);
+  machine.upsertContainerIndexEntry(current->deploymentID, current);
+  brain.deployments.insert_or_assign(previous->plan.config.deploymentID(), previous);
+  brain.deployments.insert_or_assign(successor->plan.config.deploymentID(), successor);
+  brain.deploymentsByApp.insert_or_assign(successor->plan.config.applicationID, successor);
+
+  suite.expect(!ProdigyDeploymentTargetTestAccess::complete(*successor) && successor->previous == previous &&
+               successor->state == DeploymentState::deploying,
+               "stateful_previous_retirement_cannot_cull_live_predecessor");
+  ContainerView orphan = {};
+  orphan.uuid = uint128_t(0x19511070);
+  orphan.deploymentID = (uint64_t(successor->plan.config.applicationID) << 48) | 70;
+  orphan.applicationID = successor->plan.config.applicationID;
+  orphan.machine = &machine;
+  orphan.state = ContainerState::healthy;
+  orphan.lifetime = ApplicationLifetime::base;
+  successor->containerFailed(&orphan, Time::now<TimeResolution::ms>(), SIGKILL,
+                             "obsolete process failed"_ctv, true);
+  suite.expect(successor->nHealthy() == 1 && successor->nCrashes == 0 &&
+               orphan.state == ContainerState::healthy,
+               "stateful_previous_retirement_ignores_orphan_failure");
+  if (ready && successor->previous == previous)
+  {
+    successor->schedule(nullptr);
+    suite.expect(previous->containers.empty() && old->state == ContainerState::destroying &&
+                 successor->waitingOnContainers.size() == 1 && successor->state == DeploymentState::deploying,
+                 "stateful_previous_retirement_requeues_missing_old_kill");
+    if (successor->waitingOnContainers.size() == 1)
+    {
+      successor->containerDestroyed(old);
+      old = nullptr;
+      suite.expect(successor->state == DeploymentState::running && successor->previous == nullptr &&
+                   successor->waitingOnContainers.empty(),
+                   "stateful_previous_retirement_ack_finishes_successor");
+    }
+  }
+
+  brain.deployments.erase(successor->plan.config.deploymentID());
+  brain.deploymentsByApp.erase(successor->plan.config.applicationID);
+  machine.removeContainerIndexEntry(current->deploymentID, current);
+  brain.containers.erase(current->uuid);
+  successor->containers.erase(current);
+  while (successor->containersByShardGroup.eraseEntry(0, current)) {}
+  delete current;
+  if (old)
+  {
+    machine.removeContainerIndexEntry(old->deploymentID, old);
+    brain.containers.erase(old->uuid);
+    if (successor->previous == previous)
+    {
+      previous->containers.erase(old);
+      while (previous->containersByShardGroup.eraseEntry(0, old)) {}
+    }
+    delete old;
+  }
+  if (successor->previous == previous)
+  {
+    brain.deployments.erase(previous->plan.config.deploymentID());
+    delete previous;
+  }
+  delete successor;
+  rack.machines.erase(&machine);
+  brain.machines.erase(&machine);
+  thisBrain = savedBrain;
+}
+
 static void testReplacementWaitLifetime(TestSuite& suite)
 {
   using WaitStack = ContainerManager::ReplacementWaitStack;
@@ -4894,6 +5110,12 @@ int main(void)
     dprintf(STDOUT_FILENO, "storage_parent_traversal passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (selector != nullptr && std::strcmp(selector, "raw-cloned-child-credentials") == 0)
+  {
+    testRawClonedChildCredentialTransition(suite);
+    dprintf(STDOUT_FILENO, "raw_cloned_child_credentials passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (selector == nullptr || std::strcmp(selector, "retained-store-failure") == 0)
   {
     testRetainedStatefulFilesAfterFailure(suite);
@@ -4931,6 +5153,12 @@ int main(void)
     testStatefulInplaceCapacity(suite);
     dprintf(STDOUT_FILENO, "stateful_inplace_capacity passed=%d failed=%d\n",
             suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (selector != nullptr && std::strcmp(selector, "stateful-previous-retirement") == 0)
+  {
+    testStatefulPreviousRetirement(suite);
+    dprintf(STDOUT_FILENO, "stateful_previous_retirement passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (std::getenv("PRODIGY_TEST_FRESH_STATEFUL_FLOOR_ONLY") != nullptr)

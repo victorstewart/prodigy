@@ -3704,6 +3704,27 @@ private:
 
   bool setDeploymentRunning(void)
   {
+    // A constructive stateful successor can be healthy while its predecessor
+    // still owns live processes. Keep the old plan and view until normal
+    // Neuron kill acknowledgements have drained.
+    if (plan.isStateful && previous)
+    {
+      const uint64_t predecessorID = previous->plan.config.deploymentID();
+      const bool waitingForPredecessor = std::any_of(
+          waitingOnContainers.begin(), waitingOnContainers.end(),
+          [predecessorID](const auto& wait) {
+            return wait.first != nullptr && wait.first->deploymentID == predecessorID;
+          });
+      if (!previous->containers.empty() || waitingForPredecessor)
+      {
+        basics_log("stateful successor still owns predecessor containers successor=%llu predecessor=%llu live=%llu waiting=%u\n",
+                   (unsigned long long)plan.config.deploymentID(),
+                   (unsigned long long)predecessorID,
+                   (unsigned long long)previous->containers.size(),
+                   unsigned(waitingForPredecessor));
+        return false;
+      }
+    }
     if (!thisBrain->prepareStatelessDeploymentRetirement(this))
     {
       statelessRetirementCompletionPending = true;
@@ -4048,6 +4069,44 @@ public:
 
   using StatefulWorkerTopologyUpgradePhase = ::StatefulWorkerTopologyUpgradePhase;
   constexpr static uint64_t statefulWorkerTopologyRollbackWindowMs = uint64_t(prodigyBrainStatefulTopologyRollbackWindowSeconds) * 1000ull;
+
+  // Runtime inventory is allowed to be copied only from a stable deployment.
+  // In particular, a cold master may briefly have no indexed containers before
+  // the authenticated inventory barrier restores them.  For a fixed all-master
+  // plan, its complete base floor is immutable plan authority, not an inferred
+  // count of those transient rows.  Use it only to avoid serializing a zero
+  // cardinality while there is no topology transition or deferred scale intent.
+  uint32_t stableAllMastersRuntimePlanShardGroupFloor(void) const
+  {
+    if (!plan.isStateful || plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+        nShardGroups != 0 || previous != nullptr || next != nullptr ||
+        statefulWorkerTopologyUpgradePending ||
+        statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::none ||
+        deferredStatefulTargetShardGroups != 0 || materializedStatefulRecoveryOwnsTransition ||
+        hasRetainedStorageRecoverySource)
+    {
+      return 0;
+    }
+    // neverShard is itself the immutable one-group declaration.  It is not a
+    // missing topology and does not use horizontal scalers to decide its
+    // cardinality; preserve it for fixed all-master databases such as Pulse
+    // and Radar.  Global writers take their separate membership path above.
+    if (plan.stateful.neverShard)
+    {
+      return 1;
+    }
+    uint32_t baseMin, baseMax, surgeMin, surgeMax;
+    horizontalScalerBounds(baseMin, baseMax, surgeMin, surgeMax);
+    const uint32_t floor = statefulFloorShardGroups(baseMin, baseMax);
+    // An elastic or incomplete base is not a safe replacement for a durable
+    // serving decision.  The serialized replay fallback applies solely to a
+    // fixed, complete all-master cohort such as 9 replicas / 3 shard groups.
+    if (floor == 0 || baseMin != baseMax || baseMin != floor * 3u)
+    {
+      return 0;
+    }
+    return floor;
+  }
 
   void applyCommittedPlacementPolicy(const ProdigyDeploymentPlacementPolicy& policy)
   {
@@ -4825,6 +4884,7 @@ public:
     nTargetSurge = nTargetCanary = 0;
 
     bool changed = false;
+    Vector<ContainerView *> existingLocalMembers = {};
     auto incomplete = [&]() -> bool {
       // Earlier exact constructions remain owned by the ordinary scheduler.
       // Start them before asking Brain to retry the still-missing binding.
@@ -4843,6 +4903,7 @@ public:
         if (container == nullptr || container->deploymentID != plan.config.deploymentID() ||
             container->shardGroup != 0 || (container->globalSingleWriterMemberID && container->globalSingleWriterMemberID != member.memberID) ||
             (container->meshAddress != address && container->requiredGlobalSingleWriterMeshAddress != address)) return incomplete();
+        existingLocalMembers.push_back(container);
         continue;
       }
 
@@ -4933,6 +4994,22 @@ public:
       }
     }
     if (changed) schedule();
+    // A durable placement retry after a cold Neuron restart commonly finds all
+    // exact member views already materialized.  Replay only those existing
+    // views' current pairings: the replay controls are receiver-idempotent and
+    // deliberately do not allocate, schedule, or update lifecycle state.
+    // New construction and retirement retain their separate acknowledged
+    // owners, so a retry cannot resurrect or duplicate a member.
+    else if (retired == nullptr)
+    {
+      for (ContainerView *container : existingLocalMembers)
+      {
+        if (container == nullptr ||
+            (container->state != ContainerState::scheduled && container->state != ContainerState::healthy)) continue;
+        container->replayActivePairingsToSelf(true);
+        container->replayActivePairingsToPeers(true);
+      }
+    }
     return true;
   }
 
@@ -7888,6 +7965,13 @@ public:
         nDeployed() >= nTarget() &&
         nHealthy() >= nTarget())
     {
+      if (plan.isStateful && previous && !previous->containers.empty())
+      {
+        state = DeploymentState::deploying;
+        stateChangedAtMs = Time::now<TimeResolution::ms>();
+        schedule(nullptr);
+        return;
+      }
       setDeploymentRunning();
       if (isDecommissioning())
       {
@@ -10592,6 +10676,21 @@ public:
 
   void containerFailed(ContainerView *container, int64_t approxTimeMs, int signal, const String& report, bool restarted)
   {
+    // Brain can still hear a Neuron report for a process whose predecessor
+    // plan has already been retired. The app-head fallback must never debit
+    // a healthy successor for that unowned process.
+    if (container == nullptr ||
+        (container->deploymentID != plan.config.deploymentID() &&
+         (previous == nullptr ||
+          previous->plan.config.deploymentID() != container->deploymentID ||
+          !previous->containers.contains(container))))
+    {
+      basics_log("ignored container failure outside deployment lineage deploymentID=%llu containerUUID=%llu containerDeploymentID=%llu\n",
+                 (unsigned long long)plan.config.deploymentID(),
+                 (unsigned long long)(container ? container->uuid : 0),
+                 (unsigned long long)(container ? container->deploymentID : 0));
+      return;
+    }
     PRODIGY_DEBUG_LOG(
                  "deployment containerFailed debug deploymentID=%llu appID=%u uuid=%llu containerDeploymentID=%llu state=%u lifetime=%u signal=%d restarted=%d containersBefore=%llu waitingBefore=%llu reportBytes=%u\n",
                  (unsigned long long)plan.config.deploymentID(),
@@ -11361,6 +11460,27 @@ public:
       nSuspended += 1;
       co_await coro->suspend();
       nSuspended -= 1;
+    }
+    // A recovered constructive transition may have a healthy successor but
+    // no queued deletion for one or more still-owned predecessor members.
+    // Rejoin the ordinary scheduler and its terminal ACK wait.
+    if (state == DeploymentState::deploying && plan.isStateful && previous &&
+        nTarget() > 0 && nDeployed() >= nTarget() && nHealthy() >= nTarget())
+    {
+      const uint64_t predecessorID = previous->plan.config.deploymentID();
+      Vector<ContainerView *> unplanned;
+      for (ContainerView *container : previous->containers)
+      {
+        if (container == nullptr || container->machine == nullptr ||
+            container->deploymentID != predecessorID ||
+            container->applicationID != plan.config.applicationID ||
+            container->plannedWork != nullptr ||
+            container->state == ContainerState::aboutToDestroy ||
+            container->state == ContainerState::destroying ||
+            container->state == ContainerState::destroyed) continue;
+        unplanned.push_back(container);
+      }
+      for (ContainerView *container : unplanned) scheduleStatefulDestruction(container);
     }
     if (toSchedule.empty() == false)
     {

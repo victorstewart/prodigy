@@ -20,6 +20,8 @@ constexpr static uint32_t mothershipLocalAuthorityRecoveryReleaseGraceMillisecon
 constexpr static uint32_t mothershipLocalAuthorityRecoveryMinimumTimeoutMilliseconds = 120'000;
 constexpr static uint32_t mothershipLocalRecoveryGatewayQualificationAttempts = 30;
 constexpr static uint32_t mothershipLocalRecoveryGatewayQualificationPollMilliseconds = 100;
+constexpr static uint32_t mothershipLocalRecoveryGatewayBootstrapDeliveryAttempts = 30;
+constexpr static uint32_t mothershipLocalRecoveryGatewayBootstrapDeliveryPollMilliseconds = 100;
 // This is a provider-owned task directory, not caller-controlled execution
 // data. The sealed guest executor creates it only beneath /var/lib/prodigy
 // after proving that parent is root-owned and not group/world writable.
@@ -1915,6 +1917,19 @@ mothershipLocalRecoveryGatewayAuthorityDisposition(
     return MothershipLocalRecoveryGatewayAuthorityDisposition::changed;
   return response.qualified ? MothershipLocalRecoveryGatewayAuthorityDisposition::qualified :
                               MothershipLocalRecoveryGatewayAuthorityDisposition::pendingQualification;
+}
+
+// A recovery stage is complete only after its exact action was accepted for
+// every already-admitted local authority.  Keeping this small barrier owner
+// typed makes an interrupted recovery retry the same immutable inventory,
+// rather than allowing one failed scope to silently skip a later stage.
+template <typename Action>
+static inline bool mothershipRunLocalRecoveryGatewayStage(
+    const Vector<CrossClusterMasqueGatewayAuthority>& gateways, Action&& action)
+{
+  for (const CrossClusterMasqueGatewayAuthority& authority : gateways)
+    if (!action(authority)) return false;
+  return true;
 }
 
 // Replaying an operation is legal only when every durable authorization input

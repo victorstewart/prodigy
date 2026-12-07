@@ -121,8 +121,26 @@ int main(void)
       "bool describePhysicalFaultExecutorBoundary", "bool resolvePhysicalFaultExecutor");
   const std::string localRecoveryIntent = providerSection(
       "bool prepareLocalRecoveryRuntimeIntent", "bool installLocalRecoveryRuntime");
+  const std::string localRecoveryGatewaySecrets = providerSection(
+      "bool redeliverLocalRecoveryGatewaySecrets", "bool localRecoveryRuntimeCommand");
   const std::string localRecoveryFreshAuthority = providerSection(
       "bool localRecoveryRuntimeFreshAuthority", "static bool captureLocalRecoveryWorkloads");
+  const std::string localRecoveryCommand = providerSection(
+      "void runRecoverLocalClusterAuthority", "void runPrepareProductionPair");
+  const size_t localRecoveryGatewayRedelivery =
+      localRecoveryCommand.find("redeliverLocalRecoveryGatewaySecrets(cluster, request, failure)");
+  const size_t localRecoveryGatewayControlTarget =
+      localRecoveryGatewaySecrets.find("configureControlTarget(clusterName.c_str(), &attemptFailure)");
+  const size_t localRecoveryGatewayAuthorityQuery =
+      localRecoveryGatewaySecrets.find("MothershipTopic::pullCrossClusterMasqueGatewayAuthority");
+  const size_t localRecoveryHealthAfterRedelivery =
+      localRecoveryCommand.find("awaitLocalAuthorityRecoveryClusterHealth", localRecoveryGatewayRedelivery);
+  const size_t localRecoveryAuthorityAfterRedelivery =
+      localRecoveryCommand.find(
+          "localRecoveryRuntimeFreshAuthority(cluster,request,repairBundle,true,failure)",
+          localRecoveryGatewayRedelivery);
+  const std::string localRecoveryGatewayRestore = providerSection(
+      "bool restoreLocalRecoveryGatewayRuntime", "void runRecoverLocalClusterAuthority");
   const std::string upgradePlanner = providerSection(
       "void runPlanUpgrade", "void runClusterReport");
   suite.expect(!pairArguments.empty() && pairArguments.find("assignItoh") == std::string::npos &&
@@ -205,6 +223,88 @@ int main(void)
                    mothershipLocalRecoveryGatewayQualificationAttempts == 30 &&
                    mothershipLocalRecoveryGatewayQualificationPollMilliseconds == 100,
                "local_runtime_recovery_boundedly_polls_exact_unqualified_gateway_authority");
+  suite.expect(!localRecoveryGatewaySecrets.empty() &&
+                   localRecoveryGatewaySecrets.find("request.runtime.gateways") != std::string::npos &&
+                   localRecoveryGatewaySecrets.find(
+                       "installCrossClusterPrivateBGPSecret(cluster, authority, attemptFailure)") != std::string::npos &&
+                   localRecoveryGatewaySecrets.find(
+                       "mothershipLocalRecoveryGatewayBootstrapDeliveryAttempts") != std::string::npos &&
+                   localRecoveryGatewaySecrets.find(
+                       "mothershipLocalRecoveryGatewayAuthorityDisposition") != std::string::npos &&
+                   localRecoveryGatewayControlTarget != std::string::npos &&
+                   localRecoveryGatewayAuthorityQuery != std::string::npos &&
+                   localRecoveryGatewayControlTarget < localRecoveryGatewayAuthorityQuery &&
+                   localRecoveryGatewaySecrets.find(
+                       "local runtime recovery gateway bootstrap did not reach its exact active Neuron") !=
+                       std::string::npos &&
+                   mothershipLocalRecoveryGatewayBootstrapDeliveryAttempts == 30 &&
+                   mothershipLocalRecoveryGatewayBootstrapDeliveryPollMilliseconds == 100 &&
+                   !localRecoveryCommand.empty() &&
+                   localRecoveryGatewayRedelivery != std::string::npos &&
+                   localRecoveryHealthAfterRedelivery != std::string::npos &&
+                   localRecoveryAuthorityAfterRedelivery != std::string::npos &&
+                   localRecoveryGatewayRedelivery < localRecoveryHealthAfterRedelivery &&
+                   localRecoveryHealthAfterRedelivery < localRecoveryAuthorityAfterRedelivery,
+               "local_runtime_recovery_redelivers_frozen_gateway_bootstraps_before_health");
+  const size_t gatewayCommit = localRecoveryGatewayRestore.find(
+      "commitCrossClusterMasqueGatewayAuthority(cluster, authority, response, failure)");
+  const size_t gatewayDisposition = localRecoveryGatewayRestore.find(
+      "mothershipLocalRecoveryGatewayAuthorityDisposition", gatewayCommit);
+  const size_t firstGatewayDelivery = localRecoveryGatewayRestore.find(
+      "installCrossClusterPrivateBGPSecret(cluster, authority, failure)", gatewayDisposition);
+  const size_t firstGatewayReadiness = localRecoveryGatewayRestore.find(
+      "waitForCrossClusterMasqueGatewayReadiness(cluster, authority, failure, nullptr, nullptr, false)",
+      firstGatewayDelivery);
+  const size_t secondGatewayDelivery = localRecoveryGatewayRestore.find(
+      "installCrossClusterPrivateBGPSecret(cluster, authority, failure)", firstGatewayReadiness + 1);
+  const size_t finalGatewayReadiness = localRecoveryGatewayRestore.find(
+      "waitForCrossClusterMasqueGatewayReadiness(cluster, authority, failure)", secondGatewayDelivery);
+  const size_t recoveredRetryRestore = localRecoveryCommand.find(
+      "restoreLocalRecoveryGatewayRuntime(cluster, failure)");
+  const size_t normalRecoveryRestore = localRecoveryCommand.find(
+      "restoreLocalRecoveryGatewayRuntime(cluster, failure)", recoveredRetryRestore + 1);
+  const size_t healthBeforeNormalRestore = localRecoveryCommand.find(
+      "awaitLocalAuthorityRecoveryClusterHealth");
+  suite.expect(!localRecoveryGatewayRestore.empty() &&
+                   localRecoveryGatewayRestore.find("loadLocalRecoveryGateways(cluster.clusterUUID, gateways, &failure)") != std::string::npos &&
+                   gatewayCommit != std::string::npos && gatewayDisposition != std::string::npos &&
+                   firstGatewayDelivery != std::string::npos && firstGatewayReadiness != std::string::npos &&
+                   secondGatewayDelivery != std::string::npos && finalGatewayReadiness != std::string::npos &&
+                   gatewayCommit < gatewayDisposition && gatewayDisposition < firstGatewayDelivery &&
+                   firstGatewayDelivery < firstGatewayReadiness && firstGatewayReadiness < secondGatewayDelivery &&
+                   secondGatewayDelivery < finalGatewayReadiness &&
+                   localRecoveryGatewayRestore.find("First restore every exact local authority") != std::string::npos &&
+                   localRecoveryGatewayRestore.find("use barriers between its bootstrap and routing stages") != std::string::npos &&
+                   localRecoveryGatewayRestore.find("for (const CrossClusterMasqueGatewayAuthority& authority : gateways)", finalGatewayReadiness + 1) == std::string::npos &&
+                   recoveredRetryRestore != std::string::npos &&
+                   localRecoveryCommand.find("pending=1 resumed=1", recoveredRetryRestore) != std::string::npos &&
+                   normalRecoveryRestore != std::string::npos && healthBeforeNormalRestore != std::string::npos &&
+                   healthBeforeNormalRestore < normalRecoveryRestore,
+               "local_runtime_recovery_bootstraps_all_exact_local_gateways_before_each_readiness_barrier");
+
+  Vector<CrossClusterMasqueGatewayAuthority> stagedGateways = {};
+  stagedGateways.resize(2);
+  Vector<uint32_t> bootstrapOrder = {}, routingOrder = {};
+  bool stagesSucceeded =
+      mothershipRunLocalRecoveryGatewayStage(stagedGateways, [&](const auto&) {
+        bootstrapOrder.push_back(uint32_t(bootstrapOrder.size())); return true;
+      }) &&
+      mothershipRunLocalRecoveryGatewayStage(stagedGateways, [&](const auto&) {
+        routingOrder.push_back(uint32_t(routingOrder.size())); return true;
+      });
+  Vector<uint32_t> failedBootstrap = {}, prohibitedRouting = {};
+  bool failedStagesSucceeded =
+      mothershipRunLocalRecoveryGatewayStage(stagedGateways, [&](const auto&) {
+        failedBootstrap.push_back(uint32_t(failedBootstrap.size())); return failedBootstrap.size() != 2;
+      }) &&
+      mothershipRunLocalRecoveryGatewayStage(stagedGateways, [&](const auto&) {
+        prohibitedRouting.push_back(uint32_t(prohibitedRouting.size())); return true;
+      });
+  suite.expect(stagesSucceeded && bootstrapOrder.size() == 2 && routingOrder.size() == 2 &&
+                   bootstrapOrder[0] == 0 && bootstrapOrder[1] == 1 &&
+                   routingOrder[0] == 0 && routingOrder[1] == 1 &&
+                   !failedStagesSucceeded && failedBootstrap.size() == 2 && prohibitedRouting.empty(),
+               "local_recovery_gateway_stage_orders_each_scope_and_blocks_later_routing_after_a_failed_bootstrap");
   suite.expect(!upgradePlanner.empty() &&
                    upgradePlanner.find("degradedLocalRecoveryAdmission") != std::string::npos &&
                    upgradePlanner.find("upgrade admission capacity report is missing commissioned-peer measurements") != std::string::npos &&

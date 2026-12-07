@@ -1450,9 +1450,44 @@ public:
     if (!prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
             projection, brainConfig.clusterUUID, machine->uuid))
     {
-      // The snapshot is atomic: malformed or overfull selection withdraws
-      // every local pair rather than retaining one stale authority.
-      projection.authorities.clear();
+      // A promoted Brain has not yet proved which retained gateway processes
+      // are still present until this Neuron uploads its inventory. A durable
+      // terminal record can therefore coexist briefly with the two active
+      // authorities, exceeding the two-authority wire snapshot cap. Send the
+      // exact durable active subset rather than an empty withdrawal: it
+      // retires an already-running withdrawn pair while retaining tokens and
+      // private BGP for both still-current gateways. Once inventory proves the
+      // terminal process absent, the normal bounded active projection is
+      // identical. All other invalid snapshots still fail closed by
+      // withdrawing local state.
+      constexpr uint8_t maximumAuthoritiesPerMachine = 2;
+      const bool transientOverfullHistory =
+          !persistedMachineInventoryUploaded.contains(machine->uuid) &&
+          projection.authorities.size() >
+              maximumAuthoritiesPerMachine &&
+          prodigyCrossClusterMasqueGatewayAuthoritiesValid(
+              projection.authorities, brainConfig.clusterUUID) &&
+          std::all_of(projection.authorities.begin(), projection.authorities.end(),
+                      [&](const auto& authority) {
+                        return authority.localMachineUUID == machine->uuid;
+                      });
+      if (transientOverfullHistory)
+      {
+        Vector<CrossClusterMasqueGatewayAuthority> active = {};
+        for (const auto& authority : projection.authorities)
+          if (authority.state == CrossClusterMasqueGatewayState::active)
+            active.push_back(authority);
+        if (active.size() <= maximumAuthoritiesPerMachine)
+          projection.authorities = std::move(active);
+        else
+          projection.authorities.clear();
+      }
+      else
+      {
+        // The snapshot is atomic: malformed or overfull selection withdraws
+        // every local pair rather than retaining one stale authority.
+        projection.authorities.clear();
+      }
     }
     if (isActiveMaster() && neuronRunsMasterBundle(machine) && masterAuthorityRuntimeStateDurable &&
         durableMasterAuthorityRuntimeStateGeneration == masterAuthorityRuntimeState.generation)
@@ -2362,6 +2397,11 @@ public:
     bytell_hash_set<uint128_t> present;
   };
   bytell_hash_map<uint128_t, ContainerRetirementInventory> containerRetirementInventoryByMachine;
+  // A missing deployment owner may be an obsolete predecessor index left by
+  // recovery.  Remember the one control generation for which we requested an
+  // inventory-only reply, so an actually live predecessor is rejected before
+  // it can be reintroduced without a canonical deployment authority.
+  bytell_hash_map<uint128_t, uint64_t> missingOwnerInventoryObservationGeneration;
   // Control loss cannot establish that a scheduled launch died. Hold its
   // canonical owner until one authenticated post-reconnect inventory can
   // either re-adopt it or ask Neuron to resolve that exact UUID.
@@ -12054,6 +12094,52 @@ public:
     return response;
   }
 
+  // A revoked pair enrollment is a durable non-resurrection fence: the
+  // transition validator retains both rows forever and rejects any later
+  // attempt to make that pair active.  Once its projection withdrawal is
+  // durable, route rows for that pair cannot be replayed or used by a peer.
+  // Only this completed pair-revocation state may release a route slot.
+  static bool cousinRouteReclaimableAfterPairRevocation(
+      const ProdigyMasterAuthorityRuntimeState& state, const CousinRouteRecord& route)
+  {
+    const auto enrollment = std::find_if(state.clusterPairEnrollments.begin(),
+        state.clusterPairEnrollments.end(), [&](const auto& value) {
+          return value.pairUUID == route.pairUUID;
+        });
+    if (enrollment == state.clusterPairEnrollments.end() ||
+        enrollment->state != ProdigyClusterPairEnrollmentState::revoked) return false;
+    const auto operation = std::find_if(state.clusterPairEnrollmentOperations.begin(),
+        state.clusterPairEnrollmentOperations.end(), [&](const auto& value) {
+          return value.pairUUID == enrollment->pairUUID &&
+              value.operationUUID == enrollment->operationUUID;
+        });
+    return operation != state.clusterPairEnrollmentOperations.end() &&
+        operation->protocolVersion >= ProdigyClusterPairEnrollmentOperation::revocationVersion &&
+        operation->revocationRequested && operation->projectionsWithdrawn;
+  }
+
+  bool incomingCousinRoutesTransitionAllowed(const ProdigyMasterAuthorityRuntimeState& incoming) const
+  {
+    for (const auto& previous : masterAuthorityRuntimeState.cousinRoutes)
+    {
+      const auto next = std::find_if(incoming.cousinRoutes.begin(), incoming.cousinRoutes.end(),
+          [&](const auto& route) { return route.routeUUID == previous.routeUUID; });
+      if (next == incoming.cousinRoutes.end())
+      {
+        if (!cousinRouteReclaimableAfterPairRevocation(incoming, previous)) return false;
+        continue;
+      }
+      if (next->operationUUID == previous.operationUUID && next->generation == previous.generation &&
+          next->priorOperationUUIDs == previous.priorOperationUUIDs && cousinRouteExactMatches(previous, *next)) continue;
+      if (!cousinRouteTransitionAllowed(previous, *next) ||
+          next->priorOperationUUIDs.size() != previous.priorOperationUUIDs.size() + 1 ||
+          !cousinRouteOperationUUIDWasUsed(*next, previous.operationUUID)) return false;
+      for (uint128_t prior : previous.priorOperationUUIDs)
+        if (!cousinRouteOperationUUIDWasUsed(*next, prior)) return false;
+    }
+    return true;
+  }
+
   bool commitCousinRoute(const ProdigyCousinRouteRequest& request,
                          ProdigyCousinRouteResponse& response)
   {
@@ -12083,6 +12169,7 @@ public:
         });
     auto existing = std::find_if(masterAuthorityRuntimeState.cousinRoutes.begin(),
         masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& value) { return value.routeUUID == route.routeUUID; });
+    const bool inserting = existing == masterAuthorityRuntimeState.cousinRoutes.end();
     const bool terminalTransition = existing != masterAuthorityRuntimeState.cousinRoutes.end() && cousinRouteTerminal(route);
     if (permission == masterAuthorityRuntimeState.localCousinServicePermissions.end() ||
         (!terminalTransition && (!localCousinServicePermissionScopeAllowsRoute(*permission, route) ||
@@ -12097,12 +12184,21 @@ public:
         enrollment->rootGeneration != route.rootGeneration || enrollment->agreedKeyEpoch != route.keyEpoch ||
         !cousinRouteMatchesCurrentDestination(route, request.localHalf)))
       return reject("cousin route endpoint, range, or pair epoch is not current");
-    if (existing == masterAuthorityRuntimeState.cousinRoutes.end())
+    auto reclaim = masterAuthorityRuntimeState.cousinRoutes.end();
+    if (inserting)
     {
       if (route.generation != 1 || route.state != CousinRouteState::active ||
-          !route.priorOperationUUIDs.empty() ||
-          masterAuthorityRuntimeState.cousinRoutes.size() >= ProdigyCousinRouteMaximumRecords)
+          !route.priorOperationUUIDs.empty())
         return reject("initial cousin route must be active generation one");
+      if (masterAuthorityRuntimeState.cousinRoutes.size() >= ProdigyCousinRouteMaximumRecords)
+      {
+        reclaim = std::find_if(masterAuthorityRuntimeState.cousinRoutes.begin(),
+            masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& candidate) {
+              return cousinRouteReclaimableAfterPairRevocation(masterAuthorityRuntimeState, candidate);
+            });
+        if (reclaim == masterAuthorityRuntimeState.cousinRoutes.end())
+          return reject("cousin route capacity reached: no durably revoked pair route is reclaimable");
+      }
     }
     else
     {
@@ -12125,7 +12221,9 @@ public:
           cousinRoutePeerRangeScopeMatches(other, route))
         return reject("cousin route peer/range is already owned by another live route");
     auto previous = masterAuthorityRuntimeState;
-    if (existing == masterAuthorityRuntimeState.cousinRoutes.end()) {
+    if (reclaim != masterAuthorityRuntimeState.cousinRoutes.end())
+      masterAuthorityRuntimeState.cousinRoutes.erase(reclaim);
+    if (inserting) {
       auto insert = masterAuthorityRuntimeState.cousinRoutes.begin();
       while (insert != masterAuthorityRuntimeState.cousinRoutes.end() && insert->routeUUID < route.routeUUID) ++insert;
       masterAuthorityRuntimeState.cousinRoutes.insert(insert, route);
@@ -14878,19 +14976,7 @@ public:
           (!cousinRouteTerminal(route) &&
            !localCousinServicePermissionScopeAllowsRoute(*permission, route))) return false;
     }
-    for (const auto& previous : masterAuthorityRuntimeState.cousinRoutes)
-    {
-      const auto next = std::find_if(incoming.cousinRoutes.begin(), incoming.cousinRoutes.end(),
-          [&](const auto& route) { return route.routeUUID == previous.routeUUID; });
-      if (next == incoming.cousinRoutes.end()) return false;
-      if (next->operationUUID == previous.operationUUID && next->generation == previous.generation &&
-          next->priorOperationUUIDs == previous.priorOperationUUIDs && cousinRouteExactMatches(previous, *next)) continue;
-      if (!cousinRouteTransitionAllowed(previous, *next) ||
-          next->priorOperationUUIDs.size() != previous.priorOperationUUIDs.size() + 1 ||
-          !cousinRouteOperationUUIDWasUsed(*next, previous.operationUUID)) return false;
-      for (uint128_t prior : previous.priorOperationUUIDs)
-        if (!cousinRouteOperationUUIDWasUsed(*next, prior)) return false;
-    }
+    if (!incomingCousinRoutesTransitionAllowed(incoming)) return false;
     for (const auto& previous : masterAuthorityRuntimeState.crossClusterMasqueGatewayAuthorities)
     {
       const auto next = std::find_if(incoming.crossClusterMasqueGatewayAuthorities.begin(),
@@ -16654,10 +16740,26 @@ public:
       return ReplicatedContainerRuntimeStateApplyResult::deferred;
     }
     if (recoveringPersistedNeuronInventory && deployment->nShardGroups == 0)
-      for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
-        if (authority.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap &&
-            prodigyStatefulServingAuthorityMatchesShard(authority, deploymentID, plan.shardGroup))
-          deployment->nShardGroups = authority.initialAllMastersSeedBootstrap.nShardGroups;
+    {
+      GlobalSingleWriterMembershipProjection membership = {};
+      if (deployment->plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter &&
+          desiredGlobalSingleWriterMembership(deploymentID, membership) &&
+          prodigyGlobalSingleWriterMembershipProjectionValid(membership) &&
+          prodigyGlobalSingleWriterLocalMember(membership, deploymentID, state.plan.uuid))
+      {
+        // Global writer membership is the durable one-shard authority. It is
+        // separate from all-masters seed authority, so the latter cannot
+        // restore this counter during a cold inventory replay.
+        deployment->nShardGroups = 1;
+      }
+      else
+      {
+        for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
+          if (authority.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap &&
+              prodigyStatefulServingAuthorityMatchesShard(authority, deploymentID, plan.shardGroup))
+            deployment->nShardGroups = authority.initialAllMastersSeedBootstrap.nShardGroups;
+      }
+    }
     // Deployment mode is immutable plan authority; an older inventory plan
     // must not turn a protected stateful listener back into a stateless view.
     plan.isStateful = deployment->plan.isStateful;
@@ -16711,6 +16813,20 @@ public:
       if (authorityDeclaredCardinality && desired != UINT32_MAX &&
           plan.nShardGroups == desired && plan.shardGroup < desired && recovered <= desired)
         deployment->nShardGroups = desired;
+    }
+    if (recoveringPersistedNeuronInventory && plan.isStateful &&
+        deployment->nShardGroups == 0 && plan.nShardGroups != 0)
+    {
+      // The runtime row is not itself cardinality authority.  A fixed
+      // all-master deployment may nevertheless restore its exact immutable
+      // plan floor after its plan was serialized by the guarded sender above.
+      // Require equality with this deployment's own stable plan calculation;
+      // never derive a target from a peer's advertised rows or shard labels.
+      const uint32_t fixedPlanFloor = deployment->stableAllMastersRuntimePlanShardGroupFloor();
+      if (fixedPlanFloor != 0 && plan.nShardGroups == fixedPlanFloor)
+      {
+        deployment->nShardGroups = fixedPlanFloor;
+      }
     }
     bool uploadedRuntimeReady = state.plan.runtimeReady && !desiredUpgraded;
     prodigyCancelWormholeRuntimeAckDeadline(container);
@@ -16852,7 +16968,16 @@ public:
     // Preserve the credential bundle that started this live container.  Fresh
     // validation belongs to launch and replay; an expired credential must not
     // make replicated runtime state uncapturable or erase its recovery record.
-    state.plan = container->generatePlan(deployment->plan, deployment->nShardGroups, &replayConfig);
+    uint32_t replayShardGroups = deployment->nShardGroups;
+    if (replayShardGroups == 0)
+    {
+      // Do not let a cold master's transiently empty indexed inventory replace
+      // a fixed, immutable all-master plan with zero groups.  This is a
+      // serialization guard only: variable plans and every topology/recovery
+      // transition remain fenced until their durable serving authority exists.
+      replayShardGroups = deployment->stableAllMastersRuntimePlanShardGroupFloor();
+    }
+    state.plan = container->generatePlan(deployment->plan, replayShardGroups, &replayConfig);
     state.runtimeLogicalCores = container->runtime_nLogicalCores;
     state.runtimeMemoryMB = container->runtime_memoryMB;
     state.runtimeStorageMB = container->runtime_storageMB;
@@ -24707,6 +24832,68 @@ public:
     }
   }
 
+  // A three-way live split has no peer-majority: each incumbent sees one
+  // conflicting claim from each of the other two members.  Registration
+  // advertisements alone therefore cannot converge it.  Reuse the qualified
+  // authority-frontier read barrier, which admits only authenticated current
+  // peers and has an existing deterministic tie rule for one durable frontier.
+  // In particular, do not resolve an unqualified/different-authority split by
+  // address or by an unauthenticated registration claim.
+  bool applyQualifiedLiveMasterConflictDecision(bool retainSelf)
+  {
+    if (retainSelf)
+    {
+      // The selected incumbent must publish its identity over the already
+      // qualified streams; the followers clear their local master state below.
+      publishLocalMasterIdentity();
+      return true;
+    }
+
+    basics_log("registration qualified-master-conflict relinquish self=%016llx%016llx\n",
+               (unsigned long long)(selfBrainUUID() >> 64),
+               (unsigned long long)selfBrainUUID());
+    forfeitMasterStatus();
+    resetMasterBrainAssignment();
+    // The normal election owner repeats the same authority-frontier barrier
+    // before selecting the remote winner.  It must not adopt a conflicting
+    // registration directly.
+    deriveMasterBrain(false);
+    return true;
+  }
+
+  bool reconcileQualifiedLiveMasterConflict(void)
+  {
+    if (!weAreMaster || !authorityElectionRequired())
+    {
+      return false;
+    }
+
+    bool conflictingClaim = false;
+    for (BrainView *peer : brains)
+    {
+      if (!peerHasFreshMasterOwnershipClaim(peer))
+      {
+        continue;
+      }
+      if (peer->existingMasterUUID != selfBrainUUID())
+      {
+        conflictingClaim = true;
+        break;
+      }
+    }
+    if (!conflictingClaim)
+    {
+      return false;
+    }
+
+    bool retainSelf = false;
+    if (!resolveAuthorityElectionFrontier(retainSelf, true))
+    {
+      return false;
+    }
+    return applyQualifiedLiveMasterConflictDecision(retainSelf);
+  }
+
   bool deferPeerArtifactReconciliation(BrainView *peer, uint64_t deploymentID, uint64_t requiredBytes)
   {
     if (peer == nullptr || peer->uuid == 0 || peerRepresentsCurrentMaster(peer) == false || peerSocketActive(peer) == false ||
@@ -24862,6 +25049,11 @@ public:
     driveCousinDiscoverySnapshots(&cousinAuthorityTurn);
     driveCousinSessions(&cousinAuthorityTurn);
     resumeStatefulTopologyRetirements();
+    // Registration can establish the conflicting claims before the first
+    // authority-frontier replies arrive. Revisit the same qualified recovery
+    // owner on the heartbeat so those replies complete a live split rather
+    // than waiting for another unrelated registration.
+    (void)reconcileQualifiedLiveMasterConflict();
     for (BrainView *peer : brains)
     {
       auto noteMasterPeerHeartbeatEligibility = [&](uint8_t state, const char *reason) -> void {
@@ -25474,6 +25666,7 @@ public:
         machine->neuron.bootstrapHardwareGeneration = 0;
         initialBootstrapReleaseStarted = false;
         restoredContainerInventoryReplayByMachine.erase(machine->uuid);
+        missingOwnerInventoryObservationGeneration.erase(machine->uuid);
         machine->stateUploadRequestPending = false;
         machine->stateUploadRequestIOGeneration = 0;
         machine->switchboardStateSyncPending = false;
@@ -25811,13 +26004,16 @@ public:
   }
 
   bool collectNeuronStateUploadBootstraps(Machine *machine, Vector<String>& serializedBootstraps,
-                                          String *failure = nullptr)
+                                          String *failure = nullptr,
+                                          bool allowMissingOwnerObservation = false,
+                                          bool *missingOwnerObserved = nullptr)
   {
     const auto reject = [failure](const char *reason) {
       if (failure != nullptr) failure->assign(reason);
       return false;
     };
     if (failure != nullptr) failure->clear();
+    if (missingOwnerObserved != nullptr) *missingOwnerObserved = false;
     serializedBootstraps.clear();
     if (machine == nullptr)
     {
@@ -25829,7 +26025,35 @@ public:
       auto deploymentIt = deployments.find(deploymentID);
       if (deploymentIt == deployments.end() || deploymentIt->second == nullptr)
       {
-        return reject("deployment owner is unavailable");
+        if (!allowMissingOwnerObservation)
+        {
+          return reject("deployment owner is unavailable");
+        }
+
+        // Never dereference an orphan index entry until it is first proven to
+        // be a still-canonical object.  The accepted inventory path owns its
+        // removal; this branch merely omits it from a request that can prove
+        // it absent.  An empty index cannot be reconciled by that path.
+        if (machineContainers.empty())
+        {
+          return reject("missing deployment owner has an empty machine index");
+        }
+        for (ContainerView *container : machineContainers)
+        {
+          bool canonical = false;
+          for (const auto& [uuid, indexed] : containers)
+          {
+            (void)uuid;
+            if (indexed == container) { canonical = true; break; }
+          }
+          if (!canonical || container == nullptr || container->machine != machine ||
+              container->deploymentID != deploymentID)
+          {
+            return reject("missing deployment owner index is not canonical");
+          }
+        }
+        if (missingOwnerObserved != nullptr) *missingOwnerObserved = true;
+        continue;
       }
 
       ApplicationDeployment *deployment = deploymentIt->second;
@@ -25865,7 +26089,31 @@ public:
           return reject("recovered stateful whitehole bindings are unavailable");
         }
         ApplicationConfig replayConfig = deployment->resourceConfigForContainer(container);
-        ContainerPlan planToReplay = container->generatePlan(deployment->plan, deployment->nShardGroups, &replayConfig);
+        GlobalSingleWriterMembershipProjection membership = {};
+        const bool globalSingleWriter =
+            deployment->plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter;
+        if (globalSingleWriter &&
+            (!desiredGlobalSingleWriterMembership(deployment->plan.config.deploymentID(), membership) ||
+             !prodigyGlobalSingleWriterMembershipProjectionValid(membership) ||
+             !prodigyGlobalSingleWriterLocalMember(
+                 membership, deployment->plan.config.deploymentID(), container->uuid)))
+        {
+          return reject("global single-writer membership is unavailable for container replay");
+        }
+        // A recovered global-writer deployment can temporarily report no
+        // scheduler target while its durable membership and container views
+        // are being re-attached.  Its validated admitted protocol has exactly
+        // one shard; do not serialize that transient zero into a bootstrap the
+        // Neuron rejects.
+        const uint32_t replayShardGroups = globalSingleWriter ? 1 : deployment->nShardGroups;
+        ContainerPlan planToReplay = container->generatePlan(deployment->plan, replayShardGroups, &replayConfig);
+        // State-upload replay owns its exact persisted membership rather than
+        // accepting a protocol-present but unbound projection from a stale
+        // scheduler view.  The Neuron decoder must reject the latter.
+        if (globalSingleWriter)
+        {
+          planToReplay.globalSingleWriterMembership = std::move(membership);
+        }
         if (planToReplay.fragment == 0)
         {
           return reject("container replay fragment is zero");
@@ -26441,6 +26689,27 @@ public:
       bootstraps = &liveBootstraps;
       bootstrapSource = "live-projection";
     }
+    else if (bootstrapFailure.equal("deployment owner is unavailable"_ctv))
+    {
+      bool observedMissingOwner = false;
+      String observationFailure = {};
+      if (collectNeuronStateUploadBootstraps(
+              machine, liveBootstraps, &observationFailure, true, &observedMissingOwner) &&
+          observedMissingOwner)
+      {
+        // The request contains only owners which remain canonical.  The
+        // missing owner is deliberately neither bootstrapped nor merged from
+        // retirement state: the Neuron reply may only prove it absent.
+        bootstraps = &liveBootstraps;
+        inventoryObservationOnly = true;
+        bootstrapSource = "missing-owner-inventory-observation";
+      }
+      else
+      {
+        bootstrapFailure = std::move(observationFailure);
+        bootstrapSource = "missing-owner-inventory-observation-rejected";
+      }
+    }
     else
     {
       bootstrapSource = "live-projection-rejected";
@@ -26484,6 +26753,14 @@ public:
                    size_t(updateSelfMachineRecoveryWitnesses.size()));
       std::fflush(stderr);
       return;
+    }
+    if (inventoryObservationOnly)
+    {
+      missingOwnerInventoryObservationGeneration.insert_or_assign(machine->uuid, machine->neuron.ioGeneration);
+    }
+    else
+    {
+      missingOwnerInventoryObservationGeneration.erase(machine->uuid);
     }
 #if PRODIGY_DEBUG
     PRODIGY_DEBUG_LOG(
@@ -40365,6 +40642,7 @@ public:
 
   static constexpr uint32_t maximumUpdateSelfPersistenceBackpressureDeferrals = 20;
   uint32_t updateSelfPersistenceBackpressureDeferrals = 0;
+  uint32_t bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
   size_t updateSelfPersistencePending = 0;
   bool updateSelfPersistenceFailed = false;
   Vector<std::function<void()>> updateSelfDurableContinuations;
@@ -46234,6 +46512,9 @@ public:
     }
     const Vector<ProdigyPersistentUpdateSelfMachineRecoveryWitness> previousWitnesses =
         updateSelfMachineRecoveryWitnesses;
+    const ProdigyMasterAuthorityRuntimeState previousRuntimeState = masterAuthorityRuntimeState;
+    const bool previousRuntimeStateDurable = masterAuthorityRuntimeStateDurable;
+    const uint64_t previousDurableGeneration = durableMasterAuthorityRuntimeStateGeneration;
     const uint128_t previousLocalMachineUUID = updateSelfLocalMachineUUID;
     const uint32_t previousLocalMachineFragment = updateSelfLocalMachineFragment;
     const bool previousLocalBundleRegistered = updateSelfLocalBundleRegistered;
@@ -46249,11 +46530,12 @@ public:
     updateSelfWorkerFailure.clear();
     const uint64_t epoch = masterAuthorityEpoch;
     const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
-    commitMasterAuthorityStateChangeAsync([this, epoch, generation, previousWitnesses,
+    commitMasterAuthorityStateChangeWithResultAsync([this, epoch, generation, previousWitnesses, previousRuntimeState,
+        previousRuntimeStateDurable, previousDurableGeneration,
         previousLocalMachineUUID, previousLocalMachineFragment, previousLocalBundleRegistered,
-        previousLocalBootstraps, completion = std::move(completion)](bool durable) mutable {
+        previousLocalBootstraps, completion = std::move(completion)](RuntimePersistenceResult result) mutable {
       if (masterAuthorityEpoch != epoch) { completion(false); return; }
-      if (!durable)
+      if (result != RuntimePersistenceResult::durable)
       {
         if (masterAuthorityRuntimeState.generation == generation)
         {
@@ -46262,18 +46544,43 @@ public:
           updateSelfLocalMachineFragment = previousLocalMachineFragment;
           updateSelfLocalBundleRegistered = previousLocalBundleRegistered;
           updateSelfLocalContainerBootstraps = previousLocalBootstraps;
+          if (result == RuntimePersistenceResult::backpressured)
+          {
+            // The writer refused admission synchronously, so nothing of this
+            // revision reached storage. Restore the exact prior authority
+            // revision and boundedly retry the same checkpoint once capacity
+            // returns; an admitted write that fails remains terminal.
+            masterAuthorityRuntimeState = previousRuntimeState;
+            masterAuthorityRuntimeStateDurable = previousRuntimeStateDurable;
+            durableMasterAuthorityRuntimeStateGeneration = previousDurableGeneration;
+            if (++bundleExecRecoveryPersistenceBackpressureDeferrals <=
+                    maximumUpdateSelfPersistenceBackpressureDeferrals)
+            {
+              PersistenceCompletion retryCompletion = completion;
+              if (deferPersistenceBackpressureContinuation(
+                    [this, epoch, completion = std::move(retryCompletion)]() mutable {
+                      if (masterAuthorityEpoch != epoch) { completion(false); return; }
+                      prepareLocalBundleExecRecoveryAsync(std::move(completion));
+                    }))
+              {
+                return;
+              }
+            }
+          }
+          bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
           updateSelfWorkerFailure.assign("bundle-exec recovery state could not be persisted"_ctv);
         }
         completion(false); return;
       }
       // Begin the exact inventory barrier only after all-machine evidence is durable.
+      bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
       recoveringPersistedNeuronInventory = true;
       persistedMachineInventoryUploaded.clear();
       persistedMachineStateUploadPlansByMachine.clear();
       persistedInventoryConfirmedAbsentContainers.clear();
       recoveredNeuronPairingsUnified = false;
       completion(true);
-    });
+    }, true);
   }
 
   // Synchronous fixture adapter. Live callers use the completion above.
@@ -47907,6 +48214,11 @@ public:
             }
           }
 
+          if (reconcileQualifiedLiveMasterConflict())
+          {
+            break;
+          }
+
           if (weAreMaster && bv->existingMasterUUID != selfBrainUUID())
           {
             // A conflicting master claim must converge through the same bounded
@@ -48070,14 +48382,17 @@ public:
               Ring::queueSend(bv);
             }
           }
-          else if (acceptAuthorityElectionFrontier(bv, nonce, generation, digest) &&
-                   noMasterYet && !weAreMaster)
+          else if (acceptAuthorityElectionFrontier(bv, nonce, generation, digest))
           {
-            if (pendingDesignatedMasterPeerKey != 0)
+            if (weAreMaster)
+            {
+              (void)reconcileQualifiedLiveMasterConflict();
+            }
+            else if (noMasterYet && pendingDesignatedMasterPeerKey != 0)
             {
               drivePendingDesignatedMasterElection("authority-frontier:pending-designated-master");
             }
-            else
+            else if (noMasterYet)
             {
               deriveMasterBrain();
             }
@@ -59954,6 +60269,39 @@ public:
               break;
             }
           }
+          const auto observation = missingOwnerInventoryObservationGeneration.find(neuron->machine->uuid);
+          if (observation != missingOwnerInventoryObservationGeneration.end() &&
+              observation->second == neuron->ioGeneration)
+          {
+            // This reply may establish only absence.  A reported predecessor
+            // without a current deployment owner is quarantined before any
+            // state-upload side effect can publish it as a runnable runtime.
+            bool orphanStillPresent = false;
+            for (const ValidatedStateUploadPlan& validated : validatedStateUploadPlans)
+            {
+              const ContainerPlan& plan = validated.plan;
+              if (plan.system.kind != SystemContainerKind::none ||
+                  prodigyFindContainerRetirementIntentInValidatedJournal(uploadRetirements, plan.uuid) != nullptr)
+              {
+                continue;
+              }
+              const auto owner = deployments.find(plan.config.deploymentID());
+              if (owner == deployments.end() || owner->second == nullptr)
+              {
+                orphanStillPresent = true;
+                break;
+              }
+            }
+            if (orphanStillPresent)
+            {
+              basics_log("brain stateUpload quarantined missing deployment owner private4=%u\n",
+                         unsigned(neuron->machine->private4));
+              neuron->machine->runtimeReady = false;
+              neuron->rBuffer.clear();
+              if (streamIsActive(neuron)) Ring::queueClose(neuron);
+              break;
+            }
+          }
 #if PRODIGY_DEBUG
           const uint64_t indexedBefore = neuron->machine ? neuron->machine->containersByDeploymentID.size() : 0u;
 #endif
@@ -59965,6 +60313,36 @@ public:
           if (hasGatewayPlans && deferCrossClusterMasqueGatewayInventory(neuron))
           {
             refreshNeuronControlHandshakeWatchdog(neuron, "state-upload-authority-pending");
+            break;
+          }
+          // Validate the complete ordinary application inventory before any
+          // accepted plan can mutate a canonical ContainerView. A later
+          // ownerless entry must not leave an earlier good entry partially
+          // applied under the same rejected observation.
+          const auto ownerless = std::find_if(
+              validatedStateUploadPlans.begin(), validatedStateUploadPlans.end(),
+              [&](const ValidatedStateUploadPlan& validated) {
+                const ContainerPlan& plan = validated.plan;
+                return plan.system.kind == SystemContainerKind::none &&
+                    prodigyFindContainerRetirementIntentInValidatedJournal(
+                        uploadRetirements, plan.uuid) == nullptr &&
+                    (deployments.find(plan.config.deploymentID()) == deployments.end() ||
+                     deployments.find(plan.config.deploymentID())->second == nullptr);
+              });
+          if (ownerless != validatedStateUploadPlans.end())
+          {
+            const ContainerPlan& plan = ownerless->plan;
+            // This authenticated process has no current owner. It cannot
+            // become runnable merely because it appeared in a Neuron
+            // inventory; only a subsequent fresh absence report may reopen
+            // the normal canonical-inventory gate.
+            basics_log("brain stateUpload quarantined ownerless container private4=%u deploymentID=%llu containerUUID=%llu\n",
+                       unsigned(neuron->machine->private4),
+                       (unsigned long long)plan.config.deploymentID(),
+                       (unsigned long long)plan.uuid);
+            neuron->machine->runtimeReady = false;
+            neuron->rBuffer.clear();
+            if (streamIsActive(neuron)) Ring::queueClose(neuron);
             break;
           }
           // This validated upload reports the complete local process set.
@@ -60007,6 +60385,7 @@ public:
             {
               continue;
             }
+            const auto deploymentIt = deployments.find(plan.config.deploymentID());
             // Keep the Neuron's allocation observation independent of the
             // durable desired configuration. A lost resource delta must remain
             // visible so the authority owner can retry it after this upload.
@@ -60142,11 +60521,6 @@ public:
               replayActivePeerPairings = true;
             }
 
-            auto deploymentIt = deployments.find(container->deploymentID);
-            if (deploymentIt == deployments.end() || deploymentIt->second == nullptr)
-            {
-              continue;
-            }
             ApplicationDeployment *deployment = deploymentIt->second;
             container->remainingSubscriberCapacity = deployment->plan.minimumSubscriberCapacity;
             deployment->traceStatefulClientDeclaration("neuron-upload-apply", container);
@@ -60445,6 +60819,7 @@ public:
             neuron->machine->stateUploadRequestPending = false;
             neuron->machine->stateUploadRequestIOGeneration = 0;
           }
+          missingOwnerInventoryObservationGeneration.erase(neuron->machine->uuid);
           if (replayMissingExactOwners)
           {
             queueNeuronStateUploadForMachine(neuron->machine);

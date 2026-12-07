@@ -4146,11 +4146,21 @@ public:
       }
     } else {
       if (expectedRevision || reason != "record not found"_ctv) { if (failure) *failure = reason; return false; }
-      MothershipApplicationPlacement legacy{};
-      if (uint16_t(state.group.deploymentID >> 48) == 10 &&
-          (loadApplicationPlacement(10,legacy,&reason) || reason != "record not found"_ctv)) {
-        if (failure) failure->assign("existing Truth writer placement must be fenced before genesis"_ctv);
-        return false;
+      if (uint16_t(state.group.deploymentID >> 48) == 10) {
+        MothershipApplicationPlacement legacy{};
+        if (loadTruthPlacement(legacy, &reason)) {
+          if (!truthRetirementOwnerRemoved(legacy, failure)) return false;
+          for (const auto site : state.sites) {
+            String identity;
+            identity.assignItoh(site);
+            MothershipProdigyCluster candidate;
+            if (site == legacy.ownerClusterUUID || !getClusterByIdentity(identity, candidate, failure) ||
+                candidate.clusterUUID != site) return false;
+          }
+        } else if (reason != "record not found"_ctv) {
+          if (failure) *failure = reason;
+          return false;
+        }
       }
     }
     Vector<MothershipGlobalSingleWriterGroup> groups;
@@ -6666,6 +6676,36 @@ public:
     return true;
   }
 
+  // Called under the placement operation lock after decoding the legacy record.
+  // Keep the cleanup receipt until both registry indexes have lost the retired identity.
+  bool truthRetirementOwnerRemoved(const MothershipApplicationPlacement& placement, String *failure)
+  {
+    if (placement.version != 4 || !placement.truthRetirementCompletedGeneration ||
+        placement.ownerClusterUUID != placement.truthRetirementOwnerClusterUUID) {
+      if (failure) failure->assign("existing Truth writer placement must be fenced before genesis"_ctv);
+      return false;
+    }
+    String oldValue, oldName, oldUUIDKey, lookupFailure;
+    oldUUIDKey.assignItoh(placement.truthRetirementOwnerClusterUUID);
+    if (db.read(clustersColumnFamily, placement.truthRetirementClusterName, oldValue, &lookupFailure)) {
+      MothershipProdigyCluster named;
+      if (!deserializeClusterValue(reinterpret_cast<const uint8_t *>(oldValue.data()), oldValue.size(), named) ||
+          named.clusterUUID == placement.truthRetirementOwnerClusterUUID) {
+        if (failure) failure->assign("retired Truth cluster record remains or is corrupt"_ctv);
+        return false;
+      }
+    } else if (lookupFailure != "record not found"_ctv) {
+      if (failure) *failure = lookupFailure;
+      return false;
+    }
+    if (db.read(clustersByUUIDColumnFamily, oldUUIDKey, oldName, &lookupFailure) ||
+        lookupFailure != "record not found"_ctv) {
+      if (failure) failure->assign("retired Truth cluster index remains"_ctv);
+      return false;
+    }
+    return true;
+  }
+
   // Mothership supplies a fresh complete registered-cluster observation before
   // first admission. No absence, deploy UUID or completed migration removes
   // this ownership. A future reassignment needs its own fenced transfer.
@@ -6697,24 +6737,7 @@ public:
             if (failure) failure->assign("retired Truth owner cannot be readmitted"_ctv);
             return false;
           }
-          String oldValue, oldName, oldUUIDKey, lookupFailure;
-          oldUUIDKey.assignItoh(placement.truthRetirementOwnerClusterUUID);
-          if (db.read(clustersColumnFamily, placement.truthRetirementClusterName, oldValue, &lookupFailure)) {
-            MothershipProdigyCluster named;
-            if (!deserializeClusterValue(reinterpret_cast<const uint8_t *>(oldValue.data()), oldValue.size(), named) ||
-                named.clusterUUID == placement.truthRetirementOwnerClusterUUID) {
-              if (failure) failure->assign("retired Truth cluster record remains or is corrupt"_ctv);
-              return false;
-            }
-          } else if (lookupFailure != "record not found"_ctv) {
-            if (failure) *failure = lookupFailure;
-            return false;
-          }
-          if (db.read(clustersByUUIDColumnFamily, oldUUIDKey, oldName, &lookupFailure) ||
-              lookupFailure != "record not found"_ctv) {
-            if (failure) failure->assign("retired Truth cluster index remains"_ctv);
-            return false;
-          }
+          if (!truthRetirementOwnerRemoved(placement, failure)) return false;
           String identity, candidateName; identity.assignItoh(clusterUUID);
           MothershipProdigyCluster candidate;
           if (!db.read(clustersByUUIDColumnFamily, identity, candidateName, failure) ||

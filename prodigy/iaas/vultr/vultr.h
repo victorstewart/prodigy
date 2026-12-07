@@ -36,6 +36,141 @@ constexpr static inline uint32_t vultrManagedVPCDeleteRetryMs = 2'000u;
 constexpr static inline uint32_t vultrMachineDeleteMaxAttempts = 30u;
 constexpr static inline uint32_t vultrMachineDeleteRetryMs = 2'000u;
 
+// Vultr tags are a flat shared namespace.  This is the exact membership shape
+// written by this provider: the `0x` plus 2..32 lowercase hexadecimal digits
+// emitted by `assignItoh` for the cluster UUID.
+// Do not remove broader `prodigy-*` values: they may be user-managed tags.
+static inline bool vultrIsProdigyClusterMembershipTag(std::string_view value)
+{
+  constexpr std::string_view prefix = "prodigy-cluster-";
+  if (value.size() < prefix.size() + 4 || value.size() > prefix.size() + 34 ||
+      value.substr(0, prefix.size()) != prefix || value[prefix.size()] != '0' ||
+      value[prefix.size() + 1] != 'x' || ((value.size() - prefix.size() - 2) & 1u) != 0 ||
+      (value[prefix.size() + 2] == '0' && value[prefix.size() + 3] == '0'))
+  {
+    return false;
+  }
+
+  for (char ch : value.substr(prefix.size() + 2))
+  {
+    if ((ch < '0' || ch > '9') && (ch < 'a' || ch > 'f'))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct VultrMachineTagReconciliation {
+  Vector<String> retainedTags = {};
+  uint32_t totalTagCount = 0;
+  uint32_t historicalProdigyClusterTagCount = 0;
+  uint32_t prodigyTagCount = 0;
+  uint32_t currentClusterTagCount = 0;
+
+  bool alreadyCanonical(void) const
+  {
+    return prodigyTagCount == 1 && currentClusterTagCount == 1 && historicalProdigyClusterTagCount == 0;
+  }
+};
+
+static inline bool vultrExtractStringMachineTags(simdjson::dom::element machine, Vector<String>& tags)
+{
+  tags.clear();
+  auto values = machine["tags"];
+  if (values.is_array() == false)
+  {
+    return false;
+  }
+  for (auto value : values.get_array())
+  {
+    std::string_view text;
+    if (value.get(text))
+    {
+      tags.clear();
+      return false;
+    }
+    String tag = {};
+    tag.assign(text.data(), text.size());
+    tags.push_back(std::move(tag));
+  }
+  return true;
+}
+
+static inline VultrMachineTagReconciliation vultrReconcileMachineTags(
+    const Vector<String>& existingTags, const String& currentClusterTag)
+{
+  VultrMachineTagReconciliation result = {};
+  for (const String& tag : existingTags)
+  {
+    ++result.totalTagCount;
+    std::string_view value(reinterpret_cast<const char *>(tag.data()), size_t(tag.size()));
+    if (value == "prodigy")
+    {
+      ++result.prodigyTagCount;
+      continue;
+    }
+    if (value == std::string_view(reinterpret_cast<const char *>(currentClusterTag.data()), size_t(currentClusterTag.size())))
+    {
+      ++result.currentClusterTagCount;
+      continue;
+    }
+    if (vultrIsProdigyClusterMembershipTag(value))
+    {
+      ++result.historicalProdigyClusterTagCount;
+      continue;
+    }
+    result.retainedTags.push_back(tag);
+  }
+  return result;
+}
+
+// Retirement may remove only one exact, canonical membership tag.  In
+// particular, another canonical tag can have been installed by a later
+// cluster adoption and must survive; all non-membership customer tags retain
+// their original multiplicities as well.  An absent retiring tag is the
+// idempotent outcome of a completed prior retirement.
+static inline bool vultrRetireMachineMembershipTag(const Vector<String>& existingTags,
+                                                    const String& retiringClusterTag,
+                                                    Vector<String>& retainedTags)
+{
+  retainedTags.clear();
+  std::string_view retiring(reinterpret_cast<const char *>(retiringClusterTag.data()), size_t(retiringClusterTag.size()));
+  if (vultrIsProdigyClusterMembershipTag(retiring) == false)
+  {
+    return false;
+  }
+  bool retiringPresent = false;
+  bool anotherMembership = false;
+  for (const String& tag : existingTags)
+  {
+    if (tag == retiringClusterTag) retiringPresent = true;
+    else if (vultrIsProdigyClusterMembershipTag(std::string_view(
+                 reinterpret_cast<const char *>(tag.data()), size_t(tag.size())))) anotherMembership = true;
+  }
+  for (const String& tag : existingTags)
+  {
+    if (tag == retiringClusterTag || (retiringPresent && !anotherMembership && tag == "prodigy"_ctv)) continue;
+    retainedTags.push_back(tag);
+  }
+  return true;
+}
+
+static inline bool vultrExactMachineTagsMatch(const Vector<String>& observedTags,
+                                               const Vector<String>& expectedTags)
+{
+  if (observedTags.size() != expectedTags.size()) return false;
+  for (const String& expected : expectedTags)
+  {
+    uint32_t expectedCount = 0;
+    uint32_t observedCount = 0;
+    for (const String& tag : expectedTags) expectedCount += (tag == expected);
+    for (const String& tag : observedTags) observedCount += (tag == expected);
+    if (expectedCount != observedCount) return false;
+  }
+  return true;
+}
+
 static inline bool vultrVerifiedResourceNotFound(MultiCurlClient::Status status, long statusCode)
 {
   return status == MultiCurlClient::Status::success && statusCode == 404;
@@ -1168,6 +1303,11 @@ private:
     return (kind == MachineConfig::MachineKind::vm) ? "instances" : "bare-metals";
   }
 
+  static const char *taggableMachineKindName(MachineConfig::MachineKind kind)
+  {
+    return (kind == MachineConfig::MachineKind::vm) ? "vm" : "bare-metal";
+  }
+
   static const char *resourceObjectKey(MachineConfig::MachineKind kind)
   {
     return (kind == MachineConfig::MachineKind::vm) ? "instance" : "bare_metal";
@@ -2043,100 +2183,88 @@ private:
     co_return false;
   }
 
+  enum class MachineTagMutation : uint8_t { reconcileCurrent, retireExact };
+
+  ProdigyHostTask<bool> mutateMachineTagsForKind(CoroutineStack *coro,
+                                                  const String& cloudID,
+                                                  MachineConfig::MachineKind kind,
+                                                  const String& clusterUUID,
+                                                  MachineTagMutation mutation,
+                                                  String& error)
+  {
+    error.clear();
+    String targetTag = {};
+    targetTag.snprintf<"prodigy-cluster-{}"_ctv>(clusterUUID);
+    if (vultrIsProdigyClusterMembershipTag(std::string_view(reinterpret_cast<const char *>(targetTag.data()), size_t(targetTag.size()))) == false)
+    {
+      error.assign("vultr cluster membership tag is invalid"_ctv); co_return false;
+    }
+    String detail = {}; MultiCurlClient::Status detailStatus = {}; long detailHTTP = 0;
+    if (co_await fetchMachineDetail(coro, cloudID, kind, detail, &detailStatus, &detailHTTP) == false)
+    {
+      error.snprintf<"vultr tag detail-get failed kind={} transport={itoa} http={itoa}"_ctv>(String(taggableMachineKindName(kind)), uint32_t(detailStatus), uint32_t(detailHTTP)); co_return false;
+    }
+    simdjson::dom::parser parser; simdjson::dom::element document = {}, machine = {};
+    Vector<String> existing = {}, wanted = {};
+    if (parser.parse(detail.c_str(), detail.size()).get(document) || extractResourceObject(document, kind, machine) == false ||
+        vultrExtractStringMachineTags(machine, existing) == false)
+    {
+      error.snprintf<"vultr tag detail-get invalid-response kind={}"_ctv>(String(taggableMachineKindName(kind))); co_return false;
+    }
+    if (mutation == MachineTagMutation::reconcileCurrent)
+    {
+      VultrMachineTagReconciliation reconciliation = vultrReconcileMachineTags(existing, targetTag);
+      for (const String& tag : reconciliation.retainedTags) wanted.push_back(tag);
+      wanted.push_back("prodigy"_ctv); wanted.push_back(targetTag);
+    }
+    else if (vultrRetireMachineMembershipTag(existing, targetTag, wanted) == false)
+    {
+      error.assign("vultr retiring cluster membership tag is invalid"_ctv); co_return false;
+    }
+    if (vultrExactMachineTagsMatch(existing, wanted)) co_return true;
+    String body = {}; body.append("{\"tags\":["_ctv);
+    for (uint32_t i = 0; i < wanted.size(); ++i) { if (i) body.append(","_ctv); prodigyAppendEscapedJSONStringLiteral(body, wanted[i]); }
+    body.append("]}"_ctv);
+    String url = {}; url.snprintf<"https://api.vultr.com/v2/{}/{}"_ctv>(String(resourcePath(kind)), cloudID);
+    VultrHttpTransport client = transport(); MultiCurlClient::Result patch = co_await client.send(coro, client.request(MultiCurlClient::Method::patch, url, &body));
+    if (VultrHttpTransport::succeeded(patch) == false)
+    {
+      const auto counts = vultrReconcileMachineTags(existing, targetTag);
+      error.snprintf<"vultr tag patch failed kind={} transport={itoa} http={itoa} tags={itoa} historicalProdigyClusterTags={itoa}"_ctv>(
+          String(taggableMachineKindName(kind)), uint32_t(patch.status), uint32_t(patch.statusCode),
+          counts.totalTagCount, counts.historicalProdigyClusterTagCount);
+      co_return false;
+    }
+    String readback = {}; MultiCurlClient::Status readbackStatus = {}; long readbackHTTP = 0;
+    if (co_await fetchMachineDetail(coro, cloudID, kind, readback, &readbackStatus, &readbackHTTP) == false)
+    {
+      error.snprintf<"vultr tag patch readback failed kind={} transport={itoa} http={itoa}"_ctv>(String(taggableMachineKindName(kind)), uint32_t(readbackStatus), uint32_t(readbackHTTP)); co_return false;
+    }
+    simdjson::dom::parser readbackParser; simdjson::dom::element readbackDocument = {}, readbackMachine = {}; Vector<String> observed = {};
+    if (readbackParser.parse(readback.c_str(), readback.size()).get(readbackDocument) || extractResourceObject(readbackDocument, kind, readbackMachine) == false ||
+        vultrExtractStringMachineTags(readbackMachine, observed) == false || !vultrExactMachineTagsMatch(observed, wanted))
+    {
+      error.snprintf<"vultr tag patch readback mismatch kind={} retained={itoa}"_ctv>(String(taggableMachineKindName(kind)), uint32_t(wanted.size())); co_return false;
+    }
+    co_return true;
+  }
+
   ProdigyHostTask<bool> ensureMachineTagsForKind(CoroutineStack *coro,
                                                  const String& cloudID,
                                                  MachineConfig::MachineKind kind,
                                                  const String& clusterUUID,
                                                  String& error)
   {
-    error.clear();
+    co_return co_await mutateMachineTagsForKind(coro, cloudID, kind, clusterUUID, MachineTagMutation::reconcileCurrent, error);
+  }
 
-    String detailResponse = {};
-    if (co_await fetchMachineDetail(coro, cloudID, kind, detailResponse) == false)
-    {
-      error.assign("vultr machine detail fetch failed"_ctv);
-      co_return false;
-    }
-
-    simdjson::dom::parser parser;
-    simdjson::dom::element doc;
-    if (parser.parse(detailResponse.c_str(), detailResponse.size()).get(doc))
-    {
-      error.assign("vultr detail parse failed"_ctv);
-      co_return false;
-    }
-
-    simdjson::dom::element dev = {};
-    if (extractResourceObject(doc, kind, dev) == false)
-    {
-      error.assign("vultr detail response missing resource object"_ctv);
-      co_return false;
-    }
-
-    String clusterTag = {};
-    clusterTag.snprintf<"prodigy-cluster-{}"_ctv>(clusterUUID);
-    std::string_view clusterTagView(reinterpret_cast<const char *>(clusterTag.data()), size_t(clusterTag.size()));
-
-    bool hasProdigyTag = hasTag(dev, "prodigy");
-    bool hasClusterTag = hasTag(dev, clusterTagView);
-    if (hasProdigyTag && hasClusterTag)
-    {
-      co_return true;
-    }
-
-    String body = {};
-    body.append("{\"tags\":["_ctv);
-
-    bool first = true;
-    if (auto tags = dev["tags"]; tags.is_array())
-    {
-      for (auto tag : tags.get_array())
-      {
-        std::string_view value;
-        if (tag.get(value))
-        {
-          continue;
-        }
-
-        if (value == "prodigy" || value == clusterTagView)
-        {
-          continue;
-        }
-
-        if (first == false)
-        {
-          body.append(","_ctv);
-        }
-
-        String tagText = {};
-        tagText.assign(value.data(), value.size());
-        prodigyAppendEscapedJSONStringLiteral(body, tagText);
-        first = false;
-      }
-    }
-
-    if (first == false)
-    {
-      body.append(","_ctv);
-    }
-    prodigyAppendEscapedJSONStringLiteral(body, "prodigy"_ctv);
-    body.append(","_ctv);
-    prodigyAppendEscapedJSONStringLiteral(body, clusterTag);
-    body.append("]}"_ctv);
-
-    String url = {};
-    url.snprintf<"https://api.vultr.com/v2/{}/{}"_ctv>(String(resourcePath(kind)), cloudID);
-
-    VultrHttpTransport client = transport();
-    MultiCurlClient::Result response = co_await client.send(
-        coro, client.request(MultiCurlClient::Method::patch, url, &body));
-    if (VultrHttpTransport::succeeded(response) == false)
-    {
-      error.assign("vultr tag update failed"_ctv);
-      co_return false;
-    }
-
-    co_return true;
+  ProdigyHostTask<bool> clearMachineMembershipTagForKind(CoroutineStack *coro,
+                                                          const String& cloudID,
+                                                          MachineConfig::MachineKind kind,
+                                                          const String& clusterUUID,
+                                                          String& error)
+  {
+    co_return co_await mutateMachineTagsForKind(coro, cloudID, kind, clusterUUID, MachineTagMutation::retireExact, error);
   }
 
   bool appendCreateImageFields(const MachineConfig& config, String& body, String& error)
@@ -3439,6 +3567,7 @@ public:
       co_return;
     }
 
+    String failures = {};
     for (MachineConfig::MachineKind kind : {MachineConfig::MachineKind::bareMetal, MachineConfig::MachineKind::vm})
     {
       String kindFailure = {};
@@ -3446,8 +3575,34 @@ public:
       {
         co_return;
       }
+      if (failures.size() > 0)
+      {
+        failures.append("; "_ctv);
+      }
+      failures.append(kindFailure);
     }
 
-    error.assign("vultr failed to update machine tags"_ctv);
+    error.snprintf<"vultr machine tag update failed: {}"_ctv>(failures);
+  }
+
+  void clearProdigyMachineTags(CoroutineStack *coro,
+                               const String& clusterUUID,
+                               const String& cloudID,
+                               String& error) override
+  {
+    error.clear();
+    if (cloudID.empty() || clusterUUID.empty())
+    {
+      error.assign("vultr retiring machine cloudID and clusterUUID required"_ctv);
+      co_return;
+    }
+    // Retirement-side Mothership authorization is explicitly VM-only.  Do
+    // not fall through to bare metal or try a second provider resource kind.
+    String kindFailure = {};
+    if (co_await clearMachineMembershipTagForKind(
+            coro, cloudID, MachineConfig::MachineKind::vm, clusterUUID, kindFailure) == false)
+    {
+      error.snprintf<"vultr machine tag retirement failed: {}"_ctv>(kindFailure);
+    }
   }
 };

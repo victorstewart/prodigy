@@ -916,6 +916,9 @@ class ProdigyBrain : public Brain {
   // full. Keep one retry request; its eventual submission rebuilds the latest
   // runtime state instead of retaining every rejected snapshot.
   bool ordinaryRuntimeSnapshotBackpressureRetryQueued = false;
+#ifdef PRODIGY_RUNTIME_PERSISTENCE_UNIT
+  uint32_t persistentSnapshotBuildCount = 0;
+#endif
   struct ExecPersistenceState { bool prepared = false, durable = false, closed = false; String failure; };
   std::shared_ptr<ExecPersistenceState> execPersistence = std::make_shared<ExecPersistenceState>();
 
@@ -1108,6 +1111,9 @@ public:
       const ClusterTopology *topologyOverride = nullptr,
       const BrainConfig *brainConfigOverride = nullptr)
   {
+#ifdef PRODIGY_RUNTIME_PERSISTENCE_UNIT
+    ++persistentSnapshotBuildCount;
+#endif
     prodigyRuntimeTrace(
         "prodigy persist snapshot-build-begin topologyOverride=%d havePersistedBrainSnapshot=%d bootTopology=%zu machines=%zu brains=%zu\n",
         int(topologyOverride != nullptr),
@@ -1745,6 +1751,11 @@ public:
   ProdigyBrain(ProdigyHostControlNetwork& network, std::shared_ptr<ProdigyPersistentStateWriter> writer)
       : hostControlNetwork(network), persistentWriter(std::move(writer)), runtimePersistenceStarted(true)
   {}
+
+  uint32_t testPersistentSnapshotBuildCount() const
+  {
+    return persistentSnapshotBuildCount;
+  }
 #endif
 
   explicit ProdigyBrain(ProdigyHostControlNetwork& hostControlNetwork)

@@ -470,6 +470,20 @@ public:
     (void)cloudID;
     error.clear();
   }
+  // Retirement is deliberately distinct from machine destruction: adopted
+  // provider machines remain allocated and may retain unrelated provider tags.
+  // Implementations must first prove that cloudID still carries clusterUUID's
+  // canonical membership tag before patching the exact provider machine.
+  virtual void clearProdigyMachineTags(CoroutineStack *coro,
+                                       const String& clusterUUID,
+                                       const String& cloudID,
+                                       String& error)
+  {
+    (void)coro;
+    (void)clusterUUID;
+    (void)cloudID;
+    error.assign("provider membership tag cleanup is not implemented"_ctv);
+  }
   virtual void prepareProviderElasticAddress(CoroutineStack *coro,
                                              const ProviderElasticAddressRequest& request,
                                              uint128_t transactionNonce,

@@ -7,6 +7,9 @@
 #include <memory>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <map>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 static inline bool prodigyCousinSessionObservedSourceMatches(const sockaddr_storage& observed, socklen_t length,
@@ -116,21 +119,48 @@ public:
   }
 };
 
+struct ProdigyCousinSessionClientTestAccess;
 class ProdigyCousinSessionClient {
+  friend struct ProdigyCousinSessionClientTestAccess;
   struct State {
     uint128_t containerUUID = 0;
     std::vector<std::shared_ptr<ProdigyCousinSessionLease>> leases;
-    // Terminal identities live for this authenticated local owner's lifetime.
-    // Never evict one and accidentally make an old generation-1 install fresh.
-    std::vector<uint128_t> retiredSessions;
-    bool retiredCapacityExhausted = false;
+    // Route-bound identities are exact tombstones until their authenticated
+    // absolute expiry.  When bounded storage fills, retain a conservative
+    // admission barrier until every dropped identity has become stale.
+    struct UUIDHash { size_t operator()(uint128_t value) const { return size_t(value) ^ size_t(value >> 64); } };
+    static constexpr size_t maximumRetiredSessions = size_t(1) << 20;
+    std::unordered_map<uint128_t, int64_t, UUIDHash> retiredSessions;
+    std::map<int64_t, std::vector<uint128_t>> retiredExpiryBatches;
+    // Records without a route-bound expiry use the historical bounded exact
+    // tombstone policy: an absent expiry must never make a replay fresh.
+    std::unordered_set<uint128_t, UUIDHash> legacyRetiredSessions;
+    bool legacyRetiredCapacityExhausted = false;
+    int64_t retirementNowFloorMs = 0;
+    int64_t retiredCapacityBarrierUntilMs = 0;
+    void advanceRetirements(int64_t now)
+    {
+      retirementNowFloorMs = std::max(retirementNowFloorMs, now);
+      auto batch = retiredExpiryBatches.begin();
+      while (batch != retiredExpiryBatches.end() && batch->first <= retirementNowFloorMs) {
+        for (uint128_t session : batch->second) retiredSessions.erase(session);
+        batch = retiredExpiryBatches.erase(batch);
+      }
+      if (retiredCapacityBarrierUntilMs <= retirementNowFloorMs) retiredCapacityBarrierUntilMs = 0;
+    }
     bool retired(uint128_t session) const
-    { return std::find(retiredSessions.begin(), retiredSessions.end(), session) != retiredSessions.end(); }
-    void retire(uint128_t session)
+    { return retiredSessions.contains(session) || legacyRetiredSessions.contains(session); }
+    void retire(uint128_t session, int64_t expiresAtMs)
     {
       if (retired(session)) return;
-      if (retiredSessions.size() >= ProdigyCousinSessionMaximumRecords * 16) { retiredCapacityExhausted = true; return; }
-      retiredSessions.push_back(session);
+      if (expiresAtMs == 0) {
+        if (legacyRetiredSessions.size() >= ProdigyCousinSessionMaximumRecords * 16) legacyRetiredCapacityExhausted = true;
+        else legacyRetiredSessions.insert(session);
+        return;
+      }
+      if (expiresAtMs <= retirementNowFloorMs) return;
+      if (retiredSessions.size() >= maximumRetiredSessions) { retiredCapacityBarrierUntilMs = std::max(retiredCapacityBarrierUntilMs, expiresAtMs); return; }
+      retiredSessions.emplace(session, expiresAtMs); retiredExpiryBatches[expiresAtMs].push_back(session);
     }
     ~State() { for (auto& lease : leases) lease->revoke(); }
   };
@@ -171,11 +201,12 @@ public:
 
   void expire()
   {
+    state->advanceRetirements(Time::now<TimeResolution::ms>());
     std::vector<uint128_t> expired;
     for (auto it = state->leases.begin(); it != state->leases.end();) {
       if ((*it)->current()) { ++it; continue; }
       expired.push_back((*it)->command.session.sessionUUID);
-      state->retire((*it)->command.session.sessionUUID);
+      state->retire((*it)->command.session.sessionUUID, (*it)->command.session.route.authorizedRoute.expiresAtMs);
       (*it)->revoke(); it = state->leases.erase(it);
     }
     for (auto session : expired) if (onSessionClosed) onSessionClosed(session);
@@ -185,6 +216,9 @@ public:
     if (!prodigyCousinSessionLocalCommandValid(command) || state->containerUUID == 0) return false;
     if (command.kind == ProdigyCousinSessionLocalKind::reject) return true;
     const auto& session = command.session;
+    state->advanceRetirements(Time::now<TimeResolution::ms>());
+    if (command.kind != ProdigyCousinSessionLocalKind::revoke && session.route.authorizedRoute.expiresAtMs != 0 &&
+        session.route.authorizedRoute.expiresAtMs <= state->retirementNowFloorMs) return false;
     if ((command.localHalf == CousinRouteHalf::source ? session.sourceContainerUUID :
          session.destination.containerUUID) != state->containerUUID) return false;
     expire();
@@ -192,10 +226,10 @@ public:
       return lease->command.session.sessionUUID == session.sessionUUID;
     });
     if (command.kind == ProdigyCousinSessionLocalKind::revoke) {
-      if (found == state->leases.end()) { state->retire(session.sessionUUID); return true; }
+      if (found == state->leases.end()) { state->retire(session.sessionUUID, session.route.authorizedRoute.expiresAtMs); return true; }
       if ((*found)->command.localHalf != command.localHalf || command.leaseGeneration != (*found)->command.leaseGeneration ||
           !prodigyCousinSessionExact((*found)->command.session, session)) return false;
-      state->retire(session.sessionUUID);
+      state->retire(session.sessionUUID, session.route.authorizedRoute.expiresAtMs);
       (*found)->revoke(); state->leases.erase(found);
       if (onSessionClosed) onSessionClosed(session.sessionUUID);
       return true;
@@ -214,7 +248,8 @@ public:
       return true;
     }
     if (command.kind == ProdigyCousinSessionLocalKind::renew || command.leaseGeneration != 1 ||
-        state->leases.size() >= ProdigyCousinSessionMaximumRecords || state->retiredCapacityExhausted || state->retired(session.sessionUUID)) return false;
+        state->leases.size() >= ProdigyCousinSessionMaximumRecords || state->legacyRetiredCapacityExhausted ||
+        state->retiredCapacityBarrierUntilMs > state->retirementNowFloorMs || state->retired(session.sessionUUID)) return false;
     if (command.localHalf == CousinRouteHalf::source) {
       for (const auto& lease : state->leases)
         if (lease->command.localHalf == CousinRouteHalf::source &&
