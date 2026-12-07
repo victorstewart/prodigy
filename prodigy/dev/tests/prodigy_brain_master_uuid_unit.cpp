@@ -137,6 +137,8 @@ public:
   Vector<PersistenceCompletion> pendingRuntimeStatePersistence;
   uint32_t updateSelfPersistenceBackpressureResponses = 0;
   bool rejectUpdateSelfPersistenceAdmission = false;
+  uint32_t updateSelfPersistenceWakeRegistrations = 0;
+  std::function<void(bool)> deferredUpdateSelfPersistenceWake = {};
 
   void enableMachineRetirementAuthority(void)
   {
@@ -689,6 +691,19 @@ public:
       return UpdateSelfPersistenceAdmission::backpressured;
     }
     return UpdateSelfPersistenceAdmission::admitted;
+  }
+
+  bool deferUpdateSelfPersistenceBackpressureContinuation(std::function<void(bool)> continuation) override
+  {
+    if (!continuation || deferredUpdateSelfPersistenceWake) return false;
+    ++updateSelfPersistenceWakeRegistrations;
+    deferredUpdateSelfPersistenceWake = std::move(continuation);
+    return true;
+  }
+
+  void fireUpdateSelfPersistenceWake(bool available)
+  {
+    if (deferredUpdateSelfPersistenceWake) deferredUpdateSelfPersistenceWake(available);
   }
 
   void checkMetroReachabilityForMasterFailover(bool& connectedMajority, bool& reachableSwitchMajority) override
@@ -2784,6 +2799,43 @@ int main(void)
     ::unlink(socketPath.c_str());
     ::rmdir(socketDirectory);
   };
+
+  // A backpressured progress snapshot is one coalesced durable batch. A
+  // second state change while its ArtifactIO wait is pending must contribute
+  // only a continuation, not another pending receipt that the one wake cannot
+  // retire.
+  {
+    TestBrain brain = {};
+    brain.updateSelfPersistenceBackpressureResponses = 1;
+    uint32_t durableContinuations = 0;
+    brain.persistUpdateSelfProgress([&] { ++durableContinuations; });
+    brain.persistUpdateSelfProgress([&] { ++durableContinuations; });
+    suite.expect(brain.updateSelfPersistenceWakeRegistrations == 1 && brain.persistCalls == 0,
+                 "update_self_persistence_backpressure_coalesces_one_waiting_batch");
+    brain.fireUpdateSelfPersistenceWake(true);
+    suite.expect(brain.persistCalls == 1 && durableContinuations == 2,
+                 "update_self_persistence_backpressure_wake_persists_one_batch_before_continuations");
+  }
+
+  // Authority loss claims the waiting batch exactly once. The old ArtifactIO
+  // callback can still arrive, but its ticket cannot complete the new owner
+  // or underflow the retired batch.
+  {
+    TestBrain brain = {};
+    brain.updateSelfPersistenceBackpressureResponses = 1;
+    uint32_t durableContinuations = 0;
+    brain.persistUpdateSelfProgress([&] { ++durableContinuations; });
+    brain.advanceMasterAuthorityEpoch();
+    brain.runBrainPeerHeartbeatTick();
+    suite.expect(brain.updateSelfPersistenceFailed && brain.updateSelfPersistencePending == 0 &&
+                     brain.persistCalls == 0 && durableContinuations == 0,
+                 "update_self_persistence_epoch_loss_fences_waiting_batch_before_command");
+    brain.fireUpdateSelfPersistenceWake(true);
+    suite.expect(brain.updateSelfPersistenceFailed && brain.updateSelfPersistencePending == 0 &&
+                     brain.persistCalls == 0 && durableContinuations == 0 &&
+                     brain.updateSelfPersistenceWakeRegistrations == 1,
+                 "update_self_persistence_late_wake_cannot_complete_fenced_batch_twice");
+  }
 
   auto runCollapsedUnstartedSuccessorFixture = [&]() {
     withUniqueMothershipSocket("spin_application_collapses_unmaterialized_middle_deployment_socket_dir_created", [&] {

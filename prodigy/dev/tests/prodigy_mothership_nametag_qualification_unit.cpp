@@ -163,6 +163,96 @@ static MothershipNametagAllMastersRecord allMastersRecord()
   return record;
 }
 
+static void setNametagDatabaseRoles(DeploymentPlan& plan)
+{
+  const uint16_t app = plan.config.applicationID;
+  const bool truth = app == MeshRegistry::Truth::applicationID;
+  plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(app, 1);
+  plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
+  plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, truth ? 4 : 3);
+  plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, truth ? 3 : 4);
+  plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
+}
+
+static void nametagCanonicalDeploymentPlans()
+{
+  DeploymentPlan plan = {};
+  plan.isStateful = true;
+  plan.config.type = ApplicationType::stateful;
+  plan.config.versionID = 1;
+  plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  for (uint16_t app : {MeshRegistry::Hot::applicationID, MeshRegistry::Cold::applicationID,
+                       MeshRegistry::Radar::applicationID, MeshRegistry::Pulse::applicationID}) {
+    plan.config.applicationID = app;
+    setNametagDatabaseRoles(plan);
+    const bool graph = app == MeshRegistry::Radar::applicationID || app == MeshRegistry::Pulse::applicationID;
+    plan.stateful.neverShard = graph;
+    assert(prodigyNametagCurrentDatabasePlanValid(plan));
+    plan.stateful.neverShard = !graph;
+    assert(!prodigyNametagDatabaseShardingModeValid(plan) && !prodigyNametagCurrentDatabasePlanValid(plan));
+    plan.stateful.neverShard = graph;
+    plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+    assert(!prodigyNametagCurrentDatabasePlanValid(plan));
+    plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    plan.advertisements.emplace_back(prodigyRuntimeStatefulServicePrefix(app, 1),
+        ContainerState::scheduled, ContainerState::destroying, 80);
+    assert(!prodigyNametagCurrentDatabasePlanValid(plan));
+    plan.advertisements.clear();
+  }
+  plan.config.applicationID = MeshRegistry::Truth::applicationID;
+  setNametagDatabaseRoles(plan);
+  plan.stateful.neverShard = false;
+  assert(!prodigyNametagDatabaseShardingModeValid(plan));
+  plan.stateful.neverShard = true;
+  assert(prodigyNametagDatabaseShardingModeValid(plan) && !prodigyNametagCurrentDatabasePlanValid(plan));
+  plan.stateful.writerMode = StatefulWriterMode::globalSingleWriter;
+  assert(prodigyNametagCurrentDatabasePlanValid(plan));
+  std::swap(plan.stateful.seedingPrefix, plan.stateful.cousinPrefix);
+  assert(!prodigyNametagCurrentDatabasePlanValid(plan));
+  std::swap(plan.stateful.seedingPrefix, plan.stateful.cousinPrefix);
+  plan.isStateful = false;
+  assert(!prodigyNametagCurrentDatabasePlanValid(plan));
+
+  DeploymentPlan app6 = {};
+  app6.config.applicationID = MeshRegistry::Nametag::applicationID;
+  app6.config.type = ApplicationType::stateless;
+  app6.config.versionID = 1;
+  constexpr uint64_t clients[] = {MeshRegistry::Hot::clients, MeshRegistry::Cold::clients, MeshRegistry::Radar::clients,
+      MeshRegistry::Pulse::clients, MeshRegistry::Truth::clients};
+  for (const uint64_t service : clients)
+    app6.subscriptions.emplace_back(service, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any);
+  for (const uint64_t service : {MeshRegistry::Hot::siblings, MeshRegistry::Hot::seeding, MeshRegistry::Hot::sharding,
+                                 MeshRegistry::Hot::cousins})
+    app6.subscriptions.emplace_back(service, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all);
+  DeploymentIdentityReport report = {};
+  report.applicationID = app6.config.applicationID;
+  report.deploymentID = app6.config.deploymentID();
+  const auto observed = [&](DeploymentPlan candidate) {
+    report.normalizedDeploymentPlan.clear();
+    assert(BitseryEngine::serialize(report.normalizedDeploymentPlan, candidate));
+    assert(prodigyComputeSHA256Hex(report.normalizedDeploymentPlan, report.canonicalPlanSHA256));
+    return mothershipNametagCanonicalPlanObserved(report);
+  };
+  assert(prodigyNametagDatabaseClientSubscriptionsValid(app6) && observed(app6));
+  for (uint32_t i = 0; i < std::size(clients); ++i) {
+    auto wrong = app6;
+    wrong.subscriptions[i].nature = SubscriptionNature::all;
+    assert(!prodigyNametagDatabaseClientSubscriptionsValid(wrong) && !observed(wrong));
+    wrong.subscriptions[i].service = MeshServices::constrainPrefixToGroup(clients[i], 0);
+    assert(!prodigyNametagDatabaseClientSubscriptionsValid(wrong) && !observed(wrong));
+    wrong.subscriptions[i].nature = SubscriptionNature::any;
+    assert(prodigyNametagDatabaseClientSubscriptionsValid(wrong) && !observed(wrong));
+    wrong = app6; wrong.subscriptions[i].startAt = ContainerState::destroying;
+    assert(!observed(wrong));
+    wrong = app6; wrong.subscriptions[i].stopAt = ContainerState::healthy;
+    assert(!observed(wrong));
+    wrong = app6; wrong.subscriptions[i].service = MeshRegistry::Hot::siblings;
+    assert(!observed(wrong));
+    wrong = app6; wrong.subscriptions.push_back(app6.subscriptions[i]);
+    assert(!observed(wrong));
+  }
+}
+
 static std::string hex128(uint128_t value)
 {
   String text;
@@ -610,6 +700,20 @@ static void replayWorkloadRoutingContract()
   session.sourceContainerUUID = 9; session.destinationContainerUUID = 10; session.sessionUUID = 11;
   session.sessionGeneration = session.routeGeneration = session.sourcePermissionAuthorityGeneration = 1;
   assert(prodigyNametagQualificationReplayValid(installed));
+  for (uint32_t slot = 0; slot < nStatefulServiceGroupSlots; ++slot)
+    assert(statefulServiceGroupOwnerForSlot(uint16_t(slot), 1) == 0);
+  auto oneShard = installed;
+  oneShard.protocolVersion = oneShard.singleShardVersion;
+  assert(prodigyNametagQualificationReplayWorkloadName(oneShard.runUUID, oneShard.store, 0,
+      oneShard.workloadName, oneShard.hotShardGroups()));
+  assert(prodigyNametagQualificationReplayValid(oneShard));
+  String encodedReplay;
+  ProdigyNametagQualificationReplay decodedReplay;
+  assert(BitseryEngine::serialize(encodedReplay, oneShard) &&
+      BitseryEngine::deserializeSafe(encodedReplay, decodedReplay) &&
+      prodigyNametagQualificationReplayValid(decodedReplay) && decodedReplay.protocolVersion == oneShard.singleShardVersion);
+  ++oneShard.shardGroup;
+  assert(!prodigyNametagQualificationReplayValid(oneShard));
   auto release = installed; release.stage = ProdigyNametagQualificationReplayStage::release;
   assert(prodigyNametagQualificationReplayExpiredReleaseMatches(release, installed, true, 4, 4, 1001));
   assert(!prodigyNametagQualificationReplayExpiredReleaseMatches(release, installed, false, 4, 4, 1001));
@@ -988,6 +1092,7 @@ int main(int argc, char **argv)
 {
   if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--stateful-reseed-only")
     return testStatefulReseedRegistry(argc == 3 ? argv[2] : nullptr);
+  nametagCanonicalDeploymentPlans();
   {
     ProdigyNametagQualificationMachineBoot request = {};
     request.runUUID = 1; request.challengeUUID = 2; request.clusterUUID = 3; request.machineUUID = 4;
@@ -1053,6 +1158,20 @@ int main(int argc, char **argv)
   std::filesystem::remove_all(root);
   String path(root.c_str());
   auto registry = std::make_unique<MothershipClusterRegistry>(path);
+  const auto writeHistoricalFixture = [&](const String& column, const String& prefix, uint128_t operation, auto value) {
+    String key, id, bytes, failure;
+    id.assignItoh(operation);
+    key.append(prefix);
+    key.append(id);
+    assert(!id.empty() && key.size() == prefix.size() + id.size());
+    assert(BitseryEngine::serialize(bytes, value));
+    registry.reset();
+    {
+      TidesDB raw(path, TidesDB::Durability::full);
+      assert(raw.write(column, key, bytes, &failure));
+    }
+    registry = std::make_unique<MothershipClusterRegistry>(path);
+  };
   const auto *genericAdapter = mothershipNametagQualificationAdapter("nametagChaosSequentialUserKeyWrites");
   assert(genericAdapter);
   const auto& adapter = *genericAdapter;
@@ -1590,6 +1709,17 @@ int main(int argc, char **argv)
   radarRecoveryJSON.replace(repairStart, hotRepair.size() + coldRepair.size(),
       "{\"applicationID\":5,\"plan\":\"@/task/radar.json\",\"artifact\":\"/task/radar.blob\"}");
   assert(parsesAllMastersPreparation(radarRecoveryJSON));
+  auto singleShardRecoveryJSON = recoveryJSON;
+  singleShardRecoveryJSON.replace(singleShardRecoveryJSON.find("prepare.v5"), std::strlen("prepare.v5"), "prepare.v8");
+  assert(parsesAllMastersPreparation(singleShardRecoveryJSON));
+  auto singleShardRadarJSON = radarRecoveryJSON;
+  singleShardRadarJSON.replace(singleShardRadarJSON.find("prepare.v6"), std::strlen("prepare.v6"), "prepare.v9");
+  assert(parsesAllMastersPreparation(singleShardRadarJSON));
+  auto singleShardSeedJSON = sourceCutJSON;
+  singleShardSeedJSON.replace(singleShardSeedJSON.find("prepare.v3"), std::strlen("prepare.v3"), "prepare.v7");
+  assert(!parsesAllMastersPreparation(singleShardSeedJSON));
+  singleShardSeedJSON.insert(singleShardSeedJSON.size() - 1, ",\"seedRoutes\":[]");
+  assert(parsesAllMastersPreparation(singleShardSeedJSON));
   auto radarRepairExtra = radarRecoveryJSON;
   radarRepairExtra.replace(radarRepairExtra.find("\"artifact\":\"/task/radar.blob\"}"),
       std::strlen("\"artifact\":\"/task/radar.blob\"}"),
@@ -1682,7 +1812,8 @@ int main(int argc, char **argv)
   assert(!registry->persistNametagQualificationIntent(adapter, intent, recordedIntent, resumed, &failure));
   assert(!registry->recordNametagQualificationReceipt(adapter, receipt, recordedReceipt, resumed, &failure));
 
-  assert(registry->persistNametagAllMasters(allMasters, recordedAllMasters, resumed, &failure) && !resumed);
+  assert(!registry->persistNametagAllMasters(allMasters, recordedAllMasters, resumed, &failure));
+  writeHistoricalFixture("nametag_all_masters"_ctv, String{}, allMasters.intent.operationUUID, allMasters);
   assert(registry->loadNametagAllMasters(allMasters.intent.operationUUID, recordedAllMasters, &failure));
   assert(registry->persistNametagAllMasters(allMasters, recordedAllMasters, resumed, &failure) && resumed);
   {
@@ -1890,7 +2021,8 @@ int main(int argc, char **argv)
   }
   assert(mothershipNametagAllMastersRecordValid(cuts));
   MothershipNametagAllMastersRecord checkpoint;
-  assert(registry->persistNametagAllMasters(cuts, checkpoint, resumed, &failure) && !resumed);
+  assert(!registry->persistNametagAllMasters(cuts, checkpoint, resumed, &failure));
+  writeHistoricalFixture("nametag_all_masters"_ctv, String{}, cuts.intent.operationUUID, cuts);
   assert(registry->updateNametagAllMastersSourceCut(cuts.intent.operationUUID, 0, true, nullptr, checkpoint, &failure));
   assert(!registry->updateNametagAllMastersSourceCut(cuts.intent.operationUUID, 0, true, nullptr, checkpoint, &failure));
   assert(registry->loadNametagAllMasters(cuts.intent.operationUUID, checkpoint, &failure));
@@ -2077,6 +2209,80 @@ int main(int argc, char **argv)
   invalidPlacement = placementIntent; invalidPlacement.plans[0].successorDeploymentID = invalidPlacement.plans[0].previousDeploymentID;
   assert(!mothershipNametagSeedSuccessorPlacementIntentValid(invalidPlacement, readyRecord));
   assert(successor.targets.size() == 24 && mothershipNametagSeedSuccessorValid(successor, readyRecord, successorReports));
+  {
+    auto single = readyRecord;
+    single.intent.protocolVersion = single.intent.singleShardSeedVersion;
+    single.intent.seedRoutes.clear();
+    single.sourceCuts.clear();
+    for (const auto& route : readyRecord.intent.seedRoutes)
+      if (!route.shardGroup) single.intent.seedRoutes.push_back(route);
+    for (auto cut : readyRecord.sourceCuts) {
+      if (cut.request.shardGroup) continue;
+      cut.request.nShardGroups = cut.proof.nShardGroups = 1;
+      single.sourceCuts.push_back(std::move(cut));
+    }
+    assert(single.intent.seedRoutes.size() == 8 && single.sourceCuts.size() == 4);
+    auto missingRoute = single.intent; missingRoute.seedRoutes.pop_back();
+    assert(!mothershipNametagAllMastersIntentValid(missingRoute));
+    auto wrongGroup = single.intent; wrongGroup.seedRoutes.front().shardGroup = 1;
+    assert(!mothershipNametagAllMastersIntentValid(wrongGroup));
+    auto duplicateCut = single; duplicateCut.sourceCuts.back() = duplicateCut.sourceCuts.front();
+    duplicateCut.seedPlacements.clear();
+    duplicateCut.phase = MothershipNametagAllMastersRecord::Phase::sourceCutsPreparing;
+    assert(!mothershipNametagAllMastersRecordValid(duplicateCut));
+    assert(!mothershipNametagSourceCutPlacementsSynthesize(single, cutReports[0], cutReports[1],
+        cutReports[2], cutReports[3], digest('f')));
+    Vector<DeploymentIdentityReport> singleReports[4];
+    for (uint32_t store = 0; store < 4; ++store) {
+      for (auto report : cutReports[store]) {
+        report.nShardGroups = 1;
+        while (report.statefulRuntimeCohort.size() > 3) report.statefulRuntimeCohort.pop_back();
+        singleReports[store].push_back(std::move(report));
+      }
+    }
+    assert(mothershipNametagSourceCutPlacementsSynthesize(single, singleReports[0], singleReports[1],
+        singleReports[2], singleReports[3], digest('f')));
+    assert(single.seedPlacements.size() == 24 && mothershipNametagAllMastersRecordValid(single));
+    String singleBytes;
+    MothershipNametagAllMastersRecord decodedSingle;
+    assert(BitseryEngine::serialize(singleBytes, single) && BitseryEngine::deserializeSafe(singleBytes, decodedSingle) &&
+        mothershipNametagAllMastersRecordValid(decodedSingle));
+    assert(decodedSingle.intent.protocolVersion == single.intent.singleShardSeedVersion &&
+        decodedSingle.sourceCuts.size() == 4 && decodedSingle.seedPlacements.size() == 24);
+    auto modernSuccessor = successor;
+    modernSuccessor.targets.clear();
+    modernSuccessor.sourceCuts.clear();
+    modernSuccessor.heldTargetIndex = UINT32_MAX;
+    for (auto cut : successor.sourceCuts) {
+      if (cut.request.shardGroup) continue;
+      cut.request.nShardGroups = cut.proof.nShardGroups = 1;
+      modernSuccessor.sourceCuts.push_back(std::move(cut));
+    }
+    for (auto target : successor.targets) {
+      const auto& old = readyRecord.seedPlacements[target.predecessorIndex];
+      if (old.shardGroup) continue;
+      const auto row = std::find_if(single.seedPlacements.begin(), single.seedPlacements.end(), [&](const auto& value) {
+        return value.site == old.site && value.applicationID == old.applicationID &&
+            value.targetContainerUUID == old.targetContainerUUID;
+      });
+      assert(row != single.seedPlacements.end());
+      target.predecessorIndex = uint32_t(std::distance(single.seedPlacements.begin(), row));
+      if (old.storeKind == DeploymentIdentityStoreKind::kv && modernSuccessor.heldTargetIndex == UINT32_MAX)
+        modernSuccessor.heldTargetIndex = modernSuccessor.targets.size();
+      modernSuccessor.targets.push_back(std::move(target));
+    }
+    auto modernReports = successorReports;
+    for (auto& report : modernReports) {
+      report.nShardGroups = 1;
+      while (report.statefulRuntimeCohort.size() > 3) report.statefulRuntimeCohort.pop_back();
+    }
+    assert(modernSuccessor.targets.size() == 12 &&
+        mothershipNametagSeedSuccessorValid(modernSuccessor, decodedSingle, modernReports));
+    assert(!mothershipNametagSeedSuccessorValid(modernSuccessor, decodedSingle, successorReports));
+    assert(!mothershipNametagSeedSuccessorValid(modernSuccessor, readyRecord, modernReports));
+    modernSuccessor.sourceCutReleaseDispatchedMask = 0x10;
+    assert(!mothershipNametagSeedSuccessorValid(modernSuccessor, decodedSingle, modernReports));
+  }
   String successorBytes; auto successorCopy = successor; MothershipNametagSeedSuccessor decodedSuccessor = {};
   assert(BitseryEngine::serialize(successorBytes, successorCopy) && BitseryEngine::deserializeSafe(successorBytes, decodedSuccessor) &&
       mothershipNametagSeedSuccessorValid(decodedSuccessor, readyRecord, successorReports));
@@ -2466,10 +2672,28 @@ int main(int argc, char **argv)
   {
     TidesDB raw(repairPath, TidesDB::Durability::full); String key, op;
     key.assignItoh(rootRecord.intent.operationUUID); assert(raw.write("nametag_all_masters"_ctv, key, rootBytes, &failure));
-    key.assign("seed-successor-head:"_ctv); op.assignItoh(rootRecord.intent.operationUUID); key.append(op);
-    assert(raw.write("nametag_all_masters"_ctv, key, repairBytes, &failure));
     key.assign("nametagChaosSeedInterruptionResume/"_ctv); op.assignItoh(qualification.runUUID); key.append(op);
     assert(raw.write("nametag_qualification_intents"_ctv, key, qualificationBytes, &failure));
+  }
+  {
+    MothershipClusterRegistry durable(repairPath);
+    bool resumedRepair = false;
+    assert(!durable.persistNametagSeedSuccessorPlacementIntent(repair, resumedRepair, &failure) && !resumedRepair);
+    assert(failure == "seed successor retry requires its exact durable head"_ctv);
+    MothershipNametagAllMastersRecord loaded;
+    uint128_t latest = 0; String latestHash;
+    assert(durable.loadNametagAllMastersCurrentView(rootRecord.intent.operationUUID, loaded, latest, latestHash, &failure) &&
+        latest == 0 && latestHash.empty());
+    MothershipNametagSeedSuccessorPlacementIntent absent;
+    assert(!durable.loadNametagSeedSuccessorPlacementIntent(repair.operationUUID, absent, &failure));
+    assert(!durable.installNametagSeedSuccessorRoutePlan(repair.operationUUID, plannedPlacement.routePlan, &failure));
+    MothershipNametagSeedSuccessor noAuthority; String authorityDigest; bool found = false;
+    assert(durable.loadCompletedNametagSeedSuccessor(repair.operationUUID, noAuthority, authorityDigest, found, &failure) && !found);
+  }
+  {
+    TidesDB raw(repairPath, TidesDB::Durability::full); String key, op;
+    key.assign("seed-successor-head:"_ctv); op.assignItoh(rootRecord.intent.operationUUID); key.append(op);
+    assert(raw.write("nametag_all_masters"_ctv, key, repairBytes, &failure));
   }
   {
     MothershipClusterRegistry durable(repairPath); bool resumedRepair = false;
@@ -3389,6 +3613,26 @@ int main(int argc, char **argv)
   baselineEnvelope.direction = ProdigyNametagSourceBaselineDirection::receipt;
   baselineEnvelope.command = baseline; baselineEnvelope.receipt = baselineReceipt;
   assert(prodigyNametagSourceBaselineEnvelopeValid(baselineEnvelope));
+  auto singleBaseline = baselineEnvelope;
+  singleBaseline.command.protocolVersion = baseline.singleShardVersion;
+  assert(!prodigyNametagSourceBaselineEnvelopeValid(singleBaseline));
+  singleBaseline.receipt.protocolVersion = baseline.singleShardVersion;
+  assert(!prodigyNametagSourceBaselineEnvelopeValid(singleBaseline));
+  singleBaseline.receipt.storeDigests.clear();
+  for (const auto& row : baselineReceipt.storeDigests)
+    if (!row.shardGroup) singleBaseline.receipt.storeDigests.push_back(row);
+  assert(singleBaseline.receipt.storeDigests.size() == 5 && prodigyNametagSourceBaselineEnvelopeValid(singleBaseline));
+  MothershipNametagSourceBaselineRecord singleBaselineRecord;
+  singleBaselineRecord.command = singleBaseline.command;
+  singleBaselineRecord.receipt = singleBaseline.receipt;
+  String singleBaselineBytes;
+  MothershipNametagSourceBaselineRecord decodedSingleBaseline;
+  assert(mothershipNametagSourceBaselineRecordValid(singleBaselineRecord) &&
+      BitseryEngine::serialize(singleBaselineBytes, singleBaselineRecord) &&
+      BitseryEngine::deserializeSafe(singleBaselineBytes, decodedSingleBaseline) &&
+      mothershipNametagSourceBaselineRecordValid(decodedSingleBaseline));
+  ++decodedSingleBaseline.receipt.storeDigests.front().shardGroup;
+  assert(!mothershipNametagSourceBaselineRecordValid(decodedSingleBaseline));
   // Query is a direction change, not permission to alter the durable tuple.
   auto baselineQuery = baseline; baselineQuery.action = ProdigyNametagSourceBaselineAction::query;
   assert(prodigyNametagSourceBaselineCommandSameOperation(baseline, baselineQuery));
@@ -3405,7 +3649,8 @@ int main(int argc, char **argv)
   assert(!prodigyNametagSourceBaselineEnvelopeValid(baselineEnvelope));
   MothershipNametagSourceBaselineIntent baselineIntent = {}; baselineIntent.ewrClusterName.assign("task-ewr"_ctv); baselineIntent.deadlineSeconds = 60;
   baselineIntent.command = baseline; MothershipNametagSourceBaselineIntent recordedBaselineIntent = {};
-  assert(registry->persistNametagSourceBaselineIntent(baselineIntent, recordedBaselineIntent, resumed, &failure) && !resumed);
+  assert(!registry->persistNametagSourceBaselineIntent(baselineIntent, recordedBaselineIntent, resumed, &failure));
+  writeHistoricalFixture("nametag_source_baseline_intents"_ctv, String{}, baseline.operationUUID, baselineIntent);
   assert(registry->persistNametagSourceBaselineIntent(baselineIntent, recordedBaselineIntent, resumed, &failure) && resumed);
   auto replayConflict = baselineIntent; replayConflict.command.deadlineAtMilliseconds++;
   assert(!registry->persistNametagSourceBaselineIntent(replayConflict, recordedBaselineIntent, resumed, &failure));
@@ -3457,15 +3702,23 @@ int main(int argc, char **argv)
   }
   assert(mothershipNametagInitialSeedRecordValid(initial));
   auto wrongInitialBaseline = initial; wrongInitialBaseline.baselineReceiptSHA256 = digest('f');
-  assert(!registry->persistNametagInitialSeed(wrongInitialBaseline, resumed, &failure));
-  assert(registry->persistNametagInitialSeed(initial, resumed, &failure) && !resumed);
+  assert(!registry->persistNametagInitialSeed(wrongInitialBaseline, resumed, &failure) && !resumed);
+  assert(!registry->persistNametagInitialSeed(initial, resumed, &failure) && !resumed &&
+      failure == "new Nametag remote bootstrap requires a single-shard intent"_ctv);
+  MothershipNametagInitialSeedRecord loadedInitial = {};
+  assert(!registry->loadNametagInitialSeed(initial.operationUUID, loadedInitial, &failure) &&
+      failure == "record not found"_ctv);
+  writeHistoricalFixture("nametag_all_masters"_ctv, "initial-seed-bootstrap:"_ctv, initial.operationUUID, initial);
+  assert(registry->loadNametagInitialSeed(initial.operationUUID, loadedInitial, &failure));
+  String intendedInitialBytes, loadedInitialBytes;
+  assert(BitseryEngine::serialize(intendedInitialBytes, initial) &&
+      BitseryEngine::serialize(loadedInitialBytes, loadedInitial) && loadedInitialBytes == intendedInitialBytes);
   assert(registry->persistNametagInitialSeed(initial, resumed, &failure) && resumed);
   assert(!registry->updateNametagInitialSeedProgress(initial.operationUUID, 0, true, &failure));
   assert(!registry->updateNametagInitialSeedProgress(initial.operationUUID, 8, false, &failure));
   assert(registry->updateNametagInitialSeedProgress(initial.operationUUID, 0, false, &failure));
   assert(registry->updateNametagInitialSeedProgress(initial.operationUUID, 0, false, &failure));
   assert(registry->updateNametagInitialSeedProgress(initial.operationUUID, 0, true, &failure));
-  MothershipNametagInitialSeedRecord loadedInitial = {};
   assert(registry->loadNametagInitialSeed(initial.operationUUID, loadedInitial, &failure));
   assert(loadedInitial.dispatchMask == 1 && loadedInitial.completedMask == 1);
   assert(registry->persistNametagInitialSeed(initial, resumed, &failure) && resumed);
@@ -3477,7 +3730,11 @@ int main(int argc, char **argv)
   assert(BitseryEngine::serialize(changedInitial.plans[0].normalizedPlan, changedPlan));
   assert(prodigyComputeSHA256Hex(changedInitial.plans[0].normalizedPlan, changedInitial.plans[0].planSHA256));
   assert(mothershipNametagInitialSeedRecordValid(changedInitial));
-  assert(!registry->persistNametagInitialSeed(changedInitial, resumed, &failure));
+  String beforeConflict, afterConflict;
+  assert(BitseryEngine::serialize(beforeConflict, loadedInitial));
+  assert(!registry->persistNametagInitialSeed(changedInitial, resumed, &failure) && !resumed);
+  assert(registry->loadNametagInitialSeed(initial.operationUUID, loadedInitial, &failure) &&
+      BitseryEngine::serialize(afterConflict, loadedInitial) && afterConflict == beforeConflict);
 
   // An expired cut can only lead to one hash-linked management run. Its
   // native operation remains the exact immutable remote bootstrap identity.
@@ -3487,7 +3744,8 @@ int main(int argc, char **argv)
     bootstrap.intentBytes.clear();
     assert(BitseryEngine::serialize(bootstrap.intentBytes, rootIntent));
     assert(prodigyComputeSHA256Hex(bootstrap.intentBytes, bootstrap.intentSHA256));
-    assert(registry->persistNametagInitialSeed(bootstrap, resumed, &failure) && !resumed);
+    assert(!registry->persistNametagInitialSeed(bootstrap, resumed, &failure));
+    writeHistoricalFixture("nametag_all_masters"_ctv, "initial-seed-bootstrap:"_ctv, bootstrap.operationUUID, bootstrap);
     auto expired = cuts; expired.intent = rootIntent;
     const auto expiredAt = Time::now<TimeResolution::ms>() - 1;
     for (auto& item : expired.sourceCuts) {
@@ -3499,7 +3757,8 @@ int main(int argc, char **argv)
     auto digestOf = [](auto value) { String bytes, hash; assert(BitseryEngine::serialize(bytes, value));
       assert(prodigyComputeSHA256Hex(bytes, hash)); return hash; };
     expired.requestSHA256 = digestOf(expired.intent);
-    assert(registry->persistNametagAllMasters(expired, checkpoint, resumed, &failure) && !resumed);
+    assert(!registry->persistNametagAllMasters(expired, checkpoint, resumed, &failure));
+    writeHistoricalFixture("nametag_all_masters"_ctv, String{}, expired.intent.operationUUID, expired);
     auto recovery = rootIntent; recovery.protocolVersion = recovery.expiredCutRecoveryVersion;
     recovery.operationUUID = 0xa115; recovery.sourceBaselineOperationUUID = 0xa116;
     recovery.predecessorOperationUUID = rootIntent.operationUUID;
@@ -3601,6 +3860,87 @@ int main(int argc, char **argv)
            BitseryEngine::deserializeSafe(radarRecoveryBytes, decodedRadarRecovery));
     assert(mothershipNametagAllMastersIntentValid(decodedRadarRecovery) && digestOf(decodedRadarRecovery) == digestOf(radarRecovery));
     assert(mothershipNametagExpiredCutRecoveryMatches(radarRecovery, expired, bootstrap, expiredAt + 1));
+    {
+      auto modernExpired = expired;
+      modernExpired.intent.protocolVersion = modernExpired.intent.singleShardSeedVersion;
+      modernExpired.intent.operationUUID = 0xa124;
+      modernExpired.intent.seedRoutes.clear(); modernExpired.sourceCuts.clear();
+      for (const auto& route : expired.intent.seedRoutes)
+        if (!route.shardGroup) modernExpired.intent.seedRoutes.push_back(route);
+      for (auto cut : expired.sourceCuts) {
+        if (cut.request.shardGroup) continue;
+        cut.request.operationUUID = modernExpired.intent.operationUUID;
+        cut.request.nShardGroups = 1;
+        modernExpired.sourceCuts.push_back(std::move(cut));
+      }
+      auto modernBootstrap = bootstrap;
+      modernBootstrap.operationUUID = modernExpired.intent.operationUUID;
+      modernBootstrap.dispatchMask = modernBootstrap.completedMask = 0;
+      for (auto& item : modernBootstrap.plans) {
+        DeploymentPlan plan;
+        assert(BitseryEngine::deserializeSafe(item.normalizedPlan, plan));
+        item.nShardGroups = 1;
+        plan.stateful.neverShard = mothershipNametagAllMastersStoreKind(item.applicationID) == DeploymentIdentityStoreKind::graph;
+        setNametagDatabaseRoles(plan);
+        item.normalizedPlan.clear(); assert(BitseryEngine::serialize(item.normalizedPlan, plan));
+        item.planSHA256 = digestOf(plan);
+      }
+      const auto bindBootstrap = [&] {
+        modernBootstrap.intentBytes.clear();
+        assert(BitseryEngine::serialize(modernBootstrap.intentBytes, modernExpired.intent));
+        modernBootstrap.intentSHA256 = digestOf(modernExpired.intent);
+        assert(mothershipNametagInitialSeedRecordValid(modernBootstrap));
+      };
+      bindBootstrap();
+      assert(!registry->persistNametagInitialSeed(modernBootstrap, resumed, &failure));
+      auto modernBaseline = singleBaselineRecord;
+      modernBaseline.command.operationUUID = modernBaseline.receipt.operationUUID = 0xa125;
+      auto modernBaselineIntent = baselineIntent;
+      modernBaselineIntent.command = modernBaseline.command;
+      MothershipNametagSourceBaselineIntent modernRecordedIntent;
+      MothershipNametagSourceBaselineRecord modernRecordedBaseline;
+      assert(registry->persistNametagSourceBaselineIntent(modernBaselineIntent, modernRecordedIntent, resumed, &failure) && !resumed);
+      assert(registry->recordNametagSourceBaseline(modernBaseline, modernRecordedBaseline, resumed, &failure) && !resumed);
+      modernExpired.intent.sourceBaselineOperationUUID = modernBootstrap.baselineOperationUUID = modernBaseline.command.operationUUID;
+      modernBootstrap.baselineReceiptSHA256 = digestOf(modernBaseline.receipt);
+      bindBootstrap();
+      assert(registry->persistNametagInitialSeed(modernBootstrap, resumed, &failure) && !resumed);
+      assert(registry->persistNametagInitialSeed(modernBootstrap, resumed, &failure) && resumed);
+      for (uint32_t i = 0; i < modernBootstrap.plans.size(); ++i) {
+        assert(registry->updateNametagInitialSeedProgress(modernBootstrap.operationUUID, i, false, &failure));
+        assert(registry->updateNametagInitialSeedProgress(modernBootstrap.operationUUID, i, true, &failure));
+      }
+      assert(registry->loadNametagInitialSeed(modernBootstrap.operationUUID, modernBootstrap, &failure));
+      modernExpired.requestSHA256 = digestOf(modernExpired.intent);
+      assert(registry->persistNametagAllMasters(modernExpired, checkpoint, resumed, &failure) && !resumed);
+      auto modernRecovery = recovery;
+      modernRecovery.protocolVersion = modernRecovery.singleShardExpiredCutRecoveryVersion;
+      modernRecovery.operationUUID = 0xa126;
+      modernRecovery.predecessorOperationUUID = modernExpired.intent.operationUUID;
+      modernRecovery.predecessorRecordSHA256 = digestOf(modernExpired);
+      modernRecovery.initialSeedRecordSHA256 = digestOf(modernBootstrap);
+      modernRecovery.predecessorBaselineSHA256 = digestOf(modernBaseline);
+      modernRecovery.seedRoutes = modernExpired.intent.seedRoutes;
+      assert(!mothershipNametagAllMastersIntentValid(modernRecovery));
+      for (auto& plan : modernRecovery.sourceRepairPlans) {
+        auto& report = plan.predecessor;
+        report.nShardGroups = 1;
+        report.nTarget = report.nDeployed = report.nHealthy = 3;
+        while (report.statefulRuntimeCohort.size() > 3) report.statefulRuntimeCohort.pop_back();
+        DeploymentPlan before, next;
+        assert(BitseryEngine::deserializeSafe(report.normalizedDeploymentPlan, before));
+        assert(BitseryEngine::deserializeSafe(plan.normalizedPlan, next));
+        setNametagDatabaseRoles(before); setNametagDatabaseRoles(next);
+        report.normalizedDeploymentPlan.clear(); plan.normalizedPlan.clear();
+        assert(BitseryEngine::serialize(report.normalizedDeploymentPlan, before));
+        assert(BitseryEngine::serialize(plan.normalizedPlan, next));
+        report.canonicalPlanSHA256 = digestOf(before); plan.planSHA256 = digestOf(next);
+      }
+      assert(mothershipNametagExpiredCutRecoveryMatches(modernRecovery, modernExpired, modernBootstrap, expiredAt + 1));
+      assert(!mothershipNametagExpiredCutRecoveryMatches(modernRecovery, expired, bootstrap, expiredAt + 1));
+      assert(registry->persistNametagExpiredCutRecoveryPreparation(modernRecovery, resumed, &failure) && !resumed);
+      assert(registry->persistNametagExpiredCutRecoveryPreparation(modernRecovery, resumed, &failure) && resumed);
+    }
     auto radarUnboundSource = radarRecovery; ++radarUnboundSource.sourceRepairPlans[0].predecessor.statefulRuntimeCohort[0].containerUUID;
     assert(!mothershipNametagExpiredCutRecoveryMatches(radarUnboundSource, expired, bootstrap, expiredAt + 1));
     auto radarSourceUnrelatedChanged = radarRecovery; ++radarSourceUnrelatedChanged.sites[0].hotDeploymentID;
@@ -3625,7 +3965,8 @@ int main(int argc, char **argv)
     assert(!mothershipNametagExpiredCutRecoveryMatches(wrongApp, expired, bootstrap, expiredAt + 1));
     auto wrongHash = recovery; wrongHash.predecessorRecordSHA256 = digest('f');
     assert(!registry->persistNametagExpiredCutRecoveryPreparation(wrongHash, resumed, &failure));
-    assert(registry->persistNametagExpiredCutRecoveryPreparation(recovery, resumed, &failure) && !resumed);
+    assert(!registry->persistNametagExpiredCutRecoveryPreparation(recovery, resumed, &failure));
+    writeHistoricalFixture("nametag_all_masters"_ctv, "expired-cut-successor:"_ctv, recovery.predecessorOperationUUID, recovery);
     assert(registry->persistNametagExpiredCutRecoveryPreparation(recovery, resumed, &failure) && resumed);
     auto second = recovery; ++second.operationUUID;
     assert(!registry->persistNametagExpiredCutRecoveryPreparation(second, resumed, &failure));
@@ -3697,8 +4038,13 @@ int main(int argc, char **argv)
     freshBaseline.command.coldDeploymentID = recovery.sites[0].coldDeploymentID;
     freshBaseline.receipt.operationUUID = freshBaseline.command.operationUUID;
     MothershipNametagSourceBaselineRecord storedFresh;
+    assert(!registry->recordNametagSourceBaseline(freshBaseline, storedFresh, resumed, &failure));
+    auto freshBaselineIntent = baselineIntent; freshBaselineIntent.command = freshBaseline.command;
+    writeHistoricalFixture("nametag_source_baseline_intents"_ctv, String{},
+        freshBaseline.command.operationUUID, freshBaselineIntent);
     assert(registry->recordNametagSourceBaseline(freshBaseline, storedFresh, resumed, &failure));
-    assert(registry->persistNametagAllMasters(run, checkpoint, resumed, &failure) && !resumed);
+    assert(!registry->persistNametagAllMasters(run, checkpoint, resumed, &failure));
+    writeHistoricalFixture("nametag_all_masters"_ctv, String{}, run.intent.operationUUID, run);
     auto retry = run; for (auto& cut : retry.sourceCuts) ++cut.request.requestUUID;
     assert(registry->persistNametagAllMasters(retry, checkpoint, resumed, &failure) && resumed);
     assert(checkpoint.sourceCuts[0].request.requestUUID == run.sourceCuts[0].request.requestUUID);

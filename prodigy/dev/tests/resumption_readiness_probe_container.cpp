@@ -207,15 +207,45 @@ socklen_t sockaddrLength(const sockaddr_storage& address)
   return sizeof(sockaddr_storage);
 }
 
+void configureProbePicoquicPath(picoquic_quic_t *quic, sa_family_t family)
+{
+  if (family != AF_INET6) return;
+  // Keep fixture datagrams within the IPv6 minimum MTU through the overlay.
+  picoquic_set_default_pmtud_policy(quic, picoquic_pmtud_blocked);
+  picoquic_set_mtu_max(quic, 1280);
+}
+
 bool setNonBlocking(int fd)
 {
   int flags = fcntl(fd, F_GETFL, 0);
   return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
-int openUdpSocket(uint16_t port, std::string& failure)
+sockaddr_storage udpAddress(const IPAddress& address, uint16_t port)
 {
-  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  sockaddr_storage result = {};
+  if (address.is6)
+  {
+    sockaddr_in6 ipv6 = {};
+    ipv6.sin6_family = AF_INET6;
+    ipv6.sin6_port = htons(port);
+    std::memcpy(&ipv6.sin6_addr, address.v6, sizeof(ipv6.sin6_addr));
+    std::memcpy(&result, &ipv6, sizeof(ipv6));
+  }
+  else
+  {
+    sockaddr_in ipv4 = {};
+    ipv4.sin_family = AF_INET;
+    ipv4.sin_port = htons(port);
+    ipv4.sin_addr.s_addr = address.v4;
+    std::memcpy(&result, &ipv4, sizeof(ipv4));
+  }
+  return result;
+}
+
+int openUdpSocket(sa_family_t family, uint16_t port, std::string& failure)
+{
+  int fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (fd < 0)
   {
     failure = "udp_socket_failed";
@@ -224,11 +254,10 @@ int openUdpSocket(uint16_t port, std::string& failure)
 
   int enableReuse = 1;
   (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enableReuse, sizeof(enableReuse));
-  sockaddr_in bindAddress = {};
-  bindAddress.sin_family = AF_INET;
-  bindAddress.sin_addr.s_addr = htonl(INADDR_ANY);
-  bindAddress.sin_port = htons(port);
-  if (bind(fd, reinterpret_cast<const sockaddr *>(&bindAddress), sizeof(bindAddress)) != 0 ||
+  IPAddress any = {};
+  any.is6 = family == AF_INET6;
+  const auto bindAddress = udpAddress(any, port);
+  if (bind(fd, reinterpret_cast<const sockaddr *>(&bindAddress), sockaddrLength(bindAddress)) != 0 ||
       setNonBlocking(fd) == false)
   {
     failure = "udp_bind_failed";
@@ -239,7 +268,7 @@ int openUdpSocket(uint16_t port, std::string& failure)
   return fd;
 }
 
-void renderQuicCidHex(const ProdigyQuicCID& cid, std::string& output)
+void renderQuicCidHex(const auto& cid, std::string& output)
 {
   constexpr static char digits[] = "0123456789abcdef";
 
@@ -392,7 +421,14 @@ bool runPicoquicUdpLoop(
           sendErrno != EWOULDBLOCK &&
           sendErrno != EINTR)
       {
-        failure = "udp_send_failed";
+        char destination[INET6_ADDRSTRLEN] = {};
+        if (to.ss_family == AF_INET6)
+          (void)inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6&>(to).sin6_addr,
+                          destination, sizeof(destination));
+        else if (to.ss_family == AF_INET)
+          (void)inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in&>(to).sin_addr,
+                          destination, sizeof(destination));
+        failure = "udp_send_failed to " + std::string(destination) + ": " + std::strerror(sendErrno);
         return false;
       }
     }
@@ -452,10 +488,12 @@ private:
   bool quicCidGeneratorReady = false;
 
   struct QuicConnectionState {
+    struct Stream {
+      uint64_t receivedBytes = 0;
+      bool finished = false;
+    };
     bool canRespond = false;
-    bool responded = false;
-    uint64_t receivedBytes = 0;
-    uint64_t streamID = 0;
+    bytell_hash_map<uint64_t, Stream> streams;
   };
 
   bytell_hash_map<picoquic_cnx_t *, QuicConnectionState> quicConnections;
@@ -734,9 +772,9 @@ private:
       failure = "picoquic_wormhole_missing_cid_key_state";
       return false;
     }
-    if (wormhole.externalAddress.is6 || wormhole.externalPort == 0)
+    if (wormhole.externalAddress.isNull() || wormhole.externalPort == 0)
     {
-      failure = "picoquic_wormhole_must_be_ipv4";
+      failure = "picoquic_wormhole_address_missing";
       return false;
     }
     if (neuronHub->parameters.private6.network.is6 == false)
@@ -747,11 +785,6 @@ private:
 
     uint8_t containerID[5] = {};
     memcpy(containerID, neuronHub->parameters.private6.network.v6 + 11, sizeof(containerID));
-
-    sockaddr_in destination = {};
-    destination.sin_family = AF_INET;
-    destination.sin_port = htons(wormhole.externalPort);
-    memcpy(&destination.sin_addr.s_addr, &wormhole.externalAddress.v4, sizeof(destination.sin_addr.s_addr));
 
     const uint8_t activeKeyIndex = wormhole.quicCidKeyState.activeKeyIndex & 0x01;
     uint8_t key[16] = {};
@@ -766,21 +799,23 @@ private:
     OPENSSL_cleanse(key, sizeof(key));
 
     memcpy(quicCidContainerID, containerID, sizeof(quicCidContainerID));
-    memcpy(&quicCidDestination, &destination, sizeof(destination));
+    quicCidDestination = udpAddress(wormhole.externalAddress, wormhole.externalPort);
     quicCidGeneratorReady = true;
 
-    ProdigyQuicCID cid = generatePicoquicRoutingCid();
-    if (cid.id_len == 0)
+    for (unsigned int probe = 0; probe < 3; ++probe)
     {
-      quicCidGeneratorReady = false;
-      failure = "picoquic_cid_generation_failed";
-      return false;
+      ProdigyQuicCID cid = generatePicoquicRoutingCid();
+      if (cid.id_len == 0)
+      {
+        quicCidGeneratorReady = false;
+        failure = "picoquic_cid_generation_failed";
+        return false;
+      }
+      std::string cidHex;
+      renderQuicCidHex(cid, cidHex);
+      appendEvidence("probe.quic.cid", cidHex.c_str());
+      basics_log("probe.quic.cid %s\n", cidHex.c_str());
     }
-
-    std::string cidHex;
-    renderQuicCidHex(cid, cidHex);
-    appendEvidence("probe.quic.cid", cidHex.c_str());
-    basics_log("probe.quic.cid %s\n", cidHex.c_str());
     return true;
   }
 
@@ -965,11 +1000,9 @@ private:
       case picoquic_callback_stream_data:
       case picoquic_callback_stream_fin:
         {
-          if (length > 0)
-          {
-            state.streamID = streamID;
-            state.receivedBytes += length;
-          }
+          auto& stream = state.streams[streamID];
+          stream.receivedBytes += length;
+          stream.finished = event == picoquic_callback_stream_fin;
         }
         break;
       case picoquic_callback_close:
@@ -992,8 +1025,14 @@ private:
       state.canRespond = true;
     }
 
-    if (state.canRespond && state.receivedBytes > 0 && state.responded == false)
+    if (!state.canRespond) return 0;
+    for (auto stream = state.streams.begin(); stream != state.streams.end();)
     {
+      if (!stream->second.finished || !stream->second.receivedBytes)
+      {
+        ++stream;
+        continue;
+      }
       const bool resumed = picoquic_tls_is_psk_handshake(cnx) != 0;
       const char *kind = resumed ? "resumed" : "full";
       char detail[320] = {};
@@ -1001,7 +1040,7 @@ private:
                     sizeof(detail),
                     "%s bytes=%llu pid=%d sni=%.*s alpn=%.*s",
                     kind,
-                    (unsigned long long)state.receivedBytes,
+                    (unsigned long long)stream->second.receivedBytes,
                     int(getpid()),
                     int(quicSni.size()),
                     reinterpret_cast<const char *>(quicSni.data()),
@@ -1015,7 +1054,7 @@ private:
       response += "\n";
       if (picoquic_add_to_stream(
               cnx,
-              state.streamID,
+              stream->first,
               reinterpret_cast<const uint8_t *>(response.data()),
               response.size(),
               1) != 0)
@@ -1023,7 +1062,7 @@ private:
         basics_log("probe.quic.response_fail\n");
         return -1;
       }
-      state.responded = true;
+      stream = state.streams.erase(stream);
     }
 
     return 0;
@@ -1082,6 +1121,7 @@ private:
       ticketKey.clear();
       return;
     }
+    configureProbePicoquicPath(quic, quicCidDestination.ss_family);
     if (picoquic_set_default_connection_id_length(quic, QUIC_CID_LEN) != 0)
     {
       picoquic_free(quic);
@@ -1089,7 +1129,7 @@ private:
       return;
     }
 
-    int fd = openUdpSocket(quicContainerPort, failure);
+    int fd = openUdpSocket(quicCidDestination.ss_family, quicContainerPort, failure);
     if (fd >= 0)
     {
       char detail[256] = {};
@@ -1279,6 +1319,9 @@ struct PicoquicClientContext {
   std::string ticketPath;
   std::string postReadyPayload;
   std::string received;
+  uint64_t streamID = kQuicStreamID;
+  bool responseFinished = false;
+  bool closed = false;
   bool sentPostReadyPayload = false;
 };
 
@@ -1326,10 +1369,16 @@ static int picoquicClientCallback(
       break;
     case picoquic_callback_stream_data:
     case picoquic_callback_stream_fin:
-      if (bytes != nullptr && length > 0)
+      if (streamID == context->streamID)
       {
-        context->received.append(reinterpret_cast<const char *>(bytes), length);
+        if (bytes && length) context->received.append(reinterpret_cast<const char *>(bytes), length);
+        if (event == picoquic_callback_stream_fin) context->responseFinished = true;
       }
+      break;
+    case picoquic_callback_close:
+    case picoquic_callback_application_close:
+    case picoquic_callback_stateless_reset:
+      context->closed = true;
       break;
     default:
       break;
@@ -1338,11 +1387,82 @@ static int picoquicClientCallback(
   return 0;
 }
 
+static bool runHeldPicoquicClient(PicoquicClientContext& context, int fd,
+                                  const char *readyPath, const char *stopPath, std::string& failure)
+{
+  constexpr uint64_t sampleIntervalUs = 100'000;
+  constexpr uint64_t replyDeadlineUs = 2'000'000;
+  uint64_t deadline = picoquic_current_time() + 30'000'000;
+  uint64_t nextRequest = 0;
+  bool failed = false;
+  bool finalRequest = false;
+  bool passed = false;
+  uint64_t replies = 0;
+  std::string initialCID;
+  std::string diagnostic;
+  const bool loopResult = runPicoquicUdpLoop(context.quic, fd, 180'000'000, [&]() {
+    const auto fail = [&](const char *reason) {
+      diagnostic = reason;
+      failed = true;
+      return true;
+    };
+    const uint64_t now = picoquic_current_time();
+    if (context.closed) return fail("original QUIC connection closed");
+    if (now >= deadline) return fail("original QUIC stream reply timed out");
+    if (!context.responseFinished || picoquic_get_cnx_state(context.connection) != picoquic_state_ready)
+      return false;
+
+    if (context.received != "quic-ok full\n") return fail("unexpected QUIC stream reply");
+    if (now < nextRequest) return false;
+    std::string connectionCID, destinationCID;
+    renderQuicCidHex(picoquic_get_initial_cnxid(context.connection), connectionCID);
+    renderQuicCidHex(picoquic_get_remote_cnxid(context.connection), destinationCID);
+    if (destinationCID.size() != QUIC_CID_LEN * 2u) return fail("QUIC routing CID was unavailable");
+    const char *alpn = picoquic_tls_get_negotiated_alpn(context.connection);
+    if (!alpn || std::strcmp(alpn, "h3") != 0 || picoquic_tls_is_psk_handshake(context.connection) != 0)
+      return fail("certificate-authenticated QUIC was not negotiated");
+    if (replies == 0)
+    {
+      initialCID = connectionCID;
+      FILE *ready = std::fopen(readyPath, "wx");
+      if (!ready) return fail("could not publish initial QUIC connection readiness");
+      std::fprintf(ready, "%s %s\n", connectionCID.c_str(), destinationCID.c_str());
+      if (std::fclose(ready) != 0) return fail("could not close QUIC readiness file");
+    }
+    if (connectionCID != initialCID) return fail("QUIC connection identity changed");
+    ++replies;
+    std::printf("quic-held-reply stream=%llu initialCID=%s destinationCID=%s\n",
+                (unsigned long long)context.streamID, connectionCID.c_str(), destinationCID.c_str());
+    std::fflush(stdout);
+    if (finalRequest)
+    {
+      passed = true;
+      return true;
+    }
+
+    finalRequest = access(stopPath, F_OK) == 0;
+    context.streamID += 4;
+    context.received.clear();
+    context.responseFinished = false;
+    nextRequest = now + sampleIntervalUs;
+    deadline = now + replyDeadlineUs;
+    if (picoquic_add_to_stream(context.connection, context.streamID,
+            reinterpret_cast<const uint8_t *>(context.postReadyPayload.data()),
+            context.postReadyPayload.size(), 1) != 0)
+      return fail("could not send on the original QUIC connection");
+    return false;
+  }, failure);
+  if (failed) failure = std::move(diagnostic);
+  return loopResult && passed && !failed && replies >= 2;
+}
+
 static int runPicoquicClientMode(int argc, char *argv[])
 {
-  if (argc != 10)
+  const bool held = std::strcmp(argv[1], "--picoquic-held-client") == 0;
+  if (argc != (held ? 12 : 10))
   {
-    std::fprintf(stderr, "usage: %s --picoquic-client <ipv4> <port> <ticket-file> <payload> <full|resumed> <local-port> <initial-cid-hex> <root-cert>\n", argv[0]);
+    std::fprintf(stderr, "usage: %s %s <ip> <port> <ticket-file> <payload> <full|resumed> <local-port> <initial-cid-hex> <root-cert>%s\n",
+                 argv[0], argv[1], held ? " <ready-file> <stop-file>" : "");
     return 2;
   }
 
@@ -1351,7 +1471,7 @@ static int runPicoquicClientMode(int argc, char *argv[])
   const char *ticketPath = argv[4];
   const char *payload = argv[5];
   const bool expectResumed = std::strcmp(argv[6], "resumed") == 0;
-  if (expectResumed == false && std::strcmp(argv[6], "full") != 0)
+  if ((held && expectResumed) || (!expectResumed && std::strcmp(argv[6], "full") != 0))
   {
     std::fprintf(stderr, "invalid picoquic client mode\n");
     return 2;
@@ -1360,14 +1480,14 @@ static int runPicoquicClientMode(int argc, char *argv[])
   const char *initialCidHex = argv[8];
   const char *rootCertPath = argv[9];
 
-  sockaddr_in serverAddress = {};
-  serverAddress.sin_family = AF_INET;
-  serverAddress.sin_port = htons(port);
-  if (inet_pton(AF_INET, host, &serverAddress.sin_addr) != 1)
+  IPAddress destination = {};
+  destination.is6 = inet_pton(AF_INET6, host, destination.v6) == 1;
+  if (!destination.is6 && inet_pton(AF_INET, host, &destination.v4) != 1)
   {
-    std::fprintf(stderr, "invalid picoquic IPv4 target\n");
+    std::fprintf(stderr, "invalid picoquic target address\n");
     return 2;
   }
+  const auto serverAddress = udpAddress(destination, port);
 
   picoquic_connection_id_t initialConnectionID {};
   if (parsePicoquicConnectionIDHex(initialCidHex, initialConnectionID) == false)
@@ -1400,6 +1520,7 @@ static int runPicoquicClientMode(int argc, char *argv[])
     return 1;
   }
 
+  configureProbePicoquicPath(context.quic, serverAddress.ss_family);
   context.connection = picoquic_create_cnx(
       context.quic,
       initialConnectionID,
@@ -1426,12 +1547,21 @@ static int runPicoquicClientMode(int argc, char *argv[])
   }
 
   std::string failure;
-  int fd = openUdpSocket(localPort, failure);
+  int fd = openUdpSocket(serverAddress.ss_family, localPort, failure);
   if (fd < 0)
   {
     std::fprintf(stderr, "failed to open picoquic client UDP socket: %s\n", failure.c_str());
     picoquic_free(context.quic);
     return 1;
+  }
+
+  if (held)
+  {
+    const bool passed = runHeldPicoquicClient(context, fd, argv[10], argv[11], failure);
+    if (!passed) std::fprintf(stderr, "picoquic held client failed: %s\n", failure.c_str());
+    close(fd);
+    picoquic_free(context.quic);
+    return passed ? 0 : 1;
   }
 
   const bool loopResult = runPicoquicUdpLoop(
@@ -1490,7 +1620,8 @@ static int runPicoquicClientMode(int argc, char *argv[])
 
 int main(int argc, char *argv[])
 {
-  if (argc > 1 && std::strcmp(argv[1], "--picoquic-client") == 0)
+  if (argc > 1 && (std::strcmp(argv[1], "--picoquic-client") == 0 ||
+                   std::strcmp(argv[1], "--picoquic-held-client") == 0))
   {
     return runPicoquicClientMode(argc, argv);
   }

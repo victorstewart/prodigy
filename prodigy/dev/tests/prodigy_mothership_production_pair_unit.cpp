@@ -1,7 +1,9 @@
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 
-#include <prodigy/mothership/mothership.production.pair.h>
+#include <prodigy/mothership/mothership.cluster.registry.h>
 #include <prodigy/mothership/mothership.nametag.all.masters.h>
 
 static String digest(char value)
@@ -195,6 +197,308 @@ static MothershipProductionPairIntent statefulIntent()
   return value;
 }
 
+static void hotRetainedDiscovery()
+{
+  const auto fixture = statefulIntent();
+  MothershipHotRetainedPreparationRequest request;
+  request.operationUUID = 0xfeed;
+  request.clusterUUID = fixture.sourceWorkload.clusterUUID;
+  request.sourceDeploymentID = fixture.sourceWorkload.deploymentID;
+  request.successorDeploymentPlan = fixture.stateful.targetDeploymentPlan;
+  request.successorPlanSHA256 = fixture.targetWorkload.canonicalPlanSHA256;
+  request.successorArtifactSHA256 = fixture.targetWorkload.artifactSHA256;
+  request.successorArtifactBytes = fixture.targetWorkload.artifactBytes;
+  assert(mothershipHotRetainedPreparationRequestValid(request));
+
+  DeploymentIdentityReport source;
+  source.version = 7;
+  source.found = source.live = source.isStateful = source.statefulCohortReady = true;
+  source.clusterUUID = request.clusterUUID;
+  source.deploymentID = request.sourceDeploymentID;
+  source.applicationID = 3;
+  source.containerBlobSHA256 = fixture.sourceWorkload.artifactSHA256;
+  source.containerBlobBytes = fixture.sourceWorkload.artifactBytes;
+  source.masterUUID = 0x1234;
+  source.masterBootNs = 2000;
+  source.authorityGeneration = 10;
+  source.selectedShardGroup = 0;
+  source.nShardGroups = 1;
+  DeploymentPlan sourcePlan = {};
+  sourcePlan.isStateful = true;
+  sourcePlan.config.applicationID = 3;
+  sourcePlan.config.versionID = 11;
+  sourcePlan.config.type = ApplicationType::stateful;
+  sourcePlan.config.containerBlobSHA256 = source.containerBlobSHA256;
+  sourcePlan.config.containerBlobBytes = source.containerBlobBytes;
+  assert(BitseryEngine::serialize(source.normalizedDeploymentPlan, sourcePlan) &&
+      prodigyComputeSHA256Hex(source.normalizedDeploymentPlan, source.canonicalPlanSHA256));
+  for (uint32_t i = 0; i < 3; ++i) {
+    BrainReplicatedContainerRuntimeState runtime = {};
+    runtime.machineUUID = 10 + i;
+    runtime.plan.uuid = 20 + i;
+    runtime.plan.config = sourcePlan.config;
+    runtime.plan.isStateful = true;
+    runtime.plan.shardGroup = 0;
+    runtime.plan.nShardGroups = 1;
+    if (i == 0) {
+      runtime.plan.statefulMeshRoles.client = 88;
+      runtime.plan.advertisements.insert_or_assign(88, Advertisement{});
+    }
+    ProdigyStatefulServingAuthorityMember member;
+    member.containerUUID = runtime.plan.uuid;
+    member.machineUUID = runtime.machineUUID;
+    member.shardGroup = 0;
+    member.isSource = true;
+    member.advertiseClient = i == 0;
+    assert(prodigyStatefulServingRuntimeDigest(runtime, member.planSHA256));
+    source.statefulCohort.push_back(member);
+    source.statefulCohortRuntimeStates.emplace_back();
+    assert(BitseryEngine::serialize(source.statefulCohortRuntimeStates.back(), runtime));
+  }
+
+  ProdigyHotRetainedHandoffOperation query, rejected;
+  assert(mothershipProjectHotRetainedDiscovery(request, source, 99, query));
+  auto wrong = source;
+  wrong.selectedShardGroup = 1;
+  assert(!mothershipProjectHotRetainedDiscovery(request, wrong, 99, rejected));
+  wrong = source;
+  wrong.statefulCohortRuntimeStates.pop_back();
+  assert(!mothershipProjectHotRetainedDiscovery(request, wrong, 99, rejected));
+  wrong = source;
+  wrong.statefulCohort[1].advertiseClient = true;
+  assert(!mothershipProjectHotRetainedDiscovery(request, wrong, 99, rejected));
+  wrong = source;
+  wrong.statefulCohort[1].planSHA256 = digest('e');
+  assert(!mothershipProjectHotRetainedDiscovery(request, wrong, 99, rejected));
+  wrong = source;
+  wrong.masterBootNs = 0;
+  assert(!mothershipProjectHotRetainedDiscovery(request, wrong, 99, rejected));
+
+  auto reply = query;
+  reply.response = true;
+  reply.successorDeploymentPlan.clear();
+  assert(prodigyHotRetainedDiscoveryReplyMatches(query, reply));
+  auto scope = query.handoff;
+  for (uint32_t i = 0; i < scope.members.size(); ++i) scope.members[i].runtimeIncarnation = i + 1;
+  for (uint32_t i = 0; i < scope.members.size(); ++i) {
+    ProdigyHotRetainedMemberControl neuron;
+    neuron.action = ProdigyHotRetainedMemberAction::discover;
+    neuron.response = neuron.ready = true;
+    neuron.challenge = 7;
+    neuron.memberIndex = i;
+    neuron.handoff = scope;
+    auto& observation = neuron.handoff.members[i];
+    observation.sourcePID = i + 100;
+    observation.sourceStartTicks = i + 1000;
+    observation.sourceDevice = i + 4;
+    observation.sourceInode = i + 500;
+    observation.sourceUID = observation.sourceGID = 65'535;
+    observation.sourceBootID.assign("dfdffcd7-0198-4ce2-854f-68b5345af0ce"_ctv);
+    String failure;
+    ProdigyHotRetainedHandoffMember measured;
+    auto altered = neuron;
+    altered.handoff.successorArtifactBytes++;
+    assert(!prodigyHotRetainedRecordSourceObservation(scope, altered, measured, failure));
+    altered = neuron;
+    altered.handoff.members[i].sourceInode = 0;
+    assert(!prodigyHotRetainedRecordSourceObservation(scope, altered, measured, failure));
+    failure.clear();
+    String frame;
+    assert(BitseryEngine::serialize(frame, neuron) && BitseryEngine::deserializeSafe(frame, altered));
+    assert(prodigyHotRetainedRecordSourceObservation(scope, altered, measured, failure));
+    assert(measured.sameIdentity(observation));
+    assert(!prodigyHotRetainedRecordSourceObservation(scope, altered, measured, failure));
+    reply.handoff.members[i] = measured;
+    reply.sourceStreamGenerations[i] = i + 100;
+  }
+  reply.accepted = true;
+  assert(prodigyHotRetainedDiscoveryReplyMatches(query, reply));
+  using HotOperation = ProdigyHotRetainedHandoffOperation;
+  auto reserved = reply.handoff;
+  for (uint32_t i = 0; i < reserved.members.size(); ++i) {
+    reserved.members[i].successorContainerUUID = 1000 + i;
+    reserved.members[i].successorFragment = uint8_t(100 + i);
+  }
+  assert(prodigyHotRetainedHandoffSetPhase(reserved, ProdigyHotRetainedHandoffPhase::prepared, 11) &&
+      prodigyHotRetainedReservationMatchesDiscovery(reserved, reply.handoff));
+  auto fenced = reserved;
+  assert(prodigyHotRetainedHandoffSetPhase(fenced, ProdigyHotRetainedHandoffPhase::writerFenced, 12) &&
+      !prodigyHotRetainedReservationMatchesDiscovery(fenced, reply.handoff) &&
+      prodigyHotRetainedAllocatedScopeMatchesDiscovery(fenced, reply.handoff));
+  auto changedFenced = fenced;
+  changedFenced.members[1].sourcePID++;
+  assert(!prodigyHotRetainedAllocatedScopeMatchesDiscovery(changedFenced, reply.handoff));
+  changedFenced = fenced;
+  changedFenced.successorArtifactBytes++;
+  assert(!prodigyHotRetainedAllocatedScopeMatchesDiscovery(changedFenced, reply.handoff));
+  HotOperation reservation = reply;
+  reservation.protocolVersion = HotOperation::reservationVersion;
+  String operationBytes;
+  HotOperation operationCopy;
+  assert(BitseryEngine::serialize(operationBytes, reservation) && BitseryEngine::deserializeSafe(operationBytes, operationCopy) &&
+      operationCopy.handoff.sameIdentity(reply.handoff) && operationCopy.sourceStreamGenerations == reply.sourceStreamGenerations &&
+      !operationCopy.cancel && !operationCopy.cancellation.operationUUID);
+  HotOperation cancellation;
+  cancellation.protocolVersion = HotOperation::cancellationVersion;
+  cancellation.operationUUID = request.operationUUID;
+  cancellation.query = false;
+  cancellation.cancel = cancellation.response = true;
+  cancellation.handoff = reserved;
+  assert(prodigyMakeHotRetainedCancellation(reserved, 12, cancellation.cancellation) &&
+      BitseryEngine::serialize(operationBytes, cancellation) && BitseryEngine::deserializeSafe(operationBytes, operationCopy) &&
+      operationCopy.cancel && operationCopy.response &&
+      prodigyHotRetainedCancellationMatches(operationCopy.handoff, operationCopy.cancellation));
+  operationCopy.cancellation.preparedGeneration++;
+  assert(!prodigyHotRetainedCancellationMatches(operationCopy.handoff, operationCopy.cancellation));
+  HotOperation artifactStage;
+  artifactStage.protocolVersion = HotOperation::artifactStageVersion;
+  artifactStage.query = false;
+  artifactStage.operationUUID = reserved.operationUUID;
+  artifactStage.expectedAuthorityGeneration = reserved.receipt.generation;
+  artifactStage.expectedMasterUUID = 0xabc;
+  artifactStage.expectedMasterBootNs = 123;
+  artifactStage.handoff = reserved;
+  assert(prodigyHotRetainedArtifactStageMatches(artifactStage, reserved) &&
+      prodigyHotRetainedArtifactStageMatches(artifactStage, fenced));
+  HotOperation recoveryQuery;
+  assert(prodigyMakeHotRetainedArtifactStageRecoveryQuery(
+      reserved, 91, 0xabc, 123, recoveryQuery));
+  assert(recoveryQuery.protocolVersion == HotOperation::artifactStageVersion && recoveryQuery.query &&
+      !recoveryQuery.response && !recoveryQuery.accepted && !recoveryQuery.cancel &&
+      recoveryQuery.handoff.sameIdentity(reserved) && recoveryQuery.handoff.receipt.sameValue(reserved.receipt) &&
+      recoveryQuery.successorDeploymentPlan.empty() && recoveryQuery.discoveryAttempt == 0 &&
+      (recoveryQuery.sourceStreamGenerations == std::array<uint64_t, 3>{}) &&
+      recoveryQuery.cancellation.sameValue({}) && recoveryQuery.failure.empty() &&
+      prodigyHotRetainedArtifactStageMatches(recoveryQuery, reserved));
+  auto recoveryReply = recoveryQuery;
+  recoveryReply.response = true;
+  assert(prodigyHotRetainedArtifactStageRecoveryReplyMatches(recoveryQuery, recoveryReply));
+  auto changedRecovery = recoveryReply;
+  changedRecovery.expectedMasterBootNs++;
+  assert(!prodigyHotRetainedArtifactStageRecoveryReplyMatches(recoveryQuery, changedRecovery));
+  changedRecovery = recoveryReply;
+  changedRecovery.handoff.receipt.generation++;
+  assert(!prodigyHotRetainedArtifactStageRecoveryReplyMatches(recoveryQuery, changedRecovery));
+  artifactStage.successorDeploymentPlan.assign("must-not-cross-v8-wire"_ctv);
+  operationCopy = {};
+  assert(BitseryEngine::serialize(operationBytes, artifactStage) &&
+      BitseryEngine::deserializeSafe(operationBytes, operationCopy) &&
+      operationCopy.protocolVersion == HotOperation::artifactStageVersion &&
+      operationCopy.successorDeploymentPlan.empty() &&
+      prodigyHotRetainedArtifactStageMatches(operationCopy, fenced));
+  auto changedStage = operationCopy;
+  changedStage.handoff.successorArtifactBytes++;
+  assert(!prodigyHotRetainedArtifactStageMatches(changedStage, fenced));
+  changedStage = operationCopy;
+  changedStage.cancel = true;
+  assert(!prodigyHotRetainedArtifactStageMatches(changedStage, fenced));
+  auto admitted = fenced;
+  String admittedScope;
+  assert(prodigyHotRetainedHandoffSetPhase(
+      admitted, ProdigyHotRetainedHandoffPhase::sourceStopped, 13) &&
+      prodigyComputeHotRetainedHandoffScopeSHA256(admitted, admittedScope));
+  for (const auto& member : admitted.members) {
+    ProdigyHotRetainedHandoffMemberProof proof;
+    proof.sourceContainerUUID = member.sourceContainerUUID;
+    proof.sourceDataSHA256 = proof.successorDataSHA256 = digest('7');
+    proof.sourceReplaySHA256 = proof.successorReplaySHA256 = digest('8');
+    proof.successorDevice = 10; proof.successorInode = 20;
+    proof.successorUID = proof.successorGID = 1000;
+    assert(prodigyComputeHotRetainedHandoffMemberProofSHA256(admittedScope, proof, proof.proofSHA256));
+    admitted.memberProofs.push_back(std::move(proof));
+  }
+  assert(
+      prodigyHotRetainedHandoffSetPhase(
+          admitted, ProdigyHotRetainedHandoffPhase::readbacksVerified, 14) &&
+      prodigyHotRetainedHandoffSetPhase(
+          admitted, ProdigyHotRetainedHandoffPhase::successorAdmitted, 15) &&
+      !prodigyHotRetainedArtifactStageMatches(operationCopy, admitted));
+  assert(prodigyHotRetainedArtifactStageDurablyComplete(reserved, admitted));
+  auto incompleteArtifactStage = fenced;
+  assert(prodigyHotRetainedHandoffSetPhase(
+      incompleteArtifactStage, ProdigyHotRetainedHandoffPhase::sourceStopped, 13));
+  assert(!prodigyHotRetainedArtifactStageDurablyComplete(reserved, incompleteArtifactStage));
+  auto changedDurableArtifactStage = admitted;
+  changedDurableArtifactStage.successorArtifactBytes++;
+  assert(!prodigyHotRetainedArtifactStageDurablyComplete(reserved, changedDurableArtifactStage));
+  std::puts("PASS: Hot v4 reservation, v5 cancellation, fenced admission, and v8 artifact scope evidence");
+
+  auto changed = reply;
+  changed.expectedAuthorityGeneration++;
+  assert(!prodigyHotRetainedDiscoveryReplyMatches(query, changed));
+  changed = reply;
+  changed.discoveryAttempt++;
+  assert(!prodigyHotRetainedDiscoveryReplyMatches(query, changed));
+  changed = reply;
+  changed.handoff.members[1].sourcePID = 0;
+  assert(!prodigyHotRetainedDiscoveryReplyMatches(query, changed));
+  changed = reply;
+  changed.handoff.members[1].successorFragment = 1;
+  assert(!prodigyHotRetainedDiscoveryReplyMatches(query, changed));
+  changed = reply;
+  changed.sourceStreamGenerations[1] = 0;
+  assert(!prodigyHotRetainedDiscoveryReplyMatches(query, changed));
+  auto unreserved = reply.handoff;
+  assert(!prodigyHotRetainedHandoffSetPhase(unreserved, ProdigyHotRetainedHandoffPhase::prepared, 11));
+
+  auto legacyStatus = query;
+  legacyStatus.protocolVersion = ProdigyHotRetainedHandoffOperation::statusVersion;
+  changed = {};
+  String bytes;
+  assert(BitseryEngine::serialize(bytes, legacyStatus) && BitseryEngine::deserializeSafe(bytes, changed));
+  assert(changed.protocolVersion == legacyStatus.protocolVersion && !changed.discoveryAttempt &&
+      changed.successorDeploymentPlan.empty() && changed.handoff.sameIdentity(legacyStatus.handoff));
+
+  MothershipHotRetainedPreparationRecord record, persisted;
+  record.request = request;
+  assert(BitseryEngine::serialize(bytes, request) && prodigyComputeSHA256Hex(bytes, record.requestSHA256));
+  record.sourceDeploymentPlan = source.normalizedDeploymentPlan;
+  record.discovery = reply;
+  assert(mothershipHotRetainedPreparationDigest(record, record.discoverySHA256));
+  assert(mothershipHotRetainedPreparationRecordValid(record));
+  assert(BitseryEngine::serialize(bytes, record) && BitseryEngine::deserializeSafe(bytes, persisted) &&
+      mothershipHotRetainedPreparationRecordValid(persisted) && persisted.discoverySHA256 == record.discoverySHA256);
+  char scratch[] = "/tmp/prodigy-hot-discovery-XXXXXX";
+  const char* directory = ::mkdtemp(scratch);
+  assert(directory);
+  String registryPath;
+  registryPath.assign(directory);
+  registryPath.append("/registry"_ctv);
+  {
+    MothershipClusterRegistry registry(registryPath);
+    MothershipHotRetainedPreparationRecord stored;
+    bool found = true;
+    assert(registry.findHotRetainedPreparation(request.operationUUID, record.requestSHA256, stored, found) && !found);
+    assert(registry.persistHotRetainedPreparation(record, stored, found) && !found);
+  }
+  {
+    MothershipClusterRegistry registry(registryPath);
+    MothershipHotRetainedPreparationRecord stored;
+    bool found = false;
+    assert(registry.findHotRetainedPreparation(request.operationUUID, record.requestSHA256, stored, found) &&
+        found && stored.discoverySHA256 == record.discoverySHA256);
+    auto conflict = record;
+    conflict.discovery.handoff.members[0].sourceStartTicks++;
+    assert(mothershipHotRetainedPreparationDigest(conflict, conflict.discoverySHA256) &&
+        mothershipHotRetainedPreparationRecordValid(conflict));
+    assert(!registry.persistHotRetainedPreparation(conflict, stored, found));
+    assert(!registry.findHotRetainedPreparation(request.operationUUID, digest('f'), stored, found));
+    assert(registry.persistHotRetainedPreparation(record, stored, found) && found);
+  }
+  assert(std::filesystem::remove_all(directory) > 0);
+  persisted.discovery.handoff.members[2].sourceInode++;
+  assert(!mothershipHotRetainedPreparationRecordValid(persisted));
+  persisted = record;
+  persisted.requestSHA256 = digest('f');
+  assert(!mothershipHotRetainedPreparationRecordValid(persisted));
+  persisted = record;
+  persisted.protocolVersion = MothershipHotRetainedPreparationRecord::requestOnlyVersion;
+  record = {};
+  assert(BitseryEngine::serialize(bytes, persisted) && BitseryEngine::deserializeSafe(bytes, record));
+  assert(mothershipHotRetainedPreparationRecordValid(record, true));
+  assert(!mothershipHotRetainedPreparationRecordValid(record));
+}
+
 static MothershipProductionStatefulReceipt statefulProof(const MothershipProductionPairIntent& intent,
                                                         MothershipProductionPairPhase phase)
 {
@@ -355,6 +659,84 @@ static void testStatefulPreparationEvidence()
   auto unrepresentableShard = operatorRequest;
   unrepresentableShard.shardGroup = UINT16_MAX + 1u;
   assert(!mothershipNametagStatefulPreparationRequestValid(unrepresentableShard));
+}
+
+static void testHistoricalStatefulPairEntry()
+{
+  using Phase = MothershipProductionPairPhase;
+  enum class Authority { absent, exact, conflicting, unavailable };
+  const auto intent = statefulIntent();
+  char scratch[] = "/tmp/prodigy-stateful-resume-XXXXXX";
+  const char *directory = ::mkdtemp(scratch);
+  assert(directory);
+  String path(directory); path.append("/registry"_ctv);
+  { MothershipClusterRegistry initialize(path); }
+  String key; key.assignItoh(intent.operationUUID);
+
+  for (bool pendingCatchup : {false, true}) {
+    MothershipProductionPairRecord stored;
+    assert(mothershipProductionPairBegin(intent, 100, stored));
+    assert(mothershipProductionPairAdvance(stored, Phase::targetAdmitted, digest('4'), 101));
+    assert(mothershipProductionPairApplyStatefulReceipt(stored, statefulProof(intent, Phase::snapshotVerified), 102));
+    stored.hasPendingStatefulCommand = pendingCatchup;
+    if (pendingCatchup) stored.pendingStatefulPhase = Phase::catchupVerified;
+    String bytes;
+    assert(mothershipProductionPairRecordValid(stored) && BitseryEngine::serialize(bytes, stored));
+    {
+      TidesDB raw(path, TidesDB::Durability::full);
+      String failure;
+      assert(raw.write("production_pairs"_ctv, key, bytes, &failure));
+    }
+    StatefulDataAuthorityOperation source, target;
+    assert(mothershipProductionPairStatefulCommand(stored, Phase::snapshotVerified, source));
+    assert(mothershipProductionPairStatefulCommand(stored, Phase::catchupVerified, target));
+    const auto run = [&](bool abort, Authority sourceStatus, Authority targetStatus) {
+      MothershipProductionPairRecord admitted;
+      String failure;
+      {
+        MothershipClusterRegistry registry(path);
+        assert(registry.loadProductionPair(intent.operationUUID, admitted, &failure));
+      }
+      unsigned queries = 0, advanceCalls = 0, abortCalls = 0;
+      const bool allowed = mothershipResumeHistoricalNametagStatefulPair(admitted,
+          [&](const StatefulDataAuthorityOperation& query, bool& accepted, String& reason) {
+            const bool atSource = ++queries == 1;
+            const auto& owner = atSource ? source : target;
+            const auto status = atSource ? sourceStatus : targetStatus;
+            assert(query.version == query.historicalScopeQueryVersion && query.query && !query.launchTarget &&
+                query.deploymentID == owner.deploymentID && query.pairIntentSHA256 == owner.pairIntentSHA256 &&
+                query.authority.localClusterUUID == owner.authority.localClusterUUID &&
+                query.authority.operationUUID == owner.authority.operationUUID &&
+                query.authority.shardGroup == owner.authority.shardGroup);
+            if (status == Authority::unavailable) {
+              reason.assign("Brain unavailable"_ctv);
+              return false;
+            }
+            const String observedDigest = status == Authority::conflicting ? digest('9') : owner.pairIntentSHA256;
+            accepted = status != Authority::absent && observedDigest == query.pairIntentSHA256;
+            return true;
+          },
+          [&] { if (abort) ++abortCalls; else ++advanceCalls; return true; }, failure);
+      const bool bothExact = sourceStatus == Authority::exact && targetStatus == Authority::exact;
+      assert(allowed == bothExact && (allowed || !failure.empty()));
+      assert(queries == (sourceStatus == Authority::exact ? 2u : 1u));
+      assert(advanceCalls == (bothExact && !abort ? 1u : 0u) && abortCalls == (bothExact && abort ? 1u : 0u));
+      String unchanged;
+      assert(BitseryEngine::serialize(unchanged, admitted) && unchanged == bytes);
+      TidesDB raw(path, TidesDB::Durability::full);
+      assert(raw.read("production_pairs"_ctv, key, unchanged, &failure) && unchanged == bytes);
+    };
+    for (bool abort : {false, true}) {
+      run(abort, Authority::absent, Authority::absent);
+      run(abort, Authority::exact, Authority::absent);
+      run(abort, Authority::conflicting, Authority::exact);
+      run(abort, Authority::exact, Authority::conflicting);
+      run(abort, Authority::unavailable, Authority::exact);
+      run(abort, Authority::exact, Authority::unavailable);
+      run(abort, Authority::exact, Authority::exact);
+    }
+  }
+  assert(std::filesystem::remove_all(directory) > 0);
 }
 
 static void testStatefulPair()
@@ -622,7 +1004,9 @@ static void testStatefulPair()
 
 int main()
 {
+  hotRetainedDiscovery();
   testStatefulPreparationEvidence();
+  testHistoricalStatefulPairEntry();
   testStatefulPair();
   constexpr uint128_t allMastersCluster = 0xA11;
   auto hotObservation = allMastersReport(allMastersCluster, 301, MeshRegistry::Hot::applicationID, 3,
@@ -868,18 +1252,18 @@ int main()
     assert(found);
   }
   assert(mothershipNametagAllMastersSeedPlacementsObserved(allMastersRecord.seedPlacements,
-      receiptPulse, receiptHot, receiptCold, receiptRadar));
+      receiptPulse, receiptHot, receiptCold, receiptRadar, allMastersIntent.sourceGroupCount()));
   auto mismatchedRemoteBoundary = receiptCold;
   mismatchedRemoteBoundary[2].statefulRuntimeCohort.front().sourceContentWatermarkSHA256 = digest('z');
   assert(!mothershipNametagAllMastersSeedPlacementsObserved(allMastersRecord.seedPlacements,
-      receiptPulse, receiptHot, mismatchedRemoteBoundary, receiptRadar));
+      receiptPulse, receiptHot, mismatchedRemoteBoundary, receiptRadar, allMastersIntent.sourceGroupCount()));
   auto staleEwr = receiptPulse;
   staleEwr[0].statefulRuntimeCohort.front().sourceCatchupWatermarkSHA256 = digest('z');
   assert(!mothershipNametagAllMastersSeedPlacementsObserved(allMastersRecord.seedPlacements,
-      staleEwr, receiptHot, receiptCold, receiptRadar));
+      staleEwr, receiptHot, receiptCold, receiptRadar, allMastersIntent.sourceGroupCount()));
   receiptHot[1].statefulRuntimeCohort.front().seedCatchupSHA256 = digest('z');
   assert(!mothershipNametagAllMastersSeedPlacementsObserved(allMastersRecord.seedPlacements,
-      receiptPulse, receiptHot, receiptCold, receiptRadar));
+      receiptPulse, receiptHot, receiptCold, receiptRadar, allMastersIntent.sourceGroupCount()));
   auto splitSource = allMastersRecord;
   splitSource.seedPlacements[1].sourceContainerUUID++;
   assert(!mothershipNametagAllMastersRecordValid(splitSource));

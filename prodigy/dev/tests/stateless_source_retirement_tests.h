@@ -34,6 +34,85 @@ static void testPairedSourceRetirementWireContract(TestSuite& suite)
                "paired_source_retirement_request_requires_sha_and_positive_boot_identity");
 }
 
+static void testReplacementTCPRetirementDesiredContract(TestSuite& suite)
+{
+  DeploymentPlan plan = statelessAdmissionBehaviorPlan(6);
+  plan.wormholes[0].externalAddress = IPAddress("2001:db8::71", true);
+  plan.wormholes[0].deliveryAddress = plan.wormholes[0].externalAddress;
+  SwitchboardWormholeDesiredState desired = {};
+  desired.wormholes = plan.wormholes;
+  desired.protocolVersion = 2;
+  desired.replacementSourceUUID = uint128_t(0x7101);
+  desired.replacementTCPDrain = (uint64_t(62'710) << 48) | 6;
+  desired.replacementWaiterDeploymentID = (uint64_t(62'711) << 48) | 7;
+  String encoded = {};
+  SwitchboardWormholeDesiredState decoded = {};
+  suite.expect(prodigyWormholeDesiredStateValid(desired) &&
+                   prodigyEncodeWormholeDesiredState(desired, encoded) &&
+                   prodigyDecodeWormholeDesiredState(encoded, decoded) &&
+                   decoded.protocolVersion == 2 &&
+                   decoded.replacementSourceUUID == desired.replacementSourceUUID &&
+                   decoded.replacementTCPDrain == desired.replacementTCPDrain &&
+                   decoded.replacementWaiterDeploymentID == desired.replacementWaiterDeploymentID,
+               "replacement_tcp_v2_desired_roundtrip_binds_exact_source_successor_and_waiter");
+  decoded.replacementTCPDrain = 0;
+  suite.expect(!prodigyWormholeDesiredStateValid(decoded),
+               "replacement_tcp_v2_desired_rejects_missing_successor_before_router_ack");
+  decoded = desired;
+  decoded.wormholes.clear();
+  suite.expect(!prodigyWormholeDesiredStateValid(decoded),
+               "replacement_tcp_v2_desired_rejects_empty_tcp_coverage_before_source_stop");
+}
+
+static void testReplacementTCPRetirementSuccessor(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing ring = {};
+  StreamingTestBrain brain = {};
+  ApplicationDeployment owner = {}, successor = {};
+  owner.plan = statelessAdmissionBehaviorPlan(6, 1);
+  successor.plan = statelessAdmissionBehaviorPlan(6, 2);
+  owner.state = DeploymentState::decommissioning;
+  owner.next = &successor;
+  successor.previous = &owner;
+  Machine machine = {};
+  machine.neuron.machine = &machine;
+  machine.neuron.connected = true;
+  machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = 2;
+  ContainerView source = {}, member = {};
+  source.machine = member.machine = &machine;
+  source.applicationID = member.applicationID = 6;
+  source.deploymentID = owner.plan.config.deploymentID();
+  member.deploymentID = successor.plan.config.deploymentID();
+  source.replacementTCPDrain = source.destructionWaiterDeploymentID = member.deploymentID;
+  owner.plan.wormholes[0].externalAddress = IPAddress("198.18.0.2", false);
+  source.wormholes = member.wormholes = owner.plan.wormholes;
+  owner.containers.insert(&source);
+  successor.containers.insert(&member);
+  brain.deployments.emplace(source.deploymentID, &owner);
+  brain.deployments.emplace(member.deploymentID, &successor);
+  suite.expect(!brain.replacementTCPHasSuccessor(&source), "tcp_retirement_holds_source_before_successor_ready");
+  member.state = ContainerState::healthy;
+  member.runtimeReady = true;
+  suite.expect(brain.replacementTCPHasSuccessor(&source), "tcp_retirement_accepts_healthy_matching_listener");
+  member.wormholeRuntimePendingMachines.insert(1);
+  suite.expect(!brain.replacementTCPHasSuccessor(&source), "tcp_retirement_waits_for_successor_routing_ack");
+  member.wormholeRuntimePendingMachines.clear();
+  ++member.wormholes[0].externalPort;
+  suite.expect(!brain.replacementTCPHasSuccessor(&source), "tcp_retirement_rejects_successor_missing_exact_portal");
+  --member.wormholes[0].externalPort;
+  machine.neuron.connected = false;
+  suite.expect(!brain.replacementTCPHasSuccessor(&source), "tcp_retirement_holds_source_when_successor_disconnected");
+  machine.neuron.connected = true;
+  source.wormholes.clear();
+  suite.expect(!brain.replacementTCPHasSuccessor(&source), "tcp_retirement_holds_source_after_listener_loss");
+  brain.deployments.clear();
+  owner.containers.clear();
+  successor.containers.clear();
+  owner.next = successor.previous = nullptr;
+  machine.neuron.fslot = -1;
+}
+
 static void testPairedSourceRetirementLaunchFence(TestSuite& suite)
 {
   StreamingTestBrain brain = {};

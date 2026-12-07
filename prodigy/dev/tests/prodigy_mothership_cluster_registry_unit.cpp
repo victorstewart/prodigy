@@ -2978,6 +2978,58 @@ int main(int argc, char** argv)
                      reloaded.test.fakePublicIngressSourcePreservingIPv4.equals("198.18.0.2"_ctv),
                  "public_ingress_v9_upsert_encodes_and_reloads");
 
+    String nextHop = {};
+    nextHop.snprintf<"10.0.{itoa}.10"_ctv>(uint64_t(reloaded.datacenterFragment - 1));
+    Vector<MothershipTestPublicIngressBinding> bindings = {};
+    bindings.push_back({String("198.18.0.1"_ctv), nextHop, 0x100, 0x200});
+    bindings.push_back({String("198.18.0.2"_ctv), nextHop, 0x101, 0x200});
+    const String source("198.18.0.2"_ctv);
+    MothershipProdigyCluster applied = {};
+    auto unconfigured = desired;
+    unconfigured.name = "test-public-ingress-unconfigured"_ctv;
+    unconfigured.test.fakePublicIngressBindings = bindings;
+    suite.expect(!v9Registry.createCluster(unconfigured, nullptr, &failure) &&
+                 failure.equals("new clusters require live public ingress binding configuration"_ctv),
+                 "public_ingress_v11_cannot_be_seeded_by_cluster_creation");
+    {
+      MothershipClusterRegistry::BGPOriginPolicyLock lock = {};
+      const bool policyLocked = v9Registry.lockBGPOriginPolicy(lock, &failure);
+      String lockPath = v9Registry.path();
+      lockPath.append(".bgp-origin-policy.lock"_ctv);
+      const int concurrent = ::open(lockPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+      const bool mutationBlocked = concurrent >= 0 && ::flock(concurrent, LOCK_EX | LOCK_NB) != 0 &&
+                                   errno == EWOULDBLOCK;
+      if (concurrent >= 0) ::close(concurrent);
+      suite.expect(policyLocked && mutationBlocked, "public_ingress_registry_write_fences_concurrent_subnet_mutation");
+      suite.expect(policyLocked && v9Registry.persistTestPublicIngressPolicy(reloaded, source, bindings, lock, failure) &&
+                   v9Registry.getCluster(desired.name, applied, &failure) &&
+                   applied.test.fakePublicIngressSourcePreservingIPv4.equals(source) &&
+                   applied.test.fakePublicIngressBindings == bindings,
+                   "public_ingress_v11_commits_bindings_with_existing_source");
+      suite.expect(v9Registry.persistTestPublicIngressPolicy(applied, source, bindings, lock, failure),
+                   "public_ingress_v11_exact_repeat");
+      suite.expect(!v9Registry.persistTestPublicIngressPolicy(reloaded, String(), {}, lock, failure),
+                   "public_ingress_v11_rejects_stale_expected_state");
+      auto foreign = bindings;
+      foreign[0].nextHopIPv4 = "10.1.1.10"_ctv;
+      suite.expect(!v9Registry.persistTestPublicIngressPolicy(applied, source, foreign, lock, failure),
+                   "public_ingress_v11_rejects_foreign_next_hop");
+    }
+    suite.expect(v9Registry.upsertCluster(reloaded, nullptr, &failure) &&
+                 v9Registry.getCluster(desired.name, applied, &failure) &&
+                 applied.test.fakePublicIngressSourcePreservingIPv4.equals(source) &&
+                 applied.test.fakePublicIngressBindings == bindings,
+                 "public_ingress_v11_survives_unrelated_stale_record_write");
+    {
+      MothershipClusterRegistry::BGPOriginPolicyLock lock = {};
+      suite.expect(v9Registry.lockBGPOriginPolicy(lock, &failure) &&
+                   v9Registry.persistTestPublicIngressPolicy(applied, source, {}, lock, failure) &&
+                   v9Registry.getCluster(desired.name, applied, &failure) &&
+                   applied.test.fakePublicIngressBindings.empty() &&
+                   applied.test.fakePublicIngressSourcePreservingIPv4.equals(source),
+                   "public_ingress_v11_unbind_preserves_existing_source");
+    }
+
     // A retained Wizard V10 record contains both public ingress hosts.  The
     // comma makes this 21 bytes, so this directly guards the former 15-byte
     // Bitsery bound as well as the record-header dispatch.

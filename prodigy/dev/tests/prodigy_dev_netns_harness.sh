@@ -1175,6 +1175,15 @@ run_update_admission()
    echo "MOTHERSHIP_UPDATE_ADMISSION success operationID=${mothership_plan_upgrade_operation_id}"
 }
 
+bundle_prodigy_digest()
+{
+   local bundle="$1" member
+   member="$(tar --zstd -tf "${bundle}" | rg '^(\./)?containers/plans/upgrade-compatibility[.]json$')" || return 1
+   [[ "${member}" != *$'\n'* ]] || return 1
+   tar --zstd -xOf "${bundle}" -- "${member}" |
+      jq -er '.prodigySHA256 | select(type == "string" and test("^[0-9a-f]{64}$"))'
+}
+
 run_update_continuity_sample()
 {
    local sample="$1"
@@ -1201,6 +1210,28 @@ then
       update_continuity_successes=0
       update_continuity_failures=0
       update_continuity_sample=0
+      # updateProdigy acknowledges staging. Keep sampling until the original
+      # cohort attests to the target archive and the workload has reconciled.
+      update_target_sha="$(sha256sum <"${mothership_update_prodigy_input}")"
+      update_target_sha="${update_target_sha%% *}"
+      update_observer="${script_dir}/prodigy_dev_serial_upgrade_observation.py"
+      update_target_elf="$(bundle_prodigy_digest "${mothership_update_prodigy_input}")" ||
+         fail "target bundle has no unique upgrade contract with a Prodigy executable digest"
+      update_source_sha="$(sha256sum <"${mothership_plan_upgrade_source_bundle}")"
+      update_source_sha="${update_source_sha%% *}"
+      update_source_elf="$(bundle_prodigy_digest "${mothership_plan_upgrade_source_bundle}")" ||
+         fail "source bundle has no unique upgrade contract with a Prodigy executable digest"
+      cluster_report "${tmpdir}/update-source-cluster.log" &&
+         application_report "${deploy_report_application}" "${tmpdir}/update-source-application.log" &&
+         select_deployment_block "${tmpdir}/update-source-application.log" "${tmpdir}/update-source-deployment.log" &&
+         python3 "${update_observer}" capture "${workspace_root}" "${provider_manifest}" \
+            "${tmpdir}/update-source-cluster.log" "${tmpdir}/update-source-pids.json" &&
+         python3 "${update_observer}" verify "${machines}" "${update_source_sha}" \
+            "${tmpdir}/update-source-cluster.log" "${tmpdir}/update-source-cluster.log" \
+            "${tmpdir}/update-source-deployment.log" "${tmpdir}/update-source-deployment.log" \
+            "${update_source_elf}" "${tmpdir}/update-source-pids.json" "${tmpdir}/update-source-pids.json" ||
+         fail "original provider processes, exact source release or healthy workload could not be verified"
+      update_deadline=$((SECONDS + update_command_timeout))
       timeout --preserve-status "${update_command_timeout}"s \
          "${mothership_bin}" updateProdigy "${cluster_name}" "${mothership_update_prodigy_input}" "${mothership_plan_upgrade_operation_id}" >"${tmpdir}/update.log" 2>&1 &
       update_command_pid="$!"
@@ -1219,10 +1250,29 @@ then
          sed -n '1,240p' "${tmpdir}/update.log" >&2
          fail "updateProdigy failed"
       fi
+      while true
+      do
+         update_continuity_sample=$((update_continuity_sample + 1))
+         run_update_continuity_sample "${update_continuity_sample}"
+         if cluster_report "${tmpdir}/update-cluster.log" &&
+            select_deployment_block "${tmpdir}/update-application-${update_continuity_sample}.log" "${tmpdir}/update-deployment.log" &&
+            [[ "$(rg -c "approvedBundleSHA256=${update_target_sha}( |$)" "${tmpdir}/update-cluster.log" || true)" == "${machines}" ]] &&
+            python3 "${update_observer}" capture "${workspace_root}" "${provider_manifest}" \
+               "${tmpdir}/update-cluster.log" "${tmpdir}/update-target-pids.json" &&
+            python3 "${update_observer}" verify "${machines}" "${update_target_sha}" \
+               "${tmpdir}/update-source-cluster.log" "${tmpdir}/update-cluster.log" \
+               "${tmpdir}/update-source-deployment.log" "${tmpdir}/update-deployment.log" \
+               "${update_target_elf}" "${tmpdir}/update-source-pids.json" "${tmpdir}/update-target-pids.json"
+         then
+            break
+         fi
+         (( SECONDS < update_deadline )) || fail "staged update did not converge on the target bundle and original healthy deployment"
+         sleep "${update_probe_sleep:-0.25}"
+      done
       [[ "${update_continuity_successes}" -gt 0 ]] || fail "no successful application probe occurred while updateProdigy was in progress"
       [[ "${update_continuity_failures}" -le "${update_continuity_max_failures}" ]] ||
          fail "application continuity failures exceeded update budget: ${update_continuity_failures}/${update_continuity_max_failures}"
-      echo "UPDATE_CONTINUITY success=${update_continuity_successes} failures=${update_continuity_failures}"
+      echo "UPDATE_CONTINUITY success=${update_continuity_successes} failures=${update_continuity_failures} probe=fresh-connection targetELF=${update_target_elf}"
    else
       timeout --preserve-status "${update_command_timeout}"s \
          "${mothership_bin}" updateProdigy "${cluster_name}" "${mothership_update_prodigy_input}" "${mothership_plan_upgrade_operation_id}" >"${tmpdir}/update.log" 2>&1 || {

@@ -85,6 +85,23 @@ help="$(${mothership_bin} help)"
 [[ "${help}" == *'reserveServiceID [target: dev|prod|local|clusterName|clusterUUID] [json|-|@path]'* ]]
 [[ "${help}" == *'upsertApiCredentialSet [target: local|clusterName|clusterUUID] [json|-|@path]'* ]]
 
+export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/public-ingress.tidesdb"
+for invalid in 198.18.0.1 198.18.0.1/31 198.18.0.1/32,198.18.0.1/32 198.18.0.2/32,198.18.0.1/32 198.19.0.1/32; do
+   if "${mothership_bin}" configureTestClusterPublicIngressSource absent --keep --bind "${invalid}" >"${workdir}/public-ingress.log" 2>&1; then
+      echo "invalid public ingress prefix unexpectedly accepted: ${invalid}" >&2
+      exit 1
+   fi
+   grep -q 'public ingress bindings require one or two canonical 198.18/16 /32 prefixes' "${workdir}/public-ingress.log"
+done
+for selection in 198.18.0.1/32,198.18.0.2/32 --clear; do
+   if "${mothership_bin}" configureTestClusterPublicIngressSource absent --keep --bind "${selection}" >"${workdir}/public-ingress.log" 2>&1; then
+      echo "public ingress unexpectedly found the absent cluster" >&2
+      exit 1
+   fi
+   grep -q 'record not found' "${workdir}/public-ingress.log"
+done
+unset PRODIGY_MOTHERSHIP_TIDESDB_PATH
+
 # This command validates its JSON before it opens a control socket.  The local
 # target is intentionally unavailable in this input-contract test; each valid
 # source must therefore reach the same non-secret control-target failure.
@@ -316,14 +333,20 @@ request = {
 path = directory / 'source-baseline.json'
 path.write_text(json.dumps(request))
 env = dict(os.environ, PRODIGY_MOTHERSHIP_TIDESDB_PATH=str(directory / 'baseline.tidesdb'))
-for resumed in (False, True):
-    result = subprocess.run([binary, 'nametagSourceBaseline', str(path)], env=env,
-                            capture_output=True, text=True, timeout=15)
-    output = result.stdout + result.stderr
-    assert result.returncode != 0, output
-    response = json.loads(next(line for line in output.splitlines() if line.startswith('{"success":')))
-    assert response['success'] is False and response['resumed'] is resumed, response
-    assert response['failure'] == 'record not found', response
+for schema, resumes, expected in (
+    ('mothership.nametag-source-baseline.v1', (False, False), 'new Nametag source baseline requires the single-shard protocol'),
+    ('mothership.nametag-source-baseline.v2', (False, True), 'record not found'),
+):
+    request['schema'] = schema
+    path.write_text(json.dumps(request))
+    for resumed in resumes:
+        result = subprocess.run([binary, 'nametagSourceBaseline', str(path)], env=env,
+                                capture_output=True, text=True, timeout=15)
+        output = result.stdout + result.stderr
+        assert result.returncode != 0, output
+        response = json.loads(next(line for line in output.splitlines() if line.startswith('{"success":')))
+        assert response['success'] is False and response['resumed'] is resumed, response
+        assert response['failure'] == expected, response
 PYBASELINE
 
 # Named ACME accounts: the account commands parse strictly, create is

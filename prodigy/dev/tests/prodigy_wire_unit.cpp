@@ -1,4 +1,5 @@
 #include <prodigy/ingress.validation.h>
+#include <prodigy/hot.retained.control.h>
 #include <prodigy/pair.private.bgp.secret.h>
 #include <prodigy/wire.h>
 #include <prodigy/bundle.artifact.h>
@@ -815,9 +816,168 @@ static void testGlobalSingleWriterPlan(TestSuite& suite)
       "global_single_writer_mode_cannot_change_during_materialized_recovery");
 }
 
+static void testWorkerBundleTransitionWire(TestSuite& suite)
+{
+  using namespace ProdigyIngressValidation;
+  const auto topic = NeuronTopic::transitionToNewBundle;
+  String frame;
+  ProdigyWorkerBundleTransitionBinding decoded = {};
+  auto decode = [&] {
+    auto *message = reinterpret_cast<Message *>(frame.data());
+    return decodeWorkerBundleTransitionPayload(message->args, message->terminal(), decoded);
+  };
+  auto ingress = [&] {
+    auto *message = reinterpret_cast<Message *>(frame.data());
+    return validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
+  };
+  Message::construct(frame, topic, legacyWorkerBundleTransition);
+  auto *legacy = reinterpret_cast<Message *>(frame.data());
+  suite.expect(decode() && ingress() && decoded.empty() &&
+      legacy->terminal() - legacy->args == 1 && legacy->args[0] == 1,
+      "worker_transition_legacy_wire_is_exact_and_leaves_binding_empty");
+
+  ProdigyWorkerBundleTransitionBinding binding = {};
+  binding.operationID = 1;
+  binding.sourceBundleSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+  binding.targetBundleSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
+  binding.clusterUUID = 2;
+  binding.masterUUID = 3;
+  binding.masterBootNs = 4;
+  binding.authorityGeneration = 5;
+  String encoded;
+  BitseryEngine::serialize(encoded, binding);
+  frame.clear();
+  Message::construct(frame, topic, boundWorkerBundleTransition, encoded);
+  suite.expect(decode() && ingress() && decoded == binding, "worker_transition_bound_exact_roundtrip");
+  auto *bound = reinterpret_cast<Message *>(frame.data());
+  suite.expect(!decodeWorkerBundleTransitionPayload(bound->args, bound->terminal() - 1, decoded),
+      "worker_transition_bound_rejects_truncation");
+  suite.expect(!validateNeuronPayloadForBrain(bound->topic, bound->args, bound->terminal()),
+      "worker_transition_cannot_reverse_direction");
+  frame.clear();
+  Message::construct(frame, topic, boundWorkerBundleTransition, encoded, uint8_t(0));
+  suite.expect(!ingress(), "worker_transition_bound_rejects_extra_argument");
+  frame.clear();
+  Message::construct(frame, topic, legacyWorkerBundleTransition, encoded);
+  suite.expect(!ingress(), "worker_transition_legacy_rejects_extended_payload");
+  frame.clear();
+  Message::construct(frame, topic, boundWorkerBundleTransition);
+  suite.expect(!ingress(), "worker_transition_bound_rejects_missing_binding");
+  frame.clear();
+  Message::construct(frame, topic, uint8_t(99));
+  suite.expect(!ingress(), "worker_transition_rejects_unknown_marker");
+  frame.clear();
+  Message::construct(frame, topic, solicitWorkerBundleResetReceipt);
+  auto *solicitation = reinterpret_cast<Message *>(frame.data());
+  uint8_t marker = 0;
+  suite.expect(decodeWorkerBundleTransitionPayload(solicitation->args, solicitation->terminal(), decoded, &marker) &&
+      decoded.empty() && marker == solicitWorkerBundleResetReceipt &&
+      solicitation->terminal() - solicitation->args == 1 && ingress(),
+      "worker_reset_solicitation_is_exact_legacy_sized_noop_marker");
+  suite.expect(!validateNeuronPayloadForBrain(solicitation->topic, solicitation->args, solicitation->terminal()),
+      "worker_reset_solicitation_cannot_be_replayed_as_the_reply");
+
+  frame.clear();
+  Message::construct(frame, topic, solicitWorkerBundleResetReceipt, encoded);
+  auto *ready = reinterpret_cast<Message *>(frame.data());
+  WorkerBundleResetReceipt receipt;
+  suite.expect(decodeWorkerBundleResetReceipt(ready->args, ready->terminal(), receipt) && receipt.binding == binding &&
+      receipt.marker == solicitWorkerBundleResetReceipt &&
+      validateNeuronPayloadForBrain(ready->topic, ready->args, ready->terminal()) && !ingress(),
+      "worker_reset_readiness_receipt_is_exact_and_directional");
+  frame.clear();
+  Message::construct(frame, topic, workerBundleResetResult, encoded, uint64_t(7), uint8_t(1));
+  auto *accepted = reinterpret_cast<Message *>(frame.data());
+  suite.expect(decodeWorkerBundleResetReceipt(accepted->args, accepted->terminal(), receipt) &&
+      receipt.binding == binding && receipt.sequence == 7 && receipt.applied == 1 && !ingress(),
+      "worker_reset_result_echoes_exact_binding_and_sequence");
+  frame.clear();
+  Message::construct(frame, topic, workerBundleResetResult, encoded, uint64_t(7), uint8_t(2));
+  auto *invalid = reinterpret_cast<Message *>(frame.data());
+  suite.expect(!decodeWorkerBundleResetReceipt(invalid->args, invalid->terminal(), receipt),
+      "worker_reset_result_rejects_nonboolean_status");
+
+  frame.clear();
+  Message::construct(frame, topic, retireWorkerBundleResetCarrier, encoded, uint64_t(7));
+  auto *retire = reinterpret_cast<Message *>(frame.data());
+  uint64_t retireSequence = 0;
+  suite.expect(decodeWorkerBundleTransitionPayload(retire->args, retire->terminal(), decoded, &marker, &retireSequence) &&
+      decoded == binding && marker == retireWorkerBundleResetCarrier && retireSequence == 7 && ingress() &&
+      !validateNeuronPayloadForBrain(retire->topic, retire->args, retire->terminal()),
+      "worker_reset_retirement_request_is_exact_and_directional");
+  frame.clear();
+  Message::construct(frame, topic, retireWorkerBundleResetCarrier, encoded, uint64_t(0));
+  auto *zeroRetire = reinterpret_cast<Message *>(frame.data());
+  suite.expect(!decodeWorkerBundleTransitionPayload(zeroRetire->args, zeroRetire->terminal(), decoded, &marker, &retireSequence),
+      "worker_reset_retirement_request_rejects_zero_sequence");
+  frame.clear();
+  Message::construct(frame, topic, workerBundleResetRetirementResult, encoded, uint64_t(7), uint8_t(1));
+  auto *retired = reinterpret_cast<Message *>(frame.data());
+  suite.expect(decodeWorkerBundleResetReceipt(retired->args, retired->terminal(), receipt) &&
+      receipt.marker == workerBundleResetRetirementResult && receipt.binding == binding && receipt.sequence == 7 &&
+      receipt.applied == 1 && validateNeuronPayloadForBrain(retired->topic, retired->args, retired->terminal()) && !ingress(),
+      "worker_reset_retirement_result_is_exact_and_directional");
+
+  ProdigyBoundWorkerSwitchboardReset proof;
+  proof.binding = binding;
+  proof.machineUUID = 6;
+  proof.sequence = 7;
+  suite.expect(prodigyBoundWorkerSwitchboardResetValid(proof), "worker_reset_empty_owner_set_is_well_formed");
+  proof.owners.owners.push_back({100, 10, binding.targetBundleSHA256});
+  proof.replicatedOwners.push_back({102, 12, binding.sourceBundleSHA256});
+  String resetPayload;
+  BitseryEngine::serialize(resetPayload, proof);
+  ProdigyBoundWorkerSwitchboardReset restored = {};
+  suite.expect(BitseryEngine::deserializeSafe(resetPayload, restored) &&
+      prodigyBoundWorkerSwitchboardResetValid(restored) && restored.binding == binding &&
+      restored.machineUUID == proof.machineUUID && restored.sequence == proof.sequence &&
+      restored.owners.owners.size() == 1 && restored.owners.owners.front().containerUUID == 10 &&
+      restored.replicatedOwners.size() == 1 && restored.replicatedOwners.front().containerID == 102 &&
+      restored.replicatedOwners.front().containerUUID == 12 &&
+      restored.replicatedOwners.front().revision == binding.sourceBundleSHA256,
+      "worker_reset_proof_roundtrips_local_and_replicated_owners");
+  proof.replicatedOwners.front().containerID = 100;
+  suite.expect(!prodigyBoundWorkerSwitchboardResetValid(proof), "worker_reset_rejects_replicated_local_id_collision");
+  proof.replicatedOwners.front().containerID = 102;
+  proof.replicatedOwners.front().containerUUID = 10;
+  suite.expect(!prodigyBoundWorkerSwitchboardResetValid(proof), "worker_reset_rejects_replicated_local_uuid_collision");
+  proof.replicatedOwners.front().containerUUID = 12;
+  proof.owners.owners.push_back({101, 10, binding.targetBundleSHA256});
+  suite.expect(!prodigyBoundWorkerSwitchboardResetValid(proof), "worker_reset_proof_rejects_duplicate_owner_uuid");
+  proof.owners.owners.back().containerUUID = 11;
+  proof.owners.owners.back().containerID = 99;
+  suite.expect(!prodigyBoundWorkerSwitchboardResetValid(proof), "worker_reset_proof_rejects_unordered_owner_ids");
+  frame.clear();
+  binding.targetBundleSHA256 = binding.sourceBundleSHA256;
+  BitseryEngine::serialize(encoded, binding);
+  Message::construct(frame, topic, boundWorkerBundleTransition, encoded);
+  suite.expect(!ingress(), "worker_transition_rejects_same_source_and_target");
+  frame.clear();
+  binding.targetBundleSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
+  binding.authorityGeneration = 0;
+  BitseryEngine::serialize(encoded, binding);
+  Message::construct(frame, topic, boundWorkerBundleTransition, encoded);
+  suite.expect(!ingress(), "worker_transition_rejects_missing_authority");
+
+  frame.clear();
+  const String refusal = workerBundlePreparationRefusal(0x7121);
+  Message::construct(frame, NeuronTopic::updateBundle, false, binding.targetBundleSHA256, refusal);
+  auto *refused = reinterpret_cast<Message *>(frame.data());
+  suite.expect(validateNeuronPayloadForBrain(refused->topic, refused->args, refused->terminal()) &&
+      refusal != workerBundlePreparationRefusal(0x7122),
+      "worker_preparation_refusal_uses_existing_negative_stage_shape_and_exact_operation");
+  frame.clear();
+  Message::construct(frame, NeuronTopic::updateBundle, true, binding.targetBundleSHA256,
+                     workerBundleTransitionStageCapability);
+  auto *advertisement = reinterpret_cast<Message *>(frame.data());
+  suite.expect(validateNeuronPayloadForBrain(advertisement->topic, advertisement->args, advertisement->terminal()),
+      "worker_transition_capability_uses_existing_stage_ack_shape");
+}
+
 int main(void)
 {
   TestSuite suite;
+  testWorkerBundleTransitionWire(suite);
   testGlobalSingleWriterPlan(suite);
 
   {
@@ -861,6 +1021,23 @@ int main(void)
     while (payload.size() < 4097) payload.append('a');
     suite.expect(!brainWireAccepted(1, payload), "local_handoff_neuron_payload_bounded");
     suite.expect(!containerWireAccepted(payload), "local_handoff_container_payload_bounded");
+  }
+
+  {
+    ProdigyHotRetainedSuccessorBootstrap bootstrap;
+    bootstrap.bootstrap.plan.uuid = uint128_t(0x42);
+    String bytes;
+    BitseryEngine::serialize(bytes, bootstrap);
+    ProdigyHotRetainedSuccessorBootstrap decoded;
+    (void)BitseryEngine::deserializeSafe(bytes, decoded);
+    suite.expect(decoded.bootstrap.plan.uuid == uint128_t(0x42),
+                 "hot_retained_bootstrap_reads_the_plan_for_the_supported_version");
+
+    bootstrap.protocolVersion += 1;
+    BitseryEngine::serialize(bytes, bootstrap);
+    decoded.bootstrap.plan.uuid = uint128_t(0x84);
+    suite.expect(!BitseryEngine::deserializeSafe(bytes, decoded) && decoded.bootstrap.plan.uuid == uint128_t(0x84),
+                 "hot_retained_bootstrap_rejects_other_versions_before_decoding_the_plan");
   }
 
   {

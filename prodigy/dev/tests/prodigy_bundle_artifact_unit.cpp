@@ -182,6 +182,188 @@ static bool commandOutput(const String& command, String& output)
   return pclose(pipe) == 0;
 }
 
+static void testProtectedBundleInstall(TestSuite& suite, const String& bundlePath,
+                                       const String& bundleDigest, const String& installRoot)
+{
+  String failure;
+  ProdigyInstallRootPaths installPaths;
+  prodigyBuildInstallRootPaths(installRoot, installPaths);
+  // The transaction prepares a private successor, then exchanges whole roots.
+  // A late failure restores the exact predecessor directory (including inode),
+  // rather than reconstructing it from an archive.
+  struct stat predecessorBinary = {};
+  suite.expect(::stat(installPaths.binaryPath.c_str(), &predecessorBinary) == 0,
+               "transaction_predecessor_binary_stat");
+  String predecessorBinaryBytes = {};
+  Filesystem::openReadAtClose(-1, installPaths.binaryPath, predecessorBinaryBytes);
+  String expectedRuntimeELFDigest = {};
+  suite.expect(prodigyComputeFileSHA256Hex(installPaths.binaryPath, expectedRuntimeELFDigest, &failure),
+               "transaction_expected_runtime_elf_digest");
+  ProdigyPreparedBundleInstall transaction = {};
+  const String wrongDigest = "0000000000000000000000000000000000000000000000000000000000000000"_ctv;
+  suite.expect(!prodigyPrepareBundleInstall(bundlePath, installRoot, wrongDigest, expectedRuntimeELFDigest,
+                   transaction, &failure) && !transaction.prepared,
+               "transaction_rejects_wrong_archive_before_preparation");
+  suite.expect(!prodigyPrepareBundleInstall(bundlePath, installRoot, bundleDigest, wrongDigest,
+                   transaction, &failure) && !transaction.prepared,
+               "transaction_rejects_wrong_elf_and_discards_extracted_stage");
+  suite.expect(prodigyPrepareBundleInstall(bundlePath, installRoot, bundleDigest, expectedRuntimeELFDigest, transaction, &failure),
+               "transaction_prepare_verifies_private_successor");
+  suite.expect(transaction.prepared && !transaction.published && !transaction.predecessorRetained &&
+                   transaction.stageRoot != installRoot && fileExists(transaction.stageRoot),
+               "transaction_prepare_does_not_publish_or_retire_predecessor");
+  suite.expect(prodigyPublishPreparedBundleInstall(transaction, &failure),
+               "transaction_publish_atomically_exchanges_roots");
+  ProdigyInstallRootPaths retainedPredecessorPaths = {};
+  prodigyBuildInstallRootPaths(transaction.stageRoot, retainedPredecessorPaths);
+  struct stat retainedPredecessorBinary = {};
+  suite.expect(transaction.published && transaction.predecessorRetained &&
+                   prodigyPreparedBundleInstallPredecessorCurrent(transaction) &&
+                   ::stat(retainedPredecessorPaths.binaryPath.c_str(), &retainedPredecessorBinary) == 0 &&
+                   retainedPredecessorBinary.st_dev == predecessorBinary.st_dev &&
+                   retainedPredecessorBinary.st_ino == predecessorBinary.st_ino,
+               "transaction_publish_retains_exact_predecessor_inode");
+  suite.expect(prodigyRestorePreparedBundleInstall(transaction, &failure),
+               "transaction_late_failure_restores_predecessor_atomically");
+  struct stat restoredPredecessorBinary = {};
+  String restoredPredecessorBytes = {};
+  Filesystem::openReadAtClose(-1, installPaths.binaryPath, restoredPredecessorBytes);
+  suite.expect(!transaction.published && !transaction.predecessorRetained &&
+                   prodigyPreparedBundleInstallSourceRestored(transaction) &&
+                   ::stat(installPaths.binaryPath.c_str(), &restoredPredecessorBinary) == 0 &&
+                   restoredPredecessorBinary.st_dev == predecessorBinary.st_dev &&
+                   restoredPredecessorBinary.st_ino == predecessorBinary.st_ino &&
+                   restoredPredecessorBytes == predecessorBinaryBytes,
+               "transaction_restore_preserves_source_inode_and_contents");
+  const String incomingRoot = transaction.stageRoot;
+  suite.expect(prodigyDiscardPreparedBundleInstall(transaction, &failure) && !fileExists(incomingRoot),
+               "transaction_discard_removes_only_owned_unpublished_stage");
+
+  // Successful exec keeps the predecessor for rollback until the successor's
+  // authenticated retirement exchange.  Exercise the path-plus-inode record
+  // separately from restore so a mismatch is retryable and cannot delete the
+  // live successor.
+  String installRootPath = {};
+  installRootPath.assign(installRoot);
+  String sentinelRoot = {}, sentinelFile = {}, predecessorLink = {};
+  sentinelRoot.assign(installRoot);
+  sentinelRoot.append(".cleanup-sentinel"_ctv);
+  sentinelFile.assign(sentinelRoot);
+  sentinelFile.append("/keep"_ctv);
+  predecessorLink.assign(installRoot);
+  predecessorLink.append("/cleanup-sentinel-link"_ctv);
+  const int sentinelFD = ::mkdir(sentinelRoot.c_str(), 0700) == 0
+      ? ::open(sentinelFile.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600) : -1;
+  const bool sentinelWritten = sentinelFD >= 0 && ::write(sentinelFD, "x", 1) == 1;
+  const bool sentinelClosed = sentinelFD >= 0 && ::close(sentinelFD) == 0;
+  const bool sentinelReady = sentinelWritten && sentinelClosed &&
+      ::symlink(sentinelRoot.c_str(), predecessorLink.c_str()) == 0;
+  suite.expect(sentinelReady, "transaction_cleanup_symlink_fixture_ready");
+  ProdigyPreparedBundleInstall completed = {};
+  String predecessorStage;
+  uint64_t predecessorDevice = 0, predecessorInode = 0;
+  suite.expect(prodigyPrepareBundleInstall(bundlePath, installRoot, bundleDigest,
+                   expectedRuntimeELFDigest, completed, &failure) &&
+                   prodigyCapturePreparedBundleInstallPredecessor(
+                       completed, predecessorStage, predecessorDevice, predecessorInode),
+               "transaction_success_captures_bounded_predecessor_record_before_publish");
+  suite.expect(!prodigyPreparedBundleInstallPredecessorRecordValid(
+                   installRoot, predecessorStage, 0, predecessorInode) &&
+                   !prodigyPreparedBundleInstallPredecessorRecordValid(
+                       installRoot, installRoot, predecessorDevice, predecessorInode),
+               "transaction_predecessor_record_rejects_zero_identity_and_unbounded_path");
+  suite.expect(prodigyPublishPreparedBundleInstall(completed, &failure) &&
+                   prodigyPreparedBundleInstallPredecessorCurrent(
+                       installRoot, predecessorStage, predecessorDevice, predecessorInode),
+               "transaction_success_retains_exact_predecessor_until_retirement");
+  String retainedPredecessorLink = {};
+  retainedPredecessorLink.assign(predecessorStage);
+  retainedPredecessorLink.append("/cleanup-sentinel-link"_ctv);
+  struct stat retainedLinkMetadata = {};
+  suite.expect(::lstat(retainedPredecessorLink.c_str(), &retainedLinkMetadata) == 0 &&
+                   S_ISLNK(retainedLinkMetadata.st_mode),
+               "transaction_retained_predecessor_contains_external_sentinel_symlink");
+  struct stat publishedSuccessor = {}, retainedSuccessor = {};
+  suite.expect(::lstat(installRootPath.c_str(), &publishedSuccessor) == 0 &&
+                   uint64_t(publishedSuccessor.st_dev) == completed.stageDevice &&
+                   uint64_t(publishedSuccessor.st_ino) == completed.stageInode,
+               "transaction_success_publishes_exact_prepared_successor");
+  suite.expect(!prodigyRetirePreparedBundleInstallPredecessor(
+                   installRoot, predecessorStage, predecessorDevice, predecessorInode + 1, &failure) &&
+                   prodigyPreparedBundleInstallPredecessorCurrent(
+                       installRoot, predecessorStage, predecessorDevice, predecessorInode),
+               "transaction_cleanup_identity_failure_preserves_predecessor_for_retry");
+  suite.expect(prodigyRetirePreparedBundleInstallPredecessor(
+                   installRoot, predecessorStage, predecessorDevice, predecessorInode, &failure) &&
+                   !fileExists(predecessorStage) && ::lstat(installRootPath.c_str(), &retainedSuccessor) == 0 &&
+                   retainedSuccessor.st_dev == publishedSuccessor.st_dev &&
+                   retainedSuccessor.st_ino == publishedSuccessor.st_ino && fileExists(sentinelFile),
+               "transaction_authenticated_retirement_removes_only_exact_predecessor");
+
+  // Ordinary Brain exec retains exactly one predecessor across successor
+  // startup. It is released only while a later update is being prepared,
+  // after that running successor and the durable record are re-proved.
+  ProdigyPreparedBundleInstall selfExec = {};
+  suite.expect(prodigyPrepareSelfExecBundleInstall(bundlePath, installRoot,
+                   bundleDigest, expectedRuntimeELFDigest, selfExec, &failure),
+               "self_exec_transaction_prepares_durable_retirement_record");
+  String privateRecordPath = {};
+  privateRecordPath.assign(selfExec.stageRoot);
+  privateRecordPath.append('/');
+  privateRecordPath.append(prodigySelfExecBundleRetirementRecordName);
+  struct stat privateRecord = {};
+  suite.expect(::lstat(privateRecordPath.c_str(), &privateRecord) == 0 &&
+                   S_ISREG(privateRecord.st_mode) && (privateRecord.st_mode & 0777) == 0600,
+               "self_exec_record_is_private_regular_and_durable_before_publish");
+  const String selfExecPredecessor = selfExec.stageRoot;
+  suite.expect(prodigyPublishPreparedBundleInstall(selfExec, &failure),
+               "self_exec_transaction_publishes_without_retiring_predecessor");
+  String liveRecordPath = {};
+  liveRecordPath.assign(installRoot);
+  liveRecordPath.append('/');
+  liveRecordPath.append(prodigySelfExecBundleRetirementRecordName);
+  suite.expect(fileExists(selfExecPredecessor) && fileExists(liveRecordPath),
+               "self_exec_success_retains_one_rollback_root_and_record");
+
+  ProdigyPreparedBundleInstall overlapping = {};
+  suite.expect(!prodigyPrepareSelfExecBundleInstall(bundlePath, installRoot,
+                   bundleDigest, expectedRuntimeELFDigest, overlapping, &failure) &&
+                   !overlapping.prepared && fileExists(selfExecPredecessor) && fileExists(liveRecordPath),
+               "self_exec_second_transaction_refuses_unretired_predecessor");
+  bool retiredPrior = false;
+  suite.expect(!prodigyRetirePriorSelfExecBundleInstall(
+                   installRoot, installPaths.bundlePath, retiredPrior, &failure) &&
+                   !retiredPrior && fileExists(selfExecPredecessor) && fileExists(liveRecordPath),
+               "self_exec_retirement_rejects_nonrunning_identity_without_deletion");
+  suite.expect(prodigyRetirePriorSelfExecBundleInstall(
+                   installRoot, installPaths.binaryPath, retiredPrior, &failure) &&
+                   retiredPrior && !fileExists(selfExecPredecessor) && !fileExists(liveRecordPath),
+               "self_exec_later_authority_retires_exact_predecessor_and_record");
+
+  struct stat rollbackSource = {};
+  suite.expect(::lstat(installRootPath.c_str(), &rollbackSource) == 0,
+               "self_exec_failed_target_source_identity_captured");
+  ProdigyPreparedBundleInstall failedExec = {};
+  suite.expect(prodigyPrepareSelfExecBundleInstall(bundlePath, installRoot,
+                   bundleDigest, expectedRuntimeELFDigest, failedExec, &failure) &&
+                   prodigyPublishPreparedBundleInstall(failedExec, &failure),
+               "self_exec_failed_target_publishes_reversible_successor");
+  const String failedTargetStage = failedExec.stageRoot;
+  suite.expect(prodigyRestorePreparedBundleInstall(failedExec, &failure),
+               "self_exec_failed_target_restores_exact_source_root");
+  struct stat restoredRollbackSource = {};
+  suite.expect(::lstat(installRootPath.c_str(), &restoredRollbackSource) == 0 &&
+                   restoredRollbackSource.st_dev == rollbackSource.st_dev &&
+                   restoredRollbackSource.st_ino == rollbackSource.st_ino &&
+                   !fileExists(liveRecordPath),
+               "self_exec_failed_target_never_exposes_record_in_restored_source");
+  suite.expect(prodigyDiscardPreparedBundleInstall(failedExec, &failure) &&
+                   !fileExists(failedTargetStage),
+               "self_exec_failed_target_discards_only_restored_successor_stage");
+  (void)::unlink(sentinelFile.c_str());
+  (void)::rmdir(sentinelRoot.c_str());
+}
+
 int main(int argc, char *argv[])
 {
   // Read-only preflight through the same owner used by updateProdigy. This
@@ -194,6 +376,22 @@ int main(int argc, char *argv[])
     dprintf(STDOUT_FILENO, "bundle_approval passed=%d sha256=%s failure=%s\n",
             int(approved), digest.c_str(), failure.c_str());
     return approved ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (argc == 4 && strcmp(argv[1], "--install-transaction") == 0)
+  {
+    TestSuite suite;
+    String bundlePath, installRoot, bundleDigest, failure;
+    bundlePath.assign(argv[2]);
+    installRoot.assign(argv[3]);
+    if (!prodigyApproveBundleArtifact(bundlePath, bundleDigest, &failure) ||
+        !prodigyInstallBundleToRoot(bundlePath, installRoot, &failure))
+    {
+      std::fprintf(stderr, "cannot prepare installer test fixture: %s\n", failure.c_str());
+      return EXIT_FAILURE;
+    }
+    testProtectedBundleInstall(suite, bundlePath, bundleDigest, installRoot);
+    std::fprintf(stderr, "Bundle install transaction failures=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   TestSuite suite;
 
@@ -488,6 +686,8 @@ int main(int argc, char *argv[])
                "installed_bundle_sha256_sidecar_readable");
   suite.expect(failure.size() == 0, "installed_bundle_sha256_sidecar_read_clears_failure");
   suite.expect(installedBundleExpectedDigest == bundleDigest, "installed_bundle_sha256_sidecar_matches_bundle");
+
+  testProtectedBundleInstall(suite, bundlePath, bundleDigest, installRoot);
 
   // A failed durability barrier must leave the predecessor runnable.  This
   // exercises the generated installer with a real failing `sync -f`, rather

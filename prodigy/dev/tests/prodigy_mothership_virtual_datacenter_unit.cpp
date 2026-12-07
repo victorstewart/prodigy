@@ -29,6 +29,140 @@ public:
   }
 };
 
+static void testRegisteredPublicIngressBindings(TestSuite& suite)
+{
+  MothershipProdigyCluster cluster = {};
+  cluster.deploymentMode = MothershipClusterDeploymentMode::test;
+  cluster.datacenterFragment = 1;
+  cluster.test.enableFakeIpv4Boundary = true;
+  cluster.test.machineCount = 2;
+  cluster.topology.version = 12;
+  ClusterStatusReport live = {};
+  live.hasTopology = true;
+  live.topology.version = 12;
+  auto& worker = live.topology.machines.emplace_back();
+  worker.uuid = 0xabc;
+  worker.isBrain = false;
+  prodigyAppendUniqueClusterMachineAddress(worker.addresses.privateAddresses, "10.0.0.11"_ctv, 24);
+  auto& status = live.machineReports.emplace_back();
+  status.machineUUID.assignItoh(worker.uuid);
+  status.state = "healthy"_ctv;
+  status.controlPlaneReachable = true;
+  status.runtimeReady = true;
+  status.bootTimeMs = 100;
+  status.addresses = worker.addresses;
+
+  Vector<String> addresses = {};
+  suite.expect(mothershipParseTestPublicIngressPrefixes("198.18.0.1/32,198.18.0.2/32"_ctv, addresses),
+               "public_ingress_parse_canonical_pair");
+  RoutableSubnetRegistryReport registered = {};
+  registered.success = true;
+  uint128_t subnetUUID = 1;
+  for (const String& address : addresses)
+  {
+    auto& subnet = registered.subnets.emplace_back();
+    (void)ClusterMachine::parseIPAddressLiteral(address, subnet.subnet.network);
+    subnet.subnet.cidr = 32;
+    subnet.uuid = subnetUUID++;
+    subnet.ingressScope = RoutableIngressScope::singleMachine;
+    subnet.machineUUID = worker.uuid;
+  }
+  Vector<MothershipTestPublicIngressBinding> bindings = {}, rejected = {};
+  String failure = {};
+  suite.expect(mothershipResolveTestPublicIngressBindings(cluster, addresses, registered, live, bindings, failure) &&
+               bindings.size() == 2 && bindings[0].machineUUID == 0xabc && bindings[1].machineUUID == 0xabc &&
+               bindings[0].nextHopIPv4.equals("10.0.0.11"_ctv) && bindings[1].nextHopIPv4.equals("10.0.0.11"_ctv),
+               "public_ingress_both_routes_to_one_registered_worker");
+
+  live.topology.version = 11;
+  suite.expect(!mothershipResolveTestPublicIngressBindings(cluster, addresses, registered, live, rejected, failure) &&
+               rejected.empty() && failure.equals("public ingress requires a live registry and current cluster topology"_ctv),
+               "public_ingress_stale_topology_rejects_before_provider");
+  live.topology.version = 12;
+  status.runtimeReady = false;
+  suite.expect(!mothershipResolveTestPublicIngressBindings(cluster, addresses, registered, live, rejected, failure) &&
+               rejected.empty(), "public_ingress_stale_worker_rejects_before_provider");
+  status.runtimeReady = true;
+  registered.subnets[1].machineUUID = 0xdef;
+  suite.expect(!mothershipResolveTestPublicIngressBindings(cluster, addresses, registered, live, rejected, failure) &&
+               rejected.empty(), "public_ingress_foreign_second_owner_rejects_entire_pair");
+  registered.subnets[1].machineUUID = worker.uuid;
+  auto duplicate = registered.subnets[1];
+  duplicate.uuid = 3;
+  registered.subnets.push_back(duplicate);
+  suite.expect(!mothershipResolveTestPublicIngressBindings(cluster, addresses, registered, live, rejected, failure) &&
+               rejected.empty() && failure.equals("public ingress registration ownership is ambiguous"_ctv),
+               "public_ingress_ambiguous_second_owner_rejects_entire_pair");
+  registered.subnets.pop_back();
+  registered.subnets[1].usage = ExternalSubnetUsage::whiteholes;
+  suite.expect(!mothershipResolveTestPublicIngressBindings(cluster, addresses, registered, live, rejected, failure) &&
+               rejected.empty(), "public_ingress_requires_wormhole_registration");
+  registered.subnets[1].usage = ExternalSubnetUsage::wormholes;
+  registered.subnets[0].name = "public-ingress-native"_ctv;
+
+  MothershipProdigyClusterTestConfig previous = cluster.test;
+  previous.fakePublicIngressSourcePreservingIPv4 = "198.18.0.2"_ctv;
+  MothershipProdigyClusterTestConfig selected = previous;
+  selected.fakePublicIngressBindings = bindings;
+  const auto& registration = registered.subnets[0];
+  auto movedRegistration = registration;
+  movedRegistration.machineUUID = 0xdef;
+  suite.expect(!mothershipTestPublicIngressAllowsSubnetMutation(selected, registered, registration.name, nullptr) &&
+               !mothershipTestPublicIngressAllowsSubnetMutation(selected, registered, registration.name, &movedRegistration) &&
+               mothershipTestPublicIngressAllowsSubnetMutation(selected, registered, registration.name, &registration) &&
+               mothershipTestPublicIngressAllowsSubnetMutation(previous, registered, registration.name, nullptr),
+               "public_ingress_committed_owner_requires_unbind_before_removal_or_reassignment");
+  MothershipProdigyClusterTestConfig kernel = previous;
+  unsigned calls = 0;
+  String receipt = {};
+  suite.expect(!mothershipApplyTestPublicIngressPolicy(previous, selected,
+      [&](const auto& expected, const auto& next, String&, String&, bool inverse) {
+        ++calls;
+        if (inverse != (calls == 2)) return false;
+        if (kernel.fakePublicIngressBindings != expected.fakePublicIngressBindings ||
+            !kernel.fakePublicIngressSourcePreservingIPv4.equals(expected.fakePublicIngressSourcePreservingIPv4)) return false;
+        kernel = next;
+        return true;
+      }, [](String& detail) {
+        detail.assign("injected registry write failure"_ctv);
+        return false;
+      }, receipt, failure) && calls == 2 && kernel.fakePublicIngressBindings.empty() &&
+      kernel.fakePublicIngressSourcePreservingIPv4.equals("198.18.0.2"_ctv) &&
+      failure.equals("injected registry write failure; previous routes and source policy restored"_ctv),
+      "public_ingress_registry_failure_reverses_the_exact_applied_policy");
+}
+
+static void testPublicIngressReceiptFencesRegistryGap(TestSuite& suite)
+{
+  char temporary[] = "./vdc-ingress-receipt-unit-XXXXXX";
+  if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "public_ingress_receipt_fixture"); return; }
+  const std::filesystem::path root(temporary);
+  const auto receipt = root / "virtual-datacenter.public-ingress-source";
+  const auto writeReceipt = [&](const char* bytes) {
+    FILE* file = std::fopen(receipt.c_str(), "w");
+    if (!file) return false;
+    const bool okay = std::fputs(bytes, file) >= 0;
+    return std::fclose(file) == 0 && okay;
+  };
+  MothershipProdigyClusterTestConfig committed = {};
+  committed.workspaceRoot.assign(temporary);
+  suite.expect(mothershipTestPublicIngressReceiptMatchesRegistry(committed), "public_ingress_unused_receipt_allows_mutation");
+  const char* routes = "198.18.0.1/32=10.0.0.11";
+  suite.expect(writeReceipt("pending\nabsent\n\n\n\n198.18.0.1/32=10.0.0.11\n") &&
+               !mothershipTestPublicIngressReceiptMatchesRegistry(committed),
+               "public_ingress_pending_before_registry_commit_blocks_mutation");
+  const std::string installed = std::string("\n") + routes + "\n";
+  suite.expect(writeReceipt(installed.c_str()) && !mothershipTestPublicIngressReceiptMatchesRegistry(committed),
+               "public_ingress_applied_ahead_of_registry_commit_blocks_mutation");
+  suite.expect(writeReceipt("pending-inverse\npresent\n\n198.18.0.1/32=10.0.0.11\n\n\n") &&
+               !mothershipTestPublicIngressReceiptMatchesRegistry(committed),
+               "public_ingress_interrupted_inverse_blocks_mutation_until_reconciled");
+  committed.fakePublicIngressBindings.push_back({String("198.18.0.1"_ctv), String("10.0.0.11"_ctv), 0x100, 0x200});
+  suite.expect(writeReceipt(installed.c_str()) && mothershipTestPublicIngressReceiptMatchesRegistry(committed),
+               "public_ingress_matching_receipt_allows_owner_check");
+  std::filesystem::remove_all(root);
+}
+
 static void testBrainCaptureCanonicalPaths(TestSuite& suite)
 {
   char temporary[] = "/tmp/prodigy-capture-paths-XXXXXX";
@@ -83,6 +217,338 @@ static bool containsAddress(const Vector<ClusterMachineAddress>& addresses, cons
     }
   }
   return false;
+}
+
+static void testLegacyRecoveryV6Codec(TestSuite& suite)
+{
+  char temporary[] = "/tmp/prodigy-vdc-recovery-v6-XXXXXX";
+  if (::mkdtemp(temporary) == nullptr)
+  {
+    suite.expect(false, "v6_recovery_fixture");
+    return;
+  }
+  const std::filesystem::path root(temporary);
+  const auto operationDirectory = root / "operation";
+  std::filesystem::create_directory(operationDirectory);
+
+  MothershipVDCBundleRecovery recovery = {};
+  recovery.version = 6;
+  recovery.clusterUUID = 0x7100;
+  recovery.operationID = 0x7200;
+  recovery.runtimeIdentity = 7300;
+  recovery.machineIndex = 1;
+  recovery.testOnlyLegacyBootstrap = true;
+  recovery.expectedOldBundle.assign(
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+  recovery.successorBundle.assign(
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
+  recovery.providerArguments[11].assign("/tmp/prodigy-v6.sock"_ctv);
+  recovery.legacyCheckpointSHA256.assign(
+      "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv);
+  recovery.legacySourceSnapshotSHA256.assign(
+      "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"_ctv);
+  recovery.legacyWorkerBindings = {
+      {2, 0x7102, {1202, 22, 32, 42, 52},
+       "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"_ctv},
+      {3, 0x7103, {1203, 23, 33, 43, 53},
+       "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"_ctv}};
+  String failure = {};
+  MothershipVDCBundleRecovery restored = {};
+  suite.expect(mothershipVDCWriteRecovery(String(operationDirectory.c_str()), recovery, &failure) &&
+                   mothershipVDCReadRecovery(String(operationDirectory.c_str()), restored) &&
+                   restored.version == 6 && restored.testOnlyLegacyBootstrap &&
+                   restored.legacyWorkerBindings.size() == 2 &&
+                   restored.legacyWorkerBindings[0].machineIndex == 2 &&
+                   restored.legacyWorkerBindings[0].machineUUID == 0x7102 &&
+                   restored.legacyWorkerBindings[1].process.pid == 1203 &&
+                   restored.legacyWorkerBindings[1].transportCredentialSeedSHA256 ==
+                       recovery.legacyWorkerBindings[1].transportCredentialSeedSHA256 &&
+                   restored.legacySourceSnapshotSHA256 == recovery.legacySourceSnapshotSHA256,
+               "v6_recovery_roundtrip_binds_exact_worker_process_and_snapshot");
+
+  ProdigyPersistentBootState sourceBoot = {};
+  sourceBoot.bootstrapConfig.nodeRole = ProdigyBootstrapNodeRole::brain;
+  sourceBoot.bootstrapConfig.controlSocketPath = recovery.providerArguments[11];
+  String sourceBootJSON = {}, successorBootJSON = {};
+  renderProdigyPersistentBootStateJSON(sourceBoot, sourceBootJSON);
+  ProdigyLegacyControllerBootstrapCheckpoint checkpoint = {};
+  checkpoint.local.machineUUID = 0x7101;
+  checkpoint.local.datacenterFragment = 1;
+  checkpoint.local.machineFragment = 17;
+  checkpoint.workerMachineUUIDs = {0x7102, 0x7103};
+  checkpoint.sourceBundleSHA256 = recovery.expectedOldBundle;
+  checkpoint.sourceSnapshotSHA256 = recovery.legacySourceSnapshotSHA256;
+  checkpoint.masterAuthorityGeneration = 9;
+  String encodedCheckpoint = {};
+  BitseryEngine::serialize(encodedCheckpoint, checkpoint);
+  ProdigyLegacyControllerBootstrapCheckpoint legacyV1 = checkpoint;
+  legacyV1.protocolVersion = 1;
+  String encodedV1 = {};
+  BitseryEngine::serialize(encodedV1, legacyV1);
+  ProdigyLegacyControllerBootstrapCheckpoint decodedV1 = {};
+  suite.expect(BitseryEngine::deserializeSafe(encodedV1, decodedV1) && decodedV1.protocolVersion == 1 &&
+                   decodedV1.workerMachineUUIDs == checkpoint.workerMachineUUIDs &&
+                   decodedV1.sourceRestoreOperationID == 0 && decodedV1.restoredSourceOperationID == 0 &&
+                   decodedV1.restoredSuccessorBundleSHA256.empty(),
+               "legacy_controller_checkpoint_v1_remains_readable_after_v2_tail");
+  ProdigyPersistentBootState successorBoot = {};
+  suite.expect(mothershipVDCPrepareSupersessionBoot(
+                   sourceBootJSON, recovery, successorBootJSON, &failure, &encodedCheckpoint) &&
+                   parseProdigyPersistentBootStateJSON(successorBootJSON, successorBoot, &failure) &&
+                   successorBoot.bootstrapBundleSupersession.mode ==
+                       ProdigyBootstrapBundleSupersessionMode::legacyControllerBootstrap &&
+                   successorBoot.bootstrapBundleSupersession.expectedIncompleteWorkerBundleSHA256 ==
+                       recovery.expectedOldBundle &&
+                   successorBoot.bootstrapBundleSupersession.localContainerCheckpoint == encodedCheckpoint,
+               "v6_recovery_receipt_preserves_typed_legacy_checkpoint");
+
+  recovery.phase = MothershipVDCRecoveryPhase::complete;
+  MothershipVDCLegacyBootstrapSourceRestore authorization = {};
+  authorization.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::complete;
+  authorization.clusterUUID = recovery.clusterUUID;
+  authorization.sourceOperationID = recovery.operationID;
+  authorization.sourceBundleSHA256 = recovery.expectedOldBundle;
+  authorization.successorBundleSHA256 = recovery.successorBundle;
+  authorization.checkpointSHA256 = recovery.legacyCheckpointSHA256;
+  authorization.sourceJournalSHA256.assign(
+      "1313131313131313131313131313131313131313131313131313131313131313"_ctv);
+  authorization.noConsumptionSnapshotSHA256 = recovery.legacySourceSnapshotSHA256;
+  authorization.noConsumptionAuthorityGeneration = checkpoint.masterAuthorityGeneration;
+  authorization.workerBindings = recovery.legacyWorkerBindings;
+  suite.expect(mothershipVDCLegacyBootstrapRestoreAdmission(
+                   recovery, authorization, checkpoint, recovery.legacyCheckpointSHA256,
+                   authorization.sourceJournalSHA256) ==
+                   MothershipVDCLegacyBootstrapRestoreDisposition::exactInverseRestore,
+               "v6_exact_inverse_restore_authorizes_v7_reuse");
+  authorization.noConsumptionSnapshotSHA256.assign(
+      "1414141414141414141414141414141414141414141414141414141414141414"_ctv);
+  suite.expect(mothershipVDCLegacyBootstrapRestoreAdmission(
+                   recovery, authorization, checkpoint, recovery.legacyCheckpointSHA256,
+                   authorization.sourceJournalSHA256) ==
+                   MothershipVDCLegacyBootstrapRestoreDisposition::freshFencedCheckpoint,
+               "v6_protocol_v2_snapshot_mismatch_requires_fresh_fenced_checkpoint");
+  suite.expect(mothershipVDCLegacyBootstrapRestoreAdmission(
+                   recovery, authorization, legacyV1, recovery.legacyCheckpointSHA256,
+                   authorization.sourceJournalSHA256) ==
+                   MothershipVDCLegacyBootstrapRestoreDisposition::freshFencedCheckpoint,
+               "v6_protocol_v1_snapshot_mismatch_requires_fresh_fenced_checkpoint");
+  authorization.workerBindings[0].process.startTime += 1;
+  suite.expect(mothershipVDCLegacyBootstrapRestoreAdmission(
+                   recovery, authorization, legacyV1, recovery.legacyCheckpointSHA256,
+                   authorization.sourceJournalSHA256) ==
+                   MothershipVDCLegacyBootstrapRestoreDisposition::reject,
+               "v6_protocol_v1_recapture_rejects_worker_binding_drift");
+
+  recovery.version = 7;
+  recovery.sourceRestoreOperationID = 0x7301;
+  recovery.restoredSourceOperationID = 0x7201;
+  recovery.restoredSuccessorBundleSHA256.assign(
+      "1212121212121212121212121212121212121212121212121212121212121212"_ctv);
+  authorization.workerBindings = recovery.legacyWorkerBindings;
+  suite.expect(mothershipVDCLegacyBootstrapRestoreAdmission(
+                   recovery, authorization, checkpoint, recovery.legacyCheckpointSHA256,
+                   authorization.sourceJournalSHA256) ==
+                   MothershipVDCLegacyBootstrapRestoreDisposition::reject,
+               "v7_snapshot_mismatch_cannot_reuse_or_recapture_the_restored_authority");
+  suite.expect(mothershipVDCWriteRecovery(String(operationDirectory.c_str()), recovery, &failure) &&
+                   mothershipVDCReadRecovery(String(operationDirectory.c_str()), restored) &&
+                   restored.version == 7 && restored.sourceRestoreOperationID == recovery.sourceRestoreOperationID &&
+                   restored.restoredSourceOperationID == recovery.restoredSourceOperationID &&
+                   restored.restoredSuccessorBundleSHA256 == recovery.restoredSuccessorBundleSHA256,
+               "v7_recovery_roundtrip_preserves_inverse_restore_authorization");
+
+  recovery.version = 8;
+  recovery.sourceRestoreOperationID = 0;
+  recovery.restoredSourceOperationID = 0;
+  recovery.restoredSuccessorBundleSHA256.clear();
+  recovery.legacySourceAuthorityRecordsSHA256.assign(
+      "1515151515151515151515151515151515151515151515151515151515151515"_ctv);
+  MothershipVDCBundleRecovery preCapture = recovery;
+  preCapture.phase = MothershipVDCRecoveryPhase::frozen;
+  preCapture.legacyCheckpointSHA256.clear();
+  preCapture.legacySourceAuthorityRecordsSHA256.clear();
+  suite.expect(mothershipVDCWriteRecovery(String(operationDirectory.c_str()), preCapture, &failure) &&
+                   mothershipVDCReadRecovery(String(operationDirectory.c_str()), restored) &&
+                   restored.version == 8 && restored.phase == MothershipVDCRecoveryPhase::frozen &&
+                   restored.legacyCheckpointSHA256.empty() && restored.legacySourceAuthorityRecordsSHA256.empty(),
+               "v8_recovery_reads_frozen_pre_checkpoint_journal");
+  preCapture.legacySourceAuthorityRecordsSHA256 = recovery.legacySourceAuthorityRecordsSHA256;
+  suite.expect(mothershipVDCWriteRecovery(String(operationDirectory.c_str()), preCapture, &failure) &&
+                   !mothershipVDCReadRecovery(String(operationDirectory.c_str()), restored),
+               "v8_recovery_rejects_half_populated_pre_checkpoint_journal");
+  checkpoint.protocolVersion = 3;
+  checkpoint.sourceAuthorityRecordsSHA256 = recovery.legacySourceAuthorityRecordsSHA256;
+  authorization.protocolVersion = 2;
+  authorization.noConsumptionSnapshotSHA256.clear();
+  authorization.noConsumptionAuthorityRecordsSHA256 = recovery.legacySourceAuthorityRecordsSHA256;
+  authorization.workerBindings = recovery.legacyWorkerBindings;
+  suite.expect(mothershipVDCLegacyBootstrapRestoreAdmission(
+                   recovery, authorization, checkpoint, recovery.legacyCheckpointSHA256,
+                   authorization.sourceJournalSHA256) ==
+                   MothershipVDCLegacyBootstrapRestoreDisposition::exactInverseRestore,
+               "v8_checkpoint_v3_raw_authority_proof_authorizes_exact_restore");
+  authorization.noConsumptionAuthorityRecordsSHA256.assign(
+      "1616161616161616161616161616161616161616161616161616161616161616"_ctv);
+  suite.expect(mothershipVDCLegacyBootstrapRestoreAdmission(
+                   recovery, authorization, checkpoint, recovery.legacyCheckpointSHA256,
+                   authorization.sourceJournalSHA256) ==
+                   MothershipVDCLegacyBootstrapRestoreDisposition::reject,
+               "v8_rejects_mismatched_raw_authority_proof");
+  authorization.noConsumptionAuthorityRecordsSHA256 = recovery.legacySourceAuthorityRecordsSHA256;
+  suite.expect(mothershipVDCWriteRecovery(String(operationDirectory.c_str()), recovery, &failure) &&
+                   mothershipVDCReadRecovery(String(operationDirectory.c_str()), restored) &&
+                   restored.version == 8 &&
+                   restored.legacySourceAuthorityRecordsSHA256 == recovery.legacySourceAuthorityRecordsSHA256 &&
+                   restored.sourceRestoreOperationID == 0 && restored.restoredSuccessorBundleSHA256.empty(),
+               "v8_recovery_roundtrip_preserves_raw_authority_and_optional_provenance");
+  std::filesystem::remove_all(root);
+}
+
+static void testLegacySourceRestoreV1Codec(TestSuite& suite)
+{
+  char temporary[] = "/tmp/prodigy-vdc-source-restore-v1-XXXXXX";
+  if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "source_restore_v1_fixture"); return; }
+  const std::filesystem::path root(temporary);
+  MothershipVDCLegacyBootstrapSourceRestore restore = {};
+  restore.protocolVersion = 1;
+  restore.clusterUUID = 0x8100; restore.sourceOperationID = 0x8101; restore.restoreOperationID = 0x8102;
+  restore.runtimeIdentity = 8103; restore.machineIndex = 1;
+  restore.provider = {101, 11, 12, 13, 14}; restore.worker = {102, 21, 22, 23, 24};
+  restore.adopter = {103, 31, 32, 33, 34}; restore.replacement = {104, 41, 42, 43, 44};
+  for (String *field : {&restore.sourceJournalSHA256, &restore.sourceBundleSHA256, &restore.successorBundleSHA256,
+                         &restore.sourceExecutableSHA256, &restore.successorExecutableSHA256, &restore.sourceBootSHA256,
+                         &restore.successorBootSHA256, &restore.checkpointSHA256, &restore.noConsumptionSnapshotSHA256})
+    field->assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+  restore.successorBundleSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
+  restore.noConsumptionAuthorityGeneration = 9; restore.stateDevice = 1; restore.stateInode = 2;
+  restore.secretsDevice = 3; restore.secretsInode = 4; restore.providerCgroup.assign("/prodigy-vdc-8103/provider\n"_ctv);
+  restore.workerCgroup.assign("/prodigy-vdc-8103/machine1/prodigy-runtime\n"_ctv);
+  for (String& argument : restore.providerArguments) argument.assign("fixture"_ctv);
+  restore.providerArguments[0].assign("/tmp/vdc"_ctv);
+  restore.workerBindings.push_back({2, 0x8104, {105, 51, 52, 53, 54},
+      "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv});
+  String failure = {}; MothershipVDCLegacyBootstrapSourceRestore decoded = {};
+  suite.expect(mothershipVDCLegacyBootstrapSourceRestoreValid(restore) &&
+                   mothershipVDCWriteLegacyBootstrapSourceRestore(String(temporary), restore, &failure) &&
+                   mothershipVDCReadLegacyBootstrapSourceRestore(String(temporary), decoded) &&
+                   decoded.restoreOperationID == restore.restoreOperationID && decoded.workerBindings.size() == 1 &&
+                   mothershipVDCLegacyBootstrapRestoreMayAdvance(decoded, MothershipVDCLegacyBootstrapSourceRestorePhase::accepted),
+               "source_restore_v1_codec_durable_roundtrip");
+  decoded.protocolVersion = 2;
+  suite.expect(!mothershipVDCLegacyBootstrapSourceRestoreValid(decoded), "source_restore_v2_rejects_missing_raw_authority_proof");
+  restore.protocolVersion = 2;
+  restore.noConsumptionAuthorityRecordsSHA256.assign(
+      "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"_ctv);
+  suite.expect(mothershipVDCLegacyBootstrapSourceRestoreValid(restore) &&
+                   mothershipVDCWriteLegacyBootstrapSourceRestore(String(temporary), restore, &failure) &&
+                   mothershipVDCReadLegacyBootstrapSourceRestore(String(temporary), decoded) &&
+                   decoded.protocolVersion == 2 &&
+                   decoded.noConsumptionAuthorityRecordsSHA256 == restore.noConsumptionAuthorityRecordsSHA256,
+               "source_restore_v2_roundtrip_preserves_raw_authority_proof");
+  restore.protocolVersion = 1;
+  restore.noConsumptionSnapshotSHA256.clear();
+  suite.expect(!mothershipVDCLegacyBootstrapSourceRestoreValid(restore), "source_restore_v1_rejects_missing_no_consumption_proof");
+  restore.protocolVersion = 2;
+  suite.expect(mothershipVDCLegacyBootstrapSourceRestoreValid(restore),
+               "source_restore_v2_accepts_raw_proof_without_legacy_snapshot");
+  restore.noConsumptionSnapshotSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+  restore.workerBindings[0].machineUUID = 0;
+  suite.expect(!mothershipVDCLegacyBootstrapSourceRestoreValid(restore), "source_restore_v1_rejects_worker_identity_drift");
+  std::filesystem::remove_all(root);
+}
+
+static void testLegacySourceRestoreAtomicExchange(TestSuite& suite)
+{
+  char temporary[] = "/tmp/prodigy-vdc-source-exchange-XXXXXX";
+  if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "source_restore_exchange_fixture"); return; }
+  const std::filesystem::path root(temporary), installedParent = root / "machine-root",
+      previousParent = root / "recovery", first = installedParent / "installed", second = previousParent / "previous";
+  std::filesystem::create_directory(installedParent); std::filesystem::create_directory(previousParent);
+  std::filesystem::create_directory(first); std::filesystem::create_directory(second);
+  { std::ofstream(first / "identity") << "successor"; std::ofstream(second / "identity") << "source"; }
+  String failure = {};
+  const bool exchanged = mothershipVDCAtomicExchangeDirectories(String(first.c_str()), String(second.c_str()), &failure);
+  std::string firstText, secondText;
+  if (exchanged) { std::ifstream(first / "identity") >> firstText; std::ifstream(second / "identity") >> secondText; }
+  suite.expect(exchanged && firstText == "source" && secondText == "successor",
+               "source_restore_atomic_exchange_preserves_both_roots");
+  const auto link = root / "unsafe";
+  std::filesystem::create_directory_symlink(first, link);
+  suite.expect(!mothershipVDCAtomicExchangeDirectories(String(link.c_str()), String(second.c_str()), &failure),
+               "source_restore_atomic_exchange_rejects_symlink_path");
+  std::filesystem::remove_all(root);
+}
+
+static void testLegacySourceRestoreCommittedHold(TestSuite& suite)
+{
+  pid_t child = ::fork();
+  if (child == 0) { while (true) ::pause(); }
+  suite.expect(child > 0, "source_restore_hold_guard_fixture");
+  if (child <= 0) return;
+  MothershipVDCProcessIdentity identity = {};
+  String failure = {};
+  bool held = false;
+  if (mothershipVDCReadProcess(child, identity))
+  {
+    MothershipVDCProcessResumeGuard guard(identity);
+    held = guard.freeze(&failure) && guard.holdStopped(&failure) &&
+        mothershipVDCWaitForStoppedState(identity, true);
+  }
+  suite.expect(held, "source_restore_committed_guard_leaves_exact_process_stopped");
+  if (mothershipVDCProcessMatches(identity))
+  {
+    (void)mothershipVDCSignal(identity, SIGCONT);
+    (void)mothershipVDCWaitForStoppedState(identity, false);
+    (void)mothershipVDCSignal(identity, SIGKILL);
+  }
+  int status = 0;
+  while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+}
+
+static void testLegacySourceRestoreTerminationFence(TestSuite& suite)
+{
+  pid_t child = ::fork();
+  if (child == 0) { while (true) ::pause(); }
+  suite.expect(child > 0, "source_restore_termination_fence_fixture");
+  if (child <= 0) return;
+  MothershipVDCProcessIdentity identity = {};
+  const bool bound = mothershipVDCReadProcess(child, identity);
+  suite.expect(bound, "source_restore_termination_fence_binds_exact_process");
+  if (bound) (void)mothershipVDCSignal(identity, SIGKILL);
+  bool terminal = false;
+  for (unsigned attempt = 0; attempt < 200; ++attempt)
+  {
+    if (mothershipVDCTerminatingProcessMatchesStat(identity)) { terminal = true; break; }
+    ::usleep(10000);
+  }
+  suite.expect(terminal && !mothershipVDCProcessMatches(identity),
+               "source_restore_termination_fence_accepts_only_bound_zombie");
+  int status = 0;
+  while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+  suite.expect(!mothershipVDCTerminatingProcessMatchesStat(identity),
+               "source_restore_termination_fence_expires_after_reap");
+}
+
+static void testLegacyCheckpointUsesFencedStoreCopy(TestSuite& suite)
+{
+  std::string sourcePath = __FILE__;
+  const size_t root = sourcePath.rfind("/dev/tests/");
+  suite.expect(root != std::string::npos, "legacy_fenced_copy_locates_mothership_owner");
+  if (root == std::string::npos) return;
+  sourcePath.resize(root);
+  sourcePath += "/mothership/mothership.cpp";
+  String source = {};
+  suite.expect(mothershipVDCRead(String(sourcePath.c_str()), source, 16 * 1024 * 1024),
+               "legacy_fenced_copy_reads_mothership_owner");
+  std::string text(reinterpret_cast<const char *>(source.data()), source.size());
+  const size_t callback = text.find("mothershipCaptureNeuronCheckpoint(local");
+  const size_t waitFrozen = text.find("mothershipVDCWaitStopped(operation.worker)", callback);
+  const size_t frozenCopy = text.find("mothershipVDCCopyPrivateStateTree(source, frozenCopy", waitFrozen);
+  const size_t frozenSnapshot = text.find("BitseryEngine::serialize(snapshotBytes, frozenSnapshot)", frozenCopy);
+  suite.expect(callback != std::string::npos && waitFrozen != std::string::npos &&
+                   frozenCopy != std::string::npos && frozenSnapshot != std::string::npos &&
+                   callback < waitFrozen && waitFrozen < frozenCopy && frozenCopy < frozenSnapshot,
+               "legacy_checkpoint_hashes_post_callback_fenced_store_authority");
 }
 
 static void testPublicationPreservesSelectedMachine(TestSuite& suite)
@@ -701,7 +1167,7 @@ workspace="$PWD/workspace"
 filesystem_root="$PWD/filesystem-root"
 filesystem_image="$PWD/filesystem-image"
 control_socket_path="$PWD/control/mothership.sock"
-fake_boundary=0
+boundary_owned=0
 machine_bpffs_path() { printf '%s/machine%s\n' "$filesystem_root/bpffs" "$1"; }
 mountpoint() { return 1; }
 vdc_owned_resources_absent
@@ -713,7 +1179,8 @@ mkdir -p "${control_socket_path%/*}"
 ! vdc_owned_resources_absent
 rm -f "$control_socket_path"
 rmdir "${control_socket_path%/*}"
-fake_boundary=1
+boundary_owned=1
+runtime_identity=917
 boundary_bpffs="$PWD/boundary-bpffs"
 boundary_lock="$PWD/boundary-lock"
 host_edge=vdc-clean-edge
@@ -917,8 +1384,23 @@ static void testFrozenServiceCgroupUsesOwnedFixtureRoot(TestSuite& suite)
 
 int main(void)
 {
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && std::strcmp(only, "legacy-recovery-v6-codec") == 0)
+  {
+    TestSuite suite = {};
+    testLegacyRecoveryV6Codec(suite);
+    testLegacyCheckpointUsesFencedStoreCopy(suite);
+    testLegacySourceRestoreV1Codec(suite);
+    testLegacySourceRestoreAtomicExchange(suite);
+    testLegacySourceRestoreCommittedHold(suite);
+    testLegacySourceRestoreTerminationFence(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   TestSuite suite;
   testBrainCaptureCanonicalPaths(suite);
+  testRegisteredPublicIngressBindings(suite);
+  testPublicIngressReceiptFencesRegistryGap(suite);
+  testLegacyCheckpointUsesFencedStoreCopy(suite);
   testPublicationPreservesSelectedMachine(suite);
   testTwoPhaseStartGate(suite);
   testUnexpectedRuntimeExitPreservesLiveApplicationCgroup(suite);
@@ -1135,6 +1617,44 @@ int main(void)
                  "bootstrap_every_member_tls_identity_matches_ready_identity");
   }
 
+  ProdigyMasterAuthorityRuntimeState frozenAuthority = {};
+  frozenAuthority.generation = 12;
+  auto& root = frozenAuthority.transportCredentialAuthorityRoot;
+  root.authorityEpoch = 2;
+  root.keyEpoch = 3;
+  root.authorityGeneration = 10;
+  std::memset(root.root, 0x49, sizeof(root.root));
+  auto& enrolled = frozenAuthority.transportCredentialEnrollments;
+  for (auto role : {ProdigyTransportCredentialNodeRole::brain, ProdigyTransportCredentialNodeRole::neuron})
+  {
+    auto& member = enrolled.emplace_back();
+    member.role = role;
+    member.nodeUUID = role == ProdigyTransportCredentialNodeRole::brain ? 0x851 : 0x852;
+    member.operationUUID = member.nodeUUID + 8;
+    member.clusterUUID = 0x850;
+    member.authorityEpoch = root.authorityEpoch;
+    member.keyEpoch = root.keyEpoch;
+    member.authorityGeneration = root.authorityGeneration;
+    member.state = ProdigyTransportCredentialEnrollmentState::active;
+  }
+  ProdigyPersistentLocalBrainState selected = {}, retained = {};
+  suite.expect(prodigyBuildLocalTransportCredentialState(root, enrolled, enrolled[0].nodeUUID,
+                   enrolled[0].role, selected, frozenAuthority.generation) &&
+                   prodigyBuildLocalTransportCredentialState(root, enrolled, enrolled[1].nodeUUID,
+                       enrolled[1].role, retained, frozenAuthority.generation),
+               "recovery_constructs_frozen_brain_and_worker_credentials");
+  suite.expect(mothershipVDCFrozenTransportEnrollment(selected, frozenAuthority, 0x850, enrolled[0].role) &&
+                   mothershipVDCFrozenTransportEnrollment(retained, frozenAuthority, 0x850, enrolled[1].role),
+               "recovery_accepts_only_exact_frozen_aegis_cohort");
+  suite.expect(!mothershipVDCFrozenTransportEnrollment(retained, frozenAuthority, 0x850, enrolled[0].role),
+               "recovery_cannot_substitute_worker_for_brain");
+  retained.transportCredentials.self.secret[0] ^= 1;
+  suite.expect(!mothershipVDCFrozenTransportEnrollment(retained, frozenAuthority, 0x850, enrolled[1].role),
+               "recovery_rejects_matching_worker_descriptor_with_wrong_secret");
+  selected.transportCredentials = {};
+  suite.expect(!mothershipVDCFrozenTransportEnrollment(selected, frozenAuthority, 0x850, enrolled[0].role),
+               "recovery_rejects_brain_without_aegis_before_commit");
+
   uint64_t parsed = 0;
   char processState = 0;
   String processStat = "917 (provider ) with spaces) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 123456 0\n"_ctv;
@@ -1275,8 +1795,62 @@ int main(void)
                  restored.retainedTCX[0].linkID == 0 && restored.retainedTCX[1].programID == 0,
                  "recovery_does_not_invent_retained_links_for_old_journal");
     recovery.version = 5;
-    suite.expect(mothershipVDCWriteRecovery(directory, recovery, &failure) && mothershipVDCReadRecovery(directory, restored) == false,
-                 "recovery_rejects_unknown_journal_version");
+    recovery.testOnlyLegacyBootstrap = true;
+    recovery.legacyWorkerMachineUUIDs = {0x7102, 0x7103};
+    recovery.legacyWorkerProcesses = {{1202, 22, 32, 42, 52}, {1203, 23, 33, 43, 53}};
+    recovery.legacyCheckpointSHA256.assign(
+        "dededededededededededededededededededededededededededededededede"_ctv);
+    suite.expect(mothershipVDCWriteRecovery(directory, recovery, &failure) &&
+                     mothershipVDCReadRecovery(directory, restored) && restored.version == 5 &&
+                     restored.testOnlyLegacyBootstrap && restored.legacyWorkerMachineUUIDs.size() == 2 &&
+                     restored.legacyWorkerMachineUUIDs[1] == 0x7103 &&
+                     restored.legacyWorkerProcesses.size() == 2 &&
+                     restored.legacyWorkerProcesses[0].pid == 1202 &&
+                     restored.legacyCheckpointSHA256 == recovery.legacyCheckpointSHA256,
+                 "recovery_preserves_typed_legacy_controller_bootstrap_cohort");
+    recovery.version = 6;
+    recovery.legacyWorkerMachineUUIDs.clear();
+    recovery.legacyWorkerProcesses.clear();
+    recovery.legacyWorkerBindings = {
+        {2, 0x7102, {1202, 22, 32, 42, 52}, "abababababababababababababababababababababababababababababababab"_ctv},
+        {3, 0x7103, {1203, 23, 33, 43, 53}, "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"_ctv}};
+    recovery.legacySourceSnapshotSHA256.assign(
+        "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"_ctv);
+    suite.expect(mothershipVDCWriteRecovery(directory, recovery, &failure) && mothershipVDCReadRecovery(directory, restored) &&
+                     restored.version == 6 && restored.legacyWorkerBindings.size() == 2 &&
+                     restored.legacyWorkerBindings[0].machineIndex == 2 && restored.legacyWorkerBindings[1].machineUUID == 0x7103 &&
+                     restored.legacyWorkerBindings[1].process.pid == 1203 &&
+                     restored.legacyWorkerBindings[0].transportCredentialSeedSHA256 == recovery.legacyWorkerBindings[0].transportCredentialSeedSHA256 &&
+                     restored.legacySourceSnapshotSHA256 == recovery.legacySourceSnapshotSHA256,
+                 "recovery_preserves_v6_typed_worker_transport_bindings");
+    recovery.version = 7;
+    recovery.sourceRestoreOperationID = 0x7104;
+    recovery.restoredSourceOperationID = 0x7105;
+    recovery.restoredSuccessorBundleSHA256.assign(
+        "abababababababababababababababababababababababababababababababab"_ctv);
+    suite.expect(mothershipVDCWriteRecovery(directory, recovery, &failure) && mothershipVDCReadRecovery(directory, restored) &&
+                     restored.version == 7 && restored.sourceRestoreOperationID == recovery.sourceRestoreOperationID &&
+                     restored.restoredSourceOperationID == recovery.restoredSourceOperationID &&
+                     restored.restoredSuccessorBundleSHA256 == recovery.restoredSuccessorBundleSHA256,
+                 "recovery_preserves_v7_inverse_restore_authorization");
+    auto exact = recovery;
+    exact.version = 9;
+    exact.machineIndex = 1;
+    exact.testOnlyLegacyBootstrap = false;
+    exact.legacySourceSnapshotSHA256.clear();
+    exact.legacySourceAuthorityRecordsSHA256 = exact.expectedOldBundle;
+    exact.retainedWorkerExecutableSHA256 = exact.successorBundle;
+    suite.expect(mothershipVDCWriteRecovery(directory, exact, &failure) &&
+                     mothershipVDCReadRecovery(directory, restored) && restored.version == 9 &&
+                     !restored.testOnlyLegacyBootstrap && restored.sourceRestoreOperationID == 0 &&
+                     restored.legacyWorkerBindings.size() == exact.legacyWorkerBindings.size() &&
+                     restored.legacySourceAuthorityRecordsSHA256 == exact.legacySourceAuthorityRecordsSHA256 &&
+                     restored.retainedWorkerExecutableSHA256 == exact.retainedWorkerExecutableSHA256,
+                 "recovery_preserves_v9_generic_worker_and_frozen_authority_proof");
+    exact.legacySourceAuthorityRecordsSHA256.clear();
+    suite.expect(mothershipVDCWriteRecovery(directory, exact, &failure) &&
+                     !mothershipVDCReadRecovery(directory, restored),
+                 "recovery_refuses_ready_v9_record_without_frozen_authority");
     String path = {}; mothershipVirtualDatacenterPath(directory, "operation", path);
     ::unlink(path.c_str()); ::rmdir(recoveryDirectory);
   }
@@ -1290,6 +1864,13 @@ int main(void)
   renderProdigyPersistentBootStateJSON(retainedBoot, originalBoot);
   recovery.machineIndex = 1;
   recovery.providerArguments[11] = controlSocketPath;
+  recovery.version = 3;
+  recovery.testOnlyLegacyBootstrap = false;
+  recovery.legacyWorkerMachineUUIDs.clear();
+  recovery.legacyWorkerProcesses.clear();
+  recovery.legacyWorkerBindings.clear();
+  recovery.legacyCheckpointSHA256.clear();
+  recovery.legacySourceSnapshotSHA256.clear();
   suite.expect(mothershipVDCPrepareSupersessionBoot(originalBoot, recovery, successorBoot, &failure),
                "recovery_prepares_bound_bootstrap_receipt");
   ProdigyPersistentBootState successorState = {};
@@ -1309,6 +1890,78 @@ int main(void)
   recovery.providerArguments[11] = "/tmp/another-cluster.sock"_ctv;
   suite.expect(mothershipVDCPrepareSupersessionBoot(originalBoot, recovery, successorBoot, &failure) == false,
                "recovery_rejects_bootstrap_control_identity_mismatch");
+  recovery.providerArguments[11] = controlSocketPath;
+  {
+    auto prior = recovery;
+    prior.version = 8;
+    prior.testOnlyLegacyBootstrap = true;
+    prior.phase = MothershipVDCRecoveryPhase::frozen;
+    prior.adopter = {};
+    prior.replacement = {};
+    prior.expectedIncompleteWorkerBundle.clear();
+    const String refusal("legacy bootstrap requires an idle bundle-update authority"_ctv);
+    suite.expect(mothershipVDCMayReplaceIdleCheckpointRefusal(prior, prior.expectedOldBundle,
+                     prior.expectedOldBundle, refusal),
+                 "recovery_allows_exact_idle_checkpoint_refusal_to_be_superseded");
+    suite.expect(!mothershipVDCMayReplaceIdleCheckpointRefusal(prior, prior.expectedOldBundle,
+                     prior.expectedOldBundle, "checkpoint timeout"_ctv),
+                 "recovery_refuses_to_supersede_an_ambiguous_checkpoint_failure");
+    prior.phase = MothershipVDCRecoveryPhase::committed;
+    suite.expect(!mothershipVDCMayReplaceIdleCheckpointRefusal(prior, prior.expectedOldBundle,
+                     prior.expectedOldBundle, refusal),
+                 "recovery_never_supersedes_a_committed_handoff");
+
+    auto exact = recovery;
+    exact.version = 9;
+    ProdigyLegacyControllerBootstrapCheckpoint checkpoint = {};
+    checkpoint.local.machineUUID = 0x7101;
+    checkpoint.local.datacenterFragment = 1;
+    checkpoint.local.machineFragment = 17;
+    checkpoint.workerMachineUUIDs = {0x7102, 0x7103, 0x7104};
+    checkpoint.sourceBundleSHA256 = exact.expectedIncompleteWorkerBundle;
+    checkpoint.masterAuthorityGeneration = 1;
+    checkpoint.sourceAuthorityRecordsSHA256 = exact.expectedIncompleteWorkerBundle;
+    String encoded = {}, digest = {};
+    ProdigyPersistentBootState checked = {};
+    suite.expect(BitseryEngine::serialize(encoded, checkpoint) &&
+                     prodigyComputeSHA256Hex(encoded, digest, &failure) &&
+                     mothershipVDCPrepareSupersessionBoot(originalBoot, exact, successorBoot, &failure, &encoded) &&
+                     parseProdigyPersistentBootStateJSON(successorBoot, checked, &failure) &&
+                     checked.bootstrapBundleSupersession.authenticatedSourceCheckpoint &&
+                     checked.bootstrapBundleSupersession.mode == ProdigyBootstrapBundleSupersessionMode::incompleteUpdate &&
+                     checked.bootstrapBundleSupersession.localContainerCheckpoint == encoded &&
+                     checked.bootstrapBundleSupersession.localContainerCheckpointSHA256 == digest,
+                 "recovery_boot_receipt_binds_frozen_authority_and_empty_local_inventory");
+  }
+  recovery.version = 6;
+  recovery.testOnlyLegacyBootstrap = true;
+  recovery.expectedIncompleteWorkerBundle.clear();
+  ProdigyLegacyControllerBootstrapCheckpoint legacyCheckpoint = {};
+  legacyCheckpoint.local.machineUUID = 0x7101;
+  legacyCheckpoint.local.datacenterFragment = 1;
+  legacyCheckpoint.local.machineFragment = 17;
+  legacyCheckpoint.workerMachineUUIDs = {0x7102, 0x7103};
+  legacyCheckpoint.sourceBundleSHA256 = recovery.expectedOldBundle;
+  legacyCheckpoint.sourceSnapshotSHA256.assign(
+      "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"_ctv);
+  legacyCheckpoint.masterAuthorityGeneration = 9;
+  String serializedLegacyCheckpoint = {};
+  BitseryEngine::serialize(serializedLegacyCheckpoint, legacyCheckpoint);
+  suite.expect(mothershipVDCPrepareSupersessionBoot(
+                   originalBoot, recovery, successorBoot, &failure, &serializedLegacyCheckpoint),
+               "recovery_prepares_typed_legacy_controller_bootstrap_receipt");
+  successorState = {};
+  ProdigyLegacyControllerBootstrapCheckpoint decodedLegacyCheckpoint = {};
+  suite.expect(parseProdigyPersistentBootStateJSON(successorBoot, successorState, &failure) &&
+                   successorState.bootstrapBundleSupersession.mode ==
+                       ProdigyBootstrapBundleSupersessionMode::legacyControllerBootstrap &&
+                   successorState.bootstrapBundleSupersession.expectedIncompleteWorkerBundleSHA256 ==
+                       recovery.expectedOldBundle &&
+                   BitseryEngine::deserializeSafe(
+                       successorState.bootstrapBundleSupersession.localContainerCheckpoint,
+                       decodedLegacyCheckpoint) &&
+                   decodedLegacyCheckpoint.workerMachineUUIDs == legacyCheckpoint.workerMachineUUIDs,
+               "recovery_legacy_receipt_binds_source_target_checkpoint_and_cohort");
   // Signal only this test's own child. A stale start-time must not affect it.
   pid_t child = ::fork();
   if (child == 0) { while (true) ::pause(); }
@@ -1340,26 +1993,37 @@ int main(void)
   char copyRoot[] = "./vdc-private-copy-unit.XXXXXX";
   if (::mkdtemp(copyRoot) != nullptr)
   {
-    String source = {}, nested = {}, file = {}, destination = {}, copied = {};
+    String source = {}, nested = {}, file = {}, empty = {}, destination = {}, copied = {}, copiedEmpty = {}, copiedNested = {};
     source.snprintf<"{}/source"_ctv>(String(copyRoot));
     nested.snprintf<"{}/nested"_ctv>(source);
     file.snprintf<"{}/value"_ctv>(nested);
+    empty.snprintf<"{}/empty"_ctv>(nested);
     destination.snprintf<"{}/destination"_ctv>(String(copyRoot));
     copied.snprintf<"{}/nested/value"_ctv>(destination);
+    copiedEmpty.snprintf<"{}/nested/empty"_ctv>(destination);
+    copiedNested.snprintf<"{}/nested"_ctv>(destination);
     suite.expect(::mkdir(source.c_str(), 0700) == 0 && ::mkdir(nested.c_str(), 0700) == 0,
                  "recovery_private_copy_fixture_directories");
-    String payload = "private-state-value"_ctv;
-    suite.expect(mothershipVirtualDatacenterWriteFile(file, payload, 0600, &failure),
+    std::string bytes(128 * 1024 + 17, '\0');
+    for (size_t index = 0; index < bytes.size(); ++index) bytes[index] = char(index & 0xff);
+    String payload = {};
+    payload.append(bytes.data(), bytes.size());
+    suite.expect(mothershipVirtualDatacenterWriteFile(file, payload, 0644, &failure) &&
+                     mothershipVirtualDatacenterWriteFile(empty, {}, 0644, &failure),
                  "recovery_private_copy_fixture_file");
-    suite.expect(mothershipVDCCopyPrivateStateTree(source, destination, &failure),
-                 "recovery_private_copy_accepts_regular_tree");
+    const bool copiedTree = mothershipVDCCopyPrivateStateTree(source, destination, &failure);
+    if (!copiedTree) std::fprintf(stderr, "private state copy: %s\n", failure.c_str());
+    suite.expect(copiedTree, "recovery_private_copy_accepts_regular_tree");
     String observed = {};
-    struct stat copiedState = {}, copiedDirectory = {};
-    suite.expect(mothershipVDCRead(copied, observed) && observed == payload &&
+    struct stat copiedState = {}, copiedEmptyState = {}, copiedDirectory = {}, copiedNestedState = {};
+    suite.expect(mothershipVDCRead(copied, observed, payload.size()) && observed == payload &&
                      ::stat(copied.c_str(), &copiedState) == 0 &&
+                     ::stat(copiedEmpty.c_str(), &copiedEmptyState) == 0 &&
                      ::stat(destination.c_str(), &copiedDirectory) == 0 &&
+                     ::stat(copiedNested.c_str(), &copiedNestedState) == 0 &&
                      (copiedState.st_mode & 0777) == 0600 &&
-                     (copiedDirectory.st_mode & 0777) == 0700,
+                     (copiedEmptyState.st_mode & 0777) == 0600 && copiedEmptyState.st_size == 0 &&
+                     (copiedDirectory.st_mode & 0777) == 0700 && (copiedNestedState.st_mode & 0777) == 0700,
                  "recovery_private_copy_preserves_bytes_with_private_modes");
 
     String symlinkSource = {}, symlinkPath = {}, symlinkDestination = {};

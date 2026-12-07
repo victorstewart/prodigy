@@ -114,6 +114,11 @@ static void testAllMastersSeedBootstrapSchema(TestSuite& suite)
     candidate.authoritativeTopology.machines.back().uuid = self.uuid; candidate.authoritativeTopology.machines.back().isBrain = true;
     auto initialPlan = plan; initialPlan.isStateful = true; initialPlan.stateful.writerMode = StatefulWriterMode::allMasters;
     initialPlan.canaryCount = 0; initialPlan.config = initial.targetConfig;
+    initialPlan.stateful.clientPrefix = MeshRegistry::Hot::clients;
+    initialPlan.stateful.siblingPrefix = MeshRegistry::Hot::siblings;
+    initialPlan.stateful.cousinPrefix = MeshRegistry::Hot::cousins;
+    initialPlan.stateful.seedingPrefix = MeshRegistry::Hot::seeding;
+    initialPlan.stateful.shardingPrefix = MeshRegistry::Hot::sharding;
     String serializedPlan; BitseryEngine::serialize(serializedPlan, initialPlan);
     String planHash; prodigyComputeSHA256Hex(serializedPlan, planHash);
     initial.initialAllMastersSeedBootstrap.planSHA256 = planHash;
@@ -122,6 +127,22 @@ static void testAllMastersSeedBootstrapSchema(TestSuite& suite)
     auto install = query; install.query = false;
     install.expectedAuthorityGeneration = candidate.masterAuthorityRuntimeState.generation;
     install.expectedMasterUUID = self.uuid; install.expectedMasterBootNs = candidate.boottimens;
+    auto legacyPlan = initialPlan;
+    legacyPlan.stateful.clientPrefix = 0;
+    auto missingClientRole = install;
+    missingClientRole.deploymentPlan.clear();
+    suite.expect(BitseryEngine::serialize(missingClientRole.deploymentPlan, legacyPlan) &&
+        prodigyComputeSHA256Hex(missingClientRole.deploymentPlan, missingClientRole.scope.planSHA256),
+        "initial_bootstrap_seals_noncanonical_fixture_bytes");
+    auto multiGroup = install; multiGroup.scope.nShardGroups = 3;
+    const auto writes = candidate.persistCalls;
+    for (const auto *invalid : {&missingClientRole, &multiGroup}) {
+      const auto rejected = candidate.initialAllMastersSeedBootstrapOperation(*invalid);
+      suite.expect(!rejected.accepted &&
+          rejected.failure == "new Nametag seed authority requires one shard group and its canonical store plan"_ctv &&
+          candidate.masterAuthorityRuntimeState.statefulServingAuthorities.empty() && candidate.persistCalls == writes,
+          "initial_bootstrap_noncanonical_or_multi_group_install_has_no_side_effects");
+    }
     auto response = candidate.initialAllMastersSeedBootstrapOperation(install);
     if (!response.accepted) fprintf(stderr, "initial bootstrap install: %s\n", response.failure.c_str());
     suite.expect(response.accepted && candidate.masterAuthorityRuntimeState.statefulServingAuthorities.size() == 1,

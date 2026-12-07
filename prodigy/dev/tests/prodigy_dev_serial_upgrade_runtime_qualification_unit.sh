@@ -44,4 +44,79 @@ status="$?"
 set -e
 [[ "${status}" == 77 ]]
 grep -Fq 'typed per-member rollout receipt report' "${work}/skip.log"
+# A successful stage ACK can precede the executable change on every worker.
+# Exercise the same report predicate that ends the admission driver's probes.
+check="$(dirname "${subject}")/prodigy_dev_serial_upgrade_observation.py"
+printf 'old-prodigy\n' > "${work}/old-prodigy"
+printf 'target-prodigy\n' > "${work}/target-prodigy"
+old="$(sha256sum "${work}/old-prodigy" | cut -d' ' -f1)"
+new="$(sha256sum "${work}/target-prodigy" | cut -d' ' -f1)"
+report_member()
+{
+   printf 'Machine: state=healthy role=worker privateAddresses=10.0.0.%s/24 via 10.0.0.1\n  identity uuid=0x%s\n  lifecycle controlPlaneReachable=1 runtimeReady=1\n  maintenance runningProdigyVersion= approvedBundleSHA256=%s updateStage=idle\n' "$1" "$1" "$2"
+}
+report_member 10 "${old}" > "${work}/before"
+report_member 11 "${old}" >> "${work}/before"
+report_member 11 "${new}" > "${work}/after"
+report_member 10 "${new}" >> "${work}/after"
+cat > "${work}/app" <<'EOF'
+versionID: 17
+state: DeploymentState::running
+isStateful: false  nTarget: 2
+nDeployed: 2
+nHealthy: 2
+containerRuntimes:
+  containerRuntime: cores=1 memMB=256 storMB=128 uuid=123
+  containerRuntime: cores=1 memMB=256 storMB=128 uuid=456
+EOF
+mkdir -p "${work}/proc/101/ns" "${work}/proc/201/ns" "${work}/proc/202/ns"
+for pid in 101 201 202
+do
+   printf '%s (prodigy) S' "${pid}" > "${work}/proc/${pid}/stat"
+   for _ in $(seq 1 18); do printf ' 0' >> "${work}/proc/${pid}/stat"; done
+   printf ' 17\n' >> "${work}/proc/${pid}/stat"
+done
+for pid in 101 201 202
+do
+   ln -s "net:[${pid}]" "${work}/proc/${pid}/ns/net"
+   ln -s "mnt:[${pid}]" "${work}/proc/${pid}/ns/mnt"
+done
+ln -s "${work}/old-prodigy" "${work}/proc/101/exe"
+ln -s "${work}/old-prodigy" "${work}/proc/201/exe"
+ln -s "${work}/old-prodigy" "${work}/proc/202/exe"
+printf '9\n' > "${work}/virtual-datacenter.identity"
+printf '101\n' > "${work}/virtual-datacenter.pid"
+printf '201\n202\n' > "${work}/virtual-datacenter.runtime"
+cat > "${work}/manifest.json" <<EOF
+{"workspaceRoot":"${work}","parentPid":101,"nodes":[{"index":1,"pid":201,"namespace":"pvd-m1-9","ipv4":"10.0.0.10"},{"index":2,"pid":202,"namespace":"pvd-m2-9","ipv4":"10.0.0.11"}]}
+EOF
+python3 "${check}" capture "${work}" "${work}/manifest.json" "${work}/before" "${work}/runtime-before.json" "${work}/proc"
+ln -sfn "${work}/target-prodigy" "${work}/proc/201/exe"
+ln -sfn "${work}/target-prodigy" "${work}/proc/202/exe"
+python3 "${check}" capture "${work}" "${work}/manifest.json" "${work}/after" "${work}/runtime-after.json" "${work}/proc"
+observe()
+{
+   python3 "${check}" verify 2 "${new}" "${work}/before" "$1" "${work}/app" "$2" "${new}" \
+      "${work}/runtime-before.json" "${work}/runtime-after.json" "${work}/proc"
+}
+observe "${work}/after" "${work}/app"
+sed 's/uuid=456/uuid=457/' "${work}/app" > "${work}/replaced-app"
+if observe "${work}/after" "${work}/replaced-app"; then exit 1; fi
+report_member 10 "${new}" > "${work}/partial"
+report_member 11 "${old}" >> "${work}/partial"
+if observe "${work}/partial" "${work}/app"; then exit 1; fi
+report_member 10 "${new}" > "${work}/duplicate"
+report_member 10 "${new}" >> "${work}/duplicate"
+if observe "${work}/duplicate" "${work}/app"; then exit 1; fi
+sed 's/state: DeploymentState::running/state: DeploymentState::NONE/' "${work}/app" > "${work}/reconciling"
+if observe "${work}/after" "${work}/reconciling"; then exit 1; fi
+sed 's/"machineIndex": 2/"machineIndex": 3/' "${work}/runtime-after.json" > "${work}/runtime-reused-pid.json"
+mv "${work}/runtime-reused-pid.json" "${work}/runtime-after.json"
+if observe "${work}/after" "${work}/app"; then exit 1; fi
+python3 "${check}" capture "${work}" "${work}/manifest.json" "${work}/after" "${work}/runtime-after.json" "${work}/proc"
+ln -sfn "${work}/old-prodigy" "${work}/proc/202/exe"
+if observe "${work}/after" "${work}/app"; then exit 1; fi
+ln -sfn "${work}/target-prodigy" "${work}/proc/202/exe"
+echo 'PASS: serial upgrade completion requires the original healthy cohort on target and the original running application'
+echo 'PASS: serial upgrade completion hashes provider-owned Prodigy PIDs in stable machine namespaces'
 echo 'PASS: serial upgrade driver preserves Mothership-only admission and fails closed for receipt-gated fault'

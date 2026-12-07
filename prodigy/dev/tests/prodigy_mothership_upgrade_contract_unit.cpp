@@ -109,7 +109,9 @@ static void testRetainedRuntimeBPF(UpgradeContractSuite& suite)
     bundle.retainedSnapshotPath.assign(path);
     return prodigyRunLocalShellCommand(command);
   };
-  ProdigyApprovedUpgradeBundle source, same, changed, omitted, duplicate, emptyMember, invalid;
+  ProdigyApprovedUpgradeBundle source, same, changed, omitted, duplicate, emptyMember, invalid, primarySource, primaryTarget;
+  ProdigyApprovedUpgradeBundle vdcSource, vdcChanged;
+  const char *vdcMembers = "host.ingress.router.dev.ebpf.o fake_ipv4_boundary_nat.ebpf.o vdc_peer_pass.ebpf.o";
   String failure;
   const bool prepared =
       writeObject(object, "old-program") &&
@@ -121,7 +123,14 @@ static void testRetainedRuntimeBPF(UpgradeContractSuite& suite)
       writeObject(object, "") && archive("empty.zst", object, emptyMember) &&
       writeObject("host.ingress.router.dev.ebpf.o", "test-only") &&
       archive("omitted.zst", "host.ingress.router.dev.ebpf.o", omitted) &&
-      writeObject("invalid.zst", "this is not a tar archive");
+      writeObject("fake_ipv4_boundary_nat.ebpf.o", "boundary") &&
+      writeObject("vdc_peer_pass.ebpf.o", "peer") &&
+      archive("vdc-source.zst", vdcMembers, vdcSource) &&
+      writeObject("host.ingress.router.dev.ebpf.o", "changed-ingress") &&
+      archive("vdc-changed.zst", vdcMembers, vdcChanged) &&
+      writeObject("invalid.zst", "this is not a tar archive") &&
+      writeObject("balancer.ebpf.o", "primary-old") && archive("primary-source.zst", "balancer.ebpf.o", primarySource) &&
+      writeObject("balancer.ebpf.o", "primary-new") && archive("primary-target.zst", "balancer.ebpf.o", primaryTarget);
   suite.expect(prepared, "runtime_bpf_fixture_archives");
   if (prepared)
   {
@@ -131,10 +140,52 @@ static void testRetainedRuntimeBPF(UpgradeContractSuite& suite)
                  std::strstr(failure.c_str(), object), "runtime_bpf_changed_bytes_reject_warm_upgrade_and_identify_member");
     suite.expect(!prodigySameClusterRuntimeBPFIdentical(source, omitted, &failure), "runtime_bpf_removed_member_rejects_warm_upgrade");
     suite.expect(!prodigySameClusterRuntimeBPFIdentical(omitted, source, &failure), "runtime_bpf_added_member_rejects_warm_upgrade");
-    suite.expect(prodigySameClusterRuntimeBPFIdentical(omitted, omitted, &failure), "runtime_bpf_ignores_development_only_assets");
+    suite.expect(prodigySameClusterRuntimeBPFIdentical(vdcSource, vdcSource, &failure), "runtime_bpf_identical_vdc_inventory");
+    suite.expect(!prodigySameClusterRuntimeBPFIdentical(vdcSource, vdcChanged, &failure) &&
+                     std::strstr(failure.c_str(), "host.ingress.router.dev.ebpf.o"),
+                 "runtime_bpf_changed_vdc_ingress_is_rejected");
+    suite.expect(!prodigySameClusterRuntimeBPFIdentical(vdcSource, omitted, &failure) &&
+                     std::strstr(failure.c_str(), "fake_ipv4_boundary_nat.ebpf.o"),
+                 "runtime_bpf_omitted_vdc_boundary_is_rejected");
     suite.expect(!prodigySameClusterRuntimeBPFIdentical(duplicate, same, &failure), "runtime_bpf_duplicate_member_is_ambiguous");
     suite.expect(!prodigySameClusterRuntimeBPFIdentical(emptyMember, emptyMember, &failure), "runtime_bpf_failed_extraction_cannot_be_treated_as_absent");
     suite.expect(!prodigySameClusterRuntimeBPFIdentical(invalid, omitted, &failure), "runtime_bpf_unreadable_archive_cannot_be_treated_as_absent");
+    ProdigyRuntimeBPFDelta delta = {};
+    suite.expect(prodigyClassifySameClusterRuntimeBPFDelta(source, same, delta, &failure) && delta.empty(),
+                 "runtime_bpf_delta_identical_inventory_is_empty");
+    suite.expect(prodigyClassifySameClusterRuntimeBPFDelta(source, changed, delta, &failure) == false,
+                 "runtime_bpf_delta_nonprimary_change_is_rejected");
+    suite.expect(prodigyClassifySameClusterRuntimeBPFDelta(primarySource, primaryTarget, delta, &failure) &&
+                     delta.kind == ProdigyRuntimeBPFDeltaClass::primaryBalancer &&
+                     prodigyIsSHA256HexDigest(delta.sourceSHA256) && prodigyIsSHA256HexDigest(delta.targetSHA256) &&
+                     delta.sourceSHA256 != delta.targetSHA256,
+                 "runtime_bpf_delta_primary_change_binds_both_digests");
+    ProdigyAdmittedUpdateRequest request;
+    request.version = 3;
+    request.operationID.assignItoh(uint128_t(1));
+    request.runtimeBPFDelta = delta;
+    prodigyComputeFileSHA256Hex(primarySource.retainedSnapshotPath, primarySource.bundleSHA256);
+    prodigyComputeFileSHA256Hex(primaryTarget.retainedSnapshotPath, primaryTarget.bundleSHA256);
+    request.sourceBundleSHA256 = primarySource.bundleSHA256;
+    request.targetBundleSHA256 = primaryTarget.bundleSHA256;
+    request.targetContractSHA256 = primaryTarget.contract.contractSHA256 = delta.targetSHA256;
+    ProdigyPreparedPrimaryRuntimeBPFHandoff handoff;
+    failure.clear();
+    suite.expect(prodigyPreparePrimaryRuntimeBPFHandoff(request, 2, 1, primarySource, primaryTarget, handoff, failure) &&
+                     std::filesystem::path(handoff.sourceObjectPath.c_str()).stem() == "balancer" &&
+                     std::filesystem::path(handoff.targetObjectPath.c_str()).stem() == "balancer" &&
+                     handoff.sourceObjectPath != handoff.targetObjectPath,
+                 "approved_handoff_extracts_distinct_files_with_installed_libbpf_name");
+    request.version = 5;
+    request.retainedPrivateWorkloadSHA256 = delta.sourceSHA256;
+    String frame;
+    ProdigyAdmittedUpdateRequest combined;
+    String binding;
+    suite.expect(BitseryEngine::serialize(frame, request) && BitseryEngine::deserializeSafe(frame, combined) &&
+                     combined.retainedPrivateWorkloadSHA256 == request.retainedPrivateWorkloadSHA256 &&
+                     prodigyPrimaryRuntimeBPFOperationBinding(combined, 2, 1, binding) &&
+                     binding == handoff.bindingSHA256,
+                 "private_retained_primary_request_preserves_the_exact_object_operation_binding");
   }
   std::filesystem::remove_all(root);
 }
@@ -270,6 +321,23 @@ int main(void)
   input = validInput(); input.publicBaselineHealthy = false; input.workloads.clear();
   suite.expect(!mothershipPlanUpgrade(contract, input).eligible,
                "empty_production_cluster_still_requires_public_baseline_policy");
+  auto retained = input;
+  retained.retainedPrivateWorkloadSHA256 = envelope.approvedBundleSHA256;
+  auto retainedPlan = mothershipPlanUpgrade(contract, retained);
+  suite.expect(retainedPlan.eligible && retainedPlan.path == MothershipUpgradePath::sameLogicalRollout &&
+                   retainedPlan.inputSHA256 != mothershipPlanUpgrade(contract, input).inputSHA256,
+               "private_retained_workloads_qualify_and_bind_ordinary_rollout");
+  retained.operatorAcceptedActiveWorkloadInterruption = true;
+  suite.expect(!mothershipPlanUpgrade(contract, retained).eligible,
+               "private_retained_workloads_reject_interruption_opt_in");
+  retained.operatorAcceptedActiveWorkloadInterruption = false;
+  retained.requestProviderRelocation = true;
+  suite.expect(!mothershipPlanUpgrade(contract, retained).eligible,
+               "private_retained_workloads_reject_provider_relocation");
+  retained.requestProviderRelocation = false;
+  retained.retainedPrivateWorkloadSHA256 = "invalid"_ctv;
+  suite.expect(!mothershipPlanUpgrade(contract, retained).eligible,
+               "private_retained_workloads_reject_invalid_digest");
   input.noManagedPublicWorkloads = true;
   suite.expect(mothershipPlanUpgrade(contract, input).eligible,
                "explicit_no_managed_public_workloads_receipt_qualifies_empty_production_cluster");

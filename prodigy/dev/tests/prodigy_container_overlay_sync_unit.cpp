@@ -2145,8 +2145,16 @@ static void testContainerPeerEgressRouterRewritesIPv4WormholeSource(TestSuite& s
   binding.proto = proto;
   binding.is_ipv6 = 0;
   binding.owner_generation = 1;
-  expectNamed(updateProgramMapElement(peerProgram, "wh_egress4"_ctv, bindingKey, binding),
-              "sets_ipv4_binding");
+  switchboard_wormhole_egress_key containerBindingKey = {};
+  containerBindingKey.container[0] = localSubnet.dpfx;
+  std::memcpy(containerBindingKey.container + 1, localSubnet.mpfx, sizeof(localSubnet.mpfx));
+  containerBindingKey.container[4] = networkPolicy.containerFragment;
+  containerBindingKey.ipv4 = 1;
+  containerBindingKey.port = htons(8443);
+  containerBindingKey.proto = proto;
+  expectNamed(updateProgramMapElement(peerProgram, "wh_egress4"_ctv, bindingKey, binding) &&
+                  updateProgramMapElement(peerProgram, "wh_egress"_ctv, containerBindingKey, binding),
+              "sets_ipv4_container_authenticated_binding");
   flow_key replyKey = {};
   replyKey.src = bindingKey.addr;
   replyKey.dst = parseIPv4Address("10.0.0.1").s_addr;

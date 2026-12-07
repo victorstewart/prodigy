@@ -342,6 +342,57 @@ int main()
     }
   }
 
+  // Saturate retained bytes with realistic multi-megabyte artifact work. A
+  // waiting persistence owner must receive exactly one completion-edge wake,
+  // then admit exactly one durable follow-up without timer polling.
+  {
+    ArtifactIORing ring;
+    auto io = ProdigyArtifactIO::startOwned();
+    std::atomic<bool> entered = false;
+    std::atomic<bool> releaseWorker = false;
+    uint32_t capacityWakes = 0;
+    uint32_t durableCompletions = 0;
+    bool submittedBeforeRelease = false;
+    bool timedOut = false;
+    suite.expect(io != nullptr, "artifact_io_starts_for_byte_capacity_release_wake");
+    if (io)
+    {
+      const uint64_t pressureBytes = ProdigyArtifactIO::maximumBytes - 4096;
+      suite.expect(io->submit(pressureBytes, [&] {
+                     entered = true;
+                     while (!releaseWorker) std::this_thread::yield();
+                   }, [] {}, [](std::exception_ptr) {}),
+                   "artifact_io_accepts_sustained_byte_pressure");
+      ring.tickAction = [&] {
+        if (!entered) { ring.armTick(1); return; }
+        suite.expect(io->admission(8192) == ProdigyArtifactIO::Admission::byteCapacity,
+                     "artifact_io_reports_byte_capacity_before_release");
+        submittedBeforeRelease = io->submit(8192, [] {}, [] {}, [](std::exception_ptr) {});
+        io->whenAdmissionMayChange([&](bool available) {
+          ++capacityWakes;
+          if (!available) { Ring::exit = true; return; }
+          suite.expect(io->submitFinal(8192, [] {}, [&] {
+                         ++durableCompletions;
+                         Ring::exit = true;
+                       }, [](std::exception_ptr) { Ring::exit = true; }),
+                       "artifact_io_submits_one_durable_followup_after_release");
+        });
+        releaseWorker = true;
+      };
+      ring.deadlineAction = [&] { timedOut = true; releaseWorker = true; Ring::exit = true; };
+      ring.armTick(1);
+      ring.armDeadline(800);
+      Ring::start();
+      suite.expect(!timedOut && !submittedBeforeRelease && capacityWakes == 1 && durableCompletions == 1,
+                   "artifact_io_byte_pressure_wakes_once_and_never_submits_before_release");
+      io->stop();
+      ring.drainAction = [] { Ring::exit = true; };
+      ring.armDrain(25);
+      Ring::exit = false;
+      Ring::start();
+    }
+  }
+
   // Stopping before the worker returns drops its late completion; Ring still
   // receives and retires the canceled raw-poll CQE after the owner is gone.
   {
@@ -365,11 +416,17 @@ int main()
                      "artifact_io_fills_remaining_slots_before_shutdown");
       }
       uint32_t waitResponses = 0;
+      uint32_t admissionResponses = 0;
       io->whenJobSlotAvailable([&](bool available) {
         ++waitResponses;
         suite.expect(!available, "artifact_io_shutdown_rejects_waiting_admission");
       });
+      io->whenAdmissionMayChange([&](bool available) {
+        ++admissionResponses;
+        suite.expect(!available, "artifact_io_shutdown_rejects_waiting_update_persistence");
+      });
       suite.expect(waitResponses == 0, "artifact_io_full_worker_defers_waiting_admission");
+      suite.expect(admissionResponses == 0, "artifact_io_full_worker_defers_waiting_update_persistence");
       ring.tickAction = [&] {
         if (entered)
         {
@@ -383,6 +440,7 @@ int main()
       ring.armDeadline(400);
       Ring::start();
       suite.expect(waitResponses == 1, "artifact_io_shutdown_resumes_waiting_admission_once");
+      suite.expect(admissionResponses == 1, "artifact_io_shutdown_resumes_waiting_update_persistence_once");
       ring.drainAction = [] { Ring::exit = true; };
       ring.armDrain(25);
       Ring::exit = false;
