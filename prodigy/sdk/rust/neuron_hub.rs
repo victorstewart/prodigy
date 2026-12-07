@@ -16,6 +16,27 @@ const CONTAINER_PARAMETERS_MAGIC: &[u8; 8] = b"PRDPAR01";
 const CREDENTIAL_BUNDLE_MAGIC: &[u8; 8] = b"PRDBUN01";
 const CREDENTIAL_DELTA_MAGIC: &[u8; 8] = b"PRDDEL01";
 const FRAME_HEADER_SIZE: usize = 8;
+
+/// Decoder limits shared by every Prodigy SDK. A frame larger than
+/// `MAX_MESSAGE_FRAME_BYTES` (the neuron's own control-frame ceiling) is
+/// rejected before its body is buffered, and a collection count is rejected
+/// before any allocation when it exceeds `MAX_WIRE_COLLECTION_ELEMENTS` or when
+/// the remaining payload is too short to encode that many elements.
+pub const MAX_MESSAGE_FRAME_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_WIRE_COLLECTION_ELEMENTS: usize = 16 * 1024;
+
+// Smallest wire encoding of one element of each decoded collection.
+const WIRE_STRING_MIN_BYTES: usize = 4; // u32 length
+const WIRE_STRING_PAIR_MIN_BYTES: usize = 8; // two strings
+const WIRE_IP_ADDRESS_MIN_BYTES: usize = 17; // 16 bytes + bool
+const WIRE_TLS_IDENTITY_MIN_BYTES: usize = 52; // 4 strings, u64, 2 i64, 3 arrays
+const WIRE_API_CREDENTIAL_MIN_BYTES: usize = 48; // 3 strings, u64, 3 i64, map
+const WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES: usize = 73; // u64, u8, 16, 32, 2 i64
+const WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES: usize = 16; // u64, string, array
+const WIRE_ADVERTISED_PORT_MIN_BYTES: usize = 10; // u64, u16
+const WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES: usize = 42; // 2 u128, u64, u16
+const WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES: usize = 40; // 2 u128, u64
+const WIRE_FLAG_MIN_BYTES: usize = 8; // u64
 const FRAME_ALIGNMENT: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -117,7 +138,7 @@ impl TlsIdentity
          key_pem: reader.string()?,
          chain_pem: reader.string()?,
          dns_sans: decode_string_vec(reader)?,
-         ip_sans: decode_vec(reader, IpAddress::decode)?,
+         ip_sans: decode_vec(reader, WIRE_IP_ADDRESS_MIN_BYTES, IpAddress::decode)?,
          tags: decode_string_vec(reader)?,
       })
    }
@@ -166,7 +187,7 @@ impl ApiCredential
       let sunset_at_ms = reader.i64()?;
       let material = reader.string()?;
 
-      let metadata_count = reader.u32()? as usize;
+      let metadata_count = reader.collection_count(WIRE_STRING_PAIR_MIN_BYTES)?;
       let mut metadata = BTreeMap::new();
       for _ in 0..metadata_count
       {
@@ -221,11 +242,11 @@ impl CredentialBundle
       let mut reader = Reader::new(bytes);
       reader.header(CREDENTIAL_BUNDLE_MAGIC)?;
 
-      let tls_identities = decode_vec(&mut reader, TlsIdentity::decode_fields)?;
-      let api_credentials = decode_vec(&mut reader, ApiCredential::decode_fields)?;
+      let tls_identities = decode_vec(&mut reader, WIRE_TLS_IDENTITY_MIN_BYTES, TlsIdentity::decode_fields)?;
+      let api_credentials = decode_vec(&mut reader, WIRE_API_CREDENTIAL_MIN_BYTES, ApiCredential::decode_fields)?;
       let bundle_generation = reader.u64()?;
       let tls_resumption_snapshots =
-         decode_vec(&mut reader, TlsResumptionSnapshot::decode_fields)?;
+         decode_vec(&mut reader, WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES, TlsResumptionSnapshot::decode_fields)?;
       let bundle = Self {
          tls_identities,
          api_credentials,
@@ -283,13 +304,14 @@ impl CredentialDelta
 
       let delta = Self {
          bundle_generation: reader.u64()?,
-         updated_tls: decode_vec(&mut reader, TlsIdentity::decode_fields)?,
+         updated_tls: decode_vec(&mut reader, WIRE_TLS_IDENTITY_MIN_BYTES, TlsIdentity::decode_fields)?,
          removed_tls_names: decode_string_vec(&mut reader)?,
-         updated_api: decode_vec(&mut reader, ApiCredential::decode_fields)?,
+         updated_api: decode_vec(&mut reader, WIRE_API_CREDENTIAL_MIN_BYTES, ApiCredential::decode_fields)?,
          removed_api_names: decode_string_vec(&mut reader)?,
          reason: reader.string()?,
          updated_resumption_snapshots: decode_vec(
             &mut reader,
+            WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES,
             TlsResumptionSnapshot::decode_fields,
          )?,
          removed_resumption_wormhole_names: decode_string_vec(&mut reader)?,
@@ -385,7 +407,7 @@ impl TlsResumptionSnapshot
       let snapshot = Self {
          generation: reader.u64()?,
          wormhole_name: reader.string()?,
-         key_ring: decode_vec(reader, TlsResumptionKeyEpoch::decode_fields)?,
+         key_ring: decode_vec(reader, WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES, TlsResumptionKeyEpoch::decode_fields)?,
       };
       Ok(snapshot)
    }
@@ -560,14 +582,14 @@ impl ContainerParameters
       let low_cpu = reader.i32()?;
       let high_cpu = reader.i32()?;
 
-      let advertises = decode_vec(&mut reader, |inner| {
+      let advertises = decode_vec(&mut reader, WIRE_ADVERTISED_PORT_MIN_BYTES, |inner| {
          Ok(AdvertisedPort {
             service: inner.u64()?,
             port: inner.u16()?,
          })
       })?;
 
-      let subscription_pairings = decode_vec(&mut reader, |inner| {
+      let subscription_pairings = decode_vec(&mut reader, WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES, |inner| {
          Ok(SubscriptionPairing {
             secret: U128::decode(inner)?,
             address: U128::decode(inner)?,
@@ -578,7 +600,7 @@ impl ContainerParameters
          })
       })?;
 
-      let advertisement_pairings = decode_vec(&mut reader, |inner| {
+      let advertisement_pairings = decode_vec(&mut reader, WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES, |inner| {
          Ok(AdvertisementPairing {
             secret: U128::decode(inner)?,
             address: U128::decode(inner)?,
@@ -591,14 +613,14 @@ impl ContainerParameters
       let private6 = IpPrefix::decode(&mut reader)?;
       let just_crashed = reader.boolean()?;
       let datacenter_unique_tag = reader.u8()?;
-      let flags = decode_vec(&mut reader, |inner| inner.u64())?;
+      let flags = decode_vec(&mut reader, WIRE_FLAG_MIN_BYTES, |inner| inner.u64())?;
       let has_credential_bundle = reader.boolean()?;
       let credential_bundle = if has_credential_bundle {
-         let tls_identities = decode_vec(&mut reader, TlsIdentity::decode_fields)?;
-         let api_credentials = decode_vec(&mut reader, ApiCredential::decode_fields)?;
+         let tls_identities = decode_vec(&mut reader, WIRE_TLS_IDENTITY_MIN_BYTES, TlsIdentity::decode_fields)?;
+         let api_credentials = decode_vec(&mut reader, WIRE_API_CREDENTIAL_MIN_BYTES, ApiCredential::decode_fields)?;
          let bundle_generation = reader.u64()?;
          let tls_resumption_snapshots =
-            decode_vec(&mut reader, TlsResumptionSnapshot::decode_fields)?;
+            decode_vec(&mut reader, WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES, TlsResumptionSnapshot::decode_fields)?;
          Some(CredentialBundle {
             tls_identities,
             api_credentials,
@@ -1240,6 +1262,11 @@ impl FrameHeader
          return Err(invalid_data("invalid frame size"));
       }
 
+      if usize::try_from(size).map_or(true, |size| size > MAX_MESSAGE_FRAME_BYTES)
+      {
+         return Err(invalid_data("frame exceeds limit"));
+      }
+
       if padding as usize >= FRAME_ALIGNMENT
       {
          return Err(invalid_data("invalid frame padding"));
@@ -1274,6 +1301,10 @@ pub fn build_message_frame(topic: ContainerTopic, payload: &[u8]) -> io::Result<
    let total_size = message_bytes
       .checked_add(padding)
       .ok_or_else(|| invalid_data("frame too large"))?;
+   if total_size > MAX_MESSAGE_FRAME_BYTES
+   {
+      return Err(invalid_data("frame exceeds limit"));
+   }
    let total_size_u32 = checked_u32(total_size)?;
 
    let mut frame = Vec::with_capacity(total_size);
@@ -1436,7 +1467,11 @@ fn read_all_from_fd(fd: RawFd) -> io::Result<Vec<u8>>
    let mut file = unsafe { File::from_raw_fd(fd) };
    file.seek(SeekFrom::Start(0))?;
    let mut bytes = Vec::new();
-   file.read_to_end(&mut bytes)?;
+   (&mut file).take(MAX_MESSAGE_FRAME_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+   if bytes.len() > MAX_MESSAGE_FRAME_BYTES
+   {
+      return Err(invalid_data("bootstrap payload exceeds limit"));
+   }
    Ok(bytes)
 }
 
@@ -1457,10 +1492,11 @@ fn encode_vec<T>(
 
 fn decode_vec<T>(
    reader: &mut Reader<'_>,
+   min_element_bytes: usize,
    decode_item: impl Fn(&mut Reader<'_>) -> io::Result<T>,
 ) -> io::Result<Vec<T>>
 {
-   let count = reader.u32()? as usize;
+   let count = reader.collection_count(min_element_bytes)?;
    // Startup bytes may be a pre-cgroup legacy projection. The current-wire
    // probe must never turn a misaligned u32 into an attacker-controlled
    // allocation before an item has actually decoded.
@@ -1480,7 +1516,7 @@ fn encode_string_vec(writer: &mut Writer, values: &[String]) -> io::Result<()>
 
 fn decode_string_vec(reader: &mut Reader<'_>) -> io::Result<Vec<String>>
 {
-   decode_vec(reader, |inner| inner.string())
+   decode_vec(reader, WIRE_STRING_MIN_BYTES, |inner| inner.string())
 }
 
 fn checked_u32(value: usize) -> io::Result<u32>
@@ -1567,6 +1603,20 @@ impl<'a> Reader<'a> {
    fn u16(&mut self) -> io::Result<u16>
    {
       Ok(u16::from_le_bytes(self.raw(2)?.try_into().unwrap()))
+   }
+
+   fn collection_count(&mut self, min_element_bytes: usize) -> io::Result<usize>
+   {
+      let count = self.u32()? as usize;
+      if count > MAX_WIRE_COLLECTION_ELEMENTS
+      {
+         return Err(invalid_data("wire collection exceeds limit"));
+      }
+      if count > self.remaining() / min_element_bytes
+      {
+         return Err(invalid_data("wire collection exceeds remaining payload"));
+      }
+      Ok(count)
    }
 
    fn u32(&mut self) -> io::Result<u32>
@@ -2237,5 +2287,213 @@ mod tests {
          .unwrap()
          .is_empty());
       assert!(hub.shutdown_requested());
+   }
+
+   // Every decoded collection with its minimum encoded element size. A
+   // minimal element of every collection is that many zero bytes.
+   const LIMIT_PARAMS_COLLECTIONS: &[(&str, usize)] = &[
+      ("advertises", 10),
+      ("subscription_pairings", 42),
+      ("advertisement_pairings", 40),
+      ("flags", 8),
+      ("tls_identities", 52),
+      ("dns_sans", 4),
+      ("ip_sans", 17),
+      ("tags", 4),
+      ("api_credentials", 48),
+      ("metadata", 8),
+      ("tls_resumption_snapshots", 16),
+      ("key_ring", 73),
+   ];
+   const LIMIT_DELTA_COLLECTIONS: &[(&str, usize)] = &[
+      ("updated_tls", 52),
+      ("removed_tls_names", 4),
+      ("updated_api", 48),
+      ("removed_api_names", 4),
+      ("updated_resumption_snapshots", 16),
+      ("removed_resumption_wormhole_names", 4),
+   ];
+
+   struct LimitEncoder
+   {
+      out: Vec<u8>,
+      collections: &'static [(&'static str, usize)],
+      target: &'static str,
+      count: u32,
+      elements: bool,
+   }
+
+   impl LimitEncoder
+   {
+      fn u32(&mut self, value: u32)
+      {
+         self.out.extend_from_slice(&value.to_le_bytes());
+      }
+
+      fn zeros(&mut self, count: usize)
+      {
+         self.out.resize(self.out.len() + count, 0);
+      }
+
+      fn collection(&mut self, name: &str)
+      {
+         if name != self.target
+         {
+            self.u32(0);
+            return;
+         }
+         self.u32(self.count);
+         if self.elements
+         {
+            let min_bytes = self.collections.iter().find(|(n, _)| *n == name).unwrap().1;
+            self.zeros(self.count as usize * min_bytes);
+         }
+      }
+   }
+
+   fn encode_limit_container_parameters(target: &'static str, count: u32, elements: bool) -> Vec<u8>
+   {
+      let mut e = LimitEncoder { out: Vec::new(), collections: LIMIT_PARAMS_COLLECTIONS, target, count, elements };
+      e.out.extend_from_slice(b"PRDPAR01");
+      e.zeros(16);
+      e.u32(1);
+      e.u32(1);
+      e.out.extend_from_slice(&1u16.to_le_bytes());
+      e.u32(3);
+      e.zeros(8);
+      e.collection("advertises");
+      e.collection("subscription_pairings");
+      e.collection("advertisement_pairings");
+      e.zeros(18 + 2); // private6 prefix, just_crashed, datacenter tag
+      e.collection("flags");
+      e.out.push(1); // credential bundle present
+      if target == "tls_identities"
+      {
+         e.collection("tls_identities");
+      }
+      else
+      {
+         e.u32(1);
+         e.zeros(4 + 8 + 8 + 8 + 12);
+         e.collection("dns_sans");
+         e.collection("ip_sans");
+         e.collection("tags");
+      }
+      if target == "api_credentials"
+      {
+         e.collection("api_credentials");
+      }
+      else
+      {
+         e.u32(1);
+         e.zeros(4 + 4 + 8 + 24 + 4);
+         e.collection("metadata");
+      }
+      e.zeros(8); // bundle generation
+      if target == "tls_resumption_snapshots"
+      {
+         e.collection("tls_resumption_snapshots");
+      }
+      else
+      {
+         e.u32(1);
+         e.zeros(8 + 4);
+         e.collection("key_ring");
+      }
+      e.out
+   }
+
+   fn encode_limit_credential_delta(target: &'static str, count: u32, elements: bool) -> Vec<u8>
+   {
+      let mut e = LimitEncoder { out: Vec::new(), collections: LIMIT_DELTA_COLLECTIONS, target, count, elements };
+      e.out.extend_from_slice(b"PRDDEL01");
+      e.zeros(8);
+      e.collection("updated_tls");
+      e.collection("removed_tls_names");
+      e.collection("updated_api");
+      e.collection("removed_api_names");
+      e.zeros(4); // reason
+      e.collection("updated_resumption_snapshots");
+      e.collection("removed_resumption_wormhole_names");
+      e.out
+   }
+
+   #[test]
+   fn collection_count_limits_fail_closed()
+   {
+      assert_eq!(MAX_WIRE_COLLECTION_ELEMENTS, 16 * 1024);
+      let limit = MAX_WIRE_COLLECTION_ELEMENTS as u32;
+      type Encode = fn(&'static str, u32, bool) -> Vec<u8>;
+      let decode_params = |bytes: &[u8]| ContainerParameters::decode(bytes).map(|_| ());
+      let decode_delta = |bytes: &[u8]| CredentialDelta::decode(bytes).map(|_| ());
+      let mut cases: Vec<(&'static str, Encode, &dyn Fn(&[u8]) -> io::Result<()>)> = Vec::new();
+      for (name, _) in LIMIT_PARAMS_COLLECTIONS
+      {
+         cases.push((name, encode_limit_container_parameters, &decode_params));
+      }
+      for (name, _) in LIMIT_DELTA_COLLECTIONS
+      {
+         cases.push((name, encode_limit_credential_delta, &decode_delta));
+      }
+
+      for (name, encode, decode) in cases
+      {
+         // Exactly at the limit with every element present still decodes.
+         assert!(decode(&encode(name, limit, true)).is_ok(), "{name} at limit");
+         // One past the limit is rejected even though every element is present.
+         assert!(decode(&encode(name, limit + 1, true)).is_err(), "{name} over limit");
+         // Counts the remaining bytes cannot encode are rejected up front.
+         assert!(decode(&encode(name, limit, false)).is_err(), "{name} past remaining bytes");
+         assert!(decode(&encode(name, u32::MAX, false)).is_err(), "{name} u32 max count");
+      }
+
+      let params =
+         ContainerParameters::decode(&encode_limit_container_parameters("flags", limit, true)).unwrap();
+      assert_eq!(params.flags.len(), MAX_WIRE_COLLECTION_ELEMENTS);
+      assert!(params.credential_bundle.unwrap().tls_resumption_snapshots[0].key_ring.is_empty());
+
+      // The collection reader itself rejects before allocating.
+      let huge = u32::MAX.to_le_bytes();
+      let mut reader = Reader::new(&huge);
+      assert!(decode_vec(&mut reader, WIRE_FLAG_MIN_BYTES, |inner| inner.u64()).is_err());
+   }
+
+   fn oversized_frame_header() -> [u8; FRAME_HEADER_SIZE]
+   {
+      let mut header = [0u8; FRAME_HEADER_SIZE];
+      header[0..4].copy_from_slice(&(MAX_MESSAGE_FRAME_BYTES as u32 + 16).to_le_bytes());
+      header[4..6].copy_from_slice(&(ContainerTopic::Message as u16).to_le_bytes());
+      header[7] = FRAME_HEADER_SIZE as u8;
+      header
+   }
+
+   #[test]
+   fn frame_size_limit_fails_closed()
+   {
+      assert_eq!(MAX_MESSAGE_FRAME_BYTES, 256 * 1024 * 1024);
+      let header = oversized_frame_header();
+
+      // The streaming decoder rejects the header instead of waiting to buffer 256 MiB.
+      assert!(FrameDecoder::default().feed(&header).is_err());
+      let mut split = FrameDecoder::default();
+      assert!(split.feed(&header[..5]).unwrap().is_empty());
+      assert!(split.feed(&header[5..]).is_err());
+
+      // Blocking reads reject the header before allocating the body: a reader
+      // that tried to read the body would report UnexpectedEof instead.
+      let error = read_frame(&mut Cursor::new(header.to_vec())).unwrap_err();
+      assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+
+      // Valid frames, including back-to-back frames in one chunk, still decode.
+      let message = build_message_frame(ContainerTopic::Message, b"hello").unwrap();
+      let ping = build_message_frame(ContainerTopic::Ping, &[]).unwrap();
+      let stream = [message.clone(), ping, message.clone()].concat();
+      let frames = FrameDecoder::default().feed(&stream).unwrap();
+      assert_eq!(frames.len(), 3);
+      assert_eq!(frames[0].topic, ContainerTopic::Message);
+      assert_eq!(frames[0].payload, b"hello");
+      assert_eq!(frames[1].topic, ContainerTopic::Ping);
+      let read = read_frame(&mut Cursor::new(message)).unwrap().unwrap();
+      assert_eq!(read.payload, b"hello");
    }
 }
