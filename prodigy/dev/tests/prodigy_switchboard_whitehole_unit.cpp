@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdarg>
 #include <fcntl.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 #include <array>
@@ -4105,6 +4106,19 @@ static void exerciseContainerIngressHasNoGatewayBypass(TestSuite& suite)
   ingress.close();
 }
 
+static bool whiteholeUnitRunsInsideIsolatedRunner(void)
+{
+  const char *isolated = std::getenv("PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_ISOLATED");
+  const char *parentNetns = std::getenv("PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_PARENT_NETNS");
+  if (isolated == nullptr || std::strcmp(isolated, "1") != 0 || parentNetns == nullptr || parentNetns[0] == '\0')
+  {
+    return false;
+  }
+  char currentNetns[128] = {};
+  const ssize_t length = ::readlink("/proc/self/ns/net", currentNetns, sizeof(currentNetns) - 1);
+  return length > 0 && std::strcmp(currentNetns, parentNetns) != 0;
+}
+
 int main(int argc, char **argv)
 {
   if (argc == 2 && std::strcmp(argv[1], "--development-map-allocation-only") == 0)
@@ -4151,6 +4165,18 @@ int main(int argc, char **argv)
   if (argc == 2 && std::strcmp(argv[1], "--overlay-remote-withdrawal-only") == 0)
   {
     return runOverlayRemoteWithdrawalOnly();
+  }
+
+  // The full suite opens real sockets on 198.18.0.1 and keeps a TCP SYN
+  // unanswered through the unresolved veth that the isolated runner creates in
+  // its private network namespace.  Never borrow whatever the caller's
+  // namespace happens to provide: refuse unless that runner launched us.
+  if (whiteholeUnitRunsInsideIsolatedRunner() == false)
+  {
+    std::fprintf(stderr,
+                 "FAIL: switchboard_whitehole_unit_requires_isolated_runner "
+                 "(run prodigy_switchboard_whitehole_isolated_unit.sh, which owns the private netns, bpffs and links)\n");
+    return 1;
   }
 
   if (diagnoseHostIngressRawLoad() == false)
