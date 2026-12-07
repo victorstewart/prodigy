@@ -176,6 +176,24 @@ least two machines, and the source and target runtime BPF objects are
 identical. Any unclassified, stateful, degraded or single-machine workload
 keeps admission closed.
 
+Container storage enforcement is also an admission input. A container that
+declares `storageMB` on storage whose quota the runtime cannot enforce is
+refused at its next warm restart, cold restart or redeploy. A rollout that
+restarts or re-adopts it would take it down.
+
+Each Brain member therefore reports, from its Neuron, its declared-storage
+containers and how many of them are unenforceable. The master also counts
+non-Brain machines that host declared-storage containers outside those
+observations. The planner refuses the upgrade before anything starts if any of
+the following is true:
+
+- any member reports an unenforceable container;
+- any member does not report its storage backing;
+- any unobserved machine hosts declared storage.
+
+The refusal reason names the unenforceable container storage. Accepting an
+active-workload interruption does not bypass this check.
+
 ## Stateful source retirement
 
 The existing Brain authority and deployment lifecycle owners now retain a durable
