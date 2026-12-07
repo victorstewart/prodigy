@@ -227,9 +227,282 @@ static ProdigySDK::MessageFrame parseFixtureFrame(const char *name)
   return frame;
 }
 
+struct LimitCollection {
+  const char *name;
+  std::size_t minBytes;
+};
+
+// Every decoded collection with its minimum encoded element size. A minimal
+// element of every collection is that many zero bytes.
+static const LimitCollection limitParamsCollections[] = {
+    {"advertises", 10},
+    {"subscriptionPairings", 42},
+    {"advertisementPairings", 40},
+    {"flags", 8},
+    {"tlsIdentities", 52},
+    {"dnsSANs", 4},
+    {"ipSANs", 17},
+    {"tags", 4},
+    {"apiCredentials", 48},
+    {"metadata", 8},
+    {"tlsResumptionSnapshots", 16},
+    {"keyRing", 73},
+};
+
+static const LimitCollection limitDeltaCollections[] = {
+    {"updatedTLS", 52},
+    {"removedTLSNames", 4},
+    {"updatedAPI", 48},
+    {"removedAPINames", 4},
+    {"updatedResumptionSnapshots", 16},
+    {"removedResumptionWormholeNames", 4},
+};
+
+static const LimitCollection limitApplyAckCollections[] = {
+    {"tlsResults", 17},
+    {"resumptionResults", 17},
+};
+
+class LimitEncoder {
+public:
+
+  ProdigySDK::Bytes out;
+  std::string target;
+  std::uint32_t count = 0;
+  bool elements = true;
+
+  void u32(std::uint32_t value)
+  {
+    for (int shift = 0; shift < 32; shift += 8)
+    {
+      out.push_back(static_cast<std::uint8_t>(value >> shift));
+    }
+  }
+
+  void zeros(std::size_t size)
+  {
+    out.resize(out.size() + size, 0);
+  }
+
+  void text(const char *value)
+  {
+    out.insert(out.end(), value, value + std::strlen(value));
+  }
+
+  void collection(const char *name, std::size_t minBytes)
+  {
+    if (target != name)
+    {
+      u32(0);
+      return;
+    }
+
+    u32(count);
+    if (elements)
+    {
+      zeros(static_cast<std::size_t>(count) * minBytes);
+    }
+  }
+};
+
+static ProdigySDK::Bytes encodeLimitContainerParameters(const char *target, std::uint32_t count, bool elements)
+{
+  LimitEncoder e;
+  e.target = target;
+  e.count = count;
+  e.elements = elements;
+  e.text("PRDPAR01");
+  e.zeros(16);
+  e.u32(1);
+  e.u32(1);
+  e.out.push_back(1);
+  e.out.push_back(0);
+  e.u32(3);
+  e.zeros(8);
+  e.collection("advertises", 10);
+  e.collection("subscriptionPairings", 42);
+  e.collection("advertisementPairings", 40);
+  e.zeros(18 + 2); // private6 prefix, justCrashed, datacenter tag
+  e.collection("flags", 8);
+  e.out.push_back(1); // credential bundle present
+  if (e.target == "tlsIdentities")
+  {
+    e.collection("tlsIdentities", 52);
+  }
+  else
+  {
+    e.u32(1);
+    e.zeros(4 + 8 + 8 + 8 + 12);
+    e.collection("dnsSANs", 4);
+    e.collection("ipSANs", 17);
+    e.collection("tags", 4);
+  }
+  if (e.target == "apiCredentials")
+  {
+    e.collection("apiCredentials", 48);
+  }
+  else
+  {
+    e.u32(1);
+    e.zeros(4 + 4 + 8 + 24 + 4);
+    e.collection("metadata", 8);
+  }
+  e.zeros(8); // bundle generation
+  if (e.target == "tlsResumptionSnapshots")
+  {
+    e.collection("tlsResumptionSnapshots", 16);
+  }
+  else
+  {
+    e.u32(1);
+    e.zeros(8 + 4);
+    e.collection("keyRing", 73);
+  }
+  return e.out;
+}
+
+static ProdigySDK::Bytes encodeLimitCredentialDelta(const char *target, std::uint32_t count, bool elements)
+{
+  LimitEncoder e;
+  e.target = target;
+  e.count = count;
+  e.elements = elements;
+  e.text("PRDDEL01");
+  e.zeros(8);
+  e.collection("updatedTLS", 52);
+  e.collection("removedTLSNames", 4);
+  e.collection("updatedAPI", 48);
+  e.collection("removedAPINames", 4);
+  e.zeros(4); // reason
+  e.collection("updatedResumptionSnapshots", 16);
+  e.collection("removedResumptionWormholeNames", 4);
+  return e.out;
+}
+
+static ProdigySDK::Bytes encodeLimitCredentialApplyAck(const char *target, std::uint32_t count, bool elements)
+{
+  LimitEncoder e;
+  e.target = target;
+  e.count = count;
+  e.elements = elements;
+  e.text("PRDCAC01");
+  e.collection("tlsResults", 17);
+  e.collection("resumptionResults", 17);
+  return e.out;
+}
+
+static ProdigySDK::Result decodeLimitParams(const ProdigySDK::Bytes& bytes)
+{
+  ProdigySDK::ContainerParameters parameters;
+  return ProdigySDK::decodeContainerParameters(bytes, parameters);
+}
+
+static ProdigySDK::Result decodeLimitDelta(const ProdigySDK::Bytes& bytes)
+{
+  ProdigySDK::CredentialDelta delta;
+  return ProdigySDK::decodeCredentialDelta(bytes, delta);
+}
+
+static ProdigySDK::Result decodeLimitApplyAck(const ProdigySDK::Bytes& bytes)
+{
+  ProdigySDK::CredentialApplyAck ack;
+  return ProdigySDK::decodeCredentialApplyAckPayload(bytes, ack);
+}
+
+template <std::size_t N>
+static void expectCollectionLimits(
+    TestSuite& suite,
+    const LimitCollection (&collections)[N],
+    ProdigySDK::Bytes (*encode)(const char *, std::uint32_t, bool),
+    ProdigySDK::Result (*decode)(const ProdigySDK::Bytes&))
+{
+  constexpr std::uint32_t limit = ProdigySDK::MaxWireCollectionElements;
+  for (const LimitCollection& collection : collections)
+  {
+    std::string name = collection.name;
+    // Exactly at the limit with every element present still decodes.
+    suite.expect(decode(encode(collection.name, limit, true)) == ProdigySDK::Result::ok, (name + " count at limit decodes").c_str());
+    // One past the limit is rejected even though every element is present.
+    suite.expect(decode(encode(collection.name, limit + 1, true)) == ProdigySDK::Result::protocol, (name + " count over limit rejected").c_str());
+    // Counts the remaining bytes cannot encode are rejected before allocating.
+    suite.expect(decode(encode(collection.name, limit, false)) == ProdigySDK::Result::protocol, (name + " count past remaining bytes rejected").c_str());
+    suite.expect(decode(encode(collection.name, UINT32_MAX, false)) == ProdigySDK::Result::protocol, (name + " u32 max count rejected").c_str());
+  }
+}
+
+static void testCollectionLimits(TestSuite& suite)
+{
+  suite.expect(ProdigySDK::MaxWireCollectionElements == 16u * 1024u, "collection limit constant");
+  expectCollectionLimits(suite, limitParamsCollections, encodeLimitContainerParameters, decodeLimitParams);
+  expectCollectionLimits(suite, limitDeltaCollections, encodeLimitCredentialDelta, decodeLimitDelta);
+  expectCollectionLimits(suite, limitApplyAckCollections, encodeLimitCredentialApplyAck, decodeLimitApplyAck);
+
+  ProdigySDK::ContainerParameters parameters;
+  suite.expect(
+      ProdigySDK::decodeContainerParameters(encodeLimitContainerParameters("flags", ProdigySDK::MaxWireCollectionElements, true), parameters) == ProdigySDK::Result::ok &&
+          parameters.flags.size() == ProdigySDK::MaxWireCollectionElements &&
+          parameters.credentialBundle.has_value() &&
+          parameters.credentialBundle->tlsResumptionSnapshots.size() == 1,
+      "flags at collection limit decode");
+}
+
+static void testFrameSizeLimit(TestSuite& suite)
+{
+  suite.expect(ProdigySDK::MaxMessageFrameBytes == 256u * 1024u * 1024u, "frame size limit constant");
+
+  ProdigySDK::Bytes header(8, 0);
+  const std::uint32_t oversized = ProdigySDK::MaxMessageFrameBytes + 16u;
+  for (int index = 0; index < 4; index += 1)
+  {
+    header[index] = static_cast<std::uint8_t>(oversized >> (index * 8));
+  }
+  header[4] = static_cast<std::uint8_t>(ProdigySDK::ContainerTopic::message);
+  header[7] = 8;
+
+  // The streaming decoder rejects the header instead of waiting to buffer 256 MiB.
+  ProdigySDK::FrameDecoder decoder;
+  std::vector<ProdigySDK::MessageFrame> frames;
+  suite.expect(decoder.feed(header, frames) == ProdigySDK::Result::protocol && frames.empty(), "frame decoder rejects oversized header");
+  ProdigySDK::FrameDecoder split;
+  suite.expect(split.feed(header.data(), 5, frames) == ProdigySDK::Result::ok && frames.empty(), "frame decoder waits on partial oversized header");
+  suite.expect(split.feed(header.data() + 5, 3, frames) == ProdigySDK::Result::protocol, "frame decoder rejects split oversized header");
+
+  // Building a frame larger than the limit fails before allocating it.
+  static const std::uint8_t onePayloadByte = 0;
+  ProdigySDK::Bytes built;
+  suite.expect(
+      ProdigySDK::buildMessageFrame(built, ProdigySDK::ContainerTopic::message, &onePayloadByte, ProdigySDK::MaxMessageFrameBytes) == ProdigySDK::Result::argument &&
+          built.empty(),
+      "build rejects oversized frame");
+
+  // Valid frames, including back-to-back frames in one chunk, still decode.
+  static const std::uint8_t hello[5] = {'h', 'e', 'l', 'l', 'o'};
+  ProdigySDK::Bytes message;
+  ProdigySDK::Bytes ping;
+  suite.expect(
+      ProdigySDK::buildMessageFrame(message, ProdigySDK::ContainerTopic::message, hello, sizeof(hello)) == ProdigySDK::Result::ok &&
+          ProdigySDK::buildMessageFrame(ping, ProdigySDK::ContainerTopic::ping, nullptr, 0) == ProdigySDK::Result::ok,
+      "build valid frames");
+  ProdigySDK::Bytes stream = message;
+  stream.insert(stream.end(), ping.begin(), ping.end());
+  stream.insert(stream.end(), message.begin(), message.end());
+  ProdigySDK::FrameDecoder valid;
+  frames.clear();
+  suite.expect(
+      valid.feed(stream, frames) == ProdigySDK::Result::ok &&
+          frames.size() == 3 &&
+          frames[0].topic == ProdigySDK::ContainerTopic::message &&
+          frames[0].payload.size() == sizeof(hello) &&
+          frames[1].topic == ProdigySDK::ContainerTopic::ping,
+      "valid frame stream decodes");
+}
+
 int main(void)
 {
   TestSuite suite;
+
+  testCollectionLimits(suite);
+  testFrameSizeLimit(suite);
 
   ProdigySDK::CredentialBundle bundle;
   suite.expect(

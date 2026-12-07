@@ -36,6 +36,16 @@ All scalar fields are little-endian.
 
 The wire format never uses host alignment, native `bool`, native `int`, or compiler padding as protocol semantics.
 
+Decoder limits (identical in every SDK, exported as `MaxMessageFrameBytes` /
+`MaxWireCollectionElements` or the language's naming equivalent):
+
+- a control frame, and a bootstrap blob read from `PRODIGY_PARAMS_FD`, may be at most 256 MiB
+  (`256 * 1024 * 1024` bytes, the neuron's own control-frame ceiling)
+- every `array<T>` and `map<string,string>` count may be at most 16384 (`16 * 1024`)
+- a count is also rejected when the bytes remaining in the blob cannot hold that many minimally
+  encoded elements (for example 4 bytes per `string`, 8 per `u64`, 17 per IP address)
+- both checks run before any allocation for the collection
+
 ## Startup Objects
 
 ### `ContainerParameters`
@@ -194,6 +204,7 @@ Parser requirements:
 3. Reject the frame if:
    - `header_size != 8`
    - `size < 8`
+   - `size > 256 MiB`
    - `size % 16 != 0`
 4. Wait until `size` bytes are buffered.
 5. Read `topic` and `padding`.
@@ -325,6 +336,8 @@ These checks should be enforced even in high-performance implementations.
 - bootstrap decode must consume the full input blob
 - credential decode must consume the full input blob
 - control frame decode must reject invalid `topic`, `header_size`, `padding`, or `size`
+- frames above 256 MiB and collection counts above 16384 (or above what the remaining bytes can
+  encode) must be rejected before buffering or allocating
 - `datacenterUniqueTag` payload length must be exactly 1 byte
 - `resourceDeltaAck` payload length must be exactly 1 byte
 - `statistics` payload length must be a multiple of 16 bytes

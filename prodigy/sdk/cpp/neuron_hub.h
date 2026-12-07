@@ -18,6 +18,12 @@ namespace ProdigySDK {
 constexpr inline char SDKVersion[] = "1.0.0";
 constexpr inline char WireSeries[] = "WIRE_V1";
 constexpr inline std::uint32_t WireProtocolVersion = 1;
+// Decoder limits shared by every Prodigy SDK. A frame larger than
+// MaxMessageFrameBytes (the neuron's own control-frame ceiling) is rejected
+// before its body is buffered, and a collection count is rejected before any
+// allocation when it exceeds MaxWireCollectionElements or when the remaining
+// payload is too short to encode that many elements.
+constexpr inline std::uint32_t MaxMessageFrameBytes = 256u * 1024u * 1024u;
 constexpr inline std::uint32_t MaxWireCollectionElements = 16u * 1024u;
 
 enum class Result : std::int32_t {
@@ -344,6 +350,27 @@ public:
 namespace Detail {
 constexpr static std::uint8_t frameHeaderSize = 8;
 constexpr static std::uint8_t frameAlignment = 16;
+
+// Smallest wire encoding of one element of each decoded collection.
+constexpr static std::size_t wireStringMinBytes = 4;                       // u32 length
+constexpr static std::size_t wireStringPairMinBytes = 8;                   // two strings
+constexpr static std::size_t wireIPAddressMinBytes = 17;                   // 16 bytes + bool
+constexpr static std::size_t wireTlsIdentityMinBytes = 52;                 // 4 strings, u64, 2 i64, 3 arrays
+constexpr static std::size_t wireApiCredentialMinBytes = 48;               // 3 strings, u64, 3 i64, map
+constexpr static std::size_t wireTlsResumptionKeyEpochMinBytes = 73;       // u64, u8, 16, 32, 2 i64
+constexpr static std::size_t wireTlsResumptionSnapshotMinBytes = 16;       // u64, string, array
+constexpr static std::size_t wireApplyResultMinBytes = 17;                 // string, u64, bool, string
+constexpr static std::size_t wireAdvertisedPortMinBytes = 10;              // u64, u16
+constexpr static std::size_t wireSubscriptionPairingMinBytes = 42;         // 2 u128, u64, u16
+constexpr static std::size_t wireAdvertisementPairingMinBytes = 40;        // 2 u128, u64
+constexpr static std::size_t wireFlagMinBytes = 8;                         // u64
+
+static inline bool validMessageFrameSize(std::uint32_t frameSize)
+{
+  return frameSize >= frameHeaderSize &&
+         frameSize <= MaxMessageFrameBytes &&
+         (frameSize % frameAlignment) == 0;
+}
 constexpr static std::array<std::uint8_t, 8> containerParametersMagic = {'P', 'R', 'D', 'P', 'A', 'R', '0', '1'};
 constexpr static std::array<std::uint8_t, 8> credentialBundleMagic = {'P', 'R', 'D', 'B', 'U', 'N', '0', '1'};
 constexpr static std::array<std::uint8_t, 8> credentialDeltaMagic = {'P', 'R', 'D', 'D', 'E', 'L', '0', '1'};
@@ -541,9 +568,11 @@ public:
     return true;
   }
 
-  bool boundedU32(std::uint32_t& value, std::uint32_t maxValue)
+  bool collectionCount(std::uint32_t& value, std::size_t minElementBytes)
   {
-    return u32(value) && value <= maxValue;
+    return u32(value) &&
+           value <= MaxWireCollectionElements &&
+           static_cast<std::size_t>(value) <= remaining() / minElementBytes;
   }
 
   bool i32(std::int32_t& value)
@@ -659,7 +688,7 @@ static inline bool decodeIPPrefix(Reader& reader, IPPrefix& prefix)
 static inline bool decodeStringVector(Reader& reader, std::vector<std::string>& values)
 {
   std::uint32_t count = 0;
-  if (reader.boundedU32(count, MaxWireCollectionElements) == false)
+  if (reader.collectionCount(count, wireStringMinBytes) == false)
   {
     return false;
   }
@@ -683,7 +712,7 @@ static inline bool decodeStringVector(Reader& reader, std::vector<std::string>& 
 static inline bool decodeIPAddressVector(Reader& reader, std::vector<IPAddress>& values)
 {
   std::uint32_t count = 0;
-  if (reader.boundedU32(count, MaxWireCollectionElements) == false)
+  if (reader.collectionCount(count, wireIPAddressMinBytes) == false)
   {
     return false;
   }
@@ -728,7 +757,7 @@ static inline bool decodeApiCredential(Reader& reader, ApiCredential& credential
       reader.i64(credential.activeFromMs) == false ||
       reader.i64(credential.sunsetAtMs) == false ||
       reader.string(credential.material) == false ||
-      reader.boundedU32(metadataCount, MaxWireCollectionElements) == false)
+      reader.collectionCount(metadataCount, wireStringPairMinBytes) == false)
   {
     return false;
   }
@@ -777,7 +806,7 @@ static inline bool decodeTlsResumptionSnapshot(Reader& reader, TlsResumptionSnap
   std::uint32_t keyCount = 0;
   if (reader.u64(snapshot.generation) == false ||
       reader.string(snapshot.wormholeName) == false ||
-      reader.boundedU32(keyCount, MaxWireCollectionElements) == false)
+      reader.collectionCount(keyCount, wireTlsResumptionKeyEpochMinBytes) == false)
   {
     return false;
   }
@@ -801,7 +830,7 @@ static inline bool decodeTlsResumptionSnapshot(Reader& reader, TlsResumptionSnap
 static inline bool decodeTlsResumptionSnapshots(Reader& reader, std::vector<TlsResumptionSnapshot>& snapshots)
 {
   std::uint32_t count = 0;
-  if (reader.boundedU32(count, MaxWireCollectionElements) == false)
+  if (reader.collectionCount(count, wireTlsResumptionSnapshotMinBytes) == false)
   {
     return false;
   }
@@ -851,7 +880,7 @@ static inline bool appendTlsResumptionApplyResults(Bytes& output, const std::vec
 static inline bool decodeTlsResumptionApplyResults(Reader& reader, std::vector<TlsResumptionApplyResult>& results)
 {
   std::uint32_t count = 0;
-  if (reader.boundedU32(count, MaxWireCollectionElements) == false)
+  if (reader.collectionCount(count, wireApplyResultMinBytes) == false)
   {
     return false;
   }
@@ -914,7 +943,7 @@ static inline bool appendTlsIdentityApplyResults(Bytes& output, const std::vecto
 static inline bool decodeTlsIdentityApplyResults(Reader& reader, std::vector<TlsIdentityApplyResult>& results)
 {
   std::uint32_t count = 0;
-  if (reader.boundedU32(count, MaxWireCollectionElements) == false)
+  if (reader.collectionCount(count, wireApplyResultMinBytes) == false)
   {
     return false;
   }
@@ -954,7 +983,7 @@ static inline bool decodeCredentialBundleBaseFields(Reader& reader, CredentialBu
 {
   std::uint32_t tlsCount = 0;
   std::uint32_t apiCount = 0;
-  if (reader.boundedU32(tlsCount, MaxWireCollectionElements) == false)
+  if (reader.collectionCount(tlsCount, wireTlsIdentityMinBytes) == false)
   {
     return false;
   }
@@ -972,7 +1001,7 @@ static inline bool decodeCredentialBundleBaseFields(Reader& reader, CredentialBu
     bundle.tlsIdentities.push_back(std::move(identity));
   }
 
-  if (reader.boundedU32(apiCount, MaxWireCollectionElements) == false)
+  if (reader.collectionCount(apiCount, wireApiCredentialMinBytes) == false)
   {
     return false;
   }
@@ -1075,7 +1104,7 @@ inline Result decodeCredentialDelta(const std::uint8_t *data, std::size_t size, 
   std::uint32_t updatedAPICount = 0;
   if (Detail::consumeMagic(reader, Detail::credentialDeltaMagic) == false ||
       reader.u64(decoded.bundleGeneration) == false ||
-      reader.boundedU32(updatedTLSCount, MaxWireCollectionElements) == false)
+      reader.collectionCount(updatedTLSCount, Detail::wireTlsIdentityMinBytes) == false)
   {
     return Result::protocol;
   }
@@ -1094,7 +1123,7 @@ inline Result decodeCredentialDelta(const std::uint8_t *data, std::size_t size, 
   }
 
   if (Detail::decodeStringVector(reader, decoded.removedTLSNames) == false ||
-      reader.boundedU32(updatedAPICount, MaxWireCollectionElements) == false)
+      reader.collectionCount(updatedAPICount, Detail::wireApiCredentialMinBytes) == false)
   {
     return Result::protocol;
   }
@@ -1154,7 +1183,7 @@ inline Result decodeContainerParameters(const std::uint8_t *data, std::size_t si
         reader.i32(decoded.neuronFD) == false ||
         reader.i32(decoded.lowCPU) == false ||
         reader.i32(decoded.highCPU) == false ||
-        reader.boundedU32(advertiseCount, MaxWireCollectionElements) == false)
+        reader.collectionCount(advertiseCount, Detail::wireAdvertisedPortMinBytes) == false)
     {
       return Result::protocol;
     }
@@ -1172,7 +1201,7 @@ inline Result decodeContainerParameters(const std::uint8_t *data, std::size_t si
       decoded.advertises.push_back(port);
     }
 
-    if (reader.boundedU32(subscriptionPairingCount, MaxWireCollectionElements) == false)
+    if (reader.collectionCount(subscriptionPairingCount, Detail::wireSubscriptionPairingMinBytes) == false)
     {
       return Result::protocol;
     }
@@ -1195,7 +1224,7 @@ inline Result decodeContainerParameters(const std::uint8_t *data, std::size_t si
       decoded.subscriptionPairings.push_back(pairing);
     }
 
-    if (reader.boundedU32(advertisementPairingCount, MaxWireCollectionElements) == false)
+    if (reader.collectionCount(advertisementPairingCount, Detail::wireAdvertisementPairingMinBytes) == false)
     {
       return Result::protocol;
     }
@@ -1224,7 +1253,7 @@ inline Result decodeContainerParameters(const std::uint8_t *data, std::size_t si
 
     if (reader.boolean(decoded.justCrashed) == false ||
         reader.u8(decoded.datacenterUniqueTag) == false ||
-        reader.boundedU32(flagCount, MaxWireCollectionElements) == false)
+        reader.collectionCount(flagCount, Detail::wireFlagMinBytes) == false)
     {
       return Result::protocol;
     }
@@ -1429,7 +1458,7 @@ inline Result buildMessageFrame(
     return Result::argument;
   }
 
-  if (payloadSize > std::numeric_limits<std::uint32_t>::max())
+  if (payloadSize > MaxMessageFrameBytes - Detail::frameHeaderSize)
   {
     return Result::argument;
   }
@@ -1586,8 +1615,7 @@ inline Result parseMessageFrame(const std::uint8_t *data, std::size_t size, Mess
 
   if (headerSize != Detail::frameHeaderSize ||
       frameSize != size ||
-      frameSize < Detail::frameHeaderSize ||
-      (frameSize % Detail::frameAlignment) != 0 ||
+      Detail::validMessageFrameSize(frameSize) == false ||
       Detail::validTopic(rawTopic) == false)
   {
     return Result::protocol;
@@ -1675,8 +1703,7 @@ public:
       const std::uint32_t frameSize = Detail::readU32LE(buffer.data());
       const std::uint8_t headerSize = buffer[7];
       if (headerSize != Detail::frameHeaderSize ||
-          frameSize < Detail::frameHeaderSize ||
-          (frameSize % Detail::frameAlignment) != 0)
+          Detail::validMessageFrameSize(frameSize) == false)
       {
         return Result::protocol;
       }

@@ -102,6 +102,13 @@ inline Result readAllFromFD(int fd, Bytes& output)
       return Result::io;
     }
 
+    if (static_cast<std::size_t>(bytesRead) > MaxMessageFrameBytes - output.size())
+    {
+      (void)::close(fd);
+      output.clear();
+      return Result::protocol;
+    }
+
     output.insert(output.end(), buffer.begin(), buffer.begin() + bytesRead);
   }
 }
