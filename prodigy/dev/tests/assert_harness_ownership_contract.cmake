@@ -331,12 +331,16 @@ foreach(_transport_client IN ITEMS prodigy_dev_transport_lifecycle_qualification
    endforeach()
 endforeach()
 
-file(GLOB _scenario_scripts "${PRODIGY_ROOT}/prodigy/dev/tests/*.sh")
-foreach(_scenario IN LISTS _scenario_scripts)
-   file(READ "${_scenario}" _scenario_source)
-   if(_scenario_source MATCHES "createCluster|prodigy_dev_netns_harness\\.sh")
+# Returns the first provider-owned operation a test-cluster scenario performs,
+# or an empty string. configureTestCluster is matched as a whole command name:
+# Mothership's own configureTestCluster* subcommands (for example
+# configureTestClusterPublicIngressSource) are ordinary client operations.
+function(_scenario_provider_violation _out _scenario_source)
+   set(_violation "")
+   if(_scenario_source MATCHES "(^|[^A-Za-z0-9_])configureTestCluster([^A-Za-z0-9_]|$)")
+      set(_violation "configureTestCluster")
+   else()
       foreach(_forbidden IN ITEMS
-         "configureTestCluster"
          "PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS="
          "mkfs.ext4"
          "losetup"
@@ -345,9 +349,33 @@ foreach(_scenario IN LISTS _scenario_scripts)
          "bpftool map delete")
          string(FIND "${_scenario_source}" "${_forbidden}" _position)
          if(NOT _position EQUAL -1)
-            message(FATAL_ERROR "${_scenario}: test-cluster scenario assumes provider ownership: ${_forbidden}")
+            set(_violation "${_forbidden}")
+            break()
          endif()
       endforeach()
+   endif()
+   set(${_out} "${_violation}" PARENT_SCOPE)
+endfunction()
+
+# Self-check of the matcher: the bare command is provider ownership; a longer
+# Mothership subcommand that merely starts with the same name is not.
+_scenario_provider_violation(_probe "configureTestCluster --keep\n")
+if(NOT _probe STREQUAL "configureTestCluster")
+   message(FATAL_ERROR "Scenario ownership matcher missed a bare configureTestCluster")
+endif()
+_scenario_provider_violation(_probe "\"$mothership_bin\" configureTestClusterPublicIngressSource absent --keep\n")
+if(NOT _probe STREQUAL "")
+   message(FATAL_ERROR "Scenario ownership matcher rejected the Mothership subcommand configureTestClusterPublicIngressSource")
+endif()
+
+file(GLOB _scenario_scripts "${PRODIGY_ROOT}/prodigy/dev/tests/*.sh")
+foreach(_scenario IN LISTS _scenario_scripts)
+   file(READ "${_scenario}" _scenario_source)
+   if(_scenario_source MATCHES "createCluster|prodigy_dev_netns_harness\\.sh")
+      _scenario_provider_violation(_violation "${_scenario_source}")
+      if(NOT _violation STREQUAL "")
+         message(FATAL_ERROR "${_scenario}: test-cluster scenario assumes provider ownership: ${_violation}")
+      endif()
    endif()
 endforeach()
 
