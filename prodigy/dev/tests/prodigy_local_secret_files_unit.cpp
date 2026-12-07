@@ -140,6 +140,35 @@ static void testWriteLocalFileIsPrivateAndAtomic(TestSuite& suite, const std::st
   ::umask(previous);
 }
 
+static void testStagePathsAreCanonical(TestSuite& suite)
+{
+  String staged = {};
+  String failure = {};
+  suite.expect(prodigyBuildRemoteBootstrapStagePath("/tmp/stage/root"_ctv, "/var/lib/prodigy/boot.json"_ctv, staged, &failure) &&
+                   staged.equals("/tmp/stage/root/var/lib/prodigy/boot.json"_ctv),
+               "stage_path_maps_canonical_remote_path");
+
+  for (const char *remote : {"/var/lib/prodigy/../../../etc/cron.d/x", "var/lib/prodigy/boot.json", "/var/lib/./prodigy/boot.json",
+                             "/var//lib/prodigy/boot.json", "/var/lib/prodigy/", "/", "", "/.."})
+  {
+    staged.assign("stale"_ctv);
+    String remotePath = {};
+    remotePath.assign(remote);
+    std::string name = std::string("stage_path_rejects_noncanonical ") + remote;
+    suite.expect(prodigyBuildRemoteBootstrapStagePath("/tmp/stage/root"_ctv, remotePath, staged, &failure) == false &&
+                     staged.size() == 0 && failure.size() > 0,
+                 name.c_str());
+  }
+
+  String embeddedNul = {};
+  embeddedNul.append(reinterpret_cast<const uint8_t *>("/var/lib\0/x"), 11);
+  suite.expect(prodigyBuildRemoteBootstrapStagePath("/tmp/stage/root"_ctv, embeddedNul, staged, &failure) == false,
+               "stage_path_rejects_embedded_nul");
+
+  suite.expect(prodigyRemoteBootstrapAbsolutePathCanonical("/etc/prodigy/keys/ops_bootstrap_ed25519"_ctv),
+               "custom_absolute_key_path_is_canonical");
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -154,6 +183,7 @@ int main(void)
 
   testStagedDirectoryModesIgnoreUmask(suite, root);
   testWriteLocalFileIsPrivateAndAtomic(suite, root);
+  testStagePathsAreCanonical(suite);
 
   std::error_code cleanupError = {};
   std::filesystem::remove_all(root, cleanupError);

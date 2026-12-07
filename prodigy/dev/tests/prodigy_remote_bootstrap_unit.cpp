@@ -1908,6 +1908,37 @@ int main(void)
       "reject_missing_remote_prodigy_path");
   suite.expect(failure.equals("addMachines remoteProdigyPath required"_ctv), "reject_missing_remote_prodigy_path_failure");
 
+  for (const char *path : {"/opt/prodigy/../outside", "opt/prodigy", "/opt//prodigy", "/opt/./prodigy", "/opt/prodigy/", "/", "/opt/.."})
+  {
+    invalidRequest = request;
+    invalidRequest.remoteProdigyPath.assign(path);
+    std::string name = std::string("reject_noncanonical_remote_prodigy_path ") + path;
+    suite.expect(prodigyBuildRemoteBootstrapPlan(target, invalidRequest, topology, runtimeEnvironment, plan, &failure) == false &&
+                     stringContains(failure, "remoteProdigyPath must be a canonical absolute path"),
+                 name.c_str());
+  }
+
+  for (const char *path : {"/var/lib/prodigy/ssh/../../../../root/.ssh/authorized_keys", "relative/bootstrap_ed25519", "/var/lib/prodigy/ssh//bootstrap_ed25519", "/var/lib/prodigy/ssh/"})
+  {
+    invalidRequest = request;
+    invalidRequest.bootstrapSshPrivateKeyPath.assign(path);
+    std::string name = std::string("reject_noncanonical_bootstrap_ssh_private_key_path ") + path;
+    suite.expect(prodigyBuildRemoteBootstrapPlan(target, invalidRequest, topology, runtimeEnvironment, plan, &failure) == false &&
+                     stringContains(failure, "bootstrapSshPrivateKeyPath must be a canonical absolute path"),
+                 name.c_str());
+  }
+
+  {
+    // Operators may place the bootstrap key and install root anywhere canonical.
+    AddMachines customRequest = request;
+    customRequest.bootstrapSshPrivateKeyPath.assign("/etc/prodigy/keys/ops_bootstrap_ed25519"_ctv);
+    ProdigyRemoteBootstrapPlan customPlan = {};
+    suite.expect(prodigyBuildRemoteBootstrapPlan(target, customRequest, topology, runtimeEnvironment, customPlan, &failure),
+                 "accept_custom_canonical_bootstrap_ssh_private_key_path");
+    expectStringEqual(suite, customPlan.remoteBootstrapSSHPrivateKeyPath, "/etc/prodigy/keys/ops_bootstrap_ed25519"_ctv,
+                      "custom_bootstrap_ssh_private_key_path_preserved");
+  }
+
   ClusterMachine noSSHAddress = target;
   noSSHAddress.addresses.privateAddresses.clear();
   noSSHAddress.addresses.publicAddresses.clear();

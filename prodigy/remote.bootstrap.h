@@ -2247,6 +2247,42 @@ static inline bool prodigyBuildRemoteBootstrapBootMaterial(
   return true;
 }
 
+// Remote install paths become shell arguments and staged archive members that
+// are extracted onto the remote root. Operators may choose them, but each
+// must be absolute and canonical: no empty, "." or ".." components, no
+// trailing slash, and no NUL byte.
+static inline bool prodigyRemoteBootstrapAbsolutePathCanonical(const String& path)
+{
+  if (path.size() < 2 || path[0] != '/' || path[path.size() - 1] == '/')
+  {
+    return false;
+  }
+
+  uint64_t componentStart = 1;
+  for (uint64_t index = 1; index <= path.size(); ++index)
+  {
+    if (index < path.size() && path[index] != '/')
+    {
+      if (path[index] == '\0')
+      {
+        return false;
+      }
+      continue;
+    }
+
+    const uint64_t componentSize = index - componentStart;
+    if (componentSize == 0 ||
+        (componentSize == 1 && path[componentStart] == '.') ||
+        (componentSize == 2 && path[componentStart] == '.' && path[componentStart + 1] == '.'))
+    {
+      return false;
+    }
+    componentStart = index + 1;
+  }
+
+  return true;
+}
+
 static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& clusterMachine, const AddMachines& request, const ClusterTopology& topology, const ProdigyRuntimeEnvironmentConfig& runtimeEnvironment, ProdigyRemoteBootstrapPlan& plan, String *failure = nullptr,
     const ProdigyInitialTransportCredentialProjection *transportProjection = nullptr)
 {
@@ -2290,6 +2326,25 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
     if (failure)
     {
       failure->assign("addMachines remoteProdigyPath required"_ctv);
+    }
+    return false;
+  }
+
+  if (prodigyRemoteBootstrapAbsolutePathCanonical(request.remoteProdigyPath) == false)
+  {
+    if (failure)
+    {
+      failure->snprintf<"addMachines remoteProdigyPath must be a canonical absolute path: {}"_ctv>(request.remoteProdigyPath);
+    }
+    return false;
+  }
+
+  if ((request.bootstrapSshPrivateKeyPath.size() > 0 || prodigyBootstrapSSHKeyPackageConfigured(request.bootstrapSshKeyPackage)) &&
+      prodigyRemoteBootstrapAbsolutePathCanonical(request.bootstrapSshPrivateKeyPath) == false)
+  {
+    if (failure)
+    {
+      failure->snprintf<"addMachines bootstrapSshPrivateKeyPath must be a canonical absolute path: {}"_ctv>(request.bootstrapSshPrivateKeyPath);
     }
     return false;
   }
@@ -2780,11 +2835,11 @@ static inline bool prodigyBuildRemoteBootstrapStagePath(const String& stagingRoo
   }
 
   stagedPath.clear();
-  if (remoteAbsolutePath.size() == 0 || remoteAbsolutePath[0] != '/')
+  if (prodigyRemoteBootstrapAbsolutePathCanonical(remoteAbsolutePath) == false)
   {
     if (failure)
     {
-      failure->snprintf<"remote bootstrap stage path must be absolute: {}"_ctv>(remoteAbsolutePath);
+      failure->snprintf<"remote bootstrap stage path must be a canonical absolute path: {}"_ctv>(remoteAbsolutePath);
     }
     return false;
   }
