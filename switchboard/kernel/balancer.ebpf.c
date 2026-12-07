@@ -336,7 +336,7 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
         return XDP_DROP; // either packet too short or CID length/authentication is invalid
       }
     }
-    else if (!(pckt.flags & F_SYN_SET)) // TCP, so check in lru_cache
+    else
     {
       switchboardConnectionTableLookup(&containerID, &pckt);
     }

@@ -62,10 +62,16 @@ struct {
   __uint(max_entries, MAX_PORTALS * 256);
 } wh_egress4 SEC(".maps");
 
-// src address to container address suffix
+// An established TCP connection must keep its backend when RX moves to another
+// CPU while Maglev membership is changing.
+struct switchboard_tcp_affinity {
+  struct container_id container;
+  __be32 initial_sequence;
+  bool saw_syn;
+};
 struct {
-  __uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
+  __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __type(key, struct flow_key);
-  __type(value, struct container_id);
+  __type(value, struct switchboard_tcp_affinity);
   __uint(max_entries, LRU_SIZE);
 } lru_mapping SEC(".maps");

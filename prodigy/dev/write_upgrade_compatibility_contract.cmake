@@ -73,6 +73,12 @@ function(_prodigy_upgrade_policy_sha256 value label)
    endif()
 endfunction()
 
+file(READ "${CMAKE_CURRENT_LIST_DIR}/../container.retirement.version.h" _retirement_reader_definition)
+if (NOT _retirement_reader_definition MATCHES "inline constexpr uint8_t prodigyHotContainerRetirementJournalVersion = ([0-9]+);")
+   message(FATAL_ERROR "missing container retirement journal reader version")
+endif()
+set(CONTAINER_RETIREMENT_READER_VERSION "${CMAKE_MATCH_1}")
+
 file(SHA256 "${PRODIGY_BINARY}" PRODIGY_SHA256)
 file(SHA256 "${MOTHERSHIP_BINARY}" MOTHERSHIP_SHA256)
 
@@ -83,7 +89,8 @@ if (NOT DEFINED RELEASE_POLICY OR RELEASE_POLICY STREQUAL "")
 "  \"manifestVersion\": 1,\n"
 "  \"releaseID\": \"local-build-unqualified\",\n"
 "  \"prodigySHA256\": \"${PRODIGY_SHA256}\",\n"
-"  \"containerRetirementJournalVersion\": 4,\n"
+"  \"containerRetirementJournalVersion\": ${CONTAINER_RETIREMENT_READER_VERSION},\n"
+"  \"primaryBalancerHandoffVersion\": 1,\n"
 "  \"mothershipSHA256\": \"${MOTHERSHIP_SHA256}\",\n"
 "  \"architecture\": \"${ARCHITECTURE}\",\n"
 "  \"binaryVersion\": \"unknown\",\n"
@@ -225,7 +232,8 @@ file(WRITE "${OUTPUT}"
 "  \"manifestVersion\": 1,\n"
 "  \"releaseID\": \"${_release_id}\",\n"
 "  \"prodigySHA256\": \"${PRODIGY_SHA256}\",\n"
-"  \"containerRetirementJournalVersion\": 4,\n"
+"  \"containerRetirementJournalVersion\": ${CONTAINER_RETIREMENT_READER_VERSION},\n"
+"  \"primaryBalancerHandoffVersion\": 1,\n"
 "  \"mothershipSHA256\": \"${MOTHERSHIP_SHA256}\",\n"
 "  \"architecture\": \"${ARCHITECTURE}\",\n"
 "  \"binaryVersion\": \"${_binary_version}\",\n"

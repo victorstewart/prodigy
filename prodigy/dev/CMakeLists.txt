@@ -1335,6 +1335,15 @@ target_link_options(prodigy_provider_elastic_address_unit PRIVATE -fno-lto)
 set(PRODIGY_EBPF_COMPILE_FLAGS -g -O2 -target bpf -Werror
     "-ffile-prefix-map=${PRODIGY_ROOT}=." -fdebug-compilation-dir=.
     -I${PRODIGY_ROOT} ${PRODIGY_EBPF_INCLUDE_ARGS} -DPRODIGY_DEBUG=${PRODIGY_DEBUG_VALUE})
+set(TCX_HANDOFF_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures/tcx_handoff_fixture.ebpf.o")
+add_custom_command(OUTPUT "${TCX_HANDOFF_FIXTURE}"
+                   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures"
+                   COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} -c
+                           ${CMAKE_CURRENT_SOURCE_DIR}/tests/tcx_handoff_fixture.ebpf.c -o "${TCX_HANDOFF_FIXTURE}"
+                   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/tcx_handoff_fixture.ebpf.c)
+add_custom_target(tcx_handoff_fixture DEPENDS "${TCX_HANDOFF_FIXTURE}")
+add_dependencies(prodigy_switchboard_host_tcx_retention_unit tcx_handoff_fixture)
+
 add_custom_command(OUTPUT tunnel_to_nic.ebpf.o
                    COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} -MMD -MF tunnel_to_nic.ebpf.o.d -c ${CMAKE_CURRENT_SOURCE_DIR}/tunnel_to_nic.ebpf.c -o tunnel_to_nic.ebpf.o
                    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tunnel_to_nic.ebpf.c
@@ -1672,6 +1681,7 @@ add_custom_command(
    DEPENDS prodigy
            mothership
            "${CMAKE_CURRENT_SOURCE_DIR}/write_upgrade_compatibility_contract.cmake"
+           "${CMAKE_CURRENT_SOURCE_DIR}/../container.retirement.version.h"
            ${PRODIGY_UPGRADE_COMPATIBILITY_POLICY_DEPENDS}
    COMMENT "Generating release upgrade compatibility contract"
    VERBATIM

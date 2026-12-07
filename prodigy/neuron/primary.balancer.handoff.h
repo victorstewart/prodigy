@@ -1,0 +1,100 @@
+#pragma once
+
+#include <prodigy/bundle.upgrade.h>
+#include <prodigy/containerstore.h>
+#include <switchboard/switchboard.h>
+
+// Neuron owns the durable userspace record. bpffs retains only kernel objects,
+// so the pinned predecessor survives both exec and loss of the owning process.
+struct ProdigyPrimaryBalancerHandoffJournal {
+  enum class LoadResult { absent, valid, invalid };
+
+  String sourceBundleSHA256, targetBundleSHA256, sourceObjectSHA256;
+  Switchboard::PrimaryBalancerHandoffReceipt receipt;
+
+  static String path()
+  {
+    return "/var/lib/prodigy/primary-balancer-handoff.v1"_ctv;
+  }
+
+  bool persist(const String& journalPath, String& failure);
+  static LoadResult load(String journalPath, ProdigyPrimaryBalancerHandoffJournal& result, String& failure);
+
+  bool retire(Switchboard& owner, const String& journalPath, String& failure) const
+  {
+    return owner.releasePrimaryBalancerHandoff(receipt, &failure) &&
+        ContainerStore::removeRuntimeFile(journalPath, &failure);
+  }
+
+  bool commitForNextAdmission(Switchboard& owner, const String& journalPath,
+                              const String& admittedSource, uint128_t nextOperationID, String& failure)
+  {
+    using Phase = Switchboard::PrimaryBalancerHandoffReceipt::Phase;
+    if (nextOperationID == 0 || nextOperationID == receipt.operationID ||
+        targetBundleSHA256 != admittedSource ||
+        (receipt.phase != Phase::verified && receipt.phase != Phase::committed) ||
+        !owner.verifyPrimaryBalancerHandoff(receipt, true, &failure))
+    {
+      if (failure.empty()) failure.assign("previous primary balancer handoff lacks exact successor readback"_ctv);
+      return false;
+    }
+    if (receipt.phase != Phase::committed)
+    {
+      receipt.phase = Phase::committed;
+      if (!persist(journalPath, failure)) return false;
+    }
+    return retire(owner, journalPath, failure);
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyPrimaryBalancerHandoffJournal& journal)
+{
+  serializer.text1b(journal.sourceBundleSHA256, 64);
+  serializer.text1b(journal.targetBundleSHA256, 64);
+  serializer.text1b(journal.sourceObjectSHA256, 64);
+  serializer.object(journal.receipt);
+}
+
+inline bool ProdigyPrimaryBalancerHandoffJournal::persist(const String& journalPath, String& failure)
+{
+  String bytes;
+  if (!BitseryEngine::serialize(bytes, *this))
+  {
+    failure.assign("primary balancer handoff journal serialization failed"_ctv);
+    return false;
+  }
+  return ContainerStore::atomicWriteRuntimeFile(journalPath, bytes, &failure);
+}
+
+inline ProdigyPrimaryBalancerHandoffJournal::LoadResult ProdigyPrimaryBalancerHandoffJournal::load(
+    String journalPath, ProdigyPrimaryBalancerHandoffJournal& result, String& failure)
+{
+  using Phase = Switchboard::PrimaryBalancerHandoffReceipt::Phase;
+  constexpr size_t maximumBytes = 512;
+  const int fd = ::open(journalPath.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0 && errno == ENOENT) return LoadResult::absent;
+
+  struct stat metadata = {};
+  uint8_t bytes[maximumBytes + 1];
+  const bool regular = fd >= 0 && ::fstat(fd, &metadata) == 0 && S_ISREG(metadata.st_mode) &&
+      metadata.st_uid == ::geteuid() && (metadata.st_mode & (S_IWGRP | S_IWOTH)) == 0 &&
+      metadata.st_size > 0 && uint64_t(metadata.st_size) <= maximumBytes;
+  const ssize_t size = regular ? ::read(fd, bytes, sizeof(bytes)) : -1;
+  if (fd >= 0) (void)::close(fd);
+  String contents;
+  if (size > 0 && size == metadata.st_size) contents.assign(bytes, size_t(size));
+  if (!contents.empty() && BitseryEngine::deserializeSafe(contents, result) &&
+      result.receipt.operationID != 0 && result.receipt.primaryIfindex != 0 &&
+      result.receipt.predecessorPrimaryProgramID != 0 && result.receipt.successorPrimaryProgramID != 0 &&
+      result.receipt.predecessorPrimaryProgramID != result.receipt.successorPrimaryProgramID &&
+      result.receipt.phase <= Phase::committed &&
+      prodigyIsSHA256HexDigest(result.receipt.operationBindingSHA256) &&
+      prodigyIsSHA256HexDigest(result.receipt.targetObjectSHA256) &&
+      prodigyIsSHA256HexDigest(result.sourceObjectSHA256) &&
+      prodigyIsSHA256HexDigest(result.sourceBundleSHA256) && prodigyIsSHA256HexDigest(result.targetBundleSHA256) &&
+      result.sourceBundleSHA256 != result.targetBundleSHA256) return LoadResult::valid;
+
+  failure.assign("primary balancer handoff journal identity is invalid"_ctv);
+  return LoadResult::invalid;
+}

@@ -20,6 +20,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <poll.h>
+#include <linux/if_packet.h>
+#include <linux/if_ether.h>
+#include <filesystem>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -37,7 +40,38 @@ public:
   }
 };
 
-static bool verifiedDisposableKVMBoundary()
+class SwitchboardRingTestAccess {
+public:
+  static bool warmPrimary(Switchboard& board, uint32_t programID, String& object)
+  {
+    return board.handoffRetainedPrimaryBalancer(XDP_FLAGS_SKB_MODE, programID, object);
+  }
+
+  static bool primaryUsesMaps(Switchboard& board, BPFProgram& prior)
+  {
+    return board.bpf_router &&
+           Switchboard::programMapIDsEqual(board.bpf_router->prog_fd, prior.prog_fd);
+  }
+
+  static bool matchBTF(const btf *left, uint32_t leftID, const btf *right, uint32_t rightID)
+  {
+    return Switchboard::retainedPrimaryBalancerBTFTypeMatches(left, leftID, right, rightID);
+  }
+
+  static void installFixtureOwner(Switchboard& board, BPFProgram& owner, EthDevice& secondary, uint32_t programID)
+  {
+    board.bpf_router = &owner;
+    board.additionalIngressEth = &secondary;
+    board.additionalIngressIfidx = secondary.ifidx;
+    board.additionalIngressXDPProgramID = programID;
+    board.additionalIngressXDPAttached = true;
+  }
+};
+
+// AGENTS.md: a privileged run needs a disposable KVM guest or an
+// administrator-provisioned, root-owned sacrificial-host marker. Both
+// boundaries verify the exact marker; only the KVM boundary also requires a VM.
+static bool verifiedDisposableLinuxMarker()
 {
   struct stat markerStat = {};
   if (::stat("/run/prodigy-disposable-linux", &markerStat) != 0 ||
@@ -51,9 +85,13 @@ static bool verifiedDisposableKVMBoundary()
   if (marker) std::fclose(marker);
   if (markerBytes > 0 && markerText[markerBytes - 1] == '\n') --markerBytes;
   constexpr const char expectedMarker[] = "prodigy-disposable-linux-v1";
-  if (markerBytes != sizeof(expectedMarker) - 1 ||
-      std::memcmp(markerText, expectedMarker, sizeof(expectedMarker) - 1) != 0)
-    return false;
+  return markerBytes == sizeof(expectedMarker) - 1 &&
+      std::memcmp(markerText, expectedMarker, sizeof(expectedMarker) - 1) == 0;
+}
+
+static bool verifiedDisposableKVMBoundary()
+{
+  if (!verifiedDisposableLinuxMarker()) return false;
 
   FILE *virt = ::popen("/usr/bin/systemd-detect-virt --vm", "r");
   char virtualization[32] = {};
@@ -96,6 +134,427 @@ static bool attachHostRouters(NetDevice& device, String& ingressObjectPath, Stri
                                            (void)switchboardReusePinnedWormholeFlowMaps(object, device.ifidx, innerMapFDs);
                                          });
   return ingress != nullptr && switchboardProgramUsesPinnedWormholeFlowMaps(ingress, device.ifidx);
+}
+
+// AF_PACKET verifies delivery on the attached veth, and the map counter
+// independently identifies the program executed by each marked frame.
+static bool exchangeVethFrame(const VethPair& pair, uint8_t marker, int counterFD, uint32_t expected)
+{
+  constexpr uint16_t protocol = 0x88b5; // IEEE local experimental EtherType
+  const int receiver = ::socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, htons(protocol));
+  const int sender = ::socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, htons(protocol));
+  sockaddr_ll host = {};
+  host.sll_family = AF_PACKET;
+  host.sll_protocol = htons(protocol);
+  host.sll_ifindex = int(pair.host.ifidx);
+  sockaddr_ll peer = host;
+  peer.sll_ifindex = int(pair.peer.ifidx);
+  peer.sll_halen = ETH_ALEN;
+  std::memcpy(peer.sll_addr, pair.host.mac, ETH_ALEN);
+  struct Frame {
+    ethhdr ethernet;
+    uint8_t payload[46];
+  } frame = {}, received = {};
+  std::memcpy(frame.ethernet.h_dest, pair.host.mac, ETH_ALEN);
+  std::memcpy(frame.ethernet.h_source, pair.peer.mac, ETH_ALEN);
+  frame.ethernet.h_proto = htons(protocol);
+  frame.payload[0] = marker;
+  pollfd poller = {.fd = receiver, .events = POLLIN, .revents = 0};
+  const bool delivered = receiver >= 0 && sender >= 0 &&
+      ::bind(receiver, reinterpret_cast<sockaddr *>(&host), sizeof(host)) == 0 &&
+      ::sendto(sender, &frame, sizeof(frame), 0, reinterpret_cast<sockaddr *>(&peer), sizeof(peer)) == ssize_t(sizeof(frame)) &&
+      ::poll(&poller, 1, 1000) == 1 &&
+      ::recv(receiver, &received, sizeof(received), 0) == ssize_t(sizeof(received)) &&
+      std::memcmp(&frame, &received, sizeof(frame)) == 0;
+  uint32_t key = 0, count = 0;
+  const bool counted = delivered && bpf_map_lookup_elem(counterFD, &key, &count) == 0 && count == expected;
+  if (sender >= 0) ::close(sender);
+  if (receiver >= 0) ::close(receiver);
+  return counted;
+}
+
+// The test runs in a disposable network namespace. Bound-socket route rules
+// send locally addressed TCP across the veth instead of shortcutting over lo.
+class HandoffTCP {
+  int client = -1, listener = -1, accepted = -1;
+public:
+  ~HandoffTCP()
+  {
+    if (accepted >= 0) ::close(accepted);
+    if (client >= 0) ::close(client);
+    if (listener >= 0) ::close(listener);
+  }
+
+  static bool configurePrivateRoutes()
+  {
+    return ::system(R"(set -e
+ip link set lo up
+ip -6 addr add fd00:4321::1/64 dev handoff0 nodad
+ip -6 addr add fd00:4321::2/64 dev handoff1 nodad
+ip -6 route add fd00:4321::2/128 dev handoff0 table 101
+ip -6 route add fd00:4321::1/128 dev handoff1 table 102
+ip -6 rule add pref 1 oif handoff0 table 101
+ip -6 rule add pref 2 oif handoff1 table 102
+ip -6 rule add pref 5 table local
+ip -6 rule del pref 0)") == 0;
+  }
+
+  bool open()
+  {
+    auto bindEndpoint = [](int& sock, const char *device, const char *address, sockaddr_in6& endpoint) {
+      endpoint.sin6_family = AF_INET6;
+      sock = ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+      timeval timeout = {.tv_sec = 2, .tv_usec = 0};
+      return sock >= 0 && ::inet_pton(AF_INET6, address, &endpoint.sin6_addr) == 1 &&
+          ::setsockopt(sock, SOL_SOCKET, SO_BINDTODEVICE, device, std::strlen(device) + 1) == 0 &&
+          ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0 &&
+          ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
+          ::bind(sock, reinterpret_cast<sockaddr *>(&endpoint), sizeof(endpoint)) == 0;
+    };
+    sockaddr_in6 server = {}, peer = {};
+    socklen_t length = sizeof(server);
+    return bindEndpoint(listener, "handoff0", "fd00:4321::1", server) && ::listen(listener, 1) == 0 &&
+        ::getsockname(listener, reinterpret_cast<sockaddr *>(&server), &length) == 0 &&
+        bindEndpoint(client, "handoff1", "fd00:4321::2", peer) &&
+        ::connect(client, reinterpret_cast<sockaddr *>(&server), sizeof(server)) == 0 &&
+        (accepted = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC)) >= 0;
+  }
+
+  bool exchange(uint8_t marker)
+  {
+    uint8_t value = 0;
+    return ::send(client, &marker, 1, MSG_NOSIGNAL) == 1 && ::recv(accepted, &value, 1, 0) == 1 &&
+        value == marker && ::send(accepted, &value, 1, MSG_NOSIGNAL) == 1 &&
+        ::recv(client, &value, 1, 0) == 1 && value == marker;
+  }
+};
+
+static bool testPrimaryBalancerWarmReuse(TestSuite& suite, const char *balancerPath, const char *hostPath)
+{
+  const auto makeBTF = [](uint32_t memberOffset, bool precedingType) {
+    using BTF = std::unique_ptr<btf, decltype(&btf__free)>;
+    BTF result(btf__new_empty(), btf__free);
+    if (libbpf_get_error(result.get())) (void)result.release();
+    if (result == nullptr) return std::pair{std::move(result), -1};
+    if (precedingType && btf__add_int(result.get(), "different_object_prefix", 1, 0) < 0)
+      return std::pair{std::move(result), -1};
+    const int integer = btf__add_int(result.get(), "uint32", 4, 0);
+    const int structure = btf__add_struct(result.get(), "fixture_reply", 8);
+    const int field = btf__add_field(result.get(), "owner", integer, memberOffset, 0);
+    return std::pair{std::move(result), integer > 0 && field == 0 ? structure : -1};
+  };
+  auto [first, firstID] = makeBTF(0, false);
+  auto [equivalent, equivalentID] = makeBTF(0, true);
+  auto [wrongLayout, wrongID] = makeBTF(32, true);
+  suite.expect(firstID > 0 && equivalentID > 0 && wrongID > 0 && firstID != equivalentID &&
+                 SwitchboardRingTestAccess::matchBTF(first.get(), firstID, equivalent.get(), equivalentID) &&
+                 !SwitchboardRingTestAccess::matchBTF(first.get(), firstID, wrongLayout.get(), wrongID),
+               "warm_primary_compares_structural_btf_and_rejects_same_size_wrong_layout");
+  if (suite.failed != 0) return false;
+
+  VethPair pair = {};
+  if (!createPrivateVeth(pair, "handoff0", "handoff1")) return false;
+  EthDevice primary;
+  primary.setDevice(pair.host.name);
+  String balancer, host;
+  balancer.assign(balancerPath);
+  host.assign(hostPath);
+  BPFProgram hostReplyOwner = {};
+  if (!hostReplyOwner.load(host, "host_egress"_ctv, [](bpf_object *object, Vector<int>&) {
+        switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
+      }) || !switchboardPinWhiteholeReplyFlowMap(&hostReplyOwner, primary.ifidx)) return false;
+
+  const auto loadBalancer = [&](BPFProgram& program, bool reusePinnedReply, uint32_t& id) {
+    bool reused = !reusePinnedReply;
+    uint64_t tag = 0;
+    return program.load(balancer, "bal_ingress"_ctv, [&](bpf_object *object, Vector<int>& retainedFDs) {
+      switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
+      if (reusePinnedReply)
+        reused = switchboardReusePinnedWhiteholeReplyFlowMap(object, primary.ifidx, retainedFDs);
+    }) && reused && Switchboard::primaryBalancerProgramIdentity(program.prog_fd, id, tag);
+  };
+  uint32_t wrongMapProgramID = 0, expectedProgramID = 0;
+  BPFProgram wrongMapProgram = {};
+  BPFProgram predecessor = {};
+  if (!loadBalancer(wrongMapProgram, false, wrongMapProgramID) || !loadBalancer(predecessor, true, expectedProgramID))
+    return false;
+  if (bpf_xdp_attach(primary.ifidx, wrongMapProgram.prog_fd, XDP_FLAGS_SKB_MODE, nullptr) != 0) return false;
+  Switchboard rejected(primary);
+  uint32_t attached = 0;
+  suite.expect(!SwitchboardRingTestAccess::warmPrimary(rejected, wrongMapProgramID, balancer) &&
+                 bpf_xdp_query_id(primary.ifidx, XDP_FLAGS_SKB_MODE, &attached) == 0 && attached == wrongMapProgramID,
+               "warm_primary_rejects_wrong_pinned_map_identity_and_keeps_predecessor");
+  if (suite.failed != 0) return false;
+  bpf_xdp_attach_opts replace = {};
+  replace.sz = sizeof(replace);
+  replace.old_prog_fd = wrongMapProgram.prog_fd;
+  if (bpf_xdp_attach(primary.ifidx, predecessor.prog_fd, XDP_FLAGS_SKB_MODE, &replace) != 0) return false;
+
+  Switchboard adopted(primary);
+  const bool handedOff = SwitchboardRingTestAccess::warmPrimary(adopted, expectedProgramID, balancer);
+  suite.expect(handedOff && bpf_xdp_query_id(primary.ifidx, XDP_FLAGS_SKB_MODE, &attached) == 0 &&
+                 attached != expectedProgramID && SwitchboardRingTestAccess::primaryUsesMaps(adopted, predecessor),
+               "warm_primary_reuses_every_live_map_with_sparse_development_and_shared_reply_abi");
+  return suite.failed == 0;
+}
+
+static bool testDurablePrimaryBalancerHandoff(TestSuite& suite, const char *sourcePath, const char *targetPath, bool commit,
+                                             const char *installedSource = nullptr)
+{
+  VethPair pair = {};
+  if (!createPrivateVeth(pair, "handoff0", "handoff1")) return false;
+  EthDevice primary, secondary;
+  primary.setDevice(pair.host.name);
+  secondary.setDevice(pair.peer.name);
+  String source, target, sourceSHA, targetSHA, failure, bindingSHA;
+  source.assign(sourcePath); target.assign(targetPath);
+  const bool approved = prodigyComputeFileSHA256Hex(source, sourceSHA, &failure) &&
+      prodigyComputeFileSHA256Hex(target, targetSHA, &failure) && sourceSHA != targetSHA &&
+      prodigyComputeSHA256Hex("private-bpf-handoff-journal-test"_ctv, bindingSHA, &failure);
+  suite.expect(approved, "primary_handoff_uses_distinct_exact_approved_object_bytes");
+  if (!approved) return false;
+
+  BPFProgram predecessor = {};
+  String installedPath;
+  installedPath.assign(installedSource ? installedSource : sourcePath);
+  String installedSHA;
+  if (!prodigyComputeFileSHA256Hex(installedPath, installedSHA, &failure) || installedSHA != sourceSHA ||
+      !predecessor.load(installedPath, "bal_ingress"_ctv, [](bpf_object *object, Vector<int>&) {
+        switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
+      })) return false;
+  uint32_t predecessorID = 0;
+  uint64_t predecessorTag = 0;
+  const bool installed = Switchboard::primaryBalancerProgramIdentity(predecessor.prog_fd, predecessorID, predecessorTag) &&
+      bpf_xdp_attach(primary.ifidx, predecessor.prog_fd, XDP_FLAGS_SKB_MODE, nullptr) == 0 &&
+      bpf_xdp_attach(secondary.ifidx, predecessor.prog_fd, XDP_FLAGS_SKB_MODE, nullptr) == 0;
+  suite.expect(installed, "primary_handoff_private_interfaces_share_original_program");
+  if (!installed) return false;
+
+  HandoffTCP established;
+  const bool connected = HandoffTCP::configurePrivateRoutes() && established.open() && established.exchange(1);
+  suite.expect(connected, "primary_handoff_predecessor_serves_real_tcp");
+  if (!connected) return false;
+
+  char journalPath[] = "/tmp/prodigy-primary-balancer-handoff-XXXXXX";
+  const int created = ::mkstemp(journalPath);
+  if (created < 0) return false;
+  (void)::close(created);
+  String path;
+  path.assign(journalPath);
+  using Journal = ProdigyPrimaryBalancerHandoffJournal;
+  const uint128_t operationID = 0xbfb0;
+  const pid_t child = ::fork();
+  if (child == 0)
+  {
+    Switchboard sourceOwner(primary);
+    SwitchboardRingTestAccess::installFixtureOwner(sourceOwner, predecessor, secondary, predecessorID);
+    Journal journal;
+    journal.sourceBundleSHA256 = sourceSHA;
+    journal.targetBundleSHA256 = targetSHA;
+    journal.sourceObjectSHA256 = sourceSHA;
+    if (!sourceOwner.preparePrimaryBalancerHandoff(operationID, bindingSHA, source, sourceSHA, target, targetSHA,
+                                                   journal.receipt, &failure) ||
+        journal.receipt.predecessorTag == journal.receipt.successorTag ||
+        !journal.persist(path, failure) ||
+        !sourceOwner.reconcilePrimaryBalancerHandoff(journal.receipt, true, target, &failure))
+    {
+      std::fprintf(stderr, "primary handoff child failed: %s\n", failure.c_str());
+      _exit(3);
+    }
+    // A process death after readback and before persisting the new phase
+    // leaves the prepared journal and the live successor to reconcile.
+    ::kill(::getpid(), SIGKILL);
+    _exit(4);
+  }
+
+  int status = 0;
+  const bool childDied = child > 0 && ::waitpid(child, &status, 0) == child &&
+      WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+  suite.expect(childDied, "primary_handoff_process_dies_after_kernel_readback_before_journal_update");
+  Journal journal;
+  const bool recovered = Journal::load(path, journal, failure) == Journal::LoadResult::valid &&
+      journal.receipt.operationID == operationID &&
+      journal.receipt.phase == Switchboard::PrimaryBalancerHandoffReceipt::Phase::prepared;
+  using Phase = Switchboard::PrimaryBalancerHandoffReceipt::Phase;
+  String pinRoot = Switchboard::primaryBalancerHandoffPin(operationID, "");
+  String oldPin = Switchboard::primaryBalancerHandoffPin(operationID, "/predecessor");
+  String newPin = Switchboard::primaryBalancerHandoffPin(operationID, "/successor");
+  const auto pinsMatch = [&] {
+    const Switchboard::PrimaryBalancerProgramFD oldProgram{bpf_obj_get(oldPin.c_str())};
+    const Switchboard::PrimaryBalancerProgramFD newProgram{bpf_obj_get(newPin.c_str())};
+    return Switchboard::primaryBalancerProgramMatches(oldProgram.fd, journal.receipt.predecessorPrimaryProgramID,
+                                                       journal.receipt.predecessorTag) &&
+           Switchboard::primaryBalancerProgramMatches(newProgram.fd, journal.receipt.successorPrimaryProgramID,
+                                                       journal.receipt.successorTag);
+  };
+  const auto pinsGone = [&] {
+    struct stat metadata = {};
+    return ::lstat(pinRoot.c_str(), &metadata) != 0 && errno == ENOENT;
+  };
+
+  Switchboard recoveredOwner(primary);
+  const bool liveSuccessor = childDied && recovered && recoveredOwner.verifyPrimaryBalancerHandoff(journal.receipt, true, &failure);
+  HandoffTCP fresh;
+  suite.expect(liveSuccessor && established.exchange(2) && fresh.open() && fresh.exchange(3),
+               "primary_handoff_successor_readback_and_established_fresh_tcp_survive_process_loss");
+  // Give the interface its ordinary XDP owner as well. Without the journal
+  // guard a reset can now detach the real attachment, not just clear a pointer.
+  const bool interfaceOwnsXDP = liveSuccessor && primary.loadPreattachedProgram(BPF_XDP, target) != nullptr;
+  const bool replayed = interfaceOwnsXDP && pinsMatch() &&
+      recoveredOwner.reconcilePrimaryBalancerHandoff(journal.receipt, true, target, &failure) &&
+      journal.persist(path, failure) && recoveredOwner.verifyPrimaryBalancerHandoff(journal.receipt, true, &failure);
+  suite.expect(replayed, "primary_handoff_same_operation_replay_keeps_the_exact_successor");
+  bool retainedThroughReset = false;
+  HandoffTCP freshAfterReset;
+  if (replayed)
+  {
+    // Brain replay can reset every ordinary router consumer while this
+    // verified journal still owns the exact successor attachment.
+    recoveredOwner.resetState(false);
+    retainedThroughReset = SwitchboardRingTestAccess::primaryUsesMaps(recoveredOwner, predecessor) &&
+        recoveredOwner.verifyPrimaryBalancerHandoff(journal.receipt, true, &failure) && pinsMatch() && established.exchange(4) && fresh.exchange(5) &&
+        freshAfterReset.open() && freshAfterReset.exchange(6);
+  }
+  suite.expect(retainedThroughReset, "primary_handoff_empty_brain_replay_keeps_journal_successor_and_tcp");
+  if (!retainedThroughReset) return false;
+
+  String overlapFailure;
+  Switchboard::PrimaryBalancerHandoffReceipt overlapping;
+  auto unrelatedTerminal = journal.receipt;
+  unrelatedTerminal.operationID++;
+  unrelatedTerminal.phase = Phase::committed;
+  suite.expect(!recoveredOwner.preparePrimaryBalancerHandoff(operationID + 1, bindingSHA, target, targetSHA,
+                  source, sourceSHA, overlapping, &overlapFailure) && !overlapFailure.empty() &&
+               !recoveredOwner.releasePrimaryBalancerHandoff(unrelatedTerminal) &&
+               !recoveredOwner.releasePrimaryBalancerHandoff(journal.receipt) && pinsMatch(),
+               "primary_handoff_only_the_active_terminal_operation_can_retire_its_pins");
+  if (commit)
+  {
+    String rejection;
+    const bool rejected = replayed &&
+        !journal.commitForNextAdmission(recoveredOwner, path, sourceSHA, operationID + 1, rejection) &&
+        !journal.commitForNextAdmission(recoveredOwner, path, targetSHA, operationID, rejection);
+    suite.expect(rejected && pinsMatch() && recoveredOwner.verifyPrimaryBalancerHandoff(journal.receipt, true, &failure),
+                 "primary_handoff_keeps_pins_for_wrong_source_or_current_operation");
+    const bool committed = rejected &&
+        journal.commitForNextAdmission(recoveredOwner, path, targetSHA, operationID + 1, failure);
+    HandoffTCP freshAfterCommit;
+    suite.expect(committed && pinsGone() && Journal::load(path, journal, failure) == Journal::LoadResult::absent &&
+                 established.exchange(7) && freshAfterCommit.open() && freshAfterCommit.exchange(8),
+                 "primary_handoff_next_admitted_source_retires_old_journal_with_tcp_intact");
+    // Simulate the terminal record surviving its pin removals. Recovery must
+    // validate the live successor and complete without reopening either pin.
+    suite.expect(committed && journal.persist(path, failure) &&
+                 journal.retire(recoveredOwner, path, failure) &&
+                 pinsGone() && Journal::load(path, journal, failure) == Journal::LoadResult::absent &&
+                 established.exchange(9),
+                 "primary_handoff_resumes_committed_cleanup_after_pin_removal");
+    return suite.failed == 0;
+  }
+  const bool rolledBack = replayed &&
+      recoveredOwner.reconcilePrimaryBalancerHandoff(journal.receipt, false, source, &failure) &&
+      journal.persist(path, failure) && recoveredOwner.verifyPrimaryBalancerHandoff(journal.receipt, false, &failure);
+  HandoffTCP freshAfterRollback;
+  suite.expect(rolledBack && pinsMatch() && established.exchange(7) && fresh.exchange(8) &&
+               freshAfterRollback.open() && freshAfterRollback.exchange(9),
+               "primary_handoff_durable_rollback_restores_both_exact_predecessors_without_tcp_loss");
+  suite.expect(rolledBack && journal.retire(recoveredOwner, path, failure) &&
+               pinsGone() && Journal::load(path, journal, failure) == Journal::LoadResult::absent &&
+               recoveredOwner.verifyPrimaryBalancerHandoff(journal.receipt, false, &failure) &&
+               established.exchange(10),
+               "primary_handoff_retires_pins_and_journal_after_durable_rollback");
+  (void)::unlink(path.c_str());
+  if (!failure.empty()) std::fprintf(stderr, "primary handoff receipt: %s\n", failure.c_str());
+  return suite.failed == 0;
+}
+
+static bool testLiveTCXReplace(TestSuite& suite)
+{
+  VethPair pair = {};
+  if (!createPrivateVeth(pair, "handoff0", "handoff1"))
+  {
+    suite.expect(false, "host_tcx_handoff_creates_private_tcp_namespace_and_veth");
+    return false;
+  }
+  std::error_code error;
+  const auto exe = std::filesystem::read_symlink("/proc/self/exe", error);
+  const auto path = exe.parent_path() / "test-fixtures" / "tcx_handoff_fixture.ebpf.o";
+  using Object = std::unique_ptr<bpf_object, decltype(&bpf_object__close)>;
+  Object source(bpf_object__open_file(path.c_str(), nullptr), bpf_object__close);
+  Object other(bpf_object__open_file(path.c_str(), nullptr), bpf_object__close);
+  if (error || !source || !other || bpf_object__load(source.get()) || bpf_object__load(other.get()))
+  {
+    suite.expect(false, "host_tcx_handoff_loads_two_fixture_objects");
+    return false;
+  }
+  auto programFD = [](bpf_object *object, const char *name) {
+    auto *program = bpf_object__find_program_by_name(object, name);
+    return program ? bpf_program__fd(program) : -1;
+  };
+  const int beforeFD = programFD(source.get(), "before");
+  const int afterFD = programFD(source.get(), "after");
+  const int otherFD = programFD(other.get(), "after");
+  const int xdpBeforeFD = programFD(source.get(), "xdp_before");
+  const int xdpAfterFD = programFD(source.get(), "xdp_after");
+  const int xdpOtherFD = programFD(other.get(), "xdp_after");
+  const int counterFD = bpf_object__find_map_fd_by_name(source.get(), "handoff_packets");
+  auto info = [](int fd, bpf_prog_info &result) {
+    __u32 length = sizeof(result);
+    return bpf_prog_get_info_by_fd(fd, &result, &length) == 0;
+  };
+  bpf_prog_info before = {}, after = {}, xdpBefore = {}, xdpAfter = {};
+  if (counterFD < 0 || !info(beforeFD, before) || !info(afterFD, after) || !info(xdpBeforeFD, xdpBefore) || !info(xdpAfterFD, xdpAfter) ||
+      std::memcmp(xdpBefore.tag, xdpAfter.tag, sizeof(xdpBefore.tag)) == 0 ||
+      std::memcmp(before.tag, after.tag, sizeof(before.tag)) == 0)
+  {
+    suite.expect(false, "host_tcx_handoff_requires_distinct_instructions_and_live_map");
+    return false;
+  }
+  EthDevice ingress = {};
+  ingress.setDevice(pair.host.name);
+  Switchboard owner(ingress);
+  String failure = {};
+  BPFProgram::TCXIdentity original = {}, current = {};
+  const bool attached = owner.configureAdditionalIngressHooks(ingress, xdpBeforeFD, beforeFD, &failure) &&
+      BPFProgram::openTCXIdentity(ingress.ifidx, BPF_TCX_INGRESS, before.id, original);
+  if (!attached)
+  {
+    std::fprintf(stderr, "Unable to attach source on %s (ifindex %u), errno %d, %s\n",
+                 ingress.name.c_str(), ingress.ifidx, errno, failure.c_str());
+    suite.expect(false, "host_tcx_handoff_opens_source_link");
+    return false;
+  }
+  std::fprintf(stderr, "Live handoff ifindex=%u link=%u sourceProgram=%u targetProgram=%u\n",
+               ingress.ifidx, original.linkID, before.id, after.id);
+  HandoffTCP tcp;
+  const bool connected = HandoffTCP::configurePrivateRoutes() && tcp.open();
+  if (!connected) std::perror("Opening established veth TCP connection");
+  suite.expect(connected && tcp.exchange(1) && exchangeVethFrame(pair, 1, counterFD, 11), "host_tcx_handoff_source_executes_on_veth");
+  auto currentXDP = [&](uint32_t expected) {
+    __u32 id = 0;
+    return bpf_xdp_query_id(ingress.ifidx, XDP_FLAGS_SKB_MODE, &id) == 0 && id == expected;
+  };
+  auto sameLink = [&](uint32_t id) {
+    BPFProgram::closeTCXIdentity(current);
+    return BPFProgram::openTCXIdentity(ingress.ifidx, BPF_TCX_INGRESS, id, current) &&
+           current.linkID == original.linkID;
+  };
+  const bool updated = attached && owner.configureAdditionalIngressHooks(ingress, xdpAfterFD, afterFD, &failure) &&
+      sameLink(after.id) && currentXDP(xdpAfter.id);
+  suite.expect(updated && connected && tcp.exchange(2) && exchangeVethFrame(pair, 2, counterFD, 33), "host_tcx_handoff_target_executes_on_same_link_and_map");
+  suite.expect(updated && !Switchboard::replaceTCXLinkCAS(original.linkFD, ingress.ifidx, BPF_TCX_INGRESS,
+               beforeFD, before.id, afterFD, after.id) && sameLink(after.id), "host_tcx_handoff_rejects_stale_predecessor");
+  suite.expect(updated && !owner.configureAdditionalIngressHooks(ingress, xdpOtherFD, afterFD, &failure) &&
+               currentXDP(xdpAfter.id) && sameLink(after.id), "host_tcx_handoff_rejects_new_xdp_map");
+  // XDP can advance. The incompatible TCX map must restore that XDP change.
+  suite.expect(updated && !owner.configureAdditionalIngressHooks(ingress, xdpBeforeFD, otherFD, &failure) &&
+               currentXDP(xdpAfter.id) && sameLink(after.id) && connected && tcp.exchange(3) && exchangeVethFrame(pair, 3, counterFD, 55), "host_tcx_handoff_rejects_fresh_map_and_preserves_traffic");
+  const bool restored = updated && owner.configureAdditionalIngressHooks(ingress, xdpBeforeFD, beforeFD, &failure) &&
+      sameLink(before.id) && currentXDP(xdpBefore.id);
+  suite.expect(restored && connected && tcp.exchange(4) && exchangeVethFrame(pair, 4, counterFD, 66), "host_tcx_handoff_rollback_executes_on_same_link_and_map");
+  BPFProgram::closeTCXIdentity(current);
+  BPFProgram::closeTCXIdentity(original);
+  return suite.failed == 0;
 }
 
 static bool pinWrongDirectionLink(uint32_t ifindex)
@@ -264,7 +723,12 @@ static bool testCrashRetainsAndNewNeuronAdopts(TestSuite& suite,
 
 int main(int argc, char **argv)
 {
-  if (argc != 3)
+  const bool handoffOnly = argc == 2 && std::strcmp(argv[1], "--live-handoff") == 0;
+  const bool commit = argc == 4 && std::strcmp(argv[1], "--primary-transaction-commit") == 0;
+  const bool primaryTransaction = commit || (argc == 4 && std::strcmp(argv[1], "--primary-transaction") == 0);
+  const bool approvedBundles = argc == 5 && std::strcmp(argv[1], "--approved-primary-bundles") == 0;
+  const bool primaryWarm = argc == 4 && std::strcmp(argv[1], "--primary-warm") == 0;
+  if (argc != 3 && !handoffOnly && !primaryTransaction && !approvedBundles && !primaryWarm)
   {
     std::fprintf(stderr, "usage: %s <host.ingress.router.dev.ebpf.o> <host.egress.router.ebpf.o>\n", argv[0]);
     return 2;
@@ -275,7 +739,8 @@ int main(int argc, char **argv)
   const char *boundary = std::getenv("PRODIGY_DEV_TEST_BOUNDARY");
   const bool supportedGuest = boundary &&
       (std::strcmp(boundary, "apple-container") == 0 ||
-       (std::strcmp(boundary, "disposable-kvm") == 0 && verifiedDisposableKVMBoundary()));
+       (std::strcmp(boundary, "disposable-kvm") == 0 && verifiedDisposableKVMBoundary()) ||
+       (std::strcmp(boundary, "sacrificial-host") == 0 && verifiedDisposableLinuxMarker()));
   suite.expect(supportedGuest &&
                ::stat("/proc/self/ns/net", &ownNet) == 0 && ::stat("/proc/1/ns/net", &initNet) == 0 &&
                ::stat("/proc/self/ns/mnt", &ownMount) == 0 && ::stat("/proc/1/ns/mnt", &initMount) == 0 &&
@@ -287,6 +752,37 @@ int main(int argc, char **argv)
   if (suite.failed != 0) return 1;
 
   (void)::setenv("PRODIGY_DEV_MODE", "1", 1);
+  if (approvedBundles)
+  {
+    String before, after, failure;
+    before.assign(argv[2]);
+    after.assign(argv[3]);
+    ProdigyApprovedUpgradeBundle source, target;
+    ProdigyAdmittedUpdateRequest request;
+    if (!prodigyApproveBundleUpgradeContract(before, source, &failure) ||
+        !prodigyApproveBundleUpgradeContract(after, target, &failure) ||
+        !prodigyClassifySameClusterRuntimeBPFDelta(source, target, request.runtimeBPFDelta, &failure))
+    {
+      std::fprintf(stderr, "bundle approval failed: %s\n", failure.c_str());
+      return 1;
+    }
+    request.version = 3;
+    request.operationID.assignItoh(uint128_t(0xbfb0));
+    request.sourceBundleSHA256 = source.bundleSHA256;
+    request.targetBundleSHA256 = target.bundleSHA256;
+    request.targetContractSHA256 = target.contract.contractSHA256;
+    ProdigyPreparedPrimaryRuntimeBPFHandoff handoff;
+    if (!prodigyPreparePrimaryRuntimeBPFHandoff(request, 1, 0xbfb0, source, target, handoff, failure))
+    {
+      std::fprintf(stderr, "bundle preparation failed: %s\n", failure.c_str());
+      return 1;
+    }
+    return testDurablePrimaryBalancerHandoff(suite, handoff.sourceObjectPath.c_str(),
+        handoff.targetObjectPath.c_str(), true, argv[4]) ? 0 : 1;
+  }
+  if (handoffOnly) return testLiveTCXReplace(suite) ? 0 : 1;
+  if (primaryWarm) return testPrimaryBalancerWarmReuse(suite, argv[2], argv[3]) ? 0 : 1;
+  if (primaryTransaction) return testDurablePrimaryBalancerHandoff(suite, argv[2], argv[3], commit) ? 0 : 1;
   VethPair pair = {};
   suite.expect(createPrivateVeth(pair), "host_tcx_retention_creates_private_veth");
   if (suite.failed != 0) return 1;
@@ -305,6 +801,18 @@ int main(int argc, char **argv)
   // private veth and reaches the read-only kernel query after the pin checks.
   suite.expect(!switchboardHostTCXPairCleanlyAbsent(uint32_t(-1), "/sys/fs/bpf"_ctv),
                "host_tcx_retention_rejects_unqueryable_interface_as_absent");
+  const pid_t handoffChild = ::fork();
+  if (handoffChild == 0)
+  {
+    if (::unshare(CLONE_NEWNET) == 0)
+      ::execl("/proc/self/exe", argv[0], "--live-handoff", static_cast<char *>(nullptr));
+    _exit(EXIT_FAILURE);
+  }
+  int status = 0;
+  const bool reaped = handoffChild > 0 && ::waitpid(handoffChild, &status, 0) == handoffChild;
+  suite.expect(reaped && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS,
+               "host_tcx_handoff_preserves_established_tcp_during_update_and_rollback");
+  if (suite.failed) return 1;
   suite.expect(attachHostRouters(pair.host, ingressObjectPath, egressObjectPath), "host_tcx_retention_attaches_real_host_pair");
   if (suite.failed != 0) return 1;
   suite.expect(!switchboardHostTCXPairCleanlyAbsent(pair.host.ifidx, "/sys/fs/bpf"_ctv),
