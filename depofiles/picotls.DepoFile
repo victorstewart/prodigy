@@ -1,13 +1,14 @@
 NAME picotls
-VERSION master-bfa6787
+VERSION master-e999a3d
 SYSTEM_LIBS ALLOW
 DEPENDS openssl VERSION 4.0.4
-SOURCE GIT https://github.com/h2o/picotls.git bfa67875982afc4c24f21e146cef4747fa189c2f
+SOURCE GIT https://github.com/h2o/picotls.git e999a3d9980843905b6c3b0f519c8a59fa45efdb
 GIT_SUBMODULES RECURSIVE
 BUILD_SYSTEM CMAKE
 CMAKE_ARG "-DCMAKE_PREFIX_PATH=${dep:openssl}"
 CMAKE_DEFINE WITH_FUSION=OFF
 CMAKE_DEFINE WITH_AEGIS=OFF
+CMAKE_DEFINE WITH_BROTLI=OFF
 STAGE_FILE BUILD libpicotls-core.a lib/libpicotls-core.a
 STAGE_FILE BUILD libpicotls-minicrypto.a lib/libpicotls-minicrypto.a
 STAGE_FILE BUILD libpicotls-openssl.a lib/libpicotls-openssl.a

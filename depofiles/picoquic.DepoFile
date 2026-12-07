@@ -1,9 +1,9 @@
 NAME picoquic
-VERSION master-6a14757
+VERSION master-b13fcc0
 SYSTEM_LIBS ALLOW
 DEPENDS openssl VERSION 4.0.4
-DEPENDS picotls VERSION master-bfa6787
-SOURCE GIT https://github.com/private-octopus/picoquic.git 6a14757829ea31fe08d29b61e1947331da54fb1c
+DEPENDS picotls VERSION master-e999a3d
+SOURCE GIT https://github.com/private-octopus/picoquic.git b13fcc0d663391de80934c2388e6c3e44f885b12
 BUILD_SYSTEM CMAKE
 CMAKE_ARG "-DCMAKE_PREFIX_PATH=${dep:openssl};${dep:picotls}"
 CMAKE_DEFINE PTLS_INCLUDE_DIR=${dep:picotls}/include
