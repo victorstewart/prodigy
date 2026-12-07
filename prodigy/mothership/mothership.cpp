@@ -15332,16 +15332,17 @@ private:
                validationFailure.empty() ? "-" : validationFailure.c_str());
     for (const ProdigyUpgradeRolloutReceipt& receipt : report.receipts)
     {
-      String member = {}, machine = {};
+      String member = {}, machine = {}, bundleText = {};
       member.assignItoh(receipt.brainUUID);
       machine.assignItoh(receipt.machineUUID);
+      bundleText.assign(receipt.bundleSHA256.empty() ? String("-"_ctv) : receipt.bundleSHA256);
       basics_log("upgradeRolloutReceipt coordinator=%s coordinatorBootNs=%lld sequence=%llu kind=%s member=%s machine=%s memberBootNs=%lld recordedAtMs=%lld authorityGeneration=%llu bundle=%s\n",
                  coordinator.c_str(), (long long)report.coordinatorBootNs,
                  (unsigned long long)receipt.sequence,
                  prodigyUpgradeRolloutReceiptKindName(ProdigyUpgradeRolloutReceiptKind(receipt.kind)),
                  member.c_str(), machine.c_str(), (long long)receipt.memberBootNs,
                  (long long)receipt.recordedAtMs, (unsigned long long)receipt.authorityGeneration,
-                 receipt.bundleSHA256.empty() ? "-" : receipt.bundleSHA256.c_str());
+                 bundleText.c_str());
     }
     if (!valid) exit(EXIT_FAILURE);
   }
@@ -15462,7 +15463,7 @@ private:
     mothershipDeriveUpgradeWorkloadEvidence(finalReport, activeDeployments, true, workloads);
     input.finalWorkloadsHealthy = workloads.complete && workloads.baselineHealthy;
 
-    const ProdigyUpgradeQualificationVerdict verdict = prodigyEvaluateUpgradeQualification(input);
+    ProdigyUpgradeQualificationVerdict verdict = prodigyEvaluateUpgradeQualification(input);
     basics_log("sealUpgradeQualification evaluated case=%s pass=%u followerTransitions=%llu probeSamples=%llu probeFailures=%llu faultExcusedFailures=%llu incarnations=%u dispatchedAtMs=%lld completedAtMs=%lld failure=%s\n",
                caseName.c_str(), unsigned(verdict.pass), (unsigned long long)verdict.followerTransitions,
                (unsigned long long)verdict.probeSamples, (unsigned long long)verdict.probeFailures,
@@ -45268,8 +45269,6 @@ public:
         {"placementPolicy",                 &Mothership::runCommitDeploymentPlacementPolicy },
         {"planUpgrade",                     &Mothership::runPlanUpgrade                     },
         {"prepareHotRetainedHandoff",       &Mothership::runPrepareHotRetainedHandoff      },
-        {"upgradeRolloutReport",            &Mothership::runUpgradeRolloutReport            },
-        {"sealUpgradeQualification",        &Mothership::runSealUpgradeQualification        },
         {"prepareNametagAllMasters",        &Mothership::runPrepareNametagAllMasters       },
         {"prepareNametagStatefulPair",      &Mothership::runPrepareNametagStatefulPair     },
         {"prepareProductionPair",           &Mothership::runPrepareProductionPair          },
@@ -45330,6 +45329,7 @@ public:
         {"revokeDelegatedPublicIPv6Origin", &Mothership::runRevokeDelegatedPublicIPv6Origin},
         {"rotateClusterDNSCredential",      &Mothership::runRotateClusterDNSCredential     },
         {"rotateClusterPairEpoch",          &Mothership::runRotateClusterPairEpoch         },
+        {"sealUpgradeQualification",        &Mothership::runSealUpgradeQualification        },
         {"setLocalClusterMembership",       &Mothership::runSetLocalClusterMembership      },
         {"setTestClusterMachineCount",      &Mothership::runSetTestClusterMachineCount     },
         {"stageHotRetainedArtifact",        &Mothership::runStageHotRetainedArtifact       },
@@ -45344,6 +45344,7 @@ public:
         {"updateACMEAccount",               &Mothership::runUpdateACMEAccount              },
         {"updateAdoptedMachineRacks",       &Mothership::runUpdateAdoptedMachineRacks      },
         {"updateProdigy",                   &Mothership::runUpdateProdigy                  },
+        {"upgradeRolloutReport",            &Mothership::runUpgradeRolloutReport            },
         {"upsertApiCredentialSet",          &Mothership::runUpsertApiCredentialSet         },
         {"upsertDNSBinding",                &Mothership::runUpsertDNSBinding               },
         {"upsertMachineSchemas",            &Mothership::runUpsertMachineSchemas           },
