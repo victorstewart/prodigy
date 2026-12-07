@@ -2850,6 +2850,12 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
    set_tests_properties(prodigy_predecessor_cgroup_drain_unit PROPERTIES TIMEOUT 10)
    add_test(
+      NAME prodigy_container_storage_quota_unit
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_STORAGE_QUOTA_ONLY=1
+              $<TARGET_FILE:prodigy_deployments_unit>
+   )
+   set_tests_properties(prodigy_container_storage_quota_unit PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+   add_test(
       NAME prodigy_residual_netkit_classifier_unit
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_RESIDUAL_NETKIT_CLASSIFIER_ONLY=1
               $<TARGET_FILE:prodigy_deployments_unit>

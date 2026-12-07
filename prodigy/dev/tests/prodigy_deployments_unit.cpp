@@ -14,10 +14,15 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <signal.h>
 #include <thread>
 #include <string_view>
 #include <sys/stat.h>
+#include <sys/mount.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <type_traits>
@@ -90,6 +95,60 @@ public:
     return ContainerManager::directStorageProvenanceExists(container);
   }
 
+  static bool finishLoop(Container *container, bool existingBackend, String *failureReport = nullptr)
+  {
+    return ContainerManager::finishLoopBackedStorage(container, existingBackend, failureReport);
+  }
+
+  static bool verifyWarmRestart(Container *container, String *failureReport = nullptr)
+  {
+    return ContainerManager::verifyWarmRestartStorage(container, failureReport);
+  }
+
+  static bool resize(Container *container, uint32_t targetStorageMB, String *failureReport = nullptr)
+  {
+    return ContainerManager::resizeContainerStorage(container, targetStorageMB, failureReport);
+  }
+};
+
+// Selects the virtual-datacenter provider's explicit "no storage devices"
+// dev/test configuration for the lifetime of the scope.
+class ScopedDevDirectStorage final {
+public:
+
+  ScopedDevDirectStorage(bool devMode = true)
+  {
+    save("PRODIGY_DEV_MODE", devMode_);
+    save("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", mounts_);
+    if (devMode) ::setenv("PRODIGY_DEV_MODE", "1", 1);
+    else ::unsetenv("PRODIGY_DEV_MODE");
+    ::setenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", "", 1);
+  }
+
+  ~ScopedDevDirectStorage()
+  {
+    restore("PRODIGY_DEV_MODE", devMode_);
+    restore("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", mounts_);
+  }
+
+private:
+
+  struct Saved { bool present = false; std::string value; };
+  Saved devMode_ = {};
+  Saved mounts_ = {};
+
+  static void save(const char *name, Saved& saved)
+  {
+    const char *value = std::getenv(name);
+    saved.present = value != nullptr;
+    if (value) saved.value = value;
+  }
+
+  static void restore(const char *name, const Saved& saved)
+  {
+    if (saved.present) ::setenv(name, saved.value.c_str(), 1);
+    else ::unsetenv(name);
+  }
 };
 
 class ContainerManagerCredentialTransitionTestAccess {
@@ -5062,9 +5121,192 @@ static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suit
   thisBrain = savedBrain;
 }
 
+// Enters a private mount namespace whose /containers is a fresh tmpfs, so the
+// storage preparation owner can run without touching the machine's real
+// /containers tree. tmpfs is also not Btrfs, so no qgroup can be applied.
+static bool enterPrivateContainersStorageSandbox()
+{
+  if (geteuid() != 0 || unshare(CLONE_NEWNS) != 0) return false;
+  if (mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) return false;
+  struct stat existing = {};
+  if (lstat("/containers", &existing) != 0 || S_ISDIR(existing.st_mode) == false) return false;
+  if (mount("tmpfs", "/containers", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=16m") != 0) return false;
+  struct statfs filesystem = {};
+  return statfs("/containers", &filesystem) == 0 && filesystem.f_type == TMPFS_MAGIC;
+}
+
+static void testContainerStorageQuotaFailsClosed(TestSuite& suite)
+{
+  static constexpr const char *refusal =
+      "storageMB requires an eligible quota-backed storage device; refusing unquoted container storage";
+  NeuronBase *savedNeuron = thisNeuron;
+  TestNeuron noDeviceNeuron = {};
+  noDeviceNeuron.hardwareProfile.inventoryComplete = true;
+  thisNeuron = &noDeviceNeuron;
+
+  auto storageContainer = [](uint128_t uuid, uint32_t storageMB) {
+    Container container = {};
+    container.plan.uuid = uuid;
+    container.plan.config.applicationID = 91;
+    container.plan.config.versionID = 3;
+    container.plan.config.type = ApplicationType::stateful;
+    container.plan.config.storageMB = storageMB;
+    container.executionHostID = uint32_t(geteuid());
+    container.name.assignItoa(container.plan.uuid);
+    return container;
+  };
+  auto rootFor = [](const Container& container) {
+    String path = {};
+    prodigyContainerStorageRootPathForName(container.name, path);
+    return filesystemPathFromString(path);
+  };
+
+  // Quota unavailable: no eligible device on a production machine.
+  {
+    Container fresh = storageContainer(uint128_t(0xA101), 64);
+    String failure = {};
+    const bool prepared = ContainerManagerStorageTestAccess::prepare(&fresh, &failure);
+    suite.expect(!prepared && failure.equals(refusal) && !fresh.deleteStorageOnCleanUp &&
+                     !std::filesystem::exists(rootFor(fresh)) &&
+                     !ContainerManagerStorageTestAccess::directProvenanceExists(&fresh),
+                 "storage_quota_unavailable_refuses_launch_without_direct_fallback");
+  }
+
+  // A dev-mode machine without an explicitly empty device list, or an
+  // explicitly empty list outside dev mode, is still production-strict.
+  {
+    ScopedDevDirectStorage notDevMode(false);
+    Container fresh = storageContainer(uint128_t(0xA102), 64);
+    String failure = {};
+    suite.expect(!ContainerManagerStorageTestAccess::prepare(&fresh, &failure) && failure.equals(refusal) &&
+                     !std::filesystem::exists(rootFor(fresh)),
+                 "storage_quota_empty_device_list_outside_dev_mode_still_refuses");
+  }
+
+  // Cold restart of a retained direct backend cannot launch without quota,
+  // and the refusal retains the data it cannot enforce.
+  {
+    Container created = storageContainer(uint128_t(0xA103), 64);
+    String failure = {};
+    bool createdInDev = false;
+    {
+      ScopedDevDirectStorage dev;
+      createdInDev = ContainerManagerStorageTestAccess::prepare(&created, &failure) &&
+                     ContainerManagerStorageTestAccess::hasDirectProvenance(&created);
+    }
+    const auto sentinel = rootFor(created) / "kvdb" / "sentinel";
+    Container cold = storageContainer(uint128_t(0xA103), 64);
+    String coldFailure = {};
+    const bool fixture = createdInDev && writeFileFixture(sentinel, "retained-direct");
+    const bool restarted = ContainerManagerStorageTestAccess::prepare(&cold, &coldFailure, true);
+    suite.expect(fixture && !restarted && coldFailure.equals(refusal) && !cold.deleteStorageOnCleanUp &&
+                     std::filesystem::exists(sentinel),
+                 "storage_quota_cold_restart_of_direct_backend_refused_and_retained");
+    ContainerManagerStorageTestAccess::removeDirectProvenance(&created);
+    std::filesystem::remove_all(rootFor(created));
+  }
+
+  // Warm restart re-verifies the quota on the mounted backend.
+  {
+    Container direct = storageContainer(uint128_t(0xA104), 64);
+    direct.storageRootPath.assign("/containers/storage/a104"_ctv);
+    direct.storagePayloadPath.assign(direct.storageRootPath);
+    direct.storageUsesLoopFilesystem = false;
+    String failure = {};
+    suite.expect(!ContainerManagerStorageTestAccess::verifyWarmRestart(&direct, &failure) && failure.equals(refusal),
+                 "storage_quota_warm_restart_without_quota_backend_refused");
+
+    const auto loopRoot = std::filesystem::path("/containers/quota-fixture/warm");
+    std::filesystem::create_directories(loopRoot / "data");
+    Container loop = storageContainer(uint128_t(0xA105), 64);
+    loop.plan.isStateful = false;
+    loop.storageUsesLoopFilesystem = true;
+    loop.storageRootPath.assign(loopRoot.c_str());
+    loop.storagePayloadPath.assign((loopRoot / "data").c_str());
+    String loopFailure = {};
+    suite.expect(!ContainerManagerStorageTestAccess::verifyWarmRestart(&loop, &loopFailure) &&
+                     loopFailure.size() > 0,
+                 "storage_quota_warm_restart_rejects_unenforceable_loop_quota");
+
+    String resizeFailure = {};
+    suite.expect(!ContainerManagerStorageTestAccess::resize(&direct, 128, &resizeFailure) && resizeFailure.equals(refusal),
+                 "storage_quota_resize_of_unquoted_storage_refused");
+  }
+
+  // Loop backend: a quota that cannot be applied refuses the launch.
+  {
+    const auto loopRoot = std::filesystem::path("/containers/quota-fixture/loop");
+    std::filesystem::create_directories(loopRoot / "data");
+    Container loop = storageContainer(uint128_t(0xA106), 64);
+    loop.plan.isStateful = false;
+    loop.storageUsesLoopFilesystem = true;
+    loop.storageRootPath.assign(loopRoot.c_str());
+    loop.storagePayloadPath.assign((loopRoot / "data").c_str());
+    String failure = {};
+    const bool finished = ContainerManagerStorageTestAccess::finishLoop(&loop, false, &failure);
+    std::string text(failure.c_str());
+    suite.expect(!finished && text.find("failed to enforce container storage quota") != std::string::npos,
+                 "storage_quota_unapplied_loop_quota_refuses_launch");
+  }
+
+  // Loop backend: an ownership failure refuses the launch before any quota.
+  {
+    const auto loopRoot = std::filesystem::path("/containers/quota-fixture/chown");
+    std::filesystem::create_directories(loopRoot);
+    Container loop = storageContainer(uint128_t(0xA107), 64);
+    loop.plan.isStateful = false;
+    loop.storageUsesLoopFilesystem = true;
+    loop.storageRootPath.assign(loopRoot.c_str());
+    loop.storagePayloadPath.assign((loopRoot / "missing-payload").c_str());
+    String failure = {};
+    const bool finished = ContainerManagerStorageTestAccess::finishLoop(&loop, false, &failure);
+    std::string text(failure.c_str());
+    suite.expect(!finished && text.find("failed to assign container storage ownership") != std::string::npos,
+                 "storage_quota_chown_failure_refuses_launch");
+  }
+
+  // No storage declared: unchanged, nothing is created or verified.
+  {
+    Container none = storageContainer(uint128_t(0xA108), 0);
+    String failure = {};
+    suite.expect(ContainerManagerStorageTestAccess::prepare(&none, &failure) && failure.empty() &&
+                     none.storageRootPath.empty() && none.deleteStorageOnCleanUp &&
+                     !std::filesystem::exists(rootFor(none)) &&
+                     ContainerManagerStorageTestAccess::verifyWarmRestart(&none, &failure),
+                 "storage_quota_undeclared_storage_unchanged");
+  }
+
+  // The explicit virtual-datacenter dev/test selection keeps direct storage.
+  {
+    ScopedDevDirectStorage dev;
+    Container fresh = storageContainer(uint128_t(0xA109), 64);
+    String failure = {};
+    suite.expect(ContainerManagerStorageTestAccess::prepare(&fresh, &failure) &&
+                     !fresh.storageUsesLoopFilesystem && std::filesystem::is_directory(rootFor(fresh)) &&
+                     ContainerManagerStorageTestAccess::hasDirectProvenance(&fresh) &&
+                     ContainerManagerStorageTestAccess::verifyWarmRestart(&fresh, &failure),
+                 "storage_quota_explicit_dev_test_direct_storage_exemption");
+    ContainerManagerStorageTestAccess::removeDirectProvenance(&fresh);
+    std::filesystem::remove_all(rootFor(fresh));
+  }
+
+  thisNeuron = savedNeuron;
+}
+
 int main(void)
 {
   TestSuite suite;
+  if (std::getenv("PRODIGY_TEST_STORAGE_QUOTA_ONLY") != nullptr)
+  {
+    if (enterPrivateContainersStorageSandbox() == false)
+    {
+      dprintf(STDOUT_FILENO, "SKIP: storage quota test requires root and a private tmpfs /containers sandbox\n");
+      return 77;
+    }
+    testContainerStorageQuotaFailsClosed(suite);
+    dprintf(STDOUT_FILENO, "storage_quota passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   const char *selector = std::getenv("PRODIGY_TEST_ONLY");
   if (selector != nullptr && std::strcmp(selector, "drain-machine-index") == 0)
   {
@@ -5308,7 +5550,8 @@ int main(void)
     // A hardware refresh can discover an eligible storage mount after a
     // retained container was originally created with direct storage.  The
     // cold-restart owner must preserve the populated direct backend rather
-    // than requiring a newly-derived loop backing file.
+    // than requiring a newly-derived loop backing file, and must not launch
+    // it without a quota.
     NeuronBase *savedStorageNeuron = thisNeuron;
     TestNeuron storageNeuron = {};
     storageNeuron.hardwareProfile.inventoryComplete = true;
@@ -5340,15 +5583,15 @@ int main(void)
       String retainedDirectFailure = {};
       suite.expect(writeFileFixture(retainedDirectSentinel, "retained-database"),
                    "cold_restart_layout_drift_direct_backend_created");
-      suite.expect(ContainerManagerStorageTestAccess::prepare(
+      suite.expect(!ContainerManagerStorageTestAccess::prepare(
                        &retainedDirect, &retainedDirectFailure, true) &&
+                       retainedDirectFailure.equals("storageMB requires an eligible quota-backed storage device; refusing unquoted container storage"_ctv) &&
+                       !retainedDirect.deleteStorageOnCleanUp &&
                        retainedDirect.storageUsesLoopFilesystem == false &&
-                       retainedDirect.storageRootPath.equals(retainedDirectPath) &&
-                       retainedDirect.storagePayloadPath.equals(retainedDirectPath) &&
                        retainedDirect.storageLoopDevices.empty() &&
                        std::filesystem::exists(retainedDirectSentinel) &&
                        !std::filesystem::exists(filesystemPathFromString(refreshedBackingPath)),
-                   "cold_restart_layout_drift_preserves_proven_direct_backend");
+                   "cold_restart_layout_drift_refuses_unquoted_direct_backend_and_retains_it");
       ContainerManagerStorageTestAccess::removeDirectProvenance(&retainedDirect);
       std::filesystem::remove_all(retainedDirectRoot);
     }
@@ -5359,6 +5602,10 @@ int main(void)
     TestNeuron noMountNeuron = {};
     noMountNeuron.hardwareProfile.inventoryComplete = true;
     thisNeuron = &noMountNeuron;
+    // Direct storage is only reachable through the virtual-datacenter
+    // provider's explicit empty device list. Production refusal is covered
+    // by PRODIGY_TEST_STORAGE_QUOTA_ONLY.
+    auto devDirectStorage = std::make_unique<ScopedDevDirectStorage>();
     auto retainedNoMount = [](uint128_t uuid) {
       Container container = {};
       container.plan.uuid = uuid;
@@ -5467,6 +5714,16 @@ int main(void)
     // The receipt wins even once a later inventory reports eligible loop
     // devices, provided no existing receipt identity has changed.
     thisNeuron = &storageNeuron;
+    {
+      ScopedDevDirectStorage production(false);
+      Container productionDirectData = retainedNoMount(uint128_t(0xC029));
+      String productionFailure = {};
+      suite.expect(!ContainerManagerStorageTestAccess::prepare(
+                       &productionDirectData, &productionFailure, true) &&
+                       productionFailure.equals("storageMB requires an eligible quota-backed storage device; refusing unquoted container storage"_ctv) &&
+                       std::filesystem::exists(createdDirectDataNoMountRoot / "data" / "kvdb" / "sentinel"),
+                   "cold_restart_direct_receipt_does_not_bypass_quota_outside_dev_test");
+    }
     Container coldDirectDataNoMount = retainedNoMount(uint128_t(0xC029));
     String coldDirectDataNoMountFailure = {};
     suite.expect(ContainerManagerStorageTestAccess::prepare(
@@ -5594,6 +5851,7 @@ int main(void)
                  "observed_no_mount_rejects_retained_loop_backend");
     std::filesystem::remove_all(observedLoopNoMountRoot);
 
+    devDirectStorage.reset();
     thisNeuron = savedStorageNeuron;
 
 

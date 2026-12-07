@@ -10310,11 +10310,44 @@ public:
     return true;
   }
 
-  static bool applyLoopBackedStorageQuota(Container *container, uint32_t targetStorageMB, bool strict, String *failureReport = nullptr)
+  // A declared storageMB is a hard limit. Only an explicitly empty dev/test
+  // storage mount list (the virtual-datacenter provider's machine with no
+  // storage devices, under PRODIGY_DEV_MODE) may use direct, unquoted storage.
+  // Production machines without a quota-backed device refuse the container.
+  static bool devTestClusterSelectsDirectStorage()
   {
-    if (container == nullptr || container->storageUsesLoopFilesystem == false)
+    if (prodigyMachineHardwareDevModeEnabled() == false) return false;
+    const char *mounts = getenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS");
+    return mounts != nullptr && mounts[0] == '\0';
+  }
+
+  static bool refuseUnquotedContainerStorage(String *failureReport)
+  {
+    if (failureReport)
     {
-      return true;
+      failureReport->assign("storageMB requires an eligible quota-backed storage device; refusing unquoted container storage"_ctv);
+    }
+    return false;
+  }
+
+  static bool assignContainerStorageOwnership(String& path, uint32_t executionHostID, String *failureReport = nullptr)
+  {
+    if (chown(path.c_str(), uid_t(executionHostID), gid_t(executionHostID)) == 0) return true;
+    const int chownErrno = errno;
+    if (failureReport)
+    {
+      failureReport->snprintf<"failed to assign container storage ownership {} errno={itoa}({})"_ctv>(
+          path, uint64_t(chownErrno), String(strerror(chownErrno)));
+    }
+    return false;
+  }
+
+  static bool applyLoopBackedStorageQuota(Container *container, uint32_t targetStorageMB, String *failureReport = nullptr)
+  {
+    if (container == nullptr || container->storageUsesLoopFilesystem == false || targetStorageMB == 0 ||
+        container->storageRootPath.size() == 0 || container->storagePayloadPath.size() == 0)
+    {
+      return refuseUnquotedContainerStorage(failureReport);
     }
 
     std::vector<char *> enableArgv;
@@ -10325,7 +10358,10 @@ public:
     enableArgv.push_back((char *)container->storageRootPath.c_str());
     enableArgv.push_back(nullptr);
     String quotaOutput;
-    bool quotaEnabled = runExternalCommand("btrfs_quota_enable", "btrfs", enableArgv, &quotaOutput, failureReport);
+    String enableFailure;
+    // Enabling may report an already-enabled filesystem; the limit below can
+    // only succeed while quotas are active, so it is the enforcement proof.
+    (void)runExternalCommand("btrfs_quota_enable", "btrfs", enableArgv, &quotaOutput, &enableFailure);
 
     String limitText;
     limitText.snprintf<"{itoa}M"_ctv>(targetStorageMB);
@@ -10337,36 +10373,22 @@ public:
     limitArgv.push_back((char *)limitText.c_str());
     limitArgv.push_back((char *)container->storagePayloadPath.c_str());
     limitArgv.push_back(nullptr);
-    bool limitApplied = runExternalCommand("btrfs_qgroup_limit", "btrfs", limitArgv, nullptr, failureReport);
-
-    if (limitApplied)
+    String limitFailure;
+    if (runExternalCommand("btrfs_qgroup_limit", "btrfs", limitArgv, nullptr, &limitFailure))
     {
+      if (failureReport) failureReport->clear();
       return true;
     }
 
-    if (strict && failureReport && failureReport->size() == 0)
-    {
-      failureReport->assign("failed to apply strict storage quota"_ctv);
-    }
-
-    if (strict)
-    {
-      return false;
-    }
-
-    basics_log("container storage quota best-effort fallback uuid=%llu root=%s payload=%s quotaEnabled=%d limitApplied=%d detail=%s\n",
-               (unsigned long long)container->plan.uuid,
-               container->storageRootPath.c_str(),
-               container->storagePayloadPath.c_str(),
-               int(quotaEnabled),
-               int(limitApplied),
-               (failureReport && failureReport->size()) ? failureReport->c_str() : "");
     if (failureReport)
     {
-      failureReport->clear();
+      String detail;
+      if (limitFailure.size() > 0) detail.assign(limitFailure);
+      else if (enableFailure.size() > 0) detail.assign(enableFailure);
+      else detail.assign("btrfs qgroup limit failed"_ctv);
+      failureReport->snprintf<"failed to enforce container storage quota: {}"_ctv>(detail);
     }
-
-    return true;
+    return false;
   }
 
   static bool prepareContainerArtifactParentAt(int containersFD, String *failureReport = nullptr)
@@ -10863,6 +10885,16 @@ public:
           }
           return false;
         }
+      }
+      // Direct storage has no quota. Refuse it, retaining any existing data,
+      // unless this is a dev/test machine that explicitly has no devices.
+      if (devTestClusterSelectsDirectStorage() == false)
+      {
+        container->deleteStorageOnCleanUp = false;
+        return refuseUnquotedContainerStorage(failureReport);
+      }
+      if (!marked && !adoptLegacy)
+      {
         if (Filesystem::createDirectoryAt(-1, container->storageRootPath) != 0)
         {
           container->deleteStorageOnCleanUp = false;
@@ -10870,14 +10902,9 @@ public:
           return false;
         }
       }
-      if (chown(container->storageRootPath.c_str(), uid_t(container->executionHostID), gid_t(container->executionHostID)) != 0)
+      if (assignContainerStorageOwnership(container->storageRootPath, container->executionHostID, failureReport) == false)
       {
-        basics_log("createContainer storage chown failed uuid=%llu path=%s executionHostID=%u errno=%d(%s)\n",
-                   (unsigned long long)container->plan.uuid,
-                   container->storageRootPath.c_str(),
-                   unsigned(container->executionHostID),
-                   errno,
-                   strerror(errno));
+        return false;
       }
       return marked || writeDirectStorageProvenance(container, failureReport, legacy);
     }
@@ -10915,33 +10942,41 @@ public:
       return false;
     }
 
+    return finishLoopBackedStorage(container, existingBackend, failureReport);
+  }
+
+  // Runs after the loop filesystem is mounted. Ownership and quota are both
+  // launch preconditions: neither failure may leave a usable payload behind.
+  static bool finishLoopBackedStorage(Container *container, bool existingBackend, String *failureReport = nullptr)
+  {
     // Import private descendants as well as the root after a UID rotation.
     if (existingBackend && !prepareLoopStorageOwnership(container, failureReport)) return false;
 
-    if (chown(container->storagePayloadPath.c_str(), uid_t(container->executionHostID), gid_t(container->executionHostID)) != 0)
+    if (assignContainerStorageOwnership(container->storagePayloadPath, container->executionHostID, failureReport) == false)
     {
-      basics_log("createContainer loop storage chown failed uuid=%llu path=%s executionHostID=%u errno=%d(%s)\n",
-                 (unsigned long long)container->plan.uuid,
-                 container->storagePayloadPath.c_str(),
-                 unsigned(container->executionHostID),
-                 errno,
-                 strerror(errno));
+      return false;
     }
 
     // Ownership publication replaces /data with a new subvolume ID. Resolve
     // the quota against that published owner before an application can start.
-    String quotaFailure;
-    bool strictQuota = false;
-    if (applyLoopBackedStorageQuota(container, container->plan.config.storageMB, strictQuota, &quotaFailure) == false)
+    return applyLoopBackedStorageQuota(container, container->plan.config.storageMB, failureReport);
+  }
+
+  // A warm restart reuses the mounted backend, so it must prove the quota
+  // again rather than trusting the previous launch.
+  static bool verifyWarmRestartStorage(Container *container, String *failureReport = nullptr)
+  {
+    if (container == nullptr || container->plan.config.storageMB == 0) return true;
+    if (container->storageUsesLoopFilesystem == false)
     {
-      if (failureReport && quotaFailure.size() > 0)
-      {
-        failureReport->assign(quotaFailure);
-      }
+      return devTestClusterSelectsDirectStorage() || refuseUnquotedContainerStorage(failureReport);
+    }
+    if (container->plan.isStateful && container->plan.config.runAsID == 0 &&
+        prepareLoopStorageOwnership(container, failureReport) == false)
+    {
       return false;
     }
-
-    return true;
+    return applyLoopBackedStorageQuota(container, container->plan.config.storageMB, failureReport);
   }
 
   static bool resizeContainerStorage(Container *container, uint32_t targetStorageMB, String *failureReport = nullptr)
@@ -10967,7 +11002,7 @@ public:
 
     if (container->storageUsesLoopFilesystem == false)
     {
-      return true;
+      return devTestClusterSelectsDirectStorage() || refuseUnquotedContainerStorage(failureReport);
     }
 
     Vector<uint64_t> newSizes;
@@ -10994,7 +11029,7 @@ public:
     }
 
     if (targetStorageMB != currentStorageMB &&
-        applyLoopBackedStorageQuota(container, targetStorageMB, true, failureReport) == false)
+        applyLoopBackedStorageQuota(container, targetStorageMB, failureReport) == false)
       return false;
 
     for (uint32_t index = 0; index < newSizes.size(); ++index)
@@ -15743,6 +15778,23 @@ public:
     }
     prodigyTraceContainerStage("neuron-artifact-verified", deploymentID, plan.uuid);
 
+    // Declared storage must be quota-backed. Refuse before stopping any
+    // predecessor so an unenforceable successor never retires the data owner.
+    if (plan.config.storageMB > 0 && devTestClusterSelectsDirectStorage() == false)
+    {
+      String successorName;
+      successorName.assignItoa(plan.uuid);
+      Vector<ProdigyContainerStorageDevicePlan> quotaDevices;
+      if (collectEligibleStorageDevicePlans(successorName, plan.config.storageMB, quotaDevices) == false ||
+          quotaDevices.empty())
+      {
+        String quotaFailure;
+        (void)refuseUnquotedContainerStorage(&quotaFailure);
+        reportSpinContainerFailure(plan, quotaFailure);
+        co_return;
+      }
+    }
+
     // Verify the intended artifact before stopping any predecessor. A missing
     // or rejected successor must never retire the application's data owner.
     String stagedLegacyPayload;
@@ -16285,14 +16337,8 @@ public:
       thisNeuron->openWhiteholesForLocalContainer(container->plan.fragment, container->plan.whiteholes);
     }
 
-    bool storageReady = true;
-    if (!coldRestart && container->storageUsesLoopFilesystem && container->plan.isStateful &&
-        container->plan.config.runAsID == 0)
-    {
-      bool strictQuota = false;
-      storageReady = prepareLoopStorageOwnership(container, &failureReport) &&
-          applyLoopBackedStorageQuota(container, container->plan.config.storageMB, strictQuota, &failureReport);
-    }
+    // Cold restarts re-prove storage through prepareContainerStorage.
+    const bool storageReady = coldRestart || verifyWarmRestartStorage(container, &failureReport);
     if (!storageReady || startContainer(container, true, &failureReport) == false)
     {
       if (failureReport.size() == 0)
