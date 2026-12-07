@@ -821,6 +821,9 @@ class P6RuntimeStateWire {
 public:
   uint64_t version = 7;
   ProdigyMasterAuthorityRuntimeState state;
+  // v8 appended the retired stateless-admission container; only its count
+  // prefix is modelled, since any non-zero count must be rejected unread.
+  uint8_t retiredAdmissionCount = 0;
 };
 
 class LegacyPersistentMasterAuthorityPackageWire {
@@ -947,7 +950,7 @@ static void serialize(S&& serializer, P6RuntimeStateWire& wire)
   serializer.container(wire.state.deploymentPlacementPolicies, 4096);
   serializer.container(wire.state.statefulServingAuthorities, 4096);
   if (wire.version >= 8)
-    serializer.container(wire.state.statelessDeploymentAdmissions, 4096);
+    serializer.value1b(wire.retiredAdmissionCount);
 }
 
 template <typename S>
@@ -1161,28 +1164,186 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                    prodigyRetainedStatefulRearmProofsValid(retainedRearmDecoded),
                "master_authority_runtime_state_roundtrips_v22_retained_rearm_proof");
 
+  // Produce an exact pre-v30 cumulative layout. Every retired slot it carries
+  // is the canonical empty container the old single-cluster writer emitted.
+  auto legacyLayoutBytes = [](ProdigyMasterAuthorityRuntimeState state, uint64_t version) {
+    prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting = version;
+    String bytes = {};
+    BitseryEngine::serialize(bytes, state);
+    prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting = 0;
+    return bytes;
+  };
+  auto encodedVersion = [](const String& bytes) {
+    uint64_t marker = 0, version = 0;
+    if (bytes.size() < 2 * sizeof(uint64_t)) return uint64_t(0);
+    memcpy(&marker, bytes.data(), sizeof(marker));
+    memcpy(&version, bytes.data() + sizeof(marker), sizeof(version));
+    return marker == UINT64_MAX ? version : uint64_t(0);
+  };
+  suite.expect(encodedVersion(retainedRearmBytes) == 30,
+               "master_authority_runtime_state_writes_single_cluster_v30");
+
   // Versions 23 and 24 were retired database-repair tails.  Their old
   // framing remains readable only when each bounded tail is canonically empty.
   auto retiredTail = [&](uint64_t version, uint8_t firstCount, uint8_t secondCount = 0) {
-    String bytes = retainedRearmBytes;
-    for (uint32_t index = 0; index < sizeof(version); ++index)
-      bytes[sizeof(uint64_t) + index] = char((version >> (8 * index)) & 0xff);
-    bytes.append(char(firstCount));
-    if (version == 24) bytes.append(char(secondCount));
+    String bytes = legacyLayoutBytes(retainedRearmState, version);
+    if (encodedVersion(bytes) != version) return false;
+    if (version == 23) bytes[bytes.size() - 1] = char(firstCount);
+    else { bytes[bytes.size() - 2] = char(firstCount); bytes[bytes.size() - 1] = char(secondCount); }
     ProdigyMasterAuthorityRuntimeState decoded = {};
-    return BitseryEngine::deserializeSafe(bytes, decoded);
+    return BitseryEngine::deserializeSafe(bytes, decoded) && decoded == retainedRearmState;
   };
   suite.expect(retiredTail(23, 0) && retiredTail(24, 0, 0),
       "master_authority_runtime_state_accepts_empty_retired_v23_v24_tails");
   suite.expect(!retiredTail(23, 1) && !retiredTail(24, 1, 0) && !retiredTail(24, 0, 1),
       "master_authority_runtime_state_rejects_nonempty_retired_v23_v24_tails");
   {
-    String truncated = retainedRearmBytes;
-    for (uint32_t index = 0; index < sizeof(uint64_t); ++index)
-      truncated[sizeof(uint64_t) + index] = char((uint64_t(23) >> (8 * index)) & 0xff);
+    String truncated = legacyLayoutBytes(retainedRearmState, 23);
+    truncated.resize(truncated.size() - 1);
     ProdigyMasterAuthorityRuntimeState decoded = {};
     suite.expect(!BitseryEngine::deserializeSafe(truncated, decoded),
         "master_authority_runtime_state_rejects_truncated_retired_v23_tail");
+  }
+  {
+    // v30 drops the seven retired multi-cluster slots v27 carried: stateless
+    // admissions, pair enrollments, pair operations, COUSIN permissions,
+    // COUSIN routes, MASQUE gateway authorities and stateless retirements.
+    // It always appends the v28 worker bundle transition (an empty binding is
+    // 66 bytes) and the v29 commit proof (two empty containers).
+    constexpr size_t emptyWorkerBundleTailBytes = 66 + 2;
+    const String v27 = legacyLayoutBytes(retainedRearmState, 27);
+    ProdigyMasterAuthorityRuntimeState decoded = {};
+    suite.expect(encodedVersion(v27) == 27 &&
+                     v27.size() - 7 + emptyWorkerBundleTailBytes == retainedRearmBytes.size() &&
+                     BitseryEngine::deserializeSafe(v27, decoded) && decoded == retainedRearmState,
+                 "master_authority_runtime_state_v27_with_empty_retired_slots_decodes_to_v30_state");
+    decoded = {};
+    suite.expect(BitseryEngine::deserializeSafe(retainedRearmBytes, decoded) && decoded == retainedRearmState,
+                 "master_authority_runtime_state_v30_roundtrips");
+    String reencoded = {};
+    BitseryEngine::serialize(reencoded, decoded);
+    suite.expect(reencoded.equals(retainedRearmBytes),
+                 "master_authority_runtime_state_v27_record_rewrites_as_v30");
+
+    // Every explicit legacy layout from v8 through v27 still decodes when its
+    // retired slots are canonically empty. v28/v29 are checked below because
+    // they always carry an admitted worker bundle transition.
+    ProdigyMasterAuthorityRuntimeState plain = {};
+    plain.generation = 0x2801;
+    plain.hasCompletedInitialMasterElection = true;
+    plain.nextMintedClientTlsGeneration = 17;
+    bool everyVersionDecodes = true;
+    for (uint64_t version = 8; version < 28; ++version)
+    {
+      // v9 made follower concurrency explicit; only v10+ admits zero.
+      ProdigyMasterAuthorityRuntimeState expected = plain;
+      if (version == 9) expected.updateSelfFollowerConcurrency = ProdigyUpdateSelfMinimumConcurrency;
+      const String bytes = legacyLayoutBytes(expected, version);
+      ProdigyMasterAuthorityRuntimeState legacyDecoded = {};
+      const bool decoded = encodedVersion(bytes) == version &&
+          BitseryEngine::deserializeSafe(bytes, legacyDecoded) && legacyDecoded == expected;
+      if (!decoded) std::fprintf(stderr, "legacy runtime-state v%llu did not decode\n", (unsigned long long)version);
+      everyVersionDecodes = everyVersionDecodes && decoded;
+    }
+    suite.expect(everyVersionDecodes,
+                 "master_authority_runtime_state_decodes_v8_through_v27_with_empty_retired_slots");
+
+    // A live (non-empty) retired slot fails closed with an operator reason.
+    // v8 ends with the stateless-admission slot; v21 ends with the
+    // stateless-retirement slot.
+    auto rejectsLiveSlot = [&](uint64_t version, const char *reason) {
+      String bytes = legacyLayoutBytes(plain, version);
+      if (encodedVersion(bytes) != version || bytes.size() == 0 || bytes[bytes.size() - 1] != 0) return false;
+      bytes[bytes.size() - 1] = char(1);
+      prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+      ProdigyMasterAuthorityRuntimeState rejected = {};
+      const bool refused = BitseryEngine::deserializeSafe(bytes, rejected) == false &&
+          prodigyMasterAuthorityRuntimeStateRetiredStateFailure == reason;
+      prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+      return refused;
+    };
+    suite.expect(rejectsLiveSlot(8, prodigyMasterAuthorityRuntimeStateRetiredStatelessAdmissionFailure),
+                 "master_authority_runtime_state_rejects_live_retired_stateless_admission_slot");
+    suite.expect(rejectsLiveSlot(21, prodigyMasterAuthorityRuntimeStateRetiredStatelessRetirementFailure),
+                 "master_authority_runtime_state_rejects_live_retired_stateless_retirement_slot");
+
+    // Main's v28 (worker bundle transition) and v29 (commit proof) layouts
+    // still carry every retired slot. They decode when those slots are empty,
+    // reject a live one, and are rewritten as v30 with both tails in place.
+    auto hexDigest = [](char value) { String digest = {}; for (int i = 0; i < 64; ++i) digest.append(value); return digest; };
+    ProdigyMasterAuthorityRuntimeState transition = plain;
+    transition.updateSelf.workerExpectedBundleSHA256 = hexDigest('b');
+    transition.updateSelf.workerMachineUUIDs.push_back(uint128_t(0x2901));
+    auto& binding = transition.updateSelf.workerBundleTransition;
+    binding.operationID = uint128_t(0x2902);
+    binding.sourceBundleSHA256 = hexDigest('a');
+    binding.targetBundleSHA256 = hexDigest('b');
+    binding.clusterUUID = uint128_t(0x2903);
+    binding.masterUUID = uint128_t(0x2904);
+    binding.masterBootNs = 5;
+    binding.authorityGeneration = 1;
+    ProdigyMasterAuthorityRuntimeState committed = transition;
+    committed.updateSelf.localMachineUUID = binding.masterUUID;
+    committed.updateSelf.bootstrapCheckpointSHA256 = hexDigest('c');
+    committed.updateSelf.workerTransitionIssuedMachineUUIDs.push_back(uint128_t(0x2901));
+    committed.updateSelf.workerRebootedMachineUUIDs.push_back(uint128_t(0x2901));
+    committed.updateSelf.workerRetirementAuthorizedMachineUUIDs.push_back(uint128_t(0x2901));
+    suite.expect(prodigyPersistentWorkerBundleTransitionValid(transition.updateSelf, transition.generation) &&
+                      prodigyPersistentWorkerBundleTransitionValid(committed.updateSelf, committed.generation),
+                  "master_authority_runtime_state_worker_bundle_fixture_valid");
+    String bindingBytes = {};
+    BitseryEngine::serialize(bindingBytes, binding);
+    // Bytes after the v21 retired retirement slot: the four empty v22/v25/
+    // v26/v27 containers, the v28 binding and, for v29, the commit proof.
+    const size_t v28Suffix = 4 + bindingBytes.size();
+    const size_t v29Suffix = v28Suffix + (1 + 64) + (1 + 16);
+    auto legacyWorkerBundleDecodes = [&](const ProdigyMasterAuthorityRuntimeState& expected, uint64_t version) {
+      const String bytes = legacyLayoutBytes(expected, version);
+      ProdigyMasterAuthorityRuntimeState legacyDecoded = {};
+      return encodedVersion(bytes) == version && BitseryEngine::deserializeSafe(bytes, legacyDecoded) &&
+          legacyDecoded == expected;
+    };
+    suite.expect(legacyWorkerBundleDecodes(transition, 28) && legacyWorkerBundleDecodes(committed, 29),
+                 "master_authority_runtime_state_decodes_v28_v29_with_empty_retired_slots");
+    auto rejectsLiveWorkerBundleSlot = [&](const ProdigyMasterAuthorityRuntimeState& state, uint64_t version, size_t suffix) {
+      String bytes = legacyLayoutBytes(state, version);
+      if (encodedVersion(bytes) != version || bytes.size() <= suffix || bytes[bytes.size() - suffix - 1] != 0) return false;
+      bytes[bytes.size() - suffix - 1] = char(1);
+      prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+      ProdigyMasterAuthorityRuntimeState rejected = {};
+      const bool refused = BitseryEngine::deserializeSafe(bytes, rejected) == false &&
+          prodigyMasterAuthorityRuntimeStateRetiredStateFailure ==
+              prodigyMasterAuthorityRuntimeStateRetiredStatelessRetirementFailure;
+      prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+      return refused;
+    };
+    suite.expect(rejectsLiveWorkerBundleSlot(transition, 28, v28Suffix) &&
+                     rejectsLiveWorkerBundleSlot(committed, 29, v29Suffix),
+                 "master_authority_runtime_state_rejects_live_retired_slot_in_v28_v29");
+    {
+      // v28/v29 carried the transition tail only for an admitted transition.
+      const String emptyV28 = legacyLayoutBytes(plain, 28);
+      ProdigyMasterAuthorityRuntimeState rejected = {};
+      suite.expect(encodedVersion(emptyV28) == 28 && !BitseryEngine::deserializeSafe(emptyV28, rejected),
+                   "master_authority_runtime_state_rejects_v28_without_worker_bundle_transition");
+    }
+    bool v30WorkerBundleRoundtrips = true;
+    for (const auto *state : {&transition, &committed})
+    {
+      String bytes = {};
+      BitseryEngine::serialize(bytes, *state);
+      ProdigyMasterAuthorityRuntimeState v30Decoded = {};
+      v30WorkerBundleRoundtrips = v30WorkerBundleRoundtrips && encodedVersion(bytes) == 30 &&
+          BitseryEngine::deserializeSafe(bytes, v30Decoded) && v30Decoded == *state;
+      const uint64_t legacyVersion = state == &transition ? 28 : 29;
+      const String legacy = legacyLayoutBytes(*state, legacyVersion);
+      // v30 omits the seven retired slots and, unlike v28, always carries the
+      // two-byte empty commit proof.
+      v30WorkerBundleRoundtrips = v30WorkerBundleRoundtrips &&
+          legacy.size() - 7 + (legacyVersion == 28 ? 2 : 0) == bytes.size();
+    }
+    suite.expect(v30WorkerBundleRoundtrips,
+                 "master_authority_runtime_state_v30_roundtrips_worker_bundle_transition_and_commit_proof");
   }
   auto changedProof = retainedProof;
   changedProof.scope.retainedMembers[0].machineUUID = uint128_t(0x103);
@@ -1259,6 +1420,19 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
       String mergedBytes = {};
       BitseryEngine::serialize(mergedBytes, p6.state);
       suite.expect(mergedBytes.equals(p6Bytes), "merged_v7_writer_preserves_frozen_p6_bytes");
+    }
+    else
+    {
+      p6.retiredAdmissionCount = 1;
+      p6Bytes.clear();
+      BitseryEngine::serialize(p6Bytes, p6);
+      prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+      p6Decoded = {};
+      suite.expect(BitseryEngine::deserializeSafe(p6Bytes, p6Decoded) == false &&
+                       prodigyMasterAuthorityRuntimeStateRetiredStateFailure ==
+                           prodigyMasterAuthorityRuntimeStateRetiredStatelessAdmissionFailure,
+                   "merged_runtime_reader_rejects_live_p6_v8_stateless_admission_with_reason");
+      prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
     }
   }
 
@@ -3747,8 +3921,6 @@ int main(void)
   persistedAdmissionEndpoint.externalPort = 443;
   persistedAdmissionEndpoint.containerPort = 8443;
   persistedAdmissionPlan.wormholes.push_back(persistedAdmissionEndpoint);
-  suite.expect(prodigyStatelessDeploymentAdmissionPlanEligible(persistedAdmissionPlan),
-               "persistent_snapshot_builds_valid_p6_admission_plan");
   String persistedAdmissionPlanBytes = {}, persistedAdmissionPlanSHA256 = {}, persistedAdmissionHashFailure = {};
   BitseryEngine::serialize(persistedAdmissionPlanBytes, persistedAdmissionPlan);
   suite.expect(prodigyComputeSHA256Hex(
@@ -3756,22 +3928,6 @@ int main(void)
                "persistent_snapshot_hashes_p6_admission_plan");
   storedSnapshot.masterAuthority.deploymentPlans.insert_or_assign(
       persistedAdmissionPlan.config.deploymentID(), persistedAdmissionPlan);
-  ProdigyStatelessDeploymentAdmission persistedAdmission = {};
-  persistedAdmission.operationID = uint128_t(0x901240);
-  persistedAdmission.clusterUUID = storedSnapshot.brainConfig.clusterUUID;
-  persistedAdmission.deploymentID = persistedAdmissionPlan.config.deploymentID();
-  persistedAdmission.applicationID = persistedAdmissionPlan.config.applicationID;
-  persistedAdmission.versionID = persistedAdmissionPlan.config.versionID;
-  persistedAdmission.requestPlanSHA256.assign(persistedAdmissionPlanSHA256);
-  persistedAdmission.normalizedPlanSHA256.assign(persistedAdmissionPlanSHA256);
-  persistedAdmission.artifactSHA256.assign(persistedAdmissionPlan.config.containerBlobSHA256);
-  persistedAdmission.artifactBytes = persistedAdmissionPlan.config.containerBlobBytes;
-  persistedAdmission.acceptedAuthorityGeneration = storedSnapshot.masterAuthority.runtimeState.generation;
-  persistedAdmission.acceptedMasterUUID = storedLocalBrainState.uuid;
-  persistedAdmission.acceptedMasterBootNs = 91;
-  suite.expect(prodigyStatelessDeploymentAdmissionValid(persistedAdmission),
-               "persistent_snapshot_builds_valid_p6_admission_tail");
-  storedSnapshot.masterAuthority.runtimeState.statelessDeploymentAdmissions.push_back(persistedAdmission);
   for (uint128_t machineUUID : {uint128_t(0x901001), uint128_t(0x901002), uint128_t(0x901003)})
   {
     ProdigyPersistentUpdateSelfMachineRecoveryWitness witness = {};
@@ -5057,194 +5213,6 @@ int main(void)
     suite.expect(prodigyApplyPersistentLocalBrainStateSecrets(restoredProjectionState, projectionSecrets) &&
         prodigyLocalClusterPairControlProjectionEqual(restoredProjectionState.clusterPairControlProjection, projection),
         "cluster_pair_projection_restores_private_psks_exactly");
-
-    // A paired stateless retirement can use the same numeric deployment ID on
-    // independent clusters.  Its cluster tuple, not that local ID, separates
-    // identities; ensure the v2 public descriptor and private bootstrap stay
-    // bound through snapshot extraction and restore.
-    ProdigyPersistentBrainSnapshot pairedSnapshot = expectedManagedSnapshot;
-    NeuronContainerBootstrap pairedBootstrap = retirementBootstrap;
-    pairedBootstrap.plan.config.type = ApplicationType::stateless;
-    pairedBootstrap.plan.isStateful = false;
-    pairedBootstrap.plan.credentialBundle.apiCredentials[0].material.assign(
-        "paired-retirement-bootstrap-private-secret"_ctv);
-    String pairedBootstrapBytes = {};
-    BitseryEngine::serialize(pairedBootstrapBytes, pairedBootstrap);
-    ProdigyContainerRetirementIntent pairedIntent = retirementIntent;
-    pairedIntent.topologyOperationID = 0;
-    pairedIntent.sourceEpoch = 0;
-    pairedIntent.targetEpoch = 0;
-    pairedIntent.kind = ProdigyContainerRetirementKind::statelessPairedMigration;
-    pairedIntent.pairedOperationID = uint128_t(0xABC001);
-    pairedIntent.pairedSourceClusterUUID = uint128_t(0xABC002);
-    pairedIntent.pairedTargetClusterUUID = uint128_t(0xABC003);
-    pairedIntent.pairedTargetDeploymentID = pairedIntent.deploymentID;
-    pairedIntent.bootstrap = pairedBootstrapBytes;
-    ProdigyContainerRetirementJournal pairedJournal = {};
-    pairedJournal.version = ProdigyContainerRetirementJournal::pairedIntentVersion;
-    pairedJournal.intents.push_back(pairedIntent);
-    TaskExecutionRecord pairedCarrier = {};
-    suite.expect(
-        prodigyWriteContainerRetirementJournalCarrier(pairedCarrier, pairedJournal, 1'700'000'000'003),
-        "persistent_snapshot_writes_v2_paired_retirement_carrier");
-    pairedSnapshot.masterAuthority.runtimeState.taskExecutions.insert_or_assign(
-        pairedCarrier.executionID, pairedCarrier);
-
-    ProdigyPersistentBrainSnapshot pairedPublic = {};
-    ProdigyPersistentBrainSnapshotSecrets pairedSecrets = {};
-    String pairedFailure = {};
-    suite.expect(
-        prodigyExtractPersistentBrainSnapshotSecrets(
-            std::move(pairedSnapshot), pairedPublic, pairedSecrets, &pairedFailure),
-        "extract_snapshot_secrets_moves_v2_paired_retirement_bootstrap_to_private_sidecar");
-    auto pairedPublicCarrier = pairedPublic.masterAuthority.runtimeState.taskExecutions.find(
-        prodigyContainerRetirementJournalExecutionID);
-    ProdigyContainerRetirementJournal pairedPublicJournal = {};
-    suite.expect(
-        pairedPublicCarrier != pairedPublic.masterAuthority.runtimeState.taskExecutions.end() &&
-            prodigyParsePersistentContainerRetirementDescriptor(
-                pairedPublicCarrier->second, pairedPublicJournal) &&
-            pairedPublicJournal.version == ProdigyContainerRetirementJournal::pairedIntentVersion &&
-            pairedPublicJournal.intents.size() == 1 && pairedPublicJournal.intents[0].bootstrap.empty() &&
-            pairedPublicJournal.intents[0].kind == ProdigyContainerRetirementKind::statelessPairedMigration &&
-            pairedPublicJournal.intents[0].pairedOperationID == pairedIntent.pairedOperationID &&
-            pairedPublicJournal.intents[0].pairedSourceClusterUUID == pairedIntent.pairedSourceClusterUUID &&
-            pairedPublicJournal.intents[0].pairedTargetClusterUUID == pairedIntent.pairedTargetClusterUUID &&
-            pairedPublicJournal.intents[0].pairedTargetDeploymentID == pairedIntent.deploymentID,
-        "extract_snapshot_secrets_keeps_v2_paired_retirement_public_identity_without_bootstrap");
-    suite.expect(
-        pairedSecrets.containerRetirementBootstrapSecrets.empty() &&
-            pairedSecrets.containerRetirementBootstrapSecretsV2.size() == 1 &&
-            pairedSecrets.containerRetirementBootstrapSecretsV2[0].matches(pairedIntent) &&
-            pairedSecrets.containerRetirementBootstrapSecretsV2[0].bootstrap.equals(pairedBootstrapBytes),
-        "extract_snapshot_secrets_keeps_v2_paired_retirement_bootstrap_private_and_exact");
-    String pairedPublicBytes = {};
-    BitseryEngine::serialize(pairedPublicBytes, pairedPublic);
-    suite.expect(
-        stringContains(pairedPublicBytes, "paired-retirement-bootstrap-private-secret"_ctv) == false,
-        "extract_snapshot_secrets_scrubs_v2_paired_retirement_bootstrap_from_public_snapshot");
-
-    ProdigyPersistentBrainSnapshot pairedRestored = pairedPublic;
-    pairedFailure.clear();
-    suite.expect(
-        prodigyApplyPersistentBrainSnapshotSecrets(pairedRestored, pairedSecrets, &pairedFailure),
-        "apply_snapshot_secrets_restores_v2_paired_retirement_bootstrap");
-    auto pairedRestoredCarrier = pairedRestored.masterAuthority.runtimeState.taskExecutions.find(
-        prodigyContainerRetirementJournalExecutionID);
-    ProdigyContainerRetirementJournal pairedRestoredJournal = {};
-    suite.expect(
-        pairedRestoredCarrier != pairedRestored.masterAuthority.runtimeState.taskExecutions.end() &&
-            prodigyParseContainerRetirementJournalCarrier(
-                pairedRestoredCarrier->second, pairedRestoredJournal) &&
-            pairedRestoredJournal.intents.size() == 1 &&
-            pairedRestoredJournal.intents[0].sameIdentity(pairedIntent) &&
-            pairedRestoredJournal.intents[0].bootstrap.equals(pairedBootstrapBytes),
-        "apply_snapshot_secrets_restores_v2_paired_retirement_identity_and_private_bootstrap_once");
-
-    // Version 3 adds only public paired-source authority.  The bootstrap keeps
-    // the exact established V2 private sidecar framing.
-    ProdigyPairedSourceRetirementFence pairedFence = {};
-    pairedFence.operationID = pairedIntent.pairedOperationID;
-    pairedFence.sourceClusterUUID = pairedIntent.pairedSourceClusterUUID;
-    pairedFence.targetClusterUUID = pairedIntent.pairedTargetClusterUUID;
-    pairedFence.sourceDeploymentID = pairedIntent.deploymentID;
-    pairedFence.targetDeploymentID = pairedIntent.pairedTargetDeploymentID;
-    pairedFence.sourceNormalizedPlanSHA256.assign(
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-    pairedFence.sourceBlobSHA256.assign(
-        "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"_ctv);
-    pairedFence.sourceBlobBytes = 4096;
-    pairedFence.cohort.push_back(ProdigyPairedSourceRetirementCohortMember {
-        pairedIntent.containerUUID, pairedIntent.machineUUID, pairedIntent.intentGeneration});
-    ProdigyContainerRetirementJournal pairedV3Journal = pairedJournal;
-    pairedV3Journal.version = ProdigyContainerRetirementJournal::currentVersion;
-    pairedV3Journal.pairedSourceFences.push_back(pairedFence);
-    suite.expect(prodigyValidateContainerRetirementJournal(pairedV3Journal),
-                 "persistent_snapshot_validates_v3_paired_retirement_public_fence");
-    TaskExecutionRecord pairedV3Carrier = {};
-    suite.expect(prodigyWriteContainerRetirementJournalCarrier(pairedV3Carrier, pairedV3Journal, 1'700'000'000'004),
-                 "persistent_snapshot_writes_v3_paired_retirement_carrier");
-    ProdigyPersistentBrainSnapshot pairedV3Snapshot = expectedManagedSnapshot;
-    pairedV3Snapshot.masterAuthority.runtimeState.taskExecutions.insert_or_assign(
-        pairedV3Carrier.executionID, pairedV3Carrier);
-    ProdigyPersistentBrainSnapshot pairedV3Public = {};
-    ProdigyPersistentBrainSnapshotSecrets pairedV3Secrets = {};
-    pairedFailure.clear();
-    suite.expect(prodigyExtractPersistentBrainSnapshotSecrets(
-                     std::move(pairedV3Snapshot), pairedV3Public, pairedV3Secrets, &pairedFailure),
-                 "extract_snapshot_secrets_moves_v3_paired_retirement_bootstrap_to_existing_private_sidecar");
-    String pairedV3PublicBytes = {};
-    BitseryEngine::serialize(pairedV3PublicBytes, pairedV3Public);
-    suite.expect(stringContains(pairedV3PublicBytes, "paired-retirement-bootstrap-private-secret"_ctv) == false,
-                 "extract_snapshot_secrets_keeps_v3_paired_retirement_credential_out_of_public_snapshot");
-    ProdigyPersistentBrainSnapshot pairedV3Restored = pairedV3Public;
-    suite.expect(prodigyApplyPersistentBrainSnapshotSecrets(pairedV3Restored, pairedV3Secrets, &pairedFailure),
-                 "apply_snapshot_secrets_restores_v3_paired_retirement_from_existing_private_sidecar");
-    auto pairedV3RestoredCarrier = pairedV3Restored.masterAuthority.runtimeState.taskExecutions.find(
-        prodigyContainerRetirementJournalExecutionID);
-    ProdigyContainerRetirementJournal pairedV3RestoredJournal = {};
-    suite.expect(pairedV3RestoredCarrier != pairedV3Restored.masterAuthority.runtimeState.taskExecutions.end() &&
-                     prodigyParseContainerRetirementJournalCarrier(
-                         pairedV3RestoredCarrier->second, pairedV3RestoredJournal) &&
-                     pairedV3RestoredJournal.pairedSourceFences.size() == 1 &&
-                     pairedV3RestoredJournal.pairedSourceFences[0].sameIdentity(pairedFence),
-                 "apply_snapshot_secrets_retains_v3_paired_retirement_public_fence");
-    ProdigyPersistentBrainSnapshotSecrets missingV3Sidecar = pairedV3Secrets;
-    missingV3Sidecar.containerRetirementBootstrapSecretsV2.clear();
-    pairedFailure.clear();
-    ProdigyPersistentBrainSnapshot missingV3Public = pairedV3Public;
-    suite.expect(prodigyApplyPersistentBrainSnapshotSecrets(missingV3Public, missingV3Sidecar, &pairedFailure) == false,
-                 "apply_snapshot_secrets_rejects_missing_v3_paired_retirement_private_sidecar");
-    ProdigyPersistentBrainSnapshotSecrets duplicateV3Sidecar = pairedV3Secrets;
-    duplicateV3Sidecar.containerRetirementBootstrapSecretsV2.push_back(
-        duplicateV3Sidecar.containerRetirementBootstrapSecretsV2[0]);
-    pairedFailure.clear();
-    ProdigyPersistentBrainSnapshot duplicateV3Public = pairedV3Public;
-    suite.expect(prodigyApplyPersistentBrainSnapshotSecrets(duplicateV3Public, duplicateV3Sidecar, &pairedFailure) == false,
-                 "apply_snapshot_secrets_rejects_duplicate_v3_paired_retirement_private_sidecar");
-    ProdigyPersistentBrainSnapshotSecrets wrongV2SidecarIdentity = pairedV3Secrets;
-    ++wrongV2SidecarIdentity.containerRetirementBootstrapSecretsV2[0].pairedOperationID;
-    pairedFailure.clear();
-    ProdigyPersistentBrainSnapshot wrongV2SidecarPublic = pairedV3Public;
-    suite.expect(prodigyApplyPersistentBrainSnapshotSecrets(
-                     wrongV2SidecarPublic, wrongV2SidecarIdentity, &pairedFailure) == false,
-                 "apply_snapshot_secrets_rejects_wrong_v2_private_sidecar_identity_for_v3_retirement");
-    ProdigyContainerRetirementJournal tamperedV3Journal = pairedV3Journal;
-    tamperedV3Journal.pairedSourceFences[0].sourceDeploymentID += 1;
-    TaskExecutionRecord tamperedV3Carrier = pairedV3Carrier;
-    BitseryEngine::serialize(tamperedV3Carrier.fingerprint, tamperedV3Journal);
-    ProdigyContainerRetirementJournal parsedTamperedV3Journal = {};
-    suite.expect(prodigyParsePersistentContainerRetirementDescriptor(
-                     tamperedV3Carrier, parsedTamperedV3Journal) == false,
-                 "persistent_snapshot_descriptor_parser_rejects_v3_public_fence_tamper");
-    ProdigyContainerRetirementJournal terminalV3Journal = pairedV3Journal;
-    terminalV3Journal.intents[0].killAcked = true;
-    terminalV3Journal.intents[0].bootstrap.clear();
-    TaskExecutionRecord terminalV3Carrier = {};
-    suite.expect(prodigyWriteContainerRetirementJournalCarrier(
-                     terminalV3Carrier, terminalV3Journal, 1'700'000'000'005),
-                 "persistent_snapshot_writes_v3_terminal_retirement_fence");
-    ProdigyPersistentBrainSnapshot terminalV3Snapshot = expectedManagedSnapshot;
-    terminalV3Snapshot.masterAuthority.runtimeState.taskExecutions.insert_or_assign(
-        terminalV3Carrier.executionID, terminalV3Carrier);
-    ProdigyPersistentBrainSnapshot terminalV3Public = {};
-    ProdigyPersistentBrainSnapshotSecrets terminalV3Secrets = {};
-    pairedFailure.clear();
-    suite.expect(prodigyExtractPersistentBrainSnapshotSecrets(
-                     std::move(terminalV3Snapshot), terminalV3Public, terminalV3Secrets, &pairedFailure) &&
-                     terminalV3Secrets.containerRetirementBootstrapSecretsV2.empty() &&
-                     prodigyApplyPersistentBrainSnapshotSecrets(terminalV3Public, terminalV3Secrets, &pairedFailure),
-                 "persistent_snapshot_roundtrips_v3_terminal_fence_without_private_bootstrap");
-    auto terminalV3RestoredCarrier = terminalV3Public.masterAuthority.runtimeState.taskExecutions.find(
-        prodigyContainerRetirementJournalExecutionID);
-    ProdigyContainerRetirementJournal terminalV3RestoredJournal = {};
-    suite.expect(terminalV3RestoredCarrier != terminalV3Public.masterAuthority.runtimeState.taskExecutions.end() &&
-                     prodigyParsePersistentContainerRetirementDescriptor(
-                         terminalV3RestoredCarrier->second, terminalV3RestoredJournal) &&
-                     terminalV3RestoredJournal.intents[0].killAcked &&
-                     terminalV3RestoredJournal.pairedSourceFences.size() == 1 &&
-                     terminalV3RestoredJournal.pairedSourceFences[0].sameIdentity(pairedFence),
-                 "persistent_snapshot_terminal_v3_roundtrip_retains_public_fence");
   }
 
   String localBrainStateJSON = {};
@@ -5518,13 +5486,10 @@ int main(void)
             loadedSnapshot.masterAuthority.runtimeState.deploymentPlacementPolicies[0].operationID.equals(
                 persistedPlacement.operationID) &&
             loadedSnapshot.masterAuthority.runtimeState.statefulServingAuthorities.size() == 1 &&
-            loadedSnapshot.masterAuthority.runtimeState.statelessDeploymentAdmissions.size() == 1 &&
-            prodigyStatelessDeploymentAdmissionEqual(
-                loadedSnapshot.masterAuthority.runtimeState.statelessDeploymentAdmissions[0], persistedAdmission) &&
             loadedSnapshot.masterAuthority.runtimeState.taskExecutions.contains(retirementCarrier.executionID) &&
             loadedSnapshot.masterAuthority.runtimeState.updateSelfFollowerConcurrency ==
                 ProdigyUpdateSelfMinimumConcurrency,
-        "load_snapshot_roundtrips_v9_p6_retirement_placement_serving_admission_and_concurrency_tails");
+        "load_snapshot_roundtrips_p6_retirement_placement_serving_and_concurrency_tails");
     suite.expect(
         loadedSnapshot.masterAuthority.containerRuntimeStates.size() == 1 &&
             prodigyPersistentContainerRuntimeStateEqual(

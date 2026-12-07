@@ -1041,93 +1041,43 @@ int main(void)
   }
 
   {
-    ProdigyStatelessDeploymentAdmission admission = {};
-    admission.operationID = uint128_t(1);
-    admission.clusterUUID = uint128_t(2);
-    admission.applicationID = 62010;
-    admission.versionID = 4;
-    admission.deploymentID = (uint64_t(admission.applicationID) << 48) | admission.versionID;
-    admission.requestPlanSHA256.assign("1111111111111111111111111111111111111111111111111111111111111111"_ctv);
-    admission.normalizedPlanSHA256.assign("2222222222222222222222222222222222222222222222222222222222222222"_ctv);
-    admission.artifactSHA256.assign("3333333333333333333333333333333333333333333333333333333333333333"_ctv);
-    admission.artifactBytes = 12;
-    admission.acceptedAuthorityGeneration = 2;
-    admission.acceptedMasterUUID = uint128_t(3);
-    admission.acceptedMasterBootNs = 4;
     ProdigyMasterAuthorityRuntimeState state = {};
     state.generation = 3;
-    state.statelessDeploymentAdmissions.push_back(admission);
-    String legacy = {};
-    BitseryEngine::serialize(legacy, state);
-    ProdigyStatelessDeploymentRetirement retirement = {};
-    retirement.predecessorDeploymentID = admission.deploymentID;
-    retirement.successorDeploymentID = (uint64_t(admission.applicationID) << 48) | 5;
-    retirement.predecessorPlanSHA256 = admission.normalizedPlanSHA256;
-    retirement.successorPlanSHA256.assign("4444444444444444444444444444444444444444444444444444444444444444"_ctv);
-    retirement.completedAuthorityGeneration = 3;
-    state.statelessDeploymentRetirements.push_back(retirement);
-    String bytes = {};
-    BitseryEngine::serialize(bytes, state);
-    ProdigyMasterAuthorityRuntimeState decoded = {};
-    suite.expect(BitseryEngine::deserializeSafe(bytes, decoded) &&
-                 prodigyStatelessDeploymentRetirementsEqual(state.statelessDeploymentRetirements, decoded.statelessDeploymentRetirements),
-                 "stateless_retirement_v21_roundtrip");
-    decoded.statelessDeploymentRetirements.clear();
-    String reencodedLegacy = {};
-    BitseryEngine::serialize(reencodedLegacy, decoded);
-    suite.expect(reencodedLegacy == legacy, "stateless_retirement_empty_preserves_legacy_wire");
-    state.statelessDeploymentRetirements.push_back(retirement);
-    suite.expect(!prodigyStatelessDeploymentRetirementsValid(state.statelessDeploymentRetirements, state.statelessDeploymentAdmissions, state.generation),
-                 "stateless_retirement_duplicate_predecessor_rejected");
-    state.statelessDeploymentRetirements.pop_back();
-    state.statelessDeploymentRetirements[0].successorDeploymentID = (uint64_t(62011) << 48) | 5;
-    suite.expect(!prodigyStatelessDeploymentRetirementsValid(state.statelessDeploymentRetirements, state.statelessDeploymentAdmissions, state.generation),
-                 "stateless_retirement_wrong_application_rejected");
-    state.statelessDeploymentRetirements[0] = retirement;
-    state.statelessDeploymentRetirements[0].predecessorPlanSHA256 = admission.artifactSHA256;
-    String malformed = {};
-    BitseryEngine::serialize(malformed, state);
-    suite.expect(!BitseryEngine::deserializeSafe(malformed, decoded), "stateless_retirement_unmatched_admission_rejected_on_decode");
-    state.statelessDeploymentRetirements[0] = retirement;
     String preMarker = {}; BitseryEngine::serialize(preMarker, state);
+    ProdigyMasterAuthorityRuntimeState decoded = {};
+    String bytes = {};
     ProdigyLocalTopologySiblingReplayMarker marker = {uint64_t(3) << 48 | 9, 701, 41, 42};
     state.localTopologySiblingReplayMarkers.push_back(marker);
-    bytes.clear(); BitseryEngine::serialize(bytes, state);
+    BitseryEngine::serialize(bytes, state);
     suite.expect(BitseryEngine::deserializeSafe(bytes, decoded) &&
                  decoded.localTopologySiblingReplayMarkers == state.localTopologySiblingReplayMarkers,
-                 "local_topology_sibling_replay_v27_roundtrip");
+                 "local_topology_sibling_replay_roundtrip");
     state.localTopologySiblingReplayMarkers[0].targetEpoch = state.localTopologySiblingReplayMarkers[0].sourceEpoch;
     bytes.clear(); BitseryEngine::serialize(bytes, state);
     suite.expect(!BitseryEngine::deserializeSafe(bytes, decoded),
-                 "local_topology_sibling_replay_v27_rejects_degenerate_epochs");
-    state.localTopologySiblingReplayMarkers[0] = marker;
+                 "local_topology_sibling_replay_rejects_degenerate_epochs");
     state.localTopologySiblingReplayMarkers.clear();
     String withoutMarker = {}; BitseryEngine::serialize(withoutMarker, state);
-    suite.expect(withoutMarker == preMarker, "local_topology_sibling_replay_empty_sidecar_preserves_pre_v27_wire");
-    state.statelessDeploymentRetirements[0].completedAuthorityGeneration = 4;
-    suite.expect(!prodigyStatelessDeploymentRetirementsValid(state.statelessDeploymentRetirements, state.statelessDeploymentAdmissions, state.generation),
-                 "stateless_retirement_future_generation_rejected");
-    DeploymentPlan predecessor = {}, successor = {};
-    predecessor.config.type = ApplicationType::stateless;
-    predecessor.config.applicationID = admission.applicationID;
-    predecessor.config.versionID = admission.versionID;
-    successor = predecessor;
-    successor.config.versionID = 5;
-    String predecessorBytes = {}, successorBytes = {};
-    BitseryEngine::serialize(predecessorBytes, predecessor);
-    BitseryEngine::serialize(successorBytes, successor);
-    ProdigyStatelessDeploymentRetirement planBound = retirement;
-    (void)prodigyComputeSHA256Hex(predecessorBytes, planBound.predecessorPlanSHA256);
-    (void)prodigyComputeSHA256Hex(successorBytes, planBound.successorPlanSHA256);
-    bytell_hash_map<uint64_t, DeploymentPlan> plans;
-    plans.insert_or_assign(planBound.predecessorDeploymentID, predecessor);
-    plans.insert_or_assign(planBound.successorDeploymentID, successor);
-    Vector<ProdigyStatelessDeploymentRetirement> bound = {planBound};
-    suite.expect(prodigyStatelessDeploymentRetirementsMatchPlans(bound, plans),
-                 "stateless_retirement_exact_plans_accepted");
-    plans[planBound.successorDeploymentID].config.versionID = 6;
-    suite.expect(!prodigyStatelessDeploymentRetirementsMatchPlans(bound, plans),
-                 "stateless_retirement_mutated_successor_plan_rejected");
+    suite.expect(withoutMarker == preMarker, "local_topology_sibling_replay_empty_sidecar_preserves_minimal_wire");
+  }
+
+  {
+    // Cross-cluster stateless admission and paired source retirement left;
+    // their positional Mothership topics stay reserved and are rejected.
+    static_assert(uint16_t(MothershipTopic::reserved37) == 37);
+    static_assert(uint16_t(MothershipTopic::reserved38) == 38);
+    static_assert(uint16_t(MothershipTopic::reserved39) == 39);
+    static_assert(uint16_t(MothershipTopic::reserved40) == 40);
+    bool rejected = true;
+    for (MothershipTopic topic : {MothershipTopic::reserved37, MothershipTopic::reserved38,
+                                  MothershipTopic::reserved39, MothershipTopic::reserved40})
+    {
+      String frame;
+      Message::construct(frame, topic, uint8_t(1), uint128_t(1));
+      Message *message = reinterpret_cast<Message *>(frame.data());
+      rejected = rejected && !ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal());
+    }
+    suite.expect(rejected, "retired_cross_cluster_mothership_topics_rejected");
   }
 
   {

@@ -10,9 +10,9 @@ constexpr inline uint64_t ProdigyStatefulDataAuthorityMinimumVersion = 27;
 // still required before capability-dependent operations may activate.
 constexpr inline uint64_t ProdigyBrainUpgradeCapabilityProtocolMinimumVersion = 21;
 
-constexpr inline uint64_t ProdigyStatelessDeploymentAdmissionCapabilityMinimumVersion = 22;
-constexpr inline uint64_t ProdigyPairedSourceRetirementCapabilityMinimumVersion = 23;
-static_assert(ProdigyBinaryVersion >= ProdigyPairedSourceRetirementCapabilityMinimumVersion);
-
-constexpr inline uint64_t ProdigyStatelessDeploymentRetirementCapabilityMinimumVersion = 44;
-constexpr inline uint64_t ProdigyStatelessDeploymentRetirementCapability = 1048576;
+// Retired Brain capability bits. Never reuse these values for a new
+// capability: a mixed-version peer may still advertise them.
+//   8 (1 << 3)        cross-cluster stateless deployment admission (min version 22)
+//   16 (1 << 4)       paired source retirement (min version 23)
+//   1048576 (1 << 20) stateless deployment retirement (min version 44)
+constexpr inline uint64_t ProdigyRetiredBrainCapabilityBits = uint64_t(8) | uint64_t(16) | uint64_t(1048576);

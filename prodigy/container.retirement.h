@@ -22,16 +22,18 @@ constexpr static uint64_t prodigyContainerRetirementJournalMaximumPayloadBytes =
 // second destruction-receipt owner.  Version one remains a byte-for-byte
 // compatible stateful-topology record so a mixed fleet can continue reading
 // its existing authority until the v2 capability gate has completed.
+// Kinds 2 and 3 were the retired cross-cluster stateless/stateful paired
+// migrations. The values stay reserved and an intent carrying them is invalid.
 enum class ProdigyContainerRetirementKind : uint8_t {
   statefulTopology = 1,
-  statelessPairedMigration = 2,
-  statefulPairedMigration = 3,
+  reserved2 = 2,
+  reserved3 = 3,
   qualificationStatefulCancellation = 4
 };
 
 // This record belongs to the existing Brain retirement journal: it fences a
 // source-only Hot handoff before the successor can be made writable.  It is
-// deliberately separate from paired-retirement intent because it binds both
+// deliberately separate from the retirement intents because it binds both
 // artifact identities and the three already-running source incarnations.
 enum class ProdigyHotRetainedHandoffPhase : uint8_t {
   prepared = 1,
@@ -218,10 +220,6 @@ static void serialize(S&& serializer, ProdigyHotRetainedHandoff& record)
   serializer.object(record.receipt);
 }
 
-static inline bool prodigyContainerRetirementIsPaired(ProdigyContainerRetirementKind kind)
-{ return kind == ProdigyContainerRetirementKind::statelessPairedMigration ||
-         kind == ProdigyContainerRetirementKind::statefulPairedMigration; }
-
 class ProdigyContainerRetirementIntent {
 public:
   uint128_t containerUUID = 0;
@@ -237,13 +235,8 @@ public:
   String bootstrap;
   bool killAcked = false;
 
-  // V2 only.  These bind a source-cluster stateless cohort to the durable
-  // independent-cluster operation and its already-admitted destination.
+  // V2 and later.
   ProdigyContainerRetirementKind kind = ProdigyContainerRetirementKind::statefulTopology;
-  uint128_t pairedOperationID = 0;
-  uint128_t pairedSourceClusterUUID = 0;
-  uint128_t pairedTargetClusterUUID = 0;
-  uint64_t pairedTargetDeploymentID = 0;
   uint128_t qualificationOperationUUID = 0;
   String qualificationPlacementSHA256;
 
@@ -254,203 +247,28 @@ public:
            topologyOperationID == other.topologyOperationID &&
            sourceEpoch == other.sourceEpoch && targetEpoch == other.targetEpoch &&
            intentGeneration == other.intentGeneration && kind == other.kind &&
-           pairedOperationID == other.pairedOperationID &&
-           pairedSourceClusterUUID == other.pairedSourceClusterUUID &&
-           pairedTargetClusterUUID == other.pairedTargetClusterUUID &&
-           pairedTargetDeploymentID == other.pairedTargetDeploymentID &&
            qualificationOperationUUID == other.qualificationOperationUUID &&
            qualificationPlacementSHA256 == other.qualificationPlacementSHA256;
   }
 };
 
-// A paired source fence is operation authority, not a second destruction
-// receipt.  It binds the complete source deployment cohort without retaining
-// plan bytes or bootstrap credentials in the journal's public descriptor.
-class ProdigyPairedSourceRetirementCohortMember {
-public:
-  uint128_t containerUUID = 0;
-  uint128_t machineUUID = 0;
-  uint64_t intentGeneration = 0;
-
-  bool sameIdentity(const ProdigyPairedSourceRetirementCohortMember& other) const
-  {
-    return containerUUID == other.containerUUID && machineUUID == other.machineUUID &&
-           intentGeneration == other.intentGeneration;
-  }
-};
-
+// Journal v2+ intents and their v2 private bootstrap sidecars carried a
+// retired cross-cluster paired-migration binding at a fixed position:
+// operation UUID, source and target cluster UUIDs (16 bytes each) and the
+// target deployment ID (8 bytes). The slot stays positional. Writers emit
+// zeros; readers accept only the all-zero form and otherwise fail closed.
 template <typename S>
-static void serialize(S&& serializer, ProdigyPairedSourceRetirementCohortMember& member)
+static void prodigySerializeRetiredPairedMigrationBinding(S&& serializer)
 {
-  serializer.value16b(member.containerUUID);
-  serializer.value16b(member.machineUUID);
-  serializer.value8b(member.intentGeneration);
-}
-
-class ProdigyPairedSourceRetirementFence {
-public:
-  uint128_t operationID = 0;
-  uint128_t sourceClusterUUID = 0;
-  uint128_t targetClusterUUID = 0;
-  uint64_t sourceDeploymentID = 0;
+  uint128_t operationID = 0, sourceClusterUUID = 0, targetClusterUUID = 0;
   uint64_t targetDeploymentID = 0;
-  String sourceNormalizedPlanSHA256;
-  String sourceBlobSHA256;
-  uint64_t sourceBlobBytes = 0;
-  Vector<ProdigyPairedSourceRetirementCohortMember> cohort;
-  bool hasStatefulScope = false; // journal v4 only; v3 descriptors remain byte-identical
-  bool catchupTargetCompensation = false;
-  uint32_t shardGroup = 0;
-  String pairIntentSHA256;
-  String dataAuthoritySHA256;
-
-  bool sameIdentity(const ProdigyPairedSourceRetirementFence& other) const
-  {
-    if (operationID != other.operationID || sourceClusterUUID != other.sourceClusterUUID ||
-        targetClusterUUID != other.targetClusterUUID || sourceDeploymentID != other.sourceDeploymentID ||
-        targetDeploymentID != other.targetDeploymentID ||
-        sourceNormalizedPlanSHA256.equals(other.sourceNormalizedPlanSHA256) == false ||
-        sourceBlobSHA256.equals(other.sourceBlobSHA256) == false || sourceBlobBytes != other.sourceBlobBytes ||
-        cohort.size() != other.cohort.size() || hasStatefulScope != other.hasStatefulScope ||
-        catchupTargetCompensation != other.catchupTargetCompensation || shardGroup != other.shardGroup ||
-        pairIntentSHA256 != other.pairIntentSHA256 || dataAuthoritySHA256 != other.dataAuthoritySHA256) return false;
-    for (uint32_t index = 0; index < cohort.size(); ++index)
-      if (cohort[index].sameIdentity(other.cohort[index]) == false) return false;
-    return true;
-  }
-};
-
-template <typename S>
-static void serialize(S&& serializer, ProdigyPairedSourceRetirementFence& fence)
-{
-  serializer.value16b(fence.operationID);
-  serializer.value16b(fence.sourceClusterUUID);
-  serializer.value16b(fence.targetClusterUUID);
-  serializer.value8b(fence.sourceDeploymentID);
-  serializer.value8b(fence.targetDeploymentID);
-  serializer.text1b(fence.sourceNormalizedPlanSHA256, 64);
-  serializer.text1b(fence.sourceBlobSHA256, 64);
-  serializer.value8b(fence.sourceBlobBytes);
-  serializer.container(fence.cohort, prodigyContainerRetirementJournalMaximumEntries,
-                       [](S& serializer, ProdigyPairedSourceRetirementCohortMember& member) { serializer.object(member); });
-}
-
-template <typename S>
-static void prodigySerializePairedSourceRetirementFenceV4(S&& serializer, ProdigyPairedSourceRetirementFence& fence)
-{
-  serializer.object(fence);
-  serializer.value1b(fence.hasStatefulScope);
-  if (fence.hasStatefulScope) {
-    serializer.value1b(fence.catchupTargetCompensation); serializer.value4b(fence.shardGroup);
-    serializer.text1b(fence.pairIntentSHA256, 64); serializer.text1b(fence.dataAuthoritySHA256, 64);
-  }
-}
-
-class ProdigyScopedPairedSourceRetirementFence {
-public:
-  uint8_t version = 4;
-  ProdigyPairedSourceRetirementFence fence;
-};
-template <typename S>
-static void serialize(S&& serializer, ProdigyScopedPairedSourceRetirementFence& value)
-{
-  serializer.value1b(value.version);
-  prodigySerializePairedSourceRetirementFenceV4(serializer, value.fence);
-}
-
-// Cross-cluster source-retirement authority is intentionally separate from a
-// target admission. The request carries only immutable source identity and a
-// currently-observed source authority tuple; bootstrap material stays in the
-// existing private retirement sidecar after the source seals its journal.
-class ProdigyPairedSourceRetirementRequest {
-public:
-  uint8_t version = 1;
-  uint128_t operationID = 0;
-  uint128_t sourceClusterUUID = 0;
-  uint128_t targetClusterUUID = 0;
-  uint64_t sourceDeploymentID = 0;
-  uint64_t targetDeploymentID = 0;
-  uint64_t expectedAuthorityGeneration = 0;
-  uint128_t expectedMasterUUID = 0;
-  int64_t expectedMasterBootNs = 0;
-  String sourceNormalizedPlanSHA256;
-  String sourceBlobSHA256;
-  uint64_t sourceBlobBytes = 0;
-  bool catchupTargetCompensation = false; // v2: retire only this operation's non-writer target shard
-  uint32_t shardGroup = 0;
-  String pairIntentSHA256;
-  String dataAuthoritySHA256;
-};
-
-template <typename S>
-static void serialize(S&& serializer, ProdigyPairedSourceRetirementRequest& request)
-{
-  serializer.value1b(request.version);
-  serializer.value16b(request.operationID);
-  serializer.value16b(request.sourceClusterUUID);
-  serializer.value16b(request.targetClusterUUID);
-  serializer.value8b(request.sourceDeploymentID);
-  serializer.value8b(request.targetDeploymentID);
-  serializer.value8b(request.expectedAuthorityGeneration);
-  serializer.value16b(request.expectedMasterUUID);
-  serializer.value8b(request.expectedMasterBootNs);
-  serializer.text1b(request.sourceNormalizedPlanSHA256, 64);
-  serializer.text1b(request.sourceBlobSHA256, 64);
-  serializer.value8b(request.sourceBlobBytes);
-  if (request.version == 2) {
-    serializer.value1b(request.catchupTargetCompensation); serializer.value4b(request.shardGroup);
-    serializer.text1b(request.pairIntentSHA256, 64); serializer.text1b(request.dataAuthoritySHA256, 64);
-  }
-}
-
-static inline bool prodigyPairedSourceRetirementRequestValid(
-    const ProdigyPairedSourceRetirementRequest& request)
-{
-  return ((request.version == 1 && !request.catchupTargetCompensation && request.shardGroup == 0 &&
-           request.pairIntentSHA256.empty() && request.dataAuthoritySHA256.empty()) ||
-          (request.version == 2 && request.catchupTargetCompensation &&
-          prodigyIsSHA256HexDigest(request.pairIntentSHA256) && prodigyIsSHA256HexDigest(request.dataAuthoritySHA256))) &&
-         request.operationID != 0 && request.sourceClusterUUID != 0 &&
-         request.targetClusterUUID != 0 && request.sourceClusterUUID != request.targetClusterUUID &&
-         request.sourceDeploymentID != 0 && request.targetDeploymentID != 0 &&
-         request.expectedAuthorityGeneration != 0 && request.expectedMasterUUID != 0 &&
-         request.expectedMasterBootNs > 0 && request.sourceNormalizedPlanSHA256.size() == 64 &&
-         request.sourceBlobSHA256.size() == 64 && request.sourceBlobBytes != 0 &&
-         prodigyIsSHA256HexDigest(request.sourceNormalizedPlanSHA256) &&
-         prodigyIsSHA256HexDigest(request.sourceBlobSHA256);
-}
-
-class PairedSourceRetirementReceipt {
-public:
-  uint8_t version = 1;
-  bool supported = true;
-  bool peersCapable = false;
-  bool sealed = false;
-  bool terminal = false;
-  String failure;
-  // A serialized v3 fence remains secret-free and lets Mothership compare an
-  // exact retry without obtaining bootstrap material.
-  String sealedFence;
-  String scopedFence; // v2 receipt; authenticated v4 scope, including an empty target cohort
-  uint64_t currentAuthorityGeneration = 0;
-  uint128_t currentMasterUUID = 0;
-  int64_t currentMasterBootNs = 0;
-};
-
-template <typename S>
-static void serialize(S&& serializer, PairedSourceRetirementReceipt& receipt)
-{
-  serializer.value1b(receipt.version);
-  serializer.value1b(receipt.supported);
-  serializer.value1b(receipt.peersCapable);
-  serializer.value1b(receipt.sealed);
-  serializer.value1b(receipt.terminal);
-  serializer.text1b(receipt.failure, 4096);
-  serializer.text1b(receipt.sealedFence, 1024 * 1024);
-  serializer.value8b(receipt.currentAuthorityGeneration);
-  serializer.value16b(receipt.currentMasterUUID);
-  serializer.value8b(receipt.currentMasterBootNs);
-  if (receipt.version == 2) serializer.text1b(receipt.scopedFence, 1024 * 1024);
+  serializer.value16b(operationID);
+  serializer.value16b(sourceClusterUUID);
+  serializer.value16b(targetClusterUUID);
+  serializer.value8b(targetDeploymentID);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+    if (operationID != 0 || sourceClusterUUID != 0 || targetClusterUUID != 0 || targetDeploymentID != 0)
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
 }
 
 template <typename S>
@@ -473,10 +291,7 @@ static void prodigySerializeContainerRetirementIntentV2(S&& serializer, ProdigyC
 {
   prodigySerializeContainerRetirementIntentV1(serializer, intent);
   serializer.value1b(intent.kind);
-  serializer.value16b(intent.pairedOperationID);
-  serializer.value16b(intent.pairedSourceClusterUUID);
-  serializer.value16b(intent.pairedTargetClusterUUID);
-  serializer.value8b(intent.pairedTargetDeploymentID);
+  prodigySerializeRetiredPairedMigrationBinding(serializer);
 }
 
 template <typename S>
@@ -508,12 +323,12 @@ public:
   constexpr static uint8_t legacyHotRetainedVersion = 7;
   constexpr static uint8_t hotRetainedVersion = prodigyHotContainerRetirementJournalVersion;
 
-  // Existing stateful callers value-initialize this journal.  They must keep
-  // emitting the legacy framing until a dedicated v2 stateless admission has
-  // established peer capability and deliberately promotes the record.
+  // Existing stateful callers value-initialize this journal and emit the
+  // legacy framing. Versions two to four were written only by the retired
+  // cross-cluster paired migrations; they still decode when they carry no
+  // paired state.
   uint8_t version = legacyVersion;
   Vector<ProdigyContainerRetirementIntent> intents;
-  Vector<ProdigyPairedSourceRetirementFence> pairedSourceFences;
   Vector<ProdigyHotRetainedHandoff> hotRetainedHandoffs;
   Vector<ProdigyHotRetainedCancellation> hotRetainedCancellations;
 };
@@ -551,12 +366,13 @@ static void serialize(S&& serializer, ProdigyContainerRetirementJournal& journal
     if (journal.version >= ProdigyContainerRetirementJournal::legacyHotRetainedVersion)
       serializer.container(journal.hotRetainedHandoffs, prodigyContainerRetirementJournalMaximumEntries,
                            [](S& serializer, ProdigyHotRetainedHandoff& handoff) { serializer.object(handoff); });
-    serializer.container(journal.pairedSourceFences, prodigyContainerRetirementJournalMaximumEntries,
-                         [&](S& serializer, ProdigyPairedSourceRetirementFence& fence) {
-                           if (journal.version >= ProdigyContainerRetirementJournal::statefulVersion)
-                             prodigySerializePairedSourceRetirementFenceV4(serializer, fence);
-                           else serializer.object(fence);
-                         });
+    // Retired paired source-retirement fence container (v3 onward, including
+    // the v7/v8 Hot layouts). Writers emit the canonical empty container (one
+    // zero count byte); readers reject any other count before decoding a fence.
+    uint8_t retiredPairedFenceCount = 0;
+    serializer.value1b(retiredPairedFenceCount);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+      if (retiredPairedFenceCount != 0) serializer.adapter().error(bitsery::ReaderError::InvalidData);
     if (journal.version == ProdigyContainerRetirementJournal::hotRetainedVersion)
       serializer.container(journal.hotRetainedCancellations, prodigyContainerRetirementJournalMaximumEntries,
                            [](S& serializer, ProdigyHotRetainedCancellation& receipt) { serializer.object(receipt); });
@@ -583,25 +399,15 @@ static bool prodigyContainerRetirementIntentValid(const ProdigyContainerRetireme
     return false;
   }
   const bool statefulTopology = intent.kind == ProdigyContainerRetirementKind::statefulTopology;
-  const bool statelessPaired = intent.kind == ProdigyContainerRetirementKind::statelessPairedMigration;
-  const bool statefulPaired = intent.kind == ProdigyContainerRetirementKind::statefulPairedMigration;
   const bool qualification = intent.kind == ProdigyContainerRetirementKind::qualificationStatefulCancellation;
-  if (!statefulTopology && !statelessPaired && !statefulPaired && !qualification) return false;
+  // Retired paired-migration kinds (2, 3) and unknown kinds fail closed.
+  if (!statefulTopology && !qualification) return false;
   if (qualification ? (!intent.qualificationOperationUUID || !prodigyIsSHA256HexDigest(intent.qualificationPlacementSHA256) ||
-      intent.topologyOperationID || intent.sourceEpoch || intent.targetEpoch || intent.pairedOperationID ||
-      intent.pairedSourceClusterUUID || intent.pairedTargetClusterUUID || intent.pairedTargetDeploymentID) :
+      intent.topologyOperationID || intent.sourceEpoch || intent.targetEpoch) :
       (intent.qualificationOperationUUID || !intent.qualificationPlacementSHA256.empty())) return false;
-  if (statefulPaired && intent.applicationID != 3 && intent.applicationID != 4) return false;
   if (statefulTopology &&
       (intent.topologyOperationID == 0 || intent.sourceEpoch == 0 || intent.targetEpoch == 0 ||
-       intent.sourceEpoch == intent.targetEpoch || intent.pairedOperationID != 0 ||
-       intent.pairedSourceClusterUUID != 0 || intent.pairedTargetClusterUUID != 0 ||
-       intent.pairedTargetDeploymentID != 0)) return false;
-  if ((statelessPaired || statefulPaired) &&
-      (intent.topologyOperationID != 0 || intent.sourceEpoch != 0 || intent.targetEpoch != 0 ||
-       intent.pairedOperationID == 0 || intent.pairedSourceClusterUUID == 0 ||
-       intent.pairedTargetClusterUUID == 0 || intent.pairedSourceClusterUUID == intent.pairedTargetClusterUUID ||
-       intent.pairedTargetDeploymentID == 0)) return false;
+       intent.sourceEpoch == intent.targetEpoch)) return false;
   if (intent.killAcked) return intent.bootstrap.empty();
 
   NeuronContainerBootstrap bootstrap = {};
@@ -610,15 +416,8 @@ static bool prodigyContainerRetirementIntentValid(const ProdigyContainerRetireme
       bootstrap.plan.uuid != intent.containerUUID ||
       bootstrap.plan.config.deploymentID() != intent.deploymentID ||
       bootstrap.plan.config.applicationID != intent.applicationID ||
-      bootstrap.plan.isStateful != (statefulTopology || statefulPaired || qualification) ||
-      bootstrap.plan.config.type != ((statefulTopology || statefulPaired || qualification) ? ApplicationType::stateful : ApplicationType::stateless) ||
-      (statefulPaired &&
-       ((intent.applicationID != 3 && intent.applicationID != 4) ||
-        bootstrap.plan.statefulTopology.servingMode != StatefulTopologyServingMode::applicationDataAuthority ||
-        (!prodigyStatefulDataAuthoritySourceNonwriter(bootstrap.plan.statefulTopology.dataAuthority) &&
-         bootstrap.plan.statefulTopology.dataAuthority.mode != StatefulDataAuthorityMode::catchupOnly) ||
-        bootstrap.plan.statefulTopology.dataAuthority.operationUUID != intent.pairedOperationID ||
-        !prodigyStatefulDataAuthorityValid(bootstrap.plan.statefulTopology.dataAuthority))) ||
+      bootstrap.plan.isStateful == false ||
+      bootstrap.plan.config.type != ApplicationType::stateful ||
       bootstrap.plan.restartOnFailure)
   {
     return false;
@@ -627,36 +426,6 @@ static bool prodigyContainerRetirementIntentValid(const ProdigyContainerRetireme
   // unordered routing maps, so re-encoding a valid decoded plan can produce
   // a different iteration order. Keep the captured bytes immutable in the
   // journal merge; byte-for-byte re-encoding is not a validity requirement.
-  return true;
-}
-
-static bool prodigyPairedSourceRetirementFenceValid(const ProdigyPairedSourceRetirementFence& fence)
-{
-  if (fence.operationID == 0 || fence.sourceClusterUUID == 0 || fence.targetClusterUUID == 0 ||
-      fence.sourceClusterUUID == fence.targetClusterUUID || fence.sourceDeploymentID == 0 ||
-      fence.targetDeploymentID == 0 || fence.sourceNormalizedPlanSHA256.size() != 64 ||
-      fence.sourceBlobSHA256.size() != 64 || fence.sourceBlobBytes == 0 ||
-      (fence.cohort.empty() && !(fence.hasStatefulScope && fence.catchupTargetCompensation)) ||
-      fence.cohort.size() > prodigyContainerRetirementJournalMaximumEntries ||
-      prodigyIsSHA256HexDigest(fence.sourceNormalizedPlanSHA256) == false ||
-      prodigyIsSHA256HexDigest(fence.sourceBlobSHA256) == false)
-  {
-    return false;
-  }
-  if (fence.hasStatefulScope ?
-      ((!prodigyIsSHA256HexDigest(fence.pairIntentSHA256) || !prodigyIsSHA256HexDigest(fence.dataAuthoritySHA256)) ||
-       fence.cohort.size() > 3 ||
-       (uint16_t(fence.sourceDeploymentID >> 48) != 3 && uint16_t(fence.sourceDeploymentID >> 48) != 4)) :
-      (fence.catchupTargetCompensation || fence.shardGroup != 0 || !fence.pairIntentSHA256.empty() || !fence.dataAuthoritySHA256.empty()))
-    return false;
-  uint128_t previousUUID = 0;
-  for (const auto& member : fence.cohort)
-  {
-    if (member.containerUUID == 0 || member.machineUUID == 0 || member.intentGeneration == 0 ||
-        member.intentGeneration == UINT64_MAX || (previousUUID != 0 && member.containerUUID <= previousUUID))
-      return false;
-    previousUUID = member.containerUUID;
-  }
   return true;
 }
 
@@ -832,81 +601,11 @@ static const ProdigyContainerRetirementIntent *prodigyFindContainerRetirementInt
 static const ProdigyHotRetainedHandoff *prodigyFindHotRetainedHandoffInValidatedJournal(
     const ProdigyContainerRetirementJournal& journal, uint128_t operationUUID);
 
-static inline bool prodigyPairedSourceRetirementFenceMatchesRequest(const ProdigyPairedSourceRetirementFence& fence,
-    const ProdigyPairedSourceRetirementRequest& request)
-{
-  return prodigyPairedSourceRetirementRequestValid(request) && fence.operationID == request.operationID &&
-      fence.sourceClusterUUID == request.sourceClusterUUID && fence.targetClusterUUID == request.targetClusterUUID &&
-      fence.sourceDeploymentID == request.sourceDeploymentID && fence.targetDeploymentID == request.targetDeploymentID &&
-      fence.sourceNormalizedPlanSHA256 == request.sourceNormalizedPlanSHA256 && fence.sourceBlobSHA256 == request.sourceBlobSHA256 &&
-      fence.sourceBlobBytes == request.sourceBlobBytes && fence.catchupTargetCompensation == request.catchupTargetCompensation &&
-      (request.version != 2 || (fence.hasStatefulScope && fence.shardGroup == request.shardGroup &&
-       fence.pairIntentSHA256 == request.pairIntentSHA256 && fence.dataAuthoritySHA256 == request.dataAuthoritySHA256));
-}
-
-// Call only after journal validation.  Fences are sorted by operation ID;
-// source-deployment lookup is a bounded linear scan because deployment IDs
-// deliberately have no ordering relationship to random operation IDs.
-static const ProdigyPairedSourceRetirementFence *prodigyFindPairedSourceRetirementFenceByOperationInValidatedJournal(
-    const ProdigyContainerRetirementJournal& journal, uint128_t operationID)
-{
-  if (operationID == 0) return nullptr;
-  uint32_t low = 0, high = uint32_t(journal.pairedSourceFences.size());
-  while (low < high)
-  {
-    const uint32_t middle = low + (high - low) / 2;
-    if (journal.pairedSourceFences[middle].operationID < operationID) low = middle + 1;
-    else high = middle;
-  }
-  return low < journal.pairedSourceFences.size() && journal.pairedSourceFences[low].operationID == operationID
-             ? &journal.pairedSourceFences[low] : nullptr;
-}
-
-static const ProdigyPairedSourceRetirementFence *prodigyFindPairedSourceRetirementFenceByDeploymentInValidatedJournal(
-    const ProdigyContainerRetirementJournal& journal, uint64_t sourceDeploymentID)
-{
-  if (sourceDeploymentID == 0) return nullptr;
-  for (const auto& fence : journal.pairedSourceFences)
-    if (fence.sourceDeploymentID == sourceDeploymentID) return &fence;
-  return nullptr;
-}
-
-static inline bool prodigyPairedCatchupCompensationFencedInValidatedJournal(const ProdigyContainerRetirementJournal& journal,
-    uint64_t deploymentID, uint32_t shardGroup, uint128_t operationID)
-{
-  const auto *fence = prodigyFindPairedSourceRetirementFenceByOperationInValidatedJournal(journal, operationID);
-  return fence && fence->hasStatefulScope && fence->catchupTargetCompensation &&
-      fence->sourceDeploymentID == deploymentID && fence->shardGroup == shardGroup;
-}
-
-static inline bool prodigyPairedSourceRetirementFenceTerminalInValidatedJournal(const ProdigyContainerRetirementJournal& journal,
-    const ProdigyPairedSourceRetirementFence& fence)
-{
-  return std::all_of(fence.cohort.begin(), fence.cohort.end(), [&](const auto& member) {
-    const auto *intent = prodigyFindContainerRetirementIntentInValidatedJournal(journal, member.containerUUID);
-    return intent && intent->pairedOperationID == fence.operationID && intent->killAcked;
-  });
-}
-
-static const ProdigyPairedSourceRetirementFence *prodigyFindPairedSourceRetirementFenceByOperation(
-    const ProdigyContainerRetirementJournal& journal, uint128_t operationID)
-{
-  return prodigyValidateContainerRetirementJournal(journal)
-             ? prodigyFindPairedSourceRetirementFenceByOperationInValidatedJournal(journal, operationID) : nullptr;
-}
-
-static const ProdigyPairedSourceRetirementFence *prodigyFindPairedSourceRetirementFenceByDeployment(
-    const ProdigyContainerRetirementJournal& journal, uint64_t sourceDeploymentID)
-{
-  return prodigyValidateContainerRetirementJournal(journal)
-             ? prodigyFindPairedSourceRetirementFenceByDeploymentInValidatedJournal(journal, sourceDeploymentID) : nullptr;
-}
-
 static bool prodigyValidateContainerRetirementJournal(const ProdigyContainerRetirementJournal& journal)
 {
   if (!prodigyContainerRetirementJournalVersionSupported(
           journal.version, ProdigyContainerRetirementJournal::hotRetainedVersion) ||
-      (journal.intents.empty() && journal.pairedSourceFences.empty() && journal.hotRetainedHandoffs.empty()) ||
+      (journal.intents.empty() && journal.hotRetainedHandoffs.empty()) ||
       journal.intents.size() > prodigyContainerRetirementJournalMaximumEntries)
   {
     return false;
@@ -914,17 +613,12 @@ static bool prodigyValidateContainerRetirementJournal(const ProdigyContainerReti
 
   uint128_t previousUUID = 0;
   uint64_t totalBootstrapBytes = 0;
-  uint32_t pairedIntentCount = 0;
   for (const ProdigyContainerRetirementIntent& intent : journal.intents)
   {
     if ((journal.version < ProdigyContainerRetirementJournal::qualificationVersion &&
          (intent.kind == ProdigyContainerRetirementKind::qualificationStatefulCancellation || intent.qualificationOperationUUID || !intent.qualificationPlacementSHA256.empty())) ||
         (journal.version == ProdigyContainerRetirementJournal::legacyVersion &&
-         (intent.kind != ProdigyContainerRetirementKind::statefulTopology || intent.pairedOperationID != 0 ||
-          intent.pairedSourceClusterUUID != 0 || intent.pairedTargetClusterUUID != 0 ||
-          intent.pairedTargetDeploymentID != 0)) ||
-        (journal.version < ProdigyContainerRetirementJournal::statefulVersion &&
-         intent.kind == ProdigyContainerRetirementKind::statefulPairedMigration) ||
+         intent.kind != ProdigyContainerRetirementKind::statefulTopology) ||
         prodigyContainerRetirementIntentValid(intent) == false ||
         (previousUUID != 0 && intent.containerUUID <= previousUUID) ||
         intent.bootstrap.size() > prodigyContainerRetirementJournalMaximumPayloadBytes - totalBootstrapBytes)
@@ -933,64 +627,12 @@ static bool prodigyValidateContainerRetirementJournal(const ProdigyContainerReti
     }
     totalBootstrapBytes += intent.bootstrap.size();
     previousUUID = intent.containerUUID;
-    pairedIntentCount += prodigyContainerRetirementIsPaired(intent.kind);
   }
   if (journal.version < ProdigyContainerRetirementJournal::currentVersion)
-    return journal.pairedSourceFences.empty() && journal.hotRetainedHandoffs.empty() && journal.hotRetainedCancellations.empty();
+    return journal.hotRetainedHandoffs.empty() && journal.hotRetainedCancellations.empty();
   if ((journal.version < ProdigyContainerRetirementJournal::legacyHotRetainedVersion && !journal.hotRetainedHandoffs.empty()) ||
       ((journal.version == ProdigyContainerRetirementJournal::hotRetainedVersion) != !journal.hotRetainedCancellations.empty()) ||
       journal.hotRetainedCancellations.size() > journal.hotRetainedHandoffs.size()) return false;
-  if (journal.pairedSourceFences.size() > prodigyContainerRetirementJournalMaximumEntries ||
-      (pairedIntentCount != 0 && journal.pairedSourceFences.empty())) return false;
-  uint128_t previousOperationID = 0;
-  uint32_t cohortCount = 0;
-  for (const auto& fence : journal.pairedSourceFences)
-  {
-    if (!prodigyPairedSourceRetirementFenceValid(fence) ||
-        (journal.version < ProdigyContainerRetirementJournal::statefulVersion && fence.hasStatefulScope) ||
-        (previousOperationID != 0 && fence.operationID <= previousOperationID) ||
-        fence.cohort.size() > prodigyContainerRetirementJournalMaximumEntries - cohortCount) return false;
-    // Legacy stateless fences own a whole deployment. Only explicit stateful
-    // scopes may coexist for disjoint shards (or later ownership operations).
-    for (const auto& prior : journal.pairedSourceFences) {
-      if (prior.operationID >= fence.operationID) break;
-      if (prior.sourceDeploymentID == fence.sourceDeploymentID &&
-          (!prior.hasStatefulScope || !fence.hasStatefulScope)) return false;
-    }
-    for (const auto& member : fence.cohort)
-    {
-      const auto *intent = prodigyFindContainerRetirementIntentInValidatedJournal(journal, member.containerUUID);
-      if (intent == nullptr || !prodigyContainerRetirementIsPaired(intent->kind) ||
-          intent->machineUUID != member.machineUUID || intent->intentGeneration != member.intentGeneration ||
-          intent->deploymentID != fence.sourceDeploymentID || intent->pairedOperationID != fence.operationID ||
-          intent->pairedSourceClusterUUID != fence.sourceClusterUUID ||
-          intent->pairedTargetClusterUUID != fence.targetClusterUUID ||
-          intent->pairedTargetDeploymentID != fence.targetDeploymentID ||
-          (fence.hasStatefulScope && intent->kind != ProdigyContainerRetirementKind::statefulPairedMigration)) return false;
-      if (fence.hasStatefulScope && !intent->killAcked) {
-        NeuronContainerBootstrap bootstrap; String bytes, digest;
-        if (!BitseryEngine::deserializeSafe(intent->bootstrap, bootstrap) ||
-            bootstrap.plan.shardGroup != fence.shardGroup ||
-            bootstrap.plan.config.containerBlobSHA256 != fence.sourceBlobSHA256 ||
-            bootstrap.plan.config.containerBlobBytes != fence.sourceBlobBytes ||
-            !BitseryEngine::serialize(bytes, bootstrap.plan.statefulTopology.dataAuthority) ||
-            !prodigyComputeSHA256Hex(bytes, digest) || digest != fence.dataAuthoritySHA256 ||
-            (fence.catchupTargetCompensation &&
-             (bootstrap.plan.statefulTopology.dataAuthority.mode != StatefulDataAuthorityMode::catchupOnly ||
-              bootstrap.plan.statefulTopology.dataAuthority.localClusterUUID != fence.sourceClusterUUID ||
-              bootstrap.plan.statefulTopology.dataAuthority.targetClusterUUID != fence.sourceClusterUUID))) return false;
-      }
-    }
-    cohortCount += uint32_t(fence.cohort.size());
-    previousOperationID = fence.operationID;
-  }
-  if (cohortCount != pairedIntentCount) return false;
-  for (const auto& intent : journal.intents)
-  {
-    if (!prodigyContainerRetirementIsPaired(intent.kind)) continue;
-    const auto *fence = prodigyFindPairedSourceRetirementFenceByOperationInValidatedJournal(journal, intent.pairedOperationID);
-    if (fence == nullptr || fence->sourceDeploymentID != intent.deploymentID) return false;
-  }
   uint128_t previousCancellation = 0;
   for (const auto& release : journal.hotRetainedCancellations) {
     if (!release.operationUUID || release.operationUUID <= previousCancellation) return false;
@@ -1216,13 +858,6 @@ static bool prodigyMergeContainerRetirementJournal(
     }
   }
 
-  for (const auto& oldFence : current.pairedSourceFences)
-  {
-    const auto *newFence = prodigyFindPairedSourceRetirementFenceByOperationInValidatedJournal(
-        incoming, oldFence.operationID);
-    if (newFence == nullptr || oldFence.sameIdentity(*newFence) == false) return false;
-  }
-
   for (const auto& oldHandoff : current.hotRetainedHandoffs)
   {
     const auto *newHandoff = prodigyFindHotRetainedHandoffInValidatedJournal(incoming, oldHandoff.operationUUID);
@@ -1243,7 +878,7 @@ static bool prodigyMergeContainerRetirementJournal(
 static bool prodigyUpsertHotRetainedHandoff(ProdigyContainerRetirementJournal& journal,
     const ProdigyHotRetainedHandoff& handoff)
 {
-  const bool emptyJournal = journal.intents.empty() && journal.pairedSourceFences.empty() && journal.hotRetainedHandoffs.empty();
+  const bool emptyJournal = journal.intents.empty() && journal.hotRetainedHandoffs.empty();
   if ((!emptyJournal && !prodigyValidateContainerRetirementJournal(journal)) || !prodigyHotRetainedHandoffValid(handoff)) return false;
   const ProdigyContainerRetirementJournal current = journal;
   ProdigyContainerRetirementJournal candidate = journal;
@@ -1355,28 +990,16 @@ static bool prodigyWriteContainerRetirementJournalCarrier(
          prodigyParseContainerRetirementJournalCarrier(carrier, checked);
 }
 
+// A source-retired serving authority was the retired cross-cluster paired
+// stateful migration's tombstone. It needed a paired source-retirement fence,
+// which no single-cluster journal can carry, so such state fails closed.
 static inline bool prodigyStatefulRetirementTombstonesWitnessed(const ProdigyMasterAuthorityRuntimeState& state)
 {
   ProdigyContainerRetirementJournal journal;
   auto carrier = state.taskExecutions.find(prodigyContainerRetirementJournalExecutionID);
   if (carrier != state.taskExecutions.end() && !prodigyParseContainerRetirementJournalCarrier(carrier->second, journal)) return false;
-  for (const auto& authority : state.statefulServingAuthorities) {
-    if (!authority.sourceRetired) continue;
-    const auto *fence = prodigyFindPairedSourceRetirementFenceByOperationInValidatedJournal(journal, authority.dataAuthority.operationUUID);
-    if (!fence || fence->sourceDeploymentID != authority.deploymentID ||
-        (fence->hasStatefulScope && (fence->shardGroup != authority.dataAuthority.shardGroup ||
-         fence->pairIntentSHA256 != authority.pairIntentSHA256 ||
-         (fence->catchupTargetCompensation != (authority.dataAuthority.mode == StatefulDataAuthorityMode::catchupOnly)))) ||
-        !std::all_of(fence->cohort.begin(), fence->cohort.end(), [&](const auto& member) {
-          const auto *intent = prodigyFindContainerRetirementIntentInValidatedJournal(journal, member.containerUUID);
-          return intent && intent->kind == ProdigyContainerRetirementKind::statefulPairedMigration && intent->killAcked;
-        })) return false;
-    if (fence->hasStatefulScope) {
-      String bytes, digest; auto data = authority.dataAuthority;
-      if (!BitseryEngine::serialize(bytes, data) || !prodigyComputeSHA256Hex(bytes, digest) || digest != fence->dataAuthoritySHA256) return false;
-    }
-  }
-  return true;
+  return std::none_of(state.statefulServingAuthorities.begin(), state.statefulServingAuthorities.end(),
+      [](const auto& authority) { return authority.sourceRetired; });
 }
 
 static bool prodigyStoreContainerRetirementJournalCarrier(

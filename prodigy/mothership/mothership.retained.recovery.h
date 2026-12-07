@@ -201,7 +201,6 @@ static inline bool mothershipInitialSeedRuntimeRepairSnapshotValid(
       !r.deferredStatefulScaleIntents.empty() || !r.materializedStatefulRecoveryOperations.empty() ||
       !r.materializedStatefulRecoveryRetries.empty() || !r.retainedStatefulRearmProofs.empty() ||
       !r.taskExecutions.empty() ||
-      !r.statelessDeploymentAdmissions.empty() || !r.statelessDeploymentRetirements.empty() ||
       r.statefulServingAuthorities.size()!=1 || b.gateways.size()!=6 ||
       r.crossClusterMasqueGatewayAuthorities.size()!=b.gateways.size()) return false;
   auto plan=a.deploymentPlans.find(b.deploymentID);

@@ -3727,7 +3727,6 @@ private:
     Ring::queueCancelTimeout(&autoscaleTimer);
   }
 
-  bool statelessRetirementCompletionPending = false;
   bool hotRetainedCompletionPending = false;
 
   bool setDeploymentRunning(void)
@@ -3761,14 +3760,6 @@ private:
       return false;
     }
     hotRetainedCompletionPending = false;
-    if (!thisBrain->prepareStatelessDeploymentRetirement(this))
-    {
-      statelessRetirementCompletionPending = true;
-      thisBrain->pushSpinApplicationProgressToMothership(
-          this, "waiting for durable stateless predecessor retirement authority"_ctv);
-      return false;
-    }
-    statelessRetirementCompletionPending = false;
     materializedStatefulRecoveryOwnsTransition = false;
     materializedStatefulRecoveryHealthFailed = false;
     state = DeploymentState::running;
@@ -3792,7 +3783,7 @@ private:
       {
         thisBrain->releaseRoutableResourceLeasesForDeployment(previous->plan.config.deploymentID());
         thisBrain->queueBrainReplication(BrainTopic::cullDeployment, previous->plan.config.deploymentID());
-        thisBrain->cleanupStatelessRetiredArtifact(previous->plan.config.deploymentID());
+        ContainerStore::destroy(previous->plan.config.deploymentID());
       }
 
       delete previous;
@@ -7642,13 +7633,6 @@ public:
   void resumeHotRetainedCompletion()
   {
     if (!hotRetainedCompletionPending || state == DeploymentState::failed ||
-        nDeployed() < nTarget() || nHealthy() < nTarget()) return;
-    if (setDeploymentRunning()) thisBrain->spinApplicationFin(this);
-  }
-
-  void resumeStatelessRetirementCompletion()
-  {
-    if (!statelessRetirementCompletionPending || state == DeploymentState::failed ||
         nDeployed() < nTarget() || nHealthy() < nTarget()) return;
     if (setDeploymentRunning()) thisBrain->spinApplicationFin(this);
   }

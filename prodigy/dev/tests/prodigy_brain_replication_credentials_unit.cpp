@@ -34840,8 +34840,7 @@ static void testLateStatefulHealthResumesRecoveredDeployment(TestSuite& suite)
                    brain.containerRetirementAuthorityAcknowledged() &&
                    brain.finalizePersistedNeuronInventoryRecovery() &&
                    brain.reconcileContainerRetirements() &&
-                   brain.deploymentDNSReady(deployment.plan.config.deploymentID()) &&
-                   brain.statelessDeploymentRecoveryLaunchAllowed(&deployment),
+                   brain.deploymentDNSReady(deployment.plan.config.deploymentID()),
                "late_stateful_health_recovery_guards_satisfied");
   brain.recoverDeploymentsAfterNeuronState();
   suite.expect(deployment.state == DeploymentState::none,
@@ -44181,9 +44180,6 @@ static void testUpgradeAdmissionIncompleteReportReplies(TestSuite& suite)
 #include <prodigy/dev/tests/stateful_serving_launch_tests.h>
 #include <prodigy/dev/tests/stateful_serving_resource_tests.h>
 #include <prodigy/dev/tests/deployment_identity_tests.h>
-#include <prodigy/dev/tests/stateless_admission_tests.h>
-#include <prodigy/dev/tests/stateless_admission_behavior_tests.h>
-#include <prodigy/dev/tests/stateless_source_retirement_tests.h>
 
 // Exercise the real initial-bootstrap serving owner, including the interval
 // between sealing a launch and its replicated authority acknowledgement.
@@ -45725,12 +45721,6 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     leftServing.runtimeState.statefulServingAuthorities[0].targetConfig.capabilities.insert(11);
     rightServing.runtimeState.statefulServingAuthorities[0].targetConfig.capabilities.insert(11);
     rightServing.runtimeState.statefulServingAuthorities[0].targetConfig.capabilities.insert(22);
-    leftServing.statelessAdmissionPlans.resize(1);
-    rightServing.statelessAdmissionPlans.resize(1);
-    leftServing.statelessAdmissionPlans[0].config.capabilities.insert(22);
-    leftServing.statelessAdmissionPlans[0].config.capabilities.insert(11);
-    rightServing.statelessAdmissionPlans[0].config.capabilities.insert(11);
-    rightServing.statelessAdmissionPlans[0].config.capabilities.insert(22);
     String leftServingMaps = {}, rightServingMaps = {};
     Brain::appendCanonicalElectionFrontierMaps(leftServingMaps, leftServing);
     Brain::appendCanonicalElectionFrontierMaps(rightServingMaps, rightServing);
@@ -45745,7 +45735,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
       };
       suite.expect(frontierContains("serving/0/subscriptions") && frontierContains("serving/0/advertisement-pairings") &&
                    frontierContains("serving/0/credential/0/metadata") && frontierContains("serving/0/capabilities") &&
-                   frontierContains("stateful-authority/0/capabilities") && frontierContains("stateless-admission/0/capabilities"),
+                   frontierContains("stateful-authority/0/capabilities"),
                    "authority_election_frontier_tags_spell_decimal_indices");
       ProdigyMasterAuthorityStateTransition twoServing = leftServing;
       twoServing.servingRuntimeStates.push_back(twoServing.servingRuntimeStates[0]);
@@ -49829,216 +49819,6 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
   thisNeuron = previousNeuron;
 }
 
-// A successor may not cull an admitted predecessor before the retirement
-// authority has been durably acknowledged by the commissioned peer cohort.
-struct ProdigyDeploymentTargetTestAccess {
-  static void complete(ApplicationDeployment& deployment) { deployment.setDeploymentRunning(); }
-  static bool pending(const ApplicationDeployment& deployment) { return deployment.statelessRetirementCompletionPending; }
-  static void healthySuccessor(ApplicationDeployment& deployment) {
-    deployment.nTargetBase = 1;
-    deployment.nDeployedBase = 1;
-    deployment.nHealthyBase = 1;
-  }
-};
-
-static void testStatelessRetirementWaitsForAuthorityAcknowledgement(TestSuite& suite)
-{
-  ScopedAsyncMothershipRing scopedRing = {};
-  StreamingTestBrain brain = {};
-  NoopBrainIaaS iaas = {};
-  TestNeuron neuron = {};
-  neuron.uuid = uint128_t(0x7180001);
-  NeuronBase *savedNeuron = thisNeuron;
-  BrainBase *savedBrain = thisBrain;
-  thisNeuron = &neuron;
-  thisBrain = &brain;
-  brain.iaas = &iaas;
-  brain.weAreMaster = true;
-  brain.noMasterYet = false;
-  brain.nBrains = 1;
-  brain.brainConfig.clusterUUID = uint128_t(0x7180003);
-  brain.boottimens = 0x7180004;
-  brain.authoritativeTopology.version = 1;
-  ClusterMachine local = {};
-  local.isBrain = true;
-  local.uuid = brain.selfBrainUUID();
-  brain.authoritativeTopology.machines.push_back(local);
-  brain.hasAuthoritativeTopology = true;
-  BrainView peer = {};
-  if (!suite.require(addStatelessAdmissionBehaviorAuthenticatedPeer(
-          suite, brain, peer, uint128_t(0x7180005), 0x7180006),
-          "stateless_retirement_authenticated_peer")) {
-    thisBrain = savedBrain; thisNeuron = savedNeuron; return;
-  }
-  peer.statelessDeploymentRetirementCapabilityAcknowledged = false;
-
-  DeploymentPlan oldPlan = statelessAdmissionBehaviorPlan(61'999, 21);
-  String blob = "retirement-regression-artifact"_ctv;
-  oldPlan.config.containerBlobBytes = blob.size();
-  String failure = {};
-  (void)prodigyComputeSHA256Hex(blob, oldPlan.config.containerBlobSHA256, &failure);
-  DeploymentPlan newPlan = oldPlan;
-  newPlan.config.versionID = 22;
-  const uint64_t oldID = oldPlan.config.deploymentID();
-  String oldPath = ContainerStore::pathForContainerImage(oldID);
-  const bool directoryReady =
-      (Filesystem::createDirectoryAt(-1, "/containers"_ctv, 0755) >= 0 || errno == EEXIST) &&
-      (Filesystem::createDirectoryAt(-1, "/containers/store"_ctv, 0755) >= 0 || errno == EEXIST);
-  if (!suite.require(directoryReady && access(oldPath.c_str(), F_OK) != 0,
-                     "stateless_retirement_fixture_store_available")) {
-    thisBrain = savedBrain; thisNeuron = savedNeuron; return;
-  }
-  if (!suite.require(Filesystem::openWriteAtClose(-1, oldPath, blob) == int(blob.size()),
-                     "stateless_retirement_fixture_blob_written")) {
-    thisBrain = savedBrain; thisNeuron = savedNeuron; return;
-  }
-
-  ProdigyStatelessDeploymentAdmission admission = {};
-  admission.operationID = uint128_t(0x7180002);
-  admission.clusterUUID = uint128_t(0x7180003);
-  admission.deploymentID = oldID;
-  admission.applicationID = oldPlan.config.applicationID;
-  admission.versionID = oldPlan.config.versionID;
-  admission.artifactSHA256 = oldPlan.config.containerBlobSHA256;
-  admission.artifactBytes = blob.size();
-  admission.requestPlanSHA256 = admission.artifactSHA256;
-  String encodedPlan = {};
-  BitseryEngine::serialize(encodedPlan, oldPlan);
-  (void)prodigyComputeSHA256Hex(encodedPlan, admission.normalizedPlanSHA256, &failure);
-  admission.acceptedAuthorityGeneration = 1;
-  admission.acceptedMasterUUID = neuron.uuid;
-  admission.acceptedMasterBootNs = 1;
-  brain.masterAuthorityRuntimeState.generation = 1;
-  brain.masterAuthorityRuntimeStateDurable = true;
-  brain.durableMasterAuthorityRuntimeStateGeneration = 1;
-  brain.masterAuthorityRuntimeState.statelessDeploymentAdmissions.push_back(admission);
-  brain.deploymentPlans.insert_or_assign(oldID, oldPlan);
-  auto *oldDeployment = new ApplicationDeployment();
-  auto *successor = new ApplicationDeployment();
-  oldDeployment->plan = oldPlan;
-  successor->plan = newPlan;
-  ProdigyDeploymentTargetTestAccess::healthySuccessor(*successor);
-  oldDeployment->next = successor;
-  successor->previous = oldDeployment;
-  brain.deployments.insert_or_assign(oldID, oldDeployment);
-  brain.deployments.insert_or_assign(newPlan.config.deploymentID(), successor);
-  brain.deploymentsByApp.insert_or_assign(oldPlan.config.applicationID, successor);
-  const bool validPlan = suite.require(prodigyStatelessDeploymentAdmissionPlanEligible(oldPlan) &&
-      brain.statelessDeploymentAdmissionMatchesPlan(admission, oldPlan),
-      "stateless_retirement_fixture_valid_admitted_plan");
-  const bool capableCohort = suite.require(brain.statelessDeploymentAdmissionPeersCapable() &&
-      !brain.statelessDeploymentRetirementPeersCapable(),
-      "stateless_retirement_fixture_authenticated_mixed_capability_cohort");
-  if (!validPlan || !capableCohort) {
-    (void)unlink(oldPath.c_str());
-    brain.brains.erase(&peer);
-    brain.deployments.clear();
-    brain.deploymentsByApp.clear();
-    delete oldDeployment;
-    successor->previous = nullptr;
-    delete successor;
-    thisBrain = savedBrain; thisNeuron = savedNeuron; return;
-  }
-  ProdigyDeploymentTargetTestAccess::complete(*successor);
-  suite.expect(ProdigyDeploymentTargetTestAccess::pending(*successor) &&
-               brain.masterAuthorityRuntimeState.statelessDeploymentRetirements.empty() &&
-               access(oldPath.c_str(), F_OK) == 0,
-               "stateless_retirement_mixed_capability_holds_completion_and_artifact");
-  peer.statelessDeploymentRetirementCapabilityAcknowledged = true;
-  suite.require(brain.statelessDeploymentRetirementPeersCapable(),
-                "stateless_retirement_fixture_all_peers_capable");
-  ProdigyDeploymentTargetTestAccess::complete(*successor);
-  suite.expect(brain.statelessDeploymentRetired(oldID) &&
-               ProdigyDeploymentTargetTestAccess::pending(*successor) && access(oldPath.c_str(), F_OK) == 0,
-               "stateless_retirement_durable_marker_waits_for_peer_ack");
-  suite.expect(!brain.deploymentReplicationAllowedForPeer(oldID, &peer),
-               "stateless_retirement_marker_fences_old_plan_replication");
-  suite.expect(!brain.statelessDeploymentRecoveryLaunchAllowed(oldDeployment),
-               "stateless_retirement_marker_fences_old_plan_recovery_launch");
-  ApplicationDeployment recoveredSuccessor = {};
-  recoveredSuccessor.plan = newPlan;
-  suite.expect(!brain.prepareStatelessDeploymentRetirement(&recoveredSuccessor),
-               "stateless_retirement_recovered_head_waits_for_ack_without_predecessor");
-  const ProdigyMasterAuthorityRuntimeState recoveredAuthority = brain.masterAuthorityRuntimeState;
-  bytell_hash_map<uint64_t, DeploymentPlan> recoveredPlans;
-  brain.captureAuthoritativeDeploymentPlans(recoveredPlans);
-  String transition, digest;
-  if (suite.require(brain.serializeCurrentMasterAuthorityTransition(transition, digest),
-                    "stateless_retirement_serialize_authority")) {
-    brain.noteMasterAuthorityTransitionSentToPeer(&peer, brain.masterAuthorityRuntimeState, digest);
-    ProdigyMasterAuthorityStateTransitionAck ack = {};
-    ack.generation = brain.masterAuthorityRuntimeState.generation - 1;
-    ack.peerUUID = peer.uuid;
-    ack.peerBootNs = peer.boottimens;
-    ack.transitionDigest = digest;
-    brain.acknowledgeMasterAuthorityTransition(&peer, ack);
-    brain.resumeStatelessDeploymentsAfterAuthorityAcknowledgement();
-    suite.expect(ProdigyDeploymentTargetTestAccess::pending(*successor) && access(oldPath.c_str(), F_OK) == 0,
-                 "stateless_retirement_stale_ack_preserves_artifact");
-    ack.generation = brain.masterAuthorityRuntimeState.generation;
-    brain.acknowledgeMasterAuthorityTransition(&peer, ack);
-    suite.expect(brain.prepareStatelessDeploymentRetirement(&recoveredSuccessor),
-                 "stateless_retirement_recovered_head_accepts_exact_ack");
-    brain.resumeStatelessDeploymentsAfterAuthorityAcknowledgement();
-    suite.expect(!ProdigyDeploymentTargetTestAccess::pending(*successor) && successor->previous == nullptr &&
-                 access(oldPath.c_str(), F_OK) != 0,
-                 "stateless_retirement_exact_ack_releases_completion_and_artifact");
-  }
-
-  bytell_hash_map<uint64_t, DeploymentPlan> snapshotPlans;
-  brain.captureAuthoritativeDeploymentPlans(snapshotPlans);
-  suite.expect(snapshotPlans.contains(oldID), "stateless_retirement_preserves_immutable_admission_plan");
-  {
-    TestBrain restored = {};
-    restored.iaas = &iaas;
-    restored.brainConfig = brain.brainConfig;
-    restored.masterAuthorityRuntimeState = recoveredAuthority;
-    restored.masterAuthorityRuntimeStateDurable = true;
-    restored.durableMasterAuthorityRuntimeStateGeneration = recoveredAuthority.generation;
-    restored.deploymentPlans = recoveredPlans;
-    char socketPath[108] = {};
-    std::snprintf(socketPath, sizeof(socketPath), "/tmp/prodigy-retirement-election-%d.sock", int(getpid()));
-    const char *oldSocket = std::getenv("PRODIGY_MOTHERSHIP_SOCKET");
-    const bool hadSocket = oldSocket != nullptr;
-    const std::string savedSocket = oldSocket ? oldSocket : "";
-    ::setenv("PRODIGY_MOTHERSHIP_SOCKET", socketPath, 1);
-    thisBrain = &restored;
-    const bool elected = restored.selfElectAsMasterForTest("stateless-retirement-restore");
-    suite.expect(elected && !restored.deployments.contains(oldID) &&
-                 restored.deployments.contains(newPlan.config.deploymentID()) &&
-                 restored.deploymentsByApp.contains(newPlan.config.applicationID),
-                 "stateless_retirement_snapshot_election_skips_predecessor_and_keeps_successor");
-    restored.forfeitMasterStatus();
-    if (restored.artifactIO) {
-      suite.expect(quiesceArtifactIOForTest(restored.artifactIO.get()),
-                   "stateless_retirement_restored_artifact_io_quiesces");
-      restored.artifactIO.reset();
-    }
-    while (!restored.deployments.empty()) delete restored.deployments.begin()->second;
-    restored.deployments.clear();
-    restored.deploymentsByApp.clear();
-    ::unlink(socketPath);
-    if (hadSocket) ::setenv("PRODIGY_MOTHERSHIP_SOCKET", savedSocket.c_str(), 1);
-    else ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
-    thisBrain = &brain;
-  }
-  // Cleanup only the test's uniquely named fixture.
-  if (brain.artifactIO) {
-    suite.expect(quiesceArtifactIOForTest(brain.artifactIO.get()),
-                 "stateless_retirement_artifact_io_quiesces");
-    brain.artifactIO.reset();
-  }
-  (void)unlink(oldPath.c_str());
-  brain.brains.erase(&peer);
-  brain.deployments.clear();
-  brain.deploymentsByApp.clear();
-  if (successor->previous != nullptr) delete successor->previous;
-  delete successor;
-  thisBrain = savedBrain;
-  thisNeuron = savedNeuron;
-}
-
-
 static void testAuthorityElectionFrontierRefreshesDurablePeerRevision(TestSuite& suite)
 {
   ScopedRing electionRing;
@@ -51216,14 +50996,6 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
-      only && strcmp(only, "stateless-retirement-authority") == 0)
-  {
-    TestSuite suite;
-    testStatelessRetirementWaitsForAuthorityAcknowledgement(suite);
-    std::fprintf(stderr, "stateless-retirement-authority passed=%d failed=%d\n", suite.passed, suite.failed);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only && strcmp(only, "prestaged-system-artifact") == 0)
   {
     TestSuite suite;
@@ -51317,6 +51089,8 @@ int main(void)
     testContainerRetirementAuthorityQuarantinesDelayedRuntime(suite);
     testContainerRetirementDurability(suite);
     testContainerRetirementPreKill(suite);
+    testReplacementTCPRetirementDesiredContract(suite);
+    testReplacementTCPRetirementSuccessor(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "upgrade-incomplete-report") == 0)
@@ -51351,19 +51125,6 @@ int main(void)
   {
     TestSuite suite;
     testDeploymentIdentityReceipt(suite);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (getenv("PRODIGY_TEST_STATELESS_ADMISSION_ONLY") != nullptr)
-  {
-    TestSuite suite;
-    testStatelessDeploymentAdmissionContract(suite);
-    testStatelessDeploymentAdmissionBehavior(suite);
-    testPairedSourceRetirementWireContract(suite);
-    testReplacementTCPRetirementDesiredContract(suite);
-    testReplacementTCPRetirementSuccessor(suite);
-    testPairedSourceRetirementLaunchFence(suite);
-    testPairedSourceRetirementPrepareGuards(suite);
-    testPairedSourceRetirementDurabilityAndPeerAck(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "designated-handoff-authority") == 0)
@@ -52290,8 +52051,6 @@ int main(void)
   testUpgradeAdmissionObservedCapacityFacts(suite);
   testUpgradeAdmissionTargetBoundStagingCapacity(suite);
   testDeploymentIdentityReceipt(suite);
-  testStatelessDeploymentAdmissionContract(suite);
-  testStatelessDeploymentAdmissionBehavior(suite);
   testReplicationAcceptanceRules(suite);
   testCredentialBundleBuildAndApply(suite);
   testApiCredentialPolicyAvailability(suite);

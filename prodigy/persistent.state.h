@@ -3159,9 +3159,9 @@ public:
 };
 
 // Kept separate from the v1 sidecar so existing pending stateful snapshots
-// retain their exact secret framing.  A v2 descriptor's operation binding is
-// part of the bootstrap identity; omitting it would let a private replay blob
-// be rebound to another paired migration.
+// retain their exact secret framing. Its retired paired-migration binding slot
+// stays positional and must be all zero (see
+// prodigySerializeRetiredPairedMigrationBinding).
 class ProdigyPersistentContainerRetirementBootstrapSecretsV2 {
 public:
   uint128_t containerUUID = 0;
@@ -3173,10 +3173,6 @@ public:
   uint32_t targetEpoch = 0;
   uint64_t intentGeneration = 0;
   ProdigyContainerRetirementKind kind = ProdigyContainerRetirementKind::statefulTopology;
-  uint128_t pairedOperationID = 0;
-  uint128_t pairedSourceClusterUUID = 0;
-  uint128_t pairedTargetClusterUUID = 0;
-  uint64_t pairedTargetDeploymentID = 0;
   String bootstrap;
 
   bool matches(const ProdigyContainerRetirementIntent& intent) const
@@ -3185,10 +3181,7 @@ public:
            applicationID == intent.applicationID && machineUUID == intent.machineUUID &&
            topologyOperationID == intent.topologyOperationID && sourceEpoch == intent.sourceEpoch &&
            targetEpoch == intent.targetEpoch && intentGeneration == intent.intentGeneration &&
-           kind == intent.kind && pairedOperationID == intent.pairedOperationID &&
-           pairedSourceClusterUUID == intent.pairedSourceClusterUUID &&
-           pairedTargetClusterUUID == intent.pairedTargetClusterUUID &&
-           pairedTargetDeploymentID == intent.pairedTargetDeploymentID;
+           kind == intent.kind;
   }
 
   void clear(void)
@@ -3223,10 +3216,7 @@ static void serialize(S&& serializer, ProdigyPersistentContainerRetirementBootst
   serializer.value4b(secrets.targetEpoch);
   serializer.value8b(secrets.intentGeneration);
   serializer.value1b(secrets.kind);
-  serializer.value16b(secrets.pairedOperationID);
-  serializer.value16b(secrets.pairedSourceClusterUUID);
-  serializer.value16b(secrets.pairedTargetClusterUUID);
-  serializer.value8b(secrets.pairedTargetDeploymentID);
+  prodigySerializeRetiredPairedMigrationBinding(serializer);
   serializer.text1b(secrets.bootstrap, prodigyContainerRetirementJournalMaximumBootstrapBytes);
 }
 
@@ -3588,16 +3578,14 @@ static bool prodigyParsePersistentContainerRetirementDescriptor(
       BitseryEngine::deserializeSafe(carrier.fingerprint, journal) == false ||
       !prodigyContainerRetirementJournalVersionSupported(
           journal.version, ProdigyContainerRetirementJournal::hotRetainedVersion) ||
-      (journal.intents.empty() && journal.pairedSourceFences.empty() &&
-       journal.hotRetainedHandoffs.empty()) ||
+      (journal.intents.empty() && journal.hotRetainedHandoffs.empty()) ||
       journal.intents.size() > prodigyContainerRetirementJournalMaximumEntries)
   {
     return false;
   }
   // Public descriptors deliberately omit every bootstrap.  Validate the
-  // complete journal (including v3 paired fences/cohorts) through the single
-  // authoritative validator after converting that omission to terminal form.
-  // This preserves identity checks without accepting a malformed public fence.
+  // complete journal through the single authoritative validator after
+  // converting that omission to terminal form.
   ProdigyContainerRetirementJournal bootstrapOmittedJournal = journal;
   for (auto& intent : bootstrapOmittedJournal.intents)
   {
@@ -4387,10 +4375,6 @@ static inline bool prodigyExtractPersistentBrainSnapshotSecrets(
         retirementSecrets.targetEpoch = intent.targetEpoch;
         retirementSecrets.intentGeneration = intent.intentGeneration;
         retirementSecrets.kind = intent.kind;
-        retirementSecrets.pairedOperationID = intent.pairedOperationID;
-        retirementSecrets.pairedSourceClusterUUID = intent.pairedSourceClusterUUID;
-        retirementSecrets.pairedTargetClusterUUID = intent.pairedTargetClusterUUID;
-        retirementSecrets.pairedTargetDeploymentID = intent.pairedTargetDeploymentID;
         retirementSecrets.bootstrap = std::move(intent.bootstrap);
         secrets.containerRetirementBootstrapSecretsV2.push_back(std::move(retirementSecrets));
       }
@@ -5397,13 +5381,22 @@ private:
       return false;
     }
 
+    prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
     if (!prodigyLoadPersistentStoredRecord(serialized, record) || !record.checkpoint.valid() ||
         (record.checkpoint.slot && !record.state.metricSamples.empty()))
     {
       if (failure)
       {
-        failure->assign("invalid persistent brain snapshot");
+        if (prodigyMasterAuthorityRuntimeStateRetiredStateFailure)
+        {
+          failure->assign(prodigyMasterAuthorityRuntimeStateRetiredStateFailure);
+        }
+        else
+        {
+          failure->assign("invalid persistent brain snapshot");
+        }
       }
+      prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
       return false;
     }
 

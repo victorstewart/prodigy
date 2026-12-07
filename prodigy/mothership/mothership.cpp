@@ -19688,7 +19688,7 @@ REMOTE_RUNTIME
     return true;
   }
 
-  bool testPairCousinTransportDeploymentReady(const MothershipProdigyCluster& cluster,
+  bool cousinTransportDeploymentReady(const MothershipProdigyCluster& cluster,
                                               const ProdigyLocalCousinServicePermission& permission,
                                               DeploymentIdentityReport& report, String& failure)
   {
@@ -19704,144 +19704,6 @@ REMOTE_RUNTIME
         report.authorityGeneration == 0 || report.masterUUID == 0 || report.masterBootNs <= 0)
     {
       failure.assign("COUSIN transport permission does not name an exact wholly healthy live deployment"_ctv);
-      return false;
-    }
-    return true;
-  }
-
-  bool bindTestPairCousinTransport(uint128_t routeUUID,
-                                   const MothershipProdigyCluster& source,
-                                   const MothershipProdigyCluster& target,
-                                   MothershipTestPairBoundaryRecord& record,
-                                   DeploymentIdentityReport& sourceReport,
-                                   DeploymentIdentityReport& targetReport,
-                                   String& failure)
-  {
-    auto& intent = record.cousinTransport;
-    intent = {};
-    {
-      // Release the registry's process-exclusive lock before authenticated
-      // cluster observations, whose target resolution opens the same registry.
-      auto registry = openClusterRegistry();
-      if (!registry.loadUsableCousinRoute(routeUUID, Time::now<TimeResolution::ms>(), intent.route, &failure) ||
-          intent.route.sourceClusterUUID != source.clusterUUID || intent.route.destinationClusterUUID != target.clusterUUID ||
-          !registry.loadCurrentCousinRouteApplyReceipt(routeUUID, CousinRouteHalf::source,
-                                                       intent.sourceApplyReceipt, &failure) ||
-          !registry.loadCurrentCousinRouteApplyReceipt(routeUUID, CousinRouteHalf::destination,
-                                                       intent.destinationApplyReceipt, &failure))
-      {
-        if (failure.empty()) failure.assign("stateless transfer requires an active acknowledged COUSIN route from source to target"_ctv);
-        return false;
-      }
-    }
-    ProdigyLocalCousinServicePermissionResponse sourcePermission = {}, destinationPermission = {};
-    if (!readLocalCousinServicePermission(source, intent.route.sourcePermissionUUID, sourcePermission, failure) ||
-        !readLocalCousinServicePermission(target, intent.route.destinationPermissionUUID, destinationPermission, failure))
-      return false;
-    intent.sourcePermission = sourcePermission.permission;
-    intent.destinationPermission = destinationPermission.permission;
-    if (!testPairCousinTransportDeploymentReady(source, intent.sourcePermission, sourceReport, failure) ||
-        !testPairCousinTransportDeploymentReady(target, intent.destinationPermission, targetReport, failure)) return false;
-    return true;
-  }
-
-  bool testPairCousinTransportReady(const MothershipTestPairBoundaryRecord& record,
-                                    MothershipProdigyCluster& source,
-                                    MothershipProdigyCluster& target,
-                                    String& failure)
-  {
-    if (record.version < 5) return true;
-    if (!MothershipClusterRegistry::testPairCousinTransportIntentValid(record))
-    {
-      failure.assign("stateless transfer COUSIN transport intent is invalid"_ctv);
-      return false;
-    }
-    const auto& expected = record.cousinTransport;
-    CousinRouteRecord route = {};
-    CousinRouteApplyReceipt sourceReceipt = {}, destinationReceipt = {};
-    auto receiptCurrent = [&](const CousinRouteApplyReceipt& observed,
-                              const CousinRouteApplyReceipt& original) {
-      return cousinRouteApplyReceiptMatchesCurrentRoute(observed, route) &&
-             observed.localHalf == original.localHalf &&
-             observed.authorizationSHA256 == original.authorizationSHA256 &&
-             observed.localClusterUUID == original.localClusterUUID &&
-             observed.localRuntimeRevision >= original.localRuntimeRevision;
-    };
-    {
-      auto registry = openClusterRegistry();
-      if (!registry.loadUsableCousinRoute(expected.route.routeUUID, Time::now<TimeResolution::ms>(), route, &failure) ||
-          route.priorOperationUUIDs != expected.route.priorOperationUUIDs ||
-          !cousinRouteExactMatches(route, expected.route) ||
-          !registry.loadCurrentCousinRouteApplyReceipt(route.routeUUID, CousinRouteHalf::source, sourceReceipt, &failure) ||
-          !registry.loadCurrentCousinRouteApplyReceipt(route.routeUUID, CousinRouteHalf::destination, destinationReceipt, &failure) ||
-          !receiptCurrent(sourceReceipt, expected.sourceApplyReceipt) ||
-          !receiptCurrent(destinationReceipt, expected.destinationApplyReceipt))
-      {
-        if (failure.empty()) failure.assign("stateless transfer COUSIN route or durable receipt changed"_ctv);
-        return false;
-      }
-    }
-    ProdigyLocalCousinServicePermissionResponse sourcePermission = {}, destinationPermission = {};
-    if (!readLocalCousinServicePermission(source, route.sourcePermissionUUID, sourcePermission, failure) ||
-        !readLocalCousinServicePermission(target, route.destinationPermissionUUID, destinationPermission, failure) ||
-        !prodigyLocalCousinServicePermissionEqual(sourcePermission.permission, expected.sourcePermission) ||
-        !prodigyLocalCousinServicePermissionEqual(destinationPermission.permission, expected.destinationPermission))
-    {
-      if (failure.empty()) failure.assign("stateless transfer COUSIN permission changed or is no longer qualified"_ctv);
-      return false;
-    }
-    DeploymentIdentityReport sourceDeployment = {}, destinationDeployment = {};
-    if (!testPairCousinTransportDeploymentReady(source, expected.sourcePermission, sourceDeployment, failure) ||
-        !testPairCousinTransportDeploymentReady(target, expected.destinationPermission, destinationDeployment, failure)) return false;
-    ProdigyCousinRouteResponse sourceResponse = {}, destinationResponse = {};
-    if (!observeCousinRouteSide(source, route, CousinRouteHalf::source, sourceResponse, failure) ||
-        !observeCousinRouteSide(target, route, CousinRouteHalf::destination, destinationResponse, failure) ||
-        !sourceResponse.found || !sourceResponse.qualified || !destinationResponse.found || !destinationResponse.qualified ||
-        sourceResponse.route.priorOperationUUIDs != route.priorOperationUUIDs ||
-        destinationResponse.route.priorOperationUUIDs != route.priorOperationUUIDs ||
-        !cousinRouteExactMatches(sourceResponse.route, route) || !cousinRouteExactMatches(destinationResponse.route, route) ||
-        !receiptCurrent(sourceResponse.applyReceipt, expected.sourceApplyReceipt) ||
-        !receiptCurrent(destinationResponse.applyReceipt, expected.destinationApplyReceipt))
-    {
-      if (failure.empty()) failure.assign("stateless transfer COUSIN route is not freshly qualified on both clusters"_ctv);
-      return false;
-    }
-    return true;
-  }
-
-  bool testPairDeploymentReady(const MothershipProdigyCluster& cluster, uint64_t deploymentID,
-                               uint32_t machineIndex, const String& vip, uint16_t port,
-                               DeploymentIdentityReport& report, String& failure)
-  {
-    if (cluster.deploymentMode != MothershipClusterDeploymentMode::test || cluster.test.enableFakeIpv4Boundary ||
-        cluster.nBrains != 3 || cluster.test.machineCount != 3 || machineIndex == 0 || machineIndex > 3)
-    {
-      failure.assign("pair endpoint qualification requires independent three-Brain test clusters without fake boundaries"_ctv);
-      return false;
-    }
-    String expectedAddress = {}, private6 = {}, public6 = {};
-    mothershipVirtualDatacenterMachineAddresses(machineIndex, cluster.datacenterFragment, false,
-                                                expectedAddress, private6, public6);
-    uint128_t expectedMachine = 0;
-    for (const ClusterMachine& machine : cluster.topology.machines)
-    {
-      bool matches = false;
-      for (const ClusterMachineAddress& address : machine.addresses.privateAddresses)
-        if (address.address == expectedAddress) matches = true;
-      if (matches)
-      {
-        if (expectedMachine != 0) { failure.assign("ambiguous test machine identity"_ctv); return false; }
-        expectedMachine = machine.uuid;
-      }
-    }
-    if (expectedMachine == 0) { failure.assign("test machine identity is unavailable"_ctv); return false; }
-    if (!readDeploymentIdentity(cluster, deploymentID, report, failure)) return false;
-    if (!report.profileEligible || report.observedEndpointIPv4 != vip || report.observedEndpointPort != port ||
-        report.observedEndpointMachineUUID != expectedMachine ||
-        report.nTarget != 1 || report.nHealthy != report.nTarget || report.nDeployed != report.nTarget ||
-        !prodigyIsSHA256HexDigest(report.canonicalPlanSHA256) || !prodigyIsSHA256HexDigest(report.containerBlobSHA256))
-    {
-      failure.assign("pair endpoint deployment is not the exact healthy single-machine stateless TCP profile"_ctv);
       return false;
     }
     return true;
@@ -19996,8 +19858,8 @@ REMOTE_RUNTIME
       return false;
     }
     DeploymentIdentityReport sourceTransport = {}, targetTransport = {};
-    if (!testPairCousinTransportDeploymentReady(source, expected.sourcePermission, sourceTransport, failure) ||
-        !testPairCousinTransportDeploymentReady(target, expected.destinationPermission, targetTransport, failure)) return false;
+    if (!cousinTransportDeploymentReady(source, expected.sourcePermission, sourceTransport, failure) ||
+        !cousinTransportDeploymentReady(target, expected.destinationPermission, targetTransport, failure)) return false;
     ProdigyCousinRouteResponse sourceResponse = {}, targetResponse = {};
     if (!observeCousinRouteSide(source, route, CousinRouteHalf::source, sourceResponse, failure) ||
         !observeCousinRouteSide(target, route, CousinRouteHalf::destination, targetResponse, failure) ||
@@ -22791,8 +22653,8 @@ LOCAL_RUNTIME
       {
         intent.sourcePermission = sourcePermission.permission;
         intent.destinationPermission = targetPermission.permission;
-        valid = testPairCousinTransportDeploymentReady(source, intent.sourcePermission, sourceTransport, failure) &&
-            testPairCousinTransportDeploymentReady(target, intent.destinationPermission, targetTransport, failure) &&
+        valid = cousinTransportDeploymentReady(source, intent.sourcePermission, sourceTransport, failure) &&
+            cousinTransportDeploymentReady(target, intent.destinationPermission, targetTransport, failure) &&
             productionWorkloadIdentity(source, sourceDeploymentID, intent.sourceWorkload, sourceWorkload, failure) &&
             productionWorkloadIdentity(target, targetDeploymentID, intent.targetWorkload, targetWorkload, failure);
         if (valid)
@@ -24060,516 +23922,16 @@ LOCAL_RUNTIME
     if (!valid) exit(EXIT_FAILURE);
   }
 
-  bool testPairWholeDestinationReady(const MothershipTestPairBoundaryRecord& record,
-                                     const MothershipProdigyCluster& target, String& failure)
-  {
-    // Each call obtains current observations through the authenticated target
-    // control connection. A prior healthy report is never stored as permission
-    // to select traffic or request source retirement.
-    ClusterStatusReport clusterReport = {};
-    DeploymentIdentityReport deploymentReport = {};
-    DeploymentIdentityReport cousinTransportReport = {};
-    MothershipProdigyCluster source = {};
-    if (record.version >= 5)
-    {
-      {
-        auto registry = openClusterRegistry();
-        if (!registry.getClusterByIdentity(record.boundary.sourceClusterUUID, source, &failure)) return false;
-      }
-      MothershipProdigyCluster targetCopy = target;
-      if (!testPairCousinTransportReady(record, source, targetCopy, failure) ||
-          !readDeploymentIdentity(target, record.cousinTransport.destinationPermission.localDeploymentID,
-                                  cousinTransportReport, failure)) return false;
-    }
-    return readManagedClusterStatus(target, clusterReport, failure) &&
-           readDeploymentIdentity(target, record.targetDeploymentID, deploymentReport, failure) &&
-           MothershipClusterRegistry::testPairWholeDestinationReady(
-               record, clusterReport, deploymentReport, &failure,
-               record.version >= 5 ? &cousinTransportReport : nullptr);
-  }
-
-  bool runTestPairProvider(const MothershipTestPairBoundaryRecord& record, const char *action,
-                           const Vector<String>& extra, String& failure,
-                           MothershipVirtualDatacenterPairDrainObservation *observation = nullptr,
-                           MothershipVirtualDatacenterPairGuestResetFence *resetFence = nullptr,
-                           String *completedBootID = nullptr)
-  {
-    const auto& d = record.boundary;
-    if (!mothershipVirtualDatacenterPairBoundaryDescriptorValid(d, &failure)) return false;
-    Vector<String> args = {};
-    args.emplace_back(std::strcmp(action, "prepare") == 0 ? "--pair-launch" : "--pair-action");
-    if (std::strcmp(action, "prepare") != 0) args.emplace_back(action);
-    String directory = {}; directory.snprintf<"{}/{}"_ctv>(String(mothershipVirtualDatacenterPairBoundaryRoot), d.operationID);
-    args.push_back(directory); args.push_back(d.operationID); args.push_back(d.sourceClusterUUID); args.push_back(d.targetClusterUUID);
-    args.push_back(d.sourceWorkspace); args.push_back(d.sourceRuntimeIdentity);
-    args.emplace_back(); args.back().assignItoa(d.sourceMachineIndex); args.push_back(d.sourceMachinePrivate4);
-    args.push_back(d.targetWorkspace); args.push_back(d.targetRuntimeIdentity);
-    args.emplace_back(); args.back().assignItoa(d.targetMachineIndex); args.push_back(d.targetMachinePrivate4);
-    args.push_back(d.endpointIPv4); args.emplace_back(); args.back().assignItoa(d.endpointPort);
-    for (const String& value : extra) args.push_back(value);
-    if (observation == nullptr && resetFence == nullptr) return mothershipRunVirtualDatacenterProvider(std::move(args), &failure);
-    String output = {};
-    const bool providerSucceeded = mothershipRunVirtualDatacenterProvider(std::move(args), &output, &failure);
-    if (!output.empty()) std::fwrite(output.data(), 1, output.size(), stdout);
-    if (resetFence)
-    {
-      if (providerSucceeded && mothershipVirtualDatacenterParsePairGuestResetObservation(output, d, *resetFence, completedBootID)) return true;
-      if (failure.empty()) failure.assign("guest reset observation is unavailable or does not bind the recorded pair"_ctv);
-      return false;
-    }
-    return providerSucceeded && mothershipVirtualDatacenterParsePairDrainObservation(output, d, *observation, &failure);
-  }
-
-  bool observeAndRecordTestPairSourceDrain(MothershipTestPairBoundaryRecord& record, String& failure)
-  {
-    if ((record.version != 3 && record.version != 5) || record.closed || record.selectorGeneration != 1)
-    {
-      failure.assign("source drain requires an open migration with the destination selected"_ctv);
-      return false;
-    }
-    MothershipProdigyCluster source = {}, target = {};
-    { auto registry = openClusterRegistry();
-      if (!registry.getClusterByIdentity(record.boundary.sourceClusterUUID, source, &failure) ||
-          !registry.getClusterByIdentity(record.boundary.targetClusterUUID, target, &failure)) return false; }
-    auto currentBoundary = record.boundary;
-    String expected = {}, current = {};
-    if (!bindTestPairRuntimes(source, target, currentBoundary, failure)) return false;
-    BitseryEngine::serialize(expected, record.boundary); BitseryEngine::serialize(current, currentBoundary);
-    if (expected != current) { failure.assign("paired runtime identity changed"_ctv); return false; }
-    // Re-read the complete destination on every attempt; the durable drain
-    // receipt is evidence of progress, never permission for a later retirement.
-    if (!testPairWholeDestinationReady(record, target, failure)) return false;
-    MothershipVirtualDatacenterPairDrainObservation observation = {};
-    if (!runTestPairProvider(record, "drain", {}, failure, &observation) ||
-        !observation.selectedTarget || !observation.drainCapability || observation.sourceFlows != 0)
-    {
-      if (failure.empty()) failure.assign("source connections have not drained"_ctv);
-      return false;
-    }
-    auto registry = openClusterRegistry();
-    MothershipTestPairBoundaryRecord updated = {};
-    if (!registry.recordTestPairSourceDrain(record, observation, updated, &failure)) return false;
-    record = std::move(updated);
-    return true;
-  }
-
-  bool bindTestPairRuntimes(const MothershipProdigyCluster& source,
-                            const MothershipProdigyCluster& target,
-                            MothershipVirtualDatacenterPairBoundaryDescriptor& d, String& failure)
-  {
-    if (source.deploymentMode != MothershipClusterDeploymentMode::test ||
-        target.deploymentMode != MothershipClusterDeploymentMode::test ||
-        source.test.enableFakeIpv4Boundary || target.test.enableFakeIpv4Boundary ||
-        source.nBrains != 3 || target.nBrains != 3 || source.test.machineCount != 3 || target.test.machineCount != 3 ||
-        source.clusterUUID == target.clusterUUID)
-    {
-      failure.assign("paired admission requires two independent three-Brain test clusters"_ctv);
-      return false;
-    }
-    d.sourceClusterUUID.assignItoh(source.clusterUUID); d.targetClusterUUID.assignItoh(target.clusterUUID);
-    d.sourceWorkspace = source.test.workspaceRoot; d.targetWorkspace = target.test.workspaceRoot;
-    String path = {};
-    mothershipVirtualDatacenterPath(d.sourceWorkspace, "virtual-datacenter.identity", path);
-    bool valid = mothershipReadProcFile(path, d.sourceRuntimeIdentity);
-    mothershipVirtualDatacenterPath(d.targetWorkspace, "virtual-datacenter.identity", path);
-    valid = valid && mothershipReadProcFile(path, d.targetRuntimeIdentity);
-    while (!d.sourceRuntimeIdentity.empty() && d.sourceRuntimeIdentity[d.sourceRuntimeIdentity.size() - 1] == '\n') d.sourceRuntimeIdentity.resize(d.sourceRuntimeIdentity.size() - 1);
-    while (!d.targetRuntimeIdentity.empty() && d.targetRuntimeIdentity[d.targetRuntimeIdentity.size() - 1] == '\n') d.targetRuntimeIdentity.resize(d.targetRuntimeIdentity.size() - 1);
-    d.sourceParentNamespace.snprintf<"pvd-p-{}"_ctv>(d.sourceRuntimeIdentity);
-    d.targetParentNamespace.snprintf<"pvd-p-{}"_ctv>(d.targetRuntimeIdentity);
-    String private6 = {}, public6 = {};
-    mothershipVirtualDatacenterMachineAddresses(d.sourceMachineIndex, source.datacenterFragment, false, d.sourceMachinePrivate4, private6, public6);
-    mothershipVirtualDatacenterMachineAddresses(d.targetMachineIndex, target.datacenterFragment, false, d.targetMachinePrivate4, private6, public6);
-    return valid && mothershipVirtualDatacenterPairBoundaryDescriptorValid(d, &failure);
-  }
-
-  bool readStatelessAdmissionReceipt(Message *response, MothershipTopic expected,
-                                     StatelessDeploymentAdmissionReceipt& receipt, String& failure)
-  {
-    if (!response || MothershipTopic(response->topic) != expected)
-    {
-      failure.assign("stateless admission outcome is unavailable; resume the same paired operation"_ctv);
-      return false;
-    }
-    uint8_t *args = response->args;
-    String serialized = {};
-    if (!ProdigyIngressValidation::extractVariableStringView(args, response->terminal(), serialized) ||
-        args != response->terminal() || !BitseryEngine::deserializeSafe(serialized, receipt) || receipt.version != 2)
-    {
-      failure.assign("stateless admission receipt is malformed"_ctv);
-      return false;
-    }
-    return true;
-  }
-
-  bool admitTestPairTarget(MothershipTestPairBoundaryRecord& record, const String& artifactPath, String& failure)
-  {
-    if (!record.guestResetFence.bootID.empty())
-    { failure.assign("test pair awaits guest reset cleanup"_ctv); return false; }
-    if ((record.version != 2 && record.version != 3 && record.version != 5) || record.closed)
-    {
-      failure.assign("operation has no open paired target request"_ctv);
-      return false;
-    }
-    MothershipProdigyCluster target = {}, source = {};
-    {
-      auto registry = openClusterRegistry();
-      if (!registry.getClusterByIdentity(record.boundary.targetClusterUUID, target, &failure) ||
-          !registry.getClusterByIdentity(record.boundary.sourceClusterUUID, source, &failure)) return false;
-    }
-    auto observedBoundary = record.boundary;
-    if (!bindTestPairRuntimes(source, target, observedBoundary, failure)) return false;
-    String expectedBytes = {}, observedBytes = {};
-    BitseryEngine::serialize(expectedBytes, record.boundary); BitseryEngine::serialize(observedBytes, observedBoundary);
-    if (expectedBytes != observedBytes)
-    {
-      failure.assign("paired cluster runtime identity changed"_ctv);
-      return false;
-    }
-    if (record.version >= 5 && !testPairCousinTransportReady(record, source, target, failure)) return false;
-    String digest = {}; uint64_t bytes = 0;
-    if (!mothershipValidateDiscombobulatorContainerBlobContract(artifactPath, &failure) ||
-        !prodigyComputeFileSHA256Hex(artifactPath, digest, &bytes, &failure) ||
-        digest != record.targetBlobSHA256 || bytes != record.targetBlobBytes)
-    {
-      if (failure.empty()) failure.assign("target artifact differs from paired request"_ctv);
-      return false;
-    }
-    uint128_t operationID = 0;
-    if (!prodigyParseCanonicalHex128(record.boundary.operationID, operationID)) return false;
-    socket.close();
-    DeploymentPlan targetPlan;
-    if (!BitseryEngine::deserializeSafe(record.targetRequestPlan, targetPlan) ||
-        !configureControlTarget(target.name.c_str(), &failure) || !admitTruthDeploymentPlacement(targetPlan, failure) ||
-        !socket.ensureConnected()) return false;
-    const int64_t admissionDeadlineMs = Time::now<TimeResolution::ms>() + 30'000;
-    StatelessDeploymentAdmissionReceipt receipt = {};
-    auto queryAdmission = [&]() {
-      Message::construct(socket.wBuffer, MothershipTopic::pullStatelessDeploymentAdmission, uint8_t(1), operationID);
-      if (!socket.send()) { failure = socket.ioFailureDetail(); return false; }
-      receipt = {};
-      return readStatelessAdmissionReceipt(socket.recvExpectedTopic(MothershipTopic::pullStatelessDeploymentAdmission),
-                                           MothershipTopic::pullStatelessDeploymentAdmission, receipt, failure);
-    };
-    bool valid = queryAdmission();
-    // Machine readiness does not establish current Brain peer capabilities.
-    // After election or reconnect, observe their authenticated negotiation
-    // within the same bounded admission window before sending any mutation.
-    for (uint32_t polls = 0; polls < 300 && valid && receipt.supported && !receipt.peersCapable &&
-           Time::now<TimeResolution::ms>() < admissionDeadlineMs; ++polls)
-    {
-      ::usleep(100'000);
-      valid = queryAdmission();
-    }
-    if (valid && (!receipt.supported || !receipt.peersCapable || receipt.currentAuthorityGeneration == 0 ||
-                  receipt.currentMasterUUID == 0 || receipt.currentMasterBootNs <= 0))
-    {
-      failure = receipt.failure;
-      if (failure.empty()) failure.assign("current target authority has not acknowledged stateless admission capability"_ctv);
-      valid = false;
-    }
-    if (valid && (!receipt.accepted || !receipt.live))
-    {
-      ProdigyStatelessDeploymentAdmissionRequest request = {};
-      request.operationID = operationID; request.clusterUUID = target.clusterUUID;
-      request.expectedAuthorityGeneration = receipt.currentAuthorityGeneration;
-      request.expectedMasterUUID = receipt.currentMasterUUID; request.expectedMasterBootNs = receipt.currentMasterBootNs;
-      request.requestPlanSHA256 = record.targetRequestPlanSHA256;
-      request.artifactSHA256 = record.targetBlobSHA256; request.artifactBytes = record.targetBlobBytes;
-      String header = {}; BitseryEngine::serialize(header, request);
-      uint32_t offset = Message::appendHeader(socket.wBuffer, MothershipTopic::admitStatelessDeployment);
-      Message::appendValue(socket.wBuffer, header); Message::appendValue(socket.wBuffer, record.targetRequestPlan);
-      Message::appendFile(socket.wBuffer, artifactPath); Message::finish(socket.wBuffer, offset);
-      valid = socket.send();
-      if (valid) valid = readStatelessAdmissionReceipt(socket.recvExpectedTopic(MothershipTopic::admitStatelessDeployment),
-                                                       MothershipTopic::admitStatelessDeployment, receipt, failure);
-      else failure.assign("target admission send outcome is unknown; resume the same paired operation"_ctv);
-    }
-    // A local commit is provisional until the target's commissioned peers
-    // acknowledge the same authority snapshot. Poll the existing operation;
-    // never persist its acceptance identity or repeat launch while it is pending.
-    for (uint32_t polls = 0; polls < 300 && valid && !receipt.accepted && receipt.failure.empty() && receipt.launchPending &&
-           MothershipClusterRegistry::testPairTargetAdmissionIdentityMatches(record, receipt) &&
-           Time::now<TimeResolution::ms>() < admissionDeadlineMs; ++polls)
-    {
-      ::usleep(100'000);
-      valid = queryAdmission();
-    }
-    socket.close();
-    if (valid && !receipt.accepted)
-    {
-      failure = receipt.failure;
-      if (failure.empty()) failure.assign("target admission is not durably acknowledged by its peers; resume the same paired operation"_ctv);
-      valid = false;
-    }
-    if (valid)
-    {
-      auto registry = openClusterRegistry(); MothershipTestPairBoundaryRecord updated = {};
-      valid = registry.recordTestPairTargetAdmission(record, receipt, updated, &failure);
-      if (valid) record = std::move(updated);
-    }
-    return valid;
-  }
-
-  void runAdmitTestPairTarget(int argc, char *argv[])
-  {
-    String failure = {}; TestPairLifecycleLock lock; MothershipTestPairBoundaryRecord record = {};
-    bool valid = argc == 2 && lockTestPairLifecycle(lock, failure);
-    if (valid) { auto registry = openClusterRegistry(); valid = registry.loadTestPairBoundary(String(argv[0]), record, &failure); }
-    valid = valid && admitTestPairTarget(record, String(argv[1]), failure);
-    basics_log("admitTestPairTarget success=%u accepted=%u migrationQualified=%u failure=%s\n",
-               unsigned(valid), unsigned(valid), unsigned(valid && record.version >= 5), failure.c_str());
-    if (!valid) exit(EXIT_FAILURE);
-  }
-
-  bool readPairedSourceRetirementReceipt(Message *response, MothershipTopic expected,
-                                         PairedSourceRetirementReceipt& receipt, String& failure)
-  {
-    uint8_t *args = response ? response->args : nullptr;
-    String encoded = {};
-    if (!response || MothershipTopic(response->topic) != expected ||
-        !ProdigyIngressValidation::extractVariableStringView(args, response->terminal(), encoded) ||
-        args != response->terminal() || !BitseryEngine::deserializeSafe(encoded, receipt) ||
-        (receipt.version != 1 && receipt.version != 2))
-    {
-      failure.assign("source retirement outcome is unavailable; resume the same paired operation"_ctv);
-      return false;
-    }
-    if (!receipt.failure.empty()) { failure = receipt.failure; return false; }
-    return true;
-  }
-
-  void runRetireTestPairSource(int argc, char *argv[])
-  {
-    String failure = {};
-    TestPairLifecycleLock lock;
-    MothershipTestPairBoundaryRecord record = {};
-    MothershipProdigyCluster source = {}, target = {};
-    PairedSourceRetirementReceipt receipt = {};
-    uint128_t operationID = 0;
-    bool valid = argc == 1 && lockTestPairLifecycle(lock, failure);
-    if (valid)
-    {
-      auto registry = openClusterRegistry();
-      valid = registry.loadTestPairBoundary(String(argv[0]), record, &failure) &&
-              registry.getClusterByIdentity(record.boundary.sourceClusterUUID, source, &failure) &&
-              registry.getClusterByIdentity(record.boundary.targetClusterUUID, target, &failure) &&
-              prodigyParseCanonicalHex128(record.boundary.operationID, operationID);
-    }
-    if (valid)
-    {
-      auto currentBoundary = record.boundary;
-      String expected = {}, current = {};
-      valid = bindTestPairRuntimes(source, target, currentBoundary, failure);
-      BitseryEngine::serialize(expected, record.boundary); BitseryEngine::serialize(current, currentBoundary);
-      if (valid && expected != current) { failure.assign("paired runtime identity changed"_ctv); valid = false; }
-    }
-    if (valid && !record.guestResetFence.bootID.empty())
-    { failure.assign("test pair awaits guest reset cleanup"_ctv); valid = false; }
-    // A saved healthy or drained observation cannot authorize this command.
-    valid = valid && observeAndRecordTestPairSourceDrain(record, failure);
-    const int64_t deadlineMs = Time::now<TimeResolution::ms>() + 30'000;
-    auto connectSource = [&]() {
-      socket.close();
-      String sourceName = source.name;
-      return configureControlTarget(sourceName.c_str(), &failure) && socket.ensureConnected();
-    };
-    auto query = [&]() {
-      Message::construct(socket.wBuffer, MothershipTopic::pullPairedSourceRetirement, uint8_t(1), operationID);
-      if (!socket.send()) { failure = socket.ioFailureDetail(); return false; }
-      receipt = {};
-      return readPairedSourceRetirementReceipt(socket.recvExpectedTopic(MothershipTopic::pullPairedSourceRetirement),
-                                               MothershipTopic::pullPairedSourceRetirement, receipt, failure);
-    };
-    valid = valid && connectSource() && query();
-    for (uint32_t polls = 0; valid && receipt.supported && !receipt.peersCapable && polls < 300 &&
-         Time::now<TimeResolution::ms>() < deadlineMs; ++polls)
-    {
-      ::usleep(100'000); valid = query();
-    }
-    if (valid && (!receipt.supported || !receipt.peersCapable || receipt.currentAuthorityGeneration == 0 ||
-                  receipt.currentMasterUUID == 0 || receipt.currentMasterBootNs <= 0))
-    {
-      failure.assign("current source authority has not acknowledged paired retirement capability"_ctv); valid = false;
-    }
-    auto matchesFence = [&]() {
-      ProdigyPairedSourceRetirementFence fence = {};
-      if (!BitseryEngine::deserializeSafe(receipt.sealedFence, fence) || !prodigyPairedSourceRetirementFenceValid(fence) ||
-          fence.operationID != operationID || fence.sourceClusterUUID != source.clusterUUID ||
-          fence.targetClusterUUID != target.clusterUUID || fence.sourceDeploymentID != record.sourceDeploymentID ||
-          fence.targetDeploymentID != record.targetDeploymentID || fence.sourceNormalizedPlanSHA256 != record.sourcePlanSHA256 ||
-          fence.sourceBlobSHA256 != record.sourceBlobSHA256)
-      {
-        failure.assign("source retirement fence conflicts with the paired operation"_ctv); return false;
-      }
-      return true;
-    };
-    if (valid && !receipt.sealedFence.empty()) valid = matchesFence();
-    if (valid && receipt.sealedFence.empty())
-    {
-      DeploymentIdentityReport sourceReport = {};
-      valid = readDeploymentIdentity(source, record.sourceDeploymentID, sourceReport, failure) &&
-              sourceReport.profileEligible && !sourceReport.isStateful &&
-              sourceReport.canonicalPlanSHA256 == record.sourcePlanSHA256 &&
-              sourceReport.containerBlobSHA256 == record.sourceBlobSHA256 && sourceReport.containerBlobBytes != 0;
-      if (!valid && failure.empty()) failure.assign("live source differs from the paired operation"_ctv);
-      // Capability negotiation may have consumed time. Revalidate immediately
-      // before requesting the durable fence, then acquire the current source tuple.
-      valid = valid && observeAndRecordTestPairSourceDrain(record, failure) && connectSource() && query();
-      if (valid && !receipt.sealedFence.empty()) valid = matchesFence();
-      if (valid && receipt.sealedFence.empty())
-      {
-        if (!receipt.supported || !receipt.peersCapable || receipt.currentAuthorityGeneration == 0 ||
-            receipt.currentMasterUUID == 0 || receipt.currentMasterBootNs <= 0)
-        {
-          failure.assign("source authority changed before retirement preparation"_ctv); valid = false;
-        }
-      }
-      if (valid && receipt.sealedFence.empty())
-      {
-        ProdigyPairedSourceRetirementRequest request = {};
-        request.operationID = operationID;
-        request.sourceClusterUUID = source.clusterUUID; request.targetClusterUUID = target.clusterUUID;
-        request.sourceDeploymentID = record.sourceDeploymentID; request.targetDeploymentID = record.targetDeploymentID;
-        request.expectedAuthorityGeneration = receipt.currentAuthorityGeneration;
-        request.expectedMasterUUID = receipt.currentMasterUUID; request.expectedMasterBootNs = receipt.currentMasterBootNs;
-        request.sourceNormalizedPlanSHA256 = record.sourcePlanSHA256;
-        request.sourceBlobSHA256 = record.sourceBlobSHA256; request.sourceBlobBytes = sourceReport.containerBlobBytes;
-        String encoded = {}; BitseryEngine::serialize(encoded, request);
-        Message::construct(socket.wBuffer, MothershipTopic::preparePairedSourceRetirement, encoded);
-        valid = socket.send() && readPairedSourceRetirementReceipt(
-          socket.recvExpectedTopic(MothershipTopic::preparePairedSourceRetirement),
-          MothershipTopic::preparePairedSourceRetirement, receipt, failure);
-      }
-    }
-    // Neuron honors the application's shutdown grace (up to 120 seconds).
-    // Start a separate terminal window after preparation, allowing that grace
-    // plus 30 seconds for destruction and durable peer acknowledgements.
-    const int64_t terminalDeadlineMs = Time::now<TimeResolution::ms>() + 150'000;
-    bool reportedSealed = false;
-    for (uint32_t polls = 0; valid && !receipt.terminal && polls < 1500 &&
-         Time::now<TimeResolution::ms>() < terminalDeadlineMs; ++polls)
-    {
-      if (!receipt.sealedFence.empty() && !matchesFence()) { valid = false; break; }
-      if (receipt.sealed && !reportedSealed)
-      {
-        basics_log("retireTestPairSource progress=sealed terminal=0\n");
-        std::fflush(stdout);
-        reportedSealed = true;
-      }
-      ::usleep(100'000); valid = query();
-    }
-    if (valid) valid = receipt.sealed && receipt.terminal && matchesFence();
-    socket.close();
-    if (!valid && failure.empty()) failure.assign("source retirement is pending; resume the same paired operation"_ctv);
-    basics_log("retireTestPairSource success=%u sealed=%u terminal=%u migrationQualified=%u failure=%s\n",
-               unsigned(valid), unsigned(receipt.sealed), unsigned(receipt.terminal),
-               unsigned(valid && record.version >= 5), failure.c_str());
-    if (!valid) exit(EXIT_FAILURE);
-  }
-
   bool retireProductionPairSource(const MothershipProductionPairRecord& record,
                                   const MothershipProdigyCluster& source,
                                   const MothershipProdigyCluster& target,
                                   String& receiptSHA256, String& failure)
   {
-    receiptSHA256.clear();
-    const uint128_t operationID = record.intent.operationUUID;
-    PairedSourceRetirementReceipt receipt = {};
-    auto connectSource = [&]() {
-      socket.close();
-      String sourceName = source.name;
-      return configureControlTarget(sourceName.c_str(), &failure) && socket.ensureConnected();
-    };
-    auto query = [&]() {
-      Message::construct(socket.wBuffer, MothershipTopic::pullPairedSourceRetirement, uint8_t(1), operationID);
-      if (!socket.send()) { failure = socket.ioFailureDetail(); return false; }
-      receipt = {};
-      return readPairedSourceRetirementReceipt(socket.recvExpectedTopic(MothershipTopic::pullPairedSourceRetirement),
-                                               MothershipTopic::pullPairedSourceRetirement, receipt, failure);
-    };
-    bool valid = connectSource() && query();
-    const int64_t capabilityDeadline = Time::now<TimeResolution::ms>() + 30'000;
-    for (uint32_t polls = 0; valid && receipt.supported && !receipt.peersCapable && polls < 300 &&
-         Time::now<TimeResolution::ms>() < capabilityDeadline; ++polls)
-    { ::usleep(100'000); valid = query(); }
-    if (valid && (!receipt.supported || !receipt.peersCapable || receipt.currentAuthorityGeneration == 0 ||
-                  receipt.currentMasterUUID == 0 || receipt.currentMasterBootNs <= 0))
-    { failure.assign("current production source authority has not acknowledged paired retirement capability"_ctv); valid = false; }
-    auto matchesFence = [&]() {
-      ProdigyPairedSourceRetirementFence fence = {};
-      if (!BitseryEngine::deserializeSafe(receipt.sealedFence, fence) ||
-          !prodigyPairedSourceRetirementFenceValid(fence) || fence.operationID != operationID ||
-          fence.sourceClusterUUID != source.clusterUUID || fence.targetClusterUUID != target.clusterUUID ||
-          fence.sourceDeploymentID != record.intent.sourceWorkload.deploymentID ||
-          fence.targetDeploymentID != record.intent.targetWorkload.deploymentID ||
-          fence.sourceNormalizedPlanSHA256 != record.intent.sourceWorkload.canonicalPlanSHA256 ||
-          fence.sourceBlobSHA256 != record.intent.sourceWorkload.artifactSHA256)
-      { failure.assign("production source retirement fence conflicts with the durable pair"_ctv); return false; }
-      return true;
-    };
-    if (valid && !receipt.sealedFence.empty()) valid = matchesFence();
-    if (valid && receipt.sealedFence.empty())
-    {
-      DeploymentIdentityReport sourceReport = {};
-      MothershipProductionWorkloadIdentity sourceIdentity = {};
-      const bool stateful = record.intent.protocolVersion == MothershipProductionPairIntent::statefulVersion;
-      if (stateful) {
-        valid = readDeploymentIdentity(source, record.intent.sourceWorkload.deploymentID, sourceReport, failure) &&
-            sourceReport.isStateful && sourceReport.canonicalPlanSHA256 == record.intent.sourceWorkload.canonicalPlanSHA256 &&
-            sourceReport.containerBlobSHA256 == record.intent.sourceWorkload.artifactSHA256;
-      } else valid = productionWorkloadIdentity(source, record.intent.sourceWorkload.deploymentID,
-                                         sourceIdentity, sourceReport, failure) &&
-          productionWorkloadIdentityEqual(sourceIdentity, record.intent.sourceWorkload);
-      if (!valid && failure.empty()) failure.assign("live source differs from the production pair"_ctv);
-      ProductionPairProviderState drainState = {}; String drainOutput = {}, providerEvidence = {};
-      if (!stateful) valid = valid && runProductionPairProvider(record, source, "drain", drainState, drainOutput,
-                                                 providerEvidence, failure) &&
-          productionPairSelectorPhaseMatches(record, MothershipProductionPairPhase::sourceDrained,
-                                             drainState, failure);
-      valid = valid && connectSource() && query();
-      if (valid && !receipt.sealedFence.empty()) valid = matchesFence();
-      if (valid && receipt.sealedFence.empty() &&
-          (!receipt.supported || !receipt.peersCapable || receipt.currentAuthorityGeneration == 0 ||
-           receipt.currentMasterUUID == 0 || receipt.currentMasterBootNs <= 0))
-      { failure.assign("source authority changed before production retirement preparation"_ctv); valid = false; }
-      if (valid && receipt.sealedFence.empty())
-      {
-        ProdigyPairedSourceRetirementRequest request = {};
-        request.operationID = operationID;
-        request.sourceClusterUUID = source.clusterUUID; request.targetClusterUUID = target.clusterUUID;
-        request.sourceDeploymentID = record.intent.sourceWorkload.deploymentID;
-        request.targetDeploymentID = record.intent.targetWorkload.deploymentID;
-        request.expectedAuthorityGeneration = receipt.currentAuthorityGeneration;
-        request.expectedMasterUUID = receipt.currentMasterUUID;
-        request.expectedMasterBootNs = receipt.currentMasterBootNs;
-        request.sourceNormalizedPlanSHA256 = record.intent.sourceWorkload.canonicalPlanSHA256;
-        request.sourceBlobSHA256 = record.intent.sourceWorkload.artifactSHA256;
-        request.sourceBlobBytes = record.intent.sourceWorkload.artifactBytes;
-        String encoded = {}; BitseryEngine::serialize(encoded, request);
-        Message::construct(socket.wBuffer, MothershipTopic::preparePairedSourceRetirement, encoded);
-        valid = socket.send() && readPairedSourceRetirementReceipt(
-            socket.recvExpectedTopic(MothershipTopic::preparePairedSourceRetirement),
-            MothershipTopic::preparePairedSourceRetirement, receipt, failure);
-      }
-    }
-    const int64_t terminalDeadline = Time::now<TimeResolution::ms>() + 150'000;
-    bool reportedSealed = false;
-    for (uint32_t polls = 0; valid && !receipt.terminal && polls < 1500 &&
-         Time::now<TimeResolution::ms>() < terminalDeadline; ++polls)
-    {
-      if (!receipt.sealedFence.empty() && !matchesFence()) { valid = false; break; }
-      if (receipt.sealed && !reportedSealed)
-      {
-        basics_log("productionPair progress=sealed terminal=0\n"); std::fflush(stdout); reportedSealed = true;
-      }
-      ::usleep(100'000); valid = query();
-    }
-    if (valid) valid = receipt.sealed && receipt.terminal && matchesFence() &&
-        prodigyComputeSHA256Hex(receipt.sealedFence, receiptSHA256, &failure);
-    socket.close();
-    if (!valid && failure.empty()) failure.assign("production source retirement is pending; resume the exact operation"_ctv);
-    return valid;
+    (void)record; (void)source; (void)target; receiptSHA256.clear();
+    // Paired source retirement (Brain topics 39/40) was retired with the
+    // cross-cluster test pair; the production pair cannot retire its source.
+    failure.assign("cross-cluster paired source retirement was removed"_ctv);
+    return false;
   }
 
   bool exchangeStatefulDataAuthority(const MothershipProdigyCluster& cluster,
@@ -24608,63 +23970,11 @@ LOCAL_RUNTIME
       const MothershipProdigyCluster& source, const MothershipProdigyCluster& target,
       const StatefulDataAuthorityOperation& catchup, String& receiptSHA256, String& failure)
   {
-    PairedSourceRetirementReceipt receipt;
-    String authorityBytes, authorityDigest;
-    auto data = catchup.authority;
-    BitseryEngine::serialize(authorityBytes, data);
-    if (!prodigyComputeSHA256Hex(authorityBytes, authorityDigest)) return false;
-    auto query = [&]() {
-      socket.close(); String name = target.name;
-      if (!configureControlTarget(name.c_str(), &failure) || !socket.ensureConnected()) return false;
-      Message::construct(socket.wBuffer, MothershipTopic::pullPairedSourceRetirement, uint8_t(1), record.intent.operationUUID);
-      return socket.send() && readPairedSourceRetirementReceipt(socket.recvExpectedTopic(MothershipTopic::pullPairedSourceRetirement),
-          MothershipTopic::pullPairedSourceRetirement, receipt, failure);
-    };
-    auto matches = [&]() {
-      ProdigyScopedPairedSourceRetirementFence scoped;
-      if (receipt.version != 2 || !BitseryEngine::deserializeSafe(receipt.scopedFence, scoped) || scoped.version != 4) return false;
-      const auto& fence = scoped.fence;
-      if (!prodigyPairedSourceRetirementFenceValid(fence) || !fence.hasStatefulScope || !fence.catchupTargetCompensation ||
-          fence.operationID != record.intent.operationUUID || fence.sourceClusterUUID != target.clusterUUID ||
-          fence.targetClusterUUID != source.clusterUUID || fence.sourceDeploymentID != record.intent.targetWorkload.deploymentID ||
-          fence.targetDeploymentID != record.intent.sourceWorkload.deploymentID || fence.shardGroup != record.intent.stateful.shardGroup ||
-          fence.pairIntentSHA256 != catchup.pairIntentSHA256 || fence.dataAuthoritySHA256 != authorityDigest ||
-          fence.sourceBlobSHA256 != record.intent.targetWorkload.artifactSHA256 ||
-          fence.sourceBlobBytes != record.intent.targetWorkload.artifactBytes) return false;
-      for (const auto& member : fence.cohort)
-        if (std::find(record.intent.stateful.targetMachineUUIDs.begin(), record.intent.stateful.targetMachineUUIDs.end(), member.machineUUID) ==
-            record.intent.stateful.targetMachineUUIDs.end()) return false;
-      return true;
-    };
-    if (!query()) return false;
-    if (receipt.sealedFence.empty()) {
-      DeploymentIdentityReport identity;
-      if (!readDeploymentIdentity(target, record.intent.targetWorkload.deploymentID, identity, failure, false) ||
-          !identity.isStateful || identity.containerBlobSHA256 != record.intent.targetWorkload.artifactSHA256 ||
-          identity.containerBlobBytes != record.intent.targetWorkload.artifactBytes || !query()) return false;
-      ProdigyPairedSourceRetirementRequest request;
-      request.version = 2; request.catchupTargetCompensation = true; request.operationID = record.intent.operationUUID;
-      request.sourceClusterUUID = target.clusterUUID; request.targetClusterUUID = source.clusterUUID;
-      request.sourceDeploymentID = record.intent.targetWorkload.deploymentID; request.targetDeploymentID = record.intent.sourceWorkload.deploymentID;
-      request.expectedAuthorityGeneration = receipt.currentAuthorityGeneration; request.expectedMasterUUID = receipt.currentMasterUUID;
-      request.expectedMasterBootNs = receipt.currentMasterBootNs; request.sourceNormalizedPlanSHA256 = identity.canonicalPlanSHA256;
-      request.sourceBlobSHA256 = identity.containerBlobSHA256; request.sourceBlobBytes = identity.containerBlobBytes;
-      request.shardGroup = record.intent.stateful.shardGroup; request.pairIntentSHA256 = catchup.pairIntentSHA256;
-      request.dataAuthoritySHA256 = authorityDigest;
-      String encoded; BitseryEngine::serialize(encoded, request);
-      Message::construct(socket.wBuffer, MothershipTopic::preparePairedSourceRetirement, encoded);
-      if (!socket.send() || !readPairedSourceRetirementReceipt(socket.recvExpectedTopic(MothershipTopic::preparePairedSourceRetirement),
-          MothershipTopic::preparePairedSourceRetirement, receipt, failure)) return false;
-    }
-    for (uint32_t poll = 0; poll < 1500 && !receipt.terminal; ++poll) {
-      if (!receipt.sealedFence.empty() && !matches()) { failure.assign("target compensation conflicts with its durable shard admission"_ctv); return false; }
-      ::usleep(100'000); if (!query()) return false;
-    }
-    socket.close();
-    if (!receipt.sealed || !receipt.terminal || !matches()) {
-      failure.assign("exact catchup target compensation is pending; resume this abort"_ctv); return false;
-    }
-    return prodigyComputeSHA256Hex(receipt.scopedFence, receiptSHA256);
+    (void)record; (void)source; (void)target; (void)catchup; receiptSHA256.clear();
+    // Paired source retirement (Brain topics 39/40) was retired with the
+    // cross-cluster test pair; this production-pair abort cannot complete.
+    failure.assign("cross-cluster paired source retirement was removed"_ctv);
+    return false;
   }
 
   bool abortNametagStatefulPairBeforeFence(MothershipProductionPairRecord& record,
@@ -28013,248 +27323,6 @@ LOCAL_RUNTIME
     basics_log("productionPair success=%u resumed=%u operationUUID=%s action=%s phase=%u receiptSHA256=%s failure=%s\n",
         unsigned(valid), unsigned(resumed), operation.c_str(), action.c_str(),
         unsigned(valid ? record.phase : MothershipProductionPairPhase::prepared), receiptSHA256.c_str(), failure.c_str());
-    if (!valid) exit(EXIT_FAILURE);
-  }
-
-  void runPrepareTestPairMigration(int argc, char *argv[])
-  {
-    String failure = {}; TestPairLifecycleLock lock;
-    bool valid = (argc == 10 || argc == 11) && lockTestPairLifecycle(lock, failure);
-    MothershipTestPairBoundaryRecord requested = {}, recorded = {};
-    requested.version = argc == 11 ? 5 : 3;
-    MothershipProdigyCluster source = {}, target = {};
-    DeploymentPlan plan = {}; String artifactPath = {}; bool returnAfterOkay = false;
-    uint128_t op = 0, cousinRouteUUID = 0; uint64_t si = 0, ti = 0, port = 0;
-    auto& d = requested.boundary;
-    if (valid)
-    {
-      d.operationID.assign(argv[2]); d.endpointIPv4.assign(argv[6]);
-      valid = prodigyParseCanonicalHex128(d.operationID, op) && op != 0 &&
-              mothershipParseUnsignedArgument(argv[3], UINT64_MAX, requested.sourceDeploymentID) && requested.sourceDeploymentID != 0 &&
-              mothershipParseUnsignedArgument(argv[4], 3, si) && si > 0 &&
-              mothershipParseUnsignedArgument(argv[5], 3, ti) && ti > 0 &&
-              mothershipParseUnsignedArgument(argv[7], UINT16_MAX, port) && port > 0;
-      if (valid && argc == 11)
-        valid = prodigyParseCanonicalHex128(String(argv[10]), cousinRouteUUID) && cousinRouteUUID != 0;
-      d.sourceMachineIndex = uint32_t(si); d.targetMachineIndex = uint32_t(ti); d.endpointPort = uint16_t(port);
-    }
-    if (valid)
-    {
-      auto registry = openClusterRegistry();
-      valid = registry.getClusterByIdentity(String(argv[0]), source, &failure) &&
-              registry.getClusterByIdentity(String(argv[1]), target, &failure);
-    }
-    valid = valid && bindTestPairRuntimes(source, target, d, failure) &&
-                    prepareDeploymentPlan(argv[1], argv[8], argv[9], plan, artifactPath, returnAfterOkay, failure);
-    socket.close();
-    if (valid && (!prodigyStatelessDeploymentAdmissionPlanEligible(plan) || plan.wormholes[0].externalPort != d.endpointPort))
-    {
-      failure.assign("paired target requires the supported secret-free stateless TCP profile"_ctv); valid = false;
-    }
-    DeploymentIdentityReport observed = {};
-    valid = valid && testPairDeploymentReady(source, requested.sourceDeploymentID, d.sourceMachineIndex,
-                                             d.endpointIPv4, d.endpointPort, observed, failure);
-    if (valid)
-    {
-      requested.sourcePlanSHA256 = observed.canonicalPlanSHA256; requested.sourceBlobSHA256 = observed.containerBlobSHA256;
-      requested.targetDeploymentID = plan.config.deploymentID();
-      BitseryEngine::serialize(requested.targetRequestPlan, plan);
-      valid = prodigyComputeSHA256Hex(requested.targetRequestPlan, requested.targetRequestPlanSHA256, &failure) &&
-              mothershipValidateDiscombobulatorContainerBlobContract(artifactPath, &failure) &&
-              prodigyComputeFileSHA256Hex(artifactPath, requested.targetBlobSHA256, &requested.targetBlobBytes, &failure);
-    }
-    DeploymentIdentityReport sourceTransportReport = {}, targetTransportReport = {};
-    if (valid && requested.version >= 5)
-    {
-      valid = bindTestPairCousinTransport(cousinRouteUUID, source, target, requested,
-                                          sourceTransportReport, targetTransportReport, failure) &&
-              requested.cousinTransport.destinationPermission.localApplicationID != plan.config.applicationID;
-      if (!valid && failure.empty())
-        failure.assign("stateless successor must be distinct from the bound COUSIN transport workload"_ctv);
-    }
-    if (valid)
-    {
-      ClusterStatusReport targetReport = {};
-      auto& intent = requested.targetReadinessIntent;
-      valid = readManagedClusterStatus(target, targetReport, failure) && targetReport.hasTopology &&
-              mothershipBuildTestPairTargetReadinessIntent(
-                  targetReport.topology, d.targetMachinePrivate4, intent,
-                  requested.version >= 5 ? requested.cousinTransport.destinationPermission.localDeploymentID : 0,
-                  requested.version >= 5 ? targetTransportReport.nTarget : 0);
-      if (valid && requested.version >= 5)
-      {
-        const auto& permission = requested.cousinTransport.destinationPermission;
-        const uint64_t transportVersionID = permission.localDeploymentID & ((uint64_t(1) << 48) - 1);
-        bool foundTransport = false, foundSuccessor = false;
-        valid = (targetReport.nApplications == 1 || targetReport.nApplications == 2) &&
-                targetReport.applicationReports.size() == targetReport.nApplications;
-        for (const ApplicationStatusReport& application : targetReport.applicationReports)
-        {
-          if (application.applicationID == permission.localApplicationID && application.deploymentReports.size() == 1)
-          {
-            const auto& deployment = application.deploymentReports[0];
-            foundTransport = deployment.versionID == transportVersionID && deployment.state == DeploymentState::running &&
-                             deployment.isStateful && deployment.nTarget == targetTransportReport.nTarget &&
-                             deployment.nDeployed == deployment.nTarget && deployment.nHealthy == deployment.nTarget;
-          }
-          else if (application.applicationID == plan.config.applicationID && application.deploymentReports.size() == 1)
-          {
-            const auto& deployment = application.deploymentReports[0];
-            foundSuccessor = deployment.versionID == plan.config.versionID && deployment.state == DeploymentState::running &&
-                             !deployment.isStateful && deployment.nTarget == 1 && deployment.nDeployed == 1 && deployment.nHealthy == 1;
-          }
-          else valid = false;
-        }
-        valid = valid && foundTransport && (targetReport.nApplications == 1 ? !foundSuccessor : foundSuccessor) &&
-                MothershipClusterRegistry::testPairCousinTransportIntentValid(requested) &&
-                testPairCousinTransportReady(requested, source, target, failure);
-      }
-      if (!valid && failure.empty()) failure.assign("paired target commissioned topology is unavailable or unsupported"_ctv);
-    }
-    if (valid) { auto registry = openClusterRegistry(); valid = registry.admitTestPairBoundary(requested, recorded, &failure); }
-    // The immutable pair is durable before any target launch request. A lost
-    // response leaves this owner open; admitTestPairTarget queries the same op.
-    valid = valid && admitTestPairTarget(recorded, artifactPath, failure);
-    basics_log("prepareTestPairMigration success=%u targetAccepted=%u migrationQualified=%u failure=%s\n",
-               unsigned(valid), unsigned(valid), unsigned(valid && recorded.version >= 5), failure.c_str());
-    if (!valid) exit(EXIT_FAILURE);
-  }
-
-  void runPrepareTestPairBoundary(int argc, char *argv[])
-  {
-    String failure = {};
-    TestPairLifecycleLock lock;
-    if (argc != 9 || !lockTestPairLifecycle(lock, failure))
-    {
-      basics_log("prepareTestPairBoundary success=0 failure=%s\n", failure.empty() ? "expected source target operationID sourceDeploymentID targetDeploymentID sourceMachineIndex targetMachineIndex IPv4 TCPport" : failure.c_str());
-      exit(EXIT_FAILURE);
-    }
-    MothershipTestPairBoundaryRecord requested = {}, recorded = {};
-    auto& d = requested.boundary;
-    d.operationID.assign(argv[2]); d.endpointIPv4.assign(argv[7]);
-    uint64_t si = 0, ti = 0, port = 0;
-    uint128_t op = 0;
-    MothershipProdigyCluster source = {}, target = {};
-    bool valid = prodigyParseCanonicalHex128(d.operationID, op) && op != 0 &&
-                 mothershipParseUnsignedArgument(argv[3], UINT64_MAX, requested.sourceDeploymentID) &&
-                 mothershipParseUnsignedArgument(argv[4], UINT64_MAX, requested.targetDeploymentID) &&
-                 mothershipParseUnsignedArgument(argv[5], 3, si) && si > 0 &&
-                 mothershipParseUnsignedArgument(argv[6], 3, ti) && ti > 0 &&
-                 mothershipParseUnsignedArgument(argv[8], UINT16_MAX, port) && port > 0;
-    if (valid)
-    {
-      auto registry = openClusterRegistry();
-      valid = registry.getClusterByIdentity(String(argv[0]), source, &failure) &&
-              registry.getClusterByIdentity(String(argv[1]), target, &failure) && source.clusterUUID != target.clusterUUID;
-    }
-    d.sourceMachineIndex = uint32_t(si); d.targetMachineIndex = uint32_t(ti); d.endpointPort = uint16_t(port);
-    DeploymentIdentityReport sr = {}, tr = {};
-    valid = valid && testPairDeploymentReady(source, requested.sourceDeploymentID, uint32_t(si), d.endpointIPv4, uint16_t(port), sr, failure) &&
-                     testPairDeploymentReady(target, requested.targetDeploymentID, uint32_t(ti), d.endpointIPv4, uint16_t(port), tr, failure);
-    if (valid)
-    {
-      valid = bindTestPairRuntimes(source, target, d, failure);
-      requested.sourcePlanSHA256 = sr.canonicalPlanSHA256; requested.targetPlanSHA256 = tr.canonicalPlanSHA256;
-      requested.sourceBlobSHA256 = sr.containerBlobSHA256; requested.targetBlobSHA256 = tr.containerBlobSHA256;
-      if (valid) { auto registry = openClusterRegistry(); valid = registry.admitTestPairBoundary(requested, recorded, &failure); }
-    }
-    valid = valid && runTestPairProvider(recorded, "prepare", {}, failure);
-    basics_log("prepareTestPairBoundary success=%u operationID=%s migrationQualified=0 failure=%s\n", unsigned(valid), d.operationID.c_str(), failure.c_str());
-    if (!valid) exit(EXIT_FAILURE);
-  }
-
-  void runPairBoundary(int argc, char *argv[])
-  {
-    if (argc != 2) { basics_log("pairBoundary expects operationID prepare|query|selectTarget|drain|remove|crashOwner|armGuestReset\n"); exit(EXIT_FAILURE); }
-    const bool prepare = std::strcmp(argv[1], "prepare") == 0;
-    const bool select = std::strcmp(argv[1], "selectTarget") == 0;
-    const bool remove = std::strcmp(argv[1], "remove") == 0;
-    const bool drain = std::strcmp(argv[1], "drain") == 0;
-    const bool armReset = std::strcmp(argv[1], "armGuestReset") == 0;
-    if (!prepare && !select && !remove && !armReset && std::strcmp(argv[1], "query") != 0 && std::strcmp(argv[1], "drain") != 0 && std::strcmp(argv[1], "crashOwner") != 0) exit(EXIT_FAILURE);
-    String failure = {};
-    TestPairLifecycleLock lock;
-    if (!lockTestPairLifecycle(lock, failure)) { basics_log("pairBoundary success=0 failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
-    MothershipTestPairBoundaryRecord record = {};
-    bool valid = false;
-    { auto registry = openClusterRegistry(); valid = registry.loadTestPairBoundary(String(argv[0]), record, &failure); }
-    if (valid && record.closed)
-    {
-      basics_log("pairBoundary success=%u closed=1\n", unsigned(remove));
-      if (!remove) exit(EXIT_FAILURE);
-      return;
-    }
-    if (valid && !record.guestResetFence.bootID.empty() && !armReset && !remove)
-    {
-      failure.assign("test pair awaits guest reset cleanup"_ctv); valid = false;
-    }
-    if (valid && (prepare || select))
-    {
-      if (record.version >= 2 && record.targetAdmissionReceipt.empty())
-      {
-        failure.assign("paired target admission is not durably recorded"_ctv); valid = false;
-      }
-      MothershipProdigyCluster source = {}, target = {};
-      { auto registry = openClusterRegistry(); valid = valid && registry.getClusterByIdentity(record.boundary.sourceClusterUUID, source, &failure) && registry.getClusterByIdentity(record.boundary.targetClusterUUID, target, &failure); }
-      if (valid && record.version >= 5) valid = testPairCousinTransportReady(record, source, target, failure);
-      DeploymentIdentityReport sr = {}, tr = {};
-      valid = valid && testPairDeploymentReady(source, record.sourceDeploymentID, record.boundary.sourceMachineIndex, record.boundary.endpointIPv4, record.boundary.endpointPort, sr, failure) &&
-                       testPairDeploymentReady(target, record.targetDeploymentID, record.boundary.targetMachineIndex, record.boundary.endpointIPv4, record.boundary.endpointPort, tr, failure) &&
-                       sr.canonicalPlanSHA256 == record.sourcePlanSHA256 && tr.canonicalPlanSHA256 == record.targetPlanSHA256 &&
-                       sr.containerBlobSHA256 == record.sourceBlobSHA256 && tr.containerBlobSHA256 == record.targetBlobSHA256;
-      // V3 adds the P6 whole-destination fixture intent.  Legacy v2 records
-      // retain their original endpoint selection semantics; only retirement
-      // is fail-closed to the v3 drain/readiness protocol.
-      if (valid && select && record.version >= 3)
-        valid = testPairWholeDestinationReady(record, target, failure);
-      if (valid && select) { auto registry = openClusterRegistry(); MothershipTestPairBoundaryRecord updated = {}; valid = registry.advanceTestPairBoundary(record, 1, false, updated, &failure); if (valid) record = updated; }
-    }
-    if (valid && armReset)
-    {
-      MothershipVirtualDatacenterPairGuestResetFence fence = {};
-      valid = (record.version == 3 || record.version == 4 || record.version == 5 || record.version == 6) &&
-              runTestPairProvider(record, argv[1], {}, failure, nullptr, &fence);
-      if (valid)
-      {
-        auto registry = openClusterRegistry(); MothershipTestPairBoundaryRecord updated = {};
-        valid = registry.recordTestPairGuestResetFence(record, fence, updated, &failure);
-        if (valid) record = std::move(updated);
-      }
-    }
-    else if (valid && remove && !record.guestResetFence.bootID.empty())
-    {
-      MothershipVirtualDatacenterPairGuestResetFence observed = {};
-      String completedBootID = {}, expected = {}, actual = {};
-      valid = runTestPairProvider(record, argv[1], {}, failure, nullptr, &observed, &completedBootID);
-      BitseryEngine::serialize(expected, record.guestResetFence); BitseryEngine::serialize(actual, observed);
-      if (valid && expected != actual) { failure.assign("guest reset completion differs from armed operation"_ctv); valid = false; }
-      if (valid)
-      {
-        auto registry = openClusterRegistry(); MothershipTestPairBoundaryRecord updated = {};
-        valid = registry.recordTestPairGuestResetCompletion(record, completedBootID, updated, &failure);
-        if (valid) record = std::move(updated);
-      }
-    }
-    else if (valid && drain && record.version >= 2) valid = observeAndRecordTestPairSourceDrain(record, failure);
-    else valid = valid && runTestPairProvider(record, argv[1], {}, failure);
-    if (valid && remove) { auto registry = openClusterRegistry(); MothershipTestPairBoundaryRecord updated = {}; valid = registry.advanceTestPairBoundary(record, record.selectorGeneration, true, updated, &failure); }
-    basics_log("pairBoundary success=%u operation=%s migrationQualified=%u failure=%s\n",
-               unsigned(valid), argv[1], unsigned(valid && record.version >= 5), failure.c_str());
-    if (!valid) exit(EXIT_FAILURE);
-  }
-
-  void runProbePairBoundary(int argc, char *argv[])
-  {
-    String failure = {};
-    uint64_t deployment = 0, count = 0, interval = 0;
-    MothershipTestPairBoundaryRecord record = {};
-    bool valid = argc == 4 && mothershipParseUnsignedArgument(argv[1], UINT64_MAX, deployment) && deployment > 0 &&
-                 mothershipParseUnsignedArgument(argv[2], 1024, count) && count > 0 &&
-                 mothershipParseUnsignedArgument(argv[3], 60000, interval) && (count - 1) * interval <= 50000;
-    if (valid) { auto registry = openClusterRegistry(); valid = registry.loadTestPairBoundary(String(argv[0]), record, &failure) && !record.closed && record.guestResetFence.bootID.empty() && (deployment == record.sourceDeploymentID || deployment == record.targetDeploymentID); }
-    Vector<String> extra = {};
-    if (valid) { for (int index = 1; index != 4; ++index) extra.emplace_back(argv[index]); valid = runTestPairProvider(record, "probe", extra, failure); }
-    basics_log("probePairBoundary success=%u failure=%s\n", unsigned(valid), failure.c_str());
     if (!valid) exit(EXIT_FAILURE);
   }
 
@@ -38207,7 +37275,7 @@ LOCAL_RUNTIME
       if (valid) {
         auto registry = openClusterRegistry();
         valid = registry.getClusterByIdentity(identity, cluster, &failure) &&
-            registry.clusterHasOpenTestPairBoundary(requestedUUID, openBoundary, &failure) && !openBoundary;
+            registry.clusterHasOpenTestPairControlBoundary(requestedUUID, openBoundary, &failure) && !openBoundary;
       }
       if (valid) valid = mothershipCanResumeEmptyTestCreation(cluster, requestedUUID) &&
           mothershipEmptyTestCreationPathsSafe(cluster, &failure);
@@ -38736,7 +37804,7 @@ LOCAL_RUNTIME
       }
       auto clusterRegistry = openClusterRegistry();
       bool ownsBoundary = false;
-      if (!clusterRegistry.clusterHasOpenTestPairBoundary(cluster.clusterUUID, ownsBoundary, &failure) || ownsBoundary)
+      if (!clusterRegistry.clusterHasOpenTestPairControlBoundary(cluster.clusterUUID, ownsBoundary, &failure) || ownsBoundary)
       {
         basics_log("removeCluster success=0 removed=0 failure=%s\n", ownsBoundary ? "remove the owned test pair boundary first" : failure.c_str());
         exit(EXIT_FAILURE);
@@ -45467,7 +44535,6 @@ public:
         {"acme-present-dns-01",             &Mothership::runACMEPresentDNS01ChallengeHook  },
         {"activateHotRetainedHandoff",      &Mothership::runActivateHotRetainedHandoff     },
         {"admitHotRetainedHandoff",         &Mothership::runAdmitHotRetainedHandoff        },
-        {"admitTestPairTarget",             &Mothership::runAdmitTestPairTarget            },
         {"adoptTestClusterSpare",            &Mothership::runAdoptTestClusterSpare           },
         {"applicationReport",               &Mothership::runApplicationReport              },
         {"armTestWorkerExecFault",          &Mothership::runArmTestWorkerExecFault         },
@@ -45523,7 +44590,6 @@ public:
         {"nametagStatefulPair",              &Mothership::runNametagStatefulPair             },
         {"observeStatefulStoreSourceCut",    &Mothership::runObserveStatefulStoreSourceCut   },
         {"offlineDNSCleanupInventory",      &Mothership::runOfflineDNSCleanupInventory     },
-        {"pairBoundary",                    &Mothership::runPairBoundary                   },
         {"placementPolicy",                 &Mothership::runCommitDeploymentPlacementPolicy },
         {"planUpgrade",                     &Mothership::runPlanUpgrade                     },
         {"prepareHotRetainedHandoff",       &Mothership::runPrepareHotRetainedHandoff      },
@@ -45532,10 +44598,7 @@ public:
         {"prepareProductionPair",           &Mothership::runPrepareProductionPair          },
         {"prepareRetainedRecoveryArtifactLocal", &Mothership::runPrepareRetainedRecoveryArtifactLocal},
         {"prepareRetainedRecoveryLocal", &Mothership::runPrepareRetainedRecoveryLocal},
-        {"prepareTestPairBoundary",         &Mothership::runPrepareTestPairBoundary        },
-        {"prepareTestPairMigration",        &Mothership::runPrepareTestPairMigration       },
         {"printClusters",                   &Mothership::runPrintClusters                  },
-        {"probePairBoundary",               &Mothership::runProbePairBoundary              },
         {"probeTestCluster",                &Mothership::runProbeTestCluster               },
         {"probeTestClusterTraffic",         &Mothership::runProbeTestClusterTraffic        },
         {"productionPair",                  &Mothership::runProductionPair                 },
@@ -45581,7 +44644,6 @@ public:
         {"resumeBrainStateCaptureLocal",    &Mothership::runResumeBrainStateCaptureLocal   },
         {"resumeClusterCreation",           &Mothership::runResumeClusterCreation          },
         {"retireAdditionalIngressLocal",    &Mothership::runRetireAdditionalIngressLocal   },
-        {"retireTestPairSource",            &Mothership::runRetireTestPairSource           },
         {"revokeBGPOriginPrefix",           &Mothership::runRevokeBGPOriginPrefix          },
         {"revokeClusterPair",               &Mothership::runRevokeClusterPair              },
         {"revokeDelegatedPublicIPv6Origin", &Mothership::runRevokeDelegatedPublicIPv6Origin},
@@ -45830,16 +44892,6 @@ int main(int argc, char *argv[])
     message.append("\tregisters the exact pinned external KVM owner for one VM member of a three-Brain deploymentMode=local cluster; Mothership owns and seals the launcher bytes\n");
     message.append("inspectLocalVMBoundaries [cluster]\n");
     message.append("\tverifies the exact three active local-VM owners and their sealed immutable executor state without lifecycle mutation\n");
-    message.append("retireTestPairSource [operationID] (test migration; fresh whole destination readiness and source drain required)\n");
-    message.append("prepareTestPairMigration [sourceCluster] [targetCluster] [operationID] [sourceDeploymentID] [sourceMachineIndex] [targetMachineIndex] [IPv4] [TCPport] [targetJSON] [containerBlob] [optional activeCousinRouteUUID] (test clusters only; final-transport route qualifies G5)\n");
-    message.append("admitTestPairTarget [operationID] [containerBlob] (resume the same durable target admission)\n");
-    message.append("prepareTestPairBoundary [sourceCluster] [targetCluster] [operationID] [sourceDeploymentID] [targetDeploymentID] [sourceMachineIndex] [targetMachineIndex] [IPv4] [TCPport]\n");
-    message.append("\tqualifies one shared TCP endpoint between two independent three-Brain test clusters; both exact deployments must already be healthy\n");
-    message.append("pairBoundary [operationID] [prepare|query|selectTarget|drain|remove|crashOwner|armGuestReset]\n");
-    message.append("\tobserves, selects, or removes the test endpoint; selectTarget directs new connections to the target while retaining source connections\n");
-    message.append("\tcrashOwner explicitly kills the disposable endpoint supervisor to test cleanup; it interrupts this test endpoint\n");
-    message.append("probePairBoundary [operationID] [expectedDeploymentID] [count] [intervalMs]\n");
-    message.append("\tobserves runtime identity over one bounded TCP connection; these test operations do not authorize migration or source retirement\n");
     message.append("upsertMachineSchemas [name|clusterUUID] [json object|array]\n");
     message.append("\tremote clusters only; creates or partially overwrites machine schema budget rows keyed by schema, then reconciles created capacity to match\n");
     message.append("deltaMachineBudget [name|clusterUUID] [json]\n");

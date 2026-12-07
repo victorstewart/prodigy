@@ -386,22 +386,14 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
         return extractFixed(cursor, terminal, requestedVersion) && cursor == terminal &&
             (requestedVersion == 6 || requestedVersion == 7);
       }
-    case MothershipTopic::admitStatelessDeployment:
+    // Retired cross-cluster stateless admission and paired source-retirement
+    // frames. Their slots stay reserved; every payload is rejected.
+    case MothershipTopic::reserved37:
+    case MothershipTopic::reserved38:
+    case MothershipTopic::reserved39:
+    case MothershipTopic::reserved40:
       {
-        return consumeVariable(cursor, terminal) && consumeVariable(cursor, terminal) &&
-               consumeVariable(cursor, terminal) && cursor == terminal;
-      }
-    case MothershipTopic::pullStatelessDeploymentAdmission:
-    case MothershipTopic::pullPairedSourceRetirement:
-      {
-        uint8_t version = 0;
-        uint128_t operationID = 0;
-        return extractFixed(cursor, terminal, version) && extractFixed(cursor, terminal, operationID) &&
-               cursor == terminal;
-      }
-    case MothershipTopic::preparePairedSourceRetirement:
-      {
-        return consumeVariable(cursor, terminal) && cursor == terminal;
+        return false;
       }
     case MothershipTopic::enrollClusterPair:
     case MothershipTopic::pullClusterPairEnrollment:

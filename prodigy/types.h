@@ -11904,230 +11904,6 @@ static inline bool prodigyDeploymentPlacementPoliciesEqual(
   return true;
 }
 
-// This is a durable receipt for the restricted, non-task target admission
-// path.  It is deliberately outside positional DeploymentPlan bytes: old
-// plans remain decodable and an operation cannot be inferred from a plan ID.
-class ProdigyStatelessDeploymentAdmission {
-public:
-  uint128_t operationID = 0;
-  uint128_t clusterUUID = 0;
-  uint64_t deploymentID = 0;
-  uint16_t applicationID = 0;
-  uint64_t versionID = 0;
-  String requestPlanSHA256;
-  String normalizedPlanSHA256;
-  String artifactSHA256;
-  uint64_t artifactBytes = 0;
-  uint64_t acceptedAuthorityGeneration = 0;
-  uint128_t acceptedMasterUUID = 0;
-  int64_t acceptedMasterBootNs = 0;
-};
-
-template <typename S>
-static void serialize(S&& serializer, ProdigyStatelessDeploymentAdmission& admission)
-{
-  serializer.value16b(admission.operationID);
-  serializer.value16b(admission.clusterUUID);
-  serializer.value8b(admission.deploymentID);
-  serializer.value2b(admission.applicationID);
-  serializer.value8b(admission.versionID);
-  serializer.text1b(admission.requestPlanSHA256, 64);
-  serializer.text1b(admission.normalizedPlanSHA256, 64);
-  serializer.text1b(admission.artifactSHA256, 64);
-  serializer.value8b(admission.artifactBytes);
-  serializer.value8b(admission.acceptedAuthorityGeneration);
-  serializer.value16b(admission.acceptedMasterUUID);
-  serializer.value8b(admission.acceptedMasterBootNs);
-}
-
-static inline bool prodigyStatelessDeploymentAdmissionValid(const ProdigyStatelessDeploymentAdmission& admission)
-{
-  return admission.operationID != 0 && admission.clusterUUID != 0 &&
-         admission.deploymentID != 0 && admission.applicationID != 0 && admission.versionID != 0 &&
-         ApplicationConfig::extractApplicationID(admission.deploymentID) == admission.applicationID &&
-         admission.requestPlanSHA256.size() == 64 && admission.normalizedPlanSHA256.size() == 64 &&
-         admission.artifactSHA256.size() == 64 && admission.artifactBytes != 0 &&
-         admission.acceptedAuthorityGeneration != 0 && admission.acceptedMasterUUID != 0 &&
-         admission.acceptedMasterBootNs != 0;
-}
-
-static inline bool prodigyStatelessDeploymentAdmissionEqual(
-    const ProdigyStatelessDeploymentAdmission& a,
-    const ProdigyStatelessDeploymentAdmission& b)
-{
-  return a.operationID == b.operationID && a.clusterUUID == b.clusterUUID &&
-         a.deploymentID == b.deploymentID && a.applicationID == b.applicationID && a.versionID == b.versionID &&
-         a.requestPlanSHA256.equals(b.requestPlanSHA256) &&
-         a.normalizedPlanSHA256.equals(b.normalizedPlanSHA256) &&
-         a.artifactSHA256.equals(b.artifactSHA256) && a.artifactBytes == b.artifactBytes &&
-         a.acceptedAuthorityGeneration == b.acceptedAuthorityGeneration &&
-         a.acceptedMasterUUID == b.acceptedMasterUUID && a.acceptedMasterBootNs == b.acceptedMasterBootNs;
-}
-
-static inline bool prodigyStatelessDeploymentAdmissionsEqual(
-    const Vector<ProdigyStatelessDeploymentAdmission>& lhs,
-    const Vector<ProdigyStatelessDeploymentAdmission>& rhs)
-{
-  if (lhs.size() != rhs.size()) return false;
-  for (uint32_t index = 0; index < lhs.size(); ++index)
-    if (!prodigyStatelessDeploymentAdmissionEqual(lhs[index], rhs[index])) return false;
-  return true;
-}
-
-static inline bool prodigyStatelessDeploymentAdmissionsValid(
-    const Vector<ProdigyStatelessDeploymentAdmission>& admissions, uint64_t generation)
-{
-  if (admissions.size() > 4096) return false;
-  for (uint32_t index = 0; index < admissions.size(); ++index)
-  {
-    if (!prodigyStatelessDeploymentAdmissionValid(admissions[index]) ||
-        admissions[index].acceptedAuthorityGeneration > generation) return false;
-    for (uint32_t earlier = 0; earlier < index; ++earlier)
-      if (admissions[earlier].operationID == admissions[index].operationID ||
-          admissions[earlier].deploymentID == admissions[index].deploymentID) return false;
-  }
-  return true;
-}
-
-// Immutable proof that a completed stateless successor retired one exact
-// admitted predecessor. Plans and admission receipts remain independently owned.
-class ProdigyStatelessDeploymentRetirement {
-public:
-  uint64_t predecessorDeploymentID = 0;
-  uint64_t successorDeploymentID = 0;
-  String predecessorPlanSHA256;
-  String successorPlanSHA256;
-  uint64_t completedAuthorityGeneration = 0;
-};
-
-template <typename S>
-static void serialize(S&& serializer, ProdigyStatelessDeploymentRetirement& retirement)
-{
-  serializer.value8b(retirement.predecessorDeploymentID);
-  serializer.value8b(retirement.successorDeploymentID);
-  serializer.text1b(retirement.predecessorPlanSHA256, 64);
-  serializer.text1b(retirement.successorPlanSHA256, 64);
-  serializer.value8b(retirement.completedAuthorityGeneration);
-}
-
-static inline bool prodigyStatelessDeploymentRetirementsEqual(
-    const Vector<ProdigyStatelessDeploymentRetirement>& a,
-    const Vector<ProdigyStatelessDeploymentRetirement>& b)
-{
-  if (a.size() != b.size()) return false;
-  for (uint32_t i = 0; i < a.size(); ++i)
-    if (a[i].predecessorDeploymentID != b[i].predecessorDeploymentID ||
-        a[i].successorDeploymentID != b[i].successorDeploymentID ||
-        !a[i].predecessorPlanSHA256.equals(b[i].predecessorPlanSHA256) ||
-        !a[i].successorPlanSHA256.equals(b[i].successorPlanSHA256) ||
-        a[i].completedAuthorityGeneration != b[i].completedAuthorityGeneration) return false;
-  return true;
-}
-
-// The predecessor must be bound to its immutable admission. A successor
-// without an admission is legal; its exact plan must be checked by the Brain
-// against the authoritative plan store before accepting the transition.
-static inline bool prodigyStatelessDeploymentRetirementsValid(
-    const Vector<ProdigyStatelessDeploymentRetirement>& retirements,
-    const Vector<ProdigyStatelessDeploymentAdmission>& admissions, uint64_t generation)
-{
-  if (retirements.size() > 4096) return false;
-  for (uint32_t i = 0; i < retirements.size(); ++i)
-  {
-    const auto& r = retirements[i];
-    const uint16_t app = ApplicationConfig::extractApplicationID(r.predecessorDeploymentID);
-    if (!r.predecessorDeploymentID || !r.successorDeploymentID ||
-        r.successorDeploymentID <= r.predecessorDeploymentID || !app ||
-        app != ApplicationConfig::extractApplicationID(r.successorDeploymentID) ||
-        !prodigyIsSHA256HexDigest(r.predecessorPlanSHA256) ||
-        !prodigyIsSHA256HexDigest(r.successorPlanSHA256) ||
-        !r.completedAuthorityGeneration || r.completedAuthorityGeneration > generation) return false;
-    bool predecessorFound = false;
-    for (const auto& admission : admissions)
-    {
-      if (admission.deploymentID == r.predecessorDeploymentID)
-      {
-        if (predecessorFound || !admission.normalizedPlanSHA256.equals(r.predecessorPlanSHA256) ||
-            admission.acceptedAuthorityGeneration >= r.completedAuthorityGeneration) return false;
-        predecessorFound = true;
-      }
-      if (admission.deploymentID == r.successorDeploymentID &&
-          (!admission.normalizedPlanSHA256.equals(r.successorPlanSHA256) ||
-           admission.acceptedAuthorityGeneration >= r.completedAuthorityGeneration)) return false;
-    }
-    if (!predecessorFound) return false;
-    for (uint32_t earlier = 0; earlier < i; ++earlier)
-      if (retirements[earlier].predecessorDeploymentID == r.predecessorDeploymentID) return false;
-  }
-  return true;
-}
-
-class ProdigyStatelessDeploymentAdmissionRequest {
-public:
-  uint8_t version = 1;
-  uint128_t operationID = 0;
-  uint128_t clusterUUID = 0;
-  uint64_t expectedAuthorityGeneration = 0;
-  uint128_t expectedMasterUUID = 0;
-  int64_t expectedMasterBootNs = 0;
-  String requestPlanSHA256;
-  String artifactSHA256;
-  uint64_t artifactBytes = 0;
-};
-
-template <typename S>
-static void serialize(S&& serializer, ProdigyStatelessDeploymentAdmissionRequest& request)
-{
-  serializer.value1b(request.version);
-  serializer.value16b(request.operationID);
-  serializer.value16b(request.clusterUUID);
-  serializer.value8b(request.expectedAuthorityGeneration);
-  serializer.value16b(request.expectedMasterUUID);
-  serializer.value8b(request.expectedMasterBootNs);
-  serializer.text1b(request.requestPlanSHA256, 64);
-  serializer.text1b(request.artifactSHA256, 64);
-  serializer.value8b(request.artifactBytes);
-}
-
-
-class StatelessDeploymentAdmissionReceipt {
-public:
-  uint8_t version = 2;
-  bool supported = true;
-  bool peersCapable = false;
-  bool accepted = false;
-  String failure;
-  ProdigyStatelessDeploymentAdmission admission;
-  uint64_t currentAuthorityGeneration = 0;
-  uint128_t currentMasterUUID = 0;
-  int64_t currentMasterBootNs = 0;
-  uint32_t nTarget = 0;
-  uint32_t nDeployed = 0;
-  uint32_t nHealthy = 0;
-  bool live = false;
-  bool launchPending = false;
-};
-
-template <typename S>
-static void serialize(S&& serializer, StatelessDeploymentAdmissionReceipt& receipt)
-{
-  serializer.value1b(receipt.version);
-  serializer.value1b(receipt.supported);
-  serializer.value1b(receipt.peersCapable);
-  serializer.value1b(receipt.accepted);
-  serializer.text1b(receipt.failure, 4096);
-  serializer.object(receipt.admission);
-  serializer.value8b(receipt.currentAuthorityGeneration);
-  serializer.value16b(receipt.currentMasterUUID);
-  serializer.value8b(receipt.currentMasterBootNs);
-  serializer.value4b(receipt.nTarget);
-  serializer.value4b(receipt.nDeployed);
-  serializer.value4b(receipt.nHealthy);
-  serializer.value1b(receipt.live);
-  serializer.value1b(receipt.launchPending);
-}
-
-
 constexpr uint32_t ProdigyMachineFragmentAssignmentMaximumRecords = 65'535;
 
 class ProdigyMachineFragmentAssignment {
@@ -13368,8 +13144,6 @@ public:
   // Version-twenty-five desired global membership projections. Pending means
   // exactly that: Brain must not turn this admin input into a voting config.
   Vector<GlobalSingleWriterMembershipProjection> globalSingleWriterMembershipProjections;
-  Vector<ProdigyStatelessDeploymentAdmission> statelessDeploymentAdmissions;
-  Vector<ProdigyStatelessDeploymentRetirement> statelessDeploymentRetirements;
   // Zero is the pre-v21 unlimited follower behavior. Explicit requests use
   // one or two and persist their durable transition/readiness checkpoints.
   uint8_t updateSelfFollowerConcurrency = 0;
@@ -13421,8 +13195,6 @@ public:
   {
     if (generation != other.generation || hasCompletedInitialMasterElection != other.hasCompletedInitialMasterElection || transportTLSAuthority != other.transportTLSAuthority || nextMintedClientTlsGeneration != other.nextMintedClientTlsGeneration || nextTlsResumptionGeneration != other.nextTlsResumptionGeneration || nextPendingAddMachinesOperationID != other.nextPendingAddMachinesOperationID || nextPendingElasticAddressOperationID != other.nextPendingElasticAddressOperationID || nextDNSIntentRevision != other.nextDNSIntentRevision || tlsResumptionSnapshotsByWormhole.size() != other.tlsResumptionSnapshotsByWormhole.size() || pendingAddMachinesOperations.size() != other.pendingAddMachinesOperations.size() || pendingAddMachinesProvisioningIntents.size() != other.pendingAddMachinesProvisioningIntents.size() || pendingAutonomousProvisioningOperations.size() != other.pendingAutonomousProvisioningOperations.size() || pendingElasticAddressAssignments.size() != other.pendingElasticAddressAssignments.size() || pendingElasticAddressReleases.size() != other.pendingElasticAddressReleases.size() || localTopologySiblingReplayMarkers.size() != other.localTopologySiblingReplayMarkers.size() || statefulWorkerTopologyUpgradeOperations.size() != other.statefulWorkerTopologyUpgradeOperations.size() || statefulServingAuthorities.size() != other.statefulServingAuthorities.size() || deferredStatefulScaleIntents.size() != other.deferredStatefulScaleIntents.size() || materializedStatefulRecoveryOperations.size() != other.materializedStatefulRecoveryOperations.size() || materializedStatefulRecoveryRetries.size() != other.materializedStatefulRecoveryRetries.size() || retainedStatefulRearmProofs.size() != other.retainedStatefulRearmProofs.size() || apiCredentialExpiryNotices.size() != other.apiCredentialExpiryNotices.size() || machineSchemas.size() != other.machineSchemas.size() || routableResourceLeases.size() != other.routableResourceLeases.size() || publicTlsCertificates.size() != other.publicTlsCertificates.size() || privateTlsVaultLifecycles.size() != other.privateTlsVaultLifecycles.size() || taskExecutions.size() != other.taskExecutions.size() || mothershipTunnelProviderDesiredState != other.mothershipTunnelProviderDesiredState || updateSelf != other.updateSelf || updateSelfFollowerConcurrency != other.updateSelfFollowerConcurrency || updateSelfFollowerTransitionIssuedPeerKeys != other.updateSelfFollowerTransitionIssuedPeerKeys || updateSelfFollowerReadyPeerKeys != other.updateSelfFollowerReadyPeerKeys ||
         prodigyDeploymentPlacementPoliciesEqual(deploymentPlacementPolicies, other.deploymentPlacementPolicies) == false ||
-        prodigyStatelessDeploymentAdmissionsEqual(statelessDeploymentAdmissions, other.statelessDeploymentAdmissions) == false ||
-        prodigyStatelessDeploymentRetirementsEqual(statelessDeploymentRetirements, other.statelessDeploymentRetirements) == false ||
         prodigyClusterPairEnrollmentsEqual(clusterPairEnrollments, other.clusterPairEnrollments) == false ||
         clusterPairEnrollmentOperations.size() != other.clusterPairEnrollmentOperations.size() ||
         prodigyLocalCousinServicePermissionsEqual(localCousinServicePermissions, other.localCousinServicePermissions) == false ||
@@ -14625,6 +14397,24 @@ static void serialize(S&& serializer, BrainReplicatedContainerRuntimeState& stat
   serializer.value1b(state.wormholeRuntimeFailureSuppressedReady);
 }
 
+// Decode-time reason for a runtime-state record that still carries live state
+// for a retired multi-cluster feature. The reader sets it immediately before
+// failing closed; persistent loaders surface it to the operator.
+inline thread_local const char *prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+
+// Compatibility-test hook only. When non-zero (8-29, never 6), a writer emits
+// that exact pre-v30 cumulative layout, with every retired multi-cluster slot
+// written as the canonical empty container, so tests can prove that old
+// single-cluster records still decode. Production code never sets it.
+inline thread_local uint64_t prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting = 0;
+
+constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredStatelessAdmissionFailure =
+    "persistent brain runtime state carries live cross-cluster stateless deployment admissions; "
+    "this single-cluster Prodigy no longer supports them. Migrate that state off (or downgrade) before upgrading";
+constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredStatelessRetirementFailure =
+    "persistent brain runtime state carries live cross-cluster stateless deployment retirements; "
+    "this single-cluster Prodigy no longer supports them. Migrate that state off (or downgrade) before upgrading";
+
 // Package-only version-five framing keeps its optional container view inside the
 // final runtime-state field, so legacy package records retain their exact outer
 // boundary before metric samples.
@@ -14658,10 +14448,23 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // Version 28 appends an admitted local worker bundle transition binding and
   // version 29 its bootstrap-checkpoint commit proof; both retain all
   // preceding slots.
-  constexpr uint64_t explicitVersion = 29;
+  //
+  // Version 30 is the single-cluster layout. It is cumulative through v29
+  // but omits every multi-cluster slot: stateless admissions (v8), cluster
+  // pair enrollments (v10) and their operations (v12), local COUSIN service
+  // permissions (v15), COUSIN routes (v18), cross-cluster MASQUE gateway
+  // authorities (v20) and stateless retirements (v21). It always carries the
+  // v28 worker bundle transition and v29 commit proof tails, in their v29
+  // position, empty when no transition is admitted. Versions 1-29 still
+  // decode; their retired admission and retirement slots must be the
+  // canonical empty container (one zero count byte). A pre-v30 binary cannot
+  // read v30 and fails closed.
+  constexpr uint64_t explicitVersion = 30;
+  constexpr uint64_t singleClusterVersion = 30;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
+  uint64_t version = 0;
   bool hasMaterializedStatefulRecoveryOperations = false;
   bool hasApiCredentialExpiryNotices = false;
   bool hasAllMachineRecoveryWitnesses = false;
@@ -14669,8 +14472,9 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasContainerRuntimeStates = false;
   bool hasDeploymentPlacementPolicies = false;
   bool hasStatefulServingAuthorities = false;
-  bool hasStatelessDeploymentAdmissions = false;
+  bool hasRetiredAdmissionSlot = false;
   bool hasExplicitUpdateSelfFollowerConcurrency = false;
+  bool permitsZeroUpdateSelfFollowerConcurrency = false;
   bool hasClusterPairEnrollments = false;
   bool hasTransportCredentialEnrollments = false;
   bool hasClusterPairEnrollmentOperations = false;
@@ -14682,7 +14486,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasCousinRoutes = false;
   bool hasPendingAddMachinesProvisioningIntents = false;
   bool hasCrossClusterMasqueGatewayAuthorities = false;
-  bool hasStatelessDeploymentRetirements = false;
+  bool hasRetiredRetirementSlot = false;
   bool hasRetainedStatefulRearmProofs = false;
   bool hasRetiredStoreSelections = false;
   bool hasRetiredMemberRepairs = false;
@@ -14692,6 +14496,43 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasWorkerBundleTransition = false;
   bool hasWorkerBundleCommitProof = false;
 
+  // Slot presence for every explicit version >= 8 (and the reader's view of
+  // every explicit version). Retired multi-cluster slots exist only before v30.
+  auto applyVersionLayout = [&](uint64_t layoutVersion) {
+    const bool legacy = layoutVersion < singleClusterVersion;
+    hasMaterializedStatefulRecoveryOperations = true;
+    hasApiCredentialExpiryNotices = layoutVersion >= 2;
+    hasAllMachineRecoveryWitnesses = layoutVersion >= 3;
+    hasMaterializedStatefulRecoveryRetries = layoutVersion >= 4;
+    hasContainerRuntimeStates = layoutVersion == 5 || (layoutVersion >= 6 && containerRuntimeStates != nullptr);
+    hasDeploymentPlacementPolicies = layoutVersion >= 6;
+    hasStatefulServingAuthorities = layoutVersion >= 7;
+    hasRetiredAdmissionSlot = legacy && layoutVersion >= 8;
+    hasExplicitUpdateSelfFollowerConcurrency = layoutVersion >= 9;
+    // v10+ (including v30) may carry the zero concurrency placeholder.
+    permitsZeroUpdateSelfFollowerConcurrency = layoutVersion >= 10;
+    hasClusterPairEnrollments = legacy && layoutVersion >= 10;
+    hasTransportCredentialEnrollments = layoutVersion >= 11;
+    hasClusterPairEnrollmentOperations = legacy && layoutVersion >= 12;
+    permitsClusterPairRevocationOperations = layoutVersion >= 13;
+    permitsClusterPairEpochOperations = layoutVersion >= 14;
+    hasLocalCousinServicePermissions = legacy && layoutVersion >= 15;
+    permitsTransportCredentialLifecycleOperations = layoutVersion >= 16;
+    hasMachineFragmentAssignments = layoutVersion >= 17;
+    hasCousinRoutes = legacy && layoutVersion >= 18;
+    hasPendingAddMachinesProvisioningIntents = layoutVersion >= 19;
+    hasCrossClusterMasqueGatewayAuthorities = legacy && layoutVersion >= 20;
+    hasRetiredRetirementSlot = legacy && layoutVersion >= 21;
+    hasRetainedStatefulRearmProofs = layoutVersion >= 22;
+    hasRetiredStoreSelections = layoutVersion == 23 || layoutVersion == 24;
+    hasRetiredMemberRepairs = layoutVersion == 24;
+    hasGlobalSingleWriterMembershipProjections = layoutVersion >= 25;
+    hasStatefulLocalTopologyHandoffs = layoutVersion >= 26;
+    hasLocalTopologySiblingReplayMarkers = layoutVersion >= 27;
+    hasWorkerBundleTransition = layoutVersion >= 28;
+    hasWorkerBundleCommitProof = layoutVersion >= 29;
+  };
+
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     hasMaterializedStatefulRecoveryOperations = state.materializedStatefulRecoveryOperations.empty() == false;
@@ -14700,128 +14541,102 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     hasMaterializedStatefulRecoveryRetries = state.materializedStatefulRecoveryRetries.empty() == false;
     hasDeploymentPlacementPolicies = state.deploymentPlacementPolicies.empty() == false;
     hasStatefulServingAuthorities = state.statefulServingAuthorities.empty() == false;
-    hasStatelessDeploymentAdmissions = state.statelessDeploymentAdmissions.empty() == false;
     // The two merged histories used incompatible v6 layouts. Placement-only
     // state now uses the already cumulative v7 layout with empty serving tails.
     if (hasDeploymentPlacementPolicies) hasStatefulServingAuthorities = true;
     if (hasStatefulServingAuthorities) hasDeploymentPlacementPolicies = true;
-    // Version eight is cumulative. Readers consume the v6 placement and v7
-    // serving containers before the v8 admission tail, even when those older
-    // collections are empty.
-    if (hasStatelessDeploymentAdmissions)
-    {
-      hasDeploymentPlacementPolicies = true;
-      hasStatefulServingAuthorities = true;
-    }
     // Version six has a package-only container slot before the policy tail.
     // Emit that slot even when empty whenever the enclosing package supplies it.
     hasContainerRuntimeStates = containerRuntimeStates != nullptr &&
                                 (containerRuntimeStates->empty() == false || hasDeploymentPlacementPolicies);
-    // Version-four framing is cumulative: emit the earlier optional fields
-    // (empty when unused) so a version-three reader has an unambiguous tail.
-    hasClusterPairEnrollments = state.clusterPairEnrollments.empty() == false;
-    hasClusterPairEnrollmentOperations = state.clusterPairEnrollmentOperations.empty() == false;
-    const bool hasTransportCredentialLifecycleOperations = std::any_of(
-        state.transportCredentialEnrollmentOperations.begin(), state.transportCredentialEnrollmentOperations.end(),
-        [](const auto& operation) { return operation.protocolVersion >= 2; });
-    hasMachineFragmentAssignments = state.machineFragmentAssignments.empty() == false;
-    hasCousinRoutes = state.cousinRoutes.empty() == false;
-    hasPendingAddMachinesProvisioningIntents = state.pendingAddMachinesProvisioningIntents.empty() == false;
-    hasStatelessDeploymentRetirements = !state.statelessDeploymentRetirements.empty();
-    hasWorkerBundleCommitProof = !state.updateSelf.bootstrapCheckpointSHA256.empty() ||
+    // Any state that needs a tail from version eight onward is written in a
+    // cumulative layout below, so only the v1-v7 minimal-version selection
+    // is computed here. It stays byte-identical to the pre-v30 writer.
+    const bool multiClusterStatePresent =
+        !state.clusterPairEnrollments.empty() || !state.clusterPairEnrollmentOperations.empty() ||
+        !state.localCousinServicePermissions.empty() || !state.cousinRoutes.empty() ||
+        !state.crossClusterMasqueGatewayAuthorities.empty();
+    const bool workerBundleCommitProofPresent = !state.updateSelf.bootstrapCheckpointSHA256.empty() ||
         !state.updateSelf.workerRetirementAuthorizedMachineUUIDs.empty();
-    // v29 appends the commit proof after the cumulative v28 transition, which
-    // follows every v26/v27 local topology tail.
-    hasWorkerBundleTransition = !state.updateSelf.workerBundleTransition.empty() || hasWorkerBundleCommitProof;
-    hasLocalTopologySiblingReplayMarkers = !state.localTopologySiblingReplayMarkers.empty() || hasWorkerBundleTransition;
-    // v27 appends the replay marker after the cumulative v26 handoff table.
-    hasStatefulLocalTopologyHandoffs = !state.statefulLocalTopologyHandoffs.empty() || hasLocalTopologySiblingReplayMarkers;
-    hasGlobalSingleWriterMembershipProjections =
-        !state.globalSingleWriterMembershipProjections.empty() || hasStatefulLocalTopologyHandoffs;
-    hasRetainedStatefulRearmProofs = !state.retainedStatefulRearmProofs.empty() || hasGlobalSingleWriterMembershipProjections;
-    hasCrossClusterMasqueGatewayAuthorities = !state.crossClusterMasqueGatewayAuthorities.empty() || hasStatelessDeploymentRetirements;
-    // Version 22 is cumulative through the v21 retirement container. Emit
-    // every earlier tail, even when empty, before the re-arm proof sidecar.
-    if (hasRetainedStatefulRearmProofs)
+    // v29 appends the commit proof after the cumulative v28 transition.
+    const bool workerBundleTransitionPresent =
+        !state.updateSelf.workerBundleTransition.empty() || workerBundleCommitProofPresent;
+    const bool needsVersionEightTail =
+        state.updateSelfFollowerConcurrency != 0 || multiClusterStatePresent ||
+        !state.transportCredentialEnrollments.empty() || !state.transportCredentialEnrollmentOperations.empty() ||
+        !state.machineFragmentAssignments.empty() || !state.pendingAddMachinesProvisioningIntents.empty() ||
+        !state.retainedStatefulRearmProofs.empty() || !state.globalSingleWriterMembershipProjections.empty() ||
+        !state.statefulLocalTopologyHandoffs.empty() || !state.localTopologySiblingReplayMarkers.empty() ||
+        workerBundleTransitionPresent;
+    const uint64_t legacyWriteVersion = prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting;
+    if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
     {
-      hasStatelessDeploymentRetirements = true;
-      hasCrossClusterMasqueGatewayAuthorities = true;
+      version = legacyWriteVersion;
+      applyVersionLayout(version);
     }
-    if (hasCrossClusterMasqueGatewayAuthorities) hasPendingAddMachinesProvisioningIntents = true;
-    // Version nineteen is cumulative through the v18 route container.
-    if (hasPendingAddMachinesProvisioningIntents) hasCousinRoutes = true;
-    // Version eighteen is cumulative through the version-seventeen fragment
-    // registry. Emit its bounded empty container when routes are present so
-    // the reader cannot consume route bytes as fragment assignments.
-    if (hasCousinRoutes) hasMachineFragmentAssignments = true;
-    permitsTransportCredentialLifecycleOperations =
-        hasTransportCredentialLifecycleOperations || hasMachineFragmentAssignments || hasCousinRoutes ||
-        hasPendingAddMachinesProvisioningIntents;
-    // Versions sixteen and seventeen include every earlier tail, even when empty.
-    hasLocalCousinServicePermissions = !state.localCousinServicePermissions.empty() ||
-                                       permitsTransportCredentialLifecycleOperations || hasCousinRoutes ||
-                                       hasPendingAddMachinesProvisioningIntents;
-    // Version fifteen is cumulative through the v12 operation container.
-    // Emit that bounded empty container when the new policy tail is present.
-    if (hasLocalCousinServicePermissions) hasClusterPairEnrollmentOperations = true;
-    hasTransportCredentialEnrollments = state.transportCredentialEnrollments.empty() == false || state.transportCredentialEnrollmentOperations.empty() == false || hasClusterPairEnrollmentOperations || hasLocalCousinServicePermissions;
-    // Version 11 retains the version-10 container even when there are no pairs.
-    if (hasTransportCredentialEnrollments || hasClusterPairEnrollmentOperations || hasLocalCousinServicePermissions) hasClusterPairEnrollments = true;
-    // Version 10 is cumulative and may use a zero concurrency placeholder
-    // while retaining the pre-v21 unlimited behavior.
-    hasExplicitUpdateSelfFollowerConcurrency = state.updateSelfFollowerConcurrency != 0 || hasClusterPairEnrollments || hasTransportCredentialEnrollments || hasClusterPairEnrollmentOperations;
-    if (hasExplicitUpdateSelfFollowerConcurrency)
+    else if (multiClusterStatePresent)
     {
-      // Version nine is cumulative and retains P6's v6-v8 field order.
-      hasDeploymentPlacementPolicies = true;
-      hasStatefulServingAuthorities = true;
-      hasStatelessDeploymentAdmissions = true;
-      hasContainerRuntimeStates = containerRuntimeStates != nullptr;
+      // TEMPORARY (single-cluster refactor intermediate state): a
+      // multi-cluster feature whose slot v30 omits is still live in this
+      // build. Keep the pre-v30 writer's minimal cumulative legacy version
+      // (v10-v29) so such records stay byte-identical; its retired admission
+      // and retirement slots are always empty. The MASQUE and COUSIN/pair
+      // removal steps delete this branch.
+      version = 10;
+      auto raise = [&](bool present, uint64_t minimum) { if (present && version < minimum) version = minimum; };
+      const auto& pairOperations = state.clusterPairEnrollmentOperations;
+      raise(!state.transportCredentialEnrollments.empty() || !state.transportCredentialEnrollmentOperations.empty(), 11);
+      raise(!pairOperations.empty(), std::any_of(pairOperations.begin(), pairOperations.end(),
+          [](const auto& operation) { return operation.protocolVersion >= 2; }) ? 13 : 12);
+      raise(std::any_of(pairOperations.begin(), pairOperations.end(),
+          [](const auto& operation) { return operation.protocolVersion >= 3; }), 14);
+      raise(!state.localCousinServicePermissions.empty(), 15);
+      raise(std::any_of(state.transportCredentialEnrollmentOperations.begin(),
+                        state.transportCredentialEnrollmentOperations.end(),
+          [](const auto& operation) { return operation.protocolVersion >= 2; }), 16);
+      raise(!state.machineFragmentAssignments.empty(), 17);
+      raise(!state.cousinRoutes.empty(), 18);
+      raise(!state.pendingAddMachinesProvisioningIntents.empty(), 19);
+      raise(!state.crossClusterMasqueGatewayAuthorities.empty(), 20);
+      raise(!state.retainedStatefulRearmProofs.empty(), 22);
+      raise(!state.globalSingleWriterMembershipProjections.empty(), 25);
+      raise(!state.statefulLocalTopologyHandoffs.empty(), 26);
+      raise(!state.localTopologySiblingReplayMarkers.empty(), 27);
+      raise(workerBundleTransitionPresent, 28);
+      raise(workerBundleCommitProofPresent, 29);
+      applyVersionLayout(version);
     }
-    // Version-four framing is cumulative: emit the earlier optional fields
-    // (empty when unused) so a version-three reader has an unambiguous tail.
-    if (hasAllMachineRecoveryWitnesses || hasMaterializedStatefulRecoveryRetries || hasContainerRuntimeStates || hasDeploymentPlacementPolicies || hasStatefulServingAuthorities || hasStatelessDeploymentAdmissions || hasExplicitUpdateSelfFollowerConcurrency)
+    else if (needsVersionEightTail)
     {
-      hasMaterializedStatefulRecoveryOperations = true;
-      hasApiCredentialExpiryNotices = true;
-      hasAllMachineRecoveryWitnesses = true;
-      hasMaterializedStatefulRecoveryRetries = true;
+      version = singleClusterVersion;
+      applyVersionLayout(version);
     }
-    if (hasMaterializedStatefulRecoveryOperations || hasApiCredentialExpiryNotices || hasAllMachineRecoveryWitnesses || hasMaterializedStatefulRecoveryRetries || hasContainerRuntimeStates || hasDeploymentPlacementPolicies || hasStatefulServingAuthorities || hasStatelessDeploymentAdmissions || hasExplicitUpdateSelfFollowerConcurrency || hasPendingAddMachinesProvisioningIntents)
+    else
+    {
+      // Version-four framing is cumulative: emit the earlier optional fields
+      // (empty when unused) so a version-three reader has an unambiguous tail.
+      if (hasAllMachineRecoveryWitnesses || hasMaterializedStatefulRecoveryRetries || hasContainerRuntimeStates || hasDeploymentPlacementPolicies || hasStatefulServingAuthorities)
+      {
+        hasMaterializedStatefulRecoveryOperations = true;
+        hasApiCredentialExpiryNotices = true;
+        hasAllMachineRecoveryWitnesses = true;
+        hasMaterializedStatefulRecoveryRetries = true;
+      }
+      if (hasMaterializedStatefulRecoveryOperations || hasApiCredentialExpiryNotices || hasAllMachineRecoveryWitnesses || hasMaterializedStatefulRecoveryRetries || hasContainerRuntimeStates || hasDeploymentPlacementPolicies || hasStatefulServingAuthorities)
+      {
+        version = 1;
+        if (hasApiCredentialExpiryNotices) version = 2;
+        if (hasAllMachineRecoveryWitnesses) version = 3;
+        if (hasMaterializedStatefulRecoveryRetries) version = 4;
+        if (hasContainerRuntimeStates) version = 5;
+        if (hasDeploymentPlacementPolicies) version = 6;
+        if (hasStatefulServingAuthorities) version = 7;
+      }
+    }
+    if (version != 0)
     {
       uint64_t marker = versionMarker;
       serializer.value8b(marker);
-
-      const bool hasPairRevocationOperations = std::any_of(state.clusterPairEnrollmentOperations.begin(), state.clusterPairEnrollmentOperations.end(),
-          [](const auto& operation) { return operation.protocolVersion >= 2; });
-      const bool hasPairEpochOperations = std::any_of(state.clusterPairEnrollmentOperations.begin(), state.clusterPairEnrollmentOperations.end(),
-          [](const auto& operation) { return operation.protocolVersion >= 3; });
-      uint64_t version = 1;
-      if (hasApiCredentialExpiryNotices) version = 2;
-      if (hasAllMachineRecoveryWitnesses) version = 3;
-      if (hasMaterializedStatefulRecoveryRetries) version = 4;
-      if (hasContainerRuntimeStates) version = 5;
-      if (hasDeploymentPlacementPolicies) version = 6;
-      if (hasStatefulServingAuthorities) version = 7;
-      if (hasStatelessDeploymentAdmissions) version = 8;
-      if (hasExplicitUpdateSelfFollowerConcurrency) version = 9;
-      if (hasClusterPairEnrollments) version = 10;
-      if (hasTransportCredentialEnrollments) version = 11;
-      if (hasClusterPairEnrollmentOperations) version = hasPairRevocationOperations ? 13 : 12;
-      if (hasPairEpochOperations) version = 14;
-      if (hasLocalCousinServicePermissions) version = 15;
-      if (hasTransportCredentialLifecycleOperations) version = 16;
-      if (hasMachineFragmentAssignments) version = 17;
-      if (hasCousinRoutes) version = 18;
-      if (hasPendingAddMachinesProvisioningIntents) version = 19;
-      if (hasCrossClusterMasqueGatewayAuthorities) version = 20;
-      if (hasStatelessDeploymentRetirements) version = 21;
-      if (hasRetainedStatefulRearmProofs) version = 22;
-      if (hasGlobalSingleWriterMembershipProjections) version = 25;
-      if (hasStatefulLocalTopologyHandoffs) version = 26;
-      if (hasLocalTopologySiblingReplayMarkers) version = 27;
-      if (hasWorkerBundleTransition) version = 28;
-      if (hasWorkerBundleCommitProof) version = 29;
       serializer.value8b(version);
     }
     serializer.value8b(state.generation);
@@ -14831,7 +14646,6 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     serializer.value8b(state.generation);
     if (state.generation == versionMarker)
     {
-      uint64_t version = 0;
       serializer.value8b(version);
       serializer.value8b(state.generation);
       if ((version < 1 || version > explicitVersion) ||
@@ -14850,37 +14664,27 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
         return;
       }
-      hasMaterializedStatefulRecoveryOperations = true;
-      hasApiCredentialExpiryNotices = version >= 2;
-      hasAllMachineRecoveryWitnesses = version >= 3;
-      hasMaterializedStatefulRecoveryRetries = version >= 4;
-      hasContainerRuntimeStates = version == 5 || (version >= 6 && containerRuntimeStates != nullptr);
-      hasDeploymentPlacementPolicies = version >= 6;
-      hasStatefulServingAuthorities = version >= 7;
-      hasStatelessDeploymentAdmissions = version >= 8;
-      hasExplicitUpdateSelfFollowerConcurrency = version >= 9;
-      hasClusterPairEnrollments = version >= 10;
-      hasTransportCredentialEnrollments = version >= 11;
-      hasClusterPairEnrollmentOperations = version >= 12;
-      permitsClusterPairRevocationOperations = version >= 13;
-      permitsClusterPairEpochOperations = version >= 14;
-      hasLocalCousinServicePermissions = version >= 15;
-      permitsTransportCredentialLifecycleOperations = version >= 16;
-      hasMachineFragmentAssignments = version >= 17;
-      hasCousinRoutes = version >= 18;
-      hasPendingAddMachinesProvisioningIntents = version >= 19;
-      hasCrossClusterMasqueGatewayAuthorities = version >= 20;
-      hasStatelessDeploymentRetirements = version >= 21;
-      hasRetainedStatefulRearmProofs = version >= 22;
-      hasRetiredStoreSelections = version == 23 || version == 24;
-      hasRetiredMemberRepairs = version == 24;
-      hasGlobalSingleWriterMembershipProjections = version >= 25;
-      hasStatefulLocalTopologyHandoffs = version >= 26;
-      hasLocalTopologySiblingReplayMarkers = version >= 27;
-      hasWorkerBundleTransition = version >= 28;
-      hasWorkerBundleCommitProof = version >= 29;
+      applyVersionLayout(version);
     }
   }
+
+  // Versions 8-29 carried a retired multi-cluster container at this point.
+  // Writers emit the canonical empty container; readers accept only it.
+  auto retiredEmptySlot = [&](bool present, const char *reason) -> bool {
+    if (!present) return true;
+    uint8_t countPrefix = 0;
+    serializer.value1b(countPrefix);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    {
+      if (countPrefix != 0)
+      {
+        prodigyMasterAuthorityRuntimeStateRetiredStateFailure = reason;
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return false;
+      }
+    }
+    return true;
+  };
 
   serializer.value1b(state.hasCompletedInitialMasterElection);
   serializer.object(state.transportTLSAuthority);
@@ -14964,14 +14768,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     state.statefulServingAuthorities.clear();
     if (servingRuntimeStates != nullptr) servingRuntimeStates->clear();
   }
-  if (hasStatelessDeploymentAdmissions)
-  {
-    serializer.container(state.statelessDeploymentAdmissions, 4096);
-  }
-  else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
-  {
-    state.statelessDeploymentAdmissions.clear();
-  }
+  if (!retiredEmptySlot(hasRetiredAdmissionSlot,
+                        prodigyMasterAuthorityRuntimeStateRetiredStatelessAdmissionFailure)) return;
   if (hasExplicitUpdateSelfFollowerConcurrency)
   {
     serializer.value1b(state.updateSelfFollowerConcurrency);
@@ -14979,7 +14777,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     serializer.object(state.updateSelfFollowerReadyPeerKeys);
     if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
     {
-      if ((state.updateSelfFollowerConcurrency < ProdigyUpdateSelfMinimumConcurrency && !hasClusterPairEnrollments) ||
+      if ((state.updateSelfFollowerConcurrency < ProdigyUpdateSelfMinimumConcurrency && !permitsZeroUpdateSelfFollowerConcurrency) ||
           state.updateSelfFollowerConcurrency > ProdigyUpdateSelfMaximumConcurrency)
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
@@ -15124,18 +14922,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   {
     state.crossClusterMasqueGatewayAuthorities.clear();
   }
-  if (hasStatelessDeploymentRetirements)
-  {
-    serializer.container(state.statelessDeploymentRetirements, 4096);
-    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-      if (!prodigyStatelessDeploymentRetirementsValid(state.statelessDeploymentRetirements,
-                                                       state.statelessDeploymentAdmissions, state.generation))
-        serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  }
-  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-  {
-    state.statelessDeploymentRetirements.clear();
-  }
+  if (!retiredEmptySlot(hasRetiredRetirementSlot,
+                        prodigyMasterAuthorityRuntimeStateRetiredStatelessRetirementFailure)) return;
   if (hasRetainedStatefulRearmProofs)
   {
     serializer.container(state.retainedStatefulRearmProofs, 4096,
@@ -15209,20 +14997,24 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     state.updateSelf.workerRetirementAuthorizedMachineUUIDs.clear();
   }
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-    if ((hasWorkerBundleTransition && state.updateSelf.workerBundleTransition.empty()) ||
+    // v28/v29 carried these tails only for an admitted transition; the
+    // cumulative v30 layout carries them empty when there is none.
+    if ((hasWorkerBundleTransition && version < singleClusterVersion &&
+         state.updateSelf.workerBundleTransition.empty()) ||
         !prodigyPersistentWorkerBundleTransitionValid(state.updateSelf, state.generation))
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  // v23/v24 appended application-database repair containers. Their writer
+  // encodes an empty container as one zero byte. Accept only that canonical
+  // empty form; reject active retired state before allocating or discarding
+  // any payload. Production writers never emit these tails; only the
+  // compatibility-test legacy layout does, and always empty.
+  for (bool present : {hasRetiredStoreSelections, hasRetiredMemberRepairs})
   {
-    // v23/v24 appended application-database repair containers. Their writer
-    // encodes an empty container as one zero byte. Accept only that canonical
-    // empty form; reject active retired state before allocating or discarding
-    // any payload. New writers never emit these tails.
-    for (bool present : {hasRetiredStoreSelections, hasRetiredMemberRepairs})
+    if (!present) continue;
+    uint8_t countPrefix = 0;
+    serializer.value1b(countPrefix);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     {
-      if (!present) continue;
-      uint8_t countPrefix = 0;
-      serializer.value1b(countPrefix);
       if (countPrefix != 0)
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
@@ -15406,34 +15198,6 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
     if (plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && !prodigyGlobalSingleWriterPlanValid(plan))
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
-}
-
-// Validate both exact declarations against the authority's retained plan map.
-// The runtime-state decoder checks the predecessor admission; this check is
-// required when the enclosing authority package supplies its plan map.
-static inline bool prodigyStatelessDeploymentRetirementsMatchPlans(
-    const Vector<ProdigyStatelessDeploymentRetirement>& retirements,
-    const bytell_hash_map<uint64_t, DeploymentPlan>& plans)
-{
-  for (const auto& retirement : retirements)
-  {
-    auto predecessor = plans.find(retirement.predecessorDeploymentID);
-    auto successor = plans.find(retirement.successorDeploymentID);
-    if (predecessor == plans.end() || successor == plans.end()) return false;
-    for (const auto& candidate : {std::pair<const DeploymentPlan *, const String *>
-             {&predecessor->second, &retirement.predecessorPlanSHA256},
-             {&successor->second, &retirement.successorPlanSHA256}})
-    {
-      if (candidate.first->isStateful || candidate.first->config.type != ApplicationType::stateless) return false;
-      DeploymentPlan plan = *candidate.first;
-      String bytes = {}, digest = {};
-      if (!BitseryEngine::serialize(bytes, plan) || !prodigyComputeSHA256Hex(bytes, digest) ||
-          !digest.equals(*candidate.second)) return false;
-    }
-    if (predecessor->second.config.deploymentID() != retirement.predecessorDeploymentID ||
-        successor->second.config.deploymentID() != retirement.successorDeploymentID) return false;
-  }
-  return true;
 }
 
 static inline bool prodigyCousinAutomaticWhiteholePlanValid(const Vector<Whitehole>& whiteholes)
@@ -15624,27 +15388,6 @@ static inline bool prodigyCousinPermissionContainerPlanMatches(
   }
   return plan.isStateful && plan.config.type == ApplicationType::stateful && plan.statefulMeshRoles.hasDistinctServices() &&
       (permission.purpose == ProdigyCousinServicePurpose::clientAuthority || service != plan.statefulMeshRoles.client);
-}
-
-// Public, topology-free half of the P6 target profile.  Brain still resolves
-// the registered prefix and its owning machine before accepting it.
-static inline bool prodigyStatelessDeploymentAdmissionPlanEligible(const DeploymentPlan& plan)
-{
-  if (plan.config.type != ApplicationType::stateless || plan.isStateful ||
-      plan.useHostNetworkNamespace || plan.stateless.nBase != 1 ||
-      !plan.horizontalScalers.empty() || !plan.verticalScalers.empty() ||
-      plan.canaryCount != 0 || plan.canariesMustLiveForMinutes != 0 ||
-      plan.wormholes.size() != 1 || !plan.publicTLS.empty() || !plan.whiteholes.empty() ||
-      !plan.subscriptions.empty() || !plan.advertisements.empty() ||
-      plan.moveConstructively || plan.requiresDatacenterUniqueTag ||
-      plan.hasTlsIssuancePolicy || !plan.hasApiCredentialPolicy ||
-      plan.apiCredentialPolicy.applicationID != plan.config.applicationID ||
-      !plan.apiCredentialPolicy.requiredCredentialNames.empty()) return false;
-  const Wormhole& endpoint = plan.wormholes[0];
-  return endpoint.source == ExternalAddressSource::registeredRoutablePrefix &&
-         endpoint.routablePrefixUUID != 0 && endpoint.layer4 == IPPROTO_TCP &&
-         !endpoint.isQuic && !endpoint.hasDNSConfig && !endpoint.externalAddress.is6 &&
-         endpoint.externalPort != 0 && endpoint.containerPort != 0;
 }
 
 // The materialized recovery owner and the sealed retained-recovery preparer

@@ -111,9 +111,6 @@ public:
   bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
   bool localTopologyHandoffCapabilityAcknowledged = false;
   bool statefulDataAuthorityCapabilityAcknowledged = false;
-  bool statelessDeploymentAdmissionCapabilityAcknowledged = false;
-  bool statelessDeploymentRetirementCapabilityAcknowledged = false;
-  bool pairedSourceRetirementCapabilityAcknowledged = false;
   bool qualificationCancellationCapabilityAcknowledged = false;
   bool hotRetainedHandoffCapabilityAcknowledged = false;
   bool hotRetainedCancellationCapabilityAcknowledged = false;
@@ -267,9 +264,6 @@ public:
     dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
     localTopologyHandoffCapabilityAcknowledged = false;
     statefulDataAuthorityCapabilityAcknowledged = false;
-    statelessDeploymentAdmissionCapabilityAcknowledged = false;
-    statelessDeploymentRetirementCapabilityAcknowledged = false;
-    pairedSourceRetirementCapabilityAcknowledged = false;
     qualificationCancellationCapabilityAcknowledged = false;
     hotRetainedHandoffCapabilityAcknowledged = false;
     hotRetainedCancellationCapabilityAcknowledged = false;
@@ -754,8 +748,6 @@ public:
   virtual void spinApplicationFailed(ApplicationDeployment *deployment, const String& message) = 0;
   virtual void spinApplicationFin(ApplicationDeployment *deployment) = 0;
   virtual bool prepareHotRetainedSuccessorCompletion(ApplicationDeployment *) { return true; }
-  virtual bool prepareStatelessDeploymentRetirement(ApplicationDeployment *) { return true; }
-  virtual void cleanupStatelessRetiredArtifact(uint64_t deploymentID) { ContainerStore::destroy(deploymentID); }
   virtual void operatorCancellationContainersTerminated(ApplicationDeployment *deployment)
   {
     (void)deployment;
@@ -872,8 +864,8 @@ public:
     return canControlNeurons() ? 1 : 0;
   }
 
-  // A durable source-retirement fence blocks every scheduler and ingress path
-  // from assigning a replacement UUID for that deployment.
+  // A durable Hot retained handoff fence blocks every scheduler and ingress
+  // path from assigning a replacement UUID for its source deployment.
   virtual bool deploymentLaunchFenced(uint64_t deploymentID) const
   {
     (void)deploymentID;

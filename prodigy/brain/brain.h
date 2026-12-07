@@ -1364,10 +1364,8 @@ public:
   ProdigyMasterAuthorityRuntimeState runtimeState;
   BrainConfig brainConfig;
   Vector<BrainReplicatedContainerRuntimeState> servingRuntimeStates;
-  // Version three atomically carries the normalized plans referenced by v8
-  // admissions.  A follower can therefore never durably receive the plan
-  // without its immutable operation receipt, or the receipt without its plan.
-  Vector<DeploymentPlan> statelessAdmissionPlans;
+  // Versions three and later reserve the retired stateless-admission plan
+  // container (always empty); version four only signalled paired fences.
 };
 
 template <typename S>
@@ -1433,7 +1431,13 @@ static void serialize(S&& serializer, ProdigyMasterAuthorityStateTransition& tra
   if (transition.version >= 2)
     serializer.container(transition.servingRuntimeStates, 4096);
   if (transition.version >= 3)
-    serializer.container(transition.statelessAdmissionPlans, 4096);
+  {
+    // Retired stateless-admission plan container: positional, always empty.
+    uint8_t retiredAdmissionPlanCount = 0;
+    serializer.value1b(retiredAdmissionPlanCount);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      if (retiredAdmissionPlanCount != 0) serializer.adapter().error(bitsery::ReaderError::InvalidData);
+  }
   // Only this authenticated Brain-to-Brain envelope carries the private root.
   // The shared runtime codec remains suitable for public snapshot descriptors.
   if (transition.version >= 5)
@@ -2848,10 +2852,6 @@ public:
     ContainerStore::PreparedAppArtifact prepared = {};
     Phase phase = Phase::preparing;
     bool taskAdmissionDurable = false;
-    bool statelessAdmission = false;
-    ProdigyStatelessDeploymentAdmissionRequest statelessAdmissionRequest = {};
-    String statelessAdmissionRequestPlanSHA256 = {};
-    bool statelessAdmissionDurable = false;
     bool statefulAdmission = false;
     StatefulDataAuthorityOperation statefulAdmissionRequest;
   };
@@ -2879,12 +2879,6 @@ public:
   };
   bytell_hash_map<uint128_t, HotRetainedMasterArtifactStage> hotRetainedMasterArtifactStages;
 
-  struct PendingStatelessDeploymentAdmissionRequest
-  {
-    ProdigyStatelessDeploymentAdmissionRequest request;
-    String requestPlanSHA256;
-  };
-  bytell_hash_map<uint64_t, PendingStatelessDeploymentAdmissionRequest> pendingStatelessDeploymentAdmissionRequests;
   // Ring-local handoff into the ordinary Discombobulator artifact admission.
   // The durable authority remains statefulServingAuthorities, not this map.
   bytell_hash_map<uint64_t, StatefulDataAuthorityOperation> pendingStatefulDeploymentAdmissionRequests;
@@ -2927,7 +2921,6 @@ public:
     uint32_t minimumHealthyBrains = 0;
     uint32_t requiredContainerRetirementJournalVersion = 0;
     uint32_t targetContainerRetirementJournalVersion = 0;
-    bool statelessRetirementReaderRequired = false;
     uint64_t targetBinaryVersion = 0;
     String admittedTargetContractSHA256 = {};
     bool hasExplicitFollowerConcurrency = false;
@@ -4356,17 +4349,6 @@ public:
     candidate = {};
     candidate.runtimeState = runtimeState;
     candidate.servingRuntimeStates = statefulServingRuntimeStates;
-    for (const ProdigyStatelessDeploymentAdmission& admission :
-         runtimeState.statelessDeploymentAdmissions)
-    {
-      auto plan = deploymentPlans.find(admission.deploymentID);
-      if (plan == deploymentPlans.end() ||
-          !statelessDeploymentAdmissionMatchesPlan(admission, plan->second))
-      {
-        return false;
-      }
-      candidate.statelessAdmissionPlans.push_back(plan->second);
-    }
     ownBrainConfig(brainConfig, candidate.brainConfig);
     return true;
   }
@@ -4763,7 +4745,7 @@ public:
         validatedPlans.push_back(std::move(validated));
         continue;
       }
-      if (pairedSourceRetirementLaunchFencedInValidatedJournal(uploadRetirements, plan.config.deploymentID()))
+      if (prodigyHotPredecessorLaunchFenced(uploadRetirements, plan.config.deploymentID()))
       {
         malformedStateUpload = true;
         return false;
@@ -9409,15 +9391,6 @@ public:
       prefix.append(indexText);
       appendContainerPlanMaps(prefix.c_str(), transition.servingRuntimeStates[index].plan);
     }
-    for (uint32_t index = 0; index < transition.statelessAdmissionPlans.size(); ++index)
-    {
-      String prefix = {};
-      prefix.assign("stateless-admission/"_ctv);
-      String indexText = {};
-      indexText.snprintf<"{itoa}"_ctv>(index);
-      prefix.append(indexText);
-      appendApplicationCapabilities(prefix.c_str(), transition.statelessAdmissionPlans[index].config);
-    }
   }
 
   static void clearElectionFrontierMaps(ProdigyMasterAuthorityStateTransition& transition)
@@ -9438,8 +9411,6 @@ public:
       for (auto& credential : state.plan.credentialBundle.apiCredentials)
         credential.metadata.clear();
     }
-    for (auto& plan : transition.statelessAdmissionPlans)
-      plan.config.capabilities.clear();
   }
 
   bool serializeCurrentMasterAuthorityTransition(
@@ -9448,23 +9419,9 @@ public:
     ProdigyMasterAuthorityStateTransition transition;
     transition.runtimeState = masterAuthorityRuntimeState;
     transition.servingRuntimeStates = statefulServingRuntimeStates;
-    // A v3 admission envelope atomically binds each immutable receipt to the
-    // exact normalized plan.  A legacy receiver cannot deserialize either tail.
-    if (!transition.runtimeState.statelessDeploymentAdmissions.empty())
-    {
-      transition.version = 3;
-      for (const auto& admission : transition.runtimeState.statelessDeploymentAdmissions)
-      {
-        auto plan = deploymentPlans.find(admission.deploymentID);
-        if (plan == deploymentPlans.end() ||
-            !statelessDeploymentAdmissionMatchesPlan(admission, plan->second)) return false;
-        transition.statelessAdmissionPlans.push_back(plan->second);
-      }
-    }
-    else if (!transition.runtimeState.statefulServingAuthorities.empty()) transition.version = 2;
+    if (!transition.runtimeState.statefulServingAuthorities.empty()) transition.version = 2;
     ProdigyContainerRetirementJournal retirementJournal = {};
     if (!decodeContainerRetirementJournal(transition.runtimeState, retirementJournal)) return false;
-    if (!retirementJournal.pairedSourceFences.empty()) transition.version = 4;
     if (internalTransportAEGISRequired())
     {
       if (!prodigyValidatePersistentTransportCredentialEnrollments(
@@ -9622,20 +9579,9 @@ public:
     {
       return;
     }
-    // Version-eight admission records must never be sent to a peer that has
-    // not explicitly proven it understands the tail on this TLS stream.
     ProdigyContainerRetirementJournal replicatedRetirements = {};
     if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, replicatedRetirements)) return;
-    if ((!masterAuthorityRuntimeState.statelessDeploymentAdmissions.empty() &&
-         !statelessDeploymentAdmissionPeersCapable()) ||
-        (!masterAuthorityRuntimeState.statelessDeploymentRetirements.empty() &&
-         !statelessDeploymentRetirementPeersCapable()) ||
-        (!replicatedRetirements.pairedSourceFences.empty() && !pairedSourceRetirementPeersCapable()))
-    {
-      return;
-    }
     if ((onlyUnacknowledged || internalTransportAEGISRequired() || !masterAuthorityRuntimeState.clusterPairEnrollments.empty() || !masterAuthorityRuntimeState.statefulServingAuthorities.empty() ||
-         !masterAuthorityRuntimeState.statelessDeploymentAdmissions.empty() ||
          !masterAuthorityRuntimeState.cousinRoutes.empty() ||
          masterAuthorityRuntimeState.pendingElasticAddressAssignments.empty() == false ||
          masterAuthorityRuntimeState.pendingElasticAddressReleases.empty() == false) &&
@@ -10186,12 +10132,7 @@ public:
         continue;
       }
 
-      const bool retirementIdentity = plans.contains(deploymentID) &&
-          std::any_of(masterAuthorityRuntimeState.statelessDeploymentRetirements.begin(),
-              masterAuthorityRuntimeState.statelessDeploymentRetirements.end(), [&](const auto& retirement) {
-                return retirement.predecessorDeploymentID == deploymentID || retirement.successorDeploymentID == deploymentID;
-              });
-      if (!retirementIdentity) plans.insert_or_assign(deploymentID, deployment->plan);
+      plans.insert_or_assign(deploymentID, deployment->plan);
     }
   }
 
@@ -11828,138 +11769,6 @@ public:
     return response; // Not accepted until the same package has durable peer ACKs.
   }
 
-  bool pairedSourceRetirementPeersCapable() const
-  {
-    if (!statelessDeploymentAdmissionPeersCapable()) return false;
-    ClusterTopology topology = {};
-    if (!loadAuthoritativeClusterTopology(topology)) return false;
-    for (const ClusterMachine& member : topology.machines)
-    {
-      if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
-      BrainView *peer = brainPeerForTopologyMember(member);
-      if (!containerRetirementPeerCapabilityCurrent(peer) ||
-          !peer->pairedSourceRetirementCapabilityAcknowledged) return false;
-    }
-    return true;
-  }
-
-  bool statelessDeploymentAdmissionPeersCapable() const
-  {
-    // Reuse the retirement owner's exact commissioned-membership proof.  A
-    // pending local receipt remains provisional through `accepted`, but an
-    // exact retry may inspect its authenticated peer cohort.
-    if (!weAreMaster || !commissionedRetirementPeersCurrent()) return false;
-    ClusterTopology topology = {};
-    if (!loadAuthoritativeClusterTopology(topology)) return false;
-    for (const ClusterMachine& member : topology.machines)
-    {
-      if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
-      BrainView *peer = brainPeerForTopologyMember(member);
-      if (!containerRetirementPeerCapabilityCurrent(peer) ||
-          !peer->statelessDeploymentAdmissionCapabilityAcknowledged) return false;
-    }
-    return true;
-  }
-
-  // This is intentionally an observation of the existing capability fence,
-  // not a second admission predicate.  Mothership uses it only before it
-  // dispatches a new request, so an operator can distinguish a post-election
-  // peer-handshake delay from an unsupported cluster.
-  void describeStatelessDeploymentAdmissionCapabilityBlocker(String& failure) const
-  {
-    failure.clear();
-    if (!weAreMaster)
-    {
-      failure.assign("stateless admission capability unavailable: local Brain is not master"_ctv);
-      return;
-    }
-
-    ClusterTopology topology = {};
-    if (!loadAuthoritativeClusterTopology(topology))
-    {
-      failure.assign("stateless admission capability unavailable: authoritative topology is unavailable"_ctv);
-      return;
-    }
-
-    const uint32_t topologyBrains = clusterTopologyBrainCount(topology);
-    if (nBrains == 0 || topologyBrains != nBrains)
-    {
-      failure.snprintf<"stateless admission capability unavailable: topologyBrains={itoa} localBrainCount={itoa}"_ctv>(
-          topologyBrains, nBrains);
-      return;
-    }
-
-    uint32_t selfCount = 0;
-    bytell_hash_set<uint128_t> identities = {};
-    for (const ClusterMachine& member : topology.machines)
-    {
-      if (!member.isBrain) continue;
-      if (member.uuid == 0 || !identities.insert(member.uuid).second)
-      {
-        failure.assign("stateless admission capability unavailable: topology has an invalid or duplicate Brain identity"_ctv);
-        return;
-      }
-      if (clusterMachineMatchesThisBrain(member)) ++selfCount;
-    }
-    if (selfCount != 1)
-    {
-      failure.snprintf<"stateless admission capability unavailable: topology selfBrainCount={itoa}"_ctv>(selfCount);
-      return;
-    }
-
-    for (const ClusterMachine& member : topology.machines)
-    {
-      if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
-      BrainView *peer = brainPeerForTopologyMember(member);
-      if (containerRetirementPeerCapabilityCurrent(peer) &&
-          peer->statelessDeploymentAdmissionCapabilityAcknowledged)
-      {
-        continue;
-      }
-
-      String memberUUID = {};
-      memberUUID.assignItoh(member.uuid);
-      String peerUUID = {};
-      String tlsUUID = {};
-      String witnessUUID = {};
-      if (peer != nullptr)
-      {
-        peerUUID.assignItoh(peer->uuid);
-        tlsUUID.assignItoh(peer->tlsPeerUUID);
-        witnessUUID.assignItoh(peer->containerRetirementCapabilityUUID);
-      }
-      failure.snprintf<
-          "stateless admission capability unavailable: peer={} present={itoa} quarantined={itoa} registrationFresh={itoa} socketActive={itoa} tlsEnabled={itoa} tlsNegotiated={itoa} tlsVerified={itoa} peerUUID={} tlsUUID={} version={itoa} bootNs={itoa} ioGeneration={itoa} retirementWitness={itoa} witnessUUID={} witnessBootNs={itoa} witnessIOGeneration={itoa} admissionWitness={itoa} rawActive={itoa} closing={itoa} pendingConnect={itoa} reconnectWaiter={itoa} connector={itoa} heartbeatAgeMs={itoa}"_ctv>(
-          memberUUID,
-          unsigned(peer != nullptr),
-          unsigned(peer != nullptr && peer->quarantined),
-          unsigned(peer != nullptr && peer->registrationFresh),
-          unsigned(peer != nullptr && peerSocketActive(peer)),
-          unsigned(peer != nullptr && peer->transportEncryptionEnabled()),
-          unsigned(peer != nullptr && peer->isTransportNegotiated()),
-          unsigned(peer != nullptr && peer->tlsPeerVerified),
-          peerUUID,
-          tlsUUID,
-          (unsigned long long)(peer != nullptr ? peer->version : 0),
-          (long long)(peer != nullptr ? peer->boottimens : 0),
-          (unsigned long long)(peer != nullptr ? peer->ioGeneration : 0),
-          unsigned(peer != nullptr && peer->containerRetirementCapabilityAcknowledged),
-          witnessUUID,
-          (long long)(peer != nullptr ? peer->containerRetirementCapabilityBootNs : 0),
-          (unsigned long long)(peer != nullptr ? peer->containerRetirementCapabilityIOGeneration : 0),
-          unsigned(peer != nullptr && peer->statelessDeploymentAdmissionCapabilityAcknowledged),
-          unsigned(peer != nullptr && rawStreamIsActive(peer)),
-          unsigned(peer != nullptr && Ring::socketIsClosing(peer)),
-          unsigned(peer != nullptr && peer->connectAttemptPending()),
-          unsigned(peer != nullptr && brainReconnectWaiters.contains(peer)),
-          unsigned(peer != nullptr && peer->weConnectToIt),
-          (long long)(Time::msSinceBoot() - lastBrainPeerHeartbeatTickMs));
-      return;
-    }
-
-    failure.assign("stateless admission capability unavailable: commissioned peer capability predicate is not current"_ctv);
-  }
-
   bool localCousinServicePermissionPeersCapable() const
   {
     if (!weAreMaster || !internalTransportAEGISRequired()) return false;
@@ -12663,229 +12472,9 @@ public:
     return response.success;
   }
 
-  bool statelessDeploymentRetirementPeersCapable() const
-  {
-    if (!statelessDeploymentAdmissionPeersCapable()) return false;
-    ClusterTopology topology = {};
-    if (!loadAuthoritativeClusterTopology(topology)) return false;
-    for (const ClusterMachine& member : topology.machines)
-    {
-      if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
-      BrainView *peer = brainPeerForTopologyMember(member);
-      if (!containerRetirementPeerCapabilityCurrent(peer) ||
-          !peer->statelessDeploymentRetirementCapabilityAcknowledged) return false;
-    }
-    return true;
-  }
-
-  bool statelessDeploymentRetired(uint64_t deploymentID) const
-  {
-    // Records enter follower memory only after validated durable acceptance.
-    // The master may have a pending record, which fences replay but never
-    // authorizes physical cleanup until the exact authority ACK barrier.
-    return std::any_of(masterAuthorityRuntimeState.statelessDeploymentRetirements.begin(),
-        masterAuthorityRuntimeState.statelessDeploymentRetirements.end(), [&](const auto& retirement) {
-          return retirement.predecessorDeploymentID == deploymentID;
-        });
-  }
-
-  void cleanupStatelessRetiredArtifact(uint64_t deploymentID) override
-  {
-    if (!statelessDeploymentRetired(deploymentID)) { ContainerStore::destroy(deploymentID); return; }
-    if (!artifactIO) { ContainerStore::destroy(deploymentID); return; }
-    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    // One FIFO worker publishes artifacts. The empty job is a barrier behind
-    // any publication already submitted before the retirement became visible.
-    // A prepared-but-unpublished artifact cannot pass the Ring-side fence.
-    if (artifactIO->submit(0, [] {}, [this, lifetime, deploymentID] {
-          if (!lifetime.expired() && statelessDeploymentRetired(deploymentID))
-            ContainerStore::destroy(deploymentID);
-        }, [deploymentID](std::exception_ptr) {
-          basics_log("stateless retirement artifact barrier failed deploymentID=%llu\n", (unsigned long long)deploymentID);
-        })) return;
-    (void)deferPersistenceBackpressureContinuation([this, lifetime, deploymentID] {
-      if (!lifetime.expired()) cleanupStatelessRetiredArtifact(deploymentID);
-    });
-  }
-
-  bool statelessDeploymentRetirementAuthorityAcknowledged() const
-  {
-    return masterAuthorityRuntimeStateDurable &&
-        durableMasterAuthorityRuntimeStateGeneration == masterAuthorityRuntimeState.generation &&
-        statelessDeploymentRetirementPeersCapable() &&
-        statelessDeploymentAdmissionAuthorityAcknowledged();
-  }
-
-  bool prepareStatelessDeploymentRetirement(ApplicationDeployment *successor) override
-  {
-    if (!successor) return true;
-    const bool recoveredRetirement = std::any_of(
-        masterAuthorityRuntimeState.statelessDeploymentRetirements.begin(),
-        masterAuthorityRuntimeState.statelessDeploymentRetirements.end(), [&](const auto& retirement) {
-          return retirement.successorDeploymentID == successor->plan.config.deploymentID();
-        });
-    if (recoveredRetirement && !statelessDeploymentRetirementAuthorityAcknowledged()) return false;
-    if (!successor->previous ||
-        successor->previous->plan.config.deploymentID() == successor->plan.config.deploymentID()) return true;
-    auto *predecessor = successor->previous;
-    const uint64_t predecessorID = predecessor->plan.config.deploymentID();
-    const auto admission = std::find_if(masterAuthorityRuntimeState.statelessDeploymentAdmissions.begin(),
-        masterAuthorityRuntimeState.statelessDeploymentAdmissions.end(), [&](const auto& value) {
-          return value.deploymentID == predecessorID;
-        });
-    if (admission == masterAuthorityRuntimeState.statelessDeploymentAdmissions.end()) return true;
-    if (!weAreMaster || !statelessDeploymentRetirementPeersCapable() ||
-        !statelessDeploymentAdmissionMatchesPlan(*admission, predecessor->plan) ||
-        successor->plan.isStateful || successor->plan.config.type != ApplicationType::stateless ||
-        !predecessor->containers.empty() || !predecessor->waitingOnContainers.empty() ||
-        !predecessor->toSchedule.empty() || successor->nDeployed() < successor->nTarget() ||
-        successor->nHealthy() < successor->nTarget()) return false;
-
-    ProdigyStatelessDeploymentRetirement retirement = {};
-    retirement.predecessorDeploymentID = predecessorID;
-    retirement.successorDeploymentID = successor->plan.config.deploymentID();
-    retirement.predecessorPlanSHA256 = admission->normalizedPlanSHA256;
-    String encoded;
-    DeploymentPlan successorPlan = successor->plan;
-    if (!BitseryEngine::serialize(encoded, successorPlan) ||
-        !prodigyComputeSHA256Hex(encoded, retirement.successorPlanSHA256)) return false;
-    auto& retirements = masterAuthorityRuntimeState.statelessDeploymentRetirements;
-    const auto existing = std::find_if(retirements.begin(), retirements.end(), [&](const auto& value) {
-      return value.predecessorDeploymentID == predecessorID;
-    });
-    if (existing != retirements.end())
-      return existing->successorDeploymentID == retirement.successorDeploymentID &&
-          existing->predecessorPlanSHA256 == retirement.predecessorPlanSHA256 &&
-          existing->successorPlanSHA256 == retirement.successorPlanSHA256 &&
-          statelessDeploymentRetirementAuthorityAcknowledged();
-    if (masterAuthorityPersistencePending != 0 || masterAuthorityRuntimeState.generation == UINT64_MAX ||
-        retirements.size() >= 4096) return false;
-    retirement.completedAuthorityGeneration = masterAuthorityRuntimeState.generation + 1;
-    auto candidate = retirements;
-    candidate.push_back(retirement);
-    bytell_hash_map<uint64_t, DeploymentPlan> plans;
-    captureAuthoritativeDeploymentPlans(plans);
-    if (!prodigyStatelessDeploymentRetirementsValid(candidate,
-          masterAuthorityRuntimeState.statelessDeploymentAdmissions, retirement.completedAuthorityGeneration) ||
-        !prodigyStatelessDeploymentRetirementsMatchPlans(candidate, plans)) return false;
-    // Keep both immutable plan identities even if a later successor retires
-    // this successor. A missing blob is never a retirement decision.
-    deploymentPlans.insert_or_assign(predecessorID, predecessor->plan);
-    deploymentPlans.insert_or_assign(retirement.successorDeploymentID, successor->plan);
-    retirements = std::move(candidate);
-#if PRODIGY_DEBUG
-    String retirementOperation, retirementMaster;
-    retirementOperation.assignItoh(admission->operationID);
-    retirementMaster.assignItoh(selfBrainUUID());
-    PRODIGY_DEBUG_LOG("stateless retirement marker queued operation=%s app=%u predecessor=%llu successor=%llu master=%s epoch=%llu generation=%llu durable=%u\n",
-        retirementOperation.c_str(), unsigned(admission->applicationID), (unsigned long long)predecessorID,
-        (unsigned long long)retirement.successorDeploymentID, retirementMaster.c_str(),
-        (unsigned long long)masterAuthorityEpoch, (unsigned long long)retirement.completedAuthorityGeneration,
-        unsigned(masterAuthorityRuntimeStateDurable));
-    PRODIGY_DEBUG_FLUSH();
-#endif
-    commitMasterAuthorityStateChangeAsync([this, predecessorID, successorID = retirement.successorDeploymentID](bool durable) {
-      PRODIGY_DEBUG_LOG("stateless retirement marker completion predecessor=%llu successor=%llu durable=%u epoch=%llu generation=%llu durableGeneration=%llu\n",
-          (unsigned long long)predecessorID, (unsigned long long)successorID, unsigned(durable),
-          (unsigned long long)masterAuthorityEpoch, (unsigned long long)masterAuthorityRuntimeState.generation,
-          (unsigned long long)durableMasterAuthorityRuntimeStateGeneration);
-      PRODIGY_DEBUG_FLUSH();
-    });
-    return statelessDeploymentRetirementAuthorityAcknowledged();
-  }
-
-  bool statelessDeploymentAdmissionIsDurable(const ProdigyStatelessDeploymentAdmission& admission) const
-  {
-    if (!masterAuthorityRuntimeStateDurable ||
-        durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation)
-    {
-      return false;
-    }
-    return std::any_of(masterAuthorityRuntimeState.statelessDeploymentAdmissions.begin(),
-                       masterAuthorityRuntimeState.statelessDeploymentAdmissions.end(),
-                       [&](const auto& current) { return prodigyStatelessDeploymentAdmissionEqual(current, admission); });
-  }
-
-  // The admission record authorizes one normalized plan, not merely an ID.
-  // Keep this check next to the authority owner because the hash covers the
-  // Brain-normalized representation, which is deliberately not a wire field
-  // that Mothership may reconstruct itself.
-  bool statelessDeploymentAdmissionMatchesPlan(
-      const ProdigyStatelessDeploymentAdmission& admission, const DeploymentPlan& plan) const
-  {
-    if (!prodigyStatelessDeploymentAdmissionPlanEligible(plan) ||
-        plan.config.deploymentID() != admission.deploymentID ||
-        plan.config.applicationID != admission.applicationID ||
-        plan.config.versionID != admission.versionID ||
-        plan.config.containerBlobSHA256.equals(admission.artifactSHA256) == false ||
-        plan.config.containerBlobBytes != admission.artifactBytes)
-    {
-      return false;
-    }
-    DeploymentPlan copy = plan;
-    String serialized = {}, digest = {}, failure = {};
-    BitseryEngine::serialize(serialized, copy);
-    return prodigyComputeSHA256Hex(serialized, digest, &failure) &&
-           digest.equals(admission.normalizedPlanSHA256);
-  }
-
-  bool statelessDeploymentAdmissionPlanIsCurrent(const ProdigyStatelessDeploymentAdmission& admission) const
-  {
-    auto plan = deploymentPlans.find(admission.deploymentID);
-    return plan != deploymentPlans.end() && statelessDeploymentAdmissionMatchesPlan(admission, plan->second);
-  }
-
-  // `accepted` is a failure-tolerant receipt, not a local-disk observation.
-  // The v3 record and normalized plan must be durably acknowledged by the
-  // full commissioned cohort before Mothership may retain its accepted-master
-  // tuple for an ambiguous retry.
-  bool statelessDeploymentAdmissionReplicated(const ProdigyStatelessDeploymentAdmission& admission) const
-  {
-    return statelessDeploymentAdmissionIsDurable(admission) &&
-           statelessDeploymentAdmissionPlanIsCurrent(admission) &&
-           statelessDeploymentAdmissionAuthorityAcknowledged();
-  }
-
-  bool statelessDeploymentAdmissionsMatchPersistentPlans(
-      const Vector<ProdigyStatelessDeploymentAdmission>& admissions,
-      const bytell_hash_map<uint64_t, DeploymentPlan>& plans) const
-  {
-    for (const auto& admission : admissions)
-    {
-      auto plan = plans.find(admission.deploymentID);
-      if (plan == plans.end() || statelessDeploymentAdmissionMatchesPlan(admission, plan->second) == false)
-      {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  bool statelessDeploymentAdmissionTransitionPlansValid(
-      const Vector<ProdigyStatelessDeploymentAdmission>& admissions,
-      const Vector<DeploymentPlan>& plans) const
-  {
-    // The v3 tail is a closed one-to-one set.  Reject duplicates and unrelated
-    // plans rather than letting a later map insertion silently alter the
-    // receipt's normalized plan.
-    if (admissions.size() != plans.size() || admissions.size() > 4096) return false;
-    bytell_hash_set<uint64_t> planIDs;
-    for (const auto& plan : plans)
-    {
-      if (!planIDs.insert(plan.config.deploymentID()).second) return false;
-      const auto admission = std::find_if(admissions.begin(), admissions.end(), [&](const auto& candidate) {
-        return candidate.deploymentID == plan.config.deploymentID();
-      });
-      if (admission == admissions.end() ||
-          !statelessDeploymentAdmissionMatchesPlan(*admission, plan)) return false;
-    }
-    return plans.empty() == admissions.empty();
-  }
-
 
   bool deploymentReplicationAllowedForPeer(uint64_t deploymentID, BrainView *peer) const override
   {
-    if (statelessDeploymentRetired(deploymentID)) return false;
     const auto savedPlan = deploymentPlans.find(deploymentID);
     const auto livePlan = deployments.find(deploymentID);
     GlobalSingleWriterMembershipProjection group;
@@ -12893,30 +12482,6 @@ public:
         (livePlan != deployments.end() && livePlan->second && (livePlan->second->plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter)) ||
         desiredGlobalSingleWriterMembership(deploymentID, group);
     if (global && (!peer || peer->version < ProdigyGlobalSingleWriterMinimumVersion)) return false;
-    const auto admission = std::find_if(masterAuthorityRuntimeState.statelessDeploymentAdmissions.begin(),
-        masterAuthorityRuntimeState.statelessDeploymentAdmissions.end(), [&](const auto& candidate) {
-          return candidate.deploymentID == deploymentID;
-        });
-    if (admission == masterAuthorityRuntimeState.statelessDeploymentAdmissions.end()) return true;
-    String serialized = {}, digest = {};
-    return peer != nullptr && statelessDeploymentAdmissionIsDurable(*admission) &&
-           statelessDeploymentAdmissionPlanIsCurrent(*admission) &&
-           serializeCurrentMasterAuthorityTransition(serialized, digest) &&
-           peerHasAcknowledgedCurrentMasterAuthority(peer, digest);
-  }
-
-  bool statelessDeploymentAdmissionAuthorityAcknowledged() const
-  {
-    if (!weAreMaster || !statelessDeploymentAdmissionPeersCapable()) return false;
-    String serialized = {}, digest = {};
-    ClusterTopology topology = {};
-    if (!serializeCurrentMasterAuthorityTransition(serialized, digest) ||
-        !loadAuthoritativeClusterTopology(topology)) return false;
-    for (const ClusterMachine& member : topology.machines)
-    {
-      if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
-      if (!peerHasAcknowledgedCurrentMasterAuthority(brainPeerForTopologyMember(member), digest)) return false;
-    }
     return true;
   }
 
@@ -14838,72 +14403,14 @@ public:
     return decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal) ? journal.version : UINT32_MAX;
   }
 
-  bool pairedSourceRetirementLaunchFencedInValidatedJournal(
-      const ProdigyContainerRetirementJournal& journal, uint64_t deploymentID) const
-  {
-    if (prodigyHotPredecessorLaunchFenced(journal, deploymentID)) return true;
-    const auto *fence = prodigyFindPairedSourceRetirementFenceByDeploymentInValidatedJournal(journal, deploymentID);
-    if (!fence) return false;
-    if (fence->hasStatefulScope) return false; // scoped fence, never a sibling deployment cancellation
-    if (!fence->cohort.empty()) {
-      const auto *intent = prodigyFindContainerRetirementIntentInValidatedJournal(journal, fence->cohort.front().containerUUID);
-      if (intent && intent->kind == ProdigyContainerRetirementKind::statefulPairedMigration) return false;
-    }
-    StatefulDataAuthority desired;
-    // A fresh reverse transfer is the only way to re-admit a retired source.
-    // The historical retirement fence remains immutable in the journal.
-    if (desiredStatefulDataAuthority(deploymentID, desired) &&
-        desired.mode == StatefulDataAuthorityMode::catchupOnly &&
-        desired.previousOperationUUID == fence->operationID &&
-        desired.sourceClusterUUID == fence->targetClusterUUID &&
-        desired.targetClusterUUID == fence->sourceClusterUUID) return false;
-    return true;
-  }
-
-  bool pairedSourceRetirementLaunchFenced(uint64_t deploymentID) const
+  // A writer-fenced Hot retained handoff blocks every scheduler, recovery
+  // and replication path from relaunching its source deployment. A journal
+  // that cannot be decoded fails closed.
+  bool deploymentLaunchFenced(uint64_t deploymentID) const override
   {
     ProdigyContainerRetirementJournal journal = {};
     return !decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal) ||
-           pairedSourceRetirementLaunchFencedInValidatedJournal(journal, deploymentID);
-  }
-
-  bool deploymentLaunchFenced(uint64_t deploymentID) const override
-  {
-    return pairedSourceRetirementLaunchFenced(deploymentID);
-  }
-
-  bool statefulCatchupCompensationFenced(uint64_t deploymentID, uint32_t shardGroup, uint128_t operationUUID) const override
-  {
-    ProdigyContainerRetirementJournal journal;
-    if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal)) return true;
-    return prodigyPairedCatchupCompensationFencedInValidatedJournal(journal, deploymentID, shardGroup, operationUUID);
-  }
-
-  // A v4 replicated fence is accepted only when the receiving source still
-  // owns the exact public deployment identity that was sealed.
-  bool pairedSourceRetirementFencesMatchAuthoritativePlans(
-      const ProdigyContainerRetirementJournal& journal) const
-  {
-    for (const auto& fence : journal.pairedSourceFences)
-    {
-      if (fence.sourceClusterUUID != brainConfig.clusterUUID) return false;
-      auto plan = deploymentPlans.find(fence.sourceDeploymentID);
-      StatefulDataAuthority desired;
-      const auto *member = fence.cohort.empty() ? nullptr :
-          prodigyFindContainerRetirementIntentInValidatedJournal(journal, fence.cohort.front().containerUUID);
-      const bool stateful = plan != deploymentPlans.end() && plan->second.isStateful &&
-          (fence.hasStatefulScope || (member && member->kind == ProdigyContainerRetirementKind::statefulPairedMigration)) &&
-          (plan->second.config.applicationID == 3 || plan->second.config.applicationID == 4);
-      if (plan == deploymentPlans.end() ||
-          (!stateful && !prodigyStatelessDeploymentAdmissionPlanEligible(plan->second)) ||
-          plan->second.config.containerBlobSHA256.equals(fence.sourceBlobSHA256) == false ||
-          plan->second.config.containerBlobBytes != fence.sourceBlobBytes) return false;
-      DeploymentPlan normalized = plan->second; String encoded = {}, digest = {}, failure = {};
-      BitseryEngine::serialize(encoded, normalized);
-      if (!prodigyComputeSHA256Hex(encoded, digest, &failure) ||
-          digest.equals(fence.sourceNormalizedPlanSHA256) == false) return false;
-    }
-    return true;
+           prodigyHotPredecessorLaunchFenced(journal, deploymentID);
   }
 
   bool containerRetirementAuthorityAcknowledged(uint32_t *acknowledgedPeers = nullptr,
@@ -14922,7 +14429,6 @@ public:
         (!masterAuthorityRuntimeState.statefulServingAuthorities.empty() && !statefulServingPeersCapable())) return false;
     ProdigyContainerRetirementJournal retirementJournal = {};
     if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, retirementJournal) ||
-        (!retirementJournal.pairedSourceFences.empty() && !pairedSourceRetirementPeersCapable()) ||
         (journalContainsQualificationCancellation(retirementJournal) && !qualificationCancellationPeersCapable()) ||
         (!retirementJournal.hotRetainedHandoffs.empty() && !hotRetainedHandoffPeersCapable(
             retirementJournal.version == ProdigyContainerRetirementJournal::hotRetainedVersion))) return false;
@@ -15115,234 +14621,6 @@ public:
     return !sources.empty() && containerRetirementAuthorityAcknowledged();
   }
 
-  bool preparePairedCatchupCompensation(const ProdigyPairedSourceRetirementRequest& request,
-      ProdigyContainerRetirementJournal journal, PairedSourceRetirementReceipt& receipt)
-  {
-    auto authority = std::find_if(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
-        masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& value) {
-          return prodigyStatefulServingAuthorityMatchesShard(value, request.sourceDeploymentID, request.shardGroup);
-        });
-    auto plan = deploymentPlans.find(request.sourceDeploymentID);
-    String authorityBytes, authorityDigest, planBytes, planDigest;
-    if (!statefulDataAuthorityPeersCapable() || authority == masterAuthorityRuntimeState.statefulServingAuthorities.end() ||
-        authority->phase != StatefulWorkerTopologyUpgradePhase::applicationDataAuthority || authority->sourceRetired ||
-        authority->dataAuthority.mode != StatefulDataAuthorityMode::catchupOnly ||
-        authority->dataAuthority.operationUUID != request.operationID ||
-        authority->dataAuthority.localClusterUUID != request.sourceClusterUUID ||
-        authority->dataAuthority.targetClusterUUID != request.sourceClusterUUID ||
-        authority->dataAuthority.sourceClusterUUID != request.targetClusterUUID ||
-        authority->pairIntentSHA256 != request.pairIntentSHA256 || authority->members.size() > 3 ||
-        plan == deploymentPlans.end() || !plan->second.isStateful ||
-        plan->second.config.containerBlobSHA256 != request.sourceBlobSHA256 ||
-        plan->second.config.containerBlobBytes != request.sourceBlobBytes ||
-        !BitseryEngine::serialize(authorityBytes, authority->dataAuthority) ||
-        !prodigyComputeSHA256Hex(authorityBytes, authorityDigest) || authorityDigest != request.dataAuthoritySHA256 ||
-        !BitseryEngine::serialize(planBytes, plan->second) ||
-        !prodigyComputeSHA256Hex(planBytes, planDigest) || planDigest != request.sourceNormalizedPlanSHA256 ||
-        masterAuthorityRuntimeState.generation >= UINT64_MAX - 1) {
-      receipt.failure.assign("catchup compensation does not bind the exact admitted non-writer shard, plan and artifact"_ctv); return false;
-    }
-    ProdigyPairedSourceRetirementFence fence;
-    fence.operationID = request.operationID; fence.sourceClusterUUID = request.sourceClusterUUID;
-    fence.targetClusterUUID = request.targetClusterUUID; fence.sourceDeploymentID = request.sourceDeploymentID;
-    fence.targetDeploymentID = request.targetDeploymentID; fence.sourceNormalizedPlanSHA256 = request.sourceNormalizedPlanSHA256;
-    fence.sourceBlobSHA256 = request.sourceBlobSHA256; fence.sourceBlobBytes = request.sourceBlobBytes;
-    fence.hasStatefulScope = true; fence.catchupTargetCompensation = true; fence.shardGroup = request.shardGroup;
-    fence.pairIntentSHA256 = request.pairIntentSHA256; fence.dataAuthoritySHA256 = request.dataAuthoritySHA256;
-    for (const auto& member : authority->members) {
-      auto saved = std::find_if(statefulServingRuntimeStates.begin(), statefulServingRuntimeStates.end(),
-          [&](const auto& value) { return value.plan.uuid == member.containerUUID; });
-      String digest;
-      if (saved == statefulServingRuntimeStates.end() || saved->machineUUID != member.machineUUID ||
-          saved->plan.shardGroup != request.shardGroup ||
-          !prodigyStatefulDataAuthorityEqual(saved->plan.statefulTopology.dataAuthority, authority->dataAuthority) ||
-          !prodigyStatefulServingRuntimeDigest(*saved, digest) || digest != member.planSHA256 ||
-          prodigyFindContainerRetirementIntentInValidatedJournal(journal, member.containerUUID)) {
-        receipt.failure.assign("catchup compensation cohort differs from the durable admitted launch plans"_ctv); return false;
-      }
-      ProdigyContainerRetirementIntent intent;
-      intent.containerUUID = member.containerUUID; intent.machineUUID = member.machineUUID;
-      intent.deploymentID = request.sourceDeploymentID; intent.applicationID = authority->applicationID;
-      intent.kind = ProdigyContainerRetirementKind::statefulPairedMigration;
-      intent.intentGeneration = masterAuthorityRuntimeState.generation + 1;
-      intent.pairedOperationID = request.operationID; intent.pairedSourceClusterUUID = request.sourceClusterUUID;
-      intent.pairedTargetClusterUUID = request.targetClusterUUID; intent.pairedTargetDeploymentID = request.targetDeploymentID;
-      NeuronContainerBootstrap bootstrap; bootstrap.plan = saved->plan; bootstrap.plan.restartOnFailure = false;
-      bootstrap.metricPolicy = deriveNeuronMetricPolicyForDeployment(plan->second);
-      BitseryEngine::serialize(intent.bootstrap, bootstrap);
-      fence.cohort.push_back({member.containerUUID, member.machineUUID, intent.intentGeneration});
-      journal.intents.push_back(std::move(intent));
-    }
-    journal.version = std::max(journal.version, ProdigyContainerRetirementJournal::statefulVersion);
-    journal.pairedSourceFences.push_back(fence);
-    std::sort(journal.intents.begin(), journal.intents.end(), [](const auto& a, const auto& b) { return a.containerUUID < b.containerUUID; });
-    std::sort(journal.pairedSourceFences.begin(), journal.pairedSourceFences.end(), [](const auto& a, const auto& b) { return a.operationID < b.operationID; });
-    if (!prodigyStoreContainerRetirementJournalCarrier(masterAuthorityRuntimeState.taskExecutions, journal, Time::now<TimeResolution::ms>())) {
-      receipt.failure.assign("catchup compensation journal rejected"_ctv); return false;
-    }
-    // Empty admission is already terminal. The fence and tombstone enter the
-    // same master-authority package before any stale scheduler continuation.
-    if (fence.cohort.empty()) {
-      authority->sourceRetired = true; authority->revision = masterAuthorityRuntimeState.generation + 1;
-    }
-    commitMasterAuthorityStateChangeAsync([this](bool durable) { if (durable) (void)reconcileContainerRetirements(); });
-    return false; // exact retry/pull witnesses the replicated sealed generation
-  }
-
-  bool preparePairedSourceRetirement(const ProdigyPairedSourceRetirementRequest& request,
-                                     PairedSourceRetirementReceipt& receipt)
-  {
-    receipt = {};
-    receipt.currentAuthorityGeneration = masterAuthorityRuntimeState.generation;
-    receipt.currentMasterUUID = getExistingMasterUUID();
-    receipt.currentMasterBootNs = receipt.currentMasterUUID == selfBrainUUID() ? boottimens :
-        (findBrainViewByUUID(receipt.currentMasterUUID) ? findBrainViewByUUID(receipt.currentMasterUUID)->boottimens : 0);
-    receipt.peersCapable = pairedSourceRetirementPeersCapable();
-    if (!prodigyPairedSourceRetirementRequestValid(request) || !weAreMaster ||
-        request.sourceClusterUUID != brainConfig.clusterUUID || request.expectedAuthorityGeneration != receipt.currentAuthorityGeneration ||
-        request.expectedMasterUUID != receipt.currentMasterUUID || request.expectedMasterBootNs != receipt.currentMasterBootNs)
-    {
-      receipt.failure.assign("paired source retirement request is stale or invalid"_ctv);
-      return false;
-    }
-    ProdigyContainerRetirementJournal journal = {};
-    if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal))
-    {
-      receipt.failure.assign("paired source retirement journal is invalid"_ctv);
-      return false;
-    }
-    auto existing = prodigyFindPairedSourceRetirementFenceByOperationInValidatedJournal(journal, request.operationID);
-    if (existing != nullptr)
-    {
-      if (!prodigyPairedSourceRetirementFenceMatchesRequest(*existing, request))
-      {
-        receipt.failure.assign("paired source retirement operation conflicts with sealed fence"_ctv);
-        return false;
-      }
-      BitseryEngine::serialize(receipt.sealedFence, *existing);
-      if (existing->hasStatefulScope) {
-        receipt.version = 2; ProdigyScopedPairedSourceRetirementFence scoped; scoped.fence = *existing;
-        BitseryEngine::serialize(receipt.scopedFence, scoped);
-      }
-      receipt.sealed = masterAuthorityRuntimeStateDurable && pairedSourceRetirementPeersCapable() &&
-                       containerRetirementAuthorityAcknowledged();
-      receipt.terminal = receipt.sealed && prodigyPairedSourceRetirementFenceTerminalInValidatedJournal(journal, *existing);
-      return receipt.sealed;
-    }
-    if (!receipt.peersCapable)
-    {
-      receipt.failure.assign("paired source retirement requires current v3 reader acknowledgements"_ctv);
-      return false;
-    }
-    if (!masterAuthorityRuntimeStateDurable ||
-        durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation ||
-        masterAuthorityPersistencePending != 0 || pendingMothershipUpdateArtifact != nullptr ||
-        updateSelfState != UpdateSelfState::idle || !containerRetirementAuthorityAcknowledged())
-    {
-      receipt.failure.assign("paired source retirement requires settled current source authority"_ctv);
-      return false;
-    }
-    if (request.version == 2) return preparePairedCatchupCompensation(request, std::move(journal), receipt);
-    auto owner = deployments.find(request.sourceDeploymentID);
-    StatefulDataAuthority desired;
-    for (const auto& value : masterAuthorityRuntimeState.statefulServingAuthorities)
-      if (value.deploymentID == request.sourceDeploymentID &&
-          value.phase == StatefulWorkerTopologyUpgradePhase::applicationDataAuthority &&
-          value.dataAuthority.operationUUID == request.operationID) desired = value.dataAuthority;
-    const bool stateful = owner != deployments.end() && owner->second && owner->second->plan.isStateful &&
-        statefulDataAuthorityPeersCapable() &&
-        desired.mode == StatefulDataAuthorityMode::retainedSource &&
-        prodigyStatefulDataAuthoritySourceNonwriter(desired) && desired.operationUUID == request.operationID &&
-        desired.sourceClusterUUID == request.sourceClusterUUID && desired.targetClusterUUID == request.targetClusterUUID;
-    if (owner == deployments.end() || owner->second == nullptr ||
-        (!stateful && !prodigyStatelessDeploymentAdmissionPlanEligible(owner->second->plan)) ||
-        owner->second->plan.config.containerBlobSHA256.equals(request.sourceBlobSHA256) == false ||
-        owner->second->plan.config.containerBlobBytes != request.sourceBlobBytes ||
-        pairedSourceRetirementLaunchFenced(request.sourceDeploymentID))
-    {
-      receipt.failure.assign("paired source retirement source plan is not current"_ctv);
-      return false;
-    }
-    if (stateful) {
-      StatefulDataAuthorityOperation query;
-      query.query = true; query.deploymentID = request.sourceDeploymentID; query.authority = desired;
-      for (const auto& value : masterAuthorityRuntimeState.statefulServingAuthorities)
-        if (prodigyStatefulServingAuthorityMatchesShard(value, request.sourceDeploymentID, desired.shardGroup)) query.pairIntentSHA256 = value.pairIntentSHA256;
-      const auto cleanup = statefulDataAuthorityOperation(query);
-      if (!cleanup.ready || cleanup.receipts.size() != 3) {
-        receipt.failure.assign("source retirement requires three fresh authenticated non-writer cleanup receipts"_ctv); return false;
-      }
-    }
-    DeploymentPlan normalized = owner->second->plan;
-    String encoded = {}, digest = {}, failure = {};
-    BitseryEngine::serialize(encoded, normalized);
-    if (!prodigyComputeSHA256Hex(encoded, digest, &failure) ||
-        digest.equals(request.sourceNormalizedPlanSHA256) == false || owner->second->containers.empty())
-    {
-      receipt.failure.assign("paired source retirement source plan digest differs"_ctv);
-      return false;
-    }
-    if (masterAuthorityRuntimeState.generation >= UINT64_MAX - 1)
-    {
-      receipt.failure.assign("paired source retirement authority generation is exhausted"_ctv);
-      return false;
-    }
-    ProdigyPairedSourceRetirementFence fence = {};
-    fence.operationID = request.operationID;
-    fence.sourceClusterUUID = request.sourceClusterUUID;
-    fence.targetClusterUUID = request.targetClusterUUID;
-    fence.sourceDeploymentID = request.sourceDeploymentID;
-    fence.targetDeploymentID = request.targetDeploymentID;
-    fence.sourceNormalizedPlanSHA256 = request.sourceNormalizedPlanSHA256;
-    fence.sourceBlobSHA256 = request.sourceBlobSHA256;
-    fence.sourceBlobBytes = request.sourceBlobBytes;
-    if (stateful) {
-      fence.hasStatefulScope = true; fence.shardGroup = desired.shardGroup;
-      for (const auto& value : masterAuthorityRuntimeState.statefulServingAuthorities)
-        if (prodigyStatefulServingAuthorityMatchesShard(value, request.sourceDeploymentID, desired.shardGroup)) fence.pairIntentSHA256 = value.pairIntentSHA256;
-      String bytes; BitseryEngine::serialize(bytes, desired); prodigyComputeSHA256Hex(bytes, fence.dataAuthoritySHA256);
-    }
-    for (ContainerView *container : owner->second->containers)
-    {
-      if (stateful && container && container->shardGroup != desired.shardGroup) continue;
-      if (container == nullptr || container->machine == nullptr || container->uuid == 0 || container->machine->uuid == 0 ||
-          container->deploymentID != request.sourceDeploymentID || container->state != ContainerState::healthy ||
-          container->plannedWork != nullptr || !container->runtimeReady || prodigyFindContainerRetirementIntentInValidatedJournal(journal, container->uuid) != nullptr)
-      { receipt.failure.assign("paired source retirement live cohort is incomplete"_ctv); return false; }
-      ProdigyContainerRetirementIntent intent = {};
-      intent.containerUUID = container->uuid; intent.deploymentID = request.sourceDeploymentID;
-      intent.applicationID = owner->second->plan.config.applicationID; intent.machineUUID = container->machine->uuid;
-      intent.intentGeneration = masterAuthorityRuntimeState.generation + 1;
-      intent.kind = stateful ? ProdigyContainerRetirementKind::statefulPairedMigration : ProdigyContainerRetirementKind::statelessPairedMigration;
-      intent.pairedOperationID = request.operationID; intent.pairedSourceClusterUUID = request.sourceClusterUUID;
-      intent.pairedTargetClusterUUID = request.targetClusterUUID; intent.pairedTargetDeploymentID = request.targetDeploymentID;
-      ApplicationConfig config = owner->second->resourceConfigForContainer(container);
-      NeuronContainerBootstrap bootstrap = {}; bootstrap.plan = container->generatePlan(owner->second->plan, owner->second->nShardGroups, &config);
-      if (!applyCredentialsToContainerPlan(owner->second->plan, *container, bootstrap.plan)) { receipt.failure.assign("paired source retirement bootstrap credentials unavailable"_ctv); return false; }
-      bootstrap.plan.restartOnFailure = false; bootstrap.metricPolicy = deriveNeuronMetricPolicyForDeployment(owner->second->plan);
-      BitseryEngine::serialize(intent.bootstrap, bootstrap);
-      fence.cohort.push_back({intent.containerUUID, intent.machineUUID, intent.intentGeneration});
-      journal.intents.push_back(std::move(intent));
-    }
-    std::sort(fence.cohort.begin(), fence.cohort.end(), [](const auto& a, const auto& b) { return a.containerUUID < b.containerUUID; });
-    std::sort(journal.intents.begin(), journal.intents.end(), [](const auto& a, const auto& b) { return a.containerUUID < b.containerUUID; });
-    journal.version = std::max(journal.version, stateful ? ProdigyContainerRetirementJournal::statefulVersion : ProdigyContainerRetirementJournal::currentVersion);
-    journal.pairedSourceFences.push_back(std::move(fence));
-    std::sort(journal.pairedSourceFences.begin(), journal.pairedSourceFences.end(), [](const auto& a, const auto& b) { return a.operationID < b.operationID; });
-    if (!prodigyStoreContainerRetirementJournalCarrier(masterAuthorityRuntimeState.taskExecutions, journal, Time::now<TimeResolution::ms>()))
-    { receipt.failure.assign("paired source retirement journal rejected"_ctv); return false; }
-    const uint64_t epoch = masterAuthorityEpoch;
-    const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
-    commitMasterAuthorityStateChangeAsync([this, epoch, generation](bool durable) {
-      // Destruction is published only after the exact sealed authority became
-      // durable and remains this master's current generation.
-      if (!durable || masterAuthorityEpoch != epoch ||
-          masterAuthorityRuntimeState.generation != generation) return;
-      (void)reconcileContainerRetirements();
-    });
-    return false;
-  }
-
   bool containerRetirementNeuronAuthorized(const NeuronView *neuron, uint128_t machineUUID) const
   {
     if (!weAreMaster || neuron == nullptr || neuron->machine == nullptr ||
@@ -15363,34 +14641,10 @@ public:
     if (existing == nullptr || !containerRetirementNeuronAuthorized(neuron, existing->machineUUID) ||
         !containerRetirementAuthorityAcknowledged()) return false;
     if (existing->killAcked) return true;
-    if (prodigyContainerRetirementIsPaired(existing->kind))
-      basics_log("brain paired source retirement kill acknowledged deploymentID=%llu containerUUID=%llu\n",
-          (unsigned long long)existing->deploymentID, (unsigned long long)containerUUID);
     for (auto& intent : journal.intents)
       if (intent.containerUUID == containerUUID) { intent.killAcked = true; intent.bootstrap.clear(); break; }
     if (!prodigyStoreContainerRetirementJournalCarrier(masterAuthorityRuntimeState.taskExecutions,
           journal, Time::now<TimeResolution::ms>())) return false;
-    if (existing->kind == ProdigyContainerRetirementKind::statefulPairedMigration &&
-        std::all_of(journal.intents.begin(), journal.intents.end(), [&](const auto& intent) {
-          return intent.pairedOperationID != existing->pairedOperationID || intent.killAcked;
-        })) {
-      auto authority = std::find_if(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
-          masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& value) {
-            return value.deploymentID == existing->deploymentID &&
-                value.phase == StatefulWorkerTopologyUpgradePhase::applicationDataAuthority &&
-                value.dataAuthority.operationUUID == existing->pairedOperationID;
-          });
-      if (authority == masterAuthorityRuntimeState.statefulServingAuthorities.end() ||
-          authority->dataAuthority.operationUUID != existing->pairedOperationID ||
-          (!prodigyStatefulDataAuthoritySourceNonwriter(authority->dataAuthority) &&
-           authority->dataAuthority.mode != StatefulDataAuthorityMode::catchupOnly)) return false;
-      authority->sourceRetired = true;
-      authority->members.clear();
-      authority->revision = masterAuthorityRuntimeState.generation + 1;
-      std::erase_if(statefulServingRuntimeStates, [&](const auto& state) {
-        return state.plan.config.deploymentID() == existing->deploymentID && state.plan.shardGroup == authority->dataAuthority.shardGroup;
-      });
-    }
     commitMasterAuthorityStateChangeAsync({});
     return true;
   }
@@ -15401,17 +14655,8 @@ public:
   {
     ProdigyContainerRetirementJournal journal = {};
     if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal)) return false;
-    if (!containerRetirementAuthorityAcknowledged() ||
-        (!journal.pairedSourceFences.empty() && !pairedSourceRetirementPeersCapable())) return false;
+    if (!containerRetirementAuthorityAcknowledged()) return false;
     bool settled = true;
-    for (const auto& fence : journal.pairedSourceFences) {
-      if (!fence.hasStatefulScope || !fence.catchupTargetCompensation) continue;
-      auto owner = deployments.find(fence.sourceDeploymentID);
-      Vector<uint128_t> admitted;
-      for (const auto& member : fence.cohort) admitted.push_back(member.containerUUID);
-      if (owner != deployments.end() && owner->second &&
-          !owner->second->compensateUnadmittedStatefulCatchup(fence.shardGroup, fence.operationID, admitted)) settled = false;
-    }
     for (const auto& intent : journal.intents)
     {
       ContainerView *container = findContainerForDestructionReceipt(intent.containerUUID);
@@ -15437,8 +14682,7 @@ public:
       settled = false;
       Machine *machine = findMachineByUUID(intent.machineUUID);
       if (machine == nullptr || !containerRetirementNeuronAuthorized(&machine->neuron, intent.machineUUID)) continue;
-      if (prodigyContainerRetirementIsPaired(intent.kind) ||
-          intent.kind == ProdigyContainerRetirementKind::qualificationStatefulCancellation)
+      if (intent.kind == ProdigyContainerRetirementKind::qualificationStatefulCancellation)
       {
         auto live = containers.find(intent.containerUUID);
         if (live != containers.end() && live->second != nullptr && live->second->state != ContainerState::destroying)
@@ -15447,18 +14691,14 @@ public:
           auto owner = deployments.find(intent.deploymentID);
           if (container->machine != machine || container->deploymentID != intent.deploymentID ||
               owner == deployments.end() || owner->second == nullptr) return false;
-          const auto *fence = prodigyFindPairedSourceRetirementFenceByOperationInValidatedJournal(journal, intent.pairedOperationID);
-          if (container->plannedWork) {
-            if (!fence || !fence->catchupTargetCompensation) continue;
-            owner->second->cancelStatefulWorkForContainer(container);
-          }
+          if (container->plannedWork) continue;
           // The ordinary destruction owner releases placement, capacity and
           // routing exactly once. Keep its object alive for Neuron's kill ACK.
           owner->second->releaseContainerPlacementCounts(container);
           container->state = ContainerState::aboutToDestroy;
           container->destructionWaiterDeploymentID = intent.deploymentID;
           owner->second->waitingOnContainers.insert_or_assign(container, ContainerState::destroyed);
-          basics_log("brain paired source retirement destruction started deploymentID=%llu containerUUID=%llu\n",
+          basics_log("brain qualification retirement destruction started deploymentID=%llu containerUUID=%llu\n",
               (unsigned long long)intent.deploymentID, (unsigned long long)intent.containerUUID);
           owner->second->destructContainer(container);
         }
@@ -15960,16 +15200,8 @@ public:
             restoredRuntimeState.machineFragmentAssignments,
             package.servingRuntimeStates,
             brainConfig.datacenterFragment) ||
-        !prodigyStatelessDeploymentAdmissionsValid(restoredRuntimeState.statelessDeploymentAdmissions,
-                                                   restoredRuntimeState.generation) ||
         !prodigyCousinRoutesValid(restoredRuntimeState.cousinRoutes,
-                                  brainConfig.clusterUUID) ||
-        !statelessDeploymentAdmissionsMatchPersistentPlans(
-            restoredRuntimeState.statelessDeploymentAdmissions, package.deploymentPlans) ||
-        !prodigyStatelessDeploymentRetirementsValid(restoredRuntimeState.statelessDeploymentRetirements,
-            restoredRuntimeState.statelessDeploymentAdmissions, restoredRuntimeState.generation) ||
-        !prodigyStatelessDeploymentRetirementsMatchPlans(
-            restoredRuntimeState.statelessDeploymentRetirements, package.deploymentPlans)) return false;
+                                  brainConfig.clusterUUID)) return false;
     for (const auto& route : restoredRuntimeState.cousinRoutes)
     {
       const uint128_t localPermissionUUID = route.sourceClusterUUID == brainConfig.clusterUUID ?
@@ -16243,22 +15475,6 @@ public:
       const BrainConfig *validationConfig = nullptr)
   {
     const BrainConfig& credentialConfig = validationConfig != nullptr ? *validationConfig : brainConfig;
-    if (!prodigyStatelessDeploymentRetirementsValid(incoming.statelessDeploymentRetirements,
-          incoming.statelessDeploymentAdmissions, incoming.generation)) return false;
-    // Successful retirement is append-only, just like the immutable admission
-    // it closes. A newer authority cannot resurrect a deleted artifact.
-    const auto& previousRetirements = masterAuthorityRuntimeState.statelessDeploymentRetirements;
-    if (incoming.statelessDeploymentRetirements.size() < previousRetirements.size()) return false;
-    for (uint32_t index = 0; index < previousRetirements.size(); ++index)
-    {
-      const auto& old = previousRetirements[index];
-      const auto& next = incoming.statelessDeploymentRetirements[index];
-      if (old.predecessorDeploymentID != next.predecessorDeploymentID ||
-          old.successorDeploymentID != next.successorDeploymentID ||
-          old.predecessorPlanSHA256 != next.predecessorPlanSHA256 ||
-          old.successorPlanSHA256 != next.successorPlanSHA256 ||
-          old.completedAuthorityGeneration != next.completedAuthorityGeneration) return false;
-    }
     if (!prodigyPendingAddMachinesProvisioningIntentsValid(
             incoming.pendingAddMachinesOperations,
             incoming.pendingAddMachinesProvisioningIntents) ||
@@ -16863,7 +16079,6 @@ public:
   bool applyReplicatedMasterAuthorityRuntimeState(const ProdigyMasterAuthorityRuntimeState& incoming, bool persist = true)
   {
     if (!incoming.clusterPairEnrollments.empty() || !incoming.statefulServingAuthorities.empty() ||
-        !incoming.statelessDeploymentAdmissions.empty() ||
         !incoming.localCousinServicePermissions.empty() ||
         !incoming.cousinRoutes.empty()) return false; // Requires the paired transition payload.
     PreparedMasterAuthorityRuntimeState prepared;
@@ -16876,7 +16091,6 @@ public:
     BrainConfig config;
     PreparedMasterAuthorityRuntimeState runtime;
     Vector<BrainReplicatedContainerRuntimeState> servingRuntimeStates;
-    Vector<DeploymentPlan> statelessAdmissionPlans;
     bool configChanged = false;
   };
 
@@ -16899,8 +16113,6 @@ public:
           !incoming.runtimeState.transportCredentialEnrollmentOperations.empty() ||
           incoming.runtimeState.transportCredentialAuthorityRoot.authorityEpoch != 0) && incoming.version < 5) ||
         (internalTransportAEGISRequired() && incoming.runtimeState.transportCredentialEnrollments.empty()) ||
-        !prodigyStatelessDeploymentAdmissionsValid(incoming.runtimeState.statelessDeploymentAdmissions,
-                                                    incoming.runtimeState.generation) ||
         (!incoming.runtimeState.localCousinServicePermissions.empty() &&
          !prodigyLocalCousinServicePermissionsValid(incoming.runtimeState.localCousinServicePermissions,
                                                      incoming.brainConfig.clusterUUID, incoming.runtimeState.generation)) ||
@@ -16914,16 +16126,7 @@ public:
          (incoming.version < 10 || !prodigyCousinRoutesValid(
              incoming.runtimeState.cousinRoutes, incoming.brainConfig.clusterUUID))) ||
         (incoming.version == 1 && (!incoming.runtimeState.statefulServingAuthorities.empty() ||
-                                  !incoming.runtimeState.statelessDeploymentAdmissions.empty() ||
                                   !incoming.servingRuntimeStates.empty())) ||
-        (!incoming.runtimeState.statelessDeploymentAdmissions.empty() &&
-         (incoming.version < 3 ||
-          !statelessDeploymentAdmissionTransitionPlansValid(
-              incoming.runtimeState.statelessDeploymentAdmissions, incoming.statelessAdmissionPlans))) ||
-        (incoming.runtimeState.statelessDeploymentAdmissions.empty() &&
-         !incoming.statelessAdmissionPlans.empty()) ||
-        (!incomingRetirements.pairedSourceFences.empty() &&
-         (incoming.version < 4 || !pairedSourceRetirementFencesMatchAuthoritativePlans(incomingRetirements))) ||
         !machineFragmentAssignmentsMatchContainerRuntimeStates(
             incoming.runtimeState.machineFragmentAssignments,
             incoming.servingRuntimeStates,
@@ -17017,30 +16220,8 @@ public:
           if (std::find(next->members.begin(), next->members.end(), member) == next->members.end()) return false;
       }
     }
-    // Target-admission receipts are immutable operation identities.  A newer
-    // authority generation may add one, but it cannot erase or rewrite an
-    // accepted receipt and thereby make the deployment ID reusable.
-    for (const auto& previous : masterAuthorityRuntimeState.statelessDeploymentAdmissions)
-    {
-      const auto next = std::find_if(incoming.runtimeState.statelessDeploymentAdmissions.begin(),
-          incoming.runtimeState.statelessDeploymentAdmissions.end(), [&](const auto& admission) {
-            return admission.operationID == previous.operationID;
-          });
-      if (next == incoming.runtimeState.statelessDeploymentAdmissions.end() ||
-          prodigyStatelessDeploymentAdmissionEqual(previous, *next) == false)
-      {
-        return false;
-      }
-    }
-    bytell_hash_map<uint64_t, DeploymentPlan> retirementPlans;
-    captureAuthoritativeDeploymentPlans(retirementPlans);
-    for (const auto& plan : incoming.statelessAdmissionPlans)
-      retirementPlans.insert_or_assign(plan.config.deploymentID(), plan);
-    if (!prodigyStatelessDeploymentRetirementsMatchPlans(
-          incoming.runtimeState.statelessDeploymentRetirements, retirementPlans)) return false;
     if (!prepareReplicatedMasterAuthorityRuntimeState(incoming.runtimeState, prepared.runtime, &ownedIncoming)) return false;
     prepared.servingRuntimeStates = incoming.servingRuntimeStates;
-    prepared.statelessAdmissionPlans = incoming.statelessAdmissionPlans;
     prepared.config = std::move(ownedIncoming);
     prepared.configChanged = configChanged;
     return true;
@@ -17066,11 +16247,6 @@ public:
         !(previousConfig.machineReservedResources == prepared.config.machineReservedResources);
     auto previousServing = std::move(statefulServingRuntimeStates);
     const auto previousPlans = deploymentPlans;
-    // This transition was durably captured with these plans.  Project them
-    // immediately before runtime recovery sees its receipt, never before the
-    // candidate persistence callback.
-    for (const DeploymentPlan& plan : prepared.statelessAdmissionPlans)
-      deploymentPlans.insert_or_assign(plan.config.deploymentID(), plan);
     statefulServingRuntimeStates = std::move(prepared.servingRuntimeStates);
     brainConfig = std::move(prepared.config);
     // This transition carries the full config. Schema-only projection would
@@ -17338,12 +16514,9 @@ public:
     candidate.brainConfig = pending->prepared.config;
     candidate.runtimeState = pending->prepared.runtime.runtimeState;
     candidate.servingRuntimeStates = pending->prepared.servingRuntimeStates;
-    candidate.statelessAdmissionPlans = pending->prepared.statelessAdmissionPlans;
     ProdigyContainerRetirementJournal candidateRetirements = {};
     if (!decodeContainerRetirementJournal(candidate.runtimeState, candidateRetirements)) return true;
-    if (!candidateRetirements.pairedSourceFences.empty()) candidate.version = 4;
-    else if (!candidate.runtimeState.statelessDeploymentAdmissions.empty()) candidate.version = 3;
-    else if (!candidate.runtimeState.statefulServingAuthorities.empty()) candidate.version = 2;
+    if (!candidate.runtimeState.statefulServingAuthorities.empty()) candidate.version = 2;
     if (!candidate.runtimeState.transportCredentialEnrollments.empty()) candidate.version = 5;
     if (!candidate.runtimeState.clusterPairEnrollments.empty()) candidate.version = 6;
     if (!candidate.runtimeState.localCousinServicePermissions.empty()) candidate.version =
@@ -17495,10 +16668,7 @@ public:
                      (!journalContainsQualificationCancellation(journal) || peer->qualificationCancellationCapabilityAcknowledged) &&
                      (journal.hotRetainedHandoffs.empty() || peer->hotRetainedHandoffCapabilityAcknowledged) &&
                      (journal.version != ProdigyContainerRetirementJournal::hotRetainedVersion ||
-                      peer->hotRetainedCancellationCapabilityAcknowledged) &&
-                     (journal.pairedSourceFences.empty() ||
-                      (peer->version >= ProdigyPairedSourceRetirementCapabilityMinimumVersion &&
-                       peer->pairedSourceRetirementCapabilityAcknowledged));
+                      peer->hotRetainedCancellationCapabilityAcknowledged);
             }())) &&
            (!machineRetirementJournalPresent(masterAuthorityRuntimeState) ||
             peer->version >= machineRetirementJournalMinimumPeerVersion);
@@ -17801,9 +16971,6 @@ public:
     if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal)) return;
     for (const auto& intent : journal.intents)
     {
-      // Followers persist the fence before acknowledging it, but cannot
-      // infer that every commissioned peer has committed the same fence.
-      if (prodigyContainerRetirementIsPaired(intent.kind) && !intent.killAcked) continue;
       auto indexed = containers.find(intent.containerUUID);
       if (indexed == containers.end() || indexed->second == nullptr) continue;
       ContainerView *container = indexed->second;
@@ -17831,8 +16998,6 @@ public:
       // Preserve object lifetime for the existing destruction receipt owner.
       // It is no longer a serving or placement entry on this follower.
       owner->second->waitingOnContainers.insert_or_assign(container, ContainerState::destroyed);
-      if (prodigyContainerRetirementIsPaired(intent.kind))
-        owner->second->rebuildRecoveredContainerCounts();
     }
   }
 
@@ -21534,7 +20699,7 @@ public:
   bool startDeploymentAfterAuthoritativeReplication(ApplicationDeployment *deployment)
   {
     if (isActiveMaster() == false || deployment == nullptr || deployment->state != DeploymentState::none ||
-        pairedSourceRetirementLaunchFenced(deployment->plan.config.deploymentID()) ||
+        deploymentLaunchFenced(deployment->plan.config.deploymentID()) ||
         deploymentIsIndexedApplicationChainMember(deployment))
     {
       return false;
@@ -21552,21 +20717,6 @@ public:
       return false;
     }
 
-    const auto statelessAdmission = std::find_if(
-        masterAuthorityRuntimeState.statelessDeploymentAdmissions.begin(),
-        masterAuthorityRuntimeState.statelessDeploymentAdmissions.end(), [&](const auto& admission) {
-          return admission.deploymentID == deployment->plan.config.deploymentID();
-        });
-    if (statelessAdmission != masterAuthorityRuntimeState.statelessDeploymentAdmissions.end() &&
-        (!statelessDeploymentAdmissionIsDurable(*statelessAdmission) ||
-         !statelessDeploymentAdmissionPlanIsCurrent(*statelessAdmission) ||
-         !statelessDeploymentAdmissionAuthorityAcknowledged()))
-    {
-      pushSpinApplicationProgressToMothership(
-          deployment, "waiting for durable stateless admission replication to authoritative Brain peers"_ctv);
-      return false;
-    }
-
     if (deploymentDNSReady(deployment->plan.config.deploymentID()) == false)
     {
       deploymentsWaitingForDNS.insert(deployment->plan.config.deploymentID());
@@ -21578,70 +20728,24 @@ public:
     return true;
   }
 
-  bool statelessDeploymentRecoveryLaunchAllowed(const ApplicationDeployment *deployment) const
+  // A pair-admitted catch-up target waits in NONE state until its data
+  // authority and the full retirement cohort acknowledgement are current.
+  void resumeCatchupDeploymentsAfterAuthorityAcknowledgement()
   {
-    if (deployment == nullptr || statelessDeploymentRetired(deployment->plan.config.deploymentID()) ||
-        pairedSourceRetirementLaunchFenced(deployment->plan.config.deploymentID())) return false;
-    const auto admission = std::find_if(masterAuthorityRuntimeState.statelessDeploymentAdmissions.begin(),
-        masterAuthorityRuntimeState.statelessDeploymentAdmissions.end(), [&](const auto& candidate) {
-          return candidate.deploymentID == deployment->plan.config.deploymentID();
-        });
-    return admission == masterAuthorityRuntimeState.statelessDeploymentAdmissions.end() ||
-           (statelessDeploymentAdmissionIsDurable(*admission) &&
-            statelessDeploymentAdmissionMatchesPlan(*admission, deployment->plan) &&
-            statelessDeploymentAdmissionPlanIsCurrent(*admission) &&
-            statelessDeploymentAdmissionAuthorityAcknowledged() &&
-            deploymentReplicationAcknowledgedByAuthoritativePeers(deployment));
-  }
-
-  void resumeStatelessDeploymentsAfterAuthorityAcknowledgement()
-  {
-    if (!statelessDeploymentAdmissionAuthorityAcknowledged()) return;
-    // Completion deletes a predecessor and changes the deployment map.
-    // Resolve IDs again rather than iterating dangling owners across that work.
-    Vector<uint64_t> pending;
-    for (const auto& [id, deployment] : deployments)
-      if (deployment != nullptr) pending.push_back(id);
-    for (uint64_t id : pending)
-    {
-      auto current = deployments.find(id);
-      if (current != deployments.end() && current->second != nullptr)
-        current->second->resumeStatelessRetirementCompletion();
-    }
-    if (statelessDeploymentRetirementAuthorityAcknowledged())
-    {
-      for (const auto& retirement : masterAuthorityRuntimeState.statelessDeploymentRetirements)
-      {
-        const uint64_t id = retirement.predecessorDeploymentID;
-        String path = ContainerStore::pathForContainerImage(id);
-        if (::access(path.c_str(), F_OK) != 0) continue;
-        releaseRoutableResourceLeasesForDeployment(id);
-        queueBrainReplication(BrainTopic::cullDeployment, id);
-        cleanupStatelessRetiredArtifact(id);
-      }
-    }
+    if (!weAreMaster) return;
     for (const auto& [deploymentID, deployment] : deployments)
     {
       (void)deploymentID;
-      if (deployment == nullptr || statelessDeploymentRetired(deploymentID) ||
-          deployment->state != DeploymentState::none) continue;
-      const bool admitted = std::any_of(masterAuthorityRuntimeState.statelessDeploymentAdmissions.begin(),
-          masterAuthorityRuntimeState.statelessDeploymentAdmissions.end(), [&](const auto& admission) {
-            return admission.deploymentID == deployment->plan.config.deploymentID() &&
-                   statelessDeploymentAdmissionIsDurable(admission) &&
-                   statelessDeploymentAdmissionMatchesPlan(admission, deployment->plan) &&
-                   statelessDeploymentAdmissionPlanIsCurrent(admission);
-          });
+      if (deployment == nullptr || deployment->state != DeploymentState::none) continue;
       StatefulDataAuthority desired;
       const bool pairAdmitted = desiredStatefulDataAuthority(deployment->plan.config.deploymentID(), desired) &&
           desired.mode == StatefulDataAuthorityMode::catchupOnly && statefulDataAuthorityPeersCapable() &&
           containerRetirementAuthorityAcknowledged();
-      if (!admitted && !pairAdmitted) continue;
+      if (!pairAdmitted) continue;
       if (deploymentIsIndexedApplicationChainMember(deployment))
       {
-        // Cold reconstruction owns an indexed NONE-state head.  It has the
-        // same admission/peer/inventory fences and must resume that object,
-        // rather than constructing a second deployment for this ID.
+        // Cold reconstruction owns an indexed NONE-state head and must
+        // resume that object rather than construct a second deployment.
         recoverDeploymentsAfterNeuronState();
       }
       else
@@ -21700,8 +20804,7 @@ public:
     for (const auto& [deploymentID, deployment] : deployments)
     {
       (void)deploymentID;
-      if (deployment == nullptr || statelessDeploymentRetired(deploymentID) ||
-          deployment->brainBlobEchoPeerKeys.contains(brain->uuid))
+      if (deployment == nullptr || deployment->brainBlobEchoPeerKeys.contains(brain->uuid))
       {
         continue;
       }
@@ -21720,12 +20823,6 @@ public:
         break;
       }
     }
-    if (statelessDeploymentRetirementAuthorityAcknowledged())
-      for (const auto& retirement : masterAuthorityRuntimeState.statelessDeploymentRetirements)
-      {
-        Message::construct(brain->wBuffer, BrainTopic::cullDeployment, retirement.predecessorDeploymentID);
-        Ring::queueSend(brain);
-      }
   }
 
   void resumeDNSReadyDeployments(void)
@@ -24953,13 +24050,6 @@ public:
         deploymentsWaitingForDNS.insert(head->plan.config.deploymentID());
         continue;
       }
-      // A persisted stateless admission can be reconstructed before its
-      // original launch.  Inventory completion alone must not bypass the
-      // operation's durable, full-peer authority and plan/blob receipts.
-      if (!statelessDeploymentRecoveryLaunchAllowed(head))
-      {
-        continue;
-      }
       head->recoverAfterReboot();
     }
   }
@@ -26701,7 +25791,7 @@ public:
     reconcileStatefulLocalTopologyHandoffs();
     reconcileHotRetainedHandoffs();
     resumeHotRetainedDeploymentsAfterAuthorityAcknowledgement();
-    resumeStatelessDeploymentsAfterAuthorityAcknowledgement();
+    resumeCatchupDeploymentsAfterAuthorityAcknowledgement();
     for (auto it = pendingReplacementTCPRetirements.begin(); it != pendingReplacementTCPRetirements.end();)
     {
       const auto live = containers.find(*it);
@@ -35129,7 +34219,6 @@ public:
     bytell_hash_set<uint16_t> recoveredApplicationIDs = {};
     for (const auto& [deploymentID, plan] : deploymentPlans)
     {
-      if (statelessDeploymentRetired(deploymentID)) continue;
       if (auto failedIt = failedDeployments.find(deploymentID);
           failedIt != failedDeployments.end() &&
           failedIt->second.hasOperatorCancellation &&
@@ -35164,31 +34253,8 @@ public:
       }
     }
     // Ordinary plans are materialized into deployment owners on promotion and
-    // therefore need not remain in the deferred-plan map.  A stateless
-    // admission receipt is different: its v3 authority envelope hashes the
-    // exact normalized plan from this map until the commissioned peers ACK it.
-    // Keep only those immutable receipt plans; retaining the whole deferred
-    // map would change the established post-election recovery ownership.
-    for (auto plan = deploymentPlans.begin(); plan != deploymentPlans.end();)
-    {
-      const auto admission = std::find_if(masterAuthorityRuntimeState.statelessDeploymentAdmissions.begin(),
-          masterAuthorityRuntimeState.statelessDeploymentAdmissions.end(), [&](const auto& candidate) {
-            return candidate.deploymentID == plan->first;
-          });
-      const bool retirementPlan = std::any_of(masterAuthorityRuntimeState.statelessDeploymentRetirements.begin(),
-          masterAuthorityRuntimeState.statelessDeploymentRetirements.end(), [&](const auto& retirement) {
-            return retirement.predecessorDeploymentID == plan->first || retirement.successorDeploymentID == plan->first;
-          });
-      if (!retirementPlan && (admission == masterAuthorityRuntimeState.statelessDeploymentAdmissions.end() ||
-          statelessDeploymentAdmissionMatchesPlan(*admission, plan->second) == false))
-      {
-        plan = deploymentPlans.erase(plan);
-      }
-      else
-      {
-        ++plan;
-      }
-    }
+    // therefore need not remain in the deferred-plan map.
+    deploymentPlans.clear();
 
     // Rebuild every owned version for each recovered application in version
     // order before Neuron inventory can schedule.  This includes an owner that
@@ -35200,7 +34266,7 @@ public:
       for (const auto& [deploymentID, deployment] : deployments)
       {
         (void)deploymentID;
-        if (deployment != nullptr && !statelessDeploymentRetired(deploymentID) &&
+        if (deployment != nullptr &&
             deployment->plan.config.type != ApplicationType::task &&
             deployment->plan.config.applicationID == applicationID)
         {
@@ -50363,8 +49429,7 @@ public:
   bool peerArtifactStoreStillCurrent(const PeerArtifactStore& operation)
   {
     auto failed = failedDeployments.find(operation.plan.config.deploymentID());
-    return !statelessDeploymentRetired(operation.plan.config.deploymentID()) &&
-           operation.peer != nullptr && brains.contains(operation.peer) &&
+    return operation.peer != nullptr && brains.contains(operation.peer) &&
            operation.peer->ioGeneration == operation.transportGeneration &&
            operation.peer->uuid == operation.peerUUID &&
            operation.peer->boottimens == operation.peerBootTime &&
@@ -50846,12 +49911,6 @@ public:
             }
 
             const uint64_t deploymentID = plan.config.deploymentID();
-            if (statelessDeploymentRetired(deploymentID)) {
-              PRODIGY_DEBUG_LOG("stateless retirement rejected deployment replay predecessor=%llu generation=%llu\n",
-                  (unsigned long long)deploymentID, (unsigned long long)masterAuthorityRuntimeState.generation);
-              PRODIGY_DEBUG_FLUSH();
-              break;
-            }
             if (auto failedIt = failedDeployments.find(deploymentID);
                 failedIt != failedDeployments.end() && failedIt->second.hasOperatorCancellation)
             {
@@ -50988,32 +50047,13 @@ public:
           uint64_t deploymentID;
           Message::extractArg<ArgumentNature::fixed>(args, deploymentID);
 
-          const bool admitted = std::any_of(masterAuthorityRuntimeState.statelessDeploymentAdmissions.begin(),
-              masterAuthorityRuntimeState.statelessDeploymentAdmissions.end(), [&](const auto& admission) {
-                return admission.deploymentID == deploymentID;
-              });
-          if (admitted && (!statelessDeploymentRetired(deploymentID) ||
-              !masterAuthorityRuntimeStateDurable ||
-              durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation)) break;
-          const bool retirementIdentity = std::any_of(
-              masterAuthorityRuntimeState.statelessDeploymentRetirements.begin(),
-              masterAuthorityRuntimeState.statelessDeploymentRetirements.end(), [&](const auto& retirement) {
-                return retirement.predecessorDeploymentID == deploymentID || retirement.successorDeploymentID == deploymentID;
-              });
-          if (!admitted && !retirementIdentity) deploymentPlans.erase(deploymentID);
+          deploymentPlans.erase(deploymentID);
           releaseRoutableResourceLeasesForDeployment(deploymentID);
           if (removeTlsResumptionStateForDeployment(deploymentID, false) > 0)
           {
             refreshMasterAuthorityRuntimeStateFromLiveFields();
           }
-          if (statelessDeploymentRetired(deploymentID)) {
-            PRODIGY_DEBUG_LOG("stateless retirement cull applied predecessor=%llu generation=%llu durable=%u\n",
-                (unsigned long long)deploymentID, (unsigned long long)masterAuthorityRuntimeState.generation,
-                unsigned(masterAuthorityRuntimeStateDurable));
-            PRODIGY_DEBUG_FLUSH();
-            cleanupStatelessRetiredArtifact(deploymentID);
-          }
-          else ContainerStore::destroy(deploymentID);
+          ContainerStore::destroy(deploymentID);
           persistLocalRuntimeStateAsync();
 
           break;
@@ -51186,9 +50226,6 @@ public:
           bv->dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
           bv->localTopologyHandoffCapabilityAcknowledged = false;
           bv->statefulDataAuthorityCapabilityAcknowledged = false;
-          bv->statelessDeploymentAdmissionCapabilityAcknowledged = false;
-          bv->statelessDeploymentRetirementCapabilityAcknowledged = false;
-          bv->pairedSourceRetirementCapabilityAcknowledged = false;
           bv->qualificationCancellationCapabilityAcknowledged = false;
           bv->hotRetainedHandoffCapabilityAcknowledged = false;
           bv->hotRetainedCancellationCapabilityAcknowledged = false;
@@ -51211,12 +50248,17 @@ public:
           bv->containerRetirementCapabilityIOGeneration = 0;
           if (bv->version >= ProdigyBrainUpgradeCapabilityProtocolMinimumVersion)
           {
+            // Bits 8, 16 and 1048576 are retired (ProdigyRetiredBrainCapabilityBits).
             const uint64_t advertised = (bv->version >= ProdigyStatefulDataAuthorityMinimumVersion ? uint64_t(16384) : 0) |
-                                      (bv->version >= ProdigyPairedSourceRetirementCapabilityMinimumVersion ? 31 :
-                                      (bv->version >= ProdigyStatelessDeploymentAdmissionCapabilityMinimumVersion ? 15 : 7)) |
+                                      uint64_t(1 | 2 | 4) |
                                       (bv->transportAEGISEnabled() ? uint64_t(32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 32768 | 65536 | 131072 | 262144 | ProdigyInitialAllMastersSeedBootstrapCapability | ProdigyMemberSeedBootstrapCapability |
-                                      ProdigyStatelessDeploymentRetirementCapability | ProdigyDormantBridgeSlotNormalizationCapability |
+                                      ProdigyDormantBridgeSlotNormalizationCapability |
                                       ProdigyLocalTopologyHandoffCapability) : 0) | ProdigyHotRetainedHandoffCapability | ProdigyHotRetainedCancellationCapability;
+            static_assert(((uint64_t(1 | 2 | 4 | 16384 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 32768 | 65536 | 131072 | 262144) |
+                            ProdigyInitialAllMastersSeedBootstrapCapability | ProdigyMemberSeedBootstrapCapability |
+                            ProdigyDormantBridgeSlotNormalizationCapability | ProdigyLocalTopologyHandoffCapability |
+                            ProdigyHotRetainedHandoffCapability | ProdigyHotRetainedCancellationCapability) &
+                           ProdigyRetiredBrainCapabilityBits) == 0);
             Message::construct(bv->wBuffer, BrainTopic::advertiseCapabilities, advertised);
             Ring::queueSend(bv);
           }
@@ -51935,10 +50977,9 @@ public:
           uint64_t capabilities = 0;
           Message::extractArg<ArgumentNature::fixed>(args, capabilities);
           const uint64_t supported = (bv->version >= ProdigyStatefulDataAuthorityMinimumVersion ? uint64_t(16384) : 0) |
-                                     (bv->version >= ProdigyPairedSourceRetirementCapabilityMinimumVersion ? 31 :
-                                     (bv->version >= ProdigyStatelessDeploymentAdmissionCapabilityMinimumVersion ? 15 : 7)) |
+                                     uint64_t(1 | 2 | 4) |
                                      (bv->transportAEGISEnabled() ? uint64_t(32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 32768 | 65536 | 131072 | 262144 | ProdigyInitialAllMastersSeedBootstrapCapability | ProdigyMemberSeedBootstrapCapability |
-                                     ProdigyStatelessDeploymentRetirementCapability | ProdigyDormantBridgeSlotNormalizationCapability |
+                                     ProdigyDormantBridgeSlotNormalizationCapability |
                                       ProdigyLocalTopologyHandoffCapability) : 0) | ProdigyHotRetainedHandoffCapability | ProdigyHotRetainedCancellationCapability;
           Message::construct(bv->wBuffer, BrainTopic::acknowledgeCapabilities, capabilities & supported);
           Ring::queueSend(bv);
@@ -51951,7 +50992,6 @@ public:
           uint64_t capabilities = 0;
           Message::extractArg<ArgumentNature::fixed>(args, capabilities);
           bv->localTopologyHandoffCapabilityAcknowledged = false;
-          bv->statelessDeploymentRetirementCapabilityAcknowledged = false;
           bv->qualificationCancellationCapabilityAcknowledged = false;
           bv->hotRetainedHandoffCapabilityAcknowledged = false;
           bv->hotRetainedCancellationCapabilityAcknowledged = false;
@@ -51985,13 +51025,6 @@ public:
                 bv->transportAEGISEnabled() && (capabilities & ProdigyLocalTopologyHandoffCapability) != 0;
             bv->statefulDataAuthorityCapabilityAcknowledged =
                 bv->version >= ProdigyStatefulDataAuthorityMinimumVersion && (capabilities & uint64_t(16384)) != 0;
-            bv->statelessDeploymentAdmissionCapabilityAcknowledged =
-                bv->version >= ProdigyStatelessDeploymentAdmissionCapabilityMinimumVersion && (capabilities & uint64_t(8)) != 0;
-            bv->statelessDeploymentRetirementCapabilityAcknowledged =
-                bv->version >= ProdigyStatelessDeploymentRetirementCapabilityMinimumVersion &&
-                (capabilities & ProdigyStatelessDeploymentRetirementCapability) != 0;
-            bv->pairedSourceRetirementCapabilityAcknowledged =
-                bv->version >= ProdigyPairedSourceRetirementCapabilityMinimumVersion && (capabilities & uint64_t(16)) != 0;
             bv->qualificationCancellationCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & uint64_t(131072)) != 0;
             bv->allMastersSeedBootstrapCapabilityAcknowledged =
@@ -52054,20 +51087,6 @@ public:
             if (BitseryEngine::deserializeSafe(serialized, acknowledgement))
             {
               acknowledgeMasterAuthorityTransition(bv, acknowledgement);
-#if PRODIGY_DEBUG
-              if (!masterAuthorityRuntimeState.statelessDeploymentRetirements.empty()) {
-                String peerUUID, current, digest;
-                peerUUID.assignItoh(bv->uuid);
-                const bool encoded = serializeCurrentMasterAuthorityTransition(current, digest);
-                PRODIGY_DEBUG_LOG("stateless retirement peer authority receipt peer=%s receiptGeneration=%llu currentGeneration=%llu epoch=%llu encoded=%u exactAck=%u retirementCapability=%u capabilityCurrent=%u\n",
-                    peerUUID.c_str(), (unsigned long long)acknowledgement.generation,
-                    (unsigned long long)masterAuthorityRuntimeState.generation, (unsigned long long)masterAuthorityEpoch,
-                    unsigned(encoded), unsigned(encoded && peerHasAcknowledgedCurrentMasterAuthority(bv, digest)),
-                    unsigned(bv->statelessDeploymentRetirementCapabilityAcknowledged),
-                    unsigned(containerRetirementPeerCapabilityCurrent(bv)));
-                PRODIGY_DEBUG_FLUSH();
-              }
-#endif
               // A follower's ready checkpoint is fenced by this exact
               // authority receipt.  Once it arrives, wake the serial update
               // scheduler immediately so its durable slot can release the
@@ -52113,15 +51132,6 @@ public:
                (containerRetirementPeerCapabilityCurrent(bv) && bv->hotRetainedHandoffCapabilityAcknowledged)) &&
               (incomingRetirements.version != ProdigyContainerRetirementJournal::hotRetainedVersion ||
                (containerRetirementPeerCapabilityCurrent(bv) && bv->hotRetainedCancellationCapabilityAcknowledged)) &&
-              (incomingRetirements.pairedSourceFences.empty() ||
-               (incoming.version >= 4 && containerRetirementPeerCapabilityCurrent(bv) &&
-                bv->pairedSourceRetirementCapabilityAcknowledged)) &&
-              (incoming.runtimeState.statelessDeploymentAdmissions.empty() ||
-               (incoming.version >= 3 && bv != nullptr &&
-                bv->statelessDeploymentAdmissionCapabilityAcknowledged &&
-                bv->containerRetirementCapabilityUUID == bv->uuid &&
-                bv->containerRetirementCapabilityBootNs == bv->boottimens &&
-                bv->containerRetirementCapabilityIOGeneration == bv->ioGeneration)) &&
               validatePendingElasticAddressOperations(incoming.runtimeState,
                                                       &incoming.brainConfig))
           {
@@ -52443,7 +51453,7 @@ public:
 
   void spinApplication(ApplicationDeployment *deployment)
   {
-    if (deployment == nullptr || pairedSourceRetirementLaunchFenced(deployment->plan.config.deploymentID())) return;
+    if (deployment == nullptr || deploymentLaunchFenced(deployment->plan.config.deploymentID())) return;
     if (!allMastersSeedBootstrapPlanAdmitted(deployment->plan)) return;
     if (prodigyDebugDeployHeapEnabled())
     {
@@ -55411,21 +54421,6 @@ public:
         String encoded; BitseryEngine::serialize(encoded, receipt);
         Message::construct(pending->stream->wBuffer, MothershipTopic::statefulDataAuthority, encoded);
       }
-      else if (pending->statelessAdmission)
-      {
-        StatelessDeploymentAdmissionReceipt receipt = {};
-        receipt.supported = true;
-        receipt.peersCapable = statelessDeploymentAdmissionPeersCapable();
-        receipt.failure = reason;
-        receipt.currentAuthorityGeneration = masterAuthorityRuntimeState.generation;
-        receipt.currentMasterUUID = getExistingMasterUUID();
-        receipt.currentMasterBootNs = receipt.currentMasterUUID == selfBrainUUID() ? boottimens :
-            (findBrainViewByUUID(receipt.currentMasterUUID) ?
-             findBrainViewByUUID(receipt.currentMasterUUID)->boottimens : 0);
-        String serialized = {};
-        BitseryEngine::serialize(serialized, receipt);
-        Message::construct(pending->stream->wBuffer, MothershipTopic::admitStatelessDeployment, serialized);
-      }
       else
       {
         Message::construct(
@@ -58293,8 +57288,6 @@ public:
             pending->stagedBundlePath = mothershipStagedBundlePath();
             pending->admitted = admittedUpdateDispatch;
             pending->requiredContainerRetirementJournalVersion = requiredContainerRetirementJournalReaderVersion();
-            pending->statelessRetirementReaderRequired =
-                !masterAuthorityRuntimeState.statelessDeploymentRetirements.empty();
             pending->responseTopic = admittedUpdateDispatch ? MothershipTopic::updateProdigyAdmitted : MothershipTopic::updateProdigy;
             pending->admittedRequest = admittedUpdateRequestForDispatch;
             pending->admittedClusterUUID = brainConfig.clusterUUID;
@@ -58328,8 +57321,7 @@ public:
                       {
                         pending->failure.assign("bundle artifact preparation failed"_ctv);
                       }
-                      if (pending->failure.empty() && (pending->admitted || pending->requiredContainerRetirementJournalVersion ||
-                                                       pending->statelessRetirementReaderRequired))
+                      if (pending->failure.empty() && (pending->admitted || pending->requiredContainerRetirementJournalVersion))
                       {
                         ProdigyApprovedUpgradeBundle approved = {};
                         if (!prodigyApproveBundleUpgradeContract(pending->prepared.stageBundlePath, approved, &pending->failure) ||
@@ -58349,12 +57341,6 @@ public:
                             pending->targetBinaryVersion < privateRetainedMinimum)
                         {
                           pending->failure.assign("target binary cannot retain the admitted private workload"_ctv);
-                          return;
-                        }
-                        if (pending->statelessRetirementReaderRequired &&
-                            pending->targetBinaryVersion < ProdigyStatelessDeploymentRetirementCapabilityMinimumVersion)
-                        {
-                          pending->failure.assign("target binary cannot read durable stateless retirement authority"_ctv);
                           return;
                         }
                         pending->targetContainerRetirementJournalVersion = approved.contract.containerRetirementJournalVersion;
@@ -58603,12 +57589,6 @@ public:
             }
             if (pending->prepared.prepared) discardPendingMothershipUpdateArtifact(pending);
             if (pendingMothershipUpdateArtifact == pending) pendingMothershipUpdateArtifact.reset();
-            break;
-          }
-          if (!masterAuthorityRuntimeState.statelessDeploymentRetirements.empty() &&
-              pending->targetBinaryVersion < ProdigyStatelessDeploymentRetirementCapabilityMinimumVersion)
-          {
-            rejectPendingMothershipUpdateArtifact(pending, "target binary lacks the stateless retirement authority reader"_ctv);
             break;
           }
           if (pending->targetContainerRetirementJournalVersion < requiredContainerRetirementJournalReaderVersion())
@@ -59780,45 +58760,6 @@ public:
 
           break;
         }
-      case MothershipTopic::pullPairedSourceRetirement:
-        {
-          uint8_t requestVersion = 0; uint128_t operationID = 0;
-          Message::extractArg<ArgumentNature::fixed>(args, requestVersion);
-          Message::extractArg<ArgumentNature::fixed>(args, operationID);
-          PairedSourceRetirementReceipt receipt = {};
-          receipt.currentAuthorityGeneration = masterAuthorityRuntimeState.generation;
-          receipt.currentMasterUUID = getExistingMasterUUID();
-          receipt.currentMasterBootNs = receipt.currentMasterUUID == selfBrainUUID() ? boottimens :
-              (findBrainViewByUUID(receipt.currentMasterUUID) ? findBrainViewByUUID(receipt.currentMasterUUID)->boottimens : 0);
-          receipt.peersCapable = pairedSourceRetirementPeersCapable();
-          if (args == message->terminal() && requestVersion == 1 && operationID != 0)
-          {
-            (void)reconcileContainerRetirements();
-            ProdigyContainerRetirementJournal journal = {};
-            if (decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal))
-              if (const auto *fence = prodigyFindPairedSourceRetirementFenceByOperationInValidatedJournal(journal, operationID))
-              {
-                BitseryEngine::serialize(receipt.sealedFence, *fence);
-                if (fence->hasStatefulScope) {
-                  receipt.version = 2; ProdigyScopedPairedSourceRetirementFence scoped; scoped.fence = *fence;
-                  BitseryEngine::serialize(receipt.scopedFence, scoped);
-                }
-                receipt.sealed = masterAuthorityRuntimeStateDurable && receipt.peersCapable && containerRetirementAuthorityAcknowledged();
-                receipt.terminal = receipt.sealed && prodigyPairedSourceRetirementFenceTerminalInValidatedJournal(journal, *fence);
-                if (fence->catchupTargetCompensation) {
-                  auto owner = deployments.find(fence->sourceDeploymentID);
-                  StatefulDataAuthority desired;
-                  if (owner != deployments.end() && owner->second &&
-                      desiredStatefulDataAuthority(fence->sourceDeploymentID, desired, fence->shardGroup) && desired.operationUUID == operationID)
-                    for (auto *container : owner->second->containers)
-                      if (container && container->shardGroup == fence->shardGroup) receipt.terminal = false;
-                }
-              }
-          }
-          String serialized = {}; BitseryEngine::serialize(serialized, receipt);
-          Message::construct(mothership->wBuffer, MothershipTopic::pullPairedSourceRetirement, serialized);
-          break;
-        }
       case MothershipTopic::statefulStoreReseed:
         {
           String encoded; Message::extractToStringView(args, encoded);
@@ -60050,17 +58991,6 @@ public:
           const bool applied = args == message->terminal() && BitseryEngine::deserializeSafe(encoded, authority) &&
               applyStatefulStoreSeedAuthority(authority);
           Message::construct(mothership->wBuffer, MothershipTopic::applyNametagAllMastersSeedAuthority, uint8_t(applied));
-          break;
-        }
-      case MothershipTopic::preparePairedSourceRetirement:
-        {
-          String encoded = {}; Message::extractToStringView(args, encoded);
-          ProdigyPairedSourceRetirementRequest request = {}; PairedSourceRetirementReceipt receipt = {};
-          if (args != message->terminal() || !BitseryEngine::deserializeSafe(encoded, request))
-            receipt.failure.assign("invalid paired source retirement request"_ctv);
-          else (void)preparePairedSourceRetirement(request, receipt);
-          String serialized = {}; BitseryEngine::serialize(serialized, receipt);
-          Message::construct(mothership->wBuffer, MothershipTopic::preparePairedSourceRetirement, serialized);
           break;
         }
       case MothershipTopic::requestTransportCredentialLifecycle:
@@ -60316,220 +59246,6 @@ public:
           Message::construct(mothership->wBuffer, MothershipTopic::pullCrossClusterMasqueGatewayAuthority, serialized);
           break;
         }
-      case MothershipTopic::pullStatelessDeploymentAdmission:
-        {
-          uint8_t requestVersion = 0;
-          uint128_t operationID = 0;
-          Message::extractArg<ArgumentNature::fixed>(args, requestVersion);
-          Message::extractArg<ArgumentNature::fixed>(args, operationID);
-          StatelessDeploymentAdmissionReceipt receipt = {};
-          receipt.supported = true;
-          receipt.peersCapable = statelessDeploymentAdmissionPeersCapable();
-          receipt.currentAuthorityGeneration = masterAuthorityRuntimeState.generation;
-          receipt.currentMasterUUID = getExistingMasterUUID();
-          receipt.currentMasterBootNs = receipt.currentMasterUUID == selfBrainUUID() ? boottimens :
-              (findBrainViewByUUID(receipt.currentMasterUUID) ? findBrainViewByUUID(receipt.currentMasterUUID)->boottimens : 0);
-          if (args == message->terminal() && requestVersion == 1 && operationID != 0)
-          {
-            for (const auto& admission : masterAuthorityRuntimeState.statelessDeploymentAdmissions)
-            {
-              if (admission.operationID == operationID)
-              {
-                receipt.admission = admission;
-                if (auto deployment = deployments.find(admission.deploymentID);
-                    deployment != deployments.end() && deployment->second != nullptr)
-                {
-                  receipt.live = deployment->second->state != DeploymentState::none;
-                  DeploymentStatusReport status = deployment->second->generateReport();
-                  receipt.nTarget = status.nTarget;
-                  receipt.nDeployed = status.nDeployed;
-                  receipt.nHealthy = status.nHealthy;
-                }
-                receipt.launchPending = !receipt.live &&
-                    (pendingMothershipSpinArtifacts.contains(admission.deploymentID) ||
-                     deploymentPlans.contains(admission.deploymentID) ||
-                     deployments.contains(admission.deploymentID));
-                receipt.accepted = statelessDeploymentAdmissionReplicated(admission);
-                break;
-              }
-            }
-            // Keep the pending-operation failure channel empty so its
-            // established poll can wait for durable authority/blob ACKs.
-            // An existing operation needs the same diagnostic after a
-            // controller failure; retain it in the owning Brain's log.
-            if (!receipt.peersCapable)
-            {
-              String blocker = {};
-              describeStatelessDeploymentAdmissionCapabilityBlocker(blocker);
-              if (receipt.admission.operationID == 0) receipt.failure = blocker;
-              else
-              {
-                String operation = {};
-                operation.assignItoh(operationID);
-                std::fprintf(stderr, "stateless admission pending operation=%s generation=%llu: %s\n",
-                             operation.c_str(),
-                             (unsigned long long)receipt.currentAuthorityGeneration,
-                             blocker.c_str());
-                std::fflush(stderr);
-              }
-            }
-          }
-          String serialized = {};
-          BitseryEngine::serialize(serialized, receipt);
-          Message::construct(mothership->wBuffer, MothershipTopic::pullStatelessDeploymentAdmission, serialized);
-          break;
-        }
-      case MothershipTopic::admitStatelessDeployment:
-        {
-          String serializedHeader = {}, serializedPlan = {}, blob = {};
-          Message::extractToStringView(args, serializedHeader);
-          Message::extractToStringView(args, serializedPlan);
-          Message::extractToStringView(args, blob);
-          ProdigyStatelessDeploymentAdmissionRequest request = {};
-          StatelessDeploymentAdmissionReceipt receipt = {};
-          receipt.supported = true;
-          receipt.peersCapable = statelessDeploymentAdmissionPeersCapable();
-          receipt.currentAuthorityGeneration = masterAuthorityRuntimeState.generation;
-          receipt.currentMasterUUID = getExistingMasterUUID();
-          receipt.currentMasterBootNs = receipt.currentMasterUUID == selfBrainUUID() ? boottimens :
-              (findBrainViewByUUID(receipt.currentMasterUUID) ? findBrainViewByUUID(receipt.currentMasterUUID)->boottimens : 0);
-          auto reply = [&]() {
-            String serialized = {};
-            BitseryEngine::serialize(serialized, receipt);
-            Message::construct(mothership->wBuffer, MothershipTopic::admitStatelessDeployment, serialized);
-          };
-          if (args != message->terminal() || BitseryEngine::deserializeSafe(serializedHeader, request) == false ||
-              request.version != 1 || request.operationID == 0 || request.clusterUUID == 0 ||
-              request.expectedAuthorityGeneration == 0 || request.expectedMasterUUID == 0 ||
-              request.expectedMasterBootNs == 0 || request.requestPlanSHA256.size() != 64 ||
-              request.artifactSHA256.size() != 64 || request.artifactBytes == 0 ||
-              request.clusterUUID != brainConfig.clusterUUID || !receipt.peersCapable ||
-              request.expectedAuthorityGeneration != receipt.currentAuthorityGeneration ||
-              request.expectedMasterUUID != receipt.currentMasterUUID ||
-              request.expectedMasterBootNs != receipt.currentMasterBootNs || blob.size() != request.artifactBytes)
-          {
-            receipt.failure.assign("stateless deployment admission request is not current or supported"_ctv);
-            reply(); break;
-          }
-          DeploymentPlan plan = {};
-          String computedRequestPlanSHA256 = {}, digestFailure = {};
-          if (BitseryEngine::deserializeSafe(serializedPlan, plan) == false ||
-              !prodigyComputeSHA256Hex(serializedPlan, computedRequestPlanSHA256, &digestFailure) ||
-              computedRequestPlanSHA256.equals(request.requestPlanSHA256) == false ||
-              !prodigyStatelessDeploymentAdmissionPlanEligible(plan))
-          {
-            receipt.failure.assign("stateless deployment admission plan is invalid"_ctv);
-            reply(); break;
-          }
-          bool resumeDurablyAcceptedAdmission = false;
-          bool handledExistingStatelessAdmission = false;
-          for (const auto& existing : masterAuthorityRuntimeState.statelessDeploymentAdmissions)
-          {
-            if (existing.operationID == request.operationID)
-            {
-              if (existing.clusterUUID == request.clusterUUID && existing.requestPlanSHA256.equals(request.requestPlanSHA256) &&
-                  existing.artifactSHA256.equals(request.artifactSHA256) && existing.artifactBytes == request.artifactBytes)
-              {
-                receipt.admission = existing;
-                receipt.live = deployments.contains(existing.deploymentID) &&
-                    deployments.at(existing.deploymentID) != nullptr &&
-                    deployments.at(existing.deploymentID)->state != DeploymentState::none;
-                receipt.launchPending = !receipt.live &&
-                    (pendingMothershipSpinArtifacts.contains(existing.deploymentID) ||
-                     deploymentPlans.contains(existing.deploymentID));
-                if (!statelessDeploymentAdmissionIsDurable(existing))
-                {
-                  // The immutable record is visible but has no persistence
-                  // receipt yet.  It is a polling state, never a rejection or
-                  // a permission to create a second deployment object.
-                  handledExistingStatelessAdmission = true;
-                  reply();
-                  break;
-                }
-                if (!statelessDeploymentAdmissionPlanIsCurrent(existing))
-                {
-                  receipt.failure.assign("stateless deployment admission durable plan identity is unavailable"_ctv);
-                  reply();
-                  break;
-                }
-                if (auto live = deployments.find(existing.deploymentID);
-                    live != deployments.end() && live->second != nullptr)
-                {
-                  // Cold recovery may have reconstructed this exact durable
-                  // object in state none.  Resume its existing owner; never
-                  // create a second ApplicationDeployment for the same ID.
-                  if (live->second->state == DeploymentState::none)
-                  {
-                    if (deploymentIsIndexedApplicationChainMember(live->second))
-                      recoverDeploymentsAfterNeuronState();
-                    else
-                      (void)startDeploymentAfterAuthoritativeReplication(live->second);
-                  }
-                  receipt.live = live->second->state != DeploymentState::none;
-                  receipt.launchPending = !receipt.live;
-                  receipt.accepted = statelessDeploymentAdmissionReplicated(existing);
-                  handledExistingStatelessAdmission = true;
-                  reply();
-                  break;
-                }
-                // The operation record survives an interrupted control stream
-                // before the ordinary deployment owner materializes it.  An
-                // exact retry is the only safe way to resume that owner; do
-                // not acknowledge an unlaunched durable record as complete.
-                resumeDurablyAcceptedAdmission = !receipt.live &&
-                    pendingMothershipSpinArtifacts.contains(existing.deploymentID) == false;
-                if (!resumeDurablyAcceptedAdmission)
-                {
-                  receipt.accepted = statelessDeploymentAdmissionReplicated(existing);
-                  handledExistingStatelessAdmission = true;
-                  reply();
-                }
-              }
-              else
-              {
-                receipt.failure.assign("stateless deployment admission operation identity conflicts"_ctv);
-                reply();
-              }
-              break;
-            }
-            if (existing.deploymentID == plan.config.deploymentID())
-            {
-              receipt.failure.assign("stateless deployment admission deployment identity conflicts"_ctv);
-              reply(); break;
-            }
-          }
-          if (handledExistingStatelessAdmission || receipt.failure.size()) break;
-          if (resumeDurablyAcceptedAdmission)
-          {
-            pendingStatelessDeploymentAdmissionRequests.insert_or_assign(
-                plan.config.deploymentID(), PendingStatelessDeploymentAdmissionRequest {request, std::move(computedRequestPlanSHA256)});
-            String spinFrame = {};
-            Message::construct(spinFrame, MothershipTopic::spinApplication, plan.config.applicationID, serializedPlan, blob);
-            mothershipHandler(mothership, reinterpret_cast<Message *>(spinFrame.data()));
-            if (!pendingMothershipSpinArtifacts.contains(plan.config.deploymentID()))
-            {
-              pendingStatelessDeploymentAdmissionRequests.erase(plan.config.deploymentID());
-            }
-            break;
-          }
-          if (!deploymentIDAdmissionAllowed(plan) || pendingStatelessDeploymentAdmissionRequests.contains(plan.config.deploymentID()))
-          {
-            receipt.failure.assign("stateless deployment admission deploymentID already exists"_ctv);
-            reply(); break;
-          }
-          pendingStatelessDeploymentAdmissionRequests.insert_or_assign(
-              plan.config.deploymentID(), PendingStatelessDeploymentAdmissionRequest {request, std::move(computedRequestPlanSHA256)});
-          String spinFrame = {};
-          Message::construct(spinFrame, MothershipTopic::spinApplication, plan.config.applicationID, serializedPlan, blob);
-          mothershipHandler(mothership, reinterpret_cast<Message *>(spinFrame.data()));
-          if (!pendingMothershipSpinArtifacts.contains(plan.config.deploymentID()))
-          {
-            // A synchronous legacy preflight rejection never consumed this
-            // transient handoff; it must not poison a corrected retry.
-            pendingStatelessDeploymentAdmissionRequests.erase(plan.config.deploymentID());
-          }
-          break;
-        }
       case MothershipTopic::spinApplication:
         {
           // applicationID(2) plan{4} containerBlob{4}
@@ -60589,31 +59305,11 @@ public:
               pendingStatefulDeploymentAdmissionRequests.erase(pair);
               delete deployment; return;
             }
-            auto requested = pendingStatelessDeploymentAdmissionRequests.find(deployment->plan.config.deploymentID());
-            if (requested != pendingStatelessDeploymentAdmissionRequests.end())
-            {
-              StatelessDeploymentAdmissionReceipt receipt = {};
-              receipt.supported = true;
-              receipt.peersCapable = statelessDeploymentAdmissionPeersCapable();
-              receipt.failure = reasonText;
-              receipt.currentAuthorityGeneration = masterAuthorityRuntimeState.generation;
-              receipt.currentMasterUUID = getExistingMasterUUID();
-              receipt.currentMasterBootNs = receipt.currentMasterUUID == selfBrainUUID() ? boottimens :
-                  (findBrainViewByUUID(receipt.currentMasterUUID) ?
-                   findBrainViewByUUID(receipt.currentMasterUUID)->boottimens : 0);
-              String serialized = {};
-              BitseryEngine::serialize(serialized, receipt);
-              Message::construct(mothership->wBuffer, MothershipTopic::admitStatelessDeployment, serialized);
-              pendingStatelessDeploymentAdmissionRequests.erase(requested);
-            }
-            else
-            {
-              Message::construct(
-                  mothership->wBuffer,
-                  MothershipTopic::spinApplication,
-                  uint8_t(SpinApplicationResponseCode::invalidPlan),
-                  reasonText);
-            }
+            Message::construct(
+                mothership->wBuffer,
+                MothershipTopic::spinApplication,
+                uint8_t(SpinApplicationResponseCode::invalidPlan),
+                reasonText);
             delete deployment;
           };
           if (applicationID == 3) {
@@ -60632,38 +59328,6 @@ public:
             reason.snprintf<"invalid plan: {}"_ctv>(detail);
             rejectInvalidPlan(reason);
           };
-
-          // An exact retry of a durable operation must run every remaining
-          // preflight and lease step against the saved normalized plan, not a
-          // newly normalized variant of the caller's raw request.
-          if (auto resume = pendingStatelessDeploymentAdmissionRequests.find(deployment->plan.config.deploymentID());
-              resume != pendingStatelessDeploymentAdmissionRequests.end())
-          {
-            auto admitted = std::find_if(masterAuthorityRuntimeState.statelessDeploymentAdmissions.begin(),
-                masterAuthorityRuntimeState.statelessDeploymentAdmissions.end(), [&](const auto& admission) {
-                  return admission.operationID == resume->second.request.operationID &&
-                         admission.requestPlanSHA256.equals(resume->second.requestPlanSHA256);
-                });
-            if (admitted != masterAuthorityRuntimeState.statelessDeploymentAdmissions.end() &&
-                statelessDeploymentAdmissionIsDurable(*admitted))
-            {
-              auto saved = deploymentPlans.find(admitted->deploymentID);
-              String serialized = {}, digest = {}, failure = {};
-              if (saved == deploymentPlans.end())
-              {
-                rejectInvalidPlan("invalid plan: durable stateless admission lost its normalized plan"_ctv);
-                return;
-              }
-              BitseryEngine::serialize(serialized, saved->second);
-              if (!prodigyComputeSHA256Hex(serialized, digest, &failure) ||
-                  digest.equals(admitted->normalizedPlanSHA256) == false)
-              {
-                rejectInvalidPlan("invalid plan: durable stateless admission normalized plan identity changed"_ctv);
-                return;
-              }
-              deployment->plan = saved->second;
-            }
-          }
 
           if (deployment->plan.config.applicationID != applicationID)
           {
@@ -60726,32 +59390,6 @@ public:
           std::shared_ptr<PendingMothershipSpinArtifact> existingPending = {};
           if (auto pendingIt = pendingMothershipSpinArtifacts.find(deployment->plan.config.deploymentID());
               pendingIt != pendingMothershipSpinArtifacts.end()) existingPending = pendingIt->second;
-          const PendingStatelessDeploymentAdmissionRequest *resumingAdmission = nullptr;
-          if (auto requested = pendingStatelessDeploymentAdmissionRequests.find(deployment->plan.config.deploymentID());
-              requested != pendingStatelessDeploymentAdmissionRequests.end())
-          {
-            resumingAdmission = &requested->second;
-          }
-          bool exactDurableStatelessAdmission = false;
-          if (auto existingAdmission = std::find_if(masterAuthorityRuntimeState.statelessDeploymentAdmissions.begin(),
-                  masterAuthorityRuntimeState.statelessDeploymentAdmissions.end(), [&](const auto& admission) {
-                    const bool pendingMatch = existingPending != nullptr && existingPending->statelessAdmission &&
-                        existingPending->statelessAdmissionDurable &&
-                        admission.operationID == existingPending->statelessAdmissionRequest.operationID &&
-                        admission.requestPlanSHA256.equals(existingPending->statelessAdmissionRequestPlanSHA256) &&
-                        admission.artifactSHA256.equals(existingPending->statelessAdmissionRequest.artifactSHA256) &&
-                        admission.artifactBytes == existingPending->statelessAdmissionRequest.artifactBytes;
-                    const bool resumeMatch = resumingAdmission != nullptr &&
-                        admission.operationID == resumingAdmission->request.operationID &&
-                        admission.requestPlanSHA256.equals(resumingAdmission->requestPlanSHA256) &&
-                        admission.artifactSHA256.equals(resumingAdmission->request.artifactSHA256) &&
-                        admission.artifactBytes == resumingAdmission->request.artifactBytes;
-                    return admission.deploymentID == deployment->plan.config.deploymentID() &&
-                           (pendingMatch || resumeMatch);
-                  }); existingAdmission != masterAuthorityRuntimeState.statelessDeploymentAdmissions.end())
-          {
-            exactDurableStatelessAdmission = true;
-          }
           bool exactStatefulAdmission = false;
           StatefulDataAuthorityOperation pairRequest;
           if (auto requested = pendingStatefulDeploymentAdmissionRequests.find(deployment->plan.config.deploymentID());
@@ -60771,7 +59409,7 @@ public:
             rejectInvalidPlan(identityFailure);
             return;
           }
-          if (!exactDurableStatelessAdmission && !exactStatefulAdmission && deploymentIDAdmissionAllowed(deployment->plan) == false)
+          if (!exactStatefulAdmission && deploymentIDAdmissionAllowed(deployment->plan) == false)
           {
             rejectInvalidPlan("invalid plan: deploymentID already exists"_ctv);
             return;
@@ -61047,24 +59685,6 @@ public:
             if (exactStatefulAdmission) {
               pending->statefulAdmission = true;
               pending->statefulAdmissionRequest = pairRequest;
-            }
-            if (auto requested = pendingStatelessDeploymentAdmissionRequests.find(deploymentID);
-                requested != pendingStatelessDeploymentAdmissionRequests.end())
-            {
-              pending->statelessAdmission = true;
-              pending->statelessAdmissionRequest = requested->second.request;
-              pending->statelessAdmissionRequestPlanSHA256 = std::move(requested->second.requestPlanSHA256);
-              pending->statelessAdmissionDurable = std::any_of(
-                  masterAuthorityRuntimeState.statelessDeploymentAdmissions.begin(),
-                  masterAuthorityRuntimeState.statelessDeploymentAdmissions.end(),
-                  [&](const auto& admission) {
-                    return admission.operationID == pending->statelessAdmissionRequest.operationID &&
-                           admission.deploymentID == deploymentID &&
-                           admission.requestPlanSHA256.equals(pending->statelessAdmissionRequestPlanSHA256) &&
-                           admission.artifactSHA256.equals(pending->statelessAdmissionRequest.artifactSHA256) &&
-                           admission.artifactBytes == pending->statelessAdmissionRequest.artifactBytes;
-                  });
-              pendingStatelessDeploymentAdmissionRequests.erase(requested);
             }
             pending->requestFrame = String(
                 reinterpret_cast<uint8_t *>(message), message->size, Copy::yes, message->size);
@@ -61364,144 +59984,6 @@ public:
             deploymentPlans.insert_or_assign(deploymentID, deployment->plan);
             commitMasterAuthorityStateChangeAsync({});
           }
-          if (pending->statelessAdmission && pending->statelessAdmissionDurable)
-          {
-            auto admitted = std::find_if(masterAuthorityRuntimeState.statelessDeploymentAdmissions.begin(),
-                masterAuthorityRuntimeState.statelessDeploymentAdmissions.end(), [&](const auto& admission) {
-                  return admission.operationID == pending->statelessAdmissionRequest.operationID &&
-                         admission.deploymentID == deployment->plan.config.deploymentID() &&
-                         admission.requestPlanSHA256.equals(pending->statelessAdmissionRequestPlanSHA256) &&
-                         admission.artifactSHA256.equals(trustedContainerBlobSHA256) &&
-                         admission.artifactBytes == trustedContainerBlobBytes;
-                });
-            auto savedPlan = deploymentPlans.find(deployment->plan.config.deploymentID());
-            String serializedSavedPlan = {}, savedPlanSHA256 = {}, failure = {};
-            if (savedPlan != deploymentPlans.end()) BitseryEngine::serialize(serializedSavedPlan, savedPlan->second);
-            if (admitted == masterAuthorityRuntimeState.statelessDeploymentAdmissions.end() ||
-                !statelessDeploymentAdmissionIsDurable(*admitted) || savedPlan == deploymentPlans.end() ||
-                !prodigyComputeSHA256Hex(serializedSavedPlan, savedPlanSHA256, &failure) ||
-                savedPlanSHA256.equals(admitted->normalizedPlanSHA256) == false ||
-                savedPlan->second.config.containerBlobSHA256.equals(trustedContainerBlobSHA256) == false ||
-                savedPlan->second.config.containerBlobBytes != trustedContainerBlobBytes)
-            {
-              rejectPendingMothershipSpinArtifact(pending, "stateless deployment admission durable plan identity changed"_ctv);
-              delete deployment;
-              return;
-            }
-            deployment->plan = savedPlan->second;
-          }
-          if (pending->statelessAdmission && pending->statelessAdmissionDurable == false)
-          {
-            const auto& request = pending->statelessAdmissionRequest;
-            const uint128_t currentMasterUUID = getExistingMasterUUID();
-            const int64_t currentMasterBootNs = currentMasterUUID == selfBrainUUID() ? boottimens :
-                (findBrainViewByUUID(currentMasterUUID) ? findBrainViewByUUID(currentMasterUUID)->boottimens : 0);
-            // Artifact work is asynchronous.  Recheck the exact authority
-            // snapshot that authorized staging before putting an immutable
-            // operation into the durable authority state.
-            if (!statelessDeploymentAdmissionPeersCapable() ||
-                request.expectedAuthorityGeneration != masterAuthorityRuntimeState.generation ||
-                request.expectedMasterUUID != currentMasterUUID ||
-                request.expectedMasterBootNs != currentMasterBootNs)
-            {
-              rejectPendingMothershipSpinArtifact(pending, "stateless deployment admission authority changed during artifact staging"_ctv);
-              delete deployment;
-              return;
-            }
-            const Wormhole& endpoint = deployment->plan.wormholes[0];
-            const DistributableExternalSubnet *prefix = findRegisteredRoutablePrefix(
-                brainConfig.distributableExternalSubnets, endpoint.routablePrefixUUID);
-            if (!prodigyStatelessDeploymentAdmissionPlanEligible(deployment->plan) ||
-                prefix == nullptr || prefix->ingressScope != RoutableIngressScope::singleMachine ||
-                prefix->machineUUID == 0 ||
-                request.artifactSHA256.equals(trustedContainerBlobSHA256) == false ||
-                request.artifactBytes != trustedContainerBlobBytes)
-            {
-              rejectPendingMothershipSpinArtifact(pending, "stateless deployment admission artifact or profile changed"_ctv);
-              delete deployment;
-              return;
-            }
-            String normalizedPlanSHA256 = {}, digestFailure = {};
-            String normalizedPlan = {};
-            BitseryEngine::serialize(normalizedPlan, deployment->plan);
-            if (!prodigyComputeSHA256Hex(normalizedPlan, normalizedPlanSHA256, &digestFailure))
-            {
-              rejectPendingMothershipSpinArtifact(pending, "stateless deployment admission could not hash normalized plan"_ctv);
-              delete deployment;
-              return;
-            }
-            const ProdigyMasterAuthorityRuntimeState previousRuntimeState = masterAuthorityRuntimeState;
-            const bool previousDurable = masterAuthorityRuntimeStateDurable;
-            const uint64_t previousDurableGeneration = durableMasterAuthorityRuntimeStateGeneration;
-            const auto previousPlans = deploymentPlans;
-            ProdigyStatelessDeploymentAdmission admission = {};
-            admission.operationID = request.operationID;
-            admission.clusterUUID = request.clusterUUID;
-            admission.deploymentID = deployment->plan.config.deploymentID();
-            admission.applicationID = deployment->plan.config.applicationID;
-            admission.versionID = deployment->plan.config.versionID;
-            admission.requestPlanSHA256 = pending->statelessAdmissionRequestPlanSHA256;
-            admission.normalizedPlanSHA256 = normalizedPlanSHA256;
-            admission.artifactSHA256 = trustedContainerBlobSHA256;
-            admission.artifactBytes = trustedContainerBlobBytes;
-            admission.acceptedAuthorityGeneration = masterAuthorityRuntimeState.generation + 1;
-            admission.acceptedMasterUUID = selfBrainUUID();
-            admission.acceptedMasterBootNs = boottimens;
-            if (!prodigyStatelessDeploymentAdmissionValid(admission))
-            {
-              rejectPendingMothershipSpinArtifact(pending, "stateless deployment admission identity invalid"_ctv);
-              delete deployment;
-              return;
-            }
-            deploymentPlans.insert_or_assign(admission.deploymentID, deployment->plan);
-            masterAuthorityRuntimeState.statelessDeploymentAdmissions.push_back(admission);
-            const uint64_t authorityEpoch = masterAuthorityEpoch;
-            const uint64_t generation = admission.acceptedAuthorityGeneration;
-            const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-            commitMasterAuthorityStateChangeAsync(
-                [this, lifetime, pending, previousRuntimeState, previousDurable, previousDurableGeneration,
-                 previousPlans, authorityEpoch, generation, admission](bool durable) mutable {
-                  if (lifetime.expired()) return;
-                  const bool sameCandidate = masterAuthorityEpoch == authorityEpoch &&
-                      masterAuthorityRuntimeState.generation == generation &&
-                      std::any_of(masterAuthorityRuntimeState.statelessDeploymentAdmissions.begin(),
-                                  masterAuthorityRuntimeState.statelessDeploymentAdmissions.end(),
-                                  [&](const auto& candidate) {
-                                    return prodigyStatelessDeploymentAdmissionEqual(candidate, admission);
-                                  });
-                  if (!durable)
-                  {
-                    if (sameCandidate)
-                    {
-                      masterAuthorityRuntimeState = std::move(previousRuntimeState);
-                      deploymentPlans = previousPlans;
-                      masterAuthorityRuntimeStateDurable = previousDurable;
-                      durableMasterAuthorityRuntimeStateGeneration = previousDurableGeneration;
-                    }
-                    rejectPendingMothershipSpinArtifact(pending, "stateless deployment admission was not durably recorded"_ctv);
-                    return;
-                  }
-                  // A durable receipt must never be rolled back merely because
-                  // the Mothership stream or a capability acknowledgement was
-                  // lost after the local commit.  It remains queryable and an
-                  // exact later request resumes from the saved normalized plan.
-                  if (!sameCandidate || !statelessDeploymentAdmissionIsDurable(admission) ||
-                      !statelessDeploymentAdmissionPeersCapable() ||
-                      pendingMothershipSpinArtifactIsCurrent(pending) == false)
-                  {
-                    discardPendingMothershipSpinArtifact(pending);
-                    auto current = pendingMothershipSpinArtifacts.find(pending->deploymentID);
-                    if (current != pendingMothershipSpinArtifacts.end() && current->second == pending)
-                      pendingMothershipSpinArtifacts.erase(current);
-                    return;
-                  }
-                  pending->statelessAdmissionDurable = true;
-                  mothershipHandler(pending->stream, reinterpret_cast<Message *>(pending->requestFrame.data()));
-                  (void)flushActiveMothershipSendBuffer(pending->stream, "stateless-admission-durable");
-                });
-            delete deployment;
-            return;
-          }
           if (recoveryRetryAdmission &&
               (recoveryRetryAdmission->replacementSuccessorBlobSHA256.equals(trustedContainerBlobSHA256) == false ||
                !deployments.contains(recoveryRetryAdmission->activeDeploymentID) ||
@@ -61601,31 +60083,6 @@ public:
             auto receipt = statefulDataAuthorityOperation(query);
             String encoded; BitseryEngine::serialize(encoded, receipt);
             Message::construct(mothership->wBuffer, MothershipTopic::statefulDataAuthority, encoded);
-          }
-          else if (pending->statelessAdmission)
-          {
-            StatelessDeploymentAdmissionReceipt receipt = {};
-            receipt.supported = true;
-            receipt.peersCapable = statelessDeploymentAdmissionPeersCapable();
-            receipt.accepted = exactDurableStatelessAdmission &&
-                std::any_of(masterAuthorityRuntimeState.statelessDeploymentAdmissions.begin(),
-                            masterAuthorityRuntimeState.statelessDeploymentAdmissions.end(),
-                            [&](const auto& admission) {
-                              return admission.operationID == pending->statelessAdmissionRequest.operationID &&
-                                     statelessDeploymentAdmissionReplicated(admission);
-                            });
-            receipt.live = deployment->state != DeploymentState::none;
-            receipt.launchPending = !receipt.live;
-            receipt.currentAuthorityGeneration = masterAuthorityRuntimeState.generation;
-            receipt.currentMasterUUID = getExistingMasterUUID();
-            receipt.currentMasterBootNs = receipt.currentMasterUUID == selfBrainUUID() ? boottimens :
-                (findBrainViewByUUID(receipt.currentMasterUUID) ? findBrainViewByUUID(receipt.currentMasterUUID)->boottimens : 0);
-            for (const auto& admission : masterAuthorityRuntimeState.statelessDeploymentAdmissions)
-              if (admission.operationID == pending->statelessAdmissionRequest.operationID)
-                receipt.admission = admission;
-            String serializedReceipt = {};
-            BitseryEngine::serialize(serializedReceipt, receipt);
-            Message::construct(mothership->wBuffer, MothershipTopic::admitStatelessDeployment, serializedReceipt);
           }
           else
           {

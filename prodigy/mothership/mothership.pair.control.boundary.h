@@ -447,8 +447,8 @@ static inline bool mothershipPairControlBoundaryValid(
   if (!mothershipPairControlBoundaryWorkspaceTextValid(descriptor.firstWorkspace) ||
       !mothershipPairControlBoundaryWorkspaceTextValid(descriptor.secondWorkspace) ||
       descriptor.firstWorkspace == descriptor.secondWorkspace ||
-      !mothershipVirtualDatacenterPairBoundaryRuntimeValid(descriptor.firstRuntimeIdentity) ||
-      !mothershipVirtualDatacenterPairBoundaryRuntimeValid(descriptor.secondRuntimeIdentity) ||
+      !mothershipVirtualDatacenterRuntimeIdentityValid(descriptor.firstRuntimeIdentity) ||
+      !mothershipVirtualDatacenterRuntimeIdentityValid(descriptor.secondRuntimeIdentity) ||
       descriptor.firstRuntimeIdentity == descriptor.secondRuntimeIdentity)
   {
     return reject("pair-control boundary has invalid workspace or runtime identity");

@@ -163,31 +163,7 @@ def provider_binding(workspace, cgroup_root):
     expected=cgroup_relative(cgroup_root)+"/provider"
     return runtime, process_snapshot(pid,expected)
 
-def inactive_pair_observation(pair_root):
-    # This is a provider directory count only. It cannot prove registry-level
-    # admission, retirement, or migration records, so callers must retain gap.
-    try: entries=list(pathlib.Path(pair_root).iterdir())
-    except FileNotFoundError: entries=[]
-    except OSError as e:
-        return {"status":"unavailable: pair root unreadable","reason":str(e),
-                "registry_admission_retirement_counts":"unobservable: no generic read-only registry/report contract"}
-    pairs=[]
-    for p in entries:
-        if not p.is_dir() or p.is_symlink(): raise SnapshotError(f"unexpected pair-root entry {p}")
-        pairs.append(p.name)
-    provider_processes=0
-    for d in pathlib.Path("/proc").iterdir():
-        if not d.name.isdigit(): continue
-        try: argv=(d/"cmdline").read_bytes().split(b"\0")[:-1]
-        except FileNotFoundError: continue
-        except OSError:
-            # An unrelated process may leave while /proc is traversed.
-            continue
-        if b"--pair-serve" in argv or b"--pair-recover-remove" in argv: provider_processes+=1
-    return {"pair_directory_names":sorted(pairs),"provider_process_count":provider_processes,
-            "registry_admission_retirement_counts":"unobservable: no generic read-only registry/report contract"}
-
-def snapshot(workspace, pair_root, application_report):
+def snapshot(workspace, application_report):
     workspace=os.path.realpath(workspace)
     if not workspace.startswith("/") or workspace == "/" or workspace.endswith("/"):
         raise SnapshotError("workspace must be canonical non-root absolute path")
@@ -213,13 +189,12 @@ def snapshot(workspace, pair_root, application_report):
     return {"schema":1,"monotonic_ns":time.monotonic_ns(),"workspace":workspace,"runtime_identity":runtime,
             "provider":{"process":provider,"cgroup_tree":cgroup_tree(f"{cgroup_root}/provider")},"machines":machines,
             "container_filesystem_allocated_bytes":"unobservable: provider exposes Btrfs machine roots but no persisted qgroup-to-container attribution; do not use statvfs, image length, or du as allocated container bytes",
-            "cgroup_disk_usage":"unobservable: cgroup v2 exposes no disk-usage counter; do not substitute workspace/image size",
-            "inactive_migration":inactive_pair_observation(pair_root)}
+            "cgroup_disk_usage":"unobservable: cgroup v2 exposes no disk-usage counter; do not substitute workspace/image size"}
 
 def main():
-    ap=argparse.ArgumentParser(); ap.add_argument("--workspace",required=True); ap.add_argument("--pair-root",default="/mnt/prodigy-vdc-pairs"); ap.add_argument("--application-report")
+    ap=argparse.ArgumentParser(); ap.add_argument("--workspace",required=True); ap.add_argument("--application-report")
     args=ap.parse_args()
-    try: print(json.dumps(snapshot(args.workspace,args.pair_root,args.application_report),sort_keys=True,separators=(",",":")))
+    try: print(json.dumps(snapshot(args.workspace,args.application_report),sort_keys=True,separators=(",",":")))
     except (SnapshotError,json.JSONDecodeError,ValueError) as e:
         print(f"resource-snapshot: {e}",file=sys.stderr); return 1
     return 0

@@ -1105,7 +1105,7 @@ static void testCleanupReceiptBindsExactOwnedRuntime(TestSuite& suite)
   { suite.expect(false, "cleanup_receipt_fixture_reads_provider_owner"); return; }
   std::string text(reinterpret_cast<const char *>(source.data()), source.size());
   const size_t begin = text.find("pair_regular_root_receipt()\n{\n");
-  const size_t end = text.find("\npair_workspace_persisted_identity()\n", begin);
+  const size_t end = text.find("\npair_workspace_reset_flagged()\n", begin);
   suite.expect(begin != std::string::npos && end != std::string::npos,
                "cleanup_receipt_fixture_extracts_exact_owner");
   if (begin == std::string::npos || end == std::string::npos) return;

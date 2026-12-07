@@ -61,14 +61,13 @@ enum class MothershipTopic : uint16_t {
   // Versioned identity receipt for cross-cluster coordinators.  Appended so
   // older controllers reject the request rather than decoding a shifted frame.
   pullDeploymentIdentity,
-  // Opt-in, versioned durable admission for the restricted cross-cluster
-  // stateless target profile.  Legacy spinApplication remains unchanged.
-  admitStatelessDeployment,
-  pullStatelessDeploymentAdmission,
-  // Source-side retirement sealing is independently framed so legacy
-  // controllers reject it instead of interpreting an admission payload.
-  preparePairedSourceRetirement,
-  pullPairedSourceRetirement,
+  // 37-40 carried the retired cross-cluster stateless admission and paired
+  // source-retirement frames. The slots stay reserved (never reuse or
+  // renumber); Brain ingress rejects them.
+  reserved37,
+  reserved38,
+  reserved39,
+  reserved40,
   enrollClusterPair,
   pullClusterPairEnrollment,
   revokeClusterPair,
@@ -214,14 +213,14 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "updateProdigyAdmitted";
     case MothershipTopic::pullDeploymentIdentity:
       return "pullDeploymentIdentity";
-    case MothershipTopic::admitStatelessDeployment:
-      return "admitStatelessDeployment";
-    case MothershipTopic::pullStatelessDeploymentAdmission:
-      return "pullStatelessDeploymentAdmission";
-    case MothershipTopic::preparePairedSourceRetirement:
-      return "preparePairedSourceRetirement";
-    case MothershipTopic::pullPairedSourceRetirement:
-      return "pullPairedSourceRetirement";
+    case MothershipTopic::reserved37:
+      return "reserved37";
+    case MothershipTopic::reserved38:
+      return "reserved38";
+    case MothershipTopic::reserved39:
+      return "reserved39";
+    case MothershipTopic::reserved40:
+      return "reserved40";
     case MothershipTopic::enrollClusterPair:
       return "enrollClusterPair";
     case MothershipTopic::pullClusterPairEnrollment:

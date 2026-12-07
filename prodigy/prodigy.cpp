@@ -1365,11 +1365,6 @@ public:
     ProdigyPersistentBrainSnapshot snapshot = buildPersistentBrainSnapshot(nullptr, &candidate.brainConfig);
     snapshot.masterAuthority.runtimeState = candidate.runtimeState;
     snapshot.masterAuthority.servingRuntimeStates = candidate.servingRuntimeStates;
-    // A v3 transition persists the admitted normalized plans in the same
-    // snapshot as their immutable receipts.  This prevents either wire order
-    // from leaving a future leader with only one half of the admission.
-    for (const DeploymentPlan& plan : candidate.statelessAdmissionPlans)
-      snapshot.masterAuthority.deploymentPlans.insert_or_assign(plan.config.deploymentID(), plan);
     return submitPersistentBrainSnapshotCandidate(std::move(snapshot), std::move(completion)) ==
            UpdateSelfPersistenceAdmission::admitted;
   }
