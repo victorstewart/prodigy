@@ -1,7 +1,8 @@
 # Copyright 2026 Victor Stewart
 # SPDX-License-Identifier: Apache-2.0
 NAME libssh2
-VERSION 1.11.1-dd1546700d0e
+# Upstream master at dd1546700d0e, committed 2026-11-18T20:28:56Z (date tiers, as for tidesdb).
+VERSION 1.11.1.20261118.202856
 DEPENDS openssl VERSION 4.0.4
 DEPENDS zlib VERSION 1.4
 SOURCE URL https://github.com/libssh2/libssh2/archive/dd1546700d0ed8ff7138bc1ccc288286fb3ab2b4.tar.gz
