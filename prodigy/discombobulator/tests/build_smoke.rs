@@ -2323,6 +2323,43 @@ fn remote_fetch_rejects_blob_descriptors_without_a_declared_size() {
 }
 
 #[test]
+fn remote_fetch_rejects_images_over_the_compressed_budget_before_download() {
+    let (config_digest, config) = amd64_config_blob();
+    let layers: Vec<String> = (0..5u8)
+        .map(|index| {
+            format!(
+                r#"{{
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "{}",
+      "size": 1073741824
+    }}"#,
+                sha256_prefixed(&[index])
+            )
+        })
+        .collect();
+    let manifest_json = format!(
+        r#"{{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.manifest.v1+json",
+  "config": {{
+    "mediaType": "application/vnd.oci.image.config.v1+json",
+    "digest": "{config_digest}",
+    "size": {}
+  }},
+  "layers": [{}]
+}}"#,
+        config.len(),
+        layers.join(",")
+    );
+    let (output, requests) = fetch_from_single_version(registry_version_from_manifest(
+        manifest_json,
+        BTreeMap::from([(config_digest, config)]),
+    ));
+    assert_fetch_failed_with(&output, "OCI image exceeds its compressed byte budget");
+    assert_eq!(requests, 1, "a blob was requested for an over-budget image");
+}
+
+#[test]
 fn remote_fetch_private_registry_uses_docker_config_basic_auth() {
     let registry = FakeRegistry::with_basic_auth("builder", "s3cret");
     let temp = tempfile::tempdir().unwrap();

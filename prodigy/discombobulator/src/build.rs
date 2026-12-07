@@ -27,11 +27,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::fs::OpenOptions;
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -55,6 +55,18 @@ const REGISTRY_REDIRECT_LIMIT: usize = 5;
 const MAX_OCI_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_OCI_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_OCI_LAYER_BYTES: u64 = 1024 * 1024 * 1024;
+// Remote base images are untrusted input.  Their compressed size is bounded by
+// the descriptors, but gzip and zstd can expand by orders of magnitude, so the
+// decompressed tar stream and the number of archive entries are budgeted per
+// layer and per image, and an import that exceeds any budget fails closed.
+const MAX_OCI_IMAGE_COMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const OCI_IMPORT_LIMITS: OciImportLimits = OciImportLimits {
+    layer_unpacked_bytes: 4 * 1024 * 1024 * 1024,
+    image_unpacked_bytes: 8 * 1024 * 1024 * 1024,
+    layer_entries: 500_000,
+    image_entries: 1_000_000,
+};
+const OCI_LAYER_STREAM_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_REGISTRY_TOKEN_BYTES: u64 = 64 * 1024;
 const MAX_REGISTRY_ERROR_BYTES: u64 = 64 * 1024;
 
@@ -1757,14 +1769,20 @@ fn materialize_remote_base_root(
     let staged_rootfs = staged_import_root.join("rootfs");
     fs::create_dir_all(&staged_rootfs)?;
 
-    for layer in &resolved_image.layers {
-        let bytes = client.fetch_blob(
+    // Layers are streamed to private files beside the staged import rather
+    // than buffered in memory, then unpacked through the expansion budget.
+    let mut budget = OciImportBudget::new(OCI_IMPORT_LIMITS);
+    for (index, layer) in resolved_image.layers.iter().enumerate() {
+        let layer_path = import_staging.path().join(format!("layer-{index}.blob"));
+        client.fetch_blob_to_file(
             &resolved_image.repository,
             &layer.digest,
             descriptor_size(layer.size, "layer")?,
             MAX_OCI_LAYER_BYTES,
+            &layer_path,
         )?;
-        unpack_oci_layer(&bytes, layer.media_type.as_deref(), &staged_rootfs)?;
+        budget.unpack_layer(&layer_path, layer.media_type.as_deref(), &staged_rootfs)?;
+        fs::remove_file(&layer_path)?;
         maybe_inject_test_fault("remote-layer-unpack");
     }
 
@@ -1983,12 +2001,84 @@ impl RegistryHttpClient {
         Ok(bytes)
     }
 
+    // Streams a blob to a new private file, hashing it as it arrives, so a
+    // layer never has to fit in memory.  The body must be exactly the
+    // descriptor's size and digest; anything else fails closed.
+    fn fetch_blob_to_file(
+        &self,
+        repository: &str,
+        digest: &str,
+        declared_size: u64,
+        maximum_bytes: u64,
+        destination: &Path,
+    ) -> Result<()> {
+        validate_oci_sha256_digest(digest)?;
+        if declared_size > maximum_bytes {
+            bail!("registry blob exceeds its declared byte limit");
+        }
+        let mut response = self.get_response(&format!("/v2/{repository}/blobs/{digest}"), None)?;
+        let status = response.status();
+        if status.is_success() == false {
+            let _ = read_bounded_response(response, MAX_REGISTRY_ERROR_BYTES, "registry response");
+            bail!("registry request failed with {status}");
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > declared_size)
+        {
+            bail!("registry response exceeds its declared byte limit");
+        }
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(destination)
+            .with_context(|| format!("failed to create {}", destination.display()))?;
+        let mut hasher = Sha256::new();
+        let mut total = 0_u64;
+        let mut buffer = vec![0_u8; OCI_LAYER_STREAM_BUFFER_BYTES];
+        loop {
+            let count = response
+                .read(&mut buffer)
+                .context("failed to stream registry blob")?;
+            if count == 0 {
+                break;
+            }
+            total += count as u64;
+            if total > declared_size {
+                bail!("registry response exceeds its streamed byte limit");
+            }
+            hasher.update(&buffer[..count]);
+            output
+                .write_all(&buffer[..count])
+                .context("failed to write streamed registry blob")?;
+        }
+        output.flush()?;
+        if total != declared_size {
+            bail!("registry blob size differs from its descriptor");
+        }
+        if format!("sha256:{}", hex::encode(hasher.finalize())) != digest {
+            bail!("registry blob digest verification failed");
+        }
+        maybe_inject_test_fault("remote-layer-download");
+        Ok(())
+    }
+
     fn get_bytes(
         &self,
         path: &str,
         accept: Option<&str>,
         maximum_bytes: u64,
     ) -> Result<HttpBytesResponse> {
+        let response = self.get_response(path, accept)?;
+        self.finish_response(response, maximum_bytes)
+    }
+
+    fn get_response(
+        &self,
+        path: &str,
+        accept: Option<&str>,
+    ) -> Result<reqwest::blocking::Response> {
         let url = format!("{}{}", self.base_url, path);
         let first = self.issue_request(&url, accept, self.bearer_token.borrow().as_deref())?;
         if first.status() == StatusCode::UNAUTHORIZED {
@@ -2012,11 +2102,10 @@ impl RegistryHttpClient {
             }
             let token = self.obtain_bearer_token(&challenge)?;
             self.bearer_token.replace(Some(token.clone()));
-            let retry = self.issue_request(&url, accept, Some(&token))?;
-            return self.finish_response(retry, maximum_bytes);
+            return self.issue_request(&url, accept, Some(&token));
         }
 
-        self.finish_response(first, maximum_bytes)
+        Ok(first)
     }
 
     fn issue_request(
@@ -2229,9 +2318,17 @@ fn resolve_remote_manifest(
     let manifest: OciManifest = serde_json::from_slice(manifest_bytes)?;
     validate_oci_sha256_digest(&manifest.config.digest)?;
     let config_size = descriptor_size(manifest.config.size, "config")?;
+    let mut compressed_bytes = 0_u64;
     for layer in &manifest.layers {
         validate_oci_sha256_digest(&layer.digest)?;
-        descriptor_size(layer.size, "layer")?;
+        compressed_bytes = compressed_bytes
+            .checked_add(descriptor_size(layer.size, "layer")?)
+            .context("OCI image compressed byte count overflow")?;
+    }
+    if compressed_bytes > MAX_OCI_IMAGE_COMPRESSED_BYTES {
+        bail!(
+            "OCI image exceeds its compressed byte budget of {MAX_OCI_IMAGE_COMPRESSED_BYTES} bytes"
+        );
     }
     let config_bytes = client.fetch_blob(
         repository,
@@ -2683,33 +2780,163 @@ mod manifest_digest_tests {
     }
 }
 
-fn unpack_oci_layer(bytes: &[u8], media_type: Option<&str>, rootfs: &Path) -> Result<()> {
+#[derive(Clone, Copy, Debug)]
+struct OciImportLimits {
+    layer_unpacked_bytes: u64,
+    image_unpacked_bytes: u64,
+    layer_entries: u64,
+    image_entries: u64,
+}
+
+// Tracks what one image import has consumed so far.  Each layer may use the
+// smaller of its own budget and what remains of the image's.
+struct OciImportBudget {
+    limits: OciImportLimits,
+    unpacked_bytes: u64,
+    entries: u64,
+}
+
+impl OciImportBudget {
+    fn new(limits: OciImportLimits) -> Self {
+        Self {
+            limits,
+            unpacked_bytes: 0,
+            entries: 0,
+        }
+    }
+
+    fn unpack_layer(&mut self, path: &Path, media_type: Option<&str>, rootfs: &Path) -> Result<()> {
+        let image_bytes_left = self
+            .limits
+            .image_unpacked_bytes
+            .saturating_sub(self.unpacked_bytes);
+        let (byte_limit, byte_scope) = if image_bytes_left < self.limits.layer_unpacked_bytes {
+            (image_bytes_left, "image")
+        } else {
+            (self.limits.layer_unpacked_bytes, "layer")
+        };
+        let image_entries_left = self.limits.image_entries.saturating_sub(self.entries);
+        let (entry_limit, entry_scope) = if image_entries_left < self.limits.layer_entries {
+            (image_entries_left, "image")
+        } else {
+            (self.limits.layer_entries, "layer")
+        };
+
+        let reader = BoundedExpansionReader {
+            inner: open_oci_layer_decoder(path, media_type)?,
+            limit: byte_limit,
+            consumed: 0,
+            exceeded: false,
+        };
+        let mut archive = Archive::new(reader);
+        let result = apply_oci_archive(&mut archive, rootfs, entry_limit);
+        let reader = archive.into_inner();
+        if reader.exceeded {
+            bail!("OCI {byte_scope} exceeds its decompressed byte budget of {byte_limit} bytes");
+        }
+        let entries = match result {
+            Ok(entries) => entries,
+            Err(error) if error.is::<OciEntryBudgetExceeded>() => {
+                bail!(
+                    "OCI {entry_scope} exceeds its archive entry budget of {entry_limit} entries"
+                );
+            }
+            Err(error) => return Err(error),
+        };
+        self.unpacked_bytes += reader.consumed;
+        self.entries += entries;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct OciEntryBudgetExceeded;
+
+impl std::fmt::Display for OciEntryBudgetExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("OCI archive entry budget exceeded")
+    }
+}
+
+impl std::error::Error for OciEntryBudgetExceeded {}
+
+// Counts every decompressed byte the tar reader consumes, including headers,
+// padding, PAX records and skipped entry data, and fails the read as soon as
+// the budget is crossed so a bomb never expands further than one buffer.
+struct BoundedExpansionReader<R> {
+    inner: R,
+    limit: u64,
+    consumed: u64,
+    exceeded: bool,
+}
+
+impl<R: Read> Read for BoundedExpansionReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.exceeded {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "OCI decompressed byte budget exceeded",
+            ));
+        }
+        let count = self.inner.read(buffer)?;
+        self.consumed = self.consumed.saturating_add(count as u64);
+        if self.consumed > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "OCI decompressed byte budget exceeded",
+            ));
+        }
+        Ok(count)
+    }
+}
+
+fn open_oci_layer_decoder(path: &Path, media_type: Option<&str>) -> Result<Box<dyn Read>> {
+    let mut file =
+        fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut magic = [0_u8; 4];
+    let mut magic_length = 0;
+    while magic_length < magic.len() {
+        let count = file.read(&mut magic[magic_length..])?;
+        if count == 0 {
+            break;
+        }
+        magic_length += count;
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let magic = &magic[..magic_length];
+
     let zstd = media_type
         .map(|value| value.contains("zstd") || value.contains("+zstd"))
-        .unwrap_or_else(|| bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]));
+        .unwrap_or_else(|| magic.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]));
     if zstd {
-        let decoder = ZstdDecoder::new(Cursor::new(bytes))
-            .context("failed to decode zstd-compressed OCI layer")?;
-        let mut archive = Archive::new(decoder);
-        return apply_oci_archive(&mut archive, rootfs);
+        let decoder =
+            ZstdDecoder::new(file).context("failed to decode zstd-compressed OCI layer")?;
+        return Ok(Box::new(decoder));
     }
 
     let gzip = media_type
         .map(|value| value.contains("+gzip") || value.contains(".gzip"))
-        .unwrap_or_else(|| bytes.starts_with(&[0x1f, 0x8b]));
+        .unwrap_or_else(|| magic.starts_with(&[0x1f, 0x8b]));
     if gzip {
-        let decoder = GzDecoder::new(Cursor::new(bytes));
-        let mut archive = Archive::new(decoder);
-        apply_oci_archive(&mut archive, rootfs)
+        Ok(Box::new(GzDecoder::new(std::io::BufReader::new(file))))
     } else {
-        let mut archive = Archive::new(Cursor::new(bytes));
-        apply_oci_archive(&mut archive, rootfs)
+        Ok(Box::new(std::io::BufReader::new(file)))
     }
 }
 
-fn apply_oci_archive<R: Read>(archive: &mut Archive<R>, rootfs: &Path) -> Result<()> {
+fn apply_oci_archive<R: Read>(
+    archive: &mut Archive<R>,
+    rootfs: &Path,
+    entry_limit: u64,
+) -> Result<u64> {
+    let mut entries = 0_u64;
     for entry in archive.entries()? {
         let mut entry = entry?;
+        entries += 1;
+        if entries > entry_limit {
+            return Err(OciEntryBudgetExceeded.into());
+        }
         let relative = normalize_archive_entry_path(&entry.path()?)?;
         if relative.as_os_str().is_empty() {
             continue;
@@ -2784,7 +3011,7 @@ fn apply_oci_archive<R: Read>(archive: &mut Archive<R>, rootfs: &Path) -> Result
         )?;
     }
 
-    Ok(())
+    Ok(entries)
 }
 
 fn prepare_rootfs_destination(rootfs: &Path, relative: &Path) -> Result<PathBuf> {
@@ -4721,5 +4948,172 @@ fn maybe_inject_test_fault(stage: &str) {
     if should_inject_test_fault(stage) {
         eprintln!("discombobulator test fault injected at {stage}");
         std::process::exit(97);
+    }
+}
+
+#[cfg(test)]
+mod oci_import_budget_tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn tar_with_files(files: &[(&str, u64)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, size) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o644);
+            header.set_size(*size);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, std::io::repeat(0).take(*size))
+                .unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn zstd(bytes: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(bytes, 19).unwrap()
+    }
+
+    fn limits() -> OciImportLimits {
+        OciImportLimits {
+            layer_unpacked_bytes: MIB,
+            image_unpacked_bytes: 3 * MIB / 2,
+            layer_entries: 16,
+            image_entries: 24,
+        }
+    }
+
+    struct Fixture {
+        temp: TempDir,
+        rootfs: PathBuf,
+        budget: OciImportBudget,
+        layers: usize,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let temp = TempDir::new().unwrap();
+            let rootfs = temp.path().join("rootfs");
+            fs::create_dir(&rootfs).unwrap();
+            Self {
+                temp,
+                rootfs,
+                budget: OciImportBudget::new(limits()),
+                layers: 0,
+            }
+        }
+
+        fn unpack(&mut self, blob: &[u8], media_type: &str) -> Result<()> {
+            self.layers += 1;
+            let path = self.temp.path().join(format!("layer-{}", self.layers));
+            fs::write(&path, blob).unwrap();
+            self.budget
+                .unpack_layer(&path, Some(media_type), &self.rootfs)
+        }
+    }
+
+    fn expect_error(result: Result<()>, message: &str) {
+        let error = format!("{:#}", result.expect_err("budget was not enforced"));
+        assert!(error.contains(message), "{error}");
+    }
+
+    #[test]
+    fn gzip_bomb_layer_is_rejected_at_the_layer_budget() {
+        let bomb = gzip(&tar_with_files(&[("bomb", 64 * MIB)]));
+        assert!(bomb.len() < 128 * 1024, "fixture is not a bomb");
+        let mut fixture = Fixture::new();
+        expect_error(
+            fixture.unpack(&bomb, "application/vnd.oci.image.layer.v1.tar+gzip"),
+            "OCI layer exceeds its decompressed byte budget",
+        );
+        let written = fs::metadata(fixture.rootfs.join("bomb"))
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        assert!(written <= MIB, "bomb expanded to {written} bytes");
+    }
+
+    #[test]
+    fn zstd_bomb_layer_is_rejected_at_the_layer_budget() {
+        let bomb = zstd(&tar_with_files(&[("bomb", 64 * MIB)]));
+        assert!(bomb.len() < 128 * 1024, "fixture is not a bomb");
+        let mut fixture = Fixture::new();
+        expect_error(
+            fixture.unpack(&bomb, "application/vnd.oci.image.layer.v1.tar+zstd"),
+            "OCI layer exceeds its decompressed byte budget",
+        );
+    }
+
+    #[test]
+    fn layers_within_their_budget_are_rejected_at_the_image_budget() {
+        let layer = gzip(&tar_with_files(&[("a", MIB / 2)]));
+        let second = gzip(&tar_with_files(&[("b", MIB / 2)]));
+        let third = zstd(&tar_with_files(&[("c", MIB / 2)]));
+        let mut fixture = Fixture::new();
+        fixture
+            .unpack(&layer, "application/vnd.oci.image.layer.v1.tar+gzip")
+            .unwrap();
+        assert_eq!(
+            fs::metadata(fixture.rootfs.join("a")).unwrap().len(),
+            MIB / 2
+        );
+        fixture
+            .unpack(&second, "application/vnd.oci.image.layer.v1.tar+gzip")
+            .unwrap();
+        expect_error(
+            fixture.unpack(&third, "application/vnd.oci.image.layer.v1.tar+zstd"),
+            "OCI image exceeds its decompressed byte budget",
+        );
+    }
+
+    #[test]
+    fn archive_entry_counts_are_budgeted_per_layer_and_per_image() {
+        let names: Vec<String> = (0..17).map(|index| format!("f{index}")).collect();
+        let many: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), 0)).collect();
+        let mut fixture = Fixture::new();
+        expect_error(
+            fixture.unpack(
+                &tar_with_files(&many),
+                "application/vnd.oci.image.layer.v1.tar",
+            ),
+            "OCI layer exceeds its archive entry budget",
+        );
+
+        let mut fixture = Fixture::new();
+        fixture
+            .unpack(
+                &tar_with_files(&many[..12]),
+                "application/vnd.oci.image.layer.v1.tar",
+            )
+            .unwrap();
+        expect_error(
+            fixture.unpack(
+                &tar_with_files(&many[..13]),
+                "application/vnd.oci.image.layer.v1.tar",
+            ),
+            "OCI image exceeds its archive entry budget",
+        );
+    }
+
+    #[test]
+    fn layers_detected_by_magic_are_budgeted_too() {
+        let bomb = zstd(&tar_with_files(&[("bomb", 64 * MIB)]));
+        let mut fixture = Fixture::new();
+        fixture.layers += 1;
+        let path = fixture.temp.path().join("untyped");
+        fs::write(&path, &bomb).unwrap();
+        expect_error(
+            fixture.budget.unpack_layer(&path, None, &fixture.rootfs),
+            "OCI layer exceeds its decompressed byte budget",
+        );
     }
 }
