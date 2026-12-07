@@ -326,4 +326,82 @@ for resumed in (False, True):
     assert response['failure'] == 'record not found', response
 PYBASELINE
 
+# Named ACME accounts: the account commands parse strictly, create is
+# idempotent only for the identical contact, cluster requests reject an inline
+# contact beside an account reference, and the store is owner-only.
+python3 - "${mothership_bin}" "${workdir}" <<'PYACME'
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+binary, directory = sys.argv[1:]
+root = Path(directory) / 'acme-accounts.tidesdb'
+env = dict(os.environ, PRODIGY_MOTHERSHIP_TIDESDB_PATH=str(root))
+
+def run(*args, ok=True):
+    result = subprocess.run([binary, *args], env=env, capture_output=True, text=True, timeout=15)
+    output = result.stdout + result.stderr
+    assert (result.returncode == 0) == ok, (args, result.returncode, output)
+    assert 'mothership control connect' not in output, (args, output)
+    return output.splitlines()
+
+account = {'name': 'letsencrypt-ops', 'accountEmail': 'ops@example.com', 'termsAgreed': True}
+assert 'createACMEAccount success=1 created=1' in run('createACMEAccount', json.dumps(account))
+account_file = Path(directory) / 'acme-account.json'
+account_file.write_text(json.dumps(account))
+assert 'createACMEAccount success=1 created=0' in run('createACMEAccount', '@' + str(account_file))
+conflict = dict(account, accountEmail='security@example.com')
+assert any('already exists with a different contact' in line for line in run('createACMEAccount', json.dumps(conflict), ok=False))
+
+invalid = [
+    ('{"name":"a","accountEmail":"ops@example.com","termsAgreed":true,"extra":1}', 'createACMEAccount invalid field'),
+    ('{"name":"a","name":"b","accountEmail":"ops@example.com","termsAgreed":true}', 'createACMEAccount.name requires one string'),
+    ('{"name":"a","accountEmail":"ops@example.com","termsAgreed":"yes"}', 'createACMEAccount.termsAgreed requires one bool'),
+    ('{"name":"a","accountEmail":"ops@example.com"}', 'createACMEAccount requires name, accountEmail, and termsAgreed'),
+    ('["not-an-object"]', 'createACMEAccount requires object json'),
+    ('{"name":"a","accountEmail":"-ops@example.com","termsAgreed":true}',
+     'createACMEAccount success=0 failure=acme account accountEmail must be local@domain with a dotted DNS name'),
+    ('{"name":"a\\u0000b","accountEmail":"ops@example.com","termsAgreed":true}',
+     'createACMEAccount success=0 failure=acme account name must be 1..64 characters of [A-Za-z0-9._-]'),
+    ('{"name":"a","accountEmail":"ops@example.com","termsAgreed":false}',
+     'createACMEAccount success=0 failure=acme account requires termsAgreed=true'),
+]
+for request, expected in invalid:
+    assert expected in run('createACMEAccount', request, ok=False), (request, expected)
+
+assert 'pullACMEAccounts success=1 count=1' in run('pullACMEAccounts')
+assert 'pullACMEAccount success=1' in run('pullACMEAccount', 'letsencrypt-ops')
+assert any(line.startswith('pullACMEAccount success=0') for line in run('pullACMEAccount', 'missing', ok=False))
+assert 'updateACMEAccount success=1 changed=1 clusters=0 configured=0 failed=0' in run('updateACMEAccount', json.dumps(conflict))
+assert 'updateACMEAccount success=1 changed=0 clusters=0 configured=0 failed=0' in run('updateACMEAccount', json.dumps(conflict))
+assert any('acme account not found' in line for line in run('updateACMEAccount', json.dumps(dict(conflict, name='missing')), ok=False))
+
+inline = {'accountEmail': 'ops@example.com', 'termsAgreed': True}
+cluster = {'name': 'acme-cli', 'deploymentMode': 'local', 'dnsProvider': 'cloudflare', 'dnsProviderCredentialName': 'prod-dns'}
+assert 'createCluster success=0 failure=acmeAccountName and inline acme are mutually exclusive' in \
+    run('createCluster', json.dumps(dict(cluster, acme=inline, acmeAccountName='letsencrypt-ops')), ok=False)
+assert 'createCluster success=0 failure=acme account not found' in \
+    run('createCluster', json.dumps(dict(cluster, acmeAccountName='missing')), ok=False)
+assert 'createCluster.acmeAccountName requires one string' in \
+    run('createCluster', '{"name":"acme-cli","acmeAccountName":"letsencrypt-ops","acmeAccountName":"other"}', ok=False)
+assert 'printClusters success=1 count=0' in run('printClusters')
+dns = {'dnsProvider': 'cloudflare', 'dnsProviderCredentialName': 'prod-dns'}
+assert 'enableClusterDNSACME success=0 failure=acmeAccountName and inline acme are mutually exclusive' in \
+    run('enableClusterDNSACME', 'acme-cli', json.dumps(dict(dns, acme=inline, acmeAccountName='letsencrypt-ops')), ok=False)
+assert 'enableClusterDNSACME success=0 failure=acme account not found' in \
+    run('enableClusterDNSACME', 'acme-cli', json.dumps(dict(dns, acmeAccountName='missing')), ok=False)
+
+store = root / 'acme_accounts'
+assert stat.S_IMODE(store.stat().st_mode) == 0o700, oct(store.stat().st_mode)
+for entry in store.rglob('*'):
+    assert stat.S_IMODE(entry.lstat().st_mode) & 0o077 == 0, (entry, oct(entry.lstat().st_mode))
+
+assert 'removeACMEAccount success=1 removed=1 name=letsencrypt-ops' in run('removeACMEAccount', 'letsencrypt-ops')
+assert any(line.startswith('removeACMEAccount success=0') for line in run('removeACMEAccount', 'letsencrypt-ops', ok=False))
+assert 'pullACMEAccounts success=1 count=0' in run('pullACMEAccounts')
+PYACME
+
 echo "PASS: mothership JSON inputs and deploy credential declarations use the active CLI parser"

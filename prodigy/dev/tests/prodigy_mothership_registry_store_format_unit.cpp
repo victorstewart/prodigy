@@ -4,6 +4,7 @@
 // separated stores, including one already at the cap, are repaired exactly.
 #include <prodigy/mothership/mothership.cluster.registry.h>
 #include <prodigy/mothership/mothership.provider.credentials.h>
+#include <prodigy/mothership/mothership.acme.accounts.h>
 #include <services/debug.h>
 
 #include <cstdio>
@@ -364,6 +365,152 @@ void testStoreAtSegmentCapRepaired(TestSuite& suite, const std::string& root)
   suite.expect(kept.size() == 1 && segments(kept[0]) == mothershipTidesDBValueLogSegmentCap, "locked-out store is kept byte-for-byte as a backup");
 }
 
+// The ACME account store is opened on every account and cluster command, so
+// it is an inline Mothership store like the others: its family is created
+// inline, an older value-separating store is converted in place, and the
+// explicit repair (repairRegistryStore --rewrite) rewrites it with a backup.
+void testACMEAccountStoreInline(TestSuite& suite, const std::string& root)
+{
+  const std::string path = root + "/acme_accounts";
+  String dbPath; dbPath.assign(path.c_str());
+  String failure;
+  bool ok = true;
+  for (uint32_t cycle = 0; cycle < 120 && ok; ++cycle)
+  {
+    MothershipACMEAccountRegistry registry(dbPath);
+    MothershipACMEAccount account = {};
+    account.name = "letsencrypt-ops"_ctv;
+    account.accountEmail.assign((cycle % 2 == 0) ? "ops@example.com" : "security@example.com");
+    account.termsAgreed = true;
+    ok = cycle == 0 ? registry.createAccount(account, nullptr, nullptr, &failure)
+                    : registry.updateAccount(account, nullptr, nullptr, &failure);
+    if (!ok) std::fprintf(stderr, "acme account cycle %u: %s\n", cycle, failure.c_str());
+  }
+  Records records;
+  bool allInline = false;
+  suite.expect(ok && segments(path) <= 2 && snapshot(path, records, &allInline) && allInline &&
+                   records.size() == 1 && records["acme_accounts"].size() == 1,
+               "ACME account store is created inline and stays bounded across many opens");
+
+  // A store whose family was created by the plain wrapper separates values.
+  const std::string legacyPath = root + "/acme_accounts-legacy";
+  MothershipACMEAccount legacyAccount = {};
+  legacyAccount.name = "legacy-ops"_ctv;
+  legacyAccount.accountEmail = "ops@example.com"_ctv;
+  legacyAccount.termsAgreed = true;
+  String legacyValue = {};
+  BitseryEngine::serialize(legacyValue, legacyAccount);
+  bool built = true;
+  for (uint32_t cycle = 0; cycle < 4 && built; ++cycle)
+  {
+    tidesdb_t *db = nullptr;
+    built = openRaw(legacyPath, &db) == TDB_SUCCESS &&
+        put(db, "acme_accounts", "legacy-ops", std::string(reinterpret_cast<const char *>(legacyValue.data()), legacyValue.size())) &&
+        put(db, "acme_accounts", "padding", filled(4096, cycle));
+    if (db) (void)tidesdb_close(db);
+  }
+  Records expected;
+  bool legacyInline = true;
+  suite.expect(built && snapshot(legacyPath, expected, &legacyInline) && !legacyInline,
+               "legacy ACME account store separates values");
+
+  String legacyDBPath; legacyDBPath.assign(legacyPath.c_str());
+  MothershipInlineTidesDBReport report = {};
+  MothershipACMEAccount loaded = {};
+  {
+    MothershipACMEAccountRegistry registry(legacyDBPath);
+    ok = registry.prepareStore(report, false, &failure) && registry.getAccount("legacy-ops"_ctv, loaded, &failure);
+  }
+  Records actual;
+  allInline = false;
+  suite.expect(ok && !report.rewritten && report.familiesConverted == 1 && loaded.sameContact(legacyAccount) &&
+                   snapshot(legacyPath, actual, &allInline) && allInline && actual == expected,
+               "legacy ACME account store is converted to inline in place");
+
+  report = {};
+  {
+    MothershipACMEAccountRegistry registry(legacyDBPath);
+    ok = registry.prepareStore(report, true, &failure) && registry.getAccount("legacy-ops"_ctv, loaded, &failure);
+  }
+  suite.expect(ok && report.rewritten && backups(legacyPath).size() == 1 && loaded.sameContact(legacyAccount) &&
+                   snapshot(legacyPath, actual, &allInline) && allInline && actual == expected,
+               "forced ACME account store repair rewrites it and keeps a backup");
+}
+
+// Clusters written before named ACME accounts (record V2 through V10) must
+// still load with their inline contact and no account reference; the next
+// write upgrades them to V11 without changing that contact.
+void testPreAccountClusterRecordsLoad(TestSuite& suite, const std::string& root)
+{
+  String dbPath; dbPath.assign((root + "/pre-account-records").c_str());
+  MothershipProdigyCluster cluster = largeCluster(7);
+  cluster.clusterUUID = uint128_t(0xACC0);
+  cluster.dnsProvider = MothershipClusterProvider::cloudflare;
+  cluster.dnsProviderCredentialName = "prod-dns"_ctv;
+  cluster.acme.accountEmail = "ops@example.com"_ctv;
+  cluster.acme.termsAgreed = true;
+  cluster.acme.certbotInstall = "bundle"_ctv;
+  cluster.acme.certbotPath = "/opt/prodigy/certbot/bin/certbot"_ctv;
+  cluster.acme.certbotVersion = "5.6.0"_ctv;
+
+  auto encode = [](const char *header, auto& record) {
+    String payload = {};
+    BitseryEngine::serialize(payload, record);
+    String encoded = {};
+    encoded.assign(header);
+    encoded.append(payload);
+    return encoded;
+  };
+  MothershipProdigyClusterRecordV2 v2 = {};
+  v2.cluster = cluster;
+  v2.cluster.name = "pre-account-v2"_ctv;
+  v2.cluster.clusterUUID = uint128_t(0xACC2);
+  MothershipProdigyClusterRecordV10 v10 = {};
+  v10.cluster = cluster;
+  v10.cluster.name = "pre-account-v10"_ctv;
+  // Distinct leases, as two clusters created by the registry would hold.
+  v2.cluster.datacenterFragment = 2;
+  v10.cluster.datacenterFragment = 3;
+  String failure;
+  bool written = false;
+  {
+    MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, MothershipClusterRegistry::registryColumnFamilies());
+    written = db.write("clusters"_ctv, v2.cluster.name, encode("PRODIGY-MOTHERSHIP-CLUSTER\nversion=2\n\n", v2), &failure) &&
+        db.write("clusters"_ctv, v10.cluster.name, encode("PRODIGY-MOTHERSHIP-CLUSTER\nversion=10\n\n", v10), &failure);
+  }
+  suite.expect(written, "pre-account V2 and V10 cluster records are written");
+
+  // Each registry handle is scoped: a TidesDB store admits one open handle.
+  MothershipProdigyCluster loadedV2 = {}, loadedV10 = {};
+  bool upserted = false;
+  {
+    MothershipClusterRegistry registry(dbPath);
+    suite.expect(registry.getCluster(v2.cluster.name, loadedV2, &failure) && loadedV2.acmeAccountName.empty() &&
+                     loadedV2.acme == cluster.acme && loadedV2.clusterUUID == v2.cluster.clusterUUID,
+                 "V2 cluster record loads with its inline ACME contact and no account reference");
+    suite.expect(registry.getCluster(v10.cluster.name, loadedV10, &failure) && loadedV10.acmeAccountName.empty() &&
+                     loadedV10.acme == cluster.acme,
+                 "V10 cluster record loads with its inline ACME contact and no account reference");
+
+    loadedV10.lastRefreshMs = 77;
+    MothershipProdigyCluster rewritten = {};
+    upserted = registry.upsertCluster(loadedV10, &rewritten, &failure);
+    if (!upserted) std::fprintf(stderr, "pre-account upsert: %s\n", failure.c_str());
+  }
+  String raw = {};
+  {
+    MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, MothershipClusterRegistry::registryColumnFamilies());
+    (void)db.read("clusters"_ctv, v10.cluster.name, raw, &failure);
+  }
+  const std::string header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=11\n\n";
+  MothershipProdigyCluster reloaded = {};
+  MothershipClusterRegistry registry(dbPath);
+  suite.expect(upserted && raw.size() > header.size() && std::memcmp(raw.data(), header.data(), header.size()) == 0 &&
+                   registry.getCluster(v10.cluster.name, reloaded, &failure) && reloaded.acme == cluster.acme &&
+                   reloaded.acmeAccountName.empty() && reloaded.lastRefreshMs == 77,
+               "rewriting a V10 cluster record upgrades it to V11 and keeps its inline contact");
+}
+
 void testUndeclaredFamilyRefused(TestSuite& suite, const std::string& root)
 {
   String dbPath; dbPath.assign((root + "/undeclared").c_str());
@@ -388,7 +535,9 @@ int main(void)
 
   testRegistryManyOpensStayBounded(suite, root, cycles);
   testProviderCredentialsStayBounded(suite, root);
+  testACMEAccountStoreInline(suite, root);
   testUndeclaredFamilyRefused(suite, root);
+  testPreAccountClusterRecordsLoad(suite, root);
   testSmallLegacyStoreConvertedInPlace(suite, root);
   testLegacyStoreRewrite(suite, root);
   testStoreAtSegmentCapRepaired(suite, root);

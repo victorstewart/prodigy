@@ -19,6 +19,7 @@
 #include <prodigy/mothership/mothership.cluster.reconcile.h>
 #include <prodigy/mothership/mothership.cluster.test.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
+#include <prodigy/mothership/mothership.acme.account.types.h>
 #include <prodigy/mothership/mothership.upgrade.contract.h>
 #include <prodigy/mothership/mothership.tunnel.auth.h>
 #include <prodigy/mothership/mothership.tunnel.policy.h>
@@ -485,6 +486,40 @@ static void serialize(S&& serializer, MothershipProdigyClusterRecordV10& record)
   serializer.text1b(record.fakePublicIngressSourcePreservingIPv4, 31);
   serializer.value1b(record.crossClusterMode);
   serializer.value8b(record.crossClusterModeGeneration);
+}
+
+// V11 records the Mothership-owned ACME account a cluster's contact was
+// resolved from.  V10 and older records decode with no account reference and
+// keep their stored inline contact unchanged.
+class MothershipProdigyClusterRecordV11 {
+public:
+  MothershipProdigyCluster cluster;
+  Vector<uint32_t> adoptedMachineRackUUIDs;
+  Vector<uint128_t> adoptedMachineUUIDs;
+  MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
+  uint32_t spareMachineCount = 0;
+  Vector<IPPrefix> bgpAuthorizedOriginPrefixes;
+  bool providerManagedBGP = false;
+  String fakePublicIngressSourcePreservingIPv4;
+  MothershipCrossClusterMode crossClusterMode = MothershipCrossClusterMode::disabled;
+  uint64_t crossClusterModeGeneration = 0;
+  String acmeAccountName;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipProdigyClusterRecordV11& record)
+{
+  serializer.object(record.cluster);
+  serializer.container4b(record.adoptedMachineRackUUIDs, UINT32_MAX);
+  serializer.object(record.adoptedMachineUUIDs);
+  serializer.value1b(record.internalTransportProfile);
+  serializer.value4b(record.spareMachineCount);
+  serializer.container(record.bgpAuthorizedOriginPrefixes, 256);
+  serializer.value1b(record.providerManagedBGP);
+  serializer.text1b(record.fakePublicIngressSourcePreservingIPv4, 31);
+  serializer.value1b(record.crossClusterMode);
+  serializer.value8b(record.crossClusterModeGeneration);
+  serializer.text1b(record.acmeAccountName, 64);
 }
 
 template <typename S>
@@ -1545,6 +1580,7 @@ private:
   constexpr static auto clusterRecordV8Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=8\n\n"_ctv;
   constexpr static auto clusterRecordV9Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=9\n\n"_ctv;
   constexpr static auto clusterRecordV10Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=10\n\n"_ctv;
+  constexpr static auto clusterRecordV11Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=11\n\n"_ctv;
 
   static void resolveDefaultDBPath(String& path)
   {
@@ -1843,6 +1879,38 @@ private:
     String serialized;
     serialized.append(value, valueSize);
 
+    if (recordHasHeader(serialized, clusterRecordV11Header))
+    {
+      String payload = {};
+      payload.assign(serialized.substr(clusterRecordV11Header.size(), serialized.size() - clusterRecordV11Header.size(), Copy::yes));
+      MothershipProdigyClusterRecordV11 record = {};
+      if (!BitseryEngine::deserializeSafe(payload, record) ||
+          record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() ||
+          record.adoptedMachineUUIDs.size() != record.cluster.machines.size() ||
+          (!record.fakePublicIngressSourcePreservingIPv4.empty() &&
+           (!mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(record.fakePublicIngressSourcePreservingIPv4) ||
+            record.cluster.deploymentMode != MothershipClusterDeploymentMode::test || !record.cluster.test.enableFakeIpv4Boundary)) ||
+          !mothershipCrossClusterModeValid(record.crossClusterMode) ||
+          (record.crossClusterMode == MothershipCrossClusterMode::enabled && record.crossClusterModeGeneration == 0) ||
+          (!record.acmeAccountName.empty() &&
+           (!mothershipACMEAccountNameValid(record.acmeAccountName) || !record.cluster.acme.configured()))) return false;
+      for (uint32_t index = 0; index < record.cluster.machines.size(); ++index)
+      {
+        record.cluster.machines[index].rackUUID = record.adoptedMachineRackUUIDs[index];
+        record.cluster.machines[index].uuid = record.adoptedMachineUUIDs[index];
+      }
+      record.cluster.internalTransportProfile = record.internalTransportProfile;
+      record.cluster.test.spareMachineCount = record.spareMachineCount;
+      record.cluster.test.fakePublicIngressSourcePreservingIPv4 = std::move(record.fakePublicIngressSourcePreservingIPv4);
+      record.cluster.providerManagedBGP = record.providerManagedBGP;
+      record.cluster.bgpAuthorizedOriginPrefixes = std::move(record.bgpAuthorizedOriginPrefixes);
+      record.cluster.crossClusterMode = record.crossClusterMode;
+      record.cluster.crossClusterModeGeneration = record.crossClusterModeGeneration;
+      record.cluster.acmeAccountName = std::move(record.acmeAccountName);
+      cluster = std::move(record.cluster);
+      return validateClusterEnvironmentBGP(cluster, nullptr);
+    }
+
     if (recordHasHeader(serialized, clusterRecordV10Header))
     {
       String payload = {};
@@ -2110,22 +2178,23 @@ private:
       record.adoptedMachineUUIDs.push_back(machine.uuid);
     }
 
-    // Every write upgrades to V10. Older decoders remain supported above, but
+    // Every write upgrades to V11. Older decoders remain supported above, but
     // must never be used to preserve an implicit cross-cluster authorization.
-    MothershipProdigyClusterRecordV10 recordV10 = {};
-    recordV10.cluster = std::move(record.cluster);
-    recordV10.adoptedMachineRackUUIDs = std::move(record.adoptedMachineRackUUIDs);
-    recordV10.adoptedMachineUUIDs = std::move(record.adoptedMachineUUIDs);
-    recordV10.internalTransportProfile = record.internalTransportProfile;
-    recordV10.spareMachineCount = cluster.test.spareMachineCount;
-    recordV10.bgpAuthorizedOriginPrefixes = cluster.bgpAuthorizedOriginPrefixes;
-    recordV10.providerManagedBGP = cluster.providerManagedBGP;
-    recordV10.fakePublicIngressSourcePreservingIPv4 = cluster.test.fakePublicIngressSourcePreservingIPv4;
-    recordV10.crossClusterMode = cluster.crossClusterMode;
-    recordV10.crossClusterModeGeneration = cluster.crossClusterModeGeneration;
+    MothershipProdigyClusterRecordV11 recordV11 = {};
+    recordV11.cluster = std::move(record.cluster);
+    recordV11.adoptedMachineRackUUIDs = std::move(record.adoptedMachineRackUUIDs);
+    recordV11.adoptedMachineUUIDs = std::move(record.adoptedMachineUUIDs);
+    recordV11.internalTransportProfile = record.internalTransportProfile;
+    recordV11.spareMachineCount = cluster.test.spareMachineCount;
+    recordV11.bgpAuthorizedOriginPrefixes = cluster.bgpAuthorizedOriginPrefixes;
+    recordV11.providerManagedBGP = cluster.providerManagedBGP;
+    recordV11.fakePublicIngressSourcePreservingIPv4 = cluster.test.fakePublicIngressSourcePreservingIPv4;
+    recordV11.crossClusterMode = cluster.crossClusterMode;
+    recordV11.crossClusterModeGeneration = cluster.crossClusterModeGeneration;
+    recordV11.acmeAccountName = cluster.acmeAccountName;
     String payload = {};
-    BitseryEngine::serialize(payload, recordV10);
-    serialized.assign(clusterRecordV10Header);
+    BitseryEngine::serialize(payload, recordV11);
+    serialized.assign(clusterRecordV11Header);
     serialized.append(payload);
   }
 
@@ -2312,6 +2381,20 @@ private:
 
   static bool normalizeClusterACME(MothershipProdigyCluster& cluster, String *failure)
   {
+    if (cluster.acmeAccountName.size() > 0)
+    {
+      if (mothershipACMEAccountNameValid(cluster.acmeAccountName) == false)
+      {
+        if (failure) failure->assign("cluster acmeAccountName is invalid");
+        return false;
+      }
+      // A referenced account always resolves to a complete, validated contact.
+      if (cluster.acme.configured() == false || prodigyACMEAccountEmailValid(cluster.acme.accountEmail) == false)
+      {
+        if (failure) failure->assign("cluster acmeAccountName requires a resolved ACME account contact");
+        return false;
+      }
+    }
     if (cluster.acme.configured() == false)
     {
       return true;
@@ -11433,7 +11516,8 @@ public:
                             const ProdigyACMEConfig& acme,
                             MothershipProdigyCluster *storedCluster = nullptr,
                             String *failure = nullptr,
-                            const BGPOriginPolicyLock *heldPolicyLock = nullptr)
+                            const BGPOriginPolicyLock *heldPolicyLock = nullptr,
+                            const String& acmeAccountName = {})
   {
     BGPOriginPolicyLock ownedPolicyLock = {};
     if (heldPolicyLock == nullptr)
@@ -11473,7 +11557,53 @@ public:
     candidate.dnsProvider = dnsProvider;
     candidate.dnsProviderCredentialName = dnsProviderCredentialName;
     candidate.acme = acme;
+    candidate.acmeAccountName = acmeAccountName;
     return upsertClusterWithBGPOriginPolicyMode(candidate, false, heldPolicyLock, storedCluster, failure, true);
+  }
+
+  // A cluster that references a Mothership ACME account follows that
+  // account's contact.  This is the sole durable change to a configured
+  // cluster's ACME contact: it requires the existing reference, keeps the
+  // managed Certbot fields, and is idempotent when already applied.  Inline
+  // (unreferenced) ACME configuration remains immutable.
+  bool applyACMEAccountContact(const String& identity,
+                               const MothershipACMEAccount& account,
+                               MothershipProdigyCluster *storedCluster = nullptr,
+                               String *failure = nullptr,
+                               const BGPOriginPolicyLock *heldPolicyLock = nullptr,
+                               bool *changed = nullptr)
+  {
+    if (changed) *changed = false;
+    BGPOriginPolicyLock ownedPolicyLock = {};
+    if (heldPolicyLock == nullptr)
+    {
+      if (lockBGPOriginPolicy(ownedPolicyLock, failure) == false) return false;
+      heldPolicyLock = &ownedPolicyLock;
+    }
+    else if (heldPolicyLock->fd < 0)
+    {
+      if (failure) failure->assign("BGP origin policy lock required"_ctv);
+      return false;
+    }
+
+    if (mothershipValidateACMEAccount(account, failure) == false) return false;
+    MothershipProdigyCluster existing = {};
+    if (getClusterByIdentity(identity, existing, failure) == false) return false;
+    if (existing.acmeAccountName.empty() || existing.acmeAccountName.equals(account.name) == false)
+    {
+      if (failure) failure->assign("cluster does not reference this acme account"_ctv);
+      return false;
+    }
+    MothershipProdigyCluster candidate = existing;
+    mothershipApplyACMEAccountContact(account, candidate.acme);
+    if (candidate.acme == existing.acme)
+    {
+      if (storedCluster) *storedCluster = existing;
+      if (failure) failure->clear();
+      return true;
+    }
+    if (changed) *changed = true;
+    return upsertClusterWithBGPOriginPolicyMode(candidate, false, heldPolicyLock, storedCluster, failure, false, false, false, true);
   }
 
   // DNS/ACME identity is otherwise immutable.  This is the sole durable
@@ -11537,7 +11667,8 @@ public:
                                              String *failure = nullptr,
                                              bool allowInitialDNSACMEEnablement = false,
                                              bool allowDNSCredentialRotation = false,
-                                             bool replaceCrossClusterMode = false)
+                                             bool replaceCrossClusterMode = false,
+                                             bool allowACMEAccountContactUpdate = false)
   {
     BGPOriginPolicyLock ownedPolicyLock = {};
     if (heldPolicyLock == nullptr)
@@ -11585,6 +11716,16 @@ public:
     {
       stored.crossClusterMode = existingCluster.crossClusterMode;
       stored.crossClusterModeGeneration = existingCluster.crossClusterModeGeneration;
+    }
+
+    // An account-referenced contact is owned by applyACMEAccountContact.  An
+    // ordinary full-record update may carry a contact read before the latest
+    // account change, so it retains the durable contact instead of reverting
+    // it (or failing the unrelated update).
+    if (hadExistingCluster && allowACMEAccountContactUpdate == false && existingCluster.acmeAccountName.size() > 0 &&
+        stored.acmeAccountName.equals(existingCluster.acmeAccountName))
+    {
+      stored.acme = existingCluster.acme;
     }
 
     if (hadExistingCluster && mothershipClusterUsesVirtualDatacenter(stored))
@@ -11670,7 +11811,24 @@ public:
       return false;
     }
 
-    if (hadExistingCluster && (stored.acme == existingCluster.acme) == false && initialDNSACMEEnablement == false)
+    if (hadExistingCluster && stored.acmeAccountName.equals(existingCluster.acmeAccountName) == false && initialDNSACMEEnablement == false)
+    {
+      if (failure)
+      {
+        failure->assign("acmeAccountName is immutable for an existing cluster");
+      }
+      return false;
+    }
+
+    // Only the referenced account's contact may change; the managed Certbot
+    // fields and any inline contact stay immutable.
+    const bool acmeAccountContactUpdate = hadExistingCluster && allowACMEAccountContactUpdate &&
+        existingCluster.acmeAccountName.size() > 0 && stored.acmeAccountName.equals(existingCluster.acmeAccountName) &&
+        stored.acme.certbotInstall.equals(existingCluster.acme.certbotInstall) &&
+        stored.acme.certbotPath.equals(existingCluster.acme.certbotPath) &&
+        stored.acme.certbotVersion.equals(existingCluster.acme.certbotVersion);
+    if (hadExistingCluster && (stored.acme == existingCluster.acme) == false && initialDNSACMEEnablement == false &&
+        acmeAccountContactUpdate == false)
     {
       if (failure)
       {

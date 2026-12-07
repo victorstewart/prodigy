@@ -1,4 +1,5 @@
 #include <prodigy/mothership/mothership.provider.credentials.h>
+#include <prodigy/mothership/mothership.acme.accounts.h>
 #include <services/debug.h>
 
 #include <cstdio>
@@ -730,6 +731,134 @@ int main(void)
     }
     suite.expect(listEmpty, "list_empty");
     suite.expect(listedCredentials.size() == 0, "list_empty_count");
+  }
+
+  {
+    // Named ACME accounts share the provider credential registry's storage
+    // model and lifecycle rules.
+    String accountsPath = {};
+    accountsPath.snprintf<"{}/acme_accounts"_ctv>(dbPath);
+    String failure = {};
+
+    suite.expect(prodigyACMEAccountEmailValid("ops@example.com"_ctv) &&
+                     prodigyACMEAccountEmailValid("first.last+tls@mail.example.co.uk"_ctv),
+                 "acme_email_validator_accepts_dotted_domains");
+    suite.expect(!prodigyACMEAccountEmailValid("ops@localhost"_ctv) &&
+                     !prodigyACMEAccountEmailValid("ops@example.c"_ctv) &&
+                     !prodigyACMEAccountEmailValid("ops@example.c0m"_ctv) &&
+                     !prodigyACMEAccountEmailValid("ops@@example.com"_ctv) &&
+                     !prodigyACMEAccountEmailValid("@example.com"_ctv) &&
+                     !prodigyACMEAccountEmailValid("ops@-example.com"_ctv) &&
+                     !prodigyACMEAccountEmailValid("ops@example..com"_ctv) &&
+                     !prodigyACMEAccountEmailValid("o ps@example.com"_ctv) &&
+                     !prodigyACMEAccountEmailValid(".ops@example.com"_ctv) &&
+                     !prodigyACMEAccountEmailValid("ops@example.com."_ctv),
+                 "acme_email_validator_rejects_malformed_contacts");
+    String embeddedNul = {};
+    embeddedNul.assign("ops@example.com\0x", 17);
+    suite.expect(!prodigyACMEAccountEmailValid("-ops@example.com"_ctv) && !prodigyACMEAccountEmailValid(embeddedNul),
+                 "acme_email_validator_rejects_option_like_and_nul_contacts");
+
+    MothershipACMEAccount account = {};
+    account.name = "letsencrypt-ops"_ctv;
+    account.accountEmail = "ops@example.com"_ctv;
+    account.termsAgreed = true;
+
+    MothershipACMEAccount stored = {};
+    bool created = false;
+    {
+      MothershipACMEAccountRegistry accounts(accountsPath);
+      suite.expect(accounts.createAccount(account, &stored, &created, &failure) && created &&
+                       stored.accountEmail.equals("ops@example.com"_ctv) && stored.createdAtMs > 0 &&
+                       stored.updatedAtMs == stored.createdAtMs,
+                   "acme_account_create");
+    }
+    {
+      // A fresh open models the next Mothership command.
+      MothershipACMEAccountRegistry accounts(accountsPath);
+      MothershipACMEAccount again = {};
+      suite.expect(accounts.createAccount(account, &again, &created, &failure) && created == false &&
+                       again.createdAtMs == stored.createdAtMs,
+                   "acme_account_create_identical_is_idempotent");
+      MothershipACMEAccount conflicting = account;
+      conflicting.accountEmail = "security@example.com"_ctv;
+      suite.expect(!accounts.createAccount(conflicting, nullptr, &created, &failure) &&
+                       stringContains(failure, "already exists with a different contact"),
+                   "acme_account_create_conflicting_contact_rejected");
+      MothershipACMEAccount noTerms = account;
+      noTerms.name = "no-terms"_ctv;
+      noTerms.termsAgreed = false;
+      suite.expect(!accounts.createAccount(noTerms, nullptr, &created, &failure) &&
+                       failure.equals("acme account requires termsAgreed=true"_ctv),
+                   "acme_account_create_requires_terms");
+      MothershipACMEAccount badEmail = account;
+      badEmail.name = "bad-email"_ctv;
+      badEmail.accountEmail = "ops@localhost"_ctv;
+      suite.expect(!accounts.createAccount(badEmail, nullptr, &created, &failure), "acme_account_create_rejects_invalid_email");
+      MothershipACMEAccount badName = account;
+      badName.name = "bad name"_ctv;
+      suite.expect(!accounts.createAccount(badName, nullptr, &created, &failure), "acme_account_create_rejects_invalid_name");
+
+      MothershipACMEAccount pulled = {};
+      suite.expect(accounts.getAccount(account.name, pulled, &failure) && pulled.sameContact(account) &&
+                       pulled.createdAtMs == stored.createdAtMs,
+                   "acme_account_pull");
+      suite.expect(!accounts.getAccount("missing-account"_ctv, pulled, &failure) &&
+                       failure.equals("acme account not found"_ctv),
+                   "acme_account_pull_missing");
+    }
+    {
+      MothershipACMEAccountRegistry accounts(accountsPath);
+      MothershipACMEAccount changed = account;
+      changed.accountEmail = "security@example.com"_ctv;
+      MothershipACMEAccount updated = {};
+      bool contactChanged = false;
+      suite.expect(accounts.updateAccount(changed, &updated, &contactChanged, &failure) && contactChanged &&
+                       updated.accountEmail.equals("security@example.com"_ctv) &&
+                       updated.createdAtMs == stored.createdAtMs && updated.updatedAtMs >= stored.updatedAtMs,
+                   "acme_account_update_changes_contact");
+      MothershipACMEAccount rerun = {};
+      suite.expect(accounts.updateAccount(changed, &rerun, &contactChanged, &failure) && contactChanged == false &&
+                       rerun.updatedAtMs == updated.updatedAtMs,
+                   "acme_account_update_same_contact_is_idempotent");
+      MothershipACMEAccount missing = changed;
+      missing.name = "missing-account"_ctv;
+      suite.expect(!accounts.updateAccount(missing, nullptr, &contactChanged, &failure) &&
+                       failure.equals("acme account not found"_ctv),
+                   "acme_account_update_requires_existing_account");
+      MothershipACMEAccount invalid = changed;
+      invalid.accountEmail = "not-an-address"_ctv;
+      suite.expect(!accounts.updateAccount(invalid, nullptr, &contactChanged, &failure),
+                   "acme_account_update_rejects_invalid_email");
+
+      MothershipACMEAccount second = account;
+      second.name = "letsencrypt-staging"_ctv;
+      suite.expect(accounts.createAccount(second, nullptr, &created, &failure) && created, "acme_account_create_second");
+      Vector<MothershipACMEAccount> listed = {};
+      suite.expect(accounts.listAccounts(listed, &failure) && listed.size() == 2, "acme_account_list");
+
+      Vector<MothershipProdigyCluster> clusters = {};
+      MothershipProdigyCluster referencing = {};
+      referencing.name = "prod-ewr"_ctv;
+      referencing.acmeAccountName = account.name;
+      clusters.push_back(referencing);
+      MothershipProdigyCluster inlineCluster = {};
+      inlineCluster.name = "legacy-inline"_ctv;
+      inlineCluster.acme.accountEmail = "ops@example.com"_ctv;
+      clusters.push_back(inlineCluster);
+      suite.expect(!accounts.removeAccount(account.name, clusters, &failure) &&
+                       failure.equals("acme account is still referenced by cluster prod-ewr"_ctv),
+                   "acme_account_remove_refused_while_referenced");
+      suite.expect(accounts.getAccount(account.name, rerun, &failure), "acme_account_remove_refusal_keeps_account");
+      suite.expect(accounts.removeAccount(second.name, clusters, &failure), "acme_account_remove_unreferenced");
+      clusters.clear();
+      clusters.push_back(inlineCluster);
+      suite.expect(accounts.removeAccount(account.name, clusters, &failure), "acme_account_remove_after_reference_gone");
+      suite.expect(!accounts.removeAccount(account.name, clusters, &failure) &&
+                       failure.equals("acme account not found"_ctv),
+                   "acme_account_remove_missing");
+      suite.expect(accounts.listAccounts(listed, &failure) && listed.empty(), "acme_account_list_empty");
+    }
   }
 
   std::error_code cleanupError;

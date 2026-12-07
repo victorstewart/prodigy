@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <type_traits>
 #include <utility>
 
@@ -3586,6 +3587,85 @@ public:
     return accountEmail.equals(other.accountEmail) && certbotInstall.equals(other.certbotInstall) && certbotPath.equals(other.certbotPath) && certbotVersion.equals(other.certbotVersion) && termsAgreed == other.termsAgreed;
   }
 };
+
+// The single owner of the ACME contact shape Prodigy accepts: local@domain
+// where the domain is a dotted DNS name whose final label is 2..63 letters.
+// It is deliberately narrower than RFC 5322 so a contact can be passed to
+// Certbot's --email argument without quoting or interpretation.
+static inline bool prodigyACMEAccountEmailValid(const String& email)
+{
+  if (email.size() < 6 || email.size() > 254)
+  {
+    return false;
+  }
+  int64_t at = -1;
+  for (uint64_t index = 0; index < email.size(); ++index)
+  {
+    if (email[index] == '@')
+    {
+      if (at >= 0)
+      {
+        return false;
+      }
+      at = int64_t(index);
+    }
+  }
+  if (at <= 0 || at > 64 || uint64_t(at) + 1 >= email.size())
+  {
+    return false;
+  }
+  for (int64_t index = 0; index < at; ++index)
+  {
+    const unsigned char byte = static_cast<unsigned char>(email[uint64_t(index)]);
+    const bool alnum = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9');
+    if (alnum == false && (byte == 0 || std::strchr("!#$%&'*+-/=?^_`{|}~.", byte) == nullptr))
+    {
+      return false;
+    }
+    if (byte == '.' && (index == 0 || index + 1 == at || email[uint64_t(index - 1)] == '.'))
+    {
+      return false;
+    }
+    // A leading '-' would make Certbot's argument parser read the contact as
+    // an option instead of the value of --email.
+    if (byte == '-' && index == 0)
+    {
+      return false;
+    }
+  }
+  uint64_t labelStart = uint64_t(at) + 1;
+  uint32_t labels = 0;
+  for (uint64_t index = labelStart; index <= email.size(); ++index)
+  {
+    if (index < email.size() && email[index] != '.')
+    {
+      continue;
+    }
+    const uint64_t length = index - labelStart;
+    if (length == 0 || length > 63 || email[labelStart] == '-' || email[index - 1] == '-')
+    {
+      return false;
+    }
+    const bool finalLabel = index == email.size();
+    for (uint64_t offset = labelStart; offset < index; ++offset)
+    {
+      const unsigned char byte = static_cast<unsigned char>(email[offset]);
+      const bool letter = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z');
+      const bool digit = byte >= '0' && byte <= '9';
+      if (finalLabel ? letter == false : (letter == false && digit == false && byte != '-'))
+      {
+        return false;
+      }
+    }
+    if (finalLabel && length < 2)
+    {
+      return false;
+    }
+    labels += 1;
+    labelStart = index + 1;
+  }
+  return labels >= 2;
+}
 
 template <typename S>
 static void serialize(S&& serializer, ProdigyACMEConfig& config)

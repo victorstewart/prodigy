@@ -66,6 +66,8 @@
 #include <prodigy/mothership/mothership.pricing.command.helpers.h>
 #include <prodigy/mothership/mothership.pricing.h>
 #include <prodigy/mothership/mothership.provider.credentials.h>
+#include <prodigy/mothership/mothership.acme.accounts.h>
+#include <prodigy/mothership/mothership.acme.account.rollout.h>
 #include <prodigy/mothership/mothership.provider.machine.destroy.h>
 #include <prodigy/mothership/mothership.gcp.host.operations.h>
 #include <prodigy/mothership/mothership.ring.runtime.h>
@@ -2414,9 +2416,11 @@ static void printManagedCluster(const MothershipProdigyCluster& cluster)
   if (cluster.acme.configured())
   {
     String accountEmail = cluster.acme.accountEmail;
-    basics_log("    acme.accountEmail=%s acme.termsAgreed=%d\n",
+    String acmeAccountName = cluster.acmeAccountName;
+    basics_log("    acme.accountEmail=%s acme.termsAgreed=%d acmeAccountName=%s\n",
                accountEmail.c_str(),
-               int(cluster.acme.termsAgreed));
+               int(cluster.acme.termsAgreed),
+               acmeAccountName.size() ? acmeAccountName.c_str() : "-");
   }
   basics_log("    resourceReservation=%s reserved=%u/%u/%u\n",
              prodigyMachineReservedResourcesProfileName(cluster.machineReservedResources),
@@ -2659,6 +2663,84 @@ static void printProviderCredential(const MothershipProviderCredential& credenti
     String renderedValue = value;
     basics_log("    metadata %s=%s\n", renderedKey.c_str(), renderedValue.c_str());
   }
+}
+
+// Operator-local output: the contact is printed here and nowhere on brains.
+static void printACMEAccount(const MothershipACMEAccount& account)
+{
+  String name = account.name;
+  String accountEmail = account.accountEmail;
+  basics_log("  name=%s accountEmail=%s termsAgreed=%d createdAtMs=%lld updatedAtMs=%lld\n",
+             name.c_str(),
+             accountEmail.c_str(),
+             int(account.termsAgreed),
+             (long long)account.createdAtMs,
+             (long long)account.updatedAtMs);
+}
+
+static bool parseACMEAccountJSON(simdjson::dom::element value, MothershipACMEAccount& account, const char *context)
+{
+  if (value.type() != simdjson::dom::element_type::OBJECT)
+  {
+    basics_log("%s requires object json\n", context);
+    return false;
+  }
+
+  MothershipACMEAccount parsed = {};
+  bool sawName = false, sawEmail = false, sawTerms = false;
+  for (auto field : value.get_object())
+  {
+    String key = {};
+    key.setInvariant(field.key.data(), field.key.size());
+    if (key.equal("name"_ctv))
+    {
+      if (sawName || field.value.type() != simdjson::dom::element_type::STRING)
+      {
+        basics_log("%s.name requires one string\n", context);
+        return false;
+      }
+      // Raw JSON bytes, so an embedded NUL fails validation instead of truncating.
+      std::string_view raw = {};
+      (void)field.value.get(raw);
+      parsed.name.assign(raw.data(), raw.size());
+      sawName = true;
+    }
+    else if (key.equal("accountEmail"_ctv))
+    {
+      if (sawEmail || field.value.type() != simdjson::dom::element_type::STRING)
+      {
+        basics_log("%s.accountEmail requires one string\n", context);
+        return false;
+      }
+      std::string_view raw = {};
+      (void)field.value.get(raw);
+      parsed.accountEmail.assign(raw.data(), raw.size());
+      sawEmail = true;
+    }
+    else if (key.equal("termsAgreed"_ctv))
+    {
+      if (sawTerms || field.value.type() != simdjson::dom::element_type::BOOL || field.value.get(parsed.termsAgreed) != simdjson::SUCCESS)
+      {
+        basics_log("%s.termsAgreed requires one bool\n", context);
+        return false;
+      }
+      sawTerms = true;
+    }
+    else
+    {
+      basics_log("%s invalid field\n", context);
+      return false;
+    }
+  }
+
+  if (sawName == false || sawEmail == false || sawTerms == false)
+  {
+    basics_log("%s requires name, accountEmail, and termsAgreed\n", context);
+    return false;
+  }
+
+  account = std::move(parsed);
+  return true;
 }
 
 static bool resolveServiceName(String serviceName, uint64_t& service)
@@ -8655,6 +8737,23 @@ private:
   static MothershipProviderCredentialRegistry openProviderCredentialRegistry(void)
   {
     return MothershipProviderCredentialRegistry();
+  }
+
+  static MothershipACMEAccountRegistry openACMEAccountRegistry(void)
+  {
+    return MothershipACMEAccountRegistry();
+  }
+
+  // Resolves a request's acmeAccountName into the cluster's stored contact.
+  bool resolveClusterACMEAccountReference(MothershipProdigyCluster& cluster, bool requestHasInlineACME, String& failure)
+  {
+    MothershipACMEAccount account = {};
+    MothershipACMEAccountRegistry accounts = openACMEAccountRegistry();
+    if (accounts.getAccount(cluster.acmeAccountName, account, &failure) == false)
+    {
+      return false;
+    }
+    return mothershipResolveClusterACMEAccount(cluster, requestHasInlineACME, account, &failure);
   }
 
   static void printMachineProvisioningProgress(const char *prefix, const Vector<MachineProvisioningProgress>& progress)
@@ -16632,7 +16731,7 @@ REMOTE_RUNTIME
   }
 
   // Explicit, offline form of the preparation every registry open performs:
-  // converts the cluster registry and provider-credential stores to inline
+  // converts the cluster registry, provider-credential, and ACME account stores to inline
   // values and rewrites any store carrying value-log history (including one
   // at TidesDB's segment cap) into a verified fresh store, keeping the old
   // directory beside it as <store>.pre-inline-<UTC>-<pid>-<ns>.
@@ -16673,6 +16772,16 @@ REMOTE_RUNTIME
         exit(EXIT_FAILURE);
       }
       print("provider_credentials", credentials.path(), report);
+    }
+    {
+      MothershipACMEAccountRegistry accounts = openACMEAccountRegistry();
+      MothershipInlineTidesDBReport report = {};
+      if (!accounts.prepareStore(report, rewrite, &failure))
+      {
+        basics_log("repairRegistryStore store=acme_accounts success=0 failure=%s\n", failure.c_str());
+        exit(EXIT_FAILURE);
+      }
+      print("acme_accounts", accounts.path(), report);
     }
   }
 
@@ -30442,6 +30551,199 @@ LOCAL_RUNTIME
     basics_log("removeProviderCredential success=1 removed=1 name=%s\n", name.c_str());
   }
 
+  bool parseACMEAccountArgument(const char *operation, const char *argument, MothershipACMEAccount& account)
+  {
+    String json = {};
+    if (resolveJSONArgument(operation, argument, json) == false)
+    {
+      return false;
+    }
+    json.need(simdjson::SIMDJSON_PADDING);
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    if (parser.parse(json.data(), json.size()).get(doc))
+    {
+      basics_log("invalid json for %s\n", operation);
+      return false;
+    }
+    return parseACMEAccountJSON(doc, account, operation);
+  }
+
+  void runCreateACMEAccount(int argc, char *argv[])
+  {
+    if (argc != 1)
+    {
+      basics_log("usage: createACMEAccount [json|-|@path]\n");
+      exit(EXIT_FAILURE);
+    }
+    MothershipACMEAccount request = {};
+    if (parseACMEAccountArgument("createACMEAccount", argv[0], request) == false)
+    {
+      exit(EXIT_FAILURE);
+    }
+    String failure = {};
+    MothershipACMEAccount stored = {};
+    bool created = false;
+    MothershipACMEAccountRegistry accounts = openACMEAccountRegistry();
+    if (accounts.createAccount(request, &stored, &created, &failure) == false)
+    {
+      basics_log("createACMEAccount success=0 failure=%s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("createACMEAccount success=1 created=%d\n", int(created));
+    printACMEAccount(stored);
+  }
+
+  // Changes an account's contact, then makes every cluster that references it
+  // follow: the durable cluster record first (so any later configure carries
+  // the new contact), then the existing Mothership->Brain configure.  Every
+  // run pushes to every referencing cluster, so rerunning after an
+  // unreachable cluster recovers converges without further state.
+  void runUpdateACMEAccount(int argc, char *argv[])
+  {
+    if (argc != 1)
+    {
+      basics_log("usage: updateACMEAccount [json|-|@path]\n");
+      exit(EXIT_FAILURE);
+    }
+    MothershipACMEAccount request = {};
+    if (parseACMEAccountArgument("updateACMEAccount", argv[0], request) == false)
+    {
+      exit(EXIT_FAILURE);
+    }
+    String failure = {};
+    MothershipACMEAccount account = {};
+    bool changed = false;
+    {
+      MothershipACMEAccountRegistry accounts = openACMEAccountRegistry();
+      if (accounts.updateAccount(request, &account, &changed, &failure) == false)
+      {
+        basics_log("updateACMEAccount success=0 failure=%s\n", failure.c_str());
+        exit(EXIT_FAILURE);
+      }
+    }
+
+    Vector<MothershipACMEAccountClusterRollout> results = {};
+    const bool allConfigured = mothershipRolloutACMEAccountContact(
+        []() { return openClusterRegistry(); }, account, results,
+        [this](const MothershipProdigyCluster& stored, String& clusterFailure) -> bool {
+          MothershipProviderCredential providerCredential = {}, dnsCredential = {};
+          BrainConfig config = {};
+          const MothershipProviderCredential *providerCredentialPtr =
+              stored.providerCredentialName.size() == 0 ? nullptr : &providerCredential;
+          if (validateClusterProviderCredentialReference(stored, clusterFailure, &providerCredential) == false ||
+              validateClusterDNSProviderCredentialReference(stored, clusterFailure, &dnsCredential) == false ||
+              mothershipBuildClusterBrainConfig(stored, providerCredentialPtr, config, &clusterFailure, &dnsCredential) == false)
+          {
+            return false;
+          }
+          ClusterCreateHooks hooks(this);
+          return hooks.configureSeedCluster(stored, config, &clusterFailure);
+        },
+        &failure);
+    if (allConfigured == false && results.empty())
+    {
+      basics_log("updateACMEAccount success=0 accountUpdated=1 failure=%s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+
+    uint32_t referenced = 0, configured = 0, failed = 0;
+    for (const MothershipACMEAccountClusterRollout& result : results)
+    {
+      referenced += 1;
+      String clusterName = result.clusterName;
+      String clusterUUID = {};
+      clusterUUID.assignItoh(result.clusterUUID);
+      if (result.configured)
+      {
+        configured += 1;
+        basics_log("updateACMEAccount cluster=%s clusterUUID=%s persisted=1 changed=%d configured=1\n",
+                   clusterName.c_str(), clusterUUID.c_str(), int(result.changed));
+      }
+      else
+      {
+        failed += 1;
+        String clusterFailure = result.failure;
+        basics_log("updateACMEAccount cluster=%s clusterUUID=%s persisted=%d changed=%d configured=0 failure=%s\n",
+                   clusterName.c_str(), clusterUUID.c_str(), int(result.persisted), int(result.changed),
+                   clusterFailure.c_str());
+      }
+    }
+
+    basics_log("updateACMEAccount success=%d changed=%d clusters=%u configured=%u failed=%u\n",
+               int(failed == 0), int(changed), referenced, configured, failed);
+    printACMEAccount(account);
+    if (failed > 0)
+    {
+      exit(EXIT_FAILURE);
+    }
+  }
+
+  void runPullACMEAccount(int argc, char *argv[])
+  {
+    if (argc != 1)
+    {
+      basics_log("usage: pullACMEAccount [name]\n");
+      exit(EXIT_FAILURE);
+    }
+    String name = {};
+    name.assign(argv[0]);
+    String failure = {};
+    MothershipACMEAccount account = {};
+    MothershipACMEAccountRegistry accounts = openACMEAccountRegistry();
+    if (accounts.getAccount(name, account, &failure) == false)
+    {
+      basics_log("pullACMEAccount success=0 name=%s failure=%s\n", name.c_str(), failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("pullACMEAccount success=1\n");
+    printACMEAccount(account);
+  }
+
+  void runPullACMEAccounts(int argc, char *argv[])
+  {
+    (void)argv;
+    if (argc != 0)
+    {
+      basics_log("usage: pullACMEAccounts\n");
+      exit(EXIT_FAILURE);
+    }
+    String failure = {};
+    Vector<MothershipACMEAccount> list = {};
+    MothershipACMEAccountRegistry accounts = openACMEAccountRegistry();
+    if (accounts.listAccounts(list, &failure) == false)
+    {
+      basics_log("pullACMEAccounts success=0 failure=%s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("pullACMEAccounts success=1 count=%u\n", unsigned(list.size()));
+    for (const MothershipACMEAccount& account : list)
+    {
+      printACMEAccount(account);
+    }
+  }
+
+  void runRemoveACMEAccount(int argc, char *argv[])
+  {
+    if (argc != 1)
+    {
+      basics_log("usage: removeACMEAccount [name]\n");
+      exit(EXIT_FAILURE);
+    }
+    String name = {};
+    name.assign(argv[0]);
+    String failure = {};
+    Vector<MothershipProdigyCluster> clusters = {};
+    MothershipClusterRegistry registry = openClusterRegistry();
+    MothershipACMEAccountRegistry accounts = openACMEAccountRegistry();
+    if (registry.listClusters(clusters, &failure) == false || accounts.removeAccount(name, clusters, &failure) == false)
+    {
+      basics_log("removeACMEAccount success=0 removed=0 name=%s failure=%s\n", name.c_str(), failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("removeACMEAccount success=1 removed=1 name=%s\n", name.c_str());
+  }
+
   void runDestroyProviderMachines(int argc, char *argv[])
   {
     if (argc < 4)
@@ -33950,6 +34252,7 @@ LOCAL_RUNTIME
     MothershipProviderCredential dnsProviderCredentialOverride = {};
     bool hasProviderCredentialOverride = false;
     bool hasDNSProviderCredentialOverride = false;
+    bool hasInlineACME = false;
     const bool hasTestInitialBundleInput = argc == 2;
     String testInitialBundleInput = {};
     if (hasTestInitialBundleInput)
@@ -34131,6 +34434,24 @@ LOCAL_RUNTIME
       {
         if (parseClusterACMEConfigJSON(field.value, request.acme, "createCluster.acme") == false)
         {
+          exit(EXIT_FAILURE);
+        }
+        hasInlineACME = true;
+      }
+      else if (key.equal("acmeAccountName"_ctv))
+      {
+        if (request.acmeAccountName.size() > 0 || field.value.type() != simdjson::dom::element_type::STRING)
+        {
+          basics_log("createCluster.acmeAccountName requires one string\n");
+          exit(EXIT_FAILURE);
+        }
+
+        std::string_view raw = {};
+        (void)field.value.get(raw);
+        request.acmeAccountName.assign(raw.data(), raw.size());
+        if (request.acmeAccountName.size() == 0)
+        {
+          basics_log("createCluster.acmeAccountName requires a nonempty name\n");
           exit(EXIT_FAILURE);
         }
       }
@@ -34586,6 +34907,21 @@ LOCAL_RUNTIME
     }
 
     String failure;
+    if (request.acmeAccountName.size() > 0 && hasInlineACME)
+    {
+      basics_log("%s success=0 failure=acmeAccountName and inline acme are mutually exclusive\n",
+                 checkProviderPlan ? "checkClusterProviderPlan" : "createCluster");
+      exit(EXIT_FAILURE);
+    }
+    // The production path: the contact comes from the Mothership-owned named
+    // account, never from the request itself.  Resolve before any inline
+    // credential or tunnel side effect.
+    if (checkProviderPlan == false && request.acmeAccountName.size() > 0 &&
+        resolveClusterACMEAccountReference(request, hasInlineACME, failure) == false)
+    {
+      basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
+      exit(EXIT_FAILURE);
+    }
     if (checkProviderPlan)
     {
       if (hasProviderCredentialOverride || hasDNSProviderCredentialOverride ||
@@ -35018,7 +35354,8 @@ LOCAL_RUNTIME
     MothershipClusterProvider dnsProvider = MothershipClusterProvider::unknown;
     String dnsProviderCredentialName = {};
     ProdigyACMEConfig acme = {};
-    bool sawDNSProvider = false, sawDNSCredential = false, sawACME = false;
+    String acmeAccountName = {};
+    bool sawDNSProvider = false, sawDNSCredential = false, sawACME = false, sawACMEAccountName = false;
     for (auto field : doc.get_object())
     {
       String key = {};
@@ -35057,6 +35394,18 @@ LOCAL_RUNTIME
         }
         sawACME = true;
       }
+      else if (key.equal("acmeAccountName"_ctv))
+      {
+        if (sawACMEAccountName || field.value.type() != simdjson::dom::element_type::STRING)
+        {
+          basics_log("enableClusterDNSACME.acmeAccountName requires one string\n");
+          exit(EXIT_FAILURE);
+        }
+        std::string_view raw = {};
+        (void)field.value.get(raw);
+        acmeAccountName.assign(raw.data(), raw.size());
+        sawACMEAccountName = true;
+      }
       else
       {
         basics_log("enableClusterDNSACME invalid field\n");
@@ -35064,7 +35413,27 @@ LOCAL_RUNTIME
       }
     }
 
-    if (sawDNSProvider == false || sawDNSCredential == false || sawACME == false || acme.configured() == false)
+    String failure = {};
+    if (sawACME && sawACMEAccountName)
+    {
+      basics_log("enableClusterDNSACME success=0 failure=acmeAccountName and inline acme are mutually exclusive\n");
+      exit(EXIT_FAILURE);
+    }
+    if (sawACMEAccountName)
+    {
+      // Resolve the named Mothership account into the contact this cluster
+      // will carry; the request never contains the address itself.
+      MothershipProdigyCluster resolved = {};
+      resolved.acmeAccountName = acmeAccountName;
+      if (resolveClusterACMEAccountReference(resolved, false, failure) == false)
+      {
+        basics_log("enableClusterDNSACME success=0 failure=%s\n", failure.c_str());
+        exit(EXIT_FAILURE);
+      }
+      acme = resolved.acme;
+    }
+    if (sawDNSProvider == false || sawDNSCredential == false || (sawACME == false && sawACMEAccountName == false) ||
+        acme.configured() == false)
     {
       basics_log("enableClusterDNSACME requires complete DNS and ACME configuration\n");
       exit(EXIT_FAILURE);
@@ -35072,7 +35441,6 @@ LOCAL_RUNTIME
 
     String identity = {};
     identity.assign(argv[0]);
-    String failure = {};
     MothershipProdigyCluster existing = {};
     // A configure message carries the current complete BrainConfig.  Hold the
     // registry's existing full-record writer lock across the read, ACK, and
@@ -35091,9 +35459,15 @@ LOCAL_RUNTIME
                                    existing.dnsProviderCredentialName.size() != 0 || existing.acme.configured();
     if (alreadyConfigured)
     {
+      // An account reference is matched by name: the account may have a
+      // newer contact than this request resolved, and the durable record
+      // (kept current by updateACMEAccount) is what the repair replays.
+      const bool sameACME = existing.acmeAccountName.size() > 0
+          ? existing.acmeAccountName.equals(acmeAccountName)
+          : (acmeAccountName.size() == 0 && existing.acme == acme);
       if (existing.dnsProvider != dnsProvider ||
           existing.dnsProviderCredentialName.equals(dnsProviderCredentialName) == false ||
-          existing.acme != acme)
+          sameACME == false)
       {
         basics_log("enableClusterDNSACME success=0 failure=cluster DNS/ACME is already configured with a different identity\n");
         exit(EXIT_FAILURE);
@@ -35104,6 +35478,7 @@ LOCAL_RUNTIME
       candidate.dnsProvider = dnsProvider;
       candidate.dnsProviderCredentialName = dnsProviderCredentialName;
       candidate.acme = acme;
+      candidate.acmeAccountName = acmeAccountName;
     }
 
     MothershipProviderCredential providerCredential = {}, dnsCredential = {};
@@ -35123,7 +35498,7 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    if (provisionManagedACMEToolsForExistingCluster(candidate, acme, failure) == false)
+    if (provisionManagedACMEToolsForExistingCluster(candidate, candidate.acme, failure) == false)
     {
       basics_log("enableClusterDNSACME success=0 provisioned=0 failure=%s\n", failure.c_str());
       exit(EXIT_FAILURE);
@@ -35141,7 +35516,7 @@ LOCAL_RUNTIME
 
     MothershipProdigyCluster stored = candidate;
     if (alreadyConfigured == false && registry.enableInitialDNSACME(identity, dnsProvider, dnsProviderCredentialName, acme,
-                                                                      &stored, &failure, &registryLock) == false)
+                                                                      &stored, &failure, &registryLock, acmeAccountName) == false)
     {
       // The acknowledged runtime configuration is intentionally not hidden:
       // a later normal configure derives only from the durable registry, so
@@ -41917,6 +42292,7 @@ public:
         {"containerLogs",                   &Mothership::runContainerLogs                  },
         {"cousinPermission",                &Mothership::runCousinPermission               },
         {"cousinRoute",                     &Mothership::runCousinRoute                    },
+        {"createACMEAccount",               &Mothership::runCreateACMEAccount              },
         {"createCluster",                   &Mothership::runCreateCluster                  },
         {"createProviderCredential",        &Mothership::runCreateProviderCredential       },
         {"credentialExpiryNotifications",   &Mothership::runCredentialExpiryNotifications },
@@ -41966,6 +42342,8 @@ public:
         {"probeTestCluster",                &Mothership::runProbeTestCluster               },
         {"probeTestClusterTraffic",         &Mothership::runProbeTestClusterTraffic        },
         {"productionPair",                  &Mothership::runProductionPair                 },
+        {"pullACMEAccount",                 &Mothership::runPullACMEAccount                },
+        {"pullACMEAccounts",                &Mothership::runPullACMEAccounts               },
         {"pullDNSBindings",                 &Mothership::runPullDNSBindings                },
         {"pullProviderCredential",          &Mothership::runPullProviderCredential         },
         {"pullProviderCredentials",         &Mothership::runPullProviderCredentials        },
@@ -41989,6 +42367,7 @@ public:
         {"registerPublicIPv6FleetPool",     &Mothership::runRegisterPublicIPv6FleetPool    },
         {"registerRoutableSubnet",          &Mothership::runRegisterRoutableSubnet         },
         {"remoteRuntimeRecoveryLocal", &Mothership::runRemoteRuntimeRecoveryLocal},
+        {"removeACMEAccount",               &Mothership::runRemoveACMEAccount              },
         {"removeCluster",                   &Mothership::runRemoveCluster                  },
         {"removeLocalVM",                   &Mothership::runRemoveLocalVM                  },
         {"removeProviderCredential",        &Mothership::runRemoveProviderCredential       },
@@ -42018,6 +42397,7 @@ public:
         {"testClusterPairControl",          &Mothership::runTestClusterPairControl         },
         {"transportCredentialLifecycle",    &Mothership::runTransportCredentialLifecycle   },
         {"unregisterRoutableSubnet",        &Mothership::runUnregisterRoutableSubnet       },
+        {"updateACMEAccount",               &Mothership::runUpdateACMEAccount              },
         {"updateAdoptedMachineRacks",       &Mothership::runUpdateAdoptedMachineRacks      },
         {"updateProdigy",                   &Mothership::runUpdateProdigy                  },
         {"upsertApiCredentialSet",          &Mothership::runUpsertApiCredentialSet         },
@@ -42116,6 +42496,14 @@ int main(int argc, char *argv[])
     message.append("\tlists all provider auth profiles without printing any secret material\n");
     message.append("removeProviderCredential [name]\n");
     message.append("\tremoves one provider credential if no managed cluster still references it\n");
+    message.append("createACMEAccount [json|-|@path]\n");
+    message.append("\tcreates a named ACME account {name, accountEmail, termsAgreed}; rerunning with the identical contact succeeds\n");
+    message.append("updateACMEAccount [json|-|@path]\n");
+    message.append("\tchanges an ACME account's contact and pushes it to every cluster referencing it through configure; rerun to retry unreachable clusters\n");
+    message.append("pullACMEAccount [name]\n");
+    message.append("pullACMEAccounts\n");
+    message.append("removeACMEAccount [name]\n");
+    message.append("\tremoves one ACME account if no managed cluster still references it\n");
     message.append("destroyProviderMachines [provider] [providerCredentialName|providerCredentialOverride json] [providerScope] [json array of cloudIDs]\n");
     message.append("\tdestroys arbitrary provider machines by cloudID through BrainIaaS using a stored or inline provider credential\n");
     message.append("destroyProviderClusterMachines [provider] [providerCredentialName|providerCredentialOverride json] [providerScope] [clusterUUID]\n");
@@ -42133,7 +42521,7 @@ int main(int argc, char *argv[])
     message.append("\tchecks remote Vultr machine plan metadata using a stored credential; does not check full launch readiness\n");
     message.append("createCluster [json|-|@path] [optional test initial bundle]\n");
     message.append("\tcreates a managed Prodigy cluster record, assigns a clusterUUID, and uses providerCredentialName or an inline providerCredentialOverride secret block\n");
-    message.append("\toptionally enables one cluster DNS provider and ACME with dnsProvider plus acme.accountEmail/acme.termsAgreed; see prodigy/docs/dns-providers.md\n");
+    message.append("\toptionally enables one cluster DNS provider and ACME with dnsProvider plus acmeAccountName (a createACMEAccount name); see prodigy/docs/dns-providers.md\n");
     message.append("\tdeploymentMode=test creates a Mothership-managed virtual datacenter\n");
     message.append("\tan optional test initial bundle is a transient, approved explicit .zst archive used only to seed a test virtual datacenter\n");
     message.append("enableClusterDNSACME [name|clusterUUID] [json|-|@path]\n");
@@ -42152,7 +42540,7 @@ int main(int argc, char *argv[])
     message.append("\trequires deploymentMode=test and updates only test.machineCount through exact json field machineCount before restarting/reconciling and persisting on live success\n");
     message.append("adoptTestClusterSpare [name|clusterUUID]\n\tsubmits the configured SSH spare to ordinary Brain AddMachines and exits; observe native durable acceptance and cluster readiness separately\n");
     message.append("migrateTidesDB9To10 [private versioned plan JSON path] [optional rollback before activation]\n");
-    message.append("repairRegistryStore [optional --rewrite]\n\tkeeps every Mothership cluster-registry and provider-credential column family inline and rewrites a store carrying value-log history, including one locked out at TidesDB's 4096-segment cap; the old store is kept as <store>.pre-inline-*\n");
+    message.append("repairRegistryStore [optional --rewrite]\n\tkeeps every Mothership cluster-registry, provider-credential, and ACME account column family inline and rewrites a store carrying value-log history, including one locked out at TidesDB's 4096-segment cap; the old store is kept as <store>.pre-inline-*\n");
     message.append("recoverTestClusterBundle [name|clusterUUID] [approved bundle] [machineIndex] [expected installed bundle SHA256] [optional expected incomplete worker bundle SHA256 for sole Brain]\n");
     message.append("repairTestClusterStorageMounts CLUSTER MACHINE_INDEX --check|--apply CSV_CONTAINER_UUIDS\n");
     message.append("\tverifies the selected Btrfs storage mounts on a replacement test machine and, with --apply, reattaches missing mounts to their original volumes\n");

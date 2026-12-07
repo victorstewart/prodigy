@@ -1,10 +1,12 @@
 #include <prodigy/mothership/mothership.cluster.registry.h>
+#include <prodigy/mothership/mothership.acme.account.rollout.h>
 #include <services/debug.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <filesystem>
 
 class TestSuite {
@@ -678,7 +680,7 @@ static NeuronBGPPeerConfig makeEnvironmentBGPPeer(const char *peerAddress, const
 
 static bool equalClusters(const MothershipProdigyCluster& lhs, const MothershipProdigyCluster& rhs)
 {
-  return lhs.name.equals(rhs.name) && lhs.clusterUUID == rhs.clusterUUID && lhs.deploymentMode == rhs.deploymentMode && lhs.architecture == rhs.architecture && lhs.includeLocalMachine == rhs.includeLocalMachine && lhs.provider == rhs.provider && lhs.providerScope.equals(rhs.providerScope) && lhs.providerCredentialName.equals(rhs.providerCredentialName) && lhs.propagateProviderCredentialToProdigy == rhs.propagateProviderCredentialToProdigy && lhs.dnsProvider == rhs.dnsProvider && lhs.dnsProviderCredentialName.equals(rhs.dnsProviderCredentialName) && equalACMEConfig(lhs.acme, rhs.acme) && equalAwsConfig(lhs.aws, rhs.aws) && equalGcpConfig(lhs.gcp, rhs.gcp) && equalAzureConfig(lhs.azure, rhs.azure) && equalControls(lhs.controls, rhs.controls) && equalMothershipConnectivity(lhs.mothershipConnectivity, rhs.mothershipConnectivity) && lhs.nBrains == rhs.nBrains && equalMachineSchemas(lhs.machineSchemas, rhs.machineSchemas) && equalMachines(lhs.machines, rhs.machines) && lhs.topology == rhs.topology && lhs.bootstrapSshUser.equals(rhs.bootstrapSshUser) && lhs.bootstrapSshKeyPackage == rhs.bootstrapSshKeyPackage && lhs.bootstrapSshHostKeyPackage == rhs.bootstrapSshHostKeyPackage && lhs.bootstrapSshPrivateKeyPath.equals(rhs.bootstrapSshPrivateKeyPath) && lhs.remoteProdigyPath.equals(rhs.remoteProdigyPath) && lhs.sharedCPUOvercommitPermille == rhs.sharedCPUOvercommitPermille && lhs.machineReservedResources == rhs.machineReservedResources && lhs.osUpdatesEnabled == rhs.osUpdatesEnabled && equalOSUpdatePolicies(lhs.osUpdatePolicies, rhs.osUpdatePolicies) && lhs.maxOSDrains == rhs.maxOSDrains && lhs.machineUpdateCadenceMins == rhs.machineUpdateCadenceMins && equalEnvironmentBGP(lhs.bgp, rhs.bgp) && lhs.providerManagedBGP == rhs.providerManagedBGP && equalIPPrefixes(lhs.bgpAuthorizedOriginPrefixes, rhs.bgpAuthorizedOriginPrefixes) && equalTestConfig(lhs.test, rhs.test) && lhs.desiredEnvironment == rhs.desiredEnvironment && lhs.environmentConfigured == rhs.environmentConfigured && lhs.lastRefreshMs == rhs.lastRefreshMs && lhs.lastRefreshFailure.equals(rhs.lastRefreshFailure);
+  return lhs.name.equals(rhs.name) && lhs.clusterUUID == rhs.clusterUUID && lhs.deploymentMode == rhs.deploymentMode && lhs.architecture == rhs.architecture && lhs.includeLocalMachine == rhs.includeLocalMachine && lhs.provider == rhs.provider && lhs.providerScope.equals(rhs.providerScope) && lhs.providerCredentialName.equals(rhs.providerCredentialName) && lhs.propagateProviderCredentialToProdigy == rhs.propagateProviderCredentialToProdigy && lhs.dnsProvider == rhs.dnsProvider && lhs.dnsProviderCredentialName.equals(rhs.dnsProviderCredentialName) && equalACMEConfig(lhs.acme, rhs.acme) && lhs.acmeAccountName.equals(rhs.acmeAccountName) && equalAwsConfig(lhs.aws, rhs.aws) && equalGcpConfig(lhs.gcp, rhs.gcp) && equalAzureConfig(lhs.azure, rhs.azure) && equalControls(lhs.controls, rhs.controls) && equalMothershipConnectivity(lhs.mothershipConnectivity, rhs.mothershipConnectivity) && lhs.nBrains == rhs.nBrains && equalMachineSchemas(lhs.machineSchemas, rhs.machineSchemas) && equalMachines(lhs.machines, rhs.machines) && lhs.topology == rhs.topology && lhs.bootstrapSshUser.equals(rhs.bootstrapSshUser) && lhs.bootstrapSshKeyPackage == rhs.bootstrapSshKeyPackage && lhs.bootstrapSshHostKeyPackage == rhs.bootstrapSshHostKeyPackage && lhs.bootstrapSshPrivateKeyPath.equals(rhs.bootstrapSshPrivateKeyPath) && lhs.remoteProdigyPath.equals(rhs.remoteProdigyPath) && lhs.sharedCPUOvercommitPermille == rhs.sharedCPUOvercommitPermille && lhs.machineReservedResources == rhs.machineReservedResources && lhs.osUpdatesEnabled == rhs.osUpdatesEnabled && equalOSUpdatePolicies(lhs.osUpdatePolicies, rhs.osUpdatePolicies) && lhs.maxOSDrains == rhs.maxOSDrains && lhs.machineUpdateCadenceMins == rhs.machineUpdateCadenceMins && equalEnvironmentBGP(lhs.bgp, rhs.bgp) && lhs.providerManagedBGP == rhs.providerManagedBGP && equalIPPrefixes(lhs.bgpAuthorizedOriginPrefixes, rhs.bgpAuthorizedOriginPrefixes) && equalTestConfig(lhs.test, rhs.test) && lhs.desiredEnvironment == rhs.desiredEnvironment && lhs.environmentConfigured == rhs.environmentConfigured && lhs.lastRefreshMs == rhs.lastRefreshMs && lhs.lastRefreshFailure.equals(rhs.lastRefreshFailure);
 }
 
 static void assignFixtureBootstrapSSHKeyPackage(MothershipProdigyCluster& cluster)
@@ -2340,6 +2342,219 @@ int main(int argc, char** argv)
     suite.expect(upsertChangedACME == false, "upsert_existing_acme_change_rejected");
     suite.expect(failure.equals("acme config is immutable for an existing cluster"_ctv), "upsert_existing_acme_change_reason");
 
+    // Named Mothership ACME accounts: the cluster carries the reference and
+    // the resolved contact, and only the account may change that contact.
+    {
+      MothershipACMEAccount account = {};
+      account.name = "letsencrypt-ops"_ctv;
+      account.accountEmail = "ops@example.com"_ctv;
+      account.termsAgreed = true;
+
+      MothershipProdigyCluster referenced = remoteCreated;
+      referenced.name = "managed-aws-acme-account"_ctv;
+      referenced.acme = {};
+      referenced.acmeAccountName = account.name;
+
+      MothershipProdigyCluster both = referenced;
+      both.acme.accountEmail = "ops@example.com"_ctv;
+      both.acme.termsAgreed = true;
+      suite.expect(!mothershipResolveClusterACMEAccount(both, true, account, &failure) &&
+                       failure.equals("acmeAccountName and inline acme are mutually exclusive"_ctv),
+                   "acme_account_reference_rejects_inline_acme");
+      MothershipProdigyCluster badContact = referenced;
+      MothershipACMEAccount invalidAccount = account;
+      invalidAccount.accountEmail = "ops@localhost"_ctv;
+      suite.expect(!mothershipResolveClusterACMEAccount(badContact, false, invalidAccount, &failure),
+                   "acme_account_reference_rejects_invalid_contact");
+      MothershipProdigyCluster wrongName = referenced;
+      wrongName.acmeAccountName = "other-account"_ctv;
+      suite.expect(!mothershipResolveClusterACMEAccount(wrongName, false, account, &failure),
+                   "acme_account_reference_rejects_mismatched_name");
+      suite.expect(mothershipResolveClusterACMEAccount(referenced, false, account, &failure) &&
+                       referenced.acme.accountEmail.equals("ops@example.com"_ctv) && referenced.acme.termsAgreed,
+                   "acme_account_reference_resolves_contact");
+
+      MothershipProdigyCluster unresolved = remoteCreated;
+      unresolved.name = "managed-aws-acme-unresolved"_ctv;
+      unresolved.acme = {};
+      unresolved.acmeAccountName = account.name;
+      suite.expect(!registry.createCluster(unresolved, nullptr, &failure) &&
+                       failure.equals("cluster acmeAccountName requires a resolved ACME account contact"_ctv),
+                   "acme_account_reference_requires_resolution");
+
+      MothershipProdigyCluster storedReferenced = {};
+      suite.expect(registry.createCluster(referenced, &storedReferenced, &failure), "create_cluster_with_acme_account_reference");
+      suite.expect(storedReferenced.acmeAccountName.equals("letsencrypt-ops"_ctv) &&
+                       storedReferenced.acme.accountEmail.equals("ops@example.com"_ctv) &&
+                       storedReferenced.acme.certbotInstall.equals("bundle"_ctv) &&
+                       storedReferenced.acme.certbotPath.equals("/opt/prodigy/certbot/bin/certbot"_ctv) &&
+                       storedReferenced.acme.certbotVersion.equals("5.6.0"_ctv),
+                   "create_cluster_with_acme_account_reference_normalizes_certbot");
+      MothershipProdigyCluster loadedReferenced = {};
+      suite.expect(registry.getCluster(referenced.name, loadedReferenced, &failure) &&
+                       equalClusters(storedReferenced, loadedReferenced),
+                   "acme_account_reference_roundtrips");
+
+      MothershipProdigyCluster staleWriter = storedReferenced;
+      staleWriter.acme.accountEmail = "security@example.com"_ctv;
+      staleWriter.lastRefreshMs = 515'151;
+      MothershipProdigyCluster staleResult = {};
+      suite.expect(registry.upsertCluster(staleWriter, &staleResult, &failure) &&
+                       staleResult.acme.accountEmail.equals("ops@example.com"_ctv) && staleResult.lastRefreshMs == 515'151,
+                   "acme_account_reference_ordinary_upsert_keeps_account_contact");
+
+      MothershipProdigyCluster renamedReference = storedReferenced;
+      renamedReference.acmeAccountName = "other-account"_ctv;
+      suite.expect(!registry.upsertCluster(renamedReference, nullptr, &failure) &&
+                       failure.equals("acmeAccountName is immutable for an existing cluster"_ctv),
+                   "acme_account_reference_is_immutable");
+      MothershipProdigyCluster droppedReference = storedReferenced;
+      droppedReference.acmeAccountName.clear();
+      suite.expect(!registry.upsertCluster(droppedReference, nullptr, &failure) &&
+                       failure.equals("acmeAccountName is immutable for an existing cluster"_ctv),
+                   "acme_account_reference_cannot_be_dropped");
+
+      MothershipACMEAccount changedAccount = account;
+      changedAccount.accountEmail = "security@example.com"_ctv;
+      MothershipProdigyCluster updated = {};
+      bool contactChanged = false;
+      suite.expect(registry.applyACMEAccountContact(referenced.name, changedAccount, &updated, &failure, nullptr, &contactChanged) &&
+                       contactChanged,
+                   "acme_account_contact_update_applies");
+      MothershipProdigyCluster reloadedUpdated = {};
+      suite.expect(registry.getCluster(referenced.name, reloadedUpdated, &failure) &&
+                       reloadedUpdated.acme.accountEmail.equals("security@example.com"_ctv) &&
+                       reloadedUpdated.acme.termsAgreed &&
+                       reloadedUpdated.acmeAccountName.equals("letsencrypt-ops"_ctv) &&
+                       reloadedUpdated.acme.certbotInstall.equals(storedReferenced.acme.certbotInstall) &&
+                       reloadedUpdated.acme.certbotPath.equals(storedReferenced.acme.certbotPath) &&
+                       reloadedUpdated.acme.certbotVersion.equals(storedReferenced.acme.certbotVersion) &&
+                       reloadedUpdated.lastRefreshMs == 515'151,
+                   "acme_account_contact_update_persists_only_contact");
+      suite.expect(registry.applyACMEAccountContact(referenced.name, changedAccount, &updated, &failure, nullptr, &contactChanged) &&
+                       contactChanged == false,
+                   "acme_account_contact_update_is_idempotent");
+      MothershipACMEAccount otherAccount = changedAccount;
+      otherAccount.name = "other-account"_ctv;
+      suite.expect(!registry.applyACMEAccountContact(referenced.name, otherAccount, nullptr, &failure) &&
+                       failure.equals("cluster does not reference this acme account"_ctv),
+                   "acme_account_contact_update_rejects_other_account");
+      suite.expect(!registry.applyACMEAccountContact(storedRemoteCreated.name, changedAccount, nullptr, &failure) &&
+                       failure.equals("cluster does not reference this acme account"_ctv),
+                   "acme_account_contact_update_rejects_inline_cluster");
+      MothershipACMEAccount unagreed = changedAccount;
+      unagreed.termsAgreed = false;
+      suite.expect(!registry.applyACMEAccountContact(referenced.name, unagreed, nullptr, &failure),
+                   "acme_account_contact_update_requires_terms");
+      MothershipProdigyCluster inlineAfterAccount = reloadedUpdated;
+      inlineAfterAccount.acmeAccountName.clear();
+      inlineAfterAccount.acme.accountEmail = "other@example.com"_ctv;
+      suite.expect(!registry.upsertCluster(inlineAfterAccount, nullptr, &failure),
+                   "acme_account_reference_rejects_inline_takeover");
+
+      // updateACMEAccount's rollout: every cluster that references the
+      // account gets the new contact durably and then a configure push; one
+      // cluster's push failure is reported for that cluster and never skips
+      // the others; clusters on other accounts or inline contacts stay as-is.
+      {
+        String rolloutPath = {};
+        // A sibling store: TidesDB treats subdirectories of a store as families.
+        rolloutPath.snprintf<"{}-acme-account-rollout"_ctv>(dbPath);
+        auto openRollout = [&]() { return MothershipClusterRegistry(rolloutPath); };
+        MothershipACMEAccount otherOps = account;
+        otherOps.name = "other-account"_ctv;
+        const std::vector<std::pair<const char *, const MothershipACMEAccount *>> seeds = {
+            {"acme-rollout-a", &account}, {"acme-rollout-b", &account}, {"acme-rollout-other", &otherOps}, {"acme-rollout-inline", nullptr}};
+        bool seeded = true;
+        {
+          MothershipClusterRegistry rolloutRegistry(rolloutPath);
+          for (const auto& [name, seedAccount] : seeds)
+          {
+            MothershipProdigyCluster seed = remoteCreated;
+            seed.name = String(name);
+            if (seedAccount)
+            {
+              seed.acme = {};
+              seed.acmeAccountName = seedAccount->name;
+              seeded = seeded && mothershipResolveClusterACMEAccount(seed, false, *seedAccount, &failure);
+            }
+            seeded = seeded && rolloutRegistry.createCluster(seed, nullptr, &failure);
+            if (!seeded) std::fprintf(stderr, "acme rollout seed %s: %s\n", name, failure.c_str());
+          }
+        }
+        suite.expect(seeded, "acme_account_rollout_seeds_clusters");
+
+        MothershipACMEAccount rolled = account;
+        rolled.accountEmail = "security@example.com"_ctv;
+        std::vector<std::string> pushed;
+        bool pushedNewContact = true;
+        auto configure = [&](const MothershipProdigyCluster& stored, String& pushFailure) -> bool {
+          pushed.emplace_back(reinterpret_cast<const char *>(stored.name.data()), stored.name.size());
+          pushedNewContact = pushedNewContact && stored.acme.accountEmail.equals("security@example.com"_ctv) &&
+              stored.acme.certbotPath.equals("/opt/prodigy/certbot/bin/certbot"_ctv);
+          if (stored.name.equals("acme-rollout-b"_ctv))
+          {
+            pushFailure.assign("brain control unreachable"_ctv);
+            return false;
+          }
+          return true;
+        };
+        Vector<MothershipACMEAccountClusterRollout> results = {};
+        String rolloutFailure = {};
+        const bool allConfigured = mothershipRolloutACMEAccountContact(openRollout, rolled, results, configure, &rolloutFailure);
+        std::sort(pushed.begin(), pushed.end());
+        suite.expect(allConfigured == false && results.size() == 2 && pushedNewContact &&
+                         pushed == std::vector<std::string>({"acme-rollout-a", "acme-rollout-b"}),
+                     "acme_account_rollout_reaches_every_referencing_cluster");
+        const MothershipACMEAccountClusterRollout *rolledA = nullptr, *rolledB = nullptr;
+        for (const MothershipACMEAccountClusterRollout& result : results)
+        {
+          if (result.clusterName.equals("acme-rollout-a"_ctv)) rolledA = &result;
+          if (result.clusterName.equals("acme-rollout-b"_ctv)) rolledB = &result;
+        }
+        suite.expect(rolledA && rolledA->persisted && rolledA->changed && rolledA->configured && rolledA->failure.size() == 0 &&
+                         rolledA->clusterUUID != 0 &&
+                         rolledB && rolledB->persisted && rolledB->changed && rolledB->configured == false &&
+                         rolledB->failure.equals("brain control unreachable"_ctv) && rolloutFailure.size() > 0,
+                     "acme_account_rollout_reports_each_cluster");
+
+        auto storedEmail = [&](const char *name) -> std::string {
+          MothershipClusterRegistry reader(rolloutPath);
+          MothershipProdigyCluster loaded = {};
+          const String nameText(name);
+          if (reader.getCluster(nameText, loaded, &failure) == false) return "missing";
+          return std::string(reinterpret_cast<const char *>(loaded.acme.accountEmail.data()), loaded.acme.accountEmail.size());
+        };
+        suite.expect(storedEmail("acme-rollout-a") == "security@example.com" && storedEmail("acme-rollout-b") == "security@example.com" &&
+                         storedEmail("acme-rollout-other") == "ops@example.com" && storedEmail("acme-rollout-inline") == "ops@example.com",
+                     "acme_account_rollout_updates_only_referencing_records");
+
+        pushed.clear();
+        auto configureAll = [&](const MothershipProdigyCluster& stored, String&) -> bool {
+          pushed.emplace_back(reinterpret_cast<const char *>(stored.name.data()), stored.name.size());
+          return stored.acme.accountEmail.equals("security@example.com"_ctv);
+        };
+        const bool rerun = mothershipRolloutACMEAccountContact(openRollout, rolled, results, configureAll, &rolloutFailure);
+        bool rerunUnchanged = results.size() == 2;
+        for (const MothershipACMEAccountClusterRollout& result : results)
+        {
+          rerunUnchanged = rerunUnchanged && result.persisted && result.configured && result.changed == false;
+        }
+        suite.expect(rerun && rerunUnchanged && pushed.size() == 2 && rolloutFailure.size() == 0,
+                     "acme_account_rollout_rerun_pushes_every_referencing_cluster_again");
+
+        MothershipACMEAccount unreferenced = rolled;
+        unreferenced.name = "unreferenced-account"_ctv;
+        pushed.clear();
+        suite.expect(mothershipRolloutACMEAccountContact(openRollout, unreferenced, results, configureAll, &rolloutFailure) &&
+                         results.empty() && pushed.empty(),
+                     "acme_account_rollout_without_references_is_noop");
+        std::error_code rolloutCleanup;
+        std::filesystem::remove_all(std::string(reinterpret_cast<const char *>(rolloutPath.data()), rolloutPath.size()), rolloutCleanup);
+      }
+      suite.expect(registry.removeCluster(referenced.name, &failure), "acme_account_reference_cluster_removed");
+    }
+
     MothershipProdigyCluster topologyOwner = remoteCreated;
     topologyOwner.name = "topology-owner"_ctv;
     topologyOwner.topology.version = 7;
@@ -2612,7 +2827,7 @@ int main(int argc, char** argv)
 
   {
     constexpr auto v8Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=8\n\n"_ctv;
-    constexpr auto v10Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=10\n\n"_ctv;
+    constexpr auto v11Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=11\n\n"_ctv;
     String encoded = {};
     String failure = {};
     {
@@ -2620,9 +2835,9 @@ int main(int argc, char** argv)
       suite.expect(database.read("clusters"_ctv, remoteVultrBGP.name, encoded, &failure),
                    "provider_managed_bgp_v8_record_read");
     }
-    const bool hasV10Header = encoded.size() >= v10Header.size() &&
-        std::memcmp(encoded.data(), v10Header.data(), v10Header.size()) == 0;
-    suite.expect(hasV10Header, "provider_managed_bgp_v10_header");
+    const bool hasV11Header = encoded.size() >= v11Header.size() &&
+        std::memcmp(encoded.data(), v11Header.data(), v11Header.size()) == 0;
+    suite.expect(hasV11Header, "provider_managed_bgp_v11_header");
 
     MothershipProdigyCluster loaded = {};
     suite.expect(MothershipClusterRegistry(dbPath).getCluster(remoteVultrBGP.name, loaded, &failure) &&
@@ -2819,9 +3034,9 @@ int main(int argc, char** argv)
       TidesDB database(spareDbPath);
       suite.expect(database.read("clusters"_ctv, spare.name, encoded, &failure), "test_spare_v6_record_read");
     }
-    constexpr auto v10Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=10\n\n"_ctv;
-    const bool hasV10Header = encoded.size() >= v10Header.size() && std::memcmp(encoded.data(), v10Header.data(), v10Header.size()) == 0;
-    suite.expect(hasV10Header, "test_spare_v10_header");
+    constexpr auto v11Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=11\n\n"_ctv;
+    const bool hasV11Header = encoded.size() >= v11Header.size() && std::memcmp(encoded.data(), v11Header.data(), v11Header.size()) == 0;
+    suite.expect(hasV11Header, "test_spare_v11_header");
     MothershipProdigyCluster loadedSpare = {};
     suite.expect(MothershipClusterRegistry(spareDbPath).getCluster(spare.name, loadedSpare, &failure) && equalClusters(storedSpare, loadedSpare), "test_spare_v6_roundtrip");
     suite.expect(loadedSpare.bgpAuthorizedOriginPrefixes.empty(), "test_spare_v6_defaults_empty_bgp_origin_policy");
@@ -2894,10 +3109,10 @@ int main(int argc, char** argv)
     }
     constexpr auto v5Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=5\n\n"_ctv;
     constexpr auto v4Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=4\n\n"_ctv;
-    constexpr auto v10Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=10\n\n"_ctv;
-    bool hasV10Header = encodedOriginal.size() >= v10Header.size() &&
-                        std::memcmp(encodedOriginal.data(), v10Header.data(), v10Header.size()) == 0;
-    suite.expect(hasV10Header, "tls_profile_migrates_to_v10_record_header");
+    constexpr auto v11Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=11\n\n"_ctv;
+    bool hasV11Header = encodedOriginal.size() >= v11Header.size() &&
+                        std::memcmp(encodedOriginal.data(), v11Header.data(), v11Header.size()) == 0;
+    suite.expect(hasV11Header, "tls_profile_migrates_to_v11_record_header");
 
     MothershipProdigyClusterRecordV5 aegisRecord = {};
     aegisRecord.cluster = storedLocalAdopted;

@@ -304,6 +304,10 @@ public:
   MothershipClusterProvider dnsProvider = MothershipClusterProvider::unknown;
   String dnsProviderCredentialName;
   ProdigyACMEConfig acme;
+  // Name of the Mothership-owned ACME account `acme` was resolved from.  Empty
+  // for clusters configured with a legacy inline contact.  Persisted only by
+  // the versioned registry wrapper, outside the base cluster codec below.
+  String acmeAccountName;
   MothershipProdigyClusterAwsConfig aws;
   MothershipProdigyClusterGcpConfig gcp;
   MothershipProdigyClusterAzureConfig azure;

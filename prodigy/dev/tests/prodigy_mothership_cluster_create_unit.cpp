@@ -1,4 +1,5 @@
 #include <prodigy/mothership/mothership.cluster.create.h>
+#include <prodigy/mothership/mothership.acme.account.types.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <services/debug.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
@@ -1146,6 +1147,61 @@ int main(void)
     AddMachines bootstrapRequest = {};
     suite.expect(mothershipBuildClusterBootstrapRequest(cluster, bootstrapRequest, &failure), "cluster_acme_bootstrap_request_builds");
     suite.expect(bootstrapRequest.acme == cluster.acme, "cluster_acme_bootstrap_request_carries_acme");
+  }
+
+  {
+    // A cluster that references a named Mothership ACME account carries the
+    // resolved contact to its Brains; the reference itself stays in Mothership
+    // so the BrainConfig wire shape is unchanged.
+    MothershipACMEAccount account = {};
+    account.name = "letsencrypt-ops"_ctv;
+    account.accountEmail = "ops@example.com"_ctv;
+    account.termsAgreed = true;
+
+    MothershipProdigyCluster cluster = {};
+    cluster.name = "dns-account"_ctv;
+    cluster.clusterUUID = 0xD502;
+    cluster.deploymentMode = MothershipClusterDeploymentMode::local;
+    cluster.controls.push_back(makeUnixControl("/run/prodigy/control.sock"_ctv));
+    cluster.dnsProvider = MothershipClusterProvider::gcpCloudDNS;
+    cluster.dnsProviderCredentialName = "gcp-dns"_ctv;
+    cluster.acmeAccountName = account.name;
+    String failure = {};
+    suite.expect(mothershipResolveClusterACMEAccount(cluster, false, account, &failure), "cluster_acme_account_resolves");
+    cluster.acme.certbotInstall = "bundle"_ctv;
+    cluster.acme.certbotPath = "/opt/prodigy/certbot/bin/certbot"_ctv;
+    cluster.acme.certbotVersion = "5.6.0"_ctv;
+
+    MothershipProviderCredential dnsCredential = {};
+    dnsCredential.name = "gcp-dns"_ctv;
+    dnsCredential.provider = MothershipClusterProvider::gcpCloudDNS;
+    dnsCredential.material = "gcp-bearer"_ctv;
+    dnsCredential.allowPropagateToProdigy = true;
+    dnsCredential.metadata["project"_ctv] = "prod-project"_ctv;
+
+    BrainConfig config = {};
+    suite.expect(mothershipBuildClusterBrainConfig(cluster, nullptr, config, &failure, &dnsCredential) &&
+                     config.acme.accountEmail.equal("ops@example.com"_ctv) && config.acme.termsAgreed &&
+                     config.acme.certbotPath.equal("/opt/prodigy/certbot/bin/certbot"_ctv),
+                 "cluster_acme_account_brain_config_carries_resolved_email");
+
+    MothershipProdigyCluster inlineCluster = cluster;
+    inlineCluster.acmeAccountName.clear();
+    BrainConfig inlineConfig = {};
+    String referencedBytes = {}, inlineBytes = {};
+    suite.expect(mothershipBuildClusterBrainConfig(inlineCluster, nullptr, inlineConfig, &failure, &dnsCredential), "cluster_acme_inline_brain_config_builds");
+    BitseryEngine::serialize(referencedBytes, config);
+    BitseryEngine::serialize(inlineBytes, inlineConfig);
+    suite.expect(referencedBytes.equals(inlineBytes), "cluster_acme_account_brain_config_wire_shape_unchanged");
+
+    MothershipACMEAccount changed = account;
+    changed.accountEmail = "security@example.com"_ctv;
+    mothershipApplyACMEAccountContact(changed, cluster.acme);
+    BrainConfig changedConfig = {};
+    suite.expect(mothershipBuildClusterBrainConfig(cluster, nullptr, changedConfig, &failure, &dnsCredential) &&
+                     changedConfig.acme.accountEmail.equal("security@example.com"_ctv) &&
+                     changedConfig.acme.certbotVersion.equal("5.6.0"_ctv),
+                 "cluster_acme_account_brain_config_carries_updated_email");
   }
 
   {
