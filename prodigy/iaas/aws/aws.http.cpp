@@ -12,7 +12,8 @@
 
 void AwsCredentialMaterial::secureReset(String& value)
 {
-  if (value.data() != nullptr && value.reservedBytes() > 0)
+  // Only owned heap/mmap storage may be scrubbed: a literal-backed view lives in .rodata.
+  if (value.ownsMemory() && value.data() != nullptr && value.reservedBytes() > 0)
   {
     OPENSSL_cleanse(value.data(), size_t(value.reservedBytes()));
   }

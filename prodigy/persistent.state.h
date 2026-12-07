@@ -2593,7 +2593,8 @@ static inline void prodigyBuildPersistentSecretRecordKey(const char *baseKey, ui
 
 static inline void prodigyClearPersistentSecretString(String& value)
 {
-  if (value.isInvariant())
+  // Borrowed views (mutable or read-only literal) are not ours to scrub; isInvariant() misses readOnly.
+  if (!value.ownsMemory())
   {
     value.reset();
     return;

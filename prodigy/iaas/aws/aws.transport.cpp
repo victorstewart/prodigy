@@ -252,7 +252,7 @@ AwsMetadataSession::~AwsMetadataSession()
 
 void AwsMetadataSession::reset(void)
 {
-  if (!token.isInvariant() && token.data() != nullptr && token.reservedBytes() > 0)
+  if (token.ownsMemory() && token.data() != nullptr && token.reservedBytes() > 0)
   {
     OPENSSL_cleanse(token.data(), size_t(token.reservedBytes()));
   }

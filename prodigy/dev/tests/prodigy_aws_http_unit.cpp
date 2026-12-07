@@ -245,6 +245,18 @@ int main(void)
   }
 
   {
+    // A literal-backed String borrows .rodata; scrubbing it must be skipped, not attempted.
+    String literal = "AKIDEXAMPLE"_ctv;
+    AwsCredentialMaterial::secureReset(literal);
+    suite.expect(literal.empty(), "aws_credential_secure_reset_skips_literal_view");
+    String owned;
+    owned.assign("owned-secret-bytes"_ctv);
+    suite.expect(owned.ownsMemory(), "aws_credential_secure_reset_owned_fixture_owns_memory");
+    AwsCredentialMaterial::secureReset(owned);
+    suite.expect(owned.empty(), "aws_credential_secure_reset_clears_owned_string");
+  }
+
+  {
     AwsCredentialMaterial credential = exampleCredential();
     suite.expect(credential.assign("AKIDEXAMPLE"_ctv,
                                    "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"_ctv,

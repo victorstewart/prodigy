@@ -453,6 +453,20 @@ static bool persistentMapProbeContains(const PersistentMapSerializationProbe& pr
   return it != probe.values.end() && it->second.payload == payload;
 }
 
+static void testClearPersistentSecretStringSkipsBorrowedViews(TestSuite& suite)
+{
+  // A literal-backed String borrows .rodata; scrubbing it would fault.
+  String literal = "literal-secret"_ctv;
+  suite.expect(!literal.ownsMemory(), "clear_persistent_secret_literal_fixture_is_borrowed");
+  prodigyClearPersistentSecretString(literal);
+  suite.expect(literal.empty(), "clear_persistent_secret_skips_literal_view");
+
+  String owned;
+  owned.assign("owned-secret"_ctv);
+  prodigyClearPersistentSecretString(owned);
+  suite.expect(owned.empty(), "clear_persistent_secret_clears_owned_string");
+}
+
 static void testPersistentMapDirectionalSerialization(TestSuite& suite)
 {
   PersistentMapSerializationProbe first = {};
@@ -1726,6 +1740,7 @@ int main(void)
   testMasterAuthorityRuntimeStateRecoveryCodec(suite);
   testMasterAuthorityRuntimeCousinRouteCodec(suite);
   testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(suite);
+  testClearPersistentSecretStringSkipsBorrowedViews(suite);
   testPersistentMapDirectionalSerialization(suite);
   testFailedDeploymentRecordCompatibilityAndRoundtrip(suite);
   testPersistentBrainSnapshotLargeMetricSampleRoundtrip(suite);
