@@ -827,46 +827,73 @@ int main(void)
   String installedBundleSHA256Path = {};
   prodigyResolveBundleSHA256Path(installedBundlePath, installedBundleSHA256Path);
 
-  {
+  // An upgrade runs only as planUpgrade followed by updateProdigy under the
+  // same canonical operationID. Both commands must refuse an unusable bundle
+  // before they read admission state or contact any control plane.
+  const std::string upgradeOperationID = "0x5eed";
+  const std::string upgradeBundleInput(fallbackBundleInputPath.c_str());
+  auto expectUpgradeFlowRejectsBundle = [&](const char *label, const char *updatePrefix, const char *reason) -> void {
     ScopedEnvVar homeOverride("HOME", bundleTestHome);
     ScopedEnvVar xdgOverride("XDG_DATA_HOME", ""_ctv);
+    auto check = [&](bool condition, const char *command, const char *what) -> void {
+      const std::string name = std::string(command) + "_" + label + "_" + what;
+      suite.expect(condition, name.c_str());
+    };
 
-    String missingBundleOutput = {};
-    int missingBundleExitCode = -1;
-    bool ranMissingBundle = runMothershipCommand(
-        mothershipBinary,
-        dbRoot,
-        {"updateProdigy", "local", std::string(fallbackBundleInputPath.c_str())},
-        missingBundleOutput,
-        missingBundleExitCode);
-    suite.expect(ranMissingBundle, "run_update_prodigy_missing_bundle");
-    suite.expect(missingBundleExitCode == EXIT_FAILURE, "update_prodigy_missing_bundle_exit_failure");
-    suite.expect(stringContains(missingBundleOutput, "updateProdigy failed to resolve bundle"), "update_prodigy_missing_bundle_reports_resolution_failure");
-    suite.expect(stringContains(missingBundleOutput, "installed prodigy bundle artifact is not readable"), "update_prodigy_missing_bundle_reports_missing_bundle");
+    String planOutput = {};
+    int planExitCode = -1;
+    const bool ranPlan = runMothershipCommand(mothershipBinary, dbRoot,
+        {"planUpgrade", "local", upgradeBundleInput, upgradeBundleInput, upgradeOperationID}, planOutput, planExitCode);
+    check(ranPlan, "plan_upgrade", "ran");
+    check(planExitCode == EXIT_FAILURE, "plan_upgrade", "exit_failure");
+    check(stringContains(planOutput, "planUpgrade success=0 failure="), "plan_upgrade", "reports_failure");
+    check(stringContains(planOutput, reason), "plan_upgrade", "reason");
+    if (!ranPlan || !stringContains(planOutput, reason)) writeFailureDetail(label, planOutput);
+
+    String updateOutput = {};
+    int updateExitCode = -1;
+    const bool ranUpdate = runMothershipCommand(mothershipBinary, dbRoot,
+        {"updateProdigy", "local", upgradeBundleInput, upgradeOperationID}, updateOutput, updateExitCode);
+    check(ranUpdate, "update_prodigy", "ran");
+    check(updateExitCode == EXIT_FAILURE, "update_prodigy", "exit_failure");
+    check(stringContains(updateOutput, updatePrefix), "update_prodigy", "reports_rejection");
+    check(stringContains(updateOutput, reason), "update_prodigy", "reason");
+    check(!stringContains(updateOutput, "upgrade admission"), "update_prodigy", "rejects_before_admission");
+    if (!ranUpdate || !stringContains(updateOutput, reason)) writeFailureDetail(label, updateOutput);
+  };
+
+  {
+    // The operationID is mandatory and canonical for both commands.
+    ScopedEnvVar homeOverride("HOME", bundleTestHome);
+    ScopedEnvVar xdgOverride("XDG_DATA_HOME", ""_ctv);
+    String output = {};
+    int exitCode = -1;
+    suite.expect(runMothershipCommand(mothershipBinary, dbRoot, {"updateProdigy", "local", upgradeBundleInput}, output, exitCode),
+                 "run_update_prodigy_without_operation_id");
+    suite.expect(exitCode == EXIT_FAILURE && stringContains(output, "usage: updateProdigy") &&
+                     stringContains(output, "[operationID canonical hex]"),
+                 "update_prodigy_without_operation_id_reports_usage");
+    suite.expect(runMothershipCommand(mothershipBinary, dbRoot, {"updateProdigy", "local", upgradeBundleInput, "0x05eed"}, output, exitCode),
+                 "run_update_prodigy_noncanonical_operation_id");
+    suite.expect(exitCode == EXIT_FAILURE && stringContains(output, "canonical nonzero operationID"),
+                 "update_prodigy_noncanonical_operation_id_rejected");
+    suite.expect(runMothershipCommand(mothershipBinary, dbRoot,
+                     {"planUpgrade", "local", upgradeBundleInput, upgradeBundleInput, "0x0"}, output, exitCode),
+                 "run_plan_upgrade_zero_operation_id");
+    suite.expect(exitCode == EXIT_FAILURE && stringContains(output, "operationID must be canonical nonzero hex"),
+                 "plan_upgrade_zero_operation_id_rejected");
   }
+
+  expectUpgradeFlowRejectsBundle("missing_bundle", "updateProdigy failed to resolve bundle",
+                                 "installed prodigy bundle artifact is not readable");
 
   std::filesystem::copy_file(
       std::filesystem::path(bundleSourcePath.c_str()),
       std::filesystem::path(installedBundlePath.c_str()),
       std::filesystem::copy_options::overwrite_existing);
 
-  {
-    ScopedEnvVar homeOverride("HOME", bundleTestHome);
-    ScopedEnvVar xdgOverride("XDG_DATA_HOME", ""_ctv);
-
-    String missingSHAOutput = {};
-    int missingSHAExitCode = -1;
-    bool ranMissingSHA = runMothershipCommand(
-        mothershipBinary,
-        dbRoot,
-        {"updateProdigy", "local", std::string(fallbackBundleInputPath.c_str())},
-        missingSHAOutput,
-        missingSHAExitCode);
-    suite.expect(ranMissingSHA, "run_update_prodigy_missing_sha256_sidecar");
-    suite.expect(missingSHAExitCode == EXIT_FAILURE, "update_prodigy_missing_sha256_sidecar_exit_failure");
-    suite.expect(stringContains(missingSHAOutput, "updateProdigy rejected bundle"), "update_prodigy_missing_sha256_sidecar_reports_rejection");
-    suite.expect(stringContains(missingSHAOutput, "bundle sha256 sidecar is not readable"), "update_prodigy_missing_sha256_sidecar_reason");
-  }
+  expectUpgradeFlowRejectsBundle("missing_sha256_sidecar", "updateProdigy rejected bundle",
+                                 "bundle sha256 sidecar is not readable");
 
   String correctBundleDigest = {};
   String bundleDigestFailure = {};
@@ -877,23 +904,8 @@ int main(void)
   mismatchedDigest[0] = mismatchedDigest[0] == '0' ? '1' : '0';
   suite.expect(writeFileText(installedBundleSHA256Path, mismatchedDigest), "write_update_prodigy_mismatched_sha256_sidecar");
 
-  {
-    ScopedEnvVar homeOverride("HOME", bundleTestHome);
-    ScopedEnvVar xdgOverride("XDG_DATA_HOME", ""_ctv);
-
-    String mismatchOutput = {};
-    int mismatchExitCode = -1;
-    bool ranMismatch = runMothershipCommand(
-        mothershipBinary,
-        dbRoot,
-        {"updateProdigy", "local", std::string(fallbackBundleInputPath.c_str())},
-        mismatchOutput,
-        mismatchExitCode);
-    suite.expect(ranMismatch, "run_update_prodigy_mismatched_sha256_sidecar");
-    suite.expect(mismatchExitCode == EXIT_FAILURE, "update_prodigy_mismatched_sha256_sidecar_exit_failure");
-    suite.expect(stringContains(mismatchOutput, "updateProdigy rejected bundle"), "update_prodigy_mismatched_sha256_sidecar_reports_rejection");
-    suite.expect(stringContains(mismatchOutput, "bundle sha256 mismatch"), "update_prodigy_mismatched_sha256_sidecar_reason");
-  }
+  expectUpgradeFlowRejectsBundle("mismatched_sha256_sidecar", "updateProdigy rejected bundle",
+                                 "bundle sha256 mismatch");
 
   std::filesystem::copy_file(
       std::filesystem::path(bundleSourceSHA256Path.c_str()),
