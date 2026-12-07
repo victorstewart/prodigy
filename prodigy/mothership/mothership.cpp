@@ -41,6 +41,7 @@
 #include <prodigy/iaas/runtime/runtime.h>
 #include <prodigy/ingress.validation.h>
 #include <prodigy/persistent.state.h>
+#include <prodigy/startup.inputs.h>
 #include <prodigy/remote.bootstrap.h>
 #include <prodigy/routable.address.helpers.h>
 #include <prodigy/wire.h>
@@ -3242,8 +3243,8 @@ static bool mothershipReadProcBootJSONControlSocketPath(uint32_t pid, String& co
     return false;
   }
 
-  String bootJSON = {};
-  if (mothershipReadProcFile(bootJSONPath, bootJSON) == false)
+  String bootJSON = {}, readFailure = {};
+  if (prodigyReadPrivateInputFile(bootJSONPath, bootJSON, readFailure) == false)
   {
     return false;
   }

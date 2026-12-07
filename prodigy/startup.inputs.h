@@ -1,6 +1,10 @@
 #pragma once
 
+#include <cerrno>
 #include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <networking/includes.h>
 
@@ -63,5 +67,94 @@ static inline bool prodigyParseStartupArguments(int argc, char *argv[], ProdigyS
     }
   }
 
+  return true;
+}
+
+constexpr uint64_t prodigyPrivateInputFileMaximumBytes = 1024ULL * 1024ULL;
+
+// Reads a boot or transport TLS input. The file must be a regular file (never
+// a symlink, FIFO, or device) owned by this user that no other user can
+// rewrite, and no larger than 1 MiB.
+static inline bool prodigyReadPrivateInputFile(const String& path, String& content, String& failure)
+{
+  content.clear();
+  failure.clear();
+
+  String pathText = {};
+  pathText.assign(path);
+  int fd = ::open(pathText.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
+  if (fd < 0)
+  {
+    failure.snprintf<"failed to open {} errno={itoa}"_ctv>(path, uint64_t(errno));
+    return false;
+  }
+
+  struct stat status = {};
+  if (::fstat(fd, &status) != 0)
+  {
+    failure.snprintf<"failed to inspect {} errno={itoa}"_ctv>(path, uint64_t(errno));
+    ::close(fd);
+    return false;
+  }
+
+  if (S_ISREG(status.st_mode) == false)
+  {
+    failure.snprintf<"{} must be a regular file"_ctv>(path);
+    ::close(fd);
+    return false;
+  }
+
+  if (status.st_uid != ::geteuid())
+  {
+    failure.snprintf<"{} must be owned by the current user"_ctv>(path);
+    ::close(fd);
+    return false;
+  }
+
+  if ((status.st_mode & (S_IWGRP | S_IWOTH)) != 0)
+  {
+    failure.snprintf<"{} must not be group or world writable"_ctv>(path);
+    ::close(fd);
+    return false;
+  }
+
+  if (status.st_size < 0 || uint64_t(status.st_size) > prodigyPrivateInputFileMaximumBytes)
+  {
+    failure.snprintf<"{} exceeds the 1 MiB input limit"_ctv>(path);
+    ::close(fd);
+    return false;
+  }
+
+  char buffer[4096] = {};
+  for (;;)
+  {
+    ssize_t readBytes = ::read(fd, buffer, sizeof(buffer));
+    if (readBytes < 0 && errno == EINTR)
+    {
+      continue;
+    }
+    if (readBytes < 0)
+    {
+      failure.snprintf<"failed to read {} errno={itoa}"_ctv>(path, uint64_t(errno));
+      ::close(fd);
+      content.clear();
+      return false;
+    }
+    if (readBytes == 0)
+    {
+      break;
+    }
+    // The file may grow after fstat; the limit applies to what is read.
+    if (content.size() + uint64_t(readBytes) > prodigyPrivateInputFileMaximumBytes)
+    {
+      failure.snprintf<"{} exceeds the 1 MiB input limit"_ctv>(path);
+      ::close(fd);
+      content.clear();
+      return false;
+    }
+    content.append(reinterpret_cast<const uint8_t *>(buffer), uint64_t(readBytes));
+  }
+
+  ::close(fd);
   return true;
 }

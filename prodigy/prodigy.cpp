@@ -78,47 +78,6 @@ static void prodigyRuntimeTrace(const char *format, Args&&...args)
   basics_log(format, std::forward<Args>(args)...);
 }
 
-static bool prodigyReadTextFile(const String& path, String& content, String& failure)
-{
-  content.clear();
-  failure.clear();
-
-  String pathText = {};
-  pathText.assign(path);
-  FILE *file = std::fopen(pathText.c_str(), "rb");
-  if (file == nullptr)
-  {
-    failure.snprintf<"failed to open {}"_ctv>(path);
-    return false;
-  }
-
-  char buffer[4096] = {};
-  while (true)
-  {
-    size_t readBytes = std::fread(buffer, 1, sizeof(buffer), file);
-    if (readBytes > 0)
-    {
-      content.append(reinterpret_cast<const uint8_t *>(buffer), uint64_t(readBytes));
-    }
-
-    if (readBytes < sizeof(buffer))
-    {
-      if (std::ferror(file) != 0)
-      {
-        std::fclose(file);
-        content.clear();
-        failure.snprintf<"failed to read {}"_ctv>(path);
-        return false;
-      }
-
-      break;
-    }
-  }
-
-  std::fclose(file);
-  return true;
-}
-
 static bool prodigyEnforceDevHostNetnsIsolation(String& failure)
 {
   failure.clear();
@@ -588,12 +547,10 @@ static bool loadOrUpdateLocalBrainState(const String& transportTLSJSONPath, Stri
   if (transportTLSJSONPath.size() > 0)
   {
     String json = {};
-    String ownedTransportTLSJSONPath = {};
-    ownedTransportTLSJSONPath.assign(transportTLSJSONPath);
-    Filesystem::openReadAtClose(-1, ownedTransportTLSJSONPath, json);
-    if (json.size() == 0)
+    String readFailure = {};
+    if (prodigyReadPrivateInputFile(transportTLSJSONPath, json, readFailure) == false || json.size() == 0)
     {
-      failure.snprintf<"failed to read transport tls json path {}"_ctv>(transportTLSJSONPath);
+      failure.snprintf<"failed to read transport tls json path {}: {}"_ctv>(transportTLSJSONPath, readFailure);
       return false;
     }
 
@@ -2292,7 +2249,7 @@ int main(int argc, char *argv[])
     return EXIT_FAILURE;
   }
 
-  if (bootJSONPath.size() > 0 && prodigyReadTextFile(bootJSONPath, bootJSON, failure) == false)
+  if (bootJSONPath.size() > 0 && prodigyReadPrivateInputFile(bootJSONPath, bootJSON, failure) == false)
   {
     std::fprintf(stderr, "failed to load prodigy boot json file: %s\n", failure.c_str());
     return EXIT_FAILURE;
