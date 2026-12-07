@@ -1930,12 +1930,11 @@ impl RegistryHttpClient {
             ),
             MAX_OCI_MANIFEST_BYTES,
         )?;
-        if response
-            .digest
-            .as_deref()
-            .is_some_and(|digest| sha256_prefixed(&response.bytes) != digest)
-        {
-            bail!("registry manifest digest verification failed");
+        if let Some(digest) = response.digest.as_deref() {
+            validate_oci_sha256_digest(digest)?;
+            if sha256_prefixed(&response.bytes) != digest {
+                bail!("registry manifest digest verification failed");
+            }
         }
         maybe_inject_test_fault("remote-manifest-fetch");
         Ok(response)
@@ -1948,6 +1947,7 @@ impl RegistryHttpClient {
         declared_size: Option<u64>,
         maximum_bytes: u64,
     ) -> Result<Vec<u8>> {
+        validate_oci_sha256_digest(digest)?;
         if declared_size.is_some_and(|size| size > maximum_bytes) {
             bail!("registry blob exceeds its declared byte limit");
         }
@@ -2171,6 +2171,7 @@ fn resolve_remote_image(
                 bail!("unsupported manifest descriptor media type {media_type}");
             }
         }
+        validate_oci_sha256_digest(&selected.digest)?;
         let child_response = client.fetch_manifest(&repository, &selected.digest)?;
         let child_digest = verify_manifest_digest(
             &child_response.bytes,
@@ -2208,6 +2209,10 @@ fn resolve_remote_manifest(
     arch: Architecture,
 ) -> Result<ResolvedRemoteImage> {
     let manifest: OciManifest = serde_json::from_slice(manifest_bytes)?;
+    validate_oci_sha256_digest(&manifest.config.digest)?;
+    for layer in &manifest.layers {
+        validate_oci_sha256_digest(&layer.digest)?;
+    }
     let config_bytes = client.fetch_blob(
         repository,
         &manifest.config.digest,
@@ -2232,6 +2237,7 @@ fn parse_remote_image_reference(image: &str) -> Result<ParsedRemoteImage> {
         if repository.is_empty() || digest.is_empty() {
             bail!("remote image reference is invalid: {image}");
         }
+        validate_oci_sha256_digest(digest)?;
         return Ok(ParsedRemoteImage {
             repository: repository.to_string(),
             reference: digest.to_string(),
@@ -2389,6 +2395,22 @@ fn sha256_prefixed(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
+// Every digest Discombobulator puts into a registry URL, a cache path or a
+// comparison must be the canonical OCI sha256 form.  Other algorithms,
+// uppercase hex and anything carrying URL or path syntax fail closed here.
+fn validate_oci_sha256_digest(digest: &str) -> Result<()> {
+    let canonical = digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    });
+    if canonical == false {
+        bail!("OCI digest must use canonical sha256 form: {digest:?}");
+    }
+    Ok(())
+}
+
 fn reference_digest(reference: &str) -> Option<&str> {
     reference.contains(':').then_some(reference)
 }
@@ -2405,9 +2427,8 @@ fn verify_manifest_digest(
     let actual = sha256_prefixed(bytes);
     for (label, digest) in [("referenced", expected), ("advertised", advertised)] {
         let Some(digest) = digest else { continue };
-        if digest.starts_with("sha256:") == false {
-            bail!("unsupported {label} manifest digest algorithm {digest}");
-        }
+        validate_oci_sha256_digest(digest)
+            .with_context(|| format!("unsupported {label} manifest digest"))?;
         if digest != actual {
             bail!("{label} manifest digest {digest} does not match received manifest {actual}");
         }
@@ -2474,6 +2495,33 @@ mod manifest_digest_tests {
     fn only_digest_references_pin_manifest_bytes() {
         assert_eq!(reference_digest("sha256:abc"), Some("sha256:abc"));
         assert_eq!(reference_digest("latest"), None);
+    }
+
+    #[test]
+    fn oci_digests_must_be_canonical_sha256() {
+        let valid = format!("sha256:{}", "0123456789abcdef".repeat(4));
+        validate_oci_sha256_digest(&valid).unwrap();
+        for invalid in [
+            String::new(),
+            "sha256:".to_string(),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}", "0".repeat(63)),
+            format!("sha256:{}", "0".repeat(65)),
+            format!("sha512:{}", "0".repeat(128)),
+            format!("SHA256:{}", "0".repeat(64)),
+            format!("sha256:{}/../x", "0".repeat(60)),
+            format!("sha256:{}?x", "0".repeat(63)),
+            format!(" sha256:{}", "0".repeat(64)),
+        ] {
+            assert!(
+                validate_oci_sha256_digest(&invalid).is_err(),
+                "{invalid:?} was accepted"
+            );
+        }
+        let uppercase = format!("sha256:{}", "AB".repeat(32));
+        assert!(verify_manifest_digest(b"{}", Some(&uppercase), None).is_err());
+        assert!(parse_remote_image_reference(&format!("sample@{uppercase}")).is_err());
+        assert!(parse_remote_image_reference(&format!("sample@{valid}")).is_ok());
     }
 }
 

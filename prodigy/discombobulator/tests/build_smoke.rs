@@ -1994,6 +1994,105 @@ fn remote_fetch_rejects_oversized_declared_layer_before_download() {
     assert_eq!(registry.request_count(), 2, "oversized layer was requested");
 }
 
+fn registry_version_from_manifest(
+    manifest_json: String,
+    blobs: BTreeMap<String, Vec<u8>>,
+) -> RegistryImageVersion {
+    let manifest_json = manifest_json.into_bytes();
+    RegistryImageVersion {
+        manifest_digest: sha256_prefixed(&manifest_json),
+        manifest_json,
+        manifest_media_type: "application/vnd.oci.image.manifest.v1+json",
+        blobs,
+    }
+}
+
+fn amd64_config_blob() -> (String, Vec<u8>) {
+    let config =
+        br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#
+            .to_vec();
+    (sha256_prefixed(&config), config)
+}
+
+#[test]
+fn remote_fetch_rejects_noncanonical_oci_digests_before_requesting_them() {
+    let (config_digest, config) = amd64_config_blob();
+    let manifest_json = format!(
+        r#"{{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.manifest.v1+json",
+  "config": {{
+    "mediaType": "application/vnd.oci.image.config.v1+json",
+    "digest": "{config_digest}",
+    "size": {}
+  }},
+  "layers": [{{
+    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+    "digest": "sha256:{}/../../manifests/latest",
+    "size": 16
+  }}]
+}}"#,
+        config.len(),
+        "0".repeat(48)
+    );
+    let registry = FakeRegistry::with_versions(BTreeMap::from([(
+        1,
+        registry_version_from_manifest(manifest_json, BTreeMap::from([(config_digest, config)])),
+    )]));
+    let project = tempfile::tempdir().unwrap();
+    add_named_remote(project.path(), "fixture", &registry.host());
+
+    let result = remote_fetch(project.path(), "fixture", "sample:latest", "x86_64");
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("OCI digest must use canonical sha256 form"),
+        "{error}"
+    );
+    assert_eq!(registry.request_count(), 1, "a blob was requested");
+
+    for pinned in [
+        format!("sample@sha256:{}", "AB".repeat(32)),
+        format!("sample@sha512:{}", "0".repeat(128)),
+        format!("sample@sha256:{}/../../blobs/x", "0".repeat(48)),
+    ] {
+        let result = remote_fetch(project.path(), "fixture", &pinned, "x86_64");
+        assert!(!result.status.success(), "{pinned} was accepted");
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("OCI digest must use canonical sha256 form"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        registry.request_count(),
+        1,
+        "a malformed pin reached the registry"
+    );
+    assert_eq!(count_cached_import_roots(project.path(), "x86_64"), 0);
+}
+
+#[test]
+fn remote_fetch_imports_a_canonical_digest_pinned_reference() {
+    let version = build_registry_image("pinned\n", "amd64");
+    let pinned = format!("sample@{}", version.manifest_digest);
+    let registry = FakeRegistry::with_versions(BTreeMap::from([(1, version)]));
+    let project = tempfile::tempdir().unwrap();
+    add_named_remote(project.path(), "fixture", &registry.host());
+
+    let output = remote_fetch(project.path(), "fixture", &pinned, "x86_64");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let root = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    assert_eq!(
+        fs::read_to_string(root.join("app/hello")).unwrap(),
+        "pinned\n"
+    );
+}
+
 #[test]
 fn remote_fetch_private_registry_uses_docker_config_basic_auth() {
     let registry = FakeRegistry::with_basic_auth("builder", "s3cret");
@@ -5870,6 +5969,29 @@ fn serve_registry_request(
                 Some(&version.manifest_digest),
                 &version.manifest_json,
             );
+        }
+        _ if path.starts_with("/v2/sample/manifests/sha256:") => {
+            let digest = path.trim_start_matches("/v2/sample/manifests/");
+            if digest == version.manifest_digest {
+                write_http_response(
+                    stream,
+                    200,
+                    version.manifest_media_type,
+                    Some(&version.manifest_digest),
+                    &version.manifest_json,
+                );
+            } else if let Some(child) = version.blobs.get(digest) {
+                // Index children are stored beside the blobs, keyed by digest.
+                write_http_response(
+                    stream,
+                    200,
+                    "application/vnd.oci.image.manifest.v1+json",
+                    Some(digest),
+                    child,
+                );
+            } else {
+                write_http_response(stream, 404, "text/plain", None, b"missing manifest");
+            }
         }
         _ if path.starts_with("/v2/sample/blobs/") => {
             let digest = path.trim_start_matches("/v2/sample/blobs/");
