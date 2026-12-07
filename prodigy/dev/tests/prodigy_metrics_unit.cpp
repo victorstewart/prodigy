@@ -415,6 +415,34 @@ int main(void)
                  "metric_snapshot_1_6m_samples_thirty_capture_append_p95_under_10ms");
   }
 
+  {
+    // Snapshots arrive grouped per container. Replaying them in that order
+    // must not stamp an older container's history with a newer timestamp in
+    // the fleet ring, or lookback windows would include stale samples.
+    Vector<ProdigyMetricSample> snapshot;
+    auto add = [&](uint128_t container, int64_t ms, float value) {
+      ProdigyMetricSample sample = {};
+      sample.ms = ms;
+      sample.deploymentID = deploymentID;
+      sample.containerUUID = container;
+      sample.metricKey = metricKey;
+      sample.value = value;
+      snapshot.push_back(sample);
+    };
+    add(containerA, 1'000, 1.0f);
+    add(containerA, 9'000, 9.0f);
+    add(containerB, 2'000, 2.0f);
+
+    MetricsStore restored;
+    restored.importSamples(snapshot);
+    Vector<float> recent;
+    restored.collectValues(deploymentID, nullptr, metricKey, 10'000, 2'000, true, recent); // cutoff = 8'000
+    suite.expect(recent.size() == 1 && recent[0] == 9.0f, "import_samples_preserves_fleet_timestamps_across_containers");
+    Vector<float> containerBRecent;
+    restored.collectValues(deploymentID, &containerB, metricKey, 10'000, 2'000, false, containerBRecent);
+    suite.expect(containerBRecent.size() == 0, "import_samples_preserves_container_timestamps");
+  }
+
   if (suite.failed != 0)
   {
     basics_log("METRICS_UNIT_FAIL failed=%d\n", suite.failed);

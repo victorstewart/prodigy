@@ -31,6 +31,21 @@ static inline uint32_t prodigyStaticPlacementMaximum(uint32_t replicas, float ra
   return static_cast<uint32_t>(std::max(1.0, std::min(allowed, static_cast<double>(UINT32_MAX))));
 }
 
+// Remaining concentration budget once `used` replicas already occupy a
+// machine or rack. A target that shrank below existing placements leaves the
+// host over its limit; that must clamp to zero rather than wrap.
+static inline uint32_t prodigyRemainingPlacementBudget(uint32_t limit, uint32_t used)
+{
+  return used >= limit ? 0U : limit - used;
+}
+
+// A placement may use no more than the request, the rack budget, and the
+// machine budget; each bound applies independently.
+static inline uint32_t prodigyClampPlacementBudget(uint32_t nToFit, uint32_t rackBudget, uint32_t machineBudget)
+{
+  return std::min({nToFit, rackBudget, machineBudget});
+}
+
 static inline bool prodigyStatelessWormholePlacementAdmissionFeasible(
     const DeploymentPlan& plan,
     uint32_t steadyTarget,
@@ -2025,6 +2040,10 @@ private:
         }
       }
 
+      // A donor's moves may span several recipients; each container may be
+      // planned onto at most one of them.
+      bytell_hash_set<ContainerView *> plannedDonorContainers;
+
       for (Machine *machineB : machinesB)
       {
         if (machineB == machineA)
@@ -2082,7 +2101,8 @@ private:
 
             for (ContainerView *container : containers)
             {
-              if (statelessCompactionContainerIsEligible(container) == false)
+              if (statelessCompactionContainerIsEligible(container) == false ||
+                  plannedDonorContainers.contains(container))
               {
                 continue;
               }
@@ -2096,6 +2116,7 @@ private:
                     {
                       nMoreBase -= 1;
                       plan.bases.push_back(container);
+                      plannedDonorContainers.insert(container);
                     }
 
                     break;
@@ -2106,6 +2127,7 @@ private:
                     {
                       nMoreSurge -= 1;
                       plan.surges.push_back(container);
+                      plannedDonorContainers.insert(container);
                     }
 
                     break;
@@ -2230,6 +2252,12 @@ private:
                   }
                   uint32_t nToCull = static_cast<uint32_t>(nToCull64);
 
+                  // Culling consumes slack whether it trims or removes the move;
+                  // later moves must be culled only against what remains.
+                  nLogicalCoresSlack -= nToCull * thisDeployment->plan.config.nLogicalCores;
+                  nMemoryMBSlack -= nToCull * thisDeployment->plan.config.totalMemoryMB();
+                  nStorageMBSlack -= nToCull * thisDeployment->plan.config.totalStorageMB();
+
                   if (nToCull == plannedMove.count)
                   {
                     plannedMoves.erase(it);
@@ -2238,10 +2266,6 @@ private:
                   else
                   {
                     plannedMove.count -= nToCull;
-
-                    nLogicalCoresSlack -= nToCull * thisDeployment->plan.config.nLogicalCores;
-                    nMemoryMBSlack -= nToCull * thisDeployment->plan.config.totalMemoryMB();
-                    nStorageMBSlack -= nToCull * thisDeployment->plan.config.totalStorageMB();
 
                     if (plannedMove.nBase >= nToCull)
                     {
@@ -2376,8 +2400,11 @@ private:
               Vector<AssignedGPUDevice> assignedGPUDevices = {};
               bool reservedGPUs = prodigyReservePlanningGPUsForInstance(machineB, nullptr, thisPlan.config, assignedGPUMemoryMBs, assignedGPUDevices);
               assert(reservedGPUs && "planned compaction move must reserve machine GPUs");
-              DeploymentWork *cwork = planStatelessConstruction(machineB, lifetime, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
-              DeploymentWork *dwork = planStatelessDestruction(containerToDestroy, "compaction");
+              // The move rebuilds the donor's replica on machineB. Planning it
+              // through the orchestrator would construct the orchestrator's
+              // application there instead, and the donor would lose the slot.
+              DeploymentWork *cwork = thisDeployment->planStatelessConstruction(machineB, lifetime, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
+              DeploymentWork *dwork = thisDeployment->planStatelessDestruction(containerToDestroy, "compaction");
 
               // Keep both halves of the planned move tied to the compaction ticket so the orchestrating deployment wakes after donor moves complete.
               std::get<StatelessWork>(*cwork).ticket = ticket;
@@ -2860,25 +2887,9 @@ private:
                  unsigned(nDeployed()));
     }
 
-    auto maxAllowed = [](uint32_t total, float ratio) -> uint32_t {
-      if (total == 0 || ratio <= 0.0f)
-      {
-        return 0U;
-      }
-      double allowed = std::ceil(static_cast<double>(total) * static_cast<double>(ratio));
-      if (allowed < 1.0)
-      {
-        allowed = 1.0;
-      }
-      if (allowed > static_cast<double>(UINT32_MAX))
-      {
-        allowed = static_cast<double>(UINT32_MAX);
-      }
-      return static_cast<uint32_t>(allowed);
-    };
 
-    uint32_t maxPerRack = maxAllowed(nTarget(), plan.stateless.maxPerRackRatio);
-    uint32_t maxPerMachine = maxAllowed(nTarget(), plan.stateless.maxPerMachineRatio);
+    uint32_t maxPerRack = prodigyStaticPlacementMaximum(nTarget(), plan.stateless.maxPerRackRatio);
+    uint32_t maxPerMachine = prodigyStaticPlacementMaximum(nTarget(), plan.stateless.maxPerMachineRatio);
 
     // if containersToRedeploy then we are draining a machine
     Machine *drainingMachine = nullptr;
@@ -2971,14 +2982,14 @@ private:
             }
         }
 
-        if (uint32_t machineBudget = maxPerMachine - countPerMachine.getIf(machine); machineBudget < budget)
+        if (uint32_t machineBudget = prodigyRemainingPlacementBudget(maxPerMachine, countPerMachine.getIf(machine)); machineBudget < budget)
         {
           budget = machineBudget;
         }
 
         if (drainingMachine == nullptr || machine->rack != drainingMachine->rack)
         {
-          if (uint32_t rackBudget = maxPerRack - countPerRack.getIf(machine->rack); rackBudget < budget)
+          if (uint32_t rackBudget = prodigyRemainingPlacementBudget(maxPerRack, countPerRack.getIf(machine->rack)); rackBudget < budget)
           {
             budget = rackBudget;
           }
@@ -8287,12 +8298,12 @@ public:
     }
     else
     {
-      uint32_t maxPerRack = static_cast<uint32_t>(float(nTarget()) * plan.stateless.maxPerRackRatio);
-      uint32_t maxPerMachine = static_cast<uint32_t>(float(nTarget()) * plan.stateless.maxPerMachineRatio);
-      uint32_t rackUsed = countPerRack.getIf(machine->rack);
-      uint32_t machineUsed = countPerMachine.getIf(machine);
-      uint32_t rackBudget = (rackUsed >= maxPerRack) ? 0 : (maxPerRack - rackUsed);
-      uint32_t machineBudget = (machineUsed >= maxPerMachine) ? 0 : (maxPerMachine - machineUsed);
+      // Claims must use the same rounded-up concentration limit as scheduling;
+      // truncation could admit zero per machine and provision forever.
+      uint32_t maxPerRack = prodigyStaticPlacementMaximum(nTarget(), plan.stateless.maxPerRackRatio);
+      uint32_t maxPerMachine = prodigyStaticPlacementMaximum(nTarget(), plan.stateless.maxPerMachineRatio);
+      uint32_t rackBudget = prodigyRemainingPlacementBudget(maxPerRack, countPerRack.getIf(machine->rack));
+      uint32_t machineBudget = prodigyRemainingPlacementBudget(maxPerMachine, countPerMachine.getIf(machine));
 
       if (nMore > rackBudget)
       {
@@ -8347,52 +8358,13 @@ public:
   // nToFit how many we're still trying to fit
   static uint32_t clampBudgetByRackAndMachine(ApplicationDeployment *deployment, Machine *machine, uint32_t nToFit)
   {
-    auto maxAllowed = [](uint32_t total, float ratio) -> uint32_t {
-      if (total == 0 || ratio <= 0.0f)
-      {
-        return 0U;
-      }
-      double allowed = std::ceil(static_cast<double>(total) * static_cast<double>(ratio));
-      if (allowed < 1.0)
-      {
-        allowed = 1.0;
-      }
-      if (allowed > static_cast<double>(UINT32_MAX))
-      {
-        allowed = static_cast<double>(UINT32_MAX);
-      }
-      return static_cast<uint32_t>(allowed);
-    };
 
-    uint32_t maxPerRack = maxAllowed(deployment->nTarget(), deployment->plan.stateless.maxPerRackRatio);
-    uint32_t maxPerMachine = maxAllowed(deployment->nTarget(), deployment->plan.stateless.maxPerMachineRatio);
+    uint32_t maxPerRack = prodigyStaticPlacementMaximum(deployment->nTarget(), deployment->plan.stateless.maxPerRackRatio);
+    uint32_t maxPerMachine = prodigyStaticPlacementMaximum(deployment->nTarget(), deployment->plan.stateless.maxPerMachineRatio);
 
-    uint32_t rackUsed = deployment->countPerRack.getIf(machine->rack);
-    uint32_t rackBudget = (rackUsed >= maxPerRack) ? 0 : (maxPerRack - rackUsed);
-    if (rackBudget == 0)
-    {
-      return 0;
-    }
-
-    uint32_t machineUsed = deployment->countPerMachine.getIf(machine);
-    uint32_t machineBudget = (machineUsed >= maxPerMachine) ? 0 : (maxPerMachine - machineUsed);
-    if (machineBudget == 0)
-    {
-      return 0;
-    }
-
-    uint32_t nFit = nToFit;
-
-    if (rackBudget < nToFit)
-    {
-      nFit = rackBudget;
-    }
-    if (machineBudget < nToFit)
-    {
-      nFit = machineBudget;
-    }
-
-    return nFit;
+    const uint32_t rackBudget = prodigyRemainingPlacementBudget(maxPerRack, deployment->countPerRack.getIf(machine->rack));
+    const uint32_t machineBudget = prodigyRemainingPlacementBudget(maxPerMachine, deployment->countPerMachine.getIf(machine));
+    return prodigyClampPlacementBudget(nToFit, rackBudget, machineBudget);
   }
 
   static uint32_t nFitOntoResources(
@@ -10714,6 +10686,13 @@ public:
         container->lifetime == ApplicationLifetime::base && state == DeploymentState::running &&
         plan.stateful.writerMode == StatefulWriterMode::allMasters &&
         prodigyGraphDeploymentPlanCanonical(plan, false);
+    // A running stateless replica that cannot restart must be replaced. Its
+    // deployed count has to fall with it, otherwise nDeployed() still equals
+    // nTarget() and no scheduling budget ever reopens for the lost slot.
+    const bool replenishStatelessReplica =
+        restarted == false && container->deploymentID == plan.config.deploymentID() &&
+        plan.isStateful == false && state == DeploymentState::running &&
+        (container->lifetime == ApplicationLifetime::base || container->lifetime == ApplicationLifetime::surge);
 
     if (restarted == false)
     {
@@ -10723,7 +10702,7 @@ public:
         stateChangedAtMs = Time::now<TimeResolution::ms>();
       }
 
-      if (replenishCanonicalGraphReplica)
+      if (replenishCanonicalGraphReplica || replenishStatelessReplica)
       {
         releaseContainerPlacementCounts(container);
       }
@@ -10748,7 +10727,8 @@ public:
       // ordinary placement construct a fresh same-deployment replica. Its
       // construction strategy is seeding, so it cannot advertise healthy
       // until a surviving peer has supplied the graph.
-      if (replenishCanonicalGraphReplica && canonicalGraphSeedSourceAvailable(failedShardGroup))
+      if ((replenishCanonicalGraphReplica && canonicalGraphSeedSourceAvailable(failedShardGroup)) ||
+          replenishStatelessReplica)
       {
         architect(nullptr, false, false, false);
         if (toSchedule.size() > 0)
@@ -11963,26 +11943,9 @@ public:
       }
       else
       {
-        auto maxAllowed = [](uint32_t total, float ratio) -> uint32_t {
-          if (total == 0 || ratio <= 0.0f)
-          {
-            return 0U;
-          }
 
-          double allowed = std::ceil(static_cast<double>(total) * static_cast<double>(ratio));
-          if (allowed < 1.0)
-          {
-            allowed = 1.0;
-          }
-          if (allowed > static_cast<double>(UINT32_MAX))
-          {
-            allowed = static_cast<double>(UINT32_MAX);
-          }
-          return static_cast<uint32_t>(allowed);
-        };
-
-        uint32_t maxPerRack = maxAllowed(nTarget(), plan.stateless.maxPerRackRatio);
-        uint32_t maxPerMachine = maxAllowed(nTarget(), plan.stateless.maxPerMachineRatio);
+        uint32_t maxPerRack = prodigyStaticPlacementMaximum(nTarget(), plan.stateless.maxPerRackRatio);
+        uint32_t maxPerMachine = prodigyStaticPlacementMaximum(nTarget(), plan.stateless.maxPerMachineRatio);
 
         bool scheduleSurgeOnReserved;
 
@@ -12066,11 +12029,11 @@ public:
               continue;
             }
 
-            if (uint32_t machineBudget = maxPerMachine - countPerMachine.getIf(machine); machineBudget < budget)
+            if (uint32_t machineBudget = prodigyRemainingPlacementBudget(maxPerMachine, countPerMachine.getIf(machine)); machineBudget < budget)
             {
               budget = machineBudget;
             }
-            if (uint32_t rackBudget = maxPerRack - countPerRack.getIf(machine->rack); rackBudget < budget)
+            if (uint32_t rackBudget = prodigyRemainingPlacementBudget(maxPerRack, countPerRack.getIf(machine->rack)); rackBudget < budget)
             {
               budget = rackBudget;
             }

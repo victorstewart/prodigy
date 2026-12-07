@@ -13512,6 +13512,65 @@ int main(void)
   }
 
   {
+    // Each bound applies independently: a larger machine budget must not
+    // overwrite a smaller rack budget.
+    ApplicationDeployment deployment;
+    seedCommonPlan(deployment, false);
+    deployment.nTargetBase = 10;
+    deployment.plan.stateless.maxPerRackRatio = 0.5f;   // 5 per rack
+    deployment.plan.stateless.maxPerMachineRatio = 0.5f; // 5 per machine
+
+    Rack rack {};
+    rack.uuid = 89;
+    Machine machine;
+    machine.slug = "dev-baremetal"_ctv;
+    machine.rack = &rack;
+    deployment.countPerRack[&rack] = 4;    // rack budget 1
+    deployment.countPerMachine[&machine] = 0; // machine budget 5
+    suite.expect(ApplicationDeployment::clampBudgetByRackAndMachine(&deployment, &machine, 99) == 1,
+                 "clampBudgetByRackAndMachine_rack_budget_survives_larger_machine_budget");
+
+    // A target that shrank below current placements leaves hosts over their
+    // limits. The remaining budget must clamp to zero, not wrap to ~4 billion.
+    deployment.nTargetBase = 2;            // 1 per rack and per machine
+    deployment.countPerRack[&rack] = 4;
+    deployment.countPerMachine[&machine] = 3;
+    suite.expect(ApplicationDeployment::clampBudgetByRackAndMachine(&deployment, &machine, 99) == 0,
+                 "clampBudgetByRackAndMachine_over_limit_machine_does_not_wrap");
+    suite.expect(prodigyRemainingPlacementBudget(1, 3) == 0 && prodigyRemainingPlacementBudget(5, 4) == 1 &&
+                     prodigyRemainingPlacementBudget(0, 0) == 0,
+                 "placement_remaining_budget_clamps_instead_of_wrapping");
+    suite.expect(prodigyClampPlacementBudget(99, 1, 5) == 1 && prodigyClampPlacementBudget(99, 5, 1) == 1 &&
+                     prodigyClampPlacementBudget(2, 5, 5) == 2,
+                 "placement_clamp_takes_minimum_of_request_rack_and_machine");
+  }
+
+  {
+    // A one-replica target with ratio 0.5 still allows one replica per
+    // machine. Truncating to zero would make every claimed machine fit nothing
+    // and keep provisioning new machines.
+    ApplicationDeployment deployment;
+    seedCommonPlan(deployment, false);
+    deployment.nTargetBase = 1;
+    deployment.plan.stateless.maxPerRackRatio = 0.5f;
+    deployment.plan.stateless.maxPerMachineRatio = 0.5f;
+
+    Rack rack {};
+    rack.uuid = 98;
+    Machine machine;
+    machine.slug = "dev-baremetal"_ctv;
+    machine.rack = &rack;
+    machine.nLogicalCores_available = 8;
+    machine.memoryMB_available = 4096;
+    machine.storageMB_available = 4096;
+
+    MachineTicket ticket {};
+    suite.expect(deployment.nFitOnMachineClaim(&ticket, &machine, 1) == 1,
+                 "nFitOnMachineClaim_rounds_fractional_concentration_limit_up");
+    suite.expect(prodigyStaticPlacementMaximum(1, 0.5f) == 1, "placement_maximum_rounds_up_to_one");
+  }
+
+  {
     ApplicationDeployment deployment;
     seedCommonPlan(deployment, false);
     deployment.nTargetBase = 4;
@@ -13817,6 +13876,278 @@ int main(void)
     brain.machines.erase(&host);
     brain.racks.erase(receiverRack.uuid);
     brain.racks.erase(hostRack.uuid);
+    thisBrain = savedBrain;
+  }
+
+  {
+    // One donor deployment spreads its moves over two receivers. Each donor
+    // replica must be planned onto exactly one receiver, and each move must
+    // rebuild the donor's application, not the orchestrator's.
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    brain.brainConfig.runtimeEnvironment.test.enabled = true;
+    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+
+    Rack hostRack {};
+    hostRack.uuid = 19'603'051;
+    Rack receiverRackA {};
+    receiverRackA.uuid = 19'603'052;
+    Rack receiverRackB {};
+    receiverRackB.uuid = 19'603'053;
+    brain.racks.insert_or_assign(hostRack.uuid, &hostRack);
+    brain.racks.insert_or_assign(receiverRackA.uuid, &receiverRackA);
+    brain.racks.insert_or_assign(receiverRackB.uuid, &receiverRackB);
+
+    ScopedSocketPair hostSocket = {};
+    ScopedSocketPair receiverSocketA = {};
+    ScopedSocketPair receiverSocketB = {};
+    Machine host {};
+    Machine receiverA {};
+    Machine receiverB {};
+    bool machinesReady =
+        hostSocket.create(suite, "deploy_multi_receiver_compaction_host_socket") &&
+        seedSchedulableMachine(brain, hostRack, host, uint128_t(0x19603051), 0x0a000351, "multi-receiver-host"_ctv, hostSocket) &&
+        receiverSocketA.create(suite, "deploy_multi_receiver_compaction_receiver_a_socket") &&
+        seedSchedulableMachine(brain, receiverRackA, receiverA, uint128_t(0x19603052), 0x0a000352, "multi-receiver-a"_ctv, receiverSocketA) &&
+        receiverSocketB.create(suite, "deploy_multi_receiver_compaction_receiver_b_socket") &&
+        seedSchedulableMachine(brain, receiverRackB, receiverB, uint128_t(0x19603053), 0x0a000353, "multi-receiver-b"_ctv, receiverSocketB);
+    suite.expect(machinesReady, "deploy_multi_receiver_compaction_seeds_machines");
+
+    host.fragment = 0x51;
+    receiverA.fragment = 0x52;
+    receiverB.fragment = 0x53;
+    // The host is full of donor replicas; each receiver has room for one.
+    host.isolatedLogicalCoresCommitted = host.ownedLogicalCores;
+    receiverA.isolatedLogicalCoresCommitted = 4;
+    receiverB.isolatedLogicalCoresCommitted = 4;
+    prodigyRecomputeMachineCPUAvailability(&host, brain.brainConfig.sharedCPUOvercommitPermille);
+    prodigyRecomputeMachineCPUAvailability(&receiverA, brain.brainConfig.sharedCPUOvercommitPermille);
+    prodigyRecomputeMachineCPUAvailability(&receiverB, brain.brainConfig.sharedCPUOvercommitPermille);
+
+    DistributableExternalSubnet registered = {};
+    registered.uuid = uint128_t(0x19603054);
+    registered.name = "multi-receiver-compaction-route"_ctv;
+    registered.machineUUID = host.uuid;
+    registered.ingressScope = RoutableIngressScope::singleMachine;
+    registered.usage = ExternalSubnetUsage::wormholes;
+    registered.subnet = IPPrefix("2001:db8:196::51", true, 128);
+    brain.brainConfig.distributableExternalSubnets.push_back(registered);
+
+    ApplicationDeployment donor;
+    seedCommonPlan(donor, false);
+    donor.plan.config.applicationID = 19'654;
+    donor.plan.config.versionID = 1;
+    donor.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    donor.plan.config.nLogicalCores = 4;
+    donor.plan.stateless.nBase = 2;
+    donor.plan.stateless.maxPerRackRatio = 1.0f;
+    donor.plan.stateless.maxPerMachineRatio = 1.0f;
+    donor.plan.stateless.moveableDuringCompaction = true;
+    donor.plan.moveConstructively = true;
+    donor.state = DeploymentState::running;
+    donor.nTargetBase = 2;
+    donor.nDeployedBase = 2;
+    donor.nHealthyBase = 2;
+    brain.deployments.insert_or_assign(donor.plan.config.deploymentID(), &donor);
+
+    ContainerView *donorOriginals[2] = {new ContainerView(), new ContainerView()};
+    for (uint32_t index = 0; index < 2; ++index)
+    {
+      ContainerView *original = donorOriginals[index];
+      original->uuid = uint128_t(0x19603055 + index);
+      original->deploymentID = donor.plan.config.deploymentID();
+      original->applicationID = donor.plan.config.applicationID;
+      original->machine = &host;
+      original->lifetime = ApplicationLifetime::base;
+      original->state = ContainerState::healthy;
+      donor.containers.insert(original);
+      donor.countPerMachine[&host] += 1;
+      donor.countPerRack[&hostRack] += 1;
+      brain.containers.insert_or_assign(original->uuid, original);
+      host.upsertContainerIndexEntry(original->deploymentID, original);
+    }
+
+    ApplicationDeployment deployment;
+    seedCommonPlan(deployment, false);
+    deployment.plan.config.applicationID = 19'653;
+    deployment.plan.config.versionID = 1;
+    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.nLogicalCores = 8;
+    deployment.plan.stateless.nBase = 1;
+    deployment.plan.moveConstructively = true;
+
+    Wormhole wormhole = {};
+    wormhole.externalPort = 443;
+    wormhole.containerPort = 8443;
+    wormhole.layer4 = IPPROTO_UDP;
+    wormhole.isQuic = true;
+    wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
+    wormhole.routablePrefixUUID = registered.uuid;
+    deployment.plan.wormholes.push_back(wormhole);
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+    if (machinesReady)
+    {
+      deployment.deploy();
+
+      suite.expect(deployment.waitingOnCompactions, "deploy_multi_receiver_compaction_waits_on_donor_moves");
+      suite.expect(donorOriginals[0]->plannedWork != nullptr && donorOriginals[1]->plannedWork != nullptr &&
+                       donorOriginals[0]->plannedWork != donorOriginals[1]->plannedWork,
+                   "deploy_multi_receiver_compaction_plans_each_donor_replica_once");
+
+      uint32_t donorReplacementsOnA = 0;
+      uint32_t donorReplacementsOnB = 0;
+      uint32_t orchestratorContainersOffHost = 0;
+      for (const auto& [uuid, container] : brain.containers)
+      {
+        (void)uuid;
+        if (container == nullptr || container == donorOriginals[0] || container == donorOriginals[1])
+        {
+          continue;
+        }
+        if (container->deploymentID == donor.plan.config.deploymentID())
+        {
+          donorReplacementsOnA += container->machine == &receiverA ? 1 : 0;
+          donorReplacementsOnB += container->machine == &receiverB ? 1 : 0;
+        }
+        else if (container->deploymentID == deployment.plan.config.deploymentID() && container->machine != &host)
+        {
+          orchestratorContainersOffHost += 1;
+        }
+      }
+      suite.expect(donorReplacementsOnA == 1 && donorReplacementsOnB == 1,
+                   "deploy_multi_receiver_compaction_rebuilds_one_donor_replica_per_receiver");
+      suite.expect(orchestratorContainersOffHost == 0,
+                   "deploy_multi_receiver_compaction_never_builds_orchestrator_on_receivers");
+    }
+
+    // Tear down without running the planned lifecycle further.
+    Vector<ContainerView *> owned = {};
+    for (const auto& [uuid, container] : brain.containers)
+    {
+      (void)uuid;
+      if (container != nullptr) owned.push_back(container);
+    }
+    for (ContainerView *container : owned)
+    {
+      if (container->machine != nullptr)
+      {
+        container->machine->removeContainerIndexEntry(container->deploymentID, container);
+      }
+      brain.containers.erase(container->uuid);
+    }
+    donor.containers.clear();
+    deployment.containers.clear();
+    donor.toSchedule.clear();
+    deployment.toSchedule.clear();
+
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    brain.deployments.erase(donor.plan.config.deploymentID());
+    brain.brainConfig.distributableExternalSubnets.clear();
+    receiverRackA.machines.erase(&receiverA);
+    receiverRackB.machines.erase(&receiverB);
+    hostRack.machines.erase(&host);
+    brain.machines.erase(&receiverA);
+    brain.machines.erase(&receiverB);
+    brain.machines.erase(&host);
+    brain.racks.erase(receiverRackA.uuid);
+    brain.racks.erase(receiverRackB.uuid);
+    brain.racks.erase(hostRack.uuid);
+    thisBrain = savedBrain;
+  }
+
+  {
+    // A running stateless replica that fails without restarting must be
+    // replaced: the deployed count falls with it and placement rebuilds it.
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    brain.brainConfig.runtimeEnvironment.test.enabled = true;
+    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+
+    Rack rack {};
+    rack.uuid = 19'603'061;
+    brain.racks.insert_or_assign(rack.uuid, &rack);
+    ScopedSocketPair socket = {};
+    Machine host {};
+    bool machineReady =
+        socket.create(suite, "stateless_failed_replica_replaced_socket") &&
+        seedSchedulableMachine(brain, rack, host, uint128_t(0x19603061), 0x0a000361, "failed-replica-host"_ctv, socket);
+    suite.expect(machineReady, "stateless_failed_replica_replaced_seeds_machine");
+    host.fragment = 0x61;
+    host.isolatedLogicalCoresCommitted = 3;
+    prodigyRecomputeMachineCPUAvailability(&host, brain.brainConfig.sharedCPUOvercommitPermille);
+
+    ApplicationDeployment deployment;
+    seedCommonPlan(deployment, false);
+    deployment.plan.config.applicationID = 19'661;
+    deployment.plan.config.versionID = 1;
+    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.nLogicalCores = 1;
+    deployment.plan.stateless.nBase = 3;
+    deployment.plan.stateless.maxPerRackRatio = 1.0f;
+    deployment.plan.stateless.maxPerMachineRatio = 1.0f;
+    deployment.state = DeploymentState::running;
+    deployment.nTargetBase = 3;
+    deployment.nDeployedBase = 3;
+    deployment.nHealthyBase = 3;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+    ContainerView *replicas[3] = {};
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      ContainerView *replica = new ContainerView();
+      replica->uuid = uint128_t(0x19603062 + index);
+      replica->deploymentID = deployment.plan.config.deploymentID();
+      replica->applicationID = deployment.plan.config.applicationID;
+      replica->machine = &host;
+      replica->lifetime = ApplicationLifetime::base;
+      replica->state = ContainerState::healthy;
+      deployment.containers.insert(replica);
+      deployment.countPerMachine[&host] += 1;
+      deployment.countPerRack[&rack] += 1;
+      brain.containers.insert_or_assign(replica->uuid, replica);
+      host.upsertContainerIndexEntry(replica->deploymentID, replica);
+      replicas[index] = replica;
+    }
+
+    if (machineReady)
+    {
+      const uint128_t failedUUID = replicas[0]->uuid;
+      deployment.containerFailed(replicas[0], 0, SIGKILL, "launch failed without restart"_ctv, false);
+      replicas[0] = nullptr;
+
+      uint32_t replacements = 0;
+      for (ContainerView *container : deployment.containers)
+      {
+        if (container->uuid != failedUUID && container != replicas[1] && container != replicas[2])
+        {
+          replacements += 1;
+        }
+      }
+      suite.expect(deployment.nDeployedBase == 3, "stateless_failed_replica_restores_deployed_count");
+      suite.expect(replacements == 1, "stateless_failed_replica_plans_replacement");
+      suite.expect(deployment.countPerMachine.getIf(&host) == 3, "stateless_failed_replica_restores_machine_count");
+    }
+
+    Vector<ContainerView *> owned = {};
+    for (ContainerView *container : deployment.containers) owned.push_back(container);
+    for (ContainerView *container : owned)
+    {
+      host.removeContainerIndexEntry(container->deploymentID, container);
+      brain.containers.erase(container->uuid);
+    }
+    deployment.containers.clear();
+    deployment.toSchedule.clear();
+    deployment.waitingOnContainers.clear();
+
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    rack.machines.erase(&host);
+    brain.machines.erase(&host);
+    brain.racks.erase(rack.uuid);
     thisBrain = savedBrain;
   }
 

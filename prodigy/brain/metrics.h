@@ -846,9 +846,22 @@ public:
   void importSamples(const Vector<ProdigyMetricSample>& samples)
   {
     clear();
+    // Snapshots are grouped per container. Replaying them in that order would
+    // feed each fleet ring a non-monotonic stream, and MetricRing::push clamps
+    // every older sample forward to the newest timestamp seen so far. Replay in
+    // timestamp order (stable, so per-container order is preserved) instead.
+    std::vector<const ProdigyMetricSample *> ordered;
+    ordered.reserve(samples.size());
     for (const ProdigyMetricSample& sample : samples)
     {
-      record(sample.deploymentID, sample.containerUUID, sample.metricKey, sample.ms, sample.value);
+      ordered.push_back(&sample);
+    }
+    std::stable_sort(ordered.begin(), ordered.end(), [](const ProdigyMetricSample *left, const ProdigyMetricSample *right) {
+      return left->ms < right->ms;
+    });
+    for (const ProdigyMetricSample *sample : ordered)
+    {
+      record(sample->deploymentID, sample->containerUUID, sample->metricKey, sample->ms, sample->value);
     }
   }
 };
