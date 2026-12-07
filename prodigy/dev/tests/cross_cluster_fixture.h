@@ -9,7 +9,7 @@ static inline bool enableCrossClusterFixtureCluster(MothershipClusterRegistry& r
   cluster.name.snprintf<"cross-cluster-fixture-{itoh}"_ctv>(uuid); cluster.clusterUUID = uuid;
   cluster.deploymentMode = MothershipClusterDeploymentMode::test;
   cluster.architecture = nametagCurrentBuildMachineArchitecture();
-  cluster.test.specified = true; cluster.test.workspaceRoot.snprintf<"/tmp/prodigy-cross-cluster-fixture-{itoh}"_ctv>(uuid);
+  cluster.test.specified = true; mothershipDeriveTestClusterWorkspaceRoot(uuid, cluster.test.workspaceRoot);
   cluster.test.machineCount = 1; cluster.test.enableFakeIpv4Boundary = false;
   cluster.nBrains = 1; cluster.includeLocalMachine = false; cluster.topology.version = 1;
   ClusterMachine machine = {}; machine.uuid = uuid + 0x10000; machine.isBrain = true;

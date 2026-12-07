@@ -844,7 +844,7 @@ int main(void)
     cluster.deploymentMode = MothershipClusterDeploymentMode::test;
     cluster.includeLocalMachine = false;
     cluster.test.specified = true;
-    cluster.test.workspaceRoot = "/tmp/resume-empty-test-creation"_ctv;
+    mothershipDeriveTestClusterWorkspaceRoot(cluster.clusterUUID, cluster.test.workspaceRoot);
     cluster.test.machineCount = 3;
     cluster.test.machineLogicalCores = 4;
     cluster.test.machineMemoryMB = 4096;
@@ -881,6 +881,14 @@ int main(void)
     cluster.test.specified = true;
     cluster.test.workspaceRoot.clear();
     if (mothershipCanResumeEmptyTestCreation(cluster, 0x123)) return 1;
+    // A stored record whose workspace is not the one Mothership derives for
+    // its UUID can never be reused as a provisioning or cleanup root.
+    for (const char *foreign : {"/tmp/resume-empty-test-creation", "/var/lib/x",
+                                "/var/lib/prodigy-test-clusters/prodigy-vdc-0x0124"})
+    {
+      cluster.test.workspaceRoot = String(foreign);
+      if (mothershipCanResumeEmptyTestCreation(cluster, 0x123)) return 1;
+    }
   }
 
   TestSuite suite;
@@ -899,8 +907,8 @@ int main(void)
     cluster.deploymentMode = MothershipClusterDeploymentMode::test;
     cluster.includeLocalMachine = false;
     cluster.test.specified = true;
-    std::filesystem::path root = std::filesystem::path(created) / "empty-test-resume";
-    cluster.test.workspaceRoot = root.string().c_str();
+    mothershipDeriveTestClusterWorkspaceRoot(cluster.clusterUUID, cluster.test.workspaceRoot);
+    std::filesystem::path root(cluster.test.workspaceRoot.c_str());
     cluster.test.machineCount = 3;
     cluster.test.machineLogicalCores = 4;
     cluster.test.machineMemoryMB = 4096;
@@ -980,6 +988,7 @@ int main(void)
                    "empty_test_creation_paths_accept_empty_root_owned_workspace");
       std::filesystem::remove_all(root, error);
     }
+    std::filesystem::remove(root.parent_path(), error); error.clear();
     cluster.test.workspaceRoot = "relative/workspace"_ctv;
     suite.expect(!mothershipEmptyTestCreationPathsSafe(cluster, &failure),
                  "empty_test_creation_paths_reject_relative_workspace");

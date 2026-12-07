@@ -14,8 +14,8 @@ PRODIGY_DEV_COUSIN_GRAPH=1
 declare -A CLUSTERS WORKSPACES MANIFESTS CREATED OPERATIONS PAIR_ATTEMPTED PAIR_REMOVED ROUTE_IDS PREFIX_KEYS
 declare -a GRAPH_FAULT_PIDS=()
 CLUSTERS[a]=$FIRST; CLUSTERS[b]=$SECOND; CLUSTERS[c]="pair-enroll-third-$$-$RANDOM"
-WORKSPACES[a]=$FIRST_WORKSPACE; WORKSPACES[b]=$SECOND_WORKSPACE; WORKSPACES[c]="$ROOT/third-workspace"
-for label in a b c; do MANIFESTS[$label]="${WORKSPACES[$label]}/test-cluster-manifest.json"; CREATED[$label]=0; done
+# Mothership derives and owns each workspace; create_cluster reads it back.
+for label in a b c; do WORKSPACES[$label]=; MANIFESTS[$label]=; CREATED[$label]=0; done
 for pair in ab ac bc; do OPERATIONS[$pair]=$(new_operation); PAIR_ATTEMPTED[$pair]=0; PAIR_REMOVED[$pair]=0; done
 for route in ab ba ac ca bc cb; do
   for attempt in {1..16}; do
@@ -65,7 +65,8 @@ trap graph_cleanup EXIT
 create_graph_cluster() {
   local label=$1
   CREATED[$label]=1
-  create_cluster "${CLUSTERS[$label]}" "${WORKSPACES[$label]}" "$ROOT/create-$label.log"
+  create_cluster "${CLUSTERS[$label]}" "$ROOT/create-$label.log"
+  WORKSPACES[$label]=$CREATED_CLUSTER_WORKSPACE MANIFESTS[$label]=$CREATED_CLUSTER_MANIFEST
   wait_ready "${CLUSTERS[$label]}" "$label"
 }
 

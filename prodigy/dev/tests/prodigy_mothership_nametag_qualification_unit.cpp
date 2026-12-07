@@ -860,7 +860,7 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
     cluster.deploymentMode = MothershipClusterDeploymentMode::test;
     cluster.architecture = nametagCurrentBuildMachineArchitecture();
     cluster.test.specified = true;
-    cluster.test.workspaceRoot.assign((directory + "/workspace").c_str());
+    mothershipDeriveTestClusterWorkspaceRoot(cluster.clusterUUID, cluster.test.workspaceRoot);
     cluster.test.machineCount = 1;
     cluster.nBrains = 1;
     cluster.topology.version = 1;

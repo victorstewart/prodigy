@@ -1673,10 +1673,7 @@ int main(void)
     testDeployCluster.architecture = currentArchitecture;
     testDeployCluster.nBrains = 1;
     testDeployCluster.test.specified = true;
-    testDeployCluster.test.workspaceRoot.assign(dbRoot);
-    testDeployCluster.test.workspaceRoot.append("/deploy-test-cluster"_ctv);
     testDeployCluster.test.machineCount = 1;
-    std::filesystem::create_directories(std::filesystem::path(testDeployCluster.test.workspaceRoot.c_str()));
     MothershipProdigyCluster createdTestDeployCluster = {};
     {
       String failure = {};
@@ -1899,15 +1896,9 @@ int main(void)
   suite.expect(legacyConfigureExitCode == EXIT_FAILURE, "legacy_configure_exit_failure");
   suite.expect(stringContains(legacyConfigureOutput, "operation invalid"), "legacy_configure_reports_invalid_operation");
 
-  String removedHostKeyFieldWorkspaceRoot = {};
-  removedHostKeyFieldWorkspaceRoot.assign(dbRoot);
-  removedHostKeyFieldWorkspaceRoot.append("/removed-host-key-field-workspace"_ctv);
-  std::filesystem::create_directories(std::filesystem::path(removedHostKeyFieldWorkspaceRoot.c_str()));
-
   String removedHostKeyFieldRequest = {};
-  removedHostKeyFieldRequest.append("{\"name\":\"removed-host-key-field\",\"deploymentMode\":\"test\",\"nBrains\":1,\"bootstrapSshHostKeyPackage\":{},\"machineSchemas\":[{\"schema\":\"test-brain\",\"kind\":\"vm\",\"vmImageURI\":\"test://removed-host-key-field\"}],\"test\":{\"workspaceRoot\":\""_ctv);
-  removedHostKeyFieldRequest.append(removedHostKeyFieldWorkspaceRoot);
-  removedHostKeyFieldRequest.append("\",\"machineCount\":1,\"brainBootstrapFamily\":\"ipv4\",\"enableFakeIpv4Boundary\":false,\"host\":{\"mode\":\"local\"}}}"_ctv);
+  removedHostKeyFieldRequest.append("{\"name\":\"removed-host-key-field\",\"deploymentMode\":\"test\",\"nBrains\":1,\"bootstrapSshHostKeyPackage\":{},\"machineSchemas\":[{\"schema\":\"test-brain\",\"kind\":\"vm\",\"vmImageURI\":\"test://removed-host-key-field\"}],\"test\":{"_ctv);
+  removedHostKeyFieldRequest.append("\"machineCount\":1,\"brainBootstrapFamily\":\"ipv4\",\"enableFakeIpv4Boundary\":false,\"host\":{\"mode\":\"local\"}}}"_ctv);
 
   String removedHostKeyFieldOutput = {};
   int removedHostKeyFieldExitCode = -1;

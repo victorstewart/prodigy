@@ -15,8 +15,9 @@ case $(uname -m) in aarch64|arm64) ARCH=aarch64;; x86_64) ARCH=x86_64;; riscv64)
 BUNDLE="$(dirname "$PRODIGY_BIN")/prodigy.$ARCH.bundle.tar.zst"
 EXPECTED_BUNDLE_SHA256=$(sha256sum "$BUNDLE" | cut -d' ' -f1)
 ROOT=$(mktemp -d "$REPO_ROOT/.run/prodigy-transport-lifecycle.XXXXXX")
-WORKSPACE="$ROOT/workspace"
-MANIFEST="$WORKSPACE/test-cluster-manifest.json"
+# Mothership derives and owns the workspace; read it back from its create report.
+WORKSPACE=
+MANIFEST=
 DB="$ROOT/mothership.tidesdb"
 CLUSTER="transport-lifecycle-$$-$RANDOM"
 CREATED=0
@@ -39,7 +40,7 @@ cleanup() {
   set +e
   if (( FAULT_PID )); then wait "$FAULT_PID" || status=1; fi
   mkdir -p "$ROOT/native"
-  cp -p "$WORKSPACE"/machine*.log* "$WORKSPACE"/fault-events.log "$MANIFEST" "$ROOT/native/" 2>/dev/null
+  [[ -z $WORKSPACE ]] || cp -p "$WORKSPACE"/machine*.log* "$WORKSPACE"/fault-events.log "$MANIFEST" "$ROOT/native/" 2>/dev/null
   if (( CREATED )); then
     m remove 180 removeCluster "$CLUSTER" || status=1
     rg -q 'removeCluster success=1' "$ROOT/remove.log" || status=1
@@ -135,12 +136,15 @@ PY
 }
 
 sha256sum "$PRODIGY_BIN" "$MOTHERSHIP_BIN" "$BUNDLE" >"$ROOT/artifact-identities.sha256"
-REQUEST=$(jq -nc --arg name "$CLUSTER" --arg workspace "$WORKSPACE" \
-  '{name:$name,deploymentMode:"test",internalTransportProfile:"aegis-x25519-v1",nBrains:3,machineSchemas:[{schema:"transport-lifecycle",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{workspaceRoot:$workspace,machineCount:4,machineLogicalCores:4,machineMemoryMB:8192,machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:false,interContainerMTU:9000}}')
+REQUEST=$(jq -nc --arg name "$CLUSTER" \
+  '{name:$name,deploymentMode:"test",internalTransportProfile:"aegis-x25519-v1",nBrains:3,machineSchemas:[{schema:"transport-lifecycle",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{machineCount:4,machineLogicalCores:4,machineMemoryMB:8192,machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:false,interContainerMTU:9000}}')
 printf '%s\n' "$REQUEST" >"$ROOT/create-request.json"
 CREATED=1
 m create 180 createCluster "$REQUEST"
 rg -q 'createCluster success=1' "$ROOT/create.log"
+WORKSPACE=$(prodigy_dev_resolve_managed_test_workspace "$ROOT/create.log") ||
+  { echo "FAIL: createCluster did not report its Mothership-managed test workspace" >&2; exit 1; }
+MANIFEST="$WORKSPACE/test-cluster-manifest.json"
 wait_ready
 identities >"$ROOT/identities.tsv"
 WORKER_UUID=$(awk '$1==4 {print $2}' "$ROOT/identities.tsv")

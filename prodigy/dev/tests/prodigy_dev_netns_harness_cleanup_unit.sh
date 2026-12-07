@@ -33,8 +33,15 @@ expected_preflight=$'[[ "${EUID}" -eq 0 ]] || {\n   echo "SKIP: Mothership test 
 actual_preflight="$(sed -n '19,22p' "${source_harness}")"
 [[ "${actual_preflight}" == "${expected_preflight}" ]] ||
    fail "harness root preflight changed; update this source fixture deliberately"
-sed '19,22c\
-: # root preflight suppressed by the unprivileged cleanup fixture' "${source_harness}" > "${subject}"
+# Mothership derives each test workspace under a root-owned base.  This
+# unprivileged fixture relocates only that base into its own work root; the
+# harness must still read the workspace back from the createCluster report.
+fixture_workspace_base="${work_root}/test-clusters"
+grep -Fq '/var/lib/prodigy-test-clusters/prodigy-vdc-0x' "${source_harness}" ||
+   fail "harness no longer validates the Mothership-derived workspace; update this source fixture deliberately"
+sed -e '19,22c\
+: # root preflight suppressed by the unprivileged cleanup fixture' \
+   -e "s#/var/lib/prodigy-test-clusters/#${fixture_workspace_base}/#g" "${source_harness}" > "${subject}"
 chmod +x "${subject}"
 
 cat > "${fixture_repo}/build/prodigy" <<'EOF'
@@ -67,6 +74,8 @@ case "${operation}" in
             ;;
       esac
       mkdir -p "${MOCK_WORKSPACE}"
+      echo "createCluster success=1 created=1"
+      echo "    test workspaceRoot=${MOCK_WORKSPACE} machineCount=3 spareMachineCount=0"
       for index in 1 2 3
       do
          echo fixture-ready > "${MOCK_WORKSPACE}/machine${index}.log"
@@ -134,7 +143,12 @@ run_case()
    local removal="$3"
    local signal_mode="${4:-0}"
    local keep_tmp="${5:-0}"
-   local workspace="${work_root}/${name}.workspace"
+   local workspace_counter_file="${work_root}/workspace-counter"
+   local workspace_counter=1
+   [[ -r "${workspace_counter_file}" ]] && workspace_counter="$(( $(<"${workspace_counter_file}") + 1 ))"
+   printf '%s\n' "${workspace_counter}" > "${workspace_counter_file}"
+   local workspace
+   workspace="$(printf '%s/prodigy-vdc-0x%x' "${fixture_workspace_base}" "${workspace_counter}")"
    local output="${work_root}/${name}.output"
    local events="${work_root}/${name}.events"
    local status=0
@@ -152,7 +166,7 @@ run_case()
    [[ "${signal_mode}" == 0 || "${signal_mode}" == 1 ]] || fail "${name}: invalid signal fixture value"
    set +e
    env "${environment[@]}" "${subject}" "${fixture_repo}/build/prodigy" \
-      "--workspace-root=${workspace}" --require-brain-log-substring=fixture-ready > "${output}" 2>&1
+      --require-brain-log-substring=fixture-ready > "${output}" 2>&1
    status="$?"
    set -e
 

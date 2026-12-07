@@ -9,7 +9,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ -z "${PRODIGY_BIN}" || -z "${MOTHERSHIP_BIN}" ]]
 then
-   echo "usage: $0 /path/to/prodigy /path/to/mothership [workspace-root] [cluster-name]"
+   echo "usage: $0 /path/to/prodigy /path/to/mothership [''] [cluster-name]"
+   exit 2
+fi
+
+if [[ -n "${WORKSPACE_ROOT}" ]]
+then
+   echo "FAIL: Mothership derives and owns the test-cluster workspace from the cluster UUID; pass '' instead of a workspace root"
    exit 2
 fi
 
@@ -31,12 +37,6 @@ then
 fi
 
 timestamp="$(date -u +%Y%m%d-%H%M%S)"
-if [[ -z "${WORKSPACE_ROOT}" ]]
-then
-   WORKSPACE_ROOT="/tmp/nametag-test-local-1brain-${timestamp}"
-else
-   WORKSPACE_ROOT="$(realpath -m "${WORKSPACE_ROOT}")"
-fi
 
 if [[ -z "${CLUSTER_NAME}" ]]
 then
@@ -44,6 +44,7 @@ then
 fi
 
 mothership_db_path="$(mktemp -u /tmp/prodigy-mothership-test-local-1brain-XXXXXX.db)"
+create_log="$(mktemp /tmp/prodigy-mothership-test-local-1brain-create-XXXXXX.log)"
 cluster_removed=0
 
 cleanup()
@@ -56,7 +57,8 @@ cleanup()
          "${MOTHERSHIP_BIN}" removeCluster "${CLUSTER_NAME}" >/dev/null 2>&1 || true
    fi
 
-   rm -rf "${WORKSPACE_ROOT}" "${mothership_db_path}"
+   # Mothership removeCluster owns the test workspace; the harness never deletes it.
+   rm -rf "${mothership_db_path}" "${create_log}"
 }
 trap cleanup EXIT
 
@@ -80,7 +82,6 @@ read -r -d '' REQUEST_JSON <<EOF || true
     }
   ],
   "test": {
-    "workspaceRoot": "${WORKSPACE_ROOT}",
     "machineCount": 1,
     "brainBootstrapFamily": "ipv4",
     "enableFakeIpv4Boundary": false
@@ -90,15 +91,21 @@ EOF
 
 echo "creating test cluster via mothership createCluster"
 echo "  clusterName=${CLUSTER_NAME}"
-echo "  workspaceRoot=${WORKSPACE_ROOT}"
 
 set +e
 timeout --preserve-status -k 3s 90s \
    env \
       PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-      "${MOTHERSHIP_BIN}" createCluster "${REQUEST_JSON}"
-status="$?"
+      "${MOTHERSHIP_BIN}" createCluster "${REQUEST_JSON}" 2>&1 | tee "${create_log}"
+status="${PIPESTATUS[0]}"
 set -e
+WORKSPACE_ROOT="$(sed -n 's/^    test workspaceRoot=\([^ ]*\) .*/\1/p' "${create_log}" | tail -n 1)"
+[[ "${WORKSPACE_ROOT}" =~ ^/var/lib/prodigy-test-clusters/prodigy-vdc-0x[0-9a-fA-F]{1,32}$ ]] || WORKSPACE_ROOT=""
+if [[ "${status}" -eq 0 && -z "${WORKSPACE_ROOT}" ]]
+then
+   echo "FAIL: createCluster did not report its Mothership-managed test workspace"
+   exit 1
+fi
 
 if [[ "${status}" -eq 0 ]]
 then
@@ -126,13 +133,13 @@ then
    exit 0
 fi
 
-if [[ -f "${WORKSPACE_ROOT}/test-cluster-runner.log" ]]
+if [[ -n "${WORKSPACE_ROOT}" && -f "${WORKSPACE_ROOT}/test-cluster-runner.log" ]]
 then
    echo "--- runner log ---"
    sed -n '1,160p' "${WORKSPACE_ROOT}/test-cluster-runner.log"
 fi
 
-if [[ -f "${WORKSPACE_ROOT}/brain1.start1.stdout.log" ]]
+if [[ -n "${WORKSPACE_ROOT}" && -f "${WORKSPACE_ROOT}/brain1.start1.stdout.log" ]]
 then
    echo "--- brain1 log ---"
    sed -n '1,200p' "${WORKSPACE_ROOT}/brain1.start1.stdout.log"

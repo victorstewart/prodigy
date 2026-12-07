@@ -44,8 +44,9 @@ QUIC_PROBE_BIN="$(readlink -f "${QUIC_PROBE_BIN}" 2>/dev/null || printf '%s' "${
 target_arch="$(prodigy_dev_detect_target_arch)"
 
 tmpdir="$(mktemp -d)"
-workspace_root="${tmpdir}/workspace"
-manifest_path="${workspace_root}/test-cluster-manifest.json"
+# Mothership derives and owns the test workspace; read it back after createCluster.
+workspace_root=""
+manifest_path=""
 cluster_name="quic-wormhole-$(date -u +%Y%m%d-%H%M%S)"
 mothership_db_path="${tmpdir}/mothership-quic.tidesdb"
 keep_tmp="${PRODIGY_DEV_KEEP_TMP:-0}"
@@ -87,7 +88,6 @@ cleanup()
 }
 trap cleanup EXIT
 
-mkdir -p "${workspace_root}"
 
 application_id=6
 external_quic_port=443
@@ -112,7 +112,6 @@ read -r -d '' CREATE_REQUEST <<EOF || true
     }
   ],
   "test": {
-    "workspaceRoot": "${workspace_root}",
     "machineCount": 1,
     "brainBootstrapFamily": "ipv4",
     "enableFakeIpv4Boundary": true
@@ -130,6 +129,14 @@ then
    exit 1
 fi
 cluster_created=1
+
+if ! workspace_root="$(prodigy_dev_resolve_managed_test_workspace "${create_log}")"
+then
+   echo "FAIL: createCluster did not report its Mothership-managed test workspace"
+   sed -n '1,200p' "${create_log}" || true
+   exit 1
+fi
+manifest_path="${workspace_root}/test-cluster-manifest.json"
 
 for _ in $(seq 1 300)
 do

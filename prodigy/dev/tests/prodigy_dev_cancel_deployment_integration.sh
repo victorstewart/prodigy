@@ -93,7 +93,8 @@ esac
 
 mkdir -p "${repo_root}/.run"
 task_root="$(mktemp -d "${repo_root}/.run/cancel-deployment-integration.XXXXXX")"
-workspace="${task_root}/workspace"
+# Mothership derives and owns the workspace; read it back from its create report.
+workspace=
 evidence="${task_root}/evidence"
 mothership_db="${task_root}/mothership.tidesdb"
 cluster_name="cancel-deployment-$$-${RANDOM}"
@@ -127,11 +128,11 @@ cleanup()
    if [[ "${status}" -ne 0 || "${preserve}" == 1 ]]
    then
       mkdir -p "${evidence}/guest-control" "${evidence}/guest-node-logs"
-      if [[ -d "${workspace}/cancel-deployment-test" ]]
+      if [[ -n "${workspace}" && -d "${workspace}/cancel-deployment-test" ]]
       then
          cp -a "${workspace}/cancel-deployment-test/." "${evidence}/guest-control/" 2>/dev/null || true
       fi
-      if [[ -f "${workspace}/test-cluster-manifest.json" ]]
+      if [[ -n "${workspace}" && -f "${workspace}/test-cluster-manifest.json" ]]
       then
          cp -p "${workspace}/test-cluster-manifest.json" "${evidence}/guest-manifest.json" 2>/dev/null || true
          while IFS= read -r log_path
@@ -166,7 +167,6 @@ export PRODIGY_DEV_CANCEL_TEST_DIR=/mnt/prodigy-vdc-workspace/cancel-deployment-
 
 create_request="$(jq -nc \
    --arg name "${cluster_name}" \
-   --arg workspace "${workspace}" \
    '{
       name:$name,
       deploymentMode:"test",
@@ -174,7 +174,6 @@ create_request="$(jq -nc \
       autoscaleIntervalSeconds:180,
       machineSchemas:[{schema:"test-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],
       test:{
-         workspaceRoot:$workspace,
          machineCount:4,
          machineLogicalCores:8,
          machineMemoryMB:16384,
@@ -189,6 +188,9 @@ run_mothership createCluster "${create_request}" >"${evidence}/create-cluster.lo
    fail "Mothership could not create the test cluster"
 }
 cluster_created=1
+workspace="$(sed -n 's/^    test workspaceRoot=\([^ ]*\) .*/\1/p' "${evidence}/create-cluster.log" | tail -n 1)"
+[[ "${workspace}" =~ ^/var/lib/prodigy-test-clusters/prodigy-vdc-0x[0-9a-fA-F]{1,32}$ ]] ||
+   fail "createCluster did not report its Mothership-managed test workspace"
 
 manifest="${workspace}/test-cluster-manifest.json"
 for _ in $(seq 1 600)

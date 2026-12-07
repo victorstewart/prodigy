@@ -321,8 +321,9 @@ static MothershipPairControlBoundaryDescriptor validPairControlBoundary(
   boundary.operationUUID = intent.operationUUID;
   boundary.firstClusterUUID = intent.firstClusterUUID;
   boundary.secondClusterUUID = intent.secondClusterUUID;
-  boundary.firstWorkspace = "/tmp/prodigy-control-first"_ctv;
-  boundary.secondWorkspace = "/tmp/prodigy-control-second"_ctv;
+  // Pair workspaces are the Mothership-derived test-cluster workspaces.
+  mothershipDeriveTestClusterWorkspaceRoot(intent.firstClusterUUID, boundary.firstWorkspace);
+  mothershipDeriveTestClusterWorkspaceRoot(intent.secondClusterUUID, boundary.secondWorkspace);
   boundary.firstRuntimeIdentity = "4701"_ctv;
   boundary.secondRuntimeIdentity = "4702"_ctv;
   boundary.firstPrivateIPv6Subnet = "fd42:4242:4242:1::/64"_ctv;

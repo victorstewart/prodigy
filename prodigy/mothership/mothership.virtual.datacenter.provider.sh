@@ -320,11 +320,15 @@ finally:
 ' "${log_path}" "${segments}" "${segment_bytes}" "${first_bytes}"
 }
 
+# Mothership derives every workspace from the cluster UUID under one fixed
+# root-owned base.  The provider creates and recursively deletes it as root, so
+# never accept any other caller-selected directory.
 valid_workspace()
 {
    local canonical
+   [[ "$1" =~ ^/var/lib/prodigy-test-clusters/prodigy-vdc-0x[0-9a-fA-F]{1,32}$ ]] || return 1
    canonical="$(realpath -m -- "$1")" || return 1
-   [[ "${canonical}" == "$1" && "$1" == /*/* && "$1" != */ ]]
+   [[ "${canonical}" == "$1" ]]
 }
 
 vdc_interface_suffix()
@@ -403,6 +407,18 @@ disable_owned_boundary_host_tx_checksum()
 valid_control_socket_path()
 {
    [[ "$1" =~ ^/tmp/prodigy-vdc-0x[0-9a-fA-F]{1,32}(-d([1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5]))?/mothership\.sock$ ]]
+}
+
+# The workspace and control socket are both derived from the same cluster UUID.
+# Bind them so one cluster's lifecycle can never clean another's paths.
+valid_workspace_control_pair()
+{
+   local workspace="$1" control_socket_path="$2" cluster_id
+   valid_workspace "${workspace}" && valid_control_socket_path "${control_socket_path}" || return 1
+   cluster_id="${control_socket_path#/tmp/prodigy-vdc-}"
+   cluster_id="${cluster_id%/mothership.sock}"
+   cluster_id="${cluster_id%-d*}"
+   [[ "${workspace}" == "/var/lib/prodigy-test-clusters/prodigy-vdc-${cluster_id}" ]]
 }
 
 network_fragment_from_control_socket_path()
@@ -4122,7 +4138,7 @@ stop_datacenter_locked()
    command -v realpath >/dev/null
    command -v seq >/dev/null
    command -v tr >/dev/null
-   valid_workspace "${workspace}" && valid_control_socket_path "${control_socket_path}" || return 2
+   valid_workspace_control_pair "${workspace}" "${control_socket_path}" || return 2
    if pair_workspace_reset_flagged "${workspace}"; then
       workspace_reset_only_cleanup "${workspace}" "${control_socket_path}"
       return
@@ -4228,7 +4244,7 @@ launch_datacenter()
    [[ ( "$#" -eq 12 || "$#" -eq 13 || "$#" -eq 14 || "$#" -eq 15 ) && "${EUID}" -eq 0 ]] || return 2
    local workspace="$1"
    local control_socket_path="${12}"
-   valid_workspace "${workspace}" && valid_control_socket_path "${control_socket_path}" || return 2
+   valid_workspace_control_pair "${workspace}" "${control_socket_path}" || return 2
    command -v nohup >/dev/null
    command -v realpath >/dev/null
    command -v setsid >/dev/null
@@ -5040,7 +5056,7 @@ then
 fi
 private6_subnet="${private6_prefix}::/64"
 
-if ! valid_workspace "${workspace}" ||
+if ! valid_workspace_control_pair "${workspace}" "${control_socket_path}" ||
    ! [[ "${machine_count}" =~ ^[0-9]+$ ]] || [[ "${machine_count}" -lt 1 || "${machine_count}" -gt 128 ]] ||
    ! [[ "${brain_count}" =~ ^[0-9]+$ ]] || [[ "${brain_count}" -lt 1 || "${brain_count}" -gt "${machine_count}" ]] ||
    ! [[ "${inter_container_mtu}" =~ ^[0-9]+$ ]] || [[ "${inter_container_mtu}" -lt 1280 || "${inter_container_mtu}" -gt 65495 ]] ||

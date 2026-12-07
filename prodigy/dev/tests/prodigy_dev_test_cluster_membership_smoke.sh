@@ -9,7 +9,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ -z "${PRODIGY_BIN}" || -z "${MOTHERSHIP_BIN}" ]]
 then
-   echo "usage: $0 /path/to/prodigy /path/to/mothership [workspace-root] [cluster-name]"
+   echo "usage: $0 /path/to/prodigy /path/to/mothership [''] [cluster-name]"
+   exit 2
+fi
+
+if [[ -n "${WORKSPACE_ROOT}" ]]
+then
+   echo "FAIL: Mothership derives and owns the test-cluster workspace from the cluster UUID; pass '' instead of a workspace root"
    exit 2
 fi
 
@@ -31,12 +37,6 @@ then
 fi
 
 timestamp="$(date -u +%Y%m%d-%H%M%S)"
-if [[ -z "${WORKSPACE_ROOT}" ]]
-then
-   WORKSPACE_ROOT="/tmp/nametag-test-membership-3brains-${timestamp}"
-else
-   WORKSPACE_ROOT="$(realpath -m "${WORKSPACE_ROOT}")"
-fi
 
 if [[ -z "${CLUSTER_NAME}" ]]
 then
@@ -44,7 +44,7 @@ then
 fi
 
 mothership_db_path="$(mktemp -u /tmp/nametag-mothership-test-membership-XXXXXX.db)"
-manifest_path="${WORKSPACE_ROOT}/test-cluster-manifest.json"
+manifest_path=""
 cluster_removed=0
 
 cleanup()
@@ -56,7 +56,8 @@ cleanup()
          PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
          "${MOTHERSHIP_BIN}" removeCluster "${CLUSTER_NAME}" >/dev/null 2>&1 || true
    fi
-   rm -rf "${WORKSPACE_ROOT}" "${mothership_db_path}"
+   # Mothership removeCluster owns the test workspace; the harness never deletes it.
+   rm -rf "${mothership_db_path}"
 }
 trap cleanup EXIT
 
@@ -123,7 +124,7 @@ remove_cluster_and_assert_cleanup()
 
    cluster_removed=1
 
-   if [[ -e "${WORKSPACE_ROOT}" ]]
+   if [[ -n "${WORKSPACE_ROOT}" && -e "${WORKSPACE_ROOT}" ]]
    then
       echo "FAIL: test cluster workspace still exists after removeCluster"
       exit 1
@@ -183,7 +184,6 @@ read -r -d '' CREATE_JSON <<EOF || true
     }
   ],
   "test": {
-    "workspaceRoot": "${WORKSPACE_ROOT}",
     "machineCount": 3,
     "brainBootstrapFamily": "ipv4",
     "enableFakeIpv4Boundary": false
@@ -209,6 +209,14 @@ then
    echo "FAIL: createCluster did not report success"
    exit 1
 fi
+
+WORKSPACE_ROOT="$(sed -n 's/^    test workspaceRoot=\([^ ]*\) .*/\1/p' <<< "${create_output}" | tail -n 1)"
+if [[ ! "${WORKSPACE_ROOT}" =~ ^/var/lib/prodigy-test-clusters/prodigy-vdc-0x[0-9a-fA-F]{1,32}$ ]]
+then
+   echo "FAIL: createCluster did not report its Mothership-managed test workspace"
+   exit 1
+fi
+manifest_path="${WORKSPACE_ROOT}/test-cluster-manifest.json"
 
 assert_manifest_shape 3 3
 echo "cluster report after create"

@@ -57,9 +57,10 @@ then
 fi
 
 tmpdir="$(mktemp -d "${REPO_ROOT}/.run/prodigy-dev-host-tcp-unit.XXXXXX")"
-workspace_root="${tmpdir}/workspace"
+# Mothership derives and owns the test workspace; read it back after createCluster.
+workspace_root=""
 workspace_archive="${tmpdir}/workspace-retained"
-manifest_path="${workspace_root}/test-cluster-manifest.json"
+manifest_path=""
 plan_json="${tmpdir}/deploy.plan.json"
 container_blob="${tmpdir}/deploy.container.zst"
 discombobulator_file="${tmpdir}/HostTCP.DiscombobuFile"
@@ -686,7 +687,6 @@ read -r -d '' create_request <<EOF || true
     }
   ],
   "test": {
-    "workspaceRoot": "${workspace_root}",
     "machineCount": 3,
     "brainBootstrapFamily": "ipv4",
     "enableFakeIpv4Boundary": false,
@@ -704,6 +704,11 @@ then
    fail "mothership createCluster did not succeed for host tcp regression"
 fi
 cluster_created=1
+
+workspace_root="$(sed -n 's/^    test workspaceRoot=\([^ ]*\) .*/\1/p' "${tmpdir}/create_cluster.log" | tail -n 1)"
+[[ "${workspace_root}" =~ ^/var/lib/prodigy-test-clusters/prodigy-vdc-0x[0-9a-fA-F]{1,32}$ ]] ||
+   fail "createCluster did not report its Mothership-managed test workspace"
+manifest_path="${workspace_root}/test-cluster-manifest.json"
 
 if ! timeout 60s bash -lc '
    while [[ ! -s "'"${manifest_path}"'" ]]

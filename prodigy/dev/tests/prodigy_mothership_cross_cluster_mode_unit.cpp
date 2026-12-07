@@ -23,7 +23,7 @@ static MothershipProdigyCluster cluster(const char *name, uint128_t uuid)
   result.deploymentMode = MothershipClusterDeploymentMode::test;
   result.architecture = nametagCurrentBuildMachineArchitecture();
   result.test.specified = true;
-  result.test.workspaceRoot.snprintf<"/tmp/prodigy-cross-cluster-mode-{itoh}"_ctv>(uuid);
+  mothershipDeriveTestClusterWorkspaceRoot(uuid, result.test.workspaceRoot);
   result.test.machineCount = 1; result.test.enableFakeIpv4Boundary = false;
   result.nBrains = 1; result.includeLocalMachine = false; result.topology.version = 1;
   ClusterMachine machine = {}; machine.uuid = uuid + 0x10000; machine.isBrain = true;

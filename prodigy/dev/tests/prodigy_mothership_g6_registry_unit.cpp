@@ -20,7 +20,7 @@ static void enableCrossClusterFixtureCluster(MothershipClusterRegistry& registry
   cluster.name.snprintf<"cross-cluster-fixture-{itoh}"_ctv>(uuid); cluster.clusterUUID = uuid;
   cluster.deploymentMode = MothershipClusterDeploymentMode::test;
   cluster.architecture = nametagCurrentBuildMachineArchitecture();
-  cluster.test.specified = true; cluster.test.workspaceRoot.snprintf<"/tmp/prodigy-cross-cluster-fixture-{itoh}"_ctv>(uuid);
+  cluster.test.specified = true; mothershipDeriveTestClusterWorkspaceRoot(uuid, cluster.test.workspaceRoot);
   cluster.test.machineCount = 1; cluster.test.enableFakeIpv4Boundary = false;
   cluster.nBrains = 1; cluster.includeLocalMachine = false; cluster.topology.version = 1;
   ClusterMachine machine = {}; machine.uuid = uuid + 0x10000; machine.isBrain = true;
@@ -366,7 +366,7 @@ static void graphMembershipRegressions(const String& path)
       cluster.deploymentMode = MothershipClusterDeploymentMode::test;
       cluster.architecture = nametagCurrentBuildMachineArchitecture();
       cluster.test.specified = true;
-      cluster.test.workspaceRoot.snprintf<"{}/graph-{itoh}"_ctv>(path, uuid);
+      mothershipDeriveTestClusterWorkspaceRoot(uuid, cluster.test.workspaceRoot);
       cluster.test.machineCount = 1; cluster.test.enableFakeIpv4Boundary = false;
       cluster.nBrains = 1; cluster.includeLocalMachine = false;
       cluster.topology.version = 7;
@@ -527,7 +527,7 @@ static void graphMembershipRegressions(const String& path)
     // This is a new real cluster identity, not a clone of the sibling site's
     // globally leased address byte. Let the registry allocate a fresh tag.
     fresh.datacenterFragment = 0;
-    fresh.test.workspaceRoot.snprintf<"{}/graph-204"_ctv>(path);
+    mothershipDeriveTestClusterWorkspaceRoot(fresh.clusterUUID, fresh.test.workspaceRoot);
     fresh.controls.clear(); fresh.topology.machines[0].uuid = 0x1204;
     assert(registry.createCluster(fresh, &fresh, &failure));
     bool freshModeResumed = false;

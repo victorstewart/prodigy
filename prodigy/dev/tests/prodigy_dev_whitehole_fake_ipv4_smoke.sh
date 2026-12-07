@@ -53,8 +53,9 @@ WHITEHOLE_BIN="$(readlink -f "${WHITEHOLE_BIN}" 2>/dev/null || printf '%s' "${WH
 target_arch="$(prodigy_dev_detect_target_arch)"
 
 tmpdir="$(mktemp -d)"
-workspace_root="${tmpdir}/workspace"
-manifest_path="${workspace_root}/test-cluster-manifest.json"
+# Mothership derives and owns the test workspace; read it back after createCluster.
+workspace_root=""
+manifest_path=""
 control_socket_path=""
 keep_tmp="${PRODIGY_DEV_KEEP_TMP:-0}"
 cluster_name="whitehole-fake-ipv4-$(date -u +%Y%m%d-%H%M%S)"
@@ -106,7 +107,6 @@ cleanup()
 }
 trap cleanup EXIT
 
-mkdir -p "${workspace_root}"
 
 application_id=6
 version_id=$(( ($(date +%s%N) & 281474976710655) ))
@@ -140,7 +140,6 @@ read -r -d '' CREATE_REQUEST <<EOF || true
     ]
   },
   "test": {
-    "workspaceRoot": "${workspace_root}",
     "machineCount": 1,
     "brainBootstrapFamily": "ipv4",
     "enableFakeIpv4Boundary": true
@@ -158,6 +157,14 @@ then
    exit 1
 fi
 cluster_created=1
+
+if ! workspace_root="$(prodigy_dev_resolve_managed_test_workspace "${create_log}")"
+then
+   echo "FAIL: createCluster did not report its Mothership-managed test workspace"
+   sed -n '1,200p' "${create_log}" || true
+   exit 1
+fi
+manifest_path="${workspace_root}/test-cluster-manifest.json"
 
 read -r -d '' ROUTABLE_SUBNET_REQUEST <<EOF || true
 {

@@ -55,7 +55,7 @@ static MothershipProdigyCluster crossClusterFixtureCluster(const String& name, u
   cluster.deploymentMode = MothershipClusterDeploymentMode::test;
   cluster.architecture = nametagCurrentBuildMachineArchitecture();
   cluster.test.specified = true;
-  cluster.test.workspaceRoot.snprintf<"/tmp/prodigy-cross-cluster-fixture-{itoh}"_ctv>(uuid);
+  mothershipDeriveTestClusterWorkspaceRoot(uuid, cluster.test.workspaceRoot);
   cluster.test.machineCount = 1; cluster.test.enableFakeIpv4Boundary = false;
   cluster.nBrains = 1; cluster.includeLocalMachine = false; cluster.topology.version = 1;
   ClusterMachine machine = {}; machine.uuid = uuid + 0x10000; machine.isBrain = true;
@@ -1641,7 +1641,6 @@ int main(int argc, char** argv)
   testLocal.deploymentMode = MothershipClusterDeploymentMode::test;
   testLocal.nBrains = 2;
   testLocal.test.specified = true;
-  testLocal.test.workspaceRoot = "/tmp/nametag-test-local"_ctv;
   testLocal.test.machineCount = 3;
   testLocal.test.storageDeviceCount = 2;
   testLocal.test.storageDeviceMB = 768;
@@ -2029,12 +2028,21 @@ int main(int argc, char** argv)
     suite.expect(createdCluster.clusterUUID != 0, "create_test_local_cluster_uuid_generated");
     storedTestLocal.clusterUUID = createdCluster.clusterUUID;
     storedTestLocal.datacenterFragment = createdCluster.datacenterFragment;
+    mothershipDeriveTestClusterWorkspaceRoot(createdCluster.clusterUUID, storedTestLocal.test.workspaceRoot);
     mothershipResolveTestClusterControlRecord(storedTestLocal.controls, storedTestLocal);
     suite.expect(equalClusters(storedTestLocal, createdCluster), "create_test_local_normalized");
+    {
+      String expectedWorkspace = {};
+      expectedWorkspace.assign("/var/lib/prodigy-test-clusters/prodigy-vdc-"_ctv);
+      String clusterID = {}; clusterID.assignItoh(createdCluster.clusterUUID);
+      expectedWorkspace.append(clusterID);
+      suite.expect(createdCluster.test.workspaceRoot.equals(expectedWorkspace) &&
+                       mothershipTestClusterWorkspaceRootOwned(createdCluster),
+                   "create_test_local_derives_mothership_owned_workspace");
+    }
 
     MothershipProdigyCluster secondTestLocal = testLocal;
     secondTestLocal.name = "test-local-second"_ctv;
-    secondTestLocal.test.workspaceRoot = "/tmp/nametag-test-local-second"_ctv;
     MothershipProdigyCluster storedSecondTestLocal = {};
     bool createSecondTestLocal = registry.createCluster(secondTestLocal, &storedSecondTestLocal, &failure);
     suite.expect(createSecondTestLocal, "create_second_test_local");
@@ -2084,7 +2092,6 @@ int main(int argc, char** argv)
 
       MothershipProdigyCluster testCollision = testLocal;
       testCollision.name = "test-collides-with-ewr"_ctv;
-      testCollision.test.workspaceRoot = "/tmp/prodigy-test-collides-with-ewr"_ctv;
       testCollision.datacenterFragment = storedEwr.datacenterFragment;
       suite.expect(!globalLeaseRegistry.createCluster(testCollision, nullptr, &failure) &&
                        failure.equals("cluster datacenter fragment already leased"_ctv),
@@ -2105,33 +2112,67 @@ int main(int argc, char** argv)
                    "global_datacenter_fragment_existing_lease_persists");
     }
 
+    // A caller can never choose a test workspace: another cluster's root, a
+    // nested path, or any arbitrary host directory is rejected outright.
     MothershipProdigyCluster duplicateTestWorkspace = testLocal;
     duplicateTestWorkspace.name = "test-local-duplicate-workspace"_ctv;
+    duplicateTestWorkspace.test.workspaceRoot = storedTestLocal.test.workspaceRoot;
+    const String ownedWorkspaceReason =
+        "test.workspaceRoot is owned by Mothership and derived from the cluster UUID under /var/lib/prodigy-test-clusters; omit it from the request"_ctv;
     suite.expect(!registry.createCluster(duplicateTestWorkspace, nullptr, &failure),
                  "create_test_duplicate_workspace_rejected");
-    suite.expect(failure.equals("test workspace overlaps another cluster"_ctv),
-                 "create_test_duplicate_workspace_reason");
+    suite.expect(failure.equals(ownedWorkspaceReason), "create_test_duplicate_workspace_reason");
 
     duplicateTestWorkspace.test.workspaceRoot.append("/child"_ctv);
     suite.expect(!registry.createCluster(duplicateTestWorkspace, nullptr, &failure),
                  "create_test_nested_workspace_rejected");
-    suite.expect(failure.equals("test workspace overlaps another cluster"_ctv),
-                 "create_test_nested_workspace_reason");
+    suite.expect(failure.equals(ownedWorkspaceReason), "create_test_nested_workspace_reason");
+
+    for (const char *hostile : {"/var/lib/x", "/", "/tmp/nametag-test-local", "/root", "/home/alice",
+                                "/var/lib/prodigy-test-clusters", "/var/lib/prodigy-test-clusters/prodigy-vdc-0x1/../../x",
+                                "relative/workspace", "/var/lib/prodigy-test-clusters/prodigy-vdc-0x1234"})
+    {
+      std::string label = std::string("create_test_rejects_caller_supplied_workspace:") + hostile;
+      MothershipProdigyCluster hostileWorkspace = testLocal;
+      hostileWorkspace.name = "test-hostile-workspace"_ctv;
+      hostileWorkspace.test.workspaceRoot = String(hostile);
+      failure.clear();
+      suite.expect(!registry.createCluster(hostileWorkspace, nullptr, &failure) && failure.equals(ownedWorkspaceReason),
+                   label.c_str());
+    }
+
+    {
+      String exactRegistryPath = {};
+      exactRegistryPath.snprintf<"{}/exact-derived-workspace"_ctv>(dbPath);
+      MothershipClusterRegistry exactRegistry(exactRegistryPath);
+      MothershipProdigyCluster exact = testLocal;
+      exact.name = "test-exact-derived-workspace"_ctv;
+      exact.clusterUUID = 0xabc123;
+      exact.test.workspaceRoot = "/var/lib/prodigy-test-clusters/prodigy-vdc-0xabc123"_ctv;
+      MothershipProdigyCluster storedExact = {};
+      suite.expect(exactRegistry.createCluster(exact, &storedExact, &failure) &&
+                       storedExact.test.workspaceRoot.equals("/var/lib/prodigy-test-clusters/prodigy-vdc-0xabc123"_ctv),
+                   "create_test_accepts_exact_mothership_derived_workspace");
+      MothershipProdigyCluster corrupted = storedExact;
+      corrupted.test.workspaceRoot = "/var/lib/x"_ctv;
+      suite.expect(!exactRegistry.upsertCluster(corrupted, nullptr, &failure) && failure.equals(ownedWorkspaceReason),
+                   "upsert_test_rejects_rewritten_workspace");
+    }
     {
       String isolatedRegistryPath = {};
       isolatedRegistryPath.snprintf<"{}/fake-boundary-overlap"_ctv>(dbPath);
       MothershipClusterRegistry isolatedRegistry(isolatedRegistryPath);
       MothershipProdigyCluster isolatedFake = testLocal;
-      isolatedFake.test.workspaceRoot = "/tmp/prodigy-fake-boundary/owner/child"_ctv;
       isolatedFake.test.enableFakeIpv4Boundary = true;
-      suite.expect(isolatedRegistry.createCluster(isolatedFake, nullptr, &failure),
+      MothershipProdigyCluster storedIsolatedFake = {};
+      suite.expect(isolatedRegistry.createCluster(isolatedFake, &storedIsolatedFake, &failure),
                    "create_isolated_fake_boundary");
       MothershipProdigyCluster contender = secondTestLocal;
-      contender.test.workspaceRoot = "/tmp/prodigy-fake-boundary/owner"_ctv;
+      contender.test.workspaceRoot = "/var/lib/prodigy-test-clusters"_ctv;
       suite.expect(!isolatedRegistry.createCluster(contender, nullptr, &failure) &&
-                       failure.equals("test workspace overlaps another cluster"_ctv),
+                       failure.equals(ownedWorkspaceReason),
                    "create_test_ancestor_workspace_rejected");
-      contender.test.workspaceRoot = "/tmp/prodigy-without-fake-boundary"_ctv;
+      contender.test.workspaceRoot.clear();
       suite.expect(!isolatedRegistry.createCluster(contender, nullptr, &failure) &&
                        failure.equals("test fake IPv4 boundary is single-tenant until its public boundary domain is virtualized"_ctv),
                    "create_normal_test_with_existing_fake_boundary_rejected");
@@ -2139,7 +2180,6 @@ int main(int argc, char** argv)
 
     MothershipProdigyCluster fakeBoundaryTest = secondTestLocal;
     fakeBoundaryTest.name = "test-fake-boundary"_ctv;
-    fakeBoundaryTest.test.workspaceRoot = "/tmp/test-fake-boundary"_ctv;
     fakeBoundaryTest.test.enableFakeIpv4Boundary = true;
     suite.expect(!registry.createCluster(fakeBoundaryTest, nullptr, &failure),
                  "create_test_fake_boundary_with_existing_cluster_rejected");
@@ -2713,7 +2753,6 @@ int main(int argc, char** argv)
     v9UpsertPath.snprintf<"{}/public-ingress-v9-upsert"_ctv>(dbPath);
     MothershipProdigyCluster desired = testLocal;
     desired.name = "test-public-ingress-v9-upsert"_ctv;
-    desired.test.workspaceRoot = "/tmp/test-public-ingress-v9-upsert"_ctv;
     desired.test.enableFakeIpv4Boundary = true;
     desired.test.fakePublicIngressSourcePreservingIPv4 = "198.18.0.2"_ctv;
     desired.controls.clear();
@@ -2756,7 +2795,6 @@ int main(int argc, char** argv)
     spareDbPath.snprintf<"{}/test-spare-v6"_ctv>(dbPath);
     MothershipProdigyCluster spare = testLocal;
     spare.name = "test-spare-v6"_ctv;
-    spare.test.workspaceRoot = "/tmp/nametag-test-spare-v6"_ctv;
     spare.test.spareMachineCount = 1;
     spare.test.storageDeviceCount = 0;
     spare.internalTransportProfile = MothershipInternalTransportProfile::aegisX25519V1;

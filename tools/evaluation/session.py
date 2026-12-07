@@ -168,8 +168,7 @@ def start(root, manifest):
                 "name": name, "deploymentMode": "test", "nBrains": 1,
                 "machineSchemas": [{"schema": "evaluation", "kind": "vm", "vmImageURI": "test://virtual-datacenter"}],
                 "resourceReservation": "smoke", "osUpdatesEnabled": False,
-                "test": {"workspaceRoot": "/tmp/prodigy-evaluation-" + name,
-                         "machineCount": 1, "machineLogicalCores": 2, "machineMemoryMB": 2048,
+                "test": {"machineCount": 1, "machineLogicalCores": 2, "machineMemoryMB": 2048,
                          "machineStorageMB": 4096, "brainBootstrapFamily": "ipv4",
                          "enableFakeIpv4Boundary": True, "interContainerMTU": 9000}}
             write_json(run / "cluster.json", request)

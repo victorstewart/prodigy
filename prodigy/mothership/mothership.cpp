@@ -5165,8 +5165,19 @@ static bool mothershipPrepareVirtualDatacenterSpare(const MothershipProdigyClust
       write("ready", "1\n"_ctv);
 }
 
+static bool mothershipRequireOwnedTestClusterWorkspace(const MothershipProdigyCluster& cluster, String *failure)
+{
+  if (mothershipTestClusterWorkspaceRootOwned(cluster)) return true;
+  if (failure)
+  {
+    failure->snprintf<"refusing test cluster workspace {}: it is not the Mothership-derived workspace for this cluster UUID"_ctv>(cluster.test.workspaceRoot);
+  }
+  return false;
+}
+
 static bool mothershipStartVirtualDatacenterProvider(const MothershipProdigyCluster& cluster, String *failure = nullptr)
 {
+  if (!mothershipRequireOwnedTestClusterWorkspace(cluster, failure)) return false;
   struct stat netns = {};
   if (::stat("/proc/self/ns/net", &netns) != 0 || netns.st_ino == 0)
   {
@@ -5242,6 +5253,7 @@ static bool mothershipStartVirtualDatacenterProvider(const MothershipProdigyClus
 
 static bool mothershipStopVirtualDatacenterProvider(const MothershipProdigyCluster& cluster, String *failure = nullptr)
 {
+  if (!mothershipRequireOwnedTestClusterWorkspace(cluster, failure)) return false;
   Vector<String> arguments = {};
   arguments.emplace_back("--stop"_ctv);
   arguments.push_back(cluster.test.workspaceRoot);
@@ -5654,7 +5666,7 @@ static bool mothershipSnapshotLocalTestClusterFailureWorkspace(const MothershipP
 {
   snapshotPath.clear();
 
-  if (cluster.test.workspaceRoot.size() == 0)
+  if (cluster.test.workspaceRoot.size() == 0 || !mothershipRequireOwnedTestClusterWorkspace(cluster, failure))
   {
     return false;
   }

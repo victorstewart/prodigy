@@ -49,10 +49,12 @@ limitations_path="${run_root}/limitations.txt"
 bundle_sha256="$(sha256sum "${bundle_path}" | awk '{print $1}')"
 first_name="two-cluster-a-$$-${RANDOM}"
 second_name="two-cluster-b-$$-${RANDOM}"
-first_workspace="${run_root}/workspace-a"
-second_workspace="${run_root}/workspace-b"
-first_manifest="${first_workspace}/test-cluster-manifest.json"
-second_manifest="${second_workspace}/test-cluster-manifest.json"
+# Mothership derives and owns each workspace; read them back from createCluster.
+first_workspace=
+second_workspace=
+first_manifest=
+second_manifest=
+managed_workspace_pattern='^/var/lib/prodigy-test-clusters/prodigy-vdc-0x[0-9a-fA-F]{1,32}$'
 first_attempted=0
 second_attempted=0
 bootstrap_observer_pid=
@@ -158,11 +160,10 @@ trap 'exit 143' TERM
 create_request()
 {
    local name="$1"
-   local workspace="$2"
-   jq -nc --arg name "${name}" --arg workspace "${workspace}" \
+   jq -nc --arg name "${name}" \
       '{name:$name,deploymentMode:"test",nBrains:3,autoscaleIntervalSeconds:180,
         machineSchemas:[{schema:"coexistence-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],
-        test:{workspaceRoot:$workspace,machineCount:3,machineLogicalCores:4,machineMemoryMB:8192,
+        test:{machineCount:3,machineLogicalCores:4,machineMemoryMB:8192,
               machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:false,
               interContainerMTU:1500}}'
 }
@@ -170,18 +171,34 @@ create_request()
 create_cluster()
 {
    local name="$1"
-   local workspace="$2"
-   local log_path="$3"
-   local request
-   request="$(create_request "${name}" "${workspace}")"
+   local log_path="$2"
+   local request started_marker="${run_root}/${name}-create-started"
+   CREATED_CLUSTER_WORKSPACE=
+   request="$(create_request "${name}")"
    printf '%s\n' "${request}" >"${run_root}/${name}-request.json"
+   : >"${started_marker}"
    # Creation can remove its provider on failure. Preserve bounded read-only
    # observations while it runs, before the owner removes those log files.
+   # Mothership reports the workspace only after creation, so observe just an
+   # unambiguous new Mothership-derived workspace and never guess.
    (
+      workspace=
       while true
       do
+         if [[ -z "${workspace}" ]]
+         then
+            candidates=()
+            for candidate in /var/lib/prodigy-test-clusters/prodigy-vdc-0x*
+            do
+               [[ -d "${candidate}" && ! -L "${candidate}" && "${candidate}" -nt "${started_marker}" &&
+                  "${candidate}" =~ ${managed_workspace_pattern} &&
+                  "${candidate}" != "${first_workspace}" ]] && candidates+=("${candidate}")
+            done
+            [[ "${#candidates[@]}" == 1 ]] && workspace="${candidates[0]}"
+         fi
          for machine_index in 1 2 3
          do
+            [[ -n "${workspace}" ]] || continue
             machine_log="${workspace}/machine${machine_index}.log"
             if [[ -r "${machine_log}" ]]
             then
@@ -202,7 +219,12 @@ create_cluster()
       sed -n '1,260p' "${log_path}" >&2 || true
       return 1
    fi
-   require_success_receipt "${log_path}" createCluster
+   require_success_receipt "${log_path}" createCluster || return 1
+   CREATED_CLUSTER_WORKSPACE="$(sed -n 's/^    test workspaceRoot=\([^ ]*\) .*/\1/p' "${log_path}" | tail -n 1)"
+   [[ "${CREATED_CLUSTER_WORKSPACE}" =~ ${managed_workspace_pattern} ]] || {
+      echo "FAIL: createCluster did not report its Mothership-managed test workspace" >&2
+      return 1
+   }
 }
 
 report_cluster()
@@ -289,9 +311,13 @@ assert_distinct_boundaries()
 }
 
 first_attempted=1
-create_cluster "${first_name}" "${first_workspace}" "${run_root}/create-first.log"
+create_cluster "${first_name}" "${run_root}/create-first.log"
+first_workspace="${CREATED_CLUSTER_WORKSPACE}"
+first_manifest="${first_workspace}/test-cluster-manifest.json"
 second_attempted=1
-create_cluster "${second_name}" "${second_workspace}" "${run_root}/create-second.log"
+create_cluster "${second_name}" "${run_root}/create-second.log"
+second_workspace="${CREATED_CLUSTER_WORKSPACE}"
+second_manifest="${second_workspace}/test-cluster-manifest.json"
 wait_healthy "${first_name}" first-initial || { echo "FAIL: first cluster did not reach three healthy ready Brains" >&2; exit 1; }
 wait_healthy "${second_name}" second-initial || { echo "FAIL: second cluster did not reach three healthy ready Brains" >&2; exit 1; }
 assert_distinct_boundaries || { echo "FAIL: two Mothership-managed clusters do not have distinct UUID, private prefix, and namespace boundaries" >&2; exit 1; }

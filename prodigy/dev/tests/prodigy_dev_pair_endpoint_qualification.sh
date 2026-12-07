@@ -25,13 +25,8 @@ case "$(uname -m)" in x86_64) ARCH=x86_64;; aarch64|arm64) ARCH=aarch64;; riscv6
 BUNDLE="$(dirname "$PRODIGY_BIN")/prodigy.$ARCH.bundle.tar.zst"
 EXPECTED_BUNDLE_SHA256="$(sha256sum "$BUNDLE" | cut -d' ' -f1)"
 ROOT="$(mktemp -d "$REPO_ROOT/.run/prodigy-pair-endpoint.XXXXXX")"; DB="$ROOT/mothership.tidesdb"; mkdir -p "$ROOT/receipts"
-S="pair-source-$$-$RANDOM"; T="pair-target-$$-$RANDOM"; SW="$ROOT/source-workspace"; TW="$ROOT/target-workspace"; SM="$SW/test-cluster-manifest.json"; TM="$TW/test-cluster-manifest.json"
-if (( G5 )); then
-   # Reuse the canonical COUSIN observer's evidence layout without creating a
-   # second runtime or filesystem owner.
-   SW="$ROOT/first-workspace"; TW="$ROOT/second-workspace"
-   SM="$SW/test-cluster-manifest.json"; TM="$TW/test-cluster-manifest.json"
-fi
+S="pair-source-$$-$RANDOM"; T="pair-target-$$-$RANDOM"; # Mothership derives and owns each workspace; read them back from createCluster.
+SW=; TW=; SM=; TM=
 OP="$(python3 - <<'PY'
 import secrets
 n=secrets.randbits(128) or 1
@@ -170,11 +165,12 @@ cleanup() {
 }
 trap cleanup EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
 request() {
-   jq -nc --arg name "$1" --arg workspace "$2" --argjson g5 "$G5" '
-      {name:$name,deploymentMode:"test",internalTransportProfile:(if $g5 == 1 then "aegis-x25519-v1" else "tls" end),nBrains:3,autoscaleIntervalSeconds:180,machineSchemas:[{schema:"pair-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{workspaceRoot:$workspace,machineCount:3,machineLogicalCores:4,machineMemoryMB:8192,machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:false,interContainerMTU:9000}} +
+   jq -nc --arg name "$1" --argjson g5 "$G5" '
+      {name:$name,deploymentMode:"test",internalTransportProfile:(if $g5 == 1 then "aegis-x25519-v1" else "tls" end),nBrains:3,autoscaleIntervalSeconds:180,machineSchemas:[{schema:"pair-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{machineCount:3,machineLogicalCores:4,machineMemoryMB:8192,machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:false,interContainerMTU:9000}} +
       (if $g5 == 1 then {bgp:{enabled:true,nextHop6:"::1",peers:[{peerASN:64512,peerAddress:"127.0.0.2",sourceAddress:"127.0.0.1"}]}} else {} end)'
 }
-create() { local q; q="$(request "$1" "$2")"; printf '%s\n' "$q" >"$ROOT/$1-request.json"; m "create-$1" 180 "$3" createCluster "$q" && ok "$3" createCluster; }
+create() { local q; q="$(request "$1")"; printf '%s\n' "$q" >"$ROOT/$1-request.json"; m "create-$1" 180 "$2" createCluster "$q" && ok "$2" createCluster; }
+managed_workspace() { prodigy_dev_resolve_managed_test_workspace "$1" || { echo "FAIL: createCluster did not report its Mothership-managed test workspace: $1" >&2; return 1; }; }
 ready() {
    [[ $(rg -c '^[[:space:]]*Machine: state=healthy role=brain ' "$1" || true) = 3 &&
       $(rg -c '^[[:space:]]*lifecycle controlPlaneReachable=1 runtimeReady=1 ' "$1" || true) = 3 &&
@@ -595,7 +591,8 @@ finish_g5_cousin() {
    PAIR_CONTROL=0
 }
 
-SA=1; create "$S" "$SW" "$ROOT/create-source.log"; TA=1; create "$T" "$TW" "$ROOT/create-target.log"
+SA=1; create "$S" "$ROOT/create-source.log"; SW="$(managed_workspace "$ROOT/create-source.log")"; SM="$SW/test-cluster-manifest.json"
+TA=1; create "$T" "$ROOT/create-target.log"; TW="$(managed_workspace "$ROOT/create-target.log")"; TM="$TW/test-cluster-manifest.json"
 waitready "$S" source || { echo "FAIL: source readiness" >&2; exit 1; }; waitready "$T" target || { echo "FAIL: target readiness" >&2; exit 1; }
 SOURCE_CLUSTER_UUID="$(rg -o 'clusterUUID=0x[0-9a-f]+' "$ROOT/create-source.log" | head -n1 | cut -d= -f2)"; TARGET_CLUSTER_UUID="$(rg -o 'clusterUUID=0x[0-9a-f]+' "$ROOT/create-target.log" | head -n1 | cut -d= -f2)"
 [[ -n "$SOURCE_CLUSTER_UUID" && -n "$TARGET_CLUSTER_UUID" && "$SOURCE_CLUSTER_UUID" != "$TARGET_CLUSTER_UUID" && "$(jq -r .privateIPv4Subnet "$SM")" != "$(jq -r .privateIPv4Subnet "$TM")" && "$(jq -r .privateIPv6Subnet "$SM")" != "$(jq -r .privateIPv6Subnet "$TM")" ]] || { echo "FAIL: cluster identities or boundaries overlap" >&2; exit 1; }

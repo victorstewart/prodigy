@@ -626,10 +626,6 @@ int main(void)
   dbRoot.assign(created);
   ScopedEnvVar dbOverride("PRODIGY_MOTHERSHIP_TIDESDB_PATH", dbRoot);
 
-  String testWorkspaceRoot = {};
-  testWorkspaceRoot.assign(dbRoot);
-  testWorkspaceRoot.append("/test-workspace"_ctv);
-  std::filesystem::create_directories(std::filesystem::path(testWorkspaceRoot.c_str()));
 
   String localControlSocketPath = {};
   localControlSocketPath.assign(dbRoot);
@@ -665,7 +661,6 @@ int main(void)
                                               .nMemoryMB = 8192,
                                               .nStorageMB = 65'536});
   testCluster.test.specified = true;
-  testCluster.test.workspaceRoot = testWorkspaceRoot;
   testCluster.test.machineCount = 3;
   testCluster.test.brainBootstrapFamily = MothershipClusterTestBootstrapFamily::ipv4;
   testCluster.desiredEnvironment = ProdigyEnvironmentKind::dev;

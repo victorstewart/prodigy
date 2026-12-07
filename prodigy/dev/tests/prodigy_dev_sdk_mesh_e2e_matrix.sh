@@ -1026,8 +1026,8 @@ run_language_suite()
       set -euo pipefail
 
       local cluster_name="sdk-mesh-${language}-$(date -u +%Y%m%d-%H%M%S)-${RANDOM}"
-      local workspace_root="${tmpdir}/workspace-${language}"
-      local manifest_path="${workspace_root}/test-cluster-manifest.json"
+      local workspace_root=""
+      local manifest_path=""
       local mothership_db_path="${tmpdir}/mothership-${language}.tidesdb"
       local create_log="${tmpdir}/${language}.create_cluster.log"
       local deploy_advertiser_log="${tmpdir}/${language}.deploy_advertiser.log"
@@ -1044,7 +1044,7 @@ run_language_suite()
          local archive_root="${tmpdir}/${language}.failure-context"
 
          mkdir -p "${archive_root}" >/dev/null 2>&1 || true
-         if [[ -d "${workspace_root}" ]]
+         if [[ -n "${workspace_root}" && -d "${workspace_root}" ]]
          then
             rm -rf "${archive_root}/workspace" >/dev/null 2>&1 || true
             cp -a "${workspace_root}" "${archive_root}/workspace" >/dev/null 2>&1 || true
@@ -1065,7 +1065,7 @@ run_language_suite()
                >"${cluster_report_log}" 2>&1 || true
          fi
 
-         if [[ -f "${manifest_path}" ]]
+         if [[ -n "${manifest_path}" && -f "${manifest_path}" ]]
          then
             echo "test cluster manifest: ${manifest_path}" >&2
             sed -n '1,200p' "${manifest_path}" >&2 || true
@@ -1086,7 +1086,7 @@ run_language_suite()
             fi
          done
 
-         if compgen -G "${workspace_root}/logs/machine*.stdout.log" >/dev/null
+         if [[ -n "${workspace_root}" ]] && compgen -G "${workspace_root}/logs/machine*.stdout.log" >/dev/null
          then
             for node_log in "${workspace_root}"/logs/machine*.stdout.log
             do
@@ -1121,7 +1121,6 @@ run_language_suite()
       }
       trap finish_language_suite EXIT
 
-      mkdir -p "${workspace_root}"
       read -r -d '' create_request <<EOF || true
 {
   "name": "${cluster_name}",
@@ -1135,7 +1134,6 @@ run_language_suite()
     }
   ],
   "test": {
-    "workspaceRoot": "${workspace_root}",
     "machineCount": ${sdk_mesh_machine_count},
     "brainBootstrapFamily": "ipv4",
     "enableFakeIpv4Boundary": ${sdk_mesh_enable_fake_ipv4_boundary}
@@ -1155,6 +1153,13 @@ EOF
          exit 1
       fi
       cluster_created=1
+      if ! workspace_root="$(prodigy_dev_resolve_managed_test_workspace "${create_log}")"
+      then
+         echo "FAIL: createCluster did not report its Mothership-managed test workspace for ${language}"
+         sed -n '1,240p' "${create_log}" || true
+         exit 1
+      fi
+      manifest_path="${workspace_root}/test-cluster-manifest.json"
 
       for _ in $(seq 1 300)
       do

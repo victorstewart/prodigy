@@ -43,8 +43,9 @@ TASK_PROBE_BIN="$(readlink -f "${TASK_PROBE_BIN}" 2>/dev/null || printf '%s' "${
 target_arch="$(prodigy_dev_detect_target_arch)"
 
 tmpdir="$(mktemp -d)"
-workspace_root="${tmpdir}/workspace"
-manifest_path="${workspace_root}/test-cluster-manifest.json"
+# Mothership derives and owns the test workspace; read it back after createCluster.
+workspace_root=""
+manifest_path=""
 cluster_name="task-container-$(date -u +%Y%m%d-%H%M%S)"
 mothership_db_path="${tmpdir}/mothership-task-container.tidesdb"
 keep_tmp="${PRODIGY_DEV_KEEP_TMP:-0}"
@@ -82,7 +83,6 @@ run_mothership()
       "${MOTHERSHIP_BIN}" "$@"
 }
 
-mkdir -p "${workspace_root}"
 
 create_request="$(cat <<EOF
 {
@@ -91,7 +91,6 @@ create_request="$(cat <<EOF
   "nBrains": 1,
   "machineSchemas": [{"schema": "bootstrap", "kind": "vm", "vmImageURI": "test://task-container"}],
   "test": {
-    "workspaceRoot": "${workspace_root}",
     "machineCount": 1,
     "brainBootstrapFamily": "ipv4",
     "enableFakeIpv4Boundary": false
@@ -101,6 +100,14 @@ EOF
 )"
 run_mothership createCluster "${create_request}" >"${tmpdir}/create_cluster.log" 2>&1 || fail "createCluster failed" "${tmpdir}/create_cluster.log"
 cluster_created=1
+
+if ! workspace_root="$(prodigy_dev_resolve_managed_test_workspace "${tmpdir}/create_cluster.log")"
+then
+   echo "FAIL: createCluster did not report its Mothership-managed test workspace"
+   sed -n '1,200p' "${tmpdir}/create_cluster.log" || true
+   exit 1
+fi
+manifest_path="${workspace_root}/test-cluster-manifest.json"
 
 timeout 60s bash -c 'while [[ ! -s "$0" ]]; do sleep 0.1; done' "${manifest_path}" || fail "test cluster manifest did not become ready" "${tmpdir}/create_cluster.log"
 

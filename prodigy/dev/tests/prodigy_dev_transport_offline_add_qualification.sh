@@ -16,8 +16,9 @@ case $(uname -m) in aarch64|arm64) ARCH=aarch64;; x86_64) ARCH=x86_64;; riscv64)
 BUNDLE="$(dirname "$PRODIGY_BIN")/prodigy.$ARCH.bundle.tar.zst"
 EXPECTED_BUNDLE_SHA256=$(sha256sum "$BUNDLE" | cut -d' ' -f1)
 ROOT=$(mktemp -d "$REPO_ROOT/.run/prodigy-transport-offline-add.XXXXXX")
-WORKSPACE="$ROOT/workspace"
-MANIFEST="$WORKSPACE/test-cluster-manifest.json"
+# Mothership derives and owns the workspace; read it back from its create report.
+WORKSPACE=
+MANIFEST=
 DB="$ROOT/mothership.tidesdb"
 CLUSTER="transport-offline-add-$$-$RANDOM"
 OFFLINE=0
@@ -37,8 +38,20 @@ m() {
     '{label:$label,command:$command,status:$status,startedMs:$startedMs,endedMs:$endedMs}' >"$ROOT/receipts/$label-$started.json"
   return "$status"
 }
+# Before createCluster returns, observe only an unambiguous workspace that
+# Mothership created after this run began; never guess between candidates.
+discover_new_workspace() {
+  local candidates=() path
+  for path in /var/lib/prodigy-test-clusters/prodigy-vdc-0x*; do
+    [[ -d $path && ! -L $path && $path -nt $ROOT ]] && prodigy_dev_managed_test_workspace_valid "$path" && candidates+=("$path")
+  done
+  (( ${#candidates[@]} == 1 )) || return 0
+  WORKSPACE=${candidates[0]}
+  MANIFEST="$WORKSPACE/test-cluster-manifest.json"
+}
 capture_native() {
   mkdir -p "$ROOT/native"
+  [[ -n $WORKSPACE ]] || return 0
   local path
   for path in "$WORKSPACE"/machine*.log* "$WORKSPACE"/fault-events.log "$MANIFEST" \
       "$WORKSPACE"/virtual-datacenter.{log,failure} "$WORKSPACE"/machine-exits.log \
@@ -96,19 +109,22 @@ PY
 }
 
 sha256sum "$PRODIGY_BIN" "$MOTHERSHIP_BIN" "$PINGPONG_BIN" "$BUNDLE" >"$ROOT/artifact-identities.sha256"
-REQUEST=$(jq -nc --arg name "$CLUSTER" --arg workspace "$WORKSPACE" \
-  '{name:$name,deploymentMode:"test",internalTransportProfile:"aegis-x25519-v1",nBrains:3,machineSchemas:[{schema:"offline-add",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{workspaceRoot:$workspace,machineCount:4,spareMachineCount:1,machineLogicalCores:4,machineMemoryMB:8192,machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:false,interContainerMTU:9000}}')
+REQUEST=$(jq -nc --arg name "$CLUSTER" \
+  '{name:$name,deploymentMode:"test",internalTransportProfile:"aegis-x25519-v1",nBrains:3,machineSchemas:[{schema:"offline-add",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{machineCount:4,spareMachineCount:1,machineLogicalCores:4,machineMemoryMB:8192,machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:false,interContainerMTU:9000}}')
 printf '%s\n' "$REQUEST" >"$ROOT/create-request.json"
 CREATED=1
 # Failed creation may remove provider roots before returning. Preserve native
 # diagnostics continuously through read-only observation of that owned workspace.
-(trap - EXIT HUP INT TERM; while :; do capture_native; sleep .1; done) &
+(trap - EXIT HUP INT TERM; while :; do [[ -n $WORKSPACE ]] || discover_new_workspace; capture_native; sleep .1; done) &
 CAPTURE_PID=$!
 m create 240 createCluster "$REQUEST"
 kill "$CAPTURE_PID"
 wait "$CAPTURE_PID" || true
 CAPTURE_PID=0
 rg -q 'createCluster success=1' "$ROOT/create.log"
+WORKSPACE=$(prodigy_dev_resolve_managed_test_workspace "$ROOT/create.log") ||
+  { echo "FAIL: createCluster did not report its Mothership-managed test workspace" >&2; exit 1; }
+MANIFEST="$WORKSPACE/test-cluster-manifest.json"
 wait_ready 3
 # Native PID 1 reports any inherited non-stdio descriptors before closing them.
 # The private OS must never receive provider image, lock, or control handles.

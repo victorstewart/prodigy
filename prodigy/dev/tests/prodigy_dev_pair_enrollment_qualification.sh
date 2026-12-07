@@ -48,10 +48,11 @@ DB="$ROOT/mothership.tidesdb"
 mkdir -p "$ROOT/receipts"
 FIRST="pair-enroll-first-$$-$RANDOM"
 SECOND="pair-enroll-second-$$-$RANDOM"
-FIRST_WORKSPACE="$ROOT/first-workspace"
-SECOND_WORKSPACE="$ROOT/second-workspace"
-FIRST_MANIFEST="$FIRST_WORKSPACE/test-cluster-manifest.json"
-SECOND_MANIFEST="$SECOND_WORKSPACE/test-cluster-manifest.json"
+# Mothership derives and owns each workspace; read them back from createCluster.
+FIRST_WORKSPACE=
+SECOND_WORKSPACE=
+FIRST_MANIFEST=
+SECOND_MANIFEST=
 FIRST_CREATED=0
 SECOND_CREATED=0
 FIRST_REMOVED=0
@@ -203,25 +204,33 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 request() {
-  local name=$1 workspace=$2
-  local machine_cores=${3:-4}
+  local name=$1
+  local machine_cores=${2:-4}
   [[ ${PRODIGY_DEV_COUSIN_GRAPH:-0} != 1 ]] || machine_cores=8
   # Fleet prefixes require the ordinary BGP-enabled environment. The inactive
   # peer is confined to each fake machine's loopback; this scenario qualifies
   # the provider's explicit service transit, not upstream BGP convergence.
-  jq -nc --arg name "$name" --arg workspace "$workspace" --arg probe "${PRODIGY_DEV_COUSIN_PROBE_BIN:-}" \
+  jq -nc --arg name "$name" --arg probe "${PRODIGY_DEV_COUSIN_PROBE_BIN:-}" \
     --argjson machineCores "$machine_cores" \
     --arg lifecycle "${PRODIGY_DEV_COUSIN_LIFECYCLE:-}" \
-    '{name:$name,deploymentMode:"test",internalTransportProfile:"aegis-x25519-v1",nBrains:3,autoscaleIntervalSeconds:(if $lifecycle == "" then 180 else 2 end),machineSchemas:[{schema:"pair-enrollment-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{workspaceRoot:$workspace,machineCount:3,machineLogicalCores:$machineCores,machineMemoryMB:8192,machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:false,interContainerMTU:9000}} +
+    '{name:$name,deploymentMode:"test",internalTransportProfile:"aegis-x25519-v1",nBrains:3,autoscaleIntervalSeconds:(if $lifecycle == "" then 180 else 2 end),machineSchemas:[{schema:"pair-enrollment-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{machineCount:3,machineLogicalCores:$machineCores,machineMemoryMB:8192,machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:false,interContainerMTU:9000}} +
      (if $probe != "" then {bgp:{enabled:true,nextHop6:"::1",peers:[{peerASN:64512,peerAddress:"127.0.0.2",sourceAddress:"127.0.0.1"}]}} else {} end)'
 }
 
 create_cluster() {
-  local name=$1 workspace=$2 log=$3 request_json
-  request_json=$(request "$name" "$workspace" "${4:-}")
+  local name=$1 log=$2 request_json
+  CREATED_CLUSTER_WORKSPACE=
+  CREATED_CLUSTER_MANIFEST=
+  request_json=$(request "$name" "${3:-}")
   printf '%s\n' "$request_json" >"$ROOT/$name-request.json"
   m "create-$name" 180 "$log" createCluster "$request_json"
   ok "$log" createCluster
+  # Mothership derives and owns the workspace; read it back from its report.
+  CREATED_CLUSTER_WORKSPACE=$(prodigy_dev_resolve_managed_test_workspace "$log") || {
+    echo "FAIL: createCluster did not report its Mothership-managed test workspace: $log" >&2
+    return 1
+  }
+  CREATED_CLUSTER_MANIFEST="$CREATED_CLUSTER_WORKSPACE/test-cluster-manifest.json"
 }
 
 ready() {
@@ -365,9 +374,11 @@ sha256sum "$PRODIGY_BIN" "$MOTHERSHIP_BIN" "$BUNDLE" >"$ROOT/artifact-identities
 printf 'operationUUID=%s\nconflictingOperationUUID=%s\n' "$OPERATION" "$CONFLICT_OPERATION" >"$ROOT/scenario.txt"
 
 FIRST_CREATED=1
-create_cluster "$FIRST" "$FIRST_WORKSPACE" "$ROOT/create-first.log"
+create_cluster "$FIRST" "$ROOT/create-first.log"
+FIRST_WORKSPACE=$CREATED_CLUSTER_WORKSPACE FIRST_MANIFEST=$CREATED_CLUSTER_MANIFEST
 SECOND_CREATED=1
-create_cluster "$SECOND" "$SECOND_WORKSPACE" "$ROOT/create-second.log"
+create_cluster "$SECOND" "$ROOT/create-second.log"
+SECOND_WORKSPACE=$CREATED_CLUSTER_WORKSPACE SECOND_MANIFEST=$CREATED_CLUSTER_MANIFEST
 wait_ready "$FIRST" first
 wait_ready "$SECOND" second
 

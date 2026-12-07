@@ -80,7 +80,9 @@ discombobulator_package_binary "$COLD_BIN" /root/cold 4 1 \
 FIRST_CREATED=1
 # Keep enough schedulable CPU on every machine for the predecessor,
 # an overlapping probe, and the replacement admitted before retirement.
-create_cluster "$FIRST" "$FIRST_WORKSPACE" "$ROOT/create-cluster.log" 6
+create_cluster "$FIRST" "$ROOT/create-cluster.log" 6
+FIRST_WORKSPACE=$CREATED_CLUSTER_WORKSPACE FIRST_MANIFEST=$CREATED_CLUSTER_MANIFEST
+SECOND_WORKSPACE=$FIRST_WORKSPACE SECOND_MANIFEST=$FIRST_MANIFEST
 wait_ready "$FIRST" single
 # This harness owns an empty registry and creates one VDC with BGP disabled.
 jq -e '.deploymentMode == "test" and .nBrains == 3 and .test.machineCount == 3 and

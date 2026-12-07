@@ -1104,7 +1104,7 @@ static inline bool mothershipCanResumeEmptyTestCreation(const MothershipProdigyC
       cluster.mothershipConnectivity.kind == MothershipConnectivityKind::tunnelProvider) return false;
   // The record has already passed MothershipClusterRegistry normalization.  Do
   // not duplicate its configuration policy here; stand-up reuses its builders.
-  return mothershipTestClusterWorkspaceRootValid(cluster.test.workspaceRoot);
+  return mothershipTestClusterWorkspaceRootOwned(cluster);
 }
 
 static inline bool mothershipEmptyTestCreationPathsSafe(const MothershipProdigyCluster& cluster,

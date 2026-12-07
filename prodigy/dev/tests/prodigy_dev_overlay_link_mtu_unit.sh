@@ -36,8 +36,8 @@ do
 done
 
 tmpdir="$(mktemp -d "${REPO_ROOT}/.run/prodigy-dev-overlay-link-mtu-unit.XXXXXX")"
-workspace_root="${tmpdir}/workspace"
-manifest_path="${workspace_root}/test-cluster-manifest.json"
+# The harness links this path to the Mothership-derived workspace manifest.
+manifest_path="${tmpdir}/test-cluster-manifest.json"
 harness_log="${tmpdir}/harness.log"
 harness_pid=""
 keep_tmpdir="${PRODIGY_DEV_KEEP_TMP:-0}"
@@ -71,7 +71,9 @@ fail()
       echo "harness log: ${harness_log}" >&2
       sed -n '1,220p' "${harness_log}" >&2 || true
    fi
-   if compgen -G "${workspace_root}/logs/brain*.stdout.log" >/dev/null
+   local workspace_root=""
+   [[ -L "${manifest_path}" ]] && workspace_root="$(dirname "$(readlink -f "${manifest_path}")")"
+   if [[ -n "${workspace_root}" ]] && compgen -G "${workspace_root}/logs/brain*.stdout.log" >/dev/null
    then
       for brain_log in "${workspace_root}"/logs/brain*.stdout.log
       do
@@ -134,7 +136,6 @@ assert_link_budget()
 "${SCRIPT_DIR}/prodigy_dev_netns_harness.sh" \
    "${PRODIGY_BIN}" \
    --runner-mode=persistent \
-   --workspace-root="${workspace_root}" \
    --manifest-path="${manifest_path}" \
    --machines=3 \
    --brains=3 \

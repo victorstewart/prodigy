@@ -10,7 +10,6 @@
     }
   ],
   "test": {
-    "workspaceRoot": "/tmp/nametag-test-local-3brain",
     "machineCount": 3,
     "machineLogicalCores": 8,
     "machineMemoryMB": 16384,

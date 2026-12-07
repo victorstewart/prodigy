@@ -9,7 +9,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ -z "${PRODIGY_BIN}" || -z "${MOTHERSHIP_BIN}" ]]
 then
-   echo "usage: $0 /path/to/prodigy /path/to/mothership [workspace-root] [cluster-name]"
+   echo "usage: $0 /path/to/prodigy /path/to/mothership [''] [cluster-name]"
+   exit 2
+fi
+
+if [[ -n "${WORKSPACE_ROOT}" ]]
+then
+   echo "FAIL: Mothership derives and owns the test-cluster workspace from the cluster UUID; pass '' instead of a workspace root"
    exit 2
 fi
 
@@ -31,12 +37,6 @@ then
 fi
 
 timestamp="$(date -u +%Y%m%d-%H%M%S)"
-if [[ -z "${WORKSPACE_ROOT}" ]]
-then
-   WORKSPACE_ROOT="/tmp/nametag-test-local-3brain-${timestamp}"
-else
-   WORKSPACE_ROOT="$(realpath -m "${WORKSPACE_ROOT}")"
-fi
 
 if [[ -z "${CLUSTER_NAME}" ]]
 then
@@ -56,7 +56,6 @@ read -r -d '' REQUEST_JSON <<EOF || true
     }
   ],
   "test": {
-    "workspaceRoot": "${WORKSPACE_ROOT}",
     "machineCount": 3,
     "brainBootstrapFamily": "ipv4",
     "enableFakeIpv4Boundary": false
@@ -66,7 +65,6 @@ EOF
 
 echo "creating test cluster via mothership createCluster"
 echo "  clusterName=${CLUSTER_NAME}"
-echo "  workspaceRoot=${WORKSPACE_ROOT}"
 
 exec env \
    "${MOTHERSHIP_BIN}" createCluster "${REQUEST_JSON}"

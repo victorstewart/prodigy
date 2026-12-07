@@ -121,3 +121,22 @@ prodigy_dev_run_discombobulator_build()
       return 1
    fi
 }
+
+# Mothership derives and owns every test-cluster workspace from the cluster
+# UUID.  Harnesses never choose, create, or clean it; they read the path back
+# from Mothership's createCluster report and treat it as read-only evidence.
+prodigy_dev_managed_test_workspace_valid()
+{
+   [[ "$1" =~ ^/var/lib/prodigy-test-clusters/prodigy-vdc-0x[0-9a-fA-F]{1,32}$ ]]
+}
+
+# Usage: prodigy_dev_resolve_managed_test_workspace <createCluster-output-file>
+prodigy_dev_resolve_managed_test_workspace()
+{
+   local create_output="$1"
+   local workspace=""
+   [[ -f "${create_output}" ]] || return 1
+   workspace="$(sed -n 's/^    test workspaceRoot=\([^ ]*\) .*/\1/p' "${create_output}" | tail -n 1)"
+   prodigy_dev_managed_test_workspace_valid "${workspace}" || return 1
+   printf '%s\n' "${workspace}"
+}

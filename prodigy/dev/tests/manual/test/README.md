@@ -73,7 +73,7 @@ Remove the cluster and tear down the fake machines:
 
 - `nBrains` remains the top-level cluster field.
 - `test.machineCount` can be greater than `nBrains`; the extra fake machines boot as neurons instead of brains.
-- `controls` are auto-derived from `test.workspaceRoot`; do not include them in the request.
+- Mothership derives and owns the test workspace (`/var/lib/prodigy-test-clusters/prodigy-vdc-0x<clusterUUID>`) and its control socket from the cluster UUID; do not include either `test.workspaceRoot` or `controls` in the request. `createCluster` reports the derived path as `test workspaceRoot=...`.
 - Test clusters use the virtual-datacenter provider embedded in Mothership; no provider script is installed beside the binary.
 - `clusterReport` is the live machine/application status view for the cluster.
 - Use `setTestClusterMachineCount` to resize a test cluster; it only mutates `machineCount` and still rejects shapes below `nBrains`.

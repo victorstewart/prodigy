@@ -92,8 +92,9 @@ then
 else
    tmpdir="$(mktemp -d)"
 fi
-workspace_root="${tmpdir}/workspace"
-manifest_path="${workspace_root}/test-cluster-manifest.json"
+# Mothership derives and owns the test workspace; read it back after createCluster.
+workspace_root=""
+manifest_path=""
 cluster_name="storage-multidrive-$(date -u +%Y%m%d-%H%M%S)"
 mothership_db_path="${tmpdir}/mothership-storage.tidesdb"
 keep_tmp="${PRODIGY_DEV_KEEP_TMP:-0}"
@@ -304,7 +305,6 @@ BASH_FOLLOWER_BPF_DIAGNOSTICS
 }
 trap cleanup EXIT
 
-mkdir -p "${workspace_root}"
 
 application_id=6
 version_id=$(( ($(date +%s%N) & 281474976710655) ))
@@ -378,7 +378,6 @@ read -r -d '' CREATE_REQUEST <<EOF || true
     }
   ],
   "test": {
-    "workspaceRoot": "${workspace_root}",
     "machineCount": ${machine_count},
     "machineStorageMB": 8192,
     "storageDeviceCount": ${storage_devices},
@@ -412,6 +411,14 @@ then
    exit 1
 fi
 cluster_created=1
+
+if ! workspace_root="$(prodigy_dev_resolve_managed_test_workspace "${create_log}")"
+then
+   echo "FAIL: createCluster did not report its Mothership-managed test workspace"
+   sed -n '1,200p' "${create_log}" || true
+   exit 1
+fi
+manifest_path="${workspace_root}/test-cluster-manifest.json"
 
 for _ in $(seq 1 300)
 do

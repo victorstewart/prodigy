@@ -34,8 +34,8 @@ do
 done
 
 tmpdir="$(mktemp -d "${REPO_ROOT}/.run/prodigy-dev-bpffs-mount-unit.XXXXXX")"
-workspace_root="${tmpdir}/workspace"
-manifest_path="${workspace_root}/test-cluster-manifest.json"
+# The harness links this path to the Mothership-derived workspace manifest.
+manifest_path="${tmpdir}/test-cluster-manifest.json"
 harness_log="${tmpdir}/harness.log"
 harness_pid=""
 
@@ -57,7 +57,6 @@ trap cleanup EXIT
 "${SCRIPT_DIR}/prodigy_dev_netns_harness.sh" \
    "${PRODIGY_BIN}" \
    --runner-mode=persistent \
-   --workspace-root="${workspace_root}" \
    --manifest-path="${manifest_path}" \
    --machines=1 \
    --brains=1 \

@@ -162,6 +162,111 @@ publish_runtime
   ::rmdir(temporary);
 }
 
+static void testWorkspaceIsDerivedFromClusterUUID(TestSuite& suite)
+{
+  String derived = {};
+  mothershipDeriveTestClusterWorkspaceRoot(0x1234, derived);
+  suite.expect(derived.equals("/var/lib/prodigy-test-clusters/prodigy-vdc-0x1234"_ctv), "workspace_derives_cluster_owned_root");
+  suite.expect(mothershipTestClusterWorkspaceRootValid(derived), "workspace_accepts_derived_shape");
+  for (const char *foreign : {"/tmp/vdc", "/tmp/space dir/vdc", "/var/lib/x", "/vdc", "relative/vdc", "/tmp/../vdc", "/",
+                              "/var/lib/prodigy-test-clusters", "/var/lib/prodigy-test-clusters/prodigy-vdc-0x",
+                              "/var/lib/prodigy-test-clusters/prodigy-vdc-0x1234/", "/var/lib/prodigy-test-clusters/prodigy-vdc-0x1234/child",
+                              "/var/lib/prodigy-test-clusters/prodigy-vdc-0x12z4", "/var/lib/prodigy-test-clusters/../x",
+                              "/var/lib/prodigy-test-clusters/prodigy-vdc-0x123456789012345678901234567890123"})
+  {
+    std::string label = std::string("workspace_rejects_non_derived_shape:") + foreign;
+    suite.expect(mothershipTestClusterWorkspaceRootValid(String(foreign)) == false, label.c_str());
+  }
+
+  MothershipProdigyCluster cluster = {};
+  cluster.clusterUUID = 0x1234;
+  String failure = {};
+  suite.expect(mothershipNormalizeTestClusterWorkspaceRoot(cluster, &failure) && cluster.test.workspaceRoot.equals(derived),
+               "workspace_normalization_derives_omitted_root");
+  suite.expect(mothershipNormalizeTestClusterWorkspaceRoot(cluster, &failure) && cluster.test.workspaceRoot.equals(derived) &&
+                   mothershipTestClusterWorkspaceRootOwned(cluster),
+               "workspace_normalization_is_idempotent");
+  for (const char *foreign : {"/var/lib/x", "/tmp/vdc-parent", "/var/lib/prodigy-test-clusters/prodigy-vdc-0x1235"})
+  {
+    std::string label = std::string("workspace_normalization_rejects_caller_root:") + foreign;
+    MothershipProdigyCluster hostile = cluster;
+    hostile.test.workspaceRoot = String(foreign);
+    failure.clear();
+    suite.expect(mothershipNormalizeTestClusterWorkspaceRoot(hostile, &failure) == false &&
+                     hostile.test.workspaceRoot.equals(String(foreign)) &&
+                     mothershipTestClusterWorkspaceRootOwned(hostile) == false &&
+                     failure.size() > 0,
+                 label.c_str());
+  }
+  MothershipProdigyCluster unidentified = {};
+  suite.expect(mothershipNormalizeTestClusterWorkspaceRoot(unidentified, &failure) == false,
+               "workspace_normalization_requires_cluster_uuid");
+}
+
+// The sealed provider is the root-owned boundary that creates and recursively
+// deletes the workspace; it must refuse any non-derived or mismatched pair.
+static void testProviderBindsDerivedWorkspaceToControlSocket(TestSuite& suite)
+{
+  std::string sourcePath = __FILE__;
+  const size_t root = sourcePath.rfind("/dev/tests/");
+  if (root == std::string::npos) { suite.expect(false, "workspace_pair_locates_provider_owner"); return; }
+  sourcePath.resize(root); sourcePath += "/mothership/mothership.virtual.datacenter.provider.sh";
+  String source = {};
+  if (!mothershipVDCRead(String(sourcePath.c_str()), source, 1024 * 1024))
+  { suite.expect(false, "workspace_pair_reads_provider_owner"); return; }
+  std::string text(reinterpret_cast<const char *>(source.data()), source.size());
+  const auto extract = [&](const char *first, const char *after) {
+    const size_t begin = text.find(first);
+    const size_t end = begin == std::string::npos ? std::string::npos : text.find(after, begin);
+    return begin == std::string::npos || end == std::string::npos ? std::string() : text.substr(begin, end - begin);
+  };
+  const std::string workspace = extract("valid_workspace()\n{\n", "\nvdc_interface_suffix()\n");
+  const std::string pair = extract("valid_control_socket_path()\n{\n", "\nresolve_cgroup_scope()\n");
+  suite.expect(!workspace.empty() && !pair.empty() && pair.find("valid_workspace_control_pair()") != std::string::npos,
+               "workspace_pair_extracts_provider_validators");
+  const std::string stop = extract("stop_datacenter_locked()\n{\n", "\nstop_datacenter()\n");
+  const std::string launch = extract("launch_datacenter()\n{\n", "\nfresh_provider_netns_handles()\n");
+  suite.expect(stop.find("valid_workspace_control_pair \"${workspace}\" \"${control_socket_path}\" || return 2") != std::string::npos &&
+                   launch.find("valid_workspace_control_pair \"${workspace}\" \"${control_socket_path}\" || return 2") != std::string::npos &&
+                   text.find("if ! valid_workspace_control_pair \"${workspace}\" \"${control_socket_path}\" ||") != std::string::npos,
+               "provider_launch_stop_and_serve_require_derived_workspace_pair");
+  std::string script = "set -euo pipefail\n" + workspace + "\n" + pair + R"TEST(
+w=/var/lib/prodigy-test-clusters/prodigy-vdc-0x1234
+valid_workspace_control_pair "$w" /tmp/prodigy-vdc-0x1234/mothership.sock
+valid_workspace_control_pair "$w" /tmp/prodigy-vdc-0x1234-d2/mothership.sock
+refuse() { if "$@"; then echo "accepted: $*" >&2; exit 1; fi; }
+refuse valid_workspace_control_pair "$w" /tmp/prodigy-vdc-0x1235/mothership.sock
+refuse valid_workspace_control_pair /var/lib/prodigy-test-clusters/prodigy-vdc-0x1235 /tmp/prodigy-vdc-0x1234/mothership.sock
+for hostile in /var/lib/x / /tmp/vdc /root /home/alice /var/lib/prodigy-test-clusters \
+   /var/lib/prodigy-test-clusters/prodigy-vdc-0x1234/ /var/lib/prodigy-test-clusters/prodigy-vdc-0x1234/x \
+   /var/lib/prodigy-test-clusters/prodigy-vdc-0x1234/.. "/var/lib/prodigy-test-clusters/prodigy-vdc-0x1234
+x"; do
+   refuse valid_workspace "$hostile"
+   refuse valid_workspace_control_pair "$hostile" /tmp/prodigy-vdc-0x1234/mothership.sock
+done
+)TEST";
+  char temporary[] = "./vdc-workspace-pair-unit.XXXXXX";
+  if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "workspace_pair_fixture_directory"); return; }
+  String scriptPath = {};
+  mothershipVirtualDatacenterPath(String(temporary), "probe.sh", scriptPath);
+  String failure = {};
+  const bool written = mothershipVirtualDatacenterWriteFile(scriptPath, String(script.c_str()), 0600, &failure);
+  pid_t child = written ? ::fork() : -1;
+  if (child == 0)
+  {
+    if (::chdir(temporary) != 0) _exit(125);
+    ::execl("/bin/bash", "bash", "probe.sh", static_cast<char *>(nullptr));
+    _exit(127);
+  }
+  int status = 0;
+  pid_t waited = -1;
+  if (child > 0) do { waited = ::waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+  suite.expect(written && child > 0 && waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+               "provider_refuses_non_derived_workspace_and_mismatched_control_socket");
+  ::unlink(scriptPath.c_str());
+  ::rmdir(temporary);
+}
+
 static void testTwoPhaseStartGate(TestSuite& suite)
 {
   std::string sourcePath = __FILE__;
@@ -827,12 +932,8 @@ int main(void)
   testShortRuntimeBoundaryNamesRemainOwned(suite);
   testFrozenServiceCgroupUsesOwnedFixtureRoot(suite);
 
-  suite.expect(mothershipTestClusterWorkspaceRootValid("/tmp/vdc"_ctv), "workspace_accepts_nested_absolute_path");
-  suite.expect(mothershipTestClusterWorkspaceRootValid("/tmp/space dir/vdc"_ctv), "workspace_accepts_spaces");
-  suite.expect(mothershipTestClusterWorkspaceRootValid("/vdc"_ctv) == false, "workspace_rejects_root_child");
-  suite.expect(mothershipTestClusterWorkspaceRootValid("relative/vdc"_ctv) == false, "workspace_rejects_relative_path");
-  suite.expect(mothershipTestClusterWorkspaceRootValid("/tmp/../vdc"_ctv) == false, "workspace_rejects_parent_component");
-  suite.expect(mothershipTestClusterWorkspaceRootValid("/tmp/vdc/"_ctv) == false, "workspace_rejects_trailing_slash");
+  testWorkspaceIsDerivedFromClusterUUID(suite);
+  testProviderBindsDerivedWorkspaceToControlSocket(suite);
 
   MothershipProdigyCluster cluster = {};
   cluster.name = "virtual-datacenter-unit"_ctv;

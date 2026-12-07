@@ -46,8 +46,9 @@ run_root="$(mktemp -d "${repo_root}/.run/prodigy-placement-runtime.XXXXXX")"
 registry_path="${run_root}/mothership.tidesdb"
 receipts_dir="${run_root}/timing-receipts"
 cluster_name="placement-runtime-${$}-${RANDOM}"
-workspace="${run_root}/workspace"
-provider_manifest="${workspace}/test-cluster-manifest.json"
+# Mothership derives and owns the workspace; read it back from its create report.
+workspace=
+provider_manifest=
 application_name="PlacementRuntime.${$}.${RANDOM}"
 service_name="server"
 application_id=
@@ -125,16 +126,20 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-create_request="$(jq -nc --arg name "${cluster_name}" --arg workspace "${workspace}" '
+create_request="$(jq -nc --arg name "${cluster_name}" '
   {name:$name,deploymentMode:"test",nBrains:3,autoscaleIntervalSeconds:180,
    machineSchemas:[{schema:"placement-runtime-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],
-   test:{workspaceRoot:$workspace,machineCount:3,machineLogicalCores:4,machineMemoryMB:8192,
+   test:{machineCount:3,machineLogicalCores:4,machineMemoryMB:8192,
          machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:false,
          interContainerMTU:1500}}')"
 printf '%s\n' "${create_request}" >"${run_root}/create-request.json"
 cluster_attempted=1
 mship create 180 "${run_root}/create.log" createCluster "${create_request}" || { sed -n '1,260p' "${run_root}/create.log" >&2; exit 1; }
 require_success "${run_root}/create.log" createCluster || { echo "FAIL: createCluster returned no success receipt" >&2; exit 1; }
+workspace="$(sed -n 's/^    test workspaceRoot=\([^ ]*\) .*/\1/p' "${run_root}/create.log" | tail -n 1)"
+[[ "${workspace}" =~ ^/var/lib/prodigy-test-clusters/prodigy-vdc-0x[0-9a-fA-F]{1,32}$ ]] ||
+   { echo "FAIL: createCluster did not report its Mothership-managed test workspace" >&2; exit 1; }
+provider_manifest="${workspace}/test-cluster-manifest.json"
 
 cluster_report()
 {

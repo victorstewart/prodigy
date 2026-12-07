@@ -2179,8 +2179,11 @@ private:
           return child.size() > parent.size() && child[parent.size()] == '/' &&
                  std::memcmp(parent.data(), child.data(), parent.size()) == 0;
         };
-        if (existingRoot == requestedRoot || containsWorkspace(existingRoot, requestedRoot) ||
-            containsWorkspace(requestedRoot, existingRoot))
+        // An omitted root is derived later from this record's own UUID, so it
+        // cannot overlap; only compare two concrete roots.
+        if (existingRoot.empty() == false && requestedRoot.empty() == false &&
+            (existingRoot == requestedRoot || containsWorkspace(existingRoot, requestedRoot) ||
+             containsWorkspace(requestedRoot, existingRoot)))
         {
           if (failure) failure->assign("test workspace overlaps another cluster"_ctv);
           return false;
@@ -3428,12 +3431,10 @@ private:
         return false;
       }
 
-      if (mothershipTestClusterWorkspaceRootValid(cluster.test.workspaceRoot) == false)
+      // Test infrastructure is Mothership-owned: never accept a request path
+      // as a root-owned provisioning or recursive-cleanup root.
+      if (mothershipNormalizeTestClusterWorkspaceRoot(cluster, failure) == false)
       {
-        if (failure)
-        {
-          failure->assign("test clusters require absolute test.workspaceRoot");
-        }
         return false;
       }
 

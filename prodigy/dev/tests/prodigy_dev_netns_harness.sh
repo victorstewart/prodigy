@@ -164,6 +164,9 @@ do
       --existing-cluster-name=*)
          existing_cluster_name="${1#*=}"
          ;;
+      --workspace-root=*)
+         fail "Mothership derives and owns the test-cluster workspace; --workspace-root is no longer a harness option"
+         ;;
       --existing-workspace-root=*)
          existing_workspace_root="${1#*=}"
          ;;
@@ -191,7 +194,7 @@ do
          key="${key//-/_}"
          printf -v "${key}" '%s' "${1#*=}"
          ;;
-      --runner-mode=*|--workspace-root=*|--manifest-path=*|--machines=*|--brains=*|--test-machine-logical-cores=*|--test-machine-memory-mb=*|--test-machine-storage-mb=*|--duration=*|--brain-bootstrap-family=*|--inter-container-mtu=*|--enable-fake-ipv4-boundary=*|--mothership-bin=*|--mothership-autoscale-interval-seconds=*|--mothership-update-prodigy-input=*|--mothership-update-start=*|--os-update-restart-on-command=*|--os-update-command-timeout=*|--os-update-rollout-timeout=*|--master-index=*|--fault-mode=*|--fault-targets=*|--fault-start=*|--fault-start-on-ready=*|--fault-duration=*|--fault-cycles=*|--fault-down=*|--fault-up=*|--post-fault-window=*|--fault-master-change-budget-ms=*|--update-master-change-budget-ms=*|--update-order-budget-ms=*|--expect-master-available=*|--expect-master-change=*|--expect-master-change-during-fault=*|--expect-peer-recovery=*|--expect-full-brain-registration=*|--deploy-plan-json=*|--deploy-container-zstd=*|--deploy-expect-accept=*|--deploy-expect-text=*|--deploy-second-plan-json=*|--deploy-second-container-zstd=*|--deploy-second-start=*|--deploy-second-expect-accept=*|--deploy-second-expect-text=*|--deploy-second-container-log-receipt=*|--deploy-third-plan-json=*|--deploy-third-container-zstd=*|--deploy-third-start=*|--deploy-third-expect-accept=*|--deploy-third-expect-text=*|--deploy-fourth-plan-json=*|--deploy-fourth-container-zstd=*|--deploy-fourth-start=*|--deploy-fourth-expect-accept=*|--deploy-fourth-expect-text=*|--deploy-fourth-container-log-receipt=*|--deploy-ping-port=*|--deploy-ping-payload=*|--deploy-ping-expect=*|--deploy-ping-all=*|--deploy-ping-after-fault=*|--deploy-skip-probe=*|--deploy-report-application=*|--deploy-report-version-id=*|--deploy-report-version-min=*|--deploy-report-attempts=*|--deploy-report-min-healthy=*|--deploy-report-max-healthy-min=*|--deploy-report-final-healthy-min=*|--deploy-report-final-healthy-max=*|--deploy-report-min-target=*|--deploy-report-max-target-min=*|--deploy-report-final-target-max=*|--deploy-report-min-deployed=*|--deploy-report-max-deployed-min=*|--deploy-report-final-deployed-max=*|--deploy-report-min-shard-groups=*|--deploy-report-max-shard-groups-min=*|--deploy-report-final-shard-groups-max=*|--deploy-report-max-crashes-max=*|--deploy-report-runtime-cores-min=*|--deploy-report-runtime-memory-min-mb=*|--deploy-report-runtime-storage-min-mb=*|--deploy-report-runtime-cores-max-min=*|--deploy-report-runtime-memory-max-min-mb=*|--deploy-report-runtime-storage-max-min-mb=*|--deploy-report-require-scaler=*|--deploy-report-require-scaler-value-min=*|--deploy-report-traffic-burst=*|--deploy-report-success-hold-ms=*|--deploy-report-floor-min-runtime-ms=*|--deploy-report-poll-interval-ms=*|--deploy-mesh-mode=*|--deploy-mesh-require-all=*)
+      --runner-mode=*|--manifest-path=*|--machines=*|--brains=*|--test-machine-logical-cores=*|--test-machine-memory-mb=*|--test-machine-storage-mb=*|--duration=*|--brain-bootstrap-family=*|--inter-container-mtu=*|--enable-fake-ipv4-boundary=*|--mothership-bin=*|--mothership-autoscale-interval-seconds=*|--mothership-update-prodigy-input=*|--mothership-update-start=*|--os-update-restart-on-command=*|--os-update-command-timeout=*|--os-update-rollout-timeout=*|--master-index=*|--fault-mode=*|--fault-targets=*|--fault-start=*|--fault-start-on-ready=*|--fault-duration=*|--fault-cycles=*|--fault-down=*|--fault-up=*|--post-fault-window=*|--fault-master-change-budget-ms=*|--update-master-change-budget-ms=*|--update-order-budget-ms=*|--expect-master-available=*|--expect-master-change=*|--expect-master-change-during-fault=*|--expect-peer-recovery=*|--expect-full-brain-registration=*|--deploy-plan-json=*|--deploy-container-zstd=*|--deploy-expect-accept=*|--deploy-expect-text=*|--deploy-second-plan-json=*|--deploy-second-container-zstd=*|--deploy-second-start=*|--deploy-second-expect-accept=*|--deploy-second-expect-text=*|--deploy-second-container-log-receipt=*|--deploy-third-plan-json=*|--deploy-third-container-zstd=*|--deploy-third-start=*|--deploy-third-expect-accept=*|--deploy-third-expect-text=*|--deploy-fourth-plan-json=*|--deploy-fourth-container-zstd=*|--deploy-fourth-start=*|--deploy-fourth-expect-accept=*|--deploy-fourth-expect-text=*|--deploy-fourth-container-log-receipt=*|--deploy-ping-port=*|--deploy-ping-payload=*|--deploy-ping-expect=*|--deploy-ping-all=*|--deploy-ping-after-fault=*|--deploy-skip-probe=*|--deploy-report-application=*|--deploy-report-version-id=*|--deploy-report-version-min=*|--deploy-report-attempts=*|--deploy-report-min-healthy=*|--deploy-report-max-healthy-min=*|--deploy-report-final-healthy-min=*|--deploy-report-final-healthy-max=*|--deploy-report-min-target=*|--deploy-report-max-target-min=*|--deploy-report-final-target-max=*|--deploy-report-min-deployed=*|--deploy-report-max-deployed-min=*|--deploy-report-final-deployed-max=*|--deploy-report-min-shard-groups=*|--deploy-report-max-shard-groups-min=*|--deploy-report-final-shard-groups-max=*|--deploy-report-max-crashes-max=*|--deploy-report-runtime-cores-min=*|--deploy-report-runtime-memory-min-mb=*|--deploy-report-runtime-storage-min-mb=*|--deploy-report-runtime-cores-max-min=*|--deploy-report-runtime-memory-max-min-mb=*|--deploy-report-runtime-storage-max-min-mb=*|--deploy-report-require-scaler=*|--deploy-report-require-scaler-value-min=*|--deploy-report-traffic-burst=*|--deploy-report-success-hold-ms=*|--deploy-report-floor-min-runtime-ms=*|--deploy-report-poll-interval-ms=*|--deploy-mesh-mode=*|--deploy-mesh-require-all=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
@@ -257,6 +260,8 @@ then
    [[ "${existing_cluster_name}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || fail "existing cluster name is invalid"
    [[ "${existing_workspace_root}" == /* && "${existing_manifest_path}" == /* ]] ||
       fail "existing cluster workspace and manifest must be absolute"
+   [[ "${existing_workspace_root}" =~ ^/var/lib/prodigy-test-clusters/prodigy-vdc-0x[0-9a-fA-F]{1,32}$ ]] ||
+      fail "existing cluster workspace must be the Mothership-derived test-cluster workspace"
    [[ -d "${existing_workspace_root}" && ! -L "${existing_workspace_root}" ]] ||
       fail "existing cluster workspace must be a non-symlink directory"
    [[ -f "${existing_manifest_path}" && ! -L "${existing_manifest_path}" ]] ||
@@ -401,16 +406,10 @@ then
    cluster_name="${existing_cluster_name}"
    create_log="${tmpdir}/attach.log"
 else
-   if [[ -z "${workspace_root}" ]]
-   then
-      workspace_root="${tmpdir}/workspace"
-   fi
-   [[ "${workspace_root}" == /* ]] || fail "workspace root must be absolute"
-   provider_manifest="${workspace_root}/test-cluster-manifest.json"
-   if [[ -z "${manifest_path}" ]]
-   then
-      manifest_path="${provider_manifest}"
-   fi
+   # Mothership derives and owns the test workspace from the cluster UUID;
+   # the harness reads it back from the createCluster report.
+   workspace_root=
+   provider_manifest=
    cluster_name="harness-$$-${RANDOM}"
    export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${PRODIGY_MOTHERSHIP_TIDESDB_PATH:-${tmpdir}/mothership.tidesdb}"
    create_log="${tmpdir}/create.log"
@@ -515,7 +514,6 @@ if [[ "${attach_existing_cluster}" == 0 ]]
 then
 create_request="$(jq -nc \
    --arg name "${cluster_name}" \
-   --arg workspace "${workspace_root}" \
    --arg family "${brain_bootstrap_family}" \
    --arg transport "${internal_transport_profile}" \
    --arg fake "${enable_fake_ipv4_boundary}" \
@@ -538,7 +536,6 @@ create_request="$(jq -nc \
       autoscaleIntervalSeconds:$autoscale,
       machineSchemas:[{schema:"test-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],
       test:{
-         workspaceRoot:$workspace,
          machineCount:$machines,
          machineLogicalCores:$cores,
          machineMemoryMB:$memory,
@@ -563,6 +560,14 @@ then
    fail "Mothership could not create the test cluster"
 fi
 cluster_created=1
+workspace_root="$(sed -n 's/^    test workspaceRoot=\([^ ]*\) .*/\1/p' "${create_log}" | tail -n 1)"
+[[ "${workspace_root}" =~ ^/var/lib/prodigy-test-clusters/prodigy-vdc-0x[0-9a-fA-F]{1,32}$ ]] ||
+   fail "Mothership did not report its managed test-cluster workspace"
+provider_manifest="${workspace_root}/test-cluster-manifest.json"
+if [[ -z "${manifest_path}" ]]
+then
+   manifest_path="${provider_manifest}"
+fi
 
 else
    printf 'MOTHERSHIP_ATTACH cluster=%s workspace=%s\n' "${cluster_name}" "${workspace_root}" >"${create_log}"

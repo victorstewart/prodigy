@@ -44,8 +44,9 @@ RESUMPTION_PROBE_BIN="$(readlink -f "${RESUMPTION_PROBE_BIN}" 2>/dev/null || pri
 target_arch="$(prodigy_dev_detect_target_arch)"
 
 tmpdir="$(mktemp -d)"
-workspace_root="${tmpdir}/workspace"
-manifest_path="${workspace_root}/test-cluster-manifest.json"
+# Mothership derives and owns the test workspace; read it back after createCluster.
+workspace_root=""
+manifest_path=""
 cluster_name="resumption-readiness-$(date -u +%Y%m%d-%H%M%S)"
 mothership_db_path="${tmpdir}/mothership-resumption-readiness.tidesdb"
 keep_tmp="${PRODIGY_DEV_KEEP_TMP:-0}"
@@ -101,7 +102,6 @@ cleanup()
 }
 trap cleanup EXIT
 
-mkdir -p "${workspace_root}"
 
 application_id=6
 version_id=$(( ($(date +%s%N) & 281474976710655) ))
@@ -123,7 +123,6 @@ read -r -d '' CREATE_REQUEST <<EOF || true
     }
   ],
   "test": {
-    "workspaceRoot": "${workspace_root}",
     "machineCount": 1,
     "brainBootstrapFamily": "ipv4",
     "enableFakeIpv4Boundary": true
@@ -139,6 +138,14 @@ then
    fail_with_log "createCluster test cluster failed" "${create_log}" 200
 fi
 cluster_created=1
+
+if ! workspace_root="$(prodigy_dev_resolve_managed_test_workspace "${create_log}")"
+then
+   echo "FAIL: createCluster did not report its Mothership-managed test workspace"
+   sed -n '1,200p' "${create_log}" || true
+   exit 1
+fi
+manifest_path="${workspace_root}/test-cluster-manifest.json"
 
 for _ in $(seq 1 300)
 do

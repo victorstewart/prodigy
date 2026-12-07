@@ -1,6 +1,7 @@
 #pragma once
 
 #include <arpa/inet.h>
+#include <cstring>
 
 #include <prodigy/mothership/mothership.cluster.types.h>
 
@@ -14,31 +15,83 @@ static inline bool mothershipClusterUsesVirtualDatacenter(const MothershipProdig
   return cluster.deploymentMode == MothershipClusterDeploymentMode::test;
 }
 
+// Mothership owns every test-cluster workspace.  The provider creates it as
+// root and later deletes it recursively, so it is always derived from the
+// cluster UUID under this fixed base and never taken from a request.  The
+// base is deliberately outside /var/lib/prodigy, which local cluster removal
+// wipes as Prodigy runtime state.
+constexpr static const char *mothershipTestClusterWorkspaceBase = "/var/lib/prodigy-test-clusters";
+constexpr static const char *mothershipTestClusterWorkspacePrefix = "/var/lib/prodigy-test-clusters/prodigy-vdc-0x";
+
+static inline void mothershipDeriveTestClusterWorkspaceRoot(uint128_t clusterUUID, String& workspaceRoot)
+{
+  String clusterID = {};
+  clusterID.assignItoh(clusterUUID);
+  workspaceRoot.assign(mothershipTestClusterWorkspaceBase);
+  workspaceRoot.append("/prodigy-vdc-"_ctv);
+  workspaceRoot.append(clusterID);
+}
+
+// Shape check for a string that claims to be a Mothership-derived workspace:
+// the fixed base, then prodigy-vdc-0x and 1..32 hex digits.  Anything else
+// (including any nested, relative, or caller-chosen path) is rejected.
 static inline bool mothershipTestClusterWorkspaceRootValid(const String& workspaceRoot)
 {
-  if (workspaceRoot.size() < 4 || workspaceRoot[0] != '/' || workspaceRoot[workspaceRoot.size() - 1] == '/')
+  const size_t prefixSize = std::strlen(mothershipTestClusterWorkspacePrefix);
+  if (workspaceRoot.size() <= prefixSize || workspaceRoot.size() > prefixSize + 32 ||
+      std::memcmp(workspaceRoot.data(), mothershipTestClusterWorkspacePrefix, prefixSize) != 0)
   {
     return false;
   }
-
-  bool nested = false;
-  uint32_t componentStart = 1;
-  for (uint32_t index = 1; index <= workspaceRoot.size(); ++index)
+  for (size_t index = prefixSize; index < workspaceRoot.size(); ++index)
   {
-    if (index < workspaceRoot.size() && workspaceRoot[index] != '/')
-    {
-      continue;
-    }
-    uint32_t size = index - componentStart;
-    if (size == 0 || (size == 1 && workspaceRoot[componentStart] == '.') ||
-        (size == 2 && workspaceRoot[componentStart] == '.' && workspaceRoot[componentStart + 1] == '.'))
+    const char byte = workspaceRoot[index];
+    if ((byte < '0' || byte > '9') && (byte < 'a' || byte > 'f') && (byte < 'A' || byte > 'F'))
     {
       return false;
     }
-    nested = nested || componentStart > 1;
-    componentStart = index + 1;
   }
-  return nested;
+  return true;
+}
+
+// The stored workspace must be exactly the one Mothership derives for this
+// cluster.  A corrupted or legacy record never becomes a provisioning or
+// recursive-cleanup root.
+static inline bool mothershipTestClusterWorkspaceRootOwned(const MothershipProdigyCluster& cluster)
+{
+  if (cluster.clusterUUID == 0)
+  {
+    return false;
+  }
+  String expected = {};
+  mothershipDeriveTestClusterWorkspaceRoot(cluster.clusterUUID, expected);
+  return cluster.test.workspaceRoot.equals(expected);
+}
+
+// Requests may omit test.workspaceRoot (preferred) or repeat the exact derived
+// value; any other caller-supplied root is rejected rather than silently
+// replaced so that a client cannot believe it chose the workspace.
+static inline bool mothershipNormalizeTestClusterWorkspaceRoot(MothershipProdigyCluster& cluster, String *failure = nullptr)
+{
+  if (cluster.clusterUUID == 0)
+  {
+    if (failure) failure->assign("test cluster workspace requires a cluster UUID"_ctv);
+    return false;
+  }
+  if (cluster.test.workspaceRoot.empty())
+  {
+    mothershipDeriveTestClusterWorkspaceRoot(cluster.clusterUUID, cluster.test.workspaceRoot);
+    return true;
+  }
+  if (mothershipTestClusterWorkspaceRootOwned(cluster) == false)
+  {
+    if (failure)
+    {
+      failure->assign("test.workspaceRoot is owned by Mothership and derived from the cluster UUID under /var/lib/prodigy-test-clusters; omit it from the request"_ctv);
+    }
+    return false;
+  }
+  return true;
 }
 
 static inline bool mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(const String& value)
