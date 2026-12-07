@@ -495,10 +495,27 @@ public:
   ::Wormhole definition = {};
   SwitchboardPortal *portal;
 
+  // Maglev ring identity. Every machine must build the same ring for the same
+  // backends, across restarts, so this hashes only the fields that identify
+  // the backend (the same ones equals() compares), packed without padding,
+  // with the process-stable global seed. Pointers, generations, weights and
+  // per-thread seeds would make each machine's ring different.
   uint64_t hash(void) const
   {
+    uint8_t identity[sizeof(containerID) + sizeof(port) + sizeof(proto)] = {};
+    std::memcpy(identity, &containerID, sizeof(containerID));
+    std::memcpy(identity + sizeof(containerID), &port, sizeof(port));
+    std::memcpy(identity + sizeof(containerID) + sizeof(port), &proto, sizeof(proto));
+    return Hasher::hash<Hasher::SeedPolicy::global_shared>(identity, sizeof(identity));
+  }
+
+  // Local change detection for ring republication: any routing state that
+  // the published ring entries depend on, but not the owning portal pointer.
+  // This never leaves the process, so the per-thread seed is fine here.
+  uint64_t ringStateFingerprint(void) const
+  {
     const uint8_t *start = reinterpret_cast<const uint8_t *>(&containerID);
-    const uint8_t *end = reinterpret_cast<const uint8_t *>(&portal) + sizeof(portal);
+    const uint8_t *end = reinterpret_cast<const uint8_t *>(&portal);
     return Hasher::hash<Hasher::SeedPolicy::thread_shared>(start, static_cast<uint64_t>(end - start));
   }
 
@@ -597,6 +614,7 @@ private:
     uint64_t generation = 0;
     uint8_t datacenterPrefix = 0;
     std::vector<MaglevHashV2::Endpoint> endpoints;
+    std::vector<uint64_t> stateFingerprints;
     std::shared_ptr<SwitchboardMaglevRingPrepareResult> prepared;
     bool failed = false;
   };
@@ -2393,16 +2411,24 @@ private:
   {
     if (portal == nullptr || program == nullptr || resettingRings || ringPreparationQuiescing) return false;
     std::vector<MaglevHashV2::Endpoint> endpoints;
+    std::vector<uint64_t> stateFingerprints;
     endpoints.reserve(portal->wormholes.size());
+    stateFingerprints.reserve(portal->wormholes.size());
     for (const auto *wormhole : portal->wormholes)
+    {
+      // hash() is the machine-independent Maglev identity. Owner and routing
+      // changes that keep that identity are tracked by the fingerprint.
       endpoints.push_back({wormhole->containerID, wormhole->weight ? wormhole->weight : 1, wormhole->hash()});
+      stateFingerprints.push_back(wormhole->ringStateFingerprint());
+    }
     auto& state = portalRings[portal];
     if (state.generation == 0 || state.datacenterPrefix != subnet.dpfx ||
-        !sameRingEndpoints(state.endpoints, endpoints) || state.failed)
+        !sameRingEndpoints(state.endpoints, endpoints) || state.stateFingerprints != stateFingerprints || state.failed)
     {
       state.generation = nextRingGeneration++;
       state.datacenterPrefix = subnet.dpfx;
       state.endpoints = std::move(endpoints);
+      state.stateFingerprints = std::move(stateFingerprints);
       state.failed = false;
     }
     if (state.prepared && state.prepared->generation == state.generation)

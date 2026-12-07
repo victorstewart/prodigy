@@ -952,6 +952,12 @@ public:
     return board.generateRingForPortal(portal);
   }
 
+  static uint64_t ringGeneration(Switchboard& board, SwitchboardPortal *portal)
+  {
+    auto it = board.portalRings.find(portal);
+    return it == board.portalRings.end() ? 0 : it->second.generation;
+  }
+
   static void seedRevision(Switchboard& board, uint32_t containerID)
   {
     board.wormholeRevisionByContainer.insert_or_assign(containerID, "admitted"_ctv);
@@ -2465,6 +2471,73 @@ static void runGatewayPortalAuthorityReplay(TestSuite& suite)
   gateway.pid = 0;
 }
 
+static void runWormholeRingIdentityHashIsMachineIndependent(TestSuite& suite)
+{
+  // Every machine must build the same Maglev ring for the same backends, or
+  // ECMP/anycast moves send hash-fallback flows to a different backend.
+  switchboard_runtime::Wormhole first = {};
+  first.containerID = 0x0116255bu;
+  first.port = htons(8443);
+  first.proto = IPPROTO_TCP;
+  first.weight = 1;
+  first.ownerGeneration = 7;
+  first.portal = reinterpret_cast<SwitchboardPortal *>(uintptr_t(0x1000));
+
+  switchboard_runtime::Wormhole second = first;
+  second.weight = 9;
+  second.ownerGeneration = 99;
+  second.admissionProfile = 3;
+  second.portal = reinterpret_cast<SwitchboardPortal *>(uintptr_t(0x2000));
+
+  uint64_t otherThreadHash = 0;
+  std::thread worker([&] { otherThreadHash = second.hash(); });
+  worker.join();
+
+  suite.expect(first.hash() == second.hash() && first.hash() == otherThreadHash,
+               "switchboard_wormhole_ring_hash_ignores_pointer_generation_weight_and_thread");
+
+  switchboard_runtime::Wormhole otherPort = first;
+  otherPort.port = htons(8444);
+  switchboard_runtime::Wormhole otherContainer = first;
+  otherContainer.containerID = 0x0116255cu;
+  suite.expect(first.hash() != otherPort.hash() && first.hash() != otherContainer.hash(),
+               "switchboard_wormhole_ring_hash_distinguishes_backend_identity");
+
+  uint8_t identity[7] = {};
+  std::memcpy(identity, &first.containerID, 4);
+  std::memcpy(identity + 4, &first.port, 2);
+  std::memcpy(identity + 6, &first.proto, 1);
+  suite.expect(first.hash() == Hasher::hash(identity, sizeof(identity), Hasher::defaultGlobalSeed()),
+               "switchboard_wormhole_ring_hash_uses_process_stable_global_seed");
+}
+
+static void runRingRepublishesOwnerChangeWithStableIdentity(TestSuite& suite)
+{
+  // The Maglev identity hash ignores the owner generation, so ring change
+  // detection must still see an owner change on the same backend identity.
+  TestRing ring = {};
+  BPFProgram router = {}, ingress = {};
+  EthDevice eth = {};
+  Switchboard board(eth);
+  SwitchboardRingTestAccess::installPrograms(board, router, ingress);
+  fakeKernel.reset();
+  auto *portal = SwitchboardRingTestAccess::addPortal(board, 0x01070809u);
+  suite.expect(SwitchboardRingTestAccess::generate(board, portal), "switchboard_ring_owner_change_admits_first_generation");
+  const uint64_t first = SwitchboardRingTestAccess::ringGeneration(board, portal);
+  suite.expect(SwitchboardRingTestAccess::generate(board, portal) &&
+                   SwitchboardRingTestAccess::ringGeneration(board, portal) == first,
+               "switchboard_ring_unchanged_backend_keeps_generation");
+  switchboard_runtime::Wormhole *wormhole = *portal->wormholes.begin();
+  const uint64_t identityHash = wormhole->hash();
+  wormhole->ownerGeneration += 1;
+  suite.expect(SwitchboardRingTestAccess::generate(board, portal) && wormhole->hash() == identityHash &&
+                   SwitchboardRingTestAccess::ringGeneration(board, portal) > first,
+               "switchboard_ring_owner_change_with_stable_identity_starts_new_generation");
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
+               "switchboard_ring_owner_change_drains_before_teardown");
+  SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
+}
+
 int main()
 {
   TestSuite suite = {};
@@ -2475,6 +2548,8 @@ int main()
     return suite.failed == 0 ? 0 : 1;
   }
   runGatewayPortalAuthorityReplay(suite);
+  runWormholeRingIdentityHashIsMachineIndependent(suite);
+  runRingRepublishesOwnerChangeWithStableIdentity(suite);
   {
     EthDevice eth = {};
     BPFProgram router = {};

@@ -51,15 +51,28 @@ __attribute__((__always_inline__)) static inline bool ownedRoutablePrefixesConta
   return bpf_map_lookup_elem(&owned_pfx6, &key) != NULL;
 }
 
-__attribute__((__always_inline__)) static inline struct switchboard_overlay_machine_route *balancerLookupOverlayMachineRouteByFragment(__u32 machine_fragment)
+__attribute__((__always_inline__)) static inline struct switchboard_overlay_machine_route *balancerLookupOverlayMachineRouteForContainer(const struct container_id *containerID,
+                                                                                                                                  const struct local_container_subnet6 *localcontainersubnet6)
 {
-  if (machine_fragment == 0)
+  if (containerID == NULL || containerID->hasID == false)
+  {
+    return NULL;
+  }
+
+  // Userspace keys ovl_mach_full by the full overlay machine identity, which
+  // carries the datacenter byte in its top eight bits. A 24-bit key never
+  // matches and would leave every lookup to the ambiguous low-8 alias.
+  __u32 identity = switchboardMakeOverlayMachineIdentity(containerID->value[0],
+                                                         ((__u32)containerID->value[1] << 16) |
+                                                             ((__u32)containerID->value[2] << 8) |
+                                                             (__u32)containerID->value[3]);
+  if (identity == 0)
   {
     return NULL;
   }
 
   struct switchboard_overlay_machine_route_key key = {
-      .fragment = machine_fragment,
+      .fragment = identity,
   };
 
   struct switchboard_overlay_machine_route *route = bpf_map_lookup_elem(&ovl_mach_full, &key);
@@ -68,24 +81,20 @@ __attribute__((__always_inline__)) static inline struct switchboard_overlay_mach
     return route;
   }
 
-  key.fragment = machine_fragment & 0xFFu;
+  // The low-8 alias cannot prove the datacenter, so it may only resolve
+  // machines in this machine's own datacenter.
+  if (localcontainersubnet6 == NULL || containerID->value[0] != localcontainersubnet6->dpfx)
+  {
+    return NULL;
+  }
+
+  key.fragment = identity & 0xFFu;
   if (key.fragment == 0)
   {
     return NULL;
   }
 
   return bpf_map_lookup_elem(&ovl_mach_low8, &key);
-}
-
-__attribute__((__always_inline__)) static inline struct switchboard_overlay_machine_route *balancerLookupOverlayMachineRouteForContainer(struct container_id *containerID)
-{
-  if (containerID == NULL || containerID->hasID == false)
-  {
-    return NULL;
-  }
-
-  __u32 machine_fragment = ((__u32)containerID->value[1] << 16) | ((__u32)containerID->value[2] << 8) | (__u32)containerID->value[3];
-  return balancerLookupOverlayMachineRouteByFragment(machine_fragment);
 }
 
 #if NAMETAG_SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
@@ -400,7 +409,7 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
       return XDP_DROP;
     }
 
-    struct switchboard_overlay_machine_route *overlayRoute = balancerLookupOverlayMachineRouteForContainer(&containerID);
+    struct switchboard_overlay_machine_route *overlayRoute = balancerLookupOverlayMachineRouteForContainer(&containerID, localcontainersubnet6);
     bool overlayEncapped = false;
     if (overlayRoute != NULL)
     {

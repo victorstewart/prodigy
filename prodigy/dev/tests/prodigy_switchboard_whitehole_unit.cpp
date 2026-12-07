@@ -1560,7 +1560,7 @@ static void exerciseHostIngressHostedIngressRoute(TestSuite& suite, bool ipv6, u
 
   int runResult = bpf_prog_test_run_opts(ingressProgram.prog_fd, &opts);
   expectNamed(runResult == 0, "test_run_succeeds");
-  expectNamed(opts.retval == TC_ACT_OK, "returns_ok_after_encap");
+  expectNamed(opts.retval == TC_ACT_REDIRECT, "redirects_physical_next_hop_after_hosted_encap");
   expectNamed(opts.data_size_out == frame.size() + sizeof(struct ipv6hdr), "adds_outer_ipv6_header");
 
   if (runResult == 0 && opts.data_size_out >= frame.size() + sizeof(struct ipv6hdr))
@@ -1947,11 +1947,42 @@ static void exerciseBalancerRemotePortalRoutesWithOverlay(TestSuite& suite)
   route.use_gateway_mac = 1;
   parseIPv6Bytes("fd00:10::a", route.source6);
   parseIPv6Bytes("fd00:10::b", route.next_hop6);
-  switchboard_overlay_machine_route_key routeKey = switchboardMakeOverlayMachineRouteKey(0x0016255bu);
+  std::vector<uint8_t> frame = makeIPv4L4EthernetFrame(client4, external4, IPPROTO_TCP, 49'152, 443);
+  auto runOverlayAction = [&](uint32_t& action) -> bool {
+    std::vector<uint8_t> scratch(frame.size() + sizeof(struct ipv6hdr) + sizeof(struct switchboard_wormhole_overlay_header) + 64u);
+    LIBBPF_OPTS(bpf_test_run_opts, scratchOpts,
+                .data_in = frame.data(),
+                .data_out = scratch.data(),
+                .data_size_in = static_cast<__u32>(frame.size()),
+                .data_size_out = static_cast<__u32>(scratch.size()),
+                .repeat = 1, );
+    const int result = bpf_prog_test_run_opts(balancerProgram.prog_fd, &scratchOpts);
+    action = scratchOpts.retval;
+    return result == 0;
+  };
+  auto eraseOverlayKey = [&](StringType auto&& mapName, const switchboard_overlay_machine_route_key& key) -> bool {
+    bool erased = false;
+    balancerProgram.openMap(mapName, [&](int mapFD) -> void {
+      erased = mapFD >= 0 && bpf_map_delete_elem(mapFD, &key) == 0;
+    });
+    return erased;
+  };
+
+  // Userspace never writes a 24-bit key without the datacenter byte. A
+  // balancer that still looked one up would pass only this fixture.
+  uint32_t legacyAction = 0;
+  switchboard_overlay_machine_route_key legacyKey = switchboardMakeOverlayMachineRouteKey(0x0016255bu);
+  expectNamed(updateProgramMapElement(balancerProgram, "ovl_mach_full"_ctv, legacyKey, route) &&
+                  runOverlayAction(legacyAction) && legacyAction == XDP_DROP &&
+                  eraseOverlayKey("ovl_mach_full"_ctv, legacyKey),
+              "ignores_machine_key_without_datacenter");
+
+  const uint32_t remoteIdentity = switchboardMakeOverlayMachineIdentity(remoteContainerID[0], 0x0016255bu);
+  expectNamed(remoteIdentity == 0x0116255bu, "derives_full_remote_identity");
+  switchboard_overlay_machine_route_key routeKey = switchboardMakeOverlayMachineRouteKey(remoteIdentity);
   expectNamed(updateProgramMapElement(balancerProgram, "ovl_mach_full"_ctv, routeKey, route),
               "sets_machine_route");
 
-  std::vector<uint8_t> frame = makeIPv4L4EthernetFrame(client4, external4, IPPROTO_TCP, 49'152, 443);
   std::vector<uint8_t> output(frame.size() + sizeof(struct ipv6hdr) + sizeof(struct switchboard_wormhole_overlay_header) + 64u);
   LIBBPF_OPTS(bpf_test_run_opts, opts,
               .data_in = frame.data(),
@@ -2017,6 +2048,20 @@ static void exerciseBalancerRemotePortalRoutesWithOverlay(TestSuite& suite)
   };
   runBoundary(WORMHOLE_PUBLIC_INGRESS_L3_MTU, XDP_TX, "accepts_exact_1448_byte_public_l3_boundary");
   runBoundary(WORMHOLE_PUBLIC_INGRESS_L3_MTU + 1u, XDP_DROP, "rejects_public_l3_above_supported_boundary");
+
+  // Without an exact route, the low-8 alias may serve only this machine's own
+  // datacenter: it cannot prove which datacenter owns the target.
+  expectNamed(eraseOverlayKey("ovl_mach_full"_ctv, routeKey), "removes_exact_machine_route");
+  switchboard_overlay_machine_route_key aliasKey = switchboardMakeOverlayMachineRouteKey(remoteIdentity & 0xffu);
+  uint32_t aliasAction = 0;
+  expectNamed(updateProgramMapElement(balancerProgram, "ovl_mach_low8"_ctv, aliasKey, route) &&
+                  runOverlayAction(aliasAction) && aliasAction == XDP_TX,
+              "low8_alias_routes_same_datacenter_target");
+  local_container_subnet6 foreignSubnet = localSubnet;
+  foreignSubnet.dpfx = 0x02;
+  balancerProgram.setArrayElement("lc_subnet"_ctv, 0, foreignSubnet);
+  expectNamed(runOverlayAction(aliasAction) && aliasAction == XDP_DROP,
+              "low8_alias_rejects_other_datacenter_target");
 
   balancerProgram.close();
 }
@@ -3751,7 +3796,8 @@ static bool runHostedSocketFrame(BPFProgram& program, const std::vector<uint8_t>
   {
     return opts.retval == TC_ACT_OK && opts.data_size_out == frame.size();
   }
-  return opts.retval == TC_ACT_OK && opts.data_size_out == frame.size() + sizeof(struct ipv6hdr);
+  // Hosted ingress transmits the encapsulated frame to its physical next hop.
+  return opts.retval == TC_ACT_REDIRECT && opts.data_size_out == frame.size() + sizeof(struct ipv6hdr);
 }
 
 static void exerciseHostIngressHostedSocketException(TestSuite& suite)

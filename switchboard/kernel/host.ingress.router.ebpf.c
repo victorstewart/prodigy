@@ -1186,16 +1186,15 @@ __attribute__((__always_inline__)) static inline int maybe_route_hosted_ingress_
     }
   }
 
-  if (eth->h_proto == BE_ETH_P_IP && switchboardMaybeRouteHostedIngressIPv4(skb, eth, data_end, &action))
+  // Hosted ingress encapsulates toward a physical next hop. On this ingress
+  // hook TC_ACT_OK would hand a frame carrying this host's own outer source
+  // to the host stack, which drops it as a martian, so transmit it here. The
+  // shared egress path keeps TC_ACT_OK: egress already transmits.
+  if ((eth->h_proto == BE_ETH_P_IP && switchboardMaybeRouteHostedIngressIPv4(skb, eth, data_end, &action)) ||
+      (eth->h_proto == BE_ETH_P_IPV6 && switchboardMaybeRouteHostedIngressIPv6(skb, eth, data_end, &action)))
   {
     *handled = true;
-    return action;
-  }
-
-  if (eth->h_proto == BE_ETH_P_IPV6 && switchboardMaybeRouteHostedIngressIPv6(skb, eth, data_end, &action))
-  {
-    *handled = true;
-    return action;
+    return action == TC_ACT_OK ? bpf_redirect(skb->ifindex, 0) : action;
   }
 
   return TC_ACT_OK;
