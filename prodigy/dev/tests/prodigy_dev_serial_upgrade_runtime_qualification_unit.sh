@@ -32,18 +32,24 @@ env PRODIGY_DEV_SERIAL_UPGRADE_LAUNCHER="${work}/launcher" MOCK_ARGS="${args}" "
 grep -Fx -- "--mothership-update-prodigy-input=${work}/target.bundle" "${args}"
 grep -Fx -- "--mothership-plan-upgrade-source-bundle=${work}/source.bundle" "${args}"
 grep -Fx -- '--mothership-plan-upgrade-operation-id=0x01' "${args}"
-grep -Fx -- "--update-continuity-probe=1" "${args}"
-grep -Fx -- "--update-continuity-max-failures=0" "${args}"
-[[ "$(rg -F -c -- '"${mothership_bin}" updateProdigy "${cluster_name}" "${mothership_update_prodigy_input}" "${mothership_plan_upgrade_operation_id}"' "${harness}")" == 2 ]]
+grep -Fx -- "--upgrade-qualification-case=serial-normal" "${args}"
+[[ "$(rg -F -c -- '"${mothership_bin}" updateProdigy "${cluster_name}" "${mothership_update_prodigy_input}" "${mothership_plan_upgrade_operation_id}"' "${harness}")" == 3 ]]
 rg -Fq 'fail "updateProdigy requires a nonzero lower-case 0x hex operation ID"' "${harness}"
+for case_name in follower-link-flap controller-crash
+do
+   env PRODIGY_DEV_SERIAL_UPGRADE_LAUNCHER="${work}/launcher" MOCK_ARGS="${args}" "${subject}" \
+      "${work}/source/prodigy" "${work}/source/mothership" "${work}/target.bundle" "${work}/source.bundle" \
+      "${work}/app.plan.json" "${work}/app.container.zst" 0x01 "${case_name}"
+   grep -Fx -- "--upgrade-qualification-case=${case_name}" "${args}"
+done
 set +e
 env PRODIGY_DEV_SERIAL_UPGRADE_LAUNCHER="${work}/launcher" MOCK_ARGS="${args}" "${subject}" \
    "${work}/source/prodigy" "${work}/source/mothership" "${work}/target.bundle" "${work}/source.bundle" \
-   "${work}/app.plan.json" "${work}/app.container.zst" 0x01 follower-link-reconnect >"${work}/skip.log" 2>&1
+   "${work}/app.plan.json" "${work}/app.container.zst" 0x01 follower-link-reconnect >"${work}/reject.log" 2>&1
 status="$?"
 set -e
-[[ "${status}" == 77 ]]
-grep -Fq 'typed per-member rollout receipt report' "${work}/skip.log"
+[[ "${status}" == 2 ]]
+grep -Fq 'unsupported scenario' "${work}/reject.log"
 # A successful stage ACK can precede the executable change on every worker.
 # Exercise the same report predicate that ends the admission driver's probes.
 check="$(dirname "${subject}")/prodigy_dev_serial_upgrade_observation.py"
@@ -119,4 +125,9 @@ if observe "${work}/after" "${work}/app"; then exit 1; fi
 ln -sfn "${work}/target-prodigy" "${work}/proc/202/exe"
 echo 'PASS: serial upgrade completion requires the original healthy cohort on target and the original running application'
 echo 'PASS: serial upgrade completion hashes provider-owned Prodigy PIDs in stable machine namespaces'
-echo 'PASS: serial upgrade driver preserves Mothership-only admission and fails closed for receipt-gated fault'
+# The harness schedules faults only on typed receipts and lets Mothership seal.
+rg -Fq 'kind=followerReady ' "${harness}"
+rg -Fq '"${mothership_bin}" sealUpgradeQualification "${cluster_name}"' "${harness}"
+rg -Fq '"${mothership_bin}" upgradeRolloutReport "${cluster_name}"' "${harness}"
+! rg -q 'upgrade-qualification/' "${harness}"
+echo 'PASS: serial upgrade driver preserves Mothership-only admission and receipt-gated fault cases'

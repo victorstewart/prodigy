@@ -15312,6 +15312,7 @@ private:
             uint64_t(upgradeQualificationRealtimeMs()), brains, brainsReady,
             (uniform && prodigyIsSHA256HexDigest(uniformBundle)) ? uniformBundle : String("-"_ctv));
         appendUpgradeQualificationJournal(journalCluster, "cluster", record);
+        basics_log("upgradeRolloutCluster %s\n", record.c_str());
       }
     }
     String validationFailure = {}, completionFailure = {};
@@ -38841,18 +38842,22 @@ LOCAL_RUNTIME
     const uint128_t configuredClusterUUID = socket.configuredClusterUUID();
     MothershipProdigyCluster upgradeCluster = {};
     const bool hasUpgradeCluster = tryLoadStoredClusterTarget(argv[0], upgradeCluster);
-    MothershipClusterRegistry registry = openClusterRegistry();
-    bool recoveryPending = false;
-    if (!registry.remoteRuntimeRecoveryPending(configuredClusterUUID,recoveryPending,&failure) || recoveryPending)
-    {
-      basics_log("updateProdigy rejected: pending runtime recovery must be reconciled before another rollout: %s\n",failure.c_str());
-      exit(EXIT_FAILURE);
-    }
     MothershipUpgradeAdmissionRecord admission = {};
-    if (!registry.loadUpgradeAdmission(configuredClusterUUID, operationID, admission, &failure))
     {
-      basics_log("updateProdigy rejected by upgrade admission: %s\n", failure.c_str());
-      exit(EXIT_FAILURE);
+      // Close the registry before the long admitted-update exchange so
+      // concurrent read-only observers (probes, reports) are not locked out.
+      MothershipClusterRegistry registry = openClusterRegistry();
+      bool recoveryPending = false;
+      if (!registry.remoteRuntimeRecoveryPending(configuredClusterUUID,recoveryPending,&failure) || recoveryPending)
+      {
+        basics_log("updateProdigy rejected: pending runtime recovery must be reconciled before another rollout: %s\n",failure.c_str());
+        exit(EXIT_FAILURE);
+      }
+      if (!registry.loadUpgradeAdmission(configuredClusterUUID, operationID, admission, &failure))
+      {
+        basics_log("updateProdigy rejected by upgrade admission: %s\n", failure.c_str());
+        exit(EXIT_FAILURE);
+      }
     }
     if (admission.version < 4 || (!admission.runtimeBPFInventoryIdentical && !admission.primaryBalancerHandoff()))
     {

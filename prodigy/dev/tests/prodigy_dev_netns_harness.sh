@@ -57,6 +57,7 @@ update_continuity_probe=0
 update_continuity_probe_interval_ms=250
 update_continuity_max_failures=0
 update_fault_receipt=
+upgrade_qualification_case=
 update_command_timeout=240
 os_update_restart_on_command="${PRODIGY_DEV_OS_UPDATE_RESTART_ON_COMMAND:-0}"
 os_update_command_timeout=90
@@ -188,7 +189,7 @@ do
       --fault-wait-timeout=*)
          fault_wait_timeout="${1#*=}"
          ;;
-      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*)
+      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
@@ -289,6 +290,15 @@ then
    [[ "${mothership_plan_upgrade_operation_id}" =~ ^0x[0-9a-f]{1,32}$ &&
       ! "${mothership_plan_upgrade_operation_id}" =~ ^0x0+$ ]] ||
       fail "updateProdigy requires a nonzero lower-case 0x hex operation ID"
+fi
+if [[ -n "${upgrade_qualification_case}" ]]
+then
+   [[ "${upgrade_qualification_case}" =~ ^(serial-normal|follower-link-flap|controller-crash)$ ]] ||
+      fail "unsupported upgrade qualification case: ${upgrade_qualification_case}"
+   [[ -n "${mothership_update_prodigy_input}" && -n "${mothership_plan_upgrade_target_bundle}" ]] ||
+      fail "upgrade qualification requires planUpgrade and updateProdigy inputs"
+   [[ "${deploy_ping_port}" -gt 0 && "${deploy_skip_probe}" == 0 && "${machines}" -ge 3 ]] ||
+      fail "upgrade qualification requires an enabled deployment probe on at least three machines"
 fi
 if [[ "${update_continuity_probe}" == 1 ]]
 then
@@ -417,6 +427,7 @@ fi
 cluster_created=0
 keep_tmp="${PRODIGY_DEV_KEEP_TMP:-0}"
 update_command_pid=
+upgrade_fault_pid=
 
 copy_observation_logs()
 {
@@ -444,6 +455,10 @@ cleanup()
    then
       kill "${update_command_pid}" >/dev/null 2>&1 || true
       wait "${update_command_pid}" >/dev/null 2>&1 || true
+   fi
+   if [[ -n "${upgrade_fault_pid}" ]] && kill -0 "${upgrade_fault_pid}" >/dev/null 2>&1
+   then
+      wait "${upgrade_fault_pid}" >/dev/null 2>&1 || true
    fi
 
    preserve_observation_logs()
@@ -1200,7 +1215,137 @@ run_update_continuity_sample()
    fi
 }
 
-if [[ -n "${mothership_update_prodigy_input}" ]]
+# Serial-upgrade release qualification. Every observation and fault is a
+# Mothership operation; Mothership journals what it observed and seals the
+# receipt. The harness only schedules: it never reads or edits the journals,
+# and it never touches machines, BPF state or Prodigy installs.
+upgrade_probe_round()
+{
+   local index output
+   for index in $(seq 1 "${machines}")
+   do
+      output="${tmpdir}/upgrade-probe.log"
+      mothership_locked_retry "${output}" timeout 3s "${mothership_bin}" probeTestCluster "${cluster_name}" \
+         "10.0.0.$((9 + index))" "${deploy_ping_port}" "${deploy_ping_payload}" "${deploy_ping_expect}" 700 0 || true
+   done
+}
+
+uuid_to_machine_index()
+{
+   local report="$1" uuid="$2"
+   awk -v want="${uuid}" '
+      /^[[:space:]]*identity uuid=/ {
+         if (match($0, /uuid=([^ ]+)/, id) && match($0, /rackUUID=([0-9]+)/, rack) && id[1] == want) {
+            print rack[1]
+            exit
+         }
+      }
+   ' "${report}"
+}
+
+run_upgrade_qualification()
+{
+   local case_name="${upgrade_qualification_case}"
+   local fault_mode= fault_member= fault_index= target= transfer_seen=0 completed=0 poll=0 out
+   for _ in $(seq 1 12)
+   do
+      upgrade_probe_round
+      sleep 0.1
+   done
+   timeout --preserve-status "${update_command_timeout}"s \
+      "${mothership_bin}" updateProdigy "${cluster_name}" "${mothership_update_prodigy_input}" "${mothership_plan_upgrade_operation_id}" >"${tmpdir}/update.log" 2>&1 &
+   update_command_pid="$!"
+   local deadline=$((SECONDS + update_command_timeout + 600))
+   while (( SECONDS < deadline ))
+   do
+      poll=$((poll + 1))
+      upgrade_probe_round
+      out="${tmpdir}/upgrade-rollout-$((poll % 2)).log"
+      mothership_locked_retry "${out}" timeout 8s "${mothership_bin}" upgradeRolloutReport "${cluster_name}" || true
+      cat "${out}" >> "${tmpdir}/upgrade-rollout.log"
+      if rg -q '^upgradeRolloutReport success=1 .* valid=0 ' "${out}"
+      then
+         sed -n '1,120p' "${out}" >&2
+         fail "rollout coordinator reported receipts that violate the serial contract"
+      fi
+      if [[ -z "${target}" ]]
+      then
+         target="$(sed -n 's/^upgradeRolloutReport success=1 .* target=\([0-9a-f]\{64\}\) .*/\1/p' "${out}" | head -n 1)"
+      fi
+      if rg -q '^upgradeRolloutReceipt .* kind=masterTransferIssued ' "${out}"
+      then
+         transfer_seen=1
+      fi
+      if [[ "${case_name}" != serial-normal && -z "${fault_mode}" ]] && rg -q '^upgradeRolloutReceipt .* kind=followerReady ' "${out}"
+      then
+         if [[ "${case_name}" == follower-link-flap ]]
+         then
+            fault_mode=flap
+            fault_member="$(sed -n 's/^upgradeRolloutReceipt .* kind=followerReady member=\(0x[0-9a-f]*\) .*/\1/p' "${out}" | head -n 1)"
+         else
+            fault_mode=crash
+            fault_member="$(sed -n 's/^upgradeRolloutReport success=1 .* coordinator=\(0x[0-9a-f]*\) .*/\1/p' "${out}" | head -n 1)"
+         fi
+         cluster_report "${tmpdir}/upgrade-fault-target.log" || fail "cluster report unavailable for fault target selection"
+         fault_index="$(uuid_to_machine_index "${tmpdir}/upgrade-fault-target.log" "${fault_member}")"
+         [[ "${fault_index}" =~ ^[1-9][0-9]*$ ]] || fail "rollout receipt member ${fault_member} does not map to a test machine"
+         echo "UPGRADE_QUALIFICATION_FAULT case=${case_name} mode=${fault_mode} member=${fault_member} machine=${fault_index}"
+         if [[ "${fault_mode}" == flap ]]
+         then
+            "${mothership_bin}" faultTestCluster "${cluster_name}" flap "${fault_index}" 0 2 1000 1000 >"${tmpdir}/upgrade-fault.log" 2>&1 &
+         else
+            "${mothership_bin}" faultTestCluster "${cluster_name}" crash "${fault_index}" 2000 0 0 0 >"${tmpdir}/upgrade-fault.log" 2>&1 &
+         fi
+         upgrade_fault_pid="$!"
+      fi
+      if [[ "${transfer_seen}" == 1 && -n "${target}" ]] &&
+         rg -q "^upgradeRolloutCluster cluster observedAtMs=[0-9]+ brains=${machines} brainsReady=${machines} bundle=${target}\$" "${out}"
+      then
+         completed=1
+         break
+      fi
+      sleep 0.1
+   done
+   [[ "${completed}" == 1 ]] || {
+      sed -n '1,200p' "${tmpdir}/update.log" >&2 || true
+      tail -n 80 "${tmpdir}/upgrade-rollout.log" >&2 || true
+      fail "serial rollout did not complete on the target bundle"
+   }
+   for _ in $(seq 1 12)
+   do
+      upgrade_probe_round
+      sleep 0.1
+   done
+   local update_status=0
+   wait "${update_command_pid}" || update_status="$?"
+   update_command_pid=
+   [[ "${update_status}" -eq 0 ]] || { sed -n '1,240p' "${tmpdir}/update.log" >&2; fail "updateProdigy failed"; }
+   if [[ -n "${upgrade_fault_pid}" ]]
+   then
+      local fault_status=0
+      wait "${upgrade_fault_pid}" || fault_status="$?"
+      upgrade_fault_pid=
+      [[ "${fault_status}" -eq 0 ]] || { sed -n '1,80p' "${tmpdir}/upgrade-fault.log" >&2; fail "faultTestCluster failed"; }
+   elif [[ "${case_name}" != serial-normal ]]
+   then
+      fail "rollout completed before a follower ready receipt allowed the ${case_name} fault"
+   fi
+   wait_cluster_healthy || fail "cluster did not recover after the serial rollout"
+   if ! "${mothership_bin}" sealUpgradeQualification "${cluster_name}" "${mothership_plan_upgrade_operation_id}" "${case_name}" \
+      "${mothership_plan_upgrade_source_bundle}" "${mothership_plan_upgrade_target_bundle}" >"${tmpdir}/upgrade-seal.log" 2>&1
+   then
+      sed -n '1,80p' "${tmpdir}/upgrade-seal.log" >&2
+      fail "Mothership refused to seal the ${case_name} qualification"
+   fi
+   rg '^sealUpgradeQualification (evaluated|success=1) ' "${tmpdir}/upgrade-seal.log"
+   echo "UPGRADE_QUALIFICATION success case=${case_name} target=${target}"
+}
+
+if [[ -n "${mothership_update_prodigy_input}" && -n "${upgrade_qualification_case}" ]]
+then
+   run_update_admission
+   run_upgrade_qualification
+elif [[ -n "${mothership_update_prodigy_input}" ]]
 then
    run_update_admission
    sleep "${mothership_update_start}"

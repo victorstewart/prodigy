@@ -15,7 +15,7 @@ launcher="${PRODIGY_DEV_SERIAL_UPGRADE_LAUNCHER:-${script_dir}/prodigy_dev_test_
 if [[ -z "${source_prodigy}" || -z "${source_mothership}" || -z "${target_bundle}" ||
       -z "${source_bundle}" || -z "${application_plan}" || -z "${application_artifact}" || -z "${operation_id}" ]]
 then
-   echo "usage: $0 SOURCE_PRODIGY SOURCE_MOTHERSHIP TARGET_BUNDLE SOURCE_BUNDLE APP_PLAN APP_ARTIFACT OPERATION_ID [serial-normal|follower-link-reconnect]" >&2
+   echo "usage: $0 SOURCE_PRODIGY SOURCE_MOTHERSHIP TARGET_BUNDLE SOURCE_BUNDLE APP_PLAN APP_ARTIFACT OPERATION_ID [serial-normal|follower-link-flap|controller-crash]" >&2
    exit 2
 fi
 
@@ -32,13 +32,10 @@ done
    { echo "FAIL: operation ID must be nonzero lower-case 0x hex" >&2; exit 2; }
 
 case "${case_name}" in
-   serial-normal)
-      ;;
-   follower-link-reconnect)
-      # No typed per-member rollout receipt exists yet.  Calling the existing
-      # fault command by a timing guess would not be a qualification result.
-      echo "SKIP: follower-link-reconnect requires a typed per-member rollout receipt report" >&2
-      exit 77
+   serial-normal|follower-link-flap|controller-crash)
+      # Fault cases are scheduled on Mothership's typed followerReady receipt;
+      # Mothership journals every probe, fault and receipt and seals the
+      # release-gate receipt only on a zero-downtime pass.
       ;;
    *)
       echo "FAIL: unsupported scenario: ${case_name}" >&2
@@ -58,6 +55,5 @@ exec "${launcher}" "${source_prodigy}" \
    "--mothership-plan-upgrade-source-bundle=${source_bundle}" \
    "--mothership-plan-upgrade-operation-id=${operation_id}" \
    "--mothership-update-prodigy-input=${target_bundle}" \
-   --update-continuity-probe=1 --update-continuity-probe-interval-ms=250 \
-   --update-continuity-max-failures=0 --update-command-timeout=240 \
+   "--upgrade-qualification-case=${case_name}" --update-command-timeout=240 \
    --expect-master-available=1 --expect-full-brain-registration=1
