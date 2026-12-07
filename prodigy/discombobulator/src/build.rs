@@ -3421,7 +3421,7 @@ fn copy_elf_runtime_closure(
             continue;
         }
         let source = workspace_runtime_path(workspace_root, &path, true)?;
-        if !is_elf(&source)? {
+        if !is_elf(&source)? || is_bpf_relocatable_object(&source)? {
             continue;
         }
         ensure_elf_matches_target_architecture(&source, target_arch)?;
@@ -3474,6 +3474,29 @@ fn elf_architecture(path: &Path) -> Result<Option<Architecture>> {
         243 => Some(Architecture::Riscv64),
         _ => None,
     })
+}
+
+const ELF_TYPE_RELOCATABLE: u16 = 1;
+const ELF_MACHINE_BPF: u16 = 247;
+
+// An eBPF object (ET_REL, EM_BPF) is target-neutral bytecode that the kernel
+// BPF loader consumes; the target ELF loader never maps it, so it has no
+// interpreter or DT_NEEDED closure.  Accept only the 64-bit little-endian form
+// every supported target kernel loads; anything else stays a target ELF and
+// must match the target architecture.
+fn is_bpf_relocatable_object(path: &Path) -> Result<bool> {
+    let mut file = fs::File::open(path)?;
+    let mut bytes = [0u8; 20];
+    match file.read_exact(&mut bytes) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(bytes.starts_with(b"\x7fELF")
+        && bytes[4] == 2
+        && bytes[5] == 1
+        && u16::from_le_bytes([bytes[16], bytes[17]]) == ELF_TYPE_RELOCATABLE
+        && u16::from_le_bytes([bytes[18], bytes[19]]) == ELF_MACHINE_BPF)
 }
 
 fn elf_matches_target_architecture(path: &Path, target_arch: Architecture) -> Result<bool> {
@@ -4272,6 +4295,47 @@ mod runtime_closure_tests {
         };
         let error = ensure_elf_matches_target_architecture(&executable, target).unwrap_err();
         assert!(format!("{error:#}").contains("target ELF architecture mismatch"));
+    }
+
+    #[test]
+    fn runtime_closure_accepts_survived_bpf_objects_but_not_other_foreign_elf() {
+        let header = |class: u8, data: u8, kind: u16, machine: u16| {
+            let mut bytes = vec![0u8; 64];
+            bytes[..4].copy_from_slice(b"\x7fELF");
+            bytes[4] = class;
+            bytes[5] = data;
+            bytes[16..18].copy_from_slice(&kind.to_le_bytes());
+            bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+            bytes
+        };
+        let closure = |object: Vec<u8>| {
+            let workspace = tempfile::tempdir().unwrap();
+            let output = tempfile::tempdir().unwrap();
+            let survived = workspace.path().join("root/prodigy");
+            fs::create_dir_all(&survived).unwrap();
+            fs::write(survived.join("container.egress.router.ebpf.o"), object).unwrap();
+            copy_elf_runtime_closure(
+                workspace.path(),
+                output.path(),
+                &[survived],
+                &[],
+                host_architecture().unwrap(),
+            )
+        };
+
+        // A clang `-target bpf` object, as an app SURVIVEs beside its binary.
+        closure(header(2, 1, ELF_TYPE_RELOCATABLE, ELF_MACHINE_BPF)).unwrap();
+        // Executable, shared, big-endian or 32-bit forms are not that object.
+        for object in [
+            header(2, 1, 2, ELF_MACHINE_BPF),
+            header(2, 1, 3, ELF_MACHINE_BPF),
+            header(2, 2, ELF_TYPE_RELOCATABLE, ELF_MACHINE_BPF),
+            header(1, 1, ELF_TYPE_RELOCATABLE, ELF_MACHINE_BPF),
+            header(2, 1, ELF_TYPE_RELOCATABLE, 40),
+        ] {
+            let error = closure(object).unwrap_err();
+            assert!(format!("{error:#}").contains("target ELF architecture mismatch"));
+        }
     }
 
     #[test]
