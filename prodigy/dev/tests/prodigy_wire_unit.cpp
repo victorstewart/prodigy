@@ -734,9 +734,13 @@ static DeploymentPlan makeGlobalSingleWriterPlan()
 
 static void testGlobalSingleWriterPlan(TestSuite& suite)
 {
-  static_assert(uint16_t(MothershipTopic::commitGlobalSingleWriterMembership) == 70);
-  static_assert(uint16_t(MothershipTopic::globalSingleWriterPlacement) == 71);
-  static_assert(uint16_t(MothershipTopic::globalSingleWriterControl) == 72);
+  // R123's diagnostic topic is append-only.  Keep it before the R125-only
+  // global control vocabulary so a mixed peer never decodes a diagnostic as a
+  // membership mutation.
+  static_assert(uint16_t(MothershipTopic::pullCousinDiscoveryDiagnostic) == 70);
+  static_assert(uint16_t(MothershipTopic::commitGlobalSingleWriterMembership) == 71);
+  static_assert(uint16_t(MothershipTopic::globalSingleWriterPlacement) == 72);
+  static_assert(uint16_t(MothershipTopic::globalSingleWriterControl) == 73);
   static_assert(uint16_t(NeuronTopic::globalSingleWriterControl) == 76);
   static_assert(uint16_t(ContainerTopic::globalSingleWriterControl) == 33);
   const auto plan = makeGlobalSingleWriterPlan();

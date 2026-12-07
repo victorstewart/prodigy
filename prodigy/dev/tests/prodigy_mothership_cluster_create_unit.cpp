@@ -778,6 +778,39 @@ int main(void)
     cluster.deploymentMode = MothershipClusterDeploymentMode::test;
     if (mothershipCanResumeVultrSeedCreation(cluster, 123)) return 1;
 
+    // An adopted partial creation is resumable only when the caller presents
+    // the exact durable seed cloud identity.  The command path must forward
+    // this already-validated CLI value to the predicate.
+    cluster = {};
+    cluster.clusterUUID = 0x456;
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::vultr;
+    cluster.lastRefreshFailure = "vultr failed to update machine tags"_ctv;
+    auto seed = makeAdoptedMachine("resume-seed"_ctv, "10.44.0.1"_ctv, true,
+                                   ClusterMachineBacking::cloud);
+    seed.uuid = 0x501;
+    seed.cloud.cloudID = "3dcb0439-9e58-4444-a022-71945ba971cb"_ctv;
+    cluster.machines.push_back(seed);
+    auto second = makeAdoptedMachine("resume-second"_ctv, "10.44.0.2"_ctv, true,
+                                     ClusterMachineBacking::cloud);
+    second.uuid = 0x502;
+    cluster.machines.push_back(second);
+    auto third = makeAdoptedMachine("resume-third"_ctv, "10.44.0.3"_ctv, true,
+                                    ClusterMachineBacking::cloud);
+    third.uuid = 0x503;
+    cluster.machines.push_back(third);
+    ClusterMachine observedSeed = makeTopologyMachine(
+        "resume-seed"_ctv, "10.44.0.1"_ctv, true, ClusterMachineSource::adopted,
+        ClusterMachineBacking::cloud);
+    observedSeed.uuid = seed.uuid;
+    observedSeed.cloud.cloudID = seed.cloud.cloudID;
+    cluster.topology.machines.push_back(observedSeed);
+    if (!mothershipCanResumeVultrSeedCreation(
+            cluster, 0x456, "3dcb0439-9e58-4444-a022-71945ba971cb"_ctv) ||
+        mothershipCanResumeVultrSeedCreation(
+            cluster, 0x456, "8c0d0439-9e58-4444-a022-71945ba971cb"_ctv) ||
+        mothershipCanResumeVultrSeedCreation(cluster, 0x456)) return 1;
+
     cluster = {};
     cluster.clusterUUID = 0x123;
     cluster.deploymentMode = MothershipClusterDeploymentMode::test;

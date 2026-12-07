@@ -1376,6 +1376,26 @@ static inline bool prodigySourceCutProofFreshOrRetained(const ProdigyStatefulSto
 
 class Brain : public BrainBase, public TimeoutDispatcher {
 public:
+  // Stack-only cache for one synchronous cousin scan.  It is keyed below by
+  // every authority value that can make a derived projection stale.
+  struct CousinAuthorityTurn
+  {
+    struct Projection
+    {
+      uint128_t nodeUUID = 0;
+      ProdigyLocalClusterPairControlProjection value = {};
+      String fingerprint = {};
+    };
+    bool initialized = false;
+    bool weAreMaster = false;
+    uint64_t masterAuthorityEpoch = 0;
+    uint64_t authorityGeneration = 0;
+    uint64_t durableGeneration = 0;
+    uint32_t persistencePending = 0;
+    bool durable = false;
+    String digest = {};
+    Vector<Projection> projections = {};
+  };
 
   void sendNeuronCrossClusterMasqueGatewayAuthority(Machine *machine) override
   {
@@ -1392,9 +1412,44 @@ public:
     if (!prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
             projection, brainConfig.clusterUUID, machine->uuid))
     {
-      // The snapshot is atomic: malformed or overfull selection withdraws
-      // every local pair rather than retaining one stale authority.
-      projection.authorities.clear();
+      // A promoted Brain has not yet proved which retained gateway processes
+      // are still present until this Neuron uploads its inventory. A durable
+      // terminal record can therefore coexist briefly with the two active
+      // authorities, exceeding the two-authority wire snapshot cap. Send the
+      // exact durable active subset rather than an empty withdrawal: it
+      // retires an already-running withdrawn pair while retaining tokens and
+      // private BGP for both still-current gateways. Once inventory proves the
+      // terminal process absent, the normal bounded active projection is
+      // identical. All other invalid snapshots still fail closed by
+      // withdrawing local state.
+      constexpr uint8_t maximumAuthoritiesPerMachine = 2;
+      const bool transientOverfullHistory =
+          !persistedMachineInventoryUploaded.contains(machine->uuid) &&
+          projection.authorities.size() >
+              maximumAuthoritiesPerMachine &&
+          prodigyCrossClusterMasqueGatewayAuthoritiesValid(
+              projection.authorities, brainConfig.clusterUUID) &&
+          std::all_of(projection.authorities.begin(), projection.authorities.end(),
+                      [&](const auto& authority) {
+                        return authority.localMachineUUID == machine->uuid;
+                      });
+      if (transientOverfullHistory)
+      {
+        Vector<CrossClusterMasqueGatewayAuthority> active = {};
+        for (const auto& authority : projection.authorities)
+          if (authority.state == CrossClusterMasqueGatewayState::active)
+            active.push_back(authority);
+        if (active.size() <= maximumAuthoritiesPerMachine)
+          projection.authorities = std::move(active);
+        else
+          projection.authorities.clear();
+      }
+      else
+      {
+        // The snapshot is atomic: malformed or overfull selection withdraws
+        // every local pair rather than retaining one stale authority.
+        projection.authorities.clear();
+      }
     }
     String encoded = {};
     if (!BitseryEngine::serialize(encoded, projection)) return;
@@ -9031,6 +9086,45 @@ public:
     return prodigyComputeSHA256Hex(serialized, digest);
   }
 
+  bool cousinAuthorityTurnCurrent(const CousinAuthorityTurn& turn) const
+  {
+    return turn.initialized && turn.weAreMaster == weAreMaster && turn.weAreMaster &&
+        turn.masterAuthorityEpoch == masterAuthorityEpoch &&
+        turn.authorityGeneration == masterAuthorityRuntimeState.generation &&
+        turn.durableGeneration == durableMasterAuthorityRuntimeStateGeneration &&
+        turn.persistencePending == masterAuthorityPersistencePending &&
+        turn.durable == masterAuthorityRuntimeStateDurable && turn.digest.size() == 64;
+  }
+
+  bool currentCousinAuthorityDigest(CousinAuthorityTurn *turn, String& digest) const
+  {
+    if (turn != nullptr && cousinAuthorityTurnCurrent(*turn))
+    {
+      digest = turn->digest;
+      return true;
+    }
+    String serialized = {};
+    if (!serializeCurrentMasterAuthorityTransition(serialized, digest))
+    {
+      Vault::secureClearString(serialized);
+      return false;
+    }
+    if (turn != nullptr)
+    {
+      turn->projections.clear();
+      turn->initialized = true;
+      turn->weAreMaster = weAreMaster;
+      turn->masterAuthorityEpoch = masterAuthorityEpoch;
+      turn->authorityGeneration = masterAuthorityRuntimeState.generation;
+      turn->durableGeneration = durableMasterAuthorityRuntimeStateGeneration;
+      turn->persistencePending = masterAuthorityPersistencePending;
+      turn->durable = masterAuthorityRuntimeStateDurable;
+      turn->digest = digest;
+    }
+    Vault::secureClearString(serialized);
+    return true;
+  }
+
   void queueMasterAuthorityRuntimeStateReplication(bool onlyUnacknowledged = false)
   {
     if (!onlyUnacknowledged) refreshMasterAuthorityRuntimeStateFromLiveFields();
@@ -9207,7 +9301,8 @@ public:
   }
 
   void commitMasterAuthorityStateChangeAsync(PersistenceCompletion completion,
-                                             bool advanceGeneration = true)
+                                             bool advanceGeneration = true,
+                                             std::shared_ptr<bool> completionBackpressured = {})
   {
     refreshMasterAuthorityRuntimeStateFromLiveFields();
     if (advanceGeneration)
@@ -9225,9 +9320,13 @@ public:
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
     ++masterAuthorityPersistencePending;
     persistLocalRuntimeStateAsync([this, lifetime, epoch, generation,
-                                  completion = std::move(completion)](bool durable) mutable {
+                                  completion = std::move(completion), completionBackpressured](bool durable) mutable {
       if (lifetime.expired()) return;
       --masterAuthorityPersistencePending;
+      if (completionBackpressured)
+      {
+        *completionBackpressured = !durable && persistenceCompletionWasBackpressured();
+      }
       const bool currentAuthority = masterAuthorityEpoch == epoch;
       if (durable && currentAuthority && masterAuthorityRuntimeState.generation == generation)
       {
@@ -9960,8 +10059,14 @@ public:
 
   uint32_t desiredStatefulShardGroupCount(uint64_t deploymentID) const override
   {
+    return desiredStatefulShardGroupCount(deploymentID, nullptr);
+  }
+
+  uint32_t desiredStatefulShardGroupCount(uint64_t deploymentID, bool *hasDeclaredCardinality) const
+  {
     uint32_t declared = 0;
     uint32_t observed = 0;
+    if (hasDeclaredCardinality != nullptr) *hasDeclaredCardinality = false;
     for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities) {
       if (authority.deploymentID != deploymentID) continue;
       if (authority.phase == StatefulWorkerTopologyUpgradePhase::applicationDataAuthority) {
@@ -9986,6 +10091,7 @@ public:
       }
     }
     if (declared != 0 && observed > declared) return UINT32_MAX;
+    if (hasDeclaredCardinality != nullptr) *hasDeclaredCardinality = declared != 0;
     return declared != 0 ? declared : observed;
   }
 
@@ -10803,23 +10909,23 @@ public:
     return capable >= uint32_t(electorate.size() / 2) + 1;
   }
 
-  bool localCousinServicePermissionAuthorityAcknowledged() const
+  bool localCousinServicePermissionAuthorityAcknowledged(CousinAuthorityTurn *turn = nullptr) const
   {
     if (!weAreMaster || !masterAuthorityRuntimeStateDurable ||
         durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation ||
         !localCousinServicePermissionPeersCapable()) return false;
-    String serialized = {}, digest = {};
-    return serializeCurrentMasterAuthorityTransition(serialized, digest) &&
+    String digest = {};
+    return currentCousinAuthorityDigest(turn, digest) &&
         transportCredentialElectorateHasQualifiedQuorum(clusterPairCurrentElectorate(), digest);
   }
 
-  bool cousinRouteAuthorityAcknowledged() const
+  bool cousinRouteAuthorityAcknowledged(CousinAuthorityTurn *turn = nullptr) const
   {
     if (!weAreMaster || !masterAuthorityRuntimeStateDurable ||
         durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation ||
         !cousinRoutePeersCapable()) return false;
-    String serialized = {}, digest = {};
-    return serializeCurrentMasterAuthorityTransition(serialized, digest) &&
+    String digest = {};
+    return currentCousinAuthorityDigest(turn, digest) &&
         transportCredentialElectorateHasQualifiedQuorum(clusterPairCurrentElectorate(), digest);
   }
 
@@ -11124,6 +11230,30 @@ public:
     return response;
   }
 
+  // A revoked pair enrollment is a durable non-resurrection fence: the
+  // transition validator retains both rows forever and rejects any later
+  // attempt to make that pair active.  Once its projection withdrawal is
+  // durable, route rows for that pair cannot be replayed or used by a peer.
+  // Only this completed pair-revocation state may release a route slot.
+  static bool cousinRouteReclaimableAfterPairRevocation(
+      const ProdigyMasterAuthorityRuntimeState& state, const CousinRouteRecord& route)
+  {
+    const auto enrollment = std::find_if(state.clusterPairEnrollments.begin(),
+        state.clusterPairEnrollments.end(), [&](const auto& value) {
+          return value.pairUUID == route.pairUUID;
+        });
+    if (enrollment == state.clusterPairEnrollments.end() ||
+        enrollment->state != ProdigyClusterPairEnrollmentState::revoked) return false;
+    const auto operation = std::find_if(state.clusterPairEnrollmentOperations.begin(),
+        state.clusterPairEnrollmentOperations.end(), [&](const auto& value) {
+          return value.pairUUID == enrollment->pairUUID &&
+              value.operationUUID == enrollment->operationUUID;
+        });
+    return operation != state.clusterPairEnrollmentOperations.end() &&
+        operation->protocolVersion >= ProdigyClusterPairEnrollmentOperation::revocationVersion &&
+        operation->revocationRequested && operation->projectionsWithdrawn;
+  }
+
   bool commitCousinRoute(const ProdigyCousinRouteRequest& request,
                          ProdigyCousinRouteResponse& response, const ProdigyCousinDiscoverySnapshot *peer = nullptr)
   {
@@ -11153,6 +11283,7 @@ public:
         });
     auto existing = std::find_if(masterAuthorityRuntimeState.cousinRoutes.begin(),
         masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& value) { return value.routeUUID == route.routeUUID; });
+    const bool inserting = existing == masterAuthorityRuntimeState.cousinRoutes.end();
     const bool terminalTransition = existing != masterAuthorityRuntimeState.cousinRoutes.end() && cousinRouteTerminal(route);
     if (permission == masterAuthorityRuntimeState.localCousinServicePermissions.end() ||
         (!terminalTransition && (!localCousinServicePermissionScopeAllowsRoute(*permission, route) ||
@@ -11167,13 +11298,22 @@ public:
         enrollment->rootGeneration != route.rootGeneration || enrollment->agreedKeyEpoch != route.keyEpoch ||
         !cousinRouteMatchesCurrentDestination(route, request.localHalf)))
       return reject("cousin route endpoint, range, or pair epoch is not current");
-    if (existing == masterAuthorityRuntimeState.cousinRoutes.end())
+    auto reclaim = masterAuthorityRuntimeState.cousinRoutes.end();
+    if (inserting)
     {
       if (route.state != CousinRouteState::active ||
           ((route.generation != 1 || !route.priorOperationUUIDs.empty()) &&
-           !federatedRouteHistoryCurrent(peer, *permission, route)) ||
-          masterAuthorityRuntimeState.cousinRoutes.size() >= ProdigyCousinRouteMaximumRecords)
+           !federatedRouteHistoryCurrent(peer, *permission, route)))
         return reject("initial cousin route must be active generation one");
+      if (masterAuthorityRuntimeState.cousinRoutes.size() >= ProdigyCousinRouteMaximumRecords)
+      {
+        reclaim = std::find_if(masterAuthorityRuntimeState.cousinRoutes.begin(),
+            masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& candidate) {
+              return cousinRouteReclaimableAfterPairRevocation(masterAuthorityRuntimeState, candidate);
+            });
+        if (reclaim == masterAuthorityRuntimeState.cousinRoutes.end())
+          return reject("cousin route capacity reached: no durably revoked pair route is reclaimable");
+      }
     }
     else
     {
@@ -11197,7 +11337,9 @@ public:
           cousinRoutePeerRangeScopeMatches(other, route))
         return reject("cousin route peer/range is already owned by another live route");
     auto previous = masterAuthorityRuntimeState;
-    if (existing == masterAuthorityRuntimeState.cousinRoutes.end()) {
+    if (reclaim != masterAuthorityRuntimeState.cousinRoutes.end())
+      masterAuthorityRuntimeState.cousinRoutes.erase(reclaim);
+    if (inserting) {
       auto insert = masterAuthorityRuntimeState.cousinRoutes.begin();
       while (insert != masterAuthorityRuntimeState.cousinRoutes.end() && insert->routeUUID < route.routeUUID) ++insert;
       masterAuthorityRuntimeState.cousinRoutes.insert(insert, route);
@@ -11241,9 +11383,9 @@ public:
     response.found = true; response.authority = *record;
     response.qualified = masterAuthorityRuntimeStateDurable &&
         durableMasterAuthorityRuntimeStateGeneration == masterAuthorityRuntimeState.generation &&
-        crossClusterMasqueGatewayAuthorityPairCurrent(*record) &&
-        (record->state == CrossClusterMasqueGatewayState::active ||
-         crossClusterMasqueGatewayAuthorityRuntimeRetired(*record));
+        (record->state == CrossClusterMasqueGatewayState::active
+             ? crossClusterMasqueGatewayAuthorityPairCurrent(*record)
+             : crossClusterMasqueGatewayAuthorityRuntimeRetired(*record));
     return response;
   }
 
@@ -11314,7 +11456,9 @@ public:
     if (request.protocolVersion != ProdigyCrossClusterMasqueGatewayAuthorityRequest::version ||
         !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority) || authority.localClusterUUID != brainConfig.clusterUUID ||
         !weAreMaster || masterAuthorityEpoch == 0 || masterAuthorityPersistencePending != 0 ||
-        masterAuthorityRuntimeState.generation == UINT64_MAX || !crossClusterMasqueGatewayAuthorityPairCurrent(authority))
+        masterAuthorityRuntimeState.generation == UINT64_MAX ||
+        (authority.state == CrossClusterMasqueGatewayState::active &&
+         !crossClusterMasqueGatewayAuthorityPairCurrent(authority)))
       return reject("cross-cluster MASQUE gateway authority is not current local pair authority");
     auto existing = std::find_if(masterAuthorityRuntimeState.crossClusterMasqueGatewayAuthorities.begin(),
         masterAuthorityRuntimeState.crossClusterMasqueGatewayAuthorities.end(), [&](const auto& value) {
@@ -11322,6 +11466,13 @@ public:
         });
     bool sameGenerationReplay = false;
     if (existing != masterAuthorityRuntimeState.crossClusterMasqueGatewayAuthorities.end()) {
+      // A revoked pair can still own a gateway admitted before revocation.
+      // Its exact durable predecessor authorizes terminal cleanup, while a
+      // live authority continues to require the current pair enrollment.
+      if (authority.state == CrossClusterMasqueGatewayState::withdrawn &&
+          (authority.pairAuthorityGeneration != existing->pairAuthorityGeneration ||
+           authority.keyGeneration != existing->keyGeneration))
+        return reject("gateway withdrawal must retain its admitted pair and key generations");
       if (authority.generation == existing->generation) {
         String lhs, rhs; auto left = *existing, right = authority; BitseryEngine::serialize(lhs, left); BitseryEngine::serialize(rhs, right);
         if (lhs != rhs) return reject("cross-cluster MASQUE gateway authority generation conflicts");
@@ -13355,6 +13506,21 @@ public:
         package.containerRuntimeStates.push_back(std::move(state));
       }
     }
+    // Gateway retained-runtime records use the existing package owner so a promoted Brain can replay an exact UUID before the Neuron state upload.
+    for (const CrossClusterMasqueGatewayBrainRuntime& runtime : crossClusterMasqueGatewayBrainRuntimes)
+    {
+      if (runtime.killPending || runtime.plan.system.kind != SystemContainerKind::crossClusterMasqueGateway || runtime.plan.uuid == 0 ||
+          runtime.plan.system.gatewayRecoverySocket.empty() == false || runtime.plan.system.gatewayRecoveryToken.empty() == false ||
+          runtime.plan.system.gatewayLaunchToken.empty() == false) continue;
+      const auto *authority = desiredCrossClusterMasqueGatewayAuthority(runtime.authority.pairUUID, runtime.authority.localMachineUUID);
+      if (authority == nullptr || !crossClusterMasqueGatewayAuthoritiesExactlyEqual(runtime.authority, *authority) ||
+          !crossClusterMasqueGatewayPlanCarriesAuthority(runtime.plan, *authority, runtime.plan.fragment)) continue;
+      BrainReplicatedContainerRuntimeState state = {};
+      state.machineUUID = runtime.authority.localMachineUUID;
+      if (const Machine *machine = findMachineByUUID(state.machineUUID)) state.machinePrivate4 = machine->private4;
+      state.plan = runtime.plan;
+      package.containerRuntimeStates.push_back(std::move(state));
+    }
     // Package application happens before deployment and machine objects are
     // rebuilt.  Keep deferred canonical records in the next snapshot too, so
     // an intervening writer receipt cannot erase the only recovery identity.
@@ -13483,7 +13649,20 @@ public:
     pendingRestoredContainerInventory.clear();
     restoredContainerInventoryReplayByMachine.clear();
     persistedInventoryConfirmedAbsentContainers.clear();
+    bytell_hash_set<uint128_t> retainedGatewayUUIDs = {};
+    for (const BrainReplicatedContainerRuntimeState& state : package.containerRuntimeStates)
+    {
+      if (state.plan.system.kind != SystemContainerKind::crossClusterMasqueGateway) continue;
+      if (state.plan.uuid == 0 || !retainedGatewayUUIDs.insert(state.plan.uuid).second)
+        return false;
+    }
+    for (const BrainReplicatedContainerRuntimeState& state : package.containerRuntimeStates)
+      if (state.plan.system.kind != SystemContainerKind::crossClusterMasqueGateway &&
+          retainedGatewayUUIDs.contains(state.plan.uuid)) return false;
+    for (const BrainReplicatedContainerRuntimeState& state : package.servingRuntimeStates)
+      if (retainedGatewayUUIDs.contains(state.plan.uuid)) return false;
     bytell_hash_set<uint128_t> restoredContainerUUIDs;
+    Vector<BrainReplicatedContainerRuntimeState> retainedGatewayRuntimeStates = {};
     auto retainRuntimeState = [&](const BrainReplicatedContainerRuntimeState& state) {
       // Retirement intent is authoritative before views are reconstructed: a
       // delayed healthy source may attest inventory but cannot re-enter live
@@ -13492,6 +13671,11 @@ public:
                                                                    state.plan.uuid) != nullptr ||
           !restoredContainerUUIDs.insert(state.plan.uuid).second)
       {
+        return;
+      }
+      if (state.plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
+      {
+        retainedGatewayRuntimeStates.push_back(state);
         return;
       }
       pendingReplicatedContainerRuntimeStates[state.plan.config.deploymentID()].push_back(state);
@@ -13503,6 +13687,8 @@ public:
     for (const auto& state : package.servingRuntimeStates) retainRuntimeState(state);
     statefulServingRuntimeStates = package.servingRuntimeStates;
     masterAuthorityRuntimeState = std::move(restoredRuntimeState);
+    for (const BrainReplicatedContainerRuntimeState& state : retainedGatewayRuntimeStates)
+      if (!applyReplicatedCrossClusterMasqueGatewayRuntimeState(state)) return false;
     if (restoreRetiredMachineIdentitiesFromRuntimeState() == false)
     {
       basics_log("persistent master-authority state rejected after apply: invalid machine-retirement journal\n");
@@ -13793,7 +13979,15 @@ public:
     {
       const auto next = std::find_if(incoming.cousinRoutes.begin(), incoming.cousinRoutes.end(),
           [&](const auto& route) { return route.routeUUID == previous.routeUUID; });
-      if (next == incoming.cousinRoutes.end()) return false;
+      // A route record can disappear only after the incoming authority has
+      // retained the pair's irrevocable revocation and completed projection
+      // withdrawal.  That fence rejects the old pair before a missing route
+      // could be treated as a fresh generation-one admission.
+      if (next == incoming.cousinRoutes.end())
+      {
+        if (!cousinRouteReclaimableAfterPairRevocation(incoming, previous)) return false;
+        continue;
+      }
       if (next->operationUUID == previous.operationUUID && next->generation == previous.generation &&
           next->priorOperationUUIDs == previous.priorOperationUUIDs && cousinRouteExactMatches(previous, *next)) continue;
       if (!cousinRouteTransitionAllowed(previous, *next) ||
@@ -15423,8 +15617,13 @@ public:
   }
 
   bool replicatedWormholeRuntimeStateValid(const BrainReplicatedContainerRuntimeState& state,
-                                            const Machine *machine) const
+                                            const Machine *machine, String *failure = nullptr) const
   {
+    auto reject = [failure](const char *reason) {
+      if (failure != nullptr) failure->assign(reason);
+      return false;
+    };
+    if (failure != nullptr) failure->clear();
     auto fragmentsValid = [](const Vector<uint32_t>& fragments) -> bool {
       uint32_t previous = 0;
       for (uint32_t fragment : fragments)
@@ -15438,10 +15637,13 @@ public:
       return true;
     };
 
-    if (fragmentsValid(state.wormholeRuntimePendingMachines) == false ||
-        fragmentsValid(state.wormholeRuntimeFailedMachines) == false)
+    if (fragmentsValid(state.wormholeRuntimePendingMachines) == false)
     {
-      return false;
+      return reject("pending-fragments-not-strict");
+    }
+    if (fragmentsValid(state.wormholeRuntimeFailedMachines) == false)
+    {
+      return reject("failed-fragments-not-strict");
     }
     uint32_t pendingIndex = 0;
     uint32_t failedIndex = 0;
@@ -15452,7 +15654,7 @@ public:
       uint32_t failed = state.wormholeRuntimeFailedMachines[failedIndex];
       if (pending == failed)
       {
-        return false;
+        return reject("fragment-pending-and-failed");
       }
       pendingIndex += pending < failed ? 1u : 0u;
       failedIndex += failed < pending ? 1u : 0u;
@@ -15464,18 +15666,21 @@ public:
     {
       return state.wormholeRuntimeDesired.empty() && unresolved == false &&
              state.wormholeRuntimeFailure.empty() &&
-             state.wormholeRuntimeFailureSuppressedReady == false;
+             state.wormholeRuntimeFailureSuppressedReady == false ? true :
+             reject("empty-revision-has-runtime-state");
     }
-    if (machine == nullptr || machine->fragment == 0 || state.plan.fragment == 0 ||
-        state.wormholeRuntimeDesired.size() > SwitchboardWormholeOperation::maximumDesiredBytes ||
-        prodigyIsSHA256HexDigest(state.wormholeRuntimeRevision) == false ||
-        (state.plan.runtimeReady &&
-         (unresolved || state.wormholeRuntimeFailureSuppressedReady || state.wormholeRuntimeFailure.empty() == false)) ||
-        (unresolved == false &&
-         (state.wormholeRuntimeFailureSuppressedReady || state.wormholeRuntimeFailure.empty() == false)))
-    {
-      return false;
-    }
+    if (machine == nullptr || machine->fragment == 0 || state.plan.fragment == 0)
+      return reject("missing-machine-or-container-fragment");
+    if (state.wormholeRuntimeDesired.size() > SwitchboardWormholeOperation::maximumDesiredBytes)
+      return reject("desired-bytes-over-limit");
+    if (prodigyIsSHA256HexDigest(state.wormholeRuntimeRevision) == false)
+      return reject("revision-not-sha256");
+    if (state.plan.runtimeReady &&
+        (unresolved || state.wormholeRuntimeFailureSuppressedReady || state.wormholeRuntimeFailure.empty() == false))
+      return reject("ready-with-unresolved-routing-state");
+    if (unresolved == false &&
+        (state.wormholeRuntimeFailureSuppressedReady || state.wormholeRuntimeFailure.empty() == false))
+      return reject("resolved-routing-has-failure-state");
 
     uint32_t containerID = 0;
     uint8_t *containerBytes = reinterpret_cast<uint8_t *>(&containerID);
@@ -15483,11 +15688,15 @@ public:
     std::memcpy(containerBytes + 3, &state.plan.fragment, 1);
     String expectedRevision = {};
     SwitchboardWormholeDesiredState desired = {};
-    return prodigyComputeWormholeDesiredStateRevision(containerID,
-                                                       state.wormholeRuntimeDesired,
-                                                       expectedRevision) &&
-           expectedRevision.equals(state.wormholeRuntimeRevision) &&
-           prodigyDecodeWormholeDesiredState(state.wormholeRuntimeDesired, desired);
+    if (!prodigyComputeWormholeDesiredStateRevision(containerID,
+                                                     state.wormholeRuntimeDesired,
+                                                     expectedRevision))
+      return reject("revision-computation-failed");
+    if (!expectedRevision.equals(state.wormholeRuntimeRevision))
+      return reject("revision-does-not-match-current-fragments");
+    if (!prodigyDecodeWormholeDesiredState(state.wormholeRuntimeDesired, desired))
+      return reject("desired-state-decode-failed");
+    return true;
   }
 
   enum class ReplicatedContainerRuntimeStateApplyResult : uint8_t {
@@ -15498,6 +15707,10 @@ public:
 
   ReplicatedContainerRuntimeStateApplyResult applyReplicatedContainerRuntimeStateNow(const BrainReplicatedContainerRuntimeState& state)
   {
+    if (state.plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
+      return applyReplicatedCrossClusterMasqueGatewayRuntimeState(state)
+          ? ReplicatedContainerRuntimeStateApplyResult::applied
+          : ReplicatedContainerRuntimeStateApplyResult::rejected;
     for (const auto& group : globalSingleWriterMemberships())
       if (!globalSingleWriterBindingsMatchRuntimePlan(group,state.plan)) return ReplicatedContainerRuntimeStateApplyResult::rejected;
     if (containerRuntimeStateRetired(masterAuthorityRuntimeState, state.plan.uuid) ||
@@ -15524,10 +15737,12 @@ public:
     {
       return ReplicatedContainerRuntimeStateApplyResult::deferred;
     }
-    if (replicatedWormholeRuntimeStateValid(state, machine) == false)
+    String routingFailure = {};
+    if (replicatedWormholeRuntimeStateValid(state, machine, &routingFailure) == false)
     {
       std::fprintf(stderr,
-                   "Prodigy rejected replicated container routing state uuid=%016llx%016llx deploymentID=%llu machineFragment=%u containerFragment=%u\n",
+                   "Prodigy rejected replicated container routing state reason=%s uuid=%016llx%016llx deploymentID=%llu machineFragment=%u containerFragment=%u\n",
+                   routingFailure.c_str(),
                    static_cast<unsigned long long>(state.plan.uuid >> 64),
                    static_cast<unsigned long long>(state.plan.uuid),
                    static_cast<unsigned long long>(deploymentID),
@@ -15587,10 +15802,26 @@ public:
       return ReplicatedContainerRuntimeStateApplyResult::deferred;
     }
     if (recoveringPersistedNeuronInventory && deployment->nShardGroups == 0)
-      for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
-        if (authority.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap &&
-            prodigyStatefulServingAuthorityMatchesShard(authority, deploymentID, plan.shardGroup))
-          deployment->nShardGroups = authority.initialAllMastersSeedBootstrap.nShardGroups;
+    {
+      GlobalSingleWriterMembershipProjection membership = {};
+      if (deployment->plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter &&
+          desiredGlobalSingleWriterMembership(deploymentID, membership) &&
+          prodigyGlobalSingleWriterMembershipProjectionValid(membership) &&
+          prodigyGlobalSingleWriterLocalMember(membership, deploymentID, state.plan.uuid))
+      {
+        // Global writer membership is the durable one-shard authority. It is
+        // separate from all-masters seed authority, so the latter cannot
+        // restore this counter during a cold inventory replay.
+        deployment->nShardGroups = 1;
+      }
+      else
+      {
+        for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
+          if (authority.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap &&
+              prodigyStatefulServingAuthorityMatchesShard(authority, deploymentID, plan.shardGroup))
+            deployment->nShardGroups = authority.initialAllMastersSeedBootstrap.nShardGroups;
+      }
+    }
     // Deployment mode is immutable plan authority; an older inventory plan
     // must not turn a protected stateful listener back into a stateless view.
     plan.isStateful = deployment->plan.isStateful;
@@ -15632,6 +15863,38 @@ public:
           if (created) delete container;
           return ReplicatedContainerRuntimeStateApplyResult::rejected;
         }
+      }
+    }
+    // A persisted all-masters inventory can carry the correct shard identity
+    // but an older zero cardinality.  Recover only the durable authority's
+    // declared cardinality; a maximum observed shard is not plan authority.
+    // The retained plan must receive it before it is reserialized as a Neuron
+    // stateUpload bootstrap.
+    if (recoveringPersistedNeuronInventory && plan.isStateful &&
+        deployment->plan.stateful.writerMode == StatefulWriterMode::allMasters &&
+        plan.nShardGroups == 0)
+    {
+      bool authorityDeclaredCardinality = false;
+      const uint32_t desired = desiredStatefulShardGroupCount(deploymentID, &authorityDeclaredCardinality);
+      if (authorityDeclaredCardinality && desired != UINT32_MAX && plan.shardGroup < desired &&
+          (deployment->nShardGroups == 0 || deployment->nShardGroups == desired))
+      {
+        plan.nShardGroups = desired;
+        deployment->nShardGroups = desired;
+      }
+    }
+    if (recoveringPersistedNeuronInventory && plan.isStateful &&
+        deployment->nShardGroups == 0 && plan.nShardGroups != 0)
+    {
+      // The runtime row is not itself cardinality authority.  A fixed
+      // all-master deployment may nevertheless restore its exact immutable
+      // plan floor after its plan was serialized by the guarded sender above.
+      // Require equality with this deployment's own stable plan calculation;
+      // never derive a target from a peer's advertised rows or shard labels.
+      const uint32_t fixedPlanFloor = deployment->stableAllMastersRuntimePlanShardGroupFloor();
+      if (fixedPlanFloor != 0 && plan.nShardGroups == fixedPlanFloor)
+      {
+        deployment->nShardGroups = fixedPlanFloor;
       }
     }
     bool uploadedRuntimeReady = state.plan.runtimeReady && !desiredUpgraded;
@@ -15774,7 +16037,16 @@ public:
     // Preserve the credential bundle that started this live container.  Fresh
     // validation belongs to launch and replay; an expired credential must not
     // make replicated runtime state uncapturable or erase its recovery record.
-    state.plan = container->generatePlan(deployment->plan, deployment->nShardGroups, &replayConfig);
+    uint32_t replayShardGroups = deployment->nShardGroups;
+    if (replayShardGroups == 0)
+    {
+      // Do not let a cold master's transiently empty indexed inventory replace
+      // a fixed, immutable all-master plan with zero groups.  This is a
+      // serialization guard only: variable plans and every topology/recovery
+      // transition remain fenced until their durable serving authority exists.
+      replayShardGroups = deployment->stableAllMastersRuntimePlanShardGroupFloor();
+    }
+    state.plan = container->generatePlan(deployment->plan, replayShardGroups, &replayConfig);
     state.runtimeLogicalCores = container->runtime_nLogicalCores;
     state.runtimeMemoryMB = container->runtime_memoryMB;
     state.runtimeStorageMB = container->runtime_storageMB;
@@ -23708,9 +23980,10 @@ public:
       drivePendingDesignatedMasterElection("brain-peer-heartbeat:pending-designated-master");
     }
     driveTransportCredentialEnrollmentOperations();
-    driveClusterPairEnrollmentOperations();
-    driveCousinDiscoverySnapshots();
-    driveCousinSessions();
+    CousinAuthorityTurn cousinAuthorityTurn = {};
+    driveClusterPairEnrollmentOperations(&cousinAuthorityTurn);
+    driveCousinDiscoverySnapshots(&cousinAuthorityTurn);
+    driveCousinSessions(&cousinAuthorityTurn);
     resumeStatefulTopologyRetirements();
     // Registration can establish the conflicting claims before the first
     // authority-frontier replies arrive. Revisit the same qualified recovery
@@ -24719,6 +24992,10 @@ public:
     if (failure != nullptr) failure->clear();
     if (missingOwnerObserved != nullptr) *missingOwnerObserved = false;
     serializedBootstraps.clear();
+    // These identities are retained only while validating the freshly
+    // serialized application projections below.  A decode failure otherwise
+    // loses the deployment/container context that identifies the bad view.
+    Vector<std::pair<uint64_t, uint128_t>> serializedBootstrapOrigins = {};
     if (machine == nullptr)
     {
       return reject("machine is unavailable");
@@ -24790,7 +25067,31 @@ public:
           return reject("recovered stateful whitehole bindings are unavailable");
         }
         ApplicationConfig replayConfig = deployment->resourceConfigForContainer(container);
-        ContainerPlan planToReplay = container->generatePlan(deployment->plan, deployment->nShardGroups, &replayConfig);
+        GlobalSingleWriterMembershipProjection membership = {};
+        const bool globalSingleWriter =
+            deployment->plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter;
+        if (globalSingleWriter &&
+            (!desiredGlobalSingleWriterMembership(deployment->plan.config.deploymentID(), membership) ||
+             !prodigyGlobalSingleWriterMembershipProjectionValid(membership) ||
+             !prodigyGlobalSingleWriterLocalMember(
+                 membership, deployment->plan.config.deploymentID(), container->uuid)))
+        {
+          return reject("global single-writer membership is unavailable for container replay");
+        }
+        // A recovered global-writer deployment can temporarily report no
+        // scheduler target while its durable membership and container views
+        // are being re-attached.  Its validated admitted protocol has exactly
+        // one shard; do not serialize that transient zero into a bootstrap the
+        // Neuron rejects.
+        const uint32_t replayShardGroups = globalSingleWriter ? 1 : deployment->nShardGroups;
+        ContainerPlan planToReplay = container->generatePlan(deployment->plan, replayShardGroups, &replayConfig);
+        // State-upload replay owns its exact persisted membership rather than
+        // accepting a protocol-present but unbound projection from a stale
+        // scheduler view.  The Neuron decoder must reject the latter.
+        if (globalSingleWriter)
+        {
+          planToReplay.globalSingleWriterMembership = std::move(membership);
+        }
         if (planToReplay.fragment == 0)
         {
           return reject("container replay fragment is zero");
@@ -24817,6 +25118,7 @@ public:
         String serializedBootstrap = {};
         BitseryEngine::serialize(serializedBootstrap, bootstrap);
         serializedBootstraps.push_back(std::move(serializedBootstrap));
+        serializedBootstrapOrigins.emplace_back(deploymentID, container->uuid);
       }
     }
 
@@ -24826,15 +25128,35 @@ public:
     // gateway cgroup. Unlike a checkpoint capture, this cannot require a
     // fresh stateUpload from that Neuron: receiving this plan is what makes
     // its complete inventory upload possible.
-    bytell_hash_set<uint128_t> replayedUUIDs = {};
-    for (const String& serializedBootstrap : serializedBootstraps)
+    bytell_hash_map<uint128_t, uint64_t> replayedDeploymentIDs = {};
+    for (size_t bootstrapIndex = 0; bootstrapIndex < serializedBootstraps.size(); ++bootstrapIndex)
     {
+      const String& serializedBootstrap = serializedBootstraps[bootstrapIndex];
+      const auto [sourceDeploymentID, sourceContainerUUID] = serializedBootstrapOrigins[bootstrapIndex];
       NeuronContainerBootstrap bootstrap = {};
-      if (!BitseryEngine::deserializeSafe(serializedBootstrap, bootstrap) ||
-          bootstrap.plan.uuid == 0 || !replayedUUIDs.insert(bootstrap.plan.uuid).second)
+      if (!BitseryEngine::deserializeSafe(serializedBootstrap, bootstrap))
       {
-        return reject("replayed bootstrap identity is invalid or duplicated");
+        if (failure != nullptr) failure->snprintf_add<
+            "stateUpload bootstrap invalid-serialization machine={} deployment={} container={} bytes={} predicate=deserializeSafe"_ctv>(
+            machine->uuid, sourceDeploymentID, sourceContainerUUID, serializedBootstrap.size());
+        return false;
       }
+      if (bootstrap.plan.uuid == 0)
+      {
+        if (failure != nullptr) failure->snprintf_add<
+            "stateUpload bootstrap zero-uuid machine={} deployment={} container={} predicate=plan-uuid-zero"_ctv>(
+            machine->uuid, bootstrap.plan.config.deploymentID(), bootstrap.plan.uuid);
+        return false;
+      }
+      const auto first = replayedDeploymentIDs.find(bootstrap.plan.uuid);
+      if (first != replayedDeploymentIDs.end())
+      {
+        if (failure != nullptr) failure->snprintf_add<
+            "stateUpload bootstrap duplicate-uuid machine={} deployment={} container={} firstDeployment={} predicate=duplicate-plan-uuid"_ctv>(
+            machine->uuid, bootstrap.plan.config.deploymentID(), bootstrap.plan.uuid, first->second);
+        return false;
+      }
+      replayedDeploymentIDs.insert_or_assign(bootstrap.plan.uuid, bootstrap.plan.config.deploymentID());
     }
     for (const auto& runtime : crossClusterMasqueGatewayBrainRuntimes)
     {
@@ -24854,15 +25176,41 @@ public:
           prodigyCrossClusterMasqueGatewayRuntimeFragment(
               effective,
               authority->pairUUID, authority->localMachineUUID);
-      if (!masterAuthorityRuntimeStateDurable ||
-          durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation ||
-          authority == nullptr ||
-          !crossClusterMasqueGatewayAuthoritiesExactlyEqual(runtime.authority, *authority) ||
-          !crossClusterMasqueGatewayPlanMatchesAuthority(runtime.plan, *authority, fragment) ||
-          !replayedUUIDs.insert(runtime.plan.uuid).second)
+      const char *gatewayReplayPredicate = nullptr;
+      if (!masterAuthorityRuntimeStateDurable)
+        gatewayReplayPredicate = "authority-state-not-durable";
+      else if (durableMasterAuthorityRuntimeStateGeneration !=
+               masterAuthorityRuntimeState.generation)
+        gatewayReplayPredicate = "authority-generation-not-durable";
+      else if (authority == nullptr)
+        gatewayReplayPredicate = "desired-active-authority-missing";
+      else if (!crossClusterMasqueGatewayAuthoritiesExactlyEqual(
+                   runtime.authority, *authority))
+        gatewayReplayPredicate = "runtime-authority-mismatch";
+      else if (!crossClusterMasqueGatewayPlanMatchesAuthority(
+                   runtime.plan, *authority, fragment))
+        gatewayReplayPredicate = "plan-authority-fragment-or-lease-mismatch";
+      else if (replayedDeploymentIDs.contains(runtime.plan.uuid))
+        gatewayReplayPredicate = "duplicate-plan-uuid";
+      if (gatewayReplayPredicate != nullptr)
       {
+        if (failure != nullptr)
+        {
+          String gatewayReplayPredicateText = {};
+          gatewayReplayPredicateText.assign(gatewayReplayPredicate);
+          failure->snprintf<
+              "stateUpload gateway replay rejected predicate={} machine={itoh} pair={itoh} runtimeGeneration={itoa} authorityGeneration={itoa} durableGeneration={itoa} currentGeneration={itoa} expectedFragment={itoa} planFragment={itoa} planUUID={itoh}"_ctv>(
+              gatewayReplayPredicateText, machine->uuid, runtime.authority.pairUUID,
+              runtime.authority.generation,
+              authority == nullptr ? 0 : authority->generation,
+              durableMasterAuthorityRuntimeStateGeneration,
+              masterAuthorityRuntimeState.generation, fragment,
+              runtime.plan.fragment, runtime.plan.uuid);
+          return false;
+        }
         return reject("gateway replay authority is unavailable or conflicts");
       }
+      replayedDeploymentIDs.insert_or_assign(runtime.plan.uuid, runtime.plan.config.deploymentID());
       NeuronContainerBootstrap bootstrap = {};
       bootstrap.plan = runtime.plan;
       String serializedBootstrap = {};
@@ -30333,6 +30681,49 @@ public:
     return &*found;
   }
 
+  void replicateCrossClusterMasqueGatewayRuntimeStateToFollowers(const CrossClusterMasqueGatewayBrainRuntime& runtime)
+  {
+    if (!weAreMaster || runtime.killPending) return;
+    BrainReplicatedContainerRuntimeState state = {};
+    state.machineUUID = runtime.authority.localMachineUUID;
+    if (const Machine *machine = findMachineByUUID(state.machineUUID)) state.machinePrivate4 = machine->private4;
+    state.plan = runtime.plan;
+    String serialized = {};
+    if (BitseryEngine::serialize(serialized, state))
+      queueBrainReplication(BrainTopic::replicateContainerRuntimeState, serialized);
+  }
+
+  bool applyReplicatedCrossClusterMasqueGatewayRuntimeState(const BrainReplicatedContainerRuntimeState& state)
+  {
+    const ContainerPlan& plan = state.plan;
+    if (plan.system.kind != SystemContainerKind::crossClusterMasqueGateway || plan.uuid == 0 ||
+        state.machineUUID == 0 || plan.system.gatewayRecoverySocket.empty() == false ||
+        plan.system.gatewayRecoveryToken.empty() == false || plan.system.gatewayLaunchToken.empty() == false) return false;
+    const auto *authority = desiredCrossClusterMasqueGatewayAuthority(plan.system.gatewayPairUUID, state.machineUUID);
+    const auto effective = effectiveCrossClusterMasqueGatewayAuthorities(state.machineUUID);
+    const uint8_t fragment = authority == nullptr ? 0 :
+        prodigyCrossClusterMasqueGatewayRuntimeFragment(effective, authority->pairUUID, authority->localMachineUUID);
+    if (authority == nullptr || plan.system.gatewayLocalMachineUUID != state.machineUUID ||
+        !crossClusterMasqueGatewayPlanCarriesAuthority(plan, *authority, fragment)) return false;
+    auto *existing = crossClusterMasqueGatewayBrainRuntime(authority->pairUUID, state.machineUUID);
+    if (existing != nullptr)
+    {
+      if (existing->plan.uuid != plan.uuid || existing->killPending) return false;
+      existing->authority = *authority;
+      existing->plan = plan;
+      existing->neuronIOGeneration = 0;
+      existing->authenticatedInventoryIOGeneration = 0;
+      existing->authenticatedInventory = false;
+      existing->authenticatedInventoryPlan = {};
+      existing->launchDispatched = false;
+      return true;
+    }
+    CrossClusterMasqueGatewayBrainRuntime runtime = {};
+    runtime.authority = *authority; runtime.plan = plan;
+    crossClusterMasqueGatewayBrainRuntimes.push_back(std::move(runtime));
+    return true;
+  }
+
   CrossClusterMasqueGatewayBrainRuntime *crossClusterMasqueGatewayBrainRuntime(
       uint128_t pairUUID, uint128_t machineUUID)
   {
@@ -30592,6 +30983,7 @@ public:
       }
     }
 
+    bool createdRuntime = false;
     for (const auto& authority :
          masterAuthorityRuntimeState.crossClusterMasqueGatewayAuthorities)
     {
@@ -30613,7 +31005,14 @@ public:
       if (existing != nullptr)
       {
         if (!existing->launchDispatched)
+        {
+          // Queue the retained UUID behind the already-durable authority
+          // state before its first Neuron launch. The shared durability gate
+          // below is deliberately global: one reconciliation can create
+          // several gateway runtimes.
+          replicateCrossClusterMasqueGatewayRuntimeStateToFollowers(*existing);
           (void)dispatchCrossClusterMasqueGatewayPlan(machine, *existing);
+        }
         continue;
       }
       const auto effective = effectiveCrossClusterMasqueGatewayAuthorities(
@@ -30637,9 +31036,11 @@ public:
       runtime.authority = authority;
       runtime.plan = std::move(plan);
       crossClusterMasqueGatewayBrainRuntimes.push_back(std::move(runtime));
-      (void)dispatchCrossClusterMasqueGatewayPlan(
-          machine, crossClusterMasqueGatewayBrainRuntimes.back());
+      createdRuntime = true;
     }
+    // Persist the complete set before the durability callback reconciles and
+    // dispatches any first launch.
+    if (createdRuntime) noteMasterAuthorityRuntimeStateChanged();
   }
 
   void noteCrossClusterMasqueGatewayInventory(
@@ -30721,8 +31122,28 @@ public:
     return true;
   }
 
+  void persistUploadedCrossClusterMasqueGatewayAdoptions(
+      Vector<uint128_t> adoptedUUIDs)
+  {
+    if (adoptedUUIDs.empty()) return;
+    noteMasterAuthorityRuntimeStateChanged(true, true,
+        [this, adoptedUUIDs = std::move(adoptedUUIDs)](bool durable) {
+          if (!durable) return;
+          for (uint128_t uuid : adoptedUUIDs)
+          {
+            auto persisted = std::find_if(
+                crossClusterMasqueGatewayBrainRuntimes.begin(),
+                crossClusterMasqueGatewayBrainRuntimes.end(),
+                [&](const auto& candidate) { return candidate.plan.uuid == uuid; });
+            if (persisted != crossClusterMasqueGatewayBrainRuntimes.end())
+              replicateCrossClusterMasqueGatewayRuntimeStateToFollowers(*persisted);
+          }
+        });
+  }
+
   bool handleUploadedCrossClusterMasqueGatewayContainer(
-      NeuronView *neuron, const ContainerPlan& uploaded)
+      NeuronView *neuron, const ContainerPlan& uploaded,
+      Vector<uint128_t> *adoptedUUIDs = nullptr)
   {
     if (uploaded.system.kind != SystemContainerKind::crossClusterMasqueGateway)
       return false;
@@ -30759,6 +31180,10 @@ public:
         adopted.authenticatedInventory = true;
         adopted.launchDispatched = true;
         crossClusterMasqueGatewayBrainRuntimes.push_back(std::move(adopted));
+        if (adoptedUUIDs != nullptr)
+          adoptedUUIDs->push_back(uploaded.uuid);
+        else
+          persistUploadedCrossClusterMasqueGatewayAdoptions({uploaded.uuid});
       }
       else
       {
@@ -39053,6 +39478,7 @@ public:
 
   static constexpr uint32_t maximumUpdateSelfPersistenceBackpressureDeferrals = 20;
   uint32_t updateSelfPersistenceBackpressureDeferrals = 0;
+  uint32_t bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
   size_t updateSelfPersistencePending = 0;
   bool updateSelfPersistenceFailed = false;
   Vector<std::function<void()>> updateSelfDurableContinuations;
@@ -39493,7 +39919,7 @@ public:
     return terminalTransitionCurrent && !clusterPairAuthorityQualified();
   }
 
-  bool clusterPairAuthorityQualified() const
+  bool clusterPairAuthorityQualified(CousinAuthorityTurn *turn = nullptr) const
   {
     if (!internalTransportAEGISRequired() || !weAreMaster || masterAuthorityEpoch == 0 ||
         masterAuthorityPersistencePending != 0 ||
@@ -39501,8 +39927,8 @@ public:
         !prodigyValidateClusterPairEnrollmentOperations(masterAuthorityRuntimeState.clusterPairEnrollments,
             masterAuthorityRuntimeState.clusterPairEnrollmentOperations, masterAuthorityRuntimeState.generation,
             &masterAuthorityRuntimeState.transportCredentialEnrollments)) return false;
-    String serialized, digest;
-    if (!serializeCurrentMasterAuthorityTransition(serialized, digest)) return false;
+    String digest;
+    if (!currentCousinAuthorityDigest(turn, digest)) return false;
     bool unfinished = false;
     for (const auto& operation : masterAuthorityRuntimeState.clusterPairEnrollmentOperations)
     {
@@ -39726,6 +40152,24 @@ public:
     return response;
   }
 
+  bool ownsFederatedRouteForRevocation(const CousinRouteRecord& route) const
+  {
+    if (route.version != 3 || route.endpointKind != CousinRouteEndpointKind::privateContainer ||
+        cousinRouteTerminal(route) || route.operationUUID != prodigyFederatedRouteOperationUUID(route)) return false;
+    const bool source = route.sourceClusterUUID == brainConfig.clusterUUID;
+    if (!source && route.destinationClusterUUID != brainConfig.clusterUUID) return false;
+    const uint128_t permissionUUID = source ? route.sourcePermissionUUID : route.destinationPermissionUUID;
+    const auto permission = std::find_if(masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
+        masterAuthorityRuntimeState.localCousinServicePermissions.end(), [&](const auto& value) {
+          return value.permissionUUID == permissionUUID;
+        });
+    return permission != masterAuthorityRuntimeState.localCousinServicePermissions.end() &&
+        permission->localHalf == (source ? CousinRouteHalf::source : CousinRouteHalf::destination) &&
+        prodigyFederatedPermissionIsDerived(*permission) &&
+        localCousinServicePermissionScopeAllowsRoute(*permission, route);
+  }
+
+
   bool revokeClusterPairAuthority(const ProdigyClusterPairAuthorityRevokeRequest& request,
                                   ProdigyClusterPairAuthorityRevokeResponse& response)
   {
@@ -39756,10 +40200,15 @@ public:
     if (enrollment->state == ProdigyClusterPairEnrollmentState::revoked ||
         !clusterPairAuthorityQualified() || request.expectedAuthorityGeneration != masterAuthorityRuntimeState.generation ||
         masterAuthorityRuntimeState.generation == UINT64_MAX) return reject("pair revocation awaits exact current qualified authority");
+    // A federation-owned route is reconstructed by the local Brain, rather
+    // than Mothership's explicit route ledger.  Fence its pair first, then
+    // let the durable revocation owner retire each exact local route before
+    // credentials or projections are withdrawn.  A manual route remains an
+    // explicit operator obligation and continues to block this request.
     if (std::any_of(masterAuthorityRuntimeState.cousinRoutes.begin(),
         masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& route) {
-          return route.pairUUID == request.pairUUID && !cousinRouteTerminal(route);
-        })) return reject("pair revocation requires all cousin routes withdrawn or revoked first");
+          return route.pairUUID == request.pairUUID && !cousinRouteTerminal(route) && !ownsFederatedRouteForRevocation(route);
+        })) return reject("pair revocation requires all manual cousin routes withdrawn or revoked first");
     Vector<uint128_t> electorate = clusterPairCurrentElectorate();
     if (!clusterPairRevocationElectorateCapable(electorate))
       return reject("pair revocation requires a current AEGIS revocation-capable voter majority");
@@ -40046,12 +40495,22 @@ public:
   }
 
   bool buildLocalClusterPairControlProjection(uint128_t nodeUUID, ProdigyLocalClusterPairControlProjection& projection,
-                                               String& fingerprint) const
+                                               String& fingerprint, CousinAuthorityTurn *turn = nullptr,
+                                               bool legacyChallenge = false) const
   {
     projection = {}; fingerprint.clear();
-    if (!clusterPairAuthorityQualified()) return false;
-    Machine *machine = findMachineByUUID(nodeUUID);
-    const bool federationCarrier = machine != nullptr && neuronFederationCarrierPromotable(&machine->neuron);
+    if (!clusterPairAuthorityQualified(turn)) return false;
+    if (turn != nullptr && !legacyChallenge)
+    {
+      if (!cousinAuthorityTurnCurrent(*turn)) turn->projections.clear();
+      else for (const auto& cached : turn->projections)
+        if (cached.nodeUUID == nodeUUID &&
+            cached.value.committedAuthorityGeneration == masterAuthorityRuntimeState.generation &&
+            prodigyLocalClusterPairControlProjectionValid(cached.value, true) && cached.fingerprint.size() == 64)
+        { projection = cached.value; fingerprint = cached.fingerprint; return true; }
+    }
+    // Active federation is committed pair authority. A reconnect changes when
+    // we can deliver the projection, never its contents at the same generation.
     projection.protocolVersion = ProdigyLocalClusterPairControlProjection::legacyVersion1;
     projection.localClusterUUID = brainConfig.clusterUUID; projection.nodeUUID = nodeUUID;
     projection.committedAuthorityGeneration = masterAuthorityRuntimeState.generation;
@@ -40071,7 +40530,7 @@ public:
         status.pairUUID = row->pairUUID; status.rootGeneration = row->rootGeneration;
         status.peerClusterUUID = row->peerClusterUUID; status.activationUUID = operation.privateDiscoveryActivationUUID;
         status.phase = operation.privateDiscoveryPhase;
-        status.federationDiscoveryActive = federationCarrier &&
+        status.federationDiscoveryActive = !legacyChallenge &&
             operation.protocolVersion >= ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion &&
             operation.federationDiscoveryPhase == ProdigyPairPrivateDiscoveryPhase::active;
         if (status.federationDiscoveryActive) {
@@ -40138,26 +40597,40 @@ public:
     String serialized; BitseryEngine::serialize(serialized, identity);
     const bool hashed = prodigyComputeSHA256Hex(serialized, fingerprint);
     OPENSSL_cleanse(serialized.data(), serialized.size());
+    if (hashed && turn != nullptr && !legacyChallenge && cousinAuthorityTurnCurrent(*turn))
+    {
+      CousinAuthorityTurn::Projection cached = {};
+      cached.nodeUUID = nodeUUID; cached.value = projection; cached.fingerprint = fingerprint;
+      turn->projections.push_back(std::move(cached));
+    }
     return hashed;
   }
 
-  void driveClusterPairControlProjections()
+  void driveClusterPairControlProjections(CousinAuthorityTurn *turn = nullptr)
   {
-    if (!clusterPairAuthorityQualified()) return;
+    if (!clusterPairAuthorityQualified(turn)) return;
     const int64_t now = Time::msSinceBoot();
     for (Machine *machine : machines)
     {
       if (!machine || !clusterPairProjectionNeuronAuthorized(&machine->neuron)) continue;
       auto& neuron = machine->neuron;
       ProdigyLocalClusterPairControlProjection projection; String fingerprint;
-      if (!buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint) ||
+      if (!buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint, turn) ||
           neuron.clusterPairProjectionAcknowledgedFingerprint == fingerprint) continue;
+      if (projection.protocolVersion == ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion &&
+          !neuronFederationCarrierPromotable(&neuron)) continue;
+      if (neuron.clusterPairLegacyChallengePending) {
+        if (neuron.clusterPairLegacyChallengeGeneration != projection.committedAuthorityGeneration ||
+            neuron.clusterPairLegacyChallengeTarget != fingerprint) {
+          neuron.clusterPairLegacyChallengePending = false;
+        } else if (!buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint, nullptr, true)) continue;
+      }
       if (neuron.clusterPairProjectionNonce != 0 && neuron.clusterPairProjectionFingerprint == fingerprint &&
           now - neuron.clusterPairProjectionSentAtMs < 1000) continue;
       uint128_t nonce = 0;
       if (RAND_priv_bytes(reinterpret_cast<unsigned char *>(&nonce), sizeof(nonce)) != 1 || nonce == 0) continue;
       String serialized; BitseryEngine::serialize(serialized, projection);
-      if (!clusterPairAuthorityQualified() || !clusterPairProjectionNeuronAuthorized(&neuron)) return;
+      if (!clusterPairAuthorityQualified(turn) || !clusterPairProjectionNeuronAuthorized(&neuron)) return;
       neuron.clusterPairProjectionNonce = nonce;
       neuron.clusterPairProjectionGeneration = projection.committedAuthorityGeneration;
       neuron.clusterPairProjectionFingerprint = std::move(fingerprint);
@@ -40168,7 +40641,8 @@ public:
     }
   }
 
-  bool clusterPairInitialProjectionAcknowledged(const ProdigyClusterPairEnrollmentOperation& operation) const
+  bool clusterPairInitialProjectionAcknowledged(const ProdigyClusterPairEnrollmentOperation& operation,
+                                                CousinAuthorityTurn *turn = nullptr) const
   {
     for (const auto& endpoint : operation.localEndpoints)
     {
@@ -40176,16 +40650,17 @@ public:
       for (auto *candidate : machines) if (candidate && candidate->uuid == endpoint.nodeUUID) { machine = candidate; break; }
       ProdigyLocalClusterPairControlProjection projection; String fingerprint;
       if (!machine || !clusterPairProjectionNeuronAuthorized(&machine->neuron) ||
-          !buildLocalClusterPairControlProjection(endpoint.nodeUUID, projection, fingerprint) ||
+          !buildLocalClusterPairControlProjection(endpoint.nodeUUID, projection, fingerprint, turn) ||
           machine->neuron.clusterPairProjectionAcknowledgedFingerprint != fingerprint) return false;
     }
     return !operation.localEndpoints.empty();
   }
 
   bool clusterPairPrivateDiscoveryActive(uint128_t pairUUID, uint64_t rootGeneration, uint128_t peerClusterUUID,
+      CousinAuthorityTurn *turn = nullptr,
       uint32_t requiredVersion = ProdigyClusterPairEnrollmentOperation::privateDiscoveryVersion) const
   {
-    if (!clusterPairAuthorityQualified()) return false;
+    if (!clusterPairAuthorityQualified(turn)) return false;
     const auto row = std::find_if(masterAuthorityRuntimeState.clusterPairEnrollments.begin(), masterAuthorityRuntimeState.clusterPairEnrollments.end(),
         [&](const auto& value) { return value.pairUUID == pairUUID && value.rootGeneration == rootGeneration &&
           value.peerClusterUUID == peerClusterUUID && value.state == ProdigyClusterPairEnrollmentState::active; });
@@ -40193,7 +40668,7 @@ public:
     const auto operation = std::find_if(masterAuthorityRuntimeState.clusterPairEnrollmentOperations.begin(), masterAuthorityRuntimeState.clusterPairEnrollmentOperations.end(),
         [&](const auto& value) { return value.operationUUID == row->operationUUID; });
     if (operation == masterAuthorityRuntimeState.clusterPairEnrollmentOperations.end() || operation->revocationRequested ||
-        !clusterPairInitialProjectionAcknowledged(*operation)) return false;
+        !clusterPairInitialProjectionAcknowledged(*operation, turn)) return false;
     if (requiredVersion >= ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion)
       return operation->protocolVersion >= ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion &&
           operation->privateDiscoveryPhase == ProdigyPairPrivateDiscoveryPhase::active &&
@@ -40204,31 +40679,50 @@ public:
   }
 
   bool cousinDiscoveryFederationCarrierNegotiated(const NeuronView *neuron, uint128_t pairUUID,
-      uint64_t rootGeneration, uint128_t peerClusterUUID) const
+      uint64_t rootGeneration, uint128_t peerClusterUUID, CousinAuthorityTurn *turn = nullptr) const
   {
     return neuronFederationCarrierPromotable(neuron) &&
         neuron->clusterPairProjectionVersion >= ProdigyLocalClusterPairControlProjection::privateDiscoveryVersion &&
-        clusterPairPrivateDiscoveryActive(pairUUID, rootGeneration, peerClusterUUID,
+        clusterPairPrivateDiscoveryActive(pairUUID, rootGeneration, peerClusterUUID, turn,
             ProdigyClusterPairEnrollmentOperation::federationDiscoveryVersion);
   }
 
-  void driveClusterPairEnrollmentOperations()
+  void driveClusterPairEnrollmentOperations(CousinAuthorityTurn *turn = nullptr)
   {
-    if (!clusterPairAuthorityQualified() || masterAuthorityRuntimeState.generation == UINT64_MAX) return;
+    if (!clusterPairAuthorityQualified(turn) || masterAuthorityRuntimeState.generation == UINT64_MAX) return;
     for (auto& operation : masterAuthorityRuntimeState.clusterPairEnrollmentOperations)
     {
       for (auto& enrollment : masterAuthorityRuntimeState.clusterPairEnrollments)
       {
         if (enrollment.operationUUID != operation.operationUUID) continue;
         if (operation.revocationRequested) {
-          String serialized, digest;
-          if (!serializeCurrentMasterAuthorityTransition(serialized, digest) ||
+          String digest;
+          if (!currentCousinAuthorityDigest(turn, digest) ||
               !clusterPairRevocationQualified(operation, enrollment, digest)) continue;
+          // RevocationRequested is the durable pair fence: discovery can no
+          // longer derive a successor for this pair.  Retire one exact,
+          // federation-derived local route per quorum-acknowledged authority
+          // transition before zeroing the pair root.  Never infer ownership
+          // for a manual route merely because it shares a pair UUID.
+          for (auto& route : masterAuthorityRuntimeState.cousinRoutes) {
+            if (route.pairUUID != enrollment.pairUUID || cousinRouteTerminal(route)) continue;
+            if (!ownsFederatedRouteForRevocation(route)) return;
+            CousinRouteRecord terminal = {};
+            if (!prodigyFederatedDeriveCousinRouteWithdrawal(route, Time::now<TimeResolution::ms>(),
+                    CousinRouteState::withdrawn, terminal)) return;
+            route = std::move(terminal);
+            operation.revocationTransitionGeneration = masterAuthorityRuntimeState.generation + 1;
+            const uint64_t epoch = masterAuthorityEpoch;
+            commitMasterAuthorityStateChangeAsync([this, epoch](bool durable) {
+              if (durable && weAreMaster && masterAuthorityEpoch == epoch) driveClusterPairEnrollmentOperations();
+            });
+            return;
+          }
           if (enrollment.state != ProdigyClusterPairEnrollmentState::revoked) {
             enrollment.state = ProdigyClusterPairEnrollmentState::revoked;
             OPENSSL_cleanse(enrollment.root, sizeof(enrollment.root));
             operation.revocationTransitionGeneration = masterAuthorityRuntimeState.generation + 1;
-          } else if (!operation.projectionsWithdrawn && clusterPairInitialProjectionAcknowledged(operation)) {
+          } else if (!operation.projectionsWithdrawn && clusterPairInitialProjectionAcknowledged(operation, turn)) {
             operation.projectionsWithdrawn = true;
             operation.revocationTransitionGeneration = masterAuthorityRuntimeState.generation + 1;
           } else continue;
@@ -40243,13 +40737,13 @@ public:
           bool advance = false;
           if (operation.rotationPhase == ProdigyClusterPairEpochPhase::prepared && operation.peerPrepared) {
             operation.rotationPhase = ProdigyClusterPairEpochPhase::staged; advance = true;
-          } else if (operation.rotationPhase == ProdigyClusterPairEpochPhase::staged && clusterPairInitialProjectionAcknowledged(operation)) {
+          } else if (operation.rotationPhase == ProdigyClusterPairEpochPhase::staged && clusterPairInitialProjectionAcknowledged(operation, turn)) {
             operation.rotationPhase = ProdigyClusterPairEpochPhase::ready; advance = true;
           } else if (operation.rotationPhase == ProdigyClusterPairEpochPhase::ready && operation.peerReady) {
             enrollment.agreedKeyEpoch = operation.nextEpoch;
             operation.lastCommittedAgreementUUID = operation.agreementUUID;
             operation.rotationPhase = ProdigyClusterPairEpochPhase::committed; advance = true;
-          } else if (operation.rotationPhase == ProdigyClusterPairEpochPhase::committed && clusterPairInitialProjectionAcknowledged(operation)) {
+          } else if (operation.rotationPhase == ProdigyClusterPairEpochPhase::committed && clusterPairInitialProjectionAcknowledged(operation, turn)) {
             operation.rotationPhase = ProdigyClusterPairEpochPhase::complete; advance = true;
           }
           if (!advance) continue;
@@ -40264,7 +40758,7 @@ public:
             enrollment.state == ProdigyClusterPairEnrollmentState::revoked) continue;
         if (enrollment.state == ProdigyClusterPairEnrollmentState::pending)
           enrollment.state = ProdigyClusterPairEnrollmentState::active;
-        else if (clusterPairInitialProjectionAcknowledged(operation)) operation.initialProjectionDelivered = true;
+        else if (clusterPairInitialProjectionAcknowledged(operation, turn)) operation.initialProjectionDelivered = true;
         else continue;
         operation.transitionGeneration = masterAuthorityRuntimeState.generation + 1;
         const uint64_t epoch = masterAuthorityEpoch;
@@ -40274,7 +40768,7 @@ public:
         return;
       }
     }
-    driveClusterPairControlProjections();
+    driveClusterPairControlProjections(turn);
   }
 
   void acknowledgeClusterPairControlProjection(NeuronView *neuron, uint128_t nonce, uint64_t generation, bool accepted)
@@ -40282,11 +40776,41 @@ public:
     if (!clusterPairProjectionNeuronAuthorized(neuron) || nonce == 0 || neuron->clusterPairProjectionNonce != nonce ||
         neuron->clusterPairProjectionGeneration != generation || !clusterPairAuthorityQualified()) return;
     ProdigyLocalClusterPairControlProjection projection; String fingerprint;
-    if (!buildLocalClusterPairControlProjection(neuron->machine->uuid, projection, fingerprint) ||
-        fingerprint != neuron->clusterPairProjectionFingerprint) return;
-    if (accepted) neuron->clusterPairProjectionAcknowledgedFingerprint = fingerprint;
+    if ((!accepted || neuron->clusterPairLegacyChallengePending) && generation != masterAuthorityRuntimeState.generation) return;
+    if (!buildLocalClusterPairControlProjection(neuron->machine->uuid, projection, fingerprint)) return;
+    const bool federation = projection.protocolVersion == ProdigyLocalClusterPairControlProjection::federationDiscoveryVersion;
+    if (federation && !neuronFederationCarrierPromotable(neuron)) return;
+    if (neuron->clusterPairLegacyChallengePending) {
+      if (!federation || neuron->clusterPairLegacyChallengeGeneration != generation ||
+          neuron->clusterPairLegacyChallengeTarget != fingerprint ||
+          !buildLocalClusterPairControlProjection(neuron->machine->uuid, projection, fingerprint, nullptr, true) ||
+          fingerprint != neuron->clusterPairProjectionFingerprint) return;
+      neuron->clusterPairProjectionNonce = 0;
+      neuron->clusterPairLegacyChallengePending = false;
+      if (!accepted || masterAuthorityPersistencePending || generation == UINT64_MAX) return;
+      // The same authenticated receiver accepted the complete legacy form. Reissue
+      // the committed federation form at a newer generation, preserving the
+      // Neuron's rule that equal generations must be identical.
+      const uint64_t epoch = masterAuthorityEpoch;
+      commitMasterAuthorityStateChangeAsync([this, epoch](bool durable) {
+        if (durable && weAreMaster && masterAuthorityEpoch == epoch) driveClusterPairControlProjections();
+      });
+      return;
+    }
+    if (fingerprint != neuron->clusterPairProjectionFingerprint) return;
     neuron->clusterPairProjectionNonce = 0;
-    if (accepted) driveClusterPairEnrollmentOperations();
+    if (accepted) {
+      neuron->clusterPairProjectionAcknowledgedFingerprint = fingerprint;
+      driveClusterPairEnrollmentOperations();
+    } else if (federation && !masterAuthorityPersistencePending &&
+               neuron->clusterPairLegacyChallengeTarget != fingerprint) {
+      // One compatibility challenge per target fingerprint on this stream.
+      // A generic refusal alone never authorizes an authority transition.
+      neuron->clusterPairLegacyChallengeTarget = fingerprint;
+      neuron->clusterPairLegacyChallengeGeneration = generation;
+      neuron->clusterPairLegacyChallengePending = true;
+      driveClusterPairControlProjections();
+    }
   }
 
   bool buildCousinDiscoverySnapshot(uint128_t pairUUID, ProdigyCousinDiscoverySnapshot& snapshot,
@@ -40411,13 +40935,14 @@ public:
   }
 
   bool buildCousinDiscoveryPublication(const Machine *machine, uint128_t pairUUID,
-                                      ProdigyCousinDiscoveryPublication& publication) const
+                                      ProdigyCousinDiscoveryPublication& publication,
+                                      CousinAuthorityTurn *turn = nullptr) const
   {
     publication = {};
     if (machine == nullptr || !cousinDiscoveryNeuronAuthorized(&machine->neuron) ||
         machine->neuron.clusterPairProjectionGeneration == 0) return false;
     ProdigyLocalClusterPairControlProjection projection = {}; String fingerprint = {};
-    if (!buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint) ||
+    if (!buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint, turn) ||
         fingerprint != machine->neuron.clusterPairProjectionAcknowledgedFingerprint ||
         fingerprint != machine->neuron.clusterPairProjectionFingerprint) return false;
     bool includePrivate = false, includeFederation = false;
@@ -40426,9 +40951,9 @@ public:
         if (credential.pairUUID != pairUUID) continue;
         const uint128_t peer = credential.initiator.clusterUUID == brainConfig.clusterUUID ?
             credential.responder.clusterUUID : credential.initiator.clusterUUID;
-        if (clusterPairPrivateDiscoveryActive(pairUUID, credential.rootGeneration, peer)) {
+        if (clusterPairPrivateDiscoveryActive(pairUUID, credential.rootGeneration, peer, turn)) {
           includePrivate = true;
-          includeFederation = cousinDiscoveryFederationCarrierNegotiated(&machine->neuron, pairUUID, credential.rootGeneration, peer);
+          includeFederation = cousinDiscoveryFederationCarrierNegotiated(&machine->neuron, pairUUID, credential.rootGeneration, peer, turn);
           break;
         }
       }
@@ -40448,7 +40973,7 @@ public:
     return prodigyCousinDiscoveryPublicationValid(publication);
   }
 
-  void driveCousinDiscoverySnapshots()
+  void driveCousinDiscoverySnapshots(CousinAuthorityTurn *turn = nullptr)
   {
     const int64_t now = Time::msSinceBoot();
     if (lastCousinDiscoveryDriveMs != 0 && now - lastCousinDiscoveryDriveMs < 2000) return;
@@ -40456,13 +40981,13 @@ public:
     cousinDiscoveryReceipts.erase(std::remove_if(cousinDiscoveryReceipts.begin(), cousinDiscoveryReceipts.end(),
         [&](const auto& cache) { return cache.observedAtMs <= 0 || now - cache.observedAtMs > ProdigyCousinDiscoveryMaximumAgeMs ||
           cache.authorityEpoch != masterAuthorityEpoch; }), cousinDiscoveryReceipts.end());
-    if (!clusterPairAuthorityQualified() || !localCousinServicePermissionAuthorityAcknowledged()) return;
+    if (!clusterPairAuthorityQualified(turn) || !localCousinServicePermissionAuthorityAcknowledged(turn)) return;
     driveFederatedCousinRoutes();
     for (Machine *machine : machines)
     {
       if (machine == nullptr || !cousinDiscoveryNeuronAuthorized(&machine->neuron)) continue;
       ProdigyLocalClusterPairControlProjection projection = {}; String fingerprint = {};
-      if (!buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint) ||
+      if (!buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint, turn) ||
           fingerprint != machine->neuron.clusterPairProjectionAcknowledgedFingerprint) continue;
       // Append one full bounded batch before starting I/O. Starting each send
       // inside the loop would starve every pair after the first one.
@@ -40479,7 +41004,7 @@ public:
         if (publishedPairs.size() >= ProdigyCousinDiscoveryMaximumPairs) break;
         publishedPairs.push_back(credential.pairUUID);
         ProdigyCousinDiscoveryPublication publication = {};
-        if (!buildCousinDiscoveryPublication(machine, credential.pairUUID, publication) ||
+        if (!buildCousinDiscoveryPublication(machine, credential.pairUUID, publication, turn) ||
             (!hasPermission && publication.snapshot.protocolVersion != ProdigyCousinDiscoverySnapshot::federationVersion)) continue;
         String serialized = {};
         if (!BitseryEngine::serialize(serialized, publication) || serialized.size() > ProdigyCousinDiscoveryMaximumBytes ||
@@ -40544,7 +41069,8 @@ public:
     existing->projectionFingerprint = fingerprint; existing->observedAtMs = now;
   }
 
-  bool cousinDiscoveryReceiptCurrent(const CousinDiscoveryReceiptCache& cache, int64_t now) const
+  bool cousinDiscoveryReceiptCurrent(const CousinDiscoveryReceiptCache& cache, int64_t now,
+                                     CousinAuthorityTurn *turn = nullptr) const
   {
     if (cache.observedAtMs <= 0 || now - cache.observedAtMs > ProdigyCousinDiscoveryMaximumAgeMs ||
         cache.authorityEpoch != masterAuthorityEpoch || cache.nodeUUID == 0) return false;
@@ -40555,7 +41081,7 @@ public:
         machine->neuron.clusterPairProjectionGeneration != cache.projectionGeneration ||
         machine->neuron.clusterPairProjectionAcknowledgedFingerprint != cache.projectionFingerprint) return false;
     ProdigyLocalClusterPairControlProjection projection = {}; String fingerprint = {};
-    if (!buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint) ||
+    if (!buildLocalClusterPairControlProjection(machine->uuid, projection, fingerprint, turn) ||
         fingerprint != cache.projectionFingerprint ||
         std::none_of(projection.credentials.begin(), projection.credentials.end(), [&](const auto& credential) {
           return credential.pairUUID == cache.receipt.snapshot.pairUUID &&
@@ -40575,14 +41101,15 @@ public:
     if (operation == masterAuthorityRuntimeState.clusterPairEnrollmentOperations.end() || operation->revocationRequested) return false;
     if (cache.receipt.snapshot.protocolVersion >= ProdigyCousinDiscoverySnapshot::privateContainerVersion &&
         !clusterPairPrivateDiscoveryActive(cache.receipt.snapshot.pairUUID, cache.receipt.snapshot.rootGeneration,
-            cache.receipt.snapshot.sourceClusterUUID)) return false;
+            cache.receipt.snapshot.sourceClusterUUID, turn)) return false;
     if (cache.receipt.snapshot.protocolVersion >= ProdigyCousinDiscoverySnapshot::federationVersion &&
         !cousinDiscoveryFederationCarrierNegotiated(&machine->neuron, cache.receipt.snapshot.pairUUID,
-            cache.receipt.snapshot.rootGeneration, cache.receipt.snapshot.sourceClusterUUID)) return false;
+            cache.receipt.snapshot.rootGeneration, cache.receipt.snapshot.sourceClusterUUID, turn)) return false;
     return true;
   }
 
-  ProdigyCousinDiscoveryResponse queryCousinCounterparts(const ProdigyCousinDiscoveryQuery& query) const
+  ProdigyCousinDiscoveryResponse queryCousinCounterparts(const ProdigyCousinDiscoveryQuery& query,
+                                                          CousinAuthorityTurn *turn = nullptr) const
   {
     ProdigyCousinDiscoveryResponse response = {};
     if (!prodigyCousinDiscoveryQueryValid(query)) { response.failure.assign("invalid cousin discovery query"_ctv); return response; }
@@ -40592,13 +41119,13 @@ public:
         });
     if (source == masterAuthorityRuntimeState.localCousinServicePermissions.end() ||
         source->state != ProdigyLocalCousinServicePermissionState::active || source->localHalf != CousinRouteHalf::source ||
-        !source->slots.contains(query.slot) || !clusterPairAuthorityQualified() ||
-        !localCousinServicePermissionAuthorityAcknowledged() || !localCousinServicePermissionMatchesCurrentLivePlan(*source))
+        !source->slots.contains(query.slot) || !clusterPairAuthorityQualified(turn) ||
+        !localCousinServicePermissionAuthorityAcknowledged(turn) || !localCousinServicePermissionMatchesCurrentLivePlan(*source))
     { response.success = true; return response; }
     const int64_t now = Time::msSinceBoot();
     for (const auto& cache : cousinDiscoveryReceipts)
     {
-      if (!cousinDiscoveryReceiptCurrent(cache, now)) continue;
+      if (!cousinDiscoveryReceiptCurrent(cache, now, turn)) continue;
       for (const auto& record : cache.receipt.snapshot.records)
       {
         if (prodigyCousinCounterpartMatchesPermission(record, *source, query.slot,
@@ -40677,13 +41204,14 @@ public:
   bool cousinSessionSourceRequest(NeuronView *neuron, uint128_t containerUUID,
                                  const ProdigyCousinSessionRequest& request, bool ownerDesired = false,
                                  const GlobalSingleWriterMember *desiredGlobalSingleWriterCounterpart = nullptr,
-                                 uint128_t desiredFederatedCounterpartContainerUUID = 0)
+                                 uint128_t desiredFederatedCounterpartContainerUUID = 0,
+                                 CousinAuthorityTurn *turn = nullptr)
   {
     if (!weAreMaster || !neuron || !neuron->machine || neuron != &neuron->machine->neuron ||
         !prodigyCousinSessionRequestValid(request) ||
         !cousinDiscoveryNeuronAuthorized(neuron) || cousinSessions.size() >= ProdigyCousinSessionMaximumRecords ||
-        !clusterPairAuthorityQualified() || !localCousinServicePermissionAuthorityAcknowledged() ||
-        !cousinRouteAuthorityAcknowledged()) return false;
+        !clusterPairAuthorityQualified(turn) || !localCousinServicePermissionAuthorityAcknowledged(turn) ||
+        !cousinRouteAuthorityAcknowledged(turn)) return false;
     Machine *machine = neuron->machine;
     ContainerView *container = nullptr;
     auto live = containers.find(containerUUID);
@@ -40746,7 +41274,7 @@ public:
     if (!prodigyCousinServicePermissionGroupValid(*permission, container->isStateful ? container->shardGroup : 0,
           container->isStateful ? deployment->nShardGroups : 1)) return reject();
     if (!prodigyCousinSourceContainerStateEligible(*permission, container->state, container->runtimeReady,
-          container->effectiveStatefulTopology(deployment->plan))) return reject();
+          container->effectiveStatefulTopology(deployment->plan), privateRequest && deployment->plan.isStateful && deployment->plan.stateful.writerMode == StatefulWriterMode::allMasters)) return reject();
     if (!prodigyCousinSourceSubscriptionMatches(*permission,
           prodigyCousinPermissionServiceForRoles(*permission, container->effectiveStatefulMeshRoles(deployment->plan)),
           container->subscriptions, container->state)) return reject();
@@ -40764,7 +41292,7 @@ public:
                 (!federatedAllWriterSibling || session.record.destination.containerUUID == desiredFederatedCounterpartContainerUUID))) &&
               prodigyCousinSourcePermissionsConflict(*permission, session.record.sourcePermission) &&
               session.expiresAtMs > Time::msSinceBoot(); })) return false;
-    ProdigyCousinDiscoveryResponse counterparts = queryCousinCounterparts({1, request.permissionUUID, request.slot});
+    ProdigyCousinDiscoveryResponse counterparts = queryCousinCounterparts({1, request.permissionUUID, request.slot}, turn);
     if (!counterparts.success || counterparts.records.empty()) return false;
     const int64_t routeNowMs = Time::now<TimeResolution::ms>();
     const ProdigyStatefulStoreSeedAuthority *cutAuthority = nullptr;
@@ -40938,11 +41466,11 @@ public:
     return ok;
   }
 
-  bool cousinSessionLocalCurrent(const CousinSessionState& state)
+  bool cousinSessionLocalCurrent(const CousinSessionState& state, CousinAuthorityTurn *turn = nullptr)
   {
     if (!weAreMaster || state.authorityEpoch != masterAuthorityEpoch || state.expiresAtMs <= Time::msSinceBoot() ||
-        !clusterPairAuthorityQualified() || !localCousinServicePermissionAuthorityAcknowledged() ||
-        !cousinRouteAuthorityAcknowledged()) return false;
+        !clusterPairAuthorityQualified(turn) || !localCousinServicePermissionAuthorityAcknowledged(turn) ||
+        !cousinRouteAuthorityAcknowledged(turn)) return false;
     const auto route = std::find_if(masterAuthorityRuntimeState.cousinRoutes.begin(),
         masterAuthorityRuntimeState.cousinRoutes.end(), [&](const auto& candidate) {
           return candidate.routeUUID == state.record.route.authorizedRoute.routeUUID;
@@ -40964,7 +41492,7 @@ public:
         carrier->neuron.clusterPairProjectionGeneration != state.projectionGeneration ||
         carrier->neuron.clusterPairProjectionAcknowledgedFingerprint != state.projectionFingerprint) return false;
     ProdigyLocalClusterPairControlProjection projection = {}; String fingerprint = {};
-    if (!buildLocalClusterPairControlProjection(carrier->uuid, projection, fingerprint) ||
+    if (!buildLocalClusterPairControlProjection(carrier->uuid, projection, fingerprint, turn) ||
         fingerprint != state.projectionFingerprint || std::none_of(projection.credentials.begin(), projection.credentials.end(), [&](const auto& key) {
           return key.pairUUID == state.record.sourcePermission.pairUUID && key.rootGeneration == state.record.rootGeneration &&
               key.keyEpoch == state.record.keyEpoch;
@@ -40998,7 +41526,8 @@ public:
       auto deployment = deployments.find(app->deploymentID);
       if (machine->uuid != state.record.sourceNodeUUID || app->generateContainerID() != state.record.sourceContainerID ||
           deployment == deployments.end() || !deployment->second ||
-          !prodigyCousinSourceContainerStateEligible(*permission, app->state, app->runtimeReady, app->effectiveStatefulTopology(deployment->second->plan)) ||
+          !prodigyCousinSourceContainerStateEligible(*permission, app->state, app->runtimeReady, app->effectiveStatefulTopology(deployment->second->plan),
+                                                      prodigyCousinSessionUsesPrivateContainerEndpoints(state.record) && deployment->second->plan.isStateful && deployment->second->plan.stateful.writerMode == StatefulWriterMode::allMasters) ||
           !prodigyCousinSourceSubscriptionMatches(*permission, state.record.sourceService, app->subscriptions, app->state) ||
           prodigyCousinPermissionServiceForRoles(*permission, app->effectiveStatefulMeshRoles(deployment->second->plan)) != state.record.sourceService ||
           (app->isStateful ? deployment->second->nShardGroups : 1) != state.record.sourceShardGroups ||
@@ -42277,12 +42806,12 @@ public:
     state.pendingAdmissionMachines.erase(pending); finishCousinSessionDestination(state);
   }
 
-  void driveCousinSessions()
+  void driveCousinSessions(CousinAuthorityTurn *turn = nullptr)
   {
     const int64_t now = Time::msSinceBoot();
     for (auto it = cousinSessions.begin(); it != cousinSessions.end();) {
       auto& state = *it;
-      if (!cousinSessionLocalCurrent(state)) { revokeCousinSession(state); it = cousinSessions.erase(it); continue; }
+      if (!cousinSessionLocalCurrent(state, turn)) { revokeCousinSession(state); it = cousinSessions.erase(it); continue; }
       if (state.sourceActivated && !state.awaitingPeerReady && !state.awaitingLocalAck && now >= state.nextRenewalMs) {
         Machine *carrier = findMachineByUUID(state.localEndpoint.nodeUUID);
         if (state.leaseGeneration == UINT64_MAX) { revokeCousinSession(state); it = cousinSessions.erase(it); continue; }
@@ -42296,7 +42825,7 @@ public:
     // Only the owner resolves nonlegacy permissions into sessions. Applications
     // receive the existing authenticated local command and never guess policy
     // UUIDs or consume an injected endpoint list.
-    if (!weAreMaster || !localCousinServicePermissionAuthorityAcknowledged() || !cousinRouteAuthorityAcknowledged()) return;
+    if (!weAreMaster || !localCousinServicePermissionAuthorityAcknowledged(turn) || !cousinRouteAuthorityAcknowledged(turn)) return;
     if (lastCousinAutomaticSessionDriveMs != 0 && now - lastCousinAutomaticSessionDriveMs < ProdigyCousinSessionRenewMs) return;
     lastCousinAutomaticSessionDriveMs = now;
     for (const auto& permission : masterAuthorityRuntimeState.localCousinServicePermissions) {
@@ -42321,7 +42850,7 @@ public:
         const bool globalSingleWriterSiblingPool = globalSingleWriterSiblingMembership(*container, permission, globalSingleWriterMembership) &&
             (privateRoute || !container->whiteholes.empty());
         if (globalSingleWriterSiblingPool) {
-          const auto counterparts = queryCousinCounterparts({1, permission.permissionUUID, request.slot});
+          const auto counterparts = queryCousinCounterparts({1, permission.permissionUUID, request.slot}, turn);
           if (!counterparts.success) continue;
           for (const GlobalSingleWriterMember& member : globalSingleWriterMembership.members) {
             // Same-site voters use the local mesh. Every remote voter or
@@ -42370,7 +42899,7 @@ public:
               request.bindingNonce = selected->bindingNonce;
             }
             if (RAND_priv_bytes(reinterpret_cast<unsigned char *>(&request.requestUUID), sizeof(request.requestUUID)) != 1 || request.requestUUID == 0) continue;
-            (void)cousinSessionSourceRequest(&container->machine->neuron, container->uuid, request, true, &member);
+            (void)cousinSessionSourceRequest(&container->machine->neuron, container->uuid, request, true, &member, 0, turn);
           }
           continue;
         }
@@ -42380,7 +42909,7 @@ public:
         // legacy first-counterpart selection.  The request receives only an
         // ID and re-resolves it against the current authenticated receipt.
         if (privateRoute && federatedAllWriterSiblingPool(*container, *deployment->second, permission)) {
-          const auto counterparts = queryCousinCounterparts({1, permission.permissionUUID, request.slot});
+          const auto counterparts = queryCousinCounterparts({1, permission.permissionUUID, request.slot}, turn);
           if (!counterparts.success) continue;
           Vector<uint128_t> targeted = {};
           for (const auto& counterpart : counterparts.records) {
@@ -42399,7 +42928,7 @@ public:
                 RAND_priv_bytes(reinterpret_cast<unsigned char *>(&request.requestUUID), sizeof(request.requestUUID)) != 1 ||
                 request.requestUUID == 0) continue;
             (void)cousinSessionSourceRequest(&container->machine->neuron, container->uuid, request, true,
-                                             nullptr, counterpart.containerUUID);
+                                             nullptr, counterpart.containerUUID, turn);
           }
           continue;
         }
@@ -42414,7 +42943,7 @@ public:
           request.bindingNonce = whitehole.bindingNonce;
         } else continue;
         if (RAND_priv_bytes(reinterpret_cast<unsigned char *>(&request.requestUUID), sizeof(request.requestUUID)) != 1 || request.requestUUID == 0) continue;
-        (void)cousinSessionSourceRequest(&container->machine->neuron, container->uuid, request, true);
+        (void)cousinSessionSourceRequest(&container->machine->neuron, container->uuid, request, true, nullptr, 0, turn);
       }
     }
   }
@@ -44716,6 +45245,9 @@ public:
     });
     const Vector<ProdigyPersistentUpdateSelfMachineRecoveryWitness> previousWitnesses =
         updateSelfMachineRecoveryWitnesses;
+    const ProdigyMasterAuthorityRuntimeState previousRuntimeState = masterAuthorityRuntimeState;
+    const bool previousRuntimeStateDurable = masterAuthorityRuntimeStateDurable;
+    const uint64_t previousDurableGeneration = durableMasterAuthorityRuntimeStateGeneration;
     const uint128_t previousLocalMachineUUID = updateSelfLocalMachineUUID;
     const uint32_t previousLocalMachineFragment = updateSelfLocalMachineFragment;
     const bool previousLocalBundleRegistered = updateSelfLocalBundleRegistered;
@@ -44731,9 +45263,11 @@ public:
     updateSelfWorkerFailure.clear();
     const uint64_t epoch = masterAuthorityEpoch;
     const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
-    commitMasterAuthorityStateChangeAsync([this, epoch, generation, previousWitnesses,
+    auto completionBackpressured = std::make_shared<bool>(false);
+    commitMasterAuthorityStateChangeAsync([this, epoch, generation, previousWitnesses, previousRuntimeState,
+        previousRuntimeStateDurable, previousDurableGeneration,
         previousLocalMachineUUID, previousLocalMachineFragment, previousLocalBundleRegistered,
-        previousLocalBootstraps, completion = std::move(completion)](bool durable) mutable {
+        previousLocalBootstraps, completion = std::move(completion), completionBackpressured](bool durable) mutable {
       if (masterAuthorityEpoch != epoch) { completion(false); return; }
       if (!durable)
       {
@@ -44744,18 +45278,39 @@ public:
           updateSelfLocalMachineFragment = previousLocalMachineFragment;
           updateSelfLocalBundleRegistered = previousLocalBundleRegistered;
           updateSelfLocalContainerBootstraps = previousLocalBootstraps;
+          if (*completionBackpressured)
+          {
+            masterAuthorityRuntimeState = previousRuntimeState;
+            masterAuthorityRuntimeStateDurable = previousRuntimeStateDurable;
+            durableMasterAuthorityRuntimeStateGeneration = previousDurableGeneration;
+            if (++bundleExecRecoveryPersistenceBackpressureDeferrals <=
+                    maximumUpdateSelfPersistenceBackpressureDeferrals)
+            {
+              PersistenceCompletion retryCompletion = completion;
+              if (deferPersistenceBackpressureContinuation(
+                    [this, epoch, completion = std::move(retryCompletion)]() mutable {
+                      if (masterAuthorityEpoch != epoch) { completion(false); return; }
+                      prepareLocalBundleExecRecoveryAsync(std::move(completion));
+                    }))
+              {
+                return;
+              }
+            }
+          }
+          bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
           updateSelfWorkerFailure.assign("bundle-exec recovery state could not be persisted"_ctv);
         }
         completion(false); return;
       }
       // Begin the exact inventory barrier only after all-machine evidence is durable.
+      bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
       recoveringPersistedNeuronInventory = true;
       persistedMachineInventoryUploaded.clear();
       persistedMachineStateUploadPlansByMachine.clear();
       persistedInventoryConfirmedAbsentContainers.clear();
       recoveredNeuronPairingsUnified = false;
       completion(true);
-    });
+    }, true, completionBackpressured);
   }
 
   // Synchronous fixture adapter. Live callers use the completion above.
@@ -52273,7 +52828,7 @@ public:
             // v4 appends source-boundary evidence from the authenticated
             // native store receipt; Mothership rejects older projections for
             // cross-site staged seeding.
-            report.version = 6;
+            report.version = 7;
             String serializedPlan = {}, digestFailure = {};
             BitseryEngine::serialize(serializedPlan, *observedPlan);
             if (prodigyComputeSHA256Hex(serializedPlan, report.canonicalPlanSHA256, &digestFailure))
@@ -52379,6 +52934,7 @@ public:
                   member.clusterUUID = brainConfig.clusterUUID;
                   member.machineUUID = container->machine->uuid;
                   member.allMasters = (observedPlan->stateful.writerMode == StatefulWriterMode::allMasters);
+                member.servingMode = runtime.plan.statefulTopology.servingMode;
                   // Serving role is part of the authenticated current runtime
                   // plan, unlike native seed/watermark evidence below.  The
                   // source-baseline admission needs this role before any

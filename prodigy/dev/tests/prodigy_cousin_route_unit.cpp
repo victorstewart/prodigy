@@ -429,7 +429,56 @@ int main(void)
   static_assert(MeshRegistry::Pulse::seeding == MeshServices::generateStatefulService(2, 4));
   static_assert(MeshRegistry::Radar::seeding == MeshServices::generateStatefulService(5, 4));
   static_assert(MeshRegistry::Pulse::seeders == MeshRegistry::Pulse::seeding);
+  {
+    auto permission = validLocalCousinPermission();
+    permission.slots = {};
+    uint16_t slot = 711;
+    suite.require(!prodigyCousinServicePermissionSingleSlot(permission, slot) && slot == 711,
+        "single_slot_rejects_empty_bitmap_without_changing_output");
+    permission.slots.insert(0);
+    suite.require(prodigyCousinServicePermissionSingleSlot(permission, slot) && slot == 0,
+        "single_slot_accepts_first_logical_slot");
+    permission.slots = {}; permission.slots.insert(511);
+    suite.require(prodigyCousinServicePermissionSingleSlot(permission, slot) && slot == 511,
+        "single_slot_accepts_word_boundary_adjacent_slot");
+    permission.slots = {}; permission.slots.insert(CousinRouteSlotBitmap::slotCount - 1);
+    suite.require(prodigyCousinServicePermissionSingleSlot(permission, slot) &&
+        slot == CousinRouteSlotBitmap::slotCount - 1, "single_slot_accepts_last_logical_slot");
+    permission.slots = {}; permission.slots.insert(73); permission.slots.insert(94); slot = 711;
+    suite.require(!prodigyCousinServicePermissionSingleSlot(permission, slot) && slot == 73,
+        "single_slot_rejects_same_word_multiple_slots_with_lowest_output");
+    permission.slots = {}; permission.slots.insert(73); permission.slots.insert(987); slot = 711;
+    suite.require(!prodigyCousinServicePermissionSingleSlot(permission, slot) && slot == 73,
+        "single_slot_rejects_cross_word_multiple_slots_with_lowest_output");
+  }
   testFederatedDerivation(suite);
+  for (uint16_t app : {MeshRegistry::Hot::applicationID, MeshRegistry::Cold::applicationID}) {
+    auto peer = validLocalCousinPermission();
+    peer.protocolVersion = ProdigyLocalCousinServicePermission::purposeVersion;
+    peer.localHalf = CousinRouteHalf::source;
+    peer.purpose = ProdigyCousinServicePurpose::statefulCousin;
+    peer.localApplicationID = peer.peerApplicationID = app;
+    StatefulTopology ordinary = {};
+    ordinary.servingMode = StatefulTopologyServingMode::serve;
+    auto admits = [&](ContainerState state, bool ready, bool privatePeer) {
+      return prodigyCousinSourceContainerStateEligible(peer, state, ready, ordinary, privatePeer);
+    };
+    suite.require(admits(ContainerState::scheduled, true, true),
+        "ordinary_private_kv_writer_can_open_change_stream_before_seed");
+    suite.require(!admits(ContainerState::scheduled, false, true) && !admits(ContainerState::scheduled, true, false) &&
+        !admits(ContainerState::destroying, true, true), "kv_bootstrap_requires_live_private_runtime");
+    peer.peerApplicationID = MeshRegistry::Radar::applicationID;
+    suite.require(!admits(ContainerState::scheduled, true, true), "kv_bootstrap_rejects_cross_store");
+    peer.localApplicationID = peer.peerApplicationID;
+    suite.require(!admits(ContainerState::scheduled, true, true), "graph_cannot_use_kv_bootstrap_permission");
+    peer.localApplicationID = peer.peerApplicationID = app;
+    peer.localHalf = CousinRouteHalf::destination;
+    suite.require(!admits(ContainerState::scheduled, true, true), "kv_bootstrap_requires_source_half");
+    peer.localHalf = CousinRouteHalf::source;
+    peer.protocolVersion = 1;
+    suite.require(!admits(ContainerState::scheduled, true, true), "kv_bootstrap_rejects_legacy_permission");
+  }
+
   for (uint16_t app : {2, 5}) {
     const uint64_t canonical = app == 2 ? MeshRegistry::Pulse::seeding : MeshRegistry::Radar::seeding;
     const uint64_t legacy = app == 2 ? MeshRegistry::Pulse::legacySeedingSlot3 : MeshRegistry::Radar::legacySeedingSlot3;
@@ -554,6 +603,16 @@ int main(void)
     suite.require(prodigyCousinSourceContainerStateEligible(source, ContainerState::scheduled, true, catchup) ==
         (purpose == ProdigyCousinServicePurpose::clientAuthority),
         "prehealthy_writer_cannot_bypass_graph_source_gate");
+    if (purpose == ProdigyCousinServicePurpose::seeding || purpose == ProdigyCousinServicePurpose::sibling) {
+      suite.require(prodigyCousinSourceContainerStateEligible(source, ContainerState::scheduled, true, catchup, true),
+          "runtime_ready_private_writer_can_join_seed_and_replication_peers");
+      auto wrongPeer = source;
+      ++wrongPeer.peerApplicationID;
+      suite.require(!prodigyCousinSourceContainerStateEligible(wrongPeer, ContainerState::scheduled, true, catchup, true),
+          "private_writer_cannot_join_different_application");
+      suite.require(!prodigyCousinSourceContainerStateEligible(source, ContainerState::scheduled, false, catchup, true),
+          "private_writer_waits_for_runtime_readiness");
+    }
     if (purpose == ProdigyCousinServicePurpose::clientAuthority) {
       suite.require(prodigyCousinSourceContainerStateEligible(source, ContainerState::crashedRestarting, true, catchup),
           "client_authority_runtime_ready_restart_is_eligible");
@@ -896,6 +955,43 @@ int main(void)
   terminalOffer.routeOffers[0].withdrawnAtMs = terminalOffer.routeOffers[0].issuedAtMs;
   suite.require(prodigyCousinDiscoverySnapshotValid(terminalOffer),
                 "cousin_discovery_federation_carries_authenticated_terminal_route_tombstone");
+  {
+    auto base = federatedDiscovery;
+    base.routeOffers.clear();
+    Vector<CousinRouteRecord> retired = {};
+    for (uint32_t i = 0; i < 19; ++i) {
+      auto route = federatedDiscovery.routeOffers.front();
+      route.routeUUID = 0x1000 + i;
+      base.routeOffers.push_back(route);
+    }
+    for (uint32_t i = 0; i < 46; ++i) {
+      auto route = terminalOffer.routeOffers.front();
+      route.routeUUID = 0x2000 + i;
+      retired.push_back(route);
+    }
+    Vector<const CousinRouteRecord *> withdrawals = {};
+    for (const auto& route : retired) withdrawals.push_back(&route);
+    auto first = base, second = base;
+    const bool pages = prodigyAppendCousinDiscoveryWithdrawals(first, withdrawals, 0) &&
+        prodigyAppendCousinDiscoveryWithdrawals(second, withdrawals, 1);
+    suite.require(pages && prodigyCousinDiscoverySnapshotValid(first) && prodigyCousinDiscoverySnapshotValid(second) &&
+        first.routeOffers.size() == 64 && second.routeOffers.size() == 64 &&
+        first.routeOffers.front().routeUUID == 0x1000 && second.routeOffers[18].routeUUID == 0x1012 &&
+        first.routeOffers[19].routeUUID == 0x2000 && second.routeOffers.back().routeUUID == 0x202d,
+        "cousin_discovery_publishes_all_live_offers_and_rotates_overflow_withdrawals");
+    auto large = base;
+    while (large.records.size() < ProdigyCousinDiscoveryMaximumRecords) {
+      auto record = base.records.front();
+      record.containerUUID += large.records.size();
+      large.records.push_back(record);
+    }
+    String bytes = {};
+    suite.require(prodigyAppendCousinDiscoveryWithdrawals(large, withdrawals, 0) &&
+        large.routeOffers.size() >= base.routeOffers.size() && large.routeOffers.size() < 64 &&
+        BitseryEngine::serialize(bytes, large) <= ProdigyCousinDiscoveryMaximumBytes &&
+        prodigyCousinDiscoverySnapshotValid(large),
+        "cousin_discovery_accounts_for_encoded_endpoint_and_route_bytes");
+  }
   auto retiredAdvertisementTombstone = terminalOffer;
   retiredAdvertisementTombstone.workloads.clear();
   suite.require(prodigyCousinDiscoverySnapshotValid(retiredAdvertisementTombstone),

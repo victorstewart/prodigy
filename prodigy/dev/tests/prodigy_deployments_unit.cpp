@@ -3978,7 +3978,7 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
       verify(1, SubscriptionNature::all);
       context.topology.servingMode = StatefulTopologyServingMode::serve;
       context.dataStrategy = DataStrategy::genesis;
-      verify(0, SubscriptionNature::none);
+      verify(1, SubscriptionNature::none);
       context.dataStrategy = DataStrategy::changelog;
       verify(1, SubscriptionNature::all);
     }

@@ -6524,6 +6524,10 @@ private:
   String lastIOFailure;
   Vector<String> controlPaths;
   Vector<MothershipProdigyClusterMachine> remoteMachines;
+  // A report poll closes its request-scoped SSH/Unix stream.  Remember the
+  // last authenticated control candidate for the next poll, while retaining
+  // the complete registered fallback set if that endpoint goes away.
+  uint32_t preferredRemoteMachineIndex = UINT32_MAX;
   String tunnelGatewayEndpoint;
   String tunnelGatewayAddress;
   MothershipTunnelGatewayTLSContext tunnelGatewayClientTLS;
@@ -6577,6 +6581,7 @@ private:
     sshTransportIOTimeoutMs = defaultSshTransportIOTimeoutMs;
     controlPaths.clear();
     remoteMachines.clear();
+    preferredRemoteMachineIndex = UINT32_MAX;
     tunnelGatewayEndpoint.clear();
     tunnelGatewayAddress.clear();
     tunnelGatewayClientTLS.clear();
@@ -6894,8 +6899,12 @@ private:
 
     for (const String& path : controlPaths)
     {
-      for (const MothershipProdigyClusterMachine& machine : remoteMachines)
+      for (uint32_t attempt = 0; attempt < remoteMachines.size(); ++attempt)
       {
+        const uint32_t index = preferredRemoteMachineIndex < remoteMachines.size()
+            ? (preferredRemoteMachineIndex + attempt) % uint32_t(remoteMachines.size())
+            : attempt;
+        const MothershipProdigyClusterMachine& machine = remoteMachines[index];
         String attemptFailure = {};
         basics_log("mothership control connect-attempt mode=%s target=%s ssh=%.*s:%u path=%.*s\n",
                    transportModeName(),
@@ -6908,6 +6917,7 @@ private:
         disconnectSSH();
         if (connectRemoteMachineUnixSocket(machine, path, &attemptFailure))
         {
+          preferredRemoteMachineIndex = index;
           return true;
         }
 
@@ -7441,6 +7451,11 @@ public:
   uint32_t unitTestLocalUnixConnectionAttempts(void) const
   {
     return unitTestLocalUnixConnectAttempts;
+  }
+
+  uint32_t unitTestPreferredRemoteMachineIndex(void) const
+  {
+    return preferredRemoteMachineIndex;
   }
 
   bool unitTestAdoptRemoteSshUnixTransportFD(int fd)
@@ -9372,6 +9387,50 @@ private:
     return destroyed;
   }
 
+  bool clearReleasedAdoptedVultrMachineTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String& failure)
+  {
+    failure.clear();
+    if (cluster.deploymentMode != MothershipClusterDeploymentMode::remote ||
+        cluster.provider != MothershipClusterProvider::vultr || cluster.clusterUUID == 0 ||
+        machine.source != MothershipClusterMachineSource::adopted ||
+        machine.backing != ClusterMachineBacking::cloud ||
+        machine.kind != MachineConfig::MachineKind::vm || machine.cloud.cloudID.empty())
+    {
+      failure.assign("provider membership tag cleanup requires an identified remote adopted Vultr VM"_ctv);
+      return false;
+    }
+
+    MothershipProviderCredential credential = {};
+    if (validateClusterProviderCredentialReference(cluster, failure, &credential) == false)
+    {
+      return false;
+    }
+    ProdigyRuntimeEnvironmentConfig runtimeEnvironment = {};
+    if (mothershipBuildClusterProvisioningRuntimeEnvironment(cluster, &credential, runtimeEnvironment, &failure) == false ||
+        runtimeEnvironment.kind != ProdigyEnvironmentKind::vultr)
+    {
+      if (failure.empty()) failure.assign("provider membership tag cleanup requires Vultr runtime environment"_ctv);
+      return false;
+    }
+
+    String clusterUUID = {};
+    clusterUUID.assignItoh(cluster.clusterUUID);
+    const String cloudID = machine.cloud.cloudID;
+    return mothershipRunProviderHostJob(
+        hostRuntime, runtimeEnvironment, MultiCurlClient::Clock::now() + std::chrono::minutes(2),
+        "exact adopted provider membership tag cleanup", failure,
+        [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+          completed = false;
+          if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+                provider.clearProdigyMachineTags(coro, clusterUUID, cloudID, jobFailure);
+              }))
+          {
+            co_await coro->suspendAtIndex(suspendIndex);
+          }
+          completed = jobFailure.empty();
+        });
+  }
+
   bool removeClusterDNSBindings(const MothershipProdigyCluster& cluster, uint32_t& removedDNSRecords, String& failure)
   {
     failure.clear();
@@ -9528,7 +9587,34 @@ private:
     }
     bool ok = prodigyRunBlockingSSHCommand(session, fd, command, nullptr, &failure, 120'000);
     mothershipCloseSSHSession(session, fd);
-    return ok;
+    if (ok == false)
+    {
+      return false;
+    }
+
+    // The cleanup command can lose its SSH connection during a guest reboot.
+    // Reconnect rather than treating that channel's zero exit status as a
+    // durable wipe receipt, then require the mode-specific absence proof.
+    session = nullptr;
+    fd = -1;
+    if (mothershipConnectSSHSession(machine, session, fd, &failure, &cluster.bootstrapSshKeyPackage, &cluster.bootstrapSshPrivateKeyPath) == false)
+    {
+      return false;
+    }
+    mothershipBuildProdigyRemovalPostconditionCommand(cluster, command);
+    String proof = {};
+    ok = prodigyRunBlockingSSHCommand(session, fd, command, &proof, &failure, 120'000);
+    mothershipCloseSSHSession(session, fd);
+    if (ok == false)
+    {
+      return false;
+    }
+    if (mothershipProdigyRemovalPostconditionProof(proof) == false)
+    {
+      failure.assign("remote prodigy removal postcondition proof was incomplete"_ctv);
+      return false;
+    }
+    return true;
   }
 
   bool removeClusterDNSBindingsOffline(const MothershipProdigyCluster& cluster, const MothershipOfflineDNSCleanupInventory& inventory, uint32_t& removed, String& failure)
@@ -9647,6 +9733,17 @@ private:
     {
       String localFailure = {};
       bool ok = mothership->stopAndWipeRemoteProdigyInstance(cluster, machine, localFailure);
+      if (failure != nullptr)
+      {
+        *failure = localFailure;
+      }
+      return ok;
+    }
+
+    bool clearReleasedAdoptedMachineProviderTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) override
+    {
+      String localFailure = {};
+      bool ok = mothership->clearReleasedAdoptedVultrMachineTags(cluster, machine, localFailure);
       if (failure != nullptr)
       {
         *failure = localFailure;
@@ -10790,6 +10887,37 @@ private:
       failure.append(detail);
       return false;
     }
+    // A mixed-fleet retry can follow a successful legacy local commit and
+    // a rejected reciprocal commit. The read-only query already describes its
+    // wire version even when no record is present. Resume only an exact,
+    // qualified V3 active authority. V3 cannot install a new V4 identity.
+    ProdigyCrossClusterMasqueGatewayAuthorityQuery query = {};
+    query.pairUUID = authority.pairUUID;
+    query.localMachineUUID = authority.localMachineUUID;
+    if (!requestTopicRoundTrip(MothershipTopic::pullCrossClusterMasqueGatewayAuthority, query, response, failure))
+      return false;
+    if (!response.success || response.localClusterUUID != cluster.clusterUUID)
+    {
+      failure.assign("gateway authority probe returned an unexpected cluster"_ctv);
+      return false;
+    }
+    if (response.authority.protocolVersion == 3)
+    {
+      CrossClusterMasqueGatewayAuthority legacy = authority;
+      legacy.protocolVersion = 3;
+      String expectedLegacy, observedLegacy;
+      if (authority.state == CrossClusterMasqueGatewayState::active && response.found && response.qualified &&
+          BitseryEngine::serialize(expectedLegacy, legacy) &&
+          BitseryEngine::serialize(observedLegacy, response.authority) && expectedLegacy == observedLegacy)
+        return true;
+      failure.assign("legacy Brain has no exact qualified gateway authority to resume"_ctv);
+      return false;
+    }
+    if (response.authority.protocolVersion != CrossClusterMasqueGatewayAuthority::version)
+    {
+      failure.assign("gateway authority probe returned an unsupported version"_ctv);
+      return false;
+    }
     if (!requestCrossClusterMasqueGatewayAuthorityRoundTrip(
             request, artifactBlob, response, failure))
     {
@@ -10817,9 +10945,6 @@ private:
     // the durable generation. A withdrawal also waits for the exact gateway's
     // terminal kill acknowledgement or authenticated absence before its slot is
     // reusable. This makes a resumed configure or withdrawal idempotent.
-    ProdigyCrossClusterMasqueGatewayAuthorityQuery query = {};
-    query.pairUUID = authority.pairUUID;
-    query.localMachineUUID = authority.localMachineUUID;
     const unsigned attempts = authority.state ==
         CrossClusterMasqueGatewayState::withdrawn ? 300 : 30;
     for (unsigned attempt = 0; attempt < attempts; ++attempt)
@@ -11055,10 +11180,10 @@ private:
     }
   }
 
-  void persistClusterRefreshSuccess(MothershipProdigyCluster& cluster)
+  void persistClusterRefreshSuccess(MothershipProdigyCluster& cluster, const ClusterTopology *observed)
   {
     cluster.lastRefreshMs = Time::now<TimeResolution::ms>();
-    cluster.lastRefreshFailure.clear();
+    mothershipApplyObservedClusterTopology(cluster, observed);
 
     String persistFailure;
     MothershipClusterRegistry clusterRegistry = openClusterRegistry();
@@ -11214,6 +11339,8 @@ private:
       }
     }
 
+  public:
+
     bool ensureCloudMachinesTaggedLocally(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, String *failure = nullptr)
     {
       if (failure)
@@ -11334,8 +11461,6 @@ private:
 
       return true;
     }
-
-  public:
 
     explicit ClusterCreateHooks(Mothership *mothership, MothershipTunnelGatewayAuth tunnelProviderGatewayAuth = {},
                                 String initialTestBundlePath = {}, String initialTestBundleSHA256 = {})
@@ -13261,14 +13386,7 @@ private:
 
     if (hasStoredClusterTarget)
     {
-      if (report.hasTopology)
-      {
-        persistClusterTopology(storedCluster, report.topology);
-      }
-      else
-      {
-        persistClusterRefreshSuccess(storedCluster);
-      }
+      persistClusterRefreshSuccess(storedCluster, report.hasTopology ? &report.topology : nullptr);
     }
 
     String stringified = {};
@@ -14226,6 +14344,29 @@ REMOTE_RUNTIME
         require(request.requiredStagingBytes!=0 && validateFreshRuntimeUpgradeAdmission(approved,admission,architecture,&cluster,
                   request,true,report,input,failure,RuntimeAdmissionValidation::executeCohortRecovery),
                 "recovery fresh typed upgrade admission failed");
+        // Upgrade admission authenticates the whole Brain cohort but does not
+        // carry each workload's topology.  Read each currently materialized
+        // stateful deployment through the normal identity owner before any
+        // recovery record or writer fence is admitted.
+        ClusterStatusReport workloads = {};
+        require(readManagedClusterStatus(cluster,workloads,failure) && workloads.hasTopology &&
+                    workloads.topology == currentTopology,
+                "recovery current workload topology observation is unavailable");
+        for (const ApplicationStatusReport& application : workloads.applicationReports)
+          for (const DeploymentStatusReport& deployment : application.deploymentReports)
+          {
+            if (!deployment.isStateful || deployment.nDeployed == 0) continue;
+            require(application.applicationID != 0 && deployment.versionID != 0 &&
+                        deployment.versionID < (uint64_t(1) << 48),
+                    "recovery current stateful deployment identity is invalid");
+            const uint64_t deploymentID = (uint64_t(application.applicationID) << 48) | deployment.versionID;
+            DeploymentIdentityReport identity = {};
+            require(readDeploymentIdentity(cluster,deploymentID,identity,failure) &&
+                        identity.applicationID == application.applicationID && identity.versionID == deployment.versionID &&
+                        identity.nShardGroups == deployment.nShardGroups &&
+                        prodigyRetainedRecoveryLiveStatefulTopologySupported(identity,&failure),
+                    "recovery retained bootstrap preflight rejected a live stateful deployment");
+          }
       };
       if (!recorded) {
         preflight();
@@ -17214,8 +17355,7 @@ REMOTE_RUNTIME
   {
     report = {};
     socket.close();
-    String targetName = cluster.name;
-    if (!configureControlTarget(targetName.c_str(), &failure) || !socket.ensureConnected()) return false;
+    if (!socket.configureCluster(cluster, &failure) || !socket.ensureConnected()) return false;
     Message::construct(socket.wBuffer, MothershipTopic::pullClusterReport);
     if (!socket.send()) { failure = socket.ioFailureDetail(); socket.close(); return false; }
     Message *response = socket.recvExpectedTopic(MothershipTopic::pullClusterReport, 1024);
@@ -18656,6 +18796,63 @@ LOCAL_RUNTIME
     return localRecoveryRuntimeObservation(cluster,target,record.request,observed,true,failure) && observed.beforeBootID==boot;
   }
 
+  // The normal three-boundary cold recovery intentionally retains the durable
+  // cluster and pair identities.  Gateway TLS/BGP material is ephemeral and
+  // is not part of a Brain snapshot, however.  Re-deliver it only through the
+  // existing registry/Vault and same-generation authority owners after the
+  // recovered cluster has proved its normal authority quorum.  The registry
+  // selects only active halves whose local cluster is this exact cohort.
+  bool restoreLocalRecoveryGatewayRuntime(const MothershipProdigyCluster& cluster, String& failure)
+  {
+    Vector<CrossClusterMasqueGatewayAuthority> gateways;
+    {
+      auto registry = openClusterRegistry();
+      if (!registry.loadLocalRecoveryGateways(cluster.clusterUUID, gateways, &failure)) return false;
+    }
+    // First restore every exact local authority.  A cold cohort can have lost
+    // all of its ephemeral gateway state: waiting for one connector's peer
+    // routing receipt here would otherwise prevent bootstrap delivery to a
+    // later local half that the peer needs in order to make progress.
+    for (const CrossClusterMasqueGatewayAuthority& authority : gateways)
+    {
+      ProdigyCrossClusterMasqueGatewayAuthorityResponse response = {};
+      if (!commitCrossClusterMasqueGatewayAuthority(cluster, authority, response, failure))
+      {
+        if (failure.empty()) failure.assign("local recovery gateway authority is pending qualified replay"_ctv);
+        return false;
+      }
+      const auto disposition = mothershipLocalRecoveryGatewayAuthorityDisposition(
+          cluster.clusterUUID, authority, response);
+      if (disposition != MothershipLocalRecoveryGatewayAuthorityDisposition::qualified)
+      {
+        if (failure.empty())
+        {
+          if (disposition == MothershipLocalRecoveryGatewayAuthorityDisposition::changed)
+            failure.assign("local recovery gateway authority changed"_ctv);
+          else failure.assign("local recovery gateway authority is pending qualified replay"_ctv);
+        }
+        return false;
+      }
+    }
+    // Keep the normal configure-pair ordering for each exact recorded scope,
+    // but use barriers between its bootstrap and routing stages.  This never
+    // derives a new pair, authority, or secret and still requires full BGP
+    // readiness for every recovered local half before phase 3 can complete.
+    if (!mothershipRunLocalRecoveryGatewayStage(gateways, [&](const auto& authority) {
+          return installCrossClusterPrivateBGPSecret(cluster, authority, failure);
+        })) return false;
+    if (!mothershipRunLocalRecoveryGatewayStage(gateways, [&](const auto& authority) {
+          return waitForCrossClusterMasqueGatewayReadiness(cluster, authority, failure, nullptr, nullptr, false);
+        })) return false;
+    if (!mothershipRunLocalRecoveryGatewayStage(gateways, [&](const auto& authority) {
+          return installCrossClusterPrivateBGPSecret(cluster, authority, failure);
+        })) return false;
+    if (!mothershipRunLocalRecoveryGatewayStage(gateways, [&](const auto& authority) {
+          return waitForCrossClusterMasqueGatewayReadiness(cluster, authority, failure);
+        })) return false;
+    return true;
+  }
+
   void runRecoverLocalClusterAuthority(int argc, char *argv[])
   {
     String failure = {};
@@ -18777,6 +18974,13 @@ LOCAL_RUNTIME
     }
     if (valid && record.phase == MothershipLocalAuthorityRecoveryPhase::recovered)
     {
+      if (!interruptedUpgrade && !restoreLocalRecoveryGatewayRuntime(cluster, failure))
+      {
+        basics_log("recoverLocalClusterAuthority success=0 pending=1 resumed=1 phase=%u operationUUID=%016llx%016llx clusterUUID=%016llx%016llx failure=gateway recovery pending: %s\n",
+          unsigned(record.phase), (unsigned long long)(operationUUID >> 64), (unsigned long long)operationUUID,
+          (unsigned long long)(cluster.clusterUUID >> 64), (unsigned long long)cluster.clusterUUID, failure.c_str());
+        exit(75);
+      }
       if(interruptedUpgrade) {
         for(uint32_t i=0;valid && i<targets.size();++i) {
           auto member=request.runtime.members[i];
@@ -18926,6 +19130,8 @@ LOCAL_RUNTIME
     ClusterStatusReport status = {};
     if (valid && !awaitLocalAuthorityRecoveryClusterHealth(
                      cluster, record, uint32_t(timeout), status, failure))
+    { valid = false; recoveryPending = true; }
+    if (valid && !interruptedUpgrade && !restoreLocalRecoveryGatewayRuntime(cluster, failure))
     { valid = false; recoveryPending = true; }
     if(valid && interruptedUpgrade && !localRecoveryRuntimeFreshAuthority(cluster,request,repairBundle,true,failure)) {
       valid=false;recoveryPending=true;
@@ -30653,6 +30859,66 @@ LOCAL_RUNTIME
     if (!valid) exit(EXIT_FAILURE);
   }
 
+  bool withdrawActiveCrossClusterPrivateBGPSecret(const MothershipProdigyCluster& cluster,
+                                               CrossClusterMasqueGatewayAuthority& authority, String& failure)
+  {
+      if (!withdrawCrossClusterPrivateBGPSecret(cluster, authority, failure))
+      {
+        // An interrupted earlier withdrawal can leave this Brain with its
+        // qualified tombstone while the controller still owns the immediate
+        // active successor.  Replaying that exact successor is safe only
+        // after an authenticated query proves the predecessor relationship;
+        // commitCrossClusterMasqueGatewayAuthority still verifies the active
+        // pair enrollment at the Brain before it changes anything.
+        const String withdrawalFailure = failure;
+        String recoveryFailure = {};
+        ProdigyCrossClusterMasqueGatewayAuthorityQuery query = {};
+        query.pairUUID = authority.pairUUID;
+        query.localMachineUUID = authority.localMachineUUID;
+        ProdigyCrossClusterMasqueGatewayAuthorityResponse observed = {};
+        String clusterName = cluster.name;
+        bool recovered = configureControlTarget(clusterName.c_str(), &recoveryFailure) &&
+            requestTopicRoundTrip(MothershipTopic::pullCrossClusterMasqueGatewayAuthority, query, observed, recoveryFailure);
+        if (recovered && !observed.success && recoveryFailure.empty())
+          recoveryFailure = observed.failure;
+        const bool exactPredecessor = recovered && observed.success && observed.found && observed.qualified &&
+            observed.localClusterUUID == cluster.clusterUUID &&
+            observed.authority.state == CrossClusterMasqueGatewayState::withdrawn &&
+            observed.authority.pairUUID == authority.pairUUID &&
+            observed.authority.pairOperationUUID == authority.pairOperationUUID &&
+            observed.authority.localClusterUUID == authority.localClusterUUID &&
+            observed.authority.peerClusterUUID == authority.peerClusterUUID &&
+            observed.authority.localMachineUUID == authority.localMachineUUID &&
+            observed.authority.peerMachineUUID == authority.peerMachineUUID &&
+            observed.authority.generation != UINT64_MAX && authority.generation == observed.authority.generation + 1 &&
+            observed.authority.pairAuthorityGeneration == authority.pairAuthorityGeneration &&
+            observed.authority.keyGeneration == authority.keyGeneration &&
+            prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(observed.authority, authority);
+        if (!exactPredecessor)
+        {
+          if (recoveryFailure.empty()) recoveryFailure.assign("current Brain authority is not the qualified exact withdrawn predecessor"_ctv);
+          failure.assign("cross-cluster MASQUE gateway withdrawal private BGP stage failed: "_ctv);
+          failure.append(withdrawalFailure); failure.append("; stale tombstone recovery query rejected: "_ctv); failure.append(recoveryFailure);
+          return false;
+        }
+        ProdigyCrossClusterMasqueGatewayAuthorityResponse replay = {};
+        if (!commitCrossClusterMasqueGatewayAuthority(cluster, authority, replay, recoveryFailure))
+        {
+          failure.assign("cross-cluster MASQUE gateway withdrawal private BGP stage failed: "_ctv);
+          failure.append(withdrawalFailure); failure.append("; stale tombstone recovery active replay failed: "_ctv); failure.append(recoveryFailure);
+          return false;
+        }
+        if (!withdrawCrossClusterPrivateBGPSecret(cluster, authority, recoveryFailure))
+        {
+          failure.assign("cross-cluster MASQUE gateway withdrawal private BGP stage failed: "_ctv);
+          failure.append(withdrawalFailure); failure.append("; stale tombstone recovery withdrawal retry failed: "_ctv); failure.append(recoveryFailure);
+          return false;
+        }
+      }
+    failure.clear();
+    return true;
+  }
+
   void runCrossClusterMasqueGateway(int argc, char *argv[])
   {
     String action = {}, failure = {};
@@ -30688,6 +30954,7 @@ LOCAL_RUNTIME
       const bool hasSlots = argc == 16 || argc == 17;
       const bool hasArtifactBlob = argc == 14 || argc == 17;
       valid = argc == 13 || argc == 14 || hasSlots;
+      if (!valid) failure.snprintf<"configurePair argument-count rejected argc={}"_ctv>(argc);
       uint128_t pairOperationUUID = 0;
       uint64_t parsed = 0;
       if (valid && hasSlots)
@@ -30695,9 +30962,11 @@ LOCAL_RUNTIME
         valid = String(argv[argc - 3]) == "--slots"_ctv &&
             parseSlot(argv[argc - 2], authority.gatewaySlot) &&
             parseSlot(argv[argc - 1], authority.tunnelSlot);
+        if (!valid) failure.assign("configurePair slots rejected: require --slots with canonical gateway and tunnel slots 0..2"_ctv);
       }
       if (valid) valid = parseUUID(argv[1], pairOperationUUID) && parseUUID(argv[2], authority.localMachineUUID) &&
           parseUUID(argv[3], authority.peerMachineUUID);
+      if (!valid && failure.empty()) failure.assign("configurePair requires nonzero canonical pair-operation, local-machine, and peer-machine UUIDs"_ctv);
       if (valid && String(argv[4]) == "listener"_ctv)
         authority.localRole = CrossClusterMasqueGatewayRole::listener;
       else if (valid && String(argv[4]) == "connector"_ctv)
@@ -30740,8 +31009,9 @@ LOCAL_RUNTIME
           }
         }
         if (valid) {
-          valid = queryClusterPairEnrollment(first, pairOperationUUID, firstEnrollment, failure) &&
-              queryClusterPairEnrollment(second, pairOperationUUID, secondEnrollment, failure) &&
+          const bool firstQuery = queryClusterPairEnrollment(first, pairOperationUUID, firstEnrollment, failure);
+          const bool secondQuery = firstQuery && queryClusterPairEnrollment(second, pairOperationUUID, secondEnrollment, failure);
+          valid = firstQuery && secondQuery &&
               firstEnrollment.found && firstEnrollment.qualified && secondEnrollment.found && secondEnrollment.qualified &&
               firstEnrollment.enrollment.state == ProdigyClusterPairEnrollmentState::active &&
               secondEnrollment.enrollment.state == ProdigyClusterPairEnrollmentState::active &&
@@ -30750,6 +31020,25 @@ LOCAL_RUNTIME
               secondEnrollment.enrollment.operationUUID == pairOperationUUID &&
               firstEnrollment.enrollment.rootGeneration == secondEnrollment.enrollment.rootGeneration &&
               firstEnrollment.enrollment.agreedKeyEpoch == secondEnrollment.enrollment.agreedKeyEpoch;
+          if (!valid && failure.empty()) {
+            String operation, firstPair, firstOperation, secondPair, secondOperation, intentPair;
+            operation.assignItoh(pairOperationUUID);
+            firstPair.assignItoh(firstEnrollment.enrollment.pairUUID);
+            firstOperation.assignItoh(firstEnrollment.enrollment.operationUUID);
+            secondPair.assignItoh(secondEnrollment.enrollment.pairUUID);
+            secondOperation.assignItoh(secondEnrollment.enrollment.operationUUID);
+            intentPair.assignItoh(intent.pairUUID);
+            char diagnostic[1024];
+            std::snprintf(diagnostic, sizeof(diagnostic),
+                "configurePair qualification rejected operation=%s first(found=%u qualified=%u state=%u pair=%s operation=%s generation=%llu keyEpoch=%llu) "
+                "second(found=%u qualified=%u state=%u pair=%s operation=%s generation=%llu keyEpoch=%llu) intent(pair=%s firstQualified=%u secondQualified=%u)",
+                operation.c_str(), unsigned(firstEnrollment.found), unsigned(firstEnrollment.qualified), unsigned(firstEnrollment.enrollment.state),
+                firstPair.c_str(), firstOperation.c_str(), (unsigned long long)firstEnrollment.enrollment.rootGeneration, (unsigned long long)firstEnrollment.enrollment.agreedKeyEpoch,
+                unsigned(secondEnrollment.found), unsigned(secondEnrollment.qualified), unsigned(secondEnrollment.enrollment.state),
+                secondPair.c_str(), secondOperation.c_str(), (unsigned long long)secondEnrollment.enrollment.rootGeneration, (unsigned long long)secondEnrollment.enrollment.agreedKeyEpoch,
+                intentPair.c_str(), unsigned(intent.firstQualified), unsigned(intent.secondQualified));
+            failure.assign(diagnostic);
+          }
         }
         if (valid) {
           const auto hasMachine = [](const MothershipProdigyCluster& cluster, uint128_t machineUUID) {
@@ -30869,7 +31158,7 @@ LOCAL_RUNTIME
         // The Neuron's receipt means its private BGPHub peer, fallback and
         // credential cache are gone. Only then persist this half's vault ACK
         // and advance the durable authority to withdrawn.
-        valid = withdrawCrossClusterPrivateBGPSecret(localCluster, recorded, failure);
+        valid = withdrawActiveCrossClusterPrivateBGPSecret(localCluster, recorded, failure);
         if (valid) {
           MothershipClusterRegistry registry = openClusterRegistry();
           valid = registry.withdrawCrossClusterMasqueGateway(pairUUID, localMachineUUID, generation, recorded, &failure);
@@ -32317,6 +32606,52 @@ LOCAL_RUNTIME
     printManagedCluster(stored);
   }
 
+  void runReconcileAdoptedVultrMachineTags(int argc, char *argv[])
+  {
+    String identity = {};
+    uint128_t clusterUUID = 0;
+    if (argc == 1) identity.assign(argv[0]);
+    if (!prodigyParseCanonicalHex128(identity, clusterUUID) || clusterUUID == 0)
+    {
+      basics_log("usage: reconcileAdoptedVultrMachineTags [exact cluster UUID]\n");
+      exit(EXIT_FAILURE);
+    }
+
+    String failure = {};
+    MothershipProdigyCluster cluster = {};
+    MothershipClusterRegistry registry = openClusterRegistry();
+    MothershipClusterRegistry::BGPOriginPolicyLock registryLock = {};
+    if (!registry.lockBGPOriginPolicy(registryLock, &failure) ||
+        !registry.getClusterByIdentity(identity, cluster, &failure))
+    {
+      basics_log("reconcileAdoptedVultrMachineTags success=0 failure=%s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    if (cluster.clusterUUID != clusterUUID || cluster.provider != MothershipClusterProvider::vultr)
+    {
+      basics_log("reconcileAdoptedVultrMachineTags success=0 failure=expected registered Vultr cluster\n");
+      exit(EXIT_FAILURE);
+    }
+
+    Vector<ClusterMachine> machines = {};
+    for (const MothershipProdigyClusterMachine& registered : cluster.machines)
+    {
+      if (registered.source != MothershipClusterMachineSource::adopted || registered.backing != ClusterMachineBacking::cloud)
+        continue;
+      ClusterMachine machine = {};
+      mothershipFillAdoptedClusterMachine(registered, machine);
+      machines.push_back(std::move(machine));
+    }
+    ClusterCreateHooks hooks(this);
+    if (!hooks.ensureCloudMachinesTaggedLocally(cluster, machines, &failure))
+    {
+      basics_log("reconcileAdoptedVultrMachineTags success=0 failure=%s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("reconcileAdoptedVultrMachineTags success=1 cluster=%s verifiedMachines=%llu\n",
+               identity.c_str(), static_cast<unsigned long long>(machines.size()));
+  }
+
   void runResumeClusterCreation(int argc, char *argv[])
   {
     if (argc != 2 || std::strlen(argv[0]) != 34 || std::strncmp(argv[0], "0x", 2) != 0)
@@ -32375,7 +32710,7 @@ LOCAL_RUNTIME
           !((argv[1][i] >= '0' && argv[1][i] <= '9') || (argv[1][i] >= 'a' && argv[1][i] <= 'f')))
       { basics_log("resumeClusterCreation invalid seed cloud UUID\n"); exit(EXIT_FAILURE); }
     if (!prodigyParseCanonicalHex128(identity, requestedUUID) || !found ||
-        !mothershipCanResumeVultrSeedCreation(cluster, requestedUUID))
+        !mothershipCanResumeVultrSeedCreation(cluster, requestedUUID, String(argv[1])))
     { basics_log("resumeClusterCreation success=0 failure=cluster is not an eligible incomplete Vultr creation\n"); exit(EXIT_FAILURE); }
     MothershipProviderCredential credential = {}, dnsCredential = {};
     if (!validateClusterProviderCredentialReference(cluster, failure, &credential) ||
@@ -33087,7 +33422,27 @@ LOCAL_RUNTIME
         (freshPlan.inputSHA256 != admission.plannerInputSHA256 ||
          report.authorityGeneration != admission.authorityGeneration || report.masterUUID != admission.masterUUID ||
          report.masterBootNs != admission.masterBootNs || semanticSHA256 != admission.semanticObservationSHA256))
+    {
+      String plannedMaster = {}, observedMaster = {}, plannedCluster = {}, observedCluster = {};
+      String plannedInput = admission.plannerInputSHA256, plannedSemantic = admission.semanticObservationSHA256;
+      plannedMaster.assignItoh(admission.masterUUID); observedMaster.assignItoh(report.masterUUID);
+      plannedCluster.assignItoh(admission.clusterUUID); observedCluster.assignItoh(report.clusterUUID);
+      basics_log("updateProdigy admission-stale planned cluster=%s authority=%llu master=%s boot=%lld input=%s semantic=%s observed cluster=%s authority=%llu master=%s boot=%lld input=%s semantic=%s peers=",
+                 plannedCluster.c_str(), (unsigned long long)admission.authorityGeneration, plannedMaster.c_str(),
+                 (long long)admission.masterBootNs, plannedInput.c_str(), plannedSemantic.c_str(),
+                 observedCluster.c_str(), (unsigned long long)report.authorityGeneration, observedMaster.c_str(),
+                 (long long)report.masterBootNs, freshPlan.inputSHA256.c_str(), semanticSHA256.c_str());
+      for (const auto& peer : report.peers)
+      {
+        String brain = {}, machine = {};
+        brain.assignItoh(peer.brainUUID); machine.assignItoh(peer.machineUUID);
+        basics_log("[%s,%s,%llu,%llu]", brain.c_str(), machine.c_str(),
+                   (unsigned long long)peer.authorityGeneration,
+                   (unsigned long long)peer.requesterTransportGeneration);
+      }
+      basics_log("\n");
       failure.assign("fresh report or plan no longer matches the durable admission; re-plan required"_ctv);
+    }
     if (!failure.empty())
     {
       return false;
@@ -39262,6 +39617,7 @@ public:
         {"pullRoutableSubnets",             &Mothership::runPullRoutableSubnets            },
         {"rearmRetainedStatefulDeployment", &Mothership::runRearmRetainedStatefulDeployment},
         {"recommendClusterForApplications", &Mothership::runRecommendClusterForApplications},
+        {"reconcileAdoptedVultrMachineTags", &Mothership::runReconcileAdoptedVultrMachineTags},
         {"reconcileGlobalSingleWriter",                 &Mothership::runReconcileGlobalSingleWriter                 },
         {"recoverLocalClusterAuthority",    &Mothership::runRecoverLocalClusterAuthority   },
         {"recoverMaterializedStatefulDeployment", &Mothership::runRecoverMaterializedStatefulDeployment },
@@ -39411,6 +39767,7 @@ int main(int argc, char *argv[])
     message.append("\tenables complete DNS credential and ACME configuration exactly once on an existing unconfigured cluster through the durable configure acknowledgement; it does not restart or recreate machines\n");
     message.append("rotateClusterDNSCredential [name|clusterUUID] [expected old credential] [new credential] [--check]\n");
     message.append("\trotates only a complete cluster DNS credential reference through the configure acknowledgement and durable exact-old CAS; it does not restart or recreate machines\n");
+    message.append("reconcileAdoptedVultrMachineTags [exact cluster UUID]\n");
     message.append("resumeClusterCreation [exact 0x cluster UUID] [expected seed cloud UUID|approved test bundle.zst]\n");
     message.append("printClusters\n");
     message.append("\tlists all managed Prodigy cluster records with their clusterUUIDs\n");

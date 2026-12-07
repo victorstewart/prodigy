@@ -1474,10 +1474,17 @@ public:
   NeuronContainerMetricPolicy lastLaunchedContainerMetricPolicyForTest = {};
   uint128_t lastLaunchedContainerReplaceUUIDForTest = 0;
   bool interceptContainerLaunchForTest = false;
+  std::vector<std::unique_ptr<Container>> retainedGatewayContainersForTest = {};
 
   TestNeuron()
   {
     iaas = &localIaaS;
+  }
+
+  ~TestNeuron()
+  {
+    for (const auto& container : retainedGatewayContainersForTest)
+      if (container) containers.erase(container->plan.uuid);
   }
 
   void setInstalledBundleDigestForTest(const String& digest, bool ready = true)
@@ -1540,7 +1547,43 @@ public:
     for (const auto& runtime : crossClusterMasqueGatewayRuntimes)
       if (runtime.authority.pairUUID != 0)
         observed.push_back(runtime.authority);
+    std::sort(observed.begin(), observed.end(),
+              [](const auto& left, const auto& right) {
+                return left.pairUUID < right.pairUUID;
+              });
     return prodigyCrossClusterMasqueGatewayAuthoritiesEqual(observed, expected);
+  }
+
+  bool retainProjectedGatewayProcessForTest(uint128_t pairUUID,
+                                            const ContainerPlan& plan,
+                                            pid_t pid)
+  {
+    auto *runtime = crossClusterMasqueGatewayRuntimeForPair(pairUUID);
+    if (runtime == nullptr || plan.uuid == 0 || pid <= 0 ||
+        plan.system.gatewayPairUUID != pairUUID) return false;
+    auto container = std::make_unique<Container>();
+    container->plan = plan;
+    container->pid = pid;
+    runtime->systemContainerUUID = plan.uuid;
+    // Model an already-running retained process without asking the unit
+    // fixture to program its real Switchboard wormholes. The authority
+    // snapshot still owns this runtime/container binding and an absent pair
+    // must clear it before any private BGP restoration could occur.
+    runtime->systemPlanAdmitted = false;
+    containers.insert_or_assign(plan.uuid, container.get());
+    retainedGatewayContainersForTest.push_back(std::move(container));
+    return true;
+  }
+
+  bool retainedProjectedGatewayProcessForTest(uint128_t pairUUID,
+                                               uint128_t containerUUID,
+                                               pid_t pid)
+  {
+    const auto *runtime = crossClusterMasqueGatewayRuntimeForPair(pairUUID);
+    const auto found = containers.find(containerUUID);
+    return runtime != nullptr && runtime->systemContainerUUID == containerUUID &&
+        !runtime->systemPlanAdmitted && found != containers.end() && found->second != nullptr &&
+        found->second->pid == pid;
   }
 
   bool installCrossClusterPrivateBGPSecretForTest(ProdigyPairPrivateBGPSecretDeliveryResponse& response)
@@ -4101,6 +4144,259 @@ static void testGlobalSingleWriterEndpointReservations(TestSuite& suite)
   suite.expect(machine.containerFragmentAvailable(fragment,brain.globalSingleWriterMemberships(),17),
       "retired_fragment_becomes_available_only_after_projection_and_physical_ownership_end");
   brain.machines.erase(&machine); thisBrain=previousBrain;
+}
+
+static void testGlobalSingleWriterStateUploadReplayUsesBrainMembership(TestSuite& suite)
+{
+  ScopedRing ring;
+  TestBrain brain = {};
+  BrainBase *previousBrain = thisBrain;
+  brain.brainConfig.clusterUUID = 17;
+  brain.brainConfig.datacenterFragment = 7;
+
+  Machine machine = {};
+  machine.uuid = 99;
+  machine.fragment = 0x12345;
+  machine.state = MachineState::healthy;
+  machine.runtimeReady = true;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, 10);
+  deployment.plan.config.versionID = 2026114201;
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::globalSingleWriter;
+  deployment.plan.stateful.neverShard = true;
+  deployment.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(10, 1);
+  deployment.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(10, 2);
+  deployment.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(10, 3);
+  deployment.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(10, 4);
+  deployment.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(10, 5);
+  // This is the cold-recovery window from the live Truth incident: retained
+  // global-writer containers exist while scheduler-derived targets and shards
+  // have not yet been reconstructed.
+  deployment.nShardGroups = 0;
+
+  GlobalSingleWriterMembershipProjection membership = {};
+  membership.protocolVersion = GlobalSingleWriterMembershipProjection::version;
+  membership.membershipUUID = 100;
+  membership.operationUUID = 101;
+  membership.localClusterUUID = brain.brainConfig.clusterUUID;
+  membership.deploymentID = deployment.plan.config.deploymentID();
+  membership.generation = membership.expectedCommittedConfigIndex = 1;
+  membership.genesisMemberIDs = {1, 2, 3};
+  membership.highestAllocatedMemberID = 3;
+  for (uint64_t memberID = 1; memberID <= 3; ++memberID)
+  {
+    GlobalSingleWriterMember member = {};
+    member.memberID = memberID;
+    member.clusterUUID = membership.localClusterUUID;
+    member.containerUUID = 200 + memberID;
+    member.privateIPv6 = IPAddress(MeshNode::addressForFragment(
+        container_network_subnet6, brain.brainConfig.datacenterFragment, machine.fragment, uint8_t(80 + memberID)));
+    membership.members.push_back(member);
+  }
+  suite.require(prodigyGlobalSingleWriterCommittedConfigDigest(
+                    membership.membershipUUID, membership.deploymentID, membership.expectedCommittedConfigIndex,
+                    membership.members, membership.expectedCommittedConfigSHA256) &&
+                    prodigyGlobalSingleWriterMembershipProjectionValid(membership),
+                "truth_replay_fixture_has_durable_global_membership");
+  brain.masterAuthorityRuntimeState.globalSingleWriterMembershipProjections.push_back(membership);
+
+  ContainerView truth = {};
+  truth.uuid = membership.members.front().containerUUID;
+  truth.deploymentID = membership.deploymentID;
+  truth.applicationID = deployment.plan.config.applicationID;
+  truth.machine = &machine;
+  truth.fragment = membership.members.front().privateIPv6.v6[15];
+  truth.isStateful = true;
+  truth.state = ContainerState::scheduled;
+  truth.globalSingleWriterMemberID = membership.members.front().memberID;
+  truth.explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, 10, 0);
+  truth.subscriptions.insert_or_assign(
+      truth.explicitStatefulMeshRoles.sibling,
+      Subscription(truth.explicitStatefulMeshRoles.sibling, ContainerState::scheduled,
+                   ContainerState::destroying, SubscriptionNature::all));
+  deployment.containers.insert(&truth);
+  machine.containersByDeploymentID.insert(membership.deploymentID, &truth);
+  brain.containers.insert_or_assign(truth.uuid, &truth);
+  brain.deployments.insert_or_assign(membership.deploymentID, &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+
+  // The normal scheduling context is absent when a replacement master asks a
+  // live Neuron for its next stateUpload. The raw ContainerView generator then
+  // has no authority source; the Brain-owned replay must supply it explicitly.
+  thisBrain = nullptr;
+  const ContainerPlan unbound = truth.generatePlan(deployment.plan, deployment.nShardGroups);
+  NeuronContainerBootstrap unboundBootstrap = {};
+  unboundBootstrap.plan = unbound;
+  String bytes = {};
+  BitseryEngine::serialize(bytes, unboundBootstrap);
+  NeuronContainerBootstrap decoded = {};
+  suite.expect(!BitseryEngine::deserializeSafe(bytes, decoded),
+               "truth_replay_without_brain_membership_is_rejected_by_bootstrap_codec");
+
+  Vector<String> replay = {};
+  String failure = {};
+  const bool accepted = brain.collectNeuronStateUploadBootstraps(&machine, replay, &failure) && replay.size() == 1 &&
+      BitseryEngine::deserializeSafe(replay.front(), decoded);
+  suite.expect(accepted && decoded.plan.globalSingleWriterMembership.membershipUUID == membership.membershipUUID &&
+                   decoded.plan.nShardGroups == 1 &&
+                   prodigyGlobalSingleWriterLocalMember(decoded.plan.globalSingleWriterMembership,
+                                                        membership.deploymentID, truth.uuid),
+               "truth_replay_uses_brain_owned_global_membership_without_scheduler_context");
+
+  thisBrain = previousBrain;
+  brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+  brain.deployments.erase(membership.deploymentID);
+  brain.containers.erase(truth.uuid);
+  machine.containersByDeploymentID.erase(membership.deploymentID);
+  deployment.containers.erase(&truth);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+}
+
+static void testGlobalSingleWriterExistingPlacementReplaysSiblingRuntime(TestSuite& suite)
+{
+  ScopedRing ring;
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  Mesh mesh = {};
+  brain.iaas = &iaas;
+  brain.mesh = &mesh;
+  brain.weAreMaster = brain.ignited = true;
+  brain.brainConfig.clusterUUID = 0x711;
+  brain.brainConfig.datacenterFragment = 7;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Machine machine = {};
+  machine.uuid = 0x712;
+  machine.fragment = 0x12345;
+  machine.state = MachineState::healthy;
+  machine.runtimeReady = true;
+  machine.neuron.machine = &machine;
+  machine.neuron.connected = true;
+  machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = 9;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, 61);
+  deployment.plan.config.versionID = 1;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::globalSingleWriter;
+  deployment.plan.stateful.neverShard = true;
+  deployment.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(61, 1);
+  deployment.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(61, 2);
+  deployment.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(61, 3);
+  deployment.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(61, 4);
+  deployment.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(61, 5);
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 1;
+  deployment.nTargetBase = deployment.nDeployedBase = deployment.nHealthyBase = 3;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+
+  GlobalSingleWriterMembershipProjection group = {};
+  group.protocolVersion = GlobalSingleWriterMembershipProjection::version;
+  group.membershipUUID = 0x713;
+  group.operationUUID = 0x714;
+  group.localClusterUUID = brain.brainConfig.clusterUUID;
+  group.deploymentID = deployment.plan.config.deploymentID();
+  group.generation = group.expectedCommittedConfigIndex = 1;
+  group.genesisMemberIDs = {1, 2, 3};
+  group.highestAllocatedMemberID = 3;
+  for (uint64_t memberID = 1; memberID <= 3; ++memberID)
+  {
+    GlobalSingleWriterMember member = {};
+    member.memberID = memberID;
+    member.clusterUUID = group.localClusterUUID;
+    member.containerUUID = 0x720 + memberID;
+    member.privateIPv6 = IPAddress(MeshNode::addressForFragment(
+        container_network_subnet6, brain.brainConfig.datacenterFragment,
+        machine.fragment, uint8_t(80 + memberID)));
+    group.members.push_back(member);
+  }
+  suite.require(prodigyGlobalSingleWriterCommittedConfigDigest(
+                    group.membershipUUID, group.deploymentID, group.expectedCommittedConfigIndex,
+                    group.members, group.expectedCommittedConfigSHA256) &&
+                    prodigyGlobalSingleWriterMembershipProjectionValid(group),
+                "global_existing_placement_fixture_has_durable_membership");
+  brain.masterAuthorityRuntimeState.globalSingleWriterMembershipProjections.push_back(group);
+
+  const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, 61, 0);
+  std::array<ContainerView, 3> containers = {};
+  for (size_t index = 0; index < containers.size(); ++index)
+  {
+    auto &container = containers[index];
+    const auto &member = group.members[index];
+    container.uuid = member.containerUUID;
+    container.deploymentID = group.deploymentID;
+    container.applicationID = deployment.plan.config.applicationID;
+    container.machine = &machine;
+    container.fragment = member.privateIPv6.v6[15];
+    container.isStateful = true;
+    container.shardGroup = 0;
+    container.state = ContainerState::healthy;
+    container.runtimeReady = true;
+    container.globalSingleWriterMemberID = member.memberID;
+    std::memcpy(&container.meshAddress, member.privateIPv6.v6, sizeof(container.meshAddress));
+    container.addresses.emplace_back(container.meshAddress, uint8_t(128));
+    container.explicitStatefulMeshRoles = roles;
+    container.subscriptions.insert_or_assign(
+        roles.sibling, Subscription(roles.sibling, ContainerState::scheduled,
+                                    ContainerState::destroying, SubscriptionNature::all));
+    container.advertisements.insert_or_assign(
+        roles.sibling, Advertisement(roles.sibling, ContainerState::scheduled,
+                                      ContainerState::destroying, uint16_t(9300 + index)));
+    deployment.containers.insert(&container);
+    deployment.containersByShardGroup.insert(0, &container);
+    brain.containers.insert_or_assign(container.uuid, &container);
+    machine.upsertContainerIndexEntry(container.deploymentID, &container);
+  }
+  mesh.advertise(roles.sibling, &containers[0], 9300, false);
+  mesh.advertise(roles.sibling, &containers[1], 9301, false);
+  mesh.advertise(roles.sibling, &containers[2], 9302, false);
+  mesh.subscribe(roles.sibling, &containers[0], SubscriptionNature::all, false);
+  mesh.subscribe(roles.sibling, &containers[1], SubscriptionNature::all, false);
+  mesh.subscribe(roles.sibling, &containers[2], SubscriptionNature::all, false);
+  machine.neuron.wBuffer.clear();
+
+  suite.expect(deployment.reconcileGlobalSingleWriterPlacement(group),
+               "global_existing_placement_accepts_exact_current_members");
+  uint32_t replayFrames = 0;
+  forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) {
+    if (NeuronTopic(message->topic) == NeuronTopic::subscriptionPairing ||
+        NeuronTopic(message->topic) == NeuronTopic::advertisementPairing)
+      ++replayFrames;
+  });
+  suite.expect(replayFrames > 0,
+               "global_existing_placement_replays_live_sibling_pairings_after_cold_runtime_loss");
+  suite.expect(brain.containers.size() == containers.size() && deployment.containers.size() == containers.size() &&
+                   deployment.toSchedule.empty() && deployment.nDeployedBase == 3,
+               "global_existing_placement_replay_does_not_duplicate_or_reschedule_materialized_members");
+
+  machine.neuron.wBuffer.clear();
+  suite.expect(deployment.reconcileGlobalSingleWriterPlacement(group),
+               "global_existing_placement_retry_remains_admitted");
+  suite.expect(brain.containers.size() == containers.size() && deployment.containers.size() == containers.size() &&
+                   deployment.toSchedule.empty() && deployment.nDeployedBase == 3,
+               "global_existing_placement_retry_remains_non_materializing");
+
+  for (auto &container : containers)
+  {
+    machine.removeContainerIndexEntry(container.deploymentID, &container);
+    brain.containers.erase(container.uuid);
+    deployment.containersByShardGroup.eraseEntry(container.shardGroup, &container);
+    deployment.containers.erase(&container);
+  }
+  brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+  thisBrain = previousBrain;
 }
 
 static void testMalformedWriterModeRejectedBeforeAdmission(TestSuite& suite)
@@ -9532,6 +9828,8 @@ static void testCrossClusterMasqueGatewayLifecycleOnSharedHost(TestSuite& suite)
   ProdigyCrossClusterMasqueGatewayAuthorityResponse earlyThirdResponse = {};
   suite.expect(withdrawalKills == 1 && prematureLaunches == 0 &&
                    pendingWithdrawal.found && !pendingWithdrawal.qualified &&
+                   brain.desiredCrossClusterMasqueGatewayAuthority(
+                       first.pairUUID, host.uuid) == nullptr &&
                    !brain.commitCrossClusterMasqueGatewayAuthority(
                        earlyThirdRequest, artifact, earlyThirdResponse) &&
                    earlyThirdResponse.failure ==
@@ -9609,11 +9907,11 @@ static void testCrossClusterMasqueGatewayLifecycleOnSharedHost(TestSuite& suite)
                        prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond,
                "cross_cluster_masque_gateway_launches_reassigned_survivor_and_new_pair_after_all_acks");
 
-  // A promoted Brain can retain both active gateway processes before it has
-  // accepted their full inventory. In that interval the durable withdrawn
-  // history remains conservatively effective, so the atomic projection is an
-  // empty withdrawal. Inventory acceptance must re-project the two live
-  // authorities even though both processes are already dispatched.
+  // A promoted Brain can retain two active gateway processes before it has
+  // accepted their full inventory. A durable withdrawn history makes its
+  // machine-local selection overfull. The Brain must send exactly the active
+  // subset: that fences an old running withdrawn pair without withdrawing the
+  // two current pairs.
   const Vector<CrossClusterMasqueGatewayAuthority> liveAuthorities = {
       second, third};
   suite.require(brain.crossClusterMasqueGatewayBrainRuntimes.size() == 2 &&
@@ -9645,12 +9943,42 @@ static void testCrossClusterMasqueGatewayLifecycleOnSharedHost(TestSuite& suite)
   TestNeuron projected = {};
   projected.configureGatewayIdentityForTest(
       host.uuid, brain.brainConfig.clusterUUID);
-  suite.require(beforeInventorySnapshots == 1 &&
-                    beforeInventoryProjection.empty() &&
-                    projected.reconcileCrossClusterMasqueGatewayProjectionForTest(
-                        beforeInventoryProjection) &&
-                    projected.crossClusterMasqueGatewayProjectionMatchesForTest({}),
-                "cross_cluster_masque_gateway_pre_inventory_projection_withdraws_overfull_history");
+  CrossClusterMasqueGatewayAuthority priorFirst = first;
+  priorFirst.generation = 2;
+  const bool hadOldRetainedPair =
+      projected.reconcileCrossClusterMasqueGatewayProjectionForTest(
+          {priorFirst, second}) &&
+      projected.retainProjectedGatewayProcessForTest(
+                        priorFirst.pairUUID, replacements[0], 4240) &&
+      projected.retainProjectedGatewayProcessForTest(
+                        second.pairUUID, terminalPlans[0], 4241);
+  const bool sentActiveSubset = beforeInventorySnapshots == 1 &&
+      prodigyCrossClusterMasqueGatewayAuthoritiesEqual(
+          beforeInventoryProjection, liveAuthorities);
+  const bool installedActiveSubset =
+      projected.reconcileCrossClusterMasqueGatewayProjectionForTest(
+          beforeInventoryProjection);
+  const bool activeSubsetMatches =
+      projected.crossClusterMasqueGatewayProjectionMatchesForTest(
+          liveAuthorities);
+  const bool acceptedActiveSubset = installedActiveSubset && activeSubsetMatches;
+  const bool withdrewOldPair =
+      !projected.retainedProjectedGatewayProcessForTest(
+          priorFirst.pairUUID, replacements[0].uuid, 4240) &&
+      projected.retainedProjectedGatewayProcessForTest(
+          second.pairUUID, terminalPlans[0].uuid, 4241);
+  suite.expect(hadOldRetainedPair,
+               "cross_cluster_masque_gateway_pre_inventory_models_retained_withdrawn_pair");
+  suite.expect(sentActiveSubset,
+               "cross_cluster_masque_gateway_pre_inventory_projects_exact_active_subset");
+  suite.expect(installedActiveSubset,
+               "cross_cluster_masque_gateway_pre_inventory_installs_active_subset");
+  suite.expect(activeSubsetMatches,
+               "cross_cluster_masque_gateway_pre_inventory_active_subset_matches_live_authority");
+  suite.expect(acceptedActiveSubset,
+               "cross_cluster_masque_gateway_pre_inventory_accepts_active_subset");
+  suite.require(hadOldRetainedPair && sentActiveSubset && acceptedActiveSubset && withdrewOldPair,
+                "cross_cluster_masque_gateway_pre_inventory_active_subset_retires_withdrawn_process");
 
   // Force ordinary Switchboard replay to defer so this accepted stateUpload
   // can only publish the live gateway snapshot through its dedicated hook.
@@ -9724,6 +10052,43 @@ static void testCrossClusterMasqueGatewayLifecycleOnSharedHost(TestSuite& suite)
                    projected.crossClusterMasqueGatewayProjectionMatchesForTest(
                        liveAuthorities),
                "cross_cluster_masque_gateway_inventory_reprojects_two_retained_active_authorities_without_launch");
+  suite.require(projected.retainedProjectedGatewayProcessForTest(
+                    second.pairUUID, terminalPlans[0].uuid, 4241) &&
+                    projected.retainProjectedGatewayProcessForTest(
+                    third.pairUUID, terminalPlans[1], 4242),
+                "cross_cluster_masque_gateway_retained_neuron_marks_live_processes_before_next_projection");
+
+  // Re-enter the promotion window with an actual retained Neuron. The two
+  // active processes must survive until the inventory proves how to apply the
+  // historical terminal record; an empty snapshot would revoke both tokens.
+  brain.persistedMachineInventoryUploaded.erase(host.uuid);
+  host.neuron.wBuffer.clear();
+  brain.sendNeuronCrossClusterMasqueGatewayAuthority(&host);
+  uint32_t retainedPromotionSnapshots = 0;
+  Vector<CrossClusterMasqueGatewayAuthority> retainedPromotionProjection = {};
+  forEachMessageInBuffer(host.neuron.wBuffer, [&](Message *message) {
+    if (NeuronTopic(message->topic) !=
+        NeuronTopic::crossClusterMasqueGatewayAuthoritySnapshot) return;
+    uint8_t *args = message->args;
+    String encoded = {};
+    ProdigyCrossClusterMasqueGatewayAuthorityProjection projection = {};
+    Message::extractToStringView(args, encoded);
+    if (BitseryEngine::deserializeSafe(encoded, projection))
+    {
+      ++retainedPromotionSnapshots;
+      retainedPromotionProjection = std::move(projection.authorities);
+    }
+  });
+  suite.require(retainedPromotionSnapshots == 1 &&
+                    prodigyCrossClusterMasqueGatewayAuthoritiesEqual(
+                        retainedPromotionProjection, liveAuthorities) &&
+                    projected.reconcileCrossClusterMasqueGatewayProjectionForTest(
+                        retainedPromotionProjection) &&
+                    projected.crossClusterMasqueGatewayProjectionMatchesForTest(liveAuthorities) &&
+                    projected.retainedProjectedGatewayProcessForTest(second.pairUUID, terminalPlans[0].uuid, 4241) &&
+                    projected.retainedProjectedGatewayProcessForTest(third.pairUUID, terminalPlans[1].uuid, 4242),
+                "cross_cluster_masque_gateway_pre_inventory_active_subset_retains_current_processes");
+  brain.persistedMachineInventoryUploaded.insert(host.uuid);
 
   // The other terminal proof is an exact kill acknowledgement. It must emit
   // the same live projection before reconciliation, without depending on a
@@ -10001,10 +10366,18 @@ static void testCrossClusterMasqueGatewayConnectorLeaseLifecycle(TestSuite& suit
   suite.expect(!firstBuilt && !brain.masterAuthorityRuntimeStateDurable &&
       brain.routableResourceLeaseRuntimeState.size() == 2 && !brain.pendingRuntimePersistence.empty(),
       "masque_connector_lease_waits_for_durable_reservation");
+  // The first durable receipt admits the whitehole lease and materializes the
+  // retained gateway plan.  The plan itself must be durable before a Neuron
+  // launch can cite it, so it creates a second persistence receipt.
+  brain.finishRuntimePersistence(true);
+  suite.expect(brain.crossClusterMasqueGatewayBrainRuntimes.size() == 1 &&
+      !brain.crossClusterMasqueGatewayBrainRuntimes[0].launchDispatched &&
+      brain.pendingRuntimePersistence.size() == 1,
+      "masque_connector_durable_lease_materializes_plan_before_launch");
   brain.finishRuntimePersistence(true); brain.holdRuntimePersistence = false;
   suite.expect(brain.crossClusterMasqueGatewayBrainRuntimes.size() == 1 &&
       brain.crossClusterMasqueGatewayBrainRuntimes[0].launchDispatched,
-      "masque_connector_durable_lease_wakes_gateway_launch");
+      "masque_connector_durable_plan_wakes_gateway_launch");
   if (!suite.require(brain.buildCrossClusterMasqueGatewayPlan(a,
       prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst, 0xe301, plan) && plan.whiteholes.size() == 1,
       "masque_connector_lease_build_after_receipt")) { thisBrain = savedBrain; return; }
@@ -10483,8 +10856,19 @@ static void testCrossClusterMasqueGatewayConnectorLeaseLifecycle(TestSuite& suit
       "masque_connector_normal_replay_does_not_require_fresh_gateway_upload");
   ++promoted.crossClusterMasqueGatewayBrainRuntimes[0].plan.system.gatewayGeneration;
   normalRecoveryBootstraps.clear();
-  suite.expect(!promoted.collectNeuronStateUploadBootstraps(&host, normalRecoveryBootstraps),
-      "masque_connector_normal_replay_rejects_wrong_gateway_authority");
+  String wrongGatewayReplayFailure = {};
+  const bool wrongGatewayReplayRejected =
+      !promoted.collectNeuronStateUploadBootstraps(
+          &host, normalRecoveryBootstraps, &wrongGatewayReplayFailure);
+  constexpr char gatewayReplayDiagnosticPrefix[] =
+      "stateUpload gateway replay rejected predicate=plan-authority-fragment-or-lease-mismatch";
+  suite.expect(wrongGatewayReplayRejected &&
+                   wrongGatewayReplayFailure.size() >=
+                       sizeof(gatewayReplayDiagnosticPrefix) - 1 &&
+                   std::memcmp(wrongGatewayReplayFailure.data(),
+                               gatewayReplayDiagnosticPrefix,
+                               sizeof(gatewayReplayDiagnosticPrefix) - 1) == 0,
+      "masque_connector_normal_replay_reports_wrong_gateway_authority_predicate");
   --promoted.crossClusterMasqueGatewayBrainRuntimes[0].plan.system.gatewayGeneration;
   promoted.crossClusterMasqueGatewayBrainRuntimes[0].authenticatedInventory = true;
 
@@ -27656,6 +28040,34 @@ static void testNeuronPendingLaunchControlReplacementReissuesAuthenticatedReplay
                    mismatched.pendingContainerLaunchIsDrained(pending.uuid),
                "neuron_control_replacement_rejects_mismatched_replay_without_releasing_old_cleanup_owner");
 
+  ContainerPlan pairingOrder = pending;
+  pairingOrder.uuid = uint128_t(0x51aa07);
+  pairingOrder.subscriptionPairings.map[71] = {
+      {uint128_t(0x1001), uint128_t(0x2001), 71, 8080},
+      {uint128_t(0x1002), uint128_t(0x2002), 71, 8081}};
+  pairingOrder.advertisementPairings.map[72] = {
+      {uint128_t(0x3001), uint128_t(0x4001), 72},
+      {uint128_t(0x3002), uint128_t(0x4002), 72}};
+  TestNeuron pairingReplay = {};
+  pairingReplay.interceptContainerLaunchForTest = true;
+  pairingReplay.seedBrainStreamForTest(false);
+  pairingReplay.seedLocalContainerSubnetForTest(1, 0x123c);
+  const uint64_t pairingAdmission = pairingReplay.beginPendingContainerLaunch(pairingOrder);
+  pairingReplay.replaceBrainControlForPendingLaunchTest();
+  ContainerPlan reorderedPairings = pairingOrder;
+  std::reverse(reorderedPairings.subscriptionPairings.map[71].begin(),
+               reorderedPairings.subscriptionPairings.map[71].end());
+  std::reverse(reorderedPairings.advertisementPairings.map[72].begin(),
+               reorderedPairings.advertisementPairings.map[72].end());
+  suite.expect(pairingAdmission != 0 &&
+                   pairingReplay.queuePendingContainerLaunchReplayForTest(reorderedPairings, bootstrap.metricPolicy),
+               "neuron_control_replacement_accepts_same_pairing_membership_in_different_vector_order");
+  ContainerPlan changedPairing = reorderedPairings;
+  changedPairing.subscriptionPairings.map[71][0].port += 1;
+  suite.expect(!pairingReplay.queuePendingContainerLaunchReplayForTest(changedPairing, bootstrap.metricPolicy) &&
+                   pairingReplay.isPendingContainerLaunch(pairingOrder.uuid),
+               "neuron_control_replacement_rejects_changed_pairing_endpoint_after_vector_canonicalization");
+
   TestNeuron retained = {};
   retained.interceptContainerLaunchForTest = true;
   retained.seedBrainStreamForTest(false);
@@ -29392,7 +29804,9 @@ static void testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(TestSui
 
   BrainReplicatedContainerRuntimeState invalidRuntimeState = runtimeState;
   invalidRuntimeState.wormholeRuntimeRevision[0] = invalidRuntimeState.wormholeRuntimeRevision[0] == '0' ? '1' : '0';
-  suite.expect(brain.replicatedWormholeRuntimeStateValid(invalidRuntimeState, &machine) == false,
+  String routingFailure = {};
+  suite.expect(brain.replicatedWormholeRuntimeStateValid(invalidRuntimeState, &machine, &routingFailure) == false &&
+                   routingFailure.equals("revision-does-not-match-current-fragments"_ctv),
                "brain_replicated_runtime_state_rejects_mismatched_wormhole_digest");
   brain.applyReplicatedContainerRuntimeState(invalidRuntimeState);
   suite.expect(brain.pendingReplicatedContainerRuntimeStates.empty(),
@@ -29409,8 +29823,13 @@ static void testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(TestSui
   suite.expect(brain.pendingReplicatedContainerRuntimeStates.empty() && brain.containers.empty(),
                "brain_replicated_runtime_state_discards_malformed_payload_instead_of_deferring_it");
   invalidRuntimeState = runtimeState;
+  suite.require(invalidRuntimeState.wormholeRuntimeDesired.reserve(
+                    SwitchboardWormholeOperation::maximumDesiredBytes + 1u),
+                "brain_replicated_runtime_state_reserves_oversized_wormhole_desired_state");
   invalidRuntimeState.wormholeRuntimeDesired.resize(SwitchboardWormholeOperation::maximumDesiredBytes + 1u);
-  suite.expect(brain.replicatedWormholeRuntimeStateValid(invalidRuntimeState, &machine) == false,
+  routingFailure.clear();
+  suite.expect(brain.replicatedWormholeRuntimeStateValid(invalidRuntimeState, &machine, &routingFailure) == false &&
+                   routingFailure.equals("desired-bytes-over-limit"_ctv),
                "brain_replicated_runtime_state_rejects_oversized_wormhole_desired_state");
 
   String serialized = {};
@@ -29624,6 +30043,167 @@ static void testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(TestSui
   brain.machinesByUUID.erase(offline.uuid);
   brain.machines.erase(&machine);
   brain.machines.erase(&offline);
+  thisBrain = previousBrain;
+}
+
+static void testBrainReplicatedAllMastersRuntimeRestoresDurableCardinality(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = false;
+  brain.ignited = true;
+  brain.recoveringPersistedNeuronInventory = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {}; rack.uuid = 62'124;
+  Machine machine = {};
+  machine.uuid = uint128_t(0x5213); machine.private4 = 0x0A000032;
+  machine.state = MachineState::healthy; machine.runtimeReady = true;
+  machine.fragment = 0x1237; machine.rack = &rack;
+  machine.neuron.machine = &machine; machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = 44; machine.neuron.connected = true;
+  brain.machines.insert(&machine); brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  brain.neurons.insert(&machine.neuron);
+
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(62'124, 1);
+  deployment.plan.isStateful = true; deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+  ContainerView seed = {};
+  seed.uuid = uint128_t(0x5214); seed.deploymentID = deployment.plan.config.deploymentID();
+  seed.applicationID = deployment.plan.config.applicationID; seed.machine = &machine;
+  seed.lifetime = ApplicationLifetime::base; seed.isStateful = true; seed.shardGroup = 0;
+  seed.state = ContainerState::scheduled; seed.fragment = 1; seed.createdAtMs = 123'463;
+
+  BrainReplicatedContainerRuntimeState retained = {};
+  retained.machineUUID = machine.uuid; retained.machinePrivate4 = machine.private4;
+  retained.plan = seed.generatePlan(deployment.plan, 3);
+  BrainReplicatedContainerRuntimeState durable = retained;
+  retained.plan.nShardGroups = 0;
+  ProdigyStatefulServingAuthority authority = {};
+  authority.deploymentID = deployment.plan.config.deploymentID();
+  authority.applicationID = deployment.plan.config.applicationID; authority.targetConfig = deployment.plan.config;
+  authority.phase = StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap;
+  authority.allMasters = true;
+  authority.initialAllMastersSeedBootstrap.nShardGroups = 3;
+  authority.initialAllMastersSeedBootstrap.bootstrap.shardGroup = 0;
+  authority.members.push_back({retained.plan.uuid, machine.uuid, 0});
+  brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(authority);
+  brain.statefulServingRuntimeStates.push_back(durable);
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+
+  suite.require(brain.applyReplicatedContainerRuntimeStateNow(retained) ==
+                    Brain::ReplicatedContainerRuntimeStateApplyResult::applied,
+                "allmasters_recovery_applies_zero_retained_cardinality");
+  Vector<String> replay = {};
+  NeuronContainerBootstrap bootstrap = {};
+  const bool replayed = brain.collectNeuronStateUploadBootstraps(&machine, replay) && replay.size() == 1 &&
+      BitseryEngine::deserializeSafe(replay.front(), bootstrap);
+  suite.expect(deployment.nShardGroups == 3 && replayed && bootstrap.plan.nShardGroups == 3,
+               "allmasters_recovery_restores_only_durable_declared_cardinality");
+
+  auto restored = brain.containers.find(retained.plan.uuid);
+  if (restored != brain.containers.end())
+  {
+    deployment.containers.erase(restored->second);
+    while (deployment.containersByShardGroup.eraseEntry(restored->second->shardGroup, restored->second)) {}
+    machine.removeContainerIndexEntry(restored->second->deploymentID, restored->second);
+    delete restored->second; brain.containers.erase(restored);
+  }
+  brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  brain.neurons.erase(&machine.neuron); brain.machinesByUUID.erase(machine.uuid); brain.machines.erase(&machine);
+  thisBrain = previousBrain;
+}
+
+static void testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(TestSuite& suite)
+{
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {}; rack.uuid = 62'125;
+  Machine machine = {};
+  machine.uuid = uint128_t(0x5215); machine.private4 = 0x0A000033;
+  machine.state = MachineState::healthy; machine.runtimeReady = true;
+  machine.fragment = 0x1238; machine.rack = &rack;
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(62'125, 1);
+  deployment.plan.isStateful = true;
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.plan.stateful.neverShard = false;
+  HorizontalScaler fixed = {};
+  fixed.lifetime = ApplicationLifetime::base; fixed.minValue = fixed.maxValue = 9;
+  deployment.plan.horizontalScalers = {fixed};
+  deployment.nShardGroups = 0;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  brain.neurons.insert(&machine.neuron);
+  machine.neuron.machine = &machine; machine.neuron.connected = true;
+  ContainerView retained = {};
+  retained.uuid = uint128_t(0x5216);
+  retained.deploymentID = deployment.plan.config.deploymentID();
+  retained.applicationID = deployment.plan.config.applicationID;
+  retained.machine = &machine; retained.isStateful = true;
+  retained.shardGroup = 2; retained.state = ContainerState::healthy; retained.fragment = 1;
+  BrainReplicatedContainerRuntimeState state = {};
+  suite.expect(brain.captureReplicatedContainerRuntimeState(&retained, state) &&
+                   state.plan.nShardGroups == 3,
+               "allmasters_replay_preserves_fixed_immutable_plan_floor");
+
+  brain.recoveringPersistedNeuronInventory = true;
+  suite.expect(brain.applyReplicatedContainerRuntimeStateNow(state) ==
+                   Brain::ReplicatedContainerRuntimeStateApplyResult::applied &&
+                   deployment.nShardGroups == 3,
+               "allmasters_replay_restores_fixed_immutable_plan_floor_on_receive");
+  if (auto restored = brain.containers.find(retained.uuid); restored != brain.containers.end())
+  {
+    deployment.containers.erase(restored->second);
+    while (deployment.containersByShardGroup.eraseEntry(restored->second->shardGroup, restored->second)) {}
+    machine.removeContainerIndexEntry(restored->second->deploymentID, restored->second);
+    delete restored->second; brain.containers.erase(restored);
+  }
+
+  deployment.nShardGroups = 0;
+  deployment.deferredStatefulTargetShardGroups = 4;
+  state = {};
+  suite.expect(brain.captureReplicatedContainerRuntimeState(&retained, state) &&
+                   state.plan.nShardGroups == 0,
+               "allmasters_replay_does_not_substitute_floor_during_deferred_transition");
+  deployment.deferredStatefulTargetShardGroups = 0;
+  deployment.plan.stateful.neverShard = true;
+  deployment.plan.horizontalScalers.clear();
+  retained.shardGroup = 0;
+  state = {};
+  suite.expect(brain.captureReplicatedContainerRuntimeState(&retained, state) &&
+                   state.plan.nShardGroups == 1,
+               "allmasters_replay_preserves_immutable_never_shard_group");
+  suite.expect(brain.applyReplicatedContainerRuntimeStateNow(state) ==
+                   Brain::ReplicatedContainerRuntimeStateApplyResult::applied &&
+                   deployment.nShardGroups == 1,
+               "allmasters_replay_restores_immutable_never_shard_group_on_receive");
+  if (auto restored = brain.containers.find(retained.uuid); restored != brain.containers.end())
+  {
+    deployment.containers.erase(restored->second);
+    while (deployment.containersByShardGroup.eraseEntry(restored->second->shardGroup, restored->second)) {}
+    machine.removeContainerIndexEntry(restored->second->deploymentID, restored->second);
+    delete restored->second; brain.containers.erase(restored);
+  }
+  brain.neurons.erase(&machine.neuron);
+  brain.machinesByUUID.erase(machine.uuid); brain.machines.erase(&machine);
+  brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+  brain.deployments.erase(deployment.plan.config.deploymentID());
   thisBrain = previousBrain;
 }
 
@@ -41471,7 +42051,9 @@ static bool authenticatePeer(TestBrain& brain, BrainView& peer, uint128_t peerUU
 
 #include <prodigy/dev/tests/federated_grant_failover_tests.h>
 
-static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handoffOnly = false)
+static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handoffOnly = false,
+                                                   bool pairRevokeOnly = false,
+                                                   bool authorityTurnOnly = false)
 {
   const uint128_t selfUUID = uint128_t(0x9a01);
   const uint128_t peerAUUID = uint128_t(0x9a02);
@@ -43508,8 +44090,8 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     suite.expect(!legacyCapabilityQuery.qualified &&
                      legacyCapabilityQuery.failure.equal("pair enrollment peer capability is not current"_ctv),
                  "cluster_pair_owner_query_reports_current_peer_capability_blocker");
-    acknowledgePairCapabilities(pairPeerA, uint64_t(2 | 32 | 64));
-    acknowledgePairCapabilities(pairPeerB, uint64_t(2 | 32 | 64));
+    acknowledgePairCapabilities(pairPeerA, uint64_t(2 | 32 | 64 | 128 | 512 | 1024 | 8192));
+    acknowledgePairCapabilities(pairPeerB, uint64_t(2 | 32 | 64 | 512 | 1024 | 8192));
     suite.require(acknowledgeCurrent(pairBrain, pairPeerA) &&
                       pairBrain.clusterPairEnrollmentReady(localRoster, &enrollmentReadinessFailure) &&
                       enrollmentReadinessFailure.empty() && localRoster.size() == 3,
@@ -44235,6 +44817,49 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
                                                                                  acknowledgedFingerprint),
                          "cousin_discovery_owner_builds_acknowledged_projection_before_policy_revision")) return;
       const uint64_t acknowledgedProjectionGeneration = acknowledgedProjection.committedAuthorityGeneration;
+      // A turn cache may reuse only a byte-exact projection for the current
+      // authority revision.  Capability and quorum remain live checks, and a
+      // durability or epoch change must discard every cached projection.
+      Brain::CousinAuthorityTurn projectionTurn = {};
+      ProdigyLocalClusterPairControlProjection cachedProjection = {}, repeatedProjection = {};
+      String cachedFingerprint = {}, repeatedFingerprint = {};
+      suite.require(permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, cachedProjection,
+                                                                            cachedFingerprint, &projectionTurn) &&
+                        permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, repeatedProjection,
+                                                                                repeatedFingerprint, &projectionTurn),
+                    "cousin_authority_turn_builds_same_revision_projection");
+      suite.expect(prodigyLocalClusterPairControlProjectionEqual(acknowledgedProjection, cachedProjection) &&
+                       prodigyLocalClusterPairControlProjectionEqual(cachedProjection, repeatedProjection) &&
+                       acknowledgedFingerprint == cachedFingerprint && cachedFingerprint == repeatedFingerprint &&
+                       projectionTurn.projections.size() == 1,
+                   "cousin_authority_turn_reuses_only_byte_exact_node_projection");
+      permissionPeerA.localCousinServicePermissionCapabilityAcknowledged = false;
+      suite.expect(!permissionBrain.localCousinServicePermissionAuthorityAcknowledged(&projectionTurn),
+                   "cousin_authority_turn_keeps_peer_capability_live");
+      permissionPeerA.localCousinServicePermissionCapabilityAcknowledged = true;
+      permissionBrain.masterAuthorityReplicationByPeer.erase(&permissionPeerA);
+      suite.expect(!permissionBrain.localCousinServicePermissionAuthorityAcknowledged(&projectionTurn),
+                   "cousin_authority_turn_rejects_lost_ack_despite_cached_projection");
+      suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+                    "cousin_authority_turn_restores_current_ack");
+      const uint64_t originalAuthorityEpoch = permissionBrain.masterAuthorityEpoch;
+      ++permissionBrain.masterAuthorityEpoch;
+      suite.expect(permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, repeatedProjection,
+                                                                            repeatedFingerprint, &projectionTurn) &&
+                       projectionTurn.masterAuthorityEpoch == permissionBrain.masterAuthorityEpoch &&
+                       projectionTurn.projections.size() == 1,
+                   "cousin_authority_turn_rebuilds_after_epoch_change");
+      permissionBrain.masterAuthorityEpoch = originalAuthorityEpoch;
+      permissionBrain.masterAuthorityRuntimeStateDurable = false;
+      suite.expect(!permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, repeatedProjection,
+                                                                             repeatedFingerprint, &projectionTurn) &&
+                       !projectionTurn.durable && projectionTurn.projections.empty() &&
+                       repeatedProjection.credentials.empty() && repeatedFingerprint.empty(),
+                   "cousin_authority_turn_fails_closed_when_not_durable");
+      permissionBrain.masterAuthorityRuntimeStateDurable = true;
+      suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+                    "cousin_authority_turn_restores_ack_after_durability_test");
+      if (authorityTurnOnly) { thisNeuron = previousNeuron; return; }
       selfMachine.neuron.clusterPairProjectionGeneration = acknowledgedProjectionGeneration;
       selfMachine.neuron.clusterPairProjectionFingerprint = acknowledgedFingerprint;
       selfMachine.neuron.clusterPairProjectionAcknowledgedFingerprint = acknowledgedFingerprint;
@@ -45076,7 +45701,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         permissionBrain.cousinDiscoveryReceipts.front().observedAtMs = Time::msSinceBoot() - ProdigyCousinDiscoveryMaximumAgeMs - 1;
       suite.expect(permissionBrain.queryCousinCounterparts({1, permission.permissionUUID, 3}).records.empty(),
                    "cousin_discovery_owner_expires_remote_receipts");
-      {
+      if (!pairRevokeOnly) {
         // Controller-offline federation: authenticated discovery is the only
         // input after the two sites have introduced their current plans.
         const auto savedAuthority = permissionBrain.masterAuthorityRuntimeState;
@@ -45224,6 +45849,49 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         String federationFingerprint = {};
         suite.require(permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, federationProjection, federationFingerprint),
                       "federated_runtime_builds_negotiated_v4_carrier_projection");
+        // A receiver which retained the predecessor-safe v3 projection rejects
+        // the v4 replacement at the same generation. Its positive legacy
+        // challenge is the sole authorization for a new authority generation.
+        selfMachine.neuron.clusterPairProjectionNonce = 0x9cf010;
+        selfMachine.neuron.clusterPairProjectionGeneration = federationProjection.committedAuthorityGeneration;
+        selfMachine.neuron.clusterPairProjectionFingerprint = federationFingerprint;
+        permissionBrain.acknowledgeClusterPairControlProjection(&selfMachine.neuron, 0x9cf010,
+            federationProjection.committedAuthorityGeneration, false);
+        suite.require(selfMachine.neuron.clusterPairLegacyChallengePending,
+                      "federated_runtime_negative_v4_ack_starts_bounded_legacy_challenge");
+        permissionBrain.driveClusterPairControlProjections();
+        const uint128_t legacyNonce = selfMachine.neuron.clusterPairProjectionNonce;
+        const uint64_t legacyGeneration = selfMachine.neuron.clusterPairProjectionGeneration;
+        suite.require(legacyNonce != 0 && legacyGeneration == federationProjection.committedAuthorityGeneration,
+                      "federated_runtime_legacy_challenge_binds_exact_generation");
+        permissionBrain.acknowledgeClusterPairControlProjection(&selfMachine.neuron, legacyNonce ^ 1, legacyGeneration, true);
+        suite.expect(selfMachine.neuron.clusterPairLegacyChallengePending && permissionBrain.pendingRuntimePersistence.empty(),
+                     "federated_runtime_wrong_challenge_nonce_cannot_reissue");
+        permissionBrain.acknowledgeClusterPairControlProjection(&selfMachine.neuron, legacyNonce, legacyGeneration, true);
+        suite.require(!selfMachine.neuron.clusterPairLegacyChallengePending && !permissionBrain.pendingRuntimePersistence.empty(),
+                      "federated_runtime_positive_legacy_challenge_authorizes_one_reissue");
+        permissionBrain.finishRuntimePersistence(true);
+        suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+                      "federated_runtime_reissued_v4_authority_is_durable");
+        suite.require(permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, federationProjection, federationFingerprint) &&
+                          federationProjection.committedAuthorityGeneration == legacyGeneration + 1,
+                      "federated_runtime_challenge_advances_one_generation");
+        selfMachine.neuron.clusterPairProjectionNonce = 0x9cf012;
+        selfMachine.neuron.clusterPairProjectionGeneration = federationProjection.committedAuthorityGeneration;
+        selfMachine.neuron.clusterPairProjectionFingerprint = federationFingerprint;
+        permissionBrain.acknowledgeClusterPairControlProjection(&selfMachine.neuron, 0x9cf012,
+            federationProjection.committedAuthorityGeneration, true);
+        suite.expect(!selfMachine.neuron.clusterPairLegacyChallengePending && permissionBrain.pendingRuntimePersistence.empty() &&
+                         selfMachine.neuron.clusterPairProjectionAcknowledgedFingerprint == federationFingerprint,
+                     "federated_runtime_current_v4_ack_never_restarts_legacy_challenge");
+        const bool savedArtifactPending = selfMachine.neuron.artifactCapabilityPending;
+        selfMachine.neuron.artifactCapabilityPending = true;
+        ProdigyLocalClusterPairControlProjection unattested; String unattestedFingerprint;
+        suite.expect(permissionBrain.buildLocalClusterPairControlProjection(selfMachine.uuid, unattested, unattestedFingerprint) &&
+                         unattestedFingerprint == federationFingerprint &&
+                         prodigyLocalClusterPairControlProjectionEqual(unattested, federationProjection),
+                     "federated_runtime_projection_unchanged_during_reattestation");
+        selfMachine.neuron.artifactCapabilityPending = savedArtifactPending;
         selfMachine.neuron.clusterPairProjectionGeneration = federationProjection.committedAuthorityGeneration;
         selfMachine.neuron.clusterPairProjectionFingerprint = federationFingerprint;
         selfMachine.neuron.clusterPairProjectionAcknowledgedFingerprint = federationFingerprint;
@@ -45418,6 +46086,74 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
               suite.require(refreshFederationCarrier(),
                             "federated_runtime_refreshes_authenticated_carrier_after_durable_mutation");
             }
+          }
+          {
+            // A waiting successor is the current application head, but it has
+            // no inventory yet.  Keep the exact admitted predecessor visible
+            // until that successor can publish its own materialized topology.
+            auto *originalNext = live.next;
+            ApplicationDeployment successor = {};
+            successor.plan = live.plan;
+            successor.plan.config.versionID = live.plan.config.versionID + 1;
+            successor.nTargetBase = successor.nDeployedBase = successor.nHealthyBase = 0;
+            successor.nShardGroups = 0;
+            successor.state = DeploymentState::waitingToDeploy;
+            successor.previous = &live; live.next = &successor;
+            const auto successorID = successor.plan.config.deploymentID();
+            permissionBrain.deployments.insert_or_assign(successorID, &successor);
+            permissionBrain.deploymentsByApp.insert_or_assign(live.plan.config.applicationID, &successor);
+            ProdigyCousinDiscoverySnapshot predecessorSnapshot = {};
+            suite.expect(permissionBrain.buildCousinDiscoverySnapshot(cacheCredential.pairUUID, predecessorSnapshot, true) &&
+                         permissionBrain.appendFederatedDiscovery(predecessorSnapshot) && predecessorSnapshot.workloads.size() == 1 &&
+                         predecessorSnapshot.workloads.front().deploymentID == live.plan.config.deploymentID(),
+                         "federated_runtime_waiting_successor_keeps_admitted_materialized_predecessor_advertised");
+            // Recovery can retain the canonical predecessor inventory while
+            // losing its derived grants. It must still advertise that exact
+            // materialized predecessor, otherwise federation cannot derive
+            // the grant needed to resume seeding.
+            const auto predecessorPermissions = permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions;
+            permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.erase(
+                std::remove_if(permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.begin(),
+                               permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end(),
+                               [&](const auto& permission) {
+                                 return permission.localDeploymentID == live.plan.config.deploymentID() &&
+                                     permission.logicalWorkloadUUID == live.plan.stateful.federatedWorkloadUUID &&
+                                     prodigyFederatedPermissionIsDerived(permission);
+                               }),
+                permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.end());
+            ++permissionBrain.masterAuthorityRuntimeState.generation;
+            permissionBrain.durableMasterAuthorityRuntimeStateGeneration = permissionBrain.masterAuthorityRuntimeState.generation;
+            suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+                          "federated_runtime_qualifies_recovered_authority_without_derived_grant");
+            ProdigyCousinDiscoverySnapshot recoveredPredecessorSnapshot = {};
+            suite.expect(permissionBrain.buildCousinDiscoverySnapshot(cacheCredential.pairUUID, recoveredPredecessorSnapshot, true) &&
+                         permissionBrain.appendFederatedDiscovery(recoveredPredecessorSnapshot) &&
+                         recoveredPredecessorSnapshot.workloads.size() == 1 &&
+                         recoveredPredecessorSnapshot.workloads.front().deploymentID == live.plan.config.deploymentID(),
+                         "federated_runtime_waiting_successor_keeps_materialized_predecessor_advertised_without_grant");
+            permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions = predecessorPermissions;
+            ++permissionBrain.masterAuthorityRuntimeState.generation;
+            permissionBrain.durableMasterAuthorityRuntimeStateGeneration = permissionBrain.masterAuthorityRuntimeState.generation;
+            suite.require(acknowledgeCurrent(permissionBrain, permissionPeerA),
+                          "federated_runtime_requalifies_restored_grant_authority");
+            auto recoveringPeer = remoteFederated;
+            recoveringPeer.workloads.clear();
+            recoveringPeer.records.clear();
+            recoveringPeer.routeOffers.clear();
+            const Vector<const ProdigyCousinDiscoverySnapshot *> peers = {&recoveringPeer};
+            suite.expect(prodigyCousinDiscoverySnapshotValid(recoveringPeer) &&
+                         !permissionBrain.reconcileFederatedPeer(predecessorSnapshot, recoveringPeer, peers) &&
+                         permissionBrain.pendingRuntimePersistence.empty(),
+                         "federated_runtime_keeps_advertised_predecessor_grant_during_peer_recovery");
+            successor.nTargetBase = successor.nDeployedBase = 1; successor.nShardGroups = live.nShardGroups;
+            ProdigyCousinDiscoverySnapshot successorSnapshot = {};
+            suite.expect(permissionBrain.buildCousinDiscoverySnapshot(cacheCredential.pairUUID, successorSnapshot, true) &&
+                         permissionBrain.appendFederatedDiscovery(successorSnapshot) && successorSnapshot.workloads.size() == 1 &&
+                         successorSnapshot.workloads.front().deploymentID == successorID,
+                         "federated_runtime_materialized_successor_replaces_predecessor_advertisement");
+            live.next = originalNext;
+            permissionBrain.deployments.erase(successorID);
+            permissionBrain.deploymentsByApp.insert_or_assign(live.plan.config.applicationID, &live);
           }
           // Exercise the other half of the autonomous contract without
           // calling a local route commit: after the receiver has durably
@@ -45857,8 +46593,8 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     // Revocation is an independent v2 operation phase. It captures the
     // current electorate, never the enrollment electorate, and only releases
     // empty projections after a new exact-transition majority.
-    acknowledgePairCapabilities(pairPeerA, uint64_t(2 | 32 | 64));
-    acknowledgePairCapabilities(pairPeerB, uint64_t(2 | 32 | 64));
+    acknowledgePairCapabilities(pairPeerA, uint64_t(2 | 32 | 64 | 512 | 1024 | 8192 | 32768));
+    acknowledgePairCapabilities(pairPeerB, uint64_t(2 | 32 | 64 | 512 | 1024 | 8192 | 32768));
     suite.require(acknowledgeCurrent(pairBrain, pairPeerA),
                   "cluster_pair_revoke_owner_records_pre_admission_exact_quorum");
     const auto preRevocationQuery = pairBrain.queryClusterPairAuthorityRevocation({1, request.enrollment.operationUUID});
@@ -45866,6 +46602,96 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
                      preRevocationQuery.currentAuthorityGeneration == pairBrain.masterAuthorityRuntimeState.generation &&
                      !preRevocationQuery.qualifiedRevoked && !preRevocationQuery.projectionsWithdrawn,
                  "cluster_pair_revoke_owner_query_reports_admitted_active_identity_before_revocation");
+    // A federated route has no Mothership route-ledger entry. Its exact local
+    // derived permission is the authority marker that permits the native
+    // revocation operation to drain it; an otherwise identical manual route
+    // must remain a hard block.
+    ApplicationDeployment federatedLive = {};
+    federatedLive.plan.isStateful = true;
+    federatedLive.plan.config.type = ApplicationType::stateful;
+    federatedLive.plan.stateful.seedingPrefix = MeshRegistry::Hot::seeding;
+    federatedLive.plan.stateful.clientPrefix = MeshRegistry::Hot::clients;
+    federatedLive.plan.stateful.siblingPrefix = MeshRegistry::Hot::siblings;
+    federatedLive.plan.config.applicationID = MeshRegistry::Hot::applicationID;
+    federatedLive.plan.config.versionID = 1;
+    federatedLive.plan.config.containerBlobSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
+    federatedLive.plan.config.containerBlobBytes = 1;
+    federatedLive.plan.config.nLogicalCores = 1;
+    federatedLive.plan.config.memoryMB = 64;
+    federatedLive.plan.config.storageMB = 64;
+    federatedLive.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(MeshRegistry::Hot::applicationID, 3);
+    pairBrain.deployments.insert_or_assign(federatedLive.plan.config.deploymentID(), &federatedLive);
+    String federatedPlanBytes = {}, federatedPlanDigest = {}, federatedPlanFailure = {};
+    suite.require(BitseryEngine::serialize(federatedPlanBytes, federatedLive.plan) > 0 &&
+                      prodigyComputeSHA256Hex(federatedPlanBytes, federatedPlanDigest, &federatedPlanFailure),
+                  "cluster_pair_revoke_owner_hashes_live_federated_permission_plan");
+    ProdigyFederatedWorkloadAdvertisement localWorkload = {};
+    localWorkload.workloadUUID = 0x9b20; localWorkload.applicationID = MeshRegistry::Hot::applicationID;
+    localWorkload.deploymentID = (uint64_t(localWorkload.applicationID) << 48) | 1;
+    localWorkload.canonicalPlanSHA256 = federatedPlanDigest;
+    localWorkload.artifactSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
+    localWorkload.artifactBytes = 1; localWorkload.shardGroups = 1;
+    localWorkload.seedingPrefix = MeshRegistry::Hot::seeding;
+    localWorkload.siblingPrefix = MeshRegistry::Hot::siblings;
+    localWorkload.cousinPrefix = MeshServices::generateStatefulService(MeshRegistry::Hot::applicationID, 3);
+    auto remoteWorkload = localWorkload;
+    remoteWorkload.deploymentID = (uint64_t(remoteWorkload.applicationID) << 48) | 2;
+    remoteWorkload.canonicalPlanSHA256.assign("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv);
+    remoteWorkload.artifactSHA256.assign("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"_ctv);
+    ProdigyFederatedPermissionPair federatedPermissions = {};
+    suite.require(prodigyFederatedDeriveLocalCousinPermissions(request.enrollment.pairUUID, clusterUUID,
+                      request.enrollment.peerClusterUUID, localWorkload, remoteWorkload,
+                      ProdigyCousinServicePurpose::seeding, 0, federatedPermissions),
+                  "cluster_pair_revoke_owner_derives_exact_federated_route_permission");
+    ProdigyLocalCousinServicePermissionRequest federatedPermissionRequest = {};
+    pairBrain.boottimens = 191;
+    federatedPermissionRequest.expectedAuthorityGeneration = pairBrain.masterAuthorityRuntimeState.generation;
+    federatedPermissionRequest.expectedMasterUUID = selfUUID;
+    federatedPermissionRequest.expectedMasterBootNs = pairBrain.boottimens;
+    federatedPermissionRequest.permission = federatedPermissions.source;
+    ProdigyLocalCousinServicePermissionResponse federatedPermissionResponse = {};
+    pairBrain.holdRuntimePersistence = true;
+    if (!pairBrain.commitLocalCousinServicePermission(federatedPermissionRequest, federatedPermissionResponse)) {
+      std::fprintf(stderr, "Federated permission setup: %s\n", federatedPermissionResponse.failure.c_str());
+      suite.expect(false, "cluster_pair_revoke_owner_commits_derived_permission_through_native_owner");
+      return;
+    }
+    pairBrain.finishRuntimePersistence(true);
+    suite.require(acknowledgeCurrent(pairBrain, pairPeerA),
+                  "cluster_pair_revoke_owner_records_durable_derived_permission_quorum_before_revoke");
+    const auto installedSource = pairBrain.queryLocalCousinServicePermission(
+        {1, federatedPermissions.source.permissionUUID}).permission;
+    ProdigyCousinCounterpart counterpart = {};
+    counterpart.permission = federatedPermissions.destination;
+    counterpart.containerUUID = 0x9b21;
+    counterpart.shardGroups = 1;
+    counterpart.service = counterpart.permission.authorizedService;
+    counterpart.publicTCPPort = 9443;
+    suite.require(ClusterMachine::parseIPAddressLiteral("fd00:9b::21", counterpart.publicAddress),
+                  "cluster_pair_revoke_owner_parses_federated_private_destination");
+    CousinRouteRecord federatedRoute = {};
+    suite.require(prodigyFederatedDeriveCousinRoute(federatedPermissions, counterpart,
+                      request.enrollment.agreedKeyEpoch, request.enrollment.rootGeneration,
+                      Time::now<TimeResolution::ms>(), cousinRouteMaximumLifetimeMs, nullptr,
+                      CousinRouteState::active, federatedRoute),
+                  "cluster_pair_revoke_owner_constructs_current_federated_route");
+    // Recover the previously committed route without a live remote carrier,
+    // just as the remaining cluster does when the old peer disappears.
+    auto recovered = pairBrain.masterAuthorityRuntimeState;
+    recovered.cousinRoutes.push_back(federatedRoute);
+    suite.require(prodigyCousinRoutesValid(recovered.cousinRoutes, clusterUUID) &&
+                      pairBrain.localCousinServicePermissionScopeAllowsRoute(installedSource, federatedRoute),
+                  "cluster_pair_revoke_owner_recovers_exact_durable_route");
+    pairBrain.masterAuthorityRuntimeState = std::move(recovered);
+    pairBrain.commitMasterAuthorityStateChangeAsync([](bool) {});
+    pairBrain.finishRuntimePersistence(true);
+    suite.require(acknowledgeCurrent(pairBrain, pairPeerA),
+                  "cluster_pair_revoke_owner_qualifies_recovered_route");
+    auto manualRoute = federatedRoute; ++manualRoute.routeUUID; ++manualRoute.operationUUID;
+    // A manual operation on the very same derived permission stays manual.
+    suite.expect(!pairBrain.ownsFederatedRouteForRevocation(manualRoute) &&
+                     pairBrain.ownsFederatedRouteForRevocation(federatedRoute),
+                 "cluster_pair_revoke_owner_distinguishes_a_manual_operation_on_the_same_permission");
     ProdigyClusterPairAuthorityRevokeRequest revoke = {};
     revoke.expectedAuthorityGeneration = pairBrain.masterAuthorityRuntimeState.generation;
     revoke.pairUUID = request.enrollment.pairUUID;
@@ -45877,7 +46703,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
                  "cluster_pair_revoke_owner_rejects_stale_generation_before_admission");
     suite.expect(!pairBrain.revokeClusterPairAuthority(revoke, revokeResponse),
                  "cluster_pair_revoke_owner_rejects_one_of_three_revocation_capabilities");
-    acknowledgePairCapabilities(pairPeerA, uint64_t(2 | 32 | 64 | 128));
+    acknowledgePairCapabilities(pairPeerA, uint64_t(2 | 32 | 64 | 512 | 1024 | 8192 | 32768 | 128));
     suite.require(pairBrain.revokeClusterPairAuthority(revoke, revokeResponse) && revokeResponse.found,
                   "cluster_pair_revoke_owner_admits_two_of_three_authenticated_capabilities");
     auto& revocationOperation = pairBrain.masterAuthorityRuntimeState.clusterPairEnrollmentOperations.front();
@@ -45914,6 +46740,14 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
       neuron->transportPeerProjectionAuthorityEpoch = pairBrain.masterAuthorityEpoch;
     suite.require(acknowledgeCurrent(pairBrain, pairPeerA),
                   "cluster_pair_revoke_owner_records_current_frozen_electorate_ack");
+    pairBrain.driveClusterPairEnrollmentOperations();
+    suite.expect(cousinRouteTerminal(pairBrain.masterAuthorityRuntimeState.cousinRoutes.front()) &&
+                     pairBrain.masterAuthorityRuntimeState.clusterPairEnrollments.front().state ==
+                         ProdigyClusterPairEnrollmentState::active,
+                 "cluster_pair_revoke_owner_fences_and_durably_drains_only_federated_route_before_root_erasure");
+    pairBrain.finishRuntimePersistence(true);
+    suite.require(acknowledgeCurrent(pairBrain, pairPeerA),
+                  "cluster_pair_revoke_owner_records_federated_route_withdrawal_quorum");
     pairBrain.driveClusterPairEnrollmentOperations();
     suite.expect(pairBrain.masterAuthorityRuntimeState.clusterPairEnrollments.front().state ==
                      ProdigyClusterPairEnrollmentState::revoked &&
@@ -45974,14 +46808,16 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
                   "cluster_pair_revoke_owner_serializes_v2_tombstone_runtime")) return;
     std::memcpy(&v2Marker, v2RuntimeBytes.data(), sizeof(v2Marker));
     std::memcpy(&v2Version, v2RuntimeBytes.data() + sizeof(v2Marker), sizeof(v2Version));
-    suite.expect(v2Marker == UINT64_MAX && v2Version == 13 &&
+    suite.expect(v2Marker == UINT64_MAX && v2Version == 18 &&
+                     v2RuntimeRoundTrip.cousinRoutes.size() == 1 &&
+                     cousinRouteTerminal(v2RuntimeRoundTrip.cousinRoutes.front()) &&
                      v2RuntimeRoundTrip.clusterPairEnrollmentOperations.size() == 1 &&
                      v2RuntimeRoundTrip.clusterPairEnrollmentOperations.front().revocationRequested &&
                      v2RuntimeRoundTrip.clusterPairEnrollmentOperations.front().projectionsWithdrawn &&
                      v2RuntimeRoundTrip.clusterPairEnrollmentOperations.front().revocationFrozenElectorate ==
                          revocationOperation.revocationFrozenElectorate &&
                      v2RuntimeRoundTrip.clusterPairEnrollments.front().state == ProdigyClusterPairEnrollmentState::revoked,
-                 "cluster_pair_revoke_owner_runtime_v13_round_trips_tombstone_and_frozen_electorate");
+                 "cluster_pair_revoke_owner_runtime_v18_round_trips_route_tombstone_and_frozen_electorate");
     String masqueradingV12 = v2RuntimeBytes;
     const uint64_t forgedV12 = 12;
     std::memcpy(masqueradingV12.data() + sizeof(uint64_t), &forgedV12, sizeof(forgedV12));
@@ -46008,6 +46844,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     suite.expect(!pairBrain.prepareReplicatedMasterAuthorityTransition(resurrected, prepared),
                  "cluster_pair_revoke_owner_rejects_replayed_active_root_after_tombstone");
   }
+  if (pairRevokeOnly) { thisNeuron = previousNeuron; return; }
 
   {
     // The projection ACK is accepted only from the currently authenticated
@@ -47125,6 +47962,23 @@ static void testQualifiedLiveMasterConflictReconciliation(TestSuite& suite)
 int main(void)
 {
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "routing-state-rejection-diagnostics") == 0)
+  {
+    TestSuite suite;
+    testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(suite);
+    std::printf("ROUTING_STATE_REJECTION_DIAGNOSTICS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "allmasters-retained-cardinality") == 0)
+  {
+    TestSuite suite;
+    testBrainReplicatedAllMastersRuntimeRestoresDurableCardinality(suite);
+    testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(suite);
+    std::printf("ALLMASTERS_RETAINED_CARDINALITY_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "lan115-federated-grant-failover") == 0)
   {
     TestSuite suite;
@@ -47145,7 +47999,7 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char* only=getenv("PRODIGY_TEST_ONLY"); only && strcmp(only,"global-writer-reservations")==0) {
-    TestSuite suite; testGlobalSingleWriterEndpointReservations(suite);
+    TestSuite suite; testGlobalSingleWriterEndpointReservations(suite); testGlobalSingleWriterStateUploadReplayUsesBrainMembership(suite); testGlobalSingleWriterExistingPlacementReplaysSiblingRuntime(suite);
     std::printf("GLOBAL_WRITER_RESERVATIONS_RESULT passed=%d failed=%d\n",suite.passed,suite.failed);
     return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;
   }
@@ -47211,6 +48065,13 @@ int main(void)
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only && strcmp(only, "gateway-whitehole-state-sync") == 0)
+  {
+    TestSuite suite;
+    testCrossClusterMasqueGatewayConnectorLeaseLifecycle(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only && strcmp(only, "gateway-replay-diagnostic") == 0)
   {
     TestSuite suite;
     testCrossClusterMasqueGatewayConnectorLeaseLifecycle(suite);
@@ -47334,6 +48195,19 @@ int main(void)
     TestSuite suite;
     testNeuronRegistrationKeepsLegacyCarrierUntilBundleProof(suite);
     testTransportCredentialEnrollmentOwner(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "cousin-authority-turn") == 0)
+  {
+    TestSuite suite;
+    testTransportCredentialEnrollmentOwner(suite, false, false, true);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "pair-revoke-federated-drain") == 0)
+  {
+    TestSuite suite;
+    testTransportCredentialEnrollmentOwner(suite, false, true);
+    std::printf("PAIR_REVOKE_FEDERATED_DRAIN_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (getenv("PRODIGY_TEST_TRANSPORT_CREDENTIALS_ONLY") != nullptr)
@@ -48216,6 +49090,8 @@ int main(void)
   testReplicateMasterAuthorityRejectsClusterTakeover(suite);
   testSpinApplicationInvalidPlanUsesSingleTopicFrame(suite);
   testGlobalSingleWriterEndpointReservations(suite);
+  testGlobalSingleWriterStateUploadReplayUsesBrainMembership(suite);
+  testGlobalSingleWriterExistingPlacementReplaysSiblingRuntime(suite);
   testMalformedWriterModeRejectedBeforeAdmission(suite);
   testSpinApplicationRejectsDuplicateNonTaskDeploymentIDWithoutMutation(suite);
   testSpinApplicationProgressAppendsAfterOkayFrame(suite);
@@ -48408,6 +49284,8 @@ int main(void)
   testBrainReplicatedContainerHealthyMarksContainerHealthyOnMaster(suite);
   testBrainContainerHealthyReplicatesRuntimeStateToFollowers(suite);
   testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(suite);
+  testBrainReplicatedAllMastersRuntimeRestoresDurableCardinality(suite);
+  testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(suite);
   testBrainReplicatedContainerRuntimeStateWaitsForDeployment(suite);
   testPersistentRuntimeInventoryRestoresBeforeNeuronReplay(suite);
   testFailedDeploymentCleanerDefersPendingCanonicalRuntime(suite);

@@ -5,66 +5,66 @@
 inline bool Brain::collectFederatedWorkloads(Vector<ProdigyFederatedWorkloadAdvertisement>& workloads) const
 {
   workloads.clear();
-  for (const auto& [applicationID, deployment] : deploymentsByApp) {
-    if (!deployment) continue;
-    const auto& plan = deployment->plan;
-    if (!plan.isStateful || !plan.stateful.federatedWorkloadUUID ||
-        plan.stateful.writerMode != StatefulWriterMode::allMasters ||
-        deployment->state == DeploymentState::decommissioning || deployment->state == DeploymentState::failed) continue;
-    ProdigyFederatedWorkloadAdvertisement ad = {};
-    ad.workloadUUID = plan.stateful.federatedWorkloadUUID;
-    ad.applicationID = applicationID;
-    ad.deploymentID = plan.config.deploymentID();
-    ad.artifactSHA256 = plan.config.containerBlobSHA256;
-    ad.artifactBytes = plan.config.containerBlobBytes;
-    uint32_t shardGroups = deployment->nShardGroups;
-    // Container inventory is transient: a reboot/recovery may momentarily
-    // clear its target and shard counters while this exact admitted plan and
-    // durable derived grants still exist.  Continue publishing only the scope
-    // that an active, current-plan grant already proves; never manufacture a
-    // first grant without inventory.
-    if (!deployment->nTarget() || shardGroups == 0) {
-      shardGroups = 0;
-      for (const auto& granted : masterAuthorityRuntimeState.localCousinServicePermissions) {
-        if (granted.localDeploymentID != ad.deploymentID || granted.logicalWorkloadUUID != ad.workloadUUID ||
-            granted.state != ProdigyLocalCousinServicePermissionState::active ||
-            !prodigyFederatedPermissionIsDerived(granted) ||
-            !localCousinServicePermissionMatchesCurrentLivePlan(granted)) continue;
-        // A stateful-cousin grant deliberately records zero here.  Its slot
-        // only proves a lower bound, not a complete topology.  Re-advertise
-        // a recovered inventory only when another exact derived grant carries
-        // the full count, or when never-shard makes one exact by definition.
-        if (granted.destinationShardGroups != 0) {
-          shardGroups = std::max<uint32_t>(shardGroups, granted.destinationShardGroups);
-        } else if (plan.stateful.neverShard) {
-          shardGroups = 1;
-        }
+  for (const auto& [applicationID, head] : deploymentsByApp) {
+    if (!head) continue;
+    const auto workload = head->plan.stateful.federatedWorkloadUUID;
+    for (auto *deployment = head; deployment; deployment = deployment->previous) {
+      const auto& plan = deployment->plan;
+      if (plan.config.applicationID != applicationID || !plan.isStateful || !workload ||
+          plan.stateful.federatedWorkloadUUID != workload ||
+          plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+          deployment->state == DeploymentState::decommissioning || deployment->state == DeploymentState::failed) break;
+
+      const auto deploymentID = plan.config.deploymentID();
+      const bool hasInventory = deployment->nTarget() && deployment->nShardGroups;
+      uint32_t shardGroups = hasInventory ? deployment->nShardGroups : 0;
+      const ProdigyLocalCousinServicePermission *admitted = nullptr;
+      for (const auto& grant : masterAuthorityRuntimeState.localCousinServicePermissions) {
+        if (grant.localDeploymentID != deploymentID || grant.logicalWorkloadUUID != workload ||
+            grant.state != ProdigyLocalCousinServicePermissionState::active ||
+            !prodigyFederatedPermissionIsDerived(grant) || !localCousinServicePermissionMatchesCurrentLivePlan(grant)) continue;
+        if (!admitted) admitted = &grant;
+        if (hasInventory) break;
+        // With transient inventory, only an exact grant that covers the full
+        // topology can restore the group count. A cousin slot is a lower bound.
+        shardGroups = std::max<uint32_t>(shardGroups, grant.destinationShardGroups ? grant.destinationShardGroups : uint32_t(plan.stateful.neverShard));
       }
-      if (shardGroups == 0) continue;
-    }
-    if (shardGroups >= nStatefulServiceGroupSlots - 1 || (plan.stateful.neverShard && shardGroups != 1)) return false;
-    ad.shardGroups = uint16_t(shardGroups);
-    ad.seedingPrefix = plan.stateful.seedingPrefix;
-    ad.siblingPrefix = plan.stateful.siblingPrefix;
-    ad.cousinPrefix = plan.stateful.cousinPrefix;
-    ad.neverShard = plan.stateful.neverShard;
-    String encoded = {};
-    DeploymentPlan canonical = plan;
-    if (!BitseryEngine::serialize(encoded, canonical) || !prodigyComputeSHA256Hex(encoded, ad.canonicalPlanSHA256) ||
-        !prodigyFederatedWorkloadAdvertisementValid(ad) ||
-        workloads.size() == ProdigyCousinDiscoveryMaximumFederatedWorkloads) return false;
-    // Resource autoscaling mutates the live plan in place. Each existing
-    // grant already checks the bounded scale against its original plan.
-    // Reuse that exact admitted digest when advertising the same deployment.
-    for (const auto& granted : masterAuthorityRuntimeState.localCousinServicePermissions) {
-      if (granted.localDeploymentID == ad.deploymentID && granted.logicalWorkloadUUID == ad.workloadUUID &&
-          granted.state == ProdigyLocalCousinServicePermissionState::active &&
-          prodigyFederatedPermissionIsDerived(granted) && localCousinServicePermissionMatchesCurrentLivePlan(granted)) {
-        ad.canonicalPlanSHA256 = granted.canonicalPlanSHA256;
+      if (!shardGroups) {
+        // A queued version may itself be waiting for the predecessor to finish
+        // remote seeding. Keep that predecessor visible until the handover.
+        if (deployment->state == DeploymentState::waitingToDeploy && !deployment->nTarget()) continue;
         break;
       }
+      // A target-zero queued successor can retain a materialized predecessor
+      // while recovery has not restored derived grants. The predecessor's
+      // exact inventory and canonical plan must remain advertised, or
+      // reconciliation cannot derive the grant that resumes seeding.
+      if (deployment != head && !hasInventory) break;
+      if (shardGroups >= nStatefulServiceGroupSlots - 1 || (plan.stateful.neverShard && shardGroups != 1)) return false;
+
+      ProdigyFederatedWorkloadAdvertisement ad = {};
+      ad.workloadUUID = workload;
+      ad.applicationID = applicationID;
+      ad.deploymentID = deploymentID;
+      ad.artifactSHA256 = plan.config.containerBlobSHA256;
+      ad.artifactBytes = plan.config.containerBlobBytes;
+      ad.shardGroups = uint16_t(shardGroups);
+      ad.seedingPrefix = plan.stateful.seedingPrefix;
+      ad.siblingPrefix = plan.stateful.siblingPrefix;
+      ad.cousinPrefix = plan.stateful.cousinPrefix;
+      ad.neverShard = plan.stateful.neverShard;
+      if (admitted) {
+        // Autoscaling can change the live plan while its admitted digest remains valid.
+        ad.canonicalPlanSHA256 = admitted->canonicalPlanSHA256;
+      } else {
+        String encoded = {};
+        DeploymentPlan canonical = plan;
+        if (!BitseryEngine::serialize(encoded, canonical) || !prodigyComputeSHA256Hex(encoded, ad.canonicalPlanSHA256)) return false;
+      }
+      if (!prodigyFederatedWorkloadAdvertisementValid(ad) || workloads.size() == ProdigyCousinDiscoveryMaximumFederatedWorkloads) return false;
+      workloads.push_back(std::move(ad));
+      break;
     }
-    workloads.push_back(std::move(ad));
   }
   std::sort(workloads.begin(), workloads.end(), [](const auto& a, const auto& b) {
     return a.workloadUUID < b.workloadUUID;
@@ -79,6 +79,7 @@ inline bool Brain::appendFederatedDiscovery(ProdigyCousinDiscoverySnapshot& snap
   if (!collectFederatedWorkloads(snapshot.workloads)) return false;
   const auto now = Time::now<TimeResolution::ms>();
   snapshot.protocolVersion = ProdigyCousinDiscoverySnapshot::federationVersion;
+  Vector<const CousinRouteRecord *> withdrawals = {};
   for (const auto& route : masterAuthorityRuntimeState.cousinRoutes) {
     if (route.pairUUID != snapshot.pairUUID || route.sourceClusterUUID != brainConfig.clusterUUID ||
         route.destinationClusterUUID != snapshot.peerClusterUUID) continue;
@@ -90,10 +91,15 @@ inline bool Brain::appendFederatedDiscovery(ProdigyCousinDiscoverySnapshot& snap
     if (!cousinRouteTerminal(route) && (!localCousinServicePermissionMatchesCurrentLivePlan(*source) ||
         route.keyEpoch != snapshot.keyEpoch || route.rootGeneration != snapshot.rootGeneration)) continue;
     if (route.expiresAtMs <= now || !prodigyCousinDiscoveryRouteOfferValid(snapshot, route)) continue;
+    if (cousinRouteTerminal(route)) {
+      withdrawals.push_back(&route);
+      continue;
+    }
     if (snapshot.routeOffers.size() == ProdigyCousinDiscoveryMaximumRouteOffers) return false;
     snapshot.routeOffers.push_back(route);
   }
-  return prodigyCousinDiscoverySnapshotValid(snapshot);
+  return prodigyAppendCousinDiscoveryWithdrawals(snapshot, withdrawals, uint64_t(now) / 2000) &&
+      prodigyCousinDiscoverySnapshotValid(snapshot);
 }
 
 // An elected Brain submits only its own half to the same durable validators
@@ -359,9 +365,13 @@ inline bool Brain::reconcileFederatedPeer(const ProdigyCousinDiscoverySnapshot& 
     // retirement even if its canonical-plan hash still matches.
     const auto localDeployment = deployments.find(old.localDeploymentID);
     const auto currentApplication = deploymentsByApp.find(old.localApplicationID);
+    const bool stillAdvertised = std::any_of(local.workloads.begin(), local.workloads.end(), [&](const auto& workload) {
+      return workload.deploymentID == old.localDeploymentID && workload.workloadUUID == old.logicalWorkloadUUID &&
+          workload.canonicalPlanSHA256 == old.canonicalPlanSHA256;
+    });
     const bool localRetired = localDeployment == deployments.end() || localDeployment->second == nullptr ||
-        currentApplication == deploymentsByApp.end() || currentApplication->second != localDeployment->second ||
-        currentApplication->second->plan.config.deploymentID() != old.localDeploymentID ||
+        localDeployment->second->plan.config.deploymentID() != old.localDeploymentID ||
+        currentApplication == deploymentsByApp.end() || (!stillAdvertised && currentApplication->second != localDeployment->second) ||
         localDeployment->second->state == DeploymentState::failed ||
         localDeployment->second->state == DeploymentState::decommissioning;
     if (!localRetired && localCousinServicePermissionMatchesCurrentLivePlan(old) && !peerReplacement) continue;

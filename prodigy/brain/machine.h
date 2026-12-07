@@ -77,6 +77,9 @@ public:
   int64_t clusterPairProjectionSentAtMs = 0;
   String clusterPairProjectionFingerprint;
   String clusterPairProjectionAcknowledgedFingerprint;
+  String clusterPairLegacyChallengeTarget;
+  uint64_t clusterPairLegacyChallengeGeneration = 0;
+  bool clusterPairLegacyChallengePending = false;
 
   // Advertised during registration. Discovery records are accepted only from
   // a current control-stream incarnation that explicitly supports their
@@ -107,6 +110,9 @@ public:
     clusterPairProjectionSentAtMs = 0;
     clusterPairProjectionFingerprint.clear();
     clusterPairProjectionAcknowledgedFingerprint.clear();
+    clusterPairLegacyChallengeTarget.clear();
+    clusterPairLegacyChallengeGeneration = 0;
+    clusterPairLegacyChallengePending = false;
     cousinDiscoveryCapable = false;
     cousinDiscoveryVersion = 0;
     verifiedInstalledBundleSHA256.clear();

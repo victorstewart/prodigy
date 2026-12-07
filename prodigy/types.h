@@ -862,6 +862,23 @@ struct SystemContainerRuntimePlan {
   {
     return kind != SystemContainerKind::none;
   }
+
+  void clearGatewayLaunchMetadata(void)
+  {
+    if (kind != SystemContainerKind::crossClusterMasqueGateway) return;
+    // Neuron derives these observations after admitting the typed authority.
+    // They do not identify the Brain plan across a control-stream replacement.
+    gatewayReadinessSocket.clear();
+    gatewayLaunchToken.clear();
+    gatewayRecoverySocket.clear();
+    gatewayRecoveryToken.clear();
+    gatewayRole.clear();
+    gatewayRoutes.clear();
+    gatewayEndpoint.clear();
+    gatewayLocalIdentity.clear();
+    gatewayPeerIdentity.clear();
+    gatewayPeerTrust.clear();
+  }
 };
 
 // Neutral, credential-free identity for one private-BGP delivery.  It lives
@@ -7759,6 +7776,7 @@ public:
   bool writable = false;
   bool clientServing = false;
   bool allMasters = false;
+  StatefulTopologyServingMode servingMode = StatefulTopologyServingMode::none;
   uint128_t siblingSessionUUID = 0;
   uint64_t siblingSessionGeneration = 0;
   bool siblingSessionHealthy = false;
@@ -7797,6 +7815,13 @@ static void serializeDeploymentIdentityStatefulMemberV4(S&& serializer, Deployme
   serialize(serializer, member);
   serializer.text1b(member.sourceContentWatermarkSHA256, 64);
   serializer.text1b(member.sourceCatchupWatermarkSHA256, 64);
+}
+
+template <typename S>
+static void serializeDeploymentIdentityStatefulMemberV7(S&& serializer, DeploymentIdentityStatefulMember& member)
+{
+  serializeDeploymentIdentityStatefulMemberV4(serializer, member);
+  serializer.value1b(member.servingMode);
 }
 
 // app6's persistent Truth mesh observation.  Each entry is emitted by the
@@ -7881,7 +7906,7 @@ public:
 // Supported versions are additive; consumers still enforce the minimum
 // version containing the fields on which their specific decision depends.
 static inline bool prodigyDeploymentIdentityReportVersionSupported(uint32_t version, uint32_t minimum = 1)
-{ return minimum >= 1 && minimum <= 6 && version >= minimum && version <= 6; }
+{ return minimum >= 1 && minimum <= 7 && version >= minimum && version <= 7; }
 
 template <typename S>
 static void serialize(S&& serializer, DeploymentIdentityReport& report)
@@ -7920,7 +7945,8 @@ static void serialize(S&& serializer, DeploymentIdentityReport& report)
   }
   if (report.version >= 3) {
     serializer.container(report.statefulRuntimeCohort, 64, [&](auto& nested, DeploymentIdentityStatefulMember& member) {
-      if (report.version >= 4) serializeDeploymentIdentityStatefulMemberV4(nested, member);
+      if (report.version >= 7) serializeDeploymentIdentityStatefulMemberV7(nested, member);
+      else if (report.version >= 4) serializeDeploymentIdentityStatefulMemberV4(nested, member);
       else serialize(nested, member);
       if (report.version >= 5) nested.object(member.nativeSourceCutReceipt);
     });
@@ -11467,7 +11493,7 @@ static inline bool prodigyContainerDatacenterSitePrefixValid(const IPPrefix& pre
 
 class CrossClusterMasqueGatewayAuthority {
 public:
-  static constexpr uint32_t version = 3;
+  static constexpr uint32_t version = 4;
   uint32_t protocolVersion = version;
   uint128_t pairUUID = 0, pairOperationUUID = 0;
   uint128_t localClusterUUID = 0, peerClusterUUID = 0;
@@ -11493,12 +11519,18 @@ public:
   CrossClusterMasqueGatewayRole localRole = CrossClusterMasqueGatewayRole::listener;
   CrossClusterMasqueGatewayState state = CrossClusterMasqueGatewayState::active;
   uint8_t gatewaySlot = 0;
+  // This is the durable local runtime identity, not the pair's tunnel slot.
+  // It must remain unchanged when another remote-site pair is added.
+  uint8_t runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
 };
 template <typename S> static void serialize(S&& s, CrossClusterMasqueGatewayAuthority& r) {
   s.value4b(r.protocolVersion); s.value16b(r.pairUUID); s.value16b(r.pairOperationUUID); s.value16b(r.localClusterUUID); s.value16b(r.peerClusterUUID); s.value16b(r.localMachineUUID); s.value16b(r.peerMachineUUID);
   s.value1b(r.localDatacenterFragment); s.value1b(r.peerDatacenterFragment); s.object(r.localSitePrefix); s.object(r.peerSitePrefix); s.text1b(r.artifactSHA256, 64); s.value8b(r.artifactBytes); s.object(r.listenerPublicUDPEndpoint); s.value2b(r.listenerPublicUDPPort); s.value1b(r.tunnelSlot); s.text1b(r.privateTunnelInterface, 15); s.object(r.privateTunnelLocalIPv6); s.object(r.privateTunnelPeerIPv6); s.value2b(r.privateLocalASN); s.value2b(r.privatePeerASN); s.value4b(r.privateLocalBGPID); s.value4b(r.privatePeerBGPID); s.text1b(r.privateSessionCredentialSHA256, 64); s.text1b(r.localIdentitySHA256, 64); s.text1b(r.peerIdentitySHA256, 64); s.text1b(r.peerTrustSHA256, 64); s.value8b(r.generation); s.value8b(r.pairAuthorityGeneration); s.value8b(r.keyGeneration); s.value1b(r.localRole); s.value1b(r.state);
   // Version three append: old records cannot silently acquire a host slot.
   s.value1b(r.gatewaySlot);
+  // Version four append: a persisted authority, rather than pair UUID order,
+  // owns its reserved gateway runtime identity.
+  if (r.protocolVersion >= 4) s.value1b(r.runtimeFragment);
 }
 
 enum class ProdigyCrossClusterPathFaultDirection : uint8_t { localToPeer = 1, peerToLocal = 2 };
@@ -11537,7 +11569,8 @@ static inline bool prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(co
       prodigyContainerDatacenterSitePrefixValid(a.localSitePrefix, a.localDatacenterFragment) &&
       prodigyContainerDatacenterSitePrefixValid(a.peerSitePrefix, a.peerDatacenterFragment) && !a.localSitePrefix.equals(a.peerSitePrefix) &&
       prodigyIsSHA256HexDigest(a.artifactSHA256) && a.artifactBytes != 0 && !a.listenerPublicUDPEndpoint.isNull() && a.listenerPublicUDPPort != 0 &&
-      a.tunnelSlot < 3 && a.gatewaySlot < 3 && a.privateTunnelInterface.size() != 0 && a.privateTunnelInterface.size() <= 15 &&
+      a.tunnelSlot < 3 && a.gatewaySlot < 3 && prodigyCrossClusterMasqueGatewayRuntimeFragmentValid(a.runtimeFragment) &&
+      a.privateTunnelInterface.size() != 0 && a.privateTunnelInterface.size() <= 15 &&
       a.privateTunnelLocalIPv6.is6 && a.privateTunnelPeerIPv6.is6 && !a.privateTunnelLocalIPv6.isNull() && !a.privateTunnelPeerIPv6.isNull() && !a.privateTunnelLocalIPv6.equals(a.privateTunnelPeerIPv6) &&
       a.privateLocalASN != 0 && a.privatePeerASN != 0 && a.privateLocalBGPID != 0 && a.privatePeerBGPID != 0 && prodigyIsSHA256HexDigest(a.privateSessionCredentialSHA256) &&
       prodigyIsSHA256HexDigest(a.localIdentitySHA256) && prodigyIsSHA256HexDigest(a.peerIdentitySHA256) &&
@@ -11671,7 +11704,7 @@ static inline bool prodigyAppendCrossClusterMasqueGatewayAuthorityEnvironment(
 static inline bool prodigyCrossClusterMasqueGatewayAuthorityScopeMatches(
     const CrossClusterMasqueGatewayAuthority& a,
     const CrossClusterMasqueGatewayAuthority& b,
-    bool allowCredentialRotation = false)
+    bool allowCredentialRotation = false, bool allowRuntimeFragmentChange = false)
 {
   return a.pairUUID == b.pairUUID && a.pairOperationUUID == b.pairOperationUUID &&
       a.localClusterUUID == b.localClusterUUID && a.peerClusterUUID == b.peerClusterUUID &&
@@ -11679,7 +11712,9 @@ static inline bool prodigyCrossClusterMasqueGatewayAuthorityScopeMatches(
       a.localDatacenterFragment == b.localDatacenterFragment &&
       a.peerDatacenterFragment == b.peerDatacenterFragment &&
       a.localSitePrefix.equals(b.localSitePrefix) && a.peerSitePrefix.equals(b.peerSitePrefix) &&
-      a.tunnelSlot == b.tunnelSlot && a.gatewaySlot == b.gatewaySlot && a.privateTunnelInterface == b.privateTunnelInterface &&
+      a.tunnelSlot == b.tunnelSlot && a.gatewaySlot == b.gatewaySlot &&
+      (allowRuntimeFragmentChange || a.runtimeFragment == b.runtimeFragment) &&
+      a.privateTunnelInterface == b.privateTunnelInterface &&
       a.privateTunnelLocalIPv6.equals(b.privateTunnelLocalIPv6) && a.privateTunnelPeerIPv6.equals(b.privateTunnelPeerIPv6) &&
       a.privateLocalASN == b.privateLocalASN && a.privatePeerASN == b.privatePeerASN &&
       a.privateLocalBGPID == b.privateLocalBGPID && a.privatePeerBGPID == b.privatePeerBGPID &&
@@ -11707,7 +11742,7 @@ static inline bool prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(
       prodigyCrossClusterMasqueGatewayPrivateBGPTupleMatches(next);
   if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(previous) ||
       !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(next) ||
-      (!prodigyCrossClusterMasqueGatewayAuthorityScopeMatches(previous, next, reactivation) && !peerReplacement) ||
+      (!prodigyCrossClusterMasqueGatewayAuthorityScopeMatches(previous, next, reactivation, reactivation) && !peerReplacement) ||
       (previous.state != CrossClusterMasqueGatewayState::active && !reactivation) ||
       next.generation <= previous.generation ||
       next.pairAuthorityGeneration < previous.pairAuthorityGeneration ||
@@ -11738,10 +11773,52 @@ static inline bool prodigyCrossClusterMasqueGatewayAuthoritiesValid(const Vector
       const auto& candidate = records[other];
       if (candidate.localMachineUUID != r.localMachineUUID ||
           candidate.state != CrossClusterMasqueGatewayState::active) continue;
-      if (candidate.pairUUID == r.pairUUID || candidate.privateTunnelInterface == r.privateTunnelInterface) return false;
+      if (candidate.pairUUID == r.pairUUID || candidate.privateTunnelInterface == r.privateTunnelInterface ||
+          candidate.runtimeFragment == r.runtimeFragment) return false;
       ++machineAuthorities;
     }
     if (machineAuthorities >= 2) return false;
+  }
+  return true;
+}
+// V3 selected the runtime fragment by sorting the effective pairs on each
+// machine. Recover that choice once when reading persisted V3 authority.
+// A V4 assignment is already durable and takes precedence on a mixed host.
+static inline bool prodigyRestoreLegacyGatewayFragments(Vector<CrossClusterMasqueGatewayAuthority>& records)
+{
+  if (std::none_of(records.begin(), records.end(), [](const auto& row) { return row.protocolVersion == 3; }))
+    return true;
+
+  const uint8_t first = prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
+  const uint8_t second = prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond;
+  for (auto& row : records)
+  {
+    if (row.protocolVersion != 3) continue;
+    uint8_t fragment = first;
+    if (row.state == CrossClusterMasqueGatewayState::active)
+    {
+      bool firstUsed = false, secondUsed = false;
+      unsigned activePeers = 0;
+      for (const auto& peer : records)
+      {
+        if (&peer == &row || peer.localClusterUUID != row.localClusterUUID ||
+            peer.localMachineUUID != row.localMachineUUID || peer.state != CrossClusterMasqueGatewayState::active) continue;
+        if (++activePeers > 1 || peer.pairUUID == row.pairUUID) return false;
+        if (peer.protocolVersion == 3)
+          fragment = peer.pairUUID < row.pairUUID ? second : first;
+        else if (peer.protocolVersion == 4 && prodigyCrossClusterMasqueGatewayRuntimeFragmentValid(peer.runtimeFragment))
+        {
+          firstUsed = peer.runtimeFragment == first;
+          secondUsed = peer.runtimeFragment == second;
+        }
+        else return false;
+      }
+      if (firstUsed) fragment = second;
+      if (secondUsed) fragment = first;
+    }
+    row.protocolVersion = CrossClusterMasqueGatewayAuthority::version;
+    row.runtimeFragment = fragment;
+    if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(row)) return false;
   }
   return true;
 }
@@ -11752,28 +11829,23 @@ static inline bool prodigyCrossClusterMasqueGatewayAuthoritiesEqual(const Vector
   return true;
 }
 
-// The durable ledger is sorted by pair UUID and retains withdrawal
-// tombstones. Ranking the supplied set keeps an existing process on its
-// reserved fragment while a withdrawn runtime is still terminally fenced.
-// Brain supplies its machine-local effective set after that fence; the raw
-// durable ledger deliberately does not reclaim or renumber a slot by itself.
+// The registry assigns and durably records the reserved fragment for each
+// machine-local authority.  Do not derive it from pair UUID ordering: adding a
+// lower UUID pair must not change an already-running gateway's /128 identity.
 static inline uint8_t prodigyCrossClusterMasqueGatewayRuntimeFragment(
     const Vector<CrossClusterMasqueGatewayAuthority>& records,
     uint128_t pairUUID,
     uint128_t localMachineUUID)
 {
   if (pairUUID == 0 || localMachineUUID == 0) return 0;
-  uint8_t rank = 0;
-  bool found = false;
   for (const auto& record : records)
   {
     if (record.localMachineUUID != localMachineUUID) continue;
-    if (record.pairUUID == pairUUID) found = true;
-    else if (record.pairUUID < pairUUID) ++rank;
+    if (record.pairUUID == pairUUID &&
+        prodigyCrossClusterMasqueGatewayRuntimeFragmentValid(record.runtimeFragment))
+      return record.runtimeFragment;
   }
-  if (!found || rank > 1) return 0;
-  return rank == 0 ? prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst :
-      prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond;
+  return 0;
 }
 
 static inline SystemContainerEgressPolicy prodigyCrossClusterMasqueGatewayEgressPolicy(
@@ -11849,6 +11921,11 @@ template <typename S> static void serialize(S&& s, ProdigyCrossClusterMasqueGate
   s.value4b(p.protocolVersion);
   s.container(p.authorities, ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords,
       [](auto& nested, CrossClusterMasqueGatewayAuthority& authority) { nested.object(authority); });
+  // During a serial upgrade an older Brain can send this complete projection
+  // to a newer Neuron before it performs its first authenticated state upload.
+  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+    if (!prodigyRestoreLegacyGatewayFragments(p.authorities))
+      s.adapter().error(bitsery::ReaderError::InvalidData);
 }
 static inline bool prodigyCrossClusterMasqueGatewayAuthorityProjectionValid(
     const ProdigyCrossClusterMasqueGatewayAuthorityProjection& projection,
@@ -13964,7 +14041,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords,
         [](auto& nested, CrossClusterMasqueGatewayAuthority& authority) { nested.object(authority); });
     if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
-      if (!prodigyCrossClusterMasqueGatewayAuthoritiesValid(state.crossClusterMasqueGatewayAuthorities, 0))
+      if (!prodigyRestoreLegacyGatewayFragments(state.crossClusterMasqueGatewayAuthorities) ||
+          !prodigyCrossClusterMasqueGatewayAuthoritiesValid(state.crossClusterMasqueGatewayAuthorities, 0))
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
   }
   else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
@@ -14223,9 +14301,14 @@ static inline bool prodigyCousinProtectedWormholePlanValid(const DeploymentPlan&
       prodigyWormholeRequiresPairAdmission(desired, wormhole.containerPort, wormhole.layer4);
 }
 
+static inline bool prodigyOrdinarySeedApplication(uint16_t app)
+{
+  return app == 2 || app == 3 || app == 4 || app == 5;
+}
+
 static inline bool prodigyCousinSourceContainerStateEligible(
     const ProdigyLocalCousinServicePermission& permission, ContainerState state,
-    bool runtimeReady, const StatefulTopology& topology)
+    bool runtimeReady, const StatefulTopology& topology, bool privateDatabasePeer = false)
 {
   if (!runtimeReady) return false;
   if (state == ContainerState::healthy) return true;
@@ -14233,8 +14316,12 @@ static inline bool prodigyCousinSourceContainerStateEligible(
       (state != ContainerState::scheduled && state != ContainerState::crashedRestarting)) return false;
   if (permission.purpose == ProdigyCousinServicePurpose::clientAuthority)
     return permission.localHalf == CousinRouteHalf::source;
-  if (permission.purpose != ProdigyCousinServicePurpose::sibling &&
-      permission.purpose != ProdigyCousinServicePurpose::seeding) return false;
+  const bool seedOrSibling = permission.purpose == ProdigyCousinServicePurpose::sibling || permission.purpose == ProdigyCousinServicePurpose::seeding;
+  const bool kvChangeStream = permission.purpose == ProdigyCousinServicePurpose::statefulCousin &&
+      (permission.localApplicationID == MeshRegistry::Hot::applicationID || permission.localApplicationID == MeshRegistry::Cold::applicationID);
+  if (privateDatabasePeer && topology.servingMode == StatefulTopologyServingMode::serve && permission.localHalf == CousinRouteHalf::source &&
+      prodigyOrdinarySeedApplication(permission.localApplicationID) && permission.localApplicationID == permission.peerApplicationID && (seedOrSibling || kvChangeStream)) return true;
+  if (!seedOrSibling) return false;
   return topology.servingMode == StatefulTopologyServingMode::catchupOnly ||
       (topology.servingMode == StatefulTopologyServingMode::applicationDataAuthority &&
        prodigyStatefulDataAuthorityValid(topology.dataAuthority) && !prodigyStatefulTopologyServesClients(topology));
@@ -14349,7 +14436,7 @@ static inline bool prodigyCousinPermissionContainerPlanMatches(
   if (!prodigyCousinServicePermissionGroupValid(permission, group, groups) ||
       service != prodigyCousinPermissionServiceForRoles(permission, plan.statefulMeshRoles)) return false;
   if (permission.localHalf == CousinRouteHalf::source ?
-      !prodigyCousinSourceContainerStateEligible(permission, plan.state, plan.runtimeReady, plan.statefulTopology) :
+      !prodigyCousinSourceContainerStateEligible(permission, plan.state, plan.runtimeReady, plan.statefulTopology, privateSession && plan.isStateful) :
       (plan.state != ContainerState::healthy || !plan.runtimeReady || !prodigyStatefulTopologyServesClients(plan.statefulTopology))) return false;
   if (permission.localHalf == CousinRouteHalf::source &&
       !prodigyCousinSourceSubscriptionMatches(permission, service, plan.subscriptions, plan.state)) return false;
@@ -14918,8 +15005,11 @@ static inline StatefulInitialStoreDisposition prodigyStatefulInitialStoreDisposi
     }
     else if (role == StatefulMeshRole::seeding)
     {
+      const bool ordinaryRemoteOnly = plan.statefulTopology.servingMode == StatefulTopologyServingMode::serve &&
+          prodigyOrdinarySeedApplication(plan.config.applicationID) && subscription.service == service &&
+          subscription.startAt == ContainerState::scheduled && subscription.stopAt == ContainerState::destroying;
       if (subscription.nature != SubscriptionNature::none ||
-          !prodigyStatefulTopologyIsAllMastersSeedBootstrap(plan.statefulTopology))
+          (!ordinaryRemoteOnly && !prodigyStatefulTopologyIsAllMastersSeedBootstrap(plan.statefulTopology)))
       {
         return StatefulInitialStoreDisposition::mustRecover;
       }

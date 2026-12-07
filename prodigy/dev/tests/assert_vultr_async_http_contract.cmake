@@ -20,7 +20,6 @@ foreach(FORBIDDEN IN ITEMS
       message(FATAL_ERROR "Vultr retains forbidden private transport/blocking surface: ${FORBIDDEN}")
    endif()
 endforeach()
-
 foreach(REQUIRED IN ITEMS
       "ProdigyHostHttpOperation operation"
       "ProdigyHostDelayOperation operation"
@@ -31,7 +30,10 @@ foreach(REQUIRED IN ITEMS
       "request.originPolicy.requiredService.assign(\"443\"_ctv)"
       "request.responseBytes = maximumResponseBytes"
       "co_await client.sendBatch"
-      "co_await client.wait")
+      "co_await client.wait"
+      "vultr tag detail-get failed kind={} transport={itoa} http={itoa}"
+      "vultr tag patch failed kind={} transport={itoa} http={itoa} tags={itoa} historicalProdigyClusterTags={itoa}"
+      "vultr machine tag update failed: {}")
    string(FIND "${HTTP}${VULTR}" "${REQUIRED}" FOUND)
    if(FOUND EQUAL -1)
       message(FATAL_ERROR "Vultr async HTTP contract missing: ${REQUIRED}")

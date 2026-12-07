@@ -349,6 +349,38 @@ static inline bool prodigyCousinDiscoverySnapshotValid(const ProdigyCousinDiscov
   return true;
 }
 
+// A complete catalog always carries its live offers. Terminal offers only close
+// existing leases. Rotate them across publications when their histories no
+// longer fit alongside the live catalog, up to the same wire limits.
+static inline bool prodigyAppendCousinDiscoveryWithdrawals(
+    ProdigyCousinDiscoverySnapshot& snapshot, const Vector<const CousinRouteRecord *>& withdrawals,
+    uint64_t turn)
+{
+  const size_t live = snapshot.routeOffers.size();
+  if (live > ProdigyCousinDiscoveryMaximumRouteOffers) return false;
+  String encoded = {};
+  size_t used = BitseryEngine::serialize(encoded, snapshot);
+  if (!used || used > ProdigyCousinDiscoveryMaximumBytes) return false;
+  const size_t available = ProdigyCousinDiscoveryMaximumRouteOffers - live;
+  if (withdrawals.empty() || !available) return true;
+  // Bitsery encodes counts from 0 through 127 in a single byte. Appending
+  // an offer contributes exactly its own serialized size to this container.
+  static_assert(ProdigyCousinDiscoveryMaximumRouteOffers < 128);
+  const size_t start = turn % withdrawals.size();
+  for (size_t i = 0; i < withdrawals.size() && snapshot.routeOffers.size() - live < available; ++i) {
+    const auto& route = *withdrawals[(start + i) % withdrawals.size()];
+    const auto size = BitseryEngine::serialize(encoded, route);
+    if (!size) return false;
+    if (size > ProdigyCousinDiscoveryMaximumBytes - used) continue;
+    snapshot.routeOffers.push_back(route);
+    used += size;
+  }
+  // Identical complete catalogs have identical wire bytes across turns.
+  std::sort(snapshot.routeOffers.begin() + live, snapshot.routeOffers.end(),
+      [](const auto& a, const auto& b) { return a.routeUUID < b.routeUUID; });
+  return true;
+}
+
 static inline bool prodigyCousinDiscoveryPublicationValid(const ProdigyCousinDiscoveryPublication& publication)
 {
   return publication.protocolVersion == ProdigyCousinDiscoveryPublication::version && publication.nodeUUID != 0 &&

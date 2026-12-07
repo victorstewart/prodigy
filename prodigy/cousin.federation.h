@@ -209,6 +209,17 @@ static inline bool prodigyFederatedDeriveCousinRouteWithdrawal(
   return cousinRouteStructurallyValid(withdrawn) && cousinRouteTransitionAllowed(active, withdrawn);
 }
 
+static inline uint128_t prodigyFederatedRouteOperationUUID(const CousinRouteRecord& route)
+{
+  String scope = {};
+  prodigyFederatedAppendField(scope, "route", route.routeUUID);
+  prodigyFederatedAppendField(scope, "epoch", route.keyEpoch);
+  prodigyFederatedAppendField(scope, "root", route.rootGeneration);
+  prodigyFederatedAppendField(scope, "generation", route.generation);
+  prodigyFederatedAppendField(scope, "state", uint64_t(route.state));
+  return prodigyFederatedDomainUUID("prodigy.federation.route-operation.v1", scope);
+}
+
 // A coordinator supplies the discovered exact counterpart.  The derivation is
 // stable for one source/destination container pair; a replacement counterpart
 // therefore has a distinct route identity and cannot overwrite a manual route.
@@ -266,13 +277,7 @@ static inline bool prodigyFederatedDeriveCousinRoute(
   derived.endpointKind = CousinRouteEndpointKind::privateContainer; derived.keyEpoch = keyEpoch; derived.rootGeneration = rootGeneration;
   derived.state = desiredState; derived.issuedAtMs = nowMs; derived.expiresAtMs = nowMs + lifetimeMs;
   derived.generation = existing && !cousinRouteTerminal(*existing) ? existing->generation + 1 : 1;
-  String operationScope = {};
-  prodigyFederatedAppendField(operationScope, "route", routeUUID);
-  prodigyFederatedAppendField(operationScope, "epoch", keyEpoch);
-  prodigyFederatedAppendField(operationScope, "root", rootGeneration);
-  prodigyFederatedAppendField(operationScope, "generation", derived.generation);
-  prodigyFederatedAppendField(operationScope, "state", uint64_t(desiredState));
-  derived.operationUUID = prodigyFederatedDomainUUID("prodigy.federation.route-operation.v1", operationScope);
+  derived.operationUUID = prodigyFederatedRouteOperationUUID(derived);
   if (existing && !cousinRouteTerminal(*existing)) {
     derived.priorOperationUUIDs = existing->priorOperationUUIDs;
     if (!cousinRouteRememberPriorOperationUUID(derived, existing->operationUUID)) return false;

@@ -1,4 +1,4 @@
-#include <prodigy/iaas/vultr/vultr.http.h>
+#include <prodigy/iaas/vultr/vultr.h>
 
 #include <cstdio>
 
@@ -160,5 +160,102 @@ int main(void)
                "vultr_wait_uses_injected_ring_delay");
   delay.complete();
   suite.expect(probe.delayComplete, "vultr_wait_resumes_on_timeout");
+
+  String currentClusterTag = "prodigy-cluster-0xceeb1c637962329d459ff49553b49f24"_ctv;
+  Vector<String> tags = {};
+  for (uint32_t i = 0; i < 48; ++i)
+  {
+    String historic = {};
+    historic.assign("prodigy-cluster-0x00000000000000000000000000000000"_ctv);
+    constexpr char hex[] = "0123456789abcdef";
+    historic[18] = '1';
+    historic[historic.size() - 1] = hex[i & 0xf];
+    historic[historic.size() - 2] = hex[(i >> 4) & 0xf];
+    tags.push_back(std::move(historic));
+  }
+  tags.push_back("prodigy"_ctv);
+  tags.push_back("prodigy"_ctv);
+  tags.push_back(currentClusterTag);
+  tags.push_back(currentClusterTag);
+  tags.push_back("owner=platform"_ctv);
+  tags.push_back("prodigy-custom-user-tag"_ctv);
+  tags.push_back("prodigy-cluster-ceeb1c637962329d459ff49553b49f24"_ctv);
+  tags.push_back("prodigy-cluster-0xCEEB1C637962329D459FF49553B49F24"_ctv);
+  tags.push_back("prodigy-cluster-0x00ceeb1c637962329d459ff49553b49f24"_ctv);
+  tags.push_back("prodigy-cluster-0123"_ctv);
+  tags.push_back("prodigy-cluster-0x00000000000000000000000000000000-extra"_ctv);
+
+  VultrMachineTagReconciliation reconciled = vultrReconcileMachineTags(tags, currentClusterTag);
+  suite.expect(reconciled.totalTagCount == 59 && reconciled.historicalProdigyClusterTagCount == 48 &&
+                   reconciled.prodigyTagCount == 2 && reconciled.currentClusterTagCount == 2 &&
+                   reconciled.alreadyCanonical() == false,
+               "vultr_membership_reconciliation_counts_only_exact_product_history");
+  suite.expect(reconciled.retainedTags.size() == 7 && reconciled.retainedTags[0] == "owner=platform"_ctv &&
+                   reconciled.retainedTags[1] == "prodigy-custom-user-tag"_ctv &&
+                   reconciled.retainedTags[2] == "prodigy-cluster-ceeb1c637962329d459ff49553b49f24"_ctv &&
+                   reconciled.retainedTags[3] == "prodigy-cluster-0xCEEB1C637962329D459FF49553B49F24"_ctv &&
+                   reconciled.retainedTags[4] == "prodigy-cluster-0x00ceeb1c637962329d459ff49553b49f24"_ctv &&
+                   reconciled.retainedTags[5] == "prodigy-cluster-0123"_ctv &&
+                   reconciled.retainedTags[6] == "prodigy-cluster-0x00000000000000000000000000000000-extra"_ctv,
+               "vultr_membership_reconciliation_preserves_custom_and_malformed_lookalikes");
+  reconciled.retainedTags.push_back("prodigy"_ctv);
+  reconciled.retainedTags.push_back(currentClusterTag);
+  VultrMachineTagReconciliation rerun = vultrReconcileMachineTags(reconciled.retainedTags, currentClusterTag);
+  std::string_view currentClusterTagView(reinterpret_cast<const char *>(currentClusterTag.data()), currentClusterTag.size());
+  suite.expect(rerun.alreadyCanonical() && rerun.retainedTags.size() == 7 &&
+                   vultrIsProdigyClusterMembershipTag(currentClusterTagView) &&
+                   vultrIsProdigyClusterMembershipTag("prodigy-cluster-0xCEEB1C637962329D459FF49553B49F24") == false &&
+                   vultrIsProdigyClusterMembershipTag("prodigy-cluster-ceeb1c637962329d459ff49553b49f24") == false &&
+                   vultrIsProdigyClusterMembershipTag("prodigy-cluster-0x00ceeb1c637962329d459ff49553b49f24") == false &&
+                   rerun.prodigyTagCount == 1 && rerun.currentClusterTagCount == 1,
+               "vultr_membership_reconciliation_is_idempotent_after_exact_replacement");
+
+  {
+    Vector<String> retiringInput = {};
+    retiringInput.push_back("prodigy"_ctv);
+    retiringInput.push_back("owner=platform"_ctv);
+    retiringInput.push_back("prodigy-cluster-0x1234"_ctv);
+    retiringInput.push_back("prodigy-cluster-0x5678"_ctv);
+    retiringInput.push_back("prodigy-cluster-0x1234"_ctv);
+    retiringInput.push_back("prodigy-cluster-1234"_ctv);
+    Vector<String> retired = {};
+    suite.expect(vultrRetireMachineMembershipTag(retiringInput, "prodigy-cluster-0x1234"_ctv, retired) &&
+                     retired.size() == 4 && retired[0] == "prodigy"_ctv && retired[1] == "owner=platform"_ctv &&
+                     retired[2] == "prodigy-cluster-0x5678"_ctv && retired[3] == "prodigy-cluster-1234"_ctv,
+                 "vultr_membership_retirement_removes_only_departing_exact_canonical_tag");
+    Vector<String> secondPass = {};
+    suite.expect(vultrRetireMachineMembershipTag(retired, "prodigy-cluster-0x1234"_ctv, secondPass) &&
+                     vultrExactMachineTagsMatch(secondPass, retired),
+                 "vultr_membership_retirement_is_idempotent_when_departing_tag_already_absent");
+    Vector<String> finalOwner = {};
+    finalOwner.push_back("prodigy"_ctv);
+    finalOwner.push_back("prodigy-cluster-0x1234"_ctv);
+    finalOwner.push_back("keep"_ctv);
+    suite.expect(vultrRetireMachineMembershipTag(finalOwner, "prodigy-cluster-0x1234"_ctv, secondPass) &&
+                     secondPass.size() == 1 && secondPass[0] == "keep"_ctv,
+                 "retiring_the_last_membership_releases_its_base_tag");
+    Vector<String> noClaim = {};
+    noClaim.push_back("prodigy"_ctv);
+    noClaim.push_back("keep"_ctv);
+    suite.expect(vultrRetireMachineMembershipTag(noClaim, "prodigy-cluster-0x1234"_ctv, secondPass) &&
+                     vultrExactMachineTagsMatch(secondPass, noClaim),
+                 "retirement_without_the_departing_membership_preserves_other_tags");
+    suite.expect(vultrRetireMachineMembershipTag(retiringInput, "prodigy-cluster-0x0012"_ctv, secondPass) == false &&
+                     vultrRetireMachineMembershipTag(retiringInput, "prodigy-cluster-1234"_ctv, secondPass) == false,
+                 "vultr_membership_retirement_rejects_noncanonical_or_padded_departing_tag");
+  }
+
+  simdjson::dom::parser tagParser;
+  simdjson::dom::element malformedTagDocument;
+  simdjson::dom::element validEmptyTagDocument;
+  Vector<String> parsedTags = {};
+  std::string malformedJSON = "{\"tags\":[\"custom\",7]}";
+  std::string emptyJSON = "{\"tags\":[]}";
+  bool malformedParsed = tagParser.parse(malformedJSON).get(malformedTagDocument) == simdjson::SUCCESS &&
+                         vultrExtractStringMachineTags(malformedTagDocument, parsedTags);
+  bool emptyParsed = tagParser.parse(emptyJSON).get(validEmptyTagDocument) == simdjson::SUCCESS &&
+                     vultrExtractStringMachineTags(validEmptyTagDocument, parsedTags) && parsedTags.size() == 0;
+  suite.expect(malformedParsed == false && emptyParsed,
+               "vultr_membership_reconciliation_fails_closed_for_nonstring_provider_tags");
   return suite.failed == 0 ? 0 : 1;
 }

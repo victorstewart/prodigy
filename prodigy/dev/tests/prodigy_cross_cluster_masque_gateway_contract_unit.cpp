@@ -416,6 +416,8 @@ int main()
   Vector<CrossClusterMasqueGatewayAuthority> reusedHostAuthorities = {};
   reusedHostAuthorities.push_back(gatewayAuthority(1, 0xA001, 0xB001, 0, 0, "mtbgpaaaaaa"_ctv));
   reusedHostAuthorities.push_back(gatewayAuthority(2, 0xA001, 0xC001, 0, 1, "mtbgpbbbbbb"_ctv));
+  reusedHostAuthorities[0].runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
+  reusedHostAuthorities[1].runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond;
   auto launchAuthority = reusedHostAuthorities[0];
   launchAuthority.privateTunnelLocalIPv6.v6[15] = 0;
   launchAuthority.privateTunnelPeerIPv6.v6[15] = 1;
@@ -466,12 +468,28 @@ int main()
   reusedProjection.authorities = reusedHostAuthorities;
   suite.expect(prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(reusedProjection, 0xE001, 0xA001),
                "gateway_projection_accepts_two_exact_pair_distinct_authorities");
+  auto legacyProjection = reusedProjection;
+  for (auto& row : legacyProjection.authorities) row.protocolVersion = 3;
+  String legacyProjectionWire;
+  ProdigyCrossClusterMasqueGatewayAuthorityProjection receivedLegacyProjection;
+  suite.expect(BitseryEngine::serialize(legacyProjectionWire, legacyProjection) &&
+                   BitseryEngine::deserializeSafe(legacyProjectionWire, receivedLegacyProjection) &&
+                   prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
+                       receivedLegacyProjection, 0xE001, 0xA001) &&
+                   !prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
+                       receivedLegacyProjection, 0xE001, 0xA002) &&
+                   receivedLegacyProjection.authorities[0].runtimeFragment ==
+                       prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst &&
+                   receivedLegacyProjection.authorities[1].runtimeFragment ==
+                       prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond,
+               "legacy_brain_projection_restores_both_scoped_gateway_fragments_on_receipt");
   auto interfaceCollision = reusedHostAuthorities;
   interfaceCollision[1].privateTunnelInterface = interfaceCollision[0].privateTunnelInterface;
   suite.expect(!prodigyCrossClusterMasqueGatewayAuthoritiesValid(interfaceCollision, 0xE001),
                "gateway_host_rejects_pair_interface_collision");
   auto thirdPair = reusedHostAuthorities;
   thirdPair.push_back(gatewayAuthority(3, 0xA001, 0xD001, 0, 2, "mtbgpcccccc"_ctv));
+  thirdPair[2].runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
   suite.expect(!prodigyCrossClusterMasqueGatewayAuthoritiesValid(thirdPair, 0xE001),
                "gateway_host_rejects_more_than_two_pair_authorities");
   auto retainedTombstone = thirdPair;
@@ -484,8 +502,9 @@ int main()
                        prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond &&
                    prodigyCrossClusterMasqueGatewayRuntimeFragment(
                        retainedTombstone, retainedTombstone[2].pairUUID,
-                       retainedTombstone[2].localMachineUUID) == 0,
-               "gateway_withdrawal_tombstone_retains_history_without_claiming_live_capacity");
+                       retainedTombstone[2].localMachineUUID) ==
+                       prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst,
+               "gateway_withdrawal_tombstone_retains_fragment_without_claiming_live_capacity");
   ProdigyCrossClusterMasqueGatewayAuthorityProjection overfullProjection = {};
   overfullProjection.authorities = retainedTombstone;
   suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
@@ -497,6 +516,51 @@ int main()
   suite.expect(prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(withdrawOnePair, 0xE001, 0xA001) &&
                    withdrawOnePair.authorities[1].state == CrossClusterMasqueGatewayState::active,
                "gateway_one_pair_withdrawal_preserves_other_pair_authority");
+
+  // An established pair retains its reserved runtime /128 when a new pair
+  // whose UUID sorts before it joins the same host.
+  auto establishedHigherPair = gatewayAuthority(0xbcc3, 0xA001, 0xD001, 0, 0, "mtbgphigher"_ctv);
+  establishedHigherPair.runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
+  auto newLowerPair = gatewayAuthority(0x80eb, 0xA001, 0xE001, 0, 1, "mtbgplower"_ctv);
+  newLowerPair.runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond;
+  auto legacyHigher = establishedHigherPair, legacyLower = newLowerPair;
+  legacyHigher.protocolVersion = legacyLower.protocolVersion = 3;
+  Vector<CrossClusterMasqueGatewayAuthority> oldLedger = {legacyHigher, legacyLower};
+  suite.expect(prodigyRestoreLegacyGatewayFragments(oldLedger) &&
+               oldLedger[0].runtimeFragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond &&
+               oldLedger[1].runtimeFragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst &&
+               oldLedger[0].protocolVersion == 4 && oldLedger[1].protocolVersion == 4,
+               "two_v3_active_pairs_keep_their_original_runtime_identities");
+  Vector<CrossClusterMasqueGatewayAuthority> mixedLedger = {legacyLower, establishedHigherPair};
+  suite.expect(prodigyRestoreLegacyGatewayFragments(mixedLedger) &&
+               mixedLedger[0].runtimeFragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond &&
+               mixedLedger[1].runtimeFragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst &&
+               prodigyRestoreLegacyGatewayFragments(mixedLedger),
+               "partial_v3_conversion_preserves_durable_v4_assignment");
+  auto terminalHigher = legacyHigher;
+  terminalHigher.state = CrossClusterMasqueGatewayState::withdrawn;
+  Vector<CrossClusterMasqueGatewayAuthority> retiredLedger = {terminalHigher, legacyLower};
+  suite.expect(prodigyRestoreLegacyGatewayFragments(retiredLedger) &&
+               retiredLedger[1].runtimeFragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst,
+               "terminal_v3_pair_does_not_consume_an_active_slot");
+  Vector<CrossClusterMasqueGatewayAuthority> duplicateLedger = {legacyHigher, legacyHigher};
+  suite.expect(!prodigyRestoreLegacyGatewayFragments(duplicateLedger),
+               "duplicate_active_legacy_pair_cannot_allocate_a_fragment");
+  Vector<CrossClusterMasqueGatewayAuthority> reorderedPairs = {newLowerPair, establishedHigherPair};
+  String persistedHigher = {};
+  auto persistedHigherCopy = establishedHigherPair;
+  CrossClusterMasqueGatewayAuthority decodedHigher = {};
+  suite.expect(prodigyCrossClusterMasqueGatewayAuthoritiesValid(reorderedPairs, 0xE001) &&
+                   prodigyCrossClusterMasqueGatewayRuntimeFragment(reorderedPairs,
+                       establishedHigherPair.pairUUID, establishedHigherPair.localMachineUUID) ==
+                       prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst &&
+                   prodigyCrossClusterMasqueGatewayRuntimeFragment(reorderedPairs,
+                       newLowerPair.pairUUID, newLowerPair.localMachineUUID) ==
+                       prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond &&
+                   BitseryEngine::serialize(persistedHigher, persistedHigherCopy) &&
+                   BitseryEngine::deserializeSafe(persistedHigher, decodedHigher) &&
+                   decodedHigher.runtimeFragment == establishedHigherPair.runtimeFragment,
+               "gateway_fragment_is_stable_when_lower_pair_is_added_and_recovered");
 
   std::filesystem::create_directories(".run");
   char path[] = ".run/prodigy-cross-cluster-masque-contract-XXXXXX";

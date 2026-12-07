@@ -4,7 +4,25 @@ template<class Request, class Response>
 bool globalSingleWriterExchange(MothershipTopic topic, uint128_t site, const Request& source, Response& response, String& failure) {
   String name;
   name.assignItoh(site);
-  return configureControlTarget(name.c_str(), &failure) && requestTopicRoundTrip(topic, source, response, failure, true);
+  MothershipProdigyCluster cluster;
+  {
+    auto registry = openClusterRegistry();
+    if (!registry.getClusterByIdentity(name, cluster, &failure)) return false;
+  }
+  // Release 125 preserves the older diagnostic opcode and appends the three
+  // membership operations. A previous Brain cannot interpret these commands.
+  ClusterStatusReport status;
+  if (!readManagedClusterStatus(cluster, status, failure)) return false;
+  if (status.nMachines == 0 || status.machineReports.size() != status.nMachines ||
+      !std::all_of(status.machineReports.begin(), status.machineReports.end(), [](const MachineStatusReport& machine) {
+        uint64_t version = 0;
+        String runningVersion = machine.runningProdigyVersion;
+        return mothershipParseUnsignedArgument(runningVersion.c_str(), UINT64_MAX, version) && version >= 125;
+      })) {
+    failure.assign("global membership operations require the version 125 topic mapping on every machine"_ctv);
+    return false;
+  }
+  return socket.configureCluster(cluster, &failure) && requestTopicRoundTrip(topic, source, response, failure, true);
 }
 
 bool globalSingleWriterControl(const ProdigyGlobalSingleWriterControl& q, ProdigyGlobalSingleWriterControl& r, String& failure) {
@@ -103,9 +121,14 @@ void configureGlobalSingleWriterGroup(int argc,char** argv) {
     // applications and deployments retain their independent groups.
     for (const auto& site:inventory) {
       ClusterStatusReport report;
-      if (!readManagedClusterStatus(site,report,failure)) exit(EXIT_FAILURE);
+      if (!readManagedClusterStatus(site,report,failure)) {
+        String label=site.name;
+        basics_log("global single-writer genesis could not read cluster %s: %s\n",label.c_str(),failure.c_str());
+        exit(EXIT_FAILURE);
+      }
       for (const auto& app:report.applicationReports) for (const auto& deployment:app.deploymentReports)
-        if (((uint64_t(app.applicationID) << 48) | deployment.versionID) == g.deploymentID) {
+        if (((uint64_t(app.applicationID) << 48) | deployment.versionID) == g.deploymentID ||
+            (app.applicationID == 10 && uint16_t(g.deploymentID >> 48) == 10)) {
         basics_log("existing deployment must be fenced before global single-writer genesis\n"); exit(EXIT_FAILURE);
       }
     }
@@ -118,7 +141,10 @@ void configureGlobalSingleWriterGroup(int argc,char** argv) {
       g.members.push_back(m);
     }
     if (!prodigyGlobalSingleWriterCommittedConfigDigest(g.membershipUUID,g.deploymentID,1,g.members,g.expectedCommittedConfigSHA256)) exit(EXIT_FAILURE);
-    auto registry=openClusterRegistry(); if (!registry.saveGlobalSingleWriterGroup(0,state,&failure)) exit(EXIT_FAILURE);
+    auto registry=openClusterRegistry();
+    if (!registry.saveGlobalSingleWriterGroup(0,state,&failure)) {
+      basics_log("global single-writer genesis could not persist membership: %s\n",failure.c_str()); exit(EXIT_FAILURE);
+    }
   }
   for (const auto site:state.sites) if (!projectGlobalSingleWriter(state,site,failure)) { basics_log("global single-writer projection failed: %s\n",failure.c_str()); exit(EXIT_FAILURE); }
   basics_log("configureGlobalSingleWriterGroup success=1 voters=3 sites=%u resumed=%d\n",unsigned(state.sites.size()),int(resumed));

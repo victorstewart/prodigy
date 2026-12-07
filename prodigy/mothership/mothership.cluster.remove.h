@@ -12,6 +12,7 @@ public:
   bool stoppedLocalMachine = false;
   uint32_t removedDNSRecords = 0;
   uint32_t wipedAdoptedMachines = 0;
+  uint32_t clearedAdoptedProviderTags = 0;
   uint32_t destroyedCreatedCloudMachines = 0;
 };
 
@@ -24,8 +25,14 @@ public:
   virtual bool stopTestCluster(const MothershipProdigyCluster& cluster, String *failure = nullptr) = 0;
   virtual bool stopAndWipeLocalMachine(const MothershipProdigyCluster& cluster, String *failure = nullptr) = 0;
   virtual bool stopAndWipeAdoptedMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) = 0;
+  virtual bool clearReleasedAdoptedMachineProviderTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) = 0;
   virtual bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) = 0;
 };
+
+static inline bool mothershipProdigyRemovalPostconditionProof(const String& proof)
+{
+  return proof.equal("mothership-prodigy-removal-postcondition-complete\n"_ctv);
+}
 
 // This is deliberately the only thing the emergency reader is allowed to
 // return.  In particular it is not a BrainConfig or a persistent snapshot:
@@ -480,6 +487,18 @@ static inline void mothershipBuildProdigyStateWipeCommand(const String& stateDBP
   mothershipBuildProdigyStateWipeCommand(stateDBPath, 0, command);
 }
 
+static inline void mothershipAppendEmptyRemoteRuntimeDirectoryCleanupCommand(String& command)
+{
+  // After detaching Prodigy's loop volume the backing filesystem can expose
+  // empty directories from earlier installs. Keep external mounts and data.
+  command.append(R"SH(
+if test -d /containers && test ! -L /containers && ! mountpoint -q /containers; then
+  rmdir /containers/storage /containers/store /containers 2>/dev/null || :;
+fi;
+rmdir /etc/systemd/system/prodigy.service.d 2>/dev/null || :;
+)SH"_ctv);
+}
+
 static inline void mothershipBuildRemoteProdigyUninstallCommand(const MothershipProdigyCluster& cluster, String& command)
 {
   String remoteProdigyPath = {};
@@ -548,7 +567,63 @@ static inline void mothershipBuildRemoteProdigyUninstallCommand(const Mothership
   prodigyAppendShellSingleQuoted(command, installPaths.installRootTemp);
   command.append(" "_ctv);
   prodigyAppendShellSingleQuoted(command, installPaths.installRootPrevious);
-  command.append("; systemctl daemon-reload || true; systemctl reset-failed prodigy || true"_ctv);
+  command.append("; "_ctv);
+  mothershipAppendEmptyRemoteRuntimeDirectoryCleanupCommand(command);
+  command.append("systemctl daemon-reload || true; systemctl reset-failed prodigy || true"_ctv);
+}
+
+// A transport close is not evidence that an uninstall reached its final rm.
+// In particular, a guest reboot can close an SSH channel after accepting the
+// command while leaving its old Prodigy state on disk.  Run this only from a
+// newly connected SSH session after the uninstall command has returned
+// successfully.  The remote mode owns the unit and install tree; the local
+// mode owns just its runtime/state tree and must not claim the remote unit was
+// removed.
+static inline void mothershipBuildProdigyRemovalPostconditionCommand(const MothershipProdigyCluster& cluster, String& command)
+{
+  command.assign("set -eu; "_ctv);
+  command.append(R"SH(for removed_path in /run/prodigy /var/lib/prodigy; do
+  test ! -e "$removed_path" && test ! -L "$removed_path" || { echo "prodigy removal left $removed_path" >&2; exit 1; };
+done;
+)SH"_ctv);
+
+  if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote)
+  {
+    String remoteProdigyPath = cluster.remoteProdigyPath.size() > 0 ? cluster.remoteProdigyPath : String(defaultMothershipRemoteProdigyPath());
+    ProdigyInstallRootPaths installPaths = {};
+    prodigyBuildInstallRootPaths(remoteProdigyPath, installPaths);
+    String remoteRootParent = {};
+    prodigyDirname(remoteProdigyPath, remoteRootParent);
+    String remoteUnitTempPath = remoteRootParent;
+    if (remoteUnitTempPath.size() > 0 && remoteUnitTempPath[remoteUnitTempPath.size() - 1] != '/') remoteUnitTempPath.append('/');
+    remoteUnitTempPath.append("prodigy.service.tmp"_ctv);
+    String remoteBundleTempPath = remoteRootParent;
+    if (remoteBundleTempPath.size() > 0 && remoteBundleTempPath[remoteBundleTempPath.size() - 1] != '/') remoteBundleTempPath.append('/');
+    remoteBundleTempPath.append("prodigy.bundle.tar.zst.tmp"_ctv);
+
+    command.append("for removed_path in /var/log/prodigy /etc/systemd/system/prodigy.service /etc/systemd/system/prodigy.service.tmp /etc/systemd/system/multi-user.target.wants/prodigy.service "_ctv);
+    prodigyAppendShellSingleQuoted(command, remoteUnitTempPath);
+    command.append(" "_ctv);
+    prodigyAppendShellSingleQuoted(command, remoteBundleTempPath);
+    command.append(" /root/prodigy.bundle.new.tar.zst "_ctv);
+    prodigyAppendShellSingleQuoted(command, installPaths.installRoot);
+    command.append(" "_ctv);
+    prodigyAppendShellSingleQuoted(command, installPaths.installRootTemp);
+    command.append(" "_ctv);
+    prodigyAppendShellSingleQuoted(command, installPaths.installRootPrevious);
+    command.append(R"SH(; do
+  test ! -e "$removed_path" && test ! -L "$removed_path" || { echo "prodigy removal left $removed_path" >&2; exit 1; };
+done;
+systemctl daemon-reload;
+load=$(systemctl show --property=LoadState --value prodigy) || { echo 'failed to query removed prodigy service' >&2; exit 1; };
+[ "$load" = not-found ] || { echo 'prodigy service unit remains installed' >&2; exit 1; };
+active=$(systemctl show --property=ActiveState --value prodigy) || { echo 'failed to query removed prodigy service activity' >&2; exit 1; };
+pid=$(systemctl show --property=MainPID --value prodigy) || { echo 'failed to query removed prodigy service pid' >&2; exit 1; };
+[ "$pid" = 0 ] && [ "$active" = inactive ] || { echo 'prodigy service remains active after removal' >&2; exit 1; };
+)SH"_ctv);
+  }
+
+  command.append("printf '%s\\n' mothership-prodigy-removal-postcondition-complete"_ctv);
 }
 
 static inline void mothershipRenderClusterRemoveMachineKey(const MothershipProdigyClusterMachine& machine, String& key)
@@ -824,6 +899,23 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     if (hooks.stopAndWipeAdoptedMachine(cluster, machine, failure) == false)
     {
       return false;
+    }
+
+    // Adopted Vultr VMs survive retirement.  Clear only their exact retiring
+    // membership tag after their local runtime was wiped; the provider owner
+    // re-reads the exact machine, removes only the retiring tag, and treats an
+    // already-absent tag as idempotent so a reassigned membership is preserved.
+    if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote &&
+        cluster.provider == MothershipClusterProvider::vultr &&
+        machine.backing == ClusterMachineBacking::cloud &&
+        machine.kind == MachineConfig::MachineKind::vm &&
+        machine.cloudPresent() && machine.cloud.cloudID.empty() == false)
+    {
+      if (hooks.clearReleasedAdoptedMachineProviderTags(cluster, machine, failure) == false)
+      {
+        return false;
+      }
+      summary.clearedAdoptedProviderTags += 1;
     }
 
     summary.wipedAdoptedMachines += 1;

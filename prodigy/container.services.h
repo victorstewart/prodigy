@@ -187,9 +187,12 @@ static inline bool prodigyBuildContainerServiceDefinitions(
   // after ordinary readiness. Keep that direct remote route available without
   // creating local legacy-seeding fan-out among bootstrap replicas.
   const bool allMastersBootstrap = prodigyStatefulTopologyIsAllMastersSeedBootstrap(context.topology);
-  const bool seedingRequired = context.seedingAlways || allMastersBootstrap;
+  const bool ordinaryGenesis = context.topology.servingMode == StatefulTopologyServingMode::serve &&
+      deployment.stateful.writerMode == StatefulWriterMode::allMasters && prodigyOrdinarySeedApplication(deployment.config.applicationID) &&
+      context.dataStrategy == DataStrategy::genesis;
+  const bool seedingRequired = context.seedingAlways || allMastersBootstrap || ordinaryGenesis;
   const SubscriptionNature seedingNature =
-      allMastersBootstrap && context.dataStrategy == DataStrategy::genesis && !context.seedingAlways
+      context.dataStrategy == DataStrategy::genesis && !context.seedingAlways
           ? SubscriptionNature::none : SubscriptionNature::all;
   if (seedingRequired)
     addSubscription(context.roles.seeding, ContainerState::scheduled, ContainerState::destroying, seedingNature);

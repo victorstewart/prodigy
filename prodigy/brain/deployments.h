@@ -3790,6 +3790,44 @@ public:
   using StatefulWorkerTopologyUpgradePhase = ::StatefulWorkerTopologyUpgradePhase;
   constexpr static uint64_t statefulWorkerTopologyRollbackWindowMs = uint64_t(prodigyBrainStatefulTopologyRollbackWindowSeconds) * 1000ull;
 
+  // Runtime inventory is allowed to be copied only from a stable deployment.
+  // In particular, a cold master may briefly have no indexed containers before
+  // the authenticated inventory barrier restores them.  For a fixed all-master
+  // plan, its complete base floor is immutable plan authority, not an inferred
+  // count of those transient rows.  Use it only to avoid serializing a zero
+  // cardinality while there is no topology transition or deferred scale intent.
+  uint32_t stableAllMastersRuntimePlanShardGroupFloor(void) const
+  {
+    if (!plan.isStateful || plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+        nShardGroups != 0 || previous != nullptr || next != nullptr ||
+        statefulWorkerTopologyUpgradePending ||
+        statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::none ||
+        deferredStatefulTargetShardGroups != 0 || materializedStatefulRecoveryOwnsTransition ||
+        hasRetainedStorageRecoverySource)
+    {
+      return 0;
+    }
+    // neverShard is itself the immutable one-group declaration.  It is not a
+    // missing topology and does not use horizontal scalers to decide its
+    // cardinality; preserve it for fixed all-master databases such as Pulse
+    // and Radar.  Global writers take their separate membership path above.
+    if (plan.stateful.neverShard)
+    {
+      return 1;
+    }
+    uint32_t baseMin, baseMax, surgeMin, surgeMax;
+    horizontalScalerBounds(baseMin, baseMax, surgeMin, surgeMax);
+    const uint32_t floor = statefulFloorShardGroups(baseMin, baseMax);
+    // An elastic or incomplete base is not a safe replacement for a durable
+    // serving decision.  The serialized replay fallback applies solely to a
+    // fixed, complete all-master cohort such as 9 replicas / 3 shard groups.
+    if (floor == 0 || baseMin != baseMax || baseMin != floor * 3u)
+    {
+      return 0;
+    }
+    return floor;
+  }
+
   void applyCommittedPlacementPolicy(const ProdigyDeploymentPlacementPolicy& policy)
   {
     committedEligibleMachineUUIDs = policy.eligibleMachineUUIDs;
@@ -4511,6 +4549,7 @@ public:
     nTargetSurge = nTargetCanary = 0;
 
     bool changed = false;
+    Vector<ContainerView *> existingLocalMembers = {};
     auto incomplete = [&]() -> bool {
       // Earlier exact constructions remain owned by the ordinary scheduler.
       // Start them before asking Brain to retry the still-missing binding.
@@ -4529,6 +4568,7 @@ public:
         if (container == nullptr || container->deploymentID != plan.config.deploymentID() ||
             container->shardGroup != 0 || (container->globalSingleWriterMemberID && container->globalSingleWriterMemberID != member.memberID) ||
             (container->meshAddress != address && container->requiredGlobalSingleWriterMeshAddress != address)) return incomplete();
+        existingLocalMembers.push_back(container);
         continue;
       }
 
@@ -4606,6 +4646,22 @@ public:
       }
     }
     if (changed) schedule();
+    // A durable placement retry after a cold Neuron restart commonly finds all
+    // exact member views already materialized.  Replay only those existing
+    // views' current pairings: the replay controls are receiver-idempotent and
+    // deliberately do not allocate, schedule, or update lifecycle state.
+    // New construction and retirement retain their separate acknowledged
+    // owners, so a retry cannot resurrect or duplicate a member.
+    else if (retired == nullptr)
+    {
+      for (ContainerView *container : existingLocalMembers)
+      {
+        if (container == nullptr ||
+            (container->state != ContainerState::scheduled && container->state != ContainerState::healthy)) continue;
+        container->replayActivePairingsToSelf(true);
+        container->replayActivePairingsToPeers(true);
+      }
+    }
     return true;
   }
 
