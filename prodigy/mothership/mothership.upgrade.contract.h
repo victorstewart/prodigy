@@ -141,6 +141,10 @@ struct MothershipUpgradePlannerInput {
   bool operatorAcceptedActiveWorkloadInterruption = false;
   bool emptyIsolatedTestCluster = false;
   String retainedPrivateWorkloadSHA256;
+  // Every target machine's live containers were observed and none declares
+  // storage whose quota the runtime cannot enforce. Such a container is
+  // refused at its next restart or re-adoption, which no rollout may cause.
+  bool containerStorageEnforceable = false;
   uint32_t healthyBrains = 0;
   uint64_t freeBytes = 0;
   Vector<MothershipUpgradeWorkloadInput> workloads = {};
@@ -527,6 +531,7 @@ static inline bool mothershipUpgradePlanInputDigest(const MothershipUpgradeContr
     mothershipUpgradeAppendField(encoded, "retainedPrivateWorkloads"_ctv);
     mothershipUpgradeAppendField(encoded, input.retainedPrivateWorkloadSHA256);
   }
+  mothershipUpgradeAppendBool(encoded, input.containerStorageEnforceable);
   mothershipUpgradeAppendUInt(encoded, input.healthyBrains);
   mothershipUpgradeAppendUInt(encoded,
                               mothershipUpgradeCapacityEvidenceBytes(contract.requiredFreeBytes,
@@ -595,6 +600,11 @@ static inline MothershipUpgradePlan mothershipPlanUpgrade(const MothershipUpgrad
   if (!input.sourceQuorumHealthy || !input.targetQuorumHealthy || input.healthyBrains < contract.minimumHealthyBrains)
   {
     mothershipUpgradeReject(plan, "healthy controller quorum is insufficient"_ctv);
+    return plan;
+  }
+  if (!input.containerStorageEnforceable)
+  {
+    mothershipUpgradeReject(plan, "a target machine has a container whose declared storage quota cannot be enforced, or its storage backing is unobserved; it would be refused at restart"_ctv);
     return plan;
   }
   if (!input.overlapCapacityAvailable || input.freeBytes < contract.requiredFreeBytes)

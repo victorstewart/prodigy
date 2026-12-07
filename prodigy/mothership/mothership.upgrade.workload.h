@@ -132,3 +132,27 @@ static inline void mothershipApplyUpgradeWorkloadEvidence(const MothershipUpgrad
       (observedActiveDeploymentCount == 0 || input.operatorAcceptedActiveWorkloadInterruption ||
        retainedPrivateWorkloads || (evidence != nullptr && evidence->complete && evidence->overlapCapacityProven));
 }
+
+// Storage-quota enforcement is a zero-downtime precondition: a container that
+// declares storageMB on unquoted storage is refused at its next warm restart,
+// cold restart or redeploy. Admission is proven only when every observed
+// member reported its containers and none is unenforceable, and no non-Brain
+// machine hosts a declared-storage container outside those observations.
+static inline bool mothershipUpgradeContainerStorageEnforceable(const MothershipUpgradeAdmissionReport& report,
+                                                                String *failure = nullptr)
+{
+  auto fail = [&](const char *reason) { if (failure) failure->assign(reason); return false; };
+  if (failure) failure->clear();
+  if (report.peers.empty()) return fail("no member reported its container storage");
+  for (const ProdigyUpgradeAdmissionPeerObservation& peer : report.peers)
+  {
+    if (!peer.containerStorageObserved) return fail("a member did not report its container storage backing");
+    if (peer.unenforceableStorageContainers > peer.declaredStorageContainers)
+      return fail("a member reported an inconsistent container storage count");
+    if (peer.unenforceableStorageContainers != 0)
+      return fail("a member hosts a container whose declared storage quota cannot be enforced");
+  }
+  if (report.unobservedDeclaredStorageMachines != 0)
+    return fail("a non-Brain machine hosts a declared-storage container whose backing is unobserved");
+  return true;
+}

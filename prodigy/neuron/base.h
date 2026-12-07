@@ -422,6 +422,16 @@ public:
     return nullptr;
   }
 
+  // Counts live containers that declare storageMB and those whose storage
+  // quota this runtime cannot enforce. A base-only Neuron cannot prove the
+  // storage backing of its containers, so it reports nothing observed.
+  virtual bool observeContainerStorageEnforcement(uint32_t& declared, uint32_t& unenforceable) const
+  {
+    declared = 0;
+    unenforceable = 0;
+    return false;
+  }
+
   // A base-only Neuron implementation cannot prove that its live containers
   // have no control operations.  Block bundle exec until it has none.
   virtual bool quiesceContainerControlSocketsForBundleExec(void)

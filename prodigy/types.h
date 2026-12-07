@@ -8938,6 +8938,13 @@ public:
   bool stagingCapacityProbeComplete = false;
   bool stagingCapacityVerified = false;
   String installedBundleSHA256 = {};
+  // Containers on this member's machine that declare storageMB, and how many
+  // of those run on storage whose quota the current runtime cannot enforce.
+  // A warm or cold restart refuses such a container, so a rollout that
+  // restarts or re-adopts it would take it down. Unobserved means unproven.
+  bool containerStorageObserved = false;
+  uint32_t declaredStorageContainers = 0;
+  uint32_t unenforceableStorageContainers = 0;
 };
 
 template <typename S>
@@ -8963,6 +8970,9 @@ static void serialize(S&& serializer, ProdigyUpgradeAdmissionPeerObservation& ob
   serializer.value1b(observation.stagingCapacityProbeComplete);
   serializer.value1b(observation.stagingCapacityVerified);
   serializer.text1b(observation.installedBundleSHA256, UINT32_MAX);
+  serializer.value1b(observation.containerStorageObserved);
+  serializer.value4b(observation.declaredStorageContainers);
+  serializer.value4b(observation.unenforceableStorageContainers);
 }
 
 // A classified runtime object delta is authorization data, not a request to
@@ -9065,6 +9075,9 @@ public:
   String masterRunningProdigyVersion = {};
   Vector<ProdigyUpgradeAdmissionPeerObservation> peers = {};
   String retainedPrivateWorkloadSHA256;
+  // Every container on a non-Brain machine is outside the peer observations;
+  // a declared-storage container there keeps storage enforcement unproven.
+  uint32_t unobservedDeclaredStorageMachines = 0;
 };
 
 template <typename S>
@@ -9096,6 +9109,7 @@ static void serialize(S&& serializer, MothershipUpgradeAdmissionReport& report)
   serializer.text1b(report.masterRunningProdigyVersion, UINT32_MAX);
   serializer.container(report.peers, 256);
   if (report.version >= 5) serializer.text1b(report.retainedPrivateWorkloadSHA256, 64);
+  serializer.value4b(report.unobservedDeclaredStorageMachines);
 }
 
 // Typed per-member serial-rollout receipts. The coordinating master records

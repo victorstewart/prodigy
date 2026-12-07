@@ -80,6 +80,7 @@ static MothershipUpgradePlannerInput validInput(void)
   i.sourceClusterUUID = 17; i.targetClusterUUID = 17;
   i.currentUpdaterSupportsSerialFollowers = true; i.sourceQuorumHealthy = true; i.targetQuorumHealthy = true;
   i.overlapCapacityAvailable = true; i.trustRootsAndUUIDBindingsMatch = true; i.publicBaselineHealthy = true;
+  i.containerStorageEnforceable = true;
   i.healthyBrains = 3; i.freeBytes = 4096;
   MothershipUpgradeWorkloadInput w; w.applicationID = "web"_ctv; w.migrationEligible = true; w.endpointStrategyAvailable = true; w.observedPublicContinuity = true;
   i.workloads.push_back(w);
@@ -284,6 +285,18 @@ int main(void)
   suite.expect(!mothershipPlanUpgrade(contract, changedInput).eligible &&
                    mothershipPlanUpgrade(contract, changedInput).inputSHA256 != plan.inputSHA256,
                "input_hash_binds_insufficient_capacity_evidence");
+  changedInput = input; changedInput.containerStorageEnforceable = false;
+  {
+    MothershipUpgradePlan storagePlan = mothershipPlanUpgrade(contract, changedInput);
+    suite.expect(!storagePlan.eligible && storagePlan.inputSHA256 != plan.inputSHA256 &&
+                     std::string_view(reinterpret_cast<const char *>(storagePlan.firstStopGate.data()), storagePlan.firstStopGate.size())
+                             .find("storage quota cannot be enforced") != std::string_view::npos,
+                 "reject_rollout_when_container_storage_quota_is_unenforceable");
+  }
+  changedInput = input; changedInput.operatorAcceptedActiveWorkloadInterruption = true; changedInput.workloads.clear();
+  changedInput.publicBaselineHealthy = false; changedInput.containerStorageEnforceable = false;
+  suite.expect(!mothershipPlanUpgrade(contract, changedInput).eligible,
+               "accepted_interruption_does_not_admit_unenforceable_container_storage");
   changedInput = input; changedInput.workloads[0].observedPublicContinuity = false;
   suite.expect(mothershipPlanUpgrade(contract, changedInput).inputSHA256 != plan.inputSHA256, "input_hash_binds_workload_evidence");
   changedInput = input; changedInput.noManagedPublicWorkloads = true;

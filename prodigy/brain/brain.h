@@ -55668,6 +55668,9 @@ public:
     }
     Machine *machine = observation.machineUUID == 0 ? nullptr : findMachineByUUID(observation.machineUUID);
     observation.stateUploadFresh = upgradeAdmissionMachineInventoryFresh(machine);
+    if (thisNeuron != nullptr)
+      observation.containerStorageObserved = thisNeuron->observeContainerStorageEnforcement(
+          observation.declaredStorageContainers, observation.unenforceableStorageContainers);
     if (capacityRequest != nullptr)
     {
       observation.operationID.assign(capacityRequest->operationID);
@@ -56129,6 +56132,23 @@ public:
     return prodigyComputeSHA256Hex(evidence, digest);
   }
 
+  // Non-Brain machines have no peer observation of their storage backing.
+  uint32_t upgradeAdmissionUnobservedDeclaredStorageMachines(void) const
+  {
+    bytell_hash_set<uint128_t> machinesWithDeclaredStorage = {};
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container == nullptr || container->machine == nullptr || container->machine->isBrain) continue;
+      auto deployment = deployments.find(container->deploymentID);
+      // An unclassifiable container keeps the machine unproven.
+      if (deployment == deployments.end() || deployment->second == nullptr ||
+          deployment->second->plan.config.storageMB > 0)
+        machinesWithDeclaredStorage.insert(container->machine->uuid);
+    }
+    return uint32_t(machinesWithDeclaredStorage.size());
+  }
+
   void collectUpgradeAdmissionReport(MothershipUpgradeAdmissionReport& report)
   {
     report = {};
@@ -56149,6 +56169,7 @@ public:
     report.observationNonce = upgradeAdmissionObservation.nonce; report.observedAtMs = Time::msSinceBoot();
     report.currentUpdaterSupportsSerialFollowers = true;
     report.activeDeploymentCount = upgradeAdmissionActiveDeploymentCount();
+    report.unobservedDeclaredStorageMachines = upgradeAdmissionUnobservedDeclaredStorageMachines();
     report.commissionedBrainCount = 1;
     report.healthyCommissionedBrainCount = 1;
     report.commissionedPeerTransportVerified = true;

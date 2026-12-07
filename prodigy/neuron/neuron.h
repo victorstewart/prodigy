@@ -6680,6 +6680,25 @@ public:
     return installedBundleDigestReady ? &installedBundleDigest : nullptr;
   }
 
+  bool observeContainerStorageEnforcement(uint32_t& declared, uint32_t& unenforceable) const override
+  {
+    declared = 0;
+    unenforceable = 0;
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container == nullptr || container->plan.config.storageMB == 0) continue;
+      ++declared;
+      // Mirrors the launch, warm-restart and resize gates: declared storage
+      // must be loop-backed and quota-limited unless this is a dev/test
+      // machine that explicitly has no storage devices.
+      if (container->storageUsesLoopFilesystem == false &&
+          ContainerManager::devTestClusterSelectsDirectStorage() == false)
+        ++unenforceable;
+    }
+    return true;
+  }
+
   bool isBrain;
   TCPSocket brainListener;
   NeuronBrainControlStream *brain = nullptr;

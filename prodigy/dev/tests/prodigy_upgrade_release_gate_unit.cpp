@@ -248,6 +248,36 @@ static void testWorkloadOwners(void)
          "an empty cluster keeps its existing staging-only overlap meaning");
 }
 
+static void testContainerStorageEnforcement(void)
+{
+  MothershipUpgradeAdmissionReport report = {};
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    ProdigyUpgradeAdmissionPeerObservation peer = {};
+    peer.containerStorageObserved = true;
+    peer.declaredStorageContainers = 2;
+    report.peers.push_back(peer);
+  }
+  String failure = {};
+  expect(mothershipUpgradeContainerStorageEnforceable(report, &failure),
+         "every member observed with only quota-enforced declared storage is admissible");
+  MothershipUpgradeAdmissionReport unenforceable = report;
+  unenforceable.peers[1].unenforceableStorageContainers = 1;
+  expect(!mothershipUpgradeContainerStorageEnforceable(unenforceable, &failure),
+         "one unenforceable declared-storage container refuses admission");
+  MothershipUpgradeAdmissionReport unobserved = report;
+  unobserved.peers[2].containerStorageObserved = false;
+  expect(!mothershipUpgradeContainerStorageEnforceable(unobserved, &failure),
+         "a member that did not report storage backing keeps admission closed");
+  MothershipUpgradeAdmissionReport worker = report;
+  worker.unobservedDeclaredStorageMachines = 1;
+  expect(!mothershipUpgradeContainerStorageEnforceable(worker, &failure),
+         "a declared-storage container on an unobserved worker keeps admission closed");
+  MothershipUpgradeAdmissionReport empty = {};
+  expect(!mothershipUpgradeContainerStorageEnforceable(empty, &failure),
+         "a report with no member observations proves nothing");
+}
+
 // ---------------------------------------------------------------------------
 // Qualification receipt and gate.
 
@@ -556,6 +586,7 @@ int main(void)
   testReceiptLog();
   testSerialValidator();
   testWorkloadOwners();
+  testContainerStorageEnforcement();
   testReceiptAndGate();
   testEvaluator();
   if (failures != 0)

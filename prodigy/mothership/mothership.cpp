@@ -14826,6 +14826,7 @@ private:
     input.trustRootsAndUUIDBindingsMatch =
         targetBundle.contract.transportIdentityMode == "preserveClusterIdentity"_ctv &&
         report.commissionedPeerTransportVerified;
+    input.containerStorageEnforceable = mothershipUpgradeContainerStorageEnforceable(report);
     if (!report.observationComplete)
       failure.assign("generation-fenced peer upgrade observation is incomplete"_ctv);
     else if (!report.commissionedPeerTransportVerified)
