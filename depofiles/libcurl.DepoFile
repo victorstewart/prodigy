@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 NAME libcurl
 VERSION 8.21.0
-DEPENDS nghttp2 VERSION 1.69.0
+DEPENDS nghttp2 VERSION 1.71.0
 DEPENDS openssl VERSION 4.0.4
 DEPENDS zlib VERSION 1.4
 SOURCE URL https://github.com/curl/curl/releases/download/curl-8_21_0/curl-8.21.0.tar.gz
