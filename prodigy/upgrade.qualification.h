@@ -15,8 +15,12 @@
 // disables this check. Test clusters are exempt only because they are where a
 // receipt is produced; the serial-rollout receipt gate still runs there.
 #include <prodigy/types.h>
+#include <prodigy/sha256.digest.h>
 #include <prodigy/upgrade.rollout.receipts.h>
-#include <simdjson.h>
+#include <services/filesystem.h>
+
+#include <algorithm>
+#include <cstring>
 
 // Bump when the scenario specification changes what a passing run proves.
 // Every older receipt then stops admitting a rollout.
@@ -493,4 +497,282 @@ static inline ProdigyUpgradeQualificationVerdict prodigyEvaluateUpgradeQualifica
   if (verdict.probeFailures != 0) return fail("application probes failed outside the injected fault");
   verdict.pass = true;
   return verdict;
+}
+
+// ---------------------------------------------------------------------------
+// Journal parsing. Each journal line is `<record> key=value key=value ...`,
+// written only by Mothership. Unknown or malformed lines are rejected rather
+// than skipped, so a tampered or truncated journal cannot silently drop a
+// failed probe or a fault.
+
+struct ProdigyUpgradeQualificationJournals {
+  String update = {};
+  String rollout = {};
+  String probes = {};
+  String faults = {};
+  String cluster = {};
+};
+
+static inline void prodigyUpgradeQualificationSplitLines(const String& text, Vector<String>& lines)
+{
+  lines.clear();
+  uint64_t start = 0;
+  for (uint64_t index = 0; index < text.size(); ++index)
+    if (text.data()[index] == '\n')
+    {
+      if (index > start) lines.push_back(text.substr(start, index - start, Copy::yes));
+      start = index + 1;
+    }
+  if (start < text.size()) lines.push_back(text.substr(start, text.size() - start, Copy::yes));
+}
+
+// Returns the value of ` key=` in a journal line (the record word is first).
+static inline bool prodigyUpgradeQualificationJournalField(const String& line, const char *key, String& value)
+{
+  value.clear();
+  const uint64_t keyLength = std::strlen(key);
+  uint64_t index = 0;
+  while (index < line.size())
+  {
+    while (index < line.size() && line.data()[index] == ' ') ++index;
+    const uint64_t start = index;
+    while (index < line.size() && line.data()[index] != ' ') ++index;
+    const uint64_t length = index - start;
+    if (length > keyLength && line.data()[start + keyLength] == '=' &&
+        std::memcmp(line.data() + start, key, keyLength) == 0)
+    {
+      value = line.substr(start + keyLength + 1, length - keyLength - 1, Copy::yes);
+      return true;
+    }
+  }
+  return false;
+}
+
+static inline bool prodigyUpgradeQualificationJournalRecord(const String& line, const char *record)
+{
+  const uint64_t length = std::strlen(record);
+  return line.size() > length && line.data()[length] == ' ' && std::memcmp(line.data(), record, length) == 0;
+}
+
+static inline bool prodigyUpgradeQualificationJournalUnsigned(const String& line, const char *key, uint64_t& value)
+{
+  String text = {};
+  return prodigyUpgradeQualificationJournalField(line, key, text) && prodigyUpgradeQualificationParseUnsigned(text, value);
+}
+
+static inline bool prodigyUpgradeQualificationJournalHex128(const String& line, const char *key, uint128_t& value)
+{
+  value = 0;
+  String text = {};
+  if (!prodigyUpgradeQualificationJournalField(line, key, text) || text.size() < 3 || text.size() > 34 ||
+      text.data()[0] != '0' || text.data()[1] != 'x') return false;
+  for (uint64_t index = 2; index < text.size(); ++index)
+  {
+    const char c = char(text.data()[index]);
+    uint8_t digit = 0;
+    if (c >= '0' && c <= '9') digit = uint8_t(c - '0');
+    else if (c >= 'a' && c <= 'f') digit = uint8_t(c - 'a' + 10);
+    else return false;
+    value = (value << 4) | digit;
+  }
+  return value != 0;
+}
+
+// Builds evaluator input from Mothership's journals. The caller supplies the
+// machine topology and the final-state facts it observed itself.
+static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQualificationJournals& journals,
+                                                        const String& operationID,
+                                                        uint128_t clusterUUID,
+                                                        ProdigyUpgradeQualificationInput& input,
+                                                        String& failure)
+{
+  auto fail = [&](const char *reason) { failure.assign(reason); return false; };
+  failure.clear();
+  input.updateDispatchedAtMs = 0;
+  input.completionObservedAtMs = 0;
+  input.probes.clear();
+  input.faults.clear();
+  input.incarnations.clear();
+  if (!prodigyIsSHA256HexDigest(input.targetBundleSHA256) || clusterUUID == 0)
+    return fail("qualification requires a target bundle digest and a cluster identity");
+
+  Vector<String> lines = {};
+  prodigyUpgradeQualificationSplitLines(journals.update, lines);
+  for (const String& line : lines)
+  {
+    String operation = {}, target = {};
+    uint64_t atMs = 0;
+    if (!prodigyUpgradeQualificationJournalRecord(line, "update") ||
+        !prodigyUpgradeQualificationJournalField(line, "operationID", operation) ||
+        !prodigyUpgradeQualificationJournalField(line, "targetBundleSHA256", target) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "atMs", atMs))
+      return fail("update journal contains a malformed record");
+    if (!operation.equals(operationID)) continue;
+    if (target != input.targetBundleSHA256) return fail("update journal dispatched this operation to a different target");
+    if (input.updateDispatchedAtMs == 0 || int64_t(atMs) < input.updateDispatchedAtMs) input.updateDispatchedAtMs = int64_t(atMs);
+  }
+  if (input.updateDispatchedAtMs == 0) return fail("Mothership never dispatched this upgrade operation");
+
+  prodigyUpgradeQualificationSplitLines(journals.rollout, lines);
+  for (const String& line : lines)
+  {
+    uint64_t observedAtMs = 0, coordinatorBootNs = 0, expectedFollowers = 0, sequence = 0, kind = 0, memberBootNs = 0,
+             authorityGeneration = 0;
+    uint128_t coordinator = 0, member = 0, machine = 0;
+    String target = {}, bundle = {}, machineText = {};
+    if (!prodigyUpgradeQualificationJournalRecord(line, "receipt") ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "observedAtMs", observedAtMs) ||
+        !prodigyUpgradeQualificationJournalHex128(line, "coordinator", coordinator) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "coordinatorBootNs", coordinatorBootNs) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "expectedFollowers", expectedFollowers) ||
+        !prodigyUpgradeQualificationJournalField(line, "target", target) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "sequence", sequence) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "kind", kind) || kind > UINT8_MAX ||
+        !prodigyUpgradeQualificationJournalHex128(line, "member", member) ||
+        !prodigyUpgradeQualificationJournalField(line, "machine", machineText) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "memberBootNs", memberBootNs) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "authorityGeneration", authorityGeneration) ||
+        !prodigyUpgradeQualificationJournalField(line, "bundle", bundle) ||
+        coordinatorBootNs > uint64_t(INT64_MAX) || memberBootNs > uint64_t(INT64_MAX))
+      return fail("rollout journal contains a malformed receipt");
+    // A member whose machine was not yet bound reports 0x0; it stays 0.
+    if (!machineText.equal("0x0"_ctv) && !prodigyUpgradeQualificationJournalHex128(line, "machine", machine))
+      return fail("rollout journal contains a malformed machine identity");
+    if (int64_t(observedAtMs) < input.updateDispatchedAtMs) continue;
+    ProdigyUpgradeQualificationIncarnation *incarnation = nullptr;
+    for (ProdigyUpgradeQualificationIncarnation& candidate : input.incarnations)
+      if (candidate.report.coordinatorUUID == coordinator && candidate.report.coordinatorBootNs == int64_t(coordinatorBootNs))
+        incarnation = &candidate;
+    if (incarnation == nullptr)
+    {
+      input.incarnations.push_back({});
+      incarnation = &input.incarnations.back();
+      incarnation->report.clusterUUID = clusterUUID;
+      incarnation->report.coordinatorUUID = coordinator;
+      incarnation->report.coordinatorBootNs = int64_t(coordinatorBootNs);
+      incarnation->report.master = true;
+      incarnation->report.expectedFollowers = uint32_t(std::min<uint64_t>(expectedFollowers, UINT32_MAX));
+      if (!target.equal("-"_ctv)) incarnation->report.targetBundleSHA256 = target;
+    }
+    else if (!(target.equal("-"_ctv) ? incarnation->report.targetBundleSHA256.empty()
+                                     : incarnation->report.targetBundleSHA256 == target))
+    {
+      return fail("one rollout coordinator incarnation reported two targets");
+    }
+    size_t position = 0;
+    bool duplicate = false;
+    for (; position < incarnation->report.receipts.size(); ++position)
+    {
+      ProdigyUpgradeRolloutReceipt& prior = incarnation->report.receipts[position];
+      if (prior.sequence == sequence)
+      {
+        // Repeated polls re-report the same receipt; it must be identical.
+        if (prior.kind != uint8_t(kind) || prior.brainUUID != member || prior.memberBootNs != int64_t(memberBootNs) ||
+            prior.authorityGeneration != authorityGeneration ||
+            !(bundle.equal("-"_ctv) ? prior.bundleSHA256.empty() : prior.bundleSHA256 == bundle))
+          return fail("rollout coordinator rewrote a receipt sequence");
+        if (int64_t(observedAtMs) < incarnation->observedAtMs[position]) incarnation->observedAtMs[position] = int64_t(observedAtMs);
+        duplicate = true;
+        break;
+      }
+      if (prior.sequence > sequence) break;
+    }
+    if (duplicate) continue;
+    ProdigyUpgradeRolloutReceipt receipt = {};
+    receipt.sequence = sequence;
+    receipt.kind = uint8_t(kind);
+    receipt.brainUUID = member;
+    receipt.machineUUID = machine;
+    receipt.memberBootNs = int64_t(memberBootNs);
+    receipt.authorityGeneration = authorityGeneration;
+    if (!bundle.equal("-"_ctv)) receipt.bundleSHA256 = bundle;
+    incarnation->report.receipts.insert(incarnation->report.receipts.begin() + position, std::move(receipt));
+    incarnation->observedAtMs.insert(incarnation->observedAtMs.begin() + position, int64_t(observedAtMs));
+  }
+
+  // A receipt cannot be observed before an earlier-sequenced receipt of the
+  // same incarnation was recorded; observation times are monotonic per log.
+  int64_t lastTransferObservedAtMs = 0;
+  for (ProdigyUpgradeQualificationIncarnation& incarnation : input.incarnations)
+  {
+    for (size_t index = incarnation.observedAtMs.size(); index-- > 1;)
+      if (incarnation.observedAtMs[index - 1] > incarnation.observedAtMs[index])
+        incarnation.observedAtMs[index - 1] = incarnation.observedAtMs[index];
+    for (size_t index = 0; index < incarnation.report.receipts.size(); ++index)
+      if (incarnation.report.receipts[index].kind == uint8_t(ProdigyUpgradeRolloutReceiptKind::masterTransferIssued))
+        lastTransferObservedAtMs = std::max(lastTransferObservedAtMs, incarnation.observedAtMs[index]);
+  }
+  if (lastTransferObservedAtMs == 0) return fail("Mothership never observed the rollout's master transfer receipt");
+
+  prodigyUpgradeQualificationSplitLines(journals.cluster, lines);
+  for (const String& line : lines)
+  {
+    uint64_t observedAtMs = 0, brains = 0, brainsReady = 0;
+    String bundle = {};
+    if (!prodigyUpgradeQualificationJournalRecord(line, "cluster") ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "observedAtMs", observedAtMs) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "brains", brains) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "brainsReady", brainsReady) ||
+        !prodigyUpgradeQualificationJournalField(line, "bundle", bundle))
+      return fail("cluster journal contains a malformed record");
+    if (int64_t(observedAtMs) <= lastTransferObservedAtMs || brains != input.machineAddresses.size() ||
+        brainsReady != brains || bundle != input.targetBundleSHA256) continue;
+    if (input.completionObservedAtMs == 0 || int64_t(observedAtMs) < input.completionObservedAtMs)
+      input.completionObservedAtMs = int64_t(observedAtMs);
+  }
+  if (input.completionObservedAtMs == 0)
+    return fail("Mothership never observed every Brain ready on the target bundle after the master transfer");
+
+  prodigyUpgradeQualificationSplitLines(journals.probes, lines);
+  for (const String& line : lines)
+  {
+    uint64_t atMs = 0, port = 0, success = 0;
+    ProdigyUpgradeQualificationProbe probe = {};
+    if (!prodigyUpgradeQualificationJournalRecord(line, "probe") ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "atMs", atMs) ||
+        !prodigyUpgradeQualificationJournalField(line, "address", probe.address) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "port", port) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "success", success) || success > 1)
+      return fail("probe journal contains a malformed record");
+    probe.atMs = int64_t(atMs);
+    probe.success = success == 1;
+    input.probes.push_back(std::move(probe));
+  }
+  std::stable_sort(input.probes.begin(), input.probes.end(),
+                   [](const ProdigyUpgradeQualificationProbe& lhs, const ProdigyUpgradeQualificationProbe& rhs) {
+                     return lhs.atMs < rhs.atMs;
+                   });
+
+  prodigyUpgradeQualificationSplitLines(journals.faults, lines);
+  for (const String& line : lines)
+  {
+    uint64_t startMs = 0, endMs = 0, success = 0;
+    String mode = {}, indices = {};
+    if (!prodigyUpgradeQualificationJournalRecord(line, "fault") ||
+        !prodigyUpgradeQualificationJournalField(line, "mode", mode) ||
+        !prodigyUpgradeQualificationJournalField(line, "indices", indices) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "startMs", startMs) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "endMs", endMs) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "success", success) || success > 1)
+      return fail("fault journal contains a malformed record");
+    // Every named machine is a separate fault; a failed provider fault still
+    // counts, because it may have disrupted the cluster before failing.
+    uint64_t start = 0;
+    for (uint64_t index = 0; index <= indices.size(); ++index)
+    {
+      if (index != indices.size() && indices.data()[index] != ',') continue;
+      uint64_t machineIndex = 0;
+      if (!prodigyUpgradeQualificationParseUnsigned(indices.substr(start, index - start, Copy::yes), machineIndex) ||
+          machineIndex == 0 || machineIndex > UINT32_MAX)
+        return fail("fault journal names an invalid machine index");
+      ProdigyUpgradeQualificationFault fault = {};
+      fault.mode = mode;
+      fault.machineIndex = uint32_t(machineIndex);
+      fault.startMs = int64_t(startMs);
+      fault.endMs = int64_t(endMs);
+      input.faults.push_back(std::move(fault));
+      start = index + 1;
+    }
+  }
+  return true;
 }

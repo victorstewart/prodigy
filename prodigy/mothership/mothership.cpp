@@ -37,6 +37,7 @@
 #include <prodigy/bundle.upgrade.h>
 #include <prodigy/mothership/mothership.upgrade.workload.h>
 #include <prodigy/upgrade.rollout.receipts.h>
+#include <prodigy/upgrade.qualification.h>
 #include <prodigy/container.contract.h>
 #include <prodigy/containerstore.h>
 #include <prodigy/dns.providers.h>
@@ -14987,6 +14988,34 @@ private:
             ProdigyPrivateRetainedPrimaryBalancerMinimumVersion);
   }
 
+  // Hard release gate. A same-cluster rollout target is admitted on any
+  // cluster other than a Mothership-owned disposable test cluster only with a
+  // passing serial-upgrade qualification receipt for this exact source and
+  // target pair. There is intentionally no override.
+  bool requireSerialUpgradeQualification(const char *clusterTarget,
+                                                const String& targetBundlePath,
+                                                const ProdigyApprovedUpgradeBundle& targetBundle,
+                                                const String& sourceBundleSHA256,
+                                                const String& sourceContractSHA256,
+                                                const String& sourceReleaseID,
+                                                String& failure)
+  {
+    failure.clear();
+    if (targetBundle.contract.disposition != MothershipUpgradeDisposition::sameClusterRollout) return true;
+    MothershipProdigyCluster cluster = {};
+    if (tryLoadStoredClusterTarget(clusterTarget, cluster) &&
+        cluster.deploymentMode == MothershipClusterDeploymentMode::test && cluster.test.specified)
+      return true;
+    ProdigyUpgradeQualificationPair pair = {};
+    pair.targetBundleSHA256 = targetBundle.bundleSHA256;
+    pair.targetContractSHA256 = targetBundle.contract.contractSHA256;
+    pair.targetReleaseID = targetBundle.contract.releaseID;
+    pair.sourceBundleSHA256 = sourceBundleSHA256;
+    pair.sourceContractSHA256 = sourceContractSHA256;
+    pair.sourceReleaseID = sourceReleaseID;
+    return prodigyRequireUpgradeQualification(targetBundlePath, pair, &failure);
+  }
+
   void runPlanUpgrade(int argc, char *argv[])
   {
     const bool queryOnly = argc == 5 && String(argv[4]) == "--query"_ctv;
@@ -15025,6 +15054,13 @@ private:
     ProdigyRuntimeBPFDelta bpfDelta;
     if (!queryOnly && warmRollout &&
         !prodigyClassifySameClusterRuntimeBPFDelta(sourceBundle, targetBundle, bpfDelta, &failure))
+    {
+      basics_log("planUpgrade success=0 failure=%s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    if (!queryOnly && !requireSerialUpgradeQualification(argv[0], targetBundlePath, targetBundle, sourceBundle.bundleSHA256,
+                                                         sourceBundle.contract.contractSHA256,
+                                                         sourceBundle.contract.releaseID, failure))
     {
       basics_log("planUpgrade success=0 failure=%s\n", failure.c_str());
       exit(EXIT_FAILURE);
@@ -15253,6 +15289,30 @@ private:
             receipt.authorityGeneration, receipt.bundleSHA256.empty() ? String("-"_ctv) : receipt.bundleSHA256);
         appendUpgradeQualificationJournal(journalCluster, "rollout", record);
       }
+      // Completion evidence: whether every Brain is runtime-ready on one
+      // uniform approved bundle, as the same master reports it now.
+      ClusterStatusReport clusterReport = {};
+      String clusterFailure = {};
+      if (journalCluster.deploymentMode == MothershipClusterDeploymentMode::test &&
+          pullMachineResizeClusterReport(clusterReport, clusterFailure))
+      {
+        uint64_t brains = 0, brainsReady = 0;
+        String uniformBundle = {};
+        bool uniform = true;
+        for (const MachineStatusReport& machine : clusterReport.machineReports)
+        {
+          if (!machine.isBrain) continue;
+          ++brains;
+          if (machine.runtimeReady && machine.controlPlaneReachable) ++brainsReady;
+          if (brains == 1) uniformBundle = machine.approvedBundleSHA256;
+          else if (machine.approvedBundleSHA256 != uniformBundle) uniform = false;
+        }
+        String record = {};
+        record.snprintf<"cluster observedAtMs={itoa} brains={itoa} brainsReady={itoa} bundle={}"_ctv>(
+            uint64_t(upgradeQualificationRealtimeMs()), brains, brainsReady,
+            (uniform && prodigyIsSHA256HexDigest(uniformBundle)) ? uniformBundle : String("-"_ctv));
+        appendUpgradeQualificationJournal(journalCluster, "cluster", record);
+      }
     }
     String validationFailure = {}, completionFailure = {};
     const bool valid = !report.master || report.receipts.empty() ||
@@ -15283,6 +15343,191 @@ private:
                  receipt.bundleSHA256.empty() ? "-" : receipt.bundleSHA256.c_str());
     }
     if (!valid) exit(EXIT_FAILURE);
+  }
+
+  static bool readUpgradeQualificationJournal(const MothershipProdigyCluster& cluster, const char *journal, String& text)
+  {
+    String path = {};
+    path.assign(cluster.test.workspaceRoot);
+    path.append("/upgrade-qualification/"_ctv);
+    path.append(journal);
+    path.append(".log"_ctv);
+    text.clear();
+    struct stat metadata = {};
+    if (::lstat(path.c_str(), &metadata) != 0) return errno == ENOENT;
+    if (!S_ISREG(metadata.st_mode) || metadata.st_size > 256 * 1024 * 1024) return false;
+    Filesystem::openReadAtClose(-1, path, text, uint64_t(metadata.st_size) + 1);
+    return text.size() == uint64_t(metadata.st_size);
+  }
+
+  // sealUpgradeQualification evaluates the evidence Mothership itself
+  // journaled while driving one serial-upgrade qualification case on a
+  // disposable test cluster, and only on a pass writes the receipt that the
+  // release gate in planUpgrade/updateProdigy requires.
+  void runSealUpgradeQualification(int argc, char *argv[])
+  {
+    if (argc != 5)
+    {
+      basics_log("usage: sealUpgradeQualification [test cluster] [operationID canonical hex] [serial-normal|follower-link-flap|controller-crash] [approved source bundle] [approved target bundle]\n");
+      exit(EXIT_FAILURE);
+    }
+    String failure = {}, operationText = {}, caseName = {}, sourceInput = {}, targetInput = {};
+    operationText.assign(argv[1]); caseName.assign(argv[2]); sourceInput.assign(argv[3]); targetInput.assign(argv[4]);
+    auto reject = [&](const char *reason) {
+      basics_log("sealUpgradeQualification success=0 case=%s failure=%s\n", caseName.c_str(), reason);
+      exit(EXIT_FAILURE);
+    };
+    uint128_t operationID = 0;
+    if (!prodigyParseCanonicalHex128(operationText, operationID)) reject("operationID must be canonical nonzero hex");
+    if (!prodigyUpgradeQualificationCaseKnown(caseName)) reject("unknown qualification case");
+    MothershipProdigyCluster cluster = {};
+    if (!tryLoadStoredClusterTarget(argv[0], cluster) || cluster.clusterUUID == 0 ||
+        cluster.deploymentMode != MothershipClusterDeploymentMode::test || !cluster.test.specified ||
+        cluster.test.workspaceRoot.empty() || cluster.test.workspaceRoot.data()[0] != '/')
+      reject("qualification evidence is sealed only from a registered disposable test cluster");
+
+    MachineCpuArchitecture architecture = MachineCpuArchitecture::unknown;
+    String sourceBundlePath = {}, targetBundlePath = {};
+    ProdigyApprovedUpgradeBundle sourceBundle = {}, targetBundle = {};
+    if (!resolveProdigyBundleTargetArchitecture(argv[0], architecture, &failure) ||
+        !prodigyResolveBundleArtifactInput(sourceInput, architecture, sourceBundlePath, &failure) ||
+        !prodigyResolveBundleArtifactInput(targetInput, architecture, targetBundlePath, &failure) ||
+        !prodigyApproveBundleUpgradeContract(sourceBundlePath, sourceBundle, &failure) ||
+        !prodigyApproveBundleUpgradeContract(targetBundlePath, targetBundle, &failure))
+      reject(failure.c_str());
+    if (targetBundle.contract.disposition != MothershipUpgradeDisposition::sameClusterRollout)
+      reject("target bundle does not declare a same-cluster rollout");
+
+    MothershipUpgradeAdmissionRecord admission = {};
+    {
+      MothershipClusterRegistry registry = openClusterRegistry();
+      if (!registry.loadUpgradeAdmission(cluster.clusterUUID, operationID, admission, &failure)) reject(failure.c_str());
+    }
+    if (!admission.eligible || admission.approvedPath != uint8_t(MothershipUpgradePath::sameLogicalRollout) ||
+        admission.targetBundleSHA256 != targetBundle.bundleSHA256 ||
+        admission.targetContractSHA256 != targetBundle.contract.contractSHA256 ||
+        admission.sourceBundleSHA256 != sourceBundle.bundleSHA256 ||
+        admission.sourceContractSHA256 != sourceBundle.contract.contractSHA256 ||
+        admission.sourceReleaseID != sourceBundle.contract.releaseID)
+      reject("upgrade admission does not bind this exact source and target bundle pair");
+
+    ProdigyUpgradeQualificationInput input = {};
+    input.caseName = caseName;
+    input.targetBundleSHA256 = targetBundle.bundleSHA256;
+    for (uint32_t index = 1; index <= cluster.test.machineCount; ++index)
+    {
+      String private4 = {}, private6 = {}, public6 = {};
+      mothershipVirtualDatacenterMachineAddresses(index, cluster.datacenterFragment, cluster.test.enableFakeIpv4Boundary,
+                                                  private4, private6, public6);
+      uint128_t machineUUID = 0;
+      uint32_t matches = 0;
+      for (const ClusterMachine& machine : cluster.topology.machines)
+        if (machine.rackUUID == index) { machineUUID = machine.uuid; ++matches; }
+      if (matches != 1 || machineUUID == 0) reject("test topology does not map every provider index to one machine");
+      input.machineAddresses.push_back(private4);
+      input.machineUUIDs.push_back(machineUUID);
+    }
+
+    ProdigyUpgradeQualificationJournals journals = {};
+    if (!readUpgradeQualificationJournal(cluster, "update", journals.update) ||
+        !readUpgradeQualificationJournal(cluster, "rollout", journals.rollout) ||
+        !readUpgradeQualificationJournal(cluster, "probes", journals.probes) ||
+        !readUpgradeQualificationJournal(cluster, "faults", journals.faults) ||
+        !readUpgradeQualificationJournal(cluster, "cluster", journals.cluster))
+      reject("qualification journal is unreadable");
+    if (!prodigyBuildUpgradeQualificationInput(journals, operationText, cluster.clusterUUID, input, failure)) reject(failure.c_str());
+
+    // Final state, observed now by this Mothership from the current master.
+    if (!configureControlTarget(argv[0], &failure)) reject(failure.empty() ? "control target unavailable" : failure.c_str());
+    ClusterStatusReport finalReport = {};
+    if (!pullMachineResizeClusterReport(finalReport, failure)) reject(failure.c_str());
+    uint32_t brains = 0;
+    input.finalClusterOnTarget = true;
+    for (const MachineStatusReport& machine : finalReport.machineReports)
+    {
+      if (!machine.isBrain) continue;
+      ++brains;
+      if (!machine.runtimeReady || !machine.controlPlaneReachable ||
+          machine.approvedBundleSHA256 != targetBundle.bundleSHA256)
+        input.finalClusterOnTarget = false;
+    }
+    if (brains != cluster.test.machineCount || brains < 3) input.finalClusterOnTarget = false;
+    input.expectedFollowers = brains > 0 ? brains - 1 : 0;
+    uint32_t activeDeployments = 0;
+    for (const ApplicationStatusReport& application : finalReport.applicationReports)
+      for (const DeploymentStatusReport& deployment : application.deploymentReports)
+        if (mothershipUpgradeDeploymentActive(deployment.state)) ++activeDeployments;
+    MothershipUpgradeWorkloadEvidence workloads = {};
+    mothershipDeriveUpgradeWorkloadEvidence(finalReport, activeDeployments, true, workloads);
+    input.finalWorkloadsHealthy = workloads.complete && workloads.baselineHealthy;
+
+    const ProdigyUpgradeQualificationVerdict verdict = prodigyEvaluateUpgradeQualification(input);
+    basics_log("sealUpgradeQualification evaluated case=%s pass=%u followerTransitions=%llu probeSamples=%llu probeFailures=%llu faultExcusedFailures=%llu incarnations=%u dispatchedAtMs=%lld completedAtMs=%lld failure=%s\n",
+               caseName.c_str(), unsigned(verdict.pass), (unsigned long long)verdict.followerTransitions,
+               (unsigned long long)verdict.probeSamples, (unsigned long long)verdict.probeFailures,
+               (unsigned long long)verdict.faultExcusedFailures, unsigned(input.incarnations.size()),
+               (long long)input.updateDispatchedAtMs, (long long)input.completionObservedAtMs,
+               verdict.failure.empty() ? "-" : verdict.failure.c_str());
+    if (!verdict.pass) reject(verdict.failure.c_str());
+
+    ProdigyUpgradeQualificationReceipt receipt = {};
+    receipt.receiptVersion = ProdigyUpgradeQualificationReceiptVersion;
+    receipt.scenarioVersion = ProdigyUpgradeQualificationScenarioVersion;
+    receipt.caseName = caseName;
+    receipt.targetBundleSHA256 = targetBundle.bundleSHA256;
+    receipt.targetContractSHA256 = targetBundle.contract.contractSHA256;
+    receipt.targetReleaseID = targetBundle.contract.releaseID;
+    receipt.sourceBundleSHA256 = sourceBundle.bundleSHA256;
+    receipt.sourceContractSHA256 = sourceBundle.contract.contractSHA256;
+    receipt.sourceReleaseID = sourceBundle.contract.releaseID;
+    receipt.clusterUUID.assignItoh(cluster.clusterUUID);
+    receipt.operationID = operationText;
+    receipt.followerTransitions = verdict.followerTransitions;
+    receipt.probeSamples = verdict.probeSamples;
+    receipt.probeFailures = verdict.probeFailures;
+    receipt.faultExcusedFailures = verdict.faultExcusedFailures;
+    receipt.result.assign("pass"_ctv);
+    String evidence = {};
+    for (const String *journal : {&journals.update, &journals.rollout, &journals.probes, &journals.faults, &journals.cluster})
+    {
+      evidence.snprintf_add<"{itoa}:"_ctv>(journal->size());
+      evidence.append(*journal);
+    }
+    if (!prodigyComputeSHA256Hex(evidence, receipt.rolloutEvidenceSHA256, &failure) ||
+        !prodigyComputeFileSHA256Hex("/proc/self/exe"_ctv, receipt.sealedByMothershipSHA256, nullptr, &failure))
+      reject(failure.c_str());
+    String encoded = {}, reason = {};
+    prodigyEncodeUpgradeQualificationReceipt(receipt, encoded);
+    ProdigyUpgradeQualificationReceipt reparsed = {};
+    ProdigyUpgradeQualificationPair pair = {};
+    pair.targetBundleSHA256 = receipt.targetBundleSHA256;
+    pair.targetContractSHA256 = receipt.targetContractSHA256;
+    pair.targetReleaseID = receipt.targetReleaseID;
+    pair.sourceBundleSHA256 = receipt.sourceBundleSHA256;
+    pair.sourceContractSHA256 = receipt.sourceContractSHA256;
+    pair.sourceReleaseID = receipt.sourceReleaseID;
+    if (!prodigyParseUpgradeQualificationReceipt(encoded, reparsed, &reason) ||
+        !prodigyUpgradeQualificationReceiptAdmits(reparsed, pair, caseName.c_str(), &reason))
+      reject(reason.c_str());
+
+    String directory = {}, path = {}, temporary = {};
+    directory.assign(targetBundlePath);
+    directory.append(".upgrade-qualification"_ctv);
+    if (::mkdir(directory.c_str(), 0755) != 0 && errno != EEXIST) reject("cannot create qualification receipt directory");
+    prodigyUpgradeQualificationReceiptPath(targetBundlePath, sourceBundle.bundleSHA256, caseName.c_str(), path);
+    temporary.assign(path);
+    temporary.append(".tmp"_ctv);
+    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
+    const bool written = fd >= 0 && ::write(fd, encoded.data(), encoded.size()) == ssize_t(encoded.size()) && ::fsync(fd) == 0;
+    if (fd >= 0) ::close(fd);
+    if (!written || ::rename(temporary.c_str(), path.c_str()) != 0)
+    {
+      ::unlink(temporary.c_str());
+      reject("cannot write qualification receipt");
+    }
+    basics_log("sealUpgradeQualification success=1 case=%s receipt=%s followerTransitions=%llu probeSamples=%llu faultExcusedFailures=%llu\n",
+               caseName.c_str(), path.c_str(), (unsigned long long)receipt.followerTransitions,
+               (unsigned long long)receipt.probeSamples, (unsigned long long)receipt.faultExcusedFailures);
   }
 
   bool pullMachineResizeClusterReport(ClusterStatusReport& report, String& failure)
@@ -38621,6 +38866,12 @@ LOCAL_RUNTIME
       basics_log("updateProdigy rejected by upgrade admission: operation does not authorize this same-cluster target bundle\n");
       exit(EXIT_FAILURE);
     }
+    if (!requireSerialUpgradeQualification(argv[0], bundlePath, approvedBundle, admission.sourceBundleSHA256,
+                                           admission.sourceContractSHA256, admission.sourceReleaseID, failure))
+    {
+      basics_log("updateProdigy rejected by release gate: %s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
 
     ProdigyUpgradeAdmissionReportRequest observationRequest = {};
     observationRequest.operationID.assign(operationText);
@@ -45013,6 +45264,7 @@ public:
         {"planUpgrade",                     &Mothership::runPlanUpgrade                     },
         {"prepareHotRetainedHandoff",       &Mothership::runPrepareHotRetainedHandoff      },
         {"upgradeRolloutReport",            &Mothership::runUpgradeRolloutReport            },
+        {"sealUpgradeQualification",        &Mothership::runSealUpgradeQualification        },
         {"prepareNametagAllMasters",        &Mothership::runPrepareNametagAllMasters       },
         {"prepareNametagStatefulPair",      &Mothership::runPrepareNametagStatefulPair     },
         {"prepareProductionPair",           &Mothership::runPrepareProductionPair          },
@@ -45370,6 +45622,7 @@ int main(int argc, char *argv[])
     message.append("\tfetches a retained task execution report\n");
     message.append("planUpgrade [target] [approved target bundle] [approved source bundle] [operationID canonical hex] [--query|--accept-active-workload-interruption]\n");
     message.append("upgradeRolloutReport [target]\n\tread-only typed per-member serial-rollout receipts of the coordinating master\n");
+    message.append("sealUpgradeQualification [test cluster] [operationID] [serial-normal|follower-link-flap|controller-crash] [source bundle] [target bundle]\n\tevaluates Mothership's own probe, fault, update and rollout journals of a disposable test cluster and, only on a zero-downtime pass, writes the release-gate receipt beside the target bundle\n");
     message.append("\treads a versioned Brain admission report and records an immutable no-dispatch compatibility decision\n");
     message.append("updateProdigy [target: local|clusterName|clusterUUID] [approved bundle] [operationID canonical hex] [--brain-concurrency 1|2] [--accept-active-workload-interruption]\n");
     message.append("\tdispatches only an approved retained snapshot through the typed Brain-side operation binding\n");
