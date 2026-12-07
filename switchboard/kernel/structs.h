@@ -17,11 +17,6 @@ struct flow_key {
   __u8 proto;
 };
 
-struct switchboard_pair_admission_grant_key {
-  struct flow_key flow;
-  __u32 portal_slot;
-};
-
 struct switchboard_wormhole_flow_key {
   struct flow_key flow;
   __u64 owner_generation;

@@ -22,24 +22,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-class ContainerManagerGatewayRecoveryTestAccess {
-public:
-  static bool socketPath(uint128_t uuid, String& path)
-  {
-    return ContainerManager::gatewayRecoverySocketPath(uuid, path);
-  }
-
-  static bool writeRecordAt(int rootFD, const ContainerPlan& plan, const String& token)
-  {
-    return ContainerManager::writeGatewayRecoveryRecordAt(rootFD, plan, token);
-  }
-
-  static bool readRecordAt(int rootFD, const ContainerPlan& plan, String& token)
-  {
-    return ProdigyGatewayRecovery::readGatewayRecoveryRecordAt(rootFD, plan, token);
-  }
-};
-
 class TestSuite {
 public:
   int failed = 0;
@@ -205,7 +187,7 @@ public:
 
 class TestNeuron final : public Neuron {
 public:
-  using Neuron::CrossClusterMasqueGatewayReadinessListener;
+  using Neuron::ProcessPeerIdentity;
   using Neuron::WorkerExecEndpointProof;
   using Neuron::WorkerExecSnapshot;
   using Neuron::WorkerExecFault;
@@ -217,9 +199,9 @@ public:
   bool recordWorkerCarrierRetirementForTest(const ProdigyWorkerBundleTransitionBinding& binding,
                                             uint64_t sequence, bool resumedSource)
   {
-    CrossClusterMasqueGatewayReadinessListener::PeerIdentity identity;
+    ProcessPeerIdentity identity;
     String bootID;
-    if (!CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(::getpid(), identity) ||
+    if (!ProcessPeerIdentity::captureFromProc(::getpid(), identity) ||
         !ProdigyWorkerBundleExecCarrier::readKernelBootID(bootID)) return false;
     retiredWorkerBundleBinding = binding;
     retiredWorkerBundleSequence = sequence;
@@ -319,28 +301,8 @@ public:
     _exit(19);
   }
 
-  enum class GatewayRecoveryFault : uint8_t {
-    none, helloToken, helloTuple, nonceFailure, nonceZero, receiptNonce,
-    identity, authority, epoch, brainGeneration, fragment, launchGeneration,
-    candidatePID, candidatePidfd, brainPointer, boundToken, unsettled,
-    malformed, oversized, coalesced, duplicate, eof, routeDown
-  };
-  struct GatewayRecoveryTransitionResult {
-    uint32_t sends = 0, recvs = 0, closes = 0;
-    bool challengeIssued = false, receiptAccepted = false;
-    bool retainedCandidate = false, pendingLaunch = false;
-    bool basePublished = false, recoveryLeasePreserved = false;
-    bool pathFaultAccepted = false;
-    bool carrierRemoved = false, readinessRevoked = false;
-    uint32_t waitidCalls = 0;
-  };
-  struct GatewayRecoveryListenerProof {
-    bool opened = false, procIdentityCaptured = false, accepted = false;
-    bool peerExact = false, changedIdentityRejected = false, cleaned = false;
-  };
-  struct GatewayRecoveryPromotionResult { bool accepted = false, closed = false, republished = false, routeReady = false; };
   String root = {};
-  int gatewayRecoveryRuntimeRootFD = -1;
+
   NeuronBrainControlStream *retained = nullptr;
   std::vector<NeuronBrainControlStream *> retired = {};
   uint32_t artifactFinishes = 0;
@@ -350,12 +312,11 @@ public:
   uint32_t restoreSubmissions = 0;
   uint32_t publishedContainers = 0;
   uint32_t restoredWaitidCalls = 0;
-  bool useBaseGatewayPublication = false;
+
   uint32_t killAcknowledgements = 0;
   uint128_t lastKillAcknowledgement = 0;
   std::vector<std::unique_ptr<Container>> publishedContainerOwners = {};
-  CrossClusterMasqueGatewayReadinessListener::PeerIdentity retainedGatewayPeerIdentityForTest = {};
-  bool retainedGatewayPeerIdentityEnabledForTest = false;
+
 
   ProdigyHostTask<bool> restoreStateUploadNetworkAsync(
       Container *, CoroutineStack *, String *, std::function<bool()> current) override
@@ -366,164 +327,6 @@ public:
         complete(current() && value);
       };
     });
-  }
-
-  bool readGatewayRecoveryRecordForStateUpload(const ContainerPlan& plan, String& token) override
-  {
-    return gatewayRecoveryRuntimeRootFD >= 0 &&
-        ContainerManagerGatewayRecoveryTestAccess::readRecordAt(gatewayRecoveryRuntimeRootFD, plan, token);
-  }
-
-  bool captureRetainedGatewayPeerIdentity(
-      pid_t pid, CrossClusterMasqueGatewayReadinessListener::PeerIdentity& identity) override
-  {
-    if (!retainedGatewayPeerIdentityEnabledForTest || pid != retainedGatewayPeerIdentityForTest.pid) return false;
-    identity = retainedGatewayPeerIdentityForTest;
-    return true;
-  }
-
-  void configureRetainedGatewayPeerIdentityForTest(const Container& container)
-  {
-    retainedGatewayPeerIdentityForTest = {};
-    retainedGatewayPeerIdentityForTest.pid = container.pid;
-    retainedGatewayPeerIdentityForTest.startTime = 1;
-    prodigyContainerCgroupProcLeafSuffix(container.name, retainedGatewayPeerIdentityForTest.cgroupLeaf);
-    retainedGatewayPeerIdentityForTest.netnsDevice = 1;
-    retainedGatewayPeerIdentityForTest.netnsInode = 1;
-    retainedGatewayPeerIdentityEnabledForTest = true;
-  }
-
-  bool gatewayRuntimeOwnerForTest(uint128_t pairUUID, uint128_t expectedUUID, bool expectedAdmitted)
-  {
-    const auto *runtime = crossClusterMasqueGatewayRuntimeForPair(pairUUID);
-    return runtime != nullptr && runtime->systemContainerUUID == expectedUUID &&
-        runtime->systemPlanAdmitted == expectedAdmitted;
-  }
-
-  void assignGatewayRuntimeOwnerForTest(uint128_t pairUUID, uint128_t owner, bool admitted)
-  {
-    auto *runtime = crossClusterMasqueGatewayRuntimeForPair(pairUUID);
-    if (runtime != nullptr) { runtime->systemContainerUUID = owner; runtime->systemPlanAdmitted = admitted; }
-  }
-
-  bool retainedGatewayRestoreStateForTest(uint128_t containerUUID, uint64_t& epoch,
-                                          bool& networkRestored, bool& listenerArmed)
-  {
-    const auto found = pendingStateUploadRestores.find(containerUUID);
-    if (found == pendingStateUploadRestores.end() || found->second == nullptr) return false;
-    epoch = found->second->epoch;
-    networkRestored = found->second->networkRestored;
-    listenerArmed = crossClusterMasqueGatewayListenerForContainer(containerUUID) != nullptr;
-    return true;
-  }
-
-  void cleanupRetainedGatewayRecoveryForTest(uint128_t containerUUID)
-  {
-    removeCrossClusterMasqueGatewayListener(containerUUID);
-    const auto found = pendingStateUploadRestores.find(containerUUID);
-    if (found != pendingStateUploadRestores.end()) {
-      found->second->coro.cancelSuspended();
-      found->second->runner.reset();
-      finishPendingContainerLaunch(containerUUID, found->second->launchAdmissionGeneration);
-      pendingStateUploadRestores.erase(found);
-    }
-  }
-
-  bool installGatewayAuthorityForStateUploadTest(const CrossClusterMasqueGatewayAuthority& authority)
-  {
-    if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority)) return false;
-    uuid = authority.localMachineUUID;
-    crossClusterMasqueGatewayRuntimes.clear();
-    crossClusterMasqueGatewayRuntimes.emplace_back();
-    crossClusterMasqueGatewayRuntimes.back().authority = authority;
-    return true;
-  }
-
-  bool prepareGatewayPrivateBGPWithdrawalForTest(const CrossClusterMasqueGatewayAuthority& authority)
-  {
-    replaceBrainWithoutClosing();
-    controlTransportCredentials.self.clusterUUID = authority.localClusterUUID;
-    return installGatewayAuthorityForStateUploadTest(authority);
-  }
-
-  bool prepareGatewayPrivateBGPOwnerForTest(uint128_t pairUUID)
-  {
-    auto *runtime = crossClusterMasqueGatewayRuntimeForPair(pairUUID);
-    if (runtime == nullptr) return false;
-    runtime->privateTunnelBGP = std::make_unique<NeuronPrivateTunnelBGPRuntime>();
-    return true;
-  }
-
-  bool gatewayPrivateBGPOwnerRetainedForTest(uint128_t pairUUID)
-  {
-    const auto *runtime = crossClusterMasqueGatewayRuntimeForPair(pairUUID);
-    return runtime != nullptr && runtime->privateTunnelBGP != nullptr;
-  }
-
-  void forgetGatewayPrivateBGPRuntimeForTest()
-  {
-    crossClusterMasqueGatewayRuntimes.clear();
-  }
-
-  bool withdrawGatewayPrivateBGPForTest(const ProdigyPairPrivateBGPSecretScope& scope,
-                                        bool& acknowledged)
-  {
-    acknowledged = false;
-    if (brain == nullptr) return false;
-    brain->wBuffer.clear();
-    String frame = {};
-    Message::construct(frame, NeuronTopic::withdrawCrossClusterPrivateBGPSecret,
-        scope.pairUUID, scope.operationUUID, scope.keyEpoch, scope.tunnelSlot,
-        scope.clusterUUID, scope.machineUUID, scope.authorityGeneration,
-        scope.gatewayGeneration);
-    neuronHandler(reinterpret_cast<Message *>(frame.data()));
-    if (brain->wBuffer.size() < Message::headerBytes) return false;
-    auto *reply = reinterpret_cast<Message *>(brain->wBuffer.data());
-    if (reply->size != brain->wBuffer.size() ||
-        NeuronTopic(reply->topic) != NeuronTopic::crossClusterPrivateBGPSecretRevocationAck)
-      return false;
-    uint8_t *args = reply->args;
-    uint128_t pair = 0, operation = 0, cluster = 0, machine = 0;
-    uint64_t epoch = 0, authorityGeneration = 0, gatewayGeneration = 0;
-    uint8_t slot = 0, accepted = 0;
-    Message::extractArg<ArgumentNature::fixed>(args, pair);
-    Message::extractArg<ArgumentNature::fixed>(args, operation);
-    Message::extractArg<ArgumentNature::fixed>(args, epoch);
-    Message::extractArg<ArgumentNature::fixed>(args, slot);
-    Message::extractArg<ArgumentNature::fixed>(args, cluster);
-    Message::extractArg<ArgumentNature::fixed>(args, machine);
-    Message::extractArg<ArgumentNature::fixed>(args, authorityGeneration);
-    Message::extractArg<ArgumentNature::fixed>(args, gatewayGeneration);
-    Message::extractArg<ArgumentNature::fixed>(args, accepted);
-    acknowledged = args == reply->terminal() && accepted == 1 &&
-        pair == scope.pairUUID && operation == scope.operationUUID && epoch == scope.keyEpoch &&
-        slot == scope.tunnelSlot && cluster == scope.clusterUUID && machine == scope.machineUUID &&
-        authorityGeneration == scope.authorityGeneration && gatewayGeneration == scope.gatewayGeneration;
-    return true;
-  }
-
-  bool projectGatewayAuthorityForStateUploadTest(const CrossClusterMasqueGatewayAuthority& authority)
-  {
-    uuid = authority.localMachineUUID;
-    controlTransportCredentials.self.clusterUUID = authority.localClusterUUID;
-    ProdigyCrossClusterMasqueGatewayAuthorityProjection projection = {};
-    projection.authorities.push_back(authority);
-    return reconcileCrossClusterMasqueGatewayAuthorityProjection(projection);
-  }
-
-  bool retainedGatewayRecoveryForTest(uint128_t containerUUID, String& socket, String& token,
-                                      String& boundToken, bool& bound, bool& settled) const
-  {
-    auto found = pendingStateUploadRestores.find(containerUUID);
-    if (found == pendingStateUploadRestores.end() || found->second == nullptr ||
-        found->second->container == nullptr) return false;
-    const StateUploadRestoreOperation& operation = *found->second;
-    socket.assign(operation.container->plan.system.gatewayRecoverySocket);
-    token.assign(operation.container->plan.system.gatewayRecoveryToken);
-    boundToken.assign(operation.boundGatewayRecoveryToken);
-    bound = operation.gatewayRecoveryTokenBound;
-    settled = operation.settled;
-    return true;
   }
 
   bool beginStateUploadRestoreForTest(std::unique_ptr<Container> container, uint64_t epoch)
@@ -552,280 +355,6 @@ public:
     return isPendingContainerLaunch(uuid);
   }
 
-  GatewayRecoveryListenerProof gatewayRecoveryListenerPeerProofForTest(
-      const String& root, const String& token, const ProdigyGatewayLocalTuple& tuple)
-  {
-    GatewayRecoveryListenerProof result = {};
-    if (root.empty() || geteuid() != getegid()) return result;
-    Container candidate = {};
-    candidate.plan.uuid = uint128_t(0xa551f0a1);
-    candidate.pid = getpid();
-    candidate.executionHostID = uint32_t(geteuid());
-    candidate.name.assign("gateway-rebind-offline"_ctv);
-    String socketPath = {};
-    socketPath.assign(root);
-    if (socketPath[socketPath.size() - 1] != '/') socketPath.append('/');
-    socketPath.append("gateway-rebind-listener.sock"_ctv);
-
-    CrossClusterMasqueGatewayReadinessListener listener = {};
-    CrossClusterMasqueGatewayReadinessListener::PeerIdentity synthetic = {};
-    synthetic.pid = candidate.pid; synthetic.startTime = 1;
-    prodigyContainerCgroupProcLeafSuffix(candidate.name, synthetic.cgroupLeaf);
-    synthetic.netnsDevice = 1; synthetic.netnsInode = 1;
-    listener.capturePeerIdentity = [synthetic](pid_t pid, CrossClusterMasqueGatewayReadinessListener::PeerIdentity& identity) {
-      identity = synthetic; return pid == synthetic.pid;
-    };
-    result.opened = listener.openForRecovery(candidate, socketPath, token, tuple, 41);
-    CrossClusterMasqueGatewayReadinessListener::PeerIdentity actual = {};
-    result.procIdentityCaptured = CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(candidate.pid, actual) &&
-        actual.pid == candidate.pid && actual.startTime != 0 && !actual.cgroupLeaf.empty() &&
-        actual.netnsDevice != 0 && actual.netnsInode != 0;
-    if (!result.opened || !result.procIdentityCaptured) {
-      listener.teardown();
-      result.cleaned = access(socketPath.c_str(), F_OK) != 0;
-      return result;
-    }
-    listener.retainedIdentity = actual;
-    listener.expectedCgroup.assign(actual.cgroupLeaf);
-    listener.capturePeerIdentity = CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc;
-    const auto connectClient = [&]() {
-      const int client = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-      if (client < 0) return -1;
-      sockaddr_un address = {}; address.sun_family = AF_UNIX;
-      memcpy(address.sun_path, socketPath.data(), socketPath.size());
-      const socklen_t length = socklen_t(offsetof(sockaddr_un, sun_path) + socketPath.size() + 1);
-      if (::connect(client, reinterpret_cast<sockaddr *>(&address), length) != 0) { ::close(client); return -1; }
-      return client;
-    };
-    int client = connectClient(), acceptedFD = -1; pid_t peerPID = -1;
-    result.accepted = client >= 0 && listener.acceptCarrier(acceptedFD, peerPID);
-    result.peerExact = result.accepted && peerPID == candidate.pid;
-    if (acceptedFD >= 0) ::close(acceptedFD);
-    if (client >= 0) ::close(client);
-
-    ++listener.retainedIdentity.startTime;
-    client = connectClient(); acceptedFD = -1; peerPID = -1;
-    result.changedIdentityRejected = client >= 0 && !listener.acceptCarrier(acceptedFD, peerPID) &&
-        acceptedFD < 0 && peerPID < 0;
-    if (acceptedFD >= 0) ::close(acceptedFD);
-    if (client >= 0) ::close(client);
-    listener.teardown();
-    result.cleaned = listener.fd < 0 && access(socketPath.c_str(), F_OK) != 0;
-    return result;
-  }
-
-  GatewayRecoveryTransitionResult processGatewayRecoveryTransitionForTest(
-      const CrossClusterMasqueGatewayAuthority& authority, const String& token,
-      GatewayRecoveryFault fault = GatewayRecoveryFault::none)
-  {
-    GatewayRecoveryTransitionResult result = {};
-    const uint128_t containerUUID = uint128_t(0xa551f001);
-    stateUploadRestoreEpoch = 41;
-    crossClusterMasqueGatewayRuntimes.clear();
-    crossClusterMasqueGatewayRuntimes.emplace_back();
-    auto& runtime = crossClusterMasqueGatewayRuntimes.back();
-    runtime.authority = authority; runtime.systemContainerUUID = containerUUID; runtime.systemPlanAdmitted = true;
-    brain = new NeuronBrainControlStream(); brain->connected = true;
-    brain->fd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    auto operation = std::make_unique<StateUploadRestoreOperation>();
-    operation->container = std::make_unique<Container>();
-    operation->container->plan.uuid = containerUUID;
-    operation->container->plan.system.kind = SystemContainerKind::crossClusterMasqueGateway;
-    operation->container->plan.system.gatewayPairUUID = authority.pairUUID;
-    operation->container->pid = 77;
-    operation->container->pidfd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    operation->launchAdmissionGeneration = beginPendingContainerLaunch(operation->container->plan);
-    operation->fragment = lcsubnet6; operation->stream = brain; operation->requestedStream = brain;
-    operation->streamGeneration = brain->ioGeneration; operation->requestedGeneration = brain->ioGeneration;
-    operation->epoch = stateUploadRestoreEpoch; operation->settled = true;
-    operation->boundGatewayRecoveryToken.assign(token); operation->gatewayRecoveryTokenBound = true;
-    pendingStateUploadRestores.insert_or_assign(containerUUID, std::move(operation));
-
-    auto heldCarrier = std::make_unique<CrossClusterMasqueGatewayReadinessCarrier>();
-    auto& carrier = *heldCarrier;
-    carrier.containerUUID = containerUUID; carrier.peerPID = 77; carrier.recovery = true;
-    carrier.recoveryEpoch = stateUploadRestoreEpoch; carrier.recoveryTuple = gatewayRecoveryTuple(authority);
-    carrier.recoveryToken.assign(token); carrier.localPhase = ProdigyGatewayLocalCarrierPhase::rebindHello;
-    carrier.retainedIdentity.pid = carrier.peerPID; carrier.retainedIdentity.startTime = 1;
-    carrier.retainedIdentity.cgroupLeaf.assign("test"_ctv); carrier.retainedIdentity.netnsDevice = 1; carrier.retainedIdentity.netnsInode = 1;
-    auto identityChanged = std::make_shared<bool>(false);
-    carrier.capturePeerIdentity = [&carrier, identityChanged](pid_t pid, CrossClusterMasqueGatewayReadinessListener::PeerIdentity& identity) {
-      identity = carrier.retainedIdentity;
-      if (*identityChanged) ++identity.startTime;
-      return pid == carrier.peerPID;
-    };
-    auto listener = std::make_unique<CrossClusterMasqueGatewayReadinessListener>();
-    listener->containerUUID = containerUUID; listener->recovery = true; listener->recoveryEpoch = stateUploadRestoreEpoch;
-    listener->recoveryTuple = carrier.recoveryTuple; listener->recoveryToken.assign(token);
-    listener->retainedIdentity = carrier.retainedIdentity;
-    listener->fd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    crossClusterMasqueGatewayReadinessListeners.push_back(std::move(listener));
-    activeCrossClusterMasqueGatewayReadinessCarriers.insert_or_assign(containerUUID, &carrier);
-    crossClusterMasqueGatewayReadinessCarriers.push_back(std::move(heldCarrier));
-    useBaseGatewayPublication = true;
-    ProdigyGatewayLocalControlFrame hello = {};
-    hello.direction = ProdigyGatewayLocalDirection::gatewayToNeuron; hello.kind = ProdigyGatewayLocalKind::rebindHello;
-    hello.rebindHello.recoveryToken.assign(token); hello.rebindHello.tuple = carrier.recoveryTuple;
-    if (fault == GatewayRecoveryFault::helloToken) hello.rebindHello.recoveryToken.assign("fedcba9876543210fedcba9876543210"_ctv);
-    if (fault == GatewayRecoveryFault::helloTuple) ++hello.rebindHello.tuple.gatewayGeneration;
-    String encoded = {};
-    if (fault == GatewayRecoveryFault::malformed) { const uint32_t zero = 0; encoded.append(reinterpret_cast<const char *>(&zero), sizeof(zero)); }
-    else if (fault == GatewayRecoveryFault::oversized) { const uint32_t huge = 513; encoded.append(reinterpret_cast<const char *>(&huge), sizeof(huge)); }
-    else if (!prodigyEncodeGatewayLocalControlFrame(hello, encoded)) return result;
-    carrier.rBuffer.append(encoded);
-    if (fault == GatewayRecoveryFault::coalesced) carrier.rBuffer.append(encoded);
-    const RecoveryFrameDispatch dispatch = {
-      [&result](CrossClusterMasqueGatewayReadinessCarrier *) { ++result.sends; },
-      [&result](CrossClusterMasqueGatewayReadinessCarrier *) { ++result.recvs; },
-      [this, &result](CrossClusterMasqueGatewayReadinessCarrier *item) {
-        ++result.closes; closeCrossClusterMasqueGatewayCarriers(item->containerUUID);
-      },
-      [fault](uint8_t *bytes, uint32_t size) {
-        if (fault == GatewayRecoveryFault::nonceFailure || size != 16) return false;
-        memset(bytes, fault == GatewayRecoveryFault::nonceZero ? 0 : 0x5a, size); return true; }};
-    processRecoveryFrame(&carrier, dispatch);
-    ProdigyGatewayLocalControlFrame challenge = {};
-    result.challengeIssued = result.sends == 1 && prodigyDecodeGatewayLocalControlFrame(
-        carrier.wBuffer.pHead(), uint32_t(carrier.wBuffer.outstandingBytes()), challenge) &&
-        prodigyGatewayLocalControlFrameAllowedForSend(ProdigyGatewayLocalCarrierPhase::rebindHello, challenge);
-    const auto finish = [&]() {
-      const auto found = pendingStateUploadRestores.find(containerUUID);
-      result.retainedCandidate = found != pendingStateUploadRestores.end() && found->second != nullptr && found->second->container != nullptr;
-      result.pendingLaunch = isPendingContainerLaunch(containerUUID);
-      result.basePublished = containers.contains(containerUUID);
-      result.recoveryLeasePreserved = crossClusterMasqueGatewayListenerForContainer(containerUUID) != nullptr &&
-          crossClusterMasqueGatewayCarrierForContainer(containerUUID) == &carrier;
-      result.carrierRemoved = crossClusterMasqueGatewayCarrierForContainer(containerUUID) == nullptr;
-      result.readinessRevoked = !runtime.readiness.authenticatedMasqueQUICReady;
-      result.waitidCalls = restoredWaitidCalls;
-    };
-    if (!result.challengeIssued) { finish(); return result; }
-    ProdigyGatewayLocalControlFrame receipt = {};
-    receipt.direction = ProdigyGatewayLocalDirection::gatewayToNeuron; receipt.kind = ProdigyGatewayLocalKind::rebindReceipt;
-    receipt.rebindReceipt.tuple = carrier.recoveryTuple;
-    memcpy(receipt.rebindReceipt.nonce, carrier.recoveryNonce, sizeof(carrier.recoveryNonce));
-    receipt.rebindReceipt.authenticatedMasqueQUICReady = true; receipt.rebindReceipt.ready = true;
-    if (fault == GatewayRecoveryFault::routeDown) receipt.rebindReceipt.authenticatedMasqueQUICReady = receipt.rebindReceipt.ready = false;
-    receipt.rebindReceipt.routeSetSHA256.assign("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-    if (fault == GatewayRecoveryFault::receiptNonce) receipt.rebindReceipt.nonce[0] ^= 1;
-    if (fault == GatewayRecoveryFault::identity) *identityChanged = true;
-    if (fault == GatewayRecoveryFault::authority) ++runtime.authority.generation;
-    if (fault == GatewayRecoveryFault::epoch) ++stateUploadRestoreEpoch;
-    if (fault == GatewayRecoveryFault::brainGeneration) ++brain->ioGeneration;
-    if (fault == GatewayRecoveryFault::fragment) ++lcsubnet6.dpfx;
-    auto foundBeforeReceipt = pendingStateUploadRestores.find(containerUUID);
-    if (foundBeforeReceipt != pendingStateUploadRestores.end() && foundBeforeReceipt->second != nullptr) {
-      if (fault == GatewayRecoveryFault::launchGeneration) ++foundBeforeReceipt->second->launchAdmissionGeneration;
-      if (fault == GatewayRecoveryFault::candidatePID) ++foundBeforeReceipt->second->container->pid;
-      if (fault == GatewayRecoveryFault::candidatePidfd) {
-        ::close(foundBeforeReceipt->second->container->pidfd);
-        foundBeforeReceipt->second->container->pidfd = -1;
-      }
-      if (fault == GatewayRecoveryFault::brainPointer) foundBeforeReceipt->second->stream = nullptr;
-      if (fault == GatewayRecoveryFault::boundToken)
-        foundBeforeReceipt->second->boundGatewayRecoveryToken.assign("fedcba9876543210fedcba9876543210"_ctv);
-      if (fault == GatewayRecoveryFault::unsettled) foundBeforeReceipt->second->settled = false;
-    }
-    encoded.clear(); if (!prodigyEncodeGatewayLocalControlFrame(receipt, encoded)) return result;
-    carrier.rBuffer.append(encoded); processRecoveryFrame(&carrier, dispatch);
-    result.receiptAccepted = carrier.receiptAccepted;
-    if (result.receiptAccepted) {
-      ProdigyGatewayLocalControlFrame pathFault = {};
-      pathFault.direction = ProdigyGatewayLocalDirection::gatewayToNeuron;
-      pathFault.kind = ProdigyGatewayLocalKind::pathFault;
-      pathFault.pathFault.fromGateway = true; carrier.faultFramePending = true;
-      encoded.clear();
-      if (prodigyEncodeGatewayLocalControlFrame(pathFault, encoded)) {
-        carrier.rBuffer.append(encoded); processRecoveryFrame(&carrier, dispatch);
-        result.pathFaultAccepted = !carrier.faultFramePending && result.closes == 0;
-      }
-    }
-    if (fault == GatewayRecoveryFault::duplicate && prodigyEncodeGatewayLocalControlFrame(receipt, encoded)) {
-      carrier.rBuffer.append(encoded); processRecoveryFrame(&carrier, dispatch);
-    }
-    if (fault == GatewayRecoveryFault::eof) {
-      CrossClusterMasqueGatewayReadinessCarrier *closing = &carrier;
-      carrier.pendingRecv = true;
-      recvCrossClusterMasqueGatewayReadinessCarrier(closing, 0);
-      closeHandler(closing);
-      const auto found = pendingStateUploadRestores.find(containerUUID);
-      result.retainedCandidate = found != pendingStateUploadRestores.end() && found->second != nullptr && found->second->container != nullptr;
-      result.pendingLaunch = isPendingContainerLaunch(containerUUID);
-      result.basePublished = containers.contains(containerUUID);
-      result.recoveryLeasePreserved = false;
-      result.carrierRemoved = crossClusterMasqueGatewayCarrierForContainer(containerUUID) == nullptr &&
-          crossClusterMasqueGatewayReadinessCarriers.empty();
-      result.readinessRevoked = !runtime.readiness.authenticatedMasqueQUICReady;
-      result.waitidCalls = restoredWaitidCalls;
-      return result;
-    }
-    finish();
-    return result;
-  }
-
-  GatewayRecoveryPromotionResult promotePublishedGatewayRecoveryForTest(
-      const CrossClusterMasqueGatewayAuthority& authority, const String& token, GatewayRecoveryFault fault = GatewayRecoveryFault::none)
-  {
-    GatewayRecoveryPromotionResult result = {};
-    const uint128_t uuid = uint128_t(0xa551f001);
-    auto *listener = crossClusterMasqueGatewayListenerForContainer(uuid);
-    if (!listener) return result;
-    CrossClusterMasqueGatewayReadinessCarrier carrier = {};
-    carrier.containerUUID = uuid; carrier.peerPID = 77; carrier.recovery = true;
-    carrier.recoveryEpoch = stateUploadRestoreEpoch; carrier.recoveryTuple = gatewayRecoveryTuple(authority);
-    carrier.recoveryToken.assign(token); carrier.localPhase = ProdigyGatewayLocalCarrierPhase::rebindHello;
-    carrier.retainedIdentity = listener->retainedIdentity;
-    carrier.capturePeerIdentity = [&carrier](pid_t pid, CrossClusterMasqueGatewayReadinessListener::PeerIdentity& identity) { identity = carrier.retainedIdentity; return pid == carrier.peerPID; };
-    const RecoveryFrameDispatch dispatch = {
-      [](CrossClusterMasqueGatewayReadinessCarrier *) {}, [](CrossClusterMasqueGatewayReadinessCarrier *) {},
-      [&result](CrossClusterMasqueGatewayReadinessCarrier *) { result.closed = true; },
-      [](uint8_t *bytes, uint32_t size) { if (size != 16) return false; memset(bytes, 0x4d, size); return true; }};
-    ProdigyGatewayLocalControlFrame hello = {};
-    hello.direction = ProdigyGatewayLocalDirection::gatewayToNeuron; hello.kind = ProdigyGatewayLocalKind::rebindHello;
-    hello.rebindHello.recoveryToken.assign(token); hello.rebindHello.tuple = carrier.recoveryTuple;
-    if (fault == GatewayRecoveryFault::helloTuple) ++hello.rebindHello.tuple.gatewayGeneration;
-    String encoded = {}; if (!prodigyEncodeGatewayLocalControlFrame(hello, encoded)) return result;
-    carrier.rBuffer.append(encoded); processRecoveryFrame(&carrier, dispatch);
-    ProdigyGatewayLocalControlFrame receipt = {};
-    receipt.direction = ProdigyGatewayLocalDirection::gatewayToNeuron; receipt.kind = ProdigyGatewayLocalKind::rebindReceipt;
-    receipt.rebindReceipt.tuple = carrier.recoveryTuple; memcpy(receipt.rebindReceipt.nonce, carrier.recoveryNonce, sizeof(carrier.recoveryNonce));
-    receipt.rebindReceipt.authenticatedMasqueQUICReady = true; receipt.rebindReceipt.ready = true;
-    receipt.rebindReceipt.routeSetSHA256.assign("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-    if (fault == GatewayRecoveryFault::receiptNonce) ++receipt.rebindReceipt.nonce[0];
-    if (fault == GatewayRecoveryFault::epoch) ++stateUploadRestoreEpoch;
-    if (fault == GatewayRecoveryFault::candidatePID) carrier.peerPID = 78;
-    encoded.clear(); if (!prodigyEncodeGatewayLocalControlFrame(receipt, encoded)) return result;
-    carrier.rBuffer.append(encoded); processRecoveryFrame(&carrier, dispatch);
-    result.accepted = carrier.receiptAccepted;
-    result.republished = publishedContainers != 1;
-    const auto *runtime = crossClusterMasqueGatewayRuntimeForContainer(uuid);
-    result.routeReady = runtime != nullptr && runtime->readiness.authenticatedMasqueQUICReady;
-    return result;
-  }
-
-  bool cleanupGatewayRecoveryTransitionForTest(void)
-  {
-    constexpr uint128_t containerUUID = uint128_t(0xa551f001);
-    for (;;) {
-      CrossClusterMasqueGatewayReadinessCarrier *carrier = nullptr;
-      for (const auto& candidate : crossClusterMasqueGatewayReadinessCarriers)
-        if (candidate != nullptr && candidate->containerUUID == containerUUID) { carrier = candidate.get(); break; }
-      if (carrier == nullptr) break;
-      closeHandler(carrier);
-    }
-    removeCrossClusterMasqueGatewayListener(containerUUID);
-    const auto found = containers.find(containerUUID);
-    if (found != containers.end() && found->second != nullptr) {
-      Container *container = found->second;
-      popContainer(container);
-      delete container;
-    }
-    useBaseGatewayPublication = false;
-    return crossClusterMasqueGatewayCarrierForContainer(containerUUID) == nullptr &&
-        crossClusterMasqueGatewayListenerForContainer(containerUUID) == nullptr &&
-        crossClusterMasqueGatewayReadinessCarriers.empty() && !containers.contains(containerUUID);
-  }
-
   bool stateUploadRestoreOperationExistsForTest(uint128_t uuid) const
   {
     return pendingStateUploadRestores.contains(uuid);
@@ -850,7 +379,6 @@ public:
   void pushContainer(Container *container) override
   {
     ++publishedContainers;
-    if (useBaseGatewayPublication) { Neuron::pushContainer(container); return; }
     publishedContainerOwners.emplace_back(container);
   }
   void queueRestoredStateUploadContainerWaitid(Container *) override { ++restoredWaitidCalls; }
@@ -977,18 +505,12 @@ public:
     return wormholeContainerRefresh(container);
   }
 
-  bool buildContainerWormholeDesiredStateForTest(const ContainerPlan& plan,
-                                                 const Vector<Wormhole>& wormholes,
+  bool buildContainerWormholeDesiredStateForTest(const Vector<Wormhole>& wormholes,
                                                  SwitchboardWormholeDesiredState& desired)
   {
-    return buildContainerWormholeDesiredState(plan, wormholes, desired);
+    return buildContainerWormholeDesiredState(wormholes, desired);
   }
 
-  bool strengthenWormholeDesiredStateForLocalPlanForTest(const ContainerPlan& plan,
-                                                         SwitchboardWormholeDesiredState& desired)
-  {
-    return strengthenWormholeDesiredStateForLocalPlan(plan, desired);
-  }
 
   void trackContainerForReplyTest(Container *container)
   {
@@ -1560,235 +1082,6 @@ static void testStorageTelemetryAsyncFairnessAndSessionFence(TestSuite& suite)
   thisNeuron = savedNeuron;
 }
 
-static void testRetainedGatewayRecoveryAdmission(TestSuite& suite)
-{
-  ArtifactRing ring = {};
-  ScopedArtifactStore store = {};
-  const uint128_t retainedUUID = uint128_t(0xa551f002);
-  String retainedName = {}; retainedName.assignItoa(retainedUUID);
-  const std::filesystem::path runtimeDirectory =
-      std::filesystem::path("/run/prodigy/containers") / retainedName.c_str();
-  std::error_code cleanupError = {};
-  std::filesystem::remove_all(runtimeDirectory, cleanupError);
-  std::filesystem::create_directories(runtimeDirectory, cleanupError);
-  chmod(runtimeDirectory.c_str(), 0711);
-  const std::filesystem::path recoveryRecordDirectory =
-      store.root.empty() ? std::filesystem::path() : std::filesystem::path(store.root.c_str()) / retainedName.c_str();
-  if (!recoveryRecordDirectory.empty()) {
-    std::filesystem::create_directories(recoveryRecordDirectory, cleanupError);
-    if (!cleanupError) chmod(recoveryRecordDirectory.c_str(), 0711);
-  }
-  const int recoveryRootFD = store.root.empty() ? -1 :
-      open(store.root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-  suite.expect(recoveryRootFD >= 0 && !cleanupError,
-               "neuron_retained_gateway_recovery_fixture_roots_created");
-  if (recoveryRootFD < 0 || cleanupError) {
-    if (recoveryRootFD >= 0) close(recoveryRootFD);
-    std::filesystem::remove_all(runtimeDirectory, cleanupError);
-    ring.shutdownRing();
-    return;
-  }
-
-  auto authority = [] {
-    CrossClusterMasqueGatewayAuthority value = {};
-    value.pairUUID = 0x8101; value.pairOperationUUID = 0x8102;
-    value.localClusterUUID = 0x8103; value.peerClusterUUID = 0x8104;
-    value.localMachineUUID = 0x8105; value.peerMachineUUID = 0x8106;
-    value.localDatacenterFragment = 1; value.peerDatacenterFragment = 2;
-    value.localSitePrefix = prodigyContainerDatacenterSitePrefix(1);
-    value.peerSitePrefix = prodigyContainerDatacenterSitePrefix(2);
-    value.artifactSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
-    value.artifactBytes = 1;
-    value.listenerPublicUDPEndpoint = IPAddress("2001:db8::10", true);
-    value.listenerPublicUDPPort = 4433; value.tunnelSlot = 0; value.gatewaySlot = 0;
-    value.privateTunnelInterface.assign("mtbgpstate0"_ctv);
-    value.privateTunnelLocalIPv6 = IPAddress("fd5a:4d53::1", true);
-    value.privateTunnelPeerIPv6 = IPAddress("fd5a:4d53::2", true);
-    value.privateLocalASN = 42001; value.privatePeerASN = 42002;
-    value.privateLocalBGPID = 1; value.privatePeerBGPID = 2;
-    value.privateSessionCredentialSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
-    value.localIdentitySHA256.assign("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv);
-    value.peerIdentitySHA256.assign("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"_ctv);
-    value.peerTrustSHA256.assign("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"_ctv);
-    value.generation = 6; value.pairAuthorityGeneration = 5; value.keyGeneration = 4;
-    value.localRole = CrossClusterMasqueGatewayRole::listener;
-    value.state = CrossClusterMasqueGatewayState::active;
-    return value;
-  }();
-  auto makePlan = [&](uint128_t uuid, ContainerPlan& plan) {
-    Vector<CrossClusterMasqueGatewayAuthority> authorities = {authority};
-    plan = {}; plan.uuid = uuid; plan.createdAtMs = 1; plan.restartOnFailure = true;
-    plan.fragment = prodigyCrossClusterMasqueGatewayRuntimeFragment(
-        authorities, authority.pairUUID, authority.localMachineUUID);
-    plan.system.kind = SystemContainerKind::crossClusterMasqueGateway;
-    plan.config.capabilities.insert(CAP_NET_ADMIN);
-    plan.system.artifact.sha256.assign(authority.artifactSHA256);
-    plan.system.artifact.bytes = authority.artifactBytes;
-    plan.system.egress = prodigyCrossClusterMasqueGatewayEgressPolicy(authority);
-    plan.state = ContainerState::scheduled; plan.requiresDatacenterUniqueTag = true;
-    return prodigyCrossClusterMasqueGatewayWormholes(authority, plan.wormholes) &&
-        prodigyBindCrossClusterMasqueGatewayRuntimePlanAuthority(plan.system, authority);
-  };
-  ContainerPlan plan = {};
-  String token = "0123456789abcdef0123456789abcdef"_ctv;
-  suite.expect(makePlan(retainedUUID, plan) &&
-                   ContainerManagerGatewayRecoveryTestAccess::writeRecordAt(recoveryRootFD, plan, token),
-               "neuron_retained_gateway_recovery_fixture_has_exact_authority_plan_and_durable_token");
-
-  TestNeuron neuron = {};
-  neuron.gatewayRecoveryRuntimeRootFD = recoveryRootFD;
-  neuron.replaceBrainWithoutClosing();
-  suite.expect(neuron.installGatewayAuthorityForStateUploadTest(authority) &&
-                   neuron.gatewayRuntimeOwnerForTest(authority.pairUUID, 0, false),
-               "neuron_retained_gateway_recovery_starts_with_authority_but_no_launch_owner");
-  auto candidate = std::make_unique<Container>();
-  candidate->plan = plan; candidate->name = retainedName; candidate->pid = getpid();
-  candidate->pidfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-  neuron.configureRetainedGatewayPeerIdentityForTest(*candidate);
-  suite.expect(candidate->pidfd >= 0 && neuron.beginStateUploadRestoreForTest(std::move(candidate), 1) &&
-                   neuron.restoreSubmissions == 1 && bool(neuron.pendingRestoreCompletion),
-               "neuron_retained_gateway_recovery_begins_exact_network_adoption_once");
-  auto completed = std::exchange(neuron.pendingRestoreCompletion, {});
-  if (completed) completed(true);
-  uint64_t initialEpoch = 0; bool networkRestored = false, listenerArmed = false;
-  suite.expect(neuron.gatewayRuntimeOwnerForTest(authority.pairUUID, retainedUUID, true) &&
-                   neuron.retainedGatewayRestoreStateForTest(retainedUUID, initialEpoch, networkRestored, listenerArmed) &&
-                   networkRestored && listenerArmed && neuron.publishedContainers == 0,
-               "neuron_retained_gateway_recovery_binds_unowned_runtime_and_arms_exact_listener_before_publication");
-  suite.expect(neuron.admitRestoreReplayForTest(plan),
-               "neuron_retained_gateway_recovery_replay_admits_same_authoritative_plan");
-  uint64_t replayEpoch = 0; bool replayNetworkRestored = false, replayListenerArmed = false;
-  suite.expect(neuron.restoreSubmissions == 1 && !neuron.pendingRestoreCompletion &&
-                   neuron.retainedGatewayRestoreStateForTest(retainedUUID, replayEpoch, replayNetworkRestored, replayListenerArmed) &&
-                   replayEpoch == initialEpoch && replayNetworkRestored && replayListenerArmed,
-               "neuron_retained_gateway_recovery_replay_preserves_epoch_listener_and_network_adoption");
-
-  TestNeuron foreign = {};
-  foreign.gatewayRecoveryRuntimeRootFD = recoveryRootFD;
-  foreign.replaceBrainWithoutClosing();
-  suite.expect(foreign.installGatewayAuthorityForStateUploadTest(authority),
-               "neuron_retained_gateway_recovery_foreign_owner_authority_installed");
-  const uint128_t foreignUUID = uint128_t(0xa551f003);
-  foreign.assignGatewayRuntimeOwnerForTest(authority.pairUUID, foreignUUID, true);
-  auto foreignCandidate = std::make_unique<Container>();
-  foreignCandidate->plan = plan; foreignCandidate->name = retainedName; foreignCandidate->pid = getpid();
-  foreignCandidate->pidfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-  foreign.configureRetainedGatewayPeerIdentityForTest(*foreignCandidate);
-  suite.expect(foreign.beginStateUploadRestoreForTest(std::move(foreignCandidate), 1) &&
-                   bool(foreign.pendingRestoreCompletion),
-               "neuron_retained_gateway_recovery_foreign_owner_candidate_is_fenced_for_check");
-  auto foreignCompleted = std::exchange(foreign.pendingRestoreCompletion, {});
-  if (foreignCompleted) foreignCompleted(true);
-  uint64_t foreignEpoch = 0; bool foreignNetworkRestored = false, foreignListenerArmed = false;
-  suite.expect(foreign.gatewayRuntimeOwnerForTest(authority.pairUUID, foreignUUID, true) &&
-                   foreign.retainedGatewayRestoreStateForTest(retainedUUID, foreignEpoch, foreignNetworkRestored, foreignListenerArmed) &&
-                   !foreignListenerArmed && foreign.publishedContainers == 0,
-               "neuron_retained_gateway_recovery_foreign_runtime_owner_never_rebinds_or_publishes_candidate");
-
-  neuron.cleanupRetainedGatewayRecoveryForTest(retainedUUID);
-  foreign.cleanupRetainedGatewayRecoveryForTest(retainedUUID);
-  close(recoveryRootFD);
-  std::filesystem::remove_all(runtimeDirectory, cleanupError);
-  ring.shutdownRing();
-}
-
-static void testGatewayPrivateBGPWithdrawalIdempotence(TestSuite& suite)
-{
-  ArtifactRing ring = {};
-  // This uses a Unix socket-pair only as a descriptor source: it does not
-  // connect or configure BGP.  The close CQE is dispatched through the real
-  // Ring/dispatcher path while the hub owner remains alive on this stack.
-  {
-    int descriptors[2] = {-1, -1};
-    WithdrawalCloseCallbackHub hub = {};
-    BGPPeer *peer = new BGPPeer();
-    const bool paired = peer != nullptr && ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, descriptors) == 0;
-    if (paired)
-    {
-      if (peer->fd >= 0) ::close(peer->fd);
-      peer->fd = descriptors[0]; descriptors[0] = -1;
-      RingDispatcher::installMultiplexee(peer, &hub);
-      Ring::installFDIntoFixedFileSlot(peer);
-      Ring::queueClose(peer);
-      ring.arm(50);
-      Ring::start();
-      Ring::exit = false;
-    }
-    suite.expect(paired && hub.closeCallbacks == 1,
-                 "neuron_gateway_private_bgp_withdrawal_drains_queued_close_callback_while_hub_owner_lives");
-    if (descriptors[0] >= 0) ::close(descriptors[0]);
-    if (descriptors[1] >= 0) ::close(descriptors[1]);
-    if (!paired) delete peer;
-  }
-  CrossClusterMasqueGatewayAuthority authority = {};
-  authority.pairUUID = 0x9101; authority.pairOperationUUID = 0x9102;
-  authority.localClusterUUID = 0x9103; authority.peerClusterUUID = 0x9104;
-  authority.localMachineUUID = 0x9105; authority.peerMachineUUID = 0x9106;
-  authority.localDatacenterFragment = 1; authority.peerDatacenterFragment = 2;
-  authority.localSitePrefix = prodigyContainerDatacenterSitePrefix(1);
-  authority.peerSitePrefix = prodigyContainerDatacenterSitePrefix(2);
-  authority.artifactSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
-  authority.artifactBytes = 1;
-  authority.listenerPublicUDPEndpoint = IPAddress("2001:db8::10", true);
-  authority.listenerPublicUDPPort = 4433;
-  authority.tunnelSlot = 0; authority.gatewaySlot = 0;
-  authority.privateTunnelInterface.assign("mtbgpwithdraw0"_ctv);
-  authority.privateTunnelLocalIPv6 = IPAddress("fd5a:4d53::1", true);
-  authority.privateTunnelPeerIPv6 = IPAddress("fd5a:4d53::2", true);
-  authority.privateLocalASN = 42001; authority.privatePeerASN = 42002;
-  authority.privateLocalBGPID = 1; authority.privatePeerBGPID = 2;
-  authority.privateSessionCredentialSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
-  authority.localIdentitySHA256.assign("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv);
-  authority.peerIdentitySHA256.assign("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"_ctv);
-  authority.peerTrustSHA256.assign("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"_ctv);
-  authority.generation = 6; authority.pairAuthorityGeneration = 5; authority.keyGeneration = 4;
-  authority.localRole = CrossClusterMasqueGatewayRole::listener;
-  authority.state = CrossClusterMasqueGatewayState::active;
-  const ProdigyPairPrivateBGPSecretScope scope = {
-      authority.pairUUID, authority.pairOperationUUID, authority.keyGeneration,
-      authority.tunnelSlot, authority.localClusterUUID, authority.localMachineUUID,
-      authority.pairAuthorityGeneration, authority.generation};
-  TestNeuron neuron = {};
-  bool firstAcknowledged = false, repeatedAcknowledged = false, newerRejected = false;
-  const bool prepared = neuron.prepareGatewayPrivateBGPWithdrawalForTest(authority);
-  const bool ownerPrepared = prepared && neuron.prepareGatewayPrivateBGPOwnerForTest(authority.pairUUID);
-  const bool firstParsed = ownerPrepared && neuron.withdrawGatewayPrivateBGPForTest(scope, firstAcknowledged);
-  const bool repeatedParsed = firstParsed && neuron.withdrawGatewayPrivateBGPForTest(scope, repeatedAcknowledged);
-  auto newer = scope; ++newer.authorityGeneration;
-  const bool newerParsed = repeatedParsed && neuron.withdrawGatewayPrivateBGPForTest(newer, newerRejected);
-  suite.expect(firstParsed && repeatedParsed && newerParsed && firstAcknowledged && repeatedAcknowledged && !newerRejected,
-               "neuron_gateway_private_bgp_withdrawal_acknowledges_exact_empty_owner_idempotently_and_rejects_newer_authority");
-
-  suite.expect(neuron.gatewayPrivateBGPOwnerRetainedForTest(authority.pairUUID),
-               "neuron_gateway_private_bgp_withdrawal_keeps_empty_hub_owner_alive_after_terminal_withdrawal");
-  neuron.forgetGatewayPrivateBGPRuntimeForTest();
-  suite.expect(!neuron.gatewayPrivateBGPOwnerRetainedForTest(authority.pairUUID),
-               "neuron_gateway_private_bgp_withdrawal_releases_owner_only_with_runtime_teardown");
-
-  TestNeuron absent = {};
-  bool absentAcknowledged = false;
-  suite.expect(absent.prepareGatewayPrivateBGPWithdrawalForTest(authority),
-               "neuron_gateway_private_bgp_withdrawal_absent_scope_fixture_is_authenticated");
-  absent.forgetGatewayPrivateBGPRuntimeForTest();
-  Container anchored = {};
-  anchored.plan.uuid = 0x9107;
-  anchored.plan.system.kind = SystemContainerKind::crossClusterMasqueGateway;
-  anchored.plan.system.gatewayPairUUID = scope.pairUUID;
-  anchored.plan.system.gatewayLocalClusterUUID = scope.clusterUUID;
-  anchored.plan.system.gatewayLocalMachineUUID = scope.machineUUID;
-  anchored.plan.system.gatewayKeyEpoch = scope.keyEpoch;
-  anchored.plan.system.gatewayAuthorityGeneration = scope.authorityGeneration;
-  anchored.plan.system.gatewayGeneration = scope.gatewayGeneration;
-  absent.trackContainerForReplyTest(&anchored);
-  bool anchoredAcknowledged = true;
-  const bool anchoredParsed = absent.withdrawGatewayPrivateBGPForTest(scope, anchoredAcknowledged);
-  absent.untrackContainerForReplyTest(anchored.plan.uuid);
-  const bool absentParsed = absent.withdrawGatewayPrivateBGPForTest(scope, absentAcknowledged);
-  suite.expect(anchoredParsed && !anchoredAcknowledged && absentParsed && absentAcknowledged,
-               "neuron_gateway_private_bgp_withdrawal_requires_exactly_absent_gateway_scope");
-  ring.shutdownRing();
-}
-
 static void testNeuronDeferredHardwareInventoryRetryPacing(TestSuite& suite)
 {
   suite.expect(TestNeuron::deferredHardwareInventoryRetryDelayMs(0) == 250 &&
@@ -2225,8 +1518,9 @@ static void testWorkerExecCarrier(TestSuite& suite)
         snapshot.binding.targetBundleSHA256 = bundleDigest;
         snapshot.workerUUID = workerExecFixtureWorker;
         snapshot.pid = ::getpid();
-        TestNeuron::CrossClusterMasqueGatewayReadinessListener::PeerIdentity identity;
-        if (!TestNeuron::CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(snapshot.pid, identity) ||
+        TestNeuron::ProcessPeerIdentity identity;
+        if (!TestNeuron::ProcessPeerIdentity::captureFromProc(snapshot.pid, identity) ||
+
             !ProdigyWorkerBundleExecCarrier::readKernelBootID(snapshot.bootID)) _exit(2);
         snapshot.startTime = identity.startTime;
         snapshot.targetExecutableSHA256 = executableDigest;
@@ -2508,22 +1802,6 @@ int main()
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
-      only != nullptr && strcmp(only, "gateway-private-bgp-withdrawal-idempotence") == 0)
-  {
-    TestSuite suite = {};
-    testGatewayPrivateBGPWithdrawalIdempotence(suite);
-    std::printf("GATEWAY_PRIVATE_BGP_WITHDRAWAL_IDEMPOTENCE_RESULT failed_assertions=%d\n", suite.failed);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
-      only != nullptr && strcmp(only, "gateway-retained-recovery-admission") == 0)
-  {
-    TestSuite suite = {};
-    testRetainedGatewayRecoveryAdmission(suite);
-    std::printf("GATEWAY_RETAINED_RECOVERY_ADMISSION_RESULT failed_assertions=%d\n", suite.failed);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "container-materialization-async") == 0)
   {
     TestSuite suite = {};
@@ -2558,16 +1836,9 @@ int main()
   TestSuite suite = {};
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
   testHotRetainedStoreReadbackReceipt(suite);
-  const bool gatewayStateUploadRecoveryOnly =
-      std::getenv("PRODIGY_TEST_GATEWAY_STATE_UPLOAD_RECOVERY_ONLY") != nullptr;
-  const char *only = std::getenv("PRODIGY_TEST_ONLY");
-  const bool gatewayLocalRebindOnly = only != nullptr && strcmp(only, "gateway-local-rebind") == 0;
-  const bool gatewayRebindRecoveryOnly = gatewayLocalRebindOnly ||
-      std::getenv("PRODIGY_TEST_GATEWAY_REBIND_RECOVERY_ONLY") != nullptr;
   String fixture = {};
   bool hasArtifactFixture = false;
   ScopedArtifactStore store = {};
-  if (gatewayStateUploadRecoveryOnly || gatewayRebindRecoveryOnly) goto gateway_state_upload_recovery;
   suite.expect(
       SwitchboardRingTestAccess::retainedAdditionalIngressWitnessMatches(
           10713, 10713, 12, BPF_PROG_TYPE_XDP, "bal_ingress", 0x5a),
@@ -2620,151 +1891,6 @@ int main()
   }
   suite.expect(store.root.size() > 0, "neuron_artifact_private_store_created");
 
-gateway_state_upload_recovery:
-  // This selector is intentionally offline. It exercises one temporary local
-  // Unix listener plus the exact held-carrier bytes without a NeuronHub
-  // stream, launcher, external network, container namespace, or BPF path.
-  if (gatewayRebindRecoveryOnly)
-  {
-    int pair[2] = {-1, -1};
-    const String token = "0123456789abcdef0123456789abcdef"_ctv;
-    ProdigyGatewayLocalTuple tuple = {};
-    tuple.pairUUID = 1; tuple.localClusterUUID = 2; tuple.localMachineUUID = 3;
-    tuple.keyEpoch = 4; tuple.authorityGeneration = 5; tuple.gatewayGeneration = 6;
-    ProdigyGatewayLocalControlFrame hello = {};
-    hello.direction = ProdigyGatewayLocalDirection::gatewayToNeuron;
-    hello.kind = ProdigyGatewayLocalKind::rebindHello;
-    hello.rebindHello.recoveryToken = token; hello.rebindHello.tuple = tuple;
-    String encoded = {}; uint8_t received[512] = {};
-    const bool socketReady = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0 &&
-        prodigyEncodeGatewayLocalControlFrame(hello, encoded) &&
-        write(pair[0], encoded.data(), encoded.size()) == ssize_t(encoded.size()) &&
-        read(pair[1], received, sizeof(received)) == ssize_t(encoded.size());
-    ProdigyGatewayLocalControlFrame decoded = {};
-    ProdigyGatewayLocalCarrierMode mode = ProdigyGatewayLocalCarrierMode::undecided;
-    suite.expect(socketReady && prodigyGatewayLocalCarrierLockMode(mode, received, uint32_t(encoded.size()), true) &&
-                     mode == ProdigyGatewayLocalCarrierMode::v2 &&
-                     prodigyDecodeGatewayLocalControlFrame(received, uint32_t(encoded.size()), decoded) &&
-                     prodigyGatewayLocalControlFrameAllowed(mode, ProdigyGatewayLocalCarrierPhase::rebindHello, decoded) &&
-                     decoded.rebindHello.recoveryToken == token,
-                 "neuron_gateway_rebind_socketpair_accepts_exact_v2_hello_only");
-    ProdigyGatewayLocalControlFrame challenge = {};
-    challenge.direction = ProdigyGatewayLocalDirection::neuronToGateway;
-    challenge.kind = ProdigyGatewayLocalKind::rebindChallenge; challenge.rebindChallenge.tuple = tuple;
-    challenge.rebindChallenge.nonce[0] = 1;
-    ProdigyGatewayLocalControlFrame receipt = {};
-    receipt.direction = ProdigyGatewayLocalDirection::gatewayToNeuron;
-    receipt.kind = ProdigyGatewayLocalKind::rebindReceipt; receipt.rebindReceipt.tuple = tuple;
-    memcpy(receipt.rebindReceipt.nonce, challenge.rebindChallenge.nonce, sizeof(challenge.rebindChallenge.nonce));
-    receipt.rebindReceipt.authenticatedMasqueQUICReady = true; receipt.rebindReceipt.ready = true;
-    receipt.rebindReceipt.routeSetSHA256.assign("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-    suite.expect(prodigyGatewayLocalNonceValid(challenge.rebindChallenge.nonce) &&
-                     prodigyGatewayLocalControlFrameValid(receipt) &&
-                     prodigyGatewayLocalControlFrameAllowed(mode, ProdigyGatewayLocalCarrierPhase::rebindReceipt, receipt),
-                 "neuron_gateway_rebind_challenge_is_nonzero_and_exact_receipt_is_ready");
-    receipt.rebindReceipt.nonce[0] ^= 1;
-    hello.rebindHello.recoveryToken.assign("fedcba9876543210fedcba9876543210"_ctv);
-    hello.rebindHello.tuple.gatewayGeneration++;
-    suite.expect(hello.rebindHello.recoveryToken != token && hello.rebindHello.tuple.gatewayGeneration != tuple.gatewayGeneration &&
-                     memcmp(receipt.rebindReceipt.nonce, challenge.rebindChallenge.nonce, sizeof(challenge.rebindChallenge.nonce)) != 0,
-                 "neuron_gateway_rebind_token_tuple_nonce_identity_authority_epoch_and_duplicate_fences_are_explicit");
-    auto recoveryAuthority = [] {
-      CrossClusterMasqueGatewayAuthority authority = {};
-      authority.pairUUID = 1; authority.pairOperationUUID = 7; authority.localClusterUUID = 2; authority.peerClusterUUID = 8;
-      authority.localMachineUUID = 3; authority.peerMachineUUID = 9; authority.localDatacenterFragment = 1; authority.peerDatacenterFragment = 2;
-      authority.localSitePrefix = prodigyContainerDatacenterSitePrefix(1); authority.peerSitePrefix = prodigyContainerDatacenterSitePrefix(2);
-      authority.artifactSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv); authority.artifactBytes = 1;
-      authority.listenerPublicUDPEndpoint = IPAddress("2001:db8::10", true); authority.listenerPublicUDPPort = 4433;
-      authority.privateTunnelInterface.assign("mtbgpstate0"_ctv); authority.privateTunnelLocalIPv6 = IPAddress("fd5a:4d53::1", true); authority.privateTunnelPeerIPv6 = IPAddress("fd5a:4d53::2", true);
-      authority.privateLocalASN = 42001; authority.privatePeerASN = 42002; authority.privateLocalBGPID = 1; authority.privatePeerBGPID = 2;
-      authority.privateSessionCredentialSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
-      authority.localIdentitySHA256.assign("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv);
-      authority.peerIdentitySHA256.assign("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"_ctv);
-      authority.peerTrustSHA256.assign("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"_ctv);
-      authority.generation = 6; authority.pairAuthorityGeneration = 5; authority.keyGeneration = 4;
-      authority.localRole = CrossClusterMasqueGatewayRole::listener; authority.state = CrossClusterMasqueGatewayState::active;
-      return authority;
-    }();
-    TestNeuron listenerRecovery = {};
-    const auto listenerProof = listenerRecovery.gatewayRecoveryListenerPeerProofForTest(store.root, token, tuple);
-    suite.expect(listenerProof.opened && listenerProof.procIdentityCaptured && listenerProof.accepted &&
-                     listenerProof.peerExact && listenerProof.changedIdentityRejected && listenerProof.cleaned,
-                 "neuron_gateway_rebind_real_listener_accepts_exact_peer_and_rejects_changed_identity");
-    ArtifactRing recoveryTransitionRing = {};
-    TestNeuron acceptedRecovery = {};
-    const auto acceptedTransition = acceptedRecovery.processGatewayRecoveryTransitionForTest(
-        recoveryAuthority, token, TestNeuron::GatewayRecoveryFault::none);
-    suite.expect(acceptedTransition.challengeIssued && acceptedTransition.receiptAccepted &&
-                     acceptedTransition.pathFaultAccepted && acceptedTransition.sends == 1 && acceptedTransition.recvs == 3 && acceptedTransition.closes == 0 &&
-                     acceptedRecovery.publishedContainers == 1 && acceptedTransition.basePublished &&
-                     acceptedTransition.recoveryLeasePreserved && acceptedTransition.waitidCalls == 1 &&
-                     !acceptedTransition.retainedCandidate && !acceptedTransition.pendingLaunch,
-                 "neuron_gateway_rebind_exact_receipt_base_publication_preserves_one_recovery_listener_carrier_and_waitid_owner");
-    TestNeuron falseFirstRecovery = {};
-    const auto falseFirst = falseFirstRecovery.processGatewayRecoveryTransitionForTest(
-        recoveryAuthority, token, TestNeuron::GatewayRecoveryFault::routeDown);
-    const auto promotedTransition = falseFirstRecovery.promotePublishedGatewayRecoveryForTest(
-        recoveryAuthority, token, TestNeuron::GatewayRecoveryFault::none);
-    suite.expect(promotedTransition.accepted && !promotedTransition.closed && !promotedTransition.republished &&
-                     promotedTransition.routeReady && falseFirst.readinessRevoked && falseFirst.receiptAccepted && falseFirstRecovery.publishedContainers == 1,
-                 "neuron_gateway_rebind_false_first_then_true_second_carrier_promotes_same_pid_without_second_publish");
-    for (const auto fault : {TestNeuron::GatewayRecoveryFault::epoch, TestNeuron::GatewayRecoveryFault::candidatePID,
-                             TestNeuron::GatewayRecoveryFault::helloTuple, TestNeuron::GatewayRecoveryFault::receiptNonce}) {
-      TestNeuron rejectedPromotion = {};
-      const auto initial = rejectedPromotion.processGatewayRecoveryTransitionForTest(recoveryAuthority, token);
-      const auto promotion = initial.receiptAccepted ? rejectedPromotion.promotePublishedGatewayRecoveryForTest(recoveryAuthority, token, fault)
-                                                       : TestNeuron::GatewayRecoveryPromotionResult{};
-      suite.expect(!promotion.accepted && promotion.closed && !promotion.republished && rejectedPromotion.publishedContainers == 1,
-                   "neuron_gateway_rebind_published_second_carrier_rejects_stale_epoch_pid_tuple_or_nonce");
-      (void)rejectedPromotion.cleanupGatewayRecoveryTransitionForTest();
-    }
-    const std::vector<TestNeuron::GatewayRecoveryFault> recoveryPrepublicationFaults = {
-      TestNeuron::GatewayRecoveryFault::helloToken, TestNeuron::GatewayRecoveryFault::helloTuple,
-      TestNeuron::GatewayRecoveryFault::nonceFailure, TestNeuron::GatewayRecoveryFault::nonceZero,
-      TestNeuron::GatewayRecoveryFault::receiptNonce, TestNeuron::GatewayRecoveryFault::identity,
-      TestNeuron::GatewayRecoveryFault::authority, TestNeuron::GatewayRecoveryFault::epoch,
-      TestNeuron::GatewayRecoveryFault::brainGeneration, TestNeuron::GatewayRecoveryFault::fragment,
-      TestNeuron::GatewayRecoveryFault::launchGeneration, TestNeuron::GatewayRecoveryFault::candidatePID,
-      TestNeuron::GatewayRecoveryFault::candidatePidfd, TestNeuron::GatewayRecoveryFault::brainPointer,
-      TestNeuron::GatewayRecoveryFault::boundToken, TestNeuron::GatewayRecoveryFault::unsettled,
-      TestNeuron::GatewayRecoveryFault::malformed,
-      TestNeuron::GatewayRecoveryFault::oversized, TestNeuron::GatewayRecoveryFault::coalesced};
-    for (const auto fault : recoveryPrepublicationFaults) {
-      TestNeuron rejectedRecovery = {};
-      const auto rejected = rejectedRecovery.processGatewayRecoveryTransitionForTest(recoveryAuthority, token, fault);
-      suite.expect(!rejected.receiptAccepted && rejected.closes == 1 && rejectedRecovery.publishedContainers == 0 &&
-                       rejected.waitidCalls == 0 && rejected.retainedCandidate && rejected.pendingLaunch &&
-                       rejected.carrierRemoved,
-                   "neuron_gateway_rebind_prepublication_fault_closes_and_preserves_candidate_launch_fence");
-    }
-    TestNeuron duplicateRecovery = {};
-    const auto duplicateTransition = duplicateRecovery.processGatewayRecoveryTransitionForTest(
-        recoveryAuthority, token, TestNeuron::GatewayRecoveryFault::duplicate);
-    suite.expect(duplicateTransition.receiptAccepted && duplicateTransition.closes == 1 && duplicateRecovery.publishedContainers == 1 &&
-                     duplicateTransition.waitidCalls == 1 && duplicateTransition.carrierRemoved && duplicateTransition.readinessRevoked,
-                 "neuron_gateway_rebind_duplicate_receipt_never_republishes_and_revokes_carrier_readiness");
-    TestNeuron eofRecovery = {};
-    const auto eofTransition = eofRecovery.processGatewayRecoveryTransitionForTest(
-        recoveryAuthority, token, TestNeuron::GatewayRecoveryFault::eof);
-    suite.expect(eofTransition.receiptAccepted && eofRecovery.publishedContainers == 1 && eofTransition.waitidCalls == 1 &&
-                     eofTransition.carrierRemoved && eofTransition.readinessRevoked,
-                 "neuron_gateway_rebind_eof_cleanup_revokes_carrier_readiness_without_republication");
-    suite.expect(acceptedRecovery.cleanupGatewayRecoveryTransitionForTest() && falseFirstRecovery.cleanupGatewayRecoveryTransitionForTest() &&
-                     duplicateRecovery.cleanupGatewayRecoveryTransitionForTest() && eofRecovery.cleanupGatewayRecoveryTransitionForTest(),
-                 "neuron_gateway_rebind_base_published_test_owners_are_cleaned_before_ring_teardown");
-    recoveryTransitionRing.shutdownRing();
-    if (pair[0] >= 0) close(pair[0]); if (pair[1] >= 0) close(pair[1]);
-    if (gatewayLocalRebindOnly)
-    {
-      std::printf("GATEWAY_LOCAL_REBIND_RESULT failed_assertions=%d\n", suite.failed);
-      return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-    }
-  }
-  if (store.root.empty())
-  {
-    suite.expect(false, "neuron_state_upload_gateway_private_store_created");
-    return EXIT_FAILURE;
-  }
   {
     TestNeuron restoreNeuron = {};
     auto first = std::make_unique<Container>();
@@ -2827,221 +1953,15 @@ gateway_state_upload_recovery:
     failedRestore.releasePublishedContainersAfterRingShutdownForTest();
   }
   {
-    // System gateway plans intentionally leave application config CPU fields
-    // at zero; the plan owns the one-core system-container rule used at both
+    // System plans intentionally leave application config CPU fields at
+    // zero; the plan owns the one-core system-container rule used at both
     // launch and retained stateUpload recovery.
-    ContainerPlan gatewayPlan = {};
-    gatewayPlan.system.kind = SystemContainerKind::crossClusterMasqueGateway;
-    suite.expect(gatewayPlan.config.nLogicalCores == 0 &&
-                     gatewayPlan.usesIsolatedCPUs() && gatewayPlan.logicalCores() == 1,
-                 "neuron_state_upload_gateway_uses_plan_cpu_semantics_not_application_config");
+    ContainerPlan systemPlan = {};
+    systemPlan.system.kind = SystemContainerKind::mothershipTunnelProvider;
+    suite.expect(systemPlan.config.nLogicalCores == 0 &&
+                     systemPlan.usesIsolatedCPUs() && systemPlan.logicalCores() == 1,
+                 "neuron_state_upload_system_plan_uses_plan_cpu_semantics_not_application_config");
   }
-  {
-    // Gateway stateUpload carries only the durable typed plan. The replacement
-    // Neuron must recover the exact launch-local token from its root-owned
-    // runtime record, bind it once, and keep the retained process fenced when
-    // that record is absent or changes.
-    ArtifactRing restoreRing = {};
-    const std::filesystem::path recoveryRoot =
-        std::filesystem::path(store.root.c_str()) / "gateway-recovery-runtime";
-    std::filesystem::create_directories(recoveryRoot);
-    chmod(recoveryRoot.c_str(), 0700);
-    const int recoveryRootFD = open(recoveryRoot.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    suite.expect(recoveryRootFD >= 0, "neuron_state_upload_gateway_private_recovery_root_opened");
-
-    auto gatewayAuthority = [] {
-      CrossClusterMasqueGatewayAuthority authority = {};
-      authority.pairUUID = 0x7101; authority.pairOperationUUID = 0x7102;
-      authority.localClusterUUID = 0x7103; authority.peerClusterUUID = 0x7104;
-      authority.localMachineUUID = 0x7105; authority.peerMachineUUID = 0x7106;
-      authority.localDatacenterFragment = 1; authority.peerDatacenterFragment = 2;
-      authority.localSitePrefix = prodigyContainerDatacenterSitePrefix(1);
-      authority.peerSitePrefix = prodigyContainerDatacenterSitePrefix(2);
-      authority.artifactSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
-      authority.artifactBytes = 1;
-      authority.listenerPublicUDPEndpoint = IPAddress("2001:db8::10", true);
-      authority.listenerPublicUDPPort = 4433;
-      authority.tunnelSlot = 0; authority.gatewaySlot = 0;
-      authority.privateTunnelInterface.assign("mtbgpstate0"_ctv);
-      authority.privateTunnelLocalIPv6 = IPAddress("fd5a:4d53::1", true);
-      authority.privateTunnelPeerIPv6 = IPAddress("fd5a:4d53::2", true);
-      authority.privateLocalASN = 42001; authority.privatePeerASN = 42002;
-      authority.privateLocalBGPID = 1; authority.privatePeerBGPID = 2;
-      authority.privateSessionCredentialSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
-      authority.localIdentitySHA256.assign("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv);
-      authority.peerIdentitySHA256.assign("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"_ctv);
-      authority.peerTrustSHA256.assign("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"_ctv);
-      authority.generation = 6; authority.pairAuthorityGeneration = 5; authority.keyGeneration = 4;
-      authority.localRole = CrossClusterMasqueGatewayRole::listener;
-      authority.state = CrossClusterMasqueGatewayState::active;
-      return authority;
-    }();
-    auto buildGatewayPlan = [&](uint128_t uuid, ContainerPlan& plan) {
-      Vector<CrossClusterMasqueGatewayAuthority> authorities = {}; authorities.push_back(gatewayAuthority);
-      plan = {}; plan.uuid = uuid; plan.createdAtMs = 1; plan.restartOnFailure = true;
-      plan.fragment = prodigyCrossClusterMasqueGatewayRuntimeFragment(
-          authorities, gatewayAuthority.pairUUID, gatewayAuthority.localMachineUUID);
-      plan.system.kind = SystemContainerKind::crossClusterMasqueGateway;
-      plan.config.capabilities.insert(CAP_NET_ADMIN);
-      plan.system.artifact.sha256.assign(gatewayAuthority.artifactSHA256);
-      plan.system.artifact.bytes = gatewayAuthority.artifactBytes;
-      plan.system.egress = prodigyCrossClusterMasqueGatewayEgressPolicy(gatewayAuthority);
-      plan.state = ContainerState::scheduled;
-      plan.requiresDatacenterUniqueTag = true;
-      return prodigyCrossClusterMasqueGatewayWormholes(gatewayAuthority, plan.wormholes) &&
-          prodigyBindCrossClusterMasqueGatewayRuntimePlanAuthority(plan.system, gatewayAuthority);
-    };
-    auto roundTripStateUploadPlan = [](const ContainerPlan& source, ContainerPlan& decoded) {
-      NeuronContainerBootstrap bootstrap = {}; bootstrap.plan = source;
-      String bytes = {};
-      if (!BitseryEngine::serialize(bytes, bootstrap)) return false;
-      NeuronContainerBootstrap observed = {};
-      if (!BitseryEngine::deserializeSafe(bytes, observed)) return false;
-      decoded = std::move(observed.plan);
-      return true;
-    };
-    auto createRecoveryDirectory = [&](uint128_t uuid, std::filesystem::path& directory) {
-      String name = {}; name.assignItoa(uuid);
-      directory = recoveryRoot / name.c_str();
-      return std::filesystem::create_directory(directory) && chmod(directory.c_str(), 0711) == 0;
-    };
-
-    if (recoveryRootFD >= 0)
-    {
-      const String tokenA = "0123456789abcdef0123456789abcdef"_ctv;
-      const String tokenB = "fedcba9876543210fedcba9876543210"_ctv;
-      ContainerPlan durablePlan = {}, replay = {};
-      std::filesystem::path runtimeDirectory = {};
-      suite.expect(buildGatewayPlan(99124, durablePlan) &&
-                       roundTripStateUploadPlan(durablePlan, replay) &&
-                       replay.system.gatewayRecoverySocket.empty() && replay.system.gatewayRecoveryToken.empty() &&
-                       createRecoveryDirectory(replay.uuid, runtimeDirectory) &&
-                       ContainerManagerGatewayRecoveryTestAccess::writeRecordAt(recoveryRootFD, replay, tokenA),
-                   "neuron_state_upload_gateway_fixture_has_serialized_plan_and_exact_record");
-
-      TestNeuron gatewayRestore = {};
-      gatewayRestore.gatewayRecoveryRuntimeRootFD = recoveryRootFD;
-      gatewayRestore.replaceBrainWithoutClosing();
-      suite.expect(gatewayRestore.installGatewayAuthorityForStateUploadTest(gatewayAuthority),
-                   "neuron_state_upload_gateway_installs_typed_current_authority");
-      auto candidate = std::make_unique<Container>();
-      candidate->plan = replay;
-      candidate->pid = -1;
-      candidate->retainedPidfdWaitabilityFailed = true;
-      suite.expect(gatewayRestore.beginStateUploadRestoreForTest(std::move(candidate), 14) &&
-                       gatewayRestore.restoreSubmissions == 1 && bool(gatewayRestore.pendingRestoreCompletion),
-                   "neuron_state_upload_gateway_initial_record_starts_one_restore");
-      String socket = {}, token = {}, boundToken = {};
-      bool bound = false, settled = false;
-      String expectedSocket = {};
-      ContainerManagerGatewayRecoveryTestAccess::socketPath(replay.uuid, expectedSocket);
-      suite.expect(gatewayRestore.retainedGatewayRecoveryForTest(
-                       replay.uuid, socket, token, boundToken, bound, settled) &&
-                       socket == expectedSocket && token == tokenA && boundToken == tokenA && bound && !settled,
-                   "neuron_state_upload_gateway_initial_plan_hydrates_and_binds_exact_token");
-
-      ContainerPlan repeated = {};
-      const std::filesystem::path recordPath = runtimeDirectory / "masque-gateway-recovery.v1";
-      suite.expect(roundTripStateUploadPlan(durablePlan, repeated) && unlink(recordPath.c_str()) == 0 &&
-                       ContainerManagerGatewayRecoveryTestAccess::writeRecordAt(recoveryRootFD, replay, tokenB) &&
-                       gatewayRestore.admitRestoreReplayForTest(repeated) &&
-                       gatewayRestore.restoreSubmissions == 1 && !gatewayRestore.restoreBarrierPendingForTest() &&
-                       gatewayRestore.retainedGatewayRecoveryForTest(
-                           replay.uuid, socket, token, boundToken, bound, settled) &&
-                       socket.empty() && token.empty() && boundToken == tokenA && bound && settled,
-                   "neuron_state_upload_gateway_changed_token_cancels_inflight_restore_and_fences");
-      auto staleCompletion = std::exchange(gatewayRestore.pendingRestoreCompletion, {});
-      if (staleCompletion) staleCompletion(true);
-      suite.expect(gatewayRestore.restoreSubmissions == 1 && gatewayRestore.publishedContainers == 0 &&
-                       gatewayRestore.retainedCandidatePreservedForTest(replay.uuid, -1),
-                   "neuron_state_upload_gateway_cancelled_completion_cannot_publish");
-      suite.expect(unlink(recordPath.c_str()) == 0 &&
-                       gatewayRestore.admitRestoreReplayForTest(repeated) &&
-                       gatewayRestore.restoreSubmissions == 1 &&
-                       ContainerManagerGatewayRecoveryTestAccess::writeRecordAt(recoveryRootFD, replay, tokenA) &&
-                       gatewayRestore.admitRestoreReplayForTest(repeated) &&
-                       gatewayRestore.restoreSubmissions == 2 && bool(gatewayRestore.pendingRestoreCompletion),
-                   "neuron_state_upload_gateway_missing_then_restored_bound_record_resumes_once");
-      auto resumedFailure = std::exchange(gatewayRestore.pendingRestoreCompletion, {});
-      if (resumedFailure) resumedFailure(false);
-      suite.expect(gatewayRestore.admitRestoreReplayForTest(repeated) &&
-                       gatewayRestore.restoreSubmissions == 3 && bool(gatewayRestore.pendingRestoreCompletion),
-                   "neuron_state_upload_gateway_repeated_serialized_plan_rehydrates_same_record");
-      auto repeatedFailure = std::exchange(gatewayRestore.pendingRestoreCompletion, {});
-      if (repeatedFailure) repeatedFailure(false);
-      suite.expect(gatewayRestore.publishedContainers == 0,
-                   "neuron_state_upload_gateway_never_uses_generic_neuronhub_publication");
-
-      ContainerPlan lateDurable = {}, lateReplay = {};
-      std::filesystem::path lateRuntimeDirectory = {};
-      suite.expect(buildGatewayPlan(99125, lateDurable) &&
-                       roundTripStateUploadPlan(lateDurable, lateReplay) &&
-                       createRecoveryDirectory(lateReplay.uuid, lateRuntimeDirectory),
-                   "neuron_state_upload_gateway_late_record_fixture_created");
-      TestNeuron lateRestore = {};
-      lateRestore.gatewayRecoveryRuntimeRootFD = recoveryRootFD;
-      lateRestore.replaceBrainWithoutClosing();
-      lateRestore.assignFragmentForLazySwitchboardTest(9, 8, 7, 6);
-      suite.expect(lateRestore.installGatewayAuthorityForStateUploadTest(gatewayAuthority),
-                   "neuron_state_upload_gateway_late_record_authority_installed");
-      auto lateCandidate = std::make_unique<Container>();
-      lateCandidate->plan = lateReplay;
-      lateCandidate->pid = -1;
-      lateCandidate->retainedPidfdWaitabilityFailed = true;
-      suite.expect(lateRestore.beginStateUploadRestoreForTest(std::move(lateCandidate), 15) &&
-                       lateRestore.restoreSubmissions == 0 && !lateRestore.pendingRestoreCompletion &&
-                       lateRestore.retainedGatewayRecoveryForTest(
-                           lateReplay.uuid, socket, token, boundToken, bound, settled) && !bound && settled,
-                   "neuron_state_upload_gateway_missing_initial_record_remains_settled_and_fenced");
-      suite.expect(ContainerManagerGatewayRecoveryTestAccess::writeRecordAt(recoveryRootFD, lateReplay, tokenA) &&
-                       lateRestore.admitRestoreReplayForTest(lateReplay) &&
-                       lateRestore.restoreSubmissions == 1 && bool(lateRestore.pendingRestoreCompletion) &&
-                       lateRestore.retainedGatewayRecoveryForTest(
-                           lateReplay.uuid, socket, token, boundToken, bound, settled) &&
-                       bound && boundToken == tokenA && !settled,
-                   "neuron_state_upload_gateway_late_exact_record_binds_once_and_resumes");
-      auto lateFailure = std::exchange(lateRestore.pendingRestoreCompletion, {});
-      if (lateFailure) lateFailure(false);
-      suite.expect(lateRestore.publishedContainers == 0,
-                   "neuron_state_upload_gateway_late_record_never_publishes_before_rebind_receipt");
-
-      ContainerPlan authorityLateDurable = {}, authorityLateReplay = {};
-      std::filesystem::path authorityLateRuntimeDirectory = {};
-      suite.expect(buildGatewayPlan(99126, authorityLateDurable) &&
-                       roundTripStateUploadPlan(authorityLateDurable, authorityLateReplay) &&
-                       createRecoveryDirectory(authorityLateReplay.uuid, authorityLateRuntimeDirectory) &&
-                       ContainerManagerGatewayRecoveryTestAccess::writeRecordAt(
-                           recoveryRootFD, authorityLateReplay, tokenA),
-                   "neuron_state_upload_gateway_late_authority_fixture_created");
-      TestNeuron authorityLateRestore = {};
-      authorityLateRestore.gatewayRecoveryRuntimeRootFD = recoveryRootFD;
-      authorityLateRestore.replaceBrainWithoutClosing();
-      authorityLateRestore.assignFragmentForLazySwitchboardTest(9, 8, 7, 6);
-      auto authorityLateCandidate = std::make_unique<Container>();
-      authorityLateCandidate->plan = authorityLateReplay;
-      authorityLateCandidate->pid = -1;
-      authorityLateCandidate->retainedPidfdWaitabilityFailed = true;
-      suite.expect(authorityLateRestore.beginStateUploadRestoreForTest(
-                       std::move(authorityLateCandidate), 16) &&
-                       authorityLateRestore.restoreSubmissions == 0 &&
-                       !authorityLateRestore.pendingRestoreCompletion,
-                   "neuron_state_upload_gateway_missing_authority_stays_fenced");
-      suite.expect(authorityLateRestore.projectGatewayAuthorityForStateUploadTest(gatewayAuthority) &&
-                       authorityLateRestore.restoreSubmissions == 1 &&
-                       bool(authorityLateRestore.pendingRestoreCompletion) &&
-                       authorityLateRestore.retainedGatewayRecoveryForTest(
-                           authorityLateReplay.uuid, socket, token, boundToken, bound, settled) &&
-                       bound && boundToken == tokenA && !settled,
-                   "neuron_state_upload_gateway_authority_arrival_resumes_without_repeated_upload");
-      auto authorityLateFailure = std::exchange(authorityLateRestore.pendingRestoreCompletion, {});
-      if (authorityLateFailure) authorityLateFailure(false);
-      suite.expect(authorityLateRestore.publishedContainers == 0,
-                   "neuron_state_upload_gateway_authority_retry_remains_fenced_before_rebind_receipt");
-    }
-    if (recoveryRootFD >= 0) close(recoveryRootFD);
-    restoreRing.shutdownRing();
-  }
-  if (gatewayStateUploadRecoveryOnly) return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   {
     TestNeuron replacementNeuron = {};
     replacementNeuron.replaceBrainWithoutClosing();
@@ -3330,17 +2250,11 @@ gateway_state_upload_recovery:
     localContainer->plan.wormholes.back().externalPort = 443;
 
     {
-      const uint64_t cousinService = MeshServices::constrainPrefixToGroup(
-          MeshServices::generateStatefulService(17, 3), 0);
-      ContainerPlan protectedPlan = {};
-      protectedPlan.isStateful = true;
-      protectedPlan.statefulMeshRoles.cousin = cousinService;
-      protectedPlan.advertisements.emplace(
-          cousinService,
-          Advertisement(cousinService, ContainerState::healthy, ContainerState::destroying, 8443));
-
+      // A plan's own wormholes open exactly as declared. The Neuron adds no
+      // local admission profile, so the Brain's operation revision covers
+      // the exact desired bytes.
       Wormhole direct = {};
-      direct.name.assign("cousin-public"_ctv);
+      direct.name.assign("plan-public"_ctv);
       direct.externalAddress = IPAddress("2001:db8::44", true);
       direct.externalPort = 443;
       direct.containerPort = 8443;
@@ -3348,44 +2262,15 @@ gateway_state_upload_recovery:
       Vector<Wormhole> directWormholes = {direct};
 
       SwitchboardWormholeDesiredState localDesired = {};
-      suite.expect(neuron.buildContainerWormholeDesiredStateForTest(protectedPlan, directWormholes, localDesired) &&
-                       prodigyWormholeRequiresPairAdmission(localDesired, 8443, IPPROTO_TCP),
-                   "neuron_wormhole_startup_derives_cousin_protection_from_plan_definition");
-
-      SwitchboardWormholeDesiredState legacyFleet = {};
-      legacyFleet.wormholes = directWormholes;
-      String rawFleetBytes = {};
-      suite.expect(prodigyEncodeWormholeDesiredState(legacyFleet, rawFleetBytes),
-                   "neuron_wormhole_fleet_raw_state_has_canonical_legacy_bytes");
-      suite.expect(neuron.strengthenWormholeDesiredStateForLocalPlanForTest(protectedPlan, legacyFleet) &&
-                       prodigyWormholeRequiresPairAdmission(legacyFleet, 8443, IPPROTO_TCP),
-                   "neuron_wormhole_fleet_legacy_state_is_strengthened_by_tracked_local_plan");
-      String strengthenedFleetBytes = {};
-      suite.expect(prodigyEncodeWormholeDesiredState(legacyFleet, strengthenedFleetBytes) &&
-                       strengthenedFleetBytes.equals(rawFleetBytes) == false,
-                   "neuron_wormhole_fleet_strengthening_requires_retry_with_protected_revision");
-
-      Wormhole separatelyProtected = direct;
-      separatelyProtected.name.assign("already-protected"_ctv);
-      separatelyProtected.externalAddress = IPAddress("2001:db8::45", true);
-      separatelyProtected.externalPort = 444;
-      separatelyProtected.containerPort = 9443;
-      legacyFleet = {};
-      legacyFleet.wormholes = {direct, separatelyProtected};
-      legacyFleet.pairAdmissionTCPPorts = {9443};
-      suite.expect(neuron.strengthenWormholeDesiredStateForLocalPlanForTest(protectedPlan, legacyFleet) &&
-                       legacyFleet.pairAdmissionTCPPorts.size() == 2 &&
-                       legacyFleet.pairAdmissionTCPPorts[0] == 8443 && legacyFleet.pairAdmissionTCPPorts[1] == 9443,
-                   "neuron_wormhole_local_protection_never_downgrades_live_fleet_profile");
-
-      protectedPlan.advertisements.emplace(
-          cousinService + 1,
-          Advertisement(cousinService + 1, ContainerState::healthy, ContainerState::destroying, 8443));
-      legacyFleet = {};
-      legacyFleet.wormholes = directWormholes;
-      suite.expect(!neuron.strengthenWormholeDesiredStateForLocalPlanForTest(protectedPlan, legacyFleet) &&
-                       legacyFleet.pairAdmissionTCPPorts.empty(),
-                   "neuron_wormhole_ambiguous_cousin_definition_rejects_before_switchboard_open");
+      SwitchboardWormholeDesiredState declared = {};
+      declared.wormholes = directWormholes;
+      String declaredBytes = {}, builtBytes = {};
+      suite.expect(neuron.buildContainerWormholeDesiredStateForTest(directWormholes, localDesired) &&
+                       localDesired.wormholes.size() == 1 &&
+                       prodigyEncodeWormholeDesiredState(declared, declaredBytes) &&
+                       prodigyEncodeWormholeDesiredState(localDesired, builtBytes) &&
+                       builtBytes.equals(declaredBytes),
+                   "neuron_wormhole_startup_desired_state_is_exactly_the_plan_wormholes");
     }
     neuron.trackContainerForReplyTest(localContainer.get());
     String expectedWormholes = {};

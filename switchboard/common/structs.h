@@ -11,20 +11,14 @@ enum {
   SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 = 6,
 };
 
-// Keep the existing route value ABI: `use_gateway_mac` was a bool on the
-// wire, and value 2 occupies its previously-invalid range.  The redirect
-// target lives in byte zero of next_hop_mac, which is unused by gateway-MAC
-// routes.  This lets site-route candidates gain a local netkit action without
-// reinterpreting old pinned ovl_mach_full values.
+// Keep the existing route value ABI: `use_gateway_mac` is a __u8 whose only
+// valid values are DIRECT_MAC and GATEWAY_MAC.  Value 2 is retired and
+// reserved (it carried a cross-cluster local-container redirect); every
+// validator and encapsulation helper fails closed on any value above
+// GATEWAY_MAC.
 enum {
   SWITCHBOARD_OVERLAY_ROUTE_ACTION_DIRECT_MAC = 0,
   SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC = 1,
-  SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT = 2,
-};
-
-enum {
-  SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST = 252,
-  SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_SECOND = 253,
 };
 
 enum {
@@ -101,34 +95,10 @@ struct switchboard_wormhole_egress_binding {
   __u16 port;
   __u8 proto;
   __u8 is_ipv6;
-  __u8 admission_profile;
-  __u16 admission_reserved;
-};
-
-enum { SWITCHBOARD_WORMHOLE_ADMISSION_NONE = 0, SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT = 1 };
-enum { SWITCHBOARD_PAIR_ADMISSION_PENDING = 1, SWITCHBOARD_PAIR_ADMISSION_CONSUMED = 2 };
-
-struct switchboard_pair_admission_grant {
-  __u64 pair_uuid_hi, pair_uuid_lo, route_uuid_hi, route_uuid_lo;
-  __u64 route_generation, root_generation, key_epoch, expires_at_ns;
-  __u8 target_container[5]; __u8 reserved[3];
-  __u32 target_machine_fragment;
-  union {
-    struct { __u32 state; __be32 initial_syn_sequence; };
-    __u64 consumption;
-  };
-  __u64 consumed_expires_at_ns;
-};
-struct switchboard_pair_admission_route_key { __u64 pair_uuid_hi, pair_uuid_lo, route_uuid_hi, route_uuid_lo; };
-struct switchboard_pair_admission_route_policy {
-  __u64 route_generation, root_generation, key_epoch, expires_at_ns;
-  __u8 state; __u8 reserved[7];
-};
-enum { SWITCHBOARD_PAIR_ADMISSION_ROUTE_ACTIVE = 1, SWITCHBOARD_PAIR_ADMISSION_ROUTE_DRAINING = 2, SWITCHBOARD_PAIR_ADMISSION_ROUTE_REVOKED = 3 };
-
-struct switchboard_pair_admission_identity {
-  struct switchboard_pair_admission_route_key route;
-  __u64 route_generation, root_generation, key_epoch;
+  // Retired cross-cluster admission profile bytes. They keep the pinned
+  // value layout and must be zero; a nonzero byte never authorizes a flow.
+  __u8 reserved_admission_profile;
+  __u16 reserved_admission;
 };
 
 enum {
@@ -147,9 +117,14 @@ struct switchboard_wormhole_flow {
   struct switchboard_wormhole_egress_binding binding;
   __u8 container[5];
   __u8 disposition;
-  __u8 admission_profile;
+  // Retired cross-cluster admission profile; must be zero. Pinned wh_flows and
+  // wh_pending rows from older releases are retired, never accepted, when it
+  // is nonzero.
+  __u8 reserved_admission_profile;
   __u8 reserved;
-  struct switchboard_pair_admission_identity admission;
+  // Retired cross-cluster admission identity. Kept only so pinned flow maps
+  // retain their value size across zero-downtime upgrades; always zero.
+  __u8 reserved_admission[56];
   union {
     struct {
       __u32 phase;
@@ -159,6 +134,24 @@ struct switchboard_wormhole_flow {
   };
   __u64 expiresAtNs;
 };
+
+#ifdef __cplusplus
+#define SWITCHBOARD_STATIC_ASSERT(condition, message) static_assert(condition, message)
+#else
+#define SWITCHBOARD_STATIC_ASSERT(condition, message) _Static_assert(condition, message)
+#endif
+
+// Pinned wh_egress/wh_flows/wh_pending maps are reused across upgrades.
+SWITCHBOARD_STATIC_ASSERT(sizeof(struct switchboard_wormhole_egress_binding) == 32,
+                          "switchboard_wormhole_egress_binding pinned layout changed");
+SWITCHBOARD_STATIC_ASSERT(__builtin_offsetof(struct switchboard_wormhole_egress_binding, reserved_admission_profile) == 28,
+                          "switchboard_wormhole_egress_binding reserved admission offset changed");
+SWITCHBOARD_STATIC_ASSERT(__builtin_offsetof(struct switchboard_wormhole_flow, reserved_admission) == 40,
+                          "switchboard_wormhole_flow reserved admission offset changed");
+SWITCHBOARD_STATIC_ASSERT(__builtin_offsetof(struct switchboard_wormhole_flow, transition) == 96,
+                          "switchboard_wormhole_flow transition offset changed");
+SWITCHBOARD_STATIC_ASSERT(sizeof(struct switchboard_wormhole_flow) == 112,
+                          "switchboard_wormhole_flow pinned layout changed");
 
 static inline __u64 switchboardWormholeFlowTransition(__u32 phase, __be32 expectedAck)
 {
@@ -265,55 +258,6 @@ struct switchboard_overlay_ingress_peer4_key {
 struct switchboard_overlay_ingress_peer6_key {
   __u8 source[16];
   __u8 destination[16];
-};
-
-// Exact public underlay endpoints select one authenticated pair of inner
-// datacenter /96s.  Keep it separate from ovl_peer6 so private/intra-site
-// peers cannot accidentally authorize a public tunnel tuple.
-struct switchboard_public_ipv6_tunnel_ingress_key {
-  __u8 source[16];
-  __u8 destination[16];
-};
-
-struct switchboard_public_ipv6_tunnel_ingress_value {
-  __u8 peer_site_prefix[12];
-  __u8 local_site_prefix[12];
-  __u32 owner_machine; /* zero on the endpoint owner, exact overlay identity at other ingress */
-  __u32 peer_machine; /* optional exact inner source for a worker data grant */
-};
-
-struct switchboard_public_ipv6_tunnel_site_key {
-  __u8 peer_site_prefix[12];
-  __u8 local_site_prefix[12];
-};
-
-// A public tunnel may decapsulate on one authenticated gateway and take one
-// ordinary overlay hop to the receiving machine.  The receiver binds that
-// exact outer machine tuple to the original pair of site prefixes.
-// One selected LAN gateway may originate a native tunnel for an enrolled
-// worker. The outer LAN tuple and destination site identify the grant.
-struct switchboard_delegated_site_egress_key {
-  __u8 worker[16], gateway[16], destination_site[12];
-};
-struct switchboard_delegated_site_egress_value {
-  __u32 worker_machine, input_ifindex;
-  __u8 public_source[16], public_destination[16];
-};
-
-struct switchboard_public_ipv6_tunnel_last_hop_key {
-  __u8 source[16];
-  __u8 destination[16];
-  __u8 peer_site_prefix[12];
-};
-
-struct switchboard_public_ipv6_tunnel_last_hop_outer_key {
-  __u8 source[16];
-  __u8 destination[16];
-};
-
-struct switchboard_public_ipv6_tunnel_last_hop_value {
-  __u8 peer_site_prefix[12];
-  __u8 local_site_prefix[12];
 };
 
 struct switchboard_overlay_config {

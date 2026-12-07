@@ -4099,7 +4099,7 @@ public:
   {
     if (!prodigyNametagDatabaseApplication(plan.config.applicationID)) return true;
     const uint32_t groups = std::max(proposedGroups, recoveredStatefulShardGroupCount());
-    return groups <= 1 || (thisBrain && thisBrain->historicalNametagRecoveryShardGroups(plan) >= groups);
+    return groups <= 1;
   }
 
   using StatefulWorkerTopologyUpgradePhase = ::StatefulWorkerTopologyUpgradePhase;
@@ -4392,22 +4392,6 @@ public:
 
   uint32_t desiredReplicaCountForShardGroup(uint32_t shardGroup) const
   {
-    // A global single-writer deployment is a set of exact local incarnations, not a
-    // three-replica autoscaling group.  A site with no current voter/learner
-    // owns no local target (a retired-only projection is intentionally zero).
-    if (plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter) {
-      if (!thisBrain || !prodigyGlobalSingleWriterPlanValid(plan)) return 0;
-      GlobalSingleWriterMembershipProjection group;
-      if (thisBrain->desiredGlobalSingleWriterMembership(plan.config.deploymentID(), group) &&
-          group.protocolVersion != 0 && prodigyGlobalSingleWriterMembershipProjectionValid(group)) {
-        if (shardGroup != 0) return 0;
-        uint32_t local = 0;
-        for (const auto& member : group.members)
-          if (member.clusterUUID == group.localClusterUUID) ++local;
-        return local;
-      }
-      return 0;
-    }
     uint32_t replicas = 0;
     if (thisBrain && thisBrain->desiredStatefulReplicaCount(plan.config.deploymentID(), shardGroup, replicas)) return replicas;
     bool keepBlueAndGreen = (statefulWorkerTopologyUpgradeLocksShardGroup(shardGroup) && statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::greenBootstrap);
@@ -4953,163 +4937,6 @@ private:
   }
 
 public:
-
-  // Called by Brain only after the membership projection (and, for a
-  // retirement, its committed Raft-removal proof) is durable.  This is not an
-  // election path: it materializes exactly the control-plane binding and lets
-  // the ordinary construct/destruct owner reserve resources and launch it.
-  bool reconcileGlobalSingleWriterPlacement(const GlobalSingleWriterMembershipProjection& current,
-                               const GlobalSingleWriterMember* retired = nullptr)
-  {
-    if (thisBrain == nullptr || !prodigyGlobalSingleWriterPlanValid(plan) ||
-        current.deploymentID != plan.config.deploymentID() || current.localClusterUUID != thisBrain->brainConfig.clusterUUID ||
-        prodigyGlobalSingleWriterMembershipProjectionValid(current) == false) return false;
-
-    // The group is an exact global membership with one local stateful shard. This
-    // must precede every scheduling exit, including incomplete(), because the
-    // ordinary launch serializer carries nShardGroups into ContainerPlan and
-    // peer admission rejects an uninitialized (zero) shard count.
-    nShardGroups = 1;
-
-    // The same durable projection owns both exact launches and their reported
-    // target. A learner changes the local target before it becomes a voter;
-    // keeping the genesis count here prevents its leased sessions from being
-    // admitted once the second local instance is healthy.
-    nTargetBase = uint32_t(std::count_if(current.members.begin(), current.members.end(), [&](const auto& member) {
-      return member.clusterUUID == current.localClusterUUID;
-    }));
-    nTargetSurge = nTargetCanary = 0;
-
-    bool changed = false;
-    Vector<ContainerView *> existingLocalMembers = {};
-    auto incomplete = [&]() -> bool {
-      // Earlier exact constructions remain owned by the ordinary scheduler.
-      // Start them before asking Brain to retry the still-missing binding.
-      if (changed) schedule();
-      return false;
-    };
-    for (const GlobalSingleWriterMember& member : current.members)
-    {
-      if (member.clusterUUID != current.localClusterUUID) continue;
-      uint128_t address = 0;
-      std::memcpy(&address, member.privateIPv6.v6, sizeof(address));
-      auto existing = thisBrain->containers.find(member.containerUUID);
-      if (existing != thisBrain->containers.end())
-      {
-        ContainerView* container = existing->second;
-        if (container == nullptr || container->deploymentID != plan.config.deploymentID() ||
-            container->shardGroup != 0 || (container->globalSingleWriterMemberID && container->globalSingleWriterMemberID != member.memberID) ||
-            (container->meshAddress != address && container->requiredGlobalSingleWriterMeshAddress != address)) return incomplete();
-        existingLocalMembers.push_back(container);
-        continue;
-      }
-
-      Machine* selected = nullptr;
-      const uint8_t* endpoint = reinterpret_cast<const uint8_t*>(&address);
-      for (Machine* machine : thisBrain->machines)
-      {
-        if (prodigyMachineReadyForScheduling(machine) == false ||
-            endpoint[11] != thisBrain->brainConfig.datacenterFragment ||
-            endpoint[12] != uint8_t(machine->fragment >> 16) || endpoint[13] != uint8_t(machine->fragment >> 8) ||
-            endpoint[14] != uint8_t(machine->fragment) || nFitOnMachine(this, machine, 1, {}) == 0) continue;
-        selected = machine;
-        break;
-      }
-      if (selected == nullptr || !selected->claimContainerFragment(endpoint[15],thisBrain->globalSingleWriterMemberships(),
-          thisBrain->brainConfig.clusterUUID,plan.config.deploymentID(),member.containerUUID,
-          thisBrain->containerFragmentReservations(selected->uuid))) return incomplete();
-
-      Vector<uint32_t> gpuMemory = {};
-      Vector<AssignedGPUDevice> gpuDevices = {};
-      if (prodigyTakeAssignedGPUsForScheduling(selected, nullptr, nullptr, plan.config, gpuMemory, gpuDevices) == false)
-      {
-        selected->relinquishContainerFragment(endpoint[15]);
-        return incomplete();
-      }
-      prodigyDebitMachineScalarResources(selected, plan.config, 1);
-      nDeployedBase += 1;
-      countPerMachine[selected] += 1;
-      countPerRack[selected->rack] += 1;
-      ContainerView* container = constructOnMachine(selected, ApplicationLifetime::base, gpuMemory, gpuDevices, member.containerUUID);
-      if (container == nullptr)
-      {
-        // A fixed identity collision must not consume this member's capacity
-        // or fragment claim.  Keep the durable projection pending so its
-        // existing owner can be reconciled explicitly.
-        prodigyCreditMachineScalarResources(selected, plan.config, 1);
-        prodigyReleaseWholeGPUSlots(selected, gpuMemory, &gpuDevices);
-        selected->relinquishContainerFragment(endpoint[15]);
-        nDeployedBase -= 1;
-        countPerMachine[selected] -= 1;
-        countPerRack[selected->rack] -= 1;
-        return incomplete();
-      }
-      container->shardGroup = 0;
-      containersByShardGroup.insert(0, container);
-      container->explicitStatefulMeshRoles = statefulMeshRolesForShardGroup(0);
-      prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, 0, plan.config);
-      container->fragment = endpoint[15];
-      container->requiredGlobalSingleWriterMeshAddress = address;
-      container->globalSingleWriterMemberID = member.memberID;
-      toSchedule.push_back(planStatefulConstruction(selected, container, DataStrategy::genesis));
-      changed = true;
-    }
-
-    if (retired != nullptr && retired->clusterUUID == current.localClusterUUID &&
-        std::find(current.retiredMemberIDs.begin(), current.retiredMemberIDs.end(), retired->memberID) != current.retiredMemberIDs.end())
-    {
-      if (std::any_of(current.members.begin(), current.members.end(), [&](const auto& active) {
-        return active.containerUUID == retired->containerUUID || active.privateIPv6.equals(retired->privateIPv6);
-      })) return incomplete();
-      uint128_t retiredAddress = 0;
-      std::memcpy(&retiredAddress, retired->privateIPv6.v6, sizeof(retiredAddress));
-      auto found = thisBrain->containers.find(retired->containerUUID);
-      if (found != thisBrain->containers.end() && found->second != nullptr)
-      {
-        ContainerView* container = found->second;
-        if (container->deploymentID != plan.config.deploymentID() ||
-            (container->meshAddress != retiredAddress && container->requiredGlobalSingleWriterMeshAddress != retiredAddress) ||
-            (container->globalSingleWriterMemberID != 0 && container->globalSingleWriterMemberID != retired->memberID)) return false;
-        if (containers.contains(container) && container->plannedWork == nullptr &&
-            container->state != ContainerState::destroyed && container->state != ContainerState::destroying)
-        {
-          toSchedule.push_back(planStatefulDestruction(container));
-          changed = true;
-        }
-        else if (container->state == ContainerState::destroying && container->plannedWork == nullptr)
-        {
-          // The ordinary destruction owner keeps this exact view alive until
-          // Neuron has acknowledged the terminal kill.  A Mothership retry is
-          // therefore allowed to repeat that idempotent kill, but must neither
-          // create another destruction work item nor infer completion from the
-          // local state transition alone.
-          auto waiting = waitingOnContainers.find(container);
-          if (waiting == waitingOnContainers.end() || waiting->second != ContainerState::destroyed ||
-              container->machine == nullptr || BrainBase::neuronControlStreamActive(container->machine) == false)
-            return false;
-          queueSend(container->machine, NeuronTopic::killContainer, container->uuid);
-        }
-      }
-    }
-    if (changed) schedule();
-    // A durable placement retry after a cold Neuron restart commonly finds all
-    // exact member views already materialized.  Replay only those existing
-    // views' current pairings: the replay controls are receiver-idempotent and
-    // deliberately do not allocate, schedule, or update lifecycle state.
-    // New construction and retirement retain their separate acknowledged
-    // owners, so a retry cannot resurrect or duplicate a member.
-    else if (retired == nullptr)
-    {
-      for (ContainerView *container : existingLocalMembers)
-      {
-        if (container == nullptr ||
-            (container->state != ContainerState::scheduled && container->state != ContainerState::healthy)) continue;
-        container->replayActivePairingsToSelf(true);
-        container->replayActivePairingsToPeers(true);
-      }
-    }
-    return true;
-  }
 
   // Calculate declarations on detached views. Preparing authority must not
   // publish pairings, change the live master map, or mutate runtime state.
@@ -8183,17 +8010,6 @@ public:
       prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, 0, plan.config);
       container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
     }
-    ProdigyAllMastersSeedBootstrap bootstrap;
-    if (dataStrategy != DataStrategy::seeding && thisBrain &&
-        thisBrain->desiredAllMastersSeedBootstrap(plan.config.deploymentID(), container->shardGroup, bootstrap)) {
-      prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, container->shardGroup, plan.config);
-      container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
-      container->explicitStatefulTopology.allMastersSeedBootstrap = bootstrap;
-      // Every bootstrap successor launches empty and held. Remote delivery is
-      // activated by its protected route; local member repair is paired only
-      // to the exact Brain-authorized sibling after seed authority arrives.
-      dataStrategy = DataStrategy::genesis;
-    }
     if (statefulWorkerTopologyUpgradeLocksShardGroup(container->shardGroup) && container->explicitStatefulTopology.configured() == false)
     {
       configureStatefulWorkerTopologyUpgradeTarget(container);
@@ -11216,23 +11032,7 @@ public:
                 return;
               }
             }
-            else if (container->requiredGlobalSingleWriterMeshAddress)
-            {
-              const uint8_t *expected = reinterpret_cast<const uint8_t *>(&container->requiredGlobalSingleWriterMeshAddress);
-              const uint8_t *prefix = container_network_subnet6.value;
-              if (std::memcmp(expected, prefix, 11) != 0 ||
-                  expected[11] != thisBrain->brainConfig.datacenterFragment ||
-                  expected[12] != uint8_t(machine->fragment >> 16) ||
-                  expected[13] != uint8_t(machine->fragment >> 8) ||
-                  expected[14] != uint8_t(machine->fragment) ||
-                  container->fragment != expected[15])
-              {
-                basics_log("Truth placement endpoint no longer matches its allocated machine fragment\n");
-                return;
-              }
-            }
-            else container->fragment = machine->getContainerFragment(thisBrain->globalSingleWriterMemberships(),
-                thisBrain->brainConfig.clusterUUID, thisBrain->containerFragmentReservations(machine->uuid));
+            else container->fragment = machine->getContainerFragment(thisBrain->containerFragmentReservations(machine->uuid));
             if (container->fragment == 0)
             {
               basics_log("container fragment allocation returned reserved fragment zero\n");
@@ -11241,7 +11041,6 @@ public:
             container->setMeshAddress(container_network_subnet6, thisBrain->brainConfig.datacenterFragment, machine->fragment, container->fragment);
             container->addresses.clear();
             container->addresses.emplace_back(container->meshAddress, uint8_t(128));
-            container->requiredGlobalSingleWriterMeshAddress = 0;
             container->wormholes = plan.wormholes;
             container->networkAccess = plan.networkAccess;
 
@@ -11291,14 +11090,6 @@ public:
                 container->explicitStatefulTopology = {};
                 prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, 0, plan.config);
                 container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
-              }
-              ProdigyAllMastersSeedBootstrap bootstrap;
-              if (work.data != DataStrategy::seeding &&
-                  thisBrain->desiredAllMastersSeedBootstrap(plan.config.deploymentID(), container->shardGroup, bootstrap)) {
-                prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, container->shardGroup, plan.config);
-                container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
-                container->explicitStatefulTopology.allMastersSeedBootstrap = bootstrap;
-                work.data = DataStrategy::genesis;
               }
             }
             setupContainerServices(container);
@@ -11645,8 +11436,7 @@ public:
   // distinct durable handoff protocols and identify themselves below.
   bool routineStatefulVersionChangeLacksQualifiedHandoff(void) const
   {
-    if (!plan.isStateful || plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter ||
-        previous == nullptr || !previous->plan.isStateful ||
+    if (!plan.isStateful || previous == nullptr || !previous->plan.isStateful ||
         plan.config.applicationID != previous->plan.config.applicationID ||
         plan.config.versionID == previous->plan.config.versionID ||
         materializedStatefulRecoveryOwnsTransition || hasRetainedStorageRecoverySource ||
@@ -11878,69 +11668,6 @@ public:
   // this calculates a deployment of an application over a cluster, including transitioning from the last version(s) to this most recent
   void architect(CoroutineStack *coro, bool onlyMeasure, bool allowCompactionForScheduling = true, bool allowNewMachinesForScheduling = true)
   {
-    // Global single-writer membership is an exact durable placement, not an
-    // autoscaling target. Brain invokes reconcileGlobalSingleWriterPlacement() after the
-    // projection commit; ordinary architecting must never create an unbound
-    // voter or learner in the meantime.
-    if (plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter) {
-      if (!thisBrain || !prodigyGlobalSingleWriterPlanValid(plan)) co_return;
-      GlobalSingleWriterMembershipProjection group;
-      if (thisBrain->desiredGlobalSingleWriterMembership(plan.config.deploymentID(),group) && group.protocolVersion != 0) {
-        if (!prodigyGlobalSingleWriterMembershipProjectionValid(group)) co_return;
-        if (!onlyMeasure) {
-          // reconcileGlobalSingleWriterPlacement() owns exact UUID/address construction and
-          // schedules it itself. Do not fall into generic architecting, which
-          // would create unbound replicas or requeue this same dispatch.
-          (void)reconcileGlobalSingleWriterPlacement(group);
-          co_return;
-        }
-        // Capacity reporting must test the assigned member endpoint, not an
-        // arbitrary scheduler candidate. This mutates only temporary deltas;
-        // the surrounding measure transaction restores normal target state.
-        uint32_t localTarget = 0, fitted = 0;
-        bytell_hash_map<Machine *, MachineResourcesDelta> deltas;
-        for (const auto& member : group.members) {
-          if (member.clusterUUID != group.localClusterUUID) continue;
-          ++localTarget;
-          uint128_t address = 0;
-          std::memcpy(&address, member.privateIPv6.v6, sizeof(address));
-          const uint8_t* endpoint = reinterpret_cast<const uint8_t*>(&address);
-          auto existing = thisBrain->containers.find(member.containerUUID);
-          if (existing != thisBrain->containers.end()) {
-            ContainerView* container = existing->second;
-            if (!container || container->deploymentID != plan.config.deploymentID() || container->shardGroup != 0 ||
-                (container->globalSingleWriterMemberID && container->globalSingleWriterMemberID != member.memberID) || container->machine == nullptr ||
-                (container->meshAddress != address && container->requiredGlobalSingleWriterMeshAddress != address) ||
-                container->fragment != endpoint[15]) break;
-            ++fitted;
-            continue;
-          }
-          Machine* selected = nullptr;
-          for (Machine* machine : thisBrain->machines) {
-            if (!prodigyMachineReadyForScheduling(machine) || !machine->containerFragmentAvailable(endpoint[15],
-                thisBrain->globalSingleWriterMemberships(),thisBrain->brainConfig.clusterUUID,plan.config.deploymentID(),member.containerUUID,
-                thisBrain->containerFragmentReservations(machine->uuid)) ||
-                endpoint[11] != thisBrain->brainConfig.datacenterFragment ||
-                endpoint[12] != uint8_t(machine->fragment >> 16) || endpoint[13] != uint8_t(machine->fragment >> 8) ||
-                endpoint[14] != uint8_t(machine->fragment) || nFitOnMachine(this, machine, 1, deltas[machine]) == 0) continue;
-            selected = machine;
-            break;
-          }
-          if (!selected) break;
-          Vector<uint32_t> gpuMemory = {};
-          Vector<AssignedGPUDevice> gpuDevices = {};
-          if (!prodigyTakeAssignedGPUsForScheduling(selected, nullptr, &deltas[selected], plan.config, gpuMemory, gpuDevices)) break;
-          prodigyApplyPlannedMachineScalarDelta(deltas[selected], plan.config, 1);
-          ++fitted;
-        }
-        nShardGroups = 1;
-        nTargetBase = localTarget;
-        nTargetSurge = nTargetCanary = 0;
-        nDeployedBase = fitted;
-        co_return;
-      }
-      co_return;
-    }
     if (!onlyMeasure && rejectRoutineStatefulVersionChangeWithoutQualifiedHandoff()) co_return;
     if (plan.isStateful)
     {
@@ -13193,7 +12920,6 @@ public:
 
   void rollForward(void)
   {
-    if (next && thisBrain && thisBrain->allMastersSeedBootstrapAwaitingCancellation(next->plan.config.deploymentID())) return;
     if (next && next->plan.canaryCount == 0)
     {
       beginDecommissioningForRollForward();
@@ -13275,29 +13001,6 @@ public:
     state = DeploymentState::deploying;
     stateChangedAtMs = Time::now<TimeResolution::ms>();
     operatorCancellationOwnsTransition = true;
-    return true;
-  }
-
-  // The qualification owner has already durably recorded this exact cohort.
-  // Never infer a replaceable cohort from deployment size alone.
-  bool qualificationStatefulCancellationIsSafe(const ProdigyQualificationStatefulCancellation& scope, bool requireSuccessor = true) const
-  {
-    if (!plan.isStateful || plan.config.type == ApplicationType::task || (requireSuccessor && !next) ||
-        (state != DeploymentState::running && state != DeploymentState::none) ||
-        containers.size() != scope.members.size() || containers.empty() ||
-        !waitingOnContainers.empty() || waitingOnCompactions || canaryStack || currentlyExecutingWork ||
-        !toSchedule.empty() || schedulingStack.execution || retiredSchedulingExecution ||
-        !schedulingStack.waiters.empty() || nSuspended || consumingSchedulingExecution) return false;
-    for (const auto& member : scope.members) {
-      size_t matches = 0;
-      for (const auto *container : containers) {
-        if (container && container->machine && container->uuid == member.containerUUID &&
-            container->machine->uuid == member.machineUUID && container->deploymentID == plan.config.deploymentID() &&
-            !container->plannedWork && container->state != ContainerState::aboutToDestroy &&
-            container->state != ContainerState::destroying && container->state != ContainerState::destroyed) ++matches;
-      }
-      if (matches != 1) return false;
-    }
     return true;
   }
 

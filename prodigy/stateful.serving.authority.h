@@ -113,15 +113,16 @@ static inline bool prodigyValidateStatefulServingAuthority(
       authority.revision > generation || authority.targetConfig.deploymentID() != authority.deploymentID ||
       authority.targetConfig.applicationID != authority.applicationID ||
       uint8_t(authority.phase) > uint8_t(StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) ||
-      authority.phase == StatefulWorkerTopologyUpgradePhase::reserved3) return false;
-  const bool initial = authority.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap;
+      authority.phase == StatefulWorkerTopologyUpgradePhase::reserved3 ||
+      authority.phase == StatefulWorkerTopologyUpgradePhase::reserved4 ||
+      authority.phase == StatefulWorkerTopologyUpgradePhase::reserved5) return false;
   const ProdigyLocalTopologySiblingReplayMarker marker = {authority.deploymentID, authority.operationID,
       authority.sourceEpoch, authority.targetEpoch};
   const bool nativeReplay = !authority.allMasters && (authority.applicationID == 3 || authority.applicationID == 4) &&
       std::find(replayMarkers.begin(), replayMarkers.end(), marker) != replayMarkers.end();
-  const bool memberRepair = authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
-  const bool bootstrap = authority.phase == StatefulWorkerTopologyUpgradePhase::allMastersSeedBootstrap || initial || memberRepair;
-  if (memberRepair) {
+  // Member seed bootstrap is the only (local) seed-bootstrap phase.
+  const bool bootstrap = authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
+  if (bootstrap) {
     const auto& binding = authority.allMastersSeedBootstrap;
     StatefulTopology topology;
     topology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
@@ -132,35 +133,6 @@ static inline bool prodigyValidateStatefulServingAuthority(
         !authority.replacementContainerUUID || authority.replacementContainerUUID == binding.qualificationRunUUID ||
         authority.members.size() > 1 || (!authority.members.empty() && authority.members.front().containerUUID != authority.replacementContainerUUID))
       return false;
-  }
-  if (initial) {
-    const auto& scope = authority.initialAllMastersSeedBootstrap;
-    StatefulTopology topology; topology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
-    topology.shardGroup = scope.bootstrap.shardGroup; topology.allMastersSeedBootstrap = scope.bootstrap;
-    if (!authority.allMasters || authority.applicationID < 2 || authority.applicationID > 5 ||
-        !prodigyStatefulTopologyIsRemoteAllMastersSeedBootstrap(topology) || scope.baselineOperationUUID == 0 ||
-        scope.bootstrap.targetDeploymentID != authority.deploymentID || scope.nShardGroups == 0 || scope.nShardGroups > UINT16_MAX ||
-        ((authority.applicationID == 2 || authority.applicationID == 5) && scope.nShardGroups != 1) ||
-        scope.bootstrap.shardGroup >= scope.nShardGroups || !prodigyIsSHA256HexDigest(scope.planSHA256) ||
-        !prodigyIsSHA256HexDigest(scope.artifactSHA256) || scope.artifactSHA256 != authority.targetConfig.containerBlobSHA256 ||
-        scope.artifactBytes == 0 || scope.artifactBytes != authority.targetConfig.containerBlobBytes || authority.members.size() > 3) return false;
-  }
-  if (bootstrap && !initial && !memberRepair) {
-    StatefulTopology topology; topology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
-    topology.shardGroup = authority.allMastersSeedBootstrap.shardGroup;
-    topology.allMastersSeedBootstrap = authority.allMastersSeedBootstrap;
-    const auto& scope = authority.qualificationCancellation;
-    if (!authority.allMasters || authority.applicationID < 2 || authority.applicationID > 5 ||
-        !prodigyStatefulTopologyIsRemoteAllMastersSeedBootstrap(topology) ||
-        !prodigyQualificationStatefulCancellationValid(scope) ||
-        scope.sourceClusterUUID != authority.allMastersSeedBootstrap.sourceClusterUUID ||
-        scope.qualificationRunUUID != authority.allMastersSeedBootstrap.qualificationRunUUID ||
-        scope.successorOperationUUID != authority.allMastersSeedBootstrap.successorOperationUUID ||
-        authority.allMastersSeedBootstrap.targetDeploymentID != authority.deploymentID ||
-        scope.request.applicationID != authority.applicationID ||
-        scope.request.successorVersionID != (authority.deploymentID & ((uint64_t(1) << 48) - 1)) ||
-        scope.members.size() % 3 != 0 || authority.allMastersSeedBootstrap.shardGroup >= scope.members.size() / 3 ||
-        authority.members.size() > 3) return false;
   }
   if ((authority.phase == StatefulWorkerTopologyUpgradePhase::none &&
        (authority.operationID == 0 || authority.sourceEpoch == 0 || authority.targetEpoch == 0)) ||
@@ -214,11 +186,10 @@ static inline bool prodigyValidateStatefulServingAuthority(
     const StatefulTopology& topology = plan.statefulTopology;
     if (topology.shardGroup != member->shardGroup) return false;
     if (bootstrap) {
-      const auto& binding = initial ? authority.initialAllMastersSeedBootstrap.bootstrap : authority.allMastersSeedBootstrap;
+      const auto& binding = authority.allMastersSeedBootstrap;
       // Bootstrap listeners use their serialized client advertisement.
       if (member->isSource || member->shardGroup != binding.shardGroup ||
-          !(memberRepair ? prodigyStatefulTopologyIsLocalMemberSeedBootstrap(topology)
-                         : prodigyStatefulTopologyIsRemoteAllMastersSeedBootstrap(topology)) ||
+          !prodigyStatefulTopologyIsLocalMemberSeedBootstrap(topology) ||
           !(topology.allMastersSeedBootstrap == binding) ||
           !advertised || plan.advertisements.at(plan.statefulMeshRoles.client).port < 1024) return false;
       continue;

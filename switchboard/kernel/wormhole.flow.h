@@ -36,74 +36,12 @@ __attribute__((__always_inline__)) static inline __u64 switchboardWormholeFlowAt
   return __sync_val_compare_and_swap((__u64 *)&state->expiresAtNs, 0, 0);
 }
 
-__attribute__((__always_inline__)) static inline bool switchboardPairAdmissionGrantCurrent(
-    const struct switchboard_pair_admission_grant *grant, __u64 now, bool permitDraining)
+// Cross-cluster admission is retired. A pinned row from an older release that
+// still carries a nonzero retired admission profile is never current.
+__attribute__((__always_inline__)) static inline bool switchboardWormholeFlowReservedAdmissionClear(
+    const struct switchboard_wormhole_flow *state)
 {
-  if (grant == NULL)
-  {
-    return false;
-  }
-  // A grant is immutable after BPF_NOEXIST installation so consuming its
-  // single SYN capacity cannot race a control-plane renewal.  The exact,
-  // identity-bound route policy is its renewable lease authority.
-  struct switchboard_pair_admission_route_key route = {grant->pair_uuid_hi, grant->pair_uuid_lo, grant->route_uuid_hi, grant->route_uuid_lo};
-  struct switchboard_pair_admission_route_policy *policy = bpf_map_lookup_elem(&wh_pair_routes, &route);
-  if (policy == NULL || policy->expires_at_ns <= now ||
-      policy->route_generation != grant->route_generation ||
-      policy->root_generation != grant->root_generation || policy->key_epoch != grant->key_epoch)
-  {
-    return false;
-  }
-  return policy->state == SWITCHBOARD_PAIR_ADMISSION_ROUTE_ACTIVE ||
-         (permitDraining && policy->state == SWITCHBOARD_PAIR_ADMISSION_ROUTE_DRAINING);
-}
-
-__attribute__((__always_inline__)) static inline __u64 switchboardPairAdmissionConsumption(__u32 state, __be32 sequence)
-{
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-  return ((__u64)(__u32)sequence << 32) | state;
-#else
-  return ((__u64)state << 32) | (__u32)sequence;
-#endif
-}
-
-__attribute__((__always_inline__)) static inline __u32 switchboardPairAdmissionConsumptionState(__u64 value)
-{
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-  return (__u32)value;
-#else
-  return (__u32)(value >> 32);
-#endif
-}
-
-__attribute__((__always_inline__)) static inline __be32 switchboardPairAdmissionConsumptionSequence(__u64 value)
-{
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-  return (__be32)(value >> 32);
-#else
-  return (__be32)value;
-#endif
-}
-
-__attribute__((__always_inline__)) static inline bool switchboardPairAdmissionFlowCurrent(
-    const struct switchboard_wormhole_flow *state, __u64 now)
-{
-  if (state == NULL)
-  {
-    return false;
-  }
-  if (state->admission_profile == SWITCHBOARD_WORMHOLE_ADMISSION_NONE)
-  {
-    return true;
-  }
-  if (state->admission_profile != SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT)
-  {
-    return false;
-  }
-  struct switchboard_pair_admission_route_policy *policy = bpf_map_lookup_elem(&wh_pair_routes, &state->admission.route);
-  return policy != NULL && policy->expires_at_ns > now && policy->route_generation == state->admission.route_generation &&
-         policy->root_generation == state->admission.root_generation && policy->key_epoch == state->admission.key_epoch &&
-         (policy->state == SWITCHBOARD_PAIR_ADMISSION_ROUTE_ACTIVE || policy->state == SWITCHBOARD_PAIR_ADMISSION_ROUTE_DRAINING);
+  return state != NULL && state->reserved_admission_profile == 0;
 }
 
 __attribute__((__always_inline__)) static inline bool switchboardExtendWormholeFlow(struct switchboard_wormhole_flow *state,
@@ -166,13 +104,12 @@ __attribute__((__always_inline__)) static inline bool switchboardShortenWormhole
   return observed == current || observed <= expiresAtNs;
 }
 
-// Retire stale admission owners logically, leaving physical reclamation to
-// the existing single sweeper and BPF execution grace. A lost FIN/RST must not
-// reserve a fixed tuple for the ordinary five-day TCP idle lifetime.
-__attribute__((__always_inline__)) static inline bool switchboardRetainCurrentPairAdmissionFlow(
+// Retire rows carrying a retired admission profile logically, leaving
+// physical reclamation to the existing single sweeper and BPF execution grace.
+__attribute__((__always_inline__)) static inline bool switchboardRetainCurrentWormholeFlow(
     struct switchboard_wormhole_flow *state, __u64 now)
 {
-  if (switchboardPairAdmissionFlowCurrent(state, now))
+  if (switchboardWormholeFlowReservedAdmissionClear(state))
   {
     return true;
   }
@@ -185,7 +122,7 @@ __attribute__((__always_inline__)) static inline bool switchboardRefreshEstablis
                                                                                                   __u8 proto,
                                                                                                   bool closing)
 {
-  if (switchboardRetainCurrentPairAdmissionFlow(state, now) == false)
+  if (switchboardRetainCurrentWormholeFlow(state, now) == false)
   {
     return false;
   }
@@ -198,7 +135,7 @@ __attribute__((__always_inline__)) static inline bool switchboardRefreshEstablis
       return false;
     }
     (void)switchboardShortenWormholeFlow(state, now + WORMHOLE_FLOW_CLOSE_NS);
-    return switchboardRetainCurrentPairAdmissionFlow(state, bpf_ktime_get_ns());
+    return switchboardRetainCurrentWormholeFlow(state, bpf_ktime_get_ns());
   }
   if (phase != SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED)
   {
@@ -214,7 +151,7 @@ __attribute__((__always_inline__)) static inline bool switchboardRefreshEstablis
       return false;
     }
     (void)switchboardShortenWormholeFlow(state, now + WORMHOLE_FLOW_CLOSE_NS);
-    return switchboardRetainCurrentPairAdmissionFlow(state, bpf_ktime_get_ns());
+    return switchboardRetainCurrentWormholeFlow(state, bpf_ktime_get_ns());
   }
 
   (void)switchboardExtendWormholeFlow(state, now + switchboardWormholeFlowLifetimeNs(proto, false));
@@ -223,11 +160,11 @@ __attribute__((__always_inline__)) static inline bool switchboardRefreshEstablis
   if (phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING)
   {
     (void)switchboardShortenWormholeFlow(state, now + WORMHOLE_FLOW_CLOSE_NS);
-    return proto == IPPROTO_TCP && switchboardRetainCurrentPairAdmissionFlow(state, bpf_ktime_get_ns());
+    return proto == IPPROTO_TCP && switchboardRetainCurrentWormholeFlow(state, bpf_ktime_get_ns());
   }
   // A concurrent revoke can race the extension after our first check.
   return phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED &&
-         switchboardRetainCurrentPairAdmissionFlow(state, bpf_ktime_get_ns());
+         switchboardRetainCurrentWormholeFlow(state, bpf_ktime_get_ns());
 }
 
 enum {
@@ -278,7 +215,7 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimPendingWor
 
   __u32 phase = switchboardWormholeFlowTransitionPhase(switchboardWormholeFlowAtomicTransition(state));
   return switchboardWormholeFlowAtomicExpiry(state) > now &&
-         switchboardPairAdmissionFlowCurrent(state, now) &&
+         switchboardWormholeFlowReservedAdmissionClear(state) &&
          (phase == SWITCHBOARD_WORMHOLE_FLOW_PENDING || phase == SWITCHBOARD_WORMHOLE_FLOW_REVERSE_SEEN) &&
          switchboardWormholeFlowMatches(state, &desired->binding, desired->container, desired->disposition);
 }
@@ -298,12 +235,11 @@ __attribute__((__always_inline__)) static inline bool switchboardCurrentContaine
   return true;
 }
 
-__attribute__((__always_inline__)) static inline bool switchboardClaimWormholeFlowWithAdmission(const struct flow_key *key,
+__attribute__((__always_inline__)) static inline bool switchboardClaimWormholeFlow(const struct flow_key *key,
                                                                                    const struct switchboard_wormhole_egress_binding *binding,
                                                                                    const __u8 container[5],
                                                                                    __u8 disposition,
-                                                                                   __u8 proto,
-                                                                                   const struct switchboard_pair_admission_identity *admission)
+                                                                                   __u8 proto)
 {
   if (key == NULL || binding == NULL || container == NULL ||
       (disposition != SWITCHBOARD_WORMHOLE_FLOW_PRIVATE && disposition != SWITCHBOARD_WORMHOLE_FLOW_PUBLIC) ||
@@ -323,13 +259,6 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimWormholeFl
   bpf_memcpy(&desired->binding, binding, sizeof(desired->binding));
   bpf_memcpy(desired->container, container, sizeof(desired->container));
   desired->disposition = disposition;
-  // Pair admission authorizes public portal traversal.  A private mesh flow
-  // reaches this common state machine without a route identity, so retaining
-  // a portal's PAIR_GRANT profile would make its SYN-ACK immediately stale.
-  desired->admission_profile = disposition == SWITCHBOARD_WORMHOLE_FLOW_PRIVATE
-                                   ? SWITCHBOARD_WORMHOLE_ADMISSION_NONE
-                                   : binding->admission_profile;
-  if (admission != NULL) desired->admission = *admission;
   desired->phase = SWITCHBOARD_WORMHOLE_FLOW_PENDING;
   desired->expiresAtNs = now + switchboardWormholeInitialFlowLifetimeNs(proto);
 
@@ -339,15 +268,6 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimWormholeFl
     return established == SWITCHBOARD_WORMHOLE_OWNER_MATCH;
   }
   return switchboardClaimPendingWormholeFlow(key, desired);
-}
-
-__attribute__((__always_inline__)) static inline bool switchboardClaimWormholeFlow(const struct flow_key *key,
-                                                                                   const struct switchboard_wormhole_egress_binding *binding,
-                                                                                   const __u8 container[5],
-                                                                                   __u8 disposition,
-                                                                                   __u8 proto)
-{
-  return switchboardClaimWormholeFlowWithAdmission(key, binding, container, disposition, proto, NULL);
 }
 
 __attribute__((__always_inline__)) static inline bool switchboardAuthorizePendingWormholeFlow(const struct flow_key *key,
@@ -364,7 +284,7 @@ __attribute__((__always_inline__)) static inline bool switchboardAuthorizePendin
   __u64 now = bpf_ktime_get_ns();
   __u32 phase = switchboardWormholeFlowTransitionPhase(switchboardWormholeFlowAtomicTransition(state));
   return switchboardWormholeFlowAtomicExpiry(state) > now &&
-         switchboardPairAdmissionFlowCurrent(state, now) &&
+         switchboardWormholeFlowReservedAdmissionClear(state) &&
          (phase == SWITCHBOARD_WORMHOLE_FLOW_PENDING || phase == SWITCHBOARD_WORMHOLE_FLOW_REVERSE_SEEN) &&
          switchboardWormholeFlowMatches(state, binding, container, disposition);
 }
@@ -401,7 +321,7 @@ __attribute__((__always_inline__)) static inline int switchboardPromoteTCPWormho
   bool valid = switchboardWormholeFlowTransitionPhase(transition) == SWITCHBOARD_WORMHOLE_FLOW_REVERSE_SEEN &&
                switchboardWormholeFlowTransitionExpectedAck(transition) == acknowledgedSequence &&
                switchboardWormholeFlowAtomicExpiry(pending) > now &&
-               switchboardPairAdmissionFlowCurrent(pending, now) &&
+               switchboardWormholeFlowReservedAdmissionClear(pending) &&
                switchboardWormholeFlowMatches(pending, binding, container, disposition);
   if (valid)
   {
@@ -412,8 +332,6 @@ __attribute__((__always_inline__)) static inline int switchboardPromoteTCPWormho
     desired->container[3] = pending->container[3];
     desired->container[4] = pending->container[4];
     desired->disposition = pending->disposition;
-    desired->admission_profile = pending->admission_profile;
-    desired->admission = pending->admission;
     desired->phase = closing ? SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING
                             : SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED;
     desired->expiresAtNs = now + switchboardWormholeFlowLifetimeNs(IPPROTO_TCP, closing);
@@ -527,7 +445,7 @@ __attribute__((__always_inline__)) static inline bool switchboardIPv4WormholeFlo
     return false;
   if (switchboardIPv4WormholeBindingMatches(portalBinding, externalAddress, proto) == false ||
       portalBinding->port != containerBinding->port ||
-      portalBinding->admission_profile != containerBinding->admission_profile)
+      portalBinding->reserved_admission_profile != 0 || containerBinding->reserved_admission_profile != 0)
   {
     return false;
   }
@@ -564,100 +482,10 @@ __attribute__((__always_inline__)) static inline bool switchboardWormholeFlowKey
   return true;
 }
 
-__attribute__((__always_inline__)) static inline bool switchboardSelectPairAdmissionTarget(
-    const struct packet_description *packet, __u32 portalSlot, struct container_id *containerID)
-{
-  if (packet == NULL || containerID == NULL)
-  {
-    return false;
-  }
-  struct switchboard_pair_admission_grant_key key = {.flow = packet->flow, .portal_slot = portalSlot};
-  struct switchboard_pair_admission_grant *grant = bpf_map_lookup_elem(&wh_pair_grants, &key);
-  if (grant == NULL)
-  {
-    return false;
-  }
-  __u64 now = bpf_ktime_get_ns();
-  __u64 consumption = __sync_val_compare_and_swap(&grant->consumption, 0, 0);
-  __u32 consumeState = switchboardPairAdmissionConsumptionState(consumption);
-  if ((consumeState == SWITCHBOARD_PAIR_ADMISSION_CONSUMED && grant->consumed_expires_at_ns <= now) ||
-      (consumeState != SWITCHBOARD_PAIR_ADMISSION_CONSUMED && consumeState != SWITCHBOARD_PAIR_ADMISSION_PENDING) ||
-      switchboardPairAdmissionGrantCurrent(grant, now, consumeState == SWITCHBOARD_PAIR_ADMISSION_CONSUMED) == false)
-  {
-    return false;
-  }
-  __u32 machine = ((__u32)grant->target_container[1] << 16) |
-                    ((__u32)grant->target_container[2] << 8) | (__u32)grant->target_container[3];
-  if (machine == 0 || machine != grant->target_machine_fragment || grant->target_container[0] == 0 ||
-      grant->target_container[4] == 0)
-  {
-    return false;
-  }
-  bpf_memcpy(containerID->value, grant->target_container, sizeof(containerID->value));
-  containerID->hasID = true;
-  return true;
-}
-
-__attribute__((__always_inline__)) static inline bool switchboardAuthorizePairAdmission(
-    const struct packet_description *packet, __u32 portalSlot, const struct container_id *containerID,
-    const struct switchboard_wormhole_egress_binding *binding, struct switchboard_pair_admission_identity *identity)
-{
-  if (packet == NULL || containerID == NULL || containerID->hasID == false || binding == NULL || identity == NULL)
-  {
-    return false;
-  }
-  if (binding->admission_profile == SWITCHBOARD_WORMHOLE_ADMISSION_NONE)
-  {
-    bpf_memset(identity, 0, sizeof(*identity));
-    return true;
-  }
-  if (binding->admission_profile != SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT || packet->flow.proto != IPPROTO_TCP ||
-      (packet->flags & (F_SYN_SET | F_ACK_SET)) != F_SYN_SET)
-  {
-    return false;
-  }
-  struct switchboard_pair_admission_grant_key key = {.flow = packet->flow, .portal_slot = portalSlot};
-  struct switchboard_pair_admission_grant *grant = bpf_map_lookup_elem(&wh_pair_grants, &key);
-  if (grant == NULL ||
-      bpf_memcmp(grant->target_container, containerID->value, sizeof(grant->target_container)) != 0)
-  {
-    return false;
-  }
-  __u32 machine = ((__u32)containerID->value[1] << 16) | ((__u32)containerID->value[2] << 8) |
-                    (__u32)containerID->value[3];
-  if (machine == 0 || machine != grant->target_machine_fragment)
-  {
-    return false;
-  }
-  __u64 now = bpf_ktime_get_ns();
-  identity->route = (struct switchboard_pair_admission_route_key){grant->pair_uuid_hi, grant->pair_uuid_lo, grant->route_uuid_hi, grant->route_uuid_lo};
-  identity->route_generation = grant->route_generation;
-  identity->root_generation = grant->root_generation;
-  identity->key_epoch = grant->key_epoch;
-  struct switchboard_pair_admission_route_policy *policy = bpf_map_lookup_elem(&wh_pair_routes, &identity->route);
-  if (policy == NULL || policy->expires_at_ns <= now ||
-      policy->state != SWITCHBOARD_PAIR_ADMISSION_ROUTE_ACTIVE ||
-      policy->route_generation != identity->route_generation || policy->root_generation != identity->root_generation ||
-      policy->key_epoch != identity->key_epoch)
-  {
-    return false;
-  }
-  const __u64 pending = switchboardPairAdmissionConsumption(SWITCHBOARD_PAIR_ADMISSION_PENDING, 0);
-  const __u64 consumed = switchboardPairAdmissionConsumption(SWITCHBOARD_PAIR_ADMISSION_CONSUMED, packet->tcp_sequence);
-  // This is deliberately finite: exhausted grant capacity fails closed rather
-  // than retaining an unbounded set of completed TCP sessions.
-  grant->consumed_expires_at_ns = now + WORMHOLE_PAIR_ADMISSION_CONSUMED_NS;
-  __u64 observed = __sync_val_compare_and_swap(&grant->consumption, pending, consumed);
-  bool accepted = observed == pending || (switchboardPairAdmissionConsumptionState(observed) == SWITCHBOARD_PAIR_ADMISSION_CONSUMED &&
-                                          switchboardPairAdmissionConsumptionSequence(observed) == packet->tcp_sequence);
-  return accepted;
-}
-
 __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv6(const struct packet_description *packet,
                                                                                              const struct container_id *containerID,
                                                                                              __be16 targetPort,
-                                                                                             const struct portal_definition *portal,
-                                                                                             __u32 portalSlot)
+                                                                                             const struct portal_definition *portal)
 {
   if (packet == NULL || portal == NULL ||
       portal->port != packet->flow.port16[1] || portal->proto != packet->flow.proto ||
@@ -672,6 +500,7 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv6(con
   exposed.proto = packet->flow.proto;
   struct switchboard_wormhole_egress_binding *binding = bpf_map_lookup_elem(&wh_egress, &exposed);
   if (binding == NULL || binding->owner_generation == 0 || binding->is_ipv6 == 0 ||
+      binding->reserved_admission_profile != 0 ||
       binding->port != portal->port || binding->proto != portal->proto ||
       bpf_memcmp(binding->addr6, portal->addr6, sizeof(binding->addr6)) != 0)
   {
@@ -691,41 +520,14 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv6(con
     return established == SWITCHBOARD_WORMHOLE_OWNER_MATCH;
   }
 
-  // Pair admission consumes a grant only for the opening bare SYN.  Once that
-  // SYN has claimed this exact owner, an ACK-only continuation must reach
-  // container ingress so its existing expected-ACK check can promote the
-  // pending owner.  Do not route any other packet shape around first-SYN
-  // admission.
-  if (binding->admission_profile == SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT &&
-      packet->flow.proto == IPPROTO_TCP &&
-      (packet->flags & (F_SYN_SET | F_ACK_SET)) == F_ACK_SET)
-  {
-    return switchboardAuthorizePendingWormholeFlow(&reply,
-                                                   binding,
-                                                   containerID->value,
-                                                   SWITCHBOARD_WORMHOLE_FLOW_PUBLIC);
-  }
-
-  __u32 admissionScratchKey = 0;
-  struct switchboard_pair_admission_identity *admission = bpf_map_lookup_elem(&wh_adm_scratch, &admissionScratchKey);
-  if (admission == NULL)
-  {
-    return false;
-  }
-  bpf_memset(admission, 0, sizeof(*admission));
-  if (switchboardAuthorizePairAdmission(packet, portalSlot, containerID, binding, admission) == false)
-  {
-    return false;
-  }
-  return switchboardClaimWormholeFlowWithAdmission(&reply, binding, containerID->value,
-                                                    SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, admission);
+  return switchboardClaimWormholeFlow(&reply, binding, containerID->value,
+                                      SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto);
 }
 
 __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv4(const struct packet_description *packet,
                                                                                              const struct container_id *containerID,
                                                                                              __be16 targetPort,
-                                                                                             const struct portal_definition *portal,
-                                                                                             __u32 portalSlot)
+                                                                                             const struct portal_definition *portal)
 {
   if (packet == NULL || containerID == NULL || containerID->hasID == false || portal == NULL || targetPort == 0 ||
       portal->addr4 != packet->flow.dst || portal->port != packet->flow.port16[1] ||
@@ -749,12 +551,6 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv4(con
   struct switchboard_wormhole_egress_binding *flowBinding = bpf_map_lookup_elem(&wh_bind4_tmp, &bindingScratchKey);
   if (switchboardIPv4WormholeFlowBinding(binding, portal->addr4,
       switchboardIPv4PublishedBinding(portal->addr4, targetPort, packet->flow.proto), packet->flow.proto, flowBinding) == false)
-  {
-    return false;
-  }
-  // Pair grants bind the IPv6 protected ingress contract. IPv4 has no
-  // equivalent authenticated counterpart encoding and fails closed.
-  if (binding->admission_profile != SWITCHBOARD_WORMHOLE_ADMISSION_NONE)
   {
     return false;
   }
@@ -1019,7 +815,7 @@ __attribute__((__always_inline__)) static inline int switchboardResolveWormholeR
   __u64 transition = switchboardWormholeFlowAtomicTransition(pending);
   __u32 phase = switchboardWormholeFlowTransitionPhase(transition);
   bool valid = configured != NULL && switchboardWormholeFlowAtomicExpiry(pending) > now &&
-               switchboardRetainCurrentPairAdmissionFlow(pending, now) &&
+               switchboardRetainCurrentWormholeFlow(pending, now) &&
                (phase == SWITCHBOARD_WORMHOLE_FLOW_PENDING || phase == SWITCHBOARD_WORMHOLE_FLOW_REVERSE_SEEN) &&
                (pending->disposition == SWITCHBOARD_WORMHOLE_FLOW_PRIVATE ||
                 pending->disposition == SWITCHBOARD_WORMHOLE_FLOW_PUBLIC) &&
@@ -1047,7 +843,7 @@ __attribute__((__always_inline__)) static inline int switchboardResolveWormholeR
     {
       (void)switchboardExtendWormholeFlow(pending, now + WORMHOLE_FLOW_CLOSE_NS);
     }
-    valid = valid && switchboardRetainCurrentPairAdmissionFlow(pending, bpf_ktime_get_ns());
+    valid = valid && switchboardRetainCurrentWormholeFlow(pending, bpf_ktime_get_ns());
     if (valid && disposition == SWITCHBOARD_WORMHOLE_FLOW_PUBLIC)
     {
       *binding = pending->binding;

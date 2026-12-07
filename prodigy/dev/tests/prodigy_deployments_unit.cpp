@@ -31,41 +31,6 @@
 #include <unistd.h>
 #include <simdjson.h>
 
-class ContainerManagerGatewayRecoveryTestAccess {
-public:
-  using RecoveryRecord = ProdigyGatewayRecovery::GatewayRecoveryRecord;
-
-  static bool socketPath(uint128_t uuid, String& path)
-  {
-    return ContainerManager::gatewayRecoverySocketPath(uuid, path);
-  }
-
-  static bool tokenValid(const String& token)
-  {
-    return ProdigyGatewayRecovery::gatewayRecoveryTokenValid(token);
-  }
-
-  static void generateToken(String& token)
-  {
-    ContainerManager::generateGatewayRecoveryToken(token);
-  }
-
-  static bool appendEnvironment(const SystemContainerRuntimePlan& plan, Vector<String>& environment)
-  {
-    return ContainerManager::appendGatewayRecoveryEnvironment(plan, environment);
-  }
-
-  static bool writeRecordAt(int rootFD, const ContainerPlan& plan, const String& token)
-  {
-    return ContainerManager::writeGatewayRecoveryRecordAt(rootFD, plan, token);
-  }
-
-  static bool readRecordAt(int rootFD, const ContainerPlan& plan, String& token)
-  {
-    return ProdigyGatewayRecovery::readGatewayRecoveryRecordAt(rootFD, plan, token);
-  }
-};
-
 class ContainerManagerStorageTestAccess {
 public:
   static bool prepare(Container *container, String *failureReport = nullptr,
@@ -204,23 +169,6 @@ public:
   uint32_t desiredGroups = 0;
   uint32_t desiredStatefulShardGroupCount(uint64_t) const override { return desiredGroups; }
   bool statefulServingRecoveryReady() const override { return servingRecoveryReady; }
-  bool exposeAllMastersSeedBootstrap = false;
-  uint64_t allMastersSeedBootstrapDeploymentID = 0;
-  uint32_t allMastersSeedBootstrapShardGroup = 0;
-  ProdigyAllMastersSeedBootstrap allMastersSeedBootstrap = {};
-  bool desiredAllMastersSeedBootstrap(
-      uint64_t deploymentID,
-      uint32_t shardGroup,
-      ProdigyAllMastersSeedBootstrap& bootstrap) const override
-  {
-    if (!exposeAllMastersSeedBootstrap || deploymentID != allMastersSeedBootstrapDeploymentID ||
-        shardGroup != allMastersSeedBootstrapShardGroup)
-    {
-      return false;
-    }
-    bootstrap = allMastersSeedBootstrap;
-    return true;
-  }
   uint32_t servingPreparationCalls = 0;
   StatefulServingLaunchAdmission servingLaunchAdmission = StatefulServingLaunchAdmission::ready;
   ContainerPlan lastServingLaunchPlan;
@@ -1628,14 +1576,6 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
   const uint64_t predecessorDeploymentID = predecessor->plan.config.deploymentID();
   brain->deployments.insert_or_assign(predecessorDeploymentID, predecessor);
   brain->deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
-  if (allMasters)
-  {
-    brain->exposeAllMastersSeedBootstrap = true;
-    brain->allMastersSeedBootstrapDeploymentID = successor.plan.config.deploymentID();
-    brain->allMastersSeedBootstrapShardGroup = 0;
-    brain->allMastersSeedBootstrap.targetDeploymentID = successor.plan.config.deploymentID();
-    brain->allMastersSeedBootstrap.shardGroup = 0;
-  }
 
   const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(
       successor.plan.stateful, successor.plan.config.applicationID, 0);
@@ -2373,7 +2313,7 @@ static void testCurrentNametagRecoveryRejectsGenericScaling(TestSuite& suite)
     plan.config.type = ApplicationType::stateful; plan.config.versionID = 1;
     plan.config.nLogicalCores = 2; plan.config.memoryMB = 512; plan.config.storageMB = 64;
     plan.isStateful = true;
-    plan.stateful.writerMode = truth ? StatefulWriterMode::globalSingleWriter : StatefulWriterMode::allMasters;
+    plan.stateful.writerMode = truth ? StatefulWriterMode::localSingleWriter : StatefulWriterMode::allMasters;
     plan.stateful.neverShard = app != MeshRegistry::Hot::applicationID && app != MeshRegistry::Cold::applicationID;
     plan.stateful.clientPrefix = prefix;
     plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
@@ -2426,8 +2366,8 @@ static void testCurrentNametagRecoveryRejectsGenericScaling(TestSuite& suite)
     ApplicationDeployment fresh = {};
     fresh.plan = plan;
     ProdigyDeploymentTargetTestAccess::calculate(fresh);
-    suite.expect(fresh.nShardGroups == 1 && fresh.nTargetBase == (truth ? 0u : 3u),
-        "current_nametag_keeps_one_group_and_truth_uses_the_global_member_projection");
+    suite.expect(fresh.nShardGroups == 1 && fresh.nTargetBase == 3u,
+        "current_nametag_keeps_one_group_of_three_local_replicas");
 
     fresh.requestDeferredStatefulShardGrowth();
     fresh.requestDeferredStatefulTopologyTarget(4, 768, 96);
@@ -2600,17 +2540,10 @@ static void testProtectedCousinServiceDefinitions(TestSuite& suite)
   const bool group1Built = build(group1, group1Definitions);
   const auto group0Advertisements = materialize(group0Definitions);
   const auto group1Advertisements = materialize(group1Definitions);
-  SwitchboardWormholeDesiredState group0Desired = {};
-  SwitchboardWormholeDesiredState group1Desired = {};
-  const bool group0Protected = group0Built && prodigyBuildCousinWormholeDesiredState(
-      plan.wormholes, true, group0.cousin, group0Advertisements, group0Desired);
-  const bool group1Protected = group1Built && prodigyBuildCousinWormholeDesiredState(
-      plan.wormholes, true, group1.cousin, group1Advertisements, group1Desired);
-  suite.expect(group0Protected && prodigyWormholeRequiresPairAdmission(group0Desired, 9443, IPPROTO_TCP),
-               "protected_cousin_service_definitions_group0_preserves_pair_admission");
-  suite.expect(group1Protected && prodigyWormholeRequiresPairAdmission(group1Desired, 9443, IPPROTO_TCP),
-               "protected_cousin_service_definitions_group1_materializes_pair_admission");
-  suite.expect(group1Advertisements.contains(group1.cousin) &&
+  suite.expect(group0Built && group0Advertisements.contains(group0.cousin) &&
+                   group0Advertisements.at(group0.cousin).port == 9443,
+               "protected_cousin_service_definitions_group0_keeps_explicit_template");
+  suite.expect(group1Built && group1Advertisements.contains(group1.cousin) &&
                    group1Advertisements.at(group1.cousin).port == 9443 &&
                    group1Advertisements.at(group1.cousin).startAt == ContainerState::scheduled &&
                    group1Advertisements.at(group1.cousin).userCapacity.maximum == 37 &&
@@ -3911,52 +3844,6 @@ static void testRootfsHostMountTargets(TestSuite& suite)
         "rootfs_host_mount_targets_prepare_creates_standard_device_nodes");
     suite.expect(!std::filesystem::exists(artifactRootPath / "rootfs" / "dev" / "net" / "tun"),
         "rootfs_ordinary_container_has_no_tun_target");
-    int gatewayTestPair[2] = {-1, -1};
-    const bool socketPairReady = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, gatewayTestPair) == 0;
-    suite.expect(socketPairReady, "gateway_readiness_descriptor_fixture_created");
-    if (socketPairReady)
-    {
-      const bool secured = ::fchmod(gatewayTestPair[0], 0600) == 0;
-      suite.expect(secured && Container::gatewayReadinessSocketFDValid(gatewayTestPair[0], getuid(), getgid()),
-          "gateway_readiness_descriptor_accepts_exact_socket_owner");
-      suite.expect(!Container::gatewayReadinessSocketFDValid(gatewayTestPair[0], uid_t(getuid() + 1), getgid()) &&
-          !Container::gatewayReadinessSocketFDValid(-1, getuid(), getgid()),
-          "gateway_readiness_descriptor_rejects_wrong_owner_and_missing_fd");
-      ::close(gatewayTestPair[0]); ::close(gatewayTestPair[1]);
-    }
-    suite.expect(Container::gatewayReadinessPeerIDsMatch(16514820, uid_t(16514820), gid_t(16514820)),
-        "gateway_readiness_accepts_mapped_root_ids");
-    suite.expect(!Container::gatewayReadinessPeerIDsMatch(16514820, uid_t(0), gid_t(0)) &&
-        !Container::gatewayReadinessPeerIDsMatch(16514820, uid_t(16514820), gid_t(1)),
-        "gateway_readiness_rejects_other_peer_ids");
-    container.plan.uuid = 123;
-    container.plan.system.gatewayLaunchToken = "0123456789abcdef0123456789abcdef"_ctv;
-    String gatewayDirectory = {};
-    suite.expect(Container::gatewayReadinessDirectoryPath(container.plan.uuid, gatewayDirectory) &&
-        gatewayDirectory.equal("/run/prodigy/containers/123"_ctv),
-        "gateway_readiness_directory_is_fixed_below_container_runtime_root");
-    String gatewaySocket = {};
-    suite.expect(Container::gatewayReadinessSocketPath(container.plan.uuid, container.plan.system.gatewayLaunchToken, gatewaySocket) &&
-        gatewaySocket.equal("/run/prodigy/containers/123/masque-gateway-ready.soc"_ctv),
-        "gateway_readiness_socket_uses_fixed_control_name");
-    suite.expect(!Container::gatewayReadinessDirectoryFDValid(-1),
-        "gateway_readiness_directory_rejects_missing_descriptor");
-    container.plan.system.gatewayReadinessSocket = gatewaySocket;
-    String selectedSocket = {};
-    suite.expect(!container.gatewayReadinessMountPath(selectedSocket), "ordinary_container_has_no_gateway_socket_mount");
-    container.plan.system.kind = SystemContainerKind::crossClusterMasqueGateway;
-    suite.expect(container.gatewayReadinessMountPath(selectedSocket) && selectedSocket == gatewaySocket,
-        "gateway_socket_mount_selects_exact_authority_path");
-    String selectedDirectory = {};
-    suite.expect(container.gatewayReadinessMountDirectoryPath(selectedDirectory) && selectedDirectory == gatewayDirectory,
-        "gateway_directory_mount_selects_exact_runtime_directory");
-    container.plan.system.gatewayReadinessSocket.assign("/tmp/other.soc"_ctv);
-    suite.expect(!container.gatewayReadinessMountPath(selectedSocket), "gateway_socket_mount_rejects_mismatched_path");
-    container.plan.system.gatewayReadinessSocket = gatewaySocket;
-    failure.clear();
-    suite.expect(ContainerManager::debugPrepareContainerRootFSMountTargets(&container, &failure) &&
-        std::filesystem::exists(artifactRootPath / "rootfs" / "dev" / "net" / "tun"),
-        "rootfs_gateway_prepares_tun_mount_target");
     struct stat etcStat = {};
     struct stat resolvStat = {};
     int etcStatResult = ::stat((artifactRootPath / "rootfs" / "etc").c_str(), &etcStat);
@@ -3977,250 +3864,6 @@ static void testRootfsHostMountTargets(TestSuite& suite)
         std::filesystem::exists(artifactRootPath / "rootfs" / "var" / "cache" / "ca-certs") == false,
         "rootfs_host_mount_targets_prepare_does_not_create_host_ca_cache_target");
   }
-}
-
-static void testGatewayRecoveryTokenRecord(TestSuite& suite)
-{
-  TemporaryDirectory root;
-  suite.expect(root.create(), "gateway_recovery_record_fixture_created");
-  if (root.path.size() == 0 || getuid() != 0) return;
-  ContainerPlan plan = {}; plan.uuid = 99123; plan.system.kind = SystemContainerKind::crossClusterMasqueGateway;
-  plan.system.gatewayPairUUID = 1; plan.system.gatewayLocalClusterUUID = 2; plan.system.gatewayLocalMachineUUID = 3;
-  plan.system.gatewayKeyEpoch = 4; plan.system.gatewayAuthorityGeneration = 5; plan.system.gatewayGeneration = 6;
-  String token = "0123456789abcdef0123456789abcdef"_ctv, observed = {};
-  String recoverySocket = {};
-  suite.expect(ContainerManagerGatewayRecoveryTestAccess::socketPath(plan.uuid, recoverySocket),
-               "gateway_recovery_socket_path_derived_from_container_uuid");
-  plan.system.gatewayRecoverySocket = recoverySocket;
-  plan.system.gatewayRecoveryToken = token;
-  Vector<String> environment = {};
-  suite.expect(ContainerManagerGatewayRecoveryTestAccess::appendEnvironment(plan.system, environment) &&
-                   environment.size() == 2 &&
-                   environment[0] == "PRODIGY_MASQUE_RECOVERY_SOCKET=/run/prodigy/containers/99123/masque-gateway-recovery.soc"_ctv &&
-                   environment[1] == "PRODIGY_MASQUE_RECOVERY_TOKEN=0123456789abcdef0123456789abcdef"_ctv,
-               "gateway_recovery_environment_has_exact_key_values");
-  const std::filesystem::path directory = filesystemPathFromString(root.path) / "99123";
-  suite.expect(createDirectoryFixture(directory) && chmod(directory.c_str(), 0711) == 0,
-               "gateway_recovery_record_fixture_directory_secure");
-  int rootFD = open(root.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-  suite.expect(ContainerManagerGatewayRecoveryTestAccess::tokenValid(token) &&
-               !ContainerManagerGatewayRecoveryTestAccess::tokenValid("0123456789abcdef0123456789abcdeg"_ctv),
-               "gateway_recovery_token_is_exact_lowercase_hex");
-  String generated = {}; ContainerManagerGatewayRecoveryTestAccess::generateToken(generated);
-  suite.expect(generated.size() == 32 && ContainerManagerGatewayRecoveryTestAccess::tokenValid(generated),
-               "gateway_recovery_token_generation_is_exact_lowercase_hex");
-  plan.system.gatewayRecoverySocket = "/run/prodigy/containers/99123/masque-gateway-recovery.soc"_ctv;
-  plan.system.gatewayRecoveryToken = token;
-  Brain::normalizeCrossClusterMasqueGatewayPlan(plan);
-  suite.expect(plan.system.gatewayRecoverySocket.size() == 0 && plan.system.gatewayRecoveryToken.size() == 0,
-               "gateway_recovery_fields_are_scrubbed_by_brain_normalization");
-  plan.system.kind = SystemContainerKind::crossClusterMasqueGateway;
-  plan.system.gatewayPairUUID = 1; plan.system.gatewayLocalClusterUUID = 2; plan.system.gatewayLocalMachineUUID = 3;
-  plan.system.gatewayKeyEpoch = 4; plan.system.gatewayAuthorityGeneration = 5; plan.system.gatewayGeneration = 6;
-  suite.expect(rootFD >= 0 && ContainerManagerGatewayRecoveryTestAccess::writeRecordAt(rootFD, plan, token) &&
-               ContainerManagerGatewayRecoveryTestAccess::readRecordAt(rootFD, plan, observed) && observed == token,
-               "gateway_recovery_record_exact_roundtrip");
-  plan.system.gatewayTunnelInterface = "mgw0"_ctv;
-  Vector<BrainReplicatedContainerRuntimeState> runtimes = {};
-  const auto matchesGateway = [&](const String& name) {
-    return ProdigyGatewayRecovery::matchesRetainedGatewayAt(rootFD, name, plan.system, runtimes);
-  };
-  suite.expect(matchesGateway("99123"_ctv) && !matchesGateway("099123"_ctv),
-               "recovery_census_identifies_exact_gateway_cgroup");
-  ++plan.system.gatewayAuthorityGeneration;
-  suite.expect(!matchesGateway("99123"_ctv), "recovery_census_rejects_stale_gateway_generation");
-  --plan.system.gatewayAuthorityGeneration;
-  BrainReplicatedContainerRuntimeState application = {};
-  application.plan.uuid = plan.uuid;
-  application.plan.config.applicationID = 1;
-  application.machineUUID = plan.system.gatewayLocalMachineUUID;
-  runtimes.push_back(application);
-  suite.expect(!matchesGateway("99123"_ctv), "recovery_census_preserves_application_with_colliding_uuid");
-  struct stat record = {};
-  suite.expect(stat((directory / "masque-gateway-recovery.v1").c_str(), &record) == 0 && record.st_uid == 0 &&
-               (record.st_mode & 07777) == 0600, "gateway_recovery_record_root_0600");
-  suite.expect(ContainerManagerGatewayRecoveryTestAccess::writeRecordAt(rootFD, plan, token),
-               "gateway_recovery_record_exact_existing_is_idempotent");
-  String conflict = "fedcba9876543210fedcba9876543210"_ctv;
-  suite.expect(!ContainerManagerGatewayRecoveryTestAccess::writeRecordAt(rootFD, plan, conflict) &&
-               ContainerManagerGatewayRecoveryTestAccess::readRecordAt(rootFD, plan, observed) && observed == token,
-               "gateway_recovery_record_conflict_fails_closed_without_overwrite");
-  for (uint8_t field = 0; field < 7; ++field)
-  {
-    ContainerPlan mismatch = plan;
-    if (field == 0) mismatch.uuid++;
-    if (field == 1) mismatch.system.gatewayPairUUID++;
-    if (field == 2) mismatch.system.gatewayLocalClusterUUID++;
-    if (field == 3) mismatch.system.gatewayLocalMachineUUID++;
-    if (field == 4) mismatch.system.gatewayKeyEpoch++;
-    if (field == 5) mismatch.system.gatewayAuthorityGeneration++;
-    if (field == 6) mismatch.system.gatewayGeneration++;
-    suite.expect(!ContainerManagerGatewayRecoveryTestAccess::readRecordAt(rootFD, mismatch, observed),
-                 "gateway_recovery_record_tuple_mismatch_rejected");
-  }
-  int recordFD = openat(rootFD, "99123/masque-gateway-recovery.v1", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-  ContainerManagerGatewayRecoveryTestAccess::RecoveryRecord raw = {};
-  suite.expect(recordFD >= 0 && read(recordFD, &raw, sizeof(raw)) == ssize_t(sizeof(raw)),
-               "gateway_recovery_record_raw_fixture_opened");
-  bool reservedZero = true;
-  for (uint8_t value : raw.reserved) reservedZero = reservedZero && value == 0;
-  suite.expect(sizeof(raw) == 128 && raw.version == 1 && reservedZero &&
-                   raw.containerUUID[13] == 0x01 && raw.containerUUID[14] == 0x83 &&
-                   raw.containerUUID[15] == 0x33 && raw.pairUUID[15] == 1 &&
-                   raw.localClusterUUID[15] == 2 && raw.localMachineUUID[15] == 3 &&
-                   raw.keyEpoch[7] == 4 && raw.authorityGeneration[7] == 5 &&
-                   raw.gatewayGeneration[7] == 6 && memcmp(raw.token, token.data(), 32) == 0,
-               "gateway_recovery_record_has_fixed_versioned_big_endian_bytes");
-  if (recordFD >= 0)
-  {
-    raw.version = 2;
-    suite.expect(pwrite(recordFD, &raw, sizeof(raw), 0) == ssize_t(sizeof(raw)) &&
-                     !ContainerManagerGatewayRecoveryTestAccess::readRecordAt(rootFD, plan, observed),
-                 "gateway_recovery_record_version_rejected");
-    close(recordFD);
-  }
-  unlinkat(rootFD, "99123/masque-gateway-recovery.v1", 0);
-  suite.expect(ContainerManagerGatewayRecoveryTestAccess::writeRecordAt(rootFD, plan, token),
-               "gateway_recovery_record_recreated_after_fixture_corruption");
-  recordFD = openat(rootFD, "99123/masque-gateway-recovery.v1", O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW);
-  suite.expect(recordFD >= 0 && write(recordFD, "x", 1) == 1, "gateway_recovery_record_trailing_fixture_written");
-  if (recordFD >= 0) close(recordFD);
-  suite.expect(!ContainerManagerGatewayRecoveryTestAccess::readRecordAt(rootFD, plan, observed),
-               "gateway_recovery_record_trailing_data_rejected");
-  unlinkat(rootFD, "99123/masque-gateway-recovery.v1", 0);
-  suite.expect(symlinkat("not-a-record", rootFD, "99123/masque-gateway-recovery.v1") == 0 &&
-                   !ContainerManagerGatewayRecoveryTestAccess::readRecordAt(rootFD, plan, observed) &&
-                   !ContainerManagerGatewayRecoveryTestAccess::writeRecordAt(rootFD, plan, token),
-               "gateway_recovery_record_symlink_rejected_without_mutation");
-  struct stat link = {};
-  suite.expect(fstatat(rootFD, "99123/masque-gateway-recovery.v1", &link, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(link.st_mode),
-               "gateway_recovery_record_symlink_target_preserved");
-  if (rootFD >= 0) close(rootFD);
-}
-
-// Opt-in only: this exercises a private user and mount namespace on a
-// verified disposable guest; it does not touch host networking or services.
-static void testGatewaySocketNamespace(TestSuite& suite)
-{
-  constexpr uid_t mappedID = 16514820;
-  char sourceTemplate[] = "/tmp/prodigy-gateway-source-XXXXXX";
-  char rootTemplate[] = "/tmp/prodigy-gateway-root-XXXXXX";
-  char *sourceDirectory = mkdtemp(sourceTemplate);
-  char *rootDirectory = mkdtemp(rootTemplate);
-  if (!sourceDirectory || !rootDirectory) { suite.expect(false, "gateway_namespace_fixture_directories"); return; }
-  std::string source = std::string(sourceDirectory) + "/masque-gateway-ready.soc";
-  int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  sockaddr_un address = {}; address.sun_family = AF_UNIX;
-  if (source.size() >= sizeof(address.sun_path)) { suite.expect(false, "gateway_namespace_fixture_path"); return; }
-  memcpy(address.sun_path, source.c_str(), source.size() + 1);
-  int sync[2] = {-1, -1};
-  bool setup = listener >= 0 && bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 &&
-      chown(source.c_str(), mappedID, mappedID) == 0 && chmod(source.c_str(), 0600) == 0 && listen(listener, 1) == 0 &&
-      chown(sourceDirectory, 0, 0) == 0 && chmod(sourceDirectory, 0711) == 0 &&
-      chown(rootDirectory, mappedID, mappedID) == 0 && socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sync) == 0;
-  if (!setup) { suite.expect(false, "gateway_namespace_fixture_setup"); if (listener >= 0) close(listener); unlink(source.c_str()); rmdir(sourceDirectory); rmdir(rootDirectory); return; }
-  pid_t child = fork();
-  if (child == 0)
-  {
-    alarm(15); close(sync[0]); close(listener);
-    if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0 || write(sync[1], "U", 1) != 1) _exit(10);
-    char ready = 0; iovec io = {&ready, 1}; alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
-    msghdr msg = {}; msg.msg_iov = &io; msg.msg_iovlen = 1; msg.msg_control = control; msg.msg_controllen = sizeof(control);
-    if (recvmsg(sync[1], &msg, MSG_CMSG_CLOEXEC) != 1 || ready != 'G' || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) _exit(11);
-    cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); int socketFD = -1;
-    if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
-        cmsg->cmsg_len != CMSG_LEN(sizeof(int)) || CMSG_NXTHDR(&msg, cmsg)) _exit(12);
-    memcpy(&socketFD, CMSG_DATA(cmsg), sizeof(socketFD));
-    if (setresgid(0, 0, 0) || setresuid(0, 0, 0) ||
-        !Container::gatewayReadinessDirectoryMountFDValid(socketFD)) _exit(13);
-    if (mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) _exit(15);
-    Container container; container.plan.uuid = 123;
-    container.plan.system.kind = SystemContainerKind::crossClusterMasqueGateway;
-    container.plan.system.gatewayLaunchToken = "0123456789abcdef0123456789abcdef"_ctv;
-    if (!Container::gatewayReadinessSocketPath(container.plan.uuid, container.plan.system.gatewayLaunchToken,
-                                              container.plan.system.gatewayReadinessSocket)) _exit(16);
-    String root = {}; root.assign(rootDirectory); String failure = {};
-    if (!ContainerManager::debugMountGatewayReadinessDirectory(&container, root, socketFD, &failure)) {
-      std::fprintf(stderr, "gateway namespace mount failure: %s errno=%d\n", failure.c_str(), errno); _exit(17);
-    }
-    close(socketFD);
-    std::string target = std::string(rootDirectory) + container.plan.system.gatewayReadinessSocket.c_str();
-    struct stat first = {};
-    if (stat(target.c_str(), &first) != 0 || !S_ISSOCK(first.st_mode)) _exit(18);
-    if (unlink(target.c_str()) == 0) _exit(19);
-    int client = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    sockaddr_un targetAddress = {}; targetAddress.sun_family = AF_UNIX;
-    if (target.size() >= sizeof(targetAddress.sun_path)) _exit(20);
-    memcpy(targetAddress.sun_path, target.c_str(), target.size() + 1);
-    if (client < 0 || connect(client, reinterpret_cast<sockaddr *>(&targetAddress), sizeof(targetAddress)) != 0 || write(client, "R", 1) != 1) _exit(21);
-    close(client);
-    if (write(sync[1], "P", 1) != 1 || read(sync[1], &ready, 1) != 1 || ready != 'N') _exit(22);
-    struct stat replacement = {};
-    if (stat(target.c_str(), &replacement) != 0 || !S_ISSOCK(replacement.st_mode) || replacement.st_ino == first.st_ino) _exit(23);
-    client = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (client < 0 || connect(client, reinterpret_cast<sockaddr *>(&targetAddress), sizeof(targetAddress)) != 0 || write(client, "S", 1) != 1) _exit(24);
-    close(client); close(sync[1]); _exit(0);
-  }
-  close(sync[1]);
-  bool parentOK = child > 0;
-  char signalByte = 0;
-  if (parentOK) parentOK = read(sync[0], &signalByte, 1) == 1 && signalByte == 'U';
-  auto writeMap = [&](const char *name, const char *value) {
-    char path[128]; snprintf(path, sizeof(path), "/proc/%ld/%s", long(child), name);
-    int fd = open(path, O_WRONLY | O_CLOEXEC); if (fd < 0) return false;
-    const size_t length = strlen(value); bool ok = write(fd, value, length) == ssize_t(length); close(fd); return ok;
-  };
-  if (parentOK) parentOK = writeMap("setgroups", "deny") && writeMap("uid_map", "0 16514820 1\n") && writeMap("gid_map", "0 16514820 1\n");
-  int sourceFD = parentOK ? open(sourceDirectory, O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW) : -1;
-  if (sourceFD < 0) parentOK = false;
-  if (parentOK)
-  {
-    int mountFD = Container::gatewayReadinessDetachedMount(sourceFD);
-    close(sourceFD); sourceFD = mountFD;
-    if (sourceFD < 0) { std::fprintf(stderr, "gateway namespace open_tree/mount_setattr failed errno=%d\n", errno); parentOK = false; }
-  }
-  if (parentOK)
-  {
-    char byte = 'G'; iovec io = {&byte, 1}; alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
-    msghdr msg = {}; msg.msg_iov = &io; msg.msg_iovlen = 1; msg.msg_control = control; msg.msg_controllen = sizeof(control);
-    cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg->cmsg_level = SOL_SOCKET; cmsg->cmsg_type = SCM_RIGHTS; cmsg->cmsg_len = CMSG_LEN(sizeof(int));
-    memcpy(CMSG_DATA(cmsg), &sourceFD, sizeof(sourceFD)); parentOK = sendmsg(sync[0], &msg, 0) == 1;
-  }
-  if (sourceFD >= 0) close(sourceFD);
-  if (!parentOK && child > 0) kill(child, SIGKILL);
-  if (parentOK)
-  {
-    pollfd pfd = {listener, POLLIN, 0};
-    if (poll(&pfd, 1, 10000) != 1) parentOK = false;
-    else { int accepted = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC); char byte = 0; parentOK = accepted >= 0 && read(accepted, &byte, 1) == 1 && byte == 'R'; if (accepted >= 0) close(accepted); }
-  }
-  if (parentOK)
-  {
-    char replace = 0;
-    parentOK = read(sync[0], &replace, 1) == 1 && replace == 'P';
-  }
-  if (parentOK)
-  {
-    close(listener); listener = -1;
-    parentOK = unlink(source.c_str()) == 0;
-    listener = parentOK ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
-    parentOK = listener >= 0 && bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 &&
-        chown(source.c_str(), mappedID, mappedID) == 0 && chmod(source.c_str(), 0600) == 0 && listen(listener, 1) == 0;
-  }
-  if (parentOK) parentOK = write(sync[0], "N", 1) == 1;
-  if (parentOK)
-  {
-    pollfd pfd = {listener, POLLIN, 0};
-    if (poll(&pfd, 1, 10000) != 1) parentOK = false;
-    else { int accepted = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC); char byte = 0; parentOK = accepted >= 0 && read(accepted, &byte, 1) == 1 && byte == 'S'; if (accepted >= 0) close(accepted); }
-  }
-  int status = 0; if (child > 0) waitpid(child, &status, 0);
-  close(sync[0]);
-  if (!parentOK || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
-    std::fprintf(stderr, "gateway namespace test parent=%d childStatus=%d\n", int(parentOK), status);
-  suite.expect(parentOK && WIFEXITED(status) && WEXITSTATUS(status) == 0, "gateway_namespace_fd_bind_and_connect");
-  if (listener >= 0) close(listener); unlink(source.c_str()); rmdir(sourceDirectory);
-  std::error_code cleanupError; std::filesystem::remove_all(rootDirectory, cleanupError);
 }
 
 static void testStatefulInplaceCapacity(TestSuite& suite)
@@ -4696,22 +4339,22 @@ static void testCurrentApp6PairingRecovery(TestSuite& suite)
         "app6_live_replacement_withdraws_old_secret_before_selecting_one_compatible_advertiser");
   }
   Vector<Event> events;
-  Mesh remoteTruth;
+  Mesh truthWithoutAdvertiser;
   Node app6;
   app6.applicationID = MeshRegistry::Nametag::applicationID;
   app6.events = &events;
   app6.currentClient = MeshRegistry::Truth::clients;
   app6.subscriptions.emplace(app6.currentClient, Subscription(app6.currentClient, ContainerState::scheduled,
       ContainerState::destroying, SubscriptionNature::any));
-  remoteTruth.logSubscription(&app6, app6.currentClient, SubscriptionNature::any, true);
-  remoteTruth.unifyPairingHalves();
+  truthWithoutAdvertiser.logSubscription(&app6, app6.currentClient, SubscriptionNature::any, true);
+  truthWithoutAdvertiser.unifyPairingHalves();
   suite.expect(events.empty() && app6.subscribedTo.countEntriesFor(MeshServices::constrainPrefixToGroup(app6.currentClient, 0)) == 0,
-      "remote_truth_site_without_a_local_advertiser_manufactures_no_mesh_pairing");
+      "truth_subscription_without_a_local_advertiser_manufactures_no_mesh_pairing");
 }
 
 static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
 {
-  class RemoteOnlyMeshNode final : public MeshNode {
+  class ExactSeedMeshNode final : public MeshNode {
   public:
     uint32_t subscriptionActivations = 0;
     void advertisementPairing(uint128_t, uint128_t, uint64_t, uint16_t, bool) override {}
@@ -4741,7 +4384,8 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
       prodigyPopulateDefaultStatefulTopology(context.topology, group, plan.config);
       context.topology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
       auto& bootstrap = context.topology.allMastersSeedBootstrap;
-      bootstrap.sourceClusterUUID = 11;
+      // A member seed bootstrap is always local: source and target are this cluster.
+      bootstrap.sourceClusterUUID = 12;
       bootstrap.targetClusterUUID = 12;
       bootstrap.targetDeploymentID = plan.config.deploymentID();
       bootstrap.qualificationRunUUID = bootstrap.successorOperationUUID = 13;
@@ -4749,6 +4393,11 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
       bootstrap.expectedSeedGeneration = 1;
       suite.expect(prodigyStatefulTopologyIsAllMastersSeedBootstrap(context.topology),
                    "bootstrap_seeding_fixture_has_valid_bound_scope");
+      bootstrap.sourceClusterUUID = 11;
+      suite.expect(!prodigyStatefulTopologyIsAllMastersSeedBootstrap(context.topology) &&
+                       !prodigyStatefulTopologyIsLocalMemberSeedBootstrap(context.topology),
+                   "bootstrap_rejects_retired_cross_cluster_binding");
+      bootstrap.sourceClusterUUID = bootstrap.targetClusterUUID;
       auto verify = [&](uint32_t expected, SubscriptionNature expectedNature) {
         ProdigyContainerServiceDefinitions definitions;
         const bool built = prodigyBuildContainerServiceDefinitions(plan, context, definitions);
@@ -4782,10 +4431,6 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
                      siblingAdvertisement != definitions.advertisements.end() &&
                      siblingAdvertisement->startAt == expectedSiblingStart,
                      "bootstrap_local_member_holds_sibling_pairings_until_healthy");
-        ProdigyLocalCousinServicePermission permission;
-        permission.protocolVersion = ProdigyLocalCousinServicePermission::purposeVersion;
-        permission.purpose = ProdigyCousinServicePurpose::seeding;
-        permission.localHalf = CousinRouteHalf::source;
         suite.expect(built && count == expected,
                      "bootstrap_seeding_has_exactly_one_required_subscription");
         suite.expect(expected == 0 || (seeding != nullptr && seeding->nature == expectedNature &&
@@ -4802,21 +4447,8 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
                        "startup_flags_partial_stateful_roles_fail_closed");
           startup.statefulMeshRoles = context.roles;
         }
-        suite.expect(prodigyCousinSourceSubscriptionMatches(permission, context.roles.seeding,
-                         subscriptions, ContainerState::healthy) == (expected == 1),
-                     "bootstrap_seeding_subscription_allows_owner_session_after_readiness");
         if (expected == 1 && expectedNature == SubscriptionNature::none) {
-          suite.expect(prodigyCousinSourceSubscriptionMatches(permission, context.roles.seeding,
-                           subscriptions, ContainerState::scheduled),
-                       "bootstrap_remote_only_subscription_is_active_while_scheduled");
-          suite.expect(!prodigyCousinSourceSubscriptionMatches(permission, context.roles.seeding + 1,
-                           subscriptions, ContainerState::healthy),
-                       "bootstrap_remote_only_subscription_rejects_wrong_service");
-          bytell_hash_map<uint64_t, Subscription> absent;
-          suite.expect(!prodigyCousinSourceSubscriptionMatches(permission, context.roles.seeding,
-                           absent, ContainerState::healthy),
-                       "bootstrap_remote_only_subscription_rejects_absent_service");
-          RemoteOnlyMeshNode advertiser, subscriber;
+          ExactSeedMeshNode advertiser, subscriber;
           advertiser.applicationID = subscriber.applicationID = applicationID;
           advertiser.meshAddress = 101; subscriber.meshAddress = 102;
           advertiser.remainingSubscriberCapacity = subscriber.remainingSubscriberCapacity = 1;
@@ -4824,18 +4456,17 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
           mesh.subscribe(context.roles.seeding, &subscriber, SubscriptionNature::none, false);
           mesh.advertise(context.roles.seeding, &advertiser, 1111, false);
           suite.expect(subscriber.subscriptionActivations == 0,
-                       "bootstrap_remote_only_subscription_does_not_create_local_mesh_pairing");
+                       "bootstrap_exact_seed_subscription_does_not_create_automatic_mesh_pairing");
         }
       };
+      // A local member holds its one seed subscription for the exact pair in
+      // every data strategy.
       verify(1, SubscriptionNature::none);
       context.seedingAlways = true;
-      verify(1, SubscriptionNature::all);
-      bootstrap.sourceClusterUUID = bootstrap.targetClusterUUID;
       verify(1, SubscriptionNature::none);
-      bootstrap.sourceClusterUUID = 11;
       context.seedingAlways = false;
       context.dataStrategy = DataStrategy::seeding;
-      verify(1, SubscriptionNature::all);
+      verify(1, SubscriptionNature::none);
       context.topology.servingMode = StatefulTopologyServingMode::serve;
       context.dataStrategy = DataStrategy::genesis;
       verify(0, SubscriptionNature::none);
@@ -5073,77 +4704,6 @@ static void testBoundedFailureReport(TestSuite& suite)
   const std::string_view displayedView(reinterpret_cast<const char *>(displayed.data()), displayed.size());
   suite.expect(displayedView.find("crash-report-head") != std::string_view::npos,
                "failure_summary_display_preserves_human_report");
-}
-
-static void testGlobalSingleWriterPlacementShardInvariant(TestSuite& suite, uint16_t applicationID)
-{
-  // Reconciliation may have to return through incomplete() before a local
-  // machine is eligible. That path must still initialize the launch-plan
-  // shard invariant consumed by Truth peer admission.
-  ScopedFreshRing ring;
-  TestBrain brain = {};
-  BrainBase *savedBrain = thisBrain;
-  thisBrain = &brain;
-  brain.brainConfig.clusterUUID = 17;
-  ApplicationDeployment deployment = {};
-  seedCommonPlan(deployment, true);
-  deployment.plan.config.applicationID = applicationID;
-  deployment.plan.config.type = ApplicationType::stateful;
-  deployment.plan.stateful.writerMode = StatefulWriterMode::globalSingleWriter;
-  deployment.plan.stateful.neverShard = true;
-  deployment.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 1);
-  deployment.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 11);
-  deployment.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 3);
-  deployment.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 4);
-  deployment.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 5);
-  deployment.nShardGroups = 0;
-  GlobalSingleWriterMembershipProjection group = {};
-  group.protocolVersion = 1; group.membershipUUID = 15; group.operationUUID = 16;
-  group.localClusterUUID = brain.brainConfig.clusterUUID;
-  group.deploymentID = deployment.plan.config.deploymentID(); group.generation = 1;
-  group.expectedCommittedConfigIndex = 22;
-  group.expectedCommittedConfigSHA256.assign("1111111111111111111111111111111111111111111111111111111111111111"_ctv);
-  group.genesisMemberIDs = {1, 2, 3}; group.highestAllocatedMemberID = 3;
-  for (int memberID = 1; memberID <= 3; ++memberID)
-  {
-    GlobalSingleWriterMember member = {};
-    member.memberID = memberID; member.clusterUUID = group.localClusterUUID;
-    member.containerUUID = 100 + memberID; member.privateIPv6 = IPAddress(uint128_t(memberID));
-    group.members.push_back(member);
-  }
-  suite.expect(prodigyGlobalSingleWriterMembershipProjectionValid(group) &&
-                   deployment.reconcileGlobalSingleWriterPlacement(group) == false && deployment.nShardGroups == 1,
-               "global_single_writer_reconcile_incomplete_path_initializes_one_shard_before_scheduler_launch");
-  suite.expect(deployment.nTarget() == 3,
-               "global_single_writer_reconcile_reports_all_three_local_voters_before_launch");
-  group.members[1].clusterUUID = 18;
-  group.members[2].clusterUUID = 19;
-  suite.expect(!deployment.reconcileGlobalSingleWriterPlacement(group) && deployment.nTarget() == 1,
-               "global_single_writer_reconcile_reports_only_local_projected_members");
-  GlobalSingleWriterMember learner = {};
-  learner.memberID = 4; learner.clusterUUID = group.localClusterUUID;
-  learner.containerUUID = 104; learner.privateIPv6 = IPAddress(uint128_t(4));
-  learner.role = GlobalSingleWriterMemberRole::learner;
-  group.members.push_back(learner);
-  group.highestAllocatedMemberID = 4; group.replacementPending = true;
-  suite.expect(!deployment.reconcileGlobalSingleWriterPlacement(group) && deployment.nTarget() == 2,
-               "global_single_writer_reconcile_counts_learner_before_its_session_admission");
-  group.members.erase(group.members.begin());
-  group.retiredMemberIDs.push_back(1);
-  suite.expect(!deployment.reconcileGlobalSingleWriterPlacement(group) && deployment.nTarget() == 1,
-               "global_single_writer_reconcile_excludes_retired_local_member_from_target");
-  group.members.back().clusterUUID = 18;
-  suite.expect(deployment.reconcileGlobalSingleWriterPlacement(group) && deployment.nTarget() == 0,
-               "global_single_writer_reconcile_retired_only_site_has_no_local_target");
-  ContainerView replay = {};
-  replay.uuid = 101;
-  const auto missingMembershipPlan = replay.generatePlan(deployment.plan, 1);
-  suite.expect(missingMembershipPlan.globalSingleWriterMembership.protocolVersion != 0 &&
-      !prodigyGlobalSingleWriterContainerPlanValid(missingMembershipPlan),
-      "global_replay_without_membership_cannot_fall_back_to_local_writer");
-  deployment.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  suite.expect(!deployment.reconcileGlobalSingleWriterPlacement(group), "global_reconcile_requires_explicit_plan_opt_in");
-  thisBrain = savedBrain;
 }
 
 static void testStatefulShardHandoffGraceSafety(TestSuite& suite)
@@ -5952,13 +5512,6 @@ int main(void)
     dprintf(STDOUT_FILENO, "hot_retained_planner passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (selector != nullptr && std::strcmp(selector, "truth-placement") == 0)
-  {
-    for (uint16_t app : {uint16_t(10), uint16_t(42)}) testGlobalSingleWriterPlacementShardInvariant(suite, app);
-    dprintf(STDOUT_FILENO, "truth_placement passed=%d failed=%d\n", suite.passed, suite.failed);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (selector == nullptr) for (uint16_t app : {uint16_t(10), uint16_t(42)}) testGlobalSingleWriterPlacementShardInvariant(suite, app);
   if (selector != nullptr && std::strcmp(selector, "storage-parent-traversal") == 0)
   {
     testStorageParentTraversal(suite);
@@ -6022,19 +5575,9 @@ int main(void)
     testFreshStatefulFloor(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (std::getenv("PRODIGY_TEST_GATEWAY_SOCKET_NAMESPACE_ONLY") != nullptr)
-  {
-    testGatewaySocketNamespace(suite);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (std::getenv("PRODIGY_TEST_GATEWAY_MOUNT_TARGET_ONLY") != nullptr)
+  if (std::getenv("PRODIGY_TEST_ROOTFS_MOUNT_TARGET_ONLY") != nullptr)
   {
     testRootfsHostMountTargets(suite);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (std::getenv("PRODIGY_TEST_GATEWAY_RECOVERY_TOKEN_ONLY") != nullptr)
-  {
-    testGatewayRecoveryTokenRecord(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (std::getenv("PRODIGY_TEST_PENDING_CREATE_MARKER_ONLY") != nullptr)

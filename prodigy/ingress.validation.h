@@ -1,9 +1,12 @@
 #include <networking/includes.h>
 #include <services/prodigy.h>
-#include <prodigy/cousin.session.h>
 #include <prodigy/types.h>
 #include <prodigy/wire.h>
 #include <prodigy/sha256.digest.h>
+
+// Bound on the serialized stateful-store control envelopes (receipts, proof
+// recovery and the Nametag source baseline) relayed over control streams.
+constexpr inline uint32_t ProdigyStatefulControlEnvelopeMaximumBytes = 16384;
 
 #pragma once
 
@@ -277,10 +280,6 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
 
   switch (MothershipTopic(rawTopic))
   {
-    case MothershipTopic::commitGlobalSingleWriterMembership:
-    case MothershipTopic::globalSingleWriterPlacement:
-    case MothershipTopic::globalSingleWriterControl:
-      return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
     case MothershipTopic::statefulDataAuthority:
       return consumeVariableBounded(cursor, terminal, 2 * 1024 * 1024) &&
              (cursor == terminal || consumeVariable(cursor, terminal)) && cursor == terminal;
@@ -293,8 +292,6 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
     case MothershipTopic::applyNametagAllMastersSeedAuthority:
       return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
-    case MothershipTopic::crossClusterPathFault:
-      return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case MothershipTopic::configure:
     case MothershipTopic::upsertMachineSchemas:
     case MothershipTopic::deltaMachineBudget:
@@ -393,38 +390,42 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::reserved40:
     // Retired three-site Nametag qualification matrix.
     case MothershipTopic::reserved63:
+    // Retired cluster-pair enrollment, revocation and epoch rotation.
+    case MothershipTopic::reserved41:
+    case MothershipTopic::reserved42:
+    case MothershipTopic::reserved43:
+    case MothershipTopic::reserved44:
+    case MothershipTopic::reserved45:
+    case MothershipTopic::reserved46:
+    // Retired cross-cluster COUSIN service permission and counterparts.
+    case MothershipTopic::reserved47:
+    case MothershipTopic::reserved48:
+    case MothershipTopic::reserved49:
+    // Retired COUSIN route authority.
+    case MothershipTopic::reserved52:
+    case MothershipTopic::reserved53:
+    // Retired MASQUE gateway authority, private BGP secret and readiness.
+    case MothershipTopic::reserved55:
+    case MothershipTopic::reserved56:
+    case MothershipTopic::reserved57:
+    case MothershipTopic::reserved58:
+    case MothershipTopic::reserved59:
+    case MothershipTopic::reserved60:
+    case MothershipTopic::reserved61:
+    // Retired cross-cluster gateway path fault.
+    case MothershipTopic::reserved67:
+    // Retired global single-writer membership, placement and control.
+    case MothershipTopic::reserved70:
+    case MothershipTopic::reserved71:
+    case MothershipTopic::reserved72:
       {
         return false;
       }
-    case MothershipTopic::enrollClusterPair:
-    case MothershipTopic::pullClusterPairEnrollment:
-    case MothershipTopic::revokeClusterPair:
-    case MothershipTopic::pullClusterPairRevocation:
-    case MothershipTopic::rotateClusterPairEpoch:
-    case MothershipTopic::pullClusterPairEpochRotation:
-    case MothershipTopic::commitLocalCousinServicePermission:
-    case MothershipTopic::pullLocalCousinServicePermission:
-    case MothershipTopic::pullCousinCounterparts:
     case MothershipTopic::requestTransportCredentialLifecycle:
     case MothershipTopic::pullTransportCredentialLifecycle:
-    case MothershipTopic::commitCousinRoute:
-    case MothershipTopic::pullCousinRoute:
-    case MothershipTopic::pullCrossClusterMasqueGatewayAuthority:
-    case MothershipTopic::pullCrossClusterMasqueGatewayReadiness:
-    case MothershipTopic::pullCrossClusterPrivateBGPWithdrawalReceipt:
       {
         String encoded;
         return extractVariableStringView(cursor, terminal, encoded) && encoded.size() <= 4096 && cursor == terminal;
-      }
-    case MothershipTopic::commitCrossClusterMasqueGatewayAuthority:
-      {
-        String encoded;
-        // The first argument remains the small typed authority request.  The
-        // second is the verified Discombobulator artifact bound to that same
-        // commit.  The enclosing control-frame limit is the artifact bound.
-        return extractVariableStringView(cursor, terminal, encoded) &&
-            encoded.size() <= 4096 && consumeVariable(cursor, terminal) &&
-            cursor == terminal;
       }
     case MothershipTopic::pullUpgradeAdmissionReport:
       {
@@ -532,8 +533,7 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
         uint8_t rawKind = 0;
         uint64_t bytes = 0;
         if (extractFixed(cursor, terminal, rawKind) == false ||
-            (rawKind != uint8_t(SystemContainerKind::mothershipTunnelProvider) &&
-             rawKind != uint8_t(SystemContainerKind::crossClusterMasqueGateway)))
+            rawKind != uint8_t(SystemContainerKind::mothershipTunnelProvider))
         {
           return false;
         }
@@ -814,14 +814,6 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
   {
     case NeuronTopic::hotRetainedHandoff:
       return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
-    case NeuronTopic::globalSingleWriterControl:
-      return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
-    case NeuronTopic::crossClusterPathFault:
-      return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
-    case NeuronTopic::crossClusterMasqueGatewayReadinessReceipt:
-      { String encoded = {}; return extractVariableStringView(cursor, terminal, encoded) && encoded.size() <= 512 && cursor == terminal; }
-    case NeuronTopic::crossClusterPrivateBGPReadinessReceipt:
-      { String encoded = {}; return extractVariableStringView(cursor, terminal, encoded) && encoded.size() <= 1024 && cursor == terminal; }
     // Retired cross-cluster stateful data authority and three-site Nametag
     // qualification. The slots stay reserved; every payload is rejected.
     case NeuronTopic::reserved54:
@@ -833,6 +825,35 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
     case NeuronTopic::reserved73:
     case NeuronTopic::reserved74:
     case NeuronTopic::reserved75:
+    // Retired cluster-pair control credentials and epoch status.
+    case NeuronTopic::reserved40:
+    case NeuronTopic::reserved41:
+    case NeuronTopic::reserved42:
+    // Retired COUSIN discovery, session and admission.
+    case NeuronTopic::reserved43:
+    case NeuronTopic::reserved44:
+    case NeuronTopic::reserved45:
+    case NeuronTopic::reserved46:
+    case NeuronTopic::reserved47:
+    case NeuronTopic::reserved48:
+    case NeuronTopic::reserved49:
+    case NeuronTopic::reserved50:
+    case NeuronTopic::reserved51:
+    // Retired MASQUE gateway authority snapshot and private BGP secret
+    // delivery, revocation and withdrawal.
+    case NeuronTopic::reserved55:
+    case NeuronTopic::reserved56:
+    case NeuronTopic::reserved57:
+    case NeuronTopic::reserved58:
+    // Retired app6 Truth mesh receipt.
+    case NeuronTopic::reserved59:
+    // Retired gateway and private BGP readiness receipts.
+    case NeuronTopic::reserved62:
+    case NeuronTopic::reserved65:
+    // Retired cross-cluster path fault.
+    case NeuronTopic::reserved71:
+    // Retired global single-writer control.
+    case NeuronTopic::reserved76:
       return false;
     case NeuronTopic::statefulStoreSourceCut:
     case NeuronTopic::statefulLocalTopologyHandoff:
@@ -843,20 +864,10 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
       }
     case NeuronTopic::statefulStoreReseed:
       return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
-    case NeuronTopic::cousinSessionRequest:
-    case NeuronTopic::cousinSessionAck:
-      {
-        uint128_t containerUUID = 0;
-        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
-            consumeVariableBounded(cursor, terminal, ProdigyCousinSessionMaximumBytes) && cursor == terminal;
-      }
-    case NeuronTopic::cousinSessionControlReceipt:
-    case NeuronTopic::cousinAdmissionAck:
-    case NeuronTopic::app6TruthMeshReceipt:
     case NeuronTopic::statefulStoreReceipt:
     case NeuronTopic::statefulStoreProofRecovery:
     case NeuronTopic::nametagSourceBaseline:
-      return consumeVariableBounded(cursor, terminal, ProdigyCousinSessionMaximumBytes) && cursor == terminal;
+      return consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
     case NeuronTopic::registration:
       {
         int64_t bootTimeMs = 0;
@@ -891,23 +902,28 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         uint8_t projectionVersion = 0;
         if (!extractFixed(cursor, terminal, projectionVersion) || projectionVersion != 1) return false;
         if (cursor == terminal) return true;
-        uint8_t pairProjectionVersion = 0;
-        if (!extractFixed(cursor, terminal, pairProjectionVersion) ||
-            (pairProjectionVersion != 1 && pairProjectionVersion != 2 && pairProjectionVersion != 3)) return false;
+        // The next two positional bytes were the retired cluster-pair
+        // projection and COUSIN discovery capability versions, and the last
+        // byte the retired COUSIN purpose version. They carry no state: a
+        // current Neuron writes 0 for each; a Neuron from
+        // before the removal still registers during a rolling upgrade with
+        // its established values.
+        uint8_t retiredPairProjectionVersion = 0;
+        if (!extractFixed(cursor, terminal, retiredPairProjectionVersion) || retiredPairProjectionVersion > 3) return false;
         if (cursor == terminal) return true;
-        uint8_t cousinDiscoveryVersion = 0;
-        if (!extractFixed(cursor, terminal, cousinDiscoveryVersion) || cousinDiscoveryVersion != 1) return false;
+        uint8_t retiredCousinDiscoveryVersion = 0;
+        if (!extractFixed(cursor, terminal, retiredCousinDiscoveryVersion) || retiredCousinDiscoveryVersion > 1) return false;
         if (cursor == terminal) return true;
         uint8_t lifecycleVersion = 0;
         if (!extractFixed(cursor, terminal, lifecycleVersion) || lifecycleVersion != 1) return false;
         if (cursor == terminal) return true;
-        uint8_t cousinPurposeVersion = 0;
-        return extractFixed(cursor, terminal, cousinPurposeVersion) &&
-            (cousinPurposeVersion == 2 || cousinPurposeVersion == 3) && cursor == terminal;
+        uint8_t retiredCousinPurposeVersion = 0;
+        return extractFixed(cursor, terminal, retiredCousinPurposeVersion) &&
+            (retiredCousinPurposeVersion == 0 || retiredCousinPurposeVersion == 2 || retiredCousinPurposeVersion == 3) &&
+            cursor == terminal;
       }
     case NeuronTopic::transportCredentialPeersAck:
     case NeuronTopic::transportCredentialLifecycleAck:
-    case NeuronTopic::clusterPairControlCredentialsAck:
       {
         uint128_t nonce = 0;
         uint64_t generation = 0;
@@ -915,28 +931,6 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         return extractFixed(cursor, terminal, nonce) && nonce != 0 &&
             extractFixed(cursor, terminal, generation) && generation != 0 &&
             extractFixed(cursor, terminal, accepted) && accepted <= 1 && cursor == terminal;
-      }
-    case NeuronTopic::crossClusterPrivateBGPSecretRevocationAck:
-      {
-        uint128_t pair = 0, operation = 0, cluster = 0, machine = 0;
-        uint64_t epoch = 0, authorityGeneration = 0, gatewayGeneration = 0;
-        uint8_t slot = 0, accepted = 0;
-        return extractFixed(cursor, terminal, pair) && pair != 0 && extractFixed(cursor, terminal, operation) && operation != 0 &&
-            extractFixed(cursor, terminal, epoch) && epoch != 0 && extractFixed(cursor, terminal, slot) && slot < 3 &&
-            extractFixed(cursor, terminal, cluster) && cluster != 0 && extractFixed(cursor, terminal, machine) && machine != 0 &&
-            extractFixed(cursor, terminal, authorityGeneration) && authorityGeneration != 0 && extractFixed(cursor, terminal, gatewayGeneration) && gatewayGeneration != 0 &&
-            extractFixed(cursor, terminal, accepted) && accepted <= 1 && cursor == terminal;
-      }
-    case NeuronTopic::clusterPairEpochStatus:
-      {
-        String encoded;
-        return extractVariableStringView(cursor, terminal, encoded) && encoded.size() <= 2048 && cursor == terminal;
-      }
-    case NeuronTopic::cousinDiscoveryReceipt:
-      {
-        String encoded;
-        return extractVariableStringView(cursor, terminal, encoded) &&
-            encoded.size() <= ProdigyCousinDiscoveryMaximumBytes && cursor == terminal;
       }
     case NeuronTopic::machineHardwareProfile:
     case NeuronTopic::pullContainerLogs:
@@ -1190,21 +1184,11 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
   {
     case NeuronTopic::hotRetainedHandoff:
       return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
-    case NeuronTopic::globalSingleWriterControl:
-      {
-        uint128_t containerUUID = 0;
-        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
-            consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
-      }
-    case NeuronTopic::crossClusterPathFault:
-      return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
-    case NeuronTopic::crossClusterMasqueGatewayAuthoritySnapshot:
-      return consumeVariableBounded(cursor, terminal, 262144) && cursor == terminal;
     case NeuronTopic::nametagSourceBaseline:
       {
         uint128_t containerUUID = 0;
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
-            consumeVariableBounded(cursor, terminal, ProdigyCousinSessionMaximumBytes) && cursor == terminal;
+            consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
       }
     case NeuronTopic::statefulStoreProofRecovery:
       {
@@ -1218,36 +1202,6 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
             consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
       }
-    case NeuronTopic::crossClusterPrivateBGPSecretDelivery:
-      {
-        // Scope (pair/op/epoch/slot/cluster/machine/generations), followed by
-        // the 32-byte credential and four TLS fields. Native IPv6 leaves all
-        // four empty. The receiver authenticates the carrier and key against
-        // this machine's installed authority before starting the private peer.
-        uint128_t pair = 0, operation = 0, cluster = 0, machine = 0;
-        uint64_t epoch = 0, authorityGeneration = 0, gatewayGeneration = 0;
-        uint8_t slot = 0; String credential = {}, rootCert = {}, localCert = {}, localKey = {}, peerCertDERHex = {};
-        return extractFixed(cursor, terminal, pair) && pair != 0 && extractFixed(cursor, terminal, operation) && operation != 0 &&
-            extractFixed(cursor, terminal, epoch) && epoch != 0 && extractFixed(cursor, terminal, slot) && slot < 3 &&
-            extractFixed(cursor, terminal, cluster) && cluster != 0 && extractFixed(cursor, terminal, machine) && machine != 0 &&
-            extractFixed(cursor, terminal, authorityGeneration) && authorityGeneration != 0 && extractFixed(cursor, terminal, gatewayGeneration) && gatewayGeneration != 0 &&
-            extractVariableStringView(cursor, terminal, credential) && credential.size() == 32 &&
-            extractVariableStringView(cursor, terminal, rootCert) && rootCert.size() <= 4096 &&
-            extractVariableStringView(cursor, terminal, localCert) && localCert.size() <= 4096 &&
-            extractVariableStringView(cursor, terminal, localKey) && localKey.size() <= 4096 &&
-            extractVariableStringView(cursor, terminal, peerCertDERHex) && peerCertDERHex.size() <= 4096 &&
-            cursor == terminal && rootCert.empty() == localCert.empty() &&
-            rootCert.empty() == localKey.empty() && rootCert.empty() == peerCertDERHex.empty();
-      }
-    case NeuronTopic::withdrawCrossClusterPrivateBGPSecret:
-      {
-        uint128_t pair = 0, operation = 0, cluster = 0, machine = 0;
-        uint64_t epoch = 0, authorityGeneration = 0, gatewayGeneration = 0; uint8_t slot = 0;
-        return extractFixed(cursor, terminal, pair) && pair != 0 && extractFixed(cursor, terminal, operation) && operation != 0 &&
-            extractFixed(cursor, terminal, epoch) && epoch != 0 && extractFixed(cursor, terminal, slot) && slot < 3 &&
-            extractFixed(cursor, terminal, cluster) && cluster != 0 && extractFixed(cursor, terminal, machine) && machine != 0 &&
-            extractFixed(cursor, terminal, authorityGeneration) && authorityGeneration != 0 && extractFixed(cursor, terminal, gatewayGeneration) && gatewayGeneration != 0 && cursor == terminal;
-      }
     // Retired cross-cluster stateful data authority and three-site Nametag
     // qualification. The slots stay reserved; every payload is rejected.
     case NeuronTopic::reserved54:
@@ -1259,6 +1213,35 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     case NeuronTopic::reserved73:
     case NeuronTopic::reserved74:
     case NeuronTopic::reserved75:
+    // Retired cluster-pair control credentials and epoch status.
+    case NeuronTopic::reserved40:
+    case NeuronTopic::reserved41:
+    case NeuronTopic::reserved42:
+    // Retired COUSIN discovery, session and admission.
+    case NeuronTopic::reserved43:
+    case NeuronTopic::reserved44:
+    case NeuronTopic::reserved45:
+    case NeuronTopic::reserved46:
+    case NeuronTopic::reserved47:
+    case NeuronTopic::reserved48:
+    case NeuronTopic::reserved49:
+    case NeuronTopic::reserved50:
+    case NeuronTopic::reserved51:
+    // Retired MASQUE gateway authority snapshot and private BGP secret
+    // delivery, revocation and withdrawal.
+    case NeuronTopic::reserved55:
+    case NeuronTopic::reserved56:
+    case NeuronTopic::reserved57:
+    case NeuronTopic::reserved58:
+    // Retired app6 Truth mesh receipt.
+    case NeuronTopic::reserved59:
+    // Retired gateway and private BGP readiness receipts.
+    case NeuronTopic::reserved62:
+    case NeuronTopic::reserved65:
+    // Retired cross-cluster path fault.
+    case NeuronTopic::reserved71:
+    // Retired global single-writer control.
+    case NeuronTopic::reserved76:
       return false;
     case NeuronTopic::statefulStoreSourceCut:
     case NeuronTopic::statefulLocalTopologyHandoff:
@@ -1267,34 +1250,12 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
             consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
       }
-    case NeuronTopic::cousinSessionCommand:
-      {
-        uint128_t containerUUID = 0;
-        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
-            consumeVariableBounded(cursor, terminal, ProdigyCousinSessionMaximumBytes) && cursor == terminal;
-      }
-    case NeuronTopic::cousinSessionControlSend:
-    case NeuronTopic::cousinAdmissionCommand:
-      return consumeVariableBounded(cursor, terminal, ProdigyCousinSessionMaximumBytes) && cursor == terminal;
     case NeuronTopic::transportCredentialPeers:
     case NeuronTopic::transportCredentialLifecycle:
       {
         uint128_t nonce = 0;
         return extractFixed(cursor, terminal, nonce) && nonce != 0 &&
             consumeVariableBounded(cursor, terminal, 1048576) && cursor == terminal;
-      }
-    case NeuronTopic::clusterPairControlCredentials:
-      {
-        uint128_t nonce = 0;
-        String encoded;
-        return extractFixed(cursor, terminal, nonce) && nonce != 0 &&
-            extractVariableStringView(cursor, terminal, encoded) && encoded.size() <= 1048576 && cursor == terminal;
-      }
-    case NeuronTopic::cousinDiscoverySnapshot:
-      {
-        String encoded;
-        return extractVariableStringView(cursor, terminal, encoded) &&
-            encoded.size() <= ProdigyCousinDiscoveryMaximumBytes && cursor == terminal;
       }
     case NeuronTopic::registration:
       {
@@ -1614,8 +1575,6 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
   {
     case ContainerTopic::statefulStoreReseed:
       return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
-    case ContainerTopic::globalSingleWriterControl:
-      return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
     // Retired cross-cluster stateful data authority and three-site Nametag
     // qualification. The slots stay reserved; every payload is rejected.
     case ContainerTopic::reserved19:
@@ -1625,6 +1584,16 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
     case ContainerTopic::reserved30:
     case ContainerTopic::reserved31:
     case ContainerTopic::reserved32:
+    // Retired COUSIN session request, command, acknowledgement and
+    // reverse-carrier frame.
+    case ContainerTopic::reserved16:
+    case ContainerTopic::reserved17:
+    case ContainerTopic::reserved18:
+    case ContainerTopic::reserved20:
+    // Retired app6 Truth mesh receipt.
+    case ContainerTopic::reserved21:
+    // Retired global single-writer control.
+    case ContainerTopic::reserved33:
       return false;
     case ContainerTopic::statefulStoreSourceCut:
     case ContainerTopic::statefulLocalTopologyHandoff:
@@ -1634,12 +1603,8 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreSeedAuthority:
       return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
-    case ContainerTopic::cousinSessionRequest:
-    case ContainerTopic::cousinSessionAck:
     case ContainerTopic::nametagSourceBaseline:
-      return consumeVariableBounded(cursor, terminal, ProdigyCousinSessionMaximumBytes) && cursor == terminal;
-    case ContainerTopic::cousinCarrierFrame:
-      return consumeVariableBounded(cursor, terminal, ProdigyCousinCarrierMaximumPayloadBytes + 128) && cursor == terminal;
+      return consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
     case ContainerTopic::ping:
     case ContainerTopic::pong:
     case ContainerTopic::healthy:
@@ -1701,8 +1666,6 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
 
   switch (ContainerTopic(rawTopic))
   {
-    case ContainerTopic::globalSingleWriterControl:
-      return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
     // Retired cross-cluster stateful data authority and three-site Nametag
     // qualification. The slots stay reserved; every payload is rejected.
     case ContainerTopic::reserved19:
@@ -1712,20 +1675,26 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
     case ContainerTopic::reserved30:
     case ContainerTopic::reserved31:
     case ContainerTopic::reserved32:
+    // Retired COUSIN session request, command, acknowledgement and
+    // reverse-carrier frame.
+    case ContainerTopic::reserved16:
+    case ContainerTopic::reserved17:
+    case ContainerTopic::reserved18:
+    case ContainerTopic::reserved20:
+    // Retired app6 Truth mesh receipt.
+    case ContainerTopic::reserved21:
+    // Retired global single-writer control.
+    case ContainerTopic::reserved33:
       return false;
     case ContainerTopic::statefulStoreSourceCut:
     case ContainerTopic::statefulLocalTopologyHandoff:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreSeedAuthority:
       return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
-    case ContainerTopic::cousinSessionCommand:
-    case ContainerTopic::app6TruthMeshReceipt:
     case ContainerTopic::statefulStoreReceipt:
     case ContainerTopic::statefulStoreProofRecovery:
     case ContainerTopic::nametagSourceBaseline:
-      return consumeVariableBounded(cursor, terminal, ProdigyCousinSessionMaximumBytes) && cursor == terminal;
-    case ContainerTopic::cousinCarrierFrame:
-      return consumeVariableBounded(cursor, terminal, ProdigyCousinCarrierMaximumPayloadBytes + 128) && cursor == terminal;
+      return consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
     case ContainerTopic::app6GracefulDrain:
       return terminal - cursor == 2 && cursor[0] == 1 && (cursor[1] == 2 || cursor[1] == 3);
     case ContainerTopic::none:

@@ -965,39 +965,6 @@ int main(void)
   Mothership mothership = {};
 
   {
-    MothershipProdigyCluster first = {}, second = {};
-    first.clusterUUID = 0x101; second.clusterUUID = 0x202;
-    ClusterMachine firstMachine = {}, secondMachine = {};
-    firstMachine.uuid = 0x1001; secondMachine.uuid = 0x2002;
-    first.topology.machines.push_back(firstMachine);
-    second.topology.machines.push_back(secondMachine);
-    MothershipClusterPairEnrollmentIntent intent = {};
-    intent.pairUUID = 0x303; intent.operationUUID = 0x404;
-    CrossClusterMasqueGatewayAuthority firstGateway = {};
-    firstGateway.pairUUID = intent.pairUUID; firstGateway.pairOperationUUID = intent.operationUUID;
-    firstGateway.localClusterUUID = first.clusterUUID; firstGateway.peerClusterUUID = second.clusterUUID;
-    firstGateway.localMachineUUID = firstMachine.uuid; firstGateway.peerMachineUUID = secondMachine.uuid;
-    firstGateway.generation = 7; firstGateway.state = CrossClusterMasqueGatewayState::active;
-    CrossClusterMasqueGatewayAuthority secondGateway = firstGateway;
-    secondGateway.localClusterUUID = second.clusterUUID; secondGateway.peerClusterUUID = first.clusterUUID;
-    secondGateway.localMachineUUID = secondMachine.uuid; secondGateway.peerMachineUUID = firstMachine.uuid;
-    Vector<CrossClusterMasqueGatewayAuthority> gateways = {firstGateway, secondGateway};
-    Vector<uint64_t> generations = {};
-    uint32_t withdrawn = 0; String failure = {};
-    suite.expect(Mothership::unitTestDrainRecordedClusterPairGateways(
-                     intent, first, second, gateways, generations, withdrawn, failure) &&
-                     withdrawn == 2 && generations.size() == 2 && generations[0] == 8 && generations[1] == 8 &&
-                     gateways[0].state == CrossClusterMasqueGatewayState::withdrawn &&
-                     gateways[1].state == CrossClusterMasqueGatewayState::withdrawn,
-                 "cluster_pair_teardown_drains_both_gateway_halves_before_control_revoke");
-    generations.clear(); withdrawn = 0; failure.clear();
-    suite.expect(Mothership::unitTestDrainRecordedClusterPairGateways(
-                     intent, first, second, gateways, generations, withdrawn, failure) &&
-                     withdrawn == 2 && generations.size() == 2 && generations[0] == 8 && generations[1] == 8,
-                 "cluster_pair_teardown_replays_bilateral_terminal_halves");
-  }
-
-  {
     constexpr std::string_view dropIn =
         "/etc/systemd/network/10-cloud-init-lan0.network.d/50-prodigy-cluster-lan-ipv6.conf";
     const uint32_t exactReceiptFailures =

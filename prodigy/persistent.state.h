@@ -1,6 +1,5 @@
 #pragma once
 
-#include <prodigy/cluster.pair.projection.h>
 
 #include <algorithm>
 #include <limits.h>
@@ -411,7 +410,6 @@ public:
   // authority changes are owned by the replicated master-authority package.
   ProdigyTransportCredentialAuthorityRoot transportCredentialAuthorityRoot;
   ProdigyTransportCredentialLifecycleProjection transportCredentialLifecycleProjection;
-  ProdigyLocalClusterPairControlProjection clusterPairControlProjection;
 
   bool transportTLSConfigured(void) const
   {
@@ -850,15 +848,14 @@ static void serialize(S&& serializer, ProdigyPersistentLocalBrainState& state)
 {
   using Serializer = std::remove_cvref_t<S>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-  { state.transportCredentials = {}; state.transportCredentialAuthorityRoot = {}; state.transportCredentialLifecycleProjection = {}; state.clusterPairControlProjection = {}; }
+  { state.transportCredentials = {}; state.transportCredentialAuthorityRoot = {}; state.transportCredentialLifecycleProjection = {}; }
   serializer.value16b(state.uuid);
   serializer.value16b(state.ownerClusterUUID);
   serializer.object(state.transportTLS);
   constexpr uint64_t markerValue = 0x41454749534c3031ULL;
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    if (state.transportCredentials.enabled || state.clusterPairControlProjection.protocolVersion != 0 ||
-        state.transportCredentialLifecycleProjection.protocolVersion != 0)
+    if (state.transportCredentials.enabled || state.transportCredentialLifecycleProjection.protocolVersion != 0)
     {
       uint64_t marker = markerValue;
       serializer.value8b(marker);
@@ -878,27 +875,12 @@ static void serialize(S&& serializer, ProdigyPersistentLocalBrainState& state)
     serializer.object(state.transportCredentials);
     serializer.object(state.transportCredentialAuthorityRoot);
   }
-  constexpr uint64_t pairMarker = 0x5041495250524a31ULL;
-  constexpr uint64_t pairEpochMarker = 0x5041495250524a32ULL;
-  constexpr uint64_t pairPrivateDiscoveryMarker = 0x5041495250524a33ULL;
+  // Markers PRJ1/PRJ2/PRJ3 (0x5041495250524a31..33) tagged the retired
+  // cluster-pair control projection. They are never written again and a
+  // record carrying one fails closed below.
   constexpr uint64_t lifecycleMarker = 0x41454749534c4351ULL;
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    if (state.clusterPairControlProjection.protocolVersion != 0)
-    {
-      const bool emitsPairEpochLayout =
-          state.clusterPairControlProjection.protocolVersion >= ProdigyLocalClusterPairControlProjection::version &&
-          !state.clusterPairControlProjection.epochStatuses.empty();
-      uint64_t marker = !state.clusterPairControlProjection.privateDiscoveryStatuses.empty() ? pairPrivateDiscoveryMarker :
-          (emitsPairEpochLayout ? pairEpochMarker : pairMarker);
-      serializer.value8b(marker);
-      if constexpr (requires { serializer.detachPersistentValue(state.clusterPairControlProjection.credentials.front()); })
-        for (auto& credential : state.clusterPairControlProjection.credentials)
-          serializer.detachPersistentValue(credential);
-      auto projection = state.clusterPairControlProjection;
-      for (auto& credential : projection.credentials) OPENSSL_cleanse(credential.psk, sizeof(credential.psk));
-      serializer.object(projection);
-    }
     if (state.transportCredentialLifecycleProjection.protocolVersion != 0)
     {
       uint64_t marker = lifecycleMarker;
@@ -910,22 +892,12 @@ static void serialize(S&& serializer, ProdigyPersistentLocalBrainState& state)
   }
   else
   {
-    bool pairSeen = false, lifecycleSeen = false;
+    bool lifecycleSeen = false;
     while (!serializer.adapter().isCompletedSuccessfully())
     {
       uint64_t marker = 0;
       serializer.value8b(marker);
-      if ((marker == pairMarker || marker == pairEpochMarker || marker == pairPrivateDiscoveryMarker) && !pairSeen && !lifecycleSeen)
-      {
-        pairSeen = true;
-        serializer.object(state.clusterPairControlProjection);
-        if ((marker == pairMarker && state.clusterPairControlProjection.protocolVersion != 1) ||
-            (marker == pairEpochMarker && state.clusterPairControlProjection.protocolVersion != 2) ||
-            (marker == pairPrivateDiscoveryMarker && state.clusterPairControlProjection.protocolVersion != 3) ||
-            !prodigyLocalClusterPairControlProjectionValid(state.clusterPairControlProjection, false))
-        { serializer.adapter().error(bitsery::ReaderError::InvalidData); return; }
-      }
-      else if (marker == lifecycleMarker && !lifecycleSeen)
+      if (marker == lifecycleMarker && !lifecycleSeen)
       {
         lifecycleSeen = true;
         serializer.object(state.transportCredentialLifecycleProjection);
@@ -2975,50 +2947,6 @@ public:
   }
 };
 
-// The public descriptor supplies all identity fields.  This sidecar carries
-// only the corresponding root, never an independent enrollment authority.
-// It remains copyable for snapshot ownership; every copy wipes its root when
-// destroyed, including temporary and vector-reallocated copies.
-class ProdigyPersistentClusterPairEnrollmentRootSecret {
-public:
-  uint128_t pairUUID = 0;
-  uint128_t localClusterUUID = 0;
-  uint128_t peerClusterUUID = 0;
-  uint128_t operationUUID = 0;
-  uint64_t rootGeneration = 0;
-  uint64_t agreedKeyEpoch = 0;
-  uint64_t localAuthorityGeneration = 0;
-  uint8_t root[ProdigyClusterPairEnrollmentRootBytes] = {};
-
-  ~ProdigyPersistentClusterPairEnrollmentRootSecret()
-  {
-    OPENSSL_cleanse(root, sizeof(root));
-  }
-
-  bool matches(const ProdigyClusterPairEnrollment& enrollment) const
-  {
-    return pairUUID == enrollment.pairUUID &&
-           localClusterUUID == enrollment.localClusterUUID &&
-           peerClusterUUID == enrollment.peerClusterUUID &&
-           operationUUID == enrollment.operationUUID &&
-           rootGeneration == enrollment.rootGeneration &&
-           agreedKeyEpoch == enrollment.agreedKeyEpoch &&
-           localAuthorityGeneration == enrollment.localAuthorityGeneration;
-  }
-
-  bool rootIsZero(void) const
-  {
-    uint8_t aggregate = 0;
-    for (uint8_t byte : root) aggregate |= byte;
-    return aggregate == 0;
-  }
-
-  void clear(void)
-  {
-    prodigyClearPersistentSecretBytes(root, sizeof(root));
-  }
-};
-
 // The transport authority root is private snapshot material.  The public
 // ledger binds it through epoch, key epoch and the exact master-authority
 // generation; it is never reconstructed from bootstrap defaults.
@@ -3028,19 +2956,6 @@ public:
 
   void clear(void) { OPENSSL_cleanse(root.root, sizeof(root.root)); root = {}; }
 };
-
-template <typename S>
-static void serialize(S&& serializer, ProdigyPersistentClusterPairEnrollmentRootSecret& secret)
-{
-  serializer.value16b(secret.pairUUID);
-  serializer.value16b(secret.localClusterUUID);
-  serializer.value16b(secret.peerClusterUUID);
-  serializer.value16b(secret.operationUUID);
-  serializer.value8b(secret.rootGeneration);
-  serializer.value8b(secret.agreedKeyEpoch);
-  serializer.value8b(secret.localAuthorityGeneration);
-  for (uint8_t& byte : secret.root) serializer.value1b(byte);
-}
 
 template <typename S>
 static void serialize(S&& serializer, ProdigyPersistentTransportCredentialAuthorityRootSecret& secret)
@@ -3259,12 +3174,11 @@ public:
   Vector<ProdigyPersistentContainerRuntimeStateSecrets> servingRuntimeStateSecrets;
   Vector<ProdigyPersistentContainerRetirementBootstrapSecrets> containerRetirementBootstrapSecrets;
   Vector<ProdigyPersistentContainerRetirementBootstrapSecretsV2> containerRetirementBootstrapSecretsV2;
-  Vector<ProdigyPersistentClusterPairEnrollmentRootSecret> clusterPairEnrollmentRootSecrets;
   Vector<ProdigyPersistentTransportCredentialAuthorityRootSecret> transportCredentialAuthorityRootSecrets;
 
   bool empty(void) const
   {
-    return bootstrapSshPrivateKeyOpenSSH.size() == 0 && bootstrapSshHostPrivateKeyOpenSSH.size() == 0 && dnsCredentialMaterial.size() == 0 && tlsVaultFactorySecretsByApp.empty() && apiCredentialSecretsByApp.empty() && tlsResumptionEpochSecrets.empty() && publicTlsCertificateSecrets.empty() && transportTLSAuthorityClusterRootKeyPem.size() == 0 && mothershipTunnelGatewayServerKeyPem.size() == 0 && pendingAddMachinesOperationSecrets.empty() && localContainerBootstraps.empty() && machineRecoveryWitnesses.empty() && containerRuntimeStateSecrets.empty() && servingRuntimeStateSecrets.empty() && containerRetirementBootstrapSecrets.empty() && containerRetirementBootstrapSecretsV2.empty() && clusterPairEnrollmentRootSecrets.empty() && transportCredentialAuthorityRootSecrets.empty();
+    return bootstrapSshPrivateKeyOpenSSH.size() == 0 && bootstrapSshHostPrivateKeyOpenSSH.size() == 0 && dnsCredentialMaterial.size() == 0 && tlsVaultFactorySecretsByApp.empty() && apiCredentialSecretsByApp.empty() && tlsResumptionEpochSecrets.empty() && publicTlsCertificateSecrets.empty() && transportTLSAuthorityClusterRootKeyPem.size() == 0 && mothershipTunnelGatewayServerKeyPem.size() == 0 && pendingAddMachinesOperationSecrets.empty() && localContainerBootstraps.empty() && machineRecoveryWitnesses.empty() && containerRuntimeStateSecrets.empty() && servingRuntimeStateSecrets.empty() && containerRetirementBootstrapSecrets.empty() && containerRetirementBootstrapSecretsV2.empty() && transportCredentialAuthorityRootSecrets.empty();
   }
 
   void clear(void)
@@ -3340,11 +3254,6 @@ public:
       retirementSecrets.clear();
     }
     containerRetirementBootstrapSecretsV2.clear();
-    for (auto& enrollmentSecret : clusterPairEnrollmentRootSecrets)
-    {
-      enrollmentSecret.clear();
-    }
-    clusterPairEnrollmentRootSecrets.clear();
     for (auto& authorityRoot : transportCredentialAuthorityRootSecrets) authorityRoot.clear();
     transportCredentialAuthorityRootSecrets.clear();
   }
@@ -3394,7 +3303,7 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   {
     // Preserve the established sidecar bytes until a new feature is active.
     if (!secrets.servingRuntimeStateSecrets.empty() || !secrets.containerRetirementBootstrapSecrets.empty() ||
-        !secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.clusterPairEnrollmentRootSecrets.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty())
+        !secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty())
       serializer.object(secrets.servingRuntimeStateSecrets);
   }
   else if (serializer.adapter().isCompletedSuccessfully() == false)
@@ -3404,7 +3313,7 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     if (!secrets.servingRuntimeStateSecrets.empty() || !secrets.containerRetirementBootstrapSecrets.empty() ||
-        !secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.clusterPairEnrollmentRootSecrets.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty())
+        !secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty())
       serializer.object(secrets.containerRetirementBootstrapSecrets);
   }
   else if (serializer.adapter().isCompletedSuccessfully() == false)
@@ -3413,23 +3322,33 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    if (!secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.clusterPairEnrollmentRootSecrets.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty())
+    if (!secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty())
       serializer.object(secrets.containerRetirementBootstrapSecretsV2);
   }
   else if (serializer.adapter().isCompletedSuccessfully() == false)
   {
     serializer.object(secrets.containerRetirementBootstrapSecretsV2);
   }
+  // Retired positional slot: the cluster-pair enrollment root sidecar
+  // container. Writers emit the canonical empty container (one zero count
+  // byte) whenever a later field follows; readers reject any other count.
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    if (!secrets.clusterPairEnrollmentRootSecrets.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty())
-      serializer.container(secrets.clusterPairEnrollmentRootSecrets, ProdigyClusterPairEnrollmentMaximumRecords,
-        [](auto& nested, ProdigyPersistentClusterPairEnrollmentRootSecret& secret) { nested.object(secret); });
+    if (!secrets.transportCredentialAuthorityRootSecrets.empty())
+    {
+      uint8_t retiredClusterPairRootCount = 0;
+      serializer.value1b(retiredClusterPairRootCount);
+    }
   }
   else if (serializer.adapter().isCompletedSuccessfully() == false)
   {
-    serializer.container(secrets.clusterPairEnrollmentRootSecrets, ProdigyClusterPairEnrollmentMaximumRecords,
-        [](auto& nested, ProdigyPersistentClusterPairEnrollmentRootSecret& secret) { nested.object(secret); });
+    uint8_t retiredClusterPairRootCount = 0;
+    serializer.value1b(retiredClusterPairRootCount);
+    if (retiredClusterPairRootCount != 0)
+    {
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
   }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
@@ -3452,13 +3371,10 @@ public:
   ProdigyTransportNodeCredential transportNodeCredential;
   ProdigyTransportNodeCredential transportLifecycleTargetCredential;
   ProdigyTransportCredentialAuthorityRoot transportAuthorityRoot;
-  uint128_t clusterPairControlClusterUUID = 0, clusterPairControlNodeUUID = 0;
-  uint64_t clusterPairControlAuthorityGeneration = 0;
-  Vector<ProdigyLocalClusterPairControlCredential> clusterPairControlCredentials;
 
   bool empty(void) const
   {
-    return clusterRootKeyPem.size() == 0 && localKeyPem.size() == 0 && transportNodeCredential.nodeUUID == 0 && transportLifecycleTargetCredential.nodeUUID == 0 && transportAuthorityRoot.authorityEpoch == 0 && clusterPairControlAuthorityGeneration == 0 && clusterPairControlCredentials.empty();
+    return clusterRootKeyPem.size() == 0 && localKeyPem.size() == 0 && transportNodeCredential.nodeUUID == 0 && transportLifecycleTargetCredential.nodeUUID == 0 && transportAuthorityRoot.authorityEpoch == 0;
   }
 
   void clear(void)
@@ -3470,10 +3386,6 @@ public:
     OPENSSL_cleanse(transportLifecycleTargetCredential.secret, sizeof(transportLifecycleTargetCredential.secret));
     transportLifecycleTargetCredential = {};
     transportAuthorityRoot = {};
-    for (auto& credential : clusterPairControlCredentials) OPENSSL_cleanse(credential.psk, sizeof(credential.psk));
-    clusterPairControlCredentials.clear();
-    clusterPairControlClusterUUID = clusterPairControlNodeUUID = 0;
-    clusterPairControlAuthorityGeneration = 0;
   }
 };
 
@@ -3486,7 +3398,7 @@ static void serialize(S&& serializer, ProdigyPersistentLocalBrainStateSecrets& s
   serializer.text1b(secrets.localKeyPem, UINT32_MAX);
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    if (secrets.transportNodeCredential.nodeUUID != 0 || secrets.transportLifecycleTargetCredential.nodeUUID != 0 || secrets.clusterPairControlAuthorityGeneration != 0)
+    if (secrets.transportNodeCredential.nodeUUID != 0 || secrets.transportLifecycleTargetCredential.nodeUUID != 0)
     {
       serializer.object(secrets.transportNodeCredential);
       serializer.object(secrets.transportAuthorityRoot);
@@ -3497,23 +3409,11 @@ static void serialize(S&& serializer, ProdigyPersistentLocalBrainStateSecrets& s
     serializer.object(secrets.transportNodeCredential);
     serializer.object(secrets.transportAuthorityRoot);
   }
-  constexpr uint64_t pairMarker = 0x5041495250534b31ULL;
+  // Marker PRSK1 (0x5041495250534b31) tagged the retired cluster-pair
+  // control credentials. It is never written again and fails closed below.
   constexpr uint64_t lifecycleMarker = 0x41454749534c5341ULL;
-  auto pairPayload = [&]() {
-    serializer.value16b(secrets.clusterPairControlClusterUUID);
-    serializer.value16b(secrets.clusterPairControlNodeUUID);
-    serializer.value8b(secrets.clusterPairControlAuthorityGeneration);
-    serializer.container(secrets.clusterPairControlCredentials, ProdigyLocalClusterPairControlProjectionMaximumCredentials,
-        [](auto& nested, auto& credential) { nested.object(credential); });
-  };
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    if (secrets.clusterPairControlAuthorityGeneration != 0)
-    {
-      uint64_t marker = pairMarker;
-      serializer.value8b(marker);
-      pairPayload();
-    }
     if (secrets.transportLifecycleTargetCredential.nodeUUID != 0)
     {
       uint64_t marker = lifecycleMarker;
@@ -3523,19 +3423,12 @@ static void serialize(S&& serializer, ProdigyPersistentLocalBrainStateSecrets& s
   }
   else
   {
-    bool pairSeen = false, lifecycleSeen = false;
+    bool lifecycleSeen = false;
     while (!serializer.adapter().isCompletedSuccessfully())
     {
       uint64_t marker = 0;
       serializer.value8b(marker);
-      if (marker == pairMarker && !pairSeen && !lifecycleSeen)
-      {
-        pairSeen = true;
-        pairPayload();
-        if (secrets.clusterPairControlAuthorityGeneration == 0)
-        { serializer.adapter().error(bitsery::ReaderError::InvalidData); return; }
-      }
-      else if (marker == lifecycleMarker && !lifecycleSeen)
+      if (marker == lifecycleMarker && !lifecycleSeen)
       {
         lifecycleSeen = true;
         serializer.object(secrets.transportLifecycleTargetCredential);
@@ -3608,165 +3501,6 @@ static bool prodigyPersistentWriteContainerRetirementDescriptor(
   return true;
 }
 
-// This persistence owner validates only descriptor/sidecar integrity. It does
-// not make an enrollment authoritative or usable for credential issuance.
-static bool prodigyValidatePersistentClusterPairEnrollmentDescriptors(
-    const Vector<ProdigyClusterPairEnrollment>& enrollments,
-    uint128_t localClusterUUID,
-    uint64_t runtimeAuthorityGeneration,
-    bool requireHydratedRoots,
-    bool requireRevokedOnly,
-    String *failure = nullptr)
-{
-  if (enrollments.size() > ProdigyClusterPairEnrollmentMaximumRecords)
-  {
-    if (failure) failure->assign("persistent brain snapshot has too many cluster pair enrollments"_ctv);
-    return false;
-  }
-  for (uint32_t left = 0; left < enrollments.size(); ++left)
-  {
-    const ProdigyClusterPairEnrollment& enrollment = enrollments[left];
-    if (!prodigyClusterPairEnrollmentDescriptorValid(enrollment) ||
-        enrollment.localClusterUUID != localClusterUUID ||
-        enrollment.localAuthorityGeneration > runtimeAuthorityGeneration ||
-        (requireRevokedOnly && enrollment.state != ProdigyClusterPairEnrollmentState::revoked) ||
-        (requireHydratedRoots
-             ? (enrollment.state == ProdigyClusterPairEnrollmentState::revoked
-                    ? !prodigyClusterPairEnrollmentRootIsZero(enrollment)
-                    : prodigyClusterPairEnrollmentRootIsZero(enrollment))
-             : !prodigyClusterPairEnrollmentRootIsZero(enrollment)))
-    {
-      if (failure) failure->assign("persistent brain snapshot cluster pair enrollment is malformed"_ctv);
-      return false;
-    }
-    for (uint32_t right = 0; right < left; ++right)
-    {
-      if (enrollment.pairUUID == enrollments[right].pairUUID ||
-          enrollment.operationUUID == enrollments[right].operationUUID)
-      {
-        if (failure) failure->assign("persistent brain snapshot duplicate cluster pair enrollment identity"_ctv);
-        return false;
-      }
-    }
-  }
-  // Pending operations are the failover fence. Their immutable electorate is
-  // validated before any leader can re-drive delivery.
-  return true;
-}
-
-// Keep pair roots out of the public runtime codec.  The caller owns the
-// private sidecar/envelope storage; this helper only binds each root to one
-// already-validated immutable descriptor and clears the public copy after the
-// complete candidate sidecar has been assembled.
-static bool prodigyExtractPersistentClusterPairEnrollmentRoots(
-    Vector<ProdigyClusterPairEnrollment>& enrollments,
-    uint128_t localClusterUUID,
-    uint64_t runtimeAuthorityGeneration,
-    Vector<ProdigyPersistentClusterPairEnrollmentRootSecret>& roots,
-    String *failure = nullptr)
-{
-  if (!prodigyValidatePersistentClusterPairEnrollmentDescriptors(
-          enrollments, localClusterUUID, runtimeAuthorityGeneration, true, false, failure))
-    return false;
-
-  Vector<ProdigyPersistentClusterPairEnrollmentRootSecret> candidateRoots = {};
-  for (const ProdigyClusterPairEnrollment& enrollment : enrollments)
-  {
-    if (enrollment.state == ProdigyClusterPairEnrollmentState::revoked) continue;
-    ProdigyPersistentClusterPairEnrollmentRootSecret rootSecret = {};
-    rootSecret.pairUUID = enrollment.pairUUID;
-    rootSecret.localClusterUUID = enrollment.localClusterUUID;
-    rootSecret.peerClusterUUID = enrollment.peerClusterUUID;
-    rootSecret.operationUUID = enrollment.operationUUID;
-    rootSecret.rootGeneration = enrollment.rootGeneration;
-    rootSecret.agreedKeyEpoch = enrollment.agreedKeyEpoch;
-    rootSecret.localAuthorityGeneration = enrollment.localAuthorityGeneration;
-    std::memcpy(rootSecret.root, enrollment.root, sizeof(rootSecret.root));
-    candidateRoots.push_back(std::move(rootSecret));
-  }
-
-  for (ProdigyClusterPairEnrollment& enrollment : enrollments)
-    prodigyClearPersistentSecretBytes(enrollment.root, sizeof(enrollment.root));
-  roots = std::move(candidateRoots);
-  if (failure) failure->clear();
-  return true;
-}
-
-// Validate all public descriptors and sidecars before changing any enrollment.
-// This is shared by snapshot loading and authenticated Brain transition intake.
-static bool prodigyHydratePersistentClusterPairEnrollmentRoots(
-    Vector<ProdigyClusterPairEnrollment>& enrollments,
-    const Vector<ProdigyPersistentClusterPairEnrollmentRootSecret>& roots,
-    uint128_t localClusterUUID,
-    uint64_t runtimeAuthorityGeneration,
-    String *failure = nullptr)
-{
-  if (enrollments.size() > ProdigyClusterPairEnrollmentMaximumRecords ||
-      roots.size() > ProdigyClusterPairEnrollmentMaximumRecords)
-  {
-    if (failure) failure->assign("persistent brain snapshot has too many cluster pair enrollment records"_ctv);
-    return false;
-  }
-  if (!prodigyValidatePersistentClusterPairEnrollmentDescriptors(
-          enrollments, localClusterUUID, runtimeAuthorityGeneration, false, false, failure))
-    return false;
-
-  Vector<ProdigyClusterPairEnrollment> hydrated = enrollments;
-  for (uint32_t left = 0; left < hydrated.size(); ++left)
-  {
-    const ProdigyClusterPairEnrollment& enrollment = hydrated[left];
-    uint32_t matches = 0;
-    const ProdigyPersistentClusterPairEnrollmentRootSecret *matched = nullptr;
-    for (const auto& rootSecret : roots)
-    {
-      if (rootSecret.matches(enrollment))
-      {
-        ++matches;
-        matched = &rootSecret;
-      }
-    }
-    if (enrollment.state == ProdigyClusterPairEnrollmentState::revoked)
-    {
-      if (matches != 0)
-      {
-        if (failure) failure->assign("persistent brain snapshot revoked cluster pair enrollment has a root"_ctv);
-        return false;
-      }
-      continue;
-    }
-    if (matches != 1 || matched == nullptr || matched->rootIsZero())
-    {
-      if (failure) failure->assign("persistent brain snapshot cluster pair enrollment has no unique private root"_ctv);
-      return false;
-    }
-  }
-  for (const auto& rootSecret : roots)
-  {
-    uint32_t matches = 0;
-    for (const auto& enrollment : hydrated)
-      matches += enrollment.state != ProdigyClusterPairEnrollmentState::revoked && rootSecret.matches(enrollment);
-    if (matches != 1 || rootSecret.rootIsZero())
-    {
-      if (failure) failure->assign("persistent brain snapshot cluster pair root is orphaned or stale"_ctv);
-      return false;
-    }
-  }
-  for (ProdigyClusterPairEnrollment& enrollment : hydrated)
-  {
-    if (enrollment.state == ProdigyClusterPairEnrollmentState::revoked) continue;
-    for (const auto& rootSecret : roots)
-    {
-      if (rootSecret.matches(enrollment))
-      {
-        std::memcpy(enrollment.root, rootSecret.root, sizeof(enrollment.root));
-        break;
-      }
-    }
-  }
-  enrollments = std::move(hydrated);
-  if (failure) failure->clear();
-  return true;
-}
 
 static bool prodigyTransportCredentialSameDescriptorIgnoringState(
     const ProdigyTransportCredentialEnrollment& lhs, const ProdigyTransportCredentialEnrollment& rhs)
@@ -4109,41 +3843,12 @@ static inline bool prodigyExtractPersistentBrainSnapshotSecrets(
   publicSnapshot = {};
   secrets.clear();
   if (failure) failure->clear();
-  // Deployment permissions are public runtime policy, but they still bind to
-  // this snapshot's local authority generation and cluster identity.  Check
-  // them before accepting a snapshot for either public or private storage.
+  // The machine fragment registry is public runtime state. Check it before
+  // accepting a snapshot for either public or private storage.
   if (!prodigyMachineFragmentAssignmentsValid(
           snapshot.masterAuthority.runtimeState.machineFragmentAssignments))
   {
     if (failure) failure->assign("persistent brain snapshot machine fragment registry is malformed"_ctv);
-    return false;
-  }
-  if (!snapshot.masterAuthority.runtimeState.localCousinServicePermissions.empty() &&
-      !prodigyLocalCousinServicePermissionsValid(
-          snapshot.masterAuthority.runtimeState.localCousinServicePermissions,
-          snapshot.brainConfig.clusterUUID,
-          snapshot.masterAuthority.runtimeState.generation))
-  {
-    if (failure) failure->assign("persistent brain snapshot local cousin service permission is malformed"_ctv);
-    return false;
-  }
-  if (!prodigyValidatePersistentClusterPairEnrollmentDescriptors(
-          snapshot.masterAuthority.runtimeState.clusterPairEnrollments,
-          snapshot.brainConfig.clusterUUID,
-          snapshot.masterAuthority.runtimeState.generation,
-          true,
-          false,
-          failure))
-  {
-    return false;
-  }
-  if (!prodigyValidateClusterPairEnrollmentOperations(
-          snapshot.masterAuthority.runtimeState.clusterPairEnrollments,
-          snapshot.masterAuthority.runtimeState.clusterPairEnrollmentOperations,
-          snapshot.masterAuthority.runtimeState.generation,
-          &snapshot.masterAuthority.runtimeState.transportCredentialEnrollments))
-  {
-    if (failure) failure->assign("persistent brain snapshot cluster pair operation is malformed"_ctv);
     return false;
   }
   if (!prodigyValidatePersistentTransportCredentialEnrollments(
@@ -4173,18 +3878,6 @@ static inline bool prodigyExtractPersistentBrainSnapshotSecrets(
     authoritySecret.clear();
   }
   publicSnapshot.masterAuthority.runtimeState.transportCredentialAuthorityRoot = {};
-
-  if (!prodigyExtractPersistentClusterPairEnrollmentRoots(
-          publicSnapshot.masterAuthority.runtimeState.clusterPairEnrollments,
-          publicSnapshot.brainConfig.clusterUUID,
-          publicSnapshot.masterAuthority.runtimeState.generation,
-          secrets.clusterPairEnrollmentRootSecrets,
-          failure))
-  {
-    secrets.clear();
-    publicSnapshot = {};
-    return false;
-  }
 
   secrets.localContainerBootstraps =
       std::move(publicSnapshot.masterAuthority.runtimeState.updateSelf.localContainerBootstraps);
@@ -4416,24 +4109,6 @@ static inline bool prodigyApplyPersistentBrainSnapshotSecrets(
     if (failure) failure->assign("persistent brain snapshot machine fragment registry is malformed"_ctv);
     return false;
   }
-  if (!snapshot.masterAuthority.runtimeState.localCousinServicePermissions.empty() &&
-      !prodigyLocalCousinServicePermissionsValid(
-          snapshot.masterAuthority.runtimeState.localCousinServicePermissions,
-          snapshot.brainConfig.clusterUUID,
-          snapshot.masterAuthority.runtimeState.generation))
-  {
-    if (failure) failure->assign("persistent brain snapshot local cousin service permission is malformed"_ctv);
-    return false;
-  }
-  if (!prodigyValidateClusterPairEnrollmentOperations(
-          snapshot.masterAuthority.runtimeState.clusterPairEnrollments,
-          snapshot.masterAuthority.runtimeState.clusterPairEnrollmentOperations,
-          snapshot.masterAuthority.runtimeState.generation,
-          &snapshot.masterAuthority.runtimeState.transportCredentialEnrollments))
-  {
-    if (failure) failure->assign("persistent brain snapshot cluster pair operation is malformed"_ctv);
-    return false;
-  }
   if (!prodigyValidatePersistentTransportCredentialEnrollments(
           snapshot.masterAuthority.runtimeState.transportCredentialEnrollments,
           transportAuthorityRoot,
@@ -4444,14 +4119,6 @@ static inline bool prodigyApplyPersistentBrainSnapshotSecrets(
           snapshot.masterAuthority.runtimeState.transportCredentialEnrollmentOperations,
           snapshot.masterAuthority.runtimeState.transportCredentialEnrollments,
           snapshot.masterAuthority.runtimeState.generation, failure)) return false;
-
-  if (!prodigyHydratePersistentClusterPairEnrollmentRoots(
-          snapshot.masterAuthority.runtimeState.clusterPairEnrollments,
-          secrets.clusterPairEnrollmentRootSecrets,
-          snapshot.brainConfig.clusterUUID,
-          snapshot.masterAuthority.runtimeState.generation,
-          failure))
-    return false;
 
   if (transportAuthorityRoot != nullptr)
     snapshot.masterAuthority.runtimeState.transportCredentialAuthorityRoot = *transportAuthorityRoot;
@@ -4892,21 +4559,6 @@ static bool prodigyPersistentSnapshotServingRuntimeDescriptorsNeedNoSecrets(
   return true;
 }
 
-static bool prodigyPersistentSnapshotClusterPairEnrollmentsNeedNoSecrets(
-    const ProdigyPersistentBrainSnapshot& snapshot, String *failure = nullptr)
-{
-  if (prodigyValidatePersistentClusterPairEnrollmentDescriptors(
-          snapshot.masterAuthority.runtimeState.clusterPairEnrollments,
-          snapshot.brainConfig.clusterUUID,
-          snapshot.masterAuthority.runtimeState.generation,
-          false,
-          true,
-          failure)) return true;
-  if (failure && failure->size() == 0)
-    failure->assign("persistent brain snapshot cluster pair private root sidecar is missing"_ctv);
-  return false;
-}
-
 static bool prodigyPersistentSnapshotTransportCredentialEnrollmentsNeedNoSecrets(
     const ProdigyPersistentBrainSnapshot& snapshot, String *failure = nullptr)
 {
@@ -4940,14 +4592,6 @@ static inline void prodigyExtractPersistentLocalBrainStateSecrets(
     secrets.transportLifecycleTargetCredential = state.transportCredentialLifecycleProjection.target.self;
     OPENSSL_cleanse(publicState.transportCredentialLifecycleProjection.target.self.secret,
                     sizeof(publicState.transportCredentialLifecycleProjection.target.self.secret));
-  }
-  if (state.clusterPairControlProjection.protocolVersion != 0)
-  {
-    secrets.clusterPairControlClusterUUID = state.clusterPairControlProjection.localClusterUUID;
-    secrets.clusterPairControlNodeUUID = state.clusterPairControlProjection.nodeUUID;
-    secrets.clusterPairControlAuthorityGeneration = state.clusterPairControlProjection.committedAuthorityGeneration;
-    secrets.clusterPairControlCredentials = state.clusterPairControlProjection.credentials;
-    for (auto& credential : publicState.clusterPairControlProjection.credentials) OPENSSL_cleanse(credential.psk, sizeof(credential.psk));
   }
 }
 
@@ -4996,45 +4640,9 @@ static inline bool prodigyApplyPersistentLocalBrainStateSecrets(
   }
   else if (secrets.transportLifecycleTargetCredential.nodeUUID != 0) return false;
   if (!prodigyLocalTransportCredentialStateValid(candidate)) return false;
-  if (state.clusterPairControlProjection.protocolVersion != 0)
-  {
-    if (state.clusterPairControlProjection.localClusterUUID != state.ownerClusterUUID ||
-        state.clusterPairControlProjection.nodeUUID != state.uuid ||
-        secrets.clusterPairControlClusterUUID != state.ownerClusterUUID || secrets.clusterPairControlNodeUUID != state.uuid ||
-        secrets.clusterPairControlAuthorityGeneration != state.clusterPairControlProjection.committedAuthorityGeneration) return false;
-    if (secrets.clusterPairControlCredentials.size() != state.clusterPairControlProjection.credentials.size()) return false;
-    auto projection = state.clusterPairControlProjection;
-    for (uint32_t index = 0; index < projection.credentials.size(); ++index)
-    {
-      const auto& supplied = secrets.clusterPairControlCredentials[index];
-      auto& credential = projection.credentials[index];
-      if (credential.pairUUID != supplied.pairUUID || credential.rootGeneration != supplied.rootGeneration || credential.keyEpoch != supplied.keyEpoch || credential.localClaim != supplied.localClaim || credential.remoteClaim != supplied.remoteClaim || credential.canonicalContext != supplied.canonicalContext || credential.initiator != supplied.initiator || credential.responder != supplied.responder) return false;
-      std::memcpy(credential.psk, supplied.psk, sizeof(credential.psk));
-    }
-    if (!prodigyLocalClusterPairControlProjectionValid(projection, true)) return false;
-    candidate.clusterPairControlProjection = std::move(projection);
-  }
-  else if (!secrets.clusterPairControlCredentials.empty() || secrets.clusterPairControlAuthorityGeneration != 0 ||
-      secrets.clusterPairControlClusterUUID != 0 || secrets.clusterPairControlNodeUUID != 0) return false;
   candidate.transportTLS.clusterRootKeyPem = secrets.clusterRootKeyPem;
   candidate.transportTLS.localKeyPem = secrets.localKeyPem;
   state = std::move(candidate);
-  return true;
-}
-
-static inline bool prodigyApplyLocalClusterPairControlProjection(
-    ProdigyPersistentLocalBrainState& state, const ProdigyLocalClusterPairControlProjection& incoming)
-{
-  if (!prodigyLocalTransportCredentialStateValid(state) ||
-      !prodigyLocalClusterPairControlProjectionValid(incoming, true) ||
-      incoming.localClusterUUID != state.ownerClusterUUID || incoming.nodeUUID != state.uuid) return false;
-  const auto& current = state.clusterPairControlProjection;
-  if (current.protocolVersion != 0) {
-    if (incoming.committedAuthorityGeneration < current.committedAuthorityGeneration) return false;
-    if (incoming.committedAuthorityGeneration == current.committedAuthorityGeneration)
-      return prodigyLocalClusterPairControlProjectionEqual(incoming, current);
-  }
-  state.clusterPairControlProjection = incoming;
   return true;
 }
 
@@ -5610,13 +5218,7 @@ public:
                  stored.state.masterAuthority.runtimeState.machineFragmentAssignments) ||
              !prodigyPersistentSnapshotRetirementDescriptorsNeedNoSecrets(stored.state, failure) ||
              !prodigyPersistentSnapshotServingRuntimeDescriptorsNeedNoSecrets(stored.state, failure) ||
-             !prodigyPersistentSnapshotClusterPairEnrollmentsNeedNoSecrets(stored.state, failure) ||
-             !prodigyPersistentSnapshotTransportCredentialEnrollmentsNeedNoSecrets(stored.state, failure) ||
-             (!stored.state.masterAuthority.runtimeState.localCousinServicePermissions.empty() &&
-              !prodigyLocalCousinServicePermissionsValid(
-                  stored.state.masterAuthority.runtimeState.localCousinServicePermissions,
-                  stored.state.brainConfig.clusterUUID,
-                  stored.state.masterAuthority.runtimeState.generation)))
+             !prodigyPersistentSnapshotTransportCredentialEnrollmentsNeedNoSecrets(stored.state, failure))
     {
       if (failure && failure->empty()) failure->assign("persistent brain snapshot has invalid zero-version secrets"_ctv);
       clearSecrets();
@@ -5814,16 +5416,10 @@ public:
     }
     else if (prodigyPersistentSnapshotRetirementDescriptorsNeedNoSecrets(snapshot, failure) == false ||
              prodigyPersistentSnapshotServingRuntimeDescriptorsNeedNoSecrets(snapshot, failure) == false ||
-             prodigyPersistentSnapshotClusterPairEnrollmentsNeedNoSecrets(snapshot, failure) == false ||
-             prodigyPersistentSnapshotTransportCredentialEnrollmentsNeedNoSecrets(snapshot, failure) == false ||
-             (!snapshot.masterAuthority.runtimeState.localCousinServicePermissions.empty() &&
-              !prodigyLocalCousinServicePermissionsValid(
-                  snapshot.masterAuthority.runtimeState.localCousinServicePermissions,
-                  snapshot.brainConfig.clusterUUID,
-                  snapshot.masterAuthority.runtimeState.generation)))
+             prodigyPersistentSnapshotTransportCredentialEnrollmentsNeedNoSecrets(snapshot, failure) == false)
     {
       if (failure && failure->empty())
-        failure->assign("persistent brain snapshot local cousin service permission is malformed"_ctv);
+        failure->assign("persistent brain snapshot has invalid zero-version secrets"_ctv);
       return false;
     }
 

@@ -1,7 +1,5 @@
 #pragma once
 
-#include <prodigy/pair.private.bgp.secret.h>
-
 #include <services/bitsery.h>
 #include <services/crypto.h>
 #include <services/filesystem.h>
@@ -110,21 +108,9 @@ public:
   bool statefulServingAuthorityCapabilityAcknowledged = false;
   bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
   bool localTopologyHandoffCapabilityAcknowledged = false;
-  bool qualificationCancellationCapabilityAcknowledged = false;
   bool hotRetainedHandoffCapabilityAcknowledged = false;
   bool hotRetainedCancellationCapabilityAcknowledged = false;
-  bool allMastersSeedBootstrapCapabilityAcknowledged = false;
-  bool initialAllMastersSeedBootstrapCapabilityAcknowledged = false;
   bool memberSeedBootstrapCapabilityAcknowledged = false;
-  bool clusterPairEnrollmentCapabilityAcknowledged = false;
-  bool clusterPairOperationsCapabilityAcknowledged = false;
-  bool clusterPairRevocationCapabilityAcknowledged = false;
-  bool clusterPairEpochRotationCapabilityAcknowledged = false;
-  bool clusterPairPrivateDiscoveryCapabilityAcknowledged = false;
-  bool localCousinServicePermissionCapabilityAcknowledged = false;
-  bool localCousinServicePermissionBaselineCapabilityAcknowledged = false;
-  bool localCousinServicePurposeCapabilityAcknowledged = false;
-  bool cousinRouteCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
   bool authorityElectionCapabilityAcknowledged = false;
   uint64_t authorityElectionRequestNonce = 0;
@@ -158,16 +144,6 @@ public:
   // next reconciliation request clears the marker if it still lacks the blob;
   // a stale completion cannot suppress a fresh peer generation.
   bytell_hash_map<uint64_t, uint32_t> queuedStoreArtifactTransportEpochs = {};
-  // A gateway launch on another Brain host waits for that exact peer to report
-  // the verified artifact from its local system store.  This inventory is a
-  // transport observation, not durable authority: reconnecting or replacing
-  // the peer stream must earn a fresh receipt before another launch dispatch.
-  Vector<SystemContainerArtifactRef> crossClusterMasqueGatewayArtifactInventory = {};
-  uint128_t crossClusterMasqueGatewayArtifactInventoryPeerUUID = 0;
-  int64_t crossClusterMasqueGatewayArtifactInventoryPeerBootNs = 0;
-  uint64_t crossClusterMasqueGatewayArtifactInventoryIOGeneration = 0;
-  uint32_t crossClusterMasqueGatewayArtifactInventoryTransportEpoch = 0;
-  int crossClusterMasqueGatewayArtifactInventoryFileSlot = -1;
   uint8_t datacenterFragment = 0;
   String kernel;
   String osID;
@@ -217,38 +193,6 @@ public:
     authorityElectionDigest.clear();
   }
 
-  void clearCrossClusterMasqueGatewayArtifactInventory()
-  {
-    crossClusterMasqueGatewayArtifactInventory.clear();
-    crossClusterMasqueGatewayArtifactInventoryPeerUUID = 0;
-    crossClusterMasqueGatewayArtifactInventoryPeerBootNs = 0;
-    crossClusterMasqueGatewayArtifactInventoryIOGeneration = 0;
-    crossClusterMasqueGatewayArtifactInventoryTransportEpoch = 0;
-    crossClusterMasqueGatewayArtifactInventoryFileSlot = -1;
-  }
-
-  void noteCrossClusterMasqueGatewayArtifactInventory(
-      const Vector<SystemContainerArtifactRef>& inventory)
-  {
-    crossClusterMasqueGatewayArtifactInventory = inventory;
-    crossClusterMasqueGatewayArtifactInventoryPeerUUID = uuid;
-    crossClusterMasqueGatewayArtifactInventoryPeerBootNs = boottimens;
-    crossClusterMasqueGatewayArtifactInventoryIOGeneration = ioGeneration;
-    crossClusterMasqueGatewayArtifactInventoryTransportEpoch = transportEpoch;
-    crossClusterMasqueGatewayArtifactInventoryFileSlot = fslot;
-  }
-
-  bool crossClusterMasqueGatewayArtifactInventoryCurrent() const
-  {
-    return crossClusterMasqueGatewayArtifactInventoryPeerUUID != 0 &&
-        crossClusterMasqueGatewayArtifactInventoryPeerUUID == uuid &&
-        crossClusterMasqueGatewayArtifactInventoryPeerBootNs != 0 &&
-        crossClusterMasqueGatewayArtifactInventoryPeerBootNs == boottimens &&
-        crossClusterMasqueGatewayArtifactInventoryIOGeneration == ioGeneration &&
-        crossClusterMasqueGatewayArtifactInventoryTransportEpoch == transportEpoch &&
-        crossClusterMasqueGatewayArtifactInventoryFileSlot == fslot;
-  }
-
   void reset() override
   {
     ProdigyArtifactStream::reset();
@@ -262,25 +206,12 @@ public:
     statefulServingAuthorityCapabilityAcknowledged = false;
     dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
     localTopologyHandoffCapabilityAcknowledged = false;
-    qualificationCancellationCapabilityAcknowledged = false;
     hotRetainedHandoffCapabilityAcknowledged = false;
     hotRetainedCancellationCapabilityAcknowledged = false;
-    allMastersSeedBootstrapCapabilityAcknowledged = false;
-    initialAllMastersSeedBootstrapCapabilityAcknowledged = false;
     memberSeedBootstrapCapabilityAcknowledged = false;
-    clusterPairEnrollmentCapabilityAcknowledged = false;
-    clusterPairOperationsCapabilityAcknowledged = false;
-    clusterPairRevocationCapabilityAcknowledged = false;
-    clusterPairEpochRotationCapabilityAcknowledged = false;
-    clusterPairPrivateDiscoveryCapabilityAcknowledged = false;
-    localCousinServicePermissionCapabilityAcknowledged = false;
-    localCousinServicePermissionBaselineCapabilityAcknowledged = false;
-    localCousinServicePurposeCapabilityAcknowledged = false;
-    cousinRouteCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
     clearAuthorityElectionObservation();
-    clearCrossClusterMasqueGatewayArtifactInventory();
     containerRetirementCapabilityUUID = 0;
     containerRetirementCapabilityBootNs = 0;
     containerRetirementCapabilityIOGeneration = 0;
@@ -300,7 +231,6 @@ public:
 
   void noteTransportActivated(void)
   {
-    clearCrossClusterMasqueGatewayArtifactInventory();
     int64_t nowMs = Time::msSinceBoot();
     lastReceiveMs = nowMs;
     lastMasterRegistrationAdvertiseMs = 0;
@@ -900,12 +830,6 @@ public:
   // The conservative default preserves the historical bridge-slot route.
   virtual bool useStatefulLocalTopologySiblingReplay(uint64_t, uint64_t, uint32_t, uint32_t) const { return false; }
   virtual bool localTopologyTargetCohortActivated(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t) const { return false; }
-  virtual bool desiredGlobalSingleWriterMembership(uint64_t, GlobalSingleWriterMembershipProjection&) const { return false; }
-  virtual const Vector<GlobalSingleWriterMembershipProjection>& globalSingleWriterMemberships() const
-  {
-    static const Vector<GlobalSingleWriterMembershipProjection> empty;
-    return empty;
-  }
   virtual bool containerAllocationJournal(ProdigyContainerRetirementJournal&) const { return true; }
   virtual bool hotRetainedReleasesAcknowledged() const { return true; }
 
@@ -922,13 +846,9 @@ public:
     ProdigyContainerRetirementJournal journal;
     if (!containerAllocationJournal(journal)) return 0;
     const auto unavailable = [&](uint128_t uuid) {
-      if (!uuid || containers.contains(uuid) || prodigyHotRetainedSuccessorUUIDReserved(journal, uuid) ||
+      return !uuid || containers.contains(uuid) || prodigyHotRetainedSuccessorUUIDReserved(journal, uuid) ||
           (!fixedUUID && prodigyFindContainerRetirementIntentInValidatedJournal(journal, uuid)) ||
-          std::find(staged.begin(), staged.end(), uuid) != staged.end()) return true;
-      if (fixedUUID) return false;
-      for (const auto& group : globalSingleWriterMemberships()) for (const auto& member : group.members)
-        if (member.containerUUID == uuid) return true;
-      return false;
+          std::find(staged.begin(), staged.end(), uuid) != staged.end();
     };
     if (fixedUUID) return unavailable(fixedUUID) ? 0 : fixedUUID;
     uint128_t uuid = Random::generateNumberWithNBits<128, uint128_t>();
@@ -946,14 +866,11 @@ public:
         !prodigyHotRetainedSuccessorIdentityAllowed(journal, plan, machineUUID, containerUUID, fragment)) return 0;
     return containerUUID;
   }
-  virtual bool desiredAllMastersSeedBootstrap(uint64_t, uint32_t, ProdigyAllMastersSeedBootstrap&) const { return false; }
   // A member-reseed authority names a quarantined predecessor which remains
   // locally retained for evidence, but must not rejoin the serving mesh.
   virtual bool statefulReseedPredecessorExcluded(const ContainerView *) const { return false; }
-  virtual bool allMastersSeedBootstrapAwaitingCancellation(uint64_t) const { return false; }
   virtual bool desiredStatefulReplicaCount(uint64_t, uint32_t, uint32_t&) const { return false; }
   virtual uint32_t desiredStatefulShardGroupCount(uint64_t) const { return 0; }
-  virtual uint32_t historicalNametagRecoveryShardGroups(const DeploymentPlan&) const { return 0; }
   virtual bool currentNametagDatabaseAdvertiser(const MeshNode *) const { return false; }
   virtual StatefulServingResourceAdjustmentAdmission prepareStatefulServingResourceAdjustment(
       ApplicationDeployment *, const ApplicationConfig&)
@@ -1538,22 +1455,13 @@ public:
     return false;
   }
 
-  virtual bool deploymentReplicationAllowedForPeer(uint64_t deploymentID, BrainView *brain) const
-  {
-    (void)deploymentID;
-    (void)brain;
-    return true;
-  }
-
   bool queueBrainDeploymentReplicationToPeer(
       BrainView *brain,
       StringType auto&& serializedPlan,
       StringType auto&& containerBlob)
   {
     DeploymentPlan deploymentPlan = {};
-    if (brain == nullptr || BitseryEngine::deserializeSafe(serializedPlan, deploymentPlan) == false ||
-        !deploymentReplicationAllowedForPeer(deploymentPlan.config.deploymentID(), brain) ||
-        (deploymentPlan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && brain->version < ProdigyGlobalSingleWriterMinimumVersion)) return false;
+    if (brain == nullptr || BitseryEngine::deserializeSafe(serializedPlan, deploymentPlan) == false) return false;
     const uint64_t appendBytes = (uint64_t(serializedPlan.size()) + uint64_t(containerBlob.size()) + brainPeerReplicationFrameHeadroomBytes);
     if (allowBrainPeerReplicationAppend(brain, appendBytes, "replicateDeployment-live"_ctv) == false)
     {
@@ -1586,9 +1494,7 @@ public:
     DeploymentPlan deploymentPlan = {};
     if (brain == nullptr || brain->canQueueSend() == false ||
         !BitseryEngine::deserializeSafe(serializedPlan, deploymentPlan) ||
-        deploymentPlan.config.deploymentID() != deploymentID ||
-        (deploymentPlan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && brain->version < ProdigyGlobalSingleWriterMinimumVersion) ||
-        !deploymentReplicationAllowedForPeer(deploymentID, brain)) return false;
+        deploymentPlan.config.deploymentID() != deploymentID) return false;
     const uint32_t transportEpoch = brain->transportEpoch;
     auto queued = brain->queuedStoreArtifactTransportEpochs.find(deploymentID);
     if (queued != brain->queuedStoreArtifactTransportEpochs.end())
@@ -1688,7 +1594,7 @@ public:
 
   bool queueBrainSystemContainerArtifactReplicationToPeer(SystemContainerKind kind, BrainView *brain, const String& sha256, uint64_t bytes, const String& blob)
   {
-    if (kind != SystemContainerKind::mothershipTunnelProvider && kind != SystemContainerKind::crossClusterMasqueGateway)
+    if (kind != SystemContainerKind::mothershipTunnelProvider)
     {
       return false;
     }
@@ -1772,17 +1678,6 @@ public:
       Machine *machine,
       const bytell_hash_set<uint128_t>& reportedMachineContainerUUIDs);
   void sendNeuronRuntimeEnvironmentConfig(void);
-  virtual void sendNeuronCrossClusterMasqueGatewayAuthority(Machine *machine)
-  {
-    (void)machine;
-  }
-  virtual void appendNeuronCrossClusterMasqueGatewayWhiteholes(Machine *machine)
-  {
-    (void)machine;
-  }
-  void sendNeuronCrossClusterMasqueGatewayAuthorities(void);
-  bool sendNeuronCrossClusterPrivateBGPSecret(Machine *machine, const CrossClusterMasqueGatewayAuthority& authority,
-                                               ProdigyPairPrivateBGPSecretDeliveryResponse& response);
   void sendNeuronSwitchboardRoutableSubnets(void);
   void sendNeuronSwitchboardHostedIngressPrefixes(void);
   void sendNeuronSwitchboardHostedIngressPrefixes(Machine *machine);

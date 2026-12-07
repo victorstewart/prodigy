@@ -87,7 +87,6 @@ public:
   uint32_t stopTestClusterCalls = 0;
   uint32_t stopLocalCalls = 0;
   uint32_t stopAdoptedCalls = 0;
-  uint32_t removeNativeGatewayLoopbackCalls = 0;
   uint32_t clearAdoptedProviderTagsCalls = 0;
   uint32_t destroyCreatedCalls = 0;
 
@@ -142,9 +141,6 @@ public:
     return true;
   }
 
-  bool removeNativeGatewayLoopbackAddressesLocal(const MothershipProdigyCluster& cluster, uint32_t& removed, String *failure = nullptr) override
-  { (void)cluster; removed = 0; if (failure) failure->clear(); return true; }
-
   bool stopAndWipeAdoptedMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) override
   {
     (void)cluster;
@@ -167,8 +163,6 @@ public:
     return true;
   }
 
-  bool removeNativeGatewayLoopbackAddresses(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, uint32_t& removed, String *failure = nullptr) override
-  { (void)cluster; (void)machine; ++removeNativeGatewayLoopbackCalls; removed = 0; if (failure) failure->clear(); return true; }
   bool clearReleasedAdoptedMachineProviderTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) override
   {
     (void)cluster;
@@ -1421,74 +1415,6 @@ int main(void)
                        prodigyResolveOptionalInterfaceDevice(policy.c_str(), configured) && configured == "operator0"_ctv,
                    "private_overlay_policy_preserves_explicit_conflicting_selection");
       std::error_code error = {}; std::filesystem::remove_all(conflictDirectory, error);
-    }
-  }
-
-  {
-    Vector<IPAddress> endpoints = {
-        IPAddress("fd42:147:7::101", true), IPAddress("fd42:147:7::102", true)};
-    String command = {}, failure = {};
-    suite.expect(mothershipBuildNativeGatewayLoopbackRemovalCommand(endpoints, command, &failure) &&
-                     stringContains(command, "'inet6 fd42:147:7::101/128 '") &&
-                     stringContains(command, "'inet6 fd42:147:7::102/128 '") &&
-                     stringContains(command, "'removed=fd42:147:7::101'") &&
-                     stringContains(command, "'removed=fd42:147:7::102'"),
-                 "remove_native_gateway_loopback_emits_exact_address_receipts");
-  }
-
-  {
-    if (::geteuid() != 0)
-    {
-      suite.expect(true, "private_overlay_policy_reader_requires_root_fixture_skipped");
-    }
-    else
-    {
-      char temporary[] = "/tmp/prodigy-private-overlay-reader-XXXXXX";
-      char *directory = ::mkdtemp(temporary);
-      suite.expect(directory != nullptr, "private_overlay_policy_reader_creates_isolated_fixture");
-      if (directory != nullptr)
-      {
-        const std::string policy = std::string(directory) + "/private-overlay-interface";
-        const std::string target = std::string(directory) + "/target";
-        const std::string hardlink = std::string(directory) + "/private-overlay-interface.link";
-        const auto writePolicy = [&](const std::string& path) {
-          std::ofstream output(path); output << "enp8s0\n"; output.close();
-          return output.good();
-        };
-        const auto readPolicy = [&]() {
-          std::string command(mothershipReadPrivateOverlayPolicyCommand().c_str());
-          replaceAll(command, "/etc/prodigy/private-overlay-interface", shellQuote(policy));
-          FILE *pipe = ::popen(("/bin/sh -c " + shellQuote(command)).c_str(), "r");
-          std::string output = {};
-          if (pipe == nullptr) return std::pair<bool, std::string>(false, output);
-          char buffer[32] = {};
-          while (const size_t size = std::fread(buffer, 1, sizeof(buffer), pipe)) output.append(buffer, size);
-          return std::pair<bool, std::string>(::pclose(pipe) == 0, output);
-        };
-        const auto createRegular = [&](mode_t mode) {
-          std::error_code error = {}; std::filesystem::remove(policy, error);
-          std::filesystem::remove(hardlink, error); std::filesystem::remove(target, error);
-          return writePolicy(policy) && ::chmod(policy.c_str(), mode) == 0;
-        };
-        const auto private0600 = createRegular(0600) ? readPolicy() : std::pair<bool, std::string>(false, {});
-        suite.expect(private0600.first && private0600.second == "enp8s0\n",
-                     "private_overlay_policy_reader_accepts_root_owned_0600");
-        const auto readable0644 = createRegular(0644) ? readPolicy() : std::pair<bool, std::string>(false, {});
-        suite.expect(readable0644.first && readable0644.second == "enp8s0\n",
-                     "private_overlay_policy_reader_accepts_root_owned_0644");
-        std::error_code error = {}; std::filesystem::remove(policy, error);
-        const bool symlinkPrepared = writePolicy(target) && ::chmod(target.c_str(), 0600) == 0 &&
-            ::symlink(target.c_str(), policy.c_str()) == 0;
-        suite.expect(symlinkPrepared && !readPolicy().first,
-                     "private_overlay_policy_reader_rejects_symlink");
-        const bool hardlinkPrepared = createRegular(0600) && ::link(policy.c_str(), hardlink.c_str()) == 0;
-        suite.expect(hardlinkPrepared && !readPolicy().first,
-                     "private_overlay_policy_reader_rejects_extra_hardlink");
-        const auto groupWritable = createRegular(0660) ? readPolicy() : std::pair<bool, std::string>(true, {});
-        suite.expect(!groupWritable.first,
-                     "private_overlay_policy_reader_rejects_group_writable_policy");
-        std::filesystem::remove_all(directory, error);
-      }
     }
   }
 

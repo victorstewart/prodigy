@@ -440,7 +440,7 @@ void testACMEAccountStoreInline(TestSuite& suite, const std::string& root)
 
 // Clusters written before named ACME accounts (record V2 through V10) must
 // still load with their inline contact and no account reference; the next
-// write upgrades them to V11 without changing that contact.
+// write upgrades them to V13 without changing that contact.
 void testPreAccountClusterRecordsLoad(TestSuite& suite, const std::string& root)
 {
   String dbPath; dbPath.assign((root + "/pre-account-records").c_str());
@@ -503,34 +503,134 @@ void testPreAccountClusterRecordsLoad(TestSuite& suite, const std::string& root)
     MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, MothershipClusterRegistry::registryColumnFamilies());
     (void)db.read("clusters"_ctv, v10.cluster.name, raw, &failure);
   }
-  const std::string header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=11\n\n";
+  const std::string header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n";
   MothershipProdigyCluster reloaded = {};
   MothershipClusterRegistry registry(dbPath);
   suite.expect(upserted && raw.size() > header.size() && std::memcmp(raw.data(), header.data(), header.size()) == 0 &&
                    registry.getCluster(v10.cluster.name, reloaded, &failure) && reloaded.acme == cluster.acme &&
                    reloaded.acmeAccountName.empty() && reloaded.lastRefreshMs == 77,
-               "rewriting a V10 cluster record upgrades it to V11 and keeps its inline contact");
+               "rewriting a V10 cluster record upgrades it to V13 and keeps its inline contact");
+}
+
+// V10, V11 and V12 cluster records carried the retired cross-cluster mode
+// toggle.  A record whose mode is enabled (or holds an unknown value) fails
+// closed; a disabled record, even with a non-zero generation from an earlier
+// toggle, decodes and is rewritten as V13 with every other field intact.
+void testRetiredCrossClusterModeRecords(TestSuite& suite, const std::string& root)
+{
+  auto encode = [](const char *header, auto& record) {
+    String payload = {};
+    BitseryEngine::serialize(payload, record);
+    String encoded = {};
+    encoded.assign(header);
+    encoded.append(payload);
+    return encoded;
+  };
+  const std::string v13Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n";
+  for (uint32_t version : {10u, 11u, 12u})
+  {
+    for (uint8_t mode : {uint8_t(0), uint8_t(1), uint8_t(2)})
+    {
+      std::string label = "v" + std::to_string(version) + "-mode" + std::to_string(mode);
+      String dbPath; dbPath.assign((root + "/retired-cross-cluster-mode-" + label).c_str());
+      MothershipProdigyCluster cluster = largeCluster(version * 10 + mode);
+      const std::string clusterName = "retired-mode-" + label;
+      cluster.name = String{};
+      cluster.name.append(clusterName.data(), clusterName.size());
+      cluster.clusterUUID = uint128_t(0xC10000) + version * 16 + mode;
+      cluster.datacenterFragment = 4;
+      String encoded = {};
+      if (version == 10)
+      {
+        MothershipProdigyClusterRecordV10 record = {};
+        record.cluster = cluster;
+        record.retiredCrossClusterMode = mode;
+        record.retiredCrossClusterModeGeneration = 3;
+        encoded = encode("PRODIGY-MOTHERSHIP-CLUSTER\nversion=10\n\n", record);
+      }
+      else
+      {
+        MothershipProdigyClusterRecordV12 record = {};
+        record.prior.cluster = cluster;
+        record.prior.retiredCrossClusterMode = mode;
+        record.prior.retiredCrossClusterModeGeneration = 3;
+        encoded = version == 11 ? encode("PRODIGY-MOTHERSHIP-CLUSTER\nversion=11\n\n", record.prior) :
+                                  encode("PRODIGY-MOTHERSHIP-CLUSTER\nversion=12\n\n", record);
+      }
+      String failure;
+      bool written = false;
+      {
+        MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, MothershipClusterRegistry::registryColumnFamilies());
+        written = db.write("clusters"_ctv, cluster.name, encoded, &failure);
+      }
+      MothershipProdigyCluster loaded = {};
+      bool decoded = false, upserted = false;
+      {
+        MothershipClusterRegistry registry(dbPath);
+        decoded = registry.getCluster(cluster.name, loaded, &failure);
+        if (decoded && mode == 0)
+        {
+          loaded.lastRefreshMs = 91;
+          upserted = registry.upsertCluster(loaded, nullptr, &failure);
+        }
+      }
+      if (!written || decoded != (mode == 0) || (mode == 0 && !upserted))
+        std::fprintf(stderr, "%s: name=%zu written=%d decoded=%d upserted=%d failure=%s\n", label.c_str(), size_t(cluster.name.size()), int(written), int(decoded),
+                     int(upserted), failure.c_str());
+      if (mode != 0)
+      {
+        std::string name = label + " cluster record with the retired cross-cluster mode set fails closed";
+        suite.expect(written && !decoded, name.c_str());
+        continue;
+      }
+      String raw = {};
+      {
+        MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, MothershipClusterRegistry::registryColumnFamilies());
+        (void)db.read("clusters"_ctv, cluster.name, raw, &failure);
+      }
+      MothershipProdigyCluster reloaded = {};
+      bool reread = false;
+      {
+        MothershipClusterRegistry registry(dbPath);
+        reread = registry.getCluster(cluster.name, reloaded, &failure);
+      }
+      std::string name = label + " disabled cluster record decodes and round-trips as V13";
+      suite.expect(written && decoded && upserted && reread && loaded.clusterUUID == cluster.clusterUUID &&
+                       raw.size() > v13Header.size() && std::memcmp(raw.data(), v13Header.data(), v13Header.size()) == 0 &&
+                       reloaded.name.equals(cluster.name) && reloaded.clusterUUID == cluster.clusterUUID &&
+                       reloaded.datacenterFragment == cluster.datacenterFragment &&
+                       reloaded.lastRefreshFailure.equals(cluster.lastRefreshFailure) && reloaded.lastRefreshMs == 91,
+                   name.c_str());
+    }
+  }
 }
 
 // A registry written before the single-cluster cleanup holds column families
-// that are no longer declared, such as "production_pairs".  The current
-// declared list must still open that store, serve and persist cluster records,
-// and leave the retired family and its record untouched.
+// that are no longer declared, such as "production_pairs" or the cross-cluster
+// COUSIN, pair, MASQUE gateway, path-fault and application-placement families.
+// The current declared list must still open that store, serve and persist
+// cluster records, and leave every retired family and its record untouched.
 void testRetiredFamilyStoreOpens(TestSuite& suite, const std::string& root)
 {
   const std::string path = root + "/retired-family";
   String dbPath; dbPath.assign(path.c_str());
   const std::vector<std::string> declared = MothershipClusterRegistry::registryColumnFamilies();
-  const std::string retired = "production_pairs";
-  suite.expect(std::find(declared.begin(), declared.end(), retired) == declared.end(),
-               "retired production_pairs family is no longer declared");
+  const std::vector<std::string> retiredFamilies = {
+      "production_pairs", "test_pair_boundaries", "cousin_routes", "cousin_route_receipts",
+      "cluster_pair_enrollments", "cross_cluster_masque_gateways", "cross_cluster_path_fault_lifecycles",
+      "cross_cluster_path_fault_lifecycle_history", "application_placements"};
+  bool noneDeclared = true;
+  for (const auto& family : retiredFamilies)
+    noneDeclared = noneDeclared && std::find(declared.begin(), declared.end(), family) == declared.end();
+  suite.expect(noneDeclared, "retired multi-cluster families are no longer declared");
   std::vector<std::string> previous = declared;
-  previous.push_back(retired);
+  for (const auto& family : retiredFamilies) previous.push_back(family);
   String failure;
-  bool written = false;
+  bool written = true;
   {
     MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, previous);
-    written = db.write(String(retired.c_str()), "operation"_ctv, String(filled(512, 99).c_str()), &failure);
+    for (const auto& family : retiredFamilies)
+      written = written && db.write(String(family.c_str()), "operation"_ctv, String(filled(512, 99).c_str()), &failure);
   }
   bool created = false;
   {
@@ -546,9 +646,10 @@ void testRetiredFamilyStoreOpens(TestSuite& suite, const std::string& root)
   }
   Records records;
   suite.expect(created && reopened, "registry with a retired family opens with the current declared list");
-  suite.expect(snapshot(path, records) && records.count(retired) && records[retired].size() == 1 &&
-                   records[retired]["operation"] == filled(512, 99),
-               "retired family and its record are left intact");
+  bool intact = snapshot(path, records);
+  for (const auto& family : retiredFamilies)
+    intact = intact && records.count(family) && records[family].size() == 1 && records[family]["operation"] == filled(512, 99);
+  suite.expect(intact, "retired families and their records are left intact");
 }
 
 void testUndeclaredFamilyRefused(TestSuite& suite, const std::string& root)
@@ -579,6 +680,7 @@ int main(void)
   testUndeclaredFamilyRefused(suite, root);
   testRetiredFamilyStoreOpens(suite, root);
   testPreAccountClusterRecordsLoad(suite, root);
+  testRetiredCrossClusterModeRecords(suite, root);
   testSmallLegacyStoreConvertedInPlace(suite, root);
   testLegacyStoreRewrite(suite, root);
   testStoreAtSegmentCapRepaired(suite, root);

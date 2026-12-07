@@ -337,37 +337,14 @@ static void testBootstrapSemanticOrderAndTrailingFences(TestSuite& suite)
   Hasher::setThreadSeed(priorHasherSeed);
 }
 
-static void testQualificationCancellationJournal(TestSuite& suite)
+// Kind 4 carried the retired cross-cluster qualification cancellation. It is
+// reserved: a journal naming it fails closed in every layout that can carry it.
+static void testRetiredQualificationCancellationRejected(TestSuite& suite)
 {
-  auto journal = makeJournal(2); journal.version = ProdigyContainerRetirementJournal::qualificationVersion;
-  for (auto& intent : journal.intents) {
-    intent.kind = ProdigyContainerRetirementKind::qualificationStatefulCancellation;
-    intent.topologyOperationID = 0; intent.sourceEpoch = intent.targetEpoch = 0;
-    intent.qualificationOperationUUID = 123;
-    intent.qualificationPlacementSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
-  }
-  suite.expect(prodigyValidateContainerRetirementJournal(journal), "qualification_retirement_valid");
-  String encoded; auto copy = journal; ProdigyContainerRetirementJournal restored = {};
-  suite.expect(BitseryEngine::serialize(encoded, copy) && BitseryEngine::deserializeSafe(encoded, restored) &&
-      prodigyValidateContainerRetirementJournal(restored) && restored.intents[0].sameIdentity(journal.intents[0]),
-      "qualification_retirement_roundtrip");
-  auto stale = journal; stale.version = ProdigyContainerRetirementJournal::statefulVersion;
-  suite.expect(!prodigyValidateContainerRetirementJournal(stale), "qualification_retirement_old_reader_rejected");
-  restored.intents[0].killAcked = true; restored.intents[0].bootstrap.clear();
-  suite.expect(prodigyValidateContainerRetirementJournal(restored) && !restored.intents[1].killAcked,
-      "qualification_retirement_partial_ack_preserved");
-  ProdigyContainerRetirementJournal merged = {};
-  suite.expect(prodigyMergeContainerRetirementJournal(journal, restored, merged) &&
-      merged.intents[0].killAcked && !merged.intents[1].killAcked,
-      "qualification_retirement_partial_ack_merge");
-  auto missing = restored; missing.intents.erase(missing.intents.begin());
-  suite.expect(!prodigyMergeContainerRetirementJournal(restored, missing, merged),
-      "qualification_retirement_missing_member_not_acknowledged");
-  auto changedScope = restored; changedScope.intents[1].qualificationOperationUUID++;
-  suite.expect(!prodigyMergeContainerRetirementJournal(restored, changedScope, merged),
-      "qualification_retirement_changed_scope_rejected");
-  restored.intents[1].qualificationOperationUUID = 0;
-  suite.expect(!prodigyValidateContainerRetirementJournal(restored), "qualification_retirement_missing_scope_rejected");
+  auto journal = makeJournal(2);
+  suite.expect(prodigyValidateContainerRetirementJournal(journal), "retired_qualification_kind_baseline_valid");
+  journal.intents[0].kind = ProdigyContainerRetirementKind::reserved4;
+  suite.expect(!prodigyValidateContainerRetirementJournal(journal), "retired_qualification_kind_rejected");
 }
 
 static void testCarrierCollisionAndBound(TestSuite& suite)
@@ -398,6 +375,6 @@ int main(void)
   testIdentityAndMonotonicAckFences(suite);
   testBootstrapSemanticOrderAndTrailingFences(suite);
   testCarrierCollisionAndBound(suite);
-  testQualificationCancellationJournal(suite);
+  testRetiredQualificationCancellationRejected(suite);
   return suite.failed == 0 ? 0 : 1;
 }

@@ -23,11 +23,6 @@ public:
   Vector<uint32_t> assignedGPUMemoryMBs;
   Vector<AssignedGPUDevice> assignedGPUDevices;
   uint8_t fragment;
-  // Ephemeral launch fence for a durable Truth placement.  The resulting
-  // meshAddress is persisted in the ordinary ContainerPlan; this only stops
-  // the scheduler from replacing an assigned endpoint with a random fragment.
-  uint128_t requiredGlobalSingleWriterMeshAddress = 0;
-  int32_t globalSingleWriterMemberID = 0;
 
   uint32_t nCrashes;
   uint64_t statefulReseedControlGeneration = 0;
@@ -579,12 +574,6 @@ public:
 
     plan.uuid = uuid;
     plan.config = (configOverride ? *configOverride : dplan.config);
-    if (dplan.stateful.writerMode == StatefulWriterMode::globalSingleWriter) {
-      // Preserve the opt-in on replay even if authority is unavailable. An
-      // incomplete present projection is rejected by the launch decoder.
-      plan.globalSingleWriterMembership.protocolVersion = GlobalSingleWriterMembershipProjection::version;
-      if (thisBrain) thisBrain->desiredGlobalSingleWriterMembership(plan.config.deploymentID(), plan.globalSingleWriterMembership);
-    }
     plan.subscriptions = subscriptions;
     plan.advertisements = advertisements;
     plan.requiresDatacenterUniqueTag = dplan.requiresDatacenterUniqueTag;

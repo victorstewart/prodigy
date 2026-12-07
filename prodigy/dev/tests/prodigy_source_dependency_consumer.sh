@@ -37,13 +37,10 @@ _depos_ensure_registry_ready()
 
 add_library(mesh_identity OBJECT mesh_identity.cpp)
 target_link_libraries(mesh_identity PRIVATE prodigy::prodigy)
-add_library(cross_cluster_route OBJECT cross_cluster_route.cpp)
-target_link_libraries(cross_cluster_route PRIVATE prodigy::prodigy)
 CMAKE
 printf '#include <prodigy/container.mesh.identity.h>\n' > "$scratch/consumer/mesh_identity.cpp"
-printf '#include <prodigy/cross.cluster.mesh.route.h>\n' > "$scratch/consumer/cross_cluster_route.cpp"
 
 cmake -S "$scratch/consumer" -B "$scratch/build" \
   -DDEPOS_ROOT="${DEPOS_ROOT:-$scratch/depos}" -DDEPOS_EXECUTABLE="${DEPOS_EXECUTABLE:-}" \
   -DDEPENDENCY_RECIPE_DIR="$repo_root/depofiles" -DBASICS_DEPOFILE="$basics_depofile"
-cmake --build "$scratch/build" --target mesh_identity cross_cluster_route
+cmake --build "$scratch/build" --target mesh_identity

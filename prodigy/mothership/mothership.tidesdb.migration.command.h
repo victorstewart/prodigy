@@ -64,7 +64,6 @@ struct ApprovedPredecessor {
 struct Plan {
   std::string identity, operationRoot, registryRoot, bundle, runtimeRoot, statePath, secretsPath, oldRuntimeSHA, oldBundleSHA, serviceRuntimeSHA, serviceBundleSHA, serviceBundlePath, planSHA;
   bool retainedRecovery = false, mixedPredecessors = false, explicitMixedRuntimeInventory = false;
-  bool initialSeedRuntimeRepair = false;
   uint128_t operationID = 0, clusterUUID = 0; uint64_t schemaVersion = 0;
   uint32_t sealedCanonicalContainerCount = 0, staleCoordinatorCanonicalContainerCount = 0, sealedInterruptedExpectedEchos = 0;
   uint128_t staleExcludedContainerUUID = 0;
@@ -164,11 +163,11 @@ inline Plan parse(const char *file) {
     require(splitRoot, "per-host recovery requires a split installed runtime root");
     p.retainedRecovery=true;
   }
-  simdjson::dom::element repair;
-  if (doc["initialSeedRuntimeRepair"].get(repair)==simdjson::SUCCESS) {
-    require(repair.get_bool().get(p.initialSeedRuntimeRepair)==simdjson::SUCCESS && p.initialSeedRuntimeRepair && version==1,
-            "initial seed runtime repair requires an explicit uniform schema-one plan");
-  }
+  // The retired cross-cluster initial-seed runtime repair used this key.
+  // A plan that still carries it is rejected rather than run as a migration.
+  simdjson::dom::element retiredRepair;
+  require(doc["initialSeedRuntimeRepair"].get(retiredRepair)!=simdjson::SUCCESS,
+          "initial seed runtime repair is retired");
   return p;
 }
 
@@ -696,7 +695,7 @@ public:
   void quiesce() {
     fenceWriters();
     for(size_t index=0; index<plan.machines.size(); ++index) {
-      auto& machine=plan.machines[plan.initialSeedRuntimeRepair ? plan.machines.size()-1-index : index];
+      auto& machine=plan.machines[index];
       // A stopped unit remains stopped through process failure/reentry; no
       // application leaf belongs to this service's cgroup.
       run(machine.uuid,quiesceServiceCommand(plan.retainedRecovery)+observeContainers()+"snapshot_containers > "+quote(remoteRoot+"/containers.stopped")+"; cmp "+quote(remoteRoot+"/containers.before")+" "+quote(remoteRoot+"/containers.stopped"));
@@ -729,18 +728,13 @@ public:
       cmd+=serviceExecStartCheck()+"test \"$(sha256sum "+quote(serviceRoot+"/prodigy")+" | cut -d' ' -f1)\" = "+quote(str(receipt.newRuntimeSHA256)); run(machine.uuid,cmd);
     }
   }
-  void activate(const std::function<void()>& verifySameFormatRepair = {}) {
-    if (plan.initialSeedRuntimeRepair) {
-      require(plan.retainedRecovery && bool(verifySameFormatRepair) && receipt.databases.size()==6,
-              "same-format activation requires the explicit retained repair owner");
-      for (const auto& db:receipt.databases) require(!db.swapped,"same-format repair must not swap databases");
-      if (!receipt.activationBoundaryCrossed) verifySameFormatRepair();
-    } else require(mothershipTidesDBMigrationAllDatabasesSwapped(receipt),"not all databases are prepared for activation");
+  void activate() {
+    require(mothershipTidesDBMigrationAllDatabasesSwapped(receipt),"not all databases are prepared for activation");
     if(!receipt.activationBoundaryCrossed) {
       for(auto& machine:plan.machines) {
         verifyRuntime(machine,serviceRuntimeRoot());
         run(machine.uuid,"test \"$(systemctl show -p MainPID --value prodigy)\" = 0; "+observeContainers()+"snapshot_containers > "+quote(remoteRoot+"/containers.pre-activation")+"; "+
-            (plan.initialSeedRuntimeRepair ? "test ! -s "+quote(remoteRoot+"/containers.pre-activation") : "cmp "+quote(remoteRoot+"/containers.before")+" "+quote(remoteRoot+"/containers.pre-activation")));
+            "cmp "+quote(remoteRoot+"/containers.before")+" "+quote(remoteRoot+"/containers.pre-activation"));
       }
       receipt.activationBoundaryCrossed=true; receipt.phase=MothershipTidesDBMigrationPhase::activationStarted; persist(receipt,nullptr);
     }
@@ -821,7 +815,6 @@ public:
 inline bool run(const char *planPath, bool rollback, String *failure) {
   try {
     Plan plan=parse(planPath);
-    require(!plan.initialSeedRuntimeRepair,"initial seed runtime repair requires the retained recovery command");
     require(!plan.mixedPredecessors,"mixed predecessors require the retained recovery command");
     require(!plan.retainedRecovery,"per-host installed roots require the retained recovery command");
     Execution execution(std::move(plan)); if(rollback) execution.rollback(); else execution.execute(); return true;

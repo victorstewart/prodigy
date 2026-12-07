@@ -188,7 +188,7 @@ static inline bool prodigyBuildContainerServiceDefinitions(
   if (context.roles.topologyBridge != 0 && prodigyStatefulTopologyShouldSubscribeBridge(context.topology))
     addSubscription(context.roles.topologyBridge, ContainerState::scheduled, ContainerState::destroying);
   // Bootstrap starts with an empty store, then pulls its authorized source cut
-  // after ordinary readiness. Keep that direct remote route available without
+  // after ordinary readiness. Keep that direct source route available without
   // creating local legacy-seeding fan-out among bootstrap replicas.
   const bool allMastersBootstrap = prodigyStatefulTopologyIsAllMastersSeedBootstrap(context.topology);
   // Native sibling replay marks the green target by removing the historical

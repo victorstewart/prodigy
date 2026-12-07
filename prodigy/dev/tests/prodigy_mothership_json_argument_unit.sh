@@ -186,57 +186,42 @@ duplicate['apiCredentials']['requiredCredentialNames'] = ['token', 'token']
 cases.append(('duplicate-names', duplicate,
               'apiCredentials.requiredCredentialNames contains duplicate name'))
 
-# Exercise the actual Mothership stateful parser and shared mode validator.
-# A valid global plan stops at missing durable group admission, before RPCs.
-global_plan = copy.deepcopy(plan)
-global_plan['config']['type'] = 'ApplicationType::stateful'
-global_plan['isStateful'] = True
-del global_plan['stateless']
-global_plan['stateful'] = {
+# Exercise the actual Mothership stateful parser and writer-mode validator.
+# Valid single-cluster plans stop at the missing container blob, before RPCs.
+stateful_plan = copy.deepcopy(plan)
+stateful_plan['config']['type'] = 'ApplicationType::stateful'
+stateful_plan['isStateful'] = True
+del stateful_plan['stateless']
+stateful_plan['stateful'] = {
     role + 'Prefix': (42 << 48) | (service << 40) | 1023
     for role, service in [('client', 9), ('sibling', 11), ('cousin', 12), ('seeding', 13), ('sharding', 14)]
 }
-global_plan['stateful'].update(neverShard=True, writerMode='globalSingleWriter')
-cases.append(('global-app42', global_plan,
-              'deploy failed: global single-writer deployment requires an admitted group before dispatch'))
-local_plan = copy.deepcopy(global_plan)
-local_plan['stateful']['writerMode'] = 'localSingleWriter'
-cases.append(('global-opt-out', local_plan, 'no file exists at containerPath provided'))
-all_masters = copy.deepcopy(global_plan)
+stateful_plan['stateful'].update(neverShard=True, writerMode='localSingleWriter')
+cases.append(('local-single-writer', stateful_plan, 'no file exists at containerPath provided'))
+all_masters = copy.deepcopy(stateful_plan)
 all_masters['stateful']['writerMode'] = 'allMasters'
 cases.append(('all-masters-enum', all_masters, 'no file exists at containerPath provided'))
-legacy_plan = copy.deepcopy(global_plan)
-del legacy_plan['stateful']['writerMode']
-legacy_plan['stateful'].update(allMasters=False, globalSingleWriter=True)
-cases.append(('legacy-global-app42', legacy_plan,
-              'deploy failed: global single-writer deployment requires an admitted group before dispatch'))
-for name, flags in [('all-first', {'allMasters': True, 'globalSingleWriter': True}),
-                    ('global-first', {'globalSingleWriter': True, 'allMasters': True})]:
-    candidate = copy.deepcopy(global_plan)
-    del candidate['stateful']['writerMode']
-    candidate['stateful'].update(flags)
-    cases.append((name, candidate, 'deploy failed: stateful.allMasters and globalSingleWriter are mutually exclusive'))
-for field in ('allMasters', 'globalSingleWriter'):
-    candidate = copy.deepcopy(global_plan)
-    candidate['stateful'][field] = False
-    cases.append(('mixed-' + field, candidate, 'deploy failed: stateful.writerMode cannot be combined with legacy writer flags'))
+legacy_all_masters = copy.deepcopy(stateful_plan)
+del legacy_all_masters['stateful']['writerMode']
+legacy_all_masters['stateful'].update(allMasters=True)
+cases.append(('legacy-all-masters', legacy_all_masters, 'no file exists at containerPath provided'))
+mixed = copy.deepcopy(stateful_plan)
+mixed['stateful']['allMasters'] = False
+cases.append(('mixed-allMasters', mixed, 'deploy failed: stateful.writerMode cannot be combined with legacy writer flags'))
+# The cross-cluster global single-writer mode is retired: neither the enum
+# value nor the legacy flag is ever admitted, whatever its value.
+writer_modes = 'stateful.writerMode must be localSingleWriter or allMasters'
 for value, message in [(True, 'stateful.writerMode requires a string'),
-                       ('unknown', 'stateful.writerMode must be localSingleWriter, allMasters, or globalSingleWriter')]:
-    candidate = copy.deepcopy(global_plan)
+                       ('unknown', writer_modes),
+                       ('globalSingleWriter', writer_modes)]:
+    candidate = copy.deepcopy(stateful_plan)
     candidate['stateful']['writerMode'] = value
     cases.append(('invalid-enum-' + str(value), candidate, 'deploy failed: ' + message))
-invalid_mode = 'deploy failed: globalSingleWriter requires a stateful unsharded single-writer plan with distinct mesh roles and no hostnet or horizontal scalers'
-for name, field, value in [('global-sharded', 'neverShard', False),
-                            ('global-role-collision', 'siblingPrefix', global_plan['stateful']['clientPrefix'])]:
-    candidate = copy.deepcopy(global_plan)
-    candidate['stateful'][field] = value
-    cases.append((name, candidate, invalid_mode))
-wrong_type = copy.deepcopy(legacy_plan)
-wrong_type['stateful']['globalSingleWriter'] = 'true'
-cases.append(('global-bool-required', wrong_type, 'deploy failed: stateful.globalSingleWriter requires a bool'))
-hostnet = copy.deepcopy(global_plan)
-hostnet['useHostNetworkNamespace'] = True
-cases.append(('global-hostnet', hostnet, invalid_mode))
+for name, value in [('retired-global-flag', True), ('retired-global-flag-false', False)]:
+    candidate = copy.deepcopy(stateful_plan)
+    del candidate['stateful']['writerMode']
+    candidate['stateful']['globalSingleWriter'] = value
+    cases.append((name, candidate, 'deploy failed: stateful.globalSingleWriter is retired'))
 
 try:
     for name, candidate, expected in cases:

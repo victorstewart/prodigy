@@ -469,7 +469,6 @@ private:
     switch (kind)
     {
       case SystemContainerKind::mothershipTunnelProvider: path.append("mothership-tunnel-provider/"_ctv); break;
-      case SystemContainerKind::crossClusterMasqueGateway: path.append("cross-cluster-masque-gateway/"_ctv); break;
       default: return {};
     }
     path.append(sha256);
@@ -500,7 +499,7 @@ private:
 
   static bool validateSystemArtifactKind(SystemContainerKind kind, String *failureReport = nullptr)
   {
-    if (kind == SystemContainerKind::mothershipTunnelProvider || kind == SystemContainerKind::crossClusterMasqueGateway)
+    if (prodigySystemContainerKindValid(kind))
     {
       return true;
     }
@@ -511,15 +510,10 @@ private:
   static bool validateSystemArtifactContract(SystemContainerKind kind, const String& blob, String *failureReport = nullptr)
   {
     if (validateSystemArtifactKind(kind, failureReport) == false) return false;
-    String headerText = kind == SystemContainerKind::mothershipTunnelProvider ?
-        prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText() :
-        prodigyDiscombobulatorCrossClusterMasqueGatewayBlobHeaderText();
+    String headerText = prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText();
     String header = {};
     header.assign(blob.substr(0, headerText.size(), Copy::yes));
-    const bool valid = kind == SystemContainerKind::mothershipTunnelProvider ?
-        prodigyValidateDiscombobulatorMothershipTunnelProviderBlobHeaderText(header, failureReport) :
-        prodigyValidateDiscombobulatorCrossClusterMasqueGatewayBlobHeaderText(header, failureReport);
-    if (valid == false)
+    if (prodigyValidateDiscombobulatorMothershipTunnelProviderBlobHeaderText(header, failureReport) == false)
     {
       return false;
     }
@@ -953,7 +947,7 @@ public:
       return false;
     }
 
-    String headerText = kind == SystemContainerKind::mothershipTunnelProvider ? prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText() : prodigyDiscombobulatorCrossClusterMasqueGatewayBlobHeaderText();
+    String headerText = prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText();
     if (bytes <= headerText.size())
     {
       if (failureReport)
@@ -964,9 +958,7 @@ public:
     }
     String header = {};
     Filesystem::openReadAtClose(-1, path, header, headerText.size());
-    return kind == SystemContainerKind::mothershipTunnelProvider ?
-        prodigyValidateDiscombobulatorMothershipTunnelProviderBlobHeaderText(header, failureReport) :
-        prodigyValidateDiscombobulatorCrossClusterMasqueGatewayBlobHeaderText(header, failureReport);
+    return prodigyValidateDiscombobulatorMothershipTunnelProviderBlobHeaderText(header, failureReport);
   }
 
   static bool systemVerify(const String& sha256, uint64_t bytes, String *actualDigest = nullptr, uint64_t *actualBytes = nullptr, String *failureReport = nullptr, const String *storeRoot = nullptr)

@@ -894,13 +894,6 @@ public:
   {
     board.additionalIngressEth = device;
   }
-  static SwitchboardPortal *gatewayPortal(Switchboard& board, uint16_t port)
-  {
-    for (auto *portal : board.portals)
-      if (portal->gatewayListener && portal->port == port) return portal;
-    return nullptr;
-  }
-  static bool privateBGPConsumer(const Switchboard& board) { return board.privateBGPBoundaryConsumer; }
   static String resolveBalancerObjectPath(void)
   {
     return Switchboard::resolveBalancerObjectPath();
@@ -1868,7 +1861,7 @@ static void runIPv4SharedOwnerPublication(TestSuite& suite)
   SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
 }
 
-static void runPairAdmissionEgressProfilePublication(TestSuite& suite)
+static void runIPv6EgressBindingPublication(TestSuite& suite)
 {
   TestRing ring = {};
   BPFProgram router = {}, ingress = {};
@@ -1879,49 +1872,26 @@ static void runPairAdmissionEgressProfilePublication(TestSuite& suite)
 
   constexpr uint32_t containerID = 0x03000092u;
   auto *portal = SwitchboardRingTestAccess::addPortal(board, containerID);
-  switchboard_runtime::Wormhole *wormhole = nullptr;
-  if (!portal->wormholes.empty()) wormhole = *portal->wormholes.begin();
-  suite.expect(wormhole != nullptr, "switchboard_pair_admission_profile_fixture_has_runtime_wormhole");
-  if (wormhole == nullptr)
-  {
-    SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
-    return;
-  }
-  portal->wormholes.erase(wormhole);
-  wormhole->admissionProfile = SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT;
-  portal->wormholes.insert(wormhole);
-
   switchboard_wormhole_egress_key key = {};
   switchboard_wormhole_egress_binding binding = {};
   const uint16_t containerPort = uint16_t(8000 + (containerID & 0xFF));
   const bool expectedEgress = SwitchboardRingTestAccess::egressKey(
       board, containerID, containerPort, IPPROTO_TCP, key) &&
-      switchboardBuildWormholeEgressBinding(portal->address, portal->port,
-                                             IPPROTO_TCP, 1,
-                                             SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT,
-                                             binding);
-  switchboard_wormhole_egress_binding rejectedBinding = {};
-  suite.expect(!switchboardBuildWormholeEgressBinding(IPAddress("198.18.0.92", false), 443,
-                                                       IPPROTO_TCP, 1,
-                                                       SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT,
-                                                       rejectedBinding) &&
-                   !switchboardBuildWormholeEgressBinding(portal->address, portal->port,
-                                                          IPPROTO_UDP, 1,
-                                                          SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT,
-                                                          rejectedBinding),
-               "switchboard_pair_admission_profile_rejects_non_direct_tcp_bindings");
+      switchboardBuildWormholeEgressBinding(portal->address, portal->port, IPPROTO_TCP, 1, binding);
+  suite.expect(expectedEgress && binding.reserved_admission_profile == 0 && binding.reserved_admission == 0,
+               "switchboard_ipv6_egress_binding_leaves_retired_admission_bytes_zero");
 
   suite.expect(SwitchboardRingTestAccess::generate(board, portal),
-               "switchboard_pair_admission_profile_admits_portal_ring");
+               "switchboard_ipv6_egress_binding_admits_portal_ring");
   bool receipt = false, receiptValue = false;
   board.whenRingsReady(571, [&](bool ready) { receipt = true; receiptValue = ready; });
   SwitchboardRingTestAccess::syncPeerRuntime(board, router);
   SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
   suite.expect(expectedEgress && ring.runUntil([&] { return receipt; }) && receiptValue &&
                    fakeKernel.routingValueEquals(ingressEgressMapFD, key, binding),
-               "switchboard_pair_admission_profile_reconciles_exact_ipv6_egress_binding_to_active_egress_owner");
+               "switchboard_ipv6_egress_binding_reconciles_exact_binding_to_active_egress_owner");
   suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
-               "switchboard_pair_admission_profile_drains_before_teardown");
+               "switchboard_ipv6_egress_binding_drains_before_teardown");
   SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
 }
 
@@ -1965,10 +1935,9 @@ static void runPortalIdentityIgnoresPadding(TestSuite& suite)
   second->~SwitchboardPortal();
 }
 
-static void runPairGrantPortalMetadataPublication(TestSuite& suite)
+static void runPortalMetadataPublication(TestSuite& suite)
 {
-  const auto publish = [&](uint32_t containerID, bool pairGrant, bool quic, uint64_t receiptID,
-                           const char *name) {
+  const auto publish = [&](uint32_t containerID, bool quic, uint64_t receiptID, const char *name) {
     TestRing ring = {};
     BPFProgram router = {}, ingress = {};
     EthDevice eth = {};
@@ -1977,78 +1946,28 @@ static void runPairGrantPortalMetadataPublication(TestSuite& suite)
     fakeKernel.reset();
 
     auto *portal = SwitchboardRingTestAccess::addPortal(board, containerID);
-    switchboard_runtime::Wormhole *wormhole = portal->wormholes.empty() ? nullptr : *portal->wormholes.begin();
-    if (pairGrant && wormhole != nullptr)
-    {
-      portal->wormholes.erase(wormhole);
-      wormhole->admissionProfile = SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT;
-      portal->wormholes.insert(wormhole);
-    }
     if (quic) SwitchboardRingTestAccess::configureQuicPortal(board, portal, uint128_t(0x8711), uint128_t(0x8722));
-    const portal_meta expected = {
-        .flags = uint32_t((quic ? F_QUIC_PORTAL : 0) | (pairGrant ? F_PAIR_GRANT_PORTAL : 0)),
-        .slot = portal->slot};
+    const portal_meta expected = {.flags = uint32_t(quic ? F_QUIC_PORTAL : 0), .slot = portal->slot};
     const portal_definition definition = portal->generatePortalDefinition();
     bool receipt = false, receiptValue = false;
-    suite.expect(wormhole != nullptr && SwitchboardRingTestAccess::generate(board, portal),
-                 "switchboard_pair_grant_portal_metadata_admits_ring");
+    suite.expect(!portal->wormholes.empty() && SwitchboardRingTestAccess::generate(board, portal),
+                 "switchboard_portal_metadata_admits_ring");
     board.whenRingsReady(receiptID, [&](bool ready) { receipt = true; receiptValue = ready; });
     SwitchboardRingTestAccess::syncPeerRuntime(board, router);
     SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
+    // The retired portal flag bit is never published.
     suite.expect(ring.runUntil([&] { return receipt; }) && receiptValue &&
+                     (expected.flags & F_RETIRED_PORTAL_FLAGS) == 0 &&
                      fakeKernel.routingValueEquals(routerPortalMapFD, definition, expected) &&
                      fakeKernel.routingValueEquals(ingressPortalMapFD, definition, expected),
                  name);
     suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
-                 "switchboard_pair_grant_portal_metadata_drains_before_teardown");
+                 "switchboard_portal_metadata_drains_before_teardown");
     SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
   };
 
-  publish(0x03000094u, false, false, 572,
-          "switchboard_pair_grant_portal_metadata_keeps_ordinary_tcp_unprotected");
-  publish(0x03000095u, true, false, 573,
-          "switchboard_pair_grant_portal_metadata_marks_only_protected_tcp");
-  publish(0x03000096u, false, true, 574,
-          "switchboard_pair_grant_portal_metadata_preserves_quic_without_pair_flag");
-}
-
-static void runPairAdmissionProtectedRefreshFence(TestSuite& suite)
-{
-  TestRing ring = {};
-  (void)ring;
-  EthDevice eth = {};
-  Switchboard board(eth);
-  constexpr uint32_t containerID = 0x03000093u;
-  auto *portal = SwitchboardRingTestAccess::addPortal(board, containerID);
-  switchboard_runtime::Wormhole *current = nullptr;
-  if (!portal->wormholes.empty()) current = *portal->wormholes.begin();
-  suite.expect(current != nullptr, "switchboard_pair_admission_refresh_fixture_has_runtime_wormhole");
-  if (current == nullptr) return;
-
-  portal->wormholes.erase(current);
-  current->admissionProfile = SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT;
-  current->definition = {};
-  current->definition.containerPort = current->port;
-  current->definition.layer4 = current->proto;
-  current->definition.externalAddress = portal->address;
-  current->definition.externalPort = portal->port;
-  portal->wormholes.insert(current);
-  SwitchboardWormholeDesiredState publicReplacement = {};
-  publicReplacement.wormholes.push_back(current->definition);
-  suite.expect(board.openWormholes(containerID, publicReplacement) ==
-                   SwitchboardWormholeOperationStatus::rejected,
-               "switchboard_pair_admission_refresh_rejects_protected_target_downgrade");
-  suite.expect(board.openWormholes(containerID + 1, publicReplacement) ==
-                   SwitchboardWormholeOperationStatus::rejected,
-               "switchboard_pair_admission_rejects_public_target_on_existing_protected_portal");
-  auto mixed = publicReplacement;
-  mixed.pairAdmissionTCPPorts.push_back(current->port);
-  Wormhole publicTarget = current->definition;
-  ++publicTarget.containerPort;
-  mixed.wormholes.push_back(publicTarget);
-  suite.expect(prodigyWormholeDesiredStateValid(mixed) &&
-                   board.openWormholes(containerID, mixed) == SwitchboardWormholeOperationStatus::rejected,
-               "switchboard_pair_admission_rejects_mixed_profiles_in_one_desired_portal");
+  publish(0x03000094u, false, 572, "switchboard_portal_metadata_publishes_ordinary_tcp_without_flags");
+  publish(0x03000096u, true, 574, "switchboard_portal_metadata_publishes_quic_flag_only");
 }
 
 static void runNonQuicRoutingFanoutRequestDeferral(TestSuite& suite)
@@ -2473,13 +2392,12 @@ static void runNonQuicPortalRetirementBeforeRingReassignment(TestSuite& suite)
 
 class PortalReplayNeuron final : public Neuron {
 public:
-  Switchboard& prepare(const CrossClusterMasqueGatewayAuthority& authority,
+  Switchboard& prepare(uint128_t localMachineUUID, uint8_t localDatacenterFragment,
                        BPFProgram& router, BPFProgram& ingress)
   {
-    uuid = authority.localMachineUUID;
-    controlTransportCredentials.self.clusterUUID = authority.localClusterUUID;
+    uuid = localMachineUUID;
     eth.ifidx = 2; eth.mtu = 9000;
-    lcsubnet6.dpfx = authority.localDatacenterFragment;
+    lcsubnet6.dpfx = localDatacenterFragment;
     lcsubnet6.mpfx[0] = 1; lcsubnet6.mpfx[1] = 2; lcsubnet6.mpfx[2] = 3;
     switchboard = std::make_unique<Switchboard>(eth);
     switchboard->setLocalContainerSubnet(lcsubnet6);
@@ -2492,46 +2410,6 @@ public:
     // Typed portal admission requires both host routing roles to be present.
     tcx_egress_program = &ingress;
     return *switchboard;
-  }
-
-  bool project(const CrossClusterMasqueGatewayAuthority& authority)
-  {
-    ProdigyCrossClusterMasqueGatewayAuthorityProjection projection = {};
-    projection.authorities.push_back(authority);
-    return reconcileCrossClusterMasqueGatewayAuthorityProjection(projection);
-  }
-
-  bool admit(Container& container)
-  {
-    if (!admitCrossClusterMasqueGatewaySystemPlan(container.plan))
-    {
-      dprintf(STDERR_FILENO, "GATEWAY_PORTAL_REPLAY_SETUP failed_stage=typed_plan_admission\n");
-      return false;
-    }
-    auto *runtime = crossClusterMasqueGatewayRuntimeForPair(container.plan.system.gatewayPairUUID);
-    runtime->systemContainerUUID = container.plan.uuid;
-    runtime->systemPlanAdmitted = true;
-    containers.insert_or_assign(container.plan.uuid, &container);
-    SwitchboardWormholeDesiredState desired = {};
-    if (!buildContainerWormholeDesiredState(container.plan, container.plan.wormholes, desired))
-    {
-      dprintf(STDERR_FILENO, "GATEWAY_PORTAL_REPLAY_SETUP failed_stage=desired_state\n");
-      return false;
-    }
-    const bool applied = applyContainerSwitchboardWormholes(&container, desired);
-    if (!applied)
-      dprintf(STDERR_FILENO, "GATEWAY_PORTAL_REPLAY_SETUP failed_stage=portal_application\n");
-    return applied;
-  }
-
-  void setAdmitted(uint128_t pair, bool admitted)
-  {
-    crossClusterMasqueGatewayRuntimeForPair(pair)->systemPlanAdmitted = admitted;
-  }
-
-  bool ready(uint128_t pair)
-  {
-    return crossClusterMasqueGatewayRuntimeForPair(pair)->readiness.authenticatedMasqueQUICReady;
   }
 
   bool resetThroughControlOwner(SwitchboardLocalWormholeSnapshot *snapshot = nullptr)
@@ -2578,122 +2456,6 @@ public:
   }
 };
 
-static void runGatewayPortalAuthorityReplay(TestSuite& suite)
-{
-  TestRing ring = {};
-  fakeKernel.reset();
-  BPFProgram router = {}, ingress = {};
-  PortalReplayNeuron neuron = {};
-  CrossClusterMasqueGatewayAuthority authority = {};
-  authority.pairUUID = 0x5710; authority.pairOperationUUID = 0x5711;
-  authority.localClusterUUID = 0x5720; authority.peerClusterUUID = 0x5721;
-  authority.localMachineUUID = 0x5730; authority.peerMachineUUID = 0x5731;
-  authority.localDatacenterFragment = 1; authority.peerDatacenterFragment = 2;
-  authority.localSitePrefix = prodigyContainerDatacenterSitePrefix(1);
-  authority.peerSitePrefix = prodigyContainerDatacenterSitePrefix(2);
-  authority.artifactSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
-  authority.artifactBytes = 1;
-  authority.listenerPublicUDPEndpoint = IPAddress("104.238.130.39", false);
-  authority.listenerPublicUDPPort = 32001;
-  authority.privateTunnelInterface.assign("mtbgpreplay"_ctv);
-  authority.privateTunnelLocalIPv6 = IPAddress("fd00::", true);
-  authority.privateTunnelPeerIPv6 = IPAddress("fd00::1", true);
-  authority.privateLocalASN = 64512; authority.privatePeerASN = 64513;
-  authority.privateLocalBGPID = 1; authority.privatePeerBGPID = 2;
-  authority.privateSessionCredentialSHA256 = authority.artifactSHA256;
-  authority.localIdentitySHA256 = authority.artifactSHA256;
-  authority.peerIdentitySHA256 = authority.artifactSHA256;
-  authority.peerTrustSHA256 = authority.artifactSHA256;
-  authority.generation = 1; authority.pairAuthorityGeneration = 7; authority.keyGeneration = 3;
-  authority.localRole = CrossClusterMasqueGatewayRole::listener;
-  authority.state = CrossClusterMasqueGatewayState::active;
-  Switchboard& board = neuron.prepare(authority, router, ingress);
-  suite.expect(neuron.project(authority), "gateway_portal_replay_accepts_initial_authority");
-
-  Container gateway = {};
-  gateway.pid = 4242; // An admitted process identity, never launched by this fixture.
-  gateway.plan.uuid = 0x5740;
-  gateway.plan.fragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
-  gateway.plan.restartOnFailure = true;
-  gateway.plan.system.kind = SystemContainerKind::crossClusterMasqueGateway;
-  gateway.plan.config.capabilities.insert(CAP_NET_ADMIN);
-  gateway.plan.system.artifact.sha256 = authority.artifactSHA256;
-  gateway.plan.system.artifact.bytes = authority.artifactBytes;
-  gateway.plan.system.egress = prodigyCrossClusterMasqueGatewayEgressPolicy(authority);
-  suite.expect(prodigyBindCrossClusterMasqueGatewayRuntimePlanAuthority(gateway.plan.system, authority) &&
-                   prodigyCrossClusterMasqueGatewayWormholes(authority, gateway.plan.wormholes) && neuron.admit(gateway),
-               "gateway_portal_replay_establishes_exact_admitted_listener");
-  const pid_t originalPID = gateway.pid;
-  const uint128_t originalUUID = gateway.plan.uuid;
-  const uint32_t localID = 0xfc010203;
-  auto settle = [&]() {
-    bool receipt = false, ready = false;
-    board.whenRingsReady(localID, [&](bool value) { receipt = true; ready = value; });
-    return ring.runUntil([&] { return receipt; }) && ready;
-  };
-  auto published = [&]() {
-    auto *portal = SwitchboardRingTestAccess::gatewayPortal(board, 32001);
-    if (!portal) return false;
-    const portal_definition definition = portal->generatePortalDefinition();
-    const portal_meta meta = {.flags = 0, .slot = portal->slot};
-    switchboard_wormhole_target_key key = {};
-    if (!SwitchboardRingTestAccess::targetKey(board, portal, localID, key)) return false;
-    const __u16 port = htons(uint16_t(32001));
-    bool routerRing = false, ingressRing = false;
-    for (const auto& publication : fakeKernel.published()) {
-      if (publication.slot != portal->slot || !FakeBPFKernel::innerMapComplete(publication) ||
-          !FakeBPFKernel::firstEntryEquals(publication, gateway.plan.fragment)) continue;
-      routerRing |= publication.programFD == routerRingMapFD;
-      ingressRing |= publication.programFD == ingressRingMapFD;
-    }
-    return routerRing && ingressRing &&
-        fakeKernel.outerSlotComplete(routerRingMapFD, portal->slot, gateway.plan.fragment) &&
-        fakeKernel.outerSlotComplete(ingressRingMapFD, portal->slot, gateway.plan.fragment) &&
-        fakeKernel.routingValueEquals(routerPortalMapFD, definition, meta) &&
-        fakeKernel.routingValueEquals(ingressPortalMapFD, definition, meta) &&
-        fakeKernel.routingValueEquals(routerTargetMapFD, key, port) &&
-        fakeKernel.routingValueEquals(ingressTargetMapFD, key, port);
-  };
-  suite.expect(settle() && published(), "gateway_portal_replay_initial_maps_and_rings_converge");
-  neuron.resetThroughControlOwner();
-  suite.expect(SwitchboardRingTestAccess::portalCount(board) == 0 && settle(),
-               "gateway_portal_replay_normal_reset_removes_endpoints");
-  auto *application = SwitchboardRingTestAccess::addPortal(board, 0x03000401u);
-  suite.expect(SwitchboardRingTestAccess::generate(board, application) && settle(),
-               "gateway_portal_replay_application_portal_survives_independently");
-  const uint32_t oldApplicationSlot = application->slot;
-  fakeKernel.clearPublications();
-  suite.expect(neuron.project(authority) && settle() && published() &&
-                   SwitchboardRingTestAccess::portalCount(board) == 2 &&
-                   application->slot != oldApplicationSlot &&
-                   !fakeKernel.outerSlotPresent(routerRingMapFD, oldApplicationSlot) &&
-                   !fakeKernel.outerSlotPresent(ingressRingMapFD, oldApplicationSlot) &&
-                   fakeKernel.outerSlotComplete(routerRingMapFD, application->slot, 0x03) &&
-                   fakeKernel.outerSlotComplete(ingressRingMapFD, application->slot, 0x03) &&
-                   gateway.pid == originalPID && gateway.plan.uuid == originalUUID && !neuron.ready(authority.pairUUID),
-               "gateway_portal_replay_restores_same_live_listener_without_fabricating_quic_readiness");
-
-  neuron.resetThroughControlOwner();
-  neuron.setAdmitted(authority.pairUUID, false);
-  suite.expect(neuron.project(authority) && settle() && SwitchboardRingTestAccess::portalCount(board) == 0,
-               "gateway_portal_replay_unadmitted_process_cannot_restore_endpoint");
-  neuron.setAdmitted(authority.pairUUID, true);
-  gateway.pendingDestroy = true;
-  suite.expect(neuron.project(authority) && settle() && SwitchboardRingTestAccess::portalCount(board) == 0,
-               "gateway_portal_replay_pending_destroy_cannot_restore_endpoint");
-  gateway.pendingDestroy = false;
-  auto conflict = authority; ++conflict.artifactBytes;
-  suite.expect(!neuron.project(conflict) && SwitchboardRingTestAccess::portalCount(board) == 0,
-               "gateway_portal_replay_equal_generation_conflict_stays_fenced");
-  suite.expect(neuron.retireContainerLaunch(originalUUID) && neuron.project(authority) && settle() &&
-                   SwitchboardRingTestAccess::portalCount(board) == 0,
-               "gateway_portal_replay_retired_process_cannot_restore_endpoint");
-  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
-               "gateway_portal_replay_drains_existing_ring_owner");
-  neuron.finish(router, ingress);
-  gateway.pid = 0;
-}
-
 static void runWormholeRingIdentityHashIsMachineIndependent(TestSuite& suite)
 {
   // Every machine must build the same Maglev ring for the same backends, or
@@ -2709,7 +2471,6 @@ static void runWormholeRingIdentityHashIsMachineIndependent(TestSuite& suite)
   switchboard_runtime::Wormhole second = first;
   second.weight = 9;
   second.ownerGeneration = 99;
-  second.admissionProfile = 3;
   second.portal = reinterpret_cast<SwitchboardPortal *>(uintptr_t(0x2000));
 
   uint64_t otherThreadHash = 0;
@@ -2767,10 +2528,7 @@ static void runTCPInventoryReplayOwnerReproduction(TestSuite& suite)
   fakeKernel.reset();
   BPFProgram router = {}, ingress = {};
   PortalReplayNeuron neuron;
-  CrossClusterMasqueGatewayAuthority local;
-  local.localMachineUUID = 0x2468;
-  local.localDatacenterFragment = 3;
-  Switchboard& board = neuron.prepare(local, router, ingress);
+  Switchboard& board = neuron.prepare(0x2468, 3, router, ingress);
   NeuronBrainControlStream control;
   control.connected = true;
   control.isFixedFile = true;
@@ -2855,7 +2613,7 @@ static void runTCPInventoryReplayOwnerReproduction(TestSuite& suite)
 
   auto replacementOwner = neuron.checkpointOwner(container);
   ++replacementOwner.containerUUID;
-  suite.expect(board.openWormholes(containerID, desired, false, replacementOwner) ==
+  suite.expect(board.openWormholes(containerID, desired, replacementOwner) ==
                    SwitchboardWormholeOperationStatus::rejected &&
                read(retained) && retained.owner_generation == initial.owner_generation,
       "tcp_checkpoint_identical_revision_from_another_container_cannot_adopt_live_owner");
@@ -2894,11 +2652,11 @@ static void runTCPInventoryReplayOwnerReproduction(TestSuite& suite)
   auto restartedOwner = previousOwner;
   ++restartedOwner.incarnation;
   switchboard_wormhole_egress_binding restarted = {};
-  suite.expect(board.openWormholes(containerID, desired, false, restartedOwner) ==
+  suite.expect(board.openWormholes(containerID, desired, restartedOwner) ==
                    SwitchboardWormholeOperationStatus::applied &&
                settle() && read(restarted) && restarted.owner_generation != replayed.owner_generation,
       "tcp_inventory_restart_republishes_same_route_with_a_fresh_generation");
-  suite.expect(board.openWormholes(containerID, desired, false, previousOwner) ==
+  suite.expect(board.openWormholes(containerID, desired, previousOwner) ==
                    SwitchboardWormholeOperationStatus::rejected,
       "tcp_inventory_restart_rejects_replay_by_the_superseded_process");
   dprintf(STDERR_FILENO, "TCP_INVENTORY_REPLAY_OWNERS initial=%llu duplicate=%llu warm=%llu reset=%llu\n",
@@ -2963,32 +2721,10 @@ int main()
     dprintf(STDERR_FILENO, "TCP_INVENTORY_REPLAY_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
-  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "gateway-portal-replay") == 0)
-  {
-    runGatewayPortalAuthorityReplay(suite);
-    dprintf(STDERR_FILENO, "GATEWAY_PORTAL_REPLAY_RESULT failed_assertions=%d\n", suite.failed);
-    return suite.failed == 0 ? 0 : 1;
-  }
-  runGatewayPortalAuthorityReplay(suite);
   runWormholeRingIdentityHashIsMachineIndependent(suite);
   runRingRepublishesOwnerChangeWithStableIdentity(suite);
   runTCPInventoryReplayOwnerReproduction(suite);
   runRetainedEndpointIdentityMatching(suite);
-  {
-    EthDevice eth = {};
-    BPFProgram router = {};
-    Switchboard board(eth);
-    // Missing subnet fails closed but retains the consumer for a later retry.
-    suite.expect(!board.setPrivateBGPBoundaryConsumer(true) && SwitchboardRingTestAccess::privateBGPConsumer(board),
-                 "private_bgp_boundary_consumer_retries_failed_initialization");
-    SwitchboardRingTestAccess::installRouterOnly(board, router);
-    board.resetState();
-    suite.expect(board.boundaryRouterProgram() == &router,
-                 "private_bgp_boundary_consumer_survives_reset_without_portals");
-    SwitchboardRingTestAccess::detachRouterOnly(board, router);
-    suite.expect(board.setPrivateBGPBoundaryConsumer(false) && !SwitchboardRingTestAccess::privateBGPConsumer(board),
-                 "private_bgp_boundary_consumer_released_after_last_fallback");
-  }
   verifyExecutableSiblingBalancerObjectPath(suite);
   runOwnerPublicationSuccess(suite);
   runOwnerStaleGeneration(suite);
@@ -2998,10 +2734,9 @@ int main()
   runOwnerFailuresRetry(suite, PublicationFailure::Metadata);
   runNonQuicBalancerOptionalEgressMaps(suite);
   runIPv4SharedOwnerPublication(suite);
-  runPairAdmissionEgressProfilePublication(suite);
+  runIPv6EgressBindingPublication(suite);
   runPortalIdentityIgnoresPadding(suite);
-  runPairGrantPortalMetadataPublication(suite);
-  runPairAdmissionProtectedRefreshFence(suite);
+  runPortalMetadataPublication(suite);
   runNonQuicRoutingFanoutRequestDeferral(suite);
   runNonQuicRoutingSlowMapDeadline(suite);
   runNonQuicRoutingAdoptionSupersessionAndReplacement(suite);

@@ -128,7 +128,8 @@ __attribute__((__always_inline__)) static inline bool encap_v6_route(struct xdp_
                                                                      __u16 packet_len,
                                                                      bool is_ipv6)
 {
-  if (route == NULL || route->family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6)
+  if (route == NULL || route->family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 ||
+      route->use_gateway_mac > SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC)
   {
     return false;
   }
@@ -148,7 +149,7 @@ __attribute__((__always_inline__)) static inline bool encap_v6_route(struct xdp_
     return false;
   }
 
-  if (route->use_gateway_mac != 0)
+  if (route->use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC)
   {
     if (from_us_to_gateway(new_eth) == false)
     {
@@ -229,7 +230,8 @@ __attribute__((__always_inline__)) static inline bool encap_wormhole_route(struc
                                                                            __u16 packet_len,
                                                                            bool is_ipv6)
 {
-  if (route == NULL || containerID == NULL || containerID->hasID == false)
+  if (route == NULL || containerID == NULL || containerID->hasID == false ||
+      route->use_gateway_mac > SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC)
   {
     return false;
   }
@@ -251,7 +253,7 @@ __attribute__((__always_inline__)) static inline bool encap_wormhole_route(struc
     return false;
   }
 
-  if (route->use_gateway_mac != 0)
+  if (route->use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC)
   {
     if (from_us_to_gateway(eth) == false)
     {

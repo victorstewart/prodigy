@@ -1,5 +1,4 @@
 #include <prodigy/iaas/runtime/runtime.h>
-#include <prodigy/neuron/private.bgp.firewall.h>
 #include <prodigy/neuron/bgp.runtime.h>
 #include <networking/bgp.h>
 #include <services/debug.h>
@@ -11,9 +10,6 @@
 #ifdef __linux__
 #include <arpa/inet.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/utsname.h>
-#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -56,164 +52,6 @@ public:
   }
 };
 
-class PrivateBGPFirewallFixture {
-public:
-
-  bool ufwActive = true;
-  bool ownedRulePresent = false;
-  bool foreignSameTuplePresent = true;
-  bool staleOwnedRulePresent = false;
-  bool rejectInsert = false;
-  String tag = {};
-  std::vector<std::vector<String>> commands;
-
-  static bool execute(void *context, const Vector<String>& command, String& output, int& exitStatus)
-  {
-    auto& fixture = *static_cast<PrivateBGPFirewallFixture *>(context);
-    fixture.commands.emplace_back(command.begin(), command.end());
-    output.clear(); exitStatus = 0;
-    if (command.size() == 2 && command[0] == "ufw"_ctv && command[1] == "status"_ctv)
-    {
-      if (fixture.ufwActive) output.assign("Status: active\n"_ctv);
-      else output.assign("Status: inactive\n"_ctv);
-      return true;
-    }
-    if (command.size() == 3 && command[0] == "ip6tables-save"_ctv &&
-        command[1] == "-t"_ctv && command[2] == "filter"_ctv)
-    {
-      if (fixture.staleOwnedRulePresent)
-      {
-        output.assign("-A INPUT -s 2602:fac0:2:101::9/128 -d 2602:fac0:1:101::9/128 -p tcp --dport 179 -m conntrack --ctstate NEW -m comment --comment "_ctv);
-        output.append(fixture.tag); output.append(" -j ACCEPT\n"_ctv);
-      }
-      return true;
-    }
-    if (command.size() < 4 || command[0] != "ip6tables"_ctv) return false;
-    if (command[3] == "-C"_ctv)
-    {
-      fixture.tag = command[20];
-      exitStatus = fixture.ownedRulePresent ? 0 : 1;
-      return true;
-    }
-    if (command[3] == "-I"_ctv)
-    {
-      exitStatus = fixture.rejectInsert ? 1 : 0;
-      if (!fixture.rejectInsert) fixture.ownedRulePresent = true;
-      return true;
-    }
-    if (command[3] == "-D"_ctv)
-    {
-      exitStatus = fixture.ownedRulePresent ? 0 : 1;
-      if (fixture.ownedRulePresent) fixture.ownedRulePresent = false;
-      else if (fixture.staleOwnedRulePresent) { fixture.staleOwnedRulePresent = false; exitStatus = 0; }
-      return true;
-    }
-    return false;
-  }
-
-  bool sawExactRule(const String& action, const String& peer, const String& local) const
-  {
-    String peer128 = {}, local128 = {};
-    peer128.assign(peer); local128.assign(local);
-    peer128.append("/128"_ctv); local128.append("/128"_ctv);
-    for (const std::vector<String>& command : commands)
-    {
-      if (command.size() != 23 || command[0] != "ip6tables"_ctv || command[3] != action ||
-          command[4] != "INPUT"_ctv || command[5] != "-s"_ctv || command[6] != peer128 ||
-          command[7] != "-d"_ctv || command[8] != local128 ||
-          command[9] != "-p"_ctv || command[10] != "tcp"_ctv ||
-          command[11] != "--dport"_ctv || command[12] != "179"_ctv ||
-          command[13] != "-m"_ctv || command[14] != "conntrack"_ctv ||
-          command[15] != "--ctstate"_ctv || command[16] != "NEW"_ctv ||
-          command[17] != "-m"_ctv || command[18] != "comment"_ctv ||
-          command[19] != "--comment"_ctv || command[20].size() < sizeof("prodigy-private-bgp-") - 1 ||
-          std::memcmp(command[20].data(), "prodigy-private-bgp-", sizeof("prodigy-private-bgp-") - 1) != 0 ||
-          command[21] != "-j"_ctv || command.back() != "ACCEPT"_ctv) continue;
-      return true;
-    }
-    return false;
-  }
-};
-
-static void testPrivateBGPFirewallAdmissionLifecycle(TestSuite& suite)
-{
-  const String peer = "2602:fac0:2:101::2"_ctv;
-  const String local = "2602:fac0:1:101::1"_ctv;
-  String output = {};
-  int exitStatus = -1;
-  suite.expect(prodigyPrivateBGPFirewallExecuteFixedArgv(nullptr,
-                   {"/usr/bin/printf"_ctv, "%s"_ctv, peer}, output, exitStatus) &&
-                   exitStatus == 0 && output == peer,
-               "private_bgp_firewall_fixed_argv_preserves_ipv6_address");
-
-  PrivateBGPFirewallFixture fixture = {};
-  ProdigyPrivateBGPFirewallAdmission admission = {};
-  admission.setExecutor(PrivateBGPFirewallFixture::execute, &fixture);
-
-  const bool installed = admission.reconcile(0xA001, 0xB002, peer, local);
-  suite.expect(installed && fixture.ownedRulePresent && fixture.foreignSameTuplePresent &&
-                   fixture.tag.size() > sizeof("prodigy-private-bgp-") - 1 &&
-                   fixture.commands.size() == 4 && fixture.sawExactRule("-C"_ctv, peer, local) &&
-                   fixture.sawExactRule("-I"_ctv, peer, local),
-               "private_bgp_firewall_listener_installs_exact_owned_ipv6_tcp179_rule");
-
-  const size_t commandsAfterInstall = fixture.commands.size();
-  suite.expect(admission.reconcile(0xA001, 0xB002, peer, local) &&
-                   fixture.commands.size() == commandsAfterInstall,
-               "private_bgp_firewall_listener_reconcile_is_idempotent_before_probe_deadline");
-
-  suite.expect(admission.withdraw() && !fixture.ownedRulePresent && fixture.foreignSameTuplePresent &&
-                   fixture.sawExactRule("-D"_ctv, peer, local),
-               "private_bgp_firewall_withdraws_only_owned_exact_rule");
-  const size_t commandsAfterWithdrawal = fixture.commands.size();
-  suite.expect(admission.withdraw() && fixture.commands.size() == commandsAfterWithdrawal,
-               "private_bgp_firewall_repeated_withdrawal_is_idempotent");
-
-  PrivateBGPFirewallFixture rejected = {};
-  rejected.rejectInsert = true;
-  ProdigyPrivateBGPFirewallAdmission rejectedAdmission = {};
-  rejectedAdmission.setExecutor(PrivateBGPFirewallFixture::execute, &rejected);
-  suite.expect(!rejectedAdmission.reconcile(0xA003, 0xB004, peer, local) &&
-                   !rejected.ownedRulePresent && rejected.foreignSameTuplePresent && rejected.tag != fixture.tag &&
-                   rejected.sawExactRule("-I"_ctv, peer, local) &&
-                   rejectedAdmission.withdraw(),
-               "private_bgp_firewall_rejects_listener_when_owned_rule_cannot_be_inserted");
-
-  PrivateBGPFirewallFixture stale = {};
-  stale.staleOwnedRulePresent = true;
-  ProdigyPrivateBGPFirewallAdmission staleAdmission = {};
-  staleAdmission.setExecutor(PrivateBGPFirewallFixture::execute, &stale);
-  suite.expect(staleAdmission.reconcile(0xA001, 0xB002, peer, local) &&
-                   !stale.staleOwnedRulePresent && stale.foreignSameTuplePresent &&
-                   stale.sawExactRule("-D"_ctv, "2602:fac0:2:101::9"_ctv, "2602:fac0:1:101::9"_ctv) &&
-                   stale.sawExactRule("-I"_ctv, peer, local),
-               "private_bgp_firewall_replaces_only_stale_rule_with_matching_owner_tag");
-
-  PrivateBGPFirewallFixture adopted = {};
-  adopted.ownedRulePresent = true;
-  ProdigyPrivateBGPFirewallAdmission adoptedAdmission = {};
-  adoptedAdmission.setExecutor(PrivateBGPFirewallFixture::execute, &adopted);
-  suite.expect(adoptedAdmission.reconcile(0xA007, 0xB008, peer, local) &&
-                   adopted.commands.size() == 2 && adopted.sawExactRule("-C"_ctv, peer, local) &&
-                   !adopted.sawExactRule("-I"_ctv, peer, local) && adoptedAdmission.withdraw() &&
-                   !adopted.ownedRulePresent && adopted.foreignSameTuplePresent,
-               "private_bgp_firewall_adopts_and_removes_only_stable_owned_tag");
-
-  PrivateBGPFirewallFixture inactive = {};
-  inactive.ufwActive = false;
-  ProdigyPrivateBGPFirewallAdmission inactiveAdmission = {};
-  inactiveAdmission.setExecutor(PrivateBGPFirewallFixture::execute, &inactive);
-  suite.expect(inactiveAdmission.reconcile(0xA005, 0xB006, peer, local) &&
-                   inactiveAdmission.reconcile(0xA005, 0xB006, peer, local) &&
-                   inactive.commands.size() == 1 && !inactive.ownedRulePresent,
-               "private_bgp_firewall_inactive_ufw_coalesces_probe_without_rule_mutation");
-}
-
-static void observeBGPIPv6Import(void *context, const BGPIPv6UnicastImport& imported)
-{
-  static_cast<std::vector<BGPIPv6UnicastImport> *>(context)->push_back(imported);
-}
-
 static void appendBGP16(std::vector<uint8_t>& bytes, uint16_t value)
 {
   bytes.push_back(uint8_t(value >> 8)); bytes.push_back(uint8_t(value));
@@ -248,14 +86,12 @@ static void testBGPCoalescedUpdates(TestSuite& suite)
   combined.insert(combined.end(), frame.begin(), frame.end());
   combined.insert(combined.end(), frame.begin(), frame.begin() + 17);
   BGPPeer peer;
-  std::vector<BGPIPv6UnicastImport> observed;
-  peer.setIPv6UnicastImportObserver(observeBGPIPv6Import, &observed);
   peer.rBuffer.append(combined.data(), uint32_t(combined.size()));
   const bool first = peer.handleMessage();
-  suite.expect(first && observed.size() == 2 && peer.rBuffer.outstandingBytes() == 17,
+  suite.expect(first && peer.rBuffer.outstandingBytes() == 17,
                "bgp_coalesced_updates_drain_complete_preserve_partial");
   peer.rBuffer.append(frame.data() + 17, uint32_t(frame.size() - 17));
-  suite.expect(peer.handleMessage() && observed.size() == 3 && peer.rBuffer.outstandingBytes() == 0,
+  suite.expect(peer.handleMessage() && peer.rBuffer.outstandingBytes() == 0,
                "bgp_partial_update_resumes_after_remaining_bytes");
   // A connection that ends mid-frame must not prefix the next session's data.
   peer.rBuffer.append(frame.data(), 17);
@@ -263,7 +99,7 @@ static void testBGPCoalescedUpdates(TestSuite& suite)
   peer.clearSessionBuffers();
   peer.rBuffer.append(frame.data(), uint32_t(frame.size()));
   suite.expect(peer.wBuffer.outstandingBytes() == 0 && peer.handleMessage() &&
-                   observed.size() == 4 && peer.rBuffer.outstandingBytes() == 0,
+                   peer.rBuffer.outstandingBytes() == 0,
                "bgp_reconnect_discards_previous_session_bytes");
 }
 
@@ -287,11 +123,6 @@ static std::vector<uint8_t> bgpFrame(uint16_t declaredLength, uint8_t type, cons
 static std::vector<uint8_t> bgpUpdate(const std::vector<uint8_t>& body)
 {
   return bgpFrame(uint16_t(19 + body.size()), 2, body);
-}
-
-static void observeSessionDown(void *context, const IPAddress&, bool established)
-{
-  if (!established) *static_cast<int *>(context) += 1;
 }
 
 // Decodes a frame that ends exactly at a PROT_NONE page, so any read past the
@@ -320,26 +151,24 @@ static void testBGPReceiveFramingFailsClosed(TestSuite& suite)
   Ring::createRing(64, 128, 64, 48, -1, -1, 0);
   FramingHub hub;
 
-  auto feed = [&](const std::vector<uint8_t>& bytes, int& downs, bool& ready) -> BGPPeer * {
+  auto feed = [&](const std::vector<uint8_t>& bytes, bool& ready) -> BGPPeer * {
     BGPPeer *peer = new BGPPeer();
     peer->setIPVersion(AF_INET6);
     ready = peer->fd >= 0;
     if (!ready) return peer;
     RingDispatcher::installMultiplexee(peer, &hub);
     Ring::installFDIntoFixedFileSlot(peer);
-    peer->setSessionStateObserver(observeSessionDown, &downs);
     peer->state = BGPState::established;
     peer->rBuffer.append(bytes.data(), uint32_t(bytes.size()));
     return peer;
   };
 
   auto expectRejected = [&](const std::vector<uint8_t>& bytes, uint8_t code, uint8_t subcode, const char *name) {
-    int downs = 0;
     bool ready = false;
-    BGPPeer *peer = feed(bytes, downs, ready);
+    BGPPeer *peer = feed(bytes, ready);
     const bool accepted = ready && peer->handleMessage();
     // The peer is closed (or leaked if setup failed); it is never reused.
-    suite.expect(ready && !accepted && peer->state == BGPState::failed && downs == 1 &&
+    suite.expect(ready && !accepted && peer->state == BGPState::failed &&
                      Ring::socketIsClosing(peer) && peer->rBuffer.outstandingBytes() == 0 &&
                      peer->receiveErrorCode == code && peer->receiveErrorSubcode == subcode,
                  name);
@@ -375,19 +204,17 @@ static void testBGPReceiveFramingFailsClosed(TestSuite& suite)
 
   // A well-formed header that has not fully arrived keeps waiting.
   {
-    int downs = 0;
     bool ready = false;
     std::vector<uint8_t> partial = bgpFrame(19, 4);
     partial.pop_back();
-    BGPPeer *peer = feed(partial, downs, ready);
-    suite.expect(ready && peer->handleMessage() && peer->state == BGPState::established && downs == 0 &&
+    BGPPeer *peer = feed(partial, ready);
+    suite.expect(ready && peer->handleMessage() && peer->state == BGPState::established &&
                      peer->rBuffer.outstandingBytes() == 18 && !Ring::socketIsClosing(peer),
                  "bgp_valid_partial_header_waits_for_type");
     std::vector<uint8_t> refresh = bgpFrame(23, 5, {0x00, 0x02, 0x00, 0x01});
-    int refreshDowns = 0;
-    BGPPeer *refreshPeer = feed(refresh, refreshDowns, ready);
+    BGPPeer *refreshPeer = feed(refresh, ready);
     suite.expect(ready && refreshPeer->handleMessage() && refreshPeer->state == BGPState::established &&
-                     refreshDowns == 0 && refreshPeer->rBuffer.outstandingBytes() == 0,
+                     refreshPeer->rBuffer.outstandingBytes() == 0,
                  "bgp_ignores_unadvertised_route_refresh");
   }
 
@@ -632,12 +459,12 @@ static void testGlobalIPv6DiscoveryUsesInterfaceAddress(TestSuite& suite)
                "global_ipv6_discovery_reads_ipv6_interface_address");
 }
 
-static void testCarrierExportTracksSwitchboard(TestSuite& suite)
+static void testPublicExportTracksSwitchboard(TestSuite& suite)
 {
-  DistributableExternalSubnet site, otherSite, service, machineOnly, pinned, elastic;
-  site.usage = otherSite.usage = ExternalSubnetUsage::interCluster;
+  DistributableExternalSubnet site, siteOrdinary, service, machineOnly, pinned, elastic;
+  site.usage = ExternalSubnetUsage::interCluster;
   site.subnet = IPPrefix("2001:db8:1::", true, 48);
-  otherSite.subnet = IPPrefix("2001:db8:2::", true, 48);
+  siteOrdinary.subnet = site.subnet;
   service.subnet = IPPrefix("2001:db8:3::", true, 48);
   machineOnly.subnet = IPPrefix("2001:db8:4::", true, 48);
   machineOnly.ingressScope = RoutableIngressScope::singleMachine;
@@ -646,34 +473,27 @@ static void testCarrierExportTracksSwitchboard(TestSuite& suite)
   pinned.routing = ExternalSubnetRouting::switchboardPinnedRoute;
   elastic.subnet = IPPrefix("2001:db8:6::", true, 48);
   elastic.kind = RoutablePrefixKind::elastic;
-  Vector<DistributableExternalSubnet> registered = {site, otherSite, service, machineOnly, pinned, elastic};
-  const IPPrefix ownEndpoint("2001:db8:1::1", true, 128);
+  Vector<DistributableExternalSubnet> registered = {site, siteOrdinary, service, machineOnly, pinned, elastic};
   NeuronBGPRuntime runtime;
   runtime.setPublicRoutableSubnets(registered);
   suite.expect(!runtime.selectsPublicPrefix(site.subnet) && !runtime.selectsPublicPrefix(service.subnet),
                "fleet_membership_alone_cannot_originate_public_prefixes");
-  runtime.setInterClusterForwardingPrefixes({site.subnet});
-  suite.expect(!runtime.selectsPublicPrefix(site.subnet), "sibling_next_hop_does_not_create_router_authority");
-  runtime.setGatewayEndpointAssigned(ownEndpoint, true);
-  suite.expect(runtime.selectsPublicPrefix(site.subnet) && !runtime.selectsPublicPrefix(otherSite.subnet) &&
-               !runtime.selectsPublicPrefix(service.subnet), "gateway_exports_only_its_commissioned_routable_site");
-  runtime.setOrdinaryPublicForwardingPrefixes({service.subnet, machineOnly.subnet, pinned.subnet, elastic.subnet, otherSite.subnet});
+  runtime.setOrdinaryPublicForwardingPrefixes({site.subnet, service.subnet, machineOnly.subnet, pinned.subnet, elastic.subnet});
   suite.expect(runtime.selectsPublicPrefix(service.subnet) && !runtime.selectsPublicPrefix(machineOnly.subnet) &&
-               !runtime.selectsPublicPrefix(pinned.subnet) && !runtime.selectsPublicPrefix(elastic.subnet) &&
-               !runtime.selectsPublicPrefix(otherSite.subnet), "ordinary_router_only_exports_eligible_covered_fleet_prefixes");
-  runtime.setGatewayEndpointAssigned(ownEndpoint, false);
+               !runtime.selectsPublicPrefix(pinned.subnet) && !runtime.selectsPublicPrefix(elastic.subnet),
+               "ordinary_router_only_exports_eligible_covered_fleet_prefixes");
+  suite.expect(!runtime.selectsPublicPrefix(site.subnet), "inter_cluster_tagged_slice_is_never_exported");
+  runtime.setPublicRoutableSubnets({siteOrdinary, service});
+  suite.expect(runtime.selectsPublicPrefix(site.subnet) && runtime.selectsPublicPrefix(service.subnet),
+               "untagged_ordinary_registration_is_exported_when_forwarding");
+  runtime.setPublicRoutableSubnets(registered);
   suite.expect(!runtime.selectsPublicPrefix(site.subnet) && runtime.selectsPublicPrefix(service.subnet),
-               "endpoint_owner_loss_withdraws_site_even_with_other_forwarding_ready");
-  runtime.setGatewayEndpointAssigned(ownEndpoint, true);
-  runtime.setInterClusterForwardingPrefixes({});
-  suite.expect(!runtime.selectsPublicPrefix(site.subnet) && runtime.selectsPublicPrefix(service.subnet),
-               "native_forwarding_loss_withdraws_site_only");
-  runtime.setInterClusterForwardingPrefixes({site.subnet});
-  runtime.setOrdinaryPublicForwardingPrefixes({});
-  suite.expect(runtime.selectsPublicPrefix(site.subnet) && !runtime.selectsPublicPrefix(service.subnet),
-               "ordinary_forwarding_loss_withdraws_service_only");
+               "inter_cluster_tag_withholds_identical_ordinary_registration");
+  runtime.setOrdinaryPublicForwardingPrefixes({site.subnet});
+  suite.expect(!runtime.selectsPublicPrefix(service.subnet), "ordinary_forwarding_loss_withdraws_service");
+  runtime.setOrdinaryPublicForwardingPrefixes({site.subnet, service.subnet});
   runtime.setPublicRoutableSubnets({});
-  suite.expect(!runtime.selectsPublicPrefix(site.subnet), "registry_withdrawal_removes_live_site_export");
+  suite.expect(!runtime.selectsPublicPrefix(service.subnet), "registry_withdrawal_removes_live_export");
   runtime.resetPublicRoutablePrefixes();
   runtime.setPublicRoutableSubnets(registered);
   suite.expect(!runtime.selectsPublicPrefix(site.subnet) && !runtime.selectsPublicPrefix(service.subnet),
@@ -689,264 +509,20 @@ static void testBGPPeerReconnectBackoffIsBounded(TestSuite& suite)
   suite.expect(BGPHub::reconnectDelayMs(UINT32_MAX) == 64'000, "bgp_reconnect_large_failure_cap");
 }
 
-#ifdef __linux__
-// Opt-in only: this drives actual private BGP sockets and Ring in a fresh
-// disposable guest network namespace. It never configures host networking.
-class PrivateSessionHub final : public BGPHub {
-public:
-  void hasShutdownBGP(void) override {}
-};
-
-class PrivateSessionProbe final : public TimeoutDispatcher {
-public:
-  struct Side { bool up = false, down = false, imported = false, expectedLeft = false, wrongPeer = false; IPAddress expectedPeer = {}; } left, right;
-  PrivateSessionHub listener, connector;
-  RingDispatcher dispatcher;
-  TimeoutPacket tick = {}, deadline = {};
-  IPAddress listenerAddress = IPAddress("2001:db8:ffff::1", true);
-  IPAddress connectorAddress = IPAddress("2001:db8:ffff::2", true);
-  IPPrefix listenerPrefix = IPPrefix("2001:db8:100::", true, 96);
-  IPPrefix connectorPrefix = IPPrefix("2001:db8:200::", true, 96);
-  int netns = -1;
-  BGPPrivateDeviceBinding binding = BGPPrivateDeviceBinding::interface;
-  String carrierInterface;
-  int stage = 0;
-  bool passed = false, failed = false;
-
-  static void state(void *context, const IPAddress& peer, bool established)
-  {
-    auto& side = *static_cast<Side *>(context);
-    if (!peer.equals(side.expectedPeer)) { side.wrongPeer = true; return; }
-    side.up = established;
-    if (!established) side.down = true;
-  }
-  static void imported(void *context, const BGPIPv6UnicastImport& route)
-  {
-    auto& side = *static_cast<Side *>(context);
-    std::array<uint8_t, 16> expected = {};
-    const char *prefix = sideIsLeft(side) ? "2001:db8:200::" : "2001:db8:100::";
-    if (::inet_pton(AF_INET6, prefix, expected.data()) == 1 && route.cidr == 96 &&
-        !route.withdrawn && route.prefix == expected) side.imported = true;
-  }
-  // Each callback context is tagged explicitly rather than inferring the peer.
-  static bool sideIsLeft(const Side& side) { return side.expectedLeft; }
-
-  bool listen()
-  {
-    String password; password.assign("private-session-test"_ctv);
-    const bool ready = listener.listenPrivatePeer(64513, connectorAddress, listenerAddress, password,
-        imported, &left, state, &left, netns, carrierInterface, BGP_PRIVATE_MASQUE_HOP_LIMIT, binding);
-    std::fprintf(stderr, "private BGP listener ready=%d stage=%d\n", int(ready), stage);
-    return ready;
-  }
-  void announce()
-  {
-    listener.announceLocalPrefix(listenerPrefix, listenerAddress);
-    connector.announceLocalPrefix(connectorPrefix, connectorAddress);
-  }
-  void armTick()
-  {
-    tick.clear(); tick.setTimeoutMs(50); Ring::queueTimeout(&tick);
-  }
-  void dispatchTimeout(TimeoutPacket *packet) override
-  {
-    if (packet == &deadline) { std::fprintf(stderr, "private BGP deadline stage=%d left_up=%d right_up=%d left_down=%d right_down=%d left_import=%d right_import=%d\n", stage, int(left.up), int(right.up), int(left.down), int(right.down), int(left.imported), int(right.imported)); failed = true; Ring::exit = true; return; }
-    if (packet != &tick) return;
-    if (stage == 0 && left.up && right.up && left.imported && right.imported) {
-      std::fprintf(stderr, "private BGP initial cached bilateral /96 import; withdrawing listener\n");
-      left.down = right.down = false;
-      listener.withdrawPeer(connectorAddress);
-      stage = 2;
-    } else if (stage == 2 && left.down && right.down) {
-      left.imported = right.imported = false;
-      if (listen()) {
-        listener.announceLocalPrefix(listenerPrefix, listenerAddress);
-        std::fprintf(stderr, "private BGP listener reinstalled; awaiting automatic reconnect\n"); stage = 3;
-      }
-    } else if (stage == 3 && left.up && right.up && left.imported && right.imported) {
-      std::fprintf(stderr, "private BGP cached bilateral /96 import after reconnect\n");
-      // Separately count imports following an explicit re-announcement.
-      left.imported = right.imported = false;
-      announce(); stage = 4;
-    }
-    else if (stage == 4 && left.up && right.up && left.imported && right.imported) {
-      passed = true; Ring::exit = true; return;
-    }
-    armTick();
-  }
-  int run(bool expectUnavailable = false, bool routed = false)
-  {
-    struct stat here = {}, init = {};
-    FILE *marker = std::fopen("/run/prodigy-disposable-linux", "r");
-    char markerText[64] = {};
-    const bool marked = marker && std::fgets(markerText, sizeof(markerText), marker) &&
-        std::strncmp(markerText, "prodigy-disposable-linux-v1", 27) == 0;
-    if (marker) std::fclose(marker);
-    char machineID[64] = {}, virtualization[64] = {};
-    FILE *machine = std::fopen("/etc/machine-id", "r");
-    const bool controller = machine && std::fgets(machineID, sizeof(machineID), machine) &&
-        std::strncmp(machineID, "0ef2a43f92fd48b8a04e3dd8e4eaf80d", 32) == 0;
-    if (machine) std::fclose(machine);
-    FILE *virt = ::popen("/usr/bin/systemd-detect-virt", "r");
-    const bool kvm = virt && std::fgets(virtualization, sizeof(virtualization), virt) &&
-        std::strcmp(virtualization, "kvm\n") == 0;
-    const int virtStatus = virt ? ::pclose(virt) : -1;
-    const char *optIn = std::getenv("PRODIGY_PRIVATE_BGP_TEST");
-    const char *boundary = std::getenv("PRODIGY_DEV_TEST_BOUNDARY");
-    const char *guestOnly = std::getenv("PRODIGY_BPF_AUTHORIZATION");
-    struct utsname guestKernel = {};
-    const bool appleGuest = boundary && std::strcmp(boundary, "apple-container") == 0 &&
-        guestOnly && std::strcmp(guestOnly, "guest-only") == 0 &&
-        ::uname(&guestKernel) == 0 && std::strstr(guestKernel.release, "appledev") != nullptr;
-    const bool disposableKvm = marked && controller && kvm && virtStatus == 0;
-    if ((!appleGuest && !disposableKvm) || !optIn || std::strcmp(optIn, "1") != 0 || ::stat("/proc/self/ns/net", &here) != 0 || ::stat("/proc/1/ns/net", &init) != 0 ||
-        (here.st_dev == init.st_dev && here.st_ino == init.st_ino)) {
-      std::fprintf(stderr, "private BGP test requires marked disposable guest and separate netns\n"); return 77;
-    }
-    netns = ::open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
-    if (netns < 0) return 1;
-    if (!routed) carrierInterface.assign("lo"_ctv);
-    if (routed) {
-      // Both exact addresses are on lo. Binding either socket to a public uplink
-      // would prevent the peer's loopback SYN or SYN/ACK from being delivered.
-      carrierInterface.assign("public-uplink"_ctv);
-      binding = BGPPrivateDeviceBinding::routedAddress;
-    }
-    left.expectedLeft = true;
-    left.expectedPeer = connectorAddress; right.expectedPeer = listenerAddress;
-    listener.ourASN = 64512; listener.ourBGPID = 1;
-    connector.ourASN = 64513; connector.ourBGPID = 2;
-    Ring::interfacer = &dispatcher; Ring::lifecycler = &dispatcher;
-    Ring::exit = false; Ring::shuttingDown = false;
-    // Three locally created sockets plus accepted/reconnect slots need separate pools.
-    Ring::createRing(64, 128, 128, 32, -1, -1, 8);
-    tick.dispatcher = this; deadline.dispatcher = this;
-    // Exercise malformed framing with a real fixed-file close on this isolated Ring.
-    BGPPeer *invalidPeer = new BGPPeer();
-    invalidPeer->setIPVersion(AF_INET6);
-    if (invalidPeer->fd < 0) { delete invalidPeer; Ring::shutdownForExec(); ::close(netns); return 1; }
-    RingDispatcher::installMultiplexee(invalidPeer, &listener);
-    Ring::installFDIntoFixedFileSlot(invalidPeer);
-    std::array<uint8_t, 18> invalidFrame = {};
-    invalidFrame.fill(0xff); invalidFrame[16] = 0; invalidFrame[17] = 18;
-    invalidPeer->rBuffer.append(invalidFrame.data(), uint32_t(invalidFrame.size()));
-    const bool rejected = !invalidPeer->handleMessage() && invalidPeer->state == BGPState::failed;
-    std::fprintf(stderr, "private BGP sub-header frame rejected=%d\n", int(rejected));
-    String password; password.assign("private-session-test"_ctv);
-    String oversized;
-    for (size_t i = 0; i <= TCP_MD5SIG_MAXKEYLEN; ++i) oversized.append('x');
-    const bool invalidRejected = !connector.addPeer(64512, listenerAddress, connectorAddress,
-        oversized, 2, imported, &right, state, &right, netns, &carrierInterface, binding);
-    if (expectUnavailable) {
-      // This mode exercises the real outbound path on a kernel built without
-      // TCP-MD5. Verify the capability independently before crediting rejection.
-      const int fd = ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
-      tcp_md5sig option = {};
-      auto *remote = reinterpret_cast<sockaddr_in6 *>(&option.tcpm_addr);
-      remote->sin6_family = AF_INET6;
-      remote->sin6_addr = in6addr_loopback;
-      option.tcpm_keylen = 1;
-      option.tcpm_key[0] = 'x';
-      const bool unsupported = fd >= 0 &&
-          ::setsockopt(fd, IPPROTO_TCP, TCP_MD5SIG, &option, sizeof(option)) < 0 &&
-          errno == ENOPROTOOPT;
-      if (fd >= 0) ::close(fd);
-      const bool refused = !connector.addPeer(64512, listenerAddress, connectorAddress,
-          password, 2, imported, &right, state, &right, netns, &carrierInterface, binding);
-      Ring::shutdownForExec();
-      ::close(netns);
-      std::fprintf(stderr, "private BGP outbound setup: authUnavailable=%d oversizedRejected=%d validKeySocketRefused=%d\n",
-                   int(unsupported), int(invalidRejected), int(refused));
-      return !unsupported ? 77 : invalidRejected && refused ? 0 : 1;
-    }
-    const bool ready = rejected && invalidRejected && listen() && connector.addPeer(64512, listenerAddress, connectorAddress,
-        password, 2, imported, &right, state, &right, netns, &carrierInterface, binding);
-    std::fprintf(stderr, "private BGP peer setup ready=%d\n", int(ready));
-    if (ready) {
-      announce();
-      deadline.setTimeoutMs(25000); Ring::queueTimeout(&deadline);
-      armTick(); Ring::start();
-    }
-    Ring::shutdownForExec();
-    Ring::interfacer = nullptr; Ring::lifecycler = nullptr;
-    Ring::exit = false; Ring::shuttingDown = false; RingDispatcher::dispatcher = nullptr;
-    ::close(netns);
-    std::fprintf(stderr, "%s: real private BGP session, bilateral /96 import and reconnect\n",
-                 ready && passed && !failed && !left.wrongPeer && !right.wrongPeer ? "PASS" : "FAIL");
-    return ready && passed && !failed && !left.wrongPeer && !right.wrongPeer ? 0 : 1;
-  }
-};
-#endif
-
-int main(int argc, char **argv)
+int main(void)
 {
-#ifdef __linux__
-  if (argc == 2 && std::strcmp(argv[1], "--private-session-only") == 0)
-    return PrivateSessionProbe().run();
-  if (argc == 2 && std::strcmp(argv[1], "--private-routed-session-only") == 0)
-    return PrivateSessionProbe().run(false, true);
-  if (argc == 2 && std::strcmp(argv[1], "--private-auth-unavailable-only") == 0)
-    return PrivateSessionProbe().run(true);
-#endif
-  if (argc != 1) return 2;
   TestSuite suite = {};
   testBGPCoalescedUpdates(suite);
 #ifdef __linux__
   testBGPReceiveFramingFailsClosed(suite);
 #endif
-  testPrivateBGPFirewallAdmissionLifecycle(suite);
-
-  const std::vector<std::pair<uint8_t, std::vector<uint8_t>>> exact96 = {
-      {96, {0x26, 0x02, 0xfa, 0xc0, 0, 0, 0, 0, 0, 0x12, 0xab, 0x34}}};
-  std::vector<uint8_t> announce96 = makeBGPIPv6MPAttribute(14, exact96);
-  std::vector<BGPIPv6UnicastImport> imports = {};
-  suite.expect(bgpObserveIPv6UnicastUpdate(announce96.data(), announce96.size(), observeBGPIPv6Import, &imports) &&
-                   imports.size() == 1 && !imports[0].withdrawn && imports[0].cidr == 96 &&
-                   imports[0].prefix[0] == 0x26 && imports[0].nextHop[15] == 1,
-               "bgp_import_observes_exact_ipv6_96_announcement");
-
-  const std::vector<std::pair<uint8_t, std::vector<uint8_t>>> multiple = {
-      {96, {0x26, 0x02, 0xfa, 0xc0, 0, 0, 0, 0, 0, 0x12, 0xab, 0x34}},
-      {64, {0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 2}}};
-  std::vector<uint8_t> multipleUpdate = makeBGPIPv6MPAttribute(14, multiple);
-  imports.clear();
-  suite.expect(bgpObserveIPv6UnicastUpdate(multipleUpdate.data(), multipleUpdate.size(), observeBGPIPv6Import, &imports) && imports.size() == 2,
-               "bgp_import_observes_multiple_ipv6_nlri");
-
-  std::vector<uint8_t> withdraw96 = makeBGPIPv6MPAttribute(15, exact96);
-  imports.clear();
-  suite.expect(bgpObserveIPv6UnicastUpdate(withdraw96.data(), withdraw96.size(), observeBGPIPv6Import, &imports) &&
-                   imports.size() == 1 && imports[0].withdrawn && imports[0].nextHop == std::array<uint8_t, 16> {},
-               "bgp_import_observes_ipv6_96_withdrawal");
-
-  std::vector<uint8_t> truncated = announce96;
-  truncated.pop_back();
-  imports.clear();
-  suite.expect(!bgpObserveIPv6UnicastUpdate(truncated.data(), truncated.size(), observeBGPIPv6Import, &imports) && imports.empty(),
-               "bgp_import_rejects_truncated_attribute_without_partial_observation");
-  std::vector<uint8_t> noncanonical = makeBGPIPv6MPAttribute(14, {{65, {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0x7f}}});
-  imports.clear();
-  suite.expect(!bgpObserveIPv6UnicastUpdate(noncanonical.data(), noncanonical.size(), observeBGPIPv6Import, &imports) && imports.empty(),
-               "bgp_import_rejects_noncanonical_ipv6_nlri");
-
-  std::vector<uint8_t> unspecifiedNextHop = announce96;
-  for (size_t index = 11; index < 27; ++index) unspecifiedNextHop[index] = 0;
-  imports.clear();
-  suite.expect(!bgpObserveIPv6UnicastUpdate(unspecifiedNextHop.data(), unspecifiedNextHop.size(), observeBGPIPv6Import, &imports) && imports.empty(),
-               "bgp_import_rejects_unspecified_ipv6_next_hop");
-
-  std::vector<uint8_t> malformedLegacyTail = announce96;
-  malformedLegacyTail.push_back(33);
-  imports.clear();
-  suite.expect(!bgpObserveIPv6UnicastUpdate(malformedLegacyTail.data(), malformedLegacyTail.size(), observeBGPIPv6Import, &imports) && imports.empty(),
-               "bgp_import_rejects_legacy_tail_without_partial_observation");
 
   testRuntimeAwareInventoryUsesConfiguredProviderInsteadOfSharedNatBootstrapSnapshots(suite);
   testGlobalIPv6DiscoveryUsesInterfaceAddress(suite);
   testBGPEndOfRibEncoding(suite);
   testBGPIPv6WithdrawalEncoding(suite);
   testBGPPeerReconnectBackoffIsBounded(suite);
-  testCarrierExportTracksSwitchboard(suite);
+  testPublicExportTracksSwitchboard(suite);
 
   prodigySetPrimaryNetworkDeviceOverride("lo");
   DevNeuronIaaS devNeuron;

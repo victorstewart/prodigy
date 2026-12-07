@@ -270,20 +270,25 @@ enum class ContainerTopic : std::uint16_t {
   wormholesRefresh = 13,
   runtimeReady = 14,
   taskResult = 15,
-  cousinSessionRequest = 16,
-  cousinSessionCommand = 17,
-  cousinSessionAck = 18,
-  statefulDataAuthority = 19,
-  cousinCarrierFrame = 20,
-  app6TruthMeshReceipt = 21,
+  // 16-21 carried retired cross-cluster cousin sessions, cousin carrier
+  // frames, cross-cluster stateful data authority and app6 Truth mesh
+  // receipts; 24, 25 and 29 carried the retired three-site Nametag
+  // qualification.  The slots stay reserved (never reuse or renumber) and
+  // ingress rejects them.
+  reserved16 = 16,
+  reserved17 = 17,
+  reserved18 = 18,
+  reserved19 = 19,
+  reserved20 = 20,
+  reserved21 = 21,
   statefulStoreReceipt = 22,
   statefulStoreSeedAuthority = 23,
-  nametagQualificationApplicationReceipt = 24,
-  nametagQualificationApplicationCommand = 25,
+  reserved24 = 24,
+  reserved25 = 25,
   nametagSourceBaseline = 26,
   statefulStoreSourceCut = 27,
   statefulStoreProofRecovery = 28,
-  nametagHandoffBarrier = 29,
+  reserved29 = 29,
 };
 
 struct MessageFrame {
@@ -1932,17 +1937,9 @@ public:
       case ContainerTopic::statistics:
       case ContainerTopic::taskResult:
       case ContainerTopic::resourceDeltaAck:
-      case ContainerTopic::cousinSessionRequest:
-      case ContainerTopic::cousinSessionAck:
-      case ContainerTopic::statefulDataAuthority:
-      case ContainerTopic::cousinCarrierFrame:
-      case ContainerTopic::app6TruthMeshReceipt:
       case ContainerTopic::statefulStoreReceipt:
       case ContainerTopic::statefulStoreSeedAuthority:
-      case ContainerTopic::nametagQualificationApplicationReceipt:
-      case ContainerTopic::nametagQualificationApplicationCommand:
       case ContainerTopic::statefulStoreProofRecovery:
-      case ContainerTopic::nametagHandoffBarrier:
       case ContainerTopic::statefulStoreSourceCut:
       case ContainerTopic::nametagSourceBaseline:
         {
@@ -2065,7 +2062,15 @@ public:
 
           return Result::ok;
         }
-      case ContainerTopic::cousinSessionCommand:
+      case ContainerTopic::reserved16:
+      case ContainerTopic::reserved17:
+      case ContainerTopic::reserved18:
+      case ContainerTopic::reserved19:
+      case ContainerTopic::reserved20:
+      case ContainerTopic::reserved21:
+      case ContainerTopic::reserved24:
+      case ContainerTopic::reserved25:
+      case ContainerTopic::reserved29:
         {
           return Result::protocol;
         }

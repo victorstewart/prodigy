@@ -23,12 +23,14 @@ constexpr static uint64_t prodigyContainerRetirementJournalMaximumPayloadBytes =
 // compatible stateful-topology record so a mixed fleet can continue reading
 // its existing authority until the v2 capability gate has completed.
 // Kinds 2 and 3 were the retired cross-cluster stateless/stateful paired
-// migrations. The values stay reserved and an intent carrying them is invalid.
+// migrations and kind 4 the retired cross-cluster qualification stateful
+// cancellation. The values stay reserved and an intent carrying them is
+// invalid.
 enum class ProdigyContainerRetirementKind : uint8_t {
   statefulTopology = 1,
   reserved2 = 2,
   reserved3 = 3,
-  qualificationStatefulCancellation = 4
+  reserved4 = 4
 };
 
 // This record belongs to the existing Brain retirement journal: it fences a
@@ -237,8 +239,6 @@ public:
 
   // V2 and later.
   ProdigyContainerRetirementKind kind = ProdigyContainerRetirementKind::statefulTopology;
-  uint128_t qualificationOperationUUID = 0;
-  String qualificationPlacementSHA256;
 
   bool sameIdentity(const ProdigyContainerRetirementIntent& other) const
   {
@@ -246,9 +246,7 @@ public:
            applicationID == other.applicationID && machineUUID == other.machineUUID &&
            topologyOperationID == other.topologyOperationID &&
            sourceEpoch == other.sourceEpoch && targetEpoch == other.targetEpoch &&
-           intentGeneration == other.intentGeneration && kind == other.kind &&
-           qualificationOperationUUID == other.qualificationOperationUUID &&
-           qualificationPlacementSHA256 == other.qualificationPlacementSHA256;
+           intentGeneration == other.intentGeneration && kind == other.kind;
   }
 };
 
@@ -294,12 +292,22 @@ static void prodigySerializeContainerRetirementIntentV2(S&& serializer, ProdigyC
   prodigySerializeRetiredPairedMigrationBinding(serializer);
 }
 
+// Journal v5+ intents carried a retired cross-cluster qualification binding
+// at a fixed position: the successor operation UUID (16 bytes) and the
+// placement-intent SHA-256 text. The slot stays positional. Writers emit the
+// zero UUID and empty text; readers accept only that form and otherwise fail
+// closed.
 template <typename S>
 static void prodigySerializeContainerRetirementIntentV5(S&& serializer, ProdigyContainerRetirementIntent& intent)
 {
   prodigySerializeContainerRetirementIntentV2(serializer, intent);
-  serializer.value16b(intent.qualificationOperationUUID);
-  serializer.text1b(intent.qualificationPlacementSHA256, 64);
+  uint128_t retiredQualificationOperationUUID = 0;
+  String retiredQualificationPlacementSHA256;
+  serializer.value16b(retiredQualificationOperationUUID);
+  serializer.text1b(retiredQualificationPlacementSHA256, 64);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+    if (retiredQualificationOperationUUID != 0 || !retiredQualificationPlacementSHA256.empty())
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
 }
 
 template <typename S>
@@ -316,7 +324,9 @@ public:
   constexpr static uint8_t pairedIntentVersion = 2;
   constexpr static uint8_t currentVersion = 3;
   constexpr static uint8_t statefulVersion = 4;
-  constexpr static uint8_t qualificationVersion = 5;
+  // Five added the retired qualification intent slot; it still decodes when
+  // that slot is empty.
+  constexpr static uint8_t retiredQualificationIntentVersion = 5;
   // Six was an unpublished development encoding with a smaller nested Hot
   // record.  Reject it rather than decoding those bytes under the v2 layout.
   constexpr static uint8_t rejectedInterimHotRetainedVersion = 6;
@@ -353,13 +363,13 @@ static void serialize(S&& serializer, ProdigyContainerRetirementJournal& journal
   }
   else if (journal.version == ProdigyContainerRetirementJournal::currentVersion ||
            journal.version == ProdigyContainerRetirementJournal::statefulVersion ||
-           journal.version == ProdigyContainerRetirementJournal::qualificationVersion ||
+           journal.version == ProdigyContainerRetirementJournal::retiredQualificationIntentVersion ||
            journal.version == ProdigyContainerRetirementJournal::legacyHotRetainedVersion ||
            journal.version == ProdigyContainerRetirementJournal::hotRetainedVersion)
   {
     serializer.container(journal.intents, prodigyContainerRetirementJournalMaximumEntries,
                          [&](S& serializer, ProdigyContainerRetirementIntent& intent) {
-                           if (journal.version >= ProdigyContainerRetirementJournal::qualificationVersion)
+                           if (journal.version >= ProdigyContainerRetirementJournal::retiredQualificationIntentVersion)
                              prodigySerializeContainerRetirementIntentV5(serializer, intent);
                            else prodigySerializeContainerRetirementIntentV2(serializer, intent);
                          });
@@ -382,7 +392,7 @@ static void serialize(S&& serializer, ProdigyContainerRetirementJournal& journal
 static bool prodigyContainerRetirementJournalVersionSupported(uint8_t version, uint32_t readerVersion)
 {
   return ((version >= ProdigyContainerRetirementJournal::legacyVersion &&
-           version <= ProdigyContainerRetirementJournal::qualificationVersion) ||
+           version <= ProdigyContainerRetirementJournal::retiredQualificationIntentVersion) ||
           version == ProdigyContainerRetirementJournal::legacyHotRetainedVersion ||
           version == ProdigyContainerRetirementJournal::hotRetainedVersion) &&
          readerVersion >= version;
@@ -398,16 +408,10 @@ static bool prodigyContainerRetirementIntentValid(const ProdigyContainerRetireme
   {
     return false;
   }
-  const bool statefulTopology = intent.kind == ProdigyContainerRetirementKind::statefulTopology;
-  const bool qualification = intent.kind == ProdigyContainerRetirementKind::qualificationStatefulCancellation;
-  // Retired paired-migration kinds (2, 3) and unknown kinds fail closed.
-  if (!statefulTopology && !qualification) return false;
-  if (qualification ? (!intent.qualificationOperationUUID || !prodigyIsSHA256HexDigest(intent.qualificationPlacementSHA256) ||
-      intent.topologyOperationID || intent.sourceEpoch || intent.targetEpoch) :
-      (intent.qualificationOperationUUID || !intent.qualificationPlacementSHA256.empty())) return false;
-  if (statefulTopology &&
-      (intent.topologyOperationID == 0 || intent.sourceEpoch == 0 || intent.targetEpoch == 0 ||
-       intent.sourceEpoch == intent.targetEpoch)) return false;
+  // Retired kinds (2, 3, 4) and unknown kinds fail closed.
+  if (intent.kind != ProdigyContainerRetirementKind::statefulTopology) return false;
+  if (intent.topologyOperationID == 0 || intent.sourceEpoch == 0 || intent.targetEpoch == 0 ||
+      intent.sourceEpoch == intent.targetEpoch) return false;
   if (intent.killAcked) return intent.bootstrap.empty();
 
   NeuronContainerBootstrap bootstrap = {};
@@ -459,7 +463,6 @@ static bool prodigyHotRetainedHandoffFieldsValid(const ProdigyHotRetainedHandoff
   for (const auto& member : handoff.members) {
     if (member.sourceContainerUUID == 0 || member.machineUUID == 0 || member.successorContainerUUID == 0 ||
         member.successorContainerUUID == member.sourceContainerUUID || member.successorFragment == 0 ||
-        prodigyCrossClusterMasqueGatewayRuntimeFragmentValid(member.successorFragment) ||
         member.successorFragment == prodigyMothershipTunnelProviderRuntimeFragment ||
         member.runtimeIncarnation == 0 || member.runtimeIncarnation == UINT64_MAX || member.sourcePID == 0 ||
         member.sourceStartTicks == 0 || member.sourceDevice == 0 || member.sourceInode == 0 ||
@@ -615,11 +618,7 @@ static bool prodigyValidateContainerRetirementJournal(const ProdigyContainerReti
   uint64_t totalBootstrapBytes = 0;
   for (const ProdigyContainerRetirementIntent& intent : journal.intents)
   {
-    if ((journal.version < ProdigyContainerRetirementJournal::qualificationVersion &&
-         (intent.kind == ProdigyContainerRetirementKind::qualificationStatefulCancellation || intent.qualificationOperationUUID || !intent.qualificationPlacementSHA256.empty())) ||
-        (journal.version == ProdigyContainerRetirementJournal::legacyVersion &&
-         intent.kind != ProdigyContainerRetirementKind::statefulTopology) ||
-        prodigyContainerRetirementIntentValid(intent) == false ||
+    if (prodigyContainerRetirementIntentValid(intent) == false ||
         (previousUUID != 0 && intent.containerUUID <= previousUUID) ||
         intent.bootstrap.size() > prodigyContainerRetirementJournalMaximumPayloadBytes - totalBootstrapBytes)
     {

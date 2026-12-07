@@ -1,35 +1,27 @@
 #pragma once
 
+// Member seed bootstrap is the only (local) seed-bootstrap serving authority.
+// The remote and initial all-masters seed bootstraps were retired with the
+// cross-cluster seed path; their phases (4, 5) and any binding whose source
+// cluster differs from the target must fail closed.
 static void testAllMastersSeedBootstrapSchema(TestSuite& suite)
 {
   auto plan = makeDeploymentPlan(3, 112);
-  ProdigyStatefulServingAuthority authority = {};
-  authority.deploymentID = plan.config.deploymentID(); authority.applicationID = 3;
-  authority.revision = 1; authority.phase = StatefulWorkerTopologyUpgradePhase::allMastersSeedBootstrap;
-  authority.targetConfig = plan.config; authority.allMasters = true;
-  auto& b = authority.allMastersSeedBootstrap;
-  b.sourceClusterUUID = 3; b.targetClusterUUID = 4; b.targetDeploymentID = authority.deploymentID;
+  ProdigyStatefulServingAuthority repair = {};
+  repair.deploymentID = plan.config.deploymentID(); repair.applicationID = 3;
+  repair.revision = 1; repair.phase = StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
+  repair.targetConfig = plan.config; repair.allMasters = true;
+  auto& b = repair.allMastersSeedBootstrap;
+  b.sourceClusterUUID = 4; b.targetClusterUUID = 4; b.targetDeploymentID = repair.deploymentID;
   b.qualificationRunUUID = 1; b.successorOperationUUID = 2; b.shardGroup = 0; b.expectedSeedGeneration = 5;
-  auto& q = authority.qualificationCancellation;
-  q.request.applicationName = "bootstrap-test"_ctv; q.request.applicationID = 3;
-  q.request.activeVersionID = 111; q.request.successorVersionID = 112;
-  q.request.operationID = "00000000-0000-0000-0000-000000000001"_ctv; q.request.reason = "qualification"_ctv;
-  q.qualificationRunUUID = 1; q.successorOperationUUID = 2; q.sourceClusterUUID = 3;
-  q.executionGeneration = 1; q.deadlineAtMilliseconds = 123456;
-  q.placementIntentSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
-  q.successorPlanSHA256 = q.successorArtifactSHA256 = q.placementIntentSHA256;
-  q.members.push_back({4, 5}); q.members.push_back({6, 7}); q.members.push_back({8, 9});
-  Vector<BrainReplicatedContainerRuntimeState> states;
-  suite.expect(prodigyValidateStatefulServingAuthority(authority, states, 1), "bootstrap_empty_scope_valid");
-  suite.expect(prodigyStatefulServingAuthorityMatchesShard(authority, authority.deploymentID, 0) &&
-      !prodigyStatefulServingAuthorityMatchesShard(authority, authority.deploymentID, 1), "bootstrap_empty_scope_matches_only_selected_shard");
-  auto repair = authority;
-  repair.phase = StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
-  repair.allMastersSeedBootstrap.sourceClusterUUID = repair.allMastersSeedBootstrap.targetClusterUUID;
   repair.replacementContainerUUID = 0x91;
-  String reservation; ProdigyStatefulServingAuthority restored;
-  suite.expect(BitseryEngine::serialize(reservation, repair) && BitseryEngine::deserializeSafe(reservation, restored) &&
-      restored == repair && prodigyValidateStatefulServingAuthority(repair, states, 1), "member_reseed_reservation_roundtrip");
+  Vector<BrainReplicatedContainerRuntimeState> states;
+  suite.expect(prodigyValidateStatefulServingAuthority(repair, states, 1), "member_reseed_empty_scope_valid");
+  suite.expect(prodigyStatefulServingAuthorityMatchesShard(repair, repair.deploymentID, 0) &&
+      !prodigyStatefulServingAuthorityMatchesShard(repair, repair.deploymentID, 1), "member_reseed_matches_only_selected_shard");
+  String reservation; auto original = repair; ProdigyStatefulServingAuthority restored;
+  suite.expect(BitseryEngine::serialize(reservation, original) && BitseryEngine::deserializeSafe(reservation, restored) &&
+      restored == repair && prodigyValidateStatefulServingAuthority(restored, states, 1), "member_reseed_reservation_roundtrip");
   suite.expect(prodigyStatefulServingAuthorityCoversLaunch(repair, repair.deploymentID, 0, 0x91) &&
       !prodigyStatefulServingAuthorityCoversLaunch(repair, repair.deploymentID, 0, 0x92) &&
       !prodigyStatefulServingAuthorityCoversLaunch(repair, repair.deploymentID, 1, 0x91), "member_reseed_seals_only_reserved_incarnation");
@@ -44,127 +36,53 @@ static void testAllMastersSeedBootstrapSchema(TestSuite& suite)
       !prodigyStatefulServingMemberReseedRetirementMatches(
           sealedRepair, repair.deploymentID, 0, b.qualificationRunUUID, 0x92),
       "member_reseed_retirement_is_bound_to_exact_predecessor_and_replacement");
-  suite.expect(!prodigyValidateStatefulServingAuthorities({repair, authority}, states, 1), "member_reseed_rejects_cohort_overlap");
-  repair.replacementContainerUUID = b.qualificationRunUUID;
-  suite.expect(!prodigyValidateStatefulServingAuthority(repair, states, 1), "member_reseed_cannot_reuse_stale_identity");
-  String bytes; auto original = authority; ProdigyStatefulServingAuthority decoded;
-  suite.expect(BitseryEngine::serialize(bytes, original) && BitseryEngine::deserializeSafe(bytes, decoded) &&
-      decoded == authority && prodigyValidateStatefulServingAuthority(decoded, states, 1), "bootstrap_authority_roundtrip");
-  decoded.allMastersSeedBootstrap.successorOperationUUID++;
-  suite.expect(!prodigyValidateStatefulServingAuthority(decoded, states, 1), "bootstrap_scope_mismatch_rejected");
-  auto other = authority; other.allMastersSeedBootstrap.shardGroup = 1;
-  suite.expect(!prodigyStatefulServingAuthoritySameScope(authority, other), "bootstrap_shards_are_distinct_scopes");
-  ProdigyAllMastersSeedBootstrapOperation op; op.bootstrap = b; op.qualificationCancellation = q;
-  String wire; ProdigyAllMastersSeedBootstrapOperation bootstrapRestored;
-  suite.expect(BitseryEngine::serialize(wire, op) && BitseryEngine::deserializeSafe(wire, bootstrapRestored) &&
-      bootstrapRestored.protocolVersion == op.version && bootstrapRestored.bootstrap == b, "bootstrap_operation_roundtrip");
+  auto overlapping = repair;
+  overlapping.allMastersSeedBootstrap.qualificationRunUUID = 0x71;
+  overlapping.replacementContainerUUID = 0x93;
+  suite.expect(prodigyValidateStatefulServingAuthority(overlapping, states, 1) &&
+      !prodigyValidateStatefulServingAuthorities({repair, overlapping}, states, 1), "member_reseed_rejects_cohort_overlap");
+  auto other = repair; other.allMastersSeedBootstrap.qualificationRunUUID = 0x72;
+  other.allMastersSeedBootstrap.shardGroup = 1;
+  suite.expect(!prodigyStatefulServingAuthoritySameScope(repair, other), "member_reseed_shards_are_distinct_scopes");
+  auto stale = repair;
+  stale.replacementContainerUUID = b.qualificationRunUUID;
+  suite.expect(!prodigyValidateStatefulServingAuthority(stale, states, 1), "member_reseed_cannot_reuse_stale_identity");
+  auto mismatched = repair;
+  mismatched.allMastersSeedBootstrap.targetDeploymentID++;
+  suite.expect(!prodigyValidateStatefulServingAuthority(mismatched, states, 1), "member_reseed_scope_mismatch_rejected");
+
+  // A binding whose source cluster is not the target cluster was the retired
+  // remote seed bootstrap. Validation and decoding both fail closed.
+  auto remote = repair;
+  remote.allMastersSeedBootstrap.sourceClusterUUID = 3;
+  String remoteBytes; ProdigyStatefulServingAuthority remoteDecoded;
+  suite.expect(!prodigyValidateStatefulServingAuthority(remote, states, 1) &&
+      BitseryEngine::serialize(remoteBytes, remote) && !BitseryEngine::deserializeSafe(remoteBytes, remoteDecoded),
+      "member_reseed_rejects_remote_source_cluster");
+  for (const auto retired : {StatefulWorkerTopologyUpgradePhase::reserved3, StatefulWorkerTopologyUpgradePhase::reserved4,
+                             StatefulWorkerTopologyUpgradePhase::reserved5}) {
+    auto encoded = repair; encoded.phase = retired;
+    String retiredBytes; ProdigyStatefulServingAuthority retiredDecoded;
+    suite.expect(!prodigyValidateStatefulServingAuthority(encoded, states, 1) &&
+        BitseryEngine::serialize(retiredBytes, encoded) && !BitseryEngine::deserializeSafe(retiredBytes, retiredDecoded),
+        "serving_authority_rejects_retired_seed_phase");
+  }
+
   StatefulTopology topology; topology.shardGroup = 0; topology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
   topology.allMastersSeedBootstrap = b;
-  suite.expect(prodigyStatefulTopologyIsRemoteAllMastersSeedBootstrap(topology) &&
-      !prodigyStatefulTopologyIsLocalMemberSeedBootstrap(topology), "remote_bootstrap_is_explicit");
-  topology.allMastersSeedBootstrap.sourceClusterUUID = topology.allMastersSeedBootstrap.targetClusterUUID;
   suite.expect(prodigyStatefulTopologyIsLocalMemberSeedBootstrap(topology) &&
-      !prodigyStatefulTopologyIsRemoteAllMastersSeedBootstrap(topology), "local_member_bootstrap_is_explicit");
+      prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology) && prodigyStatefulTopologyServesClients(topology),
+      "local_member_bootstrap_listener_remains_published");
+  topology.allMastersSeedBootstrap.sourceClusterUUID = 3;
+  String topologyBytes; StatefulTopology topologyDecoded;
+  suite.expect(!prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology) &&
+      !prodigyStatefulTopologyIsLocalMemberSeedBootstrap(topology) &&
+      BitseryEngine::serialize(topologyBytes, topology) && !BitseryEngine::deserializeSafe(topologyBytes, topologyDecoded),
+      "topology_rejects_remote_seed_binding");
   topology.allMastersSeedBootstrap = b;
-  suite.expect(prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology) && prodigyStatefulTopologyServesClients(topology),
-      "bootstrap_listener_remains_published");
   topology.allMastersSeedBootstrap.expectedSeedGeneration = 0;
   suite.expect(!prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology) && !prodigyStatefulTopologyServesClients(topology),
       "bootstrap_missing_generation_rejected");
-  // The initial form has no predecessor. It has its own authority and operation
-  // discriminator while using the same native seed-binding tuple.
-  auto initial = authority; initial.phase = StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap;
-  initial.targetConfig.type = ApplicationType::stateful;
-  initial.targetConfig.containerBlobSHA256 = q.successorArtifactSHA256;
-  initial.targetConfig.containerBlobBytes = 42;
-  auto& is = initial.initialAllMastersSeedBootstrap;
-  is.bootstrap = b; is.baselineOperationUUID = 99; is.nShardGroups = 1;
-  is.planSHA256 = q.successorPlanSHA256; is.artifactSHA256 = q.successorArtifactSHA256; is.artifactBytes = 42;
-  suite.expect(prodigyValidateStatefulServingAuthority(initial, states, 1), "initial_bootstrap_empty_scope_valid");
-  String initialBytes; auto initialCopy = initial; ProdigyStatefulServingAuthority initialDecoded;
-  suite.expect(BitseryEngine::serialize(initialBytes, initialCopy) && BitseryEngine::deserializeSafe(initialBytes, initialDecoded) &&
-      initialDecoded == initial && prodigyValidateStatefulServingAuthority(initialDecoded, states, 1), "initial_bootstrap_authority_roundtrip");
-  suite.expect(prodigyStatefulServingAuthoritySameScope(initial, authority) &&
-      prodigyStatefulServingAuthorityMatchesShard(initial, initial.deploymentID, 0) &&
-      !prodigyStatefulServingAuthorityMatchesShard(initial, initial.deploymentID, 1), "initial_bootstrap_exact_scope");
-  initialDecoded.initialAllMastersSeedBootstrap.baselineOperationUUID = 0;
-  suite.expect(!prodigyValidateStatefulServingAuthority(initialDecoded, states, 1), "initial_bootstrap_requires_baseline");
-  initialDecoded = initial; initialDecoded.initialAllMastersSeedBootstrap.bootstrap.expectedSeedGeneration = 0;
-  suite.expect(!prodigyValidateStatefulServingAuthority(initialDecoded, states, 1), "initial_bootstrap_requires_generation");
-  initialDecoded = initial; initialDecoded.initialAllMastersSeedBootstrap.artifactBytes++;
-  suite.expect(!prodigyValidateStatefulServingAuthority(initialDecoded, states, 1), "initial_bootstrap_requires_exact_artifact");
-  initialDecoded = initial; initialDecoded.applicationID = 2; initialDecoded.targetConfig.applicationID = 2;
-  initialDecoded.deploymentID = initialDecoded.targetConfig.deploymentID();
-  initialDecoded.initialAllMastersSeedBootstrap.bootstrap.targetDeploymentID = initialDecoded.deploymentID;
-  initialDecoded.initialAllMastersSeedBootstrap.nShardGroups = 2;
-  suite.expect(!prodigyValidateStatefulServingAuthority(initialDecoded, states, 1), "initial_bootstrap_graph_requires_one_group");
-  ProdigyInitialAllMastersSeedBootstrapOperation initialOp, initialOpDecoded; initialOp.scope = is;
-  String initialWire;
-  suite.expect(BitseryEngine::serialize(initialWire, initialOp) && BitseryEngine::deserializeSafe(initialWire, initialOpDecoded) &&
-      initialOpDecoded.protocolVersion == initialOp.version && initialOpDecoded.scope.baselineOperationUUID == 99 &&
-      initialOp.version != op.version, "initial_bootstrap_operation_roundtrip_distinct");
-  {
-    ScopedRing ring = {};
-    StreamingTestBrain candidate = {}; BrainBase *oldBrain = thisBrain; thisBrain = &candidate;
-    NeuronBase *oldNeuron = thisNeuron; Neuron self = {}; self.uuid = 0x8301; thisNeuron = &self;
-    candidate.weAreMaster = true; candidate.nBrains = 1; candidate.boottimens = 100; candidate.brainConfig.clusterUUID = b.targetClusterUUID;
-    candidate.masterAuthorityEpoch = 9; candidate.masterAuthorityRuntimeState.generation = 1;
-    candidate.masterAuthorityRuntimeStateDurable = true; candidate.durableMasterAuthorityRuntimeStateGeneration = 1;
-    candidate.hasAuthoritativeTopology = true; candidate.authoritativeTopology.machines.push_back(ClusterMachine {});
-    candidate.authoritativeTopology.machines.back().uuid = self.uuid; candidate.authoritativeTopology.machines.back().isBrain = true;
-    auto initialPlan = plan; initialPlan.isStateful = true; initialPlan.stateful.writerMode = StatefulWriterMode::allMasters;
-    initialPlan.canaryCount = 0; initialPlan.config = initial.targetConfig;
-    initialPlan.stateful.clientPrefix = MeshRegistry::Hot::clients;
-    initialPlan.stateful.siblingPrefix = MeshRegistry::Hot::siblings;
-    initialPlan.stateful.cousinPrefix = MeshRegistry::Hot::cousins;
-    initialPlan.stateful.seedingPrefix = MeshRegistry::Hot::seeding;
-    initialPlan.stateful.shardingPrefix = MeshRegistry::Hot::sharding;
-    String serializedPlan; BitseryEngine::serialize(serializedPlan, initialPlan);
-    String planHash; prodigyComputeSHA256Hex(serializedPlan, planHash);
-    initial.initialAllMastersSeedBootstrap.planSHA256 = planHash;
-    ProdigyInitialAllMastersSeedBootstrapOperation query; query.query = true;
-    query.scope = initial.initialAllMastersSeedBootstrap; query.deploymentPlan = serializedPlan;
-    auto install = query; install.query = false;
-    install.expectedAuthorityGeneration = candidate.masterAuthorityRuntimeState.generation;
-    install.expectedMasterUUID = self.uuid; install.expectedMasterBootNs = candidate.boottimens;
-    auto legacyPlan = initialPlan;
-    legacyPlan.stateful.clientPrefix = 0;
-    auto missingClientRole = install;
-    missingClientRole.deploymentPlan.clear();
-    suite.expect(BitseryEngine::serialize(missingClientRole.deploymentPlan, legacyPlan) &&
-        prodigyComputeSHA256Hex(missingClientRole.deploymentPlan, missingClientRole.scope.planSHA256),
-        "initial_bootstrap_seals_noncanonical_fixture_bytes");
-    auto multiGroup = install; multiGroup.scope.nShardGroups = 3;
-    const auto writes = candidate.persistCalls;
-    for (const auto *invalid : {&missingClientRole, &multiGroup}) {
-      const auto rejected = candidate.initialAllMastersSeedBootstrapOperation(*invalid);
-      suite.expect(!rejected.accepted &&
-          rejected.failure == "new Nametag seed authority requires one shard group and its canonical store plan"_ctv &&
-          candidate.masterAuthorityRuntimeState.statefulServingAuthorities.empty() && candidate.persistCalls == writes,
-          "initial_bootstrap_noncanonical_or_multi_group_install_has_no_side_effects");
-    }
-    auto response = candidate.initialAllMastersSeedBootstrapOperation(install);
-    if (!response.accepted) fprintf(stderr, "initial bootstrap install: %s\n", response.failure.c_str());
-    suite.expect(response.accepted && candidate.masterAuthorityRuntimeState.statefulServingAuthorities.size() == 1,
-        "initial_bootstrap_install_empty_target");
-    response = candidate.initialAllMastersSeedBootstrapOperation(query);
-    suite.expect(response.accepted, "initial_bootstrap_query_exact_authority");
-    query.scope.bootstrap.expectedSeedGeneration++;
-    response = candidate.initialAllMastersSeedBootstrapOperation(query);
-    suite.expect(!response.accepted && !response.failure.empty(), "initial_bootstrap_query_conflict_rejected");
-    candidate.authoritativeTopology.machines.push_back(ClusterMachine {});
-    candidate.authoritativeTopology.machines.back().uuid = 0x8302; candidate.authoritativeTopology.machines.back().isBrain = true;
-    response = candidate.initialAllMastersSeedBootstrapOperation(query);
-    suite.expect(!response.accepted && !response.failure.empty(), "initial_bootstrap_old_or_missing_peer_rejected");
-    thisNeuron = oldNeuron; thisBrain = oldBrain;
-  }
-  TestBrain brain = {}; brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(authority);
-  BrainBase *savedBrain = thisBrain; thisBrain = &brain;
-  ApplicationDeployment predecessor = {}, successor = {}; successor.plan = plan; predecessor.next = &successor;
-  predecessor.rollForward();
-  suite.expect(successor.state == DeploymentState::none && brain.allMastersSeedBootstrapAwaitingCancellation(authority.deploymentID),
-      "bootstrap_roll_forward_waits_for_qualified_cancellation");
-  thisBrain = savedBrain;
 }
 
 static void testRestoredRuntimeRequiresFreshInventory(TestSuite& suite)

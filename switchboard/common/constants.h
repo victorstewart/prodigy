@@ -15,8 +15,9 @@
 // portal_meta flags
 // use quic's connection id for the hash calculation
 #define F_QUIC_PORTAL (1 << 0)
-// Route pair-grant TCP through host TC, which owns exact grant selection and consumption.
-#define F_PAIR_GRANT_PORTAL (1 << 1)
+// (1 << 1) is retired: it marked cross-cluster pair-grant portals. Never
+// reuse that bit; pinned portal_meta rows from older releases may carry it.
+#define F_RETIRED_PORTAL_FLAGS (1 << 1)
 
 #define MAX_OWNED_ROUTABLE_PREFIXES 256
 #define MAX_WHITEHOLE_BINDINGS 8192
@@ -36,7 +37,6 @@
 #define WORMHOLE_FLOW_TCP_ESTABLISHED_NS (5ULL * 24ULL * 60ULL * 60ULL * 1000ULL * 1000ULL * 1000ULL)
 #define WORMHOLE_FLOW_UDP_IDLE_NS (300ULL * 1000ULL * 1000ULL * 1000ULL)
 #define WORMHOLE_FLOW_CLOSE_NS (15ULL * 1000ULL * 1000ULL * 1000ULL)
-#define WORMHOLE_PAIR_ADMISSION_CONSUMED_NS WORMHOLE_FLOW_TCP_ESTABLISHED_NS
 // Leave room for the authenticated 52-byte remote-delivery overlay on a
 // standard 1500-byte provider underlay.
 #define WORMHOLE_PUBLIC_INGRESS_L3_MTU 1448U
@@ -44,7 +44,6 @@
 
 #define SWITCHBOARD_WORMHOLE_SKB_MARK 0x57584d01U
 #define SWITCHBOARD_WORMHOLE_REPLY_VALIDATED_SKB_MARK 0x57584d02U
-#define SWITCHBOARD_MASQUE_GATEWAY_INJECTION_SKB_MARK 0x4d415351U
 #define SWITCHBOARD_OVERLAY_DIRECT_EGRESS_SKB_MARK 0x4f564c44U
 #define SWITCHBOARD_OVERLAY_LOCAL_XDP_META_MAGIC 0x4f564c31U
 #define SWITCHBOARD_WORMHOLE_GRE_FLAGS 0x3000U

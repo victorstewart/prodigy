@@ -37,7 +37,7 @@ __attribute__((__always_inline__)) static inline bool host_egress_is_exact_overl
     if ((void *)(ip6h + 1) > data_end || !lookupHostedIngressMachineFragmentIPv6(ip6h->daddr.s6_addr32, &fragment)) return false;
     struct switchboard_overlay_machine_route *route = lookupOverlayMachineRouteByFragment(fragment);
     return route && route->family == SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 &&
-        route->use_gateway_mac != SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT &&
+        route->use_gateway_mac <= SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC &&
         bpf_memcmp(ip6h->saddr.s6_addr, route->source6, 16) == 0 &&
         bpf_memcmp(ip6h->daddr.s6_addr, route->next_hop6, 16) == 0;
   }
@@ -47,7 +47,7 @@ __attribute__((__always_inline__)) static inline bool host_egress_is_exact_overl
     if ((void *)(iph + 1) > data_end || !lookupHostedIngressMachineFragmentIPv4(iph->daddr, &fragment)) return false;
     struct switchboard_overlay_machine_route *route = lookupOverlayMachineRouteByFragment(fragment);
     return route && route->family == SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV4 &&
-        route->use_gateway_mac != SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT &&
+        route->use_gateway_mac <= SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC &&
         iph->saddr == route->source4 && iph->daddr == route->next_hop4;
   }
   return false;

@@ -175,22 +175,38 @@ static void testDeploymentIdentityReceipt(TestSuite& suite)
   member.replayWatermarkSHA256 = expected; member.catchupWatermarkSHA256 = expected;
   member.sourceContentWatermarkSHA256 = expected; member.sourceCatchupWatermarkSHA256 = expected;
   runtime.statefulRuntimeCohort.push_back(member);
-  DeploymentIdentityApp6TruthMeshReceipt mesh = {};
-  mesh.localClusterUUID = clusterUUID; mesh.remoteClusterUUID = 0x77;
-  mesh.truthWriterContainerUUID = 0x88; mesh.sessionUUID = 0x99; mesh.reconnectGeneration = 10; mesh.healthy = true;
-  runtime.app6TruthMeshReceipts.push_back(mesh);
   String runtimeBytes = {}; DeploymentIdentityReport decodedRuntime = {};
   suite.expect(BitseryEngine::serialize(runtimeBytes, runtime) && BitseryEngine::deserializeSafe(runtimeBytes, decodedRuntime) &&
                    decodedRuntime.version == 4 && decodedRuntime.statefulRuntimeCohortConverged &&
                    decodedRuntime.statefulRuntimeCohort.size() == 1 && decodedRuntime.statefulRuntimeCohort.front().seedCatchupGeneration == 9 &&
-                   decodedRuntime.statefulRuntimeCohort.front().sourceContentWatermarkSHA256 == expected &&
-                   decodedRuntime.app6TruthMeshReceipts.size() == 1 && decodedRuntime.app6TruthMeshReceipts.front().reconnectGeneration == 10,
-               "deployment_identity_v4_roundtrips_native_source_boundary_and_app6_receipts");
+                   decodedRuntime.statefulRuntimeCohort.front().sourceContentWatermarkSHA256 == expected,
+               "deployment_identity_v4_roundtrips_native_source_boundary");
+  // Versions 3-7 keep the retired app6 receipt container as one empty count
+  // byte at the end of the report; a populated legacy container is rejected.
+  {
+    String populatedRetiredReceipts = runtimeBytes;
+    DeploymentIdentityReport rejected = {};
+    suite.expect(populatedRetiredReceipts.size() > 0 && populatedRetiredReceipts.data()[populatedRetiredReceipts.size() - 1] == 0,
+                 "deployment_identity_v4_carries_empty_retired_receipt_container");
+    populatedRetiredReceipts.data()[populatedRetiredReceipts.size() - 1] = 1;
+    suite.expect(!BitseryEngine::deserializeSafe(populatedRetiredReceipts, rejected),
+                 "deployment_identity_v4_rejects_populated_retired_receipt_container");
+    DeploymentIdentityReport legacy = runtime, current = runtime;
+    legacy.version = 7;
+    current.version = ProdigyDeploymentIdentityReportCurrentVersion;
+    String legacyBytes = {}, currentBytes = {}; DeploymentIdentityReport decodedCurrent = {};
+    suite.expect(current.version == 8 && BitseryEngine::serialize(legacyBytes, legacy) &&
+                     BitseryEngine::serialize(currentBytes, current) && currentBytes.size() + 1 == legacyBytes.size() &&
+                     BitseryEngine::deserializeSafe(currentBytes, decodedCurrent) && decodedCurrent.version == current.version &&
+                     decodedCurrent.statefulRuntimeCohort.size() == 1 && decodedCurrent.statefulRuntimeCohortConverged,
+                 "deployment_identity_current_version_omits_retired_receipt_container");
+  }
 
   suite.expect(prodigyDeploymentIdentityReportVersionSupported(2, 2) &&
       prodigyDeploymentIdentityReportVersionSupported(4, 2) && prodigyDeploymentIdentityReportVersionSupported(5, 2) &&
       prodigyDeploymentIdentityReportVersionSupported(6, 2) && prodigyDeploymentIdentityReportVersionSupported(7, 2) &&
-      !prodigyDeploymentIdentityReportVersionSupported(1, 2) && !prodigyDeploymentIdentityReportVersionSupported(8, 2) &&
+      prodigyDeploymentIdentityReportVersionSupported(8, 2) &&
+      !prodigyDeploymentIdentityReportVersionSupported(1, 2) && !prodigyDeploymentIdentityReportVersionSupported(9, 2) &&
       !prodigyDeploymentIdentityReportVersionSupported(3, 4) && prodigyDeploymentIdentityReportVersionSupported(5, 4),
       "deployment_identity_versions_keep_required_field_gates");
 
@@ -208,48 +224,53 @@ static void testDeploymentIdentityReceipt(TestSuite& suite)
                    prodigyStatefulStoreReceiptValid(decodedStoreReceipt) && decodedStoreReceipt.localContainerUUID == storeReceipt.localContainerUUID &&
                    decodedStoreReceipt.sourceCatchupWatermarkSHA256 == expected,
                "stateful_store_receipt_v3_roundtrips_source_boundary_evidence");
+  // Only a local seed remains: the source cut is taken inside the target cluster.
   ProdigyStatefulStoreSeedAuthority cutAuthority = {};
-  cutAuthority.protocolVersion = ProdigyStatefulStoreSeedAuthority::sourceCutVersion;
+  cutAuthority.protocolVersion = ProdigyStatefulStoreSeedAuthority::localSourceCutVersion;
   cutAuthority.authorityGeneration = 9; cutAuthority.operationUUID = 10; cutAuthority.applicationID = 3;
   cutAuthority.storeKind = storeReceipt.storeKind; cutAuthority.shardGroup = storeReceipt.shardGroup;
   cutAuthority.nShardGroups = storeReceipt.nShardGroups; cutAuthority.targetClusterUUID = storeReceipt.localClusterUUID;
   cutAuthority.targetDeploymentID = storeReceipt.deploymentID; cutAuthority.targetContainerUUID = storeReceipt.localContainerUUID;
-  cutAuthority.sourceClusterUUID = storeReceipt.seededFromClusterUUID; cutAuthority.sourceDeploymentID = 11;
+  cutAuthority.sourceClusterUUID = storeReceipt.localClusterUUID; cutAuthority.sourceDeploymentID = 11;
   cutAuthority.sourceContainerUUID = storeReceipt.seededFromContainerUUID; cutAuthority.seedGeneration = storeReceipt.seedGeneration;
   cutAuthority.fixtureSHA256 = expected; cutAuthority.sourceContentWatermarkSHA256 = expected;
   cutAuthority.sourceCatchupWatermarkSHA256 = expected; cutAuthority.sourceBaselineOperationUUID = 12;
   cutAuthority.sourceRequestUUID = 13; cutAuthority.sourceMemberRequestUUID = 14;
-  cutAuthority.seedRouteUUID = 17; cutAuthority.cutUUID = 15; cutAuthority.cutGeneration = 16; cutAuthority.retainUntilMilliseconds = 12345;
-  auto cutReceipt = storeReceipt; cutReceipt.protocolVersion = ProdigyStatefulStoreReceipt::sourceCutVersion;
+  cutAuthority.cutUUID = 15; cutAuthority.cutGeneration = 16; cutAuthority.retainUntilMilliseconds = 12345;
+  auto cutReceipt = storeReceipt; cutReceipt.protocolVersion = ProdigyStatefulStoreReceipt::localSourceCutVersion;
+  cutReceipt.seededFromClusterUUID = cutReceipt.localClusterUUID;
+  const uint128_t pairingKey = storeReceipt.siblingSessionUUID;
+  cutReceipt.siblingSessionUUID = prodigyLocalStatefulSeedPairingID(pairingKey);
   cutReceipt.operationUUID = cutAuthority.operationUUID; cutReceipt.sourceBaselineOperationUUID = cutAuthority.sourceBaselineOperationUUID;
   cutReceipt.sourceRequestUUID = cutAuthority.sourceRequestUUID; cutReceipt.sourceMemberRequestUUID = cutAuthority.sourceMemberRequestUUID;
-  cutReceipt.seedRouteUUID = cutAuthority.seedRouteUUID; cutReceipt.sourceDeploymentID = cutAuthority.sourceDeploymentID; cutReceipt.cutUUID = cutAuthority.cutUUID;
+  cutReceipt.sourceDeploymentID = cutAuthority.sourceDeploymentID; cutReceipt.cutUUID = cutAuthority.cutUUID;
   cutReceipt.cutGeneration = cutAuthority.cutGeneration; cutReceipt.retainUntilMilliseconds = cutAuthority.retainUntilMilliseconds;
   cutReceipt.materializedContentSHA256 = expected; cutReceipt.materializedHeadsSHA256 = expected;
   cutReceipt.cutMaterialized = true; cutReceipt.committedHeadsDominateCut = true;
+  suite.expect(cutReceipt.siblingSessionUUID != 0 && cutReceipt.siblingSessionUUID != pairingKey &&
+      cutReceipt.siblingSessionUUID != prodigyLocalStatefulSeedPairingID(pairingKey + 1) &&
+      prodigyLocalStatefulSeedPairingID(0) == 0, "stateful_local_source_cut_receipt_pairing_id_hides_key");
   String authorityBytes = {}, proofBytes = {}; ProdigyStatefulStoreSeedAuthority decodedAuthority = {};
   ProdigyStatefulStoreReceipt decodedProof = {};
-  suite.expect(prodigyStatefulStoreReceiptMatchesSourceCutAuthority(cutReceipt, cutAuthority) &&
+  suite.expect(prodigyStatefulStoreSeedAuthorityValid(cutAuthority) && prodigyStatefulStoreReceiptValid(cutReceipt) &&
+      prodigyStatefulStoreReceiptMatchesSourceCutAuthority(cutReceipt, cutAuthority) &&
       BitseryEngine::serialize(authorityBytes, cutAuthority) && BitseryEngine::deserializeSafe(authorityBytes, decodedAuthority) &&
       BitseryEngine::serialize(proofBytes, cutReceipt) && BitseryEngine::deserializeSafe(proofBytes, decodedProof) &&
-      prodigyStatefulStoreReceiptMatchesSourceCutAuthority(decodedProof, decodedAuthority), "stateful_source_cut_native_proof_roundtrip");
-  auto localAuthority = cutAuthority;
-  localAuthority.protocolVersion = ProdigyStatefulStoreSeedAuthority::localSourceCutVersion;
-  localAuthority.sourceClusterUUID = localAuthority.targetClusterUUID;
-  localAuthority.seedRouteUUID = 0;
-  auto localReceipt = cutReceipt;
-  localReceipt.protocolVersion = ProdigyStatefulStoreReceipt::localSourceCutVersion;
-  localReceipt.seededFromClusterUUID = localReceipt.localClusterUUID;
-  localReceipt.seedRouteUUID = 0;
-  const uint128_t pairingKey = cutReceipt.siblingSessionUUID;
-  localReceipt.siblingSessionUUID = prodigyLocalStatefulSeedPairingID(pairingKey);
-  suite.expect(localReceipt.siblingSessionUUID != 0 && localReceipt.siblingSessionUUID != pairingKey &&
-      localReceipt.siblingSessionUUID != prodigyLocalStatefulSeedPairingID(pairingKey + 1) &&
-      prodigyLocalStatefulSeedPairingID(0) == 0, "stateful_local_source_cut_receipt_pairing_id_hides_key");
-  suite.expect(prodigyStatefulStoreSeedAuthorityValid(localAuthority) &&
-      prodigyStatefulStoreReceiptValid(localReceipt) &&
-      prodigyStatefulStoreReceiptMatchesSourceCutAuthority(localReceipt, localAuthority),
-      "stateful_local_source_cut_v6_authority_accepts_v5_native_receipt");
+      prodigyStatefulStoreReceiptMatchesSourceCutAuthority(decodedProof, decodedAuthority),
+      "stateful_local_source_cut_v6_authority_accepts_v5_native_receipt_roundtrip");
+  auto foreignSourceAuthority = cutAuthority; foreignSourceAuthority.sourceClusterUUID = storeReceipt.seededFromClusterUUID;
+  suite.expect(!prodigyStatefulStoreSeedAuthorityValid(foreignSourceAuthority),
+      "stateful_local_source_cut_rejects_source_in_another_cluster");
+  auto retiredRemoteAuthority = cutAuthority;
+  retiredRemoteAuthority.protocolVersion = ProdigyStatefulStoreSeedAuthority::sourceCutVersion;
+  retiredRemoteAuthority.sourceClusterUUID = storeReceipt.seededFromClusterUUID; retiredRemoteAuthority.seedRouteUUID = 17;
+  auto retiredRemoteReceipt = cutReceipt;
+  retiredRemoteReceipt.protocolVersion = ProdigyStatefulStoreReceipt::sourceCutVersion;
+  retiredRemoteReceipt.seededFromClusterUUID = storeReceipt.seededFromClusterUUID; retiredRemoteReceipt.seedRouteUUID = 17;
+  retiredRemoteReceipt.siblingSessionUUID = pairingKey;
+  suite.expect(!prodigyStatefulStoreSeedAuthorityValid(retiredRemoteAuthority) &&
+      !prodigyStatefulStoreReceiptMatchesSourceCutAuthority(retiredRemoteReceipt, retiredRemoteAuthority),
+      "stateful_source_cut_rejects_retired_cross_cluster_authority");
   ProdigyStatefulStoreProofRecovery recovery = {}; recovery.authority = cutAuthority; recovery.expected = cutReceipt; recovery.nonce = 1;
   String recoveryBytes = {}; ProdigyStatefulStoreProofRecovery decodedRecovery = {};
   suite.expect(prodigyStatefulStoreProofRecoveryValid(recovery) && BitseryEngine::serialize(recoveryBytes, recovery) &&

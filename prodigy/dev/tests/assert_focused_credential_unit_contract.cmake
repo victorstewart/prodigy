@@ -8,7 +8,6 @@ foreach(_prodigy_forbidden_dependency IN ITEMS
    host_egress_router
    prodigy_bundle
    prodigy_mothership_tunnel_provider_artifact
-   prodigy_cross_cluster_masque_gateway_artifact
    prodigy_pingpong_container_artifact
 )
    if (_prodigy_cmake MATCHES

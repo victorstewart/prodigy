@@ -1205,16 +1205,17 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
         "master_authority_runtime_state_rejects_truncated_retired_v23_tail");
   }
   {
-    // v30 drops the seven retired multi-cluster slots v27 carried: stateless
+    // v30 drops the eight retired multi-cluster slots v27 carried: stateless
     // admissions, pair enrollments, pair operations, COUSIN permissions,
-    // COUSIN routes, MASQUE gateway authorities and stateless retirements.
+    // COUSIN routes, MASQUE gateway authorities, stateless retirements and
+    // global single-writer membership projections.
     // It always appends the v28 worker bundle transition (an empty binding is
     // 66 bytes) and the v29 commit proof (two empty containers).
     constexpr size_t emptyWorkerBundleTailBytes = 66 + 2;
     const String v27 = legacyLayoutBytes(retainedRearmState, 27);
     ProdigyMasterAuthorityRuntimeState decoded = {};
     suite.expect(encodedVersion(v27) == 27 &&
-                     v27.size() - 7 + emptyWorkerBundleTailBytes == retainedRearmBytes.size() &&
+                     v27.size() - 8 + emptyWorkerBundleTailBytes == retainedRearmBytes.size() &&
                      BitseryEngine::deserializeSafe(v27, decoded) && decoded == retainedRearmState,
                  "master_authority_runtime_state_v27_with_empty_retired_slots_decodes_to_v30_state");
     decoded = {};
@@ -1249,8 +1250,10 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                  "master_authority_runtime_state_decodes_v8_through_v27_with_empty_retired_slots");
 
     // A live (non-empty) retired slot fails closed with an operator reason.
-    // v8 ends with the stateless-admission slot; v21 ends with the
-    // stateless-retirement slot.
+    // Each version below ends with the retired slot it introduced: v8
+    // stateless admissions, v10 pair enrollments, v12 pair operations, v15
+    // COUSIN permissions, v18 COUSIN routes, v20 MASQUE gateway authorities,
+    // v21 stateless retirements and v25 global single-writer projections.
     auto rejectsLiveSlot = [&](uint64_t version, const char *reason) {
       String bytes = legacyLayoutBytes(plain, version);
       if (encodedVersion(bytes) != version || bytes.size() == 0 || bytes[bytes.size() - 1] != 0) return false;
@@ -1266,6 +1269,18 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                  "master_authority_runtime_state_rejects_live_retired_stateless_admission_slot");
     suite.expect(rejectsLiveSlot(21, prodigyMasterAuthorityRuntimeStateRetiredStatelessRetirementFailure),
                  "master_authority_runtime_state_rejects_live_retired_stateless_retirement_slot");
+    suite.expect(rejectsLiveSlot(10, prodigyMasterAuthorityRuntimeStateRetiredClusterPairEnrollmentFailure),
+                 "master_authority_runtime_state_rejects_live_retired_cluster_pair_enrollment_slot");
+    suite.expect(rejectsLiveSlot(12, prodigyMasterAuthorityRuntimeStateRetiredClusterPairOperationFailure),
+                 "master_authority_runtime_state_rejects_live_retired_cluster_pair_operation_slot");
+    suite.expect(rejectsLiveSlot(15, prodigyMasterAuthorityRuntimeStateRetiredCousinPermissionFailure),
+                 "master_authority_runtime_state_rejects_live_retired_cousin_permission_slot");
+    suite.expect(rejectsLiveSlot(18, prodigyMasterAuthorityRuntimeStateRetiredCousinRouteFailure),
+                 "master_authority_runtime_state_rejects_live_retired_cousin_route_slot");
+    suite.expect(rejectsLiveSlot(20, prodigyMasterAuthorityRuntimeStateRetiredGatewayAuthorityFailure),
+                 "master_authority_runtime_state_rejects_live_retired_gateway_authority_slot");
+    suite.expect(rejectsLiveSlot(25, prodigyMasterAuthorityRuntimeStateRetiredGlobalSingleWriterFailure),
+                 "master_authority_runtime_state_rejects_live_retired_global_single_writer_slot");
 
     // Main's v28 (worker bundle transition) and v29 (commit proof) layouts
     // still carry every retired slot. They decode when those slots are empty,
@@ -1293,8 +1308,9 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                   "master_authority_runtime_state_worker_bundle_fixture_valid");
     String bindingBytes = {};
     BitseryEngine::serialize(bindingBytes, binding);
-    // Bytes after the v21 retired retirement slot: the four empty v22/v25/
-    // v26/v27 containers, the v28 binding and, for v29, the commit proof.
+    // Bytes after the v21 retired retirement slot: the empty v22 container,
+    // the retired v25 slot, the empty v26/v27 containers, the v28 binding
+    // and, for v29, the commit proof.
     const size_t v28Suffix = 4 + bindingBytes.size();
     const size_t v29Suffix = v28Suffix + (1 + 64) + (1 + 16);
     auto legacyWorkerBundleDecodes = [&](const ProdigyMasterAuthorityRuntimeState& expected, uint64_t version) {
@@ -1337,10 +1353,10 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
           BitseryEngine::deserializeSafe(bytes, v30Decoded) && v30Decoded == *state;
       const uint64_t legacyVersion = state == &transition ? 28 : 29;
       const String legacy = legacyLayoutBytes(*state, legacyVersion);
-      // v30 omits the seven retired slots and, unlike v28, always carries the
+      // v30 omits the eight retired slots and, unlike v28, always carries the
       // two-byte empty commit proof.
       v30WorkerBundleRoundtrips = v30WorkerBundleRoundtrips &&
-          legacy.size() - 7 + (legacyVersion == 28 ? 2 : 0) == bytes.size();
+          legacy.size() - 8 + (legacyVersion == 28 ? 2 : 0) == bytes.size();
     }
     suite.expect(v30WorkerBundleRoundtrips,
                  "master_authority_runtime_state_v30_roundtrips_worker_bundle_transition_and_commit_proof");
@@ -1484,109 +1500,28 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
       "persistent_master_authority_package_reads_pre_container_runtime_state_format");
 }
 
-static CousinRouteRecord persistentRuntimeCousinRoute(uint128_t routeUUID, uint128_t operationUUID)
+static void testMasterAuthorityRuntimeLegacyTailCodec(TestSuite& suite)
 {
-  CousinRouteRecord route = {};
-  route.routeUUID = routeUUID;
-  route.operationUUID = operationUUID;
-  route.pairUUID = 0x300;
-  route.logicalWorkloadUUID = 0x301;
-  route.logicalServiceUUID = 0x302;
-  route.sourceClusterUUID = 0x401;
-  route.sourceApplicationID = 7;
-  route.sourceCousinServicePrefix = MeshServices::generateStatefulService(7, 3);
-  route.sourcePermissionUUID = 0x403;
-  route.destinationClusterUUID = 0x402;
-  route.destinationApplicationID = 19;
-  route.destinationCousinServicePrefix = MeshServices::generateStatefulService(19, 3);
-  route.destinationPermissionUUID = 0x404;
-  route.slots.insert(3);
-  route.destinationRoutablePrefixUUID = 0x500 + uint64_t(routeUUID);
-  route.destinationPublicAddress.is6 = true;
-  route.destinationPublicAddress.v6[0] = 0x20;
-  route.destinationPublicAddress.v6[1] = 0x01;
-  route.destinationPublicAddress.v6[15] = uint8_t(routeUUID);
-  route.destinationTCPPort = 443;
-  route.transportProtocol = IPPROTO_TCP;
-  route.destinationCIDR = 128;
-  route.pathMTU = 1500;
-  route.generation = 1;
-  route.issuedAtMs = 100;
-  route.expiresAtMs = 200;
-  route.keyEpoch = 1;
-  route.rootGeneration = 1;
-  return route;
-}
-
-static void testMasterAuthorityRuntimeCousinRouteCodec(TestSuite& suite)
-{
-  ProdigyMasterAuthorityRuntimeState runtime = {};
-  runtime.generation = 17;
-  runtime.cousinRoutes.push_back(persistentRuntimeCousinRoute(0x101, 0x201));
-  runtime.cousinRoutes.push_back(persistentRuntimeCousinRoute(0x102, 0x202));
-
-  suite.expect(cousinRouteStructurallyValid(runtime.cousinRoutes[0]),
-      "master_authority_runtime18_first_cousin_route_fixture_valid");
-  suite.expect(cousinRouteStructurallyValid(runtime.cousinRoutes[1]),
-      "master_authority_runtime18_second_cousin_route_fixture_valid");
-  suite.expect(prodigyCousinRoutesValid(runtime.cousinRoutes),
-      "master_authority_runtime18_cousin_route_collection_fixture_valid");
-
-  String bytes = {};
-  BitseryEngine::serialize(bytes, runtime);
-  ProdigyMasterAuthorityRuntimeState restored = {};
-  const bool decoded = BitseryEngine::deserializeSafe(bytes, restored);
-  suite.expect(decoded, "master_authority_runtime18_cousin_routes_decode");
-  if (decoded)
-  {
-    suite.expect(prodigyCousinRoutesEqual(restored.cousinRoutes, runtime.cousinRoutes),
-        "master_authority_runtime18_cousin_routes_payload_equal");
-    suite.expect(restored == runtime, "master_authority_runtime18_full_runtime_equal");
-  }
-  suite.expect(
-      decoded && restored == runtime &&
-          restored.cousinRoutes.size() == 2 &&
-          restored.cousinRoutes[0].routeUUID == 0x101 && restored.cousinRoutes[1].routeUUID == 0x102,
-      "master_authority_runtime18_cousin_routes_roundtrip_canonical");
-
-  ProdigyMasterAuthorityRuntimeState duplicate = runtime;
-  duplicate.cousinRoutes[1].routeUUID = duplicate.cousinRoutes[0].routeUUID;
-  String duplicateBytes = {};
-  BitseryEngine::serialize(duplicateBytes, duplicate);
-  ProdigyMasterAuthorityRuntimeState rejectedDuplicate = {};
-  suite.expect(
-      BitseryEngine::deserializeSafe(duplicateBytes, rejectedDuplicate) == false,
-      "master_authority_runtime18_rejects_duplicate_cousin_route_identity");
-
-  ProdigyMasterAuthorityRuntimeState unordered = runtime;
-  std::swap(unordered.cousinRoutes[0], unordered.cousinRoutes[1]);
-  String unorderedBytes = {};
-  BitseryEngine::serialize(unorderedBytes, unordered);
-  ProdigyMasterAuthorityRuntimeState rejectedUnordered = {};
-  suite.expect(
-      BitseryEngine::deserializeSafe(unorderedBytes, rejectedUnordered) == false,
-      "master_authority_runtime18_rejects_noncanonical_cousin_route_order");
-
+  constexpr uint64_t generation = 17;
   ProdigyMasterAuthorityRuntimeState legacy = {};
-  legacy.generation = runtime.generation;
+  legacy.generation = generation;
   String legacyBytes = {};
   BitseryEngine::serialize(legacyBytes, legacy);
   ProdigyMasterAuthorityRuntimeState restoredLegacy = {};
   suite.expect(
-      BitseryEngine::deserializeSafe(legacyBytes, restoredLegacy) && restoredLegacy.cousinRoutes.empty() &&
-          restoredLegacy == legacy,
-      "master_authority_runtime18_preserves_pre_route_decode");
+      BitseryEngine::deserializeSafe(legacyBytes, restoredLegacy) && restoredLegacy == legacy,
+      "master_authority_runtime_preserves_minimal_legacy_decode");
 
   ProdigyMasterAuthorityRuntimeState versionSeventeen = {};
-  versionSeventeen.generation = runtime.generation;
+  versionSeventeen.generation = generation;
   versionSeventeen.machineFragmentAssignments.push_back({0x701, 1});
   String versionSeventeenBytes = {};
   BitseryEngine::serialize(versionSeventeenBytes, versionSeventeen);
   ProdigyMasterAuthorityRuntimeState restoredVersionSeventeen = {};
   suite.expect(
       BitseryEngine::deserializeSafe(versionSeventeenBytes, restoredVersionSeventeen) &&
-          restoredVersionSeventeen == versionSeventeen && restoredVersionSeventeen.cousinRoutes.empty(),
-      "master_authority_runtime18_decodes_version17_machine_fragment_tail");
+          restoredVersionSeventeen == versionSeventeen,
+      "master_authority_runtime_decodes_machine_fragment_tail");
 }
 
 static ProdigyPendingAddMachinesProvisioningIntent persistentPendingAddMachinesProvisioningIntent(uint64_t operationID)
@@ -1608,9 +1543,12 @@ static void testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(
 {
   ProdigyMasterAuthorityRuntimeState v18Runtime = {};
   v18Runtime.generation = 18;
-  v18Runtime.cousinRoutes.push_back(persistentRuntimeCousinRoute(0x181, 0x281));
+  v18Runtime.machineFragmentAssignments.push_back({0x181, 1});
+  // An exact v18 record, with its retired COUSIN route slot empty.
+  prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting = 18;
   String v18Bytes = {};
   BitseryEngine::serialize(v18Bytes, v18Runtime);
+  prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting = 0;
   uint64_t v18Marker = 0, v18Version = 0;
   if (v18Bytes.size() >= sizeof(v18Marker) + sizeof(v18Version))
   {
@@ -2979,13 +2917,13 @@ static void testHotRetainedJournal(TestSuite& suite)
       machine.usedContainerFragments.insert(candidate);
   auto reserved = prodigyHotRetainedFragmentReservations(journal, machine.uuid);
   suite.expect(machine.usedContainerFragments.contains(activeFragment) &&
-      !machine.containerFragmentAvailable(activeFragment, {}, 0, 0, 0, reserved) &&
-      !machine.containerFragmentAvailable(held.successorFragment, {}, 0, 0, 0, reserved) &&
-      machine.selectContainerFragment({}, 0, reserved) == freeFragment &&
+      !machine.containerFragmentAvailable(activeFragment, reserved) &&
+      !machine.containerFragmentAvailable(held.successorFragment, reserved) &&
+      machine.selectContainerFragment(reserved) == freeFragment &&
       !machine.usedContainerFragments.contains(freeFragment),
       "hot_retained_allocator_skips_live_and_durable_fragments_without_consuming_a_candidate");
-  suite.expect(machine.getContainerFragment({}, 0, reserved) == freeFragment &&
-      machine.selectContainerFragment({}, 0, reserved) == 0,
+  suite.expect(machine.getContainerFragment(reserved) == freeFragment &&
+      machine.selectContainerFragment(reserved) == 0,
       "hot_retained_normal_allocator_cannot_reuse_reserved_fragment_when_exhausted");
 
   // Simulate an empty Neuron inventory and cold journal reload. The live
@@ -2995,7 +2933,7 @@ static void testHotRetainedJournal(TestSuite& suite)
   ProdigyContainerRetirementJournal preparedJournal;
   suite.expect(prodigyWriteContainerRetirementJournalCarrier(preparedCarrier, journal, 1'700'000'000'090) &&
       prodigyParseContainerRetirementJournalCarrier(preparedCarrier, preparedJournal) &&
-      !machine.claimContainerFragment(held.successorFragment, {}, 0, 0, 0,
+      !machine.containerFragmentAvailable(held.successorFragment,
             prodigyHotRetainedFragmentReservations(preparedJournal, machine.uuid)) &&
       prodigyHotRetainedSuccessorUUIDReserved(preparedJournal, held.successorContainerUUID),
       "hot_retained_empty_inventory_and_restart_keep_prepared_fragment_and_uuid_reserved");
@@ -3198,10 +3136,12 @@ static void testHotRetainedJournal(TestSuite& suite)
       prodigyHotRetainedFragmentReservations(preparedJournal, machine.uuid).test(held.successorFragment),
       "hot_retained_v7_prepared_reservation_cannot_cancel_by_terminal_jump_or_journal_deletion");
   reserved = prodigyHotRetainedFragmentReservations(reloaded, machine.uuid);
+  const bool releasedFragmentAvailable = machine.containerFragmentAvailable(held.successorFragment, reserved);
+  if (releasedFragmentAvailable) machine.usedContainerFragments.insert(held.successorFragment);
   suite.expect(terminalRecorded && !reserved.test(held.successorFragment) &&
       prodigyHotRetainedSuccessorUUIDReserved(reloaded, held.successorContainerUUID) &&
-      machine.claimContainerFragment(held.successorFragment, {}, 0, 0, 0, reserved) &&
-      !machine.claimContainerFragment(held.successorFragment, {}, 0, 0, 0, reserved),
+      releasedFragmentAvailable &&
+      !machine.containerFragmentAvailable(held.successorFragment, reserved),
       "hot_retained_terminal_releases_the_fragment_to_physical_inventory_but_retains_uuid_history");
   suite.expect(prodigyUpsertHotRetainedHandoff(reloaded, competing) &&
       !prodigyUpsertHotRetainedHandoff(reloaded, reusedUUID),
@@ -3249,7 +3189,7 @@ int main(void)
 #endif
   testWorkerBundleTransitionPersistentBinding(suite);
   testMasterAuthorityRuntimeStateRecoveryCodec(suite);
-  testMasterAuthorityRuntimeCousinRouteCodec(suite);
+  testMasterAuthorityRuntimeLegacyTailCodec(suite);
   testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(suite);
   testClearPersistentSecretStringSkipsBorrowedViews(suite);
   testHotRetainedJournal(suite);
@@ -4763,11 +4703,10 @@ int main(void)
         "extract_snapshot_secrets_captures_tunnel_gateway_server_key");
 
     {
-      // This carries the ordinary snapshot's existing TLS and private state,
-      // adds only a transport authority root, and intentionally leaves the
-      // preceding cluster-pair sidecar tail empty.
+      // This carries the ordinary snapshot's existing TLS and private state
+      // and adds only a transport authority root. The sidecar still writes the
+      // retired cluster-pair root slot before it, as the canonical empty count.
       ProdigyPersistentBrainSnapshot transportRootSnapshot = expectedManagedSnapshot;
-      transportRootSnapshot.masterAuthority.runtimeState.clusterPairEnrollments.clear();
       auto& runtime = transportRootSnapshot.masterAuthority.runtimeState;
       ProdigyTransportCredentialAuthorityRoot authority = {};
       authority.authorityEpoch = 0xA101;
@@ -4794,22 +4733,38 @@ int main(void)
       suite.expect(
           prodigyExtractPersistentBrainSnapshotSecrets(
               transportRootSnapshot, transportRootPublic, transportRootSecrets, &transportRootFailure) &&
-              transportRootSecrets.clusterPairEnrollmentRootSecrets.empty() &&
               transportRootSecrets.transportCredentialAuthorityRootSecrets.size() == 1,
-          "transport_root_sidecar_extracts_after_empty_cluster_pair_tail");
+          "transport_root_sidecar_extracts_after_retired_cluster_pair_slot");
       String transportRootSidecarBytes = {};
       BitseryEngine::serialize(transportRootSidecarBytes, transportRootSecrets);
       ProdigyPersistentBrainSnapshotSecrets decodedTransportRootSecrets = {};
       ProdigyPersistentBrainSnapshot restoredTransportRootSnapshot = transportRootPublic;
       suite.expect(
           BitseryEngine::deserializeSafe(transportRootSidecarBytes, decodedTransportRootSecrets) &&
-              decodedTransportRootSecrets.clusterPairEnrollmentRootSecrets.empty() &&
               decodedTransportRootSecrets.transportCredentialAuthorityRootSecrets.size() == 1 &&
               prodigyApplyPersistentBrainSnapshotSecrets(
                   restoredTransportRootSnapshot, decodedTransportRootSecrets, &transportRootFailure) &&
               restoredTransportRootSnapshot.masterAuthority.runtimeState.transportCredentialAuthorityRoot.valid() &&
               restoredTransportRootSnapshot.masterAuthority.runtimeState.transportCredentialEnrollments.size() == 1,
-          "transport_root_sidecar_roundtrips_after_empty_cluster_pair_tail");
+          "transport_root_sidecar_roundtrips_after_retired_cluster_pair_slot");
+      {
+        // The retired cluster-pair root slot sits immediately before the
+        // transport authority root container. A non-zero count fails closed.
+        auto rootCopy = transportRootSecrets.transportCredentialAuthorityRootSecrets[0];
+        String rootOnly = {};
+        BitseryEngine::serialize(rootOnly, rootCopy);
+        const uint64_t retiredOffset = transportRootSidecarBytes.size() - rootOnly.size() - 2;
+        String liveRetiredSlot = transportRootSidecarBytes;
+        const bool canonicalEmpty = liveRetiredSlot[retiredOffset] == 0 && liveRetiredSlot[retiredOffset + 1] == 1;
+        liveRetiredSlot[retiredOffset] = 1;
+        ProdigyPersistentBrainSnapshotSecrets rejectedSecrets = {};
+        suite.expect(canonicalEmpty && !BitseryEngine::deserializeSafe(liveRetiredSlot, rejectedSecrets),
+                     "brain_snapshot_secrets_reject_live_retired_cluster_pair_root_slot");
+        Vault::secureClearString(rootOnly);
+        Vault::secureClearString(liveRetiredSlot);
+        rootCopy.clear();
+        rejectedSecrets.clear();
+      }
       Vault::secureClearString(transportRootSidecarBytes);
       decodedTransportRootSecrets.clear();
       transportRootSecrets.clear();
@@ -4829,401 +4784,13 @@ int main(void)
         suite.expect(
             transportRootStore.loadBrainSnapshot(coldTransportRootSnapshot, &transportRootFailure) &&
                 coldTransportRootSnapshot.masterAuthority.runtimeState.transportCredentialAuthorityRoot.valid() &&
-                coldTransportRootSnapshot.masterAuthority.runtimeState.transportCredentialEnrollments.size() == 1 &&
-                coldTransportRootSnapshot.masterAuthority.runtimeState.clusterPairEnrollments.empty(),
-            "transport_root_sidecar_store_cold_reopen_after_empty_cluster_pair_tail");
+                coldTransportRootSnapshot.masterAuthority.runtimeState.transportCredentialEnrollments.size() == 1,
+            "transport_root_sidecar_store_cold_reopen_after_retired_cluster_pair_slot");
       }
       suite.expect(cleanupPersistentStateRoots(transportRootStorePath),
                    "transport_root_sidecar_store_cleanup_after");
     }
 
-    ProdigyClusterPairEnrollment enrollment = {};
-    enrollment.pairUUID = uint128_t(0xC001);
-    enrollment.localClusterUUID = uint128_t(0x3301);
-    enrollment.peerClusterUUID = uint128_t(0xC003);
-    enrollment.operationUUID = uint128_t(0xC004);
-    enrollment.rootGeneration = 7;
-    enrollment.agreedKeyEpoch = 9;
-    enrollment.localAuthorityGeneration = expectedManagedSnapshot.masterAuthority.runtimeState.generation;
-    enrollment.state = ProdigyClusterPairEnrollmentState::pending;
-    // Distinct binary material: the public fixture also contains printable
-    // artifact hashes, so a repeated hex substring is not a secret marker.
-    for (uint32_t index = 0; index < sizeof(enrollment.root); ++index)
-      enrollment.root[index] = uint8_t(0xa0 + index);
-
-    ProdigyMasterAuthorityRuntimeState preEnrollmentRuntimeState = {};
-    preEnrollmentRuntimeState.generation = 99;
-    LegacyRuntimeStateWire preEnrollmentLegacyWire = {};
-    preEnrollmentLegacyWire.state = preEnrollmentRuntimeState;
-    String preEnrollmentLegacyBytes = {};
-    BitseryEngine::serialize(preEnrollmentLegacyBytes, preEnrollmentLegacyWire);
-    String preEnrollmentRuntimeStateBytes = {};
-    BitseryEngine::serialize(preEnrollmentRuntimeStateBytes, preEnrollmentRuntimeState);
-    ProdigyMasterAuthorityRuntimeState preEnrollmentRuntimeStateRestored = {};
-    suite.expect(
-        BitseryEngine::deserializeSafe(preEnrollmentRuntimeStateBytes, preEnrollmentRuntimeStateRestored) &&
-            preEnrollmentRuntimeStateBytes.equals(preEnrollmentLegacyBytes) &&
-            preEnrollmentRuntimeStateRestored == preEnrollmentRuntimeState &&
-            preEnrollmentRuntimeStateRestored.clusterPairEnrollments.empty(),
-        "cluster_pair_enrollment_runtime_state_preserves_pre_v10_bytes");
-
-    // Runtime versions 10 and 11 retain the fixed-width root row for wire
-    // compatibility, but must mask it in every public runtime serialization.
-    ProdigyMasterAuthorityRuntimeState runtimeWithPairEnrollment = {};
-    runtimeWithPairEnrollment.generation = enrollment.localAuthorityGeneration;
-    runtimeWithPairEnrollment.clusterPairEnrollments.push_back(enrollment);
-    String runtimeWithPairEnrollmentBytes = {};
-    BitseryEngine::serialize(runtimeWithPairEnrollmentBytes, runtimeWithPairEnrollment);
-    String runtimePairRootNeedle = {};
-    runtimePairRootNeedle.assign(reinterpret_cast<const char *>(enrollment.root), sizeof(enrollment.root));
-    ProdigyMasterAuthorityRuntimeState decodedRuntimeWithPairEnrollment = {};
-    suite.expect(
-        !stringContains(runtimeWithPairEnrollmentBytes, runtimePairRootNeedle) &&
-            prodigyClusterPairEnrollmentRootEquals(
-                runtimeWithPairEnrollment.clusterPairEnrollments[0], enrollment) &&
-            BitseryEngine::deserializeSafe(runtimeWithPairEnrollmentBytes, decodedRuntimeWithPairEnrollment) &&
-            decodedRuntimeWithPairEnrollment.clusterPairEnrollments.size() == 1 &&
-            prodigyClusterPairEnrollmentIdentityEquals(
-                decodedRuntimeWithPairEnrollment.clusterPairEnrollments[0], enrollment) &&
-            prodigyClusterPairEnrollmentRootIsZero(
-                decodedRuntimeWithPairEnrollment.clusterPairEnrollments[0]),
-        "cluster_pair_runtime_codec_masks_fixed_root_slot");
-    String malformedRuntimeWithPairEnrollmentBytes = runtimeWithPairEnrollmentBytes;
-    uint64_t maskedRootOffset = UINT64_MAX;
-    for (uint64_t offset = 0; offset + sizeof(enrollment.root) <= malformedRuntimeWithPairEnrollmentBytes.size(); ++offset)
-    {
-      bool allZero = true;
-      for (uint32_t index = 0; index < sizeof(enrollment.root); ++index)
-      {
-        if (malformedRuntimeWithPairEnrollmentBytes[offset + index] != '\0')
-        {
-          allZero = false;
-          break;
-        }
-      }
-      if (allZero) maskedRootOffset = offset;
-    }
-    if (maskedRootOffset != UINT64_MAX)
-      std::memcpy(malformedRuntimeWithPairEnrollmentBytes.data() + maskedRootOffset,
-                  enrollment.root, sizeof(enrollment.root));
-    ProdigyMasterAuthorityRuntimeState malformedRuntimeWithPairEnrollment = {};
-    suite.expect(
-        maskedRootOffset != UINT64_MAX &&
-            BitseryEngine::deserializeSafe(
-                malformedRuntimeWithPairEnrollmentBytes, malformedRuntimeWithPairEnrollment) == false,
-        "cluster_pair_runtime_codec_rejects_nonzero_public_root_slot");
-
-    Vector<ProdigyClusterPairEnrollment> helperPublicEnrollments = {enrollment};
-    Vector<ProdigyPersistentClusterPairEnrollmentRootSecret> helperRoots = {};
-    String pairEnrollmentHelperFailure = {};
-    suite.expect(
-        prodigyExtractPersistentClusterPairEnrollmentRoots(
-            helperPublicEnrollments, enrollment.localClusterUUID,
-            enrollment.localAuthorityGeneration, helperRoots, &pairEnrollmentHelperFailure) &&
-            helperRoots.size() == 1 &&
-            prodigyClusterPairEnrollmentRootIsZero(helperPublicEnrollments[0]) &&
-            prodigyHydratePersistentClusterPairEnrollmentRoots(
-                helperPublicEnrollments, helperRoots, enrollment.localClusterUUID,
-                enrollment.localAuthorityGeneration, &pairEnrollmentHelperFailure) &&
-            prodigyClusterPairEnrollmentRootEquals(helperPublicEnrollments[0], enrollment),
-        "cluster_pair_root_helpers_extract_and_hydrate_exact_identity");
-
-    ProdigyPersistentBrainSnapshot pairEnrollmentSnapshot = expectedManagedSnapshot;
-    pairEnrollmentSnapshot.masterAuthority.runtimeState.clusterPairEnrollments.push_back(enrollment);
-    ProdigyPersistentBrainSnapshot pairEnrollmentPublic = {};
-    ProdigyPersistentBrainSnapshotSecrets pairEnrollmentSecrets = {};
-    String pairEnrollmentFailure = {};
-    suite.expect(
-        prodigyExtractPersistentBrainSnapshotSecrets(
-            std::move(pairEnrollmentSnapshot), pairEnrollmentPublic, pairEnrollmentSecrets, &pairEnrollmentFailure),
-        "extract_snapshot_secrets_moves_cluster_pair_root_to_private_sidecar");
-    suite.expect(
-        pairEnrollmentPublic.masterAuthority.runtimeState.clusterPairEnrollments.size() == 1 &&
-            prodigyClusterPairEnrollmentRootIsZero(
-                pairEnrollmentPublic.masterAuthority.runtimeState.clusterPairEnrollments[0]) &&
-            pairEnrollmentSecrets.clusterPairEnrollmentRootSecrets.size() == 1 &&
-            pairEnrollmentSecrets.clusterPairEnrollmentRootSecrets[0].matches(enrollment),
-        "extract_snapshot_secrets_scrubs_cluster_pair_root_from_public_descriptor");
-    String pairEnrollmentPublicBytes = {};
-    String pairEnrollmentSecretsBytes = {};
-    BitseryEngine::serialize(pairEnrollmentPublicBytes, pairEnrollmentPublic);
-    BitseryEngine::serialize(pairEnrollmentSecretsBytes, pairEnrollmentSecrets);
-    String pairEnrollmentRootNeedle = {};
-    pairEnrollmentRootNeedle.assign(
-        reinterpret_cast<const char *>(enrollment.root), sizeof(enrollment.root));
-    suite.expect(
-        pairEnrollmentRootNeedle.size() == sizeof(enrollment.root) &&
-            stringContains(pairEnrollmentSecretsBytes, pairEnrollmentRootNeedle),
-        "cluster_pair_root_marker_is_present_in_private_sidecar_bytes");
-    suite.expect(
-        stringContains(pairEnrollmentPublicBytes, pairEnrollmentRootNeedle) == false,
-        "cluster_pair_root_never_appears_in_public_snapshot_bytes");
-    ProdigyPersistentBrainSnapshot pairEnrollmentRestored = {};
-    ProdigyPersistentBrainSnapshotSecrets pairEnrollmentRestoredSecrets = {};
-    suite.expect(
-        BitseryEngine::deserializeSafe(pairEnrollmentPublicBytes, pairEnrollmentRestored) &&
-            BitseryEngine::deserializeSafe(pairEnrollmentSecretsBytes, pairEnrollmentRestoredSecrets),
-        "cluster_pair_enrollment_public_and_private_sidecars_roundtrip_bytes");
-    suite.expect(
-        prodigyApplyPersistentBrainSnapshotSecrets(
-            pairEnrollmentRestored, pairEnrollmentRestoredSecrets, &pairEnrollmentFailure) &&
-            pairEnrollmentRestored.masterAuthority.runtimeState.clusterPairEnrollments.size() == 1 &&
-            prodigyClusterPairEnrollmentIdentityEquals(
-                pairEnrollmentRestored.masterAuthority.runtimeState.clusterPairEnrollments[0], enrollment) &&
-            pairEnrollmentRestored.masterAuthority.runtimeState.clusterPairEnrollments[0].state == enrollment.state &&
-            prodigyClusterPairEnrollmentRootEquals(
-                pairEnrollmentRestored.masterAuthority.runtimeState.clusterPairEnrollments[0], enrollment),
-        "apply_snapshot_secrets_restores_hydrated_cluster_pair_enrollment_root");
-    // Exercise the actual store boundary as well as the two codecs: close and
-    // reopen the database, then verify that only the private sidecar restores
-    // the hydrated root and that the public stored record has no root bytes.
-    String pairEnrollmentDbPath = dbPath;
-    pairEnrollmentDbPath.append(".pair-enrollment"_ctv);
-    suite.expect(cleanupPersistentStateRoots(pairEnrollmentDbPath), "cluster_pair_store_cleanup_before");
-    {
-      ProdigyPersistentStateStore pairStore(pairEnrollmentDbPath);
-      suite.expect(pairStore.saveBrainSnapshot(pairEnrollmentRestored, &pairEnrollmentFailure),
-                   "cluster_pair_store_saves_private_enrollment");
-    }
-    {
-      ProdigyPersistentStateStore pairStore(pairEnrollmentDbPath);
-      ProdigyPersistentBrainSnapshot coldPairSnapshot = {};
-      suite.expect(pairStore.loadBrainSnapshot(coldPairSnapshot, &pairEnrollmentFailure) &&
-                       prodigyClusterPairEnrollmentsEqual(
-                           coldPairSnapshot.masterAuthority.runtimeState.clusterPairEnrollments,
-                           pairEnrollmentRestored.masterAuthority.runtimeState.clusterPairEnrollments),
-                   "cluster_pair_store_cold_reopen_restores_exact_private_enrollment");
-    }
-    String rawPairSnapshot = {};
-    suite.expect(readRawTidesDBRecord(pairEnrollmentDbPath, "brain"_ctv, "snapshot"_ctv,
-                                     rawPairSnapshot, &pairEnrollmentFailure) &&
-                     !stringContains(rawPairSnapshot, pairEnrollmentRootNeedle),
-                 "cluster_pair_store_public_record_omits_root_bytes");
-    suite.expect(cleanupPersistentStateRoots(pairEnrollmentDbPath), "cluster_pair_store_cleanup_after");
-
-    ProdigyPersistentBrainSnapshotSecrets missingPairEnrollmentRoot = pairEnrollmentSecrets;
-    missingPairEnrollmentRoot.clusterPairEnrollmentRootSecrets.clear();
-    ProdigyPersistentBrainSnapshot missingPairEnrollmentPublic = pairEnrollmentPublic;
-    suite.expect(
-        prodigyApplyPersistentBrainSnapshotSecrets(
-            missingPairEnrollmentPublic, missingPairEnrollmentRoot, &pairEnrollmentFailure) == false,
-        "apply_snapshot_secrets_rejects_missing_cluster_pair_root");
-    ProdigyPersistentBrainSnapshot partialPairEnrollmentPublic = pairEnrollmentPublic;
-    ProdigyClusterPairEnrollment secondPublicEnrollment =
-        partialPairEnrollmentPublic.masterAuthority.runtimeState.clusterPairEnrollments[0];
-    ++secondPublicEnrollment.pairUUID;
-    ++secondPublicEnrollment.operationUUID;
-    partialPairEnrollmentPublic.masterAuthority.runtimeState.clusterPairEnrollments.push_back(secondPublicEnrollment);
-    suite.expect(
-        prodigyApplyPersistentBrainSnapshotSecrets(
-            partialPairEnrollmentPublic, pairEnrollmentSecrets, &pairEnrollmentFailure) == false &&
-            prodigyClusterPairEnrollmentRootIsZero(
-                partialPairEnrollmentPublic.masterAuthority.runtimeState.clusterPairEnrollments[0]),
-        "apply_snapshot_secrets_never_partially_hydrates_cluster_pair_roots");
-    ProdigyPersistentBrainSnapshotSecrets duplicatePairEnrollmentRoot = pairEnrollmentSecrets;
-    duplicatePairEnrollmentRoot.clusterPairEnrollmentRootSecrets.push_back(
-        duplicatePairEnrollmentRoot.clusterPairEnrollmentRootSecrets[0]);
-    ProdigyPersistentBrainSnapshot duplicatePairEnrollmentPublic = pairEnrollmentPublic;
-    suite.expect(
-        prodigyApplyPersistentBrainSnapshotSecrets(
-            duplicatePairEnrollmentPublic, duplicatePairEnrollmentRoot, &pairEnrollmentFailure) == false,
-        "apply_snapshot_secrets_rejects_duplicate_cluster_pair_root");
-    ProdigyPersistentBrainSnapshotSecrets stalePairEnrollmentRoot = pairEnrollmentSecrets;
-    ++stalePairEnrollmentRoot.clusterPairEnrollmentRootSecrets[0].rootGeneration;
-    ProdigyPersistentBrainSnapshot stalePairEnrollmentPublic = pairEnrollmentPublic;
-    suite.expect(
-        prodigyApplyPersistentBrainSnapshotSecrets(
-            stalePairEnrollmentPublic, stalePairEnrollmentRoot, &pairEnrollmentFailure) == false,
-        "apply_snapshot_secrets_rejects_stale_cluster_pair_root_generation");
-    ProdigyPersistentBrainSnapshotSecrets orphanPairEnrollmentRoot = pairEnrollmentSecrets;
-    ++orphanPairEnrollmentRoot.clusterPairEnrollmentRootSecrets[0].pairUUID;
-    ProdigyPersistentBrainSnapshot orphanPairEnrollmentPublic = pairEnrollmentPublic;
-    suite.expect(
-        prodigyApplyPersistentBrainSnapshotSecrets(
-            orphanPairEnrollmentPublic, orphanPairEnrollmentRoot, &pairEnrollmentFailure) == false,
-        "apply_snapshot_secrets_rejects_orphan_cluster_pair_root");
-    ProdigyPersistentBrainSnapshot publicRootPairEnrollment = pairEnrollmentPublic;
-    std::memcpy(
-        publicRootPairEnrollment.masterAuthority.runtimeState.clusterPairEnrollments[0].root,
-        enrollment.root,
-        sizeof(enrollment.root));
-    suite.expect(
-        prodigyApplyPersistentBrainSnapshotSecrets(
-            publicRootPairEnrollment, pairEnrollmentSecrets, &pairEnrollmentFailure) == false,
-        "apply_snapshot_secrets_rejects_public_cluster_pair_root");
-    ProdigyPersistentBrainSnapshot revokedPairEnrollmentSnapshot = expectedManagedSnapshot;
-    ProdigyClusterPairEnrollment revokedEnrollment = enrollment;
-    revokedEnrollment.state = ProdigyClusterPairEnrollmentState::revoked;
-    prodigyClearPersistentSecretBytes(revokedEnrollment.root, sizeof(revokedEnrollment.root));
-    revokedPairEnrollmentSnapshot.masterAuthority.runtimeState.clusterPairEnrollments.push_back(revokedEnrollment);
-    ProdigyPersistentBrainSnapshot revokedPairEnrollmentPublic = {};
-    ProdigyPersistentBrainSnapshotSecrets revokedPairEnrollmentSecrets = {};
-    suite.expect(
-        prodigyExtractPersistentBrainSnapshotSecrets(
-            std::move(revokedPairEnrollmentSnapshot), revokedPairEnrollmentPublic,
-            revokedPairEnrollmentSecrets, &pairEnrollmentFailure) &&
-            revokedPairEnrollmentSecrets.clusterPairEnrollmentRootSecrets.empty(),
-        "extract_snapshot_secrets_keeps_revoked_cluster_pair_without_root");
-    revokedPairEnrollmentSecrets.clusterPairEnrollmentRootSecrets.push_back(
-        pairEnrollmentSecrets.clusterPairEnrollmentRootSecrets[0]);
-    suite.expect(
-        prodigyApplyPersistentBrainSnapshotSecrets(
-            revokedPairEnrollmentPublic, revokedPairEnrollmentSecrets, &pairEnrollmentFailure) == false,
-        "apply_snapshot_secrets_rejects_revoked_cluster_pair_root");
-    ProdigyPersistentBrainSnapshot duplicateRevokedPairEnrollment = revokedPairEnrollmentPublic;
-    duplicateRevokedPairEnrollment.masterAuthority.runtimeState.clusterPairEnrollments.push_back(
-        duplicateRevokedPairEnrollment.masterAuthority.runtimeState.clusterPairEnrollments[0]);
-    suite.expect(
-        prodigyPersistentSnapshotClusterPairEnrollmentsNeedNoSecrets(
-            duplicateRevokedPairEnrollment, &pairEnrollmentFailure) == false,
-        "no_sidecar_snapshot_rejects_duplicate_revoked_cluster_pair_identity");
-    ProdigyPersistentBrainSnapshot malformedPairEnrollmentSnapshot = expectedManagedSnapshot;
-    ProdigyClusterPairEnrollment malformedEnrollment = enrollment;
-    malformedEnrollment.rootGeneration = 0;
-    malformedPairEnrollmentSnapshot.masterAuthority.runtimeState.clusterPairEnrollments.push_back(malformedEnrollment);
-    ProdigyPersistentBrainSnapshot ignoredPairEnrollmentPublic = {};
-    ProdigyPersistentBrainSnapshotSecrets ignoredPairEnrollmentSecrets = {};
-    suite.expect(
-        prodigyExtractPersistentBrainSnapshotSecrets(
-            std::move(malformedPairEnrollmentSnapshot), ignoredPairEnrollmentPublic,
-            ignoredPairEnrollmentSecrets, &pairEnrollmentFailure) == false,
-        "extract_snapshot_secrets_rejects_malformed_cluster_pair_identity_generation");
-    ProdigyPersistentBrainSnapshot wrongLocalPairEnrollmentSnapshot = expectedManagedSnapshot;
-    ProdigyClusterPairEnrollment wrongLocalEnrollment = enrollment;
-    ++wrongLocalEnrollment.localClusterUUID;
-    wrongLocalPairEnrollmentSnapshot.masterAuthority.runtimeState.clusterPairEnrollments.push_back(wrongLocalEnrollment);
-    ProdigyPersistentBrainSnapshot wrongLocalPairEnrollmentPublic = pairEnrollmentPublic;
-    ProdigyPersistentBrainSnapshotSecrets wrongLocalPairEnrollmentSecrets = pairEnrollmentSecrets;
-    suite.expect(
-        prodigyExtractPersistentBrainSnapshotSecrets(
-            std::move(wrongLocalPairEnrollmentSnapshot), wrongLocalPairEnrollmentPublic,
-            wrongLocalPairEnrollmentSecrets, &pairEnrollmentFailure) == false &&
-            wrongLocalPairEnrollmentPublic.masterAuthority.runtimeState.clusterPairEnrollments.empty() &&
-            wrongLocalPairEnrollmentSecrets.clusterPairEnrollmentRootSecrets.empty(),
-        "extract_snapshot_secrets_rejects_wrong_local_cluster_without_public_root_leak");
-    ProdigyPersistentBrainSnapshot futureAuthorityPairEnrollmentPublic = pairEnrollmentPublic;
-    ++futureAuthorityPairEnrollmentPublic.masterAuthority.runtimeState.clusterPairEnrollments[0].localAuthorityGeneration;
-    ProdigyPersistentBrainSnapshotSecrets futureAuthorityPairEnrollmentSecrets = pairEnrollmentSecrets;
-    ++futureAuthorityPairEnrollmentSecrets.clusterPairEnrollmentRootSecrets[0].localAuthorityGeneration;
-    suite.expect(
-        prodigyApplyPersistentBrainSnapshotSecrets(
-            futureAuthorityPairEnrollmentPublic, futureAuthorityPairEnrollmentSecrets, &pairEnrollmentFailure) == false,
-        "apply_snapshot_secrets_rejects_future_local_authority_generation");
-
-    ProdigyClusterPairEnrollmentOperation pairOperation = {};
-    pairOperation.pairUUID = enrollment.pairUUID; pairOperation.operationUUID = enrollment.operationUUID;
-    pairOperation.localAuthorityGeneration = enrollment.localAuthorityGeneration;
-    pairOperation.transitionGeneration = enrollment.localAuthorityGeneration;
-    pairOperation.pinnedMasterAuthorityEpoch = 1; pairOperation.frozenElectorate = {uint128_t(1), uint128_t(2)};
-    ClusterPairControlEndpoint localEndpoint = {}, peerEndpoint = {};
-    localEndpoint.clusterUUID = enrollment.localClusterUUID; localEndpoint.nodeUUID = 1; localEndpoint.address.is6 = true; localEndpoint.address.v6[0] = 0x20; localEndpoint.port = 1;
-    peerEndpoint = localEndpoint; peerEndpoint.clusterUUID = enrollment.peerClusterUUID; peerEndpoint.nodeUUID = 2; peerEndpoint.address.v6[15] = 2;
-    pairOperation.localEndpoints = {localEndpoint}; pairOperation.peerEndpoints = {peerEndpoint};
-    ProdigyMasterAuthorityRuntimeState operationRuntime = {}; operationRuntime.generation = enrollment.localAuthorityGeneration;
-    operationRuntime.clusterPairEnrollments = {pairEnrollmentPublic.masterAuthority.runtimeState.clusterPairEnrollments[0]};
-    operationRuntime.clusterPairEnrollmentOperations = {pairOperation};
-    String operationRuntimeBytes = {}; ProdigyMasterAuthorityRuntimeState decodedOperationRuntime = {};
-    BitseryEngine::serialize(operationRuntimeBytes, operationRuntime);
-    suite.expect(operationRuntimeBytes.empty() == false, "cluster_pair_operation_runtime_codec_writes_v12");
-    suite.expect(BitseryEngine::deserializeSafe(operationRuntimeBytes, decodedOperationRuntime) &&
-        decodedOperationRuntime.clusterPairEnrollmentOperations.size() == 1 &&
-        prodigyValidateClusterPairEnrollmentOperations(decodedOperationRuntime.clusterPairEnrollments,
-          decodedOperationRuntime.clusterPairEnrollmentOperations, decodedOperationRuntime.generation),
-        "cluster_pair_operation_runtime_codec_roundtrips_bound_operation");
-
-    ProdigyClusterPairEnrollmentResponse pairResponse = {};
-    pairResponse.success = pairResponse.found = true; pairResponse.localClusterUUID = enrollment.localClusterUUID;
-    pairResponse.currentAuthorityGeneration = enrollment.localAuthorityGeneration; pairResponse.enrollment = enrollment;
-    pairResponse.localEndpoints = {localEndpoint}; pairResponse.peerEndpoints = {peerEndpoint};
-    String pairResponseBytes = {}; ProdigyClusterPairEnrollmentResponse decodedPairResponse = {};
-    BitseryEngine::serialize(pairResponseBytes, pairResponse);
-    suite.expect(!stringContains(pairResponseBytes, runtimePairRootNeedle) &&
-        BitseryEngine::deserializeSafe(pairResponseBytes, decodedPairResponse) &&
-        decodedPairResponse.enrollment.pairUUID == enrollment.pairUUID &&
-        prodigyClusterPairEnrollmentRootIsZero(decodedPairResponse.enrollment),
-        "cluster_pair_enrollment_response_masks_and_restores_public_descriptor");
-
-    auto makeProjectionCredential = [&](uint128_t remoteUUID, uint8_t suffix) {
-      ProdigyLocalClusterPairControlCredential credential = {};
-      credential.pairUUID = enrollment.pairUUID; credential.rootGeneration = enrollment.rootGeneration; credential.keyEpoch = enrollment.agreedKeyEpoch;
-      credential.initiator = localEndpoint; credential.responder = peerEndpoint; credential.responder.nodeUUID = remoteUUID; credential.responder.address.v6[15] = suffix;
-      ClusterPairControlEndpointClaim localClaim = {}, remoteClaim = {};
-      localClaim.pairUUID = credential.pairUUID; localClaim.rootGeneration = credential.rootGeneration; localClaim.keyEpoch = credential.keyEpoch;
-      localClaim.initiator = credential.initiator; localClaim.responder = credential.responder; localClaim.presenter = credential.initiator;
-      remoteClaim = localClaim; remoteClaim.presenter = credential.responder;
-      (void)clusterPairRenderControlEndpointClaim(localClaim, credential.localClaim);
-      (void)clusterPairRenderControlEndpointClaim(remoteClaim, credential.remoteClaim);
-      credential.canonicalContext.assign("pair-projection-context"_ctv);
-      for (uint32_t index = 0; index < sizeof(credential.psk); ++index) credential.psk[index] = uint8_t(index + suffix);
-      return credential;
-    };
-    ProdigyLocalClusterPairControlProjection projection = {};
-    projection.protocolVersion = ProdigyLocalClusterPairControlProjection::version;
-    projection.localClusterUUID = enrollment.localClusterUUID; projection.nodeUUID = localEndpoint.nodeUUID;
-    projection.committedAuthorityGeneration = 19;
-    projection.credentials = {makeProjectionCredential(peerEndpoint.nodeUUID, 2), makeProjectionCredential(uint128_t(3), 3)};
-    suite.expect(prodigyLocalClusterPairControlProjectionValid(projection, true),
-                 "cluster_pair_projection_accepts_multiple_remote_endpoints_for_pair");
-    ProdigyPersistentLocalBrainState projectionState = {}; projectionState.uuid = projection.nodeUUID; projectionState.ownerClusterUUID = projection.localClusterUUID;
-    suite.expect(prodigyApplyLocalClusterPairControlProjection(projectionState, projection) &&
-        prodigyApplyLocalClusterPairControlProjection(projectionState, projection),
-        "cluster_pair_projection_apply_is_monotonic_and_equal_generation_idempotent");
-    auto staleProjection = projection; --staleProjection.committedAuthorityGeneration;
-    suite.expect(!prodigyApplyLocalClusterPairControlProjection(projectionState, staleProjection),
-                 "cluster_pair_projection_apply_rejects_rollback");
-    ProdigyPersistentLocalBrainState publicProjectionState = {}; ProdigyPersistentLocalBrainStateSecrets projectionSecrets = {};
-    prodigyExtractPersistentLocalBrainStateSecrets(projectionState, publicProjectionState, projectionSecrets);
-    suite.expect(projectionSecrets.clusterPairControlCredentials.size() == 2 &&
-        prodigyLocalClusterPairControlProjectionValid(publicProjectionState.clusterPairControlProjection, false),
-        "cluster_pair_projection_extracts_private_psks");
-    String publicProjectionBytes, privateProjectionBytes;
-    BitseryEngine::serialize(publicProjectionBytes, publicProjectionState);
-    BitseryEngine::serialize(privateProjectionBytes, projectionSecrets);
-    ProdigyPersistentLocalBrainState decodedPublicProjection;
-    ProdigyPersistentLocalBrainStateSecrets decodedPrivateProjection;
-    // With no epoch status, the durable codec intentionally retains v1.
-    auto canonicalProjection = projection;
-    canonicalProjection.protocolVersion = ProdigyLocalClusterPairControlProjection::legacyVersion1;
-    suite.expect(BitseryEngine::deserializeSafe(publicProjectionBytes, decodedPublicProjection) &&
-        BitseryEngine::deserializeSafe(privateProjectionBytes, decodedPrivateProjection) &&
-        prodigyApplyPersistentLocalBrainStateSecrets(decodedPublicProjection, decodedPrivateProjection) &&
-        prodigyLocalClusterPairControlProjectionEqual(decodedPublicProjection.clusterPairControlProjection, canonicalProjection),
-        "cluster_pair_projection_public_private_codecs_restore_exact_owner_and_keys");
-    auto staleGenerationSecrets = projectionSecrets;
-    --staleGenerationSecrets.clusterPairControlAuthorityGeneration;
-    auto staleGenerationState = publicProjectionState;
-    suite.expect(!prodigyApplyPersistentLocalBrainStateSecrets(staleGenerationState, staleGenerationSecrets) &&
-        prodigyLocalClusterPairControlProjectionEqual(staleGenerationState.clusterPairControlProjection,
-            publicProjectionState.clusterPairControlProjection),
-        "cluster_pair_projection_stale_generation_sidecar_fails_without_partial_hydration");
-    ProdigyPersistentLocalBrainState legacyProjectionState;
-    String legacyProjectionBytes;
-    BitseryEngine::serialize(legacyProjectionBytes, legacyProjectionState);
-    suite.expect(BitseryEngine::deserializeSafe(legacyProjectionBytes, decodedPublicProjection) &&
-        decodedPublicProjection.clusterPairControlProjection.protocolVersion == 0,
-        "cluster_pair_projection_legacy_decode_clears_reused_projection");
-    auto missingProjectionSecrets = projectionSecrets; missingProjectionSecrets.clusterPairControlCredentials.clear();
-    auto missingProjectionState = publicProjectionState;
-    suite.expect(!prodigyApplyPersistentLocalBrainStateSecrets(missingProjectionState, missingProjectionSecrets),
-                 "cluster_pair_projection_rejects_missing_private_psk_sidecar");
-    auto duplicateProjectionSecrets = projectionSecrets; duplicateProjectionSecrets.clusterPairControlCredentials.push_back(duplicateProjectionSecrets.clusterPairControlCredentials.front());
-    auto duplicateProjectionState = publicProjectionState;
-    suite.expect(!prodigyApplyPersistentLocalBrainStateSecrets(duplicateProjectionState, duplicateProjectionSecrets),
-                 "cluster_pair_projection_rejects_duplicate_private_psk_sidecar");
-    auto staleProjectionSecrets = projectionSecrets;
-    ++staleProjectionSecrets.clusterPairControlCredentials.front().keyEpoch;
-    auto staleProjectionState = publicProjectionState;
-    suite.expect(!prodigyApplyPersistentLocalBrainStateSecrets(staleProjectionState, staleProjectionSecrets),
-                 "cluster_pair_projection_rejects_stale_private_psk_sidecar");
-    auto orphanProjectionSecrets = projectionSecrets;
-    ++orphanProjectionSecrets.clusterPairControlCredentials.front().pairUUID;
-    auto orphanProjectionState = publicProjectionState;
-    suite.expect(!prodigyApplyPersistentLocalBrainStateSecrets(orphanProjectionState, orphanProjectionSecrets),
-                 "cluster_pair_projection_rejects_orphan_private_psk_sidecar");
-    auto restoredProjectionState = publicProjectionState;
-    suite.expect(prodigyApplyPersistentLocalBrainStateSecrets(restoredProjectionState, projectionSecrets) &&
-        prodigyLocalClusterPairControlProjectionEqual(restoredProjectionState.clusterPairControlProjection, projection),
-        "cluster_pair_projection_restores_private_psks_exactly");
   }
 
   String localBrainStateJSON = {};
@@ -6694,13 +6261,43 @@ int main(void)
       suite.expect(roundtrip(staged, restored) && prodigyBuildLocalNeuronTransportCredentialBootstrap(restored, result) &&
           result.self.operationUUID == current.self.operationUUID,
           "transport_lifecycle_restart_restores_staged_secret_without_activating_it");
-      auto mixed = staged;
-      mixed.clusterPairControlProjection.protocolVersion = 1;
-      mixed.clusterPairControlProjection.localClusterUUID = mixed.ownerClusterUUID;
-      mixed.clusterPairControlProjection.nodeUUID = mixed.uuid;
-      mixed.clusterPairControlProjection.committedAuthorityGeneration = 20;
-      ProdigyPersistentLocalBrainState mixedRestored;
-      suite.expect(roundtrip(mixed, mixedRestored), "transport_lifecycle_and_pair_optional_tails_roundtrip_together");
+      {
+        // The local Brain records once carried a cluster-pair control
+        // projection (public markers PRJ1-PRJ3) and its PSKs (secret marker
+        // PRSK1) as optional marker-tagged tails. They are never written
+        // again, and a record carrying any of them fails closed.
+        ProdigyPersistentLocalBrainState publicState;
+        ProdigyPersistentLocalBrainStateSecrets secrets;
+        prodigyExtractPersistentLocalBrainStateSecrets(staged, publicState, secrets);
+        String publicBytes, secretBytes;
+        BitseryEngine::serialize(publicBytes, publicState);
+        BitseryEngine::serialize(secretBytes, secrets);
+        auto withMarker = [](const String& bytes, uint64_t marker) {
+          String tagged = bytes;
+          char encodedMarker[sizeof(marker)];
+          std::memcpy(encodedMarker, &marker, sizeof(marker));
+          tagged.append(encodedMarker, sizeof(encodedMarker));
+          tagged.append(char(1));
+          return tagged;
+        };
+        ProdigyPersistentLocalBrainState decodedPublic;
+        ProdigyPersistentLocalBrainStateSecrets decodedSecrets;
+        bool publicRejected = BitseryEngine::deserializeSafe(publicBytes, decodedPublic);
+        for (uint64_t marker : {uint64_t(0x5041495250524a31ULL), uint64_t(0x5041495250524a32ULL), uint64_t(0x5041495250524a33ULL)})
+        {
+          decodedPublic = {};
+          publicRejected = publicRejected && !BitseryEngine::deserializeSafe(withMarker(publicBytes, marker), decodedPublic);
+        }
+        suite.expect(publicRejected, "local_brain_state_rejects_retired_cluster_pair_projection_markers");
+        String taggedSecrets = withMarker(secretBytes, 0x5041495250534b31ULL);
+        suite.expect(BitseryEngine::deserializeSafe(secretBytes, decodedSecrets) &&
+                         !BitseryEngine::deserializeSafe(taggedSecrets, decodedSecrets),
+                     "local_brain_state_secrets_reject_retired_cluster_pair_credential_marker");
+        Vault::secureClearString(secretBytes);
+        Vault::secureClearString(taggedSecrets);
+        secrets.clear();
+        decodedSecrets.clear();
+      }
       ProdigyMasterAuthorityRuntimeState cutoverAuthority;
       cutoverAuthority.generation = active.committedAuthorityGeneration;
       cutoverAuthority.transportCredentialAuthorityRoot = authority;

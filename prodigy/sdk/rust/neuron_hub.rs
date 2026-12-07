@@ -788,16 +788,12 @@ pub enum ContainerTopic
    WormholesRefresh = 13,
    RuntimeReady = 14,
    TaskResult = 15,
-   CousinSessionRequest = 16,
-   CousinSessionCommand = 17,
-   CousinSessionAck = 18,
-   StatefulDataAuthority = 19,
-   CousinCarrierFrame = 20,
-   App6TruthMeshReceipt = 21,
+   // 16-21, 24 and 25 carried retired multi-cluster topics (cousin sessions,
+   // cousin carrier frames, cross-cluster stateful data authority, app6
+   // Truth mesh receipts, three-site Nametag qualification).  They are never
+   // reused; from_u16 rejects them as unknown.
    StatefulStoreReceipt = 22,
    StatefulStoreSeedAuthority = 23,
-   NametagQualificationApplicationReceipt = 24,
-   NametagQualificationApplicationCommand = 25,
    NametagSourceBaselineReceipt = 26,
    NametagSourceBaselineCommand = 27,
 }
@@ -824,16 +820,8 @@ impl ContainerTopic
          13 => Ok(Self::WormholesRefresh),
          14 => Ok(Self::RuntimeReady),
          15 => Ok(Self::TaskResult),
-         16 => Ok(Self::CousinSessionRequest),
-         17 => Ok(Self::CousinSessionCommand),
-         18 => Ok(Self::CousinSessionAck),
-         19 => Ok(Self::StatefulDataAuthority),
-         20 => Ok(Self::CousinCarrierFrame),
-         21 => Ok(Self::App6TruthMeshReceipt),
          22 => Ok(Self::StatefulStoreReceipt),
          23 => Ok(Self::StatefulStoreSeedAuthority),
-         24 => Ok(Self::NametagQualificationApplicationReceipt),
-         25 => Ok(Self::NametagQualificationApplicationCommand),
          26 => Ok(Self::NametagSourceBaselineReceipt),
          27 => Ok(Self::NametagSourceBaselineCommand),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
@@ -1131,15 +1119,8 @@ impl<D: Dispatch> NeuronHub<D> {
          | ContainerTopic::Statistics
          | ContainerTopic::TaskResult
          | ContainerTopic::ResourceDeltaAck => {}
-         ContainerTopic::CousinSessionRequest
-         | ContainerTopic::CousinSessionAck
-         | ContainerTopic::StatefulDataAuthority
-         | ContainerTopic::CousinCarrierFrame
-         | ContainerTopic::App6TruthMeshReceipt
-         | ContainerTopic::StatefulStoreReceipt
+         ContainerTopic::StatefulStoreReceipt
          | ContainerTopic::StatefulStoreSeedAuthority
-         | ContainerTopic::NametagQualificationApplicationReceipt
-         | ContainerTopic::NametagQualificationApplicationCommand
          | ContainerTopic::NametagSourceBaselineReceipt
          | ContainerTopic::NametagSourceBaselineCommand => {}
          ContainerTopic::Stop => {
@@ -1186,7 +1167,6 @@ impl<D: Dispatch> NeuronHub<D> {
          ContainerTopic::WormholesRefresh => {
             self.with_dispatch(|dispatch, hub| dispatch.wormholes_refresh(hub, &frame.payload));
          }
-         ContainerTopic::CousinSessionCommand => return Err(invalid_data("unsupported container topic")),
       }
 
       Ok(self.drain_queued_outbound())

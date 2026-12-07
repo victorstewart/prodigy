@@ -9,14 +9,12 @@
 #include <prodigy/machine.hardware.types.h>
 #include <prodigy/runtime.environment.h>
 #include <prodigy/enums/datacenter.h>
+#include <networking/ip.h>
 #include <networking/private4.h>
 #include <services/prodigy.h>
 #include <services/vault.h>
 #include <prodigy/container.contract.h>
-#include <prodigy/cluster.pair.enrollment.h>
-#include <prodigy/cluster.pair.authority.h>
-#include <prodigy/cousin.route.h>
-#include <prodigy/cousin.service.permission.h>
+#include <prodigy/persistent.codec.h>
 #include <prodigy/transport.credentials.h>
 #include <prodigy/biphasal.key.h>
 #include <prodigy/server.state.h>
@@ -66,44 +64,6 @@ static void serialize(S&& serializer, CancelDeploymentRequest& request)
   serializer.value8b(request.successorVersionID);
   serializer.text1b(request.operationID, 36);
   serializer.text1b(request.reason, 512);
-}
-// Explicit qualification-only cancellation scope. The old wire request stays
-// unchanged; this envelope is decoded separately on the same operation topic.
-struct ProdigyQualificationCancellationMember {
-  uint128_t containerUUID = 0, machineUUID = 0;
-};
-template <typename S> static void serialize(S&& s, ProdigyQualificationCancellationMember& v) {
-  s.value16b(v.containerUUID); s.value16b(v.machineUUID);
-}
-struct ProdigyQualificationStatefulCancellation {
-  static constexpr uint32_t version = 0x51435301; // QCS v1
-  uint32_t protocolVersion = version;
-  CancelDeploymentRequest request;
-  uint128_t qualificationRunUUID = 0, successorOperationUUID = 0, sourceClusterUUID = 0;
-  uint64_t executionGeneration = 0;
-  int64_t deadlineAtMilliseconds = 0;
-  String placementIntentSHA256, successorPlanSHA256, successorArtifactSHA256;
-  Vector<ProdigyQualificationCancellationMember> members;
-};
-template <typename S> static void serialize(S&& s, ProdigyQualificationStatefulCancellation& v) {
-  s.value4b(v.protocolVersion); s.object(v.request); s.value16b(v.qualificationRunUUID);
-  s.value16b(v.successorOperationUUID); s.value16b(v.sourceClusterUUID); s.value8b(v.executionGeneration);
-  s.value8b(v.deadlineAtMilliseconds); s.text1b(v.placementIntentSHA256, 64);
-  s.text1b(v.successorPlanSHA256, 64); s.text1b(v.successorArtifactSHA256, 64); s.container(v.members, 24);
-}
-static inline bool prodigyQualificationStatefulCancellationValid(const ProdigyQualificationStatefulCancellation& v) {
-  if (v.protocolVersion != v.version || !v.qualificationRunUUID || !v.successorOperationUUID || !v.sourceClusterUUID ||
-      !v.executionGeneration || v.deadlineAtMilliseconds <= 0 || v.request.applicationName.empty() ||
-      !v.request.applicationID || !v.request.activeVersionID || v.request.successorVersionID <= v.request.activeVersionID ||
-      v.request.activeVersionID >= (uint64_t(1) << 48) || v.request.successorVersionID >= (uint64_t(1) << 48) ||
-      v.request.operationID.size() != 36 || v.request.reason.empty() || v.members.empty() || v.members.size() > 24 ||
-      !prodigyIsSHA256HexDigest(v.placementIntentSHA256) || !prodigyIsSHA256HexDigest(v.successorPlanSHA256) ||
-      !prodigyIsSHA256HexDigest(v.successorArtifactSHA256)) return false;
-  for (size_t i = 0; i < v.members.size(); ++i) {
-    if (!v.members[i].containerUUID || !v.members[i].machineUUID) return false;
-    for (size_t j = 0; j < i; ++j) if (v.members[i].containerUUID == v.members[j].containerUUID) return false;
-  }
-  return true;
 }
 class CancelDeploymentResponse : public MothershipResponse {
 public:
@@ -853,18 +813,6 @@ struct SystemContainerRuntimePlan {
   SystemContainerKind kind = SystemContainerKind::none;
   SystemContainerArtifactRef artifact;
   SystemContainerEgressPolicy egress;
-  // Filled only by the selected Neuron immediately before a typed gateway
-  // launch; these values never travel as a general system-container API.
-  String gatewayReadinessSocket, gatewayLaunchToken, gatewayRecoverySocket, gatewayRecoveryToken, gatewayRole, gatewayRoutes;
-  String gatewayEndpoint, gatewayLocalIdentity, gatewayPeerIdentity, gatewayPeerTrust;
-  // Exact TUN owned by this gateway authority.  The child must use the same
-  // interface that Neuron binds private BGP to; accepting a CLI-selected name
-  // would let readiness describe one path while BGP used another.
-  String gatewayTunnelInterface;
-  // Typed references to the committed gateway authority. Keep UUIDs numeric
-  // until launch so the child receives canonical hexadecimal, not CLI text.
-  uint128_t gatewayPairUUID = 0, gatewayLocalClusterUUID = 0, gatewayLocalMachineUUID = 0;
-  uint64_t gatewayKeyEpoch = 0, gatewayAuthorityGeneration = 0, gatewayGeneration = 0;
 
   bool configured(void) const
   {
@@ -872,73 +820,62 @@ struct SystemContainerRuntimePlan {
   }
 };
 
-// Neutral, credential-free identity for one private-BGP delivery.  It lives
-// with the shared wire structs because Brain, Neuron, and lifecycle records
-// all need the exact same scope without importing Vault behavior.
-class ProdigyPairPrivateBGPSecretScope {
-public:
-  uint128_t pairUUID = 0;
-  uint128_t operationUUID = 0;
-  uint64_t keyEpoch = 0;
-  uint8_t tunnelSlot = 0;
-  uint128_t clusterUUID = 0;
-  uint128_t machineUUID = 0;
-  uint64_t authorityGeneration = 0;
-  uint64_t gatewayGeneration = 0;
-};
-template <typename S> static void serialize(S&& s, ProdigyPairPrivateBGPSecretScope& scope)
-{ s.value16b(scope.pairUUID); s.value16b(scope.operationUUID); s.value8b(scope.keyEpoch); s.value1b(scope.tunnelSlot);
-  s.value16b(scope.clusterUUID); s.value16b(scope.machineUUID); s.value8b(scope.authorityGeneration); s.value8b(scope.gatewayGeneration); }
-
-
 template <typename S>
 static void serialize(S&& serializer, SystemContainerRuntimePlan& plan)
 {
+  using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   serializer.value1b(plan.kind);
   serializer.object(plan.artifact);
   serializer.object(plan.egress);
-  serializer.text1b(plan.gatewayReadinessSocket, 255);
-  serializer.text1b(plan.gatewayLaunchToken, 128);
-  serializer.text1b(plan.gatewayRole, 16);
-  serializer.text1b(plan.gatewayRoutes, 512);
-  serializer.text1b(plan.gatewayEndpoint, 128);
-  serializer.text1b(plan.gatewayLocalIdentity, 64);
-  serializer.text1b(plan.gatewayPeerIdentity, 64);
-  serializer.text1b(plan.gatewayPeerTrust, 64);
-  serializer.text1b(plan.gatewayTunnelInterface, 15);
-  serializer.value16b(plan.gatewayPairUUID);
-  serializer.value16b(plan.gatewayLocalClusterUUID);
-  serializer.value16b(plan.gatewayLocalMachineUUID);
-  serializer.value8b(plan.gatewayKeyEpoch);
-  serializer.value8b(plan.gatewayAuthorityGeneration);
-  serializer.value8b(plan.gatewayGeneration);
+  // Retired cross-cluster MASQUE gateway launch slots: nine strings, then
+  // three UUIDs and three generations. Writers emit them empty and zero; a
+  // reader rejects any other value. The byte layout stays unchanged.
+  bool retiredGatewayValuePresent = false;
+  for (uint32_t limit : {255u, 128u, 16u, 512u, 128u, 64u, 64u, 64u, 15u})
+  {
+    String retired = {};
+    serializer.text1b(retired, limit);
+    retiredGatewayValuePresent |= !retired.empty();
+  }
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    uint128_t retired = 0;
+    serializer.value16b(retired);
+    retiredGatewayValuePresent |= retired != 0;
+  }
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    uint64_t retired = 0;
+    serializer.value8b(retired);
+    retiredGatewayValuePresent |= retired != 0;
+  }
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+      if (retiredGatewayValuePresent || (plan.kind != SystemContainerKind::none && !prodigySystemContainerKindValid(plan.kind)))
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
 }
-
-// The gateway ledger and the corresponding reconciliation inventory share one
-// cardinality limit: every advertised artifact must be justified by an active
-// authority record.
-constexpr uint32_t ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords = 256;
 
 class BrainReconcileStateRequest {
 public:
 
-  static constexpr uint32_t maximumCrossClusterMasqueGatewayArtifacts = 256;
   Vector<uint64_t> deploymentIDs;
   SystemContainerArtifactRef systemArtifact;
-  // The tunnel-provider artifact predates the multi-gateway ledger and keeps
-  // its dedicated field. MASQUE gateway artifacts are a deduplicated
-  // inventory because one Brain can own multiple active authorities.
-  Vector<SystemContainerArtifactRef> crossClusterMasqueGatewayArtifacts;
 };
 
 template <typename S>
 static void serialize(S&& serializer, BrainReconcileStateRequest& request)
 {
+  using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   serializer.object(request.deploymentIDs);
   serializer.object(request.systemArtifact);
-  serializer.container(request.crossClusterMasqueGatewayArtifacts,
-      BrainReconcileStateRequest::maximumCrossClusterMasqueGatewayArtifacts,
-      [](auto& nested, SystemContainerArtifactRef& artifact) { nested.object(artifact); });
+  // Retired cross-cluster MASQUE gateway artifact inventory. Writers emit the
+  // canonical empty container (one zero count byte); readers accept only it.
+  uint8_t retiredGatewayArtifactCount = 0;
+  serializer.value1b(retiredGatewayArtifactCount);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+      if (retiredGatewayArtifactCount != 0)
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
 }
 
 static inline const char *machineCpuArchitectureName(MachineCpuArchitecture architecture)
@@ -1493,14 +1430,10 @@ public:
   IPAddress sourceAddress = {};
   bool useGatewayMAC = false;
   String nextHopMAC;
-  // A nonzero value selects host-local netkit delivery instead of NIC egress.
-  // Only the two allocator-reserved MASQUE gateway fragments are valid for
-  // cross-cluster private-site fallbacks.
-  uint8_t localContainerRedirectFragment = 0;
 
   bool operator==(const SwitchboardOverlayMachineRoute& other) const
   {
-    return machineFragment == other.machineFragment && nextHop.equals(other.nextHop) && sourceAddress.equals(other.sourceAddress) && useGatewayMAC == other.useGatewayMAC && nextHopMAC.equals(other.nextHopMAC) && localContainerRedirectFragment == other.localContainerRedirectFragment;
+    return machineFragment == other.machineFragment && nextHop.equals(other.nextHop) && sourceAddress.equals(other.sourceAddress) && useGatewayMAC == other.useGatewayMAC && nextHopMAC.equals(other.nextHopMAC);
   }
 
   bool operator!=(const SwitchboardOverlayMachineRoute& other) const
@@ -1517,7 +1450,13 @@ static void serialize(S&& serializer, SwitchboardOverlayMachineRoute& route)
   serializer.object(route.sourceAddress);
   serializer.value1b(route.useGatewayMAC);
   serializer.text1b(route.nextHopMAC, UINT32_MAX);
-  serializer.value1b(route.localContainerRedirectFragment);
+  // Retired cross-cluster MASQUE local-container redirect fragment. Writers
+  // emit zero; a reader rejects any other value. The byte layout is unchanged.
+  uint8_t retiredLocalContainerRedirectFragment = 0;
+  serializer.value1b(retiredLocalContainerRedirectFragment);
+  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+    if (retiredLocalContainerRedirectFragment != 0)
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
 }
 
 class SwitchboardOverlayHostedIngressRoute {
@@ -1545,47 +1484,6 @@ static void serialize(S&& serializer, SwitchboardOverlayHostedIngressRoute& rout
   serializer.value4b(route.machineFragment);
 }
 
-// Local, authenticated projections of a native IPv6-in-IPv6 authority.  They
-// are deliberately not part of the serialized Brain overlay configuration:
-// only Neuron's current authority/path owner may program public underlay
-// admission.
-class SwitchboardPublicIPv6TunnelIngress {
-public:
-  IPAddress peerEndpoint = {}, localEndpoint = {};
-  IPPrefix peerSitePrefix = {}, localSitePrefix = {};
-  uint32_t ownerMachineIdentity = 0, peerMachineIdentity = 0;
-
-  bool operator==(const SwitchboardPublicIPv6TunnelIngress& other) const
-  {
-    return ownerMachineIdentity == other.ownerMachineIdentity && peerMachineIdentity == other.peerMachineIdentity && peerEndpoint.equals(other.peerEndpoint) && localEndpoint.equals(other.localEndpoint) &&
-        peerSitePrefix.equals(other.peerSitePrefix) && localSitePrefix.equals(other.localSitePrefix);
-  }
-  bool operator!=(const SwitchboardPublicIPv6TunnelIngress& other) const { return !(*this == other); }
-};
-
-// Granted to one receiving Neuron.  The local overlay route resolves this
-// selected gateway identity to the final-hop IPv6 tuple.
-class SwitchboardPublicIPv6TunnelLastHop {
-public:
-  uint32_t gatewayMachineIdentity = 0;
-  IPPrefix peerSitePrefix = {}, localSitePrefix = {};
-  // V5 projection-only scope: a delegated LAN worker may consume this exact
-  // otherwise-native gateway hop. Zero retains the direct gateway contract.
-  uint32_t delegatedGatewayMachineIdentity = 0;
-  bool operator==(const SwitchboardPublicIPv6TunnelLastHop& other) const
-  {
-    return gatewayMachineIdentity == other.gatewayMachineIdentity &&
-        delegatedGatewayMachineIdentity == other.delegatedGatewayMachineIdentity &&
-        peerSitePrefix.equals(other.peerSitePrefix) && localSitePrefix.equals(other.localSitePrefix);
-  }
-};
-template <typename S> static void serialize(S&& s, SwitchboardPublicIPv6TunnelLastHop& hop)
-{
-  s.value4b(hop.gatewayMachineIdentity);
-  s.object(hop.peerSitePrefix);
-  s.object(hop.localSitePrefix);
-}
-
 class SwitchboardOverlayRoutingConfig {
 public:
 
@@ -1593,16 +1491,10 @@ public:
   Vector<IPPrefix> overlaySubnets;
   Vector<SwitchboardOverlayMachineRoute> machineRoutes;
   Vector<SwitchboardOverlayHostedIngressRoute> hostedIngressRoutes;
-  Vector<SwitchboardPublicIPv6TunnelIngress> publicIPv6TunnelIngress;
-  Vector<SwitchboardPublicIPv6TunnelIngress> publicIPv6TunnelTransit;
-  // Local projection from current pair authority, never serialized in the
-  // generic overlay topology or retained across control-stream incarnations.
-  Vector<SwitchboardOverlayMachineRoute> cloudWorkerSiteRoutes;
-  Vector<SwitchboardPublicIPv6TunnelLastHop> publicIPv6TunnelLastHops;
 
   bool operator==(const SwitchboardOverlayRoutingConfig& other) const
   {
-    if (containerNetworkViaOverlay != other.containerNetworkViaOverlay || overlaySubnets.size() != other.overlaySubnets.size() || machineRoutes.size() != other.machineRoutes.size() || hostedIngressRoutes.size() != other.hostedIngressRoutes.size() || publicIPv6TunnelIngress.size() != other.publicIPv6TunnelIngress.size() || publicIPv6TunnelLastHops != other.publicIPv6TunnelLastHops)
+    if (containerNetworkViaOverlay != other.containerNetworkViaOverlay || overlaySubnets.size() != other.overlaySubnets.size() || machineRoutes.size() != other.machineRoutes.size() || hostedIngressRoutes.size() != other.hostedIngressRoutes.size())
     {
       return false;
     }
@@ -1631,9 +1523,6 @@ public:
       }
     }
 
-    for (uint32_t index = 0; index < publicIPv6TunnelIngress.size(); ++index)
-      if (publicIPv6TunnelIngress[index] != other.publicIPv6TunnelIngress[index]) return false;
-
     return true;
   }
 
@@ -1650,8 +1539,6 @@ static void serialize(S&& serializer, SwitchboardOverlayRoutingConfig& config)
   serializer.container(config.overlaySubnets, UINT32_MAX);
   serializer.container(config.machineRoutes, UINT32_MAX);
   serializer.container(config.hostedIngressRoutes, UINT32_MAX);
-  // The two public-tunnel vectors are Neuron-local authority projections, not
-  // persisted Brain configuration. Their owner reconciles them before map sync.
 }
 
 class MachineConfig {
@@ -4579,12 +4466,12 @@ static inline bool taskExecutionCommitAttempt(TaskExecutionRecord& record, const
   return true;
 }
 
-constexpr inline uint64_t ProdigyGlobalSingleWriterMinimumVersion = 67;
-
+// Value 2 was the retired cross-cluster global single writer. It stays
+// reserved (never reuse); a plan carrying it fails to decode.
 enum class StatefulWriterMode : uint8_t {
   localSingleWriter = 0,
   allMasters = 1,
-  globalSingleWriter = 2
+  reserved2 = 2
 };
 
 class StatefulDeploymentPlan {
@@ -4614,8 +4501,6 @@ public:
   // and then also when a new application version was submitted we'd have to choose the larger of the two
   bool neverShard;
 
-  // Global mode spans admitted datacenters; only the application's committed
-  // quorum grants writes. Sharding remains a separate placement constraint.
   StatefulWriterMode writerMode = StatefulWriterMode::localSingleWriter;
 };
 
@@ -4631,11 +4516,11 @@ static void serialize(S&& serializer, StatefulDeploymentPlan& plan)
   serializer.value1b(plan.allowUpdateInPlace);
   serializer.value1b(plan.seedingAlways);
   serializer.value1b(plan.neverShard);
-  // Preserve legacy local/all-masters bytes. Legacy value1b(bool) readers do
-  // not reject 2, so global plans additionally require runtime version 67.
+  // Preserve legacy local/all-masters bytes. The retired global single-writer
+  // value and anything above it fail closed.
   serializer.value1b(plan.writerMode);
   if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
-    if (uint8_t(plan.writerMode) > uint8_t(StatefulWriterMode::globalSingleWriter))
+    if (uint8_t(plan.writerMode) > uint8_t(StatefulWriterMode::allMasters))
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
 }
 
@@ -4811,14 +4696,18 @@ enum class StatefulWorkerTopologyUpgradePhase : uint8_t {
   none,
   greenBootstrap,
   blueDraining,
-  // Retired cross-cluster application data authority. Never reuse; decoding
-  // it fails closed.
+  // Retired cross-cluster application data authority (3) and remote
+  // all-masters seed bootstrap (4) and its initial variant (5). Never reuse;
+  // decoding any of them fails closed.
   reserved3,
-  allMastersSeedBootstrap,
-  initialAllMastersSeedBootstrap,
+  reserved4,
+  reserved5,
   memberSeedBootstrap
 };
 
+// Binding of a local member seed bootstrap. Source and target clusters are
+// always the local cluster; a binding naming another cluster was the retired
+// remote all-masters seed bootstrap and fails to decode.
 class ProdigyAllMastersSeedBootstrap {
 public:
   uint128_t sourceClusterUUID = 0;
@@ -4846,26 +4735,9 @@ static void serialize(S&& s, ProdigyAllMastersSeedBootstrap& v)
   s.value8b(v.expectedSeedGeneration);
 }
 
-// Initial remote seeding has no predecessor or cancellation.  This is a
-// distinct wire scope so legacy qualified-successor records remain unchanged.
-static constexpr uint64_t ProdigyInitialAllMastersSeedBootstrapCapability = 524288;
 static constexpr uint64_t ProdigyMemberSeedBootstrapCapability = uint64_t(1) << 21;
 static constexpr uint64_t ProdigyDormantBridgeSlotNormalizationCapability = uint64_t(1) << 22;
 static constexpr uint64_t ProdigyLocalTopologyHandoffCapability = uint64_t(1) << 23;
-class ProdigyInitialAllMastersSeedBootstrapScope {
-public:
-  ProdigyAllMastersSeedBootstrap bootstrap;
-  uint128_t baselineOperationUUID = 0;
-  uint32_t nShardGroups = 0;
-  String planSHA256;
-  String artifactSHA256;
-  uint64_t artifactBytes = 0;
-};
-template <typename S>
-static void serialize(S&& s, ProdigyInitialAllMastersSeedBootstrapScope& v) {
-  s.object(v.bootstrap); s.value16b(v.baselineOperationUUID); s.value4b(v.nShardGroups);
-  s.text1b(v.planSHA256, 64); s.text1b(v.artifactSHA256, 64); s.value8b(v.artifactBytes);
-}
 
 class StatefulTopology {
 public:
@@ -4907,28 +4779,30 @@ static void serialize(S&& serializer, StatefulTopology& topology)
     if (topology.servingMode == StatefulTopologyServingMode::reserved4)
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
   if (topology.servingMode == StatefulTopologyServingMode::allMastersSeedBootstrap)
+  {
     serializer.object(topology.allMastersSeedBootstrap);
+    // A binding across two clusters was the retired remote all-masters seed
+    // bootstrap; it fails closed.
+    if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+      if (topology.allMastersSeedBootstrap.sourceClusterUUID != topology.allMastersSeedBootstrap.targetClusterUUID)
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+  }
 }
 
+// Only the local member seed bootstrap remains: source and target cluster are
+// the same cluster.
 static inline bool prodigyStatefulTopologyIsAllMastersSeedBootstrap(const StatefulTopology& topology)
 {
   const auto& v = topology.allMastersSeedBootstrap;
   return topology.servingMode == StatefulTopologyServingMode::allMastersSeedBootstrap &&
-      v.sourceClusterUUID != 0 && v.targetClusterUUID != 0 &&
+      v.sourceClusterUUID != 0 && v.targetClusterUUID == v.sourceClusterUUID &&
       v.targetDeploymentID != 0 && v.qualificationRunUUID != 0 && v.successorOperationUUID != 0 &&
       v.shardGroup == topology.shardGroup && v.expectedSeedGeneration != 0;
 }
 
 static inline bool prodigyStatefulTopologyIsLocalMemberSeedBootstrap(const StatefulTopology& topology)
 {
-  return prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology) &&
-      topology.allMastersSeedBootstrap.sourceClusterUUID == topology.allMastersSeedBootstrap.targetClusterUUID;
-}
-
-static inline bool prodigyStatefulTopologyIsRemoteAllMastersSeedBootstrap(const StatefulTopology& topology)
-{
-  return prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology) &&
-      topology.allMastersSeedBootstrap.sourceClusterUUID != topology.allMastersSeedBootstrap.targetClusterUUID;
+  return prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology);
 }
 
 static inline void prodigyPopulateDefaultStatefulTopology(StatefulTopology& topology, uint32_t shardGroup, const ApplicationConfig& config)
@@ -5128,8 +5002,6 @@ public:
   // A member repair reserves one fresh UUID before the scheduler can launch it.
   // Its binding names the authenticated quarantined incarnation in qualificationRunUUID.
   uint128_t replacementContainerUUID = 0;
-  ProdigyQualificationStatefulCancellation qualificationCancellation;
-  ProdigyInitialAllMastersSeedBootstrapScope initialAllMastersSeedBootstrap;
 
   bool operator==(const ProdigyStatefulServingAuthority& other) const
   {
@@ -5138,13 +5010,6 @@ public:
         allMasters != other.allMasters || !prodigyStatefulServingApplicationConfigEqual(targetConfig, other.targetConfig) ||
         (phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap &&
          (replacementContainerUUID != other.replacementContainerUUID || !(allMastersSeedBootstrap == other.allMastersSeedBootstrap))) ||
-        (phase == StatefulWorkerTopologyUpgradePhase::allMastersSeedBootstrap &&
-         (!(allMastersSeedBootstrap == other.allMastersSeedBootstrap) ||
-          ![&]() { String a, b; auto x = qualificationCancellation, y = other.qualificationCancellation;
-            BitseryEngine::serialize(a, x); BitseryEngine::serialize(b, y); return a == b; }())) ||
-        (phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap &&
-         ![&]() { String a, b; auto x = initialAllMastersSeedBootstrap, y = other.initialAllMastersSeedBootstrap;
-           return BitseryEngine::serialize(a, x) && BitseryEngine::serialize(b, y) && a == b; }()) ||
         members.size() != other.members.size()) return false;
     for (uint32_t i = 0; i < members.size(); ++i) if (members[i] != other.members[i]) return false;
     return true;
@@ -5159,25 +5024,28 @@ static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority
   serializer.value8b(authority.operationID); serializer.value8b(authority.revision); serializer.value1b(authority.phase);
   serializer.value4b(authority.sourceEpoch); serializer.value4b(authority.targetEpoch); serializer.object(authority.targetConfig);
   serializer.value1b(authority.allMasters); serializer.container(authority.members, 4096);
-  // The retired cross-cluster data-authority phase carried a tail this build
-  // cannot interpret, so such an authority fails closed.
+  // The retired cross-cluster data-authority (3) and remote all-masters seed
+  // bootstrap (4, 5) phases carried tails this build cannot interpret, so
+  // such an authority fails closed.
   if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
-    if (authority.phase == StatefulWorkerTopologyUpgradePhase::reserved3)
+    if (authority.phase == StatefulWorkerTopologyUpgradePhase::reserved3 ||
+        authority.phase == StatefulWorkerTopologyUpgradePhase::reserved4 ||
+        authority.phase == StatefulWorkerTopologyUpgradePhase::reserved5)
+    {
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
   if (authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) {
     serializer.object(authority.allMastersSeedBootstrap);
     serializer.value16b(authority.replacementContainerUUID);
+    if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+      if (authority.allMastersSeedBootstrap.sourceClusterUUID != authority.allMastersSeedBootstrap.targetClusterUUID)
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
   }
-  if (authority.phase == StatefulWorkerTopologyUpgradePhase::allMastersSeedBootstrap) {
-    serializer.object(authority.allMastersSeedBootstrap);
-    serializer.object(authority.qualificationCancellation);
-  }
-  if (authority.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap)
-    serializer.object(authority.initialAllMastersSeedBootstrap);
 }
 
 // Legacy topology decisions cover the deployment's remaining shard groups;
-// all-masters seed decisions have one explicit shard scope. Both use the same
+// member seed decisions have one explicit repair scope. Both use the same
 // serving authority package and may coexist with disjoint member UUIDs.
 static inline bool prodigyStatefulServingAuthoritySameScope(
     const ProdigyStatefulServingAuthority& a, const ProdigyStatefulServingAuthority& b)
@@ -5185,12 +5053,6 @@ static inline bool prodigyStatefulServingAuthoritySameScope(
   if (a.deploymentID != b.deploymentID) return false;
   if (a.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap || b.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap)
     return a.phase == b.phase && a.allMastersSeedBootstrap.qualificationRunUUID == b.allMastersSeedBootstrap.qualificationRunUUID;
-  const bool ab = a.phase == StatefulWorkerTopologyUpgradePhase::allMastersSeedBootstrap || a.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap;
-  const bool bb = b.phase == StatefulWorkerTopologyUpgradePhase::allMastersSeedBootstrap || b.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap;
-  if (ab != bb) return false;
-  if (ab)
-    return (a.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap ? a.initialAllMastersSeedBootstrap.bootstrap.shardGroup : a.allMastersSeedBootstrap.shardGroup) ==
-           (b.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap ? b.initialAllMastersSeedBootstrap.bootstrap.shardGroup : b.allMastersSeedBootstrap.shardGroup);
   return true;
 }
 
@@ -5198,9 +5060,7 @@ static inline bool prodigyStatefulServingAuthorityMatchesShard(
     const ProdigyStatefulServingAuthority& authority, uint64_t deploymentID, uint32_t shardGroup)
 {
   return authority.deploymentID == deploymentID &&
-      (authority.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap
-       ? authority.initialAllMastersSeedBootstrap.bootstrap.shardGroup == shardGroup
-       : (authority.phase == StatefulWorkerTopologyUpgradePhase::allMastersSeedBootstrap || authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap)
+      (authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap
        ? authority.allMastersSeedBootstrap.shardGroup == shardGroup
        : std::any_of(authority.members.begin(), authority.members.end(), [&](const auto& member) {
            return member.shardGroup == shardGroup;
@@ -5214,51 +5074,6 @@ static inline bool prodigyStatefulServingAuthorityCoversLaunch(
     return authority.deploymentID == deployment && authority.allMastersSeedBootstrap.shardGroup == shard &&
         authority.replacementContainerUUID == uuid;
   return prodigyStatefulServingAuthorityMatchesShard(authority, deployment, shard);
-}
-
-class ProdigyInitialAllMastersSeedBootstrapOperation {
-public:
-  static constexpr uint32_t version = 0x51425302;
-  uint32_t protocolVersion = version;
-  bool query = false;
-  uint64_t expectedAuthorityGeneration = 0;
-  uint128_t expectedMasterUUID = 0;
-  int64_t expectedMasterBootNs = 0;
-  ProdigyInitialAllMastersSeedBootstrapScope scope;
-  String deploymentPlan;
-  bool accepted = false;
-  bool ready = false;
-  String failure;
-};
-template <typename S>
-static void serialize(S&& s, ProdigyInitialAllMastersSeedBootstrapOperation& v) {
-  s.value4b(v.protocolVersion); s.value1b(v.query); s.value8b(v.expectedAuthorityGeneration);
-  s.value16b(v.expectedMasterUUID); s.value8b(v.expectedMasterBootNs); s.object(v.scope);
-  s.text1b(v.deploymentPlan, 1024 * 1024); s.value1b(v.accepted); s.value1b(v.ready); s.text1b(v.failure, 4096);
-}
-
-class ProdigyAllMastersSeedBootstrapOperation {
-public:
-  static constexpr uint32_t version = 0x51425301;
-  uint32_t protocolVersion = version;
-  bool query = false;
-  uint64_t expectedAuthorityGeneration = 0;
-  uint128_t expectedMasterUUID = 0;
-  int64_t expectedMasterBootNs = 0;
-  ProdigyQualificationStatefulCancellation qualificationCancellation;
-  ProdigyAllMastersSeedBootstrap bootstrap;
-  String deploymentPlan;
-  bool accepted = false;
-  bool ready = false;
-  String failure;
-};
-
-template <typename S>
-static void serialize(S&& s, ProdigyAllMastersSeedBootstrapOperation& v) {
-  s.value4b(v.protocolVersion); s.value1b(v.query); s.value8b(v.expectedAuthorityGeneration);
-  s.value16b(v.expectedMasterUUID); s.value8b(v.expectedMasterBootNs);
-  s.object(v.qualificationCancellation); s.object(v.bootstrap); s.text1b(v.deploymentPlan, 1024 * 1024);
-  s.value1b(v.accepted); s.value1b(v.ready); s.text1b(v.failure, 4096);
 }
 
 class ProdigyDeferredStatefulScaleIntent {
@@ -5797,8 +5612,8 @@ static inline bool prodigyStatefulStoreReseedValid(const ProdigyStatefulStoreRes
         ? value.replacementContainerUUID && value.replacementContainerUUID != value.targetContainerUUID
         : !value.replacementContainerUUID) &&
       (value.checksBootstrap() || value.stagesMember() || value.retiresMember()
-        ? !fromLocalContainer && !value.required && value.bootstrapSeedGeneration && value.targetClusterUUID && value.bootstrapSourceClusterUUID &&
-            value.bootstrapOperationUUID && (!value.retiresMember() || !value.completed || value.response)
+        ? !fromLocalContainer && !value.required && value.bootstrapSeedGeneration && value.targetClusterUUID &&
+            value.bootstrapSourceClusterUUID == value.targetClusterUUID && value.bootstrapOperationUUID && (!value.retiresMember() || !value.completed || value.response)
         : !value.staged && !value.bootstrapSeedGeneration && !value.bootstrapSourceClusterUUID && !value.bootstrapOperationUUID &&
             (fromLocalContainer ? value.response && value.required && !value.targetClusterUUID : value.targetClusterUUID != 0));
 }
@@ -5893,8 +5708,10 @@ public:
   uint128_t pairingID = 0;
   uint128_t sourceRequestUUID = 0, sourceMemberRequestUUID = 0, cutUUID = 0;
   uint64_t cutGeneration = 0;
-  // Local donors carry a pairing hash; remote donors carry their authenticated
-  // Cousin session UUID here and bind its currently acknowledged lease below.
+  // Every donor is local and carries its pairing hash. Local donors carry
+  // lease generation 0 (a lease generation was the cross-cluster donor lease).
+  // seedRouteUUID and both gateway machine UUIDs are retired cross-cluster
+  // slots: they stay on the wire and must be zero.
   uint64_t leaseGeneration = 0;
   bool operator==(const ProdigyStatefulStoreSeedCandidateAuthorization&) const = default;
 };
@@ -6006,21 +5823,22 @@ template <typename S> static void serialize(S&& s, ProdigyStatefulStoreSeedAutho
     });
   }
 }
+// Only a local seed remains: the source cluster and every donor's cluster are
+// the target cluster. Versions 3 and 4, a remote primary and a remote donor
+// were the retired cross-cluster seed and fail closed.
 static inline bool prodigyStatefulStoreSeedAuthorityValid(const ProdigyStatefulStoreSeedAuthority& value) {
-  const bool local = prodigyStatefulStoreSeedPrimaryIsLocal(value);
+  if (!prodigyStatefulStoreSeedPrimaryIsLocal(value)) return false;
   if (value.protocolVersion == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion) return false;
   if (value.protocolVersion == ProdigyStatefulStoreSeedAuthority::donorPoolVersion) {
     if (!prodigyIsSHA256HexDigest(value.manifestSHA256) || value.candidateAuthorizations.empty() || value.candidateAuthorizations.size() > 64) return false;
     bytell_hash_set<uint128_t> pairings, containers;
     for (const auto& candidate : value.candidateAuthorizations) {
       if (!pairings.insert(candidate.pairingID).second || !containers.insert(candidate.sourceContainerUUID).second) return false;
-      const bool sameCluster = candidate.sourceClusterUUID == value.targetClusterUUID;
-      if (!candidate.sourceClusterUUID || !candidate.sourceDeploymentID || !candidate.sourceContainerUUID || !candidate.pairingID ||
+      if (!candidate.sourceClusterUUID || candidate.sourceClusterUUID != value.targetClusterUUID ||
+          !candidate.sourceDeploymentID || !candidate.sourceContainerUUID || !candidate.pairingID ||
           !candidate.sourceRequestUUID || !candidate.sourceMemberRequestUUID || !candidate.cutUUID || !candidate.cutGeneration ||
-          (sameCluster ? candidate.leaseGeneration != 0 : candidate.leaseGeneration == 0) ||
-          candidate.sourceContainerUUID == value.targetContainerUUID ||
-          (sameCluster ? (candidate.seedRouteUUID || candidate.targetGatewayMachineUUID || candidate.sourceGatewayMachineUUID) :
-           (!candidate.seedRouteUUID || !candidate.targetGatewayMachineUUID || !candidate.sourceGatewayMachineUUID))) return false;
+          candidate.leaseGeneration != 0 || candidate.sourceContainerUUID == value.targetContainerUUID ||
+          candidate.seedRouteUUID || candidate.targetGatewayMachineUUID || candidate.sourceGatewayMachineUUID) return false;
     }
     if (std::none_of(value.candidateAuthorizations.begin(), value.candidateAuthorizations.end(), [&](const auto& candidate) {
           return candidate.sourceClusterUUID == value.sourceClusterUUID &&
@@ -6034,7 +5852,7 @@ static inline bool prodigyStatefulStoreSeedAuthorityValid(const ProdigyStatefulS
       value.operationUUID != 0 && value.applicationID != 0 && value.storeKind != DeploymentIdentityStoreKind::unknown &&
       value.shardGroup < value.nShardGroups && value.targetClusterUUID != 0 && value.targetDeploymentID != 0 &&
       value.targetContainerUUID != 0 && value.sourceClusterUUID != 0 &&
-      (local ? value.sourceClusterUUID == value.targetClusterUUID : value.sourceClusterUUID != value.targetClusterUUID) &&
+      value.sourceClusterUUID == value.targetClusterUUID &&
       value.sourceDeploymentID != 0 && value.sourceContainerUUID != 0 &&
       value.sourceContainerUUID != value.targetContainerUUID && value.seedGeneration != 0 && prodigyIsSHA256HexDigest(value.fixtureSHA256) &&
       (prodigyStatefulStoreSeedAuthorityHasSourceCut(value.protocolVersion) ? value.expectedCatchupWatermarkSHA256.empty() :
@@ -6042,7 +5860,7 @@ static inline bool prodigyStatefulStoreSeedAuthorityValid(const ProdigyStatefulS
       prodigyIsSHA256HexDigest(value.sourceContentWatermarkSHA256) && prodigyIsSHA256HexDigest(value.sourceCatchupWatermarkSHA256) &&
       (!prodigyStatefulStoreSeedAuthorityHasSourceCut(value.protocolVersion) ||
        (value.sourceBaselineOperationUUID != 0 && value.sourceRequestUUID != 0 && value.sourceMemberRequestUUID != 0 &&
-        (local ? value.seedRouteUUID == 0 : value.seedRouteUUID != 0) && value.cutUUID != 0 && value.cutGeneration != 0 && value.sourceCutScope == ProdigyStatefulStoreSourceCutScope::fullShardGroup &&
+        value.seedRouteUUID == 0 && value.cutUUID != 0 && value.cutGeneration != 0 && value.sourceCutScope == ProdigyStatefulStoreSourceCutScope::fullShardGroup &&
         value.retainUntilMilliseconds != 0));
 }
 
@@ -6383,8 +6201,8 @@ static inline bool prodigyNametagSourceBaselineEnvelopeValid(const ProdigyNameta
 }
 
 // A bounded, live projection of one stateful member.  This deliberately
-// references the existing COUSIN and data-authority evidence rather than
-// creating an admission/claim record for an observation endpoint.
+// references existing seed and catch-up evidence rather than creating an
+// admission/claim record for an observation endpoint.
 class DeploymentIdentityStatefulMember {
 public:
   DeploymentIdentityStoreKind storeKind = DeploymentIdentityStoreKind::unknown;
@@ -6437,36 +6255,6 @@ static void serializeDeploymentIdentityStatefulMemberV4(S&& serializer, Deployme
   serializer.text1b(member.sourceCatchupWatermarkSHA256, 64);
 }
 
-// app6's persistent Truth mesh observation.  Each entry is emitted by the
-// existing Neuron/application report path after an authenticated reconnect;
-// it is intentionally not a credential or session claim.
-class DeploymentIdentityApp6TruthMeshReceipt {
-public:
-  uint128_t localClusterUUID = 0;
-  uint128_t remoteClusterUUID = 0;
-  uint128_t truthWriterContainerUUID = 0;
-  uint128_t sessionUUID = 0;
-  uint64_t commandGeneration = 0;
-  uint64_t reconnectGeneration = 0;
-  String lastSuccessfulRequestWatermarkSHA256;
-  uint128_t reverseCarrierUUID = 0;
-  bool healthy = false;
-  uint128_t localApplicationContainerUUID = 0;
-  uint128_t routeUUID = 0;
-  uint64_t routeGeneration = 0;
-  uint8_t observationVersion = 1;
-};
-
-template <typename S>
-static void serialize(S&& serializer, DeploymentIdentityApp6TruthMeshReceipt& receipt)
-{
-  serializer.value16b(receipt.localClusterUUID); serializer.value16b(receipt.remoteClusterUUID);
-  serializer.value16b(receipt.truthWriterContainerUUID); serializer.value16b(receipt.sessionUUID);
-  serializer.value8b(receipt.commandGeneration); serializer.value8b(receipt.reconnectGeneration);
-  serializer.text1b(receipt.lastSuccessfulRequestWatermarkSHA256, 64); serializer.value16b(receipt.reverseCarrierUUID);
-  serializer.value1b(receipt.healthy);
-}
-
 // Read-only, versioned observed deployment identity.  It is not a durable
 // admission receipt: it describes the current live or persisted authority
 // view, and a coordinator must not infer a launch or retirement authorization
@@ -6513,13 +6301,20 @@ public:
   // supported deployment observation while keeping a hostile pull bounded.
   Vector<DeploymentIdentityStatefulMember> statefulRuntimeCohort;
   bool statefulRuntimeCohortConverged = false;
-  Vector<DeploymentIdentityApp6TruthMeshReceipt> app6TruthMeshReceipts;
 };
+
+// Version 8 is v7 without the retired cross-cluster app6 Truth mesh receipt
+// container. Versions 3-7 keep that container's position and must carry it
+// empty (one zero count byte); a report with receipts fails to decode.
+inline constexpr uint32_t ProdigyDeploymentIdentityReportCurrentVersion = 8;
 
 // Supported versions are additive; consumers still enforce the minimum
 // version containing the fields on which their specific decision depends.
 static inline bool prodigyDeploymentIdentityReportVersionSupported(uint32_t version, uint32_t minimum = 1)
-{ return minimum >= 1 && minimum <= 7 && version >= minimum && version <= 7; }
+{
+  return minimum >= 1 && minimum <= ProdigyDeploymentIdentityReportCurrentVersion && version >= minimum &&
+      version <= ProdigyDeploymentIdentityReportCurrentVersion;
+}
 
 template <typename S>
 static void serialize(S&& serializer, DeploymentIdentityReport& report)
@@ -6564,14 +6359,15 @@ static void serialize(S&& serializer, DeploymentIdentityReport& report)
       if (report.version >= 7) nested.value16b(member.clientMeshAddress);
     });
     serializer.value1b(report.statefulRuntimeCohortConverged);
-    serializer.container(report.app6TruthMeshReceipts, 3, [&](auto& nested, DeploymentIdentityApp6TruthMeshReceipt& receipt) {
-      serialize(nested, receipt);
-      if (report.version >= 6) {
-        nested.value1b(receipt.observationVersion);
-        nested.value16b(receipt.localApplicationContainerUUID);
-        nested.value16b(receipt.routeUUID); nested.value8b(receipt.routeGeneration);
-      }
-    });
+    if (report.version < 8)
+    {
+      // Retired app6 Truth mesh receipts: canonical empty container only.
+      uint8_t retiredReceiptCount = 0;
+      serializer.value1b(retiredReceiptCount);
+      if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+        if (retiredReceiptCount != 0)
+          serializer.adapter().error(bitsery::ReaderError::InvalidData);
+    }
   }
 }
 
@@ -7897,14 +7693,14 @@ static inline bool wormholeTargetBindingsUnique(const Vector<Wormhole>& wormhole
   return true;
 }
 
-// Admission belongs to the revisioned runtime desired state, not the embedded,
-// unversioned deployment/application Wormhole wire layout.
+// The revisioned runtime desired state wraps the embedded, unversioned
+// deployment/application Wormhole wire layout. Version 1 always travels as
+// that legacy vector; only version 2 uses the envelope.
 struct SwitchboardWormholeDesiredState {
   static constexpr uint32_t version = 1;
   static constexpr uint32_t maximumWormholes = 1024;
   uint32_t protocolVersion = version;
   Vector<Wormhole> wormholes = {};
-  Vector<uint16_t> pairAdmissionTCPPorts = {};
   // Only a stateless predecessor being replaced uses the v2 envelope. Keep
   // the operation bound to the launch UUID even if its fragment is reused.
   uint128_t replacementSourceUUID = 0;
@@ -7918,8 +7714,16 @@ static void serialize(S&& serializer, SwitchboardWormholeDesiredState& state)
   serializer.value4b(state.protocolVersion);
   serializer.container(state.wormholes, SwitchboardWormholeDesiredState::maximumWormholes,
       [](auto& nested, Wormhole& wormhole) { nested.object(wormhole); });
-  serializer.container(state.pairAdmissionTCPPorts, SwitchboardWormholeDesiredState::maximumWormholes,
-      [](auto& nested, uint16_t& port) { nested.value2b(port); });
+  // Retired cross-cluster COUSIN pair-admission TCP ports. Writers emit the
+  // canonical empty container (one zero count byte); readers accept only it.
+  uint8_t retiredPairAdmissionPortCount = 0;
+  serializer.value1b(retiredPairAdmissionPortCount);
+  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+    if (retiredPairAdmissionPortCount != 0)
+    {
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
   if (state.protocolVersion == 2)
   {
     serializer.value16b(state.replacementSourceUUID);
@@ -7928,47 +7732,17 @@ static void serialize(S&& serializer, SwitchboardWormholeDesiredState& state)
   }
 }
 
-static inline bool prodigyWormholeRequiresPairAdmission(const SwitchboardWormholeDesiredState& state,
-                                                       uint16_t port, uint8_t protocol)
-{
-  if (protocol != IPPROTO_TCP || port == 0) return false;
-  for (uint16_t protectedPort : state.pairAdmissionTCPPorts)
-    if (protectedPort == port) return true;
-  return false;
-}
-
-static inline bool prodigyWormholeDesiredStateValid(const SwitchboardWormholeDesiredState& state,
-                                                   bool requireResolvedAddresses = true)
+static inline bool prodigyWormholeDesiredStateValid(const SwitchboardWormholeDesiredState& state)
 {
   const bool retiring = state.protocolVersion == 2;
   if ((retiring && (state.replacementSourceUUID == 0 || state.replacementTCPDrain == 0 ||
                     state.replacementWaiterDeploymentID == 0 || state.wormholes.empty() ||
-                    !state.pairAdmissionTCPPorts.empty() ||
                     std::none_of(state.wormholes.begin(), state.wormholes.end(),
                        [](const Wormhole& w) { return w.layer4 == IPPROTO_TCP; }))) ||
       (!retiring && (state.protocolVersion != SwitchboardWormholeDesiredState::version ||
                      state.replacementSourceUUID || state.replacementTCPDrain || state.replacementWaiterDeploymentID)) ||
-      ((retiring || !state.pairAdmissionTCPPorts.empty()) &&
-       state.wormholes.size() > SwitchboardWormholeDesiredState::maximumWormholes) ||
-      state.pairAdmissionTCPPorts.size() > state.wormholes.size() ||
+      (retiring && state.wormholes.size() > SwitchboardWormholeDesiredState::maximumWormholes) ||
       !wormholeTargetBindingsUnique(state.wormholes)) return false;
-  uint16_t previous = 0;
-  for (uint16_t port : state.pairAdmissionTCPPorts)
-  {
-    if (port == 0 || port <= previous) return false;
-    previous = port;
-    uint32_t matches = 0;
-    for (const Wormhole& wormhole : state.wormholes)
-    {
-      if (wormhole.containerPort != port) continue;
-      if (wormhole.layer4 != IPPROTO_TCP || wormhole.isQuic ||
-          (wormhole.externalAddress.isNull() ? requireResolvedAddresses : !wormhole.externalAddress.is6) ||
-          wormhole.externalPort == 0 || (!wormhole.deliveryAddress.isNull() &&
-          !wormhole.deliveryAddress.equals(wormhole.externalAddress))) return false;
-      ++matches;
-    }
-    if (matches != 1) return false;
-  }
   return true;
 }
 
@@ -7983,7 +7757,7 @@ static inline bool prodigyEncodeWormholeDesiredState(const SwitchboardWormholeDe
   if (!prodigyWormholeDesiredStateValid(state)) return false;
   auto copy = state;
   String body = {};
-  const bool legacy = state.pairAdmissionTCPPorts.empty() && state.protocolVersion == 1;
+  const bool legacy = state.protocolVersion == 1;
   if (legacy)
   {
     if (!BitseryEngine::serialize(body, copy.wormholes)) return false;
@@ -8014,7 +7788,9 @@ static inline bool prodigyDecodeWormholeDesiredState(const String& encoded, Swit
     const uint64_t bytes = encoded.size() - sizeof(prodigyWormholeDesiredMagic);
     if (!body.reserve(bytes)) return false;
     body.append(encoded.data() + sizeof(prodigyWormholeDesiredMagic), bytes);
-    if (!BitseryEngine::deserializeSafe(body, decoded) || (decoded.pairAdmissionTCPPorts.empty() && decoded.protocolVersion != 2)) return false;
+    // Version 1 inside the envelope only ever carried the retired COUSIN
+    // pair-admission ports, so the envelope is valid only for version 2.
+    if (!BitseryEngine::deserializeSafe(body, decoded) || decoded.protocolVersion != 2) return false;
   }
   else if (!BitseryEngine::deserializeSafe(encoded, decoded.wormholes)) return false;
   if (!prodigyWormholeDesiredStateValid(decoded)) return false;
@@ -10225,1040 +10001,6 @@ static inline bool prodigyMachineFragmentAssignmentsValid(
   return true;
 }
 
-constexpr uint32_t ProdigyCousinRouteMaximumRecords = 256;
-
-// Route UUID is the durable collection identity.  Store records in that
-// canonical order so a quorum never has two encodings for the same authority
-// set.  CousinRouteRecord validates the complete immutable route scope and its
-// operation-history invariants.
-static inline bool prodigyCousinRoutesValid(const Vector<CousinRouteRecord>& routes)
-{
-  if (routes.size() > ProdigyCousinRouteMaximumRecords) return false;
-  uint128_t previousRouteUUID = 0;
-  for (uint32_t index = 0; index < routes.size(); ++index)
-  {
-    if (!cousinRouteStructurallyValid(routes[index]) ||
-        !cousinRouteCurrentContract(routes[index]) ||
-        (index != 0 && routes[index].routeUUID <= previousRouteUUID))
-    {
-      return false;
-    }
-    if (!cousinRouteTerminal(routes[index]))
-      for (uint32_t other = 0; other < index; ++other)
-        if (!cousinRouteTerminal(routes[other]) &&
-            cousinRoutePeerRangeScopeMatches(routes[other], routes[index])) return false;
-    previousRouteUUID = routes[index].routeUUID;
-  }
-  return true;
-}
-
-static inline bool prodigyCousinRoutesValid(const Vector<CousinRouteRecord>& routes,
-                                            uint128_t localClusterUUID)
-{
-  if (prodigyCousinRoutesValid(routes) == false) return false;
-  // Legacy and not-yet-configured Brains may restore an authority package
-  // before they have a local cluster identity. An empty route set has no
-  // cluster binding to validate; any materialized route still fails closed.
-  if (routes.empty()) return true;
-  if (localClusterUUID == 0) return false;
-  for (const CousinRouteRecord& route : routes)
-    if (route.sourceClusterUUID != localClusterUUID && route.destinationClusterUUID != localClusterUUID)
-      return false;
-  return true;
-}
-
-static inline bool prodigyCousinRoutesEqual(const Vector<CousinRouteRecord>& lhs,
-                                            const Vector<CousinRouteRecord>& rhs)
-{
-  if (lhs.size() != rhs.size()) return false;
-  for (uint32_t index = 0; index < lhs.size(); ++index)
-  {
-    String left = {}, right = {};
-    CousinRouteRecord leftCopy = lhs[index], rightCopy = rhs[index];
-    BitseryEngine::serialize(left, leftCopy);
-    BitseryEngine::serialize(right, rightCopy);
-    if (left != right) return false;
-  }
-  return true;
-}
-
-enum class CrossClusterMasqueGatewayState : uint8_t { active = 1, withdrawn = 2 };
-enum class CrossClusterMasqueGatewayRole : uint8_t { listener = 1, connector = 2 };
-enum class CrossClusterGatewayTransport : uint8_t { masqueQuic = 1, ipv6InIpv6 = 2 };
-
-static inline IPPrefix prodigyContainerDatacenterSitePrefix(uint8_t datacenterFragment)
-{
-  IPPrefix prefix = {};
-  static constexpr uint8_t containerNetworkPrefix[11] = CONTAINER_NETWORK_SUBNET6;
-  std::memcpy(prefix.network.v6, containerNetworkPrefix, sizeof(containerNetworkPrefix));
-  prefix.network.v6[11] = datacenterFragment;
-  prefix.network.is6 = true;
-  prefix.cidr = 96;
-  return prefix;
-}
-
-static inline bool prodigyContainerDatacenterSitePrefixValid(const IPPrefix& prefix, uint8_t datacenterFragment)
-{
-  return datacenterFragment != 0 && prefix.network.is6 && prefix.cidr == 96 &&
-      prefix.equals(prefix.canonicalized()) && prefix.equals(prodigyContainerDatacenterSitePrefix(datacenterFragment));
-}
-
-class CrossClusterMasqueGatewayAuthority {
-public:
-  static constexpr uint32_t version = 4;
-  static constexpr uint32_t ipv6InIpv6Version = 5;
-  static constexpr uint32_t delegatedIPv6Version = 6;
-  static constexpr uint32_t cloudWorkerProjectionVersion = 7;
-  uint32_t protocolVersion = version;
-  uint128_t pairUUID = 0, pairOperationUUID = 0;
-  uint128_t localClusterUUID = 0, peerClusterUUID = 0;
-  uint128_t localMachineUUID = 0, peerMachineUUID = 0;
-  uint8_t localDatacenterFragment = 0, peerDatacenterFragment = 0;
-  IPPrefix localSitePrefix = {}, peerSitePrefix = {};
-  String artifactSHA256, localIdentitySHA256, peerIdentitySHA256, peerTrustSHA256;
-  uint64_t artifactBytes = 0, generation = 0, pairAuthorityGeneration = 0, keyGeneration = 0;
-  IPAddress listenerPublicUDPEndpoint = {};
-  uint16_t listenerPublicUDPPort = 0;
-  // Mothership-derived private BGP tuple.  None of these are CLI-selected:
-  // the /127 is deterministic for the enrolled pair/slot and the credential
-  // reference is minted by the credential owner for this key generation.
-  // gatewaySlot identifies the durable local host slot; tunnelSlot identifies
-  // one path within a site pair.  A host can therefore carry one authority to
-  // each remote site without sharing a BGP interface.
-  uint8_t tunnelSlot = 0;
-  String privateTunnelInterface;
-  IPAddress privateTunnelLocalIPv6 = {}, privateTunnelPeerIPv6 = {};
-  uint16_t privateLocalASN = 0, privatePeerASN = 0;
-  uint32_t privateLocalBGPID = 0, privatePeerBGPID = 0;
-  String privateSessionCredentialSHA256;
-  CrossClusterMasqueGatewayRole localRole = CrossClusterMasqueGatewayRole::listener;
-  CrossClusterMasqueGatewayState state = CrossClusterMasqueGatewayState::active;
-  uint8_t gatewaySlot = 0;
-  uint8_t runtimeFragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
-  // Native public-carrier identity is registry-derived, never CLI-selected.
-  CrossClusterGatewayTransport transport = CrossClusterGatewayTransport::masqueQuic;
-  IPPrefix localPublicPrefix = {}, peerPublicPrefix = {};
-  IPAddress localPublicEndpoint = {}, peerPublicEndpoint = {};
-  // Delegated sites use their registered relay and link-local Ethernet router.
-  uint128_t publicRelayUUID = 0;
-  IPAddress siteRouterLinkLocalIPv6 = {};
-  uint64_t localCloudWorkerAuthorityGeneration = 0, peerCloudWorkerAuthorityGeneration = 0;
-  Vector<ProdigyClusterPairCloudWorker> localCloudWorkers, peerCloudWorkers;
-};
-template <typename S> static void serialize(S&& s, CrossClusterMasqueGatewayAuthority& r) {
-  s.value4b(r.protocolVersion); s.value16b(r.pairUUID); s.value16b(r.pairOperationUUID); s.value16b(r.localClusterUUID); s.value16b(r.peerClusterUUID); s.value16b(r.localMachineUUID); s.value16b(r.peerMachineUUID);
-  s.value1b(r.localDatacenterFragment); s.value1b(r.peerDatacenterFragment); s.object(r.localSitePrefix); s.object(r.peerSitePrefix); s.text1b(r.artifactSHA256, 64); s.value8b(r.artifactBytes); s.object(r.listenerPublicUDPEndpoint); s.value2b(r.listenerPublicUDPPort); s.value1b(r.tunnelSlot); s.text1b(r.privateTunnelInterface, 15); s.object(r.privateTunnelLocalIPv6); s.object(r.privateTunnelPeerIPv6); s.value2b(r.privateLocalASN); s.value2b(r.privatePeerASN); s.value4b(r.privateLocalBGPID); s.value4b(r.privatePeerBGPID); s.text1b(r.privateSessionCredentialSHA256, 64); s.text1b(r.localIdentitySHA256, 64); s.text1b(r.peerIdentitySHA256, 64); s.text1b(r.peerTrustSHA256, 64); s.value8b(r.generation); s.value8b(r.pairAuthorityGeneration); s.value8b(r.keyGeneration); s.value1b(r.localRole); s.value1b(r.state);
-  // Version three append: old records cannot silently acquire a host slot.
-  s.value1b(r.gatewaySlot);
-  if (r.protocolVersion >= 4) s.value1b(r.runtimeFragment);
-  if (r.protocolVersion >= CrossClusterMasqueGatewayAuthority::ipv6InIpv6Version) {
-    s.value1b(r.transport); s.object(r.localPublicPrefix); s.object(r.peerPublicPrefix);
-    s.object(r.localPublicEndpoint); s.object(r.peerPublicEndpoint);
-    if (r.protocolVersion >= CrossClusterMasqueGatewayAuthority::delegatedIPv6Version) {
-      s.value16b(r.publicRelayUUID); s.object(r.siteRouterLinkLocalIPv6);
-    }
-    if (r.protocolVersion >= CrossClusterMasqueGatewayAuthority::cloudWorkerProjectionVersion) {
-      s.value8b(r.localCloudWorkerAuthorityGeneration); s.value8b(r.peerCloudWorkerAuthorityGeneration);
-      s.container(r.localCloudWorkers, ProdigyClusterPairEnrollmentOperationMaximumEndpoints, [](auto& n, ProdigyClusterPairCloudWorker& v) { n.object(v); });
-      s.container(r.peerCloudWorkers, ProdigyClusterPairEnrollmentOperationMaximumEndpoints, [](auto& n, ProdigyClusterPairCloudWorker& v) { n.object(v); });
-    }
-  }
-}
-
-enum class ProdigyCrossClusterPathFaultDirection : uint8_t { localToPeer = 1, peerToLocal = 2 };
-enum class ProdigyCrossClusterPathFaultGatewayLifecyclePhase : uint8_t { prepared = 1, suspended = 2, restored = 3, restoreNeeded = 4 };
-class ProdigyCrossClusterPathFaultRequest { public: static constexpr uint32_t version = 1; static constexpr uint32_t leaseVersion = 2; uint32_t protocolVersion = version; uint128_t operationUUID = 0; CrossClusterMasqueGatewayAuthority authority; ProdigyCrossClusterPathFaultDirection direction = ProdigyCrossClusterPathFaultDirection::localToPeer; ProdigyPairPrivateBGPSecretScope scope; String flowIdentity; uint64_t expiresAtMilliseconds = 0; };
-template <typename S> static void serialize(S&& s, ProdigyCrossClusterPathFaultRequest& value) { s.value4b(value.protocolVersion); s.value16b(value.operationUUID); s.object(value.authority); s.value1b(value.direction); s.object(value.scope); s.text1b(value.flowIdentity, 256); if (value.protocolVersion >= ProdigyCrossClusterPathFaultRequest::leaseVersion) s.value8b(value.expiresAtMilliseconds); }
-class ProdigyCrossClusterPathFaultGatewayLifecycleRecord { public: static constexpr uint32_t version = 1; uint32_t protocolVersion = version; ProdigyCrossClusterPathFaultRequest request; SystemContainerRuntimePlan admittedPlan; uint128_t retiringContainerUUID = 0; uint128_t replacementContainerUUID = 0; uint64_t admittedLaunchGeneration = 0; ProdigyCrossClusterPathFaultGatewayLifecyclePhase phase = ProdigyCrossClusterPathFaultGatewayLifecyclePhase::prepared; };
-template <typename S> static void serialize(S&& s, ProdigyCrossClusterPathFaultGatewayLifecycleRecord& value) { s.value4b(value.protocolVersion); s.object(value.request); s.object(value.admittedPlan); s.value16b(value.retiringContainerUUID); s.value16b(value.replacementContainerUUID); s.value8b(value.admittedLaunchGeneration); s.value1b(value.phase); }
-
-// Ephemeral readiness is carried independently of the durable gateway
-// authority.  It lives with the authority schema because Brain and Neuron
-// both retain the same receipt, while route helpers merely consume it.
-class ProdigyCrossClusterMasqueGatewayReadiness {
-public:
-  uint128_t pairUUID = 0;
-  uint128_t localClusterUUID = 0;
-  uint128_t localMachineUUID = 0;
-  uint64_t keyEpoch = 0;
-  uint64_t authorityGeneration = 0;
-  uint64_t gatewayGeneration = 0;
-  bool authenticatedMasqueQUICReady = false;
-};
-
-template <typename S> static void serialize(S&& s, ProdigyCrossClusterMasqueGatewayReadiness& r) {
-  s.value16b(r.pairUUID); s.value16b(r.localClusterUUID); s.value16b(r.localMachineUUID);
-  s.value8b(r.keyEpoch); s.value8b(r.authorityGeneration); s.value8b(r.gatewayGeneration);
-  s.value1b(r.authenticatedMasqueQUICReady);
-}
-
-static inline bool prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(const CrossClusterMasqueGatewayAuthority& a)
-{
-  const bool legacyMasque = a.protocolVersion == CrossClusterMasqueGatewayAuthority::version;
-  const bool delegated = (a.protocolVersion == CrossClusterMasqueGatewayAuthority::delegatedIPv6Version ||
-      a.protocolVersion == CrossClusterMasqueGatewayAuthority::cloudWorkerProjectionVersion) && a.publicRelayUUID != 0;
-  const bool cloudWorkers = a.protocolVersion == CrossClusterMasqueGatewayAuthority::cloudWorkerProjectionVersion;
-  if ((!delegated && a.publicRelayUUID) || (a.protocolVersion == CrossClusterMasqueGatewayAuthority::delegatedIPv6Version && !delegated) ||
-      (delegated ? (!a.siteRouterLinkLocalIPv6.is6 || a.siteRouterLinkLocalIPv6.v6[0] != 0xfe ||
-                    (a.siteRouterLinkLocalIPv6.v6[1] & 0xc0) != 0x80) : !a.siteRouterLinkLocalIPv6.isNull())) return false;
-  const bool nativeIPv6 = (a.protocolVersion == CrossClusterMasqueGatewayAuthority::ipv6InIpv6Version || delegated || cloudWorkers) &&
-      a.transport == CrossClusterGatewayTransport::ipv6InIpv6 &&
-      a.localPublicPrefix.network.is6 && a.peerPublicPrefix.network.is6 &&
-      a.localPublicPrefix.cidr > 0 && a.localPublicPrefix.cidr <= 128 &&
-      a.peerPublicPrefix.cidr > 0 && a.peerPublicPrefix.cidr <= 128 &&
-      a.localPublicPrefix.equals(a.localPublicPrefix.canonicalized()) &&
-      a.peerPublicPrefix.equals(a.peerPublicPrefix.canonicalized()) &&
-      a.localPublicEndpoint.is6 && a.peerPublicEndpoint.is6 &&
-      !a.localPublicEndpoint.isNull() && !a.peerPublicEndpoint.isNull() &&
-      !a.localPublicEndpoint.equals(a.peerPublicEndpoint) &&
-      a.localPublicPrefix.containsAddress(a.localPublicEndpoint) &&
-      a.peerPublicPrefix.containsAddress(a.peerPublicEndpoint);
-  const bool masqueTransport = legacyMasque && a.transport == CrossClusterGatewayTransport::masqueQuic &&
-      !a.listenerPublicUDPEndpoint.isNull() && a.listenerPublicUDPPort != 0;
-  const bool carrierIdentity = masqueTransport ?
-      (prodigyIsSHA256HexDigest(a.localIdentitySHA256) && prodigyIsSHA256HexDigest(a.peerIdentitySHA256) && prodigyIsSHA256HexDigest(a.peerTrustSHA256)) :
-      (a.localIdentitySHA256.empty() && a.peerIdentitySHA256.empty() && a.peerTrustSHA256.empty());
-  const bool workerScope = !cloudWorkers ? (a.localCloudWorkerAuthorityGeneration == 0 && a.peerCloudWorkerAuthorityGeneration == 0 && a.localCloudWorkers.empty() && a.peerCloudWorkers.empty()) :
-      (a.localCloudWorkerAuthorityGeneration && a.peerCloudWorkerAuthorityGeneration &&
-       (!a.localCloudWorkers.empty() ? prodigyClusterPairCloudWorkersValid(a.localCloudWorkers, a.localDatacenterFragment) : delegated) &&
-       (!a.peerCloudWorkers.empty() ? prodigyClusterPairCloudWorkersValid(a.peerCloudWorkers, a.peerDatacenterFragment) : true) &&
-       (!a.localCloudWorkers.empty() || !a.peerCloudWorkers.empty()));
-  return (legacyMasque || nativeIPv6) && workerScope && a.pairUUID != 0 && a.pairOperationUUID != 0 &&
-      a.localClusterUUID != 0 && a.peerClusterUUID != 0 && a.localClusterUUID != a.peerClusterUUID &&
-      a.localMachineUUID != 0 && a.peerMachineUUID != 0 && a.localMachineUUID != a.peerMachineUUID &&
-      a.localDatacenterFragment != 0 && a.peerDatacenterFragment != 0 && a.localDatacenterFragment != a.peerDatacenterFragment &&
-      prodigyContainerDatacenterSitePrefixValid(a.localSitePrefix, a.localDatacenterFragment) &&
-      prodigyContainerDatacenterSitePrefixValid(a.peerSitePrefix, a.peerDatacenterFragment) && !a.localSitePrefix.equals(a.peerSitePrefix) &&
-      prodigyIsSHA256HexDigest(a.artifactSHA256) && a.artifactBytes != 0 && (masqueTransport || nativeIPv6) &&
-      a.tunnelSlot < 3 && a.gatewaySlot < 3 && prodigyCrossClusterMasqueGatewayRuntimeFragmentValid(a.runtimeFragment) &&
-      a.privateTunnelInterface.size() != 0 && a.privateTunnelInterface.size() <= 15 &&
-      a.privateTunnelLocalIPv6.is6 && a.privateTunnelPeerIPv6.is6 && !a.privateTunnelLocalIPv6.isNull() && !a.privateTunnelPeerIPv6.isNull() && !a.privateTunnelLocalIPv6.equals(a.privateTunnelPeerIPv6) &&
-      a.privateLocalASN != 0 && a.privatePeerASN != 0 && a.privateLocalBGPID != 0 && a.privatePeerBGPID != 0 && prodigyIsSHA256HexDigest(a.privateSessionCredentialSHA256) &&
-      carrierIdentity && a.generation != 0 && a.pairAuthorityGeneration != 0 && a.keyGeneration != 0 &&
-      (a.localRole == CrossClusterMasqueGatewayRole::listener || a.localRole == CrossClusterMasqueGatewayRole::connector) &&
-      (a.state == CrossClusterMasqueGatewayState::active || a.state == CrossClusterMasqueGatewayState::withdrawn);
-}
-
-// Derive the non-secret private BGP tuple from the immutable pair and selected
-// host identities. Registry owns credential minting; Brain and Neuron use this
-// same derivation only to reject an authority that claims a peer replacement
-// without the tuple that follows from that peer.
-static inline bool prodigyDeriveCrossClusterMasquePrivateBGPTuple(
-    CrossClusterMasqueGatewayAuthority& authority)
-{
-  if (authority.pairUUID == 0 || authority.localMachineUUID == 0 || authority.peerMachineUUID == 0 ||
-      authority.localMachineUUID == authority.peerMachineUUID || authority.keyGeneration == 0 ||
-      authority.gatewaySlot >= 3 || authority.tunnelSlot >= 3) return false;
-  const uint128_t orderedLow = std::min(authority.localMachineUUID, authority.peerMachineUUID);
-  const uint128_t orderedHigh = std::max(authority.localMachineUUID, authority.peerMachineUUID);
-  String interfaceScope = {}, interfaceHash = {}, slot = {};
-  interfaceScope.assignItoh(authority.pairUUID); interfaceScope.append("/"_ctv);
-  slot.assignItoa(authority.tunnelSlot); interfaceScope.append(slot);
-  if (!prodigyComputeSHA256Hex(interfaceScope, interfaceHash)) return false;
-  // Pair-scoped and reciprocal. The full scope is hashed because a Linux
-  // interface name has a 15-byte limit; topology validation rejects any
-  // collision for a host which carries two pair-distinct paths.
-  authority.privateTunnelInterface.assign("mtbgp"_ctv);
-  authority.privateTunnelInterface.append(interfaceHash.substr(0, 10, Copy::no));
-  // fd5a:4d53 is reserved for authenticated MASQUE site links; a /127 is
-  // selected from the pair UUID and tunnelSlot. gatewaySlot identifies the
-  // durable local host while tunnelSlot identifies its path.
-  IPAddress first = {}, second = {};
-  first.is6 = second.is6 = true;
-  const uint64_t pair = uint64_t(authority.pairUUID);
-  first.v6[0] = second.v6[0] = 0xfd; first.v6[1] = second.v6[1] = 0x5a;
-  first.v6[2] = second.v6[2] = 0x4d; first.v6[3] = second.v6[3] = 0x53;
-  for (uint32_t i = 0; i < 8; ++i) first.v6[4 + i] = second.v6[4 + i] = uint8_t(pair >> ((7 - i) * 8));
-  first.v6[12] = second.v6[12] = authority.tunnelSlot;
-  first.v6[15] = 0; second.v6[15] = 1;
-  const bool localFirst = authority.localMachineUUID < authority.peerMachineUUID;
-  authority.privateTunnelLocalIPv6 = localFirst ? first : second;
-  authority.privateTunnelPeerIPv6 = localFirst ? second : first;
-  const uint16_t lowASN = uint16_t(42000 + (uint64_t(orderedLow) % 20000));
-  const uint16_t highASN = uint16_t(42000 + (uint64_t(orderedHigh) % 20000));
-  authority.privateLocalASN = localFirst ? lowASN : highASN;
-  authority.privatePeerASN = localFirst ? highASN : lowASN;
-  authority.privateLocalBGPID = uint32_t(uint64_t(authority.localMachineUUID)) | 1u;
-  authority.privatePeerBGPID = uint32_t(uint64_t(authority.peerMachineUUID)) | 1u;
-  // Credential material is deliberately not derivable from public IDs.
-  authority.privateSessionCredentialSHA256.clear();
-  return true;
-}
-
-static inline bool prodigyCrossClusterMasqueGatewayPrivateBGPTupleMatches(
-    const CrossClusterMasqueGatewayAuthority& authority)
-{
-  auto expected = authority;
-  if (!prodigyDeriveCrossClusterMasquePrivateBGPTuple(expected)) return false;
-  return authority.privateTunnelInterface == expected.privateTunnelInterface &&
-      authority.privateTunnelLocalIPv6.equals(expected.privateTunnelLocalIPv6) &&
-      authority.privateTunnelPeerIPv6.equals(expected.privateTunnelPeerIPv6) &&
-      authority.privateLocalASN == expected.privateLocalASN &&
-      authority.privatePeerASN == expected.privatePeerASN &&
-      authority.privateLocalBGPID == expected.privateLocalBGPID &&
-      authority.privatePeerBGPID == expected.privatePeerBGPID;
-}
-
-// The selected Neuron binds these launch-only fields directly from its current
-// committed authority after admitting the typed system-container plan. They do
-// not accept caller-rendered identity strings.
-static inline bool prodigyBindCrossClusterMasqueGatewayRuntimePlanAuthority(
-    SystemContainerRuntimePlan& plan, const CrossClusterMasqueGatewayAuthority& authority)
-{
-  if (plan.kind != SystemContainerKind::crossClusterMasqueGateway ||
-      !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority) ||
-      authority.state != CrossClusterMasqueGatewayState::active)
-  {
-    return false;
-  }
-  plan.gatewayPairUUID = authority.pairUUID;
-  plan.gatewayLocalClusterUUID = authority.localClusterUUID;
-  plan.gatewayLocalMachineUUID = authority.localMachineUUID;
-  plan.gatewayKeyEpoch = authority.keyGeneration;
-  plan.gatewayAuthorityGeneration = authority.pairAuthorityGeneration;
-  plan.gatewayGeneration = authority.generation;
-  plan.gatewayTunnelInterface.assign(authority.privateTunnelInterface);
-  return true;
-}
-
-static inline bool prodigyCrossClusterMasqueGatewayRuntimePlanAuthorityConfigured(
-    const SystemContainerRuntimePlan& plan)
-{
-  return plan.kind == SystemContainerKind::crossClusterMasqueGateway &&
-      plan.gatewayPairUUID != 0 && plan.gatewayLocalClusterUUID != 0 &&
-      plan.gatewayLocalMachineUUID != 0 && plan.gatewayKeyEpoch != 0 &&
-      plan.gatewayAuthorityGeneration != 0 && plan.gatewayGeneration != 0 &&
-      plan.gatewayTunnelInterface.size() != 0 && plan.gatewayTunnelInterface.size() <= 15;
-}
-
-// Render numeric plan references only at the exec boundary. This keeps the
-// fields bounded. Rust's u128::from_str_radix(value, 16) consumes digits, not
-// the 0x-prefixed spelling used by Mothership's public CLI.
-static inline bool prodigyAppendCrossClusterMasqueGatewayAuthorityEnvironment(
-    const SystemContainerRuntimePlan& plan, Vector<String>& environment)
-{
-  if (!prodigyCrossClusterMasqueGatewayRuntimePlanAuthorityConfigured(plan)) return false;
-  auto append = [&environment](StringType auto&& key, const String& value) {
-    String assignment = {};
-    assignment.assign(key);
-    assignment.append(value);
-    environment.push_back(std::move(assignment));
-  };
-  String pairUUID = {}, localClusterUUID = {}, localMachineUUID = {};
-  String keyEpoch = {}, authorityGeneration = {}, gatewayGeneration = {};
-  pairUUID.assignItoh(plan.gatewayPairUUID);
-  localClusterUUID.assignItoh(plan.gatewayLocalClusterUUID);
-  localMachineUUID.assignItoh(plan.gatewayLocalMachineUUID);
-  keyEpoch.assignItoa(plan.gatewayKeyEpoch);
-  authorityGeneration.assignItoa(plan.gatewayAuthorityGeneration);
-  gatewayGeneration.assignItoa(plan.gatewayGeneration);
-  append("PRODIGY_MASQUE_PAIR_UUID="_ctv, pairUUID.substr(2, pairUUID.size() - 2, Copy::no));
-  append("PRODIGY_MASQUE_LOCAL_CLUSTER_UUID="_ctv, localClusterUUID.substr(2, localClusterUUID.size() - 2, Copy::no));
-  append("PRODIGY_MASQUE_LOCAL_MACHINE_UUID="_ctv, localMachineUUID.substr(2, localMachineUUID.size() - 2, Copy::no));
-  append("PRODIGY_MASQUE_KEY_EPOCH="_ctv, keyEpoch);
-  append("PRODIGY_MASQUE_AUTHORITY_GENERATION="_ctv, authorityGeneration);
-  append("PRODIGY_MASQUE_GATEWAY_GENERATION="_ctv, gatewayGeneration);
-  append("PRODIGY_MASQUE_TUN_INTERFACE="_ctv, plan.gatewayTunnelInterface);
-  return true;
-}
-static inline bool prodigyCrossClusterMasqueGatewayAuthorityScopeMatches(
-    const CrossClusterMasqueGatewayAuthority& a,
-    const CrossClusterMasqueGatewayAuthority& b,
-    bool allowCredentialRotation = false)
-{
-  return a.pairUUID == b.pairUUID && a.pairOperationUUID == b.pairOperationUUID &&
-      a.localClusterUUID == b.localClusterUUID && a.peerClusterUUID == b.peerClusterUUID &&
-      a.localMachineUUID == b.localMachineUUID && a.peerMachineUUID == b.peerMachineUUID &&
-      a.localDatacenterFragment == b.localDatacenterFragment &&
-      a.peerDatacenterFragment == b.peerDatacenterFragment &&
-      a.localSitePrefix.equals(b.localSitePrefix) && a.peerSitePrefix.equals(b.peerSitePrefix) &&
-      a.localCloudWorkerAuthorityGeneration == b.localCloudWorkerAuthorityGeneration &&
-      a.peerCloudWorkerAuthorityGeneration == b.peerCloudWorkerAuthorityGeneration &&
-      prodigyClusterPairCloudWorkersEqual(a.localCloudWorkers, b.localCloudWorkers) &&
-      prodigyClusterPairCloudWorkersEqual(a.peerCloudWorkers, b.peerCloudWorkers) &&
-      a.tunnelSlot == b.tunnelSlot && a.gatewaySlot == b.gatewaySlot && a.privateTunnelInterface == b.privateTunnelInterface &&
-      a.privateTunnelLocalIPv6.equals(b.privateTunnelLocalIPv6) && a.privateTunnelPeerIPv6.equals(b.privateTunnelPeerIPv6) &&
-      a.privateLocalASN == b.privateLocalASN && a.privatePeerASN == b.privatePeerASN &&
-      a.privateLocalBGPID == b.privateLocalBGPID && a.privatePeerBGPID == b.privatePeerBGPID &&
-      (allowCredentialRotation || a.privateSessionCredentialSHA256 == b.privateSessionCredentialSHA256) &&
-      a.localRole == b.localRole;
-}
-static inline bool prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(
-    const CrossClusterMasqueGatewayAuthority& previous,
-    const CrossClusterMasqueGatewayAuthority& next)
-{
-  const bool reactivation = previous.state == CrossClusterMasqueGatewayState::withdrawn &&
-      next.state == CrossClusterMasqueGatewayState::active;
-  const bool peerReplacement = reactivation && previous.peerMachineUUID != next.peerMachineUUID &&
-      previous.pairUUID == next.pairUUID && previous.pairOperationUUID == next.pairOperationUUID &&
-      previous.localClusterUUID == next.localClusterUUID && previous.peerClusterUUID == next.peerClusterUUID &&
-      previous.localMachineUUID == next.localMachineUUID &&
-      previous.localDatacenterFragment == next.localDatacenterFragment &&
-      previous.peerDatacenterFragment == next.peerDatacenterFragment &&
-      previous.localSitePrefix.equals(next.localSitePrefix) && previous.peerSitePrefix.equals(next.peerSitePrefix) &&
-      previous.tunnelSlot == next.tunnelSlot && previous.gatewaySlot == next.gatewaySlot &&
-      previous.localRole == next.localRole &&
-      previous.pairAuthorityGeneration == next.pairAuthorityGeneration &&
-      previous.keyGeneration == next.keyGeneration &&
-      previous.privateSessionCredentialSHA256 != next.privateSessionCredentialSHA256 &&
-      prodigyCrossClusterMasqueGatewayPrivateBGPTupleMatches(next);
-  if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(previous) ||
-      !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(next) ||
-      (!prodigyCrossClusterMasqueGatewayAuthorityScopeMatches(previous, next, reactivation) && !peerReplacement) ||
-      (previous.state != CrossClusterMasqueGatewayState::active && !reactivation) ||
-      next.generation <= previous.generation ||
-      next.pairAuthorityGeneration < previous.pairAuthorityGeneration ||
-      next.keyGeneration < previous.keyGeneration)
-  {
-    return false;
-  }
-  return next.state == CrossClusterMasqueGatewayState::active ||
-      next.state == CrossClusterMasqueGatewayState::withdrawn;
-}
-static inline bool prodigyCrossClusterMasqueGatewayAuthoritiesValid(const Vector<CrossClusterMasqueGatewayAuthority>& records, uint128_t localClusterUUID)
-{
-  if (records.size() > ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords) return false;
-  uint128_t previousPair = 0, previousMachine = 0;
-  for (uint32_t i = 0; i < records.size(); ++i) {
-    const auto& r = records[i];
-    if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(r) || (localClusterUUID != 0 && r.localClusterUUID != localClusterUUID) ||
-        (i != 0 && (r.pairUUID < previousPair || (r.pairUUID == previousPair && r.localMachineUUID <= previousMachine)))) return false;
-    previousPair = r.pairUUID; previousMachine = r.localMachineUUID;
-    // Withdrawal tombstones retain their exact generation and pair history,
-    // but no longer claim one of the two live gateway slots.  Brain keeps the
-    // process slot fenced until authenticated inventory or the terminal kill
-    // acknowledgement proves that the withdrawn runtime is absent.
-    if (r.state != CrossClusterMasqueGatewayState::active) continue;
-    uint32_t machineAuthorities = 0;
-    for (uint32_t other = 0; other < records.size(); ++other) {
-      if (other == i) continue;
-      const auto& candidate = records[other];
-      if (candidate.localMachineUUID != r.localMachineUUID ||
-          candidate.state != CrossClusterMasqueGatewayState::active) continue;
-      if (candidate.pairUUID == r.pairUUID || candidate.privateTunnelInterface == r.privateTunnelInterface) return false;
-      ++machineAuthorities;
-    }
-    if (machineAuthorities >= 2) return false;
-  }
-  return true;
-}
-static inline bool prodigyCrossClusterMasqueGatewayAuthoritiesEqual(const Vector<CrossClusterMasqueGatewayAuthority>& lhs, const Vector<CrossClusterMasqueGatewayAuthority>& rhs)
-{
-  if (lhs.size() != rhs.size()) return false;
-  for (uint32_t i = 0; i < lhs.size(); ++i) { String a, b; auto ac = lhs[i], bc = rhs[i]; BitseryEngine::serialize(a, ac); BitseryEngine::serialize(b, bc); if (a != b) return false; }
-  return true;
-}
-
-// The durable ledger is sorted by pair UUID and retains withdrawal
-// tombstones. Ranking the supplied set keeps an existing process on its
-// reserved fragment while a withdrawn runtime is still terminally fenced.
-// Brain supplies its machine-local effective set after that fence; the raw
-// durable ledger deliberately does not reclaim or renumber a slot by itself.
-static inline uint8_t prodigyCrossClusterMasqueGatewayRuntimeFragment(
-    const Vector<CrossClusterMasqueGatewayAuthority>& records,
-    uint128_t pairUUID,
-    uint128_t localMachineUUID)
-{
-  if (pairUUID == 0 || localMachineUUID == 0) return 0;
-  uint8_t rank = 0;
-  bool found = false;
-  for (const auto& record : records)
-  {
-    if (record.localMachineUUID != localMachineUUID) continue;
-    if (record.pairUUID == pairUUID) found = true;
-    else if (record.pairUUID < pairUUID) ++rank;
-  }
-  if (!found || rank > 1) return 0;
-  return rank == 0 ? prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst :
-      prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond;
-}
-
-static inline SystemContainerEgressPolicy prodigyCrossClusterMasqueGatewayEgressPolicy(
-    const CrossClusterMasqueGatewayAuthority& authority)
-{
-  SystemContainerEgressPolicy policy = {};
-  policy.port = authority.listenerPublicUDPPort;
-  policy.protocol = IPPROTO_UDP;
-  policy.peerIsIPv6 = authority.listenerPublicUDPEndpoint.is6;
-  policy.allowIngressFromPeer =
-      authority.localRole == CrossClusterMasqueGatewayRole::listener;
-  if (policy.peerIsIPv6)
-    std::memcpy(policy.address6, authority.listenerPublicUDPEndpoint.v6,
-                sizeof(policy.address6));
-  else
-    policy.address4 = ntohl(authority.listenerPublicUDPEndpoint.v4);
-  return policy;
-}
-
-// The public listener is an ordinary single-target UDP portal.  Its only
-// authority is the current, registry-validated listener endpoint.
-static inline bool prodigyCrossClusterMasqueGatewayWormholes(
-    const CrossClusterMasqueGatewayAuthority& authority, Vector<Wormhole>& result)
-{
-  result.clear();
-  if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority) ||
-      authority.state != CrossClusterMasqueGatewayState::active) return false;
-  if (authority.localRole == CrossClusterMasqueGatewayRole::connector) return true;
-  Wormhole endpoint = {};
-  endpoint.externalAddress = authority.listenerPublicUDPEndpoint;
-  endpoint.externalPort = authority.listenerPublicUDPPort;
-  endpoint.containerPort = authority.listenerPublicUDPPort;
-  endpoint.layer4 = IPPROTO_UDP;
-  endpoint.isQuic = false; // Route by tuple, not by the application QUIC CID.
-  result.push_back(std::move(endpoint));
-  return true;
-}
-
-static inline bool prodigyCrossClusterMasqueGatewayWormholesMatch(
-    const CrossClusterMasqueGatewayAuthority& authority, const Vector<Wormhole>& actual)
-{
-  Vector<Wormhole> expected = {};
-  String expectedBytes = {}, actualBytes = {};
-  auto copy = actual;
-  return prodigyCrossClusterMasqueGatewayWormholes(authority, expected) &&
-      BitseryEngine::serialize(expectedBytes, expected) &&
-      BitseryEngine::serialize(actualBytes, copy) && expectedBytes == actualBytes;
-}
-
-static inline bool prodigyCrossClusterMasqueGatewayWhiteholesValid(
-    const CrossClusterMasqueGatewayAuthority& authority, const Vector<Whitehole>& whiteholes)
-{
-  if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority) ||
-      authority.state != CrossClusterMasqueGatewayState::active) return false;
-  if (authority.localRole == CrossClusterMasqueGatewayRole::listener) return whiteholes.empty();
-  if (whiteholes.size() != 1 || !resolvedWhiteholesValid(whiteholes)) return false;
-  const Whitehole& source = whiteholes[0];
-  return source.transport == ExternalAddressTransport::quic &&
-      source.source == ExternalAddressSource::hostPublicAddress &&
-      source.address.is6 == authority.listenerPublicUDPEndpoint.is6;
-}
-
-// This is a Brain-to-selected-Neuron control projection, not another durable
-// ledger.  The empty snapshot is deliberately valid so a removed/stale record
-// withdraws the local /96 rather than surviving a control reconnect.
-//
-// A commissioned Switchboard gateway may originate its site's public prefix
-// once TCX can reach the enrolled machines through the ordinary overlay.
-class ProdigyPublicIPv6EndpointOwnerRoute {
-public:
-  uint128_t pairUUID = 0, ownerMachineUUID = 0;
-  uint32_t ownerMachineIdentity = 0;
-  uint64_t authorityGeneration = 0, gatewayGeneration = 0;
-  IPPrefix ownerPublicPrefix = {};
-  IPAddress peerEndpoint = {}, endpoint = {}, ownerLinkLocalIPv6 = {};
-  IPPrefix peerSitePrefix = {}, localSitePrefix = {};
-
-  bool operator==(const ProdigyPublicIPv6EndpointOwnerRoute& other) const
-  {
-    return pairUUID == other.pairUUID && ownerMachineUUID == other.ownerMachineUUID && ownerMachineIdentity == other.ownerMachineIdentity &&
-        authorityGeneration == other.authorityGeneration && gatewayGeneration == other.gatewayGeneration &&
-        ownerPublicPrefix.equals(other.ownerPublicPrefix) && peerEndpoint.equals(other.peerEndpoint) &&
-        endpoint.equals(other.endpoint) && ownerLinkLocalIPv6.equals(other.ownerLinkLocalIPv6) &&
-        peerSitePrefix.equals(other.peerSitePrefix) && localSitePrefix.equals(other.localSitePrefix);
-  }
-};
-static inline bool prodigyPublicIPv6RouterOwnsEndpoint(const CrossClusterMasqueGatewayAuthority& authority,
-    const ProdigyPublicIPv6EndpointOwnerRoute& route, uint128_t machineUUID)
-{
-  return machineUUID && authority.localMachineUUID == machineUUID && route.ownerMachineUUID == machineUUID &&
-      authority.state == CrossClusterMasqueGatewayState::active && authority.transport == CrossClusterGatewayTransport::ipv6InIpv6 &&
-      !authority.publicRelayUUID && authority.pairUUID == route.pairUUID &&
-      authority.pairAuthorityGeneration == route.authorityGeneration && authority.generation == route.gatewayGeneration &&
-      authority.localPublicEndpoint.equals(route.endpoint) && authority.localPublicPrefix.equals(route.ownerPublicPrefix);
-}
-
-template <typename S> static void serialize(S&& s, ProdigyPublicIPv6EndpointOwnerRoute& r) {
-  s.value16b(r.pairUUID); s.value16b(r.ownerMachineUUID); s.value8b(r.authorityGeneration);
-  s.value8b(r.gatewayGeneration); s.object(r.ownerPublicPrefix); s.object(r.peerEndpoint); s.object(r.endpoint);
-  s.object(r.ownerLinkLocalIPv6); s.object(r.peerSitePrefix); s.object(r.localSitePrefix);
-}
-// The authenticated Brain projection supplies the exact inner and outer tuples
-// accepted by each ingress. Learned private routes separately control egress.
-static inline void prodigyProjectPublicIPv6EndpointIngress(uint128_t machineUUID,
-    const Vector<ProdigyPublicIPv6EndpointOwnerRoute>& owners, SwitchboardOverlayRoutingConfig& config)
-{
-  config.publicIPv6TunnelIngress.clear();
-  config.publicIPv6TunnelTransit.clear();
-  for (const auto& owner : owners)
-  {
-    auto& grants = owner.ownerMachineUUID == machineUUID ? config.publicIPv6TunnelIngress : config.publicIPv6TunnelTransit;
-    grants.push_back({owner.peerEndpoint, owner.endpoint, owner.peerSitePrefix, owner.localSitePrefix,
-                      owner.ownerMachineUUID == machineUUID ? 0u : owner.ownerMachineIdentity});
-  }
-}
-
-static inline bool prodigyPublicIPv6EndpointOwnerRouteValid(const ProdigyPublicIPv6EndpointOwnerRoute& route)
-{
-  return route.pairUUID != 0 && route.ownerMachineUUID != 0 && route.authorityGeneration != 0 &&
-      route.gatewayGeneration != 0 && route.ownerPublicPrefix.network.is6 && route.ownerPublicPrefix.cidr == 48 &&
-      route.ownerPublicPrefix.equals(route.ownerPublicPrefix.canonicalized()) &&
-      route.ownerPublicPrefix.network.v6[0] >= 0x20 && route.ownerPublicPrefix.network.v6[0] <= 0x3f &&
-      route.peerEndpoint.is6 && !route.peerEndpoint.isNull() && route.peerEndpoint.v6[0] >= 0x20 &&
-      route.peerEndpoint.v6[0] <= 0x3f && route.endpoint.is6 && !route.endpoint.isNull() &&
-      !route.peerEndpoint.equals(route.endpoint) && route.ownerPublicPrefix.containsAddress(route.endpoint) &&
-      route.peerSitePrefix.network.is6 && route.localSitePrefix.network.is6 && route.peerSitePrefix.cidr == 96 &&
-      route.localSitePrefix.cidr == 96 && route.peerSitePrefix.equals(route.peerSitePrefix.canonicalized()) &&
-      route.localSitePrefix.equals(route.localSitePrefix.canonicalized()) && !route.peerSitePrefix.equals(route.localSitePrefix) &&
-      ((route.ownerMachineIdentity && (route.ownerMachineIdentity & 0xffffffu) &&
-        (route.ownerMachineIdentity >> 24) == route.localSitePrefix.network.v6[11]) ||
-       (!route.ownerMachineIdentity && route.ownerLinkLocalIPv6.is6 && route.ownerLinkLocalIPv6.v6[0] == 0xfe &&
-        (route.ownerLinkLocalIPv6.v6[1] & 0xc0) == 0x80));
-}
-
-class ProdigyCrossClusterMasqueGatewayAuthorityProjection {
-public:
-  static constexpr uint32_t version = 1;
-  static constexpr uint32_t lastHopVersion = 2;
-  static constexpr uint32_t endpointOwnerRouteVersion = 3;
-  static constexpr uint32_t endpointOwnerIdentityVersion = 4;
-  static constexpr uint32_t delegatedLastHopVersion = 5;
-  // v6 adds exact cloud-worker grants.  It is intentionally independent of
-  // the gateway selection list: an ordinary worker receives only rows whose
-  // local source identity is its own, while the selected local gateway gets
-  // the peer source rows required for authenticated ingress.
-  static constexpr uint32_t cloudWorkerProjectionVersion = 6;
-  static constexpr uint32_t maximumEndpointOwnerRoutes = 6;
-  uint128_t targetMachineUUID = 0, targetClusterUUID = 0;
-  Vector<SwitchboardPublicIPv6TunnelLastHop> lastHops;
-  Vector<ProdigyPublicIPv6EndpointOwnerRoute> endpointOwnerRoutes;
-  class CloudWorkerGrant {
-  public:
-    uint128_t pairUUID = 0;
-    uint64_t pairAuthorityGeneration = 0, localWorkerAuthorityGeneration = 0,
-        peerWorkerAuthorityGeneration = 0, gatewayGeneration = 0;
-    uint128_t localGatewayMachineUUID = 0;
-    uint32_t localGatewayMachineIdentity = 0;
-    IPPrefix localSitePrefix = {}, peerSitePrefix = {};
-    IPAddress localPublicEndpoint = {}, peerPublicEndpoint = {};
-    // Empty for an ingress-only ECMP router. A nonempty source is exactly the
-    // receiving Neuron's registered worker identity, never a site prefix.
-    ProdigyClusterPairCloudWorker localWorker;
-    Vector<ProdigyClusterPairCloudWorker> inboundPeerWorkers;
-  };
-  Vector<CloudWorkerGrant> cloudWorkerGrants;
-  uint32_t protocolVersion = version;
-  Vector<CrossClusterMasqueGatewayAuthority> authorities;
-};
-template <typename S> static void serialize(S&& s, ProdigyCrossClusterMasqueGatewayAuthorityProjection::CloudWorkerGrant& grant) {
-  s.value16b(grant.pairUUID); s.value8b(grant.pairAuthorityGeneration); s.value8b(grant.localWorkerAuthorityGeneration);
-  s.value8b(grant.peerWorkerAuthorityGeneration); s.value8b(grant.gatewayGeneration); s.value16b(grant.localGatewayMachineUUID);
-  s.value4b(grant.localGatewayMachineIdentity); s.object(grant.localSitePrefix); s.object(grant.peerSitePrefix);
-  s.object(grant.localPublicEndpoint); s.object(grant.peerPublicEndpoint); s.object(grant.localWorker);
-  s.container(grant.inboundPeerWorkers, ProdigyClusterPairEnrollmentOperationMaximumEndpoints,
-      [](auto& nested, ProdigyClusterPairCloudWorker& worker) { nested.object(worker); });
-}
-template <typename S> static void serialize(S&& s, ProdigyCrossClusterMasqueGatewayAuthorityProjection& p) {
-  s.value4b(p.protocolVersion);
-  s.container(p.authorities, ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords,
-      [](auto& nested, CrossClusterMasqueGatewayAuthority& authority) { nested.object(authority); });
-  if (p.protocolVersion >= ProdigyCrossClusterMasqueGatewayAuthorityProjection::lastHopVersion)
-  {
-    s.value16b(p.targetClusterUUID);
-    s.value16b(p.targetMachineUUID);
-    s.container(p.lastHops, ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords,
-        [&](auto& nested, SwitchboardPublicIPv6TunnelLastHop& hop) {
-          nested.object(hop);
-          if (p.protocolVersion >= p.delegatedLastHopVersion) nested.value4b(hop.delegatedGatewayMachineIdentity);
-        });
-    if (p.protocolVersion >= ProdigyCrossClusterMasqueGatewayAuthorityProjection::endpointOwnerRouteVersion)
-      s.container(p.endpointOwnerRoutes, ProdigyCrossClusterMasqueGatewayAuthorityProjection::maximumEndpointOwnerRoutes,
-          [&](auto& nested, ProdigyPublicIPv6EndpointOwnerRoute& route) {
-            nested.object(route);
-            if (p.protocolVersion >= p.endpointOwnerIdentityVersion) nested.value4b(route.ownerMachineIdentity);
-          });
-    if (p.protocolVersion >= ProdigyCrossClusterMasqueGatewayAuthorityProjection::cloudWorkerProjectionVersion)
-      s.container(p.cloudWorkerGrants, ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords *
-              ProdigyClusterPairEnrollmentOperationMaximumEndpoints,
-          [](auto& nested, ProdigyCrossClusterMasqueGatewayAuthorityProjection::CloudWorkerGrant& grant) { nested.object(grant); });
-  }
-
-}
-static inline bool prodigyCrossClusterMasqueGatewayAuthorityProjectionValid(
-    const ProdigyCrossClusterMasqueGatewayAuthorityProjection& projection,
-    uint128_t localClusterUUID)
-{
-  using Projection = ProdigyCrossClusterMasqueGatewayAuthorityProjection;
-  if (!prodigyCrossClusterMasqueGatewayAuthoritiesValid(projection.authorities, localClusterUUID)) return false;
-  if (projection.protocolVersion == Projection::version)
-    return projection.lastHops.empty() && projection.endpointOwnerRoutes.empty() && projection.cloudWorkerGrants.empty() &&
-        !projection.targetClusterUUID && !projection.targetMachineUUID;
-  if ((projection.protocolVersion != Projection::lastHopVersion &&
-       projection.protocolVersion != Projection::endpointOwnerRouteVersion &&
-       projection.protocolVersion != Projection::endpointOwnerIdentityVersion &&
-       projection.protocolVersion != Projection::delegatedLastHopVersion &&
-       projection.protocolVersion != Projection::cloudWorkerProjectionVersion) || !projection.targetMachineUUID ||
-      !localClusterUUID || projection.targetClusterUUID != localClusterUUID ||
-      projection.lastHops.size() > ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords) return false;
-  for (auto it = projection.lastHops.begin(); it != projection.lastHops.end(); ++it)
-  {
-    const auto localTag = uint8_t(it->gatewayMachineIdentity >> 24);
-    if (!(it->gatewayMachineIdentity & 0xffffffu) ||
-        (projection.protocolVersion < Projection::delegatedLastHopVersion && it->delegatedGatewayMachineIdentity != 0) ||
-        (it->delegatedGatewayMachineIdentity &&
-         (!(it->delegatedGatewayMachineIdentity & 0xffffffu) || it->delegatedGatewayMachineIdentity != it->gatewayMachineIdentity)) ||
-        !prodigyContainerDatacenterSitePrefixValid(it->localSitePrefix, localTag) ||
-        !prodigyContainerDatacenterSitePrefixValid(it->peerSitePrefix, it->peerSitePrefix.network.v6[11]) ||
-        it->localSitePrefix.equals(it->peerSitePrefix) ||
-        std::find(projection.lastHops.begin(), it, *it) != it) return false;
-  }
-  if (projection.protocolVersion >= Projection::endpointOwnerRouteVersion)
-  {
-    if (projection.endpointOwnerRoutes.size() > Projection::maximumEndpointOwnerRoutes) return false;
-    for (auto it = projection.endpointOwnerRoutes.begin(); it != projection.endpointOwnerRoutes.end(); ++it)
-      if (!prodigyPublicIPv6EndpointOwnerRouteValid(*it) ||
-          (projection.protocolVersion >= Projection::endpointOwnerIdentityVersion && !it->ownerMachineIdentity) ||
-          std::find(projection.endpointOwnerRoutes.begin(), it, *it) != it ||
-          std::any_of(projection.endpointOwnerRoutes.begin(), it, [&](const auto& prior) {
-            return prior.endpoint.equals(it->endpoint);
-          })) return false;
-  }
-  else if (!projection.endpointOwnerRoutes.empty()) return false;
-  if (projection.protocolVersion < Projection::cloudWorkerProjectionVersion) return projection.cloudWorkerGrants.empty();
-  if (projection.cloudWorkerGrants.size() > ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords *
-          ProdigyClusterPairEnrollmentOperationMaximumEndpoints) return false;
-  for (uint32_t grantIndex = 0; grantIndex < projection.cloudWorkerGrants.size(); ++grantIndex) {
-    const auto& grant = projection.cloudWorkerGrants[grantIndex];
-    if (!grant.pairUUID || !grant.pairAuthorityGeneration || !grant.localWorkerAuthorityGeneration ||
-        !grant.peerWorkerAuthorityGeneration || !grant.gatewayGeneration || !grant.localGatewayMachineUUID ||
-        !grant.localGatewayMachineIdentity || !(grant.localGatewayMachineIdentity & 0x00ffffffu) ||
-        !prodigyContainerDatacenterSitePrefixValid(grant.localSitePrefix,
-            uint8_t(grant.localGatewayMachineIdentity >> 24)) ||
-        !prodigyContainerDatacenterSitePrefixValid(grant.peerSitePrefix, grant.peerSitePrefix.network.v6[11]) ||
-        grant.localSitePrefix.equals(grant.peerSitePrefix) || !grant.localPublicEndpoint.is6 ||
-        !grant.peerPublicEndpoint.is6 || (grant.localPublicEndpoint.v6[0] & 0xe0u) != 0x20u ||
-        (grant.peerPublicEndpoint.v6[0] & 0xe0u) != 0x20u ||
-        grant.localPublicEndpoint.equals(grant.peerPublicEndpoint) ||
-        (!grant.localWorker.machineUUID && grant.inboundPeerWorkers.empty()) ||
-        (grant.localWorker.machineUUID &&
-          !prodigyClusterPairCloudWorkersValid(Vector<ProdigyClusterPairCloudWorker>{grant.localWorker},
-              uint8_t(grant.localSitePrefix.network.v6[11]))) ||
-        (!grant.inboundPeerWorkers.empty() && !prodigyClusterPairCloudWorkersValid(grant.inboundPeerWorkers,
-            uint8_t(grant.peerSitePrefix.network.v6[11])))) return false;
-    for (uint32_t prior = 0; prior < grantIndex; ++prior)
-      if (projection.cloudWorkerGrants[prior].pairUUID == grant.pairUUID &&
-          projection.cloudWorkerGrants[prior].localGatewayMachineUUID == grant.localGatewayMachineUUID) return false;
-  }
-  return true;
-}
-
-static inline bool prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
-    const ProdigyCrossClusterMasqueGatewayAuthorityProjection& projection,
-    uint128_t localClusterUUID, uint128_t localMachineUUID)
-{
-  if (localMachineUUID == 0 || projection.authorities.size() > 2 ||
-      (projection.protocolVersion >= projection.lastHopVersion && projection.targetMachineUUID != localMachineUUID) ||
-      !prodigyCrossClusterMasqueGatewayAuthorityProjectionValid(projection, localClusterUUID)) return false;
-  for (const auto& authority : projection.authorities)
-    if (authority.localMachineUUID != localMachineUUID) return false;
-  for (const auto& grant : projection.cloudWorkerGrants)
-    if (grant.localWorker.machineUUID && grant.localWorker.machineUUID != localMachineUUID) return false;
-  return true;
-}
-
-class ProdigyCrossClusterMasqueGatewayAuthorityRequest {
-public:
-  static constexpr uint32_t version = 1;
-  uint32_t protocolVersion = version;
-  CrossClusterMasqueGatewayAuthority authority;
-};
-template <typename S> static void serialize(S&& s, ProdigyCrossClusterMasqueGatewayAuthorityRequest& r) { s.value4b(r.protocolVersion); s.object(r.authority); }
-class ProdigyCrossClusterMasqueGatewayAuthorityQuery {
-public:
-  static constexpr uint32_t version = 1;
-  uint32_t protocolVersion = version; uint128_t pairUUID = 0, localMachineUUID = 0;
-};
-template <typename S> static void serialize(S&& s, ProdigyCrossClusterMasqueGatewayAuthorityQuery& q) { s.value4b(q.protocolVersion); s.value16b(q.pairUUID); s.value16b(q.localMachineUUID); }
-class ProdigyCrossClusterMasqueGatewayAuthorityResponse : public MothershipResponse {
-public:
-  uint128_t localClusterUUID = 0; uint64_t currentAuthorityGeneration = 0; bool found = false, qualified = false;
-  CrossClusterMasqueGatewayAuthority authority;
-};
-template <typename S> static void serialize(S&& s, ProdigyCrossClusterMasqueGatewayAuthorityResponse& r) { s.value1b(r.success); s.text1b(r.failure, 4096); s.value16b(r.localClusterUUID); s.value8b(r.currentAuthorityGeneration); s.value1b(r.found); s.value1b(r.qualified); s.object(r.authority); }
-
-// An opt-in desired membership.  This is deliberately not a writer grant:
-// only the application's committed consensus configuration grants writes.
-#define PRODIGY_GLOBAL_SINGLE_WRITER_MEMBERSHIP_VERSION 1
-enum class GlobalSingleWriterMemberRole : uint8_t { voter = 1, learner = 2 };
-class GlobalSingleWriterMember {
-public:
-  int32_t memberID = 0;
-  uint128_t clusterUUID = 0, containerUUID = 0;
-  IPAddress privateIPv6 = {};
-  GlobalSingleWriterMemberRole role = GlobalSingleWriterMemberRole::voter;
-};
-template <typename S> static void serialize(S&& s, GlobalSingleWriterMember& v) {
-  s.value4b(v.memberID); s.value16b(v.clusterUUID); s.value16b(v.containerUUID); s.object(v.privateIPv6); s.value1b(v.role);
-}
-class GlobalSingleWriterMembershipProjection {
-public:
-  static constexpr uint32_t version = PRODIGY_GLOBAL_SINGLE_WRITER_MEMBERSHIP_VERSION;
-  uint32_t protocolVersion = version;
-  uint128_t membershipUUID = 0, operationUUID = 0, localClusterUUID = 0;
-  uint64_t deploymentID = 0, generation = 0, expectedCommittedConfigIndex = 0;
-  String expectedCommittedConfigSHA256;
-  // Stable for the lifetime of this group, including after voter replacement.
-  std::array<int32_t, 3> genesisMemberIDs{};
-  int32_t highestAllocatedMemberID = 0;
-  Vector<GlobalSingleWriterMember> members;
-  Vector<int32_t> retiredMemberIDs;
-  bool replacementPending = false;
-};
-template <typename S> static void serialize(S&& s, GlobalSingleWriterMembershipProjection& v) {
-  s.value4b(v.protocolVersion); s.value16b(v.membershipUUID); s.value16b(v.operationUUID); s.value16b(v.localClusterUUID);
-  s.value8b(v.deploymentID); s.value8b(v.generation); s.value8b(v.expectedCommittedConfigIndex);
-  s.text1b(v.expectedCommittedConfigSHA256, 64);
-  for (auto& id : v.genesisMemberIDs) s.value4b(id);
-  s.value4b(v.highestAllocatedMemberID);
-  s.container(v.members, 4); s.container4b(v.retiredMemberIDs, 256);
-  s.value1b(v.replacementPending);
-}
-static inline bool prodigyGlobalSingleWriterDeploymentIDValid(uint64_t deployment) {
-  return ApplicationConfig::extractApplicationID(deployment) != 0 && (deployment & 0x0000FFFFFFFFFFFFULL) != 0;
-}
-static inline bool prodigyGlobalSingleWriterMembershipProjectionValid(const GlobalSingleWriterMembershipProjection& v) {
-  if (v.protocolVersion != GlobalSingleWriterMembershipProjection::version || v.membershipUUID == 0 || v.localClusterUUID == 0 ||
-      !v.operationUUID || !prodigyGlobalSingleWriterDeploymentIDValid(v.deploymentID) || v.generation == 0 || v.expectedCommittedConfigIndex == 0 ||
-      !prodigyIsSHA256HexDigest(v.expectedCommittedConfigSHA256) || v.members.empty() || v.members.size() > 4 || v.retiredMemberIDs.size() > 256) return false;
-  if (v.genesisMemberIDs[0] <= 0 || v.genesisMemberIDs[0] >= v.genesisMemberIDs[1] ||
-      v.genesisMemberIDs[1] >= v.genesisMemberIDs[2] || v.highestAllocatedMemberID < v.genesisMemberIDs[2]) return false;
-  int32_t prior = 0; uint32_t voters = 0; bool local = false;
-  for (const auto& member : v.members) {
-    if (member.memberID <= 0 || member.memberID <= prior || member.memberID > v.highestAllocatedMemberID || member.clusterUUID == 0 ||
-        member.containerUUID == 0 || !member.privateIPv6.is6 || member.privateIPv6.isNull() ||
-        (member.role != GlobalSingleWriterMemberRole::voter && member.role != GlobalSingleWriterMemberRole::learner)) return false;
-    if (member.role == GlobalSingleWriterMemberRole::voter) ++voters;
-    if (member.clusterUUID == v.localClusterUUID) local = true;
-    for (const auto& earlier : v.members) {
-      if (earlier.memberID >= member.memberID) break;
-      if (earlier.containerUUID == member.containerUUID || earlier.privateIPv6.equals(member.privateIPv6)) return false;
-    }
-    prior = member.memberID;
-  }
-  prior = 0;
-  for (int32_t retired : v.retiredMemberIDs) {
-    if (retired <= 0 || retired <= prior || retired > v.highestAllocatedMemberID ||
-        std::any_of(v.members.begin(), v.members.end(), [retired](const auto& m) { return m.memberID == retired; })) return false;
-    prior = retired;
-  }
-  if (!local && v.retiredMemberIDs.empty()) return false;
-  if (voters == 3) return v.members.size() == 3 || v.replacementPending;
-  // The old voter has been removed and the caught-up learner is awaiting
-  // promotion. Both remaining voters must participate in this transition.
-  return v.replacementPending && voters == 2 && v.members.size() == 3;
-}
-// Distinct groups may share machines, but never an incarnation or endpoint.
-// These bindings reserve addresses before any container claims its fragment.
-static inline bool prodigyGlobalSingleWriterMembershipsDisjoint(const GlobalSingleWriterMembershipProjection& a,
-                                                               const GlobalSingleWriterMembershipProjection& b) {
-  if (a.membershipUUID == b.membershipUUID || a.deploymentID == b.deploymentID) return false;
-  for (const auto& first : a.members) for (const auto& second : b.members)
-    if (first.containerUUID == second.containerUUID || first.privateIPv6.equals(second.privateIPv6)) return false;
-  return true;
-}
-static inline bool prodigyGlobalSingleWriterMembershipProjectionsValid(const Vector<GlobalSingleWriterMembershipProjection>& groups) {
-  if (groups.size() > 64) return false;
-  for (size_t index = 0; index < groups.size(); ++index) {
-    if (!prodigyGlobalSingleWriterMembershipProjectionValid(groups[index])) return false;
-    for (size_t prior = 0; prior < index; ++prior)
-      if (!prodigyGlobalSingleWriterMembershipsDisjoint(groups[prior],groups[index]))
-        return false;
-  }
-  return true;
-}
-// Member IDs are storage incarnations. An endpoint cannot acquire an old
-// vote by changing the binding in a newer launch plan.
-static inline bool prodigyGlobalSingleWriterMembershipSuccessor(const GlobalSingleWriterMembershipProjection& old,
-                                                   const GlobalSingleWriterMembershipProjection& next) {
-  if (old.membershipUUID != next.membershipUUID || old.operationUUID != next.operationUUID || old.localClusterUUID != next.localClusterUUID ||
-      old.deploymentID != next.deploymentID || old.genesisMemberIDs != next.genesisMemberIDs ||
-      next.highestAllocatedMemberID < old.highestAllocatedMemberID ||
-      next.generation < old.generation || next.expectedCommittedConfigIndex < old.expectedCommittedConfigIndex ||
-      (next.expectedCommittedConfigIndex == old.expectedCommittedConfigIndex &&
-       !next.expectedCommittedConfigSHA256.equals(old.expectedCommittedConfigSHA256))) return false;
-  // The durable high-water mark keeps retired IDs fenced even after their
-  // individual cleanup receipts have aged out of the bounded projection.
-  for (const auto& member : next.members)
-    if (member.memberID <= old.highestAllocatedMemberID &&
-        std::none_of(old.members.begin(), old.members.end(), [&](const auto& m) { return m.memberID == member.memberID; }))
-      return false;
-  for (const auto& before : old.members) {
-    auto after = std::find_if(next.members.begin(), next.members.end(),
-                              [&](const auto& member) { return member.memberID == before.memberID; });
-    if (after == next.members.end()) {
-      if (!std::binary_search(next.retiredMemberIDs.begin(), next.retiredMemberIDs.end(), before.memberID)) return false;
-    } else if (after->containerUUID != before.containerUUID || after->clusterUUID != before.clusterUUID ||
-               !after->privateIPv6.equals(before.privateIPv6)) return false;
-  }
-  return true;
-}
-static inline bool prodigyGlobalSingleWriterLocalMember(const GlobalSingleWriterMembershipProjection& group, uint64_t deployment,
-    uint128_t container) {
-  if (group.deploymentID != deployment || !prodigyGlobalSingleWriterMembershipProjectionValid(group)) return false;
-  return std::any_of(group.members.begin(), group.members.end(), [&](const auto& m) {
-    return m.clusterUUID == group.localClusterUUID && m.containerUUID == container;
-  });
-}
-class CommitGlobalSingleWriterMembershipResponse : public MothershipResponse {
-public:
-  uint64_t durableGeneration = 0;
-  GlobalSingleWriterMembershipProjection projection;
-};
-template <typename S> static void serialize(S&& s, CommitGlobalSingleWriterMembershipResponse& v) {
-  s.value1b(v.success); s.text1b(v.failure, 4096); s.value8b(v.durableGeneration); s.object(v.projection);
-}
-
-// The application owns the Raft state. Brain and Neuron attest the transport
-// endpoints; a desired placement cannot supply a committed report.
-#define PRODIGY_GLOBAL_SINGLE_WRITER_CONTROL_VERSION 2
-enum class GlobalSingleWriterControlAction : uint8_t { inspect = 1, provisionOnce, addLearner, removeVoter, promoteLearner, inspectReservation };
-
-class ProdigyGlobalSingleWriterControl : public MothershipResponse {
-public:
-  // Version two preserves the complete version-one prefix.  It adds only the
-  // member-addressed, read-only receipt proof after the old payload, so a v1
-  // inspect/provision exchange remains byte-for-byte unchanged.
-  uint32_t protocolVersion = 1;
-  GlobalSingleWriterControlAction action = GlobalSingleWriterControlAction::inspect;
-  bool response = false, provisioned = false;
-  uint128_t membershipUUID = 0, operationUUID = 0, localClusterUUID = 0, containerUUID = 0, bootNonce = 0, exchangeUUID = 0;
-  uint64_t deploymentID = 0, generation = 0, expectedCommittedConfigIndex = 0, committedConfigIndex = 0, term = 0, appliedIndex = 0;
-  int32_t memberID = 0, targetMemberID = 0, leaderMemberID = 0;
-  String expectedCommittedConfigSHA256, committedConfigSHA256;
-  Vector<GlobalSingleWriterMember> members;
-  Vector<int32_t> reachableMemberIDs, caughtUpMemberIDs;
-  GlobalSingleWriterMembershipProjection bindings = {.protocolVersion = 0};
-  uint16_t reservationTopic = 0;
-  uint128_t reservationRequestUUID = 0;
-  uint64_t minimumAppliedIndex = 0;
-  bool reservationFound = false;
-  String reservationDigest;
-};
-template<typename S> static void serialize(S&& s, ProdigyGlobalSingleWriterControl& v) {
-  s.value4b(v.protocolVersion); s.value1b(v.action); s.value1b(v.response); s.value1b(v.success);
-  s.text1b(v.failure, 4096); s.value1b(v.provisioned);
-  s.value16b(v.membershipUUID); s.value16b(v.operationUUID); s.value16b(v.localClusterUUID); s.value16b(v.containerUUID);
-  s.value16b(v.bootNonce); s.value16b(v.exchangeUUID); s.value8b(v.deploymentID); s.value8b(v.generation); s.value8b(v.expectedCommittedConfigIndex);
-  s.value8b(v.committedConfigIndex); s.value8b(v.term); s.value8b(v.appliedIndex); s.value4b(v.memberID);
-  s.value4b(v.targetMemberID); s.value4b(v.leaderMemberID); s.text1b(v.expectedCommittedConfigSHA256,64);
-  s.text1b(v.committedConfigSHA256,64); s.container(v.members,4); s.container4b(v.reachableMemberIDs,4); s.container4b(v.caughtUpMemberIDs,4); s.object(v.bindings);
-  if (v.protocolVersion >= 2) {
-    s.value2b(v.reservationTopic); s.value16b(v.reservationRequestUUID); s.value8b(v.minimumAppliedIndex);
-    s.value1b(v.reservationFound); s.text1b(v.reservationDigest,64);
-  }
-}
-
-static inline bool prodigyGlobalSingleWriterCommittedConfigDigest(uint128_t group, uint64_t deployment, uint64_t index,
-    const Vector<GlobalSingleWriterMember>& members, String& digest) {
-  if (!group || !prodigyGlobalSingleWriterDeploymentIDValid(deployment) || !index || members.size() < 2 || members.size() > 4) return false;
-  // Retain the original domain tag so already committed configuration digests
-  // remain stable when the application-independent contract is upgraded.
-  String bytes; bytes.assign("Truth configuration v1"_ctv);
-  // All fields have fixed widths; integers are in network byte order.
-  auto append = [&](uint128_t value, size_t width) {
-    while (width) { --width; bytes.append(uint8_t(value >> (width * 8))); }
-  };
-  append(group,16); append(deployment,8); append(index,8); append(members.size(),1);
-  int32_t previous = 0;
-  size_t voters = 0;
-  for (const auto& m : members) {
-    if (m.memberID <= previous || !m.clusterUUID || !m.containerUUID || !m.privateIPv6.is6 || m.privateIPv6.isNull() ||
-        (m.role != GlobalSingleWriterMemberRole::voter && m.role != GlobalSingleWriterMemberRole::learner)) return false;
-    for (const auto& other : members) {
-      if (other.memberID == m.memberID) break;
-      if (other.containerUUID == m.containerUUID || other.privateIPv6.equals(m.privateIPv6)) return false;
-    }
-    previous = m.memberID;
-    voters += m.role == GlobalSingleWriterMemberRole::voter;
-    append(uint32_t(m.memberID),4); append(m.clusterUUID,16); append(m.containerUUID,16);
-    bytes.append(reinterpret_cast<const uint8_t *>(m.privateIPv6.v6),16); append(uint8_t(m.role),1);
-  }
-  return voters >= 2 && voters <= 3 && members.size()-voters <= 1 && prodigyComputeSHA256Hex(bytes,digest);
-}
-static inline bool prodigyGlobalSingleWriterControlAddressValid(const ProdigyGlobalSingleWriterControl& v) {
-  return (v.protocolVersion == 1 || v.protocolVersion == 2) && v.membershipUUID && v.operationUUID && v.localClusterUUID && v.containerUUID &&
-      prodigyGlobalSingleWriterDeploymentIDValid(v.deploymentID) && v.memberID > 0 &&
-      v.action >= GlobalSingleWriterControlAction::inspect && v.action <= GlobalSingleWriterControlAction::inspectReservation &&
-      (v.protocolVersion != 1 || v.action != GlobalSingleWriterControlAction::inspectReservation);
-}
-
-static inline bool prodigyGlobalSingleWriterControlRequestValid(const ProdigyGlobalSingleWriterControl& v) {
-  if (!prodigyGlobalSingleWriterControlAddressValid(v) || v.response || v.success || !v.failure.empty() ||
-      v.provisioned || v.committedConfigIndex || v.term || v.appliedIndex || v.leaderMemberID ||
-      !v.committedConfigSHA256.empty() || !v.members.empty() || !v.reachableMemberIDs.empty() || !v.caughtUpMemberIDs.empty() ||
-      v.reservationFound || !v.reservationDigest.empty())
-    return false;
-  if (v.action == GlobalSingleWriterControlAction::inspect)
-    return v.targetMemberID == 0 && !v.reservationTopic && !v.reservationRequestUUID && !v.minimumAppliedIndex;
-  if (v.action == GlobalSingleWriterControlAction::inspectReservation)
-    return v.protocolVersion == 2 && v.targetMemberID == 0 && v.reservationTopic != 0 && v.reservationRequestUUID != 0 &&
-        v.minimumAppliedIndex != 0 && !v.expectedCommittedConfigIndex && v.expectedCommittedConfigSHA256.empty() && !v.bootNonce;
-  if (v.reservationTopic || v.reservationRequestUUID || v.minimumAppliedIndex) return false;
-  if (!v.bootNonce || !v.generation) return false;
-  if (v.action == GlobalSingleWriterControlAction::provisionOnce) return v.targetMemberID == 0;
-  return v.targetMemberID > 0 && v.expectedCommittedConfigIndex && prodigyIsSHA256HexDigest(v.expectedCommittedConfigSHA256);
-}
-
-static inline bool prodigyGlobalSingleWriterControlReportValid(const ProdigyGlobalSingleWriterControl& v) {
-  if (!prodigyGlobalSingleWriterControlAddressValid(v) || !v.response || !v.exchangeUUID || v.bindings.protocolVersion) return false;
-  if (!v.success) return !v.failure.empty();
-  if (!v.failure.empty() || !v.generation || !v.bootNonce) return false;
-  const bool reservationInspection = v.action == GlobalSingleWriterControlAction::inspectReservation;
-  if (reservationInspection) {
-    if (v.protocolVersion != 2 || !v.reservationTopic || !v.reservationRequestUUID || !v.minimumAppliedIndex ||
-        v.appliedIndex < v.minimumAppliedIndex ||
-        (v.reservationFound ? !prodigyIsSHA256HexDigest(v.reservationDigest) : !v.reservationDigest.empty())) return false;
-  } else if (v.reservationTopic || v.reservationRequestUUID || v.minimumAppliedIndex || v.reservationFound || !v.reservationDigest.empty()) {
-    return false;
-  }
-  // A bound journal can be inspected before genesis or the first election.
-  if (!v.committedConfigIndex)
-    return v.leaderMemberID == 0 && v.members.empty() && v.committedConfigSHA256.empty() &&
-           v.reachableMemberIDs.empty() && v.caughtUpMemberIDs.empty();
-  String digest;
-  if (!v.provisioned || !v.term || v.appliedIndex < v.committedConfigIndex ||
-      !prodigyGlobalSingleWriterCommittedConfigDigest(v.membershipUUID,v.deploymentID,v.committedConfigIndex,v.members,digest) ||
-      !digest.equals(v.committedConfigSHA256)) return false;
-  auto present = [&](int32_t id, bool voter) {
-    return std::any_of(v.members.begin(),v.members.end(),[&](const auto& m) {
-      return m.memberID == id && (!voter || m.role == GlobalSingleWriterMemberRole::voter);
-    });
-  };
-  if (v.leaderMemberID && !present(v.leaderMemberID,true)) return false;
-  for (const auto* ids : {&v.reachableMemberIDs,&v.caughtUpMemberIDs}) {
-    int32_t previous = 0;
-    for (int32_t id : *ids) {
-      if (id <= previous || !present(id,false)) return false;
-      previous = id;
-    }
-  }
-  return true;
-}
-
-static inline bool prodigyGlobalSingleWriterControlForProjection(const ProdigyGlobalSingleWriterControl& v, const GlobalSingleWriterMembershipProjection& group) {
-  if (!prodigyGlobalSingleWriterLocalMember(group, v.deploymentID, v.containerUUID) || group.membershipUUID != v.membershipUUID ||
-      group.localClusterUUID != v.localClusterUUID || group.generation != v.generation) return false;
-  return std::any_of(group.members.begin(),group.members.end(),[&](const auto& m) {
-    return m.memberID == v.memberID && m.containerUUID == v.containerUUID && m.clusterUUID == v.localClusterUUID;
-  });
-}
-
-enum class GlobalSingleWriterPlacementAction : uint8_t { offerAddress = 1, reconcile, retire };
-class ProdigyGlobalSingleWriterPlacementExchange : public MothershipResponse {
-public:
-  GlobalSingleWriterPlacementAction action = GlobalSingleWriterPlacementAction::offerAddress;
-  uint128_t membershipUUID = 0, localClusterUUID = 0;
-  uint64_t deploymentID = 0, generation = 0, committedConfigIndex = 0;
-  String committedConfigSHA256;
-  GlobalSingleWriterMember member;
-  Vector<GlobalSingleWriterMember> reserved;
-};
-template<class S> static void serialize(S&& s, ProdigyGlobalSingleWriterPlacementExchange& r) {
-  s.value1b(r.action); s.value1b(r.success); s.text1b(r.failure,4096);
-  s.value16b(r.membershipUUID); s.value16b(r.localClusterUUID); s.value8b(r.deploymentID);
-  s.value8b(r.generation); s.value8b(r.committedConfigIndex); s.text1b(r.committedConfigSHA256,64);
-  s.object(r.member); s.container(r.reserved,4);
-}
-
 // Versioned, same-deployment topology handoff authority. It transfers local
 // serving incarnations, never data ownership between clusters.
 static constexpr uint32_t prodigyStatefulLocalTopologyHandoffVersion = 1;
@@ -11410,69 +10152,28 @@ public:
   // Version-six master-authority tail.  This registry is deliberately separate
   // from positional DeploymentPlan bytes.
   Vector<ProdigyDeploymentPlacementPolicy> deploymentPlacementPolicies;
-  // Version-twenty-five desired global membership projections. Pending means
-  // exactly that: Brain must not turn this admin input into a voting config.
-  Vector<GlobalSingleWriterMembershipProjection> globalSingleWriterMembershipProjections;
   // Zero is the pre-v21 unlimited follower behavior. Explicit requests use
   // one or two and persist their durable transition/readiness checkpoints.
   uint8_t updateSelfFollowerConcurrency = 0;
   Vector<uint128_t> updateSelfFollowerTransitionIssuedPeerKeys;
   Vector<uint128_t> updateSelfFollowerReadyPeerKeys;
-  // Durable enrollment metadata only; its root is private snapshot material.
-  Vector<ProdigyClusterPairEnrollment> clusterPairEnrollments;
-  Vector<ProdigyClusterPairEnrollmentOperation> clusterPairEnrollmentOperations;
-  // Version-fifteen local deployment policy records.  They carry no pair
-  // root, epoch, endpoint, or traffic key material.
-  Vector<ProdigyLocalCousinServicePermission> localCousinServicePermissions;
   // Durable container-network identity. Entries are canonical by machine UUID
   // and retained after retirement so a 24-bit prefix is never reassigned.
   Vector<ProdigyMachineFragmentAssignment> machineFragmentAssignments;
   // Public enrollment ledger; its one authority root is in the snapshot sidecar.
   Vector<ProdigyTransportCredentialEnrollment> transportCredentialEnrollments;
   Vector<ProdigyTransportCredentialEnrollmentOperation> transportCredentialEnrollmentOperations;
-  // Version-eighteen replicated route authority.  These are canonical public
-  // authorization records, not route-application receipts or secret material.
-  Vector<CousinRouteRecord> cousinRoutes;
-  // Version-twenty append-only local gateway authority ledger. Tombstones are
-  // newer records, never erasures, so replay cannot resurrect a gateway.
-  Vector<CrossClusterMasqueGatewayAuthority> crossClusterMasqueGatewayAuthorities;
   // Never serialized in this public runtime record. Persistence extracts it to
   // ProdigyPersistentBrainSnapshotSecrets before writing the snapshot.
   ProdigyTransportCredentialAuthorityRoot transportCredentialAuthorityRoot;
-
-  bool crossClusterMasqueGatewayAuthorityPairCurrent(const CrossClusterMasqueGatewayAuthority& authority) const
-  {
-    const auto enrollment = std::find_if(clusterPairEnrollments.begin(),
-        clusterPairEnrollments.end(), [&](const auto& value) {
-          return value.pairUUID == authority.pairUUID && value.operationUUID == authority.pairOperationUUID &&
-              value.localClusterUUID == authority.localClusterUUID && value.peerClusterUUID == authority.peerClusterUUID;
-        });
-    if (enrollment == clusterPairEnrollments.end() ||
-        enrollment->state != ProdigyClusterPairEnrollmentState::active ||
-        enrollment->localAuthorityGeneration != authority.pairAuthorityGeneration ||
-        enrollment->agreedKeyEpoch != authority.keyGeneration) return false;
-    const auto operation = std::find_if(clusterPairEnrollmentOperations.begin(),
-        clusterPairEnrollmentOperations.end(), [&](const auto& value) {
-          return value.pairUUID == authority.pairUUID && value.operationUUID == authority.pairOperationUUID;
-        });
-    return operation != clusterPairEnrollmentOperations.end() &&
-        operation->localAuthorityGeneration == authority.pairAuthorityGeneration &&
-        operation->initialProjectionDelivered && !operation->revocationRequested && !operation->projectionsWithdrawn;
-  }
 
   bool operator==(const ProdigyMasterAuthorityRuntimeState& other) const
   {
     if (generation != other.generation || hasCompletedInitialMasterElection != other.hasCompletedInitialMasterElection || transportTLSAuthority != other.transportTLSAuthority || nextMintedClientTlsGeneration != other.nextMintedClientTlsGeneration || nextTlsResumptionGeneration != other.nextTlsResumptionGeneration || nextPendingAddMachinesOperationID != other.nextPendingAddMachinesOperationID || nextPendingElasticAddressOperationID != other.nextPendingElasticAddressOperationID || nextDNSIntentRevision != other.nextDNSIntentRevision || tlsResumptionSnapshotsByWormhole.size() != other.tlsResumptionSnapshotsByWormhole.size() || pendingAddMachinesOperations.size() != other.pendingAddMachinesOperations.size() || pendingAddMachinesProvisioningIntents.size() != other.pendingAddMachinesProvisioningIntents.size() || pendingAutonomousProvisioningOperations.size() != other.pendingAutonomousProvisioningOperations.size() || pendingElasticAddressAssignments.size() != other.pendingElasticAddressAssignments.size() || pendingElasticAddressReleases.size() != other.pendingElasticAddressReleases.size() || localTopologySiblingReplayMarkers.size() != other.localTopologySiblingReplayMarkers.size() || statefulWorkerTopologyUpgradeOperations.size() != other.statefulWorkerTopologyUpgradeOperations.size() || statefulServingAuthorities.size() != other.statefulServingAuthorities.size() || deferredStatefulScaleIntents.size() != other.deferredStatefulScaleIntents.size() || materializedStatefulRecoveryOperations.size() != other.materializedStatefulRecoveryOperations.size() || materializedStatefulRecoveryRetries.size() != other.materializedStatefulRecoveryRetries.size() || retainedStatefulRearmProofs.size() != other.retainedStatefulRearmProofs.size() || apiCredentialExpiryNotices.size() != other.apiCredentialExpiryNotices.size() || machineSchemas.size() != other.machineSchemas.size() || routableResourceLeases.size() != other.routableResourceLeases.size() || publicTlsCertificates.size() != other.publicTlsCertificates.size() || privateTlsVaultLifecycles.size() != other.privateTlsVaultLifecycles.size() || taskExecutions.size() != other.taskExecutions.size() || mothershipTunnelProviderDesiredState != other.mothershipTunnelProviderDesiredState || updateSelf != other.updateSelf || updateSelfFollowerConcurrency != other.updateSelfFollowerConcurrency || updateSelfFollowerTransitionIssuedPeerKeys != other.updateSelfFollowerTransitionIssuedPeerKeys || updateSelfFollowerReadyPeerKeys != other.updateSelfFollowerReadyPeerKeys ||
         prodigyDeploymentPlacementPoliciesEqual(deploymentPlacementPolicies, other.deploymentPlacementPolicies) == false ||
-        prodigyClusterPairEnrollmentsEqual(clusterPairEnrollments, other.clusterPairEnrollments) == false ||
-        clusterPairEnrollmentOperations.size() != other.clusterPairEnrollmentOperations.size() ||
-        prodigyLocalCousinServicePermissionsEqual(localCousinServicePermissions, other.localCousinServicePermissions) == false ||
         machineFragmentAssignments != other.machineFragmentAssignments ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
-        prodigyCousinRoutesEqual(cousinRoutes, other.cousinRoutes) == false ||
-        prodigyCrossClusterMasqueGatewayAuthoritiesEqual(crossClusterMasqueGatewayAuthorities, other.crossClusterMasqueGatewayAuthorities) == false ||
-        globalSingleWriterMembershipProjections.size() != other.globalSingleWriterMembershipProjections.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
         transportCredentialAuthorityRoot.keyEpoch != other.transportCredentialAuthorityRoot.keyEpoch ||
         transportCredentialAuthorityRoot.authorityGeneration != other.transportCredentialAuthorityRoot.authorityGeneration ||
@@ -11481,25 +10182,10 @@ public:
     {
       return false;
     }
-    for (uint32_t index = 0; index < clusterPairEnrollmentOperations.size(); ++index)
-    {
-      String left = {}, right = {};
-      auto leftCopy = clusterPairEnrollmentOperations[index]; auto rightCopy = other.clusterPairEnrollmentOperations[index];
-      BitseryEngine::serialize(left, leftCopy); BitseryEngine::serialize(right, rightCopy);
-      if (left != right) return false;
-    }
-
     for (uint32_t index = 0; index < transportCredentialEnrollmentOperations.size(); ++index)
     {
       const auto& left = transportCredentialEnrollmentOperations[index]; const auto& right = other.transportCredentialEnrollmentOperations[index];
       if (!(left == right)) return false;
-    }
-    for (uint32_t index = 0; index < globalSingleWriterMembershipProjections.size(); ++index)
-    {
-      String left = {}, right = {};
-      auto a = globalSingleWriterMembershipProjections[index], b = other.globalSingleWriterMembershipProjections[index];
-      BitseryEngine::serialize(left, a); BitseryEngine::serialize(right, b);
-      if (left != right) return false;
     }
 
     for (const auto& [key, snapshot] : tlsResumptionSnapshotsByWormhole)
@@ -12190,46 +10876,6 @@ static void serialize(S&& serializer, Advertisement& advertisement)
   serializer.object(advertisement.userCapacity);
 }
 
-static inline bool prodigyBuildCousinWormholeDesiredState(
-    const Vector<Wormhole>& wormholes, bool isStateful, uint64_t cousinService,
-    const bytell_hash_map<uint64_t, Advertisement>& advertisements, SwitchboardWormholeDesiredState& state,
-    bool requireResolvedAddresses = true)
-{
-  state = {};
-  SwitchboardWormholeDesiredState desired = {};
-  desired.wormholes = wormholes;
-  if (isStateful)
-  {
-    for (const auto& [protectedService, definition] : advertisements)
-    {
-      const uint16_t app = cousinRouteServiceApplicationID(protectedService);
-      // Retained database listeners and sharded database clients are private
-      // authenticated services, not public application endpoints.
-      const bool shardedClient = (app == 3 || app == 4) &&
-          MeshServices::convertShardToPrefix(protectedService) == prodigyCousinClientAuthorityPrefix(app);
-      if (protectedService != cousinService && app != 2 && app != 5 && app != 10 && !shardedClient) continue;
-      // The definition controls first publication, even before the service's
-      // active lifecycle state. Waiting for healthy would expose an open port.
-      const uint16_t port = definition.port;
-      if (port == 0 && !wormholes.empty()) return false;
-      bool exposed = false;
-      for (const Wormhole& wormhole : wormholes)
-        if (wormhole.containerPort == port) exposed = true;
-      if (exposed)
-      {
-        if (definition.service != protectedService) return false;
-        for (const auto& [service, advertisement] : advertisements)
-          if (service != protectedService && advertisement.port == port) return false;
-        desired.pairAdmissionTCPPorts.push_back(port);
-      }
-    }
-    std::sort(desired.pairAdmissionTCPPorts.begin(), desired.pairAdmissionTCPPorts.end());
-  }
-  if (!prodigyWormholeDesiredStateValid(desired, requireResolvedAddresses)) return false;
-  state = std::move(desired);
-  return true;
-}
-
 class AssignedGPUDevice {
 public:
 
@@ -12290,11 +10936,8 @@ public:
   StatefulTopology statefulTopology;
 
   // Append-only seed authority. A zero protocolVersion is the explicit
-  // absence until a remote seed is scheduled, including initial all-master boot.
+  // absence until a seed is scheduled.
   ProdigyStatefulStoreSeedAuthority statefulStoreSeedAuthority = {.protocolVersion = 0};
-  // Desired-only global membership. The application independently verifies
-  // its committed consensus configuration before making this active.
-  GlobalSingleWriterMembershipProjection globalSingleWriterMembership = {.protocolVersion = 0};
 
   bool hasCredentialBundle = false;
   CredentialBundle credentialBundle;
@@ -12600,32 +11243,16 @@ public:
   NeuronContainerMetricPolicy metricPolicy;
 };
 
-static inline bool prodigyGlobalSingleWriterContainerPlanValid(const ContainerPlan& plan)
-{
-  return plan.isStateful && plan.config.type == ApplicationType::stateful && !plan.useHostNetworkNamespace &&
-      plan.config.applicationID != 0 && plan.config.versionID != 0 && plan.config.versionID <= 0x0000FFFFFFFFFFFFULL &&
-      plan.shardGroup == 0 && plan.nShardGroups == 1 && plan.statefulMeshRoles.sibling != 0 &&
-      ApplicationConfig::extractApplicationID(plan.statefulMeshRoles.sibling) == plan.config.applicationID &&
-      plan.statefulMeshRoles.hasDistinctServices() &&
-      prodigyGlobalSingleWriterLocalMember(plan.globalSingleWriterMembership,plan.config.deploymentID(),plan.uuid);
-}
-
 template <typename S>
 static void serialize(S&& serializer, NeuronContainerBootstrap& bootstrap)
 {
   serializer.object(bootstrap.plan);
   serializer.object(bootstrap.metricPolicy);
-  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); }) {
-    bootstrap.plan.globalSingleWriterMembership = {.protocolVersion = 0};
-    if (!serializer.adapter().isCompletedSuccessfully()) {
-      serializer.object(bootstrap.plan.globalSingleWriterMembership);
-      if (!prodigyGlobalSingleWriterContainerPlanValid(bootstrap.plan) ||
-          !serializer.adapter().isCompletedSuccessfully())
-        serializer.adapter().error(bitsery::ReaderError::InvalidData);
-    }
-  } else if (bootstrap.plan.globalSingleWriterMembership.protocolVersion) {
-    serializer.object(bootstrap.plan.globalSingleWriterMembership);
-  }
+  // A trailing tail was the retired global single-writer membership. A
+  // bootstrap carrying it must never launch, so it fails closed.
+  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+    if (!serializer.adapter().isCompletedSuccessfully())
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
 }
 
 class BrainReplicatedContainerRuntimeState {
@@ -12679,6 +11306,24 @@ constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredStatelessA
 constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredStatelessRetirementFailure =
     "persistent brain runtime state carries live cross-cluster stateless deployment retirements; "
     "this single-cluster Prodigy no longer supports them. Migrate that state off (or downgrade) before upgrading";
+constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredClusterPairEnrollmentFailure =
+    "persistent brain runtime state carries live cluster-pair enrollments; "
+    "this single-cluster Prodigy no longer supports them. Migrate that state off (or downgrade) before upgrading";
+constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredClusterPairOperationFailure =
+    "persistent brain runtime state carries live cluster-pair enrollment operations; "
+    "this single-cluster Prodigy no longer supports them. Migrate that state off (or downgrade) before upgrading";
+constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredCousinPermissionFailure =
+    "persistent brain runtime state carries live cross-cluster COUSIN service permissions; "
+    "this single-cluster Prodigy no longer supports them. Migrate that state off (or downgrade) before upgrading";
+constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredCousinRouteFailure =
+    "persistent brain runtime state carries live cross-cluster COUSIN routes; "
+    "this single-cluster Prodigy no longer supports them. Migrate that state off (or downgrade) before upgrading";
+constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredGatewayAuthorityFailure =
+    "persistent brain runtime state carries live cross-cluster MASQUE gateway authorities; "
+    "this single-cluster Prodigy no longer supports them. Migrate that state off (or downgrade) before upgrading";
+constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredGlobalSingleWriterFailure =
+    "persistent brain runtime state carries live global single-writer membership projections; "
+    "this single-cluster Prodigy no longer supports them. Migrate that state off (or downgrade) before upgrading";
 
 // Package-only version-five framing keeps its optional container view inside the
 // final runtime-state field, so legacy package records retain their exact outer
@@ -12694,36 +11339,37 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // Versions 6-8 are the P6 placement/serving/admission layouts. The
   // divergent concurrency layout must never reuse version 6; version 9
   // appends its durable transition state after the cumulative P6 tails.
-  // Version 10 appends cluster-pair enrollment descriptors; version 11
+  // Version 10 appended cluster-pair enrollment descriptors; version 11
   // appends internal transport credential enrollment descriptors; version 12
-  // appends durable pair-enrollment operations; version 13 permits their
-  // revocation tail; version 14 adds explicitly agreed epoch rotation;
-  // version 15 adds root-free, epoch-neutral local COUSIN deployment policy;
-  // version 16 tags each transport operation row so lifecycle receipts cannot
-  // be misread as the legacy enrollment layout; version 17 appends the
-  // canonical machine-to-container-network-fragment registry; version 18
-  // appends canonical replicated COUSIN route authority records; version 19
+  // appended durable pair-enrollment operations; versions 13 and 14 permitted
+  // their revocation and epoch-rotation rows; version 15 appended local COUSIN
+  // deployment policy; version 16 tags each transport operation row so
+  // lifecycle receipts cannot be misread as the legacy enrollment layout;
+  // version 17 appends the canonical machine-to-container-network-fragment
+  // registry; version 18 appended COUSIN route authority records; version 19
   // appends durable managed-machine create intent outside the legacy pending
-  // add-machines record. Version 20 appends the Mothership-created local
-  // MASQUE gateway authority ledger. Version 21 appends durable stateless
-  // retirement receipts; version 22 appends immutable retained-deployment
-  // re-arm proofs beside the existing recovery-operation ledger. Versions
-  // 23/24 are decode-only: their retired database-repair tails must be empty.
-  // Version 26 appends the scoped, local topology handoff authorities. Version 27 appends immutable native sibling-replay operation markers.
-  // Version 28 appends an admitted local worker bundle transition binding and
-  // version 29 its bootstrap-checkpoint commit proof; both retain all
-  // preceding slots.
+  // add-machines record. Version 20 appended the cross-cluster MASQUE gateway
+  // authority ledger. Version 21 appended stateless retirement receipts;
+  // version 22 appends immutable retained-deployment re-arm proofs beside the
+  // existing recovery-operation ledger. Versions 23/24 are decode-only: their
+  // retired database-repair tails must be empty. Version 25 appended global
+  // single-writer membership projections. Version 26 appends the scoped, local
+  // topology handoff authorities. Version 27 appends immutable native
+  // sibling-replay operation markers. Version 28 appends an admitted local
+  // worker bundle transition binding and version 29 its bootstrap-checkpoint
+  // commit proof; both retain all preceding slots.
   //
   // Version 30 is the single-cluster layout. It is cumulative through v29
   // but omits every multi-cluster slot: stateless admissions (v8), cluster
   // pair enrollments (v10) and their operations (v12), local COUSIN service
   // permissions (v15), COUSIN routes (v18), cross-cluster MASQUE gateway
-  // authorities (v20) and stateless retirements (v21). It always carries the
-  // v28 worker bundle transition and v29 commit proof tails, in their v29
-  // position, empty when no transition is admitted. Versions 1-29 still
-  // decode; their retired admission and retirement slots must be the
-  // canonical empty container (one zero count byte). A pre-v30 binary cannot
-  // read v30 and fails closed.
+  // authorities (v20), stateless retirements (v21) and global single-writer
+  // membership projections (v25). It always carries the v28 worker bundle
+  // transition and v29 commit proof tails, in their v29 position, empty when
+  // no transition is admitted. Versions 1-29 still decode; each of their
+  // retired slots must be the canonical empty container (one zero count
+  // byte), otherwise decoding fails closed and names the retired feature.
+  // A pre-v30 binary cannot read v30 and fails closed.
   constexpr uint64_t explicitVersion = 30;
   constexpr uint64_t singleClusterVersion = 30;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
@@ -12740,22 +11386,20 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasRetiredAdmissionSlot = false;
   bool hasExplicitUpdateSelfFollowerConcurrency = false;
   bool permitsZeroUpdateSelfFollowerConcurrency = false;
-  bool hasClusterPairEnrollments = false;
+  bool hasRetiredClusterPairEnrollmentSlot = false;
   bool hasTransportCredentialEnrollments = false;
-  bool hasClusterPairEnrollmentOperations = false;
-  bool permitsClusterPairRevocationOperations = false;
-  bool permitsClusterPairEpochOperations = false;
-  bool hasLocalCousinServicePermissions = false;
+  bool hasRetiredClusterPairOperationSlot = false;
+  bool hasRetiredCousinPermissionSlot = false;
   bool permitsTransportCredentialLifecycleOperations = false;
   bool hasMachineFragmentAssignments = false;
-  bool hasCousinRoutes = false;
+  bool hasRetiredCousinRouteSlot = false;
   bool hasPendingAddMachinesProvisioningIntents = false;
-  bool hasCrossClusterMasqueGatewayAuthorities = false;
+  bool hasRetiredGatewayAuthoritySlot = false;
   bool hasRetiredRetirementSlot = false;
   bool hasRetainedStatefulRearmProofs = false;
   bool hasRetiredStoreSelections = false;
   bool hasRetiredMemberRepairs = false;
-  bool hasGlobalSingleWriterMembershipProjections = false;
+  bool hasRetiredGlobalSingleWriterSlot = false;
   bool hasStatefulLocalTopologyHandoffs = false;
   bool hasLocalTopologySiblingReplayMarkers = false;
   bool hasWorkerBundleTransition = false;
@@ -12776,22 +11420,20 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     hasExplicitUpdateSelfFollowerConcurrency = layoutVersion >= 9;
     // v10+ (including v30) may carry the zero concurrency placeholder.
     permitsZeroUpdateSelfFollowerConcurrency = layoutVersion >= 10;
-    hasClusterPairEnrollments = legacy && layoutVersion >= 10;
+    hasRetiredClusterPairEnrollmentSlot = legacy && layoutVersion >= 10;
     hasTransportCredentialEnrollments = layoutVersion >= 11;
-    hasClusterPairEnrollmentOperations = legacy && layoutVersion >= 12;
-    permitsClusterPairRevocationOperations = layoutVersion >= 13;
-    permitsClusterPairEpochOperations = layoutVersion >= 14;
-    hasLocalCousinServicePermissions = legacy && layoutVersion >= 15;
+    hasRetiredClusterPairOperationSlot = legacy && layoutVersion >= 12;
+    hasRetiredCousinPermissionSlot = legacy && layoutVersion >= 15;
     permitsTransportCredentialLifecycleOperations = layoutVersion >= 16;
     hasMachineFragmentAssignments = layoutVersion >= 17;
-    hasCousinRoutes = legacy && layoutVersion >= 18;
+    hasRetiredCousinRouteSlot = legacy && layoutVersion >= 18;
     hasPendingAddMachinesProvisioningIntents = layoutVersion >= 19;
-    hasCrossClusterMasqueGatewayAuthorities = legacy && layoutVersion >= 20;
+    hasRetiredGatewayAuthoritySlot = legacy && layoutVersion >= 20;
     hasRetiredRetirementSlot = legacy && layoutVersion >= 21;
     hasRetainedStatefulRearmProofs = layoutVersion >= 22;
     hasRetiredStoreSelections = layoutVersion == 23 || layoutVersion == 24;
     hasRetiredMemberRepairs = layoutVersion == 24;
-    hasGlobalSingleWriterMembershipProjections = layoutVersion >= 25;
+    hasRetiredGlobalSingleWriterSlot = legacy && layoutVersion >= 25;
     hasStatefulLocalTopologyHandoffs = layoutVersion >= 26;
     hasLocalTopologySiblingReplayMarkers = layoutVersion >= 27;
     hasWorkerBundleTransition = layoutVersion >= 28;
@@ -12814,61 +11456,23 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     // Emit that slot even when empty whenever the enclosing package supplies it.
     hasContainerRuntimeStates = containerRuntimeStates != nullptr &&
                                 (containerRuntimeStates->empty() == false || hasDeploymentPlacementPolicies);
-    // Any state that needs a tail from version eight onward is written in a
-    // cumulative layout below, so only the v1-v7 minimal-version selection
-    // is computed here. It stays byte-identical to the pre-v30 writer.
-    const bool multiClusterStatePresent =
-        !state.clusterPairEnrollments.empty() || !state.clusterPairEnrollmentOperations.empty() ||
-        !state.localCousinServicePermissions.empty() || !state.cousinRoutes.empty() ||
-        !state.crossClusterMasqueGatewayAuthorities.empty();
-    const bool workerBundleCommitProofPresent = !state.updateSelf.bootstrapCheckpointSHA256.empty() ||
-        !state.updateSelf.workerRetirementAuthorizedMachineUUIDs.empty();
-    // v29 appends the commit proof after the cumulative v28 transition.
+    // Any state that needs a tail from version eight onward is written in the
+    // cumulative v30 layout, so only the v1-v7 minimal-version selection is
+    // computed here. It stays byte-identical to the pre-v30 writer.
     const bool workerBundleTransitionPresent =
-        !state.updateSelf.workerBundleTransition.empty() || workerBundleCommitProofPresent;
+        !state.updateSelf.workerBundleTransition.empty() || !state.updateSelf.bootstrapCheckpointSHA256.empty() ||
+        !state.updateSelf.workerRetirementAuthorizedMachineUUIDs.empty();
     const bool needsVersionEightTail =
-        state.updateSelfFollowerConcurrency != 0 || multiClusterStatePresent ||
+        state.updateSelfFollowerConcurrency != 0 ||
         !state.transportCredentialEnrollments.empty() || !state.transportCredentialEnrollmentOperations.empty() ||
         !state.machineFragmentAssignments.empty() || !state.pendingAddMachinesProvisioningIntents.empty() ||
-        !state.retainedStatefulRearmProofs.empty() || !state.globalSingleWriterMembershipProjections.empty() ||
+        !state.retainedStatefulRearmProofs.empty() ||
         !state.statefulLocalTopologyHandoffs.empty() || !state.localTopologySiblingReplayMarkers.empty() ||
         workerBundleTransitionPresent;
     const uint64_t legacyWriteVersion = prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting;
     if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
     {
       version = legacyWriteVersion;
-      applyVersionLayout(version);
-    }
-    else if (multiClusterStatePresent)
-    {
-      // TEMPORARY (single-cluster refactor intermediate state): a
-      // multi-cluster feature whose slot v30 omits is still live in this
-      // build. Keep the pre-v30 writer's minimal cumulative legacy version
-      // (v10-v29) so such records stay byte-identical; its retired admission
-      // and retirement slots are always empty. The MASQUE and COUSIN/pair
-      // removal steps delete this branch.
-      version = 10;
-      auto raise = [&](bool present, uint64_t minimum) { if (present && version < minimum) version = minimum; };
-      const auto& pairOperations = state.clusterPairEnrollmentOperations;
-      raise(!state.transportCredentialEnrollments.empty() || !state.transportCredentialEnrollmentOperations.empty(), 11);
-      raise(!pairOperations.empty(), std::any_of(pairOperations.begin(), pairOperations.end(),
-          [](const auto& operation) { return operation.protocolVersion >= 2; }) ? 13 : 12);
-      raise(std::any_of(pairOperations.begin(), pairOperations.end(),
-          [](const auto& operation) { return operation.protocolVersion >= 3; }), 14);
-      raise(!state.localCousinServicePermissions.empty(), 15);
-      raise(std::any_of(state.transportCredentialEnrollmentOperations.begin(),
-                        state.transportCredentialEnrollmentOperations.end(),
-          [](const auto& operation) { return operation.protocolVersion >= 2; }), 16);
-      raise(!state.machineFragmentAssignments.empty(), 17);
-      raise(!state.cousinRoutes.empty(), 18);
-      raise(!state.pendingAddMachinesProvisioningIntents.empty(), 19);
-      raise(!state.crossClusterMasqueGatewayAuthorities.empty(), 20);
-      raise(!state.retainedStatefulRearmProofs.empty(), 22);
-      raise(!state.globalSingleWriterMembershipProjections.empty(), 25);
-      raise(!state.statefulLocalTopologyHandoffs.empty(), 26);
-      raise(!state.localTopologySiblingReplayMarkers.empty(), 27);
-      raise(workerBundleTransitionPresent, 28);
-      raise(workerBundleCommitProofPresent, 29);
       applyVersionLayout(version);
     }
     else if (needsVersionEightTail)
@@ -12933,7 +11537,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     }
   }
 
-  // Versions 8-29 carried a retired multi-cluster container at this point.
+  // Versions 8-29 carried retired multi-cluster containers at these points.
   // Writers emit the canonical empty container; readers accept only it.
   auto retiredEmptySlot = [&](bool present, const char *reason) -> bool {
     if (!present) return true;
@@ -13055,39 +11659,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     state.updateSelfFollowerTransitionIssuedPeerKeys.clear();
     state.updateSelfFollowerReadyPeerKeys.clear();
   }
-  if (hasClusterPairEnrollments)
-  {
-    // Versions 10 and 11 reserve this fixed-width root slot for compatibility,
-    // but the public runtime record must never carry its private root.  The
-    // authenticated transition and snapshot sidecar bind that material by the
-    // immutable descriptor instead.
-    if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
-    {
-      serializer.container(state.clusterPairEnrollments, ProdigyClusterPairEnrollmentMaximumRecords,
-          [](auto& nested, ProdigyClusterPairEnrollment& enrollment) {
-            ProdigyClusterPairEnrollment publicEnrollment = enrollment;
-            OPENSSL_cleanse(publicEnrollment.root, sizeof(publicEnrollment.root));
-            nested.object(publicEnrollment);
-          });
-    }
-    else
-    {
-      serializer.container(state.clusterPairEnrollments, ProdigyClusterPairEnrollmentMaximumRecords,
-          [](auto& nested, ProdigyClusterPairEnrollment& enrollment) { nested.object(enrollment); });
-      for (const ProdigyClusterPairEnrollment& enrollment : state.clusterPairEnrollments)
-      {
-        if (!prodigyClusterPairEnrollmentRootIsZero(enrollment))
-        {
-          serializer.adapter().error(bitsery::ReaderError::InvalidData);
-          return;
-        }
-      }
-    }
-  }
-  else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
-  {
-    state.clusterPairEnrollments.clear();
-  }
+  if (!retiredEmptySlot(hasRetiredClusterPairEnrollmentSlot,
+                        prodigyMasterAuthorityRuntimeStateRetiredClusterPairEnrollmentFailure)) return;
   if (hasTransportCredentialEnrollments)
   {
     serializer.container(state.transportCredentialEnrollments, ProdigyTransportCredentialEnrollmentMaximumRecords,
@@ -13110,33 +11683,10 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     state.transportCredentialEnrollments.clear();
     state.transportCredentialEnrollmentOperations.clear();
   }
-  if (hasClusterPairEnrollmentOperations)
-  {
-    serializer.container(state.clusterPairEnrollmentOperations, ProdigyClusterPairEnrollmentMaximumRecords,
-        [](auto& nested, ProdigyClusterPairEnrollmentOperation& operation) { nested.object(operation); });
-    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-      if ((!permitsClusterPairRevocationOperations &&
-          std::any_of(state.clusterPairEnrollmentOperations.begin(), state.clusterPairEnrollmentOperations.end(),
-              [](const auto& operation) { return operation.protocolVersion >= 2; })) ||
-          (!permitsClusterPairEpochOperations &&
-          std::any_of(state.clusterPairEnrollmentOperations.begin(), state.clusterPairEnrollmentOperations.end(),
-              [](const auto& operation) { return operation.protocolVersion >= 3; })))
-        serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  }
-  else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
-  {
-    state.clusterPairEnrollmentOperations.clear();
-  }
-  if (hasLocalCousinServicePermissions)
-  {
-    serializer.container(state.localCousinServicePermissions,
-        ProdigyLocalCousinServicePermissionMaximumRecords,
-        [](auto& nested, ProdigyLocalCousinServicePermission& permission) { nested.object(permission); });
-  }
-  else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
-  {
-    state.localCousinServicePermissions.clear();
-  }
+  if (!retiredEmptySlot(hasRetiredClusterPairOperationSlot,
+                        prodigyMasterAuthorityRuntimeStateRetiredClusterPairOperationFailure)) return;
+  if (!retiredEmptySlot(hasRetiredCousinPermissionSlot,
+                        prodigyMasterAuthorityRuntimeStateRetiredCousinPermissionFailure)) return;
   if (hasMachineFragmentAssignments)
   {
     serializer.container(state.machineFragmentAssignments,
@@ -13154,18 +11704,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   {
     state.machineFragmentAssignments.clear();
   }
-  if (hasCousinRoutes)
-  {
-    serializer.container(state.cousinRoutes, ProdigyCousinRouteMaximumRecords,
-        [](auto& nested, CousinRouteRecord& route) { nested.object(route); });
-    if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
-      if (prodigyCousinRoutesValid(state.cousinRoutes) == false)
-        serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  }
-  else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
-  {
-    state.cousinRoutes.clear();
-  }
+  if (!retiredEmptySlot(hasRetiredCousinRouteSlot,
+                        prodigyMasterAuthorityRuntimeStateRetiredCousinRouteFailure)) return;
   if (hasPendingAddMachinesProvisioningIntents)
   {
     serializer.object(state.pendingAddMachinesProvisioningIntents);
@@ -13174,19 +11714,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   {
     state.pendingAddMachinesProvisioningIntents.clear();
   }
-  if (hasCrossClusterMasqueGatewayAuthorities)
-  {
-    serializer.container(state.crossClusterMasqueGatewayAuthorities,
-        ProdigyCrossClusterMasqueGatewayAuthorityMaximumRecords,
-        [](auto& nested, CrossClusterMasqueGatewayAuthority& authority) { nested.object(authority); });
-    if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
-      if (!prodigyCrossClusterMasqueGatewayAuthoritiesValid(state.crossClusterMasqueGatewayAuthorities, 0))
-        serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  }
-  else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
-  {
-    state.crossClusterMasqueGatewayAuthorities.clear();
-  }
+  if (!retiredEmptySlot(hasRetiredGatewayAuthoritySlot,
+                        prodigyMasterAuthorityRuntimeStateRetiredGatewayAuthorityFailure)) return;
   if (!retiredEmptySlot(hasRetiredRetirementSlot,
                         prodigyMasterAuthorityRuntimeStateRetiredStatelessRetirementFailure)) return;
   if (hasRetainedStatefulRearmProofs)
@@ -13201,17 +11730,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   {
     state.retainedStatefulRearmProofs.clear();
   }
-  if (hasGlobalSingleWriterMembershipProjections)
-  {
-    serializer.container(state.globalSingleWriterMembershipProjections, 64);
-    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-      if (!prodigyGlobalSingleWriterMembershipProjectionsValid(state.globalSingleWriterMembershipProjections))
-        serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  }
-  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-  {
-    state.globalSingleWriterMembershipProjections.clear();
-  }
+  if (!retiredEmptySlot(hasRetiredGlobalSingleWriterSlot,
+                        prodigyMasterAuthorityRuntimeStateRetiredGlobalSingleWriterFailure)) return;
   if (hasStatefulLocalTopologyHandoffs)
   {
     serializer.container(state.statefulLocalTopologyHandoffs, 4096);
@@ -13340,16 +11860,6 @@ public:
   DeploymentApiCredentialPolicy apiCredentialPolicy;
 };
 
-static inline bool prodigyGlobalSingleWriterPlanValid(const DeploymentPlan& plan)
-{
-  if (plan.stateful.writerMode != StatefulWriterMode::globalSingleWriter || !plan.isStateful || plan.config.type != ApplicationType::stateful ||
-      plan.config.applicationID == 0 || plan.config.versionID == 0 || plan.config.versionID > 0x0000FFFFFFFFFFFFULL ||
-      !plan.stateful.neverShard || plan.useHostNetworkNamespace || !plan.horizontalScalers.empty() ||
-      !MeshServices::isPrefix(plan.stateful.siblingPrefix) ||
-      ApplicationConfig::extractApplicationID(plan.stateful.siblingPrefix) != plan.config.applicationID) return false;
-  return StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).hasDistinctServices();
-}
-
 constexpr inline uint64_t ProdigyNametagDatabaseClientPrefixes[] = {
     MeshRegistry::Hot::clients, MeshRegistry::Cold::clients, MeshRegistry::Radar::clients,
     MeshRegistry::Pulse::clients, MeshRegistry::Truth::clients};
@@ -13424,7 +11934,7 @@ static inline bool prodigyNametagCurrentDatabasePlanValid(const DeploymentPlan& 
       store.cousinPrefix == prodigyRuntimeStatefulServicePrefix(app, truth ? 4 : 3) &&
       store.seedingPrefix == prodigyRuntimeStatefulServicePrefix(app, truth ? 3 : 4) &&
       store.shardingPrefix == prodigyRuntimeStatefulServicePrefix(app, 5) &&
-      (truth ? prodigyGlobalSingleWriterPlanValid(plan) : store.writerMode == StatefulWriterMode::allMasters);
+      store.writerMode == (truth ? StatefulWriterMode::localSingleWriter : StatefulWriterMode::allMasters);
 }
 
 template <typename S>
@@ -13460,197 +11970,6 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   serializer.object(plan.tlsIssuancePolicy);
   serializer.value1b(plan.hasApiCredentialPolicy);
   serializer.object(plan.apiCredentialPolicy);
-  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
-    if (plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter && !prodigyGlobalSingleWriterPlanValid(plan))
-      serializer.adapter().error(bitsery::ReaderError::InvalidData);
-}
-
-static inline bool prodigyCousinAutomaticWhiteholePlanValid(const Vector<Whitehole>& whiteholes)
-{
-  return whiteholes.size() == 1 && whiteholeDeclarationValid(whiteholes[0]) &&
-      whiteholes[0].family == ExternalAddressFamily::ipv6 && whiteholes[0].transport == ExternalAddressTransport::tcp;
-}
-
-// A global single-writer group has at most three remote members while a replacement
-// learner overlaps the three committed voters.  Its owner-driven sibling
-// sessions therefore need a bounded pool of independently leased public
-// source tuples.  This is deliberately narrower than the legacy automatic
-// COUSIN declaration: the runtime additionally requires the durable membership
-// projection before it can use a pool.
-constexpr static uint32_t prodigyGlobalSingleWriterSiblingMaximumWhiteholes = 3;
-
-static inline bool prodigyGlobalSingleWriterSiblingWhiteholePlanValid(
-    const ProdigyLocalCousinServicePermission& permission, const DeploymentPlan& plan)
-{
-  return permission.protocolVersion == ProdigyLocalCousinServicePermission::purposeVersion &&
-      permission.localHalf == CousinRouteHalf::source &&
-      permission.purpose == ProdigyCousinServicePurpose::sibling &&
-      prodigyGlobalSingleWriterPlanValid(plan) &&
-      permission.localApplicationID == plan.config.applicationID &&
-      permission.peerApplicationID == plan.config.applicationID &&
-      permission.localDeploymentID == plan.config.deploymentID() && permission.peerDeploymentID == plan.config.deploymentID() &&
-      permission.localCousinServicePrefix == plan.stateful.siblingPrefix &&
-      permission.peerCousinServicePrefix == plan.stateful.siblingPrefix &&
-      !plan.whiteholes.empty() && plan.whiteholes.size() <= prodigyGlobalSingleWriterSiblingMaximumWhiteholes &&
-      std::all_of(plan.whiteholes.begin(), plan.whiteholes.end(), [](const Whitehole& whitehole) {
-        return whiteholeDeclarationValid(whitehole) &&
-            whitehole.family == ExternalAddressFamily::ipv6 && whitehole.transport == ExternalAddressTransport::tcp;
-      });
-}
-
-static inline bool prodigyCousinProtectedWormholePlanValid(const DeploymentPlan& plan)
-{
-  if (!plan.isStateful || plan.useHostNetworkNamespace || plan.wormholes.size() != 1 ||
-      !plan.whiteholes.empty()) return false;
-  const Wormhole& wormhole = plan.wormholes.front();
-  if (wormhole.layer4 != IPPROTO_TCP || wormhole.isQuic || wormhole.externalPort == 0 ||
-      wormhole.externalPort != wormhole.containerPort) return false;
-  bytell_hash_map<uint64_t, Advertisement> advertisements;
-  for (const auto& advertisement : plan.advertisements)
-    advertisements.emplace(advertisement.service, advertisement);
-  SwitchboardWormholeDesiredState desired;
-  const uint64_t cousin = StatefulMeshRoles::forShardGroup(
-      plan.stateful, plan.config.applicationID, 0).cousin;
-  return cousin != 0 && prodigyBuildCousinWormholeDesiredState(
-      plan.wormholes, true, cousin, advertisements, desired, false) &&
-      prodigyWormholeRequiresPairAdmission(desired, wormhole.containerPort, wormhole.layer4);
-}
-
-static inline bool prodigyCousinSourceContainerStateEligible(
-    const ProdigyLocalCousinServicePermission& permission, ContainerState state,
-    bool runtimeReady, const StatefulTopology& topology)
-{
-  if (!runtimeReady) return false;
-  if (state == ContainerState::healthy) return true;
-  if (permission.protocolVersion != ProdigyLocalCousinServicePermission::purposeVersion ||
-      (state != ContainerState::scheduled && state != ContainerState::crashedRestarting)) return false;
-  if (permission.purpose == ProdigyCousinServicePurpose::clientAuthority)
-    return permission.localHalf == CousinRouteHalf::source;
-  if (permission.purpose != ProdigyCousinServicePurpose::sibling &&
-      permission.purpose != ProdigyCousinServicePurpose::seeding) return false;
-  return topology.servingMode == StatefulTopologyServingMode::catchupOnly;
-}
-
-static inline uint64_t prodigyCousinPermissionServiceForRoles(
-    const ProdigyLocalCousinServicePermission& permission, const StatefulMeshRoles& roles)
-{
-  switch (permission.purpose) {
-    case ProdigyCousinServicePurpose::statefulCousin: return roles.cousin;
-    case ProdigyCousinServicePurpose::clientAuthority:
-      return permission.localHalf == CousinRouteHalf::source ?
-          MeshServices::constrainPrefixToGroup(permission.localCousinServicePrefix, 0) : roles.client;
-    case ProdigyCousinServicePurpose::sibling: return roles.sibling;
-    case ProdigyCousinServicePurpose::seeding: return roles.seeding;
-  }
-  return 0;
-}
-
-static inline bool prodigyCousinSourceSubscriptionMatches(
-    const ProdigyLocalCousinServicePermission& permission, uint64_t sourceService,
-    const bytell_hash_map<uint64_t, Subscription>& subscriptions, ContainerState state)
-{
-  if (permission.purpose == ProdigyCousinServicePurpose::statefulCousin) return true;
-  uint32_t matches = 0;
-  for (const auto& [key, subscription] : subscriptions) {
-    const bool selected = permission.purpose == ProdigyCousinServicePurpose::clientAuthority ?
-        (key == permission.peerCousinServicePrefix || key == permission.authorizedService) : key == sourceService;
-    if (selected && key == subscription.service && serviceBlueprintActiveAtContainerState(subscription, state)) ++matches;
-  }
-  return matches == 1;
-}
-
-static inline bool prodigyCousinPermissionPlanServiceMatches(
-    const ProdigyLocalCousinServicePermission& permission, const DeploymentPlan& plan)
-{
-  if (plan.config.applicationID != permission.localApplicationID ||
-      plan.config.deploymentID() != permission.localDeploymentID ||
-      plan.config.containerBlobSHA256 != permission.artifactSHA256 || plan.config.containerBlobBytes != permission.artifactBytes) return false;
-  // Legacy records predate purpose-bound route services.  They retain their
-  // original deployment-identity and stateful cousin-prefix contract; only v3
-  // permissions opt into the service and endpoint topology checks below.
-  if (permission.protocolVersion < ProdigyLocalCousinServicePermission::purposeVersion)
-    return plan.isStateful && plan.stateful.cousinPrefix == permission.localCousinServicePrefix;
-  if (permission.purpose == ProdigyCousinServicePurpose::sibling) {
-    if (plan.stateful.writerMode == StatefulWriterMode::globalSingleWriter) {
-      if (!prodigyGlobalSingleWriterPlanValid(plan) || permission.peerDeploymentID != plan.config.deploymentID()) return false;
-    } else {
-      const uint64_t legacySibling = plan.config.applicationID == 2 ? MeshRegistry::Pulse::siblings :
-          (plan.config.applicationID == 5 ? MeshRegistry::Radar::siblings :
-           (plan.config.applicationID == 10 ? MeshRegistry::Truth::siblings : 0));
-      if (!legacySibling || permission.localCousinServicePrefix != legacySibling) return false;
-    }
-  }
-  const bool automatic = permission.purpose != ProdigyCousinServicePurpose::statefulCousin;
-  const bool source = permission.localHalf == CousinRouteHalf::source;
-  if (!automatic) {
-    if (!plan.isStateful || plan.stateful.cousinPrefix != permission.localCousinServicePrefix ||
-        plan.useHostNetworkNamespace) return false;
-    // A private route derives both endpoints from the current container
-    // identity. Permission admission alone never authorizes a session: the
-    // private route, gateway, discovery and exact service are checked later.
-    if (plan.wormholes.empty() && plan.whiteholes.empty()) return true;
-    return source ? (plan.wormholes.empty() && prodigyCousinAutomaticWhiteholePlanValid(plan.whiteholes))
-                  : prodigyCousinProtectedWormholePlanValid(plan);
-  }
-  if (plan.useHostNetworkNamespace) return false;
-  if (source && !plan.whiteholes.empty() && !prodigyCousinAutomaticWhiteholePlanValid(plan.whiteholes) &&
-      !prodigyGlobalSingleWriterSiblingWhiteholePlanValid(permission, plan)) {
-    if (permission.purpose != ProdigyCousinServicePurpose::clientAuthority ||
-        !std::all_of(plan.whiteholes.begin(), plan.whiteholes.end(), [](const Whitehole& whitehole) {
-          return whiteholeDeclarationValid(whitehole) && whitehole.transport == ExternalAddressTransport::quic;
-        })) return false;
-  }
-  if (permission.purpose == ProdigyCousinServicePurpose::clientAuthority && source) {
-    if (plan.isStateful || plan.config.type != ApplicationType::stateless ||
-        (plan.config.applicationID != 6 && plan.config.applicationID != 11)) return false;
-    uint32_t matches = 0;
-    for (const auto& subscription : plan.subscriptions)
-      if (subscription.service == permission.peerCousinServicePrefix &&
-          serviceBlueprintActiveAtContainerState(subscription, ContainerState::healthy)) ++matches;
-    return matches == 1;
-  }
-  const bool shardedClient = permission.purpose == ProdigyCousinServicePurpose::clientAuthority &&
-      (plan.config.applicationID == 3 || plan.config.applicationID == 4);
-  const bool shardedSeed = permission.purpose == ProdigyCousinServicePurpose::seeding &&
-      (plan.config.applicationID == 3 || plan.config.applicationID == 4);
-  if (!plan.isStateful || plan.config.type != ApplicationType::stateful ||
-      (!shardedClient && !shardedSeed && !plan.stateful.neverShard) ||
-      ((shardedClient || shardedSeed) && permission.destinationShardGroups > 1 && plan.stateful.neverShard)) return false;
-  const uint16_t group = source && !shardedSeed ? 0 : permission.destinationShardGroup;
-  const auto roles = StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, group);
-  const uint64_t service = prodigyCousinPermissionServiceForRoles(permission, roles);
-  if (service == 0 || !roles.hasDistinctServices() ||
-      service != MeshServices::constrainPrefixToGroup(permission.localCousinServicePrefix, group)) return false;
-  return !automatic || permission.purpose == ProdigyCousinServicePurpose::clientAuthority || service != roles.client;
-}
-
-// Neuron cannot reproduce a full DeploymentPlan digest from its materialized
-// ContainerPlan. Brain owns that digest; Neuron independently checks every
-// local identity/service it can prove before projecting an authenticated lease.
-static inline bool prodigyCousinPermissionContainerPlanMatches(
-    const ProdigyLocalCousinServicePermission& permission, const ContainerPlan& plan, uint64_t service,
-    bool privateSession = false)
-{
-  if (plan.config.deploymentID() != permission.localDeploymentID || plan.config.applicationID != permission.localApplicationID ||
-      plan.config.containerBlobSHA256 != permission.artifactSHA256 || plan.config.containerBlobBytes != permission.artifactBytes) return false;
-  if (permission.purpose == ProdigyCousinServicePurpose::statefulCousin)
-    return plan.isStateful && service == plan.statefulMeshRoles.cousin;
-  const uint32_t groups = plan.isStateful ? plan.nShardGroups : 1;
-  const uint32_t group = plan.isStateful ? plan.shardGroup : 0;
-  if (!prodigyCousinServicePermissionGroupValid(permission, group, groups) ||
-      service != prodigyCousinPermissionServiceForRoles(permission, plan.statefulMeshRoles)) return false;
-  if (permission.localHalf == CousinRouteHalf::source ?
-      !prodigyCousinSourceContainerStateEligible(permission, plan.state, plan.runtimeReady, plan.statefulTopology) :
-      (plan.state != ContainerState::healthy || !plan.runtimeReady || !prodigyStatefulTopologyServesClients(plan.statefulTopology))) return false;
-  if (permission.localHalf == CousinRouteHalf::source &&
-      !prodigyCousinSourceSubscriptionMatches(permission, service, plan.subscriptions, plan.state)) return false;
-  if (permission.purpose == ProdigyCousinServicePurpose::clientAuthority && permission.localHalf == CousinRouteHalf::source) {
-    if (plan.isStateful || plan.config.type != ApplicationType::stateless ||
-        (!privateSession && !plan.whiteholes.empty() && !prodigyCousinAutomaticWhiteholePlanValid(plan.whiteholes))) return false;
-    return true; // The shared subscription check above admits only this exact peer prefix/shard.
-  }
-  return plan.isStateful && plan.config.type == ApplicationType::stateful && plan.statefulMeshRoles.hasDistinctServices() &&
-      (permission.purpose == ProdigyCousinServicePurpose::clientAuthority || service != plan.statefulMeshRoles.client);
 }
 
 // The materialized recovery owner and the sealed retained-recovery preparer
@@ -13719,14 +12038,6 @@ static void serialize(S&& serializer, FailedDeploymentOperatorCancellationPayloa
   serializer.value8b(record.completedAtMs);
 }
 
-struct FailedDeploymentQualificationCancellationPayload {
-  FailedDeploymentOperatorCancellationPayload base;
-  ProdigyQualificationStatefulCancellation scope;
-};
-template <typename S> static void serialize(S&& s, FailedDeploymentQualificationCancellationPayload& v) {
-  s.object(v.base); s.object(v.scope);
-}
-
 class FailedDeploymentRecord {
 public:
 
@@ -13742,8 +12053,6 @@ public:
   CancelDeploymentPhase cancellationPhase = CancelDeploymentPhase::none;
   uint64_t cancellationGeneration = 0;
   int64_t cancellationCompletedAtMs = 0;
-  bool hasQualificationCancellation = false;
-  ProdigyQualificationStatefulCancellation qualificationCancellation = {};
 };
 
 class DeploymentCancellationAcknowledgement {
@@ -13772,8 +12081,10 @@ static void serialize(S&& serializer, FailedDeploymentRecord& record)
   // the entire master-authority package.
   constexpr static char structuredPrefix[] = "PRODIGY_FAILED_DEPLOYMENT_REPORT_V1\0";
   constexpr static uint64_t structuredPrefixBytes = sizeof(structuredPrefix) - 1;
-  constexpr static char qualificationPrefix[] = "PRODIGY_OPERATOR_CANCEL_QUALIFICATION_V1\0";
-  constexpr static uint64_t qualificationPrefixBytes = sizeof(qualificationPrefix) - 1;
+  // Retired cross-cluster qualification cancellation. A record carrying this
+  // prefix fails closed instead of degrading to its reason text.
+  constexpr static char retiredQualificationPrefix[] = "PRODIGY_OPERATOR_CANCEL_QUALIFICATION_V1\0";
+  constexpr static uint64_t retiredQualificationPrefixBytes = sizeof(retiredQualificationPrefix) - 1;
   constexpr static char cancellationPrefix[] = "PRODIGY_OPERATOR_CANCEL_V1\0";
   constexpr static uint64_t cancellationPrefixBytes = sizeof(cancellationPrefix) - 1;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
@@ -13791,7 +12102,6 @@ static void serialize(S&& serializer, FailedDeploymentRecord& record)
     if (record.hasOperatorCancellation)
     {
       serializer.detachPersistentValue(record.operationID);
-      if (record.hasQualificationCancellation) serializer.detachPersistentValue(record.qualificationCancellation);
     }
     return;
   }
@@ -13814,15 +12124,8 @@ static void serialize(S&& serializer, FailedDeploymentRecord& record)
       payload.completedAtMs = record.cancellationCompletedAtMs;
 
       String serializedPayload = {};
-      if (record.hasQualificationCancellation) {
-        FailedDeploymentQualificationCancellationPayload qualified = {};
-        qualified.base = std::move(payload); qualified.scope = record.qualificationCancellation;
-        BitseryEngine::serialize(serializedPayload, qualified);
-        encoded.append(qualificationPrefix, qualificationPrefixBytes);
-      } else {
-        BitseryEngine::serialize(serializedPayload, payload);
-        encoded.append(cancellationPrefix, cancellationPrefixBytes);
-      }
+      BitseryEngine::serialize(serializedPayload, payload);
+      encoded.append(cancellationPrefix, cancellationPrefixBytes);
       encoded.append(serializedPayload);
     }
     else if (record.hasTerminalReport)
@@ -13850,20 +12153,18 @@ static void serialize(S&& serializer, FailedDeploymentRecord& record)
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
     record = {};
-    const bool qualified = encoded.size() >= qualificationPrefixBytes && memcmp(encoded.data(), qualificationPrefix, qualificationPrefixBytes) == 0;
-    if (qualified || (encoded.size() >= cancellationPrefixBytes && memcmp(encoded.data(), cancellationPrefix, cancellationPrefixBytes) == 0))
+    if (encoded.size() >= retiredQualificationPrefixBytes &&
+        memcmp(encoded.data(), retiredQualificationPrefix, retiredQualificationPrefixBytes) == 0)
     {
-      const uint64_t prefixBytes = qualified ? qualificationPrefixBytes : cancellationPrefixBytes;
-      String serializedPayload = encoded.substr(prefixBytes, encoded.size() - prefixBytes, Copy::no);
+      if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
+    if (encoded.size() >= cancellationPrefixBytes && memcmp(encoded.data(), cancellationPrefix, cancellationPrefixBytes) == 0)
+    {
+      String serializedPayload = encoded.substr(cancellationPrefixBytes, encoded.size() - cancellationPrefixBytes, Copy::no);
       FailedDeploymentOperatorCancellationPayload payload = {};
-      FailedDeploymentQualificationCancellationPayload qualification = {};
-      const bool decoded = qualified ? BitseryEngine::deserializeSafe(serializedPayload, qualification) : BitseryEngine::deserializeSafe(serializedPayload, payload);
-      if (qualified) payload = qualification.base;
-      if (decoded && (!qualified || (prodigyQualificationStatefulCancellationValid(qualification.scope) &&
-          qualification.scope.request.operationID == payload.operationID &&
-          qualification.scope.request.applicationID == payload.failure.applicationID &&
-          ((uint64_t(qualification.scope.request.applicationID) << 48) | qualification.scope.request.activeVersionID) == payload.failure.deploymentID &&
-          ((uint64_t(qualification.scope.request.applicationID) << 48) | qualification.scope.request.successorVersionID) == payload.successorDeploymentID)) &&
+      if (BitseryEngine::deserializeSafe(serializedPayload, payload) &&
           prodigyCanonicalOperationUUID(payload.operationID) &&
           payload.failure.applicationID != 0 && payload.failure.deploymentID != 0 &&
           payload.successorDeploymentID != 0 &&
@@ -13886,7 +12187,6 @@ static void serialize(S&& serializer, FailedDeploymentRecord& record)
         record.cancellationPhase = payload.phase;
         record.cancellationGeneration = payload.durableGeneration;
         record.cancellationCompletedAtMs = payload.completedAtMs;
-        if (qualified) { record.hasQualificationCancellation = true; record.qualificationCancellation = std::move(qualification.scope); }
         return;
       }
     }
@@ -14133,10 +12433,9 @@ public:
   Vector<uint64_t> flags;
 
   // Appended after the legacy payload tail. A zero protocolVersion means no
-  // startup authority was supplied, including initial all-master boot and
-  // legacy producers without the appended tail.
+  // startup authority was supplied, including legacy producers without the
+  // appended tail.
   ProdigyStatefulStoreSeedAuthority statefulStoreSeedAuthority = {.protocolVersion = 0};
-  GlobalSingleWriterMembershipProjection globalSingleWriterMembership = {.protocolVersion = 0};
 };
 
 enum class StatefulInitialStoreDisposition : uint64_t {
@@ -14263,23 +12562,18 @@ static void serialize(S&& serializer, ContainerParameters& params)
     if (!serializer.adapter().isCompletedSuccessfully())
     {
       serializer.object(params.statefulStoreSeedAuthority);
-      // A retired selected-home extension requires explicit migration; it
-      // must never be ignored while launching against the canonical app home.
-      if (!serializer.adapter().isCompletedSuccessfully()) {
-        serializer.object(params.globalSingleWriterMembership);
-        if (!prodigyGlobalSingleWriterLocalMember(params.globalSingleWriterMembership,params.deploymentID,params.uuid) || !serializer.adapter().isCompletedSuccessfully())
-          serializer.adapter().error(bitsery::ReaderError::InvalidData);
-      } else params.globalSingleWriterMembership = {.protocolVersion = 0};
+      // A further tail was the retired global single-writer membership. A
+      // payload carrying it must never launch, so it fails closed.
+      if (!serializer.adapter().isCompletedSuccessfully())
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
     }
     else
     {
       params.statefulStoreSeedAuthority = {.protocolVersion = 0};
-      params.globalSingleWriterMembership = {.protocolVersion = 0};
     }
   }
   else
   {
     serializer.object(params.statefulStoreSeedAuthority);
-    if (params.globalSingleWriterMembership.protocolVersion) serializer.object(params.globalSingleWriterMembership);
   }
 }

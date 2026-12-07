@@ -21,21 +21,27 @@ int main(int argc, char **argv)
     std::fputs("usage: prodigy_stateful_reseed_encode OUTPUT TARGET_CLUSTER STALE_DEPLOYMENT "
         "STALE_CONTAINER SOURCE_CLUSTER DONOR_DEPLOYMENT DONOR_CONTAINER SHARD SHARD_COUNT "
         "OPERATION REQUEST RETAIN_UNTIL_MS REPLACEMENT_DEPLOYMENT REPLACEMENT_CONTAINER "
-        "PLAN_SHA256 ROUTE TARGET_GATEWAY SOURCE_GATEWAY SEED_GENERATION\n", stderr);
+        "PLAN_SHA256 0 0 0 SEED_GENERATION\n"
+        "The three zero arguments are the retired cross-cluster route and gateway slots.\n", stderr);
     return 2;
   }
   MothershipStatefulReseedIntent intent;
   auto& stale = intent.stale;
   auto& source = intent.source;
+  // The reseed donor is always a member of the same cluster; the retired
+  // cross-cluster route and gateway arguments must be zero.
+  uint128_t retiredRoute = 0, retiredTargetGateway = 0, retiredSourceGateway = 0;
   if (!parseNumber(argv[2], stale.targetClusterUUID) || !parseNumber(argv[3], stale.targetDeploymentID) ||
       !parseNumber(argv[4], stale.targetContainerUUID) || !parseNumber(argv[5], source.sourceClusterUUID) ||
       !parseNumber(argv[6], source.sourceDeploymentID) || !parseNumber(argv[7], source.sourceContainerUUID) ||
       !parseNumber(argv[8], source.shardGroup) || !parseNumber(argv[9], source.nShardGroups) ||
       !parseNumber(argv[10], source.operationUUID) || !parseNumber(argv[11], source.requestUUID) ||
       !parseNumber(argv[12], source.retainUntilMilliseconds) || !parseNumber(argv[13], intent.replacementDeploymentID) ||
-      !parseNumber(argv[14], intent.replacementContainerUUID) || !parseNumber(argv[16], intent.seedRouteUUID) ||
-      !parseNumber(argv[17], intent.targetGatewayMachineUUID) || !parseNumber(argv[18], intent.sourceGatewayMachineUUID) ||
-      !parseNumber(argv[19], intent.seedGeneration)) return 2;
+      !parseNumber(argv[14], intent.replacementContainerUUID) || !parseNumber(argv[16], retiredRoute) ||
+      !parseNumber(argv[17], retiredTargetGateway) || !parseNumber(argv[18], retiredSourceGateway) ||
+      !parseNumber(argv[19], intent.seedGeneration) ||
+      retiredRoute != 0 || retiredTargetGateway != 0 || retiredSourceGateway != 0 ||
+      source.sourceClusterUUID != stale.targetClusterUUID) return 2;
   source.applicationID = stale.applicationID = uint16_t(stale.targetDeploymentID >> 48);
   source.storeKind = stale.storeKind = DeploymentIdentityStoreKind::kv;
   stale.shardGroup = source.shardGroup;

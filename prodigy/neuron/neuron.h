@@ -26,6 +26,7 @@
 #include <spawn.h>
 #include <time.h>
 #include <unistd.h>
+#include <openssl/crypto.h>
 
 #include <macros/bytes.h>
 #include <services/bitsery.h>
@@ -47,8 +48,6 @@
 #include <prodigy/brain/base.h>
 #include <prodigy/brain/timing.knobs.h>
 #include <prodigy/neuron/bgp.runtime.h>
-#include <prodigy/neuron/private.tunnel.bgp.runtime.h>
-#include <prodigy/neuron/masque.gateway.launch.h>
 #include <prodigy/neuron/containers.h>
 #include <prodigy/hot.retained.control.h>
 #include <prodigy/neuron/primary.balancer.handoff.h>
@@ -60,12 +59,7 @@
 #include <prodigy/machine.hardware.h>
 #include <prodigy/netdev.detect.h>
 #include <prodigy/transport.artifact.h>
-#include <prodigy/cluster.pair.projection.h>
-#include <prodigy/cross.cluster.mesh.route.h>
-#include <prodigy/cousin.discovery.h>
-#include <prodigy/cousin.session.h>
 #include <switchboard/overlay.route.h>
-#include <switchboard/pair.control.h>
 #include <switchboard/switchboard.h>
 #include <switchboard/whitehole.route.h>
 #include <switchboard/host.tcx.retention.h>
@@ -128,99 +122,18 @@ public:
 class Neuron : public NeuronBase, public RingInterface {
 protected:
 
-  // This is deliberately a local receipt cache, not a second authority
-  // ledger. Mothership/Brain supplies the durable authority and the typed
-  // system-container plan; Switchboard supplies the authenticated data-plane
-  // observation. A changed authority invalidates the old receipt before any
-  // /96 can remain originated.
-  struct CrossClusterMasqueGatewayRuntime {
-    struct PendingLaunch {
-      ContainerPlan plan;
-      uint64_t controlGeneration = 0;
-      uint128_t replaceContainerUUID = 0;
-      NeuronContainerMetricPolicy metricPolicy;
-      RetainedContainerStorageSource retainedSource;
-    };
-    // A physical gateway can terminate two independent pair authorities, but
-    // they must never share credentials, readiness, or a BGP lifecycle.
-    // `pairUUID` is the lifecycle key; gatewaySlot is an admission bound.
-    static constexpr uint8_t maximumAuthoritiesPerMachine = 2;
-    CrossClusterMasqueGatewayAuthority authority = {};
-    ProdigyCrossClusterMasqueGatewayReadiness readiness = {};
-    uint128_t systemContainerUUID = 0;
-    String readinessLaunchToken;
-    String recoveryLaunchToken;
-    bool systemPlanAdmitted = false;
-    bool sitePrefixAdvertised = false;
-    SwitchboardOverlayMachineRoute privateBGPFallback = {};
-    bool privateBGPFallbackInstalled = false;
-    bool privateBGPFallbackProgrammed = false;
-    // A failed program removal must survive a BGP-owner observer/replay.  The
-    // next authenticated terminal withdrawal retries the existing overlay
-    // reconciler instead of inferring absence from cleared desired-state bits.
-    bool privateBGPFallbackRemovalPending = false;
-    SwitchboardOverlayMachineRoute privateBGPFallbackRemovalRoute = {};
-    std::unique_ptr<NeuronPrivateTunnelBGPRuntime> privateTunnelBGP;
-    // A failed first connector construction owns neither a BGPHub peer nor its
-    // reconnect timer. Keep only a tuple-bound retry intent here; the Vault
-    // credential remains in privateTunnelBGP and is never serialized.
-    bool privateBGPStartupRetryPending = false;
-    uint32_t privateBGPStartupRetryAttempts = 0;
-    ProdigyCrossClusterPathFaultRequest faultLease = {};
-    ProdigyCrossClusterPathFaultRequest completedFaultLease = {};
-    bool faultLeaseActive = false, faultResumeAcknowledged = false;
-    uint64_t faultMonotonicDeadlineNs = 0;
-    // Volatile Vault delivery only. Neither this material nor the deferred
-    // launch frame is serialized into a Brain snapshot or container plan.
-    std::unique_ptr<ProdigyPairPrivateBGPSecretDeliveryResponse> gatewayBootstrap;
-    std::unique_ptr<PendingLaunch> pendingLaunch;
+  // Exact local process identity: pid, boot-relative start time, cgroup leaf
+  // and network namespace.  Worker exec endpoint proofs bind retained
+  // endpoints to it, so pid reuse cannot impersonate a retained process.
+  struct ProcessPeerIdentity {
+    pid_t pid = -1;
+    uint64_t startTime = 0;
+    String cgroupLeaf = {};
+    uint64_t netnsDevice = 0, netnsInode = 0;
+    bool operator==(const ProcessPeerIdentity& rhs) const
+    { return pid == rhs.pid && startTime == rhs.startTime && cgroupLeaf == rhs.cgroupLeaf && netnsDevice == rhs.netnsDevice && netnsInode == rhs.netnsInode; }
 
-    void revokeReadiness(void)
-    {
-      readiness = {};
-    }
-
-    bool authorityMatches(const CrossClusterMasqueGatewayAuthority& candidate) const
-    {
-      if (authority.pairUUID == 0 || candidate.generation != authority.generation)
-      {
-        return false;
-      }
-      String expected = {};
-      String observed = {};
-      auto expectedCopy = authority;
-      auto observedCopy = candidate;
-      return BitseryEngine::serialize(expected, expectedCopy) &&
-          BitseryEngine::serialize(observed, observedCopy) && expected == observed;
-    }
-  };
-
-  // This local Unix stream is intentionally not a NeuronHub stream: gateway
-  // health is an observation made after mTLS/routing, not a control command.
-  class CrossClusterMasqueGatewayReadinessListener final : public SocketBase {
-  public:
-    struct PeerIdentity {
-      pid_t pid = -1;
-      uint64_t startTime = 0;
-      String cgroupLeaf = {};
-      uint64_t netnsDevice = 0, netnsInode = 0;
-      bool operator==(const PeerIdentity& rhs) const
-      { return pid == rhs.pid && startTime == rhs.startTime && cgroupLeaf == rhs.cgroupLeaf && netnsDevice == rhs.netnsDevice && netnsInode == rhs.netnsInode; }
-    };
-    using PeerIdentityCapture = std::function<bool(pid_t, PeerIdentity&)>;
-    static constexpr uint32_t maximumFrameBytes = 512;
-    uint128_t containerUUID = 0;
-    String path;
-    String expectedCgroup;
-    uint32_t expectedHostID = 0;
-    bool recovery = false;
-    uint64_t recoveryEpoch = 0;
-    ProdigyGatewayLocalTuple recoveryTuple = {};
-    String recoveryToken = {};
-    PeerIdentity retainedIdentity = {};
-    PeerIdentityCapture capturePeerIdentity = capturePeerIdentityFromProc;
-
-    static bool capturePeerIdentityFromProc(pid_t pid, PeerIdentity& identity)
+    static bool captureFromProc(pid_t pid, ProcessPeerIdentity& identity)
     {
       identity = {};
       if (pid <= 0) return false;
@@ -251,170 +164,6 @@ protected:
       identity.cgroupLeaf.assign(cgroup.c_str() + 3, uint32_t(newline - (cgroup.c_str() + 3)));
       identity.netnsDevice = uint64_t(netns.st_dev); identity.netnsInode = uint64_t(netns.st_ino);
       return true;
-    }
-
-    void closeListener(void)
-    {
-      if (fd >= 0)
-      {
-        (void)::close(fd);
-        fd = -1;
-      }
-    }
-
-    void reset(void) override
-    {
-      SocketBase::reset();
-      containerUUID = 0;
-      path.clear();
-      expectedCgroup.clear();
-      recovery = false; recoveryEpoch = 0; recoveryTuple = {}; recoveryToken.clear(); retainedIdentity = {};
-    }
-
-    bool peerCgroupMatches(pid_t peerPID) const
-    {
-      if (peerPID <= 0 || expectedCgroup.size() == 0) return false;
-      String proc = {};
-      proc.snprintf<"/proc/{itoa}/cgroup"_ctv>(uint64_t(peerPID));
-      String actual = {};
-      Filesystem::openReadAtClose(-1, proc, actual, 512);
-      if (actual.size() == 0) return false;
-      String expected = {};
-      expected.assign("0::"_ctv);
-      expected.append(expectedCgroup);
-      expected.append("\n"_ctv);
-      return actual.equal(expected);
-    }
-
-    bool openFor(const Container& container, String *failure = nullptr)
-    {
-      closeListener();
-      containerUUID = container.plan.uuid;
-      expectedHostID = container.executionHostID;
-      if (container.runtimePath.empty() ||
-          !Container::gatewayReadinessSocketPath(container.plan.uuid, container.plan.system.gatewayLaunchToken, path) ||
-          path != container.plan.system.gatewayReadinessSocket) return false;
-      prodigyContainerCgroupProcLeafSuffix(container.name, expectedCgroup);
-      if (path.size() >= sizeof(sockaddr_un::sun_path)) return false;
-      fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-      if (fd < 0) return false;
-      (void)unlink(path.c_str());
-      sockaddr_un address = {};
-      address.sun_family = AF_UNIX;
-      memcpy(address.sun_path, path.data(), path.size());
-      const socklen_t length = socklen_t(offsetof(sockaddr_un, sun_path) + path.size() + 1);
-      if (::bind(fd, reinterpret_cast<sockaddr *>(&address), length) != 0 ||
-          ::chown(path.c_str(), uid_t(expectedHostID), gid_t(expectedHostID)) != 0 ||
-          ::chmod(path.c_str(), 0600) != 0 || ::listen(fd, 4) != 0)
-      {
-        if (failure) failure->assign("cross-cluster MASQUE readiness listener bind failed"_ctv);
-        closeListener();
-        (void)unlink(path.c_str());
-        return false;
-      }
-      return true;
-    }
-
-    bool openForRecovery(const Container& container, const String& socket, const String& token,
-                         const ProdigyGatewayLocalTuple& tuple, uint64_t epoch, String *failure = nullptr)
-    {
-      if (!prodigyGatewayLocalTupleValid(tuple) || !ContainerManager::gatewayRecoveryTokenValid(token) ||
-          socket.empty() || container.pid <= 0 || !capturePeerIdentity(container.pid, retainedIdentity)) return false;
-      closeListener(); containerUUID = container.plan.uuid; expectedHostID = container.executionHostID;
-      path.assign(socket); recovery = true; recoveryEpoch = epoch; recoveryTuple = tuple; recoveryToken.assign(token);
-      prodigyContainerCgroupProcLeafSuffix(container.name, expectedCgroup);
-      if (retainedIdentity.cgroupLeaf != expectedCgroup || path.size() >= sizeof(sockaddr_un::sun_path)) return false;
-      fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0); if (fd < 0) return false;
-      (void)unlink(path.c_str()); sockaddr_un address = {}; address.sun_family = AF_UNIX;
-      memcpy(address.sun_path, path.data(), path.size());
-      const socklen_t length = socklen_t(offsetof(sockaddr_un, sun_path) + path.size() + 1);
-      if (::bind(fd, reinterpret_cast<sockaddr *>(&address), length) != 0 ||
-          ::chown(path.c_str(), uid_t(expectedHostID), gid_t(expectedHostID)) != 0 ||
-          ::chmod(path.c_str(), 0600) != 0 || ::listen(fd, 4) != 0) {
-        if (failure) failure->assign("cross-cluster MASQUE recovery listener bind failed"_ctv);
-        closeListener(); (void)unlink(path.c_str()); return false;
-      }
-      return true;
-    }
-
-    void teardown(void)
-    {
-      closeListener();
-      if (path.size()) (void)unlink(path.c_str());
-      path.clear(); expectedCgroup.clear(); containerUUID = 0; recovery = false; recoveryEpoch = 0; recoveryTuple = {}; recoveryToken.clear(); retainedIdentity = {};
-    }
-
-    // The accepted stream itself is the readiness lease.  Neuron retains it
-    // after the initial record so EOF is an immediate withdrawal rather than
-    // a one-shot startup observation that can remain cached after path loss.
-    bool acceptCarrier(int& stream, pid_t& peerPID)
-    {
-      stream = -1;
-      peerPID = -1;
-      stream = accept4(fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-      if (stream < 0) return false;
-#ifdef SO_PEERCRED
-      ucred peer = {};
-      socklen_t peerLength = sizeof(peer);
-      PeerIdentity observed = {};
-      const bool credentialsOK = getsockopt(stream, SOL_SOCKET, SO_PEERCRED, &peer, &peerLength) == 0 &&
-          peerLength >= sizeof(peer) && Container::gatewayReadinessPeerIDsMatch(expectedHostID, peer.uid, peer.gid) &&
-          peerCgroupMatches(peer.pid) && (!recovery || (capturePeerIdentity(peer.pid, observed) && observed == retainedIdentity));
-      peerPID = credentialsOK ? peer.pid : -1;
-#else
-      const bool credentialsOK = false;
-#endif
-      if (!credentialsOK)
-      {
-        (void)::close(stream);
-        stream = -1;
-        return false;
-      }
-      return true;
-    }
-  };
-
-  class CrossClusterMasqueGatewayReadinessCarrier final : public StreamBase, public SocketBase {
-  public:
-    uint128_t containerUUID = 0;
-    pid_t peerPID = -1;
-    bool receiptAccepted = false;
-    bool recovery = false;
-    uint64_t recoveryEpoch = 0;
-    ProdigyGatewayLocalTuple recoveryTuple = {};
-    String recoveryToken = {};
-    uint8_t recoveryNonce[16] = {};
-    CrossClusterMasqueGatewayReadinessListener::PeerIdentity retainedIdentity = {};
-    CrossClusterMasqueGatewayReadinessListener::PeerIdentityCapture capturePeerIdentity =
-        CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc;
-    ProdigyGatewayLocalCarrierMode localMode = ProdigyGatewayLocalCarrierMode::undecided;
-    ProdigyGatewayLocalCarrierPhase localPhase = ProdigyGatewayLocalCarrierPhase::initial;
-    // The local carrier owns at most one in-flight gateway frame and one
-    // exact lease. Neither is an assertion that the dataplane is ready.
-    ProdigyCrossClusterPathFaultControl faultControl = {};
-    ProdigyCrossClusterPathFaultGatewayControlPayload faultFrame = {};
-    bool faultFramePending = false;
-    bool faultWaitingDown = false, faultWaitingRestore = false;
-    uint64_t faultDeadlineNs = 0;
-
-    CrossClusterMasqueGatewayReadinessCarrier()
-    {
-      rBuffer.reserve(CrossClusterMasqueGatewayReadinessListener::maximumFrameBytes);
-    }
-
-    void reset(void) override
-    {
-      StreamBase::reset();
-      SocketBase::reset();
-      containerUUID = 0;
-      peerPID = -1;
-      receiptAccepted = false;
-      recovery = false; recoveryEpoch = 0; recoveryTuple = {}; recoveryToken.clear(); memset(recoveryNonce, 0, sizeof(recoveryNonce));
-      retainedIdentity = {}; capturePeerIdentity = CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc;
-      localMode = ProdigyGatewayLocalCarrierMode::undecided; localPhase = ProdigyGatewayLocalCarrierPhase::initial;
-      faultControl = {}; faultFrame = {};
-      faultFramePending = false; faultWaitingDown = false; faultWaitingRestore = false; faultDeadlineNs = 0;
-      rBuffer.reserve(CrossClusterMasqueGatewayReadinessListener::maximumFrameBytes);
     }
   };
 
@@ -463,33 +212,10 @@ protected:
 
   NeuronIaaS *iaas;
   std::unique_ptr<NeuronBGPRuntime> bgp;
-  // Separate from `bgp`: this contains only authenticated MASQUE tunnel BGP
-  // desired state and can never add a provider peer or provider announcement.
-  Vector<CrossClusterMasqueGatewayRuntime> crossClusterMasqueGatewayRuntimes;
-  // Keep listener addresses stable while they are registered with Ring.
-  Vector<std::unique_ptr<CrossClusterMasqueGatewayReadinessListener>> crossClusterMasqueGatewayReadinessListeners;
-  // One held Unix stream per live gateway session.  Its lifetime, not merely
-  // receipt arrival, is the local proof that MASQUE still owns the route.
-  Vector<std::unique_ptr<CrossClusterMasqueGatewayReadinessCarrier>> crossClusterMasqueGatewayReadinessCarriers;
-  bytell_hash_map<uint128_t, CrossClusterMasqueGatewayReadinessCarrier *> activeCrossClusterMasqueGatewayReadinessCarriers;
-  TimeoutPacket privateBGPStartupRetryTick = {};
-  bool privateBGPStartupRetryQueued = false;
   std::unique_ptr<Switchboard> switchboard;
   std::unique_ptr<EthDevice> additionalIngressEth;
   std::unique_ptr<EthDevice> privateOverlayEth;
   bool privateOverlayHostRoutingReady = false;
-  bool publicIPv6EndpointTransitProgrammed = false;
-#if defined(PRODIGY_R142_PUBLIC_BGP_EXPORT_DIAGNOSTICS) && PRODIGY_R142_PUBLIC_BGP_EXPORT_DIAGNOSTICS
-  bool r142IngressOverlayRoutesReady = false;
-  bool r142IngressPeersReady = false;
-  bool r142IngressMapReady = false;
-  bool r142TransitMapReady = false;
-  bool r142EgressMapReady = false;
-  bool r142OverlayRouteCompleteness = false;
-  bool r142EndpointMapDependenciesReady = false;
-  bool r142PublicExportDiagnosticPublished = false;
-  uint64_t r142PublicExportDiagnosticFingerprint = 0;
-#endif
   // These are local ownership receipts for the exact links this Neuron made
   // restart-recoverable. They are not a second lifecycle authority: the pins
   // survive an unexpected same-boot process death, while the Guardian's
@@ -499,9 +225,6 @@ protected:
   bool retainedPrimaryHostTCXPresent = false;
   bool retainedPrivateOverlayHostTCXPresent = false;
   SwitchboardOverlayRoutingConfig overlayRoutingConfig;
-  Vector<SwitchboardPublicIPv6TunnelLastHop> publicIPv6TunnelLastHops;
-  Vector<ProdigyPublicIPv6EndpointOwnerRoute> publicIPv6EndpointOwnerRoutes;
-  Vector<ProdigyCrossClusterMasqueGatewayAuthorityProjection::CloudWorkerGrant> cloudWorkerGrants;
   ProdigyOverlayPresenceMirror<switchboard_overlay_prefix4_key> installedIngressOverlayPrefixes4;
   ProdigyOverlayPresenceMirror<switchboard_overlay_prefix6_key> installedIngressOverlayPrefixes6;
   ProdigyOverlayValueMirror<switchboard_overlay_machine_route_key, switchboard_overlay_machine_route> installedIngressOverlayRouteKeysFull;
@@ -511,16 +234,8 @@ protected:
   ProdigyOverlayValueMirror<switchboard_overlay_prefix6_key, switchboard_overlay_hosted_ingress_route6> installedIngressHostedIngressRouteKeys6;
   ProdigyOverlayPresenceMirror<switchboard_overlay_ingress_peer4_key> installedIngressOverlayPeers4;
   ProdigyOverlayPresenceMirror<switchboard_overlay_ingress_peer6_key> installedIngressOverlayPeers6;
-  ProdigyOverlayValueMirror<switchboard_public_ipv6_tunnel_ingress_key,
-                            switchboard_public_ipv6_tunnel_ingress_value> installedIngressPublicIPv6TunnelIngress;
-  ProdigyOverlayValueMirror<switchboard_public_ipv6_tunnel_ingress_key,
-                            switchboard_public_ipv6_tunnel_ingress_value> installedIngressPublicIPv6TunnelTransit;
   ProdigyOverlayValueMirror<switchboard_overlay_egress_device6_key,
                             switchboard_overlay_egress_device6_value> installedIngressOverlayEgressDevices;
-  ProdigyOverlayPresenceMirror<switchboard_public_ipv6_tunnel_site_key> installedIngressPublicIPv6TunnelSites;
-  ProdigyOverlayValueMirror<switchboard_public_ipv6_tunnel_last_hop_key,
-                            switchboard_public_ipv6_tunnel_last_hop_value> installedIngressPublicIPv6TunnelLastHops;
-  ProdigyOverlayPresenceMirror<switchboard_public_ipv6_tunnel_last_hop_outer_key> installedIngressPublicIPv6TunnelLastHopOuters;
   ProdigyOverlayPresenceMirror<switchboard_overlay_prefix4_key> installedEgressOverlayPrefixes4;
   ProdigyOverlayPresenceMirror<switchboard_overlay_prefix6_key> installedEgressOverlayPrefixes6;
   ProdigyOverlayValueMirror<switchboard_overlay_machine_route_key, switchboard_overlay_machine_route> installedOverlayRouteKeysFull;
@@ -564,13 +279,7 @@ protected:
     bool terminalRetirementPending = false;
     uint64_t launchAdmissionGeneration = 0;
     String planIdentity = {};
-    String boundGatewayRecoveryToken = {};
-    bool gatewayRecoveryTokenBound = false;
-    // Unlike a retained-process restore, this candidate has no surviving PID
-    // after an OS reboot. It stays under the same state-upload owner until the
-    // exact authority and bootstrap can perform an ordinary cold restart.
-    bool coldRestart = false;
-    // Exact retained plans keep their adopted network while readiness rebinds.
+    // A retried restore keeps the network it already adopted.
     bool networkRestored = false;
     std::unique_ptr<CoroutineGenerator<uint8_t>> runner;
 
@@ -607,16 +316,9 @@ protected:
   std::unique_ptr<BGPConfigurationRefreshOperation> bgpConfigurationRefresh;
   uint64_t runtimeEnvironmentGeneration = 0;
   TimeoutPacket bgpIPv6ReadinessRetryTick;
-  TimeoutPacket crossClusterPathFaultTick;
-  bool crossClusterPathFaultTickQueued = false;
   bool bgpIPv6ReadinessRetryQueued = false;
   uint32_t bgpIPv6ReadinessRetryAttempts = 0;
   uint64_t bgpIPv6ReadinessRetryPendingGeneration = 0;
-  // A missing pair is terminal for a cold retained gateway only after the
-  // current authenticated Brain stream has supplied its complete authority
-  // snapshot.  Before then, state upload and authority delivery may arrive in
-  // either order.
-  uint64_t crossClusterMasqueGatewayAuthorityProjectionGeneration = 0;
   bytell_hash_map<uint128_t, std::unique_ptr<StateUploadRestoreOperation>> pendingStateUploadRestores;
   constexpr static uint32_t maximumPendingStateUploadRestores = 64;
   // An authenticated state upload may arrive while the prior control
@@ -649,7 +351,7 @@ protected:
 
   struct WorkerExecEndpointProof {
     Switchboard::RetainedWormholeEndpoint endpoint;
-    CrossClusterMasqueGatewayReadinessListener::PeerIdentity process;
+    ProcessPeerIdentity process;
     uint64_t cgroupDevice = 0, cgroupInode = 0;
     uint64_t deploymentID = 0;
     String containerArtifactSHA256;
@@ -959,7 +661,6 @@ protected:
 
     TimeoutPacket tick;
     SwitchboardWormholeFlowGCCursor cursor;
-    SwitchboardPairAdmissionGCCursor pairAdmissionCursor;
     bool stopping = false;
 
     void arm(void)
@@ -998,7 +699,6 @@ protected:
         return;
       }
       (void)switchboardCleanupExpiredWormholeFlows(&map, monotonicNowNs(), cursor);
-      (void)switchboardCleanupExpiredPairAdmissionMaps(&map, monotonicNowNs(), pairAdmissionCursor);
       arm();
     }
   };
@@ -1458,19 +1158,6 @@ protected:
     return stream->beginTransportTLS(true);
   }
 
-  void appendPrivateCousinOverlayKeys(uint128_t container, uint128_t excluding, Vector<uint32_t>& keys) const override
-  {
-    const auto now = Time::msSinceBoot();
-    for (const auto& local : cousinSessionLocalPendings)
-      if (local.containerUUID == container && local.sessionUUID != excluding && local.expiresAtMs > now &&
-          local.localHalf == CousinRouteHalf::source && local.kind != ProdigyCousinSessionLocalKind::revoke &&
-          prodigyCousinSessionUsesPrivateContainerEndpoints(local.session))
-        prodigyAppendPairingOverlayKeys(local.session.destination.publicAddress.v6, keys);
-    for (const auto& admission : cousinAdmissionInstalled)
-      if (admission.privateContainerUUID == container && admission.sessionUUID != excluding && admission.expiresAtMs > now)
-        prodigyAppendPairingOverlayKeys(admission.privateSession.sourceAddress.v6, keys);
-  }
-
   uint32_t readyPrivateOverlayInterfaceIndex() const override
   {
     return privateOverlayHostRoutingReady && privateOverlayEth ? privateOverlayEth->ifidx : 0;
@@ -1520,51 +1207,7 @@ protected:
                                                   installedBalancerHostedIngressRouteKeys6);
   }
 
-  ProdigyOverlayValueMirror<switchboard_delegated_site_egress_key, switchboard_delegated_site_egress_value>
-      installedDelegatedSiteEgress;
-
-  bool syncDelegatedSiteEgress()
-  {
-    using Key = switchboard_delegated_site_egress_key;
-    using Value = switchboard_delegated_site_egress_value;
-    Vector<std::pair<Key, Value>> desired;
-    bool valid = true;
-    for (const auto& runtime : crossClusterMasqueGatewayRuntimes)
-    {
-      const auto& authority = runtime.authority;
-      if (authority.transport != CrossClusterGatewayTransport::ipv6InIpv6 || !authority.publicRelayUUID ||
-          authority.state != CrossClusterMasqueGatewayState::active || !runtime.privateBGPFallbackInstalled) continue;
-      if (!privateOverlayEth || !privateOverlayEth->ifidx) { valid = false; break; }
-      for (const auto& route : overlayRoutingConfig.machineRoutes)
-      {
-        if (!switchboardOverlayMachineIdentityIsValid(route.machineFragment) ||
-            (route.machineFragment >> 24) != authority.localSitePrefix.network.v6[11] ||
-            route.localContainerRedirectFragment || !route.sourceAddress.is6 || !route.nextHop.is6 ||
-            route.sourceAddress.isNull() || route.nextHop.isNull()) continue;
-        Key key = {};
-        std::memcpy(key.worker, route.nextHop.v6, 16);
-        std::memcpy(key.gateway, route.sourceAddress.v6, 16);
-        std::memcpy(key.destination_site, authority.peerSitePrefix.network.v6, 12);
-        Value value = {};
-        value.worker_machine = route.machineFragment; value.input_ifindex = privateOverlayEth->ifidx;
-        std::memcpy(value.public_source, authority.localPublicEndpoint.v6, 16);
-        std::memcpy(value.public_destination, authority.peerPublicEndpoint.v6, 16);
-        desired.emplace_back(key, value);
-      }
-    }
-
-    auto less = [](const Key& a, const Key& b) { return std::memcmp(&a, &b, sizeof(a)) < 0; };
-    auto equal = [](const Value& a, const Value& b) { return std::memcmp(&a, &b, sizeof(a)) == 0; };
-    std::sort(desired.begin(), desired.end(), [&](const auto& a, const auto& b) { return less(a.first, b.first); });
-    for (uint32_t i = 1; i < desired.size(); ++i)
-      if (!less(desired[i-1].first, desired[i].first) && !equal(desired[i-1].second, desired[i].second))
-        { valid = false; break; }
-    if (!valid) desired.clear();
-    return prodigySyncOverlayValueMap(tcx_ingress_program, "ovl_lanout6"_ctv, installedDelegatedSiteEgress,
-                                      desired, less, equal) && valid;
-  }
-
-  bool syncOverlayRoutingPrograms(bool *endpointMapsReady = nullptr)
+  bool syncOverlayRoutingPrograms(void)
   {
     const bool ingressOverlayRoutesReady = prodigySyncOverlayEgressRoutingProgram(
         tcx_ingress_program, overlayRoutingConfig, installedIngressOverlayPrefixes4,
@@ -1574,58 +1217,9 @@ protected:
     const bool ingressPeersReady = prodigySyncOverlayIngressPeers(
         tcx_ingress_program, overlayRoutingConfig, installedIngressOverlayPeers4,
         installedIngressOverlayPeers6);
-    bool converged = ingressOverlayRoutesReady && ingressPeersReady;
-    const bool ingressReady = prodigySyncPublicIPv6TunnelIngress(tcx_ingress_program, overlayRoutingConfig,
-                                                                 installedIngressPublicIPv6TunnelIngress);
-    const bool transitReady = prodigySyncPublicIPv6TunnelTransit(tcx_ingress_program, overlayRoutingConfig,
-                                                                 installedIngressPublicIPv6TunnelTransit);
     const bool egressReady = prodigySyncOverlayEgressDevices(tcx_ingress_program, overlayRoutingConfig,
                                                               installedIngressOverlayEgressDevices);
-#if defined(PRODIGY_R142_PUBLIC_BGP_EXPORT_DIAGNOSTICS) && PRODIGY_R142_PUBLIC_BGP_EXPORT_DIAGNOSTICS
-    const bool transitOwnerRoutesComplete = std::all_of(
-        installedIngressPublicIPv6TunnelTransit.entries.begin(),
-        installedIngressPublicIPv6TunnelTransit.entries.end(),
-        [&](const auto& transit) {
-          const uint32_t owner = transit.second.owner_machine;
-          return owner && std::any_of(installedIngressOverlayRouteKeysFull.entries.begin(),
-              installedIngressOverlayRouteKeysFull.entries.end(), [&](const auto& entry) {
-                return entry.first.fragment == owner &&
-                    entry.second.family == SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 &&
-                    entry.second.use_gateway_mac != SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT;
-              });
-        });
-    const bool endpointMapsReadyNow = ingressReady && transitReady && egressReady && converged &&
-        transitOwnerRoutesComplete;
-    if (endpointMapsReady) *endpointMapsReady = endpointMapsReadyNow;
-    r142IngressOverlayRoutesReady = ingressOverlayRoutesReady;
-    r142IngressPeersReady = ingressPeersReady;
-    r142IngressMapReady = ingressReady;
-    r142TransitMapReady = transitReady;
-    r142EgressMapReady = egressReady;
-    r142OverlayRouteCompleteness = transitOwnerRoutesComplete;
-    r142EndpointMapDependenciesReady = endpointMapsReadyNow;
-#else
-    if (endpointMapsReady)
-      *endpointMapsReady = ingressReady && transitReady && egressReady && converged &&
-          std::all_of(installedIngressPublicIPv6TunnelTransit.entries.begin(),
-              installedIngressPublicIPv6TunnelTransit.entries.end(), [&](const auto& transit) {
-                const uint32_t owner = transit.second.owner_machine;
-                return owner && std::any_of(installedIngressOverlayRouteKeysFull.entries.begin(),
-                    installedIngressOverlayRouteKeysFull.entries.end(), [&](const auto& entry) {
-                      return entry.first.fragment == owner &&
-                          entry.second.family == SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 &&
-                          entry.second.use_gateway_mac != SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT;
-                    });
-              });
-#endif
-    converged = ingressReady && transitReady && egressReady && converged;
-    converged = syncDelegatedSiteEgress() && converged;
-    converged = prodigySyncPublicIPv6TunnelLastHopOuters(tcx_ingress_program, overlayRoutingConfig,
-                                                         installedIngressPublicIPv6TunnelLastHopOuters) && converged;
-    converged = prodigySyncPublicIPv6TunnelLastHops(tcx_ingress_program, overlayRoutingConfig,
-                                                    installedIngressPublicIPv6TunnelLastHops) && converged;
-    converged = prodigySyncPublicIPv6TunnelSites(tcx_ingress_program, overlayRoutingConfig,
-                                                  installedIngressPublicIPv6TunnelSites) && converged;
+    bool converged = ingressOverlayRoutesReady && ingressPeersReady && egressReady;
 
     converged = prodigySyncOverlayEgressRoutingProgram(tcx_egress_program,
                                            overlayRoutingConfig,
@@ -1641,24 +1235,6 @@ protected:
     converged = syncContainerOverlayRoutingPrograms() && converged;
     publishOrdinaryPublicForwardingPrefixes();
     return converged;
-  }
-
-  bool crossClusterPrivateBGPFallbackProgrammed(
-      const SwitchboardOverlayMachineRoute& route) const
-  {
-    if (!prodigyOverlaySiteRouteMirrorContains(installedIngressOverlaySiteRouteSets, route) ||
-        !prodigyOverlaySiteRouteMirrorContains(installedOverlaySiteRouteSets, route) ||
-        !prodigyOverlaySiteRouteMirrorContains(installedBalancerOverlaySiteRouteSets, route)) return false;
-    for (const auto& [uuid, container] : containers)
-    {
-      (void)uuid;
-      if (container == nullptr || container->plan.useHostNetworkNamespace) continue;
-      // Declared-only containers install their site entry when a pairing needs
-      // it. The site's gateway readiness cannot depend on a future pairing.
-      if (container->plan.networkAccess != ContainerNetworkAccess::declaredOnly &&
-          !container->peerOverlaySiteRouteInstalled(route)) return false;
-    }
-    return true;
   }
 
   void collectWhiteholeBindings(Vector<std::pair<portal_definition, switchboard_whitehole_binding>>& desiredBindings)
@@ -2134,27 +1710,6 @@ protected:
       // coroutines verify their generation before they can publish.
       resetContainerLaunchControlForBrainReplacement();
       brain = nullptr;
-      cloudWorkerGrants.clear();
-      overlayRoutingConfig.cloudWorkerSiteRoutes.clear();
-      overlayRoutingConfig.publicIPv6TunnelIngress.clear();
-      if (!publicIPv6TunnelLastHops.empty())
-      {
-        publicIPv6TunnelLastHops.clear();
-        overlayRoutingConfig.publicIPv6TunnelLastHops.clear();
-        syncOverlayRoutingPrograms();
-      }
-      // The authenticated Brain stream is the sole owner of local endpoint
-      // forwarding.  Losing it must not retain a /128 toward a departed peer.
-      if (!publicIPv6EndpointOwnerRoutes.empty())
-      {
-        for (const auto& route : publicIPv6EndpointOwnerRoutes)
-          (void)retireLegacyPublicEndpointRoute(route);
-        publicIPv6EndpointOwnerRoutes.clear();
-      }
-      publicIPv6EndpointTransitProgrammed = false;
-      overlayRoutingConfig.publicIPv6TunnelTransit.clear();
-      publishUpstreamIngressForwardingReadiness();
-      syncOverlayRoutingPrograms();
     }
 
     // Keep replaced brain-control stream objects alive until their own close CQE
@@ -2529,9 +2084,13 @@ protected:
       schedulePostExecDigestFaultTick();
     }
     const String& reportedDigest = faultDigest.empty() ? installedBundleDigest : faultDigest;
+    // Capability tail: projection(1), two retired zero bytes (formerly the
+    // cluster-pair and cousin-discovery capabilities), lifecycle(1). The
+    // Brain reads the slots positionally, so the retired bytes stay zero.
     if (controlTransportCredentials.enabled)
       Message::construct(outbound, NeuronTopic::registration, bootTimeMs, kernel, osID, osVersionID,
-                         haveFragments(), reportedDigest, uint8_t(1), uint8_t(3), uint8_t(1), uint8_t(1), uint8_t(3));
+                         haveFragments(), reportedDigest, uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1));
+
     else
       Message::construct(outbound, NeuronTopic::registration, bootTimeMs, kernel, osID, osVersionID,
                          haveFragments(), installedBundleDigest);
@@ -4012,61 +3571,11 @@ protected:
     };
   }
 
-  static bool buildContainerWormholeDesiredState(const ContainerPlan& plan,
-                                                 const Vector<Wormhole>& wormholes,
+  static bool buildContainerWormholeDesiredState(const Vector<Wormhole>& wormholes,
                                                  SwitchboardWormholeDesiredState& desired)
   {
-    return prodigyBuildCousinWormholeDesiredState(
-        wormholes, plan.isStateful, plan.statefulMeshRoles.cousin, plan.advertisements, desired);
-  }
-
-  // A fleet replay can predate the protected desired-state envelope.  The
-  // locally retained plan is still sufficient to derive its required listener
-  // protection, so preserve every incoming protected port and add the local
-  // requirement before handing state to Switchboard.
-  static bool strengthenWormholeDesiredStateForLocalPlan(const ContainerPlan& plan,
-                                                         SwitchboardWormholeDesiredState& desired)
-  {
-    SwitchboardWormholeDesiredState local = {};
-    if (buildContainerWormholeDesiredState(plan, desired.wormholes, local) == false)
-    {
-      return false;
-    }
-
-    for (uint16_t requiredPort : local.pairAdmissionTCPPorts)
-    {
-      bool present = false;
-      for (uint16_t port : desired.pairAdmissionTCPPorts)
-      {
-        if (port == requiredPort)
-        {
-          present = true;
-          break;
-        }
-      }
-      if (present)
-      {
-        continue;
-      }
-
-      Vector<uint16_t> merged = {};
-      merged.reserve(desired.pairAdmissionTCPPorts.size() + 1);
-      bool inserted = false;
-      for (uint16_t port : desired.pairAdmissionTCPPorts)
-      {
-        if (inserted == false && requiredPort < port)
-        {
-          merged.push_back(requiredPort);
-          inserted = true;
-        }
-        merged.push_back(port);
-      }
-      if (inserted == false)
-      {
-        merged.push_back(requiredPort);
-      }
-      desired.pairAdmissionTCPPorts = std::move(merged);
-    }
+    desired = {};
+    desired.wormholes = wormholes;
     return prodigyWormholeDesiredStateValid(desired);
   }
 
@@ -4082,25 +3591,15 @@ protected:
 
     if (prodigyWormholeDesiredStateValid(desired) == false)
     {
-      basics_log("neuron wormhole refresh rejected invalid cousin protection containerID=%u count=%u\n",
+      basics_log("neuron wormhole refresh rejected invalid desired state containerID=%u count=%u\n",
                  containerID,
                  unsigned(container->plan.wormholes.size()));
       return false;
     }
 
-    bool gatewayListener = false;
-    if (container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-    {
-      const auto *runtime = crossClusterMasqueGatewayRuntimeForContainer(container->plan.uuid);
-      if (runtime == nullptr || !runtime->systemPlanAdmitted ||
-          !admitCrossClusterMasqueGatewaySystemPlan(container->plan) ||
-          !prodigyCrossClusterMasqueGatewayWormholesMatch(runtime->authority, desired.wormholes) ||
-          !desired.pairAdmissionTCPPorts.empty()) return false;
-      gatewayListener = runtime->authority.localRole == CrossClusterMasqueGatewayRole::listener;
-    }
     activeSwitchboard->setLocalContainerSubnet(lcsubnet6);
     SwitchboardWormholeOperationStatus status =
-        openWorkerWormholes(*activeSwitchboard, containerID, desired, gatewayListener, container);
+        openWorkerWormholes(*activeSwitchboard, containerID, desired, container);
     if (status != SwitchboardWormholeOperationStatus::applied)
     {
       basics_log("neuron wormhole refresh failed containerID=%u count=%u\n",
@@ -4125,9 +3624,9 @@ protected:
     }
 
     SwitchboardWormholeDesiredState desired = {};
-    if (buildContainerWormholeDesiredState(container->plan, container->plan.wormholes, desired) == false)
+    if (buildContainerWormholeDesiredState(container->plan.wormholes, desired) == false)
     {
-      basics_log("neuron wormhole refresh rejected invalid local cousin protection count=%u\n",
+      basics_log("neuron wormhole refresh rejected invalid local desired state count=%u\n",
                  unsigned(container->plan.wormholes.size()));
       return;
     }
@@ -4184,1506 +3683,6 @@ protected:
     }
 
     return bgp.get();
-  }
-
-  CrossClusterMasqueGatewayRuntime *crossClusterMasqueGatewayRuntimeForPair(uint128_t pairUUID)
-  {
-    if (pairUUID == 0) return nullptr;
-    for (auto& runtime : crossClusterMasqueGatewayRuntimes)
-      if (runtime.authority.pairUUID == pairUUID) return &runtime;
-    return nullptr;
-  }
-
-  CrossClusterMasqueGatewayRuntime *crossClusterMasqueGatewayRuntimeForContainer(uint128_t containerUUID)
-  {
-    if (containerUUID == 0) return nullptr;
-    for (auto& runtime : crossClusterMasqueGatewayRuntimes)
-      if (runtime.systemContainerUUID == containerUUID) return &runtime;
-    return nullptr;
-  }
-
-  CrossClusterMasqueGatewayReadinessListener *crossClusterMasqueGatewayListenerForContainer(uint128_t containerUUID)
-  {
-    for (const auto& listener : crossClusterMasqueGatewayReadinessListeners)
-      if (listener != nullptr && listener->containerUUID == containerUUID) return listener.get();
-    return nullptr;
-  }
-
-  CrossClusterMasqueGatewayReadinessCarrier *crossClusterMasqueGatewayCarrierForContainer(uint128_t containerUUID)
-  {
-    const auto found = activeCrossClusterMasqueGatewayReadinessCarriers.find(containerUUID);
-    return found == activeCrossClusterMasqueGatewayReadinessCarriers.end() ? nullptr : found->second;
-  }
-
-  void scheduleCrossClusterPathFaultTick()
-  {
-    if (crossClusterPathFaultTickQueued) return;
-    crossClusterPathFaultTick.clear(); crossClusterPathFaultTick.originator = this;
-    crossClusterPathFaultTick.setTimeoutMs(250); crossClusterPathFaultTickQueued = true;
-    Ring::queueTimeout(&crossClusterPathFaultTick);
-  }
-
-  // Admission is against the retained full authority, not against the compact
-  // gateway frame. Queueing is not a successful pause: the response must be
-  // joined with the gateway's observed session state and private BGP owner.
-  bool queueCrossClusterPathFaultGatewayControl(const ProdigyCrossClusterPathFaultControl& control)
-  {
-    if (!prodigyCrossClusterPathFaultControlValid(control) || control.response) return false;
-    auto *runtime = crossClusterMasqueGatewayRuntimeForPair(control.request.authority.pairUUID);
-    if (runtime == nullptr || !runtime->systemPlanAdmitted ||
-        !runtime->authorityMatches(control.request.authority) || !runtime->privateTunnelBGP) return false;
-    auto *carrier = crossClusterMasqueGatewayCarrierForContainer(runtime->systemContainerUUID);
-    const auto container = containers.find(runtime->systemContainerUUID);
-    if (!carrier || !carrier->receiptAccepted || carrier->fd < 0 || carrier->faultFramePending ||
-        carrier->faultWaitingDown || carrier->faultWaitingRestore ||
-        carrier->pendingSend || container == containers.end() || !container->second ||
-        container->second->pid != carrier->peerPID || container->second->pendingDestroy) return false;
-    struct timespec now = {};
-    if (clock_gettime(CLOCK_REALTIME, &now) != 0 || now.tv_sec < 0) return false;
-    const uint64_t nowMs = uint64_t(now.tv_sec) * 1000 + uint64_t(now.tv_nsec) / 1000000;
-    if (control.request.expiresAtMilliseconds <= nowMs ||
-        control.request.expiresAtMilliseconds - nowMs > 60000) return false;
-    if (runtime->faultLeaseActive) {
-      if (!prodigyCrossClusterPathFaultRequestEqual(runtime->faultLease, control.request)) return false;
-    } else if (control.action != ProdigyCrossClusterPathFaultGatewayAction::pause ||
-               !runtime->readiness.authenticatedMasqueQUICReady) return false;
-    ProdigyCrossClusterPathFaultGatewayControlPayload frame = {};
-    String encoded = {};
-    if (!prodigyCrossClusterPathFaultGatewayLeasePayload(control.request, control.action, frame) ||
-        !prodigyEncodeCrossClusterPathFaultGatewayControlFrame(frame, encoded)) return false;
-    if (!runtime->faultLeaseActive) {
-      const uint64_t nowNs = monotonicNowNs(); if (!nowNs) return false;
-      if (!runtime->privateTunnelBGP->beginCrossClusterPathFault(control.request, runtime->authority.localIdentitySHA256)) return false;
-      runtime->faultMonotonicDeadlineNs = nowNs + (control.request.expiresAtMilliseconds - nowMs) * 1000000ULL;
-      runtime->completedFaultLease = {};
-    }
-    runtime->faultLease = control.request; runtime->faultLeaseActive = true;
-    // A deliberate path fault is a terminal fence for startup retries.  The
-    // existing fault recovery owns any later, authenticated BGP restoration.
-    cancelPrivateBGPStartupRetry(*runtime);
-    carrier->faultDeadlineNs = runtime->faultMonotonicDeadlineNs;
-    carrier->faultControl = control; carrier->faultFrame = frame; carrier->faultFramePending = true;
-    if (control.action == ProdigyCrossClusterPathFaultGatewayAction::pause)
-      (void)revokeCrossClusterMasqueGatewayReadiness(carrier->containerUUID);
-    if (carrier->localMode == ProdigyGatewayLocalCarrierMode::v2) {
-      ProdigyGatewayLocalControlFrame local = {};
-      local.direction = ProdigyGatewayLocalDirection::neuronToGateway;
-      local.kind = ProdigyGatewayLocalKind::pathFault; local.pathFault = frame;
-      if (!prodigyGatewayLocalControlFrameAllowedForSend(carrier->localPhase, local) ||
-          !prodigyEncodeGatewayLocalControlFrame(local, encoded)) return false;
-    }
-    carrier->wBuffer.append(encoded); Ring::queueSend(carrier);
-    scheduleCrossClusterPathFaultTick();
-    return true;
-  }
-
-  void finishCrossClusterPathFaultGatewayControl(
-      CrossClusterMasqueGatewayReadinessCarrier *carrier,
-      const ProdigyCrossClusterPathFaultGatewayControlPayload& response)
-  {
-    if (!carrier || !carrier->faultFramePending) return;
-    auto result = carrier->faultControl;
-    result.response = true; result.accepted = false;
-    result.sessionReady = response.authenticatedReady; result.bgpReady = false;
-    auto *runtime = crossClusterMasqueGatewayRuntimeForContainer(carrier->containerUUID);
-    if (runtime && runtime->privateTunnelBGP && !response.accepted && result.action == ProdigyCrossClusterPathFaultGatewayAction::pause) {
-      auto acceptedResponse = response; acceptedResponse.accepted = true;
-      if (prodigyCrossClusterPathFaultGatewayLeaseResponseMatches(carrier->faultFrame, acceptedResponse)) {
-        // The gateway rejected the pause. Its next authenticated readiness
-        // frame permits the BGP owner to restore without waiting for expiry.
-        runtime->faultResumeAcknowledged = true;
-      }
-    }
-    if (runtime && runtime->authorityMatches(result.request.authority) && runtime->privateTunnelBGP &&
-        prodigyCrossClusterPathFaultGatewayLeaseResponseMatches(carrier->faultFrame, response)) {
-      struct ObservedSession final : ProdigyCrossClusterPathFaultSessionControl {
-        bool ready;
-        explicit ObservedSession(bool value) : ready(value) {}
-        bool pause(const ProdigyCrossClusterPathFaultRequest&) override { return true; }
-        bool query(const ProdigyCrossClusterPathFaultRequest&, bool& value) override { value = ready; return true; }
-        bool resume(const ProdigyCrossClusterPathFaultRequest&) override { return true; }
-      } observed(response.authenticatedReady);
-      if (result.action == ProdigyCrossClusterPathFaultGatewayAction::pause) {
-        result.accepted = runtime->privateTunnelBGP->pauseCrossClusterPathFault(
-            result.request, runtime->authority.localIdentitySHA256, observed);
-        // The exact lease is retained and BGP withdrawn even if QUIC cleanup
-        // is still in flight. A later query must establish the down state.
-        (void)revokeCrossClusterMasqueGatewayReadiness(carrier->containerUUID);
-        carrier->faultWaitingDown = !result.accepted &&
-            runtime->privateTunnelBGP->hasCrossClusterPathFault(result.request);
-      } else if (result.action == ProdigyCrossClusterPathFaultGatewayAction::query) {
-        bool sessionReady = false, bgpReady = false;
-        result.accepted = runtime->privateTunnelBGP->queryCrossClusterPathFault(
-            result.request, runtime->authority.localIdentitySHA256, observed, sessionReady, bgpReady);
-        result.sessionReady = sessionReady; result.bgpReady = bgpReady;
-      } else if (result.action == ProdigyCrossClusterPathFaultGatewayAction::resume) {
-        // Acceptance only releases the gateway fence. Fresh authenticated
-        // readiness and BGP establishment are observed independently.
-        runtime->faultResumeAcknowledged = true;
-        carrier->faultWaitingRestore = true;
-      }
-    }
-    carrier->faultFramePending = false;
-    if (carrier->faultWaitingDown || carrier->faultWaitingRestore) {
-      scheduleCrossClusterPathFaultTick(); return;
-    }
-    if (brain && brain->fd >= 0) {
-      String encoded = {}; if (BitseryEngine::serialize(encoded, result)) {
-        Message::construct(brain->wBuffer, NeuronTopic::crossClusterPathFault, encoded); Ring::queueSend(brain);
-      }
-    }
-  }
-
-  void closeCrossClusterMasqueGatewayCarriers(uint128_t containerUUID)
-  {
-    activeCrossClusterMasqueGatewayReadinessCarriers.erase(containerUUID);
-    for (const auto& carrier : crossClusterMasqueGatewayReadinessCarriers)
-    {
-      if (carrier != nullptr && carrier->containerUUID == containerUUID)
-        queueCloseIfActive(carrier.get());
-    }
-  }
-
-  void removeCrossClusterMasqueGatewayListener(uint128_t containerUUID)
-  {
-    closeCrossClusterMasqueGatewayCarriers(containerUUID);
-    for (auto it = crossClusterMasqueGatewayReadinessListeners.begin();
-         it != crossClusterMasqueGatewayReadinessListeners.end(); ++it)
-    {
-      if (*it != nullptr && (*it)->containerUUID == containerUUID)
-      {
-        RingDispatcher::eraseMultiplexee(it->get());
-        (*it)->teardown();
-        crossClusterMasqueGatewayReadinessListeners.erase(it);
-        return;
-      }
-    }
-  }
-
-  // /proc/net/ipv6_route omits rtm_protocol.  A route that merely resembles
-  // ours must not be deleted during an authority handoff, so inspect the
-  // kernel route dump and retain only exact protocol-242 records that this
-  // Neuron created.
-  int softwareOwnedIPv6RouteGateways(const IPAddress& destination, unsigned ifidx,
-                                     Vector<IPAddress>& gateways)
-  {
-    gateways.clear();
-    const int fd = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-    if (fd < 0) return -1;
-    sockaddr_nl local = {}; local.nl_family = AF_NETLINK;
-    if (::bind(fd, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0) {
-      ::close(fd); return -1;
-    }
-    struct { nlmsghdr header; rtmsg route; } request = {};
-    request.header.nlmsg_len = NLMSG_LENGTH(sizeof(rtmsg));
-    request.header.nlmsg_type = RTM_GETROUTE;
-    request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
-    request.header.nlmsg_seq = 1;
-    request.route.rtm_family = AF_INET6;
-    if (::send(fd, &request, request.header.nlmsg_len, 0) != ssize_t(request.header.nlmsg_len)) {
-      ::close(fd); return -1;
-    }
-    bool complete = false;
-    while (!complete) {
-      alignas(nlmsghdr) uint8_t buffer[32 * 1024] = {};
-      const ssize_t received = ::recv(fd, buffer, sizeof(buffer), MSG_TRUNC);
-      if (received < 0 && errno == EINTR) continue;
-      if (received <= 0 || static_cast<size_t>(received) > sizeof(buffer)) { ::close(fd); return -1; }
-      int remaining = int(received);
-      for (auto *header = reinterpret_cast<nlmsghdr *>(buffer); NLMSG_OK(header, remaining);
-           header = NLMSG_NEXT(header, remaining)) {
-        if (header->nlmsg_seq != request.header.nlmsg_seq) continue;
-        if (header->nlmsg_flags & NLM_F_DUMP_INTR) { ::close(fd); return -1; }
-        if (header->nlmsg_type == NLMSG_DONE) {
-          if (NLMSG_PAYLOAD(header, 0) >= sizeof(int) && *static_cast<int *>(NLMSG_DATA(header)) != 0) {
-            ::close(fd); return -1;
-          }
-          complete = true; break;
-        }
-        if (header->nlmsg_type == NLMSG_ERROR) { ::close(fd); return -1; }
-        if (header->nlmsg_type != RTM_NEWROUTE || NLMSG_PAYLOAD(header, 0) < sizeof(rtmsg)) continue;
-        const auto *route = reinterpret_cast<const rtmsg *>(NLMSG_DATA(header));
-        if (route->rtm_family != AF_INET6 || route->rtm_table != RT_TABLE_MAIN || route->rtm_dst_len != 128 ||
-            route->rtm_src_len || route->rtm_type != RTN_UNICAST || route->rtm_protocol != 242) continue;
-        IPAddress observedDestination = {}, gateway = {};
-        unsigned observedIfidx = 0;
-        int attributes = RTM_PAYLOAD(header);
-        for (auto *attribute = RTM_RTA(route); RTA_OK(attribute, attributes); attribute = RTA_NEXT(attribute, attributes)) {
-          if (attribute->rta_type == RTA_DST && RTA_PAYLOAD(attribute) == 16) {
-            observedDestination.is6 = true;
-            std::memcpy(observedDestination.v6, RTA_DATA(attribute), 16);
-          } else if (attribute->rta_type == RTA_GATEWAY && RTA_PAYLOAD(attribute) == 16) {
-            gateway.is6 = true;
-            std::memcpy(gateway.v6, RTA_DATA(attribute), 16);
-          } else if (attribute->rta_type == RTA_OIF && RTA_PAYLOAD(attribute) == sizeof(unsigned)) {
-            std::memcpy(&observedIfidx, RTA_DATA(attribute), sizeof(observedIfidx));
-          }
-        }
-        if (observedDestination.equals(destination) && observedIfidx == ifidx && gateway.is6 && !gateway.isNull())
-          gateways.push_back(gateway);
-      }
-    }
-    ::close(fd);
-    return 0;
-  }
-
-  bool removeSoftwareOwnedIPv6Route(EthDevice& device, const IPAddress& destination, const IPAddress& gateway)
-  {
-    IPPrefix prefix = {}; prefix.network = destination; prefix.cidr = 128;
-    device.generateRequest([&](NetlinkMessage *request) {
-      device.socket.addRoute(request, 0, device.ifidx, prefix, gateway, {});
-      auto *header = reinterpret_cast<nlmsghdr *>(request->data);
-      reinterpret_cast<rtmsg *>(NLMSG_DATA(header))->rtm_protocol = 242;
-      header->nlmsg_type = RTM_DELROUTE;
-      header->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
-    });
-    return device.flushDiscardChecked();
-  }
-
-  bool removeSoftwareOwnedIPv6Routes(EthDevice& device, const IPAddress& destination)
-  {
-    Vector<IPAddress> gateways = {};
-    if (softwareOwnedIPv6RouteGateways(destination, device.ifidx, gateways) != 0) return false;
-    for (const auto& gateway : gateways)
-      if (!removeSoftwareOwnedIPv6Route(device, destination, gateway)) return false;
-    return softwareOwnedIPv6RouteGateways(destination, device.ifidx, gateways) == 0 && gateways.empty();
-  }
-
-  // The delegated LAN relay is the one authorized edge route.  It does not
-  // create a worker-to-worker path.
-  bool reconcileDelegatedGatewayRoute(const CrossClusterMasqueGatewayAuthority& authority, bool assign)
-  {
-    if (!authority.publicRelayUUID) return true;
-    if (!privateOverlayEth || !privateOverlayEth->ifidx) return false;
-    auto& device = *privateOverlayEth;
-    Vector<IPAddress> softwareRoutes = {};
-    if (softwareOwnedIPv6RouteGateways(authority.peerPublicEndpoint, device.ifidx, softwareRoutes) != 0) return false;
-    bool retainedRelayRoute = false;
-    for (const auto& gateway : softwareRoutes)
-      if (gateway.equals(authority.siteRouterLinkLocalIPv6)) retainedRelayRoute = true;
-      else
-        if (!removeSoftwareOwnedIPv6Route(device, authority.peerPublicEndpoint, gateway)) return false;
-    IPPrefix destination = {}; destination.network = authority.peerPublicEndpoint; destination.cidr = 128;
-    if (!assign) return removeSoftwareOwnedIPv6Routes(device, authority.peerPublicEndpoint);
-    if (retainedRelayRoute) return true;
-    device.generateRequest([&](NetlinkMessage *request) {
-      device.socket.addRoute(request, 0, device.ifidx, destination, authority.siteRouterLinkLocalIPv6, {});
-      auto *header = reinterpret_cast<nlmsghdr *>(request->data);
-      reinterpret_cast<rtmsg *>(NLMSG_DATA(header))->rtm_protocol = 242;
-    });
-    return device.flushDiscardChecked();
-  }
-
-  bool retireLegacyPublicEndpointRoute(const ProdigyPublicIPv6EndpointOwnerRoute& route)
-  {
-    if (!prodigyPublicIPv6EndpointOwnerRouteValid(route)) return false;
-    // R139 installed its host routes only after setting up this device.
-    if (!privateOverlayEth || !privateOverlayEth->ifidx) return true;
-    return removeSoftwareOwnedIPv6Routes(*privateOverlayEth, route.endpoint);
-  }
-
-  // The authority arrives over the existing authenticated control path. It
-  // does not launch anything itself: Mothership owns lifecycle intent and the
-  // active Brain projects the typed plan through the ordinary Neuron launcher.
-  // Acceptance is independent of BGP readiness: a valid first snapshot must
-  // remain installed while the gateway awaits its plan, TLS bootstrap and
-  // authenticated QUIC receipt. Reconciliation still withdraws unusable paths.
-  // The address is an exclusively allocated /128 routed to this machine.
-  // Assign it on loopback so provider address discovery on the uplink continues
-  // to select its provider-assigned source. The public BGP socket binds the
-  // routed source and the uplink independently.
-  bool reconcilePublicGatewayEndpoint(const CrossClusterMasqueGatewayAuthority& authority, bool assign)
-  {
-    if (authority.transport != CrossClusterGatewayTransport::ipv6InIpv6) return true;
-    if (authority.localMachineUUID != uuid ||
-        !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority)) return false;
-    if (!reconcileDelegatedGatewayRoute(authority, assign)) return false;
-    const unsigned loopIndex = if_nametoindex("lo");
-    if (!loopIndex) return false;
-    auto observe = [&]() -> int {
-      ifaddrs *interfaces = nullptr;
-      if (::getifaddrs(&interfaces) != 0) return -1;
-      int present = 0;
-      for (auto *item = interfaces; item; item = item->ifa_next)
-      {
-        if (!item->ifa_name || !item->ifa_addr || item->ifa_addr->sa_family != AF_INET6) continue;
-        const auto *address = reinterpret_cast<const sockaddr_in6 *>(item->ifa_addr);
-        if (std::memcmp(&address->sin6_addr, authority.localPublicEndpoint.v6, 16) != 0) continue;
-        if (std::strcmp(item->ifa_name, "lo") != 0) { present = -1; break; }
-        present = 1;
-      }
-      ::freeifaddrs(interfaces);
-      return present;
-    };
-    IPPrefix endpoint;
-    endpoint.network = authority.localPublicEndpoint;
-    endpoint.cidr = 128;
-    // On withdrawal remove the provider's host route even if the address has
-    // already disappeared. On admission announce only an observed local bind.
-    if (!assign && bgp) bgp->setGatewayEndpointAssigned(endpoint, false);
-    const int present = observe();
-    if (present < 0) return false;
-    if (present == int(assign))
-    {
-      if (assign && iaas && !authority.publicRelayUUID) ensureBGP()->setGatewayEndpointAssigned(endpoint, true);
-      return true;
-    }
-    String literal;
-    if (!ClusterMachine::renderIPAddressLiteral(endpoint.network, literal)) return false;
-    eth.generateRequest([&](NetlinkMessage *request) {
-      if (assign) eth.socket.addIPtoInterface(request, 0, endpoint, int(loopIndex));
-      else eth.socket.removeIPFromInterface(request, 0, literal, 128, true, int(loopIndex));
-    });
-    const bool acknowledged = eth.flushDiscardChecked();
-    if (observe() != int(assign) || !acknowledged) return false;
-    if (assign && iaas && !authority.publicRelayUUID) ensureBGP()->setGatewayEndpointAssigned(endpoint, true);
-    return true;
-  }
-
-  bool reconcileCrossClusterMasqueGatewayAuthority(
-      const CrossClusterMasqueGatewayAuthority& authority, bool fromAuthorityProjection = false)
-  {
-    if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority) ||
-        authority.localMachineUUID != uuid)
-    {
-      return false;
-    }
-
-    auto *runtime = crossClusterMasqueGatewayRuntimeForPair(authority.pairUUID);
-    if (runtime != nullptr)
-    {
-      if (runtime->authorityMatches(authority))
-      {
-        // Switchboard reset removes process-local portals while the exact
-        // admitted gateway can remain alive. Authority replay owns restoring
-        // those endpoints; generic application route replay excludes gateways.
-        const auto found = containers.find(runtime->systemContainerUUID);
-        if (authority.state == CrossClusterMasqueGatewayState::active &&
-            authority.localRole == CrossClusterMasqueGatewayRole::listener && runtime->systemPlanAdmitted &&
-            found != containers.end() && found->second != nullptr && found->second->pid > 0 &&
-            found->second->plan.uuid == runtime->systemContainerUUID &&
-            !found->second->pendingDestroy && !found->second->killedOnPurpose &&
-            !isContainerLaunchRetired(runtime->systemContainerUUID))
-        {
-          SwitchboardWormholeDesiredState desired = {};
-          if (!buildContainerWormholeDesiredState(found->second->plan, found->second->plan.wormholes, desired) ||
-              !applyContainerSwitchboardWormholes(found->second, desired)) return false;
-        }
-        (void)reconcileCrossClusterMasqueGatewayBGP(*runtime);
-        if (!fromAuthorityProjection) retrySettledStateUploadGatewayRecoveries();
-        return true;
-      }
-      if (!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(runtime->authority, authority))
-      {
-        return false;
-      }
-    }
-    // A fresh Neuron receives the current authoritative control-stream snapshot,
-    // which can already be at a later generation. Direct non-snapshot callers
-    // still need the initial generation; existing pairs retain advance checks.
-    else if (!fromAuthorityProjection && authority.state == CrossClusterMasqueGatewayState::active && authority.generation != 1)
-    {
-      return false;
-    }
-
-    if (runtime == nullptr)
-    {
-      for (auto& candidate : crossClusterMasqueGatewayRuntimes)
-        if (candidate.authority.pairUUID == 0) { runtime = &candidate; break; }
-      if (runtime == nullptr && crossClusterMasqueGatewayRuntimes.size() >=
-          CrossClusterMasqueGatewayRuntime::maximumAuthoritiesPerMachine) return false;
-      if (runtime == nullptr)
-      {
-        crossClusterMasqueGatewayRuntimes.emplace_back();
-        runtime = &crossClusterMasqueGatewayRuntimes.back();
-      }
-    }
-
-    if (runtime->authority.transport == CrossClusterGatewayTransport::ipv6InIpv6 &&
-        (authority.transport != runtime->authority.transport ||
-         !authority.localPublicEndpoint.equals(runtime->authority.localPublicEndpoint) ||
-         authority.state == CrossClusterMasqueGatewayState::withdrawn))
-    {
-      if (runtime->privateTunnelBGP) runtime->privateTunnelBGP->withdrawAll();
-      if (!reconcilePublicGatewayEndpoint(runtime->authority, false)) return false;
-    }
-    // Withdraw the old endpoint before advancing its authority generation.
-    if (runtime->systemContainerUUID != 0)
-    {
-      if (auto it = containers.find(runtime->systemContainerUUID); it != containers.end() && it->second != nullptr)
-        ensureSwitchboard()->closeWormholesToContainer(generateLocalContainerID(it->second->plan.fragment));
-      removeCrossClusterMasqueGatewayListener(runtime->systemContainerUUID);
-    }
-    cancelPrivateBGPStartupRetry(*runtime);
-    runtime->gatewayBootstrap.reset();
-    runtime->pendingLaunch.reset();
-    runtime->faultLease = {}; runtime->completedFaultLease = {};
-    runtime->faultLeaseActive = false; runtime->faultResumeAcknowledged = false;
-    runtime->faultMonotonicDeadlineNs = 0;
-    runtime->authority = authority;
-    runtime->revokeReadiness();
-    runtime->readinessLaunchToken.clear();
-    runtime->systemContainerUUID = 0;
-    runtime->systemPlanAdmitted = false;
-    (void)reconcileCrossClusterMasqueGatewayBGP(*runtime);
-    if (!fromAuthorityProjection) retrySettledStateUploadGatewayRecoveries();
-    return true;
-  }
-
-  // A Brain snapshot is authoritative for this Neuron only.  It may contain
-  // the two independent remote-site pairs assigned to this physical host;
-  // accepting a record selected for another machine would turn control-plane
-  // fanout into a gateway launch primitive.  Absence actively withdraws any
-  // locally originated /96.
-  bool reconcileCrossClusterMasqueGatewayAuthorityProjection(
-      const ProdigyCrossClusterMasqueGatewayAuthorityProjection& projection)
-  {
-    if (!prodigyCrossClusterMasqueGatewayAuthorityProjectionValid(
-            projection, controlTransportCredentials.self.clusterUUID))
-    {
-      return false;
-    }
-
-    if (projection.protocolVersion >= projection.lastHopVersion)
-    {
-      if (!prodigyCrossClusterMasqueGatewayAuthorityProjectionValidForMachine(
-              projection, controlTransportCredentials.self.clusterUUID, uuid)) return false;
-      for (const auto& hop : projection.lastHops)
-      {
-        if (!prodigyContainerDatacenterSitePrefixValid(hop.localSitePrefix, lcsubnet6.dpfx) ||
-            hop.gatewayMachineIdentity == switchboardMakeOverlayMachineIdentity(lcsubnet6.dpfx, generateLocalContainerID(0))) return false;
-        // The authenticated, target-bound Brain projection is the authority
-        // for a delegated worker. It intentionally has no local gateway
-        // authority; the marked hop is consumed only through its exact
-        // ordinary route to the selected gateway below.
-        if (hop.delegatedGatewayMachineIdentity &&
-            hop.delegatedGatewayMachineIdentity != hop.gatewayMachineIdentity) return false;
-      }
-    }
-    Vector<const CrossClusterMasqueGatewayAuthority *> selected = {};
-    for (const auto& authority : projection.authorities)
-    {
-      if (authority.localMachineUUID != uuid) continue;
-      if (selected.size() >= CrossClusterMasqueGatewayRuntime::maximumAuthoritiesPerMachine) return false;
-      for (const auto *existing : selected)
-        if (existing->pairUUID == authority.pairUUID ||
-            existing->privateTunnelInterface == authority.privateTunnelInterface)
-          return false;
-      selected.push_back(&authority);
-    }
-    // Validate the whole desired snapshot before mutating any live pair.
-    for (const auto *authority : selected)
-      if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(*authority)) return false;
-    uint32_t newPairs = 0;
-    for (const auto *authority : selected)
-    {
-      auto *runtime = crossClusterMasqueGatewayRuntimeForPair(authority->pairUUID);
-      if (runtime == nullptr)
-      {
-        ++newPairs;
-        continue;
-      }
-      if (!runtime->authorityMatches(*authority) &&
-          !prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(runtime->authority, *authority))
-        return false;
-    }
-    if (newPairs > CrossClusterMasqueGatewayRuntime::maximumAuthoritiesPerMachine ||
-        selected.size() > CrossClusterMasqueGatewayRuntime::maximumAuthoritiesPerMachine)
-      return false;
-    for (const auto& route : projection.endpointOwnerRoutes)
-      if (!prodigyPublicIPv6EndpointOwnerRouteValid(route) ||
-          (route.ownerMachineUUID == uuid && !route.endpoint.is6)) return false;
-    // A later local reconciliation can still reject a live runtime (for
-    // example while rebuilding its Switchboard bindings).  From this first
-    // mutation onward the old snapshot is no longer a complete description.
-    crossClusterMasqueGatewayAuthorityProjectionGeneration = 0;
-    // Retire absent pairs only after the complete replacement snapshot has
-    // passed its advance/slot checks, leaving capacity for a two-pair swap.
-    for (auto& runtime : crossClusterMasqueGatewayRuntimes)
-    {
-      bool retained = false;
-      for (const auto *authority : selected) if (authority->pairUUID == runtime.authority.pairUUID) retained = true;
-      if (retained) continue;
-      if (!reconcilePublicGatewayEndpoint(runtime.authority, false)) return false;
-      runtime.gatewayBootstrap.reset();
-      runtime.pendingLaunch.reset();
-      runtime.faultLease = {}; runtime.completedFaultLease = {};
-      runtime.faultLeaseActive = false; runtime.faultResumeAcknowledged = false;
-      runtime.faultMonotonicDeadlineNs = 0;
-      runtime.revokeReadiness();
-      runtime.readinessLaunchToken.clear();
-      runtime.systemPlanAdmitted = false;
-      if (runtime.privateTunnelBGP) runtime.privateTunnelBGP->withdrawAll();
-      runtime.sitePrefixAdvertised = false;
-      if (auto it = containers.find(runtime.systemContainerUUID); it != containers.end() && it->second != nullptr)
-        ensureSwitchboard()->closeWormholesToContainer(generateLocalContainerID(it->second->plan.fragment));
-      removeCrossClusterMasqueGatewayListener(runtime.systemContainerUUID);
-      runtime.systemContainerUUID = 0;
-      runtime.authority = {};
-    }
-    for (const auto *authority : selected)
-      if (!reconcileCrossClusterMasqueGatewayAuthority(*authority, true)) return false;
-
-    for (auto& runtime : crossClusterMasqueGatewayRuntimes)
-    {
-      bool retained = false;
-      for (const auto *authority : selected) if (authority->pairUUID == runtime.authority.pairUUID) retained = true;
-      if (retained) continue;
-      if (!reconcilePublicGatewayEndpoint(runtime.authority, false)) return false;
-      runtime.gatewayBootstrap.reset();
-      runtime.pendingLaunch.reset();
-      runtime.revokeReadiness();
-      runtime.readinessLaunchToken.clear();
-      runtime.systemPlanAdmitted = false;
-      if (runtime.privateTunnelBGP) runtime.privateTunnelBGP->withdrawAll();
-      runtime.sitePrefixAdvertised = false;
-      removeCrossClusterMasqueGatewayListener(runtime.systemContainerUUID);
-      runtime.systemContainerUUID = 0;
-      runtime.authority = {};
-    }
-    const bool endpointRouteSetChanged = publicIPv6EndpointOwnerRoutes != projection.endpointOwnerRoutes;
-    if (endpointRouteSetChanged) { publicIPv6EndpointTransitProgrammed = false; publishUpstreamIngressForwardingReadiness(); }
-    for (const auto& previous : publicIPv6EndpointOwnerRoutes)
-      if (std::find(projection.endpointOwnerRoutes.begin(), projection.endpointOwnerRoutes.end(), previous) == projection.endpointOwnerRoutes.end() &&
-          !retireLegacyPublicEndpointRoute(previous)) return false;
-    for (const auto& route : projection.endpointOwnerRoutes)
-      if (std::find(publicIPv6EndpointOwnerRoutes.begin(), publicIPv6EndpointOwnerRoutes.end(), route) == publicIPv6EndpointOwnerRoutes.end() &&
-          !retireLegacyPublicEndpointRoute(route)) return false;
-    publicIPv6EndpointOwnerRoutes = projection.endpointOwnerRoutes;
-    cloudWorkerGrants = projection.cloudWorkerGrants;
-    publicIPv6TunnelLastHops = projection.lastHops;
-    reconcileCrossClusterPrivateBGPSwitchboardFallback();
-    crossClusterMasqueGatewayAuthorityProjectionGeneration = containerLaunchControlGeneration;
-    // stateUpload can arrive before the typed gateway authority. The retained
-    // process remains fenced in that ordering; the completed authoritative
-    // snapshot is the event that makes an exact local record retryable.
-    retrySettledStateUploadGatewayRecoveries();
-    return true;
-  }
-
-  // Generic spin dispatch calls this before handing a typed gateway plan to
-  // ContainerManager. The plan must be the exact current Mothership authority
-  // artifact; an arbitrary system plan cannot manufacture gateway readiness.
-  bool admitCrossClusterMasqueGatewaySystemPlan(const ContainerPlan& plan)
-  {
-    const auto *runtime = crossClusterMasqueGatewayRuntimeForPair(plan.system.gatewayPairUUID);
-    Vector<CrossClusterMasqueGatewayAuthority> projectedAuthorities = {};
-    for (const auto& candidate : crossClusterMasqueGatewayRuntimes)
-      if (candidate.authority.pairUUID != 0)
-        projectedAuthorities.push_back(candidate.authority);
-    const uint8_t expectedFragment = runtime == nullptr ? 0 :
-        prodigyCrossClusterMasqueGatewayRuntimeFragment(
-            projectedAuthorities, runtime->authority.pairUUID,
-            runtime->authority.localMachineUUID);
-    if (plan.system.kind != SystemContainerKind::crossClusterMasqueGateway ||
-        runtime == nullptr || !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(runtime->authority) ||
-        runtime->authority.state != CrossClusterMasqueGatewayState::active ||
-        runtime->authority.transport != CrossClusterGatewayTransport::masqueQuic ||
-        runtime->authority.localMachineUUID != uuid || plan.uuid == 0 ||
-        !plan.restartOnFailure || plan.useHostNetworkNamespace ||
-        plan.config.capabilities.size() != 1 || !plan.config.capabilities.contains(CAP_NET_ADMIN) ||
-        plan.fragment != expectedFragment ||
-        !prodigyCrossClusterMasqueGatewayRuntimeFragmentValid(plan.fragment) ||
-        !plan.system.artifact.sha256.equal(runtime->authority.artifactSHA256) ||
-        plan.system.artifact.bytes != runtime->authority.artifactBytes ||
-        plan.system.gatewayLocalClusterUUID != runtime->authority.localClusterUUID ||
-        plan.system.gatewayLocalMachineUUID != runtime->authority.localMachineUUID ||
-        plan.system.gatewayKeyEpoch != runtime->authority.keyGeneration ||
-        plan.system.gatewayAuthorityGeneration != runtime->authority.pairAuthorityGeneration ||
-        plan.system.gatewayGeneration != runtime->authority.generation ||
-        !plan.system.gatewayTunnelInterface.equal(runtime->authority.privateTunnelInterface) ||
-        !prodigyCrossClusterMasqueGatewayWormholesMatch(runtime->authority, plan.wormholes) ||
-        !prodigyCrossClusterMasqueGatewayWhiteholesValid(runtime->authority, plan.whiteholes))
-    {
-      return false;
-    }
-    // The data-plane process gets no ambient network authority.  Its one
-    // underlay peer is the endpoint in the signed gateway authority. A
-    // listener receives only packets routed through its exclusive publication;
-    // a connector accepts the exact endpoint's replies. Any old plan fails before ContainerManager can
-    // create a network namespace.
-    const auto& egress = plan.system.egress;
-    const auto& endpoint = runtime->authority.listenerPublicUDPEndpoint;
-    if (!egress.configured() || egress.protocol != IPPROTO_UDP ||
-        egress.port != runtime->authority.listenerPublicUDPPort ||
-        egress.peerIsIPv6 != endpoint.is6 ||
-        egress.allowIngressFromPeer !=
-            (runtime->authority.localRole == CrossClusterMasqueGatewayRole::listener))
-    {
-      return false;
-    }
-    if (endpoint.is6)
-    {
-      if (std::memcmp(egress.address6, endpoint.v6, sizeof(egress.address6)) != 0) return false;
-    }
-    else if (htonl(egress.address4) != endpoint.v4)
-    {
-      return false;
-    }
-    return true;
-  }
-
-  bool queueCurrentGatewayReadiness(const CrossClusterMasqueGatewayRuntime& runtime)
-  {
-    if (!runtime.systemPlanAdmitted || runtime.systemContainerUUID == 0 ||
-        runtime.authority.state != CrossClusterMasqueGatewayState::active ||
-        !runtime.readiness.authenticatedMasqueQUICReady ||
-        !prodigyCrossClusterMasqueGatewayReadinessMatches(runtime.authority, runtime.readiness) ||
-        brain == nullptr || !streamIsActive(brain)) return false;
-    String encoded = {};
-    if (!BitseryEngine::serialize(encoded, runtime.readiness)) return false;
-    Message::construct(brain->wBuffer, NeuronTopic::crossClusterMasqueGatewayReadinessReceipt, encoded);
-    Vault::secureClearString(encoded);
-    return true;
-  }
-
-  // Brain readiness observations are scoped to its current Neuron stream and
-  // are not replicated. Re-attest the retained live lease after its inventory
-  // so a replacement master can bind this evidence to the new control stream.
-  void replayCurrentGatewayReadinessAfterStateUpload()
-  {
-    for (const auto& runtime : crossClusterMasqueGatewayRuntimes)
-    {
-      const auto found = containers.find(runtime.systemContainerUUID);
-      auto *carrier = crossClusterMasqueGatewayCarrierForContainer(runtime.systemContainerUUID);
-      if (runtime.faultLeaseActive || found == containers.end() || !found->second ||
-          found->second->pendingDestroy || found->second->pid <= 0 || !carrier ||
-          !carrier->receiptAccepted || !streamIsActive(carrier) ||
-          carrier->faultFramePending || carrier->faultWaitingDown || carrier->faultWaitingRestore ||
-          carrier->peerPID != found->second->pid) continue;
-      (void)queueCurrentGatewayReadiness(runtime);
-    }
-  }
-
-  // Switchboard calls this only after its selected gateway has authenticated
-  // the MASQUE/QUIC data path. The receipt is bound to the live plan plus all
-  // authority generations, so replacement, key rotation, or withdrawal
-  // immediately revokes the old origin eligibility.
-  bool recordCrossClusterMasqueGatewayReadiness(
-      uint128_t systemContainerUUID,
-      const ProdigyCrossClusterMasqueGatewayReadiness& readiness)
-  {
-    auto *runtime = crossClusterMasqueGatewayRuntimeForContainer(systemContainerUUID);
-    if (runtime == nullptr || !runtime->systemPlanAdmitted || systemContainerUUID == 0 ||
-        systemContainerUUID != runtime->systemContainerUUID ||
-        !prodigyCrossClusterMasqueGatewayReadinessMatches(runtime->authority, readiness) ||
-        !readiness.authenticatedMasqueQUICReady)
-    {
-      return false;
-    }
-    runtime->readiness = readiness;
-    if (runtime->faultLeaseActive && !restoreExpiredCrossClusterPathFault(*runtime)) {
-      const uint64_t nowNs = monotonicNowNs();
-      if (!runtime->faultResumeAcknowledged && (!nowNs || nowNs < runtime->faultMonotonicDeadlineNs)) {
-        runtime->revokeReadiness(); return false;
-      }
-      scheduleCrossClusterPathFaultTick(); return true;
-    }
-    if (queueCurrentGatewayReadiness(*runtime)) Ring::queueSend(brain);
-    // The private BGP secret is intentionally delivered only after
-    // Mothership observes this MASQUE receipt.  A missing secret can make the
-    // routing reconciliation fail here without invalidating the authenticated
-    // underlay lease that was just accepted.
-    (void)reconcileCrossClusterMasqueGatewayBGP(*runtime);
-    return true;
-  }
-
-  static uint32_t privateBGPStartupRetryDelayMs(uint32_t attempts)
-  {
-    constexpr uint32_t initialDelayMs = 1'000;
-    constexpr uint32_t maximumDelayMs = 60'000;
-    if (attempts >= 6) return maximumDelayMs;
-    return initialDelayMs << attempts;
-  }
-
-  bool privateBGPStartupRetryEligible(const CrossClusterMasqueGatewayRuntime& runtime) const
-  {
-    return runtime.privateTunnelBGP != nullptr &&
-        runtime.privateTunnelBGP->deliveredScopeMatchesAuthority(runtime.authority) &&
-        runtime.systemPlanAdmitted && runtime.systemContainerUUID != 0 &&
-        !runtime.faultLeaseActive &&
-        prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(runtime.authority) &&
-        runtime.authority.state == CrossClusterMasqueGatewayState::active &&
-        prodigyCrossClusterMasqueGatewayReady(runtime.authority, &runtime.readiness);
-  }
-
-  void cancelPrivateBGPStartupRetry(CrossClusterMasqueGatewayRuntime& runtime)
-  {
-    runtime.privateBGPStartupRetryPending = false;
-    runtime.privateBGPStartupRetryAttempts = 0;
-  }
-
-  void schedulePrivateBGPStartupRetry(CrossClusterMasqueGatewayRuntime& runtime)
-  {
-    if (!privateBGPStartupRetryEligible(runtime))
-    {
-      cancelPrivateBGPStartupRetry(runtime);
-      return;
-    }
-    runtime.privateBGPStartupRetryPending = true;
-    if (privateBGPStartupRetryQueued) return;
-    privateBGPStartupRetryTick.clear();
-    privateBGPStartupRetryTick.originator = this;
-    privateBGPStartupRetryTick.setTimeoutMs(
-        privateBGPStartupRetryDelayMs(runtime.privateBGPStartupRetryAttempts));
-    if (runtime.privateBGPStartupRetryAttempts != UINT32_MAX)
-      ++runtime.privateBGPStartupRetryAttempts;
-    privateBGPStartupRetryQueued = true;
-    Ring::queueTimeout(&privateBGPStartupRetryTick);
-  }
-
-  void servicePrivateBGPStartupRetry(void)
-  {
-    for (auto& runtime : crossClusterMasqueGatewayRuntimes)
-    {
-      if (!runtime.privateBGPStartupRetryPending) continue;
-      runtime.privateBGPStartupRetryPending = false;
-      if (!privateBGPStartupRetryEligible(runtime))
-      {
-        cancelPrivateBGPStartupRetry(runtime);
-        continue;
-      }
-      (void)reconcileCrossClusterMasqueGatewayBGP(runtime);
-    }
-  }
-
-  bool restoreExpiredCrossClusterPathFault(CrossClusterMasqueGatewayRuntime& runtime)
-  {
-    if (!runtime.faultLeaseActive || !runtime.privateTunnelBGP ||
-        !runtime.readiness.authenticatedMasqueQUICReady) return false;
-    const uint64_t nowNs = monotonicNowNs();
-    if (!runtime.faultResumeAcknowledged && (!nowNs || nowNs < runtime.faultMonotonicDeadlineNs)) return false;
-    const auto found = containers.find(runtime.systemContainerUUID);
-    if (found == containers.end() || !found->second || found->second->pid <= 0 || found->second->pendingDestroy) return false;
-    if (runtime.privateTunnelBGP->hasCrossClusterPathFault(runtime.faultLease)) {
-      String path = {}; path.snprintf<"/proc/{itoa}/ns/net"_ctv>(uint64_t(found->second->pid));
-      const int fd = Filesystem::openFileAt(-1, path, O_RDONLY | O_CLOEXEC);
-      if (fd < 0) return false;
-      struct RestoredSession final : ProdigyCrossClusterPathFaultSessionControl {
-        bool pause(const ProdigyCrossClusterPathFaultRequest&) override { return false; }
-        bool query(const ProdigyCrossClusterPathFaultRequest&, bool& ready) override { ready = true; return true; }
-        bool resume(const ProdigyCrossClusterPathFaultRequest&) override { return true; }
-      } observed;
-      const bool restored = runtime.privateTunnelBGP->resumeCrossClusterPathFault(
-          runtime.faultLease, runtime.authority.localIdentitySHA256, observed, runtime.readiness, fd);
-      ::close(fd); if (!restored) return false;
-    }
-    runtime.faultLeaseActive = false; runtime.faultResumeAcknowledged = false;
-    runtime.completedFaultLease = runtime.faultLease; runtime.faultLease = {}; runtime.faultMonotonicDeadlineNs = 0;
-    return true;
-  }
-
-  void serviceCrossClusterPathFaultTick()
-  {
-    const uint64_t nowNs = monotonicNowNs(); bool reschedule = false;
-    for (auto& runtime : crossClusterMasqueGatewayRuntimes) {
-      auto *carrier = crossClusterMasqueGatewayCarrierForContainer(runtime.systemContainerUUID);
-      const bool beforeDeadline = runtime.faultLeaseActive && nowNs && nowNs < runtime.faultMonotonicDeadlineNs;
-      if (runtime.faultLeaseActive && runtime.readiness.authenticatedMasqueQUICReady &&
-          (runtime.faultResumeAcknowledged || !beforeDeadline)) {
-        auto readiness = runtime.readiness;
-        if (restoreExpiredCrossClusterPathFault(runtime))
-          (void)recordCrossClusterMasqueGatewayReadiness(runtime.systemContainerUUID, readiness);
-      }
-      if (!carrier) { if (beforeDeadline) reschedule = true; continue; }
-      if (runtime.faultLeaseActive && !beforeDeadline && carrier->faultFramePending) {
-        auto response = carrier->faultControl; response.response = true; response.accepted = false;
-        response.sessionReady = false; response.bgpReady = false;
-        carrier->faultFramePending = false; carrier->faultWaitingDown = false; carrier->faultWaitingRestore = false;
-        String encoded = {}; if (brain && brain->fd >= 0 && BitseryEngine::serialize(encoded, response)) {
-          Message::construct(brain->wBuffer, NeuronTopic::crossClusterPathFault, encoded); Ring::queueSend(brain);
-        }
-        // If the frame was never acknowledged, force a fresh authenticated
-        // gateway session rather than trusting the pre-fault readiness.
-        queueCloseIfActive(carrier);
-        continue;
-      }
-      if (carrier->faultWaitingDown && !carrier->faultFramePending && !carrier->pendingSend && beforeDeadline) {
-        ProdigyCrossClusterPathFaultGatewayControlPayload query = {}; String encoded = {};
-        if (prodigyCrossClusterPathFaultGatewayLeasePayload(runtime.faultLease,
-                ProdigyCrossClusterPathFaultGatewayAction::query, query) &&
-            prodigyEncodeCrossClusterPathFaultGatewayControlFrame(query, encoded)) {
-          carrier->faultFrame = query; carrier->faultFramePending = true;
-          carrier->wBuffer.append(encoded); Ring::queueSend(carrier);
-        }
-      }
-      if (carrier->faultWaitingDown && !beforeDeadline && !carrier->faultFramePending) {
-        auto response = carrier->faultControl; response.response = true; response.accepted = false;
-        response.sessionReady = false; response.bgpReady = false; carrier->faultWaitingDown = false;
-        String encoded = {}; if (brain && brain->fd >= 0 && BitseryEngine::serialize(encoded, response)) {
-          Message::construct(brain->wBuffer, NeuronTopic::crossClusterPathFault, encoded); Ring::queueSend(brain);
-        }
-      }
-      if (carrier->faultWaitingRestore && !runtime.faultLeaseActive && runtime.privateTunnelBGP &&
-          runtime.privateTunnelBGP->desiredPaths().size() == 1 &&
-          prodigyCrossClusterPrivateTunnelBGPPathUsable(runtime.privateTunnelBGP->desiredPaths()[0]) &&
-          prodigyCrossClusterMasqueGatewayReady(runtime.authority, &runtime.readiness)) {
-        auto response = carrier->faultControl; response.response = true; response.accepted = true;
-        response.sessionReady = true; response.bgpReady = true; carrier->faultWaitingRestore = false;
-        String encoded = {}; if (brain && brain->fd >= 0 && BitseryEngine::serialize(encoded, response)) {
-          Message::construct(brain->wBuffer, NeuronTopic::crossClusterPathFault, encoded); Ring::queueSend(brain);
-        }
-      }
-      if (carrier->faultWaitingRestore && nowNs && nowNs >= carrier->faultDeadlineNs) {
-        auto response = carrier->faultControl; response.response = true; response.accepted = false;
-        response.sessionReady = false; response.bgpReady = false; carrier->faultWaitingRestore = false;
-        String encoded = {}; if (brain && brain->fd >= 0 && BitseryEngine::serialize(encoded, response)) {
-          Message::construct(brain->wBuffer, NeuronTopic::crossClusterPathFault, encoded); Ring::queueSend(brain);
-        }
-      }
-      if (beforeDeadline || (runtime.readiness.authenticatedMasqueQUICReady && runtime.faultLeaseActive) ||
-          (!runtime.faultLeaseActive && carrier->faultWaitingRestore)) reschedule = true;
-    }
-    if (reschedule) scheduleCrossClusterPathFaultTick();
-  }
-
-  // Called only by the task-owned readiness socket after it has obtained the
-  // peer credentials.  The pid/container check prevents a sibling process in
-  // the mount namespace from replaying a valid launch token.
-  bool recordCrossClusterMasqueGatewayLocalReceipt(
-      uint128_t systemContainerUUID, pid_t peerPID,
-      const ProdigyCrossClusterMasqueGatewayLocalReceipt& receipt)
-  {
-    auto *runtime = crossClusterMasqueGatewayRuntimeForContainer(systemContainerUUID);
-    const auto found = containers.find(systemContainerUUID);
-    if (found == containers.end() || found->second == nullptr ||
-        found->second->plan.system.kind != SystemContainerKind::crossClusterMasqueGateway ||
-        found->second->pid != peerPID || !receipt.ready ||
-        runtime == nullptr || !prodigyCrossClusterMasqueGatewayLocalReceiptValid(
-            runtime->authority, runtime->readinessLaunchToken, receipt))
-    {
-      (void)revokeCrossClusterMasqueGatewayReadiness(systemContainerUUID);
-      return false;
-    }
-    return recordCrossClusterMasqueGatewayReadiness(systemContainerUUID, receipt.readiness);
-  }
-
-  // A gateway exit, stream loss, or explicit Switchboard revocation uses the
-  // same fail-closed path as an authority update.
-  bool revokeCrossClusterMasqueGatewayReadiness(uint128_t systemContainerUUID)
-  {
-    auto *runtime = crossClusterMasqueGatewayRuntimeForContainer(systemContainerUUID);
-    if (runtime == nullptr || systemContainerUUID == 0 || systemContainerUUID != runtime->systemContainerUUID)
-    {
-      return false;
-    }
-    runtime->revokeReadiness();
-    cancelPrivateBGPStartupRetry(*runtime);
-    return reconcileCrossClusterMasqueGatewayBGP(*runtime);
-  }
-
-  // This is called by the authenticated, generation-bound Vault delivery
-  // handler.  It intentionally accepts the move-only response rather than a
-  // serializable control object, so the BGP credential cannot enter Brain
-  // state or a replayable authority snapshot.
-  static bool crossClusterPrivateBGPSecretScopeMatchesGatewayPlan(
-      const ProdigyPairPrivateBGPSecretScope& scope, const ContainerPlan& plan)
-  {
-    const auto& gateway = plan.system;
-    return gateway.kind == SystemContainerKind::crossClusterMasqueGateway &&
-        gateway.gatewayPairUUID == scope.pairUUID &&
-        gateway.gatewayLocalClusterUUID == scope.clusterUUID &&
-        gateway.gatewayLocalMachineUUID == scope.machineUUID &&
-        gateway.gatewayKeyEpoch == scope.keyEpoch &&
-        gateway.gatewayAuthorityGeneration == scope.authorityGeneration &&
-        gateway.gatewayGeneration == scope.gatewayGeneration;
-  }
-
-  // Brain forwards a terminal request only after its durable authority proves
-  // the complete scope. A retired, never-admitted authority can therefore be
-  // acknowledged here only after proving that no live container or pending
-  // launch still names that exact scope. Any local owner remains an anchor and
-  // must take the ordinary BGP/fallback cleanup path below.
-  bool crossClusterPrivateBGPSecretScopeHasNoGatewayAnchor(
-      const ProdigyPairPrivateBGPSecretScope& scope) const
-  {
-    for (const auto& [containerUUID, container] : containers)
-      if (container != nullptr &&
-          crossClusterPrivateBGPSecretScopeMatchesGatewayPlan(scope, container->plan))
-        return false;
-    for (const auto& [containerUUID, plan] : pendingContainerLaunchPlans)
-      if (crossClusterPrivateBGPSecretScopeMatchesGatewayPlan(scope, plan)) return false;
-    for (const auto& [containerUUID, operation] : pendingStateUploadRestores)
-      if (operation != nullptr && operation->container != nullptr &&
-          crossClusterPrivateBGPSecretScopeMatchesGatewayPlan(scope, operation->container->plan))
-        return false;
-    return true;
-  }
-
-  // A detached boundary router is not a map-programming failure when no
-  // private BGP runtime can still own a fallback.  Keep this deliberately
-  // narrower than the normal reconciler: a route-producing desired path, an
-  // installed route, or an unconfirmed removal must continue through the
-  // ordinary map cleanup and cannot receive a terminal withdrawal receipt.
-  bool crossClusterPrivateBGPFallbacksAreAbsent(void) const
-  {
-    for (const auto& candidate : crossClusterMasqueGatewayRuntimes)
-    {
-      if (candidate.privateBGPFallbackInstalled ||
-          candidate.privateBGPFallbackProgrammed ||
-          candidate.privateBGPFallbackRemovalPending)
-      {
-        return false;
-      }
-      if (candidate.privateTunnelBGP != nullptr &&
-          candidate.privateTunnelBGP->desiredPaths().size() == 1)
-      {
-        SwitchboardOverlayMachineRoute route = {};
-        if (prodigyBuildCrossClusterPrivateTunnelSwitchboardFallback(
-                candidate.authority,
-                candidate.privateTunnelBGP->desiredPaths()[0], route))
-        {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
-  // A freshly-created optional Switchboard has no boundary maps to reconcile.
-  // A warm Neuron can also begin with no BPFProgram wrapper while an older XDP
-  // program is still attached, so treat an unreadable or attached program as
-  // unknown rather than turning an empty process-local mirror into a receipt.
-  bool switchboardBoundaryRouterDefinitelyAbsent(void) const
-  {
-    if (switchboard && switchboard->boundaryRouterProgram()) return false;
-    if (eth.ifidx == 0) return true;
-
-    uint32_t driverProgramID = 0;
-    uint32_t genericProgramID = 0;
-    return bpf_xdp_query_id(eth.ifidx, XDP_FLAGS_DRV_MODE, &driverProgramID) == 0 &&
-        bpf_xdp_query_id(eth.ifidx, XDP_FLAGS_SKB_MODE, &genericProgramID) == 0 &&
-        driverProgramID == 0 && genericProgramID == 0;
-  }
-
-  bool switchboardFallbackRemovalConfirmed(
-      const Vector<SwitchboardOverlayMachineRoute>& removedFallbacks, bool allowUnconfigured = false)
-  {
-    if (removedFallbacks.empty()) return true;
-
-    Vector<BPFProgram *> programs;
-    const auto appendProgram = [&](BPFProgram *program) {
-      if (program != nullptr &&
-          std::find(programs.begin(), programs.end(), program) == programs.end())
-      {
-        programs.push_back(program);
-      }
-    };
-    if (switchboard && switchboard->boundaryRouterProgram())
-      appendProgram(switchboard->boundaryRouterProgram());
-    else if (!switchboardBoundaryRouterDefinitelyAbsent()) return false;
-
-    if (eth.ifidx && (!tcx_ingress_program || !tcx_egress_program)) return false;
-    appendProgram(tcx_ingress_program);
-    appendProgram(tcx_egress_program);
-    for (const auto& [containerUUID, container] : containers)
-    {
-      if (!container || container->plan.useHostNetworkNamespace) continue;
-      if (container->peer_program == nullptr) return false;
-      appendProgram(container->peer_program);
-    }
-    if (programs.empty()) return allowUnconfigured && !eth.ifidx;
-
-    for (const auto& route : removedFallbacks)
-    {
-      // Another admitted pair can retain an identical site candidate. Its
-      // current desired state, rather than this retired runtime, owns it.
-      if (std::find(overlayRoutingConfig.machineRoutes.begin(),
-                    overlayRoutingConfig.machineRoutes.end(), route) !=
-          overlayRoutingConfig.machineRoutes.end())
-      {
-        continue;
-      }
-
-      switchboard_overlay_machine_route expected = {};
-      // An unknown historical MASQUE injection tuple can only be cleared
-      // by proving absence of the whole site entry.
-      const bool wholeSite = route.nextHop.isNull();
-      if (!wholeSite && !switchboardBuildOverlayMachineRouteValue(route, expected)) return false;
-      const auto key = switchboardMakeOverlayMachineRouteKey(route.machineFragment);
-      for (BPFProgram *program : programs)
-      {
-        bool readable = false;
-        bool absent = false;
-        program->openMap("ovl_site_rts_v2"_ctv, [&](int mapFD) {
-          if (mapFD < 0) return;
-          switchboard_overlay_site_route_set observed = {};
-          const int result = bpf_map_lookup_elem(mapFD, &key, &observed);
-          readable = true;
-          if (result != 0)
-          {
-            absent = errno == ENOENT;
-            return;
-          }
-          if (wholeSite || !switchboardOverlaySiteRouteSetValid(observed)) return;
-          absent = true;
-          for (uint32_t index = 0; index < observed.count; ++index)
-            if (switchboardOverlayMachineRouteEquals(observed.candidates[index], expected))
-              absent = false;
-        });
-        if (!readable || !absent) return false;
-      }
-    }
-    return true;
-  }
-
-  static bool subtractOverlaySiteRouteCandidate(switchboard_overlay_site_route_set& routes,
-                                                 const switchboard_overlay_machine_route& candidate,
-                                                 bool& changed)
-  {
-    if (!switchboardOverlaySiteRouteSetValid(routes)) return false;
-    switchboard_overlay_site_route_set retained = routes;
-    uint32_t count = 0;
-    for (uint32_t index = 0; index < routes.count; ++index)
-      if (!switchboardOverlayMachineRouteEquals(routes.candidates[index], candidate))
-        retained.candidates[count++] = routes.candidates[index];
-    changed = count != routes.count;
-    retained.count = count;
-    routes = retained;
-    return count == 0 || switchboardOverlaySiteRouteSetValid(routes);
-  }
-
-  // A warm Neuron can retain a site-route set after its userspace owners have
-  // gone away.  Clear only a fully identified unowned candidate, preserving
-  // every other candidate under the same site key and proving the readback.
-  bool removeOrphanedSwitchboardFallback(const SwitchboardOverlayMachineRoute& route)
-  {
-    if (route.nextHop.isNull() || route.sourceAddress.isNull()) return false;
-    for (const auto& runtime : crossClusterMasqueGatewayRuntimes)
-    {
-      // This terminal withdrawal may share an exact candidate with an admitted
-      // pair. Its owner must retain it; the confirmation path recognizes the
-      // desired shared route without requiring this retiring pair to remove it.
-      if (((runtime.privateBGPFallbackInstalled || runtime.privateBGPFallbackProgrammed) &&
-           runtime.privateBGPFallback == route) ||
-          (runtime.privateBGPFallbackRemovalPending && runtime.privateBGPFallbackRemovalRoute == route)) return true;
-      if (runtime.privateTunnelBGP && runtime.privateTunnelBGP->desiredPaths().size() == 1)
-      {
-        SwitchboardOverlayMachineRoute owned = {};
-        if (prodigyBuildCrossClusterPrivateTunnelSwitchboardFallback(
-                runtime.authority, runtime.privateTunnelBGP->desiredPaths()[0], owned) && owned == route) return true;
-      }
-    }
-    switchboard_overlay_machine_route expected = {};
-    if (!switchboardBuildOverlayMachineRouteValue(route, expected)) return false;
-    Vector<std::pair<switchboard_overlay_machine_route_key, switchboard_overlay_machine_route>> desiredFull;
-    Vector<std::pair<switchboard_overlay_machine_route_key, switchboard_overlay_machine_route>> desiredLow8;
-    Vector<std::pair<switchboard_overlay_machine_route_key, switchboard_overlay_site_route_set>> desiredSites;
-    prodigyBuildOverlayDesiredRoutes(overlayRoutingConfig, desiredFull, desiredLow8, desiredSites);
-    const auto key = switchboardMakeOverlayMachineRouteKey(route.machineFragment);
-    for (const auto& entry : desiredSites)
-      if (switchboardOverlayMachineRouteKeyEquals(entry.first, key) &&
-          std::any_of(entry.second.candidates, entry.second.candidates + entry.second.count,
-              [&](const auto& candidate) { return switchboardOverlayMachineRouteEquals(candidate, expected); }))
-        return true;
-    Vector<BPFProgram *> programs;
-    const auto append = [&](BPFProgram *program) {
-      if (program && std::find(programs.begin(), programs.end(), program) == programs.end()) programs.push_back(program);
-    };
-    if (switchboard && switchboard->boundaryRouterProgram()) append(switchboard->boundaryRouterProgram());
-    else if (!switchboardBoundaryRouterDefinitelyAbsent()) return false;
-    if (eth.ifidx && (!tcx_ingress_program || !tcx_egress_program)) return false;
-    append(tcx_ingress_program); append(tcx_egress_program);
-    for (const auto& [containerUUID, container] : containers) {
-      if (!container || container->plan.useHostNetworkNamespace) continue;
-      if (!container->peer_program) return false;
-      append(container->peer_program);
-    }
-    if (programs.empty()) return !eth.ifidx;
-    for (BPFProgram *program : programs)
-    {
-      bool repaired = false;
-      program->openMap("ovl_site_rts_v2"_ctv, [&](int mapFD) {
-        if (mapFD < 0) return;
-        switchboard_overlay_site_route_set observed = {};
-        const int lookup = bpf_map_lookup_elem(mapFD, &key, &observed);
-        if (lookup != 0) { repaired = errno == ENOENT; return; }
-        if (!switchboardOverlaySiteRouteSetValid(observed)) return;
-        switchboard_overlay_site_route_set desired = observed;
-        bool changed = false;
-        if (!subtractOverlaySiteRouteCandidate(desired, expected, changed)) return;
-        if (changed)
-        {
-          const int update = desired.count ? bpf_map_update_elem(mapFD, &key, &desired, BPF_ANY) :
-                                     bpf_map_delete_elem(mapFD, &key);
-          if (update != 0 && errno != ENOENT) return;
-        }
-        std::memset(&observed, 0, sizeof(observed));
-        const int verify = bpf_map_lookup_elem(mapFD, &key, &observed);
-        if (verify != 0) { repaired = errno == ENOENT; return; }
-        if (!switchboardOverlaySiteRouteSetValid(observed)) return;
-        repaired = std::none_of(observed.candidates, observed.candidates + observed.count,
-            [&](const auto& candidate) { return switchboardOverlayMachineRouteEquals(candidate, expected); });
-      });
-      if (!repaired) return false;
-    }
-    return true;
-  }
-
-  bool withdrawCrossClusterPrivateBGPSecret(const ProdigyPairPrivateBGPSecretScope& scope)
-  {
-    auto *runtime = crossClusterMasqueGatewayRuntimeForPair(scope.pairUUID);
-    if (runtime == nullptr) return crossClusterPrivateBGPSecretScopeHasNoGatewayAnchor(scope);
-    if (!prodigyPairPrivateBGPSecretScopeMatchesAuthority(scope, runtime->authority) ||
-        runtime->faultLeaseActive ||
-        (runtime->gatewayBootstrap &&
-         !prodigyPairPrivateBGPSecretScopeEqual(runtime->gatewayBootstrap->scope, scope)))
-      return false;
-
-    // Capture the fallback before withdrawAll() notifies its observer.  That
-    // observer can reconcile desired state and clear the ordinary flags even
-    // when programming the removal did not converge.
-    const bool fallbackInstalled = runtime->privateBGPFallbackInstalled ||
-        runtime->privateBGPFallbackProgrammed;
-    if (fallbackInstalled)
-    {
-      runtime->privateBGPFallbackRemovalPending = true;
-      runtime->privateBGPFallbackRemovalRoute = runtime->privateBGPFallback;
-    }
-    // A BGP owner can exist before secret delivery.  It is terminally empty
-    // only when it has no scope, key, path, or unacknowledged fault state.
-    if (runtime->privateTunnelBGP &&
-        !runtime->privateTunnelBGP->withdrawDeliveredSecret(scope) &&
-        !runtime->privateTunnelBGP->empty())
-      return false;
-
-    cancelPrivateBGPStartupRetry(*runtime);
-    runtime->gatewayBootstrap.reset();
-    runtime->pendingLaunch.reset();
-    // Retain the empty hub: withdrawal can have queued close callbacks
-    // whose Ring dispatcher still references this inline owner.
-    runtime->faultLease = {};
-    runtime->completedFaultLease = {};
-    runtime->faultLeaseActive = false;
-    runtime->faultResumeAcknowledged = false;
-    runtime->faultMonotonicDeadlineNs = 0;
-    runtime->sitePrefixAdvertised = false;
-    runtime->revokeReadiness();
-    // This is the single owner that removes only runtime-owned fallbacks from
-    // the overlay config and programs the resulting route set.  An empty BGP
-    // owner has no fallback to program; otherwise no receipt is issued until
-    // the removal converged.
-    if (!runtime->privateBGPFallbackRemovalPending &&
-        crossClusterPrivateBGPFallbacksAreAbsent())
-    {
-      // A warm restart can retain TCX maps after the process forgets the
-      // route. Check the registered site's actual forwarding entries.
-      SwitchboardOverlayMachineRoute route = {};
-      route.machineFragment = switchboardMakeOverlayDatacenterRouteKey(runtime->authority.peerDatacenterFragment);
-      if (runtime->authority.transport == CrossClusterGatewayTransport::ipv6InIpv6) {
-        route.nextHop = runtime->authority.peerPublicEndpoint;
-        route.sourceAddress = runtime->authority.localPublicEndpoint;
-        route.useGatewayMAC = true;
-      }
-      Vector<SwitchboardOverlayMachineRoute> withdrawn = {route};
-      return removeOrphanedSwitchboardFallback(route) &&
-          switchboardFallbackRemovalConfirmed(withdrawn, true) &&
-          (switchboard == nullptr || switchboard->setPrivateBGPBoundaryConsumer(false));
-    }
-    return reconcileCrossClusterPrivateBGPSwitchboardFallback() &&
-        !runtime->privateBGPFallbackRemovalPending &&
-        !runtime->privateBGPFallbackInstalled && !runtime->privateBGPFallbackProgrammed;
-  }
-
-  bool installCrossClusterPrivateBGPSecret(ProdigyPairPrivateBGPSecretDeliveryResponse& response)
-  {
-    auto *runtime = crossClusterMasqueGatewayRuntimeForPair(response.scope.pairUUID);
-    if (!response.accepted || runtime == nullptr) return false;
-    const auto& authority = runtime->authority;
-    if (!prodigyPairPrivateBGPSecretMatchesCarrier(authority, response)) return false;
-    if (authority.transport == CrossClusterGatewayTransport::masqueQuic)
-    {
-      if (!prodigyPairPrivateGatewayTLSMaterialMatchesAuthority(authority,
-              response.gatewayRootCertPem, response.localLeafCertPem, response.localLeafKeyPem,
-              response.peerLeafCertDERHex)) return false;
-      auto bootstrap = std::make_unique<ProdigyPairPrivateBGPSecretDeliveryResponse>();
-      bootstrap->scope = response.scope;
-      bootstrap->accepted = true;
-      // The receiver extracts views into a control frame. Own the bytes before
-      // that frame is consumed; moving a String view would retain a dangling key.
-      bootstrap->gatewayRootCertPem.assign(response.gatewayRootCertPem.data(), response.gatewayRootCertPem.size());
-      bootstrap->localLeafCertPem.assign(response.localLeafCertPem.data(), response.localLeafCertPem.size());
-      bootstrap->localLeafKeyPem.assign(response.localLeafKeyPem.data(), response.localLeafKeyPem.size());
-      bootstrap->peerLeafCertDERHex.assign(response.peerLeafCertDERHex.data(), response.peerLeafCertDERHex.size());
-      runtime->gatewayBootstrap = std::move(bootstrap);
-      // The ordinary Brain launch may beat the bootstrap RPC. Retain only that
-      // admitted frame and resume through the same launcher after authentication.
-      auto pending = std::move(runtime->pendingLaunch);
-      if (pending && pending->controlGeneration == containerLaunchControlGeneration &&
-          !isContainerLaunchRetired(pending->plan.uuid))
-        launchContainerFromBrain(std::move(pending->plan), pending->replaceContainerUUID,
-                                 pending->metricPolicy, std::move(pending->retainedSource));
-      retrySettledStateUploadGatewayRecoveries();
-      if (!runtime->readiness.authenticatedMasqueQUICReady ||
-          !prodigyCrossClusterMasqueGatewayReadinessMatches(authority, runtime->readiness))
-        return true; // Mothership redelivers after the authenticated QUIC receipt.
-    }
-    if (!runtime->privateTunnelBGP) {
-      runtime->privateTunnelBGP = std::make_unique<NeuronPrivateTunnelBGPRuntime>();
-      runtime->privateTunnelBGP->setPathChangedObserver([](void *context) {
-        static_cast<Neuron *>(context)->reconcileCrossClusterPrivateBGPSwitchboardFallback();
-      }, this);
-    }
-    if (!runtime->privateTunnelBGP->installDeliveredSecret(response)) return false;
-    return reconcileCrossClusterMasqueGatewayBGP(*runtime);
-  }
-
-  bool prepareCrossClusterMasqueGatewayExec(const ContainerPlan& plan,
-      Vector<String>& arguments, Vector<int32_t>& descriptors, String *failure = nullptr) override
-  {
-    auto *runtime = crossClusterMasqueGatewayRuntimeForPair(plan.system.gatewayPairUUID);
-    if (runtime == nullptr || !runtime->gatewayBootstrap ||
-        !admitCrossClusterMasqueGatewaySystemPlan(plan) || runtime->systemContainerUUID != plan.uuid)
-    {
-      if (failure) failure->assign("MASQUE launch is missing its exact-scope Vault bootstrap"_ctv);
-      return false;
-    }
-    const auto& bootstrap = *runtime->gatewayBootstrap;
-    return prodigyBuildMasqueGatewayExecArguments(runtime->authority,
-        bootstrap.gatewayRootCertPem, bootstrap.localLeafCertPem,
-        bootstrap.localLeafKeyPem, bootstrap.peerLeafCertDERHex, arguments, descriptors, failure);
-  }
-
-  bool reconcileCrossClusterMasqueGatewayBGP(CrossClusterMasqueGatewayRuntime& runtime)
-  {
-    // A projected authority refresh must not republish BGP while an exact
-    // fault lease is pending; restoration is driven by a fresh readiness
-    // receipt after resume or expiry.
-    if (runtime.faultLeaseActive) {
-      runtime.sitePrefixAdvertised = false;
-      cancelPrivateBGPStartupRetry(runtime);
-      return false;
-    }
-    if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(runtime.authority))
-    {
-      if (runtime.privateTunnelBGP) runtime.privateTunnelBGP->withdrawAll();
-      runtime.sitePrefixAdvertised = false;
-      cancelPrivateBGPStartupRetry(runtime);
-      return false;
-    }
-
-    const auto *readiness = runtime.readiness.authenticatedMasqueQUICReady ?
-        &runtime.readiness : nullptr;
-    if (!runtime.privateTunnelBGP) {
-      runtime.privateTunnelBGP = std::make_unique<NeuronPrivateTunnelBGPRuntime>();
-      runtime.privateTunnelBGP->setPathChangedObserver([](void *context) {
-        static_cast<Neuron *>(context)->reconcileCrossClusterPrivateBGPSwitchboardFallback();
-      }, this);
-    }
-    ProdigyCrossClusterPrivateTunnelBGPDesiredState desired = {};
-    desired.pairUUID = runtime.authority.pairUUID;
-    desired.pairOperationUUID = runtime.authority.pairOperationUUID;
-    desired.localMachineUUID = runtime.authority.localMachineUUID;
-    desired.peerMachineUUID = runtime.authority.peerMachineUUID;
-    desired.keyEpoch = runtime.authority.keyGeneration;
-    desired.authorityGeneration = runtime.authority.pairAuthorityGeneration;
-    desired.gatewayGeneration = runtime.authority.generation;
-    desired.gatewaySlot = runtime.authority.gatewaySlot;
-    desired.localSitePrefix = runtime.authority.localSitePrefix;
-    desired.peerSitePrefix = runtime.authority.peerSitePrefix;
-    desired.localASN = runtime.authority.privateLocalASN;
-    desired.peerASN = runtime.authority.privatePeerASN;
-    desired.localBGPID = runtime.authority.privateLocalBGPID;
-    // The authority's SHA-256 is only a public reference.  The runtime
-    // replaces this empty field exclusively from the Vault delivery cache.
-    desired.sessionKey.clear();
-    desired.masqueReady = readiness != nullptr;
-    int gatewayNetworkNamespaceFD = -1;
-    desired.transport = runtime.authority.transport;
-    if (desired.transport == CrossClusterGatewayTransport::ipv6InIpv6)
-    {
-      EthDevice *uplink = runtime.authority.publicRelayUUID ? privateOverlayEth.get() : &eth;
-      if (uplink) desired.tunnelInterface = uplink->name;
-      desired.localInsideIPv6 = runtime.authority.localPublicEndpoint;
-      desired.peerInsideIPv6 = runtime.authority.peerPublicEndpoint;
-      if (reconcilePublicGatewayEndpoint(runtime.authority,
-              runtime.authority.state == CrossClusterMasqueGatewayState::active) &&
-          runtime.authority.state == CrossClusterMasqueGatewayState::active && uplink && uplink->ifidx > 0 && !uplink->name.empty())
-        gatewayNetworkNamespaceFD = ::open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
-    }
-    else
-    {
-      desired.tunnelInterface = runtime.authority.privateTunnelInterface;
-      desired.localInsideIPv6 = runtime.authority.privateTunnelLocalIPv6;
-      desired.peerInsideIPv6 = runtime.authority.privateTunnelPeerIPv6;
-      // Switchboard outer delivery terminates at the gateway container's
-      // deterministic /128.  Its source is the host's local container /120
-      // address; the private /127 below stays scoped to the gateway TUN/BGP
-      // socket and is never a host-routable outer endpoint.
-      const auto container = containers.find(runtime.systemContainerUUID);
-      if (container != containers.end() && container->second != nullptr &&
-          !container->second->pendingDestroy &&
-          container->second->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-      {
-        const IPPrefix expectedGatewayAddress = generateAddress(
-            container_network_subnet6, container->second->plan.fragment, 128);
-        const bool gatewayAddressAssigned = std::any_of(
-            container->second->plan.addresses.begin(), container->second->plan.addresses.end(),
-            [&](const IPPrefix& address) { return address.cidr == 128 && address.network.equals(expectedGatewayAddress.network); });
-        if (gatewayAddressAssigned)
-        {
-          desired.localGatewayInjectionIPv6 = expectedGatewayAddress.network;
-          desired.localGatewaySourceIPv6 = generateAddress(container_network_subnet6, 0, 120).network;
-          desired.localGatewayInjectionFragment = container->second->plan.fragment;
-        }
-      }
-      if (readiness != nullptr)
-      {
-        if (container != containers.end() && container->second != nullptr &&
-            container->second->pid > 0 && !container->second->pendingDestroy &&
-            container->second->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-        {
-          String namespacePath = {};
-          namespacePath.snprintf<"/proc/{itoa}/ns/net"_ctv>(uint64_t(container->second->pid));
-          gatewayNetworkNamespaceFD = Filesystem::openFileAt(
-              -1, namespacePath, O_RDONLY | O_CLOEXEC);
-        }
-      }
-    }
-    const bool reconciled = runtime.privateTunnelBGP->reconcile(
-        runtime.authority, readiness, &desired, gatewayNetworkNamespaceFD);
-    if (gatewayNetworkNamespaceFD >= 0) ::close(gatewayNetworkNamespaceFD);
-    runtime.sitePrefixAdvertised = reconciled &&
-        runtime.privateTunnelBGP->desiredPaths().size() == 1 &&
-        runtime.privateTunnelBGP->desiredPaths()[0].localPrefixAnnounced;
-    if (reconciled)
-    {
-      cancelPrivateBGPStartupRetry(runtime);
-    }
-    else if (runtime.privateTunnelBGP->desiredPaths().empty())
-    {
-      // A strict private connector can fail before BGPHub owns a peer and
-      // therefore before its reconnect timer exists. Retry only while this
-      // exact in-memory Vault scope and the authenticated gateway tuple hold.
-      schedulePrivateBGPStartupRetry(runtime);
-    }
-    return reconciled;
-  }
-
-  void projectCloudWorkerForwarding()
-  {
-    overlayRoutingConfig.cloudWorkerSiteRoutes.clear();
-    if (cloudWorkerGrants.empty()) return;
-    const uint32_t identity = switchboardMakeOverlayMachineIdentity(lcsubnet6.dpfx, generateLocalContainerID(0));
-    ifaddrs *interfaces = nullptr;
-    const bool canInspect = getifaddrs(&interfaces) == 0;
-    for (const auto& grant : cloudWorkerGrants)
-    {
-      // Only a registered, currently owned IPv6 address on this worker's
-      // uplink can be a source. An elected gateway uses its direct pair route.
-      const auto& worker = grant.localWorker;
-      if (grant.localGatewayMachineUUID != uuid && worker.machineUUID == uuid &&
-          worker.machineIdentity == identity && canInspect)
-      {
-        for (auto *item = interfaces; item; item = item->ifa_next)
-        {
-          if (!item->ifa_addr || !item->ifa_name || item->ifa_addr->sa_family != AF_INET6 ||
-              !eth.name.equals(item->ifa_name) || !(item->ifa_flags & IFF_UP) ||
-              std::memcmp(&reinterpret_cast<sockaddr_in6 *>(item->ifa_addr)->sin6_addr, worker.publicIPv6.v6, 16)) continue;
-          SwitchboardOverlayMachineRoute route = {};
-          route.machineFragment = switchboardMakeOverlayDatacenterRouteKey(grant.peerSitePrefix.network.v6[11]);
-          route.sourceAddress = worker.publicIPv6; route.nextHop = grant.peerPublicEndpoint;
-          route.useGatewayMAC = true;
-          overlayRoutingConfig.cloudWorkerSiteRoutes.push_back(std::move(route));
-          break;
-        }
-      }
-
-      // Eligible ingress machines are already scoped to this prefix, endpoint
-      // owner and generation. Worker sources carry an additional inner-machine
-      // constraint and convey no permission to establish a BGP control socket.
-      auto owner = std::find_if(publicIPv6EndpointOwnerRoutes.begin(), publicIPv6EndpointOwnerRoutes.end(),
-          [&](const auto& row) {
-            return row.pairUUID == grant.pairUUID && row.authorityGeneration == grant.pairAuthorityGeneration &&
-                   row.gatewayGeneration == grant.gatewayGeneration && row.ownerMachineUUID == grant.localGatewayMachineUUID &&
-                   row.ownerMachineIdentity == grant.localGatewayMachineIdentity && row.endpoint.equals(grant.localPublicEndpoint) &&
-                   row.peerEndpoint.equals(grant.peerPublicEndpoint) && row.peerSitePrefix.equals(grant.peerSitePrefix) &&
-                   row.localSitePrefix.equals(grant.localSitePrefix);
-          });
-      if (owner == publicIPv6EndpointOwnerRoutes.end()) continue;
-      const bool own = owner->ownerMachineUUID == uuid;
-      auto& grants = own ? overlayRoutingConfig.publicIPv6TunnelIngress : overlayRoutingConfig.publicIPv6TunnelTransit;
-      for (const auto& source : grant.inboundPeerWorkers)
-        grants.push_back({source.publicIPv6, owner->endpoint, owner->peerSitePrefix, owner->localSitePrefix,
-                          own ? 0u : owner->ownerMachineIdentity, source.machineIdentity});
-    }
-    if (interfaces) freeifaddrs(interfaces);
-  }
-
-  bool reconcileCrossClusterPrivateBGPSwitchboardFallback(void)
-  {
-    publishUpstreamIngressForwardingReadiness();
-    bool needsBoundaryRouter = false;
-    Vector<SwitchboardOverlayMachineRoute> removedFallbacks;
-    overlayRoutingConfig.publicIPv6TunnelLastHops = publicIPv6TunnelLastHops;
-    prodigyProjectPublicIPv6EndpointIngress(uuid, publicIPv6EndpointOwnerRoutes, overlayRoutingConfig);
-    projectCloudWorkerForwarding();
-    for (auto& runtime : crossClusterMasqueGatewayRuntimes) {
-      const bool fallbackWasInstalled = runtime.privateBGPFallbackInstalled ||
-          runtime.privateBGPFallbackProgrammed;
-      if (fallbackWasInstalled)
-        runtime.privateBGPFallbackRemovalRoute = runtime.privateBGPFallback;
-      if (fallbackWasInstalled || runtime.privateBGPFallbackRemovalPending)
-        removedFallbacks.push_back(runtime.privateBGPFallbackRemovalRoute);
-      if (runtime.privateBGPFallbackInstalled) {
-        auto found = std::find_if(overlayRoutingConfig.machineRoutes.begin(), overlayRoutingConfig.machineRoutes.end(),
-            [&](const auto& route) { return route == runtime.privateBGPFallback; });
-        if (found != overlayRoutingConfig.machineRoutes.end()) overlayRoutingConfig.machineRoutes.erase(found);
-        runtime.privateBGPFallback = {}; runtime.privateBGPFallbackInstalled = false;
-      }
-      runtime.privateBGPFallbackProgrammed = false;
-      if (runtime.privateTunnelBGP && runtime.privateTunnelBGP->desiredPaths().size() == 1) {
-        SwitchboardOverlayMachineRoute route = {};
-        if (prodigyBuildCrossClusterPrivateTunnelSwitchboardFallback(runtime.authority,
-                runtime.privateTunnelBGP->desiredPaths()[0], route)) {
-          overlayRoutingConfig.machineRoutes.push_back(route);
-          runtime.privateBGPFallback = route;
-          runtime.privateBGPFallbackInstalled = true;
-          needsBoundaryRouter = true;
-        }
-      }
-      // Keep the router alive until the normal mirror synchronizer confirms
-      // that the old site path is gone. A peer disconnect reaches this owner
-      // before an explicit Vault withdrawal, so it needs the same fence.
-      if (fallbackWasInstalled && !runtime.privateBGPFallbackInstalled)
-        runtime.privateBGPFallbackRemovalPending = true;
-      needsBoundaryRouter = needsBoundaryRouter || runtime.privateBGPFallbackRemovalPending;
-    }
-    bool boundaryReady = true;
-    if (needsBoundaryRouter) boundaryReady = ensureSwitchboard()->setPrivateBGPBoundaryConsumer(true);
-    else if (switchboard) boundaryReady = switchboard->setPrivateBGPBoundaryConsumer(false);
-    // The public carrier must already forward routed endpoints before a peer can
-    // establish BGP and supply private /96s to the optional boundary router.
-    bool endpointMapsReady = false;
-    bool routingConverged = syncOverlayRoutingPrograms(&endpointMapsReady) && boundaryReady;
-    routingConverged = switchboardFallbackRemovalConfirmed(removedFallbacks) && routingConverged;
-    publicIPv6EndpointTransitProgrammed = !publicIPv6EndpointOwnerRoutes.empty() && endpointMapsReady;
-    publishUpstreamIngressForwardingReadiness();
-    for (auto& runtime : crossClusterMasqueGatewayRuntimes) {
-      if (routingConverged && !runtime.privateBGPFallbackInstalled)
-      {
-        runtime.privateBGPFallbackRemovalPending = false;
-        runtime.privateBGPFallbackRemovalRoute = {};
-      }
-      runtime.privateBGPFallbackProgrammed = routingConverged && runtime.privateBGPFallbackInstalled &&
-          crossClusterPrivateBGPFallbackProgrammed(runtime.privateBGPFallback);
-      if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(runtime.authority) ||
-          runtime.authority.state != CrossClusterMasqueGatewayState::active) continue;
-      const ProdigyCrossClusterPrivateTunnelBGPPath *path = nullptr;
-      if (runtime.privateTunnelBGP && runtime.privateTunnelBGP->desiredPaths().size() == 1)
-        path = &runtime.privateTunnelBGP->desiredPaths()[0];
-      ProdigyCrossClusterPrivateBGPReadiness receipt = {};
-      if (!prodigyObserveCrossClusterPrivateBGPReadiness(
-              runtime.authority, path, runtime.privateBGPFallbackProgrammed, receipt)) continue;
-      if (brain && brain->fd >= 0) {
-        String encoded = {}; auto copy = receipt; BitseryEngine::serialize(encoded, copy);
-        Message::construct(brain->wBuffer, NeuronTopic::crossClusterPrivateBGPReadinessReceipt, encoded);
-        Vault::secureClearString(encoded); Ring::queueSend(brain);
-      }
-    }
-    if (routingConverged && crossClusterPrivateBGPFallbacksAreAbsent() && switchboard != nullptr)
-      routingConverged = switchboard->setPrivateBGPBoundaryConsumer(false);
-    return routingConverged;
   }
 
   bool retainExactHostTCXForUnexpectedRestart(EthDevice& device,
@@ -5953,11 +3952,9 @@ protected:
       if (tcx_egress_program)
       {
         if ((reuseWhiteholeReplyMap && !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_egress_program, eth.ifidx)) ||
-            switchboardProgramHasCompatibleWormholeFlowMaps(tcx_egress_program,
-                                                           SwitchboardWormholeMapConsumer::forwarding) == false ||
+            switchboardProgramHasCompatibleWormholeFlowMaps(tcx_egress_program) == false ||
             (reuseWormholeFlowMaps &&
-             switchboardProgramUsesPinnedWormholeFlowMaps(tcx_egress_program, eth.ifidx,
-                                                         SwitchboardWormholeMapConsumer::forwarding) == false))
+             switchboardProgramUsesPinnedWormholeFlowMaps(tcx_egress_program, eth.ifidx) == false))
         {
           basics_log("setupNetworking detaching stale host egress without authoritative wormhole flow maps path=%s ifidx=%d\n",
                      hostEgressPath.c_str(), eth.ifidx);
@@ -5997,8 +3994,7 @@ protected:
             (mapsReused == false || whiteholeMapReused == false ||
              (reuseWhiteholeReplyMap && !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_egress_program, eth.ifidx)) ||
              (reuseWormholeFlowMaps &&
-              switchboardProgramUsesPinnedWormholeFlowMaps(tcx_egress_program, eth.ifidx,
-                                                          SwitchboardWormholeMapConsumer::forwarding) == false)))
+              switchboardProgramUsesPinnedWormholeFlowMaps(tcx_egress_program, eth.ifidx) == false)))
         {
           basics_log("setupNetworking detaching host egress that failed authoritative wormhole map reuse path=%s ifidx=%d\n",
                      hostEgressPath.c_str(), eth.ifidx);
@@ -6032,8 +4028,7 @@ protected:
       if (tcx_egress_program)
       {
         whiteholeReplyFlowPinned = switchboardPinWhiteholeReplyFlowMap(tcx_egress_program, eth.ifidx);
-        wormholeFlowPinned = switchboardPinWormholeFlowMaps(tcx_egress_program, eth.ifidx,
-                                                         SwitchboardWormholeMapConsumer::forwarding);
+        wormholeFlowPinned = switchboardPinWormholeFlowMaps(tcx_egress_program, eth.ifidx);
         if (whiteholeReplyFlowPinned == false)
         {
           basics_log("setupNetworking failed to pin host whitehole reply flow map ifidx=%d\n",
@@ -6161,8 +4156,7 @@ protected:
       tcx_egress_program->setArrayElement("mac_map"_ctv, 0, eth.mac);
       tcx_egress_program->setArrayElement("gw_mac_map"_ctv, 0, eth.gateway_mac);
       (void)switchboardPinWhiteholeReplyFlowMap(tcx_egress_program, eth.ifidx);
-      (void)switchboardPinWormholeFlowMaps(tcx_egress_program, eth.ifidx,
-                                        SwitchboardWormholeMapConsumer::forwarding);
+      (void)switchboardPinWormholeFlowMaps(tcx_egress_program, eth.ifidx);
       ensureWormholeFlowGCTickQueued();
     }
 
@@ -6225,138 +4219,6 @@ protected:
     }
   }
 
-  bool publicIPv6EndpointTransitReady(bool *ingressAttached = nullptr,
-                                      bool *egressAttached = nullptr) const
-  {
-    if (!publicIPv6EndpointTransitProgrammed || !eth.ifidx)
-    {
-      if (ingressAttached) *ingressAttached = false;
-      if (egressAttached) *egressAttached = false;
-      return false;
-    }
-    auto attached = [&](BPFProgram *program, bpf_attach_type type) {
-      const uint32_t expected = Switchboard::kernelProgramID(program);
-      BPFProgram::TCXIdentity identity = {};
-      if (!expected || !BPFProgram::openTCXIdentity(eth.ifidx, type, expected, identity)) return false;
-      const bool matches = identity.programID == expected;
-      BPFProgram::closeTCXIdentity(identity);
-      return matches;
-    };
-    const bool ingress = attached(tcx_ingress_program, BPF_TCX_INGRESS);
-    const bool egress = attached(tcx_egress_program, BPF_TCX_EGRESS);
-    if (ingressAttached) *ingressAttached = ingress;
-    if (egressAttached) *egressAttached = egress;
-    return ingress && egress;
-  }
-
-#if defined(PRODIGY_R142_PUBLIC_BGP_EXPORT_DIAGNOSTICS) && PRODIGY_R142_PUBLIC_BGP_EXPORT_DIAGNOSTICS
-  static void r142PublicExportDiagnosticMix(uint64_t& fingerprint, uint64_t value)
-  {
-    fingerprint ^= value;
-    fingerprint *= 1099511628211ull;
-  }
-
-  void reportR142PublicExportDecision(const Vector<IPPrefix>& ready, bool ingressAttached,
-                                      bool egressAttached, bool transitReady)
-  {
-    uint32_t localOwnerRows = 0;
-    uint32_t matchingAuthorityRows = 0;
-    uint32_t missingOrMismatchedAuthorityRows = 0;
-    uint32_t authorityMismatchMask = 0;
-    uint64_t fingerprint = 1469598103934665603ull;
-    for (const auto& route : publicIPv6EndpointOwnerRoutes)
-    {
-      r142PublicExportDiagnosticMix(fingerprint, route.ownerMachineUUID);
-      r142PublicExportDiagnosticMix(fingerprint, route.ownerMachineIdentity);
-      r142PublicExportDiagnosticMix(fingerprint, route.authorityGeneration);
-      for (uint8_t octet : route.endpoint.v6) r142PublicExportDiagnosticMix(fingerprint, octet);
-      if (route.ownerMachineUUID != uuid) continue;
-      ++localOwnerRows;
-      const auto *runtime = crossClusterMasqueGatewayRuntimeForPair(route.pairUUID);
-      const bool matches = runtime != nullptr &&
-          prodigyPublicIPv6RouterOwnsEndpoint(runtime->authority, route, uuid);
-      r142PublicExportDiagnosticMix(fingerprint, matches ? 1 : 0);
-      if (matches) ++matchingAuthorityRows;
-      else
-      {
-        ++missingOrMismatchedAuthorityRows;
-        if (runtime == nullptr) authorityMismatchMask |= 0x001u;
-        else
-        {
-          const auto& authority = runtime->authority;
-          if (authority.localMachineUUID != uuid) authorityMismatchMask |= 0x002u;
-          if (route.ownerMachineUUID != uuid) authorityMismatchMask |= 0x004u;
-          if (authority.state != CrossClusterMasqueGatewayState::active) authorityMismatchMask |= 0x008u;
-          if (authority.transport != CrossClusterGatewayTransport::ipv6InIpv6) authorityMismatchMask |= 0x010u;
-          if (authority.publicRelayUUID) authorityMismatchMask |= 0x020u;
-          if (authority.pairUUID != route.pairUUID) authorityMismatchMask |= 0x040u;
-          if (authority.pairAuthorityGeneration != route.authorityGeneration) authorityMismatchMask |= 0x080u;
-          if (authority.generation != route.gatewayGeneration) authorityMismatchMask |= 0x100u;
-          if (!authority.localPublicEndpoint.equals(route.endpoint)) authorityMismatchMask |= 0x200u;
-          if (!authority.localPublicPrefix.equals(route.ownerPublicPrefix)) authorityMismatchMask |= 0x400u;
-        }
-      }
-    }
-    r142PublicExportDiagnosticMix(fingerprint, authorityMismatchMask);
-    r142PublicExportDiagnosticMix(fingerprint, r142IngressOverlayRoutesReady ? 1 : 0);
-    r142PublicExportDiagnosticMix(fingerprint, r142IngressPeersReady ? 1 : 0);
-    r142PublicExportDiagnosticMix(fingerprint, r142IngressMapReady ? 1 : 0);
-    r142PublicExportDiagnosticMix(fingerprint, r142TransitMapReady ? 1 : 0);
-    r142PublicExportDiagnosticMix(fingerprint, r142EgressMapReady ? 1 : 0);
-    r142PublicExportDiagnosticMix(fingerprint, r142OverlayRouteCompleteness ? 1 : 0);
-    r142PublicExportDiagnosticMix(fingerprint, r142EndpointMapDependenciesReady ? 1 : 0);
-    r142PublicExportDiagnosticMix(fingerprint, ingressAttached ? 1 : 0);
-    r142PublicExportDiagnosticMix(fingerprint, egressAttached ? 1 : 0);
-    r142PublicExportDiagnosticMix(fingerprint, transitReady ? 1 : 0);
-    for (const IPPrefix& prefix : ready)
-    {
-      r142PublicExportDiagnosticMix(fingerprint, prefix.cidr);
-      for (uint8_t octet : prefix.network.v6) r142PublicExportDiagnosticMix(fingerprint, octet);
-    }
-    if (r142PublicExportDiagnosticPublished && r142PublicExportDiagnosticFingerprint == fingerprint) return;
-    r142PublicExportDiagnosticPublished = true;
-    r142PublicExportDiagnosticFingerprint = fingerprint;
-    std::fprintf(stderr, "r142 public-bgp neuron ownerRows=%u localOwnerRows=%u authorityMatch=%u authorityMismatch=%u authorityMismatchMask=0x%03x [runtime=001 authorityLocalMachine=002 routeOwnerMachine=004 state=008 transport=010 relayed=020 pair=040 authorityGeneration=080 gatewayGeneration=100 endpoint=200 prefix=400] ingressOverlayRoutes=%d ingressPeers=%d ingressMap=%d transitMap=%d egressMap=%d routeComplete=%d endpointMaps=%d ingressAttached=%d egressAttached=%d transitReady=%d selectedExports=%u ingressMapRows=%u transitMapRows=%u egressMapRows=%u\n",
-               unsigned(publicIPv6EndpointOwnerRoutes.size()), unsigned(localOwnerRows),
-               unsigned(matchingAuthorityRows), unsigned(missingOrMismatchedAuthorityRows),
-               unsigned(authorityMismatchMask),
-               int(r142IngressOverlayRoutesReady), int(r142IngressPeersReady),
-               int(r142IngressMapReady), int(r142TransitMapReady), int(r142EgressMapReady),
-               int(r142OverlayRouteCompleteness), int(r142EndpointMapDependenciesReady),
-               int(ingressAttached), int(egressAttached), int(transitReady), unsigned(ready.size()),
-               unsigned(installedIngressPublicIPv6TunnelIngress.entries.size()),
-               unsigned(installedIngressPublicIPv6TunnelTransit.entries.size()),
-               unsigned(installedIngressOverlayEgressDevices.entries.size()));
-    std::fflush(stderr);
-  }
-#endif
-
-  void publishUpstreamIngressForwardingReadiness(void)
-  {
-    if (!bgp) return;
-    Vector<IPPrefix> ready;
-#if defined(PRODIGY_R142_PUBLIC_BGP_EXPORT_DIAGNOSTICS) && PRODIGY_R142_PUBLIC_BGP_EXPORT_DIAGNOSTICS
-    bool ingressAttached = false;
-    bool egressAttached = false;
-    const bool transitReady = publicIPv6EndpointTransitReady(&ingressAttached, &egressAttached);
-    if (transitReady)
-#else
-    if (publicIPv6EndpointTransitReady())
-#endif
-      for (const auto& route : publicIPv6EndpointOwnerRoutes)
-      {
-        if (route.ownerMachineUUID != uuid) continue;
-        const auto *runtime = crossClusterMasqueGatewayRuntimeForPair(route.pairUUID);
-        if (runtime && prodigyPublicIPv6RouterOwnsEndpoint(runtime->authority, route, uuid) &&
-            std::none_of(ready.begin(), ready.end(), [&](const auto& prefix) { return prefix.equals(route.ownerPublicPrefix); }))
-          ready.push_back(route.ownerPublicPrefix);
-      }
-#if defined(PRODIGY_R142_PUBLIC_BGP_EXPORT_DIAGNOSTICS) && PRODIGY_R142_PUBLIC_BGP_EXPORT_DIAGNOSTICS
-    reportR142PublicExportDecision(ready, ingressAttached, egressAttached, transitReady);
-#endif
-    bgp->setInterClusterForwardingPrefixes(ready);
-  }
-
   void publishOrdinaryPublicForwardingPrefixes(void)
   {
     if (!bgp) return;
@@ -6368,7 +4230,6 @@ protected:
   bool ensurePrivateOverlayHostRoutingReady(String *failureReport = nullptr)
   {
     privateOverlayHostRoutingReady = false;
-    publishUpstreamIngressForwardingReadiness();
     String device = {};
     if (prodigyResolveOptionalPrivateOverlayDevice(device, failureReport) == false) return false;
     if (device.empty())
@@ -6435,7 +4296,6 @@ protected:
       return false;
     }
     privateOverlayHostRoutingReady = true;
-    publishUpstreamIngressForwardingReadiness();
     return true;
   }
 
@@ -6631,7 +4491,7 @@ public:
 
     WorkerExecSnapshot snapshot;
     String currentBootID, executable, installRoot, actualExecutableSHA256, actualBundleSHA256;
-    CrossClusterMasqueGatewayReadinessListener::PeerIdentity worker;
+    ProcessPeerIdentity worker;
     if (!BitseryEngine::deserializeSafe(encoded, snapshot) ||
         (snapshot.protocolVersion != WorkerExecSnapshot::legacyVersion &&
          snapshot.protocolVersion != WorkerExecSnapshot::version) ||
@@ -6641,7 +4501,7 @@ public:
         !snapshot.workerUUID || snapshot.workerUUID != controlTransportCredentials.self.nodeUUID ||
         (persistedOwnerClusterUUID() && persistedOwnerClusterUUID() != snapshot.binding.clusterUUID) ||
         snapshot.pid != ::getpid() ||
-        !CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(snapshot.pid, worker) ||
+        !ProcessPeerIdentity::captureFromProc(snapshot.pid, worker) ||
         worker.startTime != snapshot.startTime ||
         !ProdigyWorkerBundleExecCarrier::readKernelBootID(currentBootID) || snapshot.bootID != currentBootID ||
         !workerExecSnapshotRowsValid(snapshot) ||
@@ -6712,7 +4572,7 @@ public:
     const auto currentPIDOwner = containerByPid.find(container.pid);
     if (currentPIDOwner == containerByPid.end() || currentPIDOwner->second != &container) return false;
 
-    CrossClusterMasqueGatewayReadinessListener::PeerIdentity identity;
+    ProcessPeerIdentity identity;
     uint64_t cgroupDevice = 0, cgroupInode = 0;
     if (!readWorkerExecEndpointProcess(container, identity, cgroupDevice, cgroupInode)) return false;
     bool matched = false;
@@ -6733,7 +4593,7 @@ public:
 
   SwitchboardWormholeOperationStatus openWorkerWormholes(
       Switchboard& board, uint32_t containerID, const SwitchboardWormholeDesiredState& desired,
-      bool gatewayListener, Container *container)
+      Container *container)
   {
     Vector<Switchboard::RetainedWormholeEndpoint> rows;
     if (inheritedWorkerExecSnapshot)
@@ -6746,7 +4606,7 @@ public:
           !inheritedEndpointProcessStillMatches(container->plan.uuid))
         return SwitchboardWormholeOperationStatus::rejected;
 
-      const auto status = board.openWormholes(containerID, desired, gatewayListener,
+      const auto status = board.openWormholes(containerID, desired,
           localSwitchboardWormholeOwner(container, true),
           inheritedWorkerExecEndpointsTaken.contains(container->plan.uuid) ? nullptr : &rows);
       if (status == SwitchboardWormholeOperationStatus::applied)
@@ -6761,12 +4621,12 @@ public:
     {
       if (container || !workerBundleResetCarrierCurrent(inheritedWorkerExecSnapshot->binding))
         return SwitchboardWormholeOperationStatus::rejected;
-      const auto status = board.openWormholes(containerID, desired, gatewayListener, {}, &rows);
+      const auto status = board.openWormholes(containerID, desired, {}, &rows);
       if (status == SwitchboardWormholeOperationStatus::applied)
         inheritedWorkerReplicatedOwnersTaken.insert(containerID);
       return status;
     }
-    return board.openWormholes(containerID, desired, gatewayListener, localSwitchboardWormholeOwner(container, true));
+    return board.openWormholes(containerID, desired, localSwitchboardWormholeOwner(container, true));
   }
 
   void retireInheritedWorkerBundleTransitionBinding()
@@ -6832,80 +4692,6 @@ public:
   ProdigyTransportCredentialLifecycleProjection controlTransportCredentialLifecycleProjection;
   bool tryStagedTransportCredentialOnNextAccept = false;
   bool transportPeerProjectionPersistencePending = false;
-  ProdigyLocalClusterPairControlProjection clusterPairControlProjection;
-  bool clusterPairControlProjectionPersistencePending = false;
-  std::unique_ptr<SwitchboardPairControlRuntime> pairControlRuntime;
-
-  struct CousinSessionLocalPending {
-    uint128_t sessionUUID = 0;
-    uint64_t leaseGeneration = 0;
-    uint128_t containerUUID = 0;
-    uint64_t carrierConnectionID = 0;
-    uint64_t carrierGeneration = 0;
-    CousinRouteHalf localHalf = CousinRouteHalf::source;
-    ProdigyCousinSessionRecord session = {};
-    uint64_t controlGeneration = 0;
-    uint128_t controlPeerUUID = 0;
-    ProdigyCousinSessionLocalKind kind = ProdigyCousinSessionLocalKind::install;
-    bool acknowledged = false;
-    int64_t expiresAtMs = 0;
-  };
-  Vector<CousinSessionLocalPending> cousinSessionLocalPendings = {};
-
-  struct CousinCarrierDeliveryPending {
-    uint128_t containerUUID = 0;
-    uint128_t sessionUUID = 0;
-    uint64_t leaseGeneration = 0;
-    String serialized = {};
-  };
-  // Pair control commits a frame only after it is admitted here. This bounded
-  // queue is the sole backpressure bridge from its authenticated record stream
-  // to a busy AF_UNIX container; no accepted carrier record is silently lost.
-  Vector<CousinCarrierDeliveryPending> cousinCarrierDeliveries = {};
-  uint32_t cousinCarrierDeliveryBytes = 0;
-  static constexpr uint32_t cousinCarrierDeliveryMaximumRecords =
-      ProdigyCousinSessionMaximumRecords * ProdigyCousinCarrierMaximumCredits;
-  static constexpr uint32_t cousinCarrierDeliveryMaximumBytes = cousinCarrierDeliveryMaximumRecords *
-      (ProdigyCousinCarrierMaximumPayloadBytes + 128);
-
-  void discardCousinCarrierDeliveries(uint128_t containerUUID, uint128_t sessionUUID = 0,
-                                      uint64_t leaseGeneration = 0)
-  {
-    for (auto it = cousinCarrierDeliveries.begin(); it != cousinCarrierDeliveries.end();) {
-      if (it->containerUUID != containerUUID ||
-          (sessionUUID != 0 && (it->sessionUUID != sessionUUID || it->leaseGeneration != leaseGeneration))) {
-        ++it; continue;
-      }
-      cousinCarrierDeliveryBytes -= uint32_t(it->serialized.size());
-      it = cousinCarrierDeliveries.erase(it);
-    }
-  }
-
-  struct CousinAdmissionInstalled {
-    uint128_t sessionUUID = 0;
-    uint64_t leaseGeneration = 0;
-    uint32_t destinationContainerID = 0;
-    String destinationWormholeRevision = {};
-    switchboard_pair_admission_route_key routeKey = {};
-    switchboard_pair_admission_grant_key grantKey = {};
-    uint64_t rootGeneration = 0;
-    uint64_t keyEpoch = 0;
-    String digest = {};
-    int64_t expiresAtMs = 0;
-    uint128_t privateContainerUUID = 0;
-    ProdigyCousinSessionRecord privateSession = {};
-  };
-  Vector<CousinAdmissionInstalled> cousinAdmissionInstalled = {};
-
-  struct CousinSessionReceiptPending {
-    String serialized = {};
-    uint64_t controlGeneration = 0;
-    uint128_t controlPeerUUID = 0;
-    uint64_t projectionGeneration = 0;
-    int64_t expiresAtMs = 0;
-  };
-  Vector<CousinSessionReceiptPending> cousinSessionReceiptPendings = {};
-
   struct DrainedReplacementReceipt {
     uint128_t containerUUID = 0;
     uint64_t deploymentID = 0;
@@ -6917,698 +4703,12 @@ public:
   // authenticated Brain retry can obtain the same positive receipt.
   Vector<DrainedReplacementReceipt> drainedReplacementReceipts = {};
 
-  virtual bool installClusterPairControlProjection(const ProdigyLocalClusterPairControlProjection& projection)
-  {
-    return prodigyLocalClusterPairControlProjectionValid(projection, true) &&
-        (!pairControlRuntime || pairControlRuntime->installProjection(projection));
-  }
-
-  bool startClusterPairControlRuntime()
-  {
-    if (pairControlRuntime) return false;
-    pairControlRuntime = std::make_unique<SwitchboardPairControlRuntime>();
-    pairControlRuntime->onEpochStatus = [this](const ProdigyClusterPairEpochReceipt& receipt) {
-      forwardClusterPairEpochStatus(receipt);
-    };
-    pairControlRuntime->onDiscoverySnapshot = [this](const ProdigyCousinDiscoveryReceipt& receipt) {
-      forwardCousinDiscoveryReceipt(receipt);
-    };
-    pairControlRuntime->onSessionControl = [this](const ProdigyCousinSessionReceipt& receipt) {
-      forwardCousinSessionControlReceipt(receipt);
-    };
-    pairControlRuntime->onCarrierFrame = [this](const ClusterPairControlEndpoint& local,
-        const ClusterPairControlEndpoint& remote, uint64_t connectionID, const ProdigyCousinCarrierFrame& frame) {
-      return forwardCousinCarrierFrame(local, remote, connectionID, frame);
-    };
-    // The saved projection fences rollback, but may have been revoked while
-    // this node was offline. Only a fresh durable current-master projection
-    // may activate its credentials on this process incarnation.
-    return pairControlRuntime->start();
-  }
-
-  bool cousinSessionCarrierCurrent(NeuronBrainControlStream *stream, uint64_t generation,
-                                   uint128_t peerUUID) const
-  {
-    return pairControlRuntime && controlTransportCredentials.enabled &&
-        prodigyLocalClusterPairControlProjectionValid(clusterPairControlProjection, true) &&
-        controlPeerCurrentlyAuthorized(peerUUID) &&
-        transportPeerProjectionControlCurrent(stream, generation, peerUUID);
-  }
-
   bool statefulStoreProofControlCurrent(NeuronBrainControlStream *stream, bool localSourceCut) const
   {
-    // A same-cluster proof stays on the authenticated Neuron control path.
-    if (localSourceCut)
-      return controlPeerCurrentlyAuthorized(stream->tlsPeerUUID) &&
-          transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID);
-    return cousinSessionCarrierCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID);
-  }
-
-  void flushCousinSessionControlReceipts()
-  {
-    const int64_t now = Time::msSinceBoot();
-    while (!cousinSessionReceiptPendings.empty()) {
-      const auto& pending = cousinSessionReceiptPendings.front();
-      NeuronBrainControlStream *stream = brain;
-      if (now >= pending.expiresAtMs ||
-          pending.projectionGeneration != clusterPairControlProjection.committedAuthorityGeneration ||
-          !cousinSessionCarrierCurrent(stream, pending.controlGeneration, pending.controlPeerUUID)) {
-        cousinSessionReceiptPendings.erase(cousinSessionReceiptPendings.begin());
-        continue;
-      }
-      if (stream->pendingSend || stream->wBuffer.outstandingBytes() != 0 ||
-          !streamIsActive(stream) || Ring::socketIsClosing(stream)) return;
-      Message::construct(stream->wBuffer, NeuronTopic::cousinSessionControlReceipt, pending.serialized);
-      cousinSessionReceiptPendings.erase(cousinSessionReceiptPendings.begin());
-      Ring::queueSend(stream);
-      return;
-    }
-  }
-
-  void forwardCousinSessionControlReceipt(const ProdigyCousinSessionReceipt& receipt)
-  {
-    NeuronBrainControlStream *stream = brain;
-    const uint64_t generation = stream ? stream->ioGeneration : 0;
-    const uint128_t peerUUID = stream ? stream->tlsPeerUUID : 0;
-    if (!prodigyCousinSessionReceiptValid(receipt) ||
-        receipt.projectionGeneration != clusterPairControlProjection.committedAuthorityGeneration ||
-        receipt.localEndpoint.clusterUUID != clusterPairControlProjection.localClusterUUID ||
-        receipt.localEndpoint.nodeUUID != clusterPairControlProjection.nodeUUID ||
-        !cousinSessionCarrierCurrent(stream, generation, peerUUID)) return;
-    flushCousinSessionControlReceipts();
-    if (cousinSessionReceiptPendings.size() >= ProdigyCousinSessionMaximumRecords) return;
-    CousinSessionReceiptPending pending;
-    if (!BitseryEngine::serialize(pending.serialized, receipt) ||
-        pending.serialized.size() > ProdigyCousinSessionMaximumBytes) return;
-    pending.controlGeneration = generation;
-    pending.controlPeerUUID = peerUUID;
-    pending.projectionGeneration = receipt.projectionGeneration;
-    pending.expiresAtMs = Time::msSinceBoot() + ProdigyCousinSessionPendingMs;
-    cousinSessionReceiptPendings.push_back(std::move(pending));
-    flushCousinSessionControlReceipts();
-  }
-
-  void flushCousinCarrierDeliveries(Container *container)
-  {
-    if (!container || !streamIsActive(container) || container->pendingSend || container->wBuffer.outstandingBytes() != 0) return;
-    auto pending = std::find_if(cousinCarrierDeliveries.begin(), cousinCarrierDeliveries.end(),
-        [&](const auto& value) { return value.containerUUID == container->plan.uuid; });
-    if (pending == cousinCarrierDeliveries.end()) return;
-    // Session/revoke control is written directly to wBuffer and therefore has
-    // priority over this idle-only carrier drain.
-    Message::construct(container->wBuffer, ContainerTopic::cousinCarrierFrame, pending->serialized);
-    cousinCarrierDeliveryBytes -= uint32_t(pending->serialized.size());
-    cousinCarrierDeliveries.erase(pending);
-    Ring::queueSend(container);
-  }
-
-  bool forwardCousinCarrierFrame(const ClusterPairControlEndpoint& local,
-                                 const ClusterPairControlEndpoint& remote, uint64_t connectionID,
-                                 const ProdigyCousinCarrierFrame& frame)
-  {
-    if (!pairControlRuntime || connectionID == 0 || !prodigyCousinCarrierFrameValid(frame)) return false;
-    pruneCousinSessionEphemeralState(Time::msSinceBoot());
-    auto pending = std::find_if(cousinSessionLocalPendings.begin(), cousinSessionLocalPendings.end(),
-        [&](const auto& value) {
-          if (!value.acknowledged || value.sessionUUID != frame.sessionUUID ||
-              value.carrierGeneration != frame.leaseGeneration ||
-              value.carrierConnectionID != connectionID ||
-              !prodigyCousinReverseCarrierSessionValid(value.session)) return false;
-          const auto& expectedLocal = value.localHalf == CousinRouteHalf::source ?
-              value.session.sourceCarrier : value.session.destinationCarrier;
-          const auto& expectedRemote = value.localHalf == CousinRouteHalf::source ?
-              value.session.destinationCarrier : value.session.sourceCarrier;
-          return local == expectedLocal && remote == expectedRemote;
-        });
-    if (pending == cousinSessionLocalPendings.end()) return false;
-    auto container = containers.find(pending->containerUUID);
-    if (container == containers.end() || !container->second || !streamIsActive(container->second)) return false;
-    if (frame.kind == ProdigyCousinCarrierKind::reset)
-      discardCousinCarrierDeliveries(pending->containerUUID, frame.sessionUUID, frame.leaseGeneration);
-    String encoded = {}; auto copy = frame;
-    if (!BitseryEngine::serialize(encoded, copy) || encoded.size() > ProdigyCousinCarrierMaximumPayloadBytes + 128 ||
-        cousinCarrierDeliveries.size() >= cousinCarrierDeliveryMaximumRecords ||
-        encoded.size() > cousinCarrierDeliveryMaximumBytes - cousinCarrierDeliveryBytes) return false;
-    cousinCarrierDeliveryBytes += uint32_t(encoded.size());
-    cousinCarrierDeliveries.push_back({pending->containerUUID, frame.sessionUUID, frame.leaseGeneration, std::move(encoded)});
-    flushCousinCarrierDeliveries(container->second);
-    // A reset is a terminal carrier-flow event.  Remove only this exact local
-    // ephemeral authorization; a later Brain renewal must re-install it.
-    if (frame.kind == ProdigyCousinCarrierKind::reset) cousinSessionLocalPendings.erase(pending);
-    return true;
-  }
-
-  void receiveCousinSessionControl(const ProdigyCousinSessionPublication& publication)
-  {
-    NeuronBrainControlStream *stream = brain;
-    const uint64_t generation = stream ? stream->ioGeneration : 0;
-    const uint128_t peerUUID = stream ? stream->tlsPeerUUID : 0;
-    if (!prodigyCousinSessionPublicationValid(publication) ||
-        publication.nodeUUID != controlTransportCredentials.self.nodeUUID ||
-        publication.projectionGeneration != clusterPairControlProjection.committedAuthorityGeneration ||
-        !cousinSessionCarrierCurrent(stream, generation, peerUUID)) return;
-    (void)pairControlRuntime->sendSessionControl(publication);
-  }
-
-  void receiveCousinSessionLocalCommand(uint128_t containerUUID,
-                                        const ProdigyCousinSessionLocalCommand& command)
-  {
-    NeuronBrainControlStream *stream = brain;
-    const uint64_t generation = stream ? stream->ioGeneration : 0;
-    const uint128_t peerUUID = stream ? stream->tlsPeerUUID : 0;
-    if (containerUUID == 0 || !prodigyCousinSessionLocalCommandValid(command) ||
-        !cousinSessionCarrierCurrent(stream, generation, peerUUID)) return;
-    auto containerIt = containers.find(containerUUID);
-    if (containerIt == containers.end() || containerIt->second == nullptr || !streamIsActive(containerIt->second)) return;
-    Container *container = containerIt->second;
-    if (command.kind != ProdigyCousinSessionLocalKind::reject &&
-        !cousinSessionCommandMatchesContainer(command, *container)) return;
-    pruneCousinSessionEphemeralState(Time::msSinceBoot());
-    auto existing = std::find_if(cousinSessionLocalPendings.begin(), cousinSessionLocalPendings.end(),
-        [&](const auto& value) { return value.sessionUUID == command.session.sessionUUID; });
-    if (command.kind != ProdigyCousinSessionLocalKind::reject) {
-      // A renewal deliberately reuses the session identity.  It may replace only
-      // its own still-live owner record; installs and activations are one-shot.
-      if (existing != cousinSessionLocalPendings.end()) {
-        const bool exactRenewal = command.kind == ProdigyCousinSessionLocalKind::renew &&
-            command.leaseGeneration == existing->leaseGeneration + 1 &&
-            command.localHalf == existing->localHalf && prodigyCousinSessionExact(command.session, existing->session);
-        // Cleanup may race a partially delivered renewal: a newer generation
-        // only removes this exact retained session and cannot grant authority.
-        const bool exactRevocation = command.kind == ProdigyCousinSessionLocalKind::revoke &&
-            command.leaseGeneration >= existing->leaseGeneration;
-        if ((!exactRenewal && !exactRevocation) || existing->containerUUID != containerUUID ||
-            (exactRenewal && existing->carrierGeneration != command.carrierGeneration)) return;
-      } else if ((command.kind == ProdigyCousinSessionLocalKind::install ||
-                  command.kind == ProdigyCousinSessionLocalKind::activate) && command.leaseGeneration != 1) return;
-      else if (cousinSessionLocalPendings.size() >= ProdigyCousinSessionMaximumRecords &&
-               command.kind != ProdigyCousinSessionLocalKind::revoke) return;
-    }
-    String serialized = {}; auto copy = command;
-    if (!BitseryEngine::serialize(serialized, copy) || serialized.size() > ProdigyCousinSessionMaximumBytes) return;
-    if (command.kind != ProdigyCousinSessionLocalKind::reject &&
-        command.localHalf == CousinRouteHalf::source &&
-        prodigyCousinSessionUsesPrivateContainerEndpoints(command.session)) {
-      const bool revoke = command.kind == ProdigyCousinSessionLocalKind::revoke;
-      const uint64_t nowNs = monotonicNowNs();
-      const uint64_t lifetime = uint64_t(command.validForMs) * 1000000ULL;
-      if (!nowNs || (!revoke && (!lifetime || command.validForMs > ProdigyCousinSessionLeaseMs ||
-                                UINT64_MAX - nowNs < lifetime)) ||
-          !container->applyPrivateSessionTCPFlow(command.session, command.localHalf,
-                                                revoke ? 0 : nowNs + lifetime, revoke)) return;
-    }
-    if (command.localHalf == CousinRouteHalf::destination &&
-        (command.kind == ProdigyCousinSessionLocalKind::install || command.kind == ProdigyCousinSessionLocalKind::renew) &&
-        prodigyCousinSessionUsesPrivateContainerEndpoints(command.session) &&
-        std::none_of(cousinAdmissionInstalled.begin(), cousinAdmissionInstalled.end(), [&](const auto& installed) {
-          return installed.privateContainerUUID == containerUUID && installed.sessionUUID == command.session.sessionUUID &&
-                 installed.leaseGeneration == command.leaseGeneration && installed.expiresAtMs > Time::msSinceBoot() &&
-                 prodigyCousinSessionExact(installed.privateSession, command.session);
-        })) return;
-    Message::construct(container->wBuffer, ContainerTopic::cousinSessionCommand, serialized);
-    Ring::queueSend(container);
-    if (command.kind != ProdigyCousinSessionLocalKind::reject) {
-      // Revocation has no lease by design, but its local acknowledgement must
-      // remain admissible long enough to reach the same authenticated Brain.
-      const uint32_t acknowledgementWindow = command.validForMs ? command.validForMs : ProdigyCousinSessionPendingMs;
-      CousinSessionLocalPending pending = {command.session.sessionUUID, command.leaseGeneration, containerUUID,
-          command.carrierConnectionID, command.carrierGeneration, command.localHalf, command.session, generation, peerUUID, command.kind, false,
-          Time::msSinceBoot() + int64_t(acknowledgementWindow)};
-      if (existing != cousinSessionLocalPendings.end()) *existing = pending;
-      else cousinSessionLocalPendings.push_back(std::move(pending));
-    }
-  }
-
-  const Whitehole *cousinSessionSourceWhitehole(const Container& container, uint64_t nonce) const
-  {
-    const Whitehole *matched = nullptr;
-    for (const Whitehole& whitehole : container.plan.whiteholes) {
-      if (whitehole.bindingNonce != nonce) continue;
-      if (!whiteholeDeclarationValid(whitehole) || !whitehole.hasAddress || !whitehole.address.is6 ||
-          whitehole.transport != ExternalAddressTransport::tcp || whitehole.address.isNull() ||
-          whitehole.sourcePort == 0) return nullptr;
-      if (matched != nullptr) return nullptr;
-      matched = &whitehole;
-    }
-    return matched;
-  }
-
-  bool cousinSessionCommandMatchesContainer(const ProdigyCousinSessionLocalCommand& command,
-                                             const Container& container) const
-  {
-    if (!prodigyCousinSessionLocalCommandValid(command) || !controlTransportCredentials.enabled) return false;
-    const uint32_t containerID = generateLocalContainerID(container.plan.fragment);
-    const bool source = command.localHalf == CousinRouteHalf::source;
-    const auto& permission = source ? command.session.sourcePermission : command.session.destination.permission;
-    if (command.kind != ProdigyCousinSessionLocalKind::revoke &&
-        !prodigyCousinPermissionContainerPlanMatches(permission, container.plan,
-            source ? command.session.sourceService : command.session.destination.service,
-            prodigyCousinSessionUsesPrivateContainerEndpoints(command.session))) return false;
-    if (prodigyCousinSessionUsesPrivateContainerEndpoints(command.session))
-      return privateCousinEndpointMatchesContainer(command.session, command.localHalf, container,
-          command.kind != ProdigyCousinSessionLocalKind::revoke);
-    if (command.localHalf == CousinRouteHalf::source) {
-      const Whitehole *whitehole = cousinSessionSourceWhitehole(container, command.session.sourceBindingNonce);
-      return command.session.sourceContainerUUID == container.plan.uuid &&
-          command.session.sourceContainerID == containerID &&
-          command.session.sourceNodeUUID == controlTransportCredentials.self.nodeUUID &&
-          command.session.sourcePermission.localClusterUUID == controlTransportCredentials.self.clusterUUID &&
-          whitehole != nullptr && whitehole->address.equals(command.session.sourceAddress) &&
-          whitehole->sourcePort == command.session.sourceTCPPort;
-    }
-    if (command.localHalf != CousinRouteHalf::destination ||
-        command.session.destination.containerUUID != container.plan.uuid ||
-        command.session.destination.containerID != containerID ||
-        command.session.destination.nodeUUID != controlTransportCredentials.self.nodeUUID ||
-        command.session.destination.permission.localClusterUUID != controlTransportCredentials.self.clusterUUID) return false;
-    uint32_t matches = 0;
-    for (const Wormhole& wormhole : container.plan.wormholes) {
-      if (wormhole.externalAddress.is6 && wormhole.externalAddress.equals(command.session.destination.publicAddress) &&
-          wormhole.externalPort == command.session.destination.publicTCPPort &&
-          wormhole.containerPort == command.session.destination.servicePort &&
-          wormhole.layer4 == IPPROTO_TCP && !wormhole.isQuic) ++matches;
-    }
-    return matches == 1;
-  }
-
-  bool privateCousinEndpointMatchesContainer(const ProdigyCousinSessionRecord& session,
-                                             CousinRouteHalf half, const Container& container,
-                                             bool requireCurrentPlan = true) const
-  {
-    if (!prodigyCousinSessionRecordValid(session) ||
-        !prodigyCousinSessionUsesPrivateContainerEndpoints(session) ||
-        !cousinRouteHalfValid(half)) return false;
-    const bool source = half == CousinRouteHalf::source;
-    const auto& permission = source ? session.sourcePermission : session.destination.permission;
-    const uint64_t service = source ? session.sourceService : session.destination.service;
-    const IPAddress& address = source ? session.sourceAddress : session.destination.publicAddress;
-    if ((source ? session.sourceContainerUUID : session.destination.containerUUID) != container.plan.uuid ||
-        (source ? session.sourceContainerID : session.destination.containerID) !=
-            generateLocalContainerID(container.plan.fragment) ||
-        (source ? session.sourceNodeUUID : session.destination.nodeUUID) != controlTransportCredentials.self.nodeUUID ||
-        permission.localClusterUUID != controlTransportCredentials.self.clusterUUID) return false;
-    // Revocation narrows an exact session token even after its former service
-    // is removed from the current plan.
-    if (!requireCurrentPlan) return true;
-    if (!prodigyValidateContainerPlanMeshIdentity(container.plan, lcsubnet6) ||
-        !prodigyCousinPermissionContainerPlanMatches(permission, container.plan, service, true)) return false;
-    uint32_t addresses = 0;
-    for (const auto& candidate : container.plan.addresses)
-      if (candidate.cidr == 128 && candidate.network.equals(address)) ++addresses;
-    if (addresses != 1) return false;
-    if (source) return true;
-    const auto advertised = container.plan.advertisements.find(service);
-    return advertised != container.plan.advertisements.end() &&
-        advertised->second.port == session.destination.servicePort &&
-        session.destination.publicTCPPort == session.destination.servicePort &&
-        serviceBlueprintActiveAtContainerState(advertised->second, container.plan.state);
-  }
-
-  bool clearPrivateCousinFlow(const CousinSessionLocalPending& pending)
-  {
-    if (pending.localHalf != CousinRouteHalf::source ||
-        !prodigyCousinSessionUsesPrivateContainerEndpoints(pending.session)) return true;
-    auto found = containers.find(pending.containerUUID);
-    return found == containers.end() || !found->second ||
-        found->second->applyPrivateSessionTCPFlow(pending.session, pending.localHalf, 0, true);
-  }
-
-  bool clearCousinAdmissionGrant(const CousinAdmissionInstalled& installed)
-  {
-    if (installed.privateContainerUUID != 0) {
-      auto found = containers.find(installed.privateContainerUUID);
-      return found == containers.end() || !found->second ||
-          found->second->applyPrivateSessionTCPFlow(installed.privateSession, CousinRouteHalf::destination, 0, true);
-    }
-    if (!tcx_egress_program) return false;
-    switchboard_pair_admission_route_policy revoked = {};
-    revoked.route_generation = 1; revoked.root_generation = installed.rootGeneration;
-    revoked.key_epoch = installed.keyEpoch; revoked.expires_at_ns = monotonicNowNs();
-    revoked.state = SWITCHBOARD_PAIR_ADMISSION_ROUTE_REVOKED;
-    if (revoked.expires_at_ns == 0 ||
-        !Container::revokeVerifiedPairAdmissionRoute(tcx_egress_program, installed.routeKey, revoked)) return false;
-    return Container::removeVerifiedPairAdmissionGrant(tcx_egress_program, installed.grantKey,
-        installed.routeKey, installed.rootGeneration, installed.keyEpoch);
-  }
-
-  void clearPrivateCousinAdmissionsForContainer(uint128_t containerUUID)
-  {
-    for (auto it = cousinAdmissionInstalled.begin(); it != cousinAdmissionInstalled.end();) {
-      if (it->privateContainerUUID != containerUUID) { ++it; continue; }
-      if (!clearCousinAdmissionGrant(*it))
-        basics_log("neuron private session cleanup deferred to bounded kernel expiry\n");
-      it = cousinAdmissionInstalled.erase(it);
-    }
-  }
-
-  void forwardCousinAdmissionResetInvalidation(const CousinAdmissionInstalled& installed)
-  {
-    NeuronBrainControlStream *stream = brain;
-    const uint64_t generation = stream ? stream->ioGeneration : 0;
-    const uint128_t peerUUID = stream ? stream->tlsPeerUUID : 0;
-    const bool privateContainer = installed.privateContainerUUID != 0;
-    const bool revisionValid = privateContainer ?
-        (prodigyCousinSessionRecordValid(installed.privateSession) &&
-         prodigyCousinSessionUsesPrivateContainerEndpoints(installed.privateSession) &&
-         installed.privateSession.sessionUUID == installed.sessionUUID &&
-         installed.privateSession.destination.containerUUID == installed.privateContainerUUID &&
-         installed.privateSession.destination.containerID == installed.destinationContainerID &&
-         installed.destinationWormholeRevision.empty()) :
-        prodigyIsSHA256HexDigest(installed.destinationWormholeRevision);
-    if (installed.expiresAtMs <= Time::msSinceBoot() || installed.destinationContainerID == 0 ||
-        !revisionValid || !cousinSessionCarrierCurrent(stream, generation, peerUUID)) return;
-    ProdigyCousinAdmissionAck acknowledgement = {};
-    if (privateContainer) acknowledgement.protocolVersion = ProdigyCousinAdmissionAck::privateContainerVersion;
-    acknowledgement.leaseGeneration = installed.leaseGeneration;
-    acknowledgement.sessionUUID = installed.sessionUUID;
-    acknowledgement.containerID = installed.destinationContainerID;
-    acknowledgement.wormholeRevision = installed.destinationWormholeRevision;
-    acknowledgement.failure.assign("switchboard reset invalidated cousin admission"_ctv);
-    String encoded = {};
-    if (BitseryEngine::serialize(encoded, acknowledgement) && encoded.size() <= ProdigyCousinSessionMaximumBytes &&
-        cousinSessionCarrierCurrent(stream, generation, peerUUID)) {
-      Message::construct(stream->wBuffer, NeuronTopic::cousinAdmissionAck, encoded);
-      Ring::queueSend(stream);
-    }
-  }
-
-  void invalidateCousinAdmissionsForSwitchboardReset()
-  {
-    uint32_t cleanupFailures = 0;
-    for (const CousinAdmissionInstalled& installed : cousinAdmissionInstalled)
-    {
-      forwardCousinAdmissionResetInvalidation(installed);
-      if (!clearCousinAdmissionGrant(installed))
-      {
-        ++cleanupFailures;
-      }
-    }
-    // Portal slots and target bindings are recreated by resetState. Never
-    // renew the old ledger entries after that boundary, even when an exact BPF
-    // cleanup must instead age out under its already-bounded lease.
-    cousinAdmissionInstalled.clear();
-    if (cleanupFailures != 0)
-    {
-      basics_log("neuron switchboard reset could not immediately clear %u cousin admission grants\n",
-                 cleanupFailures);
-    }
-  }
-
-  void pruneCousinSessionEphemeralState(int64_t now)
-  {
-    for (auto it = cousinSessionLocalPendings.begin(); it != cousinSessionLocalPendings.end();) {
-      if (it->expiresAtMs <= now) {
-        (void)clearPrivateCousinFlow(*it);
-        discardCousinCarrierDeliveries(it->containerUUID, it->sessionUUID, it->carrierGeneration);
-        it = cousinSessionLocalPendings.erase(it);
-      } else ++it;
-    }
-    for (auto it = cousinAdmissionInstalled.begin(); it != cousinAdmissionInstalled.end();) {
-      if (it->expiresAtMs > now) { ++it; continue; }
-      if (clearCousinAdmissionGrant(*it)) it = cousinAdmissionInstalled.erase(it); else ++it;
-    }
-  }
-
-  void forwardCousinSessionLocalAck(Container *container, const ProdigyCousinSessionLocalAck& ack)
-  {
-    if (!container || !prodigyCousinSessionLocalAckValid(ack)) return;
-    NeuronBrainControlStream *stream = brain;
-    const uint64_t generation = stream ? stream->ioGeneration : 0;
-    const uint128_t peerUUID = stream ? stream->tlsPeerUUID : 0;
-    pruneCousinSessionEphemeralState(Time::msSinceBoot());
-    auto pending = std::find_if(cousinSessionLocalPendings.begin(), cousinSessionLocalPendings.end(),
-        [&](const auto& value) { return value.sessionUUID == ack.sessionUUID && value.leaseGeneration == ack.leaseGeneration &&
-            value.containerUUID == container->plan.uuid && value.kind == ack.kind &&
-            value.controlGeneration == generation && value.controlPeerUUID == peerUUID; });
-    // Native stream failure is a narrowing operation. It may revoke an
-    // installed/renewed lease without waiting for a separately issued revoke.
-    if (pending == cousinSessionLocalPendings.end() && ack.kind == ProdigyCousinSessionLocalKind::revoke && ack.success) {
-      pending = std::find_if(cousinSessionLocalPendings.begin(), cousinSessionLocalPendings.end(),
-          [&](const auto& value) { return value.sessionUUID == ack.sessionUUID &&
-              ack.leaseGeneration <= value.leaseGeneration && value.containerUUID == container->plan.uuid &&
-              value.controlGeneration == generation && value.controlPeerUUID == peerUUID; });
-    }
-    if (pending == cousinSessionLocalPendings.end() ||
-        (pending->acknowledged && ack.kind != ProdigyCousinSessionLocalKind::revoke) ||
-        !cousinSessionCarrierCurrent(stream, generation, peerUUID)) return;
-    String serialized = {}; auto copy = ack;
-    if (!BitseryEngine::serialize(serialized, copy) || serialized.size() > ProdigyCousinSessionMaximumBytes) return;
-    Message::construct(stream->wBuffer, NeuronTopic::cousinSessionAck, container->plan.uuid, serialized);
-    Ring::queueSend(stream);
-    if (ack.kind == ProdigyCousinSessionLocalKind::revoke || !ack.success) {
-      (void)clearPrivateCousinFlow(*pending);
-      if (pending->localHalf == CousinRouteHalf::destination &&
-          prodigyCousinSessionUsesPrivateContainerEndpoints(pending->session)) {
-        for (auto it = cousinAdmissionInstalled.begin(); it != cousinAdmissionInstalled.end();) {
-          if (it->privateContainerUUID != pending->containerUUID || it->sessionUUID != pending->sessionUUID ||
-              it->leaseGeneration > pending->leaseGeneration ||
-              !prodigyCousinSessionExact(it->privateSession, pending->session)) { ++it; continue; }
-          if (!clearCousinAdmissionGrant(*it))
-            basics_log("neuron private session failure cleanup deferred to bounded kernel expiry\n");
-          it = cousinAdmissionInstalled.erase(it);
-        }
-      }
-      discardCousinCarrierDeliveries(pending->containerUUID, pending->sessionUUID, pending->carrierGeneration);
-      cousinSessionLocalPendings.erase(pending);
-    } else pending->acknowledged = true;
-  }
-
-  bool installCousinAdmissionCommand(const ProdigyCousinAdmissionCommand& command,
-                                     ProdigyCousinAdmissionAck& acknowledgement)
-  {
-    acknowledgement = {};
-    // Every command already carries the immutable destination identity, so
-    // even a local resolver/map rejection has a typed, fenceable receipt.
-    acknowledgement.sessionUUID = command.session.sessionUUID;
-    acknowledgement.leaseGeneration = command.leaseGeneration;
-    acknowledgement.containerID = command.session.destination.containerID;
-    acknowledgement.wormholeRevision = command.session.destination.wormholeRevision;
-    if (prodigyCousinSessionUsesPrivateContainerEndpoints(command.session)) {
-      acknowledgement.protocolVersion = ProdigyCousinAdmissionAck::privateContainerVersion;
-      return installPrivateCousinAdmissionCommand(command, acknowledgement);
-    }
-    if (!prodigyCousinAdmissionCommandValid(command) ||
-        command.session.transport == ProdigyCousinSessionTransport::reverseCarrier ||
-        !switchboard || !tcx_egress_program) return false;
-    const uint64_t nowNs = monotonicNowNs();
-    // Revocations intentionally carry no lease; their tombstone is immediately
-    // authoritative. Active/renewed routes remain capped by the session lease.
-    if (nowNs == 0 || (!command.revoke && command.validForMs > ProdigyCousinSessionLeaseMs)) return false;
-    const uint64_t lifetimeNs = uint64_t(command.validForMs) * 1000000ULL;
-    if (!command.revoke && (lifetimeNs == 0 || UINT64_MAX - nowNs < lifetimeNs)) return false;
-    const uint64_t expiresAtNs = command.revoke ? nowNs : nowNs + lifetimeNs;
-    const uint64_t pairHi = uint64_t(command.session.sourcePermission.pairUUID >> 64);
-    const uint64_t pairLo = uint64_t(command.session.sourcePermission.pairUUID);
-    const uint64_t sessionHi = uint64_t(command.session.sessionUUID >> 64);
-    const uint64_t sessionLo = uint64_t(command.session.sessionUUID);
-    switchboard_pair_admission_route_key routeKey = {pairHi, pairLo, sessionHi, sessionLo};
-    switchboard_pair_admission_route_policy route = {};
-    route.route_generation = 1; route.root_generation = command.session.rootGeneration;
-    route.key_epoch = command.session.keyEpoch; route.expires_at_ns = expiresAtNs;
-    route.state = command.revoke ? SWITCHBOARD_PAIR_ADMISSION_ROUTE_REVOKED : SWITCHBOARD_PAIR_ADMISSION_ROUTE_ACTIVE;
-    auto existing = std::find_if(cousinAdmissionInstalled.begin(), cousinAdmissionInstalled.end(),
-        [&](const auto& value) { return value.sessionUUID == command.session.sessionUUID; });
-    if (command.revoke) {
-      // A missing local entry is already-expired best-effort revocation. A
-      // retained entry accepts its current or a newer cleanup generation.
-      if (existing != cousinAdmissionInstalled.end() &&
-          (command.leaseGeneration < existing->leaseGeneration ||
-           existing->routeKey.pair_uuid_hi != routeKey.pair_uuid_hi || existing->routeKey.pair_uuid_lo != routeKey.pair_uuid_lo ||
-           existing->routeKey.route_uuid_hi != routeKey.route_uuid_hi || existing->routeKey.route_uuid_lo != routeKey.route_uuid_lo ||
-           existing->rootGeneration != command.session.rootGeneration || existing->keyEpoch != command.session.keyEpoch)) return false;
-      if (existing != cousinAdmissionInstalled.end()) {
-        if (!clearCousinAdmissionGrant(*existing)) return false;
-        cousinAdmissionInstalled.erase(existing);
-      } else if (!Container::revokeVerifiedPairAdmissionRoute(tcx_egress_program, routeKey, route)) return false;
-      acknowledgement.containerID = command.session.destination.containerID;
-      acknowledgement.wormholeRevision = command.session.destination.wormholeRevision;
-      acknowledgement.revoked = true; acknowledgement.success = true;
-      return true;
-    }
-    String digest = {};
-    if (!prodigyCousinSessionDigest(command.session, digest)) return false;
-    if (command.protocolVersion == 2) {
-      String sourceBytes = {}, bound = {}; auto address = command.authenticatedSourceAddress;
-      if (!BitseryEngine::serialize(sourceBytes, address)) return false;
-      bound.append(digest); bound.append(sourceBytes);
-      if (!prodigyComputeSHA256Hex(bound, digest)) return false;
-    }
-    pruneCousinSessionEphemeralState(Time::msSinceBoot());
-    existing = std::find_if(cousinAdmissionInstalled.begin(), cousinAdmissionInstalled.end(),
-        [&](const auto& value) { return value.sessionUUID == command.session.sessionUUID; });
-    if (existing != cousinAdmissionInstalled.end() &&
-        (existing->digest != digest || command.leaseGeneration != existing->leaseGeneration + 1)) return false;
-    if (existing == cousinAdmissionInstalled.end() && command.leaseGeneration != 1) return false;
-    // Never install a kernel route that cannot be represented by the bounded
-    // renewal ledger used to preserve BPF_NOEXIST grant semantics.
-    if (existing == cousinAdmissionInstalled.end() &&
-        cousinAdmissionInstalled.size() >= ProdigyCousinSessionMaximumRecords) return false;
-    if (!Container::installVerifiedPairAdmissionRoute(tcx_egress_program, routeKey, route)) return false;
-    if (existing == cousinAdmissionInstalled.end()) {
-      uint32_t portalSlot = 0, machineFragment = 0; uint8_t target[5] = {};
-      if (!switchboard->resolveCousinAdmissionTarget(command.session.destination, portalSlot, target, machineFragment)) {
-        switchboard_pair_admission_route_policy revoked = route; revoked.state = SWITCHBOARD_PAIR_ADMISSION_ROUTE_REVOKED;
-        (void)Container::revokeVerifiedPairAdmissionRoute(tcx_egress_program, routeKey, revoked);
-        return false;
-      }
-      switchboard_pair_admission_grant_key key = {}; key.portal_slot = portalSlot;
-      const auto& sourceAddress = command.protocolVersion == 2 ? command.authenticatedSourceAddress : command.session.sourceAddress;
-      std::memcpy(key.flow.srcv6, sourceAddress.v6, sizeof(key.flow.srcv6));
-      std::memcpy(key.flow.dstv6, command.session.destination.publicAddress.v6, sizeof(key.flow.dstv6));
-      key.flow.port16[0] = htons(command.session.sourceTCPPort);
-      key.flow.port16[1] = htons(command.session.destination.publicTCPPort); key.flow.proto = IPPROTO_TCP;
-      switchboard_pair_admission_grant grant = {};
-      grant.pair_uuid_hi = pairHi; grant.pair_uuid_lo = pairLo; grant.route_uuid_hi = sessionHi; grant.route_uuid_lo = sessionLo;
-      grant.route_generation = 1; grant.root_generation = command.session.rootGeneration; grant.key_epoch = command.session.keyEpoch;
-      grant.expires_at_ns = expiresAtNs; std::memcpy(grant.target_container, target, sizeof(target));
-      grant.target_machine_fragment = machineFragment; grant.state = SWITCHBOARD_PAIR_ADMISSION_PENDING;
-      if (!Container::installVerifiedPairAdmissionGrant(tcx_egress_program, key, grant)) {
-        // The route is otherwise an untracked partial application.  Fail closed
-        // immediately; the revoked policy leaves no usable admission route.
-        switchboard_pair_admission_route_policy revoked = route;
-        revoked.state = SWITCHBOARD_PAIR_ADMISSION_ROUTE_REVOKED;
-        (void)Container::revokeVerifiedPairAdmissionRoute(tcx_egress_program, routeKey, revoked);
-        return false;
-      }
-      cousinAdmissionInstalled.push_back({command.session.sessionUUID, command.leaseGeneration,
-          command.session.destination.containerID, command.session.destination.wormholeRevision, routeKey, key,
-          command.session.rootGeneration, command.session.keyEpoch, std::move(digest),
-          Time::msSinceBoot() + command.validForMs});
-    } else { existing->leaseGeneration = command.leaseGeneration; existing->expiresAtMs = Time::msSinceBoot() + command.validForMs; }
-    acknowledgement.containerID = command.session.destination.containerID;
-    acknowledgement.wormholeRevision = command.session.destination.wormholeRevision;
-    acknowledgement.success = true;
-    return true;
-  }
-
-  bool installPrivateCousinAdmissionCommand(const ProdigyCousinAdmissionCommand& command,
-                                             ProdigyCousinAdmissionAck& acknowledgement)
-  {
-    if (!prodigyCousinAdmissionCommandValid(command) ||
-        !prodigyCousinSessionUsesPrivateContainerEndpoints(command.session)) return false;
-    auto container = containers.find(command.session.destination.containerUUID);
-    if (container == containers.end() || !container->second || !streamIsActive(container->second) ||
-        !privateCousinEndpointMatchesContainer(command.session, CousinRouteHalf::destination,
-                                               *container->second, !command.revoke))
-      return false;
-    auto existing = std::find_if(cousinAdmissionInstalled.begin(), cousinAdmissionInstalled.end(),
-        [&](const auto& value) { return value.sessionUUID == command.session.sessionUUID; });
-    if (existing != cousinAdmissionInstalled.end() &&
-        (existing->privateContainerUUID != container->first ||
-         !prodigyCousinSessionExact(existing->privateSession, command.session) ||
-         (command.revoke ? command.leaseGeneration < existing->leaseGeneration :
-                          command.leaseGeneration != existing->leaseGeneration + 1))) return false;
-    if (existing == cousinAdmissionInstalled.end() && !command.revoke &&
-        (command.leaseGeneration != 1 || cousinAdmissionInstalled.size() >= ProdigyCousinSessionMaximumRecords))
-      return false;
-    const uint64_t nowNs = monotonicNowNs(), lifetime = uint64_t(command.validForMs) * 1000000ULL;
-    if (!nowNs || (!command.revoke && (!lifetime || command.validForMs > ProdigyCousinSessionLeaseMs ||
-                                     UINT64_MAX - nowNs < lifetime))) return false;
-    if (!container->second->applyPrivateSessionTCPFlow(command.session, CousinRouteHalf::destination,
-                                                      command.revoke ? 0 : nowNs + lifetime, command.revoke))
-      return false;
-    if (command.revoke) {
-      if (existing != cousinAdmissionInstalled.end()) cousinAdmissionInstalled.erase(existing);
-      acknowledgement.revoked = true; acknowledgement.success = true; return true;
-    }
-    CousinAdmissionInstalled installed = {};
-    installed.sessionUUID = command.session.sessionUUID; installed.leaseGeneration = command.leaseGeneration;
-    installed.destinationContainerID = command.session.destination.containerID;
-    installed.destinationWormholeRevision = command.session.destination.wormholeRevision;
-    installed.rootGeneration = command.session.rootGeneration; installed.keyEpoch = command.session.keyEpoch;
-    installed.expiresAtMs = Time::msSinceBoot() + command.validForMs;
-    installed.privateContainerUUID = container->first; installed.privateSession = command.session;
-    if (existing == cousinAdmissionInstalled.end()) cousinAdmissionInstalled.push_back(std::move(installed));
-    else *existing = std::move(installed);
-    acknowledgement.success = true;
-    return true;
-  }
-
-  virtual bool persistClusterPairControlProjection(
-      const ProdigyLocalClusterPairControlProjection&, uint128_t peerUUID, std::function<void(bool)> completion)
-  { (void)peerUUID; (void)completion; return false; }
-
-  void forwardClusterPairEpochStatus(const ProdigyClusterPairEpochReceipt& receipt)
-  {
-    NeuronBrainControlStream *stream = brain;
-    const uint64_t generation = stream ? stream->ioGeneration : 0;
-    const uint128_t peerUUID = stream ? stream->tlsPeerUUID : 0;
-    const bool credentialMatches = std::any_of(clusterPairControlProjection.credentials.begin(),
-        clusterPairControlProjection.credentials.end(), [&](const auto& credential) {
-          return credential.pairUUID == receipt.status.pairUUID &&
-              credential.rootGeneration == receipt.status.rootGeneration && credential.keyEpoch == receipt.wireEpoch &&
-              ((clusterPairControlEndpointEquals(credential.initiator, receipt.localEndpoint) &&
-                clusterPairControlEndpointEquals(credential.responder, receipt.remoteEndpoint)) ||
-               (clusterPairControlEndpointEquals(credential.responder, receipt.localEndpoint) &&
-                clusterPairControlEndpointEquals(credential.initiator, receipt.remoteEndpoint)));
-        });
-    if (!pairControlRuntime || !prodigyLocalClusterPairControlProjectionValid(clusterPairControlProjection, true) ||
-        receipt.projectionGeneration != clusterPairControlProjection.committedAuthorityGeneration ||
-        receipt.localEndpoint.clusterUUID != clusterPairControlProjection.localClusterUUID ||
-        receipt.localEndpoint.nodeUUID != clusterPairControlProjection.nodeUUID ||
-        receipt.status.sourceClusterUUID != receipt.remoteEndpoint.clusterUUID ||
-        receipt.status.peerClusterUUID != receipt.localEndpoint.clusterUUID ||
-        !prodigyClusterPairEpochStatusAllowsWireEpoch(receipt.status, receipt.wireEpoch) ||
-        !prodigyClusterPairEpochStatusValid(receipt.status) || !credentialMatches ||
-        !controlPeerCurrentlyAuthorized(peerUUID) ||
-        !transportPeerProjectionControlCurrent(stream, generation, peerUUID)) return;
-    // Epoch status is periodic carrier evidence.  Do not let a delayed Brain
-    // control stream retain an unbounded duplicate queue; the carrier emits it
-    // again after the existing bounded interval.
-    if (stream->wBuffer.outstandingBytes() > 8192) return;
-    String serialized = {};
-    BitseryEngine::serialize(serialized, receipt);
-    if (serialized.size() > 2048) return;
-    Message::construct(stream->wBuffer, NeuronTopic::clusterPairEpochStatus, serialized);
-    Ring::queueSend(stream);
-  }
-
-  bool discoverySnapshotMatchesCurrentProjection(const ProdigyCousinDiscoverySnapshot& snapshot) const
-  {
-    if (snapshot.sourceClusterUUID != clusterPairControlProjection.localClusterUUID) return false;
-    return std::any_of(clusterPairControlProjection.credentials.begin(), clusterPairControlProjection.credentials.end(),
-        [&](const auto& credential) {
-          const bool endpointClustersMatch =
-              (credential.initiator.clusterUUID == snapshot.sourceClusterUUID &&
-               credential.responder.clusterUUID == snapshot.peerClusterUUID) ||
-              (credential.responder.clusterUUID == snapshot.sourceClusterUUID &&
-               credential.initiator.clusterUUID == snapshot.peerClusterUUID);
-          return credential.pairUUID == snapshot.pairUUID && credential.rootGeneration == snapshot.rootGeneration &&
-              credential.keyEpoch == snapshot.keyEpoch && endpointClustersMatch;
-        });
-  }
-
-  void forwardCousinDiscoveryReceipt(const ProdigyCousinDiscoveryReceipt& receipt)
-  {
-    NeuronBrainControlStream *stream = brain;
-    const uint64_t generation = stream ? stream->ioGeneration : 0;
-    const uint128_t peerUUID = stream ? stream->tlsPeerUUID : 0;
-    const bool credentialMatches = std::any_of(clusterPairControlProjection.credentials.begin(),
-        clusterPairControlProjection.credentials.end(), [&](const auto& credential) {
-          return credential.pairUUID == receipt.snapshot.pairUUID &&
-              credential.rootGeneration == receipt.snapshot.rootGeneration && credential.keyEpoch == receipt.wireEpoch &&
-              ((clusterPairControlEndpointEquals(credential.initiator, receipt.localEndpoint) &&
-                clusterPairControlEndpointEquals(credential.responder, receipt.remoteEndpoint)) ||
-               (clusterPairControlEndpointEquals(credential.responder, receipt.localEndpoint) &&
-                clusterPairControlEndpointEquals(credential.initiator, receipt.remoteEndpoint)));
-        });
-    if (!pairControlRuntime || !prodigyLocalClusterPairControlProjectionValid(clusterPairControlProjection, true) ||
-        !prodigyCousinDiscoveryReceiptValid(receipt) ||
-        receipt.projectionGeneration != clusterPairControlProjection.committedAuthorityGeneration ||
-        receipt.localEndpoint.clusterUUID != clusterPairControlProjection.localClusterUUID ||
-        receipt.localEndpoint.nodeUUID != clusterPairControlProjection.nodeUUID ||
-        receipt.snapshot.sourceClusterUUID != receipt.remoteEndpoint.clusterUUID ||
-        receipt.snapshot.peerClusterUUID != receipt.localEndpoint.clusterUUID || !credentialMatches ||
-        !controlPeerCurrentlyAuthorized(peerUUID) ||
-        !transportPeerProjectionControlCurrent(stream, generation, peerUUID)) return;
-    // Bound queued observations. Live snapshots repeat; if a one-shot close
-    // is dropped, Brain's independent receipt expiry still removes the view.
-    if (stream->pendingSend || stream->wBuffer.outstandingBytes() != 0) return;
-    String serialized = {};
-    BitseryEngine::serialize(serialized, receipt);
-    if (serialized.size() > ProdigyCousinDiscoveryMaximumBytes) return;
-    Message::construct(stream->wBuffer, NeuronTopic::cousinDiscoveryReceipt, serialized);
-    Ring::queueSend(stream);
+    // A proof stays on the authenticated Neuron control path. Only a
+    // same-cluster source cut exists; any other proof fails closed.
+    return localSourceCut && controlPeerCurrentlyAuthorized(stream->tlsPeerUUID) &&
+        transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID);
   }
 
   bool controlPeerAuthorizedByBootstrap(uint128_t peerUUID, const ProdigyTransportCredentialBootstrap& bootstrap) const
@@ -7674,25 +4774,6 @@ public:
           controlTransportCredentialLifecycleProjection.operation.predecessor.role == ProdigyTransportCredentialNodeRole::brain) &&
          uint8_t(controlTransportCredentialLifecycleProjection.operation.lifecyclePhase) < uint8_t(ProdigyTransportCredentialLifecyclePhase::active) &&
          controlPeerAuthorizedByBootstrap(peerUUID, controlTransportCredentialLifecycleProjection.target));
-  }
-
-  void receiveCousinDiscoverySnapshot(const ProdigyCousinDiscoveryPublication& publication)
-  {
-    NeuronBrainControlStream *stream = brain;
-    const uint64_t generation = stream ? stream->ioGeneration : 0;
-    const uint128_t peerUUID = stream ? stream->tlsPeerUUID : 0;
-    if (!controlTransportCredentials.enabled || !pairControlRuntime ||
-        !prodigyLocalClusterPairControlProjectionValid(clusterPairControlProjection, true) ||
-        !prodigyCousinDiscoveryPublicationValid(publication) ||
-        publication.nodeUUID != controlTransportCredentials.self.nodeUUID ||
-        publication.projectionGeneration != clusterPairControlProjection.committedAuthorityGeneration ||
-        publication.snapshot.sourceClusterUUID != clusterPairControlProjection.localClusterUUID ||
-        !discoverySnapshotMatchesCurrentProjection(publication.snapshot) ||
-        !controlPeerCurrentlyAuthorized(peerUUID) ||
-        !transportPeerProjectionControlCurrent(stream, generation, peerUUID)) return;
-    // The carrier owns the bounded replacement cache and its six-second
-    // expiry.  This path adds no persistence or independent lifecycle.
-    (void)pairControlRuntime->installDiscoverySnapshot(publication);
   }
 
   virtual bool persistTransportCredentialPeerProjection(
@@ -7828,39 +4909,6 @@ public:
     if (!admitted) { transportPeerProjectionPersistencePending = false; reply(false); }
   }
 
-  void receiveClusterPairControlProjection(uint128_t nonce,
-                                           const ProdigyLocalClusterPairControlProjection& projection)
-  {
-    NeuronBrainControlStream *stream = brain;
-    const uint64_t generation = stream ? stream->ioGeneration : 0;
-    const uint128_t peerUUID = stream ? stream->tlsPeerUUID : 0;
-    if (nonce == 0 || !controlTransportCredentials.enabled ||
-        projection.localClusterUUID != controlTransportCredentials.self.clusterUUID ||
-        projection.nodeUUID != controlTransportCredentials.self.nodeUUID ||
-        !controlPeerCurrentlyAuthorized(peerUUID) ||
-        !prodigyLocalClusterPairControlProjectionValid(projection, true) ||
-        !transportPeerProjectionControlCurrent(stream, generation, peerUUID)) return;
-    auto reply = [this, stream, generation, peerUUID, nonce, committed = projection.committedAuthorityGeneration](bool accepted) {
-      if (!transportPeerProjectionControlCurrent(stream, generation, peerUUID)) return;
-      Message::construct(stream->wBuffer, NeuronTopic::clusterPairControlCredentialsAck, nonce, committed, uint8_t(accepted));
-      Ring::queueSend(stream);
-    };
-    if (clusterPairControlProjectionPersistencePending) { reply(false); return; }
-    clusterPairControlProjectionPersistencePending = true;
-    const std::weak_ptr<uint8_t> lifetime = asyncOperationLifetime;
-    const std::weak_ptr<uint8_t> connectionLifetime = stream->connectionLifetime;
-    const bool admitted = persistClusterPairControlProjection(projection, peerUUID,
-      [this, lifetime, connectionLifetime, stream, generation, peerUUID, projection, reply](bool durable) mutable {
-        if (lifetime.expired()) return;
-        clusterPairControlProjectionPersistencePending = false;
-        if (connectionLifetime.expired() || !transportPeerProjectionControlCurrent(stream, generation, peerUUID) ||
-            !controlPeerCurrentlyAuthorized(peerUUID)) return;
-        if (!durable || !installClusterPairControlProjection(projection)) { reply(false); return; }
-        clusterPairControlProjection = projection;
-        reply(true);
-      });
-    if (!admitted) { clusterPairControlProjectionPersistencePending = false; reply(false); }
-  }
   bytell_hash_set<NeuronBrainControlStream *> closingBrainControls;
   OSUpdateProcess osUpdateProcess;
 
@@ -8220,11 +5268,6 @@ public:
     RingDispatcher::installMultiplexee(&deferredHardwareInventoryWake, this);
     armDeferredHardwareInventoryWakePoll();
     queueBrainAccept();
-    if (!startClusterPairControlRuntime())
-    {
-      std::fprintf(stderr, "neuron pair control initialization failed\n");
-      std::abort();
-    }
     cleanupExpiredFailedContainerArtifacts();
     ensureFailedContainerArtifactGCTickQueued();
     beginDeferredHardwareInventoryCollection();
@@ -9038,66 +6081,6 @@ public:
 
       // 	break;
       // }
-      case ContainerTopic::cousinSessionRequest:
-        {
-          String serialized = {};
-          Message::extractToStringView(args, serialized);
-          ProdigyCousinSessionRequest request = {};
-          NeuronBrainControlStream *stream = brain;
-          const uint64_t generation = stream ? stream->ioGeneration : 0;
-          const uint128_t peerUUID = stream ? stream->tlsPeerUUID : 0;
-          if (args != terminal || !BitseryEngine::deserializeSafe(serialized, request) ||
-              !prodigyCousinSessionRequestValid(request) ||
-              cousinSessionSourceWhitehole(*container, request.bindingNonce) == nullptr ||
-              !cousinSessionCarrierCurrent(stream, generation, peerUUID) ||
-              stream->wBuffer.outstandingBytes() > ProdigyCousinSessionMaximumBytes) break;
-          Message::construct(stream->wBuffer, NeuronTopic::cousinSessionRequest, container->plan.uuid, serialized);
-          Ring::queueSend(stream);
-          break;
-        }
-      case ContainerTopic::cousinSessionAck:
-        {
-          String serialized = {};
-          Message::extractToStringView(args, serialized);
-          ProdigyCousinSessionLocalAck acknowledgement = {};
-          if (args == terminal && BitseryEngine::deserializeSafe(serialized, acknowledgement))
-            forwardCousinSessionLocalAck(container, acknowledgement);
-          break;
-        }
-      case ContainerTopic::app6TruthMeshReceipt:
-        {
-          String encoded = {}; Message::extractToStringView(args, encoded);
-          ProdigyApp6TruthMeshReceipt receipt = {};
-          NeuronBrainControlStream *stream = brain;
-          if (args != terminal || !stream || container->plan.config.applicationID != MeshRegistry::Nametag::applicationID ||
-              !BitseryEngine::deserializeSafe(encoded, receipt) || !prodigyApp6TruthMeshReceiptValid(receipt) ||
-              receipt.localApplicationContainerUUID != container->plan.uuid ||
-              receipt.localClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              !cousinSessionCarrierCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID)) break;
-          Message::construct(stream->wBuffer, NeuronTopic::app6TruthMeshReceipt, encoded);
-          Ring::queueSend(stream);
-          break;
-        }
-      case ContainerTopic::globalSingleWriterControl:
-        {
-          String bytes; Message::extractToStringView(args,bytes);
-          ProdigyGlobalSingleWriterControl report{};
-          auto* stream = brain;
-          const bool localBrainAuthenticated = stream == brain && stream != nullptr && streamIsActive(stream) &&
-              (stream->transportEncryptionEnabled() == false ||
-               (stream->isTransportNegotiated() && stream->tlsPeerVerified));
-          if (args != terminal || !stream || container->pendingDestroy || !prodigyGlobalSingleWriterContainerPlanValid(container->plan) ||
-              !BitseryEngine::deserializeSafe(bytes,report) || !prodigyGlobalSingleWriterControlReportValid(report) ||
-              report.containerUUID != container->plan.uuid || report.deploymentID != container->plan.config.deploymentID() ||
-              report.localClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              !localBrainAuthenticated) {
-            basics_log("neuron globalSingleWriterControl reject stage=reply-validation member=%d\n", report.memberID);
-            break;
-          }
-          Message::construct(stream->wBuffer,NeuronTopic::globalSingleWriterControl,bytes);
-          Ring::queueSend(stream);
-          break;
-        }
       case ContainerTopic::statefulStoreProofRecovery:
         {
           String encoded = {}; Message::extractToStringView(args, encoded);
@@ -9143,35 +6126,6 @@ public:
               container->plan.config.applicationID != 11) break;
           Message::construct(stream->wBuffer, NeuronTopic::nametagSourceBaseline, encoded);
           if (streamIsActive(stream)) Ring::queueSend(stream);
-          break;
-        }
-      case ContainerTopic::cousinCarrierFrame:
-        {
-          String serialized = {}; Message::extractToStringView(args, serialized);
-          ProdigyCousinCarrierFrame frame = {};
-          if (args != terminal || !BitseryEngine::deserializeSafe(serialized, frame) ||
-              !prodigyCousinCarrierFrameValid(frame) || !pairControlRuntime) break;
-          pruneCousinSessionEphemeralState(Time::msSinceBoot());
-          auto pending = std::find_if(cousinSessionLocalPendings.begin(), cousinSessionLocalPendings.end(),
-              [&](const auto& value) {
-                return value.acknowledged && value.containerUUID == container->plan.uuid &&
-                    value.sessionUUID == frame.sessionUUID && value.carrierGeneration == frame.leaseGeneration &&
-                    prodigyCousinReverseCarrierSessionValid(value.session);
-              });
-          if (pending == cousinSessionLocalPendings.end()) break;
-          const auto& local = pending->localHalf == CousinRouteHalf::source ?
-              pending->session.sourceCarrier : pending->session.destinationCarrier;
-          const auto& remote = pending->localHalf == CousinRouteHalf::source ?
-              pending->session.destinationCarrier : pending->session.sourceCarrier;
-          const bool sent = pairControlRuntime->sendCarrierFrame(pending->session, local, remote,
-              pending->carrierConnectionID, frame);
-          // A failed reset has not reached the authenticated flow and must not
-          // silently withdraw the exact local authorization. On success, drop
-          // queued inbound data before retiring just this session.
-          if (sent && frame.kind == ProdigyCousinCarrierKind::reset) {
-            discardCousinCarrierDeliveries(pending->containerUUID, pending->sessionUUID, pending->carrierGeneration);
-            cousinSessionLocalPendings.erase(pending);
-          }
           break;
         }
       default:
@@ -9421,8 +6375,7 @@ public:
     const bool artifactsReady = !artifactIO || artifactIO->quiesceForExec();
     const bool storageTelemetryReady = !storageTelemetryIO || storageTelemetryIO->quiesceForExec();
     const bool ringsReady = !switchboard || switchboard->quiesceRingPreparationForExec();
-    const bool pairControlReady = !pairControlRuntime || pairControlRuntime->quiesce();
-    return artifactsReady && storageTelemetryReady && ringsReady && pairControlReady;
+    return artifactsReady && storageTelemetryReady && ringsReady;
   }
 
   bool quiesceContainerControlSocketsForBundleExec(void) override
@@ -9544,9 +6497,9 @@ public:
   {
     if (retiredWorkerBundleSequence != sequence || sequence == 0 ||
         retiredWorkerBundleBinding != binding || retiredWorkerBundlePID != ::getpid()) return false;
-    CrossClusterMasqueGatewayReadinessListener::PeerIdentity identity;
+    ProcessPeerIdentity identity;
     String bootID;
-    return CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(::getpid(), identity) &&
+    return ProcessPeerIdentity::captureFromProc(::getpid(), identity) &&
         ProdigyWorkerBundleExecCarrier::readKernelBootID(bootID) &&
         identity.startTime == retiredWorkerBundleStartTime && bootID == retiredWorkerBundleBootID;
   }
@@ -9665,9 +6618,9 @@ public:
         return;
       }
     }
-    CrossClusterMasqueGatewayReadinessListener::PeerIdentity identity;
+    ProcessPeerIdentity identity;
     String bootID;
-    if (!CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(::getpid(), identity) ||
+    if (!ProcessPeerIdentity::captureFromProc(::getpid(), identity) ||
         !ProdigyWorkerBundleExecCarrier::readKernelBootID(bootID))
     {
       (void)queueWorkerBundleRetirementReceipt(binding, sequence, false);
@@ -9739,18 +6692,13 @@ public:
     if (!retainLocalWormholes)
     {
       privateOverlayHostRoutingReady = false;
-      publicIPv6EndpointTransitProgrammed = false;
-      publishUpstreamIngressForwardingReadiness();
       if (bgp) bgp->resetPublicRoutablePrefixes();
-      publicIPv6TunnelLastHops.clear();
       overlayRoutingConfig = {};
       syncOverlayRoutingPrograms();
     }
-    cloudWorkerGrants.clear();
     whiteholeBindingsByContainer.clear();
     syncWhiteholeBindingsProgram();
 
-    invalidateCousinAdmissionsForSwitchboardReset();
     Switchboard *routing = ensureSwitchboard();
     routing->setLocalContainerSubnet(lcsubnet6);
     routing->resetState(retainLocalWormholes);
@@ -9821,12 +6769,12 @@ public:
   }
 
   static bool readWorkerExecEndpointProcess(
-      const Container& container, CrossClusterMasqueGatewayReadinessListener::PeerIdentity& identity,
+      const Container& container, ProcessPeerIdentity& identity,
       uint64_t& cgroupDevice, uint64_t& cgroupInode)
   {
     String expectedLeaf, path;
     prodigyContainerCgroupProcLeafSuffix(container.name, expectedLeaf);
-    if (!CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(container.pid, identity) ||
+    if (!ProcessPeerIdentity::captureFromProc(container.pid, identity) ||
         identity.cgroupLeaf != expectedLeaf) return false;
     path.assign("/sys/fs/cgroup"_ctv);
     path.append(expectedLeaf);
@@ -9837,9 +6785,9 @@ public:
     const bool observed = ::fstat(fd, &cgroup) == 0 && ::fstatfs(fd, &filesystem) == 0 &&
         filesystem.f_type == CGROUP2_SUPER_MAGIC && cgroup.st_dev != 0 && cgroup.st_ino != 0;
     ::close(fd);
-    CrossClusterMasqueGatewayReadinessListener::PeerIdentity confirmed;
+    ProcessPeerIdentity confirmed;
     if (!observed ||
-        !CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(container.pid, confirmed) ||
+        !ProcessPeerIdentity::captureFromProc(container.pid, confirmed) ||
         confirmed != identity) return false;
     cgroupDevice = uint64_t(cgroup.st_dev);
     cgroupInode = uint64_t(cgroup.st_ino);
@@ -9906,8 +6854,8 @@ public:
     if (!snapshot.workerUUID || snapshot.workerUUID != uuid) return false;
     snapshot.targetExecutableSHA256 = brain->durableWorkerBundleStageExecutableSHA256;
     snapshot.pid = ::getpid();
-    CrossClusterMasqueGatewayReadinessListener::PeerIdentity worker;
-    if (!CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(snapshot.pid, worker) ||
+    ProcessPeerIdentity worker;
+    if (!ProcessPeerIdentity::captureFromProc(snapshot.pid, worker) ||
         !ProdigyWorkerBundleExecCarrier::readKernelBootID(snapshot.bootID)) return false;
     snapshot.startTime = worker.startTime;
 
@@ -10504,7 +7452,7 @@ public:
     {
       if (operation == nullptr || operation->container == nullptr ||
           operation->container->pendingDestroy ||
-          operation->terminalRetirementPending || operation->coldRestart ||
+          operation->terminalRetirementPending ||
           uuid != operation->container->plan.uuid ||
           operation->container->pid != pid ||
           operation->container->pidfd < 0 || operation->container->cgroup < 0 ||
@@ -10530,58 +7478,6 @@ public:
         }, failure);
   }
 
-  bool prepareCrossClusterMasqueGatewayLaunch(ContainerPlan& plan,
-                                               CrossClusterMasqueGatewayRuntime& runtime,
-                                               const String& recoveryToken,
-                                               bool replaceLaunch)
-  {
-    if (!ContainerManager::gatewayRecoveryTokenValid(recoveryToken)) return false;
-    if (replaceLaunch)
-    {
-      runtime.revokeReadiness();
-      if (auto it = containers.find(runtime.systemContainerUUID);
-          it != containers.end() && it->second != nullptr)
-      {
-        ensureSwitchboard()->closeWormholesToContainer(generateLocalContainerID(it->second->plan.fragment));
-      }
-      removeCrossClusterMasqueGatewayListener(runtime.systemContainerUUID);
-      runtime.readinessLaunchToken.assignItoh(Random::generateNumberWithNBits<128, uint128_t>());
-      runtime.recoveryLaunchToken.assign(recoveryToken);
-      runtime.systemContainerUUID = plan.uuid;
-      runtime.systemPlanAdmitted = true;
-      (void)reconcileCrossClusterMasqueGatewayBGP(runtime);
-    }
-    else
-    {
-      runtime.recoveryLaunchToken.assign(recoveryToken);
-    }
-
-    // These are launch-scoped authority references, not a NeuronHub payload.
-    // The pinned process can only report on this exact launch.
-    if (!Container::gatewayReadinessSocketPath(plan.uuid, runtime.readinessLaunchToken,
-                                                plan.system.gatewayReadinessSocket)) return false;
-    plan.system.gatewayLaunchToken.assign(runtime.readinessLaunchToken);
-    if (!ContainerManager::gatewayRecoverySocketPath(plan.uuid, plan.system.gatewayRecoverySocket)) return false;
-    plan.system.gatewayRecoveryToken.assign(runtime.recoveryLaunchToken);
-    if (runtime.authority.localRole == CrossClusterMasqueGatewayRole::listener)
-      plan.system.gatewayRole.assign("listener"_ctv);
-    else
-      plan.system.gatewayRole.assign("connector"_ctv);
-    String routeText = {};
-    if (!ClusterMachine::renderIPAddressLiteral(runtime.authority.localSitePrefix.network, routeText)) return false;
-    routeText.append("/"_ctv);
-    String cidrText = {};
-    cidrText.assignItoa(runtime.authority.localSitePrefix.cidr);
-    routeText.append(cidrText);
-    plan.system.gatewayRoutes.assign(routeText);
-    if (!ClusterMachine::renderIPAddressLiteral(runtime.authority.listenerPublicUDPEndpoint,
-                                                 plan.system.gatewayEndpoint)) return false;
-    plan.system.gatewayLocalIdentity.assign(runtime.authority.localIdentitySHA256);
-    plan.system.gatewayPeerIdentity.assign(runtime.authority.peerIdentitySHA256);
-    plan.system.gatewayPeerTrust.assign(runtime.authority.peerTrustSHA256);
-    return prodigyBindCrossClusterMasqueGatewayRuntimePlanAuthority(plan.system, runtime.authority);
-  }
-
   // Both ordinary Brain spin commands and an authenticated fresh
   // state-upload replay enter through this boundary. Tests can observe their
   // identity without changing the production launch sequencing.
@@ -10590,38 +7486,6 @@ public:
                                         NeuronContainerMetricPolicy metricPolicy,
                                         RetainedContainerStorageSource retainedSource = {})
   {
-    if (plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-    {
-      if (!admitCrossClusterMasqueGatewaySystemPlan(plan))
-      {
-        basics_log("neuron rejected cross-cluster MASQUE gateway system plan uuid=%llu\n",
-                   (unsigned long long)plan.uuid);
-        return;
-      }
-      auto *runtime = crossClusterMasqueGatewayRuntimeForPair(plan.system.gatewayPairUUID);
-      if (runtime == nullptr) return;
-      if (!runtime->gatewayBootstrap)
-      {
-        auto pending = std::make_unique<CrossClusterMasqueGatewayRuntime::PendingLaunch>();
-        pending->plan = std::move(plan);
-        pending->controlGeneration = containerLaunchControlGeneration;
-        pending->replaceContainerUUID = replaceContainerUUID;
-        pending->metricPolicy = metricPolicy;
-        pending->retainedSource = std::move(retainedSource);
-        runtime->pendingLaunch = std::move(pending);
-        return;
-      }
-      // stateUpload-local strings are deliberately ignored. Only a record in
-      // the verified per-container runtime directory may restore this token.
-      String recoveredToken = {};
-      const bool recoveredRecord = ContainerManager::readGatewayRecoveryRecord(plan, recoveredToken);
-      const bool replaceLaunch = runtime->systemContainerUUID != plan.uuid;
-      if (!recoveredRecord && replaceLaunch)
-        ContainerManager::generateGatewayRecoveryToken(recoveredToken);
-      if (!recoveredRecord && !replaceLaunch)
-        recoveredToken.assign(runtime->recoveryLaunchToken);
-      if (!prepareCrossClusterMasqueGatewayLaunch(plan, *runtime, recoveredToken, replaceLaunch)) return;
-    }
     ContainerManager::spinContainer(std::move(plan), replaceContainerUUID, metricPolicy, retainedSource);
   }
 
@@ -10733,7 +7597,6 @@ protected:
       Message::appendValue(brain->wBuffer, serializedPlan);
     }
     Message::finish(brain->wBuffer, headerOffset);
-    replayCurrentGatewayReadinessAfterStateUpload();
     if (streamIsActive(brain)) Ring::queueSend(brain);
   }
 
@@ -10748,69 +7611,6 @@ protected:
            containers.contains(containerUUID) == false;
   }
 
-  static ProdigyGatewayLocalTuple gatewayRecoveryTuple(const CrossClusterMasqueGatewayAuthority& authority)
-  {
-    ProdigyGatewayLocalTuple tuple = {};
-    tuple.pairUUID = authority.pairUUID; tuple.localClusterUUID = authority.localClusterUUID;
-    tuple.localMachineUUID = authority.localMachineUUID; tuple.keyEpoch = authority.keyGeneration;
-    tuple.authorityGeneration = authority.pairAuthorityGeneration; tuple.gatewayGeneration = authority.generation;
-    return tuple;
-  }
-
-  virtual bool captureRetainedGatewayPeerIdentity(
-      pid_t pid, CrossClusterMasqueGatewayReadinessListener::PeerIdentity& identity)
-  {
-    return CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(pid, identity);
-  }
-
-  bool armRetainedGatewayRecoveryListener(StateUploadRestoreOperation& operation, uint128_t containerUUID)
-  {
-    if (!operation.container || !operation.networkRestored ||
-        !operation.gatewayRecoveryTokenBound || operation.boundGatewayRecoveryToken.empty() ||
-        operation.container->plan.system.gatewayRecoverySocket.empty() ||
-        operation.container->plan.system.gatewayRecoveryToken != operation.boundGatewayRecoveryToken ||
-        operation.container->pidfd < 0) return false;
-    String canonicalSocket = {};
-    if (!ContainerManager::gatewayRecoverySocketPath(containerUUID, canonicalSocket) ||
-        canonicalSocket != operation.container->plan.system.gatewayRecoverySocket) return false;
-    auto *runtime = crossClusterMasqueGatewayRuntimeForPair(operation.container->plan.system.gatewayPairUUID);
-    if (!runtime || !admitCrossClusterMasqueGatewaySystemPlan(operation.container->plan) ||
-        (runtime->systemContainerUUID != 0 && runtime->systemContainerUUID != containerUUID) ||
-        runtime->systemPlanAdmitted != (runtime->systemContainerUUID != 0)) return false;
-    const auto tuple = gatewayRecoveryTuple(runtime->authority);
-    if (auto *existing = crossClusterMasqueGatewayListenerForContainer(containerUUID))
-    {
-      CrossClusterMasqueGatewayReadinessListener::PeerIdentity observed = {};
-      const auto& retained = existing->recoveryTuple;
-      return runtime->systemPlanAdmitted && existing->recovery && existing->fd >= 0 &&
-          existing->recoveryEpoch == operation.epoch && existing->path == canonicalSocket &&
-          existing->recoveryToken == operation.boundGatewayRecoveryToken &&
-          retained.pairUUID == tuple.pairUUID && retained.localClusterUUID == tuple.localClusterUUID &&
-          retained.localMachineUUID == tuple.localMachineUUID && retained.keyEpoch == tuple.keyEpoch &&
-          retained.authorityGeneration == tuple.authorityGeneration && retained.gatewayGeneration == tuple.gatewayGeneration &&
-          captureRetainedGatewayPeerIdentity(operation.container->pid, observed) && observed == existing->retainedIdentity;
-    }
-    auto listener = std::make_unique<CrossClusterMasqueGatewayReadinessListener>();
-    listener->capturePeerIdentity = [this](pid_t pid, CrossClusterMasqueGatewayReadinessListener::PeerIdentity& identity) {
-      return captureRetainedGatewayPeerIdentity(pid, identity);
-    };
-    if (!listener->openForRecovery(*operation.container, canonicalSocket,
-                                   operation.boundGatewayRecoveryToken, tuple, operation.epoch)) return false;
-    // A fresh runtime has authority but no ordinary launch. Bind only this
-    // validated retained process, after its durable token and peer identity
-    // have earned the recovery listener. A different live owner is never replaced.
-    if (runtime->systemContainerUUID == 0)
-    {
-      runtime->systemContainerUUID = containerUUID;
-      runtime->systemPlanAdmitted = true;
-      runtime->revokeReadiness();
-    }
-    RingDispatcher::installMultiplexee(listener.get(), this);
-    Ring::queuePollProcessFD(listener.get(), listener->fd, false, POLLIN);
-    crossClusterMasqueGatewayReadinessListeners.push_back(std::move(listener));
-    return true;
-  }
-
   bool publishRestoredStateUploadContainer(StateUploadRestoreOperation& operation,
                                            uint128_t containerUUID, uint64_t epoch)
   {
@@ -10819,15 +7619,10 @@ protected:
     finishPendingContainerLaunch(containerUUID, operation.launchAdmissionGeneration);
     Container *container = operation.container.release();
     if (container == nullptr) return false;
-    if (container->plan.system.kind != SystemContainerKind::crossClusterMasqueGateway)
-    {
-      container->assignNeuronListenerPath();
-      if (container->neuronListenerPath.size() == 0) { String empty = {}; reportContainerFailed(container->plan.uuid, 0, 0, empty, false); ContainerManager::destroyContainer(container); return false; }
-      container->setSocketPath(container->neuronListenerPath.c_str());
-    }
-    // `pushContainer` remains the sole publication owner. Its gateway branch
-    // preserves the established recovery listener/carrier, so this handoff
-    // cannot create a second lease or re-enter a launch listener.
+    container->assignNeuronListenerPath();
+    if (container->neuronListenerPath.size() == 0) { String empty = {}; reportContainerFailed(container->plan.uuid, 0, 0, empty, false); ContainerManager::destroyContainer(container); return false; }
+    container->setSocketPath(container->neuronListenerPath.c_str());
+    // `pushContainer` remains the sole publication owner.
     pushContainer(container); noteTaskAttemptRunning(container->plan); queueRestoredStateUploadContainerWaitid(container);
     if (container->exposesNeuronSocket()) Ring::queueConnect(container);
     operation.settled = true;
@@ -10906,45 +7701,6 @@ protected:
 
     if (stateUploadRestoreRemaining > 0) --stateUploadRestoreRemaining;
     operation->networkRestored = true;
-
-    if (container != nullptr &&
-        container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-    {
-      // A gateway deliberately has no NeuronHub socket. Its launch readiness
-      // listener is detached into the process mount namespace and the current
-      // artifact accepts its FD only on the one-shot startup channel. Do not
-      // turn a retained gateway into a generic container here: that would
-      // trust checkpoint-local socket/token state or publish without a fresh,
-      // authenticated readiness receipt. Keep the exact process and launch
-      // fence for an authoritative retry once the artifact can acknowledge a
-      // post-exec readiness rebind.
-      // The new host routing programs begin empty after exec, whereas the
-      // retained gateway's egress program may still have learned reply flows.
-      // Replay the durable plan binding before the rebind so peer replies can
-      // reach the exact retained netkit; this does not publish the container
-      // or assert readiness.
-      if (container->plan.whiteholes.empty() == false)
-      {
-        openWhiteholesForLocalContainer(container->plan.fragment,
-                                        container->plan.whiteholes);
-      }
-      auto *runtime = crossClusterMasqueGatewayRuntimeForPair(
-          container->plan.system.gatewayPairUUID);
-      if (runtime != nullptr && runtime->systemContainerUUID == containerUUID)
-      {
-        (void)revokeCrossClusterMasqueGatewayReadiness(containerUUID);
-      }
-      if (!armRetainedGatewayRecoveryListener(*operation, containerUUID))
-      {
-        basics_log("restoreContainer retained MASQUE gateway recovery listener remains fenced uuid=%llu pid=%d\n",
-                   (unsigned long long)containerUUID, int(container->pid));
-      }
-      else basics_log("restoreContainer retained MASQUE gateway awaits authenticated readiness rebind uuid=%llu pid=%d\n",
-                      (unsigned long long)containerUUID, int(container->pid));
-      stateUploadRestoreReplyPending = false;
-      operation->settled = true;
-      return false;
-    }
 
     (void)publishRestoredStateUploadContainer(*operation, containerUUID, epoch);
     return false;
@@ -11113,132 +7869,6 @@ protected:
 
   bool stateUploadRestoresPending(void) const { return stateUploadRestoreRemaining != 0; }
 
-  virtual bool readGatewayRecoveryRecordForStateUpload(const ContainerPlan& plan, String& token)
-  {
-    return ContainerManager::readGatewayRecoveryRecord(plan, token);
-  }
-
-  bool gatewayRecoveryRecordAbsentForColdStateUpload(const ContainerPlan& plan) const
-  {
-    String path = {};
-    if (!Container::gatewayReadinessDirectoryPath(plan.uuid, path)) return false;
-    path.append("/masque-gateway-recovery.v1"_ctv);
-    struct stat record = {};
-    return lstat(path.c_str(), &record) != 0 && errno == ENOENT;
-  }
-
-  bool bindColdStateUploadGatewayRecovery(ContainerPlan& plan)
-  {
-    if (!admitCrossClusterMasqueGatewaySystemPlan(plan)) return false;
-    auto *runtime = crossClusterMasqueGatewayRuntimeForPair(plan.system.gatewayPairUUID);
-    if (runtime == nullptr || !runtime->gatewayBootstrap ||
-        (runtime->systemContainerUUID != 0 && runtime->systemContainerUUID != plan.uuid) ||
-        runtime->systemPlanAdmitted != (runtime->systemContainerUUID != 0)) return false;
-
-    plan.system.gatewayRecoverySocket.clear();
-    plan.system.gatewayRecoveryToken.clear();
-    String token = {};
-    if (!readGatewayRecoveryRecordForStateUpload(plan, token))
-    {
-      // An extant malformed record remains a hard fence. The secure writer
-      // also refuses replacement if one appears after this absence check.
-      if (!gatewayRecoveryRecordAbsentForColdStateUpload(plan)) return false;
-      ContainerManager::generateGatewayRecoveryToken(token);
-    }
-    return prepareCrossClusterMasqueGatewayLaunch(plan, *runtime, token, true);
-  }
-
-  bool beginColdStateUploadGatewayRestore(std::unique_ptr<Container> container, uint64_t epoch)
-  {
-    if (container == nullptr) return false;
-    const uint64_t admission = beginPendingContainerLaunch(container->plan);
-    if (pendingStateUploadRestores.size() >= maximumPendingStateUploadRestores || admission == 0)
-    {
-      finishPendingContainerLaunch(container->plan.uuid, admission);
-      return false;
-    }
-    const uint128_t uuid = container->plan.uuid;
-    auto operation = std::make_unique<StateUploadRestoreOperation>();
-    operation->container = std::move(container);
-    operation->fragment = lcsubnet6;
-    operation->epoch = epoch;
-    operation->stream = brain;
-    operation->streamGeneration = brain ? brain->ioGeneration : 0;
-    operation->requestedStream = operation->stream;
-    operation->requestedGeneration = operation->streamGeneration;
-    operation->launchAdmissionGeneration = admission;
-    operation->coldRestart = true;
-    operation->settled = true;
-    ContainerPlan canonical = operation->container->plan;
-    canonical.system.gatewayRecoverySocket.clear();
-    canonical.system.gatewayRecoveryToken.clear();
-    if (!BitseryEngine::serialize(operation->planIdentity, canonical))
-    {
-      finishPendingContainerLaunch(uuid, admission);
-      return false;
-    }
-    pendingStateUploadRestores.insert_or_assign(uuid, std::move(operation));
-    return true;
-  }
-
-  void finishColdStateUploadGatewayRestore(uint128_t uuid, bool restart)
-  {
-    auto found = pendingStateUploadRestores.find(uuid);
-    if (found == pendingStateUploadRestores.end() || found->second == nullptr) return;
-    StateUploadRestoreOperation& pending = *found->second;
-    if (pending.container == nullptr) return;
-    bool restarted = false;
-    if (!restart)
-    {
-      if (!retireContainerLaunch(uuid))
-      {
-        if (brain) { brain->commandsRejected = true; queueCloseIfActive(brain); }
-        return;
-      }
-    }
-    else
-    {
-      Container *raw = pending.container.release();
-      restarted = ContainerManager::restartContainer(raw);
-      if (!restarted && !retireContainerLaunch(uuid))
-      {
-        if (brain) { brain->commandsRejected = true; queueCloseIfActive(brain); }
-        return;
-      }
-    }
-    std::unique_ptr<StateUploadRestoreOperation> operation = std::move(found->second);
-    pendingStateUploadRestores.erase(found);
-    finishPendingContainerLaunch(uuid, operation->launchAdmissionGeneration);
-    std::unique_ptr<Container> container = std::move(operation->container);
-    if (!restart)
-      ContainerManager::cleanupContainerAfterFailedCreate(container.release(), true, false);
-    String empty = {};
-    reportContainerFailed(uuid, 0, 0, empty, restarted);
-    if (!stateUploadRestoresPending() && !retainedStateUploadCandidatesPending() && stateUploadRestoreReplyPending)
-    {
-      stateUploadRestoreReplyPending = false;
-      queueNeuronStateUpload();
-    }
-  }
-
-  void resumeColdStateUploadGatewayRestore(uint128_t uuid)
-  {
-    auto found = pendingStateUploadRestores.find(uuid);
-    if (found == pendingStateUploadRestores.end() || found->second == nullptr) return;
-    StateUploadRestoreOperation& operation = *found->second;
-    if (!operation.coldRestart || operation.container == nullptr || operation.terminalRetirementPending ||
-        !stateUploadRestoreCurrent(operation, uuid)) return;
-    const auto *runtime = crossClusterMasqueGatewayRuntimeForPair(operation.container->plan.system.gatewayPairUUID);
-    if (runtime == nullptr || runtime->authority.state != CrossClusterMasqueGatewayState::active ||
-        !runtime->gatewayBootstrap) return;
-    if (!bindColdStateUploadGatewayRecovery(operation.container->plan))
-    {
-      finishColdStateUploadGatewayRestore(uuid, false);
-      return;
-    }
-    finishColdStateUploadGatewayRestore(uuid, true);
-  }
-
   bool retainedStateUploadCandidatesPending(void) const
   {
     for (const auto& [uuid, operation] : pendingStateUploadRestores)
@@ -11248,96 +7878,9 @@ protected:
 
   uint64_t currentStateUploadRestoreRound(void)
   {
-    // Awaiting a gateway receipt is still the same restoration round.
-    // Authority replay must not invalidate its already-issued challenge.
+    // A pending retained restore is still the same restoration round.
     return stateUploadRestoresPending() || retainedStateUploadCandidatesPending()
         ? stateUploadRestoreEpoch : ++stateUploadRestoreEpoch;
-  }
-
-  void retrySettledStateUploadGatewayRecoveries(void)
-  {
-    if (brain == nullptr || !streamIsActive(brain)) return;
-    Vector<uint128_t> candidates = {};
-    for (const auto& [uuid, operation] : pendingStateUploadRestores)
-    {
-      if (operation == nullptr || !operation->settled || operation->terminalRetirementPending ||
-          operation->container == nullptr || operation->container->pendingDestroy ||
-          operation->container->plan.system.kind != SystemContainerKind::crossClusterMasqueGateway)
-        continue;
-      const auto *runtime = crossClusterMasqueGatewayRuntimeForPair(
-          operation->container->plan.system.gatewayPairUUID);
-      if (operation->coldRestart || (runtime != nullptr && runtime->authority.pairUUID != 0)) candidates.push_back(uuid);
-    }
-    if (candidates.empty()) return;
-    const uint64_t epoch = currentStateUploadRestoreRound();
-    for (uint128_t uuid : candidates)
-    {
-      auto found = pendingStateUploadRestores.find(uuid);
-      if (found == pendingStateUploadRestores.end() || found->second == nullptr ||
-          found->second->container == nullptr) continue;
-      if (found->second->coldRestart)
-      {
-        const auto *runtime = crossClusterMasqueGatewayRuntimeForPair(
-            found->second->container->plan.system.gatewayPairUUID);
-        if (runtime == nullptr)
-        {
-          // An accepted replacement snapshot is complete for this Neuron. A
-          // missing pair therefore withdraws a cold candidate, but an absent
-          // or superseded snapshot must leave it fenced for an exact retry.
-          if (crossClusterMasqueGatewayAuthorityProjectionGeneration ==
-              containerLaunchControlGeneration)
-            (void)retirePendingStateUploadRestore(uuid);
-          continue;
-        }
-        if (runtime->authority.state != CrossClusterMasqueGatewayState::active)
-          (void)retirePendingStateUploadRestore(uuid);
-        else
-          resumeColdStateUploadGatewayRestore(uuid);
-        continue;
-      }
-      NeuronContainerMetricPolicy metrics = {};
-      metrics.scalingDimensionsMask = found->second->container->neuronScalingDimensionsMask;
-      metrics.metricsCadenceMs = found->second->container->neuronMetricsCadenceMs;
-      if (!admitRepeatedStateUploadRestore(found->second->container->plan, metrics, epoch))
-      {
-        basics_log("retained MASQUE gateway authority retry remains fenced uuid=%llu\n",
-                   (unsigned long long)uuid);
-      }
-    }
-  }
-
-  bool hydrateStateUploadGatewayRecovery(ContainerPlan& plan, String& canonicalIdentity, String& token)
-  {
-    if (!admitCrossClusterMasqueGatewaySystemPlan(plan)) return false;
-    token.clear(); String socket = {};
-    if (!readGatewayRecoveryRecordForStateUpload(plan, token) ||
-        !ContainerManager::gatewayRecoverySocketPath(plan.uuid, socket) ||
-        !ContainerManager::gatewayRecoveryTokenValid(token)) return false;
-    plan.system.gatewayRecoverySocket.assign(socket);
-    plan.system.gatewayRecoveryToken.assign(token);
-    ContainerPlan canonical = plan;
-    canonical.system.gatewayRecoverySocket.clear();
-    canonical.system.gatewayRecoveryToken.clear();
-    canonicalIdentity.clear();
-    return BitseryEngine::serialize(canonicalIdentity, canonical);
-  }
-
-  void fenceStateUploadGatewayRecovery(StateUploadRestoreOperation& operation)
-  {
-    if (!operation.settled && stateUploadRestoreRemaining > 0) --stateUploadRestoreRemaining;
-    operation.coro.cancelSuspended();
-    operation.runner.reset();
-    operation.stream = nullptr;
-    operation.requestedStream = nullptr;
-    operation.streamGeneration = 0;
-    operation.requestedGeneration = 0;
-    if (operation.container != nullptr)
-    {
-      operation.container->plan.system.gatewayRecoverySocket.clear();
-      operation.container->plan.system.gatewayRecoveryToken.clear();
-    }
-    operation.settled = true;
-    stateUploadRestoreReplyPending = false;
   }
 
   bool admitRepeatedStateUploadRestore(const ContainerPlan& plan,
@@ -11346,56 +7889,14 @@ protected:
     auto found = pendingStateUploadRestores.find(plan.uuid);
     if (found == pendingStateUploadRestores.end()) return true; // Existing launch owner.
     StateUploadRestoreOperation& operation = *found->second;
-    ContainerPlan admittedPlan = plan;
-    String identity, token;
-    if (operation.coldRestart)
-    {
-      admittedPlan.system.gatewayRecoverySocket.clear();
-      admittedPlan.system.gatewayRecoveryToken.clear();
-      if (!BitseryEngine::serialize(identity, admittedPlan) || !operation.container ||
-          identity != operation.planIdentity ||
-          memcmp(&operation.fragment, &lcsubnet6, sizeof(lcsubnet6)) != 0) return false;
-      operation.container->neuronScalingDimensionsMask = metrics.scalingDimensionsMask;
-      operation.container->neuronMetricsCadenceMs = metrics.metricsCadenceMs;
-      operation.container->plan = std::move(admittedPlan);
-      operation.stream = brain;
-      operation.streamGeneration = brain ? brain->ioGeneration : 0;
-      operation.requestedStream = operation.stream;
-      operation.requestedGeneration = operation.streamGeneration;
-      operation.epoch = epoch;
-      // The complete validated stateUpload batch resumes this candidate.
-      return true;
-    }
-    if (plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-    {
-      if (!hydrateStateUploadGatewayRecovery(admittedPlan, identity, token))
-      {
-        fenceStateUploadGatewayRecovery(operation);
-        return true;
-      }
-    }
-    else if (!BitseryEngine::serialize(identity, admittedPlan)) return false;
+    String identity;
+    if (!BitseryEngine::serialize(identity, plan)) return false;
     if (!operation.container || identity != operation.planIdentity ||
         memcmp(&operation.fragment, &lcsubnet6, sizeof(lcsubnet6)) != 0) return false;
-    if (plan.system.kind == SystemContainerKind::crossClusterMasqueGateway &&
-        operation.gatewayRecoveryTokenBound && token != operation.boundGatewayRecoveryToken)
-    {
-      fenceStateUploadGatewayRecovery(operation);
-      return true;
-    }
     operation.container->neuronScalingDimensionsMask = metrics.scalingDimensionsMask;
     operation.container->neuronMetricsCadenceMs = metrics.metricsCadenceMs;
     operation.requestedStream = brain;
     operation.requestedGeneration = brain ? brain->ioGeneration : 0;
-    if (plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-    {
-      operation.container->plan = std::move(admittedPlan);
-      if (!operation.gatewayRecoveryTokenBound)
-      {
-        operation.boundGatewayRecoveryToken.assign(token);
-        operation.gatewayRecoveryTokenBound = true;
-      }
-    }
     if (operation.settled) resumeStateUploadRestore(operation, plan.uuid, epoch);
     return true;
   }
@@ -11415,43 +7916,17 @@ protected:
     auto operation = std::make_unique<StateUploadRestoreOperation>();
     operation->container = std::move(container);
     operation->launchAdmissionGeneration = launchAdmissionGeneration;
-    // A gateway can be fenced before its first asynchronous restore starts
-    // (for example, while its authority or durable record is still absent).
     // Preserve the admitting Neuron fragment so a later exact retry is not
     // mistaken for a cross-fragment stateUpload.
     operation->fragment = lcsubnet6;
     operation->epoch = epoch;
-    ContainerPlan canonicalPlan = operation->container->plan;
-    if (canonicalPlan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-    {
-      canonicalPlan.system.gatewayRecoverySocket.clear();
-      canonicalPlan.system.gatewayRecoveryToken.clear();
-    }
-    if (!BitseryEngine::serialize(operation->planIdentity, canonicalPlan))
+    if (!BitseryEngine::serialize(operation->planIdentity, operation->container->plan))
     {
       finishPendingContainerLaunch(containerUUID, launchAdmissionGeneration);
       return false;
     }
     pendingStateUploadRestores.insert_or_assign(containerUUID, std::move(operation));
     StateUploadRestoreOperation& retainedOperation = *pendingStateUploadRestores.find(containerUUID)->second;
-    if (retainedOperation.container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-    {
-      String identity = {}, token = {};
-      if (!hydrateStateUploadGatewayRecovery(retainedOperation.container->plan, identity, token))
-      {
-        // The checkpoint carries no durable recovery token/socket. Keep the
-        // retained process fenced until exact local recovery evidence exists.
-        retainedOperation.settled = true;
-        return true;
-      }
-      if (identity != retainedOperation.planIdentity)
-      {
-        retainedOperation.settled = true;
-        return true;
-      }
-      retainedOperation.boundGatewayRecoveryToken.assign(token);
-      retainedOperation.gatewayRecoveryTokenBound = true;
-    }
     resumeStateUploadRestore(retainedOperation, containerUUID, epoch);
     return true;
   }
@@ -11465,20 +7940,6 @@ protected:
     }
 
     StateUploadRestoreOperation *pending = found->second.get();
-    if (pending->coldRestart)
-    {
-      std::unique_ptr<StateUploadRestoreOperation> operation = std::move(found->second);
-      pendingStateUploadRestores.erase(found);
-      finishPendingContainerLaunch(containerUUID, operation->launchAdmissionGeneration);
-      if (operation->container != nullptr)
-        ContainerManager::cleanupContainerAfterFailedCreate(operation->container.release(), true, false);
-      if (!stateUploadRestoresPending() && !retainedStateUploadCandidatesPending() && stateUploadRestoreReplyPending)
-      {
-        stateUploadRestoreReplyPending = false;
-        queueNeuronStateUpload();
-      }
-      return true;
-    }
     if (pending->container != nullptr && pending->container->pid > 0 &&
         pending->container->pidfd < 0)
     {
@@ -11780,82 +8241,6 @@ public:
 
     switch (NeuronTopic(message->topic))
     {
-      case NeuronTopic::crossClusterPrivateBGPSecretDelivery:
-        {
-          ProdigyPairPrivateBGPSecretDeliveryResponse response = {};
-          Message::extractArg<ArgumentNature::fixed>(args, response.scope.pairUUID);
-          Message::extractArg<ArgumentNature::fixed>(args, response.scope.operationUUID);
-          Message::extractArg<ArgumentNature::fixed>(args, response.scope.keyEpoch);
-          Message::extractArg<ArgumentNature::fixed>(args, response.scope.tunnelSlot);
-          Message::extractArg<ArgumentNature::fixed>(args, response.scope.clusterUUID);
-          Message::extractArg<ArgumentNature::fixed>(args, response.scope.machineUUID);
-          Message::extractArg<ArgumentNature::fixed>(args, response.scope.authorityGeneration);
-          Message::extractArg<ArgumentNature::fixed>(args, response.scope.gatewayGeneration);
-          Message::extractToStringView(args, response.credential);
-          Message::extractToStringView(args, response.gatewayRootCertPem);
-          Message::extractToStringView(args, response.localLeafCertPem);
-          Message::extractToStringView(args, response.localLeafKeyPem);
-          Message::extractToStringView(args, response.peerLeafCertDERHex);
-          response.accepted = args == terminal && response.scope.machineUUID == uuid &&
-              response.scope.clusterUUID == controlTransportCredentials.self.clusterUUID;
-          (void)(response.accepted && installCrossClusterPrivateBGPSecret(response));
-          break;
-        }
-      case NeuronTopic::withdrawCrossClusterPrivateBGPSecret:
-        {
-          ProdigyPairPrivateBGPSecretScope scope = {};
-          Message::extractArg<ArgumentNature::fixed>(args, scope.pairUUID); Message::extractArg<ArgumentNature::fixed>(args, scope.operationUUID);
-          Message::extractArg<ArgumentNature::fixed>(args, scope.keyEpoch); Message::extractArg<ArgumentNature::fixed>(args, scope.tunnelSlot);
-          Message::extractArg<ArgumentNature::fixed>(args, scope.clusterUUID); Message::extractArg<ArgumentNature::fixed>(args, scope.machineUUID);
-          Message::extractArg<ArgumentNature::fixed>(args, scope.authorityGeneration); Message::extractArg<ArgumentNature::fixed>(args, scope.gatewayGeneration);
-          const bool acknowledged = args == terminal && scope.machineUUID == uuid &&
-              scope.clusterUUID == controlTransportCredentials.self.clusterUUID &&
-              withdrawCrossClusterPrivateBGPSecret(scope);
-          if (brain && brain->fd >= 0) { Message::construct(brain->wBuffer, NeuronTopic::crossClusterPrivateBGPSecretRevocationAck,
-              scope.pairUUID, scope.operationUUID, scope.keyEpoch, scope.tunnelSlot, scope.clusterUUID, scope.machineUUID,
-              scope.authorityGeneration, scope.gatewayGeneration, uint8_t(acknowledged)); Ring::queueSend(brain); }
-          break;
-        }
-      case NeuronTopic::crossClusterMasqueGatewayAuthoritySnapshot:
-        {
-          String encoded = {};
-          Message::extractToStringView(args, encoded);
-          ProdigyCrossClusterMasqueGatewayAuthorityProjection projection = {};
-          if (args != terminal || !BitseryEngine::deserializeSafe(encoded, projection) ||
-              !reconcileCrossClusterMasqueGatewayAuthorityProjection(projection))
-          { if (brain) queueCloseIfActive(brain); }
-          break;
-        }
-      case NeuronTopic::crossClusterPathFault:
-        {
-          String encoded = {}; Message::extractToStringView(args, encoded);
-          ProdigyCrossClusterPathFaultControl control = {};
-          if (args != terminal || !BitseryEngine::deserializeSafe(encoded, control) ||
-              !prodigyCrossClusterPathFaultControlValid(control) || control.response) {
-            if (brain) queueCloseIfActive(brain); break;
-          }
-          auto *runtime = crossClusterMasqueGatewayRuntimeForPair(control.request.authority.pairUUID);
-          if (runtime && !runtime->faultLeaseActive && runtime->authorityMatches(control.request.authority) &&
-              control.action != ProdigyCrossClusterPathFaultGatewayAction::pause &&
-              prodigyCrossClusterPathFaultRequestEqual(runtime->completedFaultLease, control.request)) {
-            control.response = true;
-            control.sessionReady = prodigyCrossClusterMasqueGatewayReady(runtime->authority, &runtime->readiness);
-            control.bgpReady = runtime->privateTunnelBGP && runtime->privateTunnelBGP->desiredPaths().size() == 1 &&
-                prodigyCrossClusterPrivateTunnelBGPPathUsable(runtime->privateTunnelBGP->desiredPaths()[0]);
-            control.accepted = control.sessionReady && control.bgpReady;
-            encoded.clear(); if (brain && brain->fd >= 0 && BitseryEngine::serialize(encoded, control)) {
-              Message::construct(brain->wBuffer, NeuronTopic::crossClusterPathFault, encoded); Ring::queueSend(brain);
-            }
-            break;
-          }
-          if (!queueCrossClusterPathFaultGatewayControl(control) && brain && brain->fd >= 0) {
-            control.response = true; control.accepted = false; control.sessionReady = false; control.bgpReady = false;
-            encoded.clear(); if (BitseryEngine::serialize(encoded, control)) {
-              Message::construct(brain->wBuffer, NeuronTopic::crossClusterPathFault, encoded); Ring::queueSend(brain);
-            }
-          }
-          break;
-        }
       case NeuronTopic::transportCredentialLifecycle:
         {
           uint128_t nonce = 0;
@@ -11880,41 +8265,6 @@ public:
               !prodigyTransportCredentialBootstrapValid(projection, false))
           { if (brain) queueCloseIfActive(brain); break; }
           receiveTransportCredentialPeerProjection(nonce, projection);
-          break;
-        }
-      case NeuronTopic::clusterPairControlCredentials:
-        {
-          uint128_t nonce = 0;
-          String serialized;
-          Message::extractArg<ArgumentNature::fixed>(args, nonce);
-          Message::extractToStringView(args, serialized);
-          ProdigyLocalClusterPairControlProjection projection = {};
-          if (!BitseryEngine::deserializeSafe(serialized, projection) ||
-              !prodigyLocalClusterPairControlProjectionValid(projection, true))
-          { if (brain) queueCloseIfActive(brain); break; }
-          receiveClusterPairControlProjection(nonce, projection);
-          break;
-        }
-      case NeuronTopic::cousinDiscoverySnapshot:
-        {
-          String serialized = {};
-          Message::extractToStringView(args, serialized);
-          ProdigyCousinDiscoveryPublication publication = {};
-          if (!BitseryEngine::deserializeSafe(serialized, publication) ||
-              !prodigyCousinDiscoveryPublicationValid(publication))
-          { if (brain) queueCloseIfActive(brain); break; }
-          receiveCousinDiscoverySnapshot(publication);
-          break;
-        }
-      case NeuronTopic::cousinSessionCommand:
-        {
-          uint128_t containerUUID = 0; String serialized = {};
-          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
-          Message::extractToStringView(args, serialized);
-          ProdigyCousinSessionLocalCommand command = {};
-          if (args != terminal || !BitseryEngine::deserializeSafe(serialized, command) ||
-              !prodigyCousinSessionLocalCommandValid(command)) { if (brain) queueCloseIfActive(brain); break; }
-          receiveCousinSessionLocalCommand(containerUUID, command);
           break;
         }
       case NeuronTopic::nametagSourceBaseline:
@@ -11990,27 +8340,6 @@ public:
             handleHotRetainedMemberControl(std::move(request));
           break;
         }
-      case NeuronTopic::globalSingleWriterControl:
-        {
-          uint128_t uuid = 0; String bytes;
-          Message::extractArg<ArgumentNature::fixed>(args,uuid); Message::extractToStringView(args,bytes);
-          auto live = containers.find(uuid);
-          ProdigyGlobalSingleWriterControl command{};
-          if (args != terminal || live == containers.end() || !live->second || live->second->pendingDestroy ||
-              !prodigyGlobalSingleWriterContainerPlanValid(live->second->plan) || !BitseryEngine::deserializeSafe(bytes,command) ||
-              !prodigyGlobalSingleWriterControlRequestValid(command) || !command.exchangeUUID || command.containerUUID != uuid ||
-              !prodigyGlobalSingleWriterControlForProjection(command,command.bindings) ||
-              command.membershipUUID != live->second->plan.globalSingleWriterMembership.membershipUUID ||
-              command.localClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              command.deploymentID != live->second->plan.config.deploymentID() ||
-              !streamIsActive(live->second)) {
-            basics_log("neuron globalSingleWriterControl reject stage=request-validation member=%d\n", command.memberID);
-            break;
-          }
-          Message::construct(live->second->wBuffer,ContainerTopic::globalSingleWriterControl,bytes);
-          Ring::queueSend(live->second);
-          break;
-        }
       case NeuronTopic::statefulStoreProofRecovery:
         {
           uint128_t uuid = 0; String encoded = {};
@@ -12051,38 +8380,6 @@ public:
               authority.shardGroup != live->second->plan.shardGroup || authority.nShardGroups != live->second->plan.nShardGroups) break;
           Message::construct(live->second->wBuffer, ContainerTopic::statefulStoreSeedAuthority, encoded);
           Ring::queueSend(live->second);
-          break;
-        }
-      case NeuronTopic::cousinSessionControlSend:
-        {
-          String serialized = {}; Message::extractToStringView(args, serialized);
-          ProdigyCousinSessionPublication publication = {};
-          if (args != terminal || !BitseryEngine::deserializeSafe(serialized, publication) ||
-              !prodigyCousinSessionPublicationValid(publication)) { if (brain) queueCloseIfActive(brain); break; }
-          receiveCousinSessionControl(publication);
-          break;
-        }
-      case NeuronTopic::cousinAdmissionCommand:
-        {
-          String serialized = {}; Message::extractToStringView(args, serialized);
-          ProdigyCousinAdmissionCommand command = {};
-          NeuronBrainControlStream *stream = brain;
-          const uint64_t generation = stream ? stream->ioGeneration : 0;
-          const uint128_t peerUUID = stream ? stream->tlsPeerUUID : 0;
-          if (args != terminal || !BitseryEngine::deserializeSafe(serialized, command) ||
-              !prodigyCousinAdmissionCommandValid(command) ||
-              command.session.destination.permission.localClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              !cousinSessionCarrierCurrent(stream, generation, peerUUID)) { if (brain) queueCloseIfActive(brain); break; }
-          ProdigyCousinAdmissionAck acknowledgement = {};
-          const bool applied = installCousinAdmissionCommand(command, acknowledgement);
-          acknowledgement.success = applied;
-          if (!applied && acknowledgement.failure.empty()) acknowledgement.failure.assign("cousin admission rejected"_ctv);
-          String encoded = {};
-          if (BitseryEngine::serialize(encoded, acknowledgement) && encoded.size() <= ProdigyCousinSessionMaximumBytes &&
-              cousinSessionCarrierCurrent(stream, generation, peerUUID)) {
-            Message::construct(stream->wBuffer, NeuronTopic::cousinAdmissionAck, encoded);
-            Ring::queueSend(stream);
-          }
           break;
         }
       case NeuronTopic::registration:
@@ -12456,21 +8753,7 @@ public:
                     close(container->cgroup);
                     container->cgroup = -1;
                   }
-                  if (container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-                  {
-                    std::unique_ptr<Container> candidate(container);
-                    if (!beginColdStateUploadGatewayRestore(std::move(candidate), restoreEpoch))
-                    {
-                      stateUploadRejection = "cold-gateway-restore-admission";
-                      malformedStateUpload = true;
-                      break;
-                    }
-                    continue;
-                  }
-                  else
-                  {
-                    restarted = ContainerManager::restartContainer(container);
-                  }
+                  restarted = ContainerManager::restartContainer(container);
                 }
                 else
                 {
@@ -12515,10 +8798,6 @@ public:
           else
           {
             stateUploadRestoreReplyPending = true;
-            // A complete batch may have supplied authority/credentials before
-            // its missing-process gateway was admitted. Retry only now, after
-            // every plan in this stateUpload has been validated.
-            retrySettledStateUploadGatewayRecoveries();
             if (!stateUploadRestoresPending() && !retainedStateUploadCandidatesPending() &&
                 stateUploadRestoreReplyPending)
             {
@@ -13085,7 +9364,7 @@ public:
                 SwitchboardWormholeDesiredState desired;
                 String encoded, revision;
                 if (!container || container->plan.state != ContainerState::healthy || !container->plan.runtimeReady ||
-                    !buildContainerWormholeDesiredState(container->plan, container->plan.wormholes, desired) ||
+                    !buildContainerWormholeDesiredState(container->plan.wormholes, desired) ||
                     !prodigyEncodeWormholeDesiredState(desired, encoded) ||
                     !prodigyComputeWormholeDesiredStateRevision(expected.containerID, encoded, revision) ||
                     revision != expected.revision) return SwitchboardLocalWormholeOwner{};
@@ -13145,10 +9424,7 @@ public:
           }
 
           overlayRoutingConfig = config;
-          // The Brain refresh owns ordinary routes only. Reconcile the current
-          // usable private-BGP fallback before publishing so this refresh cannot
-          // withdraw its runtime-owned remote-site route.
-          reconcileCrossClusterPrivateBGPSwitchboardFallback();
+          (void)syncOverlayRoutingPrograms();
           break;
         }
       case NeuronTopic::openSwitchboardWormholes:
@@ -13165,9 +9441,6 @@ public:
                        prodigyComputeWormholeDesiredStateRevision(operation.containerID, operation.desired, expectedRevision) &&
                        expectedRevision.equals(operation.revision) &&
                        prodigyDecodeWormholeDesiredState(operation.desired, desired);
-          if (valid && (operation.containerID == generateLocalContainerID(prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst) ||
-                        operation.containerID == generateLocalContainerID(prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond)))
-            valid = false;
           if (valid)
           {
             Container *container = findTrackedContainerByLocalID(operation.containerID);
@@ -13176,7 +9449,7 @@ public:
               valid = false;
             if (container != nullptr)
             {
-              valid = strengthenWormholeDesiredStateForLocalPlan(container->plan, desired);
+              valid = prodigyWormholeDesiredStateValid(desired);
               const bool retiring = desired.protocolVersion == 2;
               valid = valid && (!retiring ||
                   (container->plan.uuid == desired.replacementSourceUUID &&
@@ -13185,13 +9458,6 @@ public:
               // Once this incarnation has been removed from new-flow rings,
               // an unmarked refresh must not silently re-admit it.
               valid = valid && (retiring || !container->replacementTCPDrainPublished);
-              // The operation revision covers the sender's exact desired
-              // bytes.  Do not acknowledge an applied local strengthening as
-              // that older/raw revision: Brain must retry with its own
-              // protected-envelope state and matching revision.
-              String strengthenedBytes = {};
-              valid = valid && prodigyEncodeWormholeDesiredState(desired, strengthenedBytes) &&
-                      strengthenedBytes.equals(operation.desired);
             }
           }
           if (valid == false)
@@ -13206,7 +9472,7 @@ public:
             // affinity on a non-owner router.
             operation.status = desired.protocolVersion == 2
                 ? SwitchboardWormholeOperationStatus::applied
-                : openWorkerWormholes(*ensureSwitchboard(), operation.containerID, desired, false,
+                : openWorkerWormholes(*ensureSwitchboard(), operation.containerID, desired,
                     findTrackedContainerByLocalID(operation.containerID));
             if (desired.protocolVersion != 2)
               syncSwitchboardBalancerOverlayRoutingProgram();
@@ -13275,15 +9541,15 @@ public:
           if (auto it = containers.find(containerUUID); it != containers.end())
           {
             Container *container = it->second;
-            if (container == nullptr || container->pendingDestroy ||
-                container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
+            if (container == nullptr || container->pendingDestroy)
             {
               break;
             }
 
-            if (strengthenWormholeDesiredStateForLocalPlan(container->plan, desired) == false)
+            if (prodigyWormholeDesiredStateValid(desired) == false)
             {
-              basics_log("neuron refreshContainerWormholes rejected local cousin protection containerUUID=%llu\n",
+              basics_log("neuron refreshContainerWormholes rejected invalid desired state containerUUID=%llu\n",
+
                          (unsigned long long)containerUUID);
               break;
             }
@@ -13628,240 +9894,6 @@ public:
     }
   }
 
-  // The recovery parser deliberately owns only protocol and admission state.
-  // Its three I/O edges are injected so tests can observe the exact transition
-  // without using Ring send/recv/close as their assertion mechanism.
-  struct RecoveryFrameDispatch {
-    std::function<void(CrossClusterMasqueGatewayReadinessCarrier *)> send;
-    std::function<void(CrossClusterMasqueGatewayReadinessCarrier *)> recv;
-    std::function<void(CrossClusterMasqueGatewayReadinessCarrier *)> close;
-    std::function<bool(uint8_t *, uint32_t)> nonce;
-  };
-
-  void processRecoveryFrame(CrossClusterMasqueGatewayReadinessCarrier *carrier,
-                            const RecoveryFrameDispatch& dispatch)
-  {
-    if (carrier == nullptr) return;
-    const auto reject = [&]() {
-      (void)revokeCrossClusterMasqueGatewayReadiness(carrier->containerUUID);
-      carrier->rBuffer.clear();
-      if (dispatch.close) dispatch.close(carrier);
-    };
-    const auto tupleMatches = [](const ProdigyGatewayLocalTuple& lhs, const ProdigyGatewayLocalTuple& rhs) {
-      return lhs.pairUUID == rhs.pairUUID && lhs.localClusterUUID == rhs.localClusterUUID && lhs.localMachineUUID == rhs.localMachineUUID &&
-          lhs.keyEpoch == rhs.keyEpoch && lhs.authorityGeneration == rhs.authorityGeneration && lhs.gatewayGeneration == rhs.gatewayGeneration;
-    };
-
-    // Recovery never falls back to v1. Before publication it is a two-message
-    // handshake; once established it carries only correlated v2 path-fault
-    // replies. A second receipt can therefore never re-enter launch.
-    if (carrier->receiptAccepted) {
-      const uint64_t available = carrier->rBuffer.outstandingBytes();
-      if (available < sizeof(uint32_t)) { if (dispatch.recv) dispatch.recv(carrier); return; }
-      uint32_t payloadBytes = 0; memcpy(&payloadBytes, carrier->rBuffer.pHead(), sizeof(payloadBytes));
-      const uint64_t frameBytes = uint64_t(sizeof(uint32_t)) + payloadBytes;
-      if (!payloadBytes || frameBytes > CrossClusterMasqueGatewayReadinessListener::maximumFrameBytes || available != frameBytes) { reject(); return; }
-      CrossClusterMasqueGatewayReadinessListener::PeerIdentity observed = {};
-      ProdigyGatewayLocalControlFrame frame = {};
-      if (!carrier->capturePeerIdentity || !carrier->capturePeerIdentity(carrier->peerPID, observed) || observed != carrier->retainedIdentity ||
-          !prodigyGatewayLocalCarrierLockMode(carrier->localMode, carrier->rBuffer.pHead(), uint32_t(frameBytes), true) ||
-          !prodigyDecodeGatewayLocalControlFrame(carrier->rBuffer.pHead(), uint32_t(frameBytes), frame) ||
-          !prodigyGatewayLocalControlFrameAllowed(carrier->localMode, ProdigyGatewayLocalCarrierPhase::established, frame) ||
-          !carrier->faultFramePending || !frame.pathFault.fromGateway) { reject(); return; }
-      carrier->rBuffer.consume(frameBytes, true);
-      finishCrossClusterPathFaultGatewayControl(carrier, frame.pathFault);
-      if (dispatch.recv) dispatch.recv(carrier);
-      return;
-    }
-    const uint64_t available = carrier->rBuffer.outstandingBytes();
-    if (available < sizeof(uint32_t)) { if (dispatch.recv) dispatch.recv(carrier); return; }
-    uint32_t payloadBytes = 0; memcpy(&payloadBytes, carrier->rBuffer.pHead(), sizeof(payloadBytes));
-    const uint64_t frameBytes = uint64_t(sizeof(uint32_t)) + payloadBytes;
-    if (!payloadBytes || frameBytes > CrossClusterMasqueGatewayReadinessListener::maximumFrameBytes || available > frameBytes) {
-      reject(); return;
-    }
-    if (available < frameBytes) { if (dispatch.recv) dispatch.recv(carrier); return; }
-    ProdigyGatewayLocalControlFrame frame = {};
-    CrossClusterMasqueGatewayReadinessListener::PeerIdentity observed = {};
-    const bool identityCurrent = carrier->capturePeerIdentity && carrier->capturePeerIdentity(carrier->peerPID, observed) && observed == carrier->retainedIdentity;
-    if (!identityCurrent || !prodigyGatewayLocalCarrierLockMode(carrier->localMode, carrier->rBuffer.pHead(), uint32_t(frameBytes), true) ||
-        !prodigyDecodeGatewayLocalControlFrame(carrier->rBuffer.pHead(), uint32_t(frameBytes), frame) ||
-        !prodigyGatewayLocalControlFrameAllowed(carrier->localMode, carrier->localPhase, frame)) {
-      reject(); return;
-    }
-    if (carrier->localPhase == ProdigyGatewayLocalCarrierPhase::rebindHello) {
-      if (frame.rebindHello.recoveryToken != carrier->recoveryToken || !tupleMatches(frame.rebindHello.tuple, carrier->recoveryTuple)) {
-        reject(); return;
-      }
-      if (!dispatch.nonce || !dispatch.nonce(carrier->recoveryNonce, sizeof(carrier->recoveryNonce)) ||
-          !prodigyGatewayLocalNonceValid(carrier->recoveryNonce)) { reject(); return; }
-      ProdigyGatewayLocalControlFrame challenge = {};
-      challenge.direction = ProdigyGatewayLocalDirection::neuronToGateway; challenge.kind = ProdigyGatewayLocalKind::rebindChallenge;
-      challenge.rebindChallenge.tuple = carrier->recoveryTuple; memcpy(challenge.rebindChallenge.nonce, carrier->recoveryNonce, sizeof(carrier->recoveryNonce));
-      String encoded = {};
-      if (!prodigyGatewayLocalControlFrameAllowedForSend(carrier->localPhase, challenge) ||
-          !prodigyEncodeGatewayLocalControlFrame(challenge, encoded)) { reject(); return; }
-      carrier->wBuffer.append(encoded); carrier->localPhase = ProdigyGatewayLocalCarrierPhase::rebindReceipt;
-      carrier->rBuffer.consume(frameBytes, true);
-      if (dispatch.send) dispatch.send(carrier);
-      if (dispatch.recv) dispatch.recv(carrier);
-      return;
-    }
-    auto found = pendingStateUploadRestores.find(carrier->containerUUID);
-    auto *runtime = crossClusterMasqueGatewayRuntimeForContainer(carrier->containerUUID);
-    ProdigyCrossClusterMasqueGatewayReadiness readiness = {};
-    readiness.pairUUID = frame.rebindReceipt.tuple.pairUUID;
-    readiness.localClusterUUID = frame.rebindReceipt.tuple.localClusterUUID;
-    readiness.localMachineUUID = frame.rebindReceipt.tuple.localMachineUUID;
-    readiness.keyEpoch = frame.rebindReceipt.tuple.keyEpoch;
-    readiness.authorityGeneration = frame.rebindReceipt.tuple.authorityGeneration;
-    readiness.gatewayGeneration = frame.rebindReceipt.tuple.gatewayGeneration;
-    readiness.authenticatedMasqueQUICReady = frame.rebindReceipt.authenticatedMasqueQUICReady && frame.rebindReceipt.ready &&
-        prodigyIsSHA256HexDigest(frame.rebindReceipt.routeSetSHA256);
-    CrossClusterMasqueGatewayReadinessListener::PeerIdentity candidateIdentity = {};
-    const bool rebindCurrent = carrier->localPhase == ProdigyGatewayLocalCarrierPhase::rebindReceipt &&
-        tupleMatches(frame.rebindReceipt.tuple, carrier->recoveryTuple) &&
-        memcmp(frame.rebindReceipt.nonce, carrier->recoveryNonce, sizeof(carrier->recoveryNonce)) == 0 && runtime != nullptr &&
-        runtime->systemPlanAdmitted && runtime->systemContainerUUID == carrier->containerUUID &&
-        tupleMatches(gatewayRecoveryTuple(runtime->authority), carrier->recoveryTuple) &&
-        carrier->capturePeerIdentity && carrier->capturePeerIdentity(carrier->peerPID, candidateIdentity) && candidateIdentity == carrier->retainedIdentity &&
-        carrier->recoveryEpoch == stateUploadRestoreEpoch && prodigyCrossClusterMasqueGatewayReadinessMatches(runtime->authority, readiness);
-    const bool pendingCurrent = rebindCurrent && found != pendingStateUploadRestores.end() && found->second != nullptr &&
-        found->second->container != nullptr && found->second->settled && !found->second->terminalRetirementPending &&
-        found->second->container->pid == carrier->peerPID && found->second->container->pidfd >= 0 &&
-        found->second->epoch == carrier->recoveryEpoch && found->second->gatewayRecoveryTokenBound &&
-        found->second->boundGatewayRecoveryToken == carrier->recoveryToken && found->second->stream == brain &&
-        found->second->requestedStream == brain && brain != nullptr && found->second->streamGeneration == brain->ioGeneration &&
-        found->second->requestedGeneration == brain->ioGeneration && streamIsActive(brain) &&
-        memcmp(&found->second->fragment, &lcsubnet6, sizeof(lcsubnet6)) == 0 &&
-        pendingContainerLaunchIsCurrent(carrier->containerUUID, found->second->launchAdmissionGeneration);
-    const auto published = containers.find(carrier->containerUUID);
-    const auto *listener = crossClusterMasqueGatewayListenerForContainer(carrier->containerUUID);
-    const bool publishedCurrent = rebindCurrent && (found == pendingStateUploadRestores.end() ||
-        (found->second != nullptr && found->second->settled && found->second->container == nullptr)) && published != containers.end() &&
-        published->second != nullptr && published->second->plan.uuid == carrier->containerUUID && !published->second->pendingDestroy &&
-        !published->second->killedOnPurpose && !isContainerLaunchRetired(carrier->containerUUID) && published->second->pid == carrier->peerPID &&
-        published->second->pidfd >= 0 && published->second->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway &&
-        listener != nullptr && listener->recovery && listener->fd >= 0 && listener->recoveryEpoch == carrier->recoveryEpoch &&
-        listener->recoveryToken == carrier->recoveryToken && tupleMatches(listener->recoveryTuple, carrier->recoveryTuple) &&
-        listener->retainedIdentity == carrier->retainedIdentity;
-    if ((!pendingCurrent && !publishedCurrent) ||
-        (pendingCurrent && !publishRestoredStateUploadContainer(*found->second, carrier->containerUUID, carrier->recoveryEpoch))) { reject(); return; }
-    carrier->receiptAccepted = true; carrier->localPhase = ProdigyGatewayLocalCarrierPhase::established;
-    carrier->rBuffer.consume(frameBytes, true);
-    // The candidate is now owned by `containers`; a later readiness/BGP fence
-    // may revoke route eligibility, but must not undo or reject publication.
-    (void)recordCrossClusterMasqueGatewayReadiness(carrier->containerUUID, readiness);
-    if (dispatch.recv) dispatch.recv(carrier);
-  }
-
-  void recvCrossClusterMasqueGatewayReadinessCarrier(
-      CrossClusterMasqueGatewayReadinessCarrier *carrier, int result)
-  {
-    if (carrier == nullptr || !carrier->pendingRecv) return;
-    carrier->pendingRecv = false;
-    if (result <= 0)
-    {
-      (void)revokeCrossClusterMasqueGatewayReadiness(carrier->containerUUID);
-      queueCloseIfActive(carrier);
-      return;
-    }
-    if (uint64_t(result) > carrier->rBuffer.remainingCapacity())
-    {
-      (void)revokeCrossClusterMasqueGatewayReadiness(carrier->containerUUID);
-      carrier->rBuffer.clear();
-      queueCloseIfActive(carrier);
-      return;
-    }
-    carrier->rBuffer.advance(result);
-    if (carrier->recovery)
-    {
-      const RecoveryFrameDispatch dispatch = {
-        [](CrossClusterMasqueGatewayReadinessCarrier *item) { Ring::queueSend(item); },
-        [](CrossClusterMasqueGatewayReadinessCarrier *item) { Ring::queueRecv(item); },
-        [this](CrossClusterMasqueGatewayReadinessCarrier *item) { queueCloseIfActive(item); },
-        [](uint8_t *bytes, uint32_t size) {
-          if (bytes == nullptr || size != 16) return false;
-          uint128_t value = 0;
-          while (value == 0) value = Random::generateNumberWithNBits<128, uint128_t>();
-          memcpy(bytes, &value, size);
-          return true;
-        }};
-      processRecoveryFrame(carrier, dispatch);
-      return;
-    }
-    // After the initial PID/token-authenticated receipt this same carrier may
-    // contain correlated fault replies or a fresh readiness receipt after a
-    // paused session reconnects. Frames remain independently bounded.
-    if (carrier->receiptAccepted)
-    {
-      while (carrier->rBuffer.outstandingBytes() >= sizeof(uint32_t)) {
-        uint32_t payloadBytes = 0;
-        memcpy(&payloadBytes, carrier->rBuffer.pHead(), sizeof(payloadBytes));
-        const uint64_t frameBytes = uint64_t(sizeof(uint32_t)) + payloadBytes;
-        if (!payloadBytes || frameBytes > CrossClusterMasqueGatewayReadinessListener::maximumFrameBytes) {
-          (void)revokeCrossClusterMasqueGatewayReadiness(carrier->containerUUID);
-          carrier->rBuffer.clear(); queueCloseIfActive(carrier); return;
-        }
-        if (carrier->rBuffer.outstandingBytes() < frameBytes) break;
-        ProdigyCrossClusterPathFaultGatewayControlPayload response = {};
-        ProdigyCrossClusterMasqueGatewayLocalReceipt receipt = {};
-        const bool fault = carrier->faultFramePending &&
-            prodigyDecodeCrossClusterPathFaultGatewayControlFrame(carrier->rBuffer.pHead(), uint32_t(frameBytes), response) &&
-            response.fromGateway;
-        const auto *runtime = crossClusterMasqueGatewayRuntimeForContainer(carrier->containerUUID);
-        const bool ready = !fault && runtime && runtime->faultLeaseActive &&
-            prodigyDecodeCrossClusterMasqueGatewayLocalReceiptFrame(carrier->rBuffer.pHead(), uint32_t(frameBytes), receipt) &&
-            recordCrossClusterMasqueGatewayLocalReceipt(carrier->containerUUID, carrier->peerPID, receipt);
-        if (!fault && !ready) {
-          (void)revokeCrossClusterMasqueGatewayReadiness(carrier->containerUUID);
-          carrier->rBuffer.clear(); queueCloseIfActive(carrier); return;
-        }
-        carrier->rBuffer.consume(frameBytes, true);
-        if (fault) finishCrossClusterPathFaultGatewayControl(carrier, response);
-      }
-      Ring::queueRecv(carrier);
-      return;
-    }
-    const uint64_t available = carrier->rBuffer.outstandingBytes();
-    if (available < sizeof(uint32_t))
-    {
-      Ring::queueRecv(carrier);
-      return;
-    }
-    uint32_t payloadBytes = 0;
-    memcpy(&payloadBytes, carrier->rBuffer.pHead(), sizeof(payloadBytes));
-    const uint64_t frameBytes = uint64_t(sizeof(uint32_t)) + payloadBytes;
-    if (payloadBytes == 0 || payloadBytes >
-            CrossClusterMasqueGatewayReadinessListener::maximumFrameBytes - sizeof(uint32_t) ||
-        available > frameBytes)
-    {
-      (void)revokeCrossClusterMasqueGatewayReadiness(carrier->containerUUID);
-      carrier->rBuffer.clear();
-      queueCloseIfActive(carrier);
-      return;
-    }
-    if (available < frameBytes)
-    {
-      Ring::queueRecv(carrier);
-      return;
-    }
-    ProdigyCrossClusterMasqueGatewayLocalReceipt receipt = {};
-    if (!prodigyDecodeCrossClusterMasqueGatewayLocalReceiptFrame(
-            carrier->rBuffer.pHead(), uint32_t(frameBytes), receipt) ||
-        !recordCrossClusterMasqueGatewayLocalReceipt(
-            carrier->containerUUID, carrier->peerPID, receipt))
-    {
-      (void)revokeCrossClusterMasqueGatewayReadiness(carrier->containerUUID);
-      carrier->rBuffer.clear();
-      queueCloseIfActive(carrier);
-      return;
-    }
-    carrier->receiptAccepted = true;
-    carrier->rBuffer.consume(frameBytes, true);
-    Ring::queueRecv(carrier);
-  }
-
   template <typename T, typename Dispatch>
   void recvHandler(T *stream, int result, Dispatch&& dispatch)
   {
@@ -14102,12 +10134,6 @@ public:
   void recvHandler(void *socket, int result) override
   {
     verboseNeuronSocketLog("neuron recvHandler socket=%p brain=%p result=%d\n", socket, brain, result);
-    for (const auto& carrier : crossClusterMasqueGatewayReadinessCarriers)
-    {
-      if (socket != static_cast<void *>(carrier.get())) continue;
-      recvCrossClusterMasqueGatewayReadinessCarrier(carrier.get(), result);
-      return;
-    }
     if (socket == (void *)brain)
     {
       recvHandler(brain, result, [&](Message *message) -> void {
@@ -14306,13 +10332,9 @@ public:
 
   void sendHandler(void *socket, int result) override
   {
-    for (const auto& carrier : crossClusterMasqueGatewayReadinessCarriers) {
-      if (carrier.get() == socket) { sendHandler(carrier.get(), result); return; }
-    }
     if (socket == (void *)brain)
     {
       sendHandler(brain, result);
-      flushCousinSessionControlReceipts();
     }
     else if (closingBrainControls.contains(static_cast<NeuronBrainControlStream *>(socket)))
     {
@@ -14351,8 +10373,8 @@ public:
       }
 
       sendHandler(container, result);
-      if (!container->pendingDestroy) flushCousinCarrierDeliveries(container);
     }
+
   }
 
   void acceptHandler(void *socket, int fslot) override
@@ -14437,51 +10459,6 @@ public:
 
   void pollHandler(void *socket, int result) override
   {
-    for (const auto& listener : crossClusterMasqueGatewayReadinessListeners)
-    {
-      if (socket != static_cast<void *>(listener.get())) continue;
-      int acceptedFD = -1;
-      pid_t peerPID = -1;
-      const uint128_t containerUUID = listener->containerUUID;
-      if (result >= 0 && listener->acceptCarrier(acceptedFD, peerPID))
-      {
-        // A reconnect replaces the prior liveness lease and must earn a new
-        // READY receipt.  Queueing close first revokes stale route readiness
-        // even if the old peer has not delivered EOF yet.
-        (void)revokeCrossClusterMasqueGatewayReadiness(containerUUID);
-        closeCrossClusterMasqueGatewayCarriers(containerUUID);
-        auto carrier = std::make_unique<CrossClusterMasqueGatewayReadinessCarrier>();
-        carrier->fd = acceptedFD;
-        carrier->isNonBlocking = true;
-        carrier->containerUUID = containerUUID;
-        carrier->peerPID = peerPID;
-        carrier->recovery = listener->recovery;
-        if (carrier->recovery) {
-          carrier->recoveryEpoch = listener->recoveryEpoch;
-          carrier->recoveryTuple = listener->recoveryTuple;
-          carrier->recoveryToken.assign(listener->recoveryToken);
-          carrier->retainedIdentity = listener->retainedIdentity;
-          carrier->capturePeerIdentity = listener->capturePeerIdentity;
-          carrier->localPhase = ProdigyGatewayLocalCarrierPhase::rebindHello;
-        }
-        RingDispatcher::installMultiplexee(carrier.get(), this);
-        Ring::queueRecv(carrier.get());
-        activeCrossClusterMasqueGatewayReadinessCarriers.insert_or_assign(containerUUID, carrier.get());
-        crossClusterMasqueGatewayReadinessCarriers.push_back(std::move(carrier));
-      }
-      else if (result < 0)
-      {
-        // The listener itself was lost.  Invalid unauthenticated connection
-        // attempts do not revoke an already authenticated carrier.
-        (void)revokeCrossClusterMasqueGatewayReadiness(containerUUID);
-        closeCrossClusterMasqueGatewayCarriers(containerUUID);
-      }
-      if (listener->fd >= 0)
-      {
-        Ring::queuePollProcessFD(listener.get(), listener->fd, false, POLLIN);
-      }
-      return;
-    }
     if (socket == (void *)&osUpdateProcess)
     {
       osUpdateProcess.pollQueued = false;
@@ -14533,20 +10510,6 @@ public:
 
   void closeHandler(void *socket) override
   {
-    for (auto it = crossClusterMasqueGatewayReadinessCarriers.begin();
-         it != crossClusterMasqueGatewayReadinessCarriers.end(); ++it)
-    {
-      if (socket != static_cast<void *>(it->get())) continue;
-      const uint128_t containerUUID = (*it)->containerUUID;
-      if (crossClusterMasqueGatewayCarrierForContainer(containerUUID) == it->get())
-      {
-        activeCrossClusterMasqueGatewayReadinessCarriers.erase(containerUUID);
-        (void)revokeCrossClusterMasqueGatewayReadiness(containerUUID);
-      }
-      RingDispatcher::eraseMultiplexee(it->get());
-      crossClusterMasqueGatewayReadinessCarriers.erase(it);
-      return;
-    }
     if (socket == (void *)brain)
     {
       // maybe the brain failed?
@@ -14592,7 +10555,6 @@ public:
       Container *container = static_cast<Container *>(socket);
       if (container->pendingDestroy)
       {
-        discardCousinCarrierDeliveries(container->plan.uuid);
         container->destroyCloseCompleted = true;
         ContainerManager::finalizeContainerDestroyIfReady(container);
         return;
@@ -14628,19 +10590,8 @@ public:
                  int(container->pendingSend),
                  int(container->pendingRecv));
 
-      // A carrier lease authorizes one exact live AF_UNIX control stream. A
-      // reconnect must receive a fresh Brain command; retaining queued bytes
-      // or the old pending authorization would accept frames for a dead peer.
-      discardCousinCarrierDeliveries(container->plan.uuid);
-      for (auto it = cousinSessionLocalPendings.begin(); it != cousinSessionLocalPendings.end();) {
-        if (it->containerUUID == container->plan.uuid) {
-          (void)clearPrivateCousinFlow(*it);
-          it = cousinSessionLocalPendings.erase(it);
-        } else ++it;
-      }
-      clearPrivateCousinAdmissionsForContainer(container->plan.uuid);
-
       bool processAlive = false;
+
       if (container->pid > 0 && kill(container->pid, 0) == 0)
       {
         processAlive = true;
@@ -14740,17 +10691,6 @@ public:
       return;
     }
 
-    if (packet == &crossClusterPathFaultTick) {
-      crossClusterPathFaultTickQueued = false;
-      if (result != -ECANCELED) serviceCrossClusterPathFaultTick();
-      return;
-    }
-
-    if (packet == &privateBGPStartupRetryTick) {
-      privateBGPStartupRetryQueued = false;
-      if (result != -ECANCELED) servicePrivateBGPStartupRetry();
-      return;
-    }
 
     if (packet == &bundleExecRetryTick)
     {
@@ -14829,9 +10769,8 @@ public:
       return;
     }
 
-    flushCousinSessionControlReceipts();
-
     switch (NeuronTimeoutFlags(packet->flags))
+
     {
       case NeuronTimeoutFlags::killContainer:
         {
@@ -14900,43 +10839,6 @@ public:
     RingDispatcher::installMultiplexee(container, this);
     syncTrackedContainerPeerWhiteholeBindings();
 
-    if (container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-    {
-      // The directory is created by ContainerManager before exec. Register
-      // this separate listener with the Ring; it never shares NeuronHub's
-      // framing or accepted stream ownership.
-      container->gatewayReadinessListenerReady = false;
-      auto *runtime = crossClusterMasqueGatewayRuntimeForContainer(container->plan.uuid);
-      if (runtime == nullptr)
-      {
-        (void)revokeCrossClusterMasqueGatewayReadiness(container->plan.uuid);
-      }
-      else
-      {
-        // A retained recovery listener is already bound to the exact recovery
-        // socket. Publishing its receipt must not replace it with a launch
-        // listener or assign a new NeuronHub path.
-        if (auto *existing = crossClusterMasqueGatewayListenerForContainer(container->plan.uuid);
-            existing != nullptr && existing->recovery)
-        {
-          container->gatewayReadinessListenerReady = true;
-        }
-        else
-        {
-          removeCrossClusterMasqueGatewayListener(container->plan.uuid);
-          auto listener = std::make_unique<CrossClusterMasqueGatewayReadinessListener>();
-          if (listener->openFor(*container))
-          {
-            RingDispatcher::installMultiplexee(listener.get(), this);
-            Ring::queuePollProcessFD(listener.get(), listener->fd, false, POLLIN);
-            crossClusterMasqueGatewayReadinessListeners.push_back(std::move(listener));
-            container->gatewayReadinessListenerReady = true;
-          }
-          else (void)revokeCrossClusterMasqueGatewayReadiness(container->plan.uuid);
-        }
-      }
-    }
-
     // Network setup can request runtime-map convergence before the candidate
     // is visible in containers. A wormhole refresh below requests another
     // sweep after publication; containers without wormholes need the same
@@ -14948,11 +10850,9 @@ public:
 
     if (container->exposesNeuronSocket() == false)
     {
-      if (container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway &&
-          !container->plan.wormholes.empty())
-        refreshContainerSwitchboardWormholes(container);
       return;
     }
+
 
     if (container->plan.wormholes.empty() == false)
     {
@@ -14977,26 +10877,6 @@ public:
   void popContainer(Container *container) override
   {
     retireInheritedEndpointProcess(container->plan.uuid);
-    if (container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-    {
-      (void)revokeCrossClusterMasqueGatewayReadiness(container->plan.uuid);
-      removeCrossClusterMasqueGatewayListener(container->plan.uuid);
-      if (auto *runtime = crossClusterMasqueGatewayRuntimeForContainer(container->plan.uuid);
-          runtime != nullptr)
-      {
-        ensureSwitchboard()->closeWormholesToContainer(generateLocalContainerID(container->plan.fragment));
-        runtime->systemContainerUUID = 0;
-        runtime->systemPlanAdmitted = false;
-      }
-    }
-    discardCousinCarrierDeliveries(container->plan.uuid);
-    for (auto it = cousinSessionLocalPendings.begin(); it != cousinSessionLocalPendings.end();) {
-      if (it->containerUUID == container->plan.uuid) {
-        (void)clearPrivateCousinFlow(*it);
-        it = cousinSessionLocalPendings.erase(it);
-      } else ++it;
-    }
-    clearPrivateCousinAdmissionsForContainer(container->plan.uuid);
     containers.erase(container->plan.uuid);
     forgetContainerProcessIDs(container);
     pendingAdvertisementPairings.erase(container->plan.uuid);

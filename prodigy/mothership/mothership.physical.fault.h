@@ -17,10 +17,6 @@ constexpr static uint32_t mothershipLocalVMFaultMaximumRecoveryMilliseconds = 30
 constexpr static uint32_t mothershipLocalAuthorityRecoveryArmDelayMilliseconds = 60'000;
 constexpr static uint32_t mothershipLocalAuthorityRecoveryReleaseGraceMilliseconds = 30'000;
 constexpr static uint32_t mothershipLocalAuthorityRecoveryMinimumTimeoutMilliseconds = 120'000;
-constexpr static uint32_t mothershipLocalRecoveryGatewayQualificationAttempts = 30;
-constexpr static uint32_t mothershipLocalRecoveryGatewayQualificationPollMilliseconds = 100;
-constexpr static uint32_t mothershipLocalRecoveryGatewayBootstrapDeliveryAttempts = 30;
-constexpr static uint32_t mothershipLocalRecoveryGatewayBootstrapDeliveryPollMilliseconds = 100;
 constexpr static const char *mothershipVerifiedLocalVMMarkerPath = "/run/prodigy-disposable-linux";
 constexpr static auto mothershipVerifiedLocalVMMarker = "prodigy-disposable-linux-v1"_ctv;
 
@@ -554,35 +550,45 @@ static void serialize(S&& serializer, MothershipLocalAuthorityRecoveryExecutor& 
   serializer.value16b(value.executorOperationUUID); serializer.text1b(value.immutableBoundarySHA256, 64);
 }
 
-// This is one retained LAN rollout, not general mixed-release admission. The
-// original update remains the artifact authority; the local recovery journal
-// owns only its exact registered VM runtime completion and cold reboot.
-static inline uint128_t mothershipLocalInterruptedUpgradeClusterUUID() {
-  return (uint128_t(0xc2f22c30ff2c2f11ULL) << 64) | 0xde9ede562c0b8383ULL;
+// Retired cross-cluster MASQUE gateway slots.  Local recovery records once
+// carried the cluster's cross-cluster gateway authorities, their per-member
+// cgroup inventory and (protocol six) their package provenance.  Main is
+// single-cluster: the byte positions remain so recorded cohorts keep their
+// layout, writers always emit them empty, and a record whose retired slot is
+// non-empty fails to decode instead of being admitted without its gateways.
+struct MothershipRetiredGatewaySlot {};
+template <typename S>
+static void serialize(S&& s, MothershipRetiredGatewaySlot&)
+{
+  if constexpr (requires { s.adapter().error(bitsery::ReaderError::InvalidData); })
+    s.adapter().error(bitsery::ReaderError::InvalidData);
 }
-static inline uint128_t mothershipLocalInterruptedUpgradeOperationUUID() {
-  return (uint128_t(0x1ac3b413a9384a4dULL) << 64) | 0x9d7345f5b278210cULL;
+template <typename S>
+static void mothershipSerializeRetiredGatewayVector(S&& s)
+{
+  Vector<MothershipRetiredGatewaySlot> retired;
+  s.object(retired);
 }
-static inline uint128_t mothershipLocalInterruptedUpgradePredecessorUUID() {
-  return (uint128_t(0x9014af90fdfd4608ULL) << 64) | 0xbd10a431476f2bd3ULL;
+template <typename S>
+static void mothershipSerializeRetiredGatewayText(S&& s, size_t maximum)
+{
+  String retired;
+  s.text1b(retired, maximum);
+  if constexpr (requires { s.adapter().error(bitsery::ReaderError::InvalidData); })
+    if (!retired.empty()) s.adapter().error(bitsery::ReaderError::InvalidData);
 }
-constexpr static auto mothershipLocalInterruptedUpgradeSourceBundle =
-    "74f40b16f51284616db363a0fe6ea9ac0aa93ecf7bc442ef516c3aad5725c174"_ctv;
-constexpr static auto mothershipLocalInterruptedUpgradeTargetBundle =
-    "1edd6afc0b7666751361fee7b59ee0efaec9b6bb0bfc415c555e13a70028e89a"_ctv;
-constexpr static auto mothershipLocalInterruptedUpgradeSourceRuntime =
-    "29b42dd7597e89b1763e7561878638a976468bcaf3f787c3fb5dbe70e09fe613"_ctv;
-constexpr static auto mothershipLocalInterruptedUpgradeTargetRuntime =
-    "5a276698e2175e3cdfd2f55067ccf523e77c6dbab6e5013399eee20785899d01"_ctv;
 
 struct MothershipLocalRecoveryRuntimeMember {
   uint128_t machineUUID = 0;
-  String linuxMachineID, beforeBootID, runtimeRoot, gatewayInventory;
+  String linuxMachineID, beforeBootID, runtimeRoot;
   bool installRequired = false;
 };
 template<typename S> static void serialize(S&& s, MothershipLocalRecoveryRuntimeMember& m) {
   s.value16b(m.machineUUID); s.text1b(m.linuxMachineID,64); s.text1b(m.beforeBootID,64);
-  s.text1b(m.runtimeRoot,4096); s.text1b(m.gatewayInventory,65536); s.value1b(m.installRequired);
+  s.text1b(m.runtimeRoot,4096);
+  // Retired per-member gateway inventory: always empty.
+  mothershipSerializeRetiredGatewayText(s,65536);
+  s.value1b(m.installRequired);
 }
 
 // Only immutable deployment intent belongs in the recovery cohort.  Runtime
@@ -649,26 +655,22 @@ struct MothershipLocalRecoveryRuntimeIntent {
   uint128_t upgradeOperationUUID = 0, predecessorRecoveryUUID = 0;
   String admissionSHA256, predecessorRecoverySHA256, bundlePath, targetContractSHA256;
   Vector<MothershipLocalRecoveryRuntimeMember> members;
-  Vector<CrossClusterMasqueGatewayAuthority> gateways;
 };
 template<typename S> static void serialize(S&& s, MothershipLocalRecoveryRuntimeIntent& r) {
   s.value16b(r.upgradeOperationUUID); s.value16b(r.predecessorRecoveryUUID);
   s.text1b(r.admissionSHA256,64); s.text1b(r.predecessorRecoverySHA256,64);
   s.text1b(r.bundlePath,4096); s.text1b(r.targetContractSHA256,64);
-  s.object(r.members); s.object(r.gateways);
-}
-struct MothershipLocalRecoveryGatewayProvenance {
-  String artifactSHA256, executableSHA256, provenanceSHA256;
-  uint64_t artifactBytes = 0, executableBytes = 0;
-};
-template<typename S> static void serialize(S&& s, MothershipLocalRecoveryGatewayProvenance& v) {
-  s.text1b(v.artifactSHA256,64); s.value8b(v.artifactBytes); s.text1b(v.executableSHA256,64);
-  s.value8b(v.executableBytes); s.text1b(v.provenanceSHA256,64);
+  s.object(r.members);
+  // Retired cross-cluster gateway authorities: always empty.
+  mothershipSerializeRetiredGatewayVector(s);
 }
 
 class MothershipLocalAuthorityRecoveryCohortRequest {
 public:
   static constexpr uint32_t version = 1;
+  // Version two bound one historical interrupted rollout of a cluster that
+  // hosted six cross-cluster gateways. It can no longer validate and is never
+  // admitted; the constant only fixes the serializer's runtime-slot boundary.
   static constexpr uint32_t interruptedUpgradeVersion = 2;
   static constexpr uint32_t admittedRuntimeUpgradeVersion = 3;
   // Version four is byte-compatible with version three, but binds one exact
@@ -690,7 +692,6 @@ public:
   MothershipLocalRecoveryRuntimeIntent runtime;
   MothershipLocalAdmittedRuntimeUpgradeIdentity admittedRuntime;
   Vector<MothershipLocalRecoveryPlanBinding> planBindings;
-  Vector<MothershipLocalRecoveryGatewayProvenance> gatewayProvenance;
 };
 template <typename S>
 static void serialize(S&& serializer, MothershipLocalAuthorityRecoveryCohortRequest& value)
@@ -705,104 +706,15 @@ static void serialize(S&& serializer, MothershipLocalAuthorityRecoveryCohortRequ
     serializer.object(value.admittedRuntime);
   if (value.protocolVersion >= MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimePlanBoundUpgradeVersion)
     serializer.object(value.planBindings);
-  // V6 appends the package-owner proof that maps every registered gateway
-  // artifact to the executable that must be observed in cgroups.
+  // V6 appended the retired gateway package provenance: always empty.
   if (value.protocolVersion == MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimePlanBoundSupersedingUpgradeVersion)
-    serializer.object(value.gatewayProvenance);
+    mothershipSerializeRetiredGatewayVector(serializer);
 }
 
 static inline bool mothershipLocalRecoveryPlanBoundProtocolVersion(uint32_t protocolVersion)
 {
   return protocolVersion == MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimePlanBoundUpgradeVersion ||
       protocolVersion == MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimePlanBoundSupersedingUpgradeVersion;
-}
-
-static inline bool mothershipLocalRecoveryGatewayProvenanceValid(
-    const MothershipLocalAuthorityRecoveryCohortRequest& request)
-{
-  if (request.protocolVersion != MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimePlanBoundSupersedingUpgradeVersion)
-    return request.gatewayProvenance.empty();
-  if (request.gatewayProvenance.empty()) return false;
-  for (uint32_t index=0; index<request.gatewayProvenance.size(); ++index) {
-    const auto& proof=request.gatewayProvenance[index]; uint32_t authorities=0;
-    if (!prodigyIsSHA256HexDigest(proof.artifactSHA256) || !proof.artifactBytes ||
-        !prodigyIsSHA256HexDigest(proof.executableSHA256) || !proof.executableBytes ||
-        !prodigyIsSHA256HexDigest(proof.provenanceSHA256) ||
-        (index && (std::memcmp(proof.artifactSHA256.data(), request.gatewayProvenance[index-1].artifactSHA256.data(), 64) < 0 ||
-                   (request.gatewayProvenance[index-1].artifactSHA256 == proof.artifactSHA256 &&
-                    request.gatewayProvenance[index-1].artifactBytes >= proof.artifactBytes)))) return false;
-    for (const auto& authority:request.runtime.gateways)
-      authorities += authority.artifactSHA256 == proof.artifactSHA256 && authority.artifactBytes == proof.artifactBytes;
-    if (!authorities) return false;
-  }
-  for (const auto& authority:request.runtime.gateways) {
-    uint32_t matches=0;
-    for (const auto& proof:request.gatewayProvenance)
-      matches += authority.artifactSHA256 == proof.artifactSHA256 && authority.artifactBytes == proof.artifactBytes;
-    if (matches != 1) return false;
-  }
-  return true;
-}
-
-// Protocol-two records outlive the one release-specific recovery that created
-// them.  Keep their durable shape independently valid so a later Mothership
-// can prove a completed historical cohort without reopening that old rollout.
-static inline bool mothershipLocalInterruptedRecoveryRuntimeIntentStructurallyValid(
-    const MothershipLocalAuthorityRecoveryCohortRequest& r)
-{
-  const auto& v = r.runtime;
-  if (r.clusterUUID == 0 || v.upgradeOperationUUID == 0 || v.predecessorRecoveryUUID == 0 ||
-      v.upgradeOperationUUID == v.predecessorRecoveryUUID ||
-      r.operationUUID == v.upgradeOperationUUID || r.operationUUID == v.predecessorRecoveryUUID ||
-      !mothershipPhysicalFaultDigestValid(v.admissionSHA256) ||
-      !mothershipPhysicalFaultDigestValid(v.predecessorRecoverySHA256) ||
-      !mothershipPhysicalFaultSafeAbsolutePath(v.bundlePath) ||
-      !mothershipPhysicalFaultDigestValid(v.targetContractSHA256) ||
-      v.members.size() != 3 || v.gateways.size() != 6 || r.executors.size() != 3 ||
-      !prodigyCrossClusterMasqueGatewayAuthoritiesValid(v.gateways,r.clusterUUID)) return false;
-  unsigned installs = 0;
-  for (uint32_t i=0;i<3;++i) {
-    const auto& m=v.members[i];
-    if (m.machineUUID==0 || m.machineUUID!=r.executors[i].machineUUID || m.linuxMachineID.size()!=32 ||
-        m.beforeBootID.size()!=36 ||
-        m.runtimeRoot!="/root/prodigy"_ctv || m.gatewayInventory.empty() || m.gatewayInventory.size()>65536 ||
-        m.installRequired!=(i!=0)) return false;
-    for (char c:m.linuxMachineID) if (!((c>='a' && c<='f') || (c>='0' && c<='9'))) return false;
-    installs += m.installRequired;
-    uint32_t gateways=0;
-    for (const auto& g:v.gateways) if (g.localMachineUUID==m.machineUUID) {
-      if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(g) ||
-          g.localClusterUUID!=r.clusterUUID || g.state!=CrossClusterMasqueGatewayState::active) return false;
-      ++gateways;
-    }
-    if (gateways!=2) return false;
-  }
-  return installs==2;
-}
-
-static inline bool mothershipLocalInterruptedRecoveryRuntimeIntentValid(
-    const MothershipLocalAuthorityRecoveryCohortRequest& r)
-{
-  if (!mothershipLocalInterruptedRecoveryRuntimeIntentStructurallyValid(r)) return false;
-  const auto& v = r.runtime;
-  if (r.clusterUUID != mothershipLocalInterruptedUpgradeClusterUUID() ||
-      v.upgradeOperationUUID != mothershipLocalInterruptedUpgradeOperationUUID() ||
-      v.predecessorRecoveryUUID != mothershipLocalInterruptedUpgradePredecessorUUID() ||
-      v.targetContractSHA256 != "9148f79b5ea66f6ff3d17831ddc487498181549bc77b547c427a9e35f8fa35ac"_ctv) return false;
-  const uint128_t expected[] = {
-    (uint128_t(0x0bf4487bf41a4eccULL)<<64)|0x9f3e5e316ff23a88ULL,
-    (uint128_t(0x88e88d94e0de497dULL)<<64)|0x9ef43113fd04909bULL,
-    (uint128_t(0xcbba7c68cf034a26ULL)<<64)|0xb1062449e8572b8aULL};
-  const char *linuxIDs[] = {"081d00c431314065990ff533082074f7", "cc8defd48fde42c8b304c77971e19a29",
-                           "0ef2a43f92fd48b8a04e3dd8e4eaf80d"};
-  for (uint32_t i=0;i<3;++i) {
-    const auto& member=v.members[i];
-    if (member.machineUUID!=expected[i] || member.linuxMachineID!=String(linuxIDs[i])) return false;
-    for (const auto& gateway:v.gateways) if (gateway.localMachineUUID==member.machineUUID &&
-        (gateway.artifactSHA256!="a31d6be8fd338c5d9056822ca4eb42dc7f5cee9a2a60a08672847b016a92f631"_ctv ||
-         gateway.artifactBytes!=4260945)) return false;
-  }
-  return true;
 }
 
 static inline bool mothershipLocalRecoveryWorkloadIdentityValid(
@@ -898,7 +810,6 @@ static inline bool mothershipLocalAdmittedRuntimeUpgradeIdentityValid(
       !mothershipPhysicalFaultSafeAbsolutePath(runtime.bundlePath) ||
       !mothershipPhysicalFaultDigestValid(runtime.targetContractSHA256) ||
       runtime.members.size() != 3 || request.executors.size() != 3 ||
-      !prodigyCrossClusterMasqueGatewayAuthoritiesValid(runtime.gateways, request.clusterUUID) ||
       !mothershipPhysicalFaultDigestValid(identity.sourceBundleSHA256) ||
       !mothershipPhysicalFaultDigestValid(identity.sourceContractSHA256) ||
       identity.sourceReleaseID.empty() || identity.sourceReleaseID.size() > 256 ||
@@ -923,73 +834,24 @@ static inline bool mothershipLocalAdmittedRuntimeUpgradeIdentityValid(
           (identity.workloads[index - 1].applicationID == workload.applicationID &&
            identity.workloads[index - 1].deploymentID >= workload.deploymentID)))) return false;
   }
-  if (planBound) for (uint32_t index = 0; index < runtime.gateways.size(); ++index) {
-    const auto& authority = runtime.gateways[index]; bool represented = false;
-    for (const auto& executor : request.executors) represented |= executor.machineUUID == authority.localMachineUUID;
-    if (!represented || authority.localClusterUUID != request.clusterUUID ||
-        authority.state != CrossClusterMasqueGatewayState::active ||
-        (index && (runtime.gateways[index - 1].pairUUID > authority.pairUUID ||
-                   (runtime.gateways[index - 1].pairUUID == authority.pairUUID &&
-                    runtime.gateways[index - 1].localMachineUUID >= authority.localMachineUUID)))) return false;
-  }
   for (uint32_t index = 0; index < runtime.members.size(); ++index) {
     const auto& member = runtime.members[index];
     if (member.machineUUID != request.executors[index].machineUUID || member.linuxMachineID.size() != 32 ||
         member.beforeBootID.size() != 36 || member.runtimeRoot != "/root/prodigy"_ctv ||
-        member.gatewayInventory.empty() || member.gatewayInventory.size() > 65536 || !member.installRequired) return false;
+        !member.installRequired) return false;
     for (char byte : member.linuxMachineID)
       if (!((byte >= 'a' && byte <= 'f') || (byte >= '0' && byte <= '9'))) return false;
-    uint32_t gateways = 0;
-    for (const auto& authority : runtime.gateways)
-      if (authority.localMachineUUID == member.machineUUID) {
-        if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority) ||
-            authority.localClusterUUID != request.clusterUUID ||
-            authority.state != CrossClusterMasqueGatewayState::active) return false;
-        ++gateways;
-      }
-    if (planBound ? (gateways < 1 || gateways > 2) : gateways != 2) return false;
   }
-  return (!planBound || mothershipLocalRecoveryPlanBindingsValid(request)) &&
-      mothershipLocalRecoveryGatewayProvenanceValid(request);
+  return !planBound || mothershipLocalRecoveryPlanBindingsValid(request);
 }
 
+// Versions three through six carry an admitted runtime intent. The retired
+// version two (one historical gateway-hosting rollout) is never valid.
 static inline bool mothershipLocalRecoveryRuntimeIntentValid(
     const MothershipLocalAuthorityRecoveryCohortRequest& request)
 {
-  return request.protocolVersion == MothershipLocalAuthorityRecoveryCohortRequest::interruptedUpgradeVersion ?
-      mothershipLocalInterruptedRecoveryRuntimeIntentValid(request) :
+  return request.protocolVersion >= MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimeUpgradeVersion &&
       mothershipLocalAdmittedRuntimeUpgradeIdentityValid(request);
-}
-
-// Version two admits only its frozen mixed source or completed uniform target.
-static inline bool mothershipLocalInterruptedRecoveryRuntimeReportValid(
-    const MothershipLocalAuthorityRecoveryCohortRequest& request,
-    const ClusterStatusReport& report, bool completed)
-{
-  if (!mothershipLocalRecoveryRuntimeIntentValid(request) || !report.hasTopology ||
-      report.topology.machines.size()!=3 || report.machineReports.size()!=3 || report.nMachines!=3 ||
-      report.nApplications!=0 || !report.applicationReports.empty()) return false;
-  unsigned masters=0;
-  for (const auto& member:request.runtime.members) {
-    unsigned matches=0;
-    String machine; machine.assignItoh(member.machineUUID);
-    for (const auto& observed:report.machineReports) {
-      if (observed.machineUUID!=machine) continue;
-      ++matches;
-      const bool target=completed || !member.installRequired;
-      if (!observed.isBrain || !observed.controlPlaneReachable || !observed.runtimeReady ||
-          observed.state!="healthy"_ctv || observed.decommissioning || observed.rebooting || observed.updatingOS ||
-          observed.hardwareFailure || observed.activeContainers || observed.reservedContainers ||
-          !observed.deploymentIDs.empty() || observed.updateStage!="idle"_ctv || !observed.stagedBundleSHA256.empty() ||
-          observed.runningProdigyVersion!=(target ? String("54"_ctv) : String("53"_ctv)) ||
-          observed.approvedBundleSHA256!=(target ? String(mothershipLocalInterruptedUpgradeTargetBundle) :
-                                                  String(mothershipLocalInterruptedUpgradeSourceBundle)) ||
-          (!completed && observed.currentMaster==member.installRequired)) return false;
-      masters+=observed.currentMaster;
-    }
-    if (matches!=1) return false;
-  }
-  return masters==1;
 }
 
 static inline bool mothershipLocalRecoveryWorkloadsMatch(
@@ -1200,8 +1062,7 @@ static inline bool mothershipLocalRecoveryRuntimeReportValid(
     const MothershipLocalAuthorityRecoveryCohortRequest& request,
     const ClusterStatusReport& report, bool completed)
 {
-  return request.protocolVersion == MothershipLocalAuthorityRecoveryCohortRequest::interruptedUpgradeVersion ?
-      mothershipLocalInterruptedRecoveryRuntimeReportValid(request, report, completed) :
+  return request.protocolVersion >= MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimeUpgradeVersion &&
       mothershipLocalAdmittedRuntimeUpgradeReportValid(request, report, completed);
 }
 
@@ -1218,7 +1079,6 @@ static inline bool mothershipLocalAuthorityRecoveryCohortEnvelopeValid(
 {
   if (failure) failure->clear();
   if ((value.protocolVersion != MothershipLocalAuthorityRecoveryCohortRequest::version &&
-       value.protocolVersion != MothershipLocalAuthorityRecoveryCohortRequest::interruptedUpgradeVersion &&
        value.protocolVersion != MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimeUpgradeVersion &&
        value.protocolVersion != MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimeSupersedingUpgradeVersion &&
        value.protocolVersion != MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimePlanBoundUpgradeVersion &&
@@ -1310,6 +1170,7 @@ template<typename S> static void serialize(S&& s, MothershipLocalRecoveryRuntime
 class MothershipLocalAuthorityRecoveryCohortRecord {
 public:
   static constexpr uint32_t version = 1;
+  // Retired with the request's version two; never admitted.
   static constexpr uint32_t interruptedUpgradeVersion = 2;
   static constexpr uint32_t admittedRuntimeUpgradeVersion = 3;
   static constexpr uint32_t admittedRuntimeSupersedingUpgradeVersion = 4;
@@ -1335,7 +1196,6 @@ static inline bool mothershipLocalAuthorityRecoveryCohortRecordValid(
 {
   if (failure) failure->clear();
   if ((value.protocolVersion != MothershipLocalAuthorityRecoveryCohortRecord::version &&
-       value.protocolVersion != MothershipLocalAuthorityRecoveryCohortRecord::interruptedUpgradeVersion &&
        value.protocolVersion != MothershipLocalAuthorityRecoveryCohortRecord::admittedRuntimeUpgradeVersion &&
        value.protocolVersion != MothershipLocalAuthorityRecoveryCohortRecord::admittedRuntimeSupersedingUpgradeVersion &&
        value.protocolVersion != MothershipLocalAuthorityRecoveryCohortRecord::admittedRuntimePlanBoundUpgradeVersion &&
@@ -1348,13 +1208,7 @@ static inline bool mothershipLocalAuthorityRecoveryCohortRecordValid(
     return false;
   }
   if (value.protocolVersion >= MothershipLocalAuthorityRecoveryCohortRecord::interruptedUpgradeVersion) {
-    const bool completedHistoricalV2 = value.protocolVersion ==
-        MothershipLocalAuthorityRecoveryCohortRecord::interruptedUpgradeVersion &&
-        value.phase == MothershipLocalAuthorityRecoveryPhase::recovered;
-    const bool runtimeValid = completedHistoricalV2 ?
-        mothershipLocalInterruptedRecoveryRuntimeIntentStructurallyValid(value.request) :
-        mothershipLocalRecoveryRuntimeIntentValid(value.request);
-    if (!runtimeValid) {
+    if (!mothershipLocalRecoveryRuntimeIntentValid(value.request)) {
       if (failure) failure->assign("local authority recovery record runtime intent is invalid"_ctv);
       return false;
     }
@@ -1454,13 +1308,6 @@ static inline bool mothershipLocalReleasedRuntimeRecoveryCanBeSuperseded(
         return reject("plan-bound superseding recovery changed predecessor plan or blob binding");
     }
   }
-  auto predecessorGateways = predecessor.request.runtime.gateways;
-  auto successorGateways = successor.runtime.gateways;
-  String predecessorGatewayBytes, successorGatewayBytes;
-  if (!BitseryEngine::serialize(predecessorGatewayBytes, predecessorGateways) ||
-      !BitseryEngine::serialize(successorGatewayBytes, successorGateways) ||
-      predecessorGatewayBytes != successorGatewayBytes)
-    return reject("superseding local runtime recovery changed gateway authority");
   for (uint32_t index = 0; index < 3; ++index) {
     const auto& oldExecutor = predecessor.request.executors[index];
     const auto& newExecutor = successor.executors[index];
@@ -1516,42 +1363,6 @@ static inline bool mothershipPhysicalFaultExactSerializedEqual(const T& left, co
   T leftCopy = left, rightCopy = right;
   BitseryEngine::serialize(leftBytes, leftCopy); BitseryEngine::serialize(rightBytes, rightCopy);
   return leftBytes == rightBytes;
-}
-
-enum class MothershipLocalRecoveryGatewayAuthorityDisposition : uint8_t {
-  changed = 0,
-  pendingQualification = 1,
-  qualified = 2
-};
-
-static inline MothershipLocalRecoveryGatewayAuthorityDisposition
-mothershipLocalRecoveryGatewayAuthorityDisposition(
-    uint128_t expectedClusterUUID,
-    const CrossClusterMasqueGatewayAuthority& expectedAuthority,
-    const ProdigyCrossClusterMasqueGatewayAuthorityResponse& response)
-{
-  // Qualification can briefly lag the authority projection after a reboot.
-  // The serialized authority remains the identity fence; the response's
-  // current generation is observation metadata and may advance independently.
-  if (!response.success || !response.found ||
-      response.localClusterUUID != expectedClusterUUID ||
-      !mothershipPhysicalFaultExactSerializedEqual(expectedAuthority, response.authority))
-    return MothershipLocalRecoveryGatewayAuthorityDisposition::changed;
-  return response.qualified ? MothershipLocalRecoveryGatewayAuthorityDisposition::qualified :
-                              MothershipLocalRecoveryGatewayAuthorityDisposition::pendingQualification;
-}
-
-// A recovery stage is complete only after its exact action was accepted for
-// every already-admitted local authority.  Keeping this small barrier owner
-// typed makes an interrupted recovery retry the same immutable inventory,
-// rather than allowing one failed scope to silently skip a later stage.
-template <typename Action>
-static inline bool mothershipRunLocalRecoveryGatewayStage(
-    const Vector<CrossClusterMasqueGatewayAuthority>& gateways, Action&& action)
-{
-  for (const CrossClusterMasqueGatewayAuthority& authority : gateways)
-    if (!action(authority)) return false;
-  return true;
 }
 
 static inline bool mothershipLocalVMMachineFaultReplayAdmissible(

@@ -29,4 +29,4 @@ Read the tag, slice, BGP enablement, and origin authorization with
 `mothership queryPublicIPv6FleetPool <cluster-name-or-uuid>`. A development
 site can hold a slice with BGP disabled. For production delivery, verify
 the site's active BGP registration, upstream acceptance, and reachability
-of its gateway before commissioning the cross-site service path.
+of its gateway before serving public traffic from the site.

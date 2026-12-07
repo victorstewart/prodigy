@@ -210,7 +210,6 @@ set(PRODIGY_DEPOFILES
    "${PRODIGY_DEPOFILES_DIR}/openssl.DepoFile"
    "${PRODIGY_DEPOFILES_DIR}/picotls.DepoFile"
    "${PRODIGY_DEPOFILES_DIR}/picoquic.DepoFile"
-   "${PRODIGY_DEPOFILES_DIR}/masque-tunnel.DepoFile"
    "${PRODIGY_DEPOFILES_DIR}/simdjson.DepoFile"
    "${PRODIGY_DEPOFILES_DIR}/snappy.DepoFile"
    "${PRODIGY_DEPOFILES_DIR}/static_type_info.DepoFile"
@@ -223,52 +222,12 @@ set(PRODIGY_DEPOFILES
 depos_depend(FILES ${PRODIGY_DEPOFILES})
 _depos_ensure_registry_ready()
 
-# Depos currently imports library targets only.  This executable is staged by
-# the masque-tunnel package and exposed here as an explicit path/IMPORTED
-# executable, rather than being represented as a Depos library target.
+# Depos currently imports library targets only.  Executables staged by Depos
+# packages (the pinned Rust toolchain) are resolved from the materialized
+# store path below rather than through a Depos library target.
 _depos_resolve_runtime(_prodigy_depos_executable PRODIGY_DEPOS_ROOT _prodigy_depos_local_mode _prodigy_depos_namespace)
 depos_default_variant(PRODIGY_DEPOS_VARIANT)
 _depos_internal_namespace(_prodigy_depos_store_namespace ${_prodigy_depos_local_mode})
-# Depos exports no executable target.  Its generated manifest is the
-# materialized package metadata, so use its exact package version rather than
-# duplicating the DepoFile VERSION here.
-set(_prodigy_masque_tunnel_depofile "${PRODIGY_DEPOFILES_DIR}/masque-tunnel.DepoFile")
-file(STRINGS "${_prodigy_masque_tunnel_depofile}" _prodigy_masque_tunnel_version_lines REGEX "^VERSION[ \t]+[^ \t\r\n]+$")
-list(LENGTH _prodigy_masque_tunnel_version_lines _prodigy_masque_tunnel_version_count)
-if (NOT _prodigy_masque_tunnel_version_count EQUAL 1)
-   message(FATAL_ERROR "${_prodigy_masque_tunnel_depofile} must declare exactly one VERSION.")
-endif()
-list(GET _prodigy_masque_tunnel_version_lines 0 _prodigy_masque_tunnel_version_line)
-string(REGEX REPLACE "^VERSION[ \t]+([^ \t\r\n]+)$" "\\1" _prodigy_masque_tunnel_version "${_prodigy_masque_tunnel_version_line}")
-set(_prodigy_masque_tunnel_manifest_namespace_suffix "")
-if (NOT "${_prodigy_depos_namespace}" STREQUAL "")
-   set(_prodigy_masque_tunnel_manifest_namespace_suffix
-      " NAMESPACE ${_prodigy_depos_namespace}")
-endif()
-file(STRINGS "${DEPOS_MANIFEST_FILE}" _prodigy_masque_tunnel_manifest_lines
-   REGEX "^depos_require\\(masque_tunnel( VERSION [^ )]+${_prodigy_masque_tunnel_manifest_namespace_suffix}|${_prodigy_masque_tunnel_manifest_namespace_suffix} VERSION [^ )]+)\\)$")
-list(LENGTH _prodigy_masque_tunnel_manifest_lines _prodigy_masque_tunnel_manifest_count)
-if (NOT _prodigy_masque_tunnel_manifest_count EQUAL 1)
-   message(FATAL_ERROR "${DEPOS_MANIFEST_FILE} must materialize exactly one masque_tunnel request for visible namespace '${_prodigy_depos_namespace}'.")
-endif()
-list(GET _prodigy_masque_tunnel_manifest_lines 0 _prodigy_masque_tunnel_manifest_line)
-string(REGEX MATCH " VERSION ([^ )]+)" _prodigy_masque_tunnel_manifest_version_token "${_prodigy_masque_tunnel_manifest_line}")
-set(_prodigy_masque_tunnel_materialized_version "${CMAKE_MATCH_1}")
-if (NOT _prodigy_masque_tunnel_materialized_version STREQUAL _prodigy_masque_tunnel_version)
-   message(FATAL_ERROR "${DEPOS_MANIFEST_FILE} materialized masque_tunnel ${_prodigy_masque_tunnel_materialized_version}, expected ${_prodigy_masque_tunnel_version} from ${_prodigy_masque_tunnel_depofile}.")
-endif()
-
-# This path is determined by the same materialized package metadata that
-# depos_depend produced.
-# Do not retain a cache entry: an earlier package version must not survive a
-# later configure and silently select an obsolete gateway binary.
-unset(PRODIGY_MASQUE_TUNNEL_BINARY CACHE)
-set(PRODIGY_MASQUE_TUNNEL_BINARY
-   "${PRODIGY_DEPOS_ROOT}/store/${PRODIGY_DEPOS_VARIANT}/masque_tunnel/${_prodigy_depos_store_namespace}/${_prodigy_masque_tunnel_version}/bin/masque-tunnel")
-if (NOT TARGET prodigy::masque_tunnel)
-   add_executable(prodigy::masque_tunnel IMPORTED GLOBAL)
-   set_target_properties(prodigy::masque_tunnel PROPERTIES IMPORTED_LOCATION "${PRODIGY_MASQUE_TUNNEL_BINARY}")
-endif()
 
 set(PRODIGY_SDK_ENABLE_TESTS OFF CACHE BOOL "Disable standalone SDK tests when embedding the SDK into the Prodigy dev build" FORCE)
 add_subdirectory("${PRODIGY_ROOT}/prodigy/sdk" "${CMAKE_BINARY_DIR}/sdk")
@@ -527,11 +486,11 @@ set(PRODIGY_PINGPONG_ISOLATION_DISCOMBOBUFILE "${CMAKE_BINARY_DIR}/prodigy-pingp
 set(PRODIGY_PINGPONG_ISOLATION_CONTAINER_ARTIFACT "${CMAKE_BINARY_DIR}/prodigy-pingpong-isolation.${PRODIGY_RESOLVED_TARGET_ARCH}.container.zst")
 set(PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_DISCOMBOBUFILE "${CMAKE_BINARY_DIR}/prodigy-mothership-tunnel-provider.DiscombobuFile")
 set(PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT "${CMAKE_BINARY_DIR}/prodigy-mothership-tunnel-provider.${PRODIGY_RESOLVED_TARGET_ARCH}.container.zst")
-set(PRODIGY_CROSS_CLUSTER_MASQUE_GATEWAY_DISCOMBOBUFILE "${CMAKE_BINARY_DIR}/prodigy-cross-cluster-masque-gateway.DiscombobuFile")
-set(PRODIGY_CROSS_CLUSTER_MASQUE_GATEWAY_ARTIFACT "${CMAKE_BINARY_DIR}/prodigy-cross-cluster-masque-gateway.${PRODIGY_RESOLVED_TARGET_ARCH}.container.zst")
-set(PRODIGY_MASQUE_GATEWAY_RUNTIME_BASE "" CACHE STRING "Pinned Discombobulator FROM source for a non-x86_64 MASQUE gateway runtime")
+# The ping-pong probe is dynamically linked, so its app artifact layers it on a
+# digest-pinned runtime base that supplies the loader and shared libraries.
+set(PRODIGY_TEST_APP_RUNTIME_BASE "" CACHE STRING "Pinned Discombobulator FROM source for a non-x86_64 ping-pong test app runtime")
 if (PRODIGY_RESOLVED_TARGET_ARCH STREQUAL "x86_64")
-   set(PRODIGY_MASQUE_GATEWAY_RUNTIME_BASE "remote dockerhub library/archlinux@sha256:5b0bb8064e4fcb1b2092fdee45e959c3c2d18dc7fb986a046aaddaae4d731993 for x86_64")
+   set(PRODIGY_TEST_APP_RUNTIME_BASE "remote dockerhub library/archlinux@sha256:5b0bb8064e4fcb1b2092fdee45e959c3c2d18dc7fb986a046aaddaae4d731993 for x86_64")
 endif()
 set(PRODIGY_PINGPONG_UNREADY_DISCOMBOBUFILE "${CMAKE_BINARY_DIR}/prodigy-pingpong-unready.DiscombobuFile")
 set(PRODIGY_PINGPONG_UNREADY_CONTAINER_ARTIFACT "${CMAKE_BINARY_DIR}/prodigy-pingpong-unready.${PRODIGY_RESOLVED_TARGET_ARCH}.container.zst")
@@ -568,11 +527,6 @@ configure_file(
 configure_file(
    "${CMAKE_CURRENT_SOURCE_DIR}/tests/mothership_tunnel_provider.DiscombobuFile.in"
    "${PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_DISCOMBOBUFILE}"
-   @ONLY
-)
-configure_file(
-   "${CMAKE_CURRENT_SOURCE_DIR}/tests/cross_cluster_masque_gateway.DiscombobuFile.in"
-   "${PRODIGY_CROSS_CLUSTER_MASQUE_GATEWAY_DISCOMBOBUFILE}"
    @ONLY
 )
 set(PRODIGY_PINGPONG_PROBE_BINARY prodigy_pingpong_container_unready)
@@ -1126,7 +1080,6 @@ target_compile_definitions(prodigy_brain_replication_credentials_unit PUBLIC
    PRODIGY_DEBUG=1
    PRODIGY_TEST_APP_ARTIFACT="${PRODIGY_PINGPONG_CONTAINER_ARTIFACT}"
    PRODIGY_TEST_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT="${PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT}"
-   PRODIGY_TEST_CROSS_CLUSTER_MASQUE_GATEWAY_ARTIFACT="${PRODIGY_CROSS_CLUSTER_MASQUE_GATEWAY_ARTIFACT}"
    PRODIGY_TEST_CLUSTER_BOUNDARY_CHECKER="${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_test_cluster.sh"
    PRODIGY_TEST_UPGRADE_BUNDLE="${PRODIGY_BUNDLE_OUTPUT}"
 )
@@ -1494,6 +1447,14 @@ add_custom_target(prodigy_g6_byo_probe_container_artifact DEPENDS "${PRODIGY_G6_
 
 add_custom_command(
    OUTPUT "${PRODIGY_PINGPONG_CONTAINER_ARTIFACT}"
+   COMMAND "${CMAKE_COMMAND}"
+           "-DPRODIGY_TEST_APP_RUNTIME_BASE=${PRODIGY_TEST_APP_RUNTIME_BASE}"
+           "-DPRODIGY_RESOLVED_TARGET_ARCH=${PRODIGY_RESOLVED_TARGET_ARCH}"
+           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_test_app_runtime_base.cmake"
+   COMMAND "${CMAKE_COMMAND}" -E env
+           CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
+           cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
+           remote add dockerhub docker.io
    COMMAND "${CMAKE_COMMAND}" -E env
            CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
            cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
@@ -1508,16 +1469,26 @@ add_custom_command(
            container_ingress_router
            "${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong.DiscombobuFile.in"
            "${PRODIGY_PINGPONG_DISCOMBOBUFILE}"
+           "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_test_app_runtime_base.cmake"
            "${DISCOMBOBULATOR_MANIFEST}"
            "${DISCOMBOBULATOR_CARGO_LOCK}"
            ${DISCOMBOBULATOR_SOURCE_FILES}
    COMMENT "Building Prodigy ping-pong app container"
+   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
    VERBATIM
 )
 add_custom_target(prodigy_pingpong_container_artifact ALL DEPENDS "${PRODIGY_PINGPONG_CONTAINER_ARTIFACT}")
 
 add_custom_command(
    OUTPUT "${PRODIGY_PINGPONG_ISOLATION_CONTAINER_ARTIFACT}"
+   COMMAND "${CMAKE_COMMAND}"
+           "-DPRODIGY_TEST_APP_RUNTIME_BASE=${PRODIGY_TEST_APP_RUNTIME_BASE}"
+           "-DPRODIGY_RESOLVED_TARGET_ARCH=${PRODIGY_RESOLVED_TARGET_ARCH}"
+           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_test_app_runtime_base.cmake"
+   COMMAND "${CMAKE_COMMAND}" -E env
+           CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
+           cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
+           remote add dockerhub docker.io
    COMMAND "${CMAKE_COMMAND}" -E env
            CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
            cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
@@ -1532,10 +1503,12 @@ add_custom_command(
            container_ingress_router
            "${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong.DiscombobuFile.in"
            "${PRODIGY_PINGPONG_ISOLATION_DISCOMBOBUFILE}"
+           "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_test_app_runtime_base.cmake"
            "${DISCOMBOBULATOR_MANIFEST}"
            "${DISCOMBOBULATOR_CARGO_LOCK}"
            ${DISCOMBOBULATOR_SOURCE_FILES}
    COMMENT "Building Prodigy runtime-isolation ping-pong app container"
+   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
    VERBATIM
 )
 add_custom_target(prodigy_pingpong_isolation_container_artifact ALL DEPENDS "${PRODIGY_PINGPONG_ISOLATION_CONTAINER_ARTIFACT}")
@@ -1562,38 +1535,15 @@ add_custom_command(
 add_custom_target(prodigy_mothership_tunnel_provider_artifact DEPENDS "${PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT}")
 
 add_custom_command(
-   OUTPUT "${PRODIGY_CROSS_CLUSTER_MASQUE_GATEWAY_ARTIFACT}"
+   OUTPUT "${PRODIGY_PINGPONG_UNREADY_CONTAINER_ARTIFACT}"
    COMMAND "${CMAKE_COMMAND}"
-           "-DPRODIGY_MASQUE_GATEWAY_RUNTIME_BASE=${PRODIGY_MASQUE_GATEWAY_RUNTIME_BASE}"
+           "-DPRODIGY_TEST_APP_RUNTIME_BASE=${PRODIGY_TEST_APP_RUNTIME_BASE}"
            "-DPRODIGY_RESOLVED_TARGET_ARCH=${PRODIGY_RESOLVED_TARGET_ARCH}"
-           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_masque_gateway_runtime_base.cmake"
+           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_test_app_runtime_base.cmake"
    COMMAND "${CMAKE_COMMAND}" -E env
            CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
            cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
            remote add dockerhub docker.io
-   COMMAND "${CMAKE_COMMAND}" -E env
-           CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
-           cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
-           build
-           --file "${PRODIGY_CROSS_CLUSTER_MASQUE_GATEWAY_DISCOMBOBUFILE}"
-           --context "gateway=$<TARGET_FILE_DIR:prodigy::masque_tunnel>"
-           --output "${PRODIGY_CROSS_CLUSTER_MASQUE_GATEWAY_ARTIFACT}"
-           --kind cross-cluster-masque-gateway
-   DEPENDS "${PRODIGY_MASQUE_TUNNEL_BINARY}"
-           "${CMAKE_CURRENT_SOURCE_DIR}/tests/cross_cluster_masque_gateway.DiscombobuFile.in"
-           "${PRODIGY_CROSS_CLUSTER_MASQUE_GATEWAY_DISCOMBOBUFILE}"
-           "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_masque_gateway_runtime_base.cmake"
-           "${DISCOMBOBULATOR_MANIFEST}"
-           "${DISCOMBOBULATOR_CARGO_LOCK}"
-           ${DISCOMBOBULATOR_SOURCE_FILES}
-   COMMENT "Building Prodigy cross-cluster MASQUE gateway system container"
-   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
-   VERBATIM
-)
-add_custom_target(prodigy_cross_cluster_masque_gateway_artifact DEPENDS "${PRODIGY_CROSS_CLUSTER_MASQUE_GATEWAY_ARTIFACT}")
-
-add_custom_command(
-   OUTPUT "${PRODIGY_PINGPONG_UNREADY_CONTAINER_ARTIFACT}"
    COMMAND "${CMAKE_COMMAND}" -E env
            CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
            cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
@@ -1608,10 +1558,12 @@ add_custom_command(
            container_ingress_router
            "${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong.DiscombobuFile.in"
            "${PRODIGY_PINGPONG_UNREADY_DISCOMBOBUFILE}"
+           "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_test_app_runtime_base.cmake"
            "${DISCOMBOBULATOR_MANIFEST}"
            "${DISCOMBOBULATOR_CARGO_LOCK}"
            ${DISCOMBOBULATOR_SOURCE_FILES}
    COMMENT "Building Prodigy deliberately-unready ping-pong app container"
+   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
    VERBATIM
 )
 add_custom_target(prodigy_pingpong_unready_container_artifact ALL DEPENDS "${PRODIGY_PINGPONG_UNREADY_CONTAINER_ARTIFACT}")
@@ -2350,10 +2302,6 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_host_ingress_overlay_contract.cmake
    )
    add_test(
-      NAME prodigy_masque_gateway_injection_contract
-      COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_masque_gateway_injection_contract.cmake
-   )
-   add_test(
       NAME prodigy_container_overlay_sync_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_container_overlay_sync_unit
    )
@@ -2404,9 +2352,6 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_dependency_materialization_contract
       COMMAND ${CMAKE_COMMAND}
               -DPRODIGY_ROOT=${PRODIGY_ROOT}
-              -DPRODIGY_DEPOS_MANIFEST_FILE=${DEPOS_MANIFEST_FILE}
-              -DPRODIGY_DEPOS_MANIFEST_VISIBLE_NAMESPACE=${_prodigy_depos_namespace}
-              -DPRODIGY_MASQUE_TUNNEL_VERSION=${_prodigy_masque_tunnel_version}
               -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_dependency_materialization_contract.cmake
    )
    add_test(
@@ -2495,11 +2440,6 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=machine-schema-persistence ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    add_test(NAME prodigy_routable_fleet_mothership_authorization
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=routable-fleet-mothership ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
-   add_test(NAME prodigy_cross_cluster_masque_gateway_lifecycle
-      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=cross-cluster-masque-gateway-lifecycle ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
-   add_test(NAME prodigy_cross_cluster_masque_gateway_reconcile
-      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=cross-cluster-masque-gateway-reconcile ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
-   set_tests_properties(prodigy_cross_cluster_masque_gateway_reconcile PROPERTIES LABELS "guest;integration")
    add_test(
       NAME prodigy_async_persistence_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_async_persistence_unit
@@ -2935,9 +2875,6 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=upgrade-admission-inventory
               $<TARGET_FILE:prodigy_brain_replication_credentials_unit>)
    set_tests_properties(prodigy_upgrade_admission_inventory_owner_unit PROPERTIES TIMEOUT 30)
-   add_executable(truth_placement_selector_unit tests/truth_placement_selector_unit.cpp)
-   target_include_directories(truth_placement_selector_unit PRIVATE "${PRODIGY_ROOT}")
-   add_test(NAME truth_placement_selector_unit COMMAND truth_placement_selector_unit)
    add_test(NAME prodigy_transport_credential_authority_unit
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_TRANSPORT_CREDENTIALS_ONLY=1
               $<TARGET_FILE:prodigy_brain_replication_credentials_unit>)

@@ -2146,16 +2146,6 @@ public:
   explicit ProdigyNeuron(ProdigyHostControlNetwork& hostControlNetwork)
       : hostControlNetwork(hostControlNetwork)
   {
-    if (persistentLocalBrainState.clusterPairControlProjection.protocolVersion != 0)
-    {
-      if (!prodigyLocalClusterPairControlProjectionValid(persistentLocalBrainState.clusterPairControlProjection, true) ||
-          !installClusterPairControlProjection(persistentLocalBrainState.clusterPairControlProjection))
-      {
-        std::fprintf(stderr, "prodigy startup rejected persisted cluster pair control projection\n");
-        _exit(EXIT_FAILURE);
-      }
-      clusterPairControlProjection = persistentLocalBrainState.clusterPairControlProjection;
-    }
     if (!refreshDurableControlTransportCredentials())
     {
       std::fprintf(stderr, "prodigy startup rejected local Neuron transport enrollment\n");
@@ -2240,23 +2230,6 @@ public:
         [projection](auto& latest, String&) {
           ProdigyTransportCredentialBootstrap resultingNeuron;
           return prodigyApplyLocalTransportCredentialPeerProjection(latest, projection, resultingNeuron);
-        },
-        [completion = std::move(completion)](auto&& result) mutable {
-          if (completion) completion(result.durable);
-        });
-  }
-
-  bool persistClusterPairControlProjection(
-      const ProdigyLocalClusterPairControlProjection& projection, uint128_t peerUUID,
-      std::function<void(bool)> completion) override
-  {
-    if (!ensurePersistentWriter()) return false;
-    return persistentWriter->submitLocalBrainMutation(persistentLocalBrainState,
-        [projection, peerUUID](auto& latest, String&) {
-          ProdigyTransportCredentialBootstrap localNeuron = {};
-          return prodigyBuildLocalNeuronTransportCredentialBootstrap(latest, localNeuron) &&
-              localNeuron.currentlyAuthorizes(peerUUID, ProdigyTransportCredentialNodeRole::brain) &&
-              prodigyApplyLocalClusterPairControlProjection(latest, projection);
         },
         [completion = std::move(completion)](auto&& result) mutable {
           if (completion) completion(result.durable);

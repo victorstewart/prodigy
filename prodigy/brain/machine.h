@@ -104,20 +104,6 @@ public:
   String transportPeerProjectionFingerprint;
   String transportPeerProjectionAcknowledgedFingerprint;
 
-  bool clusterPairProjectionCapable = false;
-  uint8_t clusterPairProjectionVersion = 0;
-  uint128_t clusterPairProjectionNonce = 0;
-  uint64_t clusterPairProjectionGeneration = 0;
-  int64_t clusterPairProjectionSentAtMs = 0;
-  String clusterPairProjectionFingerprint;
-  String clusterPairProjectionAcknowledgedFingerprint;
-
-  // Advertised during registration. Discovery records are accepted only from
-  // a current control-stream incarnation that explicitly supports their
-  // bounded, root-free carrier format.
-  bool cousinDiscoveryCapable = false;
-  uint8_t cousinDiscoveryVersion = 0;
-
   void reset(void) override
   {
     ProdigyArtifactStream::reset();
@@ -134,15 +120,6 @@ public:
     transportPeerProjectionSentAtMs = 0;
     transportPeerProjectionFingerprint.clear();
     transportPeerProjectionAcknowledgedFingerprint.clear();
-    clusterPairProjectionCapable = false;
-    clusterPairProjectionVersion = 0;
-    clusterPairProjectionNonce = 0;
-    clusterPairProjectionGeneration = 0;
-    clusterPairProjectionSentAtMs = 0;
-    clusterPairProjectionFingerprint.clear();
-    clusterPairProjectionAcknowledgedFingerprint.clear();
-    cousinDiscoveryCapable = false;
-    cousinDiscoveryVersion = 0;
     verifiedInstalledBundleSHA256.clear();
     verifiedInstalledBundleIOGeneration = 0;
     verifiedInstalledBundleAuthorityEpoch = 0;
@@ -332,10 +309,9 @@ public:
   bytell_hash_subvector<uint64_t, ContainerView *> containersByDeploymentID;
 
   // Machine-local networking addresses containers by an 8-bit fragment.
-  // 0 is invalid; 252/253 are the two per-host cross-site gateways and 254 is
-  // the Mothership provider.  Ordinary applications may use exactly 252
-  // container fragments (1..251 and 255).
-  constexpr static uint32_t maxSchedulableContainers = 252u;
+  // 0 is invalid and 254 is the Mothership provider.  Ordinary applications
+  // may use exactly 254 container fragments (1..253 and 255).
+  constexpr static uint32_t maxSchedulableContainers = 254u;
 
   uint32_t indexedContainerCount(void)
   {
@@ -487,59 +463,28 @@ public:
   uint64_t switchboardStateSyncIOGeneration = 0;
   bytell_hash_set<uint32_t> usedContainerFragments;
 
-  bool containerFragmentAvailable(uint8_t fragment,
-      const Vector<GlobalSingleWriterMembershipProjection>& memberships = {}, uint128_t localClusterUUID = 0,
-      uint64_t deploymentID = 0, uint128_t containerUUID = 0,
-      const std::bitset<256>& reserved = {}) const
+  bool containerFragmentAvailable(uint8_t fragment, const std::bitset<256>& reserved = {}) const
   {
-    if (fragment == 0 || prodigyCrossClusterMasqueGatewayRuntimeFragmentValid(fragment) ||
-        fragment == prodigyMothershipTunnelProviderRuntimeFragment || usedContainerFragments.contains(fragment) ||
-        reserved.test(fragment)) return false;
-    // Consult the current authority directly. Physical inventory release must
-    // not erase an unlaunched or recovering member's durable reservation.
-    for (const auto& group : memberships) for (const auto& member : group.members) {
-      const auto* address = member.privateIPv6.v6;
-      if (member.clusterUUID == localClusterUUID && address[12] == uint8_t(this->fragment >> 16) &&
-          address[13] == uint8_t(this->fragment >> 8) && address[14] == uint8_t(this->fragment) && address[15] == fragment &&
-          (group.deploymentID != deploymentID || member.containerUUID != containerUUID)) return false;
-    }
-    return true;
+    return fragment != 0 && fragment != prodigyMothershipTunnelProviderRuntimeFragment &&
+        !usedContainerFragments.contains(fragment) && !reserved.test(fragment);
   }
 
-  uint8_t selectContainerFragment(const Vector<GlobalSingleWriterMembershipProjection>& memberships,
-                                  uint128_t localClusterUUID, const std::bitset<256>& reserved) const
+  uint8_t selectContainerFragment(const std::bitset<256>& reserved = {}) const
   {
     uint8_t fragment = Random::generateNumberWithNBits<8, uint8_t>();
     for (uint32_t checked = 0; checked < 256; ++checked, ++fragment)
     {
-      if (containerFragmentAvailable(fragment, memberships, localClusterUUID, 0, 0, reserved)) return fragment;
+      if (containerFragmentAvailable(fragment, reserved)) return fragment;
     }
 
     return 0;
   }
 
-  uint8_t getContainerFragment(const Vector<GlobalSingleWriterMembershipProjection>& memberships = {},
-                               uint128_t localClusterUUID = 0, const std::bitset<256>& reserved = {})
+  uint8_t getContainerFragment(const std::bitset<256>& reserved = {})
   {
-    const uint8_t fragment = selectContainerFragment(memberships, localClusterUUID, reserved);
+    const uint8_t fragment = selectContainerFragment(reserved);
     if (fragment) usedContainerFragments.insert(fragment);
     return fragment;
-  }
-
-  // A durable placement may carry an already allocated mesh endpoint.  Claim
-  // its final fragment through the same allocator used by ordinary launches;
-  // never manufacture a parallel address allocation path.
-  bool claimContainerFragment(uint8_t fragment,
-      const Vector<GlobalSingleWriterMembershipProjection>& memberships = {}, uint128_t localClusterUUID = 0,
-      uint64_t deploymentID = 0, uint128_t containerUUID = 0,
-      const std::bitset<256>& reserved = {})
-  {
-    if (containerFragmentAvailable(fragment,memberships,localClusterUUID,deploymentID,containerUUID,reserved) == false)
-    {
-      return false;
-    }
-    usedContainerFragments.insert(fragment);
-    return true;
   }
 
   void relinquishContainerFragment(uint8_t fragment)

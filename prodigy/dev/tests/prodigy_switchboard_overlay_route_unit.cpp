@@ -3,15 +3,13 @@
 
 #include <switchboard/common/local_container_subnet.h>
 #include <switchboard/overlay.route.h>
-#include <switchboard/common/gateway.injection.h>
 #include <switchboard/whitehole.route.h>
 
 #include <arpa/inet.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <linux/icmpv6.h>
-#include <linux/ipv6.h>
+#include <netinet/tcp.h>
 #include <netinet/udp.h>
 
 class TestSuite {
@@ -112,155 +110,9 @@ int main(void)
   const uint8_t zeroMAC[6] = {};
   suite.expect(std::memcmp(value6.next_hop_mac, zeroMAC, sizeof(zeroMAC)) == 0, "switchboard_overlay_route_value_ipv6_gateway_mac_unbound");
 
-  SwitchboardOverlayMachineRoute gatewayInjection = route6;
-  gatewayInjection.localContainerRedirectFragment = SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST;
-  switchboard_overlay_machine_route injectedValue = {};
-  uint8_t redirectFragment = 0;
-  suite.expect(switchboardBuildOverlayMachineRouteValue(gatewayInjection, injectedValue) &&
-                    injectedValue.use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT &&
-                    switchboardOverlayMachineRouteLocalContainerRedirect(injectedValue, redirectFragment) &&
-                    redirectFragment == SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST,
-                "switchboard_overlay_route_value_marks_reserved_gateway_fragment_for_local_redirect");
-  gatewayInjection.localContainerRedirectFragment = 17;
-  suite.expect(!switchboardBuildOverlayMachineRouteValue(gatewayInjection, injectedValue),
-                "switchboard_overlay_route_value_rejects_non_gateway_local_redirect_fragment");
-  suite.expect(switchboardBuildOverlayMachineRouteValue(route6, injectedValue) &&
-                    injectedValue.use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC,
+  suite.expect(switchboardBuildOverlayMachineRouteValue(route6, value6) &&
+                    value6.use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC,
                 "switchboard_overlay_route_value_keeps_ordinary_gateway_route_unchanged");
-
-  local_container_subnet6 gatewaySubnet = {};
-  gatewaySubnet.dpfx = 1; gatewaySubnet.mpfx[0] = 2; gatewaySubnet.mpfx[1] = 3; gatewaySubnet.mpfx[2] = 4;
-  uint8_t injectionSource[16] = {};
-  uint8_t injectionDestination[16] = {};
-  std::memcpy(injectionSource, container_network_subnet6.value, sizeof(container_network_subnet6.value));
-  std::memcpy(injectionDestination, container_network_subnet6.value, sizeof(container_network_subnet6.value));
-  std::memcpy(injectionSource + 11, &gatewaySubnet, sizeof(gatewaySubnet));
-  std::memcpy(injectionDestination + 11, &gatewaySubnet, sizeof(gatewaySubnet));
-  injectionDestination[15] = SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST;
-  suite.expect(switchboardMasqueGatewayInjectionOuterValid(SWITCHBOARD_MASQUE_GATEWAY_INJECTION_SKB_MARK,
-                    SWITCHBOARD_IP_PROTOCOL_IPV6, injectionSource, injectionDestination, &gatewaySubnet),
-                "switchboard_gateway_injection_marker_accepts_exact_reserved_gateway_outer_packet");
-  suite.expect(!switchboardMasqueGatewayInjectionOuterValid(0, SWITCHBOARD_IP_PROTOCOL_IPV6,
-                    injectionSource, injectionDestination, &gatewaySubnet) &&
-                    !switchboardMasqueGatewayInjectionOuterValid(SWITCHBOARD_MASQUE_GATEWAY_INJECTION_SKB_MARK,
-                    SWITCHBOARD_IP_PROTOCOL_IPV6, injectionSource, injectionDestination, nullptr),
-                "switchboard_gateway_injection_marker_rejects_missing_marker_or_gateway_boundary");
-  injectionDestination[15] = 17;
-  suite.expect(!switchboardMasqueGatewayInjectionOuterValid(SWITCHBOARD_MASQUE_GATEWAY_INJECTION_SKB_MARK,
-                    SWITCHBOARD_IP_PROTOCOL_IPV6, injectionSource, injectionDestination, &gatewaySubnet) &&
-                    !switchboardMasqueGatewayRedirectPermitted(SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT,
-                    SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST, false),
-                "switchboard_gateway_injection_rejects_non_gateway_container_and_missing_boundary_map");
-
-  uint8_t remoteTransitSource[16] = {};
-  uint8_t localTransitDifferentMachine[16] = {};
-  uint8_t localTransitSameMachine[16] = {};
-  std::memcpy(remoteTransitSource, container_network_subnet6.value, sizeof(remoteTransitSource));
-  std::memcpy(localTransitDifferentMachine, container_network_subnet6.value, sizeof(localTransitDifferentMachine));
-  std::memcpy(localTransitSameMachine, container_network_subnet6.value, sizeof(localTransitSameMachine));
-  remoteTransitSource[11] = 2; remoteTransitSource[12] = 0x16; remoteTransitSource[13] = 0x25; remoteTransitSource[14] = 0x5b; remoteTransitSource[15] = 0x66;
-  localTransitDifferentMachine[11] = gatewaySubnet.dpfx; localTransitDifferentMachine[12] = 0x17; localTransitDifferentMachine[13] = 0x39; localTransitDifferentMachine[14] = 0x2c; localTransitDifferentMachine[15] = 0x67;
-  localTransitSameMachine[11] = gatewaySubnet.dpfx; localTransitSameMachine[12] = gatewaySubnet.mpfx[0]; localTransitSameMachine[13] = gatewaySubnet.mpfx[1]; localTransitSameMachine[14] = gatewaySubnet.mpfx[2]; localTransitSameMachine[15] = 0x68;
-  switchboard_overlay_machine_route transitRoute = {};
-  transitRoute.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
-  transitRoute.use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT;
-  transitRoute.next_hop_mac[0] = SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST;
-  suite.expect(switchboardContainerIPv6TargetsLocalMachine(localTransitSameMachine, &gatewaySubnet) &&
-                    !switchboardContainerIPv6TargetsLocalMachine(localTransitDifferentMachine, &gatewaySubnet),
-               "switchboard_masque_gateway_transit_preserves_same_machine_fast_path_and_remote_machine_overlay_path");
-  suite.expect(switchboardMasqueGatewayRemoteTransitPermitted(CONTAINER_NETWORK_DESTINATION_ALLOWLIST, &gatewaySubnet,
-                    SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST, remoteTransitSource, localTransitDifferentMachine, true, &transitRoute) &&
-                    switchboardMasqueGatewayRemoteTransitPermitted(CONTAINER_NETWORK_DESTINATION_ALLOWLIST, &gatewaySubnet,
-                    SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST, remoteTransitSource, localTransitSameMachine, true, &transitRoute),
-               "switchboard_masque_gateway_transit_accepts_selected_remote_site_to_local_dc_across_or_within_machine");
-  auto wrongTransitRoute = transitRoute;
-  wrongTransitRoute.next_hop_mac[0] = SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_SECOND;
-  auto directTransitRoute = transitRoute;
-  directTransitRoute.use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_DIRECT_MAC;
-  uint8_t localTransitSource[16] = {}; std::memcpy(localTransitSource, localTransitSameMachine, sizeof(localTransitSource));
-  uint8_t remoteTransitDestination[16] = {}; std::memcpy(remoteTransitDestination, remoteTransitSource, sizeof(remoteTransitDestination));
-  remoteTransitDestination[11] = 2; remoteTransitDestination[15] = 0x69;
-  uint8_t gatewayTransitSource[16] = {}; std::memcpy(gatewayTransitSource, remoteTransitSource, sizeof(gatewayTransitSource));
-  gatewayTransitSource[15] = SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST;
-  uint8_t gatewayTransitDestination[16] = {}; std::memcpy(gatewayTransitDestination, localTransitSameMachine, sizeof(gatewayTransitDestination));
-  gatewayTransitDestination[15] = SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_SECOND;
-  suite.expect(!switchboardMasqueGatewayRemoteTransitPermitted(CONTAINER_NETWORK_DESTINATION_ALLOWLIST, &gatewaySubnet,
-                    SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST, remoteTransitSource, localTransitDifferentMachine, true, nullptr) &&
-                    !switchboardMasqueGatewayRemoteTransitPermitted(CONTAINER_NETWORK_DESTINATION_ALLOWLIST, &gatewaySubnet,
-                    SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST, remoteTransitSource, localTransitDifferentMachine, true, &wrongTransitRoute) &&
-                    !switchboardMasqueGatewayRemoteTransitPermitted(CONTAINER_NETWORK_DESTINATION_ALLOWLIST, &gatewaySubnet,
-                    SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST, remoteTransitSource, localTransitDifferentMachine, true, &directTransitRoute) &&
-                    !switchboardMasqueGatewayRemoteTransitPermitted(CONTAINER_NETWORK_DENY, &gatewaySubnet,
-                    SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST, remoteTransitSource, localTransitDifferentMachine, true, &transitRoute) &&
-                    !switchboardMasqueGatewayRemoteTransitPermitted(CONTAINER_NETWORK_DESTINATION_ALLOWLIST, &gatewaySubnet,
-                    SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST, localTransitSource, localTransitDifferentMachine, true, &transitRoute) &&
-                    !switchboardMasqueGatewayRemoteTransitPermitted(CONTAINER_NETWORK_DESTINATION_ALLOWLIST, &gatewaySubnet,
-                    SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST, remoteTransitSource, remoteTransitDestination, true, &transitRoute) &&
-                    !switchboardMasqueGatewayRemoteTransitPermitted(CONTAINER_NETWORK_DESTINATION_ALLOWLIST, &gatewaySubnet,
-                    SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST, gatewayTransitSource, localTransitDifferentMachine, true, &transitRoute) &&
-                    !switchboardMasqueGatewayRemoteTransitPermitted(CONTAINER_NETWORK_DESTINATION_ALLOWLIST, &gatewaySubnet,
-                    SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST, remoteTransitSource, gatewayTransitDestination, true, &transitRoute) &&
-                    !switchboardMasqueGatewayRemoteTransitPermitted(CONTAINER_NETWORK_DESTINATION_ALLOWLIST, &gatewaySubnet,
-                    SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST, remoteTransitSource, localTransitDifferentMachine, false, &transitRoute),
-               "switchboard_masque_gateway_transit_rejects_wrong_route_direction_endpoint_or_effective_policy");
-
-  struct {
-    ipv6hdr outer;
-    icmp6hdr icmp;
-    ipv6hdr quoted;
-    tcphdr quotedTCP;
-  } ptb = {};
-  ptb.outer.nexthdr = IPPROTO_ICMPV6;
-  ptb.icmp.icmp6_type = ICMPV6_PKT_TOOBIG;
-  ptb.quoted.nexthdr = IPPROTO_TCP;
-  auto setNetwork16 = [](void *target, uint16_t value) {
-    auto *bytes = static_cast<uint8_t *>(target);
-    bytes[0] = uint8_t(value >> 8); bytes[1] = uint8_t(value);
-  };
-  auto setNetwork32 = [](void *target, uint32_t value) {
-    auto *bytes = static_cast<uint8_t *>(target);
-    bytes[0] = uint8_t(value >> 24); bytes[1] = uint8_t(value >> 16);
-    bytes[2] = uint8_t(value >> 8); bytes[3] = uint8_t(value);
-  };
-  setNetwork32(&ptb.icmp.icmp6_mtu, 1280);
-  setNetwork16(&ptb.quoted.payload_len, 1408); // quoted original is 1448 bytes.
-  uint8_t localGatewaySource[16] = {};
-  std::memcpy(localGatewaySource, localTransitSameMachine, sizeof(localGatewaySource));
-  localGatewaySource[15] = SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST;
-  std::memcpy(ptb.outer.saddr.s6_addr, localGatewaySource, sizeof(ptb.outer.saddr.s6_addr));
-  std::memcpy(ptb.outer.daddr.s6_addr, localTransitDifferentMachine, sizeof(ptb.outer.daddr.s6_addr));
-  std::memcpy(ptb.quoted.saddr.s6_addr, localTransitDifferentMachine, sizeof(ptb.quoted.saddr.s6_addr));
-  std::memcpy(ptb.quoted.daddr.s6_addr, remoteTransitSource, sizeof(ptb.quoted.daddr.s6_addr));
-  switchboard_masque_gateway_ptb6 parsedPTB = {};
-  suite.expect(switchboardMasqueGatewayPTB6ShapeValid(&ptb.outer,
-                    reinterpret_cast<const uint8_t *>(&ptb) + sizeof(ptb), 1448, &parsedPTB) &&
-                    parsedPTB.mtu == 1280 && parsedPTB.quotedTCP == &ptb.quotedTCP,
-               "switchboard_masque_gateway_ptb_shape_accepts_bounded_reversed_quoted_tcp");
-  suite.expect(switchboardMasqueGatewayReservedLocalSourceValid(localGatewaySource, &gatewaySubnet) &&
-                    !switchboardMasqueGatewayReservedLocalSourceValid(remoteTransitSource, &gatewaySubnet),
-               "switchboard_masque_gateway_ptb_source_requires_local_reserved_gateway_fragment");
-  ptb.icmp.icmp6_type = ICMPV6_DEST_UNREACH;
-  suite.expect(!switchboardMasqueGatewayPTB6ShapeValid(&ptb.outer,
-                    reinterpret_cast<const uint8_t *>(&ptb) + sizeof(ptb), 1448, &parsedPTB),
-               "switchboard_masque_gateway_ptb_shape_rejects_non_ptb_icmpv6");
-  ptb.icmp.icmp6_type = ICMPV6_PKT_TOOBIG;
-  setNetwork32(&ptb.icmp.icmp6_mtu, 1279);
-  suite.expect(!switchboardMasqueGatewayPTB6ShapeValid(&ptb.outer,
-                    reinterpret_cast<const uint8_t *>(&ptb) + sizeof(ptb), 1448, &parsedPTB),
-               "switchboard_masque_gateway_ptb_shape_rejects_below_ipv6_minimum");
-  setNetwork32(&ptb.icmp.icmp6_mtu, 1449);
-  suite.expect(!switchboardMasqueGatewayPTB6ShapeValid(&ptb.outer,
-                    reinterpret_cast<const uint8_t *>(&ptb) + sizeof(ptb), 1448, &parsedPTB),
-               "switchboard_masque_gateway_ptb_shape_rejects_above_local_packet_budget");
-  setNetwork32(&ptb.icmp.icmp6_mtu, 1280);
-  ptb.outer.daddr.s6_addr[15] ^= 1;
-  suite.expect(!switchboardMasqueGatewayPTB6ShapeValid(&ptb.outer,
-                    reinterpret_cast<const uint8_t *>(&ptb) + sizeof(ptb), 1448, &parsedPTB),
-               "switchboard_masque_gateway_ptb_shape_rejects_nonreversed_outer_endpoints");
-  ptb.outer.daddr.s6_addr[15] ^= 1;
-  suite.expect(!switchboardMasqueGatewayPTB6ShapeValid(&ptb.outer,
-                    reinterpret_cast<const uint8_t *>(&ptb.quotedTCP), 1448, &parsedPTB),
-               "switchboard_masque_gateway_ptb_shape_rejects_truncated_quoted_tcp");
 
   SwitchboardOverlayMachineRoute mixed = route6;
   mixed.sourceAddress = IPAddress("198.51.100.10", false);
@@ -315,6 +167,15 @@ int main(void)
   suite.expect(!switchboardOverlaySiteRouteSetValid(siteRoutes), "switchboard_overlay_site_route_set_rejects_zero_count");
   siteRoutes.count = 4;
   suite.expect(!switchboardOverlaySiteRouteSetValid(siteRoutes), "switchboard_overlay_site_route_set_rejects_unbounded_count");
+  siteRoutes.count = SWITCHBOARD_OVERLAY_SITE_ROUTE_SET_MAX_CANDIDATES;
+  siteRoutes.candidates[1].use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_DIRECT_MAC;
+  suite.expect(switchboardOverlaySiteRouteSetValid(siteRoutes), "switchboard_overlay_site_route_set_accepts_direct_mac_candidate");
+  // Route action 2 is retired and reserved; it and every larger value fail closed.
+  siteRoutes.candidates[1].use_gateway_mac = 2;
+  suite.expect(!switchboardOverlaySiteRouteSetValid(siteRoutes), "switchboard_overlay_site_route_set_rejects_retired_route_action_2");
+  siteRoutes.candidates[1].use_gateway_mac = 0xff;
+  suite.expect(!switchboardOverlaySiteRouteSetValid(siteRoutes), "switchboard_overlay_site_route_set_rejects_unknown_route_action");
+  siteRoutes.candidates[1].use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC;
 
   Vector<SwitchboardOverlayHostedIngressRoute> hostedIngressRoutes = {};
   SwitchboardOverlayHostedIngressRoute hosted6 = {};
@@ -551,34 +412,33 @@ int main(void)
                "switchboard_wormhole_transaction_reports_and_clears_failed_rollback");
 
   activeWormholes = previousWormholes;
-  Vector<uint8_t> activeProfiles = {};
-  activeProfiles.push_back(SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT);
-  auto openDesiredProfile = [&](const Wormhole& wormhole) -> bool {
+  Vector<bool> activeRestored = {};
+  activeRestored.push_back(true);
+  auto openDesiredTracked = [&](const Wormhole& wormhole) -> bool {
     if (wormhole.containerPort == desiredSecond.containerPort) return false;
     activeWormholes.push_back(wormhole);
-    activeProfiles.push_back(SWITCHBOARD_WORMHOLE_ADMISSION_NONE);
+    activeRestored.push_back(false);
     return true;
   };
-  auto restorePreviousProfile = [&](const Wormhole& wormhole) -> bool {
+  auto restorePreviousTracked = [&](const Wormhole& wormhole) -> bool {
     activeWormholes.push_back(wormhole);
-    activeProfiles.push_back(SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT);
+    activeRestored.push_back(true);
     return true;
   };
-  auto closeProfiledWormholes = [&]() -> void {
+  auto closeTrackedWormholes = [&]() -> void {
     activeWormholes.clear();
-    activeProfiles.clear();
+    activeRestored.clear();
   };
   rollbackStatus = switchboardReplaceWormholesTransaction(previousWormholes,
                                                            desiredWormholes,
-                                                           openDesiredProfile,
-                                                           restorePreviousProfile,
-                                                           closeProfiledWormholes);
+                                                           openDesiredTracked,
+                                                           restorePreviousTracked,
+                                                           closeTrackedWormholes);
   suite.expect(rollbackStatus == SwitchboardWormholeOperationStatus::rejected &&
                    activeWormholes.size() == 1 &&
                    activeWormholes[0].containerPort == previousWormhole.containerPort &&
-                   activeProfiles.size() == 1 &&
-                   activeProfiles[0] == SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT,
-               "switchboard_wormhole_transaction_restores_previous_admission_profile");
+                   activeRestored.size() == 1 && activeRestored[0],
+               "switchboard_wormhole_transaction_rolls_back_through_restore_operation");
 
   suite.expect(switchboardContainerIDTargetsLocalMachine(&localContainerID, &localSubnet), "switchboard_container_id_detects_local_machine_delivery");
   suite.expect(switchboardContainerIDTargetsRemoteMachine(&localContainerID, &localSubnet) == false, "switchboard_container_id_local_delivery_is_not_remote");

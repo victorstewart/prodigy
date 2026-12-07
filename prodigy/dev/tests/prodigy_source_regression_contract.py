@@ -121,7 +121,7 @@ class SnprintfIntegerFormatContract(unittest.TestCase):
 
     def test_scanner_rejects_raw_key_and_digest_placeholders(self):
         for sample in (
-            '// binary key\nkey.snprintf<"truth/grant/{}/{}"_ctv>(grant.membershipUUID, uint32_t(grant.memberID));',
+            '// binary key\nkey.snprintf<"membership/grant/{}/{}"_ctv>(grant.membershipUUID, uint32_t(grant.memberID));',
             'counters.snprintf<"{}:{}"_ctv>(before.sourceConnections, before.generation);',
             'indexText.snprintf<"{}"_ctv>(credentialIndex);',
         ):

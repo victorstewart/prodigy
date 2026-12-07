@@ -2566,7 +2566,7 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteBootJSONPath);
   plan.installCommand.append(" "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteTransportTLSJSONPath);
-  plan.installCommand.append(" && if command -v ufw >/dev/null 2>&1 && ufw status | grep -F 'Status: active' >/dev/null 2>&1; then ufw allow 312/tcp >/dev/null 2>&1 || true; ufw allow 313/tcp >/dev/null 2>&1 || true; ufw allow 315/tcp >/dev/null 2>&1 || true; ufw default allow routed >/dev/null; fi && systemctl daemon-reload && systemctl enable prodigy"_ctv);
+  plan.installCommand.append(" && if command -v ufw >/dev/null 2>&1 && ufw status | grep -F 'Status: active' >/dev/null 2>&1; then ufw allow 312/tcp >/dev/null 2>&1 || true; ufw allow 313/tcp >/dev/null 2>&1 || true; ufw default allow routed >/dev/null; fi && systemctl daemon-reload && systemctl enable prodigy"_ctv);
   // Credentials, boot state, hook links, and the enabled unit can reside on
   // different filesystems. A failed durability barrier must prevent launch.
   plan.installCommand.append(" && sync -f /var/lib/prodigy && sync -f /etc/systemd/system && sync -f /usr/lib/prodigy"_ctv);

@@ -5,8 +5,8 @@
 enum class ReservedPorts : uint16_t {
   neuron = 312,
   brain = 313,
-  mothership = 314,
-  clusterPairControl = 315
+  mothership = 314
+  // 315 was the retired cross-cluster pair-control listener. Never reuse it.
 };
 
 enum class ApplicationLifetime : uint8_t {
@@ -58,8 +58,8 @@ enum class MothershipTopic : uint16_t {
   // controllers cannot silently accept a shifted deployment request.
   commitDeploymentPlacementPolicy,
   updateProdigyAdmitted,
-  // Versioned identity receipt for cross-cluster coordinators.  Appended so
-  // older controllers reject the request rather than decoding a shifted frame.
+  // Versioned deployment identity receipt.  Appended so older controllers
+  // reject the request rather than decoding a shifted frame.
   pullDeploymentIdentity,
   // 37-40 carried the retired cross-cluster stateless admission and paired
   // source-retirement frames. The slots stay reserved (never reuse or
@@ -68,39 +68,39 @@ enum class MothershipTopic : uint16_t {
   reserved38,
   reserved39,
   reserved40,
-  enrollClusterPair,
-  pullClusterPairEnrollment,
-  revokeClusterPair,
-  pullClusterPairRevocation,
-  rotateClusterPairEpoch,
-  pullClusterPairEpochRotation,
-  // Deployment permissions are installed once; ordinary route eligibility is
-  // evaluated locally without a Mothership request.
-  commitLocalCousinServicePermission,
-  pullLocalCousinServicePermission,
-  // Observation of ephemeral, locally filtered counterpart candidates only.
-  pullCousinCounterparts,
+  // 41-46 carried the retired cluster-pair enrollment, revocation and epoch
+  // rotation frames; 47-49 the retired cross-cluster COUSIN service
+  // permission and counterpart frames. The slots stay reserved (never reuse
+  // or renumber); Brain ingress rejects them.
+  reserved41,
+  reserved42,
+  reserved43,
+  reserved44,
+  reserved45,
+  reserved46,
+  reserved47,
+  reserved48,
+  reserved49,
   // Durable internal transport credential lifecycle control is independently
   // framed so legacy controllers reject it rather than decoding shifted data.
   requestTransportCredentialLifecycle,
   pullTransportCredentialLifecycle,
-  // Durable, local-half route authority is independently framed.  Keep these
-  // appended so an older Brain rejects the request rather than decoding it as
-  // an unrelated operation.
-  commitCousinRoute,
-  pullCousinRoute,
+  // 52 and 53 carried the retired cross-cluster COUSIN route authority. The
+  // slots stay reserved (never reuse or renumber); Brain ingress rejects them.
+  reserved52,
+  reserved53,
   statefulDataAuthority,
-  // Mothership is the sole producer of these durable, local-half gateway
-  // authority records. Keep both frames appended: this enum is wire-stable.
-  commitCrossClusterMasqueGatewayAuthority,
-  pullCrossClusterMasqueGatewayAuthority,
-  installCrossClusterPrivateBGPSecret,
-  withdrawCrossClusterPrivateBGPSecret,
-  // Exact live receipts are queried independently of durable gateway authority.
-  // Appending keeps older Brains from decoding either payload as another RPC.
-  pullCrossClusterMasqueGatewayReadiness,
-  pullCrossClusterPrivateBGPWithdrawalReceipt,
-  crossClusterMasqueGatewayReadinessReceipt,
+  // 55-61 carried the retired cross-cluster MASQUE gateway authority, private
+  // BGP secret and gateway readiness frames. The slots stay reserved (never
+  // reuse or renumber); Brain ingress rejects them.
+  reserved55,
+  reserved56,
+  reserved57,
+  reserved58,
+  reserved59,
+  reserved60,
+  reserved61,
+  // Delivers the verified stateful-store seed authority of a local reseed.
   applyNametagAllMastersSeedAuthority,
   // 63 carried the retired three-site Nametag qualification matrix. The slot
   // stays reserved (never reuse or renumber); Brain ingress rejects it.
@@ -110,9 +110,9 @@ enum class MothershipTopic : uint16_t {
   nametagSourceBaseline,
   statefulStoreSourceCut,
   statefulStoreProofRecovery,
-  // One authenticated request/response payload controls a bounded fault on
-  // an already-enrolled gateway. Never accepts an arbitrary host/interface.
-  crossClusterPathFault,
+  // 67 carried the retired cross-cluster gateway path fault. The slot stays
+  // reserved (never reuse or renumber); Brain ingress rejects it.
+  reserved67,
   // Durable target restoration for one exact retained stateful deployment.
   // Appended so older Brains reject it instead of decoding another lifecycle
   // payload. Request and response use one shared proof type on this topic.
@@ -120,11 +120,12 @@ enum class MothershipTopic : uint16_t {
   // Read-only inspection and narrowly fenced retirement of a dormant local
   // bundle recovery witness. Appended so older Brains fail closed.
   repairLocalBundleRecoveryWitness,
-  // Desired-only global membership projection. This frame never grants a
-  // writer or installs a committed application voting configuration.
-  commitGlobalSingleWriterMembership,
-  globalSingleWriterPlacement,
-  globalSingleWriterControl,
+  // 70-72 carried the retired global single-writer membership, placement and
+  // control frames. The slots stay reserved (never reuse or renumber); Brain
+  // ingress rejects them.
+  reserved70,
+  reserved71,
+  reserved72,
   statefulStoreReseed,
   // v7 local mesh-pair commitment preflight; request/response share one payload.
   statefulStoreSeedPairingPreflight,
@@ -221,48 +222,48 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "reserved39";
     case MothershipTopic::reserved40:
       return "reserved40";
-    case MothershipTopic::enrollClusterPair:
-      return "enrollClusterPair";
-    case MothershipTopic::pullClusterPairEnrollment:
-      return "pullClusterPairEnrollment";
-    case MothershipTopic::revokeClusterPair:
-      return "revokeClusterPair";
-    case MothershipTopic::pullClusterPairRevocation:
-      return "pullClusterPairRevocation";
-    case MothershipTopic::rotateClusterPairEpoch:
-      return "rotateClusterPairEpoch";
-    case MothershipTopic::pullClusterPairEpochRotation:
-      return "pullClusterPairEpochRotation";
-    case MothershipTopic::commitLocalCousinServicePermission:
-      return "commitLocalCousinServicePermission";
-    case MothershipTopic::pullLocalCousinServicePermission:
-      return "pullLocalCousinServicePermission";
-    case MothershipTopic::pullCousinCounterparts:
-      return "pullCousinCounterparts";
+    case MothershipTopic::reserved41:
+      return "reserved41";
+    case MothershipTopic::reserved42:
+      return "reserved42";
+    case MothershipTopic::reserved43:
+      return "reserved43";
+    case MothershipTopic::reserved44:
+      return "reserved44";
+    case MothershipTopic::reserved45:
+      return "reserved45";
+    case MothershipTopic::reserved46:
+      return "reserved46";
+    case MothershipTopic::reserved47:
+      return "reserved47";
+    case MothershipTopic::reserved48:
+      return "reserved48";
+    case MothershipTopic::reserved49:
+      return "reserved49";
     case MothershipTopic::requestTransportCredentialLifecycle:
       return "requestTransportCredentialLifecycle";
     case MothershipTopic::pullTransportCredentialLifecycle:
       return "pullTransportCredentialLifecycle";
-    case MothershipTopic::commitCousinRoute:
-      return "commitCousinRoute";
-    case MothershipTopic::pullCousinRoute:
-      return "pullCousinRoute";
+    case MothershipTopic::reserved52:
+      return "reserved52";
+    case MothershipTopic::reserved53:
+      return "reserved53";
     case MothershipTopic::statefulDataAuthority:
       return "statefulDataAuthority";
-    case MothershipTopic::commitCrossClusterMasqueGatewayAuthority:
-      return "commitCrossClusterMasqueGatewayAuthority";
-    case MothershipTopic::pullCrossClusterMasqueGatewayAuthority:
-      return "pullCrossClusterMasqueGatewayAuthority";
-    case MothershipTopic::installCrossClusterPrivateBGPSecret:
-      return "installCrossClusterPrivateBGPSecret";
-    case MothershipTopic::withdrawCrossClusterPrivateBGPSecret:
-      return "withdrawCrossClusterPrivateBGPSecret";
-    case MothershipTopic::pullCrossClusterMasqueGatewayReadiness:
-      return "pullCrossClusterMasqueGatewayReadiness";
-    case MothershipTopic::pullCrossClusterPrivateBGPWithdrawalReceipt:
-      return "pullCrossClusterPrivateBGPWithdrawalReceipt";
-    case MothershipTopic::crossClusterMasqueGatewayReadinessReceipt:
-      return "crossClusterMasqueGatewayReadinessReceipt";
+    case MothershipTopic::reserved55:
+      return "reserved55";
+    case MothershipTopic::reserved56:
+      return "reserved56";
+    case MothershipTopic::reserved57:
+      return "reserved57";
+    case MothershipTopic::reserved58:
+      return "reserved58";
+    case MothershipTopic::reserved59:
+      return "reserved59";
+    case MothershipTopic::reserved60:
+      return "reserved60";
+    case MothershipTopic::reserved61:
+      return "reserved61";
     case MothershipTopic::applyNametagAllMastersSeedAuthority:
       return "applyNametagAllMastersSeedAuthority";
     case MothershipTopic::reserved63:
@@ -273,18 +274,18 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "statefulStoreSourceCut";
     case MothershipTopic::statefulStoreProofRecovery:
       return "statefulStoreProofRecovery";
-    case MothershipTopic::crossClusterPathFault:
-      return "crossClusterPathFault";
+    case MothershipTopic::reserved67:
+      return "reserved67";
     case MothershipTopic::rearmRetainedStatefulDeployment:
       return "rearmRetainedStatefulDeployment";
     case MothershipTopic::repairLocalBundleRecoveryWitness:
       return "repairLocalBundleRecoveryWitness";
-    case MothershipTopic::commitGlobalSingleWriterMembership:
-      return "commitGlobalSingleWriterMembership";
-    case MothershipTopic::globalSingleWriterPlacement:
-      return "globalSingleWriterPlacement";
-    case MothershipTopic::globalSingleWriterControl:
-      return "globalSingleWriterControl";
+    case MothershipTopic::reserved70:
+      return "reserved70";
+    case MothershipTopic::reserved71:
+      return "reserved71";
+    case MothershipTopic::reserved72:
+      return "reserved72";
     case MothershipTopic::statefulStoreReseed:
       return "statefulStoreReseed";
   }
@@ -376,58 +377,59 @@ enum class NeuronTopic : uint16_t {
   transitionToNewBundle,
   transportCredentialPeers,
   transportCredentialPeersAck,
-  clusterPairControlCredentials,
-  clusterPairControlCredentialsAck,
-  clusterPairEpochStatus,
-  cousinDiscoverySnapshot,
-  cousinDiscoveryReceipt,
-  cousinSessionRequest,
-  cousinSessionCommand,
-  cousinSessionAck,
-  cousinSessionControlSend,
-  cousinSessionControlReceipt,
-  cousinAdmissionCommand,
-  cousinAdmissionAck,
+  // 40-42 carried the retired cluster-pair control credentials and epoch
+  // status; 43-51 the retired cross-cluster COUSIN discovery, session and
+  // admission frames. The slots stay reserved (never reuse or renumber);
+  // ingress rejects them.
+  reserved40,
+  reserved41,
+  reserved42,
+  reserved43,
+  reserved44,
+  reserved45,
+  reserved46,
+  reserved47,
+  reserved48,
+  reserved49,
+  reserved50,
+  reserved51,
   transportCredentialLifecycle,
   transportCredentialLifecycleAck,
   // 54 carried the retired cross-cluster stateful data authority. The slot
   // stays reserved (never reuse or renumber); Brain ingress rejects it.
   reserved54,
-  // Durable gateway authority snapshot.  Empty is an explicit withdrawal for
-  // this Neuron, never an implicit "keep the old gateway" instruction.
-  crossClusterMasqueGatewayAuthoritySnapshot,
-  // Transient only: delivered over the authenticated Brain/Neuron stream and
-  // deliberately excluded from every authority/snapshot codec.
-  crossClusterPrivateBGPSecretDelivery,
-  crossClusterPrivateBGPSecretRevocationAck,
-  withdrawCrossClusterPrivateBGPSecret,
-  // Application 6 -> Neuron -> Brain live Truth carrier observation.
-  app6TruthMeshReceipt,
+  // 55-58 carried the retired cross-cluster MASQUE gateway authority snapshot
+  // and private BGP secret delivery, revocation and withdrawal; 59 the
+  // retired app6 cross-cluster Truth mesh receipt. The slots stay reserved
+  // (never reuse or renumber); ingress rejects them.
+  reserved55,
+  reserved56,
+  reserved57,
+  reserved58,
+  reserved59,
   // Native stateful-store observation, relayed unchanged by Neuron.
   statefulStoreReceipt,
   statefulStoreSeedAuthority,
-  // Live gateway readiness is reported by the selected Neuron to its Brain.
-  // Append this wire topic so every previously assigned value remains stable.
-  crossClusterMasqueGatewayReadinessReceipt,
-  // 63, 64, 69, 70 and 72-75 carried the retired three-site Nametag
-  // qualification. The slots stay reserved (never reuse or renumber); ingress
-  // rejects them.
+  // 62 and 65 carried the retired cross-cluster gateway and private BGP
+  // readiness receipts; 63, 64, 69, 70 and 72-75 the retired three-site
+  // Nametag qualification; 71 the retired cross-cluster gateway path fault;
+  // 76 the retired global single-writer control. The slots stay reserved
+  // (never reuse or renumber); ingress rejects them.
+  reserved62,
   reserved63,
   reserved64,
-  // Neuron-owned proof that private BGP and the exact peer-site /96 fallback
-  // are usable for the current authenticated MASQUE authority.
-  crossClusterPrivateBGPReadinessReceipt,
+  reserved65,
   nametagSourceBaseline,
   statefulStoreSourceCut,
   statefulStoreProofRecovery,
   reserved69,
   reserved70,
-  crossClusterPathFault,
+  reserved71,
   reserved72,
   reserved73,
   reserved74,
   reserved75,
-  globalSingleWriterControl,
+  reserved76,
   statefulStoreReseed,
   statefulLocalTopologyHandoff = 78,
   stopDrainedReplacement = 79,
@@ -451,20 +453,22 @@ enum class ContainerTopic : uint16_t {
   wormholesRefresh,
   runtimeReady,
   taskResult,
-  cousinSessionRequest,
-  cousinSessionCommand,
-  cousinSessionAck,
-  // 19 carried the retired cross-cluster stateful data authority. The slot
-  // stays reserved (never reuse or renumber); ingress rejects it.
+  // 16-18 carried the retired cross-cluster COUSIN session request, command
+  // and acknowledgement; 19 the retired cross-cluster stateful data
+  // authority; 20 the retired COUSIN reverse-carrier frame; 21 the retired
+  // app6 cross-cluster Truth mesh receipt. The slots stay reserved (never
+  // reuse or renumber); ingress rejects them.
+  reserved16,
+  reserved17,
+  reserved18,
   reserved19,
-  // Bounded reverse-carrier data/control frame.  Appended so older Neurons
-  // fail closed instead of decoding it as an existing container action.
-  cousinCarrierFrame,
-  app6TruthMeshReceipt,
+  reserved20,
+  reserved21,
   statefulStoreReceipt,
   statefulStoreSeedAuthority,
-  // 24, 25 and 29-32 carried the retired three-site Nametag qualification.
-  // The slots stay reserved (never reuse or renumber); ingress rejects them.
+  // 24, 25 and 29-32 carried the retired three-site Nametag qualification;
+  // 33 the retired global single-writer control. The slots stay reserved
+  // (never reuse or renumber); ingress rejects them.
   reserved24,
   reserved25,
   nametagSourceBaseline,
@@ -474,7 +478,7 @@ enum class ContainerTopic : uint16_t {
   reserved30,
   reserved31,
   reserved32,
-  globalSingleWriterControl,
+  reserved33,
   statefulStoreReseed,
   statefulLocalTopologyHandoff = 35,
   // App6 -> authenticated local Neuron capability/drain receipt.  The

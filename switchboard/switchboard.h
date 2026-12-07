@@ -46,7 +46,6 @@
 #include <prodigy/neuron/containers.h>
 #include <prodigy/netdev.detect.h>
 #include <prodigy/types.h>
-#include <prodigy/cousin.discovery.h>
 #include <switchboard/common/constants.h>
 #include <switchboard/common/quic.cid.h>
 #include <switchboard/common/structs.h>
@@ -74,7 +73,6 @@ public:
   uint16_t port;
   uint8_t proto;
   bool isQuic;
-  bool gatewayListener = false;
 
   bytell_hash_set<switchboard_runtime::Wormhole *> wormholes;
   bool hasQuicCidKeyState = false;
@@ -235,46 +233,24 @@ static inline bool switchboardGenerateWormholeOwnerGeneration(uint64_t& generati
   return true;
 }
 
-static inline bool switchboardWormholeAdmissionProfileValid(uint8_t profile)
-{
-  return profile == SWITCHBOARD_WORMHOLE_ADMISSION_NONE ||
-         profile == SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT;
-}
-
 static inline bool switchboardBuildWormholeEgressBinding(const IPAddress& externalAddress,
                                                          uint16_t externalPort,
                                                          uint8_t proto,
                                                          uint64_t ownerGeneration,
-                                                         uint8_t admissionProfile,
                                                          switchboard_wormhole_egress_binding& binding)
 {
-  if (externalPort == 0 || proto == 0 || ownerGeneration == 0 ||
-      !switchboardWormholeAdmissionProfileValid(admissionProfile) ||
-      (admissionProfile == SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT &&
-       (proto != IPPROTO_TCP || !externalAddress.is6 || externalAddress.isNull())))
+  binding = {};
+  if (externalPort == 0 || proto == 0 || ownerGeneration == 0)
   {
-    binding = {};
     return false;
   }
 
-  binding = {};
   binding.port = htons(externalPort);
   binding.proto = proto;
   binding.is_ipv6 = externalAddress.is6 ? 1 : 0;
-  binding.admission_profile = admissionProfile;
   binding.owner_generation = ownerGeneration;
   std::memcpy(binding.addr6, externalAddress.v6, sizeof(binding.addr6));
   return true;
-}
-
-static inline bool switchboardBuildWormholeEgressBinding(const IPAddress& externalAddress,
-                                                         uint16_t externalPort,
-                                                         uint8_t proto,
-                                                         uint64_t ownerGeneration,
-                                                         switchboard_wormhole_egress_binding& binding)
-{
-  return switchboardBuildWormholeEgressBinding(externalAddress, externalPort, proto, ownerGeneration,
-                                                SWITCHBOARD_WORMHOLE_ADMISSION_NONE, binding);
 }
 
 static inline bool switchboardWormholeEgressKeysEqual(const switchboard_wormhole_egress_key& lhs,
@@ -519,7 +495,6 @@ public:
   uint32_t weight = 1;
   uint64_t ownerGeneration = 0;
   SwitchboardLocalWormholeOwner localOwner;
-  uint8_t admissionProfile = SWITCHBOARD_WORMHOLE_ADMISSION_NONE;
   ::Wormhole definition = {};
   SwitchboardPortal *portal;
   // Kept after `portal`: endpoint hashing remains stable for established
@@ -619,9 +594,6 @@ private:
   uint128_t retainedPrimaryBalancerHandoffOperationID = 0;
   BPFProgram *host_ingress = nullptr;
   BPFProgram *host_egress = nullptr;
-  // A usable private BGP fallback needs the boundary routing maps even when
-  // this machine has no public portals or other boundary consumers.
-  bool privateBGPBoundaryConsumer = false;
   // An optional Ethernet veth delivers decrypted web-tunnel packets.  It
   // deliberately reuses the boundary programs, rather than loading another
   // object with a divergent copy of the routing maps.
@@ -1555,18 +1527,6 @@ private:
       desired[size_t(RuntimeMap::rings)].emplace(routingBytes(portal->slot), std::move(ringValue));
       portal_meta meta = {};
       meta.flags = portal->isQuic ? F_QUIC_PORTAL : 0;
-      // openWormhole keeps every endpoint of one portal on the same admission
-      // profile. Publish the protected profile with the portal so XDP can pass
-      // pair-grant TCP to host TC, the existing exact-grant owner.
-      for (const auto *wormhole : portal->wormholes)
-      {
-        if (wormhole != nullptr &&
-            wormhole->admissionProfile == SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT)
-        {
-          meta.flags |= F_PAIR_GRANT_PORTAL;
-          break;
-        }
-      }
       meta.slot = portal->slot;
       desired[size_t(RuntimeMap::portals)].emplace(routingBytes(portal->generatePortalDefinition()), routingBytes(meta));
     }
@@ -1599,7 +1559,8 @@ private:
                                     const switchboard_wormhole_egress_binding& rhs) {
       return lhs.owner_generation && rhs.owner_generation && lhs.is_ipv6 == 0 && rhs.is_ipv6 == 0 &&
              lhs.addr4 == rhs.addr4 && lhs.port == rhs.port &&
-             lhs.proto == rhs.proto && lhs.admission_profile == rhs.admission_profile;
+             lhs.proto == rhs.proto && lhs.reserved_admission_profile == 0 && rhs.reserved_admission_profile == 0 &&
+             lhs.reserved_admission == 0 && rhs.reserved_admission == 0;
     };
     RuntimeEntries egress4Candidates = {};
     for (const auto& entry : egress4)
@@ -2032,7 +1993,6 @@ private:
                                                                                                                                                           wormhole->portal->port,
                                                                                                                                                           wormhole->proto,
                                                                                                                                                           wormhole->ownerGeneration,
-                                                                                                                                                          wormhole->admissionProfile,
                                                                                                                                                           desired.binding) == false)
         {
           continue;
@@ -2049,7 +2009,6 @@ private:
                                                   wormhole->portal->port,
                                                   wormhole->proto,
                                                   wormhole->ownerGeneration,
-                                                  wormhole->admissionProfile,
                                                   desired4.binding))
         {
           desiredBindings4.push_back(desired4);
@@ -2060,8 +2019,7 @@ private:
 
   bool validateWormholeTargetBinding(const SwitchboardPortal *portal,
                                       const switchboard_runtime::Wormhole *wormhole,
-                                      const Wormhole& requestedWormhole,
-                                      uint8_t admissionProfile) const
+                                      const Wormhole& requestedWormhole) const
   {
     if (!bpf_router || !host_egress || !portal || !wormhole) return false;
     switchboard_wormhole_target_key targetKey = {};
@@ -2072,7 +2030,7 @@ private:
            switchboardBuildWormholeEgressBinding(wormholeSwitchboardAddress(requestedWormhole),
                                                 requestedWormhole.externalPort,
                                                 requestedWormhole.layer4,
-                                                wormhole->ownerGeneration, admissionProfile, binding);
+                                                wormhole->ownerGeneration, binding);
   }
 
   void syncBoundaryMaps(void)
@@ -2843,7 +2801,7 @@ private:
     // A configured secondary ingress is itself a boundary-router consumer.
     // Resetting portals must not leave it attached to an old program/map set
     // while a subsequent wormhole recreates only the primary router.
-    if (privateBGPBoundaryConsumer || additionalIngressEth != nullptr || !portals.empty())
+    if (additionalIngressEth != nullptr || !portals.empty())
     {
       return;
     }
@@ -3307,7 +3265,6 @@ public:
     ringWaiters.clear();
     if (QuicCidReconcileWake *wake = std::exchange(quicCidReconcileWake, nullptr)) wake->cancel();
     ringPreparation.reset();
-    privateBGPBoundaryConsumer = false;
     resetState();
   }
 
@@ -3887,14 +3844,6 @@ public:
            (bpf_xdp_query_id(eth.ifidx, XDP_FLAGS_SKB_MODE, &programID) == 0 && programID == expected);
   }
 
-  bool setPrivateBGPBoundaryConsumer(bool required)
-  {
-    privateBGPBoundaryConsumer = required;
-    if (required) return ensureBoundaryRouterConfigured();
-    maybeDetachBoundaryRouter();
-    return true;
-  }
-
   void setLocalContainerSubnet(const struct local_container_subnet6& newSubnet)
   {
     if (std::memcmp(&subnet, &newSubnet, sizeof(subnet)) == 0) return;
@@ -3945,9 +3894,8 @@ public:
           current.controlConnection.expired()) return false;
       for (auto *endpoint : endpoints->second)
       {
-        if (!endpoint || !endpoint->portal || endpoint->portal->gatewayListener || endpoint->draining ||
-            !workerRetainableWormhole(endpoint->definition) ||
-            endpoint->admissionProfile != SWITCHBOARD_WORMHOLE_ADMISSION_NONE) return false;
+        if (!endpoint || !endpoint->portal || endpoint->draining ||
+            !workerRetainableWormhole(endpoint->definition)) return false;
         const bool sameControl = endpoint->localOwner.sameLiveOwner(current);
         if (sameControl && !endpoint->portal->isQuic && !verifyAllMaps) continue;
         // The sealed carrier binds a new control stream to the same process.
@@ -3969,9 +3917,8 @@ public:
           revision == wormholeRevisionByContainer.end() || revision->second != expected.revision) return false;
       for (const auto *endpoint : endpoints->second)
       {
-        if (!endpoint || !endpoint->portal || endpoint->portal->gatewayListener || endpoint->draining ||
+        if (!endpoint || !endpoint->portal || endpoint->draining ||
             !workerRetainableWormhole(endpoint->definition) ||
-            endpoint->admissionProfile != SWITCHBOARD_WORMHOLE_ADMISSION_NONE ||
             endpoint->localOwner.containerUUID) return false;
         if ((verifyAllMaps || endpoint->portal->isQuic) &&
             (!sealedEndpoints || !sealedEndpointMapsMatch(*sealedEndpoints, *endpoint, expected.revision, nullptr)))
@@ -4133,7 +4080,7 @@ public:
                                   const String& revision, const Vector<RetainedWormholeEndpoint>& rows) const
   {
     if (!thisNeuron || rows.empty() || rows.size() != desired.wormholes.size() ||
-        desired.protocolVersion != 1 || !desired.pairAdmissionTCPPorts.empty()) return false;
+        desired.protocolVersion != 1) return false;
     const uint128_t ownerUUID = rows.front().containerUUID;
     Container *container = nullptr;
     if (ownerUUID)
@@ -4166,8 +4113,7 @@ public:
           !workerRetainableWormhole(endpoint->definition) || endpoint->proto != endpoint->definition.layer4 ||
           endpoint->portal->isQuic != endpoint->definition.isQuic ||
           (endpoint->portal->isQuic && !quicCidReconciliationReady()) ||
-          endpoint->draining || endpoint->portal->gatewayListener ||
-          endpoint->admissionProfile != SWITCHBOARD_WORMHOLE_ADMISSION_NONE ||
+          endpoint->draining ||
           rows.size() + replicated.size() + (container ? destination.size() : 0) >=
               SwitchboardWormholeDesiredState::maximumWormholes) return false;
       RetainedWormholeEndpoint row;
@@ -4197,10 +4143,9 @@ public:
       if (entries == wormholesByContainer.end() || revision == wormholeRevisionByContainer.end() ||
           entries->second.size() != plan.wormholes.size() || !capturedOwners.insert(id).second) return false;
       SwitchboardWormholeDesiredState desired = {};
+      desired.wormholes = plan.wormholes;
       String encoded, canonicalRevision;
-      if (!prodigyBuildCousinWormholeDesiredState(plan.wormholes, plan.isStateful, plan.statefulMeshRoles.cousin,
-                                                  plan.advertisements, desired) ||
-          !desired.pairAdmissionTCPPorts.empty() || !prodigyEncodeWormholeDesiredState(desired, encoded) ||
+      if (!prodigyWormholeDesiredStateValid(desired) || !prodigyEncodeWormholeDesiredState(desired, encoded) ||
           !prodigyComputeWormholeDesiredStateRevision(id, encoded, canonicalRevision) ||
           !revision->second.equals(canonicalRevision)) return false;
       Vector<RetainedWormholeEndpoint> ownerRows;
@@ -4388,16 +4333,10 @@ public:
     maybeDetachBoundaryRouter();
   }
 
-  bool openWormhole(uint32_t containerID, const Wormhole& requestedWormhole, uint8_t admissionProfile,
-                    bool gatewayListener = false, const SwitchboardLocalWormholeOwner& localOwner = {},
+  bool openWormhole(uint32_t containerID, const Wormhole& requestedWormhole,
+                    const SwitchboardLocalWormholeOwner& localOwner = {},
                     const RetainedWormholeEndpoint *retained = nullptr)
   {
-    if (!switchboardWormholeAdmissionProfileValid(admissionProfile) ||
-        (admissionProfile == SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT &&
-         (requestedWormhole.layer4 != IPPROTO_TCP || requestedWormhole.isQuic ||
-          !requestedWormhole.externalAddress.is6 || requestedWormhole.externalAddress.isNull() ||
-          (!requestedWormhole.deliveryAddress.isNull() &&
-           !requestedWormhole.deliveryAddress.equals(requestedWormhole.externalAddress))))) return false;
     if (switchboardPacketBudgetExternalIngressUnderlayMTUValid(eth.mtu) == false)
     {
       basics_log("Switchboard openWormhole underlay mtu too small ifidx=%u mtu=%u required=%u containerID=%u\n",
@@ -4446,17 +4385,9 @@ public:
     query.proto = requestedWormhole.layer4;
     query.isQuic = requestedWormhole.isQuic;
 
-    // The host endpoint is exclusive even across QUIC routing modes. A
-    // gateway can never join a fleet portal or acquire a second target.
-    for (const SwitchboardPortal *existing : portals)
-      if (existing != nullptr && existing->address.equals(query.address) &&
-          existing->port == query.port && existing->proto == query.proto &&
-          (gatewayListener || existing->gatewayListener)) return false;
     if (auto it = portals.find(&query); it != portals.end())
     {
       portal = *it;
-      for (const switchboard_runtime::Wormhole *existing : portal->wormholes)
-        if (existing != nullptr && existing->admissionProfile != admissionProfile) return false;
       applyPortalQuicCidStateFromWormhole(portal, requestedWormhole);
     }
     else
@@ -4479,7 +4410,7 @@ public:
         }
       }
 
-      if (prefixAnnounced == false && !gatewayListener && !retained)
+      if (prefixAnnounced == false && !retained)
       {
         basics_log("Switchboard openWormhole prefix-not-announced containerID=%u port=%u proto=%u announcing=%u\n",
                    containerID,
@@ -4497,7 +4428,6 @@ public:
       portal->port = requestedWormhole.externalPort;
       portal->proto = requestedWormhole.layer4;
       portal->isQuic = requestedWormhole.isQuic;
-      portal->gatewayListener = gatewayListener;
       portal->slot = slot;
       applyPortalQuicCidStateFromWormhole(portal, requestedWormhole);
 
@@ -4532,11 +4462,10 @@ public:
     wormhole->weight = serviceUserCapacityPlanningWeight(requestedWormhole.userCapacity);
     wormhole->ownerGeneration = ownerGeneration;
     wormhole->localOwner = localOwner;
-    wormhole->admissionProfile = admissionProfile;
     wormhole->definition = requestedWormhole;
     wormhole->portal = portal;
 
-    if (validateWormholeTargetBinding(portal, wormhole, requestedWormhole, admissionProfile) == false)
+    if (validateWormholeTargetBinding(portal, wormhole, requestedWormhole) == false)
     {
       basics_log("Switchboard openWormhole failed target/egress admission validation ifidx=%u containerID=%u slot=%u port=%u proto=%u\n",
                  eth.ifidx,
@@ -4593,78 +4522,9 @@ public:
     return true;
   }
 
-  bool wormholeAdmissionProfilesCompatible(uint32_t containerID,
-                                           const SwitchboardWormholeDesiredState& desired) const
-  {
-    for (uint32_t index = 0; index < desired.wormholes.size(); ++index)
-    {
-      const Wormhole& candidate = desired.wormholes[index];
-      const uint8_t profile = prodigyWormholeRequiresPairAdmission(desired, candidate.containerPort,
-                                                                     candidate.layer4)
-          ? SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT : SWITCHBOARD_WORMHOLE_ADMISSION_NONE;
-
-      SwitchboardPortal query = {};
-      query.address = wormholeSwitchboardAddress(candidate);
-      query.port = candidate.externalPort;
-      query.proto = candidate.layer4;
-      query.isQuic = candidate.isQuic;
-      if (auto existing = portals.find(&query); existing != portals.end())
-      {
-        for (const switchboard_runtime::Wormhole *wormhole : (*existing)->wormholes)
-          if (wormhole != nullptr && wormhole->containerID != containerID &&
-              wormhole->admissionProfile != profile)
-            return false;
-      }
-
-      for (uint32_t other = 0; other < index; ++other)
-      {
-        const Wormhole& peer = desired.wormholes[other];
-        if (!wormholeSwitchboardAddress(candidate).equals(wormholeSwitchboardAddress(peer)) ||
-            candidate.externalPort != peer.externalPort || candidate.layer4 != peer.layer4 ||
-            candidate.isQuic != peer.isQuic)
-          continue;
-        const uint8_t peerProfile = prodigyWormholeRequiresPairAdmission(desired, peer.containerPort,
-                                                                           peer.layer4)
-            ? SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT : SWITCHBOARD_WORMHOLE_ADMISSION_NONE;
-        if (peerProfile != profile) return false;
-      }
-    }
-    return true;
-  }
-
-  bool retainedProtectedWormholesRemainProtected(uint32_t containerID,
-                                                 const SwitchboardWormholeDesiredState& desired)
-  {
-    auto existing = wormholesByContainer.find(containerID);
-    if (existing == wormholesByContainer.end()) return true;
-    for (const switchboard_runtime::Wormhole *current : existing->second)
-    {
-      if (current == nullptr ||
-          current->admissionProfile != SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT)
-        continue;
-      for (const Wormhole& replacement : desired.wormholes)
-      {
-        if (replacement.containerPort != current->port || replacement.layer4 != current->proto)
-          continue;
-        if (!prodigyWormholeRequiresPairAdmission(desired, replacement.containerPort,
-                                                  replacement.layer4))
-          return false;
-        break;
-      }
-    }
-    return true;
-  }
-
   SwitchboardWormholeOperationStatus openWormholes(uint32_t containerID,
                                                    const Vector<Wormhole>& wormholes)
   {
-    // Legacy callers cannot express PAIR_GRANT.  Refuse an attempted refresh
-    // of any existing protected fleet rather than silently publishing it as
-    // ordinary ingress.
-    if (auto existing = wormholesByContainer.find(containerID); existing != wormholesByContainer.end())
-      for (const switchboard_runtime::Wormhole *wormhole : existing->second)
-        if (wormhole != nullptr && wormhole->admissionProfile != SWITCHBOARD_WORMHOLE_ADMISSION_NONE)
-          return SwitchboardWormholeOperationStatus::rejected;
     SwitchboardWormholeDesiredState desired = {};
     desired.wormholes = wormholes;
     return openWormholes(containerID, desired);
@@ -4672,27 +4532,13 @@ public:
 
   SwitchboardWormholeOperationStatus openWormholes(uint32_t containerID,
                                                    const SwitchboardWormholeDesiredState& desired,
-                                                   bool gatewayListener = false,
                                                    const SwitchboardLocalWormholeOwner& localOwner = {},
                                                    const Vector<RetainedWormholeEndpoint> *retained = nullptr)
   {
-    appendAttachLogf("Switchboard openWormholes begin ifidx=%u containerID=%u requested=%u protected=%u announcing=%u dpfx=%u",
+    appendAttachLogf("Switchboard openWormholes begin ifidx=%u containerID=%u requested=%u announcing=%u dpfx=%u",
                      eth.ifidx, containerID, unsigned(desired.wormholes.size()),
-                     unsigned(desired.pairAdmissionTCPPorts.size()), unsigned(announcingPrefixes.size()),
-                     unsigned(subnet.dpfx));
-    if (gatewayListener && (desired.wormholes.size() != 1 ||
-        !desired.pairAdmissionTCPPorts.empty() || desired.wormholes[0].layer4 != IPPROTO_UDP ||
-        desired.wormholes[0].isQuic || desired.wormholes[0].externalAddress.isNull() ||
-        desired.wormholes[0].externalPort == 0 ||
-        desired.wormholes[0].externalPort != desired.wormholes[0].containerPort))
-      return SwitchboardWormholeOperationStatus::rejected;
-    if (auto existing = wormholesByContainer.find(containerID); existing != wormholesByContainer.end())
-      for (const auto *wormhole : existing->second)
-        if (wormhole != nullptr && wormhole->portal->gatewayListener != gatewayListener)
-          return SwitchboardWormholeOperationStatus::rejected;
-    if (containerID == 0 || !prodigyWormholeDesiredStateValid(desired) ||
-        !wormholeAdmissionProfilesCompatible(containerID, desired) ||
-        !retainedProtectedWormholesRemainProtected(containerID, desired))
+                     unsigned(announcingPrefixes.size()), unsigned(subnet.dpfx));
+    if (containerID == 0 || !prodigyWormholeDesiredStateValid(desired))
       return SwitchboardWormholeOperationStatus::rejected;
     String desiredBytes = {};
     String desiredRevision = {};
@@ -4701,7 +4547,7 @@ public:
       return SwitchboardWormholeOperationStatus::rejected;
     if (retained)
     {
-      if (gatewayListener || !retainedWorkerWormholeOwners.contains(containerID) || retained->empty() ||
+      if (!retainedWorkerWormholeOwners.contains(containerID) || retained->empty() ||
           retained->front().containerUUID != localOwner.containerUUID ||
           (localOwner.containerUUID && (!localOwner.incarnation || !localOwner.controlGeneration ||
             localOwner.controlConnection.expired() || std::memcmp(&subnet, &localOwner.subnet, sizeof(subnet)) != 0)) ||
@@ -4749,20 +4595,9 @@ public:
         if (wormhole == nullptr) continue;
         previousOwner = wormhole->localOwner;
         previous.wormholes.push_back(wormhole->definition);
-        if (wormhole->admissionProfile == SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT)
-          previous.pairAdmissionTCPPorts.push_back(wormhole->port);
       }
-      std::sort(previous.pairAdmissionTCPPorts.begin(), previous.pairAdmissionTCPPorts.end());
     }
     if (!prodigyWormholeDesiredStateValid(previous)) return SwitchboardWormholeOperationStatus::rejected;
-    // A changed listener must be withdrawn by the authority owner before a
-    // replacement; rollback must never revive a superseded endpoint.
-    if (gatewayListener && !previous.wormholes.empty())
-    {
-      String oldBytes = {};
-      if (!prodigyEncodeWormholeDesiredState(previous, oldBytes) || oldBytes != desiredBytes)
-        return SwitchboardWormholeOperationStatus::rejected;
-    }
     String previousRevision = {};
     if (auto applied = wormholeRevisionByContainer.find(containerID); applied != wormholeRevisionByContainer.end())
       previousRevision = applied->second;
@@ -4776,10 +4611,8 @@ public:
 
     auto openFrom = [&](const SwitchboardWormholeDesiredState& state, const Wormhole& wormhole,
                         const SwitchboardLocalWormholeOwner& owner) -> bool {
-      const uint8_t profile = prodigyWormholeRequiresPairAdmission(state, wormhole.containerPort, wormhole.layer4)
-          ? SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT : SWITCHBOARD_WORMHOLE_ADMISSION_NONE;
       const auto *saved = retained && &state == &desired ? matchingRetainedEndpoint(*retained, containerID, wormhole) : nullptr;
-      return openWormhole(containerID, wormhole, profile, gatewayListener, owner, saved);
+      return openWormhole(containerID, wormhole, owner, saved);
     };
 
     const SwitchboardWormholeOperationStatus status = switchboardReplaceWormholesTransaction(
@@ -4804,46 +4637,9 @@ public:
       // before publishing. Until then the inherited maps remain in service.
       requestRuntimeRoutingReconciliation();
     }
-    appendAttachLogf("Switchboard openWormholes done ifidx=%u containerID=%u requested=%u protected=%u",
-                     eth.ifidx, containerID, unsigned(desired.wormholes.size()),
-                     unsigned(desired.pairAdmissionTCPPorts.size()));
+    appendAttachLogf("Switchboard openWormholes done ifidx=%u containerID=%u requested=%u",
+                     eth.ifidx, containerID, unsigned(desired.wormholes.size()));
     return SwitchboardWormholeOperationStatus::applied;
-  }
-
-  bool resolveCousinAdmissionTarget(const ProdigyCousinCounterpart& counterpart,
-                                    uint32_t& portalSlot, uint8_t targetContainer[5],
-                                    uint32_t& targetMachineFragment)
-  {
-    portalSlot = 0; targetMachineFragment = 0;
-    std::memset(targetContainer, 0, 5);
-    if (!prodigyCousinCounterpartValid(counterpart) || counterpart.publicTCPPort == 0 ||
-        counterpart.servicePort == 0 || !counterpart.publicAddress.is6) return false;
-    auto revision = wormholeRevisionByContainer.find(counterpart.containerID);
-    auto current = wormholesByContainer.find(counterpart.containerID);
-    if (revision == wormholeRevisionByContainer.end() || current == wormholesByContainer.end() ||
-        !revision->second.equals(counterpart.wormholeRevision)) return false;
-    const switchboard_runtime::Wormhole *selected = nullptr;
-    for (const switchboard_runtime::Wormhole *wormhole : current->second)
-    {
-      if (!wormhole || !wormhole->portal || wormhole->admissionProfile != SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT ||
-          wormhole->port != counterpart.servicePort || wormhole->proto != IPPROTO_TCP ||
-          wormhole->definition.isQuic || wormhole->definition.routablePrefixUUID != counterpart.routablePrefixUUID ||
-          !wormhole->portal->address.equals(counterpart.publicAddress) ||
-          wormhole->portal->port != counterpart.publicTCPPort) continue;
-      if (selected) return false;
-      selected = wormhole;
-    }
-    if (!selected || selected->portal->slot >= MAX_PORTALS) return false;
-    targetContainer[0] = subnet.dpfx;
-    targetContainer[1] = uint8_t((counterpart.containerID >> 16) & 0xff);
-    targetContainer[2] = uint8_t((counterpart.containerID >> 8) & 0xff);
-    targetContainer[3] = uint8_t(counterpart.containerID & 0xff);
-    targetContainer[4] = uint8_t((counterpart.containerID >> 24) & 0xff);
-    if (targetContainer[0] == 0 || targetContainer[4] == 0) { std::memset(targetContainer, 0, 5); return false; }
-    targetMachineFragment = (uint32_t(targetContainer[1]) << 16) | (uint32_t(targetContainer[2]) << 8) | targetContainer[3];
-    if (targetMachineFragment == 0) { std::memset(targetContainer, 0, 5); return false; }
-    portalSlot = selected->portal->slot;
-    return true;
   }
 
   bool openWhitehole(uint32_t containerID, const Whitehole& whitehole)

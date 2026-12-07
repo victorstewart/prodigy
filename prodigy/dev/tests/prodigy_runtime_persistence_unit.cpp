@@ -88,8 +88,6 @@ public:
   uint32_t projectionPersistenceCalls = 0;
   bool admitProjectionPersistence = true;
   std::deque<std::function<void(bool)>> projectionReceipts;
-  uint32_t pairProjectionPersistenceCalls = 0;
-  std::deque<std::function<void(bool)>> pairProjectionReceipts;
   uint32_t lifecycleProjectionPersistenceCalls = 0;
   bool admitLifecycleProjectionPersistence = true;
   std::deque<std::function<void(bool)>> lifecycleProjectionReceipts;
@@ -109,19 +107,6 @@ public:
     auto completion = std::move(projectionReceipts.front());
     projectionReceipts.pop_front();
     completion(durable);
-  }
-
-  bool persistClusterPairControlProjection(
-      const ProdigyLocalClusterPairControlProjection&, uint128_t, std::function<void(bool)> completion) override
-  {
-    ++pairProjectionPersistenceCalls;
-    pairProjectionReceipts.push_back(std::move(completion));
-    return true;
-  }
-  void finishPairProjectionPersistence(bool durable)
-  {
-    if (pairProjectionReceipts.empty()) return;
-    auto completion = std::move(pairProjectionReceipts.front()); pairProjectionReceipts.pop_front(); completion(durable);
   }
 
   bool persistTransportCredentialLifecycleProjection(
@@ -323,118 +308,6 @@ static bool projectionLifecycleAck(NeuronBrainControlStream& stream, uint128_t n
   return actualNonce == nonce && actualRevision == revision && actualAccepted == uint8_t(accepted);
 }
 
-static ClusterPairControlEndpoint runtimePairControlEndpoint(
-    uint128_t clusterUUID, uint128_t nodeUUID, const char *address)
-{
-  ClusterPairControlEndpoint endpoint = {};
-  endpoint.clusterUUID = clusterUUID;
-  endpoint.nodeUUID = nodeUUID;
-  endpoint.role = ClusterPairControlNodeRole::switchboard;
-  endpoint.address = IPAddress(address, true);
-  endpoint.port = uint16_t(ReservedPorts::clusterPairControl);
-  return endpoint;
-}
-
-static bool buildRuntimePairControlProjections(
-    uint128_t localNodeUUID, uint128_t remoteNodeUUID,
-    ProdigyLocalClusterPairControlProjection& local,
-    ProdigyLocalClusterPairControlProjection& remote)
-{
-  constexpr uint128_t localClusterUUID = 0x7101, remoteClusterUUID = 0x7201;
-  ClusterPairRoot root = {};
-  root.pairUUID = 0x72a1;
-  root.firstClusterUUID = localClusterUUID;
-  root.secondClusterUUID = remoteClusterUUID;
-  root.rootGeneration = 1;
-  for (uint32_t index = 0; index < root.root.size(); ++index) root.root[index] = uint8_t(0x81 + index);
-
-  const auto initiator = runtimePairControlEndpoint(localClusterUUID, localNodeUUID, "fd00:ffff:1234::1");
-  const auto responder = runtimePairControlEndpoint(remoteClusterUUID, remoteNodeUUID, "fd00:ffff:1234::2");
-  ClusterPairControlResolver localResolver = {}, remoteResolver = {};
-  if (!clusterPairPrepareControlResolver(root, initiator, responder, initiator, responder, 1,
-                                         "runtime-persistence-pair-control"_ctv, localResolver) ||
-      !clusterPairPrepareControlResolver(root, initiator, responder, responder, initiator, 1,
-                                         "runtime-persistence-pair-control"_ctv, remoteResolver)) return false;
-
-  std::array<uint8_t, 32> localKey = {}, remoteKey = {};
-  String localContext = {}, remoteContext = {};
-  uint128_t localPeer = 0, remotePeer = 0;
-  if (!localResolver.resolve(remoteResolver.localPublicClaim(), localKey, localContext, localPeer) ||
-      !remoteResolver.resolve(localResolver.localPublicClaim(), remoteKey, remoteContext, remotePeer) ||
-      localPeer != remoteNodeUUID || remotePeer != localNodeUUID) return false;
-
-  local = {};
-  local.protocolVersion = ProdigyLocalClusterPairControlProjection::version;
-  local.localClusterUUID = localClusterUUID;
-  local.nodeUUID = localNodeUUID;
-  local.committedAuthorityGeneration = 12;
-  remote = {};
-  remote.protocolVersion = ProdigyLocalClusterPairControlProjection::version;
-  remote.localClusterUUID = remoteClusterUUID;
-  remote.nodeUUID = remoteNodeUUID;
-  remote.committedAuthorityGeneration = 12;
-
-  ProdigyLocalClusterPairControlCredential localCredential = {}, remoteCredential = {};
-  localCredential.pairUUID = root.pairUUID;
-  localCredential.rootGeneration = root.rootGeneration;
-  localCredential.keyEpoch = 1;
-  localCredential.initiator = initiator;
-  localCredential.responder = responder;
-  localCredential.localClaim = localResolver.localPublicClaim();
-  localCredential.remoteClaim = remoteResolver.localPublicClaim();
-  localCredential.canonicalContext = std::move(localContext);
-  std::memcpy(localCredential.psk, localKey.data(), localKey.size());
-  remoteCredential.pairUUID = root.pairUUID;
-  remoteCredential.rootGeneration = root.rootGeneration;
-  remoteCredential.keyEpoch = 1;
-  remoteCredential.initiator = initiator;
-  remoteCredential.responder = responder;
-  remoteCredential.localClaim = remoteResolver.localPublicClaim();
-  remoteCredential.remoteClaim = localResolver.localPublicClaim();
-  remoteCredential.canonicalContext = std::move(remoteContext);
-  std::memcpy(remoteCredential.psk, remoteKey.data(), remoteKey.size());
-  OPENSSL_cleanse(localKey.data(), localKey.size());
-  OPENSSL_cleanse(remoteKey.data(), remoteKey.size());
-  local.credentials.push_back(std::move(localCredential));
-  remote.credentials.push_back(std::move(remoteCredential));
-  return prodigyLocalClusterPairControlProjectionValid(local, true) &&
-      prodigyLocalClusterPairControlProjectionValid(remote, true);
-}
-
-static bool runPairControlUntil(PersistenceRing& ring, const std::function<bool()>& complete, uint64_t timeoutMs)
-{
-  uint64_t elapsedMs = 0;
-  bool timedOut = false;
-  Ring::exit = false;
-  ring.tickAction = [&] {
-    if (complete()) { Ring::exit = true; return; }
-    elapsedMs += 5;
-    if (elapsedMs >= timeoutMs) { timedOut = true; Ring::exit = true; return; }
-    ring.armTick(5);
-  };
-  ring.armTick(1);
-  Ring::start();
-  ring.tickAction = {};
-  Ring::exit = false;
-  return !timedOut && complete();
-}
-
-static bool runPairControlFor(PersistenceRing& ring, uint64_t durationMs)
-{
-  uint64_t elapsedMs = 0;
-  Ring::exit = false;
-  ring.tickAction = [&] {
-    elapsedMs += 5;
-    if (elapsedMs >= durationMs) { Ring::exit = true; return; }
-    ring.armTick(5);
-  };
-  ring.armTick(1);
-  Ring::start();
-  ring.tickAction = {};
-  Ring::exit = false;
-  return elapsedMs >= durationMs;
-}
-
 template <typename... Args>
 static Message *runtimePersistenceMessage(String& buffer, NeuronTopic topic, Args&&...args)
 {
@@ -535,68 +408,6 @@ static void testPersistentWriterDetachesViewBackedSchemaFields(TestSuite& suite)
                    nested->second.equals("nested-secret"_ctv),
                "runtime_persistence_writer_detaches_nested_map_views");
 
-  ProdigyLocalClusterPairControlProjection localProjection = {}, remoteProjection = {};
-  const bool builtPairProjection = buildRuntimePairControlProjections(0x7301, 0x7302,
-                                                                        localProjection, remoteProjection);
-  if (!builtPairProjection || localProjection.credentials.size() != 1)
-  {
-    suite.expect(false, "runtime_persistence_writer_builds_pair_projection_view_fixture");
-    return;
-  }
-  auto privateProjection = localProjection;
-  privateProjection.protocolVersion = ProdigyLocalClusterPairControlProjection::privateDiscoveryVersion;
-  ProdigyPairPrivateDiscoveryStatus privateStatus = {};
-  privateStatus.pairUUID = privateProjection.credentials[0].pairUUID;
-  privateStatus.rootGeneration = privateProjection.credentials[0].rootGeneration;
-  privateStatus.peerClusterUUID = remoteProjection.localClusterUUID;
-  privateStatus.activationUUID = 0x7310;
-  privateStatus.phase = ProdigyPairPrivateDiscoveryPhase::prepared;
-  privateProjection.privateDiscoveryStatuses.push_back(privateStatus);
-  String privateBytes = {}; ProdigyLocalClusterPairControlProjection decodedPrivate = {};
-  suite.expect(prodigyLocalClusterPairControlProjectionValid(privateProjection, true) &&
-                   BitseryEngine::serialize(privateBytes, privateProjection) > 0 &&
-                   BitseryEngine::deserializeSafe(privateBytes, decodedPrivate) &&
-                   prodigyLocalClusterPairControlProjectionEqual(privateProjection, decodedPrivate),
-               "runtime_pair_private_projection_v3_round_trips_prepared_status");
-  if (!decodedPrivate.privateDiscoveryStatuses.empty()) decodedPrivate.privateDiscoveryStatuses[0].peerClusterUUID = 0x7fff;
-  suite.expect(!decodedPrivate.privateDiscoveryStatuses.empty() && !prodigyLocalClusterPairControlProjectionValid(decodedPrivate, true),
-               "runtime_pair_private_projection_rejects_unbound_peer");
-  auto& credential = localProjection.credentials[0];
-  String localClaimBacking(const_cast<uint8_t *>(credential.localClaim.data()), credential.localClaim.size(), Copy::yes,
-                           credential.localClaim.size());
-  String remoteClaimBacking(const_cast<uint8_t *>(credential.remoteClaim.data()), credential.remoteClaim.size(), Copy::yes,
-                            credential.remoteClaim.size());
-  String contextBacking(const_cast<uint8_t *>(credential.canonicalContext.data()), credential.canonicalContext.size(), Copy::yes,
-                        credential.canonicalContext.size());
-  const String expectedLocalClaim(const_cast<uint8_t *>(localClaimBacking.data()), localClaimBacking.size(), Copy::yes,
-                                  localClaimBacking.size());
-  const String expectedRemoteClaim(const_cast<uint8_t *>(remoteClaimBacking.data()), remoteClaimBacking.size(), Copy::yes,
-                                   remoteClaimBacking.size());
-  const String expectedContext(const_cast<uint8_t *>(contextBacking.data()), contextBacking.size(), Copy::yes,
-                               contextBacking.size());
-  credential.localClaim = String(const_cast<uint8_t *>(localClaimBacking.data()), localClaimBacking.size(), Copy::no,
-                                 localClaimBacking.size());
-  credential.remoteClaim = String(const_cast<uint8_t *>(remoteClaimBacking.data()), remoteClaimBacking.size(), Copy::no,
-                                  remoteClaimBacking.size());
-  credential.canonicalContext = String(const_cast<uint8_t *>(contextBacking.data()), contextBacking.size(), Copy::no,
-                                       contextBacking.size());
-  ProdigyPersistentLocalBrainState pairState = {};
-  pairState.uuid = localProjection.nodeUUID;
-  pairState.ownerClusterUUID = localProjection.localClusterUUID;
-  pairState.clusterPairControlProjection = std::move(localProjection);
-  const bool detachedPair = ProdigyPersistentStateWriter::detach(pairState);
-  std::memset(localClaimBacking.data(), 'l', localClaimBacking.size());
-  std::memset(remoteClaimBacking.data(), 'r', remoteClaimBacking.size());
-  std::memset(contextBacking.data(), 'c', contextBacking.size());
-  const auto& detachedCredential = pairState.clusterPairControlProjection.credentials[0];
-  suite.expect(detachedPair &&
-                   pairState.clusterPairControlProjection.protocolVersion == ProdigyLocalClusterPairControlProjection::version &&
-                   detachedCredential.localClaim.ownsMemory() &&
-                   detachedCredential.remoteClaim.ownsMemory() && detachedCredential.canonicalContext.ownsMemory() &&
-                   detachedCredential.localClaim.equals(expectedLocalClaim) &&
-                   detachedCredential.remoteClaim.equals(expectedRemoteClaim) &&
-                   detachedCredential.canonicalContext.equals(expectedContext),
-               "runtime_persistence_writer_detaches_pair_projection_claim_context_views");
 }
 
 static void testPersistentWriterPreservesTransportLifecycleSchema(TestSuite& suite)
@@ -3009,15 +2820,8 @@ static void testNeuronTransportCredentialLifecycleProjectionDurabilityAndCandida
   candidate.tlsPeerUUID = brainUUID;
   candidate.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   neuron.brain = &candidate;
-  ProdigyLocalClusterPairControlProjection ordinary = {};
-  ordinary.protocolVersion = ProdigyLocalClusterPairControlProjection::version;
-  ordinary.localClusterUUID = original.self.clusterUUID;
-  ordinary.nodeUUID = neuronUUID;
-  ordinary.committedAuthorityGeneration = prepared.committedAuthorityGeneration;
-  neuron.receiveClusterPairControlProjection(0x7145, ordinary);
-  suite.expect(candidateAuthenticated && candidate.transportLifecycleCandidate &&
-      neuron.pairProjectionPersistenceCalls == 0 && candidate.wBuffer.empty(),
-      "runtime_transport_lifecycle_candidate_allows_only_lifecycle_before_activation");
+  suite.expect(candidateAuthenticated && candidate.transportLifecycleCandidate && candidate.wBuffer.empty(),
+      "runtime_transport_lifecycle_candidate_awaits_activation_before_control");
 
   neuron.brain = &candidate;
   candidate.wBuffer.clear();
@@ -3053,203 +2857,15 @@ static void testNeuronTransportCredentialLifecycleProjectionDurabilityAndCandida
   stream.fd = candidate.fd = alternating.fd = -1;
 }
 
-static void testNeuronClusterPairControlProjectionDurabilityAndStreamFence(TestSuite& suite)
-{
-  constexpr uint128_t neuronUUID = uint128_t(0x7205), brainUUID = uint128_t(0x7204);
-  PersistenceRing ring = {}; ProjectionReceiptTestNeuron neuron = {};
-  NeuronBrainControlStream stream = {}; ProdigyTransportTLSStream remote = {};
-  const ProdigyTransportCredentialBootstrap credentials = projectionCredentialBootstrap(neuronUUID, brainUUID, 10);
-  reserveProjectionTransport(stream); reserveProjectionTransport(remote);
-  const bool authenticated = beginProjectionBrainControlTransport(neuron, stream, remote, credentials);
-  suite.expect(authenticated, "runtime_pair_projection_uses_authenticated_control_stream");
-  if (!authenticated) return;
-  stream.connected = true; stream.tlsPeerVerified = true; stream.tlsPeerUUID = brainUUID;
-  stream.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); neuron.brain = &stream;
-  ProdigyLocalClusterPairControlProjection projection = {};
-  projection.protocolVersion = ProdigyLocalClusterPairControlProjection::version;
-  projection.localClusterUUID = neuron.controlTransportCredentials.self.clusterUUID;
-  projection.nodeUUID = neuronUUID; projection.committedAuthorityGeneration = 12;
-  neuron.receiveClusterPairControlProjection(0x7208, projection);
-  suite.expect(neuron.pairProjectionPersistenceCalls == 1 && neuron.clusterPairControlProjectionPersistencePending &&
-      neuron.clusterPairControlProjection.protocolVersion == 0 && stream.wBuffer.empty(),
-      "runtime_pair_projection_waits_for_durable_receipt_before_install_or_ack");
-  stream.pendingSend = true; neuron.finishPairProjectionPersistence(true);
-  suite.expect(!neuron.clusterPairControlProjectionPersistencePending &&
-      prodigyLocalClusterPairControlProjectionEqual(neuron.clusterPairControlProjection, projection) && !stream.wBuffer.empty(),
-      "runtime_pair_projection_installs_durable_empty_revocation_projection");
-  stream.wBuffer.clear(); stream.pendingSend = false; neuron.clusterPairControlProjection = {};
-  neuron.receiveClusterPairControlProjection(0x7209, projection); stream.pendingSend = true; neuron.finishPairProjectionPersistence(false);
-  bool failedAck = false;
-  if (!stream.wBuffer.empty())
-  {
-    auto *message = reinterpret_cast<Message *>(stream.wBuffer.data());
-    if (message->topic == uint16_t(NeuronTopic::clusterPairControlCredentialsAck) &&
-        ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()))
-    {
-      uint8_t *args = message->args; uint128_t nonce = 0; uint64_t generation = 0; uint8_t accepted = 1;
-      Message::extractArg<ArgumentNature::fixed>(args, nonce);
-      Message::extractArg<ArgumentNature::fixed>(args, generation);
-      Message::extractArg<ArgumentNature::fixed>(args, accepted);
-      failedAck = nonce == uint128_t(0x7209) && generation == projection.committedAuthorityGeneration && accepted == 0;
-    }
-  }
-  suite.expect(neuron.clusterPairControlProjection.protocolVersion == 0 && failedAck,
-      "runtime_pair_projection_failed_receipt_does_not_install");
-  stream.wBuffer.clear(); stream.pendingSend = false;
-  neuron.receiveClusterPairControlProjection(0x7210, projection); ++stream.ioGeneration; neuron.finishPairProjectionPersistence(true);
-  suite.expect(neuron.clusterPairControlProjection.protocolVersion == 0 && stream.wBuffer.empty(),
-      "runtime_pair_projection_stale_generation_cannot_install_or_ack");
-  ProdigyLocalClusterPairControlProjection foreign = projection; ++foreign.nodeUUID;
-  neuron.receiveClusterPairControlProjection(0x7211, foreign);
-  suite.expect(neuron.pairProjectionPersistenceCalls == 3,
-      "runtime_pair_projection_rejects_foreign_local_owner_before_persistence");
-  neuron.controlTransportCredentials = projectionCredentialBootstrap(neuronUUID, brainUUID, 10);
-  neuron.controlTransportCredentials.authorizedPeers.clear();
-  neuron.receiveClusterPairControlProjection(0x7212, projection);
-  suite.expect(neuron.pairProjectionPersistenceCalls == 3,
-      "runtime_pair_projection_rejects_old_authenticated_stream_removed_from_roster");
-  neuron.controlTransportCredentials = projectionCredentialBootstrap(neuronUUID, brainUUID, 10);
-  neuron.receiveClusterPairControlProjection(0x7213, projection);
-  neuron.controlTransportCredentials.authorizedPeers.clear();
-  neuron.finishPairProjectionPersistence(true);
-  suite.expect(neuron.clusterPairControlProjection.protocolVersion == 0 && stream.wBuffer.empty(),
-      "runtime_pair_projection_revocation_before_receipt_cannot_install_or_ack");
-  ::close(stream.fd); stream.fd = -1;
-}
-
-static void testLocalPairProjectionMarkerBindsProjectionVersion(TestSuite& suite)
-{
-  constexpr uint64_t pairMarkerV1 = 0x5041495250524a31ULL;
-  constexpr uint64_t pairMarkerV2 = 0x5041495250524a32ULL;
-  auto replaceMarker = [](String& encoded, uint64_t from, uint64_t to) {
-    std::array<uint8_t, sizeof(from)> needle = {}, replacement = {};
-    std::memcpy(needle.data(), &from, sizeof(from));
-    std::memcpy(replacement.data(), &to, sizeof(to));
-    for (uint32_t offset = 0; offset + needle.size() <= encoded.size(); ++offset)
-      if (std::memcmp(encoded.data() + offset, needle.data(), needle.size()) == 0)
-      {
-        std::memcpy(encoded.data() + offset, replacement.data(), replacement.size());
-        return true;
-      }
-    return false;
-  };
-  auto encode = [](uint32_t version) {
-    ProdigyPersistentLocalBrainState state = {};
-    state.uuid = 0x72f1; state.ownerClusterUUID = 0x72f2;
-    state.clusterPairControlProjection.protocolVersion = version;
-    state.clusterPairControlProjection.localClusterUUID = state.ownerClusterUUID;
-    state.clusterPairControlProjection.nodeUUID = state.uuid;
-    state.clusterPairControlProjection.committedAuthorityGeneration = 11;
-    if (version == ProdigyLocalClusterPairControlProjection::version)
-    {
-      ProdigyClusterPairEpochStatus status = {};
-      status.protocolVersion = ProdigyClusterPairEpochProtocolVersion;
-      status.pairUUID = 0x72f3; status.rootGeneration = 1;
-      status.sourceClusterUUID = state.ownerClusterUUID; status.peerClusterUUID = 0x72f4;
-      status.agreedKeyEpoch = status.oldEpoch = 1; status.nextEpoch = 2;
-      status.agreementUUID = 0x72f5; status.phase = ProdigyClusterPairEpochPhase::prepared;
-      status.authorityGeneration = 11;
-      (void)prodigyClusterPairEpochAgreementDigest(status.pairUUID, status.rootGeneration,
-          status.sourceClusterUUID, status.peerClusterUUID, status.agreementUUID, status.oldEpoch,
-          status.nextEpoch, status.agreementDigest);
-      state.clusterPairControlProjection.epochStatuses.push_back(std::move(status));
-    }
-    String encoded = {}; BitseryEngine::serialize(encoded, state);
-    return encoded;
-  };
-
-  String v2 = encode(2);
-  ProdigyPersistentLocalBrainState restored = {};
-  const bool v2RoundTrip = BitseryEngine::deserializeSafe(v2, restored) &&
-      restored.clusterPairControlProjection.protocolVersion == 2 &&
-      restored.clusterPairControlProjection.committedAuthorityGeneration == 11;
-  const bool v2RelabeledV1Rejected = replaceMarker(v2, pairMarkerV2, pairMarkerV1) &&
-      !BitseryEngine::deserializeSafe(v2, restored);
-
-  String v1 = encode(1);
-  const bool v1RelabeledV2Rejected = replaceMarker(v1, pairMarkerV1, pairMarkerV2) &&
-      !BitseryEngine::deserializeSafe(v1, restored);
-  ProdigyPersistentLocalBrainState emptyV2 = {};
-  emptyV2.uuid = 0x72f6; emptyV2.ownerClusterUUID = 0x72f7;
-  emptyV2.clusterPairControlProjection.protocolVersion = ProdigyLocalClusterPairControlProjection::version;
-  emptyV2.clusterPairControlProjection.localClusterUUID = emptyV2.ownerClusterUUID;
-  emptyV2.clusterPairControlProjection.nodeUUID = emptyV2.uuid;
-  emptyV2.clusterPairControlProjection.committedAuthorityGeneration = 11;
-  String legacyShape = {}; BitseryEngine::serialize(legacyShape, emptyV2);
-  const bool emptyV2UsesV1Layout = BitseryEngine::deserializeSafe(legacyShape, restored) &&
-      restored.clusterPairControlProjection.protocolVersion == ProdigyLocalClusterPairControlProjection::legacyVersion1 &&
-      restored.clusterPairControlProjection.epochStatuses.empty();
-  suite.expect(v2RoundTrip && v2RelabeledV1Rejected && v1RelabeledV2Rejected && emptyV2UsesV1Layout,
-      "runtime_pair_projection_marker_binds_v1_v2_public_layout");
-}
-
-static ProdigyLocalCousinServicePermission runtimePersistenceCousinPermission(
-    uint128_t permissionUUID, uint128_t localClusterUUID, uint64_t acceptedAuthorityGeneration)
-{
-  ProdigyLocalCousinServicePermission permission = {};
-  permission.permissionUUID = permissionUUID;
-  permission.pairUUID = 0x73a1;
-  permission.logicalWorkloadUUID = 0x73a2;
-  permission.logicalServiceUUID = 0x73a3;
-  permission.localClusterUUID = localClusterUUID;
-  permission.peerClusterUUID = 0x73a4;
-  permission.localHalf = CousinRouteHalf::source;
-  permission.localApplicationID = 73;
-  permission.peerApplicationID = 74;
-  permission.localCousinServicePrefix = MeshServices::generateStatefulService(73, 3);
-  permission.peerCousinServicePrefix = MeshServices::generateStatefulService(74, 3);
-  permission.slots.insert(7);
-  permission.localDeploymentID = (uint64_t(permission.localApplicationID) << 48) | 0x73a5;
-  for (uint32_t index = 0; index < 64; ++index)
-  {
-    permission.canonicalPlanSHA256.append('a');
-    permission.artifactSHA256.append('b');
-  }
-  permission.artifactBytes = 4096;
-  permission.generation = 1;
-  permission.acceptedAuthorityGeneration = acceptedAuthorityGeneration;
-  permission.state = ProdigyLocalCousinServicePermissionState::active;
-  return permission;
-}
-
-static void testPersistentLocalCousinServicePermissions(TestSuite& suite)
+static void testPersistentMachineFragmentRegistry(TestSuite& suite)
 {
   constexpr uint128_t localClusterUUID = uint128_t(0x73b1);
   constexpr uint64_t authorityGeneration = 12;
   ProdigyPersistentBrainSnapshot snapshot = {};
   snapshot.brainConfig.clusterUUID = localClusterUUID;
   snapshot.masterAuthority.runtimeState.generation = authorityGeneration;
-  snapshot.masterAuthority.runtimeState.localCousinServicePermissions.push_back(
-      runtimePersistenceCousinPermission(0x73b2, localClusterUUID, authorityGeneration));
-
-  String runtimeWire = {};
-  ProdigyMasterAuthorityRuntimeState runtimeCopy = snapshot.masterAuthority.runtimeState;
-  BitseryEngine::serialize(runtimeWire, runtimeCopy);
-  ProdigyMasterAuthorityRuntimeState runtimeRestored = {};
-  const bool runtimeRoundTrip = BitseryEngine::deserializeSafe(runtimeWire, runtimeRestored) &&
-      prodigyLocalCousinServicePermissionsEqual(
-          runtimeRestored.localCousinServicePermissions,
-          snapshot.masterAuthority.runtimeState.localCousinServicePermissions);
-
-  // Version fifteen's bounded policy tail must not be interpreted as a v14
-  // epoch-operation tail.  The version marker immediately precedes v15.
-  String relabeled = runtimeWire;
-  uint64_t legacyVersion = 14;
-  if (relabeled.size() >= 2 * sizeof(uint64_t))
-    std::memcpy(relabeled.data() + sizeof(uint64_t), &legacyVersion, sizeof(legacyVersion));
-  ProdigyMasterAuthorityRuntimeState relabeledState = {};
-  const bool legacyRelabelRejected = relabeled.size() >= 2 * sizeof(uint64_t) &&
-      !BitseryEngine::deserializeSafe(relabeled, relabeledState);
-
-  // A legacy runtime record has no policy tail.  Decoding it into a reused
-  // state must remove stale policy that was learned from a newer authority.
-  ProdigyMasterAuthorityRuntimeState legacyRuntime = {};
-  legacyRuntime.generation = authorityGeneration;
-  String legacyWire = {};
-  BitseryEngine::serialize(legacyWire, legacyRuntime);
-  ProdigyMasterAuthorityRuntimeState reused = snapshot.masterAuthority.runtimeState;
-  const bool legacyCatchupClearsPermissions = BitseryEngine::deserializeSafe(legacyWire, reused) &&
-      reused.localCousinServicePermissions.empty();
+  snapshot.masterAuthority.runtimeState.machineFragmentAssignments.push_back({uint128_t(0x73b2), 0x000001u});
+  snapshot.masterAuthority.runtimeState.machineFragmentAssignments.push_back({uint128_t(0x73b3), 0x000002u});
 
   ScopedPersistentRoot root = {};
   ProdigyPersistentStateStore store(root.path);
@@ -3259,273 +2875,32 @@ static void testPersistentLocalCousinServicePermissions(TestSuite& suite)
   ProdigyPersistentStateStore reopened(root.path);
   ProdigyPersistentBrainSnapshot restored = {};
   const bool restartRoundTrip = saved && reopened.loadBrainSnapshot(restored, &failure) &&
-      prodigyLocalCousinServicePermissionsEqual(
-          restored.masterAuthority.runtimeState.localCousinServicePermissions,
-          snapshot.masterAuthority.runtimeState.localCousinServicePermissions);
+      restored.masterAuthority.runtimeState.machineFragmentAssignments ==
+          snapshot.masterAuthority.runtimeState.machineFragmentAssignments;
   reopened.close();
 
-  ProdigyPersistentBrainSnapshot malformed = snapshot;
-  malformed.masterAuthority.runtimeState.localCousinServicePermissions[0].acceptedAuthorityGeneration =
-      authorityGeneration + 1;
   ProdigyPersistentBrainSnapshot publicSnapshot = {};
   ProdigyPersistentBrainSnapshotSecrets secrets = {};
   String malformedFailure = {};
-  const bool malformedWriteRejected =
-      !prodigyExtractPersistentBrainSnapshotSecrets(malformed, publicSnapshot, secrets, &malformedFailure) &&
-      malformedFailure.equals("persistent brain snapshot local cousin service permission is malformed"_ctv);
-  malformedFailure.clear();
-  const bool malformedReadRejected =
-      !prodigyApplyPersistentBrainSnapshotSecrets(malformed, secrets, &malformedFailure) &&
-      malformedFailure.equals("persistent brain snapshot local cousin service permission is malformed"_ctv);
-
   ProdigyPersistentBrainSnapshot malformedMachineFragments = snapshot;
   malformedMachineFragments.masterAuthority.runtimeState.machineFragmentAssignments.push_back(
-      {uint128_t(0x73b3), 0x01000000u});
-  malformedFailure.clear();
+      {uint128_t(0x73b4), 0x01000000u});
   const bool malformedMachineFragmentsWriteRejected =
       !prodigyExtractPersistentBrainSnapshotSecrets(
           malformedMachineFragments, publicSnapshot, secrets, &malformedFailure) &&
       malformedFailure.equals("persistent brain snapshot machine fragment registry is malformed"_ctv);
+  ProdigyPersistentBrainSnapshot duplicateMachineFragments = snapshot;
+  duplicateMachineFragments.masterAuthority.runtimeState.machineFragmentAssignments[1].fragment =
+      duplicateMachineFragments.masterAuthority.runtimeState.machineFragmentAssignments[0].fragment;
+  malformedFailure.clear();
+  const bool duplicateMachineFragmentsWriteRejected =
+      !prodigyExtractPersistentBrainSnapshotSecrets(
+          duplicateMachineFragments, publicSnapshot, secrets, &malformedFailure) &&
+      malformedFailure.equals("persistent brain snapshot machine fragment registry is malformed"_ctv);
   secrets.clear();
 
-  suite.expect(runtimeRoundTrip && legacyRelabelRejected && legacyCatchupClearsPermissions &&
-                   restartRoundTrip && malformedWriteRejected && malformedReadRejected &&
-                   malformedMachineFragmentsWriteRejected,
-               "runtime_persistence_local_cousin_service_permissions_roundtrip_relabel_catchup_and_validation");
-}
-
-static void testNeuronForwardsFirstPairEpochProposalOnlyOnCurrentAuthorizedChannel(TestSuite& suite)
-{
-  constexpr uint128_t neuronUUID = uint128_t(0x72e1), brainUUID = uint128_t(0x72e2), remoteNodeUUID = uint128_t(0x72e3);
-  ProjectionReceiptTestNeuron neuron = {};
-  NeuronBrainControlStream stream = {}; ProdigyTransportTLSStream remote = {};
-  const ProdigyTransportCredentialBootstrap credentials = projectionCredentialBootstrap(neuronUUID, brainUUID, 10);
-  reserveProjectionTransport(stream); reserveProjectionTransport(remote);
-  const bool authenticated = beginProjectionBrainControlTransport(neuron, stream, remote, credentials);
-  suite.expect(authenticated, "runtime_pair_epoch_status_uses_authenticated_control_stream");
-  if (!authenticated) return;
-  stream.connected = true; stream.tlsPeerVerified = true; stream.tlsPeerUUID = brainUUID;
-  stream.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); neuron.brain = &stream;
-  ProdigyLocalClusterPairControlProjection remoteProjection = {};
-  const bool projectionBuilt = buildRuntimePairControlProjections(neuronUUID, remoteNodeUUID,
-      neuron.clusterPairControlProjection, remoteProjection);
-  // A newly proposed epoch must cross the existing v1 carrier before either
-  // side can persist a v2 staged projection.
-  neuron.clusterPairControlProjection.protocolVersion = ProdigyLocalClusterPairControlProjection::legacyVersion1;
-  neuron.pairControlRuntime = std::make_unique<SwitchboardPairControlRuntime>();
-  neuron.pairControlRuntime->onEpochStatus = [&neuron](const ProdigyClusterPairEpochReceipt& receipt) {
-    neuron.forwardClusterPairEpochStatus(receipt);
-  };
-
-  ProdigyClusterPairEpochReceipt receipt = {};
-  receipt.localEndpoint = runtimePairControlEndpoint(uint128_t(0x7101), neuronUUID, "fd00:ffff:1234::1");
-  receipt.remoteEndpoint = runtimePairControlEndpoint(uint128_t(0x7201), remoteNodeUUID, "fd00:ffff:1234::2");
-  receipt.wireEpoch = 1; receipt.projectionGeneration = 12;
-  auto& status = receipt.status;
-  status.protocolVersion = ProdigyClusterPairEpochProtocolVersion;
-  status.pairUUID = uint128_t(0x72a1); status.rootGeneration = 1;
-  status.sourceClusterUUID = receipt.remoteEndpoint.clusterUUID;
-  status.peerClusterUUID = receipt.localEndpoint.clusterUUID;
-  status.agreedKeyEpoch = 1; status.agreementUUID = uint128_t(0x72e5);
-  status.oldEpoch = 1; status.nextEpoch = 2; status.phase = ProdigyClusterPairEpochPhase::prepared;
-  status.authorityGeneration = 12;
-  const bool digest = prodigyClusterPairEpochAgreementDigest(status.pairUUID, status.rootGeneration,
-      status.sourceClusterUUID, status.peerClusterUUID, status.agreementUUID, status.oldEpoch,
-      status.nextEpoch, status.agreementDigest);
-  // This fixture observes the constructed frame only; a live Ring send is
-  // neither needed nor valid without the production dispatcher.
-  stream.pendingSend = true;
-  if (digest) neuron.pairControlRuntime->onEpochStatus(receipt);
-  bool forwarded = false;
-  if (!stream.wBuffer.empty())
-  {
-    auto *message = reinterpret_cast<Message *>(stream.wBuffer.data());
-    String serialized = {};
-    if (message->topic == uint16_t(NeuronTopic::clusterPairEpochStatus) &&
-        ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()))
-    {
-      uint8_t *args = message->args; Message::extractToStringView(args, serialized);
-      ProdigyClusterPairEpochReceipt decoded = {};
-      forwarded = args == message->terminal() && BitseryEngine::deserializeSafe(serialized, decoded) &&
-          decoded.projectionGeneration == receipt.projectionGeneration && decoded.wireEpoch == receipt.wireEpoch &&
-          decoded.status.agreementUUID == receipt.status.agreementUUID;
-    }
-  }
-  stream.wBuffer.clear();
-  // A peer can finish its local staging before this side sees the prepared
-  // status. Its ready status must still cross the old carrier to let the local
-  // authority stage; only that authority may count next-epoch readiness.
-  status.phase = ProdigyClusterPairEpochPhase::ready;
-  neuron.pairControlRuntime->onEpochStatus(receipt);
-  const bool readyOnOldForwarded = !stream.wBuffer.empty();
-  stream.wBuffer.clear();
-  receipt.wireEpoch = 2;
-  neuron.pairControlRuntime->onEpochStatus(receipt);
-  const bool unapprovedNextDropped = stream.wBuffer.empty();
-  receipt.wireEpoch = 1;
-  ++receipt.projectionGeneration;
-  neuron.pairControlRuntime->onEpochStatus(receipt);
-  const bool staleProjectionDropped = stream.wBuffer.empty();
-  --receipt.projectionGeneration;
-  neuron.controlTransportCredentials.authorizedPeers.clear();
-  neuron.pairControlRuntime->onEpochStatus(receipt);
-  const bool removedAuthorityDropped = stream.wBuffer.empty();
-  neuron.controlTransportCredentials = projectionCredentialBootstrap(neuronUUID, brainUUID, 10);
-  neuron.brain = nullptr;
-  neuron.pairControlRuntime->onEpochStatus(receipt);
-  suite.expect(projectionBuilt && digest && forwarded && readyOnOldForwarded && unapprovedNextDropped &&
-      staleProjectionDropped && removedAuthorityDropped && stream.wBuffer.empty(),
-      "runtime_pair_epoch_status_forwards_first_proposal_on_v1_only_to_current_authorized_brain_channel");
-  neuron.pairControlRuntime.reset();
-  ::close(stream.fd); stream.fd = -1;
-}
-
-static void testClusterPairRuntimeRequiresFreshDurableProjectionAfterRestart(TestSuite& suite)
-{
-  if (const char *enabled = std::getenv("PRODIGY_TEST_PAIR_CONTROL_RING");
-      enabled == nullptr || std::strcmp(enabled, "1") != 0)
-  {
-    suite.expect(true, "runtime_pair_restart_activation_ring_subcase_skipped_without_provisioned_ipv6");
-    return;
-  }
-
-  constexpr uint128_t neuronUUID = uint128_t(0x7215), brainUUID = uint128_t(0x7214), remoteNodeUUID = uint128_t(0x7216);
-  PersistenceRing ring = {};
-  ProjectionReceiptTestNeuron neuron = {};
-  NeuronBrainControlStream stream = {};
-  ProdigyTransportTLSStream remoteBrain = {};
-  SwitchboardPairControlRuntime remoteCarrier = {};
-  ProdigyLocalClusterPairControlProjection cached = {}, remoteProjection = {};
-  const bool projectionsBuilt = buildRuntimePairControlProjections(neuronUUID, remoteNodeUUID, cached, remoteProjection);
-  suite.expect(projectionsBuilt, "runtime_pair_restart_builds_complementary_cached_projection");
-  if (!projectionsBuilt) return;
-
-  reserveProjectionTransport(stream);
-  reserveProjectionTransport(remoteBrain);
-  const ProdigyTransportCredentialBootstrap credentials = projectionCredentialBootstrap(neuronUUID, brainUUID, 10);
-  const bool authenticated = beginProjectionBrainControlTransport(neuron, stream, remoteBrain, credentials);
-  suite.expect(authenticated, "runtime_pair_restart_fresh_master_control_stream_is_authenticated");
-  if (!authenticated) return;
-
-  stream.connected = true;
-  stream.tlsPeerVerified = true;
-  stream.tlsPeerUUID = brainUUID;
-  stream.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-  neuron.brain = &stream;
-  neuron.clusterPairControlProjection = cached;
-
-  const bool remoteInstalled = remoteCarrier.installProjection(remoteProjection);
-  const bool remoteStarted = remoteInstalled && remoteCarrier.start();
-  const bool localStarted = remoteStarted && neuron.startClusterPairControlRuntime();
-  suite.expect(remoteInstalled && remoteStarted && localStarted,
-               "runtime_pair_restart_starts_remote_carrier_and_empty_local_runtime");
-
-  // A saved credential set may fence rollback, but it must not open a carrier
-  // until the current authenticated Brain durably republishes it.
-  const bool cachedStayedInactive = localStarted && runPairControlFor(ring, 1500) &&
-      neuron.pairControlRuntime != nullptr && neuron.pairControlRuntime->readyCount() == 0 && remoteCarrier.readyCount() == 0;
-  suite.expect(cachedStayedInactive, "runtime_pair_restart_cached_projection_does_not_activate_before_fresh_delivery");
-
-  if (localStarted)
-  {
-    stream.pendingSend = true;
-    neuron.receiveClusterPairControlProjection(0x7217, cached);
-    const bool awaitingDurability = neuron.clusterPairControlProjectionPersistencePending &&
-        neuron.pairProjectionPersistenceCalls == 1 && neuron.pairControlRuntime->readyCount() == 0;
-    neuron.finishPairProjectionPersistence(true);
-    const bool activated = awaitingDurability && runPairControlUntil(ring, [&] {
-      return neuron.pairControlRuntime->readyCount() == 1 && remoteCarrier.readyCount() == 1;
-    }, 4000);
-    suite.expect(activated, "runtime_pair_restart_fresh_authenticated_durable_projection_activates_carrier");
-
-    ProdigyLocalClusterPairControlProjection revoked = {};
-    revoked.protocolVersion = ProdigyLocalClusterPairControlProjection::version;
-    revoked.localClusterUUID = cached.localClusterUUID;
-    revoked.nodeUUID = cached.nodeUUID;
-    revoked.committedAuthorityGeneration = cached.committedAuthorityGeneration + 1;
-    stream.pendingSend = true;
-    neuron.receiveClusterPairControlProjection(0x7218, revoked);
-    const bool revocationAwaitingDurability = neuron.clusterPairControlProjectionPersistencePending &&
-        neuron.pairProjectionPersistenceCalls == 2;
-    neuron.finishPairProjectionPersistence(true);
-    const bool revokedInactive = revocationAwaitingDurability && runPairControlUntil(ring, [&] {
-      return neuron.pairControlRuntime->readyCount() == 0 && remoteCarrier.readyCount() == 0;
-    }, 4000);
-    suite.expect(revokedInactive, "runtime_pair_restart_durable_empty_revocation_stays_inactive");
-  }
-
-  const bool quiesced = runPairControlUntil(ring, [&] {
-    const bool local = !neuron.pairControlRuntime || neuron.pairControlRuntime->quiesce();
-    return local && remoteCarrier.quiesce();
-  }, 3000);
-  suite.expect(quiesced, "runtime_pair_restart_quiesces_all_started_carriers");
-  ::close(stream.fd);
-  stream.fd = -1;
-}
-
-static void testClusterPairProjectionWriterUsesColocatedNeuronAuthority(TestSuite& suite)
-{
-  PersistenceRing ring;
-  ScopedPersistentRoot root;
-  ProdigyPersistentStateStore store(root.path);
-  auto io = ProdigyArtifactIO::startOwned();
-  suite.expect(io != nullptr, "runtime_pair_colocated_writer_starts");
-  if (!io) return;
-  auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io);
-  livePersistentWriter = writer;
-  ProdigyTransportCredentialAuthorityRoot authority;
-  authority.authorityEpoch = 7; authority.keyEpoch = 9; authority.authorityGeneration = 10;
-  std::memset(authority.root, 0x63, sizeof(authority.root));
-  Vector<ProdigyTransportCredentialEnrollment> ledger;
-  auto ownBrain = projectionEnrollment(0x7303, 0x7301, 10);
-  auto ownNeuron = ownBrain; ownNeuron.operationUUID = 0x7304;
-  ownNeuron.role = ProdigyTransportCredentialNodeRole::neuron;
-  auto otherBrain = ownBrain; otherBrain.operationUUID = 0x7305; otherBrain.nodeUUID = 0x7302;
-  ledger.push_back(ownBrain); ledger.push_back(ownNeuron); ledger.push_back(otherBrain);
-  persistentLocalBrainState = {};
-  const bool built = prodigyBuildLocalTransportCredentialState(authority, ledger, ownBrain.nodeUUID,
-      ProdigyTransportCredentialNodeRole::brain, persistentLocalBrainState, 10);
-  suite.expect(built, "runtime_pair_colocated_writer_has_real_dual_role_state");
-  bool ownDurable = false, revocationDurable = false, removedRejected = false;
-  ProdigyHostControlNetwork network;
-  if (built)
-  {
-    ProdigyNeuron neuron(network);
-    ProdigyLocalClusterPairControlProjection projection;
-    projection.protocolVersion = ProdigyLocalClusterPairControlProjection::version;
-    projection.localClusterUUID = ownBrain.clusterUUID; projection.nodeUUID = ownBrain.nodeUUID;
-    projection.committedAuthorityGeneration = 11;
-    const bool admitted = neuron.persistClusterPairControlProjection(projection, ownBrain.nodeUUID, [&](bool durable) {
-      ownDurable = durable;
-      if (!durable) { Ring::exit = true; return; }
-      auto revoke = neuron.controlTransportCredentials;
-      OPENSSL_cleanse(revoke.self.secret, sizeof(revoke.self.secret));
-      revoke.committedAuthorityGeneration = 12;
-      revoke.authorizedPeers.erase(std::remove_if(revoke.authorizedPeers.begin(), revoke.authorizedPeers.end(),
-          [&](const auto& peer) { return peer.nodeUUID == otherBrain.nodeUUID; }), revoke.authorizedPeers.end());
-      if (!neuron.persistTransportCredentialPeerProjection(revoke, [&](bool removed) {
-        revocationDurable = removed;
-        auto forbidden = projection; forbidden.committedAuthorityGeneration = 13;
-        removedRejected = !neuron.persistClusterPairControlProjection(forbidden, otherBrain.nodeUUID,
-            [&](bool) { suite.expect(false, "runtime_pair_revoked_writer_must_not_persist"); });
-        Ring::exit = true;
-      })) Ring::exit = true;
-    });
-    suite.expect(admitted, "runtime_pair_colocated_master_writer_admits_own_neuron");
-    if (admitted) { ring.armDeadline(3000); Ring::start(); }
-    suite.expect(!ring.timedOut && ownDurable && revocationDurable && removedRejected &&
-        persistentLocalBrainState.clusterPairControlProjection.committedAuthorityGeneration == 11,
-        "runtime_pair_colocated_master_durable_and_revoked_foreign_sender_rejected");
-  }
-  suite.expect(writer->drainForExec(), "runtime_pair_colocated_writer_drains");
-  writer.reset(); livePersistentWriter.reset();
-  io->stop(); ring.drainStoppedIO(); io.reset();
-  (void)network.shutdown(); store.close();
-  ProdigyPersistentStateStore reopened(root.path);
-  ProdigyPersistentLocalBrainState restored;
-  suite.expect(reopened.loadLocalBrainState(restored) && restored.clusterPairControlProjection.committedAuthorityGeneration == 11,
-      "runtime_pair_colocated_writer_cold_restore_preserves_only_authorized_projection");
-  reopened.close(); persistentLocalBrainState = {};
+  suite.expect(restartRoundTrip && malformedMachineFragmentsWriteRejected && duplicateMachineFragmentsWriteRejected,
+               "runtime_persistence_machine_fragment_registry_roundtrip_and_validation");
 }
 
 int main(void)
@@ -3547,7 +2922,7 @@ int main(void)
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "machine-fragment-registry") == 0)
   {
-    testPersistentLocalCousinServicePermissions(suite);
+    testPersistentMachineFragmentRegistry(suite);
     return suite.failed == 0 ? 0 : 1;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
@@ -3558,9 +2933,6 @@ int main(void)
     std::printf("STATEUPLOAD_INVENTORY_DIAGNOSTICS_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
-  testClusterPairProjectionWriterUsesColocatedNeuronAuthority(suite);
-  testNeuronClusterPairControlProjectionDurabilityAndStreamFence(suite);
-  testClusterPairRuntimeRequiresFreshDurableProjectionAfterRestart(suite);
   testExplicitBrainSnapshotResetSkipsInvalidSnapshotDecode(suite);
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "reentrant-update-persistence") == 0)
@@ -3646,9 +3018,7 @@ int main(void)
   testDurableMaterializedRecoveryHistoricalCull(suite);
   testNeuronTransportCredentialPeerProjectionDurabilityAndStreamFence(suite);
   testNeuronTransportCredentialLifecycleProjectionDurabilityAndCandidateFence(suite);
-  testLocalPairProjectionMarkerBindsProjectionVersion(suite);
-  testPersistentLocalCousinServicePermissions(suite);
-  testNeuronForwardsFirstPairEpochProposalOnlyOnCurrentAuthorizedChannel(suite);
+  testPersistentMachineFragmentRegistry(suite);
   testBundleExecPersistsResetRuntimeCoordinator(suite);
   return suite.failed == 0 ? 0 : 1;
 }

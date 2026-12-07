@@ -599,66 +599,6 @@ static int runContainerEnvironmentSanitizationProbe(void)
   return WEXITSTATUS(status);
 }
 
-static bool readIPv6ForwardingValue(const char *scope, char& value)
-{
-  String path = {};
-  path.assign("/proc/sys/net/ipv6/conf/"_ctv);
-  path.append(scope);
-  path.append("/forwarding"_ctv);
-  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  char bytes[2] = {};
-  const ssize_t count = fd >= 0 ? read(fd, bytes, sizeof(bytes)) : -1;
-  if (fd >= 0) close(fd);
-  if (count != 2 || bytes[1] != '\n') return false;
-  value = bytes[0];
-  return true;
-}
-
-static int runGatewayForwardingNamespaceProbe()
-{
-  const int caller = open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
-  char callerBefore = 0;
-  if (caller < 0 || !readIPv6ForwardingValue("all", callerBefore)) return 19;
-  String sameNamespaceFailure = {};
-  if (configureCrossClusterMasqueGatewayIPv6Forwarding(caller, caller, String("lo"_ctv), 0x700, &sameNamespaceFailure) ||
-      sameNamespaceFailure.size() == 0) return 19;
-  char callerAfter = 0;
-  if (!readIPv6ForwardingValue("all", callerAfter) || callerAfter != callerBefore) return 19;
-  if (unshare(CLONE_NEWNET) != 0) return 20;
-  const int gateway = open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
-  if (gateway < 0 || setns(caller, CLONE_NEWNET) != 0) return 21;
-
-  String failure = {};
-  const bool configured = configureCrossClusterMasqueGatewayIPv6Forwarding(gateway, caller, String("lo"_ctv), 0x701, &failure);
-  struct stat current = {}, expected = {};
-  const bool restored = fstat(caller, &expected) == 0 &&
-      stat("/proc/self/ns/net", &current) == 0 && current.st_ino == expected.st_ino;
-  if (!configured || !restored) return 22;
-  if (setns(gateway, CLONE_NEWNET) != 0) return 23;
-  char all = 0, defaults = 0, loopback = 0;
-  if (!readIPv6ForwardingValue("all", all) || !readIPv6ForwardingValue("default", defaults) ||
-      !readIPv6ForwardingValue("lo", loopback) || all != '1' || defaults != '1' || loopback != '1') return 24;
-  if (setns(caller, CLONE_NEWNET) != 0) return 25;
-
-  // A normal application receives a separate fresh namespace and does not
-  // invoke the gateway-only helper.
-  if (unshare(CLONE_NEWNET) != 0) return 26;
-  char ordinary = 0;
-  if (!readIPv6ForwardingValue("all", ordinary) || ordinary != '0') return 27;
-  if (setns(caller, CLONE_NEWNET) != 0) return 28;
-
-  // The failure path writes only in a third disposable namespace and must
-  // restore the caller before startContainer can signal the child to exec.
-  if (unshare(CLONE_NEWNET) != 0) return 29;
-  const int rejectedNamespace = open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
-  if (rejectedNamespace < 0 || setns(caller, CLONE_NEWNET) != 0) return 30;
-  String rejected = {};
-  const bool rejectedSafely = !configureCrossClusterMasqueGatewayIPv6Forwarding(rejectedNamespace, caller, String("missing"_ctv), 0x702, &rejected) &&
-      rejected.size() > 0 && stat("/proc/self/ns/net", &current) == 0 && current.st_ino == expected.st_ino;
-  close(rejectedNamespace); close(gateway); close(caller);
-  return rejectedSafely ? 0 : 31;
-}
-
 class RootCgroupProbeNeuron final : public NeuronBase {
 public:
   void pushContainer(Container *) override {}
@@ -709,28 +649,13 @@ static bool nonDaemonNeuronRootCgroupProbe()
   return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-static bool gatewayForwardingNamespaceProbe()
-{
-  const pid_t child = fork();
-  if (child < 0) return false;
-  if (child == 0) _exit(runGatewayForwardingNamespaceProbe());
-  int status = 0;
-  return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
-
 int main(int argc, char **argv)
 {
+  (void)argv;
   TestSuite suite;
-  if (argc == 2 && std::strcmp(argv[1], "--gateway-forwarding-only") == 0)
-  {
-    suite.expect(gatewayForwardingNamespaceProbe(),
-                 "gateway_ipv6_forwarding_isolated_namespace_setup_and_ordinary_default");
-    return suite.failed == 0 ? 0 : 1;
-  }
   if (argc != 1) return 2;
-  suite.expect(gatewayForwardingNamespaceProbe(),
-               "gateway_ipv6_forwarding_isolated_namespace_setup_and_ordinary_default");
   testRestoredCgroupPIDParsing(suite);
+
 
   ProdigyLinuxCPUList cpus = {};
   String formattedCPUs = {};

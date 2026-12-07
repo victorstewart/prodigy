@@ -6,14 +6,12 @@ set(_harness "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_dev_netns_harness.sh")
 set(_launcher "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_dev_test_cluster.sh")
 set(_provider "${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.provider.sh")
 set(_mothership "${PRODIGY_ROOT}/prodigy/mothership/mothership.cpp")
-set(_pair_control_boundary "${PRODIGY_ROOT}/prodigy/mothership/mothership.pair.control.boundary.h")
 set(_mothership_cluster_test "${PRODIGY_ROOT}/prodigy/mothership/mothership.cluster.test.h")
 set(_virtual_datacenter "${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.h")
 file(READ "${_harness}" _source)
 file(READ "${_launcher}" _launcher_source)
 file(READ "${_provider}" _provider_source)
 file(READ "${_mothership}" _mothership_source)
-file(READ "${_pair_control_boundary}" _pair_control_boundary_source)
 file(READ "${_mothership_cluster_test}" _mothership_cluster_test_source)
 file(READ "${_virtual_datacenter}" _virtual_datacenter_source)
 
@@ -218,26 +216,6 @@ string(FIND "${_source}" "prodigy_dev_two_cluster_coexistence.sh" _two_cluster_d
 if(_two_cluster_option EQUAL -1 OR _two_cluster_dispatch EQUAL -1)
    message(FATAL_ERROR "netns harness must dispatch the bounded two-cluster coexistence client")
 endif()
-
-# A one-way pair fault is valid only when the sealed provider attests to the
-# exact router wire it observed installed and then absent after restoration.
-foreach(_required IN ITEMS
-   "pair_control_fault_rule_witness"
-   "first0-to-second0-DROP"
-   "second0-to-first0-DROP"
-   "installRule=%s restoreRule=%s"
-   "pair_control_fault_rule_present \"\$side\"; then return 1; else present=\$?; fi")
-   string(FIND "${_provider_source}" "${_required}" _position)
-   if(_position EQUAL -1)
-      message(FATAL_ERROR "pair-control provider must retain exact directional install/restore witnesses: ${_required}")
-   endif()
-endforeach()
-foreach(_required IN ITEMS "mothershipPairControlFaultRuleWitness" "installRule={} restoreRule={}")
-   string(FIND "${_pair_control_boundary_source}" "${_required}" _position)
-   if(_position EQUAL -1)
-      message(FATAL_ERROR "Mothership must validate the sealed directional pair-fault rule witness: ${_required}")
-   endif()
-endforeach()
 
 foreach(_transport_client IN ITEMS prodigy_dev_transport_lifecycle_qualification.sh prodigy_dev_transport_offline_add_qualification.sh)
    file(READ "${PRODIGY_ROOT}/prodigy/dev/tests/${_transport_client}" _transport_source)

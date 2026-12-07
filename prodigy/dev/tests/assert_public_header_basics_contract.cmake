@@ -4,8 +4,6 @@ endif()
 
 set(_prodigy_public_headers
    prodigy/machine.hardware.types.h
-   prodigy/cousin.route.h
-   prodigy/cousin.service.permission.h
    prodigy/runtime.environment.h
    prodigy/sha256.digest.h
 )

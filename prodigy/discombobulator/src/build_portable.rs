@@ -1,6 +1,5 @@
 use crate::cli::{
-    parse_key_value, BuildCommand, BundleFlatCommand, InspectGatewayArtifactCommand,
-    InternalRunCommand, OutputKindArg,
+    parse_key_value, BuildCommand, BundleFlatCommand, InternalRunCommand, OutputKindArg,
 };
 use crate::plan::Architecture;
 use crate::registry::{Registry, StorageRoot};
@@ -125,10 +124,6 @@ pub fn fetch_remote(
 
 pub fn run_internal(_command: InternalRunCommand) -> Result<()> {
     bail!("discombobulator internal-run is Linux-only")
-}
-
-pub fn inspect_gateway_artifact(_command: InspectGatewayArtifactCommand) -> Result<()> {
-    bail!("discombobulator inspect-gateway-artifact is Linux-only")
 }
 
 impl PortableProvider {
@@ -491,7 +486,6 @@ fn output_kind_name(kind: OutputKindArg) -> &'static str {
         OutputKindArg::App => "app",
         OutputKindArg::Base => "base",
         OutputKindArg::MothershipTunnelProvider => "mothership-tunnel-provider",
-        OutputKindArg::CrossClusterMasqueGateway => "cross-cluster-masque-gateway",
     }
 }
 

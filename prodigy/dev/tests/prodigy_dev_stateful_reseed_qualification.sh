@@ -3,7 +3,8 @@
 #
 # The selected donor and replacement are members of one deployment in one
 # cluster. No cluster pairing, Cousin route, BGP, gateway, Relay, or MASQUE
-# carrier participates in this scenario.
+# carrier participates in this scenario. The harness is an ordinary Mothership
+# client: it requests createCluster/removeCluster and never stages machines.
 set -Eeuo pipefail
 
 if [[ ${1:-} == --validate-only && $# == 1 ]]; then bash -n "$0"; exit; fi
@@ -15,22 +16,168 @@ if [[ ${1:-} == --validate-only && $# == 1 ]]; then bash -n "$0"; exit; fi
   echo "usage: $0 PRODIGY MOTHERSHIP RESEED_ENCODER" >&2
   exit 2
 }
+[[ $EUID -eq 0 ]] || { echo "SKIP: Mothership test clusters require root" >&2; exit 77; }
+for command in date jq mktemp python3 readlink rg sha256sum sleep timeout uname; do
+  command -v "$command" >/dev/null || { echo "SKIP: missing $command" >&2; exit 77; }
+done
 
 ENCODER=$(readlink -f "$3")
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+REPO_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd -P)
 source "$SCRIPT_DIR/prodigy_dev_discombobulator_artifact_helpers.sh"
 prodigy_dev_reexec_in_private_mount_namespace_once \
-  PRODIGY_DEV_PAIR_ENROLLMENT_MOUNT_NS_READY bash "$0" "$@"
+  PRODIGY_DEV_STATEFUL_RESEED_MOUNT_NS_READY bash "$0" "$@"
+"$SCRIPT_DIR/prodigy_dev_test_cluster.sh" --check-boundary
 
-# Reuse the ordinary Mothership/VDC lifecycle helpers. SECOND is deliberately
-# made an alias of FIRST so the Cold workload helper exercises only local
-# sibling endpoints.
-PRODIGY_DEV_PAIR_ENROLLMENT_LIBRARY=1 \
-  source "$SCRIPT_DIR/prodigy_dev_pair_enrollment_qualification.sh" "$1" "$2"
+PRODIGY_BIN=$(readlink -f "$1")
+MOTHERSHIP_BIN=$(readlink -f "$2")
+[[ "$(dirname "$PRODIGY_BIN")" == "$(dirname "$MOTHERSHIP_BIN")" ]] || {
+  echo "FAIL: release binaries are not siblings" >&2
+  exit 1
+}
+case "$(uname -m)" in
+  x86_64) ARCH=x86_64 ;;
+  aarch64|arm64) ARCH=aarch64 ;;
+  riscv64) ARCH=riscv64 ;;
+  *) echo "SKIP: unsupported architecture" >&2; exit 77 ;;
+esac
+BUNDLE="$(dirname "$PRODIGY_BIN")/prodigy.$ARCH.bundle.tar.zst"
+[[ -r "$BUNDLE" ]] || { echo "FAIL: missing sibling bundle" >&2; exit 1; }
+EXPECTED_BUNDLE_SHA256=$(sha256sum "$BUNDLE" | cut -d' ' -f1)
+
+ROOT=$(mktemp -d "$REPO_ROOT/.run/prodigy-stateful-reseed.XXXXXX")
+DB="$ROOT/mothership.tidesdb"
+mkdir -p "$ROOT/receipts"
+FIRST="stateful-reseed-$$-$RANDOM"
+# Mothership derives and owns the workspace; read it back from createCluster.
+FIRST_WORKSPACE=
+FIRST_MANIFEST=
+FIRST_CREATED=0
+FIRST_REMOVED=0
+# The Nametag Cold reseed workload names its target cluster SECOND. In this
+# single-cluster scenario that is the same cluster as FIRST, so the workload
+# exercises only local sibling endpoints.
 SECOND=$FIRST
-SECOND_WORKSPACE=$FIRST_WORKSPACE
-SECOND_MANIFEST=$FIRST_MANIFEST
-printf 'PAIR_ENROLLMENT_EVIDENCE=%s\n' "$ROOT"
+SECOND_MANIFEST=
+
+new_operation() {
+  python3 - <<'PY'
+import secrets
+value = secrets.randbits(128) or 1
+print("0x" + value.to_bytes(max(1, (value.bit_length()+7)//8), "big").hex())
+PY
+}
+OPERATION=$(new_operation)
+
+m() {
+  local label=$1 seconds=$2 log=$3
+  shift 3
+  local started ended status
+  started=$(date +%s%3N)
+  if timeout "${seconds}s" env PRODIGY_MOTHERSHIP_TIDESDB_PATH="$DB" "$MOTHERSHIP_BIN" "$@" >"$log" 2>&1; then
+    status=0
+  else
+    status=$?
+  fi
+  ended=$(date +%s%3N)
+  jq -nc --arg label "$label" --arg operation "$1" --argjson status "$status" \
+    --argjson startedMs "$started" --argjson endedMs "$ended" \
+    '{label:$label,operation:$operation,status:$status,startedMs:$startedMs,endedMs:$endedMs}' \
+    >"$ROOT/receipts/$label-$started.json"
+  return "$status"
+}
+
+ok() { rg -q "(^|[[:space:]])$2[[:space:]].*success=1([[:space:]]|$)" "$1"; }
+
+copy_cluster_logs() {
+  local label=$1 manifest=$2 output="$ROOT/$1-logs"
+  [[ -s "$manifest" ]] || return 0
+  mkdir -p "$output"
+  local workspace provider_evidence
+  workspace=$(dirname "$manifest")
+  for provider_evidence in virtual-datacenter.log virtual-datacenter.failure machine-exits.log fault-events.log; do
+    [[ ! -r "$workspace/$provider_evidence" ]] || cp -p "$workspace/$provider_evidence" "$output/$provider_evidence"
+  done
+  cp -p "$manifest" "$output/test-cluster-manifest.json" 2>/dev/null || true
+  while IFS=$'\t' read -r index role stdout stderr; do
+    [[ -r "$stdout" ]] && cp -p "$stdout" "$output/machine${index}.${role}.stdout.log" 2>/dev/null || true
+    [[ -r "$stderr" ]] && cp -p "$stderr" "$output/machine${index}.${role}.stderr.log" 2>/dev/null || true
+  done < <(jq -r '.nodes[] | [.index, .role, .stdoutLog, .stderrLog] | @tsv' "$manifest" 2>/dev/null)
+}
+
+remove_cluster() {
+  local name=$1 log=$2
+  if m "remove-$name" 180 "$log" removeCluster "$name"; then
+    ok "$log" removeCluster
+  else
+    rg -q "removeCluster success=0 removed=0 identity=$name failure=record not found" "$log"
+  fi
+}
+
+cleanup() {
+  local status=$?
+  trap - EXIT HUP INT TERM
+  set +e
+  copy_cluster_logs cluster "$FIRST_MANIFEST" || status=1
+  if (( FIRST_CREATED && !FIRST_REMOVED )); then
+    remove_cluster "$FIRST" "$ROOT/remove-cleanup.log" || status=1
+  fi
+  [[ ! -e "$FIRST_MANIFEST" ]] || status=1
+  jq -nc --argjson exitCode "$status" --arg operationUUID "$OPERATION" \
+    '{exitCode:$exitCode,operationUUID:$operationUUID}' >"$ROOT/result.json"
+  printf 'STATEFUL_RESEED_EVIDENCE=%s\n' "$ROOT"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+request() {
+  local name=$1
+  local machine_cores=${2:-4}
+  jq -nc --arg name "$name" \
+    --argjson machineCores "$machine_cores" \
+    '{name:$name,deploymentMode:"test",internalTransportProfile:"aegis-x25519-v1",nBrains:3,autoscaleIntervalSeconds:180,machineSchemas:[{schema:"stateful-reseed-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{machineCount:3,machineLogicalCores:$machineCores,machineMemoryMB:8192,machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:false,interContainerMTU:9000}}'
+}
+
+create_cluster() {
+  local name=$1 log=$2 request_json
+  CREATED_CLUSTER_WORKSPACE=
+  CREATED_CLUSTER_MANIFEST=
+  request_json=$(request "$name" "${3:-}")
+  printf '%s\n' "$request_json" >"$ROOT/$name-request.json"
+  m "create-$name" 180 "$log" createCluster "$request_json"
+  ok "$log" createCluster
+  # Mothership derives and owns the workspace; read it back from its report.
+  CREATED_CLUSTER_WORKSPACE=$(prodigy_dev_resolve_managed_test_workspace "$log") || {
+    echo "FAIL: createCluster did not report its Mothership-managed test workspace: $log" >&2
+    return 1
+  }
+  CREATED_CLUSTER_MANIFEST="$CREATED_CLUSTER_WORKSPACE/test-cluster-manifest.json"
+}
+
+ready() {
+  local report=$1
+  [[ $(rg -c '^[[:space:]]*Machine: state=healthy role=brain ' "$report" || true) = 3 &&
+     $(rg -c '^[[:space:]]*lifecycle controlPlaneReachable=1 runtimeReady=1 ' "$report" || true) = 3 &&
+     $(rg -c '^[[:space:]]*lifecycle .*currentMaster=1([[:space:]]|$)' "$report" || true) = 1 &&
+     $(rg -c "approvedBundleSHA256=$EXPECTED_BUNDLE_SHA256 " "$report" || true) = 3 ]]
+}
+
+wait_ready() {
+  local cluster=$1 label=$2
+  local report="$ROOT/$label-cluster-report.log"
+  local deadline=$(( $(date +%s%3N) + 120000 ))
+  while (( $(date +%s%3N) < deadline )); do
+    m "report-$label" 8 "$report" clusterReport "$cluster" && ready "$report" && return 0
+    sleep .25
+  done
+  sed -n '1,220p' "$report" >&2
+  return 1
+}
+
+printf 'STATEFUL_RESEED_EVIDENCE=%s\n' "$ROOT"
 
 PROBE=${PRODIGY_RESEED_PROBE_BIN:-}
 [[ -x $PROBE ]] || { echo 'FAIL: PRODIGY_RESEED_PROBE_BIN must name the Cold archive probe' >&2; exit 2; }
@@ -81,7 +228,7 @@ FIRST_CREATED=1
 # an overlapping probe, and the replacement admitted before retirement.
 create_cluster "$FIRST" "$ROOT/create-cluster.log" 6
 FIRST_WORKSPACE=$CREATED_CLUSTER_WORKSPACE FIRST_MANIFEST=$CREATED_CLUSTER_MANIFEST
-SECOND_WORKSPACE=$FIRST_WORKSPACE SECOND_MANIFEST=$FIRST_MANIFEST
+SECOND_MANIFEST=$FIRST_MANIFEST
 wait_ready "$FIRST" single
 # This harness owns an empty registry and creates one VDC with BGP disabled.
 jq -e '.deploymentMode == "test" and .nBrains == 3 and .test.machineCount == 3 and

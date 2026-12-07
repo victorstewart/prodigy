@@ -51,46 +51,12 @@ foreach(contract IN ITEMS
    require_contains("${openssl}" "${contract}")
 endforeach()
 
-set(masque_tunnel "${PRODIGY_ROOT}/depofiles/masque-tunnel.DepoFile")
-foreach(contract IN ITEMS
-   "NAME masque_tunnel"
-   "VERSION 0.18.3-mtls-site-routing-12"
-   "SOURCE URL https://github.com/ferneast/masque-tunnel/archive/17d7282d0638d742e1302ac2219e35376bcdc7e2.tar.gz"
-   "SHA256 ee9decc7d06316d41856dbfbdf623f8291998c82e0ec8ab6dbb7633331e795ec"
-   "e2a1aa35820269d70cea5730330167647896d1b42d9135fd5a50f168afdbdc19"
-   "115605ce3f2c8e456336ae8c57780c5ccca68d6217fa57dc414dc88b90c25b63"
-   "Cargo.lock is generated from immutable upstream v0.18.3 plus this verified patch."
-   "| gzip -dc > \"$lock_file\""
-   "| gzip -dc > \"$patch_file\""
-   "patch --batch -d \"$DEPO_SOURCE_DIR\" -p1"
-   "cargo build --locked --release --bin masque-tunnel"
-   "STAGE_FILE BUILD cargo-target/release/masque-tunnel bin/masque-tunnel"
-   "ARTIFACT bin/masque-tunnel"
-)
-   require_contains("${masque_tunnel}" "${contract}")
-endforeach()
-
-file(SIZE "${masque_tunnel}" masque_tunnel_depofile_bytes)
-if (masque_tunnel_depofile_bytes GREATER 131072)
-   message(FATAL_ERROR "masque-tunnel DepoFile payload must remain below the Linux per-argument safety bound")
-endif()
-
 set(prodigy_dev "${PRODIGY_ROOT}/prodigy/dev/CMakeLists.txt")
 foreach(contract IN ITEMS
    "Prodigy build-local Depos root"
    "Prodigy Depos root inherited from ENV{DEPOS_ROOT}"
    "Prodigy build-local Depos bootstrap state"
    [["$ENV{DEPOS_ROOT}"]]
-   "\${PRODIGY_DEPOFILES_DIR}/masque-tunnel.DepoFile"
-   "file(STRINGS \"\${DEPOS_MANIFEST_FILE}\" _prodigy_masque_tunnel_manifest_lines"
-   [=[REGEX "^depos_require\\(masque_tunnel( VERSION [^ )]+${_prodigy_masque_tunnel_manifest_namespace_suffix}|${_prodigy_masque_tunnel_manifest_namespace_suffix} VERSION [^ )]+)\\)$"]=]
-   "if (NOT _prodigy_masque_tunnel_manifest_count EQUAL 1)"
-   "_prodigy_masque_tunnel_materialized_version"
-   "expected \${_prodigy_masque_tunnel_version} from \${_prodigy_masque_tunnel_depofile}"
-   "\${_prodigy_masque_tunnel_version}/bin/masque-tunnel"
-   "unset(PRODIGY_MASQUE_TUNNEL_BINARY CACHE)"
-   "PRODIGY_MASQUE_TUNNEL_BINARY"
-   "add_executable(prodigy::masque_tunnel IMPORTED GLOBAL)"
    "--depos-root=\${PRODIGY_DEPOS_ROOT}"
 )
    require_contains("${prodigy_dev}" "${contract}")
@@ -108,33 +74,12 @@ if (prodigy_sdk_mesh_contents MATCHES "REPO_ROOT}/\\.depos/\\.root")
    message(FATAL_ERROR "SDK mesh must consume the configured Depos root, not source-adjacent state.")
 endif()
 
-file(READ "${prodigy_dev}" prodigy_dev_contents)
-string(FIND "${prodigy_dev_contents}" "0.18.3-mtls-site-routing-3" stale_masque_tunnel_version)
-if (NOT stale_masque_tunnel_version EQUAL -1)
-   message(FATAL_ERROR "Prodigy dev must not retain a stale masque-tunnel package version.")
+# Clusters exchange only BGP routes. No inter-cluster tunnel package may be
+# materialized or staged by the dev build.
+if (EXISTS "${PRODIGY_ROOT}/depofiles/masque-tunnel.DepoFile")
+   message(FATAL_ERROR "Prodigy must not ship an inter-cluster tunnel DepoFile.")
 endif()
-
-if (DEFINED PRODIGY_DEPOS_MANIFEST_FILE)
-   if (NOT EXISTS "${PRODIGY_DEPOS_MANIFEST_FILE}")
-      message(FATAL_ERROR "PRODIGY_DEPOS_MANIFEST_FILE does not exist: ${PRODIGY_DEPOS_MANIFEST_FILE}")
-   endif()
-   if (NOT DEFINED PRODIGY_DEPOS_MANIFEST_VISIBLE_NAMESPACE OR NOT DEFINED PRODIGY_MASQUE_TUNNEL_VERSION)
-      message(FATAL_ERROR "Generated Depos manifest regression requires its namespace and masque-tunnel version.")
-   endif()
-   set(materialized_masque_tunnel_namespace_suffix "")
-   if (NOT "${PRODIGY_DEPOS_MANIFEST_VISIBLE_NAMESPACE}" STREQUAL "")
-      set(materialized_masque_tunnel_namespace_suffix
-         " NAMESPACE ${PRODIGY_DEPOS_MANIFEST_VISIBLE_NAMESPACE}")
-   endif()
-   file(STRINGS "${PRODIGY_DEPOS_MANIFEST_FILE}" materialized_masque_tunnel_lines
-      REGEX "^depos_require\\(masque_tunnel( VERSION [^ )]+${materialized_masque_tunnel_namespace_suffix}|${materialized_masque_tunnel_namespace_suffix} VERSION [^ )]+)\\)$")
-   list(LENGTH materialized_masque_tunnel_lines materialized_masque_tunnel_count)
-   if (NOT materialized_masque_tunnel_count EQUAL 1)
-      message(FATAL_ERROR "Generated Depos manifest must contain exactly one current masque_tunnel request for the configured namespace and version.")
-   endif()
-   list(GET materialized_masque_tunnel_lines 0 materialized_masque_tunnel_line)
-   string(REGEX MATCH " VERSION ([^ )]+)" version_token "${materialized_masque_tunnel_line}")
-   if (NOT CMAKE_MATCH_1 STREQUAL PRODIGY_MASQUE_TUNNEL_VERSION)
-      message(FATAL_ERROR "Generated Depos manifest has masque_tunnel ${CMAKE_MATCH_1}, expected ${PRODIGY_MASQUE_TUNNEL_VERSION}.")
-   endif()
+file(READ "${prodigy_dev}" prodigy_dev_contents)
+if (prodigy_dev_contents MATCHES "masque")
+   message(FATAL_ERROR "Prodigy dev must not import an inter-cluster tunnel package.")
 endif()

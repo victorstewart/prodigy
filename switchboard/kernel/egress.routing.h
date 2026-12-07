@@ -2,7 +2,6 @@
 
 #include <ebpf/kernel/containersubnet.h>
 
-#include <switchboard/common/gateway.injection.h>
 #include <switchboard/kernel/csum.h>
 #include <switchboard/kernel/l4.ports.h>
 #include <switchboard/kernel/maps.h>
@@ -332,7 +331,7 @@ __attribute__((__always_inline__)) static inline int switchboardMaybeEncapOverla
   __u16 inner_packet_len = (__u16)(skb->len - sizeof(struct ethhdr));
   if (switchboardEncapSKBV6(skb, inner_packet_len, IPPROTO_IPIP, route) || switchboardEncapSKBV4(skb, inner_packet_len, IPPROTO_IPIP, route))
   {
-    return switchboardCompleteMasqueGatewayInjection(skb, route);
+    return TC_ACT_OK;
   }
 
   return TC_ACT_SHOT;
@@ -374,7 +373,7 @@ __attribute__((__always_inline__)) static inline int switchboardMaybeEncapOverla
   __u16 inner_packet_len = (__u16)(skb->len - sizeof(struct ethhdr));
   if (switchboardEncapSKBV6(skb, inner_packet_len, IPPROTO_IPV6, route) || switchboardEncapSKBV4(skb, inner_packet_len, IPPROTO_IPV6, route))
   {
-    return switchboardCompleteMasqueGatewayInjection(skb, route);
+    return TC_ACT_OK;
   }
 
   return TC_ACT_SHOT;

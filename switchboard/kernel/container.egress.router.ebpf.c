@@ -45,62 +45,6 @@ int ct_link_ingress(struct __sk_buff *skb)
   return bpf_redirect(egress->ifindex, 0);
 }
 
-__attribute__((__always_inline__)) static inline bool containerMasqueGatewayRemoteTransitIPv6(
-    struct ipv6hdr *ip6h, void *data_end)
-{
-  if (ip6h == NULL || (void *)(ip6h + 1) > data_end || ip6h->nexthdr != IPPROTO_TCP ||
-      (void *)((struct tcphdr *)(ip6h + 1) + 1) > data_end)
-  {
-    return false;
-  }
-
-  __u32 zeroidx = 0, sourceMachine = 0;
-  struct container_network_policy *policy = bpf_map_lookup_elem(&ct_net_policy, &zeroidx);
-  struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
-  if (policy == NULL || localSubnet == NULL ||
-      switchboardExtractOverlayMachineIdentityFromIPv6(ip6h->saddr.s6_addr, &sourceMachine) == false)
-  {
-    return false;
-  }
-
-  // Do not use an exact machine route here: only the selected source-site
-  // fallback proves that this gateway owns the remote-site tunnel boundary.
-  struct switchboard_overlay_machine_route *sourceSiteRoute = lookupOverlaySiteRoute(sourceMachine);
-  return switchboardMasqueGatewayRemoteTransitPermitted(containerNetworkMode(), localSubnet,
-      policy->containerFragment, ip6h->saddr.s6_addr, ip6h->daddr.s6_addr, true, sourceSiteRoute);
-}
-
-// A gateway-generated PTB reverses an ordinary local-to-remote TCP packet.
-// Reuse the selected remote-site route test in its remote-to-local orientation
-// so an arbitrary ICMPv6 packet cannot become an allowlist bypass.
-__attribute__((noinline)) static bool containerMasqueGatewayPTBReturnIPv6(
-    struct ipv6hdr *ip6h, void *data_end)
-{
-  if (ip6h == NULL || (void *)(ip6h + 1) > data_end || ip6h->nexthdr != IPPROTO_ICMPV6)
-  {
-    return false;
-  }
-  struct switchboard_masque_gateway_ptb6 ptb = {};
-  if (switchboardMasqueGatewayPTB6ShapeValid(ip6h, data_end, containerInterContainerMTU(), &ptb) == false)
-  {
-    return false;
-  }
-  __u32 zeroidx = 0, remoteMachine = 0;
-  struct container_network_policy *policy = bpf_map_lookup_elem(&ct_net_policy, &zeroidx);
-  struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
-  if (policy == NULL || localSubnet == NULL ||
-      containerNetworkAddressMatches(ip6h->saddr.s6_addr) == false ||
-      switchboardExtractOverlayMachineIdentityFromIPv6(ptb.quotedIPv6->daddr.s6_addr, &remoteMachine) == false)
-  {
-    return false;
-  }
-
-  struct switchboard_overlay_machine_route *remoteSiteRoute = lookupOverlaySiteRoute(remoteMachine);
-  return switchboardMasqueGatewayRemoteTransitPermitted(CONTAINER_NETWORK_DESTINATION_ALLOWLIST,
-      localSubnet, policy->containerFragment, ptb.quotedIPv6->daddr.s6_addr,
-      ptb.quotedIPv6->saddr.s6_addr, true, remoteSiteRoute);
-}
-
 // This program is attached as BPF_NETKIT_PEER using the host-side primary
 // ifindex. Upstream netkit resolves that attach type to the peer endpoint, and
 // netkit_xmit() runs the program attached to the transmitting endpoint. That
@@ -230,7 +174,6 @@ int ct_egress(struct __sk_buff *skb)
     }
   }
 
-  bool masqueGatewayTransit = false;
   if (networkMode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST && wormholeReply == SWITCHBOARD_WORMHOLE_REPLY_NONE)
   {
     __u8 proto = 0;
@@ -259,27 +202,16 @@ int ct_egress(struct __sk_buff *skb)
     {
       struct ipv6hdr *ip6h = (struct ipv6hdr *)l3_data;
       struct switchboard_l4_ports l4 = {};
-      if (containerMasqueGatewayRemoteTransitIPv6(ip6h, data_end))
+      if ((void *)(ip6h + 1) > data_end || ip6h->nexthdr != IPPROTO_UDP ||
+          switchboard_parse_l4_ports((void *)(ip6h + 1), data_end, ip6h->nexthdr,
+                                    l3Offset + sizeof(struct ipv6hdr), &l4) == false ||
+          containerEgressAllow6(ip6h->daddr.s6_addr, ip6h->nexthdr, l4.dest) == false)
       {
-        masqueGatewayTransit = true;
+        return NETKIT_DROP;
       }
-      else if (containerMasqueGatewayPTBReturnIPv6(ip6h, data_end))
-      {
-        masqueGatewayTransit = true;
-      }
-      else
-      {
-        if ((void *)(ip6h + 1) > data_end || ip6h->nexthdr != IPPROTO_UDP ||
-            switchboard_parse_l4_ports((void *)(ip6h + 1), data_end, ip6h->nexthdr,
-                                      l3Offset + sizeof(struct ipv6hdr), &l4) == false ||
-            containerEgressAllow6(ip6h->daddr.s6_addr, ip6h->nexthdr, l4.dest) == false)
-        {
-          return NETKIT_DROP;
-        }
-        goto forward_to_host;
-      }
+      goto forward_to_host;
     }
-    if (!masqueGatewayTransit) return NETKIT_DROP;
+    return NETKIT_DROP;
   }
   bool privateSiteFlow = false;
   if (protocol == BE_ETH_P_IPV6)
@@ -291,7 +223,7 @@ int ct_egress(struct __sk_buff *skb)
   // Public application ingress may use unrestricted policy, but its private
   // cross-site sockets still require an exact authenticated session lease.
   if ((networkMode == CONTAINER_NETWORK_DECLARED_ONLY || privateSiteFlow) &&
-      wormholeReply == SWITCHBOARD_WORMHOLE_REPLY_NONE && !masqueGatewayTransit)
+      wormholeReply == SWITCHBOARD_WORMHOLE_REPLY_NONE)
   {
     if (protocol == BE_ETH_P_IP)
     {
@@ -368,10 +300,6 @@ int ct_egress(struct __sk_buff *skb)
 
       if (portalTarget == SWITCHBOARD_PORTAL_TARGET_RESOLVED)
       {
-        if (portalMeta != NULL)
-        {
-          (void)switchboardSelectPairAdmissionTarget(&pckt, portalMeta->slot, &containerID);
-        }
         __u16 targetPort = 0;
         if (portalMeta == NULL || switchboardLookupWormholeTargetPort(portalMeta->slot, &containerID, &targetPort) == false)
         {
@@ -384,7 +312,7 @@ int ct_egress(struct __sk_buff *skb)
         {
           struct portal_definition portal = {};
           if (switchboardPacketPortalDefinition(&pckt, false, &portal) == false ||
-              switchboardLearnPublicWormholeFlowIPv4(&pckt, &containerID, targetPort, &portal, portalMeta->slot) == false ||
+              switchboardLearnPublicWormholeFlowIPv4(&pckt, &containerID, targetPort, &portal) == false ||
               switchboardRewriteWormholeIPv4TargetSKB(skb, &pckt, targetPort) == false)
           {
             return NETKIT_DROP;
@@ -461,10 +389,6 @@ int ct_egress(struct __sk_buff *skb)
 
     if (portalTarget == SWITCHBOARD_PORTAL_TARGET_RESOLVED)
     {
-      if (portalMeta != NULL)
-      {
-        (void)switchboardSelectPairAdmissionTarget(&pckt, portalMeta->slot, &containerID);
-      }
       __u16 targetPort = 0;
       if (portalMeta == NULL || switchboardLookupWormholeTargetPort(portalMeta->slot, &containerID, &targetPort) == false)
       {
@@ -477,7 +401,7 @@ int ct_egress(struct __sk_buff *skb)
       {
         struct portal_definition portal = {};
         if (switchboardPacketPortalDefinition(&pckt, true, &portal) == false ||
-            switchboardLearnPublicWormholeFlowIPv6(&pckt, &containerID, targetPort, &portal, portalMeta->slot) == false ||
+            switchboardLearnPublicWormholeFlowIPv6(&pckt, &containerID, targetPort, &portal) == false ||
             switchboardRewriteWormholeIPv6TargetSKB(skb, &pckt, &containerID, targetPort) == false)
         {
           return NETKIT_DROP;
@@ -510,9 +434,7 @@ int ct_egress(struct __sk_buff *skb)
       {
         return NETKIT_DROP;
       }
-      int injectionAction = switchboardCompleteMasqueGatewayInjection(skb, route);
-      if (injectionAction == TC_ACT_REDIRECT) return NETKIT_REDIRECT;
-      return injectionAction == TC_ACT_OK ? NETKIT_PASS : NETKIT_DROP;
+      return NETKIT_PASS;
     }
   }
 

@@ -26,21 +26,25 @@ int main(void)
 
   suite.expect(machine.containerFragmentAvailable(0) == false, "fragment_zero_is_unavailable");
   suite.expect(machine.containerFragmentAvailable(prodigyMothershipTunnelProviderRuntimeFragment) == false, "fragment_reserved_is_unavailable");
-  suite.expect(machine.containerFragmentAvailable(prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst) == false,
-               "fragment_first_gateway_is_unavailable");
-  suite.expect(machine.containerFragmentAvailable(prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond) == false,
-               "fragment_second_gateway_is_unavailable");
+  // Fragments 252 and 253 were reserved for the retired cross-cluster MASQUE
+  // gateway. They are ordinary application fragments again.
+  suite.expect(machine.containerFragmentAvailable(252) && machine.containerFragmentAvailable(253),
+               "fragment_retired_gateway_fragments_are_available");
   suite.expect(machine.containerFragmentAvailable(used) == false, "fragment_used_is_unavailable");
   suite.expect(machine.containerFragmentAvailable(available), "fragment_unused_is_available");
-  suite.expect(Machine::maxSchedulableContainers == 252, "fragment_capacity_matches_usable_address_cardinality");
+  {
+    Machine empty = {};
+    uint32_t usable = 0;
+    for (uint32_t fragment = 1; fragment <= UINT8_MAX; ++fragment) usable += empty.containerFragmentAvailable(uint8_t(fragment));
+    suite.expect(Machine::maxSchedulableContainers == usable, "fragment_capacity_matches_usable_address_cardinality");
+  }
 
   machine.usedContainerFragments.clear();
   constexpr uint8_t finalFragment = 251;
   for (uint32_t fragment = 1; fragment <= UINT8_MAX; ++fragment)
   {
     if (fragment != finalFragment &&
-        fragment != prodigyMothershipTunnelProviderRuntimeFragment &&
-        !prodigyCrossClusterMasqueGatewayRuntimeFragmentValid(uint8_t(fragment)))
+        fragment != prodigyMothershipTunnelProviderRuntimeFragment)
     {
       machine.usedContainerFragments.insert(fragment);
     }
@@ -106,17 +110,14 @@ int main(void)
   suite.expect(!prodigyValidateContainerPlanMeshIdentity(ContainerPlan {}, machineSubnet),
                "container_mesh_identity_rejects_empty_application_plan");
 
-  ContainerPlan gateway = {};
-  gateway.fragment = prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst;
-  gateway.system.kind = SystemContainerKind::crossClusterMasqueGateway;
-  IPPrefix gatewayAddress = meshAddress;
-  gatewayAddress.network.v6[15] = gateway.fragment;
-  gateway.addresses.push_back(gatewayAddress);
-  suite.expect(prodigyValidateContainerPlanMeshIdentity(gateway, machineSubnet),
-               "container_mesh_identity_accepts_explicit_gateway_address");
-  gateway.addresses.clear();
-  suite.expect(!prodigyValidateContainerPlanMeshIdentity(gateway, machineSubnet),
-               "container_mesh_identity_rejects_empty_gateway_address");
+  // Kind 2 was the retired cross-cluster MASQUE gateway. An addressless plan
+  // carrying that reserved kind is never a valid system container.
+  ContainerPlan retiredGateway = {};
+  retiredGateway.fragment = prodigyMothershipTunnelProviderRuntimeFragment;
+  retiredGateway.system.kind = SystemContainerKind::reserved2;
+  suite.expect(!prodigySystemContainerKindValid(SystemContainerKind::reserved2) &&
+                   !prodigyValidateContainerPlanMeshIdentity(retiredGateway, machineSubnet),
+               "container_mesh_identity_rejects_retired_gateway_kind");
 
   ContainerPlan forged = {};
   Container *container = reinterpret_cast<Container *>(uintptr_t(1));

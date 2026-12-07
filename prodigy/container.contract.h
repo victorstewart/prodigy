@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <linux/openat2.h>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -13,16 +14,17 @@
 
 #include <services/filesystem.h>
 
+// Value 2 was the retired cross-cluster MASQUE gateway. It stays reserved
+// (never reuse); a plan or artifact carrying it is invalid.
 enum class SystemContainerKind : uint8_t {
   none = 0,
   mothershipTunnelProvider = 1,
-  crossClusterMasqueGateway = 2
+  reserved2 = 2
 };
 
 static inline bool prodigySystemContainerKindValid(SystemContainerKind kind)
 {
-  return kind == SystemContainerKind::mothershipTunnelProvider ||
-      kind == SystemContainerKind::crossClusterMasqueGateway;
+  return kind == SystemContainerKind::mothershipTunnelProvider;
 }
 
 static inline const char *prodigySystemContainerArtifactLabel(SystemContainerKind kind)
@@ -31,8 +33,7 @@ static inline const char *prodigySystemContainerArtifactLabel(SystemContainerKin
   {
     case SystemContainerKind::mothershipTunnelProvider:
       return "mothership-tunnel-provider";
-    case SystemContainerKind::crossClusterMasqueGateway:
-      return "cross-cluster-masque-gateway";
+    case SystemContainerKind::reserved2:
     case SystemContainerKind::none:
       break;
   }
@@ -72,17 +73,34 @@ static void serialize(S&& serializer, SystemContainerEgressPolicy& policy)
 
 constexpr static uint8_t prodigyMothershipTunnelProviderRuntimeFragment = 254;
 constexpr static uint32_t prodigyMothershipTunnelProviderRuntimeUID = 65'535u * uint32_t(prodigyMothershipTunnelProviderRuntimeFragment);
-// A selected gateway machine carries one independent MASQUE runtime for each
-// of the other two sites.  Keep those identities out of the application
-// allocator so their site/machine/container /128s remain stable and cannot be
-// claimed by an ordinary deployment.
-constexpr static uint8_t prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst = 252;
-constexpr static uint8_t prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond = 253;
 
-static inline bool prodigyCrossClusterMasqueGatewayRuntimeFragmentValid(uint8_t fragment)
+inline constexpr uint64_t prodigySecureContainerResolveFlags =
+    RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+
+// Strict unsigned decimal parse for container directory names (UUIDs and
+// failure timestamps). Rejects empty input, any non-digit and overflow.
+static inline bool prodigyParseDecimal128(std::string_view text, uint128_t& value)
 {
-  return fragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst ||
-      fragment == prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond;
+  value = 0;
+  if (text.empty())
+  {
+    return false;
+  }
+  constexpr uint128_t maximum = ~uint128_t(0);
+  for (const char digitCharacter : text)
+  {
+    if (digitCharacter < '0' || digitCharacter > '9')
+    {
+      return false;
+    }
+    uint8_t digit = uint8_t(digitCharacter - '0');
+    if (value > (maximum - digit) / 10)
+    {
+      return false;
+    }
+    value = value * 10 + digit;
+  }
+  return true;
 }
 
 static inline void prodigyContainerCgroupSlicePath(const String& containerName, String& path)
@@ -176,7 +194,6 @@ static inline String prodigyContainerErrnoString(int err)
 
 constexpr static uint32_t prodigyDiscombobulatorAppContractVersion = 1;
 constexpr static uint32_t prodigyDiscombobulatorMothershipTunnelProviderContractVersion = 1;
-constexpr static uint32_t prodigyDiscombobulatorCrossClusterMasqueGatewayContractVersion = 1;
 
 static inline String prodigyDiscombobulatorBlobHeaderText(void)
 {
@@ -198,20 +215,6 @@ static inline String prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderTex
   text.append("requires_standard_neuron_socket=false\n"_ctv);
   text.append("requires_mothership_tunnel_gateway=true\n"_ctv);
   text.append("network_policy=tcpEgressOnly\n"_ctv);
-  text.append("\n"_ctv);
-  return text;
-}
-
-static inline String prodigyDiscombobulatorCrossClusterMasqueGatewayBlobHeaderText(void)
-{
-  String text = {};
-  text.assign("PRODIGY-DISCOMBOBULATOR-CROSS-CLUSTER-MASQUE-GATEWAY\n"_ctv);
-  text.append("contract=prodigy-cross-cluster-masque-gateway\n"_ctv);
-  text.append("contract_version=1\n"_ctv);
-  text.append("container_kind=crossClusterMasqueGateway\n"_ctv);
-  text.append("requires_standard_neuron_socket=false\n"_ctv);
-  text.append("requires_switchboard_gateway_injection=true\n"_ctv);
-  text.append("network_policy=ipv6UdpEgressOnly\n"_ctv);
   text.append("\n"_ctv);
   return text;
 }
@@ -241,22 +244,6 @@ static inline bool prodigyValidateDiscombobulatorMothershipTunnelProviderBlobHea
     if (failureReport)
     {
       failureReport->assign("container blob is missing the supported Discombobulator mothership tunnel-provider contract header"_ctv);
-    }
-    return false;
-  }
-
-  return true;
-}
-
-static inline bool prodigyValidateDiscombobulatorCrossClusterMasqueGatewayBlobHeaderText(
-    const String& header,
-    String *failureReport = nullptr)
-{
-  if (header.equal(prodigyDiscombobulatorCrossClusterMasqueGatewayBlobHeaderText()) == false)
-  {
-    if (failureReport)
-    {
-      failureReport->assign("container blob is missing the supported Discombobulator cross-cluster MASQUE gateway contract header"_ctv);
     }
     return false;
   }
@@ -366,19 +353,6 @@ static inline bool prodigyOpenMothershipTunnelProviderBlobPayloadAfterContractHe
       failureReport);
 }
 
-static inline bool prodigyOpenCrossClusterMasqueGatewayBlobPayloadAfterContractHeader(
-    const String& blobPath,
-    int& fd,
-    String *failureReport = nullptr)
-{
-  return prodigyOpenBlobPayloadAfterContractHeaderText(
-      blobPath,
-      prodigyDiscombobulatorCrossClusterMasqueGatewayBlobHeaderText(),
-      "cross-cluster MASQUE gateway",
-      fd,
-      failureReport);
-}
-
 // System artifacts remain a typed Discombobulator boundary.  Callers must
 // never accept one system kind's payload under another kind's launch plan.
 static inline bool prodigyOpenSystemContainerBlobPayloadAfterContractHeader(
@@ -390,9 +364,7 @@ static inline bool prodigyOpenSystemContainerBlobPayloadAfterContractHeader(
     case SystemContainerKind::mothershipTunnelProvider:
       return prodigyOpenMothershipTunnelProviderBlobPayloadAfterContractHeader(
           blobPath, fd, failureReport);
-    case SystemContainerKind::crossClusterMasqueGateway:
-      return prodigyOpenCrossClusterMasqueGatewayBlobPayloadAfterContractHeader(
-          blobPath, fd, failureReport);
+    case SystemContainerKind::reserved2:
     case SystemContainerKind::none:
       break;
   }

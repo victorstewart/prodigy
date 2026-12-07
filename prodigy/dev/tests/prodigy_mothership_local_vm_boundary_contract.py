@@ -275,12 +275,13 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
         self.assertIn("COLD_REBOOT_RELEASE_GRACE_MS", KVM_BOUNDARY)
         self.assertIn('current["notBeforeUnixMs"] = max', KVM_BOUNDARY)
 
-    def test_interrupted_upgrade_keeps_existing_executor_and_installs_before_release(self):
+    def test_runtime_recovery_keeps_existing_executor_and_installs_before_release(self):
         begin = MOTHERSHIP.index("void runRecoverLocalClusterAuthority")
         end = MOTHERSHIP.index("void runRegisterLocalVMBoundary", begin)
         owner = MOTHERSHIP[begin:end]
-        self.assertIn('(argc == 3 || interruptedUpgrade)', owner)
-        self.assertIn('"--complete-interrupted-upgrade"', owner)
+        # Protocol two (one historical gateway-hosting interrupted rollout)
+        # is retired; its CLI entry point must not return.
+        self.assertNotIn('"--complete-interrupted-upgrade"', owner)
         install = owner.index("!installLocalRecoveryRuntime(cluster,targets[index]")
         release = owner.index('"release-cold-reboot"', install)
         observed = owner.index("!awaitLocalAuthorityRecoveryNonSeed", release)
@@ -314,7 +315,7 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
         self.assertIn('"release-cold-reboot"', owner)
         self.assertIn("activateLocalRecoveryRuntime", owner)
         fault_begin = MOTHERSHIP.index("void runFaultLocalClusterMachine")
-        fault_end = MOTHERSHIP.index("nametagInitialSeedScope(", fault_begin)
+        fault_end = MOTHERSHIP.index("bool exchangeHotRetainedHandoff", fault_begin)
         self.assertNotIn("admitted-active-runtime", MOTHERSHIP[fault_begin:fault_end])
 
     def test_interrupted_install_and_activation_reconcile_durable_progress(self):
@@ -334,7 +335,8 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
         activation = MOTHERSHIP[end:MOTHERSHIP.index("void runRecoverLocalClusterAuthority", end)]
         self.assertIn("progress.activationBootID!=boot", activation)
         self.assertLess(activation.index("progress.activationBootID=boot"), activation.index("systemctl start prodigy"))
-        self.assertIn("localRecoveryGatewayInventory(record.request,member.machineUUID,true)", activation)
+        # Main is single-cluster: no cross-cluster gateway inventory is restored.
+        self.assertNotIn("localRecoveryGatewayInventory", MOTHERSHIP)
 
     def test_seed_runtime_install_uses_verified_local_owner_and_observation_program_parses(self):
         begin = MOTHERSHIP.index("bool localRecoveryRuntimeCommand")

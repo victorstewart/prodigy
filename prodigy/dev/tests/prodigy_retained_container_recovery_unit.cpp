@@ -12,16 +12,16 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
-// This fixture deliberately stops before gateway recovery admission.  It
+// This fixture deliberately stops before retained recovery admission.  It
 // models the handoff after a Brain-control replacement: an exact retained
 // process still owns its cgroup, but it must not become restore-current until
 // the replacement stream supplies an authenticated stateUpload replay.
-class RetainedGatewayInventoryNeuron final : public Neuron {
+class RetainedInventoryNeuron final : public Neuron {
 public:
   String inventoryRoot = {};
   NeuronBrainControlStream *retiredBrain = nullptr;
 
-  ~RetainedGatewayInventoryNeuron()
+  ~RetainedInventoryNeuron()
   {
     delete brain;
     delete retiredBrain;
@@ -29,7 +29,7 @@ public:
 
   String containerCgroupInventoryRoot(void) const override { return inventoryRoot; }
 
-  bool installPendingRetainedGateway(const std::filesystem::path& root, uint128_t containerUUID,
+  bool installPendingRetainedContainer(const std::filesystem::path& root, uint128_t containerUUID,
                                      pid_t pid)
   {
     inventoryRoot.assign(root.c_str());
@@ -40,7 +40,6 @@ public:
 
     auto container = std::make_unique<Container>();
     container->plan.uuid = containerUUID;
-    container->plan.system.kind = SystemContainerKind::crossClusterMasqueGateway;
     container->name.assignItoa(containerUUID);
     container->pid = pid;
     const std::filesystem::path leaf = root / (std::to_string(uint64_t(containerUUID)) + ".slice") / "leaf";
@@ -81,8 +80,7 @@ public:
     const auto found = pendingStateUploadRestores.find(containerUUID);
     return found != pendingStateUploadRestores.end() && found->second != nullptr &&
         found->second->container != nullptr &&
-        !stateUploadRestoreCurrent(*found->second, containerUUID) &&
-        crossClusterMasqueGatewayListenerForContainer(containerUUID) == nullptr;
+        !stateUploadRestoreCurrent(*found->second, containerUUID);
   }
 };
 
@@ -415,11 +413,11 @@ static void expectColdInventoryRejectsRetainedUnownedProcesses()
   std::filesystem::remove_all(root);
 }
 
-static void expectRetainedGatewayRemainsInventoryOwnedAcrossControlReplacement()
+static void expectRetainedContainerRemainsInventoryOwnedAcrossControlReplacement()
 {
   const auto scratch = std::filesystem::current_path() / ".run";
   std::filesystem::create_directories(scratch);
-  std::string temporary = (scratch / "prodigy-retained-gateway-inventory-XXXXXX").string();
+  std::string temporary = (scratch / "prodigy-retained-inventory-XXXXXX").string();
   char *created = mkdtemp(temporary.data());
   assert(created != nullptr);
   const std::filesystem::path root = created;
@@ -430,8 +428,8 @@ static void expectRetainedGatewayRemainsInventoryOwnedAcrossControlReplacement()
   std::ofstream(root / "30481.slice" / "cgroup.events") << "populated 1\nfrozen 0\n";
   std::ofstream(leaf / "cgroup.procs") << retainedPID << "\n";
 
-  RetainedGatewayInventoryNeuron neuron = {};
-  assert(neuron.installPendingRetainedGateway(root, containerUUID, retainedPID));
+  RetainedInventoryNeuron neuron = {};
+  assert(neuron.installPendingRetainedContainer(root, containerUUID, retainedPID));
   neuron.replaceControlWithoutReplay();
 
   String failure = {};
@@ -449,7 +447,7 @@ int main()
   expectGraphAllMastersRecovery();
   expectLegacyGraphWriterEgressRecovery();
   expectColdInventoryRejectsRetainedUnownedProcesses();
-  expectRetainedGatewayRemainsInventoryOwnedAcrossControlReplacement();
+  expectRetainedContainerRemainsInventoryOwnedAcrossControlReplacement();
   expectCompactStartupCPURecovery();
   expectReplicaAndShardableRecovery();
   expectDormantBridgeRecovery();

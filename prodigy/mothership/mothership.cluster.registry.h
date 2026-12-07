@@ -13,8 +13,6 @@
 #include <databases/embedded/tidesdb.h>
 #include <prodigy/mothership/mothership.tidesdb.inline.store.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
-#include <prodigy/cousin.route.h>
-#include <prodigy/cluster.pair.authority.h>
 #include <prodigy/cluster.machine.helpers.h>
 #include <prodigy/mothership/mothership.cluster.reconcile.h>
 #include <prodigy/mothership/mothership.cluster.test.h>
@@ -24,21 +22,15 @@
 #include <prodigy/mothership/mothership.tunnel.auth.h>
 #include <prodigy/mothership/mothership.tunnel.policy.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
-#include <prodigy/mothership/mothership.pair.control.boundary.h>
 #include <prodigy/mothership/mothership.hot.retained.h>
 #include <prodigy/mothership/mothership.nametag.all.masters.h>
 #include <prodigy/mothership/mothership.stateful.reseed.h>
 #include <prodigy/mothership/mothership.physical.fault.h>
 #include <prodigy/mothership/mothership.nametag.qualification.h>
-#include <prodigy/pair.private.bgp.secret.h>
-#include <prodigy/cross.cluster.path.fault.h>
 #include <prodigy/retained.container.recovery.h>
 
-#include <prodigy/mothership/mothership.truth.group.h>
-
-// Provider BGP is a public-origin plane.  ULA prefixes are reserved for
-// authenticated private BGP carried inside MASQUE and must never be persisted
-// or admitted as provider origins.
+// Provider BGP is a public-origin plane.  ULA prefixes are private and must
+// never be persisted or admitted as provider origins.
 static inline bool mothershipProviderBGPOriginPrefixAllowed(const IPPrefix& prefix)
 {
   return prefix.network.is6 == false || (prefix.network.v6[0] & 0xfeu) != 0xfcu;
@@ -102,19 +94,6 @@ static inline bool mothershipPublicIPv6DatacenterPrefix(
   prefix.cidr = 48;
   return prefix.equals(prefix.canonicalized());
 }
-
-static inline bool mothershipCompanyPublicIPv6GatewayEndpoint(
-    const IPPrefix& prefix, uint8_t remoteDatacenterFragment, uint8_t gatewaySlot,
-    uint8_t tunnelSlot, IPAddress& endpoint)
-{
-  if (!prefix.network.is6 || prefix.cidr != 48 || remoteDatacenterFragment == 0 || gatewaySlot >= 3 || tunnelSlot >= 3) return false;
-  endpoint = prefix.network;
-  endpoint.v6[6] = remoteDatacenterFragment;
-  endpoint.v6[7] = uint8_t(gatewaySlot + 1);
-  endpoint.v6[15] = uint8_t(tunnelSlot + 1);
-  return !endpoint.isNull() && prefix.containsAddress(endpoint);
-}
-
 
 static inline bool mothershipIPPrefixesOverlap(const IPPrefix& left, const IPPrefix& right)
 {
@@ -287,9 +266,9 @@ public:
   String fakePublicIngressSourcePreservingIPv4;
 };
 
-// V10 makes the Mothership-owned cross-cluster permission durable without
-// changing the Brain/runtime cluster codec.  In particular, no old record
-// receives an inferred opt-in merely because it has a pair or route record.
+// V10 through V12 carried the retired Mothership cross-cluster mode toggle.
+// They still decode, but only with the mode disabled; an enabled record fails
+// closed.  The raw mode byte and generation exist only to decode those bytes.
 class MothershipProdigyClusterRecordV10 {
 public:
   MothershipProdigyCluster cluster;
@@ -300,8 +279,8 @@ public:
   Vector<IPPrefix> bgpAuthorizedOriginPrefixes;
   bool providerManagedBGP = false;
   String fakePublicIngressSourcePreservingIPv4;
-  MothershipCrossClusterMode crossClusterMode = MothershipCrossClusterMode::disabled;
-  uint64_t crossClusterModeGeneration = 0;
+  uint8_t retiredCrossClusterMode = 0;
+  uint64_t retiredCrossClusterModeGeneration = 0;
 };
 
 template <typename S>
@@ -315,8 +294,8 @@ static void serialize(S&& serializer, MothershipProdigyClusterRecordV10& record)
   serializer.container(record.bgpAuthorizedOriginPrefixes, 256);
   serializer.value1b(record.providerManagedBGP);
   serializer.text1b(record.fakePublicIngressSourcePreservingIPv4, 31);
-  serializer.value1b(record.crossClusterMode);
-  serializer.value8b(record.crossClusterModeGeneration);
+  serializer.value1b(record.retiredCrossClusterMode);
+  serializer.value8b(record.retiredCrossClusterModeGeneration);
 }
 
 // V11 records the Mothership-owned ACME account a cluster's contact was
@@ -332,8 +311,8 @@ public:
   Vector<IPPrefix> bgpAuthorizedOriginPrefixes;
   bool providerManagedBGP = false;
   String fakePublicIngressSourcePreservingIPv4;
-  MothershipCrossClusterMode crossClusterMode = MothershipCrossClusterMode::disabled;
-  uint64_t crossClusterModeGeneration = 0;
+  uint8_t retiredCrossClusterMode = 0;
+  uint64_t retiredCrossClusterModeGeneration = 0;
   String acmeAccountName;
 };
 
@@ -348,13 +327,12 @@ static void serialize(S&& serializer, MothershipProdigyClusterRecordV11& record)
   serializer.container(record.bgpAuthorizedOriginPrefixes, 256);
   serializer.value1b(record.providerManagedBGP);
   serializer.text1b(record.fakePublicIngressSourcePreservingIPv4, 31);
-  serializer.value1b(record.crossClusterMode);
-  serializer.value8b(record.crossClusterModeGeneration);
+  serializer.value1b(record.retiredCrossClusterMode);
+  serializer.value8b(record.retiredCrossClusterModeGeneration);
   serializer.text1b(record.acmeAccountName, 64);
 }
 
-// V12 adds explicit test-cluster public ingress bindings to the V11 record.
-// Binding-free clusters keep writing V11.
+// V12 added explicit test-cluster public ingress bindings to the V11 record.
 struct MothershipProdigyClusterRecordV12 {
   MothershipProdigyClusterRecordV11 prior;
   Vector<MothershipTestPublicIngressBinding> publicIngressBindings;
@@ -364,6 +342,38 @@ template <typename S>
 static void serialize(S&& serializer, MothershipProdigyClusterRecordV12& record)
 {
   serializer.object(record.prior);
+  serializer.container(record.publicIngressBindings, 2);
+}
+
+// V13 is V12 without the retired cross-cluster mode byte and generation.  It
+// always carries the (possibly empty) public ingress bindings vector.  Every
+// write emits V13.
+class MothershipProdigyClusterRecordV13 {
+public:
+  MothershipProdigyCluster cluster;
+  Vector<uint32_t> adoptedMachineRackUUIDs;
+  Vector<uint128_t> adoptedMachineUUIDs;
+  MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
+  uint32_t spareMachineCount = 0;
+  Vector<IPPrefix> bgpAuthorizedOriginPrefixes;
+  bool providerManagedBGP = false;
+  String fakePublicIngressSourcePreservingIPv4;
+  String acmeAccountName;
+  Vector<MothershipTestPublicIngressBinding> publicIngressBindings;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipProdigyClusterRecordV13& record)
+{
+  serializer.object(record.cluster);
+  serializer.container4b(record.adoptedMachineRackUUIDs, UINT32_MAX);
+  serializer.object(record.adoptedMachineUUIDs);
+  serializer.value1b(record.internalTransportProfile);
+  serializer.value4b(record.spareMachineCount);
+  serializer.container(record.bgpAuthorizedOriginPrefixes, 256);
+  serializer.value1b(record.providerManagedBGP);
+  serializer.text1b(record.fakePublicIngressSourcePreservingIPv4, 31);
+  serializer.text1b(record.acmeAccountName, 64);
   serializer.container(record.publicIngressBindings, 2);
 }
 
@@ -501,9 +511,8 @@ public:
   Vector<MothershipUpgradeRejectedObservation> rejectedObservations = {};
 };
 
-// A release receipt is deliberately site-scoped.  Gateway commissioning may
-// pair sites on different qualified releases, so a controller-global bundle is
-// not an authority for either site.
+// A release receipt is deliberately cluster-scoped: a controller-global
+// bundle is not an authority for any one cluster.
 class MothershipClusterApprovedBundleReceipt {
 public:
   uint32_t version = 1;
@@ -841,150 +850,6 @@ static void serialize(S&& serializer, MothershipRemoteRuntimeRecoveryHandoffReco
   }
 }
 
-// Private Mothership intent.  It is deliberately separate from a Brain's
-// replicated enrollment: this record makes the one-time root and pair identity
-// retry-safe while each Brain remains the sole runtime authority owner.
-class MothershipClusterPairEnrollmentIntent {
-public:
-  static constexpr uint32_t version = 6;
-  uint32_t protocolVersion = version;
-  uint128_t pairUUID = 0;
-  uint128_t operationUUID = 0;
-  uint128_t firstClusterUUID = 0;
-  uint128_t secondClusterUUID = 0;
-  uint64_t rootGeneration = 1;
-  uint64_t keyEpoch = 1;
-  // Audit observations only.  They are not part of the immutable operation
-  // scope because a retry may legitimately observe a newer authority epoch.
-  uint64_t firstObservedAuthorityGeneration = 0;
-  uint64_t secondObservedAuthorityGeneration = 0;
-  // Written after the corresponding Brain admits the immutable descriptor.
-  // A retry uses this exact value rather than a later current authority view.
-  uint64_t firstEnrolledAuthorityGeneration = 0;
-  uint64_t secondEnrolledAuthorityGeneration = 0;
-  uint8_t root[ProdigyClusterPairEnrollmentRootBytes] = {};
-  Vector<ClusterPairControlEndpoint> firstEndpoints;
-  Vector<ClusterPairControlEndpoint> secondEndpoints;
-  bool firstInitialProjectionDelivered = false;
-  bool secondInitialProjectionDelivered = false;
-  bool firstQualified = false;
-  bool secondQualified = false;
-  // Admission is the durable permission/cleanup intent, written before any
-  // provider mutation. Only a fresh provider receipt proves it is prepared.
-  bool testControlBoundaryAdmitted = false;
-  bool testControlBoundaryClosed = false;
-  MothershipPairControlBoundaryDescriptor testControlBoundary;
-  // At most one exact application tuple per direction, owned by this pair.
-  Vector<MothershipPairControlServiceTransit> testControlServiceTransits;
-  // Ciphertext/tag/nonce only. The AES key is re-derived from `root`, which is
-  // the pre-existing private enrollment master key; this never enters a Brain
-  // authority projection or a public registry record.
-  Vector<MothershipPairPrivateBGPVault::Record> privateBGPSecrets;
-
-  ~MothershipClusterPairEnrollmentIntent()
-  {
-    OPENSSL_cleanse(root, sizeof(root));
-  }
-};
-
-static inline bool mothershipClusterPairEnrollmentIntentRootValid(const MothershipClusterPairEnrollmentIntent& intent)
-{
-  uint8_t nonzero = 0;
-  for (uint8_t byte : intent.root) nonzero |= byte;
-  return nonzero != 0;
-}
-
-static inline bool mothershipClusterPairEnrollmentIntentValid(const MothershipClusterPairEnrollmentIntent& intent)
-{
-  const auto& boundary = intent.testControlBoundary;
-  const bool validBoundary = !intent.testControlBoundaryAdmitted ? !intent.testControlBoundaryClosed :
-      intent.protocolVersion >= 2 && intent.firstQualified && intent.secondQualified &&
-      intent.firstInitialProjectionDelivered && intent.secondInitialProjectionDelivered &&
-      mothershipPairControlBoundaryValid(boundary) && boundary.operationUUID == intent.operationUUID &&
-      boundary.firstClusterUUID == intent.firstClusterUUID && boundary.secondClusterUUID == intent.secondClusterUUID &&
-      boundary.firstEndpoints == intent.firstEndpoints && boundary.secondEndpoints == intent.secondEndpoints;
-  const bool validServiceTransit = intent.testControlServiceTransits.empty() ||
-      (intent.protocolVersion >= 3 && intent.testControlBoundaryAdmitted && validBoundary &&
-       (intent.protocolVersion >= 4 || intent.testControlServiceTransits.size() == 1) &&
-       mothershipPairControlServiceTransitsValid(intent.testControlServiceTransits,
-                                                 intent.firstClusterUUID, intent.secondClusterUUID));
-  return (intent.protocolVersion >= 1 && intent.protocolVersion <= MothershipClusterPairEnrollmentIntent::version) &&
-      validBoundary && validServiceTransit && intent.pairUUID != 0 &&
-      intent.operationUUID != 0 && intent.firstClusterUUID != 0 && intent.secondClusterUUID != 0 &&
-      intent.firstClusterUUID < intent.secondClusterUUID && intent.rootGeneration != 0 && intent.keyEpoch != 0 &&
-      intent.firstObservedAuthorityGeneration != 0 && intent.secondObservedAuthorityGeneration != 0 &&
-      mothershipClusterPairEnrollmentIntentRootValid(intent) &&
-      prodigyClusterPairEndpointsValid(intent.firstEndpoints, intent.firstClusterUUID) &&
-      prodigyClusterPairEndpointsValid(intent.secondEndpoints, intent.secondClusterUUID);
-}
-
-static inline bool mothershipClusterPairEnrollmentIntentScopeMatches(
-    const MothershipClusterPairEnrollmentIntent& left, const MothershipClusterPairEnrollmentIntent& right)
-{
-  return left.operationUUID == right.operationUUID &&
-      left.firstClusterUUID == right.firstClusterUUID && left.secondClusterUUID == right.secondClusterUUID &&
-      left.rootGeneration == right.rootGeneration && left.keyEpoch == right.keyEpoch &&
-      left.firstEndpoints == right.firstEndpoints && left.secondEndpoints == right.secondEndpoints;
-}
-
-template <typename S>
-static void serialize(S&& serializer, MothershipClusterPairEnrollmentIntent& intent)
-{
-  serializer.value4b(intent.protocolVersion);
-  serializer.value16b(intent.pairUUID);
-  serializer.value16b(intent.operationUUID);
-  serializer.value16b(intent.firstClusterUUID);
-  serializer.value16b(intent.secondClusterUUID);
-  serializer.value8b(intent.rootGeneration);
-  serializer.value8b(intent.keyEpoch);
-  serializer.value8b(intent.firstObservedAuthorityGeneration);
-  serializer.value8b(intent.secondObservedAuthorityGeneration);
-  serializer.value8b(intent.firstEnrolledAuthorityGeneration);
-  serializer.value8b(intent.secondEnrolledAuthorityGeneration);
-  for (uint8_t& byte : intent.root) serializer.value1b(byte);
-  serializer.container(intent.firstEndpoints, ProdigyClusterPairEnrollmentOperationMaximumEndpoints,
-      [](auto& nested, auto& endpoint) { nested.object(endpoint); });
-  serializer.container(intent.secondEndpoints, ProdigyClusterPairEnrollmentOperationMaximumEndpoints,
-      [](auto& nested, auto& endpoint) { nested.object(endpoint); });
-  serializer.value1b(intent.firstInitialProjectionDelivered);
-  serializer.value1b(intent.secondInitialProjectionDelivered);
-  serializer.value1b(intent.firstQualified);
-  serializer.value1b(intent.secondQualified);
-  if (intent.protocolVersion >= 2)
-  {
-    serializer.value1b(intent.testControlBoundaryAdmitted);
-    serializer.value1b(intent.testControlBoundaryClosed);
-    serializer.object(intent.testControlBoundary);
-  }
-  if (intent.protocolVersion == 3)
-  {
-    // Preserve the original single-transit wire shape. Legacy records acquire
-    // only that one direction; a reverse direction requires new admission.
-    bool admitted = !intent.testControlServiceTransits.empty();
-    MothershipPairControlServiceTransit transit = admitted ? intent.testControlServiceTransits[0] : MothershipPairControlServiceTransit {};
-    serializer.value1b(admitted);
-    serializer.object(transit);
-    intent.testControlServiceTransits.clear();
-    if (admitted) intent.testControlServiceTransits.push_back(std::move(transit));
-  }
-  else if (intent.protocolVersion >= 4)
-  {
-    serializer.container(intent.testControlServiceTransits, MothershipPairControlMaximumServiceTransits,
-        [](auto& nested, auto& transit) { nested.object(transit); });
-  }
-  if (intent.protocolVersion == 5)
-  {
-    // Consume legacy encrypted BGP-only records, but deliberately do not
-    // promote them: v5 has no authenticated gateway TLS bundle to deliver.
-    Vector<MothershipPairPrivateBGPVault::LegacyRecord> legacyPrivateBGPSecrets;
-    serializer.container(legacyPrivateBGPSecrets, 3, [](auto& nested, auto& record) { nested.object(record); });
-    intent.privateBGPSecrets.clear();
-  }
-  else if (intent.protocolVersion >= 6)
-    serializer.container(intent.privateBGPSecrets, 3, [](auto& nested, auto& record) { nested.object(record); });
-  else intent.privateBGPSecrets.clear();
-}
-
 class MothershipLocalMembershipCleanupMachine {
 public:
   MothershipProdigyClusterMachine machine = {};
@@ -1055,348 +920,11 @@ static inline bool mothershipLocalMembershipCleanupIntentEqual(
   return leftBytes == rightBytes;
 }
 
-static inline bool mothershipApplicationPlacementRequired(uint16_t applicationID)
-{ return applicationID == 2 || applicationID == 5 || applicationID == 10; }
-
-class MothershipGraphReplicaPlacement {
-public:
-  uint128_t clusterUUID = 0;
-  uint64_t deploymentID = 0;
-  uint64_t membershipGeneration = 0;
-  uint64_t topologyVersion = 0;
-  String topologySHA256;
-  String canonicalPlanSHA256;
-  String artifactSHA256;
-  uint64_t artifactBytes = 0;
-  String observationReceiptSHA256;
-};
-
-// This is an observation bundle, not a second route registry.  The route
-// records and their half receipts remain owned by the existing COUSIN columns;
-// graph admission only names the two exact retained graph services it needs.
-class MothershipGraphReplicaRouteBinding {
-public:
-  ProdigyCousinServicePurpose purpose = ProdigyCousinServicePurpose::sibling;
-  CousinRouteRecord route;
-  CousinRouteApplyReceipt ownerReceipt;
-  CousinRouteApplyReceipt replicaReceipt;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipGraphReplicaPlacement& member)
-{
-  serializer.value16b(member.clusterUUID); serializer.value8b(member.deploymentID);
-  serializer.value8b(member.membershipGeneration); serializer.value8b(member.topologyVersion);
-  serializer.text1b(member.topologySHA256, 64); serializer.text1b(member.canonicalPlanSHA256, 64);
-  serializer.text1b(member.artifactSHA256, 64); serializer.value8b(member.artifactBytes);
-  serializer.text1b(member.observationReceiptSHA256, 64);
-}
-
-static inline bool mothershipGraphReplicaPlacementSame(
-    MothershipGraphReplicaPlacement left, MothershipGraphReplicaPlacement right)
-{
-  String a, b;
-  BitseryEngine::serialize(a, left); BitseryEngine::serialize(b, right);
-  return a == b;
-}
-
-class MothershipGraphReplicaRetirement {
-public:
-  MothershipGraphReplicaPlacement member;
-  uint64_t startedGeneration = 0;
-  uint64_t completedGeneration = 0;
-  String cleanupReceiptSHA256;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipGraphReplicaRetirement& retirement)
-{
-  serializer.object(retirement.member);
-  serializer.value8b(retirement.startedGeneration); serializer.value8b(retirement.completedGeneration);
-  serializer.text1b(retirement.cleanupReceiptSHA256, 64);
-}
-
-class MothershipApplicationPlacement {
-public:
-  enum class Policy : uint8_t { hardSingleton = 1, retainedSource = 2 };
-  uint32_t version = 3;
-  uint16_t applicationID = 10;
-  uint128_t ownerClusterUUID = 0;
-  uint64_t generation = 1;
-  String observationReceiptSHA256;
-  Policy policy = Policy::hardSingleton;
-  Vector<MothershipGraphReplicaPlacement> graphReplicas;
-  Vector<MothershipGraphReplicaRetirement> graphReplicaRetirements;
-  uint128_t truthRetirementOwnerClusterUUID = 0;
-  uint64_t truthRetirementExpectedGeneration = 0;
-  uint64_t truthRetirementStartedGeneration = 0;
-  uint64_t truthRetirementCompletedGeneration = 0;
-  String truthRetirementClusterName;
-  String truthRetirementInventorySHA256;
-  String truthRetirementCleanupSHA256;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipApplicationPlacement& placement)
-{
-  serializer.value4b(placement.version);
-  serializer.value2b(placement.applicationID);
-  serializer.value16b(placement.ownerClusterUUID);
-  serializer.value8b(placement.generation);
-  serializer.text1b(placement.observationReceiptSHA256, 64);
-  serializer.value1b(placement.policy);
-  // Version one is the existing retained-owner/singleton record, byte for byte.
-  if (placement.version >= 2) serializer.container(placement.graphReplicas, 256);
-  if (placement.version >= 3) serializer.container(placement.graphReplicaRetirements, 256);
-  if (placement.version >= 4) {
-    serializer.value16b(placement.truthRetirementOwnerClusterUUID);
-    serializer.value8b(placement.truthRetirementExpectedGeneration);
-    serializer.value8b(placement.truthRetirementStartedGeneration);
-    serializer.value8b(placement.truthRetirementCompletedGeneration);
-    serializer.text1b(placement.truthRetirementClusterName, UINT32_MAX);
-    serializer.text1b(placement.truthRetirementInventorySHA256, 64);
-    serializer.text1b(placement.truthRetirementCleanupSHA256, 64);
-  }
-}
-
-class MothershipTruthLifecycleLock {
-  int fd = -1;
-public:
-  MothershipTruthLifecycleLock() = default;
-  MothershipTruthLifecycleLock(const MothershipTruthLifecycleLock&) = delete;
-  MothershipTruthLifecycleLock& operator=(const MothershipTruthLifecycleLock&) = delete;
-  ~MothershipTruthLifecycleLock() { if (fd >= 0) ::close(fd); }
-  bool acquire(const String& registryPath, String *failure = nullptr)
-  {
-    if (fd >= 0 || registryPath.empty()) {
-      if (failure) failure->assign("Truth lifecycle lock unavailable"_ctv);
-      return false;
-    }
-    String path = registryPath; path.append(".truth-lifecycle.lock"_ctv);
-    fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0 || ::flock(fd, LOCK_EX | LOCK_NB) != 0) {
-      if (fd >= 0) { ::close(fd); fd = -1; }
-      if (failure) failure->assign("Truth lifecycle lock unavailable"_ctv);
-      return false;
-    }
-    if (failure) failure->clear();
-    return true;
-  }
-};
-
-class MothershipTruthRetirementMachineIdentity {
-public:
-  uint128_t uuid = 0;
-  String cloudID;
-  bool isBrain = false;
-};
-template <typename S>
-static void serialize(S&& serializer, MothershipTruthRetirementMachineIdentity& machine)
-{
-  serializer.value16b(machine.uuid);
-  serializer.text1b(machine.cloudID, UINT32_MAX);
-  serializer.value1b(machine.isBrain);
-}
-class MothershipTruthRetirementInventory {
-public:
-  uint128_t clusterUUID = 0;
-  String clusterName;
-  String providerScope;
-  String providerCredentialName;
-  Vector<MothershipTruthRetirementMachineIdentity> machines;
-};
-template <typename S>
-static void serialize(S&& serializer, MothershipTruthRetirementInventory& inventory)
-{
-  serializer.value16b(inventory.clusterUUID);
-  serializer.text1b(inventory.clusterName, UINT32_MAX);
-  serializer.text1b(inventory.providerScope, UINT32_MAX);
-  serializer.text1b(inventory.providerCredentialName, UINT32_MAX);
-  serializer.container(inventory.machines, 65536);
-}
-
-// Test clusters have no created-Vultr inventory.  Bind their complete durable
-// virtual-datacenter request and observed topology under a separate domain so
-// they can use the same Truth retirement transaction without weakening the
-// remote-cloud inventory rule.
-class MothershipTruthRetirementTestInventory {
-public:
-  String domain;
-  uint128_t clusterUUID = 0;
-  String clusterName;
-  uint32_t nBrains = 0;
-  MothershipProdigyClusterTestConfig test;
-  uint32_t spareMachineCount = 0;
-  ClusterTopology topology;
-};
-template <typename S>
-static void serialize(S&& serializer, MothershipTruthRetirementTestInventory& inventory)
-{
-  serializer.text1b(inventory.domain, UINT32_MAX);
-  serializer.value16b(inventory.clusterUUID);
-  serializer.text1b(inventory.clusterName, UINT32_MAX);
-  serializer.value4b(inventory.nBrains);
-  serializer.object(inventory.test);
-  serializer.value4b(inventory.spareMachineCount);
-  serializer.object(inventory.topology);
-}
-
-// An adopted remote cohort has no provider-created inventory to bind.  It is
-// nevertheless a durable remote identity: every topology member must have one
-// exact registered adopted-machine and complete SSH identity.  Keep this in a
-// separate domain so the legacy created-Vultr bytes stay stable.
-class MothershipTruthRetirementAdoptedMachineIdentity {
-public:
-  uint128_t uuid = 0;
-  String cloudID;
-  MachineLifetime lifetime = MachineLifetime::ondemand;
-  uint32_t rackUUID = 0;
-  bool isBrain = false;
-  ClusterMachineSSH ssh;
-};
-template <typename S>
-static void serialize(S&& serializer, MothershipTruthRetirementAdoptedMachineIdentity& machine)
-{
-  serializer.value16b(machine.uuid);
-  serializer.text1b(machine.cloudID, UINT32_MAX);
-  serializer.value1b(machine.lifetime);
-  serializer.value4b(machine.rackUUID);
-  serializer.value1b(machine.isBrain);
-  serializer.object(machine.ssh);
-}
-class MothershipTruthRetirementAdoptedInventory {
-public:
-  String domain;
-  uint128_t clusterUUID = 0;
-  String clusterName;
-  String providerScope;
-  String providerCredentialName;
-  uint32_t nBrains = 0;
-  Vector<MothershipTruthRetirementAdoptedMachineIdentity> machines;
-};
-template <typename S>
-static void serialize(S&& serializer, MothershipTruthRetirementAdoptedInventory& inventory)
-{
-  serializer.text1b(inventory.domain, UINT32_MAX);
-  serializer.value16b(inventory.clusterUUID);
-  serializer.text1b(inventory.clusterName, UINT32_MAX);
-  serializer.text1b(inventory.providerScope, UINT32_MAX);
-  serializer.text1b(inventory.providerCredentialName, UINT32_MAX);
-  serializer.value4b(inventory.nBrains);
-  serializer.container(inventory.machines, 65536);
-}
-
-static inline bool mothershipTruthRetirementAdoptedInventoryDigest(
-    const MothershipProdigyCluster& cluster, String& digest)
-{
-  digest.clear();
-  if (cluster.deploymentMode != MothershipClusterDeploymentMode::remote || cluster.clusterUUID == 0 ||
-      cluster.name.empty() || cluster.providerCredentialName.empty() ||
-      cluster.provider != MothershipClusterProvider::vultr || cluster.includeLocalMachine ||
-      cluster.nBrains == 0 || cluster.topology.machines.empty() ||
-      cluster.topology.machines.size() > 65536 || cluster.machines.size() != cluster.topology.machines.size()) return false;
-  MothershipTruthRetirementAdoptedInventory inventory;
-  inventory.domain = "mothership-truth-retirement-adopted-inventory-v1"_ctv;
-  inventory.clusterUUID = cluster.clusterUUID; inventory.clusterName = cluster.name;
-  inventory.providerScope = cluster.providerScope; inventory.providerCredentialName = cluster.providerCredentialName;
-  inventory.nBrains = cluster.nBrains;
-  uint32_t brains = 0;
-  for (const ClusterMachine& topologyMachine : cluster.topology.machines)
-  {
-    if (topologyMachine.source != ClusterMachineSource::adopted || topologyMachine.backing != ClusterMachineBacking::cloud ||
-        topologyMachine.kind != MachineConfig::MachineKind::vm || topologyMachine.uuid == 0 ||
-        !topologyMachine.cloudPresent() || topologyMachine.cloud.cloudID.empty() ||
-        topologyMachine.ssh.address.empty() || topologyMachine.ssh.port == 0 || topologyMachine.ssh.user.empty() ||
-        topologyMachine.ssh.privateKeyPath.empty() || topologyMachine.ssh.hostPublicKeyOpenSSH.empty()) return false;
-    for (const auto& prior : inventory.machines)
-      if (prior.uuid == topologyMachine.uuid || prior.cloudID == topologyMachine.cloud.cloudID) return false;
-    uint32_t matches = 0;
-    for (const MothershipProdigyClusterMachine& registeredMachine : cluster.machines)
-    {
-      if (registeredMachine.source != MothershipClusterMachineSource::adopted ||
-          registeredMachine.backing != ClusterMachineBacking::cloud ||
-          registeredMachine.kind != MachineConfig::MachineKind::vm || registeredMachine.uuid == 0 ||
-          !registeredMachine.cloudPresent() || registeredMachine.cloud.cloudID.empty() ||
-          registeredMachine.ssh.address.empty() || registeredMachine.ssh.port == 0 || registeredMachine.ssh.user.empty() ||
-          registeredMachine.ssh.privateKeyPath.empty() || registeredMachine.ssh.hostPublicKeyOpenSSH.empty()) return false;
-      if (registeredMachine.uuid == topologyMachine.uuid) {
-        ++matches;
-        if (registeredMachine.isBrain != topologyMachine.isBrain || registeredMachine.ssh != topologyMachine.ssh ||
-            registeredMachine.cloud.cloudID != topologyMachine.cloud.cloudID ||
-            registeredMachine.lifetime != topologyMachine.lifetime || registeredMachine.rackUUID != topologyMachine.rackUUID) return false;
-      }
-    }
-    if (matches != 1) return false;
-    if (topologyMachine.isBrain) ++brains;
-    inventory.machines.push_back({.uuid = topologyMachine.uuid, .cloudID = topologyMachine.cloud.cloudID,
-        .lifetime = topologyMachine.lifetime, .rackUUID = topologyMachine.rackUUID,
-        .isBrain = topologyMachine.isBrain, .ssh = topologyMachine.ssh});
-  }
-  if (brains != cluster.nBrains) return false;
-  std::sort(inventory.machines.begin(), inventory.machines.end(),
-      [](const auto& a, const auto& b) { return a.uuid < b.uuid; });
-  String bytes; BitseryEngine::serialize(bytes, inventory);
-  return prodigyComputeSHA256Hex(bytes, digest);
-}
-
-static inline bool mothershipTruthRetirementInventoryDigest(const MothershipProdigyCluster& cluster, String& digest)
-{
-  digest.clear();
-  if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote) {
-    if (cluster.clusterUUID == 0 || cluster.name.empty() || cluster.providerCredentialName.empty() ||
-        cluster.provider != MothershipClusterProvider::vultr || cluster.includeLocalMachine ||
-        cluster.nBrains == 0 || cluster.topology.machines.empty() || cluster.topology.machines.size() > 65536) return false;
-    bool allCreated = true, allAdopted = true;
-    for (const auto& machine : cluster.topology.machines) {
-      allCreated &= machine.source == ClusterMachineSource::created;
-      allAdopted &= machine.source == ClusterMachineSource::adopted;
-    }
-    if (allAdopted) return mothershipTruthRetirementAdoptedInventoryDigest(cluster, digest);
-    if (!allCreated) return false;
-    MothershipTruthRetirementInventory inventory;
-    inventory.clusterUUID = cluster.clusterUUID; inventory.clusterName = cluster.name;
-    inventory.providerScope = cluster.providerScope; inventory.providerCredentialName = cluster.providerCredentialName;
-    uint32_t brains = 0;
-    for (const auto& machine : cluster.topology.machines) {
-      if (machine.source != ClusterMachineSource::created || machine.backing != ClusterMachineBacking::cloud ||
-          machine.kind != MachineConfig::MachineKind::vm || machine.uuid == 0 || machine.cloud.cloudID.empty()) return false;
-      if (machine.isBrain) ++brains;
-      MothershipTruthRetirementMachineIdentity identity;
-      identity.uuid = machine.uuid; identity.cloudID = machine.cloud.cloudID; identity.isBrain = machine.isBrain;
-      for (const auto& prior : inventory.machines)
-        if (prior.uuid == identity.uuid || prior.cloudID == identity.cloudID) return false;
-      inventory.machines.push_back(std::move(identity));
-    }
-    if (brains != cluster.nBrains) return false;
-    std::sort(inventory.machines.begin(), inventory.machines.end(),
-        [](const auto& a, const auto& b) { return a.uuid < b.uuid; });
-    String bytes; BitseryEngine::serialize(bytes, inventory);
-    return prodigyComputeSHA256Hex(bytes, digest);
-  }
-  if (cluster.deploymentMode != MothershipClusterDeploymentMode::test || cluster.clusterUUID == 0 ||
-      cluster.name.empty() || !cluster.test.specified || cluster.test.workspaceRoot.empty() ||
-      cluster.test.machineCount == 0 || cluster.nBrains == 0 || cluster.topology.machines.empty() ||
-      cluster.topology.machines.size() > 65536) return false;
-  MothershipTruthRetirementTestInventory inventory;
-  inventory.domain = "mothership-truth-retirement-test-inventory-v1"_ctv;
-  inventory.clusterUUID = cluster.clusterUUID;
-  inventory.clusterName = cluster.name;
-  inventory.nBrains = cluster.nBrains;
-  inventory.test = cluster.test;
-  inventory.spareMachineCount = cluster.test.spareMachineCount;
-  inventory.topology = cluster.topology;
-  String bytes; BitseryEngine::serialize(bytes, inventory);
-  return prodigyComputeSHA256Hex(bytes, digest);
-}
-
 class MothershipClusterRegistry {
 private:
 
   // Every family keeps values inline: see mothership.tidesdb.inline.store.h.
   MothershipInlineTidesDB db;
-  // The Vault owns clear pair BGP material.  Public TidesDB records remain
-  // authority descriptors containing its SHA-256 reference only.
-  MothershipPairPrivateBGPVault privateBGPVault;
 
   constexpr static auto clustersColumnFamily = "clusters"_ctv;
   constexpr static auto clustersByUUIDColumnFamily = "clusters_by_uuid"_ctv;
@@ -1408,22 +936,25 @@ private:
   // It is no longer declared, read or written. An existing registry keeps it
   // as an inert orphan family (the inline-store preparation tolerates and
   // carries undeclared families).
-  constexpr static auto cousinRoutesColumnFamily = "cousin_routes"_ctv;
-  constexpr static auto cousinRouteReceiptsColumnFamily = "cousin_route_receipts"_ctv;
-  constexpr static auto clusterPairEnrollmentsColumnFamily = "cluster_pair_enrollments"_ctv;
-  constexpr static auto crossClusterMasqueGatewaysColumnFamily = "cross_cluster_masque_gateways"_ctv;
+  // "cousin_routes", "cousin_route_receipts", "cluster_pair_enrollments",
+  // "cross_cluster_masque_gateways", "cross_cluster_path_fault_lifecycles",
+  // "cross_cluster_path_fault_lifecycle_history" and "application_placements"
+  // belonged to the retired cross-cluster COUSIN routes, cluster pairs (with
+  // their private BGP Vault references), MASQUE gateways, path faults, Truth /
+  // graph-replica application placements and global single-writer groups.
+  // They are no longer declared, read or written. An existing registry keeps
+  // them as inert orphan families.
   constexpr static auto publicIPv6FleetPoolColumnFamily = "public_ipv6_fleet_pool"_ctv;
   constexpr static auto delegatedPublicIPv6OriginsColumnFamily = "delegated_public_ipv6_origins"_ctv;
-  constexpr static auto crossClusterPathFaultLifecyclesColumnFamily = "cross_cluster_path_fault_lifecycles"_ctv;
-  constexpr static auto crossClusterPathFaultLifecycleHistoryColumnFamily = "cross_cluster_path_fault_lifecycle_history"_ctv;
   // "production_pairs", "nametag_stateful_preparations",
   // "physical_transit_boundaries" and "physical_network_faults" belonged to the
   // retired cross-cluster production pair, Nametag stateful pair and its
   // cluster-to-cluster network fault. They are no longer declared, read or
   // written. An existing registry keeps them as inert orphan families.
   constexpr static auto hotRetainedPreparationsColumnFamily = "hot_retained_preparations"_ctv;
+  // Holds the same-cluster stateful reseed records. Retired remote reseed
+  // stage, initial-seed journal and all-masters keys inside it are inert.
   constexpr static auto nametagAllMastersColumnFamily = "nametag_all_masters"_ctv;
-  constexpr static auto applicationPlacementsColumnFamily = "application_placements"_ctv;
   constexpr static auto localVMBoundariesColumnFamily = "local_vm_boundaries"_ctv;
   constexpr static auto localVMFaultsColumnFamily = "local_vm_faults"_ctv;
   constexpr static auto localAuthorityRecoveryCohortsColumnFamily = "local_authority_recovery_cohorts"_ctv;
@@ -1445,6 +976,7 @@ private:
   constexpr static auto clusterRecordV10Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=10\n\n"_ctv;
   constexpr static auto clusterRecordV11Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=11\n\n"_ctv;
   constexpr static auto clusterRecordV12Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=12\n\n"_ctv;
+  constexpr static auto clusterRecordV13Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n"_ctv;
 
   static void resolveDefaultDBPath(String& path)
   {
@@ -1471,51 +1003,10 @@ private:
     return true;
   }
 
-  struct ClusterPairEnrollmentLock {
-    int fd = -1;
-    ~ClusterPairEnrollmentLock() { if (fd >= 0) ::close(fd); }
-  };
-
-  struct CousinRouteLock {
-    int fd = -1;
-    ~CousinRouteLock() { if (fd >= 0) ::close(fd); }
-  };
-
   struct G6OperationLock {
     int fd = -1;
     ~G6OperationLock() { if (fd >= 0) ::close(fd); }
   };
-
-  struct CrossClusterModeLock {
-    int fd = -1;
-    ~CrossClusterModeLock() { if (fd >= 0) ::close(fd); }
-  };
-
-  bool lockClusterPairEnrollment(ClusterPairEnrollmentLock& lock, String *failure) const
-  {
-    String path = db.path();
-    path.append(".cluster-pair-enrollment.lock"_ctv);
-    lock.fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX) != 0)
-    {
-      if (failure) failure->assign("cluster pair enrollment registry lock unavailable"_ctv);
-      return false;
-    }
-    return true;
-  }
-
-  bool lockCousinRoutes(CousinRouteLock& lock, String *failure) const
-  {
-    String path = db.path();
-    path.append(".cousin-route.lock"_ctv);
-    lock.fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX) != 0)
-    {
-      if (failure) failure->assign("cousin route registry lock unavailable"_ctv);
-      return false;
-    }
-    return true;
-  }
 
   bool lockG6Operations(G6OperationLock& lock, String *failure) const
   {
@@ -1530,30 +1021,8 @@ private:
     return true;
   }
 
-  bool lockCrossClusterMode(CrossClusterModeLock& lock, String *failure) const
-  {
-    String path = db.path();
-    path.append(".cross-cluster-mode.lock"_ctv);
-    lock.fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX) != 0)
-    {
-      if (failure) failure->assign("cross-cluster mode registry lock unavailable"_ctv);
-      return false;
-    }
-    return true;
-  }
-
   static bool nametagSourceBaselineKey(uint128_t operationUUID, String& key)
   { if (operationUUID == 0) return false; key.assignItoh(operationUUID); return true; }
-
-  static bool cousinRouteReceiptKey(uint128_t routeUUID, CousinRouteHalf half, String& key)
-  {
-    if (routeUUID == 0 || !cousinRouteHalfValid(half)) return false;
-    key.assignItoh(routeUUID);
-    if (half == CousinRouteHalf::source) key.append('S');
-    else key.append('D');
-    return true;
-  }
 
   static bool requireRootBootstrapSSHUser(const MothershipProdigyCluster& cluster, String *failure = nullptr)
   {
@@ -1676,25 +1145,43 @@ private:
     String serialized;
     serialized.append(value, valueSize);
 
+    const bool isV13 = recordHasHeader(serialized, clusterRecordV13Header);
     const bool hasIngressBindings = recordHasHeader(serialized, clusterRecordV12Header);
-    if (hasIngressBindings || recordHasHeader(serialized, clusterRecordV11Header))
+    if (isV13 || hasIngressBindings || recordHasHeader(serialized, clusterRecordV11Header))
     {
       String payload = {};
-      const size_t headerSize = hasIngressBindings ? clusterRecordV12Header.size() : clusterRecordV11Header.size();
+      const size_t headerSize = isV13 ? clusterRecordV13Header.size() :
+          (hasIngressBindings ? clusterRecordV12Header.size() : clusterRecordV11Header.size());
       payload.assign(serialized.substr(headerSize, serialized.size() - headerSize, Copy::yes));
       MothershipProdigyClusterRecordV12 decoded = {};
       auto& record = decoded.prior;
-      const bool valid = hasIngressBindings ? BitseryEngine::deserializeSafe(payload, decoded) :
-                                              BitseryEngine::deserializeSafe(payload, record);
-      if (!valid ||
+      bool valid = false;
+      if (isV13)
+      {
+        MothershipProdigyClusterRecordV13 current = {};
+        valid = BitseryEngine::deserializeSafe(payload, current);
+        record.cluster = std::move(current.cluster);
+        record.adoptedMachineRackUUIDs = std::move(current.adoptedMachineRackUUIDs);
+        record.adoptedMachineUUIDs = std::move(current.adoptedMachineUUIDs);
+        record.internalTransportProfile = current.internalTransportProfile;
+        record.spareMachineCount = current.spareMachineCount;
+        record.bgpAuthorizedOriginPrefixes = std::move(current.bgpAuthorizedOriginPrefixes);
+        record.providerManagedBGP = current.providerManagedBGP;
+        record.fakePublicIngressSourcePreservingIPv4 = std::move(current.fakePublicIngressSourcePreservingIPv4);
+        record.acmeAccountName = std::move(current.acmeAccountName);
+        decoded.publicIngressBindings = std::move(current.publicIngressBindings);
+      }
+      else valid = hasIngressBindings ? BitseryEngine::deserializeSafe(payload, decoded) :
+                                        BitseryEngine::deserializeSafe(payload, record);
+      // An enabled (or unknown) retired cross-cluster mode fails closed. A
+      // disabled mode may carry a non-zero generation from an earlier toggle.
+      if (!valid || record.retiredCrossClusterMode != 0 ||
           !mothershipTestPublicIngressBindingsValid(record.cluster, decoded.publicIngressBindings) ||
           record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() ||
           record.adoptedMachineUUIDs.size() != record.cluster.machines.size() ||
           (!record.fakePublicIngressSourcePreservingIPv4.empty() &&
            (!mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(record.fakePublicIngressSourcePreservingIPv4) ||
             record.cluster.deploymentMode != MothershipClusterDeploymentMode::test || !record.cluster.test.enableFakeIpv4Boundary)) ||
-          !mothershipCrossClusterModeValid(record.crossClusterMode) ||
-          (record.crossClusterMode == MothershipCrossClusterMode::enabled && record.crossClusterModeGeneration == 0) ||
           (!record.acmeAccountName.empty() &&
            (!mothershipACMEAccountNameValid(record.acmeAccountName) || !record.cluster.acme.configured()))) return false;
       for (uint32_t index = 0; index < record.cluster.machines.size(); ++index)
@@ -1708,8 +1195,6 @@ private:
       record.cluster.test.fakePublicIngressBindings = std::move(decoded.publicIngressBindings);
       record.cluster.providerManagedBGP = record.providerManagedBGP;
       record.cluster.bgpAuthorizedOriginPrefixes = std::move(record.bgpAuthorizedOriginPrefixes);
-      record.cluster.crossClusterMode = record.crossClusterMode;
-      record.cluster.crossClusterModeGeneration = record.crossClusterModeGeneration;
       record.cluster.acmeAccountName = std::move(record.acmeAccountName);
       cluster = std::move(record.cluster);
       return validateClusterEnvironmentBGP(cluster, nullptr);
@@ -1721,13 +1206,12 @@ private:
       payload.assign(serialized.substr(clusterRecordV10Header.size(), serialized.size() - clusterRecordV10Header.size(), Copy::yes));
       MothershipProdigyClusterRecordV10 record = {};
       if (!BitseryEngine::deserializeSafe(payload, record) ||
+          record.retiredCrossClusterMode != 0 ||
           record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() ||
           record.adoptedMachineUUIDs.size() != record.cluster.machines.size() ||
           (!record.fakePublicIngressSourcePreservingIPv4.empty() &&
            (!mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(record.fakePublicIngressSourcePreservingIPv4) ||
-            record.cluster.deploymentMode != MothershipClusterDeploymentMode::test || !record.cluster.test.enableFakeIpv4Boundary)) ||
-          !mothershipCrossClusterModeValid(record.crossClusterMode) ||
-          (record.crossClusterMode == MothershipCrossClusterMode::enabled && record.crossClusterModeGeneration == 0)) return false;
+            record.cluster.deploymentMode != MothershipClusterDeploymentMode::test || !record.cluster.test.enableFakeIpv4Boundary))) return false;
       for (uint32_t index = 0; index < record.cluster.machines.size(); ++index)
       {
         record.cluster.machines[index].rackUUID = record.adoptedMachineRackUUIDs[index];
@@ -1738,8 +1222,6 @@ private:
       record.cluster.test.fakePublicIngressSourcePreservingIPv4 = std::move(record.fakePublicIngressSourcePreservingIPv4);
       record.cluster.providerManagedBGP = record.providerManagedBGP;
       record.cluster.bgpAuthorizedOriginPrefixes = std::move(record.bgpAuthorizedOriginPrefixes);
-      record.cluster.crossClusterMode = record.crossClusterMode;
-      record.cluster.crossClusterModeGeneration = record.crossClusterModeGeneration;
       cluster = std::move(record.cluster);
       return validateClusterEnvironmentBGP(cluster, nullptr);
     }
@@ -1971,7 +1453,9 @@ private:
 
   static void serializeClusterValue(const MothershipProdigyCluster& cluster, String& serialized)
   {
-    MothershipProdigyClusterRecordV5 record = {};
+    // Every write upgrades to V13. Older decoders remain supported above, but
+    // only for records whose retired cross-cluster mode was disabled.
+    MothershipProdigyClusterRecordV13 record = {};
     record.cluster = cluster;
     record.internalTransportProfile = cluster.internalTransportProfile;
     record.adoptedMachineRackUUIDs.reserve(cluster.machines.size());
@@ -1981,35 +1465,15 @@ private:
       record.adoptedMachineRackUUIDs.push_back(machine.rackUUID);
       record.adoptedMachineUUIDs.push_back(machine.uuid);
     }
-
-    // Every write upgrades to at least V11. Older decoders remain supported
-    // above, but must never be used to preserve an implicit cross-cluster
-    // authorization. The V12 tail is required whenever the persisted source
-    // policy also owns explicit kernel routes.
-    MothershipProdigyClusterRecordV11 recordV11 = {};
-    recordV11.cluster = std::move(record.cluster);
-    recordV11.adoptedMachineRackUUIDs = std::move(record.adoptedMachineRackUUIDs);
-    recordV11.adoptedMachineUUIDs = std::move(record.adoptedMachineUUIDs);
-    recordV11.internalTransportProfile = record.internalTransportProfile;
-    recordV11.spareMachineCount = cluster.test.spareMachineCount;
-    recordV11.bgpAuthorizedOriginPrefixes = cluster.bgpAuthorizedOriginPrefixes;
-    recordV11.providerManagedBGP = cluster.providerManagedBGP;
-    recordV11.fakePublicIngressSourcePreservingIPv4 = cluster.test.fakePublicIngressSourcePreservingIPv4;
-    recordV11.crossClusterMode = cluster.crossClusterMode;
-    recordV11.crossClusterModeGeneration = cluster.crossClusterModeGeneration;
-    recordV11.acmeAccountName = cluster.acmeAccountName;
+    record.spareMachineCount = cluster.test.spareMachineCount;
+    record.bgpAuthorizedOriginPrefixes = cluster.bgpAuthorizedOriginPrefixes;
+    record.providerManagedBGP = cluster.providerManagedBGP;
+    record.fakePublicIngressSourcePreservingIPv4 = cluster.test.fakePublicIngressSourcePreservingIPv4;
+    record.acmeAccountName = cluster.acmeAccountName;
+    record.publicIngressBindings = cluster.test.fakePublicIngressBindings;
     String payload = {};
-    if (cluster.test.fakePublicIngressBindings.empty())
-    {
-      BitseryEngine::serialize(payload, recordV11);
-      serialized.assign(clusterRecordV11Header);
-    }
-    else
-    {
-      MothershipProdigyClusterRecordV12 recordV12 = {std::move(recordV11), cluster.test.fakePublicIngressBindings};
-      BitseryEngine::serialize(payload, recordV12);
-      serialized.assign(clusterRecordV12Header);
-    }
+    BitseryEngine::serialize(payload, record);
+    serialized.assign(clusterRecordV13Header);
     serialized.append(payload);
   }
 
@@ -3967,171 +3431,6 @@ private:
   }
 
 public:
-  // A typed value envelope lets these groups share the placement column family
-  // with legacy application records and once-per-identity grants.
-  static constexpr auto globalSingleWriterGroupHeader = "PRODIGY-GLOBAL-SINGLE-WRITER-GROUP\n"_ctv;
-
-  bool loadGlobalSingleWriterGroup(uint128_t groupUUID, MothershipGlobalSingleWriterGroup& state, String* failure) {
-    state = {};
-    String key, bytes, reason;
-    key.snprintf<"global-single-writer/group/{itoh}"_ctv>(groupUUID);
-    bool legacy = false;
-    if (!db.read(applicationPlacementsColumnFamily,key,bytes,&reason)) {
-      if (reason != "record not found"_ctv) { if (failure) *failure=reason; return false; }
-      if (!db.read(applicationPlacementsColumnFamily,"truth/global"_ctv,bytes,failure)) return false;
-      legacy = true;
-    }
-    if (!legacy) {
-      if (bytes.size() < globalSingleWriterGroupHeader.size() ||
-          std::memcmp(bytes.data(),globalSingleWriterGroupHeader.data(),globalSingleWriterGroupHeader.size()) != 0) {
-        if (failure) failure->assign("invalid durable global single-writer group envelope"_ctv);
-        return false;
-      }
-      bytes = bytes.substr(globalSingleWriterGroupHeader.size(),bytes.size()-globalSingleWriterGroupHeader.size(),Copy::yes);
-    }
-    if (!BitseryEngine::deserializeSafe(bytes,state) || !mothershipGlobalSingleWriterGroupValid(state)) {
-      if (failure) failure->assign("invalid durable global single-writer group"_ctv);
-      return false;
-    }
-    if (state.group.membershipUUID != groupUUID) {
-      if (failure) failure->assign(legacy ? "record not found" : "global single-writer group key mismatch");
-      state = {}; return false;
-    }
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool listGlobalSingleWriterGroups(Vector<MothershipGlobalSingleWriterGroup>& groups, String* failure) {
-    groups.clear(); Vector<String> values;
-    if (!db.listValues(applicationPlacementsColumnFamily,values,failure)) return false;
-    for (const auto& bytes : values) {
-      if (bytes.size() < globalSingleWriterGroupHeader.size() ||
-          std::memcmp(bytes.data(),globalSingleWriterGroupHeader.data(),globalSingleWriterGroupHeader.size()) != 0) continue;
-      String payload = bytes.substr(globalSingleWriterGroupHeader.size(),bytes.size()-globalSingleWriterGroupHeader.size(),Copy::yes);
-      MothershipGlobalSingleWriterGroup state;
-      if (!BitseryEngine::deserializeSafe(payload,state) || !mothershipGlobalSingleWriterGroupValid(state)) {
-        if (failure) failure->assign("invalid durable global single-writer group"_ctv); return false;
-      }
-      groups.push_back(std::move(state));
-    }
-    String bytes, reason;
-    if (db.read(applicationPlacementsColumnFamily,"truth/global"_ctv,bytes,&reason)) {
-      MothershipGlobalSingleWriterGroup legacy;
-      if (!BitseryEngine::deserializeSafe(bytes,legacy) || !mothershipGlobalSingleWriterGroupValid(legacy)) {
-        if (failure) failure->assign("invalid legacy Truth group"_ctv); return false;
-      }
-      // Saving a legacy group creates its typed record. That newer record is
-      // authoritative; retaining the old key preserves migration crash safety.
-      if (std::none_of(groups.begin(),groups.end(),[&](const auto& group) {
-        return group.group.membershipUUID == legacy.group.membershipUUID;
-      })) groups.push_back(std::move(legacy));
-    } else if (reason != "record not found"_ctv) { if (failure) *failure=reason; return false; }
-    for (size_t i=0;i<groups.size();++i) for (size_t j=i+1;j<groups.size();++j)
-      if (!prodigyGlobalSingleWriterMembershipsDisjoint(groups[i].group,groups[j].group)) {
-        if (failure) failure->assign("conflicting durable global single-writer groups"_ctv); return false;
-      }
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool findGlobalSingleWriterGroupForDeployment(uint64_t deploymentID, MothershipGlobalSingleWriterGroup& state, String* failure) {
-    state = {}; Vector<MothershipGlobalSingleWriterGroup> groups;
-    if (!listGlobalSingleWriterGroups(groups,failure)) return false;
-    for (auto& group : groups) if (group.group.deploymentID == deploymentID) {
-      state=std::move(group); if (failure) failure->clear(); return true;
-    }
-    if (failure) failure->assign("record not found"_ctv);
-    return false;
-  }
-
-  bool saveGlobalSingleWriterGroup(uint64_t expectedRevision, MothershipGlobalSingleWriterGroup& state, String* failure) {
-    G6OperationLock lock;
-    if (!lockG6Operations(lock,failure) || expectedRevision == UINT64_MAX) return false;
-    // Genesis has revision zero until this method assigns its first durable
-    // revision below, so gate its declared sites without prematurely applying
-    // the full persisted-record validity predicate.
-    if (!crossClusterScopeActiveAuthorized(state.sites, failure)) return false;
-    MothershipGlobalSingleWriterGroup previous{};
-    String reason;
-    if (loadGlobalSingleWriterGroup(state.group.membershipUUID,previous,&reason)) {
-      if (!expectedRevision || previous.revision != expectedRevision ||
-          previous.group.membershipUUID != state.group.membershipUUID ||
-          previous.sites != state.sites || previous.graceMs != state.graceMs ||
-          !prodigyGlobalSingleWriterMembershipSuccessor(previous.group,state.group)) {
-        if (failure) failure->assign("Truth registry revision or group binding changed"_ctv);
-        return false;
-      }
-      if (previous.group.generation == state.group.generation) {
-        String before, after;
-        if (!BitseryEngine::serialize(before, previous.group) || !BitseryEngine::serialize(after, state.group) ||
-            before != after) {
-          if (failure) failure->assign("conflicting Truth projection at this generation"_ctv);
-          return false;
-        }
-      }
-    } else {
-      if (expectedRevision || reason != "record not found"_ctv) { if (failure) *failure = reason; return false; }
-      if (uint16_t(state.group.deploymentID >> 48) == 10) {
-        MothershipApplicationPlacement legacy{};
-        if (loadTruthPlacement(legacy, &reason)) {
-          if (!truthRetirementOwnerRemoved(legacy, failure)) return false;
-          for (const auto site : state.sites) {
-            String identity;
-            identity.assignItoh(site);
-            MothershipProdigyCluster candidate;
-            if (site == legacy.ownerClusterUUID || !getClusterByIdentity(identity, candidate, failure) ||
-                candidate.clusterUUID != site) return false;
-          }
-        } else if (reason != "record not found"_ctv) {
-          if (failure) *failure = reason;
-          return false;
-        }
-      }
-    }
-    Vector<MothershipGlobalSingleWriterGroup> groups;
-    if (!listGlobalSingleWriterGroups(groups,failure)) return false;
-    for (const auto& existing : groups)
-      if (existing.group.membershipUUID != state.group.membershipUUID &&
-          !prodigyGlobalSingleWriterMembershipsDisjoint(existing.group,state.group)) {
-        if (failure) failure->assign("deployment, incarnation, or endpoint already belongs to another global single-writer group"_ctv);
-        return false;
-      }
-    auto next = state;
-    next.revision = expectedRevision + 1;
-    String payload, bytes, key;
-    key.snprintf<"global-single-writer/group/{itoh}"_ctv>(next.group.membershipUUID);
-    if (!mothershipGlobalSingleWriterGroupValid(next) || !BitseryEngine::serialize(payload,next)) return false;
-    bytes.assign(globalSingleWriterGroupHeader); bytes.append(payload);
-    if (!db.write(applicationPlacementsColumnFamily,key,bytes,failure)) return false;
-    state = std::move(next);
-    return true;
-  }
-
-  bool recordGlobalSingleWriterGrantBeforeDispatch(const MothershipGlobalSingleWriterGrant& grant, String* failure) {
-    if (!grant.membershipUUID || !grant.operationUUID || !grant.containerUUID || !grant.localClusterUUID ||
-        !grant.bootNonce || grant.memberID <= 0 || !uint16_t(grant.deploymentID >> 48) || !(grant.deploymentID & 0xFFFFFFFFFFFFULL)) return false;
-    G6OperationLock lock;
-    if (!lockG6Operations(lock,failure)) return false;
-    MothershipGlobalSingleWriterGroup stored;
-    if (!loadGlobalSingleWriterGroup(grant.membershipUUID,stored,failure) || stored.group.membershipUUID != grant.membershipUUID ||
-        stored.group.operationUUID != grant.operationUUID || stored.group.deploymentID != grant.deploymentID ||
-        std::none_of(stored.group.members.begin(),stored.group.members.end(),[&](const auto& m) {
-          return m.memberID == grant.memberID && m.clusterUUID == grant.localClusterUUID && m.containerUUID == grant.containerUUID;
-        })) return false;
-    String key, bytes, prior, reason;
-    // Retain the existing grant key so migration cannot reprovision an identity.
-    key.snprintf<"truth/grant/{itoh}/{itoa}"_ctv>(grant.membershipUUID,uint32_t(grant.memberID));
-    auto copy = grant;
-    if (!BitseryEngine::serialize(bytes,copy)) return false;
-    if (db.read(applicationPlacementsColumnFamily,key,prior,&reason)) {
-      if (bytes.equals(prior)) return true;
-      if (failure) failure->assign("Truth grant already belongs to another operation, binding, or boot"_ctv);
-      return false;
-    }
-    if (reason != "record not found"_ctv) { if (failure) *failure = reason; return false; }
-    return db.write(applicationPlacementsColumnFamily,key,bytes,failure);
-  }
-
   // Serializes the registry authorization decision with the corresponding
   // Brain registration RPC.  This is intentionally a process-shared lock:
   // Mothership commands are separate processes, so a process-local mutex
@@ -4250,17 +3549,10 @@ public:
         approvedClusterBundlesColumnFamily,
         remoteRuntimeRecoveryCohortsColumnFamily,
         remoteRuntimeRecoveryHandoffsColumnFamily,
-        cousinRoutesColumnFamily,
-        cousinRouteReceiptsColumnFamily,
-        clusterPairEnrollmentsColumnFamily,
-        crossClusterMasqueGatewaysColumnFamily,
         publicIPv6FleetPoolColumnFamily,
         delegatedPublicIPv6OriginsColumnFamily,
-        crossClusterPathFaultLifecyclesColumnFamily,
-        crossClusterPathFaultLifecycleHistoryColumnFamily,
         hotRetainedPreparationsColumnFamily,
         nametagAllMastersColumnFamily,
-        applicationPlacementsColumnFamily,
         localVMBoundariesColumnFamily,
         localVMFaultsColumnFamily,
         localAuthorityRecoveryCohortsColumnFamily,
@@ -4457,12 +3749,6 @@ public:
     MothershipDelegatedPublicIPv6Origin origin = {};
     if (!BitseryEngine::deserializeSafe(encoded, origin) || origin.siteClusterUUID != siteClusterUUID)
     { if (failure) failure->assign("delegated public IPv6 origin record is corrupt"_ctv); return false; }
-    Vector<CrossClusterMasqueGatewayAuthority> gateways;
-    if (!loadLocalRecoveryGateways(siteClusterUUID, gateways, failure)) return false;
-    for (const auto& gateway : gateways) if (gateway.publicRelayUUID) {
-      if (failure) failure->assign("withdraw active delegated gateway authorities before revoking the relay"_ctv);
-      return false;
-    }
     if (!db.remove(delegatedPublicIPv6OriginsColumnFamily, key, failure)) return false;
     removed = true;
     return true;
@@ -4643,7 +3929,8 @@ public:
         !prodigyIsSHA256HexDigest(requested.semanticObservationSHA256) ||
         !prodigyIsSHA256HexDigest(requested.observationReportSHA256) ||
         !prodigyIsSHA256HexDigest(requested.plannerInputSHA256) ||
-        requested.approvedPath > uint8_t(MothershipUpgradePath::sameLogicalCohortRecovery) || (requested.eligible && requested.approvedPath == 0))
+        requested.approvedPath > uint8_t(MothershipUpgradePath::sameLogicalCohortRecovery) || (requested.eligible && requested.approvedPath == 0) ||
+        (requested.eligible && requested.approvedPath == uint8_t(MothershipUpgradePath::retiredSeparateClusterMigration)))
     {
       if (failure) failure->assign("upgrade admission record is invalid"_ctv);
       return false;
@@ -5709,805 +4996,6 @@ public:
     recorded = std::move(replacement); if (failure) failure->clear(); return true;
   }
 
-  // The flock spans lookup and write, unlike TidesDB's per-call transactions.
-  // This prevents two Mothership processes from allocating different roots for
-  // one operation before either durable record is visible.
-  bool recordClusterPairEnrollmentIntent(const MothershipClusterPairEnrollmentIntent& requested,
-                                          MothershipClusterPairEnrollmentIntent& recorded,
-                                          bool& resumed, String *failure = nullptr)
-  {
-    // `recorded` may deliberately alias `requested` at the call site.  Own the
-    // secret-bearing candidate before clearing the output.
-    MothershipClusterPairEnrollmentIntent candidate = requested;
-    recorded = {};
-    resumed = false;
-    if (!mothershipClusterPairEnrollmentIntentValid(candidate))
-    {
-      if (failure) failure->assign("cluster pair enrollment intent is invalid"_ctv);
-      return false;
-    }
-    if (!crossClusterActiveAuthorized(candidate.firstClusterUUID, candidate.secondClusterUUID, failure)) return false;
-    ClusterPairEnrollmentLock lock;
-    if (!lockClusterPairEnrollment(lock, failure)) return false;
-
-    Vector<String> values = {};
-    struct ClearValues {
-      Vector<String>& values;
-      ~ClearValues()
-      {
-        for (String& value : values) Vault::secureClearString(value);
-        values.clear();
-      }
-    } clearValues {values};
-    if (!db.listValues(clusterPairEnrollmentsColumnFamily, values, failure)) return false;
-    for (const String& encoded : values)
-    {
-      MothershipClusterPairEnrollmentIntent prior = {};
-      if (!BitseryEngine::deserializeSafe(encoded, prior) || !mothershipClusterPairEnrollmentIntentValid(prior))
-      {
-        if (failure) failure->assign("cluster pair enrollment intent is corrupt or unsupported"_ctv);
-        return false;
-      }
-      if (prior.operationUUID == candidate.operationUUID)
-      {
-        if (!mothershipClusterPairEnrollmentIntentScopeMatches(prior, candidate))
-        {
-          if (failure) failure->assign("cluster pair enrollment operation conflicts with immutable scope"_ctv);
-          return false;
-        }
-        recorded = std::move(prior);
-        resumed = true;
-        if (failure) failure->clear();
-        return true;
-      }
-      if (prior.firstClusterUUID == candidate.firstClusterUUID && prior.secondClusterUUID == candidate.secondClusterUUID)
-      {
-        if (failure) failure->assign("cluster pair already has an immutable enrollment operation"_ctv);
-        return false;
-      }
-      if (prior.pairUUID == candidate.pairUUID)
-      {
-        if (failure) failure->assign("cluster pair UUID already belongs to another enrollment operation"_ctv);
-        return false;
-      }
-    }
-
-    String key = {}, encoded = {};
-    key.assignItoh(candidate.operationUUID);
-    BitseryEngine::serialize(encoded, candidate);
-    const bool written = db.write(clusterPairEnrollmentsColumnFamily, key, encoded, failure);
-    Vault::secureClearString(encoded);
-    if (!written) return false;
-    recorded = std::move(candidate);
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool loadClusterPairEnrollmentIntent(uint128_t operationUUID,
-                                       MothershipClusterPairEnrollmentIntent& intent,
-                                       String *failure = nullptr)
-  {
-    intent = {};
-    if (operationUUID == 0)
-    {
-      if (failure) failure->assign("cluster pair enrollment operation UUID is required"_ctv);
-      return false;
-    }
-    String key = {}, encoded = {};
-    key.assignItoh(operationUUID);
-    const bool read = db.read(clusterPairEnrollmentsColumnFamily, key, encoded, failure);
-    if (!read) { Vault::secureClearString(encoded); return false; }
-    const bool valid = BitseryEngine::deserializeSafe(encoded, intent) &&
-        mothershipClusterPairEnrollmentIntentValid(intent) && intent.operationUUID == operationUUID;
-    Vault::secureClearString(encoded);
-    if (!valid)
-    {
-      intent = {};
-      if (failure) failure->assign("cluster pair enrollment intent is corrupt or unsupported"_ctv);
-      return false;
-    }
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool recordClusterPairEnrollmentCompletion(uint128_t operationUUID,
-                                              uint64_t firstEnrolledAuthorityGeneration,
-                                              uint64_t secondEnrolledAuthorityGeneration,
-                                              bool firstInitialProjectionDelivered,
-                                              bool secondInitialProjectionDelivered,
-                                              bool firstQualified, bool secondQualified,
-                                              MothershipClusterPairEnrollmentIntent& recorded,
-                                              String *failure = nullptr)
-  {
-    ClusterPairEnrollmentLock lock;
-    if (!lockClusterPairEnrollment(lock, failure)) return false;
-    MothershipClusterPairEnrollmentIntent current = {};
-    String key = {}, encoded = {};
-    key.assignItoh(operationUUID);
-    const bool read = db.read(clusterPairEnrollmentsColumnFamily, key, encoded, failure);
-    const bool decoded = read && BitseryEngine::deserializeSafe(encoded, current) &&
-        mothershipClusterPairEnrollmentIntentValid(current) && current.operationUUID == operationUUID;
-    if (!decoded)
-    {
-      Vault::secureClearString(encoded);
-      if (read && failure) failure->assign("cluster pair enrollment intent is corrupt or unsupported"_ctv);
-      return false;
-    }
-    Vault::secureClearString(encoded);
-    auto advanceEnrollmentGeneration = [](uint64_t& currentGeneration, uint64_t observedGeneration) {
-      if (observedGeneration == 0) return true;
-      if (currentGeneration != 0 && currentGeneration != observedGeneration) return false;
-      currentGeneration = observedGeneration;
-      return true;
-    };
-    if (!advanceEnrollmentGeneration(current.firstEnrolledAuthorityGeneration, firstEnrolledAuthorityGeneration) ||
-        !advanceEnrollmentGeneration(current.secondEnrolledAuthorityGeneration, secondEnrolledAuthorityGeneration))
-    {
-      if (failure) failure->assign("cluster pair enrollment authority generation conflicts with durable admission"_ctv);
-      return false;
-    }
-    current.firstInitialProjectionDelivered |= firstInitialProjectionDelivered;
-    current.secondInitialProjectionDelivered |= secondInitialProjectionDelivered;
-    current.firstQualified |= firstQualified;
-    current.secondQualified |= secondQualified;
-    BitseryEngine::serialize(encoded, current);
-    const bool written = db.write(clusterPairEnrollmentsColumnFamily, key, encoded, failure);
-    Vault::secureClearString(encoded);
-    if (!written) return false;
-    recorded = std::move(current);
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool recordClusterPairTestControlBoundary(const MothershipPairControlBoundaryDescriptor& boundary,
-                                            bool closed, MothershipClusterPairEnrollmentIntent& recorded,
-                                            String *failure = nullptr)
-  {
-    if (!mothershipPairControlBoundaryValid(boundary, failure)) return false;
-    ClusterPairEnrollmentLock lock;
-    if (!lockClusterPairEnrollment(lock, failure)) return false;
-    MothershipClusterPairEnrollmentIntent current;
-    if (!loadClusterPairEnrollmentIntent(boundary.operationUUID, current, failure)) return false;
-    if ((closed && !current.testControlBoundaryAdmitted) ||
-        (!closed && current.testControlBoundaryClosed) ||
-        (current.testControlBoundaryAdmitted && !mothershipPairControlBoundaryEqual(current.testControlBoundary, boundary)))
-    {
-      if (failure) failure->assign("pair-control boundary conflicts with its durable lifecycle"_ctv);
-      return false;
-    }
-    current.protocolVersion = MothershipClusterPairEnrollmentIntent::version;
-    current.testControlBoundary = boundary;
-    current.testControlBoundaryAdmitted = true;
-    current.testControlBoundaryClosed = closed;
-    if (!mothershipClusterPairEnrollmentIntentValid(current))
-    {
-      if (failure) failure->assign("pair-control boundary requires the exact qualified enrollment and delivered rosters"_ctv);
-      return false;
-    }
-    String key, encoded;
-    key.assignItoh(current.operationUUID);
-    BitseryEngine::serialize(encoded, current);
-    const bool written = db.write(clusterPairEnrollmentsColumnFamily, key, encoded, failure);
-    Vault::secureClearString(encoded);
-    if (!written) return false;
-    recorded = std::move(current);
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool findClusterPairTestControlBoundary(uint128_t pairUUID,
-                                         MothershipClusterPairEnrollmentIntent& intent,
-                                         bool& found, String *failure = nullptr)
-  {
-    intent = {}; found = false;
-    Vector<String> values;
-    struct ClearValues {
-      Vector<String>& values;
-      ~ClearValues() { for (auto& value : values) Vault::secureClearString(value); }
-    } clear {values};
-    if (!db.listValues(clusterPairEnrollmentsColumnFamily, values, failure)) return false;
-    for (const auto& encoded : values) {
-      MothershipClusterPairEnrollmentIntent candidate;
-      if (!BitseryEngine::deserializeSafe(encoded, candidate) || !mothershipClusterPairEnrollmentIntentValid(candidate)) {
-        if (failure) failure->assign("cluster pair enrollment intent is corrupt or unsupported"_ctv);
-        return false;
-      }
-      if (candidate.pairUUID != pairUUID || !candidate.testControlBoundaryAdmitted || candidate.testControlBoundaryClosed) continue;
-      if (found) { if (failure) failure->assign("duplicate test pair boundary"_ctv); return false; }
-      intent = std::move(candidate); found = true;
-    }
-    return true;
-  }
-
-  bool recordClusterPairTestControlServiceTransit(uint128_t operationUUID,
-                                                  const MothershipPairControlServiceTransit& transit,
-                                                  MothershipClusterPairEnrollmentIntent& recorded,
-                                                  String *failure = nullptr)
-  {
-    if (operationUUID == 0)
-    {
-      if (failure) failure->assign("cluster pair enrollment operation UUID is required"_ctv);
-      return false;
-    }
-    ClusterPairEnrollmentLock lock;
-    if (!lockClusterPairEnrollment(lock, failure)) return false;
-    MothershipClusterPairEnrollmentIntent current = {};
-    if (!loadClusterPairEnrollmentIntent(operationUUID, current, failure)) return false;
-    if (!current.testControlBoundaryAdmitted || current.testControlBoundaryClosed ||
-        !mothershipPairControlServiceTransitValid(transit, current.firstClusterUUID, current.secondClusterUUID))
-    {
-      if (failure) failure->assign("pair-control service transit requires an open exact enrolled boundary"_ctv);
-      return false;
-    }
-    bool alreadyAdmitted = false;
-    for (const auto& existing : current.testControlServiceTransits)
-    {
-      if (!mothershipPairControlServiceTransitSameFlow(existing, transit)) continue;
-      if (!mothershipPairControlServiceTransitEqual(existing, transit))
-      {
-        if (failure) failure->assign("pair-control service transit conflicts with its immutable authenticated flow"_ctv);
-        return false;
-      }
-      alreadyAdmitted = true;
-    }
-    current.protocolVersion = MothershipClusterPairEnrollmentIntent::version;
-    if (!alreadyAdmitted)
-    {
-      if (current.testControlServiceTransits.size() >= MothershipPairControlMaximumServiceTransits)
-      {
-        if (failure) failure->assign("pair-control service transit capacity exceeded"_ctv);
-        return false;
-      }
-      current.testControlServiceTransits.push_back(transit);
-    }
-    if (!mothershipClusterPairEnrollmentIntentValid(current))
-    {
-      if (failure) failure->assign("pair-control service transit conflicts with durable enrollment state"_ctv);
-      return false;
-    }
-    String key = {}, encoded = {};
-    key.assignItoh(operationUUID);
-    BitseryEngine::serialize(encoded, current);
-    const bool written = db.write(clusterPairEnrollmentsColumnFamily, key, encoded, failure);
-    Vault::secureClearString(encoded);
-    if (!written) return false;
-    recorded = std::move(current);
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool clusterHasOpenTestPairControlBoundary(uint128_t clusterUUID, bool& found, String *failure = nullptr)
-  {
-    found = false;
-    Vector<String> values;
-    struct ClearValues {
-      Vector<String>& values;
-      ~ClearValues() { for (auto& value : values) Vault::secureClearString(value); }
-    } clear {values};
-    if (!db.listValues(clusterPairEnrollmentsColumnFamily, values, failure)) return false;
-    for (const auto& encoded : values)
-    {
-      MothershipClusterPairEnrollmentIntent intent;
-      if (!BitseryEngine::deserializeSafe(encoded, intent) || !mothershipClusterPairEnrollmentIntentValid(intent))
-      {
-        if (failure) failure->assign("cluster pair enrollment intent is corrupt or unsupported"_ctv);
-        return false;
-      }
-      if (intent.testControlBoundaryAdmitted && !intent.testControlBoundaryClosed &&
-          (intent.firstClusterUUID == clusterUUID || intent.secondClusterUUID == clusterUUID)) found = true;
-    }
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool loadApplicationPlacement(uint16_t applicationID, MothershipApplicationPlacement& placement, String *failure = nullptr)
-  {
-    placement = {};
-    String encoded, key;
-    key.assignItoa(applicationID);
-    if (!db.read(applicationPlacementsColumnFamily, key, encoded, failure)) return false;
-    if (!BitseryEngine::deserializeSafe(encoded, placement) || placement.version < 1 || placement.version > 4 ||
-        placement.applicationID != applicationID || !mothershipApplicationPlacementRequired(applicationID) ||
-        placement.ownerClusterUUID == 0 || placement.generation == 0 ||
-        placement.policy != (applicationID == 10 ? MothershipApplicationPlacement::Policy::hardSingleton : MothershipApplicationPlacement::Policy::retainedSource) ||
-        !prodigyIsSHA256HexDigest(placement.observationReceiptSHA256)) {
-      placement = {};
-      if (failure) failure->assign("retained application placement is corrupt"_ctv);
-      return false;
-    }
-    if (placement.version == 4 &&
-        (applicationID != 10 || placement.truthRetirementOwnerClusterUUID == 0 ||
-         placement.truthRetirementExpectedGeneration == 0 ||
-         placement.truthRetirementExpectedGeneration == UINT64_MAX ||
-         placement.truthRetirementStartedGeneration != placement.truthRetirementExpectedGeneration + 1 ||
-         placement.truthRetirementClusterName.empty() ||
-         !prodigyIsSHA256HexDigest(placement.truthRetirementInventorySHA256) ||
-         (placement.truthRetirementCompletedGeneration == 0 ?
-             (!placement.truthRetirementCleanupSHA256.empty() ||
-              placement.ownerClusterUUID != placement.truthRetirementOwnerClusterUUID ||
-              placement.generation != placement.truthRetirementStartedGeneration) :
-             (placement.truthRetirementStartedGeneration == UINT64_MAX ||
-              placement.truthRetirementCompletedGeneration != placement.truthRetirementStartedGeneration + 1 ||
-              !prodigyIsSHA256HexDigest(placement.truthRetirementCleanupSHA256) ||
-              placement.generation < placement.truthRetirementCompletedGeneration ||
-              (placement.ownerClusterUUID == placement.truthRetirementOwnerClusterUUID &&
-               placement.generation != placement.truthRetirementCompletedGeneration) ||
-              (placement.ownerClusterUUID != placement.truthRetirementOwnerClusterUUID &&
-               (placement.truthRetirementCompletedGeneration == UINT64_MAX ||
-                placement.generation != placement.truthRetirementCompletedGeneration + 1)))))) {
-      placement = {};
-      if (failure) failure->assign("Truth retirement placement is corrupt"_ctv);
-      return false;
-    }
-    uint128_t previous = 0;
-    bytell_hash_set<uint64_t> generations;
-    for (const auto& member : placement.graphReplicas) {
-      if (placement.version < 2 || applicationID == 10 || member.clusterUUID <= previous ||
-          member.clusterUUID == placement.ownerClusterUUID ||
-          uint16_t(member.deploymentID >> 48) != applicationID || member.membershipGeneration <= 1 ||
-          member.membershipGeneration > placement.generation || !generations.insert(member.membershipGeneration).second ||
-          member.topologyVersion == 0 || !prodigyIsSHA256HexDigest(member.topologySHA256) ||
-          !prodigyIsSHA256HexDigest(member.canonicalPlanSHA256) || !prodigyIsSHA256HexDigest(member.artifactSHA256) ||
-          member.artifactBytes == 0 || !prodigyIsSHA256HexDigest(member.observationReceiptSHA256)) {
-        placement = {};
-        if (failure) failure->assign("graph replica placement is corrupt"_ctv);
-        return false;
-      }
-      previous = member.clusterUUID;
-    }
-    previous = 0;
-    for (const auto& retirement : placement.graphReplicaRetirements) {
-      const auto& member = retirement.member;
-      if (placement.version != 3 || applicationID == 10 || member.clusterUUID <= previous ||
-          member.clusterUUID == placement.ownerClusterUUID || uint16_t(member.deploymentID >> 48) != applicationID ||
-          member.membershipGeneration <= 1 || retirement.startedGeneration <= member.membershipGeneration ||
-          retirement.startedGeneration > placement.generation ||
-          !generations.insert(retirement.startedGeneration).second || member.topologyVersion == 0 ||
-          (retirement.completedGeneration != 0 && !generations.insert(member.membershipGeneration).second) ||
-          !prodigyIsSHA256HexDigest(member.topologySHA256) || !prodigyIsSHA256HexDigest(member.canonicalPlanSHA256) ||
-          !prodigyIsSHA256HexDigest(member.artifactSHA256) || member.artifactBytes == 0 ||
-          !prodigyIsSHA256HexDigest(member.observationReceiptSHA256) ||
-          (retirement.completedGeneration == 0 ? !retirement.cleanupReceiptSHA256.empty() :
-              (retirement.completedGeneration <= retirement.startedGeneration || retirement.completedGeneration > placement.generation ||
-               !generations.insert(retirement.completedGeneration).second || !prodigyIsSHA256HexDigest(retirement.cleanupReceiptSHA256)))) {
-        placement = {};
-        if (failure) failure->assign("graph replica retirement is corrupt"_ctv);
-        return false;
-      }
-      const auto active = std::find_if(placement.graphReplicas.begin(), placement.graphReplicas.end(),
-          [&](const auto& candidate) { return candidate.clusterUUID == member.clusterUUID; });
-      if ((retirement.completedGeneration == 0 && (active == placement.graphReplicas.end() ||
-              !mothershipGraphReplicaPlacementSame(*active, member))) ||
-          (retirement.completedGeneration != 0 && active != placement.graphReplicas.end())) {
-        placement = {};
-        if (failure) failure->assign("graph replica retirement conflicts with active membership"_ctv);
-        return false;
-      }
-      previous = member.clusterUUID;
-    }
-    return true;
-  }
-
-  // Called under the placement operation lock after decoding the legacy record.
-  // Keep the cleanup receipt until both registry indexes have lost the retired identity.
-  bool truthRetirementOwnerRemoved(const MothershipApplicationPlacement& placement, String *failure)
-  {
-    if (placement.version != 4 || !placement.truthRetirementCompletedGeneration ||
-        placement.ownerClusterUUID != placement.truthRetirementOwnerClusterUUID) {
-      if (failure) failure->assign("existing Truth writer placement must be fenced before genesis"_ctv);
-      return false;
-    }
-    String oldValue, oldName, oldUUIDKey, lookupFailure;
-    oldUUIDKey.assignItoh(placement.truthRetirementOwnerClusterUUID);
-    if (db.read(clustersColumnFamily, placement.truthRetirementClusterName, oldValue, &lookupFailure)) {
-      MothershipProdigyCluster named;
-      if (!deserializeClusterValue(reinterpret_cast<const uint8_t *>(oldValue.data()), oldValue.size(), named) ||
-          named.clusterUUID == placement.truthRetirementOwnerClusterUUID) {
-        if (failure) failure->assign("retired Truth cluster record remains or is corrupt"_ctv);
-        return false;
-      }
-    } else if (lookupFailure != "record not found"_ctv) {
-      if (failure) *failure = lookupFailure;
-      return false;
-    }
-    if (db.read(clustersByUUIDColumnFamily, oldUUIDKey, oldName, &lookupFailure) ||
-        lookupFailure != "record not found"_ctv) {
-      if (failure) failure->assign("retired Truth cluster index remains"_ctv);
-      return false;
-    }
-    return true;
-  }
-
-  // Mothership supplies a fresh complete registered-cluster observation before
-  // first admission. No absence, deploy UUID or completed migration removes
-  // this ownership. A future reassignment needs its own fenced transfer.
-  bool admitApplicationPlacement(uint16_t applicationID, uint128_t clusterUUID, const String& observationReceiptSHA256,
-      MothershipApplicationPlacement& placement, bool& resumed, String *failure = nullptr)
-  {
-    resumed = false;
-    if (!mothershipApplicationPlacementRequired(applicationID) ||
-        clusterUUID == 0 || !prodigyIsSHA256HexDigest(observationReceiptSHA256)) return false;
-    G6OperationLock lock;
-    if (!lockG6Operations(lock, failure)) return false;
-    if (applicationID == 10) {
-      Vector<MothershipGlobalSingleWriterGroup> groups;
-      if (!listGlobalSingleWriterGroups(groups,failure)) return false;
-      for (const auto& global : groups) if (uint16_t(global.group.deploymentID >> 48) == 10) {
-        if (failure) failure->assign("global Truth group fences legacy admission"_ctv); return false;
-      }
-    }
-    String readFailure;
-    if (loadApplicationPlacement(applicationID, placement, &readFailure)) {
-      if (applicationID == 10 && placement.version == 4) {
-        if (placement.truthRetirementCompletedGeneration == 0) {
-          if (failure) failure->assign("Truth owner retirement is pending"_ctv);
-          return false;
-        }
-        if (placement.ownerClusterUUID == placement.truthRetirementOwnerClusterUUID) {
-          if (clusterUUID == placement.ownerClusterUUID || placement.generation == UINT64_MAX ||
-              observationReceiptSHA256 == placement.observationReceiptSHA256) {
-            if (failure) failure->assign("retired Truth owner cannot be readmitted"_ctv);
-            return false;
-          }
-          if (!truthRetirementOwnerRemoved(placement, failure)) return false;
-          String identity, candidateName; identity.assignItoh(clusterUUID);
-          MothershipProdigyCluster candidate;
-          if (!db.read(clustersByUUIDColumnFamily, identity, candidateName, failure) ||
-              !getCluster(candidateName, candidate, failure) || candidate.clusterUUID != clusterUUID ||
-              candidate.name != candidateName) return false;
-          placement.ownerClusterUUID = clusterUUID;
-          placement.observationReceiptSHA256 = observationReceiptSHA256;
-          ++placement.generation;
-          String key, bytes; key.assignItoa(applicationID); BitseryEngine::serialize(bytes, placement);
-          return db.write(applicationPlacementsColumnFamily, key, bytes, failure);
-        }
-      }
-      if (placement.ownerClusterUUID != clusterUUID) {
-        if (failure) failure->assign("Truth may be admitted only on its durable owner cluster"_ctv);
-        return false;
-      }
-      resumed = true;
-      return true;
-    }
-    if (readFailure != "record not found"_ctv) { if (failure) *failure = readFailure; return false; }
-    placement = {};
-    placement.applicationID = applicationID;
-    placement.policy = applicationID == 10 ? MothershipApplicationPlacement::Policy::hardSingleton : MothershipApplicationPlacement::Policy::retainedSource;
-    placement.ownerClusterUUID = clusterUUID;
-    placement.observationReceiptSHA256 = observationReceiptSHA256;
-    String encoded, key;
-    key.assignItoa(applicationID);
-    BitseryEngine::serialize(encoded, placement);
-    return db.write(applicationPlacementsColumnFamily, key, encoded, failure);
-  }
-
-  bool loadTruthPlacement(MothershipApplicationPlacement& placement, String *failure = nullptr)
-  { return loadApplicationPlacement(10, placement, failure); }
-
-  bool beginTruthOwnerRetirement(const MothershipProdigyCluster& cluster,
-      MothershipApplicationPlacement& out, String *failure = nullptr)
-  {
-    out = {};
-    G6OperationLock lock;
-    if (!lockG6Operations(lock, failure)) return false;
-    MothershipApplicationPlacement placement; String readFailure;
-    if (!loadTruthPlacement(placement, &readFailure)) {
-      if (readFailure == "record not found"_ctv) { if (failure) failure->clear(); return true; }
-      if (failure) *failure = readFailure;
-      return false;
-    }
-    if (placement.ownerClusterUUID != cluster.clusterUUID) { if (failure) failure->clear(); return true; }
-    String digest, storedDigest, identity, registeredName; identity.assignItoh(cluster.clusterUUID);
-    MothershipProdigyCluster stored;
-    if (!mothershipTruthRetirementInventoryDigest(cluster, digest) ||
-        !db.read(clustersByUUIDColumnFamily, identity, registeredName, failure) || registeredName != cluster.name ||
-        !getCluster(registeredName, stored, failure) || stored.clusterUUID != cluster.clusterUUID ||
-        !mothershipTruthRetirementInventoryDigest(stored, storedDigest) || digest != storedDigest) {
-      if (failure) failure->assign("Truth retirement requires an exact supported registered inventory"_ctv);
-      return false;
-    }
-    if (placement.version == 4 && placement.truthRetirementOwnerClusterUUID == cluster.clusterUUID) {
-      if (placement.truthRetirementInventorySHA256 != digest) {
-        if (failure) failure->assign("Truth retirement inventory changed"_ctv);
-        return false;
-      }
-      out = placement; if (failure) failure->clear(); return true;
-    }
-    if (placement.generation >= UINT64_MAX - 2) {
-      if (failure) failure->assign("Truth retirement generation exhausted"_ctv);
-      return false;
-    }
-    placement.version = 4;
-    placement.truthRetirementOwnerClusterUUID = cluster.clusterUUID;
-    placement.truthRetirementExpectedGeneration = placement.generation;
-    placement.truthRetirementStartedGeneration = ++placement.generation;
-    placement.truthRetirementCompletedGeneration = 0;
-    placement.truthRetirementClusterName = cluster.name;
-    placement.truthRetirementInventorySHA256 = digest;
-    placement.truthRetirementCleanupSHA256.clear();
-    String key, bytes; key.assignItoa(10); BitseryEngine::serialize(bytes, placement);
-    if (!db.write(applicationPlacementsColumnFamily, key, bytes, failure)) return false;
-    out = placement; if (failure) failure->clear(); return true;
-  }
-
-  bool completeTruthOwnerRetirement(const MothershipProdigyCluster& cluster,
-      const MothershipApplicationPlacement& expected, const String& verifiedCleanupReceipt,
-      String *failure = nullptr)
-  {
-    if (!prodigyIsSHA256HexDigest(verifiedCleanupReceipt)) {
-      if (failure) failure->assign("Truth retirement cleanup receipt is invalid"_ctv);
-      return false;
-    }
-    G6OperationLock lock;
-    if (!lockG6Operations(lock, failure)) return false;
-    MothershipApplicationPlacement current;
-    String digest;
-    if (!loadTruthPlacement(current, failure) || current.version != 4 || expected.version != 4 ||
-        current.ownerClusterUUID != cluster.clusterUUID || expected.ownerClusterUUID != cluster.clusterUUID ||
-        current.truthRetirementOwnerClusterUUID != cluster.clusterUUID ||
-        expected.truthRetirementOwnerClusterUUID != cluster.clusterUUID ||
-        expected.truthRetirementExpectedGeneration != current.truthRetirementExpectedGeneration ||
-        expected.truthRetirementStartedGeneration != current.truthRetirementStartedGeneration ||
-        expected.truthRetirementClusterName != current.truthRetirementClusterName ||
-        expected.truthRetirementInventorySHA256 != current.truthRetirementInventorySHA256 ||
-        expected.observationReceiptSHA256 != current.observationReceiptSHA256 ||
-        expected.applicationID != 10 || expected.policy != MothershipApplicationPlacement::Policy::hardSingleton ||
-        !((expected.generation == current.truthRetirementStartedGeneration &&
-           expected.truthRetirementCompletedGeneration == 0 && expected.truthRetirementCleanupSHA256.empty()) ||
-          (current.truthRetirementCompletedGeneration != 0 &&
-           expected.generation == current.truthRetirementCompletedGeneration &&
-           expected.truthRetirementCompletedGeneration == current.truthRetirementCompletedGeneration &&
-           expected.truthRetirementCleanupSHA256 == current.truthRetirementCleanupSHA256)) ||
-        !mothershipTruthRetirementInventoryDigest(cluster, digest) ||
-        digest != current.truthRetirementInventorySHA256) {
-      if (failure) failure->assign("Truth retirement identity or generation mismatch"_ctv);
-      return false;
-    }
-    if (current.truthRetirementCompletedGeneration != 0) {
-      String identity, registeredName, readFailure; identity.assignItoh(cluster.clusterUUID);
-      if (db.read(clustersByUUIDColumnFamily, identity, registeredName, &readFailure)) {
-        MothershipProdigyCluster registered; String registeredDigest;
-        if (registeredName != cluster.name || !getCluster(registeredName, registered, failure) ||
-            registered.clusterUUID != cluster.clusterUUID ||
-            !mothershipTruthRetirementInventoryDigest(registered, registeredDigest) || registeredDigest != digest) {
-          if (failure) failure->assign("Truth retirement registered inventory changed"_ctv);
-          return false;
-        }
-      } else if (readFailure != "record not found"_ctv) {
-        if (failure) *failure = readFailure;
-        return false;
-      } else {
-        MothershipProdigyCluster named;
-        if (getCluster(current.truthRetirementClusterName, named, &readFailure)) {
-          if (named.clusterUUID == cluster.clusterUUID) {
-            if (failure) failure->assign("Truth retirement cluster index missing"_ctv);
-            return false;
-          }
-        } else if (readFailure != "record not found"_ctv) {
-          if (failure) *failure = readFailure;
-          return false;
-        }
-      }
-      const bool same = current.truthRetirementCleanupSHA256 == verifiedCleanupReceipt;
-      if (failure) { if (same) failure->clear(); else failure->assign("Truth retirement cleanup receipt conflicts"_ctv); }
-      return same;
-    }
-    String identity, registeredName; identity.assignItoh(cluster.clusterUUID);
-    MothershipProdigyCluster stored; String storedDigest;
-    if (!db.read(clustersByUUIDColumnFamily, identity, registeredName, failure) || registeredName != cluster.name ||
-        !getCluster(registeredName, stored, failure) || stored.clusterUUID != cluster.clusterUUID ||
-        !mothershipTruthRetirementInventoryDigest(stored, storedDigest) || storedDigest != digest) {
-      if (failure) failure->assign("Truth retirement registered inventory changed"_ctv);
-      return false;
-    }
-    current.truthRetirementCompletedGeneration = ++current.generation;
-    current.truthRetirementCleanupSHA256 = verifiedCleanupReceipt;
-    String key, bytes; key.assignItoa(10); BitseryEngine::serialize(bytes, current);
-    return db.write(applicationPlacementsColumnFamily, key, bytes, failure);
-  }
-
-  bool admitApplicationPlacement(const DeploymentPlan& plan, uint128_t clusterUUID, const String& receipt,
-      MothershipApplicationPlacement& placement, bool& resumed, String *failure = nullptr)
-  {
-    // Application identity, not a caller's stateless/stateful declaration,
-    // selects the retained-placement policy on every admission transport.
-    if (!mothershipApplicationPlacementRequired(plan.config.applicationID)) { placement = {}; resumed = false; return true; }
-    const bool graph = plan.config.applicationID == 2 || plan.config.applicationID == 5;
-    if (graph && !prodigyGraphDeploymentPlanCanonical(plan, false)) {
-      if (failure) failure->assign("graph owner admission requires a canonical one-group writer; replicas require authenticated membership"_ctv);
-      return false;
-    }
-    // Every current Radar/Pulse member is a local writer.  It has no durable
-    // retained-source owner, so never create or consult the singleton placement
-    // record that only protects Truth and the legacy graph recovery profile.
-    if (graph && (plan.stateful.writerMode == StatefulWriterMode::allMasters)) { placement = {}; resumed = false; return true; }
-    return admitApplicationPlacement(plan.config.applicationID, clusterUUID, receipt, placement, resumed, failure);
-  }
-
-  // Find the only two COUSIN paths through which a graph replica subscribes to
-  // its retained owner. Their purpose-specific permissions are authenticated live by
-  // Mothership immediately before it calls admission; this durable half makes
-  // route loss or a stale generation fail closed during both new and resumed
-  // admission without creating graph-local route state.
-  bool loadGraphReplicaRouteBindings(uint16_t applicationID, uint128_t ownerClusterUUID,
-      uint128_t replicaClusterUUID, int64_t nowMs, Vector<MothershipGraphReplicaRouteBinding>& bindings,
-      String *failure = nullptr)
-  {
-    bindings.clear();
-    if ((applicationID != 2 && applicationID != 5) || ownerClusterUUID == 0 || replicaClusterUUID == 0 ||
-        ownerClusterUUID == replicaClusterUUID || nowMs <= 0) {
-      if (failure) failure->assign("graph replica route binding requires distinct Radar/Pulse owner and replica clusters"_ctv);
-      return false;
-    }
-    Vector<String> encodedRoutes;
-    if (!db.listValues(cousinRoutesColumnFamily, encodedRoutes, failure)) return false;
-    for (const auto purpose : {ProdigyCousinServicePurpose::sibling, ProdigyCousinServicePurpose::seeding}) {
-      const uint64_t service = prodigyRuntimeStatefulServicePrefix(applicationID,
-          purpose == ProdigyCousinServicePurpose::sibling ? 2 : 4);
-      MothershipGraphReplicaRouteBinding binding = {};
-      bool found = false;
-      for (const auto& encoded : encodedRoutes) {
-        CousinRouteRecord route = {};
-        if (!BitseryEngine::deserializeSafe(encoded, route) || !cousinRouteStructurallyValid(route)) {
-          if (failure) failure->assign("graph replica route registry contains a corrupt record"_ctv);
-          return false;
-        }
-        // The route has its own bitmap; inspect it directly rather than
-        // borrowing the similarly-shaped permission validator.
-        uint32_t routeSlots = 0; uint16_t routeSlot = 0;
-        for (uint16_t candidate = 0; candidate < CousinRouteSlotBitmap::slotCount; ++candidate)
-          if (route.slots.contains(candidate)) { ++routeSlots; routeSlot = candidate; }
-        if (!cousinRouteUsableAt(route, nowMs) || route.state != CousinRouteState::active ||
-            route.sourceClusterUUID != replicaClusterUUID || route.destinationClusterUUID != ownerClusterUUID ||
-            route.sourceApplicationID != applicationID || route.destinationApplicationID != applicationID ||
-            route.sourceCousinServicePrefix != service || route.destinationCousinServicePrefix != service ||
-            routeSlots != 1 || routeSlot != 0) continue;
-        if (found) {
-          if (failure) failure->assign("graph replica route binding is ambiguous for a required service"_ctv);
-          return false;
-        }
-        CousinRouteApplyReceipt ownerReceipt = {}, replicaReceipt = {};
-        String receiptFailure;
-        if (!loadCurrentCousinRouteApplyReceipt(route.routeUUID, CousinRouteHalf::source, replicaReceipt, &receiptFailure) ||
-            !loadCurrentCousinRouteApplyReceipt(route.routeUUID, CousinRouteHalf::destination, ownerReceipt, &receiptFailure)) {
-          if (failure) failure->assign("graph replica route lacks an exact current owner/replica receipt"_ctv);
-          return false;
-        }
-        binding.purpose = purpose; binding.route = std::move(route);
-        binding.ownerReceipt = std::move(ownerReceipt); binding.replicaReceipt = std::move(replicaReceipt);
-        found = true;
-      }
-      if (!found) {
-        if (failure) failure->assign("graph replica admission requires active sibling and seeding COUSIN routes"_ctv);
-        return false;
-      }
-      bindings.push_back(std::move(binding));
-    }
-    if (failure) failure->clear();
-    return true;
-  }
-
-  // Only the authenticated Mothership admission path supplies this observation.
-  // A replica never reassigns the writer; membership changes are CAS-bound to
-  // the retained placement and exact registered target topology. A deployment
-  // identity is immutable for this phase, including across process restarts.
-  bool admitGraphReplicaPlacement(const DeploymentPlan& plan, uint128_t clusterUUID,
-      uint128_t expectedOwnerClusterUUID, uint64_t expectedGeneration,
-      uint64_t topologyVersion, const String& topologySHA256, const String& receipt,
-      MothershipApplicationPlacement& placement, bool& resumed, String *failure = nullptr)
-  {
-    placement = {}; resumed = false;
-    auto reject = [&](const char *reason) { if (failure) failure->assign(reason); return false; };
-    if (!prodigyGraphDeploymentPlanCanonical(plan, true) || clusterUUID == 0 ||
-        clusterUUID == expectedOwnerClusterUUID || expectedGeneration == 0 ||
-        !prodigyIsSHA256HexDigest(receipt) || !prodigyIsSHA256HexDigest(topologySHA256) ||
-        topologyVersion == 0 || !prodigyIsSHA256HexDigest(plan.config.containerBlobSHA256) ||
-        plan.config.containerBlobBytes == 0)
-      return reject("graph replica admission requires an exact non-writer plan and authenticated membership");
-    G6OperationLock lock;
-    if (!lockG6Operations(lock, failure) || !loadApplicationPlacement(plan.config.applicationID, placement, failure)) return false;
-    if (placement.ownerClusterUUID != expectedOwnerClusterUUID || placement.generation != expectedGeneration)
-      return reject("graph replica admission has stale owner or membership generation");
-    Vector<MothershipGraphReplicaRouteBinding> routeBindings;
-    if (!loadGraphReplicaRouteBindings(plan.config.applicationID, expectedOwnerClusterUUID, clusterUUID,
-            Time::now<TimeResolution::ms>(), routeBindings, failure)) return false;
-    for (const auto& retirement : placement.graphReplicaRetirements)
-      if (retirement.member.clusterUUID == clusterUUID)
-        return reject("graph replica cluster membership is retiring or terminally retired");
-    MothershipProdigyCluster target, owner;
-    String identity; identity.assignItoh(clusterUUID);
-    if (!getClusterByIdentity(identity, target, failure)) return false;
-    identity.assignItoh(expectedOwnerClusterUUID);
-    if (!getClusterByIdentity(identity, owner, failure)) return false;
-    String bytes, registeredDigest;
-    BitseryEngine::serialize(bytes, target.topology);
-    if (target.topology.version != topologyVersion || target.topology.machines.empty() ||
-        !prodigyComputeSHA256Hex(bytes, registeredDigest) || registeredDigest != topologySHA256)
-      return reject("graph replica admission has stale registered cluster membership");
-    auto copy = plan;
-    String planBytes, planDigest;
-    BitseryEngine::serialize(planBytes, copy);
-    if (!prodigyComputeSHA256Hex(planBytes, planDigest)) return false;
-    for (const auto& member : placement.graphReplicas) if (member.clusterUUID == clusterUUID) {
-      if (member.deploymentID != plan.config.deploymentID() || member.canonicalPlanSHA256 != planDigest ||
-          member.artifactSHA256 != plan.config.containerBlobSHA256 || member.artifactBytes != plan.config.containerBlobBytes ||
-          member.topologyVersion != topologyVersion || member.topologySHA256 != topologySHA256)
-        return reject("graph replica admission conflicts with its durable plan or cluster membership");
-      resumed = true;
-      return true;
-    }
-    if (placement.graphReplicas.size() >= 256 || placement.generation == UINT64_MAX)
-      return reject("graph replica membership capacity or generation exhausted");
-    MothershipGraphReplicaPlacement member;
-    member.clusterUUID = clusterUUID; member.deploymentID = plan.config.deploymentID();
-    member.membershipGeneration = ++placement.generation; member.topologyVersion = topologyVersion;
-    member.topologySHA256 = topologySHA256; member.canonicalPlanSHA256 = planDigest;
-    member.artifactSHA256 = plan.config.containerBlobSHA256; member.artifactBytes = plan.config.containerBlobBytes;
-    member.observationReceiptSHA256 = receipt;
-    placement.version = 3; placement.graphReplicas.push_back(std::move(member));
-    std::sort(placement.graphReplicas.begin(), placement.graphReplicas.end(),
-        [](const auto& a, const auto& b) { return a.clusterUUID < b.clusterUUID; });
-    String key; key.assignItoa(plan.config.applicationID);
-    BitseryEngine::serialize(bytes, placement);
-    return db.write(applicationPlacementsColumnFamily, key, bytes, failure);
-  }
-
-  // The existing cluster-removal owner checkpoints this fence before runtime
-  // teardown, then completes it only after that owner proves cleanup. The
-  // immutable admitted member scopes both phases; neither phase moves a writer.
-  bool retireGraphReplicaPlacement(uint16_t applicationID, const MothershipGraphReplicaPlacement& expectedMember,
-      uint128_t expectedOwnerClusterUUID, uint64_t expectedGeneration, bool complete,
-      const String& cleanupReceiptSHA256, MothershipApplicationPlacement& placement, bool& resumed,
-      String *failure = nullptr)
-  {
-    placement = {}; resumed = false;
-    auto reject = [&](const char *reason) { if (failure) failure->assign(reason); return false; };
-    if ((applicationID != 2 && applicationID != 5) || expectedMember.clusterUUID == 0 ||
-        expectedMember.clusterUUID == expectedOwnerClusterUUID ||
-        uint16_t(expectedMember.deploymentID >> 48) != applicationID || expectedGeneration == 0 ||
-        (complete ? !prodigyIsSHA256HexDigest(cleanupReceiptSHA256) : !cleanupReceiptSHA256.empty()))
-      return reject("graph replica retirement requires its exact admitted member and cleanup phase");
-    G6OperationLock lock;
-    if (!lockG6Operations(lock, failure) || !loadApplicationPlacement(applicationID, placement, failure)) return false;
-    if (placement.ownerClusterUUID != expectedOwnerClusterUUID || placement.generation != expectedGeneration)
-      return reject("graph replica retirement has stale owner or membership generation");
-    auto retirement = std::find_if(placement.graphReplicaRetirements.begin(), placement.graphReplicaRetirements.end(),
-        [&](const auto& candidate) { return candidate.member.clusterUUID == expectedMember.clusterUUID; });
-    if (retirement != placement.graphReplicaRetirements.end()) {
-      if (!mothershipGraphReplicaPlacementSame(retirement->member, expectedMember))
-        return reject("graph replica retirement conflicts with its admitted member");
-      if (!complete || retirement->completedGeneration != 0) {
-        if (complete && retirement->cleanupReceiptSHA256 != cleanupReceiptSHA256)
-          return reject("graph replica retirement cleanup receipt conflicts");
-        resumed = true; return true;
-      }
-    } else if (complete) return reject("graph replica retirement was not durably fenced before cleanup");
-    auto active = std::find_if(placement.graphReplicas.begin(), placement.graphReplicas.end(),
-        [&](const auto& candidate) { return candidate.clusterUUID == expectedMember.clusterUUID; });
-    if (active == placement.graphReplicas.end() || !mothershipGraphReplicaPlacementSame(*active, expectedMember))
-      return reject("graph replica retirement does not match active membership");
-    if (placement.generation == UINT64_MAX || (!complete && placement.graphReplicaRetirements.size() >= 256))
-      return reject("graph replica retirement capacity or generation exhausted");
-    if (complete) {
-      retirement->completedGeneration = ++placement.generation;
-      retirement->cleanupReceiptSHA256 = cleanupReceiptSHA256;
-      placement.graphReplicas.erase(active);
-    } else {
-      MothershipGraphReplicaRetirement pending;
-      pending.member = expectedMember; pending.startedGeneration = ++placement.generation;
-      placement.graphReplicaRetirements.push_back(std::move(pending));
-      std::sort(placement.graphReplicaRetirements.begin(), placement.graphReplicaRetirements.end(),
-          [](const auto& a, const auto& b) { return a.member.clusterUUID < b.member.clusterUUID; });
-    }
-    placement.version = 3;
-    String key, bytes; key.assignItoa(applicationID); BitseryEngine::serialize(bytes, placement);
-    return db.write(applicationPlacementsColumnFamily, key, bytes, failure);
-  }
-
-  bool admitTruthPlacement(uint128_t clusterUUID, const String& receipt,
-      MothershipApplicationPlacement& placement, bool& resumed, String *failure = nullptr)
-  { return admitApplicationPlacement(10, clusterUUID, receipt, placement, resumed, failure); }
-
   bool findHotRetainedPreparation(uint128_t operationUUID, const String& requestSHA256,
                                  MothershipHotRetainedPreparationRecord& recorded, bool& found,
                                  String *failure = nullptr)
@@ -6636,8 +5124,7 @@ public:
       if (failure) failure->assign("reseed already owns the target or dispatched authority"_ctv);
       return false;
     }
-    if ((!found || !(current.intent == proposed.intent)) &&
-        mothershipStatefulReseedUsesLocalDonor(proposed.intent.stale, proposed.intent.source)) {
+    if (!found || !(current.intent == proposed.intent)) {
       MothershipStatefulReseedStageRecord staged;
       bool stagedFound = false;
       if (!loadStatefulReseedStage(target, staged, stagedFound, failure)) return false;
@@ -6653,66 +5140,12 @@ public:
     return BitseryEngine::serialize(encoded, proposed) && db.write(nametagAllMastersColumnFamily, key, encoded, failure);
   }
 
-  bool loadStatefulReseedRemoteStage(uint128_t target, MothershipStatefulReseedRemoteStage& record,
-                                     bool& found, String *failure = nullptr) {
-    record = {}; found = false;
-    if (!target) return false;
-    String key, encoded, error;
-    key.snprintf<"stateful-reseed-remote-stage:{itoh}"_ctv>(target);
-    if (!db.read(nametagAllMastersColumnFamily, key, encoded, &error)) {
-      if (error == "record not found"_ctv) return true;
-      if (failure) *failure = error;
-      return false;
-    }
-    found = BitseryEngine::deserializeSafe(encoded, record) && mothershipStatefulReseedRemoteStageValid(record) &&
-        record.stale.targetContainerUUID == target;
-    if (!found && failure) failure->assign("stored remote reseed stage is invalid"_ctv);
-    return found;
-  }
-
-  bool persistStatefulReseedRemoteStage(const MothershipStatefulReseedRemoteStage& proposed, String *failure = nullptr) {
-    G6OperationLock lock;
-    if (!mothershipStatefulReseedRemoteStageValid(proposed) || !lockG6Operations(lock, failure)) return false;
-    MothershipStatefulReseedRemoteStage current;
-    bool found = false;
-    if (!loadStatefulReseedRemoteStage(proposed.stale.targetContainerUUID, current, found, failure)) return false;
-    if (found) {
-      if (current.stale != proposed.stale || current.source != proposed.source ||
-          current.routeUUID != proposed.routeUUID || current.pairUUID != proposed.pairUUID ||
-          current.targetGatewayMachineUUID != proposed.targetGatewayMachineUUID ||
-          current.sourceGatewayMachineUUID != proposed.sourceGatewayMachineUUID ||
-          (current.replacementContainerUUID && proposed.replacementContainerUUID &&
-           current.replacementContainerUUID != proposed.replacementContainerUUID) ||
-          (current.sessionUUID && proposed.sessionUUID && (current.sessionUUID != proposed.sessionUUID ||
-           current.sessionLeaseGeneration != proposed.sessionLeaseGeneration))) {
-        if (failure) failure->assign("remote reseed stage conflicts with its durable binding"_ctv);
-        return false;
-      }
-      if (current.sessionUUID && !proposed.sessionUUID) return true;
-    } else {
-      MothershipStatefulReseedStageRecord prior;
-      bool alreadyStaged = false;
-      if (!loadStatefulReseedStage(proposed.stale.targetContainerUUID, prior, alreadyStaged, failure) || alreadyStaged)
-        return false;
-    }
-    String key, encoded;
-    key.snprintf<"stateful-reseed-remote-stage:{itoh}"_ctv>(proposed.stale.targetContainerUUID);
-    auto value = proposed;
-    return BitseryEngine::serialize(encoded, value) && db.write(nametagAllMastersColumnFamily, key, encoded, failure);
-  }
-
   bool statefulReseedStageAuthorized(const MothershipStatefulReseedStageRecord& record, String *failure) {
-    MothershipStatefulReseedRemoteStage remote;
-    bool found = false;
-    const auto& intent = record.intent;
-    if (!loadStatefulReseedRemoteStage(intent.stale.targetContainerUUID, remote, found, failure)) return false;
-    if (!found) return mothershipStatefulReseedStageRecordValid(record);
-    return mothershipStatefulReseedStageRecordValid(record, true) &&
-        remote.stale == intent.stale && remote.source == intent.source &&
-        remote.routeUUID == intent.seedRouteUUID &&
-        remote.targetGatewayMachineUUID == intent.targetGatewayMachineUUID &&
-        remote.sourceGatewayMachineUUID == intent.sourceGatewayMachineUUID &&
-        (!record.replacementContainerUUID || record.replacementContainerUUID == remote.replacementContainerUUID);
+    // Only the same-cluster local donor stage remains; a retired remote stage
+    // record never authorizes a reseed.
+    if (mothershipStatefulReseedStageRecordValid(record)) return true;
+    if (failure && failure->empty()) failure->assign("reseed stage is not a valid same-cluster local donor stage"_ctv);
+    return false;
   }
 
   bool loadStatefulReseedStage(uint128_t target, MothershipStatefulReseedStageRecord& record, bool& found,
@@ -6775,35 +5208,6 @@ public:
     identity.assignItoh(target); key.append(identity);
     return statefulReseedStageAuthorized(proposed, failure) && BitseryEngine::serialize(encoded, proposed) &&
         db.write(nametagAllMastersColumnFamily, key, encoded, failure);
-  }
-
-  bool loadNametagInitialSeed(uint128_t operationUUID, MothershipNametagInitialSeedRecord& record, String *failure = nullptr) {
-    record = {}; if (!operationUUID) return false;
-    String key, op, bytes; key.assign("initial-seed-bootstrap:"_ctv); op.assignItoh(operationUUID); key.append(op);
-    if (!db.read(nametagAllMastersColumnFamily, key, bytes, failure) || !BitseryEngine::deserializeSafe(bytes, record) ||
-        record.operationUUID != operationUUID || !mothershipNametagInitialSeedRecordValid(record)) { record = {}; return false; }
-    if (failure) failure->clear(); return true;
-  }
-
-  // This is a candidate scan, not a deployment identity assertion: the
-  // caller must authenticate both permission bodies against their Brains.
-  bool listNametagSeedSuccessorRouteCandidates(uint128_t site, const Vector<uint16_t>& applications,
-      int64_t nowMs, Vector<CousinRouteRecord>& routes, String *failure = nullptr, bool includeTerminal = false) {
-    routes.clear(); if (!site || applications.empty() || nowMs <= 0) return false;
-    CousinRouteLock lock; if (!lockCousinRoutes(lock, failure)) return false;
-    Vector<String> entries; if (!db.listValues(cousinRoutesColumnFamily, entries, failure)) return false;
-    for (const auto& bytes : entries) {
-      CousinRouteRecord route = {};
-      if (!BitseryEngine::deserializeSafe(bytes, route) || !cousinRouteStructurallyValid(route)) return false;
-      if ((!includeTerminal && cousinRouteTerminal(route)) || (route.sourceClusterUUID != site && route.destinationClusterUUID != site) ||
-          std::find(applications.begin(), applications.end(), route.sourceApplicationID) == applications.end()) continue;
-      // Historical routes can remain until expiry after their deployment is
-      // replaced. Only the authenticated permission bodies identify the DID;
-      // the caller checks admission and both receipts after that exact filter.
-      if (!cousinRouteCurrentContract(route)) return false;
-      routes.push_back(std::move(route));
-    }
-    if (failure) failure->clear(); return true;
   }
 
 private:
@@ -7259,42 +5663,20 @@ public:
       if (failure) failure->assign("local runtime recovery differs from its admitted upgrade"_ctv);
       return false;
     }
-    if (requested.protocolVersion == MothershipLocalAuthorityRecoveryCohortRequest::interruptedUpgradeVersion) {
-      MothershipLocalAuthorityRecoveryCohortRecord predecessor;
-      String predecessorSHA;
-      if (!loadLocalAuthorityRecoveryCohort(runtime.predecessorRecoveryUUID,predecessor,failure) ||
-          !BitseryEngine::serialize(encoded,predecessor) || !prodigyComputeSHA256Hex(encoded,predecessorSHA,failure) ||
-          admission.sourceBundleSHA256!=mothershipLocalInterruptedUpgradeSourceBundle ||
-          admission.sourceProdigySHA256!=mothershipLocalInterruptedUpgradeSourceRuntime ||
-          admission.targetBundleSHA256!=mothershipLocalInterruptedUpgradeTargetBundle ||
-          predecessorSHA!=runtime.predecessorRecoverySHA256 ||
-          predecessor.phase!=MothershipLocalAuthorityRecoveryPhase::recovered ||
-          predecessor.request.clusterUUID!=requested.clusterUUID || predecessor.request.executors.size()!=3) {
-        if (failure) failure->assign("local runtime recovery differs from its admitted upgrade or completed predecessor"_ctv);
-        return false;
-      }
-      for (uint32_t i=0;i<3;++i) {
-        const auto& before=predecessor.request.executors[i]; const auto& after=requested.executors[i];
-        if (before.machineUUID!=after.machineUUID || before.boundaryUUID!=after.boundaryUUID ||
-            before.immutableBoundarySHA256!=after.immutableBoundarySHA256) {
-          if(failure) failure->assign("local runtime recovery substituted a registered predecessor boundary"_ctv);
-          return false;
-        }
-      }
-    } else {
-      const auto& identity=requested.admittedRuntime;
-      if (admission.sourceBundleSHA256!=identity.sourceBundleSHA256 ||
-          admission.sourceContractSHA256!=identity.sourceContractSHA256 ||
-          admission.sourceReleaseID!=identity.sourceReleaseID ||
-          admission.sourceProdigySHA256!=identity.sourceProdigySHA256 ||
-          admission.sourceMothershipSHA256!=identity.sourceMothershipSHA256 ||
-          admission.targetBundleSHA256!=identity.targetBundleSHA256 ||
-          admission.authorityGeneration!=identity.authorityGeneration ||
-          admission.masterUUID!=identity.masterUUID || admission.masterBootNs!=identity.masterBootNs ||
-          admission.semanticObservationSHA256!=identity.semanticObservationSHA256) {
-        if (failure) failure->assign("local runtime recovery changed its immutable admitted runtime identity"_ctv);
-        return false;
-      }
+    // The protocol-two interrupted-upgrade cohort is retired with its
+    // cross-cluster gateways; request validity already rejects it.
+    const auto& identity=requested.admittedRuntime;
+    if (admission.sourceBundleSHA256!=identity.sourceBundleSHA256 ||
+        admission.sourceContractSHA256!=identity.sourceContractSHA256 ||
+        admission.sourceReleaseID!=identity.sourceReleaseID ||
+        admission.sourceProdigySHA256!=identity.sourceProdigySHA256 ||
+        admission.sourceMothershipSHA256!=identity.sourceMothershipSHA256 ||
+        admission.targetBundleSHA256!=identity.targetBundleSHA256 ||
+        admission.authorityGeneration!=identity.authorityGeneration ||
+        admission.masterUUID!=identity.masterUUID || admission.masterBootNs!=identity.masterBootNs ||
+        admission.semanticObservationSHA256!=identity.semanticObservationSHA256) {
+      if (failure) failure->assign("local runtime recovery changed its immutable admitted runtime identity"_ctv);
+      return false;
     }
     if (requested.protocolVersion ==
             MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimeSupersedingUpgradeVersion ||
@@ -7320,9 +5702,10 @@ public:
         if (failure) failure->assign("local runtime recovery encountered an invalid prior cohort envelope"_ctv);
         return false;
       }
-      // Recovery history is cluster-owned. A retired cluster can retain an
-      // older gateway schema; its payload cannot authorize or block this
-      // cluster's cohort and must not be rewritten as current authority.
+      // Recovery history is cluster-owned: another cluster's cohort cannot
+      // authorize or block this one. A cohort that still carries retired
+      // cross-cluster gateway authorities no longer decodes, so it fails
+      // closed above rather than being reinterpreted as current authority.
       if (cohort.request.clusterUUID != requested.clusterUUID) continue;
       if (!mothershipLocalAuthorityRecoveryCohortRecordValid(cohort)) {
         if (failure) failure->assign("local runtime recovery encountered an invalid prior cohort"_ctv);
@@ -7382,46 +5765,6 @@ public:
     return false;
   }
 
-  bool loadLocalRecoveryGateways(uint128_t clusterUUID,Vector<CrossClusterMasqueGatewayAuthority>& gateways,
-                                String *failure=nullptr)
-  {
-    gateways.clear();Vector<String> values;
-    if(!db.listValues(crossClusterMasqueGatewaysColumnFamily,values,failure))return false;
-    for(const auto& bytes:values) {
-      CrossClusterMasqueGatewayAuthority authority;
-      if(!BitseryEngine::deserializeSafe(bytes,authority) || !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority)) {
-        if(failure)failure->assign("local runtime recovery encountered an invalid persisted gateway authority"_ctv);
-        return false;
-      }
-      if(authority.localClusterUUID==clusterUUID && authority.state==CrossClusterMasqueGatewayState::active)
-        gateways.push_back(std::move(authority));
-    }
-    std::sort(gateways.begin(),gateways.end(),[](const auto& a,const auto& b) {
-      return a.pairUUID==b.pairUUID ? a.localMachineUUID<b.localMachineUUID : a.pairUUID<b.pairUUID;
-    });
-    return true;
-  }
-
-  // Retirement needs the same complete per-machine ledger as allocation: a
-  // withdrawn native endpoint can still be installed on lo after its pair is
-  // gone.  This read-only form intentionally never upgrades or rewrites rows.
-  bool restoreGatewayFragmentHistory(uint128_t clusterUUID, uint128_t machineUUID, bool persist,
-                                     Vector<CrossClusterMasqueGatewayAuthority>& history, String *failure)
-  {
-    (void)persist;
-    history.clear(); Vector<String> values;
-    if (!db.listValues(crossClusterMasqueGatewaysColumnFamily, values, failure)) return false;
-    for (const auto& bytes : values)
-    {
-      CrossClusterMasqueGatewayAuthority authority = {};
-      if (!BitseryEngine::deserializeSafe(bytes, authority) || !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(authority))
-      { if (failure) failure->assign("gateway history contains an invalid authority"_ctv); return false; }
-      if (authority.localClusterUUID == clusterUUID && authority.localMachineUUID == machineUUID) history.push_back(std::move(authority));
-    }
-    std::sort(history.begin(), history.end(), [](const auto& a, const auto& b) { return a.pairUUID == b.pairUUID ? a.localMachineUUID < b.localMachineUUID : a.pairUUID < b.pairUUID; });
-    return true;
-  }
-
   // Each boundary advances independently.  The cohort phase is the minimum
   // durable boundary phase, which makes a crash between executor receipts
   // resumable without authorizing a skipped cohort transition.
@@ -7474,326 +5817,6 @@ public:
     String key = {}, encoded = {}; key.assignItoh(operationUUID); auto copy = recorded;
     BitseryEngine::serialize(encoded, copy);
     if (!db.write(localAuthorityRecoveryCohortsColumnFamily, key, encoded, failure)) return false;
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool recordCousinRoute(const CousinRouteRecord& requested,
-                         CousinRouteRecord& recorded,
-                         bool& resumed,
-                         String *failure = nullptr)
-  {
-    recorded = {};
-    resumed = false;
-    if (!cousinRouteStructurallyValid(requested) || !cousinRouteCurrentContract(requested))
-    {
-      if (failure) failure->assign("cousin route record is invalid or not current"_ctv);
-      return false;
-    }
-    if (!(cousinRouteTerminal(requested) ?
-          crossClusterCleanupAuthorized(requested.sourceClusterUUID, requested.destinationClusterUUID, failure) :
-          crossClusterActiveAuthorized(requested.sourceClusterUUID, requested.destinationClusterUUID, failure))) return false;
-    CousinRouteLock lock;
-    if (!lockCousinRoutes(lock, failure)) return false;
-    if (!requested.priorOperationUUIDs.empty())
-    {
-      if (failure) failure->assign("cousin route operation history is registry-owned"_ctv);
-      return false;
-    }
-
-    String key = {};
-    key.assignItoh(requested.routeUUID);
-    String encoded = {}, readFailure = {};
-    CousinRouteRecord prior = {};
-    bool replacing = false;
-
-    // A route UUID identifies its generation history.  The permission-bound
-    // peer/range identity below identifies one live path, so reject a second
-    // UUID which would make that path's owner ambiguous while still allowing
-    // distinct peers or ranges for the same workload.
-    Vector<String> existingRoutes = {};
-    if (!db.listValues(cousinRoutesColumnFamily, existingRoutes, failure)) return false;
-    for (const auto& existing : existingRoutes)
-    {
-      CousinRouteRecord candidate = {};
-      if (!BitseryEngine::deserializeSafe(existing, candidate) || !cousinRouteStructurallyValid(candidate))
-      {
-        if (failure) failure->assign("cousin route record is corrupt or unsupported"_ctv);
-        return false;
-      }
-      if (candidate.routeUUID != requested.routeUUID && !cousinRouteTerminal(candidate) &&
-          !cousinRouteTerminal(requested) &&
-          cousinRoutePeerRangeScopeMatches(candidate, requested))
-      {
-        if (failure) failure->assign("cousin route peer/range scope is already owned by another route UUID"_ctv);
-        return false;
-      }
-    }
-    if (db.read(cousinRoutesColumnFamily, key, encoded, &readFailure))
-    {
-      if (!BitseryEngine::deserializeSafe(encoded, prior) || !cousinRouteStructurallyValid(prior) ||
-          prior.routeUUID != requested.routeUUID)
-      {
-        if (failure) failure->assign("cousin route record is corrupt or unsupported"_ctv);
-        return false;
-      }
-      if (cousinRouteOperationUUIDWasUsed(prior, requested.operationUUID))
-      {
-        if (requested.operationUUID != prior.operationUUID)
-        {
-          if (failure) failure->assign("cousin route operation UUID was already consumed by a superseded generation"_ctv);
-          return false;
-        }
-        if (!cousinRouteExactMatches(prior, requested))
-        {
-          if (failure) failure->assign("cousin route operation identity conflicts with immutable record"_ctv);
-          return false;
-        }
-        recorded = prior;
-        resumed = true;
-        if (failure) failure->clear();
-        return true;
-      }
-      if (requested.generation < prior.generation)
-      {
-        if (failure) failure->assign("cousin route generation is stale"_ctv);
-        return false;
-      }
-      if (requested.generation == prior.generation)
-      {
-        if (failure) failure->assign("cousin route generation conflicts with existing record"_ctv);
-        return false;
-      }
-      if (!cousinRouteTransitionAllowed(prior, requested))
-      {
-        if (failure) failure->assign("cousin route transition regresses scope or terminal tombstone"_ctv);
-        return false;
-      }
-      // A new desired generation may not overtake an unacknowledged current
-      // generation.  Keep both receipt reads under the route lock so a second
-      // coordinator cannot observe a partial handoff and publish ahead of it.
-      CousinRouteApplyReceipt sourceReceipt = {}, destinationReceipt = {};
-      String receiptFailure = {};
-      if (!loadCousinRouteApplyReceipt(prior.routeUUID, CousinRouteHalf::source, sourceReceipt, &receiptFailure) ||
-          !cousinRouteApplyReceiptMatchesCurrentRoute(sourceReceipt, prior) ||
-          !loadCousinRouteApplyReceipt(prior.routeUUID, CousinRouteHalf::destination, destinationReceipt, &receiptFailure) ||
-          !cousinRouteApplyReceiptMatchesCurrentRoute(destinationReceipt, prior))
-      {
-        if (failure) failure->assign("cousin route transition awaits exact durable receipts for the current generation"_ctv);
-        return false;
-      }
-      if (prior.priorOperationUUIDs.size() >= cousinRouteMaximumPriorOperationUUIDs)
-      {
-        if (failure) failure->assign("cousin route operation history reached its generation cap"_ctv);
-        return false;
-      }
-      replacing = true;
-    }
-    else if (!readFailure.equal("record not found"_ctv))
-    {
-      if (failure) *failure = readFailure;
-      return false;
-    }
-    else if (requested.generation != 1 || requested.state != CousinRouteState::active)
-    {
-      if (failure) failure->assign("initial cousin route must be active generation one"_ctv);
-      return false;
-    }
-
-    CousinRouteRecord copy = requested;
-    if (replacing)
-    {
-      copy.priorOperationUUIDs = prior.priorOperationUUIDs;
-      if (!cousinRouteRememberPriorOperationUUID(copy, prior.operationUUID))
-      {
-        if (failure) failure->assign("cousin route operation history cannot accept a prior operation UUID"_ctv);
-        return false;
-      }
-    }
-    BitseryEngine::serialize(encoded, copy);
-    if (!db.write(cousinRoutesColumnFamily, key, encoded, failure)) return false;
-    recorded = std::move(copy);
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool loadCousinRoute(uint128_t routeUUID, CousinRouteRecord& route, String *failure = nullptr)
-  {
-    route = {};
-    if (routeUUID == 0)
-    {
-      if (failure) failure->assign("cousin route UUID is required"_ctv);
-      return false;
-    }
-    String key = {}, encoded = {};
-    key.assignItoh(routeUUID);
-    if (!db.read(cousinRoutesColumnFamily, key, encoded, failure)) return false;
-    if (!BitseryEngine::deserializeSafe(encoded, route) || !cousinRouteStructurallyValid(route) || route.routeUUID != routeUUID)
-    {
-      route = {};
-      if (failure) failure->assign("cousin route record is corrupt or unsupported"_ctv);
-      return false;
-    }
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool loadUsableCousinRoute(uint128_t routeUUID, int64_t nowMs, CousinRouteRecord& route, String *failure = nullptr)
-  {
-    if (!loadCousinRoute(routeUUID, route, failure)) return false;
-    if (!crossClusterActiveAuthorized(route.sourceClusterUUID, route.destinationClusterUUID, failure))
-    {
-      route = {};
-      return false;
-    }
-    if (!cousinRouteUsableAt(route, nowMs))
-    {
-      route = {};
-      if (failure) failure->assign("cousin route is expired, unavailable, or terminal"_ctv);
-      return false;
-    }
-    return true;
-  }
-
-  bool recordCousinRouteApplyReceipt(const CousinRouteApplyReceipt& requested,
-                                     CousinRouteApplyReceipt& recorded,
-                                     bool& resumed,
-                                     String *failure = nullptr)
-  {
-    recorded = {};
-    resumed = false;
-    if (!cousinRouteApplyReceiptStructurallyValid(requested))
-    {
-      if (failure) failure->assign("cousin route receipt is structurally invalid"_ctv);
-      return false;
-    }
-    CousinRouteLock lock;
-    if (!lockCousinRoutes(lock, failure)) return false;
-    CousinRouteRecord route = {};
-    if (!loadCousinRoute(requested.routeUUID, route, failure)) return false;
-    if (!cousinRouteApplyReceiptMatchesCurrentRoute(requested, route))
-    {
-      if (failure) failure->assign("cousin route receipt does not bind the current route"_ctv);
-      return false;
-    }
-    String key = {}, encoded = {}, readFailure = {};
-    if (!cousinRouteReceiptKey(requested.routeUUID, requested.localHalf, key))
-    {
-      if (failure) failure->assign("cousin route receipt key is invalid"_ctv);
-      return false;
-    }
-    if (db.read(cousinRouteReceiptsColumnFamily, key, encoded, &readFailure))
-    {
-      CousinRouteApplyReceipt prior = {};
-      if (!BitseryEngine::deserializeSafe(encoded, prior) || !cousinRouteApplyReceiptStructurallyValid(prior) ||
-          prior.routeUUID != requested.routeUUID || prior.localHalf != requested.localHalf)
-      {
-        if (failure) failure->assign("cousin route receipt is corrupt or unsupported"_ctv);
-        return false;
-      }
-      if (requested.localRuntimeRevision < prior.localRuntimeRevision)
-      {
-        if (failure) failure->assign("cousin route receipt local runtime revision is stale"_ctv);
-        return false;
-      }
-      if (requested.localRuntimeRevision == prior.localRuntimeRevision)
-      {
-        if (!cousinRouteApplyReceiptExactMatches(prior, requested))
-        {
-          if (failure) failure->assign("cousin route receipt local runtime revision conflicts"_ctv);
-          return false;
-        }
-        recorded = prior;
-        resumed = true;
-        if (failure) failure->clear();
-        return true;
-      }
-    }
-    else if (!readFailure.equal("record not found"_ctv))
-    {
-      if (failure) *failure = readFailure;
-      return false;
-    }
-    CousinRouteApplyReceipt copy = requested;
-    BitseryEngine::serialize(encoded, copy);
-    if (!db.write(cousinRouteReceiptsColumnFamily, key, encoded, failure)) return false;
-    recorded = std::move(copy);
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool loadCousinRouteApplyReceipt(uint128_t routeUUID,
-                                   CousinRouteHalf half,
-                                   CousinRouteApplyReceipt& receipt,
-                                   String *failure = nullptr)
-  {
-    receipt = {};
-    String key = {}, encoded = {};
-    if (!cousinRouteReceiptKey(routeUUID, half, key))
-    {
-      if (failure) failure->assign("cousin route receipt key is invalid"_ctv);
-      return false;
-    }
-    if (!db.read(cousinRouteReceiptsColumnFamily, key, encoded, failure)) return false;
-    if (!BitseryEngine::deserializeSafe(encoded, receipt) || !cousinRouteApplyReceiptStructurallyValid(receipt) ||
-        receipt.routeUUID != routeUUID || receipt.localHalf != half)
-    {
-      receipt = {};
-      if (failure) failure->assign("cousin route receipt is corrupt or unsupported"_ctv);
-      return false;
-    }
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool loadCurrentCousinRouteApplyReceipt(uint128_t routeUUID,
-                                          CousinRouteHalf half,
-                                          CousinRouteApplyReceipt& receipt,
-                                          String *failure = nullptr)
-  {
-    CousinRouteRecord route = {};
-    if (!loadCousinRoute(routeUUID, route, failure) || !loadCousinRouteApplyReceipt(routeUUID, half, receipt, failure))
-      return false;
-    if (!cousinRouteApplyReceiptMatchesCurrentRoute(receipt, route))
-    {
-      receipt = {};
-      if (failure) failure->assign("cousin route receipt is stale for the current route"_ctv);
-      return false;
-    }
-    if (failure) failure->clear();
-    return true;
-  }
-
-  // This is persisted acknowledgement only. Live runtime health requires a
-  // later authenticated observation from the applicable runtime owner.
-  bool cousinRouteAcknowledgedAt(uint128_t routeUUID, int64_t nowMs, bool& acknowledged, String *failure = nullptr)
-  {
-    acknowledged = false;
-    CousinRouteRecord route = {};
-    if (!loadCousinRoute(routeUUID, route, failure)) return false;
-    CousinRouteApplyReceipt source = {}, destination = {};
-    String receiptFailure = {};
-    if (!loadCousinRouteApplyReceipt(routeUUID, CousinRouteHalf::source, source, &receiptFailure))
-    {
-      if (receiptFailure.equal("record not found"_ctv))
-      {
-        if (failure) failure->clear();
-        return true;
-      }
-      if (failure) *failure = receiptFailure;
-      return false;
-    }
-    if (!loadCousinRouteApplyReceipt(routeUUID, CousinRouteHalf::destination, destination, &receiptFailure))
-    {
-      if (receiptFailure.equal("record not found"_ctv))
-      {
-        if (failure) failure->clear();
-        return true;
-      }
-      if (failure) *failure = receiptFailure;
-      return false;
-    }
-    acknowledged = cousinRouteReceiptsAcknowledgedAt(route, source, destination, nowMs);
     if (failure) failure->clear();
     return true;
   }
@@ -8081,7 +6104,7 @@ public:
       return true;
     }
     if (changed) *changed = true;
-    return upsertClusterWithBGPOriginPolicyMode(candidate, false, heldPolicyLock, storedCluster, failure, false, false, false, true);
+    return upsertClusterWithBGPOriginPolicyMode(candidate, false, heldPolicyLock, storedCluster, failure, false, false, true);
   }
 
   // DNS/ACME identity is otherwise immutable.  This is the sole durable
@@ -8145,7 +6168,6 @@ public:
                                              String *failure = nullptr,
                                              bool allowInitialDNSACMEEnablement = false,
                                              bool allowDNSCredentialRotation = false,
-                                             bool replaceCrossClusterMode = false,
                                              bool allowACMEAccountContactUpdate = false)
   {
     BGPOriginPolicyLock ownedPolicyLock = {};
@@ -8191,15 +6213,6 @@ public:
     if (hadExistingCluster && replaceBGPOriginPolicy == false)
     {
       stored.bgpAuthorizedOriginPrefixes = existingCluster.bgpAuthorizedOriginPrefixes;
-    }
-
-    // Cross-cluster enablement is owned exclusively by its generation-fenced
-    // setter. An ordinary full-record update may be stale, so it must retain
-    // the durable mode rather than erase an opt-in or manufacture one.
-    if (hadExistingCluster && replaceCrossClusterMode == false)
-    {
-      stored.crossClusterMode = existingCluster.crossClusterMode;
-      stored.crossClusterModeGeneration = existingCluster.crossClusterModeGeneration;
     }
 
     // An account-referenced contact is owned by applyACMEAccountContact.  An
@@ -8502,171 +6515,6 @@ public:
     return false;
   }
 
-  // Active inter-cluster work requires two independently explicit opt-ins.
-  // Cleanup intentionally has a weaker predicate: disabling a cluster must
-  // never strand the already-authorized route/gateway that needs withdrawal.
-  bool crossClusterAuthorized(uint128_t firstClusterUUID, uint128_t secondClusterUUID,
-                              bool cleanup, String *failure = nullptr)
-  {
-    if (firstClusterUUID == 0 || secondClusterUUID == 0 || firstClusterUUID == secondClusterUUID)
-    {
-      if (failure) failure->assign("cross-cluster authorization requires two distinct cluster identities"_ctv);
-      return false;
-    }
-    String firstIdentity = {}, secondIdentity = {};
-    firstIdentity.assignItoh(firstClusterUUID); secondIdentity.assignItoh(secondClusterUUID);
-    MothershipProdigyCluster first = {}, second = {};
-    if (!getClusterByIdentity(firstIdentity, first, failure) || !getClusterByIdentity(secondIdentity, second, failure)) return false;
-    if (first.clusterUUID != firstClusterUUID || second.clusterUUID != secondClusterUUID)
-    {
-      if (failure) failure->assign("cross-cluster authorization resolved an unexpected cluster identity"_ctv);
-      return false;
-    }
-    if (!cleanup && (first.crossClusterMode != MothershipCrossClusterMode::enabled ||
-                     second.crossClusterMode != MothershipCrossClusterMode::enabled))
-    {
-      if (failure) failure->assign("cross-cluster active operation requires explicit enablement on both clusters"_ctv);
-      return false;
-    }
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool crossClusterActiveAuthorized(uint128_t firstClusterUUID, uint128_t secondClusterUUID,
-                                    String *failure = nullptr)
-  {
-    return crossClusterAuthorized(firstClusterUUID, secondClusterUUID, false, failure);
-  }
-
-  // Use this before a controller has materialized a complete global-writer
-  // member set.  It deliberately checks every distinct declared site, rather
-  // than accepting the first enabled pair in a larger requested scope.
-  bool crossClusterScopeActiveAuthorized(const Vector<uint128_t>& sites, String *failure = nullptr)
-  {
-    if (sites.empty())
-    {
-      if (failure) failure->assign("cross-cluster scope requires at least one cluster identity"_ctv);
-      return false;
-    }
-    Vector<uint128_t> unique = {};
-    for (uint128_t site : sites)
-    {
-      if (site == 0 || std::find(unique.begin(), unique.end(), site) != unique.end())
-      {
-        if (failure) failure->assign("cross-cluster scope contains an invalid or duplicate cluster identity"_ctv);
-        return false;
-      }
-      unique.push_back(site);
-    }
-    if (unique.size() == 1) { if (failure) failure->clear(); return true; }
-    for (uint128_t site : unique)
-    {
-      String identity = {}; identity.assignItoh(site);
-      MothershipProdigyCluster cluster = {};
-      if (!getClusterByIdentity(identity, cluster, failure) || cluster.clusterUUID != site ||
-          cluster.crossClusterMode != MothershipCrossClusterMode::enabled)
-      {
-        if (failure && failure->empty()) failure->assign("cross-cluster active operation requires explicit enablement on every declared cluster"_ctv);
-        return false;
-      }
-    }
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool crossClusterCleanupAuthorized(uint128_t firstClusterUUID, uint128_t secondClusterUUID,
-                                     String *failure = nullptr)
-  {
-    return crossClusterAuthorized(firstClusterUUID, secondClusterUUID, true, failure);
-  }
-
-  // expectedGeneration makes the CLI setter a durable compare-and-swap.  A
-  // successful state transition always gets a newer generation; replays of
-  // the exact state retain their observed generation.
-  bool setClusterCrossClusterMode(const String& identity, uint64_t expectedGeneration,
-                                  MothershipCrossClusterMode requested,
-                                  MothershipProdigyCluster& stored, bool& resumed,
-                                  String *failure = nullptr)
-  {
-    // `stored` may alias a caller's cluster object whose `name` was passed as
-    // identity. Preserve that input before resetting the output.
-    String requestedIdentity = identity;
-    stored = {}; resumed = false;
-    if (requestedIdentity.empty() || !mothershipCrossClusterModeValid(requested))
-    {
-      if (failure) failure->assign("invalid cross-cluster mode request"_ctv);
-      return false;
-    }
-    CrossClusterModeLock lock;
-    if (!lockCrossClusterMode(lock, failure)) return false;
-    MothershipProdigyCluster current = {};
-    if (!getClusterByIdentity(requestedIdentity, current, failure)) return false;
-    // A client may lose the transition response after Mothership has durably
-    // advanced it.  Accept only that exact one-generation replay; it cannot
-    // be used to alter a newer mode or to revive an old request.
-    if (expectedGeneration != current.crossClusterModeGeneration &&
-        !(current.crossClusterMode == requested && expectedGeneration != UINT64_MAX &&
-          expectedGeneration + 1 == current.crossClusterModeGeneration))
-    {
-      if (failure) failure->assign("cross-cluster mode generation conflicts with durable cluster state"_ctv);
-      return false;
-    }
-    if (current.crossClusterMode == requested)
-    {
-      stored = current; resumed = true;
-      if (failure) failure->clear();
-      return true;
-    }
-    if (current.crossClusterMode == MothershipCrossClusterMode::disabled &&
-        requested == MothershipCrossClusterMode::enabled && current.crossClusterModeGeneration != 0)
-    {
-      Vector<String> intents = {};
-      if (!db.listValues(clusterPairEnrollmentsColumnFamily, intents, failure)) return false;
-      for (const auto& encoded : intents)
-      {
-        MothershipClusterPairEnrollmentIntent intent = {};
-        if (!BitseryEngine::deserializeSafe(encoded, intent) || !mothershipClusterPairEnrollmentIntentValid(intent))
-        {
-          if (failure) failure->assign("cross-cluster re-enable found a corrupt or unsupported pair enrollment"_ctv);
-          return false;
-        }
-        if (intent.firstClusterUUID == current.clusterUUID || intent.secondClusterUUID == current.clusterUUID)
-        {
-          // Existing enrollment records predate the mode generation and may
-          // still have an active Brain projection.  There is no safe way to
-          // bind them to a new enablement epoch, so fail closed until their
-          // durable retirement protocol has a generation-bearing successor.
-          if (failure) failure->assign("cross-cluster re-enable is blocked by a legacy pair enrollment; retire it before a new generation can be enabled"_ctv);
-          return false;
-        }
-      }
-    }
-    if (current.crossClusterModeGeneration == UINT64_MAX)
-    {
-      if (failure) failure->assign("cross-cluster mode generation is exhausted"_ctv);
-      return false;
-    }
-    current.crossClusterMode = requested;
-    ++current.crossClusterModeGeneration;
-    if (!upsertClusterWithBGPOriginPolicyMode(current, false, nullptr, &stored, failure,
-                                               false, false, true)) { stored = {}; return false; }
-    return true;
-  }
-
-  // A global single-writer group only becomes an inter-cluster operation when
-  // it names more than one cluster.  The caller can use this before its first
-  // durable write without making legacy single-cluster groups opt in.
-  bool globalSingleWriterCrossClusterActiveAuthorized(const MothershipGlobalSingleWriterGroup& group,
-                                                       String *failure = nullptr)
-  {
-    if (!mothershipGlobalSingleWriterGroupValid(group))
-    {
-      if (failure) failure->assign("global single-writer group is invalid"_ctv);
-      return false;
-    }
-    return crossClusterScopeActiveAuthorized(group.sites, failure);
-  }
-
   bool removeClusterByIdentity(const String& identity, String *failure = nullptr)
   {
     MothershipProdigyCluster cluster = {};
@@ -8696,37 +6544,6 @@ public:
     if (getCluster(name, cluster, failure) == false)
     {
       return false;
-    }
-
-    MothershipApplicationPlacement truth; String truthFailure;
-    if (loadTruthPlacement(truth, &truthFailure)) {
-      if (truth.ownerClusterUUID == cluster.clusterUUID) {
-        String inventory, identity, indexedName; identity.assignItoh(cluster.clusterUUID);
-        if (truth.version != 4 || truth.truthRetirementCompletedGeneration == 0 ||
-            truth.truthRetirementOwnerClusterUUID != cluster.clusterUUID ||
-            !db.read(clustersByUUIDColumnFamily, identity, indexedName, nullptr) || indexedName != cluster.name ||
-            !mothershipTruthRetirementInventoryDigest(cluster, inventory) ||
-            inventory != truth.truthRetirementInventorySHA256) {
-          if (failure) failure->assign("cluster removal requires completed exact Truth retirement"_ctv);
-          return false;
-        }
-      }
-    } else if (truthFailure != "record not found"_ctv) {
-      if (failure) *failure = truthFailure;
-      return false;
-    }
-
-    for (uint16_t applicationID : {uint16_t(2), uint16_t(5)}) {
-      MothershipApplicationPlacement placement; String readFailure;
-      if (!loadApplicationPlacement(applicationID, placement, &readFailure)) {
-        if (readFailure == "record not found"_ctv) continue;
-        if (failure) *failure = readFailure;
-        return false;
-      }
-      for (const auto& member : placement.graphReplicas) if (member.clusterUUID == cluster.clusterUUID) {
-        if (failure) failure->assign("cluster removal requires completed graph replica retirement"_ctv);
-        return false;
-      }
     }
 
     String serializedCluster = {};
@@ -8787,473 +6604,4 @@ public:
     return true;
   }
 
-  static bool crossClusterMasqueGatewayMachineRegistered(
-      const MothershipProdigyCluster& cluster, uint128_t machineUUID,
-      const IPAddress *requiredPublicEndpoint = nullptr)
-  {
-    uint32_t matches = 0;
-    bool endpointMatches = requiredPublicEndpoint == nullptr;
-    for (const ClusterMachine& machine : cluster.topology.machines)
-    {
-      if (machine.uuid != machineUUID) continue;
-      ++matches;
-      if (requiredPublicEndpoint == nullptr) continue;
-      for (const ClusterMachineAddress& candidate : machine.addresses.publicAddresses)
-      {
-        IPAddress parsed = {};
-        if (ClusterMachine::parseIPAddressLiteral(candidate.address, parsed) &&
-            parsed.equals(*requiredPublicEndpoint))
-        {
-          endpointMatches = true;
-        }
-      }
-    }
-    return matches == 1 && endpointMatches;
-  }
-
-  bool crossClusterIPv6InIPv6EndpointRegistered(
-      const MothershipProdigyCluster& cluster, uint128_t machineUUID,
-      const IPPrefix& fleetAggregate, uint8_t remoteDatacenterFragment,
-      uint8_t gatewaySlot, uint8_t tunnelSlot, const IPPrefix& requiredPrefix,
-      const IPAddress& requiredEndpoint)
-  {
-    IPPrefix allocated = {}; IPAddress endpoint = {};
-    if (!mothershipPublicIPv6DatacenterPrefix(fleetAggregate, cluster.datacenterFragment, allocated) ||
-        !mothershipCompanyPublicIPv6GatewayEndpoint(allocated, remoteDatacenterFragment, gatewaySlot, tunnelSlot, endpoint) ||
-        !authorizesNativeGatewayPrefix(cluster, allocated) || !allocated.equals(requiredPrefix) || !endpoint.equals(requiredEndpoint)) return false;
-    return std::count_if(cluster.topology.machines.begin(), cluster.topology.machines.end(),
-        [&](const ClusterMachine& machine) { return machine.uuid == machineUUID; }) == 1;
-  }
-
-  bool putCrossClusterMasqueGateway(CrossClusterMasqueGatewayAuthority requested,
-                                    const ProdigyClusterPairEnrollment& enrollment,
-                                    const MothershipProdigyCluster& localCluster,
-                                    const MothershipProdigyCluster& peerCluster,
-                                    CrossClusterMasqueGatewayAuthority& recorded,
-                                    bool& resumed, String *failure = nullptr)
-  {
-    recorded = {}; resumed = false;
-    if (!crossClusterActiveAuthorized(localCluster.clusterUUID, peerCluster.clusterUUID, failure)) return false;
-    const IPPrefix localPrefix = prodigyContainerDatacenterSitePrefix(localCluster.datacenterFragment);
-    const IPPrefix peerPrefix = prodigyContainerDatacenterSitePrefix(peerCluster.datacenterFragment);
-    const bool derivedFieldsAgree =
-        (requested.pairUUID == 0 || requested.pairUUID == enrollment.pairUUID) &&
-        (requested.pairOperationUUID == 0 || requested.pairOperationUUID == enrollment.operationUUID) &&
-        (requested.localClusterUUID == 0 || requested.localClusterUUID == localCluster.clusterUUID) &&
-        (requested.peerClusterUUID == 0 || requested.peerClusterUUID == peerCluster.clusterUUID) &&
-        (requested.localDatacenterFragment == 0 ||
-         requested.localDatacenterFragment == localCluster.datacenterFragment) &&
-        (requested.peerDatacenterFragment == 0 ||
-         requested.peerDatacenterFragment == peerCluster.datacenterFragment) &&
-        (requested.localSitePrefix.cidr == 0 || requested.localSitePrefix.equals(localPrefix)) &&
-        (requested.peerSitePrefix.cidr == 0 || requested.peerSitePrefix.equals(peerPrefix)) &&
-        (requested.pairAuthorityGeneration == 0 ||
-         requested.pairAuthorityGeneration == enrollment.localAuthorityGeneration) &&
-        (requested.keyGeneration == 0 || requested.keyGeneration == enrollment.agreedKeyEpoch);
-    const MothershipProdigyCluster& listenerCluster =
-        requested.localRole == CrossClusterMasqueGatewayRole::listener ? localCluster : peerCluster;
-    const uint128_t listenerMachineUUID =
-        requested.localRole == CrossClusterMasqueGatewayRole::listener ?
-            requested.localMachineUUID : requested.peerMachineUUID;
-    const bool nativeIPv6 = (requested.protocolVersion == CrossClusterMasqueGatewayAuthority::ipv6InIpv6Version || requested.protocolVersion == CrossClusterMasqueGatewayAuthority::cloudWorkerProjectionVersion) &&
-        requested.transport == CrossClusterGatewayTransport::ipv6InIpv6;
-    const bool masque = requested.protocolVersion == CrossClusterMasqueGatewayAuthority::version &&
-        requested.transport == CrossClusterGatewayTransport::masqueQuic;
-    IPPrefix derivedLocalPublicPrefix = {}, derivedPeerPublicPrefix = {};
-    IPAddress derivedLocalPublicEndpoint = {}, derivedPeerPublicEndpoint = {};
-    MothershipPublicIPv6FleetPool fleetPool = {};
-    const auto registeredCloudWorkers = [](const MothershipProdigyCluster& cluster, const Vector<ProdigyClusterPairCloudWorker>& workers) {
-      for (const auto& worker : workers) {
-        const auto found = std::find_if(cluster.topology.machines.begin(), cluster.topology.machines.end(),
-            [&](const auto& machine) { return machine.uuid == worker.machineUUID; });
-        if (found == cluster.topology.machines.end()) return false;
-        const auto *address = prodigyFleetPublicWorkerIPv6(found->hardware);
-        if (!address || !address->equals(worker.publicIPv6)) return false;
-      }
-      return true;
-    };
-    const bool cloudWorkerAuthority = requested.protocolVersion == CrossClusterMasqueGatewayAuthority::cloudWorkerProjectionVersion;
-    const bool nativePublicAllocation = !nativeIPv6 ||
-        (loadPublicIPv6FleetPool(fleetPool, nullptr) &&
-         mothershipPublicIPv6DatacenterPrefix(fleetPool.aggregate, localCluster.datacenterFragment, derivedLocalPublicPrefix) &&
-         mothershipPublicIPv6DatacenterPrefix(fleetPool.aggregate, peerCluster.datacenterFragment, derivedPeerPublicPrefix) &&
-         mothershipCompanyPublicIPv6GatewayEndpoint(derivedLocalPublicPrefix, peerCluster.datacenterFragment,
-             requested.gatewaySlot, requested.tunnelSlot, derivedLocalPublicEndpoint) &&
-         mothershipCompanyPublicIPv6GatewayEndpoint(derivedPeerPublicPrefix, localCluster.datacenterFragment,
-             requested.gatewaySlot, requested.tunnelSlot, derivedPeerPublicEndpoint) &&
-         (requested.localPublicPrefix.cidr == 0 || requested.localPublicPrefix.equals(derivedLocalPublicPrefix)) &&
-         (requested.peerPublicPrefix.cidr == 0 || requested.peerPublicPrefix.equals(derivedPeerPublicPrefix)) &&
-         (requested.localPublicEndpoint.isNull() || requested.localPublicEndpoint.equals(derivedLocalPublicEndpoint)) &&
-         (requested.peerPublicEndpoint.isNull() || requested.peerPublicEndpoint.equals(derivedPeerPublicEndpoint)));
-    if (!derivedFieldsAgree || (!nativeIPv6 && !masque) || !nativePublicAllocation ||
-        requested.localMachineUUID == 0 || requested.peerMachineUUID == 0 ||
-        requested.localMachineUUID == requested.peerMachineUUID ||
-        !prodigyIsSHA256HexDigest(requested.artifactSHA256) || requested.artifactBytes == 0 ||
-        (masque && ((!prodigyIsSHA256HexDigest(requested.localIdentitySHA256) && requested.localIdentitySHA256 != "-"_ctv) ||
-                    (!prodigyIsSHA256HexDigest(requested.peerIdentitySHA256) && requested.peerIdentitySHA256 != "-"_ctv) ||
-                    (!prodigyIsSHA256HexDigest(requested.peerTrustSHA256) && requested.peerTrustSHA256 != "-"_ctv))) ||
-        (nativeIPv6 && (!requested.localIdentitySHA256.empty() || !requested.peerIdentitySHA256.empty() || !requested.peerTrustSHA256.empty())) ||
-        (masque && (requested.listenerPublicUDPEndpoint.isNull() || requested.listenerPublicUDPPort == 0)) ||
-        requested.generation == 0 ||
-        (requested.localRole != CrossClusterMasqueGatewayRole::listener &&
-         requested.localRole != CrossClusterMasqueGatewayRole::connector) ||
-        requested.state != CrossClusterMasqueGatewayState::active ||
-        !prodigyClusterPairEnrollmentDescriptorValid(enrollment) ||
-        enrollment.state != ProdigyClusterPairEnrollmentState::active ||
-        enrollment.localClusterUUID != localCluster.clusterUUID ||
-        enrollment.peerClusterUUID != peerCluster.clusterUUID ||
-        localCluster.clusterUUID == 0 || peerCluster.clusterUUID == 0 ||
-        localCluster.clusterUUID == peerCluster.clusterUUID ||
-        localCluster.datacenterFragment == 0 || peerCluster.datacenterFragment == 0 ||
-        localCluster.datacenterFragment == peerCluster.datacenterFragment ||
-        !crossClusterMasqueGatewayMachineRegistered(localCluster, requested.localMachineUUID) ||
-        !crossClusterMasqueGatewayMachineRegistered(peerCluster, requested.peerMachineUUID) ||
-        (masque && !crossClusterMasqueGatewayMachineRegistered(
-            listenerCluster, listenerMachineUUID, &requested.listenerPublicUDPEndpoint)) ||
-        (nativeIPv6 && (!crossClusterIPv6InIPv6EndpointRegistered(
-            localCluster, requested.localMachineUUID, fleetPool.aggregate, peerCluster.datacenterFragment, requested.gatewaySlot, requested.tunnelSlot,
-            derivedLocalPublicPrefix, derivedLocalPublicEndpoint) ||
-          !crossClusterIPv6InIPv6EndpointRegistered(
-            peerCluster, requested.peerMachineUUID, fleetPool.aggregate, localCluster.datacenterFragment, requested.gatewaySlot, requested.tunnelSlot,
-            derivedPeerPublicPrefix, derivedPeerPublicEndpoint)))
-        || (cloudWorkerAuthority && ((!requested.localCloudWorkers.empty() &&
-              (!prodigyClusterPairCloudWorkersValid(requested.localCloudWorkers, localCluster.datacenterFragment) || !registeredCloudWorkers(localCluster, requested.localCloudWorkers))) ||
-            (!requested.peerCloudWorkers.empty() &&
-              (!prodigyClusterPairCloudWorkersValid(requested.peerCloudWorkers, peerCluster.datacenterFragment) || !registeredCloudWorkers(peerCluster, requested.peerCloudWorkers))) ||
-            (requested.localCloudWorkers.empty() && requested.peerCloudWorkers.empty()))))
-    { if (failure) failure->assign("cross-cluster gateway authority is invalid, stale, or lacks registered IPv6 prefix proof"_ctv); return false; }
-
-    // The registry, not an operator or a route payload, owns every address
-    // component.  Pair enrollment selects the two clusters; their registered
-    // records supply the globally leased datacenter byte and canonical /96.
-    requested.pairUUID = enrollment.pairUUID;
-    requested.pairOperationUUID = enrollment.operationUUID;
-    requested.localClusterUUID = localCluster.clusterUUID;
-    requested.peerClusterUUID = peerCluster.clusterUUID;
-    requested.localDatacenterFragment = localCluster.datacenterFragment;
-    requested.peerDatacenterFragment = peerCluster.datacenterFragment;
-    requested.localSitePrefix = localPrefix;
-    requested.peerSitePrefix = peerPrefix;
-    requested.pairAuthorityGeneration = enrollment.localAuthorityGeneration;
-    requested.keyGeneration = enrollment.agreedKeyEpoch;
-    if (nativeIPv6) {
-      MothershipDelegatedPublicIPv6Origin delegation = {};
-      if (!authorizesNativeGatewayPrefix(localCluster, derivedLocalPublicPrefix, &delegation, failure)) return false;
-      if (delegation.relayMachineUUID) {
-        if (!cloudWorkerAuthority) requested.protocolVersion = CrossClusterMasqueGatewayAuthority::delegatedIPv6Version;
-        requested.publicRelayUUID = delegation.relayMachineUUID;
-        requested.siteRouterLinkLocalIPv6 = delegation.siteRouterLinkLocalIPv6;
-      }
-      requested.localPublicPrefix = derivedLocalPublicPrefix; requested.peerPublicPrefix = derivedPeerPublicPrefix;
-      requested.localPublicEndpoint = derivedLocalPublicEndpoint; requested.peerPublicEndpoint = derivedPeerPublicEndpoint;
-    }
-    if (!prodigyDeriveCrossClusterMasquePrivateBGPTuple(requested))
-    { if (failure) failure->assign("cross-cluster MASQUE private BGP tuple derivation failed"_ctv); return false; }
-    // A retired peer can be replaced only after its withdrawn local authority
-    // has lost the retired topology identity.  Check before touching the
-    // in-memory Vault so a rejected replacement cannot mint even transient
-    // credential material.
-    String predecessorKey = {}, predecessorEncoded = {}, predecessorFailure = {};
-    predecessorKey.snprintf<"{itoa}-{itoa}"_ctv>(requested.pairUUID, requested.localMachineUUID);
-    if (db.read(crossClusterMasqueGatewaysColumnFamily, predecessorKey, predecessorEncoded, &predecessorFailure))
-    {
-      CrossClusterMasqueGatewayAuthority predecessor = {};
-      if (!BitseryEngine::deserializeSafe(predecessorEncoded, predecessor) ||
-          !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(predecessor))
-      {
-        if (failure) failure->assign("cross-cluster MASQUE gateway record is corrupt"_ctv);
-        return false;
-      }
-      const bool retiredPeerPresent = std::any_of(peerCluster.topology.machines.begin(),
-          peerCluster.topology.machines.end(), [&](const ClusterMachine& machine) {
-            return machine.uuid == predecessor.peerMachineUUID;
-          });
-      if (predecessor.state == CrossClusterMasqueGatewayState::withdrawn &&
-          requested.state == CrossClusterMasqueGatewayState::active &&
-          predecessor.peerMachineUUID != requested.peerMachineUUID && retiredPeerPresent)
-      {
-        if (failure) failure->assign("cross-cluster MASQUE gateway replacement peer remains commissioned"_ctv);
-        return false;
-      }
-    }
-    else if (!predecessorFailure.equal("record not found"_ctv))
-    {
-      if (failure) *failure = predecessorFailure;
-      return false;
-    }
-    ProdigyPairPrivateBGPSecretScope secretScope = {};
-    secretScope.pairUUID = requested.pairUUID; secretScope.operationUUID = requested.pairOperationUUID;
-    secretScope.keyEpoch = requested.keyGeneration; secretScope.tunnelSlot = requested.tunnelSlot;
-    secretScope.clusterUUID = requested.localClusterUUID; secretScope.machineUUID = requested.localMachineUUID;
-    secretScope.authorityGeneration = requested.pairAuthorityGeneration; secretScope.gatewayGeneration = requested.generation;
-    MothershipClusterPairEnrollmentIntent privateIntent = {};
-    if (!loadClusterPairEnrollmentIntent(requested.pairOperationUUID, privateIntent, failure) ||
-        privateIntent.pairUUID != requested.pairUUID || privateIntent.keyEpoch != requested.keyGeneration ||
-        !privateBGPVault.configurePairRoot(privateIntent.root) || !privateBGPVault.importRecords(privateIntent.privateBGPSecrets))
-    { if (failure && failure->empty()) failure->assign("cross-cluster MASQUE private BGP vault cannot hydrate enrolled pair root"_ctv); return false; }
-    // v5 records are decoded above into an otherwise intact enrollment but its
-    // BGP-only entries are intentionally discarded.  Any new gateway commit
-    // upgrades the durable envelope before storing the TLS-bearing record.
-    privateIntent.protocolVersion = MothershipClusterPairEnrollmentIntent::version;
-    if (nativeIPv6) {
-      if (!privateBGPVault.mintNativeAfterActiveEnrollment(secretScope, requested.peerMachineUUID,
-          requested.privateSessionCredentialSHA256, failure))
-      { if (failure && failure->empty()) failure->assign("cross-cluster native private BGP vault mint failed"_ctv); return false; }
-    } else {
-      String derivedLocalIdentity = {}, derivedPeerIdentity = {}, derivedTrust = {};
-      if (!privateBGPVault.mintAfterActiveEnrollment(secretScope, requested.peerMachineUUID, listenerMachineUUID,
-          requested.listenerPublicUDPEndpoint, requested.privateSessionCredentialSHA256, derivedLocalIdentity,
-          derivedPeerIdentity, derivedTrust, failure))
-      { if (failure && failure->empty()) failure->assign("cross-cluster MASQUE private BGP vault mint failed"_ctv); return false; }
-      if ((requested.localIdentitySHA256 != "-"_ctv && requested.localIdentitySHA256 != derivedLocalIdentity) ||
-          (requested.peerIdentitySHA256 != "-"_ctv && requested.peerIdentitySHA256 != derivedPeerIdentity) ||
-          (requested.peerTrustSHA256 != "-"_ctv && requested.peerTrustSHA256 != derivedTrust))
-      { if (failure) failure->assign("cross-cluster MASQUE gateway TLS identity digest does not match Vault material"_ctv); return false; }
-      requested.localIdentitySHA256 = std::move(derivedLocalIdentity);
-      requested.peerIdentitySHA256 = std::move(derivedPeerIdentity);
-      requested.peerTrustSHA256 = std::move(derivedTrust);
-    }
-    if (!prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(requested))
-    { if (failure) failure->assign("cross-cluster MASQUE gateway authority derivation failed"_ctv); return false; }
-    String key = {}; key.snprintf<"{itoa}-{itoa}"_ctv>(requested.pairUUID, requested.localMachineUUID);
-    String encoded = {}, readFailure = {};
-    if (db.read(crossClusterMasqueGatewaysColumnFamily, key, encoded, &readFailure)) {
-      CrossClusterMasqueGatewayAuthority prior = {};
-      if (!BitseryEngine::deserializeSafe(encoded, prior) || !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(prior)) { if (failure) failure->assign("cross-cluster MASQUE gateway record is corrupt"_ctv); return false; }
-      if (requested.generation < prior.generation) { if (failure) failure->assign("cross-cluster MASQUE gateway generation is stale"_ctv); return false; }
-      // Re-reading an identical roster after another Brain operation advances
-      // the global epoch must resume the same durable gateway generation.
-      if (cloudWorkerAuthority && requested.generation == prior.generation &&
-          requested.protocolVersion == prior.protocolVersion &&
-          prodigyClusterPairCloudWorkersEqual(requested.localCloudWorkers, prior.localCloudWorkers) &&
-          prodigyClusterPairCloudWorkersEqual(requested.peerCloudWorkers, prior.peerCloudWorkers)) {
-        requested.localCloudWorkerAuthorityGeneration = prior.localCloudWorkerAuthorityGeneration;
-        requested.peerCloudWorkerAuthorityGeneration = prior.peerCloudWorkerAuthorityGeneration;
-      }
-      if (requested.generation == prior.generation) { String requestedEncoded = {}, priorEncoded = {}; CrossClusterMasqueGatewayAuthority requestedCopy = requested, priorCopy = prior; BitseryEngine::serialize(requestedEncoded, requestedCopy); BitseryEngine::serialize(priorEncoded, priorCopy); if (requestedEncoded != priorEncoded) { if (failure) failure->assign("cross-cluster MASQUE gateway generation conflicts"_ctv); return false; } recorded = prior; resumed = true; return true; }
-      if (!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(prior, requested)) { if (failure) failure->assign("cross-cluster MASQUE gateway transition is invalid"_ctv); return false; }
-    } else if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
-    // All rejection/conflict checks above precede exporting the authorization.
-    // A rejected request must not leave a new delivery scope durable.  The
-    // enrollment record is written before the authority so a recovered
-    // authority can always resolve its digest to encrypted credential bytes.
-    privateBGPVault.exportRecords(privateIntent.privateBGPSecrets);
-    String privateIntentKey = {}, privateIntentEncoded = {};
-    privateIntentKey.assignItoh(privateIntent.operationUUID); BitseryEngine::serialize(privateIntentEncoded, privateIntent);
-    const bool privateIntentWritten = db.write(clusterPairEnrollmentsColumnFamily, privateIntentKey, privateIntentEncoded, failure);
-    Vault::secureClearString(privateIntentEncoded);
-    if (!privateIntentWritten) return false;
-    CrossClusterMasqueGatewayAuthority copy = requested; BitseryEngine::serialize(encoded, copy);
-    if (!db.write(crossClusterMasqueGatewaysColumnFamily, key, encoded, failure)) return false;
-    recorded = requested; return true;
-  }
-
-  bool loadCrossClusterMasqueGateway(uint128_t pairUUID, uint128_t localMachineUUID, CrossClusterMasqueGatewayAuthority& record, String *failure = nullptr)
-  { record = {}; String key = {}; key.snprintf<"{itoa}-{itoa}"_ctv>(pairUUID, localMachineUUID); String encoded = {}; if (!db.read(crossClusterMasqueGatewaysColumnFamily, key, encoded, failure)) return false; if (!BitseryEngine::deserializeSafe(encoded, record) || !prodigyCrossClusterMasqueGatewayAuthorityStructurallyValid(record) || record.pairUUID != pairUUID || record.localMachineUUID != localMachineUUID) { if (failure) failure->assign("cross-cluster MASQUE gateway record is corrupt"_ctv); return false; } return true; }
-
-  bool withdrawCrossClusterMasqueGateway(uint128_t pairUUID, uint128_t localMachineUUID, uint64_t generation, CrossClusterMasqueGatewayAuthority& record, String *failure = nullptr)
-  {
-    if (!loadCrossClusterMasqueGateway(pairUUID, localMachineUUID, record, failure)) return false;
-    if (generation == record.generation && record.state == CrossClusterMasqueGatewayState::withdrawn)
-    {
-      if (failure) failure->clear();
-      return true;
-    }
-    if (generation <= record.generation || record.state != CrossClusterMasqueGatewayState::active)
-    {
-      if (failure) failure->assign("cross-cluster MASQUE gateway withdrawal generation is stale"_ctv);
-      return false;
-    }
-    CrossClusterMasqueGatewayAuthority withdrawn = record;
-    withdrawn.generation = generation;
-    withdrawn.state = CrossClusterMasqueGatewayState::withdrawn;
-    if (!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(record, withdrawn))
-    {
-      if (failure) failure->assign("cross-cluster MASQUE gateway withdrawal is invalid"_ctv);
-      return false;
-    }
-    record = std::move(withdrawn);
-    String key = {}; key.snprintf<"{itoa}-{itoa}"_ctv>(pairUUID, localMachineUUID);
-    String encoded = {}; BitseryEngine::serialize(encoded, record);
-    return db.write(crossClusterMasqueGatewaysColumnFamily, key, encoded, failure);
-  }
-
-  // The caller has already authenticated the mTLS control peer.  Re-load the
-  // public descriptor here instead of trusting a relay-provided scope: this
-  // binds delivery to the exact selected Neuron and every live generation.
-  bool deliverCrossClusterPrivateBGPSecret(const ProdigyPairPrivateBGPSecretDeliveryRequest& request,
-                                            const String& authenticatedControlIdentitySHA256,
-                                            ProdigyPairPrivateBGPSecretDeliveryResponse& response,
-                                            String *failure = nullptr)
-  {
-    response.accepted = false;
-    if (request.controlIdentitySHA256 != authenticatedControlIdentitySHA256 ||
-        !prodigyPairPrivateBGPSecretScopeValid(request.scope)) return false;
-    MothershipClusterPairEnrollmentIntent privateIntent = {};
-    if (!loadClusterPairEnrollmentIntent(request.scope.operationUUID, privateIntent, failure) ||
-        privateIntent.pairUUID != request.scope.pairUUID || privateIntent.keyEpoch != request.scope.keyEpoch ||
-        !privateBGPVault.configurePairRoot(privateIntent.root) || !privateBGPVault.importRecords(privateIntent.privateBGPSecrets)) return false;
-    CrossClusterMasqueGatewayAuthority authority = {};
-    if (!loadCrossClusterMasqueGateway(request.scope.pairUUID, request.scope.machineUUID, authority, failure) ||
-        authority.state != CrossClusterMasqueGatewayState::active || authority.pairOperationUUID != request.scope.operationUUID ||
-        authority.keyGeneration != request.scope.keyEpoch || authority.tunnelSlot != request.scope.tunnelSlot ||
-        authority.localClusterUUID != request.scope.clusterUUID || authority.localMachineUUID != request.scope.machineUUID ||
-        authority.pairAuthorityGeneration != request.scope.authorityGeneration || authority.generation != request.scope.gatewayGeneration)
-      return false;
-    return privateBGPVault.deliver(request, authenticatedControlIdentitySHA256,
-        authority.privateSessionCredentialSHA256, response,
-        authority.transport == CrossClusterGatewayTransport::masqueQuic, failure);
-  }
-
-  // Withdrawal/rotation is terminal only after both enrolled halves have
-  // confirmed their local BGP hub/cache was closed. Repeated ACKs and a
-  // resumed delete are harmless, which makes crash recovery idempotent.
-  bool acknowledgeCrossClusterPrivateBGPSecretRevocation(const ProdigyPairPrivateBGPSecretScope& scope,
-                                                           bool& deleted)
-  {
-    deleted = false;
-    MothershipClusterPairEnrollmentIntent privateIntent = {};
-    if (!prodigyPairPrivateBGPSecretScopeValid(scope) || !loadClusterPairEnrollmentIntent(scope.operationUUID, privateIntent) ||
-        privateIntent.pairUUID != scope.pairUUID || !privateBGPVault.configurePairRoot(privateIntent.root) ||
-        !privateBGPVault.importRecords(privateIntent.privateBGPSecrets) || !privateBGPVault.acknowledgeRevocation(scope)) return false;
-    deleted = privateBGPVault.deleteAfterBothRevocationAcknowledgements(scope);
-    privateBGPVault.exportRecords(privateIntent.privateBGPSecrets);
-    String key = {}, encoded = {}; key.assignItoh(privateIntent.operationUUID); BitseryEngine::serialize(encoded, privateIntent);
-    const bool written = db.write(clusterPairEnrollmentsColumnFamily, key, encoded); Vault::secureClearString(encoded);
-    if (!written) { deleted = false; return false; }
-    return true;
-  }
-
-  // The encrypted enrollment record is the restart-safe withdrawal phase.
-  // It is intentionally a Boolean acknowledgement, never a replayable secret
-  // or a copied Neuron receipt.
-  bool crossClusterPrivateBGPSecretRevocationAcknowledged(const ProdigyPairPrivateBGPSecretScope& scope)
-  {
-    MothershipClusterPairEnrollmentIntent privateIntent = {};
-    return prodigyPairPrivateBGPSecretScopeValid(scope) && loadClusterPairEnrollmentIntent(scope.operationUUID, privateIntent) &&
-        privateIntent.pairUUID == scope.pairUUID && privateBGPVault.configurePairRoot(privateIntent.root) &&
-        privateBGPVault.importRecords(privateIntent.privateBGPSecrets) && privateBGPVault.revocationAcknowledged(scope);
-  }
-
-  // The scope key is intentionally independent of the qualification operation
-  // UUID: that lets the registry reject a second active fault against the same
-  // gateway even when a caller supplies a different operation.  The operation
-  // remains part of the persisted request and is checked on every load.
-  static void crossClusterPathFaultLifecycleScopeKey(
-      const ProdigyPairPrivateBGPSecretScope& scope, String& key)
-  {
-    key.clear(); key.append("v1/"_ctv); String field = {};
-    const auto append128 = [&](uint128_t value) { field.clear(); field.assignItoh(value); key.append(field); key.append('/'); };
-    const auto append64 = [&](uint64_t value) { field.clear(); field.assignItoh(value); key.append(field); key.append('/'); };
-    append128(scope.pairUUID); append128(scope.operationUUID); append64(scope.keyEpoch);
-    field.clear(); field.assignItoa(scope.tunnelSlot); key.append(field); key.append('/');
-    append128(scope.clusterUUID); append128(scope.machineUUID); append64(scope.authorityGeneration);
-    field.clear(); field.assignItoh(scope.gatewayGeneration); key.append(field);
-  }
-
-  static void crossClusterPathFaultLifecycleHistoryKey(
-      const ProdigyCrossClusterPathFaultRequest& request, String& key)
-  { crossClusterPathFaultLifecycleScopeKey(request.scope, key); key.append("/"_ctv); String operation = {}; operation.assignItoh(request.operationUUID); key.append(operation); }
-
-  static bool crossClusterPathFaultLifecycleEqual(
-      const ProdigyCrossClusterPathFaultGatewayLifecycleRecord& left,
-      const ProdigyCrossClusterPathFaultGatewayLifecycleRecord& right)
-  {
-    String a = {}, b = {}; auto ac = left, bc = right;
-    return BitseryEngine::serialize(a, ac) && BitseryEngine::serialize(b, bc) && a == b;
-  }
-
-  static bool crossClusterPathFaultLifecycleImmutableEqual(
-      const ProdigyCrossClusterPathFaultGatewayLifecycleRecord& left,
-      const ProdigyCrossClusterPathFaultGatewayLifecycleRecord& right)
-  {
-    auto a = left, b = right;
-    a.phase = b.phase = ProdigyCrossClusterPathFaultGatewayLifecyclePhase::prepared;
-    a.replacementContainerUUID = b.replacementContainerUUID = 0;
-    return crossClusterPathFaultLifecycleEqual(a, b);
-  }
-
-  bool loadCrossClusterPathFaultLifecycle(
-      const ProdigyCrossClusterPathFaultRequest& request,
-      ProdigyCrossClusterPathFaultGatewayLifecycleRecord& record, String *failure = nullptr)
-  {
-    record = {};
-    if (!prodigyCrossClusterPathFaultRequestValid(request)) return false;
-    String key = {}, encoded = {}; crossClusterPathFaultLifecycleHistoryKey(request, key);
-    if (!db.read(crossClusterPathFaultLifecycleHistoryColumnFamily, key, encoded, failure) ||
-        !BitseryEngine::deserializeSafe(encoded, record) ||
-        !prodigyCrossClusterPathFaultGatewayLifecycleRecordValid(record) ||
-        !prodigyCrossClusterPathFaultRequestEqual(record.request, request))
-    { record = {}; if (failure && failure->empty()) failure->assign("cross-cluster path-fault lifecycle record is absent or corrupt"_ctv); return false; }
-    return true;
-  }
-
-  bool putCrossClusterPathFaultLifecycle(
-      const ProdigyCrossClusterPathFaultGatewayLifecycleRecord& requested,
-      ProdigyCrossClusterPathFaultGatewayLifecycleRecord& recorded, bool& resumed, String *failure = nullptr)
-  {
-    recorded = {}; resumed = false;
-    G6OperationLock lock;
-    if (!lockG6Operations(lock, failure)) return false;
-    if (!prodigyCrossClusterPathFaultGatewayLifecycleRecordValid(requested) ||
-        requested.phase != ProdigyCrossClusterPathFaultGatewayLifecyclePhase::prepared) return false;
-    CrossClusterMasqueGatewayAuthority authority = {};
-    if (!loadCrossClusterMasqueGateway(requested.request.authority.pairUUID,
-            requested.request.authority.localMachineUUID, authority, failure)) return false;
-    String expected = {}, observed = {}; auto expectedCopy = requested.request.authority, observedCopy = authority;
-    if (!BitseryEngine::serialize(expected, expectedCopy) || !BitseryEngine::serialize(observed, observedCopy) || expected != observed)
-    { if (failure) failure->assign("cross-cluster path-fault authority is stale"_ctv); return false; }
-    String key = {}, encoded = {}, readFailure = {};
-    crossClusterPathFaultLifecycleScopeKey(requested.request.scope, key);
-    if (db.read(crossClusterPathFaultLifecyclesColumnFamily, key, encoded, &readFailure)) {
-      ProdigyCrossClusterPathFaultGatewayLifecycleRecord prior = {};
-      if (!BitseryEngine::deserializeSafe(encoded, prior) || !prodigyCrossClusterPathFaultGatewayLifecycleRecordValid(prior))
-      { if (failure) failure->assign("cross-cluster path-fault lifecycle record is corrupt"_ctv); return false; }
-      if (crossClusterPathFaultLifecycleEqual(prior, requested)) { recorded = prior; resumed = true; return true; }
-      if (prior.phase != ProdigyCrossClusterPathFaultGatewayLifecyclePhase::restored)
-      { if (failure) failure->assign("cross-cluster path-fault scope already has an active lifecycle"_ctv); return false; }
-    } else if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
-    auto copy = requested; BitseryEngine::serialize(encoded, copy);
-    if (!db.write(crossClusterPathFaultLifecyclesColumnFamily, key, encoded, failure)) return false;
-    String historyKey = {}; crossClusterPathFaultLifecycleHistoryKey(requested.request, historyKey);
-    if (!db.write(crossClusterPathFaultLifecycleHistoryColumnFamily, historyKey, encoded, failure)) return false;
-    recorded = requested; return true;
-  }
-
-  bool advanceCrossClusterPathFaultLifecycle(
-      const ProdigyCrossClusterPathFaultGatewayLifecycleRecord& requested,
-      ProdigyCrossClusterPathFaultGatewayLifecycleRecord& recorded, bool& resumed, String *failure = nullptr)
-  {
-    recorded = {}; resumed = false;
-    G6OperationLock lock;
-    if (!lockG6Operations(lock, failure)) return false;
-    if (!prodigyCrossClusterPathFaultGatewayLifecycleRecordValid(requested) ||
-        requested.phase == ProdigyCrossClusterPathFaultGatewayLifecyclePhase::prepared) return false;
-    CrossClusterMasqueGatewayAuthority authority = {};
-    if (!loadCrossClusterMasqueGateway(requested.request.authority.pairUUID,
-            requested.request.authority.localMachineUUID, authority, failure)) return false;
-    String current = {}, expected = {}; auto currentCopy = authority, expectedCopy = requested.request.authority;
-    if (!BitseryEngine::serialize(current, currentCopy) || !BitseryEngine::serialize(expected, expectedCopy) || current != expected)
-    { if (failure) failure->assign("cross-cluster path-fault authority changed during lifecycle"_ctv); return false; }
-    ProdigyCrossClusterPathFaultGatewayLifecycleRecord prior = {};
-    if (!loadCrossClusterPathFaultLifecycle(requested.request, prior, failure) ||
-        !crossClusterPathFaultLifecycleImmutableEqual(prior, requested))
-    { if (failure && failure->empty()) failure->assign("cross-cluster path-fault lifecycle immutable identity changed"_ctv); return false; }
-    if (crossClusterPathFaultLifecycleEqual(prior, requested)) { recorded = prior; resumed = true; return true; }
-    const bool transition =
-        (prior.phase == ProdigyCrossClusterPathFaultGatewayLifecyclePhase::prepared &&
-         requested.phase == ProdigyCrossClusterPathFaultGatewayLifecyclePhase::suspended) ||
-        ((prior.phase == ProdigyCrossClusterPathFaultGatewayLifecyclePhase::suspended ||
-          prior.phase == ProdigyCrossClusterPathFaultGatewayLifecyclePhase::restoreNeeded) &&
-         requested.phase == ProdigyCrossClusterPathFaultGatewayLifecyclePhase::restored) ||
-        (prior.phase == ProdigyCrossClusterPathFaultGatewayLifecyclePhase::suspended &&
-         requested.phase == ProdigyCrossClusterPathFaultGatewayLifecyclePhase::restoreNeeded);
-    if (!transition) { if (failure) failure->assign("cross-cluster path-fault lifecycle transition is invalid"_ctv); return false; }
-    String key = {}, encoded = {}; crossClusterPathFaultLifecycleScopeKey(requested.request.scope, key);
-    auto copy = requested; BitseryEngine::serialize(encoded, copy);
-    if (!db.write(crossClusterPathFaultLifecyclesColumnFamily, key, encoded, failure)) return false;
-    String historyKey = {}; crossClusterPathFaultLifecycleHistoryKey(requested.request, historyKey);
-    if (!db.write(crossClusterPathFaultLifecycleHistoryColumnFamily, historyKey, encoded, failure)) return false;
-    recorded = requested; return true;
-  }
 };

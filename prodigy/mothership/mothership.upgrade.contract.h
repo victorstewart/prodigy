@@ -20,7 +20,9 @@ enum class MothershipUpgradePath : uint8_t {
   reject,
   sameLogicalRollout,
   logicalClusterRelocation,
-  separateClusterMigration,
+  // Position 3 carried the retired cross-cluster bridge migration. It is
+  // never selected; stored admissions keep its numeric slot.
+  retiredSeparateClusterMigration,
   sameLogicalCohortRecovery,
 };
 
@@ -647,23 +649,9 @@ static inline MothershipUpgradePlan mothershipPlanUpgrade(const MothershipUpgrad
   }
   if (input.requestSeparateCluster)
   {
-    if (contract.disposition != MothershipUpgradeDisposition::newClusterRequired || input.sourceClusterUUID == input.targetClusterUUID)
-    {
-      mothershipUpgradeReject(plan, "separate cluster request conflicts with declared identity mode"_ctv);
-      return plan;
-    }
-    if (!mothershipUpgradeWorkloadsValid(input, true))
-    {
-      mothershipUpgradeReject(plan, "workload bridge or fencing evidence is incomplete"_ctv);
-      return plan;
-    }
-    plan.path = MothershipUpgradePath::separateClusterMigration;
-    plan.eligible = true;
-    plan.requiredPreconditions.push_back("authenticated application bridge and fencing receipts"_ctv);
-    mothershipUpgradeReceipt(plan, "targetReserved"_ctv);
-    mothershipUpgradeReceipt(plan, "bridgeReady"_ctv);
-    mothershipUpgradeReceipt(plan, "trafficShifted"_ctv);
-    plan.firstStopGate = "bridge readiness and workload fencing"_ctv;
+    // Main is single-cluster: an upgrade never bridges workloads into a
+    // second cluster.
+    mothershipUpgradeReject(plan, "separate-cluster migration is retired"_ctv);
     return plan;
   }
   if ((contract.disposition != MothershipUpgradeDisposition::sameClusterRollout &&

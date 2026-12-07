@@ -525,7 +525,7 @@ int main(void)
   separate.compatibility.dataPlane = MothershipUpgradeCompatibilityState::incompatible;
   input = validInput(); input.requestSeparateCluster = true; input.targetClusterUUID = 18; input.workloads[0].bridgeProtocolAvailable = true;
   plan = mothershipPlanUpgrade(separate, input);
-  suite.expect(plan.eligible && plan.path == MothershipUpgradePath::separateClusterMigration, "select_breaking_separate_cluster_bridge");
+  suite.expect(!plan.eligible && plan.path == MothershipUpgradePath::reject, "reject_retired_separate_cluster_bridge");
   input.workloads[0].stateful = true; input.workloads[0].fencingAvailable = false;
   suite.expect(!mothershipPlanUpgrade(separate, input).eligible, "reject_stateful_bridge_without_fencing");
   return suite.failed == 0 ? 0 : 1;

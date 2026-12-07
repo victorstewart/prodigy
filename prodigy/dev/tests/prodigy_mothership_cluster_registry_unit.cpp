@@ -50,23 +50,7 @@ static String recoveryDigest(char byte)
   return result;
 }
 
-static MothershipProdigyCluster crossClusterFixtureCluster(const String& name, uint128_t uuid)
-{
-  MothershipProdigyCluster cluster = {};
-  cluster.name = name; cluster.clusterUUID = uuid;
-  cluster.deploymentMode = MothershipClusterDeploymentMode::test;
-  cluster.architecture = nametagCurrentBuildMachineArchitecture();
-  cluster.test.specified = true;
-  mothershipDeriveTestClusterWorkspaceRoot(uuid, cluster.test.workspaceRoot);
-  cluster.test.machineCount = 1; cluster.test.enableFakeIpv4Boundary = false;
-  cluster.nBrains = 1; cluster.includeLocalMachine = false; cluster.topology.version = 1;
-  ClusterMachine machine = {}; machine.uuid = uuid + 0x10000; machine.isBrain = true;
-  machine.kind = MachineConfig::MachineKind::vm; machine.backing = ClusterMachineBacking::owned;
-  machine.lifetime = MachineLifetime::owned; cluster.topology.machines.push_back(machine);
-  return cluster;
-}
-
-static MothershipLocalAuthorityRecoveryCohortRequest planBoundRecoveryFixture(uint32_t gatewaysPerMember)
+static MothershipLocalAuthorityRecoveryCohortRequest planBoundRecoveryFixture(void)
 {
   MothershipLocalAuthorityRecoveryCohortRequest request = {};
   request.protocolVersion = MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimePlanBoundUpgradeVersion;
@@ -83,7 +67,7 @@ static MothershipLocalAuthorityRecoveryCohortRequest planBoundRecoveryFixture(ui
     MothershipLocalRecoveryRuntimeMember member = {};
     member.machineUUID = machines[index]; member.linuxMachineID.assign(linuxIDs[index]);
     member.beforeBootID = "00000000-0000-4000-8000-000000000001"_ctv;
-    member.runtimeRoot = "/root/prodigy"_ctv; member.gatewayInventory = "sealed-gateway-inventory"_ctv;
+    member.runtimeRoot = "/root/prodigy"_ctv;
     member.installRequired = true; request.runtime.members.push_back(std::move(member));
   }
   request.runtime.upgradeOperationUUID = 0x701; request.runtime.admissionSHA256 = recoveryDigest('b');
@@ -114,29 +98,6 @@ static MothershipLocalAuthorityRecoveryCohortRequest planBoundRecoveryFixture(ui
     request.planBindings.push_back(std::move(binding));
   }
   identity.activeDeploymentCount = identity.workloads.size();
-  for (uint32_t pair = 1; pair <= gatewaysPerMember; ++pair) for (uint32_t index = 0; index < 3; ++index) {
-    CrossClusterMasqueGatewayAuthority gateway = {};
-    gateway.pairUUID = pair; gateway.pairOperationUUID = 0x800 + pair;
-    gateway.localClusterUUID = request.clusterUUID; gateway.peerClusterUUID = 0x900 + pair;
-    gateway.localMachineUUID = machines[index]; gateway.peerMachineUUID = 0xa00 + pair * 10 + index;
-    gateway.localDatacenterFragment = 1; gateway.peerDatacenterFragment = uint8_t(pair + 1);
-    gateway.localSitePrefix = prodigyContainerDatacenterSitePrefix(1);
-    gateway.peerSitePrefix = prodigyContainerDatacenterSitePrefix(uint8_t(pair + 1));
-    gateway.artifactSHA256 = recoveryDigest('a'); gateway.artifactBytes = 4260945;
-    gateway.listenerPublicUDPEndpoint.is6 = true; gateway.listenerPublicUDPEndpoint.v6[0] = 0x20;
-    gateway.listenerPublicUDPPort = 4433; gateway.localIdentitySHA256 = recoveryDigest('b');
-    gateway.peerIdentitySHA256 = recoveryDigest('c'); gateway.peerTrustSHA256 = recoveryDigest('d');
-    gateway.generation = gateway.keyGeneration = gateway.pairAuthorityGeneration = 1;
-    gateway.gatewaySlot = index; gateway.tunnelSlot = index;
-    []<typename Authority>(Authority& value, uint32_t pairIndex) {
-      if constexpr (requires { value.runtimeFragment; })
-        value.runtimeFragment = pairIndex == 1 ? prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst :
-                                                prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond;
-    }(gateway, pair);
-    (void)prodigyDeriveCrossClusterMasquePrivateBGPTuple(gateway);
-    gateway.privateSessionCredentialSHA256 = recoveryDigest('e');
-    request.runtime.gateways.push_back(std::move(gateway));
-  }
   return request;
 }
 
@@ -178,20 +139,17 @@ static ClusterStatusReport planBoundRecoveryReport(const MothershipLocalAuthorit
 static void testPlanBoundRecoveryRegressions(TestSuite& suite, const String& directory)
 {
   String failure = {};
-  auto request = planBoundRecoveryFixture(1);
+  auto request = planBoundRecoveryFixture();
   suite.expect(mothershipLocalAuthorityRecoveryCohortRequestValid(request, &failure),
-               "plan_bound_recovery_accepts_three_active_gateways");
-  auto sixGateways = planBoundRecoveryFixture(2);
-  suite.expect(mothershipLocalAuthorityRecoveryCohortRequestValid(sixGateways, &failure),
-               "plan_bound_recovery_accepts_six_active_gateways");
+               "plan_bound_recovery_accepts_exact_cohort");
   String bytes = {}; MothershipLocalAuthorityRecoveryCohortRequest decoded = {};
   suite.expect(BitseryEngine::serialize(bytes, request) && BitseryEngine::deserializeSafe(bytes, decoded) &&
                    mothershipLocalAuthorityRecoveryCohortRequestValid(decoded, &failure) &&
                    decoded.planBindings.size() == request.planBindings.size(),
                "plan_bound_recovery_v5_round_trip");
 
-  auto v3 = sixGateways; v3.protocolVersion = MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimeUpgradeVersion;
-  auto v4 = sixGateways; v4.protocolVersion = MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimeSupersedingUpgradeVersion;
+  auto v3 = request; v3.protocolVersion = MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimeUpgradeVersion;
+  auto v4 = request; v4.protocolVersion = MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimeSupersedingUpgradeVersion;
   v3.admittedRuntime.workloads[0].shardGroups = 1;
   v3.admittedRuntime.workloads[0].target = v3.admittedRuntime.workloads[0].targetBase = 1;
   v4.admittedRuntime.workloads[0].shardGroups = 1;
@@ -202,17 +160,6 @@ static void testPlanBoundRecoveryRegressions(TestSuite& suite, const String& dir
   suite.expect(mothershipLocalAuthorityRecoveryCohortRequestValid(v3, &failure) &&
                    mothershipLocalAuthorityRecoveryCohortRequestValid(v4, &failure) && v3Before == v3After,
                "plan_bound_recovery_v3_v4_records_remain_valid_and_byte_stable");
-  auto v5Codec = request;
-  String v5Before = {}, v5After = {};
-  MothershipLocalRecoveryGatewayProvenance ignoredV5Proof = {};
-  ignoredV5Proof.artifactSHA256 = v5Codec.runtime.gateways[0].artifactSHA256;
-  ignoredV5Proof.artifactBytes = v5Codec.runtime.gateways[0].artifactBytes;
-  ignoredV5Proof.executableSHA256 = recoveryDigest('d'); ignoredV5Proof.executableBytes = 1;
-  ignoredV5Proof.provenanceSHA256 = recoveryDigest('e');
-  BitseryEngine::serialize(v5Before, v5Codec); v5Codec.gatewayProvenance.push_back(std::move(ignoredV5Proof));
-  BitseryEngine::serialize(v5After, v5Codec);
-  suite.expect(v5Before == v5After && !mothershipLocalAuthorityRecoveryCohortRequestValid(v5Codec, &failure),
-               "plan_bound_recovery_v5_codec_ignores_and_validator_rejects_v6_proof_tail");
 
   auto source = planBoundRecoveryReport(request, false);
   suite.expect(mothershipLocalAdmittedRuntimeUpgradeRecoverySourceReportValid(request, source),
@@ -249,10 +196,6 @@ static void testPlanBoundRecoveryRegressions(TestSuite& suite, const String& dir
     auto changed = request; mutation(changed);
     suite.expect(!mothershipLocalAuthorityRecoveryCohortRequestValid(changed, &failure), name);
   };
-  rejects("plan_bound_recovery_rejects_missing_member_gateway", [](auto& value) { value.runtime.gateways.pop_back(); });
-  rejects("plan_bound_recovery_rejects_foreign_gateway", [](auto& value) { ++value.runtime.gateways[0].localClusterUUID; });
-  rejects("plan_bound_recovery_rejects_withdrawn_gateway", [](auto& value) { value.runtime.gateways[0].state = CrossClusterMasqueGatewayState::withdrawn; });
-  rejects("plan_bound_recovery_rejects_duplicate_gateway", [](auto& value) { value.runtime.gateways.push_back(value.runtime.gateways[0]); });
   rejects("plan_bound_recovery_rejects_mutated_binding_key", [](auto& value) { ++value.planBindings[0].deploymentID; });
   rejects("plan_bound_recovery_rejects_missing_binding", [](auto& value) { value.planBindings.pop_back(); });
   rejects("plan_bound_recovery_rejects_binding_authority_mismatch", [](auto& value) { ++value.planBindings[0].authorityGeneration; });
@@ -282,16 +225,14 @@ static void testPlanBoundRecoveryRegressions(TestSuite& suite, const String& dir
     if (!valid) std::fprintf(stderr, "cohort admission fixture: %s\n", failure.c_str());
     return valid;
   };
-  auto historic = planBoundRecoveryFixture(2);
+  auto historic = planBoundRecoveryFixture();
   historic.protocolVersion = MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimeUpgradeVersion;
   historic.planBindings.clear(); historic.clusterUUID = 0x361055822e4c660aULL;
   historic.operationUUID = 0x771; historic.runtime.upgradeOperationUUID = 0x772;
   historic.admittedRuntime.workloads[0].shardGroups = historic.admittedRuntime.workloads[0].target =
       historic.admittedRuntime.workloads[0].targetBase = 1;
-  for (auto& gateway : historic.runtime.gateways) {
-    gateway.localClusterUUID = historic.clusterUUID;
-    gateway.protocolVersion = 0; // A payload format unsupported by the current validator.
-  }
+  // An envelope-valid cohort whose runtime intent the current validator rejects.
+  historic.runtime.members[0].runtimeRoot = "/srv/prodigy"_ctv;
   auto rawRecord = [&](const MothershipLocalAuthorityRecoveryCohortRequest& cohort) {
     MothershipLocalAuthorityRecoveryCohortRecord record = {};
     record.protocolVersion = cohort.protocolVersion; record.request = cohort;
@@ -321,11 +262,6 @@ static void testPlanBoundRecoveryRegressions(TestSuite& suite, const String& dir
                "plan_bound_v6_predecessor_is_a_valid_released_record");
   auto successor = request;
   successor.protocolVersion = 6; // New wire version: plan-bound released-cohort successor.
-  MothershipLocalRecoveryGatewayProvenance gatewayProof = {};
-  gatewayProof.artifactSHA256 = successor.runtime.gateways[0].artifactSHA256;
-  gatewayProof.artifactBytes = successor.runtime.gateways[0].artifactBytes;
-  gatewayProof.executableSHA256 = recoveryDigest('d'); gatewayProof.executableBytes = 6459296;
-  gatewayProof.provenanceSHA256 = recoveryDigest('e'); successor.gatewayProvenance.push_back(std::move(gatewayProof));
   successor.operationUUID = 0x991; successor.runtime.upgradeOperationUUID = 0x992;
   successor.runtime.predecessorRecoveryUUID = request.operationUUID;
   successor.runtime.predecessorRecoverySHA256 = predecessorSHA;
@@ -366,15 +302,6 @@ static void testPlanBoundRecoveryRegressions(TestSuite& suite, const String& dir
   auto unknownV7 = successor; unknownV7.protocolVersion = 7;
   suite.expect(!mothershipLocalAuthorityRecoveryCohortRequestValid(unknownV7, &failure),
                "plan_bound_v6_rejects_unknown_protocol_seven");
-  auto missingGatewayProof = successor; missingGatewayProof.gatewayProvenance.clear();
-  suite.expect(!mothershipLocalAuthorityRecoveryCohortRequestValid(missingGatewayProof, &failure),
-               "plan_bound_v6_rejects_missing_gateway_provenance");
-  auto duplicateGatewayProof = successor; duplicateGatewayProof.gatewayProvenance.push_back(duplicateGatewayProof.gatewayProvenance[0]);
-  suite.expect(!mothershipLocalAuthorityRecoveryCohortRequestValid(duplicateGatewayProof, &failure),
-               "plan_bound_v6_rejects_duplicate_gateway_provenance");
-  auto wrongGatewayProof = successor; wrongGatewayProof.gatewayProvenance[0].artifactSHA256 = recoveryDigest('f');
-  suite.expect(!mothershipLocalAuthorityRecoveryCohortRequestValid(wrongGatewayProof, &failure),
-               "plan_bound_v6_rejects_wrong_gateway_provenance_artifact");
   auto rejectV6 = [&](const char *name, auto mutation) { auto changed = successor; mutation(changed); suite.expect(
       !mothershipLocalReleasedRuntimeRecoveryCanBeSuperseded(predecessor, predecessorSHA, changed, &failure), name); };
   rejectV6("plan_bound_v6_rejects_plan_drift", [](auto& value) { value.planBindings[0].canonicalPlanSHA256 = recoveryDigest('f'); });
@@ -705,421 +632,7 @@ static void assignFixtureBootstrapSSHKeyPackage(MothershipProdigyCluster& cluste
   }
 }
 
-static void testTruthRegistry(TestSuite& suite, const String& directory)
-{
-  MothershipGlobalSingleWriterGroup state{};
-  auto& group = state.group;
-  group.genesisMemberIDs = {1, 2, 3};
-  group.highestAllocatedMemberID = 3;
-  group.membershipUUID = 71;
-  group.operationUUID = 72;
-  group.deploymentID = (uint64_t(10) << 48) | 8;
-  group.localClusterUUID = 73;
-  group.generation = group.expectedCommittedConfigIndex = 1;
-  state.graceMs = 5000;
-  state.sites = {73, 74};
-  for (int32_t id : group.genesisMemberIDs) {
-    GlobalSingleWriterMember member{};
-    member.memberID = id;
-    member.clusterUUID = id == 2 ? 74 : 73;
-    member.containerUUID = 100 + id;
-    member.privateIPv6 = IPAddress(uint128_t(id));
-    group.members.push_back(member);
-  }
-  String path, failure;
-  path.snprintf<"{}/truth"_ctv>(directory);
-  suite.expect(prodigyGlobalSingleWriterCommittedConfigDigest(group.membershipUUID, group.deploymentID, 1,
-      group.members, group.expectedCommittedConfigSHA256), "Truth genesis digest");
-  MothershipGlobalSingleWriterGrant grant{};
-  grant.membershipUUID = group.membershipUUID;
-  grant.operationUUID = group.operationUUID;
-  grant.deploymentID = group.deploymentID;
-  grant.localClusterUUID = group.localClusterUUID;
-  grant.memberID = group.members.front().memberID;
-  grant.containerUUID = group.members.front().containerUUID;
-  grant.bootNonce = 75;
-  {
-    MothershipClusterRegistry registry(path);
-    // A global writer group spanning sites is now an explicitly opt-in
-    // cross-cluster operation.  The registry, not its group payload, owns
-    // those opt-ins.
-    for (uint128_t uuid : {uint128_t(73), uint128_t(74)})
-    {
-      String name = {};
-      name.assign(uuid == 73 ? "truth-a" : "truth-b");
-      MothershipProdigyCluster cluster = crossClusterFixtureCluster(name, uuid);
-      MothershipProdigyCluster stored = {}; bool resumed = false;
-      suite.expect(registry.createCluster(cluster, &stored, &failure) &&
-          registry.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled,
-              stored, resumed, &failure), "Truth global writer site explicitly enables cross-cluster mode");
-    }
-    suite.expect(registry.saveGlobalSingleWriterGroup(0, state, &failure) && state.revision == 1, "Truth durable genesis");
-    auto independent = state;
-    independent.group.membershipUUID = 171; independent.group.operationUUID = 172;
-    independent.group.deploymentID = (uint64_t(42) << 48) | 8;
-    independent.revision = 0;
-    auto colliding = independent;
-    suite.expect(prodigyGlobalSingleWriterCommittedConfigDigest(colliding.group.membershipUUID,
-        colliding.group.deploymentID,1,colliding.group.members,colliding.group.expectedCommittedConfigSHA256) &&
-        !registry.saveGlobalSingleWriterGroup(0,colliding,&failure),
-        "global registry rejects cross-group incarnation and address reuse before either deployment launches");
-    for (auto& member : independent.group.members) {
-      member.containerUUID += 1000;
-      member.privateIPv6 = IPAddress(uint128_t(1000+member.memberID));
-    }
-    colliding = independent; colliding.group.members.front().privateIPv6 = state.group.members.front().privateIPv6;
-    suite.expect(prodigyGlobalSingleWriterCommittedConfigDigest(colliding.group.membershipUUID,
-        colliding.group.deploymentID,1,colliding.group.members,colliding.group.expectedCommittedConfigSHA256) &&
-        !registry.saveGlobalSingleWriterGroup(0,colliding,&failure), "global registry rejects distinct identities sharing a reserved endpoint");
-    suite.expect(prodigyGlobalSingleWriterCommittedConfigDigest(independent.group.membershipUUID,
-        independent.group.deploymentID,1,independent.group.members,independent.group.expectedCommittedConfigSHA256) &&
-        registry.saveGlobalSingleWriterGroup(0,independent,&failure), "app42 admits an independent global group beside Truth");
-    MothershipGlobalSingleWriterGroup found;
-    Vector<MothershipGlobalSingleWriterGroup> all;
-    suite.expect(registry.listGlobalSingleWriterGroups(all,&failure) && all.size()==2 &&
-        registry.findGlobalSingleWriterGroupForDeployment(independent.group.deploymentID,found,&failure) &&
-        found.group.membershipUUID == independent.group.membershipUUID,
-        "global registry finds the exact deployment among two independent groups");
-    auto duplicate = independent; ++duplicate.group.membershipUUID; duplicate.revision=0;
-    suite.expect(prodigyGlobalSingleWriterCommittedConfigDigest(duplicate.group.membershipUUID,
-        duplicate.group.deploymentID,1,duplicate.group.members,duplicate.group.expectedCommittedConfigSHA256) &&
-        !registry.saveGlobalSingleWriterGroup(0,duplicate,&failure), "global registry rejects two groups for one deployment");
-    DeploymentPlan plan;
-    plan.config.applicationID=42; plan.config.versionID=8; plan.config.type=ApplicationType::stateful;
-    plan.isStateful=true; plan.stateful.neverShard=true; plan.stateful.writerMode = StatefulWriterMode::globalSingleWriter;
-    plan.stateful.clientPrefix=prodigyRuntimeStatefulServicePrefix(42,9);
-    plan.stateful.siblingPrefix=prodigyRuntimeStatefulServicePrefix(42,11);
-    plan.stateful.cousinPrefix=prodigyRuntimeStatefulServicePrefix(42,12);
-    plan.stateful.seedingPrefix=prodigyRuntimeStatefulServicePrefix(42,13);
-    plan.stateful.shardingPrefix=prodigyRuntimeStatefulServicePrefix(42,14);
-    suite.expect(mothershipGlobalSingleWriterDeploymentMatches(independent,plan,73) &&
-        !mothershipGlobalSingleWriterDeploymentMatches(state,plan,73) &&
-        !mothershipGlobalSingleWriterDeploymentMatches(independent,plan,99),
-        "global plan admission binds the exact group deployment and selected site");
-    plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-    suite.expect(!mothershipGlobalSingleWriterDeploymentMatches(independent,plan,73),
-        "configured global group cannot reinterpret an opted-out local plan");
-    auto v1 = state;
-    v1.version = 1;
-    v1.retiredBindings.clear();
-    String v1Bytes;
-    MothershipGlobalSingleWriterGroup v1Recovered = {};
-    suite.expect(BitseryEngine::serialize(v1Bytes, v1) && BitseryEngine::deserializeSafe(v1Bytes, v1Recovered) &&
-        v1Recovered.version == 1 && v1Recovered.retiredBindings.empty() &&
-        v1Recovered.group.members.size() == v1.group.members.size() &&
-        v1Recovered.group.members.front().containerUUID == v1.group.members.front().containerUUID,
-        "Truth v1 group codec has no retired-binding history");
-    auto unretiredBinding = state;
-    unretiredBinding.retiredBindings.push_back(state.group.members.front());
-    suite.expect(!mothershipGlobalSingleWriterGroupValid(unretiredBinding),
-        "Truth rejects retired binding absent from retired member IDs");
-    auto replacement = state;
-    const auto oldRemote = group.members[1];
-    replacement.retiredBindings.push_back(oldRemote);
-    replacement.incoming = oldRemote;
-    replacement.incoming.memberID = 5;
-    replacement.incoming.containerUUID = 105;
-    replacement.incoming.privateIPv6 = IPAddress(uint128_t(5));
-    replacement.incoming.clusterUUID = group.localClusterUUID;
-    replacement.outgoing = oldRemote;
-    replacement.cleanup = true;
-    replacement.version = 2;
-    replacement.group.highestAllocatedMemberID = 5;
-    replacement.group.members = {group.members[0], group.members[2], replacement.incoming};
-    replacement.group.retiredMemberIDs = {oldRemote.memberID};
-    replacement.group.generation = 3;
-    replacement.group.expectedCommittedConfigIndex = 4;
-    String replacementBytes;
-    MothershipGlobalSingleWriterGroup restored = {};
-    suite.expect(prodigyGlobalSingleWriterCommittedConfigDigest(group.membershipUUID, group.deploymentID, 4,
-        replacement.group.members, replacement.group.expectedCommittedConfigSHA256) && mothershipGlobalSingleWriterGroupValid(replacement) &&
-        BitseryEngine::serialize(replacementBytes, replacement) &&
-        BitseryEngine::deserializeSafe(replacementBytes, restored) && mothershipGlobalSingleWriterGroupValid(restored) &&
-        restored.retiredBindings.size() == 1 && restored.retiredBindings[0].containerUUID == oldRemote.containerUUID &&
-        restored.retiredBindings[0].privateIPv6.equals(oldRemote.privateIPv6),
-        "Truth restores the retired remote identity and endpoint from its v2 registry record");
-    suite.expect(restored.cleanup && restored.pendingRetirementIDs.empty() &&
-        mothershipGlobalSingleWriterDeferRetirement(restored,restored.outgoing) && restored.version == 3 &&
-        !restored.cleanup && !restored.outgoing.memberID && !restored.incoming.memberID &&
-        restored.pendingRetirementIDs == Vector<int32_t>{oldRemote.memberID} && mothershipGlobalSingleWriterGroupValid(restored),
-        "Truth migrates v2 cleanup without retaining a completed replacement as pending membership");
-    auto v1Cleanup = replacement;
-    v1Cleanup.version = 1; v1Cleanup.retiredBindings.clear();
-    String v1CleanupBytes;
-    MothershipGlobalSingleWriterGroup v1CleanupRecovered;
-    suite.expect(BitseryEngine::serialize(v1CleanupBytes,v1Cleanup) &&
-        BitseryEngine::deserializeSafe(v1CleanupBytes,v1CleanupRecovered) &&
-        mothershipGlobalSingleWriterDeferRetirement(v1CleanupRecovered,v1CleanupRecovered.outgoing) &&
-        mothershipGlobalSingleWriterGroupValid(v1CleanupRecovered) &&
-        v1CleanupRecovered.retiredBindings.front().containerUUID == oldRemote.containerUUID,
-        "Truth migrates v1 cleanup and recovers its exact binding from the legacy slot");
-    bool cleanupChanged = true;
-    unsigned attempted = 0;
-    suite.expect(mothershipGlobalSingleWriterRetryRetirements(restored,restored.group.members,[&](const auto& retired) {
-          ++attempted;
-          return retired.clusterUUID != oldRemote.clusterUUID;
-        },cleanupChanged) && attempted == 1 && !cleanupChanged &&
-        restored.pendingRetirementIDs == Vector<int32_t>{oldRemote.memberID},
-        "Truth unavailable retired site preserves its obligation without vetoing reconciliation");
-    std::vector<ProdigyGlobalSingleWriterPlacement::Voter> currentVoters;
-    for (const auto& member : restored.group.members)
-      currentVoters.push_back({member.memberID,member.clusterUUID,member.memberID != 5,member.memberID == 5 ? 100u : 0u});
-    const auto second = ProdigyGlobalSingleWriterPlacement::next(currentVoters,{group.localClusterUUID},4,
-        restored.group.highestAllocatedMemberID,200,10);
-    suite.expect(second.action == ProdigyGlobalSingleWriterPlacement::Action::addLearner && second.replacement.oldID == 5 &&
-        second.replacement.newID == 6 && second.replacement.target == group.localClusterUUID &&
-        !restored.outgoing.memberID && !restored.incoming.memberID,
-        "Truth can repair a later voter loss while the first retired site is still offline");
-    const auto oldLocal = restored.group.members.back();
-    auto freshLocal = oldLocal;
-    freshLocal.memberID = 6; freshLocal.containerUUID = 106; freshLocal.privateIPv6 = IPAddress(uint128_t(6));
-    restored.group.members.back() = freshLocal;
-    restored.group.highestAllocatedMemberID = 6;
-    restored.group.retiredMemberIDs.push_back(oldLocal.memberID);
-    restored.group.generation = 4; restored.group.expectedCommittedConfigIndex = 7;
-    suite.expect(prodigyGlobalSingleWriterCommittedConfigDigest(group.membershipUUID,group.deploymentID,7,
-        restored.group.members,restored.group.expectedCommittedConfigSHA256) &&
-        mothershipGlobalSingleWriterDeferRetirement(restored,oldLocal) && mothershipGlobalSingleWriterGroupValid(restored),
-        "Truth retains both exact physical retirements after a second committed replacement");
-    String deferredBytes;
-    MothershipGlobalSingleWriterGroup deferred;
-    suite.expect(BitseryEngine::serialize(deferredBytes,restored) && BitseryEngine::deserializeSafe(deferredBytes,deferred) &&
-        mothershipGlobalSingleWriterGroupValid(deferred) && deferred.pendingRetirementIDs == Vector<int32_t>({2,5}) &&
-        deferred.retiredBindings.front().containerUUID == oldRemote.containerUUID &&
-        deferred.retiredBindings.back().containerUUID == oldLocal.containerUUID,
-        "Truth v3 restart preserves all exact deferred physical retirements");
-    suite.expect(mothershipGlobalSingleWriterRetryRetirements(deferred,deferred.group.members,[&](const auto& retired) {
-          return retired.memberID == oldLocal.memberID;
-        },cleanupChanged) && cleanupChanged && deferred.pendingRetirementIDs == Vector<int32_t>{2} &&
-        deferred.retiredBindings.size() == 2,
-        "Truth removes only terminally destroyed cleanup while retaining route tombstones");
-    auto unsafeCommitted = deferred.group.members;
-    unsafeCommitted.push_back(oldRemote);
-    attempted = 0;
-    suite.expect(!mothershipGlobalSingleWriterRetryRetirements(deferred,unsafeCommitted,[&](const auto&) {
-          ++attempted; return true;
-        },cleanupChanged) && attempted == 0 && deferred.pendingRetirementIDs == Vector<int32_t>{2},
-        "Truth never physically retires a member present in the committed configuration");
-    auto wrongRetired = oldRemote; ++wrongRetired.containerUUID;
-    suite.expect(!mothershipGlobalSingleWriterDeferRetirement(deferred,wrongRetired),
-        "Truth cannot replace the exact binding of an outstanding retirement");
-    auto wrong = grant;
-    ++wrong.operationUUID;
-    suite.expect(!registry.recordGlobalSingleWriterGrantBeforeDispatch(wrong, &failure), "Truth rejects mismatched first grant");
-    suite.expect(registry.recordGlobalSingleWriterGrantBeforeDispatch(grant, &failure), "Truth persists exact grant before send");
-  }
-  {
-    MothershipClusterRegistry reopened(path);
-    MothershipGlobalSingleWriterGroup recovered;
-    suite.expect(reopened.loadGlobalSingleWriterGroup(group.membershipUUID,recovered, &failure) && recovered.revision == 1 &&
-        recovered.group.members.size() == 3 && recovered.sites == state.sites, "Truth 2+1 group survives reopen");
-    suite.expect(reopened.recordGlobalSingleWriterGrantBeforeDispatch(grant, &failure), "Truth exact grant retry after reopen");
-    ++grant.bootNonce;
-    suite.expect(!reopened.recordGlobalSingleWriterGrantBeforeDispatch(grant, &failure), "Truth consumed grant fences empty replacement disk");
-    suite.expect(reopened.saveGlobalSingleWriterGroup(1, recovered, &failure) && !reopened.saveGlobalSingleWriterGroup(1, state, &failure),
-        "Truth stale registry writer rejected");
-    MothershipApplicationPlacement placement;
-    bool resumed = false;
-    suite.expect(!reopened.admitApplicationPlacement(10, group.localClusterUUID, group.expectedCommittedConfigSHA256,
-        placement, resumed, &failure), "Truth global group fences legacy singleton");
-  }
-  {
-    // Registry keys are text: hex group identity and decimal member, never
-    // the raw integer bytes the `{}` placeholder would copy.
-    TidesDB database(path);
-    String groupKey = {}, grantKey = {}, bytes = {}, reason = {};
-    groupKey.snprintf<"global-single-writer/group/{itoh}"_ctv>(group.membershipUUID);
-    grantKey.snprintf<"truth/grant/{itoh}/{itoa}"_ctv>(grant.membershipUUID, uint32_t(grant.memberID));
-    bool textKeys = database.read("application_placements"_ctv, groupKey, bytes, &reason) &&
-        database.read("application_placements"_ctv, grantKey, bytes, &reason);
-    for (uint64_t i = 0; i < groupKey.size(); ++i) textKeys = textKeys && groupKey.data()[i] >= 0x20 && groupKey.data()[i] < 0x7f;
-    for (uint64_t i = 0; i < grantKey.size(); ++i) textKeys = textKeys && grantKey.data()[i] >= 0x20 && grantKey.data()[i] < 0x7f;
-    suite.expect(textKeys, "Truth group and grant registry keys are printable hex and decimal text");
-  }
-  path.snprintf<"{}/truth-legacy"_ctv>(directory);
-  MothershipClusterRegistry legacy(path);
-  MothershipApplicationPlacement placement;
-  bool resumed = false;
-  suite.expect(legacy.admitApplicationPlacement(10, group.localClusterUUID, group.expectedCommittedConfigSHA256,
-      placement, resumed, &failure) && !legacy.saveGlobalSingleWriterGroup(0, state, &failure), "Truth legacy singleton fences new group");
-}
-
-static void testGlobalSingleWriterCompatibility(TestSuite& suite, const String& directory)
-{
-  ProdigyGlobalSingleWriterControl v1 = {};
-  v1.membershipUUID = 1; v1.operationUUID = 2; v1.localClusterUUID = 3; v1.containerUUID = 4;
-  v1.deploymentID = (uint64_t(42) << 48) | 1; v1.memberID = 1;
-  suite.expect(prodigyGlobalSingleWriterControlRequestValid(v1),
-      "global control keeps existing v1 inspection valid");
-  auto receipt = v1;
-  receipt.protocolVersion = 2; receipt.action = GlobalSingleWriterControlAction::inspectReservation;
-  receipt.reservationTopic = 1; receipt.reservationRequestUUID = 5; receipt.minimumAppliedIndex = 7;
-  suite.expect(prodigyGlobalSingleWriterControlRequestValid(receipt),
-      "global receipt inspection requires explicit v2 envelope");
-  receipt.protocolVersion = 1;
-  suite.expect(!prodigyGlobalSingleWriterControlRequestValid(receipt),
-      "global receipt inspection cannot reflect through a v1 envelope");
-
-  ClusterStatusReport report; MachineStatusReport master;
-  master.currentMaster=master.isBrain=master.controlPlaneReachable=master.runtimeReady=true;
-  master.runningProdigyVersion="66"_ctv; report.machineReports.push_back(master);
-  suite.expect(!mothershipGlobalSingleWriterControlVersionSupported(report), "legacy master is rejected before global payload dispatch");
-  report.machineReports.front().runningProdigyVersion="67"_ctv;
-  suite.expect(mothershipGlobalSingleWriterControlVersionSupported(report), "global-capable authenticated current master passes");
-  report.machineReports.front().runningProdigyVersion="67junk"_ctv;
-  suite.expect(!mothershipGlobalSingleWriterControlVersionSupported(report), "malformed version cannot satisfy global capability fence");
-  report.machineReports.front().runningProdigyVersion="67"_ctv;
-  report.machineReports.push_back(report.machineReports.front());
-  suite.expect(!mothershipGlobalSingleWriterControlVersionSupported(report), "ambiguous current master fails global capability fence");
-
-  String original, migrated, failure; original.snprintf<"{}/truth"_ctv>(directory);
-  migrated.snprintf<"{}/truth-group-migration"_ctv>(directory);
-  MothershipGlobalSingleWriterGroup legacy;
-  { MothershipClusterRegistry registry(original);
-    suite.expect(registry.loadGlobalSingleWriterGroup(71,legacy,&failure),"read source for legacy group migration"); }
-  String bytes; suite.expect(BitseryEngine::serialize(bytes,legacy),"encode original singleton group bytes");
-  { TidesDB database(migrated);
-    suite.expect(database.write("application_placements"_ctv,"truth/global"_ctv,bytes,&failure),"write original singleton storage fixture"); }
-  { MothershipClusterRegistry registry(migrated); MothershipGlobalSingleWriterGroup recovered;
-    bool sitesEnabled = true;
-    for (uint128_t site : legacy.sites) {
-      String name = {}; name.snprintf<"migrated-global-{itoh}"_ctv>(site);
-      MothershipProdigyCluster cluster = crossClusterFixtureCluster(name, site);
-      MothershipProdigyCluster stored = {}; bool modeResumed = false;
-      sitesEnabled = sitesEnabled && registry.createCluster(cluster, &stored, &failure) &&
-          registry.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled,
-                                              stored, modeResumed, &failure);
-    }
-    suite.expect(sitesEnabled && registry.loadGlobalSingleWriterGroup(71,recovered,&failure) && recovered.revision==legacy.revision &&
-        registry.saveGlobalSingleWriterGroup(recovered.revision,recovered,&failure),"legacy singleton migrates to its typed group key on save"); }
-  { MothershipClusterRegistry registry(migrated); MothershipGlobalSingleWriterGroup recovered;
-    Vector<MothershipGlobalSingleWriterGroup> groups;
-    suite.expect(registry.loadGlobalSingleWriterGroup(71,recovered,&failure) && recovered.revision==legacy.revision+1 &&
-        registry.listGlobalSingleWriterGroups(groups,&failure) && groups.size()==1 && groups.front().revision==recovered.revision,
-        "typed migrated record shadows stale singleton after restart without duplicate groups"); }
-}
-
-static void testTruthPrivateRoutes(TestSuite& suite, const String& directory, uint16_t applicationID)
-{
-  const int64_t now = Time::now<TimeResolution::ms>();
-  Vector<GlobalSingleWriterMember> members;
-  for (int32_t id = 1; id <= 4; ++id) {
-    GlobalSingleWriterMember member;
-    member.memberID = id; member.clusterUUID = id == 1 ? 73 : 74; member.containerUUID = 100 + id;
-    member.privateIPv6 = IPAddress(uint128_t(id));
-    if (id == 4) member.role = GlobalSingleWriterMemberRole::learner;
-    members.push_back(member);
-  }
-  CousinRouteRecord seed;
-  seed.version = 3; seed.routeUUID = 501; seed.operationUUID = 601; seed.pairUUID = 701;
-  seed.logicalWorkloadUUID = 801; seed.logicalServiceUUID = 901;
-  seed.sourceClusterUUID = 73; seed.destinationClusterUUID = 74;
-  seed.sourceApplicationID = seed.destinationApplicationID = applicationID;
-  seed.sourceCousinServicePrefix = seed.destinationCousinServicePrefix = prodigyRuntimeStatefulServicePrefix(applicationID,11);
-  seed.slots.insert(0); seed.destinationPublicAddress = members[1].privateIPv6; seed.destinationTCPPort = 443;
-  seed.sourcePermissionUUID = 1001; seed.destinationPermissionUUID = 1002;
-  seed.transportProtocol = IPPROTO_TCP; seed.destinationCIDR = 128; seed.pathMTU = 1500;
-  seed.endpointKind = CousinRouteEndpointKind::privateContainer;
-  seed.generation = seed.keyEpoch = seed.rootGeneration = 1;
-  seed.issuedAtMs = now - 1; seed.expiresAtMs = now + 60'000;
-  const uint64_t deploymentID=(uint64_t(applicationID)<<48)|8;
-  suite.expect(globalSingleWriterSiblingRouteSlotZero(seed,deploymentID) &&
-      !globalSingleWriterSiblingRouteSlotZero(seed,(uint64_t(applicationID+1)<<48)|8),
-      "private global route selects the deployment application without Truth constants");
-  ProdigyLocalCousinServicePermission permission;
-  permission.localHalf=CousinRouteHalf::source;
-  permission.state=ProdigyLocalCousinServicePermissionState::active;
-  permission.localClusterUUID=seed.sourceClusterUUID; permission.peerClusterUUID=seed.destinationClusterUUID;
-  permission.localApplicationID=permission.peerApplicationID=applicationID;
-  permission.localDeploymentID=permission.peerDeploymentID=deploymentID;
-  permission.localCousinServicePrefix=seed.sourceCousinServicePrefix;
-  permission.peerCousinServicePrefix=seed.destinationCousinServicePrefix;
-  permission.authorizedService=MeshServices::constrainPrefixToGroup(permission.localCousinServicePrefix,0);
-  permission.purpose=ProdigyCousinServicePurpose::sibling; permission.destinationShardGroups=1; permission.slots.insert(0);
-  suite.expect(globalSingleWriterSiblingPermissionMatches(permission,seed,CousinRouteHalf::source,deploymentID),
-      "global sibling permission binds the application-owned admitted prefix");
-  ++permission.peerDeploymentID;
-  suite.expect(!globalSingleWriterSiblingPermissionMatches(permission,seed,CousinRouteHalf::source,deploymentID),
-      "global sibling permission rejects a different peer deployment");
-  auto second = seed; second.routeUUID++; second.operationUUID++; second.destinationPublicAddress = members[2].privateIPv6;
-  auto learner = seed; learner.routeUUID += 2; learner.operationUUID += 2; learner.destinationPublicAddress = members[3].privateIPv6;
-  auto voters = members; voters.pop_back();
-  suite.expect(!mothershipGlobalSingleWriterPrivateRoutesCoverMembers({seed},voters,73,74) &&
-      mothershipGlobalSingleWriterPrivateRoutesCoverMembers({seed,second},voters,73,74) &&
-      !mothershipGlobalSingleWriterPrivateRoutesCoverMembers({seed,second},members,73,74) &&
-      mothershipGlobalSingleWriterPrivateRoutesCoverMembers({seed,second,learner},members,73,74),
-      "Truth private routes cover both destination voters and the overlapping learner independently");
-  suite.expect(!mothershipGlobalSingleWriterPrivateRoutesCoverMembers({seed,seed,second},voters,73,74),
-      "Truth private member coverage rejects ambiguous endpoint owners");
-  String path, failure;
-  path.snprintf<"{}/global-private-routes-{itoa}"_ctv>(directory,applicationID);
-  auto enableFixtureCluster = [&](MothershipClusterRegistry& registry, uint128_t uuid) {
-    String name = {}; name.snprintf<"private-route-{itoh}"_ctv>(uuid);
-    MothershipProdigyCluster cluster = crossClusterFixtureCluster(name, uuid);
-    MothershipProdigyCluster stored = {}; bool resumed = false;
-    return registry.createCluster(cluster, &stored, &failure) &&
-        registry.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled,
-                                            stored, resumed, &failure);
-  };
-  auto record = [&](auto& registry,const auto& route) {
-    CousinRouteRecord saved; bool resumed = false;
-    return registry.recordCousinRoute(route,saved,resumed,&failure);
-  };
-  auto receipt = [&](auto& registry,const auto& route,CousinRouteHalf half) {
-    CousinRouteApplyReceipt value;
-    value.routeUUID = route.routeUUID; value.generation = route.generation;
-    value.localClusterUUID = half == CousinRouteHalf::source ? route.sourceClusterUUID : route.destinationClusterUUID;
-    value.localHalf = half; value.keyEpoch = route.keyEpoch; value.installedState = route.state;
-    value.localRuntimeRevision = route.generation;
-    CousinRouteApplyReceipt saved; bool resumed = false;
-    return cousinRouteAuthorizationDigest(route,value.authorizationSHA256) &&
-        registry.recordCousinRouteApplyReceipt(value,saved,resumed,&failure);
-  };
-  {
-    MothershipClusterRegistry registry(path);
-    suite.expect(enableFixtureCluster(registry, 73) && enableFixtureCluster(registry, 74),
-        "Truth private routes explicitly opt both clusters into intercluster work");
-    suite.expect(record(registry,seed) && record(registry,second) && record(registry,learner),
-        "Truth private member routes share the admitted permission contract without replacing a surviving endpoint");
-    auto duplicate = learner; duplicate.routeUUID++; duplicate.operationUUID++;
-    suite.expect(!record(registry,duplicate),"Truth retry cannot mint a second route owner for the learner endpoint");
-    suite.expect(receipt(registry,seed,CousinRouteHalf::source) && receipt(registry,seed,CousinRouteHalf::destination),
-        "Truth existing private endpoint has both ordinary durable route receipts");
-  }
-  MothershipClusterRegistry registry(path);
-  Vector<uint16_t> applications = {applicationID};
-  Vector<CousinRouteRecord> recovered;
-  suite.expect(registry.listNametagSeedSuccessorRouteCandidates(73,applications,now,recovered,&failure) && recovered.size() == 3 &&
-      mothershipGlobalSingleWriterPrivateRoutesCoverMembers(recovered,members,73,74),
-      "Truth restart discovers the durable learner route instead of allocating it again");
-  MothershipGlobalSingleWriterGroup group;
-  group.retiredBindings.push_back(members[1]);
-  auto current = members; current.erase(current.begin()+1);
-  suite.expect(!mothershipGlobalSingleWriterPrivateRouteRetirementRequired(group,{members[0]},seed,false) &&
-      mothershipGlobalSingleWriterPrivateRouteRetirementRequired(group,current,seed,true),
-      "Truth retains an empty site's authorization template until its returning endpoint is installed");
-  auto reused = members[1]; reused.memberID = 5; reused.containerUUID = 105;
-  current.push_back(reused);
-  suite.expect(!mothershipGlobalSingleWriterPrivateRouteRetirementRequired(group,current,seed,true),
-      "Truth endpoint withdrawal preserves a current member that reused a retired address");
-  auto withdrawn = seed;
-  withdrawn.operationUUID += 10; ++withdrawn.generation; withdrawn.state = CousinRouteState::withdrawn;
-  withdrawn.withdrawalGeneration = withdrawn.generation; withdrawn.withdrawnAtMs = now;
-  suite.expect(record(registry,withdrawn) && receipt(registry,withdrawn,CousinRouteHalf::source),
-      "Truth retired endpoint records withdrawal before an interrupted second-half apply");
-  recovered.clear();
-  suite.expect(registry.listNametagSeedSuccessorRouteCandidates(73,applications,now,recovered,&failure,true) && recovered.size() == 3 &&
-      std::any_of(recovered.begin(),recovered.end(),[&](const auto& route) {
-        return cousinRouteExactMatches(route,withdrawn) &&
-            mothershipGlobalSingleWriterPrivateRouteRetirementRequired(group,{members[0]},route,false);
-      }) && receipt(registry,withdrawn,CousinRouteHalf::destination),
-      "Truth terminal scan resumes the exact pending withdrawal receipt without reviving its authorization");
-  recovered.clear();
-  suite.expect(registry.listNametagSeedSuccessorRouteCandidates(73,applications,now,recovered,&failure) && recovered.size() == 2,
-      "Truth normal route discovery excludes the terminal retired endpoint");
-}
-
-int main(int argc, char** argv)
+int main(void)
 {
   TestSuite suite;
 
@@ -1157,110 +670,6 @@ int main(int argc, char** argv)
   String dbPath;
   dbPath.assign(created);
   testPlanBoundRecoveryRegressions(suite, dbPath);
-  testTruthRegistry(suite, dbPath);
-  testGlobalSingleWriterCompatibility(suite, dbPath);
-  testTruthPrivateRoutes(suite, dbPath,10);
-  testTruthPrivateRoutes(suite, dbPath,42);
-  if (argc == 2 && std::strcmp(argv[1], "--truth") == 0) {
-    std::filesystem::remove_all(created);
-    return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;
-  }
-  String pathFaultReopenPath;
-  ProdigyCrossClusterPathFaultGatewayLifecycleRecord pathFaultReopenExpected = {};
-  bool pathFaultReopenExpectedRecorded = false;
-
-  // The graph placement owner reads the existing durable COUSIN route/receipt
-  // registry.  Exercise absent, malformed-scope, restart, stale-generation,
-  // and withdrawn-route cases without synthesizing a graph-specific registry.
-  {
-    String graphRoutePath; graphRoutePath.snprintf<"{}/graph-routes"_ctv>(dbPath);
-    String failure;
-    constexpr uint128_t owner = 0x5101, replica = 0x5102;
-    const int64_t now = Time::now<TimeResolution::ms>();
-    auto makeRoute = [&](uint128_t id, uint16_t app, uint8_t role, uint16_t slot, bool reverse) {
-      CousinRouteRecord route = {};
-      route.routeUUID = id; route.operationUUID = id + 0x100; route.pairUUID = 0x5201;
-      route.logicalWorkloadUUID = 0x5301; route.logicalServiceUUID = id + 0x200;
-      route.sourceClusterUUID = reverse ? owner : replica; route.destinationClusterUUID = reverse ? replica : owner;
-      route.sourceApplicationID = route.destinationApplicationID = app;
-      route.sourceCousinServicePrefix = route.destinationCousinServicePrefix = prodigyRuntimeStatefulServicePrefix(app, role);
-      route.slots.insert(slot); route.destinationRoutablePrefixUUID = id + 0x300;
-      route.destinationPublicAddress = IPAddress("2001:db8:510::1", true); route.destinationPublicAddress.v6[15] = uint8_t(id);
-      route.destinationTCPPort = 443; route.sourcePermissionUUID = id + 0x400; route.destinationPermissionUUID = id + 0x500;
-      route.transportProtocol = IPPROTO_TCP; route.destinationCIDR = 64; route.pathMTU = 1500;
-      route.generation = 1; route.issuedAtMs = now - 1; route.expiresAtMs = now + 60'000; route.keyEpoch = 1; route.rootGeneration = 1;
-      return route;
-    };
-    auto recordRoute = [&](MothershipClusterRegistry& routes, CousinRouteRecord route) {
-      CousinRouteRecord recorded = {}; bool resumed = false;
-      return routes.recordCousinRoute(route, recorded, resumed, &failure) && !resumed;
-    };
-    auto recordReceipts = [&](MothershipClusterRegistry& routes, const CousinRouteRecord& route) {
-      for (const auto half : {CousinRouteHalf::source, CousinRouteHalf::destination}) {
-        CousinRouteApplyReceipt receipt = {};
-        receipt.routeUUID = route.routeUUID; receipt.generation = route.generation;
-        if (!cousinRouteAuthorizationDigest(route, receipt.authorizationSHA256)) return false;
-        receipt.localClusterUUID = half == CousinRouteHalf::source ? route.sourceClusterUUID : route.destinationClusterUUID;
-        receipt.localHalf = half; receipt.keyEpoch = route.keyEpoch;
-        receipt.localRuntimeRevision = route.generation * 10 + (half == CousinRouteHalf::source ? 1 : 2);
-        receipt.installedState = route.state;
-        CousinRouteApplyReceipt recorded = {}; bool resumed = false;
-        if (!routes.recordCousinRouteApplyReceipt(receipt, recorded, resumed, &failure)) return false;
-      }
-      return true;
-    };
-    Vector<MothershipGraphReplicaRouteBinding> bindings;
-    const auto sibling = makeRoute(0x5405, 5, 2, 0, false);
-    const auto seeding = makeRoute(0x5406, 5, 4, 0, false);
-    {
-      MothershipClusterRegistry routes(graphRoutePath);
-      auto enableGraphCluster = [&](uint128_t uuid) {
-        String name = {}; name.snprintf<"graph-route-{itoh}"_ctv>(uuid);
-        MothershipProdigyCluster cluster = crossClusterFixtureCluster(name, uuid);
-        MothershipProdigyCluster stored = {}; bool resumed = false;
-        return routes.createCluster(cluster, &stored, &failure) &&
-            routes.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled, stored, resumed, &failure);
-      };
-      suite.expect(enableGraphCluster(owner) && enableGraphCluster(replica),
-          "graph route fixture explicitly opts both clusters into intercluster work");
-      suite.expect(!routes.loadGraphReplicaRouteBindings(5, owner, replica, now, bindings, &failure), "graph_route_absent_rejected");
-      suite.expect(recordRoute(routes, makeRoute(0x5401, 2, 2, 0, false)) &&
-          !routes.loadGraphReplicaRouteBindings(5, owner, replica, now, bindings, &failure), "graph_route_wrong_app_rejected");
-      suite.expect(recordRoute(routes, makeRoute(0x5402, 5, 2, 1, false)) &&
-          !routes.loadGraphReplicaRouteBindings(5, owner, replica, now, bindings, &failure), "graph_route_wrong_group_rejected");
-      suite.expect(recordRoute(routes, makeRoute(0x5403, 5, 3, 0, false)) &&
-          !routes.loadGraphReplicaRouteBindings(5, owner, replica, now, bindings, &failure), "graph_route_wrong_purpose_rejected");
-      suite.expect(recordRoute(routes, makeRoute(0x5404, 5, 2, 0, true)) &&
-          !routes.loadGraphReplicaRouteBindings(5, owner, replica, now, bindings, &failure), "graph_route_wrong_direction_rejected");
-      suite.expect(recordRoute(routes, sibling) && recordReceipts(routes, sibling) &&
-          recordRoute(routes, seeding) && recordReceipts(routes, seeding) &&
-          routes.loadGraphReplicaRouteBindings(5, owner, replica, now, bindings, &failure) && bindings.size() == 2,
-          "graph_route_exact_active_accepted");
-    }
-    MothershipClusterRegistry resumedRoutes(graphRoutePath);
-    bindings.clear();
-    suite.expect(resumedRoutes.loadGraphReplicaRouteBindings(5, owner, replica, now, bindings, &failure) && bindings.size() == 2,
-        "graph_route_restart_resume_accepted");
-    auto endpointSuccessor = sibling; endpointSuccessor.generation = 2; endpointSuccessor.operationUUID++;
-    endpointSuccessor.destinationPublicAddress.v6[15]++;
-    endpointSuccessor.issuedAtMs = now; endpointSuccessor.expiresAtMs = now + 60'000;
-    CousinRouteRecord loadedSuccessor = {};
-    suite.expect(recordRoute(resumedRoutes, endpointSuccessor) && recordReceipts(resumedRoutes, endpointSuccessor) &&
-        resumedRoutes.loadCousinRoute(endpointSuccessor.routeUUID, loadedSuccessor, &failure) &&
-        loadedSuccessor.generation == endpointSuccessor.generation &&
-        loadedSuccessor.destinationPublicAddress.equals(endpointSuccessor.destinationPublicAddress),
-        "graph_route_successor_replaces_exact_endpoint_after_receipts");
-    auto stale = endpointSuccessor; stale.generation = 3; stale.operationUUID++; stale.issuedAtMs = now; stale.expiresAtMs = now + 60'000;
-    suite.expect(recordRoute(resumedRoutes, stale) && !resumedRoutes.loadGraphReplicaRouteBindings(5, owner, replica, now, bindings, &failure),
-        "graph_route_stale_receipt_rejected");
-    suite.expect(recordReceipts(resumedRoutes, stale), "graph_route_new_generation_receipts_recorded");
-    auto withdrawn = stale; withdrawn.generation = 4; withdrawn.operationUUID++; withdrawn.issuedAtMs = now + 1;
-    withdrawn.expiresAtMs = now + 60'000; withdrawn.state = CousinRouteState::withdrawn;
-    withdrawn.withdrawalGeneration = withdrawn.generation; withdrawn.withdrawnAtMs = now + 1;
-    suite.expect(recordRoute(resumedRoutes, withdrawn) && !resumedRoutes.loadGraphReplicaRouteBindings(5, owner, replica, now + 2, bindings, &failure),
-        "graph_route_loss_rejected");
-  }
-
   MothershipProdigyCluster local = {};
   local.name = "local-alpha"_ctv;
   local.deploymentMode = MothershipClusterDeploymentMode::local;
@@ -2827,7 +2236,7 @@ int main(int argc, char** argv)
 
   {
     constexpr auto v8Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=8\n\n"_ctv;
-    constexpr auto v11Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=11\n\n"_ctv;
+    constexpr auto v13Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n"_ctv;
     String encoded = {};
     String failure = {};
     {
@@ -2835,9 +2244,9 @@ int main(int argc, char** argv)
       suite.expect(database.read("clusters"_ctv, remoteVultrBGP.name, encoded, &failure),
                    "provider_managed_bgp_v8_record_read");
     }
-    const bool hasV11Header = encoded.size() >= v11Header.size() &&
-        std::memcmp(encoded.data(), v11Header.data(), v11Header.size()) == 0;
-    suite.expect(hasV11Header, "provider_managed_bgp_v11_header");
+    const bool hasV13Header = encoded.size() >= v13Header.size() &&
+        std::memcmp(encoded.data(), v13Header.data(), v13Header.size()) == 0;
+    suite.expect(hasV13Header, "provider_managed_bgp_v13_header");
 
     MothershipProdigyCluster loaded = {};
     suite.expect(MothershipClusterRegistry(dbPath).getCluster(remoteVultrBGP.name, loaded, &failure) &&
@@ -3086,9 +2495,9 @@ int main(int argc, char** argv)
       TidesDB database(spareDbPath);
       suite.expect(database.read("clusters"_ctv, spare.name, encoded, &failure), "test_spare_v6_record_read");
     }
-    constexpr auto v11Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=11\n\n"_ctv;
-    const bool hasV11Header = encoded.size() >= v11Header.size() && std::memcmp(encoded.data(), v11Header.data(), v11Header.size()) == 0;
-    suite.expect(hasV11Header, "test_spare_v11_header");
+    constexpr auto v13Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n"_ctv;
+    const bool hasV13Header = encoded.size() >= v13Header.size() && std::memcmp(encoded.data(), v13Header.data(), v13Header.size()) == 0;
+    suite.expect(hasV13Header, "test_spare_v13_header");
     MothershipProdigyCluster loadedSpare = {};
     suite.expect(MothershipClusterRegistry(spareDbPath).getCluster(spare.name, loadedSpare, &failure) && equalClusters(storedSpare, loadedSpare), "test_spare_v6_roundtrip");
     suite.expect(loadedSpare.bgpAuthorizedOriginPrefixes.empty(), "test_spare_v6_defaults_empty_bgp_origin_policy");
@@ -3161,10 +2570,10 @@ int main(int argc, char** argv)
     }
     constexpr auto v5Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=5\n\n"_ctv;
     constexpr auto v4Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=4\n\n"_ctv;
-    constexpr auto v11Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=11\n\n"_ctv;
-    bool hasV11Header = encodedOriginal.size() >= v11Header.size() &&
-                        std::memcmp(encodedOriginal.data(), v11Header.data(), v11Header.size()) == 0;
-    suite.expect(hasV11Header, "tls_profile_migrates_to_v11_record_header");
+    constexpr auto v13Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n"_ctv;
+    bool hasV13Header = encodedOriginal.size() >= v13Header.size() &&
+                        std::memcmp(encodedOriginal.data(), v13Header.data(), v13Header.size()) == 0;
+    suite.expect(hasV13Header, "tls_profile_migrates_to_v13_record_header");
 
     MothershipProdigyClusterRecordV5 aegisRecord = {};
     aegisRecord.cluster = storedLocalAdopted;
@@ -3627,8 +3036,8 @@ int main(int argc, char** argv)
   }
 
   {
-    String masquePath; masquePath.snprintf<"{}/masque"_ctv>(dbPath);
-    MothershipClusterRegistry registry(masquePath); String failure = {};
+    String fleetPoolPath; fleetPoolPath.snprintf<"{}/public-ipv6-fleet"_ctv>(dbPath);
+    MothershipClusterRegistry registry(fleetPoolPath); String failure = {};
 
     MothershipPublicIPv6FleetPool fleetPool = {};
     fleetPool.aggregate.network = IPAddress("2602:fac0::", true); fleetPool.aggregate.cidr = 40;
@@ -3673,347 +3082,6 @@ int main(int argc, char** argv)
                    "public_ipv6_normal_onboarding_rejects_other_site_slice");
     }
 
-    ProdigyClusterPairEnrollment enrollment = {}; enrollment.pairUUID = 0x9001; enrollment.localClusterUUID = 0x9002; enrollment.peerClusterUUID = 0x9003; enrollment.operationUUID = 0x9007; enrollment.rootGeneration = 7; enrollment.agreedKeyEpoch = 9; enrollment.localAuthorityGeneration = 11; enrollment.state = ProdigyClusterPairEnrollmentState::active;
-    MothershipProdigyCluster local = {}, peer = {};
-    local.clusterUUID = enrollment.localClusterUUID; local.datacenterFragment = 17; local.topology.version = 1;
-    peer.clusterUUID = enrollment.peerClusterUUID; peer.datacenterFragment = 29; peer.topology.version = 1;
-    auto enableGatewayFixtureCluster = [&](uint128_t uuid) {
-      String name = {}; name.snprintf<"masque-{itoh}"_ctv>(uuid);
-      MothershipProdigyCluster cluster = crossClusterFixtureCluster(name, uuid);
-      MothershipProdigyCluster stored = {}; bool resumed = false;
-      return registry.createCluster(cluster, &stored, &failure) &&
-          registry.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled, stored, resumed, &failure);
-    };
-    suite.expect(enableGatewayFixtureCluster(local.clusterUUID) && enableGatewayFixtureCluster(peer.clusterUUID),
-                 "masque gateway fixture explicitly opts both clusters into intercluster work");
-    ClusterMachine localMachine = {}, peerMachine = {};
-    localMachine.uuid = 0x9005; localMachine.isBrain = true;
-    localMachine.addresses.publicAddresses.push_back(ClusterMachineAddress {"2001:db8::1"_ctv, 128, {}});
-    peerMachine.uuid = 0x9006; peerMachine.isBrain = true;
-    peerMachine.addresses.publicAddresses.push_back(ClusterMachineAddress {"2001:db8::2"_ctv, 128, {}});
-    local.topology.machines.push_back(localMachine); peer.topology.machines.push_back(peerMachine);
-    CrossClusterMasqueGatewayAuthority requested = {};
-    requested.localMachineUUID = localMachine.uuid; requested.peerMachineUUID = peerMachine.uuid;
-    requested.artifactSHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
-    // The enrolled Vault mints TLS identities; '-' requests those exact derived
-    // digests instead of pretending the artifact digest identifies a certificate.
-    requested.localIdentitySHA256 = "-"_ctv; requested.peerIdentitySHA256 = "-"_ctv;
-    requested.peerTrustSHA256 = "-"_ctv; requested.artifactBytes = 1;
-    requested.listenerPublicUDPEndpoint = IPAddress("2001:db8::1", true); requested.listenerPublicUDPPort = 443;
-    requested.localRole = CrossClusterMasqueGatewayRole::listener; requested.generation = 1;
-    requested.gatewaySlot = 1; requested.tunnelSlot = 2;
-    // MASQUE credentials are derived from the durable enrollment root.  The
-    // registry must not silently synthesize this private authority when it is
-    // absent, so install the matching immutable pair intent first.
-    MothershipClusterPairEnrollmentIntent privateIntent = {};
-    privateIntent.pairUUID = enrollment.pairUUID; privateIntent.operationUUID = enrollment.operationUUID;
-    privateIntent.firstClusterUUID = enrollment.localClusterUUID; privateIntent.secondClusterUUID = enrollment.peerClusterUUID;
-    privateIntent.rootGeneration = enrollment.rootGeneration; privateIntent.keyEpoch = enrollment.agreedKeyEpoch;
-    privateIntent.firstObservedAuthorityGeneration = enrollment.localAuthorityGeneration;
-    privateIntent.secondObservedAuthorityGeneration = enrollment.localAuthorityGeneration;
-    for (uint32_t index = 0; index < sizeof(privateIntent.root); ++index) privateIntent.root[index] = uint8_t(index + 1);
-    ClusterPairControlEndpoint localEndpoint = {};
-    localEndpoint.clusterUUID = enrollment.localClusterUUID; localEndpoint.nodeUUID = localMachine.uuid;
-    localEndpoint.role = ClusterPairControlNodeRole::switchboard; localEndpoint.address = IPAddress("fd42:4242:4242:1::1", true);
-    localEndpoint.port = mothershipPairControlBoundaryPort;
-    ClusterPairControlEndpoint peerEndpoint = localEndpoint;
-    peerEndpoint.clusterUUID = enrollment.peerClusterUUID; peerEndpoint.nodeUUID = peerMachine.uuid;
-    peerEndpoint.address = IPAddress("fd42:4242:4242:2::1", true);
-    privateIntent.firstEndpoints.push_back(localEndpoint); privateIntent.secondEndpoints.push_back(peerEndpoint);
-    MothershipClusterPairEnrollmentIntent recordedIntent = {}; bool intentResumed = false;
-    suite.expect(registry.recordClusterPairEnrollmentIntent(privateIntent, recordedIntent, intentResumed, &failure) && !intentResumed,
-                 "masque_gateway_pair_root_durable");
-    CrossClusterMasqueGatewayAuthority recorded = {}; bool resumed = false;
-    suite.expect(registry.putCrossClusterMasqueGateway(requested, enrollment, local, peer, recorded, resumed, &failure) && !resumed, "masque_gateway_put_durable");
-    suite.expect(recorded.pairUUID == enrollment.pairUUID && recorded.pairOperationUUID == enrollment.operationUUID && recorded.localDatacenterFragment == local.datacenterFragment && recorded.peerDatacenterFragment == peer.datacenterFragment && recorded.localSitePrefix.equals(prodigyContainerDatacenterSitePrefix(local.datacenterFragment)) && recorded.peerSitePrefix.equals(prodigyContainerDatacenterSitePrefix(peer.datacenterFragment)), "masque_gateway_derives_pair_and_site_authority");
-    suite.expect(recorded.gatewaySlot == 1 && recorded.tunnelSlot == 2 &&
-                     recorded.privateTunnelInterface.size() != 0 && recorded.privateTunnelInterface.size() <= 15 &&
-                     recorded.privateTunnelLocalIPv6.is6 && recorded.privateTunnelPeerIPv6.is6 &&
-                     !recorded.privateTunnelLocalIPv6.equals(recorded.privateTunnelPeerIPv6) &&
-                     recorded.privateLocalASN != 0 && recorded.privatePeerASN != 0 &&
-                     prodigyIsSHA256HexDigest(recorded.privateSessionCredentialSHA256),
-                 "masque_gateway_derives_private_bgp_tuple_not_cli_input");
-    CrossClusterMasqueGatewayAuthority loaded = {}; suite.expect(registry.loadCrossClusterMasqueGateway(recorded.pairUUID, requested.localMachineUUID, loaded, &failure) && loaded.generation == 1, "masque_gateway_load_durable");
-    suite.expect(registry.putCrossClusterMasqueGateway(requested, enrollment, local, peer, recorded, resumed, &failure) && resumed, "masque_gateway_put_idempotent_resume");
-    auto wrongTLSIdentity = requested;
-    wrongTLSIdentity.localIdentitySHA256 = requested.artifactSHA256;
-    CrossClusterMasqueGatewayAuthority rejectedTLSIdentity;
-    suite.expect(!registry.putCrossClusterMasqueGateway(wrongTLSIdentity, enrollment, local, peer,
-        rejectedTLSIdentity, resumed, &failure) &&
-        failure.equals("cross-cluster MASQUE gateway TLS identity digest does not match Vault material"_ctv),
-        "masque_gateway_rejects_fabricated_tls_identity_digest");
-    ProdigyCrossClusterPathFaultGatewayLifecycleRecord lifecycle = {};
-    lifecycle.request.operationUUID = 0x9010; lifecycle.request.authority = recorded;
-    lifecycle.request.scope = prodigyCrossClusterPathFaultScope(recorded);
-    prodigyCrossClusterPathFaultFlowIdentity(lifecycle.request.scope, lifecycle.request.flowIdentity);
-    lifecycle.admittedPlan.kind = SystemContainerKind::crossClusterMasqueGateway;
-    lifecycle.admittedPlan.artifact.sha256 = recorded.artifactSHA256;
-    lifecycle.admittedPlan.artifact.bytes = recorded.artifactBytes;
-    lifecycle.admittedPlan.gatewayPairUUID = recorded.pairUUID;
-    lifecycle.admittedPlan.gatewayLocalClusterUUID = recorded.localClusterUUID;
-    lifecycle.admittedPlan.gatewayLocalMachineUUID = recorded.localMachineUUID;
-    lifecycle.admittedPlan.gatewayKeyEpoch = recorded.keyGeneration;
-    lifecycle.admittedPlan.gatewayAuthorityGeneration = recorded.pairAuthorityGeneration;
-    lifecycle.admittedPlan.gatewayGeneration = recorded.generation;
-    lifecycle.admittedPlan.gatewayTunnelInterface = recorded.privateTunnelInterface;
-    lifecycle.admittedPlan.egress.peerIsIPv6 = true; lifecycle.admittedPlan.egress.protocol = IPPROTO_UDP;
-    lifecycle.admittedPlan.egress.port = recorded.listenerPublicUDPPort;
-    std::memcpy(lifecycle.admittedPlan.egress.address6, recorded.listenerPublicUDPEndpoint.v6, sizeof(lifecycle.admittedPlan.egress.address6));
-    lifecycle.admittedPlan.egress.allowIngressFromPeer = true;
-    ClusterMachine::renderIPAddressLiteral(recorded.listenerPublicUDPEndpoint, lifecycle.admittedPlan.gatewayEndpoint);
-    lifecycle.admittedPlan.gatewayLocalIdentity = recorded.localIdentitySHA256;
-    lifecycle.admittedPlan.gatewayPeerIdentity = recorded.peerIdentitySHA256;
-    lifecycle.admittedPlan.gatewayPeerTrust = recorded.peerTrustSHA256;
-    lifecycle.retiringContainerUUID = 0x9011; lifecycle.admittedLaunchGeneration = 17;
-    ProdigyCrossClusterPathFaultGatewayLifecycleRecord lifecycleRecorded = {}; bool lifecycleResumed = false;
-    suite.expect(registry.putCrossClusterPathFaultLifecycle(lifecycle, lifecycleRecorded, lifecycleResumed, &failure) && !lifecycleResumed,
-                 "masque_gateway_path_fault_lifecycle_writes_ahead_before_retirement");
-    suite.expect(registry.putCrossClusterPathFaultLifecycle(lifecycle, lifecycleRecorded, lifecycleResumed, &failure) && lifecycleResumed,
-                 "masque_gateway_path_fault_lifecycle_prepared_replay_is_exact");
-    auto secondLifecycle = lifecycle; ++secondLifecycle.request.operationUUID;
-    suite.expect(!registry.putCrossClusterPathFaultLifecycle(secondLifecycle, lifecycleRecorded, lifecycleResumed, &failure),
-                 "masque_gateway_path_fault_lifecycle_rejects_second_active_scope");
-    lifecycle.phase = ProdigyCrossClusterPathFaultGatewayLifecyclePhase::suspended;
-    suite.expect(registry.advanceCrossClusterPathFaultLifecycle(lifecycle, lifecycleRecorded, lifecycleResumed, &failure) && !lifecycleResumed,
-                 "masque_gateway_path_fault_lifecycle_advances_prepared_to_suspended");
-    lifecycle.phase = ProdigyCrossClusterPathFaultGatewayLifecyclePhase::restoreNeeded;
-    suite.expect(registry.advanceCrossClusterPathFaultLifecycle(lifecycle, lifecycleRecorded, lifecycleResumed, &failure) && !lifecycleResumed,
-                 "masque_gateway_path_fault_lifecycle_records_restore_needed");
-    lifecycle.phase = ProdigyCrossClusterPathFaultGatewayLifecyclePhase::restored;
-    lifecycle.replacementContainerUUID = 0x9012;
-    suite.expect(registry.advanceCrossClusterPathFaultLifecycle(lifecycle, lifecycleRecorded, lifecycleResumed, &failure) && !lifecycleResumed,
-                 "masque_gateway_path_fault_lifecycle_advances_to_restored");
-    ProdigyCrossClusterPathFaultGatewayLifecycleRecord reopenedLifecycle = {};
-    suite.expect(registry.loadCrossClusterPathFaultLifecycle(lifecycle.request, reopenedLifecycle, &failure) &&
-                     MothershipClusterRegistry::crossClusterPathFaultLifecycleEqual(reopenedLifecycle, lifecycle),
-                 "masque_gateway_path_fault_lifecycle_loads_exact_restored_record");
-    pathFaultReopenPath = masquePath;
-    pathFaultReopenExpected = lifecycle;
-    pathFaultReopenExpectedRecorded = true;
-    auto wrongPrefix = requested; wrongPrefix.generation = 2; wrongPrefix.peerSitePrefix = prodigyContainerDatacenterSitePrefix(3);
-    suite.expect(!registry.putCrossClusterMasqueGateway(wrongPrefix, enrollment, local, peer, recorded, resumed, &failure), "masque_gateway_rejects_prefix_datacenter_mismatch");
-    auto stalePair = requested; stalePair.generation = 2; stalePair.pairAuthorityGeneration += 1;
-    suite.expect(!registry.putCrossClusterMasqueGateway(stalePair, enrollment, local, peer, recorded, resumed, &failure), "masque_gateway_rejects_stale_pair_authority");
-    auto staleKey = requested; staleKey.generation = 2; staleKey.keyGeneration += 1;
-    suite.expect(!registry.putCrossClusterMasqueGateway(staleKey, enrollment, local, peer, recorded, resumed, &failure), "masque_gateway_rejects_stale_key_epoch");
-    auto changedScope = requested; changedScope.generation = 2; changedScope.peerMachineUUID += 1;
-    suite.expect(!registry.putCrossClusterMasqueGateway(changedScope, enrollment, local, peer, recorded, resumed, &failure), "masque_gateway_rejects_scope_change");
-    auto unregisteredListener = requested; unregisteredListener.localMachineUUID = 0x9999;
-    suite.expect(!registry.putCrossClusterMasqueGateway(unregisteredListener, enrollment, local, peer, recorded, resumed, &failure), "masque_gateway_rejects_unregistered_machine");
-    auto wrongEndpoint = requested; wrongEndpoint.listenerPublicUDPEndpoint = IPAddress("2001:db8::9", true);
-    suite.expect(!registry.putCrossClusterMasqueGateway(wrongEndpoint, enrollment, local, peer, recorded, resumed, &failure), "masque_gateway_rejects_unregistered_listener_endpoint");
-    suite.expect(registry.loadCrossClusterMasqueGateway(enrollment.pairUUID, localMachine.uuid, recorded, &failure),
-                  "masque_gateway_reload_before_bilateral_withdrawal");
-    auto replacement = recorded; replacement.generation = 2;
-    suite.expect(prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(recorded, replacement),
-                 "masque_gateway_active_replacement_is_monotone");
-    auto peerRequested = requested; peerRequested.localMachineUUID = peerMachine.uuid;
-    peerRequested.peerMachineUUID = localMachine.uuid; peerRequested.localRole = CrossClusterMasqueGatewayRole::connector;
-    auto peerEnrollment = enrollment; peerEnrollment.localClusterUUID = enrollment.peerClusterUUID;
-    peerEnrollment.peerClusterUUID = enrollment.localClusterUUID;
-    CrossClusterMasqueGatewayAuthority peerRecorded = {};
-    suite.expect(registry.putCrossClusterMasqueGateway(peerRequested, peerEnrollment, peer, local, peerRecorded, resumed, &failure),
-                  "masque_gateway_reciprocal_scope_durable");
-    ProdigyPairPrivateBGPSecretScope localScope = {};
-    localScope.pairUUID = enrollment.pairUUID; localScope.operationUUID = enrollment.operationUUID;
-    localScope.keyEpoch = enrollment.agreedKeyEpoch; localScope.tunnelSlot = requested.tunnelSlot;
-    localScope.clusterUUID = local.clusterUUID; localScope.machineUUID = localMachine.uuid;
-    localScope.authorityGeneration = enrollment.localAuthorityGeneration; localScope.gatewayGeneration = 1;
-    auto peerScope = localScope; peerScope.clusterUUID = peer.clusterUUID; peerScope.machineUUID = peerMachine.uuid;
-    bool deleted = false;
-    suite.expect(registry.acknowledgeCrossClusterPrivateBGPSecretRevocation(localScope, deleted) && !deleted,
-                  "masque_gateway_local_secret_revoked_first");
-    CrossClusterMasqueGatewayAuthority withdrawn = {};
-    suite.expect(registry.withdrawCrossClusterMasqueGateway(enrollment.pairUUID, localMachine.uuid, 2, withdrawn, &failure) &&
-                      withdrawn.state == CrossClusterMasqueGatewayState::withdrawn,
-                  "masque_gateway_withdraw_monotone");
-    suite.expect(registry.withdrawCrossClusterMasqueGateway(enrollment.pairUUID, localMachine.uuid, 2, withdrawn, &failure),
-                 "masque_gateway_withdraw_idempotent_resume");
-    suite.expect(!registry.withdrawCrossClusterMasqueGateway(enrollment.pairUUID, localMachine.uuid, 1, withdrawn, &failure),
-                 "masque_gateway_rejects_stale_withdrawal");
-    suite.expect(registry.acknowledgeCrossClusterPrivateBGPSecretRevocation(peerScope, deleted) && deleted,
-                  "masque_gateway_bilateral_revocation_deletes_secret");
-    CrossClusterMasqueGatewayAuthority peerWithdrawn = {};
-    suite.expect(registry.withdrawCrossClusterMasqueGateway(enrollment.pairUUID, peerMachine.uuid, 2, peerWithdrawn, &failure),
-                  "masque_gateway_peer_withdraw_monotone");
-    auto nextActive = recorded; nextActive.state = CrossClusterMasqueGatewayState::active; nextActive.generation = 3;
-    auto rotated = nextActive;
-    rotated.privateSessionCredentialSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
-    suite.expect(prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(withdrawn, rotated),
-                 "masque_gateway_reactivation_accepts_fresh_vault_credential");
-    suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(recorded, rotated),
-                 "masque_gateway_active_replacement_rejects_credential_rotation");
-    auto staleReactivation = rotated; staleReactivation.generation = withdrawn.generation;
-    suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(withdrawn, staleReactivation),
-                 "masque_gateway_reactivation_rejects_equal_generation");
-    --staleReactivation.generation;
-    suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(withdrawn, staleReactivation),
-                 "masque_gateway_reactivation_rejects_older_generation");
-    auto changedIdentity = rotated; ++changedIdentity.peerMachineUUID;
-    suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(withdrawn, changedIdentity),
-                 "masque_gateway_reactivation_rejects_changed_machine");
-    auto changedSlot = rotated; ++changedSlot.gatewaySlot;
-    suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(withdrawn, changedSlot),
-                 "masque_gateway_reactivation_rejects_changed_slot");
-    auto repeatedWithdrawal = withdrawn; ++repeatedWithdrawal.generation;
-    suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(withdrawn, repeatedWithdrawal),
-                 "masque_gateway_reactivation_rejects_withdrawn_to_withdrawn");
-
-    {
-      // A cluster replacement preserves the enrolled pair but removes the
-      // retired peer before its withdrawn local authority can be reactivated.
-      String replacementPath = {}; replacementPath.snprintf<"{}/masque-peer-replacement"_ctv>(dbPath);
-      MothershipClusterRegistry replacementRegistry(replacementPath); String replacementFailure = {};
-      auto enableReplacementFixtureCluster = [&](uint128_t uuid) {
-        String name = {}; name.snprintf<"masque-replacement-{itoh}"_ctv>(uuid);
-        MothershipProdigyCluster cluster = crossClusterFixtureCluster(name, uuid);
-        MothershipProdigyCluster stored = {}; bool replacementModeResumed = false;
-        return replacementRegistry.createCluster(cluster, &stored, &replacementFailure) &&
-            replacementRegistry.setClusterCrossClusterMode(cluster.name, 0, MothershipCrossClusterMode::enabled,
-                                                           stored, replacementModeResumed, &replacementFailure);
-      };
-      suite.expect(enableReplacementFixtureCluster(local.clusterUUID) && enableReplacementFixtureCluster(peer.clusterUUID),
-                   "masque replacement fixture explicitly opts both clusters into intercluster work");
-      auto replacementEnrollment = enrollment; replacementEnrollment.pairUUID = 0xa001;
-      replacementEnrollment.operationUUID = 0xa007;
-      auto replacementIntent = privateIntent; replacementIntent.pairUUID = replacementEnrollment.pairUUID;
-      replacementIntent.operationUUID = replacementEnrollment.operationUUID;
-      MothershipClusterPairEnrollmentIntent replacementIntentRecorded = {}; bool replacementIntentResumed = false;
-      suite.expect(replacementRegistry.recordClusterPairEnrollmentIntent(replacementIntent, replacementIntentRecorded,
-                       replacementIntentResumed, &replacementFailure) && !replacementIntentResumed,
-                   "masque_gateway_peer_replacement_pair_root_durable");
-
-      auto replacementRequested = requested; replacementRequested.generation = 1;
-      CrossClusterMasqueGatewayAuthority replacementInitial = {}; bool replacementResumed = false;
-      suite.expect(replacementRegistry.putCrossClusterMasqueGateway(replacementRequested, replacementEnrollment,
-                       local, peer, replacementInitial, replacementResumed, &replacementFailure) && !replacementResumed,
-                   "masque_gateway_peer_replacement_initial_local_durable");
-      auto replacementPeerRequested = peerRequested; replacementPeerRequested.generation = 1;
-      auto replacementPeerEnrollment = peerEnrollment; replacementPeerEnrollment.pairUUID = replacementEnrollment.pairUUID;
-      replacementPeerEnrollment.operationUUID = replacementEnrollment.operationUUID;
-      CrossClusterMasqueGatewayAuthority replacementPeerInitial = {};
-      suite.expect(replacementRegistry.putCrossClusterMasqueGateway(replacementPeerRequested, replacementPeerEnrollment,
-                       peer, local, replacementPeerInitial, replacementResumed, &replacementFailure) && !replacementResumed,
-                   "masque_gateway_peer_replacement_initial_peer_durable");
-
-      ProdigyPairPrivateBGPSecretScope replacementLocalScope = {};
-      replacementLocalScope.pairUUID = replacementEnrollment.pairUUID;
-      replacementLocalScope.operationUUID = replacementEnrollment.operationUUID;
-      replacementLocalScope.keyEpoch = replacementEnrollment.agreedKeyEpoch;
-      replacementLocalScope.tunnelSlot = replacementRequested.tunnelSlot;
-      replacementLocalScope.clusterUUID = local.clusterUUID; replacementLocalScope.machineUUID = localMachine.uuid;
-      replacementLocalScope.authorityGeneration = replacementEnrollment.localAuthorityGeneration;
-      replacementLocalScope.gatewayGeneration = 1;
-      auto replacementPeerScope = replacementLocalScope;
-      replacementPeerScope.clusterUUID = peer.clusterUUID; replacementPeerScope.machineUUID = peerMachine.uuid;
-      bool replacementDeleted = false;
-      CrossClusterMasqueGatewayAuthority prematureTeardown = {};
-      suite.expect(!replacementRegistry.withdrawCrossClusterMasqueGateway(replacementEnrollment.pairUUID,
-                       localMachine.uuid, replacementInitial.generation, prematureTeardown, &replacementFailure) &&
-                       replacementFailure.equals("cross-cluster MASQUE gateway withdrawal generation is stale"_ctv),
-                   "masque_gateway_pair_teardown_rejects_nonmonotone_active_generation");
-      suite.expect(replacementRegistry.acknowledgeCrossClusterPrivateBGPSecretRevocation(
-                       replacementLocalScope, replacementDeleted) && !replacementDeleted,
-                   "masque_gateway_peer_replacement_local_secret_revoked");
-      CrossClusterMasqueGatewayAuthority replacementWithdrawn = {};
-      suite.expect(replacementRegistry.withdrawCrossClusterMasqueGateway(replacementEnrollment.pairUUID,
-                       localMachine.uuid, 2, replacementWithdrawn, &replacementFailure) &&
-                       replacementWithdrawn.state == CrossClusterMasqueGatewayState::withdrawn,
-                   "masque_gateway_peer_replacement_local_withdrawn");
-      suite.expect(replacementRegistry.withdrawCrossClusterMasqueGateway(replacementEnrollment.pairUUID,
-                       localMachine.uuid, replacementWithdrawn.generation, replacementWithdrawn, &replacementFailure) &&
-                       replacementWithdrawn.state == CrossClusterMasqueGatewayState::withdrawn,
-                   "masque_gateway_pair_teardown_replays_terminal_local_fragment");
-      suite.expect(replacementRegistry.acknowledgeCrossClusterPrivateBGPSecretRevocation(
-                       replacementPeerScope, replacementDeleted) && replacementDeleted,
-                   "masque_gateway_peer_replacement_bilateral_secret_deleted");
-      CrossClusterMasqueGatewayAuthority replacementPeerWithdrawn = {};
-      suite.expect(replacementRegistry.withdrawCrossClusterMasqueGateway(replacementEnrollment.pairUUID,
-                       peerMachine.uuid, 2, replacementPeerWithdrawn, &replacementFailure),
-                   "masque_gateway_peer_replacement_peer_withdrawn");
-
-      ClusterMachine replacementPeerMachine = peerMachine; replacementPeerMachine.uuid = 0x9008;
-      replacementPeerMachine.addresses.publicAddresses.clear();
-      replacementPeerMachine.addresses.publicAddresses.push_back(ClusterMachineAddress {"2001:db8::8"_ctv, 128, {}});
-      auto peerWithRetiredMachine = peer; peerWithRetiredMachine.topology.machines.push_back(replacementPeerMachine);
-      auto replacementPeerRequest = replacementRequested;
-      replacementPeerRequest.peerMachineUUID = replacementPeerMachine.uuid; replacementPeerRequest.generation = 3;
-      CrossClusterMasqueGatewayAuthority replacementRecorded = {};
-      suite.expect(!replacementRegistry.putCrossClusterMasqueGateway(replacementPeerRequest, replacementEnrollment,
-                       local, peerWithRetiredMachine, replacementRecorded, replacementResumed, &replacementFailure) &&
-                       replacementFailure.equals("cross-cluster MASQUE gateway replacement peer remains commissioned"_ctv),
-                   "masque_gateway_peer_replacement_rejects_retained_peer");
-      auto peerAfterReplacement = peer;
-      peerAfterReplacement.topology.machines[0] = replacementPeerMachine;
-      suite.expect(replacementRegistry.putCrossClusterMasqueGateway(replacementPeerRequest, replacementEnrollment,
-                       local, peerAfterReplacement, replacementRecorded, replacementResumed, &replacementFailure) &&
-                       !replacementResumed && replacementRecorded.generation == 3 &&
-                       replacementRecorded.peerMachineUUID == replacementPeerMachine.uuid,
-                   "masque_gateway_peer_replacement_reactivates_with_current_commissioned_peer");
-      suite.expect(prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(replacementWithdrawn, replacementRecorded),
-                   "masque_gateway_peer_replacement_is_shared_monotone_transition");
-      CrossClusterMasqueGatewayAuthority replacementReloaded = {};
-      suite.expect(replacementRegistry.putCrossClusterMasqueGateway(replacementPeerRequest, replacementEnrollment,
-                       local, peerAfterReplacement, replacementReloaded, replacementResumed, &replacementFailure) &&
-                       replacementResumed,
-                   "masque_gateway_peer_replacement_exact_retry");
-      suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(replacementInitial, replacementRecorded),
-                   "masque_gateway_peer_replacement_rejects_active_predecessor");
-      auto equalReplacement = replacementRecorded; equalReplacement.generation = replacementWithdrawn.generation;
-      suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(replacementWithdrawn, equalReplacement),
-                   "masque_gateway_peer_replacement_rejects_equal_generation");
-      --equalReplacement.generation;
-      suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(replacementWithdrawn, equalReplacement),
-                   "masque_gateway_peer_replacement_rejects_stale_generation");
-      auto changedLocal = replacementRecorded; ++changedLocal.localMachineUUID;
-      { const String credential = changedLocal.privateSessionCredentialSHA256;
-        (void)prodigyDeriveCrossClusterMasquePrivateBGPTuple(changedLocal);
-        changedLocal.privateSessionCredentialSHA256 = credential; }
-      suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(replacementWithdrawn, changedLocal),
-                   "masque_gateway_peer_replacement_rejects_local_machine_change");
-      auto changedPair = replacementRecorded; ++changedPair.pairUUID;
-      { const String credential = changedPair.privateSessionCredentialSHA256;
-        (void)prodigyDeriveCrossClusterMasquePrivateBGPTuple(changedPair);
-        changedPair.privateSessionCredentialSHA256 = credential; }
-      suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(replacementWithdrawn, changedPair),
-                   "masque_gateway_peer_replacement_rejects_pair_change");
-      auto changedSlot = replacementRecorded; ++changedSlot.gatewaySlot;
-      { const String credential = changedSlot.privateSessionCredentialSHA256;
-        (void)prodigyDeriveCrossClusterMasquePrivateBGPTuple(changedSlot);
-        changedSlot.privateSessionCredentialSHA256 = credential; }
-      suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(replacementWithdrawn, changedSlot),
-                   "masque_gateway_peer_replacement_rejects_slot_change");
-      auto changedRole = replacementRecorded;
-      changedRole.localRole = CrossClusterMasqueGatewayRole::connector;
-      suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(replacementWithdrawn, changedRole),
-                   "masque_gateway_peer_replacement_rejects_role_change");
-      auto malformedTuple = replacementRecorded; ++malformedTuple.privatePeerBGPID;
-      suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(replacementWithdrawn, malformedTuple),
-                   "masque_gateway_peer_replacement_rejects_noncanonical_tuple");
-    }
-    const String priorCredentialDigest = recorded.privateSessionCredentialSHA256;
-    auto restart = requested; restart.generation = 3;
-    suite.expect(registry.putCrossClusterMasqueGateway(restart, enrollment, local, peer, recorded, resumed, &failure) &&
-                     !resumed && recorded.generation == 3 && recorded.state == CrossClusterMasqueGatewayState::active,
-                 "masque_gateway_reactivation_persists_same_scope");
-    suite.expect(recorded.privateSessionCredentialSHA256 != priorCredentialDigest,
-                 "masque_gateway_reactivation_mints_new_vault_credential");
-    suite.expect(registry.putCrossClusterMasqueGateway(restart, enrollment, local, peer, loaded, resumed, &failure) && resumed,
-                 "masque_gateway_reactivation_exact_retry");
-    suite.expect(!prodigyCrossClusterMasqueGatewayAuthorityCanAdvance(recorded, withdrawn),
-                 "masque_gateway_reactivation_rejects_stale_withdrawn_authority");
-  }
-
-  {
-    MothershipClusterRegistry reopened(pathFaultReopenPath);
-    ProdigyCrossClusterPathFaultGatewayLifecycleRecord lifecycle = {};
-    String failure = {};
-    suite.expect(pathFaultReopenExpectedRecorded &&
-                     reopened.loadCrossClusterPathFaultLifecycle(
-                         pathFaultReopenExpected.request, lifecycle, &failure) &&
-                     MothershipClusterRegistry::crossClusterPathFaultLifecycleEqual(
-                         lifecycle, pathFaultReopenExpected),
-                 "masque_gateway_path_fault_lifecycle_reopens_exact_restored_record");
   }
 
   std::error_code cleanupError;

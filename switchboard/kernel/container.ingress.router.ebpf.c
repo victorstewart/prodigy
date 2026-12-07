@@ -5,7 +5,6 @@
 #include <switchboard/common/checksum.h>
 #include <switchboard/common/public.destination.h>
 #include <switchboard/common/local_container_subnet.h>
-#include <switchboard/common/gateway.injection.h>
 #include <switchboard/kernel/l4.ports.h>
 #include <switchboard/kernel/container.ingress.policy.h>
 #include <switchboard/kernel/wormhole.flow.h>
@@ -38,7 +37,6 @@ int ct_ingress(struct __sk_buff *skb)
     has_host_ethernet = true;
   }
 
-  bool masqueGatewayInjection = false;
   if (protocol == BE_ETH_P_IPV6)
   {
     struct ipv6hdr *ipv6h = (struct ipv6hdr *)l3_data;
@@ -48,10 +46,6 @@ int ct_ingress(struct __sk_buff *skb)
       return NETKIT_DROP;
     }
 
-    __u32 zeroidx = 0;
-    struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
-    masqueGatewayInjection = switchboardMasqueGatewayInjectionOuterValid(
-        skb->mark, ipv6h->nexthdr, ipv6h->saddr.s6_addr, ipv6h->daddr.s6_addr, localSubnet);
     if (ipv6h->nexthdr == IPPROTO_IPIP || ipv6h->nexthdr == IPPROTO_IPV6) // we encapsulated 4 in 6 || 6 in 6
     {
       __u64 decap_flags = switchboardAdjustRoomPreserveOffloadFlags() | (ipv6h->nexthdr == IPPROTO_IPV6
@@ -99,7 +93,6 @@ int ct_ingress(struct __sk_buff *skb)
   bool publicWormholeIngress = skb->mark == SWITCHBOARD_WORMHOLE_SKB_MARK;
   skb->mark = 0;
   skb->priority = 0;
-  bool masqueGatewayPTBReturn = false;
   if (protocol == BE_ETH_P_IPV6)
   {
     struct ipv6hdr *ip6h = (struct ipv6hdr *)l3_data;
@@ -107,8 +100,6 @@ int ct_ingress(struct __sk_buff *skb)
     {
       return NETKIT_DROP;
     }
-    masqueGatewayPTBReturn = containerMasqueGatewayPTBReturnInboundIPv6(
-        ip6h, data_end, containerInterContainerMTU());
     if (switchboardClassifyWormholeIngressIPv6(ip6h, data_end, publicWormholeIngress) == false)
     {
       return NETKIT_DROP;
@@ -132,7 +123,7 @@ int ct_ingress(struct __sk_buff *skb)
   {
     return NETKIT_DROP;
   }
-  if (networkMode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST && !masqueGatewayInjection && !masqueGatewayPTBReturn)
+  if (networkMode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST)
   {
     struct switchboard_l4_ports l4 = {};
     if (protocol == BE_ETH_P_IP)
@@ -164,10 +155,7 @@ int ct_ingress(struct __sk_buff *skb)
     {
       return NETKIT_DROP;
     }
-    // The selected local gateway forwards this packet; the final container
-    // enforces its endpoint authorization after tunnel delivery.
-    if (!masqueGatewayInjection && !masqueGatewayPTBReturn &&
-        (networkMode == CONTAINER_NETWORK_DECLARED_ONLY ||
+    if ((networkMode == CONTAINER_NETWORK_DECLARED_ONLY ||
          switchboardCrossSiteContainerFlow(ip6h->saddr.s6_addr, ip6h->daddr.s6_addr)) &&
         switchboardContainerDestinationIPv6(ip6h->daddr.s6_addr))
     {

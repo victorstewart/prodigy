@@ -44,9 +44,7 @@
 #include <prodigy/container.contract.h>
 #include <prodigy/stateful.local.topology.handoff.h>
 #include <prodigy/runtime.trace.h>
-#include <prodigy/gateway.recovery.record.h>
 #include <prodigy/container.mesh.identity.h>
-#include <prodigy/cousin.session.h>
 #include <prodigy/declared.network.policy.h>
 #include <prodigy/machine.hardware.h>
 #include <prodigy/system.container.policy.h>
@@ -915,48 +913,13 @@ static bool prodigySyncOverlayValueMap(BPFProgram *program,
   return mapInfoAvailable && converged;
 }
 
-// Derive the worker's outbound site candidate from the authenticated target
-// snapshot and the existing local machine route. No candidate survives either
-// input, and a gateway's own direct site candidates keep precedence.
-static void prodigyAppendWorkerSiteRoutes(const SwitchboardOverlayRoutingConfig& config,
-                                                  Vector<SwitchboardOverlayMachineRoute>& result)
-{
-  for (const auto& candidate : config.cloudWorkerSiteRoutes)
-  {
-    if (std::none_of(config.machineRoutes.begin(), config.machineRoutes.end(),
-        [&](const auto& route) { return route.machineFragment == candidate.machineFragment; }))
-      result.push_back(candidate);
-  }
-  for (const auto& hop : config.publicIPv6TunnelLastHops)
-  {
-    if (!hop.delegatedGatewayMachineIdentity || hop.delegatedGatewayMachineIdentity != hop.gatewayMachineIdentity) continue;
-    const auto site = switchboardMakeOverlayDatacenterRouteKey(hop.peerSitePrefix.network.v6[11]);
-    if (std::any_of(config.machineRoutes.begin(), config.machineRoutes.end(),
-                    [&](const auto& route) { return route.machineFragment == site; })) continue;
-    auto gateway = std::find_if(config.machineRoutes.begin(), config.machineRoutes.end(),
-        [&](const auto& route) { return route.machineFragment == hop.gatewayMachineIdentity; });
-    if (gateway == config.machineRoutes.end() || !gateway->nextHop.is6 || gateway->nextHop.isNull() ||
-        !gateway->sourceAddress.is6 || gateway->sourceAddress.isNull() || gateway->localContainerRedirectFragment) continue;
-    auto candidate = *gateway;
-    candidate.machineFragment = site;
-    result.push_back(std::move(candidate));
-  }
-}
-
 static void prodigyBuildOverlayDesiredRoutes(const SwitchboardOverlayRoutingConfig& config,
                                              Vector<std::pair<switchboard_overlay_machine_route_key, switchboard_overlay_machine_route>>& desiredRoutesFull,
                                              Vector<std::pair<switchboard_overlay_machine_route_key, switchboard_overlay_machine_route>>& desiredRoutesLow8,
                                              Vector<std::pair<switchboard_overlay_machine_route_key, switchboard_overlay_site_route_set>>& desiredSiteRoutes)
 {
   uint8_t low8Counts[256] = {0};
-  Vector<SwitchboardOverlayMachineRoute> delegated;
-  prodigyAppendWorkerSiteRoutes(config, delegated);
   const auto *routes = &config.machineRoutes;
-  if (!delegated.empty())
-  {
-    delegated.insert(delegated.end(), config.machineRoutes.begin(), config.machineRoutes.end());
-    routes = &delegated;
-  }
 
   desiredRoutesFull.clear();
   desiredRoutesLow8.clear();
@@ -1050,27 +1013,6 @@ static void prodigyCollectDeclaredOverlayKeys(const ContainerPlan& plan, Vector<
   };
   collect(plan.subscriptionPairings);
   collect(plan.advertisementPairings);
-  // Replicated membership is another consumer even before service discovery.
-  for (const auto& member : plan.globalSingleWriterMembership.members)
-    if (member.privateIPv6.is6) prodigyAppendPairingOverlayKeys(member.privateIPv6.v6, keys);
-}
-
-static bool prodigyOverlaySiteRouteMirrorContains(
-    const ProdigyOverlayValueMirror<switchboard_overlay_machine_route_key,
-                                    switchboard_overlay_site_route_set>& installed,
-    const SwitchboardOverlayMachineRoute& route)
-{
-  if (installed.mapID == 0 || (route.machineFragment & 0x00ffffffu) != 0 ||
-      (route.machineFragment >> 24) == 0) return false;
-  switchboard_overlay_machine_route expected = {};
-  if (!switchboardBuildOverlayMachineRouteValue(route, expected)) return false;
-  const auto key = switchboardMakeOverlayMachineRouteKey(route.machineFragment);
-  const auto found = std::find_if(installed.entries.begin(), installed.entries.end(),
-      [&](const auto& entry) { return switchboardOverlayMachineRouteKeyEquals(entry.first, key); });
-  if (found == installed.entries.end() || !switchboardOverlaySiteRouteSetValid(found->second)) return false;
-  for (uint32_t index = 0; index < found->second.count; ++index)
-    if (switchboardOverlayMachineRouteEquals(found->second.candidates[index], expected)) return true;
-  return false;
 }
 
 static void prodigyBuildOverlayDesiredHostedIngressRoutes(const SwitchboardOverlayRoutingConfig& config,
@@ -1097,227 +1039,13 @@ static bool prodigyOverlayIngressPeer6KeyLess(const switchboard_overlay_ingress_
   return sourceOrder != 0 ? sourceOrder < 0 : std::memcmp(lhs.destination, rhs.destination, sizeof(lhs.destination)) < 0;
 }
 
-static bool prodigyIPv6AddressIsGUA(const uint8_t address[16])
-{
-  return address != nullptr && (address[0] & 0xe0u) == 0x20u;
-}
-
-static bool prodigyPublicIPv6TunnelIngressKeyLess(const switchboard_public_ipv6_tunnel_ingress_key& lhs,
-                                                  const switchboard_public_ipv6_tunnel_ingress_key& rhs)
-{
-  int sourceOrder = std::memcmp(lhs.source, rhs.source, sizeof(lhs.source));
-  return sourceOrder != 0 ? sourceOrder < 0 : std::memcmp(lhs.destination, rhs.destination, sizeof(lhs.destination)) < 0;
-}
-
-static bool prodigyPublicIPv6TunnelIngressValueEquals(const switchboard_public_ipv6_tunnel_ingress_value& lhs,
-                                                      const switchboard_public_ipv6_tunnel_ingress_value& rhs)
-{
-  return std::memcmp(&lhs, &rhs, sizeof(lhs)) == 0;
-}
-
-static bool prodigyPublicIPv6TunnelSiteKeyLess(const switchboard_public_ipv6_tunnel_site_key& lhs,
-                                               const switchboard_public_ipv6_tunnel_site_key& rhs)
-{
-  int peerOrder = std::memcmp(lhs.peer_site_prefix, rhs.peer_site_prefix, sizeof(lhs.peer_site_prefix));
-  return peerOrder != 0 ? peerOrder < 0 : std::memcmp(lhs.local_site_prefix, rhs.local_site_prefix, sizeof(lhs.local_site_prefix)) < 0;
-}
-
-static bool prodigyBuildPublicIPv6TunnelIngressEntries(
-    const Vector<SwitchboardPublicIPv6TunnelIngress>& grants,
-    Vector<std::pair<switchboard_public_ipv6_tunnel_ingress_key, switchboard_public_ipv6_tunnel_ingress_value>>& entries)
-{
-  entries.clear();
-  entries.reserve(grants.size());
-  for (const SwitchboardPublicIPv6TunnelIngress& grant : grants)
-  {
-    if (!grant.peerEndpoint.is6 || !grant.localEndpoint.is6 || grant.peerEndpoint.isNull() || grant.localEndpoint.isNull() ||
-        prodigyIPv6AddressIsGUA(grant.peerEndpoint.v6) == false || prodigyIPv6AddressIsGUA(grant.localEndpoint.v6) == false ||
-        grant.peerEndpoint.equals(grant.localEndpoint) || !grant.peerSitePrefix.network.is6 || !grant.localSitePrefix.network.is6 ||
-        grant.peerSitePrefix.cidr != 96 || grant.localSitePrefix.cidr != 96 ||
-        grant.peerSitePrefix.equals(grant.peerSitePrefix.canonicalized()) == false ||
-        grant.localSitePrefix.equals(grant.localSitePrefix.canonicalized()) == false ||
-        grant.peerSitePrefix.equals(grant.localSitePrefix))
-    {
-      entries.clear();
-      return false;
-    }
-
-    switchboard_public_ipv6_tunnel_ingress_key key = {};
-    switchboard_public_ipv6_tunnel_ingress_value value = {};
-    std::memcpy(key.source, grant.peerEndpoint.v6, sizeof(key.source));
-    std::memcpy(key.destination, grant.localEndpoint.v6, sizeof(key.destination));
-    std::memcpy(value.peer_site_prefix, grant.peerSitePrefix.network.v6, sizeof(value.peer_site_prefix));
-    std::memcpy(value.local_site_prefix, grant.localSitePrefix.network.v6, sizeof(value.local_site_prefix));
-    if (grant.peerMachineIdentity && (!switchboardOverlayMachineIdentityIsValid(grant.peerMachineIdentity) ||
-        (grant.peerMachineIdentity >> 24) != grant.peerSitePrefix.network.v6[11])) { entries.clear(); return false; }
-    value.peer_machine = grant.peerMachineIdentity;
-    value.owner_machine = grant.ownerMachineIdentity;
-    entries.emplace_back(key, value);
-  }
-
-  std::sort(entries.begin(), entries.end(), [](const auto& lhs, const auto& rhs) {
-    return prodigyPublicIPv6TunnelIngressKeyLess(lhs.first, rhs.first);
-  });
-  for (uint32_t index = 1; index < entries.size(); ++index)
-  {
-    if (prodigyPublicIPv6TunnelIngressKeyLess(entries[index - 1].first, entries[index].first) == false &&
-        prodigyPublicIPv6TunnelIngressKeyLess(entries[index].first, entries[index - 1].first) == false)
-    {
-      // One public /128 pair has exactly one authenticated source/destination
-      // site pair.  Ambiguity must fail closed, including duplicate records.
-      entries.clear();
-      return false;
-    }
-  }
-  return true;
-}
-
-static bool prodigyPublicIPv6TunnelIngressContainsOuterPair(const SwitchboardOverlayRoutingConfig& config,
-                                                            const switchboard_overlay_ingress_peer6_key& peer)
-{
-  for (const SwitchboardPublicIPv6TunnelIngress& grant : config.publicIPv6TunnelIngress)
-  {
-    if (grant.peerEndpoint.is6 && grant.localEndpoint.is6 &&
-        std::memcmp(peer.source, grant.peerEndpoint.v6, sizeof(peer.source)) == 0 &&
-        std::memcmp(peer.destination, grant.localEndpoint.v6, sizeof(peer.destination)) == 0)
-    {
-      return true;
-    }
-  }
-  return false;
-}
-
-static bool prodigyPublicIPv6TunnelLastHopKeyLess(const switchboard_public_ipv6_tunnel_last_hop_key& lhs,
-                                                  const switchboard_public_ipv6_tunnel_last_hop_key& rhs)
-{
-  int sourceOrder = std::memcmp(lhs.source, rhs.source, sizeof(lhs.source));
-  if (sourceOrder != 0) return sourceOrder < 0;
-  int destinationOrder = std::memcmp(lhs.destination, rhs.destination, sizeof(lhs.destination));
-  return destinationOrder != 0 ? destinationOrder < 0 :
-      std::memcmp(lhs.peer_site_prefix, rhs.peer_site_prefix, sizeof(lhs.peer_site_prefix)) < 0;
-}
-
-static bool prodigyPublicIPv6TunnelLastHopValueEquals(const switchboard_public_ipv6_tunnel_last_hop_value& lhs,
-                                                      const switchboard_public_ipv6_tunnel_last_hop_value& rhs)
-{
-  return std::memcmp(&lhs, &rhs, sizeof(lhs)) == 0;
-}
-
-static bool prodigyPublicIPv6TunnelLastHopOuterKeyLess(const switchboard_public_ipv6_tunnel_last_hop_outer_key& lhs,
-                                                       const switchboard_public_ipv6_tunnel_last_hop_outer_key& rhs)
-{
-  int sourceOrder = std::memcmp(lhs.source, rhs.source, sizeof(lhs.source));
-  return sourceOrder != 0 ? sourceOrder < 0 :
-      std::memcmp(lhs.destination, rhs.destination, sizeof(lhs.destination)) < 0;
-}
-
-static bool prodigyBuildPublicIPv6TunnelLastHopEntries(
-    const SwitchboardOverlayRoutingConfig& config,
-    Vector<std::pair<switchboard_public_ipv6_tunnel_last_hop_key, switchboard_public_ipv6_tunnel_last_hop_value>>& entries)
-{
-  entries.clear();
-  entries.reserve(config.publicIPv6TunnelLastHops.size());
-  for (const SwitchboardPublicIPv6TunnelLastHop& hop : config.publicIPv6TunnelLastHops)
-  {
-    if (hop.gatewayMachineIdentity == 0 || !hop.peerSitePrefix.network.is6 || !hop.localSitePrefix.network.is6 ||
-        hop.peerSitePrefix.cidr != 96 || hop.localSitePrefix.cidr != 96 ||
-        hop.peerSitePrefix.equals(hop.peerSitePrefix.canonicalized()) == false ||
-        hop.localSitePrefix.equals(hop.localSitePrefix.canonicalized()) == false ||
-        hop.peerSitePrefix.equals(hop.localSitePrefix))
-    {
-      entries.clear();
-      return false;
-    }
-
-    const SwitchboardOverlayMachineRoute *gatewayRoute = nullptr;
-    for (const SwitchboardOverlayMachineRoute& route : config.machineRoutes)
-    {
-      if (route.machineFragment != hop.gatewayMachineIdentity) continue;
-      if (gatewayRoute != nullptr || route.localContainerRedirectFragment != 0 || !route.nextHop.is6 ||
-          !route.sourceAddress.is6 || route.nextHop.isNull() || route.sourceAddress.isNull() ||
-          route.nextHop.equals(route.sourceAddress))
-      {
-        entries.clear();
-        return false;
-      }
-      gatewayRoute = &route;
-    }
-    if (gatewayRoute == nullptr)
-    {
-      entries.clear();
-      return false;
-    }
-
-    switchboard_public_ipv6_tunnel_last_hop_key key = {};
-    switchboard_public_ipv6_tunnel_last_hop_value value = {};
-    std::memcpy(key.source, gatewayRoute->nextHop.v6, sizeof(key.source));
-    std::memcpy(key.destination, gatewayRoute->sourceAddress.v6, sizeof(key.destination));
-    std::memcpy(key.peer_site_prefix, hop.peerSitePrefix.network.v6, sizeof(key.peer_site_prefix));
-    std::memcpy(value.peer_site_prefix, hop.peerSitePrefix.network.v6, sizeof(value.peer_site_prefix));
-    std::memcpy(value.local_site_prefix, hop.localSitePrefix.network.v6, sizeof(value.local_site_prefix));
-    entries.emplace_back(key, value);
-  }
-
-  std::sort(entries.begin(), entries.end(), [](const auto& lhs, const auto& rhs) {
-    return prodigyPublicIPv6TunnelLastHopKeyLess(lhs.first, rhs.first);
-  });
-  for (uint32_t index = 1; index < entries.size(); ++index)
-  {
-    if (!prodigyPublicIPv6TunnelLastHopKeyLess(entries[index - 1].first, entries[index].first) &&
-        !prodigyPublicIPv6TunnelLastHopKeyLess(entries[index].first, entries[index - 1].first))
-    {
-      entries.clear();
-      return false;
-    }
-  }
-  return true;
-}
-
-static bool prodigyPublicIPv6TunnelLastHopContainsOuterPair(
-    const Vector<std::pair<switchboard_public_ipv6_tunnel_last_hop_key, switchboard_public_ipv6_tunnel_last_hop_value>>& entries,
-    const switchboard_overlay_ingress_peer6_key& peer)
-{
-  for (const auto& entry : entries)
-  {
-    if (std::memcmp(entry.first.source, peer.source, sizeof(peer.source)) == 0 &&
-        std::memcmp(entry.first.destination, peer.destination, sizeof(peer.destination)) == 0)
-    {
-      return true;
-    }
-  }
-  return false;
-}
-
-static bool prodigySyncPublicIPv6TunnelIngress(BPFProgram *program, const SwitchboardOverlayRoutingConfig& config,
-                                               ProdigyOverlayValueMirror<switchboard_public_ipv6_tunnel_ingress_key,
-                                                                         switchboard_public_ipv6_tunnel_ingress_value>& installed)
-{
-  Vector<std::pair<switchboard_public_ipv6_tunnel_ingress_key, switchboard_public_ipv6_tunnel_ingress_value>> desired = {};
-  if (prodigyBuildPublicIPv6TunnelIngressEntries(config.publicIPv6TunnelIngress, desired) == false)
-  {
-    return false;
-  }
-  return prodigySyncOverlayValueMap(program, "ovl_pubtun6"_ctv, installed, desired,
-                                    prodigyPublicIPv6TunnelIngressKeyLess, prodigyPublicIPv6TunnelIngressValueEquals);
-}
-
-static bool prodigySyncPublicIPv6TunnelTransit(BPFProgram *program, const SwitchboardOverlayRoutingConfig& config,
-                                               ProdigyOverlayValueMirror<switchboard_public_ipv6_tunnel_ingress_key,
-                                                                         switchboard_public_ipv6_tunnel_ingress_value>& installed)
-{
-  Vector<std::pair<switchboard_public_ipv6_tunnel_ingress_key, switchboard_public_ipv6_tunnel_ingress_value>> desired = {};
-  if (prodigyBuildPublicIPv6TunnelIngressEntries(config.publicIPv6TunnelTransit, desired) == false) return false;
-  return prodigySyncOverlayValueMap(program, "ovl_pubtrans6"_ctv, installed, desired,
-                                    prodigyPublicIPv6TunnelIngressKeyLess, prodigyPublicIPv6TunnelIngressValueEquals);
-}
-
 static bool prodigyUsesScopedPrivateOverlay(const SwitchboardOverlayMachineRoute& route)
 {
   auto linkLocal = [](const IPAddress& ip) {
     return ip.is6 && ip.v6[0] == 0xfe && (ip.v6[1] & 0xc0) == 0x80;
   };
   return switchboardOverlayMachineIdentityIsValid(route.machineFragment) &&
-         !route.useGatewayMAC && !route.localContainerRedirectFragment &&
+         !route.useGatewayMAC &&
          linkLocal(route.sourceAddress) && linkLocal(route.nextHop);
 }
 
@@ -1328,13 +1056,13 @@ static bool prodigySyncOverlayEgressDevices(BPFProgram *program, const Switchboa
   using Value = switchboard_overlay_egress_device6_value;
   Vector<std::pair<Key, Value>> desired = {};
   ifaddrs *interfaces = nullptr;
-  const bool needed = !config.publicIPv6TunnelIngress.empty() || !config.publicIPv6TunnelTransit.empty() ||
+  const bool needed =
       std::any_of(config.machineRoutes.begin(), config.machineRoutes.end(), prodigyUsesScopedPrivateOverlay);
   bool valid = !needed || getifaddrs(&interfaces) == 0;
   if (needed && valid) for (const auto& route : config.machineRoutes)
   {
     if (!switchboardOverlayMachineIdentityIsValid(route.machineFragment) || !route.sourceAddress.is6 ||
-        route.sourceAddress.isNull() || route.localContainerRedirectFragment) continue;
+        route.sourceAddress.isNull()) continue;
     const char *name = nullptr;
     for (auto *item = interfaces; item; item = item->ifa_next)
     {
@@ -1368,67 +1096,6 @@ static bool prodigySyncOverlayEgressDevices(BPFProgram *program, const Switchboa
       [](const Value& a, const Value& b) { return !std::memcmp(&a, &b, sizeof(a)); }) && valid;
 }
 
-static bool prodigySyncPublicIPv6TunnelLastHops(BPFProgram *program, const SwitchboardOverlayRoutingConfig& config,
-                                                ProdigyOverlayValueMirror<switchboard_public_ipv6_tunnel_last_hop_key,
-                                                                          switchboard_public_ipv6_tunnel_last_hop_value>& installed)
-{
-  Vector<std::pair<switchboard_public_ipv6_tunnel_last_hop_key, switchboard_public_ipv6_tunnel_last_hop_value>> desired = {};
-  if (prodigyBuildPublicIPv6TunnelLastHopEntries(config, desired) == false) return false;
-  return prodigySyncOverlayValueMap(program, "ovl_publhop6"_ctv, installed, desired,
-                                    prodigyPublicIPv6TunnelLastHopKeyLess, prodigyPublicIPv6TunnelLastHopValueEquals);
-}
-
-static bool prodigySyncPublicIPv6TunnelLastHopOuters(
-    BPFProgram *program, const SwitchboardOverlayRoutingConfig& config,
-    ProdigyOverlayPresenceMirror<switchboard_public_ipv6_tunnel_last_hop_outer_key>& installed)
-{
-  Vector<std::pair<switchboard_public_ipv6_tunnel_last_hop_key, switchboard_public_ipv6_tunnel_last_hop_value>> entries = {};
-  if (prodigyBuildPublicIPv6TunnelLastHopEntries(config, entries) == false) return false;
-  Vector<switchboard_public_ipv6_tunnel_last_hop_outer_key> outers = {};
-  outers.reserve(entries.size());
-  for (const auto& entry : entries)
-  {
-    switchboard_public_ipv6_tunnel_last_hop_outer_key outer = {};
-    std::memcpy(outer.source, entry.first.source, sizeof(outer.source));
-    std::memcpy(outer.destination, entry.first.destination, sizeof(outer.destination));
-    outers.push_back(outer);
-  }
-  std::sort(outers.begin(), outers.end(), prodigyPublicIPv6TunnelLastHopOuterKeyLess);
-  outers.erase(std::unique(outers.begin(), outers.end(), [](const auto& lhs, const auto& rhs) {
-    return !prodigyPublicIPv6TunnelLastHopOuterKeyLess(lhs, rhs) &&
-        !prodigyPublicIPv6TunnelLastHopOuterKeyLess(rhs, lhs);
-  }), outers.end());
-  return prodigySyncOverlayPresenceMap(program, "ovl_plhopout6"_ctv, installed, outers,
-                                       prodigyPublicIPv6TunnelLastHopOuterKeyLess);
-}
-
-static bool prodigySyncPublicIPv6TunnelSites(BPFProgram *program, const SwitchboardOverlayRoutingConfig& config,
-                                             ProdigyOverlayPresenceMirror<switchboard_public_ipv6_tunnel_site_key>& installed)
-{
-  Vector<std::pair<switchboard_public_ipv6_tunnel_ingress_key, switchboard_public_ipv6_tunnel_ingress_value>> ingress = {};
-  if (prodigyBuildPublicIPv6TunnelIngressEntries(config.publicIPv6TunnelIngress, ingress) == false) return false;
-  Vector<std::pair<switchboard_public_ipv6_tunnel_last_hop_key, switchboard_public_ipv6_tunnel_last_hop_value>> lastHops = {};
-  if (prodigyBuildPublicIPv6TunnelLastHopEntries(config, lastHops) == false) return false;
-  Vector<switchboard_public_ipv6_tunnel_site_key> sites = {};
-  sites.reserve(ingress.size() + lastHops.size());
-  for (const auto& entry : ingress)
-  {
-    switchboard_public_ipv6_tunnel_site_key key = {};
-    std::memcpy(key.peer_site_prefix, entry.second.peer_site_prefix, sizeof(key.peer_site_prefix));
-    std::memcpy(key.local_site_prefix, entry.second.local_site_prefix, sizeof(key.local_site_prefix));
-    sites.push_back(key);
-  }
-  for (const auto& entry : lastHops)
-  {
-    switchboard_public_ipv6_tunnel_site_key key = {};
-    std::memcpy(key.peer_site_prefix, entry.first.peer_site_prefix, sizeof(key.peer_site_prefix));
-    std::memcpy(key.local_site_prefix, entry.second.local_site_prefix, sizeof(key.local_site_prefix));
-    sites.push_back(key);
-  }
-  return prodigySyncOverlayPresenceMap(program, "ovl_pubsite6"_ctv, installed, sites,
-                                       prodigyPublicIPv6TunnelSiteKeyLess);
-}
-
 static bool prodigySyncOverlayIngressPeers(BPFProgram *program,
                                            const SwitchboardOverlayRoutingConfig& config,
                                            ProdigyOverlayPresenceMirror<switchboard_overlay_ingress_peer4_key>& installed4,
@@ -1436,11 +1103,8 @@ static bool prodigySyncOverlayIngressPeers(BPFProgram *program,
 {
   Vector<switchboard_overlay_ingress_peer4_key> peers4 = {};
   Vector<switchboard_overlay_ingress_peer6_key> peers6 = {};
-  Vector<std::pair<switchboard_public_ipv6_tunnel_last_hop_key, switchboard_public_ipv6_tunnel_last_hop_value>> lastHops = {};
-  if (prodigyBuildPublicIPv6TunnelLastHopEntries(config, lastHops) == false) return false;
   for (const SwitchboardOverlayMachineRoute& route : config.machineRoutes)
   {
-    if (route.localContainerRedirectFragment != 0) continue;
     switchboard_overlay_machine_route value = {};
     if (switchboardBuildOverlayMachineRouteValue(route, value) == false)
     {
@@ -1456,11 +1120,8 @@ static bool prodigySyncOverlayIngressPeers(BPFProgram *program,
       switchboard_overlay_ingress_peer6_key key = {};
       std::memcpy(key.source, value.next_hop6, sizeof(key.source));
       std::memcpy(key.destination, value.source6, sizeof(key.destination));
-      if (prodigyPublicIPv6TunnelIngressContainsOuterPair(config, key) == false &&
-          prodigyPublicIPv6TunnelLastHopContainsOuterPair(lastHops, key) == false)
-      {
-        peers6.push_back(key);
-      }
+      peers6.push_back(key);
+
     }
   }
 
@@ -1662,78 +1323,6 @@ static bool enableContainerTCPFastOpen(uint64_t containerUUID, String *failureRe
              errno,
              strerror(errno));
   return false;
-}
-
-// A cross-cluster gateway is the only container that forwards an accepted
-// CONNECT-IP packet between its netkit and private tunnel. This routine never
-// suspends while joined to the peer namespace; a failed restoration is fatal.
-static bool configureCrossClusterMasqueGatewayIPv6Forwarding(
-    int peerNetworkNamespaceFD, int callerNetworkNamespaceFD,
-    const String& peerDevice, uint64_t containerUUID, String *failureReport = nullptr)
-{
-#ifdef __linux__
-  if (peerNetworkNamespaceFD < 0 || callerNetworkNamespaceFD < 0 || peerDevice.size() == 0)
-  {
-    if (failureReport) failureReport->assign("gateway IPv6 forwarding namespace is unavailable"_ctv);
-    return false;
-  }
-  struct stat peerNamespace = {}, callerNamespace = {}, currentNamespace = {};
-  if (fstat(peerNetworkNamespaceFD, &peerNamespace) != 0 || fstat(callerNetworkNamespaceFD, &callerNamespace) != 0 ||
-      stat("/proc/self/ns/net", &currentNamespace) != 0 ||
-      (peerNamespace.st_dev == callerNamespace.st_dev && peerNamespace.st_ino == callerNamespace.st_ino) ||
-      currentNamespace.st_dev != callerNamespace.st_dev || currentNamespace.st_ino != callerNamespace.st_ino)
-  {
-    if (failureReport) failureReport->assign("gateway IPv6 forwarding namespace identity is unsafe"_ctv);
-    return false;
-  }
-  if (::setns(peerNetworkNamespaceFD, CLONE_NEWNET) != 0)
-  {
-    if (failureReport) failureReport->snprintf<"gateway IPv6 forwarding could not join namespace for container {itoa}: {}"_ctv>(
-        containerUUID, String(strerror(errno)));
-    return false;
-  }
-  bool configured = true;
-  int configurationErrno = 0;
-  String peerDeviceText = {};
-  peerDeviceText.assign(peerDevice);
-  const char *scopes[] = {"all", "default", peerDeviceText.c_str()};
-  String path = {};
-  for (const char *scope : scopes)
-  {
-    path.assign("/proc/sys/net/ipv6/conf/"_ctv); path.append(scope); path.append("/forwarding"_ctv);
-    if (writeProcSysctlValue(path.c_str(), "1") == false) { configurationErrno = errno; configured = false; break; }
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    char actual[2] = {};
-    const ssize_t actualBytes = fd >= 0 ? read(fd, actual, sizeof(actual)) : -1;
-    if (fd >= 0) close(fd);
-    if (actualBytes != 2 || actual[0] != '1' || actual[1] != '\n')
-    {
-      configurationErrno = actualBytes < 0 ? errno : EIO;
-      configured = false;
-      break;
-    }
-  }
-  const bool restored = ::setns(callerNetworkNamespaceFD, CLONE_NEWNET) == 0;
-  const int restoreErrno = errno;
-  if (!restored)
-  {
-    basics_log("gateway IPv6 forwarding namespace restoration failed uuid=%llu errno=%d(%s)\n",
-               (unsigned long long)containerUUID, restoreErrno, strerror(restoreErrno));
-    std::abort();
-  }
-  if (!configured)
-  {
-    if (failureReport) failureReport->snprintf<"gateway IPv6 forwarding setup failed for container {itoa}"_ctv>(containerUUID);
-    basics_log("gateway IPv6 forwarding setup failed uuid=%llu path=%s errno=%d(%s)\n",
-               (unsigned long long)containerUUID, path.c_str(), configurationErrno, strerror(configurationErrno));
-    return false;
-  }
-  return true;
-#else
-  (void)peerNetworkNamespaceFD; (void)callerNetworkNamespaceFD; (void)peerDevice; (void)containerUUID;
-  if (failureReport) failureReport->assign("gateway IPv6 forwarding requires Linux namespaces"_ctv);
-  return false;
-#endif
 }
 
 static std::filesystem::path prodigyFilesystemPathFromString(const String& path)
@@ -1994,7 +1583,6 @@ public:
   String storagePayloadPath;
   String runtimePath;
   String neuronListenerPath;
-  bool gatewayReadinessListenerReady = false;
   Vector<StorageLoopDevice> storageLoopDevices;
 
   bool isSystemContainer(void) const
@@ -2016,84 +1604,6 @@ public:
     runtimePath.append(runtimeName);
     neuronListenerPath.assign(runtimePath);
     neuronListenerPath.append("/neuron.soc"_ctv);
-  }
-
-  static bool gatewayReadinessDirectoryPath(uint128_t uuid, String& path)
-  {
-    if (uuid == 0) return false;
-    String runtimeName = {};
-    runtimeName.assignItoa(uuid);
-    path.assign(containerRuntimeRootPath);
-    path.append("/"_ctv);
-    path.append(runtimeName);
-    return true;
-  }
-
-  static bool gatewayReadinessSocketPath(uint128_t uuid, const String& token, String& path)
-  {
-    if (token.size() < 32 || gatewayReadinessDirectoryPath(uuid, path) == false) return false;
-    path.append("/masque-gateway-ready.soc"_ctv);
-    return true;
-  }
-
-  static bool gatewayReadinessPeerIDsMatch(uint32_t expectedHostID, uid_t uid, gid_t gid)
-  {
-    return uid == uid_t(expectedHostID) && gid == gid_t(expectedHostID);
-  }
-
-  static bool gatewayReadinessSocketFDValid(int fd, uid_t uid, gid_t gid)
-  {
-    struct stat info = {};
-    return fd >= 0 && fstat(fd, &info) == 0 && S_ISSOCK(info.st_mode) &&
-        info.st_uid == uid && info.st_gid == gid && (info.st_mode & 07777) == 0600;
-  }
-
-  static bool gatewayReadinessDirectoryFDValid(int fd)
-  {
-    struct stat info = {};
-    return fd >= 0 && fstat(fd, &info) == 0 && S_ISDIR(info.st_mode) &&
-        info.st_uid == 0 && (info.st_mode & (S_IWGRP | S_IWOTH)) == 0;
-  }
-
-  static bool gatewayReadinessDirectoryMountFDValid(int fd)
-  {
-    struct stat info = {};
-    return fd >= 0 && fstat(fd, &info) == 0 && S_ISDIR(info.st_mode) &&
-        (info.st_mode & 07777) == 0711;
-  }
-
-  static int gatewayReadinessDetachedMount(int directoryFD)
-  {
-    if (Container::gatewayReadinessDirectoryFDValid(directoryFD) == false)
-    {
-      errno = EPERM;
-      return -1;
-    }
-    int mountFD = int(syscall(SYS_open_tree, directoryFD, "", OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_EMPTY_PATH));
-    if (mountFD < 0) return -1;
-    struct mount_attr attributes = {};
-    attributes.attr_set = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC;
-    if (syscall(SYS_mount_setattr, mountFD, "", AT_EMPTY_PATH, &attributes, sizeof(attributes)) != 0)
-    {
-      int saved = errno; ::close(mountFD); errno = saved; return -1;
-    }
-    return mountFD;
-  }
-
-  bool gatewayReadinessMountPath(String& path) const
-  {
-    return plan.system.kind == SystemContainerKind::crossClusterMasqueGateway &&
-        gatewayReadinessSocketPath(plan.uuid, plan.system.gatewayLaunchToken, path) &&
-        path == plan.system.gatewayReadinessSocket;
-  }
-
-  bool gatewayReadinessMountDirectoryPath(String& path) const
-  {
-    String socketPath = {};
-    return plan.system.kind == SystemContainerKind::crossClusterMasqueGateway &&
-        gatewayReadinessSocketPath(plan.uuid, plan.system.gatewayLaunchToken, socketPath) &&
-        socketPath == plan.system.gatewayReadinessSocket &&
-        gatewayReadinessDirectoryPath(plan.uuid, path);
   }
 
   bool systemEgressConstrained(void) const
@@ -2445,7 +1955,7 @@ private:
 
 public:
 
-  bool syncPeerOverlayRoutingProgram(const uint8_t *activatingPeer = nullptr, uint128_t removingSession = 0)
+  bool syncPeerOverlayRoutingProgram(const uint8_t *activatingPeer = nullptr)
   {
     if (thisNeuron == nullptr)
     {
@@ -2463,7 +1973,6 @@ public:
     {
       Vector<uint32_t> keys = {};
       prodigyCollectDeclaredOverlayKeys(plan, keys);
-      thisNeuron->appendPrivateCousinOverlayKeys(plan.uuid, removingSession, keys);
       if (activatingPeer) prodigyAppendPairingOverlayKeys(activatingPeer, keys);
       std::sort(keys.begin(), keys.end());
       scoped.containerNetworkViaOverlay = overlayConfig->containerNetworkViaOverlay;
@@ -2472,11 +1981,6 @@ public:
       for (const auto& route : overlayConfig->machineRoutes)
         if (std::binary_search(keys.begin(), keys.end(), route.machineFragment))
           scoped.machineRoutes.push_back(route);
-      Vector<SwitchboardOverlayMachineRoute> delegated;
-      prodigyAppendWorkerSiteRoutes(*overlayConfig, delegated);
-      for (auto& route : delegated)
-        if (std::binary_search(keys.begin(), keys.end(), route.machineFragment))
-          scoped.machineRoutes.push_back(std::move(route));
       overlayConfig = &scoped;
     }
 
@@ -2607,11 +2111,6 @@ public:
     return ready;
   }
 
-  bool peerOverlaySiteRouteInstalled(const SwitchboardOverlayMachineRoute& route) const
-  {
-    return peer_program != nullptr &&
-        prodigyOverlaySiteRouteMirrorContains(installedPeerOverlaySiteRouteSets, route);
-  }
 
   uint32_t localContainerID(void) const
   {
@@ -2705,104 +2204,6 @@ public:
     return ok;
   }
 
-  // These methods own only the local BPF-map write.  Callers must have already
-  // authenticated and bound the pair-control record; this layer deliberately
-  // has no parser or plaintext control command that could manufacture a grant.
-  static bool installVerifiedPairAdmissionRoute(BPFProgram *program,
-                                                const switchboard_pair_admission_route_key& routeKey,
-                                                const switchboard_pair_admission_route_policy& route)
-  {
-    if (program == nullptr || route.state != SWITCHBOARD_PAIR_ADMISSION_ROUTE_ACTIVE || route.expires_at_ns == 0)
-    {
-      return false;
-    }
-    bool routeInstalled = false;
-    program->openMap("wh_pair_routes"_ctv, [&](int mapFD) -> void {
-      routeInstalled = mapFD >= 0 && bpf_map_update_elem(mapFD, &routeKey, &route, BPF_ANY) == 0;
-    });
-    return routeInstalled;
-  }
-
-  static bool installVerifiedPairAdmissionGrant(BPFProgram *program,
-                                                const switchboard_pair_admission_grant_key& key,
-                                                const switchboard_pair_admission_grant& grant)
-  {
-    if (program == nullptr || grant.state != SWITCHBOARD_PAIR_ADMISSION_PENDING || grant.initial_syn_sequence != 0 ||
-        grant.expires_at_ns == 0 || grant.target_container[0] == 0 || grant.target_container[4] == 0)
-    {
-      return false;
-    }
-    const uint32_t machine = (uint32_t(grant.target_container[1]) << 16) |
-                             (uint32_t(grant.target_container[2]) << 8) | uint32_t(grant.target_container[3]);
-    if (machine == 0 || machine != grant.target_machine_fragment)
-    {
-      return false;
-    }
-    switchboard_pair_admission_route_key routeKey = {grant.pair_uuid_hi, grant.pair_uuid_lo, grant.route_uuid_hi, grant.route_uuid_lo};
-    switchboard_pair_admission_route_policy route = {};
-    bool routeCurrent = false;
-    bool grantInstalled = false;
-    program->openMap("wh_pair_routes"_ctv, [&](int mapFD) -> void {
-      // The immutable grant captures the initial authenticated lease exactly.
-      // Later authenticated renewals advance only the route policy, which is
-      // deliberately the sole renewable deadline for this capability.
-      routeCurrent = mapFD >= 0 && bpf_map_lookup_elem(mapFD, &routeKey, &route) == 0 &&
-                     route.state == SWITCHBOARD_PAIR_ADMISSION_ROUTE_ACTIVE && route.expires_at_ns == grant.expires_at_ns &&
-                     route.route_generation == grant.route_generation && route.root_generation == grant.root_generation &&
-                     route.key_epoch == grant.key_epoch;
-    });
-    if (routeCurrent == false)
-    {
-      return false;
-    }
-    program->openMap("wh_pair_grants"_ctv, [&](int mapFD) -> void {
-      grantInstalled = mapFD >= 0 && bpf_map_update_elem(mapFD, &key, &grant, BPF_NOEXIST) == 0;
-    });
-    return grantInstalled;
-  }
-
-  // Remove only the exact grant recorded by the authenticated Neuron owner.
-  // A reused tuple belonging to another session/root/epoch is never deleted.
-  static bool removeVerifiedPairAdmissionGrant(BPFProgram *program,
-                                                const switchboard_pair_admission_grant_key& key,
-                                                const switchboard_pair_admission_route_key& routeKey,
-                                                uint64_t rootGeneration, uint64_t keyEpoch)
-  {
-    if (program == nullptr) return false;
-    bool removed = false;
-    program->openMap("wh_pair_grants"_ctv, [&](int mapFD) -> void {
-      if (mapFD < 0) return;
-      switchboard_pair_admission_grant current = {};
-      if (bpf_map_lookup_elem(mapFD, &key, &current) != 0) {
-        removed = errno == ENOENT;
-        return;
-      }
-      const bool exact = current.pair_uuid_hi == routeKey.pair_uuid_hi &&
-          current.pair_uuid_lo == routeKey.pair_uuid_lo &&
-          current.route_uuid_hi == routeKey.route_uuid_hi &&
-          current.route_uuid_lo == routeKey.route_uuid_lo &&
-          current.route_generation == 1 && current.root_generation == rootGeneration &&
-          current.key_epoch == keyEpoch;
-      removed = exact && bpf_map_delete_elem(mapFD, &key) == 0;
-    });
-    return removed;
-  }
-
-  static bool revokeVerifiedPairAdmissionRoute(BPFProgram *program,
-                                               const switchboard_pair_admission_route_key& key,
-                                               const switchboard_pair_admission_route_policy& revoked)
-  {
-    if (program == nullptr || revoked.state != SWITCHBOARD_PAIR_ADMISSION_ROUTE_REVOKED)
-    {
-      return false;
-    }
-    bool updated = false;
-    program->openMap("wh_pair_routes"_ctv, [&](int mapFD) -> void {
-      updated = mapFD >= 0 && bpf_map_update_elem(mapFD, &key, &revoked, BPF_ANY) == 0;
-    });
-    return updated;
-  }
-
   template <typename Key, StringType MapName>
   static bool syncBPFSet(BPFProgram *program, MapName&& mapName, const Vector<Key>& desired)
   {
@@ -2852,89 +2253,6 @@ public:
   bool clearAuthorizedTCPFlows(void)
   {
     return clearBPFMap<flow_key>(peer_program, "ct_tcp_flows"_ctv);
-  }
-
-  static bool privateSessionTCPFlow(const ProdigyCousinSessionRecord& session,
-                                    CousinRouteHalf half, flow_key& flow)
-  {
-    flow = {};
-    if (!prodigyCousinSessionRecordValid(session) ||
-        !prodigyCousinSessionUsesPrivateContainerEndpoints(session) ||
-        !cousinRouteHalfValid(half)) return false;
-    const bool source = half == CousinRouteHalf::source;
-    std::memcpy(flow.srcv6, source ? session.sourceAddress.v6 : session.destination.publicAddress.v6, 16);
-    std::memcpy(flow.dstv6, source ? session.destination.publicAddress.v6 : session.sourceAddress.v6, 16);
-    flow.port16[0] = htons(source ? session.sourceTCPPort : session.destination.publicTCPPort);
-    flow.port16[1] = htons(source ? session.destination.publicTCPPort : session.sourceTCPPort);
-    flow.proto = IPPROTO_TCP;
-    return true;
-  }
-
-  bool applyPrivateSessionTCPFlow(const ProdigyCousinSessionRecord& session,
-                                  CousinRouteHalf half, uint64_t expiresAtNs, bool revoke)
-  {
-    flow_key flow = {};
-    if (!privateSessionTCPFlow(session, half, flow) || !peer_program || !primary_program ||
-        (!revoke && expiresAtNs == 0)) return false;
-    uint128_t peerAddress = 0;
-    std::memcpy(&peerAddress, flow.dstv6, sizeof(peerAddress));
-    if (!revoke && !pairingForwardingReady(peerAddress))
-    {
-      if (plan.networkAccess == ContainerNetworkAccess::declaredOnly)
-        (void)syncPeerOverlayRoutingProgram(nullptr, session.sessionUUID);
-      return false;
-    }
-    const uint64_t hi = uint64_t(session.sessionUUID >> 64), lo = uint64_t(session.sessionUUID);
-    bool applied = false;
-    // The two directions may have separate learned-flow caches. Session
-    // authority is installed in both programs before acknowledging the lease.
-    peer_program->openMap("ct_tcp_grants"_ctv, [&](int peerFD) {
-      if (peerFD < 0) return;
-      primary_program->openMap("ct_tcp_grants"_ctv, [&](int primaryFD) {
-        if (primaryFD < 0) return;
-        const int maps[] = {peerFD, primaryFD};
-        bool present[2] = {};
-        for (unsigned i = 0; i < 2; ++i) {
-          container_tcp_authorization previous = {};
-          const int found = bpf_map_lookup_elem(maps[i], &flow, &previous);
-          if (found != 0 && errno != ENOENT) return;
-          present[i] = found == 0;
-          // Only the exact retained session may renew or remove its tuple.
-          if (present[i] && (previous.authorizationHi != hi || previous.authorizationLo != lo)) return;
-        }
-        if (revoke) {
-          applied = true;
-          for (unsigned i = 0; i < 2; ++i)
-            if (present[i] && bpf_map_delete_elem(maps[i], &flow) != 0 && errno != ENOENT) applied = false;
-          return;
-        }
-        container_tcp_authorization grant = {};
-        grant.authorizationExpiresAtNs = expiresAtNs;
-        grant.authorizationHi = hi; grant.authorizationLo = lo;
-        applied = true;
-        for (unsigned i = 0; i < 2; ++i)
-          if (bpf_map_update_elem(maps[i], &flow, &grant, present[i] ? BPF_EXIST : BPF_NOEXIST) != 0) {
-            applied = false; break;
-          }
-        if (!applied) {
-          // A partial install/renewal must fail closed in both directions.
-          for (const int fd : maps) {
-            container_tcp_authorization current = {};
-            if (bpf_map_lookup_elem(fd, &flow, &current) == 0 &&
-                current.authorizationHi == hi && current.authorizationLo == lo)
-              (void)bpf_map_delete_elem(fd, &flow);
-          }
-        }
-      });
-    });
-    if (plan.networkAccess == ContainerNetworkAccess::declaredOnly && (revoke || !applied))
-    {
-      // Revocation runs before the Neuron erases its session record. Exclude
-      // that exact lease while retaining other consumers of the same route.
-      const bool reconciled = syncPeerOverlayRoutingProgram(nullptr, session.sessionUUID);
-      return applied && reconciled;
-    }
-    return applied;
   }
 
   bool revokeAuthorizedTCPFlows(uint128_t peerAddress, uint16_t servicePort, bool advertisement)
@@ -3025,7 +2343,7 @@ public:
         });
     if (attached == nullptr ||
         (requireWormholeMaps && switchboardProgramUsesPinnedWormholeFlowMaps(
-            attached, thisNeuron->eth.ifidx, SwitchboardWormholeMapConsumer::forwarding) == false) ||
+            attached, thisNeuron->eth.ifidx) == false) ||
         containerNetworkPolicyMapCompatible(attached) == false)
     {
       if (attached) device.detachBPF(prodigyContainerIngressNetkitAttachType());
@@ -3134,8 +2452,7 @@ public:
     return plan.wormholes.empty() ||
            (thisNeuron != nullptr &&
            switchboardProgramUsesPinnedWormholeFlowMaps(peer_program, thisNeuron->eth.ifidx) &&
-           switchboardProgramUsesPinnedWormholeFlowMaps(primary_program, thisNeuron->eth.ifidx,
-                                                       SwitchboardWormholeMapConsumer::forwarding));
+           switchboardProgramUsesPinnedWormholeFlowMaps(primary_program, thisNeuron->eth.ifidx));
   }
 
   uint32_t desiredInterContainerMTU(String *failureReport = nullptr) const
@@ -3764,9 +3081,6 @@ public:
     }
     if (!isCurrent()) co_return false;
     if (applyHostNetkitIPv4SourceValidationValues(failureReport) == false) co_return false;
-    if (plan.system.kind == SystemContainerKind::crossClusterMasqueGateway &&
-        configureCrossClusterMasqueGatewayIPv6Forwarding(namespaces.peer, namespaces.host, netdevs.peer.name, plan.uuid, failureReport) == false)
-      co_return false;
     if (installContainerWormholeDefaultRouteMTU(netdevs.peer, plan.wormholes.empty() == false) == false)
     {
       if (failureReport) failureReport->snprintf<"failed to restore public default-route mtu for container {itoa}"_ctv>(plan.uuid);
@@ -3890,13 +3204,6 @@ public:
       return false;
     }
 
-    if (plan.system.kind == SystemContainerKind::crossClusterMasqueGateway &&
-        configureCrossClusterMasqueGatewayIPv6Forwarding(peernetnsfd, hostnetnsfd, peer.name, plan.uuid, failureReport) == false)
-    {
-      ::close(peernetnsfd);
-      ::close(hostnetnsfd);
-      return false;
-    }
 
     for (const IPPrefix& prefix : plan.addresses)
     {
@@ -4574,10 +3881,9 @@ class ContainerManager {
 private:
 
   friend bool Container::waitForHostNetkitUdevInitialization(String *failureReport);
-  // Neuron owns retained-process admission and must bind the exact
-  // root-owned gateway recovery record before it can resume stateUpload.
+  // Neuron owns retained-process admission and calls the private launch and
+  // restore helpers directly.
   friend class Neuron;
-  friend class ContainerManagerGatewayRecoveryTestAccess;
   friend class ContainerManagerStorageTestAccess;
   friend class ContainerArtifactVerificationTest;
   friend class ContainerManagerCredentialTransitionTestAccess;
@@ -9066,132 +8372,10 @@ private:
     return true;
   }
 
-  static bool writeGatewayRecoveryRecordFD(int fd, const ProdigyGatewayRecovery::GatewayRecoveryRecord& record)
-  {
-    const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&record);
-    size_t offset = 0;
-    while (offset < sizeof(record))
-    {
-      const ssize_t result = write(fd, bytes + offset, sizeof(record) - offset);
-      if (result > 0) { offset += size_t(result); continue; }
-      if (result < 0 && errno == EINTR) continue;
-      return false;
-    }
-    return true;
-  }
-
-  static bool gatewayRecoverySocketPath(uint128_t uuid, String& path)
-  {
-    return Container::gatewayReadinessDirectoryPath(uuid, path) &&
-        (path.append("/masque-gateway-recovery.soc"_ctv), true);
-  }
-
-  static bool gatewayRecoveryTokenValid(const String& token)
-  {
-    return ProdigyGatewayRecovery::gatewayRecoveryTokenValid(token);
-  }
-
-  static void generateGatewayRecoveryToken(String& token)
-  {
-    uint128_t value = 0;
-    while (value == 0) value = Random::generateNumberWithNBits<128, uint128_t>();
-    char encoded[32] = {};
-    constexpr char digits[] = "0123456789abcdef";
-    for (size_t i = sizeof(encoded); i > 0; --i)
-    {
-      encoded[i - 1] = digits[uint8_t(value & uint128_t(0xf))];
-      value >>= 4;
-    }
-    token.assign(encoded, sizeof(encoded));
-  }
-
-  static bool appendGatewayRecoveryEnvironment(const SystemContainerRuntimePlan& gateway, Vector<String>& environment)
-  {
-    if (gateway.gatewayRecoverySocket.empty() || !gatewayRecoveryTokenValid(gateway.gatewayRecoveryToken)) return false;
-    String socket = {};
-    socket.assign("PRODIGY_MASQUE_RECOVERY_SOCKET="_ctv);
-    socket.append(gateway.gatewayRecoverySocket);
-    environment.push_back(std::move(socket));
-    String token = {};
-    token.assign("PRODIGY_MASQUE_RECOVERY_TOKEN="_ctv);
-    token.append(gateway.gatewayRecoveryToken);
-    environment.push_back(std::move(token));
-    return true;
-  }
-
-  static bool gatewayRecoveryRecordFDMatches(int fd, const ContainerPlan& plan,
-                                             const ProdigyGatewayRecovery::GatewayRecoveryRecord& intended)
-  {
-    struct stat info = {};
-    ProdigyGatewayRecovery::GatewayRecoveryRecord existing = {};
-    return fd >= 0 && fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == 0 &&
-        (info.st_mode & 07777) == 0600 && info.st_size == off_t(sizeof(existing)) &&
-        ProdigyGatewayRecovery::readGatewayRecoveryRecordFD(fd, existing) && ProdigyGatewayRecovery::gatewayRecoveryRecordMatches(existing, plan) &&
-        memcmp(existing.token, intended.token, sizeof(existing.token)) == 0;
-  }
-
-  static bool writeGatewayRecoveryRecordAt(int rootFD, const ContainerPlan& plan, const String& token, String *failureReport = nullptr)
-  {
-    if (plan.system.kind != SystemContainerKind::crossClusterMasqueGateway || !gatewayRecoveryTokenValid(token)) return false;
-    String name = {}; name.assignItoa(plan.uuid);
-    int directoryFD = Filesystem::openDirectoryAt(rootFD, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, secureContainerResolveFlags);
-    if (directoryFD < 0) return false;
-    const ProdigyGatewayRecovery::GatewayRecoveryRecord record = ProdigyGatewayRecovery::makeGatewayRecoveryRecord(plan, token);
-    struct stat prior = {}; if (fstatat(directoryFD, "masque-gateway-recovery.v1", &prior, AT_SYMLINK_NOFOLLOW) == 0) {
-      int existingFD = openat(directoryFD, "masque-gateway-recovery.v1", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-      const bool identical = gatewayRecoveryRecordFDMatches(existingFD, plan, record);
-      if (existingFD >= 0) close(existingFD); close(directoryFD); return identical;
-    } else if (errno != ENOENT) { close(directoryFD); return false; }
-    String temporary = ".masque-gateway-recovery.v1."_ctv;
-    String nonce = {}; nonce.assignItoh(Random::generateNumberWithNBits<128, uint128_t>());
-    temporary.append(nonce); temporary.append(".tmp"_ctv);
-    int fd = openat(directoryFD, temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    bool ok = fd >= 0 && fchmod(fd, 0600) == 0 && writeGatewayRecoveryRecordFD(fd, record) && fsync(fd) == 0;
-    if (fd >= 0 && close(fd) != 0) ok = false;
-    if (!ok)
-    {
-      if (fd >= 0) (void)unlinkat(directoryFD, temporary.c_str(), 0);
-      close(directoryFD);
-      return false;
-    }
-    if (renameat2(directoryFD, temporary.c_str(), directoryFD, "masque-gateway-recovery.v1", RENAME_NOREPLACE) != 0)
-    {
-      const int renameErrno = errno;
-      (void)unlinkat(directoryFD, temporary.c_str(), 0);
-      if (renameErrno == EEXIST)
-      {
-        int existingFD = openat(directoryFD, "masque-gateway-recovery.v1", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        const bool identical = gatewayRecoveryRecordFDMatches(existingFD, plan, record);
-        if (existingFD >= 0) close(existingFD);
-        close(directoryFD);
-        return identical;
-      }
-      close(directoryFD);
-      errno = renameErrno;
-      return false;
-    }
-    ok = fsync(directoryFD) == 0;
-    close(directoryFD);
-    return ok;
-  }
-
-  static bool writeGatewayRecoveryRecord(const ContainerPlan& plan, const String& token, String *failureReport = nullptr)
-  {
-    int rootFD = -1; if (!openContainerRuntimeRoot(rootFD, failureReport)) return false;
-    const bool written = writeGatewayRecoveryRecordAt(rootFD, plan, token, failureReport); close(rootFD); return written;
-  }
-
-  static bool readGatewayRecoveryRecord(const ContainerPlan& plan, String& token, String *failureReport = nullptr)
-  {
-    int rootFD = -1; if (!openContainerRuntimeRoot(rootFD, failureReport)) return false;
-    const bool read = ProdigyGatewayRecovery::readGatewayRecoveryRecordAt(rootFD, plan, token); close(rootFD); return read;
-  }
-
   static bool prepareContainerNeuronListener(Container *container, int& listenerFD, String *failureReport = nullptr)
   {
     listenerFD = -1;
-    if (container == nullptr || (container->exposesNeuronSocket() == false &&
-        container->plan.system.kind != SystemContainerKind::crossClusterMasqueGateway))
+    if (container == nullptr || container->exposesNeuronSocket() == false)
     {
       return true;
     }
@@ -9255,9 +8439,7 @@ private:
       return false;
     }
 
-    const mode_t runtimeDirectoryMode =
-        container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway ? 0711 : 0700;
-    if (fchmodat(containerRuntimeFD, "", runtimeDirectoryMode, AT_EMPTY_PATH) != 0)
+    if (fchmodat(containerRuntimeFD, "", 0700, AT_EMPTY_PATH) != 0)
     {
       if (failureReport)
       {
@@ -9270,19 +8452,6 @@ private:
       return false;
     }
 
-    if (container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway &&
-        writeGatewayRecoveryRecord(container->plan, container->plan.system.gatewayRecoveryToken, failureReport) == false)
-    {
-      if (failureReport && failureReport->size() == 0) failureReport->assign("gateway recovery record creation failed"_ctv);
-      close(containerRuntimeFD);
-      return false;
-    }
-
-    if (!container->exposesNeuronSocket())
-    {
-      close(containerRuntimeFD);
-      return true;
-    }
 
     if (unlinkat(containerRuntimeFD, "neuron.soc", 0) != 0 && errno != ENOENT)
     {
@@ -9350,60 +8519,9 @@ private:
     return true;
   }
 
-  static bool openGatewayReadinessRuntimeDirectory(Container *container, int& directoryFD, String *failureReport = nullptr)
-  {
-    directoryFD = -1;
-    if (container == nullptr || container->plan.system.kind != SystemContainerKind::crossClusterMasqueGateway)
-    {
-      errno = EINVAL;
-      return false;
-    }
-    String expectedPath = {};
-    if (container->gatewayReadinessMountDirectoryPath(expectedPath) == false)
-    {
-      if (failureReport) failureReport->assign("gateway readiness directory path is invalid"_ctv);
-      errno = EINVAL;
-      return false;
-    }
-    int runtimeRootFD = -1;
-    if (openContainerRuntimeRoot(runtimeRootFD, failureReport) == false) return false;
-    String runtimeName = {};
-    runtimeName.assignItoa(container->plan.uuid);
-    directoryFD = Filesystem::openDirectoryAt(runtimeRootFD, runtimeName,
-                                               O_PATH | O_DIRECTORY | O_CLOEXEC,
-                                               secureContainerResolveFlags);
-    close(runtimeRootFD);
-    if (Container::gatewayReadinessDirectoryFDValid(directoryFD) == false)
-    {
-      int directoryErrno = directoryFD < 0 ? errno : EPERM;
-      if (failureReport)
-      {
-        failureReport->snprintf<"gateway readiness directory failed ownership/mode validation {} errno={itoa}({})"_ctv>(
-            expectedPath, directoryErrno, String(strerror(directoryErrno)));
-      }
-      if (directoryFD >= 0) close(directoryFD);
-      directoryFD = -1;
-      errno = directoryErrno;
-      return false;
-    }
-    struct stat directoryStat = {};
-    const int directoryStatResult = fstat(directoryFD, &directoryStat);
-    if (directoryStatResult != 0 || (directoryStat.st_mode & 07777) != 0711)
-    {
-      int directoryErrno = directoryStatResult != 0 ? errno : EPERM;
-      if (failureReport) failureReport->assign("gateway readiness directory is not traversable and immutable"_ctv);
-      close(directoryFD);
-      directoryFD = -1;
-      errno = directoryErrno;
-      return false;
-    }
-    return true;
-  }
-
   static void cleanupContainerNeuronListener(Container *container)
   {
-    if (container == nullptr || (container->exposesNeuronSocket() == false &&
-        container->plan.system.kind != SystemContainerKind::crossClusterMasqueGateway))
+    if (container == nullptr || container->exposesNeuronSocket() == false)
     {
       return;
     }
@@ -9425,7 +8543,7 @@ private:
     if (containerRuntimeFD >= 0)
     {
       (void)unlinkat(containerRuntimeFD, "neuron.soc", 0);
-      (void)unlinkat(containerRuntimeFD, "masque-gateway-recovery.v1", 0);
+
       close(containerRuntimeFD);
       (void)unlinkat(runtimeRootFD, runtimeName.c_str(), AT_REMOVEDIR);
     }
@@ -10090,18 +9208,6 @@ private:
     }
     close(devFD);
 
-    if (container != nullptr && container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-    {
-      int netFD = -1, tunFD = -1;
-      if (!openContainerDirectoryTreeAt(rootfd, "dev/net"_ctv, true, S_IRWXU, netFD, failureReport)) return false;
-      const bool ready = assignContainerDescriptorOwnership(netFD, userID, groupID, failureReport) &&
-          openContainerFileAtNoSymlinks(rootfd, "dev/net/tun"_ctv, true, S_IRUSR | S_IWUSR, tunFD, failureReport) &&
-          assignContainerDescriptorOwnership(tunFD, userID, groupID, failureReport);
-      if (tunFD >= 0) close(tunFD);
-      close(netFD);
-      if (!ready) return false;
-    }
-
     int procFD = -1;
     if (openContainerDirectoryTreeAt(rootfd, "proc"_ctv, true, S_IRWXU, procFD, failureReport) == false)
     {
@@ -10213,7 +9319,7 @@ private:
     return true;
   }
 
-  static bool bindMountSystemSocketIntoRootFS(int rootfd, const String& sourcePath, const String& absoluteTargetPath, const String& containerRoot, String *failureReport = nullptr, int detachedMountFD = -1)
+  static bool bindMountSystemSocketIntoRootFS(int rootfd, const String& sourcePath, const String& absoluteTargetPath, const String& containerRoot, String *failureReport = nullptr)
   {
     String relativeTargetPath = {};
     if (containerAbsolutePathToRelative(absoluteTargetPath, relativeTargetPath, "system container socket"_ctv, false, failureReport) == false)
@@ -10222,8 +9328,7 @@ private:
     }
 
     struct stat sourceStat = {};
-    if ((detachedMountFD >= 0 ? fstat(detachedMountFD, &sourceStat) != 0 :
-         (sourcePath.size() == 0 || sourcePath[0] != '/' || pathStat(sourcePath, sourceStat) == false)) || S_ISSOCK(sourceStat.st_mode) == 0)
+    if (sourcePath.size() == 0 || sourcePath[0] != '/' || pathStat(sourcePath, sourceStat) == false || S_ISSOCK(sourceStat.st_mode) == 0)
     {
       if (failureReport)
       {
@@ -10240,16 +9345,8 @@ private:
     String targetPath = {};
     targetPath.assign(containerRoot);
     targetPath.append(absoluteTargetPath);
-    if (detachedMountFD >= 0)
-    {
-      if (syscall(SYS_move_mount, detachedMountFD, "", -1, targetPath.c_str(), MOVE_MOUNT_F_EMPTY_PATH) != 0)
-      {
-        if (failureReport) failureReport->snprintf<"failed to attach gateway readiness socket mount to {} errno={itoa}"_ctv>(absoluteTargetPath, uint64_t(errno));
-        return false;
-      }
-      return true;
-    }
     String sourcePathText = {};
+
     sourcePathText.assign(sourcePath);
     if (mount(sourcePathText.c_str(), targetPath.c_str(), nullptr, MS_BIND, nullptr) != 0 ||
         mount(nullptr, targetPath.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr) != 0)
@@ -10264,62 +9361,10 @@ private:
     return true;
   }
 
-  static bool moveGatewayReadinessDirectoryIntoRootFS(int rootfd, const String& absoluteTargetPath,
-                                                       const String& containerRoot, int detachedMountFD,
-                                                       String *failureReport = nullptr)
+  static bool materializeSystemContainerRootFSMounts(Container *container, int rootfd, const String& containerRoot, String *failureReport = nullptr)
   {
-    String relativeTargetPath = {};
-    if (containerAbsolutePathToRelative(absoluteTargetPath, relativeTargetPath, "gateway readiness directory"_ctv, false, failureReport) == false ||
-        Container::gatewayReadinessDirectoryMountFDValid(detachedMountFD) == false)
-    {
-      if (failureReport && failureReport->size() == 0) failureReport->assign("gateway readiness directory descriptor invalid"_ctv);
-      return false;
-    }
-    int targetFD = -1;
-    if (openContainerDirectoryTreeAt(rootfd, relativeTargetPath, false, 0, targetFD, failureReport) == false) return false;
-    close(targetFD);
-    String targetPath = {};
-    targetPath.assign(containerRoot);
-    targetPath.append(absoluteTargetPath);
-    if (syscall(SYS_move_mount, detachedMountFD, "", -1, targetPath.c_str(), MOVE_MOUNT_F_EMPTY_PATH) != 0)
-    {
-      if (failureReport) failureReport->snprintf<"failed to attach gateway readiness directory mount to {} errno={itoa}"_ctv>(absoluteTargetPath, uint64_t(errno));
-      return false;
-    }
-    return true;
-  }
-
-  static bool materializeSystemContainerRootFSMounts(Container *container, int rootfd, const String& containerRoot, int gatewayDirectoryFD, String *failureReport = nullptr)
-  {
-    if (container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-    {
-      String expectedDirectory = {};
-      if (!container->gatewayReadinessMountDirectoryPath(expectedDirectory))
-      {
-        if (failureReport) failureReport->assign("invalid gateway readiness directory path"_ctv);
-        return false;
-      }
-      // These are rootfs directories, not the host runtime directory. The
-      // mapped gateway root must be able to traverse them to reach its socket.
-      String runtimeName = {}; runtimeName.assignItoa(container->plan.uuid);
-      String gatewayDirectory = {}; gatewayDirectory.assign("run/prodigy/containers/"_ctv); gatewayDirectory.append(runtimeName);
-      for (const String& directory : {String("run"_ctv), String("run/prodigy"_ctv),
-                                      String("run/prodigy/containers"_ctv), gatewayDirectory})
-      {
-        int directoryFD = -1;
-        if (!openContainerDirectoryTreeAt(rootfd, directory, true, 0711, directoryFD, failureReport)) return false;
-        const bool accessible = fchmodat(directoryFD, "", 0711, AT_EMPTY_PATH) == 0;
-        close(directoryFD);
-        if (!accessible) { if (failureReport) failureReport->assign("gateway readiness path permissions failed"_ctv); return false; }
-      }
-      if (Container::gatewayReadinessDirectoryMountFDValid(gatewayDirectoryFD) == false)
-      {
-        if (failureReport) failureReport->assign("gateway readiness directory descriptor invalid"_ctv);
-        return false;
-      }
-      return moveGatewayReadinessDirectoryIntoRootFS(rootfd, expectedDirectory, containerRoot, gatewayDirectoryFD, failureReport);
-    }
     if (container->plan.system.kind != SystemContainerKind::mothershipTunnelProvider)
+
     {
       return true;
     }
@@ -10585,16 +9630,6 @@ public:
     bool mounted = mountAssignedGPUDevicesInCurrentNamespace(container, containerRoot, containerRootFD, failureReport);
     close(containerRootFD);
     return mounted;
-  }
-
-  static bool debugMountGatewayReadinessDirectory(Container *container, const String& root, int directoryFD, String *failureReport = nullptr)
-  {
-    int rootfd = Filesystem::openDirectoryAt(-1, root, O_PATH | O_DIRECTORY | O_CLOEXEC,
-                                            RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS);
-    if (rootfd < 0) return false;
-    const bool ok = materializeSystemContainerRootFSMounts(container, rootfd, root, directoryFD, failureReport);
-    close(rootfd);
-    return ok;
   }
 
   static bool debugOpenVerifiedContainerRootfs(Container *container, String *failureReport = nullptr)
@@ -14337,7 +13372,7 @@ public:
     return false;
   }
 
-  static bool mountRootFSInCurrentNamespace(Container *container, bool isRestart, int idMapPID, int gatewayDirectoryFD, String *failureReport = nullptr)
+  static bool mountRootFSInCurrentNamespace(Container *container, bool isRestart, int idMapPID, String *failureReport = nullptr)
   {
     (void)isRestart;
     String path;
@@ -14463,7 +13498,7 @@ public:
     }
 
     String systemMountFailure = {};
-    if (materializeSystemContainerRootFSMounts(container, rootfd, containerRoot, gatewayDirectoryFD, &systemMountFailure) == false)
+    if (materializeSystemContainerRootFSMounts(container, rootfd, containerRoot, &systemMountFailure) == false)
     {
       basics_log("mountRootFS system container mounts failed uuid=%llu root=%s reason=%s\n",
                  (unsigned long long)container->plan.uuid,
@@ -14484,27 +13519,7 @@ public:
                  deviceMountFailure.c_str());
       return fail("mount host devices", errno, &deviceMountFailure);
     }
-    if (container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-    {
-      struct stat tun = {};
-      int tunError = 0;
-      if (::stat("/dev/net/tun", &tun) != 0)
-        tunError = errno;
-      else if (!S_ISCHR(tun.st_mode) || major(tun.st_rdev) != 10 || minor(tun.st_rdev) != 200)
-      {
-        tunError = ENODEV;
-        deviceMountFailure.assign("gateway requires the TUN character device 10:200"_ctv);
-      }
-      else if (!bindMountHostDeviceIntoRootFS("/dev/net/tun"_ctv, containerRoot, &deviceMountFailure))
-        tunError = errno != 0 ? errno : EIO;
-      if (tunError != 0)
-      {
-        basics_log("mountRootFS gateway tun device mount failed uuid=%llu root=%s errno=%d(%s) reason=%s\n",
-                   (unsigned long long)container->plan.uuid, containerRoot.c_str(),
-                   tunError, strerror(tunError), deviceMountFailure.c_str());
-        return fail("mount gateway tun device", tunError, &deviceMountFailure);
-      }
-    }
+
 
     if (container->plan.config.storageMB > 0)
     {
@@ -15539,36 +14554,25 @@ public:
       }
 
       StartupSyncPayload startupPayload;
-      int gatewayDirectoryFD = -1;
-      alignas(cmsghdr) char startupControl[CMSG_SPACE(sizeof(int))] = {};
       iovec startupIO = {&startupPayload, sizeof(startupPayload)};
       msghdr startupMessage = {};
       startupMessage.msg_iov = &startupIO; startupMessage.msg_iovlen = 1;
-      startupMessage.msg_control = startupControl; startupMessage.msg_controllen = sizeof(startupControl);
+      // The startup sync carries no descriptors; any ancillary data truncates
+      // and fails closed below.
       ssize_t startupRead = recvmsg(startupSync[0], &startupMessage, MSG_CMSG_CLOEXEC);
-      cmsghdr *startupCmsg = CMSG_FIRSTHDR(&startupMessage);
-      const bool ancillaryValid = !startupCmsg ||
-          (startupCmsg->cmsg_level == SOL_SOCKET && startupCmsg->cmsg_type == SCM_RIGHTS &&
-           startupCmsg->cmsg_len == CMSG_LEN(sizeof(int)) && CMSG_NXTHDR(&startupMessage, startupCmsg) == nullptr);
-      if (startupCmsg && ancillaryValid)
-        memcpy(&gatewayDirectoryFD, CMSG_DATA(startupCmsg), sizeof(gatewayDirectoryFD));
       close(startupSync[0]);
       bool childUsesUserNamespace = useUserNamespace;
 
-      if (startupRead != ssize_t(sizeof(startupPayload)) || !ancillaryValid || (startupMessage.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
-          startupPayload.startSignal != 1 || (childUsesUserNamespace && startupPayload.idMapPID <= 0) ||
-          ((container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway) != (gatewayDirectoryFD >= 0)))
+      if (startupRead != ssize_t(sizeof(startupPayload)) || (startupMessage.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+          startupPayload.startSignal != 1 || (childUsesUserNamespace && startupPayload.idMapPID <= 0))
       {
         String startupFailure = {};
-        startupFailure.snprintf<"read={itoa} signal={itoa} idMapPID={itoa} userns={itoa} ancillary={itoa} flags={itoa} gatewayFD={itoa} gatewayRequired={itoa}"_ctv>(
+        startupFailure.snprintf<"read={itoa} signal={itoa} idMapPID={itoa} userns={itoa} flags={itoa}"_ctv>(
             int64_t(startupRead),
             uint64_t(startupPayload.startSignal),
             int64_t(startupPayload.idMapPID),
             uint64_t(childUsesUserNamespace),
-            uint64_t(ancillaryValid),
-            uint64_t(startupMessage.msg_flags),
-            int64_t(gatewayDirectoryFD),
-            uint64_t(container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway));
+            uint64_t(startupMessage.msg_flags));
         failStartup("startup sync failed", &startupFailure);
       }
 
@@ -15579,11 +14583,6 @@ public:
         failStartup("namespace root setup failed", &identityFailure);
       }
 
-      if (gatewayDirectoryFD >= 0)
-      {
-        if (!Container::gatewayReadinessDirectoryMountFDValid(gatewayDirectoryFD))
-          failStartup("gateway readiness directory descriptor rejected");
-      }
 
       String noNewPrivsFailure = {};
       if (setContainerNoNewPrivileges(container, &noNewPrivsFailure) == false)
@@ -15595,11 +14594,11 @@ public:
       }
 
       String mountRootFailure = {};
-      if (mountRootFSInCurrentNamespace(container, isRestart, startupPayload.idMapPID, gatewayDirectoryFD, &mountRootFailure) == false)
+      if (mountRootFSInCurrentNamespace(container, isRestart, startupPayload.idMapPID, &mountRootFailure) == false)
       {
         failStartup("mount rootfs failed", &mountRootFailure);
       }
-      if (gatewayDirectoryFD >= 0) close(gatewayDirectoryFD);
+
       insideContainerRoot = true;
 
       if (sethostname("x", 1) != 0)
@@ -15678,7 +14677,6 @@ public:
       }
 
       int execParamsFD = -1;
-      Vector<int32_t> execGatewayCredentialFDs;
       Vector<int32_t> execIsolatedChildCgroups;
       execIsolatedChildCgroups.reserve(container->isolatedChildCgroups.size());
       for (int inheritedFD : container->isolatedChildCgroups)
@@ -15739,7 +14737,6 @@ public:
         parameters.whiteholes = container->plan.whiteholes;
         parameters.statefulMeshRoles = container->plan.statefulMeshRoles;
         parameters.statefulTopology = container->plan.statefulTopology;
-        parameters.globalSingleWriterMembership = container->plan.globalSingleWriterMembership;
         for (const IPPrefix& address : container->plan.addresses)
         {
           if (address.network.is6)
@@ -15849,58 +14846,9 @@ public:
         pushSystemEnv("PRODIGY_TUNNEL_EGRESS_HOST="_ctv, host);
         pushSystemEnv("PRODIGY_TUNNEL_EGRESS_PORT="_ctv, port);
       }
-      else if (container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-      {
-        String launchFailure = {};
-        if (!thisNeuron->prepareCrossClusterMasqueGatewayExec(container->plan,
-                container->executeArgs, execGatewayCredentialFDs, &launchFailure))
-        {
-          failStartup("cross-cluster MASQUE gateway launch preparation failed", &launchFailure);
-        }
-        const auto& gateway = container->plan.system;
-        if (gateway.gatewayReadinessSocket.size() == 0 || gateway.gatewayLaunchToken.size() < 32 ||
-            gateway.gatewayRecoverySocket.size() == 0 || !gatewayRecoveryTokenValid(gateway.gatewayRecoveryToken) ||
-            gateway.gatewayRole.size() == 0 || gateway.gatewayRoutes.size() == 0 || gateway.gatewayEndpoint.size() == 0 ||
-            !prodigyIsSHA256HexDigest(gateway.gatewayLocalIdentity) ||
-            !prodigyIsSHA256HexDigest(gateway.gatewayPeerIdentity) ||
-            !prodigyIsSHA256HexDigest(gateway.gatewayPeerTrust) ||
-            !prodigyCrossClusterMasqueGatewayRuntimePlanAuthorityConfigured(gateway))
-        {
-          failStartup("cross-cluster MASQUE gateway authority environment missing");
-        }
-        auto pushGatewayEnv = [&](StringType auto&& key, const String& value) {
-          String assignment = {}; assignment.assign(key); assignment.append(value);
-          container->executeEnv.push_back(std::move(assignment));
-        };
-        pushGatewayEnv("PRODIGY_MASQUE_READY_SOCKET="_ctv, gateway.gatewayReadinessSocket);
-        pushGatewayEnv("PRODIGY_MASQUE_LAUNCH_TOKEN="_ctv, gateway.gatewayLaunchToken);
-        if (!appendGatewayRecoveryEnvironment(gateway, container->executeEnv))
-        {
-          failStartup("cross-cluster MASQUE gateway recovery environment missing");
-        }
-        pushGatewayEnv("PRODIGY_MASQUE_ROLE="_ctv, gateway.gatewayRole);
-        pushGatewayEnv("PRODIGY_MASQUE_ROUTES="_ctv, gateway.gatewayRoutes);
-        pushGatewayEnv("PRODIGY_MASQUE_ENDPOINT="_ctv, gateway.gatewayEndpoint);
-        if (!container->plan.whiteholes.empty())
-        {
-          const Whitehole& source = container->plan.whiteholes[0];
-          String sourceAddress = {}, sourcePort = {};
-          if (!ClusterMachine::renderIPAddressLiteral(source.address, sourceAddress))
-            failStartup("invalid MASQUE source address");
-          sourcePort.assignItoa(source.sourcePort);
-          pushGatewayEnv("PRODIGY_MASQUE_SOURCE_ADDRESS="_ctv, sourceAddress);
-          pushGatewayEnv("PRODIGY_MASQUE_SOURCE_PORT="_ctv, sourcePort);
-        }
-        pushGatewayEnv("PRODIGY_MASQUE_LOCAL_IDENTITY_SHA256="_ctv, gateway.gatewayLocalIdentity);
-        pushGatewayEnv("PRODIGY_MASQUE_PEER_IDENTITY_SHA256="_ctv, gateway.gatewayPeerIdentity);
-        pushGatewayEnv("PRODIGY_MASQUE_PEER_TRUST_SHA256="_ctv, gateway.gatewayPeerTrust);
-        if (!prodigyAppendCrossClusterMasqueGatewayAuthorityEnvironment(gateway, container->executeEnv))
-        {
-          failStartup("cross-cluster MASQUE gateway authority references missing");
-        }
-      }
 
       for (const String& assignment : container->executeEnv)
+
       {
         uint64_t equalsIndex = 0;
         bool foundEquals = false;
@@ -15950,7 +14898,6 @@ public:
       containerOutputLogFDs[1] = -1;
 
       Vector<int32_t> execAdditionalPreservedFDs = execIsolatedChildCgroups;
-      for (int fd : execGatewayCredentialFDs) execAdditionalPreservedFDs.push_back(fd);
       if (execNeuronListenerFD >= 0)
       {
         execAdditionalPreservedFDs.push_back(execNeuronListenerFD);
@@ -16166,61 +15113,14 @@ public:
           mapped(container->plan.subscriptionPairings) && mapped(container->plan.advertisementPairings);
       prodigyTraceContainerStage("neuron-network-prepared", container->plan.config.deploymentID(), container->plan.uuid);
       thisNeuron->pushContainer(container);
-      if (container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway &&
-          !container->gatewayReadinessListenerReady)
-      {
-        if (failureReport) failureReport->assign("gateway readiness listener creation failed"_ctv);
-        basics_log("startContainer gateway readiness listener creation failed uuid=%llu\n", (unsigned long long)container->plan.uuid);
-        close(startupSync[1]);
-        thisNeuron->popContainer(container); releaseUnpublishedContainerSocket(container);
-        kill(container->pid, SIGKILL);
-        waitpid(container->pid, nullptr, 0);
-        if (container->pidfd > 0) { close(container->pidfd); container->pidfd = -1; }
-        return false;
-      }
-      int gatewayDirectoryFD = -1;
-      if (container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway)
-      {
-        if (!ContainerManager::openGatewayReadinessRuntimeDirectory(container, gatewayDirectoryFD, failureReport))
-        {
-          if (gatewayDirectoryFD >= 0) close(gatewayDirectoryFD);
-          if (failureReport && failureReport->size() == 0) failureReport->assign("gateway readiness directory descriptor invalid"_ctv);
-          basics_log("startContainer gateway readiness directory descriptor invalid uuid=%llu\n", (unsigned long long)container->plan.uuid);
-          close(startupSync[1]); thisNeuron->popContainer(container); releaseUnpublishedContainerSocket(container);
-          kill(container->pid, SIGKILL); waitpid(container->pid, nullptr, 0);
-          if (container->pidfd > 0) { close(container->pidfd); container->pidfd = -1; }
-          return false;
-        }
-        int mountFD = Container::gatewayReadinessDetachedMount(gatewayDirectoryFD);
-        close(gatewayDirectoryFD);
-        gatewayDirectoryFD = mountFD;
-        if (gatewayDirectoryFD < 0)
-        {
-          if (failureReport) failureReport->assign("gateway readiness detached mount creation failed"_ctv);
-          basics_log("startContainer gateway readiness detached mount creation failed uuid=%llu errno=%d(%s)\n", (unsigned long long)container->plan.uuid, errno, strerror(errno));
-          close(startupSync[1]); thisNeuron->popContainer(container); releaseUnpublishedContainerSocket(container);
-          kill(container->pid, SIGKILL); waitpid(container->pid, nullptr, 0);
-          if (container->pidfd > 0) { close(container->pidfd); container->pidfd = -1; }
-          return false;
-        }
-      }
       StartupSyncPayload startupPayload;
       startupPayload.startSignal = 1;
       startupPayload.initialPairingsReady = initialPairingsReady;
       startupPayload.idMapPID = useUserNamespace ? container->pid : -1;
       iovec startupIO = {&startupPayload, sizeof(startupPayload)};
       msghdr startupMessage = {}; startupMessage.msg_iov = &startupIO; startupMessage.msg_iovlen = 1;
-      alignas(cmsghdr) char startupControl[CMSG_SPACE(sizeof(int))] = {};
-      if (gatewayDirectoryFD >= 0)
-      {
-        startupMessage.msg_control = startupControl; startupMessage.msg_controllen = sizeof(startupControl);
-        cmsghdr *cmsg = CMSG_FIRSTHDR(&startupMessage);
-        cmsg->cmsg_level = SOL_SOCKET; cmsg->cmsg_type = SCM_RIGHTS; cmsg->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(cmsg), &gatewayDirectoryFD, sizeof(gatewayDirectoryFD));
-      }
       ssize_t startupWrite = sendmsg(startupSync[1], &startupMessage, MSG_NOSIGNAL);
       const int startupWriteErrno = errno;
-      if (gatewayDirectoryFD >= 0) close(gatewayDirectoryFD);
       close(startupSync[1]);
       if (startupWrite != ssize_t(sizeof(startupPayload)))
       {

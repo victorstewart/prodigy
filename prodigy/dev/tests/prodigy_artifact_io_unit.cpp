@@ -157,62 +157,49 @@ int main()
                      headerOnlyPrepared.prepared == false,
                  "artifact_io_rejects_header_only_app_artifact");
 
-    String masqueGatewayBlob = prodigyDiscombobulatorCrossClusterMasqueGatewayBlobHeaderText();
-    masqueGatewayBlob.append("masque gateway payload"_ctv);
-    String masqueDigest = {};
-    uint64_t masqueBytes = 0;
-    String loadedMasqueGatewayBlob = {};
+    String tunnelProviderBlob = prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText();
+    tunnelProviderBlob.append("tunnel provider payload"_ctv);
+    String tunnelProviderDigest = {};
+    uint64_t tunnelProviderBytes = 0;
+    String loadedTunnelProviderBlob = {};
     suite.expect(ContainerStore::systemStore(
-                     SystemContainerKind::crossClusterMasqueGateway,
-                     masqueGatewayBlob,
-                     masqueDigest,
-                     masqueBytes,
+                     SystemContainerKind::mothershipTunnelProvider,
+                     tunnelProviderBlob,
+                     tunnelProviderDigest,
+                     tunnelProviderBytes,
                      &failure,
                      &storeRoot.path) &&
                      ContainerStore::systemVerify(
-                         SystemContainerKind::crossClusterMasqueGateway,
-                         masqueDigest,
-                         masqueBytes,
+                         SystemContainerKind::mothershipTunnelProvider,
+                         tunnelProviderDigest,
+                         tunnelProviderBytes,
                          nullptr,
                          nullptr,
                          &failure,
                          &storeRoot.path) &&
                      ContainerStore::systemLoadVerified(
-                         SystemContainerKind::crossClusterMasqueGateway,
-                         masqueDigest,
-                         masqueBytes,
-                         loadedMasqueGatewayBlob,
+                         SystemContainerKind::mothershipTunnelProvider,
+                         tunnelProviderDigest,
+                         tunnelProviderBytes,
+                         loadedTunnelProviderBlob,
                          &failure,
                          &storeRoot.path) &&
-                     loadedMasqueGatewayBlob.equals(masqueGatewayBlob),
-                 "artifact_io_stores_and_verifies_cross_cluster_masque_gateway_contract");
+                     loadedTunnelProviderBlob.equals(tunnelProviderBlob),
+                 "artifact_io_stores_and_verifies_mothership_tunnel_provider_contract");
+
+    // Malformed on purpose: an app-contract header is not a system artifact.
+    String appHeaderAsSystemBlob = prodigyDiscombobulatorBlobHeaderText();
+    appHeaderAsSystemBlob.append("app payload"_ctv);
+    String appHeaderAsSystemDigest = {};
+    uint64_t appHeaderAsSystemBytes = 0;
     suite.expect(ContainerStore::systemStore(
                      SystemContainerKind::mothershipTunnelProvider,
-                     masqueDigest,
-                     masqueBytes,
-                     masqueGatewayBlob,
+                     appHeaderAsSystemBlob,
+                     appHeaderAsSystemDigest,
+                     appHeaderAsSystemBytes,
                      &failure,
                      &storeRoot.path) == false,
-                 "artifact_io_rejects_masque_gateway_as_mothership_control_tunnel_artifact");
-    String wrongKindLoadedBlob = {};
-    suite.expect(ContainerStore::systemVerify(
-                     SystemContainerKind::mothershipTunnelProvider,
-                     masqueDigest,
-                     masqueBytes,
-                     nullptr,
-                     nullptr,
-                     &failure,
-                     &storeRoot.path) == false,
-                 "artifact_io_keeps_masque_gateway_out_of_mothership_control_tunnel_store");
-    suite.expect(ContainerStore::systemLoadVerified(
-                     SystemContainerKind::mothershipTunnelProvider,
-                     masqueDigest,
-                     masqueBytes,
-                     wrongKindLoadedBlob,
-                     &failure,
-                     &storeRoot.path) == false &&
-                     wrongKindLoadedBlob.size() == 0,
-                 "artifact_io_rejects_cross_kind_digest_reuse_at_load");
+                 "artifact_io_rejects_app_contract_as_mothership_control_tunnel_artifact");
 
     // Positive storage proof requires the packaged Discombobulator artifact,
     // never a hand-assembled header or synthetic rootfs. Missing positive

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <switchboard/kernel/csum.h>
-#include <switchboard/common/gateway.injection.h>
 #include <switchboard/kernel/overlay.routing.h>
 #include <switchboard/kernel/services.h>
 
@@ -11,7 +10,10 @@ __attribute__((__always_inline__)) static inline bool switchboardEncapSKBV6Inter
                                                                                     const struct switchboard_overlay_machine_route *route,
                                                                                     const struct switchboard_wormhole_overlay_header *wormhole)
 {
-  if (route == NULL || route->family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6)
+  // Route action 2 is retired; any action above GATEWAY_MAC fails closed
+  // before the packet is modified.
+  if (route == NULL || route->family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 ||
+      route->use_gateway_mac > SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC)
   {
     return false;
   }
@@ -114,11 +116,6 @@ __attribute__((__always_inline__)) static inline bool switchboardEncapSKBV6Inter
     bpf_memcpy(installed, wormhole, sizeof(*installed));
   }
 
-  if (route->use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT)
-  {
-    null_mac_addresses(eth);
-    return true;
-  }
   if (route->use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC)
   {
     return from_us_to_gateway(eth);
@@ -141,7 +138,10 @@ __attribute__((__always_inline__)) static inline bool switchboardEncapSKBV4Inter
                                                                                     const struct switchboard_overlay_machine_route *route,
                                                                                     const struct switchboard_wormhole_overlay_header *wormhole)
 {
-  if (route == NULL || route->family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV4)
+  // Route action 2 is retired; any action above GATEWAY_MAC fails closed
+  // before the packet is modified.
+  if (route == NULL || route->family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV4 ||
+      route->use_gateway_mac > SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC)
   {
     return false;
   }
@@ -247,11 +247,6 @@ __attribute__((__always_inline__)) static inline bool switchboardEncapSKBV4Inter
   ipv4_csum_inline(iph, &csum);
   iph->check = (__u16)csum;
 
-  if (route->use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT)
-  {
-    null_mac_addresses(eth);
-    return true;
-  }
   if (route->use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC)
   {
     return from_us_to_gateway(eth);
@@ -377,28 +372,6 @@ __attribute__((__always_inline__)) static inline bool switchboardEncapWormholeSK
   return false;
 }
 
-// Every producer of an overlay packet uses this completion step.  A selected
-// local gateway is an injection boundary, not a next hop: do not let an
-// already-encapsulated frame fall through to a physical egress hook.
-__attribute__((__always_inline__)) static inline int switchboardCompleteMasqueGatewayInjection(
-    struct __sk_buff *skb, const struct switchboard_overlay_machine_route *route)
-{
-  if (route == NULL || route->use_gateway_mac != SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT)
-  {
-    return TC_ACT_OK;
-  }
-
-  const __u8 fragment = route->next_hop_mac[0];
-  if (switchboardMasqueGatewayRedirectPermitted(route->use_gateway_mac, fragment, true) == false ||
-      redirectContainerFragment(fragment, true) == false)
-  {
-    return TC_ACT_SHOT;
-  }
-
-  skb->mark = SWITCHBOARD_MASQUE_GATEWAY_INJECTION_SKB_MARK;
-  return TC_ACT_REDIRECT;
-}
-
 __attribute__((__always_inline__)) static inline bool switchboardMaybeRouteHostedIngressIPv4(struct __sk_buff *skb, struct ethhdr *eth, void *data_end, int *action)
 {
   if (action == NULL)
@@ -429,7 +402,7 @@ __attribute__((__always_inline__)) static inline bool switchboardMaybeRouteHoste
   __u16 inner_packet_len = (__u16)(skb->len - sizeof(struct ethhdr));
   if (switchboardEncapSKBV6(skb, inner_packet_len, IPPROTO_IPIP, route) || switchboardEncapSKBV4(skb, inner_packet_len, IPPROTO_IPIP, route))
   {
-    *action = switchboardCompleteMasqueGatewayInjection(skb, route);
+    *action = TC_ACT_OK;
     return true;
   }
 
@@ -467,7 +440,7 @@ __attribute__((__always_inline__)) static inline bool switchboardMaybeRouteHoste
   __u16 inner_packet_len = (__u16)(skb->len - sizeof(struct ethhdr));
   if (switchboardEncapSKBV6(skb, inner_packet_len, IPPROTO_IPV6, route) || switchboardEncapSKBV4(skb, inner_packet_len, IPPROTO_IPV6, route))
   {
-    *action = switchboardCompleteMasqueGatewayInjection(skb, route);
+    *action = TC_ACT_OK;
     return true;
   }
 

@@ -213,16 +213,7 @@ __attribute__((__always_inline__)) static inline bool overlaySiteRouteSetValid(c
     const struct switchboard_overlay_machine_route *candidate = &routes->candidates[i];
     if ((candidate->family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV4 &&
          candidate->family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6) ||
-        candidate->use_gateway_mac > SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT) return false;
-    if (candidate->use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT &&
-        (candidate->next_hop_mac[0] != SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_FIRST &&
-         candidate->next_hop_mac[0] != SWITCHBOARD_MASQUE_GATEWAY_FRAGMENT_SECOND)) return false;
-    if (candidate->use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_LOCAL_CONTAINER_REDIRECT)
-    {
-#pragma unroll
-      for (__u32 j = 1; j < sizeof(candidate->next_hop_mac); ++j)
-        if (candidate->next_hop_mac[j] != 0) return false;
-    }
+        candidate->use_gateway_mac > SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC) return false;
   }
   return true;
 }

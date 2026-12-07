@@ -18,7 +18,6 @@ enum Commands {
     Build(BuildCommand),
     Bundle(BundleCommand),
     Remote(RemoteCommand),
-    InspectGatewayArtifact(InspectGatewayArtifactCommand),
     #[command(hide = true)]
     InternalRun(InternalRunCommand),
 }
@@ -68,7 +67,6 @@ pub enum OutputKindArg {
     App,
     Base,
     MothershipTunnelProvider,
-    CrossClusterMasqueGateway,
 }
 
 #[derive(Args)]
@@ -111,25 +109,6 @@ pub struct InternalRunCommand {
 
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub argv: Vec<String>,
-}
-
-#[derive(Args)]
-pub struct InspectGatewayArtifactCommand {
-    #[arg(long)]
-    pub artifact: PathBuf,
-
-    #[arg(long)]
-    pub expected_sha256: String,
-
-    #[arg(long)]
-    pub expected_bytes: u64,
-
-    /// Existing task-owned scratch directory beneath a .run owner.
-    #[arg(long)]
-    pub scratch_root: PathBuf,
-
-    #[arg(long)]
-    pub output: PathBuf,
 }
 
 #[derive(Args)]
@@ -178,7 +157,6 @@ pub fn run() -> Result<()> {
         Commands::Build(command) => build::run(command),
         Commands::Bundle(command) => run_bundle(command),
         Commands::Remote(command) => run_remote(command),
-        Commands::InspectGatewayArtifact(command) => build::inspect_gateway_artifact(command),
         Commands::InternalRun(command) => build::run_internal(command),
     }
 }

@@ -290,14 +290,6 @@ public:
   virtual void pushContainer(Container *container) = 0;
   virtual void popContainer(Container *container) = 0;
   virtual void pendingContainerLaunchDrained(uint128_t) {}
-  // Called in the isolated child immediately before exec. Secrets are resolved
-  // from the live, exact-scope Vault cache, never from a serialized plan.
-  virtual bool prepareCrossClusterMasqueGatewayExec(const ContainerPlan&,
-      Vector<String>&, Vector<int32_t>&, String *failure = nullptr)
-  {
-    if (failure) failure->assign("MASQUE launch credentials are unavailable"_ctv);
-    return false;
-  }
   virtual bool ensureHostNetworkingReady(String *failureReport = nullptr) = 0;
 
   // Seeding /sys/fs/cgroup/containers.slice rewrites the cgroup root of the
@@ -383,12 +375,9 @@ public:
 
   virtual void retryPendingPairingsAfterDeviceRegistration() {}
 
-  // Private cousin leases share the normal container overlay table. Its desired
-  // destinations come from the same session records that own their TCP grants.
   virtual void deferStartupPairing(uint128_t, bool, const String&) {}
   virtual bool hasPendingStartupPairings(uint128_t) const { return false; }
 
-  virtual void appendPrivateCousinOverlayKeys(uint128_t, uint128_t, Vector<uint32_t>&) const {}
 
   virtual uint32_t readyPrivateOverlayInterfaceIndex() const { return 0; }
 

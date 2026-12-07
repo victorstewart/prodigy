@@ -125,8 +125,7 @@ static bool attachHostRouters(NetDevice& device, String& ingressObjectPath, Stri
                                         [](struct bpf_object *object, Vector<int>&) {
                                           switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
                                         });
-  if (egress == nullptr || switchboardPinWormholeFlowMaps(egress, device.ifidx,
-                                                        SwitchboardWormholeMapConsumer::forwarding) == false) return false;
+  if (egress == nullptr || switchboardPinWormholeFlowMaps(egress, device.ifidx) == false) return false;
 
   BPFProgram *ingress = device.attachBPF(BPF_TCX_INGRESS, ingressObjectPath, "host_ingress"_ctv,
                                          [&device](struct bpf_object *object, Vector<int>& innerMapFDs) {
@@ -899,8 +898,7 @@ int main(int argc, char **argv)
       overlayIngress.loadPreattached(BPF_TCX_INGRESS, pair.peer.ifidx, retained.ingress.programID, ingressObjectPath);
   suite.expect(overlayOpened, "host_tcx_retention_adopts_shared_overlay_programs");
   suite.expect(overlayOpened && switchboardAliasPinnedWormholeFlowMaps(pair.host.ifidx, pair.peer.ifidx) &&
-               switchboardProgramUsesPinnedWormholeFlowMaps(&overlayEgress, pair.peer.ifidx,
-                                                             SwitchboardWormholeMapConsumer::forwarding),
+               switchboardProgramUsesPinnedWormholeFlowMaps(&overlayEgress, pair.peer.ifidx),
                "host_tcx_retention_aliases_primary_overlay_maps_per_ifindex");
   SwitchboardHostTCXRetentionPair overlayRetained = {};
   bool overlayRetentionPresent = true;
@@ -926,35 +924,10 @@ int main(int argc, char **argv)
   suite.expect(reopenedEgress.loadPreattached(BPF_TCX_EGRESS, pair.host.ifidx,
                                              retained.egress.programID, egressObjectPath),
                "host_tcx_retention_reopens_exact_egress_program_and_link");
-  bool consumesGrants = false;
-  reopenedEgress.openMap("wh_pair_grants"_ctv, [&](int fd) { consumesGrants = fd >= 0; });
-  suite.expect(!consumesGrants, "host_tcx_retention_host_egress_does_not_consume_grants");
-  suite.expect(!switchboardProgramUsesPinnedWormholeFlowMaps(&reopenedEgress, pair.host.ifidx),
-               "host_tcx_retention_admission_role_still_requires_grants");
-  suite.expect(switchboardProgramUsesPinnedWormholeFlowMaps(&reopenedEgress, pair.host.ifidx,
-                                                          SwitchboardWormholeMapConsumer::forwarding),
+  suite.expect(switchboardProgramUsesPinnedWormholeFlowMaps(&reopenedEgress, pair.host.ifidx),
                "host_tcx_retention_reopened_egress_preserves_consumed_maps");
-  suite.expect(switchboardPinWormholeFlowMaps(&reopenedEgress, pair.host.ifidx,
-                                            SwitchboardWormholeMapConsumer::forwarding),
+  suite.expect(switchboardPinWormholeFlowMaps(&reopenedEgress, pair.host.ifidx),
                "host_tcx_retention_reopened_egress_reuses_authoritative_pins");
-  String grantPin = {};
-  switchboardPairAdmissionGrantPinPath(grantPin, pair.host.ifidx);
-  int grantFD = bpf_obj_get(grantPin.c_str());
-  suite.expect(grantFD >= 0 && ::unlink(grantPin.c_str()) == 0,
-               "host_tcx_retention_temporarily_removes_private_grant_pin");
-  suite.expect(!switchboardPinWormholeFlowMaps(&reopenedEgress, pair.host.ifidx,
-                                             SwitchboardWormholeMapConsumer::forwarding),
-               "host_tcx_retention_reopened_forwarder_cannot_create_missing_grant_authority");
-  int unexpectedGrantFD = bpf_obj_get(grantPin.c_str());
-  suite.expect(unexpectedGrantFD < 0 && errno == ENOENT,
-               "host_tcx_retention_failed_pin_reuse_does_not_create_authority");
-  if (unexpectedGrantFD >= 0) ::close(unexpectedGrantFD);
-  suite.expect(grantFD >= 0 && bpf_obj_pin(grantFD, grantPin.c_str()) == 0,
-               "host_tcx_retention_restores_original_private_grant_pin");
-  if (grantFD >= 0) ::close(grantFD);
-  suite.expect(switchboardPinWormholeFlowMaps(&reopenedEgress, pair.host.ifidx,
-                                            SwitchboardWormholeMapConsumer::forwarding),
-               "host_tcx_retention_reuses_same_pins_after_authority_restored");
   suite.expect(switchboardHostTCXVerifyRetainedPair(pair.host, "/sys/fs/bpf"_ctv, retained),
                "host_tcx_retention_reopening_and_pin_reuse_preserve_identity");
   reopenedEgress.close();

@@ -507,168 +507,6 @@ static void testAsyncLocalBundleRecoveryWitnessRepair(TestSuite& suite)
         {machines[index].uuid, machines[index].fragment});
   }
 
-  CrossClusterMasqueGatewayAuthority retainedGatewayAuthority = {};
-  retainedGatewayAuthority.pairUUID = uint128_t(0x7310);
-  retainedGatewayAuthority.pairOperationUUID = uint128_t(0x7311);
-  retainedGatewayAuthority.localClusterUUID = brain.brainConfig.clusterUUID;
-  retainedGatewayAuthority.peerClusterUUID = uint128_t(0x7400);
-  retainedGatewayAuthority.localMachineUUID = machines[0].uuid;
-  retainedGatewayAuthority.peerMachineUUID = uint128_t(0x7401);
-  retainedGatewayAuthority.localDatacenterFragment = 0x73;
-  retainedGatewayAuthority.peerDatacenterFragment = 0x74;
-  retainedGatewayAuthority.localSitePrefix =
-      prodigyContainerDatacenterSitePrefix(0x73);
-  retainedGatewayAuthority.peerSitePrefix =
-      prodigyContainerDatacenterSitePrefix(0x74);
-  retainedGatewayAuthority.artifactSHA256.assign(
-      "abababababababababababababababababababababababababababababababab"_ctv);
-  retainedGatewayAuthority.artifactBytes = 4096;
-  retainedGatewayAuthority.listenerPublicUDPEndpoint =
-      IPAddress("198.51.100.73", false);
-  retainedGatewayAuthority.listenerPublicUDPPort = 4433;
-  retainedGatewayAuthority.privateTunnelInterface.assign("mtbgprepair"_ctv);
-  retainedGatewayAuthority.privateTunnelLocalIPv6 = IPAddress("fd00::1", true);
-  retainedGatewayAuthority.privateTunnelPeerIPv6 = IPAddress("fd00::2", true);
-  retainedGatewayAuthority.privateLocalASN = 42001;
-  retainedGatewayAuthority.privatePeerASN = 42002;
-  retainedGatewayAuthority.privateLocalBGPID = 1;
-  retainedGatewayAuthority.privatePeerBGPID = 2;
-  retainedGatewayAuthority.privateSessionCredentialSHA256.assign(
-      "bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc"_ctv);
-  retainedGatewayAuthority.localIdentitySHA256.assign(
-      "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"_ctv);
-  retainedGatewayAuthority.peerIdentitySHA256.assign(
-      "dededededededededededededededededededededededededededededededede"_ctv);
-  retainedGatewayAuthority.peerTrustSHA256.assign(
-      "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"_ctv);
-  retainedGatewayAuthority.generation = 1;
-  retainedGatewayAuthority.pairAuthorityGeneration = 7;
-  retainedGatewayAuthority.keyGeneration = 3;
-  retainedGatewayAuthority.localRole =
-      CrossClusterMasqueGatewayRole::connector;
-  retainedGatewayAuthority.state = CrossClusterMasqueGatewayState::active;
-  ProdigyClusterPairEnrollment retainedGatewayEnrollment = {};
-  retainedGatewayEnrollment.pairUUID = retainedGatewayAuthority.pairUUID;
-  retainedGatewayEnrollment.localClusterUUID =
-      retainedGatewayAuthority.localClusterUUID;
-  retainedGatewayEnrollment.peerClusterUUID =
-      retainedGatewayAuthority.peerClusterUUID;
-  retainedGatewayEnrollment.operationUUID =
-      retainedGatewayAuthority.pairOperationUUID;
-  retainedGatewayEnrollment.rootGeneration = 1;
-  retainedGatewayEnrollment.agreedKeyEpoch =
-      retainedGatewayAuthority.keyGeneration;
-  retainedGatewayEnrollment.localAuthorityGeneration =
-      retainedGatewayAuthority.pairAuthorityGeneration;
-  retainedGatewayEnrollment.state = ProdigyClusterPairEnrollmentState::active;
-  for (uint32_t byte = 0; byte < sizeof(retainedGatewayEnrollment.root); ++byte)
-    retainedGatewayEnrollment.root[byte] = uint8_t(byte + 1);
-  ProdigyClusterPairEnrollmentOperation retainedGatewayOperation = {};
-  retainedGatewayOperation.pairUUID = retainedGatewayAuthority.pairUUID;
-  retainedGatewayOperation.operationUUID =
-      retainedGatewayAuthority.pairOperationUUID;
-  retainedGatewayOperation.localAuthorityGeneration =
-      retainedGatewayAuthority.pairAuthorityGeneration;
-  retainedGatewayOperation.transitionGeneration =
-      brain.masterAuthorityRuntimeState.generation + 1;
-  retainedGatewayOperation.pinnedMasterAuthorityEpoch =
-      brain.masterAuthorityEpoch;
-  retainedGatewayOperation.initialProjectionDelivered = true;
-  retainedGatewayOperation.frozenElectorate = {
-      machineUUIDs[0], machineUUIDs[1], machineUUIDs[2]};
-  ClusterPairControlEndpoint retainedGatewayLocalEndpoint = {};
-  retainedGatewayLocalEndpoint.clusterUUID =
-      retainedGatewayAuthority.localClusterUUID;
-  retainedGatewayLocalEndpoint.nodeUUID = machineUUIDs[0];
-  retainedGatewayLocalEndpoint.address = IPAddress("fd00:73::1", true);
-  retainedGatewayLocalEndpoint.port =
-      uint16_t(ReservedPorts::clusterPairControl);
-  ClusterPairControlEndpoint retainedGatewayPeerEndpoint = {};
-  retainedGatewayPeerEndpoint.clusterUUID =
-      retainedGatewayAuthority.peerClusterUUID;
-  retainedGatewayPeerEndpoint.nodeUUID = retainedGatewayAuthority.peerMachineUUID;
-  retainedGatewayPeerEndpoint.address = IPAddress("fd00:74::1", true);
-  retainedGatewayPeerEndpoint.port =
-      uint16_t(ReservedPorts::clusterPairControl);
-  retainedGatewayOperation.localEndpoints = {retainedGatewayLocalEndpoint};
-  retainedGatewayOperation.peerEndpoints = {retainedGatewayPeerEndpoint};
-  auto& transportRoot =
-      brain.masterAuthorityRuntimeState.transportCredentialAuthorityRoot;
-  transportRoot.authorityEpoch = 1;
-  transportRoot.keyEpoch = 1;
-  transportRoot.authorityGeneration =
-      brain.masterAuthorityRuntimeState.generation;
-  for (uint32_t byte = 0; byte < sizeof(transportRoot.root); ++byte)
-    transportRoot.root[byte] = uint8_t(byte + 1);
-  for (uint32_t index = 0; index < 3; ++index)
-  {
-    ProdigyTransportCredentialEnrollment enrollment = {};
-    enrollment.operationUUID = uint128_t(0x7320 + index);
-    enrollment.nodeUUID = machineUUIDs[index];
-    enrollment.clusterUUID = brain.brainConfig.clusterUUID;
-    enrollment.authorityEpoch = transportRoot.authorityEpoch;
-    enrollment.keyEpoch = transportRoot.keyEpoch;
-    enrollment.authorityGeneration = transportRoot.authorityGeneration;
-    enrollment.role = ProdigyTransportCredentialNodeRole::brain;
-    enrollment.state = ProdigyTransportCredentialEnrollmentState::active;
-    brain.masterAuthorityRuntimeState.transportCredentialEnrollments.push_back(
-        std::move(enrollment));
-  }
-  for (BrainView& peer : peers)
-  {
-    peer.clusterPairEnrollmentCapabilityAcknowledged = true;
-    peer.clusterPairOperationsCapabilityAcknowledged = true;
-  }
-  brain.masterAuthorityRuntimeState.clusterPairEnrollments.push_back(
-      retainedGatewayEnrollment);
-  brain.masterAuthorityRuntimeState.clusterPairEnrollmentOperations.push_back(
-      retainedGatewayOperation);
-  brain.masterAuthorityRuntimeState.crossClusterMasqueGatewayAuthorities.push_back(
-      retainedGatewayAuthority);
-  NeuronContainerBootstrap absentGatewayBootstrap = {};
-  CrossClusterMasqueGatewayAuthority gatewayPlanFixtureAuthority =
-      retainedGatewayAuthority;
-  gatewayPlanFixtureAuthority.localRole =
-      CrossClusterMasqueGatewayRole::listener;
-  suite.require(
-      brain.buildCrossClusterMasqueGatewayPlan(
-          gatewayPlanFixtureAuthority,
-          prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst,
-          uint128_t(0x7309), absentGatewayBootstrap.plan),
-      "local_bundle_witness_repair_builds_semantically_current_gateway_bootstrap");
-  absentGatewayBootstrap.plan.wormholes.clear();
-  Whitehole retiredConnectorSource = {};
-  retiredConnectorSource.transport = ExternalAddressTransport::quic;
-  retiredConnectorSource.family = ExternalAddressFamily::ipv4;
-  retiredConnectorSource.source = ExternalAddressSource::hostPublicAddress;
-  retiredConnectorSource.hasAddress = true;
-  retiredConnectorSource.address = IPAddress("203.0.113.73", false);
-  retiredConnectorSource.sourcePort = 47373;
-  retiredConnectorSource.bindingNonce = 1;
-  absentGatewayBootstrap.plan.whiteholes.push_back(
-      std::move(retiredConnectorSource));
-  absentGatewayBootstrap.plan.system.egress =
-      prodigyCrossClusterMasqueGatewayEgressPolicy(retainedGatewayAuthority);
-  suite.require(
-      brain.crossClusterMasqueGatewayPlanCarriesAuthority(
-          absentGatewayBootstrap.plan, retainedGatewayAuthority,
-          prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst) &&
-          !brain.crossClusterMasqueGatewayPlanMatchesAuthority(
-              absentGatewayBootstrap.plan, retainedGatewayAuthority,
-              prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst),
-      "local_bundle_witness_repair_connector_plan_carries_authority_without_current_runtime_lease");
-  ContainerPlan foreignGatewayAuthority = absentGatewayBootstrap.plan;
-  ++foreignGatewayAuthority.system.gatewayGeneration;
-  suite.expect(
-      !brain.crossClusterMasqueGatewayPlanCarriesAuthority(
-          foreignGatewayAuthority, retainedGatewayAuthority,
-          prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst),
-      "local_bundle_witness_repair_connector_plan_still_requires_exact_durable_authority");
-  String serializedAbsentGatewayBootstrap = {};
-  suite.require(
-      BitseryEngine::serialize(
-          serializedAbsentGatewayBootstrap, absentGatewayBootstrap),
-      "local_bundle_witness_repair_serializes_absent_gateway_bootstrap");
   retainedContainer.setMeshAddress(
       container_network_subnet6,
       brain.brainConfig.datacenterFragment,
@@ -724,8 +562,6 @@ static void testAsyncLocalBundleRecoveryWitnessRepair(TestSuite& suite)
     {
       witness.containerBootstraps.push_back(serializedCanonicalBootstrap);
       witness.containerBootstraps.push_back(serializedAbsentBootstrap);
-      witness.containerBootstraps.push_back(
-          serializedAbsentGatewayBootstrap);
     }
     brain.updateSelfMachineRecoveryWitnesses.push_back(std::move(witness));
     if (index != 0)
@@ -760,19 +596,6 @@ static void testAsyncLocalBundleRecoveryWitnessRepair(TestSuite& suite)
           canonicalWitnessProjectionFailure) &&
           canonicalWitnessProjectionFailure.empty(),
       "local_bundle_witness_repair_projects_fully_canonical_superseded_inventory");
-
-  // A durable update-self witness is historical recovery identity, not live
-  // gateway admission. Its connector source-port lease can be rebuilt only
-  // after this exact bootstrap gets the restarted Neuron far enough to send
-  // its inventory, so requiring the volatile live lease here deadlocks that
-  // recovery path.
-  String retainedGatewayWitnessFailure = {};
-  const Vector<String> retainedGatewayWitness = {serializedAbsentGatewayBootstrap};
-  suite.expect(
-      brain.durableRecoveryWitnessBootstrapsProjectable(
-          &machines[0], retainedGatewayWitness, retainedGatewayWitnessFailure) &&
-          retainedGatewayWitnessFailure.empty(),
-      "local_bundle_witness_projects_connector_gateway_without_current_runtime_lease");
 
   serializedAuthority.clear();
   authorityDigest.clear();
@@ -847,22 +670,6 @@ static void testAsyncLocalBundleRecoveryWitnessRepair(TestSuite& suite)
       "local_bundle_witness_repair_rejects_identity_reported_by_another_machine");
   brain.containerRetirementInventoryByMachine[machines[2].uuid].present.erase(
       absentBootstrap.plan.uuid);
-  brain.containerRetirementInventoryByMachine[machines[2].uuid].present.insert(
-      absentGatewayBootstrap.plan.uuid);
-  RepairLocalBundleRecoveryWitness conflictingGatewayAbsenceProof = {};
-  suite.expect(
-      issueDeploymentLifecycleOperationForTest<
-          MothershipTopic::repairLocalBundleRecoveryWitness>(
-          brain, mothership, supersededQuery,
-          conflictingGatewayAbsenceProof) &&
-          conflictingGatewayAbsenceProof.success &&
-          conflictingGatewayAbsenceProof.witnessPresent &&
-          !conflictingGatewayAbsenceProof.eligible &&
-          conflictingGatewayAbsenceProof.failure.equal(
-              "superseded local bundle witness identity lacks a canonical retained owner or fresh authenticated fleet-absence proof"_ctv),
-      "local_bundle_witness_repair_rejects_gateway_identity_reported_by_another_machine");
-  brain.containerRetirementInventoryByMachine[machines[2].uuid].present.erase(
-      absentGatewayBootstrap.plan.uuid);
   RepairLocalBundleRecoveryWitness supersededResponse = {};
   suite.require(
       issueDeploymentLifecycleOperationForTest<

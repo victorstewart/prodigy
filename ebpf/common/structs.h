@@ -60,7 +60,7 @@ struct container_egress_allow_key {
 };
 
 // Separate map preserves the existing IPv4 tunnel-provider ABI while adding
-// an exact IPv6 peer tuple for MASQUE gateways.
+// an exact IPv6 peer tuple for system-container egress providers.
 struct container_egress_allow6_key {
   __u8 proto;
   __u8 reserved;

@@ -76,10 +76,7 @@ if (NOT _prodigy_source_dependency_script MATCHES
    message(FATAL_ERROR "The source-dependency release producer must stage the Prodigy public header tree.")
 endif()
 foreach(_prodigy_required_public_header IN ITEMS
-   cousin.session.h
-   cousin.discovery.h
-   cousin.route.h
-   cluster.pair.keys.h
+   container.mesh.identity.h
 )
    if (NOT EXISTS "${PRODIGY_ROOT}/prodigy/${_prodigy_required_public_header}")
       message(FATAL_ERROR

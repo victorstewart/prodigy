@@ -50,11 +50,10 @@ private:
   Vector<IPPrefix> machinePrefixes;
   Vector<IPPrefix> publicPrefixes;
   Vector<IPPrefix> ordinaryPublicPrefixes;
+  // Registered inter-cluster slices are never exported by an ordinary router;
+  // they are tracked only so an identical ordinary registration stays withheld.
   Vector<IPPrefix> interClusterPublicPrefixes;
   Vector<IPPrefix> ordinaryForwardingPrefixes;
-  Vector<IPPrefix> interClusterForwardingPrefixes;
-  Vector<IPPrefix> assignedGatewayEndpoints;
-  Vector<IPPrefix> announcedGatewayEndpoints;
 
 #if defined(PRODIGY_R142_PUBLIC_BGP_EXPORT_DIAGNOSTICS) && PRODIGY_R142_PUBLIC_BGP_EXPORT_DIAGNOSTICS
   bool publicExportDiagnosticPublished = false;
@@ -96,15 +95,7 @@ private:
     publicExportDiagnosticMix(fingerprint, configured ? 1 : 0);
     publicExportDiagnosticMix(fingerprint, config.enabled ? 1 : 0);
     for (uint8_t octet : config.nextHop6.v6) publicExportDiagnosticMix(fingerprint, octet);
-    for (const IPPrefix& prefix : interClusterPublicPrefixes)
-    {
-      publicExportDiagnosticMixPrefix(fingerprint, prefix);
-      publicExportDiagnosticMix(fingerprint, prefixPresent(interClusterForwardingPrefixes, prefix) ? 1 : 0);
-      publicExportDiagnosticMix(fingerprint, prefixPresent(publicPrefixes, prefix) ? 1 : 0);
-      for (const IPPrefix& endpoint : assignedGatewayEndpoints)
-        if (prefix.containsAddress(endpoint.network)) publicExportDiagnosticMixPrefix(fingerprint, endpoint);
-    }
-    for (const IPPrefix& prefix : announcedGatewayEndpoints)
+    for (const IPPrefix& prefix : publicPrefixes)
       publicExportDiagnosticMixPrefix(fingerprint, prefix);
     if (publicExportDiagnosticPublished && publicExportDiagnosticFingerprint == fingerprint) return;
     publicExportDiagnosticPublished = true;
@@ -113,24 +104,12 @@ private:
     IPPrefix nextHop = {};
     nextHop.network = config.nextHop6;
     nextHop.cidr = config.nextHop6.is6 ? 128 : 0;
-    std::fprintf(stderr, "r142 public-bgp decision configured=%d enabled=%d registeredInterClusterSlices=%u forwardingSlices=%u assignedEndpoints=%u selectedPrefixes=%u announcedEndpoints=%u upstreamPeerRouteQueue=not-exposed\n",
-               int(configured), int(config.enabled), unsigned(interClusterPublicPrefixes.size()),
-               unsigned(interClusterForwardingPrefixes.size()), unsigned(assignedGatewayEndpoints.size()),
-               unsigned(publicPrefixes.size()), unsigned(announcedGatewayEndpoints.size()));
+    std::fprintf(stderr, "r142 public-bgp decision configured=%d enabled=%d ordinaryForwarding=%u selectedPrefixes=%u upstreamPeerRouteQueue=not-exposed\n",
+               int(configured), int(config.enabled), unsigned(ordinaryForwardingPrefixes.size()),
+               unsigned(publicPrefixes.size()));
     publicExportDiagnosticPrintPrefix("nextHop6", nextHop);
-    for (const IPPrefix& slice : interClusterPublicPrefixes)
-    {
-      uint32_t endpointsWithinSlice = 0;
-      for (const IPPrefix& endpoint : assignedGatewayEndpoints)
-        if (slice.containsAddress(endpoint.network)) ++endpointsWithinSlice;
-      const bool forwarding = prefixPresent(interClusterForwardingPrefixes, slice);
-      const bool selected = prefixPresent(publicPrefixes, slice);
-      publicExportDiagnosticPrintPrefix("registeredSlice", slice);
-      std::fprintf(stderr, "r142 public-bgp slice forwarding=%d assignedEndpointCount=%u selectedExport=%d\n",
-                 int(forwarding), unsigned(endpointsWithinSlice), int(selected));
-      for (const IPPrefix& endpoint : assignedGatewayEndpoints)
-        if (slice.containsAddress(endpoint.network)) publicExportDiagnosticPrintPrefix("assignedEndpoint", endpoint);
-    }
+    for (const IPPrefix& prefix : publicPrefixes)
+      publicExportDiagnosticPrintPrefix("selectedExport", prefix);
     std::fflush(stderr);
   }
 #else
@@ -194,32 +173,7 @@ private:
     for (const IPPrefix& prefix : ordinaryPublicPrefixes)
       if (prefixPresent(ordinaryForwardingPrefixes, prefix) && !prefixPresent(interClusterPublicPrefixes, prefix))
         desired.push_back(prefix);
-    for (const IPPrefix& prefix : interClusterPublicPrefixes)
-      if (prefixPresent(interClusterForwardingPrefixes, prefix) &&
-          std::any_of(assignedGatewayEndpoints.begin(), assignedGatewayEndpoints.end(),
-                      [&](const auto& local) { return prefix.containsAddress(local.network); }))
-        desired.push_back(prefix);
     reconcilePublicPrefixes(desired);
-    reportPublicExportDecision();
-  }
-
-  void reconcileGatewayEndpoints()
-  {
-    Vector<IPPrefix> desired;
-    if (configured && config.nextHop6.is6 && !config.nextHop6.isNull())
-      for (const auto& endpoint : assignedGatewayEndpoints)
-        if (std::any_of(interClusterPublicPrefixes.begin(), interClusterPublicPrefixes.end(), [&](const auto& slice) {
-              return prefixPresent(publicPrefixes, slice) && slice.containsAddress(endpoint.network);
-            })) desired.push_back(endpoint);
-    for (const auto& previous : announcedGatewayEndpoints)
-      if (!prefixPresent(desired, previous)) upstreamHub.withdrawPrefix(previous);
-    // Site-internal more specifics steer each endpoint to its owning host. Only
-    // the covering /48 is exported beyond the provider's local routing domain.
-    constexpr uint32_t noExport = 0xffffff01u;
-    for (const auto& endpoint : desired)
-      if (!prefixPresent(announcedGatewayEndpoints, endpoint))
-        announce(upstreamHub, endpoint, config.nextHop6, noExport);
-    announcedGatewayEndpoints = std::move(desired);
     reportPublicExportDecision();
   }
 
@@ -232,30 +186,9 @@ public:
     reconcileAdvertisedPublicPrefixes();
   }
 
-  void setInterClusterForwardingPrefixes(const Vector<IPPrefix>& prefixes)
-  {
-    if (std::equal(prefixes.begin(), prefixes.end(), interClusterForwardingPrefixes.begin(), interClusterForwardingPrefixes.end(),
-                   [](const IPPrefix& a, const IPPrefix& b) { return a.equals(b); })) return;
-    interClusterForwardingPrefixes = prefixes;
-    reconcileAdvertisedPublicPrefixes();
-    reconcileGatewayEndpoints();
-  }
-
   bool selectsPublicPrefix(const IPPrefix& prefix) const
   {
     return prefixPresent(publicPrefixes, prefix);
-  }
-
-  void setGatewayEndpointAssigned(const IPPrefix& endpoint, bool assigned)
-  {
-    if (!endpoint.network.is6 || endpoint.cidr != 128 || !neuronBGPPublicPrefixAllowed(endpoint)) return;
-    auto found = std::find_if(assignedGatewayEndpoints.begin(), assignedGatewayEndpoints.end(),
-        [&](const auto& prior) { return prior.equals(endpoint); });
-    if (assigned && found == assignedGatewayEndpoints.end()) assignedGatewayEndpoints.push_back(endpoint);
-    else if (!assigned && found != assignedGatewayEndpoints.end()) assignedGatewayEndpoints.erase(found);
-    else return;
-    reconcileAdvertisedPublicPrefixes();
-    reconcileGatewayEndpoints();
   }
 
   void configure(const NeuronBGPConfig& newConfig)
@@ -284,16 +217,13 @@ public:
 
     for (const IPPrefix& prefix : machinePrefixes) announceMachinePrefixIfPossible(prefix);
     for (const IPPrefix& prefix : publicPrefixes) announcePublicPrefixIfPossible(prefix);
-    reconcileGatewayEndpoints();
   }
 
   void resetPublicRoutablePrefixes(void)
   {
     ordinaryForwardingPrefixes.clear();
-    interClusterForwardingPrefixes.clear();
     interClusterPublicPrefixes.clear();
     ordinaryPublicPrefixes.clear();
-    reconcileGatewayEndpoints();
     Vector<IPPrefix> noPrefixes;
     reconcilePublicPrefixes(noPrefixes);
   }
@@ -328,6 +258,5 @@ public:
     ordinaryPublicPrefixes = std::move(desired);
     interClusterPublicPrefixes = std::move(interCluster);
     reconcileAdvertisedPublicPrefixes();
-    reconcileGatewayEndpoints();
   }
 };

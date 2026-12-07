@@ -11,8 +11,23 @@ constexpr inline uint64_t ProdigyBrainUpgradeCapabilityProtocolMinimumVersion = 
 
 // Retired Brain capability bits. Never reuse these values for a new
 // capability: a mixed-version peer may still advertise them.
-//   8 (1 << 3)        cross-cluster stateless deployment admission (min version 22)
-//   16 (1 << 4)       paired source retirement (min version 23)
-//   16384 (1 << 14)   cross-cluster stateful data authority (min version 27)
-//   1048576 (1 << 20) stateless deployment retirement (min version 44)
-constexpr inline uint64_t ProdigyRetiredBrainCapabilityBits = uint64_t(8) | uint64_t(16) | uint64_t(16384) | uint64_t(1048576);
+//   8 (1 << 3)         cross-cluster stateless deployment admission (min version 22)
+//   16 (1 << 4)        paired source retirement (min version 23)
+//   32 (1 << 5)        cluster-pair enrollment
+//   64 (1 << 6)        cluster-pair operations
+//   128 (1 << 7)       cluster-pair revocation
+//   256 (1 << 8)       cluster-pair epoch rotation
+//   512 (1 << 9)       local COUSIN service permission
+//   1024 (1 << 10)     local COUSIN service permission baseline
+//   8192 (1 << 13)     cross-cluster COUSIN route authority
+//   16384 (1 << 14)    cross-cluster stateful data authority (min version 27)
+//   32768 (1 << 15)    COUSIN service purpose
+//   65536 (1 << 16)    cluster-pair private discovery
+//   131072 (1 << 17)   cross-cluster qualification stateful cancellation
+//   262144 (1 << 18)   remote all-masters seed bootstrap
+//   524288 (1 << 19)   initial remote all-masters seed bootstrap
+//   1048576 (1 << 20)  stateless deployment retirement (min version 44)
+constexpr inline uint64_t ProdigyRetiredBrainCapabilityBits =
+    uint64_t(8) | uint64_t(16) | uint64_t(32) | uint64_t(64) | uint64_t(128) | uint64_t(256) |
+    uint64_t(512) | uint64_t(1024) | uint64_t(8192) | uint64_t(16384) | uint64_t(32768) |
+    uint64_t(65536) | uint64_t(131072) | uint64_t(262144) | uint64_t(524288) | uint64_t(1048576);

@@ -1,6 +1,5 @@
 #include <prodigy/ingress.validation.h>
 #include <prodigy/hot.retained.control.h>
-#include <prodigy/pair.private.bgp.secret.h>
 #include <prodigy/wire.h>
 #include <prodigy/bundle.artifact.h>
 #include <services/debug.h>
@@ -683,8 +682,8 @@ static void expectWireRoundTrip(TestSuite& suite, const T& expected, const char 
   suite.expect(equal(expected, decoded), roundTripName);
 }
 
-// Keep the pre-global-mode layout independent of the new serializer so the
-// compatibility test detects changes to any existing stateful-plan byte.
+// Keep the established stateful-plan layout independent of the serializer so
+// the compatibility test detects changes to any existing stateful-plan byte.
 struct LegacyStatefulDeploymentPlan {
   StatefulDeploymentPlan plan = {};
   bool allMasters = false;
@@ -698,122 +697,47 @@ template<class S> static void serialize(S&& serializer, LegacyStatefulDeployment
   serializer.value1b(plan.neverShard); serializer.value1b(legacy.allMasters);
 }
 
-static DeploymentPlan makeGlobalSingleWriterPlan()
+static StatefulDeploymentPlan makeStatefulWriterPlan()
 {
-  DeploymentPlan plan = {};
-  plan.config.applicationID = 42; plan.config.versionID = 7; plan.config.type = ApplicationType::stateful;
-  plan.config.nLogicalCores = 1; plan.config.memoryMB = 64; plan.config.storageMB = 64;
-  plan.config.containerBlobSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
-  plan.config.containerBlobBytes = 1;
-  plan.isStateful = true; plan.stateful.neverShard = true; plan.stateful.writerMode = StatefulWriterMode::globalSingleWriter;
-  // Deliberately use application-owned service IDs, not Truth's defaults.
-  plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(42, 9);
-  plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(42, 11);
-  plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(42, 12);
-  plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(42, 13);
-  plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(42, 14);
+  StatefulDeploymentPlan plan = {};
+  plan.neverShard = true;
+  plan.clientPrefix = prodigyRuntimeStatefulServicePrefix(42, 9);
+  plan.siblingPrefix = prodigyRuntimeStatefulServicePrefix(42, 11);
+  plan.cousinPrefix = prodigyRuntimeStatefulServicePrefix(42, 12);
+  plan.seedingPrefix = prodigyRuntimeStatefulServicePrefix(42, 13);
+  plan.shardingPrefix = prodigyRuntimeStatefulServicePrefix(42, 14);
   return plan;
 }
 
-static void testGlobalSingleWriterPlan(TestSuite& suite)
+// The global single-writer mode, its topics and its writer byte (2) were
+// retired with multi-cluster support. The slots stay reserved; the local
+// writer modes keep their established bytes and the retired byte fails closed.
+static void testRetiredGlobalSingleWriterPlan(TestSuite& suite)
 {
-  static_assert(uint16_t(MothershipTopic::commitGlobalSingleWriterMembership) == 70);
-  static_assert(uint16_t(MothershipTopic::globalSingleWriterPlacement) == 71);
-  static_assert(uint16_t(MothershipTopic::globalSingleWriterControl) == 72);
-  static_assert(uint16_t(NeuronTopic::globalSingleWriterControl) == 76);
-  static_assert(uint16_t(ContainerTopic::globalSingleWriterControl) == 33);
-  const auto plan = makeGlobalSingleWriterPlan();
-  suite.expect(prodigyGlobalSingleWriterPlanValid(plan), "global_single_writer_non_truth_plan_valid");
-  String bytes = {}; DeploymentPlan decoded = {};
-  BitseryEngine::serialize(bytes, plan);
-  suite.expect(BitseryEngine::deserializeSafe(bytes, decoded) && prodigyGlobalSingleWriterPlanValid(decoded) &&
-      decoded.stateful.siblingPrefix == plan.stateful.siblingPrefix && decoded.stateful.writerMode == StatefulWriterMode::globalSingleWriter,
-      "global_single_writer_non_truth_plan_roundtrip");
-
-  auto reject = [&](DeploymentPlan invalid, const char* name) {
-    bytes.clear(); BitseryEngine::serialize(bytes, invalid); decoded = {};
-    suite.expect(!prodigyGlobalSingleWriterPlanValid(invalid) && !BitseryEngine::deserializeSafe(bytes, decoded), name);
-  };
-  auto invalid = plan; invalid.stateful.writerMode = StatefulWriterMode(3); reject(invalid, "global_single_writer_rejects_unknown_mode");
-  invalid = plan; invalid.isStateful = false; reject(invalid, "global_single_writer_rejects_stateless_plan");
-  invalid = plan; invalid.config.type = ApplicationType::stateless; reject(invalid, "global_single_writer_rejects_stateless_application");
-  invalid = plan; invalid.stateful.neverShard = false; reject(invalid, "global_single_writer_rejects_sharding");
-  invalid = plan; invalid.horizontalScalers.push_back(HorizontalScaler{}); reject(invalid, "global_single_writer_rejects_horizontal_growth");
-  invalid = plan; invalid.useHostNetworkNamespace = true; reject(invalid, "global_single_writer_rejects_host_network");
-  invalid = plan; invalid.config.applicationID = 0; reject(invalid, "global_single_writer_rejects_missing_application");
-  invalid = plan; invalid.config.versionID = 0; reject(invalid, "global_single_writer_rejects_missing_version");
-  invalid = plan; invalid.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(43, 11);
-  reject(invalid, "global_single_writer_rejects_foreign_sibling_service");
-  invalid = plan; invalid.stateful.clientPrefix = invalid.stateful.siblingPrefix;
-  reject(invalid, "global_single_writer_rejects_aliased_service_roles");
-
-  auto publicSibling = plan; publicSibling.whiteholes = {Whitehole{}, Whitehole{}, Whitehole{}};
-  ProdigyLocalCousinServicePermission permission = {};
-  permission.protocolVersion = ProdigyLocalCousinServicePermission::purposeVersion;
-  permission.localHalf = CousinRouteHalf::source; permission.purpose = ProdigyCousinServicePurpose::sibling;
-  permission.localApplicationID = permission.peerApplicationID = plan.config.applicationID;
-  permission.localDeploymentID = permission.peerDeploymentID = plan.config.deploymentID();
-  permission.localCousinServicePrefix = permission.peerCousinServicePrefix = plan.stateful.siblingPrefix;
-  permission.permissionUUID = 1; permission.pairUUID = 2; permission.logicalWorkloadUUID = 3; permission.logicalServiceUUID = 4;
-  permission.localClusterUUID = 5; permission.peerClusterUUID = 6;
-  permission.generation = permission.acceptedAuthorityGeneration = 1;
-  permission.slots.insert(0); permission.destinationShardGroups = 1;
-  permission.authorizedService = MeshServices::constrainPrefixToGroup(plan.stateful.siblingPrefix, 0);
-  permission.baselineLogicalCores = plan.config.nLogicalCores;
-  permission.baselineMemoryMB = plan.config.memoryMB; permission.baselineStorageMB = plan.config.storageMB;
-  permission.artifactSHA256 = permission.peerArtifactSHA256 = plan.config.containerBlobSHA256;
-  permission.artifactBytes = permission.peerArtifactBytes = plan.config.containerBlobBytes;
-  String permissionPlanBytes = {}; BitseryEngine::serialize(permissionPlanBytes, plan);
-  suite.expect(prodigyComputeSHA256Hex(permissionPlanBytes, permission.canonicalPlanSHA256),
-      "global_single_writer_permission_hashes_exact_admitted_plan");
-  permission.peerCanonicalPlanSHA256 = permission.canonicalPlanSHA256;
-  suite.expect(prodigyLocalCousinServicePermissionValid(permission),
-      "global_single_writer_app42_sibling_permission_structurally_valid");
-  suite.expect(prodigyCousinPermissionPlanServiceMatches(permission,plan),
-      "global_single_writer_app42_sibling_permission_matches_explicit_global_plan");
-  auto optedOut = plan; optedOut.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  suite.expect(!prodigyCousinPermissionPlanServiceMatches(permission,optedOut),
-      "global_single_writer_app42_sibling_permission_rejects_plan_opt_out");
-  ++permission.peerDeploymentID;
-  suite.expect(prodigyLocalCousinServicePermissionValid(permission) && !prodigyCousinPermissionPlanServiceMatches(permission,plan),
-      "global_single_writer_app42_sibling_permission_requires_same_peer_deployment");
-  --permission.peerDeploymentID;
-  suite.expect(prodigyGlobalSingleWriterSiblingWhiteholePlanValid(permission,publicSibling),
-      "global_single_writer_sibling_pool_uses_admitted_application_prefix");
-  ++permission.peerDeploymentID;
-  suite.expect(!prodigyGlobalSingleWriterSiblingWhiteholePlanValid(permission,publicSibling),
-      "global_single_writer_sibling_pool_rejects_foreign_deployment");
-  --permission.peerDeploymentID; publicSibling.whiteholes.push_back(Whitehole{});
-  suite.expect(!prodigyGlobalSingleWriterSiblingWhiteholePlanValid(permission,publicSibling),
-      "global_single_writer_sibling_pool_remains_bounded");
-
-  auto mode = plan.stateful;
+  static_assert(uint16_t(MothershipTopic::reserved70) == 70);
+  static_assert(uint16_t(MothershipTopic::reserved71) == 71);
+  static_assert(uint16_t(MothershipTopic::reserved72) == 72);
+  static_assert(uint16_t(NeuronTopic::reserved76) == 76);
+  static_assert(uint16_t(ContainerTopic::reserved33) == 33);
+  static_assert(uint8_t(StatefulWriterMode::reserved2) == 2);
+  auto mode = makeStatefulWriterPlan();
   for (bool allMasters : {false, true}) {
     mode.writerMode = allMasters ? StatefulWriterMode::allMasters : StatefulWriterMode::localSingleWriter;
     LegacyStatefulDeploymentPlan legacy{mode, allMasters}; String oldBytes = {}, newBytes = {};
     BitseryEngine::serialize(oldBytes, legacy); BitseryEngine::serialize(newBytes, mode);
-    StatefulDeploymentPlan restored = {}; restored.writerMode = StatefulWriterMode::globalSingleWriter;
+    StatefulDeploymentPlan restored = {};
     suite.expect(oldBytes == newBytes && BitseryEngine::deserializeSafe(oldBytes, restored) &&
         restored.writerMode == mode.writerMode,
         allMasters ? "all_masters_plan_preserves_legacy_bytes" : "local_writer_plan_preserves_legacy_bytes");
   }
-  mode = plan.stateful; bytes.clear(); BitseryEngine::serialize(bytes, mode);
-  suite.expect(bytes.size() == 44 && bytes[43] == 2, "global_single_writer_uses_reserved_writer_byte");
-  LegacyStatefulDeploymentPlan legacy = {};
-  const bool legacyAccepted = BitseryEngine::deserializeSafe(bytes, legacy);
-  uint8_t legacyByte = 0; std::memcpy(&legacyByte, &legacy.allMasters, 1);
-  suite.expect(legacyAccepted && legacyByte == 2 && ProdigyGlobalSingleWriterMinimumVersion == 67,
-      "global_single_writer_requires_version_fence_for_raw_legacy_bool_decoder");
-  for (uint8_t unsupported : {uint8_t(3), uint8_t(255)}) {
-    auto malformed = bytes; malformed[43] = unsupported;
+  mode.writerMode = StatefulWriterMode::allMasters;
+  String bytes = {}; BitseryEngine::serialize(bytes, mode);
+  suite.expect(bytes.size() == 44 && bytes[43] == 1, "stateful_writer_mode_is_final_plan_byte");
+  for (uint8_t retired : {uint8_t(2), uint8_t(3), uint8_t(255)}) {
+    auto malformed = bytes; malformed[43] = retired;
     StatefulDeploymentPlan restored = {};
-    suite.expect(!BitseryEngine::deserializeSafe(malformed, restored), "global_single_writer_rejects_unknown_writer_mode");
+    suite.expect(!BitseryEngine::deserializeSafe(malformed, restored), "stateful_plan_rejects_retired_or_unknown_writer_mode");
   }
-  auto local = plan; local.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  suite.expect(!prodigyGlobalSingleWriterPlanValid(local), "global_single_writer_requires_explicit_opt_in");
-  local.stateful.allowUpdateInPlace = true;
-  suite.expect(!prodigyMaterializedStatefulRecoveryPlansAreCompatible(plan, local),
-      "global_single_writer_mode_cannot_change_during_materialized_recovery");
 }
 
 static void testWorkerBundleTransitionWire(TestSuite& suite)
@@ -978,7 +902,7 @@ int main(void)
 {
   TestSuite suite;
   testWorkerBundleTransitionWire(suite);
-  testGlobalSingleWriterPlan(suite);
+  testRetiredGlobalSingleWriterPlan(suite);
 
   {
     String frame;
@@ -1171,7 +1095,7 @@ int main(void)
 
   {
     Wormhole wormhole = {};
-    wormhole.name.assign("cousin"_ctv);
+    wormhole.name.assign("public"_ctv);
     wormhole.externalAddress = IPAddress("2001:db8::44", true);
     wormhole.externalPort = 8443;
     wormhole.containerPort = 9443;
@@ -1184,55 +1108,30 @@ int main(void)
     suite.expect(prodigyEncodeWormholeDesiredState(ordinary, encoded) && encoded == legacy,
                  "wormhole_desired_ordinary_encoding_preserves_legacy_bytes");
     SwitchboardWormholeDesiredState decoded = {};
-    suite.expect(prodigyDecodeWormholeDesiredState(legacy, decoded) && decoded.pairAdmissionTCPPorts.empty() &&
+    suite.expect(prodigyDecodeWormholeDesiredState(legacy, decoded) && decoded.protocolVersion == 1 &&
                      decoded.wormholes.size() == 1 && equalWormhole(decoded.wormholes.front(), wormhole),
                  "wormhole_desired_accepts_legacy_ordinary_vector");
-    bytell_hash_map<uint64_t, Advertisement> advertisements = {};
-    const uint64_t cousinService = MeshServices::constrainPrefixToGroup(MeshServices::generateStatefulService(17, 3), 0);
-    advertisements.emplace(cousinService,
-        Advertisement(cousinService, ContainerState::healthy, ContainerState::destroying, 9443));
-    SwitchboardWormholeDesiredState protectedState = {};
-    suite.expect(prodigyBuildCousinWormholeDesiredState(wormholes, true, cousinService, advertisements, protectedState) &&
-                     prodigyWormholeRequiresPairAdmission(protectedState, 9443, IPPROTO_TCP),
-                 "wormhole_desired_cousin_definition_protects_before_active_lifecycle_state");
-    for (uint64_t service : {
-        MeshServices::constrainPrefixToGroup(MeshRegistry::Truth::clients, 0),
-        MeshServices::constrainPrefixToGroup(MeshRegistry::Pulse::clients, 0),
-        MeshServices::constrainPrefixToGroup(MeshRegistry::Radar::clients, 0),
-        MeshServices::constrainPrefixToGroup(MeshRegistry::Hot::clients, 3),
-        MeshServices::constrainPrefixToGroup(MeshRegistry::Cold::clients, 7),
-        MeshServices::constrainPrefixToGroup(MeshRegistry::Pulse::siblings, 0),
-        MeshServices::constrainPrefixToGroup(MeshRegistry::Radar::seeding, 0)}) {
-      bytell_hash_map<uint64_t, Advertisement> retained = {};
-      retained.emplace(service, Advertisement(service, ContainerState::healthy, ContainerState::destroying, 9443));
-      SwitchboardWormholeDesiredState protectedRetained = {};
-      suite.expect(prodigyBuildCousinWormholeDesiredState(wormholes, true, 0, retained, protectedRetained) &&
-          prodigyWormholeRequiresPairAdmission(protectedRetained, 9443, IPPROTO_TCP),
-          "database_client_and_graph_listeners_protected_before_first_publication");
-    }
-    auto declarations = wormholes;
-    declarations.front().externalAddress = {};
-    SwitchboardWormholeDesiredState declaredState = {};
-    suite.expect(prodigyBuildCousinWormholeDesiredState(declarations, true, cousinService, advertisements, declaredState, false) &&
-                     prodigyWormholeRequiresPairAdmission(declaredState, 9443, IPPROTO_TCP) &&
-                     !prodigyWormholeDesiredStateValid(declaredState) &&
-                     !prodigyEncodeWormholeDesiredState(declaredState, encoded),
-                 "wormhole_cousin_declaration_accepts_unallocated_address_but_cannot_publish_it");
-    declarations.front().externalAddress = IPAddress("192.0.2.44", false);
-    suite.expect(!prodigyBuildCousinWormholeDesiredState(declarations, true, cousinService, advertisements, declaredState, false),
-                 "wormhole_cousin_declaration_rejects_explicit_ipv4");
-    suite.expect(prodigyEncodeWormholeDesiredState(protectedState, encoded) && encoded != legacy &&
-                     prodigyDecodeWormholeDesiredState(encoded, decoded) &&
-                     prodigyWormholeRequiresPairAdmission(decoded, 9443, IPPROTO_TCP),
-                 "wormhole_desired_protected_envelope_roundtrip");
+
+    // Version 2 is the stateless replacement drain envelope.
+    SwitchboardWormholeDesiredState replacement = ordinary;
+    replacement.protocolVersion = 2;
+    replacement.replacementSourceUUID = 0x51;
+    replacement.replacementTCPDrain = (uint64_t(17) << 48) | 2;
+    replacement.replacementWaiterDeploymentID = (uint64_t(17) << 48) | 1;
+    suite.expect(prodigyEncodeWormholeDesiredState(replacement, encoded) && encoded != legacy &&
+                     prodigyDecodeWormholeDesiredState(encoded, decoded) && decoded.protocolVersion == 2 &&
+                     decoded.replacementSourceUUID == replacement.replacementSourceUUID &&
+                     decoded.replacementTCPDrain == replacement.replacementTCPDrain &&
+                     decoded.replacementWaiterDeploymentID == replacement.replacementWaiterDeploymentID,
+                 "wormhole_desired_replacement_envelope_roundtrip");
     Vector<Wormhole> legacyDecoded = {};
     suite.expect(!BitseryEngine::deserializeSafe(encoded, legacyDecoded),
-                 "wormhole_desired_legacy_reader_rejects_protected_envelope");
-    String ordinaryRevision = {}, protectedRevision = {};
+                 "wormhole_desired_legacy_reader_rejects_replacement_envelope");
+    String ordinaryRevision = {}, replacementRevision = {};
     suite.expect(prodigyComputeWormholeDesiredStateRevision(1, legacy, ordinaryRevision) &&
-                     prodigyComputeWormholeDesiredStateRevision(1, encoded, protectedRevision) &&
-                     ordinaryRevision != protectedRevision,
-                 "wormhole_desired_admission_profile_changes_applied_revision");
+                     prodigyComputeWormholeDesiredStateRevision(1, encoded, replacementRevision) &&
+                     ordinaryRevision != replacementRevision,
+                 "wormhole_desired_replacement_changes_applied_revision");
     String corrupted = encoded;
     corrupted[1] = 'X';
     suite.expect(!prodigyDecodeWormholeDesiredState(corrupted, decoded),
@@ -1240,36 +1139,42 @@ int main(void)
     corrupted = encoded;
     corrupted.resize(corrupted.size() - 1);
     suite.expect(!prodigyDecodeWormholeDesiredState(corrupted, decoded),
-                 "wormhole_desired_truncated_protected_envelope_rejected");
-    auto invalid = protectedState;
-    invalid.protocolVersion = 2;
+                 "wormhole_desired_truncated_envelope_rejected");
+    auto invalid = replacement;
+    invalid.protocolVersion = 3;
     suite.expect(!prodigyEncodeWormholeDesiredState(invalid, corrupted),
                  "wormhole_desired_unknown_version_rejected");
-    String unsupportedBody = {};
-    BitseryEngine::serialize(unsupportedBody, invalid);
-    const bool unsupportedReserved = corrupted.reserve(sizeof(prodigyWormholeDesiredMagic) + unsupportedBody.size());
-    corrupted.append(prodigyWormholeDesiredMagic, sizeof(prodigyWormholeDesiredMagic));
-    corrupted.append(unsupportedBody);
-    suite.expect(unsupportedReserved && !prodigyDecodeWormholeDesiredState(corrupted, decoded),
-                 "wormhole_desired_unknown_received_version_rejected");
-    invalid = protectedState;
-    invalid.pairAdmissionTCPPorts.push_back(9443);
-    suite.expect(!prodigyWormholeDesiredStateValid(invalid), "wormhole_desired_duplicate_protected_port_rejected");
-    invalid = protectedState;
-    invalid.pairAdmissionTCPPorts.front() = 9444;
-    suite.expect(!prodigyWormholeDesiredStateValid(invalid), "wormhole_desired_missing_protected_target_rejected");
-    advertisements.emplace(cousinService + 1,
-        Advertisement(cousinService + 1, ContainerState::healthy, ContainerState::destroying, 9443));
-    suite.expect(!prodigyBuildCousinWormholeDesiredState(wormholes, true, cousinService, advertisements, decoded),
-                 "wormhole_desired_rejects_cousin_port_shared_with_another_service");
-    advertisements.erase(cousinService + 1);
-    wormholes.front().layer4 = IPPROTO_UDP;
-    suite.expect(!prodigyBuildCousinWormholeDesiredState(wormholes, true, cousinService, advertisements, decoded),
-                 "wormhole_desired_rejects_unsupported_cousin_udp_without_public_fallback");
-    wormholes.front() = wormhole;
-    wormholes.front().deliveryAddress = IPAddress("2001:db8:1::44", true);
-    suite.expect(!prodigyBuildCousinWormholeDesiredState(wormholes, true, cousinService, advertisements, decoded),
-                 "wormhole_desired_rejects_translated_protected_endpoint");
+
+    // The enveloped version 1 only ever carried the retired COUSIN
+    // pair-admission ports, and the v2 body keeps their count as a retired
+    // positional byte. Neither may decode.
+    auto envelope = [&](const SwitchboardWormholeDesiredState& state, String& out, int64_t retiredCountOffset) {
+      auto copy = state;
+      String body = {};
+      BitseryEngine::serialize(body, copy);
+      if (retiredCountOffset >= 0) body[uint64_t(retiredCountOffset)] = 1;
+      out.clear();
+      const bool reserved = out.reserve(sizeof(prodigyWormholeDesiredMagic) + body.size());
+      out.append(prodigyWormholeDesiredMagic, sizeof(prodigyWormholeDesiredMagic));
+      out.append(body);
+      return reserved;
+    };
+    suite.expect(envelope(ordinary, corrupted, -1) && !prodigyDecodeWormholeDesiredState(corrupted, decoded),
+                 "wormhole_desired_retired_pair_admission_envelope_rejected");
+    String replacementBody = {};
+    auto replacementCopy = replacement;
+    BitseryEngine::serialize(replacementBody, replacementCopy);
+    const int64_t retiredCountOffset = int64_t(replacementBody.size()) - 16 - 8 - 8 - 1;
+    suite.expect(replacementBody[uint64_t(retiredCountOffset)] == 0 &&
+                     envelope(replacement, corrupted, retiredCountOffset) &&
+                     !prodigyDecodeWormholeDesiredState(corrupted, decoded),
+                 "wormhole_desired_nonempty_retired_pair_admission_ports_rejected");
+    invalid = replacement;
+    invalid.replacementTCPDrain = 0;
+    suite.expect(!prodigyWormholeDesiredStateValid(invalid), "wormhole_desired_replacement_requires_drain_binding");
+    invalid = ordinary;
+    invalid.replacementSourceUUID = 1;
+    suite.expect(!prodigyWormholeDesiredStateValid(invalid), "wormhole_desired_ordinary_rejects_replacement_fields");
   }
 
   expectWireRoundTrip(suite, makeTlsResumptionKeyEpoch(9), "tls_resumption_key_epoch_decode_state", "tls_resumption_key_epoch_roundtrip_state", prodigyTlsResumptionKeyEpochsEqual);
@@ -1414,121 +1319,110 @@ int main(void)
   }
 
   {
-    ContainerParameters params{};
-    params.deploymentID = (uint64_t(42) << 48) | 7;
-    auto& group = params.globalSingleWriterMembership;
-    group.protocolVersion = 1; group.genesisMemberIDs = {1, 2, 3}; group.highestAllocatedMemberID = 3;
-    group.membershipUUID = 15; group.operationUUID = 16; group.localClusterUUID = 17;
-    group.deploymentID = params.deploymentID; group.generation = 1; group.expectedCommittedConfigIndex = 22;
-    group.expectedCommittedConfigSHA256.assign("1111111111111111111111111111111111111111111111111111111111111111"_ctv);
-    for (int i = 1; i <= 3; ++i) {
-      GlobalSingleWriterMember member{}; member.memberID = i; member.clusterUUID = group.localClusterUUID;
-      member.containerUUID = 100 + i; member.privateIPv6 = IPAddress(uint128_t(i));
-      group.members.push_back(member);
-    }
-    params.uuid = group.members[0].containerUUID;
-    String bytes; ContainerParameters decoded{};
+    // Retired multi-cluster positional slots keep their byte layout. Writers
+    // emit them empty or zero; a reader rejects any other value.
+    ContainerParameters params = makeContainerParameters();
+    String bytes = {};
+    ContainerParameters decoded = {};
     suite.expect(ProdigyWire::serializeContainerParameters(bytes, params) &&
-        ProdigyWire::deserializeContainerParameters(bytes, decoded) &&
-        decoded.globalSingleWriterMembership.members.size() == 3 && decoded.globalSingleWriterMembership.genesisMemberIDs == group.genesisMemberIDs &&
-        decoded.globalSingleWriterMembership.membershipUUID == group.membershipUUID,
-        "three non-Truth global identities survive startup wire");
-    if (bytes.size()) bytes.resize(bytes.size()-1);
-    suite.expect(!ProdigyWire::deserializeContainerParameters(bytes,decoded),"reject truncated global membership projection");
-    ProdigyMasterAuthorityRuntimeState state{}, restored{};
-    state.generation = 2; state.globalSingleWriterMembershipProjections.push_back(group);
-    bytes.clear(); BitseryEngine::serialize(bytes,state);
-    suite.expect(BitseryEngine::deserializeSafe(bytes,restored) && restored.globalSingleWriterMembershipProjections.size()==1 &&
-        restored.globalSingleWriterMembershipProjections[0].members.size()==3, "durable non-Truth global projection round trip");
-    auto secondGroup = group; ++secondGroup.membershipUUID; ++secondGroup.deploymentID;
-    for (auto& member : secondGroup.members) {
-      member.containerUUID += 100;
-      member.privateIPv6 = IPAddress(uint128_t(member.memberID + 100));
-    }
-    state.globalSingleWriterMembershipProjections.push_back(secondGroup); bytes.clear(); BitseryEngine::serialize(bytes,state);
-    suite.expect(BitseryEngine::deserializeSafe(bytes,restored) && restored.globalSingleWriterMembershipProjections.size()==2,
-                 "independent global groups share one durable authority");
-    state.globalSingleWriterMembershipProjections.back().membershipUUID = group.membershipUUID;
-    bytes.clear(); BitseryEngine::serialize(bytes,state);
-    suite.expect(!BitseryEngine::deserializeSafe(bytes,restored), "duplicate global group identity is rejected");
-    state.globalSingleWriterMembershipProjections.back() = secondGroup;
-    state.globalSingleWriterMembershipProjections.back().deploymentID = group.deploymentID;
-    bytes.clear(); BitseryEngine::serialize(bytes,state);
-    suite.expect(!BitseryEngine::deserializeSafe(bytes,restored), "duplicate global deployment binding is rejected");
-    state.globalSingleWriterMembershipProjections.back() = secondGroup;
-    state.globalSingleWriterMembershipProjections.back().members[0].containerUUID = group.members[0].containerUUID;
-    bytes.clear(); BitseryEngine::serialize(bytes,state);
-    suite.expect(!BitseryEngine::deserializeSafe(bytes,restored), "cross-group container identity collision is rejected");
-    state.globalSingleWriterMembershipProjections.back() = secondGroup;
-    state.globalSingleWriterMembershipProjections.back().members[0].privateIPv6 = group.members[0].privateIPv6;
-    bytes.clear(); BitseryEngine::serialize(bytes,state);
-    suite.expect(!BitseryEngine::deserializeSafe(bytes,restored), "cross-group endpoint collision is rejected");
-    auto unbound = group; unbound.deploymentID = 7;
-    suite.expect(!prodigyGlobalSingleWriterMembershipProjectionValid(unbound), "global membership requires application identity");
-    unbound = group; unbound.deploymentID = uint64_t(42) << 48;
-    suite.expect(!prodigyGlobalSingleWriterMembershipProjectionValid(unbound), "global membership requires exact deployment version");
-    suite.expect(!prodigyGlobalSingleWriterLocalMember(group,group.deploymentID+1,params.uuid), "global launch rejects wrong deployment");
-    NeuronContainerBootstrap bootstrap = {}, restoredBootstrap = {};
-    bootstrap.plan.uuid = params.uuid; bootstrap.plan.config = makeGlobalSingleWriterPlan().config;
-    bootstrap.plan.isStateful = true; bootstrap.plan.nShardGroups = 1;
-    bootstrap.plan.statefulMeshRoles = StatefulMeshRoles::forShardGroup(makeGlobalSingleWriterPlan().stateful, 42, 0);
-    bootstrap.plan.globalSingleWriterMembership = group;
-    bytes.clear(); BitseryEngine::serialize(bytes,bootstrap);
-    suite.expect(BitseryEngine::deserializeSafe(bytes,restoredBootstrap) &&
-        prodigyGlobalSingleWriterContainerPlanValid(restoredBootstrap.plan), "non_truth_global_neuron_bootstrap_roundtrip");
-    bootstrap.plan.nShardGroups = 2; bytes.clear(); BitseryEngine::serialize(bytes,bootstrap);
-    suite.expect(!BitseryEngine::deserializeSafe(bytes,restoredBootstrap), "global_neuron_bootstrap_rejects_multiple_shards");
-    bootstrap.plan.nShardGroups = 1; bootstrap.plan.isStateful = false; bytes.clear(); BitseryEngine::serialize(bytes,bootstrap);
-    suite.expect(!BitseryEngine::deserializeSafe(bytes,restoredBootstrap), "global_neuron_bootstrap_rejects_stateless_launch");
-    ProdigyGlobalSingleWriterControl report = {};
-    report.response = report.success = report.provisioned = true; report.exchangeUUID = 1; report.bootNonce = 2;
-    report.membershipUUID = group.membershipUUID; report.operationUUID = group.operationUUID;
-    report.localClusterUUID = group.localClusterUUID; report.containerUUID = params.uuid; report.memberID = 1;
-    report.deploymentID = group.deploymentID; report.generation = 1; report.committedConfigIndex = report.appliedIndex = 3;
-    report.term = 1; report.leaderMemberID = 1; report.members = group.members;
-    suite.expect(prodigyGlobalSingleWriterCommittedConfigDigest(report.membershipUUID,report.deploymentID,report.committedConfigIndex,
-        report.members,report.committedConfigSHA256) && prodigyGlobalSingleWriterControlReportValid(report),
-        "non_truth_committed_quorum_report_valid");
-    auto receiptReport = report;
-    receiptReport.protocolVersion = 2;
-    receiptReport.action = GlobalSingleWriterControlAction::inspectReservation;
-    receiptReport.reservationTopic = 1;
-    receiptReport.reservationRequestUUID = 71;
-    receiptReport.minimumAppliedIndex = receiptReport.appliedIndex;
-    receiptReport.reservationFound = true;
-    receiptReport.reservationDigest.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
-    suite.expect(prodigyGlobalSingleWriterControlReportValid(receiptReport),
-        "global_receipt_report_v2_preserves_member_bound_applied_proof");
-    receiptReport.reservationDigest.clear();
-    suite.expect(!prodigyGlobalSingleWriterControlReportValid(receiptReport),
-        "global_receipt_report_requires_digest_when_receipt_exists");
-    ++report.deploymentID;
-    suite.expect(!prodigyGlobalSingleWriterControlReportValid(report), "global report digest binds exact deployment");
-    auto successor = group;
-    ++successor.generation;
-    ++successor.members[0].containerUUID;
-    suite.expect(!prodigyGlobalSingleWriterMembershipSuccessor(group, successor), "an existing vote cannot move to another container");
-    successor = group;
-    successor.genesisMemberIDs = {2, 3, 4};
-    suite.expect(!prodigyGlobalSingleWriterMembershipSuccessor(group, successor), "genesis is immutable after replacement");
-    successor = group;
-    successor.highestAllocatedMemberID = 4;
-    successor.retiredMemberIDs = {1};
-    successor.members.erase(successor.members.begin());
-    auto fresh = group.members[0]; fresh.memberID = 4; fresh.containerUUID = 104; fresh.privateIPv6 = IPAddress(uint128_t(4));
-    successor.members.push_back(fresh);
-    suite.expect(prodigyGlobalSingleWriterMembershipProjectionValid(successor) && prodigyGlobalSingleWriterMembershipSuccessor(group, successor),
-                 "fresh voter supersedes retired binding");
-    auto intermediate = successor;
-    intermediate.members.back().role = GlobalSingleWriterMemberRole::learner;
-    suite.expect(!prodigyGlobalSingleWriterMembershipProjectionValid(intermediate), "two voters require a replacement in progress");
-    intermediate.replacementPending = true;
-    suite.expect(prodigyGlobalSingleWriterMembershipProjectionValid(intermediate), "removed voter and caught-up learner before promotion");
-    successor.retiredMemberIDs.clear();
-    auto recycled = group; recycled.highestAllocatedMemberID = 4;
-    suite.expect(!prodigyGlobalSingleWriterMembershipSuccessor(successor, recycled), "retired voter remains fenced after cleanup");
-    group.retiredMemberIDs.push_back(1); bytes.clear();
-    suite.expect(!ProdigyWire::serializeContainerParameters(bytes,params),"retired global voter cannot be projected");
+                     ProdigyWire::deserializeContainerParameters(bytes, decoded),
+                 "container_params_without_retired_global_tail_roundtrip");
+    String tailed = bytes;
+    tailed.append("PRDTRU01"_ctv);
+    tailed.append(char(1));
+    suite.expect(!ProdigyWire::deserializeContainerParameters(tailed, decoded),
+                 "container_params_reject_retired_global_single_writer_tail");
+    tailed = bytes;
+    tailed.append(char(0));
+    suite.expect(!ProdigyWire::deserializeContainerParameters(tailed, decoded),
+                 "container_params_reject_any_trailing_bytes");
+
+    SystemContainerRuntimePlan system = {};
+    system.kind = SystemContainerKind::mothershipTunnelProvider;
+    system.artifact.sha256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+    system.artifact.bytes = 1;
+    String systemBytes = {};
+    BitseryEngine::serialize(systemBytes, system);
+    SystemContainerRuntimePlan systemDecoded = {};
+    // Nine empty retired strings (one length byte each), three zero UUIDs and
+    // three zero generations end the record.
+    constexpr uint64_t retiredSystemBytes = 9 + 3 * 16 + 3 * 8;
+    bool retiredSystemZero = systemBytes.size() > retiredSystemBytes;
+    for (uint64_t index = systemBytes.size() - retiredSystemBytes; retiredSystemZero && index < systemBytes.size(); ++index)
+      retiredSystemZero = systemBytes[index] == 0;
+    suite.expect(retiredSystemZero && BitseryEngine::deserializeSafe(systemBytes, systemDecoded) &&
+                     systemDecoded.kind == SystemContainerKind::mothershipTunnelProvider,
+                 "system_container_plan_writes_retired_gateway_slots_empty");
+    String liveSystem = systemBytes;
+    liveSystem[liveSystem.size() - 1] = 1;
+    suite.expect(!BitseryEngine::deserializeSafe(liveSystem, systemDecoded),
+                 "system_container_plan_rejects_live_retired_gateway_slot");
+    liveSystem = systemBytes;
+    liveSystem[0] = char(SystemContainerKind::reserved2);
+    suite.expect(!BitseryEngine::deserializeSafe(liveSystem, systemDecoded),
+                 "system_container_plan_rejects_retired_gateway_kind");
+
+    SwitchboardOverlayMachineRoute route = {};
+    route.machineFragment = 0x123456;
+    String routeBytes = {};
+    BitseryEngine::serialize(routeBytes, route);
+    SwitchboardOverlayMachineRoute routeDecoded = {};
+    String liveRoute = routeBytes;
+    if (liveRoute.size()) liveRoute[liveRoute.size() - 1] = 1;
+    suite.expect(routeBytes.size() && routeBytes[routeBytes.size() - 1] == 0 &&
+                     BitseryEngine::deserializeSafe(routeBytes, routeDecoded) &&
+                     !BitseryEngine::deserializeSafe(liveRoute, routeDecoded),
+                 "overlay_machine_route_rejects_retired_redirect_fragment");
+
+    BrainReconcileStateRequest reconcile = {};
+    reconcile.deploymentIDs.push_back((uint64_t(42) << 48) | 7);
+    String reconcileBytes = {};
+    BitseryEngine::serialize(reconcileBytes, reconcile);
+    BrainReconcileStateRequest reconcileDecoded = {};
+    String liveReconcile = reconcileBytes;
+    if (liveReconcile.size()) liveReconcile[liveReconcile.size() - 1] = 1;
+    suite.expect(reconcileBytes.size() && reconcileBytes[reconcileBytes.size() - 1] == 0 &&
+                     BitseryEngine::deserializeSafe(reconcileBytes, reconcileDecoded) &&
+                     !BitseryEngine::deserializeSafe(liveReconcile, reconcileDecoded),
+                 "reconcile_state_request_rejects_retired_gateway_artifacts");
+
+    // Version 8 drops the retired app6 Truth mesh receipt container. Version
+    // 7 still writes it as one zero count byte and rejects a receipt.
+    DeploymentIdentityReport identity = {};
+    identity.version = ProdigyDeploymentIdentityReportCurrentVersion;
+    identity.found = true;
+    identity.deploymentID = (uint64_t(42) << 48) | 7;
+    String v8Bytes = {}, v7Bytes = {};
+    BitseryEngine::serialize(v8Bytes, identity);
+    auto v7Identity = identity;
+    v7Identity.version = 7;
+    BitseryEngine::serialize(v7Bytes, v7Identity);
+    DeploymentIdentityReport identityDecoded = {};
+    suite.expect(ProdigyDeploymentIdentityReportCurrentVersion == 8 && v7Bytes.size() == v8Bytes.size() + 1 &&
+                     v7Bytes[v7Bytes.size() - 1] == 0 &&
+                     BitseryEngine::deserializeSafe(v8Bytes, identityDecoded) && identityDecoded.version == 8 &&
+                     BitseryEngine::deserializeSafe(v7Bytes, identityDecoded) && identityDecoded.version == 7,
+                 "deployment_identity_v8_omits_retired_receipts_and_v7_still_decodes");
+    String liveV7 = v7Bytes;
+    liveV7[liveV7.size() - 1] = 1;
+    suite.expect(!BitseryEngine::deserializeSafe(liveV7, identityDecoded),
+                 "deployment_identity_v7_rejects_retired_truth_mesh_receipts");
+    suite.expect(!prodigyDeploymentIdentityReportVersionSupported(9),
+                 "deployment_identity_rejects_unknown_future_version");
+
+    // A failed-deployment record carrying the retired qualification
+    // cancellation prefix fails closed instead of degrading to plain text.
+    FailedDeploymentRecord retiredCancellation = {};
+    retiredCancellation.reason.append("PRODIGY_OPERATOR_CANCEL_QUALIFICATION_V1"_ctv);
+    retiredCancellation.reason.append(char(0));
+    retiredCancellation.reason.append("payload"_ctv);
+    retiredCancellation.applicationID = 42;
+    retiredCancellation.deploymentID = (uint64_t(42) << 48) | 7;
+    String cancellationBytes = {};
+    BitseryEngine::serialize(cancellationBytes, retiredCancellation);
+    FailedDeploymentRecord cancellationDecoded = {};
+    suite.expect(!BitseryEngine::deserializeSafe(cancellationBytes, cancellationDecoded),
+                 "failed_deployment_record_rejects_retired_qualification_cancellation");
   }
 
   {
@@ -1607,7 +1501,7 @@ int main(void)
     }
 
     auto& authority = expected.statefulStoreSeedAuthority;
-    authority.protocolVersion = ProdigyStatefulStoreSeedAuthority::version;
+    authority.protocolVersion = ProdigyStatefulStoreSeedAuthority::localSourceCutVersion;
     authority.authorityGeneration = 1;
     authority.operationUUID = 2;
     authority.applicationID = 5;
@@ -1617,14 +1511,18 @@ int main(void)
     authority.targetClusterUUID = 3;
     authority.targetDeploymentID = 4;
     authority.targetContainerUUID = 5;
-    authority.sourceClusterUUID = 6;
+    authority.sourceClusterUUID = 3;
     authority.sourceDeploymentID = 7;
     authority.sourceContainerUUID = 8;
     authority.seedGeneration = 9;
     authority.fixtureSHA256.assign("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
-    authority.expectedCatchupWatermarkSHA256 = authority.fixtureSHA256;
     authority.sourceContentWatermarkSHA256 = authority.fixtureSHA256;
     authority.sourceCatchupWatermarkSHA256 = authority.fixtureSHA256;
+    authority.sourceBaselineOperationUUID = authority.operationUUID;
+    authority.sourceRequestUUID = 30; authority.sourceMemberRequestUUID = 31;
+    authority.cutUUID = 32; authority.cutGeneration = 33;
+    authority.sourceCutScope = ProdigyStatefulStoreSourceCutScope::fullShardGroup;
+    authority.retainUntilMilliseconds = 22;
     BitseryEngine::serialize(encoded, expected);
     suite.expect(prodigyStatefulStoreSeedAuthorityValid(authority) &&
                  BitseryEngine::deserializeSafe(encoded, decoded) &&
@@ -1634,31 +1532,37 @@ int main(void)
                  decoded.statefulStoreSeedAuthority.sourceContentWatermarkSHA256 == authority.sourceContentWatermarkSHA256,
                  "container_params_populated_authority_roundtrip");
 
+    {
+      // Only a local seed remains. The v3/v4 cross-cluster versions, a remote
+      // source cluster and a non-zero seed route fail closed.
+      auto legacy = authority; legacy.protocolVersion = ProdigyStatefulStoreSeedAuthority::version;
+      legacy.expectedCatchupWatermarkSHA256 = authority.fixtureSHA256;
+      auto sourceCut = authority; sourceCut.protocolVersion = ProdigyStatefulStoreSeedAuthority::sourceCutVersion;
+      auto remoteSource = authority; remoteSource.sourceClusterUUID = 6;
+      auto routed = authority; routed.seedRouteUUID = 26;
+      suite.expect(!prodigyStatefulStoreSeedAuthorityValid(legacy) && !prodigyStatefulStoreSeedAuthorityValid(sourceCut) &&
+                   !prodigyStatefulStoreSeedAuthorityValid(remoteSource) && !prodigyStatefulStoreSeedAuthorityValid(routed),
+                   "seed_authority_rejects_retired_cross_cluster_forms");
+    }
+
     auto candidateAuthority = authority;
     candidateAuthority.protocolVersion = ProdigyStatefulStoreSeedAuthority::donorPoolVersion;
-    candidateAuthority.sourceClusterUUID = 23;
     candidateAuthority.sourceDeploymentID = 24;
     candidateAuthority.sourceContainerUUID = 25;
-    candidateAuthority.expectedCatchupWatermarkSHA256.clear();
-    candidateAuthority.sourceBaselineOperationUUID = candidateAuthority.operationUUID;
-    candidateAuthority.sourceRequestUUID = 30; candidateAuthority.sourceMemberRequestUUID = 31;
-    candidateAuthority.seedRouteUUID = 26; candidateAuthority.cutUUID = 32; candidateAuthority.cutGeneration = 33;
-    candidateAuthority.sourceCutScope = ProdigyStatefulStoreSourceCutScope::fullShardGroup;
-    candidateAuthority.retainUntilMilliseconds = 22; candidateAuthority.manifestSHA256 = authority.fixtureSHA256;
-    ProdigyStatefulStoreSeedCandidateAuthorization remote = {};
-    remote.sourceClusterUUID = 23; remote.sourceDeploymentID = 24; remote.sourceContainerUUID = 25;
-    remote.seedRouteUUID = 26; remote.targetGatewayMachineUUID = 27; remote.sourceGatewayMachineUUID = 28;
-    remote.pairingID = 29; remote.sourceRequestUUID = 30; remote.sourceMemberRequestUUID = 31;
-    remote.cutUUID = 32; remote.cutGeneration = 33; remote.leaseGeneration = 4;
-    candidateAuthority.candidateAuthorizations.push_back(remote);
+    candidateAuthority.manifestSHA256 = authority.fixtureSHA256;
+    ProdigyStatefulStoreSeedCandidateAuthorization local = {};
+    local.sourceClusterUUID = 3; local.sourceDeploymentID = 24; local.sourceContainerUUID = 25;
+    local.pairingID = 29; local.sourceRequestUUID = 30; local.sourceMemberRequestUUID = 31;
+    local.cutUUID = 32; local.cutGeneration = 33;
+    candidateAuthority.candidateAuthorizations.push_back(local);
     suite.expect(prodigyStatefulStoreSeedAuthorityValid(candidateAuthority),
-                 "remote_candidate_requires_session_commitment_and_lease");
+                 "local_candidate_carries_pairing_without_lease");
     {
       // A donor pool names feeders only: any number of donors is valid with no
       // range assignment, and the pool round-trips exactly at v8.
       auto pool = candidateAuthority;
-      auto second = remote; second.sourceContainerUUID = 35; second.pairingID = 36;
-      auto third = remote; third.sourceContainerUUID = 37; third.pairingID = 38;
+      auto second = local; second.sourceContainerUUID = 35; second.pairingID = 36;
+      auto third = local; third.sourceContainerUUID = 37; third.pairingID = 38;
       pool.candidateAuthorizations.push_back(second); pool.candidateAuthorizations.push_back(third);
       String poolEncoded; ProdigyStatefulStoreSeedAuthority poolDecoded;
       suite.expect(prodigyStatefulStoreSeedAuthorityValid(pool) && BitseryEngine::serialize(poolEncoded, pool) &&
@@ -1679,10 +1583,21 @@ int main(void)
                    legacyDecoded.protocolVersion == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion &&
                    !prodigyStatefulStoreSeedAuthorityValid(legacyDecoded),
                    "legacy_range_block_authority_decodes_but_is_invalid");
+
+      // The retired cross-cluster donor carried a session lease, a seed route
+      // and gateway machines from another cluster. Any of them fails closed.
+      auto leased = pool; leased.candidateAuthorizations[1].leaseGeneration = 4;
+      auto routedDonor = pool; routedDonor.candidateAuthorizations[1].seedRouteUUID = 26;
+      auto targetGateway = pool; targetGateway.candidateAuthorizations[1].targetGatewayMachineUUID = 27;
+      auto sourceGateway = pool; sourceGateway.candidateAuthorizations[1].sourceGatewayMachineUUID = 28;
+      auto remoteDonor = pool; remoteDonor.candidateAuthorizations[1].sourceClusterUUID = 23;
+      auto remotePrimary = pool; remotePrimary.sourceClusterUUID = 23;
+      for (auto& candidate : remotePrimary.candidateAuthorizations) candidate.sourceClusterUUID = 23;
+      suite.expect(!prodigyStatefulStoreSeedAuthorityValid(leased) && !prodigyStatefulStoreSeedAuthorityValid(routedDonor) &&
+                   !prodigyStatefulStoreSeedAuthorityValid(targetGateway) && !prodigyStatefulStoreSeedAuthorityValid(sourceGateway) &&
+                   !prodigyStatefulStoreSeedAuthorityValid(remoteDonor) && !prodigyStatefulStoreSeedAuthorityValid(remotePrimary),
+                   "donor_pool_rejects_retired_cross_cluster_donor_slots");
     }
-    candidateAuthority.candidateAuthorizations.front().leaseGeneration = 0;
-    suite.expect(!prodigyStatefulStoreSeedAuthorityValid(candidateAuthority),
-                 "remote_candidate_rejects_missing_session_lease");
   }
 
   {
@@ -1971,36 +1886,51 @@ int main(void)
     message = reinterpret_cast<Message *>(frame.data());
     suite.expect(
         ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
-        "neuron_registration_accepts_cousin_discovery_capability_tail");
+        "neuron_registration_accepts_legacy_retired_cousin_discovery_byte");
     frame.clear();
     Message::construct(frame, NeuronTopic::registration, int64_t(101), "kernel"_ctv, "os"_ctv, "version"_ctv,
                        true, "0123456789abcdef"_ctv, uint8_t(1), uint8_t(2), uint8_t(2));
     message = reinterpret_cast<Message *>(frame.data());
     suite.expect(
         !ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
-        "neuron_registration_rejects_unknown_cousin_discovery_capability_tail");
+        "neuron_registration_rejects_unknown_retired_cousin_discovery_byte");
     frame.clear();
     Message::construct(frame, NeuronTopic::registration, int64_t(101), "kernel"_ctv, "os"_ctv, "version"_ctv,
         true, "0123456789abcdef"_ctv, uint8_t(1), uint8_t(3), uint8_t(1), uint8_t(1), uint8_t(3));
     message = reinterpret_cast<Message *>(frame.data());
     suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
-        "neuron_registration_accepts_current_aegis_capabilities");
+        "neuron_registration_accepts_legacy_retired_capability_values");
+    // The pair, cousin discovery and cousin purpose bytes are retired
+    // positional slots. A current Neuron writes zero for each of them.
+    frame.clear();
+    Message::construct(frame, NeuronTopic::registration, int64_t(101), "kernel"_ctv, "os"_ctv, "version"_ctv,
+        true, "0123456789abcdef"_ctv, uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1), uint8_t(0));
+    message = reinterpret_cast<Message *>(frame.data());
+    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+        "neuron_registration_accepts_zeroed_retired_capability_slots");
+    frame.clear();
+    Message::construct(frame, NeuronTopic::registration, int64_t(101), "kernel"_ctv, "os"_ctv, "version"_ctv,
+        true, "0123456789abcdef"_ctv, uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(2));
+    message = reinterpret_cast<Message *>(frame.data());
+    suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+        "neuron_registration_rejects_unknown_lifecycle_version");
     for (uint8_t pairVersion : {uint8_t(0), uint8_t(1), uint8_t(2), uint8_t(3), uint8_t(4)}) {
       frame.clear();
       Message::construct(frame, NeuronTopic::registration, int64_t(101), "kernel"_ctv, "os"_ctv, "version"_ctv,
           true, "0123456789abcdef"_ctv, uint8_t(1), pairVersion);
       message = reinterpret_cast<Message *>(frame.data());
       suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) ==
-          (pairVersion >= 1 && pairVersion <= 3), "neuron_registration_pair_capability_versions");
+          (pairVersion <= 3), "neuron_registration_retired_pair_slot_accepts_zero_or_legacy_versions");
     }
     for (uint8_t purposeVersion : {uint8_t(0), uint8_t(1), uint8_t(2), uint8_t(3), uint8_t(4)}) {
       frame.clear();
       Message::construct(frame, NeuronTopic::registration, int64_t(101), "kernel"_ctv, "os"_ctv, "version"_ctv,
           true, "0123456789abcdef"_ctv, uint8_t(1), uint8_t(2), uint8_t(1), uint8_t(1), purposeVersion);
       message = reinterpret_cast<Message *>(frame.data());
-      suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) == (purposeVersion == 2 || purposeVersion == 3),
-          "neuron_registration_purpose_capability_versions_after_lifecycle");
-      if (purposeVersion == 2 || purposeVersion == 3) {
+      const bool purposeAccepted = purposeVersion == 0 || purposeVersion == 2 || purposeVersion == 3;
+      suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) == purposeAccepted,
+          "neuron_registration_retired_purpose_slot_after_lifecycle");
+      if (purposeAccepted) {
         frame.clear();
         Message::construct(frame, NeuronTopic::registration, int64_t(101), "kernel"_ctv, "os"_ctv, "version"_ctv,
             true, "0123456789abcdef"_ctv, uint8_t(1), uint8_t(2), uint8_t(1), uint8_t(1), purposeVersion, uint8_t(1));
@@ -2010,27 +1940,38 @@ int main(void)
       }
     }
 
-    ProdigyCousinDiscoveryQuery cousinQuery = {};
-    cousinQuery.permissionUUID = 0x5c11;
-    cousinQuery.slot = 7;
-    String serializedCousinQuery = {};
-    BitseryEngine::serialize(serializedCousinQuery, cousinQuery);
-    frame.clear();
-    Message::construct(frame, MothershipTopic::pullCousinCounterparts, serializedCousinQuery);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(
-        ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()),
-        "pull_cousin_counterparts_accepts_bounded_query_envelope");
-    String oversizedDiscovery = {};
-    const bool oversizedDiscoveryReserved = oversizedDiscovery.reserve(ProdigyCousinDiscoveryMaximumBytes + 1);
-    suite.expect(oversizedDiscoveryReserved, "cousin_discovery_oversized_fixture_reserves_payload");
-    oversizedDiscovery.resize(ProdigyCousinDiscoveryMaximumBytes + 1);
-    frame.clear();
-    Message::construct(frame, NeuronTopic::cousinDiscoverySnapshot, oversizedDiscovery);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(
-        !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
-        "cousin_discovery_snapshot_rejects_oversized_envelope");
+    // Retired cross-cluster topics keep their numbers as reserved slots and
+    // every ingress direction rejects them, with or without a payload.
+    static_assert(uint16_t(MothershipTopic::reserved41) == 41 && uint16_t(MothershipTopic::reserved72) == 72);
+    static_assert(uint16_t(NeuronTopic::reserved40) == 40 && uint16_t(NeuronTopic::reserved76) == 76);
+    static_assert(uint16_t(ContainerTopic::reserved16) == 16 && uint16_t(ContainerTopic::reserved33) == 33);
+    {
+      const String probe = "retired"_ctv;
+      for (uint16_t value : {41, 42, 43, 44, 45, 46, 47, 48, 49, 52, 53, 55, 56, 57, 58, 59, 60, 61, 63, 67, 70, 71, 72}) {
+        frame.clear(); Message::construct(frame, MothershipTopic(value));
+        message = reinterpret_cast<Message *>(frame.data());
+        const bool empty = ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal());
+        frame.clear(); Message::construct(frame, MothershipTopic(value), probe);
+        message = reinterpret_cast<Message *>(frame.data());
+        suite.expect(!empty && !ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()),
+            "mothership_reserved_topics_are_rejected");
+      }
+      for (uint16_t value : {40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 54, 55, 56, 57, 58, 59,
+                             62, 63, 64, 65, 69, 70, 71, 72, 73, 74, 75, 76}) {
+        frame.clear(); Message::construct(frame, NeuronTopic(value), probe);
+        message = reinterpret_cast<Message *>(frame.data());
+        suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) &&
+            !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
+            "neuron_reserved_topics_are_rejected_in_both_directions");
+      }
+      for (uint16_t value : {16, 17, 18, 19, 20, 21, 24, 25, 29, 30, 31, 32, 33}) {
+        frame.clear(); Message::construct(frame, ContainerTopic(value), probe);
+        message = reinterpret_cast<Message *>(frame.data());
+        suite.expect(!ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
+            !ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
+            "container_reserved_topics_are_rejected_in_both_directions");
+      }
+    }
     frame.clear();
     Message::construct(frame, NeuronTopic::updateBundle, true, "0123456789abcdef"_ctv, ""_ctv);
     message = reinterpret_cast<Message *>(frame.data());
@@ -2150,107 +2091,31 @@ int main(void)
             reinterpret_cast<uint8_t *>(taskResult.data()),
             reinterpret_cast<uint8_t *>(taskResult.data() + taskResult.size())),
         "task_result_valid_for_neuron");
-    // Global single-writer control is a normal bounded exchange at every
-    // boundary.  Exercise each production direction with a real encoded
-    // request, not a hand-built variable-length payload.
-    ProdigyGlobalSingleWriterControl globalControl = {};
-    globalControl.action = GlobalSingleWriterControlAction::inspect;
-    globalControl.membershipUUID = 1; globalControl.operationUUID = 2;
-    globalControl.localClusterUUID = 3; globalControl.containerUUID = 4;
-    globalControl.deploymentID = (uint64_t(42) << 48) | 1;
-    globalControl.memberID = 1;
-    suite.expect(prodigyGlobalSingleWriterControlRequestValid(globalControl), "global_single_writer_control_fixture_is_valid_request");
-    auto receiptControl = globalControl;
-    receiptControl.protocolVersion = 2;
-    receiptControl.action = GlobalSingleWriterControlAction::inspectReservation;
-    receiptControl.reservationTopic = 1;
-    receiptControl.reservationRequestUUID = 77;
-    receiptControl.minimumAppliedIndex = 9;
-    suite.expect(prodigyGlobalSingleWriterControlRequestValid(receiptControl),
-        "global_receipt_inspection_v2_request_is_member_bound");
-    String receiptControlPayload = {};
-    ProdigyGlobalSingleWriterControl restoredReceiptControl = {};
-    suite.expect(BitseryEngine::serialize(receiptControlPayload, receiptControl) &&
-        BitseryEngine::deserializeSafe(receiptControlPayload, restoredReceiptControl) &&
-        restoredReceiptControl.protocolVersion == 2 &&
-        restoredReceiptControl.action == GlobalSingleWriterControlAction::inspectReservation &&
-        restoredReceiptControl.reservationTopic == receiptControl.reservationTopic &&
-        restoredReceiptControl.reservationRequestUUID == receiptControl.reservationRequestUUID &&
-        restoredReceiptControl.minimumAppliedIndex == receiptControl.minimumAppliedIndex &&
-        prodigyGlobalSingleWriterControlRequestValid(restoredReceiptControl),
-        "global_receipt_inspection_v2_roundtrips_without_reframing_v1");
-    receiptControl.protocolVersion = 1;
-    suite.expect(!prodigyGlobalSingleWriterControlRequestValid(receiptControl),
-        "global_receipt_inspection_rejects_v1_reflection");
-    String globalControlPayload = {};
-    suite.expect(BitseryEngine::serialize(globalControlPayload, globalControl), "global_single_writer_control_fixture_encodes");
-    frame.clear(); Message::construct(frame, MothershipTopic::globalSingleWriterControl, globalControlPayload);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()),
-                 "global_single_writer_control_mothership_ingress_accepts_encoded_frame");
-    suite.expect(!ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal() - 1),
-                 "global_single_writer_control_mothership_ingress_rejects_truncated_frame");
-
-    frame.clear(); Message::construct(frame, NeuronTopic::globalSingleWriterControl, globalControlPayload);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
-                 "global_single_writer_control_neuron_to_brain_accepts_encoded_frame");
-    suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal() - 1),
-                 "global_single_writer_control_neuron_to_brain_rejects_truncated_frame");
-    frame.clear(); Message::construct(frame, NeuronTopic::globalSingleWriterControl, globalControl.containerUUID, globalControlPayload);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
-                 "global_single_writer_control_brain_to_neuron_accepts_encoded_frame");
-    suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal() - 1),
-                 "global_single_writer_control_brain_to_neuron_rejects_truncated_frame");
-
-    frame.clear(); Message::construct(frame, ContainerTopic::globalSingleWriterControl, globalControlPayload);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()),
-                 "global_single_writer_control_container_to_neuron_accepts_encoded_frame");
-    suite.expect(!ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal() - 1),
-                 "global_single_writer_control_container_to_neuron_rejects_truncated_frame");
-    suite.expect(ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
-                 "global_single_writer_control_neuron_to_container_accepts_encoded_frame");
-    suite.expect(!ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal() - 1),
-                 "global_single_writer_control_neuron_to_container_rejects_truncated_frame");
-
-    String globalControlAtCap;
-    std::array<uint8_t, 16 * 1024> capBytes{};
-    globalControlAtCap.assign(capBytes.data(), capBytes.size());
-    auto globalControlCapChecks = [&](const char *name, auto topic, auto validator, bool withContainer) {
-      frame.clear();
-      if (withContainer) Message::construct(frame, topic, globalControl.containerUUID, globalControlAtCap);
-      else Message::construct(frame, topic, globalControlAtCap);
+    // The retired global single-writer control topics (Mothership 72, Neuron
+    // 76, Container 33) reject even a bounded payload that the retired
+    // exchange accepted, at every boundary.
+    {
+      String retiredControl;
+      std::array<uint8_t, 1024> retiredControlBytes{};
+      retiredControl.assign(retiredControlBytes.data(), retiredControlBytes.size());
+      frame.clear(); Message::construct(frame, MothershipTopic::reserved72, retiredControl);
       message = reinterpret_cast<Message *>(frame.data());
-      suite.expect(validator(message->topic, message->args, message->terminal()), name);
-      globalControlAtCap.append(uint8_t(0));
-      frame.clear();
-      if (withContainer) Message::construct(frame, topic, globalControl.containerUUID, globalControlAtCap);
-      else Message::construct(frame, topic, globalControlAtCap);
+      suite.expect(!ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()),
+                   "retired_global_single_writer_control_mothership_rejected");
+      frame.clear(); Message::construct(frame, NeuronTopic::reserved76, retiredControl);
       message = reinterpret_cast<Message *>(frame.data());
-      suite.expect(!validator(message->topic, message->args, message->terminal()), "global_single_writer_control_rejects_over_16k");
-      globalControlAtCap.resize(globalControlAtCap.size() - 1);
-    };
-    // The two remaining families have distinct direction validators; Mothership
-    // is checked explicitly because its topic is not a Neuron/Container enum.
-    frame.clear(); Message::construct(frame, MothershipTopic::globalSingleWriterControl, globalControlAtCap);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()),
-                 "global_single_writer_control_mothership_accepts_16k");
-    globalControlAtCap.append(uint8_t(0)); frame.clear(); Message::construct(frame, MothershipTopic::globalSingleWriterControl, globalControlAtCap);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(!ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()),
-                 "global_single_writer_control_mothership_rejects_over_16k");
-    globalControlAtCap.resize(globalControlAtCap.size() - 1);
-    globalControlCapChecks("global_single_writer_control_neuron_to_brain_accepts_16k", NeuronTopic::globalSingleWriterControl,
-        ProdigyIngressValidation::validateNeuronPayloadForBrain, false);
-    globalControlCapChecks("global_single_writer_control_brain_to_neuron_accepts_16k", NeuronTopic::globalSingleWriterControl,
-        ProdigyIngressValidation::validateNeuronPayloadForNeuron, true);
-    globalControlCapChecks("global_single_writer_control_container_to_neuron_accepts_16k", ContainerTopic::globalSingleWriterControl,
-        ProdigyIngressValidation::validateContainerPayloadForNeuron, false);
-    globalControlCapChecks("global_single_writer_control_neuron_to_container_accepts_16k", ContainerTopic::globalSingleWriterControl,
-        ProdigyIngressValidation::validateContainerPayloadForHub, false);
+      suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+                   "retired_global_single_writer_control_neuron_to_brain_rejected");
+      frame.clear(); Message::construct(frame, NeuronTopic::reserved76, uint128_t(4), retiredControl);
+      message = reinterpret_cast<Message *>(frame.data());
+      suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
+                   "retired_global_single_writer_control_brain_to_neuron_rejected");
+      frame.clear(); Message::construct(frame, ContainerTopic::reserved33, retiredControl);
+      message = reinterpret_cast<Message *>(frame.data());
+      suite.expect(!ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
+                   !ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
+                   "retired_global_single_writer_control_container_rejected_in_both_directions");
+    }
     String storeReceiptPayload;
     ProdigyStatefulStoreReceipt storeReceipt;
     // A native catch-up receipt uses the authenticated local control stream
@@ -2378,38 +2243,17 @@ int main(void)
     suite.expect(!ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal() - 1),
                  "upgrade_admission_capacity_request_ingress_truncated");
 
-    ProdigyCrossClusterMasqueGatewayAuthorityQuery gatewayQuery = {};
-    gatewayQuery.pairUUID = 7; gatewayQuery.localMachineUUID = 9;
-    String gatewayPayload = {}; BitseryEngine::serialize(gatewayPayload, gatewayQuery);
-    frame.clear(); Message::construct(frame, MothershipTopic::pullCrossClusterMasqueGatewayAuthority, gatewayPayload);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()),
-                 "cross_cluster_masque_gateway_query_ingress_valid");
-    suite.expect(!ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal() - 1),
-                 "cross_cluster_masque_gateway_query_ingress_truncated");
-    // These are Brain commands, not Neuron receipts. In particular, even an
-    // empty gateway snapshot must cross this boundary on an ordinary boot.
-    ProdigyCrossClusterMasqueGatewayAuthorityProjection emptyGatewayProjection = {};
-    String emptyGatewayPayload = {};
-    BitseryEngine::serialize(emptyGatewayPayload, emptyGatewayProjection);
-    frame.clear();
-    Message::construct(frame, NeuronTopic::crossClusterMasqueGatewayAuthoritySnapshot, emptyGatewayPayload);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForNeuron(
-        message->topic, message->args, message->terminal()), "empty_gateway_snapshot_reaches_neuron_on_boot");
-    for (const auto topic : {NeuronTopic::crossClusterMasqueGatewayAuthoritySnapshot,
-                            NeuronTopic::statefulStoreSeedAuthority})
+    // The stateful store seed authority is a Brain command bound to one
+    // target container and capped at the stateful control envelope bound.
     {
-      const bool hasContainer = topic != NeuronTopic::crossClusterMasqueGatewayAuthoritySnapshot;
-      const uint32_t limit = !hasContainer ? 262144 :
-          (topic == NeuronTopic::statefulStoreSeedAuthority ? 16384 : ProdigyCousinSessionMaximumBytes);
+      static_assert(ProdigyStatefulControlEnvelopeMaximumBytes == 16384);
+      const auto topic = NeuronTopic::statefulStoreSeedAuthority;
       String payload = {};
-      payload.reserve(limit + 1);
-      payload.resize(limit);
+      payload.reserve(ProdigyStatefulControlEnvelopeMaximumBytes + 1);
+      payload.resize(ProdigyStatefulControlEnvelopeMaximumBytes);
       const auto constructCommand = [&](uint128_t containerUUID) {
         frame.clear();
-        if (hasContainer) Message::construct(frame, topic, containerUUID, payload);
-        else Message::construct(frame, topic, payload);
+        Message::construct(frame, topic, containerUUID, payload);
         message = reinterpret_cast<Message *>(frame.data());
       };
       constructCommand(1);
@@ -2428,96 +2272,31 @@ int main(void)
       constructCommand(1);
       suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForNeuron(
           message->topic, message->args, message->terminal()), "brain_command_ingress_rejects_oversized_payload");
-      if (hasContainer)
-      {
-        payload.resize(1);
-        constructCommand(0);
-        suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForNeuron(
-            message->topic, message->args, message->terminal()), "brain_command_ingress_rejects_zero_container");
+      payload.resize(1);
+      constructCommand(0);
+      suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForNeuron(
+          message->topic, message->args, message->terminal()), "brain_command_ingress_rejects_zero_container");
+    }
+    // The retired cross-cluster MASQUE gateway and private BGP frames
+    // (Mothership 55-61, Neuron 55-59) reject the frames they once carried.
+    {
+      String gatewayAuthorityRequest = {};
+      gatewayAuthorityRequest.resize(64);
+      String gatewayArtifactBlob = "artifact"_ctv;
+      for (uint16_t value : {55, 56, 57, 58, 59, 60, 61}) {
+        frame.clear(); Message::construct(frame, MothershipTopic(value), gatewayAuthorityRequest, gatewayArtifactBlob);
+        message = reinterpret_cast<Message *>(frame.data());
+        suite.expect(!ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()),
+                     "retired_masque_gateway_mothership_frames_rejected");
+      }
+      for (uint16_t value : {55, 56, 57, 58, 59}) {
+        frame.clear(); Message::construct(frame, NeuronTopic(value), gatewayAuthorityRequest);
+        message = reinterpret_cast<Message *>(frame.data());
+        suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) &&
+                     !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
+                     "retired_masque_gateway_neuron_frames_rejected");
       }
     }
-    ProdigyPairPrivateBGPSecretScope liveScope = {};
-    liveScope.pairUUID = 7; liveScope.operationUUID = 8; liveScope.keyEpoch = 9; liveScope.tunnelSlot = 1;
-    liveScope.clusterUUID = 10; liveScope.machineUUID = 11; liveScope.authorityGeneration = 12; liveScope.gatewayGeneration = 13;
-    String privateBGPSecret = {}; for (uint8_t index = 0; index < 32; ++index) privateBGPSecret.append('s');
-    String gatewayRootCert = "root-pem"_ctv, gatewayLocalCert = "local-cert-pem"_ctv;
-    String gatewayLocalKey = "local-key-pem"_ctv, gatewayPeerDERHex = "aabb"_ctv;
-    frame.clear(); Message::construct(frame, NeuronTopic::crossClusterPrivateBGPSecretDelivery,
-                                      liveScope.pairUUID, liveScope.operationUUID, liveScope.keyEpoch, liveScope.tunnelSlot,
-                                      liveScope.clusterUUID, liveScope.machineUUID, liveScope.authorityGeneration,
-                                      liveScope.gatewayGeneration, privateBGPSecret, gatewayRootCert, gatewayLocalCert,
-                                      gatewayLocalKey, gatewayPeerDERHex);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
-                 "cross_cluster_private_bgp_secret_delivery_ingress_accepts_exact_tls_bundle");
-    auto acceptsGatewayMaterial = [&](const String& root, const String& cert, const String& key, const String& peer) {
-      frame.clear();
-      Message::construct(frame, NeuronTopic::crossClusterPrivateBGPSecretDelivery,
-                         liveScope.pairUUID, liveScope.operationUUID, liveScope.keyEpoch, liveScope.tunnelSlot,
-                         liveScope.clusterUUID, liveScope.machineUUID, liveScope.authorityGeneration,
-                         liveScope.gatewayGeneration, privateBGPSecret, root, cert, key, peer);
-      auto *wire = reinterpret_cast<Message *>(frame.data());
-      return ProdigyIngressValidation::validateNeuronPayloadForNeuron(wire->topic, wire->args, wire->terminal());
-    };
-    const String emptyMaterial = {};
-    suite.expect(acceptsGatewayMaterial(emptyMaterial, emptyMaterial, emptyMaterial, emptyMaterial),
-                 "native_ipv6_private_bgp_delivery_accepts_key_only_frame");
-    suite.expect(!acceptsGatewayMaterial(gatewayRootCert, gatewayLocalCert, gatewayLocalKey, emptyMaterial),
-                 "private_bgp_delivery_rejects_partial_tls_material");
-    frame.clear(); Message::construct(frame, NeuronTopic::crossClusterPrivateBGPSecretDelivery,
-                                      liveScope.pairUUID, liveScope.operationUUID, liveScope.keyEpoch, liveScope.tunnelSlot,
-                                      liveScope.clusterUUID, liveScope.machineUUID, liveScope.authorityGeneration,
-                                      liveScope.gatewayGeneration, privateBGPSecret, gatewayRootCert, gatewayLocalCert,
-                                      gatewayLocalKey);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
-                 "cross_cluster_private_bgp_secret_delivery_ingress_rejects_missing_tls_field");
-    ProdigyCrossClusterMasqueGatewayReadinessQuery readinessQuery = {}; readinessQuery.scope = liveScope;
-    String readinessPayload = {}; BitseryEngine::serialize(readinessPayload, readinessQuery);
-    frame.clear(); Message::construct(frame, MothershipTopic::pullCrossClusterMasqueGatewayReadiness, readinessPayload);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()) &&
-                 !ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal() - 1),
-                 "cross_cluster_masque_readiness_query_ingress_is_bounded");
-    ProdigyCrossClusterPrivateBGPReadiness privateBGPReadiness = {};
-    privateBGPReadiness.scope = liveScope; privateBGPReadiness.peerMachineUUID = 12;
-    privateBGPReadiness.localSitePrefix = IPPrefix("fd5a:4d53:1::", true, 96);
-    privateBGPReadiness.peerSitePrefix = IPPrefix("fd5a:4d53:2::", true, 96);
-    String privateBGPReadinessPayload = {};
-    BitseryEngine::serialize(privateBGPReadinessPayload, privateBGPReadiness);
-    frame.clear(); Message::construct(frame, NeuronTopic::crossClusterPrivateBGPReadinessReceipt,
-                                      privateBGPReadinessPayload);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(
-                     message->topic, message->args, message->terminal()) &&
-                 !ProdigyIngressValidation::validateNeuronPayloadForBrain(
-                     message->topic, message->args, message->terminal() - 1),
-                 "cross_cluster_private_bgp_readiness_receipt_ingress_is_bounded");
-    String gatewayAuthorityRequest = {};
-    gatewayAuthorityRequest.reserve(4097);
-    gatewayAuthorityRequest.resize(4096);
-    String gatewayArtifactBlob = "artifact"_ctv;
-    frame.clear(); Message::construct(frame, MothershipTopic::commitCrossClusterMasqueGatewayAuthority,
-                                     gatewayAuthorityRequest, gatewayArtifactBlob);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()),
-                 "cross_cluster_masque_gateway_commit_ingress_accepts_exact_two_bounded_arguments");
-    frame.clear(); Message::construct(frame, MothershipTopic::commitCrossClusterMasqueGatewayAuthority,
-                                     gatewayAuthorityRequest);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(!ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()),
-                 "cross_cluster_masque_gateway_commit_ingress_rejects_missing_artifact");
-    frame.clear(); Message::construct(frame, MothershipTopic::commitCrossClusterMasqueGatewayAuthority,
-                                     gatewayAuthorityRequest, gatewayArtifactBlob, "trailing"_ctv);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(!ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()),
-                 "cross_cluster_masque_gateway_commit_ingress_rejects_extra_argument");
-    gatewayAuthorityRequest.append('r');
-    frame.clear(); Message::construct(frame, MothershipTopic::commitCrossClusterMasqueGatewayAuthority,
-                                     gatewayAuthorityRequest, gatewayArtifactBlob);
-    message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(!ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()),
-                 "cross_cluster_masque_gateway_commit_ingress_rejects_oversized_request");
 
     Vector<uint8_t> oversizedTaskResult;
     oversizedTaskResult.resize(prodigyTaskResultMaxBytes + 1);

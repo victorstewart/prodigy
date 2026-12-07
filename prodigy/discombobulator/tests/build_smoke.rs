@@ -29,15 +29,10 @@ fn mothership_tunnel_provider_blob_header() -> &'static [u8] {
     b"PRODIGY-DISCOMBOBULATOR-MOTHERSHIP-TUNNEL-PROVIDER\ncontract=prodigy-mothership-tunnel-provider\ncontract_version=1\ncontainer_kind=mothershipTunnelProvider\nrequires_standard_neuron_socket=false\nrequires_mothership_tunnel_gateway=true\nnetwork_policy=tcpEgressOnly\n\n"
 }
 
-fn cross_cluster_masque_gateway_blob_header() -> &'static [u8] {
-    b"PRODIGY-DISCOMBOBULATOR-CROSS-CLUSTER-MASQUE-GATEWAY\ncontract=prodigy-cross-cluster-masque-gateway\ncontract_version=1\ncontainer_kind=crossClusterMasqueGateway\nrequires_standard_neuron_socket=false\nrequires_switchboard_gateway_injection=true\nnetwork_policy=ipv6UdpEgressOnly\n\n"
-}
-
 fn blob_contract_header(bytes: &[u8]) -> Option<&'static [u8]> {
     [
         discombobulator_blob_header(),
         mothership_tunnel_provider_blob_header(),
-        cross_cluster_masque_gateway_blob_header(),
     ]
     .into_iter()
     .find(|header| bytes.starts_with(*header))
@@ -61,22 +56,10 @@ fn assert_mothership_tunnel_provider_blob_header(output_blob: &Path) {
     );
 }
 
-fn assert_cross_cluster_masque_gateway_blob_header(output_blob: &Path) {
-    let bytes = fs::read(output_blob).unwrap();
-    assert!(
-        bytes.starts_with(cross_cluster_masque_gateway_blob_header()),
-        "{} is missing Discombobulator cross-cluster MASQUE gateway blob header",
-        output_blob.display()
-    );
-}
-
 fn assert_output_contract_header(kind: &str, output_blob: &Path) {
     match kind {
         "app" => assert_discombobulator_blob_header(output_blob),
         "mothership-tunnel-provider" => assert_mothership_tunnel_provider_blob_header(output_blob),
-        "cross-cluster-masque-gateway" => {
-            assert_cross_cluster_masque_gateway_blob_header(output_blob)
-        }
         _ => {}
     }
 }
@@ -490,100 +473,6 @@ fn mothership_tunnel_provider_build_emits_system_contract_header() {
     assert_eq!(
         blob_payload_bytes(&output_blob),
         fs::read(cached_path).unwrap()
-    );
-}
-
-#[test]
-fn cross_cluster_masque_gateway_build_emits_distinct_system_contract_header() {
-    let temp = tempfile::tempdir().unwrap();
-    let project = temp.path();
-    let source_dir = project.join("srcctx");
-    fs::create_dir_all(&source_dir).unwrap();
-    let source = source_dir.join("gateway.c");
-    let executable = source_dir.join("gateway");
-    fs::write(&source, "int main(void) { return 0; }\n").unwrap();
-    assert!(Command::new("cc")
-        .arg("-static")
-        .arg(&source)
-        .arg("-o")
-        .arg(&executable)
-        .status()
-        .unwrap()
-        .success());
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        other => other,
-    };
-    let discombobulator_file = project.join("MasqueGateway.DiscombobuFile");
-    fs::write(
-        &discombobulator_file,
-        format!(
-            r#"
-      FROM scratch for {arch}
-      COPY {{src}} ./gateway /gateway/masque-tunnel
-      SURVIVE /gateway/masque-tunnel
-      EXECUTE ["/gateway/masque-tunnel"]
-      "#
-        ),
-    )
-    .unwrap();
-
-    let output_blob = project.join("masque-gateway.blob.zst");
-    build_blob_with_contexts(
-        project,
-        &discombobulator_file,
-        &output_blob,
-        "cross-cluster-masque-gateway",
-        &[format!("src={}", source_dir.display())],
-    );
-    assert_cross_cluster_masque_gateway_blob_header(&output_blob);
-    assert!(!fs::read(&output_blob)
-        .unwrap()
-        .starts_with(mothership_tunnel_provider_blob_header()));
-
-    let connection = open_registry(project);
-    let rows = query_artifacts_by_kind(&connection, "cross-cluster-masque-gateway");
-    assert_eq!(rows.len(), 1);
-    assert!(PathBuf::from(&rows[0].path).starts_with(
-        project
-            .join(".discombobulator/artifacts/cross-cluster-masque-gateways")
-            .join(arch)
-    ));
-
-    let scratch = project.join(".run");
-    fs::create_dir(&scratch).unwrap();
-    let receipt = project.join("gateway-receipt.json");
-    let artifact = fs::read(&output_blob).unwrap();
-    let digest = format!("{:x}", Sha256::digest(&artifact));
-    let inspect = |expected: &str| {
-        Command::new(env!("CARGO_BIN_EXE_discombobulator"))
-            .arg("inspect-gateway-artifact")
-            .arg("--artifact")
-            .arg(&output_blob)
-            .args(["--expected-sha256", expected])
-            .arg("--expected-bytes")
-            .arg(artifact.len().to_string())
-            .arg("--scratch-root")
-            .arg(&scratch)
-            .arg("--output")
-            .arg(&receipt)
-            .output()
-            .unwrap()
-    };
-    let invalid = inspect(&"0".repeat(64));
-    assert!(!invalid.status.success());
-    assert!(!receipt.exists());
-    let valid = inspect(&digest);
-    assert!(
-        valid.status.success(),
-        "{}",
-        String::from_utf8_lossy(&valid.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
-    assert_eq!(report["artifactSHA256"], digest);
-    assert_eq!(
-        report["executableSHA256"],
-        format!("{:x}", Sha256::digest(fs::read(executable).unwrap()))
     );
 }
 

@@ -89,7 +89,7 @@ static void nametagCanonicalDeploymentPlans()
   assert(!prodigyNametagDatabaseShardingModeValid(plan));
   plan.stateful.neverShard = true;
   assert(prodigyNametagDatabaseShardingModeValid(plan) && !prodigyNametagCurrentDatabasePlanValid(plan));
-  plan.stateful.writerMode = StatefulWriterMode::globalSingleWriter;
+  plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
   assert(prodigyNametagCurrentDatabasePlanValid(plan));
   std::swap(plan.stateful.seedingPrefix, plan.stateful.cousinPrefix);
   assert(!prodigyNametagCurrentDatabasePlanValid(plan));
@@ -171,43 +171,15 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
   missingCommitments.donors.push_back({donor, 0, 0, 0});
   assert(!mothershipStatefulReseedRecordValid(missingCommitments));
 
+  // The retired cross-cluster route and gateway slots must stay zero.
   auto localWithRoute = recovery; localWithRoute.seedRouteUUID = 0x31b;
   assert(!mothershipStatefulReseedIntentValid(localWithRoute));
+  auto localWithGateway = recovery; localWithGateway.targetGatewayMachineUUID = 0x314;
+  assert(!mothershipStatefulReseedIntentValid(localWithGateway));
+  auto foreignDonor = recovery; foreignDonor.source.sourceClusterUUID = 0x318;
+  assert(!mothershipStatefulReseedIntentValid(foreignDonor));
   auto localSelfSeed = recovery; localSelfSeed.source.sourceContainerUUID = localSelfSeed.stale.targetContainerUUID;
   assert(!mothershipStatefulReseedIntentValid(localSelfSeed));
-  auto remote = recovery; remote.source.sourceClusterUUID = 0x318;
-  remote.seedRouteUUID = 0x313; remote.targetGatewayMachineUUID = 0x314; remote.sourceGatewayMachineUUID = 0x315;
-  assert(!mothershipStatefulReseedIntentValid(remote));
-  assert(mothershipStatefulReseedIntentValid(remote, true));
-  MothershipStatefulReseedRemoteStage remoteStage;
-  remoteStage.stale = remote.stale;
-  ++remoteStage.stale.targetContainerUUID;
-  remoteStage.source = remote.source;
-  remoteStage.routeUUID = remote.seedRouteUUID;
-  remoteStage.targetGatewayMachineUUID = remote.targetGatewayMachineUUID;
-  remoteStage.sourceGatewayMachineUUID = remote.sourceGatewayMachineUUID;
-  remoteStage.pairUUID = 0x401;
-  assert(registry->persistStatefulReseedRemoteStage(remoteStage, &failure));
-  auto changedRoute = remoteStage; ++changedRoute.pairUUID;
-  assert(!registry->persistStatefulReseedRemoteStage(changedRoute, &failure));
-  auto badShard = remoteStage; ++badShard.source.shardGroup;
-  assert(!mothershipStatefulReseedRemoteStageValid(badShard));
-  auto qualified = remoteStage;
-  qualified.replacementContainerUUID = 0x410;
-  qualified.sessionUUID = 0x411;
-  assert(!mothershipStatefulReseedRemoteStageValid(qualified));
-  qualified.sessionLeaseGeneration = 3;
-  assert(registry->persistStatefulReseedRemoteStage(qualified, &failure));
-  assert(registry->persistStatefulReseedRemoteStage(remoteStage, &failure));
-  auto changedSession = qualified; ++changedSession.sessionUUID;
-  assert(!registry->persistStatefulReseedRemoteStage(changedSession, &failure));
-  auto changedTarget = qualified; ++changedTarget.replacementContainerUUID;
-  assert(!registry->persistStatefulReseedRemoteStage(changedTarget, &failure));
-  bool remoteFound = false;
-  MothershipStatefulReseedRemoteStage restoredRemote;
-  assert(registry->loadStatefulReseedRemoteStage(remoteStage.stale.targetContainerUUID, restoredRemote, remoteFound, &failure) &&
-      remoteFound && restoredRemote.sessionUUID == qualified.sessionUUID &&
-      restoredRemote.sessionLeaseGeneration == qualified.sessionLeaseGeneration);
   auto legacyGraph = recovery;
   legacyGraph.stale.applicationID = 2; legacyGraph.stale.storeKind = DeploymentIdentityStoreKind::graph;
   legacyGraph.stale.targetDeploymentID = (uint64_t(2) << 48) | 1; legacyGraph.replacementDeploymentID = legacyGraph.stale.targetDeploymentID;
@@ -245,26 +217,6 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
   localReceipt.retainUntilMilliseconds = localAuthority.retainUntilMilliseconds;
   localReceipt.cutMaterialized = localReceipt.committedHeadsDominateCut = true;
   assert(prodigyStatefulStoreReceiptMatchesSourceCutAuthority(localReceipt, localAuthority));
-  auto routed = localAuthority;
-  routed.protocolVersion = ProdigyStatefulStoreSeedAuthority::donorPoolVersion;
-  routed.manifestSHA256 = digest('d');
-  routed.sourceClusterUUID = 0xabc; routed.seedRouteUUID = 0x31f;
-  ProdigyStatefulStoreSeedCandidateAuthorization routedCandidate;
-  routedCandidate.sourceClusterUUID = routed.sourceClusterUUID; routedCandidate.sourceDeploymentID = routed.sourceDeploymentID;
-  routedCandidate.sourceContainerUUID = routed.sourceContainerUUID; routedCandidate.seedRouteUUID = routed.seedRouteUUID;
-  routedCandidate.sourceRequestUUID = routed.sourceRequestUUID; routedCandidate.sourceMemberRequestUUID = routed.sourceMemberRequestUUID;
-  routedCandidate.cutUUID = routed.cutUUID; routedCandidate.cutGeneration = routed.cutGeneration;
-  routedCandidate.targetGatewayMachineUUID = 20; routedCandidate.sourceGatewayMachineUUID = 21;
-  routedCandidate.pairingID = 22; routedCandidate.leaseGeneration = 23;
-  routed.candidateAuthorizations.push_back(routedCandidate);
-  auto routedReceipt = localReceipt;
-  routedReceipt.protocolVersion = ProdigyStatefulStoreReceipt::sourceCutVersion;
-  routedReceipt.seededFromClusterUUID = routed.sourceClusterUUID;
-  routedReceipt.seedRouteUUID = routed.seedRouteUUID;
-  routedReceipt.siblingSessionUUID = routedCandidate.pairingID; routedReceipt.siblingSessionGeneration = routedCandidate.leaseGeneration;
-  assert(prodigyStatefulStoreReceiptMatchesSourceCutAuthority(routedReceipt, routed));
-  routedReceipt.protocolVersion = ProdigyStatefulStoreReceipt::localSourceCutVersion;
-  assert(!prodigyStatefulStoreReceiptMatchesSourceCutAuthority(routedReceipt, routed));
   localReceipt.seedRouteUUID = 0x31f;
   assert(!prodigyStatefulStoreReceiptMatchesSourceCutAuthority(localReceipt, localAuthority));
   localReceipt.seedRouteUUID = 0;
@@ -311,9 +263,6 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
   stage.intent.stale = recovery.stale;
   stage.intent.source = recovery.source;
   stage.intent.replacementDeploymentID = recovery.stale.targetDeploymentID;
-  stage.intent.seedRouteUUID = recovery.seedRouteUUID;
-  stage.intent.targetGatewayMachineUUID = recovery.targetGatewayMachineUUID;
-  stage.intent.sourceGatewayMachineUUID = recovery.sourceGatewayMachineUUID;
   stage.intent.seedGeneration = recovery.seedGeneration;
   DeploymentPlan plan;
   plan.config.applicationID = recovery.stale.applicationID;
@@ -510,6 +459,20 @@ static void testSourceBaseline()
   String path(root.c_str());
   auto registry = std::make_unique<MothershipClusterRegistry>(path);
   String failure = {}; bool resumed = false;
+  const auto writeHistoricalFixture = [&](const String& column, const String& prefix, uint128_t operation, auto value) {
+    String key, id, bytes, failure;
+    id.assignItoh(operation);
+    key.append(prefix);
+    key.append(id);
+    assert(!id.empty() && key.size() == prefix.size() + id.size());
+    assert(BitseryEngine::serialize(bytes, value));
+    registry.reset();
+    {
+      TidesDB raw(path, TidesDB::Durability::full);
+      assert(raw.write(column, key, bytes, &failure));
+    }
+    registry = std::make_unique<MothershipClusterRegistry>(path);
+  };
 
   // Source population is deliberately outside the row matrix.  It admits an
   // empty-but-ready EWR cohort, then persists only the authenticated App11
