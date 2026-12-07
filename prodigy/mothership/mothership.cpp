@@ -11590,10 +11590,10 @@ private:
     }
   }
 
-  void persistClusterRefreshSuccess(MothershipProdigyCluster& cluster)
+  void persistClusterRefreshSuccess(MothershipProdigyCluster& cluster, const ClusterTopology *observed)
   {
     cluster.lastRefreshMs = Time::now<TimeResolution::ms>();
-    cluster.lastRefreshFailure.clear();
+    mothershipApplyObservedClusterTopology(cluster, observed);
 
     String persistFailure;
     MothershipClusterRegistry clusterRegistry = openClusterRegistry();
@@ -13817,14 +13817,7 @@ private:
 
     if (hasStoredClusterTarget)
     {
-      if (report.hasTopology)
-      {
-        persistClusterTopology(storedCluster, report.topology);
-      }
-      else
-      {
-        persistClusterRefreshSuccess(storedCluster);
-      }
+      persistClusterRefreshSuccess(storedCluster, report.hasTopology ? &report.topology : nullptr);
     }
 
     String stringified = {};
@@ -34729,13 +34722,17 @@ LOCAL_RUNTIME
           !((argv[1][i] >= '0' && argv[1][i] <= '9') || (argv[1][i] >= 'a' && argv[1][i] <= 'f')))
       { basics_log("resumeClusterCreation invalid seed cloud UUID\n"); exit(EXIT_FAILURE); }
     if (!prodigyParseCanonicalHex128(identity, requestedUUID) || !found ||
-        !mothershipCanResumeVultrSeedCreation(cluster, requestedUUID))
+        !mothershipCanResumeVultrSeedCreation(cluster, requestedUUID, String(argv[1])))
     { basics_log("resumeClusterCreation success=0 failure=cluster is not an eligible incomplete Vultr creation\n"); exit(EXIT_FAILURE); }
     MothershipProviderCredential credential = {}, dnsCredential = {};
     if (!validateClusterProviderCredentialReference(cluster, failure, &credential) ||
         !validateClusterDNSProviderCredentialReference(cluster, failure, &dnsCredential))
     { basics_log("resumeClusterCreation success=0 failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
-    ClusterCreateHooks hooks(this); hooks.requireRecoverySeedID(String(argv[1]));
+    ClusterCreateHooks hooks(this);
+    // The empty retained shape has no adopted seed.  Preserve its existing
+    // provider-create recovery binding; an adopted retained seed must instead
+    // use the normal bootstrap owner after exact admission above.
+    if (cluster.topology.machines.empty()) hooks.requireRecoverySeedID(String(argv[1]));
     MothershipClusterCreateTimingSummary timing = {};
     const auto *dns = cluster.dnsProvider == MothershipClusterProvider::unknown ? nullptr : &dnsCredential;
     if (!mothershipStandUpCluster(cluster, &credential, hooks, &timing, &failure, dns, true))

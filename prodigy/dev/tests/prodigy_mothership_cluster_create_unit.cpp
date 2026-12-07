@@ -773,6 +773,67 @@ int main(void)
     cluster.topology.machines.emplace_back();
     if (mothershipCanResumeVultrSeedCreation(cluster, 123)) return 1;
     cluster.topology.machines.clear();
+    ClusterMachine seed = {};
+    seed.source = ClusterMachineSource::adopted;
+    seed.hasCloud = true;
+    seed.cloud.cloudID = "expected-seed"_ctv;
+    seed.uuid = 1;
+    seed.ssh.address = "127.0.0.1"_ctv;
+    seed.ssh.user = "root"_ctv;
+    cluster.topology.machines.push_back(seed);
+    for (uint32_t i = 0; i < 3; ++i)
+    {
+      MothershipProdigyClusterMachine adopted = {};
+      adopted.source = MothershipClusterMachineSource::adopted;
+      adopted.hasCloud = true;
+      adopted.cloud.cloudID = "worker-seed"_ctv;
+      if (i == 0) adopted.cloud.cloudID = "expected-seed"_ctv;
+      adopted.uuid = i + 1;
+      adopted.ssh.address = "127.0.0.1"_ctv;
+      adopted.ssh.user = "root"_ctv;
+      adopted.isBrain = i == 0;
+      cluster.machines.push_back(adopted);
+    }
+    cluster.lastRefreshFailure = "initial bootstrap failed"_ctv;
+    if (!mothershipCanResumeVultrSeedCreation(cluster, 123, "expected-seed"_ctv) ||
+        mothershipCanResumeVultrSeedCreation(cluster, 123, "alien-seed"_ctv)) return 1;
+    // The command path must forward the validated seed ID: without it the
+    // adopted shape is never admitted.
+    if (mothershipCanResumeVultrSeedCreation(cluster, 123)) return 1;
+    // Resume safety does not depend on how many adopted machines were declared.
+    {
+      MothershipProdigyCluster single = cluster;
+      single.machines.resize(1);
+      MothershipProdigyCluster larger = cluster;
+      larger.machines.push_back(cluster.machines[2]);
+      larger.machines.back().uuid = 4;
+      larger.machines.push_back(cluster.machines[2]);
+      larger.machines.back().uuid = 5;
+      if (!mothershipCanResumeVultrSeedCreation(single, 123, "expected-seed"_ctv) ||
+          !mothershipCanResumeVultrSeedCreation(larger, 123, "expected-seed"_ctv)) return 1;
+      larger.machines.back().ssh.address.clear();
+      if (mothershipCanResumeVultrSeedCreation(larger, 123, "expected-seed"_ctv)) return 1;
+    }
+    ClusterTopology observedSeed = cluster.topology;
+    mothershipApplyObservedClusterTopology(cluster, &observedSeed);
+    mothershipApplyObservedClusterTopology(cluster, nullptr);
+    if (!mothershipCanResumeVultrSeedCreation(cluster, 123, "expected-seed"_ctv)) return 1;
+    MothershipProdigyCluster commissioned = cluster;
+    commissioned.environmentConfigured = true;
+    mothershipApplyObservedClusterTopology(commissioned, &observedSeed);
+    if (!commissioned.lastRefreshFailure.empty()) return 1;
+    cluster.lastRefreshFailure.clear();
+    if (mothershipCanResumeVultrSeedCreation(cluster, 123, "expected-seed"_ctv)) return 1;
+    cluster.lastRefreshFailure = "initial bootstrap failed"_ctv;
+    cluster.topology.machines[0].cloud.cloudID = "alien-seed"_ctv;
+    if (mothershipCanResumeVultrSeedCreation(cluster, 123, "expected-seed"_ctv)) return 1;
+    cluster.topology.machines[0].cloud.cloudID = "expected-seed"_ctv;
+    cluster.machines[1].source = MothershipClusterMachineSource::created;
+    if (mothershipCanResumeVultrSeedCreation(cluster, 123, "expected-seed"_ctv)) return 1;
+    cluster.machines[1].source = MothershipClusterMachineSource::adopted;
+    cluster.machineSchemas.emplace_back();
+    if (!mothershipCanResumeVultrSeedCreation(cluster, 123, "expected-seed"_ctv)) return 1;
+    cluster.machines.clear(); cluster.topology.machines.clear();
     cluster.deploymentMode = MothershipClusterDeploymentMode::local;
     if (mothershipCanResumeVultrSeedCreation(cluster, 123)) return 1;
     cluster.deploymentMode = MothershipClusterDeploymentMode::test;
