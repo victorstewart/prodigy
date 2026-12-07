@@ -10249,6 +10249,57 @@ int main(void)
     suite.expect(hasEnv("PRODIGY_ACME_DEPLOYMENT_ID=12345"_ctv), "certbot_certonly_env_deployment");
     suite.expect(hasEnv("PRODIGY_ACME_WORMHOLE_NAME=api"_ctv), "certbot_certonly_env_wormhole");
 
+    // A contact change re-registers the existing account with the same
+    // managed Certbot and isolated directories, and nothing else.
+    String expectedWorkDir = {};
+    expectedWorkDir.assign("/var/lib/prodigy/certbot/"_ctv);
+    expectedWorkDir.append(clusterText);
+    expectedWorkDir.append("/work"_ctv);
+    BrainConfig changedContact = config;
+    changedContact.acme.accountEmail = "security@example.com"_ctv;
+    auto argvEquals = [](const ProdigyCertbotCommand& built, const std::vector<String>& expected) -> bool {
+      if (built.argv.size() != expected.size())
+      {
+        return false;
+      }
+      for (uint32_t index = 0; index < expected.size(); index += 1)
+      {
+        if (built.argv[index].equals(expected[index]) == false)
+        {
+          return false;
+        }
+      }
+      return true;
+    };
+    ProdigyCertbotCommand updateAccount = {};
+    suite.expect(prodigyBuildCertbotUpdateAccountCommand(changedContact, {}, false, updateAccount, &failure) && failure.size() == 0,
+                 "certbot_update_account_command_builds");
+    suite.expect(argvEquals(updateAccount, {"/opt/prodigy/certbot/bin/certbot"_ctv, "update_account"_ctv,
+                                            "--email"_ctv, "security@example.com"_ctv, "--non-interactive"_ctv, "--quiet"_ctv,
+                                            "--config-dir"_ctv, expectedConfigDir, "--work-dir"_ctv, expectedWorkDir,
+                                            "--logs-dir"_ctv, expectedLogsDir}) &&
+                     updateAccount.env.empty(),
+                 "certbot_update_account_command_exact_argv");
+    ProdigyCertbotCommand updateStagingAccount = {};
+    suite.expect(prodigyBuildCertbotUpdateAccountCommand(changedContact, {}, true, updateStagingAccount, &failure) &&
+                     argvEquals(updateStagingAccount, {"/opt/prodigy/certbot/bin/certbot"_ctv, "update_account"_ctv,
+                                                       "--email"_ctv, "security@example.com"_ctv, "--non-interactive"_ctv, "--quiet"_ctv,
+                                                       "--test-cert"_ctv, "--config-dir"_ctv, expectedConfigDir,
+                                                       "--work-dir"_ctv, expectedWorkDir, "--logs-dir"_ctv, expectedLogsDir}),
+                 "certbot_update_account_command_staging_argv");
+    BrainConfig systemCertbotContact = changedContact;
+    systemCertbotContact.acme.certbotInstall = "system"_ctv;
+    suite.expect(!prodigyBuildCertbotUpdateAccountCommand(systemCertbotContact, {}, false, updateAccount, &failure) &&
+                     failure.equals("ACME Certbot install must be bundle"_ctv),
+                 "certbot_update_account_command_rejects_system_certbot");
+    suite.expect(!prodigyBuildCertbotUpdateAccountCommand(changedContact, badPaths, false, updateAccount, &failure) &&
+                     failure.equals("ACME Certbot path override does not match managed cluster path"_ctv),
+                 "certbot_update_account_command_rejects_path_override");
+    BrainConfig noTermsContact = changedContact;
+    noTermsContact.acme.termsAgreed = false;
+    suite.expect(!prodigyBuildCertbotUpdateAccountCommand(noTermsContact, {}, false, updateAccount, &failure),
+                 "certbot_update_account_command_requires_terms");
+
     setenv("AWS_SECRET_ACCESS_KEY", "must-not-leak", 1);
     Vector<String> childEnv = {};
     Vector<String> overrides = {};

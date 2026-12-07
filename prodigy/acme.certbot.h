@@ -15,6 +15,7 @@
 
 #include <prodigy/child.process.signal.h>
 #include <prodigy/types.h>
+#include <prodigy/sha256.digest.h>
 
 class ProdigyCertbotPaths {
 public:
@@ -190,6 +191,57 @@ static inline void prodigyCertbotAppendKV(Vector<String>& env, const char *key, 
   env.push_back(std::move(entry));
 }
 
+// Every Certbot invocation runs only the Prodigy-managed bundled Certbot.
+static inline bool prodigyResolveManagedCertbotPath(const BrainConfig& config, const ProdigyCertbotPaths& paths, String& certbotPath, String *failure = nullptr)
+{
+  certbotPath.clear();
+  if (paths.certbotPath.size())
+  {
+    certbotPath = paths.certbotPath;
+  }
+  else if (config.acme.certbotPath.size())
+  {
+    certbotPath = config.acme.certbotPath;
+  }
+  else
+  {
+    certbotPath.assign(prodigyCertbotManagedPath);
+  }
+  if (paths.certbotPath.size() && config.acme.certbotPath.size() && paths.certbotPath.equals(config.acme.certbotPath) == false)
+  {
+    if (failure)
+    {
+      failure->assign("ACME Certbot path override does not match managed cluster path"_ctv);
+    }
+    return false;
+  }
+  if (config.acme.certbotInstall.size() && config.acme.certbotInstall.equals("bundle"_ctv) == false)
+  {
+    if (failure)
+    {
+      failure->assign("ACME Certbot install must be bundle"_ctv);
+    }
+    return false;
+  }
+  if (config.acme.certbotVersion.size() && config.acme.certbotVersion.equals("5.6.0"_ctv) == false)
+  {
+    if (failure)
+    {
+      failure->assign("ACME Certbot version is not bundled"_ctv);
+    }
+    return false;
+  }
+  if (certbotPath.size() == 0 || certbotPath[0] != '/')
+  {
+    if (failure)
+    {
+      failure->assign("ACME Certbot path must be absolute and Prodigy-managed"_ctv);
+    }
+    return false;
+  }
+  return true;
+}
+
 static inline bool prodigyBuildCertbotCertonlyCommand(
     const BrainConfig& config,
     const PublicTlsCertificateState& certificate,
@@ -255,48 +307,8 @@ static inline bool prodigyBuildCertbotCertonlyCommand(
   }
 
   String certbotPath;
-  if (paths.certbotPath.size())
+  if (prodigyResolveManagedCertbotPath(config, paths, certbotPath, failure) == false)
   {
-    certbotPath = paths.certbotPath;
-  }
-  else if (config.acme.certbotPath.size())
-  {
-    certbotPath = config.acme.certbotPath;
-  }
-  else
-  {
-    certbotPath.assign(prodigyCertbotManagedPath);
-  }
-  if (paths.certbotPath.size() && config.acme.certbotPath.size() && paths.certbotPath.equals(config.acme.certbotPath) == false)
-  {
-    if (failure)
-    {
-      failure->assign("ACME Certbot path override does not match managed cluster path"_ctv);
-    }
-    return false;
-  }
-  if (config.acme.certbotInstall.size() && config.acme.certbotInstall.equals("bundle"_ctv) == false)
-  {
-    if (failure)
-    {
-      failure->assign("ACME Certbot install must be bundle"_ctv);
-    }
-    return false;
-  }
-  if (config.acme.certbotVersion.size() && config.acme.certbotVersion.equals("5.6.0"_ctv) == false)
-  {
-    if (failure)
-    {
-      failure->assign("ACME Certbot version is not bundled"_ctv);
-    }
-    return false;
-  }
-  if (certbotPath.size() == 0 || certbotPath[0] != '/')
-  {
-    if (failure)
-    {
-      failure->assign("ACME Certbot path must be absolute and Prodigy-managed"_ctv);
-    }
     return false;
   }
   String configDir = {};
@@ -390,6 +402,151 @@ static inline bool prodigyBuildCertbotCertonlyCommand(
     mothershipPath.snprintf<"{}/tools/mothership"_ctv>(config.remoteProdigyPath);
     prodigyCertbotAppendKV(command.env, "PRODIGY_MOTHERSHIP", mothershipPath);
   }
+  return true;
+}
+
+// Certbot keeps one account per ACME directory under
+// <config>/accounts/<directory host and path>/<account id>/.
+static inline const char *prodigyCertbotACMEDirectoryPath(bool staging)
+{
+  return staging ? "acme-staging-v02.api.letsencrypt.org/directory" : "acme-v02.api.letsencrypt.org/directory";
+}
+
+static inline bool prodigyCertbotHasRegisteredAccount(const String& configDir, bool staging)
+{
+  String accountsDir = {};
+  accountsDir.snprintf<"{}/accounts/{}"_ctv>(configDir, String(prodigyCertbotACMEDirectoryPath(staging)));
+  std::error_code error;
+  std::filesystem::directory_iterator iterator(std::filesystem::path(reinterpret_cast<const char *>(accountsDir.c_str())), error);
+  if (error)
+  {
+    return false;
+  }
+  for (const std::filesystem::directory_entry& entry : iterator)
+  {
+    if (entry.is_directory(error) && error == std::error_code {})
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Records which contact Prodigy last applied to a registered Certbot account.
+// Only a digest is stored so the contact is not written in plaintext beyond
+// what Certbot itself keeps.
+static inline void prodigyCertbotAccountContactMarkerPath(const String& configDir, bool staging, String& path)
+{
+  path.snprintf<"{}/prodigy-acme-contact-{}.sha256"_ctv>(configDir, String(staging ? "staging" : "production"));
+}
+
+static inline bool prodigyCertbotAccountContactDigest(const String& accountEmail, String& digest)
+{
+  return prodigyComputeSHA256Hex(accountEmail, digest);
+}
+
+// Returns false only when the marker is absent or unreadable.
+static inline bool prodigyCertbotReadAccountContactMarker(const String& configDir, bool staging, String& digest)
+{
+  digest.clear();
+  String path = {};
+  prodigyCertbotAccountContactMarkerPath(configDir, staging, path);
+  int fd = open(reinterpret_cast<const char *>(path.c_str()), O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+  {
+    return false;
+  }
+  char buffer[65] = {};
+  ssize_t bytes = read(fd, buffer, 64);
+  close(fd);
+  if (bytes != 64)
+  {
+    return false;
+  }
+  digest.append(reinterpret_cast<const uint8_t *>(buffer), 64);
+  return true;
+}
+
+static inline bool prodigyCertbotWriteAccountContactMarker(const String& configDir, bool staging, const String& digest, String *failure = nullptr)
+{
+  String path = {};
+  prodigyCertbotAccountContactMarkerPath(configDir, staging, path);
+  String temporary = {};
+  temporary.snprintf<"{}.tmp"_ctv>(path);
+  int fd = open(reinterpret_cast<const char *>(temporary.c_str()), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, S_IRUSR | S_IWUSR);
+  bool ok = fd >= 0 && write(fd, digest.data(), digest.size()) == ssize_t(digest.size()) && fsync(fd) == 0;
+  if (fd >= 0)
+  {
+    ok = close(fd) == 0 && ok;
+  }
+  ok = ok && rename(reinterpret_cast<const char *>(temporary.c_str()), reinterpret_cast<const char *>(path.c_str())) == 0;
+  if (ok == false && failure)
+  {
+    failure->snprintf<"failed to record ACME account contact marker: {}"_ctv>(String(strerror(errno)));
+  }
+  return ok;
+}
+
+// Re-registers the contact of the cluster's existing Certbot account after
+// the operator changes it in Mothership.  It uses the same managed Certbot and
+// isolated directories as certonly; staging accounts live under a different
+// ACME directory, so they are updated with --test-cert.
+static inline bool prodigyBuildCertbotUpdateAccountCommand(
+    const BrainConfig& config,
+    const ProdigyCertbotPaths& paths,
+    bool staging,
+    ProdigyCertbotCommand& command,
+    String *failure = nullptr)
+{
+  command = {};
+  if (failure)
+  {
+    failure->clear();
+  }
+  if (config.acme.accountEmail.size() == 0 || config.acme.termsAgreed == false)
+  {
+    if (failure)
+    {
+      failure->assign("ACME accountEmail and termsAgreed are required"_ctv);
+    }
+    return false;
+  }
+  if (config.clusterUUID == 0)
+  {
+    if (failure)
+    {
+      failure->assign("public TLS Certbot requires cluster UUID"_ctv);
+    }
+    return false;
+  }
+  String certbotPath = {};
+  if (prodigyResolveManagedCertbotPath(config, paths, certbotPath, failure) == false)
+  {
+    return false;
+  }
+  String configDir = {};
+  String workDir = {};
+  String logsDir = {};
+  prodigyCertbotEffectiveDirs(config, paths, configDir, workDir, logsDir);
+
+  prodigyCertbotAppendArg(command.argv, certbotPath);
+  prodigyCertbotAppendArg(command.argv, "update_account");
+  prodigyCertbotAppendArg(command.argv, "--email");
+  prodigyCertbotAppendArg(command.argv, config.acme.accountEmail);
+  prodigyCertbotAppendArg(command.argv, "--non-interactive");
+  // Certbot otherwise echoes the new contact on success into the Brain's
+  // inherited stdout (the journal); errors still reach it.
+  prodigyCertbotAppendArg(command.argv, "--quiet");
+  if (staging)
+  {
+    prodigyCertbotAppendArg(command.argv, "--test-cert");
+  }
+  prodigyCertbotAppendArg(command.argv, "--config-dir");
+  prodigyCertbotAppendArg(command.argv, configDir);
+  prodigyCertbotAppendArg(command.argv, "--work-dir");
+  prodigyCertbotAppendArg(command.argv, workDir);
+  prodigyCertbotAppendArg(command.argv, "--logs-dir");
+  prodigyCertbotAppendArg(command.argv, logsDir);
   return true;
 }
 

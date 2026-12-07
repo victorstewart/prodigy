@@ -2834,6 +2834,12 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
    set_tests_properties(prodigy_brain_configuration_replication_unit PROPERTIES TIMEOUT 30)
    add_test(
+      NAME prodigy_brain_acme_account_contact_unit
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=acme-account-contact
+              $<TARGET_FILE:prodigy_brain_replication_credentials_unit>
+   )
+   set_tests_properties(prodigy_brain_acme_account_contact_unit PROPERTIES TIMEOUT 60)
+   add_test(
       NAME prodigy_async_tls_publication_unit
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=async-tls
               $<TARGET_FILE:prodigy_brain_replication_credentials_unit>

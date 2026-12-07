@@ -12434,6 +12434,133 @@ static void testMothershipConfigureOwnsMachineConfigsForManagedSchemas(TestSuite
   suite.expect(iaas.spinCalls == 0, "mothership_configure_owned_strings_upsert_does_not_reprovision_seed");
 }
 
+// Mothership's updateACMEAccount reaches the Brain as an ordinary configure
+// with a changed contact.  The Brain then re-registers the cluster's existing
+// Certbot account with `certbot update_account`, retrying failures.
+static void testMothershipConfigureACMEContactChangeUpdatesCertbotAccount(TestSuite& suite)
+{
+  ScopedTempDir temp;
+  if (suite.require(temp.valid(), "acme_contact_update_temp_dir") == false)
+  {
+    return;
+  }
+  TestBrain brain;
+  NoopBrainIaaS iaas;
+  Mothership mothership = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.mothership = &mothership;
+  mothership.isFixedFile = true;
+  mothership.fslot = 1;
+  // This active stream is an outbox fixture, not a registered io_uring socket.
+  mothership.pendingSend = true;
+  suite.require(brain.activateMothershipConnection(&mothership), "acme_contact_update_activates_stream");
+  brain.brainConfig.clusterUUID = 0x4471;
+  brain.brainConfig.acme.accountEmail = "ops@example.com"_ctv;
+  brain.brainConfig.acme.termsAgreed = true;
+
+  const std::filesystem::path configDir = temp.path / "config";
+  const std::filesystem::path workDir = temp.path / "work";
+  const std::filesystem::path logsDir = temp.path / "logs";
+  const std::filesystem::path argvPath = temp.path / "argv.txt";
+  const std::filesystem::path exitCodePath = temp.path / "exit-code";
+  const std::filesystem::path certbotPath = temp.path / "fake-certbot";
+  std::error_code error;
+  std::filesystem::create_directories(configDir / "accounts" / "acme-v02.api.letsencrypt.org" / "directory" / "0a1b2c3d", error);
+  suite.expect(!error, "acme_contact_update_creates_registered_account");
+  const std::string script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argvPath.string() + "'\nif [ -f '" + exitCodePath.string() +
+                             "' ]; then exit \"$(cat '" + exitCodePath.string() + "')\"; fi\nexit 0\n";
+  suite.expect(writeTextFile(certbotPath, script), "acme_contact_update_writes_fake_certbot");
+  std::filesystem::permissions(certbotPath, std::filesystem::perms::owner_exec | std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+
+  ProdigyCertbotPaths paths = {};
+  paths.certbotPath.assign(certbotPath.string().c_str());
+  paths.configDir.assign(configDir.string().c_str());
+  paths.workDir.assign(workDir.string().c_str());
+  paths.logsDir.assign(logsDir.string().c_str());
+
+  String oldDigest = {}, newDigest = {}, applied = {};
+  suite.expect(prodigyCertbotAccountContactDigest("ops@example.com"_ctv, oldDigest) &&
+                   prodigyCertbotAccountContactDigest("security@example.com"_ctv, newDigest) &&
+                   prodigyCertbotWriteAccountContactMarker(paths.configDir, false, oldDigest),
+               "acme_contact_update_seeds_applied_marker");
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  suite.expect(brain.advancePublicTlsACMEAccountContact(nowMs, paths) == false && std::filesystem::exists(argvPath) == false,
+               "acme_contact_unchanged_does_not_run_update_account");
+
+  BrainConfig incoming = {};
+  incoming.clusterUUID = 0x4471;
+  incoming.acme.accountEmail = "security@example.com"_ctv;
+  incoming.acme.termsAgreed = true;
+  String serialized = {};
+  BitseryEngine::serialize(serialized, incoming);
+  String messageBuffer = {};
+  brain.mothershipHandler(&mothership, buildMothershipMessage(messageBuffer, MothershipTopic::configure, serialized));
+  suite.expect(brain.brainConfig.acme.accountEmail.equal("security@example.com"_ctv), "mothership_configure_applies_changed_acme_email");
+
+  auto drain = [&](int64_t tickMs) -> bool {
+    for (uint32_t attempt = 0; attempt < 2000; attempt += 1)
+    {
+      if (brain.advancePublicTlsACMEAccountContact(tickMs, paths) == false)
+      {
+        return true;
+      }
+      usleep(1000);
+    }
+    return false;
+  };
+
+  // A failed update_account is logged and retried after backoff.
+  suite.expect(writeTextFile(exitCodePath, "1"), "acme_contact_update_arms_failure");
+  suite.expect(brain.advancePublicTlsACMEAccountContact(nowMs, paths), "acme_contact_change_starts_update_account");
+  suite.expect(drain(nowMs) && brain.publicTlsACMEAccountContactFailureCount == 1 &&
+                   brain.publicTlsACMEAccountContactNextAttemptMs > nowMs,
+               "acme_contact_update_failure_is_retried_with_backoff");
+  suite.expect(prodigyCertbotReadAccountContactMarker(paths.configDir, false, applied) && applied.equals(oldDigest),
+               "acme_contact_update_failure_keeps_previous_marker");
+  suite.expect(brain.advancePublicTlsACMEAccountContact(nowMs + 1, paths) == false && brain.publicTlsACMEAccountContactJob.pid <= 0,
+               "acme_contact_update_backoff_blocks_immediate_retry");
+
+  std::filesystem::remove(exitCodePath, error);
+  const int64_t retryMs = brain.publicTlsACMEAccountContactNextAttemptMs;
+  suite.expect(brain.advancePublicTlsACMEAccountContact(retryMs, paths), "acme_contact_update_retries_after_backoff");
+  suite.expect(drain(retryMs) && brain.publicTlsACMEAccountContactFailureCount == 0 &&
+                   prodigyCertbotReadAccountContactMarker(paths.configDir, false, applied) && applied.equals(newDigest),
+               "acme_contact_update_success_records_new_contact");
+
+  std::ifstream argvFile(argvPath);
+  std::vector<std::string> args;
+  for (std::string line; std::getline(argvFile, line);)
+  {
+    args.push_back(line);
+  }
+  const std::vector<std::string> expected = {"update_account", "--email", "security@example.com", "--non-interactive", "--quiet",
+                                             "--config-dir", configDir.string(), "--work-dir", workDir.string(),
+                                             "--logs-dir", logsDir.string()};
+  suite.expect(args == expected, "acme_contact_update_runs_exact_update_account");
+  suite.expect(brain.advancePublicTlsACMEAccountContact(retryMs, paths) == false && brain.publicTlsACMEAccountContactJob.pid <= 0,
+               "acme_contact_update_not_repeated_after_success");
+
+  // An account Certbot registered before Prodigy recorded a contact is
+  // re-registered once so its contact is known; without a registered account
+  // there is nothing to update (certonly registers with the current contact).
+  String markerPath = {};
+  prodigyCertbotAccountContactMarkerPath(paths.configDir, false, markerPath);
+  std::filesystem::remove(argvPath, error);
+  std::filesystem::remove(std::filesystem::path(markerPath.c_str()), error);
+  suite.expect(brain.advancePublicTlsACMEAccountContact(retryMs, paths) && drain(retryMs) && std::filesystem::exists(argvPath) &&
+                   prodigyCertbotReadAccountContactMarker(paths.configDir, false, applied) && applied.equals(newDigest),
+               "acme_contact_unmarked_account_reregistered_once");
+  std::filesystem::remove(argvPath, error);
+  suite.expect(brain.advancePublicTlsACMEAccountContact(retryMs, paths) == false && std::filesystem::exists(argvPath) == false,
+               "acme_contact_unmarked_account_not_repeated");
+  std::filesystem::remove_all(configDir / "accounts", error);
+  std::filesystem::remove(std::filesystem::path(markerPath.c_str()), error);
+  suite.expect(brain.advancePublicTlsACMEAccountContact(retryMs, paths) == false && std::filesystem::exists(argvPath) == false,
+               "acme_contact_without_registered_account_runs_nothing");
+}
+
 static void testMothershipConfigureRejectsClusterTakeover(TestSuite& suite)
 {
   TestBrain brain;
@@ -49185,6 +49312,13 @@ int main(void)
     testMothershipConfigureLowersSharedCPUOvercommitWithoutMovingClaims(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "acme-account-contact") == 0)
+  {
+    ScopedRing ring = {};
+    testMothershipConfigureACMEContactChangeUpdatesCertbotAccount(suite);
+    std::printf("ACME_ACCOUNT_CONTACT_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "credential-machine-schema-mutations") == 0)
   {
     testMachineSchemaMutationsQueueRuntimeStateReplication(suite);
@@ -49972,6 +50106,7 @@ int main(void)
   testMothershipConfigureOwnsMachineConfigsForManagedSchemas(suite);
   testMothershipConfigureRejectsClusterTakeover(suite);
   testMothershipConfigureLowersSharedCPUOvercommitWithoutMovingClaims(suite);
+  testMothershipConfigureACMEContactChangeUpdatesCertbotAccount(suite);
   testReplicateMasterAuthorityRejectsClusterTakeover(suite);
   testSpinApplicationInvalidPlanUsesSingleTopicFrame(suite);
   testGlobalSingleWriterEndpointReservations(suite);

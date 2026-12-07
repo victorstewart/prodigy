@@ -1250,6 +1250,18 @@ public:
   int lockFD = -1;
 };
 
+// One in-flight `certbot update_account` re-registering the cluster account's
+// contact after Mothership changed it.
+class PublicTlsACMEAccountContactJob {
+public:
+
+  pid_t pid = -1;
+  int64_t startedAtMs = 0;
+  bool staging = false;
+  String configDir;
+  String contactDigest;
+};
+
 class ProdigyMasterAuthorityStateTransition
 {
 public:
@@ -2346,6 +2358,8 @@ public:
   constexpr static int64_t credentialDeltaAckTimeoutMs = 5 * 60 * 1000;
   constexpr static uint64_t wormholeRuntimeAckTimeoutMs = 30'000;
   constexpr static int64_t publicTlsCertbotTimeoutMs = 60 * 60 * 1000;
+  constexpr static int64_t publicTlsACMEAccountContactTimeoutMs = 10 * 60 * 1000;
+  constexpr static int64_t publicTlsACMEAccountContactBaseRetryDelayMs = 60 * 1000;
   constexpr static int64_t mothershipTunnelProviderBaseRetryDelayMs = 5 * 1000;
   constexpr static int64_t mothershipTunnelProviderMaxRetryDelayMs = 5 * 60 * 1000;
   constexpr static int64_t mothershipTunnelProviderSessionHealthTtlMs = 60 * 1000;
@@ -2782,6 +2796,9 @@ public:
   bytell_hash_map<uint16_t, ApplicationApiCredentialSet> apiCredentialSetsByApp;
   bytell_hash_map<uint64_t, BrainTlsResumptionDeploymentState> tlsResumptionStateByDeployment;
   bytell_hash_map<String, PublicTlsCertbotJob> publicTlsCertbotJobs;
+  PublicTlsACMEAccountContactJob publicTlsACMEAccountContactJob;
+  uint32_t publicTlsACMEAccountContactFailureCount = 0;
+  int64_t publicTlsACMEAccountContactNextAttemptMs = 0;
 
   struct PendingAcmeLineageImport
   {
@@ -19264,6 +19281,140 @@ public:
     return reaped;
   }
 
+  void cancelPublicTlsACMEAccountContactProcess(void)
+  {
+    if (publicTlsACMEAccountContactJob.pid > 0)
+    {
+      int status = 0;
+      kill(publicTlsACMEAccountContactJob.pid, SIGTERM);
+      if (waitpid(publicTlsACMEAccountContactJob.pid, &status, WNOHANG) == 0)
+      {
+        kill(publicTlsACMEAccountContactJob.pid, SIGKILL);
+        (void)waitpid(publicTlsACMEAccountContactJob.pid, &status, 0);
+      }
+    }
+    publicTlsACMEAccountContactJob = {};
+  }
+
+  // Called when configure applies an ACME contact.  A changed contact makes
+  // the next lifecycle tick re-register the existing Certbot account at once
+  // instead of waiting out a previous failure's backoff.
+  void notePublicTlsACMEAccountContactApplied(const String& previousAccountEmail)
+  {
+    if (previousAccountEmail.equals(brainConfig.acme.accountEmail))
+    {
+      return;
+    }
+    publicTlsACMEAccountContactFailureCount = 0;
+    publicTlsACMEAccountContactNextAttemptMs = 0;
+  }
+
+  void notePublicTlsACMEAccountContactFailure(int64_t nowMs, const char *stage, const String& failure)
+  {
+    if (publicTlsACMEAccountContactFailureCount < UINT32_MAX)
+    {
+      publicTlsACMEAccountContactFailureCount += 1;
+    }
+    const uint32_t shift = std::min<uint32_t>(publicTlsACMEAccountContactFailureCount - 1, 6);
+    publicTlsACMEAccountContactNextAttemptMs = nowMs + std::min<int64_t>(publicTlsACMEAccountContactBaseRetryDelayMs << shift, certificateLifecycleMaxRetryDelayMs);
+    String clusterText = {};
+    clusterText.assignItoh(brainConfig.clusterUUID);
+    String failureText = failure;
+    basics_log("public TLS ACME account contact update failed clusterUUID=%s stage=%s failures=%u retryInMs=%lld failure=%s\n",
+               clusterText.c_str(), stage, unsigned(publicTlsACMEAccountContactFailureCount),
+               (long long)(publicTlsACMEAccountContactNextAttemptMs - nowMs), failureText.c_str());
+  }
+
+  // Keeps the cluster's registered Certbot account contact equal to the
+  // contact Mothership configured.  The digest marker beside Certbot's config
+  // records what Prodigy last applied; an account without a marker (created
+  // before this owner existed) is re-registered once.  Runs at most one
+  // update_account at a time and never concurrently with certonly, which
+  // takes the same Certbot directories.  Returns true while a job is running.
+  bool advancePublicTlsACMEAccountContact(int64_t nowMs, const ProdigyCertbotPaths& paths)
+  {
+    PublicTlsACMEAccountContactJob& job = publicTlsACMEAccountContactJob;
+    if (job.pid > 0)
+    {
+      int status = 0;
+      pid_t result = waitpid(job.pid, &status, WNOHANG);
+      String failure = {};
+      if (result == 0)
+      {
+        if (nowMs - job.startedAtMs < publicTlsACMEAccountContactTimeoutMs)
+        {
+          return true;
+        }
+        kill(job.pid, SIGKILL);
+        result = waitpid(job.pid, &status, 0);
+        failure.assign("certbot update_account timed out"_ctv);
+      }
+      if (failure.size() == 0 && result < 0)
+      {
+        failure.snprintf<"certbot update_account was not waitable: {}"_ctv>(String(strerror(errno)));
+      }
+      else if (failure.size() == 0 && (WIFEXITED(status) == false || WEXITSTATUS(status) != 0))
+      {
+        failure.assign("certbot update_account exited unsuccessfully"_ctv);
+      }
+      const PublicTlsACMEAccountContactJob finished = job;
+      job = {};
+      if (failure.size() == 0 &&
+          prodigyCertbotWriteAccountContactMarker(finished.configDir, finished.staging, finished.contactDigest, &failure))
+      {
+        publicTlsACMEAccountContactFailureCount = 0;
+        publicTlsACMEAccountContactNextAttemptMs = 0;
+        return false;
+      }
+      notePublicTlsACMEAccountContactFailure(nowMs, finished.staging ? "staging" : "production", failure);
+      return false;
+    }
+
+    if (brainConfig.acme.accountEmail.size() == 0 || brainConfig.acme.termsAgreed == false || brainConfig.clusterUUID == 0 ||
+        nowMs < publicTlsACMEAccountContactNextAttemptMs || publicTlsCertbotJobs.empty() == false)
+    {
+      return false;
+    }
+
+    String configDir = {};
+    String workDir = {};
+    String logsDir = {};
+    prodigyCertbotEffectiveDirs(brainConfig, paths, configDir, workDir, logsDir);
+    String digest = {};
+    if (prodigyCertbotAccountContactDigest(brainConfig.acme.accountEmail, digest) == false)
+    {
+      String failure = {};
+      failure.assign("failed to digest ACME account contact"_ctv);
+      notePublicTlsACMEAccountContactFailure(nowMs, "digest", failure);
+      return false;
+    }
+    for (bool staging : {false, true})
+    {
+      String applied = {};
+      if (prodigyCertbotHasRegisteredAccount(configDir, staging) == false ||
+          (prodigyCertbotReadAccountContactMarker(configDir, staging, applied) && applied.equals(digest)))
+      {
+        continue;
+      }
+      ProdigyCertbotCommand command = {};
+      String failure = {};
+      pid_t pid = -1;
+      if (prodigyBuildCertbotUpdateAccountCommand(brainConfig, paths, staging, command, &failure) == false ||
+          prodigySpawnArgv(command.argv, command.env, pid, &failure) == false)
+      {
+        notePublicTlsACMEAccountContactFailure(nowMs, staging ? "staging" : "production", failure);
+        return false;
+      }
+      job.pid = pid;
+      job.startedAtMs = nowMs;
+      job.staging = staging;
+      job.configDir = configDir;
+      job.contactDigest = digest;
+      return true;
+    }
+    return false;
+  }
+
   bool recoverPublicTlsCertificateLineage(PublicTlsCertificateState& certificate, const ProdigyCertbotPaths& paths)
   {
     if (certificate.lastAttemptMs <= certificate.lastSuccessMs ||
@@ -19292,6 +19443,7 @@ public:
   {
     uint32_t started = 0;
     (void)reapPublicTlsCertbotProcesses(nowMs);
+    const bool accountContactUpdateRunning = advancePublicTlsACMEAccountContact(nowMs, paths);
     for (PublicTlsCertificateState& certificate : masterAuthorityRuntimeState.publicTlsCertificates)
     {
       if (certificate.releasePending)
@@ -19313,6 +19465,11 @@ public:
         continue;
       }
       if (certificateLifecycleBackoffActive(nowMs, certificate.lastAttemptMs, certificate.lastSuccessMs, certificate.failureCount, publicTlsCertificateJitterSeed(certificate)))
+      {
+        continue;
+      }
+      // update_account holds the same Certbot directories; issue after it.
+      if (accountContactUpdateRunning)
       {
         continue;
       }
@@ -33253,6 +33410,7 @@ public:
     {
       cancelPublicTlsCertbotProcess(key);
     }
+    cancelPublicTlsACMEAccountContactProcess();
     publicTlsDNS01CleanupIntents.clear();
     for (const auto& [uuid, container] : containers)
     {
@@ -53137,6 +53295,7 @@ public:
           if (incomingConfig.acme.configured())
           {
             brainConfig.acme = incomingConfig.acme;
+            notePublicTlsACMEAccountContactApplied(previousConfig.acme.accountEmail);
           }
 
           if (incomingConfig.vmImageURI.size() > 0)
