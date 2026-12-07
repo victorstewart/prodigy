@@ -2149,6 +2149,179 @@ fn remote_fetch_rejects_repository_names_and_tags_that_could_alter_the_url() {
     assert_eq!(count_cached_import_roots(project.path(), "x86_64"), 0);
 }
 
+fn registry_index_over(
+    child: RegistryImageVersion,
+    child_size: Option<usize>,
+) -> RegistryImageVersion {
+    let size_field = child_size
+        .map(|size| format!(r#""size": {size},"#))
+        .unwrap_or_default();
+    let index_json = format!(
+        r#"{{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.index.v1+json",
+  "manifests": [{{
+    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+    "digest": "{}",
+    {size_field}
+    "platform": {{"architecture": "amd64", "os": "linux"}}
+  }}]
+}}"#,
+        child.manifest_digest
+    )
+    .into_bytes();
+    let mut blobs = child.blobs;
+    blobs.insert(child.manifest_digest, child.manifest_json);
+    RegistryImageVersion {
+        manifest_digest: sha256_prefixed(&index_json),
+        manifest_json: index_json,
+        manifest_media_type: "application/vnd.oci.image.index.v1+json",
+        blobs,
+    }
+}
+
+fn fetch_from_single_version(version: RegistryImageVersion) -> (std::process::Output, usize) {
+    let registry = FakeRegistry::with_versions(BTreeMap::from([(1, version)]));
+    let project = tempfile::tempdir().unwrap();
+    add_named_remote(project.path(), "fixture", &registry.host());
+    let output = remote_fetch(project.path(), "fixture", "sample:latest", "x86_64");
+    if output.status.success() == false {
+        assert_eq!(count_cached_import_roots(project.path(), "x86_64"), 0);
+    }
+    (output, registry.request_count())
+}
+
+fn assert_fetch_failed_with(output: &std::process::Output, message: &str) {
+    assert!(!output.status.success(), "fetch unexpectedly succeeded");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains(message), "{error}");
+}
+
+#[test]
+fn remote_fetch_imports_an_index_child_bound_to_its_descriptor_size() {
+    let child = build_registry_image("indexed\n", "amd64");
+    let child_size = child.manifest_json.len();
+    let registry = FakeRegistry::with_versions(BTreeMap::from([(
+        1,
+        registry_index_over(child, Some(child_size)),
+    )]));
+    let project = tempfile::tempdir().unwrap();
+    add_named_remote(project.path(), "fixture", &registry.host());
+    let output = remote_fetch(project.path(), "fixture", "sample:latest", "x86_64");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let root = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    assert_eq!(
+        fs::read_to_string(root.join("app/hello")).unwrap(),
+        "indexed\n"
+    );
+}
+
+#[test]
+fn remote_fetch_rejects_index_child_manifest_size_mismatch() {
+    let child = build_registry_image("indexed\n", "amd64");
+    let child_size = child.manifest_json.len();
+    for declared in [child_size + 1, child_size - 1] {
+        let (output, _) =
+            fetch_from_single_version(registry_index_over(child.clone(), Some(declared)));
+        assert!(
+            !output.status.success(),
+            "declared size {declared} accepted"
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("registry manifest size differs from its descriptor")
+                || error.contains("registry response exceeds"),
+            "{error}"
+        );
+    }
+
+    let (output, requests) = fetch_from_single_version(registry_index_over(child, None));
+    assert_fetch_failed_with(
+        &output,
+        "OCI manifest descriptor is missing its declared size",
+    );
+    assert_eq!(requests, 1, "an unsized child manifest was requested");
+}
+
+#[test]
+fn remote_fetch_rejects_blob_descriptors_without_a_declared_size() {
+    let (config_digest, config) = amd64_config_blob();
+    let layer = gzip_tar(&[TarEntry::File {
+        path: "app/hello",
+        contents: b"unsized\n",
+        mode: 0o644,
+    }]);
+    let layer_digest = sha256_prefixed(&layer);
+    let manifest = |config_size: &str, layer_size: &str| {
+        format!(
+            r#"{{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.manifest.v1+json",
+  "config": {{
+    "mediaType": "application/vnd.oci.image.config.v1+json",
+    {config_size}
+    "digest": "{config_digest}"
+  }},
+  "layers": [{{
+    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+    {layer_size}
+    "digest": "{layer_digest}"
+  }}]
+}}"#
+        )
+    };
+    let blobs = BTreeMap::from([
+        (config_digest.clone(), config.clone()),
+        (layer_digest.clone(), layer.clone()),
+    ]);
+    let config_size = format!(r#""size": {},"#, config.len());
+    let layer_size = format!(r#""size": {},"#, layer.len());
+
+    let (output, requests) = fetch_from_single_version(registry_version_from_manifest(
+        manifest(&config_size, ""),
+        blobs.clone(),
+    ));
+    assert_fetch_failed_with(&output, "OCI layer descriptor is missing its declared size");
+    assert_eq!(
+        requests, 1,
+        "a blob was requested for an unsized descriptor"
+    );
+
+    let (output, requests) = fetch_from_single_version(registry_version_from_manifest(
+        manifest("", &layer_size),
+        blobs.clone(),
+    ));
+    assert_fetch_failed_with(
+        &output,
+        "OCI config descriptor is missing its declared size",
+    );
+    assert_eq!(
+        requests, 1,
+        "a blob was requested for an unsized descriptor"
+    );
+
+    let short_layer_size = format!(r#""size": {},"#, layer.len() - 1);
+    let (output, _) = fetch_from_single_version(registry_version_from_manifest(
+        manifest(&config_size, &short_layer_size),
+        blobs.clone(),
+    ));
+    assert!(!output.status.success(), "oversized layer body accepted");
+
+    let (output, _) = fetch_from_single_version(registry_version_from_manifest(
+        manifest(&config_size, &layer_size),
+        blobs,
+    ));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn remote_fetch_private_registry_uses_docker_config_basic_auth() {
     let registry = FakeRegistry::with_basic_auth("builder", "s3cret");

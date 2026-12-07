@@ -1761,7 +1761,7 @@ fn materialize_remote_base_root(
         let bytes = client.fetch_blob(
             &resolved_image.repository,
             &layer.digest,
-            layer.size,
+            descriptor_size(layer.size, "layer")?,
             MAX_OCI_LAYER_BYTES,
         )?;
         unpack_oci_layer(&bytes, layer.media_type.as_deref(), &staged_rootfs)?;
@@ -1836,6 +1836,7 @@ struct OciPlatformDescriptor {
     #[serde(rename = "mediaType")]
     media_type: Option<String>,
     digest: String,
+    size: Option<u64>,
     platform: Option<OciPlatform>,
 }
 
@@ -1919,7 +1920,18 @@ impl RegistryHttpClient {
         })
     }
 
-    fn fetch_manifest(&self, repository: &str, reference: &str) -> Result<HttpBytesResponse> {
+    // A manifest reached through an index descriptor must be exactly the
+    // descriptor's size; a root manifest named by tag or pin has no
+    // descriptor and is bounded only by MAX_OCI_MANIFEST_BYTES.
+    fn fetch_manifest(
+        &self,
+        repository: &str,
+        reference: &str,
+        declared_size: Option<u64>,
+    ) -> Result<HttpBytesResponse> {
+        if declared_size.is_some_and(|size| size > MAX_OCI_MANIFEST_BYTES) {
+            bail!("registry manifest exceeds its declared byte limit");
+        }
         let response = self.get_bytes(
             &format!("/v2/{repository}/manifests/{reference}"),
             Some(
@@ -1928,8 +1940,11 @@ impl RegistryHttpClient {
                  application/vnd.oci.image.manifest.v1+json,\
                  application/vnd.docker.distribution.manifest.v2+json",
             ),
-            MAX_OCI_MANIFEST_BYTES,
+            declared_size.unwrap_or(MAX_OCI_MANIFEST_BYTES),
         )?;
+        if declared_size.is_some_and(|size| size != response.bytes.len() as u64) {
+            bail!("registry manifest size differs from its descriptor");
+        }
         if let Some(digest) = response.digest.as_deref() {
             validate_oci_sha256_digest(digest)?;
             if sha256_prefixed(&response.bytes) != digest {
@@ -1944,21 +1959,21 @@ impl RegistryHttpClient {
         &self,
         repository: &str,
         digest: &str,
-        declared_size: Option<u64>,
+        declared_size: u64,
         maximum_bytes: u64,
     ) -> Result<Vec<u8>> {
         validate_oci_sha256_digest(digest)?;
-        if declared_size.is_some_and(|size| size > maximum_bytes) {
+        if declared_size > maximum_bytes {
             bail!("registry blob exceeds its declared byte limit");
         }
         let bytes = self
             .get_bytes(
                 &format!("/v2/{repository}/blobs/{digest}"),
                 None,
-                maximum_bytes,
+                declared_size,
             )?
             .bytes;
-        if declared_size.is_some_and(|size| size != bytes.len() as u64) {
+        if declared_size != bytes.len() as u64 {
             bail!("registry blob size differs from its descriptor");
         }
         if sha256_prefixed(&bytes) != digest {
@@ -2150,7 +2165,7 @@ fn resolve_remote_image(
     let repository =
         apply_remote_repository_prefix(remote.repository_prefix.as_deref(), &image.repository);
     validate_oci_repository_name(&repository)?;
-    let manifest_response = client.fetch_manifest(&repository, &image.reference)?;
+    let manifest_response = client.fetch_manifest(&repository, &image.reference, None)?;
     let manifest_value: serde_json::Value = serde_json::from_slice(&manifest_response.bytes)?;
 
     if manifest_value.get("manifests").is_some() {
@@ -2173,7 +2188,9 @@ fn resolve_remote_image(
             }
         }
         validate_oci_sha256_digest(&selected.digest)?;
-        let child_response = client.fetch_manifest(&repository, &selected.digest)?;
+        let child_size = descriptor_size(selected.size, "manifest")?;
+        let child_response =
+            client.fetch_manifest(&repository, &selected.digest, Some(child_size))?;
         let child_digest = verify_manifest_digest(
             &child_response.bytes,
             Some(&selected.digest),
@@ -2211,13 +2228,15 @@ fn resolve_remote_manifest(
 ) -> Result<ResolvedRemoteImage> {
     let manifest: OciManifest = serde_json::from_slice(manifest_bytes)?;
     validate_oci_sha256_digest(&manifest.config.digest)?;
+    let config_size = descriptor_size(manifest.config.size, "config")?;
     for layer in &manifest.layers {
         validate_oci_sha256_digest(&layer.digest)?;
+        descriptor_size(layer.size, "layer")?;
     }
     let config_bytes = client.fetch_blob(
         repository,
         &manifest.config.digest,
-        manifest.config.size,
+        config_size,
         MAX_OCI_CONFIG_BYTES,
     )?;
     let config: OciConfigBlob = serde_json::from_slice(&config_bytes)?;
@@ -2227,6 +2246,13 @@ fn resolve_remote_manifest(
         manifest_digest: manifest_digest.to_string(),
         layers: manifest.layers,
     })
+}
+
+// OCI descriptors must declare the exact byte size of what they reference;
+// Discombobulator binds every downloaded manifest and blob to that size in
+// addition to its digest, so a descriptor without one fails closed.
+fn descriptor_size(size: Option<u64>, kind: &str) -> Result<u64> {
+    size.with_context(|| format!("OCI {kind} descriptor is missing its declared size"))
 }
 
 fn parse_remote_image_reference(image: &str) -> Result<ParsedRemoteImage> {
