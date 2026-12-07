@@ -236,9 +236,19 @@ int main()
                BitseryEngine::deserializeSafe(boundedFailureBytes, boundedFailureDecoded) &&
                boundedFailureDecoded.failure.size() == 4096,
            "transport_lifecycle_response_accepts_bounded_failure");
-    boundedFailure.failure.append('x');
-    String oversizedFailureBytes = {};
-    expect(boundedFailure.failure.size() == 4097 && BitseryEngine::serialize(oversizedFailureBytes, boundedFailure) > 0 &&
+    // The bounded writer refuses to emit a 4097-byte failure (bitsery asserts on text1b's maxSize), so a
+    // peer-supplied oversized frame is crafted from the bounded 4096-byte frame: failure is the final field,
+    // preceded by bitsery's two-byte compact length (0x80 | len >> 8, len & 0xff). Raise it to 4097 and append.
+    String oversizedFailureBytes = boundedFailureBytes;
+    const uint64_t failureLengthOffset = oversizedFailureBytes.size() - 4096 - 2;
+    const bool boundedLengthPrefix = boundedFailureBytes.size() > 4096 + 2 &&
+        oversizedFailureBytes.data()[failureLengthOffset] == 0x90 && oversizedFailureBytes.data()[failureLengthOffset + 1] == 0x00;
+    if (boundedLengthPrefix)
+    {
+      oversizedFailureBytes.data()[failureLengthOffset + 1] = 0x01;
+      oversizedFailureBytes.append('x');
+    }
+    expect(boundedLengthPrefix && oversizedFailureBytes.size() == boundedFailureBytes.size() + 1 &&
                !BitseryEngine::deserializeSafe(oversizedFailureBytes, boundedFailureDecoded),
            "transport_lifecycle_response_rejects_oversized_failure");
   }
