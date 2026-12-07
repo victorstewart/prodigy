@@ -75,12 +75,25 @@ case "${tool}" in
    launcher)
       echo "launcher ${1:-}" >> "${EVENT_LOG}"
       case "${1:-}" in
-         ensure|verify) exit 0 ;;
+         run)
+            # Stand-in for the disposable Apple Linux Dev run: the guest exists only while the
+            # host command runs, and is destroyed after it exits or is terminated.
+            [[ "${2:-}" == "${APPLE_LINUX_DEV_INSTANCE:-}" && "${3:-}" == -- ]] || exit 68
+            [[ "${LAUNCHER_RUN_STATUS:-0}" == 0 ]] || exit "${LAUNCHER_RUN_STATUS}"
+            shift 3
+            child=
+            trap 'kill -TERM "${child}" 2>/dev/null; wait "${child}"; child_status=$?; echo "launcher destroy" >> "${EVENT_LOG}"; exit "${child_status}"' TERM
+            APPLE_LINUX_DEV_CONTAINER="$(jq -r .name "${APPLE_LINUX_DEV_INSTANCE}")" "$@" &
+            child=$!
+            wait "${child}"
+            child_status=$?
+            echo "launcher destroy" >> "${EVENT_LOG}"
+            exit "${child_status}" ;;
+         verify) exit 0 ;;
          exec)
             [[ "${2:-}" == "${APPLE_LINUX_DEV_INSTANCE:-}" && "${3:-}" == -- &&
                "${4:-}" == env && "${5:-}" == -C && "${6:-}" == /root/prodigy ]] || exit 67
             exit "${LAUNCHER_EXEC_STATUS:-0}" ;;
-         stop) exit "${LAUNCHER_STOP_STATUS:-0}" ;;
          *) exit 64 ;;
       esac
       ;;
@@ -187,36 +200,36 @@ expect()
 }
 
 run_case exact
-expect 0 'launcher ensure,netstat,route get,netstat,launcher exec,launcher stop'
+expect 0 'launcher run,launcher verify,netstat,route get,netstat,launcher exec,launcher destroy'
 
 run_case default
-expect 0 'launcher ensure,netstat,route get,route add,route get,netstat,launcher exec,route delete,launcher stop'
+expect 0 'launcher run,launcher verify,netstat,route get,route add,route get,netstat,launcher exec,route delete,launcher destroy'
 [[ ! -e "${route_state_file}" ]] || fail "owned route survived successful cleanup"
 
 run_case default 37
-expect 37 'launcher ensure,netstat,route get,route add,route get,netstat,launcher exec,route delete,launcher stop'
+expect 37 'launcher run,launcher verify,netstat,route get,route add,route get,netstat,launcher exec,route delete,launcher destroy'
 
 run_case exact-conflict
-expect 1 'launcher ensure,netstat,route get,launcher stop'
+expect 1 'launcher run,launcher verify,netstat,route get,launcher destroy'
 grep -Fq 'already uses a different gateway: 192.168.64.99' "${output}" || fail "missing exact-route conflict diagnostic"
 
 run_case exact-mtu-conflict
-expect 1 'launcher ensure,netstat,route get,launcher stop'
+expect 1 'launcher run,launcher verify,netstat,route get,launcher destroy'
 grep -Fq 'already uses a different MTU: 1500' "${output}" || fail "missing exact-route MTU conflict diagnostic"
 
 run_case more-specific-host
-expect 1 'launcher ensure,netstat,launcher stop'
+expect 1 'launcher run,launcher verify,netstat,launcher destroy'
 grep -Fq '198.18.0.3 via 192.168.64.4' "${output}" || fail "missing host-route conflict diagnostic"
 
 run_case more-specific-range
-expect 1 'launcher ensure,netstat,launcher stop'
+expect 1 'launcher run,launcher verify,netstat,launcher destroy'
 grep -Fq '198.18.128/17 via 192.168.64.4' "${output}" || fail "missing subnet-route conflict diagnostic"
 
 run_case post-add-wrong-prefix
-expect 1 'launcher ensure,netstat,route get,route add,route get,route delete,launcher stop'
+expect 1 'launcher run,launcher verify,netstat,route get,route add,route get,route delete,launcher destroy'
 grep -Fq 'failed to verify the Apple Container host route' "${output}" || fail "missing post-add verification diagnostic"
 
-# Read-only evaluation commands must neither start nor stop the shared guest,
+# Read-only evaluation commands must neither create nor destroy the session's guest,
 # and only the foreground session may own the temporary route.
 : > "${event_log}"
 rm -f "${route_state_file}"
@@ -231,9 +244,19 @@ set +e
 env "${base_env[@]}" ROUTE_SCENARIO=default "${subject}" --evaluation-session "${fixture_repo}" > "${output}" 2>&1
 status=$?
 set -e
-expect 0 'launcher ensure,netstat,route get,route add,route get,netstat,container exec,container exec,route delete,launcher stop'
+expect 0 'launcher run,launcher verify,netstat,route get,route add,route get,netstat,container exec,container exec,route delete,launcher destroy'
 [[ ! -e "${route_state_file}" ]] || fail "evaluation route survived cleanup"
 [[ ! -e "${work_root}/prodigy-evaluation-${UID}-nametag-prodigy.lock" ]] || fail "evaluation host lock survived cleanup"
+
+# A guest that cannot be created runs nothing and leaves no route behind.
+: > "${event_log}"
+rm -f "${route_state_file}"
+set +e
+env "${base_env[@]}" ROUTE_SCENARIO=default LAUNCHER_RUN_STATUS=1 "${subject}" "${fixture_repo}/build/prodigy" > "${output}" 2>&1
+status=$?
+set -e
+expect 1 'launcher run'
+[[ ! -e "${route_state_file}" ]] || fail "failed guest creation left a route behind"
 
 cp "${instance}" "${instance}.valid"
 jq 'del(.environment.PRODIGY_BPF_AUTHORIZATION)' "${instance}.valid" > "${instance}"
@@ -263,7 +286,7 @@ set +e
 wait "${owner_pid}"
 status=$?
 set -e
-expect 143 'launcher ensure,netstat,route get,route add,route get,netstat,route delete,launcher stop'
+expect 143 'launcher run,launcher verify,netstat,route get,route add,route get,netstat,route delete,launcher destroy'
 [[ ! -e "${route_state_file}" ]] || fail "route owner did not remove its route"
 
 echo "PASS: Darwin route ownership lifecycle"

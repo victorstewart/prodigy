@@ -71,13 +71,15 @@ Source builds and privileged evaluation packaging run in the required Apple Cont
 ```bash
 APPLE_LINUX_DEV_LAUNCHER=/path/to/apple-linux-dev/bin/dev-container
 INSTANCE=/path/to/your-prodigy-instance.json
-"$APPLE_LINUX_DEV_LAUNCHER" exec "$INSTANCE" -- env \
+"$APPLE_LINUX_DEV_LAUNCHER" run "$INSTANCE" -- \
+  "$APPLE_LINUX_DEV_LAUNCHER" exec "$INSTANCE" -- env \
   PRODIGY_DEV_TEST_BOUNDARY=apple-container \
   PRODIGY_DEV_APPLE_CONTAINER_ID="$(jq -r .name "$INSTANCE")" \
   bash
 ```
 
-Inside that shell, navigate to the mounted checkout and run `tools/build-evaluation.sh` and `tools/package-evaluation.sh`. The selected instance must satisfy the Apple Container and guest-only authorization checks enforced by the test launcher; those instance flags never authorize macOS BPF operations.
+The guest is created for that shell and destroyed when it exits; outputs that
+must survive belong on the mounted checkout. Inside that shell, navigate to the mounted checkout and run `tools/build-evaluation.sh` and `tools/package-evaluation.sh`. The selected instance must satisfy the Apple Container and guest-only authorization checks enforced by the test launcher; those instance flags never authorize macOS BPF operations.
 
 ## Privileged test boundary
 

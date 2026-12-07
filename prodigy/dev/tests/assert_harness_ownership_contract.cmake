@@ -181,8 +181,8 @@ foreach(_required IN ITEMS
    "Darwin)"
    "container exec"
    [["${launcher}" exec "${instance}" -- env -C "${guest_repo}"]]
-   [["${launcher}" ensure "${instance}"]]
-   [["${launcher}" stop "${instance}"]]
+   [[exec "${launcher}" run "${instance}" -- "${self}"]]
+   [["${launcher}" verify "${instance}"]]
    [[/usr/bin/sudo /sbin/route -n add -net "${apple_route_prefix}" "${apple_guest_ipv4}" -mtu "${apple_route_mtu}"]]
    [[/usr/bin/sudo /sbin/route -n delete -net "${apple_route_prefix}" "${apple_guest_ipv4}"]]
    "PRODIGY_DEV_TEST_BOUNDARY=apple-container"
@@ -197,13 +197,14 @@ string(FIND "${_launcher_source}" "   Darwin)" _darwin_branch)
 string(FIND "${_launcher_source}" "/usr/bin/sudo /sbin/route -n add -net \"\${apple_route_prefix}\" \"\${apple_guest_ipv4}\" -mtu \"\${apple_route_mtu}\"" _darwin_route_add)
 string(FIND "${_launcher_source}" "/usr/bin/sudo /sbin/route -n delete -net \"\${apple_route_prefix}\" \"\${apple_guest_ipv4}\"" _darwin_route_delete)
 string(FIND "${_launcher_source}" "trap cleanup_apple_container EXIT" _darwin_cleanup_trap)
-string(FIND "${_launcher_source}" "\"\${launcher}\" stop \"\${instance}\"" _darwin_container_stop)
+string(FIND "${_launcher_source}" "exec \"\${launcher}\" run \"\${instance}\"" _darwin_container_run)
 string(FIND "${_launcher_source}" "   Linux)" _linux_branch)
 if(_darwin_branch EQUAL -1 OR _linux_branch EQUAL -1 OR
    _darwin_cleanup_trap EQUAL -1 OR
    _darwin_route_add LESS _darwin_branch OR _darwin_route_add GREATER _linux_branch OR
    _darwin_route_delete LESS _darwin_branch OR _darwin_route_delete GREATER _linux_branch OR
-   _darwin_cleanup_trap GREATER _darwin_route_add OR _darwin_route_delete GREATER _darwin_container_stop)
+   _darwin_cleanup_trap GREATER _darwin_route_add OR
+   _darwin_container_run LESS _darwin_branch OR _darwin_container_run GREATER _darwin_cleanup_trap)
    message(FATAL_ERROR "Apple host route setup and teardown must remain confined to the Darwin launcher branch")
 endif()
 

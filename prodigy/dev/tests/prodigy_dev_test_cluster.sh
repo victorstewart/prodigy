@@ -4,6 +4,8 @@ set -Eeuo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/../../.." && pwd)"
 harness="${script_dir}/prodigy_dev_netns_harness.sh"
+self="${script_dir}/$(basename "${BASH_SOURCE[0]}")"
+original_arguments=("$@")
 
 fail()
 {
@@ -67,6 +69,12 @@ case "$(uname -s)" in
          fail "selected Apple Container instance does not carry standing guest-only BPF authorization"
 
       container_name="$(jq -er .name "${instance}")"
+      # Each use gets a fresh guest: re-enter this launcher under the Apple Linux Dev `run`, which
+      # creates the container, holds its lifecycle lock, and destroys it when this launcher exits,
+      # fails, or is interrupted. Read-only evaluation commands attach to the session's guest.
+      if [[ "${launcher_mode}" != evaluation-command && "${APPLE_LINUX_DEV_CONTAINER:-}" != "${container_name}" ]]; then
+         exec "${launcher}" run "${instance}" -- "${self}" ${original_arguments[@]+"${original_arguments[@]}"}
+      fi
       evaluation_host_lock=
       if [[ "${launcher_mode}" == evaluation-session ]]; then
          evaluation_host_lock="${TMPDIR:-/tmp}/prodigy-evaluation-${UID}-${container_name}.lock"
@@ -74,12 +82,7 @@ case "$(uname -s)" in
          printf '%s\n' "$$" > "${evaluation_host_lock}/pid"
          trap 'rm -f "${evaluation_host_lock}/pid"; rmdir "${evaluation_host_lock}"' EXIT
       fi
-      if [[ "${launcher_mode}" == evaluation-command ]]; then
-         "${launcher}" verify "${instance}"
-      else
-         "${launcher}" ensure "${instance}"
-      fi
-      container_name="$(jq -er .name "${instance}")"
+      "${launcher}" verify "${instance}"
 
       apple_route_owned=0
       guest_evaluation_bundle=
@@ -93,10 +96,6 @@ case "$(uname -s)" in
          fi
          if [[ "${apple_route_owned}" == 1 ]] &&
             ! /usr/bin/sudo /sbin/route -n delete -net "${apple_route_prefix}" "${apple_guest_ipv4}" >/dev/null
-         then
-            [[ "${status}" -ne 0 ]] || status=1
-         fi
-         if ! "${launcher}" stop "${instance}"
          then
             [[ "${status}" -ne 0 ]] || status=1
          fi

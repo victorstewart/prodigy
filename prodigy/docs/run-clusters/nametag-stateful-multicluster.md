@@ -222,8 +222,8 @@ restart processes, copy controller/runtime roots or construct substitute blobs.
 
 On this Mac use only the pinned Arch Linux ARM Apple Container through
 `~/apple-linux-dev/bin/dev-container` and the existing Darwin test launcher.
-Inventory instances, resolve the exact external declaration and lifecycle
-owner, and reuse one compatible guest. Record the approved image/kernel,
+Inventory instances, resolve the exact external declaration, and create one
+fresh guest per run with `dev-container run`, which destroys it afterwards. Record the approved image/kernel,
 instance label, resource envelope, boot ID, host and guest network namespace
 identities and selected guest-owned interfaces before runtime/BPF work. Fail
 closed on ambiguity or host overlap. Never nest a VM or substitute another

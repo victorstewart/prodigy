@@ -31,13 +31,15 @@ The wrapper builds the runtime, tools, and both example versions. It fetches the
 checksum-pinned Depos CMake module if missing; CMake resolves the declared build
 dependencies. It does not install system packages.
 
-On a Mac, select your existing compatible instance and enter its guest:
+On a Mac, select your instance and enter a fresh guest. `run` creates the
+container for this shell and destroys it when the shell exits, so keep anything
+you need on the mounted checkout:
 
 ```bash
 export APPLE_LINUX_DEV_LAUNCHER=/path/to/apple-linux-dev/bin/dev-container
 export PRODIGY_APPLE_CONTAINER_INSTANCE=/path/to/your-prodigy-instance.json
-"$APPLE_LINUX_DEV_LAUNCHER" ensure "$PRODIGY_APPLE_CONTAINER_INSTANCE"
-"$APPLE_LINUX_DEV_LAUNCHER" exec "$PRODIGY_APPLE_CONTAINER_INSTANCE" -- env \
+"$APPLE_LINUX_DEV_LAUNCHER" run "$PRODIGY_APPLE_CONTAINER_INSTANCE" -- \
+  "$APPLE_LINUX_DEV_LAUNCHER" exec "$PRODIGY_APPLE_CONTAINER_INSTANCE" -- env \
   PRODIGY_DEV_TEST_BOUNDARY=apple-container \
   PRODIGY_DEV_APPLE_CONTAINER_ID="$(jq -r .name "$PRODIGY_APPLE_CONTAINER_INSTANCE")" \
   bash

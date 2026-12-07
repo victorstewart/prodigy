@@ -127,8 +127,12 @@ On this Apple machine, all privileged Linux runtime verification must use Apple
 Containers exclusively. Do not use QEMU, TCG, OrbStack, Docker, or a fallback
 virtualization backend. Inventory Apple Containers before launch, stop stale
 duplicates, and keep at most one bounded Prodigy/Nametag Linux container
-running. Reuse that container and its caches; stop it when Linux-only or
-privileged verification finishes.
+running. Containers are disposable: create one only when Linux-only or
+privileged verification needs it, through `dev-container run`, and destroy it
+when that work finishes, fails, or is interrupted. Only the immutable image, the
+pinned kernel, and the size-capped host caches under
+`~/Library/Caches/apple-linux-dev/` persist; keep evidence on host mounts under
+`.run/`, never in the container's own filesystem.
 
 Host-boundary selection belongs to
 `prodigy/dev/tests/prodigy_dev_test_cluster.sh`, outside the Linux-only harness.
@@ -144,11 +148,11 @@ execution with that marker.
 Cleanup follows the same ownership. Mothership must remove the test cluster and
 all provider-created processes, namespaces, links, mounts, cgroups, and storage
 on every harness exit. Keep immutable OCI/qcow2 bases, the pinned kernel,
-host-mounted caches, and still-valid build outputs. Reuse one guest only within
+host-mounted caches, and still-valid build outputs. Use one guest only within
 one serial test batch. After preserving required evidence under `.run/`, the
-Darwin launcher must stop the selected reusable Apple Container even after
-failure or interruption; its pinned image, kernel, caches, and thin per-project
-instance remain available for the next compatible run. A Linux VM's external
+Darwin launcher must destroy the Apple Container it created even after failure
+or interruption; its pinned image, kernel, caches, and per-project instance file
+remain available for the next run. A Linux VM's external
 creator must destroy
 its QEMU process and per-run overlay after the in-guest launcher returns; do not
 make the harness call a hypervisor or power off its containing host. Native
