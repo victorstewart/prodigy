@@ -22,6 +22,31 @@ const (
 	frameAlignment      = 16
 )
 
+// Decoder limits shared by every Prodigy SDK. A frame larger than
+// MaxMessageFrameBytes (the neuron's own control-frame ceiling) is rejected
+// before its body is buffered, and a collection count is rejected before any
+// allocation when it exceeds MaxWireCollectionElements or when the remaining
+// payload is too short to encode that many elements.
+const (
+	MaxMessageFrameBytes      = 256 * 1024 * 1024
+	MaxWireCollectionElements = 16 * 1024
+)
+
+// Smallest wire encoding of one element of each decoded collection.
+const (
+	wireStringMinBytes                = 4  // u32 length
+	wireStringPairMinBytes            = 8  // two strings
+	wireIPAddressMinBytes             = 17 // 16 bytes + bool
+	wireTLSIdentityMinBytes           = 52 // 4 strings, u64, 2 i64, 3 arrays
+	wireAPICredentialMinBytes         = 48 // 3 strings, u64, 3 i64, map
+	wireTLSResumptionKeyEpochMinBytes = 73 // u64, u8, 16, 32, 2 i64
+	wireTLSResumptionSnapshotMinBytes = 16 // u64, string, array
+	wireAdvertisedPortMinBytes        = 10 // u64, u16
+	wireSubscriptionPairingMinBytes   = 42 // 2 u128, u64, u16
+	wireAdvertisementPairingMinBytes  = 40 // 2 u128, u64
+	wireFlagMinBytes                  = 8  // u64
+)
+
 var (
 	containerParametersMagic = [8]byte{'P', 'R', 'D', 'P', 'A', 'R', '0', '1'}
 	credentialBundleMagic    = [8]byte{'P', 'R', 'D', 'B', 'U', 'N', '0', '1'}
@@ -531,6 +556,9 @@ func (hub *NeuronHub) sendFrame(topic ContainerTopic, payload []byte) error {
 	}
 
 	frame := BuildMessageFrame(topic, payload)
+	if frame == nil {
+		return fmt.Errorf("prodigy: frame payload of %d bytes exceeds limit", len(payload))
+	}
 	return writeAll(hub.file, frame)
 }
 
@@ -598,7 +626,7 @@ func DecodeContainerParameters(data []byte) (ContainerParameters, error) {
 		return ContainerParameters{}, err
 	}
 
-	advertiseCount, err := decoder.u32()
+	advertiseCount, err := decoder.collectionCount(wireAdvertisedPortMinBytes)
 	if err != nil {
 		return ContainerParameters{}, err
 	}
@@ -612,7 +640,7 @@ func DecodeContainerParameters(data []byte) (ContainerParameters, error) {
 		}
 	}
 
-	subscriptionCount, err := decoder.u32()
+	subscriptionCount, err := decoder.collectionCount(wireSubscriptionPairingMinBytes)
 	if err != nil {
 		return ContainerParameters{}, err
 	}
@@ -634,7 +662,7 @@ func DecodeContainerParameters(data []byte) (ContainerParameters, error) {
 		params.SubscriptionPairings[index].Activate = true
 	}
 
-	advertisementCount, err := decoder.u32()
+	advertisementCount, err := decoder.collectionCount(wireAdvertisementPairingMinBytes)
 	if err != nil {
 		return ContainerParameters{}, err
 	}
@@ -663,7 +691,7 @@ func DecodeContainerParameters(data []byte) (ContainerParameters, error) {
 		return ContainerParameters{}, err
 	}
 
-	flagCount, err := decoder.u32()
+	flagCount, err := decoder.collectionCount(wireFlagMinBytes)
 	if err != nil {
 		return ContainerParameters{}, err
 	}
@@ -804,7 +832,7 @@ func decodeSubscriptionPairingPayload(payload []byte) (SubscriptionPairing, erro
 }
 
 func decodeCredentialBundleFromDecoder(decoder *byteDecoder) (CredentialBundle, error) {
-	tlsCount, err := decoder.u32()
+	tlsCount, err := decoder.collectionCount(wireTLSIdentityMinBytes)
 	if err != nil {
 		return CredentialBundle{}, err
 	}
@@ -818,7 +846,7 @@ func decodeCredentialBundleFromDecoder(decoder *byteDecoder) (CredentialBundle, 
 		}
 	}
 
-	apiCount, err := decoder.u32()
+	apiCount, err := decoder.collectionCount(wireAPICredentialMinBytes)
 	if err != nil {
 		return CredentialBundle{}, err
 	}
@@ -846,7 +874,7 @@ func decodeCredentialDeltaFromDecoder(decoder *byteDecoder) (CredentialDelta, er
 		return CredentialDelta{}, err
 	}
 
-	updatedTLSCount, err := decoder.u32()
+	updatedTLSCount, err := decoder.collectionCount(wireTLSIdentityMinBytes)
 	if err != nil {
 		return CredentialDelta{}, err
 	}
@@ -861,7 +889,7 @@ func decodeCredentialDeltaFromDecoder(decoder *byteDecoder) (CredentialDelta, er
 		return CredentialDelta{}, err
 	}
 
-	updatedAPICount, err := decoder.u32()
+	updatedAPICount, err := decoder.collectionCount(wireAPICredentialMinBytes)
 	if err != nil {
 		return CredentialDelta{}, err
 	}
@@ -887,7 +915,11 @@ func decodeCredentialDeltaFromDecoder(decoder *byteDecoder) (CredentialDelta, er
 	return delta, nil
 }
 
+// BuildMessageFrame returns nil when the frame would exceed MaxMessageFrameBytes.
 func BuildMessageFrame(topic ContainerTopic, payload []byte) []byte {
+	if len(payload) > MaxMessageFrameBytes-frameHeaderSize {
+		return nil
+	}
 	total := frameHeaderSize + len(payload)
 	padding := (frameAlignment - (total % frameAlignment)) % frameAlignment
 	frame := make([]byte, total+padding)
@@ -928,6 +960,19 @@ func BuildCredentialsRefreshAckPayloadFrame(payload []byte) []byte {
 	return BuildMessageFrame(ContainerTopicCredentialsRefresh, payload)
 }
 
+func validateMessageFrameSize(size uint32) error {
+	if size < frameHeaderSize {
+		return fmt.Errorf("prodigy: invalid frame size %d", size)
+	}
+	if size > MaxMessageFrameBytes {
+		return fmt.Errorf("prodigy: frame size %d exceeds limit %d", size, MaxMessageFrameBytes)
+	}
+	if size%frameAlignment != 0 {
+		return fmt.Errorf("prodigy: frame size %d is not %d-byte aligned", size, frameAlignment)
+	}
+	return nil
+}
+
 func ParseMessageFrame(data []byte) (MessageFrame, error) {
 	if len(data) < frameHeaderSize {
 		return MessageFrame{}, io.ErrUnexpectedEOF
@@ -941,11 +986,8 @@ func ParseMessageFrame(data []byte) (MessageFrame, error) {
 	if headerSize != frameHeaderSize {
 		return MessageFrame{}, fmt.Errorf("prodigy: unexpected header size %d", headerSize)
 	}
-	if size < frameHeaderSize {
-		return MessageFrame{}, fmt.Errorf("prodigy: invalid frame size %d", size)
-	}
-	if size%frameAlignment != 0 {
-		return MessageFrame{}, fmt.Errorf("prodigy: frame size %d is not %d-byte aligned", size, frameAlignment)
+	if err := validateMessageFrameSize(size); err != nil {
+		return MessageFrame{}, err
 	}
 	if int(size) != len(data) {
 		return MessageFrame{}, fmt.Errorf("prodigy: frame size %d does not match buffer length %d", size, len(data))
@@ -995,11 +1037,8 @@ func ReadMessageFrame(reader io.Reader) (MessageFrame, error) {
 	if headerSize != frameHeaderSize {
 		return MessageFrame{}, fmt.Errorf("prodigy: unexpected header size %d", headerSize)
 	}
-	if size < frameHeaderSize {
-		return MessageFrame{}, fmt.Errorf("prodigy: invalid frame size %d", size)
-	}
-	if size%frameAlignment != 0 {
-		return MessageFrame{}, fmt.Errorf("prodigy: frame size %d is not %d-byte aligned", size, frameAlignment)
+	if err := validateMessageFrameSize(size); err != nil {
+		return MessageFrame{}, err
 	}
 
 	bodyLength := int(size) - frameHeaderSize
@@ -1040,11 +1079,8 @@ func tryExtractFrame(data []byte) (MessageFrame, int, error) {
 	if headerSize != frameHeaderSize {
 		return MessageFrame{}, 0, fmt.Errorf("prodigy: unexpected header size %d", headerSize)
 	}
-	if size < frameHeaderSize {
-		return MessageFrame{}, 0, fmt.Errorf("prodigy: invalid frame size %d", size)
-	}
-	if size%frameAlignment != 0 {
-		return MessageFrame{}, 0, fmt.Errorf("prodigy: frame size %d is not %d-byte aligned", size, frameAlignment)
+	if err := validateMessageFrameSize(size); err != nil {
+		return MessageFrame{}, 0, err
 	}
 	if int(size) > len(data) {
 		return MessageFrame{}, 0, nil
@@ -1078,9 +1114,12 @@ func readAllFromFD(fd int) ([]byte, error) {
 		return nil, fmt.Errorf("prodigy: seek fd %d: %w", fd, err)
 	}
 
-	data, err := io.ReadAll(file)
+	data, err := io.ReadAll(io.LimitReader(file, MaxMessageFrameBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("prodigy: read fd %d: %w", fd, err)
+	}
+	if len(data) > MaxMessageFrameBytes {
+		return nil, fmt.Errorf("prodigy: bootstrap payload on fd %d exceeds limit %d", fd, MaxMessageFrameBytes)
 	}
 	return data, nil
 }
@@ -1180,6 +1219,20 @@ func (decoder *byteDecoder) u32() (uint32, error) {
 	return binary.LittleEndian.Uint32(bytes), nil
 }
 
+func (decoder *byteDecoder) collectionCount(minElementBytes int) (uint32, error) {
+	count, err := decoder.u32()
+	if err != nil {
+		return 0, err
+	}
+	if count > MaxWireCollectionElements {
+		return 0, fmt.Errorf("prodigy: collection count %d exceeds limit %d", count, MaxWireCollectionElements)
+	}
+	if int(count) > (len(decoder.data)-decoder.pos)/minElementBytes {
+		return 0, fmt.Errorf("prodigy: collection count %d exceeds remaining payload", count)
+	}
+	return count, nil
+}
+
 func (decoder *byteDecoder) i32() (int32, error) {
 	value, err := decoder.u32()
 	return int32(value), err
@@ -1225,7 +1278,7 @@ func (decoder *byteDecoder) string() (string, error) {
 }
 
 func (decoder *byteDecoder) stringArray() ([]string, error) {
-	count, err := decoder.u32()
+	count, err := decoder.collectionCount(wireStringMinBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -1239,7 +1292,7 @@ func (decoder *byteDecoder) stringArray() ([]string, error) {
 }
 
 func (decoder *byteDecoder) skipStringArray() error {
-	count, err := decoder.u32()
+	count, err := decoder.collectionCount(wireStringMinBytes)
 	if err != nil {
 		return err
 	}
@@ -1281,7 +1334,7 @@ func (decoder *byteDecoder) tlsResumptionKeyEpoch() (TlsResumptionKeyEpoch, erro
 }
 
 func (decoder *byteDecoder) tlsResumptionSnapshots() ([]TlsResumptionSnapshot, error) {
-	count, err := decoder.u32()
+	count, err := decoder.collectionCount(wireTLSResumptionSnapshotMinBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -1294,7 +1347,7 @@ func (decoder *byteDecoder) tlsResumptionSnapshots() ([]TlsResumptionSnapshot, e
 		if snapshot.WormholeName, err = decoder.string(); err != nil {
 			return nil, err
 		}
-		keyCount, err := decoder.u32()
+		keyCount, err := decoder.collectionCount(wireTLSResumptionKeyEpochMinBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -1342,7 +1395,7 @@ func (decoder *byteDecoder) ipPrefix() (IPPrefix, error) {
 }
 
 func (decoder *byteDecoder) ipAddressArray() ([]IPAddress, error) {
-	count, err := decoder.u32()
+	count, err := decoder.collectionCount(wireIPAddressMinBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -1416,7 +1469,7 @@ func (decoder *byteDecoder) apiCredential() (ApiCredential, error) {
 		return ApiCredential{}, err
 	}
 
-	metadataCount, err := decoder.u32()
+	metadataCount, err := decoder.collectionCount(wireStringPairMinBytes)
 	if err != nil {
 		return ApiCredential{}, err
 	}
