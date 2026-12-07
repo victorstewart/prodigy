@@ -2142,6 +2142,12 @@ class ProdigyNeuron : public Neuron {
 
 public:
 
+  // The daemon is the one Neuron that runs as its machine's container runtime.
+  bool ownsMachineRootCgroup(void) const override
+  {
+    return true;
+  }
+
   explicit ProdigyNeuron(ProdigyHostControlNetwork& hostControlNetwork)
       : hostControlNetwork(hostControlNetwork)
   {

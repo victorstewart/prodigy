@@ -300,6 +300,17 @@ public:
   }
   virtual bool ensureHostNetworkingReady(String *failureReport = nullptr) = 0;
 
+  // Seeding /sys/fs/cgroup/containers.slice rewrites the cgroup root of the
+  // machine this process runs on: it enables controllers there and isolates
+  // every CPU except the reserved ones. Only the Prodigy daemon's Neuron owns
+  // its machine's root cgroup. Any other Neuron (a unit fixture, a fuzzer)
+  // would rewrite the cgroup root it happens to run under, which on a bare
+  // host starves every other process, so it fails closed before touching it.
+  virtual bool ownsMachineRootCgroup(void) const
+  {
+    return false;
+  }
+
   virtual void downloadContainer(CoroutineStack *coro, uint64_t deploymentID) = 0;
 
   virtual void queueContainerKillAck(uint128_t containerUUID)

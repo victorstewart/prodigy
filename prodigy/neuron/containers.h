@@ -12133,6 +12133,14 @@ public:
       }
       return false;
     }
+    if (thisNeuron->ownsMachineRootCgroup() == false)
+    {
+      if (failureReport)
+      {
+        failureReport->assign("root cgroup initialization requires the Prodigy daemon's Neuron"_ctv);
+      }
+      return false;
+    }
     if (seed_root_cgroupv2_subtree_controllers(failureReport) == false)
     {
       return false;

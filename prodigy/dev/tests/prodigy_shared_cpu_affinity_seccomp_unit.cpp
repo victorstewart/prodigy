@@ -13,7 +13,11 @@ static_assert(std::is_same_v<
 #include <cstring>
 #include <pthread.h>
 #include <sched.h>
+#include <linux/magic.h>
 #include <sys/capability.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/ptrace.h>
 #include <sys/prctl.h>
@@ -33,7 +37,8 @@ public:
     }
     else
     {
-      basics_log("FAIL: %s\n", name);
+      // basics_log compiles out without BASICS_DEBUG; a failure must always name itself.
+      std::fprintf(stderr, "FAIL: %s\n", name);
       failed += 1;
     }
   }
@@ -654,6 +659,56 @@ static int runGatewayForwardingNamespaceProbe()
   return rejectedSafely ? 0 : 31;
 }
 
+class RootCgroupProbeNeuron final : public NeuronBase {
+public:
+  void pushContainer(Container *) override {}
+  void popContainer(Container *) override {}
+  bool ensureHostNetworkingReady(String *) override { return false; }
+  void downloadContainer(CoroutineStack *, uint64_t) override {}
+};
+
+// A fixture Neuron reaching container launch must not seed the cgroup root it
+// runs under: on a bare host that isolates every non-reserved CPU and starves
+// the machine. The child overlays /sys/fs/cgroup with a private tmpfs in its
+// own mount namespace first, so a regressed guard writes only into the tmpfs.
+static int runNonDaemonNeuronRootCgroupProbe()
+{
+  if (unshare(CLONE_NEWNS) != 0) return 40;
+  if (mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) return 41;
+  if (mount("prodigy-root-cgroup-probe", "/sys/fs/cgroup", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+            "size=64k,mode=0755") != 0) return 42;
+  struct statfs overlay = {};
+  if (statfs("/sys/fs/cgroup", &overlay) != 0 || overlay.f_type != TMPFS_MAGIC) return 43;
+  // Give a regressed seed a writable controller file so its first write
+  // lands, and its containers.slice mkdir is observable.
+  const int subtree = open("/sys/fs/cgroup/cgroup.subtree_control", O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+  if (subtree < 0) return 44;
+  close(subtree);
+
+  RootCgroupProbeNeuron neuron = {};
+  neuron.uuid = uint128_t(0x5eed);
+  neuron.lcoreCount = 4;
+  thisNeuron = &neuron;
+  String failure = {};
+  const bool seeded = ContainerManager::ensureRootCgroupReady(&failure);
+  thisNeuron = nullptr;
+
+  struct stat observed = {};
+  const bool sliceCreated = stat("/sys/fs/cgroup/containers.slice", &observed) == 0;
+  const bool controllersWritten = stat("/sys/fs/cgroup/cgroup.subtree_control", &observed) == 0 && observed.st_size != 0;
+  if (seeded || sliceCreated || controllersWritten) return 1;
+  return failure == "root cgroup initialization requires the Prodigy daemon's Neuron"_ctv ? 0 : 2;
+}
+
+static bool nonDaemonNeuronRootCgroupProbe()
+{
+  const pid_t child = fork();
+  if (child < 0) return false;
+  if (child == 0) _exit(runNonDaemonNeuronRootCgroupProbe());
+  int status = 0;
+  return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 static bool gatewayForwardingNamespaceProbe()
 {
   const pid_t child = fork();
@@ -766,6 +821,8 @@ int main(int argc, char **argv)
   suite.expect(
       missingRootContainer == nullptr && missingRootFailure.size() > 0,
       "container_creation_requires_ready_root_cgroup");
+  suite.expect(nonDaemonNeuronRootCgroupProbe(),
+               "root_cgroup_seed_refuses_non_daemon_neuron_without_touching_cgroup_root");
 
   Container missingCgroup = {};
   String missingCgroupFailure = {};
