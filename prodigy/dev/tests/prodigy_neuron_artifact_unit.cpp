@@ -211,6 +211,8 @@ public:
   using Neuron::WorkerExecFault;
   using Neuron::parseWorkerExecFaultDescriptor;
   using Neuron::takeWorkerExecFaultDescriptor;
+  using Neuron::postExecDigestFaultDescriptorActive;
+  using Neuron::readPostExecDigestFaultDescriptor;
 
   bool recordWorkerCarrierRetirementForTest(const ProdigyWorkerBundleTransitionBinding& binding,
                                             uint64_t sequence, bool resumedSource)
@@ -2424,6 +2426,52 @@ static void testWorkerExecCarrier(TestSuite& suite)
                        TestNeuron::WorkerExecFault::none && ::access(faultPath, F_OK) != 0,
                "worker_exec_fault_descriptor_is_one_shot");
   if (faultFD >= 0) ::unlink(faultPath);
+
+}
+
+static void testPostExecDigestFault(TestSuite& suite)
+{
+  // Post-exec bundle digest mismatch: active only for this cluster and
+  // machine while it runs the named target, and never consumed by a read.
+  const String sourceBundle = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
+  const String targetBundle = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv;
+  const String digestFault = "v1|post-exec-digest-mismatch|0x7123|2|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"_ctv;
+  String reported;
+  suite.expect(TestNeuron::postExecDigestFaultDescriptorActive(digestFault, 0x7123, 2, targetBundle, reported) &&
+                   reported == sourceBundle,
+               "post_exec_digest_fault_reports_source_digest_while_running_target");
+  suite.expect(!TestNeuron::postExecDigestFaultDescriptorActive(digestFault, 0x7123, 2, sourceBundle, reported) &&
+                   reported.empty(),
+               "post_exec_digest_fault_is_inert_before_the_machine_runs_the_target");
+  suite.expect(!TestNeuron::postExecDigestFaultDescriptorActive(digestFault, 0x7123, 3, targetBundle, reported) &&
+                   !TestNeuron::postExecDigestFaultDescriptorActive(digestFault, 0x7124, 2, targetBundle, reported),
+               "post_exec_digest_fault_binds_exact_cluster_and_machine");
+  suite.expect(!TestNeuron::postExecDigestFaultDescriptorActive(
+                   "v1|post-exec-digest-mismatch|0x7123|2|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"_ctv,
+                   0x7123, 2, targetBundle, reported) &&
+                   !TestNeuron::postExecDigestFaultDescriptorActive(
+                       "v1|late-revocation|0x7123|2|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"_ctv,
+                       0x7123, 2, targetBundle, reported) &&
+                   !TestNeuron::postExecDigestFaultDescriptorActive(
+                       "v1|post-exec-digest-mismatch|0x7123|2|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv,
+                       0x7123, 2, targetBundle, reported) &&
+                   !TestNeuron::postExecDigestFaultDescriptorActive(
+                       "v1|post-exec-digest-mismatch|0x7123|2|aaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"_ctv,
+                       0x7123, 2, targetBundle, reported),
+               "post_exec_digest_fault_rejects_malformed_or_degenerate_descriptors");
+  char digestFaultPath[] = "/tmp/prodigy-post-exec-digest-fault.XXXXXX";
+  const int digestFaultFD = ::mkstemp(digestFaultPath);
+  const bool digestFaultPrepared = digestFaultFD >= 0 && ::fchmod(digestFaultFD, 0600) == 0 &&
+      ::write(digestFaultFD, digestFault.data(), digestFault.size()) == ssize_t(digestFault.size()) &&
+      ::close(digestFaultFD) == 0;
+  String firstRead, secondRead;
+  suite.expect(digestFaultPrepared && TestNeuron::readPostExecDigestFaultDescriptor(digestFaultPath, firstRead) &&
+                   TestNeuron::readPostExecDigestFaultDescriptor(digestFaultPath, secondRead) &&
+                   firstRead == digestFault && secondRead == digestFault && ::access(digestFaultPath, F_OK) == 0,
+               "post_exec_digest_fault_persists_until_mothership_clears_it");
+  if (digestFaultFD >= 0) ::unlink(digestFaultPath);
+  suite.expect(!TestNeuron::readPostExecDigestFaultDescriptor(digestFaultPath, firstRead) && firstRead.empty(),
+               "post_exec_digest_fault_cleared_descriptor_is_inactive");
 }
 
 int main()
@@ -2434,6 +2482,13 @@ int main()
     TestSuite suite = {};
     testWorkerExecCarrier(suite);
     std::fprintf(stderr, "WORKER_EXEC_CARRIER failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "post-exec-digest-fault") == 0)
+  {
+    TestSuite suite = {};
+    testPostExecDigestFault(suite);
+    std::fprintf(stderr, "POST_EXEC_DIGEST_FAULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY");

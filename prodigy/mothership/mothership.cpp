@@ -6732,6 +6732,31 @@ static bool mothershipFaultVirtualDatacenterProvider(
   return mothershipRunVirtualDatacenterProvider(std::move(arguments), failure);
 }
 
+// Arms a bounded post-exec bundle digest mismatch on the named machines,
+// holds it for durationMs, then clears it. Only the provider writes or
+// removes the descriptors; a cleared Neuron re-registers on its own.
+static bool mothershipPostExecDigestFaultVirtualDatacenterProvider(
+    const MothershipProdigyCluster& cluster,
+    const String& machineIndices,
+    const String& sourceBundleSHA256,
+    const String& targetBundleSHA256,
+    uint32_t durationMs,
+    String *failure = nullptr)
+{
+  Vector<String> arguments = {};
+  arguments.emplace_back("--post-exec-digest-fault"_ctv);
+  arguments.push_back(cluster.test.workspaceRoot);
+  arguments.push_back(machineIndices);
+  arguments.emplace_back();
+  arguments.back().assignItoh(cluster.clusterUUID);
+  arguments.push_back(sourceBundleSHA256);
+  arguments.push_back(targetBundleSHA256);
+  arguments.emplace_back();
+  arguments.back().assignItoa(durationMs);
+  return mothershipRunVirtualDatacenterProvider(std::move(arguments), nullptr, failure, 64 * 1024,
+                                                uint64_t(durationMs) + 30'000);
+}
+
 static bool mothershipConfigureVirtualDatacenterPublicIngressSource(
     const MothershipProdigyClusterTestConfig& previous, const MothershipProdigyClusterTestConfig& selected,
     String& receipt, String& failure, int lifecycleLock, bool inverse)
@@ -18306,7 +18331,7 @@ REMOTE_RUNTIME
   {
     if (argc != 7)
     {
-      basics_log("wrong number of arguments. ex: faultTestCluster [name|clusterUUID] [link|crash|flap] [machine indices csv] [durationMs] [cycles] [downMs] [upMs]\n");
+      basics_log("wrong number of arguments. ex: faultTestCluster [name|clusterUUID] [link|crash|flap|digest] [machine indices csv] [durationMs] [cycles] [downMs] [upMs]\n");
       exit(EXIT_FAILURE);
     }
 
@@ -18328,17 +18353,40 @@ REMOTE_RUNTIME
     uint64_t cycles = 0;
     uint64_t downMs = 0;
     uint64_t upMs = 0;
-    bool validMode = mode.equals("link"_ctv) || mode.equals("crash"_ctv) || mode.equals("flap"_ctv);
+    bool validMode = mode.equals("link"_ctv) || mode.equals("crash"_ctv) || mode.equals("flap"_ctv) ||
+        mode.equals("digest"_ctv);
     if (validMode == false || mothershipTestMachineIndicesValid(machineIndices, cluster.test.machineCount) == false ||
         mothershipParseUnsignedArgument(argv[3], 3'600'000, durationMs) == false ||
         mothershipParseUnsignedArgument(argv[4], 1'000, cycles) == false ||
         mothershipParseUnsignedArgument(argv[5], 3'600'000, downMs) == false ||
         mothershipParseUnsignedArgument(argv[6], 3'600'000, upMs) == false ||
         (mode.equals("flap"_ctv) && (cycles == 0 || downMs == 0 || upMs == 0)) ||
-        (mode.equals("flap"_ctv) == false && cycles != 0))
+        (mode.equals("flap"_ctv) == false && cycles != 0) ||
+        (mode.equals("digest"_ctv) && (durationMs == 0 || downMs != 0 || upMs != 0)))
     {
       basics_log("faultTestCluster success=0 identity=%s failure=invalid fault specification\n", identity.c_str());
       exit(EXIT_FAILURE);
+    }
+    // A post-exec bundle digest mismatch binds the operation Mothership
+    // dispatched last: a machine reports the source digest only while it
+    // runs that operation's target and the fault is armed.
+    String digestSource = {}, digestTarget = {};
+    if (mode.equals("digest"_ctv))
+    {
+      String updates = {};
+      Vector<String> lines = {};
+      if (readUpgradeQualificationJournal(cluster, "update", updates)) prodigyUpgradeQualificationSplitLines(updates, lines);
+      if (!lines.empty() && prodigyUpgradeQualificationJournalRecord(lines.back(), "update"))
+      {
+        (void)prodigyUpgradeQualificationJournalField(lines.back(), "sourceBundleSHA256", digestSource);
+        (void)prodigyUpgradeQualificationJournalField(lines.back(), "targetBundleSHA256", digestTarget);
+      }
+      if (!prodigyIsSHA256HexDigest(digestSource) || !prodigyIsSHA256HexDigest(digestTarget) || digestSource == digestTarget)
+      {
+        basics_log("faultTestCluster success=0 identity=%s failure=digest fault requires a dispatched updateProdigy operation\n",
+                   identity.c_str());
+        exit(EXIT_FAILURE);
+      }
     }
 
     // The scoped registry read is closed before provider execution. Test
@@ -18348,7 +18396,11 @@ REMOTE_RUNTIME
                 identity.c_str(), mode.c_str(), machineIndices.c_str());
     std::fflush(stdout);
     const int64_t faultStartedMs = upgradeQualificationRealtimeMs();
-    const bool faulted = mothershipFaultVirtualDatacenterProvider(cluster, mode, machineIndices, uint32_t(durationMs), uint32_t(cycles), uint32_t(downMs), uint32_t(upMs), &failure);
+    const bool faulted = mode.equals("digest"_ctv)
+        ? mothershipPostExecDigestFaultVirtualDatacenterProvider(cluster, machineIndices, digestSource, digestTarget,
+                                                                 uint32_t(durationMs), &failure)
+        : mothershipFaultVirtualDatacenterProvider(cluster, mode, machineIndices, uint32_t(durationMs), uint32_t(cycles),
+                                                   uint32_t(downMs), uint32_t(upMs), &failure);
     {
       // Record even a failed fault: the outage window is excused only for the
       // machines named here and only while the provider owned the fault.

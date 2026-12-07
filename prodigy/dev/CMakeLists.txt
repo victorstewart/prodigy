@@ -2364,6 +2364,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_neuron_artifact_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_neuron_artifact_unit)
    add_test(NAME prodigy_container_artifact_verification_async
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=container-artifact-verification-async $<TARGET_FILE:prodigy_neuron_artifact_unit>)
+   add_test(NAME prodigy_post_exec_digest_fault
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=post-exec-digest-fault $<TARGET_FILE:prodigy_neuron_artifact_unit>)
    add_executable(prodigy_container_memory_limit_unit tests/prodigy_container_memory_limit_unit.cpp)
    target_include_directories(prodigy_container_memory_limit_unit PRIVATE "${PRODIGY_ROOT}")
    add_test(NAME prodigy_container_memory_limit_unit COMMAND prodigy_container_memory_limit_unit)

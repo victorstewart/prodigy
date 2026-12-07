@@ -833,6 +833,112 @@ protected:
     return takeWorkerExecFaultDescriptor(path, controlTransportCredentials.self.clusterUUID, uuid,
                                          uint32_t(machineIndex), validatedWorkerBundleTransition);
   }
+  // Disposable-VDC fault only; production never sets its path. The provider
+  // arms one exact descriptor naming this cluster, machine index and the
+  // source/target bundles. While it stays armed and this process runs the
+  // target, registration reports the source digest, so the master observes a
+  // post-exec bundle digest mismatch. The descriptor is never consumed here:
+  // only Mothership clears it, after which this Neuron drops its control
+  // stream so its next registration is fresh and reports the real digest.
+  static bool postExecDigestFaultDescriptorActive(const String& value, uint128_t expectedCluster,
+                                                  uint32_t expectedMachineIndex, const String& installedDigest,
+                                                  String& reportedDigest)
+  {
+    reportedDigest.clear();
+    std::array<String, 6> fields = {};
+    const std::string_view descriptor(reinterpret_cast<const char *>(value.data()), value.size());
+    size_t begin = 0;
+    for (size_t index = 0; index < fields.size(); ++index)
+    {
+      const size_t end = descriptor.find('|', begin);
+      if (index + 1 == fields.size())
+      {
+        if (end != std::string_view::npos || begin >= descriptor.size() || descriptor.back() != '\n') return false;
+        fields[index].assign(descriptor.data() + begin, descriptor.size() - begin - 1);
+      }
+      else
+      {
+        if (end == std::string_view::npos) return false;
+        fields[index].assign(descriptor.data() + begin, end - begin);
+        begin = end + 1;
+      }
+    }
+    uint64_t machineIndex = 0;
+    if (fields[3].empty()) return false;
+    for (const char byte : fields[3])
+    {
+      if (byte < '0' || byte > '9' || machineIndex > (UINT32_MAX - uint64_t(byte - '0')) / 10) return false;
+      machineIndex = machineIndex * 10 + uint64_t(byte - '0');
+    }
+    if (fields[0] != "v1"_ctv || fields[1] != "post-exec-digest-mismatch"_ctv || expectedCluster == 0 ||
+        String::numberFromHexString<uint128_t>(fields[2]) != expectedCluster || machineIndex == 0 ||
+        machineIndex != expectedMachineIndex || !prodigyIsSHA256HexDigest(fields[4]) ||
+        !prodigyIsSHA256HexDigest(fields[5]) || fields[4] == fields[5] || installedDigest != fields[5])
+      return false;
+    reportedDigest = fields[4];
+    return true;
+  }
+
+  static bool readPostExecDigestFaultDescriptor(const char *path, String& descriptor)
+  {
+    descriptor.clear();
+    int fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat state = {};
+    char bytes[512];
+    ssize_t count = ::read(fd, bytes, sizeof(bytes));
+    const bool readable = ::fstat(fd, &state) == 0 && S_ISREG(state.st_mode) && state.st_nlink == 1 &&
+        state.st_size > 0 && state.st_size < off_t(sizeof(bytes)) && count == state.st_size;
+    if (readable) descriptor.append(bytes, size_t(count));
+    ::close(fd);
+    return readable;
+  }
+
+  bool postExecDigestFaultActive(String& reportedDigest) const
+  {
+    reportedDigest.clear();
+    const char *path = std::getenv("PRODIGY_VDC_POST_EXEC_DIGEST_FAULT_PATH");
+    const char *indexText = std::getenv("PRODIGY_VDC_MACHINE_INDEX");
+    if (!path || !indexText || !installedBundleDigestReady || !controlTransportCredentials.enabled) return false;
+    uint64_t machineIndex = 0;
+    for (const char *cursor = indexText; *cursor; ++cursor)
+    {
+      if (*cursor < '0' || *cursor > '9' || machineIndex > (UINT32_MAX - uint64_t(*cursor - '0')) / 10) return false;
+      machineIndex = machineIndex * 10 + uint64_t(*cursor - '0');
+    }
+    String descriptor;
+    return machineIndex != 0 && readPostExecDigestFaultDescriptor(path, descriptor) &&
+        postExecDigestFaultDescriptorActive(descriptor, controlTransportCredentials.self.clusterUUID,
+                                            uint32_t(machineIndex), installedBundleDigest, reportedDigest);
+  }
+
+  TimeoutPacket postExecDigestFaultTick;
+  bool postExecDigestFaultTickQueued = false;
+  bool postExecDigestFaultReported = false;
+
+  void schedulePostExecDigestFaultTick()
+  {
+    if (postExecDigestFaultTickQueued) return;
+    postExecDigestFaultTick.clear(); postExecDigestFaultTick.originator = this;
+    postExecDigestFaultTick.setTimeoutMs(250); postExecDigestFaultTickQueued = true;
+    Ring::queueTimeout(&postExecDigestFaultTick);
+  }
+
+  void servicePostExecDigestFaultTick()
+  {
+    if (!postExecDigestFaultReported) return;
+    String reported;
+    if (postExecDigestFaultActive(reported))
+    {
+      schedulePostExecDigestFaultTick();
+      return;
+    }
+    // Cleared by Mothership: the master still holds the mismatched
+    // registration, so present a fresh one on a new control stream.
+    postExecDigestFaultReported = false;
+    if (brain != nullptr) queueCloseIfActive(brain);
+  }
+
   bytell_hash_map<uint128_t, Vector<String>> pendingAdvertisementPairings;
   bytell_hash_map<uint128_t, Vector<String>> pendingSubscriptionPairings;
   bytell_hash_map<uint128_t, Vector<String>> pendingCredentialRefreshes;
@@ -2416,9 +2522,16 @@ protected:
   {
     // The master uses this attestation together with the following stateUpload
     // before it advances the next worker.
+    String faultDigest;
+    if (postExecDigestFaultActive(faultDigest))
+    {
+      postExecDigestFaultReported = true;
+      schedulePostExecDigestFaultTick();
+    }
+    const String& reportedDigest = faultDigest.empty() ? installedBundleDigest : faultDigest;
     if (controlTransportCredentials.enabled)
       Message::construct(outbound, NeuronTopic::registration, bootTimeMs, kernel, osID, osVersionID,
-                         haveFragments(), installedBundleDigest, uint8_t(1), uint8_t(3), uint8_t(1), uint8_t(1), uint8_t(3));
+                         haveFragments(), reportedDigest, uint8_t(1), uint8_t(3), uint8_t(1), uint8_t(1), uint8_t(3));
     else
       Message::construct(outbound, NeuronTopic::registration, bootTimeMs, kernel, osID, osVersionID,
                          haveFragments(), installedBundleDigest);
@@ -14984,6 +15097,13 @@ public:
     {
       inventoryRetryTickQueued = false;
       if (result != -ECANCELED) pendingContainerInventorySettled();
+      return;
+    }
+
+    if (packet == &postExecDigestFaultTick)
+    {
+      postExecDigestFaultTickQueued = false;
+      if (result != -ECANCELED) servicePostExecDigestFaultTick();
       return;
     }
 

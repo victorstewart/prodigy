@@ -75,6 +75,7 @@ run_machine()
       "PRODIGY_VDC_MACHINE_BPFFS=${machine_bpffs}"
       "PRODIGY_VDC_MACHINE_INDEX=${machine_index}"
       "PRODIGY_VDC_WORKER_EXEC_FAULT_PATH=/mnt/prodigy-vdc-workspace/worker-exec-fault-${machine_index}"
+      "PRODIGY_VDC_POST_EXEC_DIGEST_FAULT_PATH=/mnt/prodigy-vdc-workspace/post-exec-digest-fault-${machine_index}"
    )
    if [[ "${PRODIGY_DEV_CANCEL_TEST_DIR:-}" == "/mnt/prodigy-vdc-workspace/cancel-deployment-test" ]]
    then
@@ -843,6 +844,56 @@ arm_worker_exec_fault()
    ln "${temporary}" "${marker}" 2>/dev/null || { rm -f -- "${temporary}"; return 1; }
    rm -f -- "${temporary}"
    printf 'worker-exec-fault armed=1 machine=%s mode=%s operation=%s source=%s target=%s\n' "${index}" "${mode}" "${operation_uuid}" "${source_sha}" "${target_sha}"
+}
+
+# A bounded post-exec bundle digest mismatch.  While a machine's descriptor is
+# armed and that machine runs the named target, its Neuron registers with the
+# source digest.  The provider removes every descriptor it armed when the
+# duration ends or the operation fails; a cleared Neuron re-registers itself.
+post_exec_digest_fault_armed=()
+post_exec_digest_fault_clear()
+{
+   local marker=""
+   for marker in "${post_exec_digest_fault_armed[@]}"
+   do
+      rm -f -- "${marker}"
+   done
+   post_exec_digest_fault_armed=()
+}
+
+post_exec_digest_fault()
+{
+   [[ "$#" -eq 6 && "${EUID}" -eq 0 ]] || return 2
+   local workspace="$1" indices="$2" cluster_uuid="$3" source_sha="$4" target_sha="$5" duration_ms="$6"
+   valid_workspace "${workspace}" || return 2
+   [[ "${cluster_uuid}" =~ ^0x[0-9a-f]+$ && "${source_sha}" =~ ^[0-9a-f]{64}$ && "${target_sha}" =~ ^[0-9a-f]{64}$ &&
+      "${source_sha}" != "${target_sha}" && "${duration_ms}" =~ ^[1-9][0-9]*$ && "${duration_ms}" -le 3600000 ]] || return 2
+   local runtime_path="${workspace}/virtual-datacenter.runtime" provider_pid=""
+   [[ -r "${workspace}/virtual-datacenter.pid" && -r "${runtime_path}" ]] || return 1
+   provider_pid="$(<"${workspace}/virtual-datacenter.pid")"
+   provider_process "${provider_pid}" "${workspace}" || return 1
+   local -a machine_pids=() parsed=()
+   mapfile -t machine_pids < "${runtime_path}"
+   validate_machine_indices "${indices}" "${#machine_pids[@]}" || return 2
+   IFS=, read -r -a parsed <<< "${indices}"
+   trap 'post_exec_digest_fault_clear; exit 1' INT TERM
+   local index="" marker="" temporary=""
+   for index in "${parsed[@]}"
+   do
+      marker="${workspace}/post-exec-digest-fault-${index}"
+      temporary="${marker}.$$.tmp"
+      (umask 077; printf 'v1|post-exec-digest-mismatch|%s|%s|%s|%s\n' "${cluster_uuid}" "${index}" "${source_sha}" "${target_sha}" > "${temporary}") ||
+         { rm -f -- "${temporary}"; post_exec_digest_fault_clear; return 1; }
+      # No clobber: an already armed or stale descriptor is a hard failure.
+      ln "${temporary}" "${marker}" 2>/dev/null || { rm -f -- "${temporary}"; post_exec_digest_fault_clear; return 1; }
+      rm -f -- "${temporary}"
+      post_exec_digest_fault_armed+=("${marker}")
+   done
+   printf 'post-exec-digest-fault armed=1 machines=%s source=%s target=%s\n' "${indices}" "${source_sha}" "${target_sha}"
+   sleep "$((duration_ms / 1000)).$(printf '%03d' "$((duration_ms % 1000))")"
+   post_exec_digest_fault_clear
+   trap - INT TERM
+   printf 'post-exec-digest-fault cleared=1 machines=%s\n' "${indices}"
 }
 
 # One or two selected fake-public listeners keep their peer addresses in both
@@ -5213,6 +5264,11 @@ case "${1:-}" in
    --arm-worker-exec-fault)
       shift
       arm_worker_exec_fault "$@"
+      exit
+      ;;
+   --post-exec-digest-fault)
+      shift
+      post_exec_digest_fault "$@"
       exit
       ;;
    --configure-public-ingress-source)
