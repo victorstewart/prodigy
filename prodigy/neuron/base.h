@@ -84,6 +84,33 @@ public:
 
   bytell_hash_map<uint128_t, Container *> quarantinedContainerNetworks;
   bytell_hash_map<pid_t, Container *> containerByPid;
+
+  // A container keeps one PID entry at a time. Restarts replace the process,
+  // so any entry still naming this container for another PID is stale: once
+  // the container is freed, a reused PID would dereference freed memory.
+  void forgetContainerProcessIDs(const Container *container)
+  {
+    for (auto it = containerByPid.begin(); it != containerByPid.end();)
+    {
+      if (it->second == container)
+      {
+        it = containerByPid.erase(it);
+      }
+      else
+      {
+        ++it;
+      }
+    }
+  }
+
+  void bindContainerProcessID(Container *container, pid_t pid)
+  {
+    forgetContainerProcessIDs(container);
+    if (pid > 0)
+    {
+      containerByPid.insert_or_assign(pid, container);
+    }
+  }
   bytell_hash_set<uint128_t> statefulCrashed; // waiting on word from the brain what to do with the data
 
   EthDevice eth;

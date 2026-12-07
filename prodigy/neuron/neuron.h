@@ -3305,7 +3305,7 @@ protected:
                        (unsigned long long)container->plan.uuid);
             if (container->pid > 0)
             {
-              kill(container->pid, SIGKILL);
+              ContainerManager::signalLiveContainerProcess(container, SIGKILL);
             }
             continue;
           }
@@ -3367,7 +3367,7 @@ protected:
                        (unsigned long long)container->plan.uuid);
             if (container->pid > 0)
             {
-              kill(container->pid, SIGKILL);
+              ContainerManager::signalLiveContainerProcess(container, SIGKILL);
             }
             continue;
           }
@@ -7688,13 +7688,13 @@ public:
       {
         termination.kind = TaskTerminationKind::exited;
         termination.exitCode = infop.si_status;
-        termination.summary.snprintf<"exited with code {}"_ctv>(termination.exitCode);
+        termination.summary.snprintf<"exited with code {itoa}"_ctv>(termination.exitCode);
       }
       else
       {
         termination.kind = TaskTerminationKind::signaled;
         termination.signal = ContainerManager::terminalSignalForFailedContainer(infop);
-        termination.summary.snprintf<"terminated by signal {}"_ctv>(termination.signal);
+        termination.summary.snprintf<"terminated by signal {itoa}"_ctv>(termination.signal);
       }
 
       (void)noteTaskAttemptTerminal(container->plan, termination);
@@ -10014,10 +10014,7 @@ protected:
     container->killedOnPurpose = true;
     container->pendingKillAckToBrain = true;
     containers.insert_or_assign(containerUUID, container);
-    if (container->pid > 0)
-    {
-      containerByPid.insert_or_assign(container->pid, container);
-    }
+    bindContainerProcessID(container, container->pid);
     RingDispatcher::installMultiplexee(container, this);
 
     if (container->pid > 0)
@@ -11786,7 +11783,7 @@ public:
                            (unsigned long long)containerUUID);
                 if (container->pid > 0)
                 {
-                  kill(container->pid, SIGKILL);
+                  ContainerManager::signalLiveContainerProcess(container, SIGKILL);
                 }
                 break;
               }
@@ -11895,7 +11892,7 @@ public:
                            (unsigned long long)containerUUID);
                 if (container->pid > 0)
                 {
-                  kill(container->pid, SIGKILL);
+                  ContainerManager::signalLiveContainerProcess(container, SIGKILL);
                 }
                 break;
               }
@@ -13187,7 +13184,7 @@ public:
           {
             Container *container = it->second;
             container->killSwitch = nullptr;
-            kill(container->pid, SIGKILL);
+            ContainerManager::signalLiveContainerProcess(container, SIGKILL);
           }
 
           delete packet;
@@ -13244,7 +13241,7 @@ public:
   void pushContainer(Container *container) override
   {
     containers.insert_or_assign(container->plan.uuid, container);
-    containerByPid.insert_or_assign(container->pid, container);
+    bindContainerProcessID(container, container->pid);
     RingDispatcher::installMultiplexee(container, this);
     syncTrackedContainerPeerWhiteholeBindings();
 
@@ -13345,7 +13342,7 @@ public:
     }
     clearPrivateCousinAdmissionsForContainer(container->plan.uuid);
     containers.erase(container->plan.uuid);
-    containerByPid.erase(container->pid);
+    forgetContainerProcessIDs(container);
     pendingAdvertisementPairings.erase(container->plan.uuid);
     pendingSubscriptionPairings.erase(container->plan.uuid);
     pendingCredentialRefreshes.erase(container->plan.uuid);

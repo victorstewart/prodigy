@@ -19,6 +19,11 @@
 #include <cstring>
 #include <string>
 #include <sys/un.h>
+#include <unistd.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 
 class TestSuite {
 public:
@@ -1147,10 +1152,133 @@ static void testRetainedNonChildPidfdLiveness(TestSuite& suite)
   }
 }
 
+static void testIsolatedCoreDefragOwnerIgnoresSharedAndRequester(TestSuite& suite)
+{
+  // Defragmentation moves the owner of an occupied core. A shared-CPU
+  // container's lcores[] is never assigned, and the requester may hold a
+  // partial probe; neither may be mistaken for the owner and moved.
+  Container isolated = {};
+  isolated.plan.uuid = 0x7a5d0001;
+  isolated.plan.config.nLogicalCores = 2;
+  isolated.lcores[0] = 4;
+  isolated.lcores[1] = 5;
+
+  Container shared = {};
+  shared.plan.uuid = 0x7a5d0002;
+  shared.plan.config.nLogicalCores = 1;
+  shared.plan.config.cpuMode = ApplicationCPUMode::shared;
+  shared.lcores[0] = 6;
+
+  Container requester = {};
+  requester.plan.uuid = 0x7a5d0003;
+  requester.plan.config.nLogicalCores = 3;
+  requester.lcores[0] = 7;
+
+  bytell_hash_map<uint128_t, Container *> containers;
+  containers.insert_or_assign(isolated.plan.uuid, &isolated);
+  containers.insert_or_assign(shared.plan.uuid, &shared);
+  containers.insert_or_assign(requester.plan.uuid, &requester);
+
+  suite.expect(prodigyIsolatedCoreSpanOwnerAt(containers, 4, &requester) == &isolated,
+               "isolated_core_defrag_finds_isolated_span_owner");
+  suite.expect(prodigyIsolatedCoreSpanOwnerAt(containers, 6, &requester) == nullptr,
+               "isolated_core_defrag_ignores_shared_cpu_container");
+  suite.expect(prodigyIsolatedCoreSpanOwnerAt(containers, 7, &requester) == nullptr,
+               "isolated_core_defrag_ignores_requester_probe");
+  Container fresh = {};
+  suite.expect(fresh.lcores[0] == 0 && fresh.lcores[255] == 0, "container_lcores_start_zeroed");
+}
+
+static void testContainerProcessIdentityTracking(TestSuite& suite)
+{
+  // A restart replaces the process. The old PID entry must not survive, or a
+  // reused PID would dereference the container after it is freed.
+  TestNeuronControlRuntime runtime = {};
+  Container container = {};
+  Container other = {};
+  runtime.bindContainerProcessID(&container, 4101);
+  runtime.bindContainerProcessID(&other, 4201);
+  runtime.bindContainerProcessID(&container, 4102);
+  auto ownerOf = [&](pid_t pid) -> Container * {
+    auto it = runtime.containerByPid.find(pid);
+    return it == runtime.containerByPid.end() ? nullptr : it->second;
+  };
+  suite.expect(runtime.containerByPid.contains(4101) == false && ownerOf(4102) == &container && ownerOf(4201) == &other,
+               "neuron_container_pid_rebind_drops_previous_process");
+  runtime.bindContainerProcessID(&container, -1);
+  suite.expect(runtime.containerByPid.contains(4102) == false && runtime.containerByPid.size() == 1,
+               "neuron_container_pid_reset_drops_entry");
+  runtime.forgetContainerProcessIDs(&other);
+  suite.expect(runtime.containerByPid.empty(), "neuron_container_pid_forget_drops_every_entry");
+}
+
+static void testSignalLiveContainerProcessRequiresOwnedProcess(TestSuite& suite)
+{
+  // Once a container's process is reaped, its raw PID may already name an
+  // unrelated process. Signals must go through the pidfd or not at all.
+  pid_t child = fork();
+  if (child == 0)
+  {
+    pause();
+    _exit(0);
+  }
+  suite.expect(child > 0, "signal_live_container_process_fixture_forks");
+  if (child <= 0)
+  {
+    return;
+  }
+
+  Container container = {};
+  container.pid = child;
+  container.pidfd = -1;
+  container.waitidPending = false;
+  suite.expect(ContainerManager::signalLiveContainerProcess(&container, SIGKILL) == false,
+               "signal_live_container_process_refuses_reaped_raw_pid");
+  int status = 0;
+  suite.expect(waitpid(child, &status, WNOHANG) == 0, "signal_live_container_process_leaves_unrelated_pid_alive");
+
+  int pidfd = int(syscall(SYS_pidfd_open, child, 0));
+  container.pidfd = pidfd;
+  suite.expect(pidfd > 0 && ContainerManager::signalLiveContainerProcess(&container, SIGKILL),
+               "signal_live_container_process_signals_through_pidfd");
+  suite.expect(waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+               "signal_live_container_process_delivers_signal");
+  if (pidfd >= 0)
+  {
+    close(pidfd);
+  }
+  container.pidfd = -1;
+  container.pid = -1;
+}
+
+static void testReleaseUnpublishedContainerSocketClosesDescriptor(TestSuite& suite)
+{
+  // A launch that fails after pushContainer() must not leave the container
+  // naming a descriptor (or, through the fd/fslot union, a fixed-file slot).
+  int pipeFDs[2] = {-1, -1};
+  suite.expect(pipe2(pipeFDs, O_CLOEXEC) == 0, "release_unpublished_socket_fixture_pipe");
+  Container container = {};
+  container.isFixedFile = false;
+  container.fd = pipeFDs[0];
+  container.isPair = true;
+  ContainerManager::releaseUnpublishedContainerSocket(&container);
+  suite.expect(container.fd == -1 && container.isFixedFile == false && container.isPair == false,
+               "release_unpublished_socket_clears_descriptor_state");
+  suite.expect(fcntl(pipeFDs[0], F_GETFD) == -1 && errno == EBADF, "release_unpublished_socket_closes_descriptor");
+  if (pipeFDs[1] >= 0)
+  {
+    close(pipeFDs[1]);
+  }
+}
+
 int main(void)
 {
   TestSuite suite = {};
   testContainerUnixSocketRecreate(suite);
+  testIsolatedCoreDefragOwnerIgnoresSharedAndRequester(suite);
+  testContainerProcessIdentityTracking(suite);
+  testSignalLiveContainerProcessRequiresOwnedProcess(suite);
+  testReleaseUnpublishedContainerSocketClosesDescriptor(suite);
   testRetainedNonChildPidfdLiveness(suite);
 
   {

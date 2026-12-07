@@ -1822,7 +1822,7 @@ public:
   NetkitPair netdevs;
   pid_t pid = -1;
   int pidfd = -1;
-  uint16_t lcores[256];
+  uint16_t lcores[256] = {};
   int cgroup = -1;
   Vector<int> isolatedChildCgroups;
   uint32_t userID = 0;
@@ -3656,7 +3656,7 @@ public:
     if (!isCurrent()) co_return false;
     if (resolved < 0 || loopback.ifidx == 0 || netdevs.host.ifidx == 0 || netdevs.peer.ifidx == 0)
     {
-      if (failureReport) failureReport->snprintf<"failed to resolve retained container network interfaces: result={} loopback={} host={} peer={}"_ctv>(
+      if (failureReport) failureReport->snprintf<"failed to resolve retained container network interfaces: result={itoa} loopback={itoa} host={itoa} peer={itoa}"_ctv>(
           resolved, loopback.ifidx, netdevs.host.ifidx, netdevs.peer.ifidx);
       co_return false;
     }
@@ -3680,7 +3680,7 @@ public:
     if (!isCurrent()) co_return false;
     if (configured < 0)
     {
-      if (failureReport) failureReport->snprintf<"kernel rejected retained container network configuration: result={}"_ctv>(configured);
+      if (failureReport) failureReport->snprintf<"kernel rejected retained container network configuration: result={itoa}"_ctv>(configured);
       co_return false;
     }
     netdevs.host.mtu = netdevs.peer.mtu = desiredMTU;
@@ -4487,6 +4487,24 @@ public:
   }
 };
 
+// Defragmentation must move only containers that really hold an isolated
+// core span. A shared-CPU container never assigns lcores[], and the requester
+// may hold a partial probe left by a failed findAvailableCoreSpan().
+template <typename ContainerMap>
+static inline Container *prodigyIsolatedCoreSpanOwnerAt(const ContainerMap& containers, uint16_t coreIndex, const Container *requester)
+{
+  for (const auto& [uuid, candidate] : containers)
+  {
+    (void)uuid;
+    if (candidate != nullptr && candidate != requester && candidate->plan.usesIsolatedCPUs() &&
+        candidate->plan.logicalCores() > 0 && candidate->lcores[0] == coreIndex)
+    {
+      return candidate;
+    }
+  }
+  return nullptr;
+}
+
 class ContainerManager {
 private:
 
@@ -4501,6 +4519,37 @@ private:
   int slicefd;
   static inline bool rootCgroupSeeded = false;
   static inline ProdigyLinuxCPUList containerCPUSet = {};
+
+public:
+
+  // A launch that fails after pushContainer() has already given the Neuron
+  // socket a fixed-file slot. popContainer() removes the multiplexee, so a
+  // queued close would complete unobserved and the container would never
+  // finish destroying; deleting it instead would leak the registered slot.
+  // Release the slot synchronously and leave no descriptor behind.
+  static void releaseUnpublishedContainerSocket(Container *container)
+  {
+    if (container == nullptr)
+    {
+      return;
+    }
+    if (container->isFixedFile)
+    {
+      if (container->fslot > 0)
+      {
+        Ring::uninstallFromFixedFileSlot(container);
+      }
+    }
+    else if (container->fd >= 0)
+    {
+      close(container->fd);
+    }
+    container->isFixedFile = false;
+    container->fd = -1;
+    container->isPair = false;
+  }
+
+private:
 
   static void reportSpinContainerFailure(const ContainerPlan& plan, const String& report)
   {
@@ -4642,7 +4691,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"fstat failed errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"fstat failed errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       return false;
     }
@@ -4660,7 +4709,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"lseek failed errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"lseek failed errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       return false;
     }
@@ -4670,7 +4719,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"file exceeds maximum size {} bytes"_ctv>(maxBytes);
+        failureReport->snprintf<"file exceeds maximum size {itoa} bytes"_ctv>(maxBytes);
       }
       return false;
     }
@@ -4688,7 +4737,7 @@ private:
         {
           if (failureReport)
           {
-            failureReport->snprintf<"file exceeds maximum size {} bytes"_ctv>(maxBytes);
+            failureReport->snprintf<"file exceeds maximum size {itoa} bytes"_ctv>(maxBytes);
           }
           output.clear();
           return false;
@@ -4725,7 +4774,7 @@ private:
 
         if (failureReport)
         {
-          failureReport->snprintf<"read failed errno={}({})"_ctv>(errno, String(strerror(errno)));
+          failureReport->snprintf<"read failed errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
         }
         output.clear();
         return false;
@@ -4735,7 +4784,7 @@ private:
       {
         if (failureReport)
         {
-          failureReport->snprintf<"file exceeds maximum size {} bytes"_ctv>(maxBytes);
+          failureReport->snprintf<"file exceeds maximum size {itoa} bytes"_ctv>(maxBytes);
         }
         output.clear();
         return false;
@@ -4873,7 +4922,7 @@ private:
       resolvedFD = dup(rootfd);
       if (resolvedFD < 0 && failureReport)
       {
-        failureReport->snprintf<"failed to duplicate container rootfs fd for {} errno={}({})"_ctv>(fieldName, errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to duplicate container rootfs fd for {} errno={itoa}({})"_ctv>(fieldName, errno, String(strerror(errno)));
       }
       return resolvedFD >= 0;
     }
@@ -4898,7 +4947,7 @@ private:
 
     if (resolvedFD < 0 && failureReport)
     {
-      failureReport->snprintf<"launch metadata {} does not resolve beneath container rootfs errno={}({})"_ctv>(
+      failureReport->snprintf<"launch metadata {} does not resolve beneath container rootfs errno={itoa}({})"_ctv>(
           fieldName,
           errno,
           String(strerror(errno)));
@@ -4932,7 +4981,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"launch metadata execute_path must resolve to an executable regular file errno={}({})"_ctv>(
+        failureReport->snprintf<"launch metadata execute_path must resolve to an executable regular file errno={itoa}({})"_ctv>(
             executeErrno,
             String(strerror(executeErrno)));
       }
@@ -4953,7 +5002,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"launch metadata execute_cwd must resolve to a directory beneath container rootfs errno={}({})"_ctv>(
+        failureReport->snprintf<"launch metadata execute_cwd must resolve to a directory beneath container rootfs errno={itoa}({})"_ctv>(
             cwdErrno,
             String(strerror(cwdErrno)));
       }
@@ -4991,7 +5040,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open container private metadata directory without following symlinks errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to open container private metadata directory without following symlinks errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       close(artifactRootFD);
       return false;
@@ -5007,7 +5056,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open launch.metadata without following symlinks errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to open launch.metadata without following symlinks errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       close(privateFD);
       close(artifactRootFD);
@@ -5880,7 +5929,7 @@ private:
       {
         String errnoText = {};
         errnoText.assign(strerror(errno));
-        failureReport->snprintf<"failed to close inherited {} fd errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to close inherited {} fd errno={itoa}({})"_ctv>(
             labelText,
             errno,
             errnoText);
@@ -6126,7 +6175,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to duplicate directory fd errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to duplicate directory fd errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       return false;
     }
@@ -6136,7 +6185,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"fdopendir failed errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"fdopendir failed errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       close(iteratorFD);
       return false;
@@ -6168,7 +6217,7 @@ private:
       ok = false;
       if (failureReport)
       {
-        failureReport->snprintf<"readdir failed errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"readdir failed errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
     }
 
@@ -6231,7 +6280,7 @@ private:
       }
       if (failureReport)
       {
-        failureReport->snprintf<"failed to publish recovered container artifact without replacement from {} to {} errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to publish recovered container artifact without replacement from {} to {} errno={itoa}({})"_ctv>(
             sourcePath,
             targetPath,
             errno,
@@ -6249,7 +6298,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to rename container artifact from {} to {} errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to rename container artifact from {} to {} errno={itoa}({})"_ctv>(
             sourcePath,
             targetPath,
             renameErrno,
@@ -6316,7 +6365,7 @@ private:
         {
           String entryText = {};
           entryText.assign(nativeEntryPath.data(), nativeEntryPath.size());
-          failureReport->snprintf<"failed to stat artifact entry {} errno={}({})"_ctv>(
+          failureReport->snprintf<"failed to stat artifact entry {} errno={itoa}({})"_ctv>(
               entryText,
               errno,
               String(strerror(errno)));
@@ -6447,7 +6496,7 @@ private:
 
         if (failureReport)
         {
-          failureReport->snprintf<"write failed errno={}({})"_ctv>(errno, String(strerror(errno)));
+          failureReport->snprintf<"write failed errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
         }
         return false;
       }
@@ -6527,7 +6576,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open artifact root {} without following symlinks errno={}({})"_ctv>(artifactRootPath, errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to open artifact root {} without following symlinks errno={itoa}({})"_ctv>(artifactRootPath, errno, String(strerror(errno)));
       }
       return false;
     }
@@ -6541,7 +6590,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open artifact private metadata directory for pending-create marker errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to open artifact private metadata directory for pending-create marker errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       close(artifactRootFD);
       return false;
@@ -6557,7 +6606,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to create pending-create marker without following symlinks errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to create pending-create marker without following symlinks errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       close(privateFD);
       close(artifactRootFD);
@@ -6594,7 +6643,7 @@ private:
 
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open artifact root {} without following symlinks errno={}({})"_ctv>(artifactRootPath, errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to open artifact root {} without following symlinks errno={itoa}({})"_ctv>(artifactRootPath, errno, String(strerror(errno)));
       }
       return false;
     }
@@ -6615,7 +6664,7 @@ private:
 
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open artifact private metadata directory for pending-create marker cleanup errno={}({})"_ctv>(openErrno, String(strerror(openErrno)));
+        failureReport->snprintf<"failed to open artifact private metadata directory for pending-create marker cleanup errno={itoa}({})"_ctv>(openErrno, String(strerror(openErrno)));
       }
       return false;
     }
@@ -6631,7 +6680,7 @@ private:
 
     if (failureReport)
     {
-      failureReport->snprintf<"failed to remove pending-create marker errno={}({})"_ctv>(unlinkErrno, String(strerror(unlinkErrno)));
+      failureReport->snprintf<"failed to remove pending-create marker errno={itoa}({})"_ctv>(unlinkErrno, String(strerror(unlinkErrno)));
     }
     return false;
   }
@@ -6661,7 +6710,7 @@ private:
 
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open artifact root {} without following symlinks errno={}({})"_ctv>(artifactRootPath, errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to open artifact root {} without following symlinks errno={itoa}({})"_ctv>(artifactRootPath, errno, String(strerror(errno)));
       }
       return false;
     }
@@ -6682,7 +6731,7 @@ private:
 
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open artifact private metadata directory while inspecting pending-create marker errno={}({})"_ctv>(openErrno, String(strerror(openErrno)));
+        failureReport->snprintf<"failed to open artifact private metadata directory while inspecting pending-create marker errno={itoa}({})"_ctv>(openErrno, String(strerror(openErrno)));
       }
       return false;
     }
@@ -6705,7 +6754,7 @@ private:
 
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open pending-create marker without following symlinks errno={}({})"_ctv>(openErrno, String(strerror(openErrno)));
+        failureReport->snprintf<"failed to open pending-create marker without following symlinks errno={itoa}({})"_ctv>(openErrno, String(strerror(openErrno)));
       }
       return false;
     }
@@ -6910,7 +6959,7 @@ private:
       }
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open container log {} errno={}({})"_ctv>(relativePath, openErrno, String(strerror(openErrno)));
+        failureReport->snprintf<"failed to open container log {} errno={itoa}({})"_ctv>(relativePath, openErrno, String(strerror(openErrno)));
       }
       return false;
     }
@@ -6935,7 +6984,7 @@ private:
       {
         if (failureReport)
         {
-          failureReport->snprintf<"failed to seek container log {} errno={}({})"_ctv>(relativePath, errno, String(strerror(errno)));
+          failureReport->snprintf<"failed to seek container log {} errno={itoa}({})"_ctv>(relativePath, errno, String(strerror(errno)));
         }
         close(fd);
         return false;
@@ -6953,7 +7002,7 @@ private:
           }
           if (failureReport)
           {
-            failureReport->snprintf<"failed to read container log {} errno={}({})"_ctv>(relativePath, errno, String(strerror(errno)));
+            failureReport->snprintf<"failed to read container log {} errno={itoa}({})"_ctv>(relativePath, errno, String(strerror(errno)));
           }
           close(fd);
           return false;
@@ -7013,7 +7062,7 @@ private:
     closedir(directory);
     if (iterationErrno != 0 && failureReport)
     {
-      failureReport->snprintf<"failed to enumerate retained container logs errno={}({})"_ctv>(iterationErrno, String(strerror(iterationErrno)));
+      failureReport->snprintf<"failed to enumerate retained container logs errno={itoa}({})"_ctv>(iterationErrno, String(strerror(iterationErrno)));
     }
     return iterationErrno == 0;
   }
@@ -7251,7 +7300,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open failure artifact {} for write errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to open failure artifact {} for write errno={itoa}({})"_ctv>(
             prodigyStringFromFilesystemPath(destinationPath),
             errno,
             String(strerror(errno)));
@@ -7298,7 +7347,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to write failure artifact {} errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to write failure artifact {} errno={itoa}({})"_ctv>(
             prodigyStringFromFilesystemPath(destinationPath),
             writeErrno,
             String(strerror(writeErrno)));
@@ -7343,7 +7392,7 @@ private:
       }
       if (failureReport)
       {
-        failureReport->snprintf<"failed to sync failure artifact bundle {} errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to sync failure artifact bundle {} errno={itoa}({})"_ctv>(
             prodigyStringFromFilesystemPath(bundlePath),
             syncErrno,
             String(strerror(syncErrno)));
@@ -7641,7 +7690,7 @@ private:
             allCleaned = false;
             if (failureReport && failureReport->size() == 0)
             {
-              failureReport->snprintf<"failed to stat failure artifact bundle {} errno={}({})"_ctv>(
+              failureReport->snprintf<"failed to stat failure artifact bundle {} errno={itoa}({})"_ctv>(
                   prodigyStringFromFilesystemPath(bundlePath),
                   errno,
                   String(strerror(errno)));
@@ -7716,7 +7765,7 @@ private:
 
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open containers root {} without following symlinks errno={}({})"_ctv>(containersRootPath, errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to open containers root {} without following symlinks errno={itoa}({})"_ctv>(containersRootPath, errno, String(strerror(errno)));
       }
       return false;
     }
@@ -7825,7 +7874,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to create unique container receive scratch errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to create unique container receive scratch errno={itoa}({})"_ctv>(
             errno,
             String(strerror(errno)));
       }
@@ -7854,7 +7903,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open receive scratch {} without following symlinks errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to open receive scratch {} without following symlinks errno={itoa}({})"_ctv>(
             receiveScratchPath,
             errno,
             String(strerror(errno)));
@@ -8228,7 +8277,7 @@ private:
       directoryFD = dup(rootfd);
       if (directoryFD < 0 && failureReport)
       {
-        failureReport->snprintf<"failed to duplicate container rootfs fd errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to duplicate container rootfs fd errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       return directoryFD >= 0;
     }
@@ -8238,7 +8287,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to duplicate container rootfs fd errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to duplicate container rootfs fd errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       return false;
     }
@@ -8276,7 +8325,7 @@ private:
         {
           if (failureReport)
           {
-            failureReport->snprintf<"failed to create container rootfs directory {} errno={}({})"_ctv>(
+            failureReport->snprintf<"failed to create container rootfs directory {} errno={itoa}({})"_ctv>(
                 relativePath,
                 errno,
                 String(strerror(errno)));
@@ -8295,7 +8344,7 @@ private:
       {
         if (failureReport)
         {
-          failureReport->snprintf<"failed to open container rootfs directory {} without following symlinks errno={}({})"_ctv>(
+          failureReport->snprintf<"failed to open container rootfs directory {} without following symlinks errno={itoa}({})"_ctv>(
               relativePath,
               errno,
               String(strerror(errno)));
@@ -8320,7 +8369,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open /run errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to open /run errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       return false;
     }
@@ -8331,7 +8380,7 @@ private:
       int runtimeErrno = errno;
       if (failureReport)
       {
-        failureReport->snprintf<"failed to inspect /run filesystem errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to inspect /run filesystem errno={itoa}({})"_ctv>(
             runtimeErrno,
             String(strerror(runtimeErrno)));
       }
@@ -8367,7 +8416,7 @@ private:
       int runtimeErrno = (runtimeRootStatResult != 0) ? errno : EPERM;
       if (failureReport)
       {
-        failureReport->snprintf<"container runtime root failed ownership/mode validation uid={} mode={} errno={}({})"_ctv>(
+        failureReport->snprintf<"container runtime root failed ownership/mode validation uid={itoa} mode={itoa} errno={itoa}({})"_ctv>(
             uint64_t(runtimeRootStat.st_uid),
             uint64_t(runtimeRootStat.st_mode),
             runtimeErrno,
@@ -8524,7 +8573,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to create container runtime directory {} errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to create container runtime directory {} errno={itoa}({})"_ctv>(
             runtimeName,
             errno,
             String(strerror(errno)));
@@ -8543,7 +8592,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to securely open container runtime directory {} errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to securely open container runtime directory {} errno={itoa}({})"_ctv>(
             runtimeName,
             errno,
             String(strerror(errno)));
@@ -8558,7 +8607,7 @@ private:
       int runtimeErrno = (runtimeStatResult != 0) ? errno : EPERM;
       if (failureReport)
       {
-        failureReport->snprintf<"container runtime directory {} failed ownership/type validation uid={} mode={} errno={}({})"_ctv>(
+        failureReport->snprintf<"container runtime directory {} failed ownership/type validation uid={itoa} mode={itoa} errno={itoa}({})"_ctv>(
             runtimeName,
             uint64_t(runtimeStat.st_uid),
             uint64_t(runtimeStat.st_mode),
@@ -8576,7 +8625,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to secure container runtime directory {} errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to secure container runtime directory {} errno={itoa}({})"_ctv>(
             runtimeName,
             errno,
             String(strerror(errno)));
@@ -8603,7 +8652,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to remove stale neuron listener for {} errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to remove stale neuron listener for {} errno={itoa}({})"_ctv>(
             runtimeName,
             errno,
             String(strerror(errno)));
@@ -8617,7 +8666,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to create neuron listener for {} errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to create neuron listener for {} errno={itoa}({})"_ctv>(
             runtimeName,
             errno,
             String(strerror(errno)));
@@ -8648,7 +8697,7 @@ private:
       int listenerErrno = errno;
       if (failureReport)
       {
-        failureReport->snprintf<"failed to bind/listen neuron endpoint {} errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to bind/listen neuron endpoint {} errno={itoa}({})"_ctv>(
             container->neuronListenerPath,
             listenerErrno,
             String(strerror(listenerErrno)));
@@ -8693,7 +8742,7 @@ private:
       int directoryErrno = directoryFD < 0 ? errno : EPERM;
       if (failureReport)
       {
-        failureReport->snprintf<"gateway readiness directory failed ownership/mode validation {} errno={}({})"_ctv>(
+        failureReport->snprintf<"gateway readiness directory failed ownership/mode validation {} errno={itoa}({})"_ctv>(
             expectedPath, directoryErrno, String(strerror(directoryErrno)));
       }
       if (directoryFD >= 0) close(directoryFD);
@@ -8764,7 +8813,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to chown container descriptor via descriptor errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to chown container descriptor via descriptor errno={itoa}({})"_ctv>(
             errno,
             String(strerror(errno)));
       }
@@ -8808,7 +8857,7 @@ private:
       {
         if (failureReport)
         {
-          failureReport->snprintf<"failed to duplicate container rootfs fd errno={}({})"_ctv>(errno, String(strerror(errno)));
+          failureReport->snprintf<"failed to duplicate container rootfs fd errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
         }
         return false;
       }
@@ -8833,7 +8882,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to create container rootfs file {} without following symlinks errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to create container rootfs file {} without following symlinks errno={itoa}({})"_ctv>(
             relativePath,
             openErrno,
             String(strerror(openErrno)));
@@ -8876,7 +8925,7 @@ private:
       {
         if (failureReport)
         {
-          failureReport->snprintf<"container output log {} is not a writable regular file errno={}({})"_ctv>(
+          failureReport->snprintf<"container output log {} is not a writable regular file errno={itoa}({})"_ctv>(
               path,
               errno,
               String(strerror(errno)));
@@ -8927,7 +8976,7 @@ private:
         RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS);
     if (artifactRootFD < 0 && failureReport)
     {
-      failureReport->snprintf<"failed to open artifact root {} without following symlinks errno={}({})"_ctv>(
+      failureReport->snprintf<"failed to open artifact root {} without following symlinks errno={itoa}({})"_ctv>(
           container->artifactRootPath,
           errno,
           String(strerror(errno)));
@@ -8958,7 +9007,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"container rootfs is not a directory errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"container rootfs is not a directory errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       close(rootfd);
       rootfd = -1;
@@ -9080,7 +9129,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open artifact rootfs without following symlinks errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to open artifact rootfs without following symlinks errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       return false;
     }
@@ -9090,7 +9139,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"artifact rootfs is not a directory errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"artifact rootfs is not a directory errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       close(rootfsFD);
       return false;
@@ -9106,7 +9155,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open artifact private metadata directory without following symlinks errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to open artifact private metadata directory without following symlinks errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       return false;
     }
@@ -9156,7 +9205,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open launch.metadata without following symlinks errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to open launch.metadata without following symlinks errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       close(privateFD);
       return false;
@@ -9166,13 +9215,13 @@ private:
     bool metadataIsRegular = (fstat(metadataFD, &metadataStat) == 0 && S_ISREG(metadataStat.st_mode) != 0);
     if (metadataIsRegular == false && failureReport)
     {
-      failureReport->snprintf<"artifact launch.metadata is not a regular file errno={}({})"_ctv>(errno, String(strerror(errno)));
+      failureReport->snprintf<"artifact launch.metadata is not a regular file errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
     }
     else if (metadataIsRegular && uint64_t(metadataStat.st_size) > maxLaunchMetadataBytes)
     {
       if (failureReport)
       {
-        failureReport->snprintf<"artifact launch.metadata exceeds maximum size: {} > {}"_ctv>(
+        failureReport->snprintf<"artifact launch.metadata exceeds maximum size: {itoa} > {itoa}"_ctv>(
             uint64_t(metadataStat.st_size),
             maxLaunchMetadataBytes);
       }
@@ -9203,7 +9252,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open artifact root {} without following symlinks errno={}({})"_ctv>(artifactRootPath, errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to open artifact root {} without following symlinks errno={itoa}({})"_ctv>(artifactRootPath, errno, String(strerror(errno)));
       }
       return false;
     }
@@ -9340,7 +9389,7 @@ private:
       {
         if (failureReport)
         {
-          failureReport->snprintf<"failed to chown container device node {} errno={}({})"_ctv>(
+          failureReport->snprintf<"failed to chown container device node {} errno={itoa}({})"_ctv>(
               deviceName,
               errno,
               String(strerror(errno)));
@@ -9356,7 +9405,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to create container device node {} errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to create container device node {} errno={itoa}({})"_ctv>(
             deviceName,
             createErrno,
             String(strerror(createErrno)));
@@ -9376,7 +9425,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to chown container device placeholder {} errno={}({})"_ctv>(
+        failureReport->snprintf<"failed to chown container device placeholder {} errno={itoa}({})"_ctv>(
             deviceName,
             errno,
             String(strerror(errno)));
@@ -9438,7 +9487,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to set container /etc mode errno={}({})"_ctv>(errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to set container /etc mode errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
       }
       close(etcFD);
       return false;
@@ -9571,7 +9620,7 @@ private:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to bind mount system container socket {} to {} errno={}({})"_ctv>(sourcePath, absoluteTargetPath, errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to bind mount system container socket {} to {} errno={itoa}({})"_ctv>(sourcePath, absoluteTargetPath, errno, String(strerror(errno)));
       }
       return false;
     }
@@ -9892,7 +9941,7 @@ public:
     {
       if (failureReport)
       {
-        failureReport->snprintf<"failed to open debug container root {} without following symlinks errno={}({})"_ctv>(containerRoot, errno, String(strerror(errno)));
+        failureReport->snprintf<"failed to open debug container root {} without following symlinks errno={itoa}({})"_ctv>(containerRoot, errno, String(strerror(errno)));
       }
       return false;
     }
@@ -11757,15 +11806,7 @@ public:
         {
           // shift the process to the hole index, then reset the new hole index to the new process tail
 
-          Container *owner = nullptr;
-          for (auto& [uuid, existingContainer] : thisNeuron->containers)
-          {
-            if (existingContainer->lcores[0] == index)
-            {
-              owner = existingContainer;
-              break;
-            }
-          }
+          Container *owner = prodigyIsolatedCoreSpanOwnerAt(thisNeuron->containers, index, container);
 
           uint32_t ownerRequestedCores = owner ? owner->plan.logicalCores() : 0;
           if (owner == nullptr || ownerRequestedCores == 0 || ownerRequestedCores > 256)
@@ -12732,6 +12773,8 @@ public:
         thisNeuron->popContainer(container);
       }
     }
+    // The container is deleted below; it must not leave a registered slot.
+    releaseUnpublishedContainerSocket(container);
 
     if (container->pidfd > 0)
     {
@@ -14324,6 +14367,35 @@ public:
     return drained;
   }
 
+  // Signal only the exact process this container still owns. After waitid has
+  // reaped it (pidfd closed, no wait pending), the raw PID may already belong
+  // to an unrelated process during the restart backoff.
+  static bool signalLiveContainerProcess(Container *container, int signal)
+  {
+    if (container == nullptr || container->pid <= 0)
+    {
+      return false;
+    }
+    if (container->pidfd > 0)
+    {
+#ifdef SYS_pidfd_send_signal
+      if (syscall(SYS_pidfd_send_signal, container->pidfd, signal, nullptr, 0) == 0)
+      {
+        return true;
+      }
+      if (errno != ENOSYS)
+      {
+        return false;
+      }
+#endif
+    }
+    if (container->waitidPending == false)
+    {
+      return false;
+    }
+    return kill(container->pid, signal) == 0;
+  }
+
   static void queueContainerWaitid(Container *container)
   {
     container->waitidPending = true;
@@ -14766,7 +14838,7 @@ public:
           write(startupSync[0], &groupsEmpty, sizeof(groupsEmpty)) != ssize_t(sizeof(groupsEmpty)))
       {
         String groupsFailure = {};
-        groupsFailure.snprintf<"failed to clear supplementary groups errno={}({})"_ctv>(errno, String(strerror(errno)));
+        groupsFailure.snprintf<"failed to clear supplementary groups errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
         failStartup("supplementary group handshake failed", &groupsFailure);
       }
 
@@ -14817,7 +14889,7 @@ public:
           realUID != 0 || effectiveUID != 0 || savedUID != 0)
       {
         String identityFailure = {};
-        identityFailure.snprintf<"failed to establish namespace root errno={}({})"_ctv>(errno, String(strerror(errno)));
+        identityFailure.snprintf<"failed to establish namespace root errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
         failStartup("namespace root setup failed", &identityFailure);
       }
 
@@ -14847,7 +14919,7 @@ public:
       if (sethostname("x", 1) != 0)
       {
         String hostnameFailure = {};
-        hostnameFailure.snprintf<"errno={}({})"_ctv>(errno, String(strerror(errno)));
+        hostnameFailure.snprintf<"errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
         basics_log("startContainer sethostname failed uuid=%llu errno=%d(%s)\n",
                    (unsigned long long)container->plan.uuid,
                    errno,
@@ -14858,7 +14930,7 @@ public:
       if (setdomainname("x", 1) != 0)
       {
         String domainFailure = {};
-        domainFailure.snprintf<"errno={}({})"_ctv>(errno, String(strerror(errno)));
+        domainFailure.snprintf<"errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
         basics_log("startContainer setdomainname failed uuid=%llu errno=%d(%s)\n",
                    (unsigned long long)container->plan.uuid,
                    errno,
@@ -14887,7 +14959,7 @@ public:
       if (chdir(container->executeCwd.c_str()) != 0)
       {
         String chdirFailure = {};
-        chdirFailure.snprintf<"cwd={} errno={}({})"_ctv>(container->executeCwd, errno, String(strerror(errno)));
+        chdirFailure.snprintf<"cwd={} errno={itoa}({})"_ctv>(container->executeCwd, errno, String(strerror(errno)));
         basics_log("startContainer chdir failed uuid=%llu cwd=%s errno=%d(%s)\n",
                    (unsigned long long)container->plan.uuid,
                    container->executeCwd.c_str(),
@@ -14939,7 +15011,7 @@ public:
         if (setenv("PRODIGY_NEURON_LISTENER_FD", listenerFDText.c_str(), 1) != 0)
         {
           String listenerEnvironmentFailure = {};
-          listenerEnvironmentFailure.snprintf<"errno={}({})"_ctv>(errno, String(strerror(errno)));
+          listenerEnvironmentFailure.snprintf<"errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
           failStartup("set neuron listener fd environment failed", &listenerEnvironmentFailure);
         }
 
@@ -15179,7 +15251,7 @@ public:
                      errno,
                      strerror(errno));
           String setenvFailure = {};
-          setenvFailure.snprintf<"key={} errno={}({})"_ctv>(key, errno, String(strerror(errno)));
+          setenvFailure.snprintf<"key={} errno={itoa}({})"_ctv>(key, errno, String(strerror(errno)));
           failStartup("setenv failed", &setenvFailure);
         }
       }
@@ -15188,7 +15260,7 @@ public:
           dup2(containerOutputLogFDs[1], STDERR_FILENO) < 0)
       {
         String redirectFailure = {};
-        redirectFailure.snprintf<"errno={}({})"_ctv>(errno, String(strerror(errno)));
+        redirectFailure.snprintf<"errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
         failStartup("redirect container output failed", &redirectFailure);
       }
       close(containerOutputLogFDs[0]);
@@ -15234,7 +15306,7 @@ public:
       execve(argv0, args.data(), environ);
       int execErrno = errno;
       String execFailureReport = {};
-      execFailureReport.snprintf<"execve failed path={} errno={}({}) bin={}({}) ld={}({}) usrld={}({})"_ctv>(
+      execFailureReport.snprintf<"execve failed path={} errno={itoa}({}) bin={itoa}({itoa}) ld={itoa}({itoa}) usrld={itoa}({itoa})"_ctv>(
           container->executePath,
           execErrno,
           String(strerror(execErrno)),
@@ -15340,6 +15412,14 @@ public:
           {
             close(socs[0]);
           }
+          // The container still names this now-closed process fd as its unfixed
+          // pair half. A later destroyContainer would read that union as a live
+          // fixed-file slot and abort the whole Neuron.
+          if (exposeNeuronSocket && container->isFixedFile == false && container->fd == socs[0])
+          {
+            container->fd = -1;
+            container->isPair = false;
+          }
 
           kill(container->pid, SIGKILL);
           waitpid(container->pid, nullptr, 0);
@@ -15411,7 +15491,7 @@ public:
         if (failureReport) failureReport->assign("gateway readiness listener creation failed"_ctv);
         basics_log("startContainer gateway readiness listener creation failed uuid=%llu\n", (unsigned long long)container->plan.uuid);
         close(startupSync[1]);
-        thisNeuron->popContainer(container);
+        thisNeuron->popContainer(container); releaseUnpublishedContainerSocket(container);
         kill(container->pid, SIGKILL);
         waitpid(container->pid, nullptr, 0);
         if (container->pidfd > 0) { close(container->pidfd); container->pidfd = -1; }
@@ -15425,7 +15505,7 @@ public:
           if (gatewayDirectoryFD >= 0) close(gatewayDirectoryFD);
           if (failureReport && failureReport->size() == 0) failureReport->assign("gateway readiness directory descriptor invalid"_ctv);
           basics_log("startContainer gateway readiness directory descriptor invalid uuid=%llu\n", (unsigned long long)container->plan.uuid);
-          close(startupSync[1]); thisNeuron->popContainer(container);
+          close(startupSync[1]); thisNeuron->popContainer(container); releaseUnpublishedContainerSocket(container);
           kill(container->pid, SIGKILL); waitpid(container->pid, nullptr, 0);
           if (container->pidfd > 0) { close(container->pidfd); container->pidfd = -1; }
           return false;
@@ -15437,7 +15517,7 @@ public:
         {
           if (failureReport) failureReport->assign("gateway readiness detached mount creation failed"_ctv);
           basics_log("startContainer gateway readiness detached mount creation failed uuid=%llu errno=%d(%s)\n", (unsigned long long)container->plan.uuid, errno, strerror(errno));
-          close(startupSync[1]); thisNeuron->popContainer(container);
+          close(startupSync[1]); thisNeuron->popContainer(container); releaseUnpublishedContainerSocket(container);
           kill(container->pid, SIGKILL); waitpid(container->pid, nullptr, 0);
           if (container->pidfd > 0) { close(container->pidfd); container->pidfd = -1; }
           return false;
@@ -15467,7 +15547,7 @@ public:
         {
           failureReport->snprintf<"startup sync write failed for container {itoa}: {}"_ctv>(container->plan.uuid, String(strerror(startupWriteErrno)));
         }
-        thisNeuron->popContainer(container);
+        thisNeuron->popContainer(container); releaseUnpublishedContainerSocket(container);
         kill(container->pid, SIGKILL);
         waitpid(container->pid, nullptr, 0);
         if (container->pidfd > 0) { close(container->pidfd); container->pidfd = -1; }
@@ -16160,6 +16240,10 @@ public:
     {
       close(container->pidfd);
       container->pidfd = -1;
+    }
+    if (thisNeuron != nullptr)
+    {
+      thisNeuron->forgetContainerProcessIDs(container);
     }
     container->pid = -1;
 
