@@ -8,6 +8,11 @@ passing receipt for every case below. The receipts must name this exact target
 bundle and this exact source bundle. See
 [upgrade-and-relocation.md](../../docs/run-clusters/upgrade-and-relocation.md#serial-upgrade-release-gate).
 
+The driver runs one case per disposable test cluster of five machines:
+three Brains (the coordinating master and two followers) and two workers.
+Scenario version 3 requires both workers, because worker transitions are part
+of the in-place rollout.
+
 The driver runs one case per disposable test cluster:
 
 ```bash
@@ -48,6 +53,37 @@ Implemented owners:
   (`mothership.upgrade.workload.h`).
 - Mothership-owned journals and the evaluator are in
   `prodigy/upgrade.qualification.h`.
+- Serial worker transitions record typed receipts in the same log
+  (`workerBundleStaged`, `workerTransitionIssued`, `workerRegistration`,
+  `workerStateUploaded`, report version 2). The validator allows one worker
+  in flight, never overlaps a worker with a follower, requires each worker to
+  register on the target digest, and requires every worker's state upload
+  before the master transfer.
+- In-place continuity is Mothership evidence. Just before dispatch,
+  `updateProdigy` journals every provider runtime (PID, start time, mount,
+  network and cgroup namespaces, SHA-256 of `/proc/PID/exe`) and the running
+  container set. The seal observes them again. Every machine must keep its
+  process and namespaces and run the target executable; the container set
+  must be unchanged. Only the crashed coordinator in `controller-crash` may
+  restart, inside the same namespaces, and only that case may reschedule
+  containers.
+- The seal reads each machine's `primary-balancer-handoff.v1` journal from
+  the provider-owned `/var/lib`. With an admitted balancer delta, every
+  machine must be `verified` or `committed` for this operation and target.
+  Without one, no machine may hold this operation's journal or an
+  unfinished handoff.
+- Mixed-version peer observation fails closed. Storage evidence travels only
+  in request version 3 (`ProdigyUpgradeAdmissionPeerResponse`). An older peer
+  ignores that request, so the observation stays incomplete. A report older
+  than version 6 cannot prove container storage enforcement and is refused
+  while any deployment is active.
+- `faultTestCluster CLUSTER digest INDICES DURATION_MS 0 0 0` arms a bounded
+  post-exec bundle digest mismatch for the last dispatched operation. While
+  armed, a named machine running the target registers with the source digest.
+  The master revokes its registration credit with "local post-exec bundle
+  digest mismatch". When the duration ends, the provider removes the
+  descriptor and the Neuron drops its control stream, so its next
+  registration is fresh and matches.
 
 Still open:
 
@@ -55,8 +91,8 @@ Still open:
   so the only client path is a wormhole on the fake IPv4 boundary, and the
   test provider needs `bpftool` for that boundary. The nuc1 build host has no
   `bpftool`, so `createCluster` fails there before any rollout.
-- Step 4 below, the `postExecBundleDigestMismatch` fault, has no test-provider
-  operation yet. It is not a required case.
+- Step 4 below has its fault operation (`faultTestCluster ... digest`) but no
+  driver case or evaluator rule yet. It is not a required case.
 - A source release that predates typed rollout receipts cannot produce a
   qualifying run, because its coordinator emits no receipts. The live
   `runtime19b` coordinator also restarts every follower in one continuation.
@@ -67,25 +103,13 @@ Still open:
   contract rejects any bootstrap or acknowledgement path, any digest literal
   in the gate, any change to the gate helper's signature or call sites, and
   any return beyond its three.
-- The data-plane half of in-place upgrades (branch `claude/in-place-upgrades`)
-  is not on main yet. When it lands, the gate must absorb it rather than
-  duplicate it:
-  - Serial worker transitions (`updateSelfWorker*`) get typed receipts in the
-    same log. Today's debug-only `worker-stage` trace stays a trace.
-  - Each machine reports its `PrimaryBalancerHandoffReceipt` phase for the
-    operation, and the evaluator requires a verified or committed handoff on
-    every machine.
-  - The observer's in-place checks (unchanged PID, start time and namespaces
-    with the target executable digest, and the original container set) become
-    Mothership-observed evidence in the journals, not harness reads.
-
 ## Required qualification once admission is available
 
 Inputs are a source release pair, target release pair, one signed/approved
 target bundle, and a Discombobulator-built stateless ping application. The
 scenario must use the Mothership-owned test provider throughout.
 
-1. Bootstrap three Brains on the admitted source release. Deploy the app through
+1. Bootstrap three Brains and two workers on the admitted source release. Deploy the app through
    `mothership deploy`. Start a continuous Mothership `probeTestCluster`
    sample stream and record successful and failed samples, plus
    `applicationReport` snapshots. Require at least one healthy deployment
@@ -177,5 +201,5 @@ They are useful diagnostics, but not a typed runtime-qualification interface.
 Items 2, 3 and 5 are now implemented: receipt-scheduled faults, typed
 per-member receipts, and Mothership-journaled continuity evidence. Item 1
 is closed by policy: a source that predates typed receipts is never upgraded
-in place. Item 4 remains open and is not
-yet a required case.
+in place. Item 4 has its bounded
+Mothership fault operation; its driver case is not yet required.

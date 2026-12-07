@@ -140,15 +140,24 @@ while running its own operations:
 
 - `probeTestCluster` sampled the application's public endpoint;
 - `faultTestCluster` injected a fault;
-- `updateProdigy` dispatched the operation;
+- `updateProdigy` dispatched the operation, after journaling every machine's
+  provider runtime and the running container set;
 - `upgradeRolloutReport` observed typed rollout receipts and cluster completion.
+
+At sealing, Mothership observes the provider runtimes and container set again
+and reads each machine's primary balancer handoff journal from its
+provider-owned `/var/lib`.
 
 The harness schedules these operations and never reads or edits the journals.
 
 A case passes only if all of the following hold:
 
+- The cluster has three Brains and at least two workers, and every machine is
+  accounted for.
 - Every rollout coordinator incarnation's typed receipts satisfy the serial
   contract.
+- Every worker transitioned, registered on the target and uploaded its state
+  before the master transfer.
 - Every follower transitioned and reached `followerReady`.
 - The master transfer was issued, and Mothership then observed every Brain
   runtime-ready on the target bundle.
@@ -163,11 +172,20 @@ A case passes only if all of the following hold:
 - A fault case injected exactly one fault of its mode, after the first
   `followerReady` and before the master transfer. A link flap must hit that
   first follower. A crash must hit the coordinator.
+- Every machine's Prodigy process was upgraded in place: same PID, start
+  time and namespaces, now running the target executable. Only the crashed
+  coordinator may restart, inside its namespaces.
+- The original container set is still running, except in `controller-crash`.
+- With an admitted balancer delta, every machine's handoff is `verified` or
+  `committed` for this operation. Without one, no machine holds this
+  operation's handoff or an unfinished one.
 
 The typed receipts come from the coordinating master (`upgradeRolloutReport`):
 `bundleStaged`, `followerTransitionIssued`, `registration`,
 `installedBundleDigestVerified`, `stateUploaded`, `authorityAcknowledged`,
-`followerReady` and `masterTransferIssued`. Each receipt carries a monotonic
+`followerReady` and `masterTransferIssued`, plus `workerBundleStaged`,
+`workerTransitionIssued`, `workerRegistration` and `workerStateUploaded` for
+each worker. Each receipt carries a monotonic
 sequence number, the member Brain and machine, the member boot, and the
 authority generation. The master records each one no later than the gate that
 consumed it.
