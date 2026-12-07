@@ -745,6 +745,7 @@ add_executable(prodigy_pairing_parser_adversarial_unit ${CMAKE_CURRENT_SOURCE_DI
 add_executable(prodigy_bootstrap_config_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bootstrap_config_unit.cpp)
 add_executable(prodigy_persistent_state_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_persistent_state_unit.cpp)
 add_executable(prodigy_private_state_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_private_state_unit.cpp)
+add_executable(prodigy_startup_inputs_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_startup_inputs_unit.cpp)
 add_executable(prodigy_stateful_serving_authority_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_stateful_serving_authority_unit.cpp)
 add_executable(prodigy_async_persistence_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_async_persistence_unit.cpp)
 add_executable(prodigy_brain_async_authority_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_async_authority_unit.cpp)
@@ -886,6 +887,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_bootstrap_config_unit
    prodigy_persistent_state_unit
    prodigy_private_state_unit
+   prodigy_startup_inputs_unit
    prodigy_stateful_serving_authority_unit
    prodigy_async_persistence_unit
    prodigy_brain_async_authority_unit
@@ -1280,6 +1282,7 @@ target_compile_options(prodigy_bundle_artifact_unit PUBLIC -O2)
 target_compile_options(prodigy_remote_bootstrap_unit PUBLIC -O2)
 target_compile_options(prodigy_local_secret_files_unit PUBLIC -O2)
 target_compile_options(prodigy_private_state_unit PUBLIC -O2)
+target_compile_options(prodigy_startup_inputs_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_host_runtime_unit PUBLIC -O2)
 target_compile_options(prodigy_remote_bootstrap_smoke PUBLIC -O2)
 target_compile_options(prodigy_mothership_cluster_registry_unit PUBLIC -O2)
@@ -2314,6 +2317,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(
       NAME prodigy_private_state_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_private_state_unit
+   )
+
+   add_test(
+      NAME prodigy_startup_inputs_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_startup_inputs_unit
    )
 
    add_test(

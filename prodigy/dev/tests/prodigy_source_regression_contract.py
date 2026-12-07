@@ -145,5 +145,29 @@ class BrainStateHandoffContract(unittest.TestCase):
         self.assertIn("header.version == ProdigyBinaryVersion", block)
 
 
+class BootStateArgumentContract(unittest.TestCase):
+    INLINE_BOOT_JSON = re.compile(r'--boot-json=(?:"_ctv|\$\{)')
+
+    def test_no_launcher_passes_boot_state_in_process_arguments(self):
+        # Boot state carries bootstrap SSH keys; /proc/<pid>/cmdline is world-readable.
+        findings = []
+        for directory in SCANNED_DIRECTORIES:
+            for path in sorted((ROOT / directory).rglob("*")):
+                if path.suffix not in (".h", ".cpp", ".sh", ".py") or path == Path(__file__).resolve():
+                    continue
+                for line_number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+                    if self.INLINE_BOOT_JSON.search(line):
+                        findings.append(f"{path.relative_to(ROOT)}:{line_number}: {line.strip()}")
+        self.assertEqual(findings, [], "\n".join(findings))
+
+    def test_scanner_rejects_inline_boot_json(self):
+        for sample in (
+            'persistCommand.append(" --persist-only --reset-brain-snapshot --boot-json="_ctv);',
+            '/root/prodigy/prodigy --isolated "--boot-json=${boot_json}"',
+        ):
+            self.assertTrue(self.INLINE_BOOT_JSON.search(sample), sample)
+        self.assertIsNone(self.INLINE_BOOT_JSON.search('" --boot-json-path="_ctv'))
+
+
 if __name__ == "__main__":
     unittest.main()

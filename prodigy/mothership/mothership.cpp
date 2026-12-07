@@ -3234,8 +3234,16 @@ static bool mothershipReadProcBootJSONControlSocketPath(uint32_t pid, String& co
 {
   controlSocketPath.clear();
 
+  // Boot JSON is never passed inline; a process seeded from a private file
+  // names that file, which may already have been removed after first boot.
+  String bootJSONPath = {};
+  if (mothershipReadProcCommandLineValue(pid, "--boot-json-path", bootJSONPath) == false)
+  {
+    return false;
+  }
+
   String bootJSON = {};
-  if (mothershipReadProcCommandLineValue(pid, "--boot-json", bootJSON) == false)
+  if (mothershipReadProcFile(bootJSONPath, bootJSON) == false)
   {
     return false;
   }
@@ -5695,10 +5703,17 @@ static bool mothershipSnapshotLocalTestClusterFailureWorkspace(const MothershipP
 }
 
 static bool mothershipWritePrivateBootstrapTemporary(
-    const String& contents, String& path, String *failure = nullptr)
+    const String& contents, String& path, String *failure = nullptr,
+    const char *pathTemplate = "/var/lib/prodigy/transport.tls.XXXXXX")
 {
   path.clear();
-  char temporary[] = "/var/lib/prodigy/transport.tls.XXXXXX";
+  char temporary[64] = {};
+  if (std::strlen(pathTemplate) >= sizeof(temporary))
+  {
+    if (failure) failure->assign("private local bootstrap state path is too long"_ctv);
+    return false;
+  }
+  std::memcpy(temporary, pathTemplate, std::strlen(pathTemplate) + 1);
   int fd = ::mkstemp(temporary);
   if (fd < 0)
   {
@@ -5817,8 +5832,25 @@ static bool bootstrapLocalProdigy(
     return false;
   }
 
-  String bootJSON;
+  String bootJSON, bootJSONPath = {};
   renderProdigyPersistentBootStateJSON(bootState, bootJSON);
+  // Boot state carries bootstrap SSH keys; process arguments are readable by
+  // every local user, so it travels through a private file like transport TLS.
+  if (!mothershipWritePrivateBootstrapTemporary(bootJSON, bootJSONPath, failure, "/var/lib/prodigy/boot.json.XXXXXX"))
+  {
+    Vault::secureClearString(bootJSON);
+    return false;
+  }
+  struct PrivateBootJSONFileScope final
+  {
+    String& path;
+    String& contents;
+    ~PrivateBootJSONFileScope()
+    {
+      if (!path.empty()) ::unlink(path.c_str());
+      Vault::secureClearString(contents);
+    }
+  } privateBootJSONFileScope {bootJSONPath, bootJSON};
 
   String transportTLSJSON = {}, transportTLSPath = {};
   if (initialLocalState != nullptr)
@@ -5853,8 +5885,8 @@ static bool bootstrapLocalProdigy(
   prodigyAppendShellSingleQuoted(persistCommand, installPaths.libraryDirectory);
   persistCommand.append(" "_ctv);
   prodigyAppendShellSingleQuoted(persistCommand, installPaths.binaryPath);
-  persistCommand.append(" --persist-only --reset-brain-snapshot --boot-json="_ctv);
-  prodigyAppendShellSingleQuoted(persistCommand, bootJSON);
+  persistCommand.append(" --persist-only --reset-brain-snapshot --boot-json-path="_ctv);
+  prodigyAppendShellSingleQuoted(persistCommand, bootJSONPath);
   if (!transportTLSPath.empty())
   {
     persistCommand.append(" --transport-tls-json-path="_ctv);
@@ -5864,6 +5896,14 @@ static bool bootstrapLocalProdigy(
   {
     return false;
   }
+
+  if (::unlink(bootJSONPath.c_str()) != 0 && errno != ENOENT)
+  {
+    if (failure) failure->snprintf<"failed to remove private local boot state: {}"_ctv>(String(std::strerror(errno)));
+    return false;
+  }
+  bootJSONPath.clear();
+  Vault::secureClearString(bootJSON);
 
   if (!transportTLSPath.empty())
   {

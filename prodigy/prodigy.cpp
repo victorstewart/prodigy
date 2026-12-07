@@ -6,6 +6,7 @@
 #include <prodigy/host.control.network.h>
 #include <prodigy/netdev.detect.h>
 #include <prodigy/runtime.trace.h>
+#include <prodigy/startup.inputs.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/persistent.writer.h>
 #include <prodigy/iaas/runtime/runtime.h>
@@ -26,9 +27,8 @@
 #include <sys/file.h>
 #include <sys/utsname.h>
 
-// Canonical Prodigy entrypoint. First boot is seeded by --boot-json or
-// --boot-json-path and all later boots come from the local TidesDB-backed
-// state database.
+// Canonical Prodigy entrypoint. First boot is seeded by --boot-json-path and
+// all later boots come from the local TidesDB-backed state database.
 
 static ProdigyPersistentStateStore persistentStateStore;
 static ProdigyPersistentBootState persistentBootState;
@@ -2269,54 +2269,30 @@ int main(int argc, char *argv[])
   ::umask(S_IRWXG | S_IRWXO);
 
   String bootJSON;
-  String bootJSONPath;
-  String transportTLSJSONPath;
-  bool persistOnly = false;
-  bool printBootState = false;
-  bool resetBrainSnapshot = false;
-
-  for (int i = 1; i < argc; ++i)
-  {
-    const char *arg = argv[i];
-
-    if (std::strncmp(arg, "--netdev=", 9) == 0)
-    {
-      prodigySetPrimaryNetworkDeviceOverride(arg + 9);
-    }
-    else if (std::strncmp(arg, "--boot-json=", 12) == 0)
-    {
-      bootJSON.assign(arg + 12);
-    }
-    else if (std::strncmp(arg, "--boot-json-path=", 17) == 0)
-    {
-      bootJSONPath.assign(arg + 17);
-    }
-    else if (std::strcmp(arg, "--persist-only") == 0)
-    {
-      persistOnly = true;
-    }
-    else if (std::strncmp(arg, "--transport-tls-json-path=", 26) == 0)
-    {
-      transportTLSJSONPath.assign(arg + 26);
-    }
-    else if (std::strcmp(arg, "--reset-brain-snapshot") == 0)
-    {
-      resetBrainSnapshot = true;
-    }
-    else if (std::strcmp(arg, "--print-boot-state") == 0)
-    {
-      printBootState = true;
-    }
-  }
-
   String failure;
+  ProdigyStartupArguments startupArguments = {};
+  if (prodigyParseStartupArguments(argc, argv, startupArguments, failure) == false)
+  {
+    std::fprintf(stderr, "%s\n", failure.c_str());
+    return EXIT_FAILURE;
+  }
+  if (startupArguments.haveNetdev)
+  {
+    prodigySetPrimaryNetworkDeviceOverride(startupArguments.netdev);
+  }
+  const String& bootJSONPath = startupArguments.bootJSONPath;
+  const String& transportTLSJSONPath = startupArguments.transportTLSJSONPath;
+  const bool persistOnly = startupArguments.persistOnly;
+  const bool printBootState = startupArguments.printBootState;
+  const bool resetBrainSnapshot = startupArguments.resetBrainSnapshot;
+
   if (prodigyEnforceSupportedKernel(failure) == false)
   {
     std::fprintf(stderr, "%s\n", failure.c_str());
     return EXIT_FAILURE;
   }
 
-  if (bootJSON.size() == 0 && bootJSONPath.size() > 0 && prodigyReadTextFile(bootJSONPath, bootJSON, failure) == false)
+  if (bootJSONPath.size() > 0 && prodigyReadTextFile(bootJSONPath, bootJSON, failure) == false)
   {
     std::fprintf(stderr, "failed to load prodigy boot json file: %s\n", failure.c_str());
     return EXIT_FAILURE;

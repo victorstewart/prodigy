@@ -26,7 +26,8 @@ stderr_log="${tmpdir}/stderr.log"
 stdout_log="${tmpdir}/stdout.log"
 state_db="${tmpdir}/state.tidesdb"
 trap 'rm -rf "${tmpdir}"' EXIT
-boot_json='{"bootstrapPeers":[{"isBrain":true,"addresses":[{"address":"127.0.0.1","cidr":0}]}],"nodeRole":"brain","controlSocketPath":"/run/prodigy/control.sock"}'
+boot_json_path="${tmpdir}/boot.json"
+(umask 077; printf '%s' '{"bootstrapPeers":[{"isBrain":true,"addresses":[{"address":"127.0.0.1","cidr":0}]}],"nodeRole":"brain","controlSocketPath":"/run/prodigy/control.sock"}' >"${boot_json_path}")
 
 # Force the host-match guard path by explicitly setting PRODIGY_HOST_NETNS_INO to self.
 run_prefix=(
@@ -41,7 +42,7 @@ set +e
 timeout --preserve-status -k 1s 8s \
    "${run_prefix[@]}" \
    strace -f -e bpf -qq \
-   "${PRODIGY_BIN}" --isolated --netdev=lo "--boot-json=${boot_json}" \
+   "${PRODIGY_BIN}" --isolated --netdev=lo "--boot-json-path=${boot_json_path}" \
    >"${stdout_log}" 2>"${stderr_log}"
 status="$?"
 set -e

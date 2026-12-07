@@ -59,8 +59,6 @@ run_machine()
       storage_mounts+="${target}"
    done
 
-   local boot_json
-   boot_json="$(<"${boot_path}")"
    local environment=(
       "PRODIGY_DEV_MODE=1"
       "PRODIGY_DEV_TEST_OVERCOMMIT_CPUS=1"
@@ -96,7 +94,7 @@ run_machine()
       [[ "$(findmnt -n -o FSTYPE -T "${PRODIGY_VDC_MACHINE_BPFFS}")" == "bpf" ]]
       mount --bind "${PRODIGY_VDC_MACHINE_BPFFS}" /sys/fs/bpf
       exec "$@"
-   ' _ /root/prodigy/prodigy --isolated --netdev=bond0 "--boot-json=${boot_json}" "--transport-tls-json-path=${transport_tls_path}"
+   ' _ /root/prodigy/prodigy --isolated --netdev=bond0 "--boot-json-path=${boot_path}" "--transport-tls-json-path=${transport_tls_path}"
 }
 
 prepare_spare_root()
