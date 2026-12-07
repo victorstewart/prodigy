@@ -3022,37 +3022,6 @@ static void testPrivateSessionExactFlowLease(TestSuite& suite)
   ingress.close(); egress.close();
 }
 
-static void testWriterIsolationPolicyLease(TestSuite& suite)
-{
-  String out = {}; out.assign(PRODIGY_TEST_BINARY_DIR); out.append("/container.egress.router.declared.ebpf.o"_ctv);
-  String in = {}; in.assign(PRODIGY_TEST_BINARY_DIR); in.append("/container.ingress.router.declared.ebpf.o"_ctv);
-  BPFProgram peer = {}, primary = {};
-  if (!suite.require(peer.load(out, "ct_egress"_ctv) && primary.load(in, "ct_ingress"_ctv),
-                     "writer_isolation_loads_both_policy_owners")) return;
-  container_network_policy normal = {}; normal.mode = CONTAINER_NETWORK_DECLARED_ONLY;
-  peer.setArrayElement("ct_net_policy"_ctv, 0, normal); primary.setArrayElement("ct_net_policy"_ctv, 0, normal);
-  Container container = {}; container.peer_program = &peer; container.primary_program = &primary;
-  const uint64_t now = 1'000'000'000ULL, deadline = now + 5'000'000'000ULL;
-  suite.expect(container.applyQualificationIsolation(42, now, deadline, false), "writer_isolation_installs_both");
-  bool active = false;
-  suite.expect(container.qualificationIsolationActive(42, now, active) && active, "writer_isolation_reads_exact_lease");
-  suite.expect(!container.applyQualificationIsolation(43, now, deadline, false), "writer_isolation_rejects_other_owner");
-  suite.expect(!container.applyQualificationIsolation(42, now, deadline + 1, false), "writer_isolation_retry_cannot_extend");
-  suite.expect(container.qualificationIsolationActive(42, deadline, active) && !active, "writer_isolation_expires");
-  suite.expect(container.applyQualificationIsolation(42, deadline, 0, true), "writer_isolation_release_clears_both");
-  bool frozen = false;
-  primary.openMap("ct_net_policy"_ctv, [&](int fd) { frozen = fd >= 0 && bpf_map_freeze(fd) == 0; });
-  if (suite.require(frozen, "writer_isolation_freezes_second_map_for_rollback")) {
-    suite.expect(!container.applyQualificationIsolation(44, now, deadline, false), "writer_isolation_second_map_failure_rejected");
-    container_network_policy first = {}; const __u32 key = 0;
-    suite.expect(lookupProgramMapElement(peer, "ct_net_policy"_ctv, key, first) &&
-        !first.isolationDeadlineNs && !first.isolationOwnerHi && !first.isolationOwnerLo,
-        "writer_isolation_second_map_failure_rolls_back_first");
-  }
-  container.peer_program = nullptr; container.primary_program = nullptr;
-  primary.close(); peer.close();
-}
-
 static void testAdoptedHostIngressOverlaySync(TestSuite& suite)
 {
   const char *parentNet = std::getenv("NAMETAG_PACKET_PARENT_NETNS");
@@ -3266,13 +3235,6 @@ int main(void)
   testPairingForwardingTables(suite);
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "pairing-forwarding-tables") == 0) {
     testContainerPeerEgressRouterPassesRemoteOverlayThroughHost(suite);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
-      only != nullptr && std::strcmp(only, "writer-isolation-policy") == 0)
-  {
-    testWriterIsolationPolicyLease(suite);
-    testPrivateSessionExactFlowLease(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY");

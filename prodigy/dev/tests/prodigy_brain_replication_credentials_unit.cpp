@@ -29933,101 +29933,6 @@ static void testNeuronContainerHandlerForwardsHealthyToBrain(TestSuite& suite)
   suite.expect(observedContainerUUID == container.plan.uuid, "neuron_container_healthy_preserves_container_uuid");
 }
 
-static void testNeuronRelaysOnlyBoundNametagQualificationApplicationReceipt(TestSuite& suite)
-{
-  TestNeuron neuron = {};
-  neuron.seedBrainStreamForTest(false);
-  neuron.setControlClusterUUIDForTest(uint128_t(0x5100));
-  Container container = {};
-  container.plan.uuid = uint128_t(0x5101);
-  container.plan.config.applicationID = 11;
-  container.plan.config.versionID = 0x5102;
-
-  ProdigyNametagQualificationApplicationReceipt receipt = {};
-  receipt.runUUID = 0x5103; receipt.row = 1; receipt.direction = 1; receipt.executionGeneration = 1; receipt.rowID.assign("row-1"_ctv);
-  receipt.descriptor = prodigyNametagQualificationDescriptor(ProdigyNametagQualificationRow::sequentialUserKeyWrites);
-  receipt.localClusterUUID = uint128_t(0x5100);
-  receipt.deploymentID = container.plan.config.deploymentID(); receipt.localContainerUUID = container.plan.uuid;
-  receipt.startedAtMilliseconds = 1; receipt.convergenceDeadlineAtMilliseconds = 2;
-  receipt.deadlineAtMilliseconds = 3; receipt.observedAtMilliseconds = 2;
-  receipt.canonicalApplicationReceipt.assign("application receipt"_ctv);
-  const String digest("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-  receipt.canonicalWitnessReceipt.assign("application receipt"_ctv); receipt.witnessDigest = digest;
-  receipt.canonicalDataDigest = digest; receipt.hotDigest = digest; receipt.coldDigest = digest;
-  receipt.radarDigest = digest; receipt.pulseDigest = digest; receipt.truthDigest = digest;
-  receipt.conflictWinnerDigest = digest; receipt.perUserIsolation = true; receipt.sessionFence = true;
-  receipt.truthClaimUniqueness = true; receipt.radarMutationAccepted = true;
-  receipt.pulseMutationAccepted = true; receipt.pass = true;
-  String encoded = {}; BitseryEngine::serialize(encoded, receipt);
-  String frame = {}; neuron.containerHandler(&container,
-      buildContainerMessage(frame, ContainerTopic::nametagQualificationApplicationReceipt, encoded));
-  uint32_t forwarded = 0;
-  forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *message) {
-    if (NeuronTopic(message->topic) != NeuronTopic::nametagQualificationApplicationReceipt) return;
-    uint8_t *cursor = message->args; String forwardedPayload = {}; Message::extractToStringView(cursor, forwardedPayload);
-    suite.expect(cursor == message->terminal() && forwardedPayload == encoded,
-                 "neuron_qualification_receipt_relays_unchanged_payload");
-    ++forwarded;
-  });
-  suite.expect(forwarded == 1, "neuron_qualification_receipt_relays_exact_container_evidence");
-
-  const uint64_t outboundBytes = neuron.brainOutboundForTest().size();
-  receipt.localContainerUUID = 0x5104; BitseryEngine::serialize(encoded, receipt); frame.clear();
-  neuron.containerHandler(&container,
-      buildContainerMessage(frame, ContainerTopic::nametagQualificationApplicationReceipt, encoded));
-  suite.expect(neuron.brainOutboundForTest().size() == outboundBytes,
-               "neuron_qualification_receipt_rejects_mismatched_container_uuid");
-  receipt.localContainerUUID = container.plan.uuid;
-  container.plan.config.applicationID = MeshRegistry::Nametag::applicationID;
-  receipt.deploymentID = container.plan.config.deploymentID();
-  BitseryEngine::serialize(encoded, receipt); frame.clear();
-  neuron.containerHandler(&container,
-      buildContainerMessage(frame, ContainerTopic::nametagQualificationApplicationReceipt, encoded));
-  suite.expect(neuron.brainOutboundForTest().size() == outboundBytes,
-               "neuron_qualification_receipt_rejects_app6");
-}
-
-static void testNeuronDeliversOnlyBoundNametagQualificationApplicationCommand(TestSuite& suite)
-{
-  TestNeuron neuron = {};
-  neuron.seedBrainStreamForTest(false);
-  neuron.setControlClusterUUIDForTest(uint128_t(0x5200));
-  Container container = {};
-  container.plan.uuid = uint128_t(0x5201);
-  container.plan.runtimeReady = true;
-  container.plan.config.applicationID = 11;
-  container.plan.config.versionID = 0x5202;
-  neuron.registerContainerForTest(&container);
-
-  ProdigyNametagQualificationApplicationCommand command = {};
-  command.runUUID = 0x5203; command.row = 1; command.direction = 1; command.executionGeneration = 1; command.rowID.assign("row-1"_ctv);
-  command.descriptor = prodigyNametagQualificationDescriptor(ProdigyNametagQualificationRow::sequentialUserKeyWrites);
-  command.localClusterUUID = 0x5200; command.deploymentID = container.plan.config.deploymentID();
-  command.canonicalClusterUUIDs = {0x5200, 0x5204, 0x5205};
-  command.startedAtMilliseconds = 1; command.convergenceDeadlineAtMilliseconds = 2;
-  command.deadlineAtMilliseconds = 3;
-  String encoded = {}; BitseryEngine::serialize(encoded, command);
-  String frame = {};
-  neuron.dispatchBrainMessageForTest(buildNeuronMessage(frame,
-      NeuronTopic::nametagQualificationApplicationCommand, container.plan.uuid, encoded));
-  uint32_t delivered = 0;
-  forEachMessageInBuffer(container.wBuffer, [&](Message *message) {
-    if (ContainerTopic(message->topic) != ContainerTopic::nametagQualificationApplicationCommand) return;
-    uint8_t *cursor = message->args; String payload = {}; Message::extractToStringView(cursor, payload);
-    suite.expect(cursor == message->terminal() && payload == encoded,
-                 "neuron_qualification_command_delivers_unchanged_payload");
-    ++delivered;
-  });
-  suite.expect(delivered == 1, "neuron_qualification_command_delivers_exact_live_app11");
-
-  const uint64_t deliveredBytes = container.wBuffer.size();
-  command.deploymentID += 1; BitseryEngine::serialize(encoded, command); frame.clear();
-  neuron.dispatchBrainMessageForTest(buildNeuronMessage(frame,
-      NeuronTopic::nametagQualificationApplicationCommand, container.plan.uuid, encoded));
-  suite.expect(container.wBuffer.size() == deliveredBytes,
-               "neuron_qualification_command_rejects_stale_deployment");
-}
-
 static void testNeuronStatefulPreparationBindsPersistedOwner(TestSuite& suite)
 {
   TestNeuron neuron = {};
@@ -30049,71 +29954,6 @@ static void testNeuronStatefulPreparationBindsPersistedOwner(TestSuite& suite)
       !neuron.credentialedPreparationMatchesForTest(owner + 1, owner + 1),
       "hot_preparation_rejects_owner_enrollment_disagreement");
 }
-
-static void testNeuronHandoffBarrierRelay(TestSuite& suite)
-{
-  TestNeuron neuron = {}; neuron.seedBrainStreamForTest(false); neuron.setControlClusterUUIDForTest(0x5400);
-  Container probe = {}, app = {};
-  probe.plan.uuid = 0x5401; probe.plan.config.applicationID = 11; probe.plan.config.versionID = 1; probe.plan.runtimeReady = true;
-  app.plan.uuid = 0x5402; app.plan.config.applicationID = 6; app.plan.config.versionID = 1; app.plan.runtimeReady = true;
-  neuron.registerContainerForTest(&probe); neuron.registerContainerForTest(&app);
-  ProdigyNametagHandoffBarrier b = {};
-  b.runUUID = 0x5403; b.nonce = 0x5404; b.clusterUUID = 0x5400; b.direction = 1; b.executionGeneration = 1;
-  b.probeDeploymentID = probe.plan.config.deploymentID(); b.appDeploymentID = app.plan.config.deploymentID();
-  b.probeContainerUUID = probe.plan.uuid; b.appContainerUUID = app.plan.uuid;
-  b.accountToken = 1; b.applicationInstance = app.plan.uuid; b.applicationGeneration = 3; b.registrationContext = 4; b.operationID = 5;
-  b.deadlineMilliseconds = Time::now<TimeResolution::ms>() + 10000;
-  String encoded = {}, frame = {}; BitseryEngine::serialize(encoded, b);
-  neuron.containerHandler(&probe, buildContainerMessage(frame, ContainerTopic::nametagHandoffBarrier, encoded));
-  const auto acceptedBytes = neuron.brainOutboundForTest().size();
-  suite.expect(acceptedBytes > 0, "handoff_barrier_accepts_exact_probe_sender");
-  frame.clear(); neuron.containerHandler(&app, buildContainerMessage(frame, ContainerTopic::nametagHandoffBarrier, encoded));
-  suite.expect(neuron.brainOutboundForTest().size() == acceptedBytes, "handoff_barrier_rejects_app_as_requester");
-  frame.clear(); neuron.dispatchBrainMessageForTest(buildNeuronMessage(frame, NeuronTopic::nametagHandoffBarrier, app.plan.uuid, encoded));
-  suite.expect(app.wBuffer.size() > 0, "handoff_barrier_delivers_exact_app");
-  b.response = b.configured = true; BitseryEngine::serialize(encoded, b); frame.clear();
-  neuron.containerHandler(&app, buildContainerMessage(frame, ContainerTopic::nametagHandoffBarrier, encoded));
-  suite.expect(neuron.brainOutboundForTest().size() > acceptedBytes, "handoff_barrier_accepts_exact_app_response");
-  const auto responseBytes = neuron.brainOutboundForTest().size();
-  frame.clear(); neuron.containerHandler(&probe, buildContainerMessage(frame, ContainerTopic::nametagHandoffBarrier, encoded));
-  suite.expect(neuron.brainOutboundForTest().size() == responseBytes, "handoff_barrier_rejects_probe_as_responder");
-}
-
-static void testBrainHandoffBarrierAuthorization(TestSuite& suite)
-{
-  ScopedRing ring = {}; StreamingTestBrain brain = {};
-  BrainBase *previousBrain = thisBrain; thisBrain = &brain;
-  brain.weAreMaster = true; brain.masterAuthorityEpoch = 9; brain.brainConfig.clusterUUID = 0x5400;
-  Machine machine = {}; machine.uuid = 0x5410; machine.neuron.machine = &machine; machine.neuron.connected = true;
-  machine.neuron.isFixedFile = true; machine.neuron.fslot = 19; machine.neuron.ioGeneration = 7;
-  ContainerView probe = {}, app = {}; probe.uuid = 0x5401; app.uuid = 0x5402;
-  probe.machine = app.machine = &machine; probe.runtimeReady = app.runtimeReady = true;
-  probe.applicationID = 11; app.applicationID = 6;
-  probe.deploymentID = (uint64_t(11) << 48) | 1; app.deploymentID = (uint64_t(6) << 48) | 1;
-  brain.containers.insert_or_assign(probe.uuid, &probe); brain.containers.insert_or_assign(app.uuid, &app);
-  Brain::NametagQualificationApplicationCommandDispatch dispatch = {};
-  dispatch.command.runUUID = 0x5403; dispatch.command.row = 2; dispatch.command.direction = 1;
-  dispatch.command.executionGeneration = 1; dispatch.command.localClusterUUID = 0x5400;
-  dispatch.command.deploymentID = probe.deploymentID; dispatch.command.convergenceDeadlineAtMilliseconds = Time::now<TimeResolution::ms>() + 20000;
-  dispatch.command.app6Routes.resize(2); dispatch.command.app6Routes[0].containerUUID = app.uuid;
-  dispatch.targetContainerUUID = probe.uuid; dispatch.app6DeploymentID = app.deploymentID;
-  dispatch.neuronMachineUUID = machine.uuid; dispatch.neuronIOGeneration = 7; dispatch.authorityEpoch = 9;
-  brain.nametagQualificationApplicationCommandDispatches.push_back(dispatch);
-  ProdigyNametagHandoffBarrier b = {}; b.runUUID = 0x5403; b.nonce = 0x5404; b.clusterUUID = 0x5400;
-  b.direction = 1; b.executionGeneration = 1; b.probeDeploymentID = probe.deploymentID;
-  b.probeContainerUUID = probe.uuid; b.appContainerUUID = app.uuid; b.applicationInstance = app.uuid;
-  b.accountToken = 1; b.applicationGeneration = 3; b.registrationContext = 4; b.operationID = 5;
-  b.deadlineMilliseconds = Time::now<TimeResolution::ms>() + 10000;
-  brain.receiveNametagHandoffBarrier(&machine.neuron, b);
-  suite.expect(brain.nametagHandoffBarriers.size() == 1 &&
-      brain.nametagHandoffBarriers[0].request.appDeploymentID == app.deploymentID,
-      "handoff_barrier_brain_resolves_exact_lease_container");
-  auto forged = b; forged.nonce++; forged.executionGeneration++;
-  brain.receiveNametagHandoffBarrier(&machine.neuron, forged);
-  suite.expect(brain.nametagHandoffBarriers.size() == 1, "handoff_barrier_brain_rejects_wrong_execution");
-  brain.containers.erase(probe.uuid); brain.containers.erase(app.uuid); thisBrain = previousBrain;
-}
-
 static void testNeuronSourceBaselineRelayRequiresApp11(TestSuite& suite)
 {
   const String digest("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
@@ -31743,20 +31583,18 @@ static void testBrainStatefulSourceCutHandler(TestSuite& suite)
   --container.nCrashes;
   brain.statefulStoreReceiptCaches.clear(); brain.statefulStoreSeedAuthorityCaches.clear();
 
-  auto seedAuthority = recovery.authority;
-  seedAuthority.protocolVersion = ProdigyStatefulStoreSeedAuthority::qualificationSeedFaultVersion;
-  seedAuthority.retainUntilMilliseconds = Time::now<TimeResolution::ms>() + 60'000;
-  seedAuthority.qualificationRunUUID = 0xa001; seedAuthority.qualificationChallengeUUID = 0xa002;
-  seedAuthority.qualificationExecutionGeneration = 1;
-  seedAuthority.qualificationDeadlineAtMilliseconds = seedAuthority.retainUntilMilliseconds - 1000;
-  auto wrongAuthority = seedAuthority; ++wrongAuthority.operationUUID;
+  // A remote seed authority must match the durable seed scope for this exact
+  // operation before any worker dispatch.
   const auto beforeWrongScope = machine.neuron.wBuffer.size();
-  suite.expect(!brain.applyStatefulStoreSeedAuthority(wrongAuthority) && machine.neuron.wBuffer.size() == beforeWrongScope,
+  auto wrongAuthority = recovery.authority;
+  wrongAuthority.retainUntilMilliseconds = Time::now<TimeResolution::ms>() + 60'000;
+  ++wrongAuthority.operationUUID;
+  suite.expect(!brain.applyStatefulStoreSeedAuthority(wrongAuthority) && machine.neuron.wBuffer.size() == beforeWrongScope &&
+      brain.statefulStoreSeedAuthorityCaches.empty(),
       "remote_seed_rejects_a_different_operation_on_the_same_worker_stream");
-  auto graphSeed = seedAuthority;
+  auto graphSeed = recovery.authority;
   graphSeed.protocolVersion = ProdigyStatefulStoreSeedAuthority::sourceCutVersion;
-  graphSeed.qualificationRunUUID = graphSeed.qualificationChallengeUUID = 0;
-  graphSeed.qualificationExecutionGeneration = graphSeed.qualificationDeadlineAtMilliseconds = 0;
+  graphSeed.retainUntilMilliseconds = Time::now<TimeResolution::ms>() + 60'000;
   graphSeed.applicationID = MeshRegistry::Radar::applicationID;
   graphSeed.storeKind = DeploymentIdentityStoreKind::graph;
   graphSeed.targetDeploymentID = (uint64_t(graphSeed.applicationID) << 48) | 1;
@@ -31764,33 +31602,12 @@ static void testBrainStatefulSourceCutHandler(TestSuite& suite)
   suite.expect(prodigyStatefulStoreSeedAuthorityValid(graphSeed) &&
       !brain.applyStatefulStoreSeedAuthority(graphSeed) && machine.neuron.wBuffer.size() == beforeWrongScope,
       "remote_single_group_graph_seed_refuses_unscoped_authority_without_dispatch");
-  if (suite.require(brain.applyStatefulStoreSeedAuthority(seedAuthority) && !brain.statefulStoreSeedAuthorityCaches.empty(),
-                    "brain_seed_fault_installs_marked_authority")) {
-  ProdigyNametagQualificationSeedFault seedArm = {}; seedArm.authority = seedAuthority;
-  seedArm.runUUID = seedAuthority.qualificationRunUUID; seedArm.challengeUUID = seedAuthority.qualificationChallengeUUID;
-  seedArm.executionGeneration = seedAuthority.qualificationExecutionGeneration;
-  seedArm.deadlineAtMilliseconds = seedAuthority.qualificationDeadlineAtMilliseconds;
-  seedArm.stage = ProdigyNametagQualificationSeedFaultStage::arm;
-  auto pendingArm = brain.nametagQualificationSeedFaultOperation(seedArm);
-  suite.expect(pendingArm.response && !pendingArm.ready && pendingArm.failure.empty() &&
-      !brain.statefulStoreSeedAuthorityCaches.front().qualificationArmAcknowledged,
-      "brain_seed_fault_waits_for_native_arm");
-  auto nativeArm = seedArm; nativeArm.response = nativeArm.ready = true;
-  auto wrongArm = nativeArm; ++wrongArm.challengeUUID;
-  String seedBytes, seedFrame; BitseryEngine::serialize(seedBytes, wrongArm);
-  brain.neuronHandler(&machine.neuron, buildNeuronMessage(seedFrame, NeuronTopic::nametagQualificationSeedFault, container.uuid, seedBytes));
-  suite.expect(!brain.statefulStoreSeedAuthorityCaches.front().qualificationArmAcknowledged,
-      "brain_seed_fault_rejects_wrong_native_challenge");
-  BitseryEngine::serialize(seedBytes, nativeArm); ++container.nCrashes;
-  brain.neuronHandler(&machine.neuron, buildNeuronMessage(seedFrame, NeuronTopic::nametagQualificationSeedFault, container.uuid, seedBytes));
-  suite.expect(!brain.statefulStoreSeedAuthorityCaches.front().qualificationArmAcknowledged,
-      "brain_seed_fault_rejects_changed_incarnation");
-  --container.nCrashes;
-  brain.neuronHandler(&machine.neuron, buildNeuronMessage(seedFrame, NeuronTopic::nametagQualificationSeedFault, container.uuid, seedBytes));
-  suite.expect(brain.statefulStoreSeedAuthorityCaches.front().qualificationArmAcknowledged &&
-      brain.nametagQualificationSeedFaultOperation(seedArm).ready,
-      "brain_seed_fault_accepts_exact_current_native_arm");
-  }
+  // Version 5 carried the retired seed-fault qualification and is never admitted.
+  auto retiredSeedAuthority = recovery.authority;
+  retiredSeedAuthority.protocolVersion = ProdigyStatefulStoreSeedAuthority::retiredQualificationSeedFaultVersion;
+  retiredSeedAuthority.retainUntilMilliseconds = Time::now<TimeResolution::ms>() + 60'000;
+  suite.expect(!brain.applyStatefulStoreSeedAuthority(retiredSeedAuthority) && brain.statefulStoreSeedAuthorityCaches.empty(),
+      "brain_seed_authority_rejects_retired_qualification_version");
   brain.statefulStoreSeedAuthorityCaches.clear();
 
   ProdigyStatefulStoreSourceCut request = {};
@@ -31873,47 +31690,6 @@ static void testBrainStatefulSourceCutHandler(TestSuite& suite)
     suite.expect(!brain.statefulSourceCutOperation(remembered).failure.empty(),
                  "brain_source_cut_remembered_challenge_fails_after_cache_loss");
   }
-  ProdigyNametagQualificationCousinTransport transport = {};
-  transport.runUUID = 0x8401; transport.memberRequestUUID = 0x8402; transport.executionGeneration = 1;
-  transport.deadlineAtMilliseconds = Time::now<TimeResolution::ms>() + 60000;
-  transport.stage = ProdigyNametagQualificationCousinStage::arm;
-  auto& session = transport.session;
-  session.pairUUID = 0x8403; session.routeUUID = 0x8404; session.sourcePermissionUUID = 0x8405;
-  session.destinationPermissionUUID = 0x8406; session.sourceClusterUUID = brain.brainConfig.clusterUUID;
-  session.destinationClusterUUID = 0x8407; session.sourceDeploymentID = container.deploymentID;
-  session.destinationDeploymentID = 0x8408; session.sourceContainerUUID = container.uuid;
-  session.destinationContainerUUID = 0x8409; session.sessionUUID = 0x8410; session.sessionGeneration = 1;
-  session.routeGeneration = session.sourcePermissionAuthorityGeneration = session.successorRouteGeneration = 1;
-  session.successorRouteUUID = 0x8411; session.successorSourcePermissionUUID = 0x8412;
-  Brain::NametagQualificationCousinTransportDispatch transportCache = {};
-  transportCache.initial = transportCache.request = transport; transportCache.neuronMachineUUID = machine.uuid;
-  transportCache.neuronIOGeneration = machine.neuron.ioGeneration; transportCache.authorityEpoch = brain.masterAuthorityEpoch;
-  transportCache.crashCount = container.nCrashes;
-  BrainReplicatedContainerRuntimeState transportRuntime = {};
-  suite.expect(brain.captureReplicatedContainerRuntimeState(&container, transportRuntime) &&
-      prodigyStatefulServingRuntimeDigest(transportRuntime, transportCache.planSHA256),
-      "brain_cousin_transport_captures_source_plan");
-  brain.nametagQualificationCousinTransportDispatches.push_back(transportCache);
-  auto transportReply = transport; transportReply.response = transportReply.ready = true; transportReply.session.healthy = true;
-  String transportBytes, transportFrame; auto wrongTransport = transportReply; ++wrongTransport.memberRequestUUID;
-  BitseryEngine::serialize(transportBytes, wrongTransport);
-  brain.neuronHandler(&machine.neuron, buildNeuronMessage(transportFrame, NeuronTopic::nametagQualificationCousinTransport, container.uuid, transportBytes));
-  suite.expect(!brain.nametagQualificationCousinTransportDispatches.back().receipt.ready,
-      "brain_cousin_transport_rejects_wrong_challenge");
-  BitseryEngine::serialize(transportBytes, transportReply); ++container.nCrashes;
-  brain.neuronHandler(&machine.neuron, buildNeuronMessage(transportFrame, NeuronTopic::nametagQualificationCousinTransport, container.uuid, transportBytes));
-  suite.expect(!brain.nametagQualificationCousinTransportDispatches.back().receipt.ready,
-      "brain_cousin_transport_rejects_changed_incarnation");
-  --container.nCrashes;
-  ++deployment.plan.config.memoryMB;
-  brain.neuronHandler(&machine.neuron, buildNeuronMessage(transportFrame, NeuronTopic::nametagQualificationCousinTransport, container.uuid, transportBytes));
-  suite.expect(!brain.nametagQualificationCousinTransportDispatches.back().receipt.ready,
-      "brain_cousin_transport_rejects_changed_plan");
-  --deployment.plan.config.memoryMB;
-  brain.neuronHandler(&machine.neuron, buildNeuronMessage(transportFrame, NeuronTopic::nametagQualificationCousinTransport, container.uuid, transportBytes));
-  suite.expect(brain.nametagQualificationCousinTransportDispatches.back().receipt.ready,
-      "brain_cousin_transport_accepts_exact_authenticated_response");
-  brain.nametagQualificationCousinTransportDispatches.clear();
   deployment.containers.erase(&container); brain.containers.erase(container.uuid);
   brain.deployments.erase(deployment.plan.config.deploymentID()); brain.machines.erase(&machine);
   thisNeuron = previousNeuron; thisBrain = previousBrain;
@@ -46019,61 +45795,6 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
               return prodigyResolveTransportCredentialBootstrapPeer(local, claimed, "brain-neuron"_ctv,
                   psk.data(), context, peerUUID);
             }) && completeTransportHandshake(stream, remote), "transport_lifecycle_owner_authenticates_target_credential");
-    // Drive the same Neuron owner through a real negotiated Brain stream;
-    // a mismatched source tuple must never reach either process.
-    TestNeuron witnessNeuron = {};
-    witnessNeuron.uuid = peerBUUID;
-    Machine witnessMachine = {}; witnessMachine.uuid = peerBUUID;
-    witnessMachine.neuron.machine = &witnessMachine; witnessMachine.neuron.connected = true;
-    witnessMachine.neuron.isFixedFile = true; witnessMachine.neuron.fslot = 46;
-    witnessMachine.neuron.ioGeneration = 1;
-    suite.require(witnessNeuron.seedAuthenticatedBrainTransportForTest(local),
-                  "qualification_transport_neuron_starts_authenticated_control");
-    reserveTransportStream(*witnessNeuron.brainStreamForTest());
-    reserveTransportStream(witnessMachine.neuron);
-    suite.require(owner.beginInternalControlTransport(&witnessMachine.neuron, false,
-                      ProdigyTransportCredentialNodeRole::neuron, peerBUUID) &&
-                      completeTransportHandshake(witnessMachine.neuron, *witnessNeuron.brainStreamForTest()),
-                  "qualification_transport_neuron_negotiates_authenticated_control");
-    Container witnessContainer = {}; witnessContainer.plan.uuid = 0x9af8;
-    witnessContainer.plan.runtimeReady = true; witnessContainer.plan.config.applicationID = 3;
-    witnessContainer.plan.config.versionID = 1;
-    witnessNeuron.registerContainerForTest(&witnessContainer);
-    ProdigyNametagQualificationCousinTransport witness = {};
-    witness.runUUID = 0x9af9; witness.memberRequestUUID = 0x9afa; witness.executionGeneration = 1;
-    witness.deadlineAtMilliseconds = Time::now<TimeResolution::ms>() + 30000;
-    witness.stage = ProdigyNametagQualificationCousinStage::arm;
-    auto& ws = witness.session;
-    ws.pairUUID = 0x9afb; ws.routeUUID = 0x9afc; ws.sourcePermissionUUID = 0x9afd;
-    ws.destinationPermissionUUID = 0x9afe; ws.sourceClusterUUID = clusterUUID;
-    ws.destinationClusterUUID = 0x9aff; ws.sourceDeploymentID = witnessContainer.plan.config.deploymentID();
-    ws.destinationDeploymentID = 0x9b00; ws.sourceContainerUUID = witnessContainer.plan.uuid;
-    ws.destinationContainerUUID = 0x9b01; ws.sessionUUID = 0x9b02; ws.sessionGeneration = 1;
-    ws.routeGeneration = ws.sourcePermissionAuthorityGeneration = ws.successorRouteGeneration = 1;
-    ws.successorRouteUUID = 0x9b03; ws.successorSourcePermissionUUID = 0x9b04;
-    String witnessEncoded = {}, witnessFrame = {}; BitseryEngine::serialize(witnessEncoded, witness);
-    witnessNeuron.dispatchBrainMessageForTest(buildNeuronMessage(witnessFrame,
-        NeuronTopic::nametagQualificationCousinTransport, witnessContainer.plan.uuid, witnessEncoded));
-    const auto forwarded = witnessContainer.wBuffer.size();
-    suite.expect(forwarded > 0, "qualification_transport_neuron_forwards_exact_bound_request");
-    ++witness.session.sourceDeploymentID; BitseryEngine::serialize(witnessEncoded, witness); witnessFrame.clear();
-    witnessNeuron.dispatchBrainMessageForTest(buildNeuronMessage(witnessFrame,
-        NeuronTopic::nametagQualificationCousinTransport, witnessContainer.plan.uuid, witnessEncoded));
-    suite.expect(witnessContainer.wBuffer.size() == forwarded,
-                 "qualification_transport_neuron_rejects_wrong_deployment_request");
-    --witness.session.sourceDeploymentID;
-    witness.response = witness.ready = true; witness.session.healthy = true;
-    BitseryEngine::serialize(witnessEncoded, witness); witnessFrame.clear();
-    const auto beforeReply = witnessNeuron.brainStreamForTest()->nBytesToSend();
-    witnessNeuron.containerHandler(&witnessContainer, buildContainerMessage(witnessFrame,
-        ContainerTopic::nametagQualificationCousinTransport, witnessEncoded));
-    const auto afterReply = witnessNeuron.brainStreamForTest()->nBytesToSend();
-    suite.expect(afterReply > beforeReply, "qualification_transport_neuron_forwards_exact_native_reply");
-    ++witness.session.sourceContainerUUID; BitseryEngine::serialize(witnessEncoded, witness); witnessFrame.clear();
-    witnessNeuron.containerHandler(&witnessContainer, buildContainerMessage(witnessFrame,
-        ContainerTopic::nametagQualificationCousinTransport, witnessEncoded));
-    suite.expect(witnessNeuron.brainStreamForTest()->nBytesToSend() == afterReply,
-                 "qualification_transport_neuron_rejects_wrong_container_reply");
     stream.transportPeerProjectionCapable = true;
     stream.transportCredentialLifecycleCapable = true;
     stream.transportPeerProjectionIOGeneration = stream.ioGeneration;
@@ -47984,36 +47705,6 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
           permissionBrain.receiveCousinSessionLocalAck(&selfMachine.neuron, sourceApp.uuid, ack);
           suite.expect(permissionBrain.cousinSessions.front().sourceActivated,
                        "cousin_session_source_becomes_active_after_exact_ack");
-          // Resolve the qualification challenge from the actual authenticated
-          // session, then keep the original challenge across a lease renewal.
-          ProdigyNametagQualificationCousinTransport qualification = {};
-          qualification.runUUID = 0x9c60; qualification.executionGeneration = 1;
-          qualification.deadlineAtMilliseconds = Time::now<TimeResolution::ms>() + 30000;
-          qualification.stage = ProdigyNametagQualificationCousinStage::arm;
-          auto& qualificationSession = qualification.session;
-          const auto& established = permissionBrain.cousinSessions.front();
-          qualificationSession.pairUUID = sessionRoute.pairUUID; qualificationSession.routeUUID = sessionRoute.routeUUID;
-          qualificationSession.sourcePermissionUUID = established.record.sourcePermission.permissionUUID;
-          qualificationSession.destinationPermissionUUID = established.record.destination.permission.permissionUUID;
-          qualificationSession.sourceClusterUUID = established.record.sourcePermission.localClusterUUID;
-          qualificationSession.destinationClusterUUID = established.record.destination.permission.localClusterUUID;
-          qualificationSession.sourceDeploymentID = established.record.sourcePermission.localDeploymentID;
-          qualificationSession.destinationDeploymentID = established.record.destination.permission.localDeploymentID;
-          qualificationSession.routeGeneration = sessionRoute.generation;
-          qualificationSession.sourcePermissionAuthorityGeneration = established.record.sourcePermission.acceptedAuthorityGeneration;
-          qualificationSession.successorRouteUUID = 0x9c61; qualificationSession.successorSourcePermissionUUID = 0x9c62;
-          qualificationSession.successorRouteGeneration = sessionRoute.generation + 1;
-          auto resolved = permissionBrain.nametagQualificationCousinTransportOperation(qualification);
-          suite.expect(resolved.failure.empty() && resolved.memberRequestUUID &&
-                           resolved.session.sourceContainerUUID == sourceApp.uuid &&
-                           resolved.session.sessionUUID == established.record.sessionUUID &&
-                           resolved.session.sessionGeneration == established.leaseGeneration,
-                       "qualification_transport_resolves_current_authenticated_source_session");
-          auto boundQualification = resolved; boundQualification.response = false;
-          selfMachine.neuron.wBuffer.clear();
-          auto dispatchedQualification = permissionBrain.nametagQualificationCousinTransportOperation(boundQualification);
-          suite.expect(dispatchedQualification.failure.empty() && !selfMachine.neuron.wBuffer.empty(),
-                       "qualification_transport_dispatches_resolved_arm_to_native_owner");
           permissionBrain.cousinSessions.front().nextRenewalMs = Time::msSinceBoot() - 1;
           permissionBrain.driveCousinSessions();
           suite.expect(permissionBrain.cousinSessions.size() == 1 &&
@@ -48031,14 +47722,6 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
             permissionBrain.receiveCousinSessionLocalAck(&selfMachine.neuron, sourceApp.uuid, ack);
             suite.expect(!permissionBrain.cousinSessions.front().awaitingLocalAck,
                          "cousin_session_source_accepts_current_generation_renewal_ack");
-            selfMachine.neuron.wBuffer.clear();
-            auto renewedQualification = permissionBrain.nametagQualificationCousinTransportOperation(boundQualification);
-            suite.expect(renewedQualification.failure.empty() &&
-                             renewedQualification.memberRequestUUID == boundQualification.memberRequestUUID &&
-                             renewedQualification.session.sessionUUID == boundQualification.session.sessionUUID &&
-                             !selfMachine.neuron.wBuffer.empty(),
-                         "qualification_transport_retries_original_arm_after_same_session_renewal");
-            permissionBrain.nametagQualificationCousinTransportDispatches.clear();
             const auto oldPermission = permissionBrain.masterAuthorityRuntimeState.localCousinServicePermissions.front();
             auto revokeRequest = permissionRequest;
             revokeRequest.expectedAuthorityGeneration = permissionBrain.masterAuthorityRuntimeState.generation;
@@ -51761,16 +51444,6 @@ int main(void)
     if (createdRing) Ring::shutdownForExec();
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (const char *only = getenv("PRODIGY_TEST_ONLY");
-      only != nullptr && strcmp(only, "nametag-qualification-relay") == 0)
-  {
-    testNeuronRelaysOnlyBoundNametagQualificationApplicationReceipt(suite);
-    testNeuronDeliversOnlyBoundNametagQualificationApplicationCommand(suite);
-    testNeuronHandoffBarrierRelay(suite);
-    testBrainHandoffBarrierAuthorization(suite);
-    if (createdRing) Ring::shutdownForExec();
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
   if (std::getenv("PRODIGY_TEST_TASK_LIFECYCLE_ONLY") != nullptr)
   {
     testNeuronCloseHandlerPaths(suite);
@@ -52059,8 +51732,6 @@ int main(void)
   testNeuronPushContainerRefreshesTrackedWormholes(suite);
   testNeuronRecvAndSendSocketWrappers(suite);
   testNeuronContainerHandlerForwardsHealthyToBrain(suite);
-  testNeuronRelaysOnlyBoundNametagQualificationApplicationReceipt(suite);
-  testNeuronDeliversOnlyBoundNametagQualificationApplicationCommand(suite);
   testNeuronStatefulPreparationBindsPersistedOwner(suite);
   testNeuronSourceBaselineRelayRequiresApp11(suite);
   testBrainSourceBaselineQueryRecoversReceipt(suite);

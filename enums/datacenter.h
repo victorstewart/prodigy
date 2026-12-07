@@ -102,11 +102,11 @@ enum class MothershipTopic : uint16_t {
   pullCrossClusterPrivateBGPWithdrawalReceipt,
   crossClusterMasqueGatewayReadinessReceipt,
   applyNametagAllMastersSeedAuthority,
-  // Versioned authenticated request/response for the frozen Nametag
-  // qualification matrix. Appended: MothershipTopic is wire-stable.
-  nametagQualification,
-  // EWR-only source population is deliberately outside the 17-row
-  // qualification matrix.  A legacy Brain must reject this framed request.
+  // 63 carried the retired three-site Nametag qualification matrix. The slot
+  // stays reserved (never reuse or renumber); Brain ingress rejects it.
+  reserved63,
+  // Single-site source population. A legacy Brain must reject this framed
+  // request.
   nametagSourceBaseline,
   statefulStoreSourceCut,
   statefulStoreProofRecovery,
@@ -265,8 +265,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "crossClusterMasqueGatewayReadinessReceipt";
     case MothershipTopic::applyNametagAllMastersSeedAuthority:
       return "applyNametagAllMastersSeedAuthority";
-    case MothershipTopic::nametagQualification:
-      return "nametagQualification";
+    case MothershipTopic::reserved63:
+      return "reserved63";
     case MothershipTopic::nametagSourceBaseline:
       return "nametagSourceBaseline";
     case MothershipTopic::statefulStoreSourceCut:
@@ -409,25 +409,24 @@ enum class NeuronTopic : uint16_t {
   // Live gateway readiness is reported by the selected Neuron to its Brain.
   // Append this wire topic so every previously assigned value remains stable.
   crossClusterMasqueGatewayReadinessReceipt,
-  // Application-owned Nametag qualification evidence, relayed unchanged over
-  // the authenticated container -> Neuron -> Brain boundary.
-  nametagQualificationApplicationReceipt,
-  // Brain -> exact App11 probe execution command. The reply travels on the
-  // independently framed receipt topic above.
-  nametagQualificationApplicationCommand,
+  // 63, 64, 69, 70 and 72-75 carried the retired three-site Nametag
+  // qualification. The slots stay reserved (never reuse or renumber); ingress
+  // rejects them.
+  reserved63,
+  reserved64,
   // Neuron-owned proof that private BGP and the exact peer-site /96 fallback
   // are usable for the current authenticated MASQUE authority.
   crossClusterPrivateBGPReadinessReceipt,
   nametagSourceBaseline,
   statefulStoreSourceCut,
   statefulStoreProofRecovery,
-  nametagHandoffBarrier,
-  nametagQualificationCousinTransport,
+  reserved69,
+  reserved70,
   crossClusterPathFault,
-  nametagQualificationReplay,
-  nametagQualificationWriterIsolation,
-  nametagQualificationSeedFault,
-  nametagQualificationMachineBoot,
+  reserved72,
+  reserved73,
+  reserved74,
+  reserved75,
   globalSingleWriterControl,
   statefulStoreReseed,
   statefulLocalTopologyHandoff = 78,
@@ -464,18 +463,17 @@ enum class ContainerTopic : uint16_t {
   app6TruthMeshReceipt,
   statefulStoreReceipt,
   statefulStoreSeedAuthority,
-  // This is application evidence only; Brain must join it with native store
-  // and topology observations before replying to Mothership qualification.
-  nametagQualificationApplicationReceipt,
-  // Exact, bounded qualification work sent only to the selected App11 probe.
-  nametagQualificationApplicationCommand,
+  // 24, 25 and 29-32 carried the retired three-site Nametag qualification.
+  // The slots stay reserved (never reuse or renumber); ingress rejects them.
+  reserved24,
+  reserved25,
   nametagSourceBaseline,
   statefulStoreSourceCut,
   statefulStoreProofRecovery,
-  nametagHandoffBarrier,
-  nametagQualificationCousinTransport,
-  nametagQualificationReplay,
-  nametagQualificationSeedFault,
+  reserved29,
+  reserved30,
+  reserved31,
+  reserved32,
   globalSingleWriterControl,
   statefulStoreReseed,
   statefulLocalTopologyHandoff = 35,

@@ -1926,8 +1926,6 @@ public:
   ContainerPlan plan;
   StatefulLocalTopologyHandoffFrame statefulLocalTopologyHandoffRequest;
   uint64_t statefulLocalTopologyHandoffBrainGeneration = 0;
-  ProdigyNametagQualificationWriterIsolation qualificationIsolationArm = {};
-  uint64_t qualificationIsolationDeadlineNs = 0;
   uint64_t neuronScalingDimensionsMask = 0;
   uint32_t neuronMetricsCadenceMs = 0;
   TimeoutPacket *killSwitch = nullptr; // must be a pointer otherwise if they container gets destroyed the packet is also destroyed
@@ -3039,81 +3037,6 @@ public:
     container_network_policy denied = {};
     attached->setArrayElement("ct_net_policy"_ctv, 0, denied);
     primary_program = attached;
-    return true;
-  }
-
-  // This is the existing per-container policy owner. An exact nonzero owner
-  // may install/retry or release its cut; another owner cannot replace it.
-  // The kernel deadline independently restores the normal policy on expiry.
-  bool applyQualificationIsolation(uint128_t owner, uint64_t nowNs,
-                                   uint64_t deadlineNs, bool release)
-  {
-    constexpr uint64_t maximumDurationNs = 60'000'000'000ULL;
-    if (!owner || !nowNs || (!release && (deadlineNs <= nowNs || deadlineNs - nowNs > maximumDurationNs)) ||
-        !containerNetworkPolicyMapCompatible(peer_program) ||
-        !containerNetworkPolicyMapCompatible(primary_program)) return false;
-    const uint64_t hi = uint64_t(owner >> 64), lo = uint64_t(owner);
-    bool success = false;
-    peer_program->openMap("ct_net_policy"_ctv, [&](int peerFD) {
-      if (peerFD < 0) return;
-      primary_program->openMap("ct_net_policy"_ctv, [&](int primaryFD) {
-        if (primaryFD < 0) return;
-        const __u32 key = 0; const int fds[] = {peerFD, primaryFD};
-        container_network_policy previous[2] = {}, next[2] = {}, observed = {};
-        for (unsigned i = 0; i < 2; ++i) {
-          if (bpf_map_lookup_elem(fds[i], &key, &previous[i]) != 0) return;
-          const auto& old = previous[i];
-          if (old.isolationDeadlineNs > nowNs &&
-              (old.isolationOwnerHi != hi || old.isolationOwnerLo != lo)) return;
-          // A retry must never extend a lease already installed in the kernel.
-          if (!release && old.isolationDeadlineNs > nowNs &&
-              old.isolationDeadlineNs != deadlineNs) return;
-          if (release && (old.isolationOwnerHi != hi || old.isolationOwnerLo != lo)) return;
-          next[i] = old; next[i].isolationDeadlineNs = release ? 0 : deadlineNs;
-          next[i].isolationOwnerHi = release ? 0 : hi;
-          next[i].isolationOwnerLo = release ? 0 : lo;
-        }
-        if (bpf_map_update_elem(fds[0], &key, &next[0], BPF_ANY) != 0) return;
-        if (bpf_map_update_elem(fds[1], &key, &next[1], BPF_ANY) != 0) {
-          (void)bpf_map_update_elem(fds[0], &key, &previous[0], BPF_ANY); return;
-        }
-        success = true;
-        for (unsigned i = 0; i < 2; ++i) {
-          if (bpf_map_lookup_elem(fds[i], &key, &observed) != 0 ||
-              std::memcmp(&observed, &next[i], sizeof(observed)) != 0) success = false;
-        }
-        if (!success) for (unsigned i = 0; i < 2; ++i)
-          (void)bpf_map_update_elem(fds[i], &key, &previous[i], BPF_ANY);
-      });
-    });
-    return success;
-  }
-
-  bool qualificationIsolationState(uint128_t& owner, uint64_t& deadlineNs) const
-  {
-    owner = 0; deadlineNs = 0;
-    if (!containerNetworkPolicyMapCompatible(peer_program) ||
-        !containerNetworkPolicyMapCompatible(primary_program)) return false;
-    container_network_policy values[2] = {}; bool read[2] = {};
-    BPFProgram *programs[] = {peer_program, primary_program};
-    for (unsigned i = 0; i < 2; ++i) programs[i]->openMap("ct_net_policy"_ctv, [&](int fd) {
-      const __u32 key = 0;
-      read[i] = fd >= 0 && bpf_map_lookup_elem(fd, &key, &values[i]) == 0;
-    });
-    if (!read[0] || !read[1] || values[0].isolationDeadlineNs != values[1].isolationDeadlineNs ||
-        values[0].isolationOwnerHi != values[1].isolationOwnerHi ||
-        values[0].isolationOwnerLo != values[1].isolationOwnerLo) return false;
-    owner = (uint128_t(values[0].isolationOwnerHi) << 64) | values[0].isolationOwnerLo;
-    deadlineNs = values[0].isolationDeadlineNs;
-    return true;
-  }
-
-  bool qualificationIsolationActive(uint128_t owner, uint64_t nowNs, bool& active) const
-  {
-    uint128_t observedOwner = 0; uint64_t deadline = 0; active = false;
-    if (!owner || !nowNs || !qualificationIsolationState(observedOwner, deadline) ||
-        observedOwner != owner) return false;
-    active = deadline > nowNs;
     return true;
   }
 

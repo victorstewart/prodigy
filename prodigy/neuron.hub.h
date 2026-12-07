@@ -984,9 +984,6 @@ public:
             (void)target->nametagSourceBaseline(envelope);
           break;
         }
-      case ContainerTopic::nametagQualificationApplicationReceipt:
-      case ContainerTopic::nametagQualificationApplicationCommand:
-        break;
       case ContainerTopic::wormholesRefresh:
         {
           if (args >= terminal)

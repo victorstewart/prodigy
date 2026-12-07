@@ -1103,6 +1103,73 @@ int main(void)
   }
 
   {
+    // The three-site Nametag qualification left; its positional Mothership,
+    // Neuron and container topics stay reserved and every payload is rejected.
+    static_assert(uint16_t(MothershipTopic::reserved63) == 63);
+    static_assert(uint16_t(MothershipTopic::nametagSourceBaseline) == 64);
+    static_assert(uint16_t(NeuronTopic::reserved63) == 63);
+    static_assert(uint16_t(NeuronTopic::reserved64) == 64);
+    static_assert(uint16_t(NeuronTopic::nametagSourceBaseline) == 66);
+    static_assert(uint16_t(NeuronTopic::reserved69) == 69);
+    static_assert(uint16_t(NeuronTopic::reserved70) == 70);
+    static_assert(uint16_t(NeuronTopic::reserved72) == 72);
+    static_assert(uint16_t(NeuronTopic::reserved73) == 73);
+    static_assert(uint16_t(NeuronTopic::reserved74) == 74);
+    static_assert(uint16_t(NeuronTopic::reserved75) == 75);
+    static_assert(uint16_t(ContainerTopic::reserved24) == 24);
+    static_assert(uint16_t(ContainerTopic::reserved25) == 25);
+    static_assert(uint16_t(ContainerTopic::nametagSourceBaseline) == 26);
+    static_assert(uint16_t(ContainerTopic::reserved29) == 29);
+    static_assert(uint16_t(ContainerTopic::reserved30) == 30);
+    static_assert(uint16_t(ContainerTopic::reserved31) == 31);
+    static_assert(uint16_t(ContainerTopic::reserved32) == 32);
+    String encoded;
+    encoded.assign("payload"_ctv);
+    String frame;
+    Message::construct(frame, MothershipTopic::reserved63, encoded);
+    Message *message = reinterpret_cast<Message *>(frame.data());
+    const bool mothershipRejected =
+        !ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal());
+    bool neuronRejected = true;
+    for (NeuronTopic topic : {NeuronTopic::reserved63, NeuronTopic::reserved64, NeuronTopic::reserved69,
+                              NeuronTopic::reserved70, NeuronTopic::reserved72, NeuronTopic::reserved73,
+                              NeuronTopic::reserved74, NeuronTopic::reserved75})
+    {
+      frame.clear();
+      Message::construct(frame, topic, uint128_t(1), encoded);
+      message = reinterpret_cast<Message *>(frame.data());
+      neuronRejected = neuronRejected &&
+          !ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) &&
+          !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
+    }
+    bool containerRejected = true;
+    for (ContainerTopic topic : {ContainerTopic::reserved24, ContainerTopic::reserved25, ContainerTopic::reserved29,
+                                 ContainerTopic::reserved30, ContainerTopic::reserved31, ContainerTopic::reserved32})
+    {
+      frame.clear();
+      Message::construct(frame, topic, encoded);
+      message = reinterpret_cast<Message *>(frame.data());
+      containerRejected = containerRejected &&
+          !ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
+          !ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal());
+    }
+    suite.expect(mothershipRejected && neuronRejected && containerRejected,
+                 "retired_nametag_qualification_topics_rejected");
+
+    // Seed authority version 5 carried the qualification seed-fault tail. A
+    // persisted or delivered v5 authority must fail closed on decode.
+    ProdigyStatefulStoreSeedAuthority retired = {};
+    retired.protocolVersion = ProdigyStatefulStoreSeedAuthority::retiredQualificationSeedFaultVersion;
+    retired.operationUUID = 2; retired.targetContainerUUID = 5; retired.sourceContainerUUID = 8;
+    String retiredBytes;
+    BitseryEngine::serialize(retiredBytes, retired);
+    ProdigyStatefulStoreSeedAuthority retiredDecoded = {};
+    suite.expect(!retiredBytes.empty() && !BitseryEngine::deserializeSafe(retiredBytes, retiredDecoded) &&
+                 !prodigyStatefulStoreSeedAuthorityValid(retired),
+                 "retired_qualification_seed_authority_version_fails_closed");
+  }
+
+  {
     Wormhole wormhole = {};
     wormhole.name.assign("cousin"_ctv);
     wormhole.externalAddress = IPAddress("2001:db8::44", true);
@@ -2331,7 +2398,6 @@ int main(void)
     suite.expect(ProdigyIngressValidation::validateNeuronPayloadForNeuron(
         message->topic, message->args, message->terminal()), "empty_gateway_snapshot_reaches_neuron_on_boot");
     for (const auto topic : {NeuronTopic::crossClusterMasqueGatewayAuthoritySnapshot,
-                            NeuronTopic::nametagQualificationApplicationCommand,
                             NeuronTopic::statefulStoreSeedAuthority})
     {
       const bool hasContainer = topic != NeuronTopic::crossClusterMasqueGatewayAuthoritySnapshot;
