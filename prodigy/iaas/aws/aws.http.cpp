@@ -689,7 +689,10 @@ private:
 
   static void secureResetString(String& value)
   {
-    if (value.isInvariant())
+    // Only owned heap/mmap storage is ours to scrub. Mutable views and read-only literal views
+    // (e.g. `"..."_ctv`, MemoryType::readOnly, which isInvariant() does not report) borrow their bytes;
+    // cleansing a literal writes into .rodata and faults.
+    if (!value.ownsMemory())
     {
       value.reset();
     }
