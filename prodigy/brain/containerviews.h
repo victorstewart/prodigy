@@ -76,12 +76,6 @@ public:
   bool statefulTopologyCutoverReady = false;
   uint32_t statefulTopologyCutoverSourceEpoch = 0;
   uint32_t statefulTopologyCutoverTargetEpoch = 0;
-  // Current-stream observation only. Durable pair authority retains any
-  // accepted proof; reconnect/recovery must request a fresh application reply.
-  StatefulDataAuthorityReceipt statefulDataAuthorityReceipt;
-  uint64_t statefulDataAuthorityReceiptIOGeneration = 0;
-  uint64_t statefulDataAuthorityReceiptAuthorityEpoch = 0;
-  uint32_t statefulDataAuthorityReceiptCrashCount = 0;
   // Per-Neuron incarnation only: the durable topology authority remains in
   // Brain's serving owner. A reconnect/crash always requires a fresh reply.
   StatefulLocalTopologyHandoffFrame statefulLocalTopologyHandoffRequest;
@@ -92,19 +86,11 @@ public:
   uint64_t statefulLocalTopologyHandoffIOGeneration = 0;
   uint64_t statefulLocalTopologyHandoffAuthorityGeneration = 0;
   uint32_t statefulLocalTopologyHandoffCrashCount = 0;
-  StatefulDataAuthorityPreparation statefulPreparationRequest;
-  StatefulDataAuthorityPreparation statefulPreparationReceipt;
-  String statefulPreparationPlanSHA256;
-  uint64_t statefulPreparationIOGeneration = 0;
-  uint64_t statefulPreparationAuthorityEpoch = 0;
-  uint32_t statefulPreparationCrashCount = 0;
 
   bool isStateful = false;
   uint32_t shardGroup = 0; // only for stateful
   StatefulMeshRoles explicitStatefulMeshRoles = {};
   StatefulTopology explicitStatefulTopology = {};
-  uint64_t declaredStatefulClientService = 0;
-  uint16_t declaredStatefulClientPort = 0;
 
   // Runtime resource assignments tracked on the brain
   uint16_t runtime_nLogicalCores = 0;
@@ -681,8 +667,6 @@ public:
       pruneRole(plan.statefulMeshRoles.sharding);
       pruneRole(plan.statefulMeshRoles.topologyBridge);
       plan.statefulTopology = effectiveStatefulTopology(dplan, &plan.config);
-      plan.declaredStatefulClientService = declaredStatefulClientService;
-      plan.declaredStatefulClientPort = declaredStatefulClientPort;
     }
 
     plan.lifetime = lifetime;

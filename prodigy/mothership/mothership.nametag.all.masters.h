@@ -1,8 +1,7 @@
 #pragma once
 
-// Durable desired state for Nametag's three-site multi-writer stores.  This is
-// deliberately not a ProductionPair: no member is selected, drained, fenced,
-// or retired by this record.
+// Durable desired state for Nametag's three-site multi-writer stores.  No
+// member is selected, drained, fenced, or retired by this record.
 
 #include <prodigy/types.h>
 #include <prodigy/cousin.discovery.h>

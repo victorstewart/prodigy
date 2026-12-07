@@ -97,28 +97,8 @@ int main(void)
     return first == std::string::npos || last == std::string::npos ? std::string() :
         source.substr(first, last - first);
   };
-  const std::string pairArguments = providerSection(
-      "void productionPairProviderArguments", "bool parseProductionPairProviderOutput");
-  const std::string pairRunner = providerSection(
-      "bool runProductionPairProvider", "bool parseProductionPairIngressWitness");
-  const std::string pairOutput = providerSection(
-      "bool parseProductionPairProviderOutput", "bool mothershipRunRemoteSealedPythonProvider");
-  const std::string pairWitness = providerSection(
-      "bool parseProductionPairIngressWitness", "bool productionPairIngressWitness");
-  const std::string productionPairCommand = providerSection(
-      "void runProductionPair", "void runPrepareTestPairMigration");
-  const std::string prepareProductionPairCommand = providerSection(
-      "void runPrepareProductionPair", "void runRegisterLocalVMBoundary");
   const std::string localAction = providerSection(
       "bool runLocalVMBoundaryExecutorAction", "enum class LocalAuthorityRecoveryExecutorPhase");
-  const std::string physicalIdentity = providerSection(
-      "static bool physicalFaultProviderIdentityMatches", "bool parsePhysicalFaultProviderReceipt");
-  const std::string physicalReceipt = providerSection(
-      "bool parsePhysicalFaultProviderReceipt", "bool describePhysicalFaultExecutorBoundary");
-  const std::string physicalArguments = providerSection(
-      "void physicalFaultProviderArguments", "bool runPhysicalFaultProvider");
-  const std::string physicalExecutorBoundary = providerSection(
-      "bool describePhysicalFaultExecutorBoundary", "bool resolvePhysicalFaultExecutor");
   const std::string localRecoveryIntent = providerSection(
       "bool prepareLocalRecoveryRuntimeIntent", "bool installLocalRecoveryRuntime");
   const std::string localRecoveryGatewaySecrets = providerSection(
@@ -126,7 +106,7 @@ int main(void)
   const std::string localRecoveryFreshAuthority = providerSection(
       "bool localRecoveryRuntimeFreshAuthority", "static bool captureLocalRecoveryWorkloads");
   const std::string localRecoveryCommand = providerSection(
-      "void runRecoverLocalClusterAuthority", "void runPrepareProductionPair");
+      "void runRecoverLocalClusterAuthority", "void runRegisterLocalVMBoundary");
   const size_t localRecoveryGatewayRedelivery =
       localRecoveryCommand.find("redeliverLocalRecoveryGatewaySecrets(cluster, request, failure)");
   const size_t localRecoveryGatewayControlTarget =
@@ -143,73 +123,6 @@ int main(void)
       "bool restoreLocalRecoveryGatewayRuntime", "void runRecoverLocalClusterAuthority");
   const std::string upgradePlanner = providerSection(
       "void runPlanUpgrade", "void runClusterReport");
-  suite.expect(!pairArguments.empty() && pairArguments.find("assignItoh") == std::string::npos &&
-                   pairArguments.find("mothershipAssignProviderHex128(record.intent.operationUUID, operation);") != std::string::npos &&
-                   pairArguments.find("mothershipAssignProviderHex128(record.intent.sourceWorkload.clusterUUID, executorCluster);") != std::string::npos &&
-                   pairArguments.find("mothershipAssignProviderHex128(record.intent.selectorMachineUUID, executorMachine);") != std::string::npos &&
-                   pairArguments.find("mothershipAssignProviderHex128(record.intent.ingressWitnessMachineUUID, witnessMachine);") != std::string::npos &&
-                   !pairOutput.empty() && pairOutput.find("assignItoh") == std::string::npos &&
-                   pairOutput.find("mothershipAssignProviderHex128(record.intent.operationUUID, expectedOperation);") != std::string::npos &&
-                   pairOutput.find("mothershipAssignProviderHex128(record.intent.sourceWorkload.clusterUUID, expectedCluster);") != std::string::npos &&
-                   pairOutput.find("mothershipAssignProviderHex128(record.intent.selectorMachineUUID, expectedMachine);") != std::string::npos &&
-                   !pairWitness.empty() && pairWitness.find("assignItoh") == std::string::npos &&
-                   pairWitness.find("mothershipAssignProviderHex128(record.intent.operationUUID, expectedOperation);") != std::string::npos &&
-                   pairWitness.find("mothershipAssignProviderHex128(record.intent.ingressWitnessMachineUUID, expectedMachine);") != std::string::npos,
-               "production_pair_provider_wire_identities_use_exact_provider_hex");
-  suite.expect(!productionPairCommand.empty() &&
-                   productionPairCommand.find("action == \"abortBeforeTransit\"_ctv") != std::string::npos &&
-                   productionPairCommand.find("mothership-production-pair-pre-transit-abort-receipt-v1") != std::string::npos &&
-                   productionPairCommand.find("runProductionPairProvider(record, source, \"remove\"") <
-                       productionPairCommand.find("closePhysicalServiceTransitBoundaryBeforeTransit") &&
-                   productionPairCommand.find("closePhysicalServiceTransitBoundaryBeforeTransit") <
-                       productionPairCommand.find("abortProductionPairBeforeTransit"),
-               "production_pair_pre_transit_abort_removes_then_closes_then_terminalizes");
-  suite.expect(!pairRunner.empty() && pairRunner.find("--manage-firewall") != std::string::npos,
-               "production_pair_selector_owns_exact_host_firewall_admission");
-  suite.expect(!productionPairCommand.empty() &&
-                   productionPairCommand.find("action == \"abortBeforeCutover\"_ctv") != std::string::npos &&
-                   productionPairCommand.find("mothership-production-pair-pre-cutover-abort-pending-receipt-v1") != std::string::npos &&
-                   productionPairCommand.find("mothership-production-pair-pre-cutover-abort-receipt-v2") != std::string::npos &&
-                   productionPairCommand.find("state.sourceConnections != 0") == std::string::npos &&
-                   productionPairCommand.find("state.sourceRequestBytes != 0") == std::string::npos &&
-                   productionPairCommand.find("state.sourceResponseBytes != 0") == std::string::npos &&
-                   productionPairCommand.find("state.sourceFlows != 0") != std::string::npos &&
-                   productionPairCommand.find("state.targetFlows != 0") != std::string::npos &&
-                   productionPairCommand.find("state.targetConnections != 0") != std::string::npos &&
-                   productionPairCommand.find("state.targetRequestBytes != 0") != std::string::npos &&
-                   productionPairCommand.find("state.targetResponseBytes != 0") != std::string::npos &&
-                   productionPairCommand.find("runProductionPairProvider(record, source, \"query\"") <
-                       productionPairCommand.find("prepareProductionPairAbortBeforeCutover") &&
-                   productionPairCommand.find("prepareProductionPairAbortBeforeCutover") <
-                       productionPairCommand.find("runProductionPairProvider(record, source, \"abort-before-cutover\"") &&
-                   productionPairCommand.find("runProductionPairProvider(record, source, \"abort-before-cutover\"") <
-                       productionPairCommand.find("abortProductionPairBeforeCutover"),
-               "production_pair_pre_cutover_abort_write_ahead_retries_checked_provider_removal");
-  suite.expect(!prepareProductionPairCommand.empty() &&
-                   prepareProductionPairCommand.find("TidesDB owns an exclusive process lock") != std::string::npos &&
-                   prepareProductionPairCommand.find("MothershipProductionPairRecord advancedRecord = {};") != std::string::npos &&
-                   prepareProductionPairCommand.find("advanceProductionPair(operationUUID, MothershipProductionPairPhase::transitApplied,\n"
-                                                     "                                                      transitReceipt, Time::now<TimeResolution::ms>(), advancedRecord") != std::string::npos &&
-                   prepareProductionPairCommand.find("if (valid) record = std::move(advancedRecord);") != std::string::npos,
-               "production_pair_prepare_releases_registry_and_preserves_compensation_identity");
-  suite.expect(!prepareProductionPairCommand.empty() &&
-                   prepareProductionPairCommand.find("ReservedPorts::neuron") != std::string::npos &&
-                   prepareProductionPairCommand.find("ReservedPorts::brain") != std::string::npos &&
-                   prepareProductionPairCommand.find("ReservedPorts::mothership") != std::string::npos &&
-                   prepareProductionPairCommand.find("ReservedPorts::clusterPairControl") != std::string::npos,
-               "production_pair_selector_rejects_all_runtime_reserved_ports");
-  suite.expect(!prepareProductionPairCommand.empty() &&
-                   prepareProductionPairCommand.find("machine.uuid != intent.selectorMachineUUID") != std::string::npos &&
-                   prepareProductionPairCommand.find("machine.uuid != intent.sourceWorkload.endpointMachineUUID") != std::string::npos &&
-                   prepareProductionPairCommand.find("!topologyMachineOwnsAddress(admissionSourceStatus, machine.uuid") != std::string::npos,
-               "production_pair_ingress_witness_excludes_selector_and_source_endpoint_owners");
-  suite.expect(!prepareProductionPairCommand.empty() &&
-                   prepareProductionPairCommand.find("boundary.sourceAddress = record.intent.selectorAddress;") != std::string::npos &&
-                   prepareProductionPairCommand.find("boundary.sourceTCPPort = record.intent.selectorTCPPort;") != std::string::npos,
-               "production_pair_physical_boundary_binds_the_selector_to_target_relay_leg");
-  suite.expect(!physicalExecutorBoundary.empty() &&
-                   physicalExecutorBoundary.find("topologyMachine->ssh.user != \"root\"_ctv") != std::string::npos,
-               "production_physical_fault_provider_requires_a_root_managed_cloud_vm_boundary");
   suite.expect(!localRecoveryIntent.empty() &&
                    localRecoveryIntent.find("--supersede-released-runtime=") != std::string::npos &&
                    localRecoveryIntent.find("admittedRuntimeSupersedingUpgradeVersion") != std::string::npos &&
@@ -313,31 +226,6 @@ int main(void)
   suite.expect(!localAction.empty() && localAction.find("assignItoh") == std::string::npos &&
                    localAction.find("mothershipAssignProviderHex128(operationUUID, operation);") != std::string::npos,
                "local_vm_fault_operation_uses_exact_provider_hex");
-  suite.expect(!physicalIdentity.empty() && physicalIdentity.find("assignItoh") == std::string::npos &&
-                   physicalIdentity.find("mothershipAssignProviderHex128(request.operationUUID, expectedOperation);") != std::string::npos &&
-                   physicalIdentity.find("mothershipAssignProviderHex128(request.guestUUID, expectedGuest);") != std::string::npos &&
-                   !physicalArguments.empty() && physicalArguments.find("assignItoh") == std::string::npos &&
-                   physicalArguments.find("mothershipAssignProviderHex128(request.operationUUID, operation);") != std::string::npos &&
-                   physicalArguments.find("mothershipAssignProviderHex128(request.guestUUID, guest);") != std::string::npos,
-               "physical_fault_provider_wire_identities_use_exact_provider_hex");
-  const std::string physicalLifecycle = providerSection(
-      "bool runPhysicalFaultProviderLifecycle", "void runFaultClusterNetwork");
-  suite.expect(!physicalLifecycle.empty() &&
-                   physicalLifecycle.find("physicalFaultProviderRequestValid") != std::string::npos &&
-                   physicalLifecycle.find("parsePhysicalFaultProviderReceipt(output, request, allowActive, allowTerminal") != std::string::npos &&
-                   physicalLifecycle.find("\"apply\", request, true, false") != std::string::npos &&
-                   physicalLifecycle.find("\"query\", request, true, true") != std::string::npos &&
-                   physicalLifecycle.find("\"remove\", request, false, true") != std::string::npos,
-               "physical_fault_provider_lifecycle_requires_exact_apply_query_remove_receipts");
-  suite.expect(!physicalReceipt.empty() &&
-                   physicalReceipt.find("object.size() == 15") != std::string::npos &&
-                   physicalReceipt.find("object.size() == 13") != std::string::npos &&
-                   physicalReceipt.find("object[\"gatewayEndpoint\"]") != std::string::npos &&
-                   physicalReceipt.find("object[\"flowTarget\"]") != std::string::npos &&
-                   physicalReceipt.find("object[\"flowIdentity\"]") != std::string::npos &&
-                   physicalReceipt.find("object[\"autoRestoreDeadlineMonotonicMs\"]") != std::string::npos,
-               "physical_fault_provider_receipts_have_disjoint_exact_active_and_terminal_schemas");
-
   uint128_t verifiedVMUUID = 0;
   suite.expect(mothershipParseVerifiedLocalVMIdentity(
                    "prodigy-disposable-linux-v1\n"_ctv,
@@ -365,107 +253,6 @@ int main(void)
                    !mothershipLocalVMGuestUUIDMatches(
                        boundaryMachineUUID, "c776150f-4271-478e-84ca-ada31f261c78"),
                "local_vm_boundary_rejects_non_dmi_or_different_uuid");
-
-  MothershipPhysicalServiceTransitBoundary boundary = {};
-  boundary.boundaryUUID = 0x10; boundary.pairOperationUUID = 0x11;
-  boundary.routeUUID = 0x12; boundary.routeGeneration = 1;
-  boundary.sourceClusterUUID = 0x13; boundary.targetClusterUUID = 0x14;
-  boundary.sourceMachineUUID = 0x15; boundary.targetMachineUUID = 0x16;
-  boundary.sourceExecutorKind = MothershipPhysicalFaultExecutorKind::localVM;
-  boundary.sourceLocalVMBoundaryUUID = 0x17;
-  boundary.targetExecutorKind = MothershipPhysicalFaultExecutorKind::providerCloudVM;
-  boundary.targetCloudID = "cloud-instance-18"_ctv;
-  boundary.sourceAddress = "192.0.2.10"_ctv; boundary.targetAddress = "198.51.100.10"_ctv;
-  boundary.sourceTCPPort = 8080; boundary.targetTCPPort = 8080; boundary.pathMTU = 1500;
-  boundary.routeAuthorizationSHA256 = digest('1'); boundary.admissionReceiptSHA256 = digest('2');
-  boundary.admittedAtMs = 100;
-  suite.expect(mothershipPhysicalServiceTransitBoundaryValid(boundary, &failure) && failure.empty(),
-               "physical_boundary_requires_typed_local_or_cloud_vm_executors");
-  auto unsafeBoundary = boundary; unsafeBoundary.sourceLocalVMBoundaryUUID = 0;
-  suite.expect(!mothershipPhysicalServiceTransitBoundaryValid(unsafeBoundary, &failure),
-               "physical_boundary_rejects_unproven_local_execution");
-  unsafeBoundary = boundary; unsafeBoundary.targetCloudID.clear();
-  suite.expect(!mothershipPhysicalServiceTransitBoundaryValid(unsafeBoundary, &failure),
-               "physical_boundary_rejects_unproven_cloud_execution");
-
-  MothershipPhysicalClusterNetworkFaultRequest network = {};
-  network.operationUUID = 0x1001; network.boundaryUUID = 0x2001;
-  network.sourceClusterUUID = 0x3001; network.targetClusterUUID = 0x3002;
-  network.sourceMachineUUID = 0x4001; network.targetMachineUUID = 0x4002;
-  network.direction = MothershipPhysicalFaultDirection::sourceToTarget;
-  network.durationMilliseconds = 1000;
-  network.routeUUID = 0x5001; network.routeGeneration = 3;
-  network.routeAuthorizationSHA256 = digest('a');
-  network.sourceAddress = "192.0.2.40"_ctv; network.targetAddress = "198.51.100.40"_ctv;
-  network.sourceTopologyVersion = 7; network.targetTopologyVersion = 9;
-  suite.expect(mothershipPhysicalClusterNetworkFaultRequestValid(network, &failure) && failure.empty(),
-               "network_request_accepts_exact_bounded_authority");
-  auto masqueGateway = network;
-  masqueGateway.flowTarget = MothershipPhysicalFaultFlowTarget::masqueGateway;
-  masqueGateway.gatewayEndpoint = "198.51.100.40"_ctv;
-  masqueGateway.flowIdentity = "masque:gateway-40/session-7"_ctv;
-  suite.expect(mothershipPhysicalClusterNetworkFaultRequestValid(masqueGateway, &failure) && failure.empty(),
-               "network_request_binds_exact_masque_gateway_and_flow");
-  auto unsafeFlow = masqueGateway;
-  unsafeFlow.flowIdentity.clear();
-  suite.expect(!mothershipPhysicalClusterNetworkFaultRequestValid(unsafeFlow, &failure),
-               "network_request_rejects_unidentified_masque_or_bgp_flow");
-  unsafeFlow = masqueGateway;
-  unsafeFlow.gatewayEndpoint = "not-an-address"_ctv;
-  suite.expect(!mothershipPhysicalClusterNetworkFaultRequestValid(unsafeFlow, &failure),
-               "network_request_rejects_unproven_gateway_endpoint");
-
-  MothershipPhysicalClusterNetworkFaultReceipt networkReceipt = {};
-  networkReceipt.operationUUID = network.operationUUID; networkReceipt.boundaryUUID = network.boundaryUUID;
-  networkReceipt.admission = network;
-  networkReceipt.sourceBefore = observation(network.sourceClusterUUID, network.sourceMachineUUID, 7, 'a');
-  networkReceipt.targetBefore = observation(network.targetClusterUUID, network.targetMachineUUID, 9, 'b');
-  networkReceipt.sourceAfter = networkReceipt.sourceBefore; networkReceipt.targetAfter = networkReceipt.targetBefore;
-  networkReceipt.sourceInstalledAtMonotonicMilliseconds = 100;
-  networkReceipt.sourceRestoredAtMonotonicMilliseconds = 1100;
-  networkReceipt.sourceRestored = true; networkReceipt.restored = true;
-  suite.expect(mothershipPhysicalClusterNetworkFaultReceiptValid(network, networkReceipt, &failure) && failure.empty(),
-               "network_receipt_requires_exact_pre_and_post_restoration");
-
-  MothershipPhysicalClusterNetworkFaultRequest retargeted = network;
-  retargeted.targetMachineUUID = 0x4003;
-  suite.expect(!mothershipPhysicalClusterNetworkFaultReplayAdmissible(network, retargeted),
-               "network_replay_rejects_retargeted_machine");
-  retargeted = network; retargeted.durationMilliseconds = 1001;
-  suite.expect(!mothershipPhysicalClusterNetworkFaultReplayAdmissible(network, retargeted),
-               "network_replay_rejects_duration_change");
-  retargeted = network; retargeted.targetAddress = "198.51.100.41"_ctv;
-  suite.expect(!mothershipPhysicalClusterNetworkFaultReplayAdmissible(network, retargeted),
-               "network_replay_rejects_reassigned_endpoint_address");
-  suite.expect(mothershipPhysicalClusterNetworkFaultReplayAdmissible(network, network),
-               "network_replay_allows_exact_retry_only");
-
-  MothershipPhysicalClusterNetworkFaultReceipt tamperedNetwork = networkReceipt;
-  tamperedNetwork.targetAfter.stateSHA256 = digest('c');
-  suite.expect(!mothershipPhysicalClusterNetworkFaultReceiptValid(network, tamperedNetwork, &failure),
-               "network_receipt_rejects_unrestored_post_observation");
-  tamperedNetwork = networkReceipt; tamperedNetwork.boundaryUUID = 0x2002;
-  suite.expect(!mothershipPhysicalClusterNetworkFaultReceiptValid(network, tamperedNetwork, &failure),
-               "network_receipt_rejects_boundary_substitution");
-  tamperedNetwork = networkReceipt; tamperedNetwork.admission.targetTopologyVersion++;
-  suite.expect(!mothershipPhysicalClusterNetworkFaultReceiptValid(network, tamperedNetwork, &failure),
-               "network_receipt_rejects_changed_admission_proof");
-  tamperedNetwork = networkReceipt; tamperedNetwork.restored = false;
-  suite.expect(!mothershipPhysicalClusterNetworkFaultReceiptValid(network, tamperedNetwork, &failure),
-               "network_receipt_rejects_missing_cleanup_proof");
-  auto bidirectional = network; bidirectional.direction = MothershipPhysicalFaultDirection::both;
-  suite.expect(!mothershipPhysicalClusterNetworkFaultReceiptValid(bidirectional, networkReceipt, &failure),
-               "bidirectional_network_receipt_requires_target_side_proof");
-  auto bidirectionalReceipt = networkReceipt;
-  bidirectionalReceipt.admission = bidirectional;
-  bidirectionalReceipt.targetInstalledAtMonotonicMilliseconds = 101;
-  bidirectionalReceipt.targetRestoredAtMonotonicMilliseconds = 1101;
-  bidirectionalReceipt.targetRestored = true;
-  suite.expect(mothershipPhysicalClusterNetworkFaultReceiptValid(bidirectional, bidirectionalReceipt, &failure),
-               "bidirectional_network_receipt_preserves_both_side_proofs");
-  retargeted = network; retargeted.sourceClusterUUID = retargeted.targetClusterUUID;
-  suite.expect(!mothershipPhysicalClusterNetworkFaultRequestValid(retargeted, &failure),
-               "network_request_rejects_same_cluster_boundary");
 
   MothershipLocalVMMachineFaultRequest local = {};
   local.operationUUID = 0x5001; local.vmBoundaryUUID = 0x6001;

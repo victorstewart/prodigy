@@ -3463,7 +3463,7 @@ static void testClusterPairRuntimeRequiresFreshDurableProjectionAfterRestart(Tes
   stream.fd = -1;
 }
 
-static void testProductionPairProjectionWriterUsesColocatedNeuronAuthority(TestSuite& suite)
+static void testClusterPairProjectionWriterUsesColocatedNeuronAuthority(TestSuite& suite)
 {
   PersistenceRing ring;
   ScopedPersistentRoot root;
@@ -3558,7 +3558,7 @@ int main(void)
     std::printf("STATEUPLOAD_INVENTORY_DIAGNOSTICS_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
-  testProductionPairProjectionWriterUsesColocatedNeuronAuthority(suite);
+  testClusterPairProjectionWriterUsesColocatedNeuronAuthority(suite);
   testNeuronClusterPairControlProjectionDurabilityAndStreamFence(suite);
   testClusterPairRuntimeRequiresFreshDurableProjectionAfterRestart(suite);
   testExplicitBrainSnapshotResetSkipsInvalidSnapshotDecode(suite);

@@ -1081,6 +1081,28 @@ int main(void)
   }
 
   {
+    // The cross-cluster stateful data authority left; its positional Neuron
+    // and container topics stay reserved and every payload is rejected.
+    static_assert(uint16_t(NeuronTopic::reserved54) == 54);
+    static_assert(uint16_t(ContainerTopic::reserved19) == 19);
+    String encoded;
+    encoded.assign("payload"_ctv);
+    String frame;
+    Message::construct(frame, NeuronTopic::reserved54, uint128_t(1), encoded);
+    Message *message = reinterpret_cast<Message *>(frame.data());
+    const bool neuronRejected =
+        !ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) &&
+        !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
+    frame.clear();
+    Message::construct(frame, ContainerTopic::reserved19, encoded);
+    message = reinterpret_cast<Message *>(frame.data());
+    const bool containerRejected =
+        !ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
+        !ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal());
+    suite.expect(neuronRejected && containerRejected, "retired_stateful_data_authority_topics_rejected");
+  }
+
+  {
     Wormhole wormhole = {};
     wormhole.name.assign("cousin"_ctv);
     wormhole.externalAddress = IPAddress("2001:db8::44", true);

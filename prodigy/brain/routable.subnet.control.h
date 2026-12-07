@@ -526,7 +526,6 @@ inline void Brain::acknowledgeMasterAuthorityTransition(
   tracking.sentTransitionDigestsByGeneration.erase(digestIt);
   reconcilePendingElasticAddressAssignments();
   reconcilePendingElasticAddressReleases();
-  resumeCatchupDeploymentsAfterAuthorityAcknowledgement();
   replayUnacknowledgedDeploymentsToRegisteredBrain(peer);
   reapRetiringMachines();
   maybeTransitionFollowersForUpdateSelf();

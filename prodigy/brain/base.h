@@ -110,7 +110,6 @@ public:
   bool statefulServingAuthorityCapabilityAcknowledged = false;
   bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
   bool localTopologyHandoffCapabilityAcknowledged = false;
-  bool statefulDataAuthorityCapabilityAcknowledged = false;
   bool qualificationCancellationCapabilityAcknowledged = false;
   bool hotRetainedHandoffCapabilityAcknowledged = false;
   bool hotRetainedCancellationCapabilityAcknowledged = false;
@@ -263,7 +262,6 @@ public:
     statefulServingAuthorityCapabilityAcknowledged = false;
     dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
     localTopologyHandoffCapabilityAcknowledged = false;
-    statefulDataAuthorityCapabilityAcknowledged = false;
     qualificationCancellationCapabilityAcknowledged = false;
     hotRetainedHandoffCapabilityAcknowledged = false;
     hotRetainedCancellationCapabilityAcknowledged = false;
@@ -902,7 +900,6 @@ public:
   // The conservative default preserves the historical bridge-slot route.
   virtual bool useStatefulLocalTopologySiblingReplay(uint64_t, uint64_t, uint32_t, uint32_t) const { return false; }
   virtual bool localTopologyTargetCohortActivated(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t) const { return false; }
-  virtual bool desiredStatefulDataAuthority(uint64_t, StatefulDataAuthority&, uint32_t = UINT32_MAX) const { return false; }
   virtual bool desiredGlobalSingleWriterMembership(uint64_t, GlobalSingleWriterMembershipProjection&) const { return false; }
   virtual const Vector<GlobalSingleWriterMembershipProjection>& globalSingleWriterMemberships() const
   {
@@ -954,7 +951,6 @@ public:
   // locally retained for evidence, but must not rejoin the serving mesh.
   virtual bool statefulReseedPredecessorExcluded(const ContainerView *) const { return false; }
   virtual bool allMastersSeedBootstrapAwaitingCancellation(uint64_t) const { return false; }
-  virtual bool statefulCatchupCompensationFenced(uint64_t, uint32_t, uint128_t) const { return false; }
   virtual bool desiredStatefulReplicaCount(uint64_t, uint32_t, uint32_t&) const { return false; }
   virtual uint32_t desiredStatefulShardGroupCount(uint64_t) const { return 0; }
   virtual uint32_t historicalNametagRecoveryShardGroups(const DeploymentPlan&) const { return 0; }

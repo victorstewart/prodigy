@@ -1924,7 +1924,6 @@ public:
   };
 
   ContainerPlan plan;
-  StatefulDataAuthorityPreparation statefulPreparationRequest;
   StatefulLocalTopologyHandoffFrame statefulLocalTopologyHandoffRequest;
   uint64_t statefulLocalTopologyHandoffBrainGeneration = 0;
   ProdigyNametagQualificationWriterIsolation qualificationIsolationArm = {};
@@ -15818,11 +15817,6 @@ public:
         parameters.statefulMeshRoles = container->plan.statefulMeshRoles;
         parameters.statefulTopology = container->plan.statefulTopology;
         parameters.globalSingleWriterMembership = container->plan.globalSingleWriterMembership;
-        // This is a private startup port declaration, not a mesh advertisement.
-        // Catchup starts with client role zero; only authenticated writeOwner
-        // may install this already-bound IPv6 listener at the application.
-        if (!prodigyProjectStatefulDataClientPort(container->plan, parameters))
-          failStartup("invalid private stateful client port declaration");
         for (const IPPrefix& address : container->plan.addresses)
         {
           if (address.network.is6)

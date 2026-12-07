@@ -199,14 +199,14 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
         self.assertNotIn("ProdigyPersistentStateStore", helper)
 
         begin = MOTHERSHIP.index("void runRecoverLocalClusterAuthority")
-        end = MOTHERSHIP.index("void runPrepareProductionPair", begin)
+        end = MOTHERSHIP.index("void runRegisterLocalVMBoundary", begin)
         owner = MOTHERSHIP[begin:end]
         self.assertIn("findLocalAuthorityRecoverySeedMachine(cluster.topology, seedMachine, &failure)", owner)
         self.assertNotIn("buildLocalClusterMachineProbe(cluster, seedMachine", owner)
 
     def test_authority_recovery_retry_retains_its_admitted_topology_generation(self):
         begin = MOTHERSHIP.index("void runRecoverLocalClusterAuthority")
-        end = MOTHERSHIP.index("void runPrepareProductionPair", begin)
+        end = MOTHERSHIP.index("void runRegisterLocalVMBoundary", begin)
         owner = MOTHERSHIP[begin:end]
         self.assertIn(
             "request.topologyVersion = existingCohort ?\n"
@@ -258,7 +258,7 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
 
     def test_authority_recovery_arms_all_boundaries_and_releases_the_seed_last(self):
         begin = MOTHERSHIP.index("void runRecoverLocalClusterAuthority")
-        end = MOTHERSHIP.index("void runPrepareProductionPair", begin)
+        end = MOTHERSHIP.index("void runRegisterLocalVMBoundary", begin)
         owner = MOTHERSHIP[begin:end]
         self.assertIn('"arm-cold-reboot"', owner)
         self.assertIn('"release-cold-reboot"', owner)
@@ -277,7 +277,7 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
 
     def test_interrupted_upgrade_keeps_existing_executor_and_installs_before_release(self):
         begin = MOTHERSHIP.index("void runRecoverLocalClusterAuthority")
-        end = MOTHERSHIP.index("void runPrepareProductionPair", begin)
+        end = MOTHERSHIP.index("void runRegisterLocalVMBoundary", begin)
         owner = MOTHERSHIP[begin:end]
         self.assertIn('(argc == 3 || interruptedUpgrade)', owner)
         self.assertIn('"--complete-interrupted-upgrade"', owner)
@@ -305,7 +305,7 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
         self.assertIn("captureLocalRecoveryWorkloads", prepare)
         self.assertIn("localRecoveryRuntimeFreshAuthority", prepare)
         owner_begin = MOTHERSHIP.index("void runRecoverLocalClusterAuthority")
-        owner_end = MOTHERSHIP.index("void runPrepareProductionPair", owner_begin)
+        owner_end = MOTHERSHIP.index("void runRegisterLocalVMBoundary", owner_begin)
         owner = MOTHERSHIP[owner_begin:owner_end]
         self.assertIn("prepareLocalRecoveryRuntimeIntent", owner)
         self.assertIn("reconcileLocalVMBoundaryExecutorBinding", owner)
@@ -314,7 +314,7 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
         self.assertIn('"release-cold-reboot"', owner)
         self.assertIn("activateLocalRecoveryRuntime", owner)
         fault_begin = MOTHERSHIP.index("void runFaultLocalClusterMachine")
-        fault_end = MOTHERSHIP.index("struct PhysicalFaultProviderRequest", fault_begin)
+        fault_end = MOTHERSHIP.index("nametagInitialSeedScope(", fault_begin)
         self.assertNotIn("admitted-active-runtime", MOTHERSHIP[fault_begin:fault_end])
 
     def test_interrupted_install_and_activation_reconcile_durable_progress(self):

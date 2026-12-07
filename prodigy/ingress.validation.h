@@ -823,12 +823,15 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
       { String encoded = {}; return extractVariableStringView(cursor, terminal, encoded) && encoded.size() <= 512 && cursor == terminal; }
     case NeuronTopic::crossClusterPrivateBGPReadinessReceipt:
       { String encoded = {}; return extractVariableStringView(cursor, terminal, encoded) && encoded.size() <= 1024 && cursor == terminal; }
+    // Retired cross-cluster stateful data authority. The slot stays
+    // reserved; every payload is rejected.
+    case NeuronTopic::reserved54:
+      return false;
     case NeuronTopic::nametagQualificationWriterIsolation:
     case NeuronTopic::nametagQualificationCousinTransport:
     case NeuronTopic::nametagQualificationReplay:
     case NeuronTopic::nametagQualificationSeedFault:
     case NeuronTopic::statefulStoreSourceCut:
-    case NeuronTopic::statefulDataAuthority:
     case NeuronTopic::statefulLocalTopologyHandoff:
       {
         uint128_t containerUUID = 0;
@@ -1248,12 +1251,15 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
             extractFixed(cursor, terminal, cluster) && cluster != 0 && extractFixed(cursor, terminal, machine) && machine != 0 &&
             extractFixed(cursor, terminal, authorityGeneration) && authorityGeneration != 0 && extractFixed(cursor, terminal, gatewayGeneration) && gatewayGeneration != 0 && cursor == terminal;
       }
+    // Retired cross-cluster stateful data authority. The slot stays
+    // reserved; every payload is rejected.
+    case NeuronTopic::reserved54:
+      return false;
     case NeuronTopic::nametagQualificationWriterIsolation:
     case NeuronTopic::nametagQualificationCousinTransport:
     case NeuronTopic::nametagQualificationReplay:
     case NeuronTopic::nametagQualificationSeedFault:
     case NeuronTopic::statefulStoreSourceCut:
-    case NeuronTopic::statefulDataAuthority:
     case NeuronTopic::statefulLocalTopologyHandoff:
       {
         uint128_t containerUUID = 0;
@@ -1609,11 +1615,14 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
       return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
     case ContainerTopic::globalSingleWriterControl:
       return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
+    // Retired cross-cluster stateful data authority. The slot stays
+    // reserved; every payload is rejected.
+    case ContainerTopic::reserved19:
+      return false;
     case ContainerTopic::nametagQualificationCousinTransport:
     case ContainerTopic::nametagQualificationReplay:
     case ContainerTopic::nametagQualificationSeedFault:
     case ContainerTopic::statefulStoreSourceCut:
-    case ContainerTopic::statefulDataAuthority:
     case ContainerTopic::statefulLocalTopologyHandoff:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreReceipt:
@@ -1692,11 +1701,14 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
   {
     case ContainerTopic::globalSingleWriterControl:
       return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
+    // Retired cross-cluster stateful data authority. The slot stays
+    // reserved; every payload is rejected.
+    case ContainerTopic::reserved19:
+      return false;
     case ContainerTopic::nametagQualificationCousinTransport:
     case ContainerTopic::nametagQualificationReplay:
     case ContainerTopic::nametagQualificationSeedFault:
     case ContainerTopic::statefulStoreSourceCut:
-    case ContainerTopic::statefulDataAuthority:
     case ContainerTopic::statefulLocalTopologyHandoff:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreSeedAuthority:

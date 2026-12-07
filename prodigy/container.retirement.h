@@ -990,16 +990,14 @@ static bool prodigyWriteContainerRetirementJournalCarrier(
          prodigyParseContainerRetirementJournalCarrier(carrier, checked);
 }
 
-// A source-retired serving authority was the retired cross-cluster paired
-// stateful migration's tombstone. It needed a paired source-retirement fence,
-// which no single-cluster journal can carry, so such state fails closed.
+// Source-retired serving authorities were the retired cross-cluster paired
+// stateful migration's tombstones. Their data-authority phase no longer
+// decodes, so only the retirement journal carrier itself must parse.
 static inline bool prodigyStatefulRetirementTombstonesWitnessed(const ProdigyMasterAuthorityRuntimeState& state)
 {
   ProdigyContainerRetirementJournal journal;
   auto carrier = state.taskExecutions.find(prodigyContainerRetirementJournalExecutionID);
-  if (carrier != state.taskExecutions.end() && !prodigyParseContainerRetirementJournalCarrier(carrier->second, journal)) return false;
-  return std::none_of(state.statefulServingAuthorities.begin(), state.statefulServingAuthorities.end(),
-      [](const auto& authority) { return authority.sourceRetired; });
+  return carrier == state.taskExecutions.end() || prodigyParseContainerRetirementJournalCarrier(carrier->second, journal);
 }
 
 static bool prodigyStoreContainerRetirementJournalCarrier(

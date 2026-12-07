@@ -4801,22 +4801,6 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
                            StatefulInitialStoreDisposition::mustRecover,
                        "startup_flags_partial_stateful_roles_fail_closed");
           startup.statefulMeshRoles = context.roles;
-          startup.statefulTopology.servingMode = StatefulTopologyServingMode::applicationDataAuthority;
-          auto& authority = startup.statefulTopology.dataAuthority;
-          authority.operationUUID = 21; authority.datasetUUID = 22; authority.snapshotUUID = 23;
-          authority.sourceClusterUUID = 24; authority.targetClusterUUID = 25;
-          authority.localClusterUUID = authority.writeOwnerClusterUUID = authority.targetClusterUUID;
-          authority.authorityEpoch = 1; authority.shardGroup = group; authority.nShardGroups = groups;
-          authority.mode = StatefulDataAuthorityMode::writeOwner;
-          authority.contractSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
-          authority.shardManifestSHA256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv;
-          authority.snapshotBoundarySHA256 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv;
-          authority.requiredAppliedWatermarkSHA256 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"_ctv;
-          prodigyBuildContainerStartupFlags(startup, startupFlags);
-          suite.expect(prodigyStatefulTopologyServesClients(startup.statefulTopology) &&
-                       prodigyStatefulInitialStoreDispositionFromStartupFlags(startupFlags) ==
-                           StatefulInitialStoreDisposition::mustRecover,
-                       "startup_flags_data_authority_write_owner_stays_recovery_fenced");
         }
         suite.expect(prodigyCousinSourceSubscriptionMatches(permission, context.roles.seeding,
                          subscriptions, ContainerState::healthy) == (expected == 1),

@@ -390,7 +390,9 @@ enum class NeuronTopic : uint16_t {
   cousinAdmissionAck,
   transportCredentialLifecycle,
   transportCredentialLifecycleAck,
-  statefulDataAuthority,
+  // 54 carried the retired cross-cluster stateful data authority. The slot
+  // stays reserved (never reuse or renumber); Brain ingress rejects it.
+  reserved54,
   // Durable gateway authority snapshot.  Empty is an explicit withdrawal for
   // this Neuron, never an implicit "keep the old gateway" instruction.
   crossClusterMasqueGatewayAuthoritySnapshot,
@@ -453,7 +455,9 @@ enum class ContainerTopic : uint16_t {
   cousinSessionRequest,
   cousinSessionCommand,
   cousinSessionAck,
-  statefulDataAuthority,
+  // 19 carried the retired cross-cluster stateful data authority. The slot
+  // stays reserved (never reuse or renumber); ingress rejects it.
+  reserved19,
   // Bounded reverse-carrier data/control frame.  Appended so older Neurons
   // fail closed instead of decoding it as an existing container action.
   cousinCarrierFrame,

@@ -12,7 +12,6 @@
 
 #include <prodigy/mothership/mothership.cluster.types.h>
 
-constexpr static uint32_t mothershipPhysicalFaultMaximumDurationMilliseconds = 60'000;
 constexpr static uint32_t mothershipPhysicalFaultRestorationSlackMilliseconds = 5'000;
 constexpr static uint32_t mothershipLocalVMFaultMaximumRecoveryMilliseconds = 300'000;
 constexpr static uint32_t mothershipLocalAuthorityRecoveryArmDelayMilliseconds = 60'000;
@@ -22,19 +21,14 @@ constexpr static uint32_t mothershipLocalRecoveryGatewayQualificationAttempts = 
 constexpr static uint32_t mothershipLocalRecoveryGatewayQualificationPollMilliseconds = 100;
 constexpr static uint32_t mothershipLocalRecoveryGatewayBootstrapDeliveryAttempts = 30;
 constexpr static uint32_t mothershipLocalRecoveryGatewayBootstrapDeliveryPollMilliseconds = 100;
-// This is a provider-owned task directory, not caller-controlled execution
-// data. The sealed guest executor creates it only beneath /var/lib/prodigy
-// after proving that parent is root-owned and not group/world writable.
-constexpr static auto mothershipPhysicalFaultProviderStateRoot =
-    "/var/lib/prodigy/mothership-physical-faults"_ctv;
 constexpr static const char *mothershipVerifiedLocalVMMarkerPath = "/run/prodigy-disposable-linux";
 constexpr static auto mothershipVerifiedLocalVMMarker = "prodigy-disposable-linux-v1"_ctv;
 
 // Sealed provider interfaces use one fixed-width wire identity rather than
 // the operator-facing canonical hexadecimal form (which carries a 0x prefix
 // and omits leading zeroes).  Keep this formatter beside the typed provider
-// contracts so local-VM, physical-fault, and production-pair owners cannot
-// silently diverge at their Python execution boundaries.
+// contracts so local-VM and local machine fault owners cannot silently
+// diverge at their Python execution boundaries.
 static inline void mothershipAssignProviderHex128(uint128_t value, String& output)
 {
   constexpr static char digits[] = "0123456789abcdef";
@@ -97,82 +91,11 @@ static inline bool mothershipLocalVMGuestUUIDMatches(uint128_t machineUUID,
   return digits == 32 && parsed == machineUUID;
 }
 
-enum class MothershipPhysicalFaultDirection : uint8_t {
-  both = 0,
-  sourceToTarget = 1,
-  targetToSource = 2,
-};
-
-// A non-peer path fault must retain the admitted gateway and flow identity;
-// this prevents a MASQUE or BGP request from being treated as a generic route.
-enum class MothershipPhysicalFaultFlowTarget : uint8_t {
-  peerHost = 0,
-  masqueGateway = 1,
-  bgpControlPlane = 2,
-};
-
 enum class MothershipLocalVMMachineFaultAction : uint8_t {
   crash = 0,
   coldReboot = 1,
   recoverUnreadyUpgrade = 2,
 };
-
-enum class MothershipPhysicalFaultExecutorKind : uint8_t {
-  localVM = 0,
-  providerCloudVM = 1,
-};
-
-// One physical service path admitted by Mothership after it has observed the
-// exact active COUSIN generation on both clusters.  The runtime continues to
-// own the route; this record only binds the two concrete machines on which a
-// bounded fault may be installed and the receipt for that admission.
-class MothershipPhysicalServiceTransitBoundary {
-public:
-  static constexpr uint32_t version = 3;
-  uint32_t protocolVersion = version;
-  uint128_t boundaryUUID = 0;
-  uint128_t pairOperationUUID = 0;
-  uint128_t routeUUID = 0;
-  uint64_t routeGeneration = 0;
-  uint128_t sourceClusterUUID = 0;
-  uint128_t targetClusterUUID = 0;
-  uint128_t sourceMachineUUID = 0;
-  uint128_t targetMachineUUID = 0;
-  MothershipPhysicalFaultExecutorKind sourceExecutorKind = MothershipPhysicalFaultExecutorKind::localVM;
-  MothershipPhysicalFaultExecutorKind targetExecutorKind = MothershipPhysicalFaultExecutorKind::localVM;
-  uint128_t sourceLocalVMBoundaryUUID = 0;
-  uint128_t targetLocalVMBoundaryUUID = 0;
-  String sourceCloudID;
-  String targetCloudID;
-  String sourceAddress;
-  String targetAddress;
-  uint16_t sourceTCPPort = 0;
-  uint16_t targetTCPPort = 0;
-  uint16_t pathMTU = 0;
-  String routeAuthorizationSHA256;
-  String admissionReceiptSHA256;
-  String cleanupReceiptSHA256;
-  int64_t admittedAtMs = 0;
-  bool closed = false;
-};
-template <typename S>
-static void serialize(S&& serializer, MothershipPhysicalServiceTransitBoundary& value)
-{
-  serializer.value4b(value.protocolVersion); serializer.value16b(value.boundaryUUID);
-  serializer.value16b(value.pairOperationUUID); serializer.value16b(value.routeUUID);
-  serializer.value8b(value.routeGeneration); serializer.value16b(value.sourceClusterUUID);
-  serializer.value16b(value.targetClusterUUID); serializer.value16b(value.sourceMachineUUID);
-  serializer.value16b(value.targetMachineUUID); serializer.value1b(value.sourceExecutorKind);
-  serializer.value1b(value.targetExecutorKind); serializer.value16b(value.sourceLocalVMBoundaryUUID);
-  serializer.value16b(value.targetLocalVMBoundaryUUID); serializer.text1b(value.sourceCloudID, 1024);
-  serializer.text1b(value.targetCloudID, 1024); serializer.text1b(value.sourceAddress, INET6_ADDRSTRLEN);
-  serializer.text1b(value.targetAddress, INET6_ADDRSTRLEN); serializer.value2b(value.sourceTCPPort);
-  serializer.value2b(value.targetTCPPort);
-  serializer.value2b(value.pathMTU); serializer.text1b(value.routeAuthorizationSHA256, 64);
-  serializer.text1b(value.admissionReceiptSHA256, 64); serializer.text1b(value.cleanupReceiptSHA256, 64);
-  serializer.value8b(value.admittedAtMs);
-  serializer.value1b(value.closed);
-}
 
 // The outer KVM process is deliberately distinct from the guest registered in
 // the cluster.  Mothership authenticates this host with the pinned key and
@@ -230,23 +153,6 @@ static inline bool mothershipPhysicalFaultNumericAddressValid(const String& valu
                             inet_pton(AF_INET6, owned.c_str(), &address6) == 1);
 }
 
-static inline bool mothershipPhysicalFaultFlowTargetValid(MothershipPhysicalFaultFlowTarget value)
-{
-  return value == MothershipPhysicalFaultFlowTarget::peerHost ||
-      value == MothershipPhysicalFaultFlowTarget::masqueGateway ||
-      value == MothershipPhysicalFaultFlowTarget::bgpControlPlane;
-}
-
-static inline bool mothershipPhysicalFaultFlowIdentityValid(const String& value)
-{
-  if (value.empty() || value.size() > 256) return false;
-  for (char byte : value)
-    if (!((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
-          (byte >= '0' && byte <= '9') || byte == '.' || byte == '_' || byte == ':' ||
-          byte == '@' || byte == '/' || byte == '+' || byte == '=' || byte == '-')) return false;
-  return true;
-}
-
 static inline bool mothershipPhysicalFaultSafeAbsolutePath(const String& value)
 {
   if (value.empty() || value.size() > 4096 || value[0] != '/') return false;
@@ -260,11 +166,6 @@ static inline bool mothershipPhysicalFaultSafeAbsolutePath(const String& value)
     prior = byte;
   }
   return true;
-}
-
-static inline bool mothershipPhysicalFaultProviderStateRootValid(const String& value)
-{
-  return value.equal(mothershipPhysicalFaultProviderStateRoot);
 }
 
 static inline bool mothershipPhysicalFaultSafeSSHUser(const String& value)
@@ -282,65 +183,6 @@ static inline bool mothershipPhysicalFaultSafeTaskID(const String& value)
   for (char byte : value)
     if (!((byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') || byte == '-')) return false;
   return true;
-}
-
-static inline bool mothershipPhysicalFaultCloudIDValid(const String& value)
-{
-  if (value.empty() || value.size() > 1024) return false;
-  for (char byte : value)
-    if (byte == '\0' || byte == '\n' || byte == '\r' || static_cast<unsigned char>(byte) < 0x20) return false;
-  return true;
-}
-
-static inline bool mothershipPhysicalFaultExecutorIdentityValid(
-    MothershipPhysicalFaultExecutorKind kind, uint128_t localVMBoundaryUUID,
-    const String& cloudID)
-{
-  if (kind == MothershipPhysicalFaultExecutorKind::localVM)
-    return localVMBoundaryUUID != 0 && cloudID.empty();
-  if (kind == MothershipPhysicalFaultExecutorKind::providerCloudVM)
-    return localVMBoundaryUUID == 0 && mothershipPhysicalFaultCloudIDValid(cloudID);
-  return false;
-}
-
-static inline bool mothershipPhysicalServiceTransitBoundaryValid(
-    const MothershipPhysicalServiceTransitBoundary& value, String *failure = nullptr)
-{
-  if (failure) failure->clear();
-  if (value.protocolVersion != MothershipPhysicalServiceTransitBoundary::version ||
-      value.boundaryUUID == 0 || value.pairOperationUUID == 0 || value.routeUUID == 0 ||
-      value.routeGeneration == 0 || value.sourceClusterUUID == 0 || value.targetClusterUUID == 0 ||
-      value.sourceClusterUUID == value.targetClusterUUID || value.sourceMachineUUID == 0 ||
-      value.targetMachineUUID == 0 ||
-      !mothershipPhysicalFaultExecutorIdentityValid(value.sourceExecutorKind,
-                                                     value.sourceLocalVMBoundaryUUID,
-                                                     value.sourceCloudID) ||
-      !mothershipPhysicalFaultExecutorIdentityValid(value.targetExecutorKind,
-                                                     value.targetLocalVMBoundaryUUID,
-                                                     value.targetCloudID) ||
-      !mothershipPhysicalFaultNumericAddressValid(value.sourceAddress) ||
-      !mothershipPhysicalFaultNumericAddressValid(value.targetAddress) || value.sourceTCPPort == 0 ||
-      value.targetTCPPort == 0 ||
-      value.pathMTU < 1280 || value.pathMTU > 9000 ||
-      !mothershipPhysicalFaultDigestValid(value.routeAuthorizationSHA256) ||
-      !mothershipPhysicalFaultDigestValid(value.admissionReceiptSHA256) ||
-      (value.closed ? !mothershipPhysicalFaultDigestValid(value.cleanupReceiptSHA256) :
-                      !value.cleanupReceiptSHA256.empty()) || value.admittedAtMs <= 0)
-  {
-    if (failure) failure->assign("physical service transit requires an exact active route, endpoint machines, and admission receipt"_ctv);
-    return false;
-  }
-  return true;
-}
-
-static inline bool mothershipPhysicalServiceTransitBoundaryEqual(
-    const MothershipPhysicalServiceTransitBoundary& left,
-    const MothershipPhysicalServiceTransitBoundary& right)
-{
-  String leftBytes = {}, rightBytes = {};
-  auto leftCopy = left; auto rightCopy = right;
-  BitseryEngine::serialize(leftBytes, leftCopy); BitseryEngine::serialize(rightBytes, rightCopy);
-  return leftBytes == rightBytes;
 }
 
 static inline bool mothershipLocalVMBoundaryDescriptorValid(
@@ -393,13 +235,6 @@ static inline bool mothershipLocalVMBoundaryDescriptorSameIdentityAndState(
       left.registeredAtMs == right.registeredAtMs && !left.retired && !right.retired;
 }
 
-static inline bool mothershipPhysicalFaultDirectionValid(MothershipPhysicalFaultDirection value)
-{
-  return value == MothershipPhysicalFaultDirection::both ||
-      value == MothershipPhysicalFaultDirection::sourceToTarget ||
-      value == MothershipPhysicalFaultDirection::targetToSource;
-}
-
 static inline bool mothershipLocalVMMachineFaultActionValid(MothershipLocalVMMachineFaultAction value)
 {
   return value == MothershipLocalVMMachineFaultAction::crash ||
@@ -445,168 +280,6 @@ static inline bool mothershipPhysicalFaultMachineObservationEqual(
   return left.protocolVersion == right.protocolVersion && left.clusterUUID == right.clusterUUID &&
       left.machineUUID == right.machineUUID && left.topologyVersion == right.topologyVersion &&
       left.stateSHA256 == right.stateSHA256;
-}
-
-class MothershipPhysicalClusterNetworkFaultRequest {
-public:
-  static constexpr uint32_t version = 3;
-  uint32_t protocolVersion = version;
-  uint128_t operationUUID = 0; // idempotency key; never reused for another request
-  uint128_t boundaryUUID = 0;  // durable, pre-admitted physical boundary
-  uint128_t sourceClusterUUID = 0;
-  uint128_t targetClusterUUID = 0;
-  uint128_t sourceMachineUUID = 0;
-  uint128_t targetMachineUUID = 0;
-  MothershipPhysicalFaultDirection direction = MothershipPhysicalFaultDirection::both;
-  uint32_t durationMilliseconds = 0;
-  // Freshly observed, immutable authorization proof. This prevents a replay
-  // from using an operation UUID after the route or endpoint address changed.
-  uint128_t routeUUID = 0;
-  uint64_t routeGeneration = 0;
-  String routeAuthorizationSHA256;
-  String sourceAddress;
-  String targetAddress;
-  MothershipPhysicalFaultFlowTarget flowTarget = MothershipPhysicalFaultFlowTarget::peerHost;
-  String gatewayEndpoint;
-  String flowIdentity;
-  uint64_t sourceTopologyVersion = 0;
-  uint64_t targetTopologyVersion = 0;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipPhysicalClusterNetworkFaultRequest& value)
-{
-  serializer.value4b(value.protocolVersion); serializer.value16b(value.operationUUID);
-  serializer.value16b(value.boundaryUUID); serializer.value16b(value.sourceClusterUUID);
-  serializer.value16b(value.targetClusterUUID); serializer.value16b(value.sourceMachineUUID);
-  serializer.value16b(value.targetMachineUUID); serializer.value1b(value.direction);
-  serializer.value4b(value.durationMilliseconds);
-  serializer.value16b(value.routeUUID); serializer.value8b(value.routeGeneration);
-  serializer.text1b(value.routeAuthorizationSHA256, 64);
-  serializer.text1b(value.sourceAddress, INET6_ADDRSTRLEN);
-  serializer.text1b(value.targetAddress, INET6_ADDRSTRLEN);
-  serializer.value1b(value.flowTarget); serializer.text1b(value.gatewayEndpoint, INET6_ADDRSTRLEN);
-  serializer.text1b(value.flowIdentity, 256);
-  serializer.value8b(value.sourceTopologyVersion); serializer.value8b(value.targetTopologyVersion);
-}
-
-static inline bool mothershipPhysicalClusterNetworkFaultRequestValid(
-    const MothershipPhysicalClusterNetworkFaultRequest& value, String *failure = nullptr)
-{
-  if (failure) failure->clear();
-  if (value.protocolVersion != MothershipPhysicalClusterNetworkFaultRequest::version ||
-      value.operationUUID == 0 || value.boundaryUUID == 0 || value.sourceClusterUUID == 0 ||
-      value.targetClusterUUID == 0 || value.sourceClusterUUID == value.targetClusterUUID ||
-      value.sourceMachineUUID == 0 || value.targetMachineUUID == 0 ||
-      !mothershipPhysicalFaultDirectionValid(value.direction) || value.durationMilliseconds == 0 ||
-      value.durationMilliseconds > mothershipPhysicalFaultMaximumDurationMilliseconds ||
-      value.routeUUID == 0 || value.routeGeneration == 0 ||
-      !mothershipPhysicalFaultDigestValid(value.routeAuthorizationSHA256) ||
-      !mothershipPhysicalFaultNumericAddressValid(value.sourceAddress) ||
-      !mothershipPhysicalFaultNumericAddressValid(value.targetAddress) ||
-      !mothershipPhysicalFaultFlowTargetValid(value.flowTarget) ||
-      (value.flowTarget == MothershipPhysicalFaultFlowTarget::peerHost ?
-           (!value.gatewayEndpoint.empty() || !value.flowIdentity.empty()) :
-           (!mothershipPhysicalFaultNumericAddressValid(value.gatewayEndpoint) ||
-            !mothershipPhysicalFaultFlowIdentityValid(value.flowIdentity))) ||
-      value.sourceTopologyVersion == 0 || value.targetTopologyVersion == 0)
-  {
-    if (failure) failure->assign("physical network fault requires exact distinct boundary identities and a bounded duration"_ctv);
-    return false;
-  }
-  return true;
-}
-
-static inline bool mothershipPhysicalClusterNetworkFaultRequestEqual(
-    const MothershipPhysicalClusterNetworkFaultRequest& left,
-    const MothershipPhysicalClusterNetworkFaultRequest& right)
-{
-  return left.protocolVersion == right.protocolVersion && left.operationUUID == right.operationUUID &&
-      left.boundaryUUID == right.boundaryUUID && left.sourceClusterUUID == right.sourceClusterUUID &&
-      left.targetClusterUUID == right.targetClusterUUID && left.sourceMachineUUID == right.sourceMachineUUID &&
-      left.targetMachineUUID == right.targetMachineUUID && left.direction == right.direction &&
-      left.durationMilliseconds == right.durationMilliseconds && left.routeUUID == right.routeUUID &&
-      left.routeGeneration == right.routeGeneration && left.routeAuthorizationSHA256 == right.routeAuthorizationSHA256 &&
-      left.sourceAddress == right.sourceAddress && left.targetAddress == right.targetAddress &&
-      left.flowTarget == right.flowTarget && left.gatewayEndpoint == right.gatewayEndpoint &&
-      left.flowIdentity == right.flowIdentity &&
-      left.sourceTopologyVersion == right.sourceTopologyVersion && left.targetTopologyVersion == right.targetTopologyVersion;
-}
-
-class MothershipPhysicalClusterNetworkFaultReceipt {
-public:
-  static constexpr uint32_t version = 3;
-  uint32_t protocolVersion = version;
-  uint128_t operationUUID = 0;
-  uint128_t boundaryUUID = 0;
-  MothershipPhysicalClusterNetworkFaultRequest admission;
-  MothershipPhysicalFaultMachineObservation sourceBefore;
-  MothershipPhysicalFaultMachineObservation targetBefore;
-  MothershipPhysicalFaultMachineObservation sourceAfter;
-  MothershipPhysicalFaultMachineObservation targetAfter;
-  uint64_t sourceInstalledAtMonotonicMilliseconds = 0;
-  uint64_t sourceRestoredAtMonotonicMilliseconds = 0;
-  uint64_t targetInstalledAtMonotonicMilliseconds = 0;
-  uint64_t targetRestoredAtMonotonicMilliseconds = 0;
-  bool sourceRestored = false;
-  bool targetRestored = false;
-  bool restored = false;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipPhysicalClusterNetworkFaultReceipt& value)
-{
-  serializer.value4b(value.protocolVersion); serializer.value16b(value.operationUUID);
-  serializer.value16b(value.boundaryUUID); serializer.object(value.admission); serializer.object(value.sourceBefore);
-  serializer.object(value.targetBefore); serializer.object(value.sourceAfter);
-  serializer.object(value.targetAfter); serializer.value8b(value.sourceInstalledAtMonotonicMilliseconds);
-  serializer.value8b(value.sourceRestoredAtMonotonicMilliseconds);
-  serializer.value8b(value.targetInstalledAtMonotonicMilliseconds);
-  serializer.value8b(value.targetRestoredAtMonotonicMilliseconds);
-  serializer.value1b(value.sourceRestored); serializer.value1b(value.targetRestored);
-  serializer.value1b(value.restored);
-}
-
-static inline bool mothershipPhysicalClusterNetworkFaultReceiptValid(
-    const MothershipPhysicalClusterNetworkFaultRequest& request,
-    const MothershipPhysicalClusterNetworkFaultReceipt& receipt, String *failure = nullptr)
-{
-  if (failure) failure->clear();
-  if (!mothershipPhysicalClusterNetworkFaultRequestValid(request, failure)) return false;
-  const bool sourceRequired = request.direction == MothershipPhysicalFaultDirection::both ||
-      request.direction == MothershipPhysicalFaultDirection::sourceToTarget;
-  const bool targetRequired = request.direction == MothershipPhysicalFaultDirection::both ||
-      request.direction == MothershipPhysicalFaultDirection::targetToSource;
-  const auto sideValid = [&](bool required, bool restored, uint64_t installed, uint64_t restoredAt) {
-    if (!required) return !restored && installed == 0 && restoredAt == 0;
-    if (!restored || installed == 0 || restoredAt < installed) return false;
-    const uint64_t elapsed = restoredAt - installed;
-    return elapsed >= request.durationMilliseconds &&
-        elapsed <= uint64_t(request.durationMilliseconds) + mothershipPhysicalFaultRestorationSlackMilliseconds;
-  };
-  if (receipt.protocolVersion != MothershipPhysicalClusterNetworkFaultReceipt::version ||
-      receipt.operationUUID != request.operationUUID || receipt.boundaryUUID != request.boundaryUUID ||
-      !mothershipPhysicalClusterNetworkFaultRequestEqual(receipt.admission, request) ||
-      !receipt.restored ||
-      !sideValid(sourceRequired, receipt.sourceRestored,
-                 receipt.sourceInstalledAtMonotonicMilliseconds,
-                 receipt.sourceRestoredAtMonotonicMilliseconds) ||
-      !sideValid(targetRequired, receipt.targetRestored,
-                 receipt.targetInstalledAtMonotonicMilliseconds,
-                 receipt.targetRestoredAtMonotonicMilliseconds) ||
-      !mothershipPhysicalFaultMachineObservationValid(receipt.sourceBefore) ||
-      !mothershipPhysicalFaultMachineObservationValid(receipt.targetBefore) ||
-      !mothershipPhysicalFaultMachineObservationValid(receipt.sourceAfter) ||
-      !mothershipPhysicalFaultMachineObservationValid(receipt.targetAfter) ||
-      receipt.sourceBefore.clusterUUID != request.sourceClusterUUID || receipt.sourceBefore.machineUUID != request.sourceMachineUUID ||
-      receipt.targetBefore.clusterUUID != request.targetClusterUUID || receipt.targetBefore.machineUUID != request.targetMachineUUID ||
-      !mothershipPhysicalFaultMachineObservationEqual(receipt.sourceBefore, receipt.sourceAfter) ||
-      !mothershipPhysicalFaultMachineObservationEqual(receipt.targetBefore, receipt.targetAfter))
-  {
-    if (failure) failure->assign("physical network fault receipt does not prove exact bounded restoration"_ctv);
-    return false;
-  }
-  return true;
 }
 
 class MothershipLocalVMMachineFaultRequest {
@@ -835,57 +508,6 @@ static inline bool mothershipLocalVMMachineFaultReceiptValid(const MothershipLoc
   {
     if (failure) failure->assign("local VM fault receipt does not prove exact bounded replacement and restoration"_ctv);
     return false;
-  }
-  return true;
-}
-
-class MothershipPhysicalClusterNetworkFaultRecord {
-public:
-  static constexpr uint32_t version = 1;
-  uint32_t protocolVersion = version;
-  MothershipPhysicalClusterNetworkFaultRequest request;
-  MothershipPhysicalFaultMachineObservation sourceAdmission;
-  MothershipPhysicalFaultMachineObservation targetAdmission;
-  bool hasReceipt = false;
-  MothershipPhysicalClusterNetworkFaultReceipt receipt;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipPhysicalClusterNetworkFaultRecord& value)
-{
-  serializer.value4b(value.protocolVersion); serializer.object(value.request);
-  serializer.object(value.sourceAdmission); serializer.object(value.targetAdmission);
-  serializer.value1b(value.hasReceipt); serializer.object(value.receipt);
-}
-
-static inline bool mothershipPhysicalClusterNetworkFaultRecordValid(
-    const MothershipPhysicalClusterNetworkFaultRecord& value, String *failure = nullptr)
-{
-  if (failure) failure->clear();
-  if (value.protocolVersion != MothershipPhysicalClusterNetworkFaultRecord::version ||
-      !mothershipPhysicalClusterNetworkFaultRequestValid(value.request, failure) ||
-      !mothershipPhysicalFaultMachineObservationValid(value.sourceAdmission) ||
-      !mothershipPhysicalFaultMachineObservationValid(value.targetAdmission) ||
-      value.sourceAdmission.clusterUUID != value.request.sourceClusterUUID ||
-      value.sourceAdmission.machineUUID != value.request.sourceMachineUUID ||
-      value.targetAdmission.clusterUUID != value.request.targetClusterUUID ||
-      value.targetAdmission.machineUUID != value.request.targetMachineUUID ||
-      (value.hasReceipt && !mothershipPhysicalClusterNetworkFaultReceiptValid(value.request, value.receipt, failure)))
-  {
-    if (failure && failure->empty()) failure->assign("physical network fault record is invalid"_ctv);
-    return false;
-  }
-  if (!value.hasReceipt)
-  {
-    MothershipPhysicalClusterNetworkFaultReceipt empty = {};
-    String observed = {}, expected = {};
-    auto receipt = value.receipt;
-    BitseryEngine::serialize(observed, receipt); BitseryEngine::serialize(expected, empty);
-    if (observed != expected)
-    {
-      if (failure) failure->assign("physical network fault record has a premature receipt"_ctv);
-      return false;
-    }
   }
   return true;
 }
@@ -1930,17 +1552,6 @@ static inline bool mothershipRunLocalRecoveryGatewayStage(
   for (const CrossClusterMasqueGatewayAuthority& authority : gateways)
     if (!action(authority)) return false;
   return true;
-}
-
-// Replaying an operation is legal only when every durable authorization input
-// is byte-for-byte equivalent.  A caller may therefore retry after a lost
-// response, but cannot reuse an operation identity to retarget a fault.
-static inline bool mothershipPhysicalClusterNetworkFaultReplayAdmissible(
-    const MothershipPhysicalClusterNetworkFaultRequest& original,
-    const MothershipPhysicalClusterNetworkFaultRequest& replay)
-{
-  return mothershipPhysicalClusterNetworkFaultRequestValid(original) &&
-      mothershipPhysicalClusterNetworkFaultRequestEqual(original, replay);
 }
 
 static inline bool mothershipLocalVMMachineFaultReplayAdmissible(

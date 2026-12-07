@@ -24,12 +24,6 @@ public:
   virtual void resourceDelta(uint16_t nLogicalCores, uint32_t memoryMB, uint32_t storageMB, bool isDownscale, uint32_t graceSeconds) {}
   virtual void credentialsRefresh(const CredentialDelta& delta) {}
   virtual void wormholesRefresh(const Vector<Wormhole>& wormholes) {}
-  // The workload persists and applies this desired authority through its
-  // domain owner before acknowledging readiness with an app-computed receipt.
-  virtual bool statefulDataAuthority(const StatefulDataAuthority&) { return false; }
-  // Read-only challenge. Accepted asynchronous work publishes its descriptor
-  // through the same Hub/topic; false explicitly reports unsupported.
-  virtual bool prepareStatefulDataAuthority(const StatefulDataAuthorityPreparation&) { return false; }
   // Return true only after the native workload installed, activated, renewed, or
   // revoked the exact private session command.
   virtual bool cousinSessionCommand(const ProdigyCousinSessionLocalCommand&) { return false; }
@@ -348,7 +342,6 @@ public:
 
   UnixStream neuron;
   ContainerParameters parameters;
-  StatefulDataAuthorityPreparation statefulPreparationRequest;
   Statistics statistics;
   ProdigyResumptionRegistry tlsResumptionRegistry;
 
@@ -757,25 +750,6 @@ public:
     (void)queueStatisticsFrame(metricPairs);
   }
 
-  bool publishStatefulDataAuthorityReceipt(const StatefulDataAuthorityReceipt& receipt)
-  {
-    if (parameters.statefulTopology.servingMode != StatefulTopologyServingMode::applicationDataAuthority ||
-        !prodigyStatefulDataAuthorityReceiptValid(receipt) ||
-        !prodigyStatefulDataAuthorityEqual(receipt.authority, parameters.statefulTopology.dataAuthority)) return false;
-    String encoded;
-    return BitseryEngine::serialize(encoded, receipt) && encoded.size() <= 4096 &&
-        queueCousinSessionFrame(ContainerTopic::statefulDataAuthority, encoded);
-  }
-
-  bool publishStatefulDataAuthorityPreparation(const StatefulDataAuthorityPreparation& preparation)
-  {
-    if (!preparation.response || !prodigyStatefulDataAuthorityPreparationValid(preparation) ||
-        !prodigyStatefulDataAuthorityPreparationContextEqual(preparation, statefulPreparationRequest)) return false;
-    String encoded;
-    return BitseryEngine::serialize(encoded, preparation) && encoded.size() <= 4096 &&
-        queueCousinSessionFrame(ContainerTopic::statefulDataAuthority, encoded);
-  }
-
   bool publishNametagSourceBaselineReceipt(const ProdigyNametagSourceBaselineEnvelope& envelope)
   {
     if (!prodigyNametagSourceBaselineEnvelopeValid(envelope) ||
@@ -996,39 +970,6 @@ public:
           ProdigyCousinCarrierFrame frame = {};
           if (args == terminal && BitseryEngine::deserializeSafe(serialized, frame) &&
               prodigyCousinCarrierFrameValid(frame)) target->cousinCarrierFrame(frame);
-          break;
-        }
-      case ContainerTopic::statefulDataAuthority:
-        {
-          String encoded;
-          Message::extractToStringView(args, encoded);
-          StatefulDataAuthorityPreparation preparation;
-          if (args == terminal && BitseryEngine::deserializeSafe(encoded, preparation) &&
-              prodigyStatefulDataAuthorityPreparationValid(preparation) && !preparation.response && preparation.memberRequestUUID != 0) {
-            if (preparation.deploymentID != parameters.deploymentID ||
-                preparation.shardGroup != parameters.statefulTopology.shardGroup) break;
-            statefulPreparationRequest = preparation;
-            if (!target->prepareStatefulDataAuthority(preparation)) {
-              preparation.response = true;
-              preparation.failure.assign("application does not support read-only stateful preparation"_ctv);
-              (void)publishStatefulDataAuthorityPreparation(preparation);
-            }
-            break;
-          }
-          StatefulDataAuthorityReceipt command;
-          if (args != terminal || !BitseryEngine::deserializeSafe(encoded, command) ||
-              command.ready || !command.snapshotReceiptSHA256.empty() ||
-              !command.appliedWatermarkSHA256.empty() || !command.fenceReceiptSHA256.empty() || !command.cleanupReceiptSHA256.empty() ||
-              !prodigyStatefulDataAuthorityValid(command.authority)) break;
-          if (parameters.statefulTopology.servingMode == StatefulTopologyServingMode::applicationDataAuthority
-              ? !prodigyStatefulDataAuthorityCanAdvance(parameters.statefulTopology.dataAuthority, command.authority)
-              : command.authority.mode != StatefulDataAuthorityMode::snapshotPreparing) break;
-          // Startup-only authority is insufficient: the same callback owns
-          // source fencing and target activation while the process is live.
-          if (target->statefulDataAuthority(command.authority)) {
-            parameters.statefulTopology.servingMode = StatefulTopologyServingMode::applicationDataAuthority;
-            parameters.statefulTopology.dataAuthority = command.authority;
-          }
           break;
         }
       case ContainerTopic::nametagSourceBaseline:

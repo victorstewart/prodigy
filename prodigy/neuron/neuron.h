@@ -9028,33 +9028,6 @@ public:
           Ring::queueSend(stream);
           break;
         }
-      case ContainerTopic::statefulDataAuthority:
-        {
-          String encoded;
-          Message::extractToStringView(args, encoded);
-          StatefulDataAuthorityPreparation preparation;
-          if (args == terminal && brain && BitseryEngine::deserializeSafe(encoded, preparation) &&
-              preparation.response && prodigyStatefulDataAuthorityPreparationValid(preparation)) {
-            if (container->plan.config.deploymentID() != preparation.deploymentID ||
-                container->plan.config.applicationID != preparation.applicationID ||
-                container->plan.shardGroup != preparation.shardGroup || container->plan.nShardGroups != preparation.nShardGroups ||
-                !prodigyStatefulDataAuthorityPreparationContextEqual(preparation, container->statefulPreparationRequest)) break;
-            Message::construct(brain->wBuffer, NeuronTopic::statefulDataAuthority, container->plan.uuid, encoded);
-            Ring::queueSend(brain);
-            break;
-          }
-          StatefulDataAuthorityReceipt receipt;
-          if (args != terminal || !brain ||
-              !BitseryEngine::deserializeSafe(encoded, receipt) ||
-              !prodigyStatefulDataAuthorityReceiptValid(receipt) ||
-              container->plan.statefulTopology.servingMode != StatefulTopologyServingMode::applicationDataAuthority ||
-              !prodigyStatefulDataAuthorityEqual(receipt.authority, container->plan.statefulTopology.dataAuthority)) break;
-          // Container identity comes from the local control socket, never the
-          // payload. The Brain rechecks the owning authenticated Neuron.
-          Message::construct(brain->wBuffer, NeuronTopic::statefulDataAuthority, container->plan.uuid, encoded);
-          Ring::queueSend(brain);
-          break;
-        }
       case ContainerTopic::resourceDeltaAck:
         {
           bool accepted = false;
@@ -12312,49 +12285,6 @@ public:
           ProdigyHotRetainedMemberControl request;
           if (args == terminal && BitseryEngine::deserializeSafe(encoded, request))
             handleHotRetainedMemberControl(std::move(request));
-          break;
-        }
-      case NeuronTopic::statefulDataAuthority:
-        {
-          uint128_t uuid = 0;
-          String encoded;
-          Message::extractArg<ArgumentNature::fixed>(args, uuid);
-          Message::extractToStringView(args, encoded);
-          StatefulDataAuthorityPreparation preparation;
-          if (args == terminal && BitseryEngine::deserializeSafe(encoded, preparation) && !preparation.response &&
-              preparation.memberRequestUUID != 0 && prodigyStatefulDataAuthorityPreparationValid(preparation)) {
-            auto current = containers.find(uuid);
-            if (current == containers.end() || !current->second ||
-                current->second->plan.config.applicationID != preparation.applicationID ||
-                current->second->plan.config.deploymentID() != preparation.deploymentID ||
-                current->second->plan.shardGroup != preparation.shardGroup ||
-                current->second->plan.nShardGroups != preparation.nShardGroups ||
-                !statefulPreparationClusterMatches(preparation.clusterUUID)) break;
-            current->second->statefulPreparationRequest = preparation;
-            Message::construct(current->second->wBuffer, ContainerTopic::statefulDataAuthority, encoded);
-            Ring::queueSend(current->second);
-            break;
-          }
-          StatefulDataAuthorityReceipt command;
-          auto live = containers.find(uuid);
-          if (args != terminal || live == containers.end() || !live->second ||
-              !BitseryEngine::deserializeSafe(encoded, command) || command.ready ||
-              !command.snapshotReceiptSHA256.empty() || !command.appliedWatermarkSHA256.empty() ||
-              !command.fenceReceiptSHA256.empty() || !command.cleanupReceiptSHA256.empty() || !prodigyStatefulDataAuthorityValid(command.authority) ||
-              (live->second->plan.config.applicationID != 3 && live->second->plan.config.applicationID != 4) ||
-              live->second->plan.shardGroup != command.authority.shardGroup ||
-              command.authority.localClusterUUID != controlTransportCredentials.self.clusterUUID) break;
-          auto& topology = live->second->plan.statefulTopology;
-          if (topology.servingMode == StatefulTopologyServingMode::applicationDataAuthority
-              ? !prodigyStatefulDataAuthorityCanAdvance(topology.dataAuthority, command.authority)
-              : command.authority.mode != StatefulDataAuthorityMode::snapshotPreparing) break;
-          // Brain sends this projection only after its existing durable serving
-          // package and exact cohort have peer ACKs. That package is the plan
-          // persistence owner; Neuron updates its retained inventory projection.
-          topology.servingMode = StatefulTopologyServingMode::applicationDataAuthority;
-          topology.dataAuthority = command.authority;
-          Message::construct(live->second->wBuffer, ContainerTopic::statefulDataAuthority, encoded);
-          Ring::queueSend(live->second);
           break;
         }
       case NeuronTopic::globalSingleWriterControl:

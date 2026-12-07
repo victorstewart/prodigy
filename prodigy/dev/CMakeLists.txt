@@ -613,10 +613,6 @@ set(PRODIGY_IAAS_PRICING_PROVIDER_SOURCES ${PRODIGY_IAAS_AWS_SOURCE} ${PRODIGY_I
 
 set(PRODIGY_VIRTUAL_DATACENTER_PROVIDER_SOURCE "${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.provider.sh")
 set(PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER "${CMAKE_BINARY_DIR}/generated/mothership.virtual.datacenter.provider.inc")
-set(PRODIGY_PRODUCTION_PAIR_PROVIDER_SOURCE "${PRODIGY_ROOT}/prodigy/mothership/mothership.production.pair.provider.py")
-set(PRODIGY_PRODUCTION_PAIR_PROVIDER_HEADER "${CMAKE_BINARY_DIR}/generated/mothership.production.pair.provider.inc")
-set(PRODIGY_PHYSICAL_FAULT_PROVIDER_SOURCE "${PRODIGY_ROOT}/prodigy/mothership/mothership.physical.fault.provider.py")
-set(PRODIGY_PHYSICAL_FAULT_PROVIDER_HEADER "${CMAKE_BINARY_DIR}/generated/mothership.physical.fault.provider.inc")
 set(PRODIGY_LOCAL_VM_BOUNDARY_SOURCE "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_dev_kvm_boundary.py")
 set(PRODIGY_LOCAL_VM_BOUNDARY_HEADER "${CMAKE_BINARY_DIR}/generated/mothership.local.vm.boundary.inc")
 set(PRODIGY_EMBED_FILE_BYTES_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/embed_file_bytes.cmake")
@@ -632,26 +628,6 @@ add_custom_command(
 )
 set_source_files_properties("${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER}" PROPERTIES GENERATED TRUE)
 add_custom_command(
-   OUTPUT "${PRODIGY_PRODUCTION_PAIR_PROVIDER_HEADER}"
-   COMMAND "${CMAKE_COMMAND}"
-      -DINPUT=${PRODIGY_PRODUCTION_PAIR_PROVIDER_SOURCE}
-      -DOUTPUT=${PRODIGY_PRODUCTION_PAIR_PROVIDER_HEADER}
-      -DSYMBOL=mothershipProductionPairProviderSource
-      -P "${PRODIGY_EMBED_FILE_BYTES_SCRIPT}"
-   DEPENDS "${PRODIGY_PRODUCTION_PAIR_PROVIDER_SOURCE}" "${PRODIGY_EMBED_FILE_BYTES_SCRIPT}"
-   VERBATIM
-)
-add_custom_command(
-   OUTPUT "${PRODIGY_PHYSICAL_FAULT_PROVIDER_HEADER}"
-   COMMAND "${CMAKE_COMMAND}"
-      -DINPUT=${PRODIGY_PHYSICAL_FAULT_PROVIDER_SOURCE}
-      -DOUTPUT=${PRODIGY_PHYSICAL_FAULT_PROVIDER_HEADER}
-      -DSYMBOL=mothershipPhysicalFaultProviderSource
-      -P "${PRODIGY_EMBED_FILE_BYTES_SCRIPT}"
-   DEPENDS "${PRODIGY_PHYSICAL_FAULT_PROVIDER_SOURCE}" "${PRODIGY_EMBED_FILE_BYTES_SCRIPT}"
-   VERBATIM
-)
-add_custom_command(
    OUTPUT "${PRODIGY_LOCAL_VM_BOUNDARY_HEADER}"
    COMMAND "${CMAKE_COMMAND}"
       -DINPUT=${PRODIGY_LOCAL_VM_BOUNDARY_SOURCE}
@@ -662,8 +638,6 @@ add_custom_command(
    VERBATIM
 )
 set_source_files_properties(
-   "${PRODIGY_PRODUCTION_PAIR_PROVIDER_HEADER}"
-   "${PRODIGY_PHYSICAL_FAULT_PROVIDER_HEADER}"
    "${PRODIGY_LOCAL_VM_BOUNDARY_HEADER}"
    PROPERTIES GENERATED TRUE
 )
@@ -672,8 +646,6 @@ add_executable(prodigy ${PRODIGY_ROOT}/prodigy/prodigy.cpp ${PRODIGY_MOTHERSHIP_
 add_executable(mothership
    ${PRODIGY_ROOT}/prodigy/mothership/mothership.cpp
    ${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER}
-   ${PRODIGY_PRODUCTION_PAIR_PROVIDER_HEADER}
-   ${PRODIGY_PHYSICAL_FAULT_PROVIDER_HEADER}
    ${PRODIGY_LOCAL_VM_BOUNDARY_HEADER}
    ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES}
 )
@@ -1861,12 +1833,6 @@ if (PROJECT_ENABLE_TESTS)
    set_tests_properties(prodigy_source_regression_contract PROPERTIES TIMEOUT 60)
 
    add_test(
-      NAME prodigy_mothership_physical_fault_provider_unit
-      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_physical_fault_provider_unit.py
-   )
-   set_tests_properties(prodigy_mothership_physical_fault_provider_unit PROPERTIES TIMEOUT 30)
-
-   add_test(
       NAME prodigy_dev_serial_upgrade_runtime_qualification_unit
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_serial_upgrade_runtime_qualification_unit.sh
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_serial_upgrade_runtime_qualification.sh
@@ -2976,9 +2942,6 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_TRANSPORT_CREDENTIALS_ONLY=1
               $<TARGET_FILE:prodigy_brain_replication_credentials_unit>)
    set_tests_properties(prodigy_transport_credential_authority_unit PROPERTIES TIMEOUT 30)
-   add_test(NAME prodigy_g6_preflight_unit
-      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_g6_preflight_unit.py)
-   set_tests_properties(prodigy_g6_preflight_unit PROPERTIES TIMEOUT 15)
    add_test(NAME prodigy_transport_aegis_unit COMMAND $<TARGET_FILE:prodigy_transport_aegis_unit>)
    set_tests_properties(prodigy_transport_aegis_unit PROPERTIES TIMEOUT 30)
    add_test(NAME prodigy_noise_backend_unit

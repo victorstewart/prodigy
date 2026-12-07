@@ -2360,7 +2360,7 @@ static void testHotReservationController(TestSuite& suite)
           peer.fslot = int(20 + i);
           peer.existingMasterUUID = self.uuid;
           peer.containerRetirementCapabilityAcknowledged = peer.hotRetainedHandoffCapabilityAcknowledged = true;
-          peer.statefulServingAuthorityCapabilityAcknowledged = peer.statefulDataAuthorityCapabilityAcknowledged = true;
+          peer.statefulServingAuthorityCapabilityAcknowledged = true;
           peer.hotRetainedCancellationCapabilityAcknowledged = i == 0;
           peer.containerRetirementCapabilityUUID = peer.uuid;
           peer.containerRetirementCapabilityBootNs = peer.boottimens;
@@ -3894,6 +3894,17 @@ int main(void)
   }
   storedSnapshot.masterAuthority.runtimeState.statefulServingAuthorities.push_back(
       std::move(servingAuthority));
+  {
+    // The retired cross-cluster data-authority phase keeps its slot; a
+    // persisted authority naming it must not decode.
+    ProdigyMasterAuthorityRuntimeState retired = storedSnapshot.masterAuthority.runtimeState;
+    retired.statefulServingAuthorities.back().phase = StatefulWorkerTopologyUpgradePhase::reserved3;
+    String retiredBytes = {};
+    ProdigyMasterAuthorityRuntimeState retiredDecoded = {};
+    suite.expect(BitseryEngine::serialize(retiredBytes, retired) &&
+                     !BitseryEngine::deserializeSafe(retiredBytes, retiredDecoded),
+                 "persistent_snapshot_rejects_retired_stateful_data_authority_phase");
+  }
   ProdigyDeploymentPlacementPolicy persistedPlacement = {};
   persistedPlacement.applicationID = storedPlan.config.applicationID;
   persistedPlacement.versionID = storedPlan.config.versionID;

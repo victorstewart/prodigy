@@ -1957,6 +1957,11 @@ public:
     brain->tlsPeerVerified = verified;
   }
 
+  bool preparationClusterMatchesForTest(uint128_t clusterUUID) const
+  {
+    return statefulPreparationClusterMatches(clusterUUID);
+  }
+
   bool credentialedPreparationMatchesForTest(uint128_t credentialOwner, uint128_t requestOwner)
   {
     controlTransportCredentials.enabled = true;
@@ -25628,103 +25633,6 @@ static void testNametagHistoricalRecoveryAndAdvertisers(TestSuite& suite)
   expectRecovery(false);
   runtime.statefulServingAuthorities.clear();
 
-  auto legacy = hot;
-  ++legacy.config.versionID;
-  legacy.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  String legacyBytes, legacySHA256;
-  suite.expect(BitseryEngine::serialize(legacyBytes, legacy) && prodigyComputeSHA256Hex(legacyBytes, legacySHA256),
-      "nametag_legacy_pair_recovery_seals_the_normalized_legacy_plan");
-  ProdigyStatefulServingAuthority legacyScope = {};
-  legacyScope.deploymentID = legacy.config.deploymentID(); legacyScope.applicationID = legacy.config.applicationID;
-  legacyScope.phase = StatefulWorkerTopologyUpgradePhase::applicationDataAuthority;
-  legacyScope.revision = runtime.generation; legacyScope.targetConfig = legacy.config;
-  legacyScope.pairIntentSHA256 = planSHA256;
-  legacyScope.admittedPlanSHA256 = legacyScope.requestPlanSHA256 = legacySHA256;
-  auto& data = legacyScope.dataAuthority;
-  data.operationUUID = 0x8310; data.datasetUUID = 0x8311; data.snapshotUUID = 0x8312;
-  data.sourceClusterUUID = data.writeOwnerClusterUUID = 0x8303;
-  data.localClusterUUID = data.targetClusterUUID = brain.brainConfig.clusterUUID;
-  data.authorityEpoch = 3; data.shardGroup = 1; data.nShardGroups = 3;
-  data.mode = StatefulDataAuthorityMode::catchupOnly;
-  data.contractSHA256 = data.shardManifestSHA256 = data.snapshotBoundarySHA256 = data.requiredAppliedWatermarkSHA256 = planSHA256;
-  suite.expect(prodigyValidateStatefulServingAuthority(legacyScope, {}, runtime.generation),
-      "nametag_legacy_pair_recovery_fixture_has_exact_selected_shard_authority");
-  runtime.statefulServingAuthorities.push_back(legacyScope);
-  for (bool exact : {true, false}) {
-    if (!exact) runtime.statefulServingAuthorities.back().admittedPlanSHA256 = planSHA256;
-    ApplicationDeployment recovered = {};
-    recovered.plan = legacy; recovered.state = DeploymentState::running;
-    String before, after;
-    BitseryEngine::serialize(before, runtime);
-    const auto writes = brain.persistCalls;
-    recovered.recoverAfterReboot();
-    BitseryEngine::serialize(after, runtime);
-    suite.expect(brain.historicalNametagRecoveryShardGroups(legacy) == (exact ? 3u : 0u) &&
-        (exact ? (recovered.nShardGroups == 3 && recovered.nTargetBase == 3) :
-                 (recovered.state == DeploymentState::failed && recovered.nShardGroups == 0)) &&
-        recovered.toSchedule.empty() && before == after && brain.persistCalls == writes,
-        "nametag_legacy_pair_recovery_keeps_only_the_exact_admitted_shard_target");
-  }
-  runtime.statefulServingAuthorities.clear();
-
-  // Exercise the replication owner with a member already in the durable
-  // target shard package. The incoming shard field cannot move that UUID.
-  Machine targetMachine = {};
-  targetMachine.uuid = 0x8313; targetMachine.fragment = 0x1234;
-  brain.machinesByUUID.insert_or_assign(targetMachine.uuid, &targetMachine);
-  ApplicationDeployment legacyTarget = {};
-  legacyTarget.plan = legacy; legacyTarget.nShardGroups = 3;
-  brain.deployments.insert_or_assign(legacyScope.deploymentID, &legacyTarget);
-  BrainReplicatedContainerRuntimeState memberState = {};
-  memberState.machineUUID = targetMachine.uuid;
-  auto& memberPlan = memberState.plan;
-  memberPlan.config = legacy.config; memberPlan.uuid = 0x8314; memberPlan.isStateful = true;
-  memberPlan.fragment = 11; memberPlan.lifetime = ApplicationLifetime::base;
-  memberPlan.state = ContainerState::scheduled; memberPlan.shardGroup = 1; memberPlan.nShardGroups = 3;
-  prodigyPopulateDefaultStatefulTopology(memberPlan.statefulTopology, memberPlan.shardGroup, memberPlan.config);
-  memberPlan.statefulTopology.servingMode = StatefulTopologyServingMode::applicationDataAuthority;
-  memberPlan.statefulTopology.dataAuthority = data;
-  memberPlan.declaredStatefulClientService = MeshServices::constrainPrefixToGroup(MeshRegistry::Hot::clients, 1);
-  memberPlan.declaredStatefulClientPort = 31'001;
-  ProdigyStatefulServingAuthorityMember member = {};
-  member.containerUUID = memberPlan.uuid; member.machineUUID = targetMachine.uuid; member.shardGroup = 1;
-  suite.expect(prodigyStatefulServingRuntimeDigest(memberState, member.planSHA256),
-      "nametag_legacy_pair_replication_seals_exact_member_runtime");
-  legacyScope.members.push_back(member);
-  brain.statefulServingRuntimeStates.push_back(memberState);
-  suite.expect(prodigyValidateStatefulServingAuthority(legacyScope, brain.statefulServingRuntimeStates, runtime.generation),
-      "nametag_legacy_pair_replication_fixture_has_valid_durable_runtime_package");
-  runtime.statefulServingAuthorities.push_back(legacyScope);
-  const auto writesBeforeReplication = brain.persistCalls;
-  brain.weAreMaster = false;
-  brain.applyReplicatedContainerRuntimeState(memberState);
-  auto indexed = brain.containers.find(memberPlan.uuid);
-  ContainerView *acceptedMember = indexed != brain.containers.end() ? indexed->second : nullptr;
-  suite.expect(acceptedMember && acceptedMember->shardGroup == 1 &&
-      legacyTarget.containersByShardGroup.hasEntryFor(1, acceptedMember) && brain.persistCalls == writesBeforeReplication + 1,
-      "nametag_legacy_pair_replication_materializes_exact_shard_one_member");
-  auto wrongShard = memberState;
-  wrongShard.plan.shardGroup = 0;
-  brain.applyReplicatedContainerRuntimeState(wrongShard);
-  auto unknownMember = wrongShard; ++unknownMember.plan.uuid;
-  brain.applyReplicatedContainerRuntimeState(unknownMember);
-  suite.expect(acceptedMember && acceptedMember->shardGroup == 1 &&
-      legacyTarget.containersByShardGroup.hasEntryFor(1, acceptedMember) &&
-      legacyTarget.containersByShardGroup.countEntriesFor(0) == 0 && !brain.containers.contains(unknownMember.plan.uuid) &&
-      !brain.pendingReplicatedContainerRuntimeStates.contains(legacyScope.deploymentID) &&
-      brain.persistCalls == writesBeforeReplication + 1,
-      "nametag_legacy_pair_replication_rejects_wrong_shard_without_indexing_or_persistence");
-  if (acceptedMember) {
-    brain.detachContainerRuntimeState(acceptedMember);
-    brain.containers.erase(memberPlan.uuid);
-    delete acceptedMember;
-  }
-  brain.deployments.erase(legacyScope.deploymentID);
-  brain.machinesByUUID.erase(targetMachine.uuid);
-  brain.statefulServingRuntimeStates.clear();
-  runtime.statefulServingAuthorities.clear();
-  brain.weAreMaster = true;
-
   auto app6 = makeDeploymentPlan(MeshRegistry::Nametag::applicationID, 108);
   app6.config.type = ApplicationType::stateless;
   for (uint64_t prefix : ProdigyNametagDatabaseClientPrefixes)
@@ -30124,53 +30032,17 @@ static void testNeuronStatefulPreparationBindsPersistedOwner(TestSuite& suite)
 {
   TestNeuron neuron = {};
   neuron.seedBrainStreamForTest(false);
-  Container hot = {};
-  hot.plan.uuid = 0x5301;
-  hot.plan.config.applicationID = 3;
-  hot.plan.config.versionID = 0x5302;
-  hot.plan.shardGroup = 0;
-  hot.plan.nShardGroups = 1;
-  neuron.registerContainerForTest(&hot);
-
-  StatefulDataAuthorityPreparation preparation;
-  preparation.requestUUID = 0x5303;
-  preparation.memberRequestUUID = 0x5304;
-  preparation.clusterUUID = 0x5305;
-  preparation.applicationID = hot.plan.config.applicationID;
-  preparation.deploymentID = hot.plan.config.deploymentID();
-  preparation.nShardGroups = 1;
-  String encoded;
-  auto send = [&] {
-    String frame;
-    suite.expect(BitseryEngine::serialize(encoded, preparation), "hot_preparation_uses_shared_codec");
-    neuron.dispatchBrainMessageForTest(buildNeuronMessage(frame,
-        NeuronTopic::statefulDataAuthority, hot.plan.uuid, encoded));
-  };
-
-  neuron.persistedOwnerClusterUUIDForTest = preparation.clusterUUID;
-  send();
-  suite.expect(hot.wBuffer.size() == 0, "hot_preparation_rejects_unverified_legacy_brain");
+  const uint128_t owner = 0x5305;
+  neuron.persistedOwnerClusterUUIDForTest = owner;
+  suite.expect(!neuron.preparationClusterMatchesForTest(owner), "hot_preparation_rejects_unverified_legacy_brain");
   neuron.setLegacyBrainPeerVerifiedForTest(true);
   neuron.persistedOwnerClusterUUIDForTest = 0;
-  send();
-  suite.expect(hot.wBuffer.size() == 0, "hot_preparation_rejects_absent_persisted_owner");
-  neuron.persistedOwnerClusterUUIDForTest = preparation.clusterUUID + 1;
-  send();
-  suite.expect(hot.wBuffer.size() == 0, "hot_preparation_rejects_other_persisted_owner");
-  neuron.persistedOwnerClusterUUIDForTest = preparation.clusterUUID;
-  send();
-  uint32_t delivered = 0;
-  forEachMessageInBuffer(hot.wBuffer, [&](Message *message) {
-    uint8_t *cursor = message->args;
-    String forwarded;
-    Message::extractToStringView(cursor, forwarded);
-    suite.expect(ContainerTopic(message->topic) == ContainerTopic::statefulDataAuthority &&
-        cursor == message->terminal() && forwarded == encoded, "hot_preparation_preserves_member_challenge");
-    ++delivered;
-  });
-  suite.expect(delivered == 1, "hot_preparation_reaches_container_for_verified_persisted_owner");
+  suite.expect(!neuron.preparationClusterMatchesForTest(owner), "hot_preparation_rejects_absent_persisted_owner");
+  neuron.persistedOwnerClusterUUIDForTest = owner + 1;
+  suite.expect(!neuron.preparationClusterMatchesForTest(owner), "hot_preparation_rejects_other_persisted_owner");
+  neuron.persistedOwnerClusterUUIDForTest = owner;
+  suite.expect(neuron.preparationClusterMatchesForTest(owner), "hot_preparation_accepts_verified_persisted_owner");
 
-  const auto owner = preparation.clusterUUID;
   suite.expect(neuron.credentialedPreparationMatchesForTest(owner, owner),
       "hot_preparation_accepts_agreeing_owner_and_enrollment");
   suite.expect(!neuron.credentialedPreparationMatchesForTest(owner + 1, owner) &&
@@ -31734,78 +31606,6 @@ static void testBrainNeuronHandlerMarksContainerHealthyOnceAndClearsWaiters(Test
   thisBrain = previousBrain;
 }
 
-static void testBrainNeuronHandlerAcceptsBoundStatefulPreparationReply(TestSuite& suite)
-{
-  bool createdRing = false;
-  if (Ring::getRingFD() <= 0)
-  {
-    Ring::createRing(8, 8, 32, 32, -1, -1, 0);
-    createdRing = true;
-  }
-
-  TestBrain brain = {};
-  brain.weAreMaster = true;
-  brain.masterAuthorityEpoch = 9;
-  Machine machine = {};
-  machine.uuid = 0x5203;
-  machine.neuron.machine = &machine;
-  machine.neuron.connected = true;
-  machine.neuron.isFixedFile = true;
-  machine.neuron.fslot = 19;
-  machine.neuron.ioGeneration = 7;
-  machine.neuron.artifactChunksEnabled = true;
-  machine.neuron.verifiedInstalledBundleIOGeneration = machine.neuron.ioGeneration;
-  machine.neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
-  machine.neuron.verifiedInstalledBundleSHA256.assign(
-      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
-  brain.machines.insert(&machine);
-
-  ContainerView container = {};
-  container.uuid = 0x5204;
-  container.machine = &machine;
-  container.statefulPreparationRequest.requestUUID = 0x5205;
-  container.statefulPreparationRequest.memberRequestUUID = 0x5206;
-  container.statefulPreparationRequest.clusterUUID = 0x5207;
-  container.statefulPreparationRequest.applicationID = 3;
-  container.statefulPreparationRequest.deploymentID = (uint64_t(3) << 48) | 0x5208;
-  container.statefulPreparationRequest.nShardGroups = 1;
-  container.statefulPreparationIOGeneration = machine.neuron.ioGeneration;
-  container.statefulPreparationAuthorityEpoch = brain.masterAuthorityEpoch;
-  container.statefulPreparationCrashCount = container.nCrashes;
-  brain.containers.insert_or_assign(container.uuid, &container);
-
-  StatefulDataAuthorityPreparation reply = container.statefulPreparationRequest;
-  reply.response = true;
-  reply.supported = true;
-  reply.contractSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
-  reply.shardManifestSHA256.assign("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv);
-  reply.mode = StatefulDataAuthorityMode::writeOwner;
-  reply.writeOwnerClusterUUID = reply.clusterUUID;
-  reply.hasDurableWatermark = true;
-  reply.durableWatermarkSHA256.assign("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"_ctv);
-  String encoded = {};
-  BitseryEngine::serialize(encoded, reply);
-  String frame = {};
-  brain.neuronHandler(&machine.neuron,
-      buildNeuronMessage(frame, NeuronTopic::statefulDataAuthority, container.uuid, encoded));
-  suite.expect(prodigyStatefulDataAuthorityPreparationContextEqual(
-                   container.statefulPreparationReceipt, container.statefulPreparationRequest) &&
-                   container.statefulPreparationReceipt.response && container.statefulPreparationReceipt.supported,
-               "brain_neuron_stateful_preparation_reply_binds_current_authenticated_challenge");
-
-  auto stale = reply;
-  stale.memberRequestUUID++;
-  BitseryEngine::serialize(encoded, stale);
-  brain.neuronHandler(&machine.neuron,
-      buildNeuronMessage(frame, NeuronTopic::statefulDataAuthority, container.uuid, encoded));
-  suite.expect(container.statefulPreparationReceipt.memberRequestUUID == reply.memberRequestUUID,
-               "brain_neuron_stateful_preparation_reply_rejects_stale_member_challenge");
-
-  brain.containers.erase(container.uuid);
-  brain.machines.erase(&machine);
-  if (createdRing) Ring::shutdownForExec();
-}
-
 static void testBrainStatefulSourceCutHandler(TestSuite& suite)
 {
   ProdigyStatefulStoreSeedAuthority selection = {};
@@ -32685,9 +32485,9 @@ static void testBrainReplicatedStatefulRuntimeRestoresDeclaredCardinality(TestSu
   authority.deploymentID = deployment.plan.config.deploymentID();
   authority.applicationID = deployment.plan.config.applicationID;
   authority.targetConfig = deployment.plan.config;
-  authority.phase = StatefulWorkerTopologyUpgradePhase::applicationDataAuthority;
-  authority.dataAuthority.shardGroup = 0;
-  authority.dataAuthority.nShardGroups = 3;
+  authority.phase = StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap;
+  authority.initialAllMastersSeedBootstrap.bootstrap.shardGroup = 0;
+  authority.initialAllMastersSeedBootstrap.nShardGroups = 3;
   authority.members.push_back({runtimeState.plan.uuid, machine.uuid, 0});
   brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(authority);
   brain.statefulServingRuntimeStates.push_back(runtimeState);
@@ -32732,7 +32532,7 @@ static void testBrainReplicatedStatefulRuntimeRestoresDeclaredCardinality(TestSu
   // Projection deliberately preserves plan cardinality. A declared authority
   // that differs from that retained plan cannot initialize a zero owner.
   deployment.nShardGroups = 0;
-  brain.masterAuthorityRuntimeState.statefulServingAuthorities[0].dataAuthority.nShardGroups = 2;
+  brain.masterAuthorityRuntimeState.statefulServingAuthorities[0].initialAllMastersSeedBootstrap.nShardGroups = 2;
   suite.expect(brain.applyReplicatedContainerRuntimeStateNow(runtimeState) ==
                     Brain::ReplicatedContainerRuntimeStateApplyResult::applied &&
                    deployment.nShardGroups == 0,
@@ -44266,8 +44066,6 @@ static void testInitialSeedLaunchAcknowledgement(TestSuite& suite)
     plan.statefulTopology = {}; prodigyPopulateDefaultStatefulTopology(plan.statefulTopology, 0, plan.config);
     plan.statefulTopology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
     plan.statefulTopology.allMastersSeedBootstrap = binding;
-    plan.declaredStatefulClientService = plan.statefulMeshRoles.client;
-    plan.declaredStatefulClientPort = 2048;
     plan.advertisements.insert_or_assign(plan.statefulMeshRoles.client,
         Advertisement(plan.statefulMeshRoles.client, ContainerState::healthy,
                       ContainerState::destroying, advertisedClientPort));
@@ -44312,8 +44110,7 @@ static void testInitialSeedLaunchAcknowledgement(TestSuite& suite)
           const auto& decodedPlan = decoded.servingRuntimeStates[0].plan;
           const auto client = decodedPlan.advertisements.find(decodedPlan.statefulMeshRoles.client);
           suite.expect(decodedPlan.statefulMeshRoles.client == plans[0].statefulMeshRoles.client &&
-                           client != decodedPlan.advertisements.end() && client->second.port == advertisedClientPort &&
-                           decodedPlan.declaredStatefulClientService == 0 && decodedPlan.declaredStatefulClientPort == 0,
+                           client != decodedPlan.advertisements.end() && client->second.port == advertisedClientPort,
                        "initial_launch_first_member_transition_uses_advertised_client");
           if (client != decodedPlan.advertisements.end()) {
             auto malformed = decoded;
@@ -52279,7 +52076,6 @@ int main(void)
   testNeuronHandlerKillContainerFencesAbsentQueuedLaunch(suite);
   testNeuronHandlerKillContainerCancelsPendingRestart(suite);
   testBrainNeuronHandlerMarksContainerHealthyOnceAndClearsWaiters(suite);
-  testBrainNeuronHandlerAcceptsBoundStatefulPreparationReply(suite);
   testBrainStatefulSourceCutHandler(suite);
   testBrainReplicatedContainerHealthyMarksContainerHealthyOnMaster(suite);
   testBrainContainerHealthyReplicatesRuntimeStateToFollowers(suite);

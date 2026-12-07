@@ -1642,10 +1642,6 @@ private:
     {
       return nullptr;
     }
-    const auto& data = deferred.launchPlan.statefulTopology.dataAuthority;
-    if (deferred.launchPlan.statefulTopology.servingMode == StatefulTopologyServingMode::applicationDataAuthority &&
-        brain->statefulCatchupCompensationFenced(deferred.deploymentID, deferred.launchPlan.shardGroup, data.operationUUID))
-      return nullptr;
     return containerIt->second;
   }
 
@@ -4418,25 +4414,6 @@ public:
     return uint32_t(3 + (keepBlueAndGreen ? 3 : 0));
   }
 
-  bool admitApplicationDataAuthorityShard(uint32_t shardGroup)
-  {
-    StatefulDataAuthority desired;
-    if (!thisBrain || !plan.isStateful || plan.stateful.writerMode != StatefulWriterMode::localSingleWriter ||
-        !thisBrain->desiredStatefulDataAuthority(plan.config.deploymentID(), desired, shardGroup) ||
-        desired.mode != StatefulDataAuthorityMode::catchupOnly || shardGroup >= desired.nShardGroups ||
-        nShardGroups > desired.nShardGroups || !thisBrain->statefulServingRecoveryReady()) return false;
-    uint32_t materialized = 0;
-    for (auto *container : containers)
-      if (container && container->shardGroup == shardGroup) ++materialized;
-    if (materialized) return materialized == 3;
-    nShardGroups = std::max(nShardGroups, shardGroup + 1);
-    recomputeStatefulBaseTargetFromShardGroups();
-    Vector<uint32_t> groups(3, shardGroup);
-    spinStateful(nullptr, groups);
-    if (!toSchedule.empty()) schedule(nullptr);
-    return true;
-  }
-
   uint32_t maxReplicasPerRackForShardGroup(uint32_t shardGroup) const
   {
     return uint32_t(statefulWorkerTopologyUpgradeLocksShardGroup(shardGroup) ? 2 : 1);
@@ -5229,9 +5206,8 @@ public:
       if (live != containers.end() && ((*live)->machine == nullptr ||
           (*live)->machine->uuid != member.machineUUID || (*live)->shardGroup != member.shardGroup)) return false;
     }
-    const bool applicationAuthority = authority.phase == StatefulWorkerTopologyUpgradePhase::applicationDataAuthority;
     const bool memberRepair = authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
-    const bool phaseChanged = !applicationAuthority && !memberRepair && statefulWorkerTopologyUpgradePhase != authority.phase;
+    const bool phaseChanged = !memberRepair && statefulWorkerTopologyUpgradePhase != authority.phase;
     if (authority.phase == StatefulWorkerTopologyUpgradePhase::none)
     {
       plan.config = authority.targetConfig;
@@ -5254,7 +5230,6 @@ public:
       if (live == containers.end()) continue;
       ContainerView *container = *live;
       ContainerPlan candidate = desired.plan;
-      prodigyProjectStatefulServingClientPublication(authority, candidate);
       // Remove obsolete mesh declarations while the previous ports are known.
       for (const auto& [service, advertisement] : container->advertisements)
       {
@@ -5267,8 +5242,6 @@ public:
           thisBrain->mesh->stopSubscription(service, container, subscription.nature, false);
       container->explicitStatefulMeshRoles = candidate.statefulMeshRoles;
       container->explicitStatefulTopology = candidate.statefulTopology;
-      container->declaredStatefulClientService = candidate.declaredStatefulClientService;
-      container->declaredStatefulClientPort = candidate.declaredStatefulClientPort;
       container->advertisements = candidate.advertisements;
       container->subscriptions = candidate.subscriptions;
       container->advertisingOnPorts.clear();
@@ -8210,7 +8183,6 @@ public:
       prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, 0, plan.config);
       container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
     }
-    StatefulDataAuthority desired;
     ProdigyAllMastersSeedBootstrap bootstrap;
     if (dataStrategy != DataStrategy::seeding && thisBrain &&
         thisBrain->desiredAllMastersSeedBootstrap(plan.config.deploymentID(), container->shardGroup, bootstrap)) {
@@ -8221,13 +8193,6 @@ public:
       // activated by its protected route; local member repair is paired only
       // to the exact Brain-authorized sibling after seed authority arrives.
       dataStrategy = DataStrategy::genesis;
-    }
-    if (thisBrain && thisBrain->desiredStatefulDataAuthority(plan.config.deploymentID(), desired, container->shardGroup) &&
-        desired.shardGroup == container->shardGroup) {
-      prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, container->shardGroup, plan.config);
-      container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::applicationDataAuthority;
-      container->explicitStatefulTopology.dataAuthority = desired;
-      if (desired.mode == StatefulDataAuthorityMode::catchupOnly) dataStrategy = DataStrategy::seeding;
     }
     if (statefulWorkerTopologyUpgradeLocksShardGroup(container->shardGroup) && container->explicitStatefulTopology.configured() == false)
     {
@@ -9360,30 +9325,6 @@ public:
       if (work->container == container) work->container = nullptr;
       if (work->oldContainer == container) work->oldContainer = nullptr;
     }
-  }
-
-  bool compensateUnadmittedStatefulCatchup(uint32_t shardGroup, uint128_t operationUUID,
-      const Vector<uint128_t>& admitted)
-  {
-    if (!thisBrain || !thisBrain->statefulCatchupCompensationFenced(plan.config.deploymentID(), shardGroup, operationUUID)) return false;
-    StatefulDataAuthority current;
-    if (!thisBrain->desiredStatefulDataAuthority(plan.config.deploymentID(), current, shardGroup) ||
-        current.operationUUID != operationUUID) return true; // historical fence cannot cancel a fresh operation
-    Vector<ContainerView *> selected;
-    for (auto *container : containers)
-      if (container && container->shardGroup == shardGroup &&
-          std::find(admitted.begin(), admitted.end(), container->uuid) == admitted.end())
-        selected.push_back(container);
-    for (auto *container : selected) {
-      if ((container->state != ContainerState::planned && container->state != ContainerState::scheduled) || container->runtimeReady) return false;
-      cancelStatefulWorkForContainer(container);
-      std::erase_if(deferredDurableContainerSpins, [&](const auto& spin) { return spin.containerUUID == container->uuid; });
-      waitingOnContainers.erase(container);
-      releaseContainerPlacementCounts(container);
-      destructContainer(container, false);
-      containerDestroyed(container);
-    }
-    return true;
   }
 
   static uint32_t nFitOnMachine(ApplicationDeployment *deployment, Machine *machine, uint32_t budget, const MachineResourcesDelta& deltas = MachineResourcesDelta {}, const ApplicationConfig *configOverride = nullptr)
@@ -11094,12 +11035,6 @@ public:
         // Destruction carries only oldContainer. A suspended work item is
         // cancelled when its own lifecycle target has been cleared.
         if (!(work.lifecycle == LifecycleOp::destruct ? work.oldContainer : work.container)) return;
-        StatefulDataAuthority desired;
-        if (work.container && thisBrain->desiredStatefulDataAuthority(plan.config.deploymentID(), desired, work.container->shardGroup) &&
-            thisBrain->statefulCatchupCompensationFenced(plan.config.deploymentID(), work.container->shardGroup, desired.operationUUID)) {
-          cancelDeploymentWork(currentlyExecutingWork);
-          return;
-        }
       }
       last = work.lifecycle;
 
@@ -11357,36 +11292,13 @@ public:
                 prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, 0, plan.config);
                 container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
               }
-              StatefulDataAuthority desired;
               ProdigyAllMastersSeedBootstrap bootstrap;
               if (work.data != DataStrategy::seeding &&
                   thisBrain->desiredAllMastersSeedBootstrap(plan.config.deploymentID(), container->shardGroup, bootstrap)) {
                 prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, container->shardGroup, plan.config);
                 container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
                 container->explicitStatefulTopology.allMastersSeedBootstrap = bootstrap;
-                container->declaredStatefulClientService = StatefulMeshRoles::forShardGroup(plan.stateful,
-                    plan.config.applicationID, container->shardGroup).client;
-                if (!container->declaredStatefulClientPort) container->declaredStatefulClientPort = container->getRandomAdvertisementPort();
                 work.data = DataStrategy::genesis;
-              }
-              if (thisBrain->desiredStatefulDataAuthority(plan.config.deploymentID(), desired, container->shardGroup)) {
-                // This must precede mesh declarations, ContainerPlan creation
-                // and bootstrap serialization. Catchup is the first target mode.
-                if (desired.shardGroup != container->shardGroup) {
-                  state = DeploymentState::failed;
-                  thisBrain->deploymentFailed(this, plan.config.applicationID, plan.config.deploymentID(),
-                      "pair admission does not cover this shard"_ctv, generateReport());
-                  cancelDeploymentWork(currentlyExecutingWork);
-                  credentialLaunchFailed = true;
-                  break;
-                }
-                container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::applicationDataAuthority;
-                container->explicitStatefulTopology.dataAuthority = desired;
-                container->declaredStatefulClientService = StatefulMeshRoles::forShardGroup(plan.stateful,
-                    plan.config.applicationID, container->shardGroup).client;
-                if (!container->declaredStatefulClientPort)
-                  container->declaredStatefulClientPort = container->getRandomAdvertisementPort();
-                if (desired.mode == StatefulDataAuthorityMode::catchupOnly) work.data = DataStrategy::seeding;
               }
             }
             setupContainerServices(container);

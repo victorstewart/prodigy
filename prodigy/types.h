@@ -4794,230 +4794,11 @@ enum class StatefulTopologyServingMode : uint8_t {
   serve,
   catchupOnly,
   drainOnly,
-  // Explicit versioned tail. Existing topology encodings remain unchanged.
-  applicationDataAuthority,
+  // Retired cross-cluster application data authority. Never reuse; decoding
+  // it fails closed.
+  reserved4,
   allMastersSeedBootstrap
 };
-
-enum class StatefulDataAuthorityMode : uint8_t {
-  retainedSource = 1,
-  catchupOnly = 2,
-  writeOwner = 3,
-  fenced = 4,
-  snapshotPreparing = 5
-};
-
-// Application data authority is separate from network reachability. Hashes
-// bind the application's canonical sorted UUID->durable-head map; Prodigy
-// neither reconstructs that map nor infers a write fence from healthy replicas.
-class StatefulDataAuthority {
-public:
-  // Version one is the exact legacy authority wire. Version two appends the
-  // immutable shard-group cardinality without changing any v1 byte offset.
-  static constexpr uint32_t legacyContractVersion = 1;
-  static constexpr uint32_t version = 2;
-  uint32_t contractVersion = version;
-  uint128_t operationUUID = 0;
-  uint128_t previousOperationUUID = 0;
-  uint64_t previousAuthorityEpoch = 0;
-  uint128_t datasetUUID = 0;
-  uint128_t snapshotUUID = 0;
-  uint128_t sourceClusterUUID = 0;
-  uint128_t targetClusterUUID = 0;
-  uint128_t localClusterUUID = 0;
-  uint128_t writeOwnerClusterUUID = 0;
-  uint64_t authorityEpoch = 0;
-  uint32_t shardGroup = 0;
-  // The immutable global cardinality used by jump-hash ownership.  A paired
-  // migration moves one group, but its target must retain this full topology.
-  uint32_t nShardGroups = 0;
-  StatefulDataAuthorityMode mode = StatefulDataAuthorityMode::catchupOnly;
-  String contractSHA256;
-  String shardManifestSHA256;
-  String snapshotBoundarySHA256;
-  String requiredAppliedWatermarkSHA256;
-};
-
-template <typename S>
-static void serialize(S&& serializer, StatefulDataAuthority& authority)
-{
-  serializer.value4b(authority.contractVersion);
-  serializer.value16b(authority.operationUUID);
-  serializer.value16b(authority.previousOperationUUID);
-  serializer.value8b(authority.previousAuthorityEpoch);
-  serializer.value16b(authority.datasetUUID);
-  serializer.value16b(authority.snapshotUUID);
-  serializer.value16b(authority.sourceClusterUUID);
-  serializer.value16b(authority.targetClusterUUID);
-  serializer.value16b(authority.localClusterUUID);
-  serializer.value16b(authority.writeOwnerClusterUUID);
-  serializer.value8b(authority.authorityEpoch);
-  serializer.value4b(authority.shardGroup);
-  serializer.value1b(authority.mode);
-  serializer.text1b(authority.contractSHA256, 64);
-  serializer.text1b(authority.shardManifestSHA256, 64);
-  serializer.text1b(authority.snapshotBoundarySHA256, 64);
-  serializer.text1b(authority.requiredAppliedWatermarkSHA256, 64);
-  if (authority.contractVersion >= StatefulDataAuthority::version)
-    serializer.value4b(authority.nShardGroups);
-}
-
-static inline bool prodigyStatefulDataAuthorityValid(const StatefulDataAuthority& authority)
-{
-  if ((authority.contractVersion != StatefulDataAuthority::legacyContractVersion &&
-       authority.contractVersion != StatefulDataAuthority::version) ||
-      authority.operationUUID == 0 ||
-      authority.datasetUUID == 0 || authority.snapshotUUID == 0 ||
-      ((authority.previousOperationUUID == 0) != (authority.previousAuthorityEpoch == 0)) ||
-      (authority.previousAuthorityEpoch != 0 && authority.authorityEpoch <= authority.previousAuthorityEpoch) ||
-      authority.sourceClusterUUID == 0 || authority.targetClusterUUID == 0 ||
-      authority.sourceClusterUUID == authority.targetClusterUUID || authority.authorityEpoch == 0 ||
-      (authority.contractVersion == StatefulDataAuthority::legacyContractVersion
-        ? authority.nShardGroups != 0
-        : (authority.nShardGroups == 0 || authority.shardGroup >= authority.nShardGroups)) ||
-      (authority.localClusterUUID != authority.sourceClusterUUID && authority.localClusterUUID != authority.targetClusterUUID) ||
-      (authority.writeOwnerClusterUUID != authority.sourceClusterUUID && authority.writeOwnerClusterUUID != authority.targetClusterUUID) ||
-      !prodigyIsSHA256HexDigest(authority.contractSHA256) ||
-      !prodigyIsSHA256HexDigest(authority.shardManifestSHA256)) return false;
-  if (authority.mode == StatefulDataAuthorityMode::snapshotPreparing)
-    return authority.localClusterUUID == authority.sourceClusterUUID &&
-        authority.writeOwnerClusterUUID == authority.sourceClusterUUID &&
-        authority.snapshotBoundarySHA256.empty() && authority.requiredAppliedWatermarkSHA256.empty();
-  if (authority.mode == StatefulDataAuthorityMode::retainedSource)
-    return authority.localClusterUUID == authority.sourceClusterUUID &&
-        (authority.snapshotBoundarySHA256.empty() || prodigyIsSHA256HexDigest(authority.snapshotBoundarySHA256)) &&
-        (authority.writeOwnerClusterUUID == authority.sourceClusterUUID ? authority.requiredAppliedWatermarkSHA256.empty() :
-         (prodigyIsSHA256HexDigest(authority.snapshotBoundarySHA256) && prodigyIsSHA256HexDigest(authority.requiredAppliedWatermarkSHA256)));
-  if (!prodigyIsSHA256HexDigest(authority.snapshotBoundarySHA256) ||
-      (authority.mode != StatefulDataAuthorityMode::fenced &&
-       !prodigyIsSHA256HexDigest(authority.requiredAppliedWatermarkSHA256)) ||
-      (authority.mode == StatefulDataAuthorityMode::fenced && !authority.requiredAppliedWatermarkSHA256.empty())) return false;
-  switch (authority.mode) {
-    case StatefulDataAuthorityMode::retainedSource:
-      return authority.localClusterUUID == authority.sourceClusterUUID &&
-             authority.writeOwnerClusterUUID == authority.sourceClusterUUID;
-    case StatefulDataAuthorityMode::catchupOnly:
-      return authority.localClusterUUID == authority.targetClusterUUID &&
-             authority.writeOwnerClusterUUID == authority.sourceClusterUUID;
-    case StatefulDataAuthorityMode::writeOwner:
-      return authority.localClusterUUID == authority.writeOwnerClusterUUID;
-    case StatefulDataAuthorityMode::fenced:
-      return authority.localClusterUUID == authority.sourceClusterUUID;
-    case StatefulDataAuthorityMode::snapshotPreparing: return false;
-  }
-  return false;
-}
-
-static inline bool prodigyStatefulDataAuthorityEqual(const StatefulDataAuthority& a,
-                                                    const StatefulDataAuthority& b)
-{
-  String left, right;
-  auto ac = a, bc = b;
-  BitseryEngine::serialize(left, ac);
-  BitseryEngine::serialize(right, bc);
-  return left == right;
-}
-
-static inline bool prodigyStatefulDataAuthoritySourceNonwriter(const StatefulDataAuthority& value)
-{
-  return value.localClusterUUID == value.sourceClusterUUID &&
-      (value.mode == StatefulDataAuthorityMode::fenced ||
-       (value.mode == StatefulDataAuthorityMode::retainedSource && value.writeOwnerClusterUUID == value.targetClusterUUID));
-}
-
-static inline bool prodigyStatefulDataAuthorityCanAdvance(const StatefulDataAuthority& previous,
-                                                         const StatefulDataAuthority& next)
-{
-  if (!prodigyStatefulDataAuthorityValid(previous) || !prodigyStatefulDataAuthorityValid(next)) return false;
-  if (prodigyStatefulDataAuthorityEqual(previous, next)) return true;
-  if (next.contractVersion != previous.contractVersion || next.authorityEpoch <= previous.authorityEpoch ||
-      next.contractSHA256 != previous.contractSHA256 ||
-      next.shardManifestSHA256 != previous.shardManifestSHA256 || next.shardGroup != previous.shardGroup ||
-      next.nShardGroups != previous.nShardGroups ||
-      next.datasetUUID != previous.datasetUUID || next.localClusterUUID != previous.localClusterUUID) return false;
-  if (next.operationUUID != previous.operationUUID) {
-    if (next.previousOperationUUID != previous.operationUUID ||
-        (next.previousAuthorityEpoch < previous.authorityEpoch &&
-         !(previous.mode == StatefulDataAuthorityMode::retainedSource &&
-           previous.writeOwnerClusterUUID == previous.targetClusterUUID && next.previousAuthorityEpoch != 0))) return false;
-    const bool reversed = next.sourceClusterUUID == previous.targetClusterUUID && next.targetClusterUUID == previous.sourceClusterUUID;
-    if (prodigyStatefulDataAuthoritySourceNonwriter(previous) && next.mode == StatefulDataAuthorityMode::catchupOnly)
-      return reversed && next.localClusterUUID == next.targetClusterUUID;
-    if (previous.mode == StatefulDataAuthorityMode::catchupOnly && next.mode == StatefulDataAuthorityMode::catchupOnly)
-      return next.sourceClusterUUID == previous.sourceClusterUUID && next.targetClusterUUID == previous.targetClusterUUID;
-    if (previous.mode == StatefulDataAuthorityMode::retainedSource && previous.writeOwnerClusterUUID == previous.sourceClusterUUID &&
-        next.mode == StatefulDataAuthorityMode::snapshotPreparing)
-      return next.sourceClusterUUID == previous.sourceClusterUUID && next.targetClusterUUID == previous.targetClusterUUID;
-    return previous.mode == StatefulDataAuthorityMode::writeOwner &&
-        previous.localClusterUUID == previous.targetClusterUUID &&
-        next.mode == StatefulDataAuthorityMode::snapshotPreparing &&
-        next.previousOperationUUID == previous.operationUUID && next.previousAuthorityEpoch == previous.authorityEpoch &&
-        reversed;
-  }
-  if (next.previousOperationUUID != previous.previousOperationUUID || next.previousAuthorityEpoch != previous.previousAuthorityEpoch ||
-      next.sourceClusterUUID != previous.sourceClusterUUID || next.targetClusterUUID != previous.targetClusterUUID ||
-      next.snapshotUUID != previous.snapshotUUID) return false;
-  if (previous.mode == StatefulDataAuthorityMode::snapshotPreparing)
-    return next.mode == StatefulDataAuthorityMode::fenced ||
-        (next.mode == StatefulDataAuthorityMode::retainedSource && next.writeOwnerClusterUUID == next.sourceClusterUUID);
-  if (previous.mode == StatefulDataAuthorityMode::fenced)
-    return next.mode == StatefulDataAuthorityMode::retainedSource && next.writeOwnerClusterUUID == next.targetClusterUUID &&
-        next.snapshotBoundarySHA256 == previous.snapshotBoundarySHA256;
-  if (previous.mode == StatefulDataAuthorityMode::catchupOnly)
-    return next.snapshotBoundarySHA256 == previous.snapshotBoundarySHA256 &&
-        (next.mode == StatefulDataAuthorityMode::catchupOnly || next.mode == StatefulDataAuthorityMode::writeOwner);
-  return false;
-}
-
-class StatefulDataAuthorityReceipt {
-public:
-  StatefulDataAuthority authority;
-  bool ready = false;
-  String snapshotReceiptSHA256;
-  String appliedWatermarkSHA256;
-  String fenceReceiptSHA256;
-  String cleanupReceiptSHA256;
-};
-
-template <typename S>
-static void serialize(S&& serializer, StatefulDataAuthorityReceipt& receipt)
-{
-  serializer.object(receipt.authority);
-  serializer.value1b(receipt.ready);
-  serializer.text1b(receipt.snapshotReceiptSHA256, 64);
-  serializer.text1b(receipt.appliedWatermarkSHA256, 64);
-  serializer.text1b(receipt.fenceReceiptSHA256, 64);
-  serializer.text1b(receipt.cleanupReceiptSHA256, 64);
-}
-
-static inline bool prodigyStatefulDataAuthorityReceiptStaged(const StatefulDataAuthorityReceipt& receipt)
-{
-  return prodigyStatefulDataAuthorityValid(receipt.authority) && !receipt.ready &&
-      receipt.authority.mode == StatefulDataAuthorityMode::catchupOnly &&
-      prodigyIsSHA256HexDigest(receipt.snapshotReceiptSHA256) &&
-      receipt.snapshotReceiptSHA256 == receipt.authority.snapshotBoundarySHA256 &&
-      receipt.appliedWatermarkSHA256.empty() && receipt.fenceReceiptSHA256.empty() && receipt.cleanupReceiptSHA256.empty();
-}
-
-static inline bool prodigyStatefulDataAuthorityReceiptValid(const StatefulDataAuthorityReceipt& receipt)
-{
-  if (prodigyStatefulDataAuthorityReceiptStaged(receipt)) return true;
-  if (!prodigyStatefulDataAuthorityValid(receipt.authority) || !receipt.ready) return false;
-  if (receipt.authority.mode == StatefulDataAuthorityMode::retainedSource)
-    return prodigyIsSHA256HexDigest(receipt.cleanupReceiptSHA256) && prodigyIsSHA256HexDigest(receipt.appliedWatermarkSHA256) &&
-        (receipt.authority.writeOwnerClusterUUID == receipt.authority.sourceClusterUUID ? receipt.fenceReceiptSHA256.empty() :
-         (prodigyIsSHA256HexDigest(receipt.fenceReceiptSHA256) && receipt.appliedWatermarkSHA256 == receipt.authority.requiredAppliedWatermarkSHA256)) &&
-        receipt.snapshotReceiptSHA256 == receipt.authority.snapshotBoundarySHA256;
-  if (!receipt.cleanupReceiptSHA256.empty() || !prodigyIsSHA256HexDigest(receipt.snapshotReceiptSHA256)) return false;
-  if (receipt.authority.mode == StatefulDataAuthorityMode::snapshotPreparing)
-    return receipt.appliedWatermarkSHA256.empty() && receipt.fenceReceiptSHA256.empty();
-  if (receipt.authority.mode == StatefulDataAuthorityMode::fenced)
-    return receipt.snapshotReceiptSHA256 == receipt.authority.snapshotBoundarySHA256 &&
-        prodigyIsSHA256HexDigest(receipt.appliedWatermarkSHA256) && prodigyIsSHA256HexDigest(receipt.fenceReceiptSHA256);
-  if (receipt.snapshotReceiptSHA256 != receipt.authority.snapshotBoundarySHA256) return false;
-  if (receipt.appliedWatermarkSHA256 != receipt.authority.requiredAppliedWatermarkSHA256) return false;
-  return receipt.fenceReceiptSHA256.empty();
-}
 
 enum class StatefulTopologyBridgeMode : uint8_t {
   none,
@@ -5030,7 +4811,9 @@ enum class StatefulWorkerTopologyUpgradePhase : uint8_t {
   none,
   greenBootstrap,
   blueDraining,
-  applicationDataAuthority,
+  // Retired cross-cluster application data authority. Never reuse; decoding
+  // it fails closed.
+  reserved3,
   allMastersSeedBootstrap,
   initialAllMastersSeedBootstrap,
   memberSeedBootstrap
@@ -5095,7 +4878,6 @@ public:
   uint32_t sourceEpoch = 0;
   uint32_t targetEpoch = 0;
   StatefulTopologyBridgeMode bridgeMode = StatefulTopologyBridgeMode::none;
-  StatefulDataAuthority dataAuthority;
   ProdigyAllMastersSeedBootstrap allMastersSeedBootstrap;
 
   bool configured(void) const
@@ -5119,8 +4901,11 @@ static void serialize(S&& serializer, StatefulTopology& topology)
   if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
     if (uint8_t(topology.bridgeMode) > uint8_t(StatefulTopologyBridgeMode::bidirectional))
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  if (topology.servingMode == StatefulTopologyServingMode::applicationDataAuthority)
-    serializer.object(topology.dataAuthority);
+  // The retired cross-cluster data-authority mode carried a tail this build
+  // cannot interpret, so such a topology fails closed.
+  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+    if (topology.servingMode == StatefulTopologyServingMode::reserved4)
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
   if (topology.servingMode == StatefulTopologyServingMode::allMastersSeedBootstrap)
     serializer.object(topology.allMastersSeedBootstrap);
 }
@@ -5178,12 +4963,6 @@ static inline void prodigyPopulateDefaultStatefulTopology(StatefulTopology& topo
 
 static inline bool prodigyStatefulTopologyServesClients(const StatefulTopology& topology)
 {
-  if (topology.servingMode == StatefulTopologyServingMode::applicationDataAuthority)
-    return prodigyStatefulDataAuthorityValid(topology.dataAuthority) &&
-        (topology.dataAuthority.mode == StatefulDataAuthorityMode::writeOwner ||
-         (topology.dataAuthority.mode == StatefulDataAuthorityMode::retainedSource &&
-          topology.dataAuthority.writeOwnerClusterUUID == topology.dataAuthority.localClusterUUID) ||
-         topology.dataAuthority.mode == StatefulDataAuthorityMode::snapshotPreparing);
   return topology.servingMode == StatefulTopologyServingMode::serve ||
       prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology);
 }
@@ -5345,13 +5124,6 @@ public:
   bool allMasters = false;
   // Canonical order: shardGroup, isSource, containerUUID.
   Vector<ProdigyStatefulServingAuthorityMember> members;
-  StatefulDataAuthority dataAuthority;
-  String pairIntentSHA256;
-  String sourceFenceReceiptSHA256;
-  String admittedPlanSHA256;
-  String requestPlanSHA256;
-  String ownershipReadyReceiptSHA256;
-  bool sourceRetired = false;
   ProdigyAllMastersSeedBootstrap allMastersSeedBootstrap;
   // A member repair reserves one fresh UUID before the scheduler can launch it.
   // Its binding names the authenticated quarantined incarnation in qualificationRunUUID.
@@ -5364,12 +5136,6 @@ public:
     if (deploymentID != other.deploymentID || applicationID != other.applicationID || operationID != other.operationID ||
         revision != other.revision || phase != other.phase || sourceEpoch != other.sourceEpoch || targetEpoch != other.targetEpoch ||
         allMasters != other.allMasters || !prodigyStatefulServingApplicationConfigEqual(targetConfig, other.targetConfig) ||
-        (phase == StatefulWorkerTopologyUpgradePhase::applicationDataAuthority &&
-         (!prodigyStatefulDataAuthorityEqual(dataAuthority, other.dataAuthority) ||
-          pairIntentSHA256 != other.pairIntentSHA256 || sourceFenceReceiptSHA256 != other.sourceFenceReceiptSHA256 ||
-          admittedPlanSHA256 != other.admittedPlanSHA256 || requestPlanSHA256 != other.requestPlanSHA256 ||
-          ownershipReadyReceiptSHA256 != other.ownershipReadyReceiptSHA256 ||
-          sourceRetired != other.sourceRetired)) ||
         (phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap &&
          (replacementContainerUUID != other.replacementContainerUUID || !(allMastersSeedBootstrap == other.allMastersSeedBootstrap))) ||
         (phase == StatefulWorkerTopologyUpgradePhase::allMastersSeedBootstrap &&
@@ -5393,15 +5159,11 @@ static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority
   serializer.value8b(authority.operationID); serializer.value8b(authority.revision); serializer.value1b(authority.phase);
   serializer.value4b(authority.sourceEpoch); serializer.value4b(authority.targetEpoch); serializer.object(authority.targetConfig);
   serializer.value1b(authority.allMasters); serializer.container(authority.members, 4096);
-  if (authority.phase == StatefulWorkerTopologyUpgradePhase::applicationDataAuthority) {
-    serializer.object(authority.dataAuthority);
-    serializer.text1b(authority.pairIntentSHA256, 64);
-    serializer.text1b(authority.sourceFenceReceiptSHA256, 64);
-    serializer.text1b(authority.admittedPlanSHA256, 64);
-    serializer.text1b(authority.requestPlanSHA256, 64);
-    serializer.text1b(authority.ownershipReadyReceiptSHA256, 64);
-    serializer.value1b(authority.sourceRetired);
-  }
+  // The retired cross-cluster data-authority phase carried a tail this build
+  // cannot interpret, so such an authority fails closed.
+  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+    if (authority.phase == StatefulWorkerTopologyUpgradePhase::reserved3)
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
   if (authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) {
     serializer.object(authority.allMastersSeedBootstrap);
     serializer.value16b(authority.replacementContainerUUID);
@@ -5415,7 +5177,7 @@ static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority
 }
 
 // Legacy topology decisions cover the deployment's remaining shard groups;
-// application data decisions have one explicit shard scope. Both use the same
+// all-masters seed decisions have one explicit shard scope. Both use the same
 // serving authority package and may coexist with disjoint member UUIDs.
 static inline bool prodigyStatefulServingAuthoritySameScope(
     const ProdigyStatefulServingAuthority& a, const ProdigyStatefulServingAuthority& b)
@@ -5423,13 +5185,9 @@ static inline bool prodigyStatefulServingAuthoritySameScope(
   if (a.deploymentID != b.deploymentID) return false;
   if (a.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap || b.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap)
     return a.phase == b.phase && a.allMastersSeedBootstrap.qualificationRunUUID == b.allMastersSeedBootstrap.qualificationRunUUID;
-  const bool aa = a.phase == StatefulWorkerTopologyUpgradePhase::applicationDataAuthority;
-  const bool ba = b.phase == StatefulWorkerTopologyUpgradePhase::applicationDataAuthority;
   const bool ab = a.phase == StatefulWorkerTopologyUpgradePhase::allMastersSeedBootstrap || a.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap;
   const bool bb = b.phase == StatefulWorkerTopologyUpgradePhase::allMastersSeedBootstrap || b.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap;
-  if (aa != ba || ab != bb) return false;
-  if (aa)
-    return a.dataAuthority.shardGroup == b.dataAuthority.shardGroup;
+  if (ab != bb) return false;
   if (ab)
     return (a.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap ? a.initialAllMastersSeedBootstrap.bootstrap.shardGroup : a.allMastersSeedBootstrap.shardGroup) ==
            (b.phase == StatefulWorkerTopologyUpgradePhase::initialAllMastersSeedBootstrap ? b.initialAllMastersSeedBootstrap.bootstrap.shardGroup : b.allMastersSeedBootstrap.shardGroup);
@@ -5444,8 +5202,6 @@ static inline bool prodigyStatefulServingAuthorityMatchesShard(
        ? authority.initialAllMastersSeedBootstrap.bootstrap.shardGroup == shardGroup
        : (authority.phase == StatefulWorkerTopologyUpgradePhase::allMastersSeedBootstrap || authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap)
        ? authority.allMastersSeedBootstrap.shardGroup == shardGroup
-       : authority.phase == StatefulWorkerTopologyUpgradePhase::applicationDataAuthority
-       ? authority.dataAuthority.shardGroup == shardGroup
        : std::any_of(authority.members.begin(), authority.members.end(), [&](const auto& member) {
            return member.shardGroup == shardGroup;
          }));
@@ -5459,187 +5215,6 @@ static inline bool prodigyStatefulServingAuthorityCoversLaunch(
         authority.replacementContainerUUID == uuid;
   return prodigyStatefulServingAuthorityMatchesShard(authority, deployment, shard);
 }
-
-class StatefulDataAuthorityMemberReceipt {
-public:
-  uint128_t containerUUID = 0;
-  uint128_t machineUUID = 0;
-  StatefulDataAuthorityReceipt receipt;
-};
-
-template <typename S>
-static void serialize(S&& serializer, StatefulDataAuthorityMemberReceipt& value)
-{
-  serializer.value16b(value.containerUUID); serializer.value16b(value.machineUUID);
-  serializer.object(value.receipt);
-}
-
-// Read-only application declaration on the existing stateful-authority topic.
-// Descriptor versions are distinct from authority receipts' leading v1/v2.
-// The authenticated container socket supplies container/machine identity; the
-// application echoes only this challenge and the selected deployment scope.
-class StatefulDataAuthorityPreparation {
-public:
-  static constexpr uint32_t currentVersion = 3;
-  uint32_t version = currentVersion;
-  bool response = false;
-  uint128_t requestUUID = 0;
-  uint128_t memberRequestUUID = 0; // Brain-minted anew for each process incarnation.
-  uint128_t clusterUUID = 0;
-  uint16_t applicationID = 0;
-  uint64_t deploymentID = 0;
-  uint32_t shardGroup = 0;
-  uint32_t nShardGroups = 0;
-  uint32_t contractVersion = StatefulDataAuthority::version;
-  String contractSHA256;
-  String shardManifestSHA256;
-  uint128_t datasetUUID = 0; // Unknown only before the first admitted authority.
-  bool hasAuthority = false;
-  StatefulDataAuthority currentAuthority;
-  StatefulDataAuthorityMode mode = StatefulDataAuthorityMode::retainedSource;
-  uint128_t writeOwnerClusterUUID = 0;
-  bool hasDurableWatermark = false;
-  uint64_t durableWatermark = 0;
-  String durableWatermarkSHA256;
-  bool supported = false;
-  String failure;
-};
-
-template <typename S>
-static void serialize(S&& serializer, StatefulDataAuthorityPreparation& value)
-{
-  serializer.value4b(value.version); serializer.value1b(value.response);
-  serializer.value16b(value.requestUUID); serializer.value16b(value.memberRequestUUID); serializer.value16b(value.clusterUUID);
-  serializer.value2b(value.applicationID); serializer.value8b(value.deploymentID);
-  serializer.value4b(value.shardGroup); serializer.value4b(value.nShardGroups);
-  serializer.value4b(value.contractVersion); serializer.text1b(value.contractSHA256, 64);
-  serializer.text1b(value.shardManifestSHA256, 64); serializer.value16b(value.datasetUUID);
-  serializer.value1b(value.hasAuthority); serializer.object(value.currentAuthority);
-  serializer.value1b(value.mode); serializer.value16b(value.writeOwnerClusterUUID);
-  serializer.value1b(value.hasDurableWatermark); serializer.value8b(value.durableWatermark);
-  serializer.text1b(value.durableWatermarkSHA256, 64); serializer.value1b(value.supported);
-  serializer.text1b(value.failure, 1024);
-}
-
-static inline bool prodigyStatefulDataAuthorityPreparationContextEqual(
-    const StatefulDataAuthorityPreparation& a, const StatefulDataAuthorityPreparation& b)
-{
-  return a.version == b.version && a.requestUUID == b.requestUUID && a.memberRequestUUID == b.memberRequestUUID && a.clusterUUID == b.clusterUUID &&
-      a.applicationID == b.applicationID && a.deploymentID == b.deploymentID &&
-      a.shardGroup == b.shardGroup && a.nShardGroups == b.nShardGroups;
-}
-
-static inline bool prodigyStatefulDataAuthorityPreparationValid(const StatefulDataAuthorityPreparation& value)
-{
-  StatefulDataAuthority empty;
-  if (value.version != StatefulDataAuthorityPreparation::currentVersion ||
-      value.requestUUID == 0 || value.clusterUUID == 0 ||
-      (value.applicationID != 3 && value.applicationID != 4) ||
-      uint16_t(value.deploymentID >> 48) != value.applicationID || value.nShardGroups == 0 ||
-      value.shardGroup >= value.nShardGroups || value.shardGroup > UINT16_MAX ||
-      value.contractVersion != StatefulDataAuthority::version || value.failure.size() > 1024) return false;
-  if (value.response && value.memberRequestUUID == 0) return false;
-  if (!value.response || !value.supported)
-    return !value.hasAuthority && prodigyStatefulDataAuthorityEqual(value.currentAuthority, empty) &&
-        value.contractSHA256.empty() && value.shardManifestSHA256.empty() && value.datasetUUID == 0 &&
-        value.mode == StatefulDataAuthorityMode::retainedSource && value.writeOwnerClusterUUID == 0 &&
-        !value.hasDurableWatermark && value.durableWatermark == 0 && value.durableWatermarkSHA256.empty() &&
-        (value.response ? !value.failure.empty() : (!value.supported && value.failure.empty()));
-  if (!value.failure.empty() || !prodigyIsSHA256HexDigest(value.contractSHA256) ||
-      !prodigyIsSHA256HexDigest(value.shardManifestSHA256) || value.writeOwnerClusterUUID == 0 ||
-      (value.mode != StatefulDataAuthorityMode::writeOwner && value.mode != StatefulDataAuthorityMode::retainedSource &&
-       value.mode != StatefulDataAuthorityMode::catchupOnly && value.mode != StatefulDataAuthorityMode::fenced &&
-       value.mode != StatefulDataAuthorityMode::snapshotPreparing) ||
-      (value.hasDurableWatermark ? !prodigyIsSHA256HexDigest(value.durableWatermarkSHA256) :
-          (value.durableWatermark != 0 || !value.durableWatermarkSHA256.empty()))) return false;
-  if (!value.hasAuthority)
-    return value.datasetUUID == 0 && prodigyStatefulDataAuthorityEqual(value.currentAuthority, empty) &&
-        value.mode == StatefulDataAuthorityMode::writeOwner && value.writeOwnerClusterUUID == value.clusterUUID;
-  return prodigyStatefulDataAuthorityValid(value.currentAuthority) &&
-      value.currentAuthority.contractVersion == value.contractVersion &&
-      value.currentAuthority.localClusterUUID == value.clusterUUID &&
-      value.currentAuthority.shardGroup == value.shardGroup &&
-      value.currentAuthority.nShardGroups == value.nShardGroups &&
-      value.currentAuthority.datasetUUID == value.datasetUUID &&
-      value.currentAuthority.contractSHA256 == value.contractSHA256 &&
-      value.currentAuthority.shardManifestSHA256 == value.shardManifestSHA256 &&
-      value.currentAuthority.mode == value.mode && value.currentAuthority.writeOwnerClusterUUID == value.writeOwnerClusterUUID;
-}
-
-class StatefulDataAuthorityPreparationMember {
-public:
-  ProdigyStatefulServingAuthorityMember member;
-  StatefulDataAuthorityPreparation preparation;
-};
-
-template <typename S>
-static void serialize(S&& serializer, StatefulDataAuthorityPreparationMember& value)
-{ serializer.object(value.member); serializer.object(value.preparation); }
-
-// A preparation is evidence, not coordinator-owned data.  Each member has a
-// distinct Brain challenge, but every application-owned fact must agree
-// exactly before a later operation may bind the observed cohort.  Keeping this
-// check next to the wire contract makes both Brain and a future Mothership
-// preparer fail closed on a missing, reordered, replayed, or divergent proof.
-static inline bool prodigyStatefulDataAuthorityPreparationMembersAgree(
-    const StatefulDataAuthorityPreparation& request,
-    const Vector<ProdigyStatefulServingAuthorityMember>& cohort,
-    const Vector<StatefulDataAuthorityPreparationMember>& observations)
-{
-  if (!prodigyStatefulDataAuthorityPreparationValid(request) || request.response ||
-      request.memberRequestUUID != 0 || cohort.size() != 3 || observations.size() != 3) return false;
-  const StatefulDataAuthorityPreparation *first = nullptr;
-  uint128_t previousContainerUUID = 0;
-  for (uint32_t index = 0; index < observations.size(); ++index) {
-    const auto& observed = observations[index];
-    const auto& proof = observed.preparation;
-    if (observed.member != cohort[index] || observed.member.containerUUID <= previousContainerUUID ||
-        !proof.response || !proof.supported || !proof.hasDurableWatermark ||
-        !prodigyStatefulDataAuthorityPreparationValid(proof) ||
-        proof.requestUUID != request.requestUUID || proof.clusterUUID != request.clusterUUID ||
-        proof.applicationID != request.applicationID || proof.deploymentID != request.deploymentID ||
-        proof.shardGroup != request.shardGroup || proof.nShardGroups != request.nShardGroups)
-      return false;
-    previousContainerUUID = observed.member.containerUUID;
-    if (!first) { first = &proof; continue; }
-    if (proof.contractVersion != first->contractVersion || proof.contractSHA256 != first->contractSHA256 ||
-        proof.shardManifestSHA256 != first->shardManifestSHA256 || proof.datasetUUID != first->datasetUUID ||
-        proof.hasAuthority != first->hasAuthority || !prodigyStatefulDataAuthorityEqual(proof.currentAuthority, first->currentAuthority) ||
-        proof.mode != first->mode || proof.writeOwnerClusterUUID != first->writeOwnerClusterUUID ||
-        proof.hasDurableWatermark != first->hasDurableWatermark || proof.durableWatermark != first->durableWatermark ||
-        proof.durableWatermarkSHA256 != first->durableWatermarkSHA256)
-      return false;
-  }
-  return first != nullptr;
-}
-
-// One request/response payload on one authenticated Mothership topic. Direction
-// supplies request versus receipt semantics; the runtime never accepts an app
-// proof supplied by the coordinator as an observation of a local process.
-class StatefulDataAuthorityOperation {
-public:
-  static constexpr uint32_t historicalScopeQueryVersion = 3;
-  uint32_t version = 1;
-  bool query = false;
-  bool launchTarget = false;
-  uint64_t deploymentID = 0;
-  uint64_t expectedAuthorityGeneration = 0;
-  uint128_t expectedMasterUUID = 0;
-  int64_t expectedMasterBootNs = 0;
-  String pairIntentSHA256;
-  StatefulDataAuthority authority;
-  Vector<ProdigyStatefulServingAuthorityMember> cohort;
-  String sourceFenceReceiptSHA256;
-  String deploymentPlan;
-  bool supported = true;
-  bool accepted = false;
-  bool ready = false;
-  String failure;
-  Vector<StatefulDataAuthorityMemberReceipt> receipts;
-  bool preparationQuery = false;
-  StatefulDataAuthorityPreparation preparation;
-  Vector<StatefulDataAuthorityPreparationMember> preparationMembers;
-};
 
 class ProdigyInitialAllMastersSeedBootstrapOperation {
 public:
@@ -5684,23 +5259,6 @@ static void serialize(S&& s, ProdigyAllMastersSeedBootstrapOperation& v) {
   s.value16b(v.expectedMasterUUID); s.value8b(v.expectedMasterBootNs);
   s.object(v.qualificationCancellation); s.object(v.bootstrap); s.text1b(v.deploymentPlan, 1024 * 1024);
   s.value1b(v.accepted); s.value1b(v.ready); s.text1b(v.failure, 4096);
-}
-
-template <typename S>
-static void serialize(S&& serializer, StatefulDataAuthorityOperation& value)
-{
-  serializer.value4b(value.version); serializer.value1b(value.query); serializer.value1b(value.launchTarget);
-  serializer.value8b(value.deploymentID); serializer.value8b(value.expectedAuthorityGeneration);
-  serializer.value16b(value.expectedMasterUUID); serializer.value8b(value.expectedMasterBootNs);
-  serializer.text1b(value.pairIntentSHA256, 64); serializer.object(value.authority);
-  serializer.container(value.cohort, 4096); serializer.text1b(value.sourceFenceReceiptSHA256, 64);
-  serializer.text1b(value.deploymentPlan, 1024 * 1024);
-  serializer.value1b(value.supported); serializer.value1b(value.accepted); serializer.value1b(value.ready);
-  serializer.text1b(value.failure, 4096); serializer.container(value.receipts, 4096);
-  if (value.version >= 2) {
-    serializer.value1b(value.preparationQuery); serializer.object(value.preparation);
-    serializer.container(value.preparationMembers, 3);
-  }
 }
 
 class ProdigyDeferredStatefulScaleIntent {
@@ -12989,9 +12547,8 @@ template<class S> static void serialize(S&& s, ProdigyGlobalSingleWriterPlacemen
   s.object(r.member); s.container(r.reserved,4);
 }
 
-// Versioned, same-deployment topology handoff authority. It intentionally does
-// not reuse StatefulDataAuthority, whose proof transfers cross-cluster data
-// ownership rather than local serving incarnations.
+// Versioned, same-deployment topology handoff authority. It transfers local
+// serving incarnations, never data ownership between clusters.
 static constexpr uint32_t prodigyStatefulLocalTopologyHandoffVersion = 1;
 static constexpr uint32_t prodigyStatefulLocalTopologyHandoffCohortSize = 3;
 static constexpr uint32_t prodigyStatefulLocalTopologyHandoffMaxMembers =
@@ -14026,8 +13583,6 @@ public:
   // Desired-only global membership. The application independently verifies
   // its committed consensus configuration before making this active.
   GlobalSingleWriterMembershipProjection globalSingleWriterMembership = {.protocolVersion = 0};
-  uint64_t declaredStatefulClientService = 0;
-  uint16_t declaredStatefulClientPort = 0;
 
   bool hasCredentialBundle = false;
   CredentialBundle credentialBundle;
@@ -14306,10 +13861,8 @@ static void serialize(S&& serializer, ContainerPlan& plan)
   serializer.value1b(plan.isStateful);
   serializer.object(plan.statefulMeshRoles);
   serializer.object(plan.statefulTopology);
-  if (plan.statefulTopology.servingMode == StatefulTopologyServingMode::applicationDataAuthority) {
-    serializer.value8b(plan.declaredStatefulClientService);
-    serializer.value2b(plan.declaredStatefulClientPort);
-  }
+  // The retired data-authority client-port tail followed reserved4 topologies,
+  // which no longer decode.
   serializer.value1b(plan.hasCredentialBundle);
   serializer.object(plan.credentialBundle);
 }
@@ -15263,9 +14816,7 @@ static inline bool prodigyCousinSourceContainerStateEligible(
     return permission.localHalf == CousinRouteHalf::source;
   if (permission.purpose != ProdigyCousinServicePurpose::sibling &&
       permission.purpose != ProdigyCousinServicePurpose::seeding) return false;
-  return topology.servingMode == StatefulTopologyServingMode::catchupOnly ||
-      (topology.servingMode == StatefulTopologyServingMode::applicationDataAuthority &&
-       prodigyStatefulDataAuthorityValid(topology.dataAuthority) && !prodigyStatefulTopologyServesClients(topology));
+  return topology.servingMode == StatefulTopologyServingMode::catchupOnly;
 }
 
 static inline uint64_t prodigyCousinPermissionServiceForRoles(
@@ -15938,20 +15489,6 @@ static inline StatefulInitialStoreDisposition prodigyStatefulInitialStoreDisposi
 
   return siblingDeclared ? StatefulInitialStoreDisposition::initialEmptyAuthorized :
       StatefulInitialStoreDisposition::mustRecover;
-}
-
-// A private listener declaration is carried to the process without publishing
-// a mesh advertisement. The application still needs authenticated writeOwner
-// authority before restoring its pruned client role and installing the socket.
-static inline bool prodigyProjectStatefulDataClientPort(const ContainerPlan& plan, ContainerParameters& parameters)
-{
-  if (plan.statefulTopology.servingMode != StatefulTopologyServingMode::applicationDataAuthority) return true;
-  if (!prodigyStatefulDataAuthorityValid(plan.statefulTopology.dataAuthority) ||
-      !plan.declaredStatefulClientService || plan.declaredStatefulClientPort < 1024) return false;
-  auto advertisement = plan.advertisements.find(plan.declaredStatefulClientService);
-  if (advertisement != plan.advertisements.end() && advertisement->second.port != plan.declaredStatefulClientPort) return false;
-  parameters.advertisesOnPorts.insert_or_assign(plan.declaredStatefulClientService, plan.declaredStatefulClientPort);
-  return true;
 }
 
 template <typename S>

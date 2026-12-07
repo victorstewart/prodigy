@@ -7,6 +7,7 @@
 #include <prodigy/mothership/mothership.acme.accounts.h>
 #include <services/debug.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -511,6 +512,45 @@ void testPreAccountClusterRecordsLoad(TestSuite& suite, const std::string& root)
                "rewriting a V10 cluster record upgrades it to V11 and keeps its inline contact");
 }
 
+// A registry written before the single-cluster cleanup holds column families
+// that are no longer declared, such as "production_pairs".  The current
+// declared list must still open that store, serve and persist cluster records,
+// and leave the retired family and its record untouched.
+void testRetiredFamilyStoreOpens(TestSuite& suite, const std::string& root)
+{
+  const std::string path = root + "/retired-family";
+  String dbPath; dbPath.assign(path.c_str());
+  const std::vector<std::string> declared = MothershipClusterRegistry::registryColumnFamilies();
+  const std::string retired = "production_pairs";
+  suite.expect(std::find(declared.begin(), declared.end(), retired) == declared.end(),
+               "retired production_pairs family is no longer declared");
+  std::vector<std::string> previous = declared;
+  previous.push_back(retired);
+  String failure;
+  bool written = false;
+  {
+    MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, previous);
+    written = db.write(String(retired.c_str()), "operation"_ctv, String(filled(512, 99).c_str()), &failure);
+  }
+  bool created = false;
+  {
+    MothershipClusterRegistry registry(dbPath);
+    created = written && registry.createCluster(largeCluster(1), nullptr, &failure);
+    if (!created) std::fprintf(stderr, "retired family: %s\n", failure.c_str());
+  }
+  MothershipProdigyCluster stored = {};
+  bool reopened = false;
+  {
+    MothershipClusterRegistry registry(dbPath);
+    reopened = registry.getCluster("store-format"_ctv, stored, &failure);
+  }
+  Records records;
+  suite.expect(created && reopened, "registry with a retired family opens with the current declared list");
+  suite.expect(snapshot(path, records) && records.count(retired) && records[retired].size() == 1 &&
+                   records[retired]["operation"] == filled(512, 99),
+               "retired family and its record are left intact");
+}
+
 void testUndeclaredFamilyRefused(TestSuite& suite, const std::string& root)
 {
   String dbPath; dbPath.assign((root + "/undeclared").c_str());
@@ -537,6 +577,7 @@ int main(void)
   testProviderCredentialsStayBounded(suite, root);
   testACMEAccountStoreInline(suite, root);
   testUndeclaredFamilyRefused(suite, root);
+  testRetiredFamilyStoreOpens(suite, root);
   testPreAccountClusterRecordsLoad(suite, root);
   testSmallLegacyStoreConvertedInPlace(suite, root);
   testLegacyStoreRewrite(suite, root);

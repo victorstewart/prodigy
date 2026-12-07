@@ -176,8 +176,7 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
     uint8_t expectedDatacenterFragment,
     int64_t observedCreatedAtMs,
     NeuronContainerBootstrap& bootstrap,
-    String *failure,
-    const ProdigyStatefulServingAuthority *applicationAuthority = nullptr)
+    String *failure)
 {
   if (failure) failure->clear();
   bootstrap = {};
@@ -213,8 +212,6 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
   const StatefulMeshRoles expectedRoles = deployment.isStateful
       ? StatefulMeshRoles::forShardGroup(deployment.stateful, deployment.config.applicationID, parameters.statefulTopology.shardGroup)
       : StatefulMeshRoles{};
-  const bool application = deployment.isStateful &&
-      parameters.statefulTopology.servingMode == StatefulTopologyServingMode::applicationDataAuthority;
   const bool graph = deployment.config.applicationID == 2 || deployment.config.applicationID == 5;
   const bool graphReplica = prodigyGraphDeploymentPlanCanonical(deployment, true);
   if (graph && !prodigyGraphTopologyCanonical(deployment, parameters.statefulTopology, 1))
@@ -223,21 +220,7 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
       (parameters.whiteholes.size() != 1 || !resolvedWhiteholesValid(parameters.whiteholes) ||
       parameters.whiteholes[0].source != deployment.whiteholes[0].source))
     return prodigyRetainedRecoveryFail(failure, "graph recovery requires its exact resolved IPv6 egress binding");
-  if (application) {
-    const auto *member = applicationAuthority ? [&]() -> const ProdigyStatefulServingAuthorityMember * {
-      for (const auto& value : applicationAuthority->members)
-        if (value.containerUUID == parameters.uuid) return &value;
-      return nullptr;
-    }() : nullptr;
-    if (!applicationAuthority || applicationAuthority->phase != StatefulWorkerTopologyUpgradePhase::applicationDataAuthority ||
-        applicationAuthority->sourceRetired || applicationAuthority->deploymentID != parameters.deploymentID || !member ||
-        !prodigyStatefulDataAuthorityValid(applicationAuthority->dataAuthority) ||
-        !prodigyStatefulDataAuthorityEqual(applicationAuthority->dataAuthority, parameters.statefulTopology.dataAuthority) ||
-        member->shardGroup != parameters.statefulTopology.shardGroup ||
-        member->advertiseClient != (parameters.statefulMeshRoles.client != 0 && parameters.advertisesOnPorts.contains(expectedRoles.client)))
-      return prodigyRetainedRecoveryFail(failure, "retained application data authority differs from the durable pair owner");
-  }
-  if (deployment.isStateful && !application &&
+  if (deployment.isStateful &&
       (parameters.statefulTopology.configured() == false ||
        parameters.statefulTopology.operationID != 0 ||
        parameters.statefulTopology.bridgeMode != StatefulTopologyBridgeMode::none ||
@@ -267,7 +250,7 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
   // Validate the historical slot as sealed, but do not normalize it here.
   // The serving-authority revision owner performs that only after every peer
   // has acknowledged the capability and its replacement is materialized.
-  const bool dormantLegacyBridge = deployment.isStateful && !application &&
+  const bool dormantLegacyBridge = deployment.isStateful &&
       expectedRetainedRoles.topologyBridge == 0 &&
       parameters.statefulMeshRoles.topologyBridge == expectedRoles.topologyBridge &&
       prodigyStatefulBridgeServicesAbsent(expectedRoles.topologyBridge, parameters.advertisesOnPorts,
@@ -286,13 +269,6 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
   ContainerPlan& plan = bootstrap.plan;
   plan.uuid = parameters.uuid;
   plan.config = config;
-  if (application) {
-    auto declared = parameters.advertisesOnPorts.find(expectedRoles.client);
-    if (declared == parameters.advertisesOnPorts.end() || declared->second < 1024)
-      return prodigyRetainedRecoveryFail(failure, "retained application is missing its exact private client port declaration");
-    plan.declaredStatefulClientService = expectedRoles.client;
-    plan.declaredStatefulClientPort = declared->second;
-  }
   for (const Subscription& subscription : definitions.subscriptions)
   {
     plan.subscriptions.emplace(subscription.service, subscription);
@@ -308,8 +284,7 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
     advertisement.port = port->second;
     plan.advertisements.emplace(advertisement.service, advertisement);
   }
-  const uint32_t privateClientDeclarations = application && !plan.advertisements.contains(plan.declaredStatefulClientService) ? 1 : 0;
-  if (plan.advertisements.size() + privateClientDeclarations != parameters.advertisesOnPorts.size())
+  if (plan.advertisements.size() != parameters.advertisesOnPorts.size())
   {
     return prodigyRetainedRecoveryFail(failure, "retained recovery parameters contain an unknown advertised service");
   }
