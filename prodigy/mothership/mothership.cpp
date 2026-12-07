@@ -25499,7 +25499,7 @@ LOCAL_RUNTIME
   {
     ProdigyStatefulStoreSeedPairingPreflight request, reply;
     auto& scope = request.authority;
-    scope.protocolVersion = ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
+    scope.protocolVersion = ProdigyStatefulStoreSeedAuthority::donorPoolVersion;
     scope.targetClusterUUID = target.clusterUUID;
     scope.targetContainerUUID = stage.replacementContainerUUID;
     scope.targetDeploymentID = stage.stale.targetDeploymentID;
@@ -25696,7 +25696,7 @@ LOCAL_RUNTIME
       Vector<MothershipStatefulReseedDonor> qualified;
       ProdigyStatefulStoreSeedPairingPreflight preflight;
       auto& scope = preflight.authority;
-      scope.protocolVersion = ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
+      scope.protocolVersion = ProdigyStatefulStoreSeedAuthority::donorPoolVersion;
       scope.targetClusterUUID = target.clusterUUID;
       scope.targetDeploymentID = intent.replacementDeploymentID;
       scope.targetContainerUUID = intent.replacementContainerUUID;

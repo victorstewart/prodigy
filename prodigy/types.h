@@ -6324,10 +6324,12 @@ static inline bool prodigyStatefulStoreSourceCutResponseMatches(const ProdigySta
 
 enum class ProdigyStatefulStoreReceiptState : uint8_t { active = 1, withdrawn = 2 };
 
-// v7 partitions one immutable native manifest into bounded deterministic ranges.
+// One paired feeder of an immutable native manifest. Prodigy only pairs every
+// candidate with the receiving store; the store divides the manifest into its
+// own pieces and may pull any piece from any live candidate. v7 frames also
+// carried a fixed per-donor range block; that block is decoded and discarded.
 class ProdigyStatefulStoreSeedCandidateAuthorization {
 public:
-  static constexpr uint32_t normalizedRangeCount = 999;
   uint128_t sourceClusterUUID = 0; uint64_t sourceDeploymentID = 0; uint128_t sourceContainerUUID = 0;
   uint128_t seedRouteUUID = 0, targetGatewayMachineUUID = 0, sourceGatewayMachineUUID = 0;
   uint128_t pairingID = 0;
@@ -6336,14 +6338,20 @@ public:
   // Local donors carry a pairing hash; remote donors carry their authenticated
   // Cousin session UUID here and bind its currently acknowledged lease below.
   uint64_t leaseGeneration = 0;
-  uint32_t firstRange = UINT32_MAX, rangeCount = 0;
+  bool operator==(const ProdigyStatefulStoreSeedCandidateAuthorization&) const = default;
 };
-template <typename S> static void serialize(S&& s, ProdigyStatefulStoreSeedCandidateAuthorization& value) {
+template <typename S> static void serializeStatefulStoreSeedCandidate(S&& s, ProdigyStatefulStoreSeedCandidateAuthorization& value, uint32_t authorityVersion) {
   s.value16b(value.sourceClusterUUID); s.value8b(value.sourceDeploymentID); s.value16b(value.sourceContainerUUID);
   s.value16b(value.seedRouteUUID); s.value16b(value.targetGatewayMachineUUID); s.value16b(value.sourceGatewayMachineUUID);
   s.value16b(value.pairingID);
   s.value16b(value.sourceRequestUUID); s.value16b(value.sourceMemberRequestUUID); s.value16b(value.cutUUID); s.value8b(value.cutGeneration);
-  s.value8b(value.leaseGeneration); s.value4b(value.firstRange); s.value4b(value.rangeCount);
+  s.value8b(value.leaseGeneration);
+  if (authorityVersion == 7) {
+    // Retired v7 range block. Re-encoding writes the unassigned sentinel, which
+    // no v7 reader accepts as coverage.
+    uint32_t retiredFirstRange = UINT32_MAX, retiredRangeCount = 0;
+    s.value4b(retiredFirstRange); s.value4b(retiredRangeCount);
+  }
 }
 
 // The persisted all-masters placement is projected as this bounded desired
@@ -6356,7 +6364,11 @@ public:
   static constexpr uint32_t sourceCutVersion = 4;
   static constexpr uint32_t qualificationSeedFaultVersion = 5;
   static constexpr uint32_t localSourceCutVersion = 6;
+  // v7 carried Mothership-assigned per-donor range blocks. It is decode-only:
+  // a donor's death stalled its block, so no v7 authority is valid.
   static constexpr uint32_t candidateAuthorizationVersion = 7;
+  // v8 names the paired donor pool only; the receiving store owns its pieces.
+  static constexpr uint32_t donorPoolVersion = 8;
   uint32_t protocolVersion = version;
   uint64_t authorityGeneration = 0;
   uint128_t operationUUID = 0;
@@ -6395,19 +6407,24 @@ public:
   String manifestSHA256;
   Vector<ProdigyStatefulStoreSeedCandidateAuthorization> candidateAuthorizations;
 };
+// v7 and v8 both carry a candidate donor list on the wire; only v8 is valid.
+static inline bool prodigyStatefulStoreSeedAuthorityHasCandidates(uint32_t version) {
+  return version == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion ||
+      version == ProdigyStatefulStoreSeedAuthority::donorPoolVersion;
+}
 static inline bool prodigyStatefulStoreSeedAuthorityHasSourceCut(uint32_t version) {
   return version == ProdigyStatefulStoreSeedAuthority::sourceCutVersion ||
       version == ProdigyStatefulStoreSeedAuthority::qualificationSeedFaultVersion ||
       version == ProdigyStatefulStoreSeedAuthority::localSourceCutVersion ||
-      version == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
+      prodigyStatefulStoreSeedAuthorityHasCandidates(version);
 }
 static inline bool prodigyStatefulStoreSeedAuthorityUsesLocalSourceCut(uint32_t version) {
   return version == ProdigyStatefulStoreSeedAuthority::localSourceCutVersion ||
-      version == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
+      prodigyStatefulStoreSeedAuthorityHasCandidates(version);
 }
 static inline bool prodigyStatefulStoreSeedPrimaryIsLocal(const ProdigyStatefulStoreSeedAuthority& authority) {
   return authority.protocolVersion == ProdigyStatefulStoreSeedAuthority::localSourceCutVersion ||
-      (authority.protocolVersion == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion &&
+      (prodigyStatefulStoreSeedAuthorityHasCandidates(authority.protocolVersion) &&
        authority.sourceClusterUUID != 0 && authority.sourceClusterUUID == authority.targetClusterUUID);
 }
 template <typename S> static void serialize(S&& s, ProdigyStatefulStoreSeedAuthority& value) {
@@ -6427,14 +6444,18 @@ template <typename S> static void serialize(S&& s, ProdigyStatefulStoreSeedAutho
     s.value8b(value.qualificationExecutionGeneration); s.value8b(value.qualificationDeadlineAtMilliseconds);
   }
   if (value.protocolVersion >= ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion) {
-    s.text1b(value.manifestSHA256, 64); s.container(value.candidateAuthorizations, 64);
+    s.text1b(value.manifestSHA256, 64);
+    const uint32_t version = value.protocolVersion;
+    s.container(value.candidateAuthorizations, 64, [version](auto& nested, auto& candidate) {
+      serializeStatefulStoreSeedCandidate(nested, candidate, version);
+    });
   }
 }
 static inline bool prodigyStatefulStoreSeedAuthorityValid(const ProdigyStatefulStoreSeedAuthority& value) {
   const bool local = prodigyStatefulStoreSeedPrimaryIsLocal(value);
-  if (value.protocolVersion == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion) {
+  if (value.protocolVersion == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion) return false;
+  if (value.protocolVersion == ProdigyStatefulStoreSeedAuthority::donorPoolVersion) {
     if (!prodigyIsSHA256HexDigest(value.manifestSHA256) || value.candidateAuthorizations.empty() || value.candidateAuthorizations.size() > 64) return false;
-    Vector<bool> assigned(ProdigyStatefulStoreSeedCandidateAuthorization::normalizedRangeCount, false);
     bytell_hash_set<uint128_t> pairings, containers;
     for (const auto& candidate : value.candidateAuthorizations) {
       if (!pairings.insert(candidate.pairingID).second || !containers.insert(candidate.sourceContainerUUID).second) return false;
@@ -6442,15 +6463,10 @@ static inline bool prodigyStatefulStoreSeedAuthorityValid(const ProdigyStatefulS
       if (!candidate.sourceClusterUUID || !candidate.sourceDeploymentID || !candidate.sourceContainerUUID || !candidate.pairingID ||
           !candidate.sourceRequestUUID || !candidate.sourceMemberRequestUUID || !candidate.cutUUID || !candidate.cutGeneration ||
           (sameCluster ? candidate.leaseGeneration != 0 : candidate.leaseGeneration == 0) ||
-          candidate.sourceContainerUUID == value.targetContainerUUID || candidate.firstRange >= assigned.size() ||
-          !candidate.rangeCount || candidate.rangeCount > assigned.size() - candidate.firstRange ||
+          candidate.sourceContainerUUID == value.targetContainerUUID ||
           (sameCluster ? (candidate.seedRouteUUID || candidate.targetGatewayMachineUUID || candidate.sourceGatewayMachineUUID) :
            (!candidate.seedRouteUUID || !candidate.targetGatewayMachineUUID || !candidate.sourceGatewayMachineUUID))) return false;
-      for (uint32_t range = candidate.firstRange; range < candidate.firstRange + candidate.rangeCount; ++range) {
-        if (assigned[range]) return false; assigned[range] = true;
-      }
     }
-    if (!std::all_of(assigned.begin(), assigned.end(), [](bool assigned) { return assigned; })) return false;
     if (std::none_of(value.candidateAuthorizations.begin(), value.candidateAuthorizations.end(), [&](const auto& candidate) {
           return candidate.sourceClusterUUID == value.sourceClusterUUID &&
               candidate.sourceDeploymentID == value.sourceDeploymentID &&

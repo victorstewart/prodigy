@@ -833,7 +833,7 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
   localReceipt.cutMaterialized = localReceipt.committedHeadsDominateCut = true;
   assert(prodigyStatefulStoreReceiptMatchesSourceCutAuthority(localReceipt, localAuthority));
   auto routed = localAuthority;
-  routed.protocolVersion = ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
+  routed.protocolVersion = ProdigyStatefulStoreSeedAuthority::donorPoolVersion;
   routed.manifestSHA256 = digest('d');
   routed.sourceClusterUUID = 0xabc; routed.seedRouteUUID = 0x31f;
   ProdigyStatefulStoreSeedCandidateAuthorization routedCandidate;
@@ -841,8 +841,7 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
   routedCandidate.sourceContainerUUID = routed.sourceContainerUUID; routedCandidate.seedRouteUUID = routed.seedRouteUUID;
   routedCandidate.sourceRequestUUID = routed.sourceRequestUUID; routedCandidate.sourceMemberRequestUUID = routed.sourceMemberRequestUUID;
   routedCandidate.cutUUID = routed.cutUUID; routedCandidate.cutGeneration = routed.cutGeneration;
-  routedCandidate.firstRange = 0;
-  routedCandidate.rangeCount = routedCandidate.normalizedRangeCount; routedCandidate.targetGatewayMachineUUID = 20; routedCandidate.sourceGatewayMachineUUID = 21;
+  routedCandidate.targetGatewayMachineUUID = 20; routedCandidate.sourceGatewayMachineUUID = 21;
   routedCandidate.pairingID = 22; routedCandidate.leaseGeneration = 23;
   routed.candidateAuthorizations.push_back(routedCandidate);
   auto routedReceipt = localReceipt;

@@ -11317,7 +11317,7 @@ public:
           cached->neuronIOGeneration == target->second->machine->neuron.ioGeneration &&
           cached->qualificationCrashCount == target->second->nCrashes && cached->authority.operationUUID == serving.operationID && cached->authority.cutUUID == cut.cutUUID && cached->authority.retainUntilMilliseconds > Time::now<TimeResolution::ms>()) continue;
       ProdigyStatefulStoreSeedAuthority authority = {};
-      authority.protocolVersion = ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
+      authority.protocolVersion = ProdigyStatefulStoreSeedAuthority::donorPoolVersion;
       authority.authorityGeneration = authority.seedGeneration = cut.cutGeneration;
       authority.operationUUID = serving.operationID; authority.applicationID = serving.applicationID; authority.storeKind = request.storeKind;
       authority.shardGroup = group; authority.nShardGroups = request.nShardGroups; authority.targetClusterUUID = brainConfig.clusterUUID;
@@ -11328,7 +11328,7 @@ public:
       authority.cutUUID = cut.cutUUID; authority.cutGeneration = cut.cutGeneration; authority.retainUntilMilliseconds = cut.retainUntilMilliseconds; authority.manifestSHA256 = cut.manifestSHA256;
       ProdigyStatefulStoreSeedCandidateAuthorization candidate = {};
       candidate.sourceClusterUUID = authority.sourceClusterUUID; candidate.sourceDeploymentID = authority.sourceDeploymentID; candidate.sourceContainerUUID = authority.sourceContainerUUID;
-      candidate.sourceRequestUUID = authority.sourceRequestUUID; candidate.sourceMemberRequestUUID = authority.sourceMemberRequestUUID; candidate.cutUUID = authority.cutUUID; candidate.cutGeneration = authority.cutGeneration; candidate.firstRange = 0; candidate.rangeCount = ProdigyStatefulStoreSeedCandidateAuthorization::normalizedRangeCount;
+      candidate.sourceRequestUUID = authority.sourceRequestUUID; candidate.sourceMemberRequestUUID = authority.sourceMemberRequestUUID; candidate.cutUUID = authority.cutUUID; candidate.cutGeneration = authority.cutGeneration;
       ProdigyStatefulStoreSeedAuthority local = authority; local.protocolVersion = ProdigyStatefulStoreSeedAuthority::localSourceCutVersion; local.candidateAuthorizations.clear(); local.manifestSHA256.clear();
       if (!establishLocalStatefulSeedPairing(local, candidate.pairingID)) return false;
       authority.candidateAuthorizations.push_back(candidate);
@@ -44884,7 +44884,7 @@ public:
   static bool statefulSeedAuthorityUsesOnlyLocalTransport(const ProdigyStatefulStoreSeedAuthority& authority)
   {
     return prodigyStatefulStoreSeedAuthorityUsesLocalSourceCut(authority.protocolVersion) &&
-      (authority.protocolVersion != ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion ||
+      (!prodigyStatefulStoreSeedAuthorityHasCandidates(authority.protocolVersion) ||
        std::all_of(authority.candidateAuthorizations.begin(), authority.candidateAuthorizations.end(), [&](const auto& candidate) {
          return candidate.sourceClusterUUID == authority.targetClusterUUID;
        }));
@@ -44999,7 +44999,7 @@ public:
                 value.record.sourceShardGroups != receipt.nShardGroups || value.record.destination.shardGroups != receipt.nShardGroups) return false;
             if (local.purpose == ProdigyCousinServicePurpose::seeding) {
               if (!source || peer.purpose != local.purpose) return false;
-              if (authority->authority.protocolVersion != ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion)
+              if (!prodigyStatefulStoreSeedAuthorityHasCandidates(authority->authority.protocolVersion))
                 return value.record.destination.containerUUID == authority->authority.sourceContainerUUID &&
                     peer.localDeploymentID == authority->authority.sourceDeploymentID && peer.localClusterUUID == authority->authority.sourceClusterUUID;
               return std::any_of(authority->authority.candidateAuthorizations.begin(), authority->authority.candidateAuthorizations.end(),
@@ -45956,28 +45956,33 @@ public:
 
   bool ensureLocalStatefulStoreSeedPairing(const ProdigyStatefulStoreSeedAuthority& authority)
   {
-    if (authority.protocolVersion == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion) {
+    if (prodigyStatefulStoreSeedAuthorityHasCandidates(authority.protocolVersion)) {
+      // Pair every live candidate. The receiving store divides the manifest
+      // and re-requests a lost donor's piece from another, so one lost donor
+      // never blocks the pool; only a pool with no live donor fails.
+      uint32_t paired = 0;
       for (const auto& candidate : authority.candidateAuthorizations) {
         if (candidate.sourceClusterUUID != authority.targetClusterUUID) {
-          if (!remoteStatefulSeedCandidateSessionCurrent(authority, candidate)) return false;
+          if (remoteStatefulSeedCandidateSessionCurrent(authority, candidate)) ++paired;
           continue;
         }
+        auto source = containers.find(candidate.sourceContainerUUID);
+        if (source == containers.end() || !source->second || !source->second->machine) continue;
         auto local = authority;
         local.protocolVersion = ProdigyStatefulStoreSeedAuthority::localSourceCutVersion;
         local.sourceClusterUUID = candidate.sourceClusterUUID; local.sourceDeploymentID = candidate.sourceDeploymentID;
         local.sourceContainerUUID = candidate.sourceContainerUUID; local.seedRouteUUID = 0;
         local.candidateAuthorizations.clear(); local.manifestSHA256.clear();
         uint128_t commitment = 0;
-        if (!establishLocalStatefulSeedPairing(local, commitment) || commitment != candidate.pairingID) return false;
-        auto source = containers.find(candidate.sourceContainerUUID);
         String encoded; auto donorAuthority = authority;
-        if (source == containers.end() || !source->second || !source->second->machine ||
-            !BitseryEngine::serialize(encoded, donorAuthority)) return false;
+        if (!establishLocalStatefulSeedPairing(local, commitment) || commitment != candidate.pairingID ||
+            !BitseryEngine::serialize(encoded, donorAuthority)) continue;
         Message::construct(source->second->machine->neuron.wBuffer, NeuronTopic::statefulStoreSeedAuthority,
             candidate.sourceContainerUUID, encoded);
         Ring::queueSend(&source->second->machine->neuron);
+        ++paired;
       }
-      return true;
+      return paired != 0;
     }
     if (!prodigyStatefulStoreSeedAuthorityUsesLocalSourceCut(authority.protocolVersion)) return true;
     uint128_t pairingID = 0;
@@ -45995,7 +46000,7 @@ public:
       const auto donor = std::find_if(authority.candidateAuthorizations.begin(), authority.candidateAuthorizations.end(),
           [&](const auto& candidate) { return candidate.sourceClusterUUID == brainConfig.clusterUUID &&
               remoteStatefulSeedCandidateSessionCurrent(authority, candidate); });
-      if (authority.protocolVersion != ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion ||
+      if (!prodigyStatefulStoreSeedAuthorityHasCandidates(authority.protocolVersion) ||
           donor == authority.candidateAuthorizations.end()) return false;
       auto liveDonor = containers.find(donor->sourceContainerUUID);
       String encoded;
@@ -59792,7 +59797,7 @@ public:
           const bool valid = args == message->terminal() && BitseryEngine::deserializeSafe(encoded, frame) &&
               weAreMaster && masterAuthorityEpoch && !frame.response && !frame.accepted &&
               frame.failure.empty() && frame.pairingIDs.empty() && frame.protocolVersion == frame.version &&
-              frame.authority.protocolVersion == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion &&
+              frame.authority.protocolVersion == ProdigyStatefulStoreSeedAuthority::donorPoolVersion &&
               frame.authority.targetClusterUUID != 0 &&
               !frame.authority.candidateAuthorizations.empty();
           if (valid) {

@@ -12277,7 +12277,7 @@ public:
           const bool target = authority.targetContainerUUID == uuid &&
               authority.targetClusterUUID == controlTransportCredentials.self.clusterUUID &&
               authority.targetDeploymentID == live->second->plan.config.deploymentID();
-          const bool donor = authority.protocolVersion == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion &&
+          const bool donor = prodigyStatefulStoreSeedAuthorityHasCandidates(authority.protocolVersion) &&
               std::any_of(authority.candidateAuthorizations.begin(), authority.candidateAuthorizations.end(), [&](const auto& candidate) {
                 return candidate.sourceContainerUUID == uuid && candidate.sourceClusterUUID == controlTransportCredentials.self.clusterUUID &&
                     candidate.sourceDeploymentID == live->second->plan.config.deploymentID() && candidate.pairingID != 0;

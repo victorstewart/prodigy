@@ -1596,7 +1596,7 @@ int main(void)
                  "container_params_populated_authority_roundtrip");
 
     auto candidateAuthority = authority;
-    candidateAuthority.protocolVersion = ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
+    candidateAuthority.protocolVersion = ProdigyStatefulStoreSeedAuthority::donorPoolVersion;
     candidateAuthority.sourceClusterUUID = 23;
     candidateAuthority.sourceDeploymentID = 24;
     candidateAuthority.sourceContainerUUID = 25;
@@ -1611,10 +1611,36 @@ int main(void)
     remote.seedRouteUUID = 26; remote.targetGatewayMachineUUID = 27; remote.sourceGatewayMachineUUID = 28;
     remote.pairingID = 29; remote.sourceRequestUUID = 30; remote.sourceMemberRequestUUID = 31;
     remote.cutUUID = 32; remote.cutGeneration = 33; remote.leaseGeneration = 4;
-    remote.firstRange = 0; remote.rangeCount = ProdigyStatefulStoreSeedCandidateAuthorization::normalizedRangeCount;
     candidateAuthority.candidateAuthorizations.push_back(remote);
     suite.expect(prodigyStatefulStoreSeedAuthorityValid(candidateAuthority),
                  "remote_candidate_requires_session_commitment_and_lease");
+    {
+      // A donor pool names feeders only: any number of donors is valid with no
+      // range assignment, and the pool round-trips exactly at v8.
+      auto pool = candidateAuthority;
+      auto second = remote; second.sourceContainerUUID = 35; second.pairingID = 36;
+      auto third = remote; third.sourceContainerUUID = 37; third.pairingID = 38;
+      pool.candidateAuthorizations.push_back(second); pool.candidateAuthorizations.push_back(third);
+      String poolEncoded; ProdigyStatefulStoreSeedAuthority poolDecoded;
+      suite.expect(prodigyStatefulStoreSeedAuthorityValid(pool) && BitseryEngine::serialize(poolEncoded, pool) &&
+                   BitseryEngine::deserializeSafe(poolEncoded, poolDecoded) &&
+                   poolDecoded.candidateAuthorizations == pool.candidateAuthorizations &&
+                   prodigyStatefulStoreSeedAuthorityValid(poolDecoded),
+                   "donor_pool_roundtrips_without_range_assignment");
+      auto duplicate = pool; duplicate.candidateAuthorizations[2].pairingID = duplicate.candidateAuthorizations[1].pairingID;
+      suite.expect(!prodigyStatefulStoreSeedAuthorityValid(duplicate), "donor_pool_rejects_duplicate_pairing");
+
+      // A retained v7 record still decodes; its range words are consumed and
+      // discarded, and the decoded authority is never valid.
+      auto legacy = pool; legacy.protocolVersion = ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion;
+      String legacyEncoded; ProdigyStatefulStoreSeedAuthority legacyDecoded;
+      suite.expect(BitseryEngine::serialize(legacyEncoded, legacy) && legacyEncoded.size() == poolEncoded.size() + 3 * 8 &&
+                   BitseryEngine::deserializeSafe(legacyEncoded, legacyDecoded) &&
+                   legacyDecoded.candidateAuthorizations == pool.candidateAuthorizations &&
+                   legacyDecoded.protocolVersion == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion &&
+                   !prodigyStatefulStoreSeedAuthorityValid(legacyDecoded),
+                   "legacy_range_block_authority_decodes_but_is_invalid");
+    }
     candidateAuthority.candidateAuthorizations.front().leaseGeneration = 0;
     suite.expect(!prodigyStatefulStoreSeedAuthorityValid(candidateAuthority),
                  "remote_candidate_rejects_missing_session_lease");
