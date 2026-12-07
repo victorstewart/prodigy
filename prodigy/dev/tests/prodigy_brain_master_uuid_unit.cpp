@@ -148,6 +148,30 @@ public:
     retirementTopology.version = 1;
   }
 
+  // Recovery finalization reconciles container retirements, which requires
+  // the durable topology's Brain peers to acknowledge the current authority.
+  // A production master always has that topology. Here it commissions exactly
+  // this Brain, so no other peer needs to acknowledge.
+  void provideAuthoritativeSingleBrainTopology(void)
+  {
+    nBrains = 1;
+    overrideRetirementTopology = true;
+    retirementTopology = {};
+    retirementTopology.version = 1;
+    ClusterMachine localAuthority = {};
+    localAuthority.uuid = thisNeuron != nullptr ? thisNeuron->uuid : 0;
+    localAuthority.isBrain = true;
+    retirementTopology.machines.push_back(localAuthority);
+  }
+
+  // Recovery scheduling waits for the master authority snapshot's durable
+  // receipt. Mark the current generation as the one the writer confirmed.
+  void markMasterAuthorityRuntimeStateDurable(void)
+  {
+    masterAuthorityRuntimeStateDurable = true;
+    durableMasterAuthorityRuntimeStateGeneration = masterAuthorityRuntimeState.generation;
+  }
+
   void testReapRetiringMachines(void)
   {
     reapRetiringMachines();
@@ -4086,6 +4110,7 @@ int main(void)
     Mesh mesh = {};
     brain.mesh = &mesh;
     brain.ignited = true;
+    brain.provideAuthoritativeSingleBrainTopology();
     brain.updateSelfPersistenceBackpressureResponses = 3;
     suite.expect(brain.testFinalizePersistedNeuronInventoryRecovery() == false &&
                      brain.testRecoveringPersistedNeuronInventory() &&
@@ -4145,6 +4170,7 @@ int main(void)
     brain.weAreMaster = true;
     brain.recoveringPersistedNeuronInventory = true;
     brain.persistedMachineInventoryEnumerated = true;
+    brain.provideAuthoritativeSingleBrainTopology();
 
     Machine machine = {};
     machine.uuid = uint128_t(0x710);
@@ -4211,6 +4237,11 @@ int main(void)
     machine.neuron.connected = true;
 
     brain.testNeuronHandler(&machine.neuron, reinterpret_cast<Message *>(upload.data()));
+    suite.expect(brain.testFinalizePersistedNeuronInventoryRecovery() == false &&
+                     brain.testRecoveringPersistedNeuronInventory() &&
+                     brain.routableResourceLeaseRuntimeState.size() == 1,
+                 "persisted_inventory_recovery_keeps_gate_until_authority_snapshot_durable");
+    brain.markMasterAuthorityRuntimeStateDurable();
     suite.expect(brain.testFinalizePersistedNeuronInventoryRecovery() &&
                      brain.testRecoveringPersistedNeuronInventory() == false &&
                      brain.routableResourceLeaseRuntimeState.empty(),
@@ -10129,6 +10160,10 @@ int main(void)
     {
       restored->wormholeRuntimePendingMachines.clear();
     }
+    suite.expect(brain.testFinalizePersistedNeuronInventoryRecovery() == false &&
+                     brain.testRecoveringPersistedNeuronInventory(),
+                 "self_elect_restart_reconstruction_keeps_gate_until_retirement_authority_acknowledged");
+    brain.provideAuthoritativeSingleBrainTopology();
     suite.expect(brain.testFinalizePersistedNeuronInventoryRecovery(),
                  "self_elect_restart_reconstruction_finalizes_authoritative_inventory");
     suite.expect(brain.testRecoveringPersistedNeuronInventory() == false,
@@ -10220,6 +10255,14 @@ int main(void)
     successorPlan.config.type = ApplicationType::stateful;
     successorPlan.isStateful = true;
     successorPlan.canaryCount = 0;
+    // Every launch requires an API credential declaration; this application
+    // explicitly declares that it needs no credentials.
+    suite.expect(brain.deploymentApiCredentialsAvailableForLaunch(successorPlan) == false,
+                 "recover_deployments_successor_launch_requires_credential_declaration");
+    oldPlan.hasApiCredentialPolicy = true;
+    oldPlan.apiCredentialPolicy.applicationID = oldPlan.config.applicationID;
+    successorPlan.hasApiCredentialPolicy = true;
+    successorPlan.apiCredentialPolicy.applicationID = successorPlan.config.applicationID;
     ApplicationDeployment *old = new ApplicationDeployment();
     old->plan = oldPlan;
     old->state = DeploymentState::none;
@@ -10246,6 +10289,20 @@ int main(void)
     brain.deployments.insert_or_assign(successorPlan.config.deploymentID(), successor);
     brain.deploymentsByApp.insert_or_assign(oldPlan.config.applicationID, successor);
 
+    // Main fails a routine stateful version change closed while the
+    // predecessor is still live, unless a qualified handoff owns the
+    // transition. Model the recovered constructive transition this
+    // roll-forward represents.
+    suite.expect(successor->routineStatefulVersionChangeLacksQualifiedHandoff(),
+                 "recover_deployments_routine_stateful_successor_requires_qualified_handoff");
+    successor->materializedStatefulRecoveryOwnsTransition = true;
+
+    brain.provideAuthoritativeSingleBrainTopology();
+    brain.testRecoverDeploymentsAfterNeuronState();
+    suite.expect(old->state == DeploymentState::none && successor->state == DeploymentState::waitingToDeploy,
+                 "recover_deployments_waits_for_durable_authority_snapshot");
+
+    brain.markMasterAuthorityRuntimeStateDurable();
     brain.testRecoverDeploymentsAfterNeuronState();
 
     suite.expect(old->state == DeploymentState::decommissioning,
@@ -10329,6 +10386,12 @@ int main(void)
     brain.deployments.insert_or_assign(successorPlan.config.deploymentID(), successor);
     brain.deploymentsByApp.insert_or_assign(oldPlan.config.applicationID, successor);
 
+    brain.markMasterAuthorityRuntimeStateDurable();
+    brain.testRecoverDeploymentsAfterNeuronState();
+    suite.expect(old->nTarget() == 0 && old->nDeployed() == 0,
+                 "recover_deployments_waits_for_acknowledged_retirement_authority");
+
+    brain.provideAuthoritativeSingleBrainTopology();
     brain.testRecoverDeploymentsAfterNeuronState();
 
     suite.expect(successor->state == DeploymentState::waitingToDeploy &&
@@ -10547,6 +10610,16 @@ int main(void)
     peer->fslot = 42;
     brain.brains.insert(peer);
 
+    // The designated successor acknowledges only after it arms the bounded
+    // reconnect to the relinquishing master's machine, which is about to exec.
+    Machine formerMasterMachine = {};
+    formerMasterMachine.uuid = peer->uuid;
+    formerMasterMachine.state = MachineState::healthy;
+    formerMasterMachine.runtimeReady = true;
+    formerMasterMachine.brain = peer;
+    formerMasterMachine.neuron.machine = &formerMasterMachine;
+    peer->machine = &formerMasterMachine;
+
     String buffer = {};
     Message *message = buildBrainMessage(
         buffer,
@@ -10567,6 +10640,43 @@ int main(void)
     });
     suite.expect(relinquishAcknowledgements == 1,
                  "relinquish_status_designated_self_acknowledges_only_after_promotion");
+    suite.expect(formerMasterMachine.state == MachineState::neuronRebooting &&
+                     formerMasterMachine.runtimeReady == false &&
+                     formerMasterMachine.neuron.reconnectAfterClose,
+                 "relinquish_status_designated_self_arms_former_master_reconnect_before_ack");
+
+    peer->machine = nullptr;
+    brain.brains.erase(peer);
+    delete peer;
+  });
+
+  withUniqueMothershipSocket("relinquish_status_designated_self_without_former_master_machine_socket_dir_created", [&] {
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+
+    BrainView *peer = makePeer(uint128_t(0x200), 20, IPAddress("10.0.0.12", false).v4);
+    peer->connected = true;
+    peer->isFixedFile = true;
+    peer->fslot = 42;
+    brain.brains.insert(peer);
+
+    String buffer = {};
+    Message *message = buildBrainMessage(
+        buffer,
+        BrainTopic::relinquishMasterStatus,
+        uint8_t(1),
+        uint128_t(neuron.private4.v4));
+    brain.testBrainHandler(peer, message);
+
+    uint32_t relinquishAcknowledgements = 0;
+    forEachMessageInBuffer(peer->wBuffer, [&](Message *queued) {
+      if (BrainTopic(queued->topic) == BrainTopic::relinquishMasterStatus && queued->isEcho())
+      {
+        relinquishAcknowledgements += 1;
+      }
+    });
+    suite.expect(brain.weAreMaster && relinquishAcknowledgements == 0,
+                 "relinquish_status_designated_self_withholds_ack_without_former_master_machine");
 
     brain.brains.erase(peer);
     delete peer;
@@ -10598,6 +10708,15 @@ int main(void)
     peer->fslot = 44;
     brain.brains.insert(peer);
 
+    // Arming the former master's reconnect would succeed; only the failed
+    // control listener may withhold the acknowledgement here.
+    Machine formerMasterMachine = {};
+    formerMasterMachine.uuid = peer->uuid;
+    formerMasterMachine.state = MachineState::healthy;
+    formerMasterMachine.brain = peer;
+    formerMasterMachine.neuron.machine = &formerMasterMachine;
+    peer->machine = &formerMasterMachine;
+
     String buffer = {};
     Message *message = buildBrainMessage(
         buffer,
@@ -10620,6 +10739,7 @@ int main(void)
     suite.expect(brain.persistCalls == 0,
                  "relinquish_status_designated_self_listener_failure_does_not_durably_acknowledge");
 
+    peer->machine = nullptr;
     brain.brains.erase(peer);
     delete peer;
 
