@@ -98,3 +98,49 @@ foreach (FORBIDDEN IN ITEMS "QUALIFICATION_SKIP" "SKIP_QUALIFICATION" "UNQUALIFI
       message(FATAL_ERROR "upgrade release gate contract: override surface '${FORBIDDEN}' exists")
    endif()
 endforeach()
+
+# Zero exceptions. The gate admits a same-cluster target only through a
+# receipt set for its exact source; no source digest, release, operator
+# acknowledgement or journaled hop can stand in for one. The helper keeps its
+# exact signature and exactly three returns: not a same-cluster rollout, the
+# registered test cluster, and the receipt check itself.
+require_text("${HELPER_TEXT}"
+   "bool requireSerialUpgradeQualification(const char *clusterTarget,\n                                                const String& targetBundlePath,\n                                                const ProdigyApprovedUpgradeBundle& targetBundle,\n                                                const String& sourceBundleSHA256,\n                                                const String& sourceContractSHA256,\n                                                const String& sourceReleaseID,\n                                                String& failure)\n  {"
+   "exact gate helper signature")
+count_text("${HELPER_TEXT}" "return " HELPER_RETURNS)
+if (NOT HELPER_RETURNS EQUAL 3)
+   message(FATAL_ERROR "upgrade release gate contract: the gate helper must have exactly three returns (found ${HELPER_RETURNS})")
+endif()
+string(TOLOWER "${HELPER_TEXT}" HELPER_LOWER)
+string(TOLOWER "${GATE_TEXT}" GATE_LOWER)
+foreach (FORBIDDEN IN ITEMS "bootstrap" "acknowledg" "exception" "waive" "grandfather" "legacy" "pinned")
+   foreach (REGION IN ITEMS HELPER_LOWER GATE_LOWER)
+      string(FIND "${${REGION}}" "${FORBIDDEN}" OFFSET)
+      if (NOT OFFSET EQUAL -1)
+         message(FATAL_ERROR "upgrade release gate contract: exception path '${FORBIDDEN}' in ${REGION}")
+      endif()
+   endforeach()
+endforeach()
+string(REPEAT "[0-9a-fA-F]" 64 HEX64)
+foreach (REGION IN ITEMS HELPER_TEXT GATE_TEXT)
+   string(REGEX MATCH "${HEX64}" DIGEST_LITERAL "${${REGION}}")
+   if (DIGEST_LITERAL)
+      message(FATAL_ERROR "upgrade release gate contract: digest literal ${DIGEST_LITERAL} in ${REGION}")
+   endif()
+endforeach()
+string(TOLOWER "${MOTHERSHIP_TEXT}" MOTHERSHIP_LOWER)
+foreach (FORBIDDEN IN ITEMS "acknowledge-bootstrap" "acknowledge-source" "acknowledge-unqualified" "bootstrap-hop"
+      "bootstraphop" "bootstrapacknowledg" "upgradebootstrap" "upgrade_bootstrap" "qualificationexception"
+      "qualification-exception" "upgradeexception" "gateexception")
+   string(FIND "${MOTHERSHIP_LOWER}" "${FORBIDDEN}" OFFSET)
+   if (NOT OFFSET EQUAL -1)
+      message(FATAL_ERROR "upgrade release gate contract: exception path '${FORBIDDEN}' exists in Mothership")
+   endif()
+endforeach()
+# Both call sites pass only the cluster, the bundles and the failure sink.
+require_text("${MOTHERSHIP_TEXT}"
+   "!requireSerialUpgradeQualification(argv[0], targetBundlePath, targetBundle, sourceBundle.bundleSHA256,\n                                                         sourceBundle.contract.contractSHA256,\n                                                         sourceBundle.contract.releaseID, failure))"
+   "exact planUpgrade gate call")
+require_text("${MOTHERSHIP_TEXT}"
+   "!requireSerialUpgradeQualification(argv[0], bundlePath, approvedBundle, admission.sourceBundleSHA256,\n                                           admission.sourceContractSHA256, admission.sourceReleaseID, failure))"
+   "exact updateProdigy gate call")

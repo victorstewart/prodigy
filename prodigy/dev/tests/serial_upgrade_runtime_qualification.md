@@ -60,7 +60,13 @@ Still open:
 - A source release that predates typed rollout receipts cannot produce a
   qualifying run, because its coordinator emits no receipts. The live
   `runtime19b` coordinator also restarts every follower in one continuation.
-  See "First hop from runtime19b" in the upgrade guide.
+  See "First hop from runtime19b" in the upgrade guide. The gate has **no
+  exception** for such a source: no pinned digest, operator acknowledgement,
+  journaled hop or flag admits it. Such a cluster is replaced by a fresh
+  install with data export and restore, not upgraded in place. The source
+  contract rejects any bootstrap or acknowledgement path, any digest literal
+  in the gate, any change to the gate helper's signature or call sites, and
+  any return beyond its three.
 - The data-plane half of in-place upgrades (branch `claude/in-place-upgrades`)
   is not on main yet. When it lands, the gate must absorb it rather than
   duplicate it:
@@ -170,5 +176,6 @@ They are useful diagnostics, but not a typed runtime-qualification interface.
 
 Items 2, 3 and 5 are now implemented: receipt-scheduled faults, typed
 per-member receipts, and Mothership-journaled continuity evidence. Item 1
-remains for sources that predate typed receipts. Item 4 remains open and is not
+is closed by policy: a source that predates typed receipts is never upgraded
+in place. Item 4 remains open and is not
 yet a required case.
