@@ -1757,6 +1757,9 @@ endforeach()
 add_dependencies(prodigy_mothership_unix_connect_unit prodigy_mothership_tunnel_provider)
 add_dependencies(prodigy_mothership_cluster_report_unit mothership prodigy_bundle prodigy_bundle_sha256)
 add_dependencies(prodigy_mothership_restart_persistence_unit mothership prodigy_bundle prodigy_bundle_sha256)
+# PRODIGY_TEST_UPGRADE_BUNDLE is read at runtime with its sidecar digest; a
+# stale pair makes the upgrade admission tests check the wrong release.
+add_dependencies(prodigy_brain_replication_credentials_unit prodigy_bundle prodigy_bundle_sha256)
 add_dependencies(prodigy_remote_bootstrap_smoke prodigy_bundle)
 
 # The public evaluation ships real Discombobulator-built workloads.

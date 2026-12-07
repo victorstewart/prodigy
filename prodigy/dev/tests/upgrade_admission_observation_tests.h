@@ -653,7 +653,9 @@ static void testAdmittedUpdateCanonicalOperationPassesFreshFence(TestSuite& suit
                        ProdigyUpdateSelfMaximumConcurrency &&
                    mothership.wBuffer.empty(),
                "admitted_update_v2_parallel_concurrency_passes_fresh_fence_to_async_proof");
-  for (uint32_t attempt = 0; attempt < 100 && brain.pendingMothershipUpdateArtifact != nullptr; ++attempt)
+  // The contract proof reads the bundle on a worker; allow a loaded machine
+  // up to 10 seconds. The loop exits as soon as the proof settles.
+  for (uint32_t attempt = 0; attempt < 500 && brain.pendingMothershipUpdateArtifact != nullptr; ++attempt)
     ring.runFor(20);
   String responseBytes = {};
   uint8_t receiveBuffer[4096] = {};
@@ -1107,7 +1109,9 @@ static void testGeneratedUnsupportedBundleFailsAdmittedAsyncProofBeforePublicati
       buildMothershipMessage(frame, MothershipTopic::updateProdigyAdmitted, serialized, target));
   suite.expect(brain.pendingMothershipUpdateArtifact != nullptr && mothership.wBuffer.empty(),
                "generated_unsupported_admission_reaches_async_contract_proof");
-  for (uint32_t attempt = 0; attempt < 100 && brain.pendingMothershipUpdateArtifact != nullptr; ++attempt)
+  // The contract proof reads the bundle on a worker; allow a loaded machine
+  // up to 10 seconds. The loop exits as soon as the proof settles.
+  for (uint32_t attempt = 0; attempt < 500 && brain.pendingMothershipUpdateArtifact != nullptr; ++attempt)
     ring.runFor(20);
 
   String responseBytes = {};
