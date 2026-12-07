@@ -16572,6 +16572,51 @@ REMOTE_RUNTIME
     basics_log("verifyRetiredConflictingClientLocal success=1 kind=%s\n",kind.c_str());
   }
 
+  // Explicit, offline form of the preparation every registry open performs:
+  // converts the cluster registry and provider-credential stores to inline
+  // values and rewrites any store carrying value-log history (including one
+  // at TidesDB's segment cap) into a verified fresh store, keeping the old
+  // directory beside it as <store>.pre-inline-<UTC>-<pid>-<ns>.
+  void runRepairRegistryStore(int argc, char *argv[])
+  {
+    if (argc > 1 || (argc == 1 && std::strcmp(argv[0], "--rewrite") != 0))
+    {
+      basics_log("repairRegistryStore expects [optional --rewrite]\n");
+      exit(EXIT_FAILURE);
+    }
+    const bool rewrite = argc == 1;
+    auto print = [](const char *store, String path, const MothershipInlineTidesDBReport& report) {
+      std::printf("repairRegistryStore store=%s path=%s rewritten=%d mergedAtCap=%d segmentsBefore=%llu segmentsAfter=%llu "
+                  "records=%llu familiesCreated=%u familiesConverted=%u backup=%s\n",
+                  store, path.c_str(), int(report.rewritten), int(report.mergedAtCap),
+                  (unsigned long long)report.segmentsBefore, (unsigned long long)report.segmentsAfter,
+                  (unsigned long long)report.records, report.familiesCreated, report.familiesConverted,
+                  report.backupPath.empty() ? "-" : report.backupPath.c_str());
+      std::fflush(stdout);
+    };
+    String failure;
+    {
+      MothershipClusterRegistry registry = openClusterRegistry();
+      MothershipInlineTidesDBReport report = {};
+      if (!registry.prepareStore(report, rewrite, &failure))
+      {
+        basics_log("repairRegistryStore store=clusters success=0 failure=%s\n", failure.c_str());
+        exit(EXIT_FAILURE);
+      }
+      print("clusters", registry.path(), report);
+    }
+    {
+      MothershipProviderCredentialRegistry credentials = openProviderCredentialRegistry();
+      MothershipInlineTidesDBReport report = {};
+      if (!credentials.prepareStore(report, rewrite, &failure))
+      {
+        basics_log("repairRegistryStore store=provider_credentials success=0 failure=%s\n", failure.c_str());
+        exit(EXIT_FAILURE);
+      }
+      print("provider_credentials", credentials.path(), report);
+    }
+  }
+
   void runMigrateTidesDB9To10(int argc, char *argv[])
   {
     if (argc < 1 || argc > 2 || (argc == 2 && std::strcmp(argv[1], "rollback") != 0))
@@ -41889,6 +41934,7 @@ public:
         {"removeLocalVM",                   &Mothership::runRemoveLocalVM                  },
         {"removeProviderCredential",        &Mothership::runRemoveProviderCredential       },
         {"repairLocalBundleRecoveryWitness", &Mothership::runRepairLocalBundleRecoveryWitness},
+        {"repairRegistryStore",             &Mothership::runRepairRegistryStore            },
         {"repairRemoteCloudMachineRuntime", &Mothership::runRepairRemoteCloudMachineRuntime},
         {"repairTestClusterStorageMounts",  &Mothership::runRepairTestClusterStorageMounts },
         {"repairTestClusterTransport",      &Mothership::runRepairTestClusterTransport     },
@@ -42043,6 +42089,7 @@ int main(int argc, char *argv[])
     message.append("\trequires deploymentMode=test and updates only test.machineCount through exact json field machineCount before restarting/reconciling and persisting on live success\n");
     message.append("adoptTestClusterSpare [name|clusterUUID]\n\tsubmits the configured SSH spare to ordinary Brain AddMachines and exits; observe native durable acceptance and cluster readiness separately\n");
     message.append("migrateTidesDB9To10 [private versioned plan JSON path] [optional rollback before activation]\n");
+    message.append("repairRegistryStore [optional --rewrite]\n\tkeeps every Mothership cluster-registry and provider-credential column family inline and rewrites a store carrying value-log history, including one locked out at TidesDB's 4096-segment cap; the old store is kept as <store>.pre-inline-*\n");
     message.append("recoverTestClusterBundle [name|clusterUUID] [approved bundle] [machineIndex] [expected installed bundle SHA256] [optional expected incomplete worker bundle SHA256 for sole Brain]\n");
     message.append("repairTestClusterStorageMounts CLUSTER MACHINE_INDEX --check|--apply CSV_CONTAINER_UUIDS\n");
     message.append("\tverifies the selected Btrfs storage mounts on a replacement test machine and, with --apply, reattaches missing mounts to their original volumes\n");
