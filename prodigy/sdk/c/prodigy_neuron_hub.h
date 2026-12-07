@@ -18,6 +18,13 @@ extern "C" {
 #define PRODIGY_NEURON_HUB_WIRE_SERIES "WIRE_V1"
 #define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 1u
 #define PRODIGY_NEURON_HUB_ABI_VERSION 5u
+/* Decoder limits shared by every Prodigy SDK. A frame larger than
+ * PRODIGY_MAX_MESSAGE_FRAME_BYTES (the neuron's own control-frame ceiling) is
+ * rejected before its body is buffered, and a collection count is rejected
+ * before any allocation when it exceeds PRODIGY_MAX_WIRE_COLLECTION_ELEMENTS or
+ * when the remaining payload is too short to encode that many elements. */
+#define PRODIGY_MAX_MESSAGE_FRAME_BYTES (256u * 1024u * 1024u)
+#define PRODIGY_MAX_WIRE_COLLECTION_ELEMENTS (16u * 1024u)
 #define PRODIGY_AEGIS_ALIGNMENT 16u
 #define PRODIGY_AEGIS_HEADER_BYTES 24u
 #define PRODIGY_AEGIS_MAX_FRAME_BYTES (2u * 1024u * 1024u)

@@ -346,6 +346,259 @@ static void read_and_expect_topic(int fd, uint16_t expected_topic, uint8_t expec
   }
 }
 
+typedef struct limit_buffer {
+  uint8_t *bytes;
+  size_t size;
+  size_t capacity;
+} limit_buffer;
+
+typedef struct limit_collection {
+  const char *name;
+  size_t min_bytes;
+} limit_collection;
+
+/* Every decoded collection with its minimum encoded element size. A minimal
+ * element of every collection is that many zero bytes. */
+static const limit_collection limit_collections[] = {
+    {"advertises", 10u},
+    {"subscription_pairings", 42u},
+    {"advertisement_pairings", 40u},
+    {"flags", 8u},
+    {"tls_identities", 52u},
+    {"dns_sans", 4u},
+    {"ip_sans", 17u},
+    {"tags", 4u},
+    {"api_credentials", 48u},
+    {"metadata", 8u},
+    {"tls_resumption_snapshots", 16u},
+    {"key_ring", 73u},
+};
+
+static void limit_append(limit_buffer *buffer, const void *bytes, size_t size)
+{
+  if (buffer->size + size > buffer->capacity)
+  {
+    size_t capacity = buffer->capacity == 0 ? 256u : buffer->capacity;
+    uint8_t *next = NULL;
+    while (capacity < buffer->size + size)
+    {
+      capacity *= 2u;
+    }
+    next = (uint8_t *)realloc(buffer->bytes, capacity);
+    expect_true(next != NULL, "limit buffer allocation failed");
+    buffer->bytes = next;
+    buffer->capacity = capacity;
+  }
+  if (bytes == NULL)
+  {
+    memset(buffer->bytes + buffer->size, 0, size);
+  }
+  else
+  {
+    memcpy(buffer->bytes + buffer->size, bytes, size);
+  }
+  buffer->size += size;
+}
+
+static void limit_zeros(limit_buffer *buffer, size_t size)
+{
+  limit_append(buffer, NULL, size);
+}
+
+static void limit_u32(limit_buffer *buffer, uint32_t value)
+{
+  uint8_t bytes[4] = {(uint8_t)value, (uint8_t)(value >> 8), (uint8_t)(value >> 16), (uint8_t)(value >> 24)};
+  limit_append(buffer, bytes, sizeof(bytes));
+}
+
+static void limit_collection_field(
+    limit_buffer *buffer,
+    const char *name,
+    const char *target,
+    uint32_t count,
+    int elements)
+{
+  size_t index = 0;
+
+  if (strcmp(name, target) != 0)
+  {
+    limit_u32(buffer, 0u);
+    return;
+  }
+
+  limit_u32(buffer, count);
+  if (elements == 0)
+  {
+    return;
+  }
+  for (index = 0; index < sizeof(limit_collections) / sizeof(limit_collections[0]); index += 1)
+  {
+    if (strcmp(limit_collections[index].name, name) == 0)
+    {
+      limit_zeros(buffer, (size_t)count * limit_collections[index].min_bytes);
+    }
+  }
+}
+
+static limit_buffer encode_limit_container_parameters(const char *target, uint32_t count, int elements)
+{
+  static const uint8_t scalars[22] = {1u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 1u, 0u, 3u};
+  static const uint8_t bundle_present = 1u;
+  limit_buffer buffer = {NULL, 0u, 0u};
+
+  limit_append(&buffer, "PRDPAR01", 8u);
+  limit_zeros(&buffer, 16u);
+  limit_append(&buffer, scalars, sizeof(scalars));
+  limit_collection_field(&buffer, "advertises", target, count, elements);
+  limit_collection_field(&buffer, "subscription_pairings", target, count, elements);
+  limit_collection_field(&buffer, "advertisement_pairings", target, count, elements);
+  limit_zeros(&buffer, 18u + 2u); /* private6 prefix, just_crashed, datacenter tag */
+  limit_collection_field(&buffer, "flags", target, count, elements);
+  limit_append(&buffer, &bundle_present, 1u);
+  if (strcmp(target, "tls_identities") == 0)
+  {
+    limit_collection_field(&buffer, "tls_identities", target, count, elements);
+  }
+  else
+  {
+    limit_u32(&buffer, 1u);
+    limit_zeros(&buffer, 4u + 8u + 8u + 8u + 12u);
+    limit_collection_field(&buffer, "dns_sans", target, count, elements);
+    limit_collection_field(&buffer, "ip_sans", target, count, elements);
+    limit_collection_field(&buffer, "tags", target, count, elements);
+  }
+  if (strcmp(target, "api_credentials") == 0)
+  {
+    limit_collection_field(&buffer, "api_credentials", target, count, elements);
+  }
+  else
+  {
+    limit_u32(&buffer, 1u);
+    limit_zeros(&buffer, 4u + 4u + 8u + 24u + 4u);
+    limit_collection_field(&buffer, "metadata", target, count, elements);
+  }
+  limit_zeros(&buffer, 8u); /* bundle generation */
+  if (strcmp(target, "tls_resumption_snapshots") == 0)
+  {
+    limit_collection_field(&buffer, "tls_resumption_snapshots", target, count, elements);
+  }
+  else
+  {
+    limit_u32(&buffer, 1u);
+    limit_zeros(&buffer, 8u + 4u);
+    limit_collection_field(&buffer, "key_ring", target, count, elements);
+  }
+  return buffer;
+}
+
+static prodigy_result decode_limit_container_parameters(const char *target, uint32_t count, int elements)
+{
+  prodigy_container_parameters parameters;
+  limit_buffer buffer = encode_limit_container_parameters(target, count, elements);
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  memset(&parameters, 0, sizeof(parameters));
+  result = prodigy_decode_container_parameters(buffer.bytes, buffer.size, &parameters);
+  if (result == PRODIGY_RESULT_OK)
+  {
+    prodigy_container_parameters_free(&parameters);
+  }
+  free(buffer.bytes);
+  return result;
+}
+
+static void test_collection_limits(void)
+{
+  const uint32_t limit = PRODIGY_MAX_WIRE_COLLECTION_ELEMENTS;
+  prodigy_container_parameters parameters;
+  limit_buffer buffer;
+  size_t index = 0;
+  char message[160];
+
+  expect_true(PRODIGY_MAX_WIRE_COLLECTION_ELEMENTS == 16u * 1024u, "unexpected collection limit");
+  for (index = 0; index < sizeof(limit_collections) / sizeof(limit_collections[0]); index += 1)
+  {
+    const char *name = limit_collections[index].name;
+
+    /* Exactly at the limit with every element present still decodes. */
+    snprintf(message, sizeof(message), "%s at limit rejected", name);
+    expect_true(decode_limit_container_parameters(name, limit, 1) == PRODIGY_RESULT_OK, message);
+    /* One past the limit is rejected even though every element is present. */
+    snprintf(message, sizeof(message), "%s over limit accepted", name);
+    expect_true(decode_limit_container_parameters(name, limit + 1u, 1) == PRODIGY_RESULT_PROTOCOL, message);
+    /* Counts the remaining bytes cannot encode are rejected before allocating. */
+    snprintf(message, sizeof(message), "%s past remaining bytes not rejected as protocol", name);
+    expect_true(decode_limit_container_parameters(name, limit, 0) == PRODIGY_RESULT_PROTOCOL, message);
+    snprintf(message, sizeof(message), "%s u32 max count not rejected as protocol", name);
+    expect_true(decode_limit_container_parameters(name, UINT32_MAX, 0) == PRODIGY_RESULT_PROTOCOL, message);
+  }
+
+  buffer = encode_limit_container_parameters("flags", limit, 1);
+  memset(&parameters, 0, sizeof(parameters));
+  expect_true(prodigy_decode_container_parameters(buffer.bytes, buffer.size, &parameters) == PRODIGY_RESULT_OK, "flags at limit failed");
+  expect_true(parameters.flag_count == limit, "unexpected flag count at limit");
+  expect_true(parameters.has_credential_bundle == 1u, "limit bundle missing");
+  prodigy_container_parameters_free(&parameters);
+  free(buffer.bytes);
+}
+
+static void oversized_frame_header(uint8_t header[8])
+{
+  const uint32_t size = PRODIGY_MAX_MESSAGE_FRAME_BYTES + 16u;
+  memset(header, 0, 8u);
+  header[0] = (uint8_t)size;
+  header[1] = (uint8_t)(size >> 8);
+  header[2] = (uint8_t)(size >> 16);
+  header[3] = (uint8_t)(size >> 24);
+  header[4] = (uint8_t)PRODIGY_CONTAINER_TOPIC_MESSAGE;
+  header[7] = 8u;
+}
+
+static void test_frame_size_limit(void)
+{
+  static const uint8_t hello[5] = {'h', 'e', 'l', 'l', 'o'};
+  uint8_t header[8];
+  prodigy_frame_decoder decoder;
+  prodigy_message_frame frame;
+  limit_buffer stream = {NULL, 0u, 0u};
+  test_buffer message;
+  test_buffer ping;
+
+  expect_true(PRODIGY_MAX_MESSAGE_FRAME_BYTES == 256u * 1024u * 1024u, "unexpected frame limit");
+  oversized_frame_header(header);
+
+  /* The streaming decoder rejects the header instead of buffering 256 MiB. */
+  prodigy_frame_decoder_init(&decoder);
+  expect_true(prodigy_frame_decoder_feed(&decoder, header, sizeof(header)) == PRODIGY_RESULT_PROTOCOL, "decoder accepted oversized frame header");
+  prodigy_frame_decoder_free(&decoder);
+  prodigy_frame_decoder_init(&decoder);
+  expect_true(prodigy_frame_decoder_feed(&decoder, header, 5u) == PRODIGY_RESULT_OK, "partial oversized header rejected early");
+  expect_true(prodigy_frame_decoder_feed(&decoder, header + 5u, 3u) == PRODIGY_RESULT_PROTOCOL, "decoder accepted split oversized frame header");
+  prodigy_frame_decoder_free(&decoder);
+
+  /* Valid frames, including back-to-back frames in one chunk, still decode. */
+  message.size = 0;
+  append_frame(&message, PRODIGY_CONTAINER_TOPIC_MESSAGE, hello, sizeof(hello));
+  ping.size = 0;
+  append_frame(&ping, PRODIGY_CONTAINER_TOPIC_PING, NULL, 0);
+  limit_append(&stream, message.bytes, message.size);
+  limit_append(&stream, ping.bytes, ping.size);
+  limit_append(&stream, message.bytes, message.size);
+  prodigy_frame_decoder_init(&decoder);
+  expect_true(prodigy_frame_decoder_feed(&decoder, stream.bytes, stream.size) == PRODIGY_RESULT_OK, "valid frame stream rejected");
+  expect_true(prodigy_frame_decoder_next(&decoder, &frame) == PRODIGY_RESULT_OK, "first valid frame missing");
+  expect_true(frame.topic == PRODIGY_CONTAINER_TOPIC_MESSAGE && frame.payload.size == sizeof(hello), "unexpected first valid frame");
+  prodigy_message_frame_free(&frame);
+  expect_true(prodigy_frame_decoder_next(&decoder, &frame) == PRODIGY_RESULT_OK, "second valid frame missing");
+  expect_true(frame.topic == PRODIGY_CONTAINER_TOPIC_PING, "unexpected second valid frame");
+  prodigy_message_frame_free(&frame);
+  expect_true(prodigy_frame_decoder_next(&decoder, &frame) == PRODIGY_RESULT_OK, "third valid frame missing");
+  prodigy_message_frame_free(&frame);
+  expect_true(prodigy_frame_decoder_next(&decoder, &frame) == PRODIGY_RESULT_AGAIN, "unexpected extra frame");
+  prodigy_frame_decoder_free(&decoder);
+  free(stream.bytes);
+}
+
 int main(void)
 {
   static const uint8_t private6[16] = {0xfdu};
@@ -677,6 +930,9 @@ int main(void)
   prodigy_bytes_free(&encrypted_frame);
   prodigy_bytes_free(&decrypted_plaintext);
 
+  test_collection_limits();
+  test_frame_size_limit();
+
   expect_true(pipe(bootstrap_pipe) == 0, "pipe failed");
   expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair failed");
 
@@ -926,6 +1182,16 @@ int main(void)
   write_all(sockets[1], frame.bytes, frame.size);
   expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK, "stop run_once failed");
   expect_true(state.shutdown_count == 1, "shutdown callback missing");
+
+  /* Blocking reads reject an oversized header before allocating the body: the
+   * peer then closes, so a hub that tried to read the body would report EOF. */
+  {
+    uint8_t oversized[8];
+    oversized_frame_header(oversized);
+    write_all(sockets[1], oversized, sizeof(oversized));
+    expect_true(shutdown(sockets[1], SHUT_WR) == 0, "shutdown peer socket failed");
+    expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_PROTOCOL, "run_once accepted oversized frame header");
+  }
 
   prodigy_neuron_hub_destroy(hub);
   hub = NULL;

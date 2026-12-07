@@ -29,7 +29,19 @@ typedef struct prodigy_reader {
 
 static const uint8_t prodigy_container_parameters_magic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '1'};
 static const uint8_t prodigy_credential_bundle_magic[8] = {'P', 'R', 'D', 'B', 'U', 'N', '0', '1'};
-static const uint32_t prodigy_max_wire_collection_elements = 16u * 1024u;
+
+/* Smallest wire encoding of one element of each decoded collection. */
+#define PRODIGY_WIRE_STRING_MIN_BYTES 4u                    /* u32 length */
+#define PRODIGY_WIRE_STRING_PAIR_MIN_BYTES 8u               /* two strings */
+#define PRODIGY_WIRE_IP_ADDRESS_MIN_BYTES 17u               /* 16 bytes + bool */
+#define PRODIGY_WIRE_TLS_IDENTITY_MIN_BYTES 52u             /* 4 strings, u64, 2 i64, 3 arrays */
+#define PRODIGY_WIRE_API_CREDENTIAL_MIN_BYTES 48u           /* 3 strings, u64, 3 i64, map */
+#define PRODIGY_WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES 73u /* u64, u8, 16, 32, 2 i64 */
+#define PRODIGY_WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES 16u  /* u64, string, array */
+#define PRODIGY_WIRE_ADVERTISED_PORT_MIN_BYTES 10u          /* u64, u16 */
+#define PRODIGY_WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES 42u     /* 2 u128, u64, u16 */
+#define PRODIGY_WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES 40u    /* 2 u128, u64 */
+#define PRODIGY_WIRE_FLAG_MIN_BYTES 8u                      /* u64 */
 
 extern uint64_t gxhash64(const void *buf, size_t len, int64_t seed);
 
@@ -708,6 +720,32 @@ static prodigy_result prodigy_read_u32(prodigy_reader *reader, uint32_t *value)
   return PRODIGY_RESULT_OK;
 }
 
+static int prodigy_valid_message_frame_size(uint32_t frame_size)
+{
+  return frame_size >= 8u && frame_size <= PRODIGY_MAX_MESSAGE_FRAME_BYTES && (frame_size & 15u) == 0u;
+}
+
+/* Reads a collection count and rejects it before any allocation when it exceeds
+ * PRODIGY_MAX_WIRE_COLLECTION_ELEMENTS or when the remaining payload is too short
+ * to encode that many elements. */
+static prodigy_result prodigy_read_collection_count(prodigy_reader *reader, size_t min_element_bytes, uint32_t *count)
+{
+  prodigy_result result = prodigy_read_u32(reader, count);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+
+  if (*count > PRODIGY_MAX_WIRE_COLLECTION_ELEMENTS ||
+      (size_t)*count > prodigy_reader_remaining(reader) / min_element_bytes)
+  {
+    *count = 0;
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+
+  return PRODIGY_RESULT_OK;
+}
+
 static prodigy_result prodigy_read_i32(prodigy_reader *reader, int32_t *value)
 {
   uint32_t raw = 0;
@@ -797,14 +835,10 @@ static prodigy_result prodigy_skip_string_array(prodigy_reader *reader)
 {
   uint32_t count = 0;
   uint32_t index = 0;
-  prodigy_result result = prodigy_read_u32(reader, &count);
+  prodigy_result result = prodigy_read_collection_count(reader, PRODIGY_WIRE_STRING_MIN_BYTES, &count);
   if (result != PRODIGY_RESULT_OK)
   {
     return result;
-  }
-  if (count > prodigy_max_wire_collection_elements)
-  {
-    return PRODIGY_RESULT_PROTOCOL;
   }
 
   for (index = 0; index < count; index += 1)
@@ -862,14 +896,10 @@ static prodigy_result prodigy_read_string_array(prodigy_reader *reader, prodigy_
   uint32_t raw_count = 0;
   size_t index = 0;
   prodigy_bytes *buffer = NULL;
-  prodigy_result result = prodigy_read_u32(reader, &raw_count);
+  prodigy_result result = prodigy_read_collection_count(reader, PRODIGY_WIRE_STRING_MIN_BYTES, &raw_count);
   if (result != PRODIGY_RESULT_OK)
   {
     return result;
-  }
-  if (raw_count > prodigy_max_wire_collection_elements)
-  {
-    return PRODIGY_RESULT_PROTOCOL;
   }
 
   *values = NULL;
@@ -907,14 +937,10 @@ static prodigy_result prodigy_read_ip_address_array(prodigy_reader *reader, prod
 {
   uint32_t raw_count = 0;
   size_t index = 0;
-  prodigy_result result = prodigy_read_u32(reader, &raw_count);
+  prodigy_result result = prodigy_read_collection_count(reader, PRODIGY_WIRE_IP_ADDRESS_MIN_BYTES, &raw_count);
   if (result != PRODIGY_RESULT_OK)
   {
     return result;
-  }
-  if (raw_count > prodigy_max_wire_collection_elements)
-  {
-    return PRODIGY_RESULT_PROTOCOL;
   }
 
   *values = NULL;
@@ -1043,7 +1069,7 @@ static prodigy_result prodigy_read_api_credential(prodigy_reader *reader, prodig
   {
     return result;
   }
-  result = prodigy_read_u32(reader, &metadata_count);
+  result = prodigy_read_collection_count(reader, PRODIGY_WIRE_STRING_PAIR_MIN_BYTES, &metadata_count);
   if (result != PRODIGY_RESULT_OK)
   {
     return result;
@@ -1122,14 +1148,10 @@ static prodigy_result prodigy_read_tls_resumption_snapshot(prodigy_reader *reade
   {
     return result;
   }
-  result = prodigy_read_u32(reader, &key_count);
+  result = prodigy_read_collection_count(reader, PRODIGY_WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES, &key_count);
   if (result != PRODIGY_RESULT_OK)
   {
     return result;
-  }
-  if (key_count > prodigy_max_wire_collection_elements)
-  {
-    return PRODIGY_RESULT_PROTOCOL;
   }
   snapshot->key_ring_count = (size_t)key_count;
   if (snapshot->key_ring_count > 0)
@@ -1158,14 +1180,10 @@ static prodigy_result prodigy_read_tls_resumption_snapshot_array(
 {
   uint32_t raw_count = 0;
   uint32_t index = 0;
-  prodigy_result result = prodigy_read_u32(reader, &raw_count);
+  prodigy_result result = prodigy_read_collection_count(reader, PRODIGY_WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES, &raw_count);
   if (result != PRODIGY_RESULT_OK)
   {
     return result;
-  }
-  if (raw_count > prodigy_max_wire_collection_elements)
-  {
-    return PRODIGY_RESULT_PROTOCOL;
   }
   *snapshots = NULL;
   *count = (size_t)raw_count;
@@ -1199,7 +1217,7 @@ static prodigy_result prodigy_decode_credential_bundle_fields(
 
   memset(bundle, 0, sizeof(*bundle));
 
-  result = prodigy_read_u32(reader, &tls_count);
+  result = prodigy_read_collection_count(reader, PRODIGY_WIRE_TLS_IDENTITY_MIN_BYTES, &tls_count);
   if (result != PRODIGY_RESULT_OK)
   {
     return result;
@@ -1223,7 +1241,7 @@ static prodigy_result prodigy_decode_credential_bundle_fields(
     }
   }
 
-  result = prodigy_read_u32(reader, &api_count);
+  result = prodigy_read_collection_count(reader, PRODIGY_WIRE_API_CREDENTIAL_MIN_BYTES, &api_count);
   if (result != PRODIGY_RESULT_OK)
   {
     return result;
@@ -1382,7 +1400,7 @@ static prodigy_result prodigy_decode_container_parameters_with_magic(
     goto fail;
   }
 
-  result = prodigy_read_u32(&reader, &count);
+  result = prodigy_read_collection_count(&reader, PRODIGY_WIRE_ADVERTISED_PORT_MIN_BYTES, &count);
   if (result != PRODIGY_RESULT_OK)
   {
     goto fail;
@@ -1412,7 +1430,7 @@ static prodigy_result prodigy_decode_container_parameters_with_magic(
     }
   }
 
-  result = prodigy_read_u32(&reader, &count);
+  result = prodigy_read_collection_count(&reader, PRODIGY_WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES, &count);
   if (result != PRODIGY_RESULT_OK)
   {
     goto fail;
@@ -1456,7 +1474,7 @@ static prodigy_result prodigy_decode_container_parameters_with_magic(
     }
   }
 
-  result = prodigy_read_u32(&reader, &count);
+  result = prodigy_read_collection_count(&reader, PRODIGY_WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES, &count);
   if (result != PRODIGY_RESULT_OK)
   {
     goto fail;
@@ -1511,7 +1529,7 @@ static prodigy_result prodigy_decode_container_parameters_with_magic(
     goto fail;
   }
 
-  result = prodigy_read_u32(&reader, &count);
+  result = prodigy_read_collection_count(&reader, PRODIGY_WIRE_FLAG_MIN_BYTES, &count);
   if (result != PRODIGY_RESULT_OK)
   {
     goto fail;
@@ -1629,16 +1647,22 @@ static prodigy_result prodigy_read_all_fd(int fd, uint8_t **data, size_t *size)
     }
 
     used += (size_t)rc;
+    if (used > PRODIGY_MAX_MESSAGE_FRAME_BYTES)
+    {
+      free(buffer);
+      return PRODIGY_RESULT_PROTOCOL;
+    }
     if (used == capacity)
     {
       uint8_t *next = NULL;
-      if (capacity > (SIZE_MAX / 2))
-      {
-        free(buffer);
-        return PRODIGY_RESULT_MEMORY;
-      }
 
+      /* Grow to at most one byte past the limit so an oversized payload is
+       * detected without allocating beyond it. */
       capacity *= 2;
+      if (capacity > (size_t)PRODIGY_MAX_MESSAGE_FRAME_BYTES + 1u)
+      {
+        capacity = (size_t)PRODIGY_MAX_MESSAGE_FRAME_BYTES + 1u;
+      }
       next = (uint8_t *)realloc(buffer, capacity);
       if (next == NULL)
       {
@@ -1798,9 +1822,14 @@ prodigy_result prodigy_build_message_frame(
   frame->data = NULL;
   frame->size = 0;
 
+  if (payload_size > PRODIGY_MAX_MESSAGE_FRAME_BYTES - 8u)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
   padding = (16u - ((8u + payload_size) & 15u)) & 15u;
   frame_size = 8u + payload_size + padding;
-  if (frame_size > UINT32_MAX)
+  if (frame_size > PRODIGY_MAX_MESSAGE_FRAME_BYTES)
   {
     return PRODIGY_RESULT_ARGUMENT;
   }
@@ -1966,7 +1995,7 @@ prodigy_result prodigy_parse_message_frame(
   padding = data[6];
   header_size = data[7];
 
-  if (header_size != 8u || frame_size != size || frame_size < 8u || (frame_size & 15u) != 0u)
+  if (header_size != 8u || frame_size != size || prodigy_valid_message_frame_size(frame_size) == 0)
   {
     return PRODIGY_RESULT_PROTOCOL;
   }
@@ -2011,6 +2040,25 @@ prodigy_result prodigy_frame_decoder_feed(
   if (decoder->size > (SIZE_MAX - size))
   {
     return PRODIGY_RESULT_MEMORY;
+  }
+
+  /* Reject an oversized or malformed leading frame before buffering its body. */
+  if (decoder->size + size >= 8u)
+  {
+    uint8_t header[8];
+    size_t buffered = decoder->size < 8u ? decoder->size : 8u;
+    uint32_t frame_size = 0;
+
+    if (buffered > 0)
+    {
+      memcpy(header, decoder->data, buffered);
+    }
+    memcpy(header + buffered, data, 8u - buffered);
+    frame_size = (uint32_t)header[0] | ((uint32_t)header[1] << 8) | ((uint32_t)header[2] << 16) | ((uint32_t)header[3] << 24);
+    if (header[7] != 8u || prodigy_valid_message_frame_size(frame_size) == 0)
+    {
+      return PRODIGY_RESULT_PROTOCOL;
+    }
   }
 
   required = decoder->size + size;
@@ -2059,6 +2107,10 @@ prodigy_result prodigy_frame_decoder_next(
   }
 
   frame_size = (uint32_t)decoder->data[0] | ((uint32_t)decoder->data[1] << 8) | ((uint32_t)decoder->data[2] << 16) | ((uint32_t)decoder->data[3] << 24);
+  if (decoder->data[7] != 8u || prodigy_valid_message_frame_size(frame_size) == 0)
+  {
+    return PRODIGY_RESULT_PROTOCOL;
+  }
   if (frame_size > decoder->size)
   {
     return PRODIGY_RESULT_AGAIN;
@@ -2477,7 +2529,7 @@ prodigy_result prodigy_neuron_hub_run_once(prodigy_neuron_hub *hub)
   padding = header[6];
   header_size = header[7];
 
-  if (header_size != 8u || frame_size < 8u || (frame_size & 15u) != 0u)
+  if (header_size != 8u || prodigy_valid_message_frame_size(frame_size) == 0)
   {
     return PRODIGY_RESULT_PROTOCOL;
   }
