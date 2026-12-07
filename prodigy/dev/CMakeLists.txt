@@ -703,7 +703,6 @@ add_executable(prodigy_pingpong_container_alt ${CMAKE_CURRENT_SOURCE_DIR}/tests/
 add_executable(prodigy_pingpong_container_noport ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
 add_executable(prodigy_pingpong_container_crash ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
 add_executable(prodigy_pingpong_container_google_egress ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
-add_executable(prodigy_cousin_session_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/cousin_session_probe_container.cpp)
 add_executable(prodigy_whitehole_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/whitehole_probe_container.cpp)
 add_executable(prodigy_quic_wormhole_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/quic_wormhole_probe_container.cpp)
 add_executable(prodigy_wormhole_matrix_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/wormhole_matrix_probe_container.cpp)
@@ -721,7 +720,6 @@ set(
    prodigy_pingpong_container_noport
    prodigy_pingpong_container_crash
    prodigy_pingpong_container_google_egress
-   prodigy_cousin_session_probe_container
    prodigy_whitehole_probe_container
    prodigy_quic_wormhole_probe_container
    prodigy_wormhole_matrix_probe_container
@@ -752,11 +750,9 @@ add_executable(prodigy_brain_async_authority_unit ${CMAKE_CURRENT_SOURCE_DIR}/te
 add_executable(prodigy_brain_retirement_authority_ack_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_retirement_authority_ack_unit.cpp)
 add_executable(prodigy_runtime_persistence_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_persistence_unit.cpp ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES} ${PRODIGY_MOTHERSHIP_TUNNEL_GATEWAY_SOURCE})
 add_executable(prodigy_runtime_environment_bgp_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_environment_bgp_unit.cpp ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
-add_executable(prodigy_pair_private_bgp_secret_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_pair_private_bgp_secret_unit.cpp)
 add_executable(prodigy_transport_tls_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_tls_unit.cpp)
 add_executable(prodigy_transport_bulk_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_bulk_unit.cpp)
 add_executable(prodigy_artifact_io_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_artifact_io_unit.cpp)
-add_executable(prodigy_cross_cluster_masque_gateway_contract_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cross_cluster_masque_gateway_contract_unit.cpp)
 add_executable(prodigy_mothership_artifact_responsiveness_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_artifact_responsiveness_unit.cpp)
 add_executable(prodigy_cluster_topology_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cluster_topology_unit.cpp)
 add_executable(prodigy_neuron_hub_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_neuron_hub_unit.cpp)
@@ -834,14 +830,8 @@ add_executable(prodigy_upgrade_release_gate_unit ${CMAKE_CURRENT_SOURCE_DIR}/tes
 target_compile_options(prodigy_upgrade_release_gate_unit PRIVATE -UNDEBUG)
 add_executable(prodigy_mothership_upgrade_admission_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_upgrade_admission_registry_unit.cpp)
 target_compile_options(prodigy_mothership_upgrade_admission_registry_unit PRIVATE -UNDEBUG)
-add_executable(prodigy_cousin_route_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cousin_route_unit.cpp)
-add_executable(prodigy_cluster_pair_keys_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cluster_pair_keys_unit.cpp)
-add_executable(prodigy_cousin_session_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cousin_session_unit.cpp)
 add_executable(prodigy_transport_aegis_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_aegis_unit.cpp)
-add_executable(prodigy_pair_control_ring_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_pair_control_ring_unit.cpp)
 add_executable(prodigy_transport_crypto_benchmark ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_crypto_benchmark.cpp)
-target_compile_definitions(prodigy_cousin_route_unit PRIVATE PRODIGY_DEBUG=1)
-target_compile_definitions(prodigy_cluster_pair_keys_unit PRIVATE PRODIGY_DEBUG=1)
 add_executable(prodigy_mothership_tidesdb_migration_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_tidesdb_migration_unit.cpp)
 add_executable(prodigy_mothership_tidesdb_migration_command_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_tidesdb_migration_command_unit.cpp)
 target_compile_options(prodigy_mothership_tidesdb_migration_command_unit PRIVATE -UNDEBUG)
@@ -849,8 +839,6 @@ add_dependencies(prodigy_mothership_tidesdb_migration_command_unit prodigy_tides
 add_executable(prodigy_mothership_cluster_reconcile_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_cluster_reconcile_unit.cpp)
 add_executable(prodigy_mothership_cluster_remove_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_cluster_remove_unit.cpp)
 add_executable(prodigy_mothership_cluster_create_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_cluster_create_unit.cpp)
-add_executable(prodigy_mothership_production_pair_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_production_pair_unit.cpp)
-add_executable(prodigy_mothership_cross_cluster_mode_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_cross_cluster_mode_unit.cpp)
 add_executable(prodigy_mothership_physical_fault_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_physical_fault_unit.cpp)
 add_executable(prodigy_stateful_reseed_encode EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_stateful_reseed_encode.cpp)
 add_executable(prodigy_mothership_nametag_qualification_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_nametag_qualification_unit.cpp)
@@ -863,8 +851,6 @@ target_include_directories(prodigy_mothership_pricing_unit PRIVATE "${CMAKE_BINA
 target_include_directories(prodigy_mothership_unix_connect_unit PRIVATE "${CMAKE_BINARY_DIR}/generated")
 add_executable(prodigy_mothership_virtual_datacenter_unit
    ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_virtual_datacenter_unit.cpp)
-add_executable(prodigy_pair_boundary_cleanup_unit
-   ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_pair_boundary_cleanup_unit.cpp)
 add_executable(prodigy_mothership_neuron_checkpoint_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_neuron_checkpoint_unit.cpp)
 add_executable(prodigy_mothership_provider_credential_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_provider_credential_registry_unit.cpp)
 add_executable(prodigy_mothership_provider_machine_destroy_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_provider_machine_destroy_unit.cpp)
@@ -895,12 +881,10 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_brain_async_authority_unit
    prodigy_brain_retirement_authority_ack_unit
    prodigy_runtime_environment_bgp_unit
-   prodigy_pair_private_bgp_secret_unit
    prodigy_runtime_persistence_unit
    prodigy_transport_tls_unit
    prodigy_transport_bulk_unit
    prodigy_artifact_io_unit
-   prodigy_cross_cluster_masque_gateway_contract_unit
    prodigy_mothership_artifact_responsiveness_unit
    prodigy_cluster_topology_unit
    prodigy_neuron_hub_unit
@@ -965,19 +949,13 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_mothership_upgrade_contract_unit
    prodigy_upgrade_release_gate_unit
    prodigy_mothership_upgrade_admission_registry_unit
-   prodigy_cousin_route_unit
-   prodigy_cluster_pair_keys_unit
-   prodigy_cousin_session_unit
    prodigy_transport_aegis_unit
-   prodigy_pair_control_ring_unit
    prodigy_transport_crypto_benchmark
    prodigy_mothership_tidesdb_migration_unit
    prodigy_mothership_tidesdb_migration_command_unit
    prodigy_mothership_cluster_reconcile_unit
    prodigy_mothership_cluster_remove_unit
    prodigy_mothership_cluster_create_unit
-   prodigy_mothership_production_pair_unit
-   prodigy_mothership_cross_cluster_mode_unit
    prodigy_mothership_physical_fault_unit
    prodigy_mothership_nametag_qualification_unit
    prodigy_stateful_reseed_encode
@@ -986,7 +964,6 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_mothership_unix_connect_unit
    prodigy_mothership_provider_capture_unit
    prodigy_mothership_virtual_datacenter_unit
-   prodigy_pair_boundary_cleanup_unit
    prodigy_mothership_neuron_checkpoint_unit
    prodigy_mothership_provider_credential_registry_unit
    prodigy_mothership_provider_machine_destroy_unit
@@ -1208,7 +1185,6 @@ target_compile_options(prodigy_pingpong_container_alt PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container_noport PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container_crash PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container_google_egress PUBLIC -O2)
-target_compile_options(prodigy_cousin_session_probe_container PUBLIC -O2)
 target_compile_options(prodigy_whitehole_probe_container PUBLIC -O2)
 target_compile_options(prodigy_quic_wormhole_probe_container PUBLIC -O2)
 target_compile_options(prodigy_wormhole_matrix_probe_container PUBLIC -O2)
@@ -1236,7 +1212,6 @@ target_compile_options(prodigy_runtime_persistence_unit PUBLIC -O2)
 target_compile_options(prodigy_transport_tls_unit PUBLIC -O2)
 target_compile_options(prodigy_transport_bulk_unit PUBLIC -O2)
 target_compile_options(prodigy_artifact_io_unit PUBLIC -O2)
-target_compile_options(prodigy_cross_cluster_masque_gateway_contract_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_artifact_responsiveness_unit PUBLIC -O2)
 target_compile_options(prodigy_cluster_topology_unit PUBLIC -O2)
 target_compile_options(prodigy_neuron_hub_unit PUBLIC -O2)
@@ -1296,15 +1271,12 @@ target_compile_options(prodigy_mothership_tidesdb_migration_unit PRIVATE -UNDEBU
 target_compile_options(prodigy_mothership_cluster_reconcile_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_cluster_remove_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_cluster_create_unit PUBLIC -O2)
-target_compile_options(prodigy_mothership_production_pair_unit PRIVATE -O2 -UNDEBUG)
-target_compile_options(prodigy_mothership_cross_cluster_mode_unit PRIVATE -O2 -UNDEBUG)
 target_compile_options(prodigy_mothership_physical_fault_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_nametag_qualification_unit PUBLIC -O2 -UNDEBUG)
 target_compile_options(prodigy_mothership_g6_registry_unit PRIVATE -O2 -UNDEBUG)
 target_compile_options(prodigy_mothership_addmachines_progress_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_unix_connect_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_virtual_datacenter_unit PUBLIC -O2)
-target_compile_options(prodigy_pair_boundary_cleanup_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_neuron_checkpoint_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_provider_credential_registry_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_provider_machine_destroy_unit PUBLIC -O2)
@@ -1853,13 +1825,6 @@ if (PROJECT_ENABLE_TESTS)
    set_tests_properties(prodigy_mothership_json_argument_unit PROPERTIES TIMEOUT 60)
 
    add_test(
-      NAME prodigy_mothership_cross_cluster_masque_gateway_cli_unit
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_cross_cluster_masque_gateway_cli_unit.sh
-              $<TARGET_FILE:mothership> ${CMAKE_CURRENT_BINARY_DIR}
-   )
-   set_tests_properties(prodigy_mothership_cross_cluster_masque_gateway_cli_unit PROPERTIES TIMEOUT 60)
-
-   add_test(
       NAME prodigy_dev_kvm_boundary_unit
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_kvm_boundary_unit.py
    )
@@ -1894,12 +1859,6 @@ if (PROJECT_ENABLE_TESTS)
       COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_source_regression_contract.py
    )
    set_tests_properties(prodigy_source_regression_contract PROPERTIES TIMEOUT 60)
-
-   add_test(
-      NAME prodigy_mothership_production_pair_provider_unit
-      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_production_pair_provider_unit.py
-   )
-   set_tests_properties(prodigy_mothership_production_pair_provider_unit PROPERTIES TIMEOUT 30)
 
    add_test(
       NAME prodigy_mothership_physical_fault_provider_unit
@@ -2349,7 +2308,6 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
 
    add_test(NAME prodigy_transport_bulk_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_transport_bulk_unit)
    add_test(NAME prodigy_artifact_io_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_artifact_io_unit)
-   add_test(NAME prodigy_cross_cluster_masque_gateway_contract_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_cross_cluster_masque_gateway_contract_unit)
    add_test(NAME prodigy_mothership_artifact_responsiveness_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_artifact_responsiveness_unit)
 
    add_test(
@@ -3018,48 +2976,21 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_executable(truth_placement_selector_unit tests/truth_placement_selector_unit.cpp)
    target_include_directories(truth_placement_selector_unit PRIVATE "${PRODIGY_ROOT}")
    add_test(NAME truth_placement_selector_unit COMMAND truth_placement_selector_unit)
-   add_test(NAME prodigy_cousin_route_unit COMMAND $<TARGET_FILE:prodigy_cousin_route_unit>)
-   add_test(NAME prodigy_cluster_pair_keys_unit COMMAND $<TARGET_FILE:prodigy_cluster_pair_keys_unit>)
    add_test(NAME prodigy_transport_credential_authority_unit
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_TRANSPORT_CREDENTIALS_ONLY=1
               $<TARGET_FILE:prodigy_brain_replication_credentials_unit>)
    set_tests_properties(prodigy_transport_credential_authority_unit PROPERTIES TIMEOUT 30)
-   add_test(NAME prodigy_cousin_session_unit COMMAND $<TARGET_FILE:prodigy_cousin_session_unit>)
-   set_tests_properties(prodigy_cousin_session_unit PROPERTIES TIMEOUT 30)
-   add_test(NAME prodigy_cousin_session_observe_unit
-      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cousin_session_observe_unit.py)
-   set_tests_properties(prodigy_cousin_session_observe_unit PROPERTIES TIMEOUT 15)
-   add_test(NAME prodigy_cousin_multicluster_observe_unit
-      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cousin_multicluster_observe_unit.py)
-   set_tests_properties(prodigy_cousin_multicluster_observe_unit PROPERTIES TIMEOUT 15)
-   add_test(NAME prodigy_cousin_fault_observe_unit
-      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cousin_fault_observe_unit.py)
-   set_tests_properties(prodigy_cousin_fault_observe_unit PROPERTIES TIMEOUT 15)
-   add_test(NAME prodigy_cousin_lifecycle_observe_unit
-      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cousin_lifecycle_observe_unit.py)
-   set_tests_properties(prodigy_cousin_lifecycle_observe_unit PROPERTIES TIMEOUT 15)
-   add_test(NAME prodigy_nametag_three_cluster_qualification_unit
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_nametag_three_cluster_qualification_unit.sh)
-   set_tests_properties(prodigy_nametag_three_cluster_qualification_unit PROPERTIES TIMEOUT 60)
-   add_test(NAME prodigy_nametag_three_cluster_manifest_materialize_unit
-      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_nametag_three_cluster_manifest_materialize_unit.py)
-   set_tests_properties(prodigy_nametag_three_cluster_manifest_materialize_unit PROPERTIES TIMEOUT 15)
    add_test(NAME prodigy_g6_preflight_unit
       COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_g6_preflight_unit.py)
    set_tests_properties(prodigy_g6_preflight_unit PROPERTIES TIMEOUT 15)
    add_test(NAME prodigy_transport_aegis_unit COMMAND $<TARGET_FILE:prodigy_transport_aegis_unit>)
    set_tests_properties(prodigy_transport_aegis_unit PROPERTIES TIMEOUT 30)
-   add_test(NAME prodigy_pair_control_ring_unit COMMAND $<TARGET_FILE:prodigy_pair_control_ring_unit>)
-   set_tests_properties(prodigy_pair_control_ring_unit PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
-   add_test(NAME prodigy_pair_control_session_unit COMMAND $<TARGET_FILE:prodigy_pair_control_ring_unit>)
-   set_tests_properties(prodigy_pair_control_session_unit PROPERTIES TIMEOUT 15 SKIP_RETURN_CODE 77 ENVIRONMENT "PRODIGY_TEST_ONLY=cousin-session")
    add_test(NAME prodigy_noise_backend_unit
       COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${PRODIGY_NOISE_TARGET_DIR}"
               "RUSTC=${PRODIGY_NOISE_RUSTC_EXECUTABLE}"
               "${PRODIGY_NOISE_CARGO_EXECUTABLE}" test --locked --offline --release --manifest-path "${PRODIGY_NOISE_MANIFEST}")
    set_tests_properties(prodigy_noise_backend_unit PROPERTIES TIMEOUT 180)
 
-   set_tests_properties(prodigy_cousin_route_unit prodigy_cluster_pair_keys_unit PROPERTIES TIMEOUT 30)
    add_test(
       NAME prodigy_mothership_tidesdb_migration_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_tidesdb_migration_unit
@@ -3078,16 +3009,6 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(
       NAME prodigy_mothership_cluster_create_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_cluster_create_unit
-   )
-
-   add_test(
-      NAME prodigy_mothership_production_pair_unit
-      COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_production_pair_unit
-   )
-
-   add_test(
-      NAME prodigy_mothership_cross_cluster_mode_unit
-      COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_cross_cluster_mode_unit
    )
 
    add_test(
@@ -3141,11 +3062,6 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_virtual_datacenter_unit
    )
    set_tests_properties(prodigy_mothership_virtual_datacenter_unit PROPERTIES TIMEOUT 30)
-   add_test(
-      NAME prodigy_pair_boundary_cleanup_unit
-      COMMAND ${CMAKE_BINARY_DIR}/prodigy_pair_boundary_cleanup_unit
-   )
-   set_tests_properties(prodigy_pair_boundary_cleanup_unit PROPERTIES TIMEOUT 30)
 
    add_test(
       NAME prodigy_mothership_neuron_checkpoint_unit

@@ -22,15 +22,14 @@ source "$SCRIPT_DIR/prodigy_dev_discombobulator_artifact_helpers.sh"
 prodigy_dev_reexec_in_private_mount_namespace_once \
   PRODIGY_DEV_PAIR_ENROLLMENT_MOUNT_NS_READY bash "$0" "$@"
 
-# Reuse the ordinary Mothership/VDC lifecycle owner without running its
-# two-cluster scenario. SECOND is deliberately made an alias of FIRST so the
-# Cold workload helper exercises only local sibling endpoints.
+# Reuse the ordinary Mothership/VDC lifecycle helpers. SECOND is deliberately
+# made an alias of FIRST so the Cold workload helper exercises only local
+# sibling endpoints.
 PRODIGY_DEV_PAIR_ENROLLMENT_LIBRARY=1 \
   source "$SCRIPT_DIR/prodigy_dev_pair_enrollment_qualification.sh" "$1" "$2"
 SECOND=$FIRST
 SECOND_WORKSPACE=$FIRST_WORKSPACE
 SECOND_MANIFEST=$FIRST_MANIFEST
-PRODIGY_DEV_COUSIN_PROBE_BIN=
 printf 'PAIR_ENROLLMENT_EVIDENCE=%s\n' "$ROOT"
 
 PROBE=${PRODIGY_RESEED_PROBE_BIN:-}

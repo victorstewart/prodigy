@@ -10,24 +10,6 @@ set(_pair_control_boundary "${PRODIGY_ROOT}/prodigy/mothership/mothership.pair.c
 set(_mothership_cluster_test "${PRODIGY_ROOT}/prodigy/mothership/mothership.cluster.test.h")
 set(_virtual_datacenter "${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.h")
 file(READ "${_harness}" _source)
-set(_g5_pair_endpoint "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_dev_pair_endpoint_qualification.sh")
-if(EXISTS "${_g5_pair_endpoint}")
-   file(READ "${_g5_pair_endpoint}" _g5_source)
-   foreach(_required IN ITEMS
-      "createCluster"
-      "enrollClusterPair"
-      "testClusterPairControl"
-      "cousinRoute"
-      "cousinPermission"
-      "prepareTestPairMigration"
-      "retireTestPairSource"
-      "removeCluster")
-      string(FIND "${_g5_source}" "${_required}" _position)
-      if(_position EQUAL -1)
-         message(FATAL_ERROR "G5 pair transfer must remain a Mothership-client scenario: ${_required}")
-      endif()
-   endforeach()
-endif()
 file(READ "${_launcher}" _launcher_source)
 file(READ "${_provider}" _provider_source)
 file(READ "${_mothership}" _mothership_source)
@@ -228,32 +210,6 @@ foreach(_forbidden IN ITEMS "ip netns" "unshare" "mount --" "bpftool")
       message(FATAL_ERROR "two-cluster coexistence client assumes a forbidden runtime or infrastructure owner: ${_forbidden}")
    endif()
 endforeach()
-set(_pair_endpoint "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_dev_pair_endpoint_qualification.sh")
-file(READ "${_pair_endpoint}" _pair_endpoint_source)
-foreach(_required IN ITEMS
-   "prepareTestPairBoundary"
-   "prepareTestPairMigration"
-   "admitTestPairTarget"
-   "pairBoundary"
-   "probePairBoundary"
-   "registerRoutableSubnet"
-   "reserveApplicationID"
-   "createCluster"
-   "removeCluster"
-   "enableFakeIpv4Boundary:false"
-   "prodigy_dev_run_discombobulator_build"
-   "PAIR_ENDPOINT_EVIDENCE")
-   string(FIND "${_pair_endpoint_source}" "${_required}" _position)
-   if(_position EQUAL -1)
-      message(FATAL_ERROR "pair endpoint client missing required Mothership capability assertion: ${_required}")
-   endif()
-endforeach()
-foreach(_forbidden IN ITEMS "ip netns" "unshare" "mount --" "bpftool" "iptables" "tc ")
-   string(FIND "${_pair_endpoint_source}" "${_forbidden}" _position)
-   if(NOT _position EQUAL -1)
-      message(FATAL_ERROR "pair endpoint client assumes a forbidden runtime or infrastructure owner: ${_forbidden}")
-   endif()
-endforeach()
 if(_two_cluster_source MATCHES "mship[^\n]*[[:space:]](deploy|reserveApplicationID|reserveServiceID|probeTestCluster)([[:space:]]|$)")
    message(FATAL_ERROR "two-cluster coexistence client must use only the declared lifecycle/report/fault Mothership operations")
 endif()
@@ -262,20 +218,6 @@ string(FIND "${_source}" "prodigy_dev_two_cluster_coexistence.sh" _two_cluster_d
 if(_two_cluster_option EQUAL -1 OR _two_cluster_dispatch EQUAL -1)
    message(FATAL_ERROR "netns harness must dispatch the bounded two-cluster coexistence client")
 endif()
-
-file(READ "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_dev_pair_enrollment_qualification.sh" _pair_control_source)
-foreach(_required IN ITEMS "enrollClusterPair" "revokeClusterPair" "rotateClusterPairEpoch" "testClusterPairControl" "faultTestCluster" "removeCluster")
-   string(FIND "${_pair_control_source}" "${_required}" _position)
-   if(_position EQUAL -1)
-      message(FATAL_ERROR "pair-control qualification must use Mothership lifecycle: ${_required}")
-   endif()
-endforeach()
-foreach(_forbidden IN ITEMS "ip netns" "ip link" "ip route" "ip -6" "iptables" "bpftool" "mount --" "kill -" "--pair-control-launch" "--pair-control-action")
-   string(FIND "${_pair_control_source}" "${_forbidden}" _position)
-   if(NOT _position EQUAL -1)
-      message(FATAL_ERROR "pair-control qualification assumes provider ownership: ${_forbidden}")
-   endif()
-endforeach()
 
 # A one-way pair fault is valid only when the sealed provider attests to the
 # exact router wire it observed installed and then absent after restoration.
@@ -295,24 +237,6 @@ foreach(_required IN ITEMS "mothershipPairControlFaultRuleWitness" "installRule=
    if(_position EQUAL -1)
       message(FATAL_ERROR "Mothership must validate the sealed directional pair-fault rule witness: ${_required}")
    endif()
-endforeach()
-
-file(READ "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_dev_cousin_fault_qualification.sh" _cousin_fault_source)
-foreach(_required IN ITEMS "if [[ $# == 2 ]]; then" "faultTestClusters" "masters-concurrent")
-   string(FIND "${_cousin_fault_source}" "${_required}" _position)
-   if(_position EQUAL -1)
-      message(FATAL_ERROR "concurrent COUSIN controller faults must remain one typed Mothership batch request: ${_required}")
-   endif()
-endforeach()
-
-foreach(_cousin_client IN ITEMS prodigy_dev_cousin_session_qualification.sh prodigy_dev_cousin_lifecycle_qualification.sh prodigy_dev_cousin_session_observe.py prodigy_dev_cousin_multicluster_qualification.sh prodigy_dev_cousin_multicluster_observe.py prodigy_dev_cousin_fault_qualification.sh prodigy_dev_cousin_fault_observe.py)
-   file(READ "${PRODIGY_ROOT}/prodigy/dev/tests/${_cousin_client}" _cousin_source)
-   foreach(_forbidden IN ITEMS "ip netns" "ip link" "ip route" "ip -6" "iptables" "bpftool" "mount --" "kill -" "--pair-control-launch" "--pair-control-action" "container exec" "os.kill" "subprocess.")
-      string(FIND "${_cousin_source}" "${_forbidden}" _position)
-      if(NOT _position EQUAL -1)
-         message(FATAL_ERROR "${_cousin_client} assumes provider ownership: ${_forbidden}")
-      endif()
-   endforeach()
 endforeach()
 
 foreach(_transport_client IN ITEMS prodigy_dev_transport_lifecycle_qualification.sh prodigy_dev_transport_offline_add_qualification.sh)

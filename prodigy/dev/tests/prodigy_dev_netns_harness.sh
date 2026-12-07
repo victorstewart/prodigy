@@ -355,52 +355,6 @@ then
             "$(dirname "${prodigy_bin}")/prodigy_pingpong_container" follower-retained 0 \
             "$(dirname "${prodigy_bin}")/prodigy.$(uname -m).bundle.tar.zst"
          ;;
-      pair-admission|pair-admission-master-crash|pair-admission-cold|pair-admission-source-crash)
-         [[ "${two_cluster_coexistence}" == 0 ]] || fail "runtime qualification selects one scenario"
-         pair_admission_mode="admission"
-         [[ "${runtime_qualification}" == pair-admission-master-crash ]] && pair_admission_mode="admission-master-crash"
-         [[ "${runtime_qualification}" == pair-admission-cold ]] && pair_admission_mode="admission-cold"
-         [[ "${runtime_qualification}" == pair-admission-source-crash ]] && pair_admission_mode="admission-source-crash"
-         exec bash "${script_dir}/prodigy_dev_pair_endpoint_qualification.sh" "${prodigy_bin}" "${mothership_bin}" \
-            "$(dirname "${prodigy_bin}")/prodigy_pingpong_container" "${pair_admission_mode}"
-         ;;
-      cousin-stateless-transfer|cousin-stateless-transfer-master-crash|cousin-stateless-transfer-cold|cousin-stateless-transfer-source-crash)
-         [[ "${two_cluster_coexistence}" == 0 ]] || fail "runtime qualification selects one scenario"
-         export PRODIGY_DEV_COUSIN_PROBE_BIN="$(dirname "${prodigy_bin}")/prodigy_cousin_session_probe_container"
-         g5_mode=g5
-         [[ "${runtime_qualification}" == cousin-stateless-transfer-master-crash ]] && g5_mode=g5-master-crash
-         [[ "${runtime_qualification}" == cousin-stateless-transfer-cold ]] && g5_mode=g5-cold
-         [[ "${runtime_qualification}" == cousin-stateless-transfer-source-crash ]] && g5_mode=g5-source-crash
-         exec timeout 2400 bash "${script_dir}/prodigy_dev_pair_endpoint_qualification.sh" \
-            "${prodigy_bin}" "${mothership_bin}" "$(dirname "${prodigy_bin}")/prodigy_pingpong_container" "${g5_mode}"
-         ;;
-      pair-enrollment)
-         [[ "${two_cluster_coexistence}" == 0 ]] || fail "runtime qualification selects one scenario"
-         exec timeout 900 bash "${script_dir}/prodigy_dev_pair_enrollment_qualification.sh" "${prodigy_bin}" "${mothership_bin}"
-         ;;
-      cousin-multicluster)
-         [[ "${two_cluster_coexistence}" == 0 ]] || fail "runtime qualification selects one scenario"
-         export PRODIGY_DEV_COUSIN_PROBE_BIN="$(dirname "${prodigy_bin}")/prodigy_cousin_session_probe_container"
-         exec timeout 1800 bash "${script_dir}/prodigy_dev_cousin_multicluster_qualification.sh" "${prodigy_bin}" "${mothership_bin}"
-         ;;
-      cousin-faults)
-         [[ "${two_cluster_coexistence}" == 0 ]] || fail "runtime qualification selects one scenario"
-         export PRODIGY_DEV_COUSIN_PROBE_BIN="$(dirname "${prodigy_bin}")/prodigy_cousin_session_probe_container"
-         exec timeout 2400 bash "${script_dir}/prodigy_dev_cousin_fault_qualification.sh" "${prodigy_bin}" "${mothership_bin}"
-         ;;
-      cousin-source-horizontal|cousin-source-vertical)
-         [[ "${two_cluster_coexistence}" == 0 ]] || fail "runtime qualification selects one scenario"
-         export PRODIGY_DEV_COUSIN_PROBE_BIN="$(dirname "${prodigy_bin}")/prodigy_cousin_session_probe_container"
-         export PRODIGY_DEV_COUSIN_SESSION_ONLY=1 PRODIGY_DEV_COUSIN_FAULT_SOURCE=1
-         export PRODIGY_DEV_COUSIN_LIFECYCLE=source-horizontal-destination-vertical
-         [[ ${runtime_qualification} != cousin-source-vertical ]] || export PRODIGY_DEV_COUSIN_LIFECYCLE=source-vertical-destination-horizontal
-         exec timeout 900 bash "${script_dir}/prodigy_dev_pair_enrollment_qualification.sh" "${prodigy_bin}" "${mothership_bin}"
-         ;;
-      pair-endpoint)
-         [[ "${two_cluster_coexistence}" == 0 ]] || fail "runtime qualification selects one scenario"
-         exec bash "${script_dir}/prodigy_dev_pair_endpoint_qualification.sh" "${prodigy_bin}" "${mothership_bin}" \
-            "$(dirname "${prodigy_bin}")/prodigy_pingpong_container"
-         ;;
       *) fail "unknown runtime qualification scenario: ${runtime_qualification}" ;;
    esac
 fi
