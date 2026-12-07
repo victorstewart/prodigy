@@ -4048,8 +4048,7 @@ public:
   bool loadGlobalSingleWriterGroup(uint128_t groupUUID, MothershipGlobalSingleWriterGroup& state, String* failure) {
     state = {};
     String key, bytes, reason;
-    // raw-bytes-format: persisted registry key; existing records are keyed by these raw bytes.
-    key.snprintf<"global-single-writer/group/{}"_ctv>(groupUUID);
+    key.snprintf<"global-single-writer/group/{itoh}"_ctv>(groupUUID);
     bool legacy = false;
     if (!db.read(applicationPlacementsColumnFamily,key,bytes,&reason)) {
       if (reason != "record not found"_ctv) { if (failure) *failure=reason; return false; }
@@ -4174,7 +4173,7 @@ public:
     auto next = state;
     next.revision = expectedRevision + 1;
     String payload, bytes, key;
-    key.snprintf<"global-single-writer/group/{}"_ctv>(next.group.membershipUUID);
+    key.snprintf<"global-single-writer/group/{itoh}"_ctv>(next.group.membershipUUID);
     if (!mothershipGlobalSingleWriterGroupValid(next) || !BitseryEngine::serialize(payload,next)) return false;
     bytes.assign(globalSingleWriterGroupHeader); bytes.append(payload);
     if (!db.write(applicationPlacementsColumnFamily,key,bytes,failure)) return false;
@@ -4195,8 +4194,7 @@ public:
         })) return false;
     String key, bytes, prior, reason;
     // Retain the existing grant key so migration cannot reprovision an identity.
-    // raw-bytes-format: persisted registry key; existing records are keyed by these raw bytes.
-    key.snprintf<"truth/grant/{}/{}"_ctv>(grant.membershipUUID,uint32_t(grant.memberID));
+    key.snprintf<"truth/grant/{itoh}/{itoa}"_ctv>(grant.membershipUUID,uint32_t(grant.memberID));
     auto copy = grant;
     if (!BitseryEngine::serialize(bytes,copy)) return false;
     if (db.read(applicationPlacementsColumnFamily,key,prior,&reason)) {

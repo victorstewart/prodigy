@@ -9165,8 +9165,7 @@ public:
         tag.assign(prefix);
         tag.append("/credential/"_ctv);
         String indexText = {};
-        // raw-bytes-format: canonical election-frontier tag bytes; changing them changes the frontier digest compared across masters.
-        indexText.snprintf<"{}"_ctv>(credentialIndex);
+        indexText.snprintf<"{itoa}"_ctv>(credentialIndex);
         tag.append(indexText);
         tag.append("/metadata"_ctv);
         appendCanonicalElectionFrontierMap(encoded, tag.c_str(), bundle.apiCredentials[credentialIndex].metadata,
@@ -9204,8 +9203,7 @@ public:
       String prefix = {};
       prefix.assign("stateful-authority/"_ctv);
       String indexText = {};
-      // raw-bytes-format: canonical election-frontier tag bytes; changing them changes the frontier digest compared across masters.
-      indexText.snprintf<"{}"_ctv>(index);
+      indexText.snprintf<"{itoa}"_ctv>(index);
       prefix.append(indexText);
       appendApplicationCapabilities(prefix.c_str(), transition.runtimeState.statefulServingAuthorities[index].targetConfig);
     }
@@ -9214,8 +9212,7 @@ public:
       String prefix = {};
       prefix.assign("serving/"_ctv);
       String indexText = {};
-      // raw-bytes-format: canonical election-frontier tag bytes; changing them changes the frontier digest compared across masters.
-      indexText.snprintf<"{}"_ctv>(index);
+      indexText.snprintf<"{itoa}"_ctv>(index);
       prefix.append(indexText);
       appendContainerPlanMaps(prefix.c_str(), transition.servingRuntimeStates[index].plan);
     }
@@ -9224,8 +9221,7 @@ public:
       String prefix = {};
       prefix.assign("stateless-admission/"_ctv);
       String indexText = {};
-      // raw-bytes-format: canonical election-frontier tag bytes; changing them changes the frontier digest compared across masters.
-      indexText.snprintf<"{}"_ctv>(index);
+      indexText.snprintf<"{itoa}"_ctv>(index);
       prefix.append(indexText);
       appendApplicationCapabilities(prefix.c_str(), transition.statelessAdmissionPlans[index].config);
     }

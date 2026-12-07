@@ -5,9 +5,10 @@ Integers must not reach a raw `{}` format placeholder.
 
 Basics' compile-time `String::snprintf` copies the bytes of an integer passed
 to `{}` verbatim, so `"errno={}"` renders as `errno=\\x02\\0\\0\\0`. Text that
-people or other programs read must use `{itoa}`. A call that deliberately
-builds binary key or digest bytes must say so with a `raw-bytes-format:`
-comment on the call line or the line before it.
+people or other programs read must use `{itoa}`, and 128-bit identities
+`{itoh}`. Keys and digest inputs are text too: raw integer bytes can contain
+NUL, which truncates any tag later read back through `c_str()`, and they
+silently change meaning when a field's width changes.
 """
 
 from pathlib import Path
@@ -18,7 +19,6 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 SCANNED_DIRECTORIES = ("prodigy", "switchboard")
 EXCLUDED_PARTS = ("/dev/tests/", "/.run/")
-RAW_BYTES_MARKER = "raw-bytes-format:"
 
 CALL = re.compile(r'(?:snprintf|snprintf_add|append_snprintf)<"((?:[^"\\]|\\.)*)"_ctv>\(')
 TOKEN = re.compile(r'\{itoa\}|\{itoh\}|\{dtoa:\d+\}|\{\}')
@@ -32,7 +32,7 @@ INTEGRAL_ARGUMENT = re.compile(
     r'|[-+]?\d+[uUlL]*'
     r'|.*\.size\(\)'
     r'|(?:[\w.\->]+(?:\.|->))?(?:exitCode|signal|argc|ifidx)'
-    r'|(?:[\w.\->]+(?:\.|->))?\w*(?:Errno|Bytes|Count|Index|index|Code|Pid|pid)'
+    r'|(?:[\w.\->]+(?:\.|->))?\w*(?:Errno|Bytes|Count|Index|index|Code|Pid|pid|Generation|generation)'
     r'|.*\s[-+*/%]\s*\d+'
     r')$')
 
@@ -76,7 +76,6 @@ def split_arguments(text, start):
 
 
 def raw_integer_format_findings(text, label="<text>"):
-    lines = text.split("\n")
     findings = []
     for match in CALL.finditer(text):
         tokens = TOKEN.findall(match.group(1))
@@ -84,11 +83,6 @@ def raw_integer_format_findings(text, label="<text>"):
         if arguments is None or len(arguments) != len(tokens):
             continue
         line_number = text.count("\n", 0, match.start()) + 1
-        context = lines[line_number - 1]
-        if line_number > 1:
-            context = lines[line_number - 2] + "\n" + context
-        if RAW_BYTES_MARKER in context:
-            continue
         for token, argument in zip(tokens, arguments):
             if token == "{}" and not argument.startswith("String(") and INTEGRAL_ARGUMENT.match(argument):
                 findings.append(f"{label}:{line_number}: '{{}}' formats integral argument '{argument}' as raw bytes; use {{itoa}}")
@@ -122,9 +116,16 @@ class SnprintfIntegerFormatContract(unittest.TestCase):
         for sample in (
             'failure.snprintf<"open failed errno={itoa}({})"_ctv>(errno, String(strerror(errno)));',
             'failure.snprintf<"path {} missing"_ctv>(path);',
-            '// raw-bytes-format: persisted binary key\nkey.snprintf<"grant/{}"_ctv>(uint32_t(memberID));',
         ):
             self.assertEqual(raw_integer_format_findings(sample), [], sample)
+
+    def test_scanner_rejects_raw_key_and_digest_placeholders(self):
+        for sample in (
+            '// binary key\nkey.snprintf<"truth/grant/{}/{}"_ctv>(grant.membershipUUID, uint32_t(grant.memberID));',
+            'counters.snprintf<"{}:{}"_ctv>(before.sourceConnections, before.generation);',
+            'indexText.snprintf<"{}"_ctv>(credentialIndex);',
+        ):
+            self.assertTrue(raw_integer_format_findings(sample), sample)
 
     def test_sources_never_format_integers_as_raw_bytes(self):
         findings = []

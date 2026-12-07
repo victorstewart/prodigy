@@ -921,6 +921,19 @@ static void testTruthRegistry(TestSuite& suite, const String& directory)
     suite.expect(!reopened.admitApplicationPlacement(10, group.localClusterUUID, group.expectedCommittedConfigSHA256,
         placement, resumed, &failure), "Truth global group fences legacy singleton");
   }
+  {
+    // Registry keys are text: hex group identity and decimal member, never
+    // the raw integer bytes the `{}` placeholder would copy.
+    TidesDB database(path);
+    String groupKey = {}, grantKey = {}, bytes = {}, reason = {};
+    groupKey.snprintf<"global-single-writer/group/{itoh}"_ctv>(group.membershipUUID);
+    grantKey.snprintf<"truth/grant/{itoh}/{itoa}"_ctv>(grant.membershipUUID, uint32_t(grant.memberID));
+    bool textKeys = database.read("application_placements"_ctv, groupKey, bytes, &reason) &&
+        database.read("application_placements"_ctv, grantKey, bytes, &reason);
+    for (uint64_t i = 0; i < groupKey.size(); ++i) textKeys = textKeys && groupKey.data()[i] >= 0x20 && groupKey.data()[i] < 0x7f;
+    for (uint64_t i = 0; i < grantKey.size(); ++i) textKeys = textKeys && grantKey.data()[i] >= 0x20 && grantKey.data()[i] < 0x7f;
+    suite.expect(textKeys, "Truth group and grant registry keys are printable hex and decimal text");
+  }
   path.snprintf<"{}/truth-legacy"_ctv>(directory);
   MothershipClusterRegistry legacy(path);
   MothershipApplicationPlacement placement;

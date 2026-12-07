@@ -43771,6 +43771,27 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     Brain::appendCanonicalElectionFrontierMaps(rightServingMaps, rightServing);
     suite.expect(leftServingMaps.equals(rightServingMaps),
                  "authority_election_frontier_canonicalizes_nested_serving_plan_hash_maps_and_capability_metadata_hashes");
+    {
+      // Index tags are read back through c_str(); raw integer bytes start with
+      // NUL-truncated garbage, so every nested tag must spell its index.
+      const auto frontierContains = [&](const char *needle) {
+        std::string_view haystack(reinterpret_cast<const char *>(leftServingMaps.data()), size_t(leftServingMaps.size()));
+        return haystack.find(needle) != std::string_view::npos;
+      };
+      suite.expect(frontierContains("serving/0/subscriptions") && frontierContains("serving/0/advertisement-pairings") &&
+                   frontierContains("serving/0/credential/0/metadata") && frontierContains("serving/0/capabilities") &&
+                   frontierContains("stateful-authority/0/capabilities") && frontierContains("stateless-admission/0/capabilities"),
+                   "authority_election_frontier_tags_spell_decimal_indices");
+      ProdigyMasterAuthorityStateTransition twoServing = leftServing;
+      twoServing.servingRuntimeStates.push_back(twoServing.servingRuntimeStates[0]);
+      twoServing.servingRuntimeStates[1].plan.credentialBundle.apiCredentials.resize(2);
+      String twoServingMaps = {};
+      Brain::appendCanonicalElectionFrontierMaps(twoServingMaps, twoServing);
+      std::string_view twoView(reinterpret_cast<const char *>(twoServingMaps.data()), size_t(twoServingMaps.size()));
+      suite.expect(twoView.find("serving/1/subscriptions") != std::string_view::npos &&
+                   twoView.find("serving/1/credential/1/metadata") != std::string_view::npos,
+                   "authority_election_frontier_distinguishes_second_serving_plan_and_credential");
+    }
     auto canonicalElectionEncoding = [](ProdigyMasterAuthorityStateTransition transition) {
       ProdigyMasterAuthorityStateTransition canonicalMaps = transition;
       Brain::clearElectionFrontierMaps(transition);

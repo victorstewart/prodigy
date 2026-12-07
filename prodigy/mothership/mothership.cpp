@@ -17760,11 +17760,9 @@ REMOTE_RUNTIME
     String encoded = {}; auto immutableIntent = record.intent;
     BitseryEngine::serialize(encoded, immutableIntent); evidence.push_back(encoded);
     String beforeCounters = {}, afterCounters = {};
-    // raw-bytes-format: fixed-width counter bytes inside a hashed receipt, not text.
-    beforeCounters.snprintf<"{}:{}:{}:{}:{}"_ctv>(before.sourceConnections, before.targetConnections,
+    beforeCounters.snprintf<"{itoa}:{itoa}:{itoa}:{itoa}:{itoa}"_ctv>(before.sourceConnections, before.targetConnections,
         before.sourceRequestBytes, before.targetRequestBytes, before.generation);
-    // raw-bytes-format: fixed-width counter bytes inside a hashed receipt, not text.
-    afterCounters.snprintf<"{}:{}:{}:{}:{}"_ctv>(after.sourceConnections, after.targetConnections,
+    afterCounters.snprintf<"{itoa}:{itoa}:{itoa}:{itoa}:{itoa}"_ctv>(after.sourceConnections, after.targetConnections,
         after.sourceRequestBytes, after.targetRequestBytes, after.generation);
     evidence.push_back(beforeCounters); evidence.push_back(afterCounters);
     encoded.clear(); BitseryEngine::serialize(encoded, evidence);
