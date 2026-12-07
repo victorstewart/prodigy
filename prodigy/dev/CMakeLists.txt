@@ -811,6 +811,7 @@ add_executable(prodigy_mothership_host_runtime_unit ${CMAKE_CURRENT_SOURCE_DIR}/
 add_executable(prodigy_remote_bootstrap_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_remote_bootstrap_unit.cpp)
 add_executable(prodigy_remote_bootstrap_smoke ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_remote_bootstrap_smoke.cpp)
 add_executable(prodigy_mothership_cluster_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_cluster_registry_unit.cpp)
+add_executable(prodigy_mothership_registry_store_format_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_registry_store_format_unit.cpp)
 add_executable(prodigy_mothership_file_limits_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_file_limits_unit.cpp)
 target_include_directories(prodigy_mothership_file_limits_unit PRIVATE "${PRODIGY_ROOT}")
 depos_link(prodigy_mothership_file_limits_unit PRIVATE tidesdb::tidesdb)
@@ -946,6 +947,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_remote_bootstrap_unit
    prodigy_remote_bootstrap_smoke
    prodigy_mothership_cluster_registry_unit
+   prodigy_mothership_registry_store_format_unit
    prodigy_mothership_cluster_report_unit
    prodigy_mothership_restart_persistence_unit
    prodigy_retained_container_recovery_unit
@@ -1275,6 +1277,7 @@ target_compile_options(prodigy_remote_bootstrap_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_host_runtime_unit PUBLIC -O2)
 target_compile_options(prodigy_remote_bootstrap_smoke PUBLIC -O2)
 target_compile_options(prodigy_mothership_cluster_registry_unit PUBLIC -O2)
+target_compile_options(prodigy_mothership_registry_store_format_unit PRIVATE -O2 -UNDEBUG)
 target_compile_options(prodigy_mothership_cluster_report_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_restart_persistence_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_tidesdb_migration_unit PRIVATE -UNDEBUG)
@@ -2897,6 +2900,12 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_mothership_cluster_registry_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_cluster_registry_unit
    )
+
+   add_test(
+      NAME prodigy_mothership_registry_store_format_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_registry_store_format_unit
+   )
+   set_tests_properties(prodigy_mothership_registry_store_format_unit PROPERTIES TIMEOUT 600)
 
    add_test(
       NAME prodigy_mothership_file_limits_unit

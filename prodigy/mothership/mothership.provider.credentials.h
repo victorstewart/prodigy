@@ -10,6 +10,7 @@
 #include <services/time.h>
 #include <types/types.containers.h>
 #include <databases/embedded/tidesdb.h>
+#include <prodigy/mothership/mothership.tidesdb.inline.store.h>
 #include <prodigy/runtime.environment.h>
 #include <prodigy/command.capture.h>
 #include <prodigy/mothership/mothership.provider.credential.types.h>
@@ -17,7 +18,9 @@
 class MothershipProviderCredentialRegistry {
 private:
 
-  TidesDB db;
+  // Credentials (for example service-account JSON) exceed the value-log
+  // threshold, so this per-command store keeps values inline as well.
+  MothershipInlineTidesDB db;
 
   constexpr static auto credentialsColumnFamily = "provider_credentials"_ctv;
 
@@ -573,8 +576,18 @@ public:
           String resolved;
           resolveDefaultDBPath(resolved);
           return resolved;
-        }())
+        }(), TidesDB::Durability::inherit, {MothershipInlineTidesDBStore::text(credentialsColumnFamily)})
   {
+  }
+
+  bool prepareStore(MothershipInlineTidesDBReport& report, bool forceRewrite, String *failure = nullptr)
+  {
+    return db.prepare(failure, forceRewrite, &report);
+  }
+
+  const String& path(void) const
+  {
+    return db.path();
   }
 
   static bool resolveCredentialMaterial(

@@ -1,0 +1,400 @@
+// Mothership opens its TidesDB control stores once per command.  These tests
+// prove the stores no longer gain a value-log segment per open (which locked a
+// production registry out at TidesDB's 4096-segment cap) and that existing
+// separated stores, including one already at the cap, are repaired exactly.
+#include <prodigy/mothership/mothership.cluster.registry.h>
+#include <prodigy/mothership/mothership.provider.credentials.h>
+#include <services/debug.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+struct TestSuite {
+  int failed = 0;
+  void expect(bool condition, const char *name)
+  {
+    std::fprintf(condition ? stdout : stderr, "%s: %s\n", condition ? "PASS" : "FAIL", name);
+    if (!condition) failed += 1;
+  }
+};
+
+using Records = std::map<std::string, std::map<std::string, std::string>>;
+
+uint64_t segments(const std::string& path)
+{
+  std::vector<MothershipInlineTidesDBStore::Segment> list;
+  std::string why;
+  return MothershipInlineTidesDBStore::listSegments(path, list, why) ? MothershipInlineTidesDBStore::occupiedSegmentCount(list) : UINT64_MAX;
+}
+
+int openRaw(const std::string& path, tidesdb_t **db)
+{
+  return MothershipInlineTidesDBStore::openStore(path, false, db);
+}
+
+bool put(tidesdb_t *db, const char *family, const std::string& key, const std::string& value)
+{
+  tidesdb_column_family_t *cf = tidesdb_get_column_family(db, family);
+  if (cf == nullptr)
+  {
+    tidesdb_column_family_config_t config = tidesdb_default_column_family_config();
+    if (tidesdb_create_column_family(db, family, &config) != TDB_SUCCESS) return false;
+    cf = tidesdb_get_column_family(db, family);
+  }
+  tidesdb_txn_t *txn = nullptr;
+  if (cf == nullptr || tidesdb_txn_begin(db, &txn) != TDB_SUCCESS) return false;
+  int rc = tidesdb_txn_put(txn, cf, reinterpret_cast<const uint8_t *>(key.data()), key.size(),
+                           reinterpret_cast<const uint8_t *>(value.data()), value.size(), 0);
+  rc = rc == TDB_SUCCESS ? tidesdb_txn_commit(txn) : rc;
+  tidesdb_txn_free(txn);
+  return rc == TDB_SUCCESS;
+}
+
+bool erase(tidesdb_t *db, const char *family, const std::string& key)
+{
+  tidesdb_column_family_t *cf = tidesdb_get_column_family(db, family);
+  tidesdb_txn_t *txn = nullptr;
+  if (cf == nullptr || tidesdb_txn_begin(db, &txn) != TDB_SUCCESS) return false;
+  int rc = tidesdb_txn_delete(txn, cf, reinterpret_cast<const uint8_t *>(key.data()), key.size());
+  rc = rc == TDB_SUCCESS ? tidesdb_txn_commit(txn) : rc;
+  tidesdb_txn_free(txn);
+  return rc == TDB_SUCCESS;
+}
+
+bool snapshot(const std::string& path, Records& records, bool *allInline = nullptr)
+{
+  records.clear();
+  tidesdb_t *db = nullptr;
+  if (openRaw(path, &db) != TDB_SUCCESS) return false;
+  std::vector<std::string> families;
+  std::string why;
+  bool ok = MothershipInlineTidesDBStore::listFamilies(db, families, why);
+  if (allInline) *allInline = true;
+  for (const std::string& family : families)
+  {
+    tidesdb_column_family_t *cf = tidesdb_get_column_family(db, family.c_str());
+    bool keepsInline = false;
+    if (allInline && (MothershipInlineTidesDBStore::familyInline(cf, keepsInline) != TDB_SUCCESS || !keepsInline)) *allInline = false;
+    tidesdb_txn_t *txn = nullptr;
+    tidesdb_iter_t *iter = nullptr;
+    auto& out = records[family];
+    if (!ok || tidesdb_txn_begin(db, &txn) != TDB_SUCCESS || tidesdb_iter_new(txn, cf, &iter) != TDB_SUCCESS) { ok = false; break; }
+    (void)tidesdb_iter_seek_to_first(iter);
+    while (tidesdb_iter_valid(iter))
+    {
+      uint8_t *key = nullptr, *value = nullptr;
+      size_t keySize = 0, valueSize = 0;
+      if (tidesdb_iter_key_value(iter, &key, &keySize, &value, &valueSize) != TDB_SUCCESS) { ok = false; break; }
+      out[std::string(reinterpret_cast<char *>(key), keySize)] = std::string(reinterpret_cast<char *>(value), valueSize);
+      tidesdb_free(key);
+      tidesdb_free(value);
+      if (tidesdb_iter_next(iter) != TDB_SUCCESS) break;
+    }
+    tidesdb_iter_free(iter);
+    (void)tidesdb_txn_rollback(txn);
+    tidesdb_txn_free(txn);
+  }
+  (void)tidesdb_close(db);
+  return ok;
+}
+
+std::string filled(size_t size, uint64_t seed)
+{
+  std::string value(size, '\0');
+  uint64_t state = seed * 0x9e3779b97f4a7c15ull + 1;
+  for (char& byte : value) { state ^= state << 13; state ^= state >> 7; state ^= state << 17; byte = char('a' + state % 26); }
+  return value;
+}
+
+std::vector<std::string> backups(const std::string& path)
+{
+  std::vector<std::string> found;
+  const std::filesystem::path store(path);
+  const std::string prefix = store.filename().string() + ".pre-inline-";
+  for (const auto& entry : std::filesystem::directory_iterator(store.parent_path()))
+    if (entry.path().filename().string().rfind(prefix, 0) == 0) found.push_back(entry.path().string());
+  return found;
+}
+
+// One Mothership-style command against a legacy (value-separating) store:
+// open, overwrite a hot 8 KiB record, add one more 2 KiB record, close.
+bool legacyCycle(const std::string& path, uint32_t cycle)
+{
+  tidesdb_t *db = nullptr;
+  if (openRaw(path, &db) != TDB_SUCCESS) return false;
+  bool ok = put(db, "clusters", "hot", filled(8192, cycle)) &&
+      put(db, "clusters_by_uuid", "k" + std::to_string(cycle), filled(2048, 100000 + cycle)) &&
+      put(db, "legacy_undeclared", "small" + std::to_string(cycle % 7), filled(64, cycle));
+  if (cycle == 0) ok = ok && put(db, "clusters", "pinned", filled(8192, 424242)) && put(db, "clusters", "tiny", "x");
+  if (cycle > 0 && cycle % 10 == 0) ok = ok && erase(db, "clusters_by_uuid", "k" + std::to_string(cycle - 5));
+  (void)tidesdb_close(db);
+  return ok;
+}
+
+MothershipProdigyCluster largeCluster(uint32_t cycle)
+{
+  MothershipProdigyCluster cluster = {};
+  cluster.name = "store-format"_ctv;
+  cluster.deploymentMode = MothershipClusterDeploymentMode::local;
+  cluster.controls.push_back(MothershipProdigyClusterControl {
+      .kind = MothershipClusterControlKind::unixSocket,
+      .path = "/tmp/prodigy-store-format.sock"_ctv});
+  MothershipProdigyClusterMachineSchema schema = {};
+  schema.schema = "local-dev"_ctv;
+  schema.kind = MachineConfig::MachineKind::bareMetal;
+  cluster.machineSchemas.push_back(schema);
+  cluster.bgp.specified = true;
+  cluster.desiredEnvironment = ProdigyEnvironmentKind::dev;
+  cluster.lastRefreshMs = cycle;
+  // A refresh failure is persisted verbatim on status reports; 8 KiB makes the
+  // record several times the 1 KiB value-separation threshold.
+  const std::string failure = filled(8192, cycle);
+  cluster.lastRefreshFailure.assign(failure.c_str());
+  return cluster;
+}
+
+void testRegistryManyOpensStayBounded(TestSuite& suite, const std::string& root, uint32_t cycles)
+{
+  const std::string path = root + "/clusters";
+  String dbPath; dbPath.assign(path.c_str());
+  bool created = false, bounded = true, persisted = true;
+  uint64_t worst = 0;
+  String failure;
+  for (uint32_t cycle = 0; cycle < cycles; ++cycle)
+  {
+    // One command: a fresh registry object opens, persists, and closes the store.
+    MothershipClusterRegistry registry(dbPath);
+    MothershipProdigyCluster cluster = largeCluster(cycle);
+    if (!created)
+    {
+      created = registry.createCluster(cluster, nullptr, &failure);
+      persisted = persisted && created;
+    }
+    else
+    {
+      MothershipProdigyCluster stored = {};
+      persisted = persisted && registry.getCluster(cluster.name, stored, &failure);
+      stored.lastRefreshMs = cluster.lastRefreshMs;
+      stored.lastRefreshFailure = cluster.lastRefreshFailure;
+      persisted = persisted && registry.upsertCluster(stored, nullptr, &failure);
+    }
+    if (!persisted) { std::fprintf(stderr, "cycle %u: %s\n", cycle, failure.c_str()); break; }
+    if ((cycle + 1) % 50 == 0 || cycle + 1 == cycles)
+    {
+      const uint64_t count = segments(path);
+      worst = std::max(worst, count);
+      if (count > 2) { bounded = false; std::fprintf(stderr, "cycle %u: %llu value-log segments\n", cycle, (unsigned long long)count); break; }
+    }
+  }
+  suite.expect(persisted, "registry persists an 8 KiB cluster record on every simulated command");
+  suite.expect(bounded && worst <= 2, "registry value-log segment count stays bounded across many opens");
+
+  MothershipProdigyCluster stored = {};
+  {
+    MothershipClusterRegistry registry(dbPath);
+    const std::string expected = filled(8192, cycles - 1);
+    suite.expect(registry.getCluster("store-format"_ctv, stored, &failure) &&
+                     std::string(stored.lastRefreshFailure.c_str(), stored.lastRefreshFailure.size()) == expected,
+                 "registry still opens and returns the last record");
+  }
+  Records records;
+  bool allInline = false;
+  suite.expect(snapshot(path, records, &allInline) && allInline &&
+                   records.size() == MothershipClusterRegistry::registryColumnFamilies().size(),
+               "every registry column family is created inline");
+}
+
+void testProviderCredentialsStayBounded(TestSuite& suite, const std::string& root)
+{
+  const std::string path = root + "/provider_credentials";
+  String dbPath; dbPath.assign(path.c_str());
+  bool ok = true;
+  String failure;
+  for (uint32_t cycle = 0; cycle < 120 && ok; ++cycle)
+  {
+    MothershipProviderCredentialRegistry registry(dbPath);
+    MothershipProviderCredential credential = {};
+    credential.name = "gcp-service-account"_ctv;
+    credential.provider = MothershipClusterProvider::aws;
+    const std::string material = filled(4096, cycle);
+    credential.material.assign(material.c_str());
+    ok = registry.upsertCredential(credential, nullptr, &failure);
+    if (!ok) std::fprintf(stderr, "credential cycle %u: %s\n", cycle, failure.c_str());
+  }
+  suite.expect(ok && segments(path) <= 2, "provider credential store stays bounded across many opens");
+}
+
+void testLegacyStoreRewrite(TestSuite& suite, const std::string& root)
+{
+  const std::string path = root + "/legacy";
+  bool built = true;
+  for (uint32_t cycle = 0; cycle < 300 && built; ++cycle) built = legacyCycle(path, cycle);
+  const uint64_t before = segments(path);
+  Records expected;
+  suite.expect(built && before >= 250 && snapshot(path, expected), "legacy separated store accumulates one segment per open");
+
+  String dbPath; dbPath.assign(path.c_str());
+  std::vector<std::string> declared = MothershipClusterRegistry::registryColumnFamilies();
+  MothershipInlineTidesDBReport report = {};
+  String failure;
+  {
+    MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, declared);
+    const bool prepared = db.prepare(&failure, false, &report);
+    if (!prepared) std::fprintf(stderr, "rewrite: %s\n", failure.c_str());
+    String pinned;
+    suite.expect(prepared && report.rewritten && !report.mergedAtCap, "legacy store with value-log history is rewritten");
+    suite.expect(db.read("clusters"_ctv, "pinned"_ctv, pinned, &failure) &&
+                     std::string(pinned.c_str(), pinned.size()) == filled(8192, 424242),
+                 "record written by the first open survives the rewrite");
+  }
+  Records actual;
+  bool allInline = false;
+  suite.expect(snapshot(path, actual, &allInline), "rewritten store opens");
+  // The rewrite adds the declared families, empty; every legacy family keeps its exact records.
+  bool identical = true;
+  for (const auto& [family, rows] : expected) identical = identical && actual.count(family) && actual[family] == rows;
+  for (const auto& [family, rows] : actual) identical = identical && (expected.count(family) || rows.empty());
+  suite.expect(identical && actual.count("legacy_undeclared") && expected["clusters_by_uuid"].size() > 250,
+               "every family and record is identical after the rewrite");
+  suite.expect(allInline, "every rewritten family keeps values inline");
+  suite.expect(segments(path) <= 2 && report.segmentsAfter <= 2, "rewritten store has a bounded value log");
+  const std::vector<std::string> kept = backups(path);
+  Records backup;
+  suite.expect(kept.size() == 1 && segments(kept[0]) == before && snapshot(kept[0], backup) && backup == expected,
+               "old store is kept intact as a timestamped backup");
+
+  bool bounded = true;
+  for (uint32_t cycle = 0; cycle < 200 && bounded; ++cycle)
+  {
+    MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, declared);
+    bounded = db.write("clusters"_ctv, "hot"_ctv, String(filled(8192, cycle + 7).c_str()), &failure);
+  }
+  suite.expect(bounded && segments(path) <= 2 && backups(path).size() == 1, "repaired store stays bounded and is not rewritten again");
+}
+
+void testSmallLegacyStoreConvertedInPlace(TestSuite& suite, const std::string& root)
+{
+  const std::string path = root + "/small-legacy";
+  bool built = true;
+  for (uint32_t cycle = 0; cycle < 5 && built; ++cycle) built = legacyCycle(path, cycle);
+  const uint64_t before = segments(path);
+  Records expected;
+  suite.expect(built && before >= 4 && before <= mothershipInlineTidesDBRewriteSegmentThreshold && snapshot(path, expected),
+               "small legacy store has a few separated segments");
+  String dbPath; dbPath.assign(path.c_str());
+  std::vector<std::string> declared = MothershipClusterRegistry::registryColumnFamilies();
+  MothershipInlineTidesDBReport report = {};
+  String failure;
+  bool ok = true;
+  {
+    MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, declared);
+    ok = db.prepare(&failure, false, &report);
+  }
+  Records actual;
+  bool allInline = false;
+  suite.expect(ok && !report.rewritten && report.familiesConverted == 3 && backups(path).empty() &&
+                   snapshot(path, actual, &allInline) && allInline,
+               "small legacy store is switched to inline in place without a rewrite");
+  bool identical = true;
+  for (const auto& [family, rows] : expected) identical = identical && actual[family] == rows;
+  suite.expect(identical, "in-place conversion preserves every record");
+  for (uint32_t cycle = 0; cycle < 150 && ok; ++cycle)
+  {
+    MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, declared);
+    ok = db.write("clusters"_ctv, "hot"_ctv, String(filled(8192, cycle + 11).c_str()), &failure);
+  }
+  suite.expect(ok && segments(path) <= before + 1, "converted store stops gaining a segment per open");
+}
+
+// Reproduces the production lockout: a store whose sealed segments fill every
+// slot cannot be opened by TidesDB at all.  Older segments are padded with
+// copies of the newest one (identical ids and bytes) to reach the cap quickly.
+void testStoreAtSegmentCapRepaired(TestSuite& suite, const std::string& root)
+{
+  const std::string path = root + "/at-cap";
+  bool built = true;
+  for (uint32_t cycle = 0; cycle < 40 && built; ++cycle) built = legacyCycle(path, cycle);
+  Records expected;
+  built = built && snapshot(path, expected);
+  std::vector<MothershipInlineTidesDBStore::Segment> list;
+  std::string why;
+  built = built && MothershipInlineTidesDBStore::listSegments(path, list, why);
+  // Drop the empty active segment the last open left behind.
+  for (const auto& segment : list) if (segment.size <= 8) std::filesystem::remove(path + "/" + segment.name);
+  built = built && MothershipInlineTidesDBStore::listSegments(path, list, why) && !list.empty();
+  const MothershipInlineTidesDBStore::Segment newest = built ? list.back() : MothershipInlineTidesDBStore::Segment {};
+  for (uint64_t number = newest.number + 1; built && segments(path) < mothershipTidesDBValueLogSegmentCap; ++number)
+  {
+    char name[64];
+    std::snprintf(name, sizeof(name), "%012llu.vlog", (unsigned long long)number);
+    std::error_code error;
+    built = std::filesystem::copy_file(path + "/" + newest.name, path + "/" + name, error);
+  }
+  tidesdb_t *db = nullptr;
+  const int lockedOut = built ? openRaw(path, &db) : TDB_SUCCESS;
+  if (db) (void)tidesdb_close(db);
+  suite.expect(built && segments(path) == mothershipTidesDBValueLogSegmentCap && lockedOut != TDB_SUCCESS,
+               "store at the 4096-segment cap cannot be opened by TidesDB");
+
+  String dbPath; dbPath.assign(path.c_str());
+  MothershipInlineTidesDBReport report = {};
+  String failure;
+  bool prepared = false;
+  {
+    MothershipInlineTidesDB store(dbPath, TidesDB::Durability::full, MothershipClusterRegistry::registryColumnFamilies());
+    prepared = store.prepare(&failure, false, &report);
+    if (!prepared) std::fprintf(stderr, "at cap: %s\n", failure.c_str());
+  }
+  Records actual;
+  bool allInline = false;
+  suite.expect(prepared && report.rewritten && report.mergedAtCap && snapshot(path, actual, &allInline) && allInline,
+               "locked-out store is repaired automatically on the next open");
+  bool identical = true;
+  for (const auto& [family, rows] : expected) identical = identical && actual[family] == rows;
+  suite.expect(identical && segments(path) <= 2, "locked-out store keeps every record and a bounded value log");
+  const std::vector<std::string> kept = backups(path);
+  suite.expect(kept.size() == 1 && segments(kept[0]) == mothershipTidesDBValueLogSegmentCap, "locked-out store is kept byte-for-byte as a backup");
+}
+
+void testUndeclaredFamilyRefused(TestSuite& suite, const std::string& root)
+{
+  String dbPath; dbPath.assign((root + "/undeclared").c_str());
+  MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, {"declared"});
+  String failure;
+  suite.expect(db.write("declared"_ctv, "k"_ctv, "v"_ctv, &failure), "declared family is writable");
+  suite.expect(!db.write("other"_ctv, "k"_ctv, "v"_ctv, &failure) && std::strstr(failure.c_str(), "not declared") != nullptr,
+               "undeclared family is refused instead of being created with value separation");
+}
+
+} // namespace
+
+int main(void)
+{
+  TestSuite suite;
+  (void)tidesdb_raise_open_file_limit(16'384);
+  char scratch[] = "/tmp/prodigy-registry-store-format-XXXXXX";
+  if (mkdtemp(scratch) == nullptr) return EXIT_FAILURE;
+  const std::string root = scratch;
+  uint32_t cycles = 400;
+  if (const char *override = std::getenv("PRODIGY_REGISTRY_STORE_FORMAT_CYCLES")) cycles = uint32_t(std::strtoul(override, nullptr, 10));
+
+  testRegistryManyOpensStayBounded(suite, root, cycles);
+  testProviderCredentialsStayBounded(suite, root);
+  testUndeclaredFamilyRefused(suite, root);
+  testSmallLegacyStoreConvertedInPlace(suite, root);
+  testLegacyStoreRewrite(suite, root);
+  testStoreAtSegmentCapRepaired(suite, root);
+
+  std::error_code ignored;
+  std::filesystem::remove_all(root, ignored);
+  std::fprintf(stdout, "%s\n", suite.failed == 0 ? "ALL PASS" : "FAILURES");
+  return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}

@@ -11,6 +11,7 @@
 #include <networking/includes.h>
 #include <types/types.containers.h>
 #include <databases/embedded/tidesdb.h>
+#include <prodigy/mothership/mothership.tidesdb.inline.store.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <prodigy/cousin.route.h>
 #include <prodigy/cluster.pair.authority.h>
@@ -1499,7 +1500,8 @@ static inline bool mothershipTruthRetirementInventoryDigest(const MothershipProd
 class MothershipClusterRegistry {
 private:
 
-  TidesDB db;
+  // Every family keeps values inline: see mothership.tidesdb.inline.store.h.
+  MothershipInlineTidesDB db;
   // The Vault owns clear pair BGP material.  Public TidesDB records remain
   // authority descriptors containing its SHA-256 reference only.
   MothershipPairPrivateBGPVault privateBGPVault;
@@ -4309,8 +4311,53 @@ public:
           String resolved;
           resolveDefaultDBPath(resolved);
           return resolved;
-        }(), TidesDB::Durability::full)
+        }(), TidesDB::Durability::full, registryColumnFamilies())
   {
+  }
+
+  // Every column family this registry may touch.  The store creates them all
+  // with inline values before first use and refuses any family not listed.
+  static std::vector<std::string> registryColumnFamilies(void)
+  {
+    const String families[] = {
+        clustersColumnFamily,
+        clustersByUUIDColumnFamily,
+        upgradeAdmissionsColumnFamily,
+        approvedClusterBundlesColumnFamily,
+        remoteRuntimeRecoveryCohortsColumnFamily,
+        remoteRuntimeRecoveryHandoffsColumnFamily,
+        testPairBoundariesColumnFamily,
+        cousinRoutesColumnFamily,
+        cousinRouteReceiptsColumnFamily,
+        clusterPairEnrollmentsColumnFamily,
+        crossClusterMasqueGatewaysColumnFamily,
+        publicIPv6FleetPoolColumnFamily,
+        delegatedPublicIPv6OriginsColumnFamily,
+        crossClusterPathFaultLifecyclesColumnFamily,
+        crossClusterPathFaultLifecycleHistoryColumnFamily,
+        productionPairsColumnFamily,
+        nametagStatefulPreparationsColumnFamily,
+        nametagAllMastersColumnFamily,
+        applicationPlacementsColumnFamily,
+        physicalTransitBoundariesColumnFamily,
+        physicalNetworkFaultsColumnFamily,
+        localVMBoundariesColumnFamily,
+        localVMFaultsColumnFamily,
+        localAuthorityRecoveryCohortsColumnFamily,
+        localMembershipCleanupColumnFamily,
+        nametagQualificationReceiptsColumnFamily,
+        nametagQualificationIntentsColumnFamily,
+        nametagQualificationExecutionsColumnFamily,
+        nametagSourceBaselineRecordsColumnFamily,
+        nametagSourceBaselineIntentsColumnFamily};
+    std::vector<std::string> names;
+    for (const String& family : families) names.push_back(MothershipInlineTidesDBStore::text(family));
+    return names;
+  }
+
+  bool prepareStore(MothershipInlineTidesDBReport& report, bool forceRewrite, String *failure = nullptr)
+  {
+    return db.prepare(failure, forceRewrite, &report);
   }
 
   const String& path(void)
