@@ -2094,6 +2094,62 @@ fn remote_fetch_imports_a_canonical_digest_pinned_reference() {
 }
 
 #[test]
+fn remote_fetch_rejects_repository_names_and_tags_that_could_alter_the_url() {
+    let registry = FakeRegistry::new();
+    let project = tempfile::tempdir().unwrap();
+    add_named_remote(project.path(), "fixture", &registry.host());
+
+    for image in [
+        "Sample:latest",
+        "../sample:latest",
+        "sample/../sample:latest",
+        "sample//x:latest",
+        "sample/manifests/latest?x",
+        "sample:latest?x=1",
+        "sample:latest#frag",
+        "sample%2f..:latest",
+        "sam ple:latest",
+        "sample:.hidden",
+        "sample/manifests/latest#",
+    ] {
+        let result = remote_fetch(project.path(), "fixture", image, "x86_64");
+        assert!(!result.status.success(), "{image:?} was accepted");
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("OCI repository name is invalid")
+                || error.contains("OCI tag is invalid"),
+            "{image:?}: {error}"
+        );
+    }
+
+    let binary = env!("CARGO_BIN_EXE_discombobulator");
+    let added = Command::new(binary)
+        .current_dir(project.path())
+        .args([
+            "remote",
+            "add",
+            "prefixed",
+            &registry.host(),
+            "--prefix",
+            "../x",
+        ])
+        .output()
+        .unwrap();
+    assert!(added.status.success());
+    let result = remote_fetch(project.path(), "prefixed", "sample:latest", "x86_64");
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("OCI repository name is invalid"), "{error}");
+
+    assert_eq!(
+        registry.request_count(),
+        0,
+        "an invalid name reached the registry"
+    );
+    assert_eq!(count_cached_import_roots(project.path(), "x86_64"), 0);
+}
+
+#[test]
 fn remote_fetch_private_registry_uses_docker_config_basic_auth() {
     let registry = FakeRegistry::with_basic_auth("builder", "s3cret");
     let temp = tempfile::tempdir().unwrap();

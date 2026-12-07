@@ -2149,6 +2149,7 @@ fn resolve_remote_image(
 ) -> Result<ResolvedRemoteImage> {
     let repository =
         apply_remote_repository_prefix(remote.repository_prefix.as_deref(), &image.repository);
+    validate_oci_repository_name(&repository)?;
     let manifest_response = client.fetch_manifest(&repository, &image.reference)?;
     let manifest_value: serde_json::Value = serde_json::from_slice(&manifest_response.bytes)?;
 
@@ -2237,6 +2238,7 @@ fn parse_remote_image_reference(image: &str) -> Result<ParsedRemoteImage> {
         if repository.is_empty() || digest.is_empty() {
             bail!("remote image reference is invalid: {image}");
         }
+        validate_oci_repository_name(repository)?;
         validate_oci_sha256_digest(digest)?;
         return Ok(ParsedRemoteImage {
             repository: repository.to_string(),
@@ -2253,6 +2255,8 @@ fn parse_remote_image_reference(image: &str) -> Result<ParsedRemoteImage> {
             if repository.is_empty() || tag.is_empty() {
                 bail!("remote image reference is invalid: {image}");
             }
+            validate_oci_repository_name(repository)?;
+            validate_oci_tag(tag)?;
             return Ok(ParsedRemoteImage {
                 repository: repository.to_string(),
                 reference: tag.to_string(),
@@ -2260,10 +2264,71 @@ fn parse_remote_image_reference(image: &str) -> Result<ParsedRemoteImage> {
         }
     }
 
+    validate_oci_repository_name(trimmed)?;
     Ok(ParsedRemoteImage {
         repository: trimmed.to_string(),
         reference: "latest".to_string(),
     })
+}
+
+// Repository names and tags are spliced into registry URLs, so they must match
+// the OCI distribution grammar exactly: lowercase path components made of
+// alphanumeric runs joined by ".", "_", "__" or "-"+, separated by single
+// "/", and tags of at most 128 word characters, "." or "-".  Anything else
+// (dot segments, empty components, "?", "#", "%", whitespace, uppercase)
+// could change which URL is requested, so it fails closed.
+fn validate_oci_repository_name(repository: &str) -> Result<()> {
+    let valid = repository.is_empty() == false
+        && repository.len() <= 255
+        && repository.split('/').all(oci_repository_component_is_valid);
+    if valid == false {
+        bail!("OCI repository name is invalid: {repository:?}");
+    }
+    Ok(())
+}
+
+fn oci_repository_component_is_valid(component: &str) -> bool {
+    let bytes = component.as_bytes();
+    let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    if bytes.first().is_some_and(|byte| alphanumeric(*byte)) == false
+        || bytes.last().is_some_and(|byte| alphanumeric(*byte)) == false
+    {
+        return false;
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        if alphanumeric(bytes[index]) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len() && alphanumeric(bytes[index]) == false {
+            index += 1;
+        }
+        let separator = &bytes[start..index];
+        let allowed = separator == b"."
+            || separator == b"_"
+            || separator == b"__"
+            || separator.iter().all(|byte| *byte == b'-');
+        if allowed == false {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_oci_tag(tag: &str) -> Result<()> {
+    let bytes = tag.as_bytes();
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let valid = (1..=128).contains(&bytes.len())
+        && word(bytes[0])
+        && bytes[1..]
+            .iter()
+            .all(|byte| word(*byte) || *byte == b'.' || *byte == b'-');
+    if valid == false {
+        bail!("OCI tag is invalid: {tag:?}");
+    }
+    Ok(())
 }
 
 fn apply_remote_repository_prefix(prefix: Option<&str>, repository: &str) -> String {
@@ -2522,6 +2587,73 @@ mod manifest_digest_tests {
         assert!(verify_manifest_digest(b"{}", Some(&uppercase), None).is_err());
         assert!(parse_remote_image_reference(&format!("sample@{uppercase}")).is_err());
         assert!(parse_remote_image_reference(&format!("sample@{valid}")).is_ok());
+    }
+
+    #[test]
+    fn oci_repository_names_and_tags_follow_the_distribution_grammar() {
+        for valid in [
+            "sample",
+            "library/ubuntu",
+            "a/b/c",
+            "my-org/my.app",
+            "a__b",
+            "a---b",
+            "docker.io/library/ubuntu",
+            "0a/1b",
+        ] {
+            validate_oci_repository_name(valid).unwrap();
+        }
+        for invalid in [
+            "",
+            "Sample",
+            "sample/",
+            "/sample",
+            "a//b",
+            "..",
+            "a/../b",
+            "a/./b",
+            "-a",
+            "a-",
+            "a..b",
+            "a___b",
+            "a._b",
+            "a?b",
+            "a#b",
+            "a%2fb",
+            "a b",
+            "a\tb",
+            "host:5000/a",
+            "a@b",
+        ] {
+            assert!(
+                validate_oci_repository_name(invalid).is_err(),
+                "{invalid:?} was accepted"
+            );
+        }
+        for valid in ["latest", "24.04", "v1.2-rc_3", "_x", "A"] {
+            validate_oci_tag(valid).unwrap();
+        }
+        let long_tag = "a".repeat(129);
+        for invalid in [
+            "",
+            ".x",
+            "-x",
+            "a?b",
+            "a#b",
+            "a/b",
+            "a b",
+            "a%20",
+            long_tag.as_str(),
+        ] {
+            assert!(
+                validate_oci_tag(invalid).is_err(),
+                "{invalid:?} was accepted"
+            );
+        }
+        assert!(parse_remote_image_reference("library/ubuntu:24.04").is_ok());
+        assert!(parse_remote_image_reference("library/../ubuntu:24.04").is_err());
+        assert!(parse_remote_image_reference("ubuntu:24.04?x=1").is_err());
+        assert!(parse_remote_image_reference("Ubuntu").is_err());
     }
 }
 
