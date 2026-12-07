@@ -9,6 +9,7 @@
 #include <services/debug.h>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -188,6 +189,19 @@ static inline bool switchboardAssignDeterministicPortalSlots(
   }
   return changed;
 }
+
+// Wormhole hash-map keys are copied by value through these entries and the
+// reconcile vectors. Copies preserve named members only, so a key with
+// implicit padding would reach the kernel with arbitrary bytes there.
+static_assert(std::has_unique_object_representations_v<switchboard_wormhole_target_key> &&
+                  sizeof(switchboard_wormhole_target_key) == 12,
+              "wormhole target map keys must not contain implicit padding");
+static_assert(std::has_unique_object_representations_v<switchboard_wormhole_egress_key> &&
+                  sizeof(switchboard_wormhole_egress_key) == 10,
+              "wormhole egress map keys must not contain implicit padding");
+static_assert(std::has_unique_object_representations_v<switchboard_wormhole_egress4_key> &&
+                  sizeof(switchboard_wormhole_egress4_key) == 8,
+              "wormhole IPv4 egress map keys must not contain implicit padding");
 
 class SwitchboardWormholeEgressBindingEntry {
 public:
@@ -1942,9 +1956,8 @@ private:
       return false;
     }
 
-    // This key has padding bytes in its C layout. Zero the full object so
-    // userspace map updates byte-match the BPF-side lookup key, which also
-    // clears the whole struct before populating fields.
+    // Zero the whole key, including its reserved byte, so userspace map
+    // updates byte-match the BPF-side lookup key.
     std::memset(&key, 0, sizeof(key));
     std::memcpy(key.container, id.value, sizeof(key.container));
     key.ipv4 = ipv4;

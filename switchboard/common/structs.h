@@ -58,9 +58,16 @@ struct switchboard_whitehole_reply {
   __u64 expiresAtNs;
 };
 
+// Hash-map keys are compared byte-for-byte, so every key byte must be a named
+// member. Implicit padding is not preserved by userspace struct copies and
+// assignments, so a key that was zeroed and then copied can reach
+// bpf_map_update_elem with arbitrary padding and never match the BPF-side
+// lookup. The reserved members below occupy exactly the former padding bytes
+// and must stay zero; the byte layout of existing pinned maps is unchanged.
 struct switchboard_wormhole_target_key {
   __u32 slot;
   __u8 container[5];
+  __u8 reserved[3];
 };
 
 struct switchboard_wormhole_egress_key {
@@ -69,6 +76,7 @@ struct switchboard_wormhole_egress_key {
   __u8 ipv4;
   __u16 port;
   __u8 proto;
+  __u8 reserved;
 };
 
 struct switchboard_wormhole_egress4_key {
