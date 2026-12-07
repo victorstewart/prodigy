@@ -27,6 +27,13 @@ AEGIS_MIN_FRAME_BYTES = 48
 AEGIS_NONCE_BYTES = 16
 AEGIS_PAIRING_HASH_SEED = 0x4D595DF4D0F33173
 AEGIS_TAG_BYTES = 16
+# Decoder limits shared by every Prodigy SDK. A frame larger than
+# MAX_MESSAGE_FRAME_BYTES (the neuron's own control-frame ceiling) is rejected
+# before its body is buffered, and a collection count is rejected before any
+# allocation when it exceeds MAX_WIRE_COLLECTION_ELEMENTS or when the remaining
+# payload is too short to encode that many elements.
+MAX_MESSAGE_FRAME_BYTES = 256 * 1024 * 1024
+MAX_WIRE_COLLECTION_ELEMENTS = 16 * 1024
 
 
 class ProtocolError(RuntimeError):
@@ -309,6 +316,19 @@ _CREDENTIAL_BUNDLE_MAGIC = b"PRDBUN01"
 _CREDENTIAL_DELTA_MAGIC = b"PRDDEL01"
 _FRAME_HEADER = struct.Struct("<I H B B")
 _METRIC_PAIR = struct.Struct("<Q Q")
+
+# Smallest wire encoding of one element of each decoded collection.
+_WIRE_STRING_MIN_BYTES = 4  # u32 length
+_WIRE_STRING_PAIR_MIN_BYTES = 8  # two strings
+_WIRE_IP_ADDRESS_MIN_BYTES = 17  # 16 bytes + bool
+_WIRE_TLS_IDENTITY_MIN_BYTES = 52  # 4 strings, u64, 2 i64, 3 arrays
+_WIRE_API_CREDENTIAL_MIN_BYTES = 48  # 3 strings, u64, 3 i64, map
+_WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES = 73  # u64, u8, 16, 32, 2 i64
+_WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES = 16  # u64, string, array
+_WIRE_ADVERTISED_PORT_MIN_BYTES = 10  # u64, u16
+_WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES = 42  # 2 u128, u64, u16
+_WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES = 40  # 2 u128, u64
+_WIRE_FLAG_MIN_BYTES = 8  # u64
 _AEGIS_128L = Aegis128L(AEGIS_TAG_BYTES)
 
 
@@ -348,6 +368,14 @@ class _Reader:
 
    def u32(self) -> int:
       return struct.unpack("<I", self.raw(4))[0]
+
+   def collection_count(self, min_element_bytes: int) -> int:
+      count = self.u32()
+      if count > MAX_WIRE_COLLECTION_ELEMENTS:
+         raise ProtocolError("wire collection exceeds limit")
+      if count > self.remaining() // min_element_bytes:
+         raise ProtocolError("wire collection exceeds remaining payload")
+      return count
 
    def i32(self) -> int:
       return struct.unpack("<i", self.raw(4))[0]
@@ -406,11 +434,11 @@ def _decode_ip_prefix(reader: _Reader) -> IPPrefix:
 
 
 def _decode_string_array(reader: _Reader) -> list[str]:
-   return [reader.string() for _ in range(reader.u32())]
+   return [reader.string() for _ in range(reader.collection_count(_WIRE_STRING_MIN_BYTES))]
 
 
 def _skip_string_array(reader: _Reader) -> None:
-   for _ in range(reader.u32()):
+   for _ in range(reader.collection_count(_WIRE_STRING_MIN_BYTES)):
       reader.string()
 
 
@@ -431,19 +459,20 @@ def _decode_tls_resumption_key_epoch(reader: _Reader) -> TlsResumptionKeyEpoch:
 
 def _decode_tls_resumption_snapshots(reader: _Reader) -> list[TlsResumptionSnapshot]:
    snapshots: list[TlsResumptionSnapshot] = []
-   for _ in range(reader.u32()):
+   for _ in range(reader.collection_count(_WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES)):
       generation = reader.u64()
       wormhole_name = reader.string()
       snapshots.append(TlsResumptionSnapshot(
          generation=generation,
          wormhole_name=wormhole_name,
-         key_ring=[_decode_tls_resumption_key_epoch(reader) for _ in range(reader.u32())],
+         key_ring=[_decode_tls_resumption_key_epoch(reader) for _ in range(
+            reader.collection_count(_WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES))],
       ))
    return snapshots
 
 
 def _decode_ip_address_array(reader: _Reader) -> list[IPAddress]:
-   return [_decode_ip_address(reader) for _ in range(reader.u32())]
+   return [_decode_ip_address(reader) for _ in range(reader.collection_count(_WIRE_IP_ADDRESS_MIN_BYTES))]
 
 
 def _decode_tls_identity(reader: _Reader) -> TlsIdentity:
@@ -470,7 +499,7 @@ def _decode_api_credential(reader: _Reader) -> ApiCredential:
    active_from_ms = reader.i64()
    sunset_at_ms = reader.i64()
    material = reader.string()
-   for _ in range(reader.u32()):
+   for _ in range(reader.collection_count(_WIRE_STRING_PAIR_MIN_BYTES)):
       key = reader.string()
       metadata[key] = reader.string()
    return ApiCredential(
@@ -486,8 +515,8 @@ def _decode_api_credential(reader: _Reader) -> ApiCredential:
 
 
 def _decode_credential_bundle_fields(reader: _Reader) -> CredentialBundle:
-   tls_identities = [_decode_tls_identity(reader) for _ in range(reader.u32())]
-   api_credentials = [_decode_api_credential(reader) for _ in range(reader.u32())]
+   tls_identities = [_decode_tls_identity(reader) for _ in range(reader.collection_count(_WIRE_TLS_IDENTITY_MIN_BYTES))]
+   api_credentials = [_decode_api_credential(reader) for _ in range(reader.collection_count(_WIRE_API_CREDENTIAL_MIN_BYTES))]
    bundle_generation = reader.u64()
    tls_resumption_snapshots = _decode_tls_resumption_snapshots(reader)
    return CredentialBundle(
@@ -512,9 +541,9 @@ def decode_credential_delta(data: bytes) -> CredentialDelta:
    reader.expect(_CREDENTIAL_DELTA_MAGIC)
    delta = CredentialDelta(
       bundle_generation=reader.u64(),
-      updated_tls=[_decode_tls_identity(reader) for _ in range(reader.u32())],
+      updated_tls=[_decode_tls_identity(reader) for _ in range(reader.collection_count(_WIRE_TLS_IDENTITY_MIN_BYTES))],
       removed_tls_names=_decode_string_array(reader),
-      updated_api=[_decode_api_credential(reader) for _ in range(reader.u32())],
+      updated_api=[_decode_api_credential(reader) for _ in range(reader.collection_count(_WIRE_API_CREDENTIAL_MIN_BYTES))],
       removed_api_names=_decode_string_array(reader),
       reason=reader.string(),
       updated_resumption_snapshots=_decode_tls_resumption_snapshots(reader),
@@ -539,7 +568,10 @@ def decode_container_parameters(data: bytes) -> ContainerParameters:
       high_cpu=reader.i32(),
    )
 
-   params.advertises = [AdvertisedPort(reader.u64(), reader.u16()) for _ in range(reader.u32())]
+   params.advertises = [
+      AdvertisedPort(reader.u64(), reader.u16())
+      for _ in range(reader.collection_count(_WIRE_ADVERTISED_PORT_MIN_BYTES))
+   ]
    params.subscription_pairings = [
       SubscriptionPairing(
          secret=reader.u128(),
@@ -549,7 +581,7 @@ def decode_container_parameters(data: bytes) -> ContainerParameters:
          application_id=(service >> 48) & 0xFFFF,
          activate=True,
       )
-      for _ in range(reader.u32())
+      for _ in range(reader.collection_count(_WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES))
    ]
    params.advertisement_pairings = [
       AdvertisementPairing(
@@ -559,12 +591,12 @@ def decode_container_parameters(data: bytes) -> ContainerParameters:
          application_id=(service >> 48) & 0xFFFF,
          activate=True,
       )
-      for _ in range(reader.u32())
+      for _ in range(reader.collection_count(_WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES))
    ]
    params.private6 = _decode_ip_prefix(reader)
    params.just_crashed = reader.boolean()
    params.datacenter_unique_tag = reader.u8()
-   params.flags = [reader.u64() for _ in range(reader.u32())]
+   params.flags = [reader.u64() for _ in range(reader.collection_count(_WIRE_FLAG_MIN_BYTES))]
    if reader.boolean():
       params.credential_bundle = _decode_credential_bundle_fields(reader)
    if not reader.done():
@@ -574,10 +606,14 @@ def decode_container_parameters(data: bytes) -> ContainerParameters:
 
 def _read_all(fd: int) -> bytes:
    chunks: list[bytes] = []
+   total = 0
    while True:
       chunk = os.read(fd, 65536)
       if not chunk:
          return b"".join(chunks)
+      total += len(chunk)
+      if total > MAX_MESSAGE_FRAME_BYTES:
+         raise ProtocolError("bootstrap payload exceeds limit")
       chunks.append(chunk)
 
 
@@ -628,7 +664,16 @@ def _write_all(fd: int, data: bytes) -> None:
       total += written
 
 
+def _validate_message_frame_size(size: int) -> None:
+   if size < _FRAME_HEADER.size or size > MAX_MESSAGE_FRAME_BYTES:
+      raise ProtocolError("invalid frame size")
+   if size % 16 != 0:
+      raise ProtocolError("frame is not 16-byte padded")
+
+
 def _build_frame(topic: ContainerTopic, payload: bytes = b"") -> bytes:
+   if len(payload) > MAX_MESSAGE_FRAME_BYTES - _FRAME_HEADER.size:
+      raise ProtocolError("frame exceeds limit")
    padding = (-(_FRAME_HEADER.size + len(payload))) % 16
    size = _FRAME_HEADER.size + len(payload) + padding
    return _FRAME_HEADER.pack(size, int(topic), padding, _FRAME_HEADER.size) + payload + (b"\0" * padding)
@@ -701,10 +746,9 @@ def parse_message_frame(data: bytes) -> MessageFrame:
    size, topic_raw, padding, header_size = _FRAME_HEADER.unpack(data[:_FRAME_HEADER.size])
    if header_size != _FRAME_HEADER.size:
       raise ProtocolError("unexpected frame header size")
-   if size < header_size or size != len(data):
+   if size != len(data):
       raise ProtocolError("invalid frame size")
-   if size % 16 != 0:
-      raise ProtocolError("frame is not 16-byte padded")
+   _validate_message_frame_size(size)
 
    body = data[header_size:]
    if padding > len(body):
@@ -738,10 +782,7 @@ class FrameDecoder:
       size, topic_raw, padding, header_size = _FRAME_HEADER.unpack(self._buffer[:_FRAME_HEADER.size])
       if header_size != _FRAME_HEADER.size:
          raise ProtocolError("unexpected frame header size")
-      if size < header_size:
-         raise ProtocolError("invalid frame size")
-      if size % 16 != 0:
-         raise ProtocolError("frame is not 16-byte padded")
+      _validate_message_frame_size(size)
       if size > len(self._buffer):
          return None
 
@@ -754,10 +795,9 @@ def _read_frame(fd: int) -> tuple[ContainerTopic, bytes]:
    size, topic_raw, padding, header_size = _FRAME_HEADER.unpack(_read_exact(fd, _FRAME_HEADER.size))
    if header_size != _FRAME_HEADER.size:
       raise ProtocolError("unexpected frame header size")
-   if size < header_size or padding >= size - header_size + 1:
+   _validate_message_frame_size(size)
+   if padding > size - header_size:
       raise ProtocolError("invalid frame size")
-   if size % 16 != 0:
-      raise ProtocolError("frame is not 16-byte padded")
 
    body = _read_exact(fd, size - header_size)
    payload_size = size - header_size - padding

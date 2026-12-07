@@ -158,6 +158,157 @@ def test_frame_helpers(params: prodigy.ContainerParameters) -> None:
    os.close(borrowed_fd)
 
 
+# Each decoded collection: (name, minimum encoded element size). A minimal
+# element of every collection is that many zero bytes.
+LIMIT_PARAMS_COLLECTIONS = [
+   ("advertises", 10),
+   ("subscription_pairings", 42),
+   ("advertisement_pairings", 40),
+   ("flags", 8),
+   ("tls_identities", 52),
+   ("dns_sans", 4),
+   ("ip_sans", 17),
+   ("tags", 4),
+   ("api_credentials", 48),
+   ("metadata", 8),
+   ("tls_resumption_snapshots", 16),
+   ("key_ring", 73),
+]
+LIMIT_DELTA_COLLECTIONS = [
+   ("updated_tls", 52),
+   ("removed_tls_names", 4),
+   ("updated_api", 48),
+   ("removed_api_names", 4),
+   ("updated_resumption_snapshots", 16),
+   ("removed_resumption_wormhole_names", 4),
+]
+
+
+def _limit_collection(out: bytearray, name: str, min_bytes: int, target: str, count: int, elements: bool) -> None:
+   if name != target:
+      out += struct.pack("<I", 0)
+      return
+   out += struct.pack("<I", count)
+   if elements:
+      out += bytes(count * min_bytes)
+
+
+def encode_limit_container_parameters(target: str, count: int, elements: bool = True) -> bytes:
+   minimum = dict(LIMIT_PARAMS_COLLECTIONS)
+   out = bytearray(b"PRDPAR01" + bytes(16) + struct.pack("<IIHiii", 1, 1, 1, 3, 0, 0))
+   for name in ("advertises", "subscription_pairings", "advertisement_pairings"):
+      _limit_collection(out, name, minimum[name], target, count, elements)
+   out += bytes(18 + 2)  # private6 prefix, just_crashed, datacenter tag
+   _limit_collection(out, "flags", 8, target, count, elements)
+   out += b"\x01"  # credential bundle present
+   if target == "tls_identities":
+      _limit_collection(out, "tls_identities", 52, target, count, elements)
+   else:
+      out += struct.pack("<I", 1) + bytes(4 + 8 + 8 + 8 + 12)
+      for name in ("dns_sans", "ip_sans", "tags"):
+         _limit_collection(out, name, minimum[name], target, count, elements)
+   if target == "api_credentials":
+      _limit_collection(out, "api_credentials", 48, target, count, elements)
+   else:
+      out += struct.pack("<I", 1) + bytes(4 + 4 + 8 + 24 + 4)
+      _limit_collection(out, "metadata", 8, target, count, elements)
+   out += bytes(8)  # bundle generation
+   if target == "tls_resumption_snapshots":
+      _limit_collection(out, "tls_resumption_snapshots", 16, target, count, elements)
+   else:
+      out += struct.pack("<I", 1) + bytes(8 + 4)
+      _limit_collection(out, "key_ring", 73, target, count, elements)
+   return bytes(out)
+
+
+def encode_limit_credential_delta(target: str, count: int, elements: bool = True) -> bytes:
+   minimum = dict(LIMIT_DELTA_COLLECTIONS)
+   out = bytearray(b"PRDDEL01" + bytes(8))
+   for name in ("updated_tls", "removed_tls_names", "updated_api", "removed_api_names"):
+      _limit_collection(out, name, minimum[name], target, count, elements)
+   out += bytes(4)  # reason
+   for name in ("updated_resumption_snapshots", "removed_resumption_wormhole_names"):
+      _limit_collection(out, name, minimum[name], target, count, elements)
+   return bytes(out)
+
+
+def _expect_protocol_error(decode, data: bytes, label: str) -> None:
+   try:
+      decode(data)
+   except prodigy.ProtocolError:
+      return
+   raise AssertionError(f"{label}: expected ProtocolError")
+
+
+def test_collection_limits() -> None:
+   limit = prodigy.MAX_WIRE_COLLECTION_ELEMENTS
+   assert limit == 16 * 1024
+   cases = [(name, encode_limit_container_parameters, prodigy.decode_container_parameters) for name, _ in LIMIT_PARAMS_COLLECTIONS]
+   cases += [(name, encode_limit_credential_delta, prodigy.decode_credential_delta) for name, _ in LIMIT_DELTA_COLLECTIONS]
+   for name, encode, decode in cases:
+      # Exactly at the limit with every element present still decodes.
+      decode(encode(name, limit))
+      # One past the limit is rejected even though every element is present.
+      _expect_protocol_error(decode, encode(name, limit + 1), f"{name} over limit")
+      # Counts the remaining bytes cannot encode are rejected up front.
+      _expect_protocol_error(decode, encode(name, limit, elements=False), f"{name} past remaining bytes")
+      _expect_protocol_error(decode, encode(name, 0xFFFFFFFF, elements=False), f"{name} u32 max count")
+
+   flags = prodigy.decode_container_parameters(encode_limit_container_parameters("flags", limit))
+   assert len(flags.flags) == limit
+   assert flags.credential_bundle is not None
+   assert len(flags.credential_bundle.tls_resumption_snapshots[0].key_ring) == 0
+   metadata = prodigy.decode_container_parameters(encode_limit_container_parameters("metadata", limit))
+   assert metadata.credential_bundle is not None
+   assert len(metadata.credential_bundle.api_credentials[0].metadata) == 1  # all keys are ""
+
+
+def oversized_frame_header() -> bytes:
+   return prodigy._FRAME_HEADER.pack(
+      prodigy.MAX_MESSAGE_FRAME_BYTES + 16,
+      int(prodigy.ContainerTopic.MESSAGE),
+      0,
+      prodigy._FRAME_HEADER.size,
+   )
+
+
+def test_frame_size_limit() -> None:
+   assert prodigy.MAX_MESSAGE_FRAME_BYTES == 256 * 1024 * 1024
+   header = oversized_frame_header()
+
+   # The streaming decoder rejects the header instead of waiting to buffer 256 MiB.
+   _expect_protocol_error(prodigy.FrameDecoder().feed, header, "decoder oversized frame")
+   decoder = prodigy.FrameDecoder()
+   assert decoder.feed(header[:5]) == []
+   _expect_protocol_error(decoder.feed, header[5:], "decoder split oversized frame")
+
+   # Blocking reads reject the header before allocating the body.
+   reader, writer = socket.socketpair()
+   try:
+      writer.sendall(header)
+      writer.close()
+      _expect_protocol_error(lambda _: prodigy._read_frame(reader.fileno()), b"", "read oversized frame")
+   finally:
+      reader.close()
+
+   # Valid frames, including back-to-back frames in one chunk, still decode.
+   message = prodigy.build_message_frame(prodigy.ContainerTopic.MESSAGE, b"hello")
+   frames = prodigy.FrameDecoder().feed(message + fixture_bytes("frame.ping.empty.bin") + message)
+   assert [frame.topic for frame in frames] == [
+      prodigy.ContainerTopic.MESSAGE,
+      prodigy.ContainerTopic.PING,
+      prodigy.ContainerTopic.MESSAGE,
+   ]
+   assert frames[0].payload == b"hello"
+   reader, writer = socket.socketpair()
+   try:
+      writer.sendall(message)
+      assert prodigy._read_frame(reader.fileno()) == (prodigy.ContainerTopic.MESSAGE, b"hello")
+   finally:
+      reader.close()
+      writer.close()
+
+
 def test_aegis_vectors() -> None:
    session = prodigy.AegisSession.from_subscription(demo_subscription_pairing())
    assert session.pairing_hash().to_bytes(8, "little") == fixture_bytes("aegis.hash.demo.bin")
@@ -220,6 +371,8 @@ async def test_reactor(params: prodigy.ContainerParameters) -> None:
 def main() -> None:
    params = test_fixture_decoders()
    test_frame_helpers(params)
+   test_collection_limits()
+   test_frame_size_limit()
    test_aegis_vectors()
    asyncio.run(test_reactor(params))
    print("python prodigy-sdk tests passed")
