@@ -19,8 +19,11 @@ prodigy_dev_serial_upgrade_runtime_qualification.sh SOURCE_PRODIGY SOURCE_MOTHER
 The harness performs these steps:
 
 1. Requests `planUpgrade`.
-2. Starts a sequential `probeTestCluster` stream against every machine's
-   endpoint.
+2. Registers the wormhole prefix `198.18.0.1/32` through Mothership, deploys
+   the app with a wormhole on it, and starts a sequential `probeTestCluster`
+   stream of fresh connections to that public address. Every probe crosses the
+   Switchboard balancer on the ingress machine. The driver needs the fake IPv4
+   boundary and an explicit `PRODIGY_DEV_ALLOW_BPF_ATTACH=1`.
 3. Dispatches `updateProdigy`.
 4. Polls `upgradeRolloutReport` until Mothership observes the master transfer
    and every Brain runtime-ready on the target bundle.
@@ -54,6 +57,17 @@ Still open:
   qualifying run, because its coordinator emits no receipts. The live
   `runtime19b` coordinator also restarts every follower in one continuation.
   See "First hop from runtime19b" in the upgrade guide.
+- The data-plane half of in-place upgrades (branch `claude/in-place-upgrades`)
+  is not on main yet. When it lands, the gate must absorb it rather than
+  duplicate it:
+  - Serial worker transitions (`updateSelfWorker*`) get typed receipts in the
+    same log. Today's debug-only `worker-stage` trace stays a trace.
+  - Each machine reports its `PrimaryBalancerHandoffReceipt` phase for the
+    operation, and the evaluator requires a verified or committed handoff on
+    every machine.
+  - The observer's in-place checks (unchanged PID, start time and namespaces
+    with the target executable digest, and the original container set) become
+    Mothership-observed evidence in the journals, not harness reads.
 
 ## Required qualification once admission is available
 

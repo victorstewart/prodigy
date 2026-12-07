@@ -16,10 +16,13 @@ exit 0
 EOF
    chmod +x "${work}/source/${name}"
 done
-for name in source.bundle target.bundle app.plan.json app.container.zst
+for name in source.bundle target.bundle app.container.zst
 do
    : > "${work}/${name}"
 done
+printf '{"wormholes":[{"routablePrefixUUID":"__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__"}]}\n' > "${work}/app.plan.json"
+: > "${work}/host.plan.json"
+export PRODIGY_DEV_ALLOW_BPF_ATTACH=1
 cat > "${work}/launcher" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$MOCK_ARGS"
@@ -33,6 +36,7 @@ grep -Fx -- "--mothership-update-prodigy-input=${work}/target.bundle" "${args}"
 grep -Fx -- "--mothership-plan-upgrade-source-bundle=${work}/source.bundle" "${args}"
 grep -Fx -- '--mothership-plan-upgrade-operation-id=0x01' "${args}"
 grep -Fx -- "--upgrade-qualification-case=serial-normal" "${args}"
+grep -Fx -- '--enable-fake-ipv4-boundary=1' "${args}"
 [[ "$(rg -F -c -- '"${mothership_bin}" updateProdigy "${cluster_name}" "${mothership_update_prodigy_input}" "${mothership_plan_upgrade_operation_id}"' "${harness}")" == 3 ]]
 rg -Fq 'fail "updateProdigy requires a nonzero lower-case 0x hex operation ID"' "${harness}"
 for case_name in follower-link-flap controller-crash
@@ -50,6 +54,24 @@ status="$?"
 set -e
 [[ "${status}" == 2 ]]
 grep -Fq 'unsupported scenario' "${work}/reject.log"
+# A plan without the qualification wormhole, or a run without explicit BPF
+# attachment authorization, is refused before any cluster exists.
+set +e
+env PRODIGY_DEV_SERIAL_UPGRADE_LAUNCHER="${work}/launcher" MOCK_ARGS="${args}" "${subject}" \
+   "${work}/source/prodigy" "${work}/source/mothership" "${work}/target.bundle" "${work}/source.bundle" \
+   "${work}/host.plan.json" "${work}/app.container.zst" 0x01 serial-normal >"${work}/reject.log" 2>&1
+status="$?"
+env PRODIGY_DEV_ALLOW_BPF_ATTACH=0 PRODIGY_DEV_SERIAL_UPGRADE_LAUNCHER="${work}/launcher" MOCK_ARGS="${args}" "${subject}" \
+   "${work}/source/prodigy" "${work}/source/mothership" "${work}/target.bundle" "${work}/source.bundle" \
+   "${work}/app.plan.json" "${work}/app.container.zst" 0x01 serial-normal >"${work}/reject-bpf.log" 2>&1
+bpf_status="$?"
+set -e
+[[ "${status}" == 2 && "${bpf_status}" == 2 ]]
+grep -Fq 'wormhole' "${work}/reject.log"
+grep -Fq 'PRODIGY_DEV_ALLOW_BPF_ATTACH=1' "${work}/reject-bpf.log"
+# Every qualification probe targets the Mothership-registered public endpoint.
+rg -Fq '"${mothership_bin}" registerRoutableSubnet "${cluster_name}"' "${harness}"
+rg -Fq '"${upgrade_public_address}" "${deploy_ping_port}"' "${harness}"
 # A successful stage ACK can precede the executable change on every worker.
 # Exercise the same report predicate that ends the admission driver's probes.
 check="$(dirname "${subject}")/prodigy_dev_serial_upgrade_observation.py"

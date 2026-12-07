@@ -24,7 +24,9 @@
 
 // Bump when the scenario specification changes what a passing run proves.
 // Every older receipt then stops admitting a rollout.
-inline constexpr uint32_t ProdigyUpgradeQualificationScenarioVersion = 1;
+// Version 2: probes target balancer-served public (wormhole) endpoints, so
+// the primary balancer and its upgrade handoff are under client load.
+inline constexpr uint32_t ProdigyUpgradeQualificationScenarioVersion = 2;
 inline constexpr uint32_t ProdigyUpgradeQualificationReceiptVersion = 1;
 inline constexpr const char *ProdigyUpgradeQualificationRequiredCases[] = {
   "serial-normal",
@@ -305,6 +307,11 @@ struct ProdigyUpgradeQualificationInput {
   // fault time is identified by machine UUID.
   Vector<String> machineAddresses = {};
   Vector<uint128_t> machineUUIDs = {};
+  // Balancer-served public endpoints: the address of every wormhole routable
+  // prefix registered on the test cluster. Applications never share the host
+  // network namespace, so client traffic reaches them only through the
+  // Switchboard balancer on the ingress machine.
+  Vector<String> endpointAddresses = {};
   Vector<ProdigyUpgradeQualificationProbe> probes = {};
   Vector<ProdigyUpgradeQualificationFault> faults = {};
   Vector<ProdigyUpgradeQualificationIncarnation> incarnations = {};
@@ -356,6 +363,8 @@ static inline ProdigyUpgradeQualificationVerdict prodigyEvaluateUpgradeQualifica
       input.completionObservedAtMs <= input.updateDispatchedAtMs || input.machineAddresses.size() < 3 ||
       input.machineUUIDs.size() != input.machineAddresses.size() || input.expectedFollowers < 2)
     return fail("qualification lacks an update dispatch, completion or three-machine topology");
+  if (input.endpointAddresses.empty())
+    return fail("qualification has no balancer-served public endpoint to probe");
   if (!input.finalClusterOnTarget) return fail("final cluster report does not show every Brain healthy on the target bundle");
   if (!input.finalWorkloadsHealthy) return fail("final application report is not fully healthy");
 
@@ -415,7 +424,6 @@ static inline ProdigyUpgradeQualificationVerdict prodigyEvaluateUpgradeQualifica
     fault = &candidate;
   }
   int64_t excuseStart = 0, excuseEnd = 0;
-  String excusedAddress = {};
   if (normal)
   {
     if (fault != nullptr) return fail("serial-normal run contains an injected fault");
@@ -447,18 +455,20 @@ static inline ProdigyUpgradeQualificationVerdict prodigyEvaluateUpgradeQualifica
       if (!coordinator || faultedMachine == firstFollower)
         return fail("crash fault did not target the rollout coordinator");
     }
-    excusedAddress = input.machineAddresses[fault->machineIndex - 1];
     excuseStart = fault->startMs;
     excuseEnd = fault->endMs;
   }
 
-  // Probes: every machine endpoint is sampled across the whole window with a
-  // bounded gap, and every failure outside the faulted endpoint's outage is a
-  // continuity failure. The faulted endpoint must regain service.
-  for (const String& address : input.machineAddresses)
+  // Probes: every public endpoint is sampled across the whole window with a
+  // bounded gap. In a fault case a failure is excused only from the fault's
+  // start until the endpoint's first success at or after the fault's end;
+  // every other failure is a continuity failure. Each endpoint must regain
+  // service after the fault.
+  const bool faultCase = fault != nullptr;
+  for (const String& address : input.endpointAddresses)
   {
     int64_t previous = 0;
-    bool before = false, after = false, recovered = !(excusedAddress.equals(address));
+    bool before = false, after = false, recovered = !faultCase;
     for (const ProdigyUpgradeQualificationProbe& probe : input.probes)
     {
       if (!probe.address.equals(address)) continue;
@@ -478,7 +488,7 @@ static inline ProdigyUpgradeQualificationVerdict prodigyEvaluateUpgradeQualifica
         return fail("probe stream has a gap during the rollout");
       previous = probe.atMs;
       ++verdict.probeSamples;
-      const bool excusable = excusedAddress.equals(address) && probe.atMs >= excuseStart;
+      const bool excusable = faultCase && probe.atMs >= excuseStart;
       if (!probe.success)
       {
         if (excusable && !recovered) ++verdict.faultExcusedFailures;

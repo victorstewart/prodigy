@@ -138,7 +138,7 @@ Only `mothership sealUpgradeQualification` writes a receipt. It evaluates
 journals that Mothership wrote under `<test workspace>/upgrade-qualification/`
 while running its own operations:
 
-- `probeTestCluster` sampled the application endpoint;
+- `probeTestCluster` sampled the application's public endpoint;
 - `faultTestCluster` injected a fault;
 - `updateProdigy` dispatched the operation;
 - `upgradeRolloutReport` observed typed rollout receipts and cluster completion.
@@ -152,10 +152,14 @@ A case passes only if all of the following hold:
 - Every follower transitioned and reached `followerReady`.
 - The master transfer was issued, and Mothership then observed every Brain
   runtime-ready on the target bundle.
-- Every machine's application endpoint was sampled with no gap over 3 s from
-  dispatch to completion. It served before dispatch and after completion.
-- No probe failed, except on the one faulted endpoint, from the fault until
-  that endpoint recovered.
+- Every public endpoint was sampled with no gap over 3 s from dispatch to
+  completion, and it served before dispatch and after completion. The public
+  endpoints are the cluster's registered single-address wormhole prefixes, as
+  the master reports them at sealing. Applications never share the host
+  network namespace, so every probe is a fresh client connection through the
+  Switchboard balancer on the ingress machine.
+- No probe failed, except from the injected fault's start until the
+  endpoint's first success after the fault ended.
 - A fault case injected exactly one fault of its mode, after the first
   `followerReady` and before the master transfer. A link flap must hit that
   first follower. A crash must hit the coordinator.

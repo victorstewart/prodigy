@@ -299,6 +299,8 @@ then
       fail "upgrade qualification requires planUpgrade and updateProdigy inputs"
    [[ "${deploy_ping_port}" -gt 0 && "${deploy_skip_probe}" == 0 && "${machines}" -ge 3 ]] ||
       fail "upgrade qualification requires an enabled deployment probe on at least three machines"
+   [[ "${enable_fake_ipv4_boundary}" == 1 ]] ||
+      fail "upgrade qualification probes a balancer-served public endpoint and requires the fake IPv4 boundary"
 fi
 if [[ "${update_continuity_probe}" == 1 ]]
 then
@@ -428,6 +430,7 @@ cluster_created=0
 keep_tmp="${PRODIGY_DEV_KEEP_TMP:-0}"
 update_command_pid=
 upgrade_fault_pid=
+upgrade_public_address=
 
 copy_observation_logs()
 {
@@ -911,6 +914,27 @@ container_log_receipt_until()
    return 1
 }
 
+# Serial-upgrade qualification serves its application only through a
+# Mothership-registered wormhole address, so every client probe crosses the
+# Switchboard balancer on the ingress machine and its upgrade handoff.
+if [[ -n "${upgrade_qualification_case}" ]]
+then
+   routable_log="${tmpdir}/upgrade-routable-subnet.log"
+   mothership_locked_retry "${routable_log}" "${mothership_bin}" registerRoutableSubnet "${cluster_name}" \
+      '{"name":"upgrade-qualification-ipv4","kind":"BGP","prefix":"198.18.0.1/32","usage":"wormholes","ingressScope":"singleMachine"}' ||
+      { sed -n '1,120p' "${routable_log}" >&2; fail "Mothership could not register the qualification wormhole prefix"; }
+   upgrade_routable_uuid="$(rg -m1 -o '\buuid=0x[0-9a-fA-F]+' "${routable_log}" | sed 's/uuid=//')"
+   upgrade_public_address="$(rg -m1 -o '\bprefix=[0-9.]+/32' "${routable_log}" | sed 's/prefix=//; s#/32##')"
+   [[ "${upgrade_routable_uuid}" =~ ^0x[0-9a-fA-F]+$ && "${upgrade_public_address}" == 198.18.0.1 ]] ||
+      { sed -n '1,120p' "${routable_log}" >&2; fail "qualification wormhole registration reported no prefix identity"; }
+   rg -q '__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__' "${deploy_plan_json}" ||
+      fail "upgrade qualification plan must serve its endpoint through the qualification wormhole prefix"
+   sed "s/__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__/${upgrade_routable_uuid}/g" "${deploy_plan_json}" \
+      >"${tmpdir}/upgrade-qualification-plan.json"
+   deploy_plan_json="${tmpdir}/upgrade-qualification-plan.json"
+   echo "UPGRADE_QUALIFICATION endpoint=${upgrade_public_address} routablePrefix=${upgrade_routable_uuid}"
+fi
+
 if [[ -n "${deploy_plan_json}" || -n "${deploy_container_zstd}" ]]
 then
    [[ -n "${deploy_plan_json}" && -n "${deploy_container_zstd}" ]] || fail "primary deployment requires both plan and container"
@@ -937,10 +961,19 @@ probe_once()
 {
    local require_all="$1"
    local successes=0
-   local index
-   for index in $(seq 1 "${machines}")
+   local index address
+   local -a addresses=()
+   if [[ -n "${upgrade_public_address}" ]]
+   then
+      addresses=("${upgrade_public_address}")
+   else
+      for index in $(seq 1 "${machines}")
+      do
+         addresses+=("10.0.0.$((9 + index))")
+      done
+   fi
+   for address in "${addresses[@]}"
    do
-      local address="10.0.0.$((9 + index))"
       if timeout 3s "${mothership_bin}" probeTestCluster "${cluster_name}" "${address}" "${deploy_ping_port}" "${deploy_ping_payload}" "${deploy_ping_expect}" 1500 0 >/dev/null 2>&1
       then
          successes=$((successes + 1))
@@ -1221,12 +1254,14 @@ run_update_continuity_sample()
 # and it never touches machines, BPF state or Prodigy installs.
 upgrade_probe_round()
 {
+   # One fresh client connection per machine per round, all through the
+   # balancer-served public endpoint.
    local index output
    for index in $(seq 1 "${machines}")
    do
       output="${tmpdir}/upgrade-probe.log"
       mothership_locked_retry "${output}" timeout 3s "${mothership_bin}" probeTestCluster "${cluster_name}" \
-         "10.0.0.$((9 + index))" "${deploy_ping_port}" "${deploy_ping_payload}" "${deploy_ping_expect}" 700 0 || true
+         "${upgrade_public_address}" "${deploy_ping_port}" "${deploy_ping_payload}" "${deploy_ping_expect}" 700 0 || true
    done
 }
 

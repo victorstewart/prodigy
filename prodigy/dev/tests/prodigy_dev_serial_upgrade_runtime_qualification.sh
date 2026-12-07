@@ -43,9 +43,17 @@ case "${case_name}" in
       ;;
 esac
 
+# Clients reach the application only through a Mothership-registered wormhole
+# address on the fake IPv4 boundary, so Prodigy attaches its balancer inside
+# each fake machine. That attachment stays an explicit operator authorization.
+[[ "${PRODIGY_DEV_ALLOW_BPF_ATTACH:-0}" == 1 ]] ||
+   { echo "FAIL: serial-upgrade qualification requires PRODIGY_DEV_ALLOW_BPF_ATTACH=1 for the balancer-served endpoint" >&2; exit 2; }
+grep -q '__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__' "${application_plan}" ||
+   { echo "FAIL: application plan must expose a wormhole on __UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__" >&2; exit 2; }
+
 exec "${launcher}" "${source_prodigy}" \
    "--mothership-bin=${source_mothership}" \
-   --machines=3 --brains=3 \
+   --machines=3 --brains=3 --enable-fake-ipv4-boundary=1 \
    "--deploy-plan-json=${application_plan}" \
    "--deploy-container-zstd=${application_artifact}" \
    --deploy-report-application=SerialUpgradeApp \

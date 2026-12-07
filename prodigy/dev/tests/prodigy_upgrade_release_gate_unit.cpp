@@ -406,16 +406,24 @@ struct JournalScenario {
   const char *faultMode = "flap";
   uint32_t faultIndex = 2; // followerA
   int64_t faultStart = 0, faultEnd = 0;
-  // Probe failures: address index (1-based) and time.
+  // Probe failures: public endpoint index (1-based) and time.
   Vector<std::pair<uint32_t, int64_t>> failedProbes = {};
   int64_t probeGapStart = 0, probeGapEnd = 0;
   bool completion = true;
   bool secondIncarnation = false;
+  uint32_t endpoints = 1;
+  uint32_t probedEndpoints = 0; // 0: every endpoint
 };
 
 static const char *machineAddress(uint32_t index)
 {
   static const char *addresses[] = {"10.0.0.10", "10.0.0.11", "10.0.0.12"};
+  return addresses[index - 1];
+}
+
+static const char *publicEndpoint(uint32_t index)
+{
+  static const char *addresses[] = {"198.18.0.1", "198.18.0.2"};
   return addresses[index - 1];
 }
 
@@ -458,14 +466,16 @@ static ProdigyUpgradeQualificationVerdict evaluateScenario(const JournalScenario
   for (int64_t at = 8000; at <= completedAt + 5000; at += 250)
   {
     if (scenario.probeGapStart != 0 && at > scenario.probeGapStart && at < scenario.probeGapEnd) continue;
-    for (uint32_t index = 1; index <= 3; ++index)
+    const uint32_t probed = scenario.probedEndpoints == 0 ? scenario.endpoints : scenario.probedEndpoints;
+    for (uint32_t index = 1; index <= probed; ++index)
     {
+      // The fault interrupts client traffic through the balancer until it ends.
       bool success = true;
-      if (scenario.faultInjected && index == scenario.faultIndex && at >= scenario.faultStart && at < scenario.faultEnd) success = false;
+      if (scenario.faultInjected && at >= scenario.faultStart && at < scenario.faultEnd) success = false;
       for (const auto& failed : scenario.failedProbes)
         if (failed.first == index && failed.second == at) success = false;
       journals.probes.snprintf_add<"probe atMs={itoa} address={} port=19090 success={itoa}\n"_ctv>(
-          uint64_t(at), String(machineAddress(index)), uint64_t(success ? 1 : 0));
+          uint64_t(at), String(publicEndpoint(index)), uint64_t(success ? 1 : 0));
     }
   }
   if (scenario.faultInjected)
@@ -476,6 +486,7 @@ static ProdigyUpgradeQualificationVerdict evaluateScenario(const JournalScenario
   input.caseName = scenario.caseName;
   input.targetBundleSHA256 = text(targetDigest);
   for (uint32_t index = 1; index <= 3; ++index) input.machineAddresses.push_back(text(machineAddress(index)));
+  for (uint32_t index = 1; index <= scenario.endpoints; ++index) input.endpointAddresses.push_back(text(publicEndpoint(index)));
   input.machineUUIDs.push_back(masterUUID);
   input.machineUUIDs.push_back(followerA);
   input.machineUUIDs.push_back(followerB);
@@ -509,7 +520,7 @@ static void testEvaluator(void)
          "serial-normal with continuous successful probes passes");
 
   JournalScenario dropped = normal;
-  dropped.failedProbes.push_back({3, 12000});
+  dropped.failedProbes.push_back({1, 12000});
   verdict = evaluateScenario(dropped);
   expect(!verdict.pass && verdict.probeFailures == 1, "one failed probe during the rollout fails serial-normal");
 
@@ -536,11 +547,22 @@ static void testEvaluator(void)
   flap.faultEnd = flap.faultStart + 1500;
   verdict = evaluateScenario(flap);
   expect(verdict.pass && verdict.faultExcusedFailures > 0 && verdict.probeFailures == 0,
-         "follower link flap excuses only the faulted endpoint during its outage");
+         "follower link flap excuses public endpoint failures only during its outage");
 
   JournalScenario collateral = flap;
-  collateral.failedProbes.push_back({3, flap.faultStart + 500 - (flap.faultStart + 500) % 250});
-  expect(!evaluateScenario(collateral).pass, "a failure on a non-faulted endpoint during a fault fails qualification");
+  const int64_t afterRecovery = flap.faultEnd + 1000 - (flap.faultEnd + 1000) % 250;
+  collateral.failedProbes.push_back({1, afterRecovery});
+  expect(!evaluateScenario(collateral).pass, "a public endpoint failure after it recovered from the fault fails qualification");
+
+  JournalScenario twoEndpoints = normal;
+  twoEndpoints.endpoints = 2;
+  expect(evaluateScenario(twoEndpoints).pass, "every registered public endpoint sampled continuously passes");
+  JournalScenario unprobedEndpoint = twoEndpoints;
+  unprobedEndpoint.probedEndpoints = 1;
+  expect(!evaluateScenario(unprobedEndpoint).pass, "a registered public endpoint that was never probed fails qualification");
+  JournalScenario noEndpoints = normal;
+  noEndpoints.endpoints = 0;
+  expect(!evaluateScenario(noEndpoints).pass, "a run with no balancer-served public endpoint fails qualification");
 
   JournalScenario wrongMachine = flap;
   wrongMachine.faultIndex = 3;
@@ -562,7 +584,7 @@ static void testEvaluator(void)
   crash.faultIndex = 1;
   crash.faultStart = firstFollowerReadyObservedAt() + 100;
   crash.faultEnd = crash.faultStart + 2000;
-  expect(evaluateScenario(crash).pass, "controller crash of the coordinator with only its own endpoint interrupted passes");
+  expect(evaluateScenario(crash).pass, "controller crash of the coordinator interrupting clients only during the crash passes");
 
   JournalScenario crashFollower = crash;
   crashFollower.faultIndex = 3;

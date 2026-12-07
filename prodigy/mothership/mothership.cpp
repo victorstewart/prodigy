@@ -15464,9 +15464,24 @@ private:
     mothershipDeriveUpgradeWorkloadEvidence(finalReport, activeDeployments, true, workloads);
     input.finalWorkloadsHealthy = workloads.complete && workloads.baselineHealthy;
 
+    // The required client endpoints are every single-address wormhole prefix
+    // registered on this cluster, as the master reports them now.
+    RoutableSubnetRegistryReport routable = {};
+    if (!readRoutableSubnets(cluster, routable, failure)) reject(failure.c_str());
+    for (const DistributableExternalSubnet& subnet : routable.subnets)
+    {
+      if (subnet.usage != ExternalSubnetUsage::wormholes) continue;
+      char address[INET6_ADDRSTRLEN] = {0};
+      if ((subnet.subnet.network.is6 ? subnet.subnet.cidr != 128 : subnet.subnet.cidr != 32) ||
+          ::inet_ntop(subnet.subnet.network.is6 ? AF_INET6 : AF_INET, subnet.subnet.network.v6, address, sizeof(address)) == nullptr)
+        reject("qualification wormhole prefixes must each be one routable address");
+      input.endpointAddresses.push_back(String(address));
+    }
+
     ProdigyUpgradeQualificationVerdict verdict = prodigyEvaluateUpgradeQualification(input);
-    basics_log("sealUpgradeQualification evaluated case=%s pass=%u followerTransitions=%llu probeSamples=%llu probeFailures=%llu faultExcusedFailures=%llu incarnations=%u dispatchedAtMs=%lld completedAtMs=%lld failure=%s\n",
-               caseName.c_str(), unsigned(verdict.pass), (unsigned long long)verdict.followerTransitions,
+    basics_log("sealUpgradeQualification evaluated case=%s endpoints=%u pass=%u followerTransitions=%llu probeSamples=%llu probeFailures=%llu faultExcusedFailures=%llu incarnations=%u dispatchedAtMs=%lld completedAtMs=%lld failure=%s\n",
+               caseName.c_str(), unsigned(input.endpointAddresses.size()), unsigned(verdict.pass),
+               (unsigned long long)verdict.followerTransitions,
                (unsigned long long)verdict.probeSamples, (unsigned long long)verdict.probeFailures,
                (unsigned long long)verdict.faultExcusedFailures, unsigned(input.incarnations.size()),
                (long long)input.updateDispatchedAtMs, (long long)input.completionObservedAtMs,
