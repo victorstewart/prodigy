@@ -14775,6 +14775,29 @@ REMOTE_RUNTIME
         require(request.requiredStagingBytes!=0 && validateFreshRuntimeUpgradeAdmission(approved,admission,architecture,&cluster,
                   request,true,report,input,failure,RuntimeAdmissionValidation::executeCohortRecovery),
                 "recovery fresh typed upgrade admission failed");
+        // Upgrade admission authenticates the whole Brain cohort but does not
+        // carry each workload's topology.  Read each currently materialized
+        // stateful deployment through the normal identity owner before any
+        // recovery record or writer fence is admitted.
+        ClusterStatusReport workloads = {};
+        require(readManagedClusterStatus(cluster,workloads,failure) && workloads.hasTopology &&
+                    workloads.topology == currentTopology,
+                "recovery current workload topology observation is unavailable");
+        for (const ApplicationStatusReport& application : workloads.applicationReports)
+          for (const DeploymentStatusReport& deployment : application.deploymentReports)
+          {
+            if (!deployment.isStateful || deployment.nDeployed == 0) continue;
+            require(application.applicationID != 0 && deployment.versionID != 0 &&
+                        deployment.versionID < (uint64_t(1) << 48),
+                    "recovery current stateful deployment identity is invalid");
+            const uint64_t deploymentID = (uint64_t(application.applicationID) << 48) | deployment.versionID;
+            DeploymentIdentityReport identity = {};
+            require(readDeploymentIdentity(cluster,deploymentID,identity,failure) &&
+                        identity.applicationID == application.applicationID && identity.versionID == deployment.versionID &&
+                        identity.nShardGroups == deployment.nShardGroups &&
+                        prodigyRetainedRecoveryLiveStatefulTopologySupported(identity,&failure),
+                    "recovery retained bootstrap preflight rejected a live stateful deployment");
+          }
       };
       if (!recorded) {
         preflight();

@@ -77,6 +77,34 @@ static inline bool prodigyRetainedRecoveryFail(String *failure, const char *reas
   return false;
 }
 
+// The remote recovery controller observes this signed report before it fences
+// the service.  This is intentionally only a negative-capability test: the
+// bootstrap predicate below remains the full authority for supported one-shard
+// shapes.  A zero/partial observation is not evidence that a multi-shard
+// deployment became one shard during failover, so it cannot authorize a fence.
+static inline bool prodigyRetainedRecoveryLiveStatefulTopologySupported(
+    const DeploymentIdentityReport& report, String *failure = nullptr)
+{
+  if (!prodigyDeploymentIdentityReportVersionSupported(report.version, 2) ||
+      !report.found || !report.live || !report.isStateful || report.clusterUUID == 0 ||
+      report.deploymentID == 0 || report.applicationID == 0 ||
+      report.versionID != (report.deploymentID & ((uint64_t(1) << 48) - 1)))
+  {
+    return prodigyRetainedRecoveryFail(failure, "retained recovery live stateful identity is incomplete");
+  }
+  if (report.nShardGroups == 0)
+  {
+    return prodigyRetainedRecoveryFail(failure,
+        "retained recovery live stateful shard cardinality is unproven");
+  }
+  if (report.nShardGroups != 1)
+  {
+    return prodigyRetainedRecoveryFail(failure,
+        "retained recovery does not support an active multi-shard stateful deployment");
+  }
+  return true;
+}
+
 // ContainerView keeps a mesh role only if the generated launch services expose
 // it. Keep this projection beside the retained bootstrap builder so every
 // retained authority check validates the same role shape.

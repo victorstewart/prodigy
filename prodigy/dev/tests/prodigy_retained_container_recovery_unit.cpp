@@ -204,6 +204,35 @@ static void expectDormantBridgeRecovery()
   assert(!recover());
 }
 
+static void expectLiveStatefulTopologyPreflight(void)
+{
+  DeploymentIdentityReport identity = {};
+  identity.version = 2;
+  identity.found = true;
+  identity.live = true;
+  identity.clusterUUID = 0x101;
+  identity.applicationID = 3;
+  identity.versionID = 9;
+  identity.deploymentID = (uint64_t(identity.applicationID) << 48) | identity.versionID;
+  identity.isStateful = true;
+  identity.nShardGroups = 1;
+  String failure = {};
+  assert(prodigyRetainedRecoveryLiveStatefulTopologySupported(identity, &failure));
+
+  identity.nShardGroups = 3;
+  assert(!prodigyRetainedRecoveryLiveStatefulTopologySupported(identity, &failure));
+  assert(failure == "retained recovery does not support an active multi-shard stateful deployment"_ctv);
+
+  identity.nShardGroups = 1;
+  identity.versionID += 1;
+  assert(!prodigyRetainedRecoveryLiveStatefulTopologySupported(identity, &failure));
+
+  identity.versionID -= 1;
+  identity.nShardGroups = 0;
+  assert(!prodigyRetainedRecoveryLiveStatefulTopologySupported(identity, &failure));
+  assert(failure == "retained recovery live stateful shard cardinality is unproven"_ctv);
+}
+
 static void expectReplicaAndShardableRecovery()
 {
   DeploymentPlan plan=deployment(true);plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;plan.stateful.neverShard=false;
@@ -426,6 +455,7 @@ int main()
   expectDormantBridgeRecovery();
   expectValidStateless();
   expectValidStateful();
+  expectLiveStatefulTopologyPreflight();
 
   DeploymentPlan plan = deployment(false);
   ContainerParameters parameters = parametersFor(plan);
