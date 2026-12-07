@@ -1054,9 +1054,17 @@ provider_netns_handle_root="$PWD/netns"
 adopted_mode=0
 stat() { [[ "$*" == *'/proc/self/ns/mnt'* ]] && { printf 11; return; }; [[ "$*" == *'/proc/1/ns/mnt'* ]] && { printf 1; return; }; command stat "$@"; }
 mount() { printf '%s\n' "$*" >> "$PWD/mounts"; }
-findmnt() { printf tmpfs; }
+# iproute2 self-binds /run/netns on hosts with named namespaces, so the
+# mountpoint lists the host bind beneath the fresh tmpfs.
+findmnt() { printf 'tmpfs tmpfs[/netns]\ntmpfs tmpfs\n'; }
 fresh_provider_netns_handles
 [[ -d "$provider_netns_handle_root" && -f "$PWD/mounts" ]]
+touch "$provider_netns_handle_root/host-handle"
+if fresh_provider_netns_handles; then exit 1; fi
+rm -f "$provider_netns_handle_root/host-handle"
+findmnt() { printf 'tmpfs tmpfs[/netns]\n'; }
+if fresh_provider_netns_handles; then exit 1; fi
+findmnt() { printf 'tmpfs tmpfs[/netns]\ntmpfs tmpfs\n'; }
 rm -rf "$provider_netns_handle_root" "$PWD/mounts"; mkdir "$PWD/target"; ln -s "$PWD/target" "$provider_netns_handle_root"
 if fresh_provider_netns_handles; then exit 1; fi
 [[ ! -e "$PWD/mounts" ]]
@@ -1081,7 +1089,7 @@ if fresh_provider_netns_handles; then exit 1; fi
   int status = 0; pid_t waited = -1;
   if (child > 0) do { waited = ::waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
   suite.expect(written && child > 0 && waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
-               "fresh_provider_private_netns_handles_create_absent_directory_reject_symlink_and_preserve_adoption");
+               "fresh_provider_private_netns_handles_create_absent_directory_reject_symlink_and_preserve_adoption_over_host_netns_bind");
   std::error_code error;
   std::filesystem::remove_all(temporary, error);
 }

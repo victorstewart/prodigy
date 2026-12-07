@@ -4505,7 +4505,11 @@ fresh_provider_netns_handles()
    mkdir -p "${provider_netns_handle_root}" || return 1
    [[ -d "${provider_netns_handle_root}" && ! -L "${provider_netns_handle_root}" ]] || return 1
    mount -t tmpfs -o mode=0700,nosuid,nodev tmpfs "${provider_netns_handle_root}" || return 1
-   [[ "$(findmnt -n -o FSTYPE -T "${provider_netns_handle_root}")" == tmpfs ]]
+   # The host may already self-bind /run/netns (iproute2 does for named
+   # namespaces), so the mountpoint can list stacked mounts. Require that the
+   # topmost one is the fresh, empty tmpfs mounted above.
+   [[ "$(findmnt -rn -o FSTYPE,SOURCE --mountpoint "${provider_netns_handle_root}" | tail -n 1)" == "tmpfs tmpfs" ]] || return 1
+   [[ -z "$(ls -A "${provider_netns_handle_root}")" ]]
 }
 
 adopted_mode=0
