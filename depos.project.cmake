@@ -6,6 +6,13 @@
 # and propagates imported object artifacts through dependency interfaces.
 set(DEPOS_BOOTSTRAP_VERSION "0.5.7" CACHE STRING "Pinned depos version used by prodigy" FORCE)
 
+# Basics pins its own copies of these network/crypto packages. Prodigy's
+# DepoFiles are the single source of truth for their versions, so security
+# bumps in depofiles/ also retarget the Basics DEPENDS lines; otherwise depos
+# would resolve the older Basics pin first and reject Prodigy's request.
+set(PRODIGY_DEPOFILES_ROOT "${CMAKE_CURRENT_LIST_DIR}/depofiles")
+set(PRODIGY_BASICS_PRODIGY_PINNED_DEPENDENCIES openssl zlib cares nghttp2 libcurl libssh2)
+
 set(
   PRODIGY_RELEASE_DEPOFILE_CACHE_DIR
   "${CMAKE_CURRENT_LIST_DIR}/.run/release-depofiles"
@@ -256,6 +263,29 @@ function(_prodigy_patch_basics_depofile_for_dependency_versions out_var source_d
     )
     set(_prodigy_patched TRUE)
   endif()
+
+  foreach(_prodigy_pinned_package IN LISTS PRODIGY_BASICS_PRODIGY_PINNED_DEPENDENCIES)
+    set(_prodigy_pinned_depofile "${PRODIGY_DEPOFILES_ROOT}/${_prodigy_pinned_package}.DepoFile")
+    file(STRINGS "${_prodigy_pinned_depofile}" _prodigy_pinned_version_lines REGEX "^VERSION ")
+    list(LENGTH _prodigy_pinned_version_lines _prodigy_pinned_version_count)
+    if (NOT _prodigy_pinned_version_count EQUAL 1)
+      message(FATAL_ERROR "${_prodigy_pinned_depofile} must declare exactly one VERSION line.")
+    endif()
+    string(REGEX REPLACE "^VERSION " "" _prodigy_pinned_version "${_prodigy_pinned_version_lines}")
+    string(REGEX MATCH "DEPENDS ${_prodigy_pinned_package} VERSION [^\n]+"
+      _prodigy_existing_pinned_line "${_prodigy_basics_depofile_contents}")
+    set(_prodigy_pinned_line "DEPENDS ${_prodigy_pinned_package} VERSION ${_prodigy_pinned_version}")
+    if (NOT "${_prodigy_existing_pinned_line}" STREQUAL ""
+        AND NOT "${_prodigy_existing_pinned_line}" STREQUAL "${_prodigy_pinned_line}")
+      string(REPLACE
+        "${_prodigy_existing_pinned_line}"
+        "${_prodigy_pinned_line}"
+        _prodigy_basics_depofile_contents
+        "${_prodigy_basics_depofile_contents}"
+      )
+      set(_prodigy_patched TRUE)
+    endif()
+  endforeach()
 
   if (_prodigy_patched)
     file(SHA256 "${source_depofile}" _prodigy_source_depofile_sha256)

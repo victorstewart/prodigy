@@ -2469,6 +2469,12 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
               -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_focused_credential_unit_contract.cmake
    )
    add_test(
+      NAME prodigy_basics_security_dependency_override_contract
+      COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT}
+              -DPRODIGY_TEST_WORK_DIR=${CMAKE_BINARY_DIR}/basics-security-dependency-override-contract
+              -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_basics_security_dependency_override_contract.cmake
+   )
+   add_test(
       NAME prodigy_source_dependency_release_contract
       COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT}
               -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_source_dependency_release_contract.cmake
