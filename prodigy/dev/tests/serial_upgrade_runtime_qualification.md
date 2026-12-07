@@ -51,6 +51,10 @@ Implemented owners:
 
 Still open:
 
+- No end-to-end run has passed yet. Main refuses host-network applications,
+  so the only client path is a wormhole on the fake IPv4 boundary, and the
+  test provider needs `bpftool` for that boundary. The nuc1 build host has no
+  `bpftool`, so `createCluster` fails there before any rollout.
 - Step 4 below, the `postExecBundleDigestMismatch` fault, has no test-provider
   operation yet. It is not a required case.
 - A source release that predates typed rollout receipts cannot produce a
