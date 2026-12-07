@@ -973,6 +973,32 @@ static int runOverlayRemoteWithdrawalOnly(void)
   auto tunnel = control;
   reinterpret_cast<struct ipv6hdr *>(tunnel.data() + sizeof(struct ethhdr))->nexthdr = IPPROTO_IPV6;
   checkPacket(tunnel, false, "switchboard_host_egress_overlap_tunnel_passes_unchanged");
+  auto neighborAdvertisement = [&]() {
+    std::vector<uint8_t> frame(sizeof(struct ethhdr) + sizeof(struct ipv6hdr) +
+                               sizeof(struct icmp6_hdr) + sizeof(struct in6_addr));
+    std::memset(frame.data(), 0, frame.size());
+    auto *eth = reinterpret_cast<struct ethhdr *>(frame.data());
+    eth->h_proto = htons(ETH_P_IPV6);
+    auto *ipv6 = reinterpret_cast<struct ipv6hdr *>(eth + 1);
+    ipv6->version = 6;
+    ipv6->nexthdr = IPPROTO_ICMPV6;
+    ipv6->hop_limit = 255;
+    ipv6->payload_len = htons(sizeof(struct icmp6_hdr) + sizeof(struct in6_addr));
+    parseIPv6Bytes("fd00:10::f", ipv6->saddr.s6_addr);
+    std::memcpy(ipv6->daddr.s6_addr, underlayDestination, sizeof(ipv6->daddr.s6_addr));
+    auto *icmp = reinterpret_cast<struct icmp6_hdr *>(ipv6 + 1);
+    icmp->icmp6_type = 136; // RFC 4861 Neighbor Advertisement.
+    auto *target = reinterpret_cast<struct in6_addr *>(icmp + 1);
+    std::memcpy(target->s6_addr, ipv6->saddr.s6_addr, sizeof(target->s6_addr));
+    return frame;
+  };
+  auto nativeNeighborAdvertisement = neighborAdvertisement();
+  checkPacket(nativeNeighborAdvertisement, false,
+              "switchboard_host_egress_overlap_native_neighbor_advertisement_passes_unchanged");
+  auto malformedNeighborAdvertisement = nativeNeighborAdvertisement;
+  reinterpret_cast<struct ipv6hdr *>(malformedNeighborAdvertisement.data() + sizeof(struct ethhdr))->hop_limit = 64;
+  checkPacket(malformedNeighborAdvertisement, true,
+              "switchboard_host_egress_overlap_non_native_neighbor_advertisement_uses_hosted_route");
   auto containerPacket = makeIPv6L4EthernetFrame(source, underlayDestination, IPPROTO_TCP, 40000, 443);
   checkPacket(containerPacket, true, "switchboard_host_egress_overlap_container_hosted_route_still_encapsulates");
   switchboard_overlay_hosted_ingress_route4 hosted4 = {};
@@ -1144,11 +1170,17 @@ static bool installWormholeExposure(BPFProgram& program,
   }
 
   binding.addr4 = portal.addr4;
-  switchboard_wormhole_egress4_key key = {};
-  key.addr = portal.addr4;
-  key.port = targetPort;
-  key.proto = portal.proto;
-  return updateProgramMapElement(program, "wh_egress4"_ctv, key, binding);
+  switchboard_wormhole_egress4_key sharedKey = {};
+  sharedKey.addr = portal.addr4;
+  sharedKey.port = targetPort;
+  sharedKey.proto = portal.proto;
+  switchboard_wormhole_egress_key containerKey = {};
+  std::memcpy(containerKey.container, container, sizeof(containerKey.container));
+  containerKey.ipv4 = 1;
+  containerKey.port = targetPort;
+  containerKey.proto = portal.proto;
+  return updateProgramMapElement(program, "wh_egress4"_ctv, sharedKey, binding) &&
+         updateProgramMapElement(program, "wh_egress"_ctv, containerKey, binding);
 }
 
 static void exerciseHostIngressGenericPortal(TestSuite& suite, bool ipv6, uint8_t proto)
@@ -3331,10 +3363,23 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   binding4.port = portal4.port;
   binding4.proto = portal4.proto;
   binding4.owner_generation = 44;
+  switchboard_wormhole_egress_key exposure4Selected = {};
+  std::memcpy(exposure4Selected.container, selected, sizeof(exposure4Selected.container));
+  exposure4Selected.ipv4 = 1;
+  exposure4Selected.port = htons(8443);
+  exposure4Selected.proto = IPPROTO_UDP;
+  switchboard_wormhole_egress_key exposure4Replica2 = exposure4Selected;
+  std::memcpy(exposure4Replica2.container, replica2, sizeof(exposure4Replica2.container));
   expectNamed(updateProgramMapElement(host, "wh_egress4"_ctv, exposure4, binding4) &&
                   updateProgramMapElement(ingress, "wh_egress4"_ctv, exposure4, binding4) &&
-                  updateProgramMapElement(egress, "wh_egress4"_ctv, exposure4, binding4),
-              "installs_ipv4_shared_exposure_binding");
+                  updateProgramMapElement(egress, "wh_egress4"_ctv, exposure4, binding4) &&
+                  updateProgramMapElement(host, "wh_egress"_ctv, exposure4Selected, binding4) &&
+                  updateProgramMapElement(ingress, "wh_egress"_ctv, exposure4Selected, binding4) &&
+                  updateProgramMapElement(egress, "wh_egress"_ctv, exposure4Selected, binding4) &&
+                  updateProgramMapElement(host, "wh_egress"_ctv, exposure4Replica2, binding4) &&
+                  updateProgramMapElement(ingress, "wh_egress"_ctv, exposure4Replica2, binding4) &&
+                  updateProgramMapElement(egress, "wh_egress"_ctv, exposure4Replica2, binding4),
+              "installs_ipv4_container_authenticated_shared_owner_bindings");
 
   // A local client must use the same selected public portal as a remote
   // client. Exercise both directions through the two container egress roles:
@@ -3556,10 +3601,16 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   tcpBinding4.port = htons(444);
   tcpBinding4.proto = IPPROTO_TCP;
   tcpBinding4.owner_generation = 45;
+  switchboard_wormhole_egress_key tcpExposure4Selected = exposure4Selected;
+  tcpExposure4Selected.port = htons(8444);
+  tcpExposure4Selected.proto = IPPROTO_TCP;
   expectNamed(updateProgramMapElement(host, "wh_egress4"_ctv, tcpExposure4, tcpBinding4) &&
                   updateProgramMapElement(ingress, "wh_egress4"_ctv, tcpExposure4, tcpBinding4) &&
-                  updateProgramMapElement(egress, "wh_egress4"_ctv, tcpExposure4, tcpBinding4),
-              "installs_ipv4_tcp_shared_exposure_binding");
+                  updateProgramMapElement(egress, "wh_egress4"_ctv, tcpExposure4, tcpBinding4) &&
+                  updateProgramMapElement(host, "wh_egress"_ctv, tcpExposure4Selected, tcpBinding4) &&
+                  updateProgramMapElement(ingress, "wh_egress"_ctv, tcpExposure4Selected, tcpBinding4) &&
+                  updateProgramMapElement(egress, "wh_egress"_ctv, tcpExposure4Selected, tcpBinding4),
+              "installs_ipv4_tcp_container_authenticated_shared_owner_binding");
 
   std::vector<uint8_t> privateTCP4 = makeIPv4L4EthernetFrame(client4, external4, IPPROTO_TCP, 49'157, 8444);
   std::vector<uint8_t> privateTCPReply4 = makeIPv4L4EthernetFrame(external4, client4, IPPROTO_TCP, 8444, 49'157);
@@ -3607,6 +3658,22 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   privateTCPPayloadHeader4->ack_seq = htonl(1);
   expectNamed(runNetkit(ingress, privateTCPPayload4, 0, packetOutput) == NETKIT_PASS,
               "private_ipv4_established_ack_payload_is_admitted");
+
+  // The portal retains owner_generation 45, but a reused container fragment
+  // presents a new endpoint incarnation. It must not inherit this established
+  // TCP row; restoring the exact old endpoint binding must admit it again.
+  switchboard_wormhole_egress_binding reusedFragmentBinding = tcpBinding4;
+  ++reusedFragmentBinding.owner_generation;
+  expectNamed(updateProgramMapElement(host, "wh_egress"_ctv, tcpExposure4Selected, reusedFragmentBinding) &&
+                  updateProgramMapElement(ingress, "wh_egress"_ctv, tcpExposure4Selected, reusedFragmentBinding) &&
+                  updateProgramMapElement(egress, "wh_egress"_ctv, tcpExposure4Selected, reusedFragmentBinding) &&
+                  runNetkit(ingress, privateTCPPayload4, 0, packetOutput) == NETKIT_DROP,
+              "private_ipv4_reused_fragment_generation_rejects_established_owner");
+  expectNamed(updateProgramMapElement(host, "wh_egress"_ctv, tcpExposure4Selected, tcpBinding4) &&
+                  updateProgramMapElement(ingress, "wh_egress"_ctv, tcpExposure4Selected, tcpBinding4) &&
+                  updateProgramMapElement(egress, "wh_egress"_ctv, tcpExposure4Selected, tcpBinding4) &&
+                  runNetkit(ingress, privateTCPPayload4, 0, packetOutput) == NETKIT_PASS,
+              "private_ipv4_restored_fragment_generation_admits_established_owner");
 
   clearWormholeFlows();
   expectNamed(runHost(publicOverlay4, hostOutput) == TC_ACT_REDIRECT &&

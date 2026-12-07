@@ -142,8 +142,10 @@ __attribute__((__always_inline__)) static inline int switchboardRewriteWormholeS
     return SWITCHBOARD_WORMHOLE_REPLY_NONE;
   }
 
-  struct switchboard_wormhole_egress_binding binding = {};
-  int disposition = switchboardWormholeReplyDispositionIPv4(iph, data_end, &binding);
+  __u32 scratchKey = 0;
+  struct switchboard_wormhole_egress_binding *binding = bpf_map_lookup_elem(&wh_bind4_tmp, &scratchKey);
+  if (!binding) return SWITCHBOARD_WORMHOLE_REPLY_DROP;
+  int disposition = switchboardWormholeReplyDispositionIPv4(iph, data_end, binding);
   if (disposition != SWITCHBOARD_WORMHOLE_REPLY_PUBLIC)
   {
     return disposition;
@@ -156,8 +158,8 @@ __attribute__((__always_inline__)) static inline int switchboardRewriteWormholeS
     return SWITCHBOARD_WORMHOLE_REPLY_DROP;
   }
 
-  __be32 bindingAddress = binding.addr4;
-  __be16 bindingPort = binding.port;
+  __be32 bindingAddress = binding->addr4;
+  __be16 bindingPort = binding->port;
 
   const __u64 rewriteFlags = switchboardPacketRewriteStoreFlags();
   __be32 oldSourceAddress = iph->saddr;

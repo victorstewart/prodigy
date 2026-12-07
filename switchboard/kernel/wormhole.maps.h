@@ -30,6 +30,15 @@ struct {
   __type(value, struct switchboard_wormhole_flow);
 } wh_flow_scratch SEC(".maps");
 
+// Temporary binding for one IPv4 BPF invocation. Nested claim/promotion uses
+// wh_flow_scratch independently, so it cannot overwrite this selected owner.
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct switchboard_wormhole_egress_binding);
+} wh_bind4_tmp SEC(".maps");
+
 struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
   __uint(max_entries, 1);

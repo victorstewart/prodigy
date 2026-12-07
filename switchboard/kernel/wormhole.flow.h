@@ -482,6 +482,65 @@ __attribute__((__always_inline__)) static inline bool switchboardWormholeExposur
   return true;
 }
 
+// IPv4 has no container address encoding to recover at the public boundary.
+// Once portal selection has named a container, keep its public-flow authority
+// keyed by that exact container instead of the shared IPv4 exposure tuple.
+__attribute__((__always_inline__)) static inline bool switchboardWormholeExposureKeyIPv4(const __u8 container[5],
+                                                                                      __be16 port,
+                                                                                      __u8 proto,
+                                                                                      struct switchboard_wormhole_egress_key *key)
+{
+  if (key == NULL || container == NULL || port == 0 || (proto != IPPROTO_TCP && proto != IPPROTO_UDP))
+  {
+    return false;
+  }
+
+  bpf_memset(key, 0, sizeof(*key));
+  bpf_memcpy(key->container, container, sizeof(key->container));
+  key->ipv4 = 1;
+  key->port = port;
+  key->proto = proto;
+  return true;
+}
+
+__attribute__((__always_inline__)) static inline bool switchboardIPv4WormholeBindingMatches(
+    const struct switchboard_wormhole_egress_binding *binding, __be32 externalAddress, __u8 proto)
+{
+  return binding != NULL && binding->owner_generation != 0 && binding->is_ipv6 == 0 &&
+         binding->addr4 == externalAddress && binding->proto == proto;
+}
+
+__attribute__((__always_inline__)) static inline struct switchboard_wormhole_egress_binding *
+switchboardIPv4PublishedBinding(__be32 address, __be16 port, __u8 protocol)
+{
+  struct switchboard_wormhole_egress4_key key = {.addr = address, .port = port, .proto = protocol};
+  return bpf_map_lookup_elem(&wh_egress4, &key);
+}
+
+// Authenticate the selected endpoint but contend for a single public tuple.
+__attribute__((__always_inline__)) static inline bool switchboardIPv4WormholeFlowBinding(
+    const struct switchboard_wormhole_egress_binding *containerBinding,
+    __be32 externalAddress, const struct switchboard_wormhole_egress_binding *portalBinding, __u8 proto,
+    struct switchboard_wormhole_egress_binding *flowBinding)
+{
+  if (flowBinding == NULL || !switchboardIPv4WormholeBindingMatches(containerBinding, externalAddress, proto))
+    return false;
+  if (switchboardIPv4WormholeBindingMatches(portalBinding, externalAddress, proto) == false ||
+      portalBinding->port != containerBinding->port ||
+      portalBinding->admission_profile != containerBinding->admission_profile)
+  {
+    return false;
+  }
+
+  bpf_memcpy(flowBinding, containerBinding, sizeof(*flowBinding));
+  // v69 single-owner rows already encode the endpoint in owner_generation.
+  // Replicas sharing that lookup key also bind their exact incarnation here.
+  flowBinding->flow4.endpoint_generation = containerBinding->owner_generation == portalBinding->owner_generation
+      ? 0 : containerBinding->owner_generation;
+  flowBinding->owner_generation = portalBinding->owner_generation;
+  return true;
+}
+
 __attribute__((__always_inline__)) static inline bool switchboardWormholeFlowKeyFromTranslatedIngress(const struct flow_key *inbound,
                                                                                                        const struct container_id *containerID,
                                                                                                        __be16 targetPort,
@@ -675,13 +734,21 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv4(con
     return false;
   }
 
-  struct switchboard_wormhole_egress4_key exposed = {};
-  exposed.addr = portal->addr4;
-  exposed.port = targetPort;
-  exposed.proto = packet->flow.proto;
-  struct switchboard_wormhole_egress_binding *binding = bpf_map_lookup_elem(&wh_egress4, &exposed);
-  if (binding == NULL || binding->owner_generation == 0 || binding->is_ipv6 != 0 ||
-      binding->addr4 != portal->addr4 || binding->port != portal->port || binding->proto != portal->proto)
+  struct switchboard_wormhole_egress_key exposed = {};
+  if (switchboardWormholeExposureKeyIPv4(containerID->value, targetPort, packet->flow.proto, &exposed) == false)
+  {
+    return false;
+  }
+  struct switchboard_wormhole_egress_binding *binding = bpf_map_lookup_elem(&wh_egress, &exposed);
+  if (switchboardIPv4WormholeBindingMatches(binding, portal->addr4, packet->flow.proto) == false ||
+      binding->port != portal->port)
+  {
+    return false;
+  }
+  __u32 bindingScratchKey = 0;
+  struct switchboard_wormhole_egress_binding *flowBinding = bpf_map_lookup_elem(&wh_bind4_tmp, &bindingScratchKey);
+  if (switchboardIPv4WormholeFlowBinding(binding, portal->addr4,
+      switchboardIPv4PublishedBinding(portal->addr4, targetPort, packet->flow.proto), packet->flow.proto, flowBinding) == false)
   {
     return false;
   }
@@ -701,26 +768,15 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv4(con
   struct flow_key reply = {};
   reverse_flow_key(&translated, &reply);
 
-  int established = switchboardRefreshEstablishedWormholeFlow(&reply, binding, containerID->value,
+  int established = switchboardRefreshEstablishedWormholeFlow(&reply, flowBinding, containerID->value,
                                                                SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, false);
   if (established != SWITCHBOARD_WORMHOLE_OWNER_ABSENT)
   {
     return established == SWITCHBOARD_WORMHOLE_OWNER_MATCH;
   }
 
-  __u32 admissionScratchKey = 0;
-  struct switchboard_pair_admission_identity *admission = bpf_map_lookup_elem(&wh_adm_scratch, &admissionScratchKey);
-  if (admission == NULL)
-  {
-    return false;
-  }
-  bpf_memset(admission, 0, sizeof(*admission));
-  if (switchboardAuthorizePairAdmission(packet, portalSlot, containerID, binding, admission) == false)
-  {
-    return false;
-  }
-  return switchboardClaimWormholeFlowWithAdmission(&reply, binding, containerID->value,
-                                                    SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, admission);
+  return switchboardClaimWormholeFlow(&reply, flowBinding, containerID->value,
+                                      SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto);
 }
 
 __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv4(struct iphdr *iph,
@@ -767,16 +823,6 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv4(str
     targetPort = udp->dest;
   }
 
-  struct switchboard_wormhole_egress4_key exposed = {};
-  exposed.addr = iph->daddr;
-  exposed.port = targetPort;
-  exposed.proto = iph->protocol;
-  struct switchboard_wormhole_egress_binding *configured = bpf_map_lookup_elem(&wh_egress4, &exposed);
-  if (configured == NULL)
-  {
-    return publicIngress == false;
-  }
-
   struct flow_key inbound = {};
   inbound.src = iph->saddr;
   inbound.dst = iph->daddr;
@@ -790,6 +836,25 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv4(str
   {
     return false;
   }
+
+  struct switchboard_wormhole_egress_key exposed = {};
+  if (switchboardWormholeExposureKeyIPv4(container, targetPort, iph->protocol, &exposed) == false)
+  {
+    return publicIngress == false;
+  }
+  struct switchboard_wormhole_egress_binding *configured = bpf_map_lookup_elem(&wh_egress, &exposed);
+  if (switchboardIPv4WormholeBindingMatches(configured, iph->daddr, iph->protocol) == false)
+  {
+    return publicIngress == false;
+  }
+  __u32 bindingScratchKey = 0;
+  struct switchboard_wormhole_egress_binding *flowBinding = bpf_map_lookup_elem(&wh_bind4_tmp, &bindingScratchKey);
+  if (switchboardIPv4WormholeFlowBinding(configured, iph->daddr,
+      switchboardIPv4PublishedBinding(iph->daddr, targetPort, iph->protocol), iph->protocol, flowBinding) == false)
+  {
+    return publicIngress == false;
+  }
+  configured = flowBinding;
 
   if (publicIngress)
   {
@@ -1185,27 +1250,37 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
   reply.port16[0] = sourcePort;
   reply.port16[1] = destPort;
   reply.proto = iph->protocol;
-  struct switchboard_wormhole_egress4_key exposed = {};
-  exposed.addr = iph->saddr;
-  exposed.port = sourcePort;
-  exposed.proto = iph->protocol;
-  struct switchboard_wormhole_egress_binding *configured = bpf_map_lookup_elem(&wh_egress4, &exposed);
-  if (configured == NULL)
-  {
-    return SWITCHBOARD_WORMHOLE_REPLY_NONE;
-  }
-  if (configured->owner_generation == 0 || configured->is_ipv6 != 0 || configured->proto != iph->protocol)
-  {
-    return SWITCHBOARD_WORMHOLE_REPLY_DROP;
-  }
-  struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(&reply, configured->owner_generation);
-  struct switchboard_wormhole_flow *established = bpf_map_lookup_elem(&wh_flows, &ownerKey);
-  struct switchboard_wormhole_flow *pending = established == NULL ? bpf_map_lookup_elem(&wh_pending, &ownerKey) : NULL;
+  // Ordinary egress has no public exposure and proceeds to its network policy.
+  const struct switchboard_wormhole_egress_binding *published =
+      switchboardIPv4PublishedBinding(iph->saddr, sourcePort, iph->protocol);
+  if (!published) return SWITCHBOARD_WORMHOLE_REPLY_NONE;
   __u8 container[5] = {};
   if (switchboardCurrentContainerID(container) == false)
   {
     return SWITCHBOARD_WORMHOLE_REPLY_DROP;
   }
+
+  struct switchboard_wormhole_egress_key exposed = {};
+  if (switchboardWormholeExposureKeyIPv4(container, sourcePort, iph->protocol, &exposed) == false)
+  {
+    return SWITCHBOARD_WORMHOLE_REPLY_NONE;
+  }
+  struct switchboard_wormhole_egress_binding *configured = bpf_map_lookup_elem(&wh_egress, &exposed);
+  if (switchboardIPv4WormholeBindingMatches(configured, iph->saddr, iph->protocol) == false)
+  {
+    return SWITCHBOARD_WORMHOLE_REPLY_DROP;
+  }
+  // `binding` is the existing reply-output scratch owned by this caller.  Use
+  // it for the effective flow binding so this inlined path does not retain a
+  // second egress binding across the verifier's call chain.
+  if (switchboardIPv4WormholeFlowBinding(configured, iph->saddr, published, iph->protocol, binding) == false)
+  {
+    return SWITCHBOARD_WORMHOLE_REPLY_DROP;
+  }
+  configured = binding;
+  struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(&reply, configured->owner_generation);
+  struct switchboard_wormhole_flow *established = bpf_map_lookup_elem(&wh_flows, &ownerKey);
+  struct switchboard_wormhole_flow *pending = established == NULL ? bpf_map_lookup_elem(&wh_pending, &ownerKey) : NULL;
   return switchboardResolveWormholeReplyOwnership(established,
                                                   pending,
                                                   configured,

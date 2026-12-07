@@ -41,6 +41,7 @@ suffix=42424242
 edge="vdh${suffix}"
 parent_edge="vdp${suffix}"
 parent="pvd-p-${runtime}"
+worker="pvd-m2-${runtime}"
 workspace="${root}/workspace"
 bpffs="${workspace}/boundary-bpffs"
 bin="${root}/bin"
@@ -52,6 +53,7 @@ cleanup() {
   [[ -z "${fixture_provider_pid}" ]] || { kill "${fixture_provider_pid}" 2>/dev/null || true; wait "${fixture_provider_pid}" 2>/dev/null || true; }
   [[ -z "${server_pid}" ]] || { kill "${server_pid}" 2>/dev/null || true; wait "${server_pid}" 2>/dev/null || true; }
   ip netns del "${parent}" 2>/dev/null || true
+  ip netns del "${worker}" 2>/dev/null || true
   ip link del "${edge}" 2>/dev/null || true
   umount "${bpffs}" 2>/dev/null || true
 }
@@ -66,7 +68,8 @@ mount -t sysfs sysfs /sys
 # Extract the provider operation under test together with its real
 # source-owned boundary resolver.  The fixture supplies the same veth/netns
 # ownership facts that resolver verifies; it must not substitute one.
-awk '/^vdc_interface_suffix\(\)/ {on=1} on {print} /^disable_owned_boundary_host_tx_checksum\(\)/ {exit}' "${provider}" | sed '$d' > "${root}/policy.sh"
+grep '^readonly public_ingress_mtu=' "${provider}" > "${root}/policy.sh"
+awk '/^vdc_interface_suffix\(\)/ {on=1} on {print} /^disable_owned_boundary_host_tx_checksum\(\)/ {exit}' "${provider}" | sed '$d' >> "${root}/policy.sh"
 awk '/^public_ingress_policy\(\)/ {on=1} on {print} /^repair_transport\(\)/ {exit}' "${provider}" | sed '$d' >> "${root}/policy.sh"
 grep -q '^vdc_resolve_owned_boundary()' "${root}/policy.sh"
 grep -q '^public_ingress_policy()' "${root}/policy.sh"
@@ -108,6 +111,43 @@ exec /usr/sbin/iptables-restore "$@"
 EOF
 chmod 0755 "${bin}/iptables-restore"
 
+real_ip="$(command -v ip)"
+export real_ip
+cat > "${bin}/ip" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${PUBLIC_INGRESS_TEST_FAIL_ROUTE:-}" && " $* " == *" route add ${PUBLIC_INGRESS_TEST_FAIL_ROUTE} "* ]]; then
+  exit 89
+fi
+if [[ -n "${PUBLIC_INGRESS_TEST_FAIL_LOOKUP:-}" && " $* " == *" route get ${PUBLIC_INGRESS_TEST_FAIL_LOOKUP} "* ]]; then
+  exit 90
+fi
+exec "${real_ip}" "$@"
+EOF
+chmod 0755 "${bin}/ip"
+cat > "${bin}/sitecustomize.py" <<'PY'
+import os
+import pathlib
+import subprocess
+replace = os.replace
+def fail_ingress_receipt(source, target):
+    if (str(target).endswith('/virtual-datacenter.public-ingress-source') and
+            pathlib.Path(source).read_text().startswith('198.18.0.1,198.18.0.2\n')):
+        raise OSError('injected ingress receipt persistence failure')
+    return replace(source, target)
+if os.environ.get('PUBLIC_INGRESS_TEST_FAIL_PUBLISH') == '1':
+    os.replace = fail_ingress_receipt
+crash_destination = os.environ.get('PUBLIC_INGRESS_TEST_CRASH_AFTER_ROUTE')
+if crash_destination:
+    run = subprocess.run
+    action = os.environ.get('PUBLIC_INGRESS_TEST_CRASH_ROUTE_ACTION', 'add')
+    def crash_after_route(args, **kwargs):
+        result = run(args, **kwargs)
+        if result.returncode == 0 and ' route ' + action + ' ' + crash_destination + ' ' in ' '.join(args) + ' ':
+            os._exit(99)
+        return result
+    subprocess.run = crash_after_route
+PY
+
 cat > "${root}/server.py" <<'PY'
 import pathlib,socket,sys,threading
 out=pathlib.Path(sys.argv[1]); host,port,label=sys.argv[2],int(sys.argv[3]),sys.argv[4]; out.mkdir(parents=True,exist_ok=True)
@@ -136,7 +176,7 @@ PY
 
 start_servers() {
   rm -rf "${root}/observed"; mkdir -p "${root}/observed"
-  ip netns exec "${parent}" python3 "${root}/server.py" "${root}/observed" "$1" "$2" "$3" & server_pid=$!
+  ip netns exec "${4:-$parent}" python3 "${root}/server.py" "${root}/observed" "$1" "$2" "$3" & server_pid=$!
   sleep .2
 }
 run_client() { python3 "${root}/client.py" "$1" "$2" "$3" "${root}/observed" "${4:-203.0.113.2}"; wait "${server_pid}"; }
@@ -233,6 +273,114 @@ assert_eq "${root}/observed/selected.tcp.peer" 172.31.0.1
 assert_eq "${root}/observed/selected.udp.peer" 172.31.0.1
 assert_eq "${root}/observed/selected.tcp.reply" 198.18.0.2
 assert_eq "${root}/observed/selected.udp.reply" 198.18.0.2
+
+# The /16 fallback and generated machine routes are already provider-owned.
+# Explicit wormhole /32s go over the VDC bridge to a different machine.
+ip netns add "${worker}"
+ip -n "${parent}" link add vdcbr0 type bridge
+ip -n "${parent}" addr add 10.0.0.1/24 dev vdcbr0
+ip -n "${parent}" link set vdcbr0 up
+ip -n "${parent}" link add vp2 type veth peer name bond0 netns "${worker}"
+ip -n "${parent}" link set vp2 master vdcbr0
+ip -n "${parent}" link set vp2 up
+ip -n "${worker}" link set bond0 up
+ip -n "${worker}" link set lo up
+ip -n "${worker}" addr add 10.0.0.11/24 dev bond0
+ip -n "${worker}" route add default via 10.0.0.1
+ip netns exec "${parent}" sysctl -q -w net.ipv4.ip_forward=1
+ip -n "${parent}" route add 198.18.0.0/16 via 10.0.0.10 dev vdcbr0 src 10.0.0.1 mtu 1500
+ip -n "${parent}" route add 198.18.0.11/32 via 10.0.0.11 dev vdcbr0 src 10.0.0.1 mtu 1500
+for address in 198.18.0.1 198.18.0.2; do
+  ip -n "${parent}" addr del "${address}/32" dev lo
+  ip -n "${worker}" addr add "${address}/32" dev lo
+done
+pair=198.18.0.1/32=10.0.0.11,198.18.0.2/32=10.0.0.11
+assert_no_explicit_routes() {
+  for address in 198.18.0.1 198.18.0.2; do
+    [[ -z "$(ip -n "${parent}" route show exact "${address}/32")" ]]
+    ip -n "${parent}" route get "${address}" | grep -q 'via 10.0.0.10 dev vdcbr0'
+  done
+}
+configure_public_ingress_source "${workspace}" '' 198.18.0.2
+receipt="${workspace}/virtual-datacenter.public-ingress-source"
+assert_eq "${receipt}" 198.18.0.2
+transition=("${workspace}" 198.18.0.2 198.18.0.1,198.18.0.2 '' "${pair}")
+if PUBLIC_INGRESS_TEST_FAIL_ROUTE=198.18.0.2/32 configure_public_ingress_source "${transition[@]}" >"${root}/route-failure" 2>&1; then exit 1; fi
+grep -q 'route add 198.18.0.2/32' "${root}/route-failure"
+assert_no_explicit_routes
+assert_policy 198.18.0.2
+assert_eq "${receipt}" 198.18.0.2
+if PUBLIC_INGRESS_TEST_FAIL_LOOKUP=198.18.0.2 configure_public_ingress_source "${transition[@]}" >"${root}/lookup-failure" 2>&1; then exit 1; fi
+grep -q 'route get 198.18.0.2' "${root}/lookup-failure"
+assert_no_explicit_routes
+assert_policy 198.18.0.2
+assert_eq "${receipt}" 198.18.0.2
+if PYTHONPATH="${bin}" PUBLIC_INGRESS_TEST_FAIL_PUBLISH=1 configure_public_ingress_source "${transition[@]}" >"${root}/persist-failure" 2>&1; then exit 1; fi
+grep -q 'injected ingress receipt persistence failure' "${root}/persist-failure"
+assert_no_explicit_routes
+assert_policy 198.18.0.2
+assert_eq "${receipt}" 198.18.0.2
+
+crash_after_first_route() {
+  local result=0
+  local -a arguments=("${workspace}" 198.18.0.2 198.18.0.2 '' "${pair}")
+  PYTHONPATH="${bin}" PUBLIC_INGRESS_TEST_CRASH_AFTER_ROUTE=198.18.0.1/32 configure_public_ingress_source "${arguments[@]}" || result=$?
+  [[ "${result}" -eq 99 ]]
+  grep -qx 'pending' "${receipt}"
+  ip -n "${parent}" route get 198.18.0.1 | grep -q 'via 10.0.0.11 dev vdcbr0'
+  [[ -z "$(ip -n "${parent}" route show exact 198.18.0.2/32)" ]]
+  assert_policy 198.18.0.2
+}
+crash_after_first_route
+if configure_public_ingress_source "${workspace}" 198.18.0.2 198.18.0.2 '' '' >"${root}/conflicting-retry" 2>&1; then exit 1; fi
+grep -q 'retry must match the exact pending ingress receipt' "${root}/conflicting-retry"
+ip -n "${parent}" route get 198.18.0.1 | grep -q 'via 10.0.0.11 dev vdcbr0'
+configure_public_ingress_source "${workspace}" 198.18.0.2 198.18.0.2 '' "${pair}"
+assert_policy 198.18.0.2
+# Replaying either the committed tuple or a lost provider acknowledgement is read-only.
+configure_public_ingress_source "${workspace}" 198.18.0.2 198.18.0.2 "${pair}" "${pair}"
+configure_public_ingress_source "${workspace}" 198.18.0.2 198.18.0.2 '' "${pair}"
+for address in 198.18.0.1 198.18.0.2; do
+  ip -n "${parent}" route get "${address}" | grep -q 'via 10.0.0.11 dev vdcbr0'
+done
+start_servers 198.18.0.1 443 worker-snat "${worker}"
+run_client 198.18.0.1 443 worker-snat
+assert_eq "${root}/observed/worker-snat.tcp.peer" 172.31.0.1
+assert_eq "${root}/observed/worker-snat.udp.peer" 172.31.0.1
+start_servers 198.18.0.2 443 worker-preserved "${worker}"
+run_client 198.18.0.2 443 worker-preserved
+assert_eq "${root}/observed/worker-preserved.tcp.peer" 203.0.113.2
+assert_eq "${root}/observed/worker-preserved.udp.peer" 203.0.113.2
+
+# A registry write lost after the provider installed the pair. Kill the
+# inverse after its first deletion, then retry from the committed old policy.
+result=0
+inverse=("${workspace}" 198.18.0.2 198.18.0.2 "${pair}" '' inverse)
+PYTHONPATH="${bin}" PUBLIC_INGRESS_TEST_CRASH_ROUTE_ACTION=del PUBLIC_INGRESS_TEST_CRASH_AFTER_ROUTE=198.18.0.1/32 configure_public_ingress_source "${inverse[@]}" || result=$?
+[[ "${result}" -eq 99 ]]
+grep -qx 'pending-inverse' "${receipt}"
+[[ -z "$(ip -n "${parent}" route show exact 198.18.0.1/32)" ]]
+ip -n "${parent}" route get 198.18.0.2 | grep -q 'via 10.0.0.11 dev vdcbr0'
+configure_public_ingress_source "${workspace}" 198.18.0.2 198.18.0.2 '' ''
+assert_no_explicit_routes
+assert_eq "${receipt}" 198.18.0.2
+assert_policy 198.18.0.2
+ip -n "${parent}" route get 198.18.0.11 | grep -q 'via 10.0.0.11 dev vdcbr0'
+configure_public_ingress_source "${workspace}" 198.18.0.2 198.18.0.2 '' "${pair}"
+
+# Use the same receipt and disable transition that teardown consumes.
+configure_public_ingress_source "${workspace}" '' '' '' '' cleanup
+assert_no_explicit_routes
+assert_policy ''
+ip -n "${parent}" route get 198.18.0.11 | grep -q 'via 10.0.0.11 dev vdcbr0'
+if configure_public_ingress_source "${workspace}" '' '' '' 198.18.0.11/32=10.0.0.11 >"${root}/foreign-route" 2>&1; then exit 1; fi
+grep -q 'foreign or conflicting ingress route for 198.18.0.11/32' "${root}/foreign-route"
+ip -n "${parent}" route get 198.18.0.11 | grep -q 'via 10.0.0.11 dev vdcbr0'
+configure_public_ingress_source "${workspace}" '' 198.18.0.2
+crash_after_first_route
+configure_public_ingress_source "${workspace}" '' '' '' '' cleanup
+assert_no_explicit_routes
+assert_policy ''
 echo 'public ingress source kernel regression passed'
 '''
 

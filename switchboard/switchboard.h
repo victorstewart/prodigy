@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <cstdio>
 #include <services/debug.h>
@@ -13,6 +14,7 @@
 #include <utility>
 
 #include <bpf/bpf.h>
+#include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #include <errno.h>
 #include <limits.h>
@@ -20,6 +22,9 @@
 #include <net/route.h>
 #include <sys/resource.h>
 #include <sys/random.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
 #include <unistd.h>
 #include <stdarg.h>
 
@@ -56,6 +61,7 @@ struct quic_cid_aes_decrypt_state {
 
   uint32_t rk[44];
 };
+
 
 namespace switchboard_runtime {
 class Wormhole;
@@ -481,6 +487,27 @@ static inline void switchboardSyncWormholeEgress4BindingsForProgram(BPFProgram *
   });
 }
 
+struct SwitchboardLocalWormholeOwner {
+  uint128_t containerUUID = 0;
+  uint64_t incarnation = 0;
+  uint64_t controlGeneration = 0;
+  std::weak_ptr<uint8_t> controlConnection;
+  local_container_subnet6 subnet = {};
+
+  bool sameRuntimeOwner(const SwitchboardLocalWormholeOwner& other) const
+  {
+    return containerUUID && incarnation && containerUUID == other.containerUUID &&
+        incarnation == other.incarnation && std::memcmp(&subnet, &other.subnet, sizeof(subnet)) == 0;
+  }
+
+  bool sameLiveOwner(const SwitchboardLocalWormholeOwner& other) const
+  {
+    const auto connection = controlConnection.lock();
+    return connection && connection == other.controlConnection.lock() &&
+        controlGeneration && controlGeneration == other.controlGeneration && sameRuntimeOwner(other);
+  }
+};
+
 namespace switchboard_runtime {
 class Wormhole {
 public:
@@ -491,9 +518,13 @@ public:
   ServiceUserCapacity userCapacity;
   uint32_t weight = 1;
   uint64_t ownerGeneration = 0;
+  SwitchboardLocalWormholeOwner localOwner;
   uint8_t admissionProfile = SWITCHBOARD_WORMHOLE_ADMISSION_NONE;
   ::Wormhole definition = {};
   SwitchboardPortal *portal;
+  // Kept after `portal`: endpoint hashing remains stable for established
+  // flows while the balancer ring omits this backend for new TCP SYNs.
+  bool draining = false;
 
   // Maglev ring identity. Every machine must build the same ring for the same
   // backends, across restarts, so this hashes only the fields that identify
@@ -548,17 +579,53 @@ public:
 };
 } // namespace switchboard_runtime
 
+#include <switchboard/host.tcx.retention.h>
 #include <switchboard/maglevhashv2.h>
 #include <switchboard/maglev.ring.prepare.h>
 
 class Switchboard {
   friend class SwitchboardRingTestAccess;
 public:
-  enum class RingConsumer : uint32_t { brainReceipt, containerRefresh };
+  // Carried only across an authorized exec of the same Neuron.  The successor
+  // must re-read every map and binding before it can reuse an owner generation.
+  struct RetainedWormholeEndpoint {
+    uint128_t containerUUID = 0;
+    uint32_t containerID = 0, portalSlot = 0;
+    uint8_t datacenterFragment = 0, protocol = 0;
+    uint16_t containerPort = 0, externalPort = 0;
+    IPAddress externalAddress = {};
+    String revision;
+    uint64_t ownerGeneration = 0;
+    // Fixed role order: flow, pending flow, host egress, container egress,
+    // portal definition and wormhole target.
+    std::array<uint32_t, 6> mapIDs = {};
+    static constexpr size_t maximumDecryptMaps = SwitchboardWormholeDesiredState::maximumWormholes + 2;
+    Vector<uint32_t> quicDecryptMapIDs;
+  };
+
+  enum class RingConsumer : uint32_t { brainReceipt, containerRefresh, workerReset };
+  // The receipt is serialized by Neuron in its fsync'd runtime journal.  bpffs
+  // holds only the predecessor/successor program pins named by operationID.
+  struct PrimaryBalancerHandoffReceipt {
+    enum class Phase : uint8_t { prepared, applied, verified, rolledBack, committed };
+    uint128_t operationID = 0;
+    String operationBindingSHA256 = {}, targetObjectSHA256 = {};
+    uint32_t primaryIfindex = 0, primaryXDPFlags = 0, predecessorPrimaryProgramID = 0, successorPrimaryProgramID = 0;
+    uint32_t secondaryIfindex = 0, predecessorSecondaryProgramID = 0, successorSecondaryProgramID = 0;
+    uint64_t predecessorTag = 0, successorTag = 0;
+    bool secondaryOwned = false;
+    Phase phase = Phase::prepared;
+  };
 private:
 
   EthDevice& eth;
   BPFProgram *bpf_router = nullptr;
+  // A live upgrade owns the loaded successor until the regular Switchboard
+  // lifecycle adopts it.  Keeping this object alive also keeps the exact
+  // map-FD reuse proof valid through post-swap readback.
+  std::unique_ptr<BPFProgram> retainedPrimaryBalancerProgram;
+  uint32_t retainedPrimaryBalancerXDPFlags = 0;
+  uint128_t retainedPrimaryBalancerHandoffOperationID = 0;
   BPFProgram *host_ingress = nullptr;
   BPFProgram *host_egress = nullptr;
   // A usable private BGP fallback needs the boundary routing maps even when
@@ -607,6 +674,9 @@ private:
   bytell_hash_map<uint32_t, String> wormholeRevisionByContainer;
   bytell_hash_subset<uint32_t, switchboard_runtime::Whitehole *> whiteholesByContainer;
   Vector<uint32_t> portalSlots;
+  // Keep the live kernel routing table until every sealed local owner has
+  // reclaimed its endpoint. A fresh userspace table starts empty after exec.
+  bytell_hash_set<uint32_t> retainedWorkerWormholeOwners;
 
   // Desired routing remains Ring-owned. The worker sees only copied endpoints
   // and creates private inner maps; the current owner alone publishes them.
@@ -695,6 +765,7 @@ private:
     std::vector<std::string> dirty;
     size_t cursor = 0;
     uint64_t generation = 0;
+    RuntimeMap kind = RuntimeMap::count;
     bool removingPortals = false;
     bool scanned = false;
     bool failed = false;
@@ -761,7 +832,7 @@ private:
 
   void settleRingWaiters()
   {
-    if (ringPreparationInFlight) return;
+    if (ringPreparationInFlight || !retainedWorkerWormholeOwners.empty()) return;
     if (runtimeRoutingDirty || runtimeRoutingFailed)
     {
       if (runtimeRoutingFailed)
@@ -862,6 +933,19 @@ private:
   // therefore depend on the portal set, not on each node's replay order.
   bool assignDeterministicPortalSlots(void)
   {
+    if (!retainedWorkerWormholeOwners.empty())
+    {
+      std::array<bool, MAX_PORTALS> occupied = {};
+      for (const auto* portal : portals)
+      {
+        if (!portal || portal->slot >= MAX_PORTALS || occupied[portal->slot]) return false;
+        occupied[portal->slot] = true;
+      }
+      portalSlots.clear();
+      for (uint32_t slot = 0; slot < MAX_PORTALS; ++slot)
+        if (!occupied[slot]) portalSlots.push_back(slot);
+      return true;
+    }
     Vector<SwitchboardPortal *> ordered = {};
     ordered.reserve(portals.size());
     for (SwitchboardPortal *portal : portals)
@@ -1423,6 +1507,7 @@ private:
 
   void requestQuicCidReconciliation(void)
   {
+    if (!retainedWorkerWormholeOwners.empty()) return;
     // A fresh runtime-routing request is the explicit retry boundary for a
     // prior map failure.  Timer-driven continuation deliberately leaves a
     // failure sticky, so a bad map cannot busy-loop BPF syscalls.  Re-scan on
@@ -1451,7 +1536,7 @@ private:
 
   void requestRuntimeRoutingReconciliation()
   {
-    if (resettingRings || ringPreparationQuiescing) return;
+    if (resettingRings || ringPreparationQuiescing || !retainedWorkerWormholeOwners.empty()) return;
     if (runtimeRoutingFailed)
     {
       for (auto& [id, state] : runtimeMaps)
@@ -1512,8 +1597,84 @@ private:
     collectWormholeEgressBindingEntries(egress, egress4);
     for (const auto& entry : egress)
       desired[size_t(RuntimeMap::egress)].insert_or_assign(routingBytes(entry.key), routingBytes(entry.binding));
+    // All members of one IPv4 portal share the external address, container
+    // port, and transport but receive distinct endpoint generations.  The
+    // published egress4 generation is the portal's existing five-tuple owner;
+    // replacing it while adding a canary strands live rows under the prior
+    // generation.  Retain the actual adopted value when every active map
+    // agrees.  A newly created group chooses one member only after proving the
+    // members differ in no field other than endpoint generation.
+    auto sameIPv4PortalBinding = [](const switchboard_wormhole_egress_binding& lhs,
+                                    const switchboard_wormhole_egress_binding& rhs) {
+      return lhs.owner_generation && rhs.owner_generation && lhs.is_ipv6 == 0 && rhs.is_ipv6 == 0 &&
+             lhs.addr4 == rhs.addr4 && lhs.port == rhs.port &&
+             lhs.proto == rhs.proto && lhs.admission_profile == rhs.admission_profile;
+    };
+    RuntimeEntries egress4Candidates = {};
     for (const auto& entry : egress4)
-      desired[size_t(RuntimeMap::egress4)].insert_or_assign(routingBytes(entry.key), routingBytes(entry.binding));
+    {
+      const std::string key = routingBytes(entry.key);
+      const std::string value = routingBytes(entry.binding);
+      const auto [it, inserted] = egress4Candidates.emplace(key, value);
+      if (!inserted)
+      {
+        switchboard_wormhole_egress_binding prior = {};
+        if (it->second.size() != sizeof(prior))
+        {
+          runtimeRoutingFailed = true;
+          return;
+        }
+        std::memcpy(&prior, it->second.data(), sizeof(prior));
+        if (sameIPv4PortalBinding(prior, entry.binding) == false)
+        {
+          runtimeRoutingFailed = true;
+          return;
+        }
+        // Cold creation has no adopted value.  Pick a stable bytewise minimum
+        // rather than the incidental hash-table iteration order.
+        if (value < it->second) it->second = value;
+      }
+    }
+    for (const auto& [key, candidate] : egress4Candidates)
+    {
+      std::string adopted = {};
+      bool haveAdopted = false;
+      auto consider = [&](const std::string& value) {
+        if (value.size() != sizeof(switchboard_wormhole_egress_binding))
+        {
+          runtimeRoutingFailed = true;
+          return;
+        }
+        switchboard_wormhole_egress_binding binding = {};
+        switchboard_wormhole_egress_binding member = {};
+        std::memcpy(&binding, value.data(), sizeof(binding));
+        std::memcpy(&member, candidate.data(), sizeof(member));
+        if (sameIPv4PortalBinding(binding, member) == false ||
+            (haveAdopted && adopted != value))
+        {
+          runtimeRoutingFailed = true;
+          return;
+        }
+        adopted = value;
+        haveAdopted = true;
+      };
+      for (uint32_t id : runtimeActiveMapIDs)
+      {
+        const auto& state = runtimeMaps.at(id);
+        if (const auto observed = state.published.find(key); observed != state.published.end()) consider(observed->second);
+      }
+      if (runtimeRoutingFailed) return;
+      if (!haveAdopted)
+        if (const auto prior = runtimeDesired[size_t(RuntimeMap::egress4)].find(key);
+            prior != runtimeDesired[size_t(RuntimeMap::egress4)].end())
+          consider(prior->second);
+      if (runtimeRoutingFailed) return;
+      // A cold group legitimately has no published owner yet.  Its first
+      // publication uses the stable candidate chosen above; a reattach must
+      // populate runtimeMaps before this point so an existing kernel value is
+      // adopted above.
+      desired[size_t(RuntimeMap::egress4)].emplace(key, haveAdopted ? std::move(adopted) : candidate);
+    }
     if (desired != runtimeDesired)
     {
       runtimeDesired = std::move(desired);
@@ -1551,7 +1712,7 @@ private:
     }
   }
 
-  bool reconcileRuntimeMap(BPFProgram *program, RuntimeMap kind, RoutingReconcileBudget& budget)
+  bool reconcileRuntimeMap(BPFProgram *program, RuntimeMap kind, RoutingReconcileBudget& budget, bool adoptOnly = false)
   {
     if (!budget.available()) return false;
     const bool rings = kind == RuntimeMap::rings;
@@ -1568,8 +1729,9 @@ private:
         kind == RuntimeMap::egress || kind == RuntimeMap::egress4 ? sizeof(switchboard_wormhole_egress_binding) :
         rings ? sizeof(uint32_t) : sizeof(portal_meta);
     const __u32 expectedMapType = rings ? BPF_MAP_TYPE_ARRAY_OF_MAPS : BPF_MAP_TYPE_HASH;
-    bool complete = false;
+    bool complete = false, opened = false;
     auto reconcile = [&](int fd) {
+      opened = true;
       if (!budget.take()) return;
       bpf_map_info info = {};
       __u32 length = sizeof(info);
@@ -1592,6 +1754,15 @@ private:
         return;
       }
       auto& state = runtimeMaps[info.id];
+      if (kind == RuntimeMap::egress4)
+      {
+        if (state.kind != RuntimeMap::count && state.kind != RuntimeMap::egress4)
+        {
+          runtimeRoutingFailed = true;
+          return;
+        }
+        state.kind = RuntimeMap::egress4;
+      }
       const auto& desired = runtimeDesired[size_t(retiringPortals ? RuntimeMap::portals : kind)];
       auto fail = [&]() {
         std::fprintf(stderr, "Switchboard routing reconciliation failed ifidx=%u kind=%u map=%u errno=%d\n",
@@ -1624,6 +1795,12 @@ private:
         state.scanKey = std::move(next);
       }
       if (!state.scanned) return;
+      if (adoptOnly)
+      {
+        runtimeActiveMapIDs.insert(info.id);
+        complete = true;
+        return;
+      }
       if (state.generation != runtimeGeneration || state.removingPortals != retiringPortals)
       {
         state.dirty.clear();
@@ -1671,6 +1848,7 @@ private:
       case RuntimeMap::portals: program->openMap("ext_portals"_ctv, reconcile); break;
       default: break;
     }
+    if (!opened) runtimeRoutingFailed = true;
     return complete;
   }
 
@@ -1688,15 +1866,6 @@ private:
   void continueRuntimeRoutingReconciliation(RoutingReconcileBudget& budget)
   {
     if (!runtimeRoutingDirty || runtimeRoutingFailed) return;
-    if (runtimeDesiredPending)
-    {
-      // Prepared results schedule this owner; retain the previous applied
-      // view while a replacement inner map is being built privately.
-      if (runtimeRoutingWaitingForPreparation()) return;
-      runtimeDesiredPending = false;
-      refreshRuntimeRoutingDesired();
-      if (runtimeRoutingFailed) return;
-    }
     std::vector<RuntimeProgram> programs;
     collectActiveRuntimePrograms(programs);
     std::vector<std::pair<uintptr_t, uint8_t>> identities;
@@ -1705,8 +1874,30 @@ private:
     if (identities != runtimeProgramIdentities)
     {
       runtimeProgramIdentities = std::move(identities);
+      runtimeDesiredPending = true;
       runtimeProgramCursor = runtimeMapCursor = 0;
       runtimeActiveMapIDs.clear();
+    }
+    if (runtimeDesiredPending)
+    {
+      if (runtimeRoutingWaitingForPreparation()) return;
+      // Before computing a shared portal generation, identify and adopt every
+      // current egress map through the same bounded scanner used for publication.
+      while (runtimeProgramCursor < programs.size())
+      {
+        const auto& entry = programs[runtimeProgramCursor];
+        if ((entry.directions & RuntimeProgram::egress) &&
+            !reconcileRuntimeMap(entry.program, RuntimeMap::egress4, budget, true)) return;
+        ++runtimeProgramCursor;
+      }
+      refreshRuntimeRoutingDesired();
+      if (runtimeRoutingFailed)
+      {
+        for (uint32_t id : runtimeActiveMapIDs) runtimeMaps.at(id).failed = true;
+        return;
+      }
+      runtimeDesiredPending = false;
+      runtimeProgramCursor = 0;
     }
     while (runtimeProgramCursor < programs.size() && budget.available())
     {
@@ -1790,7 +1981,7 @@ private:
     return true;
   }
 
-  bool buildWormholeEgressKey(uint32_t containerKey, uint16_t containerPort, uint8_t proto, switchboard_wormhole_egress_key& key) const
+  bool buildWormholeEgressKey(uint32_t containerKey, uint16_t containerPort, uint8_t proto, switchboard_wormhole_egress_key& key, bool ipv4) const
   {
     container_id id = {};
     if (buildContainerIDStruct(containerKey, id) == false || containerPort == 0 || proto == 0)
@@ -1804,6 +1995,7 @@ private:
     // clears the whole struct before populating fields.
     std::memset(&key, 0, sizeof(key));
     std::memcpy(key.container, id.value, sizeof(key.container));
+    key.ipv4 = ipv4;
     key.port = htons(containerPort);
     key.proto = proto;
     return true;
@@ -1845,7 +2037,7 @@ private:
         }
 
         SwitchboardWormholeEgressBindingEntry desired = {};
-        if (buildWormholeEgressKey(wormhole->containerID, wormhole->port, wormhole->proto, desired.key) == false || switchboardBuildWormholeEgressBinding(wormhole->portal->address,
+        if (buildWormholeEgressKey(wormhole->containerID, wormhole->port, wormhole->proto, desired.key, !wormhole->portal->address.is6) == false || switchboardBuildWormholeEgressBinding(wormhole->portal->address,
                                                                                                                                                           wormhole->portal->port,
                                                                                                                                                           wormhole->proto,
                                                                                                                                                           wormhole->ownerGeneration,
@@ -1885,7 +2077,7 @@ private:
     switchboard_wormhole_egress_key egressKey = {};
     switchboard_wormhole_egress_binding binding = {};
     return buildWormholeTargetKey(portal, wormhole->containerID, targetKey) &&
-           buildWormholeEgressKey(wormhole->containerID, wormhole->port, requestedWormhole.layer4, egressKey) &&
+           buildWormholeEgressKey(wormhole->containerID, wormhole->port, requestedWormhole.layer4, egressKey, !wormholeSwitchboardAddress(requestedWormhole).is6) &&
            switchboardBuildWormholeEgressBinding(wormholeSwitchboardAddress(requestedWormhole),
                                                 requestedWormhole.externalPort,
                                                 requestedWormhole.layer4,
@@ -1894,7 +2086,7 @@ private:
 
   void syncBoundaryMaps(void)
   {
-    if (bpf_router == nullptr)
+    if (bpf_router == nullptr || !retainedWorkerWormholeOwners.empty())
     {
       return;
     }
@@ -2105,6 +2297,7 @@ private:
 
   void syncOwnedRoutablePrefixMaps(void)
   {
+    if (!retainedWorkerWormholeOwners.empty()) return;
     Vector<IPPrefix> desiredPrefixes = {};
     desiredPrefixes.reserve(routableSubnets.size() + hostedIngressPrefixes.size());
     for (const DistributableExternalSubnet& subnet : routableSubnets)
@@ -2212,6 +2405,236 @@ private:
     installedWhiteholeBindingKeys = desiredKeys;
   }
 
+  struct RetainedPrimaryBalancerMap { bpf_map_info info = {}; int fd = -1; };
+
+  static void closeRetainedPrimaryBalancerMaps(Vector<RetainedPrimaryBalancerMap>& maps)
+  {
+    for (auto& map : maps) if (map.fd >= 0) ::close(map.fd);
+    maps.clear();
+  }
+
+  static bool readRetainedPrimaryBalancerMaps(int programFD, Vector<RetainedPrimaryBalancerMap>& maps,
+                                               String *failureReport)
+  {
+    bpf_prog_info program = {}; __u32 bytes = sizeof(program);
+    if (programFD < 0 || bpf_prog_get_info_by_fd(programFD, &program, &bytes) != 0 ||
+        program.type != BPF_PROG_TYPE_XDP || program.nr_map_ids == 0 ||
+        std::strncmp(reinterpret_cast<const char *>(program.name), "bal_ingress", BPF_OBJ_NAME_LEN) != 0)
+    {
+      if (failureReport) failureReport->assign("attached primary balancer has no readable XDP map inventory"_ctv);
+      return false;
+    }
+    Vector<__u32> ids = {};
+    if (!readProgramMapIDs(programFD, ids) || ids.empty())
+    {
+      if (failureReport) failureReport->snprintf<"attached primary balancer map list read failed, errno {itoa}"_ctv>(uint32_t(errno));
+      return false;
+    }
+    for (__u32 id : ids)
+    {
+      RetainedPrimaryBalancerMap map = {};
+      map.fd = bpf_map_get_fd_by_id(id);
+      // The kernel checks the input tail of this in/out ABI. Request every
+      // field used for compatibility without sending unused hash fields or
+      // userspace struct padding.
+      __u32 mapBytes = offsetof(bpf_map_info, map_extra) + sizeof(map.info.map_extra);
+      const char *failure = nullptr;
+      if (map.fd < 0) failure = "cannot open kernel map";
+      else if (bpf_obj_get_info_by_fd(map.fd, &map.info, &mapBytes) != 0) failure = "cannot read kernel map metadata";
+      else if (map.info.id != id || !map.info.name[0]) failure = "kernel map identity is missing";
+      if (failure)
+      {
+        if (failureReport) failureReport->snprintf<"primary balancer map {itoa}: {}, errno {itoa}"_ctv>(
+            id, String(failure), uint32_t(errno));
+        if (map.fd >= 0) ::close(map.fd);
+        closeRetainedPrimaryBalancerMaps(maps);
+        return false;
+      }
+      maps.push_back(map);
+    }
+    std::sort(maps.begin(), maps.end(), [](const auto& a, const auto& b) {
+      return std::strncmp(reinterpret_cast<const char *>(a.info.name), reinterpret_cast<const char *>(b.info.name), BPF_OBJ_NAME_LEN) < 0;
+    });
+    for (size_t i = 1; i < maps.size(); ++i)
+      if (std::strncmp(reinterpret_cast<const char *>(maps[i - 1].info.name), reinterpret_cast<const char *>(maps[i].info.name), BPF_OBJ_NAME_LEN) == 0)
+      {
+        if (failureReport) failureReport->assign("attached primary balancer has two maps with the same name"_ctv);
+        closeRetainedPrimaryBalancerMaps(maps);
+        return false;
+      }
+    return true;
+  }
+
+  // BTF IDs describe types only within one BTF object. Shared reply maps
+  // retain the host TCX object's IDs when the balancer opens the same map.
+  static bool retainedPrimaryBalancerBTFTypeMatches(const btf *left, uint32_t leftID,
+                                                     const btf *right, uint32_t rightID,
+                                                     unsigned depth = 0)
+  {
+    if (left == nullptr || right == nullptr || leftID == 0 || rightID == 0 || depth == 16) return false;
+    const int resolvedLeft = btf__resolve_type(left, leftID);
+    const int resolvedRight = btf__resolve_type(right, rightID);
+    if (resolvedLeft <= 0 || resolvedRight <= 0) return false;
+    const btf_type *a = btf__type_by_id(left, resolvedLeft);
+    const btf_type *b = btf__type_by_id(right, resolvedRight);
+    if (a == nullptr || b == nullptr || btf_kind(a) != btf_kind(b)) return false;
+    if (btf_is_int(a))
+    {
+      return a->size == b->size && btf_int_bits(a) == btf_int_bits(b) &&
+          btf_int_offset(a) == btf_int_offset(b) && btf_int_encoding(a) == btf_int_encoding(b);
+    }
+    if (btf_is_array(a))
+    {
+      const auto *arrayA = btf_array(a);
+      const auto *arrayB = btf_array(b);
+      return arrayA->nelems == arrayB->nelems &&
+          retainedPrimaryBalancerBTFTypeMatches(left, arrayA->index_type, right, arrayB->index_type, depth + 1) &&
+          retainedPrimaryBalancerBTFTypeMatches(left, arrayA->type, right, arrayB->type, depth + 1);
+    }
+    if (!(btf_is_struct(a) || btf_is_union(a)) || a->size != b->size || btf_vlen(a) != btf_vlen(b)) return false;
+    for (uint16_t index = 0; index < btf_vlen(a); ++index)
+    {
+      const auto& memberA = btf_members(a)[index];
+      const auto& memberB = btf_members(b)[index];
+      const char *nameA = btf__name_by_offset(left, memberA.name_off);
+      const char *nameB = btf__name_by_offset(right, memberB.name_off);
+      if (nameA == nullptr || nameB == nullptr || std::strcmp(nameA, nameB) != 0 ||
+          btf_member_bit_offset(a, index) != btf_member_bit_offset(b, index) ||
+          btf_member_bitfield_size(a, index) != btf_member_bitfield_size(b, index) ||
+          !retainedPrimaryBalancerBTFTypeMatches(left, memberA.type, right, memberB.type, depth + 1)) return false;
+    }
+    return true;
+  }
+
+  static bool retainedPrimaryBalancerMapMatches(const RetainedPrimaryBalancerMap& retained,
+                                                  const bpf_map *candidate, const btf *candidateBTF,
+                                                  uint32_t pinnedReplyMapID)
+  {
+    const auto& info = retained.info;
+    if (candidate == nullptr || info.type == BPF_MAP_TYPE_STRUCT_OPS || info.btf_vmlinux_value_type_id != 0 ||
+        info.type != bpf_map__type(candidate) || info.key_size != bpf_map__key_size(candidate) ||
+        info.value_size != bpf_map__value_size(candidate) || info.max_entries != bpf_map__max_entries(candidate) ||
+        info.map_flags != bpf_map__map_flags(candidate) || info.map_extra != bpf_map__map_extra(candidate)) return false;
+    if (std::strcmp(bpf_map__name(candidate), "white_replies") == 0 && pinnedReplyMapID != 0)
+    {
+      if (info.id != pinnedReplyMapID || info.btf_id == 0) return false;
+      btf *retainedBTF = btf__load_from_kernel_by_id(info.btf_id);
+      if (libbpf_get_error(retainedBTF) || retainedBTF == nullptr) return false;
+      const bool compatible =
+          retainedPrimaryBalancerBTFTypeMatches(retainedBTF, info.btf_key_type_id, candidateBTF, bpf_map__btf_key_type_id(candidate)) &&
+          retainedPrimaryBalancerBTFTypeMatches(retainedBTF, info.btf_value_type_id, candidateBTF, bpf_map__btf_value_type_id(candidate));
+      btf__free(retainedBTF);
+      return compatible;
+    }
+    return info.btf_key_type_id == bpf_map__btf_key_type_id(candidate) &&
+           info.btf_value_type_id == bpf_map__btf_value_type_id(candidate);
+  }
+
+  static bool retainedPrimaryBalancerImmutableMapMatches(const RetainedPrimaryBalancerMap& retained, const bpf_map *candidate)
+  {
+    if ((retained.info.map_flags & BPF_F_RDONLY_PROG) == 0) return true;
+    size_t size = 0; const void *initial = bpf_map__initial_value(candidate, &size); const __u32 key = 0;
+    if (!initial || retained.info.type != BPF_MAP_TYPE_ARRAY || retained.info.max_entries != 1 || size != retained.info.value_size) return false;
+    std::vector<uint8_t> observed(size);
+    return bpf_map_lookup_elem(retained.fd, &key, observed.data()) == 0 && std::memcmp(initial, observed.data(), size) == 0;
+  }
+
+  static std::unique_ptr<BPFProgram> loadRetainedPrimaryBalancerCandidate(int priorFD, uint32_t ifindex,
+                                                                          StringType auto&& objectPath,
+                                                                          String *failureReport = nullptr)
+  {
+    const auto reject = [failureReport](const char *reason) {
+      if (failureReport && failureReport->empty()) failureReport->assign(reason);
+      return std::unique_ptr<BPFProgram>{};
+    };
+    Vector<RetainedPrimaryBalancerMap> maps = {};
+    if (!readRetainedPrimaryBalancerMaps(priorFD, maps, failureReport))
+      return reject("running primary balancer map IDs could not be opened");
+    String replyPin = {};
+    switchboardWhiteholeReplyFlowPinPath(replyPin, ifindex);
+    const int replyFD = bpf_obj_get(replyPin.c_str());
+    const int pinError = errno;
+    const uint32_t pinnedReplyMapID = switchboardKernelMapID(replyFD);
+    if (replyFD >= 0) ::close(replyFD);
+    if ((replyFD < 0 && pinError != ENOENT) || (replyFD >= 0 && pinnedReplyMapID == 0))
+    {
+      closeRetainedPrimaryBalancerMaps(maps);
+      return reject("primary balancer shared reply map pin could not be opened");
+    }
+
+    bool reusable = true;
+    auto candidate = std::make_unique<BPFProgram>();
+    const bool loaded = candidate->load(objectPath, "bal_ingress"_ctv, [&](bpf_object *object, Vector<int>& retainedFDs) {
+      switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
+      const btf *candidateBTF = bpf_object__btf(object);
+      size_t count = 0; bpf_map *map = nullptr;
+      bpf_object__for_each_map(map, object) {
+        const auto found = std::lower_bound(maps.begin(), maps.end(), bpf_map__name(map), [](const auto& entry, const char *name) {
+          return std::strncmp(reinterpret_cast<const char *>(entry.info.name), name, BPF_OBJ_NAME_LEN) < 0;
+        });
+        const bool named = found != maps.end() && std::strncmp(reinterpret_cast<const char *>(found->info.name), bpf_map__name(map), BPF_OBJ_NAME_LEN) == 0;
+        if (!named) continue; // object-only maps are rejected by program-ID equality below if selected.
+        const char *failure = nullptr;
+        if (!retainedPrimaryBalancerMapMatches(*found, map, candidateBTF, pinnedReplyMapID))
+          failure = "map shape, type, or pinned identity differs";
+        else if (!retainedPrimaryBalancerImmutableMapMatches(*found, map))
+          failure = "read-only map contents differ";
+        else if (bpf_map__reuse_fd(map, found->fd) != 0)
+          failure = "libbpf refused the retained map";
+        if (failure)
+        {
+          if (failureReport)
+            failureReport->snprintf<"primary balancer map {}: {}"_ctv>(
+                String(bpf_map__name(map)), String(failure));
+          reusable = false;
+          return;
+        }
+        retainedFDs.push_back(found->fd); const_cast<RetainedPrimaryBalancerMap&>(*found).fd = -1; ++count;
+      }
+      if (count != maps.size()) reusable = false;
+    });
+    closeRetainedPrimaryBalancerMaps(maps);
+    const uint32_t targetID = loaded && reusable ? kernelProgramID(candidate.get()) : 0;
+    if (!reusable) return reject("primary balancer candidate does not name every retained map");
+    if (!targetID) return reject("primary balancer candidate program could not be loaded");
+    if (!programMapIDsEqual(priorFD, candidate->prog_fd))
+      return reject("primary balancer candidate program map IDs differ from the attached program");
+    return candidate;
+  }
+
+  bool handoffRetainedPrimaryBalancer(uint32_t flags, uint32_t priorID, StringType auto&& objectPath)
+  {
+    const int priorFD = bpf_prog_get_fd_by_id(priorID);
+    if (priorFD < 0) return false;
+    auto candidate = loadRetainedPrimaryBalancerCandidate(priorFD, eth.ifidx, objectPath);
+    uint32_t predecessorID = 0, targetID = 0;
+    uint64_t predecessorTag = 0, targetTag = 0;
+    if (!candidate || !primaryBalancerProgramIdentity(priorFD, predecessorID, predecessorTag) ||
+        predecessorID != priorID || !primaryBalancerProgramIdentity(candidate->prog_fd, targetID, targetTag) ||
+        targetTag != predecessorTag)
+    {
+      ::close(priorFD);
+      return false;
+    }
+    bpf_xdp_attach_opts replace = {}; replace.sz = sizeof(replace); replace.old_prog_fd = priorFD;
+    const uint32_t mode = flags & XDP_FLAGS_MODES;
+    __u32 observed = 0;
+    const bool replaced = bpf_xdp_attach(eth.ifidx, candidate->prog_fd, mode, &replace) == 0;
+    if (replaced &&
+        bpf_xdp_query_id(eth.ifidx, mode, &observed) == 0 && observed == targetID)
+    {
+      ::close(priorFD); retainedPrimaryBalancerProgram = std::move(candidate); retainedPrimaryBalancerXDPFlags = mode;
+      bpf_router = retainedPrimaryBalancerProgram.get(); return true;
+    }
+    // The predecessor FD remains open: rollback is itself an expected-successor CAS.
+    if (replaced) { bpf_xdp_attach_opts rollback = {}; rollback.sz = sizeof(rollback); rollback.old_prog_fd = candidate->prog_fd;
+      (void)bpf_xdp_attach(eth.ifidx, priorFD, mode, &rollback); }
+    ::close(priorFD); return false;
+  }
+
+  uint32_t attachedPrimaryBalancerID(uint32_t flags) const
+  { __u32 id = 0; return bpf_xdp_query_id(eth.ifidx, flags & XDP_FLAGS_MODES, &id) == 0 ? id : 0; }
+
   bool ensureBoundaryRouterConfigured(void)
   {
     if (subnet.dpfx == 0)
@@ -2237,6 +2660,19 @@ private:
     {
       appendAttachLog("Switchboard eth.ifidx=0");
       return false;
+    }
+
+    // Recovery can own the pins even if the two attachments could not
+    // both be reconciled. Only that operation may finish the exchange.
+    if (!bpf_router && retainedPrimaryBalancerHandoffOperationID != 0) return false;
+
+    if (!retainedWorkerWormholeOwners.empty())
+    {
+      // Open the already-attached program for exact map readback. Normal
+      // boundary setup may replace the program or publish empty state.
+      if (!bpf_router)
+        bpf_router = eth.loadPreattachedProgram(BPF_XDP, resolveBalancerObjectPath());
+      return bpf_router != nullptr;
     }
 
     if (bpf_router == nullptr)
@@ -2368,18 +2804,32 @@ private:
         ensureBPFMemlockLimit();
 
         appendCurrentXDPState(eth, balancerObjectPath, "before-managed-attach");
-        bpf_router = attachBalancer(XDP_FLAGS_DRV_MODE);
-        if (bpf_router == nullptr)
+        const uint32_t retainedDriverID = attachedPrimaryBalancerID(XDP_FLAGS_DRV_MODE);
+        const uint32_t retainedGenericID = retainedDriverID ? 0 : attachedPrimaryBalancerID(XDP_FLAGS_SKB_MODE);
+        if (retainedDriverID || retainedGenericID)
         {
-          appendCurrentXDPState(eth, balancerObjectPath, "after-managed-attach-drv-failure");
-          bpf_router = attachBalancer(XDP_FLAGS_SKB_MODE);
+          const uint32_t mode = retainedDriverID ? XDP_FLAGS_DRV_MODE : XDP_FLAGS_SKB_MODE;
+          const uint32_t predecessor = retainedDriverID ? retainedDriverID : retainedGenericID;
+          if (!handoffRetainedPrimaryBalancer(mode, predecessor, balancerObjectPath))
+          {
+            appendCurrentXDPState(eth, balancerObjectPath, "after-managed-handoff-failure");
+            return false;
+          }
         }
-
-        if (bpf_router == nullptr)
+        else
         {
-          appendCurrentXDPState(eth, balancerObjectPath, "after-managed-attach-skb-failure");
-          appendAttachLog("Switchboard failed to attach balancer XDP program");
-          return false;
+          bpf_router = attachBalancer(XDP_FLAGS_DRV_MODE);
+          if (bpf_router == nullptr)
+          {
+            appendCurrentXDPState(eth, balancerObjectPath, "after-managed-attach-drv-failure");
+            bpf_router = attachBalancer(XDP_FLAGS_SKB_MODE);
+          }
+          if (bpf_router == nullptr)
+          {
+            appendCurrentXDPState(eth, balancerObjectPath, "after-managed-attach-skb-failure");
+            appendAttachLog("Switchboard failed to attach balancer XDP program");
+            return false;
+          }
         }
       }
 
@@ -2393,7 +2843,8 @@ private:
 
   void maybeDetachBoundaryRouter(void)
   {
-    if (bpf_router == nullptr)
+    if (bpf_router == nullptr || !retainedWorkerWormholeOwners.empty() ||
+        retainedPrimaryBalancerHandoffOperationID != 0)
     {
       return;
     }
@@ -2434,6 +2885,9 @@ private:
     {
       // hash() is the machine-independent Maglev identity. Owner and routing
       // changes that keep that identity are tracked by the fingerprint.
+      // Draining backends keep serving established flows but leave the ring
+      // so new TCP SYNs no longer select them.
+      if (wormhole == nullptr || wormhole->draining) continue;
       endpoints.push_back({wormhole->containerID, wormhole->weight ? wormhole->weight : 1, wormhole->hash()});
       stateFingerprints.push_back(wormhole->ringStateFingerprint());
     }
@@ -2542,12 +2996,290 @@ private:
 
 public:
 
+  // Neuron fsyncs the receipt before the first CAS. The pins hold the exact
+  // predecessor and successor alive even if Neuron exits between attachments.
+  static String primaryBalancerHandoffPin(uint128_t operationID, const char *leaf)
+  {
+    String root;
+    root.assign("/sys/fs/bpf/prodigy-primary-balancer-"_ctv);
+    String operation;
+    operation.assignItoh(operationID);
+    root.append(operation);
+    root.append(leaf);
+    return root;
+  }
+
+  struct PrimaryBalancerProgramFD {
+    int fd;
+    ~PrimaryBalancerProgramFD() { if (fd >= 0) (void)::close(fd); }
+  };
+
+  static bool primaryBalancerProgramIdentity(int fd, uint32_t& id, uint64_t& tag)
+  {
+    bpf_prog_info info = {};
+    __u32 bytes = sizeof(info);
+    if (fd < 0 || bpf_prog_get_info_by_fd(fd, &info, &bytes) != 0 || info.id == 0 ||
+        info.type != BPF_PROG_TYPE_XDP ||
+        std::strncmp(reinterpret_cast<const char *>(info.name), "bal_ingress", BPF_OBJ_NAME_LEN) != 0) return false;
+    static_assert(sizeof(tag) == sizeof(info.tag));
+    id = info.id;
+    std::memcpy(&tag, info.tag, sizeof(tag));
+    return true;
+  }
+
+  static bool primaryBalancerProgramMatches(int fd, uint32_t id, uint64_t tag)
+  {
+    uint32_t observedID = 0;
+    uint64_t observedTag = 0;
+    return primaryBalancerProgramIdentity(fd, observedID, observedTag) && observedID == id && observedTag == tag;
+  }
+
+  bool preparePrimaryBalancerHandoff(uint128_t operationID, const String& operationBindingSHA256,
+                                     String sourcePath, const String& sourceSHA256,
+                                     String targetPath, const String& targetSHA256,
+                                     PrimaryBalancerHandoffReceipt& receipt, String *failureReport = nullptr)
+  {
+    auto reject = [&](const char *reason) {
+      if (failureReport && failureReport->empty()) failureReport->assign(reason);
+      return false;
+    };
+    if (retainedPrimaryBalancerHandoffOperationID != 0)
+      return reject("a primary balancer handoff still owns the pins");
+    String sourceDigest, targetDigest;
+    struct statfs bpffs = {};
+    if (operationID == 0 || !prodigyIsSHA256HexDigest(operationBindingSHA256) ||
+        !prodigyIsSHA256HexDigest(sourceSHA256) || !prodigyIsSHA256HexDigest(targetSHA256) ||
+        sourceSHA256 == targetSHA256 || bpf_router == nullptr ||
+        ::statfs("/sys/fs/bpf", &bpffs) != 0 || bpffs.f_type != BPF_FS_MAGIC ||
+        !prodigyComputeFileSHA256Hex(sourcePath, sourceDigest, failureReport) || sourceDigest != sourceSHA256 ||
+        !prodigyComputeFileSHA256Hex(targetPath, targetDigest, failureReport) || targetDigest != targetSHA256)
+      return reject("primary balancer handoff artifact or kernel boundary differs");
+
+    const uint32_t driver = attachedPrimaryBalancerID(XDP_FLAGS_DRV_MODE);
+    const uint32_t generic = attachedPrimaryBalancerID(XDP_FLAGS_SKB_MODE);
+    const uint32_t predecessor = driver ? driver : generic;
+    const uint32_t mode = driver ? XDP_FLAGS_DRV_MODE : XDP_FLAGS_SKB_MODE;
+    uint32_t predecessorID = 0;
+    uint64_t predecessorTag = 0;
+    if ((!driver && !generic) || (driver && generic) ||
+        !primaryBalancerProgramIdentity(bpf_router->prog_fd, predecessorID, predecessorTag) || predecessorID != predecessor)
+      return reject("the running primary balancer is not the expected owner");
+
+    const auto source = loadRetainedPrimaryBalancerCandidate(bpf_router->prog_fd, eth.ifidx, sourcePath, failureReport);
+    uint32_t sourceID = 0;
+    uint64_t sourceTag = 0;
+    if (!source || !primaryBalancerProgramIdentity(source->prog_fd, sourceID, sourceTag) || sourceTag != predecessorTag)
+      return reject("the running primary balancer differs from the approved predecessor object");
+
+    const auto target = loadRetainedPrimaryBalancerCandidate(bpf_router->prog_fd, eth.ifidx, targetPath, failureReport);
+    uint32_t successorID = 0;
+    uint64_t successorTag = 0;
+    if (!target || !primaryBalancerProgramIdentity(target->prog_fd, successorID, successorTag))
+      return reject("the approved successor does not reuse the primary balancer maps");
+
+    receipt = {};
+    receipt.operationID = operationID;
+    receipt.operationBindingSHA256 = operationBindingSHA256;
+    receipt.targetObjectSHA256 = targetSHA256;
+    receipt.primaryIfindex = eth.ifidx;
+    receipt.primaryXDPFlags = mode;
+    receipt.predecessorPrimaryProgramID = predecessorID;
+    receipt.successorPrimaryProgramID = successorID;
+    receipt.predecessorTag = predecessorTag;
+    receipt.successorTag = successorTag;
+    if (additionalIngressEth)
+    {
+      __u32 secondary = 0;
+      if (!additionalIngressXDPAttached || additionalIngressIfidx != additionalIngressEth->ifidx ||
+          bpf_xdp_query_id(additionalIngressIfidx, XDP_FLAGS_SKB_MODE, &secondary) != 0 || secondary != predecessorID ||
+          secondary != additionalIngressXDPProgramID)
+        return reject("the running secondary balancer does not share the approved predecessor");
+      receipt.secondaryOwned = true;
+      receipt.secondaryIfindex = additionalIngressIfidx;
+      receipt.predecessorSecondaryProgramID = predecessorID;
+      receipt.successorSecondaryProgramID = successorID;
+    }
+    String root = primaryBalancerHandoffPin(operationID, "");
+    String oldPin = primaryBalancerHandoffPin(operationID, "/predecessor");
+    String newPin = primaryBalancerHandoffPin(operationID, "/successor");
+    if (::mkdir(root.c_str(), 0700) != 0) return reject("primary balancer handoff pin directory already exists or is unavailable");
+    if (bpf_obj_pin(bpf_router->prog_fd, oldPin.c_str()) != 0 || bpf_obj_pin(target->prog_fd, newPin.c_str()) != 0)
+    {
+      (void)::unlink(oldPin.c_str());
+      (void)::unlink(newPin.c_str());
+      (void)::rmdir(root.c_str());
+      return reject("primary balancer handoff pins could not be created");
+    }
+    retainedPrimaryBalancerHandoffOperationID = operationID;
+    return true;
+  }
+
+  static bool primaryBalancerAttachmentMatches(uint32_t ifindex, uint32_t mode, uint32_t expected)
+  {
+    __u32 observed = 0;
+    return ifindex != 0 && expected != 0 && bpf_xdp_query_id(ifindex, mode, &observed) == 0 && observed == expected;
+  }
+
+  static bool transitionPrimaryBalancerAttachment(uint32_t ifindex, uint32_t mode,
+                                                   uint32_t fromID, int fromFD, uint32_t toID, int toFD)
+  {
+    if (primaryBalancerAttachmentMatches(ifindex, mode, toID)) return true;
+    if (!primaryBalancerAttachmentMatches(ifindex, mode, fromID)) return false;
+    bpf_xdp_attach_opts replace = {};
+    replace.sz = sizeof(replace);
+    replace.old_prog_fd = fromFD;
+    return bpf_xdp_attach(ifindex, toFD, mode, &replace) == 0 &&
+        primaryBalancerAttachmentMatches(ifindex, mode, toID);
+  }
+
+  bool verifyPrimaryBalancerHandoff(const PrimaryBalancerHandoffReceipt& receipt, bool expectTarget,
+                                   String *failureReport = nullptr) const
+  {
+    const auto expected = expectTarget ? receipt.successorPrimaryProgramID : receipt.predecessorPrimaryProgramID;
+    const auto secondary = expectTarget ? receipt.successorSecondaryProgramID : receipt.predecessorSecondaryProgramID;
+    const bool valid = receipt.operationID != 0 && receipt.primaryIfindex == eth.ifidx &&
+        (!retainedPrimaryBalancerHandoffOperationID || retainedPrimaryBalancerHandoffOperationID == receipt.operationID) &&
+        (receipt.primaryXDPFlags == XDP_FLAGS_DRV_MODE || receipt.primaryXDPFlags == XDP_FLAGS_SKB_MODE) &&
+        primaryBalancerAttachmentMatches(eth.ifidx, receipt.primaryXDPFlags, expected) &&
+        (!receipt.secondaryOwned || (secondary == expected &&
+          primaryBalancerAttachmentMatches(receipt.secondaryIfindex, XDP_FLAGS_SKB_MODE, secondary)));
+    if (!valid && failureReport) failureReport->assign("primary or secondary balancer readback differs from the handoff"_ctv);
+    return valid;
+  }
+
+  bool reconcilePrimaryBalancerHandoff(PrimaryBalancerHandoffReceipt& receipt, bool useTarget,
+                                      String installedObjectPath, String *failureReport = nullptr)
+  {
+    using Phase = PrimaryBalancerHandoffReceipt::Phase;
+    auto reject = [&](const char *reason) {
+      if (failureReport && failureReport->empty()) failureReport->assign(reason);
+      return false;
+    };
+    if (retainedPrimaryBalancerHandoffOperationID != 0 &&
+        retainedPrimaryBalancerHandoffOperationID != receipt.operationID)
+      return reject("another primary balancer handoff owns the pins");
+    if (receipt.operationID == 0 || receipt.primaryIfindex != eth.ifidx ||
+        (receipt.primaryXDPFlags != XDP_FLAGS_DRV_MODE && receipt.primaryXDPFlags != XDP_FLAGS_SKB_MODE) ||
+        (receipt.secondaryOwned && (receipt.secondaryIfindex == eth.ifidx ||
+           receipt.predecessorPrimaryProgramID != receipt.predecessorSecondaryProgramID ||
+           receipt.successorPrimaryProgramID != receipt.successorSecondaryProgramID)))
+      return reject("primary balancer handoff attachment identities are invalid");
+
+    String oldPin = primaryBalancerHandoffPin(receipt.operationID, "/predecessor");
+    String newPin = primaryBalancerHandoffPin(receipt.operationID, "/successor");
+    const PrimaryBalancerProgramFD oldProgram{bpf_obj_get(oldPin.c_str())};
+    const PrimaryBalancerProgramFD newProgram{bpf_obj_get(newPin.c_str())};
+    if (!primaryBalancerProgramMatches(oldProgram.fd, receipt.predecessorPrimaryProgramID, receipt.predecessorTag) ||
+        !primaryBalancerProgramMatches(newProgram.fd, receipt.successorPrimaryProgramID, receipt.successorTag) ||
+        !programMapIDsEqual(oldProgram.fd, newProgram.fd))
+      return reject("primary balancer handoff pins or map identities are stale");
+
+    // Claim the operation before changing either hook. A partial exchange
+    // still needs both pins and must survive an intervening empty reset.
+    retainedPrimaryBalancerHandoffOperationID = receipt.operationID;
+    const uint32_t fromID = useTarget ? receipt.predecessorPrimaryProgramID : receipt.successorPrimaryProgramID;
+    const uint32_t toID = useTarget ? receipt.successorPrimaryProgramID : receipt.predecessorPrimaryProgramID;
+    const int fromFD = useTarget ? oldProgram.fd : newProgram.fd;
+    const int toFD = useTarget ? newProgram.fd : oldProgram.fd;
+    auto liveOwner = std::make_unique<BPFProgram>();
+    if (!liveOwner->loadPreattached(BPF_XDP, eth.ifidx, toID, installedObjectPath))
+      return reject("primary balancer handoff program owner could not be opened");
+
+    const auto primary = [&] {
+      return transitionPrimaryBalancerAttachment(eth.ifidx, receipt.primaryXDPFlags, fromID, fromFD, toID, toFD);
+    };
+    const auto secondary = [&] {
+      return !receipt.secondaryOwned ||
+          transitionPrimaryBalancerAttachment(receipt.secondaryIfindex, XDP_FLAGS_SKB_MODE, fromID, fromFD, toID, toFD);
+    };
+    // Try both expected-successor rollbacks even when one interface has a
+    // foreign owner. That interface stays untouched, while the other can
+    // still return safely to its predecessor.
+    const bool secondaryRolledBack = useTarget || secondary();
+    const bool primaryReady = primary();
+    const bool secondaryReady = useTarget ? (primaryReady && secondary()) : secondaryRolledBack;
+    if (!primaryReady || !secondaryReady || !verifyPrimaryBalancerHandoff(receipt, useTarget, failureReport))
+      return reject("primary balancer handoff exchange or rollback was incomplete");
+
+    retainedPrimaryBalancerProgram = std::move(liveOwner);
+    retainedPrimaryBalancerXDPFlags = receipt.primaryXDPFlags;
+    bpf_router = retainedPrimaryBalancerProgram.get();
+    if (receipt.secondaryOwned && additionalIngressXDPAttached &&
+        additionalIngressIfidx == receipt.secondaryIfindex) additionalIngressXDPProgramID = toID;
+    receipt.phase = useTarget ? Phase::verified : Phase::rolledBack;
+    return true;
+  }
+
+  bool releasePrimaryBalancerHandoff(const PrimaryBalancerHandoffReceipt& receipt, String *failureReport = nullptr)
+  {
+    using Phase = PrimaryBalancerHandoffReceipt::Phase;
+    if ((receipt.phase != Phase::rolledBack && receipt.phase != Phase::committed) ||
+        !verifyPrimaryBalancerHandoff(receipt, receipt.phase == Phase::committed, failureReport)) return false;
+    String root = primaryBalancerHandoffPin(receipt.operationID, "");
+    String oldPin = primaryBalancerHandoffPin(receipt.operationID, "/predecessor");
+    String newPin = primaryBalancerHandoffPin(receipt.operationID, "/successor");
+    if ((::unlink(oldPin.c_str()) != 0 && errno != ENOENT) ||
+        (::unlink(newPin.c_str()) != 0 && errno != ENOENT) ||
+        (::rmdir(root.c_str()) != 0 && errno != ENOENT))
+    {
+      if (failureReport) failureReport->assign("primary balancer handoff pins could not be retired"_ctv);
+      return false;
+    }
+    if (retainedPrimaryBalancerHandoffOperationID == receipt.operationID)
+      retainedPrimaryBalancerHandoffOperationID = 0;
+    return true;
+  }
+
+  // Retain target and egress ownership for established TCP flows. This changes
+  // only Maglev eligibility, and the completion is the routing publication ACK.
+  void drainTCPWormholes(uint32_t containerID, const SwitchboardWormholeDesiredState& desired,
+                         std::function<void(bool)> completion)
+  {
+    // The drain is a transition of an already-applied listener revision.
+    // An absent or reused fragment must never produce a successful ACK.
+    SwitchboardWormholeDesiredState prior = {};
+    prior.wormholes = desired.wormholes;
+    String bytes = {}, revision = {};
+    auto applied = wormholeRevisionByContainer.find(containerID);
+    auto existing = wormholesByContainer.find(containerID);
+    if (applied == wormholeRevisionByContainer.end() || existing == wormholesByContainer.end() ||
+        !prodigyEncodeWormholeDesiredState(prior, bytes) ||
+        !prodigyComputeWormholeDesiredStateRevision(containerID, bytes, revision) ||
+        !applied->second.equals(revision))
+    {
+      completion(false);
+      return;
+    }
+    Vector<SwitchboardPortal *> affected = {};
+    for (auto *endpoint : existing->second)
+    {
+      if (!endpoint || endpoint->proto != IPPROTO_TCP) continue;
+      auto *portal = endpoint->portal;
+      if (!portal || std::none_of(portal->wormholes.begin(), portal->wormholes.end(), [&](const auto *candidate) {
+          return candidate && candidate->containerID != containerID && candidate->proto == IPPROTO_TCP && !candidate->draining;
+        }))
+      {
+        completion(false);
+        return;
+      }
+      if (std::find(affected.begin(), affected.end(), portal) == affected.end()) affected.push_back(portal);
+    }
+    if (affected.empty()) { completion(false); return; }
+    for (auto *endpoint : existing->second)
+      if (endpoint && endpoint->proto == IPPROTO_TCP) endpoint->draining = true;
+    // A duplicate can arrive while preparation or publication is pending.
+    // Reuse the same generation and wait for the same kernel convergence.
+    for (auto *portal : affected)
+      if (!generateRingForPortal(portal)) { completion(false); return; }
+    whenRingsReady(containerID, std::move(completion));
+  }
+
   void whenRingsReady(uint32_t containerID, std::function<void(bool)> completion,
                       RingConsumer consumer = RingConsumer::brainReceipt)
   {
     const uint64_t key = uint64_t(containerID) | (uint64_t(consumer) << 32);
     if (ringPreparationQuiescing || resettingRings ||
-        (ringWaiters.size() >= 2 * MAX_CONTAINERS_PER_PORTAL && !ringWaiters.contains(key)))
+        (ringWaiters.size() >= 2 * MAX_CONTAINERS_PER_PORTAL + 1 && !ringWaiters.contains(key)))
     { completion(false); return; }
     // Each consumer retains only its latest request. Application refreshes
     // must not replace the Brain's independent routing acknowledgment.
@@ -2565,8 +3297,8 @@ public:
     return preparationQuiesced && quicCidReconcileWakeLifetime->pending == 0;
   }
 
-  explicit Switchboard(EthDevice& thisEth)
-      : eth(thisEth)
+  explicit Switchboard(EthDevice& thisEth, bytell_hash_set<uint32_t> retainedWorkerOwners = {})
+      : eth(thisEth), retainedWorkerWormholeOwners(std::move(retainedWorkerOwners))
   {
     portalSlots.reserve(MAX_PORTALS);
     for (uint32_t i = 0; i < MAX_PORTALS; i++)
@@ -2689,12 +3421,17 @@ public:
     return true;
   }
 
-  static uint32_t kernelProgramID(BPFProgram *program)
+  static uint32_t kernelProgramID(int programFD)
   {
-    if (program == nullptr || program->prog_fd < 0) return 0;
+    if (programFD < 0) return 0;
     struct bpf_prog_info info = {};
     __u32 length = sizeof(info);
-    return bpf_prog_get_info_by_fd(program->prog_fd, &info, &length) == 0 ? info.id : 0;
+    return bpf_prog_get_info_by_fd(programFD, &info, &length) == 0 ? info.id : 0;
+  }
+
+  static uint32_t kernelProgramID(BPFProgram *program)
+  {
+    return program ? kernelProgramID(program->prog_fd) : 0;
   }
 
   static bool retainedAdditionalIngressProgramInfoMatches(const RetainedAdditionalIngressXDPWitness& witness,
@@ -2729,35 +3466,32 @@ public:
     __u32 mapFlags = 0;
   };
 
+  static bool readProgramMapIDs(int programFD, Vector<__u32>& ids)
+  {
+    bpf_prog_info info = {};
+    __u32 bytes = sizeof(info);
+    if (programFD < 0 || bpf_prog_get_info_by_fd(programFD, &info, &bytes) != 0) return false;
+    ids.resize(info.nr_map_ids);
+    if (ids.empty()) return true;
+    // Use a fresh request. The first response includes instruction lengths
+    // whose corresponding output buffers would otherwise be null.
+    bpf_prog_info request = {};
+    request.nr_map_ids = info.nr_map_ids;
+    request.map_ids = reinterpret_cast<__u64>(ids.data());
+    bytes = sizeof(request);
+    return bpf_prog_get_info_by_fd(programFD, &request, &bytes) == 0 && request.nr_map_ids == ids.size();
+  }
+
   static bool readRetainedAdditionalIngressMapShapes(uint32_t programID,
                                                       Vector<RetainedAdditionalIngressMapShape>& shapes,
                                                       int *localSubnetFD = nullptr)
   {
     int programFD = bpf_prog_get_fd_by_id(programID);
     if (programFD < 0) return false;
-    struct bpf_prog_info info = {};
-    __u32 infoLength = sizeof(info);
-    if (bpf_prog_get_info_by_fd(programFD, &info, &infoLength) != 0 || info.nr_map_ids == 0)
-    {
-      ::close(programFD);
-      return false;
-    }
     Vector<__u32> mapIDs = {};
-    mapIDs.resize(info.nr_map_ids);
-    const __u32 expectedMapCount = info.nr_map_ids;
-    // bpf_prog_get_info_by_fd treats every nonzero length in the supplied
-    // info struct as a request to copy through its paired pointer. The first
-    // response has program instruction lengths but no instruction buffers;
-    // never reuse it for the map-ID request or the kernel can reject its null
-    // instruction pointers before returning map IDs.
-    struct bpf_prog_info mapIDsInfo = {};
-    mapIDsInfo.nr_map_ids = expectedMapCount;
-    mapIDsInfo.map_ids = reinterpret_cast<__u64>(mapIDs.data());
-    __u32 mapIDsInfoLength = sizeof(mapIDsInfo);
-    const bool readIDs = bpf_prog_get_info_by_fd(programFD, &mapIDsInfo, &mapIDsInfoLength) == 0 &&
-                         mapIDsInfo.nr_map_ids == expectedMapCount;
+    const bool readIDs = readProgramMapIDs(programFD, mapIDs);
     ::close(programFD);
-    if (readIDs == false) return false;
+    if (!readIDs || mapIDs.empty()) return false;
 
     int retainedLocalSubnetFD = -1;
     for (__u32 mapID : mapIDs)
@@ -2914,24 +3648,111 @@ public:
     retainedAdditionalIngressXDPWitness.valid = true;
   }
 
-  bool replaceValidatedRetainedAdditionalIngressXDP(EthDevice& ingress, uint32_t retainedProgramID)
+  static bool tcxLinkMatches(int linkFD, uint32_t ifindex, enum bpf_attach_type type,
+                             uint32_t programID, uint32_t *linkID = nullptr)
   {
-    if (validateRetainedAdditionalIngressProgram(retainedProgramID) == false)
+    bpf_link_info info = {};
+    __u32 bytes = sizeof(info);
+    if (linkFD < 0 || bpf_link_get_info_by_fd(linkFD, &info, &bytes) != 0 ||
+        info.type != BPF_LINK_TYPE_TCX || !info.id || info.tcx.ifindex != ifindex ||
+        info.tcx.attach_type != type || info.prog_id != programID) return false;
+    if (linkID) *linkID = info.id;
+    return true;
+  }
+
+  static bool replaceTCXLinkCAS(int linkFD, uint32_t ifindex, enum bpf_attach_type attachType,
+                                int oldProgramFD, uint32_t oldProgramID,
+                                int targetProgramFD, uint32_t targetProgramID,
+                                uint32_t *stableLinkID = nullptr)
+  {
+    uint32_t linkID = 0;
+    if (oldProgramFD < 0 || targetProgramFD < 0 || oldProgramID == 0 || targetProgramID == 0 ||
+        !tcxLinkMatches(linkFD, ifindex, attachType, oldProgramID, &linkID)) return false;
+    struct bpf_link_update_opts update = {};
+    update.sz = sizeof(update);
+    update.flags = BPF_F_REPLACE;
+    update.old_prog_fd = oldProgramFD;
+    const bool updated = bpf_link_update(linkFD, targetProgramFD, &update) == 0;
+    uint32_t observedLinkID = 0;
+    if (updated && tcxLinkMatches(linkFD, ifindex, attachType, targetProgramID, &observedLinkID) && observedLinkID == linkID)
     {
+      if (stableLinkID) *stableLinkID = linkID;
+      return true;
+    }
+    if (updated)
+    {
+      struct bpf_link_update_opts rollback = {};
+      rollback.sz = sizeof(rollback);
+      rollback.flags = BPF_F_REPLACE;
+      rollback.old_prog_fd = targetProgramFD;
+      (void)bpf_link_update(linkFD, oldProgramFD, &rollback);
+      // A concurrent replacement is never detached by this rollback.
+    }
+    return false;
+  }
+
+  static bool programMapIDsEqual(int firstProgramFD, int secondProgramFD)
+  {
+    Vector<__u32> first = {}, second = {};
+    if (!readProgramMapIDs(firstProgramFD, first) || !readProgramMapIDs(secondProgramFD, second) ||
+        first.size() != second.size()) return false;
+    std::sort(first.begin(), first.end());
+    std::sort(second.begin(), second.end());
+    return std::equal(first.begin(), first.end(), second.begin());
+  }
+
+  // The retained link, rather than a detach/create sequence, is the single
+  // atomic ownership boundary for an additional-ingress TCX replacement.
+  bool replaceAdditionalIngressTCX(EthDevice& ingress, int targetProgramFD,
+                                   uint32_t desiredProgramID, String *failureReport)
+  {
+    if (targetProgramFD < 0 || desiredProgramID == 0)
+    {
+      if (failureReport) failureReport->assign("additional ingress TCX target unavailable"_ctv);
+      return false;
+    }
+    if (additionalIngressTCXLink < 0)
+    {
+      const int link = bpf_link_create(targetProgramFD, ingress.ifidx, BPF_TCX_INGRESS, nullptr);
+      if (link < 0) return false;
+      additionalIngressTCXLink = link;
+      if (tcxLinkMatches(additionalIngressTCXLink, ingress.ifidx, BPF_TCX_INGRESS, desiredProgramID))
+      {
+        additionalIngressTCXProgramID = desiredProgramID;
+        return true;
+      }
+      (void)bpf_link_detach(link);
+      ::close(link);
+      additionalIngressTCXLink = -1;
       return false;
     }
 
-    int oldProgramFD = bpf_prog_get_fd_by_id(retainedProgramID);
-    if (oldProgramFD < 0)
+    uint32_t linkID = 0;
+    const uint32_t priorProgramID = additionalIngressTCXProgramID;
+    if (priorProgramID == desiredProgramID)
+      return tcxLinkMatches(additionalIngressTCXLink, ingress.ifidx, BPF_TCX_INGRESS, desiredProgramID, &linkID);
+    if (priorProgramID == 0 || !tcxLinkMatches(additionalIngressTCXLink, ingress.ifidx, BPF_TCX_INGRESS, priorProgramID, &linkID)) return false;
+
+    const int priorProgramFD = bpf_prog_get_fd_by_id(priorProgramID);
+    if (priorProgramFD < 0) return false;
+    if (!programMapIDsEqual(priorProgramFD, targetProgramFD))
     {
+      ::close(priorProgramFD);
+      if (failureReport) failureReport->assign("additional ingress TCX replacement map identities differ"_ctv);
       return false;
     }
-    struct bpf_xdp_attach_opts options = {};
-    options.sz = sizeof(options);
-    options.old_prog_fd = oldProgramFD;
-    const int result = bpf_xdp_attach(ingress.ifidx, bpf_router->prog_fd, XDP_FLAGS_SKB_MODE, &options);
-    ::close(oldProgramFD);
-    return result == 0;
+    const bool verified = replaceTCXLinkCAS(additionalIngressTCXLink, ingress.ifidx, BPF_TCX_INGRESS,
+                                            priorProgramFD, priorProgramID, targetProgramFD, desiredProgramID,
+                                            &linkID);
+    ::close(priorProgramFD);
+    if (!verified)
+    {
+      if (failureReport) failureReport->snprintf<"additional ingress TCX replacement failed ifidx={itoa} link={itoa} errno={itoa}"_ctv>(
+          ingress.ifidx, linkID, uint32_t(errno));
+      return false;
+    }
+    additionalIngressTCXProgramID = desiredProgramID;
+    return true;
   }
 
   // The tunnel endpoint is an Ethernet veth peer, so the existing XDP and TCX
@@ -2944,8 +3765,16 @@ public:
       if (failureReport) failureReport->assign("additional ingress routing programs unavailable"_ctv);
       return false;
     }
-    const uint32_t desiredXDPProgramID = kernelProgramID(bpf_router);
-    const uint32_t desiredTCXProgramID = kernelProgramID(ingressProgram);
+    if (!configureAdditionalIngressHooks(ingress, bpf_router->prog_fd, ingressProgram->prog_fd, failureReport))
+      return false;
+    requestRuntimeRoutingReconciliation();
+    return true;
+  }
+
+  bool configureAdditionalIngressHooks(EthDevice& ingress, int xdpFD, int tcxFD, String *failureReport)
+  {
+    const uint32_t desiredXDPProgramID = kernelProgramID(xdpFD);
+    const uint32_t desiredTCXProgramID = kernelProgramID(tcxFD);
     if (desiredXDPProgramID == 0 || desiredTCXProgramID == 0)
     {
       if (failureReport) failureReport->assign("additional ingress program identity unavailable"_ctv);
@@ -2955,112 +3784,96 @@ public:
     {
       detachAdditionalIngress();
     }
-    additionalIngressEth = &ingress;
-
-    if (additionalIngressXDPAttached)
+    __u32 currentXDPProgramID = 0;
+    if (bpf_xdp_query_id(ingress.ifidx, XDP_FLAGS_SKB_MODE, &currentXDPProgramID) != 0 ||
+        (additionalIngressXDPAttached && currentXDPProgramID != 0 && currentXDPProgramID != additionalIngressXDPProgramID))
     {
-      __u32 currentID = 0;
-      if (bpf_xdp_query_id(ingress.ifidx, XDP_FLAGS_SKB_MODE, &currentID) != 0)
-      {
-        if (failureReport) failureReport->assign("additional ingress XDP identity query failed"_ctv);
-        return false;
-      }
-      if (currentID != additionalIngressXDPProgramID)
-      {
-        if (currentID != 0)
-        {
-          if (failureReport) failureReport->assign("additional ingress XDP is not Switchboard-owned"_ctv);
-          return false;
-        }
-        additionalIngressXDPAttached = false;
-        additionalIngressXDPProgramID = 0;
-      }
-      else if (currentID != desiredXDPProgramID)
-      {
-        detachAdditionalIngress();
-        additionalIngressEth = &ingress;
-      }
+      if (failureReport) failureReport->assign("additional ingress XDP identity changed before replacement"_ctv);
+      return false;
     }
 
-    if (additionalIngressXDPAttached == false)
+    // The common live-hook path changes only TCX. Preflight XDP without
+    // touching its cached owner, then make the one-link atomic replacement.
+    if (currentXDPProgramID == desiredXDPProgramID)
     {
-      __u32 existingID = 0;
-      if (bpf_xdp_query_id(ingress.ifidx, XDP_FLAGS_SKB_MODE, &existingID) != 0)
-      {
-        if (failureReport) failureReport->assign("additional ingress XDP identity query failed"_ctv);
-        additionalIngressEth = nullptr;
-        return false;
-      }
-      if (existingID == desiredXDPProgramID)
-      {
-        additionalIngressXDPAttached = true;
-        additionalIngressIfidx = ingress.ifidx;
-        additionalIngressXDPProgramID = desiredXDPProgramID;
-      }
-      else if (existingID != 0)
-      {
-        // Do not detach an unknown XDP program.  The sole retained-process
-        // bridge is the exact primary program witnessed before this runtime
-        // replaced it, and bpf_xdp_attach performs the final kernel CAS.
-        if (replaceValidatedRetainedAdditionalIngressXDP(ingress, existingID) == false)
-        {
-          if (failureReport) failureReport->assign("additional ingress XDP is not Switchboard-owned"_ctv);
-          additionalIngressEth = nullptr;
-          return false;
-        }
-        __u32 replacedID = 0;
-        if (bpf_xdp_query_id(ingress.ifidx, XDP_FLAGS_SKB_MODE, &replacedID) != 0 ||
-            replacedID != desiredXDPProgramID)
-        {
-          if (failureReport) failureReport->assign("additional ingress retained XDP replacement verification failed"_ctv);
-          additionalIngressEth = nullptr;
-          return false;
-        }
-        additionalIngressXDPAttached = true;
-        additionalIngressIfidx = ingress.ifidx;
-        additionalIngressXDPProgramID = desiredXDPProgramID;
-      }
-    }
-
-    if (additionalIngressXDPAttached == false)
-    {
-      const int attachResult = bpf_xdp_attach(ingress.ifidx, bpf_router->prog_fd, XDP_FLAGS_SKB_MODE | XDP_FLAGS_UPDATE_IF_NOEXIST, nullptr);
-      if (attachResult != 0 && attachResult != -EEXIST && errno != EEXIST)
-      {
-        if (failureReport) failureReport->snprintf<"additional ingress XDP attach failed ifidx={itoa} errno={itoa}"_ctv>(ingress.ifidx, uint32_t(errno));
-        additionalIngressEth = nullptr;
-        return false;
-      }
-      __u32 attachedID = 0;
-      if (bpf_xdp_query_id(ingress.ifidx, XDP_FLAGS_SKB_MODE, &attachedID) != 0 || attachedID != desiredXDPProgramID)
-      {
-        if (failureReport) failureReport->assign("additional ingress XDP identity verification failed"_ctv);
-        additionalIngressEth = nullptr;
-        return false;
-      }
+      if (!replaceAdditionalIngressTCX(ingress, tcxFD, desiredTCXProgramID, failureReport)) return false;
+      additionalIngressEth = &ingress;
       additionalIngressXDPAttached = true;
       additionalIngressIfidx = ingress.ifidx;
       additionalIngressXDPProgramID = desiredXDPProgramID;
+      return true;
     }
 
-    if (additionalIngressTCXLink >= 0 && additionalIngressTCXProgramID != desiredTCXProgramID)
+    int priorXDPProgramFD = -1;
+    bool changedXDP = true;
+    if (currentXDPProgramID != 0)
     {
-      (void)bpf_link_detach(additionalIngressTCXLink);
-      ::close(additionalIngressTCXLink);
-      additionalIngressTCXLink = -1;
-    }
-    if (additionalIngressTCXLink < 0)
-    {
-      additionalIngressTCXLink = bpf_link_create(ingressProgram->prog_fd, ingress.ifidx, BPF_TCX_INGRESS, nullptr);
-      if (additionalIngressTCXLink < 0)
+      if ((!additionalIngressXDPAttached && !validateRetainedAdditionalIngressProgram(currentXDPProgramID)) ||
+          (priorXDPProgramFD = bpf_prog_get_fd_by_id(currentXDPProgramID)) < 0)
       {
-        if (failureReport) failureReport->snprintf<"additional ingress TCX attach failed ifidx={itoa} errno={itoa}"_ctv>(ingress.ifidx, uint32_t(errno));
-        detachAdditionalIngress();
+        if (failureReport) failureReport->assign("additional ingress XDP is not Switchboard-owned"_ctv);
         return false;
       }
-      additionalIngressTCXProgramID = desiredTCXProgramID;
+      // A live, owned hook must retain its map authorities. After a cold
+      // process restart the separate retained-primary witness above owns adoption.
+      if (additionalIngressXDPAttached && !programMapIDsEqual(priorXDPProgramFD, xdpFD))
+      {
+        ::close(priorXDPProgramFD);
+        if (failureReport) failureReport->assign("additional ingress XDP replacement map identities differ"_ctv);
+        return false;
+      }
+      struct bpf_xdp_attach_opts replace = {};
+      replace.sz = sizeof(replace);
+      replace.old_prog_fd = priorXDPProgramFD;
+      if (bpf_xdp_attach(ingress.ifidx, xdpFD, XDP_FLAGS_SKB_MODE, &replace) != 0)
+      {
+        ::close(priorXDPProgramFD);
+        if (failureReport) failureReport->assign("additional ingress XDP replacement failed"_ctv);
+        return false;
+      }
     }
-    requestRuntimeRoutingReconciliation();
+    else
+    {
+      const int result = bpf_xdp_attach(ingress.ifidx, xdpFD, XDP_FLAGS_SKB_MODE | XDP_FLAGS_UPDATE_IF_NOEXIST, nullptr);
+      if (result != 0 && result != -EEXIST)
+      {
+        if (failureReport) failureReport->assign("additional ingress XDP attach failed"_ctv);
+        return false;
+      }
+      // Another caller can win the initial attach. Adopt only the exact
+      // requested program on readback and never undo that caller's attach.
+      changedXDP = result == 0;
+    }
+
+    __u32 observedXDPProgramID = 0;
+    const bool xdpUpdated = bpf_xdp_query_id(ingress.ifidx, XDP_FLAGS_SKB_MODE, &observedXDPProgramID) == 0 &&
+                            observedXDPProgramID == desiredXDPProgramID;
+    const bool tcxUpdated = xdpUpdated && replaceAdditionalIngressTCX(ingress, tcxFD, desiredTCXProgramID, failureReport);
+    if (!tcxUpdated)
+    {
+      bool xdpRestored = !changedXDP;
+      if (changedXDP)
+      {
+        struct bpf_xdp_attach_opts rollback = {};
+        rollback.sz = sizeof(rollback);
+        rollback.old_prog_fd = xdpFD;
+        // -1 restores a previously empty hook. Guard either operation with
+        // the exact new FD so a third party's replacement cannot be detached.
+        (void)bpf_xdp_attach(ingress.ifidx, priorXDPProgramFD, XDP_FLAGS_SKB_MODE, &rollback);
+        xdpRestored = bpf_xdp_query_id(ingress.ifidx, XDP_FLAGS_SKB_MODE, &observedXDPProgramID) == 0 &&
+                      observedXDPProgramID == currentXDPProgramID;
+      }
+      if (priorXDPProgramFD >= 0) ::close(priorXDPProgramFD);
+      if (failureReport && !xdpRestored) failureReport->assign("additional ingress XDP rollback was unverified"_ctv);
+      else if (failureReport && !xdpUpdated) failureReport->assign("additional ingress XDP readback failed"_ctv);
+      else if (failureReport && failureReport->empty()) failureReport->assign("additional ingress TCX replacement failed"_ctv);
+      return false;
+    }
+    if (priorXDPProgramFD >= 0) ::close(priorXDPProgramFD);
+    additionalIngressEth = &ingress;
+    additionalIngressXDPAttached = true;
+    additionalIngressIfidx = ingress.ifidx;
+    additionalIngressXDPProgramID = desiredXDPProgramID;
     return true;
   }
 
@@ -3117,8 +3930,326 @@ public:
     syncAllPeerProgramRuntimeRouting();
   }
 
-  void resetState(void)
+  bool canRetainLocalWormholes(const SwitchboardLocalWormholeSnapshot& snapshot,
+      const std::function<SwitchboardLocalWormholeOwner(const SwitchboardLocalWormholeSnapshot::Owner&)>& currentOwner,
+      const Vector<SwitchboardLocalWormholeSnapshot::Owner>& replicatedOwners = {},
+      const Vector<RetainedWormholeEndpoint> *sealedEndpoints = nullptr, bool verifyAllMaps = false)
   {
+    const size_t ownerCount = snapshot.owners.size() + replicatedOwners.size();
+    if (snapshot.protocolVersion != SwitchboardLocalWormholeSnapshot::version || !ownerCount ||
+        ownerCount != wormholesByContainer.size() || resettingRings || ringPreparationQuiescing ||
+        runtimeRoutingDirty || runtimeRoutingFailed || !ringWaiters.empty()) return false;
+    bytell_hash_set<uint32_t> seen;
+    Vector<std::pair<switchboard_runtime::Wormhole *, SwitchboardLocalWormholeOwner>> rebind;
+    size_t checkedEndpoints = 0;
+    for (const auto& expected : snapshot.owners)
+    {
+      const auto endpoints = wormholesByContainer.find(expected.containerID);
+      const auto revision = wormholeRevisionByContainer.find(expected.containerID);
+      if (!expected.containerID || !expected.containerUUID || expected.revision.size() != 64 ||
+          !seen.insert(expected.containerID).second || endpoints == wormholesByContainer.end() ||
+          revision == wormholeRevisionByContainer.end() || !revision->second.equals(expected.revision)) return false;
+      const auto current = currentOwner(expected);
+      if (current.containerUUID != expected.containerUUID || !current.controlGeneration ||
+          current.controlConnection.expired()) return false;
+      for (auto *endpoint : endpoints->second)
+      {
+        if (!endpoint || !endpoint->portal || endpoint->portal->gatewayListener || endpoint->draining ||
+            !workerRetainableWormhole(endpoint->definition) ||
+            endpoint->admissionProfile != SWITCHBOARD_WORMHOLE_ADMISSION_NONE) return false;
+        const bool sameControl = endpoint->localOwner.sameLiveOwner(current);
+        if (sameControl && !endpoint->portal->isQuic && !verifyAllMaps) continue;
+        // The sealed carrier binds a new control stream to the same process.
+        // QUIC also rechecks both live decrypt phases before a retaining reset.
+        if (!sealedEndpoints || !thisNeuron || !endpoint->localOwner.sameRuntimeOwner(current)) return false;
+        const auto owner = thisNeuron->containers.find(expected.containerUUID);
+        if (owner == thisNeuron->containers.end() ||
+            !sealedEndpointMapsMatch(*sealedEndpoints, *endpoint, expected.revision, owner->second)) return false;
+        ++checkedEndpoints;
+        if (!sameControl) rebind.push_back({endpoint, current});
+      }
+    }
+    for (const auto& expected : replicatedOwners)
+    {
+      const auto endpoints = wormholesByContainer.find(expected.containerID);
+      const auto revision = wormholeRevisionByContainer.find(expected.containerID);
+      if (!expected.containerID || !expected.containerUUID || expected.revision.size() != 64 ||
+          !seen.insert(expected.containerID).second || endpoints == wormholesByContainer.end() ||
+          revision == wormholeRevisionByContainer.end() || revision->second != expected.revision) return false;
+      for (const auto *endpoint : endpoints->second)
+      {
+        if (!endpoint || !endpoint->portal || endpoint->portal->gatewayListener || endpoint->draining ||
+            !workerRetainableWormhole(endpoint->definition) ||
+            endpoint->admissionProfile != SWITCHBOARD_WORMHOLE_ADMISSION_NONE ||
+            endpoint->localOwner.containerUUID) return false;
+        if ((verifyAllMaps || endpoint->portal->isQuic) &&
+            (!sealedEndpoints || !sealedEndpointMapsMatch(*sealedEndpoints, *endpoint, expected.revision, nullptr)))
+          return false;
+        ++checkedEndpoints;
+      }
+    }
+    if (verifyAllMaps && (!sealedEndpoints || checkedEndpoints != sealedEndpoints->size())) return false;
+    for (const auto& [endpoint, owner] : rebind) endpoint->localOwner = owner;
+    return true;
+  }
+
+  // Validate map schema as well as the value.  Reusing a map merely because a
+  // program gave it the same name can reinterpret a stale userspace object.
+  static uint32_t retainedMapEntryID(BPFProgram *program, auto name, const auto& key, const auto& expected,
+                                     uint32_t type = BPF_MAP_TYPE_HASH, uint32_t entries = 0)
+  {
+    if (!program) return 0;
+    uint32_t id = 0;
+    program->openMap(name, [&](int fd) {
+      bpf_map_info info = {};
+      uint32_t size = sizeof(info);
+      std::remove_cvref_t<decltype(expected)> actual = {};
+      if (fd >= 0 && bpf_map_get_info_by_fd(fd, &info, &size) == 0 &&
+          info.type == type && (!entries || info.max_entries == entries) &&
+          info.key_size == sizeof(key) && info.value_size == sizeof(actual) &&
+          bpf_map_lookup_elem(fd, &key, &actual) == 0 && std::memcmp(&actual, &expected, sizeof(actual)) == 0)
+        id = info.id;
+    });
+    return id;
+  }
+
+  static bool workerRetainableWormhole(const Wormhole& wormhole)
+  {
+    if (wormhole.layer4 == IPPROTO_TCP) return !wormhole.isQuic;
+    if (!wormholeUsesQuicCidEncryption(wormhole) || !wormhole.hasQuicCidKeyState) return false;
+    const auto& phases = wormhole.quicCidKeyState.keyMaterialByIndex;
+    return phases[0] && phases[1] && wormholeQuicCidKeyMaterialPhase(phases[0]) == 0 &&
+        wormholeQuicCidKeyMaterialPhase(phases[1]) == 1;
+  }
+
+  bool readRetainedQuicCidMaps(RetainedWormholeEndpoint& row, const Wormhole& wormhole) const
+  {
+    if (!bpf_router || !host_ingress) return false;
+    Vector<BPFProgram *> programs;
+    collectActiveQuicCidPrograms(programs);
+    if (programs.size() > RetainedWormholeEndpoint::maximumDecryptMaps) return false;
+
+    quic_cid_aes_decrypt_state expected[2] = {};
+    for (uint8_t phase = 0; phase < 2; ++phase)
+      buildQuicCidDecryptState(wormhole.quicCidKeyState.keyMaterialByIndex[phase], expected[phase]);
+
+    // The route revision covers both key phases in the authoritative desired
+    // state. Check the derived live values without sealing key material.
+    for (auto *program : programs)
+    {
+      uint32_t mapID = 0;
+      for (uint8_t phase = 0; phase < 2; ++phase)
+      {
+        const uint32_t index = quicCidPortalDecryptMapIndex(row.portalSlot, phase);
+        const uint32_t id = retainedMapEntryID(program, "quic_cid_dec"_ctv, index, expected[phase],
+                                               BPF_MAP_TYPE_ARRAY, quicCidMapEntries);
+        if (!id || (mapID && mapID != id)) return false;
+        mapID = id;
+      }
+      row.quicDecryptMapIDs.push_back(mapID);
+    }
+    std::sort(row.quicDecryptMapIDs.begin(), row.quicDecryptMapIDs.end());
+    row.quicDecryptMapIDs.erase(std::unique(row.quicDecryptMapIDs.begin(), row.quicDecryptMapIDs.end()),
+                                row.quicDecryptMapIDs.end());
+    return !row.quicDecryptMapIDs.empty();
+  }
+
+  bool readRetainedEndpointMaps(RetainedWormholeEndpoint& row, const Wormhole& wormhole,
+                                Container *container) const
+  {
+    auto& ids = row.mapIDs;
+    ids = {};
+    row.quicDecryptMapIDs.clear();
+    if (!thisNeuron || !workerRetainableWormhole(wormhole) || row.protocol != wormhole.layer4 ||
+        !row.ownerGeneration || !row.externalAddress.is6 || row.externalAddress.isNull() ||
+        row.datacenterFragment != subnet.dpfx || row.portalSlot >= MAX_PORTALS ||
+        !prodigyIsSHA256HexDigest(row.revision)) return false;
+    container_id id = {};
+    if (!buildContainerIDStruct(row.containerID, id)) return false;
+    const bool local = std::memcmp(id.value + 1, subnet.mpfx, sizeof(subnet.mpfx)) == 0;
+    if (local)
+    {
+      if (!container || !row.containerUUID || row.containerUUID != container->plan.uuid ||
+          id.value[4] != container->plan.fragment || container->pidfd < 0 || container->pid <= 0 ||
+          container->pendingDestroy || !container->netdevs.areActive() || container->plan.useHostNetworkNamespace ||
+          container->plan.system.kind != SystemContainerKind::none || container->plan.wormholes.empty() ||
+          container->replacementTCPDrainPublished ||
+          (row.protocol == IPPROTO_TCP && !container->wormholeFlowMapsShared())) return false;
+    }
+    else if (container || row.containerUUID) return false;
+    SwitchboardPortal portal = {};
+    portal.address = row.externalAddress;
+    portal.port = row.externalPort;
+    portal.proto = row.protocol;
+    portal.isQuic = wormhole.isQuic;
+    portal.slot = row.portalSlot;
+    switchboard_wormhole_egress_key egressKey = {};
+    switchboard_wormhole_egress_binding binding = {};
+    switchboard_wormhole_target_key targetKey = {};
+    if (!buildWormholeEgressKey(row.containerID, row.containerPort, row.protocol, egressKey, false) ||
+        !switchboardBuildWormholeEgressBinding(row.externalAddress, row.externalPort, row.protocol,
+                                               row.ownerGeneration, binding) ||
+        !buildWormholeTargetKey(&portal, row.containerID, targetKey) ||
+        !switchboardHostTCXReadPinnedMapIDs("/sys/fs/bpf"_ctv, eth.ifidx, ids[0], ids[1])) return false;
+    portal_meta meta = {};
+    meta.slot = row.portalSlot;
+    meta.flags = portal.isQuic ? F_QUIC_PORTAL : 0;
+    ids[2] = retainedMapEntryID(host_ingress, "wh_egress"_ctv, egressKey, binding);
+    if (local) ids[3] = retainedMapEntryID(container->peer_program, "wh_egress"_ctv, egressKey, binding);
+    ids[4] = retainedMapEntryID(bpf_router, "ext_portals"_ctv, portal.generatePortalDefinition(), meta);
+    ids[5] = retainedMapEntryID(bpf_router, "wh_targets"_ctv, targetKey, htons(row.containerPort));
+    return ids[0] && ids[1] && ids[2] && (!local || ids[3]) && ids[4] && ids[5] &&
+        (!portal.isQuic || readRetainedQuicCidMaps(row, wormhole));
+  }
+
+  bool retainedEndpointMapsMatch(const RetainedWormholeEndpoint& row, const Wormhole& wormhole,
+                                 Container *container) const
+  {
+    auto observed = row;
+    return readRetainedEndpointMaps(observed, wormhole, container) && observed.mapIDs == row.mapIDs &&
+        observed.quicDecryptMapIDs == row.quicDecryptMapIDs;
+  }
+
+  static const RetainedWormholeEndpoint *matchingRetainedEndpoint(
+      const Vector<RetainedWormholeEndpoint>& rows, uint32_t containerID, const Wormhole& requested)
+  {
+    if (!workerRetainableWormhole(requested)) return nullptr;
+    const RetainedWormholeEndpoint *found = nullptr;
+    for (const auto& row : rows)
+    {
+      if (row.containerID != containerID || row.protocol != requested.layer4 ||
+          row.containerPort != requested.containerPort ||
+          row.externalPort != requested.externalPort ||
+          !row.externalAddress.equals(wormholeSwitchboardAddress(requested))) continue;
+      if (found) return nullptr;
+      found = &row;
+    }
+    return found;
+  }
+
+  bool sealedEndpointMapsMatch(const Vector<RetainedWormholeEndpoint>& rows,
+                               const switchboard_runtime::Wormhole& endpoint,
+                               const String& revision, Container *container) const
+  {
+    const auto *row = matchingRetainedEndpoint(rows, endpoint.containerID, endpoint.definition);
+    return row && row->containerUUID == endpoint.localOwner.containerUUID &&
+        row->revision == revision && row->portalSlot == endpoint.portal->slot &&
+        row->ownerGeneration == endpoint.ownerGeneration &&
+        retainedEndpointMapsMatch(*row, endpoint.definition, container);
+  }
+
+  bool retainedEndpointSetMatches(uint32_t containerID, const SwitchboardWormholeDesiredState& desired,
+                                  const String& revision, const Vector<RetainedWormholeEndpoint>& rows) const
+  {
+    if (!thisNeuron || rows.empty() || rows.size() != desired.wormholes.size() ||
+        desired.protocolVersion != 1 || !desired.pairAdmissionTCPPorts.empty()) return false;
+    const uint128_t ownerUUID = rows.front().containerUUID;
+    Container *container = nullptr;
+    if (ownerUUID)
+    {
+      const auto owner = thisNeuron->containers.find(ownerUUID);
+      if (owner == thisNeuron->containers.end() || !owner->second) return false;
+      container = owner->second;
+    }
+    for (const auto& wormhole : desired.wormholes)
+    {
+      const auto *row = matchingRetainedEndpoint(rows, containerID, wormhole);
+      if (!row || row->containerUUID != ownerUUID || row->revision != revision ||
+          !retainedEndpointMapsMatch(*row, wormhole, container)) return false;
+    }
+    return true;
+  }
+
+  bool captureRetainedWormholeEndpoints(Vector<RetainedWormholeEndpoint>& out,
+                                         Vector<RetainedWormholeEndpoint>& replicated)
+  {
+    out.clear();
+    replicated.clear();
+    if (!thisNeuron || resettingRings || runtimeRoutingFailed || runtimeRoutingDirty || ringPreparationInFlight ||
+        !ringWaiters.empty()) return false;
+    Vector<RetainedWormholeEndpoint> rows;
+    bytell_hash_set<uint32_t> capturedOwners;
+    auto capture = [&](const auto *endpoint, uint32_t id, const String& revision, Container *container,
+                       Vector<RetainedWormholeEndpoint>& destination) {
+      if (!endpoint || !endpoint->portal || endpoint->containerID != id ||
+          !workerRetainableWormhole(endpoint->definition) || endpoint->proto != endpoint->definition.layer4 ||
+          endpoint->portal->isQuic != endpoint->definition.isQuic ||
+          (endpoint->portal->isQuic && !quicCidReconciliationReady()) ||
+          endpoint->draining || endpoint->portal->gatewayListener ||
+          endpoint->admissionProfile != SWITCHBOARD_WORMHOLE_ADMISSION_NONE ||
+          rows.size() + replicated.size() + (container ? destination.size() : 0) >=
+              SwitchboardWormholeDesiredState::maximumWormholes) return false;
+      RetainedWormholeEndpoint row;
+      row.containerUUID = container ? container->plan.uuid : 0;
+      row.containerID = id;
+      row.portalSlot = endpoint->portal->slot;
+      row.datacenterFragment = subnet.dpfx;
+      row.protocol = endpoint->proto;
+      row.containerPort = endpoint->port;
+      row.externalPort = endpoint->portal->port;
+      row.externalAddress = endpoint->portal->address;
+      row.revision = revision;
+      row.ownerGeneration = endpoint->ownerGeneration;
+      if (!readRetainedEndpointMaps(row, endpoint->definition, container)) return false;
+      destination.push_back(std::move(row));
+      return true;
+    };
+    for (const auto& [uuid, container] : thisNeuron->containers)
+    {
+      if (!container || uuid != container->plan.uuid) return false;
+      const auto& plan = container->plan;
+      if (plan.wormholes.empty()) continue;
+      const auto id = (uint32_t(plan.fragment) << 24) | (uint32_t(subnet.mpfx[0]) << 16) |
+                      (uint32_t(subnet.mpfx[1]) << 8) | subnet.mpfx[2];
+      const auto entries = wormholesByContainer.find(id);
+      const auto revision = wormholeRevisionByContainer.find(id);
+      if (entries == wormholesByContainer.end() || revision == wormholeRevisionByContainer.end() ||
+          entries->second.size() != plan.wormholes.size() || !capturedOwners.insert(id).second) return false;
+      SwitchboardWormholeDesiredState desired = {};
+      String encoded, canonicalRevision;
+      if (!prodigyBuildCousinWormholeDesiredState(plan.wormholes, plan.isStateful, plan.statefulMeshRoles.cousin,
+                                                  plan.advertisements, desired) ||
+          !desired.pairAdmissionTCPPorts.empty() || !prodigyEncodeWormholeDesiredState(desired, encoded) ||
+          !prodigyComputeWormholeDesiredStateRevision(id, encoded, canonicalRevision) ||
+          !revision->second.equals(canonicalRevision)) return false;
+      Vector<RetainedWormholeEndpoint> ownerRows;
+      for (const auto *endpoint : entries->second)
+        if (!capture(endpoint, id, revision->second, container, ownerRows)) return false;
+      for (const auto& wormhole : desired.wormholes)
+        if (!matchingRetainedEndpoint(ownerRows, id, wormhole)) return false;
+      rows.insert(rows.end(), ownerRows.begin(), ownerRows.end());
+    }
+    // Replicated routes also participate in this router's portal table.
+    // They carry the router's actual map rows and no local process identity.
+    for (const auto& [id, endpoints] : wormholesByContainer)
+    {
+      if (capturedOwners.contains(id)) continue;
+      const auto revision = wormholeRevisionByContainer.find(id);
+      if (endpoints.empty() || revision == wormholeRevisionByContainer.end()) return false;
+      for (const auto *endpoint : endpoints)
+        if (!capture(endpoint, id, revision->second, nullptr, replicated)) return false;
+      capturedOwners.insert(id);
+    }
+    if (capturedOwners.size() != wormholeRevisionByContainer.size()) return false;
+    std::sort(replicated.begin(), replicated.end(), [](const auto& lhs, const auto& rhs) {
+      return std::tie(lhs.containerID, lhs.containerPort, lhs.protocol) <
+          std::tie(rhs.containerID, rhs.containerPort, rhs.protocol);
+    });
+    std::sort(rows.begin(), rows.end(), [](const auto& lhs, const auto& rhs) {
+      return std::tie(lhs.containerUUID, lhs.containerPort, lhs.protocol) <
+          std::tie(rhs.containerUUID, rhs.containerPort, rhs.protocol);
+    });
+    out = std::move(rows);
+    return true;
+  }
+
+  void resetState(bool retainLocalWormholes = false)
+  {
+    // The exec carrier has already proved the pending endpoint set. Some
+    // owners can be adopted before the last one, so keep the claimed objects
+    // and the live maps together until publication can resume.
+    if (!ringPreparationQuiescing && !retainedWorkerWormholeOwners.empty()) retainLocalWormholes = true;
+    const bool reconcile = retainLocalWormholes || wormholesByContainer.size() != 0 || host_ingress || host_egress;
     resettingRings = true;
     if (QuicCidReconcileWake *wake = std::exchange(quicCidReconcileWake, nullptr)) wake->cancel();
     runtimeMaps.clear();
@@ -3136,14 +4267,17 @@ public:
     quicCidProgramSweepCount = 0;
     quicCidProgramSweepComplete = false;
     quicCidSweepActiveMapIDs.clear();
-    portalRings.clear();
-    auto canceled = std::move(ringWaiters);
-    ringWaiters.clear();
-    for (auto& [id, completion] : canceled) { (void)id; completion(false); }
-    while (wormholesByContainer.size() > 0)
+    if (!retainLocalWormholes)
     {
-      auto it = wormholesByContainer.begin();
-      closeWormholesToContainer(it->first);
+      portalRings.clear();
+      auto canceled = std::move(ringWaiters);
+      ringWaiters.clear();
+      for (auto& [id, completion] : canceled) { (void)id; completion(false); }
+      while (wormholesByContainer.size() > 0)
+      {
+        auto it = wormholesByContainer.begin();
+        closeWormholesToContainer(it->first);
+      }
     }
 
     while (whiteholesByContainer.size() > 0)
@@ -3152,11 +4286,17 @@ public:
       closeWhiteholesToContainer(it->first);
     }
 
-    Vector<DistributableExternalSubnet> noSubnets;
-    hostedIngressPrefixes.clear();
-    replaceTrackedRoutableSubnets(noSubnets);
-    maybeDetachBoundaryRouter();
+    if (!retainLocalWormholes)
+    {
+      Vector<DistributableExternalSubnet> noSubnets;
+      hostedIngressPrefixes.clear();
+      replaceTrackedRoutableSubnets(noSubnets);
+      maybeDetachBoundaryRouter();
+    }
     resettingRings = false;
+    // Rescan the maps after either outcome. A surviving hook can still hold
+    // stale bindings after withdrawal, even if there is nothing to replay.
+    if (reconcile) requestRuntimeRoutingReconciliation();
   }
 
   void setRoutableSubnets(const Vector<DistributableExternalSubnet>& desiredSubnets)
@@ -3258,7 +4398,8 @@ public:
   }
 
   bool openWormhole(uint32_t containerID, const Wormhole& requestedWormhole, uint8_t admissionProfile,
-                    bool gatewayListener = false)
+                    bool gatewayListener = false, const SwitchboardLocalWormholeOwner& localOwner = {},
+                    const RetainedWormholeEndpoint *retained = nullptr)
   {
     if (!switchboardWormholeAdmissionProfileValid(admissionProfile) ||
         (admissionProfile == SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT &&
@@ -3288,8 +4429,8 @@ public:
       }
     }
 
-    uint64_t ownerGeneration = 0;
-    if (switchboardGenerateWormholeOwnerGeneration(ownerGeneration) == false)
+    uint64_t ownerGeneration = retained ? retained->ownerGeneration : 0;
+    if (!retained && switchboardGenerateWormholeOwnerGeneration(ownerGeneration) == false)
     {
       basics_log("Switchboard openWormhole owner generation failed containerID=%u errno=%d\n", containerID, errno);
       return false;
@@ -3347,7 +4488,7 @@ public:
         }
       }
 
-      if (prefixAnnounced == false && !gatewayListener)
+      if (prefixAnnounced == false && !gatewayListener && !retained)
       {
         basics_log("Switchboard openWormhole prefix-not-announced containerID=%u port=%u proto=%u announcing=%u\n",
                    containerID,
@@ -3357,14 +4498,16 @@ public:
         return false;
       }
 
+      const uint32_t slot = retained ? retained->portalSlot : portalSlots.back();
+      if (retained && std::find(portalSlots.begin(), portalSlots.end(), slot) == portalSlots.end())
+        return false;
       portal = new SwitchboardPortal();
       portal->address = switchboardAddress;
       portal->port = requestedWormhole.externalPort;
       portal->proto = requestedWormhole.layer4;
       portal->isQuic = requestedWormhole.isQuic;
       portal->gatewayListener = gatewayListener;
-      portal->slot = portalSlots.back();
-      portalSlots.pop_back();
+      portal->slot = slot;
       applyPortalQuicCidStateFromWormhole(portal, requestedWormhole);
 
       portals.insert(portal);
@@ -3375,6 +4518,19 @@ public:
       // by the same bounded reconciliation that gates the applied receipt.
     }
 
+    if (retained && portal->slot != retained->portalSlot)
+    {
+      if (createdPortal)
+      {
+        portals.erase(portal);
+        portalRings.erase(portal);
+        delete portal;
+        (void)assignDeterministicPortalSlots();
+        syncPeerProgramRuntimeRouting(bpf_router);
+        syncAllPeerProgramRuntimeRouting();
+      }
+      return false;
+    }
     requestQuicCidReconciliation();
 
     switchboard_runtime::Wormhole *wormhole = new switchboard_runtime::Wormhole();
@@ -3384,6 +4540,7 @@ public:
     wormhole->userCapacity = requestedWormhole.userCapacity;
     wormhole->weight = serviceUserCapacityPlanningWeight(requestedWormhole.userCapacity);
     wormhole->ownerGeneration = ownerGeneration;
+    wormhole->localOwner = localOwner;
     wormhole->admissionProfile = admissionProfile;
     wormhole->definition = requestedWormhole;
     wormhole->portal = portal;
@@ -3524,7 +4681,9 @@ public:
 
   SwitchboardWormholeOperationStatus openWormholes(uint32_t containerID,
                                                    const SwitchboardWormholeDesiredState& desired,
-                                                   bool gatewayListener = false)
+                                                   bool gatewayListener = false,
+                                                   const SwitchboardLocalWormholeOwner& localOwner = {},
+                                                   const Vector<RetainedWormholeEndpoint> *retained = nullptr)
   {
     appendAttachLogf("Switchboard openWormholes begin ifidx=%u containerID=%u requested=%u protected=%u announcing=%u dpfx=%u",
                      eth.ifidx, containerID, unsigned(desired.wormholes.size()),
@@ -3549,16 +4708,55 @@ public:
     if (!prodigyEncodeWormholeDesiredState(desired, desiredBytes) ||
         !prodigyComputeWormholeDesiredStateRevision(containerID, desiredBytes, desiredRevision))
       return SwitchboardWormholeOperationStatus::rejected;
+    if (retained)
+    {
+      if (gatewayListener || !retainedWorkerWormholeOwners.contains(containerID) || retained->empty() ||
+          retained->front().containerUUID != localOwner.containerUUID ||
+          (localOwner.containerUUID && (!localOwner.incarnation || !localOwner.controlGeneration ||
+            localOwner.controlConnection.expired() || std::memcmp(&subnet, &localOwner.subnet, sizeof(subnet)) != 0)) ||
+          !ensureBoundaryRouterConfigured() || !retainedEndpointSetMatches(containerID, desired, desiredRevision, *retained))
+        return SwitchboardWormholeOperationStatus::rejected;
+    }
+    bool restarted = false;
+    if (localOwner.containerUUID)
+    {
+      if (auto existing = wormholesByContainer.find(containerID); existing != wormholesByContainer.end())
+        for (const auto *endpoint : existing->second)
+        {
+          if (!endpoint || !endpoint->localOwner.containerUUID || endpoint->localOwner.sameRuntimeOwner(localOwner)) continue;
+          // A normal restart presents a newer incarnation of the same
+          // container. An unrelated or superseded owner cannot replace it.
+          if (endpoint->localOwner.containerUUID != localOwner.containerUUID ||
+              endpoint->localOwner.incarnation >= localOwner.incarnation ||
+              std::memcmp(&subnet, &localOwner.subnet, sizeof(subnet)) != 0)
+            return SwitchboardWormholeOperationStatus::rejected;
+          restarted = true;
+        }
+    }
     if (auto applied = wormholeRevisionByContainer.find(containerID);
-        applied != wormholeRevisionByContainer.end() && applied->second.equals(desiredRevision))
+        !restarted && applied != wormholeRevisionByContainer.end() && applied->second.equals(desiredRevision))
       return SwitchboardWormholeOperationStatus::applied;
+    if (!retained && !retainedWorkerWormholeOwners.empty())
+      return SwitchboardWormholeOperationStatus::rejected;
+    // A v1 refresh cannot revoke a recorded v2 retirement.  Keep the old
+    // endpoint objects (and their established-flow target ownership) absent
+    // from new-flow rings until the terminal lifecycle owner closes them.
+    if (auto existing = wormholesByContainer.find(containerID); existing != wormholesByContainer.end())
+      for (const auto *wormhole : existing->second)
+        if (wormhole != nullptr && wormhole->draining)
+          return SwitchboardWormholeOperationStatus::rejected;
 
+    // Once the process is replaced, a failed open must never roll the
+    // routing projection back to its superseded owner.
+    if (restarted) closeWormholesToContainer(containerID);
     SwitchboardWormholeDesiredState previous = {};
+    SwitchboardLocalWormholeOwner previousOwner;
     if (auto existing = wormholesByContainer.find(containerID); existing != wormholesByContainer.end())
     {
       for (const switchboard_runtime::Wormhole *wormhole : existing->second)
       {
         if (wormhole == nullptr) continue;
+        previousOwner = wormhole->localOwner;
         previous.wormholes.push_back(wormhole->definition);
         if (wormhole->admissionProfile == SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT)
           previous.pairAdmissionTCPPorts.push_back(wormhole->port);
@@ -3585,16 +4783,18 @@ public:
         return SwitchboardWormholeOperationStatus::rejected;
     }
 
-    auto openFrom = [&](const SwitchboardWormholeDesiredState& state, const Wormhole& wormhole) -> bool {
+    auto openFrom = [&](const SwitchboardWormholeDesiredState& state, const Wormhole& wormhole,
+                        const SwitchboardLocalWormholeOwner& owner) -> bool {
       const uint8_t profile = prodigyWormholeRequiresPairAdmission(state, wormhole.containerPort, wormhole.layer4)
           ? SWITCHBOARD_WORMHOLE_ADMISSION_PAIR_GRANT : SWITCHBOARD_WORMHOLE_ADMISSION_NONE;
-      return openWormhole(containerID, wormhole, profile, gatewayListener);
+      const auto *saved = retained && &state == &desired ? matchingRetainedEndpoint(*retained, containerID, wormhole) : nullptr;
+      return openWormhole(containerID, wormhole, profile, gatewayListener, owner, saved);
     };
 
     const SwitchboardWormholeOperationStatus status = switchboardReplaceWormholesTransaction(
         previous.wormholes, desired.wormholes,
-        [&](const Wormhole& wormhole) -> bool { return openFrom(desired, wormhole); },
-        [&](const Wormhole& wormhole) -> bool { return openFrom(previous, wormhole); },
+        [&](const Wormhole& wormhole) -> bool { return openFrom(desired, wormhole, localOwner); },
+        [&](const Wormhole& wormhole) -> bool { return openFrom(previous, wormhole, previousOwner); },
         [&]() -> void { closeWormholesToContainer(containerID); });
     if (status != SwitchboardWormholeOperationStatus::applied)
     {
@@ -3606,6 +4806,13 @@ public:
       return status;
     }
     wormholeRevisionByContainer.insert_or_assign(containerID, std::move(desiredRevision));
+    if (retained && retainedWorkerWormholeOwners.erase(containerID) && retainedWorkerWormholeOwners.empty())
+    {
+      syncBoundaryMaps();
+      // The normal reconciliation waits for the complete prepared rings
+      // before publishing. Until then the inherited maps remain in service.
+      requestRuntimeRoutingReconciliation();
+    }
     appendAttachLogf("Switchboard openWormholes done ifidx=%u containerID=%u requested=%u protected=%u",
                      eth.ifidx, containerID, unsigned(desired.wormholes.size()),
                      unsigned(desired.pairAdmissionTCPPorts.size()));
@@ -3706,6 +4913,38 @@ public:
     }
   }
 };
+
+template <typename S>
+static void serialize(S&& serializer, Switchboard::RetainedWormholeEndpoint& row)
+{
+  serializer.value16b(row.containerUUID);
+  serializer.value4b(row.containerID);
+  serializer.value4b(row.portalSlot);
+  serializer.value1b(row.datacenterFragment);
+  serializer.value1b(row.protocol);
+  serializer.value2b(row.containerPort);
+  serializer.value2b(row.externalPort);
+  serializer.object(row.externalAddress);
+  serializer.text1b(row.revision, 64);
+  serializer.value8b(row.ownerGeneration);
+  for (auto& id : row.mapIDs) serializer.value4b(id);
+  serializer.container(row.quicDecryptMapIDs, Switchboard::RetainedWormholeEndpoint::maximumDecryptMaps,
+      [](auto& nested, auto& id) { nested.value4b(id); });
+}
+
+template <typename S>
+static void serialize(S&& serializer, Switchboard::PrimaryBalancerHandoffReceipt& receipt)
+{
+  serializer.value16b(receipt.operationID);
+  serializer.text1b(receipt.operationBindingSHA256, 64);
+  serializer.text1b(receipt.targetObjectSHA256, 64);
+  serializer.value4b(receipt.primaryIfindex); serializer.value4b(receipt.primaryXDPFlags);
+  serializer.value4b(receipt.predecessorPrimaryProgramID); serializer.value4b(receipt.successorPrimaryProgramID);
+  serializer.value4b(receipt.secondaryIfindex); serializer.value4b(receipt.predecessorSecondaryProgramID);
+  serializer.value4b(receipt.successorSecondaryProgramID); serializer.value1b(receipt.secondaryOwned);
+  serializer.value8b(receipt.predecessorTag); serializer.value8b(receipt.successorTag);
+  serializer.value1b(receipt.phase);
+}
 
 #undef appendCurrentXDPState
 #undef appendAttachLogf

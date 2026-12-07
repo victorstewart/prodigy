@@ -71,6 +71,8 @@ struct switchboard_wormhole_target_key {
 
 struct switchboard_wormhole_egress_key {
   __u8 container[5];
+  // Previously zero padding. Existing IPv6 keys retain their representation.
+  __u8 ipv4;
   __u16 port;
   __u8 proto;
 };
@@ -86,6 +88,14 @@ struct switchboard_wormhole_egress_binding {
   union {
     __be32 addr4;
     __be32 addr6[4];
+    // IPv4 flow rows have twelve unused address bytes. Keep the selected
+    // endpoint incarnation alongside the shared portal generation without
+    // changing any map key, value size, IPv6 address or NAT address offset.
+    struct {
+      __be32 address;
+      __u32 reserved;
+      __u64 endpoint_generation;
+    } flow4;
   };
   __u64 owner_generation;
   __u16 port;
