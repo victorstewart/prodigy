@@ -35,6 +35,8 @@
 #include <prodigy/additional.ingress.h>
 #include <prodigy/netdev.detect.h>
 #include <prodigy/bundle.upgrade.h>
+#include <prodigy/mothership/mothership.upgrade.workload.h>
+#include <prodigy/upgrade.rollout.receipts.h>
 #include <prodigy/container.contract.h>
 #include <prodigy/containerstore.h>
 #include <prodigy/dns.providers.h>
@@ -14763,7 +14765,8 @@ private:
                                        const MothershipProdigyCluster *registeredCluster,
                                        MothershipUpgradePlannerInput& input,
                                        String& failure,
-                                       bool operatorAcceptedActiveWorkloadInterruption = false)
+                                       bool operatorAcceptedActiveWorkloadInterruption = false,
+                                       const MothershipUpgradeWorkloadEvidence *workloadEvidence = nullptr)
   {
     input = {};
     failure.clear();
@@ -14810,16 +14813,18 @@ private:
         prodigyUpgradeVersionAtLeast(report.masterRunningProdigyVersion, ProdigyPrivateRetainedAdmissionMinimumVersion) &&
         prodigyUpgradeVersionAtLeast(targetBundle.contract.binaryVersion, ProdigyPrivateRetainedAdmissionMinimumVersion))
       input.retainedPrivateWorkloadSHA256 = report.retainedPrivateWorkloadSHA256;
-    input.overlapCapacityAvailable =
-        (report.activeDeploymentCount == 0 || input.operatorAcceptedActiveWorkloadInterruption ||
-         !input.retainedPrivateWorkloadSHA256.empty()) &&
+    // Live overlap and public-baseline evidence come from the workload owner
+    // (mothership.upgrade.workload.h); staging capacity from the Brain probes.
+    // A Brain-proven private retained workload set carries its own overlap.
+    mothershipApplyUpgradeWorkloadEvidence(
+        workloadEvidence, report.activeDeploymentCount,
         report.stagingCapacityComplete && report.requiredStagingBytes == targetBundle.contract.requiredFreeBytes &&
-        report.targetBundleSHA256 == targetBundle.bundleSHA256 &&
-        report.targetContractSHA256 == targetBundle.contract.contractSHA256;
+            report.targetBundleSHA256 == targetBundle.bundleSHA256 &&
+            report.targetContractSHA256 == targetBundle.contract.contractSHA256,
+        input);
     input.trustRootsAndUUIDBindingsMatch =
         targetBundle.contract.transportIdentityMode == "preserveClusterIdentity"_ctv &&
         report.commissionedPeerTransportVerified;
-    input.publicBaselineHealthy = false;
     if (!report.observationComplete)
       failure.assign("generation-fenced peer upgrade observation is incomplete"_ctv);
     else if (!report.commissionedPeerTransportVerified)
@@ -15095,9 +15100,11 @@ private:
     MothershipUpgradePlannerInput input = {};
     MothershipProdigyCluster upgradeCluster = {};
     const bool hasUpgradeCluster = tryLoadStoredClusterTarget(argv[0], upgradeCluster);
+    MothershipUpgradeWorkloadEvidence workloadEvidence = {};
+    if (!acceptActiveWorkloadInterruption) collectUpgradeWorkloadEvidence(report, warmRollout, workloadEvidence);
     buildUpgradePlannerInput(targetBundle, sourceIdentity, report, observedTargetArchitecture,
                              hasUpgradeCluster ? &upgradeCluster : nullptr, input, failure,
-                             acceptActiveWorkloadInterruption);
+                             acceptActiveWorkloadInterruption, &workloadEvidence);
     if (failure.empty() && report.masterApprovedBundleSHA256 != sourceBundle.bundleSHA256)
       failure.assign("approved source bundle does not match master observed bundle digest"_ctv);
     if (failure.empty())
@@ -15198,6 +15205,86 @@ private:
                operationText.c_str(), persistedSHA256.c_str());
   }
 
+  bool pullUpgradeRolloutReport(ProdigyUpgradeRolloutReport& report, String& failure)
+  {
+    report = {}; failure.clear(); socket.close();
+    if (socket.connect() != 0) { failure = socket.connectFailureDetail(); if (failure.empty()) failure.assign("upgrade rollout report connect failed"_ctv); return false; }
+    Message::construct(socket.wBuffer, MothershipTopic::pullUpgradeRolloutReport);
+    if (!socket.send()) { failure = socket.ioFailureDetail(); socket.close(); if (failure.empty()) failure.assign("upgrade rollout report request failed"_ctv); return false; }
+    Message *response = socket.recvExpectedTopic(MothershipTopic::pullUpgradeRolloutReport, ProdigyWire::maxControlFrameBytes);
+    if (response == nullptr) { failure = socket.ioFailureDetail(); socket.close(); if (failure.empty()) failure.assign("upgrade rollout report unavailable (controller does not support typed rollout receipts)"_ctv); return false; }
+    uint8_t *args = response->args; String serialized = {}; Message::extractToStringView(args, serialized);
+    const bool valid = args == response->terminal() && BitseryEngine::deserializeSafe(serialized, report) && report.version == 1;
+    socket.close();
+    if (!valid) { failure.assign("upgrade rollout report is invalid or unsupported"_ctv); return false; }
+    return true;
+  }
+
+  void runUpgradeRolloutReport(int argc, char *argv[])
+  {
+    if (argc != 1)
+    {
+      basics_log("usage: upgradeRolloutReport [target: local|clusterName|clusterUUID]\n");
+      exit(EXIT_FAILURE);
+    }
+    String failure = {};
+    if (!configureControlTarget(argv[0], &failure)) exit(EXIT_FAILURE);
+    ProdigyUpgradeRolloutReport report = {};
+    if (!pullUpgradeRolloutReport(report, failure))
+    {
+      basics_log("upgradeRolloutReport success=0 failure=%s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    MothershipProdigyCluster journalCluster = {};
+    if (tryLoadStoredClusterTarget(argv[0], journalCluster) && report.master && report.clusterUUID == journalCluster.clusterUUID)
+    {
+      const int64_t observedAtMs = upgradeQualificationRealtimeMs();
+      String coordinatorText = {};
+      coordinatorText.assignItoh(report.coordinatorUUID);
+      for (const ProdigyUpgradeRolloutReceipt& receipt : report.receipts)
+      {
+        String member = {}, machine = {}, record = {};
+        member.assignItoh(receipt.brainUUID);
+        machine.assignItoh(receipt.machineUUID);
+        record.snprintf<"receipt observedAtMs={itoa} coordinator={} coordinatorBootNs={itoa} expectedFollowers={itoa} target={} sequence={itoa} kind={itoa} member={} machine={} memberBootNs={itoa} authorityGeneration={itoa} bundle={}"_ctv>(
+            uint64_t(observedAtMs), coordinatorText, uint64_t(report.coordinatorBootNs), uint64_t(report.expectedFollowers),
+            report.targetBundleSHA256.empty() ? String("-"_ctv) : report.targetBundleSHA256,
+            receipt.sequence, uint64_t(receipt.kind), member, machine, uint64_t(receipt.memberBootNs),
+            receipt.authorityGeneration, receipt.bundleSHA256.empty() ? String("-"_ctv) : receipt.bundleSHA256);
+        appendUpgradeQualificationJournal(journalCluster, "rollout", record);
+      }
+    }
+    String validationFailure = {}, completionFailure = {};
+    const bool valid = !report.master || report.receipts.empty() ||
+        prodigyValidateSerialRolloutReceipts(report, false, &validationFailure);
+    const bool complete = report.master && !report.receipts.empty() &&
+        prodigyValidateSerialRolloutReceipts(report, true, &completionFailure);
+    String coordinator = {}, cluster = {};
+    coordinator.assignItoh(report.coordinatorUUID);
+    cluster.assignItoh(report.clusterUUID);
+    basics_log("upgradeRolloutReport success=1 clusterUUID=%s master=%u coordinator=%s coordinatorBootNs=%lld phase=%u expectedFollowers=%u target=%s receipts=%u valid=%u complete=%u failure=%s validation=%s\n",
+               cluster.c_str(), unsigned(report.master), coordinator.c_str(), (long long)report.coordinatorBootNs,
+               unsigned(report.phase), unsigned(report.expectedFollowers),
+               report.targetBundleSHA256.empty() ? "-" : report.targetBundleSHA256.c_str(),
+               unsigned(report.receipts.size()), unsigned(valid), unsigned(complete),
+               report.failure.empty() ? "-" : report.failure.c_str(),
+               validationFailure.empty() ? "-" : validationFailure.c_str());
+    for (const ProdigyUpgradeRolloutReceipt& receipt : report.receipts)
+    {
+      String member = {}, machine = {};
+      member.assignItoh(receipt.brainUUID);
+      machine.assignItoh(receipt.machineUUID);
+      basics_log("upgradeRolloutReceipt coordinator=%s coordinatorBootNs=%lld sequence=%llu kind=%s member=%s machine=%s memberBootNs=%lld recordedAtMs=%lld authorityGeneration=%llu bundle=%s\n",
+                 coordinator.c_str(), (long long)report.coordinatorBootNs,
+                 (unsigned long long)receipt.sequence,
+                 prodigyUpgradeRolloutReceiptKindName(ProdigyUpgradeRolloutReceiptKind(receipt.kind)),
+                 member.c_str(), machine.c_str(), (long long)receipt.memberBootNs,
+                 (long long)receipt.recordedAtMs, (unsigned long long)receipt.authorityGeneration,
+                 receipt.bundleSHA256.empty() ? "-" : receipt.bundleSHA256.c_str());
+    }
+    if (!valid) exit(EXIT_FAILURE);
+  }
+
   bool pullMachineResizeClusterReport(ClusterStatusReport& report, String& failure)
   {
     report = {}; failure.clear(); socket.close();
@@ -15209,6 +15296,30 @@ private:
     uint8_t *args = response->args; String serialized = {}; Message::extractToStringView(args, serialized); socket.close();
     if (!BitseryEngine::deserializeSafe(serialized, report)) { failure.assign("machine resize cluster report invalid"); return false; }
     return true;
+  }
+
+  // Workload owner input for rollout admission. A pull failure leaves the
+  // evidence incomplete, which keeps a workload-bearing admission closed.
+  void collectUpgradeWorkloadEvidence(const MothershipUpgradeAdmissionReport& report,
+                                      bool runtimeBPFIdentical,
+                                      MothershipUpgradeWorkloadEvidence& evidence)
+  {
+    evidence = {};
+    if (report.activeDeploymentCount == 0) return;
+    ClusterStatusReport cluster = {};
+    String failure = {};
+    if (!pullMachineResizeClusterReport(cluster, failure))
+    {
+      evidence.failure.assign("cluster report for workload evidence is unavailable: "_ctv);
+      evidence.failure.append(failure);
+    }
+    else
+    {
+      mothershipDeriveUpgradeWorkloadEvidence(cluster, report.activeDeploymentCount, runtimeBPFIdentical, evidence);
+    }
+    basics_log("upgrade workload evidence complete=%u overlap=%u baselineHealthy=%u workloads=%u failure=%s\n",
+               unsigned(evidence.complete), unsigned(evidence.overlapCapacityProven),
+               unsigned(evidence.baselineHealthy), unsigned(evidence.workloads.size()), evidence.failure.c_str());
   }
 
   static bool readSingleLineMachineResizeIdentity(const String& text, String& identity)
@@ -17794,7 +17905,18 @@ REMOTE_RUNTIME
     std::printf("faultTestCluster admitted=1 identity=%s mode=%s machineIndices=%s\n",
                 identity.c_str(), mode.c_str(), machineIndices.c_str());
     std::fflush(stdout);
-    if (mothershipFaultVirtualDatacenterProvider(cluster, mode, machineIndices, uint32_t(durationMs), uint32_t(cycles), uint32_t(downMs), uint32_t(upMs), &failure) == false)
+    const int64_t faultStartedMs = upgradeQualificationRealtimeMs();
+    const bool faulted = mothershipFaultVirtualDatacenterProvider(cluster, mode, machineIndices, uint32_t(durationMs), uint32_t(cycles), uint32_t(downMs), uint32_t(upMs), &failure);
+    {
+      // Record even a failed fault: the outage window is excused only for the
+      // machines named here and only while the provider owned the fault.
+      String record = {};
+      record.snprintf<"fault mode={} indices={} startMs={itoa} endMs={itoa} success={itoa}"_ctv>(
+          mode, machineIndices, uint64_t(faultStartedMs), uint64_t(upgradeQualificationRealtimeMs()),
+          uint64_t(faulted ? 1 : 0));
+      appendUpgradeQualificationJournal(cluster, "faults", record);
+    }
+    if (faulted == false)
     {
       basics_log("faultTestCluster success=0 identity=%s failure=%s\n", identity.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
@@ -27642,6 +27764,38 @@ LOCAL_RUNTIME
     if (!valid) exit(EXIT_FAILURE);
   }
 
+  static int64_t upgradeQualificationRealtimeMs(void)
+  {
+    struct timespec now = {};
+    ::clock_gettime(CLOCK_REALTIME, &now);
+    return int64_t(now.tv_sec) * 1000 + int64_t(now.tv_nsec / 1'000'000);
+  }
+
+  // Mothership-observed evidence for the serial-upgrade release gate. Only a
+  // registered disposable test cluster has a journal; production clusters
+  // never write one. Journal failures never change the operation's outcome,
+  // but a missing journal makes sealUpgradeQualification fail closed.
+  static void appendUpgradeQualificationJournal(const MothershipProdigyCluster& cluster,
+                                                const char *journal, const String& line)
+  {
+    if (cluster.deploymentMode != MothershipClusterDeploymentMode::test || !cluster.test.specified ||
+        cluster.test.workspaceRoot.empty() || cluster.test.workspaceRoot.data()[0] != '/') return;
+    String directory = {}, path = {};
+    directory.assign(cluster.test.workspaceRoot);
+    directory.append("/upgrade-qualification"_ctv);
+    (void)::mkdir(directory.c_str(), 0700);
+    path.assign(directory);
+    path.append('/');
+    path.append(journal);
+    path.append(".log"_ctv);
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    String record = line;
+    record.append('\n');
+    (void)!::write(fd, record.data(), record.size());
+    (void)::close(fd);
+  }
+
   void runProbeTestCluster(int argc, char *argv[])
   {
     if (argc != 7)
@@ -27680,7 +27834,16 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    if (mothershipProbeVirtualDatacenterProvider(cluster, address, uint16_t(port), payload, expected, uint32_t(timeoutMs), uint32_t(sourceMachineIndex), &failure) == false)
+    const int64_t probeStartedMs = upgradeQualificationRealtimeMs();
+    const bool probed = mothershipProbeVirtualDatacenterProvider(cluster, address, uint16_t(port), payload, expected, uint32_t(timeoutMs), uint32_t(sourceMachineIndex), &failure);
+    if (sourceMachineIndex == 0)
+    {
+      String record = {};
+      record.snprintf<"probe atMs={itoa} address={} port={itoa} success={itoa}"_ctv>(
+          uint64_t(probeStartedMs), address, port, uint64_t(probed ? 1 : 0));
+      appendUpgradeQualificationJournal(cluster, "probes", record);
+    }
+    if (probed == false)
     {
       basics_log("probeTestCluster success=0 identity=%s failure=%s\n", identity.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
@@ -38305,9 +38468,12 @@ LOCAL_RUNTIME
     sourceIdentity.mothershipSHA256 = admission.sourceMothershipSHA256;
     String observedTargetArchitecture = {};
     observedTargetArchitecture.assign(machineCpuArchitectureName(targetArchitecture));
+    MothershipUpgradeWorkloadEvidence workloadEvidence = {};
+    if (!acceptActiveWorkloadInterruption)
+      collectUpgradeWorkloadEvidence(report, admission.runtimeBPFInventoryIdentical, workloadEvidence);
     buildUpgradePlannerInput(approved, sourceIdentity, report, observedTargetArchitecture,
                              registeredCluster, input, failure,
-                             acceptActiveWorkloadInterruption);
+                             acceptActiveWorkloadInterruption, &workloadEvidence);
     if (failure.empty() && report.clusterUUID != admission.clusterUUID)
       failure.assign("fresh upgrade report cluster identity differs from the admission record"_ctv);
     if (failure.empty() && report.masterApprovedBundleSHA256 != admission.sourceBundleSHA256)
@@ -38546,6 +38712,14 @@ LOCAL_RUNTIME
     {
       basics_log("updateProdigy success=0 failure=failed to connect for admitted update\n");
       exit(EXIT_FAILURE);
+    }
+    if (hasUpgradeCluster)
+    {
+      String record = {};
+      record.snprintf<"update operationID={} targetBundleSHA256={} sourceBundleSHA256={} atMs={itoa}"_ctv>(
+          operationText, approvedBundle.bundleSHA256, admission.sourceBundleSHA256,
+          uint64_t(upgradeQualificationRealtimeMs()));
+      appendUpgradeQualificationJournal(upgradeCluster, "update", record);
     }
     Message::construct(socket.wBuffer, MothershipTopic::updateProdigyAdmitted, serializedRequest, targetBundleBytes);
     if (!socket.send())
@@ -44838,6 +45012,7 @@ public:
         {"placementPolicy",                 &Mothership::runCommitDeploymentPlacementPolicy },
         {"planUpgrade",                     &Mothership::runPlanUpgrade                     },
         {"prepareHotRetainedHandoff",       &Mothership::runPrepareHotRetainedHandoff      },
+        {"upgradeRolloutReport",            &Mothership::runUpgradeRolloutReport            },
         {"prepareNametagAllMasters",        &Mothership::runPrepareNametagAllMasters       },
         {"prepareNametagStatefulPair",      &Mothership::runPrepareNametagStatefulPair     },
         {"prepareProductionPair",           &Mothership::runPrepareProductionPair          },
@@ -45194,6 +45369,7 @@ int main(int argc, char *argv[])
     message.append("taskReport [target: local|clusterName|clusterUUID] [application name] [versionID]\n");
     message.append("\tfetches a retained task execution report\n");
     message.append("planUpgrade [target] [approved target bundle] [approved source bundle] [operationID canonical hex] [--query|--accept-active-workload-interruption]\n");
+    message.append("upgradeRolloutReport [target]\n\tread-only typed per-member serial-rollout receipts of the coordinating master\n");
     message.append("\treads a versioned Brain admission report and records an immutable no-dispatch compatibility decision\n");
     message.append("updateProdigy [target: local|clusterName|clusterUUID] [approved bundle] [operationID canonical hex] [--brain-concurrency 1|2] [--accept-active-workload-interruption]\n");
     message.append("\tdispatches only an approved retained snapshot through the typed Brain-side operation binding\n");

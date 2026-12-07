@@ -9098,6 +9098,104 @@ static void serialize(S&& serializer, MothershipUpgradeAdmissionReport& report)
   if (report.version >= 5) serializer.text1b(report.retainedPrivateWorkloadSHA256, 64);
 }
 
+// Typed per-member serial-rollout receipts. The coordinating master records
+// each receipt no later than the moment its own gate relies on the fact, so a
+// lower sequence number is causal evidence, not a sampling artefact. Kinds are
+// wire-stable; append only.
+enum class ProdigyUpgradeRolloutReceiptKind : uint8_t {
+  none = 0,
+  bundleStaged = 1,
+  followerTransitionIssued = 2,
+  registration = 3,
+  installedBundleDigestVerified = 4,
+  stateUploaded = 5,
+  authorityAcknowledged = 6,
+  followerReady = 7,
+  masterTransferIssued = 8,
+};
+
+static inline const char *prodigyUpgradeRolloutReceiptKindName(ProdigyUpgradeRolloutReceiptKind kind)
+{
+  switch (kind)
+  {
+    case ProdigyUpgradeRolloutReceiptKind::bundleStaged: return "bundleStaged";
+    case ProdigyUpgradeRolloutReceiptKind::followerTransitionIssued: return "followerTransitionIssued";
+    case ProdigyUpgradeRolloutReceiptKind::registration: return "registration";
+    case ProdigyUpgradeRolloutReceiptKind::installedBundleDigestVerified: return "installedBundleDigestVerified";
+    case ProdigyUpgradeRolloutReceiptKind::stateUploaded: return "stateUploaded";
+    case ProdigyUpgradeRolloutReceiptKind::authorityAcknowledged: return "authorityAcknowledged";
+    case ProdigyUpgradeRolloutReceiptKind::followerReady: return "followerReady";
+    case ProdigyUpgradeRolloutReceiptKind::masterTransferIssued: return "masterTransferIssued";
+    case ProdigyUpgradeRolloutReceiptKind::none: break;
+  }
+  return "none";
+}
+
+class ProdigyUpgradeRolloutReceipt {
+public:
+  uint64_t sequence = 0;
+  uint8_t kind = 0;
+  uint128_t brainUUID = 0;
+  uint128_t machineUUID = 0;
+  int64_t memberBootNs = 0;
+  int64_t recordedAtMs = 0;
+  uint64_t authorityGeneration = 0;
+  String bundleSHA256 = {};
+
+  bool operator==(const ProdigyUpgradeRolloutReceipt& other) const
+  {
+    return sequence == other.sequence && kind == other.kind && brainUUID == other.brainUUID &&
+           machineUUID == other.machineUUID && memberBootNs == other.memberBootNs &&
+           recordedAtMs == other.recordedAtMs && authorityGeneration == other.authorityGeneration &&
+           bundleSHA256.equals(other.bundleSHA256);
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyUpgradeRolloutReceipt& receipt)
+{
+  serializer.value8b(receipt.sequence);
+  serializer.value1b(receipt.kind);
+  serializer.value16b(receipt.brainUUID);
+  serializer.value16b(receipt.machineUUID);
+  serializer.value8b(receipt.memberBootNs);
+  serializer.value8b(receipt.recordedAtMs);
+  serializer.value8b(receipt.authorityGeneration);
+  serializer.text1b(receipt.bundleSHA256, 64);
+}
+
+// One coordinator incarnation's receipt log. Sequences are strictly increasing
+// within (coordinatorUUID, coordinatorBootNs); a restarted or replacement
+// coordinator starts a new incarnation and never reuses an earlier log.
+class ProdigyUpgradeRolloutReport {
+public:
+  uint32_t version = 1;
+  uint128_t clusterUUID = 0;
+  uint128_t coordinatorUUID = 0;
+  int64_t coordinatorBootNs = 0;
+  bool master = false;
+  uint8_t phase = 0;
+  uint32_t expectedFollowers = 0;
+  String targetBundleSHA256 = {};
+  String failure = {};
+  Vector<ProdigyUpgradeRolloutReceipt> receipts = {};
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyUpgradeRolloutReport& report)
+{
+  serializer.value4b(report.version);
+  serializer.value16b(report.clusterUUID);
+  serializer.value16b(report.coordinatorUUID);
+  serializer.value8b(report.coordinatorBootNs);
+  serializer.value1b(report.master);
+  serializer.value1b(report.phase);
+  serializer.value4b(report.expectedFollowers);
+  serializer.text1b(report.targetBundleSHA256, 64);
+  serializer.text1b(report.failure, 4096);
+  serializer.container(report.receipts, 4096);
+}
+
 static inline void prodigyStripMachineHardwareCapturesForClusterReport(MachineHardwareProfile& hardware)
 {
   hardware.captures.clear();

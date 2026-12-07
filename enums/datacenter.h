@@ -128,7 +128,10 @@ enum class MothershipTopic : uint16_t {
   globalSingleWriterControl,
   statefulStoreReseed,
   // v7 local mesh-pair commitment preflight; request/response share one payload.
-  statefulStoreSeedPairingPreflight
+  statefulStoreSeedPairingPreflight,
+  // Read-only typed serial-rollout receipt log of the coordinating master.
+  // Appended so an older Brain rejects the request instead of decoding it.
+  pullUpgradeRolloutReport
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -203,6 +206,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "credentialExpiryNotices";
     case MothershipTopic::pullUpgradeAdmissionReport:
       return "pullUpgradeAdmissionReport";
+    case MothershipTopic::pullUpgradeRolloutReport:
+      return "pullUpgradeRolloutReport";
     case MothershipTopic::commitDeploymentPlacementPolicy:
       return "commitDeploymentPlacementPolicy";
     case MothershipTopic::updateProdigyAdmitted:

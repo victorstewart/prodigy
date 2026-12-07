@@ -438,6 +438,7 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
         return consumeVariable(cursor, terminal) && cursor == terminal;
       }
     case MothershipTopic::pullClusterReport:
+    case MothershipTopic::pullUpgradeRolloutReport:
     case MothershipTopic::pullRoutableSubnets:
     case MothershipTopic::pullRoutableResourceLeases:
     case MothershipTopic::pullDNSBindings:

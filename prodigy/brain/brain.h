@@ -37,6 +37,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/bootstrap.config.h>
 #include <prodigy/runtime.trace.h>
 #include <prodigy/bundle.upgrade.h>
+#include <prodigy/upgrade.rollout.receipts.h>
 #include <prodigy/container.mesh.identity.h>
 #include <prodigy/container.retirement.h>
 #include <prodigy/hot.retained.control.h>
@@ -2426,6 +2427,9 @@ public:
   // coordinator restart or a lost peer transport without opening another slot.
   bytell_hash_set<uint128_t> updateSelfTransitionSentPeerKeys;
   bytell_hash_set<uint128_t> updateSelfRelinquishIssuedPeerKeys;
+  // Typed per-member rollout receipts of this coordinator incarnation. They
+  // are evidence, never an input to the transition gates they record.
+  ProdigyUpgradeRolloutReceiptLog updateSelfRolloutReceipts;
   String updateSelfWorkerExpectedBundleSHA256;
   ProdigyWorkerBundleTransitionBinding updateSelfWorkerBundleTransition;
   String updateSelfBootstrapCheckpointSHA256;
@@ -26893,6 +26897,7 @@ public:
         peer->sendPeerHeartbeat(nowMs);
       }
     }
+    reconcileUpdateSelfRolloutReceipts();
     if (updateSelfState == UpdateSelfState::waitingForFollowerReboots)
     {
       rearmUnacknowledgedUpdateSelfFollowerTransitions();
@@ -42391,8 +42396,11 @@ public:
     }
 
     if (alreadyDurablyIssued && updateSelfTransitionSentPeerKeys.contains(peerKey)) return;
+    // Record every fact the readiness fence just relied on before the issue.
+    reconcileUpdateSelfRolloutReceipts();
     updateSelfTransitionIssuedPeerKeys.insert(peerKey);
     updateSelfTransitionSentPeerKeys.insert(peerKey);
+    recordUpdateSelfRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::followerTransitionIssued, bv);
     // Fence a prior missing-machine SSH/watchdog before this exact command can
     // close the follower. The issued peer key remains the durable boundary;
     // healthy or fully recovered followers release it through the existing
@@ -42501,6 +42509,86 @@ public:
     return next;
   }
 
+  void recordUpdateSelfRolloutReceipt(ProdigyUpgradeRolloutReceiptKind kind, uint128_t memberUUID,
+                                      uint128_t machineUUID, int64_t memberBootNs,
+                                      const String& digest = String())
+  {
+    if (!updateSelfRolloutReceipts.record(kind, memberUUID, machineUUID, memberBootNs,
+                                          Time::now<TimeResolution::ms>(),
+                                          masterAuthorityRuntimeState.generation, digest)) return;
+    String memberText = {};
+    memberText.assignItoh(memberUUID);
+    basics_log("updateProdigy rollout-receipt sequence=%llu kind=%s member=%s bootNs=%lld\n",
+               (unsigned long long)updateSelfRolloutReceipts.receipts.back().sequence,
+               prodigyUpgradeRolloutReceiptKindName(kind), memberText.c_str(), (long long)memberBootNs);
+  }
+
+  void recordUpdateSelfRolloutReceipt(ProdigyUpgradeRolloutReceiptKind kind, BrainView *peer,
+                                      const String& digest = String())
+  {
+    if (peer == nullptr) return;
+    const uint128_t memberUUID = peer->uuid != 0 ? peer->uuid : updateSelfPeerTrackingKey(peer);
+    recordUpdateSelfRolloutReceipt(kind, memberUUID, peer->machine ? peer->machine->uuid : 0,
+                                   peer->boottimens, digest);
+  }
+
+  // Record every member fact that is currently true, in per-member causal
+  // order. Called before each gate that consumes those facts, so a receipt is
+  // never later than the decision that relied on it.
+  void reconcileUpdateSelfRolloutReceipts(void)
+  {
+    if (weAreMaster == false || updateSelfState == UpdateSelfState::idle) return;
+    String serialized = {}, authorityDigest = {};
+    const bool authorityCurrent = serializeCurrentMasterAuthorityTransition(serialized, authorityDigest);
+    for (BrainView *peer : brains)
+    {
+      if (peer == nullptr) continue;
+      const uint128_t peerKey = updateSelfPeerTrackingKey(peer);
+      if (peerKey == 0) continue;
+      if (updateSelfBundleEchoPeerKeys.contains(peerKey))
+        recordUpdateSelfRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::bundleStaged, peer,
+                                       updateSelfWorkerExpectedBundleSHA256);
+      if (updateSelfState == UpdateSelfState::waitingForBundleEchos ||
+          updateSelfFollowerBootNsByPeerKey.contains(peerKey) == false) continue;
+      if (updateSelfTransitionIssuedPeerKeys.contains(peerKey))
+        recordUpdateSelfRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::followerTransitionIssued, peer);
+      if (updateSelfFollowerRebootedPeerKeys.contains(peerKey) == false) continue;
+      recordUpdateSelfRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::registration, peer);
+      Machine *machine = peer->machine;
+      if (machine == nullptr || machine->uuid == 0) continue;
+      const ProdigyPersistentUpdateSelfMachineRecoveryWitness *witness =
+          findUpdateSelfMachineRecoveryWitness(machine->uuid);
+      if (witness != nullptr && witness->bundleRegistered &&
+          prodigyIsSHA256HexDigest(updateSelfWorkerExpectedBundleSHA256))
+        recordUpdateSelfRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::installedBundleDigestVerified, peer,
+                                       updateSelfWorkerExpectedBundleSHA256);
+      if (machine->runtimeReady && persistedMachineInventoryUploaded.contains(machine->uuid))
+        recordUpdateSelfRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::stateUploaded, peer);
+      const bool acknowledged = authorityCurrent && peerHasAcknowledgedCurrentMasterAuthority(peer, authorityDigest);
+      if (acknowledged)
+        recordUpdateSelfRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::authorityAcknowledged, peer);
+      if (acknowledged && updateSelfFollowerRuntimeReady(peer))
+        recordUpdateSelfRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::followerReady, peer);
+    }
+  }
+
+  void collectUpgradeRolloutReport(ProdigyUpgradeRolloutReport& report)
+  {
+    report = {};
+    report.clusterUUID = brainConfig.clusterUUID;
+    report.master = isActiveMaster();
+    report.coordinatorUUID = selfBrainUUID();
+    report.coordinatorBootNs = boottimens;
+    if (!report.master) return;
+    reconcileUpdateSelfRolloutReceipts();
+    report.phase = uint8_t(updateSelfState);
+    report.expectedFollowers = updateSelfExpectedEchos;
+    if (prodigyIsSHA256HexDigest(updateSelfWorkerExpectedBundleSHA256))
+      report.targetBundleSHA256.assign(updateSelfWorkerExpectedBundleSHA256);
+    report.failure.assign(updateSelfWorkerFailure);
+    report.receipts = updateSelfRolloutReceipts.receipts;
+  }
+
   void maybeQueueUpdateSelfFollowerTransition()
   {
     if (updateSelfState != UpdateSelfState::waitingForFollowerReboots ||
@@ -42553,10 +42641,13 @@ public:
     }
     std::sort(candidates.begin(), candidates.end());
     Vector<uint128_t> issued = {};
+    reconcileUpdateSelfRolloutReceipts();
     for (uint128_t peerKey : candidates)
     {
       if (occupied >= updateSelfFollowerConcurrency) break;
       updateSelfTransitionIssuedPeerKeys.insert(peerKey);
+      recordUpdateSelfRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::followerTransitionIssued,
+                                     findBrainViewByUpdateSelfPeerKey(peerKey));
       issued.push_back(peerKey);
       ++occupied;
     }
@@ -42910,6 +43001,7 @@ public:
     bool useStagedBundleOnly = updateSelfUseStagedBundleOnly;
     uint8_t followerConcurrency = updateSelfFollowerConcurrency;
     resetUpdateSelfState(false);
+    updateSelfRolloutReceipts.reset();
     updateSelfUseStagedBundleOnly = useStagedBundleOnly;
     updateSelfFollowerConcurrency = followerConcurrency;
     // We're collecting echos from other brains that they received and saved the new bundle.
@@ -47415,7 +47507,11 @@ public:
     }
 
     // Ask peers to derive the next master before we restart ourselves.
+    reconcileUpdateSelfRolloutReceipts();
     updateSelfState = UpdateSelfState::waitingForRelinquishEchos;
+    recordUpdateSelfRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::masterTransferIssued,
+                                   selfBrainUUID(), selfBrainUUID(),
+                                   boottimens);
     updateSelfRelinquishEchos = 0;
     updateSelfRelinquishEchoPeerKeys.clear();
     updateSelfRelinquishIssuedPeerKeys.clear();
@@ -47471,6 +47567,10 @@ public:
       return;
     }
 
+    reconcileUpdateSelfRolloutReceipts();
+    recordUpdateSelfRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::bundleStaged, selfBrainUUID(),
+                                   selfBrainUUID(),
+                                   boottimens, updateSelfWorkerExpectedBundleSHA256);
     updateSelfState = UpdateSelfState::waitingForFollowerReboots;
     updateSelfFollowerBootNsByPeerKey.clear();
     updateSelfFollowerRebootedPeerKeys.clear();
@@ -57059,6 +57159,16 @@ public:
           pendingMothershipUpgradeAdmissionReport = pending;
           beginUpgradeAdmissionObservation(&pending->request);
           maybeReplyPendingMothershipUpgradeAdmissionReport();
+          break;
+        }
+      case MothershipTopic::pullUpgradeRolloutReport:
+        {
+          if (args != message->terminal()) break;
+          ProdigyUpgradeRolloutReport report = {};
+          collectUpgradeRolloutReport(report);
+          String serialized = {};
+          BitseryEngine::serialize(serialized, report);
+          Message::construct(mothership->wBuffer, MothershipTopic::pullUpgradeRolloutReport, serialized);
           break;
         }
       case MothershipTopic::pullClusterReport:
