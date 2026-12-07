@@ -1,12 +1,21 @@
 # Copyright 2026 Victor Stewart
 # SPDX-License-Identifier: Apache-2.0
 NAME libssh2
-VERSION 1.11.1
+VERSION 1.11.1-dd1546700d0e
 DEPENDS openssl VERSION 4.0.4
 DEPENDS zlib VERSION 1.4
-SOURCE URL https://github.com/libssh2/libssh2/releases/download/libssh2-1.11.1/libssh2-1.11.1.tar.gz
-SHA256 d9ec76cbe34db98eec3539fe2c899d26b0c837cb3eb466a56b0f109cabf658f7
-BUILD_SYSTEM AUTOCONF
-AUTOCONF_CONFIGURE env "CPPFLAGS=-I${dep:openssl}/include -I${dep:zlib}/include" "LDFLAGS=-L${dep:openssl}/lib -L${dep:zlib}/lib" ./configure --prefix="${DEPO_PREFIX}" --libdir="${DEPO_PREFIX}/lib" --includedir="${DEPO_PREFIX}/include/libssh2" --disable-shared --with-libssl-prefix="${dep:openssl}" --disable-examples-build --disable-docker-tests --disable-sshd-tests
+SOURCE URL https://github.com/libssh2/libssh2/archive/dd1546700d0ed8ff7138bc1ccc288286fb3ab2b4.tar.gz
+SHA256 67d20d434055faef76439c6829ab253c892fcdd68d9a9c86cf5824bd8366e6eb
+BUILD_SYSTEM CMAKE
+CMAKE_ARG "-DOPENSSL_ROOT_DIR=${dep:openssl}"
+CMAKE_ARG "-DZLIB_ROOT=${dep:zlib}"
+CMAKE_ARG "-DCMAKE_INSTALL_INCLUDEDIR=include/libssh2"
+CMAKE_DEFINE CRYPTO_BACKEND=OpenSSL
+CMAKE_DEFINE BUILD_STATIC_LIBS=ON
+CMAKE_DEFINE BUILD_SHARED_LIBS=OFF
+CMAKE_DEFINE BUILD_EXAMPLES=OFF
+CMAKE_DEFINE BUILD_TESTING=OFF
+CMAKE_DEFINE LIBSSH2_BUILD_DOCS=OFF
+CMAKE_DEFINE ENABLE_ZLIB_COMPRESSION=ON
 TARGET libssh2::libssh2 STATIC lib/libssh2.a INTERFACE include
 LINK libssh2::libssh2 openssl zlib::zlib
