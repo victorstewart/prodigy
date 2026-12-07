@@ -15,6 +15,15 @@ private:
 
   static inline bytell_hash_set<uint64_t> contents;
 
+  struct AdoptedAppArtifactIdentity {
+    String path;
+    String sha256;
+    uint64_t bytes = 0;
+    dev_t device = 0;
+    ino_t inode = 0;
+  };
+  static inline bytell_hash_map<uint64_t, AdoptedAppArtifactIdentity> adoptedAppArtifactIdentities;
+
   static String errnoString(int err)
   {
     String text = {};
@@ -436,6 +445,7 @@ private:
       }
 
       contents.erase(deploymentID);
+      adoptedAppArtifactIdentities.erase(deploymentID);
       return false;
     }
 
@@ -660,6 +670,13 @@ public:
     struct stat metadata = {};
     if (::stat(finalPath.c_str(), &metadata) != 0 || metadata.st_dev != prepared.publishedDevice || metadata.st_ino != prepared.publishedInode) return false;
     contents.insert(prepared.deploymentID);
+    AdoptedAppArtifactIdentity identity;
+    identity.path = finalPath;
+    identity.sha256 = prepared.sha256;
+    identity.bytes = prepared.bytes;
+    identity.device = metadata.st_dev;
+    identity.inode = metadata.st_ino;
+    adoptedAppArtifactIdentities.insert_or_assign(prepared.deploymentID, std::move(identity));
     return true;
   }
 
@@ -686,6 +703,17 @@ public:
   static bool atomicWriteRuntimeFile(const String& finalPath, const String& payload, String *failureReport = nullptr)
   {
     return atomicWriteFile(finalPath, payload, failureReport);
+  }
+
+  static bool removeRuntimeFile(const String& path, String *failureReport = nullptr)
+  {
+    String terminatedPath(path);
+    if (::unlink(terminatedPath.c_str()) != 0 && errno != ENOENT)
+    {
+      if (failureReport) failureReport->assign("could not unlink runtime journal"_ctv);
+      return false;
+    }
+    return fsyncParentDirectory(path, failureReport);
   }
 
   static String pathForContainerImage(uint64_t deploymentID, const String *storeRoot = nullptr)
@@ -748,9 +776,9 @@ public:
   }
 #endif
 
-  static void get(uint64_t deploymentID, String& containerBlob)
+  static void get(uint64_t deploymentID, String& containerBlob, const String *storeRoot = nullptr)
   {
-    Filesystem::openReadAtClose(-1, pathForContainerImage(deploymentID), containerBlob);
+    Filesystem::openReadAtClose(-1, pathForContainerImage(deploymentID, storeRoot), containerBlob);
   }
 
   static bool store(
@@ -830,6 +858,25 @@ public:
   static bool contains(uint64_t deploymentID)
   {
     return containsAtPath(deploymentID, pathForContainerImage(deploymentID));
+  }
+
+  // Ring-safe readiness check for an artifact that was admitted through the
+  // verified worker pipeline. A process restart deliberately loses this
+  // receipt and must re-stage/re-adopt before it can attest the exact image.
+  static bool containsAppArtifactBytes(
+      uint64_t deploymentID, uint64_t expectedBytes, const String *storeRoot = nullptr,
+      const String *expectedDigest = nullptr)
+  {
+    String path = pathForContainerImage(deploymentID, storeRoot);
+    if (!expectedBytes || !containsAtPath(deploymentID, path)) return false;
+    struct stat metadata = {};
+    if (::stat(path.c_str(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        uint64_t(metadata.st_size) != expectedBytes) return false;
+    if (!expectedDigest) return true;
+    const auto adopted = adoptedAppArtifactIdentities.find(deploymentID);
+    return adopted != adoptedAppArtifactIdentities.end() && adopted->second.path == path &&
+        adopted->second.sha256 == *expectedDigest && adopted->second.bytes == expectedBytes &&
+        adopted->second.device == metadata.st_dev && adopted->second.inode == metadata.st_ino;
   }
 
   static String systemPathForArtifact(SystemContainerKind kind, const String& sha256, const String *storeRoot = nullptr)
@@ -955,6 +1002,7 @@ public:
   static void destroy(uint64_t deploymentID)
   {
     contents.erase(deploymentID);
+    adoptedAppArtifactIdentities.erase(deploymentID);
     Filesystem::eraseFile(pathForContainerImage(deploymentID));
   }
 };

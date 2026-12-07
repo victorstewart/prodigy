@@ -2,6 +2,7 @@
 #include <prodigy/persistent.state.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <prodigy/brain/brain.h>
+#include "hot.retained.fixture.h"
 #include <services/debug.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 
@@ -47,6 +48,35 @@ class PersistentStateTestBrain final : public Brain {
 public:
 
   uint32_t persistCalls = 0;
+  ClusterTopology testTopology;
+  bool holdPersistence = false;
+  PersistenceCompletion pendingPersistence;
+  UpdateSelfPersistenceAdmission persistenceAdmission = UpdateSelfPersistenceAdmission::admitted;
+  String testContainerArtifactStoreRoot;
+
+  const String *containerArtifactStoreRoot() const override
+  {
+    return testContainerArtifactStoreRoot.empty() ? nullptr : &testContainerArtifactStoreRoot;
+  }
+
+  bool loadAuthoritativeClusterTopology(ClusterTopology& topology) const override
+  {
+    if (testTopology.machines.empty()) return false;
+    topology = testTopology;
+    return true;
+  }
+
+  void persistLocalRuntimeStateAsync(PersistenceCompletion completion = {}) override
+  {
+    if (holdPersistence) pendingPersistence = std::move(completion);
+    else BrainBase::persistLocalRuntimeStateAsync(std::move(completion));
+  }
+
+  UpdateSelfPersistenceAdmission updateSelfPersistenceAdmission(void) override
+  {
+    return persistenceAdmission;
+  }
+
 
   void pushSpinApplicationProgressToMothership(ApplicationDeployment *deployment, const String& message) override
   {
@@ -1721,9 +1751,1315 @@ static void testPersistentStateCrashDurabilityFixture(TestSuite& suite)
 }
 #endif
 
+static void testWorkerBundleTransitionPersistentBinding(TestSuite& suite)
+{
+  const uint64_t capable = ProdigyWorkerBundleTransitionBindingMinimumVersion;
+  if (ProdigyBinaryVersion < capable) return;
+  const uint128_t cluster = 0x7041, master = 0x7042, worker = 0x7043;
+  const String source = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
+  const String target = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv;
+  PersistentStateTestBrain brain;
+  brain.brainConfig.clusterUUID = cluster;
+  brain.boottimens = 101;
+  brain.masterAuthorityRuntimeState.generation = 41;
+  brain.updateSelfWorkerExpectedBundleSHA256 = target;
+  brain.updateSelfWorkerMachineUUIDs.insert(worker);
+  ProdigyWorkerBundleTransitionBinding binding = {};
+  binding.operationID = 0x7044;
+  binding.sourceBundleSHA256 = source;
+  binding.targetBundleSHA256 = target;
+  binding.clusterUUID = cluster;
+  binding.masterUUID = master;
+  binding.masterBootNs = brain.boottimens;
+  binding.authorityGeneration = brain.masterAuthorityRuntimeState.generation;
+  brain.updateSelfWorkerBundleTransition = binding;
+
+  Machine incumbent = {};
+  incumbent.uuid = worker;
+  incumbent.isThisMachine = false;
+  incumbent.neuron.machine = &incumbent;
+  incumbent.inBinaryUpdate = true;
+  brain.updateSelfWorkerStagedMachineUUIDs.insert(worker);
+  brain.updateSelfWorkerTransitionIssuedMachineUUIDs.insert(worker);
+  brain.noteWorkerRegistration(&incumbent.neuron, source);
+  suite.expect(brain.updateSelfWorkerTransitionIssuedMachineUUIDs.contains(worker) &&
+                   brain.updateSelfWorkerStagedMachineUUIDs.contains(worker) &&
+                   !brain.updateSelfWorkerRebootedMachineUUIDs.contains(worker) &&
+                   !brain.updateSelfWorkerStateUploadedMachineUUIDs.contains(worker) &&
+                   brain.workerBundleUpgradeTransitionPending(&incumbent) && incumbent.inBinaryUpdate,
+               "worker_source_registration_holds_issued_binding_without_target_credit");
+
+  ProdigyPersistentBrainSnapshot snapshot = {};
+  snapshot.brainConfig.clusterUUID = cluster;
+  brain.capturePersistentMasterAuthorityPackage(snapshot.masterAuthority);
+  String encoded = {};
+  ProdigyMasterAuthorityRuntimeState decoded = {};
+  BitseryEngine::serialize(encoded, snapshot.masterAuthority.runtimeState);
+  suite.expect(prodigyWorkerBundleTransitionBindingValid(binding) &&
+                   BitseryEngine::deserializeSafe(encoded, decoded) &&
+                   decoded.updateSelf.workerBundleTransition == binding,
+               "worker_transition_persistent_binding_roundtrips_v26");
+
+  auto invalid = snapshot.masterAuthority.runtimeState;
+  invalid.updateSelf.workerBundleTransition.authorityGeneration = invalid.generation + 1;
+  BitseryEngine::serialize(encoded, invalid);
+  suite.expect(!BitseryEngine::deserializeSafe(encoded, decoded),
+               "worker_transition_persistent_binding_rejects_future_authority");
+
+  auto committed = snapshot.masterAuthority.runtimeState;
+  committed.updateSelf.localMachineUUID = master;
+  committed.updateSelf.bootstrapCheckpointSHA256 = source;
+  committed.updateSelf.workerRebootedMachineUUIDs.push_back(worker);
+  committed.updateSelf.workerRetirementAuthorizedMachineUUIDs.push_back(worker);
+  BitseryEngine::serialize(encoded, committed);
+  suite.expect(BitseryEngine::deserializeSafe(encoded, decoded) &&
+                   decoded.updateSelf.bootstrapCheckpointSHA256 == source &&
+                   decoded.updateSelf.workerRetirementAuthorizedMachineUUIDs == Vector<uint128_t>{worker},
+               "worker_transition_persists_checkpoint_and_retirement_authority");
+  committed.updateSelf.workerRetirementAuthorizedMachineUUIDs.front() = worker + 1;
+  BitseryEngine::serialize(encoded, committed);
+  suite.expect(!BitseryEngine::deserializeSafe(encoded, decoded),
+               "worker_transition_rejects_retirement_authority_outside_issued_cohort");
+  BitseryEngine::serialize(encoded, snapshot.masterAuthority.runtimeState);
+  suite.expect(BitseryEngine::deserializeSafe(encoded, decoded) &&
+                   decoded.updateSelf.bootstrapCheckpointSHA256.empty() &&
+                   decoded.updateSelf.workerRetirementAuthorizedMachineUUIDs.empty(),
+               "worker_transition_older_codec_has_no_checkpoint_or_retirement_authority");
+
+  char scratch[] = "/tmp/nametag-worker-bundle-transition-XXXXXX";
+  char *temp = mkdtemp(scratch);
+  suite.expect(temp != nullptr, "worker_transition_persistent_binding_private_store");
+  if (temp != nullptr)
+  {
+    String path = {};
+    path.assign(temp);
+    String failure = {};
+    ProdigyPersistentStateStore store(path);
+    const bool saved = store.saveBrainSnapshot(snapshot, &failure);
+    store.close();
+    ProdigyPersistentStateStore reopened(path);
+    ProdigyPersistentBrainSnapshot restored = {};
+    const bool loaded = reopened.loadBrainSnapshot(restored, &failure);
+    suite.expect(saved && loaded &&
+                     restored.masterAuthority.runtimeState.updateSelf.workerBundleTransition == binding,
+                 "worker_transition_persistent_binding_survives_store_reopen");
+    reopened.close();
+    suite.expect(cleanupPersistentStateRoots(path), "worker_transition_persistent_binding_store_cleanup");
+  }
+}
+
+static void addHotRetainedProofs(ProdigyHotRetainedHandoff& handoff, bool mismatch, bool missing)
+{
+  handoff.memberProofs.clear();
+  String scope;
+  (void)prodigyComputeHotRetainedHandoffScopeSHA256(handoff, scope);
+  for (uint32_t index = 0; index < handoff.members.size() - (missing ? 1 : 0); ++index) {
+    ProdigyHotRetainedHandoffMemberProof proof = {};
+    proof.sourceContainerUUID = handoff.members[index].sourceContainerUUID;
+    proof.sourceDataSHA256 = hotRetainedDigest("hot-data");
+    proof.sourceReplaySHA256 = hotRetainedDigest("hot-replay");
+    proof.successorDataSHA256 = mismatch && index == 1 ? hotRetainedDigest("hot-data-different") : proof.sourceDataSHA256;
+    proof.successorReplaySHA256 = mismatch && index == 2 ? hotRetainedDigest("hot-replay-different") : proof.sourceReplaySHA256;
+    proof.successorDevice = 900 + index;
+    proof.successorInode = 9'000 + index;
+    proof.successorUID = proof.successorGID = 10'000 + index;
+    (void)prodigyComputeHotRetainedHandoffMemberProofSHA256(scope, proof, proof.proofSHA256);
+    handoff.memberProofs.push_back(proof);
+  }
+}
+
+class HotReservationFixtureNeuron final : public NeuronBase {
+public:
+  void pushContainer(Container*) override {}
+  void popContainer(Container*) override {}
+  bool ensureHostNetworkingReady(String*) override { return false; }
+  void downloadContainer(CoroutineStack*, uint64_t) override {}
+};
+
+static bool hotFixtureConnect(ProdigyTransportTLSStream& client, uint128_t clientUUID,
+                              ProdigyTransportTLSStream& server, uint128_t serverUUID)
+{
+  client.rBuffer.reserve(8192);
+  client.wBuffer.reserve(16384);
+  server.rBuffer.reserve(8192);
+  server.wBuffer.reserve(16384);
+  const uint8_t psk[32] = {0x35, 0x78, 0x6a};
+  const auto context = "hot-reservation-fixture"_ctv;
+  if (!client.beginTransportAEGIS(false, psk, context, clientUUID, serverUUID) ||
+      !server.beginTransportAEGIS(true, psk, context, serverUUID, clientUUID)) return false;
+  const auto pump = [](ProdigyTransportTLSStream& from, ProdigyTransportTLSStream& to) {
+    const uint32_t bytes = from.nBytesToSend();
+    if (!bytes) return;
+    if (to.rBuffer.remainingCapacity() < bytes) to.rBuffer.reserve(to.rBuffer.size() + bytes);
+    from.noteSendQueued();
+    std::memcpy(to.rBuffer.pTail(), from.pBytesToSend(), bytes);
+    (void)to.decryptTransportTLS(bytes);
+    from.consumeSentBytes(bytes, false);
+    from.noteSendCompleted();
+  };
+  for (uint32_t i = 0; i < 16; ++i) {
+    pump(client, server);
+    pump(server, client);
+    if (client.isTransportNegotiated() && server.isTransportNegotiated()) return true;
+  }
+  return false;
+}
+
+static bool acknowledgeHotRetainedAuthority(PersistentStateTestBrain& owner, BrainView& peer)
+{
+  String serialized = {};
+  String digest = {};
+  if (!owner.serializeCurrentMasterAuthorityTransition(serialized, digest)) return false;
+  owner.noteMasterAuthorityTransitionSentToPeer(&peer, owner.masterAuthorityRuntimeState, digest);
+  ProdigyMasterAuthorityStateTransitionAck ack = {};
+  ack.generation = owner.masterAuthorityRuntimeState.generation;
+  ack.peerUUID = peer.uuid;
+  ack.peerBootNs = peer.boottimens;
+  ack.transitionDigest = digest;
+  owner.acknowledgeMasterAuthorityTransition(&peer, ack);
+  return true;
+}
+
+class PersistentStateArtifactIOQuiesceWaiter final : public TimeoutDispatcher {
+public:
+  ProdigyArtifactIO *artifactIO = nullptr;
+  TimeoutPacket retry = {};
+  bool complete = false;
+  bool timedOut = false;
+  uint32_t retries = 0;
+
+  explicit PersistentStateArtifactIOQuiesceWaiter(ProdigyArtifactIO *owner) : artifactIO(owner)
+  {
+    retry.dispatcher = this;
+  }
+
+  void dispatchTimeout(TimeoutPacket *packet) override
+  {
+    if (packet != &retry) return;
+    if (artifactIO != nullptr && artifactIO->quiesceForExec())
+    {
+      complete = true;
+      Ring::exit = true;
+    }
+    else if (++retries < 500)
+    {
+      retry.clear();
+      retry.setTimeoutMs(1);
+      Ring::queueTimeout(&retry);
+    }
+    else
+    {
+      timedOut = true;
+      Ring::exit = true;
+    }
+  }
+
+  bool wait()
+  {
+    if (artifactIO == nullptr) return true;
+    if (artifactIO->quiesceForExec()) return true;
+    retry.setTimeoutMs(1);
+    Ring::queueTimeout(&retry);
+    Ring::exit = false;
+    Ring::start();
+    Ring::exit = false;
+    return complete && !timedOut;
+  }
+};
+
+static void testHotReservationController(TestSuite& suite)
+{
+  using Operation = ProdigyHotRetainedHandoffOperation;
+  const bool localRing = Ring::getRingFD() <= 0;
+  if (localRing) Ring::createRing(8, 8, 64, 32, -1, -1, 0);
+  auto observed = hotRetainedFixture();
+  PersistentStateTestBrain brain;
+  HotReservationFixtureNeuron self;
+  self.uuid = 0x6c617374;
+  auto *previousNeuron = std::exchange(thisNeuron, &self);
+  auto *previousBrain = std::exchange(thisBrain, &brain);
+  brain.weAreMaster = true;
+  brain.nBrains = 1;
+  brain.boottimens = 1234;
+  brain.masterAuthorityEpoch = 2;
+  brain.masterAuthorityRuntimeState.generation = 40;
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = 40;
+  brain.brainConfig.clusterUUID = observed.clusterUUID;
+  brain.brainConfig.datacenterFragment = 1;
+  ClusterMachine local;
+  local.uuid = self.uuid;
+  local.isBrain = true;
+  brain.testTopology.machines.push_back(local);
+  brain.holdPersistence = true;
+
+  ApplicationDeployment source = {};
+  source.plan.config.applicationID = 3;
+  source.plan.config.versionID = observed.sourceDeploymentID & ((uint64_t(1) << 48) - 1);
+  source.plan.config.containerBlobSHA256 = observed.sourceArtifactSHA256;
+  source.plan.config.containerBlobBytes = observed.sourceArtifactBytes;
+  source.plan.config.type = ApplicationType::stateful;
+  source.plan.config.nLogicalCores = 1;
+  source.plan.config.memoryMB = 512;
+  source.plan.config.storageMB = 512;
+  source.plan.isStateful = true;
+  source.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  source.plan.stateful.clientPrefix = MeshServices::generateStatefulService(3, 1);
+  source.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(3, 2);
+  source.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(3, 3);
+  source.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(3, 4);
+  source.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(3, 5);
+  source.nShardGroups = 1;
+  brain.deployments.insert_or_assign(observed.sourceDeploymentID, &source);
+  brain.deploymentPlans.insert_or_assign(observed.sourceDeploymentID, source.plan);
+
+  Machine machines[3] = {};
+  ContainerView containers[3] = {};
+  ProdigyTransportTLSStream remotes[3] = {};
+  bool streams = true;
+  for (uint32_t i = 0; i < 3; ++i) {
+    auto& member = observed.members[i];
+    auto& machine = machines[i];
+    auto& neuron = machine.neuron;
+    machine.uuid = member.machineUUID;
+    machine.private4 = 0x0a010001 + i;
+    machine.state = MachineState::healthy;
+    machine.runtimeReady = true;
+    machine.fragment = 100 + i;
+    streams = hotFixtureConnect(neuron, self.uuid, remotes[i], machine.uuid) && streams;
+    neuron.machine = &machine;
+    neuron.isFixedFile = true;
+    neuron.fslot = int(10 + i);
+    neuron.connected = true;
+    neuron.pendingSend = true;
+    neuron.ioGeneration = 7 + i;
+    neuron.artifactChunksEnabled = true;
+    neuron.verifiedInstalledBundleSHA256 = observed.sourceArtifactSHA256;
+    neuron.verifiedInstalledBundleIOGeneration = neuron.ioGeneration;
+    neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+    brain.neurons.insert(&neuron);
+    auto& view = containers[i];
+    view.uuid = member.sourceContainerUUID;
+    view.deploymentID = observed.sourceDeploymentID;
+    view.applicationID = 3;
+    view.machine = &machine;
+    view.isStateful = true;
+    view.shardGroup = 0;
+    view.fragment = i + 1;
+    view.state = ContainerState::healthy;
+    view.runtimeReady = true;
+    view.lifetime = ApplicationLifetime::base;
+    view.runtime_nLogicalCores = 1;
+    view.runtime_memoryMB = source.plan.config.memoryMB;
+    view.runtime_storageMB = source.plan.config.storageMB;
+    view.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machine.fragment, view.fragment);
+    view.explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(source.plan.stateful, 3, 0);
+    if (i == 0) view.advertisements.emplace(view.explicitStatefulMeshRoles.client,
+        Advertisement(view.explicitStatefulMeshRoles.client, ContainerState::healthy, ContainerState::destroying, 31000));
+    machine.usedContainerFragments.insert(view.fragment);
+    source.containers.insert(&view);
+    brain.containers.insert_or_assign(view.uuid, &view);
+    member.runtimeIncarnation = 1;
+    member.successorContainerUUID = 0;
+    member.successorFragment = 0;
+    member.sourceBootID.assign("12345678-1234-1234-1234-123456789abc"_ctv);
+  }
+
+  DeploymentIdentityReport identity;
+  const bool available = streams && brain.observeStatefulPreparationCohort(observed.sourceDeploymentID, 0, identity);
+  if (!available) std::fprintf(stderr, "Hot fixture source streams=%d observation=%s\n", int(streams), identity.statefulCohortFailure.c_str());
+  suite.expect(available, "hot_reservation_controller_observes_authenticated_live_source_cohort");
+  if (available) {
+    prodigyComputeSHA256Hex(identity.normalizedDeploymentPlan, observed.sourcePlanSHA256);
+    for (uint32_t i = 0; i < 3; ++i) observed.members[i].runtimePlanSHA256 = identity.statefulCohort[i].planSHA256;
+    auto successor = source.plan;
+    successor.config.versionID = observed.successorDeploymentID & ((uint64_t(1) << 48) - 1);
+    successor.config.containerBlobSHA256 = observed.successorArtifactSHA256;
+    successor.config.containerBlobBytes = observed.successorArtifactBytes;
+    Operation discovery;
+    discovery.operationUUID = observed.operationUUID;
+    discovery.expectedAuthorityGeneration = 40;
+    discovery.expectedMasterUUID = self.uuid;
+    discovery.expectedMasterBootNs = brain.boottimens;
+    discovery.discoveryAttempt = 0x12345;
+    discovery.handoff = observed;
+    BitseryEngine::serialize(discovery.successorDeploymentPlan, successor);
+    prodigyComputeSHA256Hex(discovery.successorDeploymentPlan, observed.successorPlanSHA256);
+    discovery.handoff.successorPlanSHA256 = observed.successorPlanSHA256;
+    for (auto& member : discovery.handoff.members) {
+      prodigyHotRetainedClearSourceObservation(member);
+      member.runtimeIncarnation = 0;
+    }
+    const auto started = brain.hotRetainedHandoffOperation(discovery);
+    const auto pending = brain.hotRetainedDiscoveries.find(observed.operationUUID);
+    const bool discoveryStarted = started.failure.empty() && !started.accepted && pending != brain.hotRetainedDiscoveries.end();
+    suite.expect(discoveryStarted && !brain.masterAuthorityRuntimeState.taskExecutions.contains(prodigyContainerRetirementJournalExecutionID),
+        "hot_reservation_read_only_discovery_creates_no_authority");
+    if (discoveryStarted) {
+      for (uint32_t i = 0; i < 3; ++i) {
+        ProdigyHotRetainedMemberControl reply;
+        reply.action = ProdigyHotRetainedMemberAction::discover;
+        reply.response = reply.ready = true;
+        reply.challenge = pending->second.challenge;
+        reply.memberIndex = i;
+        reply.handoff = pending->second.scope;
+        reply.handoff.members[i] = observed.members[i];
+        brain.observeHotRetainedMember(&machines[i].neuron, std::move(reply));
+      }
+      const auto measured = brain.hotRetainedHandoffOperation(discovery);
+      suite.expect(measured.accepted && measured.handoff.sameIdentity(observed), "hot_reservation_discovery_returns_exact_source_observations");
+      auto reserve = measured;
+      reserve.protocolVersion = Operation::reservationVersion;
+      reserve.query = reserve.response = reserve.accepted = false;
+      reserve.successorDeploymentPlan = discovery.successorDeploymentPlan;
+      auto stale = reserve;
+      stale.sourceStreamGenerations[1]++;
+      suite.expect(!brain.hotRetainedHandoffOperation(stale).failure.empty() &&
+          brain.masterAuthorityRuntimeState.generation == 40, "hot_reservation_stale_neuron_observation_has_no_side_effect");
+      brain.persistenceAdmission = Brain::UpdateSelfPersistenceAdmission::backpressured;
+      const auto backpressured = brain.hotRetainedHandoffOperation(reserve);
+      suite.expect(backpressured.failure.equal("Hot reservation persistence is backpressured"_ctv) &&
+          brain.masterAuthorityRuntimeState.generation == 40 && !brain.pendingPersistence &&
+          !brain.masterAuthorityRuntimeState.taskExecutions.contains(
+              prodigyContainerRetirementJournalExecutionID) &&
+          brain.hotRetainedDiscoveries.contains(observed.operationUUID),
+          "hot_reservation_backpressure_preserves_discovery_without_allocating_authority");
+      brain.persistenceAdmission = Brain::UpdateSelfPersistenceAdmission::rejected;
+      const auto unavailable = brain.hotRetainedHandoffOperation(reserve);
+      suite.expect(unavailable.failure.equal("Hot reservation persistence is unavailable"_ctv) &&
+          brain.masterAuthorityRuntimeState.generation == 40 && !brain.pendingPersistence &&
+          !brain.masterAuthorityRuntimeState.taskExecutions.contains(
+              prodigyContainerRetirementJournalExecutionID) &&
+          brain.hotRetainedDiscoveries.contains(observed.operationUUID),
+          "hot_reservation_writer_failure_preserves_serving_discovery_and_authority");
+      brain.persistenceAdmission = Brain::UpdateSelfPersistenceAdmission::admitted;
+      const auto preparing = brain.hotRetainedHandoffOperation(reserve);
+      const bool prepared = !preparing.accepted && preparing.failure.empty() && brain.pendingPersistence &&
+          preparing.handoff.receipt.generation == 41 && brain.masterAuthorityRuntimeState.generation == 41;
+      suite.expect(prepared && prodigyHotRetainedReservationMatchesDiscovery(preparing.handoff, observed),
+          "hot_reservation_seals_three_allocations_before_acknowledging");
+      if (prepared) {
+        std::exchange(brain.pendingPersistence, {})(true);
+        Operation status;
+        status.protocolVersion = Operation::reservationVersion;
+        status.operationUUID = observed.operationUUID;
+        auto sealed = brain.hotRetainedHandoffOperation(status);
+        bool allHeld = sealed.accepted;
+        for (const auto& member : sealed.handoff.members)
+          allHeld = allHeld && brain.containerFragmentReservations(member.machineUUID).test(member.successorFragment) &&
+              brain.allocateContainerUUID(member.successorContainerUUID) == 0;
+        suite.expect(allHeld, "hot_reservation_three_successor_identities_are_held");
+
+        auto cancel = status;
+        cancel.protocolVersion = Operation::cancellationVersion;
+        cancel.query = false;
+        cancel.cancel = true;
+        cancel.handoff = sealed.handoff;
+        cancel.expectedAuthorityGeneration = 41;
+        cancel.expectedMasterUUID = self.uuid;
+        cancel.expectedMasterBootNs = brain.boottimens;
+        auto staleCancel = cancel;
+        staleCancel.expectedAuthorityGeneration--;
+        auto forged = cancel;
+        forged.handoff.successorArtifactBytes++;
+        ClusterMachine missingPeer;
+        missingPeer.isBrain = true;
+        missingPeer.uuid = 0xdead;
+        brain.testTopology.machines.push_back(missingPeer);
+        brain.nBrains = 2;
+        suite.expect(!brain.hotRetainedHandoffOperation(cancel).failure.empty() && !brain.pendingPersistence &&
+            brain.masterAuthorityRuntimeState.generation == 41, "hot_cancellation_missing_commissioned_peer_has_no_authority_effect");
+        brain.testTopology.machines.pop_back();
+        BrainView peers[2] = {};
+        ProdigyTransportTLSStream peerTransports[2] = {};
+        bool peerStreams = true;
+        for (uint32_t i = 0; i < 2; ++i) {
+          auto& peer = peers[i];
+          peer.uuid = 0xdea0 + i;
+          peer.boottimens = 9000 + i;
+          peer.version = ProdigyBinaryVersion;
+          peerStreams = hotFixtureConnect(peer, self.uuid, peerTransports[i], peer.uuid) && peerStreams;
+          peer.ioGeneration = peer.transportEpoch = 1;
+          peer.connected = peer.isFixedFile = peer.registrationFresh = peer.pendingSend = true;
+          peer.fslot = int(20 + i);
+          peer.existingMasterUUID = self.uuid;
+          peer.containerRetirementCapabilityAcknowledged = peer.hotRetainedHandoffCapabilityAcknowledged = true;
+          peer.statefulServingAuthorityCapabilityAcknowledged = peer.statefulDataAuthorityCapabilityAcknowledged = true;
+          peer.hotRetainedCancellationCapabilityAcknowledged = i == 0;
+          peer.containerRetirementCapabilityUUID = peer.uuid;
+          peer.containerRetirementCapabilityBootNs = peer.boottimens;
+          peer.containerRetirementCapabilityIOGeneration = peer.ioGeneration;
+          brain.brains.insert(&peer);
+          // The serving artifact was present before this reservation fixture.
+          source.brainBlobEchoPeerKeys.insert(peer.uuid);
+          ClusterMachine commissioned;
+          commissioned.isBrain = true;
+          commissioned.uuid = peer.uuid;
+          brain.testTopology.machines.push_back(commissioned);
+        }
+        brain.nBrains = 3;
+        auto acknowledge = [](PersistentStateTestBrain& owner, BrainView& peer) {
+          String serialized, digest;
+          if (!owner.serializeCurrentMasterAuthorityTransition(serialized, digest)) return false;
+          owner.noteMasterAuthorityTransitionSentToPeer(&peer, owner.masterAuthorityRuntimeState, digest);
+          ProdigyMasterAuthorityStateTransitionAck ack;
+          ack.generation = owner.masterAuthorityRuntimeState.generation;
+          ack.peerUUID = peer.uuid;
+          ack.peerBootNs = peer.boottimens;
+          ack.transitionDigest = digest;
+          owner.acknowledgeMasterAuthorityTransition(&peer, ack);
+          return true;
+        };
+        suite.expect(peerStreams && acknowledge(brain, peers[0]) && acknowledge(brain, peers[1]) &&
+            brain.containerRetirementAuthorityAcknowledged(), "hot_cancellation_authenticates_two_commissioned_authority_peers");
+        suite.expect(!brain.hotRetainedHandoffOperation(cancel).failure.empty() && !brain.pendingPersistence &&
+            brain.masterAuthorityRuntimeState.generation == 41, "hot_cancellation_v7_only_peer_has_no_authority_effect");
+        peers[1].hotRetainedCancellationCapabilityAcknowledged = true;
+        brain.deploymentPlans.insert_or_assign(observed.successorDeploymentID, successor);
+        suite.expect(!brain.hotRetainedHandoffOperation(cancel).failure.empty() && !brain.pendingPersistence &&
+            brain.masterAuthorityRuntimeState.generation == 41, "hot_cancellation_materialized_target_has_no_authority_effect");
+        brain.deploymentPlans.erase(observed.successorDeploymentID);
+        suite.expect(!brain.hotRetainedHandoffOperation(staleCancel).failure.empty() &&
+            !brain.hotRetainedHandoffOperation(forged).failure.empty() && !brain.pendingPersistence &&
+            brain.masterAuthorityRuntimeState.generation == 41, "hot_cancellation_stale_authority_and_changed_target_have_no_authority_effect");
+
+        const auto cancelling = brain.hotRetainedHandoffOperation(cancel);
+        const bool committed = cancelling.failure.empty() && !cancelling.accepted && brain.pendingPersistence &&
+            cancelling.cancellation.generation == 42 && brain.masterAuthorityRuntimeState.generation == 42;
+        bool holdsUntilDurable = committed;
+        for (const auto& member : sealed.handoff.members)
+          holdsUntilDurable = holdsUntilDurable && brain.containerFragmentReservations(member.machineUUID).test(member.successorFragment);
+        suite.expect(holdsUntilDurable, "hot_cancellation_holds_all_fragments_until_durability_and_ack");
+        if (committed) {
+          const auto whilePending = brain.hotRetainedHandoffOperation(cancel);
+          suite.expect(!whilePending.accepted && whilePending.cancellation.sameValue(cancelling.cancellation) &&
+              brain.masterAuthorityRuntimeState.generation == 42, "hot_cancellation_concurrent_exact_retry_has_no_second_commit");
+          std::exchange(brain.pendingPersistence, {})(true);
+          suite.expect(!brain.hotRetainedHandoffOperation(cancel).accepted && acknowledge(brain, peers[0]) &&
+              !brain.hotRetainedHandoffOperation(cancel).accepted &&
+              brain.containerFragmentReservations(sealed.handoff.members[0].machineUUID).test(sealed.handoff.members[0].successorFragment),
+              "hot_cancellation_local_durability_and_one_of_two_peer_acks_cannot_release_fragments");
+          suite.expect(acknowledge(brain, peers[1]), "hot_cancellation_delivers_the_final_exact_peer_ack");
+          auto released = brain.hotRetainedHandoffOperation(cancel);
+          ProdigyContainerRetirementJournal afterRelease;
+          bool freeFragments = released.accepted && released.cancellation.sameValue(cancelling.cancellation) &&
+              brain.containerAllocationJournal(afterRelease) && afterRelease.version == ProdigyContainerRetirementJournal::hotRetainedVersion &&
+              !prodigyHotRetainedHandoffWriterFencedInValidatedJournal(afterRelease, observed.operationUUID) &&
+              !prodigyHotRetainedHandoffSuccessorAdmittedInValidatedJournal(afterRelease, observed.operationUUID);
+          for (const auto& member : sealed.handoff.members)
+            freeFragments = freeFragments && !brain.containerFragmentReservations(member.machineUUID).test(member.successorFragment) &&
+                brain.allocateContainerUUID(member.successorContainerUUID) == 0 &&
+                machines[0].usedContainerFragments.contains(containers[0].fragment);
+          DeploymentIdentityReport stillServing;
+          suite.expect(freeFragments && !brain.pendingPersistence && brain.masterAuthorityRuntimeState.generation == 42 &&
+              brain.observeStatefulPreparationCohort(observed.sourceDeploymentID, 0, stillServing) &&
+              stillServing.statefulCohort.size() == 3 &&
+              std::count_if(stillServing.statefulCohort.begin(), stillServing.statefulCohort.end(),
+                  [](const auto& member) { return member.advertiseClient; }) == 1,
+              "hot_cancellation_releases_only_fragments_and_leaves_source_writer_and_uuid_history_intact");
+          suite.expect(!brain.hotRetainedHandoffOperation(status).failure.empty(), "hot_cancellation_legacy_query_cannot_misreport_a_released_reservation");
+          PersistentStateTestBrain restarted;
+          restarted.weAreMaster = true;
+          restarted.brainConfig = brain.brainConfig;
+          restarted.boottimens = 2000;
+          restarted.nBrains = 3;
+          restarted.testTopology = brain.testTopology;
+          restarted.brains.insert(&peers[0]);
+          restarted.brains.insert(&peers[1]);
+          restarted.masterAuthorityRuntimeState = brain.masterAuthorityRuntimeState;
+          restarted.masterAuthorityRuntimeStateDurable = true;
+          restarted.durableMasterAuthorityRuntimeStateGeneration = 42;
+          suite.expect(!restarted.hotRetainedHandoffOperation(cancel).accepted &&
+              acknowledge(restarted, peers[0]) && acknowledge(restarted, peers[1]),
+              "hot_cancellation_cold_master_rechecks_commissioned_ack_before_release");
+          const auto replay = restarted.hotRetainedHandoffOperation(cancel);
+          ProdigyContainerRetirementJournal recovered;
+          suite.expect(replay.accepted && replay.cancellation.sameValue(released.cancellation) &&
+              restarted.containerAllocationJournal(recovered) && !restarted.pendingPersistence &&
+              restarted.masterAuthorityRuntimeState.generation == 42 &&
+              !restarted.containerFragmentReservations(sealed.handoff.members[0].machineUUID).test(sealed.handoff.members[0].successorFragment),
+              "hot_cancellation_restart_returns_exact_receipt_and_keeps_fragments_released");
+          restarted.brains.clear();
+          std::printf("HOT_RESERVATION_CONTROLLER prepared_generation=%llu release_generation=%llu accepted=%d restarted=%d\n",
+              (unsigned long long)sealed.handoff.receipt.generation, (unsigned long long)released.cancellation.generation,
+              int(released.accepted), int(replay.accepted));
+
+          // A fresh prepared operation exercises the v6/v7 lifecycle without
+          // disturbing the cancellation receipt above.
+          auto lifecycle = sealed.handoff;
+          ++lifecycle.operationUUID;
+          lifecycle.successorDeploymentID += 8;
+          for (uint32_t i = 0; i < lifecycle.members.size(); ++i)
+            lifecycle.members[i].successorContainerUUID += 10'000;
+          std::filesystem::create_directories(".run");
+          char artifactScratch[] = ".run/prodigy-hot-artifact-stage-XXXXXX";
+          char *artifactRoot = ::mkdtemp(artifactScratch);
+          String artifact = prodigyDiscombobulatorBlobHeaderText();
+          artifact.append("hot-retained-activation-artifact"_ctv);
+          String artifactDigest;
+          const bool artifactIdentity = artifactRoot &&
+              prodigyComputeSHA256Hex(artifact, artifactDigest) && !artifactDigest.empty();
+          if (artifactRoot) brain.testContainerArtifactStoreRoot.assign(artifactRoot);
+          lifecycle.successorArtifactSHA256 = artifactDigest;
+          lifecycle.successorArtifactBytes = artifact.size();
+          auto lifecycleSuccessor = source.plan;
+          lifecycleSuccessor.config.versionID = lifecycle.successorDeploymentID & ((uint64_t(1) << 48) - 1);
+          lifecycleSuccessor.config.containerBlobSHA256 = lifecycle.successorArtifactSHA256;
+          lifecycleSuccessor.config.containerBlobBytes = lifecycle.successorArtifactBytes;
+          String lifecyclePlan;
+          const bool lifecyclePlanIdentity = BitseryEngine::serialize(lifecyclePlan, lifecycleSuccessor) &&
+              prodigyComputeSHA256Hex(lifecyclePlan, lifecycle.successorPlanSHA256);
+          ProdigyContainerRetirementJournal lifecycleJournal;
+          const bool lifecycleLoaded = brain.containerAllocationJournal(lifecycleJournal);
+          const uint64_t lifecycleGeneration = brain.masterAuthorityRuntimeState.generation + 1;
+          const bool lifecycleSealed = prodigyHotRetainedHandoffSetPhase(lifecycle,
+              ProdigyHotRetainedHandoffPhase::prepared, lifecycleGeneration);
+          const bool lifecycleInserted = lifecycleLoaded && lifecycleSealed &&
+              prodigyUpsertHotRetainedHandoff(lifecycleJournal, lifecycle);
+          const bool lifecycleStored = lifecycleInserted &&
+              prodigyStoreContainerRetirementJournalCarrier(brain.masterAuthorityRuntimeState.taskExecutions,
+                  lifecycleJournal, Time::now<TimeResolution::ms>());
+          bool lifecycleSettled = false;
+          if (lifecycleStored) {
+            brain.masterAuthorityRuntimeState.generation = lifecycleGeneration;
+            brain.masterAuthorityRuntimeStateDurable = true;
+            brain.durableMasterAuthorityRuntimeStateGeneration = lifecycleGeneration;
+            lifecycleSettled = acknowledge(brain, peers[0]) && acknowledge(brain, peers[1]) &&
+                brain.containerRetirementAuthorityAcknowledged();
+          }
+          const bool lifecyclePrepared = lifecycleSealed && lifecycleInserted && lifecycleStored && lifecycleSettled;
+          Operation activate;
+          activate.protocolVersion = Operation::activationVersion;
+          activate.query = false;
+          activate.operationUUID = lifecycle.operationUUID;
+          activate.handoff = lifecycle;
+          activate.expectedAuthorityGeneration = brain.masterAuthorityRuntimeState.generation;
+          activate.expectedMasterUUID = self.uuid;
+          activate.expectedMasterBootNs = brain.boottimens;
+          auto staleActivate = activate;
+          --staleActivate.expectedAuthorityGeneration;
+          auto beforeArtifact = lifecyclePrepared ? brain.hotRetainedHandoffOperation(activate) : Operation{};
+          suite.expect(lifecyclePrepared && !beforeArtifact.failure.empty() && !brain.pendingPersistence,
+              "hot_activation_refuses_writer_fence_before_full_artifact_cohort");
+          ContainerStore::PreparedAppArtifact preparedArtifact;
+          String artifactFailure;
+          bool artifactStored = false;
+          if (artifactIdentity && lifecyclePlanIdentity && lifecyclePrepared) {
+            String artifactStagePath = ContainerStore::pathForContainerImage(
+                lifecycle.successorDeploymentID, &brain.testContainerArtifactStoreRoot);
+            artifactStagePath.append(".unit.XXXXXX"_ctv);
+            artifactStagePath.addNullTerminator();
+            const int artifactStageFD = ::mkstemp(reinterpret_cast<char *>(artifactStagePath.data()));
+            if (artifactStageFD >= 0) {
+              ::close(artifactStageFD);
+              artifactStored = ContainerStore::prepareAppArtifactAtPath(preparedArtifact,
+                      lifecycle.successorDeploymentID, artifactStagePath, artifact,
+                      lifecycle.successorArtifactSHA256, lifecycle.successorArtifactBytes,
+                      &artifactFailure, &brain.testContainerArtifactStoreRoot) &&
+                  ContainerStore::publishPreparedAppArtifact(preparedArtifact, &artifactFailure) &&
+                  ContainerStore::adoptPreparedAppArtifact(preparedArtifact) &&
+                  ContainerStore::containsAppArtifactBytes(lifecycle.successorDeploymentID,
+                      lifecycle.successorArtifactBytes, &brain.testContainerArtifactStoreRoot,
+                      &lifecycle.successorArtifactSHA256);
+            }
+          }
+          if (artifactStored) {
+            String wrongArtifactDigest = lifecycle.successorArtifactSHA256;
+            wrongArtifactDigest[0] = wrongArtifactDigest[0] == '0' ? '1' : '0';
+            suite.expect(!ContainerStore::containsAppArtifactBytes(
+                lifecycle.successorDeploymentID, lifecycle.successorArtifactBytes,
+                &brain.testContainerArtifactStoreRoot, &wrongArtifactDigest),
+                "hot_artifact_readiness_rejects_same_size_wrong_digest");
+            brain.hotRetainedMasterArtifactStages.insert_or_assign(lifecycle.operationUUID,
+                Brain::HotRetainedMasterArtifactStage{lifecycle, brain.masterAuthorityEpoch});
+            for (uint32_t i = 0; i < lifecycle.members.size(); ++i) {
+              ProdigyHotRetainedMemberControl ready;
+              ready.action = ProdigyHotRetainedMemberAction::artifactReady;
+              ready.response = ready.ready = true;
+              ready.challenge = lifecycle.receipt.generation;
+              ready.memberIndex = i;
+              ready.handoff = lifecycle;
+              brain.observeHotRetainedMember(&machines[i].neuron, std::move(ready));
+            }
+          }
+          const bool artifactCohortReady = artifactStored && brain.hotRetainedArtifactsReady(lifecycle);
+          suite.expect(artifactCohortReady,
+              "hot_activation_accepts_only_current_stream_exact_artifact_witnesses");
+          auto activation = artifactCohortReady ? brain.hotRetainedHandoffOperation(activate) : Operation{};
+          auto staleActivation = brain.hotRetainedHandoffOperation(staleActivate);
+          const bool activationStarted = lifecyclePrepared && artifactCohortReady && !staleActivation.failure.empty() &&
+              activation.failure.empty() && !activation.accepted && brain.pendingPersistence &&
+              activation.handoff.receipt.phase == ProdigyHotRetainedHandoffPhase::writerFenced &&
+              activation.expectedAuthorityGeneration == activate.expectedAuthorityGeneration + 1;
+          suite.expect(activationStarted,
+              "hot_activation_v6_rejects_stale_authority_and_returns_post_commit_generation");
+          if (lifecyclePrepared && activation.failure.empty()) {
+            std::exchange(brain.pendingPersistence, {})(true);
+            Operation lifecycleStatus;
+            lifecycleStatus.protocolVersion = Operation::statusVersion;
+            lifecycleStatus.operationUUID = lifecycle.operationUUID;
+            const auto beforeAcks = brain.hotRetainedHandoffOperation(lifecycleStatus);
+            const bool peersSettled = acknowledge(brain, peers[0]) && acknowledge(brain, peers[1]);
+            const auto afterAcks = brain.hotRetainedHandoffOperation(lifecycleStatus);
+            const auto retry = brain.hotRetainedHandoffOperation(activate);
+            auto prematureAdmission = activate;
+            prematureAdmission.protocolVersion = Operation::admissionVersion;
+            prematureAdmission.expectedAuthorityGeneration = activation.expectedAuthorityGeneration;
+            prematureAdmission.handoff = activation.handoff;
+            prematureAdmission.successorDeploymentPlan = discovery.successorDeploymentPlan;
+            suite.expect(!beforeAcks.accepted && peersSettled && afterAcks.accepted &&
+                afterAcks.handoff.sameIdentity(lifecycle) &&
+                afterAcks.handoff.receipt.generation == activation.expectedAuthorityGeneration &&
+                retry.accepted && retry.handoff.receipt.sameValue(afterAcks.handoff.receipt) &&
+                !brain.hotRetainedHandoffOperation(prematureAdmission).failure.empty(),
+                "hot_activation_status_observes_post_commit_receipt_and_retry_is_idempotent_before_v7_readbacks");
+          }
+          brain.testContainerArtifactStoreRoot.clear();
+          if (artifactRoot) std::filesystem::remove_all(artifactRoot);
+        }
+        brain.brains.clear();
+      }
+    }
+  }
+  brain.neurons.clear();
+  brain.machines.clear();
+  brain.machinesByUUID.clear();
+  brain.containers.clear();
+  brain.deployments.clear();
+  source.containers.clear();
+  thisBrain = previousBrain;
+  thisNeuron = previousNeuron;
+  if (localRing) Ring::shutdownForExec();
+}
+
+static void testHotRetainedTerminalReconciliation(TestSuite& suite)
+{
+  const bool localRing = Ring::getRingFD() <= 0;
+  if (localRing) Ring::createRing(8, 8, 64, 32, -1, -1, 0);
+  PersistentStateTestBrain brain = {};
+  HotReservationFixtureNeuron self = {};
+  self.uuid = 0x7465726d696e616cULL;
+  auto *previousNeuron = std::exchange(thisNeuron, &self);
+  auto *previousBrain = std::exchange(thisBrain, &brain);
+  auto handoff = hotRetainedFixture();
+
+  brain.weAreMaster = true;
+  brain.nBrains = 3;
+  brain.boottimens = 8'765;
+  brain.masterAuthorityEpoch = 9;
+  brain.brainConfig.clusterUUID = handoff.clusterUUID;
+  brain.brainConfig.datacenterFragment = 1;
+  brain.holdPersistence = true;
+
+  ApplicationDeployment source = {};
+  source.plan.config.applicationID = 3;
+  source.plan.config.versionID = handoff.sourceDeploymentID & ((uint64_t(1) << 48) - 1);
+  source.plan.config.type = ApplicationType::stateful;
+  source.plan.config.containerBlobSHA256 = handoff.sourceArtifactSHA256;
+  source.plan.config.containerBlobBytes = handoff.sourceArtifactBytes;
+  source.plan.config.nLogicalCores = 1;
+  source.plan.config.memoryMB = 512;
+  source.plan.config.storageMB = 512;
+  source.plan.isStateful = true;
+  source.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  source.plan.stateful.clientPrefix = MeshServices::generateStatefulService(3, 1);
+  source.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(3, 2);
+  source.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(3, 3);
+  source.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(3, 4);
+  source.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(3, 5);
+  source.nShardGroups = 1;
+  source.state = DeploymentState::decommissioning;
+
+  ApplicationDeployment successor = {};
+  successor.plan = source.plan;
+  successor.plan.config.versionID = handoff.successorDeploymentID & ((uint64_t(1) << 48) - 1);
+  successor.plan.config.containerBlobSHA256 = handoff.successorArtifactSHA256;
+  successor.plan.config.containerBlobBytes = handoff.successorArtifactBytes;
+  successor.previous = &source;
+  source.next = &successor;
+  successor.state = DeploymentState::deploying;
+  successor.nShardGroups = 1;
+  successor.nTargetBase = successor.nDeployedBase = successor.nHealthyBase = 3;
+
+  DeploymentPlan normalizedSource = source.plan;
+  DeploymentPlan normalizedSuccessor = successor.plan;
+  String sourceBytes = {};
+  String successorBytes = {};
+  bool admitted = BitseryEngine::serialize(sourceBytes, normalizedSource) &&
+      BitseryEngine::serialize(successorBytes, normalizedSuccessor) &&
+      prodigyComputeSHA256Hex(sourceBytes, handoff.sourcePlanSHA256) &&
+      prodigyComputeSHA256Hex(successorBytes, handoff.successorPlanSHA256);
+  ProdigyContainerRetirementJournal journal = {};
+  admitted = admitted && prodigyHotRetainedHandoffSetPhase(
+      handoff, ProdigyHotRetainedHandoffPhase::prepared, 100) &&
+      prodigyUpsertHotRetainedHandoff(journal, handoff) &&
+      prodigyHotRetainedHandoffSetPhase(
+          handoff, ProdigyHotRetainedHandoffPhase::writerFenced, 101) &&
+      prodigyUpsertHotRetainedHandoff(journal, handoff) &&
+      prodigyHotRetainedHandoffSetPhase(
+          handoff, ProdigyHotRetainedHandoffPhase::sourceStopped, 102) &&
+      prodigyUpsertHotRetainedHandoff(journal, handoff);
+  if (admitted) addHotRetainedProofs(handoff, false, false);
+  admitted = admitted && prodigyHotRetainedHandoffSetPhase(
+      handoff, ProdigyHotRetainedHandoffPhase::readbacksVerified, 103) &&
+      prodigyUpsertHotRetainedHandoff(journal, handoff) &&
+      prodigyHotRetainedHandoffSetPhase(
+          handoff, ProdigyHotRetainedHandoffPhase::successorAdmitted, 104) &&
+      prodigyUpsertHotRetainedHandoff(journal, handoff) &&
+      prodigyStoreContainerRetirementJournalCarrier(
+          brain.masterAuthorityRuntimeState.taskExecutions, journal, Time::now<TimeResolution::ms>());
+  brain.masterAuthorityRuntimeState.generation = 104;
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = 104;
+
+  ClusterMachine local = {};
+  local.uuid = self.uuid;
+  local.isBrain = true;
+  brain.testTopology.machines.push_back(local);
+  BrainView peers[2] = {};
+  ProdigyTransportTLSStream peerTransports[2] = {};
+  bool peerStreams = true;
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    BrainView& peer = peers[index];
+    peer.uuid = 0x7465726d7000ULL + index;
+    peer.boottimens = 10'000 + index;
+    peer.version = ProdigyBinaryVersion;
+    peerStreams = hotFixtureConnect(peer, self.uuid, peerTransports[index], peer.uuid) && peerStreams;
+    peer.ioGeneration = peer.transportEpoch = 1;
+    peer.connected = peer.isFixedFile = peer.registrationFresh = peer.pendingSend = true;
+    peer.fslot = int(30 + index);
+    peer.existingMasterUUID = self.uuid;
+    peer.containerRetirementCapabilityAcknowledged = true;
+    peer.hotRetainedHandoffCapabilityAcknowledged = true;
+    peer.hotRetainedCancellationCapabilityAcknowledged = true;
+    peer.containerRetirementCapabilityUUID = peer.uuid;
+    peer.containerRetirementCapabilityBootNs = peer.boottimens;
+    peer.containerRetirementCapabilityIOGeneration = peer.ioGeneration;
+    brain.brains.insert(&peer);
+    ClusterMachine commissioned = {};
+    commissioned.uuid = peer.uuid;
+    commissioned.isBrain = true;
+    brain.testTopology.machines.push_back(commissioned);
+  }
+
+  Machine machines[3] = {};
+  ContainerView successors[3] = {};
+  ProdigyTransportTLSStream neuronRemotes[3] = {};
+  bool neuronStreams = true;
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    Machine& machine = machines[index];
+    NeuronView& neuron = machine.neuron;
+    machine.uuid = handoff.members[index].machineUUID;
+    machine.state = MachineState::healthy;
+    machine.runtimeReady = true;
+    machine.fragment = 0x746500 + index;
+    neuronStreams = hotFixtureConnect(neuron, self.uuid, neuronRemotes[index], machine.uuid) && neuronStreams;
+    neuron.machine = &machine;
+    neuron.isFixedFile = true;
+    neuron.fslot = int(40 + index);
+    neuron.connected = true;
+    neuron.pendingSend = true;
+    neuron.ioGeneration = 20 + index;
+    neuron.artifactCapabilityPending = false;
+    neuron.artifactChunksEnabled = true;
+    neuron.verifiedInstalledBundleSHA256 = handoff.successorArtifactSHA256;
+    neuron.verifiedInstalledBundleIOGeneration = neuron.ioGeneration;
+    neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+    brain.neurons.insert(&neuron);
+
+    ContainerView& container = successors[index];
+    container.uuid = handoff.members[index].successorContainerUUID;
+    container.deploymentID = handoff.successorDeploymentID;
+    container.applicationID = 3;
+    container.machine = &machine;
+    container.isStateful = true;
+    container.shardGroup = 0;
+    container.fragment = handoff.members[index].successorFragment;
+    container.state = ContainerState::healthy;
+    container.runtimeReady = true;
+    container.lifetime = ApplicationLifetime::base;
+    machine.usedContainerFragments.insert(container.fragment);
+    machine.upsertContainerIndexEntry(container.deploymentID, &container);
+    successor.containers.insert(&container);
+    successor.containersByShardGroup.insert(0, &container);
+    brain.containers.insert_or_assign(container.uuid, &container);
+  }
+
+  brain.deployments.insert_or_assign(handoff.sourceDeploymentID, &source);
+  brain.deployments.insert_or_assign(handoff.successorDeploymentID, &successor);
+  brain.deploymentsByApp.insert_or_assign(3, &successor);
+  brain.deploymentPlans.insert_or_assign(handoff.sourceDeploymentID, source.plan);
+  brain.deploymentPlans.insert_or_assign(handoff.successorDeploymentID, successor.plan);
+
+  const bool currentAcknowledged = admitted && peerStreams && neuronStreams &&
+      acknowledgeHotRetainedAuthority(brain, peers[0]) &&
+      acknowledgeHotRetainedAuthority(brain, peers[1]) &&
+      brain.containerRetirementAuthorityAcknowledged();
+  suite.expect(currentAcknowledged,
+               "hot_terminal_reconciliation_starts_from_durable_admitted_three_peer_authority");
+  const bool exactSuccessorReconciled = brain.hotRetainedSuccessorReconciled(handoff, &successor);
+  suite.expect(exactSuccessorReconciled,
+               "hot_terminal_fixture_satisfies_exact_successor_reconciliation_preconditions");
+
+  const uint64_t admittedGeneration = brain.masterAuthorityRuntimeState.generation;
+  successors[1].fragment++;
+  const bool wrongFragmentRejected = !brain.prepareHotRetainedSuccessorCompletion(&successor);
+  successors[1].fragment--;
+  successors[2].runtimeReady = false;
+  const bool unreadyRejected = !brain.prepareHotRetainedSuccessorCompletion(&successor);
+  successors[2].runtimeReady = true;
+  suite.expect(wrongFragmentRejected && unreadyRejected && !brain.pendingPersistence &&
+                   brain.masterAuthorityRuntimeState.generation == admittedGeneration,
+               "hot_terminal_reconciliation_rejects_wrong_identity_and_unready_successor_without_commit");
+
+  const bool completionPending = exactSuccessorReconciled &&
+      !brain.prepareHotRetainedSuccessorCompletion(&successor);
+  ProdigyContainerRetirementJournal pendingJournal = {};
+  bool heldBeforeDurability = completionPending && brain.pendingPersistence &&
+      brain.masterAuthorityRuntimeState.generation == admittedGeneration + 1 &&
+      brain.containerAllocationJournal(pendingJournal);
+  for (const auto& member : handoff.members)
+    heldBeforeDurability = heldBeforeDurability &&
+        brain.containerFragmentReservations(member.machineUUID).test(member.successorFragment);
+  suite.expect(heldBeforeDurability &&
+                   prodigyFindHotRetainedHandoffInValidatedJournal(
+                       pendingJournal, handoff.operationUUID)->receipt.phase ==
+                       ProdigyHotRetainedHandoffPhase::terminal,
+               "hot_terminal_reconciliation_commits_terminal_once_and_holds_fragments_before_durability");
+
+  const uint64_t terminalGeneration = brain.masterAuthorityRuntimeState.generation;
+  const bool exactRetryPending = !brain.prepareHotRetainedSuccessorCompletion(&successor) &&
+      brain.masterAuthorityRuntimeState.generation == terminalGeneration && brain.masterAuthorityPersistencePending == 1;
+  bool failureDelivered = false;
+  if (brain.pendingPersistence) {
+    std::exchange(brain.pendingPersistence, {})(false);
+    failureDelivered = true;
+  }
+  bool servingAfterFailure = exactRetryPending && failureDelivered && brain.masterAuthorityPersistencePending == 0 &&
+      !brain.masterAuthorityRuntimeStateDurable && brain.masterAuthorityRuntimeState.generation == terminalGeneration;
+  for (uint32_t index = 0; index < 3; ++index)
+    servingAfterFailure = servingAfterFailure && successors[index].state == ContainerState::healthy &&
+        successors[index].runtimeReady && machines[index].usedContainerFragments.contains(successors[index].fragment) &&
+        brain.containerFragmentReservations(machines[index].uuid).test(successors[index].fragment);
+  suite.expect(servingAfterFailure,
+               "hot_terminal_late_persistence_failure_preserves_serving_cohort_and_all_reservations");
+
+  brain.retryMasterAuthorityRuntimeStatePersistence();
+  const bool retrySameGeneration = brain.pendingPersistence &&
+      brain.masterAuthorityRuntimeState.generation == terminalGeneration &&
+      brain.masterAuthorityPersistencePending == 1;
+  bool retryDelivered = false;
+  if (brain.pendingPersistence) {
+    std::exchange(brain.pendingPersistence, {})(true);
+    retryDelivered = true;
+  }
+  const bool onePeerStillHeld = retrySameGeneration && retryDelivered &&
+      acknowledgeHotRetainedAuthority(brain, peers[0]) &&
+      !brain.prepareHotRetainedSuccessorCompletion(&successor) &&
+      brain.containerFragmentReservations(handoff.members[0].machineUUID).test(
+          handoff.members[0].successorFragment);
+  const bool finalAcknowledged = acknowledgeHotRetainedAuthority(brain, peers[1]);
+  const bool completed = finalAcknowledged && brain.prepareHotRetainedSuccessorCompletion(&successor);
+  bool releasedJournalReservations = completed && brain.hotRetainedReleasesAcknowledged();
+  for (uint32_t index = 0; index < 3; ++index)
+    releasedJournalReservations = releasedJournalReservations &&
+        !brain.containerFragmentReservations(machines[index].uuid).test(successors[index].fragment) &&
+        machines[index].usedContainerFragments.contains(successors[index].fragment) &&
+        brain.allocateContainerUUID(successors[index].uuid) == 0 &&
+        successors[index].state == ContainerState::healthy && successors[index].runtimeReady;
+  suite.expect(onePeerStillHeld && releasedJournalReservations &&
+                   brain.masterAuthorityRuntimeState.generation == terminalGeneration,
+               "hot_terminal_releases_only_after_same_generation_retry_local_durability_and_full_peer_ack");
+
+  brain.brains.clear();
+  brain.neurons.clear();
+  brain.machines.clear();
+  brain.machinesByUUID.clear();
+  brain.containers.clear();
+  brain.deployments.clear();
+  brain.deploymentsByApp.clear();
+  successor.containers.clear();
+  successor.containersByShardGroup.clear();
+  source.next = nullptr;
+  successor.previous = nullptr;
+  bool artifactIOQuiesced = true;
+  if (brain.artifactIO) {
+    PersistentStateArtifactIOQuiesceWaiter waiter(brain.artifactIO.get());
+    artifactIOQuiesced = waiter.wait();
+    if (artifactIOQuiesced) brain.artifactIO.reset();
+  }
+  suite.expect(artifactIOQuiesced,
+               "hot_terminal_fixture_quiesces_artifact_io_before_ring_shutdown");
+  thisBrain = previousBrain;
+  thisNeuron = previousNeuron;
+  if (localRing) Ring::shutdownForExec();
+}
+
+static void testHotRetainedJournal(TestSuite& suite)
+{
+  suite.expect(!prodigyContainerRetirementJournalVersionSupported(
+                   ProdigyContainerRetirementJournal::rejectedInterimHotRetainedVersion,
+                   ProdigyContainerRetirementJournal::hotRetainedVersion) &&
+                   !prodigyContainerRetirementJournalVersionSupported(
+                       ProdigyContainerRetirementJournal::hotRetainedVersion,
+                       ProdigyContainerRetirementJournal::rejectedInterimHotRetainedVersion) &&
+                   prodigyContainerRetirementJournalVersionSupported(
+                       ProdigyContainerRetirementJournal::hotRetainedVersion,
+                       ProdigyContainerRetirementJournal::hotRetainedVersion),
+      "hot_retained_interim_layout_is_rejected_until_v2_reader_support");
+  ProdigyContainerRetirementJournal journal = {};
+  ProdigyHotRetainedHandoff handoff = hotRetainedFixture();
+  suite.expect(prodigyHotRetainedHandoffSetPhase(handoff, ProdigyHotRetainedHandoffPhase::prepared, 100) &&
+                   prodigyUpsertHotRetainedHandoff(journal, handoff),
+      "hot_retained_prepared_journal_seals_request");
+  suite.expect(!prodigyHotRetainedHandoffWriterFencedInValidatedJournal(journal, handoff.operationUUID),
+      "hot_retained_prepared_does_not_fence_predecessor");
+  using Journal = ProdigyContainerRetirementJournal;
+  suite.expect(journal.version == Journal::legacyHotRetainedVersion &&
+      prodigyContainerRetirementJournalVersionSupported(Journal::statefulVersion, Journal::hotRetainedVersion) &&
+      prodigyContainerRetirementJournalVersionSupported(Journal::legacyHotRetainedVersion, Journal::hotRetainedVersion) &&
+      !prodigyContainerRetirementJournalVersionSupported(Journal::hotRetainedVersion, Journal::legacyHotRetainedVersion),
+      "hot_reservation_keeps_legacy_v4_and_v7_readers_explicit");
+
+  // Hot reservations can be the only record in the shared retirement
+  // journal. Persistence must retain that public authority descriptor even
+  // though there are no retirement bootstraps to move into the private
+  // sidecar. This is the exact shape written by the first prepared handoff.
+  TaskExecutionRecord persistentPreparedCarrier = {};
+  ProdigyPersistentBrainSnapshot persistentPreparedSnapshot = {};
+  ProdigyPersistentBrainSnapshot persistentPreparedPublic = {};
+  ProdigyPersistentBrainSnapshotSecrets persistentPreparedSecrets = {};
+  String persistentPreparedFailure = {};
+  const bool persistentPreparedCarrierWritten = prodigyWriteContainerRetirementJournalCarrier(
+      persistentPreparedCarrier, journal, 1'700'000'000'094);
+  if (persistentPreparedCarrierWritten)
+    persistentPreparedSnapshot.masterAuthority.runtimeState.taskExecutions.insert_or_assign(
+        persistentPreparedCarrier.executionID, persistentPreparedCarrier);
+  suite.expect(persistentPreparedCarrierWritten &&
+      prodigyExtractPersistentBrainSnapshotSecrets(
+          std::move(persistentPreparedSnapshot), persistentPreparedPublic,
+          persistentPreparedSecrets, &persistentPreparedFailure),
+      "hot_retained_prepared_only_journal_persists_as_public_descriptor");
+  auto persistentPreparedPublicCarrier =
+      persistentPreparedPublic.masterAuthority.runtimeState.taskExecutions.find(
+      prodigyContainerRetirementJournalExecutionID);
+  ProdigyContainerRetirementJournal persistentPreparedDescriptor = {};
+  suite.expect(persistentPreparedPublicCarrier !=
+          persistentPreparedPublic.masterAuthority.runtimeState.taskExecutions.end() &&
+      persistentPreparedSecrets.containerRetirementBootstrapSecrets.empty() &&
+      persistentPreparedSecrets.containerRetirementBootstrapSecretsV2.empty() &&
+      prodigyParsePersistentContainerRetirementDescriptor(
+          persistentPreparedPublicCarrier->second, persistentPreparedDescriptor) &&
+      persistentPreparedDescriptor.hotRetainedHandoffs.size() == 1 &&
+      persistentPreparedDescriptor.hotRetainedHandoffs[0].sameIdentity(handoff) &&
+      persistentPreparedDescriptor.hotRetainedHandoffs[0].receipt.sameValue(handoff.receipt),
+      "hot_retained_prepared_only_public_descriptor_roundtrips_exact_authority");
+  ProdigyPersistentBrainSnapshot persistentPreparedRestored = persistentPreparedPublic;
+  persistentPreparedFailure.clear();
+  suite.expect(prodigyApplyPersistentBrainSnapshotSecrets(
+      persistentPreparedRestored, persistentPreparedSecrets, &persistentPreparedFailure),
+      "hot_retained_prepared_only_descriptor_restores_without_private_sidecar");
+  auto releaseJournal = journal;
+  ProdigyHotRetainedCancellation release;
+  const bool released = prodigyCancelHotRetainedReservation(releaseJournal, handoff, 101, release);
+  TaskExecutionRecord releaseCarrier;
+  ProdigyContainerRetirementJournal restoredRelease, mergedRelease;
+  auto tampered = releaseJournal;
+  if (released) ++tampered.hotRetainedCancellations[0].preparedGeneration;
+  suite.expect(released && prodigyWriteContainerRetirementJournalCarrier(releaseCarrier, releaseJournal, 1'700'000'000'095) &&
+      prodigyParseContainerRetirementJournalCarrier(releaseCarrier, restoredRelease) &&
+      !prodigyValidateContainerRetirementJournal(tampered) &&
+      !prodigyMergeContainerRetirementJournal(restoredRelease, journal, mergedRelease),
+      "hot_cancellation_v8_roundtrip_rejects_tampering_and_durable_rollback");
+  ContainerPlan staleRuntime = {};
+  staleRuntime.uuid = handoff.members[0].successorContainerUUID + 10'000;
+  staleRuntime.fragment = handoff.members[0].successorFragment;
+  staleRuntime.config.applicationID = 3;
+  staleRuntime.config.versionID = handoff.successorDeploymentID & ((uint64_t(1) << 48) - 1);
+  suite.expect(released && prodigyHotRetainedRuntimeConflicts(restoredRelease, handoff.members[0].machineUUID, staleRuntime),
+      "hot_cancellation_rejects_unbound_runtime_of_cancelled_target_even_after_releasing_fragments");
+  ++staleRuntime.config.versionID;
+  suite.expect(!prodigyHotRetainedRuntimeConflicts(restoredRelease, handoff.members[0].machineUUID, staleRuntime),
+      "hot_cancellation_accepts_unrelated_runtime_that_reuses_released_fragment");
+  auto rebased = handoff;
+  rebased.operationUUID++;
+  for (auto& member : rebased.members) member.successorContainerUUID += 10'000;
+  suite.expect(released && prodigyHotRetainedHandoffSetPhase(rebased, ProdigyHotRetainedHandoffPhase::prepared, 102) &&
+      prodigyUpsertHotRetainedHandoff(restoredRelease, rebased) &&
+      !prodigyCancelHotRetainedReservation(restoredRelease, handoff, 103, release),
+      "hot_cancellation_new_operation_can_reuse_fragments_while_old_operation_remains_terminal");
+
+
+  const auto held = handoff.members[0];
+  Machine machine;
+  machine.uuid = held.machineUUID;
+  const uint8_t activeFragment = 9, freeFragment = 10;
+  for (uint16_t candidate = 1; candidate <= 255; ++candidate)
+    if (candidate != freeFragment && candidate != held.successorFragment)
+      machine.usedContainerFragments.insert(candidate);
+  auto reserved = prodigyHotRetainedFragmentReservations(journal, machine.uuid);
+  suite.expect(machine.usedContainerFragments.contains(activeFragment) &&
+      !machine.containerFragmentAvailable(activeFragment, {}, 0, 0, 0, reserved) &&
+      !machine.containerFragmentAvailable(held.successorFragment, {}, 0, 0, 0, reserved) &&
+      machine.selectContainerFragment({}, 0, reserved) == freeFragment &&
+      !machine.usedContainerFragments.contains(freeFragment),
+      "hot_retained_allocator_skips_live_and_durable_fragments_without_consuming_a_candidate");
+  suite.expect(machine.getContainerFragment({}, 0, reserved) == freeFragment &&
+      machine.selectContainerFragment({}, 0, reserved) == 0,
+      "hot_retained_normal_allocator_cannot_reuse_reserved_fragment_when_exhausted");
+
+  // Simulate an empty Neuron inventory and cold journal reload. The live
+  // allocator must still consult the independent durable reservation.
+  machine.usedContainerFragments.clear();
+  TaskExecutionRecord preparedCarrier;
+  ProdigyContainerRetirementJournal preparedJournal;
+  suite.expect(prodigyWriteContainerRetirementJournalCarrier(preparedCarrier, journal, 1'700'000'000'090) &&
+      prodigyParseContainerRetirementJournalCarrier(preparedCarrier, preparedJournal) &&
+      !machine.claimContainerFragment(held.successorFragment, {}, 0, 0, 0,
+            prodigyHotRetainedFragmentReservations(preparedJournal, machine.uuid)) &&
+      prodigyHotRetainedSuccessorUUIDReserved(preparedJournal, held.successorContainerUUID),
+      "hot_retained_empty_inventory_and_restart_keep_prepared_fragment_and_uuid_reserved");
+
+  PersistentStateTestBrain brain;
+  brain.weAreMaster = true;
+  brain.masterAuthorityRuntimeState.generation = handoff.receipt.generation;
+  const bool persisted = prodigyStoreContainerRetirementJournalCarrier(brain.masterAuthorityRuntimeState.taskExecutions,
+      preparedJournal, 1'700'000'000'090);
+  bool blocksAllThree = persisted;
+  for (const auto& member : handoff.members) {
+    blocksAllThree = blocksAllThree && brain.allocateContainerUUID(member.successorContainerUUID) == 0 &&
+        brain.containerFragmentReservations(member.machineUUID).test(member.successorFragment);
+  }
+  ContainerView active;
+  active.uuid = 0xabc;
+  brain.containers.insert_or_assign(active.uuid, &active);
+  suite.expect(blocksAllThree && brain.allocateContainerUUID(active.uuid) == 0 &&
+      brain.allocateContainerUUID(active.uuid + 1) == active.uuid + 1,
+      "hot_retained_brain_allocator_rejects_three_loaded_reservations_and_active_uuid_collision");
+  brain.containers.erase(active.uuid);
+
+  ProdigyHotRetainedHandoffOperation blockedSeal;
+  blockedSeal.operationUUID = handoff.operationUUID;
+  blockedSeal.handoff = handoff;
+  blockedSeal.query = false;
+  const auto sealResponse = brain.hotRetainedHandoffOperation(blockedSeal);
+  auto statusRequest = blockedSeal;
+  statusRequest.query = true;
+  const auto statusResponse = brain.hotRetainedHandoffOperation(statusRequest);
+  ProdigyContainerRetirementJournal afterQuery;
+  suite.expect(!sealResponse.accepted && !sealResponse.failure.empty() && statusResponse.failure.empty() &&
+      brain.containerAllocationJournal(afterQuery) && afterQuery.hotRetainedHandoffs.size() == 1 &&
+      afterQuery.hotRetainedHandoffs[0].receipt.sameValue(handoff.receipt) &&
+      brain.masterAuthorityRuntimeState.generation == handoff.receipt.generation,
+      "hot_retained_controller_rejects_seal_and_status_keeps_loaded_generation_query_only");
+
+  ContainerPlan launch = {};
+  launch.uuid = held.successorContainerUUID;
+  launch.fragment = held.successorFragment;
+  launch.config.applicationID = 3;
+  launch.config.versionID = handoff.successorDeploymentID & ((uint64_t(1) << 48) - 1);
+  suite.expect(prodigyHotRetainedRuntimeConflicts(preparedJournal, machine.uuid, launch),
+      "hot_retained_prepared_reservation_cannot_launch_or_be_adopted");
+  auto unboundSuccessor = launch;
+  unboundSuccessor.uuid += 10'000;
+  unboundSuccessor.fragment = freeFragment;
+  suite.expect(prodigyHotRetainedRuntimeConflicts(preparedJournal, machine.uuid, unboundSuccessor),
+      "hot_retained_recovery_rejects_a_successor_outside_the_prepared_cohort");
+  auto unrelated = unboundSuccessor;
+  unrelated.config.versionID += 1;
+  unrelated.fragment = held.successorFragment;
+  suite.expect(prodigyHotRetainedRuntimeConflicts(preparedJournal, machine.uuid, unrelated) &&
+      !prodigyHotRetainedRuntimeConflicts(preparedJournal, machine.uuid + 1, unrelated),
+      "hot_retained_recovery_rejects_a_fragment_collision_only_on_the_reserved_machine");
+
+  auto competing = handoff;
+  competing.operationUUID++;
+  competing.sourceDeploymentID += 8;
+  competing.successorDeploymentID += 8;
+  for (auto& member : competing.members) {
+    member.sourceContainerUUID += 1'000;
+    member.successorContainerUUID += 2'000;
+  }
+  suite.expect(prodigyHotRetainedHandoffSetPhase(competing, ProdigyHotRetainedHandoffPhase::prepared, 101) &&
+      !prodigyUpsertHotRetainedHandoff(preparedJournal, competing),
+      "hot_retained_journal_rejects_cross_operation_fragment_reuse");
+  auto reusedUUID = competing;
+  for (auto& member : reusedUUID.members) member.successorFragment += 19;
+  reusedUUID.members[0].successorContainerUUID = held.successorContainerUUID;
+  suite.expect(prodigyHotRetainedHandoffSetPhase(reusedUUID, ProdigyHotRetainedHandoffPhase::prepared, 101) &&
+      !prodigyUpsertHotRetainedHandoff(preparedJournal, reusedUUID),
+      "hot_retained_journal_rejects_cross_operation_uuid_reuse");
+
+  handoff = journal.hotRetainedHandoffs[0];
+  suite.expect(prodigyHotRetainedHandoffSetPhase(handoff, ProdigyHotRetainedHandoffPhase::writerFenced, 147) &&
+                   prodigyUpsertHotRetainedHandoff(journal, handoff) &&
+                   prodigyHotRetainedHandoffWriterFencedInValidatedJournal(journal, handoff.operationUUID) &&
+                   !prodigyHotRetainedHandoffReadbacksVerifiedInValidatedJournal(journal, handoff.operationUUID) &&
+                   !prodigyHotRetainedHandoffSuccessorAdmittedInValidatedJournal(journal, handoff.operationUUID),
+      "hot_retained_writer_fence_blocks_premature_successor_admission");
+
+  TaskExecutionRecord carrier = {};
+  ProdigyContainerRetirementJournal reloaded = {};
+  suite.expect(prodigyWriteContainerRetirementJournalCarrier(carrier, journal, 1'700'000'000'100) &&
+                   prodigyParseContainerRetirementJournalCarrier(carrier, reloaded) &&
+                   prodigyHotRetainedHandoffWriterFencedInValidatedJournal(reloaded, handoff.operationUUID),
+      "hot_retained_journal_roundtrips_across_crash_reload");
+  suite.expect(prodigyUpsertHotRetainedHandoff(reloaded, reloaded.hotRetainedHandoffs[0]),
+      "hot_retained_exact_retry_is_idempotent");
+
+  auto corrupt = reloaded.hotRetainedHandoffs[0];
+  corrupt.receipt.generation += 1;
+  suite.expect(!prodigyHotRetainedHandoffValid(corrupt),
+      "hot_retained_changed_generation_invalidates_sealed_proof");
+
+  ProdigyHotRetainedHandoff changedStart = reloaded.hotRetainedHandoffs[0];
+  changedStart.members[0].sourceStartTicks += 1;
+  suite.expect(prodigyHotRetainedHandoffSetPhase(changedStart, ProdigyHotRetainedHandoffPhase::sourceStopped, 201) &&
+                   !prodigyUpsertHotRetainedHandoff(reloaded, changedStart),
+      "hot_retained_changed_process_start_rejects_after_fence");
+
+  ProdigyHotRetainedHandoff stopped = reloaded.hotRetainedHandoffs[0];
+  suite.expect(prodigyHotRetainedHandoffSetPhase(stopped, ProdigyHotRetainedHandoffPhase::sourceStopped, 201) &&
+                   prodigyUpsertHotRetainedHandoff(reloaded, stopped),
+      "hot_retained_records_stopped_source_before_readback");
+  ProdigyHotRetainedHandoff missing = reloaded.hotRetainedHandoffs[0];
+  addHotRetainedProofs(missing, false, true);
+  suite.expect(!prodigyHotRetainedHandoffSetPhase(missing, ProdigyHotRetainedHandoffPhase::readbacksVerified, 311),
+      "hot_retained_missing_member_readback_rejects_writable_successor");
+  ProdigyHotRetainedHandoff different = reloaded.hotRetainedHandoffs[0];
+  addHotRetainedProofs(different, true, false);
+  suite.expect(!prodigyHotRetainedHandoffSetPhase(different, ProdigyHotRetainedHandoffPhase::readbacksVerified, 311),
+      "hot_retained_different_data_or_replay_rejects_writable_successor");
+
+  ProdigyHotRetainedHandoff readback = reloaded.hotRetainedHandoffs[0];
+  addHotRetainedProofs(readback, false, false);
+  suite.expect(prodigyHotRetainedHandoffSetPhase(readback, ProdigyHotRetainedHandoffPhase::readbacksVerified, 311) &&
+                   prodigyUpsertHotRetainedHandoff(reloaded, readback) &&
+                   prodigyHotRetainedHandoffReadbacksVerifiedInValidatedJournal(reloaded, handoff.operationUUID) &&
+                   !prodigyHotRetainedHandoffSuccessorAdmittedInValidatedJournal(reloaded, handoff.operationUUID),
+      "hot_retained_readback_precedes_writable_successor");
+  ProdigyHotRetainedHandoff forgedProof = readback;
+  forgedProof.memberProofs[0].successorInode += 1;
+  suite.expect(!prodigyHotRetainedHandoffSetPhase(forgedProof, ProdigyHotRetainedHandoffPhase::readbacksVerified, 311),
+      "hot_retained_member_proof_rejects_changed_import_identity");
+
+  ProdigyHotRetainedHandoff skipped = reloaded.hotRetainedHandoffs[0];
+  suite.expect(prodigyHotRetainedHandoffSetPhase(skipped, ProdigyHotRetainedHandoffPhase::terminal, 800) &&
+                   !prodigyUpsertHotRetainedHandoff(reloaded, skipped),
+      "hot_retained_mixed_phase_skip_rejects");
+
+  ProdigyHotRetainedHandoff admitted = reloaded.hotRetainedHandoffs[0];
+  suite.expect(prodigyHotRetainedHandoffSetPhase(admitted, ProdigyHotRetainedHandoffPhase::successorAdmitted, 499) &&
+                   prodigyUpsertHotRetainedHandoff(reloaded, admitted) &&
+                   prodigyHotRetainedHandoffSuccessorAdmittedInValidatedJournal(reloaded, handoff.operationUUID),
+      "hot_retained_admits_successor_only_after_all_readbacks");
+
+  DeploymentPlan retainedPlan = {};
+  retainedPlan.config.applicationID = 3;
+  retainedPlan.config.versionID = admitted.successorDeploymentID & ((uint64_t(1) << 48) - 1);
+  retainedPlan.config.type = ApplicationType::stateful;
+  retainedPlan.config.containerBlobSHA256 = admitted.successorArtifactSHA256;
+  retainedPlan.config.containerBlobBytes = admitted.successorArtifactBytes;
+  retainedPlan.isStateful = true;
+  retainedPlan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  String retainedPlanBytes, retainedPlanSHA256;
+  const bool retainedPlanEncoded = BitseryEngine::serialize(retainedPlanBytes, retainedPlan) &&
+      prodigyComputeSHA256Hex(retainedPlanBytes, retainedPlanSHA256);
+  auto planBound = admitted;
+  planBound.successorPlanSHA256 = retainedPlanSHA256;
+  planBound.receipt = {};
+  planBound.memberProofs.clear();
+  ProdigyContainerRetirementJournal planJournal;
+  const bool planPrepared = retainedPlanEncoded &&
+      prodigyHotRetainedHandoffSetPhase(planBound, ProdigyHotRetainedHandoffPhase::prepared, 600) &&
+      prodigyUpsertHotRetainedHandoff(planJournal, planBound);
+  auto prematurePlan = planJournal;
+  const bool planFenced = planPrepared &&
+      prodigyHotRetainedHandoffSetPhase(planBound, ProdigyHotRetainedHandoffPhase::writerFenced, 601) &&
+      prodigyUpsertHotRetainedHandoff(planJournal, planBound) &&
+      prodigyHotRetainedHandoffSetPhase(planBound, ProdigyHotRetainedHandoffPhase::sourceStopped, 602) &&
+      prodigyUpsertHotRetainedHandoff(planJournal, planBound);
+  if (planFenced) addHotRetainedProofs(planBound, false, false);
+  const bool planAdmitted = planFenced &&
+      prodigyHotRetainedHandoffSetPhase(planBound, ProdigyHotRetainedHandoffPhase::readbacksVerified, 603) &&
+      prodigyUpsertHotRetainedHandoff(planJournal, planBound) &&
+      prodigyHotRetainedHandoffSetPhase(planBound, ProdigyHotRetainedHandoffPhase::successorAdmitted, 604) &&
+      prodigyUpsertHotRetainedHandoff(planJournal, planBound);
+  auto changedRetainedPlan = retainedPlan;
+  ++changedRetainedPlan.config.memoryMB;
+  String changedRetainedPlanBytes;
+  BitseryEngine::serialize(changedRetainedPlanBytes, changedRetainedPlan);
+  suite.expect(planAdmitted &&
+      !prodigyHotRetainedSpinPlanAllowed(prematurePlan, admitted.successorDeploymentID, retainedPlanBytes) &&
+      prodigyHotRetainedSpinPlanAllowed(planJournal, admitted.successorDeploymentID, retainedPlanBytes) &&
+      !prodigyHotRetainedSpinPlanAllowed(planJournal, admitted.successorDeploymentID, changedRetainedPlanBytes) &&
+      prodigyHotRetainedSuccessorIdentityAllowed(planJournal, retainedPlan, planBound.members[0].machineUUID,
+          planBound.members[0].successorContainerUUID, planBound.members[0].successorFragment) &&
+      !prodigyHotRetainedSuccessorIdentityAllowed(planJournal, retainedPlan, planBound.members[0].machineUUID,
+          planBound.members[0].successorContainerUUID, uint8_t(planBound.members[0].successorFragment + 1)),
+      "hot_retained_spin_admits_only_the_exact_sealed_successor_plan_after_v7");
+
+  suite.expect(!prodigyUpsertHotRetainedHandoff(reloaded, stopped),
+      "hot_retained_stale_phase_rollback_rejects");
+  suite.expect(!prodigyHotRetainedRuntimeConflicts(reloaded, machine.uuid, launch) &&
+      prodigyHotRetainedRuntimeConflicts(reloaded, machine.uuid, unrelated) &&
+      prodigyHotRetainedRuntimeConflicts(reloaded, machine.uuid, unboundSuccessor) &&
+      prodigyHotRetainedFragmentReservations(reloaded, machine.uuid).test(held.successorFragment),
+      "hot_retained_admission_accepts_only_the_exact_runtime_and_does_not_release_the_fragment");
+
+  auto terminal = admitted;
+  const bool terminalRecorded = prodigyHotRetainedHandoffSetPhase(terminal, ProdigyHotRetainedHandoffPhase::terminal, 500) &&
+      prodigyUpsertHotRetainedHandoff(reloaded, terminal);
+  ProdigyContainerRetirementJournal merged;
+  suite.expect(terminalRecorded && !prodigyUpsertHotRetainedHandoff(preparedJournal, terminal) &&
+      !prodigyMergeContainerRetirementJournal(preparedJournal, reloaded, merged) &&
+      !prodigyMergeContainerRetirementJournal(preparedJournal, {}, merged) &&
+      !prodigyHotRetainedHandoffWriterFencedInValidatedJournal(preparedJournal, handoff.operationUUID) &&
+      prodigyHotRetainedFragmentReservations(preparedJournal, machine.uuid).test(held.successorFragment),
+      "hot_retained_v7_prepared_reservation_cannot_cancel_by_terminal_jump_or_journal_deletion");
+  reserved = prodigyHotRetainedFragmentReservations(reloaded, machine.uuid);
+  suite.expect(terminalRecorded && !reserved.test(held.successorFragment) &&
+      prodigyHotRetainedSuccessorUUIDReserved(reloaded, held.successorContainerUUID) &&
+      machine.claimContainerFragment(held.successorFragment, {}, 0, 0, 0, reserved) &&
+      !machine.claimContainerFragment(held.successorFragment, {}, 0, 0, 0, reserved),
+      "hot_retained_terminal_releases_the_fragment_to_physical_inventory_but_retains_uuid_history");
+  suite.expect(prodigyUpsertHotRetainedHandoff(reloaded, competing) &&
+      !prodigyUpsertHotRetainedHandoff(reloaded, reusedUUID),
+      "hot_retained_next_operation_can_reuse_only_a_released_fragment");
+}
+
 int main(void)
 {
   TestSuite suite;
+  if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "worker-transition-binding") == 0)
+  {
+    suite.expect(ProdigyBinaryVersion >= ProdigyWorkerBundleTransitionBindingMinimumVersion,
+                 "worker_transition_binding_requires_capable_test_binary");
+    testWorkerBundleTransitionPersistentBinding(suite);
+    std::printf("WORKER_TRANSITION_BINDING binary=%llu failed_assertions=%d\n",
+                (unsigned long long)ProdigyBinaryVersion, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "hot-retained-journal") == 0)
+  {
+    testHotRetainedJournal(suite);
+    testHotReservationController(suite);
+    testHotRetainedTerminalReconciliation(suite);
+    std::printf("HOT_RETAINED_JOURNAL_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "hot-retained-terminal") == 0)
+  {
+    testHotRetainedTerminalReconciliation(suite);
+    std::printf("HOT_RETAINED_TERMINAL_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (std::getenv("PRODIGY_TEST_PERSISTENT_UPDATE_BUNDLE_MEASUREMENT") != nullptr)
   {
     return runPersistentUpdateBundleSnapshotMeasurement(suite, std::getenv("PRODIGY_TEST_RUNTIME_BUNDLE"));
@@ -1737,10 +3073,14 @@ int main(void)
   }
   testPersistentStateCrashDurabilityFixture(suite);
 #endif
+  testWorkerBundleTransitionPersistentBinding(suite);
   testMasterAuthorityRuntimeStateRecoveryCodec(suite);
   testMasterAuthorityRuntimeCousinRouteCodec(suite);
   testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(suite);
   testClearPersistentSecretStringSkipsBorrowedViews(suite);
+  testHotRetainedJournal(suite);
+  testHotReservationController(suite);
+  testHotRetainedTerminalReconciliation(suite);
   testPersistentMapDirectionalSerialization(suite);
   testFailedDeploymentRecordCompatibilityAndRoundtrip(suite);
   testPersistentBrainSnapshotLargeMetricSampleRoundtrip(suite);
@@ -3980,6 +5320,11 @@ int main(void)
     suite.expect(store.loadConsumedBootstrapBundleSupersessionReceipt(consumedReceipt, &failure) == false &&
                      failure.equals("record not found"_ctv),
                  "load_consumed_bootstrap_supersession_receipt_missing");
+    ProdigyPersistentLegacyControllerBootstrapConsumptionWitness legacyWitness = {};
+    failure.clear();
+    suite.expect(!store.loadLegacyControllerBootstrapConsumptionWitness(legacyWitness, &failure) &&
+                     failure.equals("record not found"_ctv),
+                 "load_legacy_bootstrap_consumption_witness_missing");
 
     consumedReceipt.operationID = 0x9011;
     consumedReceipt.clusterUUID = storedSnapshot.brainConfig.clusterUUID;
@@ -4002,6 +5347,18 @@ int main(void)
                      loadedConsumedReceipt.successorBundleSHA256.equals(consumedReceipt.successorBundleSHA256) &&
                      loadedConsumedReceipt.localContainerCheckpointSHA256.equals(consumedReceipt.localContainerCheckpointSHA256),
                  "load_consumed_bootstrap_supersession_receipt_roundtrip");
+    failure.clear();
+    suite.expect(!store.loadLegacyControllerBootstrapConsumptionWitness(legacyWitness, &failure) &&
+                     failure.equals("record not found"_ctv),
+                 "legacy_bootstrap_cannot_reinterpret_unversioned_consumed_receipt");
+    legacyWitness = prodigyLegacyControllerBootstrapConsumptionWitness(consumedReceipt);
+    suite.expect(store.saveLegacyControllerBootstrapConsumptionWitness(legacyWitness, &failure),
+                 "save_legacy_bootstrap_consumption_witness");
+    ProdigyPersistentLegacyControllerBootstrapConsumptionWitness loadedLegacyWitness = {};
+    suite.expect(store.loadLegacyControllerBootstrapConsumptionWitness(loadedLegacyWitness, &failure) &&
+                     prodigyLegacyControllerBootstrapConsumptionWitnessMatches(
+                         loadedLegacyWitness, consumedReceipt),
+                 "load_legacy_bootstrap_consumption_witness_roundtrip");
     consumedReceipt.operationID = 0x9012;
     consumedReceipt.successorBundleSHA256.assign(replacementConsumedReceiptSuccessorDigest);
     suite.expect(store.saveConsumedBootstrapBundleSupersessionReceipt(consumedReceipt, &failure),
@@ -4011,6 +5368,16 @@ int main(void)
                      loadedConsumedReceipt.operationID == consumedReceipt.operationID &&
                      loadedConsumedReceipt.successorBundleSHA256.equals(consumedReceipt.successorBundleSHA256),
                  "load_latest_consumed_bootstrap_supersession_receipt");
+    suite.expect(!prodigyLegacyControllerBootstrapConsumptionWitnessMatches(
+                     loadedLegacyWitness, loadedConsumedReceipt),
+                 "legacy_bootstrap_consumption_witness_rejects_changed_receipt_identity");
+    legacyWitness = prodigyLegacyControllerBootstrapConsumptionWitness(consumedReceipt);
+    suite.expect(store.saveLegacyControllerBootstrapConsumptionWitness(legacyWitness, &failure) &&
+                     store.loadLegacyControllerBootstrapConsumptionWitness(
+                         loadedLegacyWitness, &failure) &&
+                     prodigyLegacyControllerBootstrapConsumptionWitnessMatches(
+                         loadedLegacyWitness, loadedConsumedReceipt),
+                 "replace_legacy_bootstrap_consumption_witness_with_exact_identity");
 
 
     bool saveBoot = store.saveBootState(storedBootState, &failure);
@@ -4026,6 +5393,85 @@ int main(void)
       basics_log("detail save_snapshot: %s\n", failure.c_str());
     }
     suite.expect(saveSnapshot, "save_snapshot");
+
+    String authorityRecordsDigest = {};
+    failure.clear();
+    suite.expect(store.brainSnapshotAuthorityRecordsSHA256(authorityRecordsDigest, &failure) &&
+                     prodigySHA256HexIsCanonical(authorityRecordsDigest),
+                 "brain_snapshot_authority_records_digest_is_canonical");
+    String repeatedAuthorityRecordsDigest = {};
+    failure.clear();
+    suite.expect(store.brainSnapshotAuthorityRecordsSHA256(repeatedAuthorityRecordsDigest, &failure) &&
+                     repeatedAuthorityRecordsDigest.equals(authorityRecordsDigest),
+                 "brain_snapshot_authority_records_digest_is_stable");
+
+    ProdigyLegacyControllerBootstrapCheckpoint legacyAuthorityV1 = {};
+    legacyAuthorityV1.protocolVersion = 1;
+    legacyAuthorityV1.sourceSnapshotSHA256.assign(authorityRecordsDigest);
+    ProdigyLegacyControllerBootstrapCheckpoint legacyAuthorityV2 = legacyAuthorityV1;
+    legacyAuthorityV2.protocolVersion = 2;
+    ProdigyLegacyControllerBootstrapCheckpoint legacyAuthorityV3 = legacyAuthorityV2;
+    legacyAuthorityV3.protocolVersion = ProdigyLegacyControllerBootstrapCheckpoint::version;
+    legacyAuthorityV3.sourceAuthorityRecordsSHA256.assign(repeatedAuthorityRecordsDigest);
+    suite.expect(prodigyLegacyControllerBootstrapSourceAuthoritySHA256(legacyAuthorityV1) ==
+                     legacyAuthorityV1.sourceSnapshotSHA256 &&
+                     prodigyLegacyControllerBootstrapSourceAuthoritySHA256(legacyAuthorityV2) ==
+                     legacyAuthorityV2.sourceSnapshotSHA256 &&
+                     prodigyLegacyControllerBootstrapSourceAuthoritySHA256(legacyAuthorityV3) ==
+                     legacyAuthorityV3.sourceAuthorityRecordsSHA256,
+                 "legacy_bootstrap_authority_digest_selects_snapshot_for_v1_v2_and_raw_records_for_v3");
+
+    char authorityScratch[] = "/tmp/nametag-prodigy-persistent-authority-records-XXXXXX";
+    char *authorityDirectory = mkdtemp(authorityScratch);
+    suite.expect(authorityDirectory != nullptr, "create_authority_records_digest_fixture");
+    if (authorityDirectory != nullptr)
+    {
+      String authorityPath = {};
+      authorityPath.assign(authorityDirectory);
+      ProdigyPersistentStateStore authorityStore(authorityPath);
+      String authorityFailure = {};
+      String firstDigest = {};
+      suite.expect(authorityStore.saveBrainSnapshot(storedSnapshot, &authorityFailure) &&
+                       authorityStore.brainSnapshotAuthorityRecordsSHA256(firstDigest, &authorityFailure),
+                   "save_authority_records_digest_fixture");
+      ProdigyPersistentBrainSnapshot changedAuthoritySnapshot = storedSnapshot;
+      changedAuthoritySnapshot.metricSamples[0].value += 1.0f;
+      String changedDigest = {};
+      suite.expect(authorityStore.saveBrainSnapshot(changedAuthoritySnapshot, &authorityFailure) &&
+                       authorityStore.brainSnapshotAuthorityRecordsSHA256(changedDigest, &authorityFailure) &&
+                       changedDigest != firstDigest,
+                   "brain_snapshot_authority_records_digest_changes_with_exact_public_record");
+
+      ProdigyPersistentStoredBrainSnapshot authorityStored = {};
+      String authorityRawPublic = {};
+      String authorityRawSecret = {};
+      String authoritySecretsPath = {};
+      authorityStore.close();
+      resolveProdigyPersistentSecretsDBPath(authorityPath, authoritySecretsPath);
+      suite.expect(readRawTidesDBRecord(authorityPath, "brain"_ctv, "snapshot"_ctv,
+                                        authorityRawPublic, &authorityFailure) &&
+                       BitseryEngine::deserializeSafe(authorityRawPublic, authorityStored),
+                   "read_authority_records_digest_fixture");
+      String authoritySecretKey = {};
+      prodigyBuildPersistentSecretRecordKey("snapshot", authorityStored.secretVersion, authoritySecretKey);
+      suite.expect(authorityStored.secretVersion != 0 &&
+                       readRawTidesDBRecord(authoritySecretsPath, "brain"_ctv, authoritySecretKey,
+                                            authorityRawSecret, &authorityFailure),
+                   "read_authority_records_digest_secret_sidecar");
+      bool malformedRejected = writeRawTidesDBRecord(
+          authoritySecretsPath, "brain"_ctv, authoritySecretKey, "malformed"_ctv, &authorityFailure);
+      {
+        ProdigyPersistentStateStore malformedStore(authorityPath);
+        malformedRejected = malformedRejected &&
+            !malformedStore.brainSnapshotAuthorityRecordsSHA256(changedDigest, &authorityFailure);
+      }
+      malformedRejected = malformedRejected &&
+          writeRawTidesDBRecord(authoritySecretsPath, "brain"_ctv, authoritySecretKey,
+                                authorityRawSecret, &authorityFailure);
+      suite.expect(malformedRejected,
+                   "brain_snapshot_authority_records_digest_rejects_malformed_referenced_sidecar");
+      suite.expect(cleanupPersistentStateRoots(authorityPath), "cleanup_authority_records_digest_fixture");
+    }
 
     bool saveLocalBrainState = store.saveLocalBrainState(storedLocalBrainState, &failure);
     if (!saveLocalBrainState)
@@ -4558,6 +6004,7 @@ int main(void)
     ProdigyPersistentStateStore store(dbPath);
 
     ProdigyPersistentConsumedBootstrapBundleSupersessionReceipt loadedConsumedReceipt = {};
+    ProdigyPersistentLegacyControllerBootstrapConsumptionWitness loadedLegacyWitness = {};
 
     bool reopenConsumedReceipt = store.loadConsumedBootstrapBundleSupersessionReceipt(loadedConsumedReceipt, &failure);
     suite.expect(reopenConsumedReceipt, "reopen_consumed_bootstrap_supersession_receipt");
@@ -4569,6 +6016,11 @@ int main(void)
                      loadedConsumedReceipt.successorBundleSHA256.equals(replacementConsumedReceiptSuccessorDigest) &&
                      loadedConsumedReceipt.localContainerCheckpointSHA256.equals("3333333333333333333333333333333333333333333333333333333333"_ctv),
                  "reopen_consumed_bootstrap_supersession_receipt_roundtrip");
+    suite.expect(store.loadLegacyControllerBootstrapConsumptionWitness(
+                     loadedLegacyWitness, &failure) &&
+                     prodigyLegacyControllerBootstrapConsumptionWitnessMatches(
+                         loadedLegacyWitness, loadedConsumedReceipt),
+                 "reopen_legacy_bootstrap_consumption_witness_roundtrip");
 
     ProdigyPersistentBootState loadedBootState = {};
     ProdigyPersistentBrainSnapshot loadedSnapshot = {};

@@ -51,6 +51,7 @@
 #include <prodigy/machine.hardware.h>
 #include <prodigy/system.container.policy.h>
 #include <prodigy/wire.h>
+#include <prodigy/container.retirement.h>
 #include <prodigy/child.process.signal.h>
 #include <prodigy/command.capture.h>
 
@@ -58,6 +59,8 @@
 #include <prodigy/neuron/container.memory.limit.h>
 #include <prodigy/neuron/container.storage.layout.h>
 #include <prodigy/neuron/container.storage.ownership.h>
+#include <prodigy/neuron/hot.readback.exec.h>
+#include <prodigy/neuron/hot.readback.receipt.h>
 #include <switchboard/overlay.route.h>
 #include <switchboard/kernel/structs.h>
 #include <switchboard/whitehole.route.h>
@@ -1785,6 +1788,119 @@ static bool prodigyDeriveContainerHostIDs(const ContainerPlan& plan, uint32_t& u
 
 class Container : public UnixStream, public WaitableProcess {
 public:
+  static bool observeHotSource(const Container *container, const ProdigyHotRetainedHandoff& handoff,
+                               ProdigyHotRetainedHandoffMember& member, String *failureReport = nullptr,
+                               const String& storageRoot = "/containers/storage"_ctv)
+  {
+    auto fail = [&](const char *message) { if (failureReport) failureReport->assign(message); return false; };
+    if (container == nullptr || handoff.protocolVersion != ProdigyHotRetainedHandoff::version || handoff.members.size() != 3 ||
+        container->plan.config.applicationID != 3 || container->plan.uuid != member.sourceContainerUUID ||
+        container->plan.config.deploymentID() != handoff.sourceDeploymentID || container->pid <= 0 ||
+        member.sourceContainerUUID == 0 || member.machineUUID == 0)
+      return fail("Hot source identity does not match the handoff");
+    struct stat storage = {};
+    String canonical;
+    canonical.snprintf<"{}/{itoa}"_ctv>(storageRoot, member.sourceContainerUUID);
+    if (container->storageUsesLoopFilesystem || container->storagePayloadPath.size() == 0 ||
+        !container->storagePayloadPath.equals(container->storageRootPath) || !container->storagePayloadPath.equals(canonical) ||
+        lstat(canonical.c_str(), &storage) != 0 ||
+        !S_ISDIR(storage.st_mode) || !storage.st_dev || !storage.st_ino)
+      return fail("Hot source direct storage identity does not match the handoff");
+    if (!container->waitidPending || container->pendingDestroy || container->killedOnPurpose ||
+        container->executionHostID != storage.st_uid || storage.st_uid != storage.st_gid)
+      return fail("Hot source is not the live canonical direct-storage owner");
+    String proc, process;
+    proc.snprintf<"/proc/{itoa}/stat"_ctv>(uint64_t(container->pid));
+    Filesystem::openReadAtClose(-1, proc, process);
+    const char *cursor = process.size() ? strrchr(process.c_str(), ')') : nullptr;
+    if (!cursor) return fail("Hot source process record is unavailable");
+    ++cursor;
+    for (uint32_t field = 3; field < 22; ++field) {
+      while (*cursor == ' ') ++cursor;
+      while (*cursor && *cursor != ' ') ++cursor;
+      if (!*cursor) return fail("Hot source process record is truncated");
+    }
+    while (*cursor == ' ') ++cursor;
+    char *end = nullptr;
+    errno = 0;
+    const auto ticks = strtoull(cursor, &end, 10);
+    if (errno || end == cursor || *end != ' ' || ticks == 0)
+      return fail("Hot source process incarnation changed");
+    String boot;
+    Filesystem::openReadAtClose(-1, "/proc/sys/kernel/random/boot_id"_ctv, boot);
+    if (boot.size() != 37 || boot.data()[36] != '\n') return fail("Hot source boot identity is unavailable");
+    member.sourceBootID.assign(boot.data(), 36);
+    member.sourcePID = uint64_t(container->pid);
+    member.sourceStartTicks = ticks;
+    member.sourceDevice = uint64_t(storage.st_dev);
+    member.sourceInode = uint64_t(storage.st_ino);
+    member.sourceUID = storage.st_uid;
+    member.sourceGID = storage.st_gid;
+    return true;
+  }
+
+  static bool hotSourceMatches(const Container *container, const ProdigyHotRetainedHandoff& handoff,
+                               const ProdigyHotRetainedHandoffMember& member, String *failureReport = nullptr,
+                               const String& storageRoot = "/containers/storage"_ctv)
+  {
+    auto observed = member;
+    if (!observeHotSource(container, handoff, observed, failureReport, storageRoot)) return false;
+    if (observed.sameIdentity(member)) return true;
+    if (failureReport) failureReport->assign("Hot source process or storage identity changed"_ctv);
+    return false;
+  }
+
+  static bool hotSourceStopped(const ProdigyHotRetainedHandoffMember& member, String *failureReport = nullptr,
+                               const String& storageRoot = "/containers/storage"_ctv)
+  {
+    auto fail = [&](const char *message) { if (failureReport) failureReport->assign(message); return false; };
+    if (member.sourceContainerUUID == 0 || member.sourcePID == 0 || member.sourceDevice == 0 || member.sourceInode == 0) return fail("Hot stopped source identity is incomplete");
+    String proc, source; proc.snprintf<"/proc/{itoa}"_ctv>(member.sourcePID); source.snprintf<"{}/{itoa}"_ctv>(storageRoot, member.sourceContainerUUID);
+    struct stat identity = {};
+    if (lstat(proc.c_str(), &identity) == 0 || errno != ENOENT) return fail("Hot source process remains present");
+    if (lstat(source.c_str(), &identity) != 0 || !S_ISDIR(identity.st_mode) || uint64_t(identity.st_dev) != member.sourceDevice ||
+        uint64_t(identity.st_ino) != member.sourceInode || uint32_t(identity.st_uid) != member.sourceUID || uint32_t(identity.st_gid) != member.sourceGID)
+      return fail("Hot stopped source storage identity changed");
+    String group;
+    group.snprintf<"/sys/fs/cgroup/containers.slice/{itoa}.slice/cgroup.events"_ctv>(member.sourceContainerUUID);
+    if (lstat(group.c_str(), &identity) == 0) {
+      String events;
+      Filesystem::openReadAtClose(-1, group, events);
+      if (std::string_view(events.c_str(), events.size()).find("populated 0\n") == std::string_view::npos)
+        return fail("Hot source cgroup is still populated");
+    } else if (errno != ENOENT) return fail("Hot source cgroup is unavailable");
+    return true;
+  }
+
+  // A missing /proc entry alone is not an exit receipt: PID reuse, a Neuron
+  // restart, or a lost child waiter would otherwise let a new writer inherit a
+  // sealed source marker.  The live lifecycle owner must have reaped the exact
+  // process that the immutable handoff recorded before the controller can
+  // advance from writer-fenced to source-stopped.
+  static bool hotSourceLifecycleStopped(const Container *container,
+                                        const ProdigyHotRetainedHandoffMember& member,
+                                        String *failureReport = nullptr,
+                                        const String& storageRoot = "/containers/storage"_ctv)
+  {
+    auto fail = [&](const char *message) { if (failureReport) failureReport->assign(message); return false; };
+    if (container == nullptr || !hotSourceLifecycleExitObserved(container->pid, container->killedOnPurpose,
+        container->waitidPending, container->infop, member, failureReport))
+      return false;
+    return hotSourceStopped(member, failureReport, storageRoot);
+  }
+
+  static bool hotSourceLifecycleExitObserved(pid_t pid, bool killedOnPurpose, bool waitidPending,
+                                             const siginfo_t& infop,
+                                             const ProdigyHotRetainedHandoffMember& member,
+                                             String *failureReport = nullptr)
+  {
+    auto fail = [&](const char *message) { if (failureReport) failureReport->assign(message); return false; };
+    if (!killedOnPurpose || waitidPending || pid <= 0 || uint64_t(pid) != member.sourcePID ||
+        infop.si_pid != pid || (infop.si_code != CLD_EXITED && infop.si_code != CLD_KILLED &&
+         infop.si_code != CLD_DUMPED))
+      return fail("Hot source has no exact observed lifecycle exit");
+    return true;
+  }
 
   // SocketBase is virtual through UnixSocket, so Container as the most-derived
   // owner must initialize the control-stream socket family for reconnect.
@@ -1822,6 +1938,7 @@ public:
   NetkitPair netdevs;
   pid_t pid = -1;
   int pidfd = -1;
+  uint64_t switchboardRuntimeIncarnation = 0;
   uint16_t lcores[256] = {};
   int cgroup = -1;
   Vector<int> isolatedChildCgroups;
@@ -1829,6 +1946,17 @@ public:
   uint32_t executionHostID = 0;
   bool killedOnPurpose = false;
   bool pendingKillAckToBrain = false;
+  // Replacement-only retirement is a separate lifecycle from killContainer:
+  // it never arms the forced-stop timer.  Both observations are bound to the
+  // current container object and are therefore discarded on relaunch.
+  uint64_t replacementTCPSuccessorDeploymentID = 0;
+  uint64_t replacementTCPWaiterDeploymentID = 0;
+  bool replacementTCPDrainPublished = false;
+  bool replacementTCPStopIssued = false;
+  bool app6GracefulDrainCapable = false;
+  bool app6GracefulDrainObserved = false;
+  bool pendingDrainedReplacementAck = false;
+  uint64_t pendingDrainedReplacementSuccessorID = 0;
   bool pendingDestroy = false;
   bool restartAfterClose = false;
   TimeoutPacket *restartTimer = nullptr;
@@ -3281,6 +3409,21 @@ public:
     enableKillSwitch();
   }
 
+  void stopDrainedReplacement(void)
+  {
+    if (killedOnPurpose || replacementTCPStopIssued)
+    {
+      return;
+    }
+
+    // A capable App6 has promised to exit only after its accepted TCP work is
+    // quiescent.  Do not turn that promise into the ordinary forced-stop path.
+    Message::construct(wBuffer, ContainerTopic::app6GracefulDrain, uint8_t(1), uint8_t(2));
+    Ring::queueSend(this);
+    killedOnPurpose = true;
+    replacementTCPStopIssued = true;
+  }
+
   void disableKillSwitch(void)
   {
     if (killSwitch)
@@ -4549,6 +4692,576 @@ public:
     container->fd = -1;
     container->isPair = false;
   }
+
+private:
+
+public:
+  static bool hotSourceMatches(const Container *container, const ProdigyHotRetainedHandoff& handoff,
+                               const ProdigyHotRetainedHandoffMember& member, String *failureReport = nullptr)
+  {
+    return Container::hotSourceMatches(container, handoff, member, failureReport);
+  }
+
+  static bool hotSourceStopped(const ProdigyHotRetainedHandoffMember& member, String *failureReport = nullptr,
+                               const String& storageRoot = "/containers/storage"_ctv)
+  {
+    return Container::hotSourceStopped(member, failureReport, storageRoot);
+  }
+
+  static bool hotSourceLifecycleStopped(const Container *container,
+                                        const ProdigyHotRetainedHandoffMember& member,
+                                        String *failureReport = nullptr,
+                                        const String& storageRoot = "/containers/storage"_ctv)
+  {
+    return Container::hotSourceLifecycleStopped(container, member, failureReport, storageRoot);
+  }
+
+  static bool hotSourceLifecycleExitObserved(pid_t pid, bool killedOnPurpose, bool waitidPending,
+                                             const siginfo_t& infop,
+                                             const ProdigyHotRetainedHandoffMember& member,
+                                             String *failureReport = nullptr)
+  {
+    return Container::hotSourceLifecycleExitObserved(pid, killedOnPurpose, waitidPending, infop, member, failureReport);
+  }
+
+  static String hotSourceFenceOwner(uint128_t sourceUUID, const String& handoffRoot)
+  {
+    String owner;
+    owner.snprintf<"{}/hot-source-{itoa}"_ctv>(handoffRoot, sourceUUID);
+    return owner;
+  }
+
+  static bool hotSourceFenceContents(const ProdigyHotRetainedHandoff& handoff,
+      const ProdigyHotRetainedHandoffMember& member, String& contents)
+  {
+    if (handoff.receipt.phase < ProdigyHotRetainedHandoffPhase::writerFenced ||
+        !std::any_of(handoff.members.begin(), handoff.members.end(), [&](const auto& current) { return current.sameIdentity(member); })) return false;
+    String scope;
+    if (!prodigyComputeHotRetainedHandoffScopeSHA256(handoff, scope)) return false;
+    contents.snprintf<"version=1\nhandoffSHA256={}\nsourceUUID={itoa}\n"_ctv>(scope, member.sourceContainerUUID);
+    return true;
+  }
+
+  static bool hotSourceFenceMatches(const ProdigyHotRetainedHandoff& handoff,
+      const ProdigyHotRetainedHandoffMember& member, const String& handoffRoot = "/containers/.storage-handoffs"_ctv)
+  {
+    String expected;
+    if (!hotSourceFenceContents(handoff, member, expected)) return false;
+    auto owner = hotSourceFenceOwner(member.sourceContainerUUID, handoffRoot);
+    int ownerFD = open(owner.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (ownerFD < 0) return false;
+    struct stat directory = {}, file = {};
+    int fd = -1;
+    if (fstat(ownerFD, &directory) == 0 && directory.st_uid == 0 && !(directory.st_mode & 0077))
+      fd = openat(ownerFD, "fence.txt", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    close(ownerFD);
+    if (fd < 0) return false;
+    char bytes[512];
+    const bool safe = fstat(fd, &file) == 0 && S_ISREG(file.st_mode) && file.st_uid == 0 &&
+        !(file.st_mode & 0022) && file.st_size == off_t(expected.size()) && expected.size() < sizeof(bytes);
+    const ssize_t count = safe ? pread(fd, bytes, expected.size(), 0) : -1;
+    close(fd);
+    return count == ssize_t(expected.size()) && !memcmp(bytes, expected.data(), expected.size());
+  }
+
+  // This receipt is written only by the local waitid owner after it has
+  // observed the exact process exit.  Keeping it beside the restart fence
+  // makes a Neuron crash after waitid recoverable without letting /proc
+  // absence stand in for a lifecycle observation.
+  static bool hotSourceStoppedReceiptContents(const ProdigyHotRetainedHandoff& handoff,
+      const ProdigyHotRetainedHandoffMember& member, const siginfo_t& infop, String& contents)
+  {
+    if (!hotSourceLifecycleExitObserved(pid_t(member.sourcePID), true, false, infop, member)) return false;
+    String scope;
+    if (!prodigyComputeHotRetainedHandoffScopeSHA256(handoff, scope)) return false;
+    contents.snprintf<"version=1\nhandoffSHA256={}\nsourceUUID={itoa}\nsourcePID={itoa}\nsiCode={itoa}\nsiStatus={itoa}\n"_ctv>(
+        scope, member.sourceContainerUUID, member.sourcePID, uint64_t(infop.si_code), uint64_t(infop.si_status));
+    return true;
+  }
+
+  static bool hotSourceStoppedReceiptMatches(const ProdigyHotRetainedHandoff& handoff,
+      const ProdigyHotRetainedHandoffMember& member, String *failureReport = nullptr,
+      const String& handoffRoot = "/containers/.storage-handoffs"_ctv)
+  {
+    auto fail = [&](const char *message) { if (failureReport) failureReport->assign(message); return false; };
+    String scope;
+    if (!prodigyComputeHotRetainedHandoffScopeSHA256(handoff, scope)) return fail("Hot stopped receipt scope cannot be computed");
+    String prefix;
+    prefix.snprintf<"version=1\nhandoffSHA256={}\nsourceUUID={itoa}\nsourcePID={itoa}\nsiCode="_ctv>(
+        scope, member.sourceContainerUUID, member.sourcePID);
+    auto owner = hotSourceFenceOwner(member.sourceContainerUUID, handoffRoot);
+    const int ownerFD = open(owner.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (ownerFD < 0) return fail("Hot stopped receipt owner is unavailable");
+    struct stat directory = {}, file = {};
+    const bool privateOwner = fstat(ownerFD, &directory) == 0 && directory.st_uid == 0 && directory.st_gid == 0 &&
+        !(directory.st_mode & 0077);
+    const int fd = privateOwner ? openat(ownerFD, "stopped.txt", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
+    close(ownerFD);
+    char bytes[512] = {};
+    const bool safe = fd >= 0 && fstat(fd, &file) == 0 && S_ISREG(file.st_mode) && file.st_uid == 0 && file.st_gid == 0 &&
+        !(file.st_mode & 0077) && file.st_size > 0 && file.st_size < off_t(sizeof(bytes));
+    const ssize_t count = safe ? pread(fd, bytes, size_t(file.st_size), 0) : -1;
+    if (fd >= 0) close(fd);
+    if (!safe || count != file.st_size || size_t(count) <= prefix.size() ||
+        memcmp(bytes, prefix.data(), prefix.size()) != 0) return fail("Hot stopped receipt is unsafe or mismatched");
+    unsigned long long code = 0, status = 0;
+    const char *tail = bytes + prefix.size();
+    if (std::sscanf(tail, "%llu\nsiStatus=%llu\n", &code, &status) != 2 ||
+        code > INT_MAX || status > INT_MAX) return fail("Hot stopped receipt exit fields are malformed");
+    String expected;
+    expected.snprintf<"{}{itoa}\nsiStatus={itoa}\n"_ctv>(prefix, code, status);
+    siginfo_t infop = {};
+    infop.si_pid = pid_t(member.sourcePID); infop.si_code = int(code); infop.si_status = int(status);
+    return size_t(count) == expected.size() && !memcmp(bytes, expected.data(), expected.size()) &&
+        hotSourceLifecycleExitObserved(pid_t(member.sourcePID), true, false, infop, member, failureReport);
+  }
+
+  static bool writeHotSourceStoppedReceipt(const ProdigyHotRetainedHandoff& handoff,
+      const ProdigyHotRetainedHandoffMember& member, const siginfo_t& infop, String *failureReport = nullptr,
+      const String& handoffRoot = "/containers/.storage-handoffs"_ctv)
+  {
+    auto fail = [&](const char *message) { if (failureReport) failureReport->assign(message); return false; };
+    String contents;
+    if (!hotSourceStoppedReceiptContents(handoff, member, infop, contents) ||
+        !hotSourceFenceMatches(handoff, member, handoffRoot)) return fail("Hot stopped receipt does not bind a sealed source");
+    auto owner = hotSourceFenceOwner(member.sourceContainerUUID, handoffRoot);
+    const int ownerFD = open(owner.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat directory = {};
+    if (ownerFD < 0 || fstat(ownerFD, &directory) != 0 || directory.st_uid != 0 || directory.st_gid != 0 ||
+        directory.st_mode & 0077 || flock(ownerFD, LOCK_EX) != 0) {
+      if (ownerFD >= 0) close(ownerFD);
+      return fail("Hot stopped receipt owner is not private");
+    }
+    int current = openat(ownerFD, "stopped.txt", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (current >= 0) {
+      char bytes[512] = {};
+      struct stat file = {};
+      const bool exact = fstat(current, &file) == 0 && S_ISREG(file.st_mode) && file.st_uid == 0 && file.st_gid == 0 &&
+          !(file.st_mode & 0077) && file.st_size == off_t(contents.size()) &&
+          pread(current, bytes, contents.size(), 0) == ssize_t(contents.size()) && !memcmp(bytes, contents.data(), contents.size());
+      const bool durable = exact && fsync(ownerFD) == 0;
+      close(current); close(ownerFD);
+      return durable || fail("Hot stopped receipt conflicts with the sealed source or is not durable");
+    }
+    if (errno != ENOENT) { close(ownerFD); return fail("Hot stopped receipt cannot be inspected"); }
+    constexpr const char *temporary = ".stopped.txt.next";
+    (void)unlinkat(ownerFD, temporary, 0);
+    const int next = openat(ownerFD, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    const bool written = next >= 0 && write(next, contents.data(), contents.size()) == ssize_t(contents.size()) && fsync(next) == 0;
+    const bool closed = next >= 0 && close(next) == 0;
+    const bool durable = written && closed && renameat2(ownerFD, temporary, ownerFD, "stopped.txt", RENAME_NOREPLACE) == 0 && fsync(ownerFD) == 0;
+    close(ownerFD);
+    return durable || fail("Hot stopped receipt cannot be atomically persisted");
+  }
+
+  // The operation's durable, root-owned marker has one atomic creator. A
+  // legacy crash-truncated marker can only be completed when it is an exact
+  // prefix of this operation and the recorded source is independently stopped.
+  // Missing or conflicting evidence keeps the predecessor restart-fenced.
+  static bool writeHotSourceFence(const ProdigyHotRetainedHandoff& handoff,
+      const ProdigyHotRetainedHandoffMember& member, String *failureReport,
+      const String& handoffRoot = "/containers/.storage-handoffs"_ctv,
+      const String& storageRoot = "/containers/storage"_ctv)
+  {
+    auto fail = [&](const char *message) { if (failureReport) failureReport->assign(message); return false; };
+    String fieldBytes;
+    if (handoff.receipt.phase != ProdigyHotRetainedHandoffPhase::writerFenced ||
+        !hotSourceFenceContents(handoff, member, fieldBytes) || fieldBytes.empty() || fieldBytes.size() >= 512)
+      return fail("invalid Hot source fence scope");
+    if (!ensureDirectoryTree(prodigyFilesystemPathFromString(handoffRoot), failureReport)) return false;
+    String owner = hotSourceFenceOwner(member.sourceContainerUUID, handoffRoot);
+    const bool ownerCreated = mkdir(owner.c_str(), 0700) == 0;
+    if (!ownerCreated && errno != EEXIST) return fail("Hot source fence directory cannot be created");
+    int ownerFD = open(owner.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat directory = {};
+    if (ownerFD < 0 || fstat(ownerFD, &directory) != 0 || directory.st_uid != 0 ||
+        directory.st_gid != 0 || directory.st_mode & 0077 || flock(ownerFD, LOCK_EX) != 0) {
+      if (ownerFD >= 0) close(ownerFD);
+      return fail("Hot source fence directory is not private");
+    }
+    const std::string_view expected(reinterpret_cast<const char *>(fieldBytes.data()), fieldBytes.size());
+    const size_t firstLine = expected.find('\n');
+    const size_t secondLine = firstLine == std::string_view::npos ? firstLine : expected.find('\n', firstLine + 1);
+    if (secondLine == std::string_view::npos) {
+      close(ownerFD);
+      return fail("Hot source fence scope receipt is malformed");
+    }
+    const size_t scopeBoundPrefixBytes = secondLine + 1;
+
+    auto inspect = [&](const char *name, bool& exact, bool& strictPrefix, bool& empty,
+                       bool& exists, size_t& observedBytes) {
+      exact = strictPrefix = empty = exists = false;
+      observedBytes = 0;
+      int fd = openat(ownerFD, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+      if (fd < 0) return errno == ENOENT;
+      exists = true;
+      struct stat file = {};
+      char bytes[512];
+      const bool safe = fstat(fd, &file) == 0 && S_ISREG(file.st_mode) && file.st_uid == 0 &&
+          file.st_gid == 0 && !(file.st_mode & 0077) && file.st_size >= 0 &&
+          file.st_size <= off_t(fieldBytes.size());
+      const ssize_t count = safe ? pread(fd, bytes, size_t(file.st_size), 0) : -1;
+      close(fd);
+      if (!safe || count != file.st_size) return false;
+      observedBytes = size_t(count);
+      empty = count == 0;
+      exact = size_t(count) == fieldBytes.size() && !memcmp(bytes, fieldBytes.data(), fieldBytes.size());
+      strictPrefix = count > 0 && size_t(count) < fieldBytes.size() &&
+          !memcmp(bytes, fieldBytes.data(), size_t(count));
+      return true;
+    };
+
+    bool exact = false, strictPrefix = false, empty = false, markerExists = false;
+    size_t markerBytes = 0;
+    if (!inspect("fence.txt", exact, strictPrefix, empty, markerExists, markerBytes)) {
+      close(ownerFD);
+      return fail("Hot source fence marker is unsafe or unreadable");
+    }
+    bool publish = false, replace = false;
+    if (exact) {
+      publish = false;
+    } else if (strictPrefix && markerBytes >= scopeBoundPrefixBytes) {
+      if (!hotSourceStopped(member, failureReport, storageRoot)) {
+        close(ownerFD);
+        return false;
+      }
+      publish = replace = true;
+    } else if (!markerExists && ownerCreated) {
+      publish = true;
+    } else {
+      close(ownerFD);
+      return fail("Hot source fence marker conflicts with the operation or is missing");
+    }
+
+    constexpr const char *temporary = ".fence.txt.next";
+    if (publish) {
+      bool temporaryExact = false, temporaryPrefix = false, temporaryEmpty = false, temporaryExists = false;
+      size_t temporaryBytes = 0;
+      if (!inspect(temporary, temporaryExact, temporaryPrefix, temporaryEmpty, temporaryExists, temporaryBytes) ||
+          (temporaryExists && !temporaryExact && !temporaryPrefix && !temporaryEmpty)) {
+        close(ownerFD);
+        return fail("Hot source fence temporary marker conflicts with the operation");
+      }
+      if (temporaryExists && unlinkat(ownerFD, temporary, 0) != 0) {
+        close(ownerFD);
+        return fail("Hot source fence temporary marker cannot be recovered");
+      }
+      int fd = openat(ownerFD, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+      bool written = fd >= 0;
+      uint64_t offset = 0;
+      while (written && offset < fieldBytes.size()) {
+        const ssize_t count = write(fd, fieldBytes.data() + offset, fieldBytes.size() - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) written = false;
+        else offset += uint64_t(count);
+      }
+      written = written && fsync(fd) == 0;
+      if (fd >= 0 && close(fd) != 0) written = false;
+      if (!written) {
+        close(ownerFD);
+        return fail("Hot source fence temporary marker cannot be synchronized");
+      }
+      bool currentExact = false, currentPrefix = false, currentEmpty = false, currentExists = false;
+      size_t currentBytes = 0;
+      if (!inspect("fence.txt", currentExact, currentPrefix, currentEmpty, currentExists, currentBytes) ||
+          (replace && (!currentPrefix || currentBytes < scopeBoundPrefixBytes)) || (!replace && currentExists) ||
+          renameat2(ownerFD, temporary, ownerFD, "fence.txt", replace ? 0 : RENAME_NOREPLACE) != 0) {
+        close(ownerFD);
+        return fail("Hot source fence marker changed before atomic publication");
+      }
+      if (!inspect("fence.txt", exact, strictPrefix, empty, markerExists, markerBytes) || !exact) {
+        close(ownerFD);
+        return fail("Hot source fence atomic publication cannot be verified");
+      }
+    }
+
+    bool durable = exact && fsync(ownerFD) == 0;
+    close(ownerFD);
+    String parentPath = handoffRoot;
+    int parentFD = open(parentPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    durable = durable && parentFD >= 0 && fsync(parentFD) == 0;
+    if (parentFD >= 0) close(parentFD);
+    const auto storageOwner = prodigyFilesystemPathFromString(handoffRoot).parent_path();
+    const int storageOwnerFD = open(storageOwner.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    durable = durable && storageOwnerFD >= 0 && fsync(storageOwnerFD) == 0;
+    if (storageOwnerFD >= 0) close(storageOwnerFD);
+    return durable || fail("Hot source fence marker conflicts with the operation or cannot be synchronized");
+  }
+
+  static bool sealHotSourceStop(Container *container, const ProdigyHotRetainedHandoff& handoff,
+      const ProdigyHotRetainedHandoffMember& member, String *failureReport = nullptr)
+  {
+    if (thisNeuron == nullptr || thisNeuron->uuid != member.machineUUID ||
+        !hotSourceMatches(container, handoff, member, failureReport) ||
+        !writeHotSourceFence(handoff, member, failureReport)) return false;
+    container->deleteStorageOnCleanUp = false;
+    return true;
+  }
+
+  static bool hotRetainedStagedImportValid(const ProdigyHotRetainedHandoffMember& member,
+      const ContainerPlan& successor, const String& source, const struct stat& sourceIdentity,
+      const String& importOwner, const String& staged, struct stat& targetIdentity,
+      String* failure = nullptr)
+  {
+    auto fail = [&](const char *message) { if (failure) failure->assign(message); return false; };
+    String ownerPath = importOwner, stagedPath = staged, sourcePath = source;
+    uint32_t userID = 0, executionID = 0;
+    struct stat ownerIdentity = {};
+    if (!prodigyDeriveContainerHostIDs(successor, userID, executionID) || executionID == 0 ||
+        lstat(ownerPath.c_str(), &ownerIdentity) != 0 || !S_ISDIR(ownerIdentity.st_mode) ||
+        ownerIdentity.st_uid != 0 || (ownerIdentity.st_mode & 0077) != 0 ||
+        lstat(stagedPath.c_str(), &targetIdentity) != 0 || !S_ISDIR(targetIdentity.st_mode) ||
+        targetIdentity.st_uid != executionID || targetIdentity.st_gid != executionID ||
+        (targetIdentity.st_dev == sourceIdentity.st_dev && targetIdentity.st_ino == sourceIdentity.st_ino))
+      return fail("Hot staged import owner or payload identity is invalid");
+
+    const auto payloadRoot = prodigyFilesystemPathFromString(staged);
+    std::vector<std::filesystem::path> entries = {payloadRoot};
+    std::error_code error;
+    for (std::filesystem::recursive_directory_iterator it(payloadRoot, error), end;
+         it != end && !error; it.increment(error)) {
+      if (it.depth() > 32 || entries.size() >= 100'000)
+        return fail("Hot staged import exceeds its bounded tree contract");
+      entries.push_back(it->path());
+    }
+    if (error) return fail("Hot staged import cannot be enumerated");
+    uint64_t files = 0, logicalBytes = 0;
+    for (const auto& entry : entries) {
+      struct stat metadata = {};
+      if (lstat(entry.c_str(), &metadata) != 0 ||
+          (!S_ISREG(metadata.st_mode) && !S_ISDIR(metadata.st_mode)) ||
+          (metadata.st_mode & 07000) != 0 || metadata.st_dev != targetIdentity.st_dev ||
+          metadata.st_uid != executionID || metadata.st_gid != executionID)
+        return fail("Hot staged import contains an unsupported entry or owner");
+      if (S_ISREG(metadata.st_mode)) {
+        ++files;
+        if (uint64_t(metadata.st_size) > UINT64_MAX - logicalBytes)
+          return fail("Hot staged import byte count overflows");
+        logicalBytes += uint64_t(metadata.st_size);
+      }
+    }
+
+    String expected;
+    expected.snprintf<"sourceUUID={itoa}\nsuccessorUUID={itoa}\nsourcePID={itoa}\nsourceDevice={itoa}\nsourceInode={itoa}\nsourceUID={itoa}\nsourceGID={itoa}\ntargetUID={itoa}\nfiles={itoa}\nlogicalBytes={itoa}\nterminationCode=0\nterminationStatus=0\nmethod=reflink-always\nsourceRetained=true\nlogicalReadback=pending\n"_ctv>(
+        member.sourceContainerUUID, member.successorContainerUUID, member.sourcePID,
+        uint64_t(sourceIdentity.st_dev), uint64_t(sourceIdentity.st_ino),
+        uint64_t(sourceIdentity.st_uid), uint64_t(sourceIdentity.st_gid), uint64_t(executionID),
+        files, logicalBytes);
+    String capturePath;
+    capturePath.snprintf<"{}/capture.txt"_ctv>(importOwner);
+    int fd = open(capturePath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat captureIdentity = {};
+    if (fd < 0) return fail("Hot staged import capture is unavailable");
+    const bool safe = fstat(fd, &captureIdentity) == 0 && S_ISREG(captureIdentity.st_mode) &&
+        captureIdentity.st_uid == 0 && (captureIdentity.st_mode & 0022) == 0 &&
+        captureIdentity.st_size == off_t(expected.size());
+    std::vector<char> bytes(expected.size());
+    const ssize_t count = safe ? read(fd, bytes.data(), bytes.size()) : -1;
+    close(fd);
+    if (!safe || count != ssize_t(bytes.size()) ||
+        memcmp(bytes.data(), expected.data(), expected.size()) != 0)
+      return fail("Hot staged import capture does not match the exact payload");
+    struct stat observedSource = {};
+    return (lstat(sourcePath.c_str(), &observedSource) == 0 &&
+        observedSource.st_dev == sourceIdentity.st_dev &&
+        observedSource.st_ino == sourceIdentity.st_ino &&
+        observedSource.st_uid == sourceIdentity.st_uid &&
+        observedSource.st_gid == sourceIdentity.st_gid) ||
+        fail("Hot source changed while validating the staged import");
+  }
+
+  // Resolve the one readback-proven payload for an admitted member. The
+  // source fence and stopped receipt remain authoritative even after a
+  // successful publication moves the payload to its canonical storage path.
+  static bool hotRetainedSuccessorImport(const ProdigyHotRetainedHandoff& handoff,
+      const ContainerPlan& plan, uint128_t machineUUID, String& payload,
+      bool& alreadyPublished, String* failure = nullptr,
+      const String& handoffRoot = "/containers/.storage-handoffs"_ctv,
+      const String& storageRoot = "/containers/storage"_ctv)
+  {
+    auto fail = [&](const char *message) { if (failure) failure->assign(message); return false; };
+    payload.clear();
+    alreadyPublished = false;
+    if (!prodigyHotRetainedHandoffValid(handoff) ||
+        handoff.receipt.phase < ProdigyHotRetainedHandoffPhase::successorAdmitted ||
+        plan.config.applicationID != 3 || plan.config.type != ApplicationType::stateful ||
+        !plan.isStateful || plan.config.storageMB == 0 || plan.config.isolatedChildMemoryMB != 0 ||
+        plan.config.deploymentID() != handoff.successorDeploymentID ||
+        plan.config.containerBlobSHA256 != handoff.successorArtifactSHA256 ||
+        plan.config.containerBlobBytes != handoff.successorArtifactBytes)
+      return fail("Hot successor launch is not bound to an admitted handoff and exact artifact");
+    const auto member = std::find_if(handoff.members.begin(), handoff.members.end(), [&](const auto& candidate) {
+      return candidate.successorContainerUUID == plan.uuid && candidate.machineUUID == machineUUID &&
+          candidate.successorFragment == plan.fragment;
+    });
+    if (member == handoff.members.end()) return fail("Hot successor launch is not the reserved member");
+    const auto proof = std::find_if(handoff.memberProofs.begin(), handoff.memberProofs.end(), [&](const auto& candidate) {
+      return candidate.sourceContainerUUID == member->sourceContainerUUID;
+    });
+    if (proof == handoff.memberProofs.end()) return fail("Hot successor has no exact source and target readback proof");
+    uint32_t userID = 0, executionID = 0;
+    if (!prodigyDeriveContainerHostIDs(plan, userID, executionID) ||
+        executionID != proof->successorUID || proof->successorUID != proof->successorGID ||
+        !hotSourceFenceMatches(handoff, *member, handoffRoot) ||
+        !hotSourceStoppedReceiptMatches(handoff, *member, failure, handoffRoot) ||
+        !hotSourceStopped(*member, failure, storageRoot))
+      return fail("Hot predecessor is not durably stopped for this successor");
+    String source, owner, importOwner, staged, canonical;
+    source.snprintf<"{}/{itoa}"_ctv>(storageRoot, member->sourceContainerUUID);
+    owner = hotSourceFenceOwner(member->sourceContainerUUID, handoffRoot);
+    importOwner.snprintf<"{}/import/{itoa}-{itoa}"_ctv>(owner, member->sourceContainerUUID, member->successorContainerUUID);
+    staged.snprintf<"{}/payload"_ctv>(importOwner);
+    canonical.snprintf<"{}/{itoa}"_ctv>(storageRoot, member->successorContainerUUID);
+    struct stat sourceIdentity = {}, stagedIdentity = {}, canonicalIdentity = {}, targetIdentity = {};
+    if (lstat(source.c_str(), &sourceIdentity) != 0 || !S_ISDIR(sourceIdentity.st_mode) ||
+        uint64_t(sourceIdentity.st_dev) != member->sourceDevice ||
+        uint64_t(sourceIdentity.st_ino) != member->sourceInode ||
+        uint64_t(sourceIdentity.st_uid) != member->sourceUID ||
+        uint64_t(sourceIdentity.st_gid) != member->sourceGID)
+      return fail("Hot retained source storage identity changed before import");
+    const bool stagedExists = lstat(staged.c_str(), &stagedIdentity) == 0;
+    if (!stagedExists && errno != ENOENT) return fail("Hot staged payload cannot be inspected");
+    const bool canonicalExists = lstat(canonical.c_str(), &canonicalIdentity) == 0;
+    if (!canonicalExists && errno != ENOENT) return fail("Hot successor storage cannot be inspected");
+    if (canonicalExists && uint64_t(canonicalIdentity.st_dev) == proof->successorDevice &&
+        uint64_t(canonicalIdentity.st_ino) == proof->successorInode) {
+      if (stagedExists) return fail("Hot successor has both staged and published storage owners");
+      payload = canonical;
+      alreadyPublished = true;
+    } else if (stagedExists) {
+      payload = staged;
+    } else {
+      return fail("Hot exact readback payload is missing");
+    }
+    if (!hotRetainedStagedImportValid(*member, plan, source, sourceIdentity,
+          importOwner, payload, targetIdentity, failure) ||
+        uint64_t(targetIdentity.st_dev) != proof->successorDevice ||
+        uint64_t(targetIdentity.st_ino) != proof->successorInode ||
+        uint32_t(targetIdentity.st_uid) != proof->successorUID ||
+        uint32_t(targetIdentity.st_gid) != proof->successorGID)
+      return fail("Hot staged import no longer matches its readback proof");
+    return true;
+  }
+
+  // Own the exact future import payload under the retained-storage owner.
+  // HSE only opens disposable reflinks of the stopped source and that payload.
+  static bool stageHotRetainedReadback(const ProdigyHotRetainedHandoff& handoff,
+      const ProdigyHotRetainedHandoffMember& member, const ApplicationConfig& config,
+      ProdigyHotRetainedHandoffMemberProof& proof, String* failure = nullptr)
+  {
+    auto fail = [&](const char *message) { if (failure) failure->assign(message); return false; };
+    proof = {};
+    if (handoff.receipt.phase != ProdigyHotRetainedHandoffPhase::sourceStopped ||
+        config.deploymentID() != handoff.successorDeploymentID || config.type != ApplicationType::stateful ||
+        config.containerBlobSHA256 != handoff.successorArtifactSHA256 || config.containerBlobBytes != handoff.successorArtifactBytes ||
+        !hotSourceFenceMatches(handoff, member) || !hotSourceStopped(member, failure))
+      return fail("Hot source is not stopped and bound to the exact successor readback");
+
+    String source, artifact = ContainerStore::pathForContainerImage(handoff.successorDeploymentID);
+    source.snprintf<"/containers/storage/{itoa}"_ctv>(member.sourceContainerUUID);
+    struct stat sourceIdentity = {};
+    if (!verifyCompressedContainerBlob(artifact, handoff.successorArtifactSHA256, handoff.successorArtifactBytes, failure) ||
+        lstat(source.c_str(), &sourceIdentity) != 0) return false;
+
+    String owner = hotSourceFenceOwner(member.sourceContainerUUID, "/containers/.storage-handoffs"_ctv);
+    String attempts;
+    attempts.snprintf<"{}/readback.XXXXXX"_ctv>(owner);
+    if (!mkdtemp(const_cast<char*>(attempts.c_str()))) return fail("Hot private readback owner is unavailable");
+    struct Cleanup {
+      String path;
+      ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(prodigyFilesystemPathFromString(path), ignored); }
+    } cleanup {attempts};
+
+    Container reader;
+    reader.plan.uuid = member.successorContainerUUID;
+    reader.plan.config = config;
+    // A non-published artifact gets a private UID, network namespace, and
+    // storage clone. The future deployment still owns its real launch IDs.
+    reader.plan.fragment = member.successorFragment;
+    if (!prodigyDeriveContainerHostIDs(reader.plan, reader.userID, reader.executionHostID))
+      return fail("Hot readback execution identity is invalid");
+    reader.name.assign(attempts.c_str() + strlen("/containers/"));
+    reader.name.append("/image"_ctv);
+    if (!materializeContainerArtifact(&reader, artifact, failure, true)) return false;
+    struct RemoveMaterializedArtifact {
+      Container& reader;
+      ~RemoveMaterializedArtifact() { (void)ContainerManager::deleteContainerArtifactTree(reader.artifactRootPath); }
+    } removeArtifact {reader};
+    if (!reader.executePath.equals("/root/hot.database"_ctv))
+      return fail("Hot successor artifact does not use the readback executable");
+
+    String stageRoot, importOwner, staged;
+    stageRoot.snprintf<"{}/import"_ctv>(owner);
+    importOwner.snprintf<"{}/{itoa}-{itoa}"_ctv>(stageRoot, member.sourceContainerUUID, member.successorContainerUUID);
+    staged.snprintf<"{}/{itoa}-{itoa}/payload"_ctv>(stageRoot, member.sourceContainerUUID, member.successorContainerUUID);
+    struct stat targetIdentity = {};
+    if (lstat(staged.c_str(), &targetIdentity) != 0) {
+      if (errno != ENOENT) return false;
+      struct stat partial = {}, capture = {};
+      String capturePath;
+      capturePath.snprintf<"{}/capture.txt"_ctv>(importOwner);
+      if (lstat(importOwner.c_str(), &partial) == 0) {
+        if (!S_ISDIR(partial.st_mode) || partial.st_uid != 0 || (partial.st_mode & 0077) != 0 ||
+            lstat(capturePath.c_str(), &capture) == 0 || errno != ENOENT)
+          return fail("Hot interrupted staged import cannot be recovered automatically");
+        std::error_code removeError;
+        std::filesystem::remove_all(prodigyFilesystemPathFromString(importOwner), removeError);
+        if (removeError) return fail("Hot interrupted staged import cannot be cleared for retry");
+      } else if (errno != ENOENT) return fail("Hot staged import owner cannot be inspected");
+      if (!stageQuiescedStorageCopy(member.sourceContainerUUID, pid_t(member.sourcePID),
+              0, 0, reader.plan, source, sourceIdentity, staged, failure, stageRoot) ||
+          lstat(staged.c_str(), &targetIdentity) != 0) return false;
+    }
+    if (!hotRetainedStagedImportValid(member, reader.plan, source, sourceIdentity,
+          importOwner, staged, targetIdentity, failure)) return false;
+
+    String sourceAttempt, targetAttempt, sourceClone, targetClone;
+    sourceAttempt.snprintf<"{}/source"_ctv>(attempts);
+    targetAttempt.snprintf<"{}/successor"_ctv>(attempts);
+    if (!stageQuiescedStorageCopy(member.sourceContainerUUID, pid_t(member.sourcePID), 0, 0,
+          reader.plan, source, sourceIdentity, sourceClone, failure, sourceAttempt) ||
+        !stageQuiescedStorageCopy(member.sourceContainerUUID, pid_t(member.sourcePID), 0, 0,
+          reader.plan, staged, targetIdentity, targetClone, failure, targetAttempt)) return false;
+
+    String sourceText, successorText;
+    HotRetainedStoreReadback sourceReadback, successorReadback;
+    if (!HotRetainedStoreReadbackExecutor::run(reader.rootfsPath, sourceClone, reader.executionHostID,
+          reader.executionHostID, sourceText, sourceReadback, failure) ||
+        !HotRetainedStoreReadbackExecutor::run(reader.rootfsPath, targetClone, reader.executionHostID,
+          reader.executionHostID, successorText, successorReadback, failure)) return false;
+    struct stat observed = {};
+    if (!hotSourceStopped(member, failure) || lstat(staged.c_str(), &observed) != 0 ||
+        observed.st_dev != targetIdentity.st_dev || observed.st_ino != targetIdentity.st_ino)
+      return fail("Hot stopped source or staged import changed during readback");
+
+    String scope;
+    if (!prodigyComputeHotRetainedHandoffScopeSHA256(handoff, scope)) return false;
+    proof.sourceContainerUUID = member.sourceContainerUUID;
+    proof.sourceDataSHA256 = std::move(sourceReadback.dataSHA256);
+    proof.sourceReplaySHA256 = std::move(sourceReadback.replaySHA256);
+    proof.successorDataSHA256 = std::move(successorReadback.dataSHA256);
+    proof.successorReplaySHA256 = std::move(successorReadback.replaySHA256);
+    proof.successorDevice = uint64_t(targetIdentity.st_dev);
+    proof.successorInode = uint64_t(targetIdentity.st_ino);
+    proof.successorUID = uint32_t(targetIdentity.st_uid);
+    proof.successorGID = uint32_t(targetIdentity.st_gid);
+    if (!prodigyComputeHotRetainedHandoffMemberProofSHA256(scope, proof, proof.proofSHA256) ||
+        !prodigyHotRetainedHandoffMemberProofValid(proof))
+      return fail("Hot successor data or replay differs from the stopped source");
+    return true;
+  }
+
+  static bool hotSourceRestartFenced(const ContainerPlan& plan,
+      const String& handoffRoot = "/containers/.storage-handoffs"_ctv)
+  {
+    if (plan.config.applicationID != 3 || plan.uuid == 0) return false;
+    String owner = hotSourceFenceOwner(plan.uuid, handoffRoot);
+    struct stat identity = {};
+    // The durable owner may contain a partial or unreadable marker after an
+    // interruption. Only an absent owner permits the source to start again.
+    return lstat(owner.c_str(), &identity) == 0 || errno != ENOENT;
+  }
+
 
 private:
 
@@ -14584,6 +15297,11 @@ public:
       }
       return false;
     }
+    if (hotSourceRestartFenced(container->plan))
+    {
+      if (failureReport) failureReport->assign("Hot source restart remains durably fenced"_ctv);
+      return false;
+    }
     container->networkCleanupComplete = false;
     container->networkCleanupPending = false;
     container->networkDeviceObserveOnly = false;
@@ -15652,8 +16370,9 @@ public:
 
   // Coroutine arguments must own every value used after suspension. Callers
   // commonly supply a handler-local or temporary metric policy.
-  static void spinContainer(ContainerPlan plan, uint128_t replaceContainerUUID, NeuronContainerMetricPolicy metricPolicy,
-                            RetainedContainerStorageSource retainedSource = {})
+  static void spinContainerWithHotHandoff(ContainerPlan plan, uint128_t replaceContainerUUID,
+                            NeuronContainerMetricPolicy metricPolicy, RetainedContainerStorageSource retainedSource,
+                            ProdigyHotRetainedHandoff hotHandoff)
   {
 #if PRODIGY_DEBUG
     PRODIGY_DEBUG_LOG("executeWork spinContainer deploymentID=%llu containerUUID=%llu replaceUUID=%llu lifecycle=construct-or-updateInPlace\n",
@@ -15798,6 +16517,22 @@ public:
     // Verify the intended artifact before stopping any predecessor. A missing
     // or rejected successor must never retire the application's data owner.
     String stagedLegacyPayload;
+    String stagedHotPayload;
+    bool hotAlreadyPublished = false;
+    if (hotHandoff.operationUUID) {
+      String failure;
+      if (!thisNeuron || replaceContainerUUID || retainedSource.sourceContainerUUID ||
+          !prodigyHotRetainedHandoffValid(hotHandoff) || hotHandoff.members.size() != 3 ||
+          thisNeuron->containers.contains(hotHandoff.members[0].sourceContainerUUID) ||
+          thisNeuron->containers.contains(hotHandoff.members[1].sourceContainerUUID) ||
+          thisNeuron->containers.contains(hotHandoff.members[2].sourceContainerUUID) ||
+          !hotRetainedSuccessorImport(hotHandoff, plan, thisNeuron->uuid,
+              stagedHotPayload, hotAlreadyPublished, &failure)) {
+        reportSpinContainerFailure(plan, failure.empty()
+            ? String("Hot retained successor has another runtime owner"_ctv) : failure);
+        co_return;
+      }
+    }
     if (retainedSource.sourceContainerUUID != 0)
     {
       String source, failure;
@@ -16082,6 +16817,56 @@ public:
       }
     }
 
+    if (stagedHotPayload.size() > 0)
+    {
+      String payload, failure;
+      bool published = false;
+      if (!hotRetainedSuccessorImport(hotHandoff, plan, thisNeuron->uuid, payload, published, &failure) ||
+          payload != stagedHotPayload || published != hotAlreadyPublished ||
+          container->storageUsesLoopFilesystem ||
+          container->storagePayloadPath != container->storageRootPath)
+      {
+        container->deleteStorageOnCleanUp = false;
+        cleanupContainerAfterFailedCreate(container);
+        reportSpinContainerFailure(plan, failure.empty()
+            ? String("Hot staged import changed before publication"_ctv) : failure);
+        co_return;
+      }
+      if (!published)
+      {
+        std::error_code error;
+        const auto target = prodigyFilesystemPathFromString(container->storagePayloadPath);
+        if (!std::filesystem::is_empty(target, error) || error ||
+            rename(payload.c_str(), container->storagePayloadPath.c_str()) != 0)
+        {
+          container->deleteStorageOnCleanUp = false;
+          cleanupContainerAfterFailedCreate(container);
+          reportSpinContainerFailure(plan, "Hot staged storage publication failed; sealed source and readback capture retained"_ctv);
+          co_return;
+        }
+        container->deleteStorageOnCleanUp = false;
+        int parent = open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        const bool durable = parent >= 0 && fsync(parent) == 0;
+        if (parent >= 0) close(parent);
+        if (!durable || !hotRetainedSuccessorImport(hotHandoff, plan, thisNeuron->uuid,
+                payload, published, &failure) || !published || payload != container->storagePayloadPath)
+        {
+          cleanupContainerAfterFailedCreate(container);
+          reportSpinContainerFailure(plan, failure.empty()
+              ? String("Hot published storage did not retain its exact proof"_ctv) : failure);
+          co_return;
+        }
+      }
+      else if (payload != container->storagePayloadPath)
+      {
+        container->deleteStorageOnCleanUp = false;
+        cleanupContainerAfterFailedCreate(container);
+        reportSpinContainerFailure(plan, "Hot published storage path changed before process launch"_ctv);
+        co_return;
+      }
+      container->deleteStorageOnCleanUp = false;
+    }
+
     container->neuronScalingDimensionsMask = metricPolicy.scalingDimensionsMask;
     container->neuronMetricsCadenceMs = metricPolicy.metricsCadenceMs;
 
@@ -16109,10 +16894,20 @@ public:
     prodigyTraceContainerStage("neuron-process-started", deploymentID, plan.uuid);
     if (container->storageUsesLoopFilesystem)
       container->deleteStorageOnCleanUp = true; // ordinary lifecycle owns the launched backend
+    if (hotHandoff.operationUUID)
+      container->deleteStorageOnCleanUp = true;
     if (thisNeuron != nullptr)
     {
       thisNeuron->noteTaskAttemptRunning(plan);
     }
+  }
+
+  static void spinContainer(ContainerPlan plan, uint128_t replaceContainerUUID,
+                            NeuronContainerMetricPolicy metricPolicy,
+                            RetainedContainerStorageSource retainedSource = {})
+  {
+    spinContainerWithHotHandoff(std::move(plan), replaceContainerUUID, metricPolicy,
+        std::move(retainedSource), {});
   }
 
   static void killContainer(Container *container)
@@ -16147,6 +16942,11 @@ public:
       {
         failureReport->assign("cold restart container is unavailable"_ctv);
       }
+      return false;
+    }
+    if (hotSourceRestartFenced(container->plan))
+    {
+      if (failureReport) failureReport->assign("Hot source cold restart remains durably fenced"_ctv);
       return false;
     }
 
@@ -16284,6 +17084,10 @@ public:
 
   static bool restartContainer(Container *container)
   {
+    if (container == nullptr || hotSourceRestartFenced(container->plan))
+    {
+      return false;
+    }
     // Keep the active pairing snapshot in the restart payload. The old
     // process is gone, but the replacement needs those pairings to rejoin the
     // mesh and reach runtime readiness before it can signal healthy again.
@@ -16422,6 +17226,17 @@ public:
   static void releaseContainerFiles(Container *container, DestroyCause cause,
                                     const String& containersRoot = "/containers"_ctv)
   {
+    // A source-only Hot fence is stronger than a local lifecycle cause.  It
+    // survives reconstructed/retried destruction and retains the canonical
+    // direct store until the durable handoff owner records a terminal result.
+    String handoffRoot;
+    handoffRoot.snprintf<"{}/.storage-handoffs"_ctv>(containersRoot);
+    if (container != nullptr && hotSourceRestartFenced(container->plan, handoffRoot))
+    {
+      container->deleteStorageOnCleanUp = false;
+      teardownContainerStorage(container);
+      return;
+    }
     // A failed process releases its runtime resources. The retained artifact
     // identifies its storage during the next inventory, including rootfs-local
     // databases from older deployments. Only lifecycle retirement owns removal.

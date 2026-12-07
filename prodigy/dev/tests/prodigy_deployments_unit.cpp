@@ -7,6 +7,7 @@
 #include <prodigy/dns.providers.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/neuron/containers.h>
+#include "hot.retained.fixture.h"
 
 #include <cstdlib>
 #include <cstdio>
@@ -175,6 +176,13 @@ public:
   bool persistSucceeds = true;
   std::deque<PersistenceCompletion> pendingRuntimePersistence;
   std::function<void()> deferredPersistenceContinuation;
+  ProdigyContainerRetirementJournal allocationJournal = {};
+
+  bool containerAllocationJournal(ProdigyContainerRetirementJournal& journal) const override
+  {
+    journal = allocationJournal;
+    return true;
+  }
 
   bool deferPersistenceBackpressureContinuation(std::function<void()> continuation) override
   {
@@ -1504,6 +1512,36 @@ struct ProdigyDeploymentTargetTestAccess {
   {
     return deployment.constructOnMachine(machine, ApplicationLifetime::base, {}, {}, uuid);
   }
+  static ContainerView *constructRetained(
+      ApplicationDeployment& deployment, Machine *machine, uint128_t uuid, uint8_t fragment)
+  {
+    ContainerView *container = deployment.constructOnMachine(
+        machine, ApplicationLifetime::base, {}, {}, uuid, fragment);
+    if (container)
+    {
+      container->shardGroup = 0;
+      deployment.containersByShardGroup.insert(0, container);
+    }
+    return container;
+  }
+  static void cancelScheduledWork(ApplicationDeployment& deployment)
+  {
+    while (!deployment.toSchedule.empty())
+    {
+      deployment.cancelDeploymentWork(deployment.toSchedule.front());
+    }
+  }
+  static void destroyPlannedContainer(ApplicationDeployment& deployment, ContainerView *container)
+  {
+    if (container == nullptr || !deployment.containers.contains(container)) return;
+    deployment.releaseContainerPlacementCounts(container);
+    deployment.destructContainer(container, false);
+    deployment.containerDestroyed(container);
+  }
+  static bool hotRetainedTransitionQualified(const ApplicationDeployment& deployment)
+  {
+    return deployment.hotRetainedSuccessorTransitionQualified();
+  }
   static size_t deferredSpinCount(const ApplicationDeployment& deployment)
   {
     return deployment.deferredDurableContainerSpins.size();
@@ -2148,36 +2186,41 @@ static void testFreshStatefulFloor(TestSuite& suite)
     scaler.maxValue = maximum;
     deployment.plan.horizontalScalers.push_back(scaler);
   };
-  for (uint16_t app : {uint16_t(3), uint16_t(4)})
+  constexpr uint16_t genericApp = 999;
+  {
+    ApplicationDeployment fresh = {};
+    prepare(fresh, genericApp, 9, 9);
+    ProdigyDeploymentTargetTestAccess::calculate(fresh);
+    suite.expect(fresh.nShardGroups == 3 && fresh.nTargetBase == 9,
+                 "fresh_generic_stateful_floor_is_three_groups_before_scheduling");
+    for (uint32_t group = 0; group < 3; ++group)
+    {
+      ContainerView view = {};
+      view.isStateful = true;
+      view.shardGroup = group;
+      ContainerPlan generated = view.generatePlan(fresh.plan, fresh.nShardGroups);
+      suite.expect(generated.nShardGroups == 3 && generated.shardGroup == group,
+                   "fresh_generic_stateful_generated_plan_has_common_group_count");
+    }
+  }
+  for (uint16_t app : {MeshRegistry::Hot::applicationID, MeshRegistry::Cold::applicationID})
   {
     ApplicationDeployment fresh = {};
     prepare(fresh, app, 9, 9);
     ProdigyDeploymentTargetTestAccess::calculate(fresh);
-    suite.expect(fresh.nShardGroups == 3 && fresh.nTargetBase == 9,
-                 "fresh_kv_floor_is_three_groups_before_scheduling");
-    for (uint32_t group = 0; group < 3; ++group)
-    {
-      for (uint32_t replica = 0; replica < 3; ++replica)
-      {
-        ContainerView view = {};
-        view.isStateful = true;
-        view.shardGroup = group;
-        ContainerPlan generated = view.generatePlan(fresh.plan, fresh.nShardGroups);
-        suite.expect(generated.nShardGroups == 3 && generated.shardGroup == group,
-                     "fresh_kv_generated_plan_has_common_group_count");
-      }
-    }
+    suite.expect(fresh.nShardGroups == 1 && fresh.nTargetBase == 3,
+                 "nametag_hot_and_cold_stay_one_group_with_a_legacy_scaler_floor");
   }
   ApplicationDeployment capped = {};
-  prepare(capped, 3, 10, 9);
+  prepare(capped, genericApp, 10, 9);
   ProdigyDeploymentTargetTestAccess::calculate(capped);
   suite.expect(capped.nShardGroups == 3 && capped.nTargetBase == 9, "fresh_floor_respects_whole_group_maximum");
   ApplicationDeployment unlimited = {};
-  prepare(unlimited, 3, 10, 0);
+  prepare(unlimited, genericApp, 10, 0);
   ProdigyDeploymentTargetTestAccess::calculate(unlimited);
   suite.expect(unlimited.nShardGroups == 4 && unlimited.nTargetBase == 12, "fresh_floor_zero_maximum_is_unbounded");
   ApplicationDeployment unsharded = {};
-  prepare(unsharded, 3, 9, 9);
+  prepare(unsharded, genericApp, 9, 9);
   unsharded.plan.stateful.neverShard = true;
   ProdigyDeploymentTargetTestAccess::calculate(unsharded);
   suite.expect(unsharded.nShardGroups == 1 && unsharded.nTargetBase == 3, "fresh_never_shard_remains_one_group");
@@ -2201,12 +2244,12 @@ static void testFreshStatefulFloor(TestSuite& suite)
   ApplicationDeployment previous = {};
   previous.nShardGroups = 2;
   ApplicationDeployment successor = {};
-  prepare(successor, 3, 9, 9);
+  prepare(successor, genericApp, 9, 9);
   successor.previous = &previous;
   ProdigyDeploymentTargetTestAccess::calculate(successor);
   suite.expect(successor.nShardGroups == 2 && successor.nTargetBase == 6, "predecessor_topology_is_preserved");
   ApplicationDeployment recovered = {};
-  prepare(recovered, 3, 9, 9);
+  prepare(recovered, genericApp, 9, 9);
   Machine machine = {};
   ContainerView restored = {};
   restored.machine = &machine;
@@ -2219,27 +2262,27 @@ static void testFreshStatefulFloor(TestSuite& suite)
   suite.expect(recovered.nShardGroups == 2 && recovered.nTargetBase == 6, "recovered_inventory_topology_is_preserved");
   recovered.containers.erase(&restored);
   ApplicationDeployment queued = {};
-  prepare(queued, 3, 9, 9);
+  prepare(queued, genericApp, 9, 9);
   queued.toSchedule.push_back(nullptr);
   ProdigyDeploymentTargetTestAccess::calculate(queued);
   suite.expect(queued.nShardGroups == 1 && queued.nTargetBase == 3, "queued_work_blocks_genesis_floor");
   queued.toSchedule.clear();
   ApplicationDeployment waiting = {};
-  prepare(waiting, 3, 9, 9);
+  prepare(waiting, genericApp, 9, 9);
   waiting.waitingOnContainers.insert_or_assign(&restored, ContainerState::healthy);
   ProdigyDeploymentTargetTestAccess::calculate(waiting);
   suite.expect(waiting.nShardGroups == 1 && waiting.nTargetBase == 3, "waiting_work_blocks_genesis_floor");
   waiting.waitingOnContainers.clear();
   brain.desiredGroups = 2;
   ApplicationDeployment authoritative = {};
-  prepare(authoritative, 3, 9, 9);
+  prepare(authoritative, genericApp, 9, 9);
   ProdigyDeploymentTargetTestAccess::calculate(authoritative);
   suite.expect(authoritative.nShardGroups == 2 && authoritative.nTargetBase == 6, "authority_topology_is_preserved");
   brain.desiredGroups = 0;
   for (uint8_t mode = 0; mode < 4; ++mode)
   {
     ApplicationDeployment retained = {};
-    prepare(retained, 3, 9, 9);
+    prepare(retained, genericApp, 9, 9);
     if (mode == 0) retained.state = DeploymentState::running;
     if (mode == 1) retained.materializedStatefulRecoveryOwnsTransition = true;
     if (mode == 2) retained.hasRetainedStorageRecoverySource = true;
@@ -2313,6 +2356,126 @@ static void testRecoveredStatefulHeadShardTarget(TestSuite& suite)
     brain.deployments.erase(recovered.plan.config.deploymentID());
   }
 
+  thisBrain = savedBrain;
+}
+
+static void testCurrentNametagRecoveryRejectsGenericScaling(TestSuite& suite)
+{
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  brain.retirementActivation = true;
+  for (const uint64_t prefix : ProdigyNametagDatabaseClientPrefixes) {
+    DeploymentPlan plan = {};
+    const uint16_t app = ApplicationConfig::extractApplicationID(prefix);
+    const bool truth = app == MeshRegistry::Truth::applicationID;
+    plan.config.applicationID = app;
+    plan.config.type = ApplicationType::stateful; plan.config.versionID = 1;
+    plan.config.nLogicalCores = 2; plan.config.memoryMB = 512; plan.config.storageMB = 64;
+    plan.isStateful = true;
+    plan.stateful.writerMode = truth ? StatefulWriterMode::globalSingleWriter : StatefulWriterMode::allMasters;
+    plan.stateful.neverShard = app != MeshRegistry::Hot::applicationID && app != MeshRegistry::Cold::applicationID;
+    plan.stateful.clientPrefix = prefix;
+    plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
+    plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, truth ? 4 : 3);
+    plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, truth ? 3 : 4);
+    plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
+    suite.expect(prodigyNametagCurrentDatabasePlanValid(plan), "nametag_scaling_recovery_fixture_has_exact_database_plan");
+
+    Machine worker = {};
+    ContainerView groupOne = {};
+    groupOne.machine = &worker;
+    groupOne.isStateful = true; groupOne.shardGroup = 1;
+    groupOne.deploymentID = plan.config.deploymentID();
+    groupOne.state = ContainerState::healthy;
+    ApplicationDeployment recovered = {};
+    recovered.plan = plan;
+    recovered.containers.insert(&groupOne);
+    recovered.recoverAfterReboot();
+    suite.expect(recovered.state == DeploymentState::failed && recovered.toSchedule.empty(),
+        "current_nametag_database_recovery_refuses_a_retained_nonzero_shard_before_pairing_replay");
+    if (app == MeshRegistry::Hot::applicationID) {
+      ApplicationDeployment legacy = {};
+      legacy.plan = plan;
+      legacy.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+      legacy.nShardGroups = 2;
+      legacy.containers.insert(&groupOne);
+      legacy.recoverAfterReboot();
+      suite.expect(legacy.state == DeploymentState::failed && legacy.toSchedule.empty() &&
+          legacy.masterForShardGroup.empty(),
+          "legacy_hot_cannot_recover_two_groups_from_inventory_without_matching_durable_authority");
+      legacy.containers.erase(&groupOne);
+    }
+    recovered.containers.erase(&groupOne);
+
+    ApplicationDeployment inherited = {}, predecessor = {};
+    inherited.plan = predecessor.plan = plan;
+    inherited.previous = &predecessor; predecessor.nShardGroups = 2;
+    ProdigyDeploymentTargetTestAccess::calculate(inherited);
+    suite.expect(inherited.state == DeploymentState::failed && inherited.nShardGroups == 0,
+        "current_nametag_database_calculate_refuses_a_two_group_predecessor");
+    inherited.previous = nullptr;
+
+    ApplicationDeployment durable = {};
+    durable.plan = plan; brain.desiredGroups = 3;
+    durable.recoverAfterReboot();
+    suite.expect(durable.state == DeploymentState::failed && durable.nShardGroups == 0,
+        "current_nametag_database_calculate_refuses_an_unbound_three_group_authority");
+    brain.desiredGroups = 0;
+
+    ApplicationDeployment fresh = {};
+    fresh.plan = plan;
+    ProdigyDeploymentTargetTestAccess::calculate(fresh);
+    suite.expect(fresh.nShardGroups == 1 && fresh.nTargetBase == (truth ? 0u : 3u),
+        "current_nametag_keeps_one_group_and_truth_uses_the_global_member_projection");
+
+    fresh.requestDeferredStatefulShardGrowth();
+    fresh.requestDeferredStatefulTopologyTarget(4, 768, 96);
+    suite.expect(brain.deferredStatefulScaleIntentRuntimeState.empty(),
+        "nametag_database_live_generic_growth_and_resize_requests_never_persist");
+    for (bool resize : {false, true}) {
+      ProdigyDeferredStatefulScaleIntent intent = {};
+      intent.deploymentID = plan.config.deploymentID(); intent.applicationID = app;
+      intent.targetShardGroups = resize ? 1 : 2;
+      intent.targetLogicalCores = resize ? 4 : plan.config.nLogicalCores;
+      intent.targetMemoryMB = resize ? 768 : plan.config.memoryMB;
+      intent.targetStorageMB = resize ? 96 : plan.config.storageMB;
+      intent.updatedAtMs = 1;
+      brain.deferredStatefulScaleIntentRuntimeState.push_back(intent);
+      suite.expect(!fresh.restorePersistedDeferredStatefulScaleIntent() &&
+          !fresh.statefulDeferredScaleIntentPending(),
+          resize ? "nametag_database_recovery_refuses_a_one_group_vertical_resize" :
+                   "nametag_database_recovery_refuses_persisted_shard_growth");
+      fresh.deferredStatefulTargetShardGroups = intent.targetShardGroups;
+      fresh.deferredStatefulTargetLogicalCores = intent.targetLogicalCores;
+      fresh.deferredStatefulTargetMemoryMB = intent.targetMemoryMB;
+      fresh.deferredStatefulTargetStorageMB = intent.targetStorageMB;
+      suite.expect(!fresh.dispatchDeferredStatefulScaleIntent() &&
+          !fresh.statefulWorkerTopologyUpgradePending && fresh.nShardGroups == 1 &&
+          fresh.plan.config.nLogicalCores == plan.config.nLogicalCores &&
+          fresh.plan.config.memoryMB == plan.config.memoryMB && fresh.plan.config.storageMB == plan.config.storageMB &&
+          brain.deferredStatefulScaleIntentRuntimeState.size() == 1 && fresh.toSchedule.empty() &&
+          brain.statefulWorkerTopologyUpgradeRuntimeState.empty(),
+          "nametag_database_cannot_dispatch_a_stale_generic_growth_or_resize_intent");
+      brain.deferredStatefulScaleIntentRuntimeState.clear();
+      fresh.clearDeferredStatefulScaleIntent();
+    }
+  }
+
+  ApplicationDeployment generic = {};
+  seedCommonPlan(generic, true);
+  generic.nShardGroups = 1;
+  generic.requestDeferredStatefulShardGrowth();
+  generic.requestDeferredStatefulTopologyTarget(4, 768, 96);
+  ApplicationDeployment restoredGeneric = {};
+  restoredGeneric.plan = generic.plan; restoredGeneric.nShardGroups = 1;
+  suite.expect(restoredGeneric.restorePersistedDeferredStatefulScaleIntent() &&
+      restoredGeneric.deferredStatefulTargetShardGroups == 2 &&
+      restoredGeneric.dispatchDeferredStatefulScaleIntent() &&
+      restoredGeneric.statefulWorkerTopologyUpgradePendingForAnyShardGroup(),
+      "generic_stateful_database_control_restores_growth_and_arms_resize");
+  restoredGeneric.clearStatefulWorkerTopologyUpgradeOperation();
+  restoredGeneric.clearDeferredStatefulScaleIntent();
   thisBrain = savedBrain;
 }
 
@@ -4442,6 +4605,110 @@ static void testReplacementWaitLifetime(TestSuite& suite)
   predecessor.cgroup = -1;
 }
 
+static void testCurrentApp6PairingRecovery(TestSuite& suite)
+{
+  struct Event {
+    uint128_t secret;
+    bool active;
+    bool replay = false;
+    bool subscriberSide = false;
+    uint16_t peerApplicationID = 0;
+  };
+  struct Node final : MeshNode {
+    Vector<Event> *events = nullptr;
+    uint64_t currentClient = 0;
+    bool eligible = true;
+    uint64_t canonicalSingletonSubscriptionFor(uint64_t service) const override
+    {
+      return currentClient && MeshServices::prefixContainsShard(currentClient, service) ? currentClient : 0;
+    }
+    bool acceptsSubscriptionPairingFrom(const MeshNode *peer, uint64_t service) const override
+    {
+      return !canonicalSingletonSubscriptionFor(service) ||
+          (static_cast<const Node *>(peer)->eligible && service == MeshServices::constrainPrefixToGroup(currentClient, 0));
+    }
+    void advertisementPairing(uint128_t secret, uint128_t, uint64_t, uint16_t, bool active) override
+    { events->push_back({secret, active}); }
+    void subscriptionPairing(uint128_t secret, uint128_t, uint64_t, uint16_t, uint16_t peerApplicationID, bool active) override
+    { events->push_back({secret, active, false, true, peerApplicationID}); }
+    void replayAdvertisementPairing(uint128_t secret, uint128_t, uint64_t, uint16_t) override
+    { events->push_back({secret, true, true}); }
+    void replaySubscriptionPairing(uint128_t secret, uint128_t, uint64_t, uint16_t, uint16_t) override
+    { events->push_back({secret, true, true}); }
+  };
+
+  for (uint64_t prefix : ProdigyNametagDatabaseClientPrefixes) {
+    Vector<Event> events;
+    Mesh mesh;
+    Node subscriber, keeper, spare, legacy, wrongGroup;
+    subscriber.events = keeper.events = spare.events = legacy.events = wrongGroup.events = &events;
+    subscriber.currentClient = prefix; subscriber.meshAddress = 0x10;
+    subscriber.applicationID = MeshRegistry::Nametag::applicationID;
+    const auto service = MeshServices::constrainPrefixToGroup(prefix, 0);
+    const auto otherGroup = MeshServices::constrainPrefixToGroup(prefix, 1);
+    subscriber.subscriptions.emplace(prefix, Subscription(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any));
+    mesh.logSubscription(&subscriber, prefix, SubscriptionNature::any, true);
+    legacy.eligible = false;
+    uint128_t address = 0x20;
+    for (auto *node : {&keeper, &spare, &legacy, &wrongGroup}) {
+      const auto advertised = node == &wrongGroup ? otherGroup : service;
+      node->applicationID = ApplicationConfig::extractApplicationID(prefix);
+      node->meshAddress = address++; node->remainingSubscriberCapacity = 10;
+      node->advertisements.emplace(advertised, Advertisement(advertised, ContainerState::healthy, ContainerState::destroying, 200));
+      mesh.logAdvertisement(node, advertised, true);
+    }
+    const auto halves = [&](Node& advertiser, uint128_t secret, uint64_t pairedService, uint16_t port) {
+      mesh.logAdvertisementPairing(secret, &advertiser, AdvertisementPairing(secret, subscriber.meshAddress, pairedService), true);
+      mesh.logSubscriptionPairing(secret, &subscriber, SubscriptionPairing(secret, advertiser.meshAddress, pairedService, port));
+    };
+    halves(spare, 2, service, 200);
+    halves(keeper, 1, service, 200);
+    halves(legacy, 3, service, 200);
+    halves(keeper, 4, service, 201);
+    halves(wrongGroup, 5, otherGroup, 200);
+    mesh.logSubscriptionPairing(6, &subscriber, SubscriptionPairing(6, 0x90, service, 200));
+    halves(spare, 7, service, 200);
+    mesh.logSubscriptionPairing(7, &subscriber, SubscriptionPairing(7, spare.meshAddress, service, 201));
+    mesh.unifyPairingHalves();
+    suite.expect(mesh.pairingSecretFor(&keeper, &subscriber, service) == 1 &&
+        subscriber.subscribedTo.countEntriesFor(service) == 1 && subscriber.subscribedTo.countEntriesFor(otherGroup) == 0 &&
+        keeper.remainingSubscriberCapacity == 9 && spare.remainingSubscriberCapacity == 10 &&
+        legacy.remainingSubscriberCapacity == 10 && wrongGroup.remainingSubscriberCapacity == 10,
+        "app6_cold_recovery_keeps_one_compatible_secret_and_refunds_rejected_halves");
+    const auto firstActivation = std::find_if(events.begin(), events.end(), [](const auto& event) { return event.active; });
+    suite.expect(firstActivation != events.end() && std::distance(events.begin(), firstActivation) == 12 &&
+        std::all_of(firstActivation, events.end(), [](const auto& event) { return event.active && event.replay && event.secret == 1; }) &&
+        std::distance(firstActivation, events.end()) == 2,
+        "app6_cold_recovery_withdraws_duplicate_legacy_wrong_port_wrong_group_orphan_and_conflict_before_keeper_replay");
+    const auto peerApplicationID = ApplicationConfig::extractApplicationID(prefix);
+    suite.expect(std::count_if(events.begin(), firstActivation, [](const auto& event) { return event.subscriberSide; }) == 7 &&
+        std::all_of(events.begin(), firstActivation, [&](const auto& event) {
+          return !event.subscriberSide || event.peerApplicationID == peerApplicationID;
+        }),
+        "app6_cold_recovery_withdraws_every_client_grant_with_its_database_peer_application_id");
+    events.clear();
+    mesh.unifyPairingHalves();
+    suite.expect(events.empty() && mesh.pairingSecretFor(&keeper, &subscriber, service) == 1,
+        "app6_pairing_reconciliation_is_idempotent");
+    mesh.stopAdvertisement(service, &keeper, true);
+    suite.expect(mesh.pairingSecretFor(&spare, &subscriber, service) != 0 &&
+        subscriber.subscribedTo.countEntriesFor(service) == 1 && !events.empty() && !events.front().active,
+        "app6_live_replacement_withdraws_old_secret_before_selecting_one_compatible_advertiser");
+  }
+  Vector<Event> events;
+  Mesh remoteTruth;
+  Node app6;
+  app6.applicationID = MeshRegistry::Nametag::applicationID;
+  app6.events = &events;
+  app6.currentClient = MeshRegistry::Truth::clients;
+  app6.subscriptions.emplace(app6.currentClient, Subscription(app6.currentClient, ContainerState::scheduled,
+      ContainerState::destroying, SubscriptionNature::any));
+  remoteTruth.logSubscription(&app6, app6.currentClient, SubscriptionNature::any, true);
+  remoteTruth.unifyPairingHalves();
+  suite.expect(events.empty() && app6.subscribedTo.countEntriesFor(MeshServices::constrainPrefixToGroup(app6.currentClient, 0)) == 0,
+      "remote_truth_site_without_a_local_advertiser_manufactures_no_mesh_pairing");
+}
+
 static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
 {
   class RemoteOnlyMeshNode final : public MeshNode {
@@ -5048,6 +5315,56 @@ static void testReceiveScratchRetry(TestSuite& suite)
       "receive_scratch_retry_unique_directories_exist");
 }
 
+static bool admitHotRetainedTestHandoff(
+    const DeploymentPlan& sourcePlan, const DeploymentPlan& successorPlan,
+    ProdigyHotRetainedHandoff& handoff, ProdigyContainerRetirementJournal& journal)
+{
+  handoff.sourceDeploymentID = sourcePlan.config.deploymentID();
+  handoff.sourceArtifactSHA256 = sourcePlan.config.containerBlobSHA256;
+  handoff.sourceArtifactBytes = sourcePlan.config.containerBlobBytes;
+  handoff.successorDeploymentID = successorPlan.config.deploymentID();
+  handoff.successorArtifactSHA256 = successorPlan.config.containerBlobSHA256;
+  handoff.successorArtifactBytes = successorPlan.config.containerBlobBytes;
+  DeploymentPlan normalizedSource = sourcePlan;
+  DeploymentPlan normalizedSuccessor = successorPlan;
+  String serializedSource = {};
+  String serializedSuccessor = {};
+  if (!BitseryEngine::serialize(serializedSource, normalizedSource) ||
+      !BitseryEngine::serialize(serializedSuccessor, normalizedSuccessor) ||
+      !prodigyComputeSHA256Hex(serializedSource, handoff.sourcePlanSHA256) ||
+      !prodigyComputeSHA256Hex(serializedSuccessor, handoff.successorPlanSHA256)) return false;
+
+  journal = {};
+  if (!prodigyHotRetainedHandoffSetPhase(handoff, ProdigyHotRetainedHandoffPhase::prepared, 100) ||
+      !prodigyUpsertHotRetainedHandoff(journal, handoff) ||
+      !prodigyHotRetainedHandoffSetPhase(handoff, ProdigyHotRetainedHandoffPhase::writerFenced, 101) ||
+      !prodigyUpsertHotRetainedHandoff(journal, handoff) ||
+      !prodigyHotRetainedHandoffSetPhase(handoff, ProdigyHotRetainedHandoffPhase::sourceStopped, 102) ||
+      !prodigyUpsertHotRetainedHandoff(journal, handoff)) return false;
+
+  String scope = {};
+  if (!prodigyComputeHotRetainedHandoffScopeSHA256(handoff, scope)) return false;
+  handoff.memberProofs.clear();
+  for (uint32_t index = 0; index < handoff.members.size(); ++index)
+  {
+    ProdigyHotRetainedHandoffMemberProof proof = {};
+    proof.sourceContainerUUID = handoff.members[index].sourceContainerUUID;
+    proof.sourceDataSHA256 = proof.successorDataSHA256 = hotRetainedDigest("planner-hot-data");
+    proof.sourceReplaySHA256 = proof.successorReplaySHA256 = hotRetainedDigest("planner-hot-replay");
+    proof.successorDevice = 500 + index;
+    proof.successorInode = 5'000 + index;
+    proof.successorUID = proof.successorGID = 1'000 + index;
+    if (!prodigyComputeHotRetainedHandoffMemberProofSHA256(scope, proof, proof.proofSHA256)) return false;
+    handoff.memberProofs.push_back(std::move(proof));
+  }
+  return prodigyHotRetainedHandoffSetPhase(
+             handoff, ProdigyHotRetainedHandoffPhase::readbacksVerified, 103) &&
+      prodigyUpsertHotRetainedHandoff(journal, handoff) &&
+      prodigyHotRetainedHandoffSetPhase(
+          handoff, ProdigyHotRetainedHandoffPhase::successorAdmitted, 104) &&
+      prodigyUpsertHotRetainedHandoff(journal, handoff);
+}
+
 static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -5057,8 +5374,11 @@ static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suit
 
   ApplicationDeployment source = {};
   seedCommonPlan(source, true);
-  source.plan.config.applicationID = 19'851;
+  source.plan.config.applicationID = 3;
   source.plan.config.versionID = 1;
+  source.plan.config.type = ApplicationType::stateful;
+  source.plan.config.containerBlobSHA256 = hotRetainedDigest("routine-hot-source-artifact");
+  source.plan.config.containerBlobBytes = 101;
   source.state = DeploymentState::running;
   ContainerView sourceContainer = {};
   sourceContainer.uuid = uint128_t(0x19851001);
@@ -5080,6 +5400,8 @@ static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suit
   ApplicationDeployment successor = {};
   successor.plan = source.plan;
   successor.plan.config.versionID = 2;
+  successor.plan.config.containerBlobSHA256 = hotRetainedDigest("routine-hot-successor-artifact");
+  successor.plan.config.containerBlobBytes = 102;
   successor.previous = &source;
   source.next = &successor;
   successor.state = DeploymentState::deploying;
@@ -5113,6 +5435,23 @@ static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suit
   successor.statefulWorkerTopologyUpgradePending = true;
   suite.expect(!successor.routineStatefulVersionChangeLacksQualifiedHandoff(),
                "qualified_stateful_topology_transition_remains_outside_routine_version_guard");
+  successor.statefulWorkerTopologyUpgradePending = false;
+
+  auto handoff = hotRetainedFixture();
+  ProdigyContainerRetirementJournal hotJournal = {};
+  const bool admitted = admitHotRetainedTestHandoff(source.plan, successor.plan, handoff, hotJournal);
+  brain.allocationJournal = hotJournal;
+  successor.state = DeploymentState::deploying;
+  suite.expect(admitted && !successor.routineStatefulVersionChangeLacksQualifiedHandoff(),
+               "exact_admitted_hot_retained_successor_bypasses_only_the_generic_routine_guard");
+  const uint32_t failuresBeforeHotArchitect = brain.failureCount;
+  successor.architect(nullptr, false, true, false);
+  suite.expect(successor.state != DeploymentState::failed && brain.failureCount == failuresBeforeHotArchitect,
+               "exact_admitted_hot_retained_successor_reaches_ordinary_architect_without_predecessor_mutation");
+  ++successor.plan.config.memoryMB;
+  suite.expect(successor.routineStatefulVersionChangeLacksQualifiedHandoff(),
+               "changed_hot_retained_successor_plan_remains_blocked_by_routine_guard");
+  --successor.plan.config.memoryMB;
 
   brain.mesh->stopAllAdvertisments(&sourceContainer);
   source.containers.erase(&sourceContainer);
@@ -5293,6 +5632,284 @@ static void testContainerStorageQuotaFailsClosed(TestSuite& suite)
   thisNeuron = savedNeuron;
 }
 
+static void testHotRetainedExactPlanner(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain = {};
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+  brain.brainConfig.datacenterFragment = 1;
+
+  auto handoff = hotRetainedFixture();
+  brain.brainConfig.clusterUUID = handoff.clusterUUID;
+  Rack racks[3] = {};
+  Machine machines[3] = {};
+  ScopedSocketPair sockets[3] = {};
+  bool machinesReady = true;
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    racks[index].uuid = 19'853'100 + index;
+    brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+    machinesReady = sockets[index].create(suite, "hot_exact_planner_creates_control_socket") && machinesReady;
+    String slug = {};
+    slug.snprintf<"hot-exact-{itoa}"_ctv>(uint64_t(index));
+    if (machinesReady)
+      machinesReady = seedSchedulableMachine(
+          brain, racks[index], machines[index], handoff.members[index].machineUUID,
+          0x0a0000d0 + index, slug, sockets[index]) && machinesReady;
+    machines[index].fragment = 0x198530 + index;
+    machines[index].reportedDatacenterFragment = brain.brainConfig.datacenterFragment;
+    machines[index].reportedFragment = machines[index].fragment;
+  }
+  suite.expect(machinesReady, "hot_exact_planner_arms_all_admitted_machine_streams");
+
+  ApplicationDeployment source = {};
+  seedCommonPlan(source, true);
+  source.plan.config.applicationID = 3;
+  source.plan.config.versionID = 1;
+  source.plan.config.type = ApplicationType::stateful;
+  source.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  source.plan.config.containerBlobSHA256 = hotRetainedDigest("planner-source-artifact");
+  source.plan.config.containerBlobBytes = 1001;
+  source.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  source.plan.stateful.allowUpdateInPlace = true;
+  source.state = DeploymentState::running;
+  source.nShardGroups = 1;
+  source.nTargetBase = source.nDeployedBase = source.nHealthyBase = 3;
+
+  ApplicationDeployment successor = {};
+  successor.plan = source.plan;
+  successor.plan.config.versionID = 2;
+  successor.plan.config.memoryMB = source.plan.config.memoryMB * 2;
+  successor.plan.config.containerBlobSHA256 = hotRetainedDigest("planner-successor-artifact");
+  successor.plan.config.containerBlobBytes = 1002;
+  successor.plan.moveConstructively = false;
+  successor.plan.stateful.allowUpdateInPlace = true;
+  successor.previous = &source;
+  source.next = &successor;
+  successor.state = DeploymentState::deploying;
+  successor.nShardGroups = 1;
+  successor.nTargetBase = 3;
+
+  ContainerView sources[3] = {};
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    ContainerView& container = sources[index];
+    container.uuid = handoff.members[index].sourceContainerUUID;
+    container.deploymentID = source.plan.config.deploymentID();
+    container.applicationID = source.plan.config.applicationID;
+    container.isStateful = true;
+    container.lifetime = ApplicationLifetime::base;
+    container.shardGroup = 0;
+    container.fragment = uint8_t(10 + index);
+    container.machine = &machines[index];
+    container.state = ContainerState::healthy;
+    container.runtimeReady = true;
+    machines[index].usedContainerFragments.insert(container.fragment);
+    machines[index].upsertContainerIndexEntry(container.deploymentID, &container);
+    prodigyDebitMachineScalarResources(&machines[index], source.plan.config, 1);
+    source.containers.insert(&container);
+    source.containersByShardGroup.insert(0, &container);
+    source.countPerMachine[&machines[index]] = 1;
+    source.countPerRack[&racks[index]] = 1;
+    source.racksByShardGroup[0].insert(&racks[index]);
+    brain.containers.insert_or_assign(container.uuid, &container);
+  }
+
+  ProdigyContainerRetirementJournal journal = {};
+  const bool admitted = admitHotRetainedTestHandoff(source.plan, successor.plan, handoff, journal);
+  brain.allocationJournal = journal;
+  brain.deployments.insert_or_assign(source.plan.config.deploymentID(), &source);
+  brain.deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
+  brain.deploymentsByApp.insert_or_assign(successor.plan.config.applicationID, &successor);
+  suite.expect(admitted && ProdigyDeploymentTargetTestAccess::hotRetainedTransitionQualified(successor),
+               "hot_exact_planner_binds_both_exact_plans_and_admitted_authority");
+
+  const uint32_t measured = successor.measure();
+  suite.expect(measured == 3 && successor.toSchedule.empty() &&
+                   std::none_of(handoff.members.begin(), handoff.members.end(), [&](const auto& member) {
+                     return brain.containers.contains(member.successorContainerUUID);
+                   }) &&
+                   std::all_of(std::begin(sources), std::end(sources), [](const auto& sourceContainer) {
+                     return sourceContainer.state == ContainerState::healthy && sourceContainer.plannedWork == nullptr;
+                   }),
+               "hot_exact_planner_measurement_is_side_effect_free_and_bounded_to_exact_cohort");
+
+  ContainerView *recovered = ProdigyDeploymentTargetTestAccess::constructRetained(
+      successor, &machines[0], handoff.members[0].successorContainerUUID,
+      handoff.members[0].successorFragment);
+  suite.expect(recovered != nullptr, "hot_exact_planner_materializes_exact_replay_reservation");
+  if (recovered)
+  {
+    prodigyDebitMachineScalarResources(&machines[0], successor.plan.config, 1);
+    successor.nDeployedBase = 1;
+    successor.countPerMachine[&machines[0]] = 1;
+    successor.countPerRack[&racks[0]] = 1;
+    successor.racksByShardGroup[0].insert(&racks[0]);
+  }
+
+  const int32_t thirdMemory = machines[2].memoryMB_available;
+  machines[2].memoryMB_available = 0;
+  successor.architect(nullptr, false, false, false);
+  suite.expect(successor.toSchedule.empty() && successor.containers.size() == 1 &&
+                   recovered && recovered->state == ContainerState::planned && recovered->plannedWork == nullptr &&
+                   std::all_of(std::begin(sources), std::end(sources), [](const auto& sourceContainer) {
+                     return sourceContainer.state == ContainerState::healthy && sourceContainer.plannedWork == nullptr;
+                   }) &&
+                   !brain.containers.contains(handoff.members[1].successorContainerUUID) &&
+                   !brain.containers.contains(handoff.members[2].successorContainerUUID),
+               "hot_exact_planner_infeasible_row_holds_entire_cohort_without_predecessor_mutation");
+
+  machines[2].memoryMB_available = thirdMemory;
+  successor.architect(nullptr, false, false, false);
+  bool exactQueue = successor.toSchedule.size() == 6 && successor.containers.size() == 3;
+  for (uint32_t index = 0; exactQueue && index < handoff.members.size(); ++index)
+  {
+    DeploymentWork *construct = successor.toSchedule[index * 2];
+    DeploymentWork *destruct = successor.toSchedule[index * 2 + 1];
+    StatefulWork *constructWork = std::get_if<StatefulWork>(construct);
+    StatefulWork *destructWork = std::get_if<StatefulWork>(destruct);
+    const auto targetIt = brain.containers.find(handoff.members[index].successorContainerUUID);
+    exactQueue = constructWork && destructWork &&
+        constructWork->lifecycle == LifecycleOp::construct && constructWork->data == DataStrategy::genesis &&
+        constructWork->container != nullptr && constructWork->container->uuid == handoff.members[index].successorContainerUUID &&
+        constructWork->container->machine == &machines[index] &&
+        constructWork->container->fragment == handoff.members[index].successorFragment &&
+        destructWork->lifecycle == LifecycleOp::destruct && destructWork->oldContainer == &sources[index] &&
+        constructWork->next == destruct && destructWork->prev == construct &&
+        targetIt != brain.containers.end() && targetIt->second == constructWork->container &&
+        sources[index].state == ContainerState::aboutToDestroy;
+  }
+  suite.expect(exactQueue && successor.nDeployedBase == 3,
+               "hot_exact_planner_replays_exact_uuid_machine_fragment_rows_construct_before_destroy");
+
+  Vector<ContainerView *> targets = {};
+  for (ContainerView *container : successor.containers) targets.push_back(container);
+  ProdigyDeploymentTargetTestAccess::cancelScheduledWork(successor);
+  for (ContainerView *container : targets)
+    ProdigyDeploymentTargetTestAccess::destroyPlannedContainer(successor, container);
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    sources[index].plannedWork = nullptr;
+    sources[index].state = ContainerState::healthy;
+    machines[index].removeContainerIndexEntry(sources[index].deploymentID, &sources[index]);
+    machines[index].relinquishContainerFragment(sources[index].fragment);
+    brain.containers.erase(sources[index].uuid);
+    source.containers.erase(&sources[index]);
+    racks[index].machines.erase(&machines[index]);
+    brain.machines.erase(&machines[index]);
+    brain.racks.erase(racks[index].uuid);
+  }
+  brain.deploymentsByApp.erase(successor.plan.config.applicationID);
+  brain.deployments.erase(source.plan.config.deploymentID());
+  brain.deployments.erase(successor.plan.config.deploymentID());
+  source.next = nullptr;
+  successor.previous = nullptr;
+  thisBrain = savedBrain;
+}
+
+static void testRoutedRegisteredWormholePlacement(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  brain.brainConfig.datacenterFragment = 1;
+  brain.brainConfig.runtimeEnvironment.test.enabled = true;
+  brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+  Rack ownerRack = {}, backendRack = {};
+  ownerRack.uuid = 0x6011;
+  backendRack.uuid = 0x6012;
+  brain.racks.insert_or_assign(ownerRack.uuid, &ownerRack);
+  brain.racks.insert_or_assign(backendRack.uuid, &backendRack);
+  ScopedSocketPair ownerSocket, backendSocket;
+  Machine owner = {}, backend = {};
+  const bool ready = ownerSocket.create(suite, "routed_wormhole_ingress_control_fixture") &&
+      seedSchedulableMachine(brain, ownerRack, owner, 0x6011, 0x0a00000b, "routed-ingress-owner"_ctv, ownerSocket) &&
+      backendSocket.create(suite, "routed_wormhole_backend_control_fixture") &&
+      seedSchedulableMachine(brain, backendRack, backend, 0x6012, 0x0a00000c, "routed-backend"_ctv, backendSocket);
+  owner.fragment = 0x31;
+  backend.fragment = 0x32;
+  owner.peerAddresses.push_back({String("fd00:10::b"_ctv), 64});
+  backend.peerAddresses.push_back({String("fd00:10::c"_ctv), 64});
+
+  ApplicationDeployment deployment;
+  seedCommonPlan(deployment, false);
+  deployment.plan.config.applicationID = 6;
+  deployment.plan.config.type = ApplicationType::stateless;
+  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.msTilHealthy = 10'000;
+  deployment.plan.stateless.nBase = 2;
+  deployment.plan.stateless.maxPerMachineRatio = 0.5f;
+  deployment.plan.stateless.maxPerRackRatio = 0.5f;
+  deployment.plan.moveConstructively = true;
+  for (unsigned index = 0; index != 2; ++index)
+  {
+    auto& prefix = brain.brainConfig.distributableExternalSubnets.emplace_back();
+    prefix.uuid = 0x6021 + index;
+    prefix.ingressScope = RoutableIngressScope::singleMachine;
+    prefix.machineUUID = owner.uuid;
+    prefix.subnet = IPPrefix(index == 0 ? "198.18.0.1" : "198.18.0.2", false, 32);
+    auto& wormhole = deployment.plan.wormholes.emplace_back();
+    wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
+    wormhole.routablePrefixUUID = prefix.uuid;
+    wormhole.externalAddress = prefix.subnet.network;
+    wormhole.externalPort = 443;
+    wormhole.containerPort = uint16_t(8443 + index);
+    wormhole.layer4 = IPPROTO_TCP;
+  }
+  auto& prefixes = brain.brainConfig.distributableExternalSubnets;
+  String failure = {};
+  suite.expect(prodigyStatelessWormholePlacementAdmissionFeasible(deployment.plan, 2, prefixes, nullptr, &failure),
+               "app6_routed_single_machine_prefixes_admit_strict_two_replica_spread");
+  Vector<DistributableExternalSubnet> fleet = {};
+  brain.buildSwitchboardFleetRoutableSubnets(fleet);
+  SwitchboardOverlayRoutingConfig backendRouting = {};
+  suite.expect(fleet.empty() && brain.buildSwitchboardOverlayRoutingConfig(&backend, backendRouting) &&
+               backendRouting.hostedIngressRoutes.size() == 2 &&
+               backendRouting.hostedIngressRoutes[0].machineFragment == switchboardMakeOverlayMachineIdentity(1, owner.fragment) &&
+               backendRouting.hostedIngressRoutes[1].machineFragment == switchboardMakeOverlayMachineIdentity(1, owner.fragment),
+               "app6_routed_prefixes_preserve_single_ingress_owner_and_never_enter_fleet_advertisements");
+
+  prefixes[1].machineUUID = backend.uuid;
+  suite.expect(!prodigyStatelessWormholePlacementAdmissionFeasible(deployment.plan, 2, prefixes, nullptr, &failure) &&
+               ApplicationDeployment::nFitOnMachine(&deployment, &backend, 1) == 0,
+               "app6_routed_prefixes_reject_mixed_ingress_owners");
+  prefixes[1].machineUUID = owner.uuid;
+  const auto backendPeers = backend.peerAddresses;
+  backend.peerAddresses.clear();
+  suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, &backend, 1) == 0,
+               "app6_routed_prefixes_refuse_remote_backend_without_reciprocal_ipv6_underlay");
+  backend.peerAddresses = backendPeers;
+
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  if (ready)
+  {
+    deployment.deploy();
+    const auto onOwner = deployment.countPerMachine.find(&owner);
+    const auto onBackend = deployment.countPerMachine.find(&backend);
+    suite.expect(deployment.nDeployedBase == 2 && deployment.containers.size() == 2 &&
+                 onOwner != deployment.countPerMachine.end() && onOwner->second == 1 &&
+                 onBackend != deployment.countPerMachine.end() && onBackend->second == 1 &&
+                 brain.requestMachinesCount == 0,
+                 "app6_routed_prefixes_schedule_two_replicas_on_distinct_existing_machines");
+  }
+  prefixes.clear();
+  suite.expect(brain.buildSwitchboardOverlayRoutingConfig(&backend, backendRouting) &&
+               backendRouting.hostedIngressRoutes.empty() &&
+               ApplicationDeployment::nFitOnMachine(&deployment, &backend, 1) == 0,
+               "app6_routed_prefix_owner_withdrawal_removes_overlay_route_and_refuses_new_work");
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  ownerRack.machines.erase(&owner);
+  backendRack.machines.erase(&backend);
+  brain.machines.erase(&owner);
+  brain.machines.erase(&backend);
+  brain.racks.erase(ownerRack.uuid);
+  brain.racks.erase(backendRack.uuid);
+  thisBrain = savedBrain;
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -5308,6 +5925,11 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   const char *selector = std::getenv("PRODIGY_TEST_ONLY");
+  if (selector == nullptr || std::strcmp(selector, "routed-registered-wormhole-placement") == 0)
+  {
+    testRoutedRegisteredWormholePlacement(suite);
+    if (selector != nullptr) return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (selector != nullptr && std::strcmp(selector, "drain-machine-index") == 0)
   {
     testDrainMachineIndex(suite);
@@ -5327,6 +5949,7 @@ int main(void)
       testRecoveredStatefulSuccessorTarget(suite, true);
       testRecoveredStatefulSuccessorTarget(suite, false);
       testRecoveredStatefulHeadShardTarget(suite);
+      testCurrentNametagRecoveryRejectsGenericScaling(suite);
       testRecoveredStatefulQuorumDataStrategy(suite);
       testInplacePairingOrder(suite);
       dprintf(STDOUT_FILENO, "retained_hot_chain passed=%d failed=%d\n", suite.passed, suite.failed);
@@ -5337,6 +5960,12 @@ int main(void)
   {
     testRoutineStatefulVersionChangePreservesPredecessor(suite);
     dprintf(STDOUT_FILENO, "routine_stateful_rollout passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (selector != nullptr && std::strcmp(selector, "hot-retained-planner") == 0)
+  {
+    testHotRetainedExactPlanner(suite);
+    dprintf(STDOUT_FILENO, "hot_retained_planner passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (selector != nullptr && std::strcmp(selector, "truth-placement") == 0)
@@ -5379,6 +6008,7 @@ int main(void)
     testAllMastersBootstrapSeedingSubscription(suite);
     testNativeGreenExactSeedSubscription(suite);
     testCousinAuthorizationIndependentOfShardGrowth(suite);
+    testCurrentApp6PairingRecovery(suite);
     if (selector != nullptr) {
       dprintf(STDOUT_FILENO, "bootstrap_seeding_subscription passed=%d failed=%d\n", suite.passed, suite.failed);
       return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -5511,6 +6141,7 @@ int main(void)
     testRecoveredStatefulSuccessorTarget(suite, false);
     testConfirmedAbsentRecoveredContainerReleasesStatefulRack(suite);
     testRecoveredStatefulHeadShardTarget(suite);
+    testCurrentNametagRecoveryRejectsGenericScaling(suite);
     testRecoveredStatefulQuorumDataStrategy(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -17061,6 +17692,7 @@ int main(void)
   }
 
   testRoutineStatefulVersionChangePreservesPredecessor(suite);
+  testHotRetainedExactPlanner(suite);
 
   testPartialGreenRecoveryScheduling(suite);
   testInplacePairingOrder(suite);

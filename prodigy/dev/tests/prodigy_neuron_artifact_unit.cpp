@@ -5,6 +5,7 @@
 #include <networking/multiplexer.h>
 #include <networking/ring.h>
 #include <prodigy/neuron/neuron.h>
+#include "hot.retained.fixture.h"
 
 #include <atomic>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <vector>
 #include <sys/eventfd.h>
@@ -203,6 +205,118 @@ public:
 
 class TestNeuron final : public Neuron {
 public:
+  using Neuron::CrossClusterMasqueGatewayReadinessListener;
+  using Neuron::WorkerExecEndpointProof;
+  using Neuron::WorkerExecSnapshot;
+  using Neuron::WorkerExecFault;
+  using Neuron::parseWorkerExecFaultDescriptor;
+  using Neuron::takeWorkerExecFaultDescriptor;
+
+  bool recordWorkerCarrierRetirementForTest(const ProdigyWorkerBundleTransitionBinding& binding,
+                                            uint64_t sequence, bool resumedSource)
+  {
+    CrossClusterMasqueGatewayReadinessListener::PeerIdentity identity;
+    String bootID;
+    if (!CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(::getpid(), identity) ||
+        !ProdigyWorkerBundleExecCarrier::readKernelBootID(bootID)) return false;
+    retiredWorkerBundleBinding = binding;
+    retiredWorkerBundleSequence = sequence;
+    retiredWorkerBundleResumedSource = resumedSource;
+    retiredWorkerBundlePID = ::getpid();
+    retiredWorkerBundleStartTime = identity.startTime;
+    retiredWorkerBundleBootID = std::move(bootID);
+    return workerBundleRetirementTombstoneProcessMatches(binding, sequence);
+  }
+
+  bool workerCarrierRetirementTombstoneMatchesForTest(
+      const ProdigyWorkerBundleTransitionBinding& binding, uint64_t sequence) const
+  {
+    return workerBundleRetirementTombstoneProcessMatches(binding, sequence);
+  }
+
+  bool retiredReceiptCannotAdoptEndpointsForTest(const ProdigyWorkerBundleTransitionBinding& binding)
+  {
+    retiredWorkerExecEvidence.emplace();
+    retiredWorkerExecEvidence->binding = binding;
+    ProdigyBoundWorkerSwitchboardReset proof;
+    proof.binding = binding;
+    if (inheritedWorkerBundleResetBinding() || currentWorkerBundleResetEvidence() ||
+        !retainBoundWorkerWormholes(proof)) return false;
+    ++proof.binding.operationID;
+    if (retainBoundWorkerWormholes(proof)) return false;
+    proof.binding = binding;
+    proof.owners.owners.push_back({1, 1, binding.sourceBundleSHA256});
+    return !retainBoundWorkerWormholes(proof);
+  }
+
+  bool pendingRetainedApplicationControlBlocksRetirementForTest(
+      const ProdigyWorkerBundleTransitionBinding& binding)
+  {
+    Container container = {};
+    container.plan.uuid = 1;
+    container.pid = 1;
+    container.fd = 3;
+    containers.insert_or_assign(container.plan.uuid, &container);
+    inheritedWorkerExecSnapshot.emplace();
+    inheritedWorkerExecSnapshot->binding = binding;
+    ProdigyBoundWorkerSwitchboardReset proof;
+    proof.binding = binding;
+
+    const bool withheldWhileConnecting = !workerExecContainerControlsReady() && !retainBoundWorkerWormholes(proof);
+    container.pendingRecv = true;
+    const bool allowedAfterRearm = workerExecContainerControlsReady() && retainBoundWorkerWormholes(proof);
+    container.fd = -1;
+    const bool withheldAfterClose = !workerExecContainerControlsReady() && !retainBoundWorkerWormholes(proof);
+
+    inheritedWorkerExecSnapshot.reset();
+    containers.erase(container.plan.uuid);
+    return withheldWhileConnecting && allowedAfterRearm && withheldAfterClose;
+  }
+
+  bool rejectPreparedWorkerBeforeQuiescenceForTest(const ProdigyWorkerBundleTransitionBinding& binding)
+  {
+    validatedWorkerBundleTransition = binding;
+    acceptedWorkerBundleTransitionOperationID = binding.operationID;
+    cancelPreparedWorkerExec("fixture preparation failure");
+    return !bundleExecQuiescing && !acceptedWorkerBundleTransitionOperationID &&
+        validatedWorkerBundleTransition.empty() && refusedWorkerBundlePreparation == binding &&
+        !reportRefusedWorkerBundlePreparation(refusedWorkerBundlePreparation);
+  }
+
+  void exerciseUnboundBundleTransitionForTest()
+  {
+    acceptedWorkerBundleTransitionOperationID = 0;
+    bundleExecQuiescing = false;
+    transitionToNewBundle();
+  }
+
+  [[noreturn]] void finishInterruptedWorkerTransition(
+      std::shared_ptr<ProdigyPreparedBundleInstall> install, int carrierFD,
+      const String& sourceExecutableSHA256, bool publish, bool failExec)
+  {
+    workerExecInstall = std::move(install);
+    workerExecCarrierFD = carrierFD;
+    if (!prepareWorkerExecLaunch(sourceExecutableSHA256) ||
+        std::getenv("PRODIGY_INTERNAL_WORKER_BUNDLE_EXEC_FD") != nullptr ||
+        !(::fcntl(carrierFD, F_GETFD) & FD_CLOEXEC)) _exit(18);
+
+    String failure;
+    if (publish && !prodigyPublishPreparedBundleInstall(*workerExecInstall, &failure)) _exit(9);
+    if (failExec)
+    {
+      workerExecForceTargetExecFailure = true;
+      if (!ProdigyWorkerBundleExecCarrier::makeInheritable(carrierFD)) _exit(10);
+      execWorkerBundle(true);
+    }
+
+    // The retry arrives after authority was cleared during the drain.
+    acceptedWorkerBundleTransitionOperationID = 0;
+    validatedWorkerBundleTransitionIOGeneration = 0;
+    bundleExecQuiescing = true;
+    transitionToNewBundle();
+    _exit(19);
+  }
+
   enum class GatewayRecoveryFault : uint8_t {
     none, helloToken, helloTuple, nonceFailure, nonceZero, receiptNonce,
     identity, authority, epoch, brainGeneration, fragment, launchGeneration,
@@ -1728,8 +1842,609 @@ static void testNeuronDeferredHardwareInventoryRetryPacing(TestSuite& suite)
   ring.shutdownRing();
 }
 
+// The Hot reader's stdout is the only evidence the successor's retained data
+// and replay digests match the stopped source. Accept exactly one receipt line.
+static void testHotRetainedStoreReadbackReceipt(TestSuite& suite)
+{
+  const std::string data(64, 'a'), replay(64, 'b');
+  auto receipt = [&](const std::string& dataDigest, const std::string& replayDigest, const char *stores,
+                     const char *suffix = "\n") {
+    String text;
+    std::string line = "hotRetainedStoreReadback version=1 dataSHA256=" + dataDigest + " replaySHA256=" +
+        replayDigest + " kvStores=" + stores + suffix;
+    text.assign(line.data(), line.size());
+    return text;
+  };
+  auto accepts = [&](String text, HotRetainedStoreReadback& parsed) { return parseHotRetainedStoreReadback(text, parsed); };
+
+  HotRetainedStoreReadback parsed;
+  suite.expect(accepts(receipt(data, replay, "3"), parsed) &&
+               parsed.dataSHA256.equal(data.data(), data.size()) &&
+               parsed.replaySHA256.equal(replay.data(), replay.size()),
+               "hot_readback_receipt_parses_exact_data_and_replay_digests");
+  suite.expect(accepts(receipt(data, replay, "128"), parsed), "hot_readback_receipt_accepts_bounded_store_count");
+
+  HotRetainedStoreReadback untouched;
+  untouched.dataSHA256.assign("keep"_ctv);
+  const auto rejects = [&](String text, const char *name) {
+    HotRetainedStoreReadback result = untouched;
+    suite.expect(!parseHotRetainedStoreReadback(text, result) && result.dataSHA256 == untouched.dataSHA256, name);
+  };
+  rejects(receipt(data, replay, "3", ""), "hot_readback_receipt_requires_terminal_newline");
+  rejects(receipt(data, replay, "2"), "hot_readback_receipt_requires_three_kv_stores");
+  rejects(receipt(data, replay, "03"), "hot_readback_receipt_rejects_padded_store_count");
+  rejects(receipt(data, replay, "1000"), "hot_readback_receipt_bounds_store_count");
+  rejects(receipt(data, replay, "3x"), "hot_readback_receipt_rejects_trailing_store_text");
+  rejects(receipt(std::string(64, 'A'), replay, "3"), "hot_readback_receipt_requires_lowercase_data_digest");
+  rejects(receipt(data, std::string(63, 'b'), "3"), "hot_readback_receipt_requires_full_replay_digest");
+  rejects(receipt(data, replay, "3", "\nsecond\n"), "hot_readback_receipt_rejects_additional_output");
+  String otherVersion = receipt(data, replay, "3");
+  otherVersion.data()[33] = '2';
+  rejects(otherVersion, "hot_readback_receipt_rejects_other_versions");
+}
+
+static void testHotRetainedStorage(TestSuite& suite)
+{
+  ScopedArtifactStore store;
+  suite.expect(!store.root.empty(), "hot_retained_private_storage_created");
+  if (store.root.empty()) return;
+  const auto root = std::filesystem::absolute(store.root.c_str());
+  const String handoffRoot((root / ".storage-handoffs").c_str());
+  const String storageRoot((root / "storage").c_str());
+  auto handoff = hotRetainedFixture();
+  auto& member = handoff.members[0];
+  const auto source = root / "storage" / std::to_string(uint64_t(member.sourceContainerUUID));
+  std::filesystem::create_directories(source);
+  std::ofstream(source / "data") << "retained-Hot-data";
+  struct stat identity = {};
+  suite.expect(lstat(source.c_str(), &identity) == 0, "hot_retained_private_direct_store_exists");
+  member.sourceDevice = identity.st_dev;
+  member.sourceInode = identity.st_ino;
+  member.sourceUID = identity.st_uid;
+  member.sourceGID = identity.st_gid;
+  member.sourcePID = getpid();
+  auto plan = ContainerPlan{};
+  plan.config.applicationID = 3;
+  plan.uuid = member.sourceContainerUUID;
+  {
+    Container live = {};
+    live.plan = plan;
+    live.plan.config.versionID = handoff.sourceDeploymentID & ((uint64_t(1) << 48) - 1);
+    live.pid = getpid();
+    live.waitidPending = true;
+    live.executionHostID = identity.st_uid;
+    live.storageRootPath.assign(source.c_str());
+    live.storagePayloadPath = live.storageRootPath;
+    auto observed = member;
+    observed.sourcePID = 0;
+    observed.sourceInode = 0;
+    suite.expect(Container::observeHotSource(&live, handoff, observed, nullptr, storageRoot) &&
+        observed.sourcePID == uint64_t(getpid()) && observed.sourceInode == uint64_t(identity.st_ino) &&
+        observed.sourceStartTicks && observed.sourceBootID.size() == 36 &&
+        Container::hotSourceMatches(&live, handoff, observed, nullptr, storageRoot),
+        "hot_discovery_reads_real_process_boot_and_canonical_storage_identity");
+    ++observed.sourceInode;
+    suite.expect(!Container::hotSourceMatches(&live, handoff, observed, nullptr, storageRoot),
+        "hot_discovery_changed_store_identity_rejected");
+    live.pendingDestroy = true;
+    suite.expect(!Container::observeHotSource(&live, handoff, observed, nullptr, storageRoot),
+        "hot_discovery_refuses_retiring_source");
+  }
+  suite.expect(!ContainerManager::hotSourceRestartFenced(plan, handoffRoot),
+      "hot_retained_no_marker_permits_predecessor_start");
+  suite.expect(prodigyHotRetainedHandoffSetPhase(handoff, ProdigyHotRetainedHandoffPhase::prepared, 11) &&
+      !ContainerManager::writeHotSourceFence(handoff, member, nullptr, handoffRoot) &&
+      !ContainerManager::hotSourceStopped(member, nullptr, storageRoot),
+      "hot_retained_preparation_does_not_seal_and_live_pid_cannot_attest_stop");
+  suite.expect(prodigyHotRetainedHandoffSetPhase(handoff, ProdigyHotRetainedHandoffPhase::writerFenced, 12),
+      "hot_retained_fence_has_authority_receipt");
+
+  // A separate process exits immediately after sealing, before telling the
+  // controller. The surviving process must reload the durable marker.
+  pid_t writer = fork();
+  if (writer == 0) {
+    member.sourcePID = getpid();
+    if (!prodigyHotRetainedHandoffSetPhase(handoff, ProdigyHotRetainedHandoffPhase::writerFenced, 12) ||
+        !ContainerManager::writeHotSourceFence(handoff, member, nullptr, handoffRoot)) _exit(1);
+    raise(SIGKILL);
+    _exit(2);
+  }
+  int status = 0;
+  const bool crashed = writer > 0 && waitpid(writer, &status, 0) == writer && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+  suite.expect(crashed, "hot_retained_sealing_process_is_killed_after_durable_marker");
+  if (!crashed) return;
+  member.sourcePID = writer;
+  suite.expect(prodigyHotRetainedHandoffSetPhase(handoff, ProdigyHotRetainedHandoffPhase::writerFenced, 12) &&
+      ContainerManager::hotSourceRestartFenced(plan, handoffRoot) &&
+      ContainerManager::hotSourceFenceMatches(handoff, member, handoffRoot) &&
+      ContainerManager::hotSourceStopped(member, nullptr, storageRoot),
+      "hot_retained_restart_guard_reloads_exact_stopped_source");
+  Container observedStop = {};
+  observedStop.pid = writer;
+  observedStop.killedOnPurpose = true;
+  observedStop.waitidPending = false;
+  observedStop.infop.si_pid = writer;
+  observedStop.infop.si_code = CLD_KILLED;
+  suite.expect(ContainerManager::hotSourceLifecycleStopped(&observedStop, member, nullptr, storageRoot),
+      "hot_retained_stop_requires_exact_reaped_lifecycle_owner");
+  suite.expect(ContainerManager::writeHotSourceStoppedReceipt(handoff, member, observedStop.infop, nullptr, handoffRoot) &&
+      ContainerManager::hotSourceStoppedReceiptMatches(handoff, member, nullptr, handoffRoot),
+      "hot_retained_stop_receipt_survives_lifecycle_owner_loss");
+  observedStop.infop.si_pid = writer + 1;
+  suite.expect(!ContainerManager::hotSourceLifecycleStopped(&observedStop, member, nullptr, storageRoot),
+      "hot_retained_stop_rejects_pid_absence_without_exact_lifecycle_receipt");
+  auto swappedMember = member;
+  ++swappedMember.sourcePID;
+  suite.expect(!ContainerManager::hotSourceStoppedReceiptMatches(handoff, swappedMember, nullptr, handoffRoot),
+      "hot_retained_stop_receipt_rejects_swapped_source_identity");
+  suite.expect(ContainerManager::writeHotSourceFence(handoff, member, nullptr, handoffRoot),
+      "hot_retained_exact_stop_retry_is_idempotent");
+  String expectedFence;
+  auto owner = ContainerManager::hotSourceFenceOwner(plan.uuid, handoffRoot);
+  const auto marker = std::filesystem::path(owner.c_str()) / "fence.txt";
+  suite.expect(ContainerManager::hotSourceFenceContents(handoff, member, expectedFence),
+      "hot_retained_exact_fence_receipt_is_reproducible");
+  const std::string_view expectedFenceText(reinterpret_cast<const char *>(expectedFence.data()), expectedFence.size());
+  const size_t firstFenceLine = expectedFenceText.find('\n');
+  const size_t secondFenceLine = firstFenceLine == std::string_view::npos ? firstFenceLine :
+      expectedFenceText.find('\n', firstFenceLine + 1);
+  const size_t scopeBoundPrefixBytes = secondFenceLine == std::string_view::npos ? 0 : secondFenceLine + 1;
+  suite.expect(firstFenceLine != std::string_view::npos && secondFenceLine != std::string_view::npos &&
+      scopeBoundPrefixBytes < expectedFence.size(),
+      "hot_retained_repair_prefix_contains_complete_scope_digest");
+  {
+    std::ofstream ambiguous(marker, std::ios::trunc | std::ios::binary);
+    ambiguous.write(reinterpret_cast<const char *>(expectedFence.data()),
+                    std::streamsize(firstFenceLine + 1));
+  }
+  suite.expect(!ContainerManager::writeHotSourceFence(handoff, member, nullptr, handoffRoot, storageRoot) &&
+      ContainerManager::hotSourceRestartFenced(plan, handoffRoot),
+      "hot_retained_scope_unbound_prefix_refuses_repair_and_restart");
+  {
+    std::ofstream partial(marker, std::ios::trunc | std::ios::binary);
+    partial.write(reinterpret_cast<const char *>(expectedFence.data()),
+                  std::streamsize(scopeBoundPrefixBytes));
+  }
+  suite.expect(ContainerManager::hotSourceRestartFenced(plan, handoffRoot) &&
+      !ContainerManager::hotSourceFenceMatches(handoff, member, handoffRoot) &&
+      ContainerManager::writeHotSourceFence(handoff, member, nullptr, handoffRoot, storageRoot) &&
+      ContainerManager::hotSourceFenceMatches(handoff, member, handoffRoot),
+      "hot_retained_stopped_source_repairs_exact_crash_prefix_atomically");
+  {
+    std::ofstream partial(marker, std::ios::trunc | std::ios::binary);
+    partial.write(reinterpret_cast<const char *>(expectedFence.data()),
+                  std::streamsize(scopeBoundPrefixBytes));
+  }
+  std::array<pid_t, 2> repairers = {fork(), -1};
+  if (repairers[0] == 0) {
+    _exit(ContainerManager::writeHotSourceFence(handoff, member, nullptr, handoffRoot, storageRoot) ? 0 : 1);
+  }
+  repairers[1] = fork();
+  if (repairers[1] == 0) {
+    _exit(ContainerManager::writeHotSourceFence(handoff, member, nullptr, handoffRoot, storageRoot) ? 0 : 1);
+  }
+  bool concurrentRepair = repairers[0] > 0 && repairers[1] > 0;
+  for (pid_t repairer : repairers) {
+    if (repairer <= 0) {
+      concurrentRepair = false;
+      continue;
+    }
+    int repairStatus = 0;
+    const bool repaired = waitpid(repairer, &repairStatus, 0) == repairer &&
+        WIFEXITED(repairStatus) && WEXITSTATUS(repairStatus) == 0;
+    concurrentRepair = concurrentRepair && repaired;
+  }
+  suite.expect(concurrentRepair && ContainerManager::hotSourceFenceMatches(handoff, member, handoffRoot) &&
+      !std::filesystem::exists(std::filesystem::path(owner.c_str()) / ".fence.txt.next"),
+      "hot_retained_concurrent_repair_retries_converge_on_exact_fence");
+  {
+    std::ofstream partial(marker, std::ios::trunc | std::ios::binary);
+    partial.write(reinterpret_cast<const char *>(expectedFence.data()),
+                  std::streamsize(scopeBoundPrefixBytes));
+    std::ofstream(std::filesystem::path(owner.c_str()) / ".fence.txt.next",
+                  std::ios::trunc | std::ios::binary);
+    chmod((std::filesystem::path(owner.c_str()) / ".fence.txt.next").c_str(), 0600);
+  }
+  suite.expect(ContainerManager::writeHotSourceFence(handoff, member, nullptr, handoffRoot, storageRoot) &&
+      ContainerManager::hotSourceFenceMatches(handoff, member, handoffRoot) &&
+      !std::filesystem::exists(std::filesystem::path(owner.c_str()) / ".fence.txt.next"),
+      "hot_retained_retry_recovers_empty_atomic_temporary_after_crash");
+  Container cleanup;
+  cleanup.plan = plan;
+  cleanup.plan.config.storageMB = 1;
+  cleanup.name.assignItoa(plan.uuid);
+  cleanup.storageRootPath.assign(source.c_str());
+  cleanup.deleteStorageOnCleanUp = true;
+  ContainerManager::releaseContainerFiles(&cleanup, ContainerManager::DestroyCause::lifecycle, String(root.c_str()));
+  suite.expect(!cleanup.deleteStorageOnCleanUp && std::filesystem::is_regular_file(source / "data"),
+      "hot_retained_lifecycle_cleanup_retains_sealed_storage");
+
+  ContainerPlan successor = {};
+  successor.uuid = member.successorContainerUUID;
+  successor.fragment = member.successorFragment;
+  successor.config.type = ApplicationType::stateful;
+  successor.config.storageMB = 1;
+  const String sourcePath(source.c_str());
+  const String stageRoot((root / "import").c_str());
+  String staged, importFailure;
+  suite.expect(ContainerManager::stageQuiescedStorageCopy(member.sourceContainerUUID, pid_t(member.sourcePID),
+          0, 0, successor, sourcePath, identity, staged, &importFailure, stageRoot),
+      "hot_retained_stages_exact_successor_import");
+  String importOwner;
+  importOwner.snprintf<"{}/{itoa}-{itoa}"_ctv>(stageRoot, member.sourceContainerUUID, member.successorContainerUUID);
+  struct stat stagedIdentity = {};
+  suite.expect(ContainerManager::hotRetainedStagedImportValid(member, successor, sourcePath, identity,
+          importOwner, staged, stagedIdentity, &importFailure),
+      "hot_retained_retry_revalidates_staged_import_capture");
+  const auto capture = std::filesystem::path(importOwner.c_str()) / "capture.txt";
+  std::ofstream(capture, std::ios::app) << "interrupted";
+  suite.expect(!ContainerManager::hotRetainedStagedImportValid(member, successor, sourcePath, identity,
+          importOwner, staged, stagedIdentity, &importFailure),
+      "hot_retained_changed_import_capture_rejects_retry");
+
+  auto stale = handoff;
+  stale.members[0].sourceStartTicks += 1;
+  (void)prodigyHotRetainedHandoffSetPhase(stale, ProdigyHotRetainedHandoffPhase::writerFenced, 12);
+  suite.expect(!ContainerManager::writeHotSourceFence(stale, stale.members[0], nullptr, handoffRoot),
+      "hot_retained_changed_process_identity_cannot_replace_fence");
+  std::filesystem::rename(source, source.string() + ".original");
+  std::filesystem::create_directory(source);
+  suite.expect(!ContainerManager::hotSourceStopped(member, nullptr, storageRoot) &&
+      std::filesystem::is_regular_file(source.string() + ".original/data"),
+      "hot_retained_changed_store_identity_fails_with_original_data_preserved");
+
+  std::ofstream(marker, std::ios::trunc) << "interrupted";
+  suite.expect(!ContainerManager::hotSourceFenceMatches(handoff, member, handoffRoot) &&
+      !ContainerManager::writeHotSourceFence(handoff, member, nullptr, handoffRoot, storageRoot) &&
+      ContainerManager::hotSourceRestartFenced(plan, handoffRoot),
+      "hot_retained_incomplete_marker_fails_readback_and_keeps_restart_sealed");
+  std::filesystem::remove(marker);
+  suite.expect(!ContainerManager::hotSourceFenceMatches(handoff, member, handoffRoot) &&
+      !ContainerManager::writeHotSourceFence(handoff, member, nullptr, handoffRoot, storageRoot) &&
+      ContainerManager::hotSourceRestartFenced(plan, handoffRoot),
+      "hot_retained_absent_marker_under_sealed_owner_refuses_restart");
+  plan.uuid = handoff.members[1].sourceContainerUUID;
+  suite.expect(!ContainerManager::hotSourceRestartFenced(plan, handoffRoot),
+      "hot_retained_unsealed_member_keeps_its_own_launch_authority");
+}
+
+static constexpr const char *workerExecFixtureMode = "PRODIGY_TEST_WORKER_EXEC_SUCCESSOR";
+static constexpr uint128_t workerExecFixtureWorker = 0x7122;
+static constexpr uint128_t workerExecFixtureCluster = 0x7123;
+
+static int verifyWorkerExecSuccessor(const char *mode)
+{
+  const bool claimed = Neuron::claimInheritedWorkerBundleExecCarrier();
+  TestNeuron successor;
+  successor.controlTransportCredentials.enabled = true;
+  successor.controlTransportCredentials.self.clusterUUID = workerExecFixtureCluster;
+  successor.controlTransportCredentials.self.nodeUUID = workerExecFixtureWorker;
+  const bool verified = claimed && successor.verifyInheritedWorkerBundleExecCarrier();
+  const auto *binding = successor.inheritedWorkerBundleTransitionBinding();
+  String second;
+  const bool consumed = ProdigyWorkerBundleExecCarrier::takeInherited(second) && second.empty();
+  if (std::strcmp(mode, "source") == 0)
+  {
+    const auto *resetBinding = successor.inheritedWorkerBundleResetBinding();
+    const bool sourceCarrier = verified && !binding && resetBinding && resetBinding->operationID == uint128_t(0x7121) &&
+        successor.readyInstalledBundleDigest() && *successor.readyInstalledBundleDigest() == resetBinding->sourceBundleSHA256 &&
+        consumed;
+    // Source resumption retains the fence by default.  The explicit helper is
+    // intentionally the only route that can discard it after the higher-level
+    // authenticated retirement exchange has completed.
+    if (sourceCarrier) successor.retireInheritedWorkerBundleTransitionBinding();
+    return sourceCarrier && !successor.inheritedWorkerBundleResetBinding() ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (std::strcmp(mode, "positive") != 0)
+    return !verified && !binding && consumed ? EXIT_SUCCESS : EXIT_FAILURE;
+  if (!verified || !binding || binding->operationID != uint128_t(0x7121) ||
+      !successor.readyInstalledBundleDigest() ||
+      *successor.readyInstalledBundleDigest() != binding->targetBundleSHA256 || !consumed) return EXIT_FAILURE;
+  successor.retireInheritedWorkerBundleTransitionBinding();
+  return !successor.inheritedWorkerBundleTransitionBinding() ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+static void testWorkerExecCarrier(TestSuite& suite)
+{
+  const pid_t unboundChild = ::fork();
+  if (unboundChild == 0)
+  {
+    TestNeuron neuron;
+    neuron.exerciseUnboundBundleTransitionForTest();
+    _exit(0);
+  }
+  int unboundStatus = 0;
+  suite.expect(unboundChild > 0 && ::waitpid(unboundChild, &unboundStatus, 0) == unboundChild &&
+                   WIFEXITED(unboundStatus) && WEXITSTATUS(unboundStatus) == 0,
+               "worker_exec_unbound_transition_is_rejected_while_incumbent_serves");
+
+  const char *archive = std::getenv("PRODIGY_TEST_WORKER_EXEC_ARCHIVE");
+  String runningExecutable;
+  char parentDirectory[] = "/tmp/prodigy-worker-exec-test.XXXXXX";
+  char *directory = archive && prodigyResolveCurrentExecutablePath(runningExecutable)
+      ? ::mkdtemp(parentDirectory) : nullptr;
+  if (!directory)
+  {
+    suite.expect(false, "worker_exec_private_fixture_inputs_available");
+    return;
+  }
+  const std::filesystem::path scratch(directory);
+  const auto root = scratch / "runtime";
+  const auto executable = root / "prodigy";
+  const auto bundle = root / "prodigy.bundle.tar.zst";
+  const auto hash = root / "prodigy.bundle.tar.zst.sha256";
+  std::error_code error;
+  const bool copied = std::filesystem::create_directory(root, error) &&
+      std::filesystem::copy_file(runningExecutable.c_str(), executable, error) &&
+      std::filesystem::copy_file(archive, bundle, error) &&
+      std::filesystem::copy_file(std::string(archive) + ".sha256", hash, error);
+  String bundleDigest, executableDigest;
+  const bool prepared = copied &&
+      prodigyComputeFileSHA256Hex(String(bundle.c_str()), bundleDigest) &&
+      prodigyComputeFileSHA256Hex(String(executable.c_str()), executableDigest);
+  suite.expect(prepared, "worker_exec_fixture_has_exact_running_binary_and_existing_bundle");
+  if (prepared)
+  {
+    const char *successorArchive = std::getenv("PRODIGY_TEST_WORKER_EXEC_TARGET_ARCHIVE");
+    String targetArchive, targetDigest, targetExecutableDigest, extracted, failure;
+    if (successorArchive) targetArchive.assign(successorArchive);
+    if (!targetArchive.empty() && prodigyApproveBundleArtifact(targetArchive, targetDigest, &failure) &&
+        targetDigest != bundleDigest &&
+        prodigyExtractFlatBundleEntryEitherPrefix(targetArchive, "prodigy"_ctv, extracted, 1024ULL * 1024 * 1024, &failure))
+    {
+      if (!prodigyComputeFileSHA256Hex(extracted, targetExecutableDigest, &failure))
+        targetExecutableDigest.clear();
+      (void)::unlink(extracted.c_str());
+    }
+    suite.expect(!targetExecutableDigest.empty(), "worker_exec_rollback_inputs_are_distinct_approved_bundles");
+
+    auto run = [&](const char *mode) {
+      const bool failedExec = std::strcmp(mode, "target-exec-failed") == 0;
+      const bool lateRevocation = std::strcmp(mode, "late-revocation") == 0;
+      const bool revokedAfterExchange = std::strcmp(mode, "late-revocation-after-exchange") == 0;
+      const bool interrupted = failedExec || lateRevocation || revokedAfterExchange;
+      if (interrupted && targetExecutableDigest.empty()) return false;
+      const pid_t child = ::fork();
+      if (child < 0) return false;
+      if (child == 0)
+      {
+        TestNeuron::WorkerExecSnapshot snapshot;
+        // Existing fixture modes intentionally exercise the installed v4
+        // bootstrap carrier.  A v5 carrier is accepted only with an exact
+        // prepared predecessor record.
+        snapshot.protocolVersion = TestNeuron::WorkerExecSnapshot::legacyVersion;
+        snapshot.binding.operationID = 0x7121;
+        snapshot.binding.clusterUUID = workerExecFixtureCluster;
+        snapshot.binding.masterUUID = 0x7124;
+        snapshot.binding.masterBootNs = 900;
+        snapshot.binding.authorityGeneration = 45;
+        snapshot.binding.sourceBundleSHA256 =
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
+        snapshot.binding.targetBundleSHA256 = bundleDigest;
+        snapshot.workerUUID = workerExecFixtureWorker;
+        snapshot.pid = ::getpid();
+        TestNeuron::CrossClusterMasqueGatewayReadinessListener::PeerIdentity identity;
+        if (!TestNeuron::CrossClusterMasqueGatewayReadinessListener::capturePeerIdentityFromProc(snapshot.pid, identity) ||
+            !ProdigyWorkerBundleExecCarrier::readKernelBootID(snapshot.bootID)) _exit(2);
+        snapshot.startTime = identity.startTime;
+        snapshot.targetExecutableSHA256 = executableDigest;
+        snapshot.sourceExecutableSHA256 = executableDigest;
+        if (std::strcmp(mode, "source") == 0)
+          std::swap(snapshot.binding.sourceBundleSHA256, snapshot.binding.targetBundleSHA256);
+        std::shared_ptr<ProdigyPreparedBundleInstall> install;
+        if (interrupted)
+        {
+          snapshot.protocolVersion = TestNeuron::WorkerExecSnapshot::version;
+          snapshot.binding.sourceBundleSHA256 = bundleDigest;
+          snapshot.binding.targetBundleSHA256 = targetDigest;
+          snapshot.targetExecutableSHA256 = targetExecutableDigest;
+          install = std::make_shared<ProdigyPreparedBundleInstall>();
+          String rootPath(root.c_str());
+          if (!prodigyPrepareSelfExecBundleInstall(
+                  targetArchive, rootPath, targetDigest, targetExecutableDigest, *install, &failure) ||
+              !prodigyCapturePreparedBundleInstallPredecessor(
+                  *install, snapshot.predecessorStageRoot, snapshot.predecessorDevice, snapshot.predecessorInode))
+            _exit(8);
+        }
+        if (std::strcmp(mode, "pid") == 0) ++snapshot.pid;
+        if (std::strcmp(mode, "start") == 0) ++snapshot.startTime;
+        if (std::strcmp(mode, "boot") == 0) snapshot.bootID[0] = snapshot.bootID[0] == '0' ? '1' : '0';
+        if (std::strcmp(mode, "archive") == 0) snapshot.binding.targetBundleSHA256 =
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv;
+        if (std::strcmp(mode, "binary") == 0) snapshot.targetExecutableSHA256 =
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv;
+        if (std::strcmp(mode, "cleanup-record") == 0)
+        {
+          snapshot.protocolVersion = TestNeuron::WorkerExecSnapshot::version;
+          snapshot.predecessorStageRoot.assign("/tmp/not-an-owned-predecessor"_ctv);
+          snapshot.predecessorDevice = snapshot.predecessorInode = 1;
+        }
+        if (std::strcmp(mode, "future-version") == 0)
+          snapshot.protocolVersion = TestNeuron::WorkerExecSnapshot::version + 1;
+        String encoded;
+        if (!BitseryEngine::serialize(encoded, snapshot)) _exit(3);
+        int fd = ProdigyWorkerBundleExecCarrier::create(encoded);
+        if (fd < 0 || (::fcntl(fd, F_GETFD) & FD_CLOEXEC) == 0) _exit(4);
+        if (std::strcmp(mode, "revoke-exposure") == 0)
+        {
+          const bool revoked = ProdigyWorkerBundleExecCarrier::exposeForExec(fd) &&
+              ProdigyWorkerBundleExecCarrier::revokeForExec(fd) &&
+              (::fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0 &&
+              std::getenv("PRODIGY_INTERNAL_WORKER_BUNDLE_EXEC_FD") == nullptr;
+          _exit(revoked ? 0 : 20);
+        }
+        if (std::strcmp(mode, "unsealed") == 0)
+        {
+          ::close(fd);
+          fd = Memfd::create("prodigy-worker-bundle-exec", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+          if (fd < 0 || !Memfd::writeAll(fd, encoded) || ::fchmod(fd, 0400) != 0) _exit(5);
+        }
+        if (interrupted)
+        {
+          if (::setenv(workerExecFixtureMode, "source", 1) != 0) _exit(11);
+          TestNeuron worker;
+          worker.finishInterruptedWorkerTransition(
+              std::move(install), fd, executableDigest, failedExec || revokedAfterExchange, failedExec);
+        }
+        if (!ProdigyWorkerBundleExecCarrier::exposeForExec(fd) ||
+            ::setenv(workerExecFixtureMode, mode, 1) != 0) _exit(6);
+        ::execl(executable.c_str(), executable.c_str(), static_cast<char *>(nullptr));
+        _exit(7);
+      }
+      int status = 0;
+      return ::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    };
+    suite.expect(run("positive"), "worker_exec_sealed_single_use_carrier_crosses_exact_exec");
+    suite.expect(run("revoke-exposure"), "worker_exec_exposure_can_be_revoked_before_quiescence");
+    suite.expect(run("source"), "worker_exec_source_reentry_adopts_no_target_authority");
+    struct stat sourceBefore = {}, sourceAfter = {};
+    suite.expect(::stat(executable.c_str(), &sourceBefore) == 0 &&
+                     run("target-exec-failed") &&
+                     ::stat(executable.c_str(), &sourceAfter) == 0 &&
+                     sourceBefore.st_dev == sourceAfter.st_dev && sourceBefore.st_ino == sourceAfter.st_ino,
+                 "worker_exec_failed_target_restores_and_executes_exact_source");
+    suite.expect(run("late-revocation") &&
+                     ::stat(executable.c_str(), &sourceAfter) == 0 &&
+                     sourceBefore.st_dev == sourceAfter.st_dev && sourceBefore.st_ino == sourceAfter.st_ino,
+                 "worker_exec_revocation_after_quiesce_executes_exact_unpublished_source");
+    suite.expect(run("late-revocation-after-exchange") &&
+                     ::stat(executable.c_str(), &sourceAfter) == 0 &&
+                     sourceBefore.st_dev == sourceAfter.st_dev && sourceBefore.st_ino == sourceAfter.st_ino,
+                 "worker_exec_revocation_after_exchange_restores_and_executes_exact_source");
+    suite.expect(std::distance(std::filesystem::directory_iterator(scratch),
+                              std::filesystem::directory_iterator()) == 1,
+                 "worker_exec_rollback_removes_only_the_rejected_successor_stage");
+    suite.expect(run("unsealed"), "worker_exec_unsealed_descriptor_is_rejected");
+    suite.expect(run("pid"), "worker_exec_changed_process_pid_is_rejected");
+    suite.expect(run("start"), "worker_exec_changed_process_starttime_is_rejected");
+    suite.expect(run("boot"), "worker_exec_changed_kernel_boot_id_is_rejected");
+    suite.expect(run("archive"), "worker_exec_wrong_installed_archive_is_rejected");
+    suite.expect(run("binary"), "worker_exec_wrong_proc_self_exe_is_rejected");
+    suite.expect(run("cleanup-record"), "worker_exec_v5_unowned_predecessor_record_is_rejected");
+    suite.expect(run("future-version"), "worker_exec_future_carrier_version_is_rejected");
+  }
+  error.clear();
+  std::filesystem::remove_all(scratch, error);
+  suite.expect(!error, "worker_exec_fixture_files_removed");
+
+  TestNeuron::WorkerExecSnapshot malformed;
+  TestNeuron::WorkerExecSnapshot cleanupRecord;
+  cleanupRecord.predecessorStageRoot.assign("/opt/prodigy.incoming.A1b2C3"_ctv);
+  cleanupRecord.predecessorDevice = 12;
+  cleanupRecord.predecessorInode = 34;
+  String cleanupRecordBytes;
+  TestNeuron::WorkerExecSnapshot decodedCleanupRecord;
+  suite.expect(BitseryEngine::serialize(cleanupRecordBytes, cleanupRecord) &&
+                   BitseryEngine::deserializeSafe(cleanupRecordBytes, decodedCleanupRecord) &&
+                   decodedCleanupRecord.protocolVersion == TestNeuron::WorkerExecSnapshot::version &&
+                   decodedCleanupRecord.predecessorStageRoot == cleanupRecord.predecessorStageRoot &&
+                   decodedCleanupRecord.predecessorDevice == cleanupRecord.predecessorDevice &&
+                   decodedCleanupRecord.predecessorInode == cleanupRecord.predecessorInode,
+               "worker_exec_v5_predecessor_record_round_trips");
+  TestNeuron::WorkerExecSnapshot legacyRecord;
+  legacyRecord.protocolVersion = TestNeuron::WorkerExecSnapshot::legacyVersion;
+  String legacyRecordBytes;
+  TestNeuron::WorkerExecSnapshot decodedLegacyRecord;
+  suite.expect(BitseryEngine::serialize(legacyRecordBytes, legacyRecord) &&
+                   BitseryEngine::deserializeSafe(legacyRecordBytes, decodedLegacyRecord) &&
+                   decodedLegacyRecord.protocolVersion == TestNeuron::WorkerExecSnapshot::legacyVersion &&
+                   decodedLegacyRecord.predecessorStageRoot.empty() &&
+                   decodedLegacyRecord.predecessorDevice == 0 && decodedLegacyRecord.predecessorInode == 0,
+               "worker_exec_v4_carrier_remains_cleanup_record_free");
+  TestNeuron::WorkerExecEndpointProof row;
+  row.endpoint.containerUUID = 0x7310;
+  row.endpoint.containerID = 0x12000403;
+  row.endpoint.containerPort = 443;
+  row.endpoint.externalPort = 444;
+  row.endpoint.protocol = IPPROTO_TCP;
+  row.endpoint.ownerGeneration = 1;
+  row.endpoint.mapIDs = { 1, 2, 3, 4, 5, 6 };
+  row.endpoint.revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
+  row.process.pid = 44;
+  row.process.startTime = row.process.netnsDevice = row.process.netnsInode = 1;
+  row.process.cgroupLeaf = "/containers.slice/test.slice/leaf"_ctv;
+  row.cgroupDevice = row.cgroupInode = row.deploymentID = 1;
+  row.containerArtifactSHA256 = row.endpoint.revision;
+  malformed.endpoints.push_back(row);
+  suite.expect(TestNeuron::workerExecSnapshotRowsValid(malformed), "worker_exec_canonical_endpoint");
+  malformed.endpoints.push_back(row);
+  suite.expect(!TestNeuron::workerExecSnapshotRowsValid(malformed), "worker_exec_duplicate_endpoint_rejected");
+  malformed.endpoints.back().endpoint.containerUUID++;
+  suite.expect(!TestNeuron::workerExecSnapshotRowsValid(malformed), "worker_exec_same_container_id_cannot_name_two_owners");
+
+  ProdigyWorkerBundleTransitionBinding retiredBinding = {};
+  retiredBinding.operationID = 0x7191;
+  retiredBinding.sourceBundleSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
+  retiredBinding.targetBundleSHA256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv;
+  retiredBinding.clusterUUID = workerExecFixtureCluster;
+  retiredBinding.masterUUID = 0x7192;
+  retiredBinding.masterBootNs = 1;
+  retiredBinding.authorityGeneration = 1;
+  TestNeuron retirement;
+  suite.expect(retirement.recordWorkerCarrierRetirementForTest(retiredBinding, 9, true) &&
+      retirement.workerCarrierRetirementTombstoneMatchesForTest(retiredBinding, 9) &&
+      !retirement.workerCarrierRetirementTombstoneMatchesForTest(retiredBinding, 10),
+      "worker_carrier_retirement_tombstone_replies_to_lost_receipt_retry_only");
+  auto mismatchedRetirementBinding = retiredBinding;
+  ++mismatchedRetirementBinding.operationID;
+  suite.expect(!retirement.workerCarrierRetirementTombstoneMatchesForTest(mismatchedRetirementBinding, 9),
+      "worker_carrier_retirement_tombstone_rejects_mismatched_duplicate");
+  suite.expect(retirement.retiredReceiptCannotAdoptEndpointsForTest(retiredBinding),
+      "worker_retired_rows_only_verify_matching_existing_owners_and_require_authenticated_stream");
+  suite.expect(retirement.pendingRetainedApplicationControlBlocksRetirementForTest(retiredBinding),
+      "worker_retirement_requires_live_restored_application_control_receive");
+  suite.expect(retirement.rejectPreparedWorkerBeforeQuiescenceForTest(retiredBinding),
+      "worker_preparation_refusal_preserves_incumbent_and_exact_refusal_for_authenticated_retry");
+
+  ProdigyWorkerBundleTransitionBinding faultBinding = {};
+  faultBinding.operationID = 0x7121;
+  faultBinding.sourceBundleSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
+  faultBinding.targetBundleSHA256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv;
+  TestNeuron::WorkerExecFault fault = TestNeuron::WorkerExecFault::none;
+  const String exactFault = "v1|late-revocation|0x7123|0x7122|7|0x7121|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"_ctv;
+  suite.expect(TestNeuron::parseWorkerExecFaultDescriptor(exactFault, 0x7123, 0x7122, 7, faultBinding, fault) &&
+                   fault == TestNeuron::WorkerExecFault::lateRevocation,
+               "worker_exec_fault_descriptor_binds_exact_transition");
+  suite.expect(!TestNeuron::parseWorkerExecFaultDescriptor(
+                   "v1|target-exec-failed|0x7123|0x7122|8|0x7121|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"_ctv,
+                   0x7123, 0x7122, 7, faultBinding, fault),
+               "worker_exec_fault_descriptor_rejects_wrong_machine_index");
+  suite.expect(!TestNeuron::parseWorkerExecFaultDescriptor(
+                   "v1|late-revocation|0x7123|0x7122|7|0x7120|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"_ctv,
+                   0x7123, 0x7122, 7, faultBinding, fault),
+               "worker_exec_fault_descriptor_rejects_wrong_operation");
+  char faultPath[] = "/tmp/prodigy-worker-exec-fault.XXXXXX";
+  const int faultFD = ::mkstemp(faultPath);
+  const bool faultPrepared = faultFD >= 0 && ::fchmod(faultFD, 0600) == 0 &&
+      ::write(faultFD, exactFault.data(), exactFault.size()) == ssize_t(exactFault.size()) && ::close(faultFD) == 0;
+  const auto consumedFault = faultPrepared ? TestNeuron::takeWorkerExecFaultDescriptor(
+      faultPath, 0x7123, 0x7122, 7, faultBinding) : TestNeuron::WorkerExecFault::none;
+  suite.expect(consumedFault == TestNeuron::WorkerExecFault::lateRevocation &&
+                   TestNeuron::takeWorkerExecFaultDescriptor(faultPath, 0x7123, 0x7122, 7, faultBinding) ==
+                       TestNeuron::WorkerExecFault::none && ::access(faultPath, F_OK) != 0,
+               "worker_exec_fault_descriptor_is_one_shot");
+  if (faultFD >= 0) ::unlink(faultPath);
+}
+
 int main()
 {
+  if (const char *mode = std::getenv(workerExecFixtureMode)) return verifyWorkerExecSuccessor(mode);
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "worker-exec-carrier") == 0)
+  {
+    TestSuite suite = {};
+    testWorkerExecCarrier(suite);
+    std::fprintf(stderr, "WORKER_EXEC_CARRIER failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "hot-retained-storage") == 0)
+  {
+    TestSuite suite = {};
+    testHotRetainedStoreReadbackReceipt(suite);
+    testHotRetainedStorage(suite);
+    std::printf("HOT_RETAINED_STORAGE_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "hardware-inventory-retry") == 0)
   {
@@ -1777,8 +2492,17 @@ int main()
     std::printf("STORAGE_TELEMETRY_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "hot-readback-receipt") == 0)
+  {
+    TestSuite suite = {};
+    testHotRetainedStoreReadbackReceipt(suite);
+    std::printf("HOT_READBACK_RECEIPT_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   TestSuite suite = {};
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
+  testHotRetainedStoreReadbackReceipt(suite);
   const bool gatewayStateUploadRecoveryOnly =
       std::getenv("PRODIGY_TEST_GATEWAY_STATE_UPLOAD_RECOVERY_ONLY") != nullptr;
   const char *only = std::getenv("PRODIGY_TEST_ONLY");
