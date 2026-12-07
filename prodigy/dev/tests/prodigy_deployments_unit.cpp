@@ -16656,7 +16656,7 @@ int main(void)
       seedCommonPlan(*successor, false);
       successor->plan.config.versionID = versionID;
       successor->plan.stateless.nBase = 1;
-      successor->plan.canaryCount = 1;
+      successor->plan.canaryCount = 2;
       successor->plan.canariesMustLiveForMinutes = 1;
       successor->plan.moveConstructively = true;
       successor->plan.config.architecture = nametagCurrentBuildMachineArchitecture();
@@ -16680,27 +16680,32 @@ int main(void)
       suite.expect(previous->containers.size() == 3 && retained[0]->state == ContainerState::healthy && retained[1]->state == ContainerState::healthy && retained[2]->state == ContainerState::healthy,
                    "canary_surplus_retirement_unhealthy_canary_preserves_brain_and_worker_instances");
 
-      ContainerView *canary = nullptr;
+      Vector<ContainerView *> canaries = {};
       for (ContainerView *container : healthy->containers)
       {
         if (container && container->lifetime == ApplicationLifetime::canary)
         {
-          canary = container;
-          break;
+          canaries.push_back(container);
         }
       }
-      suite.expect(canary != nullptr, "canary_surplus_retirement_materializes_successor_canary");
-      if (canary)
+      suite.expect(canaries.size() == 2, "canary_surplus_retirement_materializes_full_successor_canary_cohort");
+      if (canaries.size() == 2)
       {
-        healthy->containerIsHealthy(canary);
+        healthy->containerIsHealthy(canaries[0]);
+        healthy->dispatchTimeout(&canaryLifetime);
+        suite.expect(healthy->state == DeploymentState::canaries && previous->state == DeploymentState::running &&
+                         healthy->nHealthyCanary == 1 && healthy->nTargetCanary == 2,
+                     "canary_surplus_retirement_partial_healthy_cohort_ignores_lifetime_expiry");
+
+        healthy->containerIsHealthy(canaries[1]);
         healthy->dispatchTimeout(&canaryLifetime);
       }
       suite.expect(previous->state == DeploymentState::decommissioning,
                    "canary_surplus_retirement_healthy_timeout_decommissions_predecessor");
       suite.expect(previous->containers.empty() && healthy->waitingOnContainers.size() == 3,
                    "canary_surplus_retirement_healthy_timeout_queues_all_three_retained_destructions");
-      suite.expect(healthy->nTargetBase == 1 && healthy->nDeployedBase == 1 && healthy->nHealthyBase == 1,
-                   "canary_surplus_retirement_healthy_timeout_keeps_successor_target_one");
+      suite.expect(healthy->nTargetBase == 1 && healthy->nDeployedBase == 2 && healthy->nHealthyBase == 2,
+                   "canary_surplus_retirement_healthy_timeout_promotes_full_two_canary_cohort");
 
       // This is the normal post-Neuron kill acknowledgement callback. Do not
       // clear waiters or manually delete retained views; the callback owns both.

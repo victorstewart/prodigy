@@ -4504,6 +4504,14 @@ private:
 
   static void reportSpinContainerFailure(const ContainerPlan& plan, const String& report)
   {
+    String containerUUID = {};
+    containerUUID.assignItoh(plan.uuid);
+    String failureText = {};
+    failureText.assign(report);
+    std::fprintf(stderr,
+                 "neuron container launch failed uuid=%s systemKind=%u reason=%s\n",
+                 containerUUID.c_str(), unsigned(plan.system.kind), failureText.c_str());
+    std::fflush(stderr);
     if (thisNeuron)
     {
       if (plan.config.type == ApplicationType::task && plan.taskAttemptNumber > 0)
@@ -14784,11 +14792,15 @@ public:
           ((container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway) != (gatewayDirectoryFD >= 0)))
       {
         String startupFailure = {};
-        startupFailure.snprintf<"read={} signal={} idMapPID={} userns={}"_ctv>(
-            startupRead,
-            startupPayload.startSignal,
-            startupPayload.idMapPID,
-            int(childUsesUserNamespace));
+        startupFailure.snprintf<"read={itoa} signal={itoa} idMapPID={itoa} userns={itoa} ancillary={itoa} flags={itoa} gatewayFD={itoa} gatewayRequired={itoa}"_ctv>(
+            int64_t(startupRead),
+            uint64_t(startupPayload.startSignal),
+            int64_t(startupPayload.idMapPID),
+            uint64_t(childUsesUserNamespace),
+            uint64_t(ancillaryValid),
+            uint64_t(startupMessage.msg_flags),
+            int64_t(gatewayDirectoryFD),
+            uint64_t(container->plan.system.kind == SystemContainerKind::crossClusterMasqueGateway));
         failStartup("startup sync failed", &startupFailure);
       }
 

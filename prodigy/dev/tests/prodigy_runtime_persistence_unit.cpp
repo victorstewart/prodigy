@@ -5,6 +5,7 @@
 #include <cstdio>
 
 #include <prodigy/dev/tests/persistence_fixture.h>
+#include <prodigy/dev/tests/acme_lineage_fixture.h>
 
 class RuntimeTestNeuronIaaS final : public NeuronIaaS {
 public:
@@ -1163,6 +1164,183 @@ static void testProductionOrdinarySnapshotBackpressureCoalesces(TestSuite& suite
   io.reset();
   (void)network.shutdown();
   store.close();
+  persistentLocalBrainState = {};
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+}
+
+static void testProductionACMELineageByteBackpressureRecoversAndRestores(TestSuite& suite)
+{
+  PersistenceRing ring;
+  ScopedPersistentRoot root;
+  ProdigyPersistentStateStore store(root.path);
+  auto io = ProdigyArtifactIO::startOwned();
+  suite.expect(io != nullptr, "runtime_acme_byte_backpressure_worker_starts");
+  if (!io) return;
+
+  persistentLocalBrainState = {};
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+  auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io);
+  ProdigyHostControlNetwork network;
+  std::atomic<bool> releaseFiller = false;
+  bool fillerCompleted = false;
+  uint32_t firstReceipts = 0, secondReceipts = 0;
+  bool firstDurable = false, secondDurable = false;
+  uint64_t expectedGeneration = 0;
+  String expectedCert = {}, expectedKey = {};
+
+  {
+    ProdigyBrain brain(network, writer);
+    brain.weAreMaster = true;
+    brain.masterAuthorityEpoch = 1;
+    brain.brainConfig.clusterUUID = 0xACCE551;
+    const Vector<String> domains {"api.example.com"_ctv};
+    const std::filesystem::path lineage =
+        std::filesystem::absolute(root.path.c_str()) / "live" / "app-acme-pressure-api";
+    std::filesystem::create_directories(lineage);
+    String certPem = {}, keyPem = {};
+    const bool generated = generateACMELineage(lineage, domains, certPem, keyPem);
+    suite.expect(generated, "runtime_acme_byte_backpressure_generates_staging_lineage");
+    if (!generated)
+    {
+      writer.reset();
+      io->stop();
+      ring.drainStoppedIO();
+      return;
+    }
+
+    PublicTlsCertificateState certificate = {};
+    certificate.spec.applicationID = 91;
+    certificate.spec.deploymentID = (uint64_t(91) << 48) | 1;
+    certificate.spec.wormholeName = "api"_ctv;
+    certificate.spec.identityName = "api-public"_ctv;
+    certificate.spec.domains = domains;
+    certificate.spec.issuer = "letsencrypt"_ctv;
+    certificate.spec.keyType = "ecdsa"_ctv;
+    certificate.spec.staging = true;
+    certificate.certbotCertName = "app-acme-pressure-api"_ctv;
+    const std::string lineageText = lineage.string();
+    certificate.lineagePath.assign(lineageText.data(), lineageText.size());
+    brain.masterAuthorityRuntimeState.publicTlsCertificates.push_back(certificate);
+
+    AcmeLineageImportRequest request = {};
+    request.clusterUUID = brain.brainConfig.clusterUUID;
+    request.applicationID = certificate.spec.applicationID;
+    request.deploymentID = certificate.spec.deploymentID;
+    request.wormholeName = certificate.spec.wormholeName;
+    request.certName = certificate.certbotCertName;
+    request.lineagePath = certificate.lineagePath;
+    request.renewedDomains = domains;
+    AcmeLineageImportResponse first = {}, duplicate = {};
+
+    const bool fillerAdmitted = io->submit(ProdigyArtifactIO::maximumBytes - 1,
+        [&] {
+          while (!releaseFiller.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }, [&] { fillerCompleted = true; }, [&](std::exception_ptr) { Ring::exit = true; });
+    suite.expect(fillerAdmitted && io->admission(2) == ProdigyArtifactIO::Admission::byteCapacity,
+                 "runtime_acme_byte_backpressure_reserves_shared_byte_budget");
+    const bool firstAccepted = brain.importACMELineage(request, first, [&](bool durable) {
+      ++firstReceipts;
+      firstDurable = durable;
+    });
+    const bool duplicateAccepted = brain.importACMELineage(request, duplicate, [&](bool durable) {
+      ++secondReceipts;
+      secondDurable = durable;
+    });
+    if (!firstAccepted || !duplicateAccepted)
+      std::fprintf(stderr, "ACME fixture rejected: %s %s\n", first.failure.c_str(), duplicate.failure.c_str());
+    suite.expect(fillerAdmitted && firstAccepted && duplicateAccepted && firstReceipts == 0 && secondReceipts == 0,
+                 "runtime_acme_byte_backpressure_holds_coalesced_import_receipts");
+
+    releaseFiller = true;
+    bool heartbeatRan = false;
+    ring.tickAction = [&] {
+      if (fillerCompleted && !heartbeatRan)
+      {
+        heartbeatRan = true;
+        brain.runBrainPeerHeartbeatTick();
+      }
+      if (heartbeatRan && firstReceipts == 1 && secondReceipts == 1)
+      {
+        expectedGeneration = brain.masterAuthorityRuntimeState.publicTlsCertificates[0].generation;
+        expectedCert = brain.masterAuthorityRuntimeState.publicTlsCertificates[0].identity.certPem;
+        expectedKey = brain.masterAuthorityRuntimeState.publicTlsCertificates[0].identity.keyPem;
+        Ring::exit = true;
+        return;
+      }
+      ring.armTick(1);
+    };
+    ring.armTick(1);
+    ring.armDeadline(3000);
+    Ring::start();
+
+    const auto& durable = brain.masterAuthorityRuntimeState.publicTlsCertificates[0];
+    suite.expect(!ring.timedOut && heartbeatRan && firstReceipts == 1 && secondReceipts == 1 &&
+                     firstDurable && secondDurable && durable.generation == 1 &&
+                     durable.identity.certPem.equals(certPem) && durable.identity.keyPem.equals(keyPem),
+                 "runtime_acme_byte_backpressure_retries_one_generation_and_completes_all_waiters");
+    if (firstDurable && secondDurable)
+    {
+      AcmeLineageImportResponse replay = {};
+      bool replayDurable = false;
+      suite.expect(brain.importACMELineage(request, replay, [&](bool result) { replayDurable = result; }) &&
+                       replayDurable && replay.generation == durable.generation,
+                   "runtime_acme_byte_backpressure_durable_replay_reuses_generation");
+    }
+    suite.expect(writer->drainForExec(), "runtime_acme_byte_backpressure_drains_writer");
+  }
+
+  writer.reset();
+  io->stop();
+  ring.drainStoppedIO();
+  io.reset();
+  (void)network.shutdown();
+  store.close();
+
+  ProdigyPersistentStateStore reopened(root.path);
+  ProdigyPersistentBrainSnapshot restored = {};
+  String failure = {};
+  const bool loaded = reopened.loadBrainSnapshot(restored, &failure);
+  const bool hasCertificate = restored.masterAuthority.runtimeState.publicTlsCertificates.empty() == false;
+  const PublicTlsCertificateState *certificate =
+      hasCertificate ? &restored.masterAuthority.runtimeState.publicTlsCertificates[0] : nullptr;
+  suite.expect(loaded && certificate && certificate->generation == expectedGeneration &&
+                   certificate->identity.certPem.equals(expectedCert) && certificate->identity.keyPem.equals(expectedKey) &&
+                   certificate->spec.deploymentID == ((uint64_t(91) << 48) | 1) &&
+                   certificate->spec.wormholeName.equal("api"_ctv) && certificate->lastSuccessMs > 0,
+               "runtime_acme_byte_backpressure_disposable_restart_restores_durable_lineage");
+  if (loaded && certificate && reopened.loadBootState(persistentBootState, &failure))
+  {
+    persistedBrainSnapshot = std::move(restored);
+    havePersistedBrainSnapshot = true;
+    ProdigyHostControlNetwork restartedNetwork;
+    {
+      ProdigyBrain restarted(restartedNetwork);
+      DeploymentPlan plan = {};
+      plan.config.applicationID = 91;
+      plan.config.versionID = 1;
+      WormholePublicTLSConfig tls = {};
+      tls.wormholeName = "api"_ctv;
+      tls.identityName = "api-public"_ctv;
+      plan.publicTLS.push_back(std::move(tls));
+      CredentialBundle credentials = {};
+      uint64_t generation = 0;
+      suite.expect(restarted.buildPublicTlsBundleForContainer(plan, credentials, generation) &&
+                       generation == expectedGeneration && credentials.tlsIdentities.size() == 1 &&
+                       credentials.tlsIdentities[0].certPem.equals(expectedCert) &&
+                       credentials.tlsIdentities[0].keyPem.equals(expectedKey),
+                   "runtime_acme_byte_backpressure_restarted_brain_uses_durable_lineage");
+    }
+    (void)restartedNetwork.shutdown();
+  }
+  else
+  {
+    suite.expect(false, "runtime_acme_byte_backpressure_restores_brain_boot_state");
+  }
+  reopened.close();
   persistentLocalBrainState = {};
   persistentBootState = {};
   persistedBrainSnapshot = {};
@@ -3322,6 +3500,12 @@ int main(void)
     return suite.failed == 0 ? 0 : 1;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "acme-lineage-byte-backpressure") == 0)
+  {
+    testProductionACMELineageByteBackpressureRecoversAndRestores(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "writer-schema-detachment") == 0)
   {
     testPersistentWriterPreservesTransportLifecycleSchema(suite);
@@ -3347,6 +3531,7 @@ int main(void)
   testTerminalLocalBrainFenceOverridesOlderSnapshot(suite);
   testProductionPersistenceAdmissionFromArtifactCompletion(suite);
   testProductionOrdinarySnapshotBackpressureCoalesces(suite);
+  testProductionACMELineageByteBackpressureRecoversAndRestores(suite);
   testProductionTopologySnapshotOverlap(suite);
   testPersistentWriterDetachesViewBackedSchemaFields(suite);
   testPersistentWriterRetainedAccountingChargesManyShortStrings(suite);

@@ -279,6 +279,12 @@ static void testV1CompatibilityAndV2PairedStatelessFraming(TestSuite& suite)
                    decodedV2.intents[0].bootstrap.equals(v2.intents[0].bootstrap),
                "container_retirement_v2_paired_framing_and_legacy_reader_rejection");
 
+  ProdigyContainerRetirementJournal unknownFormat = v2;
+  unknownFormat.version = UINT8_MAX;
+  suite.expect(!prodigyContainerRetirementJournalVersionSupported(unknownFormat.version, UINT8_MAX) &&
+                   !prodigyValidateContainerRetirementJournal(unknownFormat),
+               "future_reader_capability_does_not_authorize_unknown_stored_format");
+
   ProdigyContainerRetirementJournal accidentalV1 = v2;
   accidentalV1.version = ProdigyContainerRetirementJournal::legacyVersion;
   suite.expect(prodigyValidateContainerRetirementJournal(accidentalV1) == false,

@@ -31352,7 +31352,7 @@ LOCAL_RUNTIME
   bool installRecordedGatewayPair(const MothershipProdigyCluster& local,
       const CrossClusterMasqueGatewayAuthority& authority,
       const MothershipProdigyCluster *peer, const CrossClusterMasqueGatewayAuthority& reciprocal,
-      String& failure)
+      String& failure, const std::function<bool(String&)>& afterAuthorityCommit = {})
   {
     auto both = [&](auto&& install) {
       return install(local, authority) && (!peer || install(*peer, reciprocal));
@@ -31365,6 +31365,11 @@ LOCAL_RUNTIME
           ProdigyCrossClusterMasqueGatewayAuthorityResponse response;
           return commitCrossClusterMasqueGatewayAuthority(site, gateway, response, failure);
         })) return false;
+    // A disposable virtual-datacenter pair has no ambient public underlay.
+    // Its operation-owned carrier is activated by this same Mothership process
+    // once both reciprocal authorities are durable and before either gateway
+    // receives launch credentials, keeping the transition under one owner.
+    if (afterAuthorityCommit && !afterAuthorityCommit(failure)) return false;
     auto installSecret = [&](const auto& site, const auto& gateway) {
       return installCrossClusterPrivateBGPSecret(site, gateway, failure);
     };
@@ -32846,8 +32851,23 @@ LOCAL_RUNTIME
                 reciprocalRecorded, reciprocalResumed, &failure);
         }
         if (valid)
+        {
+          std::function<bool(String&)> activateVirtualCarrier = {};
+          if (configurePair && mothershipClusterUsesVirtualDatacenter(*localCluster) &&
+              mothershipClusterUsesVirtualDatacenter(*reciprocalCluster))
+          {
+            activateVirtualCarrier = [&](String& activationFailure) {
+              const auto& connector = recorded.localRole == CrossClusterMasqueGatewayRole::connector ?
+                  recorded : reciprocalRecorded;
+              const auto& listener = recorded.localRole == CrossClusterMasqueGatewayRole::listener ?
+                  recorded : reciprocalRecorded;
+              return activateValidatedPairControlMasqueTransit(
+                  intent, connector.localMachineUUID, listener.localMachineUUID, activationFailure);
+            };
+          }
           valid = installRecordedGatewayPair(*localCluster, recorded, reciprocalCluster,
-                  reciprocalRecorded, failure);
+                  reciprocalRecorded, failure, activateVirtualCarrier);
+        }
       }
     }
     else if (valid && (action == "query"_ctv || action == "readiness"_ctv || action == "withdraw"_ctv))
@@ -33404,6 +33424,18 @@ LOCAL_RUNTIME
     return true;
   }
 
+  bool activateValidatedPairControlMasqueTransit(
+      const MothershipClusterPairEnrollmentIntent& intent,
+      uint128_t connectorMachineUUID,
+      uint128_t listenerMachineUUID,
+      String& failure)
+  {
+    Vector<String> arguments = {};
+    return validatePairControlMasqueTransit(
+               intent, connectorMachineUUID, listenerMachineUUID, arguments, failure) &&
+        mothershipRunVirtualDatacenterProvider(std::move(arguments), &failure);
+  }
+
   void runTestClusterPairControl(int argc, char *argv[])
   {
     String failure = {}, action = {};
@@ -33464,9 +33496,8 @@ LOCAL_RUNTIME
     }
     if (valid && action == "masque"_ctv)
     {
-      Vector<String> arguments = {};
-      valid = validatePairControlMasqueTransit(intent, masqueLocalMachineUUID, masquePeerMachineUUID, arguments, failure) &&
-          mothershipRunVirtualDatacenterProvider(std::move(arguments), &failure);
+      valid = activateValidatedPairControlMasqueTransit(
+          intent, masqueLocalMachineUUID, masquePeerMachineUUID, failure);
     }
 
     if (valid && action != "masque"_ctv && !(action == "remove"_ctv && intent.testControlBoundaryClosed))

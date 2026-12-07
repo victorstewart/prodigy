@@ -1322,6 +1322,8 @@ static void testPairControlMasqueTransitContract(TestSuite& suite)
                    script.find("pair_control_masque_bind_source_machine") != std::string::npos &&
                    script.find("pair_control_masque_machine_route_exact") != std::string::npos &&
                    script.find("dev \"$device\" src \"$source\"") != std::string::npos &&
+                   script.find("\"$pair_control_masque_source_router\" bond0 \"$pair_control_masque_source_public6\"") != std::string::npos &&
+                   script.find("\"$pair_control_masque_source_router\" bond0 \"$pair_control_masque_source_private6\"") == std::string::npos &&
                    script.find("pair_control_validate_masque_inside") != std::string::npos,
                "pair_masque_provider_admits_one_journaled_udp_128_tuple_and_source_pinned_machine_route");
   suite.expect(script.find("pair_control_masque_source_public6") != std::string::npos &&
@@ -1331,11 +1333,14 @@ static void testPairControlMasqueTransitContract(TestSuite& suite)
                    script.find("--to-source \"$pair_control_masque_destination_router\"") != std::string::npos,
                "pair_masque_provider_derives_unique_connector_public_identity_and_journals_exact_reverse_snat");
   suite.expect(cpp.find("validatePairControlMasqueTransit") != std::string::npos &&
+                   cpp.find("activateValidatedPairControlMasqueTransit") != std::string::npos &&
                    cpp.find("loadCrossClusterMasqueGateway(intent.pairUUID, localMachineUUID") != std::string::npos &&
                    cpp.find("local.localRole != CrossClusterMasqueGatewayRole::connector") != std::string::npos &&
                    cpp.find("peer.localRole != CrossClusterMasqueGatewayRole::listener") != std::string::npos &&
+                   cpp.find("mothershipClusterUsesVirtualDatacenter(*localCluster)") != std::string::npos &&
+                   cpp.find("intent, connector.localMachineUUID, listener.localMachineUUID, activationFailure") != std::string::npos &&
                    cpp.find("action == \"masque\"_ctv") != std::string::npos,
-               "pair_masque_cli_derives_tuple_from_reciprocal_enrolled_authority");
+               "pair_masque_owner_derives_tuple_from_reciprocal_authority_and_activates_vdc_carrier_inline");
 }
 
 int main()

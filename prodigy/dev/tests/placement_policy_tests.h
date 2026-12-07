@@ -247,6 +247,84 @@ static void testPlacementPolicySpinAdmission(TestSuite& suite)
   brain.activeMotherships.erase(&stream);
 }
 
+static void testSingleMachineRoutablePrefixPlacementAdmission(TestSuite& suite)
+{
+  constexpr uint16_t app = 61'005;
+  constexpr uint128_t owner = uint128_t(0x5001);
+  DeploymentPlan plan = makeDeploymentPlan(app, 8);
+  Wormhole wormhole = {};
+  wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
+  wormhole.routablePrefixUUID = uint128_t(0x5101);
+  plan.wormholes.push_back(wormhole);
+
+  DistributableExternalSubnet prefix = {};
+  prefix.uuid = wormhole.routablePrefixUUID;
+  prefix.ingressScope = RoutableIngressScope::singleMachine;
+  prefix.machineUUID = owner;
+  Vector<DistributableExternalSubnet> prefixes = {prefix};
+  const auto ownerPolicy = placementPolicyForTest(
+      app, 8, "123e4567-e89b-42d3-a456-426614174005", {owner});
+  String failure = {};
+
+  suite.expect(!prodigyStatelessWormholePlacementAdmissionFeasible(
+                   plan, plan.stateless.nBase, prefixes, &ownerPolicy, &failure) &&
+                   failure.equals("stateless maxPerMachineRatio cannot satisfy single-machine registered routable prefix ingress"_ctv),
+               "single_machine_routable_prefix_rejects_impossible_static_machine_spread");
+
+  plan.stateless.maxPerMachineRatio = 1.0f;
+  suite.expect(prodigyStatelessWormholePlacementAdmissionFeasible(plan, plan.stateless.nBase, prefixes, &ownerPolicy, &failure),
+               "single_machine_routable_prefix_accepts_two_replicas_with_full_machine_ratio");
+
+  plan.stateless.maxPerMachineRatio = 0.5f;
+  plan.stateless.maxPerRackRatio = 1.0f;
+  suite.expect(prodigyStatelessWormholePlacementAdmissionFeasible(plan, 4, prefixes, &ownerPolicy, &failure),
+               "single_machine_routable_prefix_accepts_base_when_inherited_surge_expands_steady_target");
+
+  plan.stateless.nBase = 1;
+  plan.stateless.maxPerMachineRatio = 0.5f;
+  plan.stateless.maxPerRackRatio = 0.5f;
+  suite.expect(prodigyStatelessWormholePlacementAdmissionFeasible(plan, plan.stateless.nBase, prefixes, &ownerPolicy, &failure),
+               "single_machine_routable_prefix_accepts_one_replica_with_fractional_ratio");
+
+  plan.canaryCount = 2;
+  suite.expect(!prodigyStatelessWormholePlacementAdmissionFeasible(plan, 4, prefixes, &ownerPolicy, &failure) &&
+                   failure.equals("stateless maxPerMachineRatio cannot satisfy single-machine registered routable prefix ingress"_ctv),
+               "single_machine_routable_prefix_inherited_surge_cannot_expand_canary_machine_limit");
+  plan.stateless.maxPerMachineRatio = 1.0f;
+  suite.expect(!prodigyStatelessWormholePlacementAdmissionFeasible(plan, 4, prefixes, &ownerPolicy, &failure) &&
+                   failure.equals("stateless maxPerRackRatio cannot satisfy single-machine registered routable prefix ingress"_ctv),
+               "single_machine_routable_prefix_requires_room_for_both_canaries_on_the_owner_rack");
+  plan.stateless.maxPerRackRatio = 1.0f;
+  suite.expect(prodigyStatelessWormholePlacementAdmissionFeasible(plan, 4, prefixes, &ownerPolicy, &failure),
+               "single_machine_routable_prefix_admits_full_canary_and_base_cohorts");
+
+  plan.stateless.maxPerMachineRatio = 0.5f;
+  plan.stateless.maxPerRackRatio = 0.5f;
+  prefixes[0].ingressScope = RoutableIngressScope::switchboardFleet;
+  plan.stateless.nBase = 2;
+  suite.expect(prodigyStatelessWormholePlacementAdmissionFeasible(plan, plan.stateless.nBase, prefixes, &ownerPolicy, &failure),
+               "cluster_wide_routable_prefix_preserves_static_anti_affinity_plan");
+
+  prefixes[0].ingressScope = RoutableIngressScope::singleMachine;
+  const auto excludedPolicy = placementPolicyForTest(
+      app, 8, "123e4567-e89b-42d3-a456-426614174006", {uint128_t(0x5002)});
+  suite.expect(!prodigyStatelessWormholePlacementAdmissionFeasible(plan, plan.stateless.nBase, prefixes, &excludedPolicy, &failure) &&
+                   failure.equals("committed placement policy excludes registered routable prefix machine owner"_ctv),
+               "single_machine_routable_prefix_rejects_conflicting_elected_policy");
+
+  plan.stateless.maxPerMachineRatio = 1.0f;
+  DistributableExternalSubnet conflicting = prefix;
+  conflicting.uuid = uint128_t(0x5102);
+  conflicting.machineUUID = uint128_t(0x5002);
+  prefixes.push_back(conflicting);
+  Wormhole conflictingWormhole = wormhole;
+  conflictingWormhole.routablePrefixUUID = conflicting.uuid;
+  plan.wormholes.push_back(conflictingWormhole);
+  suite.expect(!prodigyStatelessWormholePlacementAdmissionFeasible(plan, plan.stateless.nBase, prefixes, &ownerPolicy, &failure) &&
+                   failure.equals("registered routable prefixes require incompatible single-machine owners"_ctv),
+               "single_machine_routable_prefix_rejects_mutually_incompatible_owners");
+}
+
 static void testPlacementPolicyRestoreAndEligibility(TestSuite& suite)
 {
   TestBrain source = {};
@@ -280,5 +358,6 @@ static void testPlacementPolicyTests(TestSuite& suite)
   testPlacementPolicyCommitDurabilityAndReplay(suite);
   testPlacementPolicyCapabilityAndAdmissionGuards(suite);
   testPlacementPolicySpinAdmission(suite);
+  testSingleMachineRoutablePrefixPlacementAdmission(suite);
   testPlacementPolicyRestoreAndEligibility(suite);
 }

@@ -157,6 +157,16 @@ public:
   // next reconciliation request clears the marker if it still lacks the blob;
   // a stale completion cannot suppress a fresh peer generation.
   bytell_hash_map<uint64_t, uint32_t> queuedStoreArtifactTransportEpochs = {};
+  // A gateway launch on another Brain host waits for that exact peer to report
+  // the verified artifact from its local system store.  This inventory is a
+  // transport observation, not durable authority: reconnecting or replacing
+  // the peer stream must earn a fresh receipt before another launch dispatch.
+  Vector<SystemContainerArtifactRef> crossClusterMasqueGatewayArtifactInventory = {};
+  uint128_t crossClusterMasqueGatewayArtifactInventoryPeerUUID = 0;
+  int64_t crossClusterMasqueGatewayArtifactInventoryPeerBootNs = 0;
+  uint64_t crossClusterMasqueGatewayArtifactInventoryIOGeneration = 0;
+  uint32_t crossClusterMasqueGatewayArtifactInventoryTransportEpoch = 0;
+  int crossClusterMasqueGatewayArtifactInventoryFileSlot = -1;
   uint8_t datacenterFragment = 0;
   String kernel;
   String osID;
@@ -206,6 +216,38 @@ public:
     authorityElectionDigest.clear();
   }
 
+  void clearCrossClusterMasqueGatewayArtifactInventory()
+  {
+    crossClusterMasqueGatewayArtifactInventory.clear();
+    crossClusterMasqueGatewayArtifactInventoryPeerUUID = 0;
+    crossClusterMasqueGatewayArtifactInventoryPeerBootNs = 0;
+    crossClusterMasqueGatewayArtifactInventoryIOGeneration = 0;
+    crossClusterMasqueGatewayArtifactInventoryTransportEpoch = 0;
+    crossClusterMasqueGatewayArtifactInventoryFileSlot = -1;
+  }
+
+  void noteCrossClusterMasqueGatewayArtifactInventory(
+      const Vector<SystemContainerArtifactRef>& inventory)
+  {
+    crossClusterMasqueGatewayArtifactInventory = inventory;
+    crossClusterMasqueGatewayArtifactInventoryPeerUUID = uuid;
+    crossClusterMasqueGatewayArtifactInventoryPeerBootNs = boottimens;
+    crossClusterMasqueGatewayArtifactInventoryIOGeneration = ioGeneration;
+    crossClusterMasqueGatewayArtifactInventoryTransportEpoch = transportEpoch;
+    crossClusterMasqueGatewayArtifactInventoryFileSlot = fslot;
+  }
+
+  bool crossClusterMasqueGatewayArtifactInventoryCurrent() const
+  {
+    return crossClusterMasqueGatewayArtifactInventoryPeerUUID != 0 &&
+        crossClusterMasqueGatewayArtifactInventoryPeerUUID == uuid &&
+        crossClusterMasqueGatewayArtifactInventoryPeerBootNs != 0 &&
+        crossClusterMasqueGatewayArtifactInventoryPeerBootNs == boottimens &&
+        crossClusterMasqueGatewayArtifactInventoryIOGeneration == ioGeneration &&
+        crossClusterMasqueGatewayArtifactInventoryTransportEpoch == transportEpoch &&
+        crossClusterMasqueGatewayArtifactInventoryFileSlot == fslot;
+  }
+
   void reset() override
   {
     ProdigyArtifactStream::reset();
@@ -239,6 +281,7 @@ public:
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
     clearAuthorityElectionObservation();
+    clearCrossClusterMasqueGatewayArtifactInventory();
     containerRetirementCapabilityUUID = 0;
     containerRetirementCapabilityBootNs = 0;
     containerRetirementCapabilityIOGeneration = 0;
@@ -258,6 +301,7 @@ public:
 
   void noteTransportActivated(void)
   {
+    clearCrossClusterMasqueGatewayArtifactInventory();
     int64_t nowMs = Time::msSinceBoot();
     lastReceiveMs = nowMs;
     lastMasterRegistrationAdvertiseMs = 0;
@@ -716,6 +760,17 @@ public:
   {
     const bool durable = persistLocalRuntimeState();
     if (completion) completion(durable);
+  }
+  enum class RuntimePersistenceResult : uint8_t { durable, backpressured, failed };
+  using RuntimePersistenceCompletion = std::function<void(RuntimePersistenceResult)>;
+  virtual void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion)
+  {
+    persistLocalRuntimeStateAsync([completion = std::move(completion)](bool durable) {
+      if (completion)
+      {
+        completion(durable ? RuntimePersistenceResult::durable : RuntimePersistenceResult::failed);
+      }
+    });
   }
   virtual bool routablePrefixReleasePending(uint128_t uuid) const
   {

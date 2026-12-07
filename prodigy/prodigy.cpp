@@ -1542,10 +1542,23 @@ public:
 
   void persistLocalRuntimeStateAsync(PersistenceCompletion completion = {}) override
   {
+    if (!completion)
+    {
+      persistLocalRuntimeStateWithResultAsync({});
+      return;
+    }
+    persistLocalRuntimeStateWithResultAsync([completion = std::move(completion)](RuntimePersistenceResult result) {
+      completion(result == RuntimePersistenceResult::durable);
+    });
+  }
+
+  void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion) override
+  {
     if (!ensurePersistentWriter())
     {
       std::fprintf(stderr, "ProdigyBrain snapshot persistence rejected: persistent writer is unavailable\n");
-      if (completion) completion(false);
+      std::fflush(stderr);
+      if (completion) completion(RuntimePersistenceResult::failed);
       return;
     }
 
@@ -1553,14 +1566,26 @@ public:
     // for capacity before collecting the control graph and retained metrics.
     auto result = UpdateSelfPersistenceAdmission::backpressured;
     if (persistentWriter->admission(1) != ProdigyArtifactIO::Admission::jobCapacity)
-      result = submitPersistentBrainSnapshotCandidate(buildPersistentBrainSnapshot(), completion);
+    {
+      PersistenceCompletion durableCompletion = {};
+      if (completion)
+      {
+        durableCompletion = [completion](bool durable) {
+          completion(durable ? RuntimePersistenceResult::durable : RuntimePersistenceResult::failed);
+        };
+      }
+      result = submitPersistentBrainSnapshotCandidate(buildPersistentBrainSnapshot(), std::move(durableCompletion));
+    }
     if (result == UpdateSelfPersistenceAdmission::admitted) return;
 
     if (result == UpdateSelfPersistenceAdmission::rejected)
       std::fprintf(stderr, "ProdigyBrain snapshot persistence rejected by writer\n");
     if (completion)
     {
-      completion(false);
+      // Callers that own a retry (for example a pending ACME lineage import)
+      // need to distinguish transient writer backpressure from rejection.
+      completion(result == UpdateSelfPersistenceAdmission::backpressured
+                     ? RuntimePersistenceResult::backpressured : RuntimePersistenceResult::failed);
       return;
     }
     if (result == UpdateSelfPersistenceAdmission::backpressured &&

@@ -171,17 +171,21 @@ int main(void)
   const MothershipUpgradeEnvelope envelope = validEnvelope(json);
   suite.expect(mothershipParseUpgradeContract(json, envelope, contract, &failure), "parse_authenticated_explicit_contract");
   suite.expect(contract.containerRetirementJournalVersion == 0, "missing_retirement_reader_is_legacy_unsupported");
-  for (const char *version : {"0", "1", "2", "3", "4", "5", "-1", "\"1\""})
+  struct ReaderCase { const char *jsonValue; int expected; };
+  const ReaderCase readerCases[] = {
+    {"0", 0}, {"1", 1}, {"2", 2}, {"3", 3}, {"4", 4}, {"7", 7}, {"8", 8}, {"255", 255},
+    {"256", -1}, {"-1", -1}, {"\"1\"", -1}, {"1.5", -1}, {"null", -1}
+  };
+  for (const auto& sample : readerCases)
   {
     std::string modified(reinterpret_cast<const char *>(json.data()), json.size());
-    modified.insert(modified.rfind('}'), std::string(",\"containerRetirementJournalVersion\":") + version);
+    modified.insert(modified.rfind('}'), std::string(",\"containerRetirementJournalVersion\":") + sample.jsonValue);
     String declared = {}; declared.assign(modified.data(), modified.size());
     MothershipUpgradeContract reader = {};
     const bool accepted = mothershipParseUpgradeContract(declared, validEnvelope(declared), reader, &failure);
-    const bool valid = std::string(version) == "0" || std::string(version) == "1" ||
-                       std::string(version) == "2" || std::string(version) == "3" || std::string(version) == "4";
-    suite.expect(accepted == valid && (!accepted || reader.containerRetirementJournalVersion == uint32_t(version[0] - '0')),
-                 "retirement_reader_version_is_explicit_and_bounded");
+    suite.expect(accepted == (sample.expected >= 0) &&
+                     (!accepted || reader.containerRetirementJournalVersion == uint32_t(sample.expected)),
+                 "retirement_reader_capability_accepts_future_versions_within_wire_range");
   }
   MothershipUpgradeEnvelope wrong = envelope; wrong.contractSHA256 = "1111111111111111111111111111111111111111111111111111111111111111"_ctv;
   suite.expect(!mothershipParseUpgradeContract(json, wrong, contract, &failure), "reject_envelope_contract_digest_mismatch");

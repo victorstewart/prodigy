@@ -1318,7 +1318,11 @@ target_link_options(prodigy_provider_rack_unit PRIVATE -fno-lto)
 target_link_options(prodigy_provider_elastic_address_unit PRIVATE -fno-lto)
 
 # -g adds BTF information, which we need to access the maps
-set(PRODIGY_EBPF_COMPILE_FLAGS -g -O2 -target bpf -Werror -I${PRODIGY_ROOT} ${PRODIGY_EBPF_INCLUDE_ARGS} -DPRODIGY_DEBUG=${PRODIGY_DEBUG_VALUE})
+# The rollout manifest compares exact packet objects across independent builds.
+# Keep checkout and build directory names out of their DWARF and BTF metadata.
+set(PRODIGY_EBPF_COMPILE_FLAGS -g -O2 -target bpf -Werror
+    "-ffile-prefix-map=${PRODIGY_ROOT}=." -fdebug-compilation-dir=.
+    -I${PRODIGY_ROOT} ${PRODIGY_EBPF_INCLUDE_ARGS} -DPRODIGY_DEBUG=${PRODIGY_DEBUG_VALUE})
 add_custom_command(OUTPUT tunnel_to_nic.ebpf.o
                    COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} -MMD -MF tunnel_to_nic.ebpf.o.d -c ${CMAKE_CURRENT_SOURCE_DIR}/tunnel_to_nic.ebpf.c -o tunnel_to_nic.ebpf.o
                    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tunnel_to_nic.ebpf.c
@@ -1661,6 +1665,14 @@ add_custom_command(
    VERBATIM
 )
 
+set(PRODIGY_BUNDLE_EBPF_DIRECTORY "${CMAKE_BINARY_DIR}" CACHE PATH "Directory of the eBPF objects for the flat release bundle")
+if (NOT PRODIGY_BUNDLE_EBPF_DIRECTORY STREQUAL CMAKE_BINARY_DIR)
+   file(GLOB _prodigy_retained_bundle_ebpf CONFIGURE_DEPENDS "${PRODIGY_BUNDLE_EBPF_DIRECTORY}/*.ebpf.o")
+   if (NOT _prodigy_retained_bundle_ebpf)
+      message(FATAL_ERROR "No eBPF objects in ${PRODIGY_BUNDLE_EBPF_DIRECTORY}")
+   endif()
+endif()
+
 add_custom_command(
    OUTPUT "${PRODIGY_BUNDLE_OUTPUT}"
    COMMAND "${CMAKE_COMMAND}" -E env
@@ -1668,7 +1680,7 @@ add_custom_command(
            cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
            bundle flat
            --binary "$<TARGET_FILE:prodigy>"
-           --build-dir "${CMAKE_BINARY_DIR}"
+           --build-dir "${PRODIGY_BUNDLE_EBPF_DIRECTORY}"
            --output "${PRODIGY_BUNDLE_OUTPUT}"
            ${PRODIGY_BUNDLE_LIBRARY_SEARCH_ARGS}
            --tool-binary "${PRODIGY_BUNDLED_FIO_BIN}"
@@ -1701,6 +1713,7 @@ add_custom_command(
            container.egress.router.declared.ebpf.o
            tunnel_to_nic.ebpf.o
            fake_ipv4_boundary_nat.ebpf.o
+           ${_prodigy_retained_bundle_ebpf}
            "${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_SOURCE}"
            "${DISCOMBOBULATOR_MANIFEST}"
            "${DISCOMBOBULATOR_CARGO_LOCK}"
@@ -2408,6 +2421,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_virtual_datacenter_cgroup_root_unit.sh ${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.provider.sh
    )
    set_tests_properties(prodigy_virtual_datacenter_cgroup_root_unit PROPERTIES TIMEOUT 15)
+   add_test(
+      NAME prodigy_virtual_datacenter_boundary_contention_unit
+      COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_virtual_datacenter_boundary_contention_unit.py ${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.provider.sh
+   )
+   set_tests_properties(prodigy_virtual_datacenter_boundary_contention_unit PROPERTIES TIMEOUT 15)
    add_test(
       NAME prodigy_virtual_datacenter_bounded_log_unit
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_virtual_datacenter_bounded_log_unit.sh ${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.provider.sh

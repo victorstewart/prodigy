@@ -2528,7 +2528,7 @@ pair_control_cleanup_inside()
       # path that could be mistaken for a fresh admission.
       if pair_control_masque_bind_source_machine; then
          pair_control_remove_masque_machine_route "$pair_control_masque_source_namespace" masque-source-machine-route \
-            "${pair_control_masque_destination_public6}/128" "$pair_control_masque_source_router" bond0 "$pair_control_masque_source_private6" || masque_cleanup=1
+            "${pair_control_masque_destination_public6}/128" "$pair_control_masque_source_router" bond0 "$pair_control_masque_source_public6" || masque_cleanup=1
          [[ "${masque_cleanup:-0}" != 1 ]] && pair_control_remove_service_route "pc-$pair_control_masque_source_side" masque-source-route \
             "${pair_control_masque_destination_public6}/128" "$pair_control_masque_source_router" vdcbr0 || masque_cleanup=1
          if [[ "${masque_cleanup:-0}" == 0 ]]; then
@@ -2871,9 +2871,9 @@ pair_control_service_route_journal_valid()
 }
 
 # The connector machine owns both a synthetic public address and a private
-# address on bond0.  Pin the private source on the one admitted listener /128:
-# this makes the return packet select the already-routed private carrier rather
-# than the colliding synthetic public /64.
+# address on bond0. Pin the public source on the one admitted listener /128 so
+# the exact firewall/SNAT tuple matches; the reverse-SNAT /128 route below then
+# delivers the reply through the already-routed private carrier.
 pair_control_masque_machine_route_expected()
 {
    [[ "$#" -eq 4 ]] || return 2
@@ -3250,7 +3250,7 @@ pair_control_install_masque_inside()
    # public /64 connected route would otherwise issue NDP locally instead of
    # entering the Mothership-owned pair carrier.
    pair_control_install_masque_machine_route "$pair_control_masque_source_namespace" masque-source-machine-route \
-      "${pair_control_masque_destination_public6}/128" "$pair_control_masque_source_router" bond0 "$pair_control_masque_source_private6" || return 1
+      "${pair_control_masque_destination_public6}/128" "$pair_control_masque_source_router" bond0 "$pair_control_masque_source_public6" || return 1
    pair_write "$pair_control_dir/masque-phase" prepared
 }
 
@@ -3264,12 +3264,12 @@ pair_control_validate_masque_inside()
    pair_control_service_route_journal_valid masque-source-route "${pair_control_masque_destination_public6}/128" "$pair_control_masque_source_router" vdcbr0 || return 1
    pair_control_service_route_journal_valid masque-router-destination-route "${pair_control_masque_destination_public6}/128" "$pair_control_masque_destination_private6" "${pair_control_masque_destination_side}0" || return 1
    pair_control_service_route_journal_valid masque-router-source-public-route "${pair_control_masque_source_public6}/128" "$pair_control_masque_source_private6" "${pair_control_masque_source_side}0" || return 1
-   pair_control_masque_machine_route_journal_valid masque-source-machine-route "${pair_control_masque_destination_public6}/128" "$pair_control_masque_source_router" bond0 "$pair_control_masque_source_private6" || return 1
+   pair_control_masque_machine_route_journal_valid masque-source-machine-route "${pair_control_masque_destination_public6}/128" "$pair_control_masque_source_router" bond0 "$pair_control_masque_source_public6" || return 1
    pair_control_service_route_exact "pc-$pair_control_masque_source_side" "${pair_control_masque_destination_public6}/128" "$pair_control_masque_source_router" vdcbr0 || return 1
    pair_control_service_route_exact "$pair_control_router_ns" "${pair_control_masque_destination_public6}/128" "$pair_control_masque_destination_private6" "${pair_control_masque_destination_side}0" || return 1
    pair_control_service_route_exact "$pair_control_router_ns" "${pair_control_masque_source_public6}/128" "$pair_control_masque_source_private6" "${pair_control_masque_source_side}0" || return 1
    pair_control_masque_snat_present || return 1
-   pair_control_masque_machine_route_exact "$pair_control_masque_source_namespace" "${pair_control_masque_destination_public6}/128" "$pair_control_masque_source_router" bond0 "$pair_control_masque_source_private6"
+   pair_control_masque_machine_route_exact "$pair_control_masque_source_namespace" "${pair_control_masque_destination_public6}/128" "$pair_control_masque_source_router" bond0 "$pair_control_masque_source_public6"
 }
 
 pair_control_router_namespace_missing_owned()
@@ -5148,6 +5148,7 @@ failure_path="${workspace}/virtual-datacenter.failure"
 manifest_path="${workspace}/test-cluster-manifest.json"
 cleanup_receipt_path="${workspace}/virtual-datacenter.cleanup"
 boundary_lock="/run/prodigy-virtual-datacenter.boundary.lock"
+boundary_owned=0
 boundary_bpffs="${workspace}/boundary-bpffs"
 interface_suffix="$(vdc_interface_suffix "${runtime_identity}")" || exit 2
 host_edge="vdh${interface_suffix}"
@@ -5216,12 +5217,11 @@ vdc_owned_resources_absent()
    [[ ! -e "${control_socket_path}" && ! -L "${control_socket_path}" &&
       ! -e "${control_socket_path%/*}" && ! -L "${control_socket_path%/*}" ]] || return 1
 
-   if [[ "${fake_boundary}" == 1 ]]
+   if [[ "${boundary_owned}" == 1 ]]
    then
       ip link show dev "${host_edge}" >/dev/null 2>&1 && return 1
       mountpoint -q "${boundary_bpffs}" && return 1
-      [[ ! -e "${boundary_bpffs}" && ! -L "${boundary_bpffs}" &&
-         ! -e "${boundary_lock}" && ! -L "${boundary_lock}" ]] || return 1
+      [[ ! -e "${boundary_bpffs}" && ! -L "${boundary_bpffs}" ]] || return 1
       iptables -C FORWARD -i "${host_edge}" ! -o "${host_edge}" -j ACCEPT >/dev/null 2>&1 && return 1
       iptables -C FORWARD ! -i "${host_edge}" -o "${host_edge}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1 && return 1
       iptables -t nat -C POSTROUTING ! -s 172.31.0.0/30 -d 198.18.0.0/16 -o "${host_edge}" -j SNAT --to-source 172.31.0.1 >/dev/null 2>&1 && return 1
@@ -5277,7 +5277,7 @@ cleanup()
       wait "${machine_pid}" >/dev/null 2>&1 || true
    done
 
-   if [[ "${fake_boundary}" == 1 ]]
+   if [[ "${boundary_owned}" == 1 ]]
    then
       if [[ -s "${workspace}/virtual-datacenter.public-ingress-source" ]]; then
          public_ingress_source="$(<"${workspace}/virtual-datacenter.public-ingress-source")"
@@ -5301,7 +5301,7 @@ cleanup()
          ip link del "${owned_host_edge}" >/dev/null 2>&1 || true
       fi
       mountpoint -q "${boundary_bpffs}" && umount "${boundary_bpffs}" >/dev/null 2>&1 || true
-      rm -rf "${boundary_bpffs}" "${boundary_lock}" >/dev/null 2>&1 || true
+      rm -rf "${boundary_bpffs}" >/dev/null 2>&1 || true
    fi
 
    for child_ns in "${child_names[@]}"
@@ -5326,13 +5326,15 @@ cleanup()
    rm -f "${filesystem_image}" "${workspace}"/machine*.storage*.ext4 >/dev/null 2>&1 || true
 
    [[ -z "${cgroup_control}" || ! -w "${cgroup_control}/cgroup.procs" ]] || printf '%s\n' "${pid}" > "${cgroup_control}/cgroup.procs" 2>/dev/null || true
-   [[ ! -e "${cgroup_root}/cgroup.kill" ]] || printf '1\n' > "${cgroup_root}/cgroup.kill" 2>/dev/null || true
-   find "${cgroup_root}" -depth -type d -exec rmdir {} \; >/dev/null 2>&1 || true
-   restore_cgroup_scope_if_idle
+   if [[ -n "${cgroup_root}" ]]; then
+      [[ ! -e "${cgroup_root}/cgroup.kill" ]] || printf '1\n' > "${cgroup_root}/cgroup.kill" 2>/dev/null || true
+      find "${cgroup_root}" -depth -type d -exec rmdir {} \; >/dev/null 2>&1 || true
+   fi
+   [[ -z "${cgroup_scope}" ]] || restore_cgroup_scope_if_idle
    rm -f "${ready_path}" "${seed_runtime_path}" "${runtime_path}" >/dev/null 2>&1 || true
    rm -f -- "${control_socket_path}" >/dev/null 2>&1 || true
    rmdir -- "${control_socket_path%/*}" >/dev/null 2>&1 || true
-   if vdc_owned_resources_absent
+   if vdc_owned_resources_absent && { [[ "${boundary_owned}" == 0 ]] || rmdir -- "${boundary_lock}"; }
    then
       atomic_write "${cleanup_receipt_path}" "$(vdc_cleanup_receipt_text "${runtime_identity}")\n" || exit 1
    else
@@ -5360,6 +5362,12 @@ trap 'exit 143' TERM
 
 if [[ "${adopted_mode}" -eq 0 ]]
 then
+if [[ "${fake_boundary}" == 1 ]]; then
+   # A second provider shares the host's synthetic prefixes. Reject it before
+   # creating a VDC. Only the provider that acquired the boundary can clean it.
+   mkdir -- "${boundary_lock}" || { echo "public test boundary is already owned or unavailable" >&2; failed 1 "$LINENO"; }
+   boundary_owned=1
+fi
 mkdir -p "${workspace}/boot" "${workspace}/transport-tls" "${filesystem_root}"
 install -d -m 0700 "${control_socket_path%/*}"
 rm -f "${provisioned_path}" "${members_provisioned_path}" "${seed_runtime_path}" "${ready_path}" "${runtime_path}" "${failure_path}" "${manifest_path}" "${cleanup_receipt_path}" "${control_socket_path}"
@@ -5494,7 +5502,6 @@ done
 
 if [[ "${fake_boundary}" == "1" ]]
 then
-   mkdir "${boundary_lock}"
    boundary_object="${workspace}/machines/1/root/prodigy/fake_ipv4_boundary_nat.ebpf.o"
    [[ -r "${boundary_object}" ]]
    mkdir -p "${boundary_bpffs}"
@@ -5798,6 +5805,11 @@ then
    [[ -r "${selected_path}" ]] || failed 1 "$LINENO"
    recovering_machine="$(<"${selected_path}")"
    [[ "${recovering_machine}" =~ ^[1-9][0-9]*$ && "${recovering_machine}" -le "${machine_count}" ]] || failed 1 "$LINENO"
+   if [[ "${fake_boundary}" == 1 ]]; then
+      [[ -d "${boundary_lock}" && ! -L "${boundary_lock}" ]] &&
+         vdc_resolve_owned_boundary "${runtime_identity}" inherited_host_edge inherited_parent_edge || failed 1 "$LINENO"
+      boundary_owned=1
+   fi
    # Ready is written before PID/manifest publication and before any worker or
    # root mutation. C++ binds all four values to its durable operation record.
    start_time="$(awk '{print $22}' /proc/$$/stat)"

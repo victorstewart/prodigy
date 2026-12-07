@@ -5,6 +5,7 @@
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
+#include <prodigy/dev/tests/acme_lineage_fixture.h>
 
 #include <algorithm>
 #include <atomic>
@@ -6591,54 +6592,6 @@ static void testSpinApplicationFailedFrameCarriesReason(TestSuite& suite)
   suite.expect(failureMessage == "canaries failed"_ctv, "spin_application_failed_preserves_reason");
 }
 
-static bool generateApplicationTlsFactory(ApplicationTlsVaultFactory& factory, String& failure, CryptoScheme scheme = CryptoScheme::ed25519)
-{
-  failure.clear();
-  factory.scheme = uint8_t(scheme);
-  factory.defaultLeafValidityDays = 15;
-
-  X509 *rootCert = nullptr;
-  EVP_PKEY *rootKey = nullptr;
-  X509 *intermediateCert = nullptr;
-  EVP_PKEY *intermediateKey = nullptr;
-
-  VaultCertificateRequest rootRequest = {};
-  rootRequest.type = CertificateType::root;
-  rootRequest.scheme = scheme;
-  generateCertificateAndKeys(rootRequest, nullptr, nullptr, rootCert, rootKey);
-
-  VaultCertificateRequest intermediateRequest = {};
-  intermediateRequest.type = CertificateType::intermediary;
-  intermediateRequest.scheme = scheme;
-  generateCertificateAndKeys(intermediateRequest, rootCert, rootKey, intermediateCert, intermediateKey);
-
-  bool ok = (rootCert != nullptr) && (rootKey != nullptr) && (intermediateCert != nullptr) && (intermediateKey != nullptr) && VaultPem::x509ToPem(rootCert, factory.rootCertPem) && VaultPem::privateKeyToPem(rootKey, factory.rootKeyPem) && VaultPem::x509ToPem(intermediateCert, factory.intermediateCertPem) && VaultPem::privateKeyToPem(intermediateKey, factory.intermediateKeyPem);
-
-  if (rootCert)
-  {
-    X509_free(rootCert);
-  }
-  if (rootKey)
-  {
-    EVP_PKEY_free(rootKey);
-  }
-  if (intermediateCert)
-  {
-    X509_free(intermediateCert);
-  }
-  if (intermediateKey)
-  {
-    EVP_PKEY_free(intermediateKey);
-  }
-
-  if (ok == false)
-  {
-    failure.assign("failed to generate application tls factory"_ctv);
-  }
-
-  return ok;
-}
-
 static void installACMEZoneDNSCredential(TestBrain& brain, uint16_t applicationID, const String& name, const String& zone)
 {
   ApplicationApiCredentialSet set = {};
@@ -6726,74 +6679,6 @@ static bool certificateHasIpSan(const String& certPem, const IPAddress& expected
 
   X509_free(cert);
   return found;
-}
-
-static bool generateACMELineage(const std::filesystem::path& path, const Vector<String>& domains, String& certPem, String& keyPem, const Vector<IPAddress> *ipSans = nullptr, bool enableServerAuth = true, String *chainPem = nullptr, String *rootPem = nullptr)
-{
-  String failure = {};
-  ApplicationTlsVaultFactory factory = {};
-  factory.applicationID = 1;
-  factory.factoryGeneration = 1;
-  if (generateApplicationTlsFactory(factory, failure, CryptoScheme::p256) == false)
-  {
-    return false;
-  }
-
-  X509 *interCert = VaultPem::x509FromPem(factory.intermediateCertPem);
-  EVP_PKEY *interKey = VaultPem::privateKeyFromPem(factory.intermediateKeyPem);
-  X509 *leafCert = nullptr;
-  EVP_PKEY *leafKey = nullptr;
-  VaultCertificateRequest request = {};
-  request.type = CertificateType::server;
-  request.scheme = CryptoScheme::p256;
-  request.subjectCommonName = domains.empty() ? "acme.example.com"_ctv : domains[0];
-  request.enableServerAuth = enableServerAuth;
-  generateCertificateAndKeys(request, interCert, interKey, leafCert, leafKey);
-
-  Vector<IPAddress> noIPSans = {};
-  bool ok = interCert != nullptr && interKey != nullptr && leafCert != nullptr && leafKey != nullptr &&
-            brainAddCertificateSubjectAltNames(leafCert, domains, ipSans ? *ipSans : noIPSans) &&
-            X509_gmtime_adj(X509_getm_notBefore(leafCert), 0) != nullptr &&
-            X509_time_adj_ex(X509_getm_notAfter(leafCert), 90, 0, nullptr) != nullptr &&
-            X509_sign(leafCert, interKey, EVP_sha256()) != 0 &&
-            VaultPem::x509ToPem(leafCert, certPem) &&
-            VaultPem::privateKeyToPem(leafKey, keyPem);
-
-  if (ok)
-  {
-    String chain = factory.intermediateCertPem;
-    chain.append(factory.rootCertPem);
-    if (chainPem)
-    {
-      *chainPem = chain;
-    }
-    if (rootPem)
-    {
-      *rootPem = factory.rootCertPem;
-    }
-    String fullchain = certPem;
-    fullchain.append(chain);
-    ok = writeTextFile(path / "fullchain.pem", toStdString(fullchain)) &&
-         writeTextFile(path / "privkey.pem", toStdString(keyPem));
-  }
-
-  if (interCert)
-  {
-    X509_free(interCert);
-  }
-  if (interKey)
-  {
-    EVP_PKEY_free(interKey);
-  }
-  if (leafCert)
-  {
-    X509_free(leafCert);
-  }
-  if (leafKey)
-  {
-    EVP_PKEY_free(leafKey);
-  }
-  return ok;
 }
 
 static bool stringVectorContains(const Vector<String>& values, const String& needle)
@@ -9524,10 +9409,18 @@ static void testCrossClusterMasqueGatewayLifecycleOnSharedHost(TestSuite& suite)
 
   Machine host = {};
   host.uuid = 0xc101; host.fragment = 0xc101; host.state = MachineState::healthy;
+  host.isBrain = true;
   host.runtimeReady = true; host.neuron.machine = &host; host.neuron.connected = true;
   host.neuron.isFixedFile = true; host.neuron.fslot = 91;
   brain.machines.insert(&host); brain.machinesByUUID.insert_or_assign(host.uuid, &host);
   brain.neurons.insert(&host.neuron); brain.persistedMachineInventoryUploaded.insert(host.uuid);
+  BrainView hostBrain = {};
+  hostBrain.uuid = host.uuid; hostBrain.boottimens = 0xc1010001;
+  hostBrain.connected = true; hostBrain.registrationFresh = true;
+  hostBrain.isFixedFile = true; hostBrain.fslot = 92; hostBrain.pendingSend = true;
+  hostBrain.ioGeneration = 7; hostBrain.transportEpoch = 3;
+  hostBrain.version = ProdigyBinaryVersion; hostBrain.machine = &host;
+  host.brain = &hostBrain; brain.brains.insert(&hostBrain);
 
   String artifact = prodigyDiscombobulatorCrossClusterMasqueGatewayBlobHeaderText();
   artifact.append("shared-host-gateway-payload"_ctv);
@@ -9578,6 +9471,27 @@ static void testCrossClusterMasqueGatewayLifecycleOnSharedHost(TestSuite& suite)
                 "cross_cluster_masque_gateway_shared_host_artifact_available");
 
   brain.reconcileCrossClusterMasqueGatewayRuntimeState();
+  suite.expect(host.neuron.wBuffer.empty() &&
+                   brain.crossClusterMasqueGatewayBrainRuntimes.empty(),
+               "cross_cluster_masque_gateway_remote_host_waits_for_verified_artifact_inventory");
+  auto acknowledgeHostArtifact = [&] {
+    BrainReconcileStateRequest request = {};
+    request.crossClusterMasqueGatewayArtifacts.push_back(
+        {sha256, artifact.size()});
+    String serialized = {}, frame = {};
+    BitseryEngine::serialize(serialized, request);
+    brain.brainHandler(
+        &hostBrain,
+        buildBrainMessage(frame, BrainTopic::reconcileState, serialized));
+  };
+  acknowledgeHostArtifact();
+  suite.expect(
+      hostBrain.crossClusterMasqueGatewayArtifactInventoryCurrent() &&
+          brain.crossClusterMasqueGatewayArtifactCurrentOnMachine(
+              &host, first),
+      "cross_cluster_masque_gateway_current_peer_inventory_authorizes_remote_host");
+
+  brain.reconcileCrossClusterMasqueGatewayRuntimeState();
   Vector<ContainerPlan> plans = {};
   uint32_t projections = 0;
   bool exactProjection = true;
@@ -9605,6 +9519,58 @@ static void testCrossClusterMasqueGatewayLifecycleOnSharedHost(TestSuite& suite)
                    plans[0].system.gatewayPairUUID == first.pairUUID && plans[1].system.gatewayPairUUID == second.pairUUID &&
                    plans[0].system.gatewayGeneration == first.generation && plans[1].system.gatewayGeneration == second.generation,
                "cross_cluster_masque_gateway_shared_host_launches_normal_system_plans_at_reserved_fragments");
+
+  Vector<uint128_t> retainedUUIDs = {};
+  for (const auto& plan : plans) retainedUUIDs.push_back(plan.uuid);
+  std::sort(retainedUUIDs.begin(), retainedUUIDs.end());
+  for (auto& runtime : brain.crossClusterMasqueGatewayBrainRuntimes)
+    runtime.launchDispatched = false;
+  host.neuron.wBuffer.clear();
+  hostBrain.noteTransportActivated();
+  brain.reconcileCrossClusterMasqueGatewayRuntimeState();
+  suite.expect(host.neuron.wBuffer.empty() &&
+                   std::none_of(
+                       brain.crossClusterMasqueGatewayBrainRuntimes.begin(),
+                       brain.crossClusterMasqueGatewayBrainRuntimes.end(),
+                       [](const auto& runtime) {
+                         return runtime.launchDispatched;
+                       }),
+               "cross_cluster_masque_gateway_reconnect_invalidates_stale_artifact_inventory");
+  acknowledgeHostArtifact();
+  suite.expect(
+      hostBrain.crossClusterMasqueGatewayArtifactInventoryCurrent() &&
+          brain.crossClusterMasqueGatewayArtifactCurrentOnMachine(
+              &host, first),
+      "cross_cluster_masque_gateway_reconnected_peer_inventory_is_current");
+  Vector<uint128_t> replayedUUIDs = {};
+  bool replayedRestartPolicy = true;
+  forEachMessageInBuffer(host.neuron.wBuffer, [&](Message *message) {
+    if (NeuronTopic(message->topic) != NeuronTopic::spinContainer) return;
+    uint8_t *args = message->args;
+    uint128_t replaced = 0;
+    String encoded = {};
+    NeuronContainerBootstrap bootstrap = {};
+    Message::extractArg<ArgumentNature::fixed>(args, replaced);
+    Message::extractToStringView(args, encoded);
+    if (replaced != 0 ||
+        !BitseryEngine::deserializeSafe(encoded, bootstrap))
+      replayedRestartPolicy = false;
+    else
+    {
+      replayedUUIDs.push_back(bootstrap.plan.uuid);
+      replayedRestartPolicy &= bootstrap.plan.restartOnFailure;
+    }
+  });
+  std::sort(replayedUUIDs.begin(), replayedUUIDs.end());
+  suite.expect(replayedUUIDs == retainedUUIDs && replayedRestartPolicy &&
+                   std::all_of(
+                       brain.crossClusterMasqueGatewayBrainRuntimes.begin(),
+                       brain.crossClusterMasqueGatewayBrainRuntimes.end(),
+                       [](const auto& runtime) {
+                         return runtime.launchDispatched;
+                       }),
+               "cross_cluster_masque_gateway_current_artifact_inventory_replays_same_uuid_restart_plans");
+  host.neuron.wBuffer.clear();
 
   // A complete, empty projection is authoritative withdrawal. A cold
   // gateway cannot wait for an authority that the current stream has already
@@ -10149,6 +10115,7 @@ static void testCrossClusterMasqueGatewayLifecycleOnSharedHost(TestSuite& suite)
   });
   suite.expect(requeuedKills == 1,
                "cross_cluster_masque_gateway_pending_fragment_move_requeues_exact_old_kill_after_registration");
+  brain.brains.erase(&hostBrain);
 }
 
 static void testGatewayInventoryBatchAdoptionWaitsForOneDurableReceipt(TestSuite& suite)
@@ -10179,6 +10146,7 @@ static void testGatewayInventoryBatchAdoptionWaitsForOneDurableReceipt(TestSuite
   host.uuid = 0xf101;
   host.fragment = 0xf101;
   host.state = MachineState::healthy;
+  host.isThisMachine = true;
   host.runtimeReady = true;
   host.neuron.machine = &host;
   host.neuron.connected = true;
@@ -10240,7 +10208,7 @@ static void testGatewayInventoryBatchAdoptionWaitsForOneDurableReceipt(TestSuite
     value.generation = 1;
     value.pairAuthorityGeneration = 7;
     value.keyGeneration = 3;
-    value.runtimeFragment = fragment;
+    (void)fragment;
     value.localRole = CrossClusterMasqueGatewayRole::listener;
     value.state = CrossClusterMasqueGatewayState::active;
     return value;
@@ -10272,9 +10240,11 @@ static void testGatewayInventoryBatchAdoptionWaitsForOneDurableReceipt(TestSuite
 
   ContainerPlan firstPlan = {}, secondPlan = {};
   if (!suite.require(
-          brain.buildCrossClusterMasqueGatewayPlan(first, first.runtimeFragment,
+          brain.buildCrossClusterMasqueGatewayPlan(
+              first, prodigyCrossClusterMasqueGatewayRuntimeFragmentFirst,
                                                    uint128_t(0xf131), firstPlan) &&
-              brain.buildCrossClusterMasqueGatewayPlan(second, second.runtimeFragment,
+              brain.buildCrossClusterMasqueGatewayPlan(
+                  second, prodigyCrossClusterMasqueGatewayRuntimeFragmentSecond,
                                                        uint128_t(0xf132), secondPlan),
           "gateway_batch_adoption_builds_two_current_unknown_gateway_plans"))
   {
@@ -10369,6 +10339,7 @@ static void testCrossClusterMasqueGatewayConnectorLeaseLifecycle(TestSuite& suit
   brain.durableMasterAuthorityRuntimeStateGeneration = 10;
   Machine host = {};
   host.uuid = 0xe101; host.fragment = 0xe101; host.state = MachineState::healthy;
+  host.isThisMachine = true;
   host.runtimeReady = true; host.hasInternetAccess = true;
   host.hardware.network.internet.sourceAddress = IPAddress("10.0.2.15", false);
   host.neuron.machine = &host; host.neuron.connected = true;
@@ -23442,6 +23413,15 @@ static void testACMELineageImportValidatesAndDistributesPublicTls(TestSuite& sui
   for (bool stale : {false, true})
   {
     machine.neuron.wBuffer.clear(); secondMachine.neuron.wBuffer.clear();
+    // An identical lineage is already durable and correctly completes
+    // immediately. Rewrite the fixture with fresh material to exercise the
+    // held write and its failed/stale receipt path.
+    String pendingCert = {}, pendingKey = {};
+    if (!suite.require(generateACMELineage(lineageDir, domains, pendingCert, pendingKey),
+                       "acme_import_generates_fresh_pending_lineage"))
+    {
+      continue;
+    }
     brain.holdRuntimePersistence = true;
     AcmeLineageImportResponse heldResponse;
     bool completed = false, durable = true;
@@ -23449,6 +23429,12 @@ static void testACMELineageImportValidatesAndDistributesPublicTls(TestSuite& sui
       completed = true; durable = result;
     }), "acme_import_accepts_held_receipt_fixture");
     suite.expect(!completed && machine.neuron.wBuffer.empty(), "acme_import_repeat_holds_publication");
+    CredentialBundle pendingBundle = {};
+    uint64_t pendingBundleGeneration = 0;
+    suite.expect(brain.buildPublicTlsBundleForContainer(plan, pendingBundle, pendingBundleGeneration) &&
+                     pendingBundleGeneration == renewedResponse.generation && pendingBundle.tlsIdentities.size() == 1 &&
+                     pendingBundle.tlsIdentities[0].keyPem.equals(renewedKeyPem),
+                 "acme_import_pending_generation_preserves_durable_startup_identity");
     if (stale) ++brain.masterAuthorityEpoch;
     brain.finishRuntimePersistence(false);
     suite.expect((stale ? !completed : completed && !durable) && machine.neuron.wBuffer.empty(),

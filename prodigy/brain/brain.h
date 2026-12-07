@@ -2742,6 +2742,15 @@ public:
   bytell_hash_map<uint16_t, ApplicationApiCredentialSet> apiCredentialSetsByApp;
   bytell_hash_map<uint64_t, BrainTlsResumptionDeploymentState> tlsResumptionStateByDeployment;
   bytell_hash_map<String, PublicTlsCertbotJob> publicTlsCertbotJobs;
+
+  struct PendingAcmeLineageImport
+  {
+    PublicTlsCertificateState previous;
+    Vector<PersistenceCompletion> waiters;
+    uint64_t authorityEpoch = 0;
+    uint64_t certificateGeneration = 0;
+  };
+  bytell_hash_map<String, PendingAcmeLineageImport> pendingAcmeLineageImports;
   class PublicTlsDNS01CleanupIntent
   {
   public:
@@ -6121,11 +6130,12 @@ public:
   {
     for (PublicTlsCertificateState& certificate : masterAuthorityRuntimeState.publicTlsCertificates)
     {
-      if (certificate.releasePending == false &&
+      const String key = publicTlsCertificateRuntimeKey(certificate);
+      if (!pendingAcmeLineageImports.contains(key) && certificate.releasePending == false &&
           certificate.spec.deploymentID != spec.deploymentID &&
           certificate.pendingDNS01Challenges.empty() &&
-          publicTlsDNS01CleanupIntentPendingForCertificate(publicTlsCertificateRuntimeKey(certificate)) == false &&
-          publicTlsCertbotJobs.find(publicTlsCertificateRuntimeKey(certificate)) == publicTlsCertbotJobs.end() &&
+          publicTlsDNS01CleanupIntentPendingForCertificate(key) == false &&
+          publicTlsCertbotJobs.find(key) == publicTlsCertbotJobs.end() &&
           publicTlsCertificateTransferCompatible(certificate, spec))
       {
         return &certificate;
@@ -6388,10 +6398,11 @@ public:
   {
     transferredSpec = {};
     transferredCertName.clear();
+    const String key = publicTlsCertificateRuntimeKey(certificate);
     if (certificate.spec.deploymentID == target.config.deploymentID() ||
-        certificate.pendingDNS01Challenges.empty() == false ||
-        publicTlsDNS01CleanupIntentPendingForCertificate(publicTlsCertificateRuntimeKey(certificate)) ||
-        publicTlsCertbotJobs.find(publicTlsCertificateRuntimeKey(certificate)) != publicTlsCertbotJobs.end())
+        pendingAcmeLineageImports.contains(key) || !certificate.pendingDNS01Challenges.empty() ||
+        publicTlsDNS01CleanupIntentPendingForCertificate(key) ||
+        publicTlsCertbotJobs.find(key) != publicTlsCertbotJobs.end())
     {
       return false;
     }
@@ -6603,6 +6614,54 @@ public:
     return uint32_t(std::min<uint64_t>(std::max<uint64_t>(ttlMs, 5000), 60'000));
   }
 
+  void finishPendingAcmeLineageImport(const String& key, uint64_t epoch, uint64_t generation,
+                                       RuntimePersistenceResult result)
+  {
+    auto pending = pendingAcmeLineageImports.find(key);
+    if (pending == pendingAcmeLineageImports.end() || pending->second.authorityEpoch != epoch ||
+        pending->second.certificateGeneration != generation) return;
+    const bool currentAuthority = epoch == masterAuthorityEpoch;
+    PublicTlsCertificateState *current = findPublicTlsCertificateStateByRuntimeKey(key);
+    const bool stillCurrent = current && current->generation == generation && !current->releasePending;
+    if (result == RuntimePersistenceResult::backpressured && currentAuthority && stillCurrent) return;
+
+    PendingAcmeLineageImport import = std::move(pending->second);
+    pendingAcmeLineageImports.erase(pending);
+    const bool durable = result == RuntimePersistenceResult::durable && currentAuthority && stillCurrent;
+    if (durable)
+    {
+      (void)pushPublicTlsIdentityDeltaToLiveContainers(*current, "acme-lineage-import"_ctv);
+      (void)cleanupPublicTlsPendingDNS01Challenges(*current);
+    }
+    else if (stillCurrent && (currentAuthority || !masterAuthorityRuntimeStateDurable))
+    {
+      // Keep a new authority's committed state, or discard the unconfirmed lineage.
+      *current = std::move(import.previous);
+      masterAuthorityRuntimeStateDurable = false;
+    }
+    if (currentAuthority)
+    {
+      for (auto& complete : import.waiters) complete(durable);
+    }
+  }
+
+  void persistPendingAcmeLineageImport(const String& key, bool advanceGeneration)
+  {
+    auto pending = pendingAcmeLineageImports.find(key);
+    if (pending == pendingAcmeLineageImports.end()) return;
+    const uint64_t epoch = pending->second.authorityEpoch;
+    const uint64_t generation = pending->second.certificateGeneration;
+    if (epoch != masterAuthorityEpoch)
+    {
+      finishPendingAcmeLineageImport(key, epoch, generation, RuntimePersistenceResult::failed);
+      return;
+    }
+    commitMasterAuthorityStateChangeWithResultAsync(
+        [this, key, epoch, generation](RuntimePersistenceResult result) {
+          finishPendingAcmeLineageImport(key, epoch, generation, result);
+        }, advanceGeneration);
+  }
+
   bool importACMELineage(const AcmeLineageImportRequest& request, AcmeLineageImportResponse& response,
                          PersistenceCompletion completion = {})
   {
@@ -6625,10 +6684,15 @@ public:
       return false;
     }
 
-    certificate->lastAttemptMs = Time::now<TimeResolution::ms>();
+    const String certificateKey = publicTlsCertificateRuntimeKey(*certificate);
+    const int64_t attemptedAtMs = Time::now<TimeResolution::ms>();
     auto fail = [&]() -> bool {
-      noteCertificateFailure(certificate->failureCount, certificate->lastFailure, response.failure);
-      noteMasterAuthorityRuntimeStateChanged();
+      if (!pendingAcmeLineageImports.contains(certificateKey))
+      {
+        certificate->lastAttemptMs = attemptedAtMs;
+        noteCertificateFailure(certificate->failureCount, certificate->lastFailure, response.failure);
+        noteMasterAuthorityRuntimeStateChanged();
+      }
       return false;
     };
 
@@ -6725,52 +6789,92 @@ public:
       return fail();
     }
 
-    uint64_t generation = certificate->generation > certificate->identity.generation ? certificate->generation : certificate->identity.generation;
-    generation += generation < UINT64_MAX ? 1 : 0;
+    auto pending = pendingAcmeLineageImports.find(certificateKey);
+    if (pending != pendingAcmeLineageImports.end() &&
+        pending->second.authorityEpoch != masterAuthorityEpoch)
+    {
+      finishPendingAcmeLineageImport(certificateKey, pending->second.authorityEpoch,
+                                    pending->second.certificateGeneration, RuntimePersistenceResult::failed);
+      pending = pendingAcmeLineageImports.end();
+    }
+    const bool sameLineage = certificate->identity.certPem.equals(leafPem) &&
+        certificate->identity.keyPem.equals(keyPem) && certificate->identity.chainPem.equals(chainPem) &&
+        certificate->lineagePath.equals(request.lineagePath);
+    if (pending != pendingAcmeLineageImports.end())
+    {
+      if (!sameLineage || certificate->generation != pending->second.certificateGeneration)
+      {
+        response.failure.assign("another ACME lineage is awaiting persistence"_ctv);
+        return false;
+      }
+      if (completion && pending->second.waiters.size() >= ProdigyArtifactIO::maximumJobs)
+      {
+        response.failure.assign("ACME lineage import already has pending replies"_ctv);
+        return false;
+      }
+      if (completion) pending->second.waiters.push_back(std::move(completion));
+      response.success = true;
+      response.generation = certificate->generation;
+      response.nextRenewAtMs = certificate->nextRenewAtMs;
+      return true;
+    }
+    if (sameLineage && masterAuthorityRuntimeStateDurable &&
+        durableMasterAuthorityRuntimeStateGeneration == masterAuthorityRuntimeState.generation)
+    {
+      response.success = true;
+      response.generation = certificate->generation;
+      response.nextRenewAtMs = certificate->nextRenewAtMs;
+      if (completion) completion(true);
+      return true;
+    }
 
-    TlsIdentity identity = {};
-    identity.name = certificate->spec.identityName;
-    identity.generation = generation;
-    identity.notBeforeMs = notBeforeMs;
-    identity.notAfterMs = notAfterMs;
-    identity.certPem = std::move(leafPem);
-    identity.keyPem = std::move(keyPem);
-    identity.chainPem = std::move(chainPem);
-    identity.dnsSans = certificate->spec.domains;
-    identity.tags.push_back("public"_ctv);
-    identity.tags.push_back(certificate->spec.issuer.size() ? certificate->spec.issuer : "letsencrypt"_ctv);
-    String wormholeTag = {};
-    wormholeTag.snprintf<"wormhole:{}"_ctv>(certificate->spec.wormholeName);
-    identity.tags.push_back(std::move(wormholeTag));
+    uint64_t generation = std::max(certificate->generation, certificate->identity.generation);
+    if (!sameLineage && (generation == UINT64_MAX || masterAuthorityRuntimeState.generation == UINT64_MAX))
+    {
+      response.failure.assign("ACME lineage generation exhausted"_ctv);
+      return false;
+    }
 
-    certificate->identity = std::move(identity);
-    certificate->certbotCertName.assign(request.certName);
-    certificate->lineagePath.assign(request.lineagePath);
-    certificate->generation = generation;
-    certificate->nextRenewAtMs = certificateLifecycleJitteredRenewAtMs(prodigyCertificateRenewAtMs(notBeforeMs, notAfterMs, certificate->spec.renewAfterLifetimePermille), publicTlsCertificateJitterSeed(*certificate));
-    certificate->lastSuccessMs = certificate->lastAttemptMs;
-    certificate->failureCount = 0;
-    certificate->lastFailure.clear();
-    (void)cleanupPublicTlsPendingDNS01Challenges(*certificate);
+    PendingAcmeLineageImport import = {};
+    import.previous = *certificate;
+    import.authorityEpoch = masterAuthorityEpoch;
+    if (completion) import.waiters.push_back(std::move(completion));
+    if (!sameLineage)
+    {
+      TlsIdentity identity = {};
+      identity.name = certificate->spec.identityName;
+      identity.generation = ++generation;
+      identity.notBeforeMs = notBeforeMs;
+      identity.notAfterMs = notAfterMs;
+      identity.certPem = std::move(leafPem);
+      identity.keyPem = std::move(keyPem);
+      identity.chainPem = std::move(chainPem);
+      identity.dnsSans = certificate->spec.domains;
+      identity.tags.push_back("public"_ctv);
+      identity.tags.push_back(certificate->spec.issuer.size() ? certificate->spec.issuer : "letsencrypt"_ctv);
+      String wormholeTag = {};
+      wormholeTag.snprintf<"wormhole:{}"_ctv>(certificate->spec.wormholeName);
+      identity.tags.push_back(std::move(wormholeTag));
+
+      certificate->identity = std::move(identity);
+      certificate->certbotCertName = String(request.certName.data(), request.certName.size(), Copy::yes);
+      certificate->lineagePath = String(request.lineagePath.data(), request.lineagePath.size(), Copy::yes);
+      certificate->generation = generation;
+      certificate->nextRenewAtMs = certificateLifecycleJitteredRenewAtMs(
+          prodigyCertificateRenewAtMs(notBeforeMs, notAfterMs, certificate->spec.renewAfterLifetimePermille),
+          publicTlsCertificateJitterSeed(*certificate));
+      certificate->lastAttemptMs = attemptedAtMs;
+      certificate->lastSuccessMs = attemptedAtMs;
+      certificate->failureCount = 0;
+      certificate->lastFailure.clear();
+    }
+
+    import.certificateGeneration = certificate->generation;
     response.success = true;
-    response.generation = generation;
+    response.generation = certificate->generation;
     response.nextRenewAtMs = certificate->nextRenewAtMs;
-
-    const uint64_t authorityEpoch = masterAuthorityEpoch;
-    const uint64_t certificateGeneration = certificate->generation;
-    const String certificateKey = publicTlsCertificateRuntimeKey(*certificate);
-    commitMasterAuthorityStateChangeAsync(
-        [this, authorityEpoch, certificateGeneration, certificateKey, completion = std::move(completion)](bool durable) mutable {
-          if (masterAuthorityEpoch != authorityEpoch) return;
-          bool currentGeneration = false;
-          for (PublicTlsCertificateState& current : masterAuthorityRuntimeState.publicTlsCertificates)
-            if (publicTlsCertificateRuntimeKey(current).equals(certificateKey) && current.generation == certificateGeneration)
-            {
-              currentGeneration = true;
-              if (durable) (void)pushPublicTlsIdentityDeltaToLiveContainers(current, "acme-lineage-import"_ctv);
-            }
-          if (completion) completion(durable && currentGeneration);
-        });
+    pendingAcmeLineageImports.insert_or_assign(certificateKey, std::move(import));
+    persistPendingAcmeLineageImport(certificateKey, !sameLineage);
     return true;
   }
 
@@ -9461,12 +9565,21 @@ public:
   void commitMasterAuthorityStateChangeAsync(PersistenceCompletion completion,
                                              bool advanceGeneration = true)
   {
+    commitMasterAuthorityStateChangeWithResultAsync(
+        [completion = std::move(completion)](RuntimePersistenceResult result) {
+          if (completion) completion(result == RuntimePersistenceResult::durable);
+        }, advanceGeneration);
+  }
+
+  void commitMasterAuthorityStateChangeWithResultAsync(RuntimePersistenceCompletion completion,
+                                                        bool advanceGeneration)
+  {
     if (advanceGeneration)
     {
       refreshMasterAuthorityRuntimeStateFromLiveFields();
       if (masterAuthorityRuntimeState.generation == UINT64_MAX)
       {
-        if (completion) completion(false);
+        if (completion) completion(RuntimePersistenceResult::failed);
         return;
       }
       ++masterAuthorityRuntimeState.generation;
@@ -9476,12 +9589,12 @@ public:
     const uint64_t generation = masterAuthorityRuntimeState.generation;
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
     ++masterAuthorityPersistencePending;
-    persistLocalRuntimeStateAsync([this, lifetime, epoch, generation,
-                                  completion = std::move(completion)](bool durable) mutable {
+    persistLocalRuntimeStateWithResultAsync([this, lifetime, epoch, generation,
+                                            completion = std::move(completion)](RuntimePersistenceResult result) mutable {
       if (lifetime.expired()) return;
       --masterAuthorityPersistencePending;
       const bool currentAuthority = masterAuthorityEpoch == epoch;
-      if (durable && currentAuthority && masterAuthorityRuntimeState.generation == generation)
+      if (result == RuntimePersistenceResult::durable && currentAuthority && masterAuthorityRuntimeState.generation == generation)
       {
         masterAuthorityRuntimeStateDurable = true;
         durableMasterAuthorityRuntimeStateGeneration = generation;
@@ -9490,19 +9603,36 @@ public:
         queueMasterAuthorityRuntimeStateReplication(false, false);
         tryReleaseInitialControlPlaneBootstrap();
       }
-      if (completion) completion(durable && currentAuthority);
+      if (completion) completion(currentAuthority ? result : RuntimePersistenceResult::failed);
     });
   }
 
   void retryMasterAuthorityRuntimeStatePersistence(void)
   {
-    if (!weAreMaster || masterAuthorityPersistencePending != 0 ||
-        (masterAuthorityRuntimeStateDurable &&
-         durableMasterAuthorityRuntimeStateGeneration == masterAuthorityRuntimeState.generation)) return;
-    // Non-advancing persistence retries the already-captured revision. Live
-    // fields can enter replication only through a generation-advancing owner;
-    // followers correctly reject conflicting content at the same generation.
-    commitMasterAuthorityStateChangeAsync({}, false);
+    if (!weAreMaster || masterAuthorityPersistencePending != 0) return;
+    const bool durable = masterAuthorityRuntimeStateDurable &&
+        durableMasterAuthorityRuntimeStateGeneration == masterAuthorityRuntimeState.generation;
+    if (!pendingAcmeLineageImports.empty())
+    {
+      const auto next = pendingAcmeLineageImports.begin();
+      const String key = next->first;
+      if (durable)
+      {
+        finishPendingAcmeLineageImport(key, next->second.authorityEpoch,
+                                      next->second.certificateGeneration, RuntimePersistenceResult::durable);
+      }
+      else
+      {
+        persistPendingAcmeLineageImport(key, false);
+      }
+    }
+    else if (!durable)
+    {
+      // Non-advancing persistence retries the already-captured revision. Live
+      // fields can enter replication only through a generation-advancing owner;
+      // followers correctly reject conflicting content at the same generation.
+      commitMasterAuthorityStateChangeAsync({}, false);
+    }
   }
 
   static int64_t apiCredentialEffectiveDeadlineMs(const ApiCredential& credential)
@@ -17664,18 +17794,15 @@ public:
     bool produced = false;
     for (const PublicTlsCertificateState& certificate : masterAuthorityRuntimeState.publicTlsCertificates)
     {
-      if (publicTlsCertificateMatchesDeployment(deploymentPlan, certificate) == false ||
-          certificate.identity.certPem.size() == 0 ||
-          certificate.identity.keyPem.size() == 0)
-      {
-        continue;
-      }
-      bundle.tlsIdentities.push_back(certificate.identity);
+      if (!publicTlsCertificateMatchesDeployment(deploymentPlan, certificate)) continue;
+      const auto pending = pendingAcmeLineageImports.find(publicTlsCertificateRuntimeKey(certificate));
+      const TlsIdentity& identity = pending != pendingAcmeLineageImports.end() &&
+          pending->second.certificateGeneration == certificate.generation
+              ? pending->second.previous.identity : certificate.identity;
+      if (identity.certPem.empty() || identity.keyPem.empty()) continue;
+      bundle.tlsIdentities.push_back(identity);
       produced = true;
-      if (certificate.identity.generation > bundleGeneration)
-      {
-        bundleGeneration = certificate.identity.generation;
-      }
+      bundleGeneration = std::max(bundleGeneration, identity.generation);
     }
     return produced;
   }
@@ -31667,12 +31794,35 @@ public:
         persistedMachineInventoryUploaded.contains(machine->uuid);
   }
 
+  bool crossClusterMasqueGatewayArtifactCurrentOnMachine(
+      Machine *machine, const CrossClusterMasqueGatewayAuthority& authority)
+  {
+    if (machine == nullptr || machine->uuid != authority.localMachineUUID)
+      return false;
+    if (machine->isThisMachine)
+      return systemContainerArtifactPresent(
+          SystemContainerKind::crossClusterMasqueGateway,
+          authority.artifactSHA256, authority.artifactBytes);
+    BrainView *peer = machine->brain;
+    if (!machine->isBrain || peer == nullptr || peer->machine != machine ||
+        peer->uuid != machine->uuid || !brains.contains(peer) ||
+        !peerCanExchangeMasterAuthorityState(peer) ||
+        !peer->crossClusterMasqueGatewayArtifactInventoryCurrent())
+      return false;
+    SystemContainerArtifactRef artifact = {};
+    artifact.sha256 = authority.artifactSHA256;
+    artifact.bytes = authority.artifactBytes;
+    return systemArtifactRefsContain(
+        peer->crossClusterMasqueGatewayArtifactInventory, artifact);
+  }
+
   bool dispatchCrossClusterMasqueGatewayPlan(
       Machine *machine, CrossClusterMasqueGatewayBrainRuntime& runtime)
   {
     if (!masterAuthorityRuntimeStateDurable ||
         durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation ||
         !crossClusterMasqueGatewayMachineReady(machine) ||
+        !crossClusterMasqueGatewayArtifactCurrentOnMachine(machine, runtime.authority) ||
         runtime.plan.uuid == 0 || runtime.killPending)
       return false;
     NeuronContainerBootstrap bootstrap = {};
@@ -31762,9 +31912,7 @@ public:
               effective,
               authority.pairUUID, authority.localMachineUUID);
       if (!crossClusterMasqueGatewayMachineReady(machine) || fragment == 0 ||
-          !systemContainerArtifactPresent(
-              SystemContainerKind::crossClusterMasqueGateway,
-              authority.artifactSHA256, authority.artifactBytes))
+          !crossClusterMasqueGatewayArtifactCurrentOnMachine(machine, authority))
         continue;
       const uint128_t containerUUID =
           mintCrossClusterMasqueGatewayContainerUUID();
@@ -32147,6 +32295,14 @@ public:
           }
           reconcileMothershipTunnelProviderRuntimeState();
           reconcileCrossClusterMasqueGatewayRuntimeState();
+          if (operation->kind == SystemContainerKind::crossClusterMasqueGateway)
+          {
+            SystemContainerArtifactRef stored = {};
+            stored.sha256 = operation->sha256;
+            stored.bytes = operation->bytes;
+            (void)queueSelectedMasterStateReconciliation(
+                operation->peer, &stored);
+          }
         },
         [this, operation](std::exception_ptr) {
           if (peerSystemArtifactStillCurrent(*operation))
@@ -33253,7 +33409,9 @@ public:
     return true;
   }
 
-  bool queueSelectedMasterStateReconciliation(BrainView *brain)
+  bool queueSelectedMasterStateReconciliation(
+      BrainView *brain,
+      const SystemContainerArtifactRef *justStoredGatewayArtifact = nullptr)
   {
     if (weAreMaster || noMasterYet || peerEligibleForClusterQuorum(brain) == false ||
         brain->registrationFresh == false || peerSocketActive(brain) == false ||
@@ -33271,6 +33429,13 @@ public:
       if (missingArtifact == false) request.deploymentIDs.push_back(plan.config.deploymentID());
     }
     capturePresentSystemArtifacts(request);
+    if (justStoredGatewayArtifact != nullptr &&
+        justStoredGatewayArtifact->bytes > 0 &&
+        prodigyIsSHA256HexDigest(justStoredGatewayArtifact->sha256) &&
+        !systemArtifactRefsContain(request.crossClusterMasqueGatewayArtifacts,
+                                   *justStoredGatewayArtifact))
+      request.crossClusterMasqueGatewayArtifacts.push_back(
+          *justStoredGatewayArtifact);
 
     String serializedRequest = {};
     BitseryEngine::serialize(serializedRequest, request);
@@ -47363,6 +47528,16 @@ public:
           {
             break;
           }
+          if (isActiveMaster())
+          {
+            bv->noteCrossClusterMasqueGatewayArtifactInventory(
+                request.crossClusterMasqueGatewayArtifacts);
+            // Artifact readiness is independent of the remaining state-sync
+            // response.  A later deployment or authority serialization error
+            // must not strand an already-durable retained gateway UUID after
+            // this peer has supplied its positive local-store receipt.
+            reconcileCrossClusterMasqueGatewayRuntimeState();
+          }
 
           bytell_hash_set<uint64_t> deploymentIDs;
           for (uint64_t deploymentID : request.deploymentIDs)
@@ -47496,6 +47671,7 @@ public:
           Message::extractToString(args, bv->kernel);
           Message::extractToString(args, bv->osID);
           Message::extractToString(args, bv->osVersionID);
+          bv->clearCrossClusterMasqueGatewayArtifactInventory();
           if (internalTransportAEGISRequired() && bv->uuid != bv->tlsPeerUUID)
           { queueBrainCloseIfActive(bv, "registration-credential-identity", -EACCES); break; }
           bv->registrationFresh = true;
@@ -56623,6 +56799,43 @@ public:
 
               return;
             }
+          }
+
+          // Keep admission's static placement math identical to measure(): a
+          // constructive stateless successor inherits the previous live surge
+          // target, then absorbs only the base growth it needs. The resulting
+          // total is the concentration denominator; admission requires only
+          // the immutable base, leaving dynamic surge to normal scheduling.
+          uint32_t projectedTargetBase = deployment->plan.stateless.nBase;
+          uint32_t projectedTargetSurge = 0;
+          if (auto existing = deploymentsByApp.find(deployment->plan.config.applicationID);
+              existing != deploymentsByApp.end() && existing->second != nullptr &&
+              existing->second->plan.isStateful == false)
+          {
+            projectedTargetBase = existing->second->nTargetBase;
+            projectedTargetSurge = existing->second->nTargetSurge;
+            if (projectedTargetBase < deployment->plan.stateless.nBase)
+            {
+              const uint32_t growth = deployment->plan.stateless.nBase - projectedTargetBase;
+              projectedTargetBase = deployment->plan.stateless.nBase;
+              projectedTargetSurge = (projectedTargetSurge < growth) ? 0 : projectedTargetSurge - growth;
+            }
+          }
+          const uint32_t projectedSteadyTarget =
+              (projectedTargetSurge > UINT32_MAX - projectedTargetBase) ? UINT32_MAX :
+              projectedTargetBase + projectedTargetSurge;
+          String placementFeasibilityFailure = {};
+          if (prodigyStatelessWormholePlacementAdmissionFeasible(
+                  deployment->plan,
+                  projectedSteadyTarget,
+                  brainConfig.distributableExternalSubnets,
+                  placementPolicy,
+                  &placementFeasibilityFailure) == false)
+          {
+            rejectInvalidPlanFailure(
+                placementFeasibilityFailure,
+                "stateless registered routable prefix placement is infeasible"_ctv);
+            return;
           }
 
           String wormholeLeaseFailure = {};

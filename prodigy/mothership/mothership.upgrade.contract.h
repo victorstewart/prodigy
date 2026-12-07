@@ -277,7 +277,8 @@ static inline bool mothershipParseUpgradeContract(const String& json,
   if (retirementVersion.error() != simdjson::NO_SUCH_FIELD)
   {
     uint64_t value = 0;
-    if (retirementVersion.get_uint64().get(value) != simdjson::SUCCESS || value > 4)
+    // The target advertises its reader capability. Stored journal formats are validated by the journal codec.
+    if (retirementVersion.get_uint64().get(value) != simdjson::SUCCESS || value > UINT8_MAX)
     {
       if (failure) failure->assign("unsupported container retirement journal reader"_ctv);
       return false;

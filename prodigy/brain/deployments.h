@@ -15,6 +15,95 @@
 #include <limits>
 #include <string>
 
+// Admission must reject only topology contradictions which cannot become
+// schedulable later. Resource capacity and ordinary machine health remain a
+// scheduler concern. A single-machine registered prefix is a durable ingress
+// constraint, however, so a static replica spread that cannot fit on that one
+// owner would otherwise wait forever after the predecessor is retired.
+static inline uint32_t prodigyStaticPlacementMaximum(uint32_t replicas, float ratio)
+{
+  if (replicas == 0 || ratio <= 0.0f)
+  {
+    return 0;
+  }
+
+  const double allowed = std::ceil(static_cast<double>(replicas) * static_cast<double>(ratio));
+  return static_cast<uint32_t>(std::max(1.0, std::min(allowed, static_cast<double>(UINT32_MAX))));
+}
+
+static inline bool prodigyStatelessWormholePlacementAdmissionFeasible(
+    const DeploymentPlan& plan,
+    uint32_t steadyTarget,
+    const Vector<DistributableExternalSubnet>& registeredPrefixes,
+    const ProdigyDeploymentPlacementPolicy *placementPolicy,
+    String *failure = nullptr)
+{
+  if (failure != nullptr)
+  {
+    failure->clear();
+  }
+  if (plan.isStateful || plan.config.type != ApplicationType::stateless || (steadyTarget == 0 && plan.canaryCount == 0))
+  {
+    return true;
+  }
+
+  uint128_t requiredMachineUUID = 0;
+  for (const Wormhole& wormhole : plan.wormholes)
+  {
+    if (wormhole.source != ExternalAddressSource::registeredRoutablePrefix)
+    {
+      continue;
+    }
+    const DistributableExternalSubnet *prefix = findRegisteredRoutablePrefix(
+        registeredPrefixes, wormhole.routablePrefixUUID);
+    // Prefix existence and wormhole suitability are validated by the ordinary
+    // resolver immediately before this check. Do not duplicate its errors.
+    if (prefix == nullptr || prefix->ingressScope != RoutableIngressScope::singleMachine)
+    {
+      continue;
+    }
+    if (prefix->machineUUID == 0)
+    {
+      if (failure != nullptr) failure->assign("registered routable prefix single-machine ingress has no machine owner"_ctv);
+      return false;
+    }
+    if (requiredMachineUUID != 0 && requiredMachineUUID != prefix->machineUUID)
+    {
+      if (failure != nullptr) failure->assign("registered routable prefixes require incompatible single-machine owners"_ctv);
+      return false;
+    }
+    requiredMachineUUID = prefix->machineUUID;
+  }
+  if (requiredMachineUUID == 0)
+  {
+    return true;
+  }
+  if (placementPolicy != nullptr && placementPolicy->eligibleMachineUUIDs.empty() == false &&
+      std::binary_search(placementPolicy->eligibleMachineUUIDs.begin(),
+                         placementPolicy->eligibleMachineUUIDs.end(), requiredMachineUUID) == false)
+  {
+    if (failure != nullptr) failure->assign("committed placement policy excludes registered routable prefix machine owner"_ctv);
+    return false;
+  }
+  // deployCanaries temporarily sets the base and surge targets to zero.
+  // Its concentration limit therefore uses the size of the canary cohort.
+  const auto fitsBothPhases = [&](float ratio) {
+    return prodigyStaticPlacementMaximum(steadyTarget, ratio) >= plan.stateless.nBase &&
+           prodigyStaticPlacementMaximum(plan.canaryCount, ratio) >= plan.canaryCount;
+  };
+  if (!fitsBothPhases(plan.stateless.maxPerMachineRatio))
+  {
+    if (failure != nullptr) failure->assign("stateless maxPerMachineRatio cannot satisfy single-machine registered routable prefix ingress"_ctv);
+    return false;
+  }
+  if (!fitsBothPhases(plan.stateless.maxPerRackRatio))
+  {
+    if (failure != nullptr) failure->assign("stateless maxPerRackRatio cannot satisfy single-machine registered routable prefix ingress"_ctv);
+    return false;
+  }
+  return true;
+}
+
 struct ProdigyDeployHeapMetrics {
   uint64_t used = 0;
   uint64_t mapped = 0;
@@ -1817,10 +1906,26 @@ private:
     }
   }
 
+  bool canaryCohortIsHealthy(void) const
+  {
+    return nTargetCanary != 0 && nHealthyCanary >= nTargetCanary;
+  }
+
+  void armCanaryTimeoutWhenCohortIsHealthy(void)
+  {
+    if (state != DeploymentState::canaries || canaryStack == nullptr ||
+        canaryCohortIsHealthy() == false)
+    {
+      return;
+    }
+    setCanaryTimeout();
+  }
+
   void canaryTimerExpired(void)
   {
-    // we'll be suspended in deployCanaries
-    if (canaryStack)
+    // The minimum lifetime begins only once the entire requested canary
+    // cohort is healthy. A stale timeout must never promote a partial cohort.
+    if (canaryStack && canaryCohortIsHealthy())
     {
       canaryStack->co_consume();
     }
@@ -4471,7 +4576,10 @@ private:
     }
 
     canaryStack = coro;
-    setCanaryTimeout();
+    // Scheduling can synchronously observe a recovered healthy canary. Arm
+    // here as well as from containerIsHealthy so that case cannot miss the
+    // cohort transition.
+    armCanaryTimeoutWhenCohortIsHealthy();
 
     nSuspended += 1;
     co_await coro->suspend();
@@ -9921,6 +10029,7 @@ public:
       case ApplicationLifetime::canary:
         {
           nHealthyCanary += 1;
+          armCanaryTimeoutWhenCohortIsHealthy();
           break;
         }
       case ApplicationLifetime::base:
