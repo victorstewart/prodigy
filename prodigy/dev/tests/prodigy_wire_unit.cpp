@@ -1037,8 +1037,8 @@ static void testContainerInPlaceUpdateWireAndSequencing(TestSuite& suite)
     auto *message = reinterpret_cast<Message *>(frame.data());
     return validateNeuronPayloadForBrain(message->topic, message->args, message->terminal());
   };
-  String bootstrap = "bootstrap"_ctv;
-  String report = "report"_ctv;
+  const String bootstrap = "bootstrap"_ctv;
+  const String report = "report"_ctv;
   String oversized = {};
   for (uint32_t index = 0; index <= prodigyContainerInPlaceUpdateReportMaximumBytes; ++index) oversized.append("x"_ctv);
   suite.expect(toNeuron(7, bootstrap) && !toNeuron(0, bootstrap), "inplace_update_command_wire_names_one_container");

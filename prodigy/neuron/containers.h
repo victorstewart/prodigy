@@ -15888,7 +15888,7 @@ public:
     Container *container = lookup();
     if (container == nullptr)
     {
-      String report = "the member's container is not present on this machine"_ctv;
+      const String report = "the member's container is not present on this machine"_ctv;
       receipt(ContainerInPlaceUpdateResult::failed, report);
       if (thisNeuron != nullptr) thisNeuron->reportContainerFailed(uuid, Time::now<TimeResolution::ms>(), 0, report, false);
       co_return;
@@ -16143,7 +16143,7 @@ public:
     {
       // Neither binary runs.  Keep the storage for recovery and retire the
       // container through its ordinary failure owner.
-      String report = "in-place update could not run the new or the previous binary"_ctv;
+      const String report = "in-place update could not run the new or the previous binary"_ctv;
       container->deleteStorageOnCleanUp = false;
       if (thisNeuron != nullptr) thisNeuron->reportContainerFailed(uuid, Time::now<TimeResolution::ms>(), 0, report, false);
       container->killedOnPurpose = true;

@@ -6168,10 +6168,12 @@ static void testRoutineStatefulInPlaceSingleWriterHandsOffClient(TestSuite& suit
     successor->containerIsRuntimeReady(updating);
     if (updating == writer)
     {
+      // When the writer is the last member, the completed successor has
+      // already deleted its predecessor deployment.
       auto owner = successor->masterForShardGroup.find(0);
       writerKeptClient = owner != successor->masterForShardGroup.end() && owner->second == writer &&
           fixture.brain.mesh->isAdvertising(fixture.roles.client, writer) &&
-          !fixture.source->masterForShardGroup.contains(0);
+          (!fixture.sourceLive() || !fixture.source->masterForShardGroup.contains(0));
     }
     // One declared owner always; it serves unless it is the member whose
     // binary is being replaced right now.
