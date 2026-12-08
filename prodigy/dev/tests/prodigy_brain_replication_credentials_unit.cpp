@@ -17092,9 +17092,14 @@ static void testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(TestSuite& su
   ack.transitionDigest.assign(transitionDigest);
   brain.acknowledgeMasterAuthorityTransition(&peer, ack);
   suite.expect(mothership.wBuffer.empty() == false && brain.updateSelfWorkerMothership == nullptr &&
-                   brain.updateSelfTransitionAfterMothershipAck && brain.updateSelfWorkerFailure.empty() &&
-                   brain.updateSelfMachineRecoveryWitnesses.size() == 2,
+                   brain.updateSelfWorkerFailure.empty() && brain.updateSelfMachineRecoveryWitnesses.size() == 2,
                "worker_completion_resumes_on_peer_authority_ack");
+  // Workers precede the Brains: with a Brain peer the master starts the
+  // serial follower phase instead of transitioning itself.
+  suite.expect(!brain.updateSelfTransitionAfterMothershipAck && brain.transitionToNewBundleCalls == 0 &&
+                   brain.updateSelfState == Brain::UpdateSelfState::waitingForBundleEchos &&
+                   brain.updateSelfExpectedEchos == 1 && brain.updateSelfRolloutReceiptsCarryWorkers == false,
+               "worker_completion_starts_follower_phase_with_brain_peers");
   thisNeuron = previousNeuron;
 }
 

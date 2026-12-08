@@ -41755,6 +41755,18 @@ public:
     return true;
   }
 
+  // Every Brain peer with an active stream receives the bundle and echoes it
+  // before its serial follower transition.
+  uint32_t activeBrainPeerBundleEchoCount(void) const
+  {
+    uint32_t echoes = 0;
+    for (BrainView *bv : brains)
+    {
+      if (peerSocketActive(bv)) echoes += 1;
+    }
+    return echoes;
+  }
+
   void completeWorkerBundleUpgradeIfReady(void)
   {
     if (updateSelfPersistencePending || updateSelfPersistenceFailed) return;
@@ -41815,12 +41827,16 @@ public:
       String serializedResponse;
       BitseryEngine::serialize(serializedResponse, response);
       Message::construct(stream->wBuffer, responseTopic, serializedResponse);
-      updateSelfTransitionAfterMothershipAck = true;
+      // Workers precede the Brains. With Brain peers, the serial follower
+      // phase and the master handoff follow on the same receipt log; only a
+      // sole Brain transitions itself once this response is sent.
+      const uint32_t expectedPeerEchos = activeBrainPeerBundleEchoCount();
+      updateSelfTransitionAfterMothershipAck = expectedPeerEchos == 0;
       Ring::queueSend(stream);
       updateSelfWorkerMothership = nullptr;
       updateSelfWorkerMothershipResponseTopic = MothershipTopic::updateProdigy;
       traceUpdateSelfWorkerStage("update-response-queued");
-      beginUpdateSelfBundle(0);
+      beginUpdateSelfBundle(expectedPeerEchos);
     });
   }
 
@@ -50615,13 +50631,7 @@ public:
               updateSelfBundleBlob.assign(newBundle);
             }
 
-            for (BrainView *bv : brains)
-            {
-              if (peerSocketActive(bv))
-              {
-                expectedPeerEchos += 1;
-              }
-            }
+            expectedPeerEchos = activeBrainPeerBundleEchoCount();
             waitingForWorkers = requestedWorkers.empty() == false;
             if (waitingForWorkers)
             {
