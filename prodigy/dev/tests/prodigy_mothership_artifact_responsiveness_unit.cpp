@@ -55,15 +55,21 @@ public:
 
 class ArtifactTestRing final : public TimeoutDispatcher {
 public:
+  // Only a hang reaches this; every case ends on its own event first.
+  static constexpr uint64_t hangBoundMs = 30'000;
   RingDispatcher dispatcher;
   TimeoutPacket sample = {};
   TimeoutPacket deadline = {};
   TimeoutPacket quiesceRetry = {};
   TimeoutPacket quiesceDeadline = {};
-  uint32_t samples = 0;
+  // Worker blockers read this to hold until the Ring has visibly kept running.
+  std::atomic<uint32_t> samples = 0;
   uint32_t samplesWhileBlocked = 0;
   std::atomic<bool> *workerFinished = nullptr;
   std::function<void()> sampleAction = {};
+  // When set, the Ring stops as soon as it holds. Cases wait for the event
+  // they assert, never for a wall-clock window, so load cannot fail them.
+  std::function<bool()> doneWhen = {};
   ProdigyArtifactIO *quiescingArtifactIO = nullptr;
   bool timedOut = false;
   bool quiesceTimedOut = false;
@@ -106,8 +112,11 @@ public:
       ++samples;
       if (workerFinished != nullptr && workerFinished->load() == false) ++samplesWhileBlocked;
       if (sampleAction) sampleAction();
+      if (doneWhen && doneWhen()) Ring::exit = true;
       if (Ring::exit) return;
-      if (samples < 30) arm(sample, 5);
+      // A case with a reply to read or a condition to wait for keeps sampling
+      // until it ends the Ring, however slow the worker.
+      if (samples < 30 || sampleAction || doneWhen) arm(sample, 5);
       return;
     }
     if (packet == &deadline)
@@ -140,7 +149,7 @@ public:
     quiesced = false;
     quiesceTimedOut = false;
     arm(quiesceRetry, 1);
-    arm(quiesceDeadline, 500);
+    arm(quiesceDeadline, hangBoundMs);
     Ring::exit = false;
     Ring::start();
     Ring::exit = false;
@@ -333,7 +342,11 @@ static void testBlockedArtifactWorkerDoesNotBlockRingOrAdmitStaleRequest(TestSui
                    1,
                    [&] {
                      blockerEntered = true;
-                     std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                     // Block until the Ring has taken 30 samples meanwhile. A Ring
+                     // stalled behind this worker never gets there and the cap ends it.
+                     const auto cap = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                     while (ring.samples.load() < 30 && std::chrono::steady_clock::now() < cap)
+                       std::this_thread::sleep_for(std::chrono::milliseconds(1));
                      blockerFinished = true;
                    },
                    [] {},
@@ -352,11 +365,15 @@ static void testBlockedArtifactWorkerDoesNotBlockRingOrAdmitStaleRequest(TestSui
   // queued stage reaches the Ring.  It must produce neither an ACK nor launch.
   mothership.connectionIncarnation += 1;
   ring.workerFinished = &blockerFinished;
+  ring.doneWhen = [&] {
+    return blockerFinished.load() && brain.pendingMothershipSpinArtifacts.contains(plan.config.deploymentID()) == false;
+  };
   ring.arm(ring.sample, 5);
-  ring.arm(ring.deadline, 1'200);
+  ring.arm(ring.deadline, ArtifactTestRing::hangBoundMs);
   Ring::start();
 
-  suite.expect(blockerEntered && blockerFinished && ring.samples >= 30 && ring.samplesWhileBlocked >= 30 && ring.timedOut,
+  suite.expect(blockerEntered && blockerFinished && ring.samples >= 30 && ring.samplesWhileBlocked >= 30 &&
+                   ring.timedOut == false,
                "mothership_artifact_blocked_worker_leaves_ring_timer_responsive");
   suite.expect(brain.pendingMothershipSpinArtifacts.contains(plan.config.deploymentID()) == false,
                "mothership_artifact_stale_incarnation_retires_pending_operation");
@@ -411,7 +428,9 @@ static void testAuthorityEpochChangeSuppressesPreparedArtifactAdmission(TestSuit
                "mothership_artifact_epoch_request_is_pending_before_epoch_change");
 
   ++brain.masterAuthorityEpoch;
-  ring.arm(ring.deadline, 700);
+  ring.doneWhen = [&] { return brain.pendingMothershipSpinArtifacts.contains(plan.config.deploymentID()) == false; };
+  ring.arm(ring.sample, 5);
+  ring.arm(ring.deadline, ArtifactTestRing::hangBoundMs);
   Ring::start();
 
   suite.expect(brain.pendingMothershipSpinArtifacts.contains(plan.config.deploymentID()) == false &&
@@ -487,7 +506,7 @@ static void testCurrentArtifactPublishesAfterDurableAdmissionAndReplies(TestSuit
     if (response.size() > 0) Ring::exit = true;
   };
   ring.arm(ring.sample, 5);
-  ring.arm(ring.deadline, 1'200);
+  ring.arm(ring.deadline, ArtifactTestRing::hangBoundMs);
   Ring::start();
 
   SpinApplicationResponseCode responseCode = SpinApplicationResponseCode::invalidPlan;
@@ -635,7 +654,12 @@ static void testLegacyAndAdmittedStaleUpdateArtifactFences(TestSuite& suite)
   std::atomic<bool> blockerFinished = false;
   suite.expect(brain.artifactIO != nullptr && brain.artifactIO->submit(
                    1,
-                   [&] { std::this_thread::sleep_for(std::chrono::milliseconds(180)); blockerFinished = true; },
+                   [&] {
+                     const auto cap = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                     while (ring.samples.load() < 20 && std::chrono::steady_clock::now() < cap)
+                       std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                     blockerFinished = true;
+                   },
                    [] {},
                    [](std::exception_ptr) {}),
                "mothership_update_artifact_admitted_queues_blocker");
@@ -648,8 +672,12 @@ static void testLegacyAndAdmittedStaleUpdateArtifactFences(TestSuite& suite)
                "mothership_update_artifact_admitted_request_pending_before_epoch_change");
   ++brain.masterAuthorityEpoch;
   ring.workerFinished = &blockerFinished;
+  ring.doneWhen = [&] {
+    return blockerFinished.load() && brain.pendingMothershipUpdateArtifact == nullptr &&
+           ::stat(brain.testBundleStagePath.c_str(), &metadata) != 0;
+  };
   ring.arm(ring.sample, 5);
-  ring.arm(ring.deadline, 1'000);
+  ring.arm(ring.deadline, ArtifactTestRing::hangBoundMs);
   Ring::start();
   suite.expect(brain.pendingMothershipUpdateArtifact == nullptr && mothership.wBuffer.empty() &&
                    ::stat(brain.testBundleStagePath.c_str(), &metadata) != 0 &&
