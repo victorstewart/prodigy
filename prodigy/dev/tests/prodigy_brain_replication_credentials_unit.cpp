@@ -10425,6 +10425,49 @@ static void testOSUpdateSchedulerStartsFirstEligibleMachineWithoutCadenceDelay(T
   suite.expect(queuedOSVersionID == "24.04"_ctv, "os_update_scheduler_first_candidate_target_version");
 }
 
+// createCluster configures OS updates on the seed brain before addMachines
+// brings in the rest of its required brains. An update must not start on that
+// lone control plane, nor while any membership change is in flight.
+static void testOSUpdateSchedulerWaitsForSettledMembership(TestSuite& suite)
+{
+  ResumableAddMachinesBrain brain;
+  brain.weAreMaster = true;
+  brain.ignited = true;
+  brain.brainConfig.osUpdatesEnabled = true;
+  brain.brainConfig.osUpdatePolicies.push_back(makeOSUpdatePolicy("ubuntu"_ctv, "24.04"_ctv, "true"_ctv));
+  brain.brainConfig.maxOSDrains = 1;
+  brain.brainConfig.machineUpdateCadenceMins = 1;
+  brain.brainConfig.requiredBrainCount = 3;
+
+  Machine seed = {};
+  seedOSUpdateMachine(brain, seed, "seed"_ctv, MachineConfig::MachineKind::bareMetal, 0x7201, "22.04"_ctv);
+  auto addTopologyBrain = [&](uint128_t uuid) {
+    brain.authoritativeTopology.machines.push_back(ClusterMachine {});
+    brain.authoritativeTopology.machines.back().uuid = uuid;
+    brain.authoritativeTopology.machines.back().isBrain = true;
+  };
+  addTopologyBrain(seed.uuid);
+
+  suite.expect(brain.runMachineUpdateCadenceTick() == false && seed.state == MachineState::healthy &&
+                   seed.osUpdateCommandIssued == false,
+               "os_update_scheduler_waits_while_brain_roster_is_below_required_count");
+
+  addTopologyBrain(0x7202);
+  addTopologyBrain(0x7203);
+  brain.activeAddMachinesOperations.insert(41);
+  suite.expect(brain.runMachineUpdateCadenceTick() == false && seed.state == MachineState::healthy,
+               "os_update_scheduler_waits_for_in_flight_add_machines");
+  brain.activeAddMachinesOperations.clear();
+
+  brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.push_back(ProdigyPendingAddMachinesOperation {});
+  suite.expect(brain.runMachineUpdateCadenceTick() == false && seed.state == MachineState::healthy,
+               "os_update_scheduler_waits_for_journaled_add_machines");
+  brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.clear();
+
+  suite.expect(brain.runMachineUpdateCadenceTick() && seed.state == MachineState::updatingOS,
+               "os_update_scheduler_starts_once_membership_settles");
+}
+
 static void testOSUpdateSchedulerGatesTargetVMsConcurrencyAndReimages(TestSuite& suite)
 {
   ResumableAddMachinesBrain brain;
@@ -45060,6 +45103,7 @@ int main(void)
   testManagedMachineSchemaRequestRejectsExistingSeedWithMismatchedKind(suite);
   testManagedMachineSchemaRequestTreatsVMImageChangeAsReplacement(suite);
   testOSUpdateSchedulerStartsFirstEligibleMachineWithoutCadenceDelay(suite);
+  testOSUpdateSchedulerWaitsForSettledMembership(suite);
   testOSUpdateSchedulerGatesTargetVMsConcurrencyAndReimages(suite);
   testOSUpdateLocalMasterHandsOffBeforeSelfUpdate(suite);
   testOSUpdateLocalMasterDefersWithoutUpdatedHandoffPeer(suite);

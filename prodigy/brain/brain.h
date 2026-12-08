@@ -32630,9 +32630,39 @@ public:
     return true;
   }
 
+  // An OS update drains and reboots its machine. While the cluster is still
+  // forming (its brain roster is below the configured requirement) or a
+  // membership change is in flight, that machine can be the only control
+  // plane, and its reboot would break the change underway. Updates wait until
+  // membership has settled.
+  bool clusterMembershipSettledForOSUpdates(void) const
+  {
+    if (activeAddMachinesOperations.empty() == false ||
+        masterAuthorityRuntimeState.pendingAddMachinesOperations.empty() == false)
+    {
+      return false;
+    }
+    if (brainConfig.requiredBrainCount == 0)
+    {
+      return true;
+    }
+    ClusterTopology topology;
+    if (loadAuthoritativeClusterTopology(topology) == false)
+    {
+      return false;
+    }
+    uint32_t topologyBrains = 0;
+    for (const ClusterMachine& member : topology.machines)
+    {
+      if (member.isBrain) topologyBrains += 1;
+    }
+    return topologyBrains >= brainConfig.requiredBrainCount;
+  }
+
   bool runMachineUpdateCadenceTick(void)
   {
-    if (weAreMaster == false || ignited == false || osUpdatePolicyCoverageComplete() == false || hasPendingVMReimage() || countActiveOSDrains() >= normalizedMaxOSDrains())
+    if (weAreMaster == false || ignited == false || osUpdatePolicyCoverageComplete() == false || hasPendingVMReimage() ||
+        clusterMembershipSettledForOSUpdates() == false || countActiveOSDrains() >= normalizedMaxOSDrains())
     {
       return false;
     }
