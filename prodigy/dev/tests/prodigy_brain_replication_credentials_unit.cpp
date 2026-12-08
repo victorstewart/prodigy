@@ -18,7 +18,9 @@
 #include <fstream>
 #include <limits>
 #include <new>
+#include <set>
 #include <thread>
+#include <vector>
 #include <fcntl.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -43497,6 +43499,128 @@ static bool pinNeuronWormholeBoundaryAwayFromHost(void)
   return ::setenv("SWITCHBOARD_NETDEV", neuronWormholeAbsentNetdev, 1) == 0;
 }
 
+// Every run stages update bundles and failed-container records below one
+// private root, removed when the owning process exits, and never under the
+// host install path (/root) or log tree (/var/log/prodigy).
+static std::string replicationUnitPrivateHostRoot = {};
+static pid_t replicationUnitPrivateHostRootOwner = 0;
+
+static void removeReplicationUnitPrivateHostRoot(void)
+{
+  // Forked children exit through here too; only the creator removes the root.
+  if (replicationUnitPrivateHostRoot.empty() || ::getpid() != replicationUnitPrivateHostRootOwner)
+  {
+    return;
+  }
+  std::error_code ignored = {};
+  std::filesystem::remove_all(replicationUnitPrivateHostRoot, ignored);
+}
+
+static bool isolateReplicationUnitHostPaths(void)
+{
+  const char *tmp = std::getenv("TMPDIR");
+  std::string rootTemplate = (tmp != nullptr && tmp[0] == '/') ? tmp : "/tmp";
+  rootTemplate.append("/prodigy-replication-unit.XXXXXX");
+  if (::mkdtemp(rootTemplate.data()) == nullptr)
+  {
+    std::fprintf(stderr, "FAIL: replication_unit_private_host_root_unavailable errno=%d\n", errno);
+    return false;
+  }
+  replicationUnitPrivateHostRoot = rootTemplate;
+  replicationUnitPrivateHostRootOwner = ::getpid();
+  if (std::atexit(removeReplicationUnitPrivateHostRoot) != 0)
+  {
+    removeReplicationUnitPrivateHostRoot();
+    std::fprintf(stderr, "FAIL: replication_unit_private_host_root_cleanup_unregistered\n");
+    return false;
+  }
+
+  String stagedBundle = {};
+  stagedBundle.assign(rootTemplate.c_str());
+  stagedBundle.append("/prodigy.bundle.new.tar.zst"_ctv);
+  prodigySetStagedBundlePathOverride(stagedBundle);
+  String failedContainers = {};
+  failedContainers.assign(rootTemplate.c_str());
+  failedContainers.append("/failed-containers"_ctv);
+  prodigySetFailedContainerArtifactRootOverride(failedContainers);
+  return true;
+}
+
+static std::set<std::string> hostLeakSnapshot(void)
+{
+  std::set<std::string> entries = {};
+  std::error_code error = {};
+  for (std::filesystem::directory_iterator it("/root", error), end; !error && it != end; it.increment(error))
+  {
+    if (it->path().filename().string().rfind("prodigy.bundle.new.tar.zst", 0) == 0)
+    {
+      entries.insert(it->path().string());
+    }
+  }
+  error.clear();
+  for (std::filesystem::recursive_directory_iterator it("/var/log/prodigy", error), end; !error && it != end;
+       it.increment(error))
+  {
+    entries.insert(it->path().string());
+  }
+  return entries;
+}
+
+static bool privateHostRootHolds(const char *relative, const char *namePrefix)
+{
+  std::error_code error = {};
+  const std::filesystem::path directory = std::filesystem::path(replicationUnitPrivateHostRoot) / relative;
+  for (std::filesystem::recursive_directory_iterator it(directory, error), end; !error && it != end;
+       it.increment(error))
+  {
+    if (it->path().filename().string().rfind(namePrefix, 0) == 0)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The two fixtures that write host paths by default must write only into the
+// private root. A leak found here is removed again so even a regressed run of
+// this check leaves the host clean.
+static void testReplicationUnitHostPathsStayPrivate(TestSuite& suite)
+{
+  const std::set<std::string> before = hostLeakSnapshot();
+  TestSuite exercised = {};
+  testAdmittedUpdateRejectsUnfencedRequests(exercised);
+  testNeuronCloseHandlerPaths(exercised);
+  const std::set<std::string> after = hostLeakSnapshot();
+
+  std::vector<std::string> leaked = {};
+  for (const std::string& entry : after)
+  {
+    if (before.contains(entry) == false)
+    {
+      leaked.push_back(entry);
+    }
+  }
+  for (const std::string& entry : leaked)
+  {
+    std::fprintf(stderr, "host path leak: %s\n", entry.c_str());
+  }
+  // Remove deepest entries first; a parent directory this run created goes last.
+  std::sort(leaked.begin(), leaked.end(), std::greater<std::string>());
+  for (const std::string& entry : leaked)
+  {
+    std::error_code ignored = {};
+    std::filesystem::remove_all(entry, ignored);
+  }
+
+  suite.expect(leaked.empty(), "replication_unit_leaves_no_host_bundle_or_failed_container_entries");
+  suite.expect(replicationUnitPrivateHostRoot.empty() == false &&
+                   privateHostRootHolds(".", "prodigy.bundle.new.tar.zst.incoming."),
+               "replication_unit_stages_update_bundles_in_private_root");
+  suite.expect(replicationUnitPrivateHostRoot.empty() == false &&
+                   privateHostRootHolds("failed-containers", "metadata.txt"),
+               "replication_unit_records_failed_containers_in_private_root");
+}
+
 static void testNeuronWormholeRuntimeChecks(TestSuite& suite)
 {
   testNeuronOpenSwitchboardWormholesSyncsOwningRuntime(suite);
@@ -43517,9 +43641,20 @@ static void runNeuronWormholeChecksIfIsolated(TestSuite& suite)
 
 int main(void)
 {
+  if (isolateReplicationUnitHostPaths() == false)
+  {
+    return EXIT_FAILURE;
+  }
   if (pinNeuronWormholeBoundaryAwayFromHost() == false)
   {
     return EXIT_FAILURE;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "host-path-isolation") == 0)
+  {
+    TestSuite suite = {};
+    testReplicationUnitHostPathsStayPrivate(suite);
+    std::printf("HOST_PATH_ISOLATION_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "neuron-wormholes") == 0)
   {

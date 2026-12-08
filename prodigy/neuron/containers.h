@@ -3877,6 +3877,19 @@ static inline Container *prodigyIsolatedCoreSpanOwnerAt(const ContainerMap& cont
   return nullptr;
 }
 
+// Unit tests point failed-container records below their own private root so a
+// run never writes the host log tree. Production never sets it.
+static inline String& prodigyFailedContainerArtifactRootOverrideStorage(void)
+{
+  static String path = {};
+  return path;
+}
+
+static inline void prodigySetFailedContainerArtifactRootOverride(const String& path)
+{
+  prodigyFailedContainerArtifactRootOverrideStorage().assign(path);
+}
+
 class ContainerManager {
 private:
 
@@ -6831,6 +6844,11 @@ private:
 
   static String failedContainerArtifactRootPath(void)
   {
+    const String& overridePath = prodigyFailedContainerArtifactRootOverrideStorage();
+    if (overridePath.size() > 0)
+    {
+      return overridePath;
+    }
     return "/var/log/prodigy/failed-containers"_ctv;
   }
 

@@ -2452,6 +2452,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=machine-schema-persistence ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    add_test(NAME prodigy_routable_fleet_mothership_authorization
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=routable-fleet-mothership ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   # The unit must stage bundles and failed-container records only below its
+   # private temp root, never under /root or /var/log/prodigy.
+   add_test(NAME prodigy_brain_replication_unit_host_path_isolation
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=host-path-isolation ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   set_tests_properties(prodigy_brain_replication_unit_host_path_isolation PROPERTIES TIMEOUT 60)
    # The Neuron wormhole checks attach XDP to their boundary netdev: they run
    # only in the runner's private netns against a dummy it creates, and the
    # guard probe proves they refuse anywhere else.

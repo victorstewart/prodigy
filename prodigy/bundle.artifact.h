@@ -942,8 +942,26 @@ static inline bool prodigyResolveBundleHomeDirectory(String& bundleHome, String 
   return false;
 }
 
+// Unit tests point the staged update bundle below their own private root so a
+// run never writes the host install path. Production never sets it.
+static inline String& prodigyStagedBundlePathOverrideStorage(void)
+{
+  static String path = {};
+  return path;
+}
+
+static inline void prodigySetStagedBundlePathOverride(const String& path)
+{
+  prodigyStagedBundlePathOverrideStorage().assign(path);
+}
+
 static inline String prodigyStagedBundlePath(void)
 {
+  const String& overridePath = prodigyStagedBundlePathOverrideStorage();
+  if (overridePath.size() > 0)
+  {
+    return overridePath;
+  }
   return "/root/prodigy.bundle.new.tar.zst"_ctv;
 }
 
