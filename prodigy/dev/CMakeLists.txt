@@ -2514,6 +2514,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_nametag_database_pairing_unit
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=all-masters-seed-bootstrap ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    set_tests_properties(prodigy_nametag_database_pairing_unit PROPERTIES TIMEOUT 60)
+   # Neuron container metrics sampled from the real slice/leaf cgroup layout
+   # through the Brain's autoscaler, stateful resize and shard growth included.
+   add_test(NAME prodigy_neuron_runtime_metrics_unit
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=neuron-runtime-metrics ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   set_tests_properties(prodigy_neuron_runtime_metrics_unit PROPERTIES TIMEOUT 60)
    # The unit must stage bundles and failed-container records only below its
    # private temp root, never under /root or /var/log/prodigy.
    add_test(NAME prodigy_brain_replication_unit_host_path_isolation

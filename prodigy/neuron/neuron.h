@@ -2552,6 +2552,12 @@ protected:
     return false;
   }
 
+  // container->cgroup is the slice's `leaf` child, which holds the container's
+  // processes. create_cgroupv2 sets cpu.max and memory.max on the slice and
+  // delegates no controller to the leaf unless the container has isolated
+  // children, so the leaf has no memory.current, and its cpu.stat misses any
+  // isolated child. Sample the slice: it accounts for the whole container
+  // against the limits each utilization is measured against.
   static bool readContainerCpuUsageUsec(const Container *container, uint64_t& usageUsec)
   {
     if (container == nullptr || container->cgroup < 0)
@@ -2560,7 +2566,7 @@ protected:
     }
 
     String cpuStat;
-    Filesystem::openReadAtClose(container->cgroup, "cpu.stat"_ctv, cpuStat);
+    Filesystem::openReadAtClose(container->cgroup, "../cpu.stat"_ctv, cpuStat);
     if (cpuStat.size() == 0)
     {
       return false;
@@ -2577,7 +2583,7 @@ protected:
     }
 
     String memoryCurrent;
-    Filesystem::openReadAtClose(container->cgroup, "memory.current"_ctv, memoryCurrent);
+    Filesystem::openReadAtClose(container->cgroup, "../memory.current"_ctv, memoryCurrent);
     if (memoryCurrent.size() == 0)
     {
       return false;

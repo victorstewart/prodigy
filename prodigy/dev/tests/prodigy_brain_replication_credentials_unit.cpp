@@ -24167,13 +24167,16 @@ static void testNeuronMetricSamplingHelpers(TestSuite& suite)
     return;
   }
 
-  std::filesystem::path cgroupPath = temp.path / "cgroup";
+  // create_cgroupv2's layout: the limits and the whole-container accounting
+  // live on the slice, and container->cgroup is its leaf child.
+  std::filesystem::path slicePath = temp.path / "container.slice";
+  std::filesystem::path cgroupPath = slicePath / "leaf";
   std::filesystem::path storagePath = temp.path / "storage";
   std::filesystem::path payloadFile = storagePath / "payload.bin";
   suite.expect(std::filesystem::create_directories(cgroupPath), "neuron_metric_helpers_creates_cgroup_dir");
   suite.expect(std::filesystem::create_directories(storagePath), "neuron_metric_helpers_creates_storage_dir");
-  suite.expect(writeTextFile(cgroupPath / "cpu.stat", "usage_usec 500000\n"), "neuron_metric_helpers_writes_cpu_stat");
-  suite.expect(writeTextFile(cgroupPath / "memory.current", "262144\n"), "neuron_metric_helpers_writes_memory_current");
+  suite.expect(writeTextFile(slicePath / "cpu.stat", "usage_usec 500000\n"), "neuron_metric_helpers_writes_cpu_stat");
+  suite.expect(writeTextFile(slicePath / "memory.current", "262144\n"), "neuron_metric_helpers_writes_memory_current");
   suite.expect(writeSizedFile(payloadFile, 524'288), "neuron_metric_helpers_writes_storage_payload");
 
   String missingPath = {};
@@ -24214,7 +24217,7 @@ static void testNeuronMetricSamplingHelpers(TestSuite& suite)
   suite.expect(sampleState.hasLastCpuUsage && sampleState.lastCpuUsageUs == 500'000, "neuron_metric_helpers_cpu_sampling_stores_initial_usage");
 
   sampleState.lastSampleNs = 1'000'000'000ULL;
-  suite.expect(writeTextFile(cgroupPath / "cpu.stat", "usage_usec 1000000\n"), "neuron_metric_helpers_rewrites_cpu_stat");
+  suite.expect(writeTextFile(slicePath / "cpu.stat", "usage_usec 1000000\n"), "neuron_metric_helpers_rewrites_cpu_stat");
   suite.expect(TestNeuron::sampleContainerCpuUtilPctForTest(&container, sampleState, 2'000'000'000ULL, utilPct) && utilPct == 50, "neuron_metric_helpers_cpu_sampling_computes_util_pct");
   suite.expect(TestNeuron::sampleContainerMemoryUtilPctForTest(&container, utilPct) && utilPct == 25, "neuron_metric_helpers_memory_sampling_computes_util_pct");
   ::close(cgroupFD);
@@ -24229,10 +24232,11 @@ static void testNeuronCollectsContainerMetricsAndForwardsToBrain(TestSuite& suit
     return;
   }
 
-  std::filesystem::path cgroupPath = temp.path / "cgroup";
+  std::filesystem::path slicePath = temp.path / "container.slice";
+  std::filesystem::path cgroupPath = slicePath / "leaf";
   suite.expect(std::filesystem::create_directories(cgroupPath), "neuron_collect_metrics_creates_cgroup_dir");
-  suite.expect(writeTextFile(cgroupPath / "cpu.stat", "usage_usec 500000\n"), "neuron_collect_metrics_writes_initial_cpu_stat");
-  suite.expect(writeTextFile(cgroupPath / "memory.current", "262144\n"), "neuron_collect_metrics_writes_memory_current");
+  suite.expect(writeTextFile(slicePath / "cpu.stat", "usage_usec 500000\n"), "neuron_collect_metrics_writes_initial_cpu_stat");
+  suite.expect(writeTextFile(slicePath / "memory.current", "262144\n"), "neuron_collect_metrics_writes_memory_current");
 
   int cgroupFD = ::open(cgroupPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   suite.expect(cgroupFD >= 0, "neuron_collect_metrics_opens_synthetic_cgroup");
@@ -24299,7 +24303,7 @@ static void testNeuronCollectsContainerMetricsAndForwardsToBrain(TestSuite& suit
   neuron.collectContainerMetricsAndForwardForTest(1'100'000'000ULL);
   suite.expect(neuron.brainOutboundForTest().size() == 0, "neuron_collect_metrics_respects_cadence_gate");
 
-  suite.expect(writeTextFile(cgroupPath / "cpu.stat", "usage_usec 1000000\n"), "neuron_collect_metrics_updates_cpu_stat_for_second_sample");
+  suite.expect(writeTextFile(slicePath / "cpu.stat", "usage_usec 1000000\n"), "neuron_collect_metrics_updates_cpu_stat_for_second_sample");
   neuron.collectContainerMetricsAndForwardForTest(2'000'000'000ULL);
   suite.expect(countMetricValue(ProdigyMetrics::runtimeContainerCpuUtilPctKey(), 50) == 1, "neuron_collect_metrics_second_sample_emits_cpu_metric");
   suite.expect(countMetricValue(ProdigyMetrics::runtimeContainerMemoryUtilPctKey(), 25) == 1, "neuron_collect_metrics_second_sample_keeps_memory_metric");
@@ -32835,6 +32839,381 @@ static void testBrainNeuronHandlerContainerStatisticsRequiresStatefulTopologyAut
   brain.machinesByUUID.erase(machine.uuid);
   brain.machines.erase(&machine);
   thisBrain = previousBrain;
+}
+
+// create_cgroupv2's layout for one container: cpu.max and memory.max live on
+// <name>.slice, and its processes run in the slice's `leaf` child or in its
+// isolated.N children. The slice delegates no controller to the leaf unless it
+// has isolated children, so the kernel gives the leaf only its core files
+// (cpu.stat among them) and no memory.current. container->cgroup is the leaf.
+class ContainerSliceCgroupForTest final {
+public:
+
+  ScopedTempDir temp = {};
+  std::filesystem::path slice = {};
+  std::filesystem::path leaf = {};
+  uint32_t isolatedChildren = 0;
+  int leafFD = -1;
+
+  explicit ContainerSliceCgroupForTest(uint32_t children = 0) : isolatedChildren(children)
+  {
+    if (temp.valid() == false)
+    {
+      return;
+    }
+
+    slice = temp.path / "container.slice";
+    leaf = slice / "leaf";
+    std::error_code error;
+    std::filesystem::create_directories(leaf, error);
+    for (uint32_t index = 0; index < isolatedChildren && !error; ++index)
+    {
+      std::filesystem::create_directories(slice / ("isolated." + std::to_string(index)), error);
+    }
+
+    if (!error)
+    {
+      // Production opens the leaf as an O_PATH directory.
+      leafFD = ::open(leaf.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    }
+  }
+
+  ~ContainerSliceCgroupForTest()
+  {
+    if (leafFD >= 0)
+    {
+      ::close(leafFD);
+    }
+  }
+
+  bool valid(void) const
+  {
+    return leafFD >= 0;
+  }
+
+  // The slice accounts for every process of the container, the leaf only for
+  // those placed in it. With isolated children the slice delegates memory, so
+  // the leaf then has its own (leaf-only) memory.current.
+  bool account(uint64_t sliceUsageUsec, uint64_t leafUsageUsec, uint64_t sliceMemoryBytes, uint64_t leafMemoryBytes = 0)
+  {
+    auto cpuStat = [](uint64_t usageUsec) {
+      return "usage_usec " + std::to_string(usageUsec) + "\nuser_usec " + std::to_string(usageUsec) + "\nsystem_usec 0\n";
+    };
+    return writeTextFile(slice / "cpu.stat", cpuStat(sliceUsageUsec)) &&
+           writeTextFile(leaf / "cpu.stat", cpuStat(leafUsageUsec)) &&
+           writeTextFile(slice / "memory.current", std::to_string(sliceMemoryBytes) + "\n") &&
+           (isolatedChildren == 0 || writeTextFile(leaf / "memory.current", std::to_string(leafMemoryBytes) + "\n"));
+  }
+};
+
+// Hand the Brain exactly the containerStatistics frames the Neuron queued.
+static uint32_t deliverNeuronContainerStatisticsToBrain(TestNeuron& neuron, TestBrain& brain, Machine& machine)
+{
+  String outbound = {};
+  outbound.assign(neuron.brainOutboundForTest().data(), neuron.brainOutboundForTest().size());
+  neuron.brainOutboundForTest().clear();
+
+  uint32_t delivered = 0;
+  forEachMessageInBuffer(outbound, [&](Message *frame) {
+    if (NeuronTopic(frame->topic) != NeuronTopic::containerStatistics)
+    {
+      return;
+    }
+
+    brain.neuronHandler(&machine.neuron, frame);
+    delivered += 1;
+  });
+  return delivered;
+}
+
+// One stateful member observed end to end: the Neuron samples the member's
+// real cgroup layout under the metric policy the Brain derives from the
+// deployment plan, and the Brain ingests the frames the Neuron queued.
+class StatefulAutoscaleMetricsFixture final {
+public:
+
+  ScopedFreshRing ring = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  BrainBase *previousBrain = nullptr;
+  Rack racks[3] = {};
+  Machine machines[3] = {};
+  ApplicationDeployment deployment = {};
+  ContainerView members[3] = {};
+  TestNeuron neuron = {};
+  Container sampled = {};
+
+  StatefulAutoscaleMetricsFixture(uint16_t applicationID, bool neverShard)
+  {
+    previousBrain = thisBrain;
+    thisBrain = &brain;
+    brain.iaas = &iaas;
+    brain.weAreMaster = true;
+    brain.holdRuntimePersistence = true;
+
+    seedStatefulDeployRequestPlan(deployment.plan, applicationID);
+    deployment.plan.config.memoryMB = 100;
+    deployment.plan.stateful.neverShard = neverShard;
+    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    deployment.state = DeploymentState::running;
+    deployment.nShardGroups = 1;
+    deployment.recomputeStatefulBaseTargetFromShardGroups();
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
+
+    const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 0);
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      Rack& rack = racks[index];
+      Machine& machine = machines[index];
+      rack.uuid = (uint128_t(applicationID) << 16) | (0x100 + index);
+      machine.uuid = (uint128_t(applicationID) << 16) | (0x200 + index);
+      machine.state = MachineState::healthy;
+      machine.rack = &rack;
+      machine.neuron.machine = &machine;
+      machine.nLogicalCores_available = 8;
+      machine.memoryMB_available = 8192;
+      machine.storageMB_available = 4096;
+      rack.machines.insert(&machine);
+      brain.racks.insert_or_assign(rack.uuid, &rack);
+      brain.machines.insert(&machine);
+      brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+      brain.neurons.insert(&machine.neuron);
+
+      ContainerView& member = members[index];
+      configureStatefulTopologySourceContainer(member, deployment, roles, 0, (uint128_t(applicationID) << 16) | (0x300 + index));
+      member.machine = &machine;
+      member.lifetime = ApplicationLifetime::base;
+      deployment.containers.insert(&member);
+      deployment.containersByShardGroup.insert(0, &member);
+      deployment.countPerMachine[&machine] += 1;
+      deployment.countPerRack[&rack] += 1;
+      deployment.racksByShardGroup[0].insert(&rack);
+      brain.containers.insert_or_assign(member.uuid, &member);
+      machine.upsertContainerIndexEntry(deployment.plan.config.deploymentID(), &member);
+    }
+    deployment.nDeployedBase = 3;
+    deployment.nHealthyBase = 3;
+
+    neuron.seedBrainStreamForTest(false);
+  }
+
+  // Adopt members[0] on the Neuron exactly as a launch would: the plan the
+  // Brain generated and the metric policy the Brain derived for the plan.
+  void adoptSampledMember(int cgroupFD)
+  {
+    const NeuronContainerMetricPolicy policy = prodigyNeuronMetricPolicyForDeployment(deployment.plan);
+    sampled.plan.uuid = members[0].uuid;
+    sampled.plan.config = deployment.plan.config;
+    sampled.plan.isStateful = true;
+    sampled.plan.shardGroup = 0;
+    sampled.neuronScalingDimensionsMask = policy.scalingDimensionsMask;
+    sampled.neuronMetricsCadenceMs = policy.metricsCadenceMs;
+    sampled.cgroup = cgroupFD;
+    neuron.registerContainerForTest(&sampled);
+  }
+
+  // Two Neuron metric ticks one cadence apart: the first primes the CPU
+  // baseline, the second reports CPU over the interval.
+  uint32_t sampleTwoTicks(ContainerSliceCgroupForTest& cgroup,
+                          uint64_t sliceUsageDeltaUsec, uint64_t leafUsageDeltaUsec,
+                          uint64_t sliceMemoryBytes, uint64_t leafMemoryBytes = 0)
+  {
+    const uint64_t firstTickNs = 10'000'000'000ULL;
+    const uint64_t cadenceNs = uint64_t(sampled.neuronMetricsCadenceMs) * 1'000'000ULL;
+    bool written = cgroup.account(1'000'000, 1'000'000, sliceMemoryBytes, leafMemoryBytes);
+    neuron.collectContainerMetricsAndForwardForTest(firstTickNs);
+    written = written && cgroup.account(1'000'000 + sliceUsageDeltaUsec, 1'000'000 + leafUsageDeltaUsec,
+                                        sliceMemoryBytes, leafMemoryBytes);
+    neuron.collectContainerMetricsAndForwardForTest(firstTickNs + cadenceNs);
+    const uint32_t delivered = deliverNeuronContainerStatisticsToBrain(neuron, brain, machines[0]);
+    return written ? delivered : 0;
+  }
+
+  void dispatchAutoscale(void)
+  {
+    TimeoutPacket autoscale = {};
+    autoscale.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+    deployment.dispatchTimeout(&autoscale);
+  }
+
+  ~StatefulAutoscaleMetricsFixture()
+  {
+    sampled.cgroup = -1;
+    neuron.unregisterContainerForTest(sampled.plan.uuid);
+
+    Vector<ContainerView *> created = {};
+    for (ContainerView *container : deployment.containers)
+    {
+      if (container != &members[0] && container != &members[1] && container != &members[2])
+      {
+        created.push_back(container);
+      }
+    }
+    for (ContainerView *container : created)
+    {
+      deployment.waitingOnContainers.erase(container);
+      deployment.containers.erase(container);
+      while (deployment.containersByShardGroup.eraseEntry(container->shardGroup, container)) {}
+      if (container->machine != nullptr)
+      {
+        container->machine->removeContainerIndexEntry(container->deploymentID, container);
+      }
+      brain.containers.erase(container->uuid);
+      delete container;
+    }
+    deployment.toSchedule.clear();
+
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      deployment.containers.erase(&members[index]);
+      while (deployment.containersByShardGroup.eraseEntry(0, &members[index])) {}
+      machines[index].removeContainerIndexEntry(members[index].deploymentID, &members[index]);
+      brain.containers.erase(members[index].uuid);
+      brain.neurons.erase(&machines[index].neuron);
+      brain.machinesByUUID.erase(machines[index].uuid);
+      brain.machines.erase(&machines[index]);
+      brain.racks.erase(racks[index].uuid);
+    }
+    brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    thisBrain = previousBrain;
+  }
+};
+
+static HorizontalScaler statefulCpuGrowthScaler(void)
+{
+  // Hot's and Cold's checked-in shard-group growth scaler.
+  HorizontalScaler grow = {};
+  grow.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+  grow.percentile = 95.0;
+  grow.lookbackSeconds = 60;
+  grow.threshold = 80.0;
+  grow.direction = Scaler::Direction::upscale;
+  grow.lifetime = ApplicationLifetime::base;
+  grow.minValue = 3;
+  grow.maxValue = 3066;
+  return grow;
+}
+
+static VerticalScaler statefulMemoryResizeScaler(void)
+{
+  // Radar's and Pulse's checked-in memory scaler.
+  VerticalScaler resize = {};
+  resize.name.assign(ProdigyMetrics::runtimeContainerMemoryUtilPctName);
+  resize.percentile = 90.0;
+  resize.lookbackSeconds = 300;
+  resize.threshold = 80.0;
+  resize.direction = Scaler::Direction::upscale;
+  resize.resource = ScalingDimension::memory;
+  resize.increment = 256;
+  resize.maxValue = 4096;
+  return resize;
+}
+
+// Radar's shape (a memory and a CPU vertical scaler) on a stateful member:
+// the Neuron's memory and CPU samples must land in the series the autoscaler
+// reads, under the key it derives from each scaler's name.
+static void testStatefulMemberMetricsReachAutoscalerCollectValues(TestSuite& suite)
+{
+  StatefulAutoscaleMetricsFixture fixture(62'101, true);
+  VerticalScaler resize = statefulMemoryResizeScaler();
+  VerticalScaler cores = resize;
+  cores.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+  cores.resource = ScalingDimension::cpu;
+  cores.increment = 1;
+  cores.maxValue = 8;
+  fixture.deployment.plan.verticalScalers.push_back(resize);
+  fixture.deployment.plan.verticalScalers.push_back(cores);
+
+  ContainerSliceCgroupForTest cgroup;
+  suite.expect(cgroup.valid(), "stateful_metrics_reach_autoscaler_creates_slice_layout");
+  if (cgroup.valid() == false) return;
+  fixture.adoptSampledMember(cgroup.leafFD);
+
+  // 90 MiB of a 100 MiB limit, and 4.5 s of CPU over a 5 s cadence on one core.
+  const uint32_t delivered = fixture.sampleTwoTicks(cgroup, 4'500'000, 4'500'000, 90ULL * 1024 * 1024);
+  suite.expect(delivered == 2, "stateful_metrics_reach_autoscaler_neuron_sends_a_frame_per_tick");
+
+  const uint64_t deploymentID = fixture.deployment.plan.config.deploymentID();
+  const uint64_t memoryKey = fixture.brain.metricKeyFromName(resize.name);
+  const uint64_t cpuKey = fixture.brain.metricKeyFromName(cores.name);
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  Vector<float> memory = {}, cpu = {}, memberMemory = {};
+  fixture.brain.metrics.collectValues(deploymentID, nullptr, memoryKey, nowMs, int64_t(resize.lookbackSeconds) * 1000, true, memory);
+  fixture.brain.metrics.collectValues(deploymentID, nullptr, cpuKey, nowMs, int64_t(cores.lookbackSeconds) * 1000, true, cpu);
+  fixture.brain.metrics.collectValues(deploymentID, &fixture.members[0].uuid, memoryKey, nowMs,
+                                      int64_t(resize.lookbackSeconds) * 1000, false, memberMemory);
+  suite.expect(memoryKey == ProdigyMetrics::runtimeContainerMemoryUtilPctKey() &&
+                   memory.size() == 2 && memory[0] == 90.0f && memory[1] == 90.0f,
+               "stateful_metrics_reach_autoscaler_memory_samples_land_under_the_scaler_key");
+  suite.expect(memberMemory.size() == 2, "stateful_metrics_reach_autoscaler_memory_samples_land_under_the_member");
+  suite.expect(cpuKey == ProdigyMetrics::runtimeContainerCpuUtilPctKey() && cpu.size() == 1 && cpu[0] == 90.0f,
+               "stateful_metrics_reach_autoscaler_cpu_samples_land_under_the_scaler_key");
+}
+
+// Pulse's shape: a never-shard store with only a memory vertical scaler. Its
+// sampled memory pressure must produce an in-place resize of every member.
+static void testStatefulVerticalMemoryScalerResizesFromNeuronSamples(TestSuite& suite)
+{
+  StatefulAutoscaleMetricsFixture fixture(62'102, true);
+  const VerticalScaler resize = statefulMemoryResizeScaler();
+  fixture.deployment.plan.verticalScalers.push_back(resize);
+
+  ContainerSliceCgroupForTest cgroup;
+  suite.expect(cgroup.valid(), "stateful_vertical_memory_resize_creates_slice_layout");
+  if (cgroup.valid() == false) return;
+  fixture.adoptSampledMember(cgroup.leafFD);
+
+  const uint32_t delivered = fixture.sampleTwoTicks(cgroup, 0, 0, 90ULL * 1024 * 1024);
+  suite.expect(delivered == 2, "stateful_vertical_memory_resize_neuron_sends_memory_samples");
+  fixture.dispatchAutoscale();
+
+  const uint32_t targetMemoryMB = 100 + resize.increment;
+  uint32_t resizeFrames = 0;
+  for (Machine& machine : fixture.machines)
+  {
+    forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) {
+      if (NeuronTopic(message->topic) != NeuronTopic::adjustContainerResources) return;
+      uint8_t *args = message->args;
+      uint128_t uuid = 0;
+      uint16_t cores = 0;
+      uint32_t memoryMB = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, cores);
+      Message::extractArg<ArgumentNature::fixed>(args, memoryMB);
+      const bool member = std::any_of(std::begin(fixture.members), std::end(fixture.members),
+                                      [&](const ContainerView& view) { return view.uuid == uuid && view.machine == &machine; });
+      if (member && memoryMB == targetMemoryMB) resizeFrames += 1;
+    });
+  }
+  suite.expect(fixture.deployment.plan.config.memoryMB == targetMemoryMB && resizeFrames == 3,
+               "stateful_vertical_memory_resize_grows_every_member_in_place");
+}
+
+// Hot's shape: a sharded store with a CPU horizontal scaler. Sampled CPU load
+// must add a whole shard group. The member runs its work in an isolated child,
+// which only the slice accounts for.
+static void testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(TestSuite& suite)
+{
+  StatefulAutoscaleMetricsFixture fixture(62'103, false);
+  fixture.deployment.plan.horizontalScalers.push_back(statefulCpuGrowthScaler());
+  fixture.deployment.plan.config.isolatedChildMemoryMB = 32;
+  fixture.deployment.plan.config.maxPids = 2;
+
+  ContainerSliceCgroupForTest cgroup(1);
+  suite.expect(cgroup.valid(), "stateful_horizontal_cpu_growth_creates_slice_layout");
+  if (cgroup.valid() == false) return;
+  fixture.adoptSampledMember(cgroup.leafFD);
+
+  // The isolated child burns 4.5 s of the 5 s cadence; the leaf's own process idles.
+  const uint32_t delivered = fixture.sampleTwoTicks(cgroup, 4'500'000, 0, 40ULL * 1024 * 1024, 4ULL * 1024 * 1024);
+  suite.expect(delivered == 1, "stateful_horizontal_cpu_growth_neuron_sends_cpu_sample");
+  fixture.dispatchAutoscale();
+
+  suite.expect(fixture.deployment.nShardGroups == 2 && fixture.deployment.nTargetBase == 6 &&
+                   fixture.deployment.deployingNewShardGroup,
+               "stateful_horizontal_cpu_growth_adds_a_shard_group");
 }
 
 static void testBrainReplicatedMetricAppendCannotAuthorizeStatefulTopologyCutover(TestSuite& suite)
@@ -44159,6 +44538,9 @@ int main(void)
     TestSuite suite;
     testNeuronMetricSamplingHelpers(suite);
     testNeuronCollectsContainerMetricsAndForwardsToBrain(suite);
+    testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
+    testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
+    testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(suite);
     std::printf("NEURON_RUNTIME_METRICS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -45423,6 +45805,9 @@ int main(void)
   testDrainMachineSkipsScheduledLiveRedeployUntilHealthy(suite);
   testBrainNeuronHandlerRecordsContainerStatisticsAndReplicates(suite);
   testBrainNeuronHandlerContainerStatisticsRequiresStatefulTopologyAuthority(suite);
+  testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
+  testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
+  testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(suite);
   testBrainReplicatedMetricAppendCannotAuthorizeStatefulTopologyCutover(suite);
   testBrainNeuronHandlerHandlesRestartingContainerFailure(suite);
   testBrainNeuronHandlerRestartingStatefulMasterKeepsClientServiceSticky(suite);
