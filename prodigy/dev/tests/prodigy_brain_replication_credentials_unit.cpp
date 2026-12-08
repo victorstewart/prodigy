@@ -5690,6 +5690,8 @@ static void testStoreBackedArtifactBulkReservation(TestSuite& suite)
                "store_backed_artifact_reservation_reopens_slot_after_drain");
 }
 
+static DeploymentPlan makeDeploymentPlan(uint16_t applicationID, uint64_t versionID);
+
 static void testStoreBackedArtifactReadDefersWithoutClosingPeer(TestSuite& suite)
 {
   ScopedAsyncMothershipRing scopedRing = {};
@@ -5701,7 +5703,9 @@ static void testStoreBackedArtifactReadDefersWithoutClosingPeer(TestSuite& suite
   peer.transportEpoch = 1;
   brain.brains.insert(&peer);
 
-  constexpr uint64_t deploymentID = 62'023;
+  // The store reader accepts only a serialized plan for this exact deployment.
+  const DeploymentPlan deploymentPlan = makeDeploymentPlan(62'023, 1);
+  const uint64_t deploymentID = deploymentPlan.config.deploymentID();
   suite.require(Filesystem::createDirectoryAt(-1, "/containers"_ctv, 0755) >= 0 || errno == EEXIST,
                 "store_backed_artifact_read_creates_container_root");
   suite.require(Filesystem::createDirectoryAt(-1, "/containers/store"_ctv, 0755) >= 0 || errno == EEXIST,
@@ -5711,7 +5715,7 @@ static void testStoreBackedArtifactReadDefersWithoutClosingPeer(TestSuite& suite
   suite.require(ContainerStore::store(deploymentID, blob),
                 "store_backed_artifact_read_stores_fixture_blob");
   String plan = {};
-  Message::construct(plan, BrainTopic::replicateDeployment, deploymentID);
+  BitseryEngine::serialize(plan, deploymentPlan);
   const uint64_t reservationBytes = plan.size() + blob.size() + BrainBase::brainPeerReplicationFrameHeadroomBytes;
 
   for (uint32_t index = 0; index < ProdigyBulkTransfer::maximumQueuedTransfers; ++index)
