@@ -343,8 +343,34 @@ static void hotRetainedDiscovery()
   assert(!mothershipHotRetainedPreparationRecordValid(record));
 }
 
+// The successor binding must commit to the exact parent and child. A binding
+// that only hashes its domain prefix authorizes any successor for any parent.
+static void activationBindingDigestCoversParentAndChild()
+{
+  MothershipRemoteRuntimeRecoveryCohortRecord parent = {}, child = {};
+  parent.operationID = uint128_t(0xA11);
+  child.operationID = uint128_t(0xB22);
+  String digest = {}, otherChildDigest = {}, otherParentDigest = {}, prefixOnly = {};
+  assert(MothershipClusterRegistry::remoteRuntimeRecoveryActivationBindingDigest(parent, child, digest));
+  auto otherChild = child;
+  otherChild.operationID = uint128_t(0xB23);
+  assert(MothershipClusterRegistry::remoteRuntimeRecoveryActivationBindingDigest(parent, otherChild, otherChildDigest));
+  auto otherParent = parent;
+  otherParent.operationID = uint128_t(0xA12);
+  assert(MothershipClusterRegistry::remoteRuntimeRecoveryActivationBindingDigest(otherParent, child, otherParentDigest));
+  String prefix = {};
+  prefix.assign("prodigy-remote-runtime-activation-successor-v1"_ctv);
+  assert(prodigyComputeSHA256Hex(prefix, prefixOnly));
+  assert(prodigyIsSHA256HexDigest(digest));
+  assert(!digest.equals(prefixOnly));
+  assert(!digest.equals(otherChildDigest));
+  assert(!digest.equals(otherParentDigest));
+  std::printf("PASS: activation_binding_digest_covers_parent_and_child\n");
+}
+
 int main(void)
 {
+  activationBindingDigestCoversParentAndChild();
   hotRetainedDiscovery();
   char directoryTemplate[] = "/tmp/prodigy-upgrade-admission-registry-XXXXXX";
   char *directory = ::mkdtemp(directoryTemplate);

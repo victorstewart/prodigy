@@ -4321,7 +4321,8 @@ public:
     String parentBytes = {}, childDigest = {};
     if (!BitseryEngine::serialize(parentBytes, parentCopy) ||
         !remoteRuntimeRecoveryInitialCohortDigest(childCopy, childDigest, failure)) return false;
-    String binding = "prodigy-remote-runtime-activation-successor-v1"_ctv;
+    String binding = {};
+    binding.assign("prodigy-remote-runtime-activation-successor-v1"_ctv);
     binding.append('\0'); binding.append(parentBytes); binding.append('\0'); binding.append(childDigest);
     return prodigyComputeSHA256Hex(binding, digest, failure);
   }
