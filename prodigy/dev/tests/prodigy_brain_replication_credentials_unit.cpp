@@ -11569,6 +11569,63 @@ static void testLateHardRebootCompletionRespectsAuthenticatedFormerMasterRegistr
   }
 }
 
+// A promoted successor inherits the all-machine bundle-exec witness. The
+// former coordinator execs only after the handoff, so its control loss can
+// reach the successor before its new Brain registers. That loss is the
+// planned exec: it keeps the bounded reconnect window instead of SSH
+// remediation, and only an expired window or a registered target returns the
+// machine to ordinary remediation.
+static void testInheritedBundleExecDefersFormerMasterRemediation(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing ring = {};
+  TestBrain successor = {};
+  successor.weAreMaster = true;
+  successor.ignited = true;
+  successor.recoveringPersistedNeuronInventory = true;
+  Machine formerMaster = {};
+  formerMaster.uuid = uint128_t(0x7316);
+  formerMaster.private4 = 0x0a580017;
+  formerMaster.isBrain = true;
+  formerMaster.state = MachineState::healthy;
+  formerMaster.runtimeReady = true;
+  formerMaster.neuron.machine = &formerMaster;
+  successor.machines.insert(&formerMaster);
+  successor.machinesByUUID.insert_or_assign(formerMaster.uuid, &formerMaster);
+  successor.neurons.insert(&formerMaster.neuron);
+  ProdigyPersistentUpdateSelfMachineRecoveryWitness witness = {};
+  witness.machineUUID = formerMaster.uuid;
+  witness.bundleRegistered = false;
+  successor.updateSelfMachineRecoveryWitnesses.push_back(witness);
+
+  successor.handleMachineStateChange(&formerMaster, MachineState::missing);
+  suite.expect(formerMaster.state == MachineState::neuronRebooting && successor.sshs.empty() &&
+                   formerMaster.sshRestartAttempts == 0 && !formerMaster.runtimeReady &&
+                   formerMaster.neuron.reconnectAfterClose &&
+                   formerMaster.neuron.attemptDeadlineMs > Time::now<TimeResolution::ms>(),
+               "inherited_bundle_exec_former_master_loss_defers_remediation");
+
+  // The window is bounded: once it expires, ordinary remediation owns it.
+  formerMaster.neuron.attemptDeadlineMs = Time::now<TimeResolution::ms>() - 1;
+  formerMaster.sshRestartAttempts = 2;
+  successor.handleMachineStateChange(&formerMaster, MachineState::missing);
+  suite.expect(formerMaster.state == MachineState::unresponsive,
+               "inherited_bundle_exec_expired_window_uses_ordinary_remediation");
+
+  // A machine that already registered the target bundle is not in the exec.
+  formerMaster.state = MachineState::healthy;
+  formerMaster.neuron.reconnectAfterClose = false;
+  formerMaster.neuron.attemptDeadlineMs = 0;
+  successor.updateSelfMachineRecoveryWitnesses.front().bundleRegistered = true;
+  successor.handleMachineStateChange(&formerMaster, MachineState::missing);
+  suite.expect(formerMaster.state == MachineState::unresponsive,
+               "inherited_bundle_exec_registered_machine_uses_ordinary_remediation");
+
+  successor.cancelMachineHardRebootWatchdog(&formerMaster);
+  successor.neurons.erase(&formerMaster.neuron);
+  successor.machinesByUUID.erase(formerMaster.uuid);
+  successor.machines.erase(&formerMaster);
+}
+
 static void testIssuedUpdateFollowerFencesStaleSshRemediation(TestSuite& suite)
 {
   ScopedAsyncMothershipRing ring = {};
@@ -45857,6 +45914,7 @@ int main(void)
     testStagedWorkerRegistrationReplaysTargetForFreshGeneration(suite);
     testWorkerBundleStageAcceptsVerifiedTLSProfileControl(suite);
     testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(suite);
+    testInheritedBundleExecDefersFormerMasterRemediation(suite);
     testRetainedStatelessHealthRestoresRunning(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -45885,6 +45943,7 @@ int main(void)
     testExactWorkerBundleStageRejectsMissingUpgradeContract(suite);
     testWorkerBundleUpgradeAcknowledgementOrderingAndRecovery(suite);
     testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(suite);
+    testInheritedBundleExecDefersFormerMasterRemediation(suite);
     testRetainedStatelessHealthRestoresRunning(suite);
     testWorkerStateUploadClearsOnlyValidatedExecFence(suite);
     return suite.failed == 0 ? 0 : 1;
@@ -45932,6 +45991,7 @@ int main(void)
     testBrainRegistrationFreshBootReconnectsNeuronControl(suite);
     testLateHardRebootCompletionRespectsAuthenticatedFormerMasterRegistration(suite);
     testIssuedUpdateFollowerFencesStaleSshRemediation(suite);
+    testInheritedBundleExecDefersFormerMasterRemediation(suite);
     if (createdRing) Ring::shutdownForExec();
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }

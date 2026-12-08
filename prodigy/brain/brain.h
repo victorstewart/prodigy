@@ -36051,6 +36051,27 @@ public:
             break;
           }
 
+          // A promoted successor inherits the all-machine bundle-exec witness.
+          // A machine whose witness has not yet registered the target bundle
+          // is still inside that planned in-place exec: the former
+          // coordinator execs only after the handoff. Keep its canonical
+          // owners and give it the bounded owned reconnect window, never SSH
+          // remediation. Expiry restores ordinary remediation.
+          if (oldState != MachineState::neuronRebooting && inheritedBundleExecPending(machine))
+          {
+            discardPersistedMachineStateUploadInventory(machine);
+            machine->runtimeReady = false;
+            machine->stateUploadRequestPending = false;
+            machine->stateUploadRequestIOGeneration = 0;
+            machine->stateUploadPendingRequestSequence = 0;
+            machine->stateUploadAcceptedRequestSequence = 0;
+            requestNeuronPersistedInventory(machine);
+            machine->state = MachineState::neuronRebooting;
+            armMachineNeuronReconnect(machine, prodigyBrainHardRebootReconnectWindowMs);
+            if (machine->brain) armOutboundPeerReconnect(machine->brain);
+            break;
+          }
+
           // If we transitioned here during a binary update, give it space (state will be neuronRebooting).
           // A Brain follower uses the same rule only after its exact durable
           // transition command was issued; an arbitrary follower loss must
@@ -37317,6 +37338,16 @@ public:
   // A follower command is durable before its process closes. Treat only that
   // exact issued peer as an expected temporary loss; other missing machines
   // retain the normal SSH and provider-remediation path.
+  // A successor that inherited the bundle-exec recovery barrier expects
+  // every witnessed machine to re-register the target bundle. Until it does,
+  // that machine's control loss is the planned exec, not a failure.
+  bool inheritedBundleExecPending(const Machine *machine) const
+  {
+    if (!isActiveMaster() || !recoveringPersistedNeuronInventory || machine == nullptr || machine->uuid == 0) return false;
+    const auto *witness = findUpdateSelfMachineRecoveryWitness(machine->uuid);
+    return witness != nullptr && !witness->bundleRegistered;
+  }
+
   bool updateSelfFollowerTransitionPending(const Machine *machine) const
   {
     if (!isActiveMaster() || updateSelfState != UpdateSelfState::waitingForFollowerReboots ||
