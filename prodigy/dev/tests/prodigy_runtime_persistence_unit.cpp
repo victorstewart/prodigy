@@ -1,4 +1,44 @@
 #define PRODIGY_RUNTIME_PERSISTENCE_UNIT
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <system_error>
+#include <unistd.h>
+
+// prodigy.cpp's global state store resolves PRODIGY_STATE_DB during static
+// initialization, and a production ProdigyBrain persists through it.  Point it
+// at a private root first so this unit never opens host /var/lib/prodigy/state.
+namespace {
+struct RuntimePersistenceUnitGlobalStateRoot {
+  std::string root = {};
+  std::string state = {};
+
+  RuntimePersistenceUnitGlobalStateRoot()
+  {
+    std::error_code error;
+    std::filesystem::create_directories(".run", error);
+    char pattern[] = ".run/nametag-prodigy-global-state-XXXXXX";
+    if (::mkdtemp(pattern) == nullptr)
+    {
+      std::perror("runtime persistence unit global state root");
+      std::_Exit(EXIT_FAILURE);
+    }
+    root = std::filesystem::absolute(pattern).string();
+    state = root + "/state";
+    ::setenv("PRODIGY_STATE_DB", state.c_str(), 1);
+    ::unsetenv("PRODIGY_STATE_SECRETS_DB");
+  }
+
+  ~RuntimePersistenceUnitGlobalStateRoot()
+  {
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+  }
+};
+RuntimePersistenceUnitGlobalStateRoot runtimePersistenceUnitGlobalStateRoot;
+} // namespace
+
 #include "../../prodigy.cpp"
 
 #include <array>
@@ -2907,6 +2947,9 @@ static void testPersistentMachineFragmentRegistry(TestSuite& suite)
 int main(void)
 {
   TestSuite suite;
+  suite.expect(std::string(reinterpret_cast<const char *>(persistentStateStore.path().data()), persistentStateStore.path().size()) ==
+                   runtimePersistenceUnitGlobalStateRoot.state,
+               "runtime_global_state_store_stays_in_test_root");
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "bundle-exec-runtime-snapshot") == 0)
   {
