@@ -13612,11 +13612,38 @@ static void testRetainedStatelessHealthRestoresRunning(TestSuite& suite)
   thisBrain = previousBrain;
 }
 
+// A sole Brain whose authoritative topology names only itself. Container
+// retirement reconciliation, and so recovered-inventory finalization, settles
+// only against that topology.
+struct ScopedSoleBrainTopology {
+  TestNeuron self = {};
+  NeuronBase *previousNeuron = nullptr;
+
+  ScopedSoleBrainTopology(StreamingTestBrain& brain, uint128_t uuid)
+  {
+    self.uuid = uuid;
+    previousNeuron = thisNeuron;
+    thisNeuron = &self;
+    brain.nBrains = 1;
+    brain.hasAuthoritativeTopology = true;
+    ClusterMachine member = {};
+    member.isBrain = true;
+    member.uuid = uuid;
+    brain.authoritativeTopology.machines.clear();
+    brain.authoritativeTopology.machines.push_back(std::move(member));
+  }
+
+  ~ScopedSoleBrainTopology()
+  {
+    thisNeuron = previousNeuron;
+  }
+};
+
 static void testRecoveredWormholeFleetReplayWaitsForAssignedIdentity(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
 
-  TestBrain brain = {};
+  StreamingTestBrain brain = {};
   NoopBrainIaaS iaas = {};
   brain.iaas = &iaas;
   brain.weAreMaster = true;
@@ -13626,6 +13653,12 @@ static void testRecoveredWormholeFleetReplayWaitsForAssignedIdentity(TestSuite& 
   brain.brainConfig.datacenterFragment = 1;
   brain.recoveringPersistedNeuronInventory = true;
   brain.persistedMachineInventoryEnumerated = true;
+  // The inventory finalizer releases recovery only through the recovered mesh.
+  Mesh mesh = {};
+  brain.mesh = &mesh;
+  // Retirement reconciliation settles only against the authoritative
+  // topology; this sole Brain is its only member.
+  ScopedSoleBrainTopology soleBrain(brain, uint128_t(0xA5FF));
 
   BrainBase *previousBrain = thisBrain;
   thisBrain = &brain;
@@ -29626,7 +29659,7 @@ static void testDeferredStatefulFailedMachineRecoveryKeepsExistingOwner(TestSuit
 static void testPersistedInventoryAbsentOwnerRace(TestSuite& suite)
 {
   ScopedFreshRing ring = {};
-  TestBrain brain = {};
+  StreamingTestBrain brain = {};
   NoopBrainIaaS iaas = {};
   Mesh mesh = {};
   brain.iaas = &iaas;
@@ -29634,8 +29667,14 @@ static void testPersistedInventoryAbsentOwnerRace(TestSuite& suite)
   brain.weAreMaster = true;
   brain.ignited = true;
   brain.brainConfig.datacenterFragment = 1;
+  // Recovered inventory is finalized only from a durable authority snapshot.
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
   brain.recoveringPersistedNeuronInventory = true;
   brain.persistedMachineInventoryEnumerated = true;
+  // Retirement reconciliation settles only against the authoritative
+  // topology; this sole Brain is its only member.
+  ScopedSoleBrainTopology soleBrain(brain, uint128_t(0x5307ff));
 
   BrainBase *previousBrain = thisBrain;
   thisBrain = &brain;
@@ -38212,7 +38251,10 @@ static void testMaterializedStatefulRecoveryAdmission(TestSuite& suite)
 {
   ScopedFreshRing ring = {};
   ScopedSocketPair controlSockets = {};
-  TestBrain brain = {};
+  StreamingTestBrain brain = {};
+  // Recovery re-enters the scheduler only after retirement reconciliation
+  // settles against the authoritative topology.
+  ScopedSoleBrainTopology soleBrain(brain, uint128_t(0x7b10ff));
   Mothership mothership = {};
   if (!controlSockets.create(suite, "deployment_lifecycle_control_socket")) return;
   mothership.isFixedFile = true;
@@ -38454,11 +38496,17 @@ static void testMaterializedStatefulRecoveryAdmission(TestSuite& suite)
 static void testOrphanedMaterializedStatefulHeadRecovery(TestSuite& suite)
 {
   ScopedFreshRing ring = {};
-  TestBrain brain = {};
+  StreamingTestBrain brain = {};
+  // Recovery re-enters the scheduler only after retirement reconciliation
+  // settles against the authoritative topology.
+  ScopedSoleBrainTopology soleBrain(brain, uint128_t(0x6311ff));
   NoopBrainIaaS iaas = {};
   brain.iaas = &iaas;
   brain.weAreMaster = true;
   brain.ignited = true;
+  // Deployment recovery runs only from a durable authority snapshot.
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
   BrainBase *savedBrain = thisBrain;
   thisBrain = &brain;
 
