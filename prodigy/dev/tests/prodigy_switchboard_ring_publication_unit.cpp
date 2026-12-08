@@ -951,6 +951,13 @@ public:
     board.wormholesByContainer.emplace(containerID, wormhole);
   }
 
+  static void accountContainer(Switchboard& board, uint32_t containerID)
+  {
+    board.noteRuntimeContainerAccounted(containerID);
+  }
+
+  static bool adoptingInheritedRuntime(const Switchboard& board) { return board.inheritedRuntimeAdopting; }
+
   static void useSecondEgressProgram(Switchboard& board, BPFProgram *program)
   {
     board.host_egress = program;
@@ -2799,6 +2806,126 @@ static void runRetainedIPv4EndpointProof(TestSuite& suite)
   SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
 }
 
+// A replacement process (exec successor or restarted Neuron) adopts its
+// predecessor's live routing rows while its own desired state is still being
+// rebuilt by the master, one container at a time. Withdrawing against that
+// partial state dropped live probes during the serial-upgrade release gate.
+static void runInheritedRuntimeAdoptionKeepsRowsUntilAccounted(TestSuite& suite)
+{
+  TestRing ring = {};
+  BPFProgram router = {}, ingress = {};
+  EthDevice eth = {};
+  Switchboard board(eth);
+  SwitchboardRingTestAccess::installPrograms(board, router, ingress);
+  fakeKernel.reset();
+  constexpr uint32_t served = 0x03000601u, departed = 0x03000602u, unaccounted = 0x03000603u;
+  auto inherited = [&](uint32_t containerID, uint16_t externalPort, uint32_t slot,
+                       portal_definition& definition, switchboard_wormhole_target_key& target) {
+    SwitchboardPortal shape = {};
+    shape.address = IPAddress("2001:db8::44", true);
+    shape.port = externalPort;
+    shape.proto = IPPROTO_TCP;
+    shape.slot = slot;
+    definition = shape.generatePortalDefinition();
+    const bool built = SwitchboardRingTestAccess::targetKey(board, &shape, containerID, target);
+    fakeKernel.seedRouting(routerPortalMapFD, definition, portal_meta{.flags = 0, .slot = slot});
+    fakeKernel.seedRouting(routerTargetMapFD, target, __u16(htons(uint16_t(8000 + (containerID & 0xFF)))));
+    return built;
+  };
+  portal_definition servedPortal = {}, departedPortal = {};
+  switchboard_wormhole_target_key servedTarget = {}, departedTarget = {};
+  suite.expect(inherited(served, 4601, 9, servedPortal, servedTarget) &&
+                   inherited(departed, 4602, 10, departedPortal, departedTarget),
+               "switchboard_inherited_rows_seeded");
+  const uint32_t inheritedQuicIndex = quicCidPortalDecryptMapIndex(30, 0);
+  quic_cid_aes_decrypt_state inheritedQuic = {};
+  inheritedQuic.rk[0] = 0xfeedbeef;
+  fakeKernel.seedQuic(routerQuicMapFD, inheritedQuicIndex, inheritedQuic);
+
+  auto settle = [&](uint64_t receiptID) {
+    bool receipt = false, value = false;
+    board.whenRingsReady(receiptID, [&](bool ready) { receipt = true; value = ready; });
+    SwitchboardRingTestAccess::syncPeerRuntime(board, router);
+    return ring.runUntil([&] { return receipt; }) && value;
+  };
+
+  // Nothing is desired yet: the master has not replayed this machine.
+  suite.expect(settle(610) && fakeKernel.routingDeletes == 0 &&
+                   fakeKernel.routingContains(routerPortalMapFD, servedPortal) &&
+                   fakeKernel.routingContains(routerTargetMapFD, servedTarget) &&
+                   fakeKernel.routingContains(routerPortalMapFD, departedPortal) &&
+                   fakeKernel.routingContains(routerTargetMapFD, departedTarget) &&
+                   SwitchboardRingTestAccess::adoptingInheritedRuntime(board),
+               "switchboard_inherited_rows_stay_in_service_before_master_replay");
+  suite.expect(fakeKernel.quicEquals(routerQuicMapFD, inheritedQuicIndex, inheritedQuic),
+               "switchboard_inherited_quic_slot_stays_in_service_before_master_replay");
+
+  // The master replays one container; the other is still unaccounted.
+  auto *portal = SwitchboardRingTestAccess::addPortal(board, served, 4601);
+  portal->slot = 9;
+  suite.expect(SwitchboardRingTestAccess::generate(board, portal), "switchboard_inherited_replay_admits_ring");
+  SwitchboardRingTestAccess::accountContainer(board, served);
+  suite.expect(settle(611) && fakeKernel.routingContains(routerPortalMapFD, servedPortal) &&
+                   fakeKernel.routingContains(routerTargetMapFD, servedTarget) &&
+                   fakeKernel.routingContains(routerPortalMapFD, departedPortal) &&
+                   fakeKernel.routingContains(routerTargetMapFD, departedTarget),
+               "switchboard_inherited_rows_of_unaccounted_container_survive_partial_replay");
+
+  // The departed container's close accounts for it; adoption then ends and
+  // the next pass withdraws exactly its rows.
+  board.closeWormholesToContainer(departed);
+  suite.expect(settle(612) && !SwitchboardRingTestAccess::adoptingInheritedRuntime(board) &&
+                   fakeKernel.routingContains(routerPortalMapFD, servedPortal) &&
+                   fakeKernel.routingContains(routerTargetMapFD, servedTarget) &&
+                   !fakeKernel.routingContains(routerPortalMapFD, departedPortal) &&
+                   !fakeKernel.routingContains(routerTargetMapFD, departedTarget) &&
+                   fakeKernel.quicEquals(routerQuicMapFD, inheritedQuicIndex, quic_cid_aes_decrypt_state{}),
+               "switchboard_inherited_rows_withdrawn_once_every_container_is_accounted");
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
+               "switchboard_inherited_adoption_drains_before_teardown");
+  SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
+
+  // While adoption lasts, an inherited definition whose slot another desired
+  // portal now owns is still withdrawn before that slot's ring is replaced.
+  Switchboard collided(eth);
+  SwitchboardRingTestAccess::installPrograms(collided, router, ingress);
+  fakeKernel.reset();
+  {
+    SwitchboardPortal shape = {};
+    shape.address = IPAddress("2001:db8::44", true);
+    shape.port = 4703;
+    shape.proto = IPPROTO_TCP;
+    shape.slot = 11;
+    switchboard_wormhole_target_key target = {};
+    (void)SwitchboardRingTestAccess::targetKey(collided, &shape, unaccounted, target);
+    fakeKernel.seedRouting(routerTargetMapFD, target, __u16(htons(8003)));
+  }
+  portal_definition stale = {};
+  {
+    SwitchboardPortal shape = {};
+    shape.address = IPAddress("2001:db8::44", true);
+    shape.port = 4704;
+    shape.proto = IPPROTO_TCP;
+    stale = shape.generatePortalDefinition();
+    fakeKernel.seedRouting(routerPortalMapFD, stale, portal_meta{.flags = 0, .slot = 12});
+  }
+  auto *owner = SwitchboardRingTestAccess::addPortal(collided, served, 4601);
+  owner->slot = 12;
+  suite.expect(SwitchboardRingTestAccess::generate(collided, owner), "switchboard_inherited_collision_admits_ring");
+  SwitchboardRingTestAccess::accountContainer(collided, served);
+  bool receipt = false, value = false;
+  collided.whenRingsReady(613, [&](bool ready) { receipt = true; value = ready; });
+  SwitchboardRingTestAccess::syncPeerRuntime(collided, router);
+  suite.expect(ring.runUntil([&] { return receipt; }) && value &&
+                   SwitchboardRingTestAccess::adoptingInheritedRuntime(collided) &&
+                   !fakeKernel.routingContains(routerPortalMapFD, stale) &&
+                   fakeKernel.routingContains(routerPortalMapFD, owner->generatePortalDefinition()),
+               "switchboard_inherited_definition_on_a_reassigned_slot_is_withdrawn_during_adoption");
+  suite.expect(ring.runUntil([&] { return collided.quiesceRingPreparationForExec(); }),
+               "switchboard_inherited_collision_drains_before_teardown");
+  SwitchboardRingTestAccess::detachFakePrograms(collided, router, ingress);
+}
+
 int main()
 {
   TestSuite suite = {};
@@ -2834,6 +2961,7 @@ int main()
   runNonQuicRoutingFailureRetry(suite, RoutingFailure::Delete);
   runNonQuicRoutingCancellation(suite);
   runNonQuicPortalRetirementBeforeRingReassignment(suite);
+  runInheritedRuntimeAdoptionKeepsRowsUntilAccounted(suite);
   runQuicCidResetCancelsPending(suite);
   runQuicCidEmptyAdoptedMap(suite);
   runQuicCidTwoProgramCoalescing(suite);

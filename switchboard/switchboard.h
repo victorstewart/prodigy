@@ -654,6 +654,16 @@ private:
   // Keep the live kernel routing table until every sealed local owner has
   // reclaimed its endpoint. A fresh userspace table starts empty after exec.
   bytell_hash_set<uint32_t> retainedWorkerWormholeOwners;
+  // A replacement process (an exec successor, or a restarted Neuron) finds
+  // its predecessor's routing rows still serving in the kernel, while its own
+  // desired state starts empty and is rebuilt one master command at a time.
+  // Until the master has reopened or closed every container those rows
+  // serve, reconciliation publishes and updates but never withdraws a row it
+  // adopted. Withdrawing against a partial desired state would drop live
+  // traffic until the master's replay arrived.
+  bool inheritedRuntimeAdopting = true;
+  bytell_hash_set<uint32_t> inheritedRuntimeContainers;
+  bytell_hash_set<uint32_t> accountedRuntimeContainers;
 
   // Desired routing remains Ring-owned. The worker sees only copied endpoints
   // and creates private inner maps; the current owner alone publishes them.
@@ -709,6 +719,8 @@ private:
     Vector<uint32_t> dirtyIndices = {};
     uint32_t dirtyCursor = 0;
     uint64_t desiredGeneration = 0;
+    // Slots found live while inherited rows are still being adopted.
+    bytell_hash_set<uint32_t> adopted = {};
     bool scanned = false;
     bool failed = false;
   };
@@ -738,6 +750,8 @@ private:
   using RuntimeEntries = std::unordered_map<std::string, std::string>;
   struct RuntimeMapState {
     RuntimeEntries published;
+    // Keys found live while inherited rows are still being adopted.
+    std::unordered_set<std::string> adopted;
     std::string scanKey;
     std::vector<std::string> dirty;
     size_t cursor = 0;
@@ -1305,7 +1319,9 @@ private:
     for (const auto& [index, observed] : state.published)
     {
       (void)observed;
-      if (quicCidDesired.contains(index) == false) state.dirtyIndices.push_back(index);
+      if (quicCidDesired.contains(index)) continue;
+      if (inheritedRuntimeAdopting && state.adopted.contains(index)) continue;
+      state.dirtyIndices.push_back(index);
     }
     state.dirtyCursor = 0;
     state.desiredGeneration = quicCidDesiredGeneration;
@@ -1353,6 +1369,7 @@ private:
         if (std::memcmp(&observed, &empty, sizeof(empty)) != 0)
         {
           state.published.insert_or_assign(state.scanCursor, observed);
+          if (inheritedRuntimeAdopting) state.adopted.insert(state.scanCursor);
         }
         state.scanCursor += 1;
         if (state.scanCursor == quicCidMapEntries)
@@ -1379,6 +1396,7 @@ private:
         }
         if (desired == quicCidDesired.end()) state.published.erase(index);
         else state.published.insert_or_assign(index, expected);
+        state.adopted.erase(index);
         state.dirtyCursor += 1;
       }
     });
@@ -1751,6 +1769,11 @@ private:
         { fail(); return; }
         if (state.published.contains(next) || state.published.size() >= info.max_entries)
         { errno = ELOOP; fail(); return; }
+        if (inheritedRuntimeAdopting)
+        {
+          state.adopted.insert(next);
+          if (kind == RuntimeMap::targets) noteInheritedRuntimeTarget(next);
+        }
         state.published.emplace(next, std::move(value));
         state.scanKey = std::move(next);
       }
@@ -1785,13 +1808,20 @@ private:
         const auto expected = desired.find(key);
         if (retiringPortals || expected == desired.end())
         {
+          if (expected == desired.end() && inheritedRuntimeRowRetained(kind, state, key))
+          {
+            ++state.cursor;
+            continue;
+          }
           if (bpf_map_delete_elem(fd, key.data()) != 0 && errno != ENOENT) { fail(); return; }
           state.published.erase(key);
+          state.adopted.erase(key);
         }
         else
         {
           if (bpf_map_update_elem(fd, key.data(), expected->second.data(), BPF_ANY) != 0) { fail(); return; }
           state.published.insert_or_assign(key, expected->second);
+          state.adopted.erase(key);
         }
         ++state.cursor;
       }
@@ -1874,6 +1904,63 @@ private:
       if (!runtimeActiveMapIDs.contains(it->first)) it = runtimeMaps.erase(it);
       else ++it;
     runtimeRoutingDirty = false;
+    releaseInheritedRuntimeIfAccounted();
+  }
+
+  void noteInheritedRuntimeTarget(const std::string& key)
+  {
+    if (key.size() != sizeof(switchboard_wormhole_target_key)) return;
+    switchboard_wormhole_target_key target = {};
+    std::memcpy(&target, key.data(), sizeof(target));
+    // Inverse of buildContainerIDStruct: container[0] is the datacenter.
+    const uint32_t containerID = (uint32_t(target.container[4]) << 24) | (uint32_t(target.container[1]) << 16) |
+                                 (uint32_t(target.container[2]) << 8) | uint32_t(target.container[3]);
+    if (containerID != 0) inheritedRuntimeContainers.insert(containerID);
+  }
+
+  void noteRuntimeContainerAccounted(uint32_t containerID)
+  {
+    if (inheritedRuntimeAdopting && containerID != 0) accountedRuntimeContainers.insert(containerID);
+  }
+
+  // An adopted row absent from desired state stays in service while adoption
+  // lasts. A definition whose slot now carries another desired portal's ring
+  // is the exception: it would select that portal's backends, so it is
+  // withdrawn before the ring is replaced, as for any reassigned slot.
+  bool inheritedRuntimeRowRetained(RuntimeMap kind, const RuntimeMapState& state, const std::string& key) const
+  {
+    if (!inheritedRuntimeAdopting || !state.adopted.contains(key)) return false;
+    if (kind != RuntimeMap::retiredPortals && kind != RuntimeMap::portals) return true;
+    const auto published = state.published.find(key);
+    if (published == state.published.end() || published->second.size() != sizeof(portal_meta)) return false;
+    portal_meta adoptedMeta = {};
+    std::memcpy(&adoptedMeta, published->second.data(), sizeof(adoptedMeta));
+    for (const auto& [definition, value] : runtimeDesired[size_t(RuntimeMap::portals)])
+    {
+      (void)definition;
+      portal_meta desiredMeta = {};
+      if (value.size() != sizeof(desiredMeta)) return false;
+      std::memcpy(&desiredMeta, value.data(), sizeof(desiredMeta));
+      if (desiredMeta.slot == adoptedMeta.slot) return false;
+    }
+    return true;
+  }
+
+  // Adoption ends once a complete pass has run with every adopted container
+  // reopened or closed by its owner. The next pass withdraws what remains.
+  void releaseInheritedRuntimeIfAccounted(void)
+  {
+    if (!inheritedRuntimeAdopting || !retainedWorkerWormholeOwners.empty()) return;
+    for (uint32_t containerID : inheritedRuntimeContainers)
+      if (!accountedRuntimeContainers.contains(containerID)) return;
+    inheritedRuntimeAdopting = false;
+    inheritedRuntimeContainers.clear();
+    accountedRuntimeContainers.clear();
+    for (auto& [id, state] : runtimeMaps) { (void)id; state.adopted.clear(); }
+    for (auto& [id, state] : quicCidPrograms) { (void)id; state.adopted.clear(); }
+    ++runtimeGeneration;
+    if (quicCidDesiredGeneration < UINT64_MAX) quicCidDesiredGeneration += 1;
+    requestRuntimeRoutingReconciliation();
   }
 
   template <typename Callback>
@@ -4336,6 +4423,7 @@ public:
 
   void closeWormholesToContainer(uint32_t containerID)
   {
+    noteRuntimeContainerAccounted(containerID);
     for (RingConsumer consumer : {RingConsumer::brainReceipt, RingConsumer::containerRefresh})
     {
       const uint64_t key = uint64_t(containerID) | (uint64_t(consumer) << 32);
@@ -4679,6 +4767,7 @@ public:
       return status;
     }
     wormholeRevisionByContainer.insert_or_assign(containerID, std::move(desiredRevision));
+    noteRuntimeContainerAccounted(containerID);
     if (retained && retainedWorkerWormholeOwners.erase(containerID) && retainedWorkerWormholeOwners.empty())
     {
       syncBoundaryMaps();
