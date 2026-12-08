@@ -61,6 +61,15 @@ foreach(_forbidden IN ITEMS
    "rootfs/logs/stderr.log"
    "container exec"
    "container run")
+   if(_forbidden STREQUAL "configureTestCluster")
+      # A whole command name only: Mothership's configureTestCluster*
+      # subcommands (e.g. configureTestClusterPublicIngressSource) are
+      # ordinary client operations the harness may request.
+      if(_source MATCHES "(^|[^A-Za-z0-9_])configureTestCluster([^A-Za-z0-9_]|$)")
+         message(FATAL_ERROR "Prodigy harness assumes a runtime-owned responsibility: ${_forbidden}")
+      endif()
+      continue()
+   endif()
    string(FIND "${_source}" "${_forbidden}" _position)
    if(NOT _position EQUAL -1)
       message(FATAL_ERROR "Prodigy harness assumes a runtime-owned responsibility: ${_forbidden}")
