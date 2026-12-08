@@ -260,13 +260,13 @@ reserve_application()
 write_plan()
 {
    local output="$1"
-   local application_id="$2"
+   local application_name="$2"
    local version_id="$3"
    local healthy_delay_ms="$4"
    local killable_seconds="${5:-90}"
    jq -n \
       --arg architecture "${architecture}" \
-      --argjson applicationID "${application_id}" \
+      --arg applicationID "\${application:${application_name}}" \
       --argjson versionID "${version_id}" \
       --argjson healthyDelayMs "${healthy_delay_ms}" \
       --argjson killableSeconds "${killable_seconds}" '
@@ -287,7 +287,7 @@ write_plan()
             sTilKillable:$killableSeconds
          },
          useHostNetworkNamespace:false,
-         apiCredentials:{applicationID:$applicationID,requiredCredentialNames:[]},
+         apiCredentials:{requiredCredentialNames:[]},
          minimumSubscriberCapacity:1024,
          isStateful:false,
          stateless:{
@@ -389,7 +389,7 @@ healthy_name=CancelControlHealthy
 healthy_id="$(reserve_application "${healthy_name}" "${evidence}/reserve-healthy.log")"
 [[ "${healthy_id}" =~ ^[1-9][0-9]*$ ]] || fail "could not reserve unrelated healthy application"
 healthy_plan="${task_root}/healthy.plan.json"
-write_plan "${healthy_plan}" "${healthy_id}" 1 1000
+write_plan "${healthy_plan}" "${healthy_name}" 1 1000
 run_mothership deploy "${cluster_name}" "$(jq -c . "${healthy_plan}")" "${container_artifact}" \
    >"${evidence}/deploy-healthy.log" 2>&1 || fail "unrelated healthy application failed to deploy"
 wait_successor_complete "${healthy_name}" 1 "${evidence}/healthy.initial.report.log" ||
@@ -414,8 +414,8 @@ run_scenario()
    local successor_plan="${task_root}/${phase}.successor.plan.json"
    # The unready fixture deliberately ignores graceful stop. Keep the real
    # Neuron hard-kill/ack path while bounding every fault-injection scenario.
-   write_plan "${active_plan}" "${application_id}" "${active_version}" 30000 1
-   write_plan "${successor_plan}" "${application_id}" "${successor_version}" 1000
+   write_plan "${active_plan}" "${application_name}" "${active_version}" 30000 1
+   write_plan "${successor_plan}" "${application_name}" "${successor_version}" 1000
 
    run_mothership deploy "${cluster_name}" "$(jq -c . "${active_plan}")" "${unready_container_artifact}" \
       >"${scenario_dir}/deploy-active.log" 2>&1 || fail "${phase}: active deployment was rejected"

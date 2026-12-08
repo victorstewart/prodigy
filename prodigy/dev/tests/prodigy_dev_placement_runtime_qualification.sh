@@ -185,7 +185,7 @@ successor_plan="${run_root}/version-2.plan.json"
 jq --arg appref "${app_reference}" --arg serviceref "${service_reference}" '
   .config.applicationID = $appref
   | .config.versionID = 1
-  | .apiCredentials.applicationID = $appref
+  | if (.apiCredentials | type) == "object" then .apiCredentials |= del(.applicationID) else . end
   | .advertisements |= map(.service = $serviceref)
   | .moveConstructively = true
 ' "${application_plan}" >"${base_plan}"

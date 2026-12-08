@@ -165,18 +165,11 @@ write_stateful_topology_upgrade_plan()
       memory_mb=1024
    fi
 
-   local client_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 1)"
-   local sibling_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 2)"
-   local cousin_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 3)"
-   local seeding_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 4)"
-   local sharding_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 5)"
-
-
    cat > "${out_json}" <<EOF
 {
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": ${app_id},
+    "applicationID": "\${application:${topology_application}}",
     "versionID": ${version_id},
     "architecture": "${target_arch}",
     "filesystemMB": ${filesystem_mb},
@@ -188,17 +181,11 @@ write_stateful_topology_upgrade_plan()
     "sTilKillable": 30
   },
   "apiCredentials": {
-    "applicationID": ${app_id},
     "requiredCredentialNames": []
   },
   "minimumSubscriberCapacity": 1024,
   "isStateful": true,
   "stateful": {
-    "clientPrefix": ${client_prefix},
-    "siblingPrefix": ${sibling_prefix},
-    "cousinPrefix": ${cousin_prefix},
-    "seedingPrefix": ${seeding_prefix},
-    "shardingPrefix": ${sharding_prefix},
     "allowUpdateInPlace": true,
     "seedingAlways": false,
     "neverShard": false,

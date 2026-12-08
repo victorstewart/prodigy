@@ -61,6 +61,9 @@ esac
    { echo "FAIL: serial-upgrade qualification requires PRODIGY_DEV_ALLOW_BPF_ATTACH=1 for the balancer-served endpoint" >&2; exit 2; }
 grep -q '__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__' "${application_plan}" ||
    { echo "FAIL: application plan must expose a wormhole on __UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__" >&2; exit 2; }
+# The report below follows SerialUpgradeApp; Mothership derives its numeric ID.
+grep -Fq '"${application:SerialUpgradeApp}"' "${application_plan}" ||
+   { echo "FAIL: application plan config.applicationID must be \${application:SerialUpgradeApp}" >&2; exit 2; }
 
 exec "${launcher}" "${source_prodigy}" \
    "--mothership-bin=${source_mothership}" \

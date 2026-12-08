@@ -1,5 +1,5 @@
 {
-  "apiCredentials": {"applicationID": "${application:CMeshPingPongSubscriber}", "requiredCredentialNames": []},
+  "apiCredentials": {"requiredCredentialNames": []},
    "config": {
       "type": "ApplicationType::stateless",
       "allowedMachineTypes": [

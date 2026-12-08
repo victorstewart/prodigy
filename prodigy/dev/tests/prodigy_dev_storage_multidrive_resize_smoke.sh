@@ -628,16 +628,22 @@ then
 fi
 
 plan_json="${tmpdir}/storage.plan.json"
-client_prefix="$(prodigy_dev_stateful_role_prefix "${application_id}" 1)"
-sibling_prefix="$(prodigy_dev_stateful_role_prefix "${application_id}" 2)"
-cousin_prefix="$(prodigy_dev_stateful_role_prefix "${application_id}" 3)"
-seeding_prefix="$(prodigy_dev_stateful_role_prefix "${application_id}" 4)"
-sharding_prefix="$(prodigy_dev_stateful_role_prefix "${application_id}" 5)"
+# Mothership derives the stateful role prefixes and rejects a stateful section
+# on a stateless plan.
+stateful_section=""
+if [[ "${is_stateful}" == true ]]
+then
+   stateful_section='
+  "stateful": {
+    "allowUpdateInPlace": true, "seedingAlways": false,
+    "neverShard": true, "allMasters": false
+  },'
+fi
 cat > "${plan_json}" <<EOF
 {
   "config": {
     "type": "ApplicationType::${application_type}",
-    "applicationID": ${application_id},
+    "applicationID": "\${application:${application_name}}",
     "versionID": ${version_id},
     "architecture": "${target_arch}",
     "filesystemMB": 64,
@@ -649,18 +655,11 @@ cat > "${plan_json}" <<EOF
     "sTilKillable": 30
   },
   "apiCredentials": {
-    "applicationID": ${application_id},
     "requiredCredentialNames": []
   },
   "useHostNetworkNamespace": false,
   "minimumSubscriberCapacity": 1024,
-  "isStateful": ${is_stateful},
-  "stateful": {
-    "clientPrefix": ${client_prefix}, "siblingPrefix": ${sibling_prefix}, "cousinPrefix": ${cousin_prefix},
-    "seedingPrefix": ${seeding_prefix}, "shardingPrefix": ${sharding_prefix},
-    "allowUpdateInPlace": true, "seedingAlways": false,
-    "neverShard": true, "allMasters": false
-  },
+  "isStateful": ${is_stateful},${stateful_section}
   "stateless": {
     "nBase": 1,
     "maxPerRackRatio": 1.0,
@@ -752,7 +751,7 @@ EOF_TRAFFIC_EXECUTE
 {
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": ${follower_traffic_application_id},
+    "applicationID": "\${application:${follower_traffic_application_name}}",
     "versionID": ${follower_traffic_version_id},
     "architecture": "${target_arch}",
     "filesystemMB": 64,
@@ -764,7 +763,6 @@ EOF_TRAFFIC_EXECUTE
     "sTilKillable": 30
   },
   "apiCredentials": {
-    "applicationID": ${follower_traffic_application_id},
     "requiredCredentialNames": []
   },
   "useHostNetworkNamespace": false,

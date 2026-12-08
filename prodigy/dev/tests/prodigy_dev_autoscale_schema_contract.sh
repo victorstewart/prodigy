@@ -94,7 +94,7 @@ write_stateless_horizontal_plan()
 {
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": 30006,
+    "applicationID": "\${application:AutoscaleSchemaStatelessHorizontal}",
     "versionID": 1001,
     "architecture": "x86_64",
     "filesystemMB": 64,
@@ -106,7 +106,6 @@ write_stateless_horizontal_plan()
     "sTilKillable": 30
   },
   "apiCredentials": {
-    "applicationID": 30006,
     "requiredCredentialNames": []
   },
   "minimumSubscriberCapacity": 1024,
@@ -140,7 +139,7 @@ write_stateless_vertical_plan()
 {
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": 30009,
+    "applicationID": "\${application:AutoscaleSchemaStatelessVertical}",
     "versionID": 1004,
     "architecture": "x86_64",
     "filesystemMB": 64,
@@ -152,7 +151,6 @@ write_stateless_vertical_plan()
     "sTilKillable": 30
   },
   "apiCredentials": {
-    "applicationID": 30009,
     "requiredCredentialNames": []
   },
   "minimumSubscriberCapacity": 1024,
@@ -179,14 +177,6 @@ write_stateless_vertical_plan()
 }
 EOF
 }
-stateful_role_prefix()
-{
-   # The runtime's app/slot/group prefix layout keeps group zero's stateful
-   # roles distinct; small raw prefixes alias once their group bits are set.
-   local application_id="$1"
-   local slot="$2"
-   printf '%s' "$(( (application_id << 48) | (slot << 40) | ((1 << 10) - 1) ))"
-}
 
 write_stateful_horizontal_downscale_plan()
 {
@@ -196,7 +186,7 @@ write_stateful_horizontal_downscale_plan()
 {
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": 30007,
+    "applicationID": "\${application:AutoscaleSchemaStatefulHorizontal}",
     "versionID": 1002,
     "architecture": "x86_64",
     "filesystemMB": 64,
@@ -208,16 +198,11 @@ write_stateful_horizontal_downscale_plan()
     "sTilKillable": 30
   },
   "apiCredentials": {
-    "applicationID": 30007,
     "requiredCredentialNames": []
   },
   "minimumSubscriberCapacity": 1024,
   "isStateful": true,
   "stateful": {
-    "clientPrefix": $(stateful_role_prefix 30007 1),
-    "siblingPrefix": $(stateful_role_prefix 30007 2),
-    "seedingPrefix": $(stateful_role_prefix 30007 4),
-    "shardingPrefix": $(stateful_role_prefix 30007 5),
     "allowUpdateInPlace": true,
     "seedingAlways": false,
     "neverShard": false,
@@ -247,7 +232,7 @@ write_stateful_vertical_downscale_plan()
 {
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": 30008,
+    "applicationID": "\${application:AutoscaleSchemaStatefulVertical}",
     "versionID": 1003,
     "architecture": "x86_64",
     "filesystemMB": 64,
@@ -259,16 +244,11 @@ write_stateful_vertical_downscale_plan()
     "sTilKillable": 30
   },
   "apiCredentials": {
-    "applicationID": 30008,
     "requiredCredentialNames": []
   },
   "minimumSubscriberCapacity": 1024,
   "isStateful": true,
   "stateful": {
-    "clientPrefix": $(stateful_role_prefix 30008 1),
-    "siblingPrefix": $(stateful_role_prefix 30008 2),
-    "seedingPrefix": $(stateful_role_prefix 30008 4),
-    "shardingPrefix": $(stateful_role_prefix 30008 5),
     "allowUpdateInPlace": true,
     "seedingAlways": false,
     "neverShard": false,

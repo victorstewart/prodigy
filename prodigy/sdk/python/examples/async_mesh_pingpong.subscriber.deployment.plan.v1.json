@@ -1,5 +1,5 @@
 {
-  "apiCredentials": {"applicationID": "${application:PythonMeshPingPongSubscriber}", "requiredCredentialNames": []},
+  "apiCredentials": {"requiredCredentialNames": []},
    "config": {
       "type": "ApplicationType::stateless",
       "applicationID": "${application:PythonMeshPingPongSubscriber}",

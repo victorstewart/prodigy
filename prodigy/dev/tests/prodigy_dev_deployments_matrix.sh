@@ -272,7 +272,7 @@ write_stateless_plan()
 {
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": ${app_id},
+    "applicationID": "\${application:$(prodigy_dev_harness_application_name "${app_id}")}",
     "versionID": ${version_id},
     "architecture": "${target_arch}",
 	    "filesystemMB": 64,
@@ -286,7 +286,6 @@ write_stateless_plan()
   },
   "useHostNetworkNamespace": false,
   "apiCredentials": {
-    "applicationID": ${app_id},
     "requiredCredentialNames": []
   },
   "minimumSubscriberCapacity": 1024,
@@ -318,17 +317,11 @@ write_stateful_plan()
    local canary_minutes="$8"
    local allow_update="$9"
 
-   local client_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 1)"
-   local sibling_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 2)"
-   local cousin_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 3)"
-   local seeding_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 4)"
-   local sharding_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 5)"
-
    cat > "${out_plan}" <<EOF
 {
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": ${app_id},
+    "applicationID": "\${application:$(prodigy_dev_harness_application_name "${app_id}")}",
     "versionID": ${version_id},
     "architecture": "${target_arch}",
 	    "filesystemMB": 64,
@@ -342,7 +335,6 @@ write_stateful_plan()
   },
   "useHostNetworkNamespace": false,
   "apiCredentials": {
-    "applicationID": ${app_id},
     "requiredCredentialNames": []
   },
   "minimumSubscriberCapacity": 1024,
@@ -350,11 +342,6 @@ write_stateful_plan()
   "canaryCount": ${canary_count},
   "canariesMustLiveForMinutes": ${canary_minutes},
   "stateful": {
-    "clientPrefix": ${client_prefix},
-    "siblingPrefix": ${sibling_prefix},
-    "cousinPrefix": ${cousin_prefix},
-    "seedingPrefix": ${seeding_prefix},
-    "shardingPrefix": ${sharding_prefix},
     "allowUpdateInPlace": ${allow_update},
     "seedingAlways": false,
     "neverShard": false,

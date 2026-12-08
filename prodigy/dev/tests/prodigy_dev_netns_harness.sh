@@ -788,49 +788,43 @@ application_name_for_plan()
 {
    local plan="$1"
    local value
-   value="$(jq -r '.config.applicationID // empty' "${plan}")"
+   # Plans name their application symbolically; Mothership derives the
+   # numeric ID. A numeric or missing config.applicationID is not accepted.
+   value="$(jq -r '.config.applicationID | select(type == "string") // empty' "${plan}")"
    case "${value}" in
-      '${application:'*'}'|'${app:'*'}')
+      '${application:'?*'}'|'${app:'?*'}')
          value="${value#*:}"
-         echo "${value%\}}"
-         return
+         value="${value%\}}"
+         [[ -n "${value}" && "${value}" != *[{}]* ]] || return 1
+         echo "${value}"
+         return 0
          ;;
    esac
-   case "${value}" in
-      1) echo DNS ;;
-      2) echo Pulse ;;
-      3) echo Hot ;;
-      4) echo Cold ;;
-      5) echo Radar ;;
-      6) echo Nametag ;;
-      7) echo Telnyx ;;
-      8) echo AppleNotifs ;;
-      10) echo Truth ;;
-      *)
-         if [[ "${value}" =~ ^[1-9][0-9]*$ ]]
-         then
-            echo "HarnessApp.${value}"
-         else
-            echo "HarnessApp.$(basename "${plan}" | tr -cd 'A-Za-z0-9._-')"
-         fi
-         ;;
-   esac
+   return 1
 }
 
 resolved_plan=
 resolved_application=
+resolved_application_id=
 prepare_plan()
 {
    local plan="$1"
    local label="$2"
    [[ -r "${plan}" ]] || fail "deployment plan is not readable: ${plan}"
    jq -e 'type == "object" and (.config | type == "object")' "${plan}" >/dev/null || fail "deployment plan is invalid: ${plan}"
-   resolved_application="$(application_name_for_plan "${plan}")"
-   local requested
-   requested="$(jq -r '.config.applicationID | select(type == "number") // empty' "${plan}")"
+   resolved_application="$(application_name_for_plan "${plan}")" ||
+      fail "deployment plan ${plan}: config.applicationID must name the application as \${application:<Name>}"
+   resolved_application_id=
+   # Harness fixtures keep their fenced HarnessApp.<N> ID; any other name is
+   # reserved by name only and Mothership assigns or reuses its ID.
    local request
-   request="$(jq -nc --arg name "${resolved_application}" --arg requested "${requested}" \
-      '{applicationName:$name} + (if $requested == "" then {} else {requestedApplicationID:($requested|tonumber)} end)')"
+   if [[ "${resolved_application}" =~ ^HarnessApp\.([1-9][0-9]*)$ ]]
+   then
+      request="$(jq -nc --arg name "${resolved_application}" --argjson requested "${BASH_REMATCH[1]}" \
+         '{applicationName:$name,requestedApplicationID:$requested}')"
+   else
+      request="$(jq -nc --arg name "${resolved_application}" '{applicationName:$name}')"
+   fi
    local reserve_log="${tmpdir}/reserve-application-${label}.log"
    local reserved=
    for _ in $(seq 1 "${PRODIGY_DEV_RESERVE_ATTEMPTS:-8}")
@@ -847,13 +841,12 @@ prepare_plan()
       sed -n '1,180p' "${reserve_log}" >&2
       fail "application ID reservation failed for ${plan}"
    }
+   resolved_application_id="${reserved}"
 
+   # The plan is submitted as written: Mothership resolves every
+   # ${application:<Name>} it carries (config and tls) to the reserved ID.
    resolved_plan="${tmpdir}/plan-${label}.json"
-   jq --argjson applicationID "${reserved}" '
-      .config.applicationID = $applicationID
-      | if ((.tls? | type) == "object" and (.tls | has("applicationID"))) then .tls.applicationID = $applicationID else . end
-      | if ((.apiCredentials? | type) == "object" and (.apiCredentials | has("applicationID"))) then .apiCredentials.applicationID = $applicationID else . end
-   ' "${plan}" >"${resolved_plan}"
+   cp "${plan}" "${resolved_plan}"
 
    local kind=stateless
    if [[ "$(jq -r '.isStateful // false' "${plan}")" == true || "$(jq -r '.config.type // ""' "${plan}")" == ApplicationType::stateful ]]
@@ -930,15 +923,16 @@ container_log_receipt_until()
    local -a receipt_parts receipt_tokens
    IFS='|' read -r -a receipt_parts <<< "${specification}"
    application="${receipt_parts[0]:-}"
-   [[ "${application}" =~ ^[0-9]+$ && "${#receipt_parts[@]}" -gt 1 ]] || return 1
-   # containerLogs resolves a registered name. Keep the explicit ID fence,
-   # then use the same name resolved by the immediately preceding deployment.
-   [[ -n "${resolved_application}" && -r "${resolved_plan}" &&
-      "$(jq -r '.config.applicationID' "${resolved_plan}")" == "${application}" ]] || return 1
+   [[ -n "${application}" && "${#receipt_parts[@]}" -gt 1 ]] || return 1
+   # The receipt is fenced to the immediately preceding deployment's
+   # application, named as its plan names it (or by the ID Mothership reserved
+   # for that name). containerLogs then reads that registered name.
+   [[ -n "${resolved_application}" &&
+      ( "${application}" == "${resolved_application}" || "${application}" == "${resolved_application_id}" ) ]] || return 1
 
    for attempt in $(seq 1 "${attempts}")
    do
-      output="${tmpdir}/container-receipt-${label}-${application}-${attempt}.log"
+      output="${tmpdir}/container-receipt-${label}-$(tr -cd 'A-Za-z0-9._-' <<< "${application}")-${attempt}.log"
       if container_logs "${resolved_application}" "${output}"
       then
          while IFS= read -r receipt_line

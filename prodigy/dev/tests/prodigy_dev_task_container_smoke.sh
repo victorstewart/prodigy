@@ -152,14 +152,14 @@ build_artifact()
 write_plan()
 {
    local path="$1"
-   local app_id="$2"
+   local app_name="$2"
    local version_id="$3"
    local policy="$4"
    cat >"${path}" <<EOF
 {
   "config": {
     "type": "ApplicationType::task",
-    "applicationID": ${app_id},
+    "applicationID": "\${application:${app_name}}",
     "versionID": ${version_id},
     "taskExecutionPolicy": "TaskExecutionPolicy::${policy}",
     "architecture": "${target_arch}",
@@ -172,7 +172,6 @@ write_plan()
     "sTilKillable": 30
   },
   "apiCredentials": {
-    "applicationID": ${app_id},
     "requiredCredentialNames": []
   },
   "minimumSubscriberCapacity": 1024,
@@ -235,10 +234,10 @@ success_plan="${tmpdir}/success.plan.json"
 failure_plan="${tmpdir}/failure.plan.json"
 retry_plan="${tmpdir}/retry.plan.json"
 exhausted_plan="${tmpdir}/exhausted.plan.json"
-write_plan "${success_plan}" 62010 "${success_version}" runOnce
-write_plan "${failure_plan}" 62011 "${failure_version}" runOnce
-write_plan "${retry_plan}" 62012 "${retry_version}" untilSucceeded
-write_plan "${exhausted_plan}" 62013 "${exhausted_version}" untilSucceeded
+write_plan "${success_plan}" "${success_name}" "${success_version}" runOnce
+write_plan "${failure_plan}" "${failure_name}" "${failure_version}" runOnce
+write_plan "${retry_plan}" "${retry_name}" "${retry_version}" untilSucceeded
+write_plan "${exhausted_plan}" "${exhausted_name}" "${exhausted_version}" untilSucceeded
 
 deploy_task success "${success_plan}" "${success_blob}"
 wait_report success "${success_name}" "${success_version}" succeeded 'attempt=1.*started=1.*succeeded=1.*failed=0.*resultBytes=[1-9]'

@@ -162,8 +162,9 @@ prodigy_dev_harness_application_name()
 
 # Usage: prodigy_dev_reserve_harness_application <mothership-db> <mothership-bin> <cluster> <application-id> <log>
 # A script that deploys directly through Mothership, rather than through the
-# netns harness, reserves its harness ID under that HarnessApp name first;
-# admission rejects an unreserved ID ("applicationID not reserved").
+# netns harness, reserves its harness ID under that HarnessApp name first. Its
+# plan names "${application:HarnessApp.<id>}"; without the reservation
+# Mothership would reserve that name itself and assign the next free ID.
 prodigy_dev_reserve_harness_application()
 {
    local db="$1" bin="$2" cluster="$3" application_id="$4" log="$5"
@@ -181,17 +182,6 @@ prodigy_dev_reserve_harness_application()
       sleep 0.2
    done
    return 1
-}
-
-# Usage: prodigy_dev_stateful_role_prefix <application-id> <slot>
-# The durable stateful-service identity layout: application in bits 48..63,
-# service slot in bits 40..47 and the all-ones 10-bit group suffix of a prefix.
-# StatefulMeshRoles::forShardGroup replaces only that suffix, so small raw
-# prefixes collapse every role into one group service and admission rejects
-# the plan ("stateful mesh roles must identify distinct services").
-prodigy_dev_stateful_role_prefix()
-{
-   echo $(( ($1 << 48) | ($2 << 40) | ((1 << 10) - 1) ))
 }
 
 # Mothership derives and owns every test-cluster workspace from the cluster

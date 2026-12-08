@@ -84,7 +84,6 @@ jq -n \
       useHostNetworkNamespace:false,
       wormholes:$wormholes,
       apiCredentials:{
-         applicationID:"${application:PingPongSmoke}",
          requiredCredentialNames:[]
       },
       minimumSubscriberCapacity:1024,

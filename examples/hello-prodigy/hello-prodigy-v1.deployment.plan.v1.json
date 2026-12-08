@@ -1,5 +1,5 @@
 {
-  "apiCredentials": {"applicationID": "${application:HelloProdigy}", "requiredCredentialNames": []},
+  "apiCredentials": {"requiredCredentialNames": []},
   "config": {
     "type": "ApplicationType::stateless",
     "applicationID": "${application:HelloProdigy}",

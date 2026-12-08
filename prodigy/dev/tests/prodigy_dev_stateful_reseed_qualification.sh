@@ -197,15 +197,14 @@ make_plan() {
   python3 - "$version" "$ARCH" "$output" <<'PY_PLAN'
 import json,sys
 version,arch,out=int(sys.argv[1]),sys.argv[2],sys.argv[3]
-roles={name:(4<<48)|(slot<<40)|1023 for slot,name in enumerate(
-    ('clientPrefix','siblingPrefix','cousinPrefix','seedingPrefix','shardingPrefix'),1)}
-roles.update(allowUpdateInPlace=True,seedingAlways=False,neverShard=True,allMasters=True)
+# Mothership derives the stateful role prefixes from the application.
+roles=dict(allowUpdateInPlace=True,seedingAlways=False,neverShard=True,allMasters=True)
 plan={
-  'config':{'type':'ApplicationType::stateful','applicationID':4,'versionID':version,
+  'config':{'type':'ApplicationType::stateful','applicationID':'${application:Cold}','versionID':version,
             'architecture':arch,'filesystemMB':256,'storageMB':1024,'memoryMB':1024,
             'isolateCPUs':False,'nLogicalCores':1,'msTilHealthy':2000,
             'sTilHealthcheck':3,'sTilKillable':30},
-  'apiCredentials':{'applicationID':4,'requiredCredentialNames':[]},
+  'apiCredentials':{'requiredCredentialNames':[]},
   'useHostNetworkNamespace':False,'minimumSubscriberCapacity':1024,'isStateful':True,
   'stateful':roles,'moveConstructively':False,'requiresDatacenterUniqueTag':False}
 open(out,'w').write(json.dumps(plan)+'\n')

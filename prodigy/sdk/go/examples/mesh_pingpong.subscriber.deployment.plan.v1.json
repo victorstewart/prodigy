@@ -1,5 +1,5 @@
 {
-  "apiCredentials": {"applicationID": "${application:GoMeshPingPongSubscriber}", "requiredCredentialNames": []},
+  "apiCredentials": {"requiredCredentialNames": []},
    "config": {
       "type": "ApplicationType::stateless",
       "allowedMachineTypes": [

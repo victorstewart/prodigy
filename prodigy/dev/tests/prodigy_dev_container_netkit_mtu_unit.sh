@@ -582,7 +582,7 @@ cat > "${plan_json}" <<EOF
 {
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": ${APPLICATION_ID},
+    "applicationID": "\${application:${application_name}}",
     "versionID": ${version_id},
     "architecture": "${target_arch}",
     "filesystemMB": 64,
@@ -594,7 +594,6 @@ cat > "${plan_json}" <<EOF
     "sTilKillable": 30
   },
   "apiCredentials": {
-    "applicationID": ${APPLICATION_ID},
     "requiredCredentialNames": []
   },
   "minimumSubscriberCapacity": 1024,

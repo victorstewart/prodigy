@@ -29,6 +29,15 @@ foreach(_script IN LISTS _scripts)
          OR _line MATCHES "appID=6 ")
          string(APPEND _violations "\n  ${_name}: ${_line}")
       endif()
+      # A plan names its application as ${application:<Name>}; Mothership
+      # derives the numeric ID and rejects a numeric config.applicationID.
+      # Quoted JSON/Python keys never carry a number or a shell variable, and a
+      # jq config object never binds one. Reservation requests use unquoted jq
+      # keys outside a config object or requestedApplicationID.
+      if(_line MATCHES "[\"']applicationID[\"'][ \t]*:[ \t]*(\\$|[0-9])"
+         OR _line MATCHES "config:{[^}]*applicationID:[ \t]*(\\$|[0-9])")
+         string(APPEND _violations "\n  ${_name}: numeric applicationID in a plan: ${_line}")
+      endif()
    endforeach()
 endforeach()
 

@@ -20,7 +20,7 @@ for name in source.bundle target.bundle app.container.zst
 do
    : > "${work}/${name}"
 done
-printf '{"wormholes":[{"routablePrefixUUID":"__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__"}]}\n' > "${work}/app.plan.json"
+printf '{"config":{"applicationID":"${application:SerialUpgradeApp}","versionID":"+1"},"wormholes":[{"routablePrefixUUID":"__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__"}]}\n' > "${work}/app.plan.json"
 : > "${work}/host.plan.json"
 export PRODIGY_DEV_ALLOW_BPF_ATTACH=1
 cat > "${work}/launcher" <<'EOF'

@@ -207,8 +207,8 @@ APP="OfflineJoinPing-$RANDOM"
 m reserve 30 reserveApplicationID "$CLUSTER" "$(jq -nc --arg applicationName "$APP" '{applicationName:$applicationName,createIfMissing:true}')"
 APPID=$(rg -m1 -o 'appID=[1-9][0-9]*' "$ROOT/reserve.log" | cut -d= -f2)
 [[ $APPID =~ ^[1-9][0-9]*$ ]]
-jq -nc --argjson app "$APPID" --arg arch "$ARCH" \
-  '{config:{type:"ApplicationType::stateless",applicationID:$app,versionID:1,architecture:$arch,filesystemMB:64,storageMB:64,memoryMB:256,nLogicalCores:1,msTilHealthy:2000,sTilHealthcheck:3,sTilKillable:30},apiCredentials:{applicationID:$app,requiredCredentialNames:[]},useHostNetworkNamespace:false,minimumSubscriberCapacity:1024,isStateful:false,stateless:{nBase:1,maxPerRackRatio:1.0,maxPerMachineRatio:1.0,moveableDuringCompaction:true},moveConstructively:true,requiresDatacenterUniqueTag:false}' >"$ROOT/v1-plan.json"
+jq -nc --arg application "$APP" --arg arch "$ARCH" \
+  '{config:{type:"ApplicationType::stateless",applicationID:("${application:"+$application+"}"),versionID:1,architecture:$arch,filesystemMB:64,storageMB:64,memoryMB:256,nLogicalCores:1,msTilHealthy:2000,sTilHealthcheck:3,sTilKillable:30},apiCredentials:{requiredCredentialNames:[]},useHostNetworkNamespace:false,minimumSubscriberCapacity:1024,isStateful:false,stateless:{nBase:1,maxPerRackRatio:1.0,maxPerMachineRatio:1.0,moveableDuringCompaction:true},moveConstructively:true,requiresDatacenterUniqueTag:false}' >"$ROOT/v1-plan.json"
 wait_app() {
   local version=$1 deadline=$(( $(date +%s) + 120 ))
   while (( $(date +%s) < deadline )); do

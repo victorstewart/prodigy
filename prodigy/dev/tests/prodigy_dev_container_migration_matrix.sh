@@ -108,7 +108,7 @@ build_case_artifacts_once()
 {
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": ${application_id},
+    "applicationID": "\${application:${application_name}}",
     "versionID": ${version_id},
     "architecture": "${target_arch}",
     "filesystemMB": 64,
@@ -121,17 +121,11 @@ build_case_artifacts_once()
   },
   "useHostNetworkNamespace": false,
   "apiCredentials": {
-    "applicationID": ${application_id},
     "requiredCredentialNames": []
   },
   "minimumSubscriberCapacity": 1024,
   "isStateful": true,
   "stateful": {
-    "clientPrefix": $(prodigy_dev_stateful_role_prefix "${application_id}" 1),
-    "siblingPrefix": $(prodigy_dev_stateful_role_prefix "${application_id}" 2),
-    "cousinPrefix": $(prodigy_dev_stateful_role_prefix "${application_id}" 3),
-    "seedingPrefix": $(prodigy_dev_stateful_role_prefix "${application_id}" 4),
-    "shardingPrefix": $(prodigy_dev_stateful_role_prefix "${application_id}" 5),
     "allowUpdateInPlace": true,
     "seedingAlways": false,
     "neverShard": false,
@@ -146,7 +140,7 @@ EOF
 {
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": ${application_id},
+    "applicationID": "\${application:${application_name}}",
     "versionID": ${version_id},
     "architecture": "${target_arch}",
     "filesystemMB": 64,
@@ -159,7 +153,6 @@ EOF
   },
   "useHostNetworkNamespace": false,
   "apiCredentials": {
-    "applicationID": ${application_id},
     "requiredCredentialNames": []
   },
   "minimumSubscriberCapacity": 1024,
