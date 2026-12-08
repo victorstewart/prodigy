@@ -2082,6 +2082,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
 
    add_test(
+      NAME prodigy_cargo_workspace_root_contract
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cargo_workspace_root_contract.sh ${PRODIGY_ROOT} ${PRODIGY_NOISE_CARGO_EXECUTABLE}
+   )
+
+   add_test(
       NAME prodigy_dev_sdk_compatibility_matrix
       COMMAND bash ${PRODIGY_ROOT}/prodigy/sdk/compatibility_matrix.sh ${CMAKE_BINARY_DIR}/sdk-compatibility-matrix
    )

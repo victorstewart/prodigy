@@ -28,3 +28,8 @@ required-features = ["tokio"]
 
 [[example]]
 name = "opinionated_aegis_roundtrip"
+
+# The SDK crate is its own workspace root. Without this table cargo walks up
+# from the checkout and adopts any enclosing workspace (for example a
+# ~/Cargo.toml), which fails every SDK cargo command under that directory.
+[workspace]
