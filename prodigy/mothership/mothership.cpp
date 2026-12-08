@@ -6879,6 +6879,29 @@ static bool mothershipTestMachineIndicesValid(const String& text, uint32_t machi
   return true;
 }
 
+// A failed start returns the provider's evidence to the caller, whose harness
+// keeps it under its own .run/ evidence. Mothership never preserves a copy of
+// the workspace under /var/lib/prodigy-test-clusters: it removes the workspace.
+static void mothershipAppendVirtualDatacenterFailureEvidence(const MothershipProdigyCluster& cluster, String& failure)
+{
+  if (cluster.test.workspaceRoot.size() == 0)
+  {
+    return;
+  }
+  constexpr uint64_t evidenceBytes = 16 * 1024;
+  for (const char *name : {mothershipVirtualDatacenterFailureFilename, mothershipVirtualDatacenterLogFilename})
+  {
+    String path = {};
+    mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, name, path);
+    String tail = {};
+    if (mothershipVirtualDatacenterAppendFileTail(path, evidenceBytes, tail) && tail.size() > 0)
+    {
+      failure.snprintf_add<"\n--- {} (last {itoa} bytes) ---\n"_ctv>(String(name), tail.size());
+      failure.append(tail);
+    }
+  }
+}
+
 static bool mothershipWaitForVirtualDatacenterReady(const MothershipProdigyCluster& cluster, String *failure = nullptr, int timeoutMs = 180'000)
 {
   String readyPath = {};
@@ -6951,37 +6974,22 @@ static bool mothershipWaitForVirtualDatacenterRuntimeReceipt(
       pid_t providerPID = pid_t(std::strtol(pidText.c_str(), nullptr, 10));
       if (providerPID > 0 && ::kill(providerPID, 0) != 0 && errno == ESRCH)
       {
-        if (failure) failure->assign("virtual datacenter provider exited before runtime receipt"_ctv);
+        if (failure)
+        {
+          failure->assign("virtual datacenter provider exited before runtime receipt"_ctv);
+          mothershipAppendVirtualDatacenterFailureEvidence(cluster, *failure);
+        }
         return false;
       }
     }
     ::usleep(100'000);
   }
-  if (failure) failure->snprintf<"timed out waiting for virtual datacenter runtime receipt={} workspaceRoot={} controlSocket={}"_ctv>(String(receiptFilename), cluster.test.workspaceRoot, controlSocketPath);
+  if (failure)
+  {
+    failure->snprintf<"timed out waiting for virtual datacenter runtime receipt={} workspaceRoot={} controlSocket={}"_ctv>(String(receiptFilename), cluster.test.workspaceRoot, controlSocketPath);
+    mothershipAppendVirtualDatacenterFailureEvidence(cluster, *failure);
+  }
   return false;
-}
-
-// A failed start returns the provider's evidence to the caller, whose harness
-// keeps it under its own .run/ evidence. Mothership never preserves a copy of
-// the workspace under /var/lib/prodigy-test-clusters: it removes the workspace.
-static void mothershipAppendVirtualDatacenterFailureEvidence(const MothershipProdigyCluster& cluster, String& failure)
-{
-  if (cluster.test.workspaceRoot.size() == 0)
-  {
-    return;
-  }
-  constexpr uint64_t evidenceBytes = 16 * 1024;
-  for (const char *name : {mothershipVirtualDatacenterFailureFilename, mothershipVirtualDatacenterLogFilename})
-  {
-    String path = {};
-    mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, name, path);
-    String tail = {};
-    if (mothershipVirtualDatacenterAppendFileTail(path, evidenceBytes, tail) && tail.size() > 0)
-    {
-      failure.snprintf_add<"\n--- {} (last {itoa} bytes) ---\n"_ctv>(String(name), tail.size());
-      failure.append(tail);
-    }
-  }
 }
 
 static bool mothershipWritePrivateBootstrapTemporary(
