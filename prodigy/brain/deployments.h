@@ -2767,7 +2767,7 @@ private:
         continue;
       }
 
-      uint32_t nToFit = nTarget() - nDeployed();
+      uint32_t nToFit = nUnplaced();
 
       // enforce rack + machine concentration limits
       // theoreticaly have some rack and machine budget room to schedule onto this machine not taking into account moveable resources
@@ -2934,7 +2934,7 @@ private:
 
     if (nTargetSurge > nDeployedSurge)
     {
-      if (scheduleSurgeOnReserved == false && (nTargetBase == nDeployedBase)) // never canaries if surge
+      if (scheduleSurgeOnReserved == false && (nTargetBase <= nDeployedBase)) // never canaries if surge
       {
         // we deployed all the base instances we needed to but there wasn't enough spot capacity
         // to schedule all surge instances, so try to schedule them on durable machines for now
@@ -3165,21 +3165,20 @@ private:
         {
           case MachineLifetime::spot:
             {
-              budget = nTargetSurge - nDeployedSurge;
+              budget = lifetimeShortfall(nTargetSurge, nDeployedSurge);
               break;
             }
           case MachineLifetime::owned:
           case MachineLifetime::ondemand:
           case MachineLifetime::reserved:
             {
+              // Each lifetime's shortfall saturates at zero: a lifetime with
+              // more deployed than targeted (downscale, demotion) must not
+              // wrap into a huge budget for the others.
+              budget = lifetimeShortfall(nTargetBase, nDeployedBase) + lifetimeShortfall(nTargetCanary, nDeployedCanary);
               if (scheduleSurgeOnReserved)
               {
-                budget = nTarget() - nDeployed(); // schedule base, canary or surge
-              }
-              else
-              {
-                budget = nTargetBase - nDeployedBase;
-                budget += nTargetCanary - nDeployedCanary;
+                budget += lifetimeShortfall(nTargetSurge, nDeployedSurge); // schedule base, canary or surge
               }
 
               break;
@@ -3368,9 +3367,15 @@ private:
       }
       else
       {
+        // Base and canary never land on spot capacity. Surge lands on durable
+        // capacity only once base is satisfied or when this machine was
+        // provisioned for this deployment. Stop when nothing is short: a
+        // satisfied deployment must never fall through to an extra surge.
+        const bool spotMachine = (machine->lifetime == MachineLifetime::spot);
+        const bool surgeAllowedHere = spotMachine || scheduleSurgeOnReserved || ticket != nullptr;
         do
         {
-          if (nTargetBase > nDeployedBase)
+          if (spotMachine == false && nTargetBase > nDeployedBase)
           {
             nDeployedBase += 1;
             Vector<uint32_t> assignedGPUMemoryMBs = {};
@@ -3379,7 +3384,7 @@ private:
             assert(assignedGPUs && "stateless base placement must reserve GPUs");
             toSchedule.push_back(planStatelessConstruction(machine, ApplicationLifetime::base, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices)));
           }
-          else if (nTargetCanary > nDeployedCanary)
+          else if (spotMachine == false && nTargetCanary > nDeployedCanary)
           {
             nDeployedCanary += 1;
             Vector<uint32_t> assignedGPUMemoryMBs = {};
@@ -3388,7 +3393,7 @@ private:
             assert(assignedGPUs && "stateless canary placement must reserve GPUs");
             toSchedule.push_back(planStatelessConstruction(machine, ApplicationLifetime::canary, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices)));
           }
-          else
+          else if (surgeAllowedHere && nTargetSurge > nDeployedSurge)
           {
             nDeployedSurge += 1;
             Vector<uint32_t> assignedGPUMemoryMBs = {};
@@ -3397,13 +3402,64 @@ private:
             assert(assignedGPUs && "stateless surge placement must reserve GPUs");
             toSchedule.push_back(planStatelessConstruction(machine, ApplicationLifetime::surge, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices)));
           }
+          else
+          {
+            if (ticket == nullptr)
+            {
+              // Return the debit for instances this machine no longer needs.
+              prodigyCreditMachineScalarResources(machine, plan.config, nFit);
+              countPerMachine[machine] -= nFit;
+              countPerRack[machine->rack] -= nFit;
+            }
+            break;
+          }
 
         } while (--nFit > 0);
       }
 
-      if (nDeployed() == nTarget())
+      if (nUnplaced() == 0)
       {
         break;
+      }
+    }
+
+    if (containersAreDead)
+    {
+      // A dead instance whose lifetime is no longer short (the deployment
+      // held a surplus, for example mid-downscale) needs no replacement.
+      // Retire it the way a placed replacement retires its predecessor.
+      for (auto it = containersToRedeploy.begin(); it != containersToRedeploy.end();)
+      {
+        ContainerView *container = *it;
+        if (container == nullptr || containers.contains(container) == false)
+        {
+          it = containersToRedeploy.erase(it);
+          continue;
+        }
+
+        uint32_t shortfall = 0;
+        switch (container->lifetime)
+        {
+          case ApplicationLifetime::base:   shortfall = lifetimeShortfall(nTargetBase, nDeployedBase); break;
+          case ApplicationLifetime::canary: shortfall = lifetimeShortfall(nTargetCanary, nDeployedCanary); break;
+          case ApplicationLifetime::surge:  shortfall = lifetimeShortfall(nTargetSurge, nDeployedSurge); break;
+        }
+
+        if (shortfall > 0 || container->plannedWork != nullptr ||
+            (container->state != ContainerState::scheduled && container->state != ContainerState::healthy &&
+             container->state != ContainerState::crashedRestarting))
+        {
+          ++it;
+          continue;
+        }
+
+        it = containersToRedeploy.erase(it);
+        basics_log("spinStateless retireDeadSurplus deploymentID=%llu uuid=%llu lifetime=%u\n",
+                   (unsigned long long)plan.config.deploymentID(),
+                   (unsigned long long)container->uuid,
+                   unsigned(container->lifetime));
+        destructContainer(container);
+        containerDestroyed(container);
       }
     }
 
@@ -4220,6 +4276,13 @@ private:
       {
         nTargetBase = previous->nTargetBase;
         nTargetSurge = previous->nTargetSurge;
+        adoptStatelessAutoscaleClocks(*previous);
+      }
+      else
+      {
+        // A promoted or restarted Brain resumes the replicated autoscaled
+        // targets instead of collapsing to the plan's floor.
+        (void)restorePersistedStatelessAutoscaleState();
       }
 
       // this works if no previous also because nTargetBase will be 0
@@ -7030,6 +7093,14 @@ private:
         surgeDown = false;
       }
 
+      if (plan.isStateful == false)
+      {
+        // Stateless scaling owns its own targets, promotion clocks and the
+        // reconciliation of live instances toward them.
+        applyStatelessAutoscaleDecision(baseUp, baseDown, surgeUp, surgeDown);
+        co_return;
+      }
+
       // A stateful base step adds a whole shard group; refuse it once the
       // mesh encoding has no further group to give.
       if (baseUp && plan.isStateful &&
@@ -7625,6 +7696,550 @@ public:
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Stateless autoscale
+  //
+  // Every tick applies the scaler signals to nTargetBase/nTargetSurge, then
+  // moves the live instances toward those targets:
+  //   - a shortfall is placed by spinStateless with a coroutine stack, so it
+  //     can request machines when nothing fits;
+  //   - a surplus is drained gracefully: the instance leaves the mesh and its
+  //     wormholes (no new traffic), then Neuron stops it, and only then does
+  //     its Neuron acknowledgement retire it;
+  //   - a lifetime change (promotion, demotion) relabels a live instance when
+  //     its machine already suits the new lifetime.
+  // Surge that persisted through a whole promotion window (its minimum) is
+  // promoted to base on durable capacity. Base above plan.stateless.nBase is
+  // demoted to surge only after the downscale signal held for a whole window.
+  // The targets and both clocks replicate in the master-authority state.
+  // ---------------------------------------------------------------------------
+
+  static constexpr int64_t statelessSurgePromotionDefaultWindowMs = 24LL * 60LL * 60LL * 1000LL;
+  // Injectable for tests; production keeps the 24h daily cycle.
+  int64_t statelessSurgePromotionWindowMs = statelessSurgePromotionDefaultWindowMs;
+  // Tests pin the promotion/demotion clock; zero uses wall time.
+  int64_t statelessAutoscaleClockOverrideMs = 0;
+  int64_t statelessSurgeObservationStartMs = 0;
+  int64_t statelessDownscaleSinceMs = 0;
+  Vector<ProdigyStatelessAutoscaleSurgeSample> statelessSurgeSamples;
+  // At most one machine-requesting autoscale spin is outstanding.
+  bool statelessAutoscaleSpinOutstanding = false;
+
+  int64_t statelessAutoscaleNowMs(void) const
+  {
+    return (statelessAutoscaleClockOverrideMs > 0) ? statelessAutoscaleClockOverrideMs : Time::now<TimeResolution::ms>();
+  }
+
+  int64_t statelessPromotionWindowMs(void) const
+  {
+    return (statelessSurgePromotionWindowMs > 0) ? statelessSurgePromotionWindowMs : statelessSurgePromotionDefaultWindowMs;
+  }
+
+  void applyStatelessAutoscaleDecision(bool baseUp, bool baseDown, bool surgeUp, bool surgeDown)
+  {
+    const int64_t nowMs = statelessAutoscaleNowMs();
+    const uint32_t beforeBase = nTargetBase;
+    const uint32_t beforeSurge = nTargetSurge;
+
+    if (baseUp)
+    {
+      nTargetBase += 1;
+      // a base step replaces the surge instance that load added earlier
+      if (nTargetSurge > 0)
+      {
+        nTargetSurge -= 1;
+      }
+    }
+
+    if (surgeUp)
+    {
+      nTargetSurge += 1;
+    }
+    else if (surgeDown && nTargetSurge > 0)
+    {
+      nTargetSurge -= 1;
+    }
+
+    if (nTargetBase < plan.stateless.nBase)
+    {
+      nTargetBase = plan.stateless.nBase;
+    }
+
+    // Base never shrinks on one tick's signal: it is demoted to surge only
+    // after the downscale signal held for a whole window.
+    advanceStatelessBaseDemotion(nowMs, (baseDown || surgeDown) && baseUp == false && surgeUp == false);
+    advanceStatelessSurgePromotion(nowMs);
+
+    autoscaleTrace("autoscale stateless deploymentID=%llu base=%u->%u surge=%u->%u baseUp=%d baseDown=%d surgeUp=%d surgeDown=%d deployed=%u/%u healthy=%u/%u\n",
+                   (unsigned long long)plan.config.deploymentID(),
+                   unsigned(beforeBase), unsigned(nTargetBase),
+                   unsigned(beforeSurge), unsigned(nTargetSurge),
+                   int(baseUp), int(baseDown), int(surgeUp), int(surgeDown),
+                   unsigned(nDeployedBase), unsigned(nDeployedSurge),
+                   unsigned(nHealthyBase), unsigned(nHealthySurge));
+
+    persistStatelessAutoscaleState();
+    reconcileStatelessInstancesToTargets();
+  }
+
+  void advanceStatelessBaseDemotion(int64_t nowMs, bool downscaleSignal)
+  {
+    if (downscaleSignal == false)
+    {
+      statelessDownscaleSinceMs = 0;
+      return;
+    }
+
+    if (statelessDownscaleSinceMs == 0 || statelessDownscaleSinceMs > nowMs)
+    {
+      statelessDownscaleSinceMs = nowMs;
+      return;
+    }
+
+    if ((nowMs - statelessDownscaleSinceMs) >= statelessPromotionWindowMs() && nTargetBase > plan.stateless.nBase)
+    {
+      // One instance per tick while the signal keeps holding; surge downscale
+      // then removes it like any other surge instance.
+      nTargetBase -= 1;
+      nTargetSurge += 1;
+      autoscaleTrace("autoscale stateless demote deploymentID=%llu base=%u surge=%u heldMs=%lld\n",
+                     (unsigned long long)plan.config.deploymentID(),
+                     unsigned(nTargetBase), unsigned(nTargetSurge),
+                     (long long)(nowMs - statelessDownscaleSinceMs));
+    }
+  }
+
+  void advanceStatelessSurgePromotion(int64_t nowMs)
+  {
+    const int64_t windowMs = statelessPromotionWindowMs();
+    const int64_t bucketWidthMs = std::max<int64_t>(windowMs / int64_t(ProdigyStatelessAutoscaleSurgeBuckets), 1);
+    const int64_t bucketStartMs = nowMs - (nowMs % bucketWidthMs);
+
+    if (statelessSurgeSamples.empty() == false && statelessSurgeSamples.back().bucketStartMs > bucketStartMs)
+    {
+      // The clock moved backwards; the window cannot be trusted.
+      statelessSurgeSamples.clear();
+      statelessSurgeObservationStartMs = 0;
+    }
+
+    if (statelessSurgeObservationStartMs == 0 || statelessSurgeObservationStartMs > nowMs)
+    {
+      statelessSurgeObservationStartMs = nowMs;
+    }
+
+    if (statelessSurgeSamples.empty() == false && statelessSurgeSamples.back().bucketStartMs == bucketStartMs)
+    {
+      ProdigyStatelessAutoscaleSurgeSample& current = statelessSurgeSamples.back();
+      current.minimumSurge = std::min(current.minimumSurge, nTargetSurge);
+    }
+    else
+    {
+      ProdigyStatelessAutoscaleSurgeSample sample = {};
+      sample.bucketStartMs = bucketStartMs;
+      sample.minimumSurge = nTargetSurge;
+      statelessSurgeSamples.push_back(sample);
+    }
+
+    while (statelessSurgeSamples.empty() == false &&
+           (statelessSurgeSamples.front().bucketStartMs + bucketWidthMs <= nowMs - windowMs ||
+            statelessSurgeSamples.size() > ProdigyStatelessAutoscaleMaximumSurgeSamples))
+    {
+      statelessSurgeSamples.erase(statelessSurgeSamples.begin());
+    }
+
+    // Promotion needs a whole window of observation, and never runs against
+    // a held downscale signal.
+    if (statelessDownscaleSinceMs != 0 || (nowMs - statelessSurgeObservationStartMs) < windowMs)
+    {
+      return;
+    }
+
+    uint32_t floor = nTargetSurge;
+    for (const ProdigyStatelessAutoscaleSurgeSample& sample : statelessSurgeSamples)
+    {
+      floor = std::min(floor, sample.minimumSurge);
+    }
+
+    if (floor == 0)
+    {
+      return;
+    }
+
+    nTargetBase += floor;
+    nTargetSurge -= floor;
+    for (ProdigyStatelessAutoscaleSurgeSample& sample : statelessSurgeSamples)
+    {
+      sample.minimumSurge -= std::min(sample.minimumSurge, floor);
+    }
+
+    autoscaleTrace("autoscale stateless promote deploymentID=%llu promoted=%u base=%u surge=%u\n",
+                   (unsigned long long)plan.config.deploymentID(),
+                   unsigned(floor), unsigned(nTargetBase), unsigned(nTargetSurge));
+  }
+
+  // Move the live instances toward the current targets.
+  void reconcileStatelessInstancesToTargets(void)
+  {
+    if (plan.isStateful || plan.config.type == ApplicationType::task || state != DeploymentState::running)
+    {
+      return;
+    }
+
+    relabelStatelessLifetimesTowardTargets();
+
+    if (nUnplaced() > 0)
+    {
+      spinStatelessForAutoscale();
+    }
+
+    // Construction is queued before destruction, so a replacement (for
+    // example a promoted base instance on durable capacity) is built before
+    // the surplus it replaces is drained.
+    retireSurplusStatelessInstances();
+
+    if (toSchedule.empty() == false)
+    {
+      schedule(nullptr);
+    }
+  }
+
+  // A promotion or demotion whose instance already sits on suitable capacity
+  // changes only the lifetime label: no restart, no traffic change.
+  uint32_t relabelStatelessLifetimesTowardTargets(void)
+  {
+    auto relabelOne = [&](ApplicationLifetime from, ApplicationLifetime to) -> bool {
+      ContainerView *chosen = nullptr;
+      for (ContainerView *container : containers)
+      {
+        if (container == nullptr || container->lifetime != from || container->plannedWork != nullptr ||
+            container->machine == nullptr ||
+            (container->state != ContainerState::scheduled && container->state != ContainerState::healthy))
+        {
+          continue;
+        }
+
+        // Base lives on durable capacity only.
+        if (to == ApplicationLifetime::base && container->machine->lifetime == MachineLifetime::spot)
+        {
+          continue;
+        }
+
+        if (chosen == nullptr || container->uuid < chosen->uuid)
+        {
+          chosen = container;
+        }
+      }
+
+      if (chosen == nullptr)
+      {
+        return false;
+      }
+
+      const bool healthy = (chosen->state == ContainerState::healthy);
+      if (from == ApplicationLifetime::surge)
+      {
+        nDeployedSurge -= 1;
+        nDeployedBase += 1;
+        if (healthy && nHealthySurge > 0)
+        {
+          nHealthySurge -= 1;
+          nHealthyBase += 1;
+        }
+      }
+      else
+      {
+        nDeployedBase -= 1;
+        nDeployedSurge += 1;
+        if (healthy && nHealthyBase > 0)
+        {
+          nHealthyBase -= 1;
+          nHealthySurge += 1;
+        }
+      }
+
+      chosen->lifetime = to;
+      chosen->proxySend(NeuronTopic::changeContainerLifetime, chosen->uuid, to);
+      if (thisBrain != nullptr)
+      {
+        thisBrain->replicateContainerRuntimeStateToFollowers(chosen);
+      }
+      autoscaleTrace("autoscale stateless relabel deploymentID=%llu uuid=%llu from=%u to=%u\n",
+                     (unsigned long long)plan.config.deploymentID(),
+                     (unsigned long long)chosen->uuid,
+                     unsigned(from), unsigned(to));
+      return true;
+    };
+
+    uint32_t relabeled = 0;
+    while (nTargetBase > nDeployedBase && nDeployedSurge > nTargetSurge &&
+           relabelOne(ApplicationLifetime::surge, ApplicationLifetime::base))
+    {
+      relabeled += 1;
+    }
+    while (nTargetSurge > nDeployedSurge && nDeployedBase > nTargetBase &&
+           relabelOne(ApplicationLifetime::base, ApplicationLifetime::surge))
+    {
+      relabeled += 1;
+    }
+    return relabeled;
+  }
+
+  // Drain healthy instances above a lifetime's target. Never drops the
+  // healthy, serving instances below the deployment's total target, so a
+  // surplus waits for its replacement to become healthy.
+  uint32_t retireSurplusStatelessInstances(void)
+  {
+    uint32_t serving = 0;
+    for (ContainerView *container : containers)
+    {
+      if (container != nullptr && container->state == ContainerState::healthy && container->plannedWork == nullptr &&
+          recoveredStatelessContainerHostIsLive(container))
+      {
+        serving += 1;
+      }
+    }
+
+    uint32_t retired = 0;
+    auto retireLifetime = [&](ApplicationLifetime lifetime, uint32_t& deployed, uint32_t target) -> void {
+      while (deployed > target && serving > nTarget())
+      {
+        ContainerView *victim = nullptr;
+        for (ContainerView *container : containers)
+        {
+          if (container == nullptr || container->lifetime != lifetime || container->machine == nullptr ||
+              container->state != ContainerState::healthy || container->plannedWork != nullptr ||
+              recoveredStatelessContainerHostIsLive(container) == false)
+          {
+            continue;
+          }
+
+          if (victim == nullptr)
+          {
+            victim = container;
+            continue;
+          }
+
+          // Prefer releasing spot capacity, then the newest identity.
+          const bool onSpot = (container->machine->lifetime == MachineLifetime::spot);
+          const bool victimOnSpot = (victim->machine->lifetime == MachineLifetime::spot);
+          if (onSpot != victimOnSpot)
+          {
+            if (onSpot)
+            {
+              victim = container;
+            }
+            continue;
+          }
+
+          if (container->uuid > victim->uuid)
+          {
+            victim = container;
+          }
+        }
+
+        if (victim == nullptr)
+        {
+          break;
+        }
+
+        // Its placement is released now so the next tick sees the surplus as
+        // gone; the destruction work withdraws its pairings and wormholes
+        // before Neuron stops it.
+        releaseContainerPlacementCounts(victim);
+        toSchedule.push_back(planStatelessDestruction(victim, "autoscaleSurplus"));
+        serving -= 1;
+        retired += 1;
+      }
+    };
+
+    retireLifetime(ApplicationLifetime::surge, nDeployedSurge, nTargetSurge);
+    retireLifetime(ApplicationLifetime::base, nDeployedBase, nTargetBase);
+    return retired;
+  }
+
+  class StatelessAutoscaleSpinStack final : public CoroutineStack
+  {
+    uint32_t consumers = 0;
+    bool finished = false;
+
+  public:
+
+    void co_consume(void) override
+    {
+      consumers += 1;
+      CoroutineStack::co_consume();
+      consumers -= 1;
+      if (finished && consumers == 0)
+      {
+        delete this;
+      }
+    }
+
+    void finish(void)
+    {
+      finished = true;
+      if (consumers == 0)
+      {
+        delete this;
+      }
+    }
+  };
+
+  // Places the shortfall. With a coroutine stack, spinStateless may request
+  // machines when nothing fits; it resumes as each requested machine comes up.
+  void spinStatelessForAutoscale(void)
+  {
+    if (statelessAutoscaleSpinOutstanding)
+    {
+      co_return;
+    }
+
+    statelessAutoscaleSpinOutstanding = true;
+    StatelessAutoscaleSpinStack *coro = new StatelessAutoscaleSpinStack();
+    // spinStateless keeps a reference to this list across its suspensions, so
+    // it lives in this coroutine's frame (the one-argument spinStateless
+    // wrapper's local would dangle once a machine request suspends it).
+    Vector<ContainerView *> noRedeploys;
+
+    if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+          spinStateless(coro, noRedeploys, false);
+        }))
+    {
+      // What fit on existing machines starts now.
+      if (toSchedule.empty() == false)
+      {
+        schedule(nullptr);
+      }
+
+      co_await coro->suspendAtIndex(suspendIndex);
+    }
+
+    coro->finish();
+    statelessAutoscaleSpinOutstanding = false;
+
+    if (toSchedule.empty() == false)
+    {
+      schedule(nullptr);
+    }
+  }
+
+  bool captureStatelessAutoscaleState(ProdigyStatelessAutoscaleState& autoscale) const
+  {
+    autoscale = {};
+    if (plan.isStateful || plan.config.type == ApplicationType::task || plan.horizontalScalers.empty())
+    {
+      return false;
+    }
+
+    autoscale.deploymentID = plan.config.deploymentID();
+    autoscale.applicationID = plan.config.applicationID;
+    autoscale.targetBase = nTargetBase;
+    autoscale.targetSurge = nTargetSurge;
+    autoscale.observationStartMs = statelessSurgeObservationStartMs;
+    autoscale.downscaleSinceMs = statelessDownscaleSinceMs;
+    autoscale.surgeSamples = statelessSurgeSamples;
+    return true;
+  }
+
+  bool restoreStatelessAutoscaleState(const ProdigyStatelessAutoscaleState& autoscale)
+  {
+    if (plan.isStateful || autoscale.deploymentID != plan.config.deploymentID() ||
+        autoscale.applicationID != plan.config.applicationID)
+    {
+      return false;
+    }
+
+    nTargetBase = std::max(plan.stateless.nBase, autoscale.targetBase);
+    nTargetSurge = autoscale.targetSurge;
+    statelessSurgeObservationStartMs = autoscale.observationStartMs;
+    statelessDownscaleSinceMs = autoscale.downscaleSinceMs;
+    statelessSurgeSamples = autoscale.surgeSamples;
+    return true;
+  }
+
+  bool restorePersistedStatelessAutoscaleState(void)
+  {
+    if (thisBrain == nullptr)
+    {
+      return false;
+    }
+
+    for (const ProdigyStatelessAutoscaleState& autoscale : thisBrain->statelessAutoscaleRuntimeState)
+    {
+      if (restoreStatelessAutoscaleState(autoscale))
+      {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  // A successor version keeps its predecessor's promotion clocks along with
+  // the targets calculateTargets already carries.
+  void adoptStatelessAutoscaleClocks(const ApplicationDeployment& predecessor)
+  {
+    statelessSurgeObservationStartMs = predecessor.statelessSurgeObservationStartMs;
+    statelessDownscaleSinceMs = predecessor.statelessDownscaleSinceMs;
+    statelessSurgeSamples = predecessor.statelessSurgeSamples;
+  }
+
+  void persistStatelessAutoscaleState(void)
+  {
+    if (thisBrain == nullptr)
+    {
+      return;
+    }
+
+    const uint64_t deploymentID = plan.config.deploymentID();
+    ProdigyStatelessAutoscaleState snapshot = {};
+    const bool haveSnapshot = captureStatelessAutoscaleState(snapshot);
+    Vector<ProdigyStatelessAutoscaleState>& states = thisBrain->statelessAutoscaleRuntimeState;
+    bool changed = false;
+
+    // Records of deployments this Brain no longer owns retire here.
+    for (auto it = states.begin(); it != states.end();)
+    {
+      if (it->deploymentID != deploymentID && thisBrain->deployments.contains(it->deploymentID) == false)
+      {
+        it = states.erase(it);
+        changed = true;
+      }
+      else
+      {
+        ++it;
+      }
+    }
+
+    auto it = std::lower_bound(states.begin(), states.end(), deploymentID,
+                               [](const ProdigyStatelessAutoscaleState& entry, uint64_t id) -> bool {
+                                 return entry.deploymentID < id;
+                               });
+    if (it != states.end() && it->deploymentID == deploymentID)
+    {
+      if (haveSnapshot == false)
+      {
+        states.erase(it);
+        changed = true;
+      }
+      else if (*it != snapshot)
+      {
+        *it = std::move(snapshot);
+        changed = true;
+      }
+    }
+    else if (haveSnapshot)
+    {
+      states.insert(it, std::move(snapshot));
+      changed = true;
+    }
+
+    if (changed)
+    {
+      thisBrain->noteStatelessAutoscaleRuntimeStateChanged();
+    }
+  }
+
   uint32_t nTarget(void)
   {
     return nTargetBase + nTargetSurge + nTargetCanary;
@@ -7637,6 +8252,20 @@ public:
   uint32_t nDeployed(void)
   {
     return nDeployedBase + nDeployedSurge + nDeployedCanary;
+  }
+
+  static uint32_t lifetimeShortfall(uint32_t target, uint32_t deployed)
+  {
+    return (target > deployed) ? (target - deployed) : 0;
+  }
+
+  // Instances still to place, per lifetime and saturating: a surplus in one
+  // lifetime never cancels (or wraps into) a shortfall in another.
+  uint32_t nUnplaced(void) const
+  {
+    return lifetimeShortfall(nTargetBase, nDeployedBase) +
+           lifetimeShortfall(nTargetCanary, nDeployedCanary) +
+           lifetimeShortfall(nTargetSurge, nDeployedSurge);
   }
 
   uint32_t nDeployedCanary = 0;
@@ -13609,12 +14238,12 @@ public:
             if (machine->lifetime == MachineLifetime::spot || scheduleSurgeOnReserved)
             {
               isBase = false;
-              budget = nTargetSurge - nDeployedSurge;
+              budget = lifetimeShortfall(nTargetSurge, nDeployedSurge);
             }
             else
             {
               isBase = true;
-              budget = nTargetBase - nDeployedBase;
+              budget = lifetimeShortfall(nTargetBase, nDeployedBase);
             }
 
             if (budget == 0)
@@ -13867,6 +14496,10 @@ public:
             }
         }
       }
+
+      // The replicated autoscale state, when present, owns the targets: base
+      // growth survives failover and surge follows the last decided target.
+      (void)restorePersistedStatelessAutoscaleState();
     }
 
     // if master failed while transitoning deployment versions, architect will clean up any containers from previous deployment

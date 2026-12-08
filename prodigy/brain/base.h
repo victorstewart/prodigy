@@ -585,6 +585,8 @@ public:
   Vector<ProdigyStatefulWorkerTopologyUpgradeOperation> statefulWorkerTopologyUpgradeRuntimeState;
   Vector<ProdigyDeferredStatefulScaleIntent> deferredStatefulScaleIntentRuntimeState;
   Vector<ProdigyStatefulInPlaceUpdateOperation> statefulInPlaceUpdateRuntimeState;
+  // Canonical (ascending deploymentID) replicated stateless autoscale state.
+  Vector<ProdigyStatelessAutoscaleState> statelessAutoscaleRuntimeState;
   Vector<RoutableResourceLease> routableResourceLeaseRuntimeState;
 
   virtual void noteStatefulWorkerTopologyUpgradeRuntimeStateChanged(void)
@@ -592,6 +594,10 @@ public:
   }
 
   virtual void noteDeferredStatefulScaleIntentRuntimeStateChanged(void)
+  {
+  }
+
+  virtual void noteStatelessAutoscaleRuntimeStateChanged(void)
   {
   }
 

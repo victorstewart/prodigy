@@ -3194,9 +3194,145 @@ static void testHotRetainedJournal(TestSuite& suite)
       "hot_retained_next_operation_can_reuse_only_a_released_fragment");
 }
 
+static uint64_t masterAuthorityRecordVersion(const String& bytes)
+{
+  // [versionMarker:8][version:8][generation:8]...; unversioned records
+  // start directly with the generation.
+  if (bytes.size() < 16) return 0;
+  uint64_t version = 0;
+  std::memcpy(&version, bytes.data() + 8, sizeof(version));
+  return version;
+}
+
+// Item 3 persistence: the stateless autoscale state is the v32 tail of the
+// master-authority record, after the v31 in-place update tail. Absent state
+// emits the v31 bytes (or v30 when no in-place update is in flight); a v32
+// record whose autoscale tail is empty or not canonical fails closed.
+static void testStatelessAutoscaleRuntimeStateCodec(TestSuite& suite)
+{
+  ProdigyStatelessAutoscaleState first = {};
+  first.deploymentID = 0x7a5c000000000001ULL;
+  first.applicationID = 0x7a5c;
+  first.targetBase = 4;
+  first.targetSurge = 2;
+  first.observationStartMs = 1'000'000;
+  first.downscaleSinceMs = 1'003'600;
+  first.surgeSamples.push_back(ProdigyStatelessAutoscaleSurgeSample {1'000'000, 3});
+  first.surgeSamples.push_back(ProdigyStatelessAutoscaleSurgeSample {1'003'600, 2});
+  ProdigyStatelessAutoscaleState second = {};
+  second.deploymentID = 0x7a5d000000000001ULL;
+  second.applicationID = 0x7a5d;
+  second.targetBase = 1;
+
+  ProdigyMasterAuthorityRuntimeState withTail = {};
+  withTail.generation = 41;
+  withTail.updateSelfFollowerConcurrency = ProdigyUpdateSelfMinimumConcurrency;
+  withTail.statelessAutoscaleStates.push_back(first);
+  withTail.statelessAutoscaleStates.push_back(second);
+  String tailBytes = {};
+  BitseryEngine::serialize(tailBytes, withTail);
+  ProdigyMasterAuthorityRuntimeState tailDecoded = {};
+  suite.expect(masterAuthorityRecordVersion(tailBytes) == 32 &&
+                   BitseryEngine::deserializeSafe(tailBytes, tailDecoded) && tailDecoded == withTail &&
+                   tailDecoded.statelessAutoscaleStates.size() == 2 &&
+                   tailDecoded.statelessAutoscaleStates[0].surgeSamples.size() == 2 &&
+                   tailDecoded.statelessAutoscaleStates[0].downscaleSinceMs == 1'003'600,
+               "stateless_autoscale_state_roundtrips_as_v32_tail");
+
+  ProdigyMasterAuthorityRuntimeState onlyTail = {};
+  onlyTail.generation = 42;
+  onlyTail.statelessAutoscaleStates.push_back(second);
+  String onlyTailBytes = {};
+  BitseryEngine::serialize(onlyTailBytes, onlyTail);
+  ProdigyMasterAuthorityRuntimeState onlyTailDecoded = {};
+  suite.expect(masterAuthorityRecordVersion(onlyTailBytes) == 32 &&
+                   BitseryEngine::deserializeSafe(onlyTailBytes, onlyTailDecoded) && onlyTailDecoded == onlyTail,
+               "stateless_autoscale_state_alone_selects_v32");
+
+  ProdigyMasterAuthorityRuntimeState withoutTail = withTail;
+  withoutTail.statelessAutoscaleStates.clear();
+  String v30Bytes = {};
+  BitseryEngine::serialize(v30Bytes, withoutTail);
+  ProdigyMasterAuthorityRuntimeState v30Decoded = {};
+  // v32 is cumulative: the v30 bytes, the (empty) v31 in-place tail's zero
+  // count, then the autoscale tail.
+  suite.expect(masterAuthorityRecordVersion(v30Bytes) == 30 &&
+                   tailBytes.size() > v30Bytes.size() + 1 &&
+                   std::memcmp(tailBytes.data() + 16, v30Bytes.data() + 16, v30Bytes.size() - 16) == 0 &&
+                   uint8_t(tailBytes[v30Bytes.size()]) == 0 &&
+                   BitseryEngine::deserializeSafe(v30Bytes, v30Decoded) && v30Decoded == withoutTail &&
+                   v30Decoded.statelessAutoscaleStates.empty(),
+               "stateless_autoscale_absent_without_in_place_update_emits_the_v30_bytes");
+
+  // With an in-place update in flight, absent autoscale state emits exactly
+  // the v31 bytes, and adding it appends the v32 tail after them.
+  ProdigyStatefulInPlaceUpdateOperation inPlace = {};
+  inPlace.successorDeploymentID = 0x3202;
+  inPlace.predecessorDeploymentID = 0x3201;
+  inPlace.containerUUID = 0x32A1;
+  inPlace.machineUUID = 0x32B1;
+  inPlace.issuedAtMs = 32'000;
+  ProdigyMasterAuthorityRuntimeState inPlaceOnly = withoutTail;
+  prodigyUpsertStatefulInPlaceUpdateOperation(inPlaceOnly.statefulInPlaceUpdates, inPlace);
+  ProdigyMasterAuthorityRuntimeState inPlaceAndAutoscale = withTail;
+  prodigyUpsertStatefulInPlaceUpdateOperation(inPlaceAndAutoscale.statefulInPlaceUpdates, inPlace);
+  String v31Bytes = {};
+  String v32Bytes = {};
+  BitseryEngine::serialize(v31Bytes, inPlaceOnly);
+  BitseryEngine::serialize(v32Bytes, inPlaceAndAutoscale);
+  ProdigyMasterAuthorityRuntimeState v31Decoded = {};
+  ProdigyMasterAuthorityRuntimeState v32Decoded = {};
+  suite.expect(masterAuthorityRecordVersion(v31Bytes) == 31 && masterAuthorityRecordVersion(v32Bytes) == 32 &&
+                   v32Bytes.size() > v31Bytes.size() &&
+                   std::memcmp(v32Bytes.data() + 16, v31Bytes.data() + 16, v31Bytes.size() - 16) == 0 &&
+                   BitseryEngine::deserializeSafe(v31Bytes, v31Decoded) && v31Decoded == inPlaceOnly &&
+                   v31Decoded.statelessAutoscaleStates.empty() &&
+                   BitseryEngine::deserializeSafe(v32Bytes, v32Decoded) && v32Decoded == inPlaceAndAutoscale &&
+                   v32Decoded.statefulInPlaceUpdates.size() == 1,
+               "stateless_autoscale_absent_emits_the_v31_bytes");
+
+  // A v32 record carrying an empty autoscale tail: replace the single entry
+  // with a zero count.
+  String emptyTail = {};
+  {
+    constexpr uint32_t encodedEntryBytes = 8 + 2 + 4 + 4 + 8 + 8 + 1; // second has no samples
+    emptyTail.assign(onlyTailBytes.data(), onlyTailBytes.size() - encodedEntryBytes - 1);
+    uint8_t zero = 0;
+    emptyTail.append(&zero, 1);
+  }
+  ProdigyMasterAuthorityRuntimeState emptyDecoded = {};
+  suite.expect(BitseryEngine::deserializeSafe(emptyTail, emptyDecoded) == false,
+               "stateless_autoscale_v32_rejects_an_empty_tail");
+
+  ProdigyMasterAuthorityRuntimeState unsorted = onlyTail;
+  unsorted.statelessAutoscaleStates.clear();
+  unsorted.statelessAutoscaleStates.push_back(second);
+  unsorted.statelessAutoscaleStates.push_back(first);
+  String unsortedBytes = {};
+  BitseryEngine::serialize(unsortedBytes, unsorted);
+  ProdigyMasterAuthorityRuntimeState unsortedDecoded = {};
+  suite.expect(BitseryEngine::deserializeSafe(unsortedBytes, unsortedDecoded) == false,
+               "stateless_autoscale_v32_rejects_unsorted_states");
+
+  ProdigyMasterAuthorityRuntimeState unorderedSamples = onlyTail;
+  unorderedSamples.statelessAutoscaleStates[0].surgeSamples.push_back(ProdigyStatelessAutoscaleSurgeSample {2'000, 1});
+  unorderedSamples.statelessAutoscaleStates[0].surgeSamples.push_back(ProdigyStatelessAutoscaleSurgeSample {1'000, 1});
+  String unorderedBytes = {};
+  BitseryEngine::serialize(unorderedBytes, unorderedSamples);
+  ProdigyMasterAuthorityRuntimeState unorderedDecoded = {};
+  suite.expect(BitseryEngine::deserializeSafe(unorderedBytes, unorderedDecoded) == false,
+               "stateless_autoscale_v32_rejects_unordered_samples");
+}
+
 int main(void)
 {
   TestSuite suite;
+  if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "stateless-autoscale") == 0)
+  {
+    testStatelessAutoscaleRuntimeStateCodec(suite);
+    std::printf("STATELESS_AUTOSCALE_CODEC failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "worker-transition-binding") == 0)
   {
     suite.expect(ProdigyBinaryVersion >= ProdigyWorkerBundleTransitionBindingMinimumVersion,
@@ -3235,6 +3371,7 @@ int main(void)
 #endif
   testWorkerBundleTransitionPersistentBinding(suite);
   testMasterAuthorityRuntimeStateRecoveryCodec(suite);
+  testStatelessAutoscaleRuntimeStateCodec(suite);
   testMasterAuthorityRuntimeLegacyTailCodec(suite);
   testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(suite);
   testClearPersistentSecretStringSkipsBorrowedViews(suite);

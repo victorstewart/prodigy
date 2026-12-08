@@ -168,6 +168,8 @@ public:
   bool useStatefulLocalTopologySiblingReplay(uint64_t, uint64_t, uint32_t, uint32_t) const override { return nativeSiblingReplay; }
   uint32_t deferredIntentChanges = 0;
   void noteDeferredStatefulScaleIntentRuntimeStateChanged() override { ++deferredIntentChanges; }
+  uint32_t statelessAutoscaleChanges = 0;
+  void noteStatelessAutoscaleRuntimeStateChanged() override { ++statelessAutoscaleChanges; }
   uint32_t desiredGroups = 0;
   uint32_t desiredStatefulShardGroupCount(uint64_t) const override { return desiredGroups; }
   bool statefulServingRecoveryReady() const override { return servingRecoveryReady; }
@@ -297,13 +299,17 @@ public:
     finCount += 1;
   }
 
+  MachineTicket *lastMachineTicket = nullptr;
+  ApplicationLifetime lastRequestedLifetime = ApplicationLifetime::base;
+  uint32_t lastRequestedMachines = 0;
+
   void requestMachines(MachineTicket *ticket, ApplicationDeployment *deployment, ApplicationLifetime lifetime, uint32_t nMore) override
   {
     requestMachinesCount += 1;
-    (void)ticket;
     (void)deployment;
-    (void)lifetime;
-    (void)nMore;
+    lastMachineTicket = ticket;
+    lastRequestedLifetime = lifetime;
+    lastRequestedMachines = nMore;
   }
 
   bool persistLocalRuntimeState(void) override
@@ -7430,6 +7436,579 @@ static void testRoutedRegisteredWormholePlacement(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// ---------------------------------------------------------------------------
+// Stateless autoscale: the real deployment scheduler driven by a fake Neuron
+// metrics feed. BrainBase::recordContainerMetric is the Brain's ingestion
+// entry point for Neuron container statistics; the autoscale timeout is the
+// production tick.
+// ---------------------------------------------------------------------------
+
+static uint32_t countQueuedNeuronTopic(Machine& machine, NeuronTopic topic)
+{
+  uint32_t count = 0;
+  uint8_t *cursor = machine.neuron.wBuffer.data();
+  uint8_t *terminal = cursor + machine.neuron.wBuffer.size();
+  while (cursor < terminal)
+  {
+    Message *message = reinterpret_cast<Message *>(cursor);
+    if (message->size == 0)
+    {
+      break;
+    }
+    if (NeuronTopic(message->topic) == topic)
+    {
+      count += 1;
+    }
+    cursor += message->size;
+  }
+  return count;
+}
+
+class StatelessAutoscaleHarness {
+public:
+
+  static constexpr uint32_t maxMachines = 6;
+  static constexpr uint64_t advertisedService = 0x0100000000000001ULL;
+
+  TestSuite& suite;
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = nullptr;
+  Rack racks[maxMachines];
+  Machine machines[maxMachines];
+  ScopedSocketPair sockets[maxMachines];
+  uint32_t nMachines = 0;
+  bool ready = true;
+  ApplicationDeployment deployment;
+  uint128_t nextUUID = 0;
+
+  StatelessAutoscaleHarness(TestSuite& _suite, uint16_t applicationID)
+      : suite(_suite)
+  {
+    savedBrain = thisBrain;
+    thisBrain = &brain;
+    nextUUID = (uint128_t(applicationID) << 32) | 0x1000;
+
+    seedCommonPlan(deployment, false);
+    deployment.plan.config.type = ApplicationType::stateless;
+    deployment.plan.config.applicationID = applicationID;
+    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.stateless.nBase = 1;
+    Advertisement advertisement = {};
+    advertisement.service = advertisedService;
+    advertisement.startAt = ContainerState::healthy;
+    advertisement.stopAt = ContainerState::destroying;
+    advertisement.port = 7000;
+    deployment.plan.advertisements.push_back(advertisement);
+    deployment.state = DeploymentState::running;
+    deployment.nTargetBase = 1;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  }
+
+  // A schedulable machine with room for `slots` instances of the plan.
+  Machine *addMachine(MachineLifetime lifetime, uint32_t slots)
+  {
+    if (nMachines >= maxMachines)
+    {
+      ready = false;
+      return nullptr;
+    }
+    uint32_t index = nMachines++;
+    racks[index].uuid = uint32_t(deployment.plan.config.applicationID) * 16u + index + 1u;
+    Machine& machine = machines[index];
+    ready = ready && sockets[index].create(suite, "stateless_autoscale_fixture_socket") &&
+            seedSchedulableMachine(brain, racks[index], machine, nextUUID++,
+                                   0x0a100001u + index + uint32_t(deployment.plan.config.applicationID) * 16u,
+                                   "stateless-autoscale"_ctv, sockets[index]);
+    machine.lifetime = lifetime;
+    machine.hardware.cpu.logicalCores = machine.ownedLogicalCores = machine.totalLogicalCores =
+        machine.nLogicalCores_available = slots * deployment.plan.config.nLogicalCores;
+    brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+    return &machine;
+  }
+
+  // A recovered, healthy instance as Neuron inventory reports it.
+  ContainerView *seedHealthy(Machine *machine, ApplicationLifetime lifetime)
+  {
+    ContainerView *container = new ContainerView();
+    container->uuid = nextUUID++;
+    container->deploymentID = deployment.plan.config.deploymentID();
+    container->applicationID = deployment.plan.config.applicationID;
+    container->machine = machine;
+    container->lifetime = lifetime;
+    container->state = ContainerState::healthy;
+    container->runtimeReady = true;
+    deployment.containers.insert(container);
+    deployment.countPerMachine[machine] += 1;
+    deployment.countPerRack[machine->rack] += 1;
+    brain.containers.insert_or_assign(container->uuid, container);
+    machine->upsertContainerIndexEntry(container->deploymentID, container);
+    prodigyDebitMachineScalarResources(machine, deployment.plan.config, 1);
+    if (lifetime == ApplicationLifetime::base)
+    {
+      deployment.nDeployedBase += 1;
+      deployment.nHealthyBase += 1;
+    }
+    else
+    {
+      deployment.nDeployedSurge += 1;
+      deployment.nHealthySurge += 1;
+    }
+    return container;
+  }
+
+  static HorizontalScaler queueWaitScaler(Scaler::Direction direction, ApplicationLifetime lifetime, double threshold)
+  {
+    HorizontalScaler scaler = {};
+    scaler.name.assign(ProdigyMetrics::runtimeIngressQueueWaitCompositeName);
+    scaler.percentile = 99.;
+    scaler.lookbackSeconds = 60;
+    scaler.threshold = threshold;
+    scaler.direction = direction;
+    scaler.lifetime = lifetime;
+    return scaler;
+  }
+
+  void addSurgeScalers(void)
+  {
+    deployment.plan.horizontalScalers.push_back(queueWaitScaler(Scaler::Direction::upscale, ApplicationLifetime::surge, 5000.));
+    deployment.plan.horizontalScalers.push_back(queueWaitScaler(Scaler::Direction::downscale, ApplicationLifetime::surge, 100.));
+  }
+
+  // Replaces the queue-wait history with one fine-histogram bucket; the
+  // composite p99 then reads (1 << bucket) - 1 microseconds.
+  void feedQueueWait(uint32_t bucket)
+  {
+    brain.metrics.clear();
+    String metricName = {};
+    metricName.assign("runtime.ingress.queue_wait_us.fine.bucket."_ctv);
+    std::string index = std::to_string(bucket);
+    metricName.append(index.data(), index.size());
+    uint128_t reporter = 0;
+    for (ContainerView *container : deployment.containers)
+    {
+      if (container != nullptr) reporter = container->uuid;
+    }
+    brain.recordContainerMetric(deployment.plan.config.deploymentID(), reporter,
+                                ProdigyMetrics::metricKeyForName(metricName), Time::now<TimeResolution::ms>(), 100.0);
+  }
+
+  void feedHighQueueWait(void) { feedQueueWait(14); }    // ~16ms: above the upscale threshold
+  void feedLowQueueWait(void) { feedQueueWait(2); }      // 3us: below the downscale threshold
+  void feedNeutralQueueWait(void) { feedQueueWait(10); } // ~1ms: between the thresholds
+
+  void tick(int64_t clockMs = 0)
+  {
+    if (clockMs > 0)
+    {
+      deployment.statelessAutoscaleClockOverrideMs = clockMs;
+    }
+    TimeoutPacket packet = {};
+    packet.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+    deployment.dispatchTimeout(&packet);
+  }
+
+  // Neuron reports each launched instance runtime-ready and healthy.
+  uint32_t markScheduledHealthy(void)
+  {
+    Vector<ContainerView *> scheduled;
+    for (ContainerView *container : deployment.containers)
+    {
+      if (container != nullptr && container->state == ContainerState::scheduled)
+      {
+        scheduled.push_back(container);
+      }
+    }
+    for (ContainerView *container : scheduled)
+    {
+      deployment.containerIsRuntimeReady(container);
+      deployment.containerIsHealthy(container);
+    }
+    return scheduled.size();
+  }
+
+  // Mirrors Brain::completeContainerDestructionAcknowledgement for each
+  // outstanding Neuron kill acknowledgement.
+  uint32_t acknowledgeKills(void)
+  {
+    Vector<ContainerView *> killed;
+    for (const auto& [container, waitState] : deployment.waitingOnContainers)
+    {
+      if (container != nullptr && waitState == ContainerState::destroyed)
+      {
+        killed.push_back(container);
+      }
+    }
+    for (ContainerView *container : killed)
+    {
+      container->destructionWaiterDeploymentID = 0;
+      deployment.containerDestroyed(container);
+    }
+    return killed.size();
+  }
+
+  ContainerView *draining(void)
+  {
+    for (const auto& [container, waitState] : deployment.waitingOnContainers)
+    {
+      if (container != nullptr && waitState == ContainerState::destroyed) return container;
+    }
+    return nullptr;
+  }
+
+  uint32_t live(ApplicationLifetime lifetime)
+  {
+    uint32_t count = 0;
+    for (ContainerView *container : deployment.containers)
+    {
+      if (container != nullptr && container->lifetime == lifetime) ++count;
+    }
+    return count;
+  }
+
+  uint32_t liveOn(Machine *machine, ApplicationLifetime lifetime)
+  {
+    uint32_t count = 0;
+    for (ContainerView *container : deployment.containers)
+    {
+      if (container != nullptr && container->lifetime == lifetime && container->machine == machine) ++count;
+    }
+    return count;
+  }
+
+  uint32_t queuedConstructions(void)
+  {
+    uint32_t count = 0;
+    for (DeploymentWork *work : deployment.toSchedule)
+    {
+      if (work != nullptr && work->getBase()->lifecycle == LifecycleOp::construct) ++count;
+    }
+    return count;
+  }
+
+  uint32_t queuedTopic(NeuronTopic topic)
+  {
+    uint32_t count = 0;
+    for (uint32_t index = 0; index < nMachines; ++index) count += countQueuedNeuronTopic(machines[index], topic);
+    return count;
+  }
+
+  ~StatelessAutoscaleHarness()
+  {
+    Vector<ContainerView *> remaining;
+    for (ContainerView *container : deployment.containers) remaining.push_back(container);
+    for (const auto& [container, waitState] : deployment.waitingOnContainers)
+    {
+      (void)waitState;
+      if (container != nullptr && deployment.containers.contains(container) == false) remaining.push_back(container);
+    }
+    deployment.waitingOnContainers.clear();
+    deployment.toSchedule.clear();
+    for (ContainerView *container : remaining)
+    {
+      deployment.containers.erase(container);
+      if (container->machine != nullptr) container->machine->removeContainerIndexEntry(container->deploymentID, container);
+      brain.containers.erase(container->uuid);
+      if (brain.mesh != nullptr)
+      {
+        brain.mesh->stopAllSubscriptions(container);
+        brain.mesh->stopAllAdvertisments(container);
+      }
+      delete container;
+    }
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    for (uint32_t index = 0; index < nMachines; ++index)
+    {
+      racks[index].machines.erase(&machines[index]);
+      brain.machines.erase(&machines[index]);
+      brain.racks.erase(racks[index].uuid);
+    }
+    thisBrain = savedBrain;
+  }
+};
+
+// Items 1 + I: queue-wait load adds surge instances that launch and take
+// traffic; the downscale signal then drains them gracefully until the instance
+// count, not just the target, is back at base.
+static void testStatelessAutoscaleDownscaleRetiresSurplus(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'001);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 4);
+  h.seedHealthy(durable, ApplicationLifetime::base);
+  h.addSurgeScalers();
+  suite.expect(h.ready, "stateless_autoscale_downscale_fixture_ready");
+
+  h.feedHighQueueWait();
+  h.tick();
+  suite.expect(h.deployment.nTargetSurge == 1 && h.deployment.nDeployedSurge == 1 && h.queuedConstructions() == 0 &&
+                   h.queuedTopic(NeuronTopic::spinContainer) == 1,
+               "stateless_autoscale_upscale_launches_surge_instance");
+  suite.expect(h.markScheduledHealthy() == 1, "stateless_autoscale_upscale_instance_becomes_healthy");
+  h.tick();
+  suite.expect(h.markScheduledHealthy() == 1 && h.deployment.nTargetSurge == 2 && h.live(ApplicationLifetime::surge) == 2 &&
+                   h.deployment.nHealthySurge == 2 && h.deployment.containers.size() == 3 && h.brain.requestMachinesCount == 0,
+               "stateless_autoscale_upscale_reaches_two_healthy_surge_instances");
+
+  Vector<ContainerView *> surge;
+  for (ContainerView *container : h.deployment.containers)
+    if (container->lifetime == ApplicationLifetime::surge) surge.push_back(container);
+  bool advertising = surge.size() == 2;
+  for (ContainerView *container : surge)
+    advertising = advertising && h.brain.mesh->isAdvertising(StatelessAutoscaleHarness::advertisedService, container);
+  suite.expect(advertising, "stateless_autoscale_surge_instances_receive_traffic");
+
+  const uint32_t spinsBefore = h.queuedTopic(NeuronTopic::spinContainer);
+  const uint32_t killsBefore = h.queuedTopic(NeuronTopic::killContainer);
+  h.feedLowQueueWait();
+  h.tick();
+  ContainerView *draining = h.draining();
+  suite.expect(h.deployment.nTargetSurge == 1 && draining != nullptr && h.deployment.containers.size() == 2 &&
+                   h.deployment.nDeployedSurge == 1,
+               "stateless_autoscale_downscale_selects_one_surplus_instance");
+  suite.expect(draining != nullptr && draining->state == ContainerState::destroying &&
+                   h.brain.mesh->isAdvertising(StatelessAutoscaleHarness::advertisedService, draining) == false &&
+                   h.queuedTopic(NeuronTopic::killContainer) == killsBefore + 1,
+               "stateless_autoscale_downscale_withdraws_traffic_then_stops_instance");
+  suite.expect(h.queuedTopic(NeuronTopic::spinContainer) == spinsBefore && h.queuedConstructions() == 0,
+               "stateless_autoscale_downscale_never_constructs");
+  suite.expect(h.acknowledgeKills() == 1 && h.deployment.containers.size() == 2 && h.live(ApplicationLifetime::surge) == 1 &&
+                   h.deployment.waitingOnContainers.empty(),
+               "stateless_autoscale_downscale_instance_count_drops_after_kill_ack");
+
+  h.tick();
+  suite.expect(h.acknowledgeKills() == 1 && h.deployment.nTargetSurge == 0 && h.live(ApplicationLifetime::surge) == 0 &&
+                   h.live(ApplicationLifetime::base) == 1 && h.deployment.containers.size() == 1,
+               "stateless_autoscale_downscale_returns_to_base_instances");
+
+  h.tick();
+  suite.expect(h.queuedTopic(NeuronTopic::spinContainer) == spinsBefore && h.queuedConstructions() == 0 &&
+                   h.deployment.containers.size() == 1 && h.deployment.nDeployedBase == 1 && h.deployment.nDeployedSurge == 0 &&
+                   h.deployment.waitingOnContainers.empty(),
+               "stateless_autoscale_steady_low_load_is_stable");
+}
+
+// Item 1: a deployment holding a surplus (deployed > target) must not wrap
+// its placement budget. A failed machine's surplus instance is retired, never
+// replaced, and nothing falls through into surge construction.
+static void testStatelessSurplusDrainDoesNotWrapIntoSurge(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'002);
+  Machine *a = h.addMachine(MachineLifetime::owned, 4);
+  Machine *b = h.addMachine(MachineLifetime::owned, 4);
+  Machine *c = h.addMachine(MachineLifetime::owned, 4);
+  h.addMachine(MachineLifetime::owned, 4);
+  h.addMachine(MachineLifetime::owned, 4);
+  h.seedHealthy(a, ApplicationLifetime::base);
+  h.seedHealthy(b, ApplicationLifetime::base);
+  h.seedHealthy(c, ApplicationLifetime::base);
+  suite.expect(h.ready && h.deployment.nDeployedBase == 3 && h.deployment.nTargetBase == 1,
+               "stateless_surplus_drain_fixture_ready");
+
+  a->state = MachineState::hardwareFailure;
+  h.deployment.drainMachine(a, true);
+  suite.expect(h.deployment.nDeployedSurge == 0 && h.live(ApplicationLifetime::surge) == 0 &&
+                   h.queuedConstructions() == 0 && h.queuedTopic(NeuronTopic::spinContainer) == 0,
+               "stateless_surplus_drain_does_not_construct_surge");
+  suite.expect(h.deployment.containers.size() == 2 && h.deployment.nDeployedBase == 2 && h.liveOn(a, ApplicationLifetime::base) == 0,
+               "stateless_surplus_drain_retires_unneeded_dead_instance");
+}
+
+// Item 2: when nothing fits, upscale requests a machine and places the new
+// instance on it when it arrives; a later tick does not issue a duplicate.
+static void testStatelessAutoscaleUpscaleRequestsMachines(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'003);
+  Machine *full = h.addMachine(MachineLifetime::owned, 1);
+  h.seedHealthy(full, ApplicationLifetime::base);
+  h.addSurgeScalers();
+  suite.expect(h.ready, "stateless_autoscale_machine_request_fixture_ready");
+
+  h.feedHighQueueWait();
+  h.tick();
+  MachineTicket *ticket = h.brain.lastMachineTicket;
+  suite.expect(h.deployment.nTargetSurge == 1 && h.brain.requestMachinesCount == 1 && ticket != nullptr &&
+                   h.brain.lastRequestedLifetime == ApplicationLifetime::surge && h.brain.lastRequestedMachines == 1 &&
+                   h.deployment.containers.size() == 1 && h.deployment.statelessAutoscaleSpinOutstanding,
+               "stateless_autoscale_upscale_requests_machine_when_nothing_fits");
+
+  h.tick();
+  suite.expect(h.deployment.nTargetSurge == 2 && h.brain.requestMachinesCount == 1,
+               "stateless_autoscale_outstanding_request_is_not_duplicated");
+
+  Machine *arrived = h.addMachine(MachineLifetime::spot, 4);
+  if (ticket != nullptr && arrived != nullptr && h.ready)
+  {
+    // What Brain::resumeMachineClaimsIfSchedulingReady does for a claim.
+    ticket->nNow = 1;
+    ticket->machineNow = arrived;
+    ticket->coro->co_consume();
+  }
+  suite.expect(h.liveOn(arrived, ApplicationLifetime::surge) == 1 &&
+                   countQueuedNeuronTopic(*arrived, NeuronTopic::spinContainer) == 1,
+               "stateless_autoscale_new_machine_receives_the_instance");
+  suite.expect(h.markScheduledHealthy() == 1 && h.deployment.nHealthySurge == 1,
+               "stateless_autoscale_new_machine_instance_becomes_healthy");
+  suite.expect(h.deployment.statelessAutoscaleSpinOutstanding == false, "stateless_autoscale_spin_completes_after_machine_arrives");
+
+  h.tick();
+  suite.expect(h.markScheduledHealthy() >= 1 && h.liveOn(arrived, ApplicationLifetime::surge) >= 2 &&
+                   h.brain.requestMachinesCount == 1,
+               "stateless_autoscale_followup_tick_uses_new_capacity");
+}
+
+// Item 3: autoscaled targets replicate in master-authority state and a
+// promoted Brain resumes them instead of collapsing to plan.nBase.
+static void testStatelessAutoscaleStateSurvivesFailover(TestSuite& suite)
+{
+  ProdigyMasterAuthorityRuntimeState decoded = {};
+  uint64_t deploymentID = 0;
+  {
+    StatelessAutoscaleHarness h(suite, 31'004);
+    Machine *durable = h.addMachine(MachineLifetime::owned, 4);
+    h.seedHealthy(durable, ApplicationLifetime::base);
+    h.deployment.plan.horizontalScalers.push_back(
+        StatelessAutoscaleHarness::queueWaitScaler(Scaler::Direction::upscale, ApplicationLifetime::base, 5000.));
+    deploymentID = h.deployment.plan.config.deploymentID();
+
+    h.feedHighQueueWait();
+    h.tick(10'000);
+    h.markScheduledHealthy();
+    h.tick(11'000);
+    h.markScheduledHealthy();
+    suite.expect(h.deployment.nTargetBase == 3 && h.live(ApplicationLifetime::base) == 3 && h.deployment.nHealthyBase == 3,
+                 "stateless_failover_source_grew_base_to_three");
+
+    const auto& states = h.brain.statelessAutoscaleRuntimeState;
+    suite.expect(states.size() == 1 && states[0].deploymentID == deploymentID && states[0].targetBase == 3 &&
+                     states[0].observationStartMs == 10'000 && states[0].surgeSamples.empty() == false &&
+                     h.brain.statelessAutoscaleChanges >= 2,
+                 "stateless_failover_source_records_replicated_state");
+
+    ProdigyMasterAuthorityRuntimeState authority = {};
+    authority.generation = 7;
+    authority.statelessAutoscaleStates = states;
+    String bytes = {};
+    BitseryEngine::serialize(bytes, authority);
+    suite.expect(BitseryEngine::deserializeSafe(bytes, decoded) && decoded == authority,
+                 "stateless_failover_state_roundtrips_master_authority_persistence");
+  }
+
+  // A promoted Brain: a fresh deployment owner and the recovered Neuron
+  // inventory, with the replicated master-authority state applied.
+  StatelessAutoscaleHarness promoted(suite, 31'004);
+  promoted.brain.statelessAutoscaleRuntimeState = decoded.statelessAutoscaleStates;
+  Machine *durable = promoted.addMachine(MachineLifetime::owned, 4);
+  promoted.deployment.state = DeploymentState::none;
+  promoted.deployment.nTargetBase = 0;
+  for (uint32_t index = 0; index < 3; ++index) promoted.seedHealthy(durable, ApplicationLifetime::base);
+  promoted.deployment.plan.horizontalScalers.push_back(
+      StatelessAutoscaleHarness::queueWaitScaler(Scaler::Direction::upscale, ApplicationLifetime::base, 5000.));
+  suite.expect(promoted.ready && promoted.deployment.plan.config.deploymentID() == deploymentID,
+               "stateless_failover_promoted_fixture_ready");
+
+  promoted.deployment.recoverAfterReboot();
+  suite.expect(promoted.deployment.nTargetBase == 3 && promoted.deployment.statelessSurgeObservationStartMs == 10'000 &&
+                   promoted.deployment.statelessSurgeSamples.empty() == false,
+               "stateless_failover_recovery_restores_autoscaled_base");
+
+  promoted.deployment.state = DeploymentState::running;
+  promoted.feedNeutralQueueWait();
+  promoted.tick(12'000);
+  suite.expect(promoted.deployment.containers.size() == 3 && promoted.draining() == nullptr &&
+                   promoted.deployment.nTargetBase == 3,
+               "stateless_failover_keeps_grown_instances");
+
+  // The master-takeover evaluation agrees.
+  promoted.deployment.nTargetBase = 0;
+  promoted.deployment.evaluateAfterNewMaster();
+  suite.expect(promoted.deployment.nTargetBase == 3 && promoted.deployment.containers.size() == 3,
+               "stateless_failover_evaluate_after_new_master_restores_base");
+}
+
+// Item D: the minimum surge over the window is promoted into base on durable
+// capacity; base above plan.nBase is demoted only after the downscale signal
+// held for a whole window.
+static void testStatelessSurgePromotionAndDemotion(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'005);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 3);
+  Machine *spot = h.addMachine(MachineLifetime::spot, 4);
+  h.seedHealthy(durable, ApplicationLifetime::base);
+  h.addSurgeScalers();
+  h.deployment.statelessSurgePromotionWindowMs = 24'000; // 24 one-second buckets
+  suite.expect(h.ready, "stateless_promotion_fixture_ready");
+
+  const int64_t t0 = 1'000'000;
+  h.feedHighQueueWait();
+  h.tick(t0);
+  h.markScheduledHealthy();
+  h.tick(t0 + 1'000);
+  h.markScheduledHealthy();
+  suite.expect(h.deployment.nTargetSurge == 2 && h.liveOn(spot, ApplicationLifetime::surge) == 2,
+               "stateless_promotion_surge_lands_on_spot");
+
+  // Surge dips to one inside the window, then returns to two.
+  h.feedLowQueueWait();
+  h.tick(t0 + 5'000);
+  h.acknowledgeKills();
+  h.feedHighQueueWait();
+  h.tick(t0 + 6'000);
+  h.markScheduledHealthy();
+  h.feedNeutralQueueWait();
+  for (int64_t at = t0 + 7'000; at < t0 + 24'000; at += 1'000) h.tick(at);
+  suite.expect(h.deployment.nTargetBase == 1 && h.deployment.nTargetSurge == 2 && h.live(ApplicationLifetime::surge) == 2,
+               "stateless_promotion_waits_for_a_whole_window");
+
+  h.tick(t0 + 24'000);
+  suite.expect(h.deployment.nTargetBase == 2 && h.deployment.nTargetSurge == 1,
+               "stateless_promotion_promotes_the_window_minimum");
+  suite.expect(h.liveOn(durable, ApplicationLifetime::base) == 2 && h.live(ApplicationLifetime::surge) == 2 &&
+                   h.draining() == nullptr,
+               "stateless_promotion_keeps_surge_until_durable_replacement_is_healthy");
+  suite.expect(h.markScheduledHealthy() == 1 && h.deployment.nHealthyBase == 2,
+               "stateless_promotion_places_promoted_base_on_durable_capacity");
+  h.tick(t0 + 25'000);
+  suite.expect(h.acknowledgeKills() == 1 && h.live(ApplicationLifetime::surge) == 1 &&
+                   h.liveOn(spot, ApplicationLifetime::surge) == 1 && h.deployment.containers.size() == 3 &&
+                   h.deployment.nTargetBase == 2,
+               "stateless_promotion_retires_replaced_spot_surge");
+
+  // A held downscale: surge drains first; base holds for the whole window.
+  h.feedLowQueueWait();
+  h.tick(t0 + 30'000);
+  h.acknowledgeKills();
+  suite.expect(h.deployment.nTargetSurge == 0 && h.deployment.nTargetBase == 2 && h.deployment.containers.size() == 2,
+               "stateless_demotion_drains_surge_first");
+  for (int64_t at = t0 + 31'000; at < t0 + 40'000; at += 1'000) h.tick(at);
+  h.feedNeutralQueueWait();
+  h.tick(t0 + 40'000); // the signal breaks: the hold restarts
+  h.feedLowQueueWait();
+  for (int64_t at = t0 + 41'000; at < t0 + 65'000; at += 1'000) h.tick(at);
+  suite.expect(h.deployment.nTargetBase == 2 && h.deployment.containers.size() == 2 && h.draining() == nullptr,
+               "stateless_demotion_waits_for_an_unbroken_window");
+  h.tick(t0 + 65'000);
+  suite.expect(h.deployment.nTargetBase == 1 && h.deployment.nTargetSurge == 1 && h.live(ApplicationLifetime::surge) == 1 &&
+                   h.deployment.containers.size() == 2 && h.draining() == nullptr &&
+                   h.queuedTopic(NeuronTopic::changeContainerLifetime) == 1,
+               "stateless_demotion_relabels_base_above_floor_to_surge");
+  h.tick(t0 + 66'000);
+  suite.expect(h.acknowledgeKills() == 1 && h.deployment.nTargetBase == 1 && h.deployment.nTargetSurge == 0 &&
+                   h.deployment.containers.size() == 1,
+               "stateless_demotion_then_drains_the_demoted_instance");
+  h.tick(t0 + 67'000);
+  suite.expect(h.deployment.nTargetBase == 1 && h.deployment.containers.size() == 1 && h.draining() == nullptr,
+               "stateless_demotion_never_drops_below_plan_floor");
+}
+
+static void testStatelessAutoscale(TestSuite& suite)
+{
+  testStatelessAutoscaleDownscaleRetiresSurplus(suite);
+  testStatelessSurplusDrainDoesNotWrapIntoSurge(suite);
+  testStatelessAutoscaleUpscaleRequestsMachines(suite);
+  testStatelessAutoscaleStateSurvivesFailover(suite);
+  testStatelessSurgePromotionAndDemotion(suite);
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -7445,6 +8024,15 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   const char *selector = std::getenv("PRODIGY_TEST_ONLY");
+  if (selector == nullptr || std::strcmp(selector, "stateless-autoscale") == 0)
+  {
+    testStatelessAutoscale(suite);
+    if (selector != nullptr)
+    {
+      dprintf(STDOUT_FILENO, "stateless_autoscale passed=%d failed=%d\n", suite.passed, suite.failed);
+      return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+  }
   if (selector == nullptr || std::strcmp(selector, "routed-registered-wormhole-placement") == 0)
   {
     testRoutedRegisteredWormholePlacement(suite);

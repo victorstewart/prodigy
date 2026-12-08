@@ -4179,6 +4179,7 @@ public:
     masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations = statefulWorkerTopologyUpgradeRuntimeState;
     masterAuthorityRuntimeState.deferredStatefulScaleIntents = deferredStatefulScaleIntentRuntimeState;
     masterAuthorityRuntimeState.statefulInPlaceUpdates = statefulInPlaceUpdateRuntimeState;
+    masterAuthorityRuntimeState.statelessAutoscaleStates = statelessAutoscaleRuntimeState;
     masterAuthorityRuntimeState.routableResourceLeases = routableResourceLeaseRuntimeState;
     masterAuthorityRuntimeState.hasCompletedInitialMasterElection = hasCompletedInitialMasterElection;
     masterAuthorityRuntimeState.nextMintedClientTlsGeneration = nextMintedClientTlsGeneration;
@@ -4210,6 +4211,11 @@ public:
   void commitStatefulInPlaceUpdateRuntimeStateAsync(PersistenceCompletion completion) override
   {
     commitMasterAuthorityStateChangeAsync(std::move(completion));
+  }
+
+  void noteStatelessAutoscaleRuntimeStateChanged(void) override
+  {
+    noteMasterAuthorityRuntimeStateChanged();
   }
 
   void noteRoutableResourceLeaseRuntimeStateChanged(void) override
@@ -12667,6 +12673,7 @@ public:
     statefulWorkerTopologyUpgradeRuntimeState = masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations;
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
     statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
+    statelessAutoscaleRuntimeState = masterAuthorityRuntimeState.statelessAutoscaleStates;
     routableResourceLeaseRuntimeState = masterAuthorityRuntimeState.routableResourceLeases;
     appliedDNSRecordLeases.clear();
     if (masterAuthorityRuntimeState.nextPendingAddMachinesOperationID == 0)
@@ -13195,6 +13202,7 @@ public:
     statefulWorkerTopologyUpgradeRuntimeState = masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations;
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
     statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
+    statelessAutoscaleRuntimeState = masterAuthorityRuntimeState.statelessAutoscaleStates;
     routableResourceLeaseRuntimeState = masterAuthorityRuntimeState.routableResourceLeases;
     appliedDNSRecordLeases.clear();
     restoreMothershipTunnelProviderDesiredStateFromMasterAuthority();

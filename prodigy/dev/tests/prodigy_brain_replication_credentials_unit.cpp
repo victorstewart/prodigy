@@ -33913,6 +33913,220 @@ static void testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(Test
                "stateful_horizontal_cpu_growth_adds_a_shard_group");
 }
 
+static uint32_t countQueuedNeuronFrames(NeuronView& neuron, NeuronTopic topic)
+{
+  uint32_t count = 0;
+  forEachMessageInBuffer(neuron.wBuffer, [&](Message *message) {
+    if (NeuronTopic(message->topic) == topic) ++count;
+  });
+  return count;
+}
+
+// Item I: the ingress queue-wait composite drives a stateless deployment end
+// to end through the Brain. Neuron containerStatistics frames feed the
+// metric; the autoscale tick decides; nothing fits, so the Brain claims a new
+// spot machine; once that machine is healthy the instance launches on it and
+// Neuron reports it healthy. Low queue wait then drains the instance and
+// Neuron's kill acknowledgement removes it.
+static void testStatelessQueueWaitAutoscaleEndToEndThroughBrain(TestSuite& suite)
+{
+  ScopedRing ring = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {};
+  rack.uuid = 62'201;
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+  auto seedMachine = [&](Machine& machine, uint32_t index, MachineLifetime lifetime, MachineState state, uint32_t cores) -> void {
+    machine.uuid = uint128_t(0x62201000 + index);
+    machine.private4 = 0x0A0000C0 + index;
+    machine.fragment = 0x1290 + index;
+    machine.rack = &rack;
+    machine.rackUUID = rack.uuid;
+    machine.state = state;
+    machine.lifetime = lifetime;
+    machine.isBrain = false;
+    machine.hardware.inventoryComplete = true;
+    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.logicalCores = cores;
+    machine.hardware.memory.totalMB = 8192;
+    machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = cores;
+    machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 8192;
+    machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 8192;
+    machine.neuron.machine = &machine;
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = 60 + int(index);
+    machine.neuron.connected = true;
+    machine.runtimeReady = true;
+    machine.reportedFragment = machine.fragment;
+    machine.reportedDatacenterFragment = brain.brainConfig.datacenterFragment;
+    rack.machines.insert(&machine);
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+    brain.neurons.insert(&machine.neuron);
+  };
+
+  // The only healthy machine is full; a spot machine is coming up.
+  Machine durable = {};
+  Machine spot = {};
+  seedMachine(durable, 0, MachineLifetime::owned, MachineState::healthy, 1);
+  seedMachine(spot, 1, MachineLifetime::spot, MachineState::deploying, 4);
+
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(62'201, 1);
+  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.stateless.nBase = 1;
+  deployment.plan.stateless.maxPerMachineRatio = 1.0f;
+  deployment.plan.stateless.maxPerRackRatio = 1.0f;
+  deployment.plan.canaryCount = 0;
+  HorizontalScaler up = {};
+  up.name.assign(ProdigyMetrics::runtimeIngressQueueWaitCompositeName);
+  up.percentile = 99.0;
+  up.lookbackSeconds = 60;
+  up.threshold = 5000.0;
+  up.direction = Scaler::Direction::upscale;
+  up.lifetime = ApplicationLifetime::surge;
+  HorizontalScaler down = up;
+  down.threshold = 100.0;
+  down.direction = Scaler::Direction::downscale;
+  deployment.plan.horizontalScalers.push_back(up);
+  deployment.plan.horizontalScalers.push_back(down);
+  deployment.state = DeploymentState::running;
+  deployment.nTargetBase = 1;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+
+  ContainerView *base = new ContainerView();
+  base->uuid = uint128_t(0x62201100);
+  base->deploymentID = deployment.plan.config.deploymentID();
+  base->applicationID = deployment.plan.config.applicationID;
+  base->machine = &durable;
+  base->lifetime = ApplicationLifetime::base;
+  base->state = ContainerState::healthy;
+  base->runtimeReady = true;
+  deployment.containers.insert(base);
+  deployment.countPerMachine[&durable] += 1;
+  deployment.countPerRack[&rack] += 1;
+  deployment.nDeployedBase = 1;
+  deployment.nHealthyBase = 1;
+  brain.containers.insert_or_assign(base->uuid, base);
+  durable.upsertContainerIndexEntry(base->deploymentID, base);
+  prodigyDebitMachineScalarResources(&durable, deployment.plan.config, 1);
+
+  // The Neuron's ingress histogram: every sample in one fine bucket.
+  auto feedQueueWait = [&](uint32_t bucket) -> void {
+    brain.metrics.clear();
+    String metricName = {};
+    metricName.assign("runtime.ingress.queue_wait_us.fine.bucket."_ctv);
+    std::string index = std::to_string(bucket);
+    metricName.append(index.data(), index.size());
+    String buffer = {};
+    Message *frame = buildNeuronMessage(buffer, NeuronTopic::containerStatistics,
+                                        deployment.plan.config.deploymentID(), base->uuid,
+                                        int64_t(Time::now<TimeResolution::ms>()),
+                                        ProdigyMetrics::metricKeyForName(metricName), uint64_t(100));
+    brain.neuronHandler(&durable.neuron, frame);
+  };
+  auto tick = [&](void) -> void {
+    TimeoutPacket autoscale = {};
+    autoscale.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+    deployment.dispatchTimeout(&autoscale);
+  };
+  auto surgeOn = [&](Machine& machine) -> ContainerView * {
+    for (ContainerView *container : deployment.containers)
+    {
+      if (container != nullptr && container->lifetime == ApplicationLifetime::surge && container->machine == &machine)
+      {
+        return container;
+      }
+    }
+    return nullptr;
+  };
+
+  // ~16ms p99 queue wait: scale up. Nothing fits, so the Brain claims the
+  // spot machine for the new surge instance.
+  feedQueueWait(14);
+  Vector<ProdigyMetricSample> fedSamples = {};
+  brain.metrics.exportSamples(fedSamples);
+  suite.expect(fedSamples.size() == 1, "stateless_e2e_neuron_queue_wait_reaches_brain_metrics");
+  tick();
+  suite.expect(deployment.nTargetSurge == 1 && spot.claims.size() == 1 && spot.claims[0].nFit == 1 &&
+                   deployment.containers.size() == 1 && deployment.statelessAutoscaleSpinOutstanding,
+               "stateless_e2e_upscale_claims_new_machine");
+
+  // The machine comes up; the claim resumes the scheduler on it and the
+  // instance launches there.
+  brain.handleMachineStateChange(&spot, MachineState::healthy);
+  ContainerView *surge = surgeOn(spot);
+  suite.expect(surge != nullptr && surge->state == ContainerState::scheduled &&
+                   countQueuedNeuronFrames(spot.neuron, NeuronTopic::spinContainer) == 1 &&
+                   deployment.statelessAutoscaleSpinOutstanding == false,
+               "stateless_e2e_instance_launches_on_new_machine");
+
+  const uint128_t surgeUUID = surge ? surge->uuid : 0;
+  String readyBuffer = {};
+  String healthyBuffer = {};
+  brain.neuronHandler(&spot.neuron, buildNeuronMessage(readyBuffer, NeuronTopic::containerRuntimeReady, surgeUUID));
+  brain.neuronHandler(&spot.neuron, buildNeuronMessage(healthyBuffer, NeuronTopic::containerHealthy, surgeUUID));
+  suite.expect(surge != nullptr && surge->state == ContainerState::healthy && deployment.nHealthySurge == 1 &&
+                   deployment.containers.size() == 2,
+               "stateless_e2e_new_instance_becomes_healthy");
+
+  // 3us p99 queue wait: scale down. The surge instance drains: it leaves
+  // service, Neuron is told to stop it, and the kill acknowledgement retires it.
+  feedQueueWait(2);
+  tick();
+  suite.expect(deployment.nTargetSurge == 0 && brain.containers.contains(surgeUUID) &&
+                   surge != nullptr && surge->state == ContainerState::destroying &&
+                   countQueuedNeuronFrames(spot.neuron, NeuronTopic::killContainer) == 1 &&
+                   deployment.containers.size() == 1,
+               "stateless_e2e_downscale_drains_the_surge_instance");
+  String killBuffer = {};
+  brain.neuronHandler(&spot.neuron, buildNeuronMessage(killBuffer, NeuronTopic::killContainer, surgeUUID));
+  suite.expect(brain.containers.contains(surgeUUID) == false && deployment.waitingOnContainers.empty() &&
+                   deployment.containers.size() == 1 && deployment.nDeployed() == 1 &&
+                   deployment.containers.contains(base),
+               "stateless_e2e_kill_ack_removes_the_instance");
+
+  tick();
+  suite.expect(deployment.containers.size() == 1 && countQueuedNeuronFrames(spot.neuron, NeuronTopic::spinContainer) == 1 &&
+                   countQueuedNeuronFrames(durable.neuron, NeuronTopic::spinContainer) == 0,
+               "stateless_e2e_low_load_is_stable_at_base");
+
+  Vector<ContainerView *> remaining = {};
+  for (ContainerView *container : deployment.containers) remaining.push_back(container);
+  deployment.waitingOnContainers.clear();
+  deployment.toSchedule.clear();
+  for (ContainerView *container : remaining)
+  {
+    deployment.containers.erase(container);
+    if (container->machine) container->machine->removeContainerIndexEntry(container->deploymentID, container);
+    brain.containers.erase(container->uuid);
+    if (brain.mesh)
+    {
+      brain.mesh->stopAllSubscriptions(container);
+      brain.mesh->stopAllAdvertisments(container);
+    }
+    delete container;
+  }
+  spot.claims.clear();
+  brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  for (Machine *machine : {&durable, &spot})
+  {
+    brain.neurons.erase(&machine->neuron);
+    brain.machinesByUUID.erase(machine->uuid);
+    brain.machines.erase(machine);
+    rack.machines.erase(machine);
+  }
+  brain.racks.erase(rack.uuid);
+  thisBrain = previousBrain;
+}
+
 static void testBrainReplicatedMetricAppendCannotAuthorizeStatefulTopologyCutover(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -45516,6 +45730,13 @@ int main(void)
     std::printf("INITIAL_BOOTSTRAP_BARRIER_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "stateless-autoscale") == 0)
+  {
+    TestSuite suite;
+    testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
+    std::printf("STATELESS_AUTOSCALE_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "neuron-runtime-metrics") == 0)
   {
     TestSuite suite;
@@ -45524,6 +45745,7 @@ int main(void)
     testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
     testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
     testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(suite);
+    testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
     std::printf("NEURON_RUNTIME_METRICS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -46815,6 +47037,7 @@ int main(void)
   testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
   testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
   testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(suite);
+  testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
   testBrainReplicatedMetricAppendCannotAuthorizeStatefulTopologyCutover(suite);
   testBrainNeuronHandlerHandlesRestartingContainerFailure(suite);
   testBrainNeuronHandlerRestartingStatefulMasterKeepsClientServiceSticky(suite);

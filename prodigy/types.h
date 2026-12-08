@@ -5273,6 +5273,113 @@ static inline bool prodigyEraseStatefulInPlaceUpdateOperation(Vector<ProdigyStat
   return false;
 }
 
+// One bucket of the stateless surge-promotion window: the minimum surge
+// target observed by any autoscale tick inside [bucketStartMs, +width).
+class ProdigyStatelessAutoscaleSurgeSample {
+public:
+
+  int64_t bucketStartMs = 0;
+  uint32_t minimumSurge = 0;
+
+  bool operator==(const ProdigyStatelessAutoscaleSurgeSample& other) const
+  {
+    return bucketStartMs == other.bucketStartMs && minimumSurge == other.minimumSurge;
+  }
+
+  bool operator!=(const ProdigyStatelessAutoscaleSurgeSample& other) const
+  {
+    return (*this == other) == false;
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyStatelessAutoscaleSurgeSample& sample)
+{
+  serializer.value8b(sample.bucketStartMs);
+  serializer.value4b(sample.minimumSurge);
+}
+
+// The window is divided into this many buckets; one extra bucket may be
+// partially outside the window while the current one fills.
+constexpr inline uint32_t ProdigyStatelessAutoscaleSurgeBuckets = 24;
+constexpr inline uint32_t ProdigyStatelessAutoscaleMaximumSurgeSamples = ProdigyStatelessAutoscaleSurgeBuckets + 1;
+constexpr inline uint32_t ProdigyStatelessAutoscaleMaximumStates = 4096;
+
+// Durable autoscale state of one stateless deployment: its autoscaled base
+// and surge targets, and the surge-to-base promotion / base demotion clocks.
+// A promoted Brain restores it so failover keeps grown capacity.
+class ProdigyStatelessAutoscaleState {
+public:
+
+  uint64_t deploymentID = 0;
+  uint16_t applicationID = 0;
+  uint32_t targetBase = 0;
+  uint32_t targetSurge = 0;
+  // Start of the current promotion observation; promotion needs a full window.
+  int64_t observationStartMs = 0;
+  // Start of the current uninterrupted downscale signal; zero when not held.
+  int64_t downscaleSinceMs = 0;
+  Vector<ProdigyStatelessAutoscaleSurgeSample> surgeSamples;
+
+  bool operator==(const ProdigyStatelessAutoscaleState& other) const
+  {
+    if (deploymentID != other.deploymentID || applicationID != other.applicationID ||
+        targetBase != other.targetBase || targetSurge != other.targetSurge ||
+        observationStartMs != other.observationStartMs || downscaleSinceMs != other.downscaleSinceMs ||
+        surgeSamples.size() != other.surgeSamples.size())
+    {
+      return false;
+    }
+    for (uint32_t index = 0; index < surgeSamples.size(); ++index)
+    {
+      if (surgeSamples[index] != other.surgeSamples[index]) return false;
+    }
+    return true;
+  }
+
+  bool operator!=(const ProdigyStatelessAutoscaleState& other) const
+  {
+    return (*this == other) == false;
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyStatelessAutoscaleState& state)
+{
+  serializer.value8b(state.deploymentID);
+  serializer.value2b(state.applicationID);
+  serializer.value4b(state.targetBase);
+  serializer.value4b(state.targetSurge);
+  serializer.value8b(state.observationStartMs);
+  serializer.value8b(state.downscaleSinceMs);
+  serializer.container(state.surgeSamples, ProdigyStatelessAutoscaleMaximumSurgeSamples,
+      [](auto& nested, ProdigyStatelessAutoscaleSurgeSample& sample) { nested.object(sample); });
+}
+
+// Canonical form: one record per deployment in ascending deployment order,
+// each with strictly ascending sample buckets.
+static inline bool prodigyStatelessAutoscaleStatesValid(const Vector<ProdigyStatelessAutoscaleState>& states)
+{
+  if (states.size() > ProdigyStatelessAutoscaleMaximumStates) return false;
+  for (uint32_t index = 0; index < states.size(); ++index)
+  {
+    const ProdigyStatelessAutoscaleState& state = states[index];
+    if (state.deploymentID == 0 || state.applicationID == 0 ||
+        (index > 0 && states[index - 1].deploymentID >= state.deploymentID) ||
+        state.surgeSamples.size() > ProdigyStatelessAutoscaleMaximumSurgeSamples ||
+        state.observationStartMs < 0 || state.downscaleSinceMs < 0)
+    {
+      return false;
+    }
+    for (uint32_t sample = 1; sample < state.surgeSamples.size(); ++sample)
+    {
+      if (state.surgeSamples[sample - 1].bucketStartMs >= state.surgeSamples[sample].bucketStartMs) return false;
+    }
+  }
+  return true;
+}
+
+
 class StatelessDeploymentPlan {
 public:
 
@@ -10309,6 +10416,8 @@ public:
   Vector<ProdigyDeferredStatefulScaleIntent> deferredStatefulScaleIntents;
   // Version-31 tail: in-flight same-container updates, canonical by member.
   Vector<ProdigyStatefulInPlaceUpdateOperation> statefulInPlaceUpdates;
+  // Version-32 tail: autoscaled stateless targets and promotion clocks.
+  Vector<ProdigyStatelessAutoscaleState> statelessAutoscaleStates;
   Vector<ProdigyMaterializedStatefulRecoveryOperation> materializedStatefulRecoveryOperations;
   Vector<ProdigyMaterializedStatefulRecoveryRetry> materializedStatefulRecoveryRetries;
   // Immutable proof sidecars for the retained-deployment mode of the existing
@@ -10347,6 +10456,7 @@ public:
     if (generation != other.generation || hasCompletedInitialMasterElection != other.hasCompletedInitialMasterElection || transportTLSAuthority != other.transportTLSAuthority || nextMintedClientTlsGeneration != other.nextMintedClientTlsGeneration || nextTlsResumptionGeneration != other.nextTlsResumptionGeneration || nextPendingAddMachinesOperationID != other.nextPendingAddMachinesOperationID || nextPendingElasticAddressOperationID != other.nextPendingElasticAddressOperationID || nextDNSIntentRevision != other.nextDNSIntentRevision || tlsResumptionSnapshotsByWormhole.size() != other.tlsResumptionSnapshotsByWormhole.size() || pendingAddMachinesOperations.size() != other.pendingAddMachinesOperations.size() || pendingAddMachinesProvisioningIntents.size() != other.pendingAddMachinesProvisioningIntents.size() || pendingAutonomousProvisioningOperations.size() != other.pendingAutonomousProvisioningOperations.size() || pendingElasticAddressAssignments.size() != other.pendingElasticAddressAssignments.size() || pendingElasticAddressReleases.size() != other.pendingElasticAddressReleases.size() || localTopologySiblingReplayMarkers.size() != other.localTopologySiblingReplayMarkers.size() || statefulWorkerTopologyUpgradeOperations.size() != other.statefulWorkerTopologyUpgradeOperations.size() || statefulServingAuthorities.size() != other.statefulServingAuthorities.size() || deferredStatefulScaleIntents.size() != other.deferredStatefulScaleIntents.size() || materializedStatefulRecoveryOperations.size() != other.materializedStatefulRecoveryOperations.size() || materializedStatefulRecoveryRetries.size() != other.materializedStatefulRecoveryRetries.size() || retainedStatefulRearmProofs.size() != other.retainedStatefulRearmProofs.size() || apiCredentialExpiryNotices.size() != other.apiCredentialExpiryNotices.size() || machineSchemas.size() != other.machineSchemas.size() || routableResourceLeases.size() != other.routableResourceLeases.size() || publicTlsCertificates.size() != other.publicTlsCertificates.size() || privateTlsVaultLifecycles.size() != other.privateTlsVaultLifecycles.size() || taskExecutions.size() != other.taskExecutions.size() || mothershipTunnelProviderDesiredState != other.mothershipTunnelProviderDesiredState || updateSelf != other.updateSelf || updateSelfFollowerConcurrency != other.updateSelfFollowerConcurrency || updateSelfFollowerTransitionIssuedPeerKeys != other.updateSelfFollowerTransitionIssuedPeerKeys || updateSelfFollowerReadyPeerKeys != other.updateSelfFollowerReadyPeerKeys ||
         prodigyDeploymentPlacementPoliciesEqual(deploymentPlacementPolicies, other.deploymentPlacementPolicies) == false ||
         machineFragmentAssignments != other.machineFragmentAssignments ||
+        statelessAutoscaleStates.size() != other.statelessAutoscaleStates.size() ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
@@ -10423,6 +10533,10 @@ public:
     if (statefulLocalTopologyHandoffs != other.statefulLocalTopologyHandoffs) return false;
     if (localTopologySiblingReplayMarkers != other.localTopologySiblingReplayMarkers) return false;
     if (statefulInPlaceUpdates != other.statefulInPlaceUpdates) return false;
+    for (uint32_t index = 0; index < statelessAutoscaleStates.size(); ++index)
+    {
+      if (statelessAutoscaleStates[index] != other.statelessAutoscaleStates[index]) return false;
+    }
     for (uint32_t index = 0; index < statefulServingAuthorities.size(); ++index)
     {
       if (statefulServingAuthorities[index] != other.statefulServingAuthorities[index]) return false;
@@ -11555,9 +11669,16 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // updates. It is written only while one is in flight, which a Brain admits
   // only once every connected Neuron runs this Prodigy, so every other record
   // stays v30.
-  constexpr uint64_t explicitVersion = 31;
+  //
+  // Version 32 is cumulative through v31 and appends the stateless autoscale
+  // states (autoscaled base/surge targets and surge-promotion clocks) as the
+  // final slot. A writer emits v32 only when that slot is non-empty, so a
+  // record without stateless autoscale state keeps its v30/v31 bytes. A
+  // pre-v32 binary cannot read v32 and fails closed.
+  constexpr uint64_t explicitVersion = 32;
   constexpr uint64_t singleClusterVersion = 30;
   constexpr uint64_t statefulInPlaceUpdateVersion = 31;
+  constexpr uint64_t statelessAutoscaleVersion = 32;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -11590,6 +11711,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasLocalTopologySiblingReplayMarkers = false;
   bool hasWorkerBundleTransition = false;
   bool hasWorkerBundleCommitProof = false;
+  bool hasStatelessAutoscaleStates = false;
   bool hasStatefulInPlaceUpdates = false;
 
   // Slot presence for every explicit version >= 8 (and the reader's view of
@@ -11626,6 +11748,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     hasWorkerBundleTransition = layoutVersion >= 28;
     hasWorkerBundleCommitProof = layoutVersion >= 29;
     hasStatefulInPlaceUpdates = layoutVersion >= statefulInPlaceUpdateVersion;
+    hasStatelessAutoscaleStates = layoutVersion >= statelessAutoscaleVersion;
   };
 
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
@@ -11661,6 +11784,11 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
     {
       version = legacyWriteVersion;
+      applyVersionLayout(version);
+    }
+    else if (!state.statelessAutoscaleStates.empty())
+    {
+      version = statelessAutoscaleVersion;
       applyVersionLayout(version);
     }
     else if (!state.statefulInPlaceUpdates.empty())
@@ -12015,6 +12143,25 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     state.statefulInPlaceUpdates.clear();
+  }
+  if (hasStatelessAutoscaleStates)
+  {
+    serializer.container(state.statelessAutoscaleStates, ProdigyStatelessAutoscaleMaximumStates,
+        [](auto& nested, ProdigyStatelessAutoscaleState& autoscale) { nested.object(autoscale); });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    {
+      // A v32 record exists only to carry this slot.
+      if (state.statelessAutoscaleStates.empty() ||
+          !prodigyStatelessAutoscaleStatesValid(state.statelessAutoscaleStates))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+    }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    state.statelessAutoscaleStates.clear();
   }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
