@@ -82,7 +82,10 @@ cleanup()
 }
 trap cleanup EXIT
 
-application_id=6 # MeshRegistry::Nametag::applicationID
+# A harness-only application.  Production MeshRegistry IDs carry their own
+# admission contracts (App6 is Nametag), which these fixtures do not model.
+application_id="$(prodigy_dev_harness_application_id)"
+application_name="$(prodigy_dev_harness_application_name "${application_id}")"
 ping_port=19090
 
 build_case_artifacts_once()
@@ -399,7 +402,7 @@ run_case()
       --post-fault-window="${post_fault_window_s}" \
       --deploy-plan-json="${case_plan_json}" \
       --deploy-container-zstd="${case_container_blob}" \
-      --deploy-report-application="Nametag" \
+      --deploy-report-application="${application_name}" \
       --deploy-report-min-healthy=1 \
       --deploy-report-max-target-min="${min_target}" \
       --deploy-ping-port="${ping_port}" \

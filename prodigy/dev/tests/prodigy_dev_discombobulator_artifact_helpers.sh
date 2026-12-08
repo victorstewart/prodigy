@@ -142,6 +142,47 @@ prodigy_dev_run_discombobulator_build()
    fi
 }
 
+# Harness fixtures deploy generic test workloads. Application IDs 1-10 are
+# production MeshRegistry applications whose plans pass production admission
+# contracts (Nametag, app 6, is one), so a fixture takes a harness ID and the
+# HarnessApp.<id> name the netns harness reserves for it.
+PRODIGY_DEV_HARNESS_APPLICATION_ID_BASE=40
+
+# Usage: prodigy_dev_harness_application_id [offset]
+prodigy_dev_harness_application_id()
+{
+   echo $(( PRODIGY_DEV_HARNESS_APPLICATION_ID_BASE + ${1:-0} ))
+}
+
+# Usage: prodigy_dev_harness_application_name <application-id>
+prodigy_dev_harness_application_name()
+{
+   echo "HarnessApp.$1"
+}
+
+# Usage: prodigy_dev_reserve_harness_application <mothership-db> <mothership-bin> <cluster> <application-id> <log>
+# A script that deploys directly through Mothership, rather than through the
+# netns harness, reserves its harness ID under that HarnessApp name first;
+# admission rejects an unreserved ID ("applicationID not reserved").
+prodigy_dev_reserve_harness_application()
+{
+   local db="$1" bin="$2" cluster="$3" application_id="$4" log="$5"
+   local request attempt
+   request="$(printf '{"applicationName":"%s","requestedApplicationID":%s}' \
+      "$(prodigy_dev_harness_application_name "${application_id}")" "${application_id}")"
+   for attempt in 1 2 3 4 5 6 7 8
+   do
+      if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${db}" "${bin}" reserveApplicationID "${cluster}" "${request}" >"${log}" 2>&1 &&
+         grep -q 'reserveApplicationID success=1' "${log}" &&
+         grep -Eq "appID=${application_id}([^0-9]|\$)" "${log}"
+      then
+         return 0
+      fi
+      sleep 0.2
+   done
+   return 1
+}
+
 # Mothership derives and owns every test-cluster workspace from the cluster
 # UUID.  Harnesses never choose, create, or clean it; they read the path back
 # from Mothership's createCluster report and treat it as read-only evidence.

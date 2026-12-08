@@ -79,7 +79,8 @@ cleanup()
 trap cleanup EXIT
 
 # Use a named registry application so mothership applicationReport can resolve it.
-application_id=6 # MeshRegistry::Nametag::applicationID
+application_id="$(prodigy_dev_harness_application_id)"
+application_name="$(prodigy_dev_harness_application_name "${application_id}")"
 version_id=$(( ($(date +%s%N) & 281474976710655) ))
 if [[ "${version_id}" -le 0 ]]
 then
@@ -257,7 +258,7 @@ do
    if [[ "${enable_report_checks}" == "1" ]]
    then
       harness_args+=(
-         "--deploy-report-application=Nametag"
+         "--deploy-report-application=${application_name}"
          "--deploy-report-attempts=${report_attempts}"
          "--deploy-report-max-target-min=2"
       )

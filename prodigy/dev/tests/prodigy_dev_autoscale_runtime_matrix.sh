@@ -78,7 +78,10 @@ cleanup()
 trap cleanup EXIT
 
 metric_name="pingpong.requests"
-application_id=6 # MeshRegistry::Nametag::applicationID
+# A harness-only application.  Production MeshRegistry IDs carry their own
+# admission contracts (App6 is Nametag), which these fixtures do not model.
+application_id="$(prodigy_dev_harness_application_id)"
+application_name="$(prodigy_dev_harness_application_name "${application_id}")"
 ping_port=19090
 total_cases=0
 failed_cases=0
@@ -333,7 +336,7 @@ run_case "horizontal_downscale_stateless" \
    --mothership-autoscale-interval-seconds=8 \
    --deploy-plan-json="${case_plan_json}" \
    --deploy-container-zstd="${case_container_blob}" \
-   --deploy-report-application="Nametag" \
+   --deploy-report-application="${application_name}" \
    --deploy-report-version-id="${case_version_id}" \
    --deploy-report-min-healthy=1 \
    --deploy-report-max-healthy-min=2 \
@@ -352,7 +355,7 @@ run_case "horizontal_upscale_stateless" \
    --mothership-autoscale-interval-seconds=3 \
    --deploy-plan-json="${case_plan_json}" \
    --deploy-container-zstd="${case_container_blob}" \
-   --deploy-report-application="Nametag" \
+   --deploy-report-application="${application_name}" \
    --deploy-report-version-id="${case_version_id}" \
    --deploy-report-min-healthy=1 \
    --deploy-report-max-target-min=2 \
@@ -371,7 +374,7 @@ run_case "vertical_upscale_floor_cpu_stateless" \
    --mothership-autoscale-interval-seconds=3 \
    --deploy-plan-json="${case_plan_json}" \
    --deploy-container-zstd="${case_container_blob}" \
-   --deploy-report-application="Nametag" \
+   --deploy-report-application="${application_name}" \
    --deploy-report-version-id="${case_version_id}" \
    --deploy-report-version-min=1 \
    --deploy-report-min-healthy=1 \
@@ -394,7 +397,7 @@ run_case "vertical_upscale_floor_memory_stateless" \
    --mothership-autoscale-interval-seconds=3 \
    --deploy-plan-json="${case_plan_json}" \
    --deploy-container-zstd="${case_container_blob}" \
-   --deploy-report-application="Nametag" \
+   --deploy-report-application="${application_name}" \
    --deploy-report-version-id="${case_version_id}" \
    --deploy-report-version-min=1 \
    --deploy-report-min-healthy=1 \
@@ -417,7 +420,7 @@ run_case "vertical_repeated_upscale_cpu_stateless" \
    --mothership-autoscale-interval-seconds=3 \
    --deploy-plan-json="${case_plan_json}" \
    --deploy-container-zstd="${case_container_blob}" \
-   --deploy-report-application="Nametag" \
+   --deploy-report-application="${application_name}" \
    --deploy-report-version-id="${case_version_id}" \
    --deploy-report-version-min=1 \
    --deploy-report-attempts="${repeated_case_report_attempts}" \
@@ -441,7 +444,7 @@ run_case "vertical_constrained_headroom_cpu_stateless" \
    --mothership-autoscale-interval-seconds=3 \
    --deploy-plan-json="${case_plan_json}" \
    --deploy-container-zstd="${case_container_blob}" \
-   --deploy-report-application="Nametag" \
+   --deploy-report-application="${application_name}" \
    --deploy-report-version-id="${case_version_id}" \
    --deploy-report-version-min=1 \
    --deploy-report-min-healthy=1 \

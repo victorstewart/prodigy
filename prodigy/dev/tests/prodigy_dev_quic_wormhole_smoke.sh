@@ -89,7 +89,8 @@ cleanup()
 trap cleanup EXIT
 
 
-application_id=6
+application_id="$(prodigy_dev_harness_application_id)"
+application_name="$(prodigy_dev_harness_application_name "${application_id}")"
 external_quic_port=443
 container_quic_port=18443
 version_id=$(( ($(date +%s%N) & 281474976710655) ))
@@ -270,6 +271,15 @@ cat > "${plan_json}" <<EOF
 }
 EOF
 
+reserve_log="${tmpdir}/reserve-application.log"
+if ! prodigy_dev_reserve_harness_application "${mothership_db_path}" "${MOTHERSHIP_BIN}" "${cluster_name}" "${application_id}" "${reserve_log}"
+then
+   archive_workspace=1
+   echo "FAIL: harness application ID reservation failed"
+   sed -n '1,160p' "${reserve_log}" || true
+   exit 1
+fi
+
 if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
    "${MOTHERSHIP_BIN}" deploy "${cluster_name}" "$(cat "${plan_json}")" "${container_blob}" \
    >"${deploy_log}" 2>&1
@@ -284,7 +294,7 @@ healthy=0
 for _ in $(seq 1 120)
 do
    if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-      "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" Nametag \
+      "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" "${application_name}" \
       >"${application_log}" 2>&1
    then
       if rg -q '^[[:space:]]*nHealthy:[[:space:]]*1$' "${application_log}"
@@ -329,7 +339,7 @@ PY
       fi
 
       container_pid="$(
-         rg -o 'spinContainer start ok deploymentID=[0-9]+ appID=6 .* pid=[0-9]+' "${stdout_log}" 2>/dev/null \
+         rg -o "spinContainer start ok deploymentID=[0-9]+ appID=${application_id} .* pid=[0-9]+" "${stdout_log}" 2>/dev/null \
             | tail -n 1 \
             | sed -E 's/.* pid=([0-9]+).*/\1/'
       )"

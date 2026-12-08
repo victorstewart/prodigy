@@ -81,8 +81,10 @@ trap cleanup EXIT
 
 # The default payload qualifies controller scheduling. Supplying the native
 # Cold binary runs the same load/hold/fault assertions through the HSE path.
-topology_application=Nametag
-topology_application_id=6
+# The default payload is a harness-only application; production MeshRegistry
+# IDs carry their own admission contracts (App6 is Nametag).
+topology_application_id="$(prodigy_dev_harness_application_id)"
+topology_application="$(prodigy_dev_harness_application_name "${topology_application_id}")"
 topology_metric=pingpong.requests
 native_cold=${PRODIGY_DEV_TOPOLOGY_COLD_BIN:-}
 native_harness_options=()
@@ -91,7 +93,7 @@ if [[ -n "$native_cold" ]]; then
    source "$NAMETAG_ROOT/infrastructure/prodigy/dev/tests/discombobulator_container_packaging.sh"
    discombobulator_prepare "$tmpdir"
    topology_application=Cold
-   topology_application_id=4
+   topology_application_id=4 # production Cold: the native binary carries its admission contract
    topology_metric=kv.battery.shardPressure
    native_harness_options+=(--internal-transport-profile=aegis-x25519-v1 --require-brain-log-substring="nativeSiblingReplay=1")
 fi

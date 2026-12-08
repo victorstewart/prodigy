@@ -108,7 +108,8 @@ cleanup()
 trap cleanup EXIT
 
 
-application_id=6
+application_id="$(prodigy_dev_harness_application_id)"
+application_name="$(prodigy_dev_harness_application_name "${application_id}")"
 version_id=$(( ($(date +%s%N) & 281474976710655) ))
 if [[ "${version_id}" -le 0 ]]
 then
@@ -347,6 +348,15 @@ with open(log_path, "w", encoding="utf-8") as log:
 PY
 responder_pid=$!
 
+reserve_log="${tmpdir}/reserve-application.log"
+if ! prodigy_dev_reserve_harness_application "${mothership_db_path}" "${MOTHERSHIP_BIN}" "${cluster_name}" "${application_id}" "${reserve_log}"
+then
+   archive_workspace=1
+   echo "FAIL: harness application ID reservation failed"
+   sed -n '1,160p' "${reserve_log}" || true
+   exit 1
+fi
+
 deployed=0
 for _ in $(seq 1 120)
 do
@@ -387,7 +397,7 @@ healthy=0
 for _ in $(seq 1 120)
 do
    if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-      "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" Nametag \
+      "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" "${application_name}" \
       >"${application_log}" 2>&1
    then
       if rg -q '^[[:space:]]*nHealthy:[[:space:]]*1$' "${application_log}"

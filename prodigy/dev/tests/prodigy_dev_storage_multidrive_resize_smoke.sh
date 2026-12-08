@@ -125,7 +125,7 @@ cleanup()
       env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
          timeout 15s "${MOTHERSHIP_BIN}" clusterReport "${cluster_name}" >"${tmpdir}/precleanup-cluster.log" 2>&1
       env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-         timeout 15s "${MOTHERSHIP_BIN}" containerLogs "${cluster_name}" Nametag 65536 >"${tmpdir}/precleanup-containers.log" 2>&1
+         timeout 15s "${MOTHERSHIP_BIN}" containerLogs "${cluster_name}" "${application_name}" 65536 >"${tmpdir}/precleanup-containers.log" 2>&1
       local runtime_logs=() index relative
       for index in $(seq 1 "${machine_count}")
       do
@@ -306,7 +306,8 @@ BASH_FOLLOWER_BPF_DIAGNOSTICS
 trap cleanup EXIT
 
 
-application_id=6
+application_id="$(prodigy_dev_harness_application_id)"
+application_name="$(prodigy_dev_harness_application_name "${application_id}")"
 version_id=$(( ($(date +%s%N) & 281474976710655) ))
 if [[ "${version_id}" -le 0 ]]
 then
@@ -743,6 +744,15 @@ EOF_TRAFFIC_EXECUTE
 EOF
 fi
 
+reserve_log="${tmpdir}/reserve-application.log"
+if ! prodigy_dev_reserve_harness_application "${mothership_db_path}" "${MOTHERSHIP_BIN}" "${cluster_name}" "${application_id}" "${reserve_log}"
+then
+   archive_workspace=1
+   echo "FAIL: harness application ID reservation failed"
+   sed -n '1,160p' "${reserve_log}" || true
+   exit 1
+fi
+
 if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
    "${MOTHERSHIP_BIN}" deploy "${cluster_name}" "$(cat "${plan_json}")" "${container_blob}" \
    >"${deploy_log}" 2>&1
@@ -824,7 +834,7 @@ PY
 for _ in $(seq 1 120)
 do
    if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-      "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" Nametag \
+      "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" "${application_name}" \
       >"${application_log}" 2>&1
    then
       if report_version_ready "${application_log}" "${version_id}" "${expected_healthy}" "${initial_healthy}" "${initial_state}"
@@ -1013,7 +1023,7 @@ PY
       for _ in $(seq 1 120)
       do
          if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-            timeout 8s "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" Nametag >"${tmpdir}/recovery-admission-report.log" 2>&1 &&
+            timeout 8s "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" "${application_name}" >"${tmpdir}/recovery-admission-report.log" 2>&1 &&
             report_version_ready "${tmpdir}/recovery-admission-report.log" "${version_id}" 3 "${initial_healthy}" "${active_state}" &&
             report_version_ready "${tmpdir}/recovery-admission-report.log" "$((version_id + 1))" 0 0 waitingToDeploy
          then
@@ -1023,10 +1033,10 @@ PY
          sleep 0.5
       done
       [[ "${queued}" == 1 ]] || { echo "FAIL: exact retained 3/${initial_healthy} predecessor and empty waiting successor not observed" >&2; exit 1; }
-      python3 - "${version_id}" "${tmpdir}/verify.container.zst" "${tmpdir}/recovery-request.json" <<'PY_RECOVERY_REQUEST'
+      python3 - "${version_id}" "${tmpdir}/verify.container.zst" "${tmpdir}/recovery-request.json" "${application_name}" "${application_id}" <<'PY_RECOVERY_REQUEST'
 import hashlib, json, pathlib, sys, uuid
-version, blob, output = sys.argv[1:]
-request = dict(applicationName='Nametag', applicationID=6, activeVersionID=int(version),
+version, blob, output, application_name, application_id = sys.argv[1:]
+request = dict(applicationName=application_name, applicationID=int(application_id), activeVersionID=int(version),
                successorVersionID=int(version) + 1, operationID=str(uuid.uuid4()),
                successorBlobSHA256=hashlib.sha256(pathlib.Path(blob).read_bytes()).hexdigest())
 pathlib.Path(output).write_text(json.dumps(request) + '\n')
@@ -1072,7 +1082,7 @@ PY_HANDOFF_WAIT
    do
       attempt=$((attempt + 1))
       if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-         timeout 8s "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" Nametag >"${tmpdir}/verify-report.log" 2>&1 &&
+         timeout 8s "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" "${application_name}" >"${tmpdir}/verify-report.log" 2>&1 &&
          report_version_ready "${tmpdir}/verify-report.log" "$((version_id + 1))" 3
       then
          healthy=1
@@ -1380,7 +1390,7 @@ PY_FOLLOWER_FAULT_RECEIPT
          env PRODIGY_MOTHERSHIP_SOCKET="${follower_pause_control_socket}" \
             timeout 8s "${MOTHERSHIP_BIN}" clusterReport local >"${tmpdir}/follower-pause-cluster.log" 2>&1
          env PRODIGY_MOTHERSHIP_SOCKET="${follower_pause_control_socket}" \
-            timeout 8s "${MOTHERSHIP_BIN}" applicationReport local Nametag >"${tmpdir}/follower-pause-application.log" 2>&1
+            timeout 8s "${MOTHERSHIP_BIN}" applicationReport local "${application_name}" >"${tmpdir}/follower-pause-application.log" 2>&1
          observe_follower_fault_pause >"${tmpdir}/follower-fault-pause.log" 2>&1 || {
             echo "FAIL: coordinator fault pause changed a retained application or unselected Brain owner" >&2
             cat "${tmpdir}/follower-fault-pause.log" >&2 || true
@@ -1469,7 +1479,7 @@ PY_FOLLOWER_FINAL
          if env PRODIGY_MOTHERSHIP_SOCKET="${follower_control_socket}" \
                timeout 15s "${MOTHERSHIP_BIN}" clusterReport local >"${tmpdir}/follower-after-cluster.log" 2>&1 &&
             env PRODIGY_MOTHERSHIP_SOCKET="${follower_control_socket}" \
-               timeout 8s "${MOTHERSHIP_BIN}" applicationReport local Nametag >"${tmpdir}/follower-after-application.log" 2>&1 &&
+               timeout 8s "${MOTHERSHIP_BIN}" applicationReport local "${application_name}" >"${tmpdir}/follower-after-application.log" 2>&1 &&
             env PRODIGY_MOTHERSHIP_SOCKET="${follower_control_socket}" \
                timeout 8s "${MOTHERSHIP_BIN}" applicationReport local "${follower_traffic_application_name}" >"${tmpdir}/follower-traffic-after-application.log" 2>&1 &&
             follower_final_cluster_ready &&
@@ -1629,7 +1639,7 @@ PY_FOLLOWER_TRAFFIC_HISTORY
    for attempt in $(seq 1 240)
    do
       if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-         timeout 8s "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" Nametag >"${tmpdir}/upgrade-recovery-report.log" 2>&1
+         timeout 8s "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" "${application_name}" >"${tmpdir}/upgrade-recovery-report.log" 2>&1
       then
          printf 'attempt=%s\n' "${attempt}" >> "${tmpdir}/upgrade-recovery-samples.log"
          cat "${tmpdir}/upgrade-recovery-report.log" >> "${tmpdir}/upgrade-recovery-samples.log"
@@ -1738,7 +1748,7 @@ scaled=0
 for _ in $(seq 1 180)
 do
    if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-      "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" Nametag \
+      "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" "${application_name}" \
       >"${application_log}" 2>&1
    then
       max_storage="$(python3 - "${application_log}" <<'PY'

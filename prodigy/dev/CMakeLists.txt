@@ -2364,6 +2364,10 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_harness_ownership_contract.cmake
    )
    add_test(
+      NAME prodigy_harness_application_id_contract
+      COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_harness_application_id_contract.cmake
+   )
+   add_test(
       NAME prodigy_test_cluster_launcher_syntax
       COMMAND bash -n ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_test_cluster.sh
    )
