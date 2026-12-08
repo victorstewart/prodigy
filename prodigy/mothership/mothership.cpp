@@ -18214,6 +18214,14 @@ REMOTE_RUNTIME
     String path = {};
     { auto registry = openClusterRegistry(); path = registry.path(); }
     path.append(".test-pair-lifecycle.lock"_ctv);
+    // A registry that has never been written has no directory yet; the lock
+    // must not turn that into a lock failure that hides "record not found".
+    const std::string lockPath(path.c_str(), path.size());
+    if (!MothershipInlineTidesDBStore::ensureDirectoryHierarchy(MothershipInlineTidesDBStore::parentOf(lockPath)))
+    {
+      failure.assign("test pair lifecycle lock directory unavailable"_ctv);
+      return false;
+    }
     lock.fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX | LOCK_NB) != 0)
     {
