@@ -6,7 +6,6 @@ file(READ "${PRODIGY_ROOT}/prodigy/dev/CMakeLists.txt" _prodigy_cmake)
 foreach(_prodigy_forbidden_dependency IN ITEMS
    host_ingress_router
    host_egress_router
-   prodigy_bundle
    prodigy_mothership_tunnel_provider_artifact
    prodigy_pingpong_container_artifact
 )
@@ -16,6 +15,14 @@ foreach(_prodigy_forbidden_dependency IN ITEMS
          "prodigy_brain_replication_credentials_unit must not depend on ${_prodigy_forbidden_dependency}.")
    endif()
 endforeach()
+# The generated upgrade admission tests read PRODIGY_TEST_UPGRADE_BUNDLE and its
+# .sha256 sidecar at runtime. The unit must rebuild both together, or a stale
+# pair makes those tests check the wrong release.
+if (NOT _prodigy_cmake MATCHES
+   "add_dependencies\\(prodigy_brain_replication_credentials_unit prodigy_bundle prodigy_bundle_sha256\\)")
+   message(FATAL_ERROR
+      "prodigy_brain_replication_credentials_unit must depend on prodigy_bundle and prodigy_bundle_sha256.")
+endif()
 string(FIND "${_prodigy_cmake}"
    "PRODIGY_TEST_ONLY=async-recovery" _prodigy_async_recovery_ctest_index)
 if (_prodigy_async_recovery_ctest_index EQUAL -1)
