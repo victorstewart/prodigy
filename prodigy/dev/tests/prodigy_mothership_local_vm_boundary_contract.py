@@ -13,6 +13,13 @@ KVM_BOUNDARY = (ROOT / "prodigy/dev/tests/prodigy_dev_kvm_boundary.py").read_tex
 CMAKE = (ROOT / "prodigy/dev/CMakeLists.txt").read_text()
 
 
+def member_body(signature):
+    """Return one Mothership member function, from its signature to its closing brace."""
+    begin = MOTHERSHIP.index(signature)
+    end = MOTHERSHIP.index("\n  }\n", begin) + len("\n  }\n")
+    return MOTHERSHIP[begin:end]
+
+
 class LocalVMBoundaryOwnerContract(unittest.TestCase):
     def test_launcher_is_embedded_and_cli_cannot_choose_its_authority(self):
         self.assertIn('PRODIGY_LOCAL_VM_BOUNDARY_SOURCE "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_dev_kvm_boundary.py"', CMAKE)
@@ -24,15 +31,16 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
         self.assertNotIn("executorSHA256", help_line)
 
     def test_cluster_lan_ipv6_is_one_exact_serialized_boundary_action(self):
-        begin = MOTHERSHIP.index("void runConfigureLocalVMClusterLANIPv6")
-        end = MOTHERSHIP.index("void runFaultLocalClusterMachine", begin)
-        command = MOTHERSHIP[begin:end]
+        command = member_body("void runConfigureLocalVMClusterLANIPv6")
         self.assertIn('argc == 1', command)
         self.assertIn('activeLocalVMBoundariesExactForMachines', command)
         self.assertIn('reconcileLocalVMBoundaryExecutorBinding(boundary, failure)', command)
         self.assertIn('arguments.emplace_back("configure-cluster-lan-ipv6"_ctv)', command)
         self.assertIn('runLocalVMBoundarySealedLauncher(boundary, arguments', command)
-        self.assertIn('/etc/systemd/network/10-cloud-init-lan0.network.d/50-prodigy-cluster-lan-ipv6.conf', command)
+        # The command accepts only a launcher receipt naming the exact drop-in.
+        self.assertIn('localVMClusterLANIPv6ReceiptFailureMask(', command)
+        receipt = member_body("static uint32_t localVMClusterLANIPv6ReceiptFailureMask")
+        self.assertIn('/etc/systemd/network/10-cloud-init-lan0.network.d/50-prodigy-cluster-lan-ipv6.conf', receipt)
         self.assertIn('afterPID != observedPIDs[index]', command)
         self.assertIn('{"configureLocalVMClusterLANIPv6",  &Mothership::runConfigureLocalVMClusterLANIPv6', MOTHERSHIP)
         self.assertNotIn('guest command', command.lower())
@@ -139,9 +147,7 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
         registry_helper = registry[registry_begin:registry_end]
         self.assertIn("db.listValues(localVMBoundariesColumnFamily", registry_helper)
         self.assertNotIn("db.write", registry_helper)
-        begin = MOTHERSHIP.index("void runInspectLocalVMBoundaries")
-        end = MOTHERSHIP.index("void runFaultLocalClusterMachine", begin)
-        command = MOTHERSHIP[begin:end]
+        command = member_body("void runInspectLocalVMBoundaries")
         self.assertIn('{"inspectLocalVMBoundaries",        &Mothership::runInspectLocalVMBoundaries', MOTHERSHIP)
         self.assertIn("registry.listLocalVMBoundaries", command)
         self.assertIn("activeLocalVMBoundariesExactForMachines", command)
@@ -339,15 +345,19 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
         self.assertNotIn("localRecoveryGatewayInventory", MOTHERSHIP)
 
     def test_seed_runtime_install_uses_verified_local_owner_and_observation_program_parses(self):
-        begin = MOTHERSHIP.index("bool localRecoveryRuntimeCommand")
-        end = MOTHERSHIP.index("static std::string localRecoveryRuntimeRoot", begin)
-        transport = MOTHERSHIP[begin:end]
+        transport = member_body("bool localRecoveryRuntimeCommand")
         self.assertIn("resolveVerifiedDisposableLocalVMIdentity", transport)
         self.assertIn("local!=target.executor.machineUUID", transport)
         self.assertIn("mothershipConnectSSHSession", transport)
         self.assertIn("machine.ssh.hostPublicKeyOpenSSH.empty()", transport)
         self.assertNotIn("StrictHostKeyChecking=no", transport)
-        self.assertNotIn("qemu", transport)
+        # The only QEMU reference allowed is the sealed owner's process identity,
+        # bound to the guest's own report; the transport never drives QEMU.
+        self.assertIn("queryLocalVMBoundaryExecutor(target.boundary, immutable, failure, &pid, &starttime)", transport)
+        self.assertIn("queryLocalVMBoundaryGuestLinuxIdentity(target.boundary, guest, failure)", transport)
+        self.assertIn("guest.qemuPID != pid || guest.qemuStarttime != starttime", transport)
+        identity_free = transport.replace("guest.qemuPID", "").replace("guest.qemuStarttime", "")
+        self.assertNotIn("qemu", identity_free.lower())
         program = MOTHERSHIP.split("python3 - <<'LOCAL_RUNTIME'\n", 1)[1].split("\nLOCAL_RUNTIME\n", 1)[0]
         compile(program, "embedded-local-runtime-observation", "exec")
         self.assertIn("split(b'\\0')", program)
