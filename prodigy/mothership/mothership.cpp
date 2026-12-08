@@ -55,6 +55,7 @@
 #include <prodigy/mothership/mothership.addmachines.progress.h>
 #include <prodigy/mothership/mothership.cluster.reconcile.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
+#include <prodigy/mothership/mothership.daemon.h>
 #include <prodigy/mothership/mothership.file.limits.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
@@ -68,6 +69,7 @@
 #include <prodigy/mothership/mothership.pricing.h>
 #include <prodigy/mothership/mothership.provider.credentials.h>
 #include <prodigy/mothership/mothership.acme.accounts.h>
+#include <prodigy/mothership/mothership.daemon.hooks.h>
 #include <prodigy/mothership/mothership.acme.account.rollout.h>
 #include <prodigy/mothership/mothership.provider.machine.destroy.h>
 #include <prodigy/mothership/mothership.gcp.host.operations.h>
@@ -34183,10 +34185,20 @@ int main(int argc, char *argv[])
   // directories it creates are owner-only unless a caller sets a mode.
   ::umask(S_IRWXG | S_IRWXO);
 
+  // The daemon alone opens Mothership's control stores; every other process
+  // reaches them through it.  See mothership.daemon.h.
+  if (argc >= 2 && std::strcmp(argv[1], MothershipDaemon::daemonFlag) == 0)
+  {
+    if (mothershipPrepareFileLimit() == false) return EXIT_FAILURE;
+    return MothershipDaemon::daemonMain(argc, argv, mothershipDaemonHooks());
+  }
+  MothershipDaemon::installClient();
+  if (argc == 2 && std::strcmp(argv[1], "stop") == 0) return MothershipDaemon::stopCommand();
+
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, rearmRetainedStatefulDeployment, recoverLocalClusterAuthority, recoverMaterializedStatefulDeployment, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, rearmRetainedStatefulDeployment, recoverLocalClusterAuthority, recoverMaterializedStatefulDeployment, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -34262,6 +34274,7 @@ int main(int argc, char *argv[])
     message.append("\trequires deploymentMode=test and updates only test.machineCount through exact json field machineCount before restarting/reconciling and persisting on live success\n");
     message.append("adoptTestClusterSpare [name|clusterUUID]\n\tsubmits the configured SSH spare to ordinary Brain AddMachines and exits; observe native durable acceptance and cluster readiness separately\n");
     message.append("migrateTidesDB9To10 [private versioned plan JSON path] [optional rollback before activation]\n");
+    message.append("stop\n\tdrains the on-demand Mothership daemon that owns the control stores: it finishes its connected commands, admits no new one, and exits\n");
     message.append("repairRegistryStore [optional --rewrite]\n\tkeeps every Mothership cluster-registry, provider-credential, and ACME account column family inline and rewrites a store carrying value-log history, including one locked out at TidesDB's 4096-segment cap; the old store is kept as <store>.pre-inline-*\n");
     message.append("recoverTestClusterBundle [name|clusterUUID] [approved bundle] [machineIndex] [expected installed bundle SHA256] [optional expected incomplete worker bundle SHA256 for sole Brain]\n");
     message.append("repairTestClusterStorageMounts CLUSTER MACHINE_INDEX --check|--apply CSV_CONTAINER_UUIDS\n");
@@ -34409,8 +34422,7 @@ int main(int argc, char *argv[])
   }
   else
   {
-    // Configure the process before either lazily opened registry or any worker
-    // starts. Keep the registries short-lived so other commands can acquire them.
+    // Configure the process before any registry handle or worker starts.
     if (mothershipPrepareFileLimit() == false)
     {
       return EXIT_FAILURE;
