@@ -632,7 +632,19 @@ struct JournalScenario {
   int64_t unreachableStart = 0, unreachableEnd = 0;
   int64_t masterGapStart = 0, masterGapEnd = 0;
   bool malformedMasterRecord = false;
+  // The coordinator reports expectedFollowers=0 while workers transition and
+  // its follower count only once the follower phase begins.
+  bool followerCountAfterWorkers = false;
+  // Nonzero: the final poll reports this follower count instead.
+  uint32_t changedFollowerCount = 0;
 };
+
+static bool workerReceiptKind(uint8_t kind)
+{
+  using Kind = ProdigyUpgradeRolloutReceiptKind;
+  return kind == uint8_t(Kind::workerBundleStaged) || kind == uint8_t(Kind::workerTransitionIssued) ||
+      kind == uint8_t(Kind::workerRegistration) || kind == uint8_t(Kind::workerStateUploaded);
+}
 
 static const char *machineAddress(uint32_t index)
 {
@@ -661,14 +673,17 @@ static ProdigyUpgradeQualificationVerdict evaluateScenario(const JournalScenario
   for (size_t poll = 0; poll < report.receipts.size(); ++poll)
   {
     const int64_t observedAt = 10200 + int64_t(poll) * 500;
+    uint64_t followers = 2;
+    if (scenario.followerCountAfterWorkers && workerReceiptKind(report.receipts[poll].kind)) followers = 0;
+    if (scenario.changedFollowerCount != 0 && poll + 1 == report.receipts.size()) followers = scenario.changedFollowerCount;
     for (size_t index = 0; index <= poll; ++index)
     {
       const ProdigyUpgradeRolloutReceipt& receipt = report.receipts[index];
       String member = {}, coordinator = {};
       member.assignItoh(receipt.brainUUID);
       coordinator.assignItoh(report.coordinatorUUID);
-      journals.rollout.snprintf_add<"receipt observedAtMs={itoa} coordinator={} coordinatorBootNs=1 expectedFollowers=2 expectedWorkers={itoa} target={} sequence={itoa} kind={itoa} member={} machine={} memberBootNs={itoa} authorityGeneration=7 bundle={}\n"_ctv>(
-          uint64_t(observedAt), coordinator, uint64_t(report.expectedWorkers), String(targetDigest), receipt.sequence, uint64_t(receipt.kind), member, member,
+      journals.rollout.snprintf_add<"receipt observedAtMs={itoa} coordinator={} coordinatorBootNs=1 expectedFollowers={itoa} expectedWorkers={itoa} target={} sequence={itoa} kind={itoa} member={} machine={} memberBootNs={itoa} authorityGeneration=7 bundle={}\n"_ctv>(
+          uint64_t(observedAt), coordinator, followers, uint64_t(report.expectedWorkers), String(targetDigest), receipt.sequence, uint64_t(receipt.kind), member, member,
           uint64_t(receipt.memberBootNs), receipt.bundleSHA256.empty() ? String("-"_ctv) : receipt.bundleSHA256);
     }
     if (report.receipts[poll].kind == uint8_t(ProdigyUpgradeRolloutReceiptKind::masterTransferIssued)) transferAt = observedAt;
@@ -1005,6 +1020,16 @@ static void testEvaluator(void)
   masterGap.masterGapStart = 12000;
   masterGap.masterGapEnd = 16000;
   expect(!evaluateScenario(masterGap).pass, "a gap in master reachability samples fails qualification");
+  JournalScenario workersFirst = normal;
+  workersFirst.followerCountAfterWorkers = true;
+  expect(evaluateScenario(workersFirst).pass,
+         "a coordinator that reports its follower count once the follower phase begins still qualifies");
+  JournalScenario recounted = normal;
+  recounted.changedFollowerCount = 1;
+  String recountFailure = {};
+  expect(!evaluateScenario(recounted, &recountFailure).pass &&
+             recountFailure == "one rollout coordinator incarnation reported two follower counts"_ctv,
+         "a coordinator incarnation that changes its follower count fails closed");
   JournalScenario malformedMaster = normal;
   malformedMaster.malformedMasterRecord = true;
   expect(!evaluateScenario(malformedMaster).pass, "a master sample claiming reachability without a coordinator fails closed");

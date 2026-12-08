@@ -897,6 +897,15 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
     {
       return fail("one rollout coordinator incarnation reported two targets");
     }
+    else if (incarnation->report.expectedFollowers != expectedFollowers)
+    {
+      // Workers transition before the Brains, and the coordinator reports
+      // its follower count once the follower phase begins. The count may be
+      // learned once and never changes after that.
+      if (incarnation->report.expectedFollowers != 0 || expectedFollowers == 0 || expectedFollowers > UINT32_MAX)
+        return fail("one rollout coordinator incarnation reported two follower counts");
+      incarnation->report.expectedFollowers = uint32_t(expectedFollowers);
+    }
     size_t position = 0;
     bool duplicate = false;
     for (; position < incarnation->report.receipts.size(); ++position)
