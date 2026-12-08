@@ -39821,9 +39821,12 @@ public:
   {
     if (!machine) return false;
     const auto& neuron = machine->neuron;
+    // Mutually verified TLS authenticates Neuron control on the default
+    // internal transport profile. A credential cluster also requires AEGIS,
+    // which internalControlStreamCredentialCurrent enforces.
     return
         neuronControlStreamActive(machine) && !Ring::socketIsClosing(const_cast<NeuronView *>(&neuron)) &&
-        neuron.transportAEGISEnabled() && neuron.isTransportNegotiated() && neuron.tlsPeerVerified &&
+        neuron.transportEncryptionEnabled() && neuron.isTransportNegotiated() && neuron.tlsPeerVerified &&
         neuron.tlsPeerUUID == machine->uuid &&
         internalControlStreamCredentialCurrent(&neuron, ProdigyTransportCredentialNodeRole::neuron) &&
         neuron.bootstrapRegistrationGeneration == neuron.ioGeneration && !neuron.artifactCapabilityPending &&
