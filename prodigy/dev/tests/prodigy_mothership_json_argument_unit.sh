@@ -11,6 +11,11 @@ workdir="$(mktemp -d)"
 trap 'rm -rf "${workdir}"' EXIT
 # Never discover or contact a running local cluster from this input test.
 export PRODIGY_MOTHERSHIP_SOCKET="${workdir}/unavailable.sock"
+# Mothership may read a local Prodigy's state but must never create it; keep
+# any attempt inside the workdir so this test never touches /var/lib/prodigy.
+local_prodigy_state="${workdir}/local-prodigy.state"
+export PRODIGY_STATE_DB="${local_prodigy_state}"
+unset PRODIGY_STATE_SECRETS_DB
 
 request='{"name":"json-argument-test","provider":"aws","mode":"awsImds","scope":"test/us-east-1","allowPropagateToProdigy":false}'
 request_file="${workdir}/request.json"
@@ -411,5 +416,12 @@ assert 'removeACMEAccount success=1 removed=1 name=letsencrypt-ops' in run('remo
 assert any(line.startswith('removeACMEAccount success=0') for line in run('removeACMEAccount', 'letsencrypt-ops', ok=False))
 assert 'pullACMEAccounts success=1 count=0' in run('pullACMEAccounts')
 PYACME
+
+for state in "${local_prodigy_state}" "${local_prodigy_state}.secrets"; do
+   [[ ! -e "${state}" ]] || {
+      echo "mothership created the local prodigy state it only reads: ${state}" >&2
+      exit 1
+   }
+done
 
 echo "PASS: mothership JSON inputs and deploy credential declarations use the active CLI parser"

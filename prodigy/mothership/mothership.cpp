@@ -3472,10 +3472,27 @@ static bool resolveLiveLocalProdigyControlSocketPath(String& controlSocketPath, 
   return false;
 }
 
+// Mothership only reads the local Prodigy's state.  Opening a missing store
+// would create it, so treat a missing store as an absent record instead.
+static bool mothershipLocalProdigyStateStoreExists(const ProdigyPersistentStateStore& stateStore, String *failure = nullptr)
+{
+  String path = {};
+  path.assign(stateStore.path());
+  struct stat st = {};
+  if (::lstat(path.c_str(), &st) == 0) return true;
+  if (failure)
+  {
+    if (errno == ENOENT) failure->assign("record not found"_ctv);
+    else failure->snprintf<"failed to inspect local prodigy state {}: {}"_ctv>(path, String(std::strerror(errno)));
+  }
+  return false;
+}
+
 static bool loadLocalProdigyClusterUUID(uint128_t& clusterUUID, String *failure = nullptr)
 {
   clusterUUID = 0;
   ProdigyPersistentStateStore stateStore;
+  if (mothershipLocalProdigyStateStoreExists(stateStore, failure) == false) return false;
   return stateStore.readStoredClusterUUID(clusterUUID, failure);
 }
 
@@ -3522,7 +3539,8 @@ static bool loadLocalProdigyControlSocketPath(String& controlSocketPath, String 
   ProdigyPersistentStateStore stateStore;
   ProdigyPersistentBootState bootState = {};
   String loadFailure;
-  if (stateStore.loadBootState(bootState, &loadFailure) == false)
+  if (mothershipLocalProdigyStateStoreExists(stateStore, &loadFailure) == false ||
+      stateStore.loadBootState(bootState, &loadFailure) == false)
   {
     if (failure)
     {
@@ -11384,7 +11402,8 @@ private:
       ProdigyPersistentStateStore persistentStateStore;
       ProdigyPersistentLocalBrainState localState = {};
       String stateFailure = {};
-      if (persistentStateStore.loadLocalBrainState(localState, &stateFailure))
+      if (mothershipLocalProdigyStateStoreExists(persistentStateStore, &stateFailure) &&
+          persistentStateStore.loadLocalBrainState(localState, &stateFailure))
       {
         localMachine.uuid = localState.uuid;
       }
