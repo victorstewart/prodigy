@@ -80,6 +80,20 @@ static inline bool mothershipVirtualDatacenterRuntimeIdentityValid(const String&
   return parsed > 1;
 }
 
+// The provider reads a test cluster's fake-machine OS update configuration
+// only from this variable, and only Mothership's typed cluster record sets it:
+// "osID versionID cadenceMs commandRebootDeadlineMs", empty when unconfigured.
+static constexpr const char *mothershipVirtualDatacenterOSUpdateEnvironmentName = "PRODIGY_VDC_MACHINE_OS_UPDATE";
+
+static inline void mothershipVirtualDatacenterOSUpdateEnvironmentValue(const MothershipProdigyCluster& cluster, String& value)
+{
+  value.clear();
+  if (cluster.test.osUpdate.configured() == false) return;
+  value.snprintf<"{} {} {itoa} {itoa}"_ctv>(cluster.test.osUpdate.osID, cluster.test.osUpdate.osVersionID,
+                                             uint64_t(cluster.test.osUpdate.cadenceMs),
+                                             uint64_t(cluster.test.osUpdate.commandRebootDeadlineMs));
+}
+
 static inline void mothershipVirtualDatacenterPath(const String& workspaceRoot, const char *name, String& path)
 {
   path.assign(workspaceRoot);

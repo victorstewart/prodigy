@@ -140,6 +140,61 @@ static void serialize(S&& serializer, MothershipTestPublicIngressBinding& bindin
   serializer.value16b(binding.machineUUID);
 }
 
+// A test cluster's fake machines report this OS identity until a configured
+// OS update command rewrites it, and the update cadence and command reboot
+// deadline apply to every Brain.  Mothership gives each fake machine its own
+// writable os-release file and reboot request path; nothing reads the host's.
+struct MothershipTestOSUpdateConfig {
+  String osID;
+  String osVersionID;
+  uint32_t cadenceMs = 0;
+  uint32_t commandRebootDeadlineMs = 0;
+
+  bool configured(void) const
+  {
+    return osID.size() > 0;
+  }
+
+  bool operator==(const MothershipTestOSUpdateConfig& other) const
+  {
+    return osID.equals(other.osID) && osVersionID.equals(other.osVersionID) && cadenceMs == other.cadenceMs &&
+           commandRebootDeadlineMs == other.commandRebootDeadlineMs;
+  }
+};
+
+// os-release identifiers: ID is lowercase, VERSION_ID may carry upper case.
+// Both are bounded so the provider can carry them in one validated token.
+static inline bool mothershipTestOSReleaseTokenValid(const String& value, bool allowUpper)
+{
+  if (value.size() == 0 || value.size() > 64) return false;
+  for (uint64_t index = 0; index < value.size(); ++index)
+  {
+    const char c = char(value[index]);
+    const bool alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (allowUpper && c >= 'A' && c <= 'Z');
+    if (!alnum && (index == 0 || (c != '.' && c != '_' && c != '-'))) return false;
+  }
+  return true;
+}
+
+static inline bool mothershipTestOSUpdateConfigValid(const MothershipTestOSUpdateConfig& config)
+{
+  constexpr uint32_t maximumMs = 3'600'000;
+  if (!config.configured())
+    return config.osVersionID.size() == 0 && config.cadenceMs == 0 && config.commandRebootDeadlineMs == 0;
+  return mothershipTestOSReleaseTokenValid(config.osID, false) &&
+         mothershipTestOSReleaseTokenValid(config.osVersionID, true) &&
+         config.cadenceMs <= maximumMs && config.commandRebootDeadlineMs <= maximumMs;
+}
+
+template <typename S>
+static void serialize(S&& serializer, MothershipTestOSUpdateConfig& config)
+{
+  serializer.text1b(config.osID, 64);
+  serializer.text1b(config.osVersionID, 64);
+  serializer.value4b(config.cadenceMs);
+  serializer.value4b(config.commandRebootDeadlineMs);
+}
+
 class MothershipProdigyClusterTestConfig {
 public:
 
@@ -162,6 +217,8 @@ public:
   // Mothership registry V11 records the applied routes with their source policy.
   Vector<MothershipTestPublicIngressBinding> fakePublicIngressBindings;
   uint32_t interContainerMTU = 0;
+  // Kept out of this nested codec: V14 owns its versioned tail.
+  MothershipTestOSUpdateConfig osUpdate;
 
   uint32_t initialMachineCount() const
   {

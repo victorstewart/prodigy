@@ -61,6 +61,8 @@ run_case()
    local case_name="$1"
    shift
 
+   # PRODIGY_DEV_OS_UPDATE_CASE_FILTER (an extended regex) runs matching cases only.
+   [[ -z "${PRODIGY_DEV_OS_UPDATE_CASE_FILTER:-}" || "${case_name}" =~ ${PRODIGY_DEV_OS_UPDATE_CASE_FILTER} ]] || return 0
    total_cases=$((total_cases + 1))
    local case_log="${tmpdir}/${case_name}.log"
    echo "=== OS_UPDATE_CASE ${case_name} ==="
@@ -76,91 +78,76 @@ run_case()
    failed_cases=$((failed_cases + 1))
 }
 
-run_successful_reimage_case()
+# Prodigy's diagnostic log lines are compiled out of ordinary builds, so the
+# cases observe outcomes instead: the provider's record of each OS update
+# reboot and the Mothership cluster report.
+#
+# Every case asks Mothership, through createCluster test.osUpdate, to give each
+# fake machine the "portablelinux" VERSION_ID=1 identity and the Brains a 1 s
+# update cadence.  A successful update command rewrites its machine's private
+# os-release and then asks the provider to reboot that machine, as a real
+# distribution's command would reboot its host.
+reboot_update_command='printf "ID=%s\nVERSION_ID=%s\n" "$PRODIGY_CURRENT_OS_ID" "$PRODIGY_TARGET_OS_VERSION_ID" > "$PRODIGY_DEV_OS_RELEASE_PATH" && : > "$PRODIGY_VDC_MACHINE_REBOOT_REQUEST_PATH"'
+
+run_os_update_harness()
 {
-   local case_name="$1"
-   shift
-
-   local target_os_id="${PRODIGY_DEV_TEST_OS_RELEASE_ID:-portablelinux}"
-   local target_version="${1:-2}"
-   shift || true
-
+   local target_os_id="$1"
+   local target_version="$2"
+   local command="$3"
+   shift 3
    timeout --preserve-status -k 8s "${PRODIGY_DEV_OS_UPDATE_CASE_TIMEOUT_SECONDS:-260}s" \
    env \
       PRODIGY_DEV_ALLOW_BPF_ATTACH="${PRODIGY_DEV_ALLOW_BPF_ATTACH:-0}" \
-      PRODIGY_DEV_TEST_OS_RELEASE_ID="${target_os_id}" \
-      PRODIGY_DEV_TEST_OS_RELEASE_VERSION_ID="${PRODIGY_DEV_TEST_OS_RELEASE_VERSION_ID:-1}" \
       PRODIGY_DEV_CONFIGURE_TARGET_OS_ID="${target_os_id}" \
       PRODIGY_DEV_CONFIGURE_TARGET_OS_VERSION_ID="${target_version}" \
-      PRODIGY_DEV_CONFIGURE_OS_UPDATE_COMMAND="${PRODIGY_DEV_CONFIGURE_OS_UPDATE_COMMAND:-printf 'ID=%s\nVERSION_ID=%s\n' \"\$PRODIGY_CURRENT_OS_ID\" \"\$PRODIGY_TARGET_OS_VERSION_ID\" > \"\$PRODIGY_DEV_OS_RELEASE_PATH\"}" \
-      PRODIGY_DEV_CONFIGURE_OS_UPDATES_ENABLED="${PRODIGY_DEV_CONFIGURE_OS_UPDATES_ENABLED:-1}" \
-      PRODIGY_DEV_CONFIGURE_MAX_OS_DRAINS="${PRODIGY_DEV_CONFIGURE_MAX_OS_DRAINS:-1}" \
-      PRODIGY_DEV_CONFIGURE_MACHINE_UPDATE_CADENCE_MINS="${PRODIGY_DEV_CONFIGURE_MACHINE_UPDATE_CADENCE_MINS:-1}" \
-      PRODIGY_DEV_OS_UPDATE_CADENCE_MS="${PRODIGY_DEV_OS_UPDATE_CADENCE_MS:-1000}" \
+      PRODIGY_DEV_CONFIGURE_OS_UPDATE_COMMAND="${command}" \
+      PRODIGY_DEV_CONFIGURE_OS_UPDATES_ENABLED=1 \
+      PRODIGY_DEV_CONFIGURE_MAX_OS_DRAINS=1 \
+      PRODIGY_DEV_CONFIGURE_MACHINE_UPDATE_CADENCE_MINS=1 \
       "${HARNESS}" "${PRODIGY_BIN}" \
          --brains=3 \
          --machines=3 \
-         --duration=180 \
          --mothership-bin="${MOTHERSHIP_BIN}" \
-         --os-update-restart-on-command=1 \
-         --os-update-command-timeout="${PRODIGY_DEV_OS_UPDATE_COMMAND_TIMEOUT_S:-80}" \
-         --os-update-rollout-timeout="${PRODIGY_DEV_OS_UPDATE_ROLLOUT_TIMEOUT_S:-120}" \
+         --test-os-release-id=portablelinux \
+         --test-os-release-version-id=1 \
+         --test-os-update-cadence-ms=1000 \
          --expect-master-available=1 \
-         --expect-peer-recovery=1 \
-         --expect-full-brain-registration=1 \
-         --require-brain-log-substring="neuron updateOS started" \
-         --require-brain-log-substring="osVersionID=${target_version}" \
          "$@"
+}
+
+run_successful_reimage_case()
+{
+   local target_version="$2"
+   shift 2
+   run_os_update_harness portablelinux "${target_version}" "${reboot_update_command}" \
+      --duration=180 \
+      --expect-os-update-recovery=1 \
+      --expect-peer-recovery=1 \
+      --expect-full-brain-registration=1 \
+      --expect-os-update-reboots=3 \
+      "$@"
 }
 
 run_dead_command_case()
 {
-   timeout --preserve-status -k 8s "${PRODIGY_DEV_OS_UPDATE_CASE_TIMEOUT_SECONDS:-260}s" \
-   env \
-      PRODIGY_DEV_ALLOW_BPF_ATTACH="${PRODIGY_DEV_ALLOW_BPF_ATTACH:-0}" \
-      PRODIGY_DEV_TEST_OS_RELEASE_ID="portablelinux" \
-      PRODIGY_DEV_TEST_OS_RELEASE_VERSION_ID="1" \
-      PRODIGY_DEV_CONFIGURE_TARGET_OS_ID="portablelinux" \
-      PRODIGY_DEV_CONFIGURE_TARGET_OS_VERSION_ID="deadline" \
-      PRODIGY_DEV_CONFIGURE_OS_UPDATE_COMMAND="true" \
-      PRODIGY_DEV_CONFIGURE_OS_UPDATES_ENABLED=1 \
-      PRODIGY_DEV_CONFIGURE_MAX_OS_DRAINS=1 \
-      PRODIGY_DEV_CONFIGURE_MACHINE_UPDATE_CADENCE_MINS=1 \
-      PRODIGY_DEV_OS_UPDATE_CADENCE_MS=1000 \
-      PRODIGY_DEV_OS_UPDATE_COMMAND_REBOOT_DEADLINE_MS=2000 \
-      "${HARNESS}" "${PRODIGY_BIN}" \
-         --brains=3 \
-         --machines=3 \
-         --duration=70 \
-         --mothership-bin="${MOTHERSHIP_BIN}" \
-         --expect-master-available=1 \
-         --require-brain-log-substring="neuron updateOS started" \
-         --require-brain-log-substring="os update command deadline"
+   # The command never reboots its machine, so the Brain's 2 s reboot deadline
+   # must fail the update closed.
+   run_os_update_harness portablelinux deadline true \
+      --duration=70 \
+      --test-os-update-command-reboot-deadline-ms=2000 \
+      --require-cluster-report-substring="hardwareFailure=1" \
+      --expect-os-update-reboots=0
 }
 
 run_missing_policy_case()
 {
-   timeout --preserve-status -k 8s "${PRODIGY_DEV_OS_UPDATE_CASE_TIMEOUT_SECONDS:-260}s" \
-   env \
-      PRODIGY_DEV_ALLOW_BPF_ATTACH="${PRODIGY_DEV_ALLOW_BPF_ATTACH:-0}" \
-      PRODIGY_DEV_TEST_OS_RELEASE_ID="portablelinux" \
-      PRODIGY_DEV_TEST_OS_RELEASE_VERSION_ID="1" \
-      PRODIGY_DEV_CONFIGURE_TARGET_OS_ID="ubuntu" \
-      PRODIGY_DEV_CONFIGURE_TARGET_OS_VERSION_ID="24.04" \
-      PRODIGY_DEV_CONFIGURE_OS_UPDATE_COMMAND="true" \
-      PRODIGY_DEV_CONFIGURE_OS_UPDATES_ENABLED=1 \
-      PRODIGY_DEV_CONFIGURE_MAX_OS_DRAINS=1 \
-      PRODIGY_DEV_CONFIGURE_MACHINE_UPDATE_CADENCE_MINS=1 \
-      PRODIGY_DEV_OS_UPDATE_CADENCE_MS=1000 \
-      "${HARNESS}" "${PRODIGY_BIN}" \
-         --brains=3 \
-         --machines=3 \
-         --duration=45 \
-         --mothership-bin="${MOTHERSHIP_BIN}" \
-         --expect-master-available=1 \
-         --expect-peer-recovery=1 \
-         --expect-full-brain-registration=1 \
-         --require-brain-log-substring="coverage=0"
+   # A policy for another distribution leaves the portablelinux fleet
+   # uncovered, which disables every update.
+   run_os_update_harness ubuntu 24.04 true \
+      --duration=45 \
+      --expect-peer-recovery=1 \
+      --expect-full-brain-registration=1 \
+      --expect-os-update-reboots=0
 }
 
 run_case "successful_reimage_rollout" run_successful_reimage_case "successful_reimage_rollout" "2"

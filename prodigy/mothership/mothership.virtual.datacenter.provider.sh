@@ -2,6 +2,16 @@
 set -Eeuo pipefail
 readonly public_ingress_mtu=1500
 
+# Mothership hands a fresh provider a test cluster's typed OS update
+# configuration as "osID versionID cadenceMs commandRebootDeadlineMs".  The
+# provider records it once in the workspace; adoption and every machine start
+# read that record, never an inherited environment.
+valid_os_update_config()
+{
+   [[ "$1" =~ ^([a-z0-9][a-z0-9._-]{0,63})\ ([A-Za-z0-9][A-Za-z0-9._-]{0,63})\ (0|[1-9][0-9]{0,6})\ (0|[1-9][0-9]{0,6})$ ]] &&
+      [[ "${BASH_REMATCH[3]}" -le 3600000 && "${BASH_REMATCH[4]}" -le 3600000 ]]
+}
+
 enter_machine()
 {
    [[ "$#" -eq 14 || "$#" -eq 15 ]]
@@ -35,6 +45,14 @@ run_machine()
    local machine_bpffs="${12}"
    local machine_index="${13}"
    [[ "${machine_index}" =~ ^[1-9][0-9]*$ ]]
+   # Read the OS update record before /var/lib is rebound over the workspace.
+   local os_update_config="" os_id="" os_version="" os_cadence="" os_deadline=""
+   if [[ -e "${workspace}/virtual-datacenter.os-update" ]]
+   then
+      os_update_config="$(<"${workspace}/virtual-datacenter.os-update")"
+      valid_os_update_config "${os_update_config}"
+      read -r os_id os_version os_cadence os_deadline <<< "${os_update_config}"
+   fi
 
    [[ "${machine_bpffs}" == /mnt/prodigy-vdc-*/machine-bpffs/machine* && -d "${machine_bpffs}" && ! -L "${machine_bpffs}" ]]
    mountpoint -q "${machine_bpffs}"
@@ -85,6 +103,18 @@ run_machine()
       environment+=("PRODIGY_DEV_CANCEL_TEST_DIR=/mnt/prodigy-vdc-workspace/cancel-deployment-test")
    fi
    environment+=("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS=${storage_mounts}")
+   if [[ -n "${os_update_config}" ]]
+   then
+      # Each fake machine reports its own writable os-release. Its OS update
+      # command asks for a whole-machine reboot through the request path.
+      local os_update_root="/mnt/prodigy-vdc-workspace/machines/${machine_index}/os-update"
+      environment+=(
+         "PRODIGY_DEV_OS_RELEASE_PATH=${os_update_root}/os-release"
+         "PRODIGY_VDC_MACHINE_REBOOT_REQUEST_PATH=${os_update_root}/reboot-request"
+      )
+      [[ "${os_cadence}" == 0 ]] || environment+=("PRODIGY_DEV_OS_UPDATE_CADENCE_MS=${os_cadence}")
+      [[ "${os_deadline}" == 0 ]] || environment+=("PRODIGY_DEV_OS_UPDATE_COMMAND_REBOOT_DEADLINE_MS=${os_deadline}")
+   fi
    if [[ -n "${fake_ingress}" ]]
    then
       environment+=(
@@ -93,7 +123,11 @@ run_machine()
          "PRODIGY_HOST_EGRESS_EBPF=/root/prodigy/host.egress.router.ebpf.o"
       )
    fi
-   exec ip netns exec "${child_ns}" env "${environment[@]}" bash -c '
+   # Only the provider's typed record configures a machine's OS identity and
+   # update timing; an inherited value never reaches Prodigy.
+   exec ip netns exec "${child_ns}" env -u PRODIGY_DEV_OS_RELEASE_PATH -u PRODIGY_DEV_OS_UPDATE_CADENCE_MS \
+      -u PRODIGY_DEV_OS_UPDATE_COMMAND_REBOOT_DEADLINE_MS -u PRODIGY_VDC_MACHINE_REBOOT_REQUEST_PATH \
+      -u PRODIGY_VDC_MACHINE_OS_UPDATE "${environment[@]}" bash -c '
       set -euo pipefail
       mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
       umount /sys/fs/cgroup >/dev/null 2>&1 || true
@@ -2537,6 +2571,20 @@ fi
 
 initial_machine_count=$((machine_count - spare_machine_count))
 [[ "$initial_machine_count" -ge "$brain_count" ]]
+os_update_config=""
+if [[ "${adopted_mode}" -eq 0 ]]
+then
+   os_update_config="${PRODIGY_VDC_MACHINE_OS_UPDATE:-}"
+elif [[ -e "${workspace}/virtual-datacenter.os-update" ]]
+then
+   os_update_config="$(<"${workspace}/virtual-datacenter.os-update")"
+fi
+unset PRODIGY_VDC_MACHINE_OS_UPDATE
+if [[ -n "${os_update_config}" ]] && ! valid_os_update_config "${os_update_config}"
+then
+   echo "invalid virtual datacenter machine OS update configuration" >&2
+   exit 2
+fi
 [[ "$spare_machine_count" == 0 || ( "$storage_device_count" == 0 && "$fake_boundary" == 0 ) ]]
 required=(btrfs find findmnt flock install ip mkfs.btrfs mount mountpoint mv python3 realpath rm rmdir seq setsid stat tr truncate umount unshare xargs)
 [[ "$spare_machine_count" == 0 ]] || required+=(awk cp du mknod pivot_root ss touch)
@@ -2859,6 +2907,12 @@ mkfs.btrfs -f "${filesystem_image}" >/dev/null
 mount -o loop "${filesystem_image}" "${filesystem_root}"
 mkdir -p "${filesystem_root}/machines" "${machine_bpffs_root}"
 btrfs quota enable "${filesystem_root}"
+rm -f "${workspace}/virtual-datacenter.os-update"
+if [[ -n "${os_update_config}" ]]
+then
+   printf '%s\n' "${os_update_config}" > "${workspace}/virtual-datacenter.os-update.${pid}.tmp"
+   mv -f "${workspace}/virtual-datacenter.os-update.${pid}.tmp" "${workspace}/virtual-datacenter.os-update"
+fi
 
 prepare_cgroup_scope
 cgroup_root="${cgroup_scope}/prodigy-vdc-${runtime_identity}"
@@ -2891,6 +2945,12 @@ do
    printf '%s %s\n' "$((machine_logical_cores * 100000))" 100000 > "${cgroup_root}/machine${index}/cpu.max"
    printf '%s\n' "${machine_memory_bytes}" > "${cgroup_root}/machine${index}/memory.max"
    printf '%s\n' 32768 > "${cgroup_root}/machine${index}/pids.max"
+   if [[ -n "${os_update_config}" && "$index" -le "$initial_machine_count" ]]
+   then
+      read -r os_id os_version _ <<< "${os_update_config}"
+      install -d -m 0755 "${workspace}/machines/${index}/os-update"
+      printf 'ID=%s\nVERSION_ID=%s\n' "${os_id}" "${os_version}" > "${workspace}/machines/${index}/os-update/os-release"
+   fi
    if [[ "$spare_machine_count" == 1 ]]; then
       mkdir -p "${workspace}/machines/${index}/var/log/prodigy"
       if [[ "$index" -le "$brain_count" ]]; then
@@ -3145,6 +3205,26 @@ machine_exit_is_held()
       ! -e "${workspace}/fault-machine-reset-${index}" ]]
 }
 
+# A fake machine's OS update command reboots it by writing its request path.
+# The provider turns that into the same whole-machine reset ticket a crash
+# fault uses: the supervisor resets the machine cgroup and starts it again.
+reboot_machine_for_os_update()
+{
+   local index="$1"
+   local machine_pid="$2"
+   local marker="${workspace}/fault-machine-reset-${index}"
+   rm -f "${workspace}/machines/${index}/os-update/reboot-request"
+   # A pending fault or reset already owns this machine's teardown.
+   [[ ! -e "${workspace}/fault-machine-${index}" && ! -e "${marker}" ]] || return 0
+   kill -0 "${machine_pid}" >/dev/null 2>&1 || return 0
+   printf '%s\n' "${machine_pid}" > "${marker}.${pid}.tmp"
+   mv -f "${marker}.${pid}.tmp" "${marker}"
+   printf 'MOTHERSHIP_RUNTIME_OS_UPDATE_REBOOT epoch=%(%s)T machine=%s pid=%s\n' \
+      -1 "${index}" "${machine_pid}" >>"${workspace}/machine-exits.log" || true
+   kill -KILL -- "-${machine_pid}" >/dev/null 2>&1 || true
+   kill -KILL "${machine_pid}" >/dev/null 2>&1 || true
+}
+
 hold_unexpected_runtime_exit()
 {
    local index="$1"
@@ -3397,6 +3477,11 @@ do
             fi
          fi
          continue
+      fi
+      if [[ -n "${os_update_config}" && "${index}" -le "${initial_machine_count}" &&
+            -e "${workspace}/machines/${index}/os-update/reboot-request" ]]
+      then
+         reboot_machine_for_os_update "${index}" "${machine_pid}"
       fi
       if ! kill -0 "${machine_pid}" >/dev/null 2>&1
       then

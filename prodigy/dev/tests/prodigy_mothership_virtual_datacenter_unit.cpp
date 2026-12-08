@@ -1328,6 +1328,93 @@ static void testFakeBoundaryPreflightRequiresEthtool(TestSuite& suite)
   std::filesystem::remove_all(temporary, error);
 }
 
+// Mothership encodes a test cluster's typed osUpdate for the provider; the
+// provider must accept exactly what Mothership's validator accepts, make the
+// record the machines' only source, and reboot a machine through the same
+// reset ticket a crash fault uses.
+static void testMachineOSUpdateContract(TestSuite& suite)
+{
+  std::string sourcePath = __FILE__;
+  const size_t root = sourcePath.rfind("/dev/tests/");
+  if (root == std::string::npos) { suite.expect(false, "os_update_locates_provider_owner"); return; }
+  sourcePath.resize(root); sourcePath += "/mothership/mothership.virtual.datacenter.provider.sh";
+  String source = {};
+  if (!mothershipVDCRead(String(sourcePath.c_str()), source, 1024 * 1024))
+  { suite.expect(false, "os_update_reads_provider_owner"); return; }
+  std::string text(reinterpret_cast<const char *>(source.data()), source.size());
+  const size_t begin = text.find("valid_os_update_config()\n{\n");
+  const size_t end = begin == std::string::npos ? std::string::npos : text.find("\n}\n", begin);
+  suite.expect(begin != std::string::npos && end != std::string::npos, "os_update_extracts_provider_validator");
+  if (begin == std::string::npos || end == std::string::npos) return;
+
+  MothershipProdigyCluster cluster = {};
+  cluster.deploymentMode = MothershipClusterDeploymentMode::test;
+  cluster.test.osUpdate.osID.assign("portablelinux"_ctv);
+  cluster.test.osUpdate.osVersionID.assign("26.04-LTS_2"_ctv);
+  cluster.test.osUpdate.cadenceMs = 1'000;
+  cluster.test.osUpdate.commandRebootDeadlineMs = 3'600'000;
+  String encoded = {};
+  mothershipVirtualDatacenterOSUpdateEnvironmentValue(cluster, encoded);
+  MothershipProdigyCluster unconfigured = {};
+  String empty = {};
+  mothershipVirtualDatacenterOSUpdateEnvironmentValue(unconfigured, empty);
+  suite.expect(mothershipTestOSUpdateConfigValid(cluster.test.osUpdate) &&
+                   encoded.equals("portablelinux 26.04-LTS_2 1000 3600000"_ctv) && empty.size() == 0,
+               "os_update_mothership_encodes_typed_config");
+
+  std::string script = "set -uo pipefail\n" + text.substr(begin, end + 3 - begin) +
+                       "accept() { valid_os_update_config \"$1\" || { echo \"rejected: $1\"; exit 1; }; }\n"
+                       "reject() { ! valid_os_update_config \"$1\" || { echo \"accepted: $1\"; exit 1; }; }\n"
+                       "accept '" + std::string(reinterpret_cast<const char *>(encoded.data()), encoded.size()) + "'\n"
+                       "accept 'ubuntu 24.04 0 0'\n"
+                       "reject 'Ubuntu 24.04 0 0'\n"          // ID is lowercase
+                       "reject 'ubuntu -24.04 0 0'\n"         // must start alphanumeric
+                       "reject 'ubuntu 24.04 3600001 0'\n"    // bounded like Mothership
+                       "reject 'ubuntu 24.04 0 01'\n"         // Mothership never pads
+                       "reject 'ubuntu 24 04 0 0'\n"          // exactly four fields
+                       "reject 'ubuntu 24.04 0 0 '\n"
+                       "reject 'ubuntu;id 24.04 0 0'\n"
+                       "reject ''\n";
+  char temporary[] = "./vdc-os-update-unit.XXXXXX";
+  if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "os_update_creates_owned_directory"); return; }
+  String path = {}, failure = {};
+  mothershipVirtualDatacenterPath(String(temporary), "probe.sh", path);
+  const bool written = mothershipVirtualDatacenterWriteFile(path, String(script.c_str()), 0700, &failure);
+  const pid_t child = written ? ::fork() : -1;
+  if (child == 0) { if (::chdir(temporary) != 0) _exit(125); ::execl("/bin/bash", "bash", "probe.sh", static_cast<char *>(nullptr)); _exit(127); }
+  int status = 0; pid_t waited = -1;
+  if (child > 0) do { waited = ::waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+  suite.expect(written && child > 0 && waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+               "os_update_provider_accepts_exactly_mothership_encoding");
+  std::error_code error;
+  std::filesystem::remove_all(temporary, error);
+
+  // Machines take their OS identity and update timing only from the record.
+  const size_t runMachine = text.find("\nrun_machine()\n{\n");
+  const size_t runMachineEnd = runMachine == std::string::npos ? std::string::npos : text.find("\n}\n", runMachine);
+  const std::string machine = runMachineEnd == std::string::npos ? std::string() : text.substr(runMachine, runMachineEnd - runMachine);
+  suite.expect(machine.find("env -u PRODIGY_DEV_OS_RELEASE_PATH -u PRODIGY_DEV_OS_UPDATE_CADENCE_MS") != std::string::npos &&
+                   machine.find("-u PRODIGY_DEV_OS_UPDATE_COMMAND_REBOOT_DEADLINE_MS -u PRODIGY_VDC_MACHINE_REBOOT_REQUEST_PATH") != std::string::npos &&
+                   machine.find("\"PRODIGY_DEV_OS_RELEASE_PATH=${os_update_root}/os-release\"") != std::string::npos &&
+                   machine.find("valid_os_update_config \"${os_update_config}\"") != std::string::npos,
+               "os_update_machine_environment_comes_only_from_provider_record");
+  const size_t fresh = text.find("os_update_config=\"${PRODIGY_VDC_MACHINE_OS_UPDATE:-}\"");
+  const size_t adopted = text.find("os_update_config=\"$(<\"${workspace}/virtual-datacenter.os-update\")\"", fresh);
+  const size_t unset = text.find("unset PRODIGY_VDC_MACHINE_OS_UPDATE", adopted);
+  suite.expect(fresh != std::string::npos && adopted != std::string::npos && unset != std::string::npos,
+               "os_update_fresh_provider_takes_mothership_value_and_adoption_reads_record");
+
+  const size_t reboot = text.find("reboot_machine_for_os_update()\n{\n");
+  const size_t rebootEnd = reboot == std::string::npos ? std::string::npos : text.find("\n}\n", reboot);
+  const std::string rebootBody = rebootEnd == std::string::npos ? std::string() : text.substr(reboot, rebootEnd - reboot);
+  const size_t ticket = rebootBody.find("mv -f \"${marker}.${pid}.tmp\" \"${marker}\"");
+  const size_t kill = rebootBody.find("kill -KILL -- \"-${machine_pid}\"");
+  suite.expect(rebootBody.find("local marker=\"${workspace}/fault-machine-reset-${index}\"") != std::string::npos &&
+                   ticket != std::string::npos && kill != std::string::npos && ticket < kill &&
+                   text.find("reboot_machine_for_os_update \"${index}\" \"${machine_pid}\"") != std::string::npos,
+               "os_update_reboot_request_uses_whole_machine_reset_ticket");
+}
+
 static void testStopCleanupContractFailsClosed(TestSuite& suite)
 {
   std::string sourcePath = __FILE__;
@@ -1529,6 +1616,7 @@ int main(void)
   testCleanupReceiptBindsExactOwnedRuntime(suite);
   testCleanupResourceVerifierRejectsOwnedResidue(suite);
   testFakeBoundaryPreflightRequiresEthtool(suite);
+  testMachineOSUpdateContract(suite);
   testStopCleanupContractFailsClosed(suite);
   testAbsentCgroupScopeRestorationIsIdempotent(suite);
   testShortRuntimeBoundaryNamesRemainOwned(suite);

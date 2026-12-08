@@ -447,7 +447,7 @@ void testACMEAccountStoreInline(TestSuite& suite, const std::string& root)
 
 // Clusters written before named ACME accounts (record V2 through V10) must
 // still load with their inline contact and no account reference; the next
-// write upgrades them to V13 without changing that contact.
+// write upgrades them to V14 without changing that contact.
 void testPreAccountClusterRecordsLoad(TestSuite& suite, const std::string& root)
 {
   String dbPath; dbPath.assign((root + "/pre-account-records").c_str());
@@ -510,19 +510,19 @@ void testPreAccountClusterRecordsLoad(TestSuite& suite, const std::string& root)
     MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, MothershipClusterRegistry::registryColumnFamilies());
     (void)db.read("clusters"_ctv, v10.cluster.name, raw, &failure);
   }
-  const std::string header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n";
+  const std::string header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n";
   MothershipProdigyCluster reloaded = {};
   MothershipClusterRegistry registry(dbPath);
   suite.expect(upserted && raw.size() > header.size() && std::memcmp(raw.data(), header.data(), header.size()) == 0 &&
                    registry.getCluster(v10.cluster.name, reloaded, &failure) && reloaded.acme == cluster.acme &&
                    reloaded.acmeAccountName.empty() && reloaded.lastRefreshMs == 77,
-               "rewriting a V10 cluster record upgrades it to V13 and keeps its inline contact");
+               "rewriting a V10 cluster record upgrades it to V14 and keeps its inline contact");
 }
 
 // V10, V11 and V12 cluster records carried the retired cross-cluster mode
 // toggle.  A record whose mode is enabled (or holds an unknown value) fails
 // closed; a disabled record, even with a non-zero generation from an earlier
-// toggle, decodes and is rewritten as V13 with every other field intact.
+// toggle, decodes and is rewritten as V14 with every other field intact.
 void testRetiredCrossClusterModeRecords(TestSuite& suite, const std::string& root)
 {
   auto encode = [](const char *header, auto& record) {
@@ -533,7 +533,7 @@ void testRetiredCrossClusterModeRecords(TestSuite& suite, const std::string& roo
     encoded.append(payload);
     return encoded;
   };
-  const std::string v13Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n";
+  const std::string v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n";
   for (uint32_t version : {10u, 11u, 12u})
   {
     for (uint8_t mode : {uint8_t(0), uint8_t(1), uint8_t(2)})
@@ -601,14 +601,141 @@ void testRetiredCrossClusterModeRecords(TestSuite& suite, const std::string& roo
         MothershipClusterRegistry registry(dbPath);
         reread = registry.getCluster(cluster.name, reloaded, &failure);
       }
-      std::string name = label + " disabled cluster record decodes and round-trips as V13";
+      std::string name = label + " disabled cluster record decodes and round-trips as V14";
       suite.expect(written && decoded && upserted && reread && loaded.clusterUUID == cluster.clusterUUID &&
-                       raw.size() > v13Header.size() && std::memcmp(raw.data(), v13Header.data(), v13Header.size()) == 0 &&
+                       raw.size() > v14Header.size() && std::memcmp(raw.data(), v14Header.data(), v14Header.size()) == 0 &&
                        reloaded.name.equals(cluster.name) && reloaded.clusterUUID == cluster.clusterUUID &&
                        reloaded.datacenterFragment == cluster.datacenterFragment &&
                        reloaded.lastRefreshFailure.equals(cluster.lastRefreshFailure) && reloaded.lastRefreshMs == 91,
                    name.c_str());
     }
+  }
+}
+
+// V14 appends the test cluster's fake-machine OS update configuration.  V13
+// records decode with it unconfigured and the next write upgrades them to V14;
+// a configured value round-trips only on a test cluster and only when valid;
+// an unknown future version is refused rather than misread.
+void testOSUpdateClusterRecordVersions(TestSuite& suite, const std::string& root)
+{
+  auto encode = [](const char *header, auto& record) {
+    String payload = {};
+    BitseryEngine::serialize(payload, record);
+    String encoded = {};
+    encoded.assign(header);
+    encoded.append(payload);
+    return encoded;
+  };
+  auto store = [&](const std::string& label, const MothershipProdigyCluster& cluster, const String& encoded) {
+    String dbPath; dbPath.assign((root + "/os-update-" + label).c_str());
+    String failure = {};
+    MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, MothershipClusterRegistry::registryColumnFamilies());
+    if (!db.write("clusters"_ctv, cluster.name, encoded, &failure))
+      std::fprintf(stderr, "os-update %s write: %s\n", label.c_str(), failure.c_str());
+    return dbPath;
+  };
+  auto v13Record = [](const MothershipProdigyCluster& cluster) {
+    MothershipProdigyClusterRecordV13 record = {};
+    record.cluster = cluster;
+    record.internalTransportProfile = cluster.internalTransportProfile;
+    return record;
+  };
+  MothershipTestOSUpdateConfig osUpdate = {};
+  osUpdate.osID.assign("ubuntu"_ctv);
+  osUpdate.osVersionID.assign("26.04"_ctv);
+  osUpdate.cadenceMs = 2'000;
+  osUpdate.commandRebootDeadlineMs = 90'000;
+  const std::string v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n";
+
+  {
+    MothershipProdigyCluster cluster = largeCluster(14);
+    auto record = v13Record(cluster);
+    String dbPath = store("v13", cluster, encode("PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n", record));
+    String failure = {};
+    MothershipProdigyCluster loaded = {};
+    bool decoded = false, upserted = false;
+    {
+      MothershipClusterRegistry registry(dbPath);
+      decoded = registry.getCluster(cluster.name, loaded, &failure);
+      loaded.lastRefreshMs = 141;
+      upserted = decoded && registry.upsertCluster(loaded, nullptr, &failure);
+    }
+    String raw = {};
+    {
+      MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, MothershipClusterRegistry::registryColumnFamilies());
+      (void)db.read("clusters"_ctv, cluster.name, raw, &failure);
+    }
+    MothershipProdigyCluster reloaded = {};
+    const bool reread = MothershipClusterRegistry(dbPath).getCluster(cluster.name, reloaded, &failure);
+    suite.expect(decoded && !loaded.test.osUpdate.configured() && loaded.test.osUpdate == MothershipTestOSUpdateConfig{} &&
+                     upserted && reread && reloaded.lastRefreshMs == 141 && reloaded.lastRefreshFailure.equals(cluster.lastRefreshFailure) &&
+                     raw.size() > v14Header.size() && std::memcmp(raw.data(), v14Header.data(), v14Header.size()) == 0,
+                 "a V13 cluster record decodes with osUpdate unconfigured and rewrites as V14");
+  }
+
+  MothershipProdigyCluster testCluster = largeCluster(15);
+  testCluster.deploymentMode = MothershipClusterDeploymentMode::test;
+  testCluster.test.specified = true;
+  testCluster.test.machineCount = 3;
+  auto v14 = [&](const MothershipProdigyCluster& cluster, const MothershipTestOSUpdateConfig& config) {
+    MothershipProdigyClusterRecordV14 record = {};
+    record.prior = v13Record(cluster);
+    record.osUpdate = config;
+    return encode("PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n", record);
+  };
+  {
+    String dbPath = store("v14-test", testCluster, v14(testCluster, osUpdate));
+    String failure = {};
+    MothershipProdigyCluster loaded = {};
+    const bool decoded = MothershipClusterRegistry(dbPath).getCluster(testCluster.name, loaded, &failure);
+    if (!decoded) std::fprintf(stderr, "os-update v14-test decode: %s\n", failure.c_str());
+    suite.expect(decoded && loaded.test.osUpdate == osUpdate, "a V14 test cluster record round-trips its osUpdate");
+  }
+  {
+    MothershipProdigyCluster local = largeCluster(16);
+    String dbPath = store("v14-local", local, v14(local, osUpdate));
+    MothershipProdigyCluster loaded = {};
+    suite.expect(!MothershipClusterRegistry(dbPath).getCluster(local.name, loaded),
+                 "a V14 record carrying osUpdate on a non-test cluster fails closed");
+  }
+  {
+    std::vector<MothershipTestOSUpdateConfig> invalid(5, osUpdate);
+    invalid[0].osID.assign("Ubuntu"_ctv);           // ID is lowercase
+    invalid[1].osVersionID.assign("-26.04"_ctv);    // must start alphanumeric
+    invalid[2].osVersionID.assign("26 04"_ctv);     // no spaces: one provider token
+    invalid[3].cadenceMs = 3'600'001;
+    invalid[4] = MothershipTestOSUpdateConfig{};
+    invalid[4].cadenceMs = 5;                       // unconfigured must be empty
+    bool allRefused = true;
+    for (size_t index = 0; index < invalid.size(); ++index)
+    {
+      String dbPath = store("v14-invalid-" + std::to_string(index), testCluster, v14(testCluster, invalid[index]));
+      MothershipProdigyCluster loaded = {};
+      if (mothershipTestOSUpdateConfigValid(invalid[index]) || MothershipClusterRegistry(dbPath).getCluster(testCluster.name, loaded))
+      {
+        std::fprintf(stderr, "os-update invalid case %zu was accepted\n", index);
+        allRefused = false;
+      }
+    }
+    suite.expect(allRefused && mothershipTestOSUpdateConfigValid(osUpdate) && mothershipTestOSUpdateConfigValid(MothershipTestOSUpdateConfig{}),
+                 "a V14 record with an invalid osUpdate fails closed");
+  }
+  {
+    MothershipProdigyClusterRecordV14 record = {};
+    record.prior = v13Record(testCluster);
+    String dbPath = store("v15", testCluster, encode("PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n", record));
+    MothershipProdigyCluster loaded = {};
+    suite.expect(!MothershipClusterRegistry(dbPath).getCluster(testCluster.name, loaded),
+                 "an unknown future cluster record version is refused");
+  }
+  {
+    String dbPath; dbPath.assign((root + "/os-update-upsert-local").c_str());
+    MothershipProdigyCluster local = largeCluster(17);
+    local.test.osUpdate = osUpdate;
+    String failure = {};
+    const bool upserted = MothershipClusterRegistry(dbPath).upsertCluster(local, nullptr, &failure);
+    suite.expect(!upserted && failure.equals("non-test clusters must not include test.osUpdate"_ctv),
+                 "a non-test cluster cannot be stored with test.osUpdate");
   }
 }
 
@@ -780,6 +907,7 @@ int main(int argc, char **argv)
   testRetiredFamilyStoreOpens(suite, root);
   testPreAccountClusterRecordsLoad(suite, root);
   testRetiredCrossClusterModeRecords(suite, root);
+  testOSUpdateClusterRecordVersions(suite, root);
   testSmallLegacyStoreConvertedInPlace(suite, root);
   testLegacyStoreRewrite(suite, root);
   testStoreAtSegmentCapRepaired(suite, root);

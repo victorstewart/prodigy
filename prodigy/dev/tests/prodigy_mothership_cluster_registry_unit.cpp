@@ -448,7 +448,7 @@ static bool equalOSUpdatePolicies(const Vector<OperatingSystemUpdatePolicy>& lhs
 
 static bool equalTestConfig(const MothershipProdigyClusterTestConfig& lhs, const MothershipProdigyClusterTestConfig& rhs)
 {
-  return lhs.specified == rhs.specified && lhs.workspaceRoot.equals(rhs.workspaceRoot) && lhs.machineCount == rhs.machineCount && lhs.spareMachineCount == rhs.spareMachineCount && lhs.machineLogicalCores == rhs.machineLogicalCores && lhs.machineMemoryMB == rhs.machineMemoryMB && lhs.machineStorageMB == rhs.machineStorageMB && lhs.storageDeviceCount == rhs.storageDeviceCount && lhs.storageDeviceMB == rhs.storageDeviceMB && lhs.brainBootstrapFamily == rhs.brainBootstrapFamily && lhs.enableFakeIpv4Boundary == rhs.enableFakeIpv4Boundary && lhs.fakePublicIngressSourcePreservingIPv4.equals(rhs.fakePublicIngressSourcePreservingIPv4) && lhs.interContainerMTU == rhs.interContainerMTU;
+  return lhs.specified == rhs.specified && lhs.workspaceRoot.equals(rhs.workspaceRoot) && lhs.machineCount == rhs.machineCount && lhs.spareMachineCount == rhs.spareMachineCount && lhs.machineLogicalCores == rhs.machineLogicalCores && lhs.machineMemoryMB == rhs.machineMemoryMB && lhs.machineStorageMB == rhs.machineStorageMB && lhs.storageDeviceCount == rhs.storageDeviceCount && lhs.storageDeviceMB == rhs.storageDeviceMB && lhs.brainBootstrapFamily == rhs.brainBootstrapFamily && lhs.enableFakeIpv4Boundary == rhs.enableFakeIpv4Boundary && lhs.fakePublicIngressSourcePreservingIPv4.equals(rhs.fakePublicIngressSourcePreservingIPv4) && lhs.interContainerMTU == rhs.interContainerMTU && lhs.osUpdate == rhs.osUpdate;
 }
 
 static bool equalGcpConfig(const MothershipProdigyClusterGcpConfig& lhs, const MothershipProdigyClusterGcpConfig& rhs)
@@ -2236,7 +2236,7 @@ int main(void)
 
   {
     constexpr auto v8Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=8\n\n"_ctv;
-    constexpr auto v13Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n"_ctv;
+    constexpr auto v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n"_ctv;
     String encoded = {};
     String failure = {};
     {
@@ -2244,9 +2244,9 @@ int main(void)
       suite.expect(database.read("clusters"_ctv, remoteVultrBGP.name, encoded, &failure),
                    "provider_managed_bgp_v8_record_read");
     }
-    const bool hasV13Header = encoded.size() >= v13Header.size() &&
-        std::memcmp(encoded.data(), v13Header.data(), v13Header.size()) == 0;
-    suite.expect(hasV13Header, "provider_managed_bgp_v13_header");
+    const bool hasV14Header = encoded.size() >= v14Header.size() &&
+        std::memcmp(encoded.data(), v14Header.data(), v14Header.size()) == 0;
+    suite.expect(hasV14Header, "provider_managed_bgp_v14_header");
 
     MothershipProdigyCluster loaded = {};
     suite.expect(MothershipClusterRegistry(dbPath).getCluster(remoteVultrBGP.name, loaded, &failure) &&
@@ -2495,9 +2495,9 @@ int main(void)
       TidesDB database(spareDbPath);
       suite.expect(database.read("clusters"_ctv, spare.name, encoded, &failure), "test_spare_v6_record_read");
     }
-    constexpr auto v13Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n"_ctv;
-    const bool hasV13Header = encoded.size() >= v13Header.size() && std::memcmp(encoded.data(), v13Header.data(), v13Header.size()) == 0;
-    suite.expect(hasV13Header, "test_spare_v13_header");
+    constexpr auto v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n"_ctv;
+    const bool hasV14Header = encoded.size() >= v14Header.size() && std::memcmp(encoded.data(), v14Header.data(), v14Header.size()) == 0;
+    suite.expect(hasV14Header, "test_spare_v14_header");
     MothershipProdigyCluster loadedSpare = {};
     suite.expect(MothershipClusterRegistry(spareDbPath).getCluster(spare.name, loadedSpare, &failure) && equalClusters(storedSpare, loadedSpare), "test_spare_v6_roundtrip");
     suite.expect(loadedSpare.bgpAuthorizedOriginPrefixes.empty(), "test_spare_v6_defaults_empty_bgp_origin_policy");
@@ -2570,10 +2570,10 @@ int main(void)
     }
     constexpr auto v5Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=5\n\n"_ctv;
     constexpr auto v4Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=4\n\n"_ctv;
-    constexpr auto v13Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n"_ctv;
-    bool hasV13Header = encodedOriginal.size() >= v13Header.size() &&
-                        std::memcmp(encodedOriginal.data(), v13Header.data(), v13Header.size()) == 0;
-    suite.expect(hasV13Header, "tls_profile_migrates_to_v13_record_header");
+    constexpr auto v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n"_ctv;
+    bool hasV14Header = encodedOriginal.size() >= v14Header.size() &&
+                        std::memcmp(encodedOriginal.data(), v14Header.data(), v14Header.size()) == 0;
+    suite.expect(hasV14Header, "tls_profile_migrates_to_v14_record_header");
 
     MothershipProdigyClusterRecordV5 aegisRecord = {};
     aegisRecord.cluster = storedLocalAdopted;

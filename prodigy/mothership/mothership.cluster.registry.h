@@ -377,6 +377,20 @@ static void serialize(S&& serializer, MothershipProdigyClusterRecordV13& record)
   serializer.container(record.publicIngressBindings, 2);
 }
 
+// V14 is V13 plus the test cluster's fake-machine OS update configuration.
+// Every write emits V14; V13 and older records decode with it unconfigured.
+struct MothershipProdigyClusterRecordV14 {
+  MothershipProdigyClusterRecordV13 prior;
+  MothershipTestOSUpdateConfig osUpdate;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipProdigyClusterRecordV14& record)
+{
+  serializer.object(record.prior);
+  serializer.object(record.osUpdate);
+}
+
 template <typename S>
 static void serialize(S&& serializer, MothershipProdigyClusterRecordV9& record)
 {
@@ -977,6 +991,7 @@ private:
   constexpr static auto clusterRecordV11Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=11\n\n"_ctv;
   constexpr static auto clusterRecordV12Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=12\n\n"_ctv;
   constexpr static auto clusterRecordV13Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n"_ctv;
+  constexpr static auto clusterRecordV14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n"_ctv;
 
   static void resolveDefaultDBPath(String& path)
   {
@@ -1145,21 +1160,25 @@ private:
     String serialized;
     serialized.append(value, valueSize);
 
-    const bool isV13 = recordHasHeader(serialized, clusterRecordV13Header);
+    const bool isV14 = recordHasHeader(serialized, clusterRecordV14Header);
+    const bool isV13 = isV14 || recordHasHeader(serialized, clusterRecordV13Header);
     const bool hasIngressBindings = recordHasHeader(serialized, clusterRecordV12Header);
     if (isV13 || hasIngressBindings || recordHasHeader(serialized, clusterRecordV11Header))
     {
       String payload = {};
-      const size_t headerSize = isV13 ? clusterRecordV13Header.size() :
+      const size_t headerSize = isV14 ? clusterRecordV14Header.size() : isV13 ? clusterRecordV13Header.size() :
           (hasIngressBindings ? clusterRecordV12Header.size() : clusterRecordV11Header.size());
       payload.assign(serialized.substr(headerSize, serialized.size() - headerSize, Copy::yes));
       MothershipProdigyClusterRecordV12 decoded = {};
       auto& record = decoded.prior;
+      MothershipTestOSUpdateConfig osUpdate = {};
       bool valid = false;
       if (isV13)
       {
-        MothershipProdigyClusterRecordV13 current = {};
-        valid = BitseryEngine::deserializeSafe(payload, current);
+        MothershipProdigyClusterRecordV14 versioned = {};
+        auto& current = versioned.prior;
+        valid = isV14 ? BitseryEngine::deserializeSafe(payload, versioned) : BitseryEngine::deserializeSafe(payload, current);
+        osUpdate = std::move(versioned.osUpdate);
         record.cluster = std::move(current.cluster);
         record.adoptedMachineRackUUIDs = std::move(current.adoptedMachineRackUUIDs);
         record.adoptedMachineUUIDs = std::move(current.adoptedMachineUUIDs);
@@ -1176,6 +1195,8 @@ private:
       // An enabled (or unknown) retired cross-cluster mode fails closed. A
       // disabled mode may carry a non-zero generation from an earlier toggle.
       if (!valid || record.retiredCrossClusterMode != 0 ||
+          !mothershipTestOSUpdateConfigValid(osUpdate) ||
+          (osUpdate.configured() && record.cluster.deploymentMode != MothershipClusterDeploymentMode::test) ||
           !mothershipTestPublicIngressBindingsValid(record.cluster, decoded.publicIngressBindings) ||
           record.adoptedMachineRackUUIDs.size() != record.cluster.machines.size() ||
           record.adoptedMachineUUIDs.size() != record.cluster.machines.size() ||
@@ -1193,6 +1214,7 @@ private:
       record.cluster.test.spareMachineCount = record.spareMachineCount;
       record.cluster.test.fakePublicIngressSourcePreservingIPv4 = std::move(record.fakePublicIngressSourcePreservingIPv4);
       record.cluster.test.fakePublicIngressBindings = std::move(decoded.publicIngressBindings);
+      record.cluster.test.osUpdate = std::move(osUpdate);
       record.cluster.providerManagedBGP = record.providerManagedBGP;
       record.cluster.bgpAuthorizedOriginPrefixes = std::move(record.bgpAuthorizedOriginPrefixes);
       record.cluster.acmeAccountName = std::move(record.acmeAccountName);
@@ -1453,9 +1475,11 @@ private:
 
   static void serializeClusterValue(const MothershipProdigyCluster& cluster, String& serialized)
   {
-    // Every write upgrades to V13. Older decoders remain supported above, but
+    // Every write upgrades to V14. Older decoders remain supported above, but
     // only for records whose retired cross-cluster mode was disabled.
-    MothershipProdigyClusterRecordV13 record = {};
+    MothershipProdigyClusterRecordV14 versioned = {};
+    versioned.osUpdate = cluster.test.osUpdate;
+    MothershipProdigyClusterRecordV13& record = versioned.prior;
     record.cluster = cluster;
     record.internalTransportProfile = cluster.internalTransportProfile;
     record.adoptedMachineRackUUIDs.reserve(cluster.machines.size());
@@ -1472,8 +1496,8 @@ private:
     record.acmeAccountName = cluster.acmeAccountName;
     record.publicIngressBindings = cluster.test.fakePublicIngressBindings;
     String payload = {};
-    BitseryEngine::serialize(payload, record);
-    serialized.assign(clusterRecordV13Header);
+    BitseryEngine::serialize(payload, versioned);
+    serialized.assign(clusterRecordV14Header);
     serialized.append(payload);
   }
 
@@ -2831,6 +2855,15 @@ private:
         return false;
       }
 
+      if (!mothershipTestOSUpdateConfigValid(cluster.test.osUpdate))
+      {
+        if (failure)
+        {
+          failure->assign("test.osUpdate requires an os-release ID and VERSION_ID of 1-64 [a-z0-9._-] characters (VERSION_ID may also use A-Z) and cadence and reboot deadline of at most 3600000 ms"_ctv);
+        }
+        return false;
+      }
+
       if (!mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(cluster.test.fakePublicIngressSourcePreservingIPv4) ||
           !mothershipTestPublicIngressBindingsValid(cluster, cluster.test.fakePublicIngressBindings) ||
           (!cluster.test.fakePublicIngressSourcePreservingIPv4.empty() && !cluster.test.enableFakeIpv4Boundary))
@@ -2928,6 +2961,11 @@ private:
       {
         failure->assign("non-test clusters must not include test fake public ingress source"_ctv);
       }
+      return false;
+    }
+    else if (cluster.test.osUpdate != MothershipTestOSUpdateConfig{})
+    {
+      if (failure) failure->assign("non-test clusters must not include test.osUpdate"_ctv);
       return false;
     }
     else if (cluster.test.specified)

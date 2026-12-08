@@ -2478,6 +2478,14 @@ static void printManagedCluster(const MothershipProdigyCluster& cluster)
                mothershipClusterTestBootstrapFamilyName(cluster.test.brainBootstrapFamily),
                int(cluster.test.enableFakeIpv4Boundary),
                unsigned(cluster.test.interContainerMTU));
+    if (cluster.test.osUpdate.configured())
+    {
+      String osID = cluster.test.osUpdate.osID;
+      String osVersionID = cluster.test.osUpdate.osVersionID;
+      basics_log("    test osUpdate osID=%s osVersionID=%s cadenceMs=%u commandRebootDeadlineMs=%u\n",
+                 osID.c_str(), osVersionID.c_str(), unsigned(cluster.test.osUpdate.cadenceMs),
+                 unsigned(cluster.test.osUpdate.commandRebootDeadlineMs));
+    }
   }
 
   for (const MothershipProdigyClusterMachineSchema& managedSchema : cluster.machineSchemas)
@@ -3809,11 +3817,30 @@ static bool mothershipCaptureVirtualDatacenterProviderOutput(
 
 static bool mothershipRunVirtualDatacenterProvider(Vector<String> arguments, String *output, String *failure,
                                                     uint64_t maximumOutputBytes = 64 * 1024, uint64_t timeoutMilliseconds = 30'000,
-                                                    bool killProcessGroup = false, int inheritedLifecycleLock = -1)
+                                                    bool killProcessGroup = false, int inheritedLifecycleLock = -1,
+                                                    const String *machineOSUpdate = nullptr)
 {
   int providerFD = -1;
   if (output) output->clear();
   if (mothershipCreateVirtualDatacenterProviderFD(providerFD, failure) == false) return false;
+
+  // Never pass an inherited OS update configuration through; add only the one
+  // this invocation was given.  Built before fork so the child only execs.
+  extern char **environ;
+  const size_t osUpdateNameSize = std::strlen(mothershipVirtualDatacenterOSUpdateEnvironmentName);
+  Vector<char *> envp = {};
+  for (char **entry = environ; entry != nullptr && *entry != nullptr; ++entry)
+  {
+    if (std::strncmp(*entry, mothershipVirtualDatacenterOSUpdateEnvironmentName, osUpdateNameSize) == 0 && (*entry)[osUpdateNameSize] == '=') continue;
+    envp.push_back(*entry);
+  }
+  String osUpdateEntry = {};
+  if (machineOSUpdate != nullptr && machineOSUpdate->size() > 0)
+  {
+    osUpdateEntry.snprintf<"{}={}"_ctv>(String(mothershipVirtualDatacenterOSUpdateEnvironmentName), *machineOSUpdate);
+    envp.push_back(const_cast<char *>(osUpdateEntry.c_str()));
+  }
+  envp.push_back(nullptr);
 
   String providerPath = {};
   providerPath.snprintf<"/proc/self/fd/{itoa}"_ctv>(uint64_t(providerFD));
@@ -3840,7 +3867,7 @@ static bool mothershipRunVirtualDatacenterProvider(Vector<String> arguments, Str
     if (killProcessGroup && ::setpgid(0, 0) != 0) _exit(127);
     if (output && (::dup2(stdoutPipe[1], STDOUT_FILENO) < 0)) _exit(127);
     if (output) { ::close(stdoutPipe[0]); ::close(stdoutPipe[1]); }
-    ::execv("/bin/bash", argv.data());
+    ::execve("/bin/bash", argv.data(), envp.data());
     _exit(127);
   }
   ::close(providerFD);
@@ -6702,9 +6729,11 @@ static bool mothershipStartVirtualDatacenterProvider(const MothershipProdigyClus
   {
     arguments.push_back(cluster.test.fakePublicIngressSourcePreservingIPv4);
   }
+  String osUpdate = {};
+  mothershipVirtualDatacenterOSUpdateEnvironmentValue(cluster, osUpdate);
   // Launch first clears the previous disposable workspace. Publish new OS
   // material only afterward; the provider waits for the final ready receipt.
-  return mothershipRunVirtualDatacenterProvider(std::move(arguments), failure) &&
+  return mothershipRunVirtualDatacenterProvider(std::move(arguments), nullptr, failure, 64 * 1024, 30'000, false, -1, &osUpdate) &&
       mothershipPrepareVirtualDatacenterSpare(cluster, netns.st_ino, failure);
 }
 
@@ -29234,6 +29263,43 @@ LOCAL_RUNTIME
             }
 
             request.test.interContainerMTU = uint32_t(value);
+          }
+          else if (testKey.equal("osUpdate"_ctv))
+          {
+            if (testField.value.type() != simdjson::dom::element_type::OBJECT)
+            {
+              basics_log("createCluster.test.osUpdate requires object\n");
+              exit(EXIT_FAILURE);
+            }
+            for (auto osField : testField.value.get_object())
+            {
+              String osKey = {};
+              osKey.setInvariant(osField.key.data(), osField.key.size());
+              uint64_t value = 0;
+              if (osKey.equal("osID"_ctv) || osKey.equal("osVersionID"_ctv))
+              {
+                if (osField.value.type() != simdjson::dom::element_type::STRING)
+                {
+                  basics_log("createCluster.test.osUpdate osID and osVersionID require strings\n");
+                  exit(EXIT_FAILURE);
+                }
+                (osKey.equal("osID"_ctv) ? request.test.osUpdate.osID : request.test.osUpdate.osVersionID)
+                    .assign(osField.value.get_c_str());
+              }
+              else if ((osKey.equal("cadenceMs"_ctv) || osKey.equal("commandRebootDeadlineMs"_ctv)) &&
+                       (osField.value.type() == simdjson::dom::element_type::INT64 ||
+                        osField.value.type() == simdjson::dom::element_type::UINT64) &&
+                       osField.value.get(value) == simdjson::SUCCESS && value <= UINT32_MAX)
+              {
+                (osKey.equal("cadenceMs"_ctv) ? request.test.osUpdate.cadenceMs : request.test.osUpdate.commandRebootDeadlineMs) =
+                    uint32_t(value);
+              }
+              else
+              {
+                basics_log("createCluster.test.osUpdate invalid field\n");
+                exit(EXIT_FAILURE);
+              }
+            }
           }
           else
           {

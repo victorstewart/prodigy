@@ -59,9 +59,15 @@ update_continuity_max_failures=0
 update_fault_receipt=
 upgrade_qualification_case=
 update_command_timeout=240
-os_update_restart_on_command="${PRODIGY_DEV_OS_UPDATE_RESTART_ON_COMMAND:-0}"
-os_update_command_timeout=90
-os_update_rollout_timeout=
+expect_os_update_recovery=0
+# -1 skips the check; 0 forbids any OS update reboot; N waits for N rebooted machines.
+expect_os_update_reboots=-1
+# Requested through createCluster test.osUpdate: Mothership gives every fake
+# machine this os-release identity and the Brains this update timing.
+test_os_release_id=
+test_os_release_version_id=
+test_os_update_cadence_ms=0
+test_os_update_command_reboot_deadline_ms=0
 master_index=0
 fault_mode=link
 fault_targets=
@@ -142,6 +148,7 @@ deploy_report_poll_interval_ms="${PRODIGY_DEV_DEPLOY_REPORT_POLL_INTERVAL_MS:-30
 deploy_mesh_mode=
 deploy_mesh_require_all=0
 declare -a required_log_substrings=()
+declare -a required_cluster_report_substrings=()
 
 while [[ $# -gt 0 ]]
 do
@@ -161,6 +168,9 @@ do
          ;;
       --require-brain-log-substring=*)
          required_log_substrings+=("${1#*=}")
+         ;;
+      --require-cluster-report-substring=*)
+         required_cluster_report_substrings+=("${1#*=}")
          ;;
       --existing-cluster-name=*)
          existing_cluster_name="${1#*=}"
@@ -195,7 +205,7 @@ do
          key="${key//-/_}"
          printf -v "${key}" '%s' "${1#*=}"
          ;;
-      --runner-mode=*|--manifest-path=*|--machines=*|--brains=*|--test-machine-logical-cores=*|--test-machine-memory-mb=*|--test-machine-storage-mb=*|--duration=*|--brain-bootstrap-family=*|--inter-container-mtu=*|--enable-fake-ipv4-boundary=*|--mothership-bin=*|--mothership-autoscale-interval-seconds=*|--mothership-update-prodigy-input=*|--mothership-update-start=*|--os-update-restart-on-command=*|--os-update-command-timeout=*|--os-update-rollout-timeout=*|--master-index=*|--fault-mode=*|--fault-targets=*|--fault-start=*|--fault-start-on-ready=*|--fault-duration=*|--fault-cycles=*|--fault-down=*|--fault-up=*|--post-fault-window=*|--fault-master-change-budget-ms=*|--update-master-change-budget-ms=*|--update-order-budget-ms=*|--expect-master-available=*|--expect-master-change=*|--expect-master-change-during-fault=*|--expect-peer-recovery=*|--expect-full-brain-registration=*|--deploy-plan-json=*|--deploy-container-zstd=*|--deploy-expect-accept=*|--deploy-expect-text=*|--deploy-second-plan-json=*|--deploy-second-container-zstd=*|--deploy-second-start=*|--deploy-second-expect-accept=*|--deploy-second-expect-text=*|--deploy-second-container-log-receipt=*|--deploy-third-plan-json=*|--deploy-third-container-zstd=*|--deploy-third-start=*|--deploy-third-expect-accept=*|--deploy-third-expect-text=*|--deploy-fourth-plan-json=*|--deploy-fourth-container-zstd=*|--deploy-fourth-start=*|--deploy-fourth-expect-accept=*|--deploy-fourth-expect-text=*|--deploy-fourth-container-log-receipt=*|--deploy-ping-port=*|--deploy-ping-payload=*|--deploy-ping-expect=*|--deploy-ping-all=*|--deploy-ping-after-fault=*|--deploy-skip-probe=*|--deploy-report-application=*|--deploy-report-version-id=*|--deploy-report-version-min=*|--deploy-report-attempts=*|--deploy-report-min-healthy=*|--deploy-report-max-healthy-min=*|--deploy-report-final-healthy-min=*|--deploy-report-final-healthy-max=*|--deploy-report-min-target=*|--deploy-report-max-target-min=*|--deploy-report-final-target-max=*|--deploy-report-min-deployed=*|--deploy-report-max-deployed-min=*|--deploy-report-final-deployed-max=*|--deploy-report-min-shard-groups=*|--deploy-report-max-shard-groups-min=*|--deploy-report-final-shard-groups-max=*|--deploy-report-max-crashes-max=*|--deploy-report-runtime-cores-min=*|--deploy-report-runtime-memory-min-mb=*|--deploy-report-runtime-storage-min-mb=*|--deploy-report-runtime-cores-max-min=*|--deploy-report-runtime-memory-max-min-mb=*|--deploy-report-runtime-storage-max-min-mb=*|--deploy-report-require-scaler=*|--deploy-report-require-scaler-value-min=*|--deploy-report-traffic-burst=*|--deploy-report-success-hold-ms=*|--deploy-report-floor-min-runtime-ms=*|--deploy-report-poll-interval-ms=*|--deploy-mesh-mode=*|--deploy-mesh-require-all=*)
+      --runner-mode=*|--manifest-path=*|--machines=*|--brains=*|--test-machine-logical-cores=*|--test-machine-memory-mb=*|--test-machine-storage-mb=*|--duration=*|--brain-bootstrap-family=*|--inter-container-mtu=*|--enable-fake-ipv4-boundary=*|--mothership-bin=*|--mothership-autoscale-interval-seconds=*|--mothership-update-prodigy-input=*|--mothership-update-start=*|--expect-os-update-recovery=*|--expect-os-update-reboots=*|--test-os-release-id=*|--test-os-release-version-id=*|--test-os-update-cadence-ms=*|--test-os-update-command-reboot-deadline-ms=*|--master-index=*|--fault-mode=*|--fault-targets=*|--fault-start=*|--fault-start-on-ready=*|--fault-duration=*|--fault-cycles=*|--fault-down=*|--fault-up=*|--post-fault-window=*|--fault-master-change-budget-ms=*|--update-master-change-budget-ms=*|--update-order-budget-ms=*|--expect-master-available=*|--expect-master-change=*|--expect-master-change-during-fault=*|--expect-peer-recovery=*|--expect-full-brain-registration=*|--deploy-plan-json=*|--deploy-container-zstd=*|--deploy-expect-accept=*|--deploy-expect-text=*|--deploy-second-plan-json=*|--deploy-second-container-zstd=*|--deploy-second-start=*|--deploy-second-expect-accept=*|--deploy-second-expect-text=*|--deploy-second-container-log-receipt=*|--deploy-third-plan-json=*|--deploy-third-container-zstd=*|--deploy-third-start=*|--deploy-third-expect-accept=*|--deploy-third-expect-text=*|--deploy-fourth-plan-json=*|--deploy-fourth-container-zstd=*|--deploy-fourth-start=*|--deploy-fourth-expect-accept=*|--deploy-fourth-expect-text=*|--deploy-fourth-container-log-receipt=*|--deploy-ping-port=*|--deploy-ping-payload=*|--deploy-ping-expect=*|--deploy-ping-all=*|--deploy-ping-after-fault=*|--deploy-skip-probe=*|--deploy-report-application=*|--deploy-report-version-id=*|--deploy-report-version-min=*|--deploy-report-attempts=*|--deploy-report-min-healthy=*|--deploy-report-max-healthy-min=*|--deploy-report-final-healthy-min=*|--deploy-report-final-healthy-max=*|--deploy-report-min-target=*|--deploy-report-max-target-min=*|--deploy-report-final-target-max=*|--deploy-report-min-deployed=*|--deploy-report-max-deployed-min=*|--deploy-report-final-deployed-max=*|--deploy-report-min-shard-groups=*|--deploy-report-max-shard-groups-min=*|--deploy-report-final-shard-groups-max=*|--deploy-report-max-crashes-max=*|--deploy-report-runtime-cores-min=*|--deploy-report-runtime-memory-min-mb=*|--deploy-report-runtime-storage-min-mb=*|--deploy-report-runtime-cores-max-min=*|--deploy-report-runtime-memory-max-min-mb=*|--deploy-report-runtime-storage-max-min-mb=*|--deploy-report-require-scaler=*|--deploy-report-require-scaler-value-min=*|--deploy-report-traffic-burst=*|--deploy-report-success-hold-ms=*|--deploy-report-floor-min-runtime-ms=*|--deploy-report-poll-interval-ms=*|--deploy-mesh-mode=*|--deploy-mesh-require-all=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
@@ -227,7 +237,8 @@ boolean()
    [[ "$1" == 0 || "$1" == 1 ]]
 }
 
-for value in "${machines}" "${brains}" "${test_machine_logical_cores}" "${test_machine_memory_mb}" "${test_machine_storage_mb}" "${duration}" "${inter_container_mtu}" "${mothership_autoscale_interval_seconds}" "${update_command_timeout}" "${update_continuity_probe_interval_ms}" "${update_continuity_max_failures}" "${fault_start}" "${fault_wait_timeout}" "${fault_duration}" "${fault_cycles}" "${fault_down}" "${fault_up}" "${post_fault_window}" "${deploy_fourth_start}" "${deploy_ping_port}" "${deploy_report_attempts}" "${deploy_report_poll_interval_ms}"
+[[ "${expect_os_update_reboots}" =~ ^(-1|0|[1-9][0-9]*)$ ]] || fail "--expect-os-update-reboots must be -1, 0, or a machine count"
+for value in "${test_os_update_cadence_ms}" "${test_os_update_command_reboot_deadline_ms}" "${machines}" "${brains}" "${test_machine_logical_cores}" "${test_machine_memory_mb}" "${test_machine_storage_mb}" "${duration}" "${inter_container_mtu}" "${mothership_autoscale_interval_seconds}" "${update_command_timeout}" "${update_continuity_probe_interval_ms}" "${update_continuity_max_failures}" "${fault_start}" "${fault_wait_timeout}" "${fault_duration}" "${fault_cycles}" "${fault_down}" "${fault_up}" "${post_fault_window}" "${deploy_fourth_start}" "${deploy_ping_port}" "${deploy_report_attempts}" "${deploy_report_poll_interval_ms}"
 do
    unsigned "${value}" || fail "numeric option is invalid: ${value}"
 done
@@ -241,7 +252,7 @@ fi
 [[ "${runner_mode}" == oneshot || "${runner_mode}" == persistent ]] || fail "runner mode must be oneshot or persistent"
 [[ "${brain_bootstrap_family}" =~ ^(ipv4|private6|public6|multihome6)$ ]] || fail "brain bootstrap family is invalid"
 [[ "${fault_mode}" =~ ^(link|crash|flap)$ ]] || fail "fault mode is invalid"
-for value in "${two_cluster_coexistence}" "${enable_fake_ipv4_boundary}" "${update_continuity_probe}" "${fault_start_on_ready}" "${expect_full_brain_registration}" "${deploy_expect_accept}" "${deploy_second_expect_accept}" "${deploy_third_expect_accept}" "${deploy_fourth_expect_accept}" "${deploy_ping_all}" "${deploy_ping_after_fault}" "${deploy_skip_probe}" "${deploy_report_version_min}" "${deploy_mesh_require_all}" "${os_update_restart_on_command}"
+for value in "${two_cluster_coexistence}" "${enable_fake_ipv4_boundary}" "${update_continuity_probe}" "${fault_start_on_ready}" "${expect_full_brain_registration}" "${deploy_expect_accept}" "${deploy_second_expect_accept}" "${deploy_third_expect_accept}" "${deploy_fourth_expect_accept}" "${deploy_ping_all}" "${deploy_ping_after_fault}" "${deploy_skip_probe}" "${deploy_report_version_min}" "${deploy_mesh_require_all}" "${expect_os_update_recovery}"
 do
    boolean "${value}" || fail "boolean option is invalid: ${value}"
 done
@@ -514,6 +525,10 @@ create_request="$(jq -nc \
    --argjson memory "${test_machine_memory_mb}" \
    --argjson storage "${test_machine_storage_mb}" \
    --argjson mtu "${inter_container_mtu}" \
+   --arg osID "${test_os_release_id}" \
+   --arg osVersionID "${test_os_release_version_id}" \
+   --argjson osCadence "${test_os_update_cadence_ms}" \
+   --argjson osDeadline "${test_os_update_command_reboot_deadline_ms}" \
    --argjson autoscale "${mothership_autoscale_interval_seconds}" \
    --argjson policies "${policies}" \
    --argjson drains "${PRODIGY_DEV_CONFIGURE_MAX_OS_DRAINS:-1}" \
@@ -525,7 +540,7 @@ create_request="$(jq -nc \
       nBrains:$brains,
       autoscaleIntervalSeconds:$autoscale,
       machineSchemas:[{schema:"test-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],
-      test:{
+      test:({
          machineCount:$machines,
          machineLogicalCores:$cores,
          machineMemoryMB:$memory,
@@ -533,7 +548,7 @@ create_request="$(jq -nc \
          brainBootstrapFamily:$family,
          enableFakeIpv4Boundary:($fake == "1"),
          interContainerMTU:$mtu
-      },
+      } + (if $osID == "" then {} else {osUpdate:{osID:$osID,osVersionID:$osVersionID,cadenceMs:$osCadence,commandRebootDeadlineMs:$osDeadline}} end)),
       osUpdatePolicies:$policies,
       osUpdatesEnabled:($enabled == "1"),
       maxOSDrains:$drains,
@@ -651,7 +666,38 @@ wait_cluster_healthy()
    return 1
 }
 
-wait_cluster_healthy || fail "test cluster did not become healthy"
+# A cluster created with OS updates starts updating as soon as its membership
+# settles, so some machine may already be draining or rebooting. Its initial
+# gate is formation: every machine reported under one master. The OS update
+# assertions below then decide recovery.
+wait_cluster_formed()
+{
+   local report="${tmpdir}/cluster-health.log"
+   local members=0
+   local masters=0
+   for _ in $(seq 1 600)
+   do
+      if cluster_report "${report}"
+      then
+         members="$(rg -c '^[[:space:]]*Machine: state=' "${report}" 2>/dev/null || true)"
+         masters="$(rg -c '^[[:space:]]*lifecycle .*currentMaster=1( |$)' "${report}" 2>/dev/null || true)"
+         if [[ "${members:-0}" -ge "${machines}" && "${masters:-0}" == 1 ]]
+         then
+            return 0
+         fi
+      fi
+      sleep 0.2
+   done
+   sed -n '1,240p' "${report}" >&2 || true
+   return 1
+}
+
+if [[ -n "${test_os_release_id}" ]]
+then
+   wait_cluster_formed || fail "test cluster did not form"
+else
+   wait_cluster_healthy || fail "test cluster did not become healthy"
+fi
 initial_report="${tmpdir}/cluster-initial.log"
 cluster_report "${initial_report}" || fail "initial cluster report failed"
 
@@ -1659,17 +1705,85 @@ then
    echo "DEPLOY_MESH_ASSERT success mode=${deploy_mesh_mode}"
 fi
 
+# The provider records each OS update reboot it performs; reading that record
+# is observation only. A count is per distinct machine.
+os_update_rebooted_machines()
+{
+   local record="${workspace_root}/machine-exits.log"
+   [[ -r "${record}" ]] || { echo 0; return; }
+   rg -o '^MOTHERSHIP_RUNTIME_OS_UPDATE_REBOOT epoch=[0-9]+ machine=([0-9]+) ' -r '$1' "${record}" | sort -u | wc -l
+}
+
+if [[ "${expect_os_update_reboots}" -gt 0 ]]
+then
+   rebooted=0
+   for _ in $(seq 1 600)
+   do
+      rebooted="$(os_update_rebooted_machines)"
+      [[ "${rebooted}" -lt "${expect_os_update_reboots}" ]] || break
+      sleep 0.2
+   done
+   if [[ "${rebooted}" -lt "${expect_os_update_reboots}" ]]
+   then
+      cluster_report "${tmpdir}/os-update-stalled.log" || true
+      cp "${workspace_root}/machine-exits.log" "${tmpdir}/os-update-machine-exits.log" 2>/dev/null || true
+      fail "OS update rebooted ${rebooted} machines; expected ${expect_os_update_reboots}"
+   fi
+   # A Brain that accepted each machine's new os-release never updates it
+   # again. Hold several cadence periods and require one reboot per machine.
+   sleep "${PRODIGY_DEV_OS_UPDATE_SETTLE_SECONDS:-10}"
+   reboots="$(rg -c '^MOTHERSHIP_RUNTIME_OS_UPDATE_REBOOT ' "${workspace_root}/machine-exits.log" || echo 0)"
+   rebooted="$(os_update_rebooted_machines)"
+   [[ "${reboots}" -eq "${rebooted}" ]] ||
+      fail "OS update rebooted ${rebooted} machines ${reboots} times; an updated machine was updated again"
+   echo "OS_UPDATE_REBOOT_ASSERT success machines=${rebooted}"
+elif [[ "${expect_os_update_reboots}" -eq 0 ]]
+then
+   rebooted="$(os_update_rebooted_machines)"
+   [[ "${rebooted}" -eq 0 ]] || fail "OS update rebooted ${rebooted} machines; expected none"
+   echo "OS_UPDATE_REBOOT_ASSERT success machines=0"
+fi
+
+# Recovery is judged after the reboots above, so the last rebooted machine
+# must be healthy again.
+if [[ "${expect_os_update_recovery}" == 1 ]]
+then
+   wait_cluster_healthy || fail "cluster did not recover from its configured OS update"
+fi
+
+for substring in "${required_cluster_report_substrings[@]}"
+do
+   found=0
+   report="${tmpdir}/required-cluster-report.log"
+   for _ in $(seq 1 "${PRODIGY_DEV_REQUIRE_CLUSTER_REPORT_ATTEMPTS:-120}")
+   do
+      if cluster_report "${report}" && rg -Fq "${substring}" "${report}"
+      then
+         found=1
+         break
+      fi
+      sleep 0.5
+   done
+   [[ "${found}" == 1 ]] || fail "cluster report omitted required substring: ${substring}"
+   echo "CLUSTER_REPORT_ASSERT success substring='${substring}'"
+done
+
+# Full registration is judged last: an OS update cluster's machines are only
+# all healthy again once their reboots and recovery have been observed above.
 if [[ "${expect_full_brain_registration}" == 1 ]]
 then
    final_registration_report="${tmpdir}/full-registration.log"
-   cluster_report "${final_registration_report}" || fail "full registration report failed"
-   registered="$(rg -c '^[[:space:]]*Machine: state=healthy role=brain ' "${final_registration_report}" 2>/dev/null || true)"
+   registered=0
+   for _ in $(seq 1 600)
+   do
+      if cluster_report "${final_registration_report}"
+      then
+         registered="$(rg -c '^[[:space:]]*Machine: state=healthy role=brain ' "${final_registration_report}" 2>/dev/null || true)"
+         [[ "${registered:-0}" -lt "${brains}" ]] || break
+      fi
+      sleep 0.2
+   done
    [[ "${registered:-0}" -ge "${brains}" ]] || fail "not all brains are registered"
-fi
-
-if [[ "${os_update_restart_on_command}" == 1 ]]
-then
-   wait_cluster_healthy || fail "cluster did not recover from its configured OS update"
 fi
 
 for substring in "${required_log_substrings[@]}"
