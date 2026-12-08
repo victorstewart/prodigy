@@ -652,9 +652,17 @@ inline bool BrainBase::hasSwitchboardWormholeForwardingPath(Machine *owner, Mach
          forward.nextHop.equals(reverse.sourceAddress) && forward.sourceAddress.equals(reverse.nextHop);
 }
 
+inline bool BrainBase::switchboardOverlayPublicationReady(const Machine *machine) const
+{
+  // A machine without a fragment, or any machine before the master has
+  // adopted every live identity, would be missing from the config and the
+  // receiving Neuron would delete the routes its traffic is using.
+  return machine != nullptr && machine->fragment != 0 && switchboardOverlayIdentitiesAuthoritative();
+}
+
 inline void BrainBase::sendNeuronSwitchboardOverlayRoutes(Machine *machine)
 {
-  if (neuronControlStreamActive(machine) == false)
+  if (neuronControlStreamActive(machine) == false || switchboardOverlayPublicationReady(machine) == false)
   {
     return;
   }
@@ -947,7 +955,7 @@ inline void BrainBase::sendNeuronSwitchboardStateSync(Machine *machine, bool rep
   Message::construct(machine->neuron.wBuffer, NeuronTopic::configureSwitchboardHostedIngressPrefixes, serializedHostedPrefixes);
 
   SwitchboardOverlayRoutingConfig overlayConfig = {};
-  if (buildSwitchboardOverlayRoutingConfig(machine, overlayConfig))
+  if (switchboardOverlayPublicationReady(machine) && buildSwitchboardOverlayRoutingConfig(machine, overlayConfig))
   {
     String serializedOverlayConfig = {};
     if (BitseryEngine::serialize(serializedOverlayConfig, overlayConfig))
@@ -24396,6 +24404,15 @@ public:
     return recoveringPersistedNeuronInventory && machine != nullptr && machine->fragment == 0 &&
            machine->state != MachineState::hardwareFailure &&
            machine->state != MachineState::decommissioning;
+  }
+
+  bool switchboardOverlayIdentitiesAuthoritative(void) const override
+  {
+    // The persisted-inventory fence adopts each live Neuron's reported
+    // fragment before routing resumes. Pairing unification is the point where
+    // every identity is authoritative; it replays the full state, overlay
+    // included, to every live Switchboard.
+    return recoveringPersistedNeuronInventory == false || recoveredNeuronPairingsUnified;
   }
 
   void requestNeuronPersistedInventory(Machine *machine)

@@ -1731,6 +1731,10 @@ public:
   void sendNeuronSwitchboardHostedIngressPrefixes(Machine *machine);
   void sendNeuronSwitchboardOverlayRoutes(void);
   void sendNeuronSwitchboardOverlayRoutes(Machine *machine);
+  // An overlay config replaces the Neuron's whole route and peer set. Publish
+  // one only from an authoritative view of every machine identity.
+  virtual bool switchboardOverlayIdentitiesAuthoritative(void) const { return true; }
+  bool switchboardOverlayPublicationReady(const Machine *machine) const;
   bool prepareNeuronPairingOverlay(Machine *machine, const uint8_t *peer);
   // An empty proof permits ordinary local/legacy reset semantics. Returning
   // false holds a protected reset without allowing the ordinary fallback.

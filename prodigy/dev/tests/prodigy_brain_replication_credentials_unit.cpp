@@ -12189,6 +12189,62 @@ static void testReplicatedBrainConfigReplaysFullSwitchboardState(TestSuite& suit
   suite.expect(sawRuntimeEnvironment, "replicate_brain_config_replays_runtime_environment");
 }
 
+// An overlay config replaces the Neuron's whole route and peer set. A newly
+// promoted master learns each fragment from that machine's state upload, so
+// it must not publish one until every live identity is authoritative.
+static void testSwitchboardOverlayWaitsForAuthoritativeIdentities(TestSuite& suite)
+{
+  ScopedFreshRing scopedRing = {};
+  TestBrain brain;
+  NoopBrainIaaS iaas;
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+
+  Machine target = {};
+  target.uuid = uint128_t(0x7701);
+  target.fragment = 0;
+  target.slug.assign("overlay-target"_ctv);
+  target.neuron.isFixedFile = true;
+  target.neuron.fslot = 8;
+  target.neuron.connected = true;
+  target.neuron.pendingSend = true;
+  target.neuron.machine = &target;
+  brain.machines.insert(&target);
+  brain.machinesByUUID.insert_or_assign(target.uuid, &target);
+
+  auto overlayQueued = [&](bool stateSync) {
+    target.neuron.wBuffer.clear();
+    if (stateSync) brain.sendNeuronSwitchboardStateSync(&target, false);
+    else brain.sendNeuronSwitchboardOverlayRoutes(&target);
+    bool queued = false;
+    forEachMessageInBuffer(target.neuron.wBuffer, [&](Message *message) {
+      queued = queued || NeuronTopic(message->topic) == NeuronTopic::configureSwitchboardOverlayRoutes;
+    });
+    return queued;
+  };
+
+  brain.recoveringPersistedNeuronInventory = true;
+  brain.recoveredNeuronPairingsUnified = false;
+  suite.expect(!overlayQueued(true) && !overlayQueued(false),
+               "switchboard_overlay_withheld_before_target_fragment_adoption");
+  target.fragment = 0x000203u;
+  suite.expect(!overlayQueued(true) && !overlayQueued(false),
+               "switchboard_overlay_withheld_until_every_identity_is_authoritative");
+  brain.recoveredNeuronPairingsUnified = true;
+  suite.expect(overlayQueued(true) && overlayQueued(false),
+               "switchboard_overlay_published_once_identities_are_authoritative");
+  brain.recoveringPersistedNeuronInventory = false;
+  brain.recoveredNeuronPairingsUnified = false;
+  suite.expect(overlayQueued(true), "switchboard_overlay_published_outside_inventory_recovery");
+  target.fragment = 0;
+  suite.expect(!overlayQueued(true), "switchboard_overlay_withheld_from_machine_without_fragment");
+
+  target.neuron.wBuffer.clear();
+  brain.machinesByUUID.erase(target.uuid);
+  brain.machines.erase(&target);
+}
+
 static void testSwitchboardStateSyncReplaysWhiteholes(TestSuite& suite)
 {
   ScopedFreshRing scopedRing = {};
@@ -45949,6 +46005,7 @@ int main(void)
       only != nullptr && strcmp(only, "recovered-wormhole-replay") == 0)
   {
     testSwitchboardStateSyncReplaysWhiteholes(suite);
+    testSwitchboardOverlayWaitsForAuthoritativeIdentities(suite);
     testRecoveredStatelessWormholesReplayAndAwaitAcknowledgement(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -46493,6 +46550,7 @@ int main(void)
   testMachineSchemaMutationsDriveManagedBudgetActions(suite);
   testReplicatedBrainConfigReplaysFullSwitchboardState(suite);
   testSwitchboardStateSyncReplaysWhiteholes(suite);
+  testSwitchboardOverlayWaitsForAuthoritativeIdentities(suite);
   testQuicWormholeStateRefreshReplaysToNeuronsFollowersAndContainers(suite);
   testQuicWormholeRotationAndNoopPaths(suite);
   testWormholeAddressLeasesReserveAndConflict(suite);
