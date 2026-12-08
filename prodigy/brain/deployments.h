@@ -8858,7 +8858,7 @@ public:
       reservedUnlaunchedStatefulWhiteholeTransfers.insert(successor);
     }
 
-    if (predecessor == nullptr || successor == nullptr || predecessor->machine != successor->machine ||
+    if (predecessor == nullptr || successor == nullptr ||
         predecessor->applicationID != successor->applicationID || predecessor->deploymentID != successor->deploymentID ||
         predecessor->applicationID != plan.config.applicationID || predecessor->deploymentID != plan.config.deploymentID() ||
         predecessor->isStateful == false || successor->isStateful == false ||
@@ -8868,10 +8868,19 @@ public:
     }
 
     // There is no existing tuple to preserve.  Let an ordinary fresh binding
-    // be created only when the predecessor had none.
+    // be created only when the predecessor had none.  That holds wherever the
+    // successor lands, including a spare machine after the predecessor's
+    // host was lost.
     if (predecessor->whiteholes.empty())
     {
       return true;
+    }
+
+    // A resolved source tuple belongs to its host; only a successor on that
+    // same machine can carry it.
+    if (predecessor->machine != successor->machine)
+    {
+      return false;
     }
 
     Vector<Whitehole> transferred = plan.whiteholes;

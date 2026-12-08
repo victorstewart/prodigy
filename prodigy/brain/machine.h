@@ -287,6 +287,10 @@ public:
   int64_t lastNeuronFailMs = 0;
   uint32_t sshRestartAttempts = 0;
   int64_t lastSshAttemptMs = 0;
+  // This Brain has seen the machine healthy, so its first boot is complete.
+  // Loss remediation then uses the steady-state windows rather than the
+  // creation-aware bootstrap allowance.
+  bool bootstrapObservedHealthy = false;
   int64_t lastUpdatedOSMs = 0;
   bool osUpdateCommandIssued = false;
   uint32_t hardRebootAttempts = 0;

@@ -38144,6 +38144,284 @@ static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachin
   suite.expect(brain.racks.contains(rackUUID) == false, "cluster_health_hard_reboot_timeout_removes_empty_rack");
 }
 
+// A machine created under a minute ago serves workloads and then crashes for
+// good. Its SSH remediation keeps failing, and the provider (a test cluster,
+// with no cloud identity) cannot power-cycle it. The Brain must still declare
+// hardware failure within a bounded budget, never waiting indefinitely.
+static void testBrainPermanentMachineLossEscalatesToHardwareFailureWithinBudget(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+
+  TestBrain brain = {};
+  TrackingBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+
+  Machine machine = {};
+  machine.uuid = uint128_t(0x5216);
+  machine.private4 = 0x0a00000f;
+  machine.state = MachineState::unknown;
+  machine.sshAddress.assign("127.0.0.1"_ctv);
+  machine.sshPort = 1;
+  machine.creationTimeMs = Time::now<TimeResolution::ms>() - 50'000;
+  machine.neuron.machine = &machine;
+  machine.neuron.connectTimeoutMs = 250;
+  machine.neuron.nDefaultAttemptsBudget = 3;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+  // The remediation stream this machine owns that is not already known.
+  auto remediationSSH = [&](MachineSSH *known = nullptr) -> MachineSSH * {
+    for (MachineSSH *ssh : brain.sshs)
+    {
+      if (ssh != nullptr && ssh != known && ssh->machine == &machine && ssh->remediationCanceled == false)
+      {
+        return ssh;
+      }
+    }
+    return nullptr;
+  };
+  // The SSH port refuses; its retry loop relabels the machine neuronRebooting.
+  // Hold each SSH inside its retry window so a slow test host cannot end it
+  // early; the soft and hard-reboot watchdogs own escalation regardless.
+  auto refuseSSH = [&](MachineSSH *ssh) {
+    if (ssh == nullptr || brain.sshs.contains(ssh) == false) return;
+    ssh->attemptDeadlineMs = std::max<int64_t>(ssh->attemptDeadlineMs, Time::now<TimeResolution::ms>() + 600'000);
+    brain.connectHandler(ssh, -ECONNREFUSED);
+    brain.closeHandler(ssh);
+  };
+
+  brain.handleMachineStateChange(&machine, MachineState::healthy);
+  suite.expect(machine.state == MachineState::healthy, "permanent_loss_machine_first_serves_healthy");
+
+  // The Neuron reconnect window exhausts: first SSH remediation.
+  brain.handleMachineStateChange(&machine, MachineState::missing);
+  MachineSSH *firstSSH = remediationSSH();
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  suite.expect(firstSSH != nullptr && machine.sshRestartAttempts == 1 && machine.softWatchdog != nullptr,
+               "permanent_loss_dispatches_first_ssh_remediation");
+  constexpr int64_t remediationStepBudgetMs = 10'000;
+  suite.expect(firstSSH != nullptr && firstSSH->attemptDeadlineMs > 0 &&
+                   firstSSH->attemptDeadlineMs - nowMs <= remediationStepBudgetMs,
+               "permanent_loss_ssh_window_ignores_bootstrap_allowance_after_healthy");
+  suite.expect(machine.softWatchdog != nullptr && machine.softWatchdog->timeoutMs() <= remediationStepBudgetMs,
+               "permanent_loss_soft_escalation_ignores_bootstrap_allowance_after_healthy");
+  refuseSSH(firstSSH);
+  suite.expect(machine.state == MachineState::neuronRebooting, "permanent_loss_ssh_retry_labels_neuron_rebooting");
+
+  // The next exhausted window dispatches the second and final SSH attempt.
+  brain.handleMachineStateChange(&machine, MachineState::missing);
+  MachineSSH *secondSSH = remediationSSH(firstSSH);
+  suite.expect(secondSSH != nullptr && secondSSH != firstSSH && machine.sshRestartAttempts == 2 &&
+                   machine.softWatchdog != nullptr,
+               "permanent_loss_dispatches_second_ssh_remediation");
+  refuseSSH(secondSSH);
+
+  // The SSH budget is spent; the pending soft check owns the escalation.
+  brain.handleMachineStateChange(&machine, MachineState::missing);
+  suite.expect(machine.state == MachineState::unresponsive && machine.sshRestartAttempts == 2 &&
+                   machine.softWatchdog != nullptr && iaas.hardRebootCalls == 0,
+               "permanent_loss_spent_ssh_budget_keeps_soft_escalation_owner");
+  refuseSSH(firstSSH);
+  refuseSSH(secondSSH);
+  suite.expect(machine.state == MachineState::neuronRebooting,
+               "permanent_loss_ssh_retry_relabels_spent_machine_neuron_rebooting");
+
+  // Soft escalation expires while the SSH retry loop holds the
+  // neuronRebooting label. That label is not an owned reconnect: escalate.
+  if (machine.softWatchdog != nullptr)
+  {
+    brain.dispatchTimeout(machine.softWatchdog);
+  }
+  suite.expect(iaas.hardRebootCalls == 0 && machine.hardRebootWatchdog != nullptr &&
+                   machine.hardRebootWatchdog->timeoutMs() <= int64_t(prodigyBrainHardRebootWatchdogMs),
+               "permanent_loss_without_provider_reboot_arms_bounded_failure_watchdog");
+  suite.expect(machine.state == MachineState::unresponsive, "permanent_loss_soft_escalation_marks_unresponsive");
+
+  // Further transport loss cannot extend the failure deadline.
+  TimeoutPacket *failureWatchdog = machine.hardRebootWatchdog;
+  brain.handleMachineStateChange(&machine, MachineState::missing);
+  refuseSSH(secondSSH);
+  brain.handleMachineStateChange(&machine, MachineState::missing);
+  suite.expect(failureWatchdog != nullptr && machine.hardRebootWatchdog == failureWatchdog,
+               "permanent_loss_repeated_missing_keeps_failure_deadline");
+
+  if (machine.hardRebootWatchdog != nullptr)
+  {
+    brain.dispatchTimeout(machine.hardRebootWatchdog);
+  }
+  suite.expect(iaas.reportHardwareFailureCalls == 1 && iaas.lastReportedHardwareFailureUUID == machine.uuid,
+               "permanent_loss_reports_hardware_failure");
+  suite.expect(machine.state == MachineState::hardwareFailure || machine.state == MachineState::decommissioning,
+               "permanent_loss_declares_machine_failed");
+
+  // A late transport loss leaves the failed machine terminal.
+  const MachineState terminalState = machine.state;
+  const size_t sshCount = brain.sshs.size();
+  brain.handleMachineStateChange(&machine, MachineState::missing);
+  suite.expect(machine.state == terminalState && brain.sshs.size() == sshCount,
+               "permanent_loss_late_missing_keeps_failed_machine_terminal");
+
+  brain.cancelMachineSoftWatchdog(&machine);
+  brain.cancelMachineHardRebootWatchdog(&machine);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+}
+
+// The all-masters stateful member on a lost machine is re-placed on the
+// healthy spare with a seeding strategy, and the deployment keeps running.
+static void testLostStatefulMemberIsReplacedOnSpareWithSeeding(TestSuite& suite)
+{
+  ScopedRing ring = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.brainConfig.datacenterFragment = 1;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  constexpr uint16_t applicationID = 62'070;
+  constexpr uint32_t memberCount = 3;
+  Rack racks[memberCount + 1] = {};
+  Machine machines[memberCount + 1] = {};
+  ContainerView *members[memberCount] = {};
+  for (uint32_t index = 0; index <= memberCount; ++index)
+  {
+    racks[index].uuid = uint128_t(0x620700 + index);
+    machines[index].uuid = uint128_t(0x530800 + index);
+    machines[index].private4 = 0x0a000020 + index;
+    machines[index].state = MachineState::healthy;
+    machines[index].runtimeReady = true;
+    machines[index].fragment = 0x1250 + index;
+    machines[index].rack = &racks[index];
+    machines[index].lifetime = MachineLifetime::reserved;
+    machines[index].hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machines[index].hardware.cpu.logicalCores = machines[index].ownedLogicalCores =
+        machines[index].totalLogicalCores = machines[index].nLogicalCores_available = 8;
+    machines[index].memoryMB_available = 8'192;
+    machines[index].storageMB_available = 8'192;
+    racks[index].machines.insert(&machines[index]);
+    brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+    brain.machines.insert(&machines[index]);
+    brain.machinesByUUID.insert_or_assign(machines[index].uuid, &machines[index]);
+  }
+  Machine& lostMachine = machines[memberCount - 1];
+  Machine& spareMachine = machines[memberCount];
+  lostMachine.neuron.machine = &lostMachine;
+  lostMachine.sshRestartAttempts = 2; // its SSH remediation has already failed
+  brain.neurons.insert(&lostMachine.neuron);
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, applicationID);
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.plan.stateful.neverShard = true;
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 1;
+  deployment.nTargetBase = deployment.nDeployedBase = deployment.nHealthyBase = memberCount;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
+
+  for (uint32_t index = 0; index < memberCount; ++index)
+  {
+    ContainerView *member = new ContainerView();
+    members[index] = member;
+    member->uuid = uint128_t(0x530900 + index);
+    member->deploymentID = deployment.plan.config.deploymentID();
+    member->applicationID = applicationID;
+    member->machine = &machines[index];
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::healthy;
+    member->runtimeReady = true;
+    member->isStateful = true;
+    member->shardGroup = 0;
+    member->fragment = 30 + index;
+    deployment.containers.insert(member);
+    deployment.containersByShardGroup.insert(0, member);
+    deployment.countPerMachine[&machines[index]] = 1;
+    deployment.countPerRack[&racks[index]] = 1;
+    deployment.racksByShardGroup[0].insert(&racks[index]);
+    brain.containers.insert_or_assign(member->uuid, member);
+    machines[index].upsertContainerIndexEntry(member->deploymentID, member);
+    prodigyDebitMachineScalarResources(&machines[index], deployment.plan.config, 1);
+  }
+  const uint128_t lostUUID = members[memberCount - 1]->uuid;
+
+  // The lost machine's Neuron window exhausts after its SSH budget is spent.
+  brain.handleMachineStateChange(&lostMachine, MachineState::missing);
+
+  ContainerView *replacement = nullptr;
+  for (ContainerView *candidate : deployment.containers)
+  {
+    if (candidate != nullptr && candidate->uuid != lostUUID && candidate->machine == &spareMachine &&
+        candidate->isStateful && candidate->shardGroup == 0)
+    {
+      replacement = candidate;
+      break;
+    }
+  }
+  const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 0);
+  suite.expect(deployment.state != DeploymentState::failed,
+               "lost_stateful_member_cross_machine_replacement_keeps_deployment_running");
+  suite.expect(brain.containers.contains(lostUUID) == false && replacement != nullptr &&
+                   replacement->state == ContainerState::scheduled,
+               "lost_stateful_member_is_replaced_on_spare");
+  suite.expect(replacement != nullptr && replacement->subscriptions.contains(roles.seeding),
+               "lost_stateful_member_replacement_seeds_from_surviving_members");
+  bool plannedSeeding = true;
+  if (replacement != nullptr && replacement->plannedWork != nullptr)
+  {
+    const StatefulWork *work = std::get_if<StatefulWork>(replacement->plannedWork);
+    plannedSeeding = work != nullptr && work->data == DataStrategy::seeding;
+  }
+  suite.expect(plannedSeeding, "lost_stateful_member_replacement_plans_seeding_strategy");
+  suite.expect(deployment.nDeployedBase == memberCount && deployment.countPerMachine.getIf(&spareMachine) == 1,
+               "lost_stateful_member_replacement_restores_target_count");
+
+  // The lost machine then escalates to hardware failure; that terminal
+  // transition keeps the seeded replacement and the running deployment.
+  if (lostMachine.softWatchdog != nullptr)
+  {
+    brain.dispatchTimeout(lostMachine.softWatchdog);
+  }
+  if (lostMachine.hardRebootWatchdog != nullptr)
+  {
+    brain.dispatchTimeout(lostMachine.hardRebootWatchdog);
+  }
+  suite.expect(lostMachine.state == MachineState::hardwareFailure || lostMachine.state == MachineState::decommissioning,
+               "lost_stateful_member_machine_escalates_to_hardware_failure");
+  suite.expect(deployment.state != DeploymentState::failed && replacement != nullptr &&
+                   deployment.containers.contains(replacement) && replacement->machine == &spareMachine &&
+                   deployment.nDeployedBase == memberCount,
+               "lost_stateful_member_replacement_survives_hardware_failure");
+
+  brain.cancelMachineSoftWatchdog(&lostMachine);
+  brain.cancelMachineHardRebootWatchdog(&lostMachine);
+  Vector<ContainerView *> remaining = {};
+  for (ContainerView *container : deployment.containers) remaining.push_back(container);
+  for (ContainerView *container : remaining)
+  {
+    if (container == nullptr) continue;
+    if (container->machine != nullptr) container->machine->removeContainerIndexEntry(container->deploymentID, container);
+    brain.containers.erase(container->uuid);
+    delete container;
+  }
+  deployment.containers.clear();
+  deployment.containersByShardGroup.clear();
+  deployment.waitingOnContainers.clear();
+  deployment.toSchedule.clear();
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  brain.deploymentsByApp.erase(applicationID);
+  brain.neurons.erase(&lostMachine.neuron);
+  for (uint32_t index = 0; index <= memberCount; ++index)
+  {
+    brain.machinesByUUID.erase(machines[index].uuid);
+    brain.machines.erase(&machines[index]);
+    brain.racks.erase(racks[index].uuid);
+  }
+  thisBrain = previousBrain;
+}
+
 static ClusterMachine makeCreatedBrainClusterMachineForTest(uint128_t uuid, const String& cloudID, const String& privateAddress, const String& publicAddress)
 {
   ClusterMachine machine = {};
@@ -44609,6 +44887,14 @@ int main(void)
     std::printf("PRIMARY_BALANCER_JOURNAL_PATH_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "machine-loss-remediation") == 0)
+  {
+    TestSuite suite = {};
+    testBrainPermanentMachineLossEscalatesToHardwareFailureWithinBudget(suite);
+    testLostStatefulMemberIsReplacedOnSpareWithSeeding(suite);
+    std::printf("MACHINE_LOSS_REMEDIATION_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "host-path-isolation") == 0)
   {
     TestSuite suite = {};
@@ -45965,6 +46251,8 @@ int main(void)
   testBrainHealthyRecoveryCancelsStaleSshRemediation(suite);
   testBrainSoftEscalationTimeoutPromotesMachineToHardReboot(suite);
   testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite);
+  testBrainPermanentMachineLossEscalatesToHardwareFailureWithinBudget(suite);
+  testLostStatefulMemberIsReplacedOnSpareWithSeeding(suite);
   testBrainNeuronHandlerAppliesMachineHardwareProfile(suite);
   testBrainReplaysHardwareReceivedBeforeTopologyAdmission(suite);
   testBrainHardwareReplayRetainsConcurrentInventory(suite);

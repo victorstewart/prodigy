@@ -32984,6 +32984,79 @@ public:
     }
   }
 
+  // The creation-aware bootstrap allowance covers only a host that has not
+  // completed its first boot. Once this Brain has seen the machine healthy,
+  // its loss is an ordinary host failure and uses the steady-state windows.
+  // A permanently dead young machine is still declared failed in bounded time.
+  static int64_t machineRemediationCreationTimeMs(const Machine *machine)
+  {
+    return (machine == nullptr || machine->bootstrapObservedHealthy) ? 0 : machine->creationTimeMs;
+  }
+
+  static uint32_t machineSoftEscalationTimeoutMs(const Machine *machine)
+  {
+    return BrainBase::machineBootstrapSoftEscalationTimeoutMs(
+        machineRemediationCreationTimeMs(machine),
+        machine->neuron.connectTimeoutMs,
+        machine->neuron.nDefaultAttemptsBudget);
+  }
+
+  void armMachineSoftWatchdog(Machine *machine, uint32_t timeoutMs)
+  {
+    cancelMachineSoftWatchdog(machine);
+    machine->softWatchdog = new TimeoutPacket();
+    machine->softWatchdog->flags = uint64_t(BrainTimeoutFlags::softEscalationCheck);
+    machine->softWatchdog->identifier = machine->uuid;
+    machine->softWatchdog->originator = machine;
+    machine->softWatchdog->dispatcher = this;
+    machine->softWatchdog->setTimeoutMs(timeoutMs);
+    RingDispatcher::installMultiplexee(machine->softWatchdog, this);
+    Ring::queueTimeout(machine->softWatchdog);
+  }
+
+  // Escalate an unrecovered machine to a provider hard reboot. A provider
+  // that cannot power-cycle it (no cloud identity, as for test-cluster
+  // machines, or a full lifecycle queue) leaves only the bounded final
+  // reconnect window: arm the hard-reboot watchdog directly so its expiry
+  // reports hardware failure and retires the host, instead of waiting forever.
+  void escalateMachineHardReboot(Machine *machine)
+  {
+    basics_log("machine hard reboot escalation uuid=%llu private4=%u hardRebootAttempts=%u creationTimeMs=%lld\n",
+               (unsigned long long)machine->uuid,
+               unsigned(machine->private4),
+               unsigned(machine->hardRebootAttempts + 1),
+               (long long)machine->creationTimeMs);
+    std::fprintf(stderr,
+                 "prodigy recovery hard reboot escalation uuid=%llu private4=%u generation=%llu attempt=%u\n",
+                 (unsigned long long)machine->uuid,
+                 unsigned(machine->private4),
+                 (unsigned long long)masterAuthorityRuntimeState.generation,
+                 unsigned(machine->hardRebootAttempts + 1));
+    if (queueMachineHardReboot(machine))
+    {
+      return;
+    }
+
+    std::fprintf(stderr,
+                 "prodigy recovery hard reboot unavailable uuid=%llu private4=%u generation=%llu watchdogMs=%u\n",
+                 (unsigned long long)machine->uuid,
+                 unsigned(machine->private4),
+                 (unsigned long long)masterAuthorityRuntimeState.generation,
+                 unsigned(prodigyBrainHardRebootWatchdogMs));
+    if (machine->hardRebootWatchdog == nullptr)
+    {
+      TimeoutPacket *timeout = new TimeoutPacket();
+      timeout->flags = uint64_t(BrainTimeoutFlags::hardRebootedMachine);
+      timeout->identifier = machine->uuid;
+      timeout->originator = machine;
+      timeout->dispatcher = this;
+      timeout->setTimeoutMs(prodigyBrainHardRebootWatchdogMs);
+      RingDispatcher::installMultiplexee(timeout, this);
+      Ring::queueTimeout(timeout);
+      machine->hardRebootWatchdog = timeout;
+    }
+  }
+
   void cancelOSUpdateCommandWatchdog(Machine *machine)
   {
     if (machine == nullptr)
@@ -33748,14 +33821,49 @@ public:
           RingDispatcher::eraseMultiplexee(packet);
           delete packet;
 
-          if (machine && machine->state != MachineState::healthy && machine->state != MachineState::neuronRebooting)
+          // Recovered, terminal, or already owned by a hard reboot or an OS
+          // update reboot watchdog: nothing to escalate.
+          if (machine->state == MachineState::healthy || machine->state == MachineState::hardRebooting ||
+              machine->state == MachineState::updatingOS || machine->state == MachineState::hardwareFailure ||
+              machine->state == MachineState::decommissioning)
           {
-            basics_log("machine soft escalation timeout uuid=%llu private4=%u state=%u creationTimeMs=%lld\n",
-                       (unsigned long long)machine->uuid,
-                       unsigned(machine->private4),
-                       unsigned(machine->state),
-                       (long long)machine->creationTimeMs);
-            // move to medium escalation
+            break;
+          }
+
+          // Owned process transitions keep their own bounded owners.
+          if (machineHasCurrentAuthenticatedBrainReturn(machine) || machine->inBinaryUpdate ||
+              workerBundleUpgradeTransitionPending(machine) || updateSelfFollowerTransitionPending(machine))
+          {
+            break;
+          }
+
+          // The SSH remediation's own reconnect loop also labels the machine
+          // neuronRebooting, so that state alone proves nothing. Only a still
+          // open, bounded Neuron reconnect window (such as the one a
+          // successful SSH restart arms) defers escalation, until it closes.
+          if (machine->neuron.reconnectAfterClose)
+          {
+            const int64_t nowMs = Time::now<TimeResolution::ms>();
+            if (machine->neuron.attemptDeadlineMs > nowMs)
+            {
+              armMachineSoftWatchdog(machine, uint32_t(machine->neuron.attemptDeadlineMs - nowMs) + 1);
+              break;
+            }
+          }
+
+          basics_log("machine soft escalation timeout uuid=%llu private4=%u state=%u creationTimeMs=%lld\n",
+                     (unsigned long long)machine->uuid,
+                     unsigned(machine->private4),
+                     unsigned(machine->state),
+                     (long long)machine->creationTimeMs);
+          // Move to medium escalation. An exhausted SSH budget already labeled
+          // the machine unresponsive and left this check as its owner.
+          if (machine->state == MachineState::unresponsive)
+          {
+            escalateMachineHardReboot(machine);
+          }
+          else
+          {
             handleMachineStateChange(machine, MachineState::unresponsive);
           }
           break;
@@ -35520,6 +35628,10 @@ public:
           }
           machine->neuronConnectFailStreak = 0;
           machine->brainConnectFailStreak = 0;
+          // The SSH budget belongs to one loss incident; a later loss starts
+          // its own bounded remediation.
+          machine->sshRestartAttempts = 0;
+          machine->bootstrapObservedHealthy = true;
           cancelMachineSoftWatchdog(machine);
           cancelMachineHardRebootWatchdog(machine);
           cancelOSUpdateCommandWatchdog(machine);
@@ -35828,6 +35940,15 @@ public:
           // by the time we get here, we could've already progressed past this stage and be on SSH or hard rebooting or even reported it failed..
           // so check that state first, then return if
 
+          // A machine already declared failed or retiring stays terminal: a
+          // late transport loss must not reopen remediation or make its
+          // stateful owners recoverable on the dead host again.
+          if (oldState == MachineState::hardwareFailure || oldState == MachineState::decommissioning)
+          {
+            machine->state = oldState;
+            break;
+          }
+
           bool handledExpectedOSUpdateReboot = false;
           switch (oldState)
           {
@@ -35966,10 +36087,26 @@ public:
           // to SSH in and restart the neuron so there's no point of pinging, the SSH
           // TCP connection serves the same purpose, and has 0 risk of packets being dropped.
 
-          // Budget: try SSH restart up to 2 times, then escalate to unresponsive
+          // An in-flight provider hard reboot owns this machine until its
+          // completion arms the bounded reboot watchdog, and that completion
+          // only arms it while the machine is still hardRebooting.
+          if (oldState == MachineState::hardRebooting)
+          {
+            machine->state = MachineState::hardRebooting;
+            co_return;
+          }
+
+          // Budget: try SSH restart up to 2 times, then escalate to unresponsive.
+          // A pending soft or hard-reboot watchdog owns the escalation. If its
+          // earlier owner was fenced, arm a fresh bounded check: a machine
+          // that stays missing must never wait for an event that cannot come.
           if (machine->sshRestartAttempts >= 2)
           {
             machine->state = MachineState::unresponsive; // medium escalation
+            if (machine->softWatchdog == nullptr && machine->hardRebootWatchdog == nullptr)
+            {
+              armMachineSoftWatchdog(machine, machineSoftEscalationTimeoutMs(machine));
+            }
             co_return;
           }
 
@@ -36003,7 +36140,7 @@ public:
           ssh->connectTimeoutMs = BrainBase::controlPlaneConnectTimeoutMs(isDevMode);
           ssh->nDefaultAttemptsBudget = BrainBase::controlPlaneConnectAttemptsBudget(isDevMode);
           uint32_t sshConnectAttemptTimeMs = BrainBase::machineInitialConnectAttemptTimeMs(
-              machine->creationTimeMs,
+              machineRemediationCreationTimeMs(machine),
               ssh->connectTimeoutMs,
               ssh->nDefaultAttemptsBudget);
           ssh->attemptForMs(sshConnectAttemptTimeMs);
@@ -36026,7 +36163,7 @@ public:
             if (targetMachine && isActiveMaster())
             {
               armMachineNeuronReconnect(targetMachine, BrainBase::machineInitialConnectAttemptTimeMs(
-                                                           targetMachine->creationTimeMs,
+                                                           machineRemediationCreationTimeMs(targetMachine),
                                                            targetMachine->neuron.connectTimeoutMs,
                                                            targetMachine->neuron.nDefaultAttemptsBudget));
             }
@@ -36050,21 +36187,13 @@ public:
                        unsigned(machine->sshRestartAttempts));
           ssh->attemptConnect();
 
-          // Arm a short watchdog to escalate if the SSH restart does not restore health
-          cancelMachineSoftWatchdog(machine);
-          machine->softWatchdog = new TimeoutPacket();
-          machine->softWatchdog->flags = uint64_t(BrainTimeoutFlags::softEscalationCheck);
-          machine->softWatchdog->identifier = machine->uuid;
-          machine->softWatchdog->originator = machine;
-          machine->softWatchdog->dispatcher = this;
+          // Arm a short watchdog to escalate if the SSH restart does not restore health.
           // Freshly bootstrapped machines can legitimately take much longer than 1s
           // before neuron/brain control sockets accept. Keep the SSH-restart escalation
-          // path creation-aware so a brand-new machine is not hard-rebooted immediately.
-          uint32_t softEscalationTimeoutMs = BrainBase::machineBootstrapSoftEscalationTimeoutMs(
-              machine->creationTimeMs,
-              machine->neuron.connectTimeoutMs,
-              machine->neuron.nDefaultAttemptsBudget);
-          machine->softWatchdog->setTimeoutMs(softEscalationTimeoutMs);
+          // path creation-aware so a brand-new machine is not hard-rebooted immediately,
+          // but only until it has once been healthy.
+          uint32_t softEscalationTimeoutMs = machineSoftEscalationTimeoutMs(machine);
+          armMachineSoftWatchdog(machine, softEscalationTimeoutMs);
           basics_log("machine missing remediation uuid=%llu private4=%u sshWindowMs=%u softTimeoutMs=%u creationTimeMs=%lld sshRestartAttempts=%u\n",
                      (unsigned long long)machine->uuid,
                      unsigned(machine->private4),
@@ -36072,26 +36201,22 @@ public:
                      softEscalationTimeoutMs,
                      (long long)machine->creationTimeMs,
                      unsigned(machine->sshRestartAttempts));
-          RingDispatcher::installMultiplexee(machine->softWatchdog, this);
-          Ring::queueTimeout(machine->softWatchdog);
 
           break;
         }
       case MachineState::unresponsive:
         {
+          // A late SSH failure cannot start a second reboot while the first
+          // provider reboot still owns the machine, nor reopen a terminal one.
+          if (oldState == MachineState::hardRebooting || oldState == MachineState::hardwareFailure ||
+              oldState == MachineState::decommissioning)
+          {
+            machine->state = oldState;
+            break;
+          }
+
           // SSH was unable to connect; escalate to IaaS hard reboot.
-          basics_log("machine hard reboot escalation uuid=%llu private4=%u hardRebootAttempts=%u creationTimeMs=%lld\n",
-                     (unsigned long long)machine->uuid,
-                     unsigned(machine->private4),
-                     unsigned(machine->hardRebootAttempts + 1),
-                     (long long)machine->creationTimeMs);
-          std::fprintf(stderr,
-                       "prodigy recovery hard reboot escalation uuid=%llu private4=%u generation=%llu attempt=%u\n",
-                       (unsigned long long)machine->uuid,
-                       unsigned(machine->private4),
-                       (unsigned long long)masterAuthorityRuntimeState.generation,
-                       unsigned(machine->hardRebootAttempts + 1));
-          (void)queueMachineHardReboot(machine);
+          escalateMachineHardReboot(machine);
 
           break;
         }
