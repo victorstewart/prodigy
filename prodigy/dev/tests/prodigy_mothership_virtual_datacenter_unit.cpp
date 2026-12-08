@@ -1218,6 +1218,45 @@ edge_present=1
   std::filesystem::remove_all(temporary, error);
 }
 
+// The provider preflight must name every tool the fake public boundary needs,
+// so a host without one fails before setup with the missing tool's name rather
+// than silently partway through creating the boundary.
+static void testFakeBoundaryPreflightRequiresEthtool(TestSuite& suite)
+{
+  std::string sourcePath = __FILE__;
+  const size_t root = sourcePath.rfind("/dev/tests/");
+  if (root == std::string::npos) { suite.expect(false, "boundary_preflight_locates_provider_owner"); return; }
+  sourcePath.resize(root); sourcePath += "/mothership/mothership.virtual.datacenter.provider.sh";
+  String source = {};
+  if (!mothershipVDCRead(String(sourcePath.c_str()), source, 1024 * 1024))
+  { suite.expect(false, "boundary_preflight_reads_provider_owner"); return; }
+  std::string text(reinterpret_cast<const char *>(source.data()), source.size());
+  const size_t begin = text.find("\nrequired=(");
+  const size_t loop = begin == std::string::npos ? std::string::npos : text.find("for command in \"${required[@]}\"", begin);
+  const size_t end = loop == std::string::npos ? std::string::npos : text.find("\ndone\n", loop);
+  suite.expect(begin != std::string::npos && end != std::string::npos, "boundary_preflight_extracts_provider_requirements");
+  if (begin == std::string::npos || end == std::string::npos) return;
+  // Every tool is present except ethtool, so only ethtool can stop the preflight.
+  std::string script = "set -uo pipefail\n"
+                       "command() { [[ \"$1\" == -v && \"$2\" != ethtool ]]; }\n"
+                       "spare_machine_count=0\nstorage_device_count=0\nfake_boundary=1\n"
+                       "output=\"$( (" + text.substr(begin + 1, end + 5 - (begin + 1)) + ") 2>&1 )\"; status=$?\n"
+                       "[[ \"$status\" == 2 && \"$output\" == *\"requires ethtool\"* ]]\n";
+  char temporary[] = "./vdc-boundary-preflight-unit.XXXXXX";
+  if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "boundary_preflight_creates_owned_directory"); return; }
+  String path = {}, failure = {};
+  mothershipVirtualDatacenterPath(String(temporary), "probe.sh", path);
+  const bool written = mothershipVirtualDatacenterWriteFile(path, String(script.c_str()), 0700, &failure);
+  const pid_t child = written ? ::fork() : -1;
+  if (child == 0) { if (::chdir(temporary) != 0) _exit(125); ::execl("/bin/bash", "bash", "probe.sh", static_cast<char *>(nullptr)); _exit(127); }
+  int status = 0; pid_t waited = -1;
+  if (child > 0) do { waited = ::waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+  suite.expect(written && child > 0 && waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+               "fake_boundary_preflight_names_missing_ethtool");
+  std::error_code error;
+  std::filesystem::remove_all(temporary, error);
+}
+
 static void testStopCleanupContractFailsClosed(TestSuite& suite)
 {
   std::string sourcePath = __FILE__;
@@ -1417,6 +1456,7 @@ int main(void)
   testFreshProviderOwnsPrivateNetnsHandleDirectory(suite);
   testCleanupReceiptBindsExactOwnedRuntime(suite);
   testCleanupResourceVerifierRejectsOwnedResidue(suite);
+  testFakeBoundaryPreflightRequiresEthtool(suite);
   testStopCleanupContractFailsClosed(suite);
   testAbsentCgroupScopeRestorationIsIdempotent(suite);
   testShortRuntimeBoundaryNamesRemainOwned(suite);

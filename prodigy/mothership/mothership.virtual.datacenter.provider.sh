@@ -2543,7 +2543,8 @@ required=(btrfs find findmnt flock install ip mkfs.btrfs mount mountpoint mv pyt
 [[ "${storage_device_count}" -eq 0 ]] || required+=(mkfs.ext4)
 if [[ "${fake_boundary}" == "1" ]]
 then
-   required+=(bpftool ip6tables iptables sysctl tc)
+   # ethtool disables TX checksum offload on the owned boundary edge.
+   required+=(bpftool ethtool ip6tables iptables sysctl tc)
 fi
 for command in "${required[@]}"
 do
