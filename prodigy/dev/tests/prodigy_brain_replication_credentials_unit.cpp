@@ -15253,6 +15253,130 @@ static void testAdmittedSameDigestRetryResumesDurableCoordinator(TestSuite& suit
   thisNeuron = previousRetryNeuron;
 }
 
+// An admitted update whose observation outlived its 30 s window renews it.
+// The master's own staging probe completes asynchronously; renewal must wait
+// for it instead of rejecting a renewal whose capacity is merely in flight.
+static void testAdmittedUpdateRenewalWaitsForLocalCapacityProbe(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing ring = {};
+  ScopedSocketPair sockets = {};
+  if (!sockets.create(suite, "admitted_renewal_creates_socket")) return;
+  TestBrain brain = {};
+  TestNeuron localNeuron = {};
+  localNeuron.uuid = uint128_t(0x8130);
+  String sourceDigest = {};
+  for (uint32_t index = 0; index < 64; ++index) sourceDigest.append('a');
+  localNeuron.setInstalledBundleDigestForTest(sourceDigest);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &localNeuron;
+  brain.nBrains = 1;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.boottimens = 930;
+  brain.brainConfig.clusterUUID = uint128_t(0x8133);
+  brain.masterAuthorityRuntimeState.generation = 93;
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = 93;
+  String failure = {};
+  suite.require(brain.configureUpdateSelfFollowerConcurrency(1, &failure), "admitted_renewal_configures_serial_policy");
+  brain.updateSelfState = Brain::UpdateSelfState::waitingForFollowerReboots;
+  brain.updateSelfExpectedEchos = 2;
+  const String bundle = "admitted-renewal-bundle"_ctv;
+  suite.require(prodigyComputeSHA256Hex(bundle, brain.updateSelfWorkerExpectedBundleSHA256, &failure),
+                "admitted_renewal_computes_digest");
+  Machine localMachine = {};
+  localMachine.uuid = localNeuron.uuid;
+  localMachine.isThisMachine = true;
+  localMachine.isBrain = true;
+  localMachine.state = MachineState::healthy;
+  localMachine.runtimeReady = true;
+  brain.machines.insert(&localMachine);
+  brain.machinesByUUID.insert_or_assign(localMachine.uuid, &localMachine);
+  brain.persistedMachineInventoryUploaded.insert(localMachine.uuid);
+  brain.persistedMachineStateUploadPlansByMachine.insert_or_assign(localMachine.uuid, Vector<String>{});
+  brain.updateSelfFollowerBootNsByPeerKey.insert_or_assign(uint128_t(0x8131), 800);
+  brain.updateSelfFollowerBootNsByPeerKey.insert_or_assign(uint128_t(0x8132), 800);
+  brain.updateSelfTransitionIssuedPeerKeys.insert(uint128_t(0x8131));
+  brain.updateSelfFollowerReadyPeerKeys.insert(uint128_t(0x8131));
+
+  String contractDigest = {};
+  for (uint32_t index = 0; index < 64; ++index) contractDigest.append('c');
+  ProdigyUpgradeAdmissionReportRequest capacityRequest = {};
+  capacityRequest.operationID.assignItoh(uint128_t(0x8134));
+  capacityRequest.targetBundleSHA256.assign(brain.updateSelfWorkerExpectedBundleSHA256);
+  capacityRequest.targetContractSHA256.assign(contractDigest);
+  capacityRequest.requiredStagingBytes = 1;
+  brain.beginUpgradeAdmissionObservation(&capacityRequest);
+  for (uint32_t attempt = 0; attempt < 20 && !brain.upgradeAdmissionObservation.localCapacityMeasurementComplete; ++attempt)
+    ring.runFor(10);
+  MothershipUpgradeAdmissionReport report = {};
+  brain.collectUpgradeAdmissionReport(report);
+  suite.require(report.observationComplete && report.stagingCapacityComplete,
+                "admitted_renewal_has_current_admitted_observation");
+  ProdigyAdmittedUpdateRequest admitted = {};
+  admitted.version = 2;
+  admitted.operationID.assign(capacityRequest.operationID);
+  admitted.sourceBundleSHA256.assign(sourceDigest);
+  admitted.targetBundleSHA256.assign(brain.updateSelfWorkerExpectedBundleSHA256);
+  admitted.targetContractSHA256.assign(contractDigest);
+  admitted.requiredStagingBytes = 1;
+  admitted.authorityGeneration = report.authorityGeneration;
+  admitted.masterUUID = report.masterUUID;
+  admitted.masterBootNs = report.masterBootNs;
+  admitted.receiptVersion = report.observationReceiptVersion;
+  admitted.nonce = report.observationNonce;
+  admitted.brainConcurrency = ProdigyUpdateSelfMinimumConcurrency;
+  Mothership mothership = {};
+  mothership.isFixedFile = true;
+  mothership.fslot = sockets.adoptLeftIntoFixedFileSlot();
+  const bool connected = mothership.fslot >= 0 && brain.activateMothershipConnection(&mothership);
+  String requestBuffer = {};
+  Message *message = buildMothershipMessage(requestBuffer, MothershipTopic::updateProdigy, bundle);
+  auto pending = std::make_shared<Brain::PendingMothershipUpdateArtifact>();
+  pending->stream = &mothership;
+  pending->streamIncarnation = mothership.connectionIncarnation;
+  pending->authorityEpoch = brain.masterAuthorityEpoch;
+  pending->requestFrame = String(reinterpret_cast<uint8_t *>(message), message->size, Copy::yes, message->size);
+  pending->digest = brain.updateSelfWorkerExpectedBundleSHA256;
+  pending->phase = Brain::PendingMothershipUpdateArtifact::Phase::published;
+  pending->fsyncSucceeded = true;
+  pending->admitted = true;
+  pending->responseTopic = MothershipTopic::updateProdigyAdmitted;
+  pending->admittedRequest = admitted;
+  pending->admittedClusterUUID = brain.brainConfig.clusterUUID;
+  pending->admittedTargetContractSHA256 = contractDigest;
+  pending->hasExplicitFollowerConcurrency = true;
+  pending->requestedFollowerConcurrency = 1;
+  if (suite.require(connected && brain.capturePendingAdmittedUpdateCohort(*pending),
+                    "admitted_renewal_captures_admitted_cohort"))
+  {
+    brain.pendingMothershipUpdateArtifact = pending;
+    // Age the admitted observation past its window, then renew it. The new
+    // local capacity probe is queued but its completion has not run yet.
+    brain.upgradeAdmissionObservation.requestedAtMs = Time::msSinceBoot() - 31'000;
+    suite.require(brain.beginPendingAdmittedUpdateObservationRenewal(pending), "admitted_renewal_begins");
+    suite.require(!brain.upgradeAdmissionObservation.localCapacityMeasurementComplete,
+                  "admitted_renewal_local_capacity_probe_in_flight");
+    brain.reconcilePendingAdmittedUpdateObservationRenewal();
+    suite.expect(brain.pendingMothershipUpdateArtifact == pending && pending->admissionObservationRenewalPending,
+                 "admitted_renewal_waits_for_in_flight_local_capacity_probe");
+    for (uint32_t attempt = 0; attempt < 20 && !brain.upgradeAdmissionObservation.localCapacityMeasurementComplete; ++attempt)
+      ring.runFor(10);
+    brain.reconcilePendingAdmittedUpdateObservationRenewal();
+    suite.expect(brain.pendingMothershipUpdateArtifact == nullptr && !pending->admissionObservationRenewalPending,
+                 "admitted_renewal_dispatches_after_local_capacity_probe_completes");
+  }
+  brain.activeMotherships.erase(&mothership);
+  if (brain.artifactIO)
+  {
+    suite.expect(quiesceArtifactIOForTest(brain.artifactIO.get()), "admitted_renewal_quiesces_admission_observation_io");
+    brain.artifactIO.reset();
+  }
+  brain.machinesByUUID.erase(localMachine.uuid);
+  brain.machines.erase(&localMachine);
+  thisNeuron = previousNeuron;
+}
+
 static void testUpdateSelfPeerRegistrationCreditsBootNsChange(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -45549,6 +45673,7 @@ int main(void)
   {
     testUpdateSelfFollowerConcurrencySchedulesDurableRecovery(suite);
     testAdmittedSameDigestRetryResumesDurableCoordinator(suite);
+    testAdmittedUpdateRenewalWaitsForLocalCapacityProbe(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "update-self-relinquish") == 0)
@@ -46046,6 +46171,7 @@ int main(void)
     testUpdateSelfBundleEchoTransitionsFollowersAndQueuesTransition(suite);
     testUpdateSelfFollowerConcurrencySchedulesDurableRecovery(suite);
     testAdmittedSameDigestRetryResumesDurableCoordinator(suite);
+    testAdmittedUpdateRenewalWaitsForLocalCapacityProbe(suite);
     testUpdateSelfPeerRegistrationCreditsBootNsChange(suite);
     testUpdateSelfPeerRegistrationCreditsReconnectWithoutBootNsChange(suite);
     testMaybeRelinquishMasterWaitsForRuntimeWitness(suite);
@@ -46389,6 +46515,7 @@ int main(void)
   testUpdateSelfBundleEchoTransitionsFollowersAndQueuesTransition(suite);
   testUpdateSelfFollowerConcurrencySchedulesDurableRecovery(suite);
   testAdmittedSameDigestRetryResumesDurableCoordinator(suite);
+  testAdmittedUpdateRenewalWaitsForLocalCapacityProbe(suite);
   testUpdateSelfPeerRegistrationCreditsBootNsChange(suite);
   testUpdateSelfPeerRegistrationCreditsReconnectWithoutBootNsChange(suite);
   testMaybeRelinquishMasterWaitsForRuntimeWitness(suite);

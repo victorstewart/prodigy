@@ -48639,7 +48639,10 @@ public:
     { rejectPendingMothershipUpdateArtifact(pending, "admitted update observation renewal timed out or was superseded"_ctv); return; }
     MothershipUpgradeAdmissionReport report = {};
     collectUpgradeAdmissionReport(report);
-    if (!report.observationComplete) return;
+    // The master's own staging probe runs on the artifact thread, often behind
+    // the admitted bundle's proof. Judge the renewal only once every capacity
+    // response is in; a failed probe still completes and still rejects below.
+    if (!report.observationComplete || !report.stagingCapacityResponsesComplete) return;
     ProdigyAdmittedUpdateRequest renewed = pending->admittedRequest;
     renewed.receiptVersion = pending->admissionRenewalReceiptVersion; renewed.nonce = pending->admissionRenewalNonce;
     if (!admittedUpdateObservationIsCurrent(renewed, pending->minimumHealthyBrains) || !pendingAdmittedUpdateCohortMatches(*pending, report))
