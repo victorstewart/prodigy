@@ -7,6 +7,14 @@ if (NOT EXISTS "${GENERATOR}")
    message(FATAL_ERROR "upgrade contract generator is missing")
 endif()
 
+# The producer must declare the retirement journal reader this source builds,
+# not a remembered constant, so read the expected version from its definition.
+file(READ "${PRODIGY_ROOT}/prodigy/container.retirement.version.h" RETIREMENT_READER_DEFINITION)
+if (NOT RETIREMENT_READER_DEFINITION MATCHES "inline constexpr uint8_t prodigyHotContainerRetirementJournalVersion = ([0-9]+);")
+   message(FATAL_ERROR "missing container retirement journal reader version")
+endif()
+set(EXPECTED_RETIREMENT_READER "${CMAKE_MATCH_1}")
+
 set(WORK "${CMAKE_CURRENT_BINARY_DIR}/upgrade-compatibility-contract-producer-unit")
 file(REMOVE_RECURSE "${WORK}")
 file(MAKE_DIRECTORY "${WORK}")
@@ -53,7 +61,7 @@ if (NOT DEFAULT_PRIMARY_HANDOFF EQUAL 1)
 endif()
 if (NOT DEFAULT_RELEASE STREQUAL "local-build-unqualified" OR NOT DEFAULT_DISPOSITION STREQUAL "unsupported" OR
     NOT DEFAULT_IDENTITY_MODE STREQUAL "unsupported" OR NOT DEFAULT_AXIS STREQUAL "unknown" OR NOT DEFAULT_PRODIGY_SHA STREQUAL PRODIGY_SHA256 OR
-    NOT DEFAULT_MOTHERSHIP_SHA STREQUAL MOTHERSHIP_SHA256 OR NOT DEFAULT_RETIREMENT_READER EQUAL 7)
+    NOT DEFAULT_MOTHERSHIP_SHA STREQUAL MOTHERSHIP_SHA256 OR NOT DEFAULT_RETIREMENT_READER EQUAL EXPECTED_RETIREMENT_READER)
    message(FATAL_ERROR "default producer contract is not fail-closed or does not bind computed component hashes")
 endif()
 
