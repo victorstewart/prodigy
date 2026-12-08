@@ -381,6 +381,9 @@ else
    create_log="${tmpdir}/create.log"
 fi
 cluster_created=0
+# Set once createCluster has been invoked. An interrupted createCluster may
+# already own a provider workspace, so cleanup must ask Mothership to remove it.
+cluster_create_attempted=0
 keep_tmp="${PRODIGY_DEV_KEEP_TMP:-0}"
 update_command_pid=
 upgrade_fault_pid=
@@ -428,6 +431,21 @@ cleanup()
    if [[ "${preserve_tmp}" == 1 ]]
    then
       preserve_observation_logs
+   fi
+   if [[ "${cluster_created}" == 0 && "${cluster_create_attempted}" == 1 ]] &&
+      ! rg -q '^createCluster success=' "${create_log}" 2>/dev/null
+   then
+      # createCluster was interrupted before it reported a result, so it may
+      # already own a provider workspace. Remove whatever it created; a
+      # missing record is clean. A reported result keeps its own ownership.
+      "${mothership_bin}" removeCluster "${cluster_name}" >"${tmpdir}/remove.log" 2>&1 || remove_status="$?"
+      if ! rg -q '(^|[[:space:]])removeCluster success=1([[:space:]]|$)' "${tmpdir}/remove.log" &&
+         ! rg -q '^removeCluster success=0 removed=0 identity=[^ ]+ failure=record not found$' "${tmpdir}/remove.log"
+      then
+         cleanup_failure="removeCluster after an unfinished createCluster exited with status ${remove_status}"
+         preserve_tmp=1
+         preserve_observation_logs
+      fi
    fi
    if [[ "${cluster_created}" == 1 ]]
    then
@@ -522,6 +540,7 @@ create_request="$(jq -nc \
       machineUpdateCadenceMins:$cadence
    }')"
 
+cluster_create_attempted=1
 if ! "${mothership_bin}" createCluster "${create_request}" >"${create_log}" 2>&1
 then
    if rg -q "^createCluster success=0 created=1 name=${cluster_name} failure=" "${create_log}"

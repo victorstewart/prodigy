@@ -72,6 +72,14 @@ case "${operation}" in
             echo "createCluster success=0 created=0 name=${create_name} failure=mocked"
             exit 23
             ;;
+         interrupted-create)
+            # Mothership has begun creating the cluster when the harness is
+            # signalled; it never reports a result.
+            mkdir -p "${MOCK_WORKSPACE}"
+            echo interrupted-create >> "${MOCK_EVENTS}"
+            kill -TERM "${PPID}"
+            exit 143
+            ;;
       esac
       mkdir -p "${MOCK_WORKSPACE}"
       echo "createCluster success=1 created=1"
@@ -229,6 +237,20 @@ expect_partial_create_case()
 }
 
 expect_partial_create_case partial_create partial-create 1
+
+# An interrupted createCluster leaves no result receipt, but it may already
+# own a provider workspace: cleanup must still ask Mothership to remove it.
+interrupted_result="$(run_case interrupted_create interrupted-create success 0 0)"
+IFS=$'\t' read -r interrupted_status interrupted_tmpdir interrupted_output <<< "${interrupted_result}"
+[[ "${interrupted_status}" == 143 ]] || {
+   cat "${interrupted_output}" >&2
+   fail "interrupted_create: expected signal status 143, got ${interrupted_status}"
+}
+grep -Fxq interrupted-create "${work_root}/interrupted_create.events" ||
+   fail "interrupted_create: fixture did not interrupt createCluster"
+grep -Fxq removeCluster "${work_root}/interrupted_create.events" ||
+   fail "interrupted_create: interrupted createCluster was not removed"
+[[ -s "${interrupted_tmpdir}/remove.log" ]] || fail "interrupted_create: removal receipt was not retained"
 expect_partial_create_case partial_other_name partial-other-name 0
 expect_partial_create_case partial_not_created partial-not-created 0
 
