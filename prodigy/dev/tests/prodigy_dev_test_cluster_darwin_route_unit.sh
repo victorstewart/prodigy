@@ -66,6 +66,14 @@ case "${tool}" in
          system) echo "status running" ;;
          inspect) cat "${INSPECTION_FILE}" ;;
          exec)
+            if [[ "${5:-}" == sh && "${6:-}" == -c ]]
+            then
+               # The launcher delivering an interrupt inside the guest.
+               [[ "${9:-}" == /run/prodigy-dev-test-cluster.pgid ]] || exit 69
+               echo "container interrupt ${10:-}" >> "${EVENT_LOG}"
+               : > "${GUEST_SIGNAL_FILE}"
+               exit 0
+            fi
             echo "container exec" >> "${EVENT_LOG}"
             exit "${CONTAINER_EXEC_STATUS:-0}"
             ;;
@@ -83,7 +91,9 @@ case "${tool}" in
             shift 3
             child=
             trap 'kill -TERM "${child}" 2>/dev/null; wait "${child}"; child_status=$?; echo "launcher destroy" >> "${EVENT_LOG}"; exit "${child_status}"' TERM
-            APPLE_LINUX_DEV_CONTAINER="$(jq -r .name "${APPLE_LINUX_DEV_INSTANCE}")" "$@" &
+            # Like the real run, restore the terminal-interrupt default a background child loses.
+            APPLE_LINUX_DEV_CONTAINER="$(jq -r .name "${APPLE_LINUX_DEV_INSTANCE}")" \
+               perl -e '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec { $ARGV[0] } @ARGV or die "exec: $!\n"' -- "$@" &
             child=$!
             wait "${child}"
             child_status=$?
@@ -93,6 +103,23 @@ case "${tool}" in
          exec)
             [[ "${2:-}" == "${APPLE_LINUX_DEV_INSTANCE:-}" && "${3:-}" == -- &&
                "${4:-}" == env && "${5:-}" == -C && "${6:-}" == /root/prodigy ]] || exit 67
+            [[ " $* " == *" /run/prodigy-dev-test-cluster.pgid "* ]] || exit 69
+            if [[ "${GUEST_BLOCKS:-0}" == 1 ]]
+            then
+               # Like Apple `container exec`, this client ignores host signals and returns only
+               # when the guest command ends, which here takes an interrupt inside the guest.
+               trap '' HUP INT TERM
+               for _ in $(seq 1 400)
+               do
+                  if [[ -e "${GUEST_SIGNAL_FILE}" ]]
+                  then
+                     echo "guest stopped" >> "${EVENT_LOG}"
+                     exit 130
+                  fi
+                  sleep 0.02
+               done
+               echo "guest finished" >> "${EVENT_LOG}"
+            fi
             exit "${LAUNCHER_EXEC_STATUS:-0}" ;;
          *) exit 64 ;;
       esac
@@ -171,6 +198,7 @@ base_env=(
    "CONTAINER_EXEC_STATUS=0"
    "LAUNCHER_EXEC_STATUS=0"
    "APPLE_LINUX_DEV_INSTANCE=${instance}"
+   "GUEST_SIGNAL_FILE=${work_root}/guest-signal"
 )
 status=0
 
@@ -288,5 +316,46 @@ status=$?
 set -e
 expect 143 'launcher run,launcher verify,netstat,route get,route add,route get,netstat,route delete,launcher destroy'
 [[ ! -e "${route_state_file}" ]] || fail "route owner did not remove its route"
+
+# An interrupt reaches the guest command, whose client cannot forward signals, exactly once,
+# even when the terminal's INT and the disposable-run owner's TERM both arrive; the launcher
+# then removes its route and the run destroys the guest without waiting for the scenario.
+for signal_case in run-term terminal-int
+do
+   : > "${event_log}"
+   rm -f "${route_state_file}" "${work_root}/guest-signal"
+   env "${base_env[@]}" ROUTE_SCENARIO=default GUEST_BLOCKS=1 "${subject}" "${fixture_repo}/build/prodigy" > "${output}" 2>&1 &
+   run_pid=$!
+   for _ in $(seq 1 200)
+   do
+      grep -q '^launcher exec$' "${event_log}" 2>/dev/null && break
+      sleep 0.01
+   done
+   grep -q '^launcher exec$' "${event_log}" || fail "guest command did not start (${signal_case})"
+   launcher_pid="$(pgrep -P "${run_pid}" -f prodigy_dev_test_cluster.sh | head -n 1)"
+   [[ -n "${launcher_pid}" ]] || fail "re-entered launcher is not running (${signal_case})"
+   if [[ "${signal_case}" == terminal-int ]]
+   then
+      kill -INT "${launcher_pid}"
+   fi
+   kill -TERM "${run_pid}"
+   set +e
+   wait "${run_pid}"
+   status=$?
+   set -e
+   if [[ "${signal_case}" == terminal-int ]]
+   then
+      # Whichever of the two signals the launcher handles first is the only one the guest sees.
+      if grep -q '^container interrupt INT$' "${event_log}"
+      then
+         expect 130 'launcher run,launcher verify,netstat,route get,route add,route get,netstat,launcher exec,container interrupt INT,guest stopped,route delete,launcher destroy'
+      else
+         expect 143 'launcher run,launcher verify,netstat,route get,route add,route get,netstat,launcher exec,container interrupt TERM,guest stopped,route delete,launcher destroy'
+      fi
+   else
+      expect 143 'launcher run,launcher verify,netstat,route get,route add,route get,netstat,launcher exec,container interrupt TERM,guest stopped,route delete,launcher destroy'
+   fi
+   [[ ! -e "${route_state_file}" ]] || fail "interrupted launcher left its route behind (${signal_case})"
+done
 
 echo "PASS: Darwin route ownership lifecycle"

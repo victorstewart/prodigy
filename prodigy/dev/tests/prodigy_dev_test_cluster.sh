@@ -86,6 +86,38 @@ case "$(uname -s)" in
 
       apple_route_owned=0
       guest_evaluation_bundle=
+      # Apple `container exec` cannot forward signals to its guest process, so the guest command
+      # records its process group here and an interrupt is delivered inside the guest instead.
+      guest_process_group_file=/run/prodigy-dev-test-cluster.pgid
+      guest_command_prefix=(bash -c 'printf "%s\n" "$$" > "$0" && exec "$@"' "${guest_process_group_file}")
+      guest_interrupt_grace_seconds="${PRODIGY_DEV_APPLE_INTERRUPT_GRACE_SECONDS:-180}"
+      [[ "${guest_interrupt_grace_seconds}" =~ ^[1-9][0-9]*$ ]] ||
+         fail "PRODIGY_DEV_APPLE_INTERRUPT_GRACE_SECONDS must be a positive integer"
+      command_child=
+      guest_interrupted=0
+      interrupt_guest_command()
+      {
+         local signal="$1" status="$2" waited=0
+         # The disposable-run owner forwards an interrupt as TERM on top of the terminal's INT;
+         # the guest gets one signal, so its cleanup is not cut short by a second.
+         if [[ "${guest_interrupted}" == 0 && -n "${command_child}" ]] && kill -0 "${command_child}" 2>/dev/null; then
+            guest_interrupted=1
+            container exec --user 0 "${container_name}" sh -c \
+               'group="$(cat "$1")" && [ -n "${group}" ] && kill -s "$2" -- "-${group}"' \
+               sh "${guest_process_group_file}" "${signal}" ||
+               echo "WARN: could not deliver ${signal} inside ${container_name}" >&2
+            while kill -0 "${command_child}" 2>/dev/null && (( waited < guest_interrupt_grace_seconds ))
+            do
+               sleep 1
+               waited=$((waited + 1))
+            done
+            kill -0 "${command_child}" 2>/dev/null &&
+               echo "WARN: guest command outlived ${guest_interrupt_grace_seconds}s after ${signal}; destroying ${container_name}" >&2
+         elif [[ "${guest_interrupted}" == 1 ]]; then
+            return
+         fi
+         exit "${status}"
+      }
       cleanup_apple_container()
       {
          status=$?
@@ -107,9 +139,9 @@ case "$(uname -s)" in
       }
       if [[ "${launcher_mode}" != evaluation-command ]]; then
          trap cleanup_apple_container EXIT
-         trap 'exit 129' HUP
-         trap 'exit 130' INT
-         trap 'exit 143' TERM
+         trap 'interrupt_guest_command HUP 129' HUP
+         trap 'interrupt_guest_command INT 130' INT
+         trap 'interrupt_guest_command TERM 143' TERM
       fi
 
       inspection="$(container inspect "${container_name}")"
@@ -188,7 +220,8 @@ case "$(uname -s)" in
             --env "PRODIGY_DEV_APPLE_CONTAINER_ID=${container_name}"
             --env "PRODIGY_DEV_ALLOW_BPF_ATTACH=1"
             --env "PRODIGY_BPF_AUTHORIZATION=guest-only"
-            "${container_name}" bash "${guest_evaluation_bundle}/prodigy/dev/tests/prodigy_dev_test_cluster.sh"
+            "${container_name}" "${guest_command_prefix[@]}"
+            bash "${guest_evaluation_bundle}/prodigy/dev/tests/prodigy_dev_test_cluster.sh"
             --evaluation-session "${guest_evaluation_bundle}")
       fi
       if [[ "${launcher_mode}" == test-cluster ]]
@@ -231,6 +264,7 @@ case "$(uname -s)" in
             "PRODIGY_DEV_APPLE_CONTAINER_ID=${container_name}"
             "PRODIGY_DEV_ALLOW_BPF_ATTACH=1"
             "PRODIGY_BPF_AUTHORIZATION=guest-only"
+            "${guest_command_prefix[@]}"
             "${guest_harness}"
             "${guest_prodigy}"
          )
@@ -273,7 +307,13 @@ case "$(uname -s)" in
             sleep 1
          done
       fi
-      "${command[@]}"
+      # A waited background child keeps this launcher responsive to signals while the guest runs.
+      "${command[@]}" <&0 &
+      command_child=$!
+      command_status=0
+      wait "${command_child}" || command_status=$?
+      command_child=
+      exit "${command_status}"
       ;;
    Linux)
       [[ "${launcher_mode}" != apple-route-owner ]] || fail "--hold-apple-route requires macOS"
