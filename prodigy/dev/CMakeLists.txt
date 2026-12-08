@@ -2457,6 +2457,9 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=machine-schema-persistence ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    add_test(NAME prodigy_routable_fleet_mothership_authorization
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=routable-fleet-mothership ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   add_test(NAME prodigy_primary_balancer_handoff_journal_path
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=primary-balancer-journal-path ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   set_tests_properties(prodigy_primary_balancer_handoff_journal_path PROPERTIES TIMEOUT 30)
    # The unit must stage bundles and failed-container records only below its
    # private temp root, never under /root or /var/log/prodigy.
    add_test(NAME prodigy_brain_replication_unit_host_path_isolation

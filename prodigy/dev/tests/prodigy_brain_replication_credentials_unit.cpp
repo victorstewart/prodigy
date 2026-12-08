@@ -1433,6 +1433,31 @@ public:
 template <typename Handler>
 static void forEachMessageInBuffer(String& buffer, Handler&& handler);
 
+// Switchboard keeps its applied wormhole state private. This friend reads it
+// so the Neuron wormhole checks can assert what the Switchboard applied.
+class SwitchboardRingTestAccess {
+public:
+  static Vector<Wormhole> appliedWormholes(Switchboard& board, uint32_t containerID)
+  {
+    Vector<Wormhole> applied = {};
+    auto endpoints = board.wormholesByContainer.find(containerID);
+    if (endpoints == board.wormholesByContainer.end()) return applied;
+    for (const switchboard_runtime::Wormhole *endpoint : endpoints->second)
+    {
+      if (endpoint != nullptr) applied.push_back(endpoint->definition);
+    }
+    return applied;
+  }
+
+  static bool appliedRevision(Switchboard& board, uint32_t containerID, String& revision)
+  {
+    auto applied = board.wormholeRevisionByContainer.find(containerID);
+    if (applied == board.wormholeRevisionByContainer.end()) return false;
+    revision.assign(applied->second);
+    return true;
+  }
+};
+
 class TestNeuron final : public Neuron {
 public:
 
@@ -1866,6 +1891,18 @@ public:
     (void)ensureSwitchboard();
   }
 
+  Switchboard *switchboardForTest(void)
+  {
+    return switchboard.get();
+  }
+
+  // Ring preparation keeps a raw poll on the Ring. Stop it before the fixture
+  // shuts the Ring down, as Neuron does before exec.
+  bool quiesceSwitchboardRingPreparationForTest(void)
+  {
+    return switchboard == nullptr || switchboard->quiesceRingPreparationForExec();
+  }
+
   void refreshContainerSwitchboardWormholes(Container *container) override
   {
     refreshContainerSwitchboardWormholesCallsForTest += 1;
@@ -1920,6 +1957,17 @@ public:
   void seedLocalContainerSubnetForTest(const local_container_subnet6& subnet)
   {
     lcsubnet6 = subnet;
+  }
+
+  void setupNetworkingForTest(String& failure)
+  {
+    setupNetworking(&failure);
+  }
+
+  void seedHostedIngressPrefixesForTest(const Vector<IPPrefix>& prefixes)
+  {
+    ensureSwitchboard()->setLocalContainerSubnet(lcsubnet6);
+    ensureSwitchboard()->setHostedIngressPrefixes(prefixes);
   }
 
   uint32_t generateLocalContainerIDForTest(uint8_t fragment) const
@@ -25881,6 +25929,63 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
 
 }
 
+// Only the isolated runner reaches these checks (see
+// neuronWormholeIsolationFailure). Present its dummy boundary as IaaS bootstrap
+// presents a machine NIC, then the local subnet and hosted ingress prefix the
+// Brain configures before any wormhole operation.
+static void seedNeuronWormholeBoundaryForTest(TestNeuron& neuron, Container& container)
+{
+  String boundary = {};
+  boundary.assign(std::getenv("SWITCHBOARD_NETDEV"));
+  neuron.eth.setDevice(boundary);
+  // The Neuron's own startup attaches its host routers to that boundary; the
+  // Switchboard admits wormhole targets only through them.
+  String networkingFailure = {};
+  neuron.setupNetworkingForTest(networkingFailure);
+  if (networkingFailure.size() > 0)
+  {
+    std::fprintf(stderr, "neuron wormhole boundary setup failed: %s\n", networkingFailure.c_str());
+  }
+  local_container_subnet6 subnet = {};
+  subnet.dpfx = 1;
+  subnet.mpfx[0] = 0x00;
+  subnet.mpfx[1] = 0x12;
+  subnet.mpfx[2] = 0x34;
+  neuron.seedLocalContainerSubnetForTest(subnet);
+  if (container.plan.fragment == 0)
+  {
+    container.plan.fragment = 0x57;
+  }
+  Vector<IPPrefix> hosted = {};
+  hosted.push_back(IPPrefix("2001:db8:100::", true, 48));
+  neuron.seedHostedIngressPrefixesForTest(hosted);
+}
+
+// The refresh is applied to the Switchboard under the container's local ID,
+// with the revision of the desired state the Brain sent.
+static bool switchboardAppliedWormholeRevisionForTest(TestNeuron& neuron, const Container& container, const Vector<Wormhole>& wormholes)
+{
+  Switchboard *board = neuron.switchboardForTest();
+  if (board == nullptr) return false;
+  uint32_t containerID = neuron.generateLocalContainerIDForTest(container.plan.fragment);
+  SwitchboardWormholeDesiredState desired = {};
+  desired.wormholes = wormholes;
+  String bytes = {}, expected = {}, applied = {};
+  return prodigyEncodeWormholeDesiredState(desired, bytes) &&
+         prodigyComputeWormholeDesiredStateRevision(containerID, bytes, expected) &&
+         SwitchboardRingTestAccess::appliedRevision(*board, containerID, applied) &&
+         applied.equals(expected);
+}
+
+static bool switchboardAppliedWormholeForTest(TestNeuron& neuron, const Container& container, const Wormhole& wormhole)
+{
+  Switchboard *board = neuron.switchboardForTest();
+  if (board == nullptr) return false;
+  Vector<Wormhole> applied = SwitchboardRingTestAccess::appliedWormholes(
+      *board, neuron.generateLocalContainerIDForTest(container.plan.fragment));
+  return applied.size() == 1 && equalSerializedObjects(applied[0], wormhole);
+}
+
 static void testNeuronRecvDispatchesWormholeRefreshes(TestSuite& suite)
 {
   {
@@ -25888,6 +25993,7 @@ static void testNeuronRecvDispatchesWormholeRefreshes(TestSuite& suite)
     BrainContainerFixture fixture(suite, "neuron_recv_wormholes_active", uint128_t(0x7026));
     if (fixture.ready)
     {
+      seedNeuronWormholeBoundaryForTest(fixture.brain.neuron, fixture.container);
       // BrainContainerFixture owns the fresh Ring for its sockets. Rebind the
       // existing test dispatcher so the Switchboard's receipt-gated refresh
       // runs through the real Ring completion path.
@@ -25924,20 +26030,17 @@ static void testNeuronRecvDispatchesWormholeRefreshes(TestSuite& suite)
           fixture.container.plan.wormholes.size() == 1 && equalSerializedObjects(fixture.container.plan.wormholes[0], wormhole),
           "neuron_recv_wormholes_active_updates_live_plan");
       suite.expect(
-          fixture.brain.neuron.refreshContainerSwitchboardWormholesCallsForTest == 1,
-          "neuron_recv_wormholes_active_refreshes_switchboard_state");
+          switchboardAppliedWormholeRevisionForTest(fixture.brain.neuron, fixture.container, wormholes),
+          "neuron_recv_wormholes_active_records_applied_switchboard_revision");
       suite.expect(
           fixture.brain.neuron.syncContainerSwitchboardRuntimeCallsForTest == 1,
           "neuron_recv_wormholes_active_syncs_live_runtime");
       suite.expect(
-          fixture.brain.neuron.lastRefreshedContainerUUIDForTest == fixture.container.plan.uuid,
-          "neuron_recv_wormholes_active_tracks_refreshed_container_uuid");
-      suite.expect(
           fixture.brain.neuron.lastSyncedContainerUUIDForTest == fixture.container.plan.uuid,
           "neuron_recv_wormholes_active_tracks_synced_container_uuid");
       suite.expect(
-          fixture.brain.neuron.lastRefreshedWormholesForTest.size() == 1 && equalSerializedObjects(fixture.brain.neuron.lastRefreshedWormholesForTest[0], wormhole),
-          "neuron_recv_wormholes_active_tracks_refreshed_wormholes");
+          switchboardAppliedWormholeForTest(fixture.brain.neuron, fixture.container, wormhole),
+          "neuron_recv_wormholes_active_applies_wormhole_to_container_local_id");
 
       for (uint32_t attempt = 0; attempt < 200 && fixture.container.wBuffer.empty(); ++attempt)
       {
@@ -25964,6 +26067,9 @@ static void testNeuronRecvDispatchesWormholeRefreshes(TestSuite& suite)
         }
       });
       suite.expect(sawWormholesRefresh, "neuron_recv_wormholes_active_emits_container_frame");
+      suite.expect(
+          pumpArtifactIOForTest([&] { return fixture.brain.neuron.quiesceSwitchboardRingPreparationForTest(); }),
+          "neuron_recv_wormholes_active_quiesces_switchboard_ring_preparation");
     }
   }
 
@@ -25971,6 +26077,7 @@ static void testNeuronRecvDispatchesWormholeRefreshes(TestSuite& suite)
     BrainContainerFixture fixture(suite, "neuron_recv_wormholes_inactive", uint128_t(0x7027), false);
     if (fixture.ready)
     {
+      seedNeuronWormholeBoundaryForTest(fixture.brain.neuron, fixture.container);
       fixture.brain.neuron.ensureSwitchboardForTest();
 
       Wormhole wormhole = {};
@@ -26000,14 +26107,20 @@ static void testNeuronRecvDispatchesWormholeRefreshes(TestSuite& suite)
           fixture.container.plan.wormholes.size() == 1 && equalSerializedObjects(fixture.container.plan.wormholes[0], wormhole),
           "neuron_recv_wormholes_inactive_updates_live_plan");
       suite.expect(
-          fixture.brain.neuron.refreshContainerSwitchboardWormholesCallsForTest == 1,
-          "neuron_recv_wormholes_inactive_refreshes_switchboard_state");
+          switchboardAppliedWormholeRevisionForTest(fixture.brain.neuron, fixture.container, wormholes),
+          "neuron_recv_wormholes_inactive_records_applied_switchboard_revision");
+      suite.expect(
+          switchboardAppliedWormholeForTest(fixture.brain.neuron, fixture.container, wormhole),
+          "neuron_recv_wormholes_inactive_applies_wormhole_to_container_local_id");
       suite.expect(
           fixture.brain.neuron.syncContainerSwitchboardRuntimeCallsForTest == 1,
           "neuron_recv_wormholes_inactive_syncs_live_runtime");
       suite.expect(
           fixture.container.pendingSend == false && fixture.container.wBuffer.size() == 0,
           "neuron_recv_wormholes_inactive_does_not_queue_container_send");
+      suite.expect(
+          pumpArtifactIOForTest([&] { return fixture.brain.neuron.quiesceSwitchboardRingPreparationForTest(); }),
+          "neuron_recv_wormholes_inactive_quiesces_switchboard_ring_preparation");
     }
   }
 
@@ -26454,6 +26567,7 @@ static void testNeuronPushContainerRefreshesTrackedWormholes(TestSuite& suite)
     BrainContainerFixture fixture(suite, "neuron_push_container_wormholes", uint128_t(0x7030), false, false);
     if (fixture.ready)
     {
+      seedNeuronWormholeBoundaryForTest(fixture.brain.neuron, fixture.container);
       Wormhole wormhole = {};
       wormhole.externalAddress = IPAddress("2001:db8:100::e", true);
       wormhole.externalPort = 443;
@@ -26487,6 +26601,12 @@ static void testNeuronPushContainerRefreshesTrackedWormholes(TestSuite& suite)
       suite.expect(
           fixture.brain.neuron.lastRefreshedWormholesForTest.size() == 1 && equalSerializedObjects(fixture.brain.neuron.lastRefreshedWormholesForTest[0], wormhole),
           "neuron_push_container_wormholes_tracks_live_wormholes");
+      suite.expect(
+          switchboardAppliedWormholeForTest(fixture.brain.neuron, fixture.container, wormhole),
+          "neuron_push_container_wormholes_applies_wormhole_to_container_local_id");
+      suite.expect(
+          pumpArtifactIOForTest([&] { return fixture.brain.neuron.quiesceSwitchboardRingPreparationForTest(); }),
+          "neuron_push_container_wormholes_quiesces_switchboard_ring_preparation");
     }
   }
 
@@ -43621,6 +43741,16 @@ static void testReplicationUnitHostPathsStayPrivate(TestSuite& suite)
                "replication_unit_records_failed_containers_in_private_root");
 }
 
+// Neuron::setupNetworking recovers this journal before it touches the
+// boundary. A path that collapses to the /var/lib directory reads as an invalid
+// journal and blocks networking on every machine.
+static void testPrimaryBalancerHandoffJournalPath(TestSuite& suite)
+{
+  const String path = ProdigyPrimaryBalancerHandoffJournal::path();
+  suite.expect(path == "/var/lib/prodigy/primary-balancer-handoff.v1"_ctv,
+               "primary_balancer_handoff_journal_path_is_canonical");
+}
+
 static void testNeuronWormholeRuntimeChecks(TestSuite& suite)
 {
   testNeuronOpenSwitchboardWormholesSyncsOwningRuntime(suite);
@@ -43648,6 +43778,13 @@ int main(void)
   if (pinNeuronWormholeBoundaryAwayFromHost() == false)
   {
     return EXIT_FAILURE;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "primary-balancer-journal-path") == 0)
+  {
+    TestSuite suite = {};
+    testPrimaryBalancerHandoffJournalPath(suite);
+    std::printf("PRIMARY_BALANCER_JOURNAL_PATH_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "host-path-isolation") == 0)
   {
@@ -44905,6 +45042,7 @@ int main(void)
   testNeuronDeferredHardwareInventoryWakePollHandlerStates(suite);
   testNeuronRecvAndSendControlHandlers(suite);
   testNeuronContainerConnectHandlerPaths(suite);
+  testPrimaryBalancerHandoffJournalPath(suite);
   testNeuronRecvDispatchesPairingAndCredentialMessages(suite);
   runNeuronWormholeChecksIfIsolated(suite);
   testNeuronRecvAndSendSocketWrappers(suite);

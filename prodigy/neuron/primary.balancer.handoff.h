@@ -14,8 +14,12 @@ struct ProdigyPrimaryBalancerHandoffJournal {
 
   static String path()
   {
-    String result = "/var/lib/"_ctv;
-    result.append(ProdigyPrimaryBalancerHandoffJournalVarLibPath);
+    // Build an owned string: a literal initializer is a fixed view that an
+    // append cannot grow, which once left this path at "/var/lib/".
+    String result = {};
+    result.assign("/var/lib/"_ctv);
+    result.append(ProdigyPrimaryBalancerHandoffJournalVarLibPath,
+                  sizeof(ProdigyPrimaryBalancerHandoffJournalVarLibPath) - 1);
     return result;
   }
 
