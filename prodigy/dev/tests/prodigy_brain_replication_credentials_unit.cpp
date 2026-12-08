@@ -17277,6 +17277,10 @@ static void testResumePendingAddMachinesRefreshesProvisionalCreatedMachine(TestS
   createdMachine.ownedMemoryMB = 8192;
   createdMachine.ownedStorageMB = 65'536;
   operation.plannedTopology.machines.push_back(createdMachine);
+  // The provider accepted the create and the journal recorded the machine
+  // before it was bootstrap-ready. (An intentless journal with no recorded
+  // machine is the legacy pre-create shape, which fails closed.)
+  operation.machinesToBootstrap.push_back(createdMachine);
 
   brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.push_back(operation);
   brain.masterAuthorityRuntimeState.nextPendingAddMachinesOperationID = 8;
