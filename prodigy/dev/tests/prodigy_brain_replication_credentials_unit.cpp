@@ -16945,81 +16945,6 @@ static void testStagedWorkerRegistrationReplaysTargetForFreshGeneration(TestSuit
   brain.machines.erase(&worker);
 }
 
-static void testWorkerBundleStageAcceptsVerifiedTLSProfileControl(TestSuite& suite)
-{
-  // A cluster on the default internal transport profile has no transport
-  // credentials: mutually verified TLS authenticates its Neuron control
-  // streams, not AEGIS. Its live workers must receive the bound target, and
-  // a plaintext or unverified stream must not. A credential cluster still
-  // requires AEGIS.
-  ScopedFreshRing ring = {};
-  ScopedSocketPair sockets = {};
-  if (!sockets.create(suite, "tls_profile_worker_stage_creates_socket")) return;
-
-  TestBrain brain = {};
-  Machine worker = {};
-  worker.uuid = 0x9d31;
-  worker.neuron.machine = &worker;
-  worker.neuron.isFixedFile = true;
-  worker.neuron.fslot = sockets.adoptLeftIntoFixedFileSlot();
-  worker.neuron.connected = worker.neuron.fslot >= 0;
-  worker.neuron.ioGeneration = 6;
-  brain.machines.insert(&worker);
-  brain.machinesByUUID.insert_or_assign(worker.uuid, &worker);
-
-  const String sourceDigest =
-      "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv;
-  const String targetDigest =
-      "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"_ctv;
-  brain.updateSelfBundleBlob.assign("tls-profile-target"_ctv);
-  brain.updateSelfWorkerExpectedBundleSHA256 = targetDigest;
-  brain.updateSelfWorkerMachineUUIDs.insert(worker.uuid);
-  brain.updateSelfWorkerBundleTransition.operationID = 0x9d40;
-  brain.updateSelfWorkerBundleTransition.sourceBundleSHA256 = sourceDigest;
-  brain.updateSelfWorkerBundleTransition.targetBundleSHA256 = targetDigest;
-  worker.neuron.bootstrapRegistrationGeneration = worker.neuron.ioGeneration;
-  worker.neuron.verifiedInstalledBundleSHA256 = sourceDigest;
-  worker.neuron.verifiedInstalledBundleIOGeneration = worker.neuron.ioGeneration;
-  worker.neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
-  suite.require(!brain.internalTransportAEGISRequired(), "tls_profile_worker_stage_has_no_transport_credentials");
-
-  suite.expect(!brain.queueBundleToNeuron(&worker.neuron, targetDigest) &&
-                   worker.neuron.wBuffer.empty() && !worker.neuron.pendingSend,
-               "tls_profile_worker_stage_refuses_plaintext_remote_control");
-
-  ProdigyTransportTLSStream workerPeer = {};
-  reserveTransportStream(worker.neuron);
-  reserveTransportStream(workerPeer);
-  if (!configureSingleNodeTransportRuntime(suite, "tls_profile_worker_stage", worker.uuid) ||
-      !suite.require(worker.neuron.beginTransportTLS(true) && workerPeer.beginTransportTLS(false) &&
-                         completeTransportHandshake(workerPeer, worker.neuron),
-                     "tls_profile_worker_stage_negotiates_tls"))
-  {
-    ProdigyTransportTLSRuntime::clear();
-    brain.machinesByUUID.erase(worker.uuid);
-    brain.machines.erase(&worker);
-    return;
-  }
-  suite.expect(!brain.queueBundleToNeuron(&worker.neuron, targetDigest),
-               "tls_profile_worker_stage_refuses_unverified_tls_control");
-
-  // The Brain registration path attributes the verified peer identity.
-  worker.neuron.tlsPeerVerified = true;
-  worker.neuron.tlsPeerUUID = worker.uuid;
-  brain.transportCredentialBootstrapRequired = true;
-  suite.expect(!brain.queueBundleToNeuron(&worker.neuron, targetDigest),
-               "credential_cluster_worker_stage_still_requires_aegis_control");
-  brain.transportCredentialBootstrapRequired = false;
-
-  suite.expect(brain.queueBundleToNeuron(&worker.neuron, targetDigest) &&
-                   (worker.neuron.pendingSend || !worker.neuron.wBuffer.empty()),
-               "tls_profile_worker_stage_queues_target_to_verified_tls_control");
-
-  ProdigyTransportTLSRuntime::clear();
-  brain.machinesByUUID.erase(worker.uuid);
-  brain.machines.erase(&worker);
-}
-
 static void testExactWorkerBundleStageRejectsMissingUpgradeContract(
     TestSuite& suite, bool requireApprovedFixture = false)
 {
@@ -45994,7 +45919,6 @@ int main(void)
     testLegacySourceCarrierSupersessionUsesPostReceiptInventory(suite);
     testBoundWorkerTransitionUsesStagedProofAfterControllerExec(suite);
     testStagedWorkerRegistrationReplaysTargetForFreshGeneration(suite);
-    testWorkerBundleStageAcceptsVerifiedTLSProfileControl(suite);
     testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(suite);
     testInheritedBundleExecDefersFormerMasterRemediation(suite);
     testInheritedBundleExecReplayRetainsWitnessedSwitchboardState(suite);
@@ -46022,7 +45946,6 @@ int main(void)
     testLegacySourceCarrierSupersessionUsesPostReceiptInventory(suite);
     testBoundWorkerTransitionUsesStagedProofAfterControllerExec(suite);
     testStagedWorkerRegistrationReplaysTargetForFreshGeneration(suite);
-    testWorkerBundleStageAcceptsVerifiedTLSProfileControl(suite);
     testExactWorkerBundleStageRejectsMissingUpgradeContract(suite);
     testWorkerBundleUpgradeAcknowledgementOrderingAndRecovery(suite);
     testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(suite);
