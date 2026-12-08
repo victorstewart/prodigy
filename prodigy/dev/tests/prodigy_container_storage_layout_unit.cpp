@@ -116,6 +116,17 @@ static void storageOwnershipBtrfsTests(TestSuite& suite, const char *fixture)
     int status = 0; while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     suite.expect(WIFEXITED(status) && !WEXITSTATUS(status), "ownership creates real Btrfs data fixture");
     std::filesystem::create_directory(data / "kvdb");
+    {
+      // A subvolume below the top level, and a directory inside it, report
+      // that subvolume's tree ID (top level is 5, the first subvolume 256+).
+      int dataFD = open(data.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      int innerFD = open((data / "kvdb").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      const uint64_t dataID = dataFD >= 0 ? ProdigyStorageOwnership::subvolumeID(dataFD) : 0;
+      suite.expect(dataID >= 256 && innerFD >= 0 && ProdigyStorageOwnership::subvolumeID(innerFD) == dataID,
+                   "ownership reads the tree ID of a nested Btrfs subvolume");
+      if (dataFD >= 0) close(dataFD);
+      if (innerFD >= 0) close(innerFD);
+    }
     { std::ofstream out(data / "kvdb/value"); out << "retained account fixture\n"; }
     int sparse = open((data / "kvdb/sparse").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     suite.expect(sparse >= 0 && !ftruncate(sparse, off_t(1) << 46) &&

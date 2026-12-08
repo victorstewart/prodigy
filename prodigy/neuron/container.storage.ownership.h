@@ -210,7 +210,10 @@ static inline bool filesystemID(int root, uint128_t& identity) {
 }
 static inline uint64_t subvolumeID(int root) {
   btrfs_ioctl_get_subvol_info_args info {};
-  return ioctl(root, BTRFS_IOC_GET_SUBVOL_INFO, &info) ? 0 : info.treeid;
+  // Linux 7.x returns 1, with the info filled in, for every subvolume below
+  // the top level: the positive btrfs_search_slot result for its backref
+  // leaks out. Only a negative result is a failure.
+  return ioctl(root, BTRFS_IOC_GET_SUBVOL_INFO, &info) < 0 ? 0 : info.treeid;
 }
 static inline bool writeReceipt(int root, const std::string& name, Receipt& receipt, String *error) {
   String encoded;
