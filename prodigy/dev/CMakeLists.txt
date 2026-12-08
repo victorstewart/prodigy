@@ -1714,6 +1714,11 @@ else()
 endif()
 
 if (PROJECT_ENABLE_TESTS)
+   # Runtime harness tests (the _prodigy_runtime_harness_test_candidates list
+   # below) run through this launcher: on a systemd host it gives each one a
+   # transient scope of its own with cpuset delegated, which the
+   # virtual-datacenter provider needs. See prodigy_dev_delegated_scope.sh.
+   set(_prodigy_harness_launcher bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_delegated_scope.sh)
    include(CTest)
 
    add_test(
@@ -1800,37 +1805,37 @@ if (PROJECT_ENABLE_TESTS)
 
    add_test(
       NAME prodigy_dev_hostns_fail_closed
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_hostns_fail_closed.sh ${CMAKE_BINARY_DIR}/prodigy
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_hostns_fail_closed.sh ${CMAKE_BINARY_DIR}/prodigy
    )
 
    add_test(
       NAME prodigy_dev_single_ns_safety
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_single_ns_safety.sh ${CMAKE_BINARY_DIR}/prodigy
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_single_ns_safety.sh ${CMAKE_BINARY_DIR}/prodigy
    )
 
    add_test(
       NAME prodigy_dev_bpffs_mount_unit
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_bpffs_mount_unit.sh ${CMAKE_BINARY_DIR}/prodigy
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_bpffs_mount_unit.sh ${CMAKE_BINARY_DIR}/prodigy
    )
 
    add_test(
       NAME prodigy_dev_overlay_link_mtu_unit
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_overlay_link_mtu_unit.sh ${CMAKE_BINARY_DIR}/prodigy
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_overlay_link_mtu_unit.sh ${CMAKE_BINARY_DIR}/prodigy
    )
 
    add_test(
       NAME prodigy_dev_host_tcp_unit
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_host_tcp_unit.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_ready_container
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_host_tcp_unit.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_ready_container
    )
 
    add_test(
       NAME prodigy_dev_container_netkit_mtu_unit
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_container_netkit_mtu_unit.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_ready_container
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_container_netkit_mtu_unit.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_ready_container
    )
 
    add_test(
       NAME prodigy_dev_accepted_fixed_file_sender_unit
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_accepted_fixed_file_sender_unit.sh ${CMAKE_BINARY_DIR}/prodigy_transport_tls_unit
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_accepted_fixed_file_sender_unit.sh ${CMAKE_BINARY_DIR}/prodigy_transport_tls_unit
    )
 
    add_test(
@@ -1845,7 +1850,7 @@ if (PROJECT_ENABLE_TESTS)
 
    add_test(
       NAME prodigy_dev_single_ns_mothership_boot
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_single_ns_mothership_boot.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_single_ns_mothership_boot.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership
    )
 
    set_tests_properties(prodigy_dev_bpffs_mount_unit PROPERTIES SKIP_RETURN_CODE 77)
@@ -1858,22 +1863,22 @@ if (PROJECT_ENABLE_TESTS)
 
    add_test(
       NAME prodigy_dev_test_cluster_membership_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_test_cluster_membership_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_test_cluster_membership_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership
    )
 
    add_test(
       NAME prodigy_dev_three_ns_boot
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_three_ns_boot.sh ${CMAKE_BINARY_DIR}/prodigy
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_three_ns_boot.sh ${CMAKE_BINARY_DIR}/prodigy
    )
 
    add_test(
       NAME prodigy_dev_master_failure_matrix_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_master_failure_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership --mode=smoke
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_master_failure_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership --mode=smoke
    )
 
    add_test(
       NAME prodigy_dev_master_failure_matrix_full
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_master_failure_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership --mode=full
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_master_failure_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership --mode=full
    )
    set_tests_properties(prodigy_dev_master_failure_matrix_full PROPERTIES TIMEOUT 3600)
 
@@ -1885,23 +1890,23 @@ if (PROJECT_ENABLE_TESTS)
 
    add_test(
       NAME prodigy_dev_pingpong_deploy_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_pingpong_deploy_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${PRODIGY_PINGPONG_CONTAINER_ARTIFACT}
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_pingpong_deploy_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${PRODIGY_PINGPONG_CONTAINER_ARTIFACT}
    )
 
    add_test(
       NAME prodigy_dev_cancel_deployment_integration
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_cancel_deployment_integration.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${PRODIGY_PINGPONG_ISOLATION_CONTAINER_ARTIFACT} ${PRODIGY_PINGPONG_UNREADY_CONTAINER_ARTIFACT}
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_cancel_deployment_integration.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${PRODIGY_PINGPONG_ISOLATION_CONTAINER_ARTIFACT} ${PRODIGY_PINGPONG_UNREADY_CONTAINER_ARTIFACT}
    )
    set_tests_properties(prodigy_dev_cancel_deployment_integration PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800 RUN_SERIAL TRUE)
 
    add_test(
       NAME prodigy_dev_runtime_isolation_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_pingpong_deploy_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${PRODIGY_PINGPONG_ISOLATION_CONTAINER_ARTIFACT} runtime-isolation
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_pingpong_deploy_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${PRODIGY_PINGPONG_ISOLATION_CONTAINER_ARTIFACT} runtime-isolation
    )
 
    add_test(
       NAME prodigy_dev_sdk_mesh_e2e_matrix_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_sdk_mesh_e2e_matrix.sh
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_sdk_mesh_e2e_matrix.sh
               ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership
               "--depos-root=${PRODIGY_DEPOS_ROOT}"
               --languages=rust,python,typescript,cpp
@@ -1914,35 +1919,35 @@ if (PROJECT_ENABLE_TESTS)
 
    add_test(
       NAME prodigy_dev_whitehole_fake_ipv4_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_whitehole_fake_ipv4_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_whitehole_probe_container
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_whitehole_fake_ipv4_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_whitehole_probe_container
    )
    set_tests_properties(prodigy_dev_whitehole_fake_ipv4_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
    add_test(
       NAME prodigy_dev_whitehole_host_ipv4_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_whitehole_host_ipv4_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_whitehole_probe_container
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_whitehole_host_ipv4_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_whitehole_probe_container
    )
    set_tests_properties(prodigy_dev_whitehole_host_ipv4_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
    add_test(
       NAME prodigy_dev_whitehole_host_ipv4_tcp_smoke
-      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_DEV_WHITEHOLE_TRANSPORT=tcp bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_whitehole_host_ipv4_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_whitehole_probe_container
+      COMMAND ${_prodigy_harness_launcher} ${CMAKE_COMMAND} -E env PRODIGY_DEV_WHITEHOLE_TRANSPORT=tcp bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_whitehole_host_ipv4_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_whitehole_probe_container
    )
    set_tests_properties(prodigy_dev_whitehole_host_ipv4_tcp_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
    add_test(
       NAME prodigy_dev_autoscale_metrics_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_autoscale_metrics_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_autoscale_metrics_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container
    )
 
    add_test(
       NAME prodigy_dev_storage_multidrive_resize_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_storage_multidrive_resize_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_storage_multidrive_resize_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container
    )
 
    add_test(
       NAME prodigy_dev_autoscale_ingress_composite_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_autoscale_ingress_composite_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_autoscale_ingress_composite_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container
    )
 
    add_test(
@@ -1969,35 +1974,35 @@ if (PROJECT_ENABLE_TESTS)
 
    add_test(
       NAME prodigy_dev_autoscale_runtime_matrix
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_autoscale_runtime_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_autoscale_runtime_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container
    )
 
    add_test(
       NAME prodigy_dev_container_migration_matrix
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_container_migration_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_container_migration_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container
    )
 
 add_test(
    NAME prodigy_dev_stateful_topology_upgrade_matrix
-   COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_stateful_topology_upgrade_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport
+   COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_stateful_topology_upgrade_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport
 )
 set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1600)
 
    add_test(
       NAME prodigy_dev_os_update_reimage_matrix
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_os_update_reimage_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_os_update_reimage_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership
    )
    set_tests_properties(prodigy_dev_os_update_reimage_matrix PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1200)
 
    add_test(
       NAME prodigy_dev_quic_wormhole_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_quic_wormhole_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_quic_wormhole_probe_container
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_quic_wormhole_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_quic_wormhole_probe_container
    )
    set_tests_properties(prodigy_dev_quic_wormhole_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
    add_test(
       NAME prodigy_dev_wormhole_matrix_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_wormhole_matrix_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_wormhole_matrix_probe_container
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_wormhole_matrix_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_wormhole_matrix_probe_container
    )
    set_tests_properties(prodigy_dev_wormhole_matrix_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
@@ -2009,24 +2014,24 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
 
    add_test(
       NAME prodigy_dev_resumption_readiness_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_resumption_readiness_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_resumption_readiness_probe_container
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_resumption_readiness_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_resumption_readiness_probe_container
    )
    set_tests_properties(prodigy_dev_resumption_readiness_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
    add_test(
       NAME prodigy_dev_task_container_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_task_container_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_task_probe_container
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_task_container_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_task_probe_container
    )
    set_tests_properties(prodigy_dev_task_container_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
    add_test(
       NAME prodigy_dev_deployments_matrix_smoke
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_deployments_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_alt ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_crash --mode=smoke
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_deployments_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_alt ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_crash --mode=smoke
    )
 
    add_test(
       NAME prodigy_dev_deployments_matrix_ci
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_deployments_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_alt ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_crash --mode=ci
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_deployments_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_alt ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_crash --mode=ci
    )
 
    add_test(
@@ -2180,13 +2185,23 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
          list(APPEND _prodigy_runtime_harness_tests ${_prodigy_test_name})
       endif()
    endforeach()
+   # These tests create test clusters or attach BPF programs. The
+   # virtual-datacenter provider needs cpuset in the cgroup Mothership starts
+   # in, and takes that whole cgroup. _prodigy_harness_launcher gives each
+   # test a transient systemd scope of its own with cpuset delegated. A guest
+   # without systemd is its own boundary, so these still run alone there.
    if (_prodigy_runtime_harness_tests)
       set_tests_properties(
          ${_prodigy_runtime_harness_tests}
          PROPERTIES
-         RESOURCE_LOCK prodigy_runtime_harness
+         RUN_SERIAL TRUE
       )
    endif()
+   add_test(
+      NAME prodigy_dev_delegated_scope_selftest
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_delegated_scope.sh selftest
+   )
+   set_tests_properties(prodigy_dev_delegated_scope_selftest PROPERTIES SKIP_RETURN_CODE 77)
 
    add_test(
       NAME prodigy_dev_mesh_unit
@@ -2548,7 +2563,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
    add_test(
       NAME prodigy_host_egress_bpf_load_smoke
-      COMMAND
+      COMMAND ${_prodigy_harness_launcher}
          bash
          ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_host_egress_bpf_load_smoke.sh
          ${CMAKE_BINARY_DIR}/host.egress.router.ebpf.o
