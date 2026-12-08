@@ -247,9 +247,9 @@ static inline bool mothershipParseUpgradeContract(const String& json,
 
   simdjson::dom::parser parser;
   simdjson::dom::element document;
-  String paddedJSON = json;
-  paddedJSON.need(simdjson::SIMDJSON_PADDING);
-  if (parser.parse(paddedJSON.data(), json.size()).get(document) != simdjson::SUCCESS ||
+  // parse() copies the bytes into its own padded buffer by default, so the
+  // caller's String, which may be a read-only view, needs no padding.
+  if (parser.parse(json.data(), json.size()).get(document) != simdjson::SUCCESS ||
       document.type() != simdjson::dom::element_type::OBJECT)
   {
     if (failure) failure->assign("upgrade contract is not a JSON object"_ctv);
