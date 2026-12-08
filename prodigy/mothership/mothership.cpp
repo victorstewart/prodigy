@@ -7883,8 +7883,8 @@ private:
   String sshTunnelKnownHostsPath;
   int sshTransportIOTimeoutMs = defaultSshTransportIOTimeoutMs;
   // Set only by a caller that owns an explicit request budget. Local control
-  // reads stay unbounded otherwise, so long silent local operations keep
-  // their established behavior.
+  // connects, reads and writes stay unbounded otherwise, so long silent local
+  // operations keep their established behavior.
   bool requestIOTimeoutConfigured = false;
 
   const char *transportModeName(void) const
@@ -8007,6 +8007,57 @@ private:
     }
   }
 
+  // Kernel-side bound for blocking calls that cannot be split around poll:
+  // a local unix connect into a full accept backlog, and the TLS handshake,
+  // reads and writes inside OpenSSL. Applied only under a caller's budget.
+  void applyRequestIOSocketTimeouts(int fd, bool receive)
+  {
+    if (requestIOTimeoutConfigured == false)
+    {
+      return;
+    }
+    struct timeval timeout = {};
+    timeout.tv_sec = time_t(sshTransportIOTimeoutMs / 1000);
+    timeout.tv_usec = suseconds_t((sshTransportIOTimeoutMs % 1000) * 1000);
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    if (receive)
+    {
+      (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    }
+  }
+
+  // Wait until the local or gateway transport is ready, but never past the
+  // caller's request deadline.
+  bool waitForBudgetedTransport(short events, int64_t deadlineMs, const char *operation)
+  {
+    for (;;)
+    {
+      const int64_t nowMs = Time::now<TimeResolution::ms>();
+      if (nowMs >= deadlineMs)
+      {
+        errno = ETIMEDOUT;
+        basics_log("mothership control %s-transport-timeout mode=%s target=%s\n",
+                   operation, transportModeName(), targetLabel.c_str());
+        return false;
+      }
+      pollfd descriptor = {transportFD, events, 0};
+      const int result = ::poll(&descriptor, 1, int(std::min<int64_t>(deadlineMs - nowMs, INT_MAX)));
+      if (result > 0)
+      {
+        if ((descriptor.revents & POLLNVAL) != 0)
+        {
+          errno = EBADF;
+          return false;
+        }
+        return true;
+      }
+      if (result < 0 && errno != EINTR)
+      {
+        return false;
+      }
+    }
+  }
+
   void disconnectTunnelGateway(void)
   {
     if (tunnelGatewayTLS != nullptr)
@@ -8042,6 +8093,7 @@ private:
         ::close(*value);
       }
     });
+    applyRequestIOSocketTimeouts(fd, true);
     std::unique_ptr<SSL, decltype(&SSL_free)> tls(nullptr, SSL_free);
     MothershipTunnelX509Ptr peerCert(nullptr, X509_free);
 
@@ -8113,6 +8165,9 @@ private:
     std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", socketPath.c_str());
     socklen_t addressLen = socklen_t(sizeof(address.sun_family) + std::strlen(address.sun_path));
 
+    // A wedged Brain that stops accepting fills its backlog, and a blocking
+    // unix connect then waits for room forever. SO_SNDTIMEO bounds that wait.
+    applyRequestIOSocketTimeouts(fd, false);
     if (::connect(fd, reinterpret_cast<struct sockaddr *>(&address), addressLen) != 0)
     {
       lastConnectFailure.snprintf<"failed to connect local unix socket {}: {}"_ctv>(path, String(std::strerror(errno)));
@@ -8515,18 +8570,15 @@ private:
       const int64_t deadlineMs = Time::now<TimeResolution::ms>() + sshTransportIOTimeoutMs;
       for (;;)
       {
-        const int64_t nowMs = Time::now<TimeResolution::ms>();
-        if (nowMs >= deadlineMs)
+        if (waitForBudgetedTransport(POLLIN, deadlineMs, "recv") == false)
         {
-          errno = ETIMEDOUT;
-          basics_log("mothership control recv-transport-timeout mode=%s target=%s len=%zu\n",
-                     transportModeName(), targetLabel.c_str(), len);
           return -1;
         }
-        pollfd descriptor = {transportFD, POLLIN, 0};
-        const int result = ::poll(&descriptor, 1, int(std::min<int64_t>(deadlineMs - nowMs, INT_MAX)));
-        if (result > 0) break;
-        if (result < 0 && errno != EINTR) return -1;
+        const ssize_t result = ::recv(transportFD, buffer, len, MSG_DONTWAIT);
+        if (result >= 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
+        {
+          return result;
+        }
       }
     }
 
@@ -8613,6 +8665,10 @@ private:
       return true;
     }
 
+    // A local Brain that stops reading fills the socket buffer. Under a
+    // request budget, never block in send past that budget.
+    const bool budgeted = transportMode == TransportMode::localUnix && requestIOTimeoutConfigured;
+    const int64_t deadlineMs = Time::now<TimeResolution::ms>() + sshTransportIOTimeoutMs;
     size_t sent = 0;
     while (sent < len)
     {
@@ -8620,7 +8676,19 @@ private:
 #ifdef MSG_NOSIGNAL
       flags |= MSG_NOSIGNAL;
 #endif
+      if (budgeted)
+      {
+        if (waitForBudgetedTransport(POLLOUT, deadlineMs, "send") == false)
+        {
+          return false;
+        }
+        flags |= MSG_DONTWAIT;
+      }
       ssize_t rc = ::send(transportFD, buffer + sent, len - sent, flags);
+      if (rc < 0 && budgeted && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+      {
+        continue;
+      }
       if (rc <= 0)
       {
         return false;
@@ -12105,8 +12173,18 @@ private:
     }
   }
 
+#ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
+  static inline uint64_t unitTestClusterControlRetryBudgetOverrideMs = 0;
+#endif
+
   static uint64_t clusterControlRetryBudgetMs(const MothershipProdigyCluster& cluster)
   {
+#ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
+    if (unitTestClusterControlRetryBudgetOverrideMs > 0)
+    {
+      return unitTestClusterControlRetryBudgetOverrideMs;
+    }
+#endif
     for (const ClusterMachine& machine : cluster.topology.machines)
     {
       if (machine.isBrain && machine.source == ClusterMachineSource::created)
@@ -33721,6 +33799,11 @@ public:
     String failure = {}, architecture = {};
     buildUpgradePlannerInput(bundle, source, report, architecture, cluster, input, failure, accepted);
     return input.operatorAcceptedActiveWorkloadInterruption;
+  }
+
+  static void unitTestOverrideClusterControlRetryBudgetMs(uint64_t budgetMs)
+  {
+    unitTestClusterControlRetryBudgetOverrideMs = budgetMs;
   }
 
   bool unitTestConfigureSeedCluster(const MothershipProdigyCluster& cluster, const BrainConfig& config, String *failure = nullptr)

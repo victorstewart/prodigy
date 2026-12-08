@@ -1438,6 +1438,167 @@ int main(void)
   }
 
   {
+    // A local Brain that stops reading must not hold a budgeted send. The
+    // request is far larger than the socket buffer. The peer shuts down after
+    // two seconds so an unbounded send fails this check instead of hanging.
+    int pair[2] = {-1, -1};
+    bool pairReady = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0;
+    suite.expect(pairReady, "local_unix_send_timeout_fixture_created");
+    if (pairReady)
+    {
+      MothershipSocket socket = {};
+      socket.unitTestAdoptLocalTransportFD(pair[0]);
+      pair[0] = -1;
+      socket.setRemoteIOTimeoutMs(25);
+      std::string bulk(8u << 20, 'x');
+      String payload = {};
+      payload.append(reinterpret_cast<const uint8_t *>(bulk.data()), bulk.size());
+      Message::construct(socket.wBuffer, MothershipTopic::configure, payload);
+      std::thread stalledPeer([fd = pair[1]]() {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        (void)::shutdown(fd, SHUT_RDWR);
+      });
+      auto started = std::chrono::steady_clock::now();
+      errno = 0;
+      const bool sent = socket.send();
+      const int sendErrno = errno;
+      int elapsedMs = int(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+      stalledPeer.join();
+      socket.close();
+      ::close(pair[1]);
+      suite.expect(sent == false && sendErrno == ETIMEDOUT, "local_unix_budgeted_send_timeout_returns_etimedout");
+      suite.expect(elapsedMs >= 15 && elapsedMs < 1000, "local_unix_budgeted_send_timeout_honors_deadline");
+    }
+  }
+
+  {
+    // The createCluster incident: a new Brain accepts the `configure` request
+    // and never replies. The whole request, retries included, must fail
+    // within its budget. The fake Brain closes everything after eight seconds
+    // so a regression fails this check instead of hanging the suite.
+    ScopedUnixListener silentBrain = {};
+    String silentFailure = {};
+    bool silentReady = createUnixListener(silentBrain, silentFailure);
+    suite.expect(silentReady, "silent_brain_listener_created");
+    if (silentReady)
+    {
+      std::atomic<bool> stop = false;
+      std::atomic<uint32_t> accepted = 0;
+      std::thread fakeBrain([&]() {
+        Vector<int> held;
+        auto guard = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (stop.load() == false && std::chrono::steady_clock::now() < guard)
+        {
+          pollfd descriptor = {silentBrain.fd, POLLIN, 0};
+          if (::poll(&descriptor, 1, 20) > 0)
+          {
+            int fd = ::accept(silentBrain.fd, nullptr, nullptr);
+            if (fd >= 0)
+            {
+              held.push_back(fd);
+              accepted.fetch_add(1);
+            }
+          }
+        }
+        for (int fd : held)
+        {
+          (void)::shutdown(fd, SHUT_RDWR);
+          ::close(fd);
+        }
+      });
+
+      MothershipProdigyCluster silentCluster = {};
+      silentCluster.name = "silent-brain-test"_ctv;
+      silentCluster.deploymentMode = MothershipClusterDeploymentMode::local;
+      silentCluster.controls.push_back(makeUnixControl(silentBrain.path));
+      Mothership::unitTestOverrideClusterControlRetryBudgetMs(400);
+      String failure = {};
+      auto started = std::chrono::steady_clock::now();
+      bool configured = mothership.unitTestConfigureSeedCluster(
+          silentCluster, makeBrainConfig(uint128_t(0x5150), 21, "seed-brain"_ctv), &failure);
+      int elapsedMs = int(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+      Mothership::unitTestOverrideClusterControlRetryBudgetMs(0);
+      stop.store(true);
+      fakeBrain.join();
+      basics_log("silent brain configure elapsedMs=%d accepted=%u failure=%s\n",
+                 elapsedMs, unsigned(accepted.load()), failure.c_str());
+      suite.expect(configured == false && failure.size() > 0, "silent_brain_configure_fails");
+      suite.expect(accepted.load() >= 1, "silent_brain_configure_reached_brain");
+      suite.expect(elapsedMs >= 300 && elapsedMs < 3000, "silent_brain_configure_fails_within_budget");
+    }
+  }
+
+  {
+    // A wedged Brain that stops accepting fills its backlog. Connecting to it
+    // must fail within the request budget instead of waiting for room. The
+    // listener closes after eight seconds so a regression fails this check
+    // instead of hanging the suite.
+    ScopedUnixListener wedgedBrain = {};
+    String wedgedFailure = {};
+    bool wedgedReady = createUnixListener(wedgedBrain, wedgedFailure) && ::listen(wedgedBrain.fd, 0) == 0;
+    suite.expect(wedgedReady, "wedged_brain_listener_created");
+    Vector<int> backlog;
+    bool backlogFull = false;
+    for (uint32_t index = 0; wedgedReady && index < 64 && backlogFull == false; ++index)
+    {
+      int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+      if (fd < 0)
+      {
+        break;
+      }
+      struct sockaddr_un address = {};
+      address.sun_family = AF_UNIX;
+      std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", wedgedBrain.path.c_str());
+      if (::connect(fd, reinterpret_cast<struct sockaddr *>(&address), sizeof(address)) == 0)
+      {
+        backlog.push_back(fd);
+        continue;
+      }
+      backlogFull = (errno == EAGAIN || errno == EWOULDBLOCK);
+      ::close(fd);
+    }
+    suite.expect(backlogFull, "wedged_brain_backlog_full");
+    if (backlogFull)
+    {
+      std::atomic<bool> stop = false;
+      std::thread closer([&]() {
+        auto guard = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (stop.load() == false && std::chrono::steady_clock::now() < guard)
+        {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (stop.load() == false)
+        {
+          (void)::shutdown(wedgedBrain.fd, SHUT_RDWR);
+          ::close(wedgedBrain.fd);
+          wedgedBrain.fd = -1;
+        }
+      });
+
+      MothershipProdigyCluster wedgedCluster = {};
+      wedgedCluster.name = "wedged-brain-test"_ctv;
+      wedgedCluster.deploymentMode = MothershipClusterDeploymentMode::local;
+      wedgedCluster.controls.push_back(makeUnixControl(wedgedBrain.path));
+      Mothership::unitTestOverrideClusterControlRetryBudgetMs(400);
+      String failure = {};
+      auto started = std::chrono::steady_clock::now();
+      bool configured = mothership.unitTestConfigureSeedCluster(
+          wedgedCluster, makeBrainConfig(uint128_t(0x5151), 22, "seed-brain"_ctv), &failure);
+      int elapsedMs = int(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+      Mothership::unitTestOverrideClusterControlRetryBudgetMs(0);
+      stop.store(true);
+      closer.join();
+      basics_log("wedged brain configure elapsedMs=%d failure=%s\n", elapsedMs, failure.c_str());
+      suite.expect(configured == false && failure.size() > 0, "wedged_brain_configure_fails");
+      suite.expect(elapsedMs >= 300 && elapsedMs < 3000, "wedged_brain_configure_fails_within_budget");
+    }
+    for (int fd : backlog)
+    {
+      ::close(fd);
+    }
+  }
+
+  {
     int pair[2] = {-1, -1};
     bool pairReady = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0;
     suite.expect(pairReady, "remote_ssh_unix_timeout_fixture_created");

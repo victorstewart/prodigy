@@ -3071,6 +3071,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_mothership_unix_connect_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_unix_connect_unit
    )
+   # Its silent- and wedged-Brain checks hang on a regression; fail instead.
+   set_tests_properties(prodigy_mothership_unix_connect_unit PROPERTIES TIMEOUT 60)
 
    add_test(
       NAME prodigy_mothership_virtual_datacenter_unit
