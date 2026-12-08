@@ -871,16 +871,42 @@ container_log_receipt_until()
 # Serial-upgrade qualification serves its application only through a
 # Mothership-registered wormhole address, so every client probe crosses the
 # Switchboard balancer on the ingress machine and its upgrade handoff.
+# The endpoint is a single-machine prefix, and a multi-machine cluster must
+# name its ingress machine. Use the lowest-rack worker: a Brain fault never
+# takes the ingress down, and its worker transition upgrades the balancer
+# that serves every probe in place.
+upgrade_ingress_machine_uuid()
+{
+   awk '
+      /^[[:space:]]*Machine: / { worker = ($0 ~ / role=worker /); next }
+      worker && /^[[:space:]]*identity uuid=/ {
+         if (match($0, /uuid=(0x[0-9a-fA-F]+)/, id) && match($0, /rackUUID=([0-9]+)/, rack) &&
+             (best == "" || rack[1] + 0 < bestRack)) { best = id[1]; bestRack = rack[1] + 0 }
+         worker = 0
+      }
+      END { if (best == "") exit 1; print best }
+   ' "$1"
+}
+
 if [[ -n "${upgrade_qualification_case}" ]]
 then
+   cluster_report "${tmpdir}/upgrade-ingress-report.log" || fail "cluster report unavailable for qualification ingress selection"
+   upgrade_ingress_uuid="$(upgrade_ingress_machine_uuid "${tmpdir}/upgrade-ingress-report.log")" ||
+      fail "qualification cluster has no worker to serve the public endpoint"
    routable_log="${tmpdir}/upgrade-routable-subnet.log"
    mothership_locked_retry "${routable_log}" "${mothership_bin}" registerRoutableSubnet "${cluster_name}" \
-      '{"name":"upgrade-qualification-ipv4","kind":"BGP","prefix":"198.18.0.1/32","usage":"wormholes","ingressScope":"singleMachine"}' ||
+      "{\"name\":\"upgrade-qualification-ipv4\",\"kind\":\"BGP\",\"prefix\":\"198.18.0.1/32\",\"usage\":\"wormholes\",\"ingressScope\":\"singleMachine\",\"machineUUID\":\"${upgrade_ingress_uuid}\"}" ||
       { sed -n '1,120p' "${routable_log}" >&2; fail "Mothership could not register the qualification wormhole prefix"; }
    upgrade_routable_uuid="$(rg -m1 -o '\buuid=0x[0-9a-fA-F]+' "${routable_log}" | sed 's/uuid=//')"
    upgrade_public_address="$(rg -m1 -o '\bprefix=[0-9.]+/32' "${routable_log}" | sed 's/prefix=//; s#/32##')"
    [[ "${upgrade_routable_uuid}" =~ ^0x[0-9a-fA-F]+$ && "${upgrade_public_address}" == 198.18.0.1 ]] ||
       { sed -n '1,120p' "${routable_log}" >&2; fail "qualification wormhole registration reported no prefix identity"; }
+   # The fake boundary sends the rest of 198.18/16 to machine 1; Mothership
+   # routes this /32 to the prefix's registered ingress machine.
+   ingress_log="${tmpdir}/upgrade-public-ingress.log"
+   mothership_locked_retry "${ingress_log}" "${mothership_bin}" configureTestClusterPublicIngressSource "${cluster_name}" \
+      --keep --bind "${upgrade_public_address}/32" ||
+      { sed -n '1,120p' "${ingress_log}" >&2; fail "Mothership could not route the qualification endpoint to its ingress machine"; }
    rg -q '__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__' "${deploy_plan_json}" ||
       fail "upgrade qualification plan must serve its endpoint through the qualification wormhole prefix"
    sed "s/__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__/${upgrade_routable_uuid}/g" "${deploy_plan_json}" \

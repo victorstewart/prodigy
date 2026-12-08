@@ -76,6 +76,27 @@ grep -Fq 'PRODIGY_DEV_ALLOW_BPF_ATTACH=1' "${work}/reject-bpf.log"
 # Every qualification probe targets the Mothership-registered public endpoint.
 rg -Fq '"${mothership_bin}" registerRoutableSubnet "${cluster_name}"' "${harness}"
 rg -Fq '"${upgrade_public_address}" "${deploy_ping_port}"' "${harness}"
+# A single-machine prefix in a five-machine cluster must name its ingress
+# machine, or the master refuses it; Mothership then routes the /32 there.
+rg -Fq '\"ingressScope\":\"singleMachine\",\"machineUUID\":\"${upgrade_ingress_uuid}\"' "${harness}"
+rg -Fq '"${mothership_bin}" configureTestClusterPublicIngressSource "${cluster_name}"' "${harness}"
+rg -Fq -- '--keep --bind "${upgrade_public_address}/32"' "${harness}"
+awk '/^upgrade_ingress_machine_uuid\(\)$/ { copying=1 } copying { print } copying && /^}$/ { exit }' "${harness}" > "${work}/ingress.sh"
+source "${work}/ingress.sh"
+cat > "${work}/ingress-report" <<'EOF'
+	Machine: state=healthy role=brain privateAddresses=10.0.0.10/24 via 10.0.0.1
+		identity uuid=0xa1 source=local rackUUID=1 sshAddress=10.0.0.10 sshPort=22
+	Machine: state=healthy role=worker privateAddresses=10.0.0.14/24 via 10.0.0.1
+		identity uuid=0xb5 source=created rackUUID=5 sshAddress=10.0.0.14 sshPort=22
+	Machine: state=healthy role=worker privateAddresses=10.0.0.13/24 via 10.0.0.1
+		identity uuid=0xb4 source=created rackUUID=4 sshAddress=10.0.0.13 sshPort=22
+	Machine: state=healthy role=brain privateAddresses=10.0.0.11/24 via 10.0.0.1
+		identity uuid=0xa2 source=created rackUUID=2 sshAddress=10.0.0.11 sshPort=22
+EOF
+[[ "$(upgrade_ingress_machine_uuid "${work}/ingress-report")" == 0xb4 ]]
+grep -v 'role=worker\|uuid=0xb' "${work}/ingress-report" > "${work}/brains-only-report"
+if upgrade_ingress_machine_uuid "${work}/brains-only-report" >/dev/null; then exit 1; fi
+echo 'PASS: serial upgrade endpoint is a single-machine prefix bound to the lowest-rack worker'
 # A successful stage ACK can precede the executable change on every worker.
 # Exercise the same report predicate that ends the admission driver's probes.
 check="$(dirname "${subject}")/prodigy_dev_serial_upgrade_observation.py"
