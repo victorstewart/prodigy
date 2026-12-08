@@ -40,6 +40,21 @@ grep -Fx -- '--enable-fake-ipv4-boundary=1' "${args}"
 # Three Brains and two workers: worker transitions are part of the gate.
 grep -Fx -- '--machines=5' "${args}"
 grep -Fx -- '--brains=3' "${args}"
+# The cluster's internal transport profile is tls unless the run names one.
+grep -Fx -- '--internal-transport-profile=tls' "${args}"
+env PRODIGY_DEV_SERIAL_UPGRADE_LAUNCHER="${work}/launcher" MOCK_ARGS="${args}" "${subject}" \
+   "${work}/source/prodigy" "${work}/source/mothership" "${work}/target.bundle" "${work}/source.bundle" \
+   "${work}/app.plan.json" "${work}/app.container.zst" 0x01 serial-normal aegis-x25519-v1
+grep -Fx -- '--internal-transport-profile=aegis-x25519-v1' "${args}"
+[[ "$(grep -c -- '--internal-transport-profile=' "${args}")" == 1 ]]
+set +e
+env PRODIGY_DEV_SERIAL_UPGRADE_LAUNCHER="${work}/launcher" MOCK_ARGS="${args}" "${subject}" \
+   "${work}/source/prodigy" "${work}/source/mothership" "${work}/target.bundle" "${work}/source.bundle" \
+   "${work}/app.plan.json" "${work}/app.container.zst" 0x01 serial-normal plaintext >"${work}/reject-profile.log" 2>&1
+profile_status="$?"
+set -e
+[[ "${profile_status}" == 2 ]]
+grep -Fq 'unsupported internal transport profile' "${work}/reject-profile.log"
 rg -Fq 'brains=${brains} brainsReady=${brains} bundle=${target}' "${harness}"
 # Every updateProdigy dispatch goes through update_prodigy, which retries the
 # Mothership registry lock exactly like every other harness command.

@@ -9,13 +9,14 @@ application_plan="${5:-}"
 application_artifact="${6:-}"
 operation_id="${7:-}"
 case_name="${8:-serial-normal}"
+internal_transport_profile="${9:-tls}"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 launcher="${PRODIGY_DEV_SERIAL_UPGRADE_LAUNCHER:-${script_dir}/prodigy_dev_test_cluster.sh}"
 
 if [[ -z "${source_prodigy}" || -z "${source_mothership}" || -z "${target_bundle}" ||
       -z "${source_bundle}" || -z "${application_plan}" || -z "${application_artifact}" || -z "${operation_id}" ]]
 then
-   echo "usage: $0 SOURCE_PRODIGY SOURCE_MOTHERSHIP TARGET_BUNDLE SOURCE_BUNDLE APP_PLAN APP_ARTIFACT OPERATION_ID [serial-normal|follower-link-flap|controller-crash]" >&2
+   echo "usage: $0 SOURCE_PRODIGY SOURCE_MOTHERSHIP TARGET_BUNDLE SOURCE_BUNDLE APP_PLAN APP_ARTIFACT OPERATION_ID [serial-normal|follower-link-flap|controller-crash] [tls|aegis-x25519-v1]" >&2
    exit 2
 fi
 
@@ -43,6 +44,16 @@ case "${case_name}" in
       ;;
 esac
 
+# The internal transport profile is a createCluster input. A qualification
+# runs on the profile the qualified clusters use; the default stays tls.
+case "${internal_transport_profile}" in
+   tls|aegis-x25519-v1) ;;
+   *)
+      echo "FAIL: unsupported internal transport profile: ${internal_transport_profile}" >&2
+      exit 2
+      ;;
+esac
+
 # Clients reach the application only through a Mothership-registered wormhole
 # address on the fake IPv4 boundary, so Prodigy attaches its balancer inside
 # each fake machine. That attachment stays an explicit operator authorization.
@@ -54,6 +65,7 @@ grep -q '__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__' "${application_plan}" |
 exec "${launcher}" "${source_prodigy}" \
    "--mothership-bin=${source_mothership}" \
    --machines=5 --brains=3 --enable-fake-ipv4-boundary=1 \
+   "--internal-transport-profile=${internal_transport_profile}" \
    "--deploy-plan-json=${application_plan}" \
    "--deploy-container-zstd=${application_artifact}" \
    --deploy-report-application=SerialUpgradeApp \

@@ -18,8 +18,15 @@ The driver runs one case per disposable test cluster:
 ```bash
 prodigy_dev_serial_upgrade_runtime_qualification.sh SOURCE_PRODIGY SOURCE_MOTHERSHIP \
    TARGET_BUNDLE SOURCE_BUNDLE APP_PLAN APP_ARTIFACT OPERATION_ID \
-   serial-normal|follower-link-flap|controller-crash
+   serial-normal|follower-link-flap|controller-crash [tls|aegis-x25519-v1]
 ```
+
+The last argument is the test cluster's `internalTransportProfile`. It
+defaults to `tls`, the `createCluster` default. A live worker moves in place
+only through the bound worker transition, which needs transport credentials:
+on `tls` the worker's staging acknowledgement carries no transition
+capability and the master fails the update with "worker staging
+acknowledgement lacks bound transition capability".
 
 The harness performs these steps:
 
