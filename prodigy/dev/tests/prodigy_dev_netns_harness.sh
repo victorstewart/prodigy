@@ -1645,12 +1645,21 @@ upgrade_probe_round()
 {
    # One fresh client connection per machine per round, all through the
    # balancer-served public endpoint.
-   local index output
+   local index output started
    for index in $(seq 1 "${machines}")
    do
       output="${tmpdir}/upgrade-probe.log"
+      started="$(date +%s%3N)"
       mothership_locked_retry "${output}" timeout 3s "${mothership_bin}" probeTestCluster "${cluster_name}" \
          "${upgrade_public_address}" "${deploy_ping_port}" "${deploy_ping_payload}" "${deploy_ping_expect}" 700 0 || true
+      # Keep each failed probe's own report (timeout status 124, refused or
+      # reset connect, or a wrong reply) for diagnosis. Mothership's journal
+      # remains the only evidence the seal reads.
+      if grep -q "success=0" "${output}" 2>/dev/null
+      then
+         { printf 'probeFailure startedMs=%s endedMs=%s\n' "${started}" "$(date +%s%3N)"; cat "${output}"; } \
+            >> "${tmpdir}/upgrade-probe-failures.log"
+      fi
    done
 }
 
