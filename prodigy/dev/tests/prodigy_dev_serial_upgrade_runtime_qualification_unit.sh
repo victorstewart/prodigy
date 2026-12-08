@@ -41,7 +41,11 @@ grep -Fx -- '--enable-fake-ipv4-boundary=1' "${args}"
 grep -Fx -- '--machines=5' "${args}"
 grep -Fx -- '--brains=3' "${args}"
 rg -Fq 'brains=${brains} brainsReady=${brains} bundle=${target}' "${harness}"
-[[ "$(rg -F -c -- '"${mothership_bin}" updateProdigy "${cluster_name}" "${mothership_update_prodigy_input}" "${mothership_plan_upgrade_operation_id}"' "${harness}")" == 3 ]]
+# Every updateProdigy dispatch goes through update_prodigy, which retries the
+# Mothership registry lock exactly like every other harness command.
+[[ "$(rg -F -c -- '"${mothership_bin}" updateProdigy "${cluster_name}" "${mothership_update_prodigy_input}" "${mothership_plan_upgrade_operation_id}"' "${harness}")" == 1 ]]
+[[ "$(rg -c -- '^\s*update_prodigy( &| \|\| \{)$' "${harness}")" == 3 ]]
+rg -Fq 'mothership_locked_retry "${tmpdir}/update.log" timeout --preserve-status "${update_command_timeout}"s \' "${harness}"
 rg -Fq 'fail "updateProdigy requires a nonzero lower-case 0x hex operation ID"' "${harness}"
 for case_name in follower-link-flap controller-crash
 do
