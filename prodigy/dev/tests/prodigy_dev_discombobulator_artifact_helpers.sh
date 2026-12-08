@@ -183,6 +183,17 @@ prodigy_dev_reserve_harness_application()
    return 1
 }
 
+# Usage: prodigy_dev_stateful_role_prefix <application-id> <slot>
+# The durable stateful-service identity layout: application in bits 48..63,
+# service slot in bits 40..47 and the all-ones 10-bit group suffix of a prefix.
+# StatefulMeshRoles::forShardGroup replaces only that suffix, so small raw
+# prefixes collapse every role into one group service and admission rejects
+# the plan ("stateful mesh roles must identify distinct services").
+prodigy_dev_stateful_role_prefix()
+{
+   echo $(( ($1 << 48) | ($2 << 40) | ((1 << 10) - 1) ))
+}
+
 # Mothership derives and owns every test-cluster workspace from the cluster
 # UUID.  Harnesses never choose, create, or clean it; they read the path back
 # from Mothership's createCluster report and treat it as read-only evidence.

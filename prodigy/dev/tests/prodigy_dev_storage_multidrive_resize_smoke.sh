@@ -579,14 +579,11 @@ then
 fi
 
 plan_json="${tmpdir}/storage.plan.json"
-# Use the runtime's app/slot/group prefix layout so group zero preserves five
-# distinct stateful roles, as in the topology-upgrade fixture.
-group_mask=$(( (1 << 10) - 1 ))
-client_prefix=$(( (application_id << 48) | (1 << 40) | group_mask ))
-sibling_prefix=$(( (application_id << 48) | (2 << 40) | group_mask ))
-cousin_prefix=$(( (application_id << 48) | (3 << 40) | group_mask ))
-seeding_prefix=$(( (application_id << 48) | (4 << 40) | group_mask ))
-sharding_prefix=$(( (application_id << 48) | (5 << 40) | group_mask ))
+client_prefix="$(prodigy_dev_stateful_role_prefix "${application_id}" 1)"
+sibling_prefix="$(prodigy_dev_stateful_role_prefix "${application_id}" 2)"
+cousin_prefix="$(prodigy_dev_stateful_role_prefix "${application_id}" 3)"
+seeding_prefix="$(prodigy_dev_stateful_role_prefix "${application_id}" 4)"
+sharding_prefix="$(prodigy_dev_stateful_role_prefix "${application_id}" 5)"
 cat > "${plan_json}" <<EOF
 {
   "config": {

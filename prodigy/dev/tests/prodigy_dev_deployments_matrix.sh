@@ -313,11 +313,11 @@ write_stateful_plan()
    local use_host_ns="$9"
    local allow_update="${10}"
 
-   local client_prefix=$((app_id * 100 + 1))
-   local sibling_prefix=$((app_id * 100 + 2))
-   local cousin_prefix=$((app_id * 100 + 3))
-   local seeding_prefix=$((app_id * 100 + 4))
-   local sharding_prefix=$((app_id * 100 + 5))
+   local client_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 1)"
+   local sibling_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 2)"
+   local cousin_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 3)"
+   local seeding_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 4)"
+   local sharding_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 5)"
 
    cat > "${out_plan}" <<EOF
 {

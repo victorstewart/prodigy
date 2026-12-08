@@ -165,17 +165,11 @@ write_stateful_topology_upgrade_plan()
       memory_mb=1024
    fi
 
-   # This is the durable Mothership stateful-service identity layout used by
-   # materializeReservedService(): application in bits 48..63, service slot
-   # in bits 40..47, and the all-ones 10-bit group suffix for a prefix.
-   # StatefulMeshRoles::forShardGroup replaces only that suffix.  Small
-   # integers would therefore collapse every role to the same group service.
-   local group_mask=$(( (1 << 10) - 1 ))
-   local client_prefix=$(( (app_id << 48) | (1 << 40) | group_mask ))
-   local sibling_prefix=$(( (app_id << 48) | (2 << 40) | group_mask ))
-   local cousin_prefix=$(( (app_id << 48) | (3 << 40) | group_mask ))
-   local seeding_prefix=$(( (app_id << 48) | (4 << 40) | group_mask ))
-   local sharding_prefix=$(( (app_id << 48) | (5 << 40) | group_mask ))
+   local client_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 1)"
+   local sibling_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 2)"
+   local cousin_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 3)"
+   local seeding_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 4)"
+   local sharding_prefix="$(prodigy_dev_stateful_role_prefix "${app_id}" 5)"
 
 
    cat > "${out_json}" <<EOF
