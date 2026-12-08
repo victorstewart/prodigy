@@ -2563,7 +2563,14 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_switchboard_whitehole_unit
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_whitehole_isolated_unit.sh ${CMAKE_BINARY_DIR}/prodigy_switchboard_whitehole_unit
    )
-   set_tests_properties(prodigy_switchboard_whitehole_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+   # Exclusive guest ownership: serialize with the test-cluster harnesses.
+   set_tests_properties(prodigy_switchboard_whitehole_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180
+      RESOURCE_LOCK prodigy_runtime_harness)
+   add_test(
+      NAME prodigy_switchboard_whitehole_busy_host_skip_unit
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_whitehole_busy_host_skip_unit.sh
+   )
+   set_tests_properties(prodigy_switchboard_whitehole_busy_host_skip_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
    add_test(
       NAME prodigy_switchboard_whitehole_runner_guard_unit
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_whitehole_runner_guard_unit.sh ${CMAKE_BINARY_DIR}/prodigy_switchboard_whitehole_unit

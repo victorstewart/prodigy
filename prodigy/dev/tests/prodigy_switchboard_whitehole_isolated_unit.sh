@@ -31,10 +31,12 @@ do
    fi
 done
 
+# Another session's Mothership or VDC owns the guest: that is a busy host, not
+# a whitehole failure.  Refuse before any namespace or BPF work and skip.
 if pgrep -x 'mothership|prodigy|prodigy-dns-res' >/dev/null 2>&1
 then
-   echo "FAIL: switchboard whitehole unit requires exclusive guest ownership; stop Mothership and the VDC first" >&2
-   exit 1
+   echo "SKIP: switchboard whitehole unit requires exclusive guest ownership; a Mothership or VDC is running"
+   exit 77
 fi
 
 if [[ "${PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_ISOLATED:-0}" != 1 ]]
