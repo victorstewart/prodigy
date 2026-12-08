@@ -14689,6 +14689,18 @@ private:
     MothershipUpgradeWorkloadEvidence workloads = {};
     mothershipDeriveUpgradeWorkloadEvidence(finalReport, activeDeployments, true, workloads);
     input.finalWorkloadsHealthy = workloads.complete && workloads.baselineHealthy;
+    if (!input.finalWorkloadsHealthy)
+    {
+      basics_log("sealUpgradeQualification finalWorkloads complete=%u healthy=%u failure=%s\n", unsigned(workloads.complete),
+                 unsigned(workloads.baselineHealthy), workloads.failure.empty() ? "-" : workloads.failure.c_str());
+      for (const ApplicationStatusReport& application : finalReport.applicationReports)
+        for (const DeploymentStatusReport& deployment : application.deploymentReports)
+          basics_log("sealUpgradeQualification finalDeployment application=%u version=%llu state=%u stateSinceMs=%lld "
+                     "target=%u deployed=%u healthy=%u crashes=%u failures=%zu\n",
+                     unsigned(application.applicationID), (unsigned long long)deployment.versionID, unsigned(deployment.state),
+                     (long long)deployment.stateSinceMs, deployment.nTarget, deployment.nDeployed, deployment.nHealthy,
+                     deployment.nCrashes, size_t(deployment.failureReports.size()));
+    }
 
     // The required client endpoints are every single-address wormhole prefix
     // registered on this cluster, as the master reports them now.
