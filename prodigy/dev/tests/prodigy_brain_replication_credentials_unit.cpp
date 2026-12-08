@@ -8588,6 +8588,7 @@ static void testMothershipTunnelProviderContainerFailureStopsRuntime(TestSuite& 
 static void testMothershipTunnelProviderStateUploadKillsStaleProvider(TestSuite& suite)
 {
   TestBrain brain = {};
+  brain.brainConfig.datacenterFragment = 1; // the uploads below report datacenter fragment 1
   brain.weAreMaster = true;
   brain.mothershipConnectivity = makeTunnelRuntimeConnectivityConfig();
   brain.mothershipTunnelProviderRuntimeState.localContainerUUID = 0x77070001;
@@ -22253,6 +22254,7 @@ static PublicTlsCertificateState makePublicTlsAckTestCertificate(const Deploymen
 static void testTlsIdentityAckAndStaleState(TestSuite& suite)
 {
   TestBrain brain = {};
+  brain.brainConfig.datacenterFragment = 1; // the uploads below report datacenter fragment 1
   brain.weAreMaster = true;
 
   DeploymentPlan plan = makeDeploymentPlan(704, 11);
@@ -22284,6 +22286,9 @@ static void testTlsIdentityAckAndStaleState(TestSuite& suite)
   container.lifetime = ApplicationLifetime::base;
   container.state = ContainerState::healthy;
   container.fragment = 2;
+  // A stateUpload plan must own the mesh address of the reported fragment.
+  container.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machine.fragment, container.fragment);
+  container.addresses.emplace_back(container.meshAddress, uint8_t(128));
   container.createdAtMs = 123'704;
 
   ApplicationDeployment deployment = {};
@@ -30915,6 +30920,7 @@ static void testDeployingContainerFailureFailsDeployment(TestSuite& suite)
 static void testBrainNeuronStateUploadRestoresOnlyActiveMeshServices(TestSuite& suite)
 {
   TestBrain brain = {};
+  brain.brainConfig.datacenterFragment = 1; // the uploads below report datacenter fragment 1
   NoopBrainIaaS iaas = {};
   brain.iaas = &iaas;
   brain.weAreMaster = true;
@@ -30952,6 +30958,9 @@ static void testBrainNeuronStateUploadRestoresOnlyActiveMeshServices(TestSuite& 
   seed.lifetime = ApplicationLifetime::base;
   seed.state = ContainerState::scheduled;
   seed.fragment = 12;
+  // A stateUpload plan must own the mesh address of the reported fragment.
+  seed.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machine.fragment, seed.fragment);
+  seed.addresses.emplace_back(seed.meshAddress, uint8_t(128));
   seed.createdAtMs = 123'459;
   seed.shardGroup = 0;
   seed.advertisements.insert_or_assign(
@@ -31025,6 +31034,7 @@ static void testBrainNeuronStateUploadRestoresOnlyActiveMeshServices(TestSuite& 
 static void testBrainNeuronStateUploadRuntimeReadyFalseClearsStatefulTopologyBarrier(TestSuite& suite)
 {
   TestBrain brain = {};
+  brain.brainConfig.datacenterFragment = 1; // the uploads below report datacenter fragment 1
   NoopBrainIaaS iaas = {};
   brain.iaas = &iaas;
   brain.weAreMaster = true;
@@ -31080,6 +31090,9 @@ static void testBrainNeuronStateUploadRuntimeReadyFalseClearsStatefulTopologyBar
 
   ContainerView uploadedSeed = *container;
   uploadedSeed.runtimeReady = false;
+  // A stateUpload plan must own the mesh address of the reported fragment.
+  uploadedSeed.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, 0x1236, uploadedSeed.fragment);
+  uploadedSeed.addresses.emplace_back(uploadedSeed.meshAddress, uint8_t(128));
   ContainerPlan uploadedPlan = uploadedSeed.generatePlan(deployment.plan);
 
   String uploadBuffer = {};
@@ -31121,7 +31134,10 @@ static void testBrainNeuronStateUploadRuntimeReadyFalseClearsStatefulTopologyBar
 
 static void testBrainNeuronStateUploadRequiresMatchingAssignedFragmentForMachineRuntimeReady(TestSuite& suite)
 {
+  // Healthy promotion requires an armed control socket, hence a live Ring.
+  ScopedRing scopedRing = {};
   TestBrain brain = {};
+  brain.brainConfig.datacenterFragment = 1; // nonzero uploads below report datacenter fragment 1
   NoopBrainIaaS iaas = {};
   brain.iaas = &iaas;
   brain.weAreMaster = true;
@@ -31355,6 +31371,7 @@ static void testBrainNeuronControlHandshakeWatchdogCancelsAfterRuntimeReadyUploa
 static void testBrainNeuronStateUploadHealthyAdvertiserRefreshesPeerPairingsOnPortChange(TestSuite& suite)
 {
   TestBrain brain = {};
+  brain.brainConfig.datacenterFragment = 1; // the upload below reports datacenter fragment 1
   NoopBrainIaaS iaas = {};
   brain.iaas = &iaas;
   brain.weAreMaster = true;
@@ -31400,6 +31417,7 @@ static void testBrainNeuronStateUploadHealthyAdvertiserRefreshesPeerPairingsOnPo
       service,
       Advertisement(service, ContainerState::scheduled, ContainerState::destroying, initialPort));
   advertiser->setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machine.fragment, advertiser->fragment);
+  advertiser->addresses.emplace_back(advertiser->meshAddress, uint8_t(128));
 
   PairingTrackingContainerView subscriber = {};
   subscriber.applicationID = uint16_t(deployment.plan.config.applicationID + 1);
@@ -31545,6 +31563,7 @@ static void testBrainNeuronHandlerHealthyReplacementPointerClearsEquivalentWaite
 static void testBrainNeuronStateUploadHealthyReplacementPointerClearsEquivalentWaiter(TestSuite& suite)
 {
   TestBrain brain = {};
+  brain.brainConfig.datacenterFragment = 1; // the uploads below report datacenter fragment 1
   NoopBrainIaaS iaas = {};
   brain.iaas = &iaas;
   brain.weAreMaster = true;
@@ -31590,6 +31609,9 @@ static void testBrainNeuronStateUploadHealthyReplacementPointerClearsEquivalentW
   healthySeed.lifetime = ApplicationLifetime::base;
   healthySeed.state = ContainerState::healthy;
   healthySeed.fragment = 12;
+  // A stateUpload plan must own the mesh address of the reported fragment.
+  healthySeed.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, 0x1236, healthySeed.fragment);
+  healthySeed.addresses.emplace_back(healthySeed.meshAddress, uint8_t(128));
   healthySeed.createdAtMs = 123'459;
   healthySeed.shardGroup = 0;
   ContainerPlan healthyPlan = healthySeed.generatePlan(deployment.plan);
@@ -31815,6 +31837,7 @@ static void testMachineHealthyClaimWakePreservesTicketOutstandingCount(TestSuite
 static void testMachineHealthyDefersClaimWakeUntilRuntimeReady(TestSuite& suite)
 {
   TestBrain brain = {};
+  brain.brainConfig.datacenterFragment = 1; // the uploads below report datacenter fragment 1
   NoopBrainIaaS iaas = {};
   brain.iaas = &iaas;
   brain.weAreMaster = true;
