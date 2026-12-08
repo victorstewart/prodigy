@@ -23,6 +23,13 @@ if (NOT _prodigy_cmake MATCHES
    message(FATAL_ERROR
       "prodigy_brain_replication_credentials_unit must depend on prodigy_bundle and prodigy_bundle_sha256.")
 endif()
+# The unit must not build the tunnel-provider artifact itself, so the default
+# build must: the configuration replication tests load it at runtime.
+if (NOT _prodigy_cmake MATCHES
+   "add_custom_target\\(prodigy_mothership_tunnel_provider_artifact ALL DEPENDS")
+   message(FATAL_ERROR
+      "The default build must produce the Mothership tunnel-provider artifact.")
+endif()
 string(FIND "${_prodigy_cmake}"
    "PRODIGY_TEST_ONLY=async-recovery" _prodigy_async_recovery_ctest_index)
 if (_prodigy_async_recovery_ctest_index EQUAL -1)

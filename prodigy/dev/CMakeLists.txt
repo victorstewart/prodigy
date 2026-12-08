@@ -1532,7 +1532,7 @@ add_custom_command(
    COMMENT "Building Prodigy Mothership tunnel-provider system container"
    VERBATIM
 )
-add_custom_target(prodigy_mothership_tunnel_provider_artifact DEPENDS "${PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT}")
+add_custom_target(prodigy_mothership_tunnel_provider_artifact ALL DEPENDS "${PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT}")
 
 add_custom_command(
    OUTPUT "${PRODIGY_PINGPONG_UNREADY_CONTAINER_ARTIFACT}"
