@@ -275,27 +275,8 @@ build_container_ingress_router_ebpf()
 
 run_discombobulator_build()
 {
-   local project_dir="$1"
-   local discombobulator_file="$2"
-   local output_blob="$3"
-   local build_log="${project_dir}/discombobulator-build.log"
-   shift 3
-
-   local args=(build --file "${discombobulator_file}" --output "${output_blob}" --kind app)
-   while [[ "$#" -gt 0 ]]
-   do
-      args+=(--context "$1")
-      shift
-   done
-
-   if ! (
-      cd "${project_dir}"
-      "${DISCOMBOBULATOR_BIN}" "${args[@]}"
-   ) >"${build_log}" 2>&1
-   then
-      sed -n '1,240p' "${build_log}" >&2 || true
-      return 1
-   fi
+   # The shared builder also stages each scratch app's host runtime closure.
+   prodigy_dev_run_discombobulator_build "$@"
 }
 
 write_common_prodigy_assets()

@@ -7,6 +7,7 @@ READY_BIN="${3:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+source "${SCRIPT_DIR}/prodigy_dev_discombobulator_artifact_helpers.sh"
 DISCOMBOBULATOR_MANIFEST="${REPO_ROOT}/prodigy/discombobulator/Cargo.toml"
 APPLICATION_ID=62022
 DEPLOY_WAIT_S=240
@@ -608,13 +609,6 @@ detect_target_arch()
 
 target_arch="$(detect_target_arch)"
 
-cargo build --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}"
-DISCOMBOBULATOR_BIN="${REPO_ROOT}/prodigy/discombobulator/target/debug/discombobulator"
-if [[ ! -x "${DISCOMBOBULATOR_BIN}" ]]
-then
-   fail "discombobulator binary is not executable: ${DISCOMBOBULATOR_BIN}"
-fi
-
 cat > "${discombobulator_file}" <<EOF
 FROM scratch for ${target_arch}
 COPY {bin} ./$(basename "${READY_BIN}") /root/ready_container
@@ -625,15 +619,13 @@ SURVIVE /root/prodigy
 EXECUTE ["/root/ready_container"]
 EOF
 
-if ! (
-   cd "${tmpdir}"
-   "${DISCOMBOBULATOR_BIN}" build \
-      --file "${discombobulator_file}" \
-      --output "${container_blob}" \
-      --kind app \
-      --context "bin=$(dirname "${READY_BIN}")" \
-      --context "ebpf=$(dirname "${PRODIGY_BIN}")"
-) >"${discombobulator_log}" 2>&1
+# The shared builder also stages the scratch app's host runtime closure.
+if ! prodigy_dev_run_discombobulator_build \
+   "${tmpdir}" \
+   "${discombobulator_file}" \
+   "${container_blob}" \
+   "bin=$(dirname "${READY_BIN}")" \
+   "ebpf=$(dirname "${PRODIGY_BIN}")" 2>/dev/null
 then
    fail "discombobulator build failed"
 fi

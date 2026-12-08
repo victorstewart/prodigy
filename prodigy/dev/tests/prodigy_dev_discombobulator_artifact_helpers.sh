@@ -105,6 +105,26 @@ prodigy_dev_run_discombobulator_build()
 
    discombobulator_bin="$(prodigy_dev_ensure_discombobulator)" || return 1
 
+   # Discombobulator resolves a scratch app's loader and libraries inside the
+   # build workspace only, so stage the host runtime closure of each native
+   # executable the recipe COPYs and build from a recipe that also COPYs it.
+   local closure_recipe="${project_dir}/.runtime-closure.DiscombobuFile"
+   local closure_root="${project_dir}/.runtime-closure"
+   local closure_args=(--recipe "${discombobulator_file}" --output-recipe "${closure_recipe}" --closure-root "${closure_root}")
+   local context=""
+   for context in "$@"
+   do
+      closure_args+=(--context "${context}")
+   done
+   rm -rf "${closure_root}" "${closure_recipe}"
+   local closure_context=""
+   closure_context="$(python3 "${PRODIGY_DEV_TESTS_DIR}/stage_scratch_runtime_closure.py" "${closure_args[@]}")" || return 1
+   if [[ -n "${closure_context}" ]]
+   then
+      discombobulator_file="${closure_recipe}"
+      set -- "$@" "${closure_context}"
+   fi
+
    local args=(build --file "${discombobulator_file}" --output "${output_blob}" --kind app)
    while [[ "$#" -gt 0 ]]
    do
