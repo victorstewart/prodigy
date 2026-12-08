@@ -45,14 +45,17 @@ run_machine()
    mount --bind "${workspace}" /mnt/prodigy-vdc-workspace
    mount --bind "${machine_root}/var/log/prodigy" /var/log/prodigy
    # Runtime journals, credentials, and lifecycle receipts are machine-owned
-   # even when the fixture has no SSH bootstrap directory. Bind them while
-   # the workspace can still be reached through the guest's /root.
+   # even when the fixture has no SSH bootstrap directory. The workspace lives
+   # under /var/lib/prodigy-test-clusters, so binding the machine's /var/lib
+   # hides it: restore the workspace path from its /mnt binding before
+   # anything else resolves a machine_root path.
    mount --bind "${machine_root}/var/lib" /var/lib
+   mkdir -p "${workspace}"
+   mount --bind /mnt/prodigy-vdc-workspace "${workspace}"
    [[ "${machine_root}/var/lib" -ef /var/lib ]]
    mount --bind "${machine_root}/root" /root
    mount --bind "${containers_root}" /containers
-   mkdir -p "${workspace}" /containers/store
-   mount --bind /mnt/prodigy-vdc-workspace "${workspace}"
+   mkdir -p /containers/store
 
    local storage_mounts=""
    local device=""
