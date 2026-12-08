@@ -22812,17 +22812,15 @@ static void testApplicationIdentityInvariants(TestSuite& suite)
   sameApplicationSameID.config.applicationID = 51'000;
   identityFailure.clear();
   suite.expect(brain.validateDeploymentApplicationIdentity(sameApplicationSameID, identityFailure), "deploy_identity_accepts_same_application_id_without_binary_path");
+  // Nametag plans take the same generic admission as any other application:
+  // shapes the removed Nametag gates refused are admitted as declared.
   DeploymentPlan databaseClient = {};
-  databaseClient.config.applicationID = 51'002;
+  databaseClient.config.applicationID = MeshRegistry::Nametag::applicationID;
   databaseClient.subscriptions.emplace_back(MeshServices::constrainPrefixToGroup(MeshRegistry::Cold::clients, 0),
       ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all);
-  suite.expect(!brain.validateDeploymentApplicationIdentity(databaseClient, identityFailure) && !identityFailure.empty(),
-      "deploy_identity_rejects_all_on_a_constrained_database_client_prefix");
-  databaseClient.subscriptions.front().nature = SubscriptionNature::any;
-  databaseClient.subscriptions.emplace_back(MeshRegistry::Cold::siblings,
-      ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all);
+  identityFailure.assign("stale"_ctv);
   suite.expect(brain.validateDeploymentApplicationIdentity(databaseClient, identityFailure) && identityFailure.empty(),
-      "deploy_identity_accepts_any_clients_and_preserves_sibling_fanout");
+      "deploy_identity_admits_a_nametag_client_plan_as_declared");
 
   DeploymentPlan hot = {};
   const uint16_t hotID = MeshRegistry::Hot::applicationID;
@@ -22833,97 +22831,121 @@ static void testApplicationIdentityInvariants(TestSuite& suite)
   hot.stateful.cousinPrefix = MeshRegistry::Hot::cousins;
   hot.stateful.seedingPrefix = MeshRegistry::Hot::seeding;
   hot.stateful.shardingPrefix = MeshRegistry::Hot::sharding;
-  suite.expect(!brain.validateDeploymentApplicationIdentity(hot, identityFailure),
-      "deploy_identity_rejects_a_new_production_local_single_writer_hot_plan");
-  brain.brainConfig.runtimeEnvironment.test.enabled = true;
-  suite.expect(!brain.validateDeploymentApplicationIdentity(hot, identityFailure),
-      "deploy_identity_refuses_ordinary_single_writer_hot_admission_in_test_clusters");
-  brain.brainConfig.runtimeEnvironment.test.enabled = false;
-  hot.stateful.writerMode = StatefulWriterMode::allMasters;
-  suite.expect(brain.validateDeploymentApplicationIdentity(hot, identityFailure),
-      "deploy_identity_accepts_a_canonical_hot_genesis");
+  suite.expect(brain.validateDeploymentApplicationIdentity(hot, identityFailure) && identityFailure.empty(),
+      "deploy_identity_admits_a_local_single_writer_hot_plan_as_declared");
   ApplicationDeployment priorHot;
   priorHot.plan = hot; --priorHot.plan.config.versionID;
   priorHot.nShardGroups = 2;
   brain.deploymentsByApp.insert_or_assign(hotID, &priorHot);
-  suite.expect(!brain.validateDeploymentApplicationIdentity(hot, identityFailure),
-      "deploy_identity_refuses_a_two_group_live_predecessor");
+  DeploymentPlan radar = hot;
+  radar.config.applicationID = MeshRegistry::Radar::applicationID;
+  radar.stateful.neverShard = false;
+  VerticalScaler grow = {};
+  grow.name.assign("runtime.container.memory_util_pct"_ctv);
+  grow.resource = ScalingDimension::memory; grow.increment = 256;
+  radar.verticalScalers.push_back(grow);
+  suite.expect(brain.validateDeploymentApplicationIdentity(hot, identityFailure) &&
+      brain.validateDeploymentApplicationIdentity(radar, identityFailure) && identityFailure.empty(),
+      "deploy_identity_admits_multi_group_and_vertically_scaled_nametag_plans");
   brain.deploymentsByApp.erase(hotID);
 }
 
-static void testNametagDatabaseAdvertiserPairing(TestSuite& suite)
+// Every Nametag store is admitted from its own plan, and App6's `any`
+// subscription to each store's client prefix holds one pairing per shard
+// group, including a group added after App6 subscribed.
+static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
 {
   StreamingTestBrain brain = {};
   BrainBase *savedBrain = thisBrain; thisBrain = &brain;
   NeuronBase *savedNeuron = thisNeuron;
-  Neuron self = {}; self.uuid = 0x8301; thisNeuron = &self;
+  Neuron self = {}; self.uuid = 0x8501; thisNeuron = &self;
   Mesh mesh; brain.mesh = &mesh;
-  brain.hasAuthoritativeTopology = true;
-  brain.authoritativeTopology.machines.push_back(ClusterMachine {});
-  auto& selfMember = brain.authoritativeTopology.machines.back();
-  selfMember.uuid = self.uuid; selfMember.isBrain = true;
-  brain.weAreMaster = true; brain.nBrains = 1; brain.boottimens = 100;
-  brain.brainConfig.clusterUUID = 0x8302;
-  auto& runtime = brain.masterAuthorityRuntimeState;
-  runtime.generation = brain.durableMasterAuthorityRuntimeStateGeneration = 9;
-  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.weAreMaster = true; brain.nBrains = 1;
 
-  const auto databasePlan = [](uint16_t app) {
-    auto plan = makeDeploymentPlan(app, 107);
+  const auto databasePlan = [](uint64_t prefix) {
+    const uint16_t app = ApplicationConfig::extractApplicationID(prefix);
+    auto plan = makeDeploymentPlan(app, 207);
     plan.config.type = ApplicationType::stateful; plan.isStateful = true;
     plan.hasApiCredentialPolicy = false; plan.canaryCount = 0; plan.canariesMustLiveForMinutes = 0;
-    plan.config.containerBlobSHA256 = String(std::string(64, 'a').c_str());
-    plan.config.containerBlobBytes = 42;
     plan.stateful.neverShard = false;
     plan.stateful.writerMode = StatefulWriterMode::allMasters;
-    plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(app, 1);
+    plan.stateful.clientPrefix = prefix;
     plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
     plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, 3);
     plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, 4);
     plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
     return plan;
   };
-  auto app6 = makeDeploymentPlan(MeshRegistry::Nametag::applicationID, 108);
-  app6.config.type = ApplicationType::stateless;
-  for (uint64_t prefix : ProdigyNametagDatabaseClientPrefixes)
+  constexpr uint64_t prefixes[] = {MeshRegistry::Hot::clients, MeshRegistry::Cold::clients,
+      MeshRegistry::Radar::clients, MeshRegistry::Pulse::clients, MeshRegistry::Truth::clients};
+  auto app6 = makeDeploymentPlan(MeshRegistry::Nametag::applicationID, 208);
+  app6.config.type = ApplicationType::stateless; app6.hasApiCredentialPolicy = false;
+  for (uint64_t prefix : prefixes)
     app6.subscriptions.emplace_back(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any);
   brain.deploymentPlans.insert_or_assign(app6.config.deploymentID(), app6);
-  suite.expect(prodigyNametagCurrentApp6PlanValid(app6), "app6_real_recovery_fixture_has_canonical_client_subscriptions");
-  for (const uint64_t prefix : {MeshRegistry::Hot::clients, MeshRegistry::Cold::clients}) {
-    ApplicationDeployment storeDeployment = {};
-    const uint16_t storeID = ApplicationConfig::extractApplicationID(prefix);
-    storeDeployment.plan = databasePlan(storeID); storeDeployment.nShardGroups = 1;
-    const uint64_t deploymentID = storeDeployment.plan.config.deploymentID();
-    brain.deployments.insert_or_assign(deploymentID, &storeDeployment);
-    for (unsigned row = 0; row < 5; ++row) {
-      Mesh recoveredMesh;
-      ContainerView subscriber = {}, advertiser = {}, wrongOwner = {};
-      const uint64_t service = MeshServices::constrainPrefixToGroup(prefix, 0);
-      subscriber.applicationID = app6.config.applicationID; subscriber.deploymentID = app6.config.deploymentID();
-      subscriber.meshAddress = 0x8401; subscriber.suppressStartupPairingNotifications = true;
-      subscriber.subscriptions.insert_or_assign(prefix,
-          Subscription(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any));
-      advertiser.applicationID = storeID; advertiser.deploymentID = deploymentID;
-      advertiser.uuid = 0x8402; advertiser.meshAddress = 0x8403; advertiser.remainingSubscriberCapacity = 10;
-      advertiser.isStateful = true; advertiser.shardGroup = row == 4 ? 1 : 0;
-      advertiser.state = ContainerState::healthy; advertiser.runtimeReady = row != 1;
-      advertiser.suppressStartupPairingNotifications = true;
-      advertiser.advertisements.insert_or_assign(service, Advertisement(service, ContainerState::healthy, ContainerState::destroying, 200));
-      storeDeployment.plan.stateful.writerMode = row == 3 ? StatefulWriterMode::localSingleWriter : StatefulWriterMode::allMasters;
-      storeDeployment.containers.insert(&advertiser);
-      brain.containers.insert_or_assign(advertiser.uuid, row == 2 ? &wrongOwner : &advertiser);
-      recoveredMesh.logSubscription(&subscriber, prefix, SubscriptionNature::any, true);
-      recoveredMesh.logAdvertisement(&advertiser, service, true);
-      recoveredMesh.logAdvertisementPairing(1, &advertiser, AdvertisementPairing(1, subscriber.meshAddress, service), true);
-      recoveredMesh.logSubscriptionPairing(1, &subscriber, SubscriptionPairing(1, advertiser.meshAddress, service, 200));
-      recoveredMesh.unifyPairingHalves();
-      suite.expect(recoveredMesh.pairingSecretFor(&advertiser, &subscriber, service) == (row == 0 ? 1 : 0),
-          storeID == MeshRegistry::Hot::applicationID
-              ? "app6_hot_recovery_pairs_only_with_healthy_canonical_group_zero_owner"
-              : "app6_cold_recovery_pairs_only_with_healthy_canonical_group_zero_owner");
-      storeDeployment.containers.erase(&advertiser);
-      brain.containers.erase(advertiser.uuid);
+  String failure;
+
+  for (const uint64_t prefix : prefixes) {
+    ApplicationDeployment store = {};
+    store.plan = databasePlan(prefix);
+    const uint16_t storeID = store.plan.config.applicationID;
+    const uint64_t deploymentID = store.plan.config.deploymentID();
+    store.nShardGroups = 2;
+    brain.deploymentsByApp.insert_or_assign(storeID, &store);
+    brain.deployments.insert_or_assign(deploymentID, &store);
+
+    failure.assign("stale"_ctv);
+    DeploymentPlan successor = store.plan; ++successor.config.versionID;
+    suite.expect(brain.validateDeploymentApplicationIdentity(app6, failure) &&
+        brain.validateDeploymentApplicationIdentity(successor, failure) && failure.empty(),
+        "nametag_generic_admission_accepts_app6_and_a_two_group_store_successor");
+
+    ContainerView subscriber = {}, group0 = {}, group1 = {}, group2 = {};
+    subscriber.applicationID = app6.config.applicationID; subscriber.deploymentID = app6.config.deploymentID();
+    subscriber.uuid = 0x8601; subscriber.meshAddress = 0x8602; subscriber.suppressStartupPairingNotifications = true;
+    subscriber.state = ContainerState::healthy; subscriber.runtimeReady = true;
+    subscriber.subscriptions.insert_or_assign(prefix,
+        Subscription(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any));
+    ContainerView *owners[] = {&group0, &group1, &group2};
+    for (uint32_t group = 0; group < 3; ++group) {
+      ContainerView& owner = *owners[group];
+      const uint64_t service = MeshServices::constrainPrefixToGroup(prefix, uint16_t(group));
+      owner.applicationID = storeID; owner.deploymentID = deploymentID;
+      owner.uuid = 0x8700 + group; owner.meshAddress = 0x8710 + group; owner.remainingSubscriberCapacity = 10;
+      owner.isStateful = true; owner.shardGroup = group;
+      owner.state = ContainerState::healthy; owner.runtimeReady = true;
+      owner.suppressStartupPairingNotifications = true;
+      owner.advertisements.insert_or_assign(service, Advertisement(service, ContainerState::healthy, ContainerState::destroying, uint16_t(300 + group)));
+      store.containers.insert(&owner);
+      brain.containers.insert_or_assign(owner.uuid, &owner);
     }
+    for (uint32_t group = 0; group < 2; ++group)
+      mesh.advertise(MeshServices::constrainPrefixToGroup(prefix, uint16_t(group)), owners[group], uint16_t(300 + group), true);
+    mesh.subscribe(prefix, &subscriber, SubscriptionNature::any, true);
+    // A whole group added after App6 subscribed gets its own pairing.
+    mesh.advertise(MeshServices::constrainPrefixToGroup(prefix, 2), owners[2], uint16_t(302), true);
+    ContainerPlan launched = subscriber.generatePlan(app6);
+    bool everyGroupRouted = true;
+    for (uint32_t group = 0; group < 3; ++group) {
+      const uint64_t service = MeshServices::constrainPrefixToGroup(prefix, uint16_t(group));
+      const uint128_t secret = mesh.pairingSecretFor(owners[group], &subscriber, service);
+      uint32_t routes = 0;
+      launched.subscriptionPairings.forEntries(service, [&](const SubscriptionPairing& pairing) {
+        routes += pairing.secret == secret && pairing.address == owners[group]->pairingAddress() &&
+            pairing.port == uint16_t(300 + group);
+      });
+      everyGroupRouted = everyGroupRouted && secret != 0 && routes == 1 &&
+          subscriber.subscribedTo.countEntriesFor(service) == 1;
+    }
+    suite.expect(everyGroupRouted && launched.subscriptionPairings.size() == 3,
+        "app6_any_client_subscription_pairs_and_routes_one_owner_in_every_store_group");
+    mesh.stopSubscription(prefix, &subscriber, SubscriptionNature::any, false);
+    for (uint32_t group = 0; group < 3; ++group) {
+      mesh.stopAllAdvertisments(owners[group]);
+      store.containers.erase(owners[group]);
+      brain.containers.erase(owners[group]->uuid);
+    }
+    brain.deploymentsByApp.erase(storeID);
     brain.deployments.erase(deploymentID);
   }
   thisNeuron = savedNeuron; thisBrain = savedBrain;
@@ -44212,7 +44234,7 @@ int main(void)
   {
     TestSuite suite;
     testAllMastersSeedBootstrapSchema(suite);
-    testNametagDatabaseAdvertiserPairing(suite);
+    testNametagPlansTakeGenericAdmissionAndPairing(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (getenv("PRODIGY_TEST_STATEFUL_SERVING_AUTHORITY_ONLY") != nullptr)
@@ -44225,6 +44247,10 @@ int main(void)
     testRestoredRuntimeRequiresFreshInventory(suite);
     testStatefulServingLaunchAdmission(suite);
     testStatefulServingResourceAdjustment(suite);
+    // Nametag's stores take the same generic vertical path as any other.
+    testStatefulServingResourceAdjustment(suite, MeshRegistry::Radar::applicationID, true);
+    testStatefulServingResourceAdjustment(suite, MeshRegistry::Truth::applicationID, true);
+    testStatefulServingResourceAdjustment(suite, MeshRegistry::Hot::applicationID, false);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (getenv("PRODIGY_TEST_CONTAINER_RETIREMENT_ONLY") != nullptr)
@@ -45294,7 +45320,7 @@ int main(void)
   testACMELineageImportValidatesAndDistributesPublicTls(suite);
   testTlsIdentityAckAndStaleState(suite);
   testApplicationIdentityInvariants(suite);
-  testNametagDatabaseAdvertiserPairing(suite);
+  testNametagPlansTakeGenericAdmissionAndPairing(suite);
   testApplicationReservationInitializersAndAllocators(suite);
   testApplicationReservationValidationFailures(suite);
   testPersistentReservedServiceCaptureAndRestore(suite);

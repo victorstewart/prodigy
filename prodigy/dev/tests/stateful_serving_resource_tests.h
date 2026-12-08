@@ -1,8 +1,91 @@
 #pragma once
 
+#include <sys/un.h>
+
+// Container half of the in-place vertical round trip: the resourceDelta frame
+// Neuron forwards after it resizes the container, and the container's
+// resourceDeltaAck back to Neuron.
+class ResourceDeltaRoundTripDispatch final : public NeuronHubDispatch {
+public:
+  NeuronHub *hub = nullptr;
+  uint32_t deltas = 0;
+  uint16_t cores = 0;
+  uint32_t memoryMB = 0;
+  uint32_t storageMB = 0;
+  void beginShutdown(void) override {}
+  void resourceDelta(uint16_t nLogicalCores, uint32_t memory, uint32_t storage, bool, uint32_t) override
+  {
+    ++deltas; cores = nLogicalCores; memoryMB = memory; storageMB = storage;
+    hub->acknowledgeResourceDelta(true);
+  }
+};
+
+static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB, uint32_t storageMB,
+    bool isDownscale, uint32_t graceSeconds, bool& acknowledged, uint32_t& appliedMemoryMB)
+{
+  acknowledged = false;
+  appliedMemoryMB = 0;
+  char path[] = "/tmp/prodigy-resource-delta-XXXXXX";
+  if (::mkdtemp(path) == nullptr) return false;
+  String socketPath = {};
+  socketPath.assign(path);
+  socketPath.append("/hub.sock"_ctv);
+  sockaddr_un address = {};
+  address.sun_family = AF_UNIX;
+  std::strncpy(address.sun_path, socketPath.c_str(), sizeof(address.sun_path) - 1);
+  const int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  bool delivered = listener >= 0 &&
+      ::bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 &&
+      ::listen(listener, 1) == 0;
+  const char *previous = ::getenv("PRODIGY_NEURON_LISTENER_FD");
+  const std::string saved = previous ? previous : "";
+  if (delivered)
+  {
+    String listenerText = {};
+    listenerText.assignItoa(listener);
+    ::setenv("PRODIGY_NEURON_LISTENER_FD", listenerText.c_str(), 1);
+    RingDispatcher dispatcher(false);
+    RingDispatcher *savedDispatcher = RingDispatcher::dispatcher;
+    RingDispatcher::dispatcher = &dispatcher;
+    {
+      ResourceDeltaRoundTripDispatch dispatch = {};
+      NeuronHub container(&dispatch);
+      dispatch.hub = &container;
+      container.parameters.nLogicalCores = cores;
+      container.parameters.memoryMB = 1;
+      container.parameters.storageMB = storageMB;
+      // Exactly the frame Neuron forwards after its in-place resize.
+      String payload = {}, frame = {};
+      delivered = ProdigyWire::serializeResourceDeltaPayload(payload, cores, memoryMB, storageMB, isDownscale, graceSeconds) &&
+          ProdigyWire::constructPackedFrame(frame, ContainerTopic::resourceDelta, payload);
+      if (delivered) container.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+      delivered &= dispatch.deltas == 1 && dispatch.memoryMB == memoryMB && dispatch.cores == cores &&
+          dispatch.storageMB == storageMB && container.neuron.wBuffer.size() >= Message::headerBytes;
+      if (delivered)
+      {
+        Message *ack = reinterpret_cast<Message *>(container.neuron.wBuffer.data());
+        acknowledged = ContainerTopic(ack->topic) == ContainerTopic::resourceDeltaAck &&
+            ack->size == container.neuron.wBuffer.size() && ack->args < ack->terminal() && ack->args[0] == 1;
+        appliedMemoryMB = container.parameters.memoryMB;
+      }
+      container.neuron.wBuffer.clear();
+    }
+    RingDispatcher::dispatcher = savedDispatcher;
+  }
+  if (previous) ::setenv("PRODIGY_NEURON_LISTENER_FD", saved.c_str(), 1);
+  else ::unsetenv("PRODIGY_NEURON_LISTENER_FD");
+  if (listener >= 0) ::close(listener);
+  ::unlink(socketPath.c_str());
+  ::rmdir(path);
+  return delivered;
+}
+
 // Included after TestBrain/StreamingTestBrain/TestSuite and the serving
 // authority helpers in prodigy_brain_replication_credentials_unit.cpp.
-static void testStatefulServingResourceAdjustment(TestSuite& suite)
+// Any stateful application, Nametag's databases included, grows vertically
+// through the same in-place path; the plan alone owns the scaler.
+static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t applicationID = 0x7a51,
+                                                  bool neverShard = false)
 {
   ScopedFreshRing ring = {};
   TestNeuron local = {};
@@ -28,18 +111,19 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite)
   brain.holdRuntimePersistence = true;
 
   ApplicationDeployment deployment = {};
-  deployment.plan = makeDeploymentPlan(0x7a51, 1);
+  deployment.plan = makeDeploymentPlan(applicationID, 1);
   deployment.plan.isStateful = true;
   deployment.plan.config.type = ApplicationType::stateful;
   deployment.plan.config.nLogicalCores = 1;
   deployment.plan.config.memoryMB = 512;
   deployment.plan.config.storageMB = 1024;
   deployment.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(0x7a51, 1);
-  deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(0x7a51, 2);
-  deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(0x7a51, 3);
-  deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(0x7a51, 4);
-  deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(0x7a51, 5);
+  deployment.plan.stateful.neverShard = neverShard;
+  deployment.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 1);
+  deployment.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 2);
+  deployment.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 3);
+  deployment.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 4);
+  deployment.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 5);
   deployment.nShardGroups = 1;
   brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
   brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
@@ -606,6 +690,31 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite)
                    countFrames(NeuronTopic::adjustContainerResources) == 3 &&
                    brain.prepareStatefulServingResourceAdjustment(&deployment, deployment.plan.config) == Admission::ready,
                "serving_resource_legacy_load_stress_publishes_persists_and_recovers_uncovered_target");
+
+  // Round trip for one stateful member: the scaler's adjustContainerResources
+  // frame carries the grown target to its Neuron, which forwards resourceDelta
+  // to the container; the container applies it and acknowledges.
+  bool memberFrame = false, memberAcknowledged = false;
+  uint32_t memberAppliedMemoryMB = 0, memberFrameMemoryMB = 0;
+  forEachMessageInBuffer(machines[0].neuron.wBuffer, [&](Message *message) {
+    if (NeuronTopic(message->topic) != NeuronTopic::adjustContainerResources) return;
+    uint8_t *args = message->args;
+    uint128_t uuid = 0; uint16_t cores = 0; uint32_t memoryMB = 0, storageMB = 0, graceSeconds = 0;
+    bool isDownscale = true;
+    Message::extractArg<ArgumentNature::fixed>(args, uuid);
+    Message::extractArg<ArgumentNature::fixed>(args, cores);
+    Message::extractArg<ArgumentNature::fixed>(args, memoryMB);
+    Message::extractArg<ArgumentNature::fixed>(args, storageMB);
+    Message::extractArg<ArgumentNature::fixed>(args, isDownscale);
+    Message::extractArg<ArgumentNature::fixed>(args, graceSeconds);
+    if (uuid != containers[0].uuid || isDownscale || args != message->terminal()) return;
+    memberFrame = deliverResourceDeltaToContainerHub(cores, memoryMB, storageMB, isDownscale, graceSeconds,
+                                                     memberAcknowledged, memberAppliedMemoryMB);
+    memberFrameMemoryMB = memoryMB;
+  });
+  suite.expect(memberFrame && memberAcknowledged && memberFrameMemoryMB == legacyTargetMemory &&
+                   memberAppliedMemoryMB == legacyTargetMemory,
+               "serving_resource_vertical_scaler_round_trips_resource_delta_ack_on_a_stateful_member");
 
   for (uint32_t i = 0; i < 3; ++i)
   {

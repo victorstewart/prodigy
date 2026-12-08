@@ -58,85 +58,104 @@ static void setNametagDatabaseRoles(DeploymentPlan& plan)
   plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
 }
 
-static void nametagCanonicalDeploymentPlans()
+static DeploymentIdentityReport planReport(const DeploymentPlan& plan, uint32_t groups)
 {
-  DeploymentPlan plan = {};
-  plan.isStateful = true;
-  plan.config.type = ApplicationType::stateful;
-  plan.config.versionID = 1;
-  plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  DeploymentIdentityReport report = allMastersReceipt(0x100, plan.config.deploymentID(), plan.config.applicationID,
+      groups, DeploymentIdentityStoreKind::kv);
+  report.version = 4;
+  assert(BitseryEngine::serialize(report.normalizedDeploymentPlan, plan));
+  assert(prodigyComputeSHA256Hex(report.normalizedDeploymentPlan, report.canonicalPlanSHA256));
+  return report;
+}
+
+// Every Nametag deployment plan is its own source of truth.  Mothership only
+// authenticates that a reported plan is that deployment's plan; shapes the
+// removed Nametag gates refused (horizontal scalers on any store, partial
+// group bounds, vertical scalers, sharded graphs, single-writer Hot, App6
+// with `all` client subscriptions) all pass, while forged bytes do not.
+static void nametagPlansTakeGenericAdmission()
+{
   for (uint16_t app : {MeshRegistry::Hot::applicationID, MeshRegistry::Cold::applicationID,
-                       MeshRegistry::Radar::applicationID, MeshRegistry::Pulse::applicationID}) {
+                       MeshRegistry::Radar::applicationID, MeshRegistry::Pulse::applicationID,
+                       MeshRegistry::Truth::applicationID}) {
+    DeploymentPlan plan = {};
+    plan.isStateful = true;
+    plan.config.type = ApplicationType::stateful;
+    plan.config.versionID = 1;
     plan.config.applicationID = app;
     setNametagDatabaseRoles(plan);
-    const bool graph = app == MeshRegistry::Radar::applicationID || app == MeshRegistry::Pulse::applicationID;
-    plan.stateful.neverShard = graph;
-    assert(prodigyNametagCurrentDatabasePlanValid(plan));
-    plan.stateful.neverShard = !graph;
-    assert(!prodigyNametagDatabaseShardingModeValid(plan) && !prodigyNametagCurrentDatabasePlanValid(plan));
-    plan.stateful.neverShard = graph;
+    plan.stateful.neverShard = app != MeshRegistry::Hot::applicationID && app != MeshRegistry::Cold::applicationID;
     plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-    assert(!prodigyNametagCurrentDatabasePlanValid(plan));
-    plan.stateful.writerMode = StatefulWriterMode::allMasters;
-    plan.advertisements.emplace_back(prodigyRuntimeStatefulServicePrefix(app, 1),
-        ContainerState::scheduled, ContainerState::destroying, 80);
-    assert(!prodigyNametagCurrentDatabasePlanValid(plan));
-    plan.advertisements.clear();
+    HorizontalScaler grow = {};
+    grow.name.assign("runtime.container.cpu_util_pct"_ctv);
+    grow.percentile = 95; grow.lookbackSeconds = 60; grow.threshold = 75;
+    grow.lifetime = ApplicationLifetime::base; grow.minValue = 2; grow.maxValue = 8;
+    plan.horizontalScalers.push_back(grow);
+    VerticalScaler resize = {};
+    resize.name.assign("runtime.container.memory_util_pct"_ctv);
+    resize.percentile = 95; resize.lookbackSeconds = 60; resize.threshold = 80;
+    resize.resource = ScalingDimension::memory; resize.increment = 512;
+    plan.verticalScalers.push_back(resize);
+    plan.config.nLogicalCores = 1;
+    for (uint32_t groups : {1u, 2u, 5u}) {
+      DeploymentIdentityReport report = planReport(plan, groups);
+      assert(mothershipDeploymentPlanReportAuthentic(report));
+      DeploymentIdentityReport forged = report;
+      forged.canonicalPlanSHA256 = digest('0');
+      assert(!mothershipDeploymentPlanReportAuthentic(forged));
+      forged = report; forged.applicationID = MeshRegistry::Nametag::applicationID;
+      assert(!mothershipDeploymentPlanReportAuthentic(forged));
+      forged = report; forged.nShardGroups = 0;
+      assert(!mothershipDeploymentPlanReportAuthentic(forged));
+    }
   }
-  plan.config.applicationID = MeshRegistry::Truth::applicationID;
-  setNametagDatabaseRoles(plan);
-  plan.stateful.neverShard = false;
-  assert(!prodigyNametagDatabaseShardingModeValid(plan));
-  plan.stateful.neverShard = true;
-  assert(prodigyNametagDatabaseShardingModeValid(plan) && !prodigyNametagCurrentDatabasePlanValid(plan));
-  plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  assert(prodigyNametagCurrentDatabasePlanValid(plan));
-  std::swap(plan.stateful.seedingPrefix, plan.stateful.cousinPrefix);
-  assert(!prodigyNametagCurrentDatabasePlanValid(plan));
-  std::swap(plan.stateful.seedingPrefix, plan.stateful.cousinPrefix);
-  plan.isStateful = false;
-  assert(!prodigyNametagCurrentDatabasePlanValid(plan));
 
   DeploymentPlan app6 = {};
   app6.config.applicationID = MeshRegistry::Nametag::applicationID;
   app6.config.type = ApplicationType::stateless;
   app6.config.versionID = 1;
-  constexpr uint64_t clients[] = {MeshRegistry::Hot::clients, MeshRegistry::Cold::clients, MeshRegistry::Radar::clients,
-      MeshRegistry::Pulse::clients, MeshRegistry::Truth::clients};
-  for (const uint64_t service : clients)
-    app6.subscriptions.emplace_back(service, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any);
-  for (const uint64_t service : {MeshRegistry::Hot::siblings, MeshRegistry::Hot::seeding, MeshRegistry::Hot::sharding,
-                                 MeshRegistry::Hot::cousins})
-    app6.subscriptions.emplace_back(service, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all);
-  DeploymentIdentityReport report = {};
-  report.applicationID = app6.config.applicationID;
-  report.deploymentID = app6.config.deploymentID();
-  const auto observed = [&](DeploymentPlan candidate) {
-    report.normalizedDeploymentPlan.clear();
-    assert(BitseryEngine::serialize(report.normalizedDeploymentPlan, candidate));
-    assert(prodigyComputeSHA256Hex(report.normalizedDeploymentPlan, report.canonicalPlanSHA256));
-    return mothershipNametagCanonicalPlanObserved(report);
-  };
-  assert(prodigyNametagDatabaseClientSubscriptionsValid(app6) && observed(app6));
-  for (uint32_t i = 0; i < std::size(clients); ++i) {
-    auto wrong = app6;
-    wrong.subscriptions[i].nature = SubscriptionNature::all;
-    assert(!prodigyNametagDatabaseClientSubscriptionsValid(wrong) && !observed(wrong));
-    wrong.subscriptions[i].service = MeshServices::constrainPrefixToGroup(clients[i], 0);
-    assert(!prodigyNametagDatabaseClientSubscriptionsValid(wrong) && !observed(wrong));
-    wrong.subscriptions[i].nature = SubscriptionNature::any;
-    assert(prodigyNametagDatabaseClientSubscriptionsValid(wrong) && !observed(wrong));
-    wrong = app6; wrong.subscriptions[i].startAt = ContainerState::destroying;
-    assert(!observed(wrong));
-    wrong = app6; wrong.subscriptions[i].stopAt = ContainerState::healthy;
-    assert(!observed(wrong));
-    wrong = app6; wrong.subscriptions[i].service = MeshRegistry::Hot::siblings;
-    assert(!observed(wrong));
-    wrong = app6; wrong.subscriptions.push_back(app6.subscriptions[i]);
-    assert(!observed(wrong));
-  }
-}
+  app6.subscriptions.emplace_back(MeshRegistry::Hot::clients, ContainerState::healthy, ContainerState::destroying,
+      SubscriptionNature::all);
+  app6.subscriptions.emplace_back(MeshServices::constrainPrefixToGroup(MeshRegistry::Cold::clients, 0),
+      ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any);
+  assert(mothershipDeploymentPlanReportAuthentic(planReport(app6, 1)));
 
+  // A source baseline accepts whatever plans the stores were deployed from.
+  MothershipNametagAllMastersSite site = {};
+  site.clusterUUID = 0x100;
+  DeploymentIdentityReport reports[4];
+  const uint16_t apps[4] = {MeshRegistry::Pulse::applicationID, MeshRegistry::Hot::applicationID,
+      MeshRegistry::Cold::applicationID, MeshRegistry::Radar::applicationID};
+  for (uint32_t index = 0; index < 4; ++index) {
+    DeploymentPlan plan = {};
+    plan.isStateful = true;
+    plan.config.type = ApplicationType::stateful;
+    plan.config.versionID = 1;
+    plan.config.applicationID = apps[index];
+    plan.config.nLogicalCores = 1;
+    setNametagDatabaseRoles(plan);
+    plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    const bool graph = index == 0 || index == 3;
+    plan.stateful.neverShard = graph;
+    VerticalScaler resize = {};
+    resize.name.assign("runtime.container.memory_util_pct"_ctv);
+    resize.percentile = 95; resize.lookbackSeconds = 60; resize.threshold = 80;
+    resize.resource = ScalingDimension::memory; resize.increment = 512;
+    plan.verticalScalers.push_back(resize);
+    reports[index] = planReport(plan, 1);
+    for (auto& member : reports[index].statefulRuntimeCohort)
+      member.storeKind = graph ? DeploymentIdentityStoreKind::graph : DeploymentIdentityStoreKind::kv;
+  }
+  site.pulseDeploymentID = reports[0].deploymentID;
+  site.hotDeploymentID = reports[1].deploymentID;
+  site.coldDeploymentID = reports[2].deploymentID;
+  site.radarDeploymentID = reports[3].deploymentID;
+  assert(mothershipNametagAllMastersSiteReadyForSeedSelection(site, reports[0], reports[1], reports[2], reports[3],
+      nullptr, 1));
+  reports[3].canonicalPlanSHA256 = digest('0');
+  assert(!mothershipNametagAllMastersSiteReadyForSeedSelection(site, reports[0], reports[1], reports[2], reports[3],
+      nullptr, 1));
+}
 
 static int testStatefulReseedRegistry(const char *mothership = nullptr)
 {
@@ -634,7 +653,7 @@ int main(int argc, char **argv)
 {
   if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--stateful-reseed-only")
     return testStatefulReseedRegistry(argc == 3 ? argv[2] : nullptr);
-  nametagCanonicalDeploymentPlans();
+  nametagPlansTakeGenericAdmission();
   testSourceBaseline();
   std::puts("PASS: nametag source baseline");
   return 0;

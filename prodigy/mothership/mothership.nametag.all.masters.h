@@ -32,24 +32,25 @@ static inline bool mothershipNametagAllMastersPreparedSiteMatches(
       cluster.nBrains == 3 && cluster.topology.machines.size() == 3;
 }
 
-static inline bool mothershipNametagCanonicalPlanObserved(const DeploymentIdentityReport& report)
+// The report carries the deployment's own checked-in plan. Prodigy verifies
+// only that the bytes are that deployment's plan; the plan, not Prodigy,
+// decides the store's shape.
+static inline bool mothershipDeploymentPlanReportAuthentic(const DeploymentIdentityReport& report)
 {
   DeploymentPlan plan; String digest;
-  if (!BitseryEngine::deserializeSafe(report.normalizedDeploymentPlan, plan) ||
-      !prodigyComputeSHA256Hex(report.normalizedDeploymentPlan, digest) || digest != report.canonicalPlanSHA256 ||
-      plan.config.applicationID != report.applicationID || plan.config.deploymentID() != report.deploymentID) return false;
-  if (report.applicationID != MeshRegistry::Nametag::applicationID)
-    return report.nShardGroups == 1 && prodigyNametagCurrentDatabasePlanValid(plan);
-  return prodigyNametagCurrentApp6PlanValid(plan);
+  return BitseryEngine::deserializeSafe(report.normalizedDeploymentPlan, plan) &&
+      prodigyComputeSHA256Hex(report.normalizedDeploymentPlan, digest) && digest == report.canonicalPlanSHA256 &&
+      plan.config.applicationID == report.applicationID && plan.config.deploymentID() == report.deploymentID &&
+      report.nShardGroups >= 1;
 }
 
-static inline bool mothershipNametagCanonicalDatabasePlansObserved(const DeploymentIdentityReport& pulse,
+static inline bool mothershipNametagDatabasePlanReportsAuthentic(const DeploymentIdentityReport& pulse,
     const DeploymentIdentityReport& hot, const DeploymentIdentityReport& cold,
     const DeploymentIdentityReport& radar, const DeploymentIdentityReport *truth)
 {
-  return mothershipNametagCanonicalPlanObserved(pulse) && mothershipNametagCanonicalPlanObserved(hot) &&
-      mothershipNametagCanonicalPlanObserved(cold) && mothershipNametagCanonicalPlanObserved(radar) &&
-      (!truth || mothershipNametagCanonicalPlanObserved(*truth));
+  return mothershipDeploymentPlanReportAuthentic(pulse) && mothershipDeploymentPlanReportAuthentic(hot) &&
+      mothershipDeploymentPlanReportAuthentic(cold) && mothershipDeploymentPlanReportAuthentic(radar) &&
+      (!truth || mothershipDeploymentPlanReportAuthentic(*truth));
 }
 
 static inline bool mothershipNametagAllMastersDeploymentReadyForSeedSelection(const DeploymentIdentityReport& report,
@@ -112,7 +113,7 @@ static inline bool mothershipNametagAllMastersSiteReadyForSeedSelection(const Mo
     const DeploymentIdentityReport& cold, const DeploymentIdentityReport& radar,
     const DeploymentIdentityReport *truth, uint32_t hotColdGroups)
 {
-  return (hotColdGroups != 1 || mothershipNametagCanonicalDatabasePlansObserved(pulse, hot, cold, radar, truth)) &&
+  return (hotColdGroups != 1 || mothershipNametagDatabasePlanReportsAuthentic(pulse, hot, cold, radar, truth)) &&
       mothershipNametagAllMastersDeploymentReadyForSeedSelection(pulse, site.clusterUUID, site.pulseDeploymentID,
              MeshRegistry::Pulse::applicationID, 1, DeploymentIdentityStoreKind::graph) &&
       mothershipNametagAllMastersDeploymentReadyForSeedSelection(hot, site.clusterUUID, site.hotDeploymentID,

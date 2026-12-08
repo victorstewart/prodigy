@@ -1,0 +1,51 @@
+{
+  "config": {
+    "type": "ApplicationType::stateful",
+    "applicationID": 10,
+    "versionID": 2026110701,
+    "filesystemMB": 64,
+    "storageMB": 512,
+    "memoryMB": 768,
+    "isolateCPUs": false,
+    "nLogicalCores": 0.25,
+    "msTilHealthy": 30000,
+    "sTilHealthcheck": 20,
+    "sTilKillable": 45
+  },
+  "minimumSubscriberCapacity": 1024,
+  "isStateful": true,
+  "canaryCount": 0,
+  "canariesMustLiveForMinutes": 1,
+  "stateful": {
+    "clientPrefix": 2815849278735359,
+    "siblingPrefix": 2816948790363135,
+    "cousinPrefix": 2819147813618687,
+    "seedingPrefix": 2818048301990911,
+    "shardingPrefix": 2820247325246463,
+    "allowUpdateInPlace": true,
+    "seedingAlways": false,
+    "neverShard": true,
+    "writerMode": "localSingleWriter"
+  },
+  "subscriptions": [],
+  "advertisements": [],
+  "apiCredentials": {
+    "applicationID": 10,
+    "requiredCredentialNames": [],
+    "refreshPushEnabled": true
+  },
+  "moveConstructively": true,
+  "requiresDatacenterUniqueTag": true,
+  "verticalScalers": [
+    {
+      "name": "ScalingDimension::memory",
+      "resource": "ScalingDimension::memory",
+      "percentile": 90.0,
+      "lookbackSeconds": 300,
+      "threshold": 80.0,
+      "direction": "upscale",
+      "increment": 256,
+      "maxValue": 4096
+    }
+  ]
+}

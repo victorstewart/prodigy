@@ -774,6 +774,10 @@ add_executable(prodigy_mothership_unix_connect_unit ${CMAKE_CURRENT_SOURCE_DIR}/
 add_executable(prodigy_mothership_provider_capture_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_provider_capture_unit.cpp ${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER} ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
 target_include_directories(prodigy_mothership_provider_capture_unit PRIVATE "${CMAKE_BINARY_DIR}/generated")
 target_include_directories(prodigy_mothership_pricing_unit PRIVATE "${CMAKE_BINARY_DIR}/generated")
+add_executable(prodigy_nametag_database_plan_admission_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_nametag_database_plan_admission_unit.cpp ${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER} ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
+target_include_directories(prodigy_nametag_database_plan_admission_unit PRIVATE "${CMAKE_BINARY_DIR}/generated")
+target_compile_definitions(prodigy_nametag_database_plan_admission_unit PRIVATE
+   PRODIGY_NAMETAG_DATABASE_PLAN_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/nametag_database_plans")
 target_include_directories(prodigy_mothership_unix_connect_unit PRIVATE "${CMAKE_BINARY_DIR}/generated")
 add_executable(prodigy_mothership_virtual_datacenter_unit
    ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_virtual_datacenter_unit.cpp)
@@ -782,6 +786,7 @@ add_executable(prodigy_mothership_provider_credential_registry_unit ${CMAKE_CURR
 add_executable(prodigy_mothership_provider_machine_destroy_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_provider_machine_destroy_unit.cpp)
 
 set(PRODIGY_ALL_BUILD_TARGETS
+   prodigy_nametag_database_plan_admission_unit
    prodigy
    mothership
    prodigy_dns_resolver
@@ -1026,6 +1031,7 @@ set(PRODIGY_CARES_TARGETS
    prodigy_mothership_pricing_unit
    prodigy_mothership_unix_connect_unit
    prodigy_mothership_provider_capture_unit
+   prodigy_nametag_database_plan_admission_unit
 )
 foreach(prodigy_target IN LISTS PRODIGY_CARES_TARGETS)
    depos_link(${prodigy_target} PRIVATE cares::cares)
@@ -1174,6 +1180,7 @@ target_compile_options(prodigy_brain_machine_lifecycle_unit PUBLIC -O2)
 target_compile_options(prodigy_brain_elastic_address_operations_unit PUBLIC -O2)
 target_compile_options(prodigy_command_capture_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_pricing_unit PUBLIC -O0 -fno-lto)
+target_compile_options(prodigy_nametag_database_plan_admission_unit PRIVATE -O0 -fno-lto)
 target_compile_options(prodigy_mothership_provider_capture_unit PRIVATE -O0 -fno-lto)
 target_compile_options(prodigy_provider_rack_unit PUBLIC -O0 -fno-lto)
 target_compile_options(prodigy_provider_elastic_address_unit PUBLIC -O0 -fno-lto)
@@ -1225,6 +1232,7 @@ endif()
 
 target_link_options(prodigy_gcp_provider_unit PRIVATE -fno-lto)
 target_link_options(prodigy_mothership_pricing_unit PRIVATE -fno-lto)
+target_link_options(prodigy_nametag_database_plan_admission_unit PRIVATE -fno-lto)
 target_link_options(prodigy_mothership_provider_capture_unit PRIVATE -fno-lto)
 target_link_options(prodigy_provider_rack_unit PRIVATE -fno-lto)
 target_link_options(prodigy_provider_elastic_address_unit PRIVATE -fno-lto)
@@ -2502,6 +2510,10 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_primary_balancer_handoff_journal_path
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=primary-balancer-journal-path ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    set_tests_properties(prodigy_primary_balancer_handoff_journal_path PROPERTIES TIMEOUT 30)
+   # Nametag store admission and App6 pairing across whole Hot/Cold groups.
+   add_test(NAME prodigy_nametag_database_pairing_unit
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=all-masters-seed-bootstrap ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   set_tests_properties(prodigy_nametag_database_pairing_unit PROPERTIES TIMEOUT 60)
    # The unit must stage bundles and failed-container records only below its
    # private temp root, never under /root or /var/log/prodigy.
    add_test(NAME prodigy_brain_replication_unit_host_path_isolation
@@ -2708,6 +2720,12 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_mothership_pricing_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_pricing_unit
    )
+
+   add_test(
+      NAME prodigy_nametag_database_plan_admission_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_nametag_database_plan_admission_unit
+   )
+   set_tests_properties(prodigy_nametag_database_plan_admission_unit PROPERTIES TIMEOUT 60)
 
    add_test(
       NAME prodigy_provider_rack_unit

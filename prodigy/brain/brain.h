@@ -44,6 +44,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/stateful.serving.authority.h>
 #include <prodigy/stateful.local.topology.handoff.h>
 #include <prodigy/application.container.privileges.h>
+#include <prodigy/deployment.plan.admission.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/acme.certbot.h>
 #include <prodigy/brain.reachability.h>
@@ -9538,24 +9539,6 @@ public:
     return observed;
   }
 
-  bool currentNametagDatabaseAdvertiser(const MeshNode *advertiser) const override
-  {
-    if (advertiser == nullptr) return false;
-    const uint64_t deploymentID = advertiser->pairingDeploymentID();
-    const auto active = deployments.find(deploymentID);
-    if (active == deployments.end() || !active->second ||
-        !prodigyNametagCurrentDatabasePlanValid(active->second->plan) ||
-        active->second->nShardGroups != 1 || active->second->recoveredStatefulShardGroupCount() > 1 ||
-        desiredStatefulShardGroupCount(deploymentID) > 1) return false;
-    for (ContainerView *member : active->second->containers) {
-      if (member != advertiser) continue;
-      auto canonical = containers.find(member->uuid);
-      return member->isStateful && member->shardGroup == 0 && member->state == ContainerState::healthy &&
-          canonical != containers.end() && canonical->second == member;
-    }
-    return false;
-  }
-
   bool observeStatefulPreparationCohort(uint64_t deploymentID, uint32_t shardGroup,
       DeploymentIdentityReport& report)
   {
@@ -14905,105 +14888,25 @@ public:
     return reservedApplicationNamesByID.find(applicationID) != reservedApplicationNamesByID.end();
   }
 
+  // Every application, Nametag's included, takes the same generic admission:
+  // its deployment plan is the source of truth for its own shape.
   bool validateDeploymentApplicationIdentity(const DeploymentPlan& plan, String& failure) const
   {
-    if (!prodigyNametagDatabaseClientSubscriptionsValid(plan)) {
-      failure.assign("Nametag database client subscriptions require SubscriptionNature::any"_ctv);
-      return false;
-    }
-    if (!prodigyNametagDatabaseShardingModeValid(plan)) {
-      failure.assign("Nametag database plan has an invalid stateful.neverShard setting"_ctv);
-      return false;
-    }
-    if (plan.config.applicationID == MeshRegistry::Nametag::applicationID) {
-      if (!prodigyNametagCurrentApp6PlanValid(plan)) {
-        failure.assign("current App6 admission requires one canonical scheduled-to-destroying any subscription to each database"_ctv);
-        return false;
-      }
-      for (uint64_t prefix : ProdigyNametagDatabaseClientPrefixes) {
-        const auto active = deploymentsByApp.find(ApplicationConfig::extractApplicationID(prefix));
-        if (active == deploymentsByApp.end()) continue;
-        for (auto *store = active->second; store; store = store->previous) {
-          if (store->containers.empty() && store != active->second) continue;
-          if (!prodigyNametagCurrentDatabasePlanValid(store->plan) || store->nShardGroups != 1 ||
-              store->recoveredStatefulShardGroupCount() > 1 ||
-              desiredStatefulShardGroupCount(store->plan.config.deploymentID()) > 1) {
-            failure.assign("current App6 admission requires canonical one-group local database owners"_ctv);
-            return false;
-          }
-        }
-      }
-    }
-    if (prodigyNametagDatabaseApplication(plan.config.applicationID)) {
-      if (!prodigyNametagCurrentDatabasePlanValid(plan)) {
-        failure.assign("current Nametag database admission requires canonical roles, writer mode and fixed topology"_ctv);
-        return false;
-      }
-      const auto app = plan.config.applicationID;
-      const auto deferredGrowth = [&](uint64_t deploymentID) {
-        return std::any_of(deferredStatefulScaleIntentRuntimeState.begin(), deferredStatefulScaleIntentRuntimeState.end(),
-                   [&](const auto& intent) { return intent.deploymentID == deploymentID && intent.targetShardGroups > 1; }) ||
-            std::any_of(masterAuthorityRuntimeState.deferredStatefulScaleIntents.begin(), masterAuthorityRuntimeState.deferredStatefulScaleIntents.end(),
-                   [&](const auto& intent) { return intent.deploymentID == deploymentID && intent.targetShardGroups > 1; });
-      };
-      const auto targetID = plan.config.deploymentID();
-      bool multipleGroups = desiredStatefulShardGroupCount(targetID) > 1 || deferredGrowth(targetID);
-      const auto head = deploymentsByApp.find(app);
-      for (auto *previous = head == deploymentsByApp.end() ? nullptr : head->second; previous && !multipleGroups;
-           previous = previous->previous) {
-        const auto previousID = previous->plan.config.deploymentID();
-        multipleGroups = previous->nShardGroups > 1 || previous->recoveredStatefulShardGroupCount() > 1 ||
-            desiredStatefulShardGroupCount(previousID) > 1 || deferredGrowth(previousID);
-      }
-      if (multipleGroups) {
-        failure.assign("current Nametag database admission refuses inherited or durable multi-group topology"_ctv);
-        return false;
-      }
-    }
+    (void)plan;
     failure.clear();
     return true;
   }
 
+  // The plan-only part of spinApplication admission (deployment.plan.admission.h).
+  // Cluster-state checks (reservation, deployment ID, retained recovery) follow it.
+  bool validateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure) const
+  {
+    return prodigyValidateDeploymentPlanAdmission(plan, failure) && validateDeploymentApplicationIdentity(plan, failure);
+  }
+
   static bool validateTaskDeploymentPlan(const DeploymentPlan& plan, String& failure)
   {
-    failure.clear();
-    if (plan.config.type != ApplicationType::task)
-    {
-      return true;
-    }
-
-    if (plan.config.taskExecutionPolicy != TaskExecutionPolicy::runOnce && plan.config.taskExecutionPolicy != TaskExecutionPolicy::untilSucceeded)
-    {
-      failure.assign("invalid plan: taskExecutionPolicy must be runOnce or untilSucceeded"_ctv);
-      return false;
-    }
-    if (plan.isStateful)
-    {
-      failure.assign("invalid plan: task deployments cannot be stateful"_ctv);
-      return false;
-    }
-    if (plan.stateless.nBase != 1)
-    {
-      failure.assign("invalid plan: task deployments require the normalized implicit single attempt"_ctv);
-      return false;
-    }
-    if (plan.canaryCount > 0 || plan.canariesMustLiveForMinutes > 0)
-    {
-      failure.assign("invalid plan: task deployments cannot configure canaries"_ctv);
-      return false;
-    }
-    if (plan.horizontalScalers.empty() == false || plan.verticalScalers.empty() == false)
-    {
-      failure.assign("invalid plan: task deployments cannot configure scalers"_ctv);
-      return false;
-    }
-    if (plan.wormholes.empty() == false || plan.publicTLS.empty() == false || plan.advertisements.empty() == false)
-    {
-      failure.assign("invalid plan: task deployments cannot publish inbound services"_ctv);
-      return false;
-    }
-
-    return true;
+    return prodigyValidateTaskDeploymentPlan(plan, failure);
   }
 
   bool deploymentIDAdmissionAllowed(const DeploymentPlan& plan) const
@@ -15034,16 +14937,7 @@ public:
       const DeploymentPlan& plan,
       String& failure)
   {
-    failure.clear();
-    if (prodigyApplicationContainerPrivilegesAllowed(
-            plan.useHostNetworkNamespace,
-            plan.config))
-    {
-      return true;
-    }
-    failure.assign(
-        "invalid plan: host network namespace or requested capability is not approved for applications"_ctv);
-    return false;
+    return prodigyValidateApplicationContainerPrivileges(plan, failure);
   }
 
   static bool computeTaskExecutionFingerprint(const DeploymentPlan& plan, String& fingerprint, String *failure = nullptr)
@@ -51817,28 +51711,10 @@ public:
             rejectInvalidPlan("invalid plan: applicationID not reserved"_ctv);
             return;
           }
-          String taskPlanFailure = {};
-          if (deployment->plan.isStateful && !StatefulMeshRoles::forShardGroup(
-                  deployment->plan.stateful, deployment->plan.config.applicationID, 0).hasDistinctServices())
+          String planFailure = {};
+          if (!validateDeploymentPlanAdmission(deployment->plan, planFailure))
           {
-            rejectInvalidPlan("invalid plan: stateful mesh roles must identify distinct services"_ctv);
-            return;
-          }
-          if (validateTaskDeploymentPlan(deployment->plan, taskPlanFailure) == false)
-          {
-            rejectInvalidPlan(taskPlanFailure);
-            return;
-          }
-          String privilegeFailure = {};
-          if (validateApplicationContainerPrivileges(deployment->plan, privilegeFailure) == false)
-          {
-            rejectInvalidPlan(privilegeFailure);
-            return;
-          }
-
-          if (deployment->plan.isStateful && deployment->plan.canaryCount > 0)
-          {
-            rejectInvalidPlan("invalid plan: stateful canaries are not supported; use stateful blue-green topology rollout"_ctv);
+            rejectInvalidPlan(planFailure);
             return;
           }
 
@@ -51846,11 +51722,6 @@ public:
           // image, storage ownership, and replication state.  Tasks retain
           // their existing fingerprinted idempotency record; every other
           // collision must be rejected before any admission mutation.
-          String identityFailure;
-          if (!validateDeploymentApplicationIdentity(deployment->plan, identityFailure)) {
-            rejectInvalidPlan(identityFailure);
-            return;
-          }
           if (deploymentIDAdmissionAllowed(deployment->plan) == false)
           {
             rejectInvalidPlan("invalid plan: deploymentID already exists"_ctv);

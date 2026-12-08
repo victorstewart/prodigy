@@ -335,6 +335,10 @@ static void expectGraphAllMastersRecovery()
     assert(!prodigyGraphDeploymentPlanCanonical(badPlan, false));
     badPlan = plan; badPlan.whiteholes.emplace_back();
     assert(!prodigyGraphDeploymentPlanCanonical(badPlan, false));
+    // Scalers belong to the graph's own plan: a vertically (or nominally
+    // horizontally) scaled graph keeps its canonical recovery profile.
+    auto scaledPlan = plan; scaledPlan.verticalScalers.emplace_back(); scaledPlan.horizontalScalers.emplace_back();
+    assert(prodigyGraphDeploymentPlanCanonical(scaledPlan, false));
     auto badParameters = parameters; badParameters.statefulTopology.shardGroup = 1;
     assert(!prodigyBuildRetainedContainerBootstrap(plan, badParameters, machineFragment, datacenterFragment,
         observedCreatedAtMs, bootstrap, &failure));

@@ -4024,9 +4024,16 @@ private:
     }
   }
 
+  // A neverShard store keeps one shard group for its lifetime: it grows only
+  // vertically, never by adding a group.
+  bool statefulHorizontalGrowthRefused(void) const
+  {
+    return plan.isStateful && plan.stateful.neverShard;
+  }
+
   uint32_t statefulFloorShardGroups(uint32_t baseMin, uint32_t baseMax) const
   {
-    if (!plan.isStateful || plan.stateful.neverShard || prodigyNametagDatabaseApplication(plan.config.applicationID)) return 0;
+    if (!plan.isStateful || plan.stateful.neverShard) return 0;
     uint32_t groups = uint32_t((uint64_t(baseMin) + 2ull) / 3ull);
     // A partial group is not constructible, so the maximum wins over an
     // incompatible minimum at the next complete group.
@@ -4038,17 +4045,6 @@ private:
   {
     if (plan.isStateful)
     {
-      if (plan.config.applicationID == 2 || plan.config.applicationID == 5) {
-        if ((!prodigyGraphDeploymentPlanCanonical(plan, false) && !prodigyGraphDeploymentPlanCanonical(plan, true)) ||
-            (previous && previous->nShardGroups > 1) ||
-            std::any_of(containers.begin(), containers.end(), [](const auto *container) {
-              return container && container->shardGroup != 0;
-            })) {
-          nShardGroups = nTargetBase = 0;
-          state = DeploymentState::failed;
-          return;
-        }
-      }
       if (previous)
       {
         nShardGroups = previous->nShardGroups;
@@ -4076,8 +4072,7 @@ private:
       }
 
       uint32_t authoritativeGroups = 0;
-      if (plan.config.applicationID == 2 || plan.config.applicationID == 5) nShardGroups = 1;
-      else if (thisBrain) {
+      if (thisBrain) {
         authoritativeGroups = thisBrain->desiredStatefulShardGroupCount(plan.config.deploymentID());
         if (authoritativeGroups == UINT32_MAX) {
           nShardGroups = nTargetBase = 0;
@@ -4087,7 +4082,7 @@ private:
         nShardGroups = std::max(nShardGroups, authoritativeGroups);
       }
       const uint32_t previousGroups = previous ? std::max(previous->nShardGroups, previous->recoveredStatefulShardGroupCount()) : 0;
-      if (!nametagRecoveredShardCardinalityValid(std::max(nShardGroups, previousGroups))) {
+      if (!recoveredShardCardinalityValid(std::max(nShardGroups, previousGroups))) {
         nShardGroups = nTargetBase = 0;
         state = DeploymentState::failed;
         return;
@@ -4160,9 +4155,11 @@ public:
     return recovered;
   }
 
-  bool nametagRecoveredShardCardinalityValid(uint32_t proposedGroups) const
+  // A neverShard store that has (or is asked to have) more than one shard
+  // group fails closed instead of silently dropping a group.
+  bool recoveredShardCardinalityValid(uint32_t proposedGroups) const
   {
-    if (!prodigyNametagDatabaseApplication(plan.config.applicationID)) return true;
+    if (!statefulHorizontalGrowthRefused()) return true;
     const uint32_t groups = std::max(proposedGroups, recoveredStatefulShardGroupCount());
     return groups <= 1;
   }
@@ -4339,7 +4336,7 @@ public:
 
   void requestDeferredStatefulShardGrowth(uint32_t additionalShardGroups = 1)
   {
-    if (plan.isStateful == false || additionalShardGroups == 0 || prodigyNametagDatabaseApplication(plan.config.applicationID))
+    if (plan.isStateful == false || additionalShardGroups == 0 || statefulHorizontalGrowthRefused())
     {
       return;
     }
@@ -4361,7 +4358,7 @@ public:
                                              uint32_t targetMemoryMB,
                                              uint32_t targetStorageMB)
   {
-    if (plan.isStateful == false || targetLogicalCores == 0 || prodigyNametagDatabaseApplication(plan.config.applicationID))
+    if (plan.isStateful == false || targetLogicalCores == 0)
     {
       return;
     }
@@ -5436,8 +5433,12 @@ public:
 
   bool restoreDeferredStatefulScaleIntent(const ProdigyDeferredStatefulScaleIntent& intent)
   {
-    if (intent.deploymentID != plan.config.deploymentID() || intent.applicationID != plan.config.applicationID ||
-        prodigyNametagDatabaseApplication(plan.config.applicationID))
+    if (intent.deploymentID != plan.config.deploymentID() || intent.applicationID != plan.config.applicationID)
+    {
+      return false;
+    }
+    // A neverShard store cannot restore a persisted request for another group.
+    if (statefulHorizontalGrowthRefused() && intent.targetShardGroups > 1)
     {
       return false;
     }
@@ -5530,8 +5531,6 @@ public:
     {
       return false;
     }
-    if (prodigyNametagDatabaseApplication(plan.config.applicationID)) return false;
-
     if (statefulDeferredScaleIntentPending() == false)
     {
       clearDeferredStatefulScaleIntent();
@@ -6473,11 +6472,6 @@ private:
     {
       co_return; // if we're decommissoning we obviously aren't going to spin up more instances due to load
     }
-    if (prodigyNametagDatabaseApplication(plan.config.applicationID)) {
-      lastScalerStates.clear();
-      co_return;
-    }
-
     uint64_t queryTimeMs = Time::now<TimeResolution::ms>();
     thisBrain->trimContainerMetrics(queryTimeMs);
     lastScalerStates.clear();
@@ -6913,8 +6907,9 @@ private:
 
       if (plan.isStateful)
       {
-        if (prodigyNametagDatabaseApplication(plan.config.applicationID)) co_return;
         baseDown = false;
+        // A neverShard store never adds a shard group; it scales vertically.
+        if (statefulHorizontalGrowthRefused()) baseUp = surgeUp = false;
         surgeDown = false;
 
         // A stateful base floor is a topology requirement, not evidence of
@@ -7834,7 +7829,7 @@ public:
   void recoverAfterReboot(void)
   {
     if (thisBrain->deploymentLaunchFenced(plan.config.deploymentID())) return;
-    if (!nametagRecoveredShardCardinalityValid(std::max(nShardGroups,
+    if (!recoveredShardCardinalityValid(std::max(nShardGroups,
             thisBrain->desiredStatefulShardGroupCount(plan.config.deploymentID())))) {
       state = DeploymentState::failed;
       return;
@@ -12659,11 +12654,10 @@ public:
   // called on the head deployment after new master
   void evaluateAfterNewMaster(void)
   {
-    if ((plan.config.applicationID == 2 || plan.config.applicationID == 5) &&
-        ((!prodigyGraphDeploymentPlanCanonical(plan, false) && !prodigyGraphDeploymentPlanCanonical(plan, true)) ||
-         std::any_of(containers.begin(), containers.end(), [](const auto *container) {
-           return container && container->shardGroup != 0;
-         }))) {
+    if (statefulHorizontalGrowthRefused() &&
+        std::any_of(containers.begin(), containers.end(), [](const auto *container) {
+          return container && container->shardGroup != 0;
+        })) {
       nShardGroups = nTargetBase = 0;
       state = DeploymentState::failed;
       return;
@@ -12675,7 +12669,7 @@ public:
 
     if (plan.isStateful)
     {
-      nShardGroups = (plan.config.applicationID == 2 || plan.config.applicationID == 5) ? 1 : containersByShardGroup.size();
+      nShardGroups = containersByShardGroup.size();
       nTargetBase = 0;
       for (uint32_t shardGroup = 0; shardGroup < nShardGroups; ++shardGroup)
       {

@@ -48,6 +48,7 @@ public:
   uint32_t subscriptionDeactivateCalls = 0;
   uint16_t lastSubscriptionActivatePort = 0;
   uint16_t lastSubscriptionDeactivatePort = 0;
+  uint32_t shardGroup = UINT32_MAX;
 
   void advertisementPairing(uint128_t, uint128_t, uint64_t, uint16_t, bool activate) override
   {
@@ -572,6 +573,144 @@ static void testStopAllInvalidatesBootingPairingHalves(TestSuite& suite)
   suite.expect(advertiser2.advertisingTo.countEntriesFor(meshService) == 0 && subscriber2.subscribedTo.countEntriesFor(meshService) == 0, "mesh_stopAllAdvertisments_removes_retired_node_global_adjacency");
 }
 
+
+// Any sharded stateful client prefix: the rule is generic, not Nametag's.
+static const uint64_t shardedClientPrefix = MeshServices::generateStatefulService(41, 1);
+
+static void initGroupAdvertiser(TestMeshNode& node, uint16_t applicationID, uint128_t meshAddress, uint32_t group)
+{
+  initNode(node, applicationID, meshAddress);
+  node.shardGroup = group;
+  configureAdvertisement(node, MeshServices::constrainPrefixToGroup(shardedClientPrefix, uint16_t(group)), meshPort);
+}
+
+static void initAnySubscriber(TestMeshNode& node, uint128_t meshAddress, uint64_t service = shardedClientPrefix)
+{
+  initNode(node, 42, meshAddress);
+  configureSubscription(node, service, SubscriptionNature::any);
+}
+
+static uint32_t groupPairings(TestMeshNode& subscriber, uint32_t group)
+{
+  return subscriber.subscribedTo.countEntriesFor(MeshServices::constrainPrefixToGroup(shardedClientPrefix, uint16_t(group)));
+}
+
+static void advertiseGroup(Mesh& mesh, TestMeshNode& advertiser)
+{
+  mesh.advertise(MeshServices::constrainPrefixToGroup(shardedClientPrefix, uint16_t(advertiser.shardGroup)), &advertiser, meshPort, true);
+}
+
+// A client routes slots across every shard group, so an `any` subscription
+// to a sharded stateful prefix holds exactly one pairing in each advertised
+// group.  One group still means one pairing, and an `any` subscription to an
+// exact service is unchanged.
+static void testAnyPrefixPairsOncePerShardGroup(TestSuite& suite)
+{
+  Mesh mesh;
+  TestMeshNode g0a, g0b, g1a, g1b, g2a, app6, exact, single;
+  initGroupAdvertiser(g0a, 41, 0x301, 0);
+  initGroupAdvertiser(g0b, 41, 0x302, 0);
+  initGroupAdvertiser(g1a, 41, 0x303, 1);
+  initGroupAdvertiser(g1b, 41, 0x304, 1);
+  initGroupAdvertiser(g2a, 41, 0x305, 2);
+  initAnySubscriber(app6, 0x601);
+  initAnySubscriber(exact, 0x602, MeshServices::constrainPrefixToGroup(shardedClientPrefix, 0));
+  initAnySubscriber(single, 0x603);
+
+  // A single advertised group: one pairing, exactly as before.
+  advertiseGroup(mesh, g0a);
+  advertiseGroup(mesh, g0b);
+  mesh.subscribe(shardedClientPrefix, &single, SubscriptionNature::any, true);
+  suite.expect(groupPairings(single, 0) == 1 && single.subscriptionActivateCalls == 1,
+      "mesh_any_prefix_with_one_shard_group_holds_one_pairing");
+  mesh.stopSubscription(shardedClientPrefix, &single, SubscriptionNature::any, true);
+
+  for (TestMeshNode *advertiser : {&g1a, &g1b}) advertiseGroup(mesh, *advertiser);
+  mesh.subscribe(shardedClientPrefix, &app6, SubscriptionNature::any, true);
+  mesh.subscribe(MeshServices::constrainPrefixToGroup(shardedClientPrefix, 0), &exact, SubscriptionNature::any, true);
+  suite.expect(groupPairings(app6, 0) == 1 && groupPairings(app6, 1) == 1 && app6.subscriptionActivateCalls == 2,
+      "mesh_any_prefix_pairs_one_advertiser_in_each_shard_group");
+  suite.expect(groupPairings(exact, 0) == 1 && groupPairings(exact, 1) == 0 && exact.subscriptionActivateCalls == 1,
+      "mesh_any_exact_group_subscription_keeps_one_pairing");
+
+  // A new whole group gets its own pairing without touching the others.
+  const uint64_t group0 = MeshServices::constrainPrefixToGroup(shardedClientPrefix, 0);
+  MeshNode *group0Advertiser = nullptr;
+  for (TestMeshNode *candidate : {&g0a, &g0b})
+    if (app6.subscribedTo.hasEntryFor(group0, candidate)) group0Advertiser = candidate;
+  const uint128_t group0Secret = group0Advertiser ? mesh.pairingSecretFor(group0Advertiser, &app6, group0) : 0;
+  advertiseGroup(mesh, g2a);
+  suite.expect(groupPairings(app6, 2) == 1 && app6.subscribedTo.hasEntryFor(
+          MeshServices::constrainPrefixToGroup(shardedClientPrefix, 2), &g2a) &&
+      g2a.advertisementActivateCalls == 1 && app6.subscriptionActivateCalls == 3 &&
+      app6.subscriptionDeactivateCalls == 0 && group0Secret != 0 &&
+      mesh.pairingSecretFor(group0Advertiser, &app6, group0) == group0Secret,
+      "mesh_any_prefix_pairs_a_new_shard_group_and_keeps_existing_group_pairings");
+  suite.expect(groupPairings(exact, 0) == 1 && groupPairings(exact, 2) == 0 && exact.subscriptionActivateCalls == 1,
+      "mesh_any_exact_group_subscription_ignores_a_new_group");
+}
+
+// Replacing the paired member of one group re-pairs that group only.
+static void testAnyPrefixReplacesOneShardGroupInPlace(TestSuite& suite)
+{
+  Mesh mesh;
+  TestMeshNode g0a, g1a, g1b, app6;
+  initGroupAdvertiser(g0a, 41, 0x311, 0);
+  initGroupAdvertiser(g1a, 41, 0x312, 1);
+  initGroupAdvertiser(g1b, 41, 0x313, 1);
+  initAnySubscriber(app6, 0x611);
+  advertiseGroup(mesh, g0a);
+  advertiseGroup(mesh, g1a);
+  mesh.subscribe(shardedClientPrefix, &app6, SubscriptionNature::any, true);
+  advertiseGroup(mesh, g1b);
+  const uint64_t group0 = MeshServices::constrainPrefixToGroup(shardedClientPrefix, 0);
+  const uint64_t group1 = MeshServices::constrainPrefixToGroup(shardedClientPrefix, 1);
+  const uint128_t group0Secret = mesh.pairingSecretFor(&g0a, &app6, group0);
+  suite.expect(group0Secret != 0 && app6.subscribedTo.hasEntryFor(group1, &g1a) && groupPairings(app6, 1) == 1,
+      "mesh_any_prefix_group_replacement_fixture_pairs_both_groups");
+
+  // Withdraw the old pairing first, then pair the already-ready sibling.
+  g1a.advertisements.erase(group1);
+  mesh.stopAdvertisement(group1, &g1a, true);
+  suite.expect(app6.subscriptionDeactivateCalls == 1 && !app6.subscribedTo.hasEntryFor(group1, &g1a) &&
+      app6.subscribedTo.hasEntryFor(group1, &g1b) && groupPairings(app6, 1) == 1,
+      "mesh_any_prefix_replaces_only_the_withdrawn_group_pairing");
+  suite.expect(mesh.pairingSecretFor(&g0a, &app6, group0) == group0Secret && groupPairings(app6, 0) == 1 &&
+      g0a.advertisementDeactivateCalls == 0,
+      "mesh_any_prefix_group_replacement_leaves_other_groups_undisturbed");
+}
+
+// Recovery keeps exactly one pairing per group and retires duplicates.
+static void testAnyPrefixRecoveryKeepsOnePairingPerShardGroup(TestSuite& suite)
+{
+  Mesh mesh;
+  TestMeshNode g0a, g0b, g1a, app6;
+  initGroupAdvertiser(g0a, 41, 0x321, 0);
+  initGroupAdvertiser(g0b, 41, 0x322, 0);
+  initGroupAdvertiser(g1a, 41, 0x323, 1);
+  initAnySubscriber(app6, 0x621);
+  const uint64_t group0 = MeshServices::constrainPrefixToGroup(shardedClientPrefix, 0);
+  const uint64_t group1 = MeshServices::constrainPrefixToGroup(shardedClientPrefix, 1);
+  mesh.logAdvertisement(&g0a, group0, true);
+  mesh.logAdvertisement(&g0b, group0, true);
+  mesh.logAdvertisement(&g1a, group1, true);
+  mesh.logSubscription(&app6, shardedClientPrefix, SubscriptionNature::any, true);
+  const auto recover = [&](uint128_t secret, TestMeshNode& advertiser, uint64_t service) {
+    mesh.logAdvertisementPairing(secret, &advertiser, AdvertisementPairing(secret, app6.meshAddress, service), true);
+    mesh.logSubscriptionPairing(secret, &app6, SubscriptionPairing(secret, advertiser.meshAddress, service, meshPort));
+  };
+  recover(0x51, g0a, group0);
+  recover(0x52, g0b, group0);
+  recover(0x53, g1a, group1);
+  mesh.unifyPairingHalves();
+  suite.expect(mesh.pairingSecretFor(&g0a, &app6, group0) == 0x51 && mesh.pairingSecretFor(&g0b, &app6, group0) == 0 &&
+      g0b.advertisementDeactivateCalls == 1 && groupPairings(app6, 0) == 1,
+      "mesh_unify_keeps_one_recovered_pairing_in_a_duplicated_shard_group");
+  suite.expect(mesh.pairingSecretFor(&g1a, &app6, group1) == 0x53 && groupPairings(app6, 1) == 1 &&
+      g1a.advertisementDeactivateCalls == 0,
+      "mesh_unify_keeps_each_other_shard_group_pairing");
+}
+
 static void testUnifyPairingHalvesPaths(TestSuite& suite)
 {
   Mesh mesh;
@@ -748,6 +887,9 @@ int main(void)
   testAllSubscriptionSkipsSelfPairing(suite);
   testAllStatefulStartupSequencePairsEveryReplica(suite);
   testUnifyPairingHalvesPaths(suite);
+  testAnyPrefixPairsOncePerShardGroup(suite);
+  testAnyPrefixReplacesOneShardGroupInPlace(suite);
+  testAnyPrefixRecoveryKeepsOnePairingPerShardGroup(suite);
   testStopAllInvalidatesBootingPairingHalves(suite);
   testMeshRandomWalkSmoke(suite);
 

@@ -1,0 +1,81 @@
+#pragma once
+
+// The plan-only part of Brain's spinApplication admission.  Every
+// application, Nametag's included, takes exactly these generic checks: its
+// deployment plan is the source of truth for its own shape.  Cluster-state
+// checks (reservation, deployment ID ownership, retained recovery) follow in
+// Brain.
+
+#include <prodigy/types.h>
+#include <prodigy/application.container.privileges.h>
+
+static inline bool prodigyValidateTaskDeploymentPlan(const DeploymentPlan& plan, String& failure)
+{
+  failure.clear();
+  if (plan.config.type != ApplicationType::task)
+  {
+    return true;
+  }
+
+  if (plan.config.taskExecutionPolicy != TaskExecutionPolicy::runOnce && plan.config.taskExecutionPolicy != TaskExecutionPolicy::untilSucceeded)
+  {
+    failure.assign("invalid plan: taskExecutionPolicy must be runOnce or untilSucceeded"_ctv);
+    return false;
+  }
+  if (plan.isStateful)
+  {
+    failure.assign("invalid plan: task deployments cannot be stateful"_ctv);
+    return false;
+  }
+  if (plan.stateless.nBase != 1)
+  {
+    failure.assign("invalid plan: task deployments require the normalized implicit single attempt"_ctv);
+    return false;
+  }
+  if (plan.canaryCount > 0 || plan.canariesMustLiveForMinutes > 0)
+  {
+    failure.assign("invalid plan: task deployments cannot configure canaries"_ctv);
+    return false;
+  }
+  if (plan.horizontalScalers.empty() == false || plan.verticalScalers.empty() == false)
+  {
+    failure.assign("invalid plan: task deployments cannot configure scalers"_ctv);
+    return false;
+  }
+  if (plan.wormholes.empty() == false || plan.publicTLS.empty() == false || plan.advertisements.empty() == false)
+  {
+    failure.assign("invalid plan: task deployments cannot publish inbound services"_ctv);
+    return false;
+  }
+
+  return true;
+}
+
+static inline bool prodigyValidateApplicationContainerPrivileges(const DeploymentPlan& plan, String& failure)
+{
+  failure.clear();
+  if (prodigyApplicationContainerPrivilegesAllowed(plan.useHostNetworkNamespace, plan.config))
+  {
+    return true;
+  }
+  failure.assign("invalid plan: host network namespace or requested capability is not approved for applications"_ctv);
+  return false;
+}
+
+static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure)
+{
+  failure.clear();
+  if (plan.isStateful && !StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).hasDistinctServices())
+  {
+    failure.assign("invalid plan: stateful mesh roles must identify distinct services"_ctv);
+    return false;
+  }
+  if (prodigyValidateTaskDeploymentPlan(plan, failure) == false) return false;
+  if (prodigyValidateApplicationContainerPrivileges(plan, failure) == false) return false;
+  if (plan.isStateful && plan.canaryCount > 0)
+  {
+    failure.assign("invalid plan: stateful canaries are not supported; use stateful blue-green topology rollout"_ctv);
+    return false;
+  }
+  return true;
+}

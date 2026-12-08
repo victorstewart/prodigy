@@ -871,7 +871,6 @@ public:
   virtual bool statefulReseedPredecessorExcluded(const ContainerView *) const { return false; }
   virtual bool desiredStatefulReplicaCount(uint64_t, uint32_t, uint32_t&) const { return false; }
   virtual uint32_t desiredStatefulShardGroupCount(uint64_t) const { return 0; }
-  virtual bool currentNametagDatabaseAdvertiser(const MeshNode *) const { return false; }
   virtual StatefulServingResourceAdjustmentAdmission prepareStatefulServingResourceAdjustment(
       ApplicationDeployment *, const ApplicationConfig&)
   {

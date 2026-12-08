@@ -67,9 +67,6 @@ public:
     return false;
   }
 
-  virtual uint64_t canonicalSingletonSubscriptionFor(uint64_t) const { return 0; }
-  virtual bool acceptsSubscriptionPairingFrom(const MeshNode *, uint64_t) const { return true; }
-  virtual uint32_t pairingShardGroup() const { return UINT32_MAX; }
 
   virtual void advertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID, bool activate) = 0; // sent to advertiser
   virtual void subscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID, bool activate) = 0; // sent to subscriber

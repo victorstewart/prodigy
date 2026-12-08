@@ -2948,7 +2948,6 @@ static bool resolveScalerMetricNameFromAlias(const String& value, String& metric
   return true;
 }
 
-constexpr static uint32_t radarMinimumLogicalCores = 3;
 
 static void printConnectFailure(void)
 {
@@ -22622,14 +22621,6 @@ LOCAL_RUNTIME
       }
     };
     result = {};
-    if (prodigyNametagDatabaseApplication(plan.config.applicationID) && !prodigyNametagCurrentDatabasePlanValid(plan)) {
-      result.failure.assign("current Nametag database admission requires canonical roles, writer mode and fixed topology"_ctv);
-      return false;
-    }
-    if (plan.config.applicationID == MeshRegistry::Nametag::applicationID && !prodigyNametagCurrentApp6PlanValid(plan)) {
-      result.failure.assign("current App6 admission requires one canonical scheduled-to-destroying any subscription to each database"_ctv);
-      return false;
-    }
     String serializedPlan = {};
     BitseryEngine::serialize(serializedPlan, plan);
     String contractFailure = {};
@@ -25508,13 +25499,6 @@ LOCAL_RUNTIME
       return false;
     }
 
-    if (plan.config.applicationID == MeshRegistry::Radar::applicationID && plan.config.nLogicalCores < radarMinimumLogicalCores)
-    {
-      basics_log("Radar requires config.nLogicalCores >= %u\n", radarMinimumLogicalCores);
-      deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-    }
-
     if (plan.wormholes.size() > 0)
     {
       // Stateful wormholes existed only as pair-admission-protected COUSIN
@@ -25613,14 +25597,6 @@ LOCAL_RUNTIME
     }
     if (!writerModePresent)
       plan.stateful.writerMode = legacyAllMasters ? StatefulWriterMode::allMasters : StatefulWriterMode::localSingleWriter;
-    if (!prodigyNametagDatabaseClientSubscriptionsValid(plan)) {
-      deploymentFailure.assign("Nametag database client subscriptions require SubscriptionNature::any"_ctv);
-      return false;
-    }
-    if (!prodigyNametagDatabaseShardingModeValid(plan)) {
-      deploymentFailure.assign("Nametag database plan has an invalid stateful.neverShard setting"_ctv);
-      return false;
-    }
     if (plan.stateful.clientPrefix == 0 && (plan.isStateful || statefulClientPrefixPresent) &&
         !prodigyGraphDeploymentPlanCanonical(plan, true)) {
       deploymentFailure.assign("only the canonical non-client graph replica may omit writer authority"_ctv);
@@ -33699,6 +33675,15 @@ LOCAL_RUNTIME
 #ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
 
 public:
+
+  // The deploy command's plan parser, without an artifact or dispatch.
+  bool unitTestPrepareDeploymentPlan(const char *target, const char *jsonArgument, DeploymentPlan& plan, String& failure)
+  {
+    String ignoredArtifactPath = {};
+    bool ignoredReturnAfterInitialSpinOkay = false;
+    return prepareDeploymentPlan(target, jsonArgument, "/dev/null", plan, ignoredArtifactPath,
+                                 ignoredReturnAfterInitialSpinOkay, failure);
+  }
 
   static uint32_t unitTestLocalVMClusterLANIPv6ReceiptFailureMask(
       std::string_view interfaceName, std::string_view mac,

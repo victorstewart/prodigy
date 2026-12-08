@@ -2257,8 +2257,8 @@ static void testFreshStatefulFloor(TestSuite& suite)
     ApplicationDeployment fresh = {};
     prepare(fresh, app, 9, 9);
     ProdigyDeploymentTargetTestAccess::calculate(fresh);
-    suite.expect(fresh.nShardGroups == 1 && fresh.nTargetBase == 3,
-                 "nametag_hot_and_cold_stay_one_group_with_a_legacy_scaler_floor");
+    suite.expect(fresh.state != DeploymentState::failed && fresh.nShardGroups == 3 && fresh.nTargetBase == 9,
+                 "nametag_hot_and_cold_build_whole_groups_from_their_own_plan_floor");
   }
   ApplicationDeployment capped = {};
   prepare(capped, genericApp, 10, 9);
@@ -2408,28 +2408,72 @@ static void testRecoveredStatefulHeadShardTarget(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
-static void testCurrentNametagRecoveryRejectsGenericScaling(TestSuite& suite)
+// A Nametag store's plan alone decides its shape: neverShard is the only
+// input, whatever the application ID.
+static DeploymentPlan nametagDatabaseRecoveryPlan(uint64_t prefix, bool neverShard)
+{
+  DeploymentPlan plan = {};
+  const uint16_t app = ApplicationConfig::extractApplicationID(prefix);
+  const bool truth = app == MeshRegistry::Truth::applicationID;
+  plan.config.applicationID = app;
+  plan.config.type = ApplicationType::stateful; plan.config.versionID = 1;
+  plan.config.nLogicalCores = 2; plan.config.memoryMB = 512; plan.config.storageMB = 64;
+  plan.isStateful = true;
+  plan.stateful.writerMode = truth ? StatefulWriterMode::localSingleWriter : StatefulWriterMode::allMasters;
+  plan.stateful.neverShard = neverShard;
+  plan.stateful.clientPrefix = prefix;
+  plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
+  plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, truth ? 4 : 3);
+  plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, truth ? 3 : 4);
+  plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
+  return plan;
+}
+
+constexpr static uint64_t nametagDatabaseClientPrefixes[] = {MeshRegistry::Hot::clients, MeshRegistry::Cold::clients,
+    MeshRegistry::Radar::clients, MeshRegistry::Pulse::clients, MeshRegistry::Truth::clients};
+
+// A horizontal scaler's base floor builds whole shard groups for any sharded
+// store; a neverShard store keeps one group whatever its scaler says.
+static void testStatefulHorizontalScalerGrowsWholeGroups(TestSuite& suite)
+{
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  for (const uint64_t prefix : nametagDatabaseClientPrefixes)
+    for (const bool neverShard : {false, true}) {
+      DeploymentPlan plan = nametagDatabaseRecoveryPlan(prefix, neverShard);
+      HorizontalScaler& scaler = plan.horizontalScalers.emplace_back();
+      scaler.name.assign("runtime.container.cpu_util_pct"_ctv);
+      scaler.percentile = 95; scaler.lookbackSeconds = 60; scaler.threshold = 80;
+      scaler.lifetime = ApplicationLifetime::base; scaler.minValue = 6; scaler.maxValue = 12;
+      ApplicationDeployment fresh = {};
+      fresh.plan = plan;
+      ProdigyDeploymentTargetTestAccess::calculate(fresh);
+      if (neverShard)
+        suite.expect(fresh.state != DeploymentState::failed && fresh.nShardGroups == 1 && fresh.nTargetBase == 3,
+            "never_shard_store_keeps_one_group_whatever_its_horizontal_scaler");
+      else
+        suite.expect(fresh.state != DeploymentState::failed && fresh.nShardGroups == 2 && fresh.nTargetBase == 6,
+            "sharded_store_genesis_floor_builds_whole_groups_from_its_horizontal_scaler");
+      fresh.toSchedule.clear();
+    }
+  thisBrain = savedBrain;
+}
+
+// Recovery, inheritance and deferred scaling follow neverShard alone: a
+// sharded store keeps and grows whole groups, a neverShard store fails closed
+// on a second group, and either one persists an in-place resize.
+static void testStatefulRecoveryFollowsThePlanNotTheApplication(TestSuite& suite)
 {
   TestBrain brain;
   BrainBase *savedBrain = thisBrain;
   thisBrain = &brain;
   brain.retirementActivation = true;
-  for (const uint64_t prefix : ProdigyNametagDatabaseClientPrefixes) {
-    DeploymentPlan plan = {};
-    const uint16_t app = ApplicationConfig::extractApplicationID(prefix);
-    const bool truth = app == MeshRegistry::Truth::applicationID;
-    plan.config.applicationID = app;
-    plan.config.type = ApplicationType::stateful; plan.config.versionID = 1;
-    plan.config.nLogicalCores = 2; plan.config.memoryMB = 512; plan.config.storageMB = 64;
-    plan.isStateful = true;
-    plan.stateful.writerMode = truth ? StatefulWriterMode::localSingleWriter : StatefulWriterMode::allMasters;
-    plan.stateful.neverShard = app != MeshRegistry::Hot::applicationID && app != MeshRegistry::Cold::applicationID;
-    plan.stateful.clientPrefix = prefix;
-    plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
-    plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, truth ? 4 : 3);
-    plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, truth ? 3 : 4);
-    plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
-    suite.expect(prodigyNametagCurrentDatabasePlanValid(plan), "nametag_scaling_recovery_fixture_has_exact_database_plan");
+  for (const uint64_t prefix : nametagDatabaseClientPrefixes)
+    for (const bool neverShard : {false, true}) {
+    const DeploymentPlan plan = nametagDatabaseRecoveryPlan(prefix, neverShard);
+    const uint16_t app = plan.config.applicationID;
+    const bool sharded = !neverShard;
 
     Machine worker = {};
     ContainerView groupOne = {};
@@ -2441,74 +2485,84 @@ static void testCurrentNametagRecoveryRejectsGenericScaling(TestSuite& suite)
     recovered.plan = plan;
     recovered.containers.insert(&groupOne);
     recovered.recoverAfterReboot();
-    suite.expect(recovered.state == DeploymentState::failed && recovered.toSchedule.empty(),
-        "current_nametag_database_recovery_refuses_a_retained_nonzero_shard_before_pairing_replay");
-    if (app == MeshRegistry::Hot::applicationID) {
-      ApplicationDeployment legacy = {};
-      legacy.plan = plan;
-      legacy.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-      legacy.nShardGroups = 2;
-      legacy.containers.insert(&groupOne);
-      legacy.recoverAfterReboot();
-      suite.expect(legacy.state == DeploymentState::failed && legacy.toSchedule.empty() &&
-          legacy.masterForShardGroup.empty(),
-          "legacy_hot_cannot_recover_two_groups_from_inventory_without_matching_durable_authority");
-      legacy.containers.erase(&groupOne);
-    }
+    if (sharded)
+      suite.expect(recovered.state != DeploymentState::failed && recovered.nShardGroups == 2 && recovered.nTargetBase == 6,
+          "sharded_store_recovery_keeps_a_retained_second_group");
+    else
+      suite.expect(recovered.state == DeploymentState::failed && recovered.toSchedule.empty(),
+          "never_shard_store_recovery_refuses_a_retained_nonzero_shard_before_pairing_replay");
     recovered.containers.erase(&groupOne);
+    recovered.toSchedule.clear();
 
     ApplicationDeployment inherited = {}, predecessor = {};
     inherited.plan = predecessor.plan = plan;
     inherited.previous = &predecessor; predecessor.nShardGroups = 2;
     ProdigyDeploymentTargetTestAccess::calculate(inherited);
-    suite.expect(inherited.state == DeploymentState::failed && inherited.nShardGroups == 0,
-        "current_nametag_database_calculate_refuses_a_two_group_predecessor");
+    if (sharded)
+      suite.expect(inherited.state != DeploymentState::failed && inherited.nShardGroups == 2 && inherited.nTargetBase == 6,
+          "sharded_store_calculate_inherits_two_whole_groups");
+    else
+      suite.expect(inherited.state == DeploymentState::failed && inherited.nShardGroups == 0,
+          "never_shard_store_calculate_refuses_a_two_group_predecessor");
     inherited.previous = nullptr;
+    inherited.toSchedule.clear();
 
     ApplicationDeployment durable = {};
     durable.plan = plan; brain.desiredGroups = 3;
     durable.recoverAfterReboot();
-    suite.expect(durable.state == DeploymentState::failed && durable.nShardGroups == 0,
-        "current_nametag_database_calculate_refuses_an_unbound_three_group_authority");
+    if (sharded)
+      suite.expect(durable.state != DeploymentState::failed && durable.nShardGroups == 3 && durable.nTargetBase == 9,
+          "sharded_store_recovers_a_three_group_authority");
+    else
+      suite.expect(durable.state == DeploymentState::failed,
+          "never_shard_store_refuses_a_three_group_authority");
     brain.desiredGroups = 0;
+    durable.toSchedule.clear();
 
     ApplicationDeployment fresh = {};
     fresh.plan = plan;
     ProdigyDeploymentTargetTestAccess::calculate(fresh);
     suite.expect(fresh.nShardGroups == 1 && fresh.nTargetBase == 3u,
-        "current_nametag_keeps_one_group_of_three_local_replicas");
+        "stateful_store_genesis_builds_one_group_of_three");
 
     fresh.requestDeferredStatefulShardGrowth();
     fresh.requestDeferredStatefulTopologyTarget(4, 768, 96);
-    suite.expect(brain.deferredStatefulScaleIntentRuntimeState.empty(),
-        "nametag_database_live_generic_growth_and_resize_requests_never_persist");
-    for (bool resize : {false, true}) {
-      ProdigyDeferredStatefulScaleIntent intent = {};
-      intent.deploymentID = plan.config.deploymentID(); intent.applicationID = app;
-      intent.targetShardGroups = resize ? 1 : 2;
-      intent.targetLogicalCores = resize ? 4 : plan.config.nLogicalCores;
-      intent.targetMemoryMB = resize ? 768 : plan.config.memoryMB;
-      intent.targetStorageMB = resize ? 96 : plan.config.storageMB;
-      intent.updatedAtMs = 1;
-      brain.deferredStatefulScaleIntentRuntimeState.push_back(intent);
-      suite.expect(!fresh.restorePersistedDeferredStatefulScaleIntent() &&
-          !fresh.statefulDeferredScaleIntentPending(),
-          resize ? "nametag_database_recovery_refuses_a_one_group_vertical_resize" :
-                   "nametag_database_recovery_refuses_persisted_shard_growth");
-      fresh.deferredStatefulTargetShardGroups = intent.targetShardGroups;
-      fresh.deferredStatefulTargetLogicalCores = intent.targetLogicalCores;
-      fresh.deferredStatefulTargetMemoryMB = intent.targetMemoryMB;
-      fresh.deferredStatefulTargetStorageMB = intent.targetStorageMB;
-      suite.expect(!fresh.dispatchDeferredStatefulScaleIntent() &&
-          !fresh.statefulWorkerTopologyUpgradePending && fresh.nShardGroups == 1 &&
+    suite.expect(brain.deferredStatefulScaleIntentRuntimeState.size() == 1 &&
+        brain.deferredStatefulScaleIntentRuntimeState[0].targetShardGroups == (sharded ? 2u : 1u) &&
+        brain.deferredStatefulScaleIntentRuntimeState[0].targetLogicalCores == 4 &&
+        brain.deferredStatefulScaleIntentRuntimeState[0].targetMemoryMB == 768 &&
+        brain.deferredStatefulScaleIntentRuntimeState[0].targetStorageMB == 96,
+        sharded ? "sharded_store_persists_whole_group_growth_and_a_resize"
+                : "never_shard_store_persists_a_resize_but_never_another_group");
+    brain.deferredStatefulScaleIntentRuntimeState.clear();
+    fresh.clearDeferredStatefulScaleIntent();
+    brain.deferredStatefulScaleIntentRuntimeState.clear();
+
+    ProdigyDeferredStatefulScaleIntent intent = {};
+    intent.deploymentID = plan.config.deploymentID(); intent.applicationID = app;
+    intent.targetShardGroups = 2;
+    intent.targetLogicalCores = plan.config.nLogicalCores;
+    intent.targetMemoryMB = plan.config.memoryMB;
+    intent.targetStorageMB = plan.config.storageMB;
+    intent.updatedAtMs = 1;
+    brain.deferredStatefulScaleIntentRuntimeState.push_back(intent);
+    if (sharded) {
+      suite.expect(fresh.restorePersistedDeferredStatefulScaleIntent() &&
+          fresh.deferredStatefulTargetShardGroups == 2 && fresh.dispatchDeferredStatefulScaleIntent() &&
+          fresh.nShardGroups == 2 && fresh.nTargetBase == 6 && fresh.deployingNewShardGroup &&
+          !fresh.statefulWorkerTopologyUpgradePending &&
           fresh.plan.config.nLogicalCores == plan.config.nLogicalCores &&
-          fresh.plan.config.memoryMB == plan.config.memoryMB && fresh.plan.config.storageMB == plan.config.storageMB &&
-          brain.deferredStatefulScaleIntentRuntimeState.size() == 1 && fresh.toSchedule.empty() &&
           brain.statefulWorkerTopologyUpgradeRuntimeState.empty(),
-          "nametag_database_cannot_dispatch_a_stale_generic_growth_or_resize_intent");
-      brain.deferredStatefulScaleIntentRuntimeState.clear();
-      fresh.clearDeferredStatefulScaleIntent();
+          "sharded_store_restores_and_dispatches_one_whole_group");
+    } else {
+      suite.expect(!fresh.restorePersistedDeferredStatefulScaleIntent() &&
+          !fresh.statefulDeferredScaleIntentPending() && fresh.nShardGroups == 1 && fresh.toSchedule.empty(),
+          "never_shard_store_refuses_persisted_shard_growth");
     }
+    fresh.toSchedule.clear(); fresh.deployingNewShardGroup = false;
+    brain.deferredStatefulScaleIntentRuntimeState.clear();
+    fresh.clearDeferredStatefulScaleIntent();
+    brain.deferredStatefulScaleIntentRuntimeState.clear();
   }
 
   ApplicationDeployment generic = {};
@@ -4357,6 +4411,10 @@ static void testReplacementWaitLifetime(TestSuite& suite)
   predecessor.cgroup = -1;
 }
 
+// Recovery of an `any` subscription to a sharded client prefix keeps one
+// pairing per shard group: the lowest secret in a group survives, duplicate,
+// conflicting and orphaned halves are withdrawn before the keeper replays,
+// and a group's live replacement withdraws first and leaves other groups.
 static void testCurrentApp6PairingRecovery(TestSuite& suite)
 {
   struct Event {
@@ -4368,17 +4426,6 @@ static void testCurrentApp6PairingRecovery(TestSuite& suite)
   };
   struct Node final : MeshNode {
     Vector<Event> *events = nullptr;
-    uint64_t currentClient = 0;
-    bool eligible = true;
-    uint64_t canonicalSingletonSubscriptionFor(uint64_t service) const override
-    {
-      return currentClient && MeshServices::prefixContainsShard(currentClient, service) ? currentClient : 0;
-    }
-    bool acceptsSubscriptionPairingFrom(const MeshNode *peer, uint64_t service) const override
-    {
-      return !canonicalSingletonSubscriptionFor(service) ||
-          (static_cast<const Node *>(peer)->eligible && service == MeshServices::constrainPrefixToGroup(currentClient, 0));
-    }
     void advertisementPairing(uint128_t secret, uint128_t, uint64_t, uint16_t, bool active) override
     { events->push_back({secret, active}); }
     void subscriptionPairing(uint128_t secret, uint128_t, uint64_t, uint16_t, uint16_t peerApplicationID, bool active) override
@@ -4389,75 +4436,77 @@ static void testCurrentApp6PairingRecovery(TestSuite& suite)
     { events->push_back({secret, true, true}); }
   };
 
-  for (uint64_t prefix : ProdigyNametagDatabaseClientPrefixes) {
+  for (uint64_t prefix : nametagDatabaseClientPrefixes) {
     Vector<Event> events;
     Mesh mesh;
-    Node subscriber, keeper, spare, legacy, wrongGroup;
-    subscriber.events = keeper.events = spare.events = legacy.events = wrongGroup.events = &events;
-    subscriber.currentClient = prefix; subscriber.meshAddress = 0x10;
+    Node subscriber, keeper, spare, otherKeeper, otherSpare;
+    subscriber.events = keeper.events = spare.events = otherKeeper.events = otherSpare.events = &events;
+    subscriber.meshAddress = 0x10;
     subscriber.applicationID = MeshRegistry::Nametag::applicationID;
     const auto service = MeshServices::constrainPrefixToGroup(prefix, 0);
     const auto otherGroup = MeshServices::constrainPrefixToGroup(prefix, 1);
     subscriber.subscriptions.emplace(prefix, Subscription(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any));
     mesh.logSubscription(&subscriber, prefix, SubscriptionNature::any, true);
-    legacy.eligible = false;
     uint128_t address = 0x20;
-    for (auto *node : {&keeper, &spare, &legacy, &wrongGroup}) {
-      const auto advertised = node == &wrongGroup ? otherGroup : service;
+    for (auto *node : {&keeper, &spare, &otherKeeper, &otherSpare}) {
+      const auto advertised = node == &otherKeeper || node == &otherSpare ? otherGroup : service;
       node->applicationID = ApplicationConfig::extractApplicationID(prefix);
       node->meshAddress = address++; node->remainingSubscriberCapacity = 10;
       node->advertisements.emplace(advertised, Advertisement(advertised, ContainerState::healthy, ContainerState::destroying, 200));
       mesh.logAdvertisement(node, advertised, true);
     }
-    const auto halves = [&](Node& advertiser, uint128_t secret, uint64_t pairedService, uint16_t port) {
+    const auto halves = [&](Node& advertiser, uint128_t secret, uint64_t pairedService) {
       mesh.logAdvertisementPairing(secret, &advertiser, AdvertisementPairing(secret, subscriber.meshAddress, pairedService), true);
-      mesh.logSubscriptionPairing(secret, &subscriber, SubscriptionPairing(secret, advertiser.meshAddress, pairedService, port));
+      mesh.logSubscriptionPairing(secret, &subscriber, SubscriptionPairing(secret, advertiser.meshAddress, pairedService, 200));
     };
-    halves(spare, 2, service, 200);
-    halves(keeper, 1, service, 200);
-    halves(legacy, 3, service, 200);
-    halves(keeper, 4, service, 201);
-    halves(wrongGroup, 5, otherGroup, 200);
-    mesh.logSubscriptionPairing(6, &subscriber, SubscriptionPairing(6, 0x90, service, 200));
-    halves(spare, 7, service, 200);
-    mesh.logSubscriptionPairing(7, &subscriber, SubscriptionPairing(7, spare.meshAddress, service, 201));
+    halves(spare, 2, service);
+    halves(keeper, 1, service);
+    halves(otherSpare, 6, otherGroup);
+    halves(otherKeeper, 5, otherGroup);
     mesh.unifyPairingHalves();
     suite.expect(mesh.pairingSecretFor(&keeper, &subscriber, service) == 1 &&
-        subscriber.subscribedTo.countEntriesFor(service) == 1 && subscriber.subscribedTo.countEntriesFor(otherGroup) == 0 &&
-        keeper.remainingSubscriberCapacity == 9 && spare.remainingSubscriberCapacity == 10 &&
-        legacy.remainingSubscriberCapacity == 10 && wrongGroup.remainingSubscriberCapacity == 10,
-        "app6_cold_recovery_keeps_one_compatible_secret_and_refunds_rejected_halves");
+        mesh.pairingSecretFor(&otherKeeper, &subscriber, otherGroup) == 5 &&
+        mesh.pairingSecretFor(&spare, &subscriber, service) == 0 &&
+        mesh.pairingSecretFor(&otherSpare, &subscriber, otherGroup) == 0 &&
+        subscriber.subscribedTo.countEntriesFor(service) == 1 && subscriber.subscribedTo.countEntriesFor(otherGroup) == 1 &&
+        keeper.remainingSubscriberCapacity == 9 && otherKeeper.remainingSubscriberCapacity == 9 &&
+        spare.remainingSubscriberCapacity == 10 && otherSpare.remainingSubscriberCapacity == 10,
+        "app6_recovery_keeps_one_lowest_secret_in_every_shard_group_and_refunds_duplicates");
     const auto firstActivation = std::find_if(events.begin(), events.end(), [](const auto& event) { return event.active; });
-    suite.expect(firstActivation != events.end() && std::distance(events.begin(), firstActivation) == 12 &&
-        std::all_of(firstActivation, events.end(), [](const auto& event) { return event.active && event.replay && event.secret == 1; }) &&
-        std::distance(firstActivation, events.end()) == 2,
-        "app6_cold_recovery_withdraws_duplicate_legacy_wrong_port_wrong_group_orphan_and_conflict_before_keeper_replay");
     const auto peerApplicationID = ApplicationConfig::extractApplicationID(prefix);
-    suite.expect(std::count_if(events.begin(), firstActivation, [](const auto& event) { return event.subscriberSide; }) == 7 &&
+    suite.expect(firstActivation != events.end() && std::distance(events.begin(), firstActivation) == 4 &&
         std::all_of(events.begin(), firstActivation, [&](const auto& event) {
-          return !event.subscriberSide || event.peerApplicationID == peerApplicationID;
-        }),
-        "app6_cold_recovery_withdraws_every_client_grant_with_its_database_peer_application_id");
+          return (event.secret == 2 || event.secret == 6) && (!event.subscriberSide || event.peerApplicationID == peerApplicationID);
+        }) &&
+        std::all_of(firstActivation, events.end(), [](const auto& event) {
+          return event.active && event.replay && (event.secret == 1 || event.secret == 5);
+        }) &&
+        std::distance(firstActivation, events.end()) == 4,
+        "app6_recovery_withdraws_each_group_duplicate_before_replaying_its_keeper");
     events.clear();
     mesh.unifyPairingHalves();
-    suite.expect(events.empty() && mesh.pairingSecretFor(&keeper, &subscriber, service) == 1,
+    suite.expect(events.empty() && mesh.pairingSecretFor(&keeper, &subscriber, service) == 1 &&
+        mesh.pairingSecretFor(&otherKeeper, &subscriber, otherGroup) == 5,
         "app6_pairing_reconciliation_is_idempotent");
+    keeper.advertisements.erase(service);
     mesh.stopAdvertisement(service, &keeper, true);
     suite.expect(mesh.pairingSecretFor(&spare, &subscriber, service) != 0 &&
-        subscriber.subscribedTo.countEntriesFor(service) == 1 && !events.empty() && !events.front().active,
-        "app6_live_replacement_withdraws_old_secret_before_selecting_one_compatible_advertiser");
+        subscriber.subscribedTo.countEntriesFor(service) == 1 && !events.empty() && !events.front().active &&
+        mesh.pairingSecretFor(&otherKeeper, &subscriber, otherGroup) == 5 &&
+        subscriber.subscribedTo.countEntriesFor(otherGroup) == 1,
+        "app6_live_replacement_withdraws_old_secret_then_repairs_only_that_group");
   }
   Vector<Event> events;
   Mesh truthWithoutAdvertiser;
   Node app6;
   app6.applicationID = MeshRegistry::Nametag::applicationID;
   app6.events = &events;
-  app6.currentClient = MeshRegistry::Truth::clients;
-  app6.subscriptions.emplace(app6.currentClient, Subscription(app6.currentClient, ContainerState::scheduled,
+  const uint64_t truthClients = MeshRegistry::Truth::clients;
+  app6.subscriptions.emplace(truthClients, Subscription(truthClients, ContainerState::scheduled,
       ContainerState::destroying, SubscriptionNature::any));
-  truthWithoutAdvertiser.logSubscription(&app6, app6.currentClient, SubscriptionNature::any, true);
+  truthWithoutAdvertiser.logSubscription(&app6, truthClients, SubscriptionNature::any, true);
   truthWithoutAdvertiser.unifyPairingHalves();
-  suite.expect(events.empty() && app6.subscribedTo.countEntriesFor(MeshServices::constrainPrefixToGroup(app6.currentClient, 0)) == 0,
+  suite.expect(events.empty() && app6.subscribedTo.countEntriesFor(MeshServices::constrainPrefixToGroup(truthClients, 0)) == 0,
       "truth_subscription_without_a_local_advertiser_manufactures_no_mesh_pairing");
 }
 
@@ -6180,7 +6229,8 @@ int main(void)
       testRecoveredStatefulSuccessorTarget(suite, true);
       testRecoveredStatefulSuccessorTarget(suite, false);
       testRecoveredStatefulHeadShardTarget(suite);
-      testCurrentNametagRecoveryRejectsGenericScaling(suite);
+      testStatefulRecoveryFollowsThePlanNotTheApplication(suite);
+      testStatefulHorizontalScalerGrowsWholeGroups(suite);
       testRecoveredStatefulQuorumDataStrategy(suite);
       testInplacePairingOrder(suite);
       dprintf(STDOUT_FILENO, "retained_hot_chain passed=%d failed=%d\n", suite.passed, suite.failed);
@@ -6361,7 +6411,8 @@ int main(void)
     testRecoveredStatefulSuccessorTarget(suite, false);
     testConfirmedAbsentRecoveredContainerReleasesStatefulRack(suite);
     testRecoveredStatefulHeadShardTarget(suite);
-    testCurrentNametagRecoveryRejectsGenericScaling(suite);
+    testStatefulRecoveryFollowsThePlanNotTheApplication(suite);
+    testStatefulHorizontalScalerGrowsWholeGroups(suite);
     testRecoveredStatefulQuorumDataStrategy(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }

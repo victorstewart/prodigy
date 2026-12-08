@@ -15,7 +15,8 @@
 // serves locally at every site; the older retained-source profile remains
 // readable for recovery, where a second cluster has a non-client copy.  Keep
 // both shapes here so an absent client prefix cannot turn an arbitrary
-// stateful application into a replica.  The unused cousin/sharding declarations
+// stateful application into a replica. Scalers are the plan's own: a graph
+// grows vertically in place, and neverShard already refuses another group.  The unused cousin/sharding declarations
 // retain their canonical wire identities; neverShard prevents them from
 // becoming runtime roles.
 static inline bool prodigyGraphDeploymentPlanCanonical(const DeploymentPlan& plan, bool replica)
@@ -27,7 +28,7 @@ static inline bool prodigyGraphDeploymentPlanCanonical(const DeploymentPlan& pla
       plan.stateful.cousinPrefix == prodigyRuntimeStatefulServicePrefix(app, 3) &&
       plan.stateful.seedingPrefix == prodigyRuntimeStatefulServicePrefix(app, 4) &&
       plan.stateful.shardingPrefix == prodigyRuntimeStatefulServicePrefix(app, 5) &&
-      plan.horizontalScalers.empty() && plan.verticalScalers.empty() && plan.canaryCount == 0 &&
+      plan.canaryCount == 0 &&
       plan.canariesMustLiveForMinutes == 0 && !plan.useHostNetworkNamespace &&
       plan.advertisements.empty() && plan.subscriptions.empty() && plan.wormholes.empty() && plan.publicTLS.empty();
   if (!common) return false;

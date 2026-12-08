@@ -291,29 +291,6 @@ public:
     return deploymentID;
   }
 
-  uint32_t pairingShardGroup() const override { return shardGroup; }
-
-  uint64_t canonicalSingletonSubscriptionFor(uint64_t service) const override
-  {
-    if (applicationID != MeshRegistry::Nametag::applicationID || !thisBrain) return 0;
-    const auto plan = thisBrain->deploymentPlans.find(deploymentID);
-    if (plan != thisBrain->deploymentPlans.end() && !prodigyNametagCurrentApp6PlanValid(plan->second)) return 0;
-    for (uint64_t prefix : ProdigyNametagDatabaseClientPrefixes)
-      if (MeshServices::prefixContainsShard(prefix, service)) return prefix;
-    return 0;
-  }
-
-  bool acceptsSubscriptionPairingFrom(const MeshNode *advertiser, uint64_t service) const override
-  {
-    const uint64_t prefix = canonicalSingletonSubscriptionFor(service);
-    if (!prefix) return true;
-    return thisBrain->deploymentPlans.contains(deploymentID) && advertiser &&
-        service == MeshServices::constrainPrefixToGroup(prefix, 0) &&
-        advertiser->applicationID == ApplicationConfig::extractApplicationID(prefix) &&
-        advertiser->pairingShardGroup() == 0 &&
-        advertiser->readyForPairingNotifications() &&
-        thisBrain->currentNametagDatabaseAdvertiser(advertiser);
-  }
 
   const void *pairingMachineIdentity(void) const override
   {
