@@ -584,6 +584,7 @@ public:
   bytell_hash_map<uint64_t, DeploymentPlan> deploymentPlans;
   Vector<ProdigyStatefulWorkerTopologyUpgradeOperation> statefulWorkerTopologyUpgradeRuntimeState;
   Vector<ProdigyDeferredStatefulScaleIntent> deferredStatefulScaleIntentRuntimeState;
+  Vector<ProdigyStatefulInPlaceUpdateOperation> statefulInPlaceUpdateRuntimeState;
   Vector<RoutableResourceLease> routableResourceLeaseRuntimeState;
 
   virtual void noteStatefulWorkerTopologyUpgradeRuntimeStateChanged(void)
@@ -700,6 +701,54 @@ public:
     const bool durable = persistLocalRuntimeState();
     if (completion) completion(durable);
   }
+  // Persists (and on a master, replicates) the in-flight same-container
+  // updates; the completion is the durable receipt.
+  virtual void commitStatefulInPlaceUpdateRuntimeStateAsync(PersistenceCompletion completion)
+  {
+    persistLocalRuntimeStateAsync(std::move(completion));
+  }
+  // True while any Neuron with a live control stream has not registered at
+  // this Brain's ProdigyBinaryVersion; `reason` names the ones behind.
+  virtual bool neuronsBehindBinaryVersion(String *reason) const
+  {
+    uint32_t behind = 0;
+    for (const Machine *machine : machines)
+    {
+      if (machine == nullptr || neuronControlStreamActive(machine) == false)
+      {
+        continue;
+      }
+      // A version not registered on the live stream is unknown: an older
+      // Neuron's registration does not carry one.
+      const uint64_t reported = machine->neuron.reportedBinaryVersionIOGeneration == machine->neuron.ioGeneration
+          ? machine->neuron.reportedBinaryVersion : 0;
+      if (reported >= ProdigyBinaryVersion)
+      {
+        continue;
+      }
+      behind += 1;
+      if (reason == nullptr)
+      {
+        return true;
+      }
+      if (behind <= 8)
+      {
+        if (reason->size() > 0) reason->append(", "_ctv);
+        if (reported == 0) reason->snprintf_add<"machine {itoa} (version unreported)"_ctv>(machine->uuid);
+        else reason->snprintf_add<"machine {itoa} (version {itoa})"_ctv>(machine->uuid, reported);
+      }
+    }
+    if (behind == 0)
+    {
+      return false;
+    }
+    if (behind > 8) reason->snprintf_add<" and {itoa} more"_ctv>(behind - 8);
+    reason->snprintf_add<"; this Brain runs version {itoa}"_ctv>(ProdigyBinaryVersion);
+    return true;
+  }
+  // Called when a Neuron registers: rollouts held by
+  // neuronsBehindBinaryVersion re-check it.
+  void resumeInPlaceRolloutsHeldForNeuronVersions(void);
   enum class RuntimePersistenceResult : uint8_t { durable, backpressured, failed };
   using RuntimePersistenceCompletion = std::function<void(RuntimePersistenceResult)>;
   virtual void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion)

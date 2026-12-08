@@ -2320,15 +2320,20 @@ protected:
     }
     const String& reportedDigest = faultDigest.empty() ? installedBundleDigest : faultDigest;
     // Capability tail: projection(1), two retired zero bytes (formerly the
-    // cluster-pair and cousin-discovery capabilities), lifecycle(1). The
-    // Brain reads the slots positionally, so the retired bytes stay zero.
+    // cluster-pair and cousin-discovery capabilities), lifecycle(1), the
+    // retired COUSIN purpose byte (zero), then this binary's
+    // ProdigyBinaryVersion(8). The Brain reads the slots positionally, so the
+    // retired bytes stay zero.  Brain holds work that needs every Neuron at its
+    // own version (in-place stateful rollouts) on this value.
     if (controlTransportCredentials.enabled)
       Message::construct(outbound, NeuronTopic::registration, bootTimeMs, kernel, osID, osVersionID,
-                         haveFragments(), reportedDigest, uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1));
+                         haveFragments(), reportedDigest, uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1), uint8_t(0),
+                         uint64_t(ProdigyBinaryVersion));
 
     else
       Message::construct(outbound, NeuronTopic::registration, bootTimeMs, kernel, osID, osVersionID,
-                         haveFragments(), installedBundleDigest);
+                         haveFragments(), installedBundleDigest, uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1), uint8_t(0),
+                         uint64_t(ProdigyBinaryVersion));
   }
 
   void queueAttestedInitialBrainControlFrames(NeuronBrainControlStream *stream)
@@ -7914,7 +7919,10 @@ protected:
     {
       (void)uuid;
       String serializedPlan = {};
-      BitseryEngine::serialize(serializedPlan, container->plan);
+      // An in-place update reports its requested deployment only once it has
+      // been applied (prodigy/container.inplace.update.h).
+      BitseryEngine::serialize(serializedPlan,
+          container->inPlaceUpdateInProgress ? container->inPlaceInventoryPlan : container->plan);
       Message::appendValue(brain->wBuffer, serializedPlan);
     }
     for (const auto& [uuid, plan] : pendingContainerLaunchPlans)
@@ -8929,6 +8937,10 @@ public:
             }
             pid_t restoredPID = -1;
             const bool processPresent = prodigyParseFirstCgroupPID(output, restoredPID);
+            // An in-place update interrupted by this Neuron's restart may have
+            // left its staged artifact root behind.
+            ContainerManager::resolveContainerInPlaceStaging(
+                container->plan.uuid, container->plan.config.deploymentID(), processPresent);
 
             memset(container->lcores, 0, sizeof(container->lcores));
             // A launch that never reached Neuron has no cpuset to recover.
@@ -9125,6 +9137,9 @@ public:
           }
           else
           {
+            // Every container this Neuron owns is now known; a staged
+            // in-place root of any other UUID is an orphan.
+            ContainerManager::sweepOrphanContainerInPlaceStaging();
             stateUploadRestoreReplyPending = true;
             if (!stateUploadRestoresPending() && !retainedStateUploadCandidatesPending() &&
                 stateUploadRestoreReplyPending)

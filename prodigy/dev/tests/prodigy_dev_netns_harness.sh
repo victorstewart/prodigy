@@ -98,6 +98,7 @@ deploy_second_start=0
 deploy_second_expect_accept=1
 deploy_second_expect_text=
 deploy_second_container_log_receipt=
+deploy_second_expect_in_place=0
 deploy_third_plan_json=
 deploy_third_container_zstd=
 deploy_third_start=0
@@ -213,7 +214,7 @@ do
       --fault-wait-timeout=*)
          fault_wait_timeout="${1#*=}"
          ;;
-      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*)
+      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
@@ -1091,11 +1092,152 @@ then
    [[ -n "${deploy_plan_json}" && -n "${deploy_container_zstd}" ]] || fail "primary deployment requires both plan and container"
    deploy_one primary "${deploy_plan_json}" "${deploy_container_zstd}" "${deploy_expect_accept}" "${deploy_expect_text}"
 fi
+# Same-container update observation, read-only through Mothership: the
+# application report names its container UUIDs, and each pingpong member logs
+# its cgroup, storage identity and start time (pingpong-identity) when it
+# starts.  Clients probe every serving member throughout the rollout.
+in_place_report_uuids()
+{
+   sed -n -E 's/.*containerRuntime: .* uuid=([0-9]+).*/\1/p' "$1" | sort -u
+}
+
+in_place_identities()
+{
+   awk '
+      /^container=/ { current = ""; if (match($0, /container=([^ ]+)/, id)) current = id[1]; next }
+      current != "" && /pingpong-identity / { line = $0; sub(/.*pingpong-identity /, "", line); last[current] = line }
+      END { for (key in last) print key, last[key] }
+   ' "$1" | sort
+}
+
+in_place_field()
+{
+   local line="$1" key="$2"
+   sed -n -E "s/.*(^| )${key}=([^ ]+).*/\\2/p" <<< "${line}"
+}
+
+in_place_probe_loop()
+{
+   local stop="$1" out="$2" address successes
+   while [[ ! -e "${stop}" ]]
+   do
+      successes=0
+      for address in "${in_place_probe_addresses[@]}"
+      do
+         if timeout 3s "${mothership_bin}" probeTestCluster "${cluster_name}" "${address}" "${deploy_ping_port}" \
+            "${deploy_ping_payload}" "${deploy_ping_expect}" 1500 0 >/dev/null 2>&1
+         then
+            successes=$((successes + 1))
+         fi
+      done
+      echo "$(date +%s%N) ${successes}" >>"${out}"
+      sleep 0.2
+   done
+}
+
+in_place_capture_before()
+{
+   local attempt index address members
+   [[ "${deploy_ping_port}" -gt 0 && -n "${resolved_application}" ]] || fail "in-place observation needs a ping port and a deployed application"
+   for attempt in $(seq 1 60)
+   do
+      if application_report "${resolved_application}" "${tmpdir}/inplace-before-report.log" &&
+         container_logs "${resolved_application}" "${tmpdir}/inplace-before-logs.log"
+      then
+         in_place_report_uuids "${tmpdir}/inplace-before-report.log" >"${tmpdir}/inplace-before-uuids"
+         in_place_identities "${tmpdir}/inplace-before-logs.log" >"${tmpdir}/inplace-before-identities"
+         members="$(wc -l <"${tmpdir}/inplace-before-uuids")"
+         [[ "${members}" -ge 2 && "$(wc -l <"${tmpdir}/inplace-before-identities")" == "${members}" ]] && break
+      fi
+      sleep 1
+   done
+   [[ "${members:-0}" -ge 2 && "$(wc -l <"${tmpdir}/inplace-before-identities")" == "${members}" ]] ||
+      fail "in-place observation could not read every member's identity before the update"
+   in_place_probe_addresses=()
+   for index in $(seq 1 "${machines}")
+   do
+      address="10.0.0.$((9 + index))"
+      if timeout 3s "${mothership_bin}" probeTestCluster "${cluster_name}" "${address}" "${deploy_ping_port}" \
+         "${deploy_ping_payload}" "${deploy_ping_expect}" 1500 0 >/dev/null 2>&1
+      then
+         in_place_probe_addresses+=("${address}")
+      fi
+   done
+   [[ "${#in_place_probe_addresses[@]}" == "${members}" ]] ||
+      fail "in-place observation reached ${#in_place_probe_addresses[@]} serving members, expected ${members}"
+   echo "INPLACE_BEFORE members=${members} probeAddresses=${in_place_probe_addresses[*]}"
+   sed 's/^/INPLACE_BEFORE_IDENTITY /' "${tmpdir}/inplace-before-identities"
+   rm -f "${tmpdir}/inplace-probe.stop" "${tmpdir}/inplace-probe.log"
+   in_place_probe_loop "${tmpdir}/inplace-probe.stop" "${tmpdir}/inplace-probe.log" &
+   in_place_probe_pid=$!
+}
+
+in_place_assert_after()
+{
+   local version attempt container before after key restarted members rounds minimum
+   version="$(jq -r '.config.versionID' "${deploy_second_plan_json}")"
+   members="$(wc -l <"${tmpdir}/inplace-before-uuids")"
+   for attempt in $(seq 1 300)
+   do
+      restarted=0
+      if application_report "${resolved_application}" "${tmpdir}/inplace-after-report.log" &&
+         container_logs "${resolved_application}" "${tmpdir}/inplace-after-logs.log"
+      then
+         in_place_report_uuids "${tmpdir}/inplace-after-report.log" >"${tmpdir}/inplace-after-uuids"
+         in_place_identities "${tmpdir}/inplace-after-logs.log" >"${tmpdir}/inplace-after-identities"
+         while read -r container before
+         do
+            after="$(awk -v want="${container}" '$1 == want { $1 = ""; sub(/^ /, ""); print }' "${tmpdir}/inplace-after-identities")"
+            [[ -n "${after}" && "$(in_place_field "${after}" bootNs)" != "$(in_place_field "${before}" bootNs)" ]] &&
+               restarted=$((restarted + 1))
+         done <"${tmpdir}/inplace-before-identities"
+         if [[ "${restarted}" == "${members}" ]] &&
+            [[ "$(rg -c '^[[:space:]]*versionID:' "${tmpdir}/inplace-after-report.log")" == 1 ]] &&
+            rg -q "^[[:space:]]*versionID: ${version}\$" "${tmpdir}/inplace-after-report.log" &&
+            rg -q "^[[:space:]]*nHealthy: ${members}\$" "${tmpdir}/inplace-after-report.log"
+         then
+            break
+         fi
+      fi
+      sleep 1
+   done
+   # Let clients observe the completed rollout for a few more rounds.
+   sleep 3
+   touch "${tmpdir}/inplace-probe.stop"
+   wait "${in_place_probe_pid}" 2>/dev/null || true
+   [[ "${restarted}" == "${members}" ]] || fail "in-place observation: only ${restarted}/${members} members restarted in their containers"
+   cmp -s "${tmpdir}/inplace-before-uuids" "${tmpdir}/inplace-after-uuids" ||
+      fail "in-place observation: the container UUIDs changed across the update"
+   echo "INPLACE_ASSERT same_container_uuids members=${members} version=${version}"
+   while read -r container before
+   do
+      after="$(awk -v want="${container}" '$1 == want { $1 = ""; sub(/^ /, ""); print }' "${tmpdir}/inplace-after-identities")"
+      echo "INPLACE_AFTER_IDENTITY ${container} ${after}"
+      for key in cgroup storageDev storageToken storageInode
+      do
+         [[ "$(in_place_field "${after}" "${key}")" == "$(in_place_field "${before}" "${key}")" ]] ||
+            fail "in-place observation: container ${container} changed ${key} across the update"
+      done
+   done <"${tmpdir}/inplace-before-identities"
+   echo "INPLACE_ASSERT same_cgroup_and_storage members=${members}"
+   rounds="$(wc -l <"${tmpdir}/inplace-probe.log")"
+   minimum="$(awk 'NR == 1 || $2 < minimum { minimum = $2 } END { print minimum + 0 }' "${tmpdir}/inplace-probe.log")"
+   echo "INPLACE_PROBE rounds=${rounds} minimumServing=${minimum} members=${members}"
+   [[ "${rounds}" -ge 5 ]] || fail "in-place observation: too few client probe rounds (${rounds})"
+   [[ "${minimum}" -ge $((members - 1)) && "${minimum}" -ge 1 ]] ||
+      fail "in-place observation: a client probe round found only ${minimum} of ${members} members serving"
+   [[ "$(tail -n 1 "${tmpdir}/inplace-probe.log" | awk '{ print $2 }')" == "${members}" ]] ||
+      fail "in-place observation: not every member served after the update"
+   echo "INPLACE_ASSERT no_client_visible_gap rounds=${rounds} minimumServing=${minimum}"
+}
+
 if [[ -n "${deploy_second_plan_json}" || -n "${deploy_second_container_zstd}" ]]
 then
    [[ -n "${deploy_second_plan_json}" && -n "${deploy_second_container_zstd}" ]] || fail "second deployment requires both plan and container"
    sleep "${deploy_second_start}"
+   [[ "${deploy_second_expect_in_place}" != 1 ]] || in_place_capture_before
    deploy_one second "${deploy_second_plan_json}" "${deploy_second_container_zstd}" "${deploy_second_expect_accept}" "${deploy_second_expect_text}"
+   [[ "${deploy_second_expect_in_place}" != 1 ]] || in_place_assert_after
 fi
 if [[ -n "${deploy_second_container_log_receipt}" ]]
 then

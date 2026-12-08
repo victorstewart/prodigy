@@ -5174,6 +5174,89 @@ static void serialize(S&& serializer, ProdigyDeferredStatefulScaleIntent& intent
   serializer.value8b(intent.updatedAtMs);
 }
 
+// One in-flight same-container update (stateful.allowUpdateInPlace), kept in
+// the replicated master authority from before the command is sent until its
+// outcome is known.  A Brain that takes over resolves it against the member's
+// Neuron inventory: in the successor deployment means applied, still in the
+// predecessor means not applied yet (the same command is sent again and the
+// Neuron answers it from its own record), anywhere else halts the rollout.
+class ProdigyStatefulInPlaceUpdateOperation {
+public:
+
+  uint64_t successorDeploymentID = 0;
+  uint64_t predecessorDeploymentID = 0;
+  uint128_t containerUUID = 0;
+  uint128_t machineUUID = 0;
+  int64_t issuedAtMs = 0;
+
+  bool valid(void) const
+  {
+    return successorDeploymentID != 0 && predecessorDeploymentID != 0 &&
+        successorDeploymentID != predecessorDeploymentID && containerUUID != 0 && machineUUID != 0;
+  }
+
+  bool operator==(const ProdigyStatefulInPlaceUpdateOperation& other) const
+  {
+    return successorDeploymentID == other.successorDeploymentID && predecessorDeploymentID == other.predecessorDeploymentID &&
+        containerUUID == other.containerUUID && machineUUID == other.machineUUID && issuedAtMs == other.issuedAtMs;
+  }
+
+  bool operator!=(const ProdigyStatefulInPlaceUpdateOperation& other) const
+  {
+    return (*this == other) == false;
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyStatefulInPlaceUpdateOperation& operation)
+{
+  serializer.value8b(operation.successorDeploymentID);
+  serializer.value8b(operation.predecessorDeploymentID);
+  serializer.value16b(operation.containerUUID);
+  serializer.value16b(operation.machineUUID);
+  serializer.value8b(operation.issuedAtMs);
+}
+
+// Canonical order is strictly increasing container UUID: one update per member.
+static inline bool prodigyStatefulInPlaceUpdateOperationsValid(const Vector<ProdigyStatefulInPlaceUpdateOperation>& operations)
+{
+  for (uint32_t index = 0; index < operations.size(); ++index)
+  {
+    if (operations[index].valid() == false ||
+        (index > 0 && operations[index - 1].containerUUID >= operations[index].containerUUID))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+static inline void prodigyUpsertStatefulInPlaceUpdateOperation(Vector<ProdigyStatefulInPlaceUpdateOperation>& operations,
+                                                                const ProdigyStatefulInPlaceUpdateOperation& operation)
+{
+  uint32_t index = 0;
+  while (index < operations.size() && operations[index].containerUUID < operation.containerUUID) ++index;
+  if (index < operations.size() && operations[index].containerUUID == operation.containerUUID)
+  {
+    operations[index] = operation;
+    return;
+  }
+  operations.insert(operations.begin() + index, operation);
+}
+
+static inline bool prodigyEraseStatefulInPlaceUpdateOperation(Vector<ProdigyStatefulInPlaceUpdateOperation>& operations, uint128_t containerUUID)
+{
+  for (uint32_t index = 0; index < operations.size(); ++index)
+  {
+    if (operations[index].containerUUID == containerUUID)
+    {
+      operations.erase(operations.begin() + index);
+      return true;
+    }
+  }
+  return false;
+}
+
 class StatelessDeploymentPlan {
 public:
 
@@ -5436,6 +5519,9 @@ public:
   }
 
   Vector<ContainerRuntime> containerRuntimes;
+  // Why a pending rollout is not taking its next step, naming what it waits
+  // for; empty when it is not held.
+  String rolloutHold;
 
   void stringify(String& string, uint8_t nTabs) const
   {
@@ -5536,6 +5622,11 @@ public:
           nTlsIdentityPending);
     }
 
+    if (rolloutHold.size() > 0)
+    {
+      string.snprintf_tab_add<"rolloutHold: {}\n"_ctv>(nTabs, rolloutHold);
+    }
+
     for (const FailureReport& report : failureReports)
     {
       report.stringify(string, nTabs);
@@ -5586,6 +5677,7 @@ static void serialize(S&& serializer, DeploymentStatusReport& report)
   serializer.object(report.failureReports);
   serializer.object(report.lastScalerStates);
   serializer.object(report.containerRuntimes);
+  serializer.text1b(report.rolloutHold, 4096);
 }
 
 class ApplicationStatusReport {
@@ -10199,6 +10291,8 @@ public:
   Vector<StatefulLocalTopologyHandoffAuthority> statefulLocalTopologyHandoffs;
   Vector<ProdigyLocalTopologySiblingReplayMarker> localTopologySiblingReplayMarkers;
   Vector<ProdigyDeferredStatefulScaleIntent> deferredStatefulScaleIntents;
+  // Version-31 tail: in-flight same-container updates, canonical by member.
+  Vector<ProdigyStatefulInPlaceUpdateOperation> statefulInPlaceUpdates;
   Vector<ProdigyMaterializedStatefulRecoveryOperation> materializedStatefulRecoveryOperations;
   Vector<ProdigyMaterializedStatefulRecoveryRetry> materializedStatefulRecoveryRetries;
   // Immutable proof sidecars for the retained-deployment mode of the existing
@@ -10312,6 +10406,7 @@ public:
 
     if (statefulLocalTopologyHandoffs != other.statefulLocalTopologyHandoffs) return false;
     if (localTopologySiblingReplayMarkers != other.localTopologySiblingReplayMarkers) return false;
+    if (statefulInPlaceUpdates != other.statefulInPlaceUpdates) return false;
     for (uint32_t index = 0; index < statefulServingAuthorities.size(); ++index)
     {
       if (statefulServingAuthorities[index] != other.statefulServingAuthorities[index]) return false;
@@ -11439,8 +11534,14 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // retired slots must be the canonical empty container (one zero count
   // byte), otherwise decoding fails closed and names the retired feature.
   // A pre-v30 binary cannot read v30 and fails closed.
-  constexpr uint64_t explicitVersion = 30;
+  //
+  // Version 31 is v30 plus one tail: the in-flight same-container stateful
+  // updates. It is written only while one is in flight, which a Brain admits
+  // only once every connected Neuron runs this Prodigy, so every other record
+  // stays v30.
+  constexpr uint64_t explicitVersion = 31;
   constexpr uint64_t singleClusterVersion = 30;
+  constexpr uint64_t statefulInPlaceUpdateVersion = 31;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -11473,6 +11574,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasLocalTopologySiblingReplayMarkers = false;
   bool hasWorkerBundleTransition = false;
   bool hasWorkerBundleCommitProof = false;
+  bool hasStatefulInPlaceUpdates = false;
 
   // Slot presence for every explicit version >= 8 (and the reader's view of
   // every explicit version). Retired multi-cluster slots exist only before v30.
@@ -11507,6 +11609,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     hasLocalTopologySiblingReplayMarkers = layoutVersion >= 27;
     hasWorkerBundleTransition = layoutVersion >= 28;
     hasWorkerBundleCommitProof = layoutVersion >= 29;
+    hasStatefulInPlaceUpdates = layoutVersion >= statefulInPlaceUpdateVersion;
   };
 
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
@@ -11542,6 +11645,11 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
     {
       version = legacyWriteVersion;
+      applyVersionLayout(version);
+    }
+    else if (!state.statefulInPlaceUpdates.empty())
+    {
+      version = statefulInPlaceUpdateVersion;
       applyVersionLayout(version);
     }
     else if (needsVersionEightTail)
@@ -11875,6 +11983,22 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         return;
       }
     }
+  }
+  if (hasStatefulInPlaceUpdates)
+  {
+    serializer.container(state.statefulInPlaceUpdates, 65536);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    {
+      if (!prodigyStatefulInPlaceUpdateOperationsValid(state.statefulInPlaceUpdates))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+    }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    state.statefulInPlaceUpdates.clear();
   }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {

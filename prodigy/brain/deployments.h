@@ -1296,7 +1296,8 @@ enum class DeploymentTimeoutFlags : uint64_t {
   canariesMinimumLifetime,
   autoscale,
   shardGroupReady,
-  statefulTopologyRollbackWindow
+  statefulTopologyRollbackWindow,
+  inPlaceUpdateOutcomeDeadline
 };
 
 enum class LifecycleOp {
@@ -7918,6 +7919,13 @@ public:
       return;
     }
 
+    // Resolve an in-place update a former master left in flight before any
+    // work is planned or resumed.
+    if (reconcileRecoveredInPlaceUpdates() == false)
+    {
+      return;
+    }
+
     if (toSchedule.size() > 0)
     {
 #if PRODIGY_DEBUG
@@ -8311,7 +8319,11 @@ public:
 
   void scheduleStatefulUpdateInPlace(ContainerView *member, bool reservationHeld = false)
   {
-    toSchedule.push_back(planStatefulUpdateInPlace(member, reservationHeld));
+    DeploymentWork *work = planStatefulUpdateInPlace(member, reservationHeld);
+    // An update a former master left in flight is resolved before any other
+    // member goes down.
+    if (member != nullptr && member->uuid == inPlaceRecoveredFirstMember) toSchedule.insert(toSchedule.begin(), work);
+    else toSchedule.push_back(work);
   }
 
   void scheduleStatefulReplaceOnMachine(ContainerView *oldContainer, Vector<uint32_t> assignedGPUMemoryMBs = {}, Vector<AssignedGPUDevice> assignedGPUDevices = {})
@@ -9518,11 +9530,9 @@ public:
   // from the predecessor keeps everything needed to return it there until
   // its Neuron reports the outcome.  Members updated in place stay listed so
   // the next member waits for them to be healthy and runtime-ready.
-  struct InPlaceAdoption {
-    uint64_t predecessorDeploymentID = 0;
-    ApplicationConfig predecessorConfig;
-    bool predecessorMaster = false;
-    bool runtimeReady = false;
+  // The fields of one view that belong to the process serving in it: the
+  // predecessor's until the Neuron stops that process, the successor's after.
+  struct InPlaceServingSide {
     int32_t remainingSubscriberCapacity = 0;
     bytell_hash_map<uint64_t, Subscription> subscriptions;
     bytell_hash_map<uint64_t, Advertisement> advertisements;
@@ -9532,12 +9542,72 @@ public:
     StatefulTopology explicitStatefulTopology;
     bool hasCredentialBundle = false;
     CredentialBundle credentialBundle;
+    uint16_t runtimeLogicalCores = 0;
+    uint32_t runtimeMemoryMB = 0;
+    uint32_t runtimeStorageMB = 0;
+
+    void capture(const ContainerView *container)
+    {
+      remainingSubscriberCapacity = container->remainingSubscriberCapacity;
+      subscriptions = container->subscriptions;
+      advertisements = container->advertisements;
+      advertisingOnPorts = container->advertisingOnPorts;
+      wormholes = container->wormholes;
+      networkAccess = container->networkAccess;
+      explicitStatefulTopology = container->explicitStatefulTopology;
+      hasCredentialBundle = container->hasCredentialBundle;
+      credentialBundle = container->credentialBundle;
+      runtimeLogicalCores = container->runtime_nLogicalCores;
+      runtimeMemoryMB = container->runtime_memoryMB;
+      runtimeStorageMB = container->runtime_storageMB;
+    }
+
+    void apply(ContainerView *container) const
+    {
+      container->remainingSubscriberCapacity = remainingSubscriberCapacity;
+      container->subscriptions = subscriptions;
+      container->advertisements = advertisements;
+      container->advertisingOnPorts = advertisingOnPorts;
+      container->wormholes = wormholes;
+      container->networkAccess = networkAccess;
+      container->explicitStatefulTopology = explicitStatefulTopology;
+      container->hasCredentialBundle = hasCredentialBundle;
+      container->credentialBundle = credentialBundle;
+      container->runtime_nLogicalCores = runtimeLogicalCores;
+      container->runtime_memoryMB = runtimeMemoryMB;
+      container->runtime_storageMB = runtimeStorageMB;
+    }
+  };
+  struct InPlaceAdoption {
+    uint64_t predecessorDeploymentID = 0;
+    ApplicationConfig predecessorConfig;
+    bool predecessorMaster = false;
+    bool runtimeReady = false;
+    InPlaceServingSide predecessor;
+    InPlaceServingSide successor;
+    // The Neuron reported `stopping`: the successor's services are declared
+    // on the view and the predecessor's have left the mesh.
+    bool servicesSwapped = false;
+    // The exact command, kept to ask the Neuron again after a lost outcome.
+    String bootstrap;
+    int64_t lastIssuedAtMs = 0;
+    uint32_t reissues = 0;
   };
   bytell_hash_map<uint128_t, InPlaceAdoption> inPlaceAdoptions;
   bytell_hash_set<uint128_t> inPlaceUpdatedMembers;
   // Set while the executor itself queues an update, so an immediate refusal
   // does not resume the executor from inside its own step.
   bool inPlaceUpdateQueueing = false;
+  // A Brain that took over mid-rollout resumes an interrupted same-container
+  // update with that member before any other.
+  uint128_t inPlaceRecoveredFirstMember = 0;
+  // Why the rollout is waiting rather than taking the next member down;
+  // empty when it is not held.  Reported, never persisted.
+  String inPlaceRolloutHold;
+  bool inPlaceRolloutHeldForNeuronVersions = false;
+  // Bounds every wait for a Neuron outcome; see inPlaceUpdateOutcomeDeadlineExpired.
+  TimeoutPacket inPlaceUpdateOutcomeTimer;
+  static inline int64_t inPlaceUpdateOutcomeDeadlineOverrideMs = 0;
   // This is transient dispatch state reconstructed from Brain's durable retry
   // record.  It is consumed by exactly one construct and never serialized in
   // a DeploymentPlan.
@@ -9732,6 +9802,11 @@ public:
       case DeploymentTimeoutFlags::statefulTopologyRollbackWindow:
         {
           statefulWorkerTopologyUpgradeRollbackWindowExpired();
+          break;
+        }
+      case DeploymentTimeoutFlags::inPlaceUpdateOutcomeDeadline:
+        {
+          inPlaceUpdateOutcomeDeadlineExpired();
           break;
         }
     }
@@ -10492,6 +10567,7 @@ public:
     inPlaceAdoptions.erase(container->uuid);
     inPlaceUpdatedMembers.erase(container->uuid);
     container->inPlaceUpdateReceiptPending = false;
+    clearPersistedInPlaceUpdate(container->uuid);
     RoutableResourceLeaseOwner owner = {};
     owner.applicationID = container->applicationID;
     owner.deploymentID = container->deploymentID;
@@ -11127,6 +11203,10 @@ public:
       last = work.lifecycle;
 
       Machine *machine = work.machine;
+      // A same-container update declares the successor's services without
+      // touching the mesh: the member keeps serving its predecessor services
+      // until its process really stops.
+      bool deferServiceActivation = false;
 
       auto setupContainerServices = [&](ContainerView *container) -> void {
         auto setupAdvertisement = [&](uint64_t service, ContainerState startAt, ContainerState stopAt, uint16_t port = 0, ServiceUserCapacity userCapacity = {}) -> void {
@@ -11140,7 +11220,7 @@ public:
           container->advertisements.emplace(service, advertisement);
           container->advertisingOnPorts.insert(port);
 
-          if (startAt == ContainerState::scheduled)
+          if (startAt == ContainerState::scheduled && deferServiceActivation == false)
           {
             thisBrain->mesh->advertise(service, container, port, false);
           }
@@ -11149,7 +11229,7 @@ public:
         auto setupSubscription = [&](uint64_t service, ContainerState startAt, ContainerState stopAt, SubscriptionNature nature) -> void {
           container->subscriptions.emplace(service, Subscription(service, startAt, stopAt, nature));
 
-          if (startAt == ContainerState::scheduled)
+          if (startAt == ContainerState::scheduled && deferServiceActivation == false)
           {
             thisBrain->mesh->subscribe(service, container, nature, false);
           }
@@ -11242,7 +11322,14 @@ public:
                 break;
               }
 
-              container->state = ContainerState::scheduled;
+              // Declare the successor's services on the view without touching
+              // the mesh and build the command from them.  The predecessor's
+              // services go back on the view at once: its process keeps
+              // serving them until the Neuron reports that it is stopping.
+              InPlaceAdoption& adoption = inPlaceAdoptions.find(container->uuid)->second;
+              container->subscriptions.clear();
+              container->advertisements.clear();
+              container->advertisingOnPorts.clear();
               container->remainingSubscriberCapacity = plan.minimumSubscriberCapacity;
               container->wormholes = plan.wormholes;
               container->networkAccess = plan.networkAccess;
@@ -11252,7 +11339,9 @@ public:
                 prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, 0, plan.config);
                 container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
               }
+              deferServiceActivation = true;
               setupContainerServices(container);
+              deferServiceActivation = false;
 
               ApplicationConfig containerConfig = resourceConfigForContainer(container);
               container->runtime_nLogicalCores = uint16_t(applicationSharedCPUCoreHint(containerConfig));
@@ -11269,6 +11358,8 @@ public:
               container->credentialBundle = containerPlan.credentialBundle;
               container->hasPendingCredentialBundle = false;
               container->pendingCredentialBundle = {};
+              adoption.successor.capture(container);
+              adoption.predecessor.apply(container);
 
               NeuronContainerBootstrap bootstrap;
               bootstrap.plan = std::move(containerPlan);
@@ -11721,6 +11812,17 @@ public:
             nSuspended -= 1;
             routineStatefulReadyWaiter = 0;
           }
+          // No member goes down for a same-container update while any
+          // connected Neuron runs an older Prodigy than this Brain.  The
+          // rollout stays pending, reported, and resumes when the last one
+          // registers at the current version.
+          while (work->lifecycle == LifecycleOp::updateInPlace && state != DeploymentState::failed &&
+                 routineStatefulSuccessorFailed == false && holdInPlaceRolloutForNeuronVersions())
+          {
+            nSuspended += 1;
+            co_await coro->suspend();
+            nSuspended -= 1;
+          }
           routineRefusal = routineStatefulVersionChangeRefusal(
               (work->lifecycle == LifecycleOp::updateInPlace || work->lifecycle == LifecycleOp::replaceOnMachine)
                   ? work->oldContainer : nullptr);
@@ -11948,6 +12050,9 @@ public:
     for (const ContainerView *container : previous->containers)
     {
       if (container == nullptr || container == replacing || routineStatefulMemberRetiring(container)) continue;
+      // The member whose update a former master left in flight is the one
+      // already down; it is updated first.
+      if (inPlaceRecoveredFirstMember != 0 && container->uuid == inPlaceRecoveredFirstMember) continue;
       if (container->state != ContainerState::healthy)
       {
         reason.snprintf<"stateful version change refused: predecessor member {itoa} is in state {itoa}, not healthy; replacing another member would take more than one member down"_ctv>(
@@ -12052,10 +12157,19 @@ public:
   // A member keeps its container only when nothing the container owns would
   // change.  Whitehole bindings and GPU devices stay with the container, and
   // the Neuron refuses any change of identity, ownership or isolation mode.
+  // A healthy member, or the one whose update a former master left in
+  // flight: its Neuron may have stopped the old process already.
+  bool inPlaceMemberStateEligible(const ContainerView *container) const
+  {
+    return container->state == ContainerState::healthy ||
+        (container->uuid == inPlaceRecoveredFirstMember && inPlaceRecoveredFirstMember != 0 &&
+         container->state == ContainerState::scheduled);
+  }
+
   bool statefulMemberCanUpdateInPlace(const ContainerView *container) const
   {
     if (previous == nullptr || container == nullptr || container->machine == nullptr ||
-        container->state != ContainerState::healthy || container->fragment == 0 || container->isStateful == false)
+        inPlaceMemberStateEligible(container) == false || container->fragment == 0 || container->isStateful == false)
     {
       return false;
     }
@@ -12086,15 +12200,15 @@ public:
 
   // Moves a live predecessor member into this deployment for a same-container
   // update.  UUID, fragment, mesh address, machine and storage stay as they
-  // are; the member's services are withdrawn so the successor plan's services
-  // can be declared for the same container.
+  // are.  The member keeps serving its predecessor services: the mesh is not
+  // touched until its Neuron reports that the process is stopping.
   bool adoptPredecessorMemberForInPlaceUpdate(ContainerView *container, StatefulWork& work)
   {
     ApplicationDeployment *source = previous;
     if (thisBrain == nullptr || source == nullptr || container == nullptr || container->machine == nullptr ||
         source->containers.contains(container) == false ||
         container->deploymentID != source->plan.config.deploymentID() ||
-        container->state != ContainerState::healthy || container->isStateful == false ||
+        inPlaceMemberStateEligible(container) == false || container->isStateful == false ||
         inPlaceAdoptions.contains(container->uuid))
     {
       return false;
@@ -12108,19 +12222,11 @@ public:
     auto master = source->masterForShardGroup.find(shardGroup);
     record.predecessorMaster = master != source->masterForShardGroup.end() && master->second == container;
     record.runtimeReady = container->runtimeReady;
-    record.remainingSubscriberCapacity = container->remainingSubscriberCapacity;
-    record.subscriptions = container->subscriptions;
-    record.advertisements = container->advertisements;
-    record.advertisingOnPorts = container->advertisingOnPorts;
-    record.wormholes = container->wormholes;
-    record.networkAccess = container->networkAccess;
-    record.explicitStatefulTopology = container->explicitStatefulTopology;
-    record.hasCredentialBundle = container->hasCredentialBundle;
-    record.credentialBundle = container->credentialBundle;
+    record.predecessor.capture(container);
 
     // Leave the predecessor without retiring anything: its health count and
     // reservation end here, and its client role is not passed to a sibling.
-    switch (container->lifetime)
+    if (container->state == ContainerState::healthy) switch (container->lifetime)
     {
       case ApplicationLifetime::canary:
       {
@@ -12150,18 +12256,6 @@ public:
     }
     prodigyCreditMachineScalarResources(machine, record.predecessorConfig, 1);
 
-    // The process is about to stop: withdraw its pairings now.  The
-    // successor plan's services are declared on the same view by the caller.
-    if (thisBrain->mesh != nullptr)
-    {
-      thisBrain->mesh->stopAllSubscriptions(container);
-      thisBrain->mesh->stopAllAdvertisments(container);
-    }
-    container->subscriptions.clear();
-    container->advertisements.clear();
-    container->advertisingOnPorts.clear();
-    container->runtimeReady = false;
-
     machine->removeContainerIndexEntry(record.predecessorDeploymentID, container);
     container->deploymentID = plan.config.deploymentID();
     machine->upsertContainerIndexEntry(container->deploymentID, container);
@@ -12173,7 +12267,48 @@ public:
     container->inPlaceUpdateReceiptPending = true;
     inPlaceUpdatedMembers.insert(container->uuid);
     inPlaceAdoptions.insert_or_assign(container->uuid, std::move(record));
+    if (inPlaceRecoveredFirstMember == container->uuid) inPlaceRecoveredFirstMember = 0;
     return true;
+  }
+
+  // The Neuron is stopping the old process: withdraw its services now and
+  // declare the successor's on the same view, as for a launch.
+  void applyInPlaceSuccessorServices(ContainerView *container, InPlaceAdoption& adoption)
+  {
+    if (adoption.servicesSwapped) return;
+    adoption.servicesSwapped = true;
+    if (thisBrain != nullptr && thisBrain->mesh != nullptr)
+    {
+      thisBrain->mesh->stopAllSubscriptions(container);
+      thisBrain->mesh->stopAllAdvertisments(container);
+    }
+    adoption.successor.apply(container);
+    container->state = ContainerState::scheduled;
+    container->runtimeReady = false;
+    container->reconcileMeshAgainstState(false);
+  }
+
+  // The durable record of an in-flight same-container update, replicated with
+  // the master authority so a Brain that takes over resolves it first.
+  void recordPersistedInPlaceUpdate(ContainerView *container, const InPlaceAdoption& adoption)
+  {
+    if (thisBrain == nullptr || container == nullptr || container->machine == nullptr) return;
+    ProdigyStatefulInPlaceUpdateOperation operation = {};
+    operation.successorDeploymentID = plan.config.deploymentID();
+    operation.predecessorDeploymentID = adoption.predecessorDeploymentID;
+    operation.containerUUID = container->uuid;
+    operation.machineUUID = container->machine->uuid;
+    operation.issuedAtMs = Time::now<TimeResolution::ms>();
+    prodigyUpsertStatefulInPlaceUpdateOperation(thisBrain->statefulInPlaceUpdateRuntimeState, operation);
+  }
+
+  void clearPersistedInPlaceUpdate(uint128_t uuid)
+  {
+    if (thisBrain == nullptr) return;
+    if (prodigyEraseStatefulInPlaceUpdateOperation(thisBrain->statefulInPlaceUpdateRuntimeState, uuid))
+    {
+      thisBrain->commitStatefulInPlaceUpdateRuntimeStateAsync({});
+    }
   }
 
   // Returns a member whose binary was not replaced to its predecessor, in the
@@ -12194,6 +12329,7 @@ public:
     inPlaceUpdatedMembers.erase(container->uuid);
     container->inPlaceUpdateReceiptPending = false;
     waitingOnContainers.erase(container);
+    clearPersistedInPlaceUpdate(container->uuid);
 
     ApplicationDeployment *source = previous;
     Machine *machine = container->machine;
@@ -12219,20 +12355,12 @@ public:
     if (nDeployedBase > 0) nDeployedBase -= 1;
     prodigyDebitMachineScalarResources(machine, record.predecessorConfig, 1);
 
-    if (thisBrain != nullptr && thisBrain->mesh != nullptr)
+    if (record.servicesSwapped && thisBrain != nullptr && thisBrain->mesh != nullptr)
     {
       thisBrain->mesh->stopAllSubscriptions(container);
       thisBrain->mesh->stopAllAdvertisments(container);
     }
-    container->subscriptions = std::move(record.subscriptions);
-    container->advertisements = std::move(record.advertisements);
-    container->advertisingOnPorts = std::move(record.advertisingOnPorts);
-    container->wormholes = std::move(record.wormholes);
-    container->networkAccess = record.networkAccess;
-    container->explicitStatefulTopology = record.explicitStatefulTopology;
-    container->hasCredentialBundle = record.hasCredentialBundle;
-    container->credentialBundle = std::move(record.credentialBundle);
-    container->remainingSubscriberCapacity = record.remainingSubscriberCapacity;
+    record.predecessor.apply(container);
 
     machine->removeContainerIndexEntry(container->deploymentID, container);
     container->deploymentID = record.predecessorDeploymentID;
@@ -12264,6 +12392,22 @@ public:
       source->masterForShardGroup.insert_or_assign(shardGroup, container);
     }
 
+    if (record.servicesSwapped == false)
+    {
+      // The old process never stopped and never left the mesh: it serves
+      // exactly as before, so only its health count returns.
+      if (container->state == ContainerState::healthy)
+      {
+        switch (container->lifetime)
+        {
+          case ApplicationLifetime::canary: source->nHealthyCanary += 1; break;
+          case ApplicationLifetime::base: source->nHealthyBase += 1; break;
+          case ApplicationLifetime::surge: source->nHealthySurge += 1; break;
+        }
+      }
+      return true;
+    }
+
     // Re-declare the predecessor's services at their standing state.  A
     // member that never stopped is healthy again at once; a restarted old
     // binary is re-admitted by its own health report.
@@ -12278,6 +12422,18 @@ public:
     return true;
   }
 
+  // Stop the rollout before another member goes down.
+  void haltInPlaceRollout(ContainerView *container, const String& reason)
+  {
+    routineStatefulSuccessorFailed = true;
+    failRoutineStatefulVersionChange(reason);
+    if (container != nullptr) waitingOnContainers.erase(container);
+    if (inPlaceUpdateQueueing == false && waitingOnContainers.empty() && schedulingStack.execution)
+    {
+      consumeSchedulingExecution();
+    }
+  }
+
   // The Neuron's exact outcome for a same-container update.  Every outcome
   // other than `applied` stops the rollout before another member goes down.
   void containerInPlaceUpdateReceipt(ContainerView *container, ContainerInPlaceUpdateResult result, const String& report)
@@ -12287,13 +12443,23 @@ public:
     {
       return;
     }
+    auto adoption = inPlaceAdoptions.find(container->uuid);
+
+    if (result == ContainerInPlaceUpdateResult::stopping)
+    {
+      if (adoption != inPlaceAdoptions.end()) applyInPlaceSuccessorServices(container, adoption->second);
+      return;
+    }
 
     if (result == ContainerInPlaceUpdateResult::applied)
     {
       // The new binary runs in the same container.  Its own health and
       // readiness reports follow this receipt on the same control stream.
+      // A lost `stopping` notice is completed here.
+      if (adoption != inPlaceAdoptions.end()) applyInPlaceSuccessorServices(container, adoption->second);
       container->inPlaceUpdateReceiptPending = false;
       inPlaceAdoptions.erase(container->uuid);
+      clearPersistedInPlaceUpdate(container->uuid);
       return;
     }
 
@@ -12303,8 +12469,10 @@ public:
     {
       // Neither binary runs.  The member stays in this deployment with its
       // storage retained; the Neuron's terminal failure report retires it.
+      if (adoption != inPlaceAdoptions.end()) applyInPlaceSuccessorServices(container, adoption->second);
       container->inPlaceUpdateReceiptPending = false;
       inPlaceAdoptions.erase(uuid);
+      clearPersistedInPlaceUpdate(uuid);
       reason.snprintf<"stateful in-place update failed: member {itoa} could not run its new or previous binary; its storage is retained: {}"_ctv>(
           uint64_t(uuid), report);
     }
@@ -12328,21 +12496,20 @@ public:
       }
     }
 
-    routineStatefulSuccessorFailed = true;
-    failRoutineStatefulVersionChange(reason);
-    waitingOnContainers.erase(container);
-    if (inPlaceUpdateQueueing == false && waitingOnContainers.empty() && schedulingStack.execution)
-    {
-      consumeSchedulingExecution();
-    }
+    haltInPlaceRollout(container, reason);
   }
 
-  // Persist the adopted member before its Neuron can act on it, as a
-  // constructive launch persists its new view first.
+  // Persist the adopted member and its in-flight update before its Neuron can
+  // act on it, as a constructive launch persists its new view first.
   void queueContainerInPlaceUpdate(ContainerView *container, String bootstrap)
   {
     BrainBase *brain = thisBrain;
     if (brain == nullptr || container == nullptr || container->machine == nullptr)
+    {
+      return;
+    }
+    auto adoption = inPlaceAdoptions.find(container->uuid);
+    if (adoption == inPlaceAdoptions.end())
     {
       return;
     }
@@ -12352,10 +12519,13 @@ public:
           "runtime state persistence is not admitting writes, so the member keeps its previous binary"_ctv);
       return;
     }
+    adoption->second.bootstrap = bootstrap;
+    adoption->second.lastIssuedAtMs = Time::now<TimeResolution::ms>();
+    recordPersistedInPlaceUpdate(container, adoption->second);
     const uint64_t deploymentID = plan.config.deploymentID();
     const uint128_t uuid = container->uuid;
     const std::weak_ptr<uint8_t> lifetime = brain->persistenceLifetime;
-    brain->persistLocalRuntimeStateAsync([brain, lifetime, deploymentID, uuid, bootstrap = std::move(bootstrap)](bool durable) mutable {
+    brain->commitStatefulInPlaceUpdateRuntimeStateAsync([brain, lifetime, deploymentID, uuid, bootstrap = std::move(bootstrap)](bool durable) mutable {
       if (lifetime.expired())
       {
         return;
@@ -12381,7 +12551,223 @@ public:
         return;
       }
       deployment->queueSend(member->machine, NeuronTopic::updateContainerInPlace, uuid, bootstrap);
+      deployment->armInPlaceUpdateOutcomeDeadline();
     });
+  }
+
+  // Ask the Neuron again for the outcome of the same command.  The Neuron
+  // answers from its own record (prodigy/container.inplace.update.h), so this
+  // never runs an update twice.
+  void reissueInPlaceUpdate(ContainerView *container)
+  {
+    if (container == nullptr || container->inPlaceUpdateReceiptPending == false || container->machine == nullptr)
+    {
+      return;
+    }
+    auto adoption = inPlaceAdoptions.find(container->uuid);
+    if (adoption == inPlaceAdoptions.end() || adoption->second.bootstrap.size() == 0)
+    {
+      return;
+    }
+    adoption->second.reissues += 1;
+    adoption->second.lastIssuedAtMs = Time::now<TimeResolution::ms>();
+    queueSend(container->machine, NeuronTopic::updateContainerInPlace, container->uuid, adoption->second.bootstrap);
+    armInPlaceUpdateOutcomeDeadline();
+  }
+
+  // A fresh inventory from the member's Neuron decides an outcome the Brain
+  // may have missed while the control stream was down.  Returns true when the
+  // ordinary inventory replay must leave this view untouched, because the
+  // Neuron still reports the predecessor's plan for a pending update.
+  bool reconcileInPlaceUpdateFromInventory(ContainerView *container, uint64_t reportedDeploymentID)
+  {
+    if (container == nullptr || container->inPlaceUpdateReceiptPending == false ||
+        containers.contains(container) == false)
+    {
+      return false;
+    }
+    if (reportedDeploymentID == plan.config.deploymentID())
+    {
+      containerInPlaceUpdateReceipt(container, ContainerInPlaceUpdateResult::applied,
+          "the Neuron's inventory reports the requested deployment"_ctv);
+      return false;
+    }
+    auto adoption = inPlaceAdoptions.find(container->uuid);
+    if (adoption != inPlaceAdoptions.end() && reportedDeploymentID == adoption->second.predecessorDeploymentID)
+    {
+      // Not applied yet: still running, already rolled back or refused, or
+      // never received.  The Neuron's answer to the same command says which.
+      reissueInPlaceUpdate(container);
+      return true;
+    }
+    return false;
+  }
+
+  int64_t inPlaceUpdateOutcomeDeadlineMs(void) const
+  {
+    if (inPlaceUpdateOutcomeDeadlineOverrideMs > 0) return inPlaceUpdateOutcomeDeadlineOverrideMs;
+    // Artifact download, verification and staging, the graceful stop and the
+    // start of the new binary.
+    return int64_t(15) * 60 * 1000 + int64_t(plan.config.sTilKillable) * 1000;
+  }
+
+  void armInPlaceUpdateOutcomeDeadline(void)
+  {
+    if (inPlaceUpdateOutcomeTimer.isLive() || Ring::getRingFD() <= 0)
+    {
+      return;
+    }
+    inPlaceUpdateOutcomeTimer.setTimeoutMs(uint64_t(inPlaceUpdateOutcomeDeadlineMs()));
+    inPlaceUpdateOutcomeTimer.dispatcher = this;
+    inPlaceUpdateOutcomeTimer.flags = uint64_t(DeploymentTimeoutFlags::inPlaceUpdateOutcomeDeadline);
+    Ring::queueTimeout(&inPlaceUpdateOutcomeTimer);
+  }
+
+  // No pending update waits forever: one overdue command is asked again, and
+  // a second deadline without any outcome halts the rollout.  The member then
+  // stays where it is; the Neuron's next inventory places it.
+  void inPlaceUpdateOutcomeDeadlineExpired(void)
+  {
+    if (thisBrain == nullptr)
+    {
+      return;
+    }
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    const int64_t deadlineMs = inPlaceUpdateOutcomeDeadlineMs();
+    Vector<ContainerView *> overdue = {};
+    bool stillPending = false;
+    for (auto& [uuid, adoption] : inPlaceAdoptions)
+    {
+      auto found = thisBrain->containers.find(uuid);
+      if (found == thisBrain->containers.end() || found->second == nullptr ||
+          found->second->inPlaceUpdateReceiptPending == false || adoption.bootstrap.size() == 0)
+      {
+        continue;
+      }
+      if (nowMs - adoption.lastIssuedAtMs >= deadlineMs) overdue.push_back(found->second);
+      else stillPending = true;
+    }
+    for (ContainerView *member : overdue)
+    {
+      auto adoption = inPlaceAdoptions.find(member->uuid);
+      if (adoption == inPlaceAdoptions.end()) continue;
+      if (adoption->second.reissues == 0)
+      {
+        reissueInPlaceUpdate(member);
+        stillPending = true;
+        continue;
+      }
+      inPlaceAdoptions.erase(adoption);
+      member->inPlaceUpdateReceiptPending = false;
+      clearPersistedInPlaceUpdate(member->uuid);
+      String reason = {};
+      reason.snprintf<"stateful in-place update of member {itoa} reported no outcome within {itoa} ms after being asked again"_ctv>(
+          uint64_t(member->uuid), uint64_t(deadlineMs));
+      haltInPlaceRollout(member, reason);
+    }
+    if (stillPending) armInPlaceUpdateOutcomeDeadline();
+  }
+
+  // A Brain that took over mid-rollout has the replicated record of any
+  // in-flight update but not its in-memory adoption.  The fresh Neuron
+  // inventory says where the member is now: in this deployment means the
+  // update was applied; in the predecessor means it was not (yet), and that
+  // member is updated first so the Neuron can answer the same command; absent
+  // means the member was lost.  Returns false when the rollout halted.
+  bool reconcileRecoveredInPlaceUpdates(void)
+  {
+    if (thisBrain == nullptr)
+    {
+      return true;
+    }
+    Vector<ProdigyStatefulInPlaceUpdateOperation> mine = {};
+    for (const ProdigyStatefulInPlaceUpdateOperation& operation : thisBrain->statefulInPlaceUpdateRuntimeState)
+    {
+      if (operation.successorDeploymentID == plan.config.deploymentID() &&
+          inPlaceAdoptions.contains(operation.containerUUID) == false)
+      {
+        mine.push_back(operation);
+      }
+    }
+    for (const ProdigyStatefulInPlaceUpdateOperation& operation : mine)
+    {
+      auto found = thisBrain->containers.find(operation.containerUUID);
+      ContainerView *member = found == thisBrain->containers.end() ? nullptr : found->second;
+      if (member != nullptr && member->deploymentID == plan.config.deploymentID() && containers.contains(member))
+      {
+        // Applied: the next member waits until it is healthy and ready.
+        member->inPlaceUpdateReceiptPending = false;
+        inPlaceUpdatedMembers.insert(member->uuid);
+        clearPersistedInPlaceUpdate(member->uuid);
+        continue;
+      }
+      if (member != nullptr && previous != nullptr &&
+          member->deploymentID == operation.predecessorDeploymentID && previous->containers.contains(member))
+      {
+        inPlaceRecoveredFirstMember = member->uuid;
+        continue;
+      }
+      clearPersistedInPlaceUpdate(operation.containerUUID);
+      String reason = {};
+      reason.snprintf<"stateful in-place update halted: member {itoa} was not found where its interrupted update left it"_ctv>(
+          uint64_t(operation.containerUUID));
+      haltInPlaceRollout(member, reason);
+      return false;
+    }
+    return true;
+  }
+
+  // Version gate for same-container rollouts: none starts or continues while
+  // any connected Neuron runs an older Prodigy than this Brain.  The rollout
+  // stays pending and resumes when the last one is current.
+  bool holdInPlaceRolloutForNeuronVersions(void)
+  {
+    String reason = {};
+    if (thisBrain == nullptr)
+    {
+      return false;
+    }
+    if (thisBrain->neuronsBehindBinaryVersion(&reason) == false)
+    {
+      if (inPlaceRolloutHeldForNeuronVersions)
+      {
+        inPlaceRolloutHeldForNeuronVersions = false;
+        inPlaceRolloutHold.clear();
+        thisBrain->pushSpinApplicationProgressToMothership(this, "in-place rollout resumed: every connected Neuron is current"_ctv);
+      }
+      return false;
+    }
+    String hold = {};
+    hold.snprintf<"waiting for Neuron upgrades before updating members in place: {}"_ctv>(reason);
+    if (inPlaceRolloutHeldForNeuronVersions == false || inPlaceRolloutHold.equal(hold) == false)
+    {
+      inPlaceRolloutHold = hold;
+      inPlaceRolloutHeldForNeuronVersions = true;
+      basics_log("deployment %llu %s\n", (unsigned long long)plan.config.deploymentID(), hold.c_str());
+      thisBrain->pushSpinApplicationProgressToMothership(this, hold);
+    }
+    return true;
+  }
+
+  // Called when a Neuron registers: an executor held at the version gate
+  // re-checks it.  Only the gate sets the hold, so the executor is suspended
+  // there whenever the hold is set.
+  void resumeInPlaceRolloutHeldForNeuronVersions(void)
+  {
+    if (inPlaceRolloutHeldForNeuronVersions == false || schedulingStack.execution == nullptr ||
+        consumingSchedulingExecution || waitingOnContainers.empty() == false)
+    {
+      return;
+    }
+    if (state == DeploymentState::failed || thisBrain == nullptr || thisBrain->neuronsBehindBinaryVersion(nullptr) == false)
+    {
+      consumeSchedulingExecution();
+    }
+    else
+    {
+      // Still behind: refresh which Neurons the report names.
+      (void)holdInPlaceRolloutForNeuronVersions();
+    }
   }
 
   // The next in-place member waits until every member already updated in
@@ -14455,6 +14841,7 @@ public:
     report.nHealthyBase = nHealthyBase;
     report.nHealthySurge = nHealthySurge;
     report.nCrashes = nCrashes;
+    report.rolloutHold = inPlaceRolloutHold;
 
     if (failureReports.size() <= maxFailureReports)
     {
@@ -14743,4 +15130,25 @@ inline uint32_t BrainBase::expireFailedDeployments(int64_t nowMs)
     persistLocalRuntimeStateAsync();
   }
   return uint32_t(expiredDeploymentIDs.size());
+}
+
+inline void BrainBase::resumeInPlaceRolloutsHeldForNeuronVersions(void)
+{
+  Vector<uint64_t> held = {};
+  for (const auto& [deploymentID, deployment] : deployments)
+  {
+    if (deployment != nullptr && deployment->inPlaceRolloutHeldForNeuronVersions)
+    {
+      held.push_back(deploymentID);
+    }
+  }
+  // Resuming one rollout can change the deployment map; look each up again.
+  for (uint64_t deploymentID : held)
+  {
+    auto found = deployments.find(deploymentID);
+    if (found != deployments.end() && found->second != nullptr)
+    {
+      found->second->resumeInPlaceRolloutHeldForNeuronVersions();
+    }
+  }
 }

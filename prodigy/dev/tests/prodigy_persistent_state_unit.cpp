@@ -1362,6 +1362,59 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
     suite.expect(v30WorkerBundleRoundtrips,
                  "master_authority_runtime_state_v30_roundtrips_worker_bundle_transition_and_commit_proof");
   }
+  {
+    // v31 is v30 plus the in-flight same-container updates, written only
+    // while one is in flight; without one the record stays v30.
+    ProdigyMasterAuthorityRuntimeState inFlight = retainedRearmState;
+    ProdigyStatefulInPlaceUpdateOperation first = {};
+    first.successorDeploymentID = 0x3102;
+    first.predecessorDeploymentID = 0x3101;
+    first.containerUUID = 0x31A1;
+    first.machineUUID = 0x31B1;
+    first.issuedAtMs = 31'000;
+    ProdigyStatefulInPlaceUpdateOperation second = first;
+    second.containerUUID = 0x31A0;
+    second.machineUUID = 0x31B0;
+    prodigyUpsertStatefulInPlaceUpdateOperation(inFlight.statefulInPlaceUpdates, first);
+    prodigyUpsertStatefulInPlaceUpdateOperation(inFlight.statefulInPlaceUpdates, second);
+    first.issuedAtMs = 31'001;
+    prodigyUpsertStatefulInPlaceUpdateOperation(inFlight.statefulInPlaceUpdates, first);
+    suite.expect(inFlight.statefulInPlaceUpdates.size() == 2 &&
+                     inFlight.statefulInPlaceUpdates[0].containerUUID == 0x31A0 &&
+                     inFlight.statefulInPlaceUpdates[1].issuedAtMs == 31'001 &&
+                     prodigyStatefulInPlaceUpdateOperationsValid(inFlight.statefulInPlaceUpdates),
+                 "stateful_in_place_update_operations_stay_canonical_by_member");
+    String bytes = {};
+    BitseryEngine::serialize(bytes, inFlight);
+    ProdigyMasterAuthorityRuntimeState decoded = {};
+    suite.expect(encodedVersion(bytes) == 31 && BitseryEngine::deserializeSafe(bytes, decoded) && decoded == inFlight &&
+                     decoded != retainedRearmState,
+                 "master_authority_runtime_state_v31_roundtrips_in_flight_in_place_updates");
+    suite.expect(bytes.size() == retainedRearmBytes.size() + 1 + 2 * 56,
+                 "master_authority_runtime_state_v31_is_v30_plus_one_tail");
+    ProdigyMasterAuthorityRuntimeState cleared = decoded;
+    suite.expect(prodigyEraseStatefulInPlaceUpdateOperation(cleared.statefulInPlaceUpdates, 0x31A0) &&
+                     prodigyEraseStatefulInPlaceUpdateOperation(cleared.statefulInPlaceUpdates, 0x31A1) &&
+                     !prodigyEraseStatefulInPlaceUpdateOperation(cleared.statefulInPlaceUpdates, 0x31A1),
+                 "stateful_in_place_update_operations_erase_by_member");
+    String clearedBytes = {};
+    BitseryEngine::serialize(clearedBytes, cleared);
+    suite.expect(encodedVersion(clearedBytes) == 30 && clearedBytes.equals(retainedRearmBytes),
+                 "master_authority_runtime_state_returns_to_v30_when_no_update_is_in_flight");
+    // A duplicate member or an incomplete record fails closed.
+    ProdigyMasterAuthorityRuntimeState duplicate = inFlight;
+    duplicate.statefulInPlaceUpdates[1].containerUUID = duplicate.statefulInPlaceUpdates[0].containerUUID;
+    String duplicateBytes = {};
+    BitseryEngine::serialize(duplicateBytes, duplicate);
+    ProdigyMasterAuthorityRuntimeState rejected = {};
+    ProdigyMasterAuthorityRuntimeState incomplete = inFlight;
+    incomplete.statefulInPlaceUpdates[0].machineUUID = 0;
+    String incompleteBytes = {};
+    BitseryEngine::serialize(incompleteBytes, incomplete);
+    suite.expect(!BitseryEngine::deserializeSafe(duplicateBytes, rejected) &&
+                     !BitseryEngine::deserializeSafe(incompleteBytes, rejected),
+                 "master_authority_runtime_state_v31_rejects_duplicate_or_incomplete_in_place_updates");
+  }
   auto changedProof = retainedProof;
   changedProof.scope.retainedMembers[0].machineUUID = uint128_t(0x103);
   suite.expect(!prodigyRetainedStatefulRearmProofValid(changedProof),

@@ -4157,6 +4157,7 @@ public:
 
     masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations = statefulWorkerTopologyUpgradeRuntimeState;
     masterAuthorityRuntimeState.deferredStatefulScaleIntents = deferredStatefulScaleIntentRuntimeState;
+    masterAuthorityRuntimeState.statefulInPlaceUpdates = statefulInPlaceUpdateRuntimeState;
     masterAuthorityRuntimeState.routableResourceLeases = routableResourceLeaseRuntimeState;
     masterAuthorityRuntimeState.hasCompletedInitialMasterElection = hasCompletedInitialMasterElection;
     masterAuthorityRuntimeState.nextMintedClientTlsGeneration = nextMintedClientTlsGeneration;
@@ -4183,6 +4184,11 @@ public:
   void noteDeferredStatefulScaleIntentRuntimeStateChanged(void) override
   {
     noteMasterAuthorityRuntimeStateChanged();
+  }
+
+  void commitStatefulInPlaceUpdateRuntimeStateAsync(PersistenceCompletion completion) override
+  {
+    commitMasterAuthorityStateChangeAsync(std::move(completion));
   }
 
   void noteRoutableResourceLeaseRuntimeStateChanged(void) override
@@ -12639,6 +12645,7 @@ public:
     hasCompletedInitialMasterElection = masterAuthorityRuntimeState.hasCompletedInitialMasterElection;
     statefulWorkerTopologyUpgradeRuntimeState = masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations;
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
+    statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
     routableResourceLeaseRuntimeState = masterAuthorityRuntimeState.routableResourceLeases;
     appliedDNSRecordLeases.clear();
     if (masterAuthorityRuntimeState.nextPendingAddMachinesOperationID == 0)
@@ -13166,6 +13173,7 @@ public:
 
     statefulWorkerTopologyUpgradeRuntimeState = masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations;
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
+    statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
     routableResourceLeaseRuntimeState = masterAuthorityRuntimeState.routableResourceLeases;
     appliedDNSRecordLeases.clear();
     restoreMothershipTunnelProviderDesiredStateFromMasterAuthority();
@@ -40777,6 +40785,7 @@ public:
     }
     if (!masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations.empty() ||
         !masterAuthorityRuntimeState.deferredStatefulScaleIntents.empty() ||
+        !masterAuthorityRuntimeState.statefulInPlaceUpdates.empty() ||
         std::any_of(masterAuthorityRuntimeState.materializedStatefulRecoveryOperations.begin(),
                     masterAuthorityRuntimeState.materializedStatefulRecoveryOperations.end(),
                     [](const auto& operation) {
@@ -40931,6 +40940,7 @@ public:
     }
     if (!masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations.empty() ||
         !masterAuthorityRuntimeState.deferredStatefulScaleIntents.empty() ||
+        !masterAuthorityRuntimeState.statefulInPlaceUpdates.empty() ||
         std::any_of(masterAuthorityRuntimeState.materializedStatefulRecoveryOperations.begin(),
                     masterAuthorityRuntimeState.materializedStatefulRecoveryOperations.end(),
                     [](const auto& operation) {
@@ -54322,6 +54332,13 @@ public:
           uint8_t lifecycleVersion = 0;
           if (args < message->terminal()) Message::extractArg<ArgumentNature::fixed>(args, lifecycleVersion);
           neuron->transportCredentialLifecycleCapable = lifecycleVersion == 1 && neuron->transportPeerProjectionCapable;
+          uint8_t retiredCousinPurposeVersion = 0;
+          if (args < message->terminal()) Message::extractArg<ArgumentNature::fixed>(args, retiredCousinPurposeVersion);
+          uint64_t reportedBinaryVersion = 0;
+          if (args < message->terminal()) Message::extractArg<ArgumentNature::fixed>(args, reportedBinaryVersion);
+          neuron->reportedBinaryVersion = reportedBinaryVersion;
+          neuron->reportedBinaryVersionIOGeneration = neuron->ioGeneration;
+          resumeInPlaceRolloutsHeldForNeuronVersions();
           neuron->transportPeerProjectionIOGeneration = neuron->ioGeneration;
           neuron->transportPeerProjectionAuthorityEpoch = masterAuthorityEpoch;
           const auto *lifecycle = unfinishedTransportCredentialLifecycle(machine->uuid);
@@ -54728,6 +54745,21 @@ public:
             String acceptedPlan = {};
             BitseryEngine::serialize(acceptedPlan, plan);
             acceptedStateUploadPlans.push_back(std::move(acceptedPlan));
+            // A same-container update whose outcome was lost with the old
+            // stream: the successor's plan means applied; the predecessor's
+            // means not applied yet, so the member is left as it is and its
+            // Neuron is asked again for the outcome of the same command.
+            if (auto existing = containers.find(plan.uuid);
+                existing != containers.end() && existing->second != nullptr && existing->second->inPlaceUpdateReceiptPending)
+            {
+              ContainerView *member = existing->second;
+              auto owner = deployments.find(member->deploymentID);
+              if (owner != deployments.end() && owner->second != nullptr &&
+                  owner->second->reconcileInPlaceUpdateFromInventory(member, plan.config.deploymentID()))
+              {
+                continue;
+              }
+            }
             ContainerView *container = nullptr;
             if (auto existing = containers.find(plan.uuid); existing != containers.end())
             {

@@ -28,6 +28,7 @@
 #include <thread>
 #include <vector>
 #include <sys/stat.h>
+#include <sys/random.h>
 #include <unistd.h>
 
 #ifndef PRODIGY_PINGPONG_DEFAULT_PORT
@@ -1223,6 +1224,58 @@ private:
     return true;
   }
 
+  // One line a harness reads back through Mothership's containerLogs: the
+  // cgroup this process runs in, the identity of its /storage (a token the
+  // first process to see that storage wrote there, and the token file's
+  // inode) and when this process started.  A same-container update keeps the
+  // cgroup and storage and changes only the start time.
+  static void emitContainerIdentity(void)
+  {
+    struct stat storageRoot = {};
+    if (stat("/storage", &storageRoot) != 0)
+    {
+      return;
+    }
+    char token[33] = {};
+    int fd = open("/storage/.pingpong-identity", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+    {
+      uint8_t random[16] = {};
+      if (getrandom(random, sizeof(random), 0) != ssize_t(sizeof(random))) return;
+      for (uint32_t index = 0; index < sizeof(random); ++index) std::snprintf(token + 2 * index, 3, "%02x", random[index]);
+      fd = open("/storage/.pingpong-identity", O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+      if (fd < 0 || write(fd, token, 32) != 32 || fsync(fd) != 0)
+      {
+        if (fd >= 0) close(fd);
+        return;
+      }
+      (void)lseek(fd, 0, SEEK_SET);
+    }
+    ssize_t got = read(fd, token, 32);
+    struct stat tokenFile = {};
+    const bool statted = fstat(fd, &tokenFile) == 0;
+    close(fd);
+    if (got != 32 || statted == false) return;
+    token[32] = '\0';
+
+    char cgroup[512] = {};
+    if (FILE *file = std::fopen("/proc/self/cgroup", "re"))
+    {
+      if (std::fgets(cgroup, sizeof(cgroup), file) == nullptr) cgroup[0] = '\0';
+      std::fclose(file);
+    }
+    for (char *cursor = cgroup; *cursor; ++cursor)
+      if (*cursor == '\n' || *cursor == ' ') *cursor = '\0';
+
+    struct timespec boot = {};
+    clock_gettime(CLOCK_BOOTTIME, &boot);
+    std::fprintf(stderr, "pingpong-identity cgroup=%s storageDev=%llu storageToken=%s storageInode=%llu bootNs=%llu\n",
+                 cgroup[0] ? cgroup : "unknown", (unsigned long long)storageRoot.st_dev, token,
+                 (unsigned long long)tokenFile.st_ino,
+                 (unsigned long long)(uint64_t(boot.tv_sec) * 1'000'000'000ULL + uint64_t(boot.tv_nsec)));
+    std::fflush(stderr);
+  }
+
   bool applyStorageTarget(uint32_t storageMB)
   {
     const uint64_t bytes = uint64_t(storageMB) * 1024ULL * 1024ULL;
@@ -1540,6 +1593,7 @@ public:
       basics_log("storage-handoff-fixture failed before readiness\n");
       std::exit(EXIT_FAILURE);
     }
+    emitContainerIdentity();
 
     uint32_t sqeCount = 64;
     uint32_t cqeCount = 128;

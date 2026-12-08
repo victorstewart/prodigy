@@ -1043,10 +1043,11 @@ static void testContainerInPlaceUpdateWireAndSequencing(TestSuite& suite)
   for (uint32_t index = 0; index <= prodigyContainerInPlaceUpdateReportMaximumBytes; ++index) oversized.append("x"_ctv);
   suite.expect(toNeuron(7, bootstrap) && !toNeuron(0, bootstrap), "inplace_update_command_wire_names_one_container");
   suite.expect(toBrain(7, 9, uint8_t(ContainerInPlaceUpdateResult::applied), report) &&
-                   toBrain(7, 9, uint8_t(ContainerInPlaceUpdateResult::failed), report),
+                   toBrain(7, 9, uint8_t(ContainerInPlaceUpdateResult::failed), report) &&
+                   toBrain(7, 9, uint8_t(ContainerInPlaceUpdateResult::stopping), String()),
                "inplace_update_receipt_wire_is_exact");
   suite.expect(!toBrain(0, 9, 0, report) && !toBrain(7, 0, 0, report) &&
-                   !toBrain(7, 9, uint8_t(ContainerInPlaceUpdateResult::failed) + 1, report) &&
+                   !toBrain(7, 9, uint8_t(ContainerInPlaceUpdateResult::stopping) + 1, report) &&
                    !toBrain(7, 9, 0, oversized),
                "inplace_update_receipt_wire_rejects_unknown_identity_result_or_unbounded_report");
 
@@ -1131,11 +1132,65 @@ static void testContainerInPlaceUpdateWireAndSequencing(TestSuite& suite)
   }
 }
 
+// A repeated command is answered from the container's own record and never
+// runs an update twice; a crash between staging and exchange is resolved from
+// the journal against the deployment the plan expects.
+static void testContainerInPlaceUpdateIdempotenceAndCrashJournal(TestSuite& suite)
+{
+  using Disposition = ContainerInPlaceUpdateCommandDisposition;
+  suite.expect(prodigyContainerInPlaceUpdateCommandDisposition(1, true, 2, false, 2) == Disposition::awaitRunning &&
+                   prodigyContainerInPlaceUpdateCommandDisposition(1, true, 3, false, 2) == Disposition::refuseBusy,
+               "inplace_update_repeat_while_running_awaits_the_same_update");
+  suite.expect(prodigyContainerInPlaceUpdateCommandDisposition(1, false, 2, true, 2) == Disposition::repeatOutcome &&
+                   prodigyContainerInPlaceUpdateCommandDisposition(2, false, 2, true, 2) == Disposition::repeatOutcome,
+               "inplace_update_repeat_after_an_outcome_reports_the_recorded_outcome");
+  suite.expect(prodigyContainerInPlaceUpdateCommandDisposition(2, false, 0, false, 2) == Disposition::alreadyApplied,
+               "inplace_update_repeat_on_the_requested_deployment_is_already_applied");
+  suite.expect(prodigyContainerInPlaceUpdateCommandDisposition(1, false, 0, false, 2) == Disposition::start &&
+                   prodigyContainerInPlaceUpdateCommandDisposition(1, false, 2, true, 3) == Disposition::start,
+               "inplace_update_a_new_target_starts_an_update");
+  suite.expect(prodigyContainerInPlaceUpdateResultIsOutcome(ContainerInPlaceUpdateResult::stopping) == false &&
+                   prodigyContainerInPlaceUpdateResultIsOutcome(ContainerInPlaceUpdateResult::rolledBack),
+               "inplace_update_stopping_is_a_notice_not_an_outcome");
+
+  ContainerInPlaceArtifactJournal journal = {};
+  journal.liveDeploymentID = 11;
+  journal.stagedDeploymentID = 12;
+  journal.liveInode = 101;
+  journal.stagedInode = 202;
+  String encoded = {};
+  journal.encode(encoded);
+  ContainerInPlaceArtifactJournal decoded = {};
+  suite.expect(decoded.decode(encoded) && decoded.liveDeploymentID == 11 && decoded.stagedDeploymentID == 12 &&
+                   decoded.liveInode == 101 && decoded.stagedInode == 202,
+               "inplace_journal_round_trips");
+  String truncated = {};
+  truncated.assign(encoded.data(), encoded.size() - 1);
+  ContainerInPlaceArtifactJournal rejected = {};
+  suite.expect(!rejected.decode(truncated) && !rejected.decode("inplace-journal-v1 11 11 101 202\n"_ctv) &&
+                   !rejected.decode("inplace-journal-v2 11 12 101 202\n"_ctv) && !rejected.decode(String()),
+               "inplace_journal_rejects_torn_invalid_or_unknown_records");
+
+  using Resolution = ContainerInPlaceStagingResolution;
+  suite.expect(prodigyResolveContainerInPlaceStaging(nullptr, 101, 12, false) == Resolution::retireStaging,
+               "inplace_staging_without_a_journal_keeps_only_the_live_root");
+  suite.expect(prodigyResolveContainerInPlaceStaging(&journal, 101, 11, false) == Resolution::retireStaging &&
+                   prodigyResolveContainerInPlaceStaging(&journal, 202, 12, true) == Resolution::retireStaging,
+               "inplace_staging_is_retired_when_the_live_root_holds_the_expected_artifact");
+  suite.expect(prodigyResolveContainerInPlaceStaging(&journal, 101, 12, false) == Resolution::exchangeThenRetireStaging,
+               "inplace_staging_holding_the_expected_artifact_is_exchanged_in_when_nothing_runs");
+  suite.expect(prodigyResolveContainerInPlaceStaging(&journal, 101, 12, true) == Resolution::retireStagingMismatch &&
+                   prodigyResolveContainerInPlaceStaging(&journal, 303, 12, false) == Resolution::retireStagingMismatch &&
+                   prodigyResolveContainerInPlaceStaging(&journal, 101, 13, false) == Resolution::retireStagingMismatch,
+               "inplace_staging_never_swaps_under_a_running_process_or_an_unknown_root");
+}
+
 int main(void)
 {
   TestSuite suite;
   testWorkerBundleTransitionWire(suite);
   testContainerInPlaceUpdateWireAndSequencing(suite);
+  testContainerInPlaceUpdateIdempotenceAndCrashJournal(suite);
   testRetiredGlobalSingleWriterPlan(suite);
   testRetiredScalerBoundsKeepTheLayout(suite);
 

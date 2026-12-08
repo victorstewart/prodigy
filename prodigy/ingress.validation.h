@@ -919,9 +919,13 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         if (!extractFixed(cursor, terminal, lifecycleVersion) || lifecycleVersion != 1) return false;
         if (cursor == terminal) return true;
         uint8_t retiredCousinPurposeVersion = 0;
-        return extractFixed(cursor, terminal, retiredCousinPurposeVersion) &&
-            (retiredCousinPurposeVersion == 0 || retiredCousinPurposeVersion == 2 || retiredCousinPurposeVersion == 3) &&
-            cursor == terminal;
+        if (!extractFixed(cursor, terminal, retiredCousinPurposeVersion) ||
+            (retiredCousinPurposeVersion != 0 && retiredCousinPurposeVersion != 2 && retiredCousinPurposeVersion != 3))
+          return false;
+        if (cursor == terminal) return true;
+        // binaryVersion(8): the Neuron's ProdigyBinaryVersion.
+        uint64_t binaryVersion = 0;
+        return extractFixed(cursor, terminal, binaryVersion) && binaryVersion != 0 && cursor == terminal;
       }
     case NeuronTopic::transportCredentialPeersAck:
     case NeuronTopic::transportCredentialLifecycleAck:

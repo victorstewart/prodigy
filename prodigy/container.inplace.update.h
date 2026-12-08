@@ -26,24 +26,41 @@
 //         containerUUID(16) bootstrap{4} (NeuronContainerBootstrap, same uuid)
 //       Neuron -> Brain NeuronTopic::updateContainerInPlace
 //         containerUUID(16) deploymentID(8) result(1) report{4}
-// The receipt for the new process precedes any health or readiness report
-// from it on the same control stream.
+// `stopping` is a notice, not an outcome: the old process is about to stop,
+// so its services leave the mesh now and not earlier.  Every other result is
+// the update's single outcome.  The receipt for the new process precedes any
+// health or readiness report from it on the same control stream.
+//
+// The command is idempotent per (container, requested deployment).  A Brain
+// that lost the outcome (failover, reconnect) sends it again and the Neuron
+// answers from its own record: an update still running reports when it ends,
+// a finished one repeats its outcome, and a container that already runs the
+// requested deployment reports `applied`.  While an update runs the Neuron's
+// inventory keeps reporting the previous plan, so an inventory naming the
+// requested deployment always means the update was applied.
 
 #include <cstdint>
+#include <cstdio>
 #include <prodigy/types.h>
 
 enum class ContainerInPlaceUpdateResult : uint8_t {
   applied = 0,
   refused = 1,
   rolledBack = 2,
-  failed = 3
+  failed = 3,
+  stopping = 4
 };
 
 constexpr inline uint32_t prodigyContainerInPlaceUpdateReportMaximumBytes = 4096;
 
 static inline bool prodigyContainerInPlaceUpdateResultValid(uint8_t result)
 {
-  return result <= uint8_t(ContainerInPlaceUpdateResult::failed);
+  return result <= uint8_t(ContainerInPlaceUpdateResult::stopping);
+}
+
+static inline bool prodigyContainerInPlaceUpdateResultIsOutcome(ContainerInPlaceUpdateResult result)
+{
+  return result != ContainerInPlaceUpdateResult::stopping;
 }
 
 static inline const char *prodigyContainerInPlaceUpdateResultName(ContainerInPlaceUpdateResult result)
@@ -54,8 +71,108 @@ static inline const char *prodigyContainerInPlaceUpdateResultName(ContainerInPla
     case ContainerInPlaceUpdateResult::refused: return "refused";
     case ContainerInPlaceUpdateResult::rolledBack: return "rolledBack";
     case ContainerInPlaceUpdateResult::failed: return "failed";
+    case ContainerInPlaceUpdateResult::stopping: return "stopping";
   }
   return "unknown";
+}
+
+// The Neuron's answer to an update command for (container, requested
+// deployment), from its own record of that container.
+enum class ContainerInPlaceUpdateCommandDisposition : uint8_t {
+  start,            // never attempted: begin the update
+  awaitRunning,     // the same update is running: its outcome follows
+  repeatOutcome,    // already finished: repeat the recorded outcome
+  alreadyApplied,   // the container runs the requested deployment
+  refuseBusy        // a different update is running
+};
+
+static inline ContainerInPlaceUpdateCommandDisposition prodigyContainerInPlaceUpdateCommandDisposition(
+    uint64_t runningDeploymentID, bool updateInProgress, uint64_t recordedTargetDeploymentID, bool outcomeRecorded,
+    uint64_t requestedDeploymentID)
+{
+  if (updateInProgress)
+  {
+    return recordedTargetDeploymentID == requestedDeploymentID ? ContainerInPlaceUpdateCommandDisposition::awaitRunning
+                                                               : ContainerInPlaceUpdateCommandDisposition::refuseBusy;
+  }
+  if (outcomeRecorded && recordedTargetDeploymentID == requestedDeploymentID)
+    return ContainerInPlaceUpdateCommandDisposition::repeatOutcome;
+  if (runningDeploymentID == requestedDeploymentID) return ContainerInPlaceUpdateCommandDisposition::alreadyApplied;
+  return ContainerInPlaceUpdateCommandDisposition::start;
+}
+
+// Crash-safe record of the two artifact roots of one update, written beside
+// them (`/containers/{uuid}.inplace.journal`) once the staged artifact exists
+// and before anything is exchanged.  A directory keeps its inode across
+// rename, so after a crash the live root's inode says which artifact it holds
+// whether or not the exchange happened.
+class ContainerInPlaceArtifactJournal {
+public:
+  uint64_t liveDeploymentID = 0;   // the artifact at /containers/{uuid} when staged
+  uint64_t stagedDeploymentID = 0; // the artifact at /containers/{uuid}.inplace when staged
+  uint64_t liveInode = 0;
+  uint64_t stagedInode = 0;
+
+  bool valid(void) const
+  {
+    return liveDeploymentID != 0 && stagedDeploymentID != 0 && liveDeploymentID != stagedDeploymentID &&
+        liveInode != 0 && stagedInode != 0 && liveInode != stagedInode;
+  }
+
+  void encode(String& out) const
+  {
+    out.snprintf<"inplace-journal-v1 {itoa} {itoa} {itoa} {itoa}\n"_ctv>(
+        liveDeploymentID, stagedDeploymentID, liveInode, stagedInode);
+  }
+
+  bool decode(const String& text)
+  {
+    String copy = text;
+    unsigned long long values[4] = {};
+    char trailing = 0;
+    if (std::sscanf(copy.c_str(), "inplace-journal-v1 %llu %llu %llu %llu%c", &values[0], &values[1], &values[2],
+                    &values[3], &trailing) != 5 || trailing != '\n')
+    {
+      return false;
+    }
+    liveDeploymentID = values[0];
+    stagedDeploymentID = values[1];
+    liveInode = values[2];
+    stagedInode = values[3];
+    return valid();
+  }
+};
+
+enum class ContainerInPlaceStagingResolution : uint8_t {
+  retireStaging,             // the live root already holds the expected artifact
+  exchangeThenRetireStaging, // the staged root holds it and nothing runs: exchange first
+  retireStagingMismatch      // neither can be made to match safely; keep what is live
+};
+
+// Decide what a restarted Neuron does with a leftover staged root, given the
+// deployment the container's plan expects.  Without a journal the staged
+// root's content is unknown, so only the live root is kept.
+static inline ContainerInPlaceStagingResolution prodigyResolveContainerInPlaceStaging(
+    const ContainerInPlaceArtifactJournal *journal, uint64_t liveInodeNow, uint64_t expectedDeploymentID,
+    bool processRunning)
+{
+  if (journal == nullptr || journal->valid() == false) return ContainerInPlaceStagingResolution::retireStaging;
+  uint64_t liveNow = 0;
+  uint64_t stagedNow = 0;
+  if (liveInodeNow == journal->liveInode)
+  {
+    liveNow = journal->liveDeploymentID;
+    stagedNow = journal->stagedDeploymentID;
+  }
+  else if (liveInodeNow == journal->stagedInode)
+  {
+    liveNow = journal->stagedDeploymentID;
+    stagedNow = journal->liveDeploymentID;
+  }
+  if (liveNow != 0 && liveNow == expectedDeploymentID) return ContainerInPlaceStagingResolution::retireStaging;
+  if (stagedNow != 0 && stagedNow == expectedDeploymentID && processRunning == false)
+    return ContainerInPlaceStagingResolution::exchangeThenRetireStaging;
+  return ContainerInPlaceStagingResolution::retireStagingMismatch;
 }
 
 static inline bool prodigyGPUAssignmentsEqual(const Vector<AssignedGPUDevice>& lhs, const Vector<AssignedGPUDevice>& rhs)

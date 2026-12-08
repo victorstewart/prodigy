@@ -1526,6 +1526,17 @@ public:
   // receipt.  It resumes from the control-stream close of the stopped process.
   bool inPlaceUpdateInProgress = false;
   CoroutineStack *resumeAfterControlClose = nullptr;
+  // The Neuron's own record of the last update command it accepted for this
+  // container, so a repeated command is answered without acting twice.
+  uint64_t inPlaceTargetDeploymentID = 0;
+  bool inPlaceOutcomeRecorded = false;
+  uint8_t inPlaceOutcome = 0;
+  String inPlaceOutcomeReport;
+  // While an update runs, the inventory reports this plan: the requested
+  // deployment is reported only once the update has been applied.
+  ContainerPlan inPlaceInventoryPlan;
+  // The running update has stopped (or is stopping) the old process.
+  bool inPlaceStopNoticeSent = false;
   NetkitPair netdevs;
   pid_t pid = -1;
   int pidfd = -1;
@@ -15867,10 +15878,160 @@ public:
 #endif
   }
 
+  static String containerInPlaceJournalPath(uint128_t uuid)
+  {
+    String path = {};
+    String name = {};
+    name.assignItoa(uuid);
+    path.snprintf<"/containers/{}.inplace.journal"_ctv>(name);
+    return path;
+  }
+
+  static bool containerArtifactRootInode(const String& path, uint64_t& inode)
+  {
+    String copy = path;
+    struct stat status = {};
+    if (::lstat(copy.c_str(), &status) != 0 || S_ISDIR(status.st_mode) == false) return false;
+    inode = uint64_t(status.st_ino);
+    return true;
+  }
+
+  static void syncContainersDirectory(void)
+  {
+    int parent = open("/containers", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (parent >= 0)
+    {
+      (void)fsync(parent);
+      close(parent);
+    }
+  }
+
+  static bool writeContainerInPlaceJournal(uint128_t uuid, const ContainerInPlaceArtifactJournal& journal, String& failure)
+  {
+    if (journal.valid() == false)
+    {
+      failure.assign("in-place artifact journal is incomplete"_ctv);
+      return false;
+    }
+    String encoded = {};
+    journal.encode(encoded);
+    String path = containerInPlaceJournalPath(uuid);
+    String temporary = path;
+    temporary.append(".tmp"_ctv);
+    int fd = open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0)
+    {
+      failure.snprintf<"in-place artifact journal open failed errno={itoa}"_ctv>(uint64_t(errno));
+      return false;
+    }
+    const bool written = ::write(fd, encoded.data(), encoded.size()) == ssize_t(encoded.size()) && fsync(fd) == 0;
+    close(fd);
+    if (written == false || ::rename(temporary.c_str(), path.c_str()) != 0)
+    {
+      failure.snprintf<"in-place artifact journal write failed errno={itoa}"_ctv>(uint64_t(errno));
+      (void)::unlink(temporary.c_str());
+      return false;
+    }
+    syncContainersDirectory();
+    return true;
+  }
+
+  static bool readContainerInPlaceJournal(uint128_t uuid, ContainerInPlaceArtifactJournal& journal)
+  {
+    String text = {};
+    Filesystem::openReadAtClose(-1, containerInPlaceJournalPath(uuid), text);
+    return text.size() > 0 && journal.decode(text);
+  }
+
+  static void deleteContainerInPlaceJournal(uint128_t uuid)
+  {
+    String path = containerInPlaceJournalPath(uuid);
+    if (::unlink(path.c_str()) == 0) syncContainersDirectory();
+  }
+
+  // A Neuron that restarted during an in-place update may find its staged
+  // root beside the live one.  Keep the artifact the container's plan
+  // expects, exchanging it into place only when no process runs from the
+  // other one, and retire the stale root and journal.
+  static void resolveContainerInPlaceStaging(uint128_t uuid, uint64_t expectedDeploymentID, bool processRunning)
+  {
+    String livePath, stagingName, stagingPath;
+    containerInPlaceArtifactPaths(uuid, livePath, stagingName, stagingPath);
+    ContainerInPlaceArtifactJournal journal = {};
+    const bool haveJournal = readContainerInPlaceJournal(uuid, journal);
+    if (pathExists(stagingPath) == false)
+    {
+      if (haveJournal || pathExists(containerInPlaceJournalPath(uuid))) deleteContainerInPlaceJournal(uuid);
+      return;
+    }
+    uint64_t liveInode = 0;
+    (void)containerArtifactRootInode(livePath, liveInode);
+    ContainerInPlaceStagingResolution resolution = prodigyResolveContainerInPlaceStaging(
+        haveJournal ? &journal : nullptr, liveInode, expectedDeploymentID, processRunning);
+    String failure = {};
+    if (resolution == ContainerInPlaceStagingResolution::exchangeThenRetireStaging &&
+        exchangeContainerArtifactRoots(stagingPath, livePath, failure) == false)
+    {
+      resolution = ContainerInPlaceStagingResolution::retireStagingMismatch;
+    }
+    std::fprintf(stderr, "neuron in-place staging recovery uuid=%llu expectedDeploymentID=%llu journal=%d resolution=%u running=%d %s\n",
+                 (unsigned long long)uuid, (unsigned long long)expectedDeploymentID, int(haveJournal),
+                 unsigned(resolution), int(processRunning), failure.c_str());
+    if (deleteContainerArtifactTree(stagingPath, &failure) == false)
+    {
+      std::fprintf(stderr, "neuron in-place staging recovery could not retire %s: %s\n", stagingPath.c_str(), failure.c_str());
+      return;
+    }
+    deleteContainerInPlaceJournal(uuid);
+  }
+
+  // Leftover staged roots whose container this Neuron no longer owns.
+  static void sweepOrphanContainerInPlaceStaging(void)
+  {
+    if (thisNeuron == nullptr) return;
+    DIR *directory = opendir("/containers");
+    if (directory == nullptr) return;
+    Vector<uint128_t> orphans = {};
+    while (struct dirent *entry = readdir(directory))
+    {
+      const char *name = entry->d_name;
+      const char *suffix = std::strstr(name, ".inplace");
+      if (suffix == nullptr || suffix == name) continue;
+      uint128_t uuid = 0;
+      bool decimal = true;
+      for (const char *cursor = name; cursor < suffix && decimal; ++cursor)
+      {
+        if (*cursor < '0' || *cursor > '9' || uuid > (~uint128_t(0) - uint128_t(*cursor - '0')) / 10) decimal = false;
+        else uuid = uuid * 10 + uint128_t(*cursor - '0');
+      }
+      if (decimal == false || uuid == 0) continue;
+      if (thisNeuron->containers.contains(uuid) || thisNeuron->isPendingContainerLaunch(uuid)) continue;
+      if (std::find(orphans.begin(), orphans.end(), uuid) == orphans.end()) orphans.push_back(uuid);
+    }
+    closedir(directory);
+    for (uint128_t uuid : orphans)
+    {
+      String livePath, stagingName, stagingPath;
+      containerInPlaceArtifactPaths(uuid, livePath, stagingName, stagingPath);
+      String failure = {};
+      if (pathExists(stagingPath) && deleteContainerArtifactTree(stagingPath, &failure) == false)
+      {
+        std::fprintf(stderr, "neuron in-place orphan staging could not retire %s: %s\n", stagingPath.c_str(), failure.c_str());
+        continue;
+      }
+      deleteContainerInPlaceJournal(uuid);
+    }
+  }
+
   static void updateContainerInPlace(uint128_t uuid, ContainerPlan plan, NeuronContainerMetricPolicy metricPolicy)
   {
     const uint64_t requestedDeploymentID = plan.config.deploymentID();
-    auto receipt = [uuid, requestedDeploymentID](ContainerInPlaceUpdateResult result, const String& report) -> void {
+    auto lookup = [uuid]() -> Container * {
+      if (thisNeuron == nullptr) return nullptr;
+      auto it = thisNeuron->containers.find(uuid);
+      return it == thisNeuron->containers.end() ? nullptr : it->second;
+    };
+    auto send = [uuid, requestedDeploymentID](ContainerInPlaceUpdateResult result, const String& report) -> void {
       std::fprintf(stderr, "neuron in-place update uuid=%llu deploymentID=%llu result=%s report=%.*s\n",
                    (unsigned long long)uuid, (unsigned long long)requestedDeploymentID,
                    prodigyContainerInPlaceUpdateResultName(result), int(report.size()), report.data());
@@ -15879,19 +16040,60 @@ public:
         thisNeuron->reportContainerUpdatedInPlace(uuid, requestedDeploymentID, result, report);
       }
     };
-    auto lookup = [uuid]() -> Container * {
-      if (thisNeuron == nullptr) return nullptr;
-      auto it = thisNeuron->containers.find(uuid);
-      return it == thisNeuron->containers.end() ? nullptr : it->second;
+    // Every outcome is recorded on the container that keeps living, so a
+    // repeated command is answered from it.
+    auto receipt = [uuid, requestedDeploymentID, lookup, send](ContainerInPlaceUpdateResult result, const String& report) -> void {
+      if (Container *owner = lookup(); owner != nullptr && prodigyContainerInPlaceUpdateResultIsOutcome(result))
+      {
+        owner->inPlaceTargetDeploymentID = requestedDeploymentID;
+        owner->inPlaceOutcomeRecorded = true;
+        owner->inPlaceOutcome = uint8_t(result);
+        owner->inPlaceOutcomeReport = report.substr(0, std::min<uint64_t>(report.size(), prodigyContainerInPlaceUpdateReportMaximumBytes), Copy::yes);
+      }
+      (void)uuid;
+      send(result, report);
     };
 
     Container *container = lookup();
     if (container == nullptr)
     {
       const String report = "the member's container is not present on this machine"_ctv;
-      receipt(ContainerInPlaceUpdateResult::failed, report);
+      send(ContainerInPlaceUpdateResult::failed, report);
       if (thisNeuron != nullptr) thisNeuron->reportContainerFailed(uuid, Time::now<TimeResolution::ms>(), 0, report, false);
       co_return;
+    }
+
+    switch (prodigyContainerInPlaceUpdateCommandDisposition(
+        container->plan.config.deploymentID(), container->inPlaceUpdateInProgress, container->inPlaceTargetDeploymentID,
+        container->inPlaceOutcomeRecorded, requestedDeploymentID))
+    {
+      case ContainerInPlaceUpdateCommandDisposition::awaitRunning:
+        {
+          // The update this command repeats is still running on this
+          // container; its outcome follows on the current control stream.
+          // A Brain that missed the stop notice withdraws the member now.
+          if (container->inPlaceStopNoticeSent) send(ContainerInPlaceUpdateResult::stopping, String());
+          co_return;
+        }
+      case ContainerInPlaceUpdateCommandDisposition::repeatOutcome:
+        {
+          send(ContainerInPlaceUpdateResult(container->inPlaceOutcome), container->inPlaceOutcomeReport);
+          co_return;
+        }
+      case ContainerInPlaceUpdateCommandDisposition::alreadyApplied:
+        {
+          send(ContainerInPlaceUpdateResult::applied, "the container already runs the requested deployment"_ctv);
+          co_return;
+        }
+      case ContainerInPlaceUpdateCommandDisposition::refuseBusy:
+        {
+          send(ContainerInPlaceUpdateResult::refused, "another in-place update is running on this container"_ctv);
+          co_return;
+        }
+      case ContainerInPlaceUpdateCommandDisposition::start:
+        {
+          break;
+        }
     }
 
     String refusal = {};
@@ -15922,6 +16124,11 @@ public:
     }
 
     container->inPlaceUpdateInProgress = true;
+    container->inPlaceTargetDeploymentID = requestedDeploymentID;
+    container->inPlaceOutcomeRecorded = false;
+    container->inPlaceStopNoticeSent = false;
+    container->inPlaceOutcomeReport.clear();
+    container->inPlaceInventoryPlan = container->plan;
     // While the old binary still serves, every suspension can end in a kill
     // or a crash; only the same live record continues.
     auto stillServing = [&]() -> bool {
@@ -16001,6 +16208,29 @@ public:
       co_return;
     }
 
+    // Record both roots before anything is exchanged, so a Neuron restarted
+    // at any later point can tell which artifact is live.
+    {
+      ContainerInPlaceArtifactJournal journal = {};
+      journal.liveDeploymentID = container->plan.config.deploymentID();
+      journal.stagedDeploymentID = requestedDeploymentID;
+      if (containerArtifactRootInode(livePath, journal.liveInode) == false ||
+          containerArtifactRootInode(stagingPath, journal.stagedInode) == false ||
+          writeContainerInPlaceJournal(uuid, journal, failure) == false)
+      {
+        String ignored = {};
+        (void)deleteContainerArtifactTree(stagingPath, &ignored);
+        deleteContainerInPlaceJournal(uuid);
+        container->inPlaceUpdateInProgress = false;
+        receipt(ContainerInPlaceUpdateResult::refused, failure.size() ? failure : String("in-place artifact journal unavailable"_ctv));
+        co_return;
+      }
+    }
+
+    // The member leaves the mesh only now, as its process really stops.
+    container->inPlaceStopNoticeSent = true;
+    send(ContainerInPlaceUpdateResult::stopping, String());
+
     // The old binary persists its state on its ordinary shutdown path.
     {
       ReplacementWaitStack *coro = new ReplacementWaitStack();
@@ -16026,6 +16256,7 @@ public:
       // A kill overtook the update: the container retires through its normal
       // owner, which acknowledges the kill.
       (void)deleteContainerArtifactTree(stagingPath, &ignored);
+      deleteContainerInPlaceJournal(uuid);
       container->inPlaceUpdateInProgress = false;
       if (container->pendingDestroy == false)
       {
@@ -16125,9 +16356,12 @@ public:
         String failure = {};
         if (deleteContainerArtifactTree(stagingPath, &failure) == false)
         {
+          // The journal stays, so the next Neuron start retires it.
           std::fprintf(stderr, "neuron in-place update could not delete retired artifact %.*s: %s\n",
                        int(stagingPath.size()), stagingPath.data(), failure.c_str());
+          return;
         }
+        deleteContainerInPlaceJournal(container->plan.uuid);
       }
 
       void reportReceipt(ContainerInPlaceUpdateResult result, const String& report)

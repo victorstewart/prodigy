@@ -1020,6 +1020,9 @@ static bool seedSchedulableMachine(TestBrain& brain, Rack& rack, Machine& machin
   machine.neuron.isFixedFile = true;
   machine.neuron.fslot = sockets.adoptLeftIntoFixedFileSlot();
   machine.neuron.connected = machine.neuron.fslot >= 0;
+  // Registered on this stream at the Brain's own Prodigy version.
+  machine.neuron.reportedBinaryVersion = ProdigyBinaryVersion;
+  machine.neuron.reportedBinaryVersionIOGeneration = machine.neuron.ioGeneration;
   machine.runtimeReady = machine.neuron.connected;
   rack.machines.insert(&machine);
   brain.machines.insert(&machine);
@@ -5850,9 +5853,14 @@ static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
                    successor->toSchedule.size() == 2,
                "routine_inplace_takes_exactly_one_member_down");
   suite.expect(firstIndex >= 0 && routineStatefulMemberKeptIdentity(identities[firstIndex], fixture.brain) &&
-                   first->deploymentID == successorID && first->state == ContainerState::scheduled &&
+                   first->deploymentID == successorID && first->state == ContainerState::healthy &&
                    fixture.brain.containers.size() == viewsBefore,
                "routine_inplace_keeps_the_same_container_view_uuid_fragment_address_and_machine");
+  // While its Neuron downloads, verifies and stages the new binary, the old
+  // process keeps serving: its siblings keep routing to it.
+  suite.expect(first != nullptr && fixture.brain.mesh->isAdvertising(fixture.roles.seeding, first) &&
+                   first->runtimeReady && successor->nHealthy() == 0,
+               "routine_inplace_member_stays_advertised_until_its_neuron_stops_it");
   suite.expect(firstIndex >= 0 &&
                    routineStatefulNeuronFrames(*first->machine, first, successorID).updatedMember &&
                    routineStatefulNeuronFrames(*first->machine, first, successorID).inPlaceUpdates == 1 &&
@@ -5870,13 +5878,21 @@ static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
 
   // Health from the old binary before the Neuron's receipt never counts.
   if (first) successor->containerIsHealthy(first);
-  suite.expect(first && first->state == ContainerState::scheduled && successor->containers.size() == 1 &&
-                   successor->toSchedule.size() == 2,
+  suite.expect(first && first->state == ContainerState::healthy && successor->nHealthy() == 0 &&
+                   successor->containers.size() == 1 && successor->toSchedule.size() == 2,
                "routine_inplace_ignores_health_before_the_update_receipt");
+
+  // The Neuron stops the old process: only now does the member leave the mesh.
+  if (first) successor->containerInPlaceUpdateReceipt(first, ContainerInPlaceUpdateResult::stopping, String());
+  suite.expect(first && first->state == ContainerState::scheduled && first->runtimeReady == false &&
+                   fixture.brain.mesh->isAdvertising(fixture.roles.seeding, first) == false &&
+                   first->inPlaceUpdateReceiptPending && successor->toSchedule.size() == 2,
+               "routine_inplace_withdraws_the_member_when_its_neuron_stops_the_process");
 
   bool oneAtATime = true;
   bool identityKept = true;
   bool readinessGated = true;
+  bool readvertised = true;
   ContainerView *current = first;
   for (uint32_t round = 0; round < 3 && current != nullptr; ++round)
   {
@@ -5886,6 +5902,7 @@ static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
     readinessGated = readinessGated && successor->containers.size() == round + 1 &&
         routineStatefulPendingInPlaceMember(successor) == nullptr;
     successor->containerIsRuntimeReady(current);
+    readvertised = readvertised && fixture.brain.mesh->isAdvertising(fixture.roles.seeding, current);
     ContainerView *next = routineStatefulPendingInPlaceMember(successor);
     if (round < 2)
     {
@@ -5897,6 +5914,7 @@ static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
     current = next;
   }
   suite.expect(readinessGated, "routine_inplace_waits_for_health_and_runtime_readiness_before_the_next_member");
+  suite.expect(readvertised, "routine_inplace_readvertises_the_member_once_its_new_binary_is_healthy_and_ready");
   suite.expect(oneAtATime, "routine_inplace_updates_the_next_member_only_after_the_previous_is_ready");
   suite.expect(identityKept && fixture.brain.containers.size() == viewsBefore && spinsOrKills() == 0,
                "routine_inplace_never_recreates_a_container");
@@ -5935,6 +5953,9 @@ static void testRoutineStatefulInPlaceFailureOutcomesHalt(TestSuite& suite)
     const bool wasWriter = member == fixture.members[0];
     suite.expect(member != nullptr && fixture.livePredecessors() == 2, "routine_inplace_outcome_adopts_one_member");
     if (member == nullptr) continue;
+    // A rollback or failure happens after the Neuron stopped the old process.
+    if (outcome != ContainerInPlaceUpdateResult::refused)
+      successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
     successor->containerInPlaceUpdateReceipt(member, outcome, "neuron outcome"_ctv);
     const bool halted = successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
         successor->toSchedule.empty() && fixture.destroyingPredecessor() == nullptr &&
@@ -5945,6 +5966,8 @@ static void testRoutineStatefulInPlaceFailureOutcomesHalt(TestSuite& suite)
                        fixture.source->containers.contains(member) && member->deploymentID == sourceID &&
                        member->state == ContainerState::healthy && member->runtimeReady &&
                        fixture.livePredecessors() == 3 && successor->containers.empty() &&
+                       fixture.brain.mesh->isAdvertising(fixture.roles.seeding, member) &&
+                       fixture.source->nHealthyBase == 3 &&
                        (!wasWriter || fixture.source->masterForShardGroup[0] == member),
                    "routine_inplace_refusal_returns_the_serving_member_to_its_predecessor");
     }
@@ -5986,6 +6009,266 @@ static void testRoutineStatefulInPlaceDeadMemberHalts(TestSuite& suite)
                        "stateful version change halted: a successor member failed before becoming healthy, so no further member is taken down"_ctv) &&
                    fixture.livePredecessors() == 2 && successor->toSchedule.empty(),
                "routine_inplace_dead_member_halts_before_taking_another_member_down");
+  fixture.source = nullptr;
+}
+
+static uint32_t routineStatefulInPlaceCommands(RoutineStatefulVersionFixture& fixture, uint64_t deploymentID)
+{
+  uint32_t commands = 0;
+  for (uint32_t index = 0; index < fixture.nMachines; ++index)
+    commands += routineStatefulNeuronFrames(fixture.machines[index], nullptr, deploymentID).inPlaceUpdates;
+  return commands;
+}
+
+static bool routineStatefulTextContains(const String& text, const char *needle)
+{
+  String terminated = {};
+  terminated.assign(text);
+  return std::strstr(terminated.c_str(), needle) != nullptr;
+}
+
+// No member goes down for a same-container update while any connected Neuron
+// runs an older Prodigy than the Brain.  The rollout stays pending, not
+// failed, names the Neurons it waits for in its report and progress, and
+// resumes by itself once the last one registers at the current version.
+static void testRoutineStatefulInPlaceHeldForOlderNeurons(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "routine_inplace_hold_fixture_ready");
+  if (!fixture.ready) return;
+  const uint64_t successorID = successor->plan.config.deploymentID();
+  Machine& behind = fixture.machines[1];
+  behind.neuron.reportedBinaryVersion = ProdigyBinaryVersion - 1;
+
+  successor->deploy();
+  DeploymentStatusReport report = successor->generateReport();
+  String named = {};
+  named.snprintf<"machine {itoa} (version {itoa})"_ctv>(behind.uuid, uint64_t(ProdigyBinaryVersion - 1));
+  String text = {};
+  report.stringify(text, 0);
+  suite.expect(routineStatefulInPlaceCommands(fixture, successorID) == 0 &&
+                   routineStatefulPendingInPlaceMember(successor) == nullptr && successor->containers.empty() &&
+                   fixture.livePredecessors() == 3 && fixture.healthyMembers() == 3,
+               "routine_inplace_hold_sends_no_update_while_a_neuron_is_behind");
+  suite.expect(successor->state == DeploymentState::deploying && fixture.brain.failureCount == 0 &&
+                   successor->toSchedule.size() == 3,
+               "routine_inplace_hold_keeps_the_rollout_pending_not_failed");
+  suite.expect(routineStatefulTextContains(report.rolloutHold, "waiting for Neuron upgrades") &&
+                   routineStatefulTextContains(report.rolloutHold, named.c_str()) &&
+                   routineStatefulTextContains(text, "rolloutHold: waiting for Neuron upgrades") &&
+                   routineStatefulTextContains(fixture.brain.lastProgressMessage, named.c_str()),
+               "routine_inplace_hold_reports_the_reason_and_the_neurons_behind");
+  DeploymentStatusReport decoded = {};
+  String wire = {};
+  BitseryEngine::serialize(wire, report);
+  suite.expect(BitseryEngine::deserializeSafe(wire, decoded) && decoded.rolloutHold.equal(report.rolloutHold),
+               "routine_inplace_hold_survives_the_report_wire");
+
+  // A registration on the live stream that carried no version is unknown.
+  behind.neuron.reportedBinaryVersion = ProdigyBinaryVersion;
+  behind.neuron.reportedBinaryVersionIOGeneration = behind.neuron.ioGeneration + 1;
+  fixture.brain.resumeInPlaceRolloutsHeldForNeuronVersions();
+  report = successor->generateReport();
+  suite.expect(routineStatefulInPlaceCommands(fixture, successorID) == 0 && successor->state == DeploymentState::deploying &&
+                   routineStatefulTextContains(report.rolloutHold, "version unreported"),
+               "routine_inplace_hold_treats_an_unreported_version_as_behind");
+
+  // The last Neuron registers at the current version: the rollout proceeds.
+  behind.neuron.reportedBinaryVersionIOGeneration = behind.neuron.ioGeneration;
+  fixture.brain.resumeInPlaceRolloutsHeldForNeuronVersions();
+  report = successor->generateReport();
+  ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+  suite.expect(member != nullptr && routineStatefulInPlaceCommands(fixture, successorID) == 1 &&
+                   report.rolloutHold.size() == 0 && fixture.brain.failureCount == 0 &&
+                   successor->toSchedule.size() == 2,
+               "routine_inplace_hold_resumes_once_every_neuron_is_current");
+  fixture.source = nullptr;
+}
+
+// The in-flight update is in the replicated authority before its command is
+// sent.  A reconnecting Neuron's inventory decides a lost outcome: the
+// predecessor's plan means not applied yet, so the same command is sent again
+// and the member is left as it is; the successor's plan means applied.
+static void testRoutineStatefulInPlaceReconnectReconciles(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "routine_inplace_reconnect_fixture_ready");
+  if (!fixture.ready) return;
+  const uint64_t successorID = successor->plan.config.deploymentID();
+  const uint64_t sourceID = fixture.source->plan.config.deploymentID();
+
+  // Nothing is sent until the record is durable.
+  fixture.brain.holdRuntimePersistence = true;
+  successor->deploy();
+  ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+  const Vector<ProdigyStatefulInPlaceUpdateOperation>& operations = fixture.brain.statefulInPlaceUpdateRuntimeState;
+  suite.expect(member != nullptr && routineStatefulInPlaceCommands(fixture, successorID) == 0 && operations.size() == 1 &&
+                   operations[0].containerUUID == member->uuid && operations[0].successorDeploymentID == successorID &&
+                   operations[0].predecessorDeploymentID == sourceID && operations[0].machineUUID == member->machine->uuid,
+               "routine_inplace_records_the_in_flight_update_before_sending_it");
+  if (member == nullptr) return;
+  fixture.brain.holdRuntimePersistence = false;
+  while (fixture.brain.pendingRuntimePersistence.empty() == false)
+  {
+    auto completion = std::move(fixture.brain.pendingRuntimePersistence.front());
+    fixture.brain.pendingRuntimePersistence.pop_front();
+    if (completion) completion(true);
+  }
+  suite.expect(routineStatefulInPlaceCommands(fixture, successorID) == 1, "routine_inplace_sends_the_update_once_durable");
+
+  const bool untouched = successor->reconcileInPlaceUpdateFromInventory(member, sourceID);
+  suite.expect(untouched && member->inPlaceUpdateReceiptPending && member->deploymentID == successorID &&
+                   member->state == ContainerState::healthy &&
+                   fixture.brain.mesh->isAdvertising(fixture.roles.seeding, member) &&
+                   routineStatefulInPlaceCommands(fixture, successorID) == 2 && fixture.brain.failureCount == 0,
+               "routine_inplace_reconnect_with_the_predecessor_plan_asks_the_neuron_again");
+
+  const bool replay = successor->reconcileInPlaceUpdateFromInventory(member, successorID) == false;
+  suite.expect(replay && member->inPlaceUpdateReceiptPending == false && member->state == ContainerState::scheduled &&
+                   fixture.brain.mesh->isAdvertising(fixture.roles.seeding, member) == false &&
+                   fixture.brain.statefulInPlaceUpdateRuntimeState.empty() && fixture.brain.failureCount == 0,
+               "routine_inplace_reconnect_with_the_successor_plan_means_applied");
+  successor->containerIsHealthy(member);
+  successor->containerIsRuntimeReady(member);
+  ContainerView *next = routineStatefulPendingInPlaceMember(successor);
+  suite.expect(next != nullptr && next != member && fixture.brain.statefulInPlaceUpdateRuntimeState.size() == 1 &&
+                   fixture.brain.statefulInPlaceUpdateRuntimeState[0].containerUUID == next->uuid,
+               "routine_inplace_reconnect_continues_with_the_next_member");
+  fixture.source = nullptr;
+}
+
+// A Brain that takes over mid-rollout has the replicated record of the
+// in-flight update and the Neurons' fresh inventory.  Where the member is now
+// decides: in the successor (the Neuron reports the new deployment for a
+// member the record names as the predecessor's) means applied; still in the
+// predecessor means that member is updated again first; anywhere else halts.
+static void testRoutineStatefulInPlaceFailoverReconciles(TestSuite& suite)
+{
+  auto takeOver = [&](RoutineStatefulVersionFixture& fixture, uint128_t uuid) {
+    ProdigyStatefulInPlaceUpdateOperation operation = {};
+    operation.successorDeploymentID = fixture.successor->plan.config.deploymentID();
+    operation.predecessorDeploymentID = fixture.source->plan.config.deploymentID();
+    operation.containerUUID = uuid;
+    operation.machineUUID = fixture.machines[1].uuid;
+    operation.issuedAtMs = 1;
+    fixture.brain.statefulInPlaceUpdateRuntimeState.push_back(operation);
+    fixture.successor->state = DeploymentState::deploying;
+  };
+
+  {
+    // Not applied: the Neuron still reports the predecessor's plan, its old
+    // process stopped by the interrupted update.
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    suite.expect(fixture.ready, "routine_inplace_failover_pending_fixture_ready");
+    if (fixture.ready)
+    {
+      ContainerView *interrupted = fixture.members[1];
+      interrupted->state = ContainerState::scheduled;
+      interrupted->runtimeReady = false;
+      fixture.source->nHealthyBase = 2;
+      takeOver(fixture, interrupted->uuid);
+      const uint64_t successorID = fixture.successor->plan.config.deploymentID();
+      fixture.successor->recoverAfterReboot();
+      ContainerView *pending = routineStatefulPendingInPlaceMember(fixture.successor);
+      suite.expect(pending == interrupted && fixture.brain.failureCount == 0 &&
+                       routineStatefulNeuronFrames(fixture.machines[1], interrupted, successorID).updatedMember &&
+                       routineStatefulInPlaceCommands(fixture, successorID) == 1 &&
+                       fixture.livePredecessors() == 2 && fixture.successor->inPlaceRecoveredFirstMember == 0,
+                   "routine_inplace_failover_updates_the_interrupted_member_first");
+      fixture.source = nullptr;
+    }
+  }
+  {
+    // Applied: the inventory placed the member in the successor deployment.
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    suite.expect(fixture.ready, "routine_inplace_failover_applied_fixture_ready");
+    if (fixture.ready)
+    {
+      ContainerView *applied = fixture.members[1];
+      const uint64_t successorID = fixture.successor->plan.config.deploymentID();
+      // As the stateUpload re-homes a view by its reported plan.
+      fixture.source->containers.erase(applied);
+      while (fixture.source->containersByShardGroup.eraseEntry(0, applied))
+      {
+      }
+      fixture.source->releaseContainerPlacementCounts(applied);
+      fixture.source->nHealthyBase = 2;
+      fixture.source->nDeployedBase = 2;
+      applied->machine->removeContainerIndexEntry(applied->deploymentID, applied);
+      applied->deploymentID = successorID;
+      applied->machine->upsertContainerIndexEntry(successorID, applied);
+      fixture.successor->containers.insert(applied);
+      fixture.successor->containersByShardGroup.insert(0, applied);
+      takeOver(fixture, applied->uuid);
+      fixture.successor->recoverAfterReboot();
+      ContainerView *pending = routineStatefulPendingInPlaceMember(fixture.successor);
+      suite.expect(fixture.brain.failureCount == 0 && pending != nullptr && pending != applied &&
+                       routineStatefulNeuronFrames(fixture.machines[1], applied, successorID).inPlaceUpdates == 0 &&
+                       fixture.successor->inPlaceUpdatedMembers.contains(applied->uuid) &&
+                       fixture.brain.statefulInPlaceUpdateRuntimeState.size() == 1 &&
+                       fixture.brain.statefulInPlaceUpdateRuntimeState[0].containerUUID == pending->uuid,
+                   "routine_inplace_failover_inventory_in_the_successor_means_applied");
+      fixture.source = nullptr;
+    }
+  }
+  {
+    // Lost: no deployment holds the member any more.
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    suite.expect(fixture.ready, "routine_inplace_failover_lost_fixture_ready");
+    if (fixture.ready)
+    {
+      takeOver(fixture, uint128_t(0x1987FFFF));
+      fixture.successor->recoverAfterReboot();
+      suite.expect(fixture.successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
+                       routineStatefulTextContains(fixture.brain.lastFailureMessage, "was not found") &&
+                       fixture.livePredecessors() == 3 && fixture.brain.statefulInPlaceUpdateRuntimeState.empty() &&
+                       routineStatefulInPlaceCommands(fixture, fixture.successor->plan.config.deploymentID()) == 0,
+                   "routine_inplace_failover_halts_when_the_member_is_gone");
+      fixture.source = nullptr;
+    }
+  }
+}
+
+// An outcome that never arrives does not hold the rollout forever: the
+// command is asked again once, then the rollout halts.
+static void testRoutineStatefulInPlaceOutcomeDeadline(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "routine_inplace_deadline_fixture_ready");
+  if (!fixture.ready) return;
+  const uint64_t successorID = successor->plan.config.deploymentID();
+  ApplicationDeployment::inPlaceUpdateOutcomeDeadlineOverrideMs = 1;
+  auto elapse = []() {
+    const int64_t start = Time::now<TimeResolution::ms>();
+    while (Time::now<TimeResolution::ms>() - start < 3)
+    {
+    }
+  };
+  successor->deploy();
+  ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+  elapse();
+  successor->inPlaceUpdateOutcomeDeadlineExpired();
+  suite.expect(member != nullptr && member->inPlaceUpdateReceiptPending && successor->state == DeploymentState::deploying &&
+                   routineStatefulInPlaceCommands(fixture, successorID) == 2,
+               "routine_inplace_deadline_asks_the_neuron_again_once");
+  elapse();
+  successor->inPlaceUpdateOutcomeDeadlineExpired();
+  suite.expect(member != nullptr && successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
+                   routineStatefulTextContains(fixture.brain.lastFailureMessage, "reported no outcome") &&
+                   member->inPlaceUpdateReceiptPending == false && fixture.livePredecessors() == 2 &&
+                   successor->toSchedule.empty() && fixture.brain.statefulInPlaceUpdateRuntimeState.empty() &&
+                   routineStatefulInPlaceCommands(fixture, successorID) == 2,
+               "routine_inplace_deadline_halts_without_taking_another_member_down");
+  ApplicationDeployment::inPlaceUpdateOutcomeDeadlineOverrideMs = 0;
   fixture.source = nullptr;
 }
 
@@ -6160,9 +6443,14 @@ static void testRoutineStatefulInPlaceSingleWriterHandsOffClient(TestSuite& suit
       oneMemberDown = false;
       break;
     }
-    oneMemberDown = oneMemberDown && fixture.livePredecessors() == 2 - round && fixture.healthyMembers() == 2 &&
+    // The member serves until its Neuron stops it, then it is the one down.
+    oneMemberDown = oneMemberDown && fixture.livePredecessors() == 2 - round && fixture.healthyMembers() == 3 &&
         fixture.destroyingPredecessor() == nullptr;
-    singleClientOwner = singleClientOwner && fixture.clientDeclarations() <= 1 && fixture.clientAdvertisers() <= 1;
+    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 && fixture.clientAdvertisers() == 1;
+    successor->containerInPlaceUpdateReceipt(updating, ContainerInPlaceUpdateResult::stopping, String());
+    oneMemberDown = oneMemberDown && fixture.healthyMembers() == 2;
+    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 &&
+        fixture.clientAdvertisers() == (updating == writer ? 0u : 1u);
     successor->containerInPlaceUpdateReceipt(updating, ContainerInPlaceUpdateResult::applied, String());
     successor->containerIsHealthy(updating);
     successor->containerIsRuntimeReady(updating);
@@ -6175,11 +6463,8 @@ static void testRoutineStatefulInPlaceSingleWriterHandsOffClient(TestSuite& suit
           fixture.brain.mesh->isAdvertising(fixture.roles.client, writer) &&
           (!fixture.sourceLive() || !fixture.source->masterForShardGroup.contains(0));
     }
-    // One declared owner always; it serves unless it is the member whose
-    // binary is being replaced right now.
-    ContainerView *next = routineStatefulPendingInPlaceMember(successor);
-    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 &&
-        fixture.clientAdvertisers() == (next == writer ? 0u : 1u);
+    // One declared owner always, serving: the next member has not stopped.
+    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 && fixture.clientAdvertisers() == 1;
   }
   suite.expect(oneMemberDown, "routine_single_writer_inplace_takes_one_member_down_at_a_time");
   suite.expect(writerKeptClient, "routine_single_writer_inplace_writer_keeps_its_client_role_in_its_own_container");
@@ -6347,10 +6632,11 @@ static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suit
   thisBrain = savedBrain;
 }
 
-// An allMasters store updated in place, one member at a time: a probe
-// subscribed `all` to its client prefix loses each predecessor's pairing as
-// that member goes down and is paired with its successor once it serves, so
-// it ends paired with every successor and no predecessor.
+// An allMasters store updated in place, one member at a time, each inside its
+// own container: a probe subscribed `all` to its client prefix keeps each
+// member's pairing while that member's old process still serves, loses it
+// when its Neuron stops the process, and is paired with the same container
+// again once its new binary serves.  It ends paired with every member.
 static void testAllSubscriberFollowsInPlaceUpdate(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -6371,48 +6657,50 @@ static void testAllSubscriberFollowsInPlaceUpdate(TestSuite& suite)
   probe.subscriptions.insert_or_assign(prefix,
       Subscription(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
   fixture.brain.mesh->subscribe(prefix, &probe, SubscriptionNature::all, true);
+  auto pairedWith = [&](ContainerView *member) -> bool {
+    return member->advertisements.contains(client) && fixture.brain.mesh->pairingSecretFor(member, &probe, client) != 0 &&
+        probe.live.contains({client, member->pairingAddress()}) && probe.subscribedTo.hasEntryFor(client, member);
+  };
   bool pairedWithPredecessors = probe.live.size() == 3;
   for (ContainerView *member : fixture.members)
-    pairedWithPredecessors = pairedWithPredecessors && member->advertisements.contains(client) &&
-        fixture.brain.mesh->pairingSecretFor(member, &probe, client) != 0 && probe.live.contains({client, member->pairingAddress()});
+    pairedWithPredecessors = pairedWithPredecessors && pairedWith(member);
   suite.expect(pairedWithPredecessors, "all_probe_in_place_pairs_every_predecessor_member");
 
   successor->deploy();
-  bool predecessorRevoked = true;
-  bool successorPaired = true;
+  bool servingKept = true;
+  bool stoppedRevoked = true;
   bool oneMemberDown = true;
+  bool successorPaired = true;
   uint32_t rounds = 0;
-  for (; rounds < 3; ++rounds)
+  for (ContainerView *current = routineStatefulPendingInPlaceMember(successor); current != nullptr && rounds < 3; ++rounds)
   {
-    ContainerView *launched = fixture.launchedSuccessor();
-    ContainerView *replaced = fixture.destroyingPredecessor();
-    if (launched == nullptr || replaced == nullptr || launched->machine != replaced->machine) break;
-    predecessorRevoked = predecessorRevoked && !probe.live.contains({client, replaced->pairingAddress()}) &&
-        fixture.brain.mesh->pairingSecretFor(replaced, &probe, client) == 0 &&
-        !probe.subscribedTo.hasEntryFor(client, replaced);
+    // Staging the new binary: the old process still serves the probe.
+    servingKept = servingKept && probe.live.size() == 3 && pairedWith(current);
+    successor->containerInPlaceUpdateReceipt(current, ContainerInPlaceUpdateResult::stopping, String());
+    stoppedRevoked = stoppedRevoked && !probe.live.contains({client, current->pairingAddress()}) &&
+        fixture.brain.mesh->pairingSecretFor(current, &probe, client) == 0 && !probe.subscribedTo.hasEntryFor(client, current);
     oneMemberDown = oneMemberDown && probe.live.size() == 2;
-    fixture.acknowledgeRetired(replaced);
-    successor->containerIsHealthy(launched);
-    successor->containerIsRuntimeReady(launched);
-    successorPaired = successorPaired && launched->advertisements.contains(client) &&
-        fixture.brain.mesh->pairingSecretFor(launched, &probe, client) != 0 &&
-        probe.live.contains({client, launched->pairingAddress()}) &&
-        // The executor retires the next predecessor as soon as this successor
-        // serves, so the only member the probe lacks is the one going down.
-        probe.live.size() + (fixture.destroyingPredecessor() ? 1 : 0) == 3;
+    successor->containerInPlaceUpdateReceipt(current, ContainerInPlaceUpdateResult::applied, String());
+    successor->containerIsHealthy(current);
+    successor->containerIsRuntimeReady(current);
+    successorPaired = successorPaired && pairedWith(current) && probe.live.size() == 3;
+    ContainerView *next = routineStatefulPendingInPlaceMember(successor);
+    if (next == current) break;
+    current = next;
   }
-  suite.expect(rounds == 3 && predecessorRevoked && oneMemberDown,
-               "all_probe_in_place_revokes_each_predecessor_as_it_goes_down");
-  suite.expect(rounds == 3 && successorPaired, "all_probe_in_place_pairs_each_successor_once_it_serves");
+  suite.expect(rounds == 3 && servingKept, "all_probe_in_place_keeps_each_member_while_its_old_process_serves");
+  suite.expect(rounds == 3 && stoppedRevoked && oneMemberDown,
+               "all_probe_in_place_revokes_each_member_as_its_process_stops");
+  suite.expect(rounds == 3 && successorPaired, "all_probe_in_place_pairs_each_member_again_once_its_new_binary_serves");
   uint32_t pairings = 0;
   for (const auto& [service, advertisers] : probe.subscribedTo)
     if (MeshRegistry::prefixContains(prefix, service))
       pairings += uint32_t(advertisers.size());
-  bool everySuccessorPaired = successor->containers.size() == 3 && pairings == 3 && probe.live.size() == 3;
-  for (ContainerView *container : successor->containers)
-    everySuccessorPaired = everySuccessorPaired && fixture.brain.mesh->pairingSecretFor(container, &probe, client) != 0;
-  suite.expect(successor->state == DeploymentState::running && fixture.brain.failureCount == 0 && everySuccessorPaired,
-               "all_probe_in_place_ends_paired_with_every_successor_member");
+  bool everyMemberPaired = successor->containers.size() == 3 && pairings == 3 && probe.live.size() == 3;
+  for (ContainerView *member : fixture.members)
+    everyMemberPaired = everyMemberPaired && successor->containers.contains(member) && pairedWith(member);
+  suite.expect(successor->state == DeploymentState::running && fixture.brain.failureCount == 0 && everyMemberPaired,
+               "all_probe_in_place_ends_paired_with_every_member");
   fixture.brain.mesh->stopSubscription(prefix, &probe, SubscriptionNature::all, false);
   fixture.source = nullptr;
 }
@@ -6921,6 +7209,10 @@ int main(void)
     testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
     testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
     testRoutineStatefulInPlaceDeadMemberHalts(suite);
+    testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
+    testRoutineStatefulInPlaceReconnectReconciles(suite);
+    testRoutineStatefulInPlaceFailoverReconciles(suite);
+    testRoutineStatefulInPlaceOutcomeDeadline(suite);
     testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
     testRoutineStatefulConstructiveSingleWriterHandsOffClient(suite);
     testRoutineStatefulInPlaceSingleWriterHandsOffClient(suite);
@@ -18777,6 +19069,10 @@ int main(void)
   testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
   testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
   testRoutineStatefulInPlaceDeadMemberHalts(suite);
+  testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
+  testRoutineStatefulInPlaceReconnectReconciles(suite);
+  testRoutineStatefulInPlaceFailoverReconciles(suite);
+  testRoutineStatefulInPlaceOutcomeDeadline(suite);
   testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
   testRoutineStatefulConstructiveSingleWriterHandsOffClient(suite);
   testRoutineStatefulInPlaceSingleWriterHandsOffClient(suite);
