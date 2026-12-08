@@ -1907,6 +1907,10 @@ public:
   uint128_t updateSelfWorkerFreshInventoryMachineUUID = 0;
   uint64_t updateSelfWorkerFreshInventoryIOGeneration = 0;
   uint64_t updateSelfWorkerFreshInventoryAuthorityEpoch = 0;
+  // Ephemeral: worker completion is waiting for every Brain peer to
+  // acknowledge the current authority generation within this epoch.
+  bool updateSelfWorkerAwaitingAuthorityAck = false;
+  uint64_t updateSelfWorkerAuthorityAckWaitEpoch = 0;
   uint128_t updateSelfLocalMachineUUID = 0;
   // The receipt is durable; this is rehydrated before local Neuron registration.
   uint32_t updateSelfLocalMachineFragment = 0;
@@ -41765,6 +41769,19 @@ public:
     const uint64_t incarnation = stream->connectionIncarnation;
     const uint64_t epoch = masterAuthorityEpoch;
     const MothershipTopic responseTopic = updateSelfWorkerMothershipResponseTopic;
+    // The final worker's accepted upload commits a new authority generation
+    // before this continuation runs, and Brain peers acknowledge it
+    // asynchronously. Wait for every peer's receipt rather than fail a
+    // rollout whose worker evidence is complete. A peer acknowledgement
+    // re-enters here; the recovery witness still re-checks the receipts.
+    if (!masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers())
+    {
+      updateSelfWorkerAwaitingAuthorityAck = true;
+      updateSelfWorkerAuthorityAckWaitEpoch = epoch;
+      traceUpdateSelfWorkerStage("all-worker-inventories-awaiting-peer-authority-ack");
+      return;
+    }
+    updateSelfWorkerAwaitingAuthorityAck = false;
     traceUpdateSelfWorkerStage("all-worker-inventories-accepted");
     prepareLocalBundleExecRecoveryAsync([this, stream, incarnation, epoch, responseTopic](bool durable) {
       if (masterAuthorityEpoch != epoch || updateSelfWorkerMothership != stream ||

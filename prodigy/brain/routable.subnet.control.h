@@ -530,6 +530,11 @@ inline void Brain::acknowledgeMasterAuthorityTransition(
   reapRetiringMachines();
   maybeTransitionFollowersForUpdateSelf();
   maybeRelinquishMasterForUpdateSelf();
+  if (updateSelfWorkerAwaitingAuthorityAck && updateSelfWorkerAuthorityAckWaitEpoch == masterAuthorityEpoch &&
+      masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers())
+  {
+    completeWorkerBundleUpgradeIfReady();
+  }
   const bool retainedRearmPending =
       std::any_of(masterAuthorityRuntimeState.materializedStatefulRecoveryOperations.begin(),
           masterAuthorityRuntimeState.materializedStatefulRecoveryOperations.end(), [&](const auto& operation) {

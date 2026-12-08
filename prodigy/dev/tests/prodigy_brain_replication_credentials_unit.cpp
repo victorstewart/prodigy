@@ -17000,6 +17000,104 @@ static void testWorkerStateUploadClearsOnlyValidatedExecFence(TestSuite& suite)
                "worker_state_upload_validated_inventory_clears_only_machine_exec_fence");
 }
 
+// The final worker's accepted stateUpload commits a new authority generation
+// before worker completion runs. A Brain peer acknowledges that generation
+// asynchronously, so completion must wait for the receipt rather than fail
+// the rollout with "not durably acknowledged by every registered peer".
+static void testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(TestSuite& suite)
+{
+  ScopedFreshRing scopedRing = {};
+  ScopedSocketPair mothershipSockets = {};
+  ScopedSocketPair peerSockets = {};
+  if (!suite.require(mothershipSockets.create(suite, "worker_completion_ack_creates_mothership_socket"),
+                     "worker_completion_ack_requires_mothership_socket") ||
+      !suite.require(peerSockets.create(suite, "worker_completion_ack_creates_peer_socket"),
+                     "worker_completion_ack_requires_peer_socket"))
+  {
+    return;
+  }
+  TestNeuron masterSelf = {};
+  masterSelf.uuid = uint128_t(0x8a10);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &masterSelf;
+
+  TestBrain brain = {};
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.nBrains = 2;
+  brain.brainConfig.datacenterFragment = 7;
+  Machine local = {};
+  Machine worker = {};
+  local.uuid = masterSelf.uuid;
+  local.isThisMachine = true;
+  worker.uuid = uint128_t(0x8a11);
+  local.fragment = 17;
+  worker.fragment = 18;
+  for (Machine *machine : {&local, &worker})
+  {
+    machine->neuron.machine = machine;
+    machine->runtimeReady = true;
+    brain.machines.insert(machine);
+    brain.machinesByUUID.insert_or_assign(machine->uuid, machine);
+    brain.persistedMachineInventoryUploaded.insert(machine->uuid);
+    brain.persistedMachineStateUploadPlansByMachine.insert_or_assign(machine->uuid, Vector<String>{});
+  }
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+  const String digest = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv;
+  brain.updateSelfWorkerExpectedBundleSHA256 = digest;
+  brain.updateSelfWorkerMachineUUIDs.insert(worker.uuid);
+  brain.updateSelfWorkerStateUploadedMachineUUIDs.insert(worker.uuid);
+
+  BrainView peer = {};
+  peer.connected = true;
+  peer.isFixedFile = true;
+  peer.fslot = peerSockets.adoptLeftIntoFixedFileSlot();
+  peer.registrationFresh = true;
+  peer.uuid = uint128_t(0x8a20);
+  peer.boottimens = 0x8a20;
+  peer.existingMasterUUID = masterSelf.uuid;
+  brain.brains.insert(&peer);
+
+  Mothership mothership = {};
+  mothership.isFixedFile = true;
+  mothership.fslot = mothershipSockets.adoptLeftIntoFixedFileSlot();
+  if (!suite.require(peer.fslot >= 0 && mothership.fslot >= 0, "worker_completion_ack_adopts_sockets") ||
+      !suite.require(brain.activateMothershipConnection(&mothership), "worker_completion_ack_activates_mothership"))
+  {
+    thisNeuron = previousNeuron;
+    return;
+  }
+  brain.activeMotherships.insert(&mothership);
+  brain.updateSelfWorkerMothership = &mothership;
+  suite.require(brain.peerCanReceiveMasterAuthorityState(&peer) &&
+                    !brain.masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers(),
+                "worker_completion_ack_fixture_has_unacknowledged_current_generation");
+
+  brain.completeWorkerBundleUpgradeIfReady();
+  suite.expect(mothership.wBuffer.empty() && brain.updateSelfWorkerMothership == &mothership &&
+                   brain.updateSelfWorkerFailure.empty() && brain.updateSelfMachineRecoveryWitnesses.empty() &&
+                   !brain.updateSelfTransitionAfterMothershipAck,
+               "worker_completion_waits_for_peer_authority_ack_instead_of_failing");
+
+  String serializedTransition = {};
+  String transitionDigest = {};
+  suite.require(brain.serializeCurrentMasterAuthorityTransition(serializedTransition, transitionDigest),
+                "worker_completion_ack_serializes_current_transition");
+  brain.noteMasterAuthorityTransitionSentToPeer(&peer, brain.masterAuthorityRuntimeState, transitionDigest);
+  ProdigyMasterAuthorityStateTransitionAck ack = {};
+  ack.generation = brain.masterAuthorityRuntimeState.generation;
+  ack.peerUUID = peer.uuid;
+  ack.peerBootNs = peer.boottimens;
+  ack.transitionDigest.assign(transitionDigest);
+  brain.acknowledgeMasterAuthorityTransition(&peer, ack);
+  suite.expect(mothership.wBuffer.empty() == false && brain.updateSelfWorkerMothership == nullptr &&
+                   brain.updateSelfTransitionAfterMothershipAck && brain.updateSelfWorkerFailure.empty() &&
+                   brain.updateSelfMachineRecoveryWitnesses.size() == 2,
+               "worker_completion_resumes_on_peer_authority_ack");
+  thisNeuron = previousNeuron;
+}
+
 static void testWorkerBundleUpgradeAcknowledgementOrderingAndRecovery(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -45753,6 +45851,7 @@ int main(void)
     testBoundWorkerTransitionUsesStagedProofAfterControllerExec(suite);
     testStagedWorkerRegistrationReplaysTargetForFreshGeneration(suite);
     testWorkerBundleStageAcceptsVerifiedTLSProfileControl(suite);
+    testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(suite);
     testRetainedStatelessHealthRestoresRunning(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -45780,6 +45879,7 @@ int main(void)
     testWorkerBundleStageAcceptsVerifiedTLSProfileControl(suite);
     testExactWorkerBundleStageRejectsMissingUpgradeContract(suite);
     testWorkerBundleUpgradeAcknowledgementOrderingAndRecovery(suite);
+    testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(suite);
     testRetainedStatelessHealthRestoresRunning(suite);
     testWorkerStateUploadClearsOnlyValidatedExecFence(suite);
     return suite.failed == 0 ? 0 : 1;
