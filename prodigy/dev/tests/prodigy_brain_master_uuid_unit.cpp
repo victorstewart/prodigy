@@ -10289,13 +10289,12 @@ int main(void)
     brain.deployments.insert_or_assign(successorPlan.config.deploymentID(), successor);
     brain.deploymentsByApp.insert_or_assign(oldPlan.config.applicationID, successor);
 
-    // Main fails a routine stateful version change closed while the
-    // predecessor is still live, unless a qualified handoff owns the
-    // transition. Model the recovered constructive transition this
-    // roll-forward represents.
-    suite.expect(successor->routineStatefulVersionChangeLacksQualifiedHandoff(),
-                 "recover_deployments_routine_stateful_successor_requires_qualified_handoff");
-    successor->materializedStatefulRecoveryOwnsTransition = true;
+    // A routine stateful version change follows its plan: this constructive
+    // successor of a healthy predecessor may roll forward without a special
+    // handoff owner.
+    suite.expect(successor->routineStatefulVersionChange() &&
+                     successor->routineStatefulVersionChangeRefusal().empty(),
+                 "recover_deployments_routine_stateful_successor_follows_its_constructive_plan");
 
     brain.provideAuthoritativeSingleBrainTopology();
     brain.testRecoverDeploymentsAfterNeuronState();

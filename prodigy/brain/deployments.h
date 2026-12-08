@@ -3945,6 +3945,15 @@ private:
         }
         return;
       }
+      if (it->second == ContainerState::healthy &&
+          (container->state == ContainerState::destroying || container->state == ContainerState::destroyed) &&
+          container->deploymentID == plan.config.deploymentID() && routineStatefulVersionChange())
+      {
+        // A routine successor died before becoming healthy. Resume the
+        // executor only so it can fail closed: the refusal now holds every
+        // remaining predecessor in service.
+        routineStatefulSuccessorFailed = true;
+      }
       switch (it->second)
       {
         case ContainerState::healthy: // waiting for container to be healthy
@@ -6340,9 +6349,17 @@ private:
             deferDurableContainerSpinForPersistence(std::move(deferred));
             return;
           }
-          if (routineStatefulVersionChangeLacksQualifiedHandoff())
+          // An in-place replacement takes its predecessor down right here;
+          // every other member must still be healthy.
+          ContainerView *replacingPredecessor = nullptr;
+          if (deferred.replaceContainerUUID != 0)
           {
-            failDurableContainerSpinPersistence(brain, deferred, container, routineStatefulHandoffFailure());
+            auto replacingIt = brain->containers.find(deferred.replaceContainerUUID);
+            if (replacingIt != brain->containers.end()) replacingPredecessor = replacingIt->second;
+          }
+          if (String refusal = routineStatefulVersionChangeRefusal(replacingPredecessor); refusal.size() > 0)
+          {
+            failDurableContainerSpinPersistence(brain, deferred, container, refusal);
             return;
           }
           if (durableContainerSpinMachineIdentityCurrent(brain, deferred) == false)
@@ -9426,6 +9443,11 @@ public:
   // Restored by Brain from the durable, version-scoped recovery acceptance.
   bool materializedStatefulRecoveryOwnsTransition = false;
   bool materializedStatefulRecoveryHealthFailed = false;
+  // Routine stateful version change bookkeeping: each predecessor retires
+  // behind the exact constructive successor launched for it.
+  bytell_hash_map<uint128_t, uint128_t> routineStatefulRetirementSuccessors;
+  uint128_t routineStatefulReadyWaiter = 0;
+  bool routineStatefulSuccessorFailed = false;
   // This is transient dispatch state reconstructed from Brain's durable retry
   // record.  It is consumed by exactly one construct and never serialized in
   // a DeploymentPlan.
@@ -10149,6 +10171,12 @@ public:
 
     commitStatefulWorkerTopologyUpgradeCutover();
     resumeHotRetainedSourceRetirement(container);
+    // A routine constructive predecessor waits for its successor's readiness,
+    // not only its health; health alone does not fire this wait again.
+    if (routineStatefulReadyWaiter != 0 && container->uuid == routineStatefulReadyWaiter)
+    {
+      handleContainerWaiters(container);
+    }
   }
 
   bool hasUnsentStatefulServingLaunch(uint128_t uuid, uint128_t machineUUID) const
@@ -10597,6 +10625,15 @@ public:
     traceStatefulClientDeclaration("change-master-remove", master);
     thisBrain->mesh->stopAdvertisement(roles.client, master, false);
 
+    // During a routine version change the successor deployment owns the
+    // next writer. Promoting another predecessor member here would leave two
+    // client owners once the successor's members take the role.
+    if (next != nullptr && next->previous == this && next->adoptRoutineStatefulPredecessorClient(shardGroup))
+    {
+      masterForShardGroup.erase(shardGroup);
+      return;
+    }
+
     for (ContainerView *other : containersByShardGroup[shardGroup])
     {
       if (other == master)
@@ -10846,7 +10883,7 @@ public:
     {
       co_return;
     }
-    if (rejectRoutineStatefulVersionChangeWithoutQualifiedHandoff()) co_return;
+    if (rejectRefusedRoutineStatefulVersionChange()) co_return;
 
     String credentialFailure = {};
     if (operatorCancellationOwnsTransition == false &&
@@ -10946,7 +10983,9 @@ public:
           definitionContext.roles = container->effectiveStatefulMeshRoles(plan);
           definitionContext.topology = container->effectiveStatefulTopology(plan);
           definitionContext.advertiseClient = definitionContext.roles.client != 0 &&
-              ((plan.stateful.writerMode == StatefulWriterMode::allMasters) || !masterForShardGroup.contains(container->shardGroup));
+              ((plan.stateful.writerMode == StatefulWriterMode::allMasters) ||
+               (!masterForShardGroup.contains(container->shardGroup) &&
+                !routineStatefulPredecessorOwnsClient(container->shardGroup)));
           definitionContext.seedingAlways = plan.stateful.seedingAlways;
           definitionContext.dataStrategy = work.data;
           definitionContext.nShardGroups = nShardGroups;
@@ -11235,6 +11274,20 @@ public:
             {
               waitingOnContainers.insert_or_assign(container, ContainerState::healthy);
             }
+            if constexpr (std::is_same_v<T, StatefulWork>)
+            {
+              // Bind a constructive pair: its predecessor may retire only
+              // behind this exact successor, and only if it obtains data
+              // from its peers rather than starting empty.
+              StatefulWork *linked = work.next ? std::get_if<StatefulWork>(work.next) : nullptr;
+              if (work.lifecycle == LifecycleOp::construct && linked != nullptr &&
+                  linked->lifecycle == LifecycleOp::destruct && linked->oldContainer != nullptr &&
+                  work.data != DataStrategy::genesis && work.data != DataStrategy::none &&
+                  routineStatefulVersionChange())
+              {
+                routineStatefulRetirementSuccessors.insert_or_assign(linked->oldContainer->uuid, container->uuid);
+              }
+            }
             container->plannedWork = nullptr;
             if (replacingContainer)
             {
@@ -11371,7 +11424,46 @@ public:
           nSuspended -= 1;
         }
 
-        executeWork(*work);
+        // A routine stateful version change re-checks its policy before every
+        // step: a dead successor or an unhealthy remaining member stops the
+        // rollout before another member goes down, and a predecessor retires
+        // only behind its own healthy, runtime-ready successor.
+        String routineRefusal = {};
+        if (state != DeploymentState::failed && routineStatefulVersionChange())
+        {
+          routineRefusal = routineStatefulVersionChangeRefusal(
+              work->lifecycle == LifecycleOp::updateInPlace ? work->oldContainer : nullptr);
+          while (routineRefusal.empty() && work->lifecycle == LifecycleOp::destruct)
+          {
+            ContainerView *successor = nullptr;
+            RoutineStatefulRetirementGate gate = routineStatefulRetirementGate(work->oldContainer, successor, routineRefusal);
+            if (gate != RoutineStatefulRetirementGate::waitForSuccessor) break;
+            routineStatefulReadyWaiter = successor->uuid;
+            waitingOnContainers.insert_or_assign(successor, ContainerState::healthy);
+            nSuspended += 1;
+            co_await coro->suspend();
+            nSuspended -= 1;
+            routineStatefulReadyWaiter = 0;
+            if (state == DeploymentState::failed) break;
+            routineRefusal = routineStatefulVersionChangeRefusal();
+          }
+        }
+
+        if (routineRefusal.size() > 0)
+        {
+          restoreAbandonedRoutineStatefulPredecessors();
+          failRoutineStatefulVersionChange(routineRefusal);
+          cancelDeploymentWork(currentlyExecutingWork);
+          credentialLaunchFailed = true;
+        }
+        else
+        {
+          if (work->lifecycle == LifecycleOp::destruct && work->oldContainer != nullptr)
+          {
+            routineStatefulRetirementSuccessors.erase(work->oldContainer->uuid);
+          }
+          executeWork(*work);
+        }
       }
 
       if (credentialLaunchFailed)
@@ -11484,49 +11576,236 @@ public:
     }
   }
 
-  // A routine version successor has no generic copy/readback receipt.  Its
-  // legacy update-in-place executor retires the predecessor before dispatching
-  // the successor's spin; the constructive executor retains a predecessor
-  // only through health, without binding a native data readback to that exact
-  // source. Qualified topology and retained-storage recovery own their
-  // distinct durable handoff protocols and identify themselves below.
-  bool routineStatefulVersionChangeLacksQualifiedHandoff(void) const
+  // A routine stateful version change follows its plan.  Qualified retained
+  // storage recovery, an admitted Hot retained successor, a worker-topology
+  // upgrade and an operator cancellation own their own durable handoff
+  // protocols and remain the preferred paths when they apply; they are not
+  // routine and identify themselves below.  Every other same-application
+  // version change of a live stateful predecessor is routine:
+  //
+  // - stateful.allowUpdateInPlace: each member that fits on its own machine is
+  //   replaced in place on that machine, keeping its storage.  The serial
+  //   executor waits for each successor's health before the next member goes
+  //   down, so at most one member is down at a time.
+  // - moveConstructively: every other member is replaced constructively, one
+  //   member at a time.  The successor seeds from the surviving members and
+  //   its predecessor retires only after that exact successor is healthy and
+  //   runtime-ready.
+  // - neither (or in place only, for a member that cannot update in place):
+  //   refused.  Destroying a stateful member before its successor holds the
+  //   data is not a supported replacement.
+  //
+  // A predecessor that is not observed healthy, a successor that dies before
+  // becoming healthy, and any retirement that is not covered by a healthy
+  // runtime-ready successor fail the deployment closed without taking
+  // another member down.
+  bool routineStatefulVersionLineage(void) const
   {
-    if (!plan.isStateful || previous == nullptr || !previous->plan.isStateful ||
-        plan.config.applicationID != previous->plan.config.applicationID ||
-        plan.config.versionID == previous->plan.config.versionID ||
-        materializedStatefulRecoveryOwnsTransition || hasRetainedStorageRecoverySource ||
-        hotRetainedSuccessorTransitionQualified() ||
-        statefulWorkerTopologyUpgradePending || previous->statefulWorkerTopologyUpgradePending ||
-        operatorCancellationOwnsTransition || previous->operatorCancellationOwnsTransition)
+    return plan.isStateful && previous != nullptr && previous->plan.isStateful &&
+        plan.config.applicationID == previous->plan.config.applicationID &&
+        plan.config.versionID != previous->plan.config.versionID &&
+        !materializedStatefulRecoveryOwnsTransition && !hasRetainedStorageRecoverySource &&
+        !hotRetainedSuccessorTransitionQualified() &&
+        !statefulWorkerTopologyUpgradePending && !previous->statefulWorkerTopologyUpgradePending &&
+        !operatorCancellationOwnsTransition && !previous->operatorCancellationOwnsTransition;
+  }
+
+  bool routineStatefulVersionChange(void) const
+  {
+    if (!routineStatefulVersionLineage())
     {
       return false;
     }
 
-    // Runtime inventory can be stale across a controller restart.  Until the
-    // predecessor has reached the terminal destroyed state, it may still own
-    // storage or serve a route; do not infer that a missing ready observation
-    // permits the legacy source-first executor.
+    // Until the predecessor has reached the terminal destroyed state, it may
+    // still own storage or serve a route.
     return std::any_of(previous->containers.begin(), previous->containers.end(),
                        [](const ContainerView *container) {
                          return container != nullptr && container->state != ContainerState::destroyed;
                        });
   }
 
-  static String routineStatefulHandoffFailure()
+  static bool routineStatefulMemberRetiring(const ContainerView *container)
   {
-    return String("routine stateful version change lacks a qualified constructive copy and verified data readback; use a qualified retained-storage recovery or topology handoff"_ctv);
+    return container->state == ContainerState::aboutToDestroy ||
+        container->state == ContainerState::destroying ||
+        container->state == ContainerState::destroyed;
   }
 
-  bool rejectRoutineStatefulVersionChangeWithoutQualifiedHandoff()
+  // Empty when the routine transition may take its next step. `replacing` is
+  // the predecessor an in-place step is about to take down; every other live
+  // predecessor must still be healthy.  Runtime inventory can be stale across
+  // a controller restart, so a predecessor that has not been observed healthy
+  // never authorizes taking another member down.
+  String routineStatefulVersionChangeRefusal(const ContainerView *replacing = nullptr) const
   {
-    if (!routineStatefulVersionChangeLacksQualifiedHandoff()) return false;
-    if (state != DeploymentState::failed)
+    String reason = {};
+    if (!routineStatefulVersionChange()) return reason;
+    if (!plan.stateful.allowUpdateInPlace && !plan.moveConstructively)
     {
-      state = DeploymentState::failed;
-      stateChangedAtMs = Time::now<TimeResolution::ms>();
-      thisBrain->deploymentFailed(this, plan.config.applicationID, plan.config.deploymentID(),
-                                  routineStatefulHandoffFailure(), generateReport());
+      reason.assign("stateful version change refused: the plan allows neither update in place nor constructive replacement, so a member would be retired before its successor holds its data"_ctv);
+      return reason;
+    }
+    if (routineStatefulSuccessorFailed)
+    {
+      reason.assign("stateful version change halted: a successor member failed before becoming healthy, so no further member is taken down"_ctv);
+      return reason;
+    }
+    for (const ContainerView *container : previous->containers)
+    {
+      if (container == nullptr || container == replacing || routineStatefulMemberRetiring(container)) continue;
+      if (container->state != ContainerState::healthy)
+      {
+        reason.snprintf<"stateful version change refused: predecessor member {itoa} is in state {itoa}, not healthy; replacing another member would take more than one member down"_ctv>(
+            uint64_t(container->uuid), uint64_t(container->state));
+        return reason;
+      }
+    }
+    return reason;
+  }
+
+  void failRoutineStatefulVersionChange(String reason)
+  {
+    if (state == DeploymentState::failed) return;
+    std::fprintf(stderr, "Prodigy deployment %llu: %s\n",
+                 static_cast<unsigned long long>(plan.config.deploymentID()), reason.c_str());
+    state = DeploymentState::failed;
+    stateChangedAtMs = Time::now<TimeResolution::ms>();
+    thisBrain->deploymentFailed(this, plan.config.applicationID, plan.config.deploymentID(),
+                                reason, generateReport());
+  }
+
+  bool rejectRefusedRoutineStatefulVersionChange()
+  {
+    String refusal = routineStatefulVersionChangeRefusal();
+    if (refusal.empty()) return false;
+    failRoutineStatefulVersionChange(refusal);
+    return true;
+  }
+
+  enum class RoutineStatefulRetirementGate : uint8_t {
+    retire,
+    waitForSuccessor,
+    refuse
+  };
+
+  // A routine predecessor retires only behind the exact constructive successor
+  // the executor launched for it, once that successor is healthy and
+  // runtime-ready.  Without such a successor, a predecessor may retire only
+  // when this deployment's own healthy, runtime-ready members already cover
+  // its full target (a recovered transition whose links were lost).  A plan
+  // that would retire predecessors ahead of their successors, including a
+  // whole-set replacement, never satisfies either condition.
+  RoutineStatefulRetirementGate routineStatefulRetirementGate(
+      ContainerView *predecessor, ContainerView *&successor, String& reason)
+  {
+    successor = nullptr;
+    if (!routineStatefulVersionChange() || predecessor == nullptr || !previous->containers.contains(predecessor))
+      return RoutineStatefulRetirementGate::retire;
+
+    if (auto linked = routineStatefulRetirementSuccessors.find(predecessor->uuid);
+        linked != routineStatefulRetirementSuccessors.end())
+    {
+      auto canonical = thisBrain->containers.find(linked->second);
+      ContainerView *candidate = canonical == thisBrain->containers.end() ? nullptr : canonical->second;
+      if (candidate == nullptr || !containers.contains(candidate) || routineStatefulMemberRetiring(candidate))
+      {
+        reason.snprintf<"stateful version change halted: the constructive successor of member {itoa} is gone, so that member is retained"_ctv>(
+            uint64_t(predecessor->uuid));
+        return RoutineStatefulRetirementGate::refuse;
+      }
+      if (candidate->state == ContainerState::healthy && candidate->runtimeReady)
+        return RoutineStatefulRetirementGate::retire;
+      successor = candidate;
+      return RoutineStatefulRetirementGate::waitForSuccessor;
+    }
+
+    bool covered = nTarget() > 0 && nHealthy() >= nTarget();
+    ContainerView *notReady = nullptr;
+    for (ContainerView *container : containers)
+    {
+      if (!covered) break;
+      if (container == nullptr || container->state == ContainerState::destroyed) continue;
+      if (container->state != ContainerState::healthy) covered = false;
+      else if (!container->runtimeReady && notReady == nullptr) notReady = container;
+    }
+    if (covered && notReady != nullptr)
+    {
+      successor = notReady;
+      return RoutineStatefulRetirementGate::waitForSuccessor;
+    }
+    if (covered) return RoutineStatefulRetirementGate::retire;
+    reason.snprintf<"stateful version change refused: member {itoa} would be retired before a healthy runtime-ready successor holds its data; replacement must be in place or constructive, one member at a time"_ctv>(
+        uint64_t(predecessor->uuid));
+    return RoutineStatefulRetirementGate::refuse;
+  }
+
+  // Abandoning queued routine work must not leave a still-serving predecessor
+  // marked for retirement: its planned destruction never ran.
+  void restoreAbandonedRoutineStatefulPredecessors(void)
+  {
+    if (previous == nullptr) return;
+    for (DeploymentWork *meta : toSchedule)
+    {
+      StatefulWork *work = meta ? std::get_if<StatefulWork>(meta) : nullptr;
+      if (work == nullptr || work->lifecycle != LifecycleOp::destruct || work->oldContainer == nullptr) continue;
+      ContainerView *container = work->oldContainer;
+      if (previous->containers.contains(container) && container->state == ContainerState::aboutToDestroy)
+        container->state = ContainerState::healthy;
+    }
+  }
+
+  // Single-writer client ownership follows the version change instead of
+  // forking it.  While the predecessor's selected client owner is still live,
+  // a successor member must not advertise a second client service for the
+  // same shard group.
+  bool routineStatefulPredecessorOwnsClient(uint32_t shardGroup) const
+  {
+    if (plan.stateful.writerMode == StatefulWriterMode::allMasters || !routineStatefulVersionLineage()) return false;
+    auto master = previous->masterForShardGroup.find(shardGroup);
+    return master != previous->masterForShardGroup.end() && master->second != nullptr &&
+        previous->containers.contains(master->second) &&
+        master->second->state != ContainerState::destroying && master->second->state != ContainerState::destroyed;
+  }
+
+  // Called by the predecessor when its client owner retires during a routine
+  // version change: the client role moves to a live successor member, never
+  // to another predecessor member, so exactly one writer owns the shard.
+  bool adoptRoutineStatefulPredecessorClient(uint32_t shardGroup)
+  {
+    if (plan.stateful.writerMode == StatefulWriterMode::allMasters || !routineStatefulVersionLineage()) return false;
+    if (auto existing = masterForShardGroup.find(shardGroup);
+        existing != masterForShardGroup.end() && existing->second != nullptr &&
+        containers.contains(existing->second) && !routineStatefulMemberRetiring(existing->second))
+      return true;
+
+    ContainerView *selected = nullptr;
+    uint32_t selectedRank = 0;
+    for (ContainerView *candidate : containers)
+    {
+      if (candidate == nullptr || !candidate->isStateful || candidate->shardGroup != shardGroup ||
+          candidate->deploymentID != plan.config.deploymentID() ||
+          !prodigyStatefulTopologyServesClients(candidate->effectiveStatefulTopology(plan))) continue;
+      uint32_t rank = 0;
+      if (candidate->state == ContainerState::healthy) rank = candidate->runtimeReady ? 3 : 2;
+      else if (candidate->state == ContainerState::scheduled) rank = 1;
+      if (rank > selectedRank)
+      {
+        selected = candidate;
+        selectedRank = rank;
+      }
+    }
+    if (selected == nullptr) return false;
+
+    StatefulMeshRoles roles = statefulMeshRolesForShardGroup(shardGroup);
+    if (roles.client == 0) return false;
+    masterForShardGroup.insert_or_assign(shardGroup, selected);
+    uint16_t port = selected->getRandomAdvertisementPort();
+    selected->advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, port));
+    traceStatefulClientDeclaration("version-change-adopt", selected);
+    if (selected->state == ContainerState::healthy)
+    {
+      thisBrain->mesh->advertise(roles.client, selected, port, false);
     }
     return true;
   }
@@ -11724,7 +12003,7 @@ public:
   // this calculates a deployment of an application over a cluster, including transitioning from the last version(s) to this most recent
   void architect(CoroutineStack *coro, bool onlyMeasure, bool allowCompactionForScheduling = true, bool allowNewMachinesForScheduling = true)
   {
-    if (!onlyMeasure && rejectRoutineStatefulVersionChangeWithoutQualifiedHandoff()) co_return;
+    if (!onlyMeasure && rejectRefusedRoutineStatefulVersionChange()) co_return;
     if (plan.isStateful)
     {
       prodigyLogDeployHeapSnapshot(
@@ -11786,6 +12065,28 @@ public:
             BrainBase::neuronControlStreamActive(container->machine) == false ||
             replacementFit(container, MachineResourcesDelta {}, credited) == 0)
         {
+          co_return;
+        }
+      }
+    }
+
+    // A routine plan that permits only in-place replacement must be able to
+    // update every live member in place. Otherwise the generic placer below
+    // would pair a destroy-first relocation with an empty successor.
+    if (!onlyMeasure && !plan.moveConstructively && routineStatefulVersionChange())
+    {
+      for (ContainerView *container : previous->containers)
+      {
+        if (container == nullptr || container->plannedWork != nullptr || routineStatefulMemberRetiring(container)) continue;
+        MachineResourcesDelta credited;
+        if (container->machine == nullptr ||
+            BrainBase::neuronControlStreamActive(container->machine) == false ||
+            replacementFit(container, MachineResourcesDelta {}, credited) == 0)
+        {
+          String refusal = {};
+          refusal.snprintf<"stateful version change refused: member {itoa} cannot be updated in place on its machine and the plan does not allow constructive replacement"_ctv>(
+              uint64_t(container->uuid));
+          failRoutineStatefulVersionChange(refusal);
           co_return;
         }
       }

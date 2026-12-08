@@ -1268,9 +1268,11 @@ static void testRawClonedChildCredentialTransition(TestSuite& suite)
 
 static void testInplacePairingOrder(TestSuite& suite)
 {
-  // An unqualified in-place successor must not reach pairing or bootstrap
-  // serialization at all: both predecessor sibling routes remain protected
-  // until a typed handoff owner supplies the required receipts.
+  // A routine stateful version change whose plan allows update in place
+  // proceeds in place. An in-place successor must not serialize the replaced
+  // local sibling into its bootstrap pairing set while the durable receipt is
+  // pending. It may retain still-live remote siblings.
+  for (bool durableReceipt : {false, true})
   {
   ScopedFreshRing ring;
   TestBrain brain = {};
@@ -1344,20 +1346,128 @@ static void testInplacePairingOrder(TestSuite& suite)
   seedOldSibling(oldLocal, localMachine, uint128_t(0x19208101), uint128_t(0x19208101), 31'001);
   seedOldSibling(oldRemote, remoteMachine, uint128_t(0x19208102), uint128_t(0x19208102), 31'002);
 
-  // This fixture used to drive the generic source-first update path directly.
-  // That path is now intentionally fenced: these synthetic siblings have no
-  // retained-storage/topology handoff or application-owned final receipt.
-  // Serving-authority behavior itself is covered by the dedicated authority
-  // unit; here prove the ordinary deployment owner preserves both routes.
+  successor.scheduleStatefulUpdateInPlace(&oldLocal);
+  StatefulWork *work = std::get_if<StatefulWork>(successor.toSchedule[0]);
+  ContainerView *green = work ? work->container : nullptr;
   if (controlReady)
   {
     successor.schedule(nullptr);
   }
-  suite.expect(successor.state == DeploymentState::failed && successor.toSchedule.empty() &&
-                   oldLocal.state == ContainerState::healthy && oldRemote.state == ContainerState::healthy &&
-                   brain.mesh->isAdvertising(siblingService, &oldLocal) &&
-                   brain.mesh->isAdvertising(siblingService, &oldRemote),
-               "inplace_pairing_order_unqualified_routine_update_fails_without_retiring_siblings");
+
+  suite.expect(green != nullptr && brain.pendingRuntimePersistence.empty() &&
+                   oldLocal.state == ContainerState::healthy &&
+                   brain.lastServingLaunchPlan.uuid == green->uuid &&
+                   brain.lastServingLaunchPlan.subscriptions.size() > 0,
+               "serving_launch_pending_authority_preserves_exact_plan_and_predecessor");
+  suite.expect(green && successor.hasUnsentStatefulServingLaunch(green->uuid, localMachine.uuid) &&
+                   !successor.hasUnsentStatefulServingLaunch(green->uuid, remoteMachine.uuid),
+               "serving_launch_unsent_receipt_binds_exact_machine");
+  const uint32_t admissionCalls = brain.servingLaunchCalls;
+  brain.servingRecoveryReady = false;
+  successor.resumeDurableContainerSpinsAfterServingAuthority();
+  suite.expect(brain.servingLaunchCalls == admissionCalls && brain.pendingRuntimePersistence.empty(),
+               "serving_launch_inventory_barrier_blocks_deferred_retry");
+  brain.servingRecoveryReady = true;
+  successor.resumeDurableContainerSpinsAfterServingAuthority();
+  suite.expect(brain.servingLaunchCalls == admissionCalls + 1 && brain.pendingRuntimePersistence.empty(),
+               "serving_launch_pending_retry_is_one_bounded_attempt");
+  brain.servingLaunchAdmission = BrainBase::StatefulServingLaunchAdmission::ready;
+  successor.resumeDurableContainerSpinsAfterServingAuthority();
+
+  suite.expect(green && !successor.hasUnsentStatefulServingLaunch(green->uuid, localMachine.uuid),
+               "serving_launch_admitted_launch_is_not_an_unsent_reservation");
+  suite.expect(green != nullptr && brain.pendingRuntimePersistence.size() == 1 &&
+                   oldLocal.state == ContainerState::healthy && brain.containers.contains(oldLocal.uuid),
+               "inplace_pairing_order_holds_healthy_predecessor_until_durable_receipt");
+  suite.expect(green != nullptr && green->subscribedTo.hasEntryFor(siblingService, &oldLocal) == false,
+               "inplace_pairing_order_excludes_local_sibling_while_receipt_pending");
+  suite.expect(green != nullptr && green->subscribedTo.hasEntryFor(siblingService, &oldRemote),
+               "inplace_pairing_order_preserves_live_remote_sibling_pairing");
+  ContainerPlan capturedSuccessor = green ? green->generatePlan(successor.plan, successor.nShardGroups) : ContainerPlan {};
+  bool capturedOldLocal = false;
+  bool capturedRemote = false;
+  for (const auto& [service, pairings] : capturedSuccessor.subscriptionPairings)
+  {
+    (void)service;
+    for (const SubscriptionPairing& pairing : pairings)
+    {
+      capturedOldLocal |= pairing.address == oldLocal.pairingAddress();
+      capturedRemote |= pairing.address == oldRemote.pairingAddress();
+    }
+  }
+  suite.expect(green != nullptr && capturedOldLocal == false && capturedRemote,
+               "inplace_pairing_order_pending_canonical_capture_excludes_local_and_retains_remote");
+
+  brain.finishRuntimePersistence(durableReceipt);
+  brain.holdRuntimePersistence = false;
+
+  suite.expect(
+      durableReceipt ? (oldLocal.state == ContainerState::destroying && brain.containers.contains(oldLocal.uuid) &&
+                        previous.containers.contains(&oldLocal) == false &&
+                        brain.mesh->isAdvertising(siblingService, &oldLocal) == false &&
+                        oldLocal.destructionWaiterDeploymentID == successor.plan.config.deploymentID())
+                     : (oldLocal.state == ContainerState::healthy && brain.containers.contains(oldLocal.uuid) &&
+                        oldLocal.destructionWaiterDeploymentID == 0 && brain.mesh->isAdvertising(siblingService, &oldLocal)),
+      durableReceipt ? "inplace_pairing_order_success_receipt_retires_predecessor"
+                     : "inplace_pairing_order_failed_receipt_preserves_predecessor_mesh");
+
+  NeuronContainerBootstrap bootstrap = {};
+  uint128_t queuedReplacement = 0;
+  bool decodedSpin = false;
+  uint8_t *cursor = localMachine.neuron.wBuffer.data();
+  uint8_t *terminal = cursor + localMachine.neuron.wBuffer.size();
+  while (cursor < terminal)
+  {
+    Message *message = reinterpret_cast<Message *>(cursor);
+    if (message->size == 0)
+    {
+      break;
+    }
+    if (NeuronTopic(message->topic) == NeuronTopic::spinContainer)
+    {
+      uint8_t *args = message->args;
+      String serialized = {};
+      Message::extractArg<ArgumentNature::fixed>(args, queuedReplacement);
+      Message::extractToStringView(args, serialized);
+      decodedSpin = BitseryEngine::deserializeSafe(serialized, bootstrap);
+      break;
+    }
+    cursor += message->size;
+  }
+  bool serializedOldLocal = false;
+  bool serializedRemote = false;
+  for (const auto& [service, pairings] : bootstrap.plan.subscriptionPairings)
+  {
+    (void)service;
+    for (const SubscriptionPairing& pairing : pairings)
+    {
+      serializedOldLocal |= pairing.address == oldLocal.pairingAddress();
+      serializedRemote |= pairing.address == oldRemote.pairingAddress();
+    }
+  }
+  suite.expect(durableReceipt ? (decodedSpin && queuedReplacement == oldLocal.uuid) : !decodedSpin,
+               durableReceipt ? "inplace_pairing_order_success_receipt_emits_replacement_spin"
+                              : "inplace_pairing_order_failed_receipt_emits_no_spin");
+  const auto bytesAfterReceipt = localMachine.neuron.wBuffer.size();
+  successor.resumeDurableContainerSpinsAfterServingAuthority();
+  suite.expect(localMachine.neuron.wBuffer.size() == bytesAfterReceipt,
+               "serving_launch_duplicate_authority_resume_does_not_duplicate_spin");
+  suite.expect(durableReceipt ? (decodedSpin && serializedOldLocal == false && serializedRemote) : true,
+               "inplace_pairing_order_bootstrap_serializes_only_live_remote_sibling");
+
+  // Complete the scheduler before destroying stack-owned fixture containers.
+  successor.previous = nullptr;
+  if (green && durableReceipt)
+  {
+    successor.containerIsHealthy(green);
+    brain.mesh->stopAllSubscriptions(green);
+    brain.mesh->stopAllAdvertisments(green);
+    successor.containers.erase(green);
+    while (successor.containersByShardGroup.eraseEntry(green->shardGroup, green)) {}
+    brain.containers.erase(green->uuid);
+    localMachine.removeContainerIndexEntry(green->deploymentID, green);
+    delete green;
+  }
   brain.mesh->stopAllSubscriptions(&oldLocal);
   brain.mesh->stopAllAdvertisments(&oldLocal);
   brain.mesh->stopAllSubscriptions(&oldRemote);
@@ -2040,14 +2150,12 @@ static void testRecoveredPlannedStatefulIntermediateTarget(TestSuite& suite)
     const int64_t secondMemory = machines[1].memoryMB_available;
     const int64_t firstStorage = machines[0].storageMB_available;
     const int64_t secondStorage = machines[1].storageMB_available;
-    intermediate.state = DeploymentState::deploying;
-    intermediate.architect(nullptr, false);
-    suite.expect(intermediate.state == DeploymentState::failed && intermediate.toSchedule.empty() &&
-                     intermediate.containers.size() == 2 && predecessor.nHealthy() == 3,
-                 "retained_hot_chain_preserves_predecessor_and_reservations_without_admission");
-
-    // Exercise reservation rebinding with the materialized recovery owner active.
-    intermediate.materializedStatefulRecoveryOwnsTransition = true;
+    // Without a retained admission this is a routine in-place version change
+    // of a healthy predecessor: it follows its plan and rebinds the exact
+    // reservations rather than failing.
+    suite.expect(intermediate.routineStatefulVersionChange() &&
+                     intermediate.routineStatefulVersionChangeRefusal().empty(),
+                 "retained_hot_chain_routine_in_place_successor_follows_its_plan");
     intermediate.state = DeploymentState::deploying;
     intermediate.architect(nullptr, false);
     uint32_t rebound = 0;
@@ -4910,6 +5018,578 @@ static bool admitHotRetainedTestHandoff(
       prodigyUpsertHotRetainedHandoff(journal, handoff);
 }
 
+// A three-member, one-shard stateful predecessor on three racks, with a
+// version successor linked to it, plus optional empty machines on their own
+// racks. Deployments and predecessor views live on the heap because the
+// ordinary retirement path deletes them. Nametag's Hot/Cold/Radar/Pulse
+// (allMasters) and Truth (localSingleWriter) database plans all set both
+// moveConstructively and stateful.allowUpdateInPlace.
+struct RoutineStatefulVersionFixture {
+  TestBrain brain = {};
+  BrainBase *savedBrain = nullptr;
+  Rack racks[6] = {};
+  Machine machines[6] = {};
+  ScopedSocketPair sockets[6] = {};
+  uint32_t nMachines = 3;
+  ApplicationDeployment *source = nullptr;
+  ApplicationDeployment *successor = nullptr;
+  ContainerView *members[3] = {};
+  StatefulMeshRoles roles = {};
+  bool ready = false;
+
+  RoutineStatefulVersionFixture(TestSuite& suite, StatefulWriterMode writerMode,
+                                bool allowUpdateInPlace, bool moveConstructively, uint32_t spareMachines = 0)
+  {
+    savedBrain = thisBrain;
+    thisBrain = &brain;
+    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.datacenterFragment = 1;
+    ready = true;
+    nMachines = 3 + std::min<uint32_t>(spareMachines, 3);
+    for (uint32_t index = 0; index < nMachines; ++index)
+    {
+      racks[index].uuid = 19'870'100 + index;
+      brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+      ready = sockets[index].create(suite, "routine_stateful_fixture_creates_control_socket") && ready;
+      String slug = {};
+      slug.snprintf<"routine-stateful-{itoa}"_ctv>(uint64_t(index));
+      if (ready)
+        ready = seedSchedulableMachine(brain, racks[index], machines[index], uint128_t(0x19870001 + index),
+                                       0x0a0000e0 + index, slug, sockets[index]) && ready;
+      machines[index].fragment = 0x198700 + index;
+      machines[index].reportedDatacenterFragment = brain.brainConfig.datacenterFragment;
+      machines[index].reportedFragment = machines[index].fragment;
+    }
+
+    constexpr uint16_t app = 19'870;
+    source = new ApplicationDeployment();
+    seedCommonPlan(*source, true);
+    source->plan.config.applicationID = app;
+    source->plan.config.versionID = 1;
+    source->plan.config.type = ApplicationType::stateful;
+    source->plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    source->plan.config.msTilHealthy = 10'000;
+    source->plan.config.sTilHealthcheck = 15;
+    source->plan.config.sTilKillable = 30;
+    source->plan.stateful.clientPrefix = (uint64_t(app) << 48) | (uint64_t(1) << 40);
+    source->plan.stateful.siblingPrefix = (uint64_t(app) << 48) | (uint64_t(2) << 40);
+    source->plan.stateful.cousinPrefix = (uint64_t(app) << 48) | (uint64_t(3) << 40);
+    source->plan.stateful.seedingPrefix = (uint64_t(app) << 48) | (uint64_t(4) << 40);
+    source->plan.stateful.shardingPrefix = (uint64_t(app) << 48) | (uint64_t(5) << 40);
+    source->plan.stateful.writerMode = writerMode;
+    source->plan.stateful.neverShard = true;
+    source->plan.stateful.allowUpdateInPlace = allowUpdateInPlace;
+    source->plan.moveConstructively = moveConstructively;
+    source->plan.canaryCount = 0;
+    source->state = DeploymentState::running;
+    source->nShardGroups = 1;
+    source->nTargetBase = source->nDeployedBase = source->nHealthyBase = 3;
+    roles = StatefulMeshRoles::forShardGroup(source->plan.stateful, app, 0);
+
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      ContainerView *container = new ContainerView();
+      members[index] = container;
+      container->uuid = uint128_t(0x19870101 + index);
+      container->deploymentID = source->plan.config.deploymentID();
+      container->applicationID = app;
+      container->isStateful = true;
+      container->lifetime = ApplicationLifetime::base;
+      container->shardGroup = 0;
+      container->fragment = uint8_t(20 + index);
+      container->machine = &machines[index];
+      container->meshAddress = uint128_t(0x19870101 + index);
+      container->state = ContainerState::healthy;
+      container->runtimeReady = true;
+      machines[index].usedContainerFragments.insert(container->fragment);
+      machines[index].upsertContainerIndexEntry(container->deploymentID, container);
+      prodigyDebitMachineScalarResources(&machines[index], source->plan.config, 1);
+      source->containers.insert(container);
+      source->containersByShardGroup.insert(0, container);
+      source->countPerMachine[&machines[index]] = 1;
+      source->countPerRack[&racks[index]] = 1;
+      source->racksByShardGroup[0].insert(&racks[index]);
+      brain.containers.insert_or_assign(container->uuid, container);
+      const uint16_t seedingPort = uint16_t(32'100 + index);
+      container->advertisements.emplace(roles.seeding, Advertisement(roles.seeding, ContainerState::healthy, ContainerState::destroying, seedingPort));
+      container->advertisingOnPorts.insert(seedingPort);
+      brain.mesh->advertise(roles.seeding, container, seedingPort, false);
+    }
+    if (writerMode != StatefulWriterMode::allMasters)
+    {
+      // The first member is the predecessor's selected client owner.
+      const uint16_t clientPort = 32'200;
+      members[0]->advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, clientPort));
+      members[0]->advertisingOnPorts.insert(clientPort);
+      brain.mesh->advertise(roles.client, members[0], clientPort, false);
+      source->masterForShardGroup.insert_or_assign(0, members[0]);
+    }
+
+    successor = new ApplicationDeployment();
+    successor->plan = source->plan;
+    successor->plan.config.versionID = 2;
+    successor->previous = source;
+    source->next = successor;
+    successor->state = DeploymentState::waitingToDeploy;
+    brain.deployments.insert_or_assign(source->plan.config.deploymentID(), source);
+    brain.deployments.insert_or_assign(successor->plan.config.deploymentID(), successor);
+    brain.deploymentsByApp.insert_or_assign(app, successor);
+  }
+
+  // A completed successor deletes its predecessor deployment.
+  bool sourceLive(void) const
+  {
+    return source != nullptr && successor != nullptr && successor->previous == source;
+  }
+
+  // Still serving: healthy, or healthy with a planned (not yet executed)
+  // retirement.
+  bool predecessorLive(uint32_t index) const
+  {
+    return sourceLive() && source->containers.contains(members[index]) &&
+        (members[index]->state == ContainerState::healthy || members[index]->state == ContainerState::aboutToDestroy);
+  }
+
+  bool allPredecessorsHealthy(void) const
+  {
+    for (uint32_t index = 0; index < 3; ++index)
+      if (!sourceLive() || !source->containers.contains(members[index]) ||
+          members[index]->state != ContainerState::healthy || members[index]->plannedWork != nullptr) return false;
+    return true;
+  }
+
+  uint32_t livePredecessors(void) const
+  {
+    uint32_t live = 0;
+    for (uint32_t index = 0; index < 3; ++index) live += predecessorLive(index) ? 1 : 0;
+    return live;
+  }
+
+  // Healthy members of the shard across both versions.
+  uint32_t healthyMembers(void) const
+  {
+    uint32_t healthy = livePredecessors();
+    for (ContainerView *container : successor->containers)
+      if (container && container->state == ContainerState::healthy) ++healthy;
+    return healthy;
+  }
+
+  uint32_t clientAdvertisers(void) const
+  {
+    uint32_t advertisers = 0;
+    for (uint32_t index = 0; index < 3; ++index)
+      if (sourceLive() && source->containers.contains(members[index]) &&
+          brain.mesh->isAdvertising(roles.client, members[index])) ++advertisers;
+    for (ContainerView *container : successor->containers)
+      if (container && brain.mesh->isAdvertising(roles.client, container)) ++advertisers;
+    return advertisers;
+  }
+
+  uint32_t clientDeclarations(void) const
+  {
+    uint32_t declared = 0;
+    for (uint32_t index = 0; index < 3; ++index)
+      if (sourceLive() && source->containers.contains(members[index]) &&
+          members[index]->advertisements.contains(roles.client)) ++declared;
+    for (ContainerView *container : successor->containers)
+      if (container && container->advertisements.contains(roles.client)) ++declared;
+    return declared;
+  }
+
+  ContainerView *launchedSuccessor(ContainerView *exclude1 = nullptr, ContainerView *exclude2 = nullptr) const
+  {
+    for (ContainerView *container : successor->containers)
+      if (container && container != exclude1 && container != exclude2 &&
+          (container->state == ContainerState::scheduled || container->state == ContainerState::healthy) &&
+          !(container->state == ContainerState::healthy && container->runtimeReady)) return container;
+    return nullptr;
+  }
+
+  // The predecessor whose retirement the executor is currently holding.
+  ContainerView *heldRetirement(void) const
+  {
+    for (DeploymentWork *meta : successor->toSchedule)
+      if (StatefulWork *work = meta ? std::get_if<StatefulWork>(meta) : nullptr;
+          work && work->lifecycle == LifecycleOp::destruct) return work->oldContainer;
+    return nullptr;
+  }
+
+  // Leave no headroom on the predecessors' machines: a successor that asks for
+  // more than its predecessor's credit cannot update in place there.
+  void fillPredecessorMachines(void)
+  {
+    for (uint32_t index = 0; index < 3; ++index) machines[index].memoryMB_available = 0;
+  }
+
+  ContainerView *destroyingPredecessor(void) const
+  {
+    for (ContainerView *member : members)
+      if (member && member->state == ContainerState::destroying) return member;
+    return nullptr;
+  }
+
+  // Acknowledge an old member's kill so the executor can proceed.
+  void acknowledgeRetired(ContainerView *container)
+  {
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      if (members[index] != container) continue;
+      if (container->state == ContainerState::destroying) successor->containerDestroyed(container);
+      members[index] = nullptr;
+    }
+  }
+
+  ~RoutineStatefulVersionFixture()
+  {
+    // The deployments and any surviving views are intentionally leaked: the
+    // owners under test may already have released some of them, and the unit
+    // only needs the brain-global indexes and the active brain restored.
+    brain.deployments.clear();
+    brain.deploymentsByApp.clear();
+    brain.containers.clear();
+    for (uint32_t index = 0; index < nMachines; ++index)
+    {
+      racks[index].machines.erase(&machines[index]);
+      brain.machines.erase(&machines[index]);
+      brain.racks.erase(racks[index].uuid);
+    }
+    thisBrain = savedBrain;
+  }
+};
+
+static bool routineStatefulMemberIsReplacedInPlace(Machine& machine, uint128_t predecessor, ContainerView *successor)
+{
+  uint8_t *cursor = machine.neuron.wBuffer.data();
+  uint8_t *terminal = cursor + machine.neuron.wBuffer.size();
+  while (cursor < terminal)
+  {
+    Message *message = reinterpret_cast<Message *>(cursor);
+    if (message->size == 0) break;
+    if (NeuronTopic(message->topic) == NeuronTopic::spinContainer)
+    {
+      uint8_t *args = message->args;
+      uint128_t replacement = 0;
+      String serialized = {};
+      NeuronContainerBootstrap bootstrap = {};
+      Message::extractArg<ArgumentNature::fixed>(args, replacement);
+      Message::extractToStringView(args, serialized);
+      if (replacement == predecessor && BitseryEngine::deserializeSafe(serialized, bootstrap) &&
+          successor != nullptr && bootstrap.plan.uuid == successor->uuid)
+        return true;
+    }
+    cursor += message->size;
+  }
+  return false;
+}
+
+// allowUpdateInPlace (with moveConstructively, as Nametag's plans set both):
+// each member is replaced on its own machine, keeping its storage (the spin
+// names the predecessor whose storage it inherits), one member at a time,
+// including a vertical resize that still fits there. A successor that dies before health halts the rollout
+// before another member goes down.
+static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "routine_inplace_fixture_ready");
+  if (!fixture.ready) return;
+  // Vertical scaling that still fits on each member's machine stays in place.
+  successor->plan.config.memoryMB *= 2;
+
+  successor->deploy();
+  ContainerView *first = fixture.launchedSuccessor();
+  uint32_t replacedIndex = 3;
+  for (uint32_t index = 0; index < 3; ++index)
+    if (first && fixture.members[index] && first->machine == fixture.members[index]->machine) replacedIndex = index;
+  suite.expect(successor->state == DeploymentState::deploying && fixture.brain.failureCount == 0 &&
+                   first != nullptr && replacedIndex < 3 && fixture.livePredecessors() == 2 &&
+                   fixture.members[replacedIndex]->state == ContainerState::destroying &&
+                   successor->toSchedule.size() == 2,
+               "routine_inplace_takes_exactly_one_member_down");
+  suite.expect(first && replacedIndex < 3 &&
+                   routineStatefulMemberIsReplacedInPlace(fixture.machines[replacedIndex], fixture.members[replacedIndex]->uuid, first),
+               "routine_inplace_successor_inherits_its_predecessor_storage_on_the_same_machine");
+  bool queuedInPlace = successor->toSchedule.size() == 2;
+  for (DeploymentWork *meta : successor->toSchedule)
+  {
+    StatefulWork *work = std::get_if<StatefulWork>(meta);
+    queuedInPlace = queuedInPlace && work && work->lifecycle == LifecycleOp::updateInPlace &&
+        work->oldContainer && work->container && work->container->machine == work->oldContainer->machine &&
+        work->oldContainer->state == ContainerState::healthy;
+  }
+  suite.expect(queuedInPlace, "routine_inplace_queues_remaining_members_in_place_without_touching_them");
+
+  if (replacedIndex < 3) fixture.acknowledgeRetired(fixture.members[replacedIndex]);
+  suite.expect(fixture.livePredecessors() == 2 && successor->toSchedule.size() == 2,
+               "routine_inplace_waits_for_successor_health_before_next_member");
+
+  successor->containerIsHealthy(first);
+  ContainerView *second = fixture.launchedSuccessor(first);
+  suite.expect(second != nullptr && fixture.livePredecessors() == 1 && fixture.healthyMembers() == 2 &&
+                   successor->toSchedule.size() == 1 && fixture.brain.failureCount == 0,
+               "routine_inplace_replaces_next_member_only_after_previous_successor_is_healthy");
+
+  // The second successor dies before becoming healthy: the remaining member
+  // must stay in service and the rollout fails closed.
+  if (second) ProdigyDeploymentTargetTestAccess::destroyPlannedContainer(*successor, second);
+  suite.expect(successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
+                   fixture.brain.lastFailureMessage.equals(
+                       "stateful version change halted: a successor member failed before becoming healthy, so no further member is taken down"_ctv) &&
+                   fixture.livePredecessors() == 1 && successor->toSchedule.empty(),
+               "routine_inplace_dead_successor_halts_before_taking_another_member_down");
+}
+
+// moveConstructively, all-masters, with Nametag's flags (in place is allowed
+// but impossible: the resized successor outgrows its predecessors' full
+// machines): every successor seeds from its surviving peers on another
+// machine, and each predecessor retires only after its own successor is
+// healthy and runtime-ready. Healthy members never drop below three.
+static void testRoutineStatefulConstructiveAllMastersSeedsThenRetires(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true, 3);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "routine_constructive_fixture_ready");
+  if (!fixture.ready) return;
+  fixture.fillPredecessorMachines();
+  successor->plan.config.memoryMB *= 2;
+
+  successor->deploy();
+  suite.expect(successor->state == DeploymentState::deploying && fixture.brain.failureCount == 0 &&
+                   successor->containers.size() == 3 && successor->toSchedule.size() == 5,
+               "routine_constructive_plans_one_successor_per_member");
+  bool seededPairs = true;
+  for (DeploymentWork *meta : successor->toSchedule)
+  {
+    StatefulWork *work = std::get_if<StatefulWork>(meta);
+    if (work && work->lifecycle == LifecycleOp::construct)
+      seededPairs = seededPairs && work->data == DataStrategy::seeding && work->next != nullptr &&
+          std::get_if<StatefulWork>(work->next) && std::get_if<StatefulWork>(work->next)->lifecycle == LifecycleOp::destruct;
+  }
+  bool placedElsewhere = true;
+  for (ContainerView *container : successor->containers)
+    placedElsewhere = placedElsewhere && container && container->machine != &fixture.machines[0] &&
+        container->machine != &fixture.machines[1] && container->machine != &fixture.machines[2];
+  suite.expect(seededPairs && placedElsewhere, "routine_constructive_pairs_each_seeding_successor_with_one_predecessor");
+
+  ContainerView *retired[3] = {};
+  ContainerView *launched[3] = {};
+  bool everyRoundHeld = true;
+  bool everyRoundSeeded = true;
+  bool healthyFloorHeld = true;
+  for (uint32_t round = 0; round < 3; ++round)
+  {
+    launched[round] = fixture.launchedSuccessor(round > 0 ? launched[round - 1] : nullptr,
+                                                round > 1 ? launched[round - 2] : nullptr);
+    ContainerView *held = fixture.heldRetirement();
+    if (launched[round] == nullptr || held == nullptr)
+    {
+      everyRoundHeld = false;
+      break;
+    }
+    uint32_t seededFrom = 0;
+    for (uint32_t index = 0; index < 3; ++index)
+      if (fixture.members[index] && fixture.predecessorLive(index) &&
+          launched[round]->subscribedTo.hasEntryFor(fixture.roles.seeding, fixture.members[index])) ++seededFrom;
+    everyRoundSeeded = everyRoundSeeded && launched[round]->subscriptions.contains(fixture.roles.seeding) &&
+        seededFrom == 3 - round;
+
+    // Launched but not healthy: the paired predecessor stays in service.
+    everyRoundHeld = everyRoundHeld && fixture.livePredecessors() == 3 - round && held->state != ContainerState::destroying;
+    successor->containerIsHealthy(launched[round]);
+    // Healthy but not runtime-ready: still held.
+    everyRoundHeld = everyRoundHeld && fixture.livePredecessors() == 3 - round && held->state != ContainerState::destroying &&
+        fixture.heldRetirement() == held;
+    healthyFloorHeld = healthyFloorHeld && fixture.healthyMembers() >= 3;
+    successor->containerIsRuntimeReady(launched[round]);
+    // Ready: exactly this predecessor retires, nothing else.
+    everyRoundHeld = everyRoundHeld && held->state == ContainerState::destroying &&
+        fixture.livePredecessors() == 2 - round;
+    healthyFloorHeld = healthyFloorHeld && fixture.healthyMembers() >= 3;
+    retired[round] = held;
+    fixture.acknowledgeRetired(held);
+  }
+  suite.expect(everyRoundSeeded, "routine_constructive_successor_seeds_from_every_surviving_peer");
+  suite.expect(everyRoundHeld, "routine_constructive_retires_each_member_only_after_its_successor_is_healthy_and_ready");
+  suite.expect(healthyFloorHeld, "routine_constructive_never_drops_below_three_healthy_members");
+  suite.expect(retired[0] && retired[1] && retired[2] && retired[0] != retired[1] && retired[1] != retired[2] &&
+                   retired[0] != retired[2],
+               "routine_constructive_retires_each_member_once");
+  suite.expect(successor->state == DeploymentState::running && fixture.brain.failureCount == 0 &&
+                   successor->previous == nullptr && successor->nHealthy() == 3,
+               "routine_constructive_completes_the_version_change");
+  fixture.source = nullptr;
+}
+
+// Truth (local single writer) with Nametag's flags, replaced constructively
+// because the resized successor cannot update in place: each successor seeds
+// from the writer and its peers while the writer keeps serving; the client
+// role moves to a ready successor only when the writer retires, so there is
+// exactly one client owner for the shard at every step.
+static void testRoutineStatefulConstructiveSingleWriterHandsOffClient(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::localSingleWriter, true, true, 3);
+  ApplicationDeployment *successor = fixture.successor;
+  ContainerView *writer = fixture.members[0];
+  suite.expect(fixture.ready, "routine_single_writer_fixture_ready");
+  if (!fixture.ready) return;
+  fixture.fillPredecessorMachines();
+  successor->plan.config.memoryMB *= 2;
+
+  successor->deploy();
+  ContainerView *firstLaunched = fixture.launchedSuccessor();
+  suite.expect(successor->state == DeploymentState::deploying && fixture.brain.failureCount == 0 &&
+                   firstLaunched != nullptr &&
+                   firstLaunched->subscribedTo.hasEntryFor(fixture.roles.seeding, writer) &&
+                   !firstLaunched->advertisements.contains(fixture.roles.client) &&
+                   successor->masterForShardGroup.empty() &&
+                   fixture.clientDeclarations() == 1 && fixture.brain.mesh->isAdvertising(fixture.roles.client, writer),
+               "routine_single_writer_successor_seeds_from_writer_without_declaring_a_second_client");
+
+  bool singleClientOwner = true;
+  bool writerRetiredBehindReadySuccessor = false;
+  ContainerView *launched[3] = {};
+  for (uint32_t round = 0; round < 3; ++round)
+  {
+    launched[round] = fixture.launchedSuccessor(round > 0 ? launched[round - 1] : nullptr,
+                                                round > 1 ? launched[round - 2] : nullptr);
+    ContainerView *held = fixture.heldRetirement();
+    if (launched[round] == nullptr || held == nullptr)
+    {
+      singleClientOwner = false;
+      break;
+    }
+    successor->containerIsHealthy(launched[round]);
+    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 && fixture.clientAdvertisers() == 1;
+    const bool heldWriter = held == writer;
+    successor->containerIsRuntimeReady(launched[round]);
+    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 && fixture.clientAdvertisers() == 1;
+    if (heldWriter)
+    {
+      auto owner = successor->masterForShardGroup.find(0);
+      writerRetiredBehindReadySuccessor = writer->state == ContainerState::destroying &&
+          owner != successor->masterForShardGroup.end() && owner->second != nullptr &&
+          owner->second->state == ContainerState::healthy && owner->second->runtimeReady &&
+          fixture.brain.mesh->isAdvertising(fixture.roles.client, owner->second) &&
+          !fixture.source->masterForShardGroup.contains(0);
+    }
+    fixture.acknowledgeRetired(held);
+  }
+  suite.expect(writerRetiredBehindReadySuccessor,
+               "routine_single_writer_hands_client_to_a_ready_successor_when_the_writer_retires");
+  suite.expect(singleClientOwner, "routine_single_writer_keeps_exactly_one_client_owner_at_every_step");
+  suite.expect(successor->state == DeploymentState::running && fixture.brain.failureCount == 0 &&
+                   successor->masterForShardGroup.size() == 1,
+               "routine_single_writer_completes_with_one_successor_writer");
+  fixture.source = nullptr;
+}
+
+// Truth with Nametag's flags, updated in place: each member keeps its storage
+// on its machine, one member at a time, and the writer's client role moves to
+// a successor member rather than to another predecessor member, so the shard
+// never has two client owners.
+static void testRoutineStatefulInPlaceSingleWriterHandsOffClient(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::localSingleWriter, true, true);
+  ApplicationDeployment *successor = fixture.successor;
+  ContainerView *writer = fixture.members[0];
+  suite.expect(fixture.ready, "routine_single_writer_inplace_fixture_ready");
+  if (!fixture.ready) return;
+
+  successor->deploy();
+  bool singleClientOwner = true;
+  bool oneMemberDown = true;
+  bool writerHandedToSuccessor = false;
+  for (uint32_t round = 0; round < 3; ++round)
+  {
+    ContainerView *launched = fixture.launchedSuccessor();
+    ContainerView *replaced = fixture.destroyingPredecessor();
+    if (launched == nullptr || replaced == nullptr || launched->machine != replaced->machine)
+    {
+      oneMemberDown = false;
+      break;
+    }
+    oneMemberDown = oneMemberDown && fixture.livePredecessors() == 2 - round && fixture.healthyMembers() == 2;
+    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 && fixture.clientAdvertisers() <= 1;
+    if (replaced == writer)
+    {
+      auto owner = successor->masterForShardGroup.find(0);
+      writerHandedToSuccessor = owner != successor->masterForShardGroup.end() && owner->second != nullptr &&
+          successor->containers.contains(owner->second) && !fixture.source->masterForShardGroup.contains(0);
+    }
+    fixture.acknowledgeRetired(replaced);
+    successor->containerIsHealthy(launched);
+    successor->containerIsRuntimeReady(launched);
+    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 && fixture.clientAdvertisers() == 1;
+  }
+  suite.expect(oneMemberDown, "routine_single_writer_inplace_takes_one_member_down_at_a_time");
+  suite.expect(writerHandedToSuccessor, "routine_single_writer_inplace_moves_client_to_a_successor_member");
+  suite.expect(singleClientOwner, "routine_single_writer_inplace_keeps_exactly_one_client_owner");
+  suite.expect(successor->state == DeploymentState::running && fixture.brain.failureCount == 0 &&
+                   successor->masterForShardGroup.size() == 1,
+               "routine_single_writer_inplace_completes_with_one_successor_writer");
+  fixture.source = nullptr;
+}
+
+// Neither replacement mode, an in-place-only plan that cannot update a member
+// in place, and a queue that would retire members ahead of their successors
+// (a whole-set replacement) are all refused without retiring anything.
+static void testRoutineStatefulUnsafeReplacementsRefused(TestSuite& suite)
+{
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, false, false);
+    suite.expect(fixture.ready, "routine_refusal_neither_fixture_ready");
+    if (fixture.ready)
+    {
+      fixture.successor->deploy();
+      suite.expect(fixture.successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
+                       fixture.brain.lastFailureMessage.equals(
+                           "stateful version change refused: the plan allows neither update in place nor constructive replacement, so a member would be retired before its successor holds its data"_ctv) &&
+                       fixture.allPredecessorsHealthy() && fixture.successor->containers.empty(),
+                   "routine_refuses_a_plan_with_neither_in_place_nor_constructive_replacement");
+    }
+  }
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, false);
+    suite.expect(fixture.ready, "routine_refusal_inplace_only_fixture_ready");
+    if (fixture.ready)
+    {
+      fixture.successor->plan.config.memoryMB = 16'384;
+      fixture.successor->deploy();
+      suite.expect(fixture.successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
+                       fixture.brain.lastFailureMessage.size() > 0 &&
+                       std::strstr(fixture.brain.lastFailureMessage.c_str(), "cannot be updated in place") != nullptr &&
+                       fixture.allPredecessorsHealthy() && fixture.successor->containers.empty(),
+                   "routine_refuses_destroy_first_relocation_when_in_place_is_impossible_and_not_constructive");
+    }
+  }
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    suite.expect(fixture.ready, "routine_refusal_whole_set_fixture_ready");
+    if (fixture.ready)
+    {
+      ApplicationDeployment *successor = fixture.successor;
+      successor->state = DeploymentState::deploying;
+      successor->nShardGroups = 1;
+      successor->nTargetBase = 3;
+      for (ContainerView *member : fixture.members) successor->scheduleStatefulDestruction(member);
+      successor->schedule(nullptr);
+      bool killed = false;
+      for (Machine& machine : fixture.machines) killed = killed || machine.neuron.wBuffer.size() > 0;
+      suite.expect(successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
+                       std::strstr(fixture.brain.lastFailureMessage.c_str(), "would be retired before a healthy runtime-ready successor") != nullptr &&
+                       fixture.allPredecessorsHealthy() && !killed && successor->toSchedule.empty(),
+                   "routine_refuses_whole_set_replacement_and_keeps_every_member_serving");
+    }
+  }
+}
+
 static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -4924,6 +5604,10 @@ static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suit
   source.plan.config.type = ApplicationType::stateful;
   source.plan.config.containerBlobSHA256 = hotRetainedDigest("routine-hot-source-artifact");
   source.plan.config.containerBlobBytes = 101;
+  // Nametag's stores allow in-place updates. The policy follows that plan,
+  // but never from a predecessor it has not observed healthy.
+  source.plan.stateful.allowUpdateInPlace = true;
+  source.plan.moveConstructively = false;
   source.state = DeploymentState::running;
   ContainerView sourceContainer = {};
   sourceContainer.uuid = uint128_t(0x19851001);
@@ -4953,11 +5637,13 @@ static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suit
   brain.deployments.insert_or_assign(source.plan.config.deploymentID(), &source);
   brain.deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
 
-  suite.expect(successor.routineStatefulVersionChangeLacksQualifiedHandoff(),
+  String staleRefusal = successor.routineStatefulVersionChangeRefusal();
+  suite.expect(successor.routineStatefulVersionChange() &&
+                   std::strstr(staleRefusal.c_str(), "is in state") != nullptr,
                "routine_stateful_version_change_protects_stale_not_ready_predecessor");
   successor.architect(nullptr, false, true, false);
   suite.expect(successor.state == DeploymentState::failed && brain.failureCount == 1 &&
-                   brain.lastFailureMessage.equals(ApplicationDeployment::routineStatefulHandoffFailure()) &&
+                   brain.lastFailureMessage.equals(staleRefusal) &&
                    successor.toSchedule.empty() && sourceContainer.state == ContainerState::scheduled &&
                    sourceContainer.destructionWaiterDeploymentID == 0 &&
                    brain.mesh->isAdvertising(sourceService, &sourceContainer),
@@ -4974,11 +5660,11 @@ static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suit
                    brain.mesh->isAdvertising(sourceService, &sourceContainer),
                "recovered_routine_stateful_schedule_cannot_bypass_handoff_guard");
   successor.materializedStatefulRecoveryOwnsTransition = true;
-  suite.expect(!successor.routineStatefulVersionChangeLacksQualifiedHandoff(),
+  suite.expect(!successor.routineStatefulVersionChange() && successor.routineStatefulVersionChangeRefusal().empty(),
                "qualified_retained_stateful_recovery_remains_outside_routine_version_guard");
   successor.materializedStatefulRecoveryOwnsTransition = false;
   successor.statefulWorkerTopologyUpgradePending = true;
-  suite.expect(!successor.routineStatefulVersionChangeLacksQualifiedHandoff(),
+  suite.expect(!successor.routineStatefulVersionChange() && successor.routineStatefulVersionChangeRefusal().empty(),
                "qualified_stateful_topology_transition_remains_outside_routine_version_guard");
   successor.statefulWorkerTopologyUpgradePending = false;
 
@@ -4987,14 +5673,14 @@ static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suit
   const bool admitted = admitHotRetainedTestHandoff(source.plan, successor.plan, handoff, hotJournal);
   brain.allocationJournal = hotJournal;
   successor.state = DeploymentState::deploying;
-  suite.expect(admitted && !successor.routineStatefulVersionChangeLacksQualifiedHandoff(),
+  suite.expect(admitted && !successor.routineStatefulVersionChange(),
                "exact_admitted_hot_retained_successor_bypasses_only_the_generic_routine_guard");
   const uint32_t failuresBeforeHotArchitect = brain.failureCount;
   successor.architect(nullptr, false, true, false);
   suite.expect(successor.state != DeploymentState::failed && brain.failureCount == failuresBeforeHotArchitect,
                "exact_admitted_hot_retained_successor_reaches_ordinary_architect_without_predecessor_mutation");
   ++successor.plan.config.memoryMB;
-  suite.expect(successor.routineStatefulVersionChangeLacksQualifiedHandoff(),
+  suite.expect(successor.routineStatefulVersionChange() && successor.routineStatefulVersionChangeRefusal().size() > 0,
                "changed_hot_retained_successor_plan_remains_blocked_by_routine_guard");
   --successor.plan.config.memoryMB;
 
@@ -5504,6 +6190,12 @@ int main(void)
   if (selector != nullptr && std::strcmp(selector, "routine-stateful-rollout") == 0)
   {
     testRoutineStatefulVersionChangePreservesPredecessor(suite);
+    testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
+    testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
+    testRoutineStatefulConstructiveSingleWriterHandsOffClient(suite);
+    testRoutineStatefulInPlaceSingleWriterHandsOffClient(suite);
+    testRoutineStatefulUnsafeReplacementsRefused(suite);
+    testInplacePairingOrder(suite);
     dprintf(STDOUT_FILENO, "routine_stateful_rollout passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -17253,6 +17945,11 @@ int main(void)
   }
 
   testRoutineStatefulVersionChangePreservesPredecessor(suite);
+  testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
+  testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
+  testRoutineStatefulConstructiveSingleWriterHandsOffClient(suite);
+  testRoutineStatefulInPlaceSingleWriterHandsOffClient(suite);
+  testRoutineStatefulUnsafeReplacementsRefused(suite);
   testHotRetainedExactPlanner(suite);
 
   testPartialGreenRecoveryScheduling(suite);
