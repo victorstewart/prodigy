@@ -3086,4 +3086,33 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       )
       set_tests_properties(prodigy_ci_runner_unit PROPERTIES TIMEOUT 240)
    endif()
+
+   # No test may write the host's staged update bundle path. Every test in this
+   # directory requires the guard fixture, so ctest snapshots /root before the
+   # first test and fails the run if any test left or changed an entry there.
+   add_test(
+      NAME prodigy_host_write_guard_snapshot
+      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_host_write_guard.py
+              snapshot ${CMAKE_CURRENT_BINARY_DIR}/prodigy_host_write_guard.json
+   )
+   add_test(
+      NAME prodigy_host_write_guard_verify
+      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_host_write_guard.py
+              verify ${CMAKE_CURRENT_BINARY_DIR}/prodigy_host_write_guard.json
+   )
+   add_test(
+      NAME prodigy_host_write_guard_selftest
+      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_host_write_guard.py selftest
+   )
+   set_tests_properties(prodigy_host_write_guard_snapshot PROPERTIES
+      FIXTURES_SETUP prodigy_host_write_guard TIMEOUT 60)
+   set_tests_properties(prodigy_host_write_guard_verify PROPERTIES
+      FIXTURES_CLEANUP prodigy_host_write_guard TIMEOUT 60)
+   set_tests_properties(prodigy_host_write_guard_selftest PROPERTIES TIMEOUT 60)
+   get_property(prodigy_guarded_tests DIRECTORY PROPERTY TESTS)
+   foreach(prodigy_guarded_test IN LISTS prodigy_guarded_tests)
+      if (NOT prodigy_guarded_test MATCHES "^prodigy_host_write_guard_(snapshot|verify)$")
+         set_property(TEST ${prodigy_guarded_test} APPEND PROPERTY FIXTURES_REQUIRED prodigy_host_write_guard)
+      endif()
+   endforeach()
 endif()
