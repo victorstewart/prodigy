@@ -2,6 +2,7 @@
 #include <prodigy/neuron.hub.h>
 #include <prodigy/persistent.writer.h>
 #include <limits.h>
+#include <dirent.h>
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
@@ -15335,8 +15336,9 @@ static void testAdmittedUpdateRenewalWaitsForLocalCapacityProbe(TestSuite& suite
   brain.durableMasterAuthorityRuntimeStateGeneration = 93;
   String failure = {};
   suite.require(brain.configureUpdateSelfFollowerConcurrency(1, &failure), "admitted_renewal_configures_serial_policy");
-  brain.updateSelfState = Brain::UpdateSelfState::waitingForFollowerReboots;
-  brain.updateSelfExpectedEchos = 2;
+  // A fresh rollout (idle coordinator): publication is not skipped by the
+  // same-digest resume acknowledgement.
+  brain.updateSelfState = Brain::UpdateSelfState::idle;
   const String bundle = "admitted-renewal-bundle"_ctv;
   suite.require(prodigyComputeSHA256Hex(bundle, brain.updateSelfWorkerExpectedBundleSHA256, &failure),
                 "admitted_renewal_computes_digest");
@@ -15350,10 +15352,6 @@ static void testAdmittedUpdateRenewalWaitsForLocalCapacityProbe(TestSuite& suite
   brain.machinesByUUID.insert_or_assign(localMachine.uuid, &localMachine);
   brain.persistedMachineInventoryUploaded.insert(localMachine.uuid);
   brain.persistedMachineStateUploadPlansByMachine.insert_or_assign(localMachine.uuid, Vector<String>{});
-  brain.updateSelfFollowerBootNsByPeerKey.insert_or_assign(uint128_t(0x8131), 800);
-  brain.updateSelfFollowerBootNsByPeerKey.insert_or_assign(uint128_t(0x8132), 800);
-  brain.updateSelfTransitionIssuedPeerKeys.insert(uint128_t(0x8131));
-  brain.updateSelfFollowerReadyPeerKeys.insert(uint128_t(0x8131));
 
   String contractDigest = {};
   for (uint32_t index = 0; index < 64; ++index) contractDigest.append('c');
@@ -15394,8 +15392,19 @@ static void testAdmittedUpdateRenewalWaitsForLocalCapacityProbe(TestSuite& suite
   pending->authorityEpoch = brain.masterAuthorityEpoch;
   pending->requestFrame = String(reinterpret_cast<uint8_t *>(message), message->size, Copy::yes, message->size);
   pending->digest = brain.updateSelfWorkerExpectedBundleSHA256;
-  pending->phase = Brain::PendingMothershipUpdateArtifact::Phase::published;
-  pending->fsyncSucceeded = true;
+  // The prepare completion started this renewal, so the artifact is staged
+  // but unpublished: publication must continue an ArtifactIO job.
+  char stageDirectory[] = "/tmp/prodigy-admitted-renewal-XXXXXX";
+  const bool staged = ::mkdtemp(stageDirectory) != nullptr;
+  String stagedBundlePath = {};
+  stagedBundlePath.assign(stageDirectory);
+  stagedBundlePath.append("/renewal.bundle.tar.zst"_ctv);
+  suite.require(staged && prodigyPrepareBundleArtifact(pending->prepared, stagedBundlePath, bundle,
+                                                       brain.updateSelfWorkerExpectedBundleSHA256, &failure),
+                "admitted_renewal_prepares_staged_artifact");
+  pending->stagedBundlePath = stagedBundlePath;
+  pending->phase = Brain::PendingMothershipUpdateArtifact::Phase::prepared;
+  pending->targetContainerRetirementJournalVersion = brain.requiredContainerRetirementJournalReaderVersion();
   pending->admitted = true;
   pending->responseTopic = MothershipTopic::updateProdigyAdmitted;
   pending->admittedRequest = admitted;
@@ -15419,8 +15428,13 @@ static void testAdmittedUpdateRenewalWaitsForLocalCapacityProbe(TestSuite& suite
     for (uint32_t attempt = 0; attempt < 20 && !brain.upgradeAdmissionObservation.localCapacityMeasurementComplete; ++attempt)
       ring.runFor(10);
     brain.reconcilePendingAdmittedUpdateObservationRenewal();
-    suite.expect(brain.pendingMothershipUpdateArtifact == nullptr && !pending->admissionObservationRenewalPending,
+    for (uint32_t attempt = 0; attempt < 50 && brain.pendingMothershipUpdateArtifact == pending &&
+                               pending->phase != Brain::PendingMothershipUpdateArtifact::Phase::published; ++attempt)
+      ring.runFor(10);
+    suite.expect(!pending->admissionObservationRenewalPending,
                  "admitted_renewal_dispatches_after_local_capacity_probe_completes");
+    suite.expect(pending->phase == Brain::PendingMothershipUpdateArtifact::Phase::published && pending->fsyncSucceeded,
+                 "admitted_renewal_publishes_prepared_artifact_durably");
   }
   brain.activeMotherships.erase(&mothership);
   if (brain.artifactIO)
@@ -15431,6 +15445,19 @@ static void testAdmittedUpdateRenewalWaitsForLocalCapacityProbe(TestSuite& suite
   brain.machinesByUUID.erase(localMachine.uuid);
   brain.machines.erase(&localMachine);
   thisNeuron = previousNeuron;
+  if (staged)
+  {
+    if (DIR *directory = ::opendir(stageDirectory))
+    {
+      while (struct dirent *entry = ::readdir(directory))
+      {
+        if (std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0) continue;
+        (void)::unlinkat(::dirfd(directory), entry->d_name, 0);
+      }
+      ::closedir(directory);
+    }
+    (void)::rmdir(stageDirectory);
+  }
 }
 
 static void testUpdateSelfPeerRegistrationCreditsBootNsChange(TestSuite& suite)

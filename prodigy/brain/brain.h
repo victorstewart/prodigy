@@ -2356,6 +2356,7 @@ public:
     uint64_t admissionRenewalReceiptVersion = 0;
     uint64_t admissionRenewalNonce = 0;
     int64_t admissionRenewalDeadlineMs = 0;
+    bool admissionRenewalDispatchQueued = false;
     Phase phase = Phase::preparing;
   };
 
@@ -47570,6 +47571,7 @@ public:
       pending->admissionRenewalReceiptVersion = 0;
       pending->admissionRenewalNonce = 0;
       pending->admissionRenewalDeadlineMs = 0;
+      pending->admissionRenewalDispatchQueued = false;
       pending->admittedCommissionedPeerUUIDs.clear();
       pending->admittedPeerGenerations.clear();
     }
@@ -48647,7 +48649,7 @@ public:
   void reconcilePendingAdmittedUpdateObservationRenewal(void)
   {
     const std::shared_ptr<PendingMothershipUpdateArtifact> pending = pendingMothershipUpdateArtifact;
-    if (pending == nullptr || !pending->admissionObservationRenewalPending) return;
+    if (pending == nullptr || !pending->admissionObservationRenewalPending || pending->admissionRenewalDispatchQueued) return;
     const int64_t now = Time::msSinceBoot();
     if (now < 0 || now >= pending->admissionRenewalDeadlineMs ||
         pendingMothershipUpdateArtifactIsCurrent(pending) == false ||
@@ -48664,13 +48666,31 @@ public:
     renewed.receiptVersion = pending->admissionRenewalReceiptVersion; renewed.nonce = pending->admissionRenewalNonce;
     if (!admittedUpdateObservationIsCurrent(renewed, pending->minimumHealthyBrains) || !pendingAdmittedUpdateCohortMatches(*pending, report))
     { rejectPendingMothershipUpdateArtifact(pending, "admitted update observation renewal changed authority or cohort"_ctv); return; }
+    // A prepared artifact is published by continuing an ArtifactIO job, which
+    // only an ArtifactIO callback may request. Re-enter the update from one,
+    // keeping the renewal pending so retries wait. A full queue retries on the
+    // next heartbeat, still bounded by the renewal deadline.
+    if (!ensureArtifactIO()) { rejectPendingMothershipUpdateArtifact(pending, "admitted update renewal dispatch is unavailable"_ctv); return; }
     pending->admittedRequest = std::move(renewed);
-    pending->admissionObservationRenewalPending = false;
-    pending->admissionRenewalReceiptVersion = 0; pending->admissionRenewalNonce = 0; pending->admissionRenewalDeadlineMs = 0;
-    admittedUpdateDispatch = true;
-    mothershipHandler(pending->stream, reinterpret_cast<Message *>(pending->requestFrame.data()));
-    admittedUpdateDispatch = false;
-    (void)flushActiveMothershipSendBuffer(pending->stream, "update-observation-renewed");
+    pending->admissionRenewalDispatchQueued = artifactIO->submit(0, [] {},
+        [this, pending] {
+          if (pendingMothershipUpdateArtifact != pending || pendingMothershipUpdateArtifactIsCurrent(pending) == false)
+          {
+            discardPendingMothershipUpdateArtifact(pending);
+            if (pendingMothershipUpdateArtifact == pending) pendingMothershipUpdateArtifact.reset();
+            return;
+          }
+          pending->admissionObservationRenewalPending = false;
+          pending->admissionRenewalDispatchQueued = false;
+          pending->admissionRenewalReceiptVersion = 0; pending->admissionRenewalNonce = 0; pending->admissionRenewalDeadlineMs = 0;
+          admittedUpdateDispatch = true;
+          mothershipHandler(pending->stream, reinterpret_cast<Message *>(pending->requestFrame.data()));
+          admittedUpdateDispatch = false;
+          (void)flushActiveMothershipSendBuffer(pending->stream, "update-observation-renewed");
+        },
+        [this, pending](std::exception_ptr) {
+          rejectPendingMothershipUpdateArtifact(pending, "admitted update renewal dispatch failed"_ctv);
+        });
   }
 
   void mothershipHandler(Mothership *mothership, Message *message)

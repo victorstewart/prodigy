@@ -559,6 +559,9 @@ static void testAdmittedUpdateExpiredArtifactObservationRenewal(TestSuite& suite
   for (uint32_t attempt = 0; attempt < 20 && brain.upgradeAdmissionObservation.localCapacityMeasurementComplete == false; ++attempt)
     ring.runFor(10);
   brain.reconcilePendingAdmittedUpdateObservationRenewal();
+  // The renewed request re-enters the handler from an ArtifactIO completion.
+  for (uint32_t attempt = 0; attempt < 20 && pending->admissionObservationRenewalPending; ++attempt)
+    ring.runFor(10);
   suite.expect(brain.pendingMothershipUpdateArtifact == pending &&
                    !pending->admissionObservationRenewalPending &&
                    pending->admittedRequest.receiptVersion != acceptedReceipt &&
