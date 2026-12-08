@@ -2452,6 +2452,19 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=machine-schema-persistence ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    add_test(NAME prodigy_routable_fleet_mothership_authorization
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=routable-fleet-mothership ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   # The Neuron wormhole checks attach XDP to their boundary netdev: they run
+   # only in the runner's private netns against a dummy it creates, and the
+   # guard probe proves they refuse anywhere else.
+   add_test(
+      NAME prodigy_brain_neuron_wormholes_unit
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_neuron_wormholes_isolated_unit.sh ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit
+   )
+   set_tests_properties(prodigy_brain_neuron_wormholes_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+   add_test(
+      NAME prodigy_brain_neuron_wormholes_guard_unit
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_neuron_wormholes_guard_unit.sh ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit
+   )
+   set_tests_properties(prodigy_brain_neuron_wormholes_guard_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
    add_test(
       NAME prodigy_async_persistence_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_async_persistence_unit

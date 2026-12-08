@@ -21,6 +21,11 @@
 #include <thread>
 #include <fcntl.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <net/if.h>
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -25872,6 +25877,10 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
     }
   }
 
+}
+
+static void testNeuronRecvDispatchesWormholeRefreshes(TestSuite& suite)
+{
   {
     ScopedAsyncMothershipRing scopedRing = {};
     BrainContainerFixture fixture(suite, "neuron_recv_wormholes_active", uint128_t(0x7026));
@@ -43420,8 +43429,110 @@ static void testPrivateRetainedWorkloadCollector(TestSuite& suite)
   thisNeuron = savedNeuron;
 }
 
+// Switchboard takes its boundary NIC from SWITCHBOARD_NETDEV, else the host's
+// primary NIC, and the Neuron wormhole checks drive the real openWormhole path
+// that attaches the XDP balancer there. They may run only in a private network
+// namespace whose boundary is a dummy device the isolated runner created.
+static constexpr const char *neuronWormholeAbsentNetdev = "prodigy-nonic";
+
+static const char *neuronWormholeIsolationFailure(void)
+{
+  char selfNetns[128] = {};
+  char initNetns[128] = {};
+  const ssize_t selfLength = ::readlink("/proc/self/ns/net", selfNetns, sizeof(selfNetns) - 1);
+  const ssize_t initLength = ::readlink("/proc/1/ns/net", initNetns, sizeof(initNetns) - 1);
+  if (selfLength <= 0 || initLength <= 0)
+  {
+    return "network namespace identity is unavailable";
+  }
+  if (std::strcmp(selfNetns, initNetns) == 0)
+  {
+    return "running in the host network namespace";
+  }
+
+  const char *netdev = std::getenv("SWITCHBOARD_NETDEV");
+  if (netdev == nullptr || netdev[0] == '\0' || std::strlen(netdev) >= IF_NAMESIZE ||
+      std::strcmp(netdev, neuronWormholeAbsentNetdev) == 0)
+  {
+    return "SWITCHBOARD_NETDEV does not name a runner-created boundary";
+  }
+  if (::if_nametoindex(netdev) == 0)
+  {
+    return "the boundary netdev is absent from this namespace";
+  }
+
+  const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (fd < 0)
+  {
+    return "the boundary netdev driver is unavailable";
+  }
+  struct ethtool_drvinfo info = {};
+  info.cmd = ETHTOOL_GDRVINFO;
+  struct ifreq request = {};
+  std::memcpy(request.ifr_name, netdev, std::strlen(netdev));
+  request.ifr_data = reinterpret_cast<char *>(&info);
+  const int result = ::ioctl(fd, SIOCETHTOOL, &request);
+  ::close(fd);
+  if (result != 0 || std::strncmp(info.driver, "dummy", sizeof(info.driver)) != 0)
+  {
+    return "the boundary netdev is not a runner-created dummy device";
+  }
+  return nullptr;
+}
+
+// Outside the isolated runner, point every Switchboard boundary lookup in this
+// process at a device that does not exist, so no fixture can fall back to the
+// host's primary NIC whatever it seeds.
+static bool pinNeuronWormholeBoundaryAwayFromHost(void)
+{
+  if (neuronWormholeIsolationFailure() == nullptr)
+  {
+    return true;
+  }
+  if (::if_nametoindex(neuronWormholeAbsentNetdev) != 0)
+  {
+    std::fprintf(stderr, "FAIL: neuron_wormhole_boundary_pin_device_exists (%s)\n", neuronWormholeAbsentNetdev);
+    return false;
+  }
+  return ::setenv("SWITCHBOARD_NETDEV", neuronWormholeAbsentNetdev, 1) == 0;
+}
+
+static void testNeuronWormholeRuntimeChecks(TestSuite& suite)
+{
+  testNeuronOpenSwitchboardWormholesSyncsOwningRuntime(suite);
+  testNeuronRecvDispatchesWormholeRefreshes(suite);
+  testNeuronPushContainerRefreshesTrackedWormholes(suite);
+}
+
+static void runNeuronWormholeChecksIfIsolated(TestSuite& suite)
+{
+  if (const char *refusal = neuronWormholeIsolationFailure())
+  {
+    std::printf("SKIP: neuron wormhole checks refused (%s); prodigy_brain_neuron_wormholes_isolated_unit.sh runs them\n",
+                refusal);
+    return;
+  }
+  testNeuronWormholeRuntimeChecks(suite);
+}
+
 int main(void)
 {
+  if (pinNeuronWormholeBoundaryAwayFromHost() == false)
+  {
+    return EXIT_FAILURE;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "neuron-wormholes") == 0)
+  {
+    if (const char *refusal = neuronWormholeIsolationFailure())
+    {
+      std::fprintf(stderr, "FAIL: neuron_wormhole_checks_require_isolated_netns (%s)\n", refusal);
+      return EXIT_FAILURE;
+    }
+    TestSuite suite = {};
+    testNeuronWormholeRuntimeChecks(suite);
+    std::printf("NEURON_WORMHOLES_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "private-retained-workload-collector") == 0)
   {
     TestSuite suite = {};
@@ -43736,6 +43847,7 @@ int main(void)
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "credential-neuron-recv-wormholes") == 0)
   {
     testNeuronRecvDispatchesPairingAndCredentialMessages(suite);
+    runNeuronWormholeChecksIfIsolated(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "update-self-concurrency") == 0)
@@ -44657,10 +44769,9 @@ int main(void)
   testNeuronDeferredHardwareInventoryCompletionStates(suite);
   testNeuronDeferredHardwareInventoryWakePollHandlerStates(suite);
   testNeuronRecvAndSendControlHandlers(suite);
-  testNeuronOpenSwitchboardWormholesSyncsOwningRuntime(suite);
   testNeuronContainerConnectHandlerPaths(suite);
   testNeuronRecvDispatchesPairingAndCredentialMessages(suite);
-  testNeuronPushContainerRefreshesTrackedWormholes(suite);
+  runNeuronWormholeChecksIfIsolated(suite);
   testNeuronRecvAndSendSocketWrappers(suite);
   testNeuronContainerHandlerForwardsHealthyToBrain(suite);
   testNeuronStatefulPreparationBindsPersistedOwner(suite);
