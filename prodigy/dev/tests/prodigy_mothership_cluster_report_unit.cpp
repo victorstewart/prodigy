@@ -11,6 +11,7 @@
 #include <prodigy/mothership/mothership.cluster.registry.h>
 #include <prodigy/wire.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -106,6 +107,25 @@ static bool stringContains(const String& haystack, const char *needle)
 static bool stringMissing(const String& haystack, const char *needle)
 {
   return stringContains(haystack, needle) == false;
+}
+
+// True when `command` appears as a whole command token, so a longer command
+// that merely shares its prefix does not count.
+static bool helpListsCommand(const String& help, const char *command)
+{
+  std::string text(reinterpret_cast<const char *>(help.data()), help.size());
+  const std::string needle(command);
+  auto isTokenByte = [](char c) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+  };
+  for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1))
+  {
+    const bool startsToken = at == 0 || !isTokenByte(text[at - 1]);
+    const size_t end = at + needle.size();
+    const bool endsToken = end == text.size() || !isTokenByte(text[end]);
+    if (startsToken && endsToken) return true;
+  }
+  return false;
 }
 
 static void writeFailureDetail(const char *label, const String& text)
@@ -1000,6 +1020,91 @@ static bool runMothershipCommand(
       exitCode);
 }
 
+// Discombobulator resolves an app's ELF interpreter and shared-library
+// closure inside the build workspace and never falls back to the builder
+// host's `/`.  A FROM scratch fixture that ships a host binary must stage that
+// closure itself: ldd reports each library (and, on some hosts, the loader)
+// by an alias, so stage both the reported path and its canonical path.
+static bool stageHostRuntimeClosure(const String& binaryPath, const String& contextRoot, String& copyLines, String& failure)
+{
+  copyLines.clear();
+  String lddOutput = {};
+  int lddExitCode = -1;
+  String binaryText = {};
+  binaryText.assign(binaryPath);
+  if (runCommand("/usr/bin/env"_ctv, nullptr, {}, {"ldd", std::string(binaryText.c_str())}, lddOutput, lddExitCode) == false)
+  {
+    failure.assign("failed to run ldd"_ctv);
+    return false;
+  }
+
+  std::vector<std::string> paths = {};
+  std::string text(reinterpret_cast<const char *>(lddOutput.data()), lddOutput.size());
+  size_t lineStart = 0;
+  while (lineStart < text.size())
+  {
+    size_t lineEnd = text.find('\n', lineStart);
+    if (lineEnd == std::string::npos) lineEnd = text.size();
+    std::string line = text.substr(lineStart, lineEnd - lineStart);
+    lineStart = lineEnd + 1;
+
+    size_t cursor = 0;
+    while (cursor < line.size())
+    {
+      size_t tokenStart = line.find_first_not_of(" \t", cursor);
+      if (tokenStart == std::string::npos) break;
+      size_t tokenEnd = line.find_first_of(" \t", tokenStart);
+      if (tokenEnd == std::string::npos) tokenEnd = line.size();
+      std::string token = line.substr(tokenStart, tokenEnd - tokenStart);
+      if (token.size() > 1 && token[0] == '/') paths.push_back(token);
+      cursor = tokenEnd;
+    }
+  }
+
+  String stagedRootText = {};
+  stagedRootText.assign(contextRoot);
+  stagedRootText.append("/runtime-closure"_ctv);
+  const std::filesystem::path stagedRoot(stagedRootText.c_str());
+  std::error_code error;
+  std::filesystem::create_directories(stagedRoot, error);
+  for (const std::string& path : paths)
+  {
+    std::vector<std::filesystem::path> aliases = {std::filesystem::path(path)};
+    std::filesystem::path canonical = std::filesystem::canonical(path, error);
+    if (!error && canonical != aliases[0]) aliases.push_back(canonical);
+    error.clear();
+    for (const std::filesystem::path& alias : aliases)
+    {
+      const std::filesystem::path destination = stagedRoot / alias.relative_path();
+      std::filesystem::create_directories(destination.parent_path(), error);
+      if (!error) std::filesystem::copy_file(alias, destination, std::filesystem::copy_options::overwrite_existing, error);
+      if (error)
+      {
+        failure.snprintf<"failed to stage runtime path {}: {}"_ctv>(String(alias.c_str()), String(error.message().c_str()));
+        return false;
+      }
+    }
+  }
+
+  std::vector<std::string> entries = {};
+  for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(stagedRoot, error))
+  {
+    entries.push_back(entry.path().filename().string());
+  }
+  std::sort(entries.begin(), entries.end());
+  for (const std::string& entry : entries)
+  {
+    copyLines.append("COPY {src} ./runtime-closure/"_ctv);
+    copyLines.append(entry.c_str());
+    copyLines.append(" /"_ctv);
+    copyLines.append(entry.c_str());
+    copyLines.append("\n"_ctv);
+  }
+
+  failure.clear();
+  return true;
+}
+
 static bool buildDiscombobulatorArtifact(
     const String& repoRoot,
     const String& projectRoot,
@@ -1511,10 +1616,21 @@ int main(void)
     String discombobulatorFile = {};
     discombobulatorFile.assign(deployProjectRoot);
     discombobulatorFile.append("/DeploySmoke.DiscombobuFile"_ctv);
+    String runtimeClosureCopies = {};
+    String runtimeClosureFailure = {};
+    bool stagedRuntimeClosure = stageHostRuntimeClosure(hostTruePath, deployContextRoot, runtimeClosureCopies, runtimeClosureFailure);
+    suite.expect(stagedRuntimeClosure, "deploy_smoke_host_runtime_closure_staged_into_context");
+    if (stagedRuntimeClosure == false)
+    {
+      basics_log("deploy smoke runtime closure failure: %s\n", runtimeClosureFailure.c_str());
+      return EXIT_FAILURE;
+    }
     String discombobulatorFileContents = {};
     discombobulatorFileContents.append("FROM scratch for "_ctv);
     discombobulatorFileContents.append(machineCpuArchitectureName(currentArchitecture));
-    discombobulatorFileContents.append("\nCOPY {src} ./true /bin/true\nSURVIVE /bin/true\nEXECUTE [\"/bin/true\"]\n"_ctv);
+    discombobulatorFileContents.append("\n"_ctv);
+    discombobulatorFileContents.append(runtimeClosureCopies);
+    discombobulatorFileContents.append("COPY {src} ./true /bin/true\nSURVIVE /bin/true\nEXECUTE [\"/bin/true\"]\n"_ctv);
     String discombobulatorFileFailure = {};
     bool wroteDiscombobuFile = writeFileText(discombobulatorFile, discombobulatorFileContents, discombobulatorFileFailure);
     suite.expect(wroteDiscombobuFile, "deploy_smoke_discombobulator_file_written");
@@ -1926,7 +2042,8 @@ int main(void)
   suite.expect(helpExitCode == EXIT_SUCCESS, "help_exit_success");
   suite.expect(stringContains(helpOutput, "clusterReport [target: local|clusterName|clusterUUID]"), "help_includes_cluster_report");
   suite.expect(stringContains(helpOutput, "[--brain-concurrency 1|2]"), "help_includes_brain_upgrade_concurrency");
-  suite.expect(stringMissing(helpOutput, "configureTestCluster"), "help_omits_configure_test_cluster_backdoor");
+  suite.expect(helpListsCommand(helpOutput, "configureTestCluster") == false, "help_omits_configure_test_cluster_backdoor");
+  suite.expect(helpListsCommand(helpOutput, "configureTestClusterPublicIngressSource"), "help_lists_typed_test_cluster_public_ingress_command");
   suite.expect(stringContains(helpOutput, "setLocalClusterMembership [name|clusterUUID] [json]"), "help_includes_set_local_cluster_membership");
   suite.expect(stringContains(helpOutput, "setTestClusterMachineCount [name|clusterUUID] [json]"), "help_includes_set_test_cluster_machine_count");
   suite.expect(stringMissing(helpOutput, "allApplicationsReport"), "help_omits_legacy_alias");
