@@ -15,7 +15,9 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
+#include <set>
 #include <signal.h>
 #include <thread>
 #include <string_view>
@@ -1596,6 +1598,10 @@ struct ProdigyDeploymentTargetTestAccess {
     deployment.releaseContainerPlacementCounts(container);
     deployment.destructContainer(container, false);
     deployment.containerDestroyed(container);
+  }
+  static void reconcileLiveStatefulServices(ApplicationDeployment& deployment, ContainerView *container)
+  {
+    deployment.reconcileLiveStatefulTopologyServices(container);
   }
   static bool hotRetainedTransitionQualified(const ApplicationDeployment& deployment)
   {
@@ -3816,6 +3822,306 @@ static void testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(TestSuite& suit
     thisBrain = savedBrain;
 }
 
+// A test probe outside the database, subscribed `all` to its client prefix.
+// It records the pairings Brain activates and revokes, keyed by the member's
+// shard service and mesh address, so a revoked pairing stays observable after
+// Brain deletes the member's view.
+class AllPrefixProbe final : public MeshNode {
+public:
+
+  std::map<std::pair<uint64_t, uint128_t>, uint128_t> live;
+  uint32_t activations = 0;
+  uint32_t revocations = 0;
+
+  void advertisementPairing(uint128_t, uint128_t, uint64_t, uint16_t, bool) override {}
+
+  void subscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t, uint16_t, bool activate) override
+  {
+    if (activate)
+    {
+      ++activations;
+      live[{service, address}] = secret;
+    }
+    else
+    {
+      ++revocations;
+      live.erase({service, address});
+    }
+  }
+};
+
+// Every live member of the deployment holds exactly one live pairing with the
+// probe under its own group's client service, the probe holds no other
+// pairing under the prefix, and its notifications agree.
+static bool probePairedWithEveryMember(Mesh& mesh, ApplicationDeployment& deployment, AllPrefixProbe& probe,
+                                       uint32_t expectedMembers, uint32_t expectedGroups)
+{
+  const uint64_t prefix = deployment.plan.stateful.clientPrefix;
+  uint32_t members = 0;
+  std::set<uint32_t> groups;
+  for (ContainerView *member : deployment.containers)
+  {
+    if (member == nullptr) return false;
+    const uint64_t service = MeshServices::constrainPrefixToGroup(prefix, member->shardGroup);
+    const uint128_t secret = mesh.pairingSecretFor(member, &probe, service);
+    auto notified = probe.live.find({service, member->pairingAddress()});
+    if (!member->advertisements.contains(service) || !probe.subscribedTo.hasEntryFor(service, member) ||
+        !member->advertisingTo.hasEntryFor(service, &probe) || secret == 0 ||
+        notified == probe.live.end() || notified->second != secret) return false;
+    ++members;
+    groups.insert(member->shardGroup);
+  }
+  uint32_t pairings = 0;
+  for (const auto& [service, advertisers] : probe.subscribedTo)
+    if (MeshRegistry::prefixContains(prefix, service)) pairings += uint32_t(advertisers.size());
+  return members == expectedMembers && groups.size() == expectedGroups && pairings == members &&
+      probe.live.size() == members;
+}
+
+static Vector<ContainerView *> unhealthyMembers(ApplicationDeployment& deployment)
+{
+  Vector<ContainerView *> pending;
+  for (ContainerView *container : deployment.containers)
+    if (container && container->state != ContainerState::healthy) pending.push_back(container);
+  return pending;
+}
+
+// A probe subscribed `all` to an allMasters store's client prefix reaches every
+// member through Brain's own deployment paths: each member declares the client
+// role, so the probe is paired with every member of every shard group. Growth
+// pairs each member of the new groups; a lost machine's members lose their
+// pairings and their replacements are paired; a constructive move pairs the
+// successor and revokes the retired predecessor.
+static void testAllSubscriberFollowsEveryAllMastersMember(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  constexpr uint32_t nMachines = 5;
+  Rack racks[nMachines]; Machine machines[nMachines]; ScopedSocketPair sockets[nMachines];
+  bool ready = true;
+  for (uint32_t index = 0; index < nMachines; ++index)
+  {
+    racks[index].uuid = 0x19605000 + index;
+    ready = ready && sockets[index].create(suite, "all_probe_socket") &&
+        seedSchedulableMachine(brain, racks[index], machines[index], 0x19605100 + index,
+                               0x0a000601 + index, "all-probe"_ctv, sockets[index]);
+    machines[index].fragment = 0x196051 + index;
+    brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+  }
+
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, true);
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.applicationID = 997;
+  deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(997, 1);
+  deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(997, 2);
+  deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(997, 3);
+  deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(997, 4);
+  deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(997, 5);
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.plan.moveConstructively = true;
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 1;
+  deployment.recomputeStatefulBaseTargetFromShardGroups();
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+  // Group 0 is live; Brain's own reconciliation declares each member's
+  // client role.
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    ContainerView *member = new ContainerView();
+    member->uuid = 0x19605200 + index;
+    member->deploymentID = deployment.plan.config.deploymentID();
+    member->applicationID = deployment.plan.config.applicationID;
+    member->machine = &machines[index];
+    member->meshAddress = 0x19605200 + index;
+    member->isStateful = true;
+    member->shardGroup = 0;
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::healthy;
+    member->runtimeReady = true;
+    member->explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0);
+    deployment.containers.insert(member);
+    deployment.containersByShardGroup.insert(0, member);
+    deployment.countPerMachine[&machines[index]] += 1;
+    deployment.countPerRack[&racks[index]] += 1;
+    deployment.racksByShardGroup[0].insert(&racks[index]);
+    brain.containers.insert_or_assign(member->uuid, member);
+    machines[index].upsertContainerIndexEntry(deployment.plan.config.deploymentID(), member);
+    prodigyDebitMachineScalarResources(&machines[index], deployment.plan.config, 1);
+    ProdigyDeploymentTargetTestAccess::reconcileLiveStatefulServices(deployment, member);
+  }
+  deployment.nDeployedBase = 3;
+  deployment.nHealthyBase = 3;
+
+  AllPrefixProbe probe;
+  probe.applicationID = 996;
+  probe.meshAddress = 0x19605300;
+  probe.remainingSubscriberCapacity = 64;
+  probe.subscriptions.insert_or_assign(deployment.plan.stateful.clientPrefix,
+      Subscription(deployment.plan.stateful.clientPrefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+  brain.mesh->subscribe(deployment.plan.stateful.clientPrefix, &probe, SubscriptionNature::all, true);
+  suite.expect(ready && probePairedWithEveryMember(*brain.mesh, deployment, probe, 3, 1) && probe.activations == 3,
+               "all_probe_pairs_every_member_of_the_live_group");
+
+  // Horizontal growth to three whole groups, one step at a time: each
+  // autoscale tick sees CPU pressure and adds one group, whose members turn
+  // healthy and whose grace period ends before the next tick.
+  HorizontalScaler scaler = {};
+  scaler.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+  scaler.percentile = 95.;
+  scaler.lookbackSeconds = 60;
+  scaler.threshold = .5;
+  scaler.direction = Scaler::Direction::upscale;
+  scaler.lifetime = ApplicationLifetime::base;
+  deployment.plan.horizontalScalers.push_back(scaler);
+  TimeoutPacket autoscalePacket = {};
+  autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+  TimeoutPacket shardReadyPacket = {};
+  shardReadyPacket.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
+  for (uint32_t growth = 0; growth < 2; ++growth)
+  {
+    brain.metrics.record(deployment.plan.config.deploymentID(), 0x19605400 + growth,
+        ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), .95);
+    deployment.dispatchTimeout(&autoscalePacket);
+    for (ContainerView *container : unhealthyMembers(deployment))
+    {
+      deployment.containerIsRuntimeReady(container);
+      deployment.containerIsHealthy(container);
+    }
+    if (growth == 0)
+      suite.expect(deployment.nShardGroups == 2 && probePairedWithEveryMember(*brain.mesh, deployment, probe, 6, 2) &&
+                       probe.revocations == 0,
+                   "all_probe_pairs_every_member_of_the_first_grown_shard_group");
+    deployment.dispatchTimeout(&shardReadyPacket);
+  }
+  // Three groups is enough: no later tick may grow the deployment.
+  deployment.plan.horizontalScalers.clear();
+  suite.expect(deployment.nShardGroups == 3 && deployment.containers.size() == 9 && unhealthyMembers(deployment).empty() &&
+                   probePairedWithEveryMember(*brain.mesh, deployment, probe, 9, 3) && probe.revocations == 0,
+               "all_probe_pairs_every_member_of_every_grown_shard_group");
+
+  // Brain's ordinary acknowledgements: started members report health and
+  // runtime readiness, and retiring members report their destruction.
+  // Track the fewest members the probe could reach at any point.
+  size_t fewestReachable = probe.live.size();
+  auto settle = [&](void) -> void {
+    for (uint32_t round = 0; round < 16; ++round)
+    {
+      Vector<ContainerView *> starting;
+      Vector<ContainerView *> retiring;
+      for (ContainerView *container : deployment.containers)
+        if (container && container->state == ContainerState::scheduled) starting.push_back(container);
+      // A retiring member leaves the live set before its kill is acknowledged.
+      for (const auto& [container, waitState] : deployment.waitingOnContainers)
+        if (container && waitState == ContainerState::destroyed && container->state == ContainerState::destroying)
+          retiring.push_back(container);
+      if (starting.empty() && retiring.empty()) return;
+      for (ContainerView *container : starting)
+      {
+        deployment.containerIsHealthy(container);
+        deployment.containerIsRuntimeReady(container);
+        fewestReachable = std::min(fewestReachable, probe.live.size());
+      }
+      for (ContainerView *container : retiring)
+      {
+        deployment.containerDestroyed(container);
+        fewestReachable = std::min(fewestReachable, probe.live.size());
+      }
+    }
+  };
+
+  auto busiestMachine = [&](void) -> Machine * {
+    Machine *busiest = nullptr;
+    uint32_t most = 0;
+    for (Machine& machine : machines)
+    {
+      uint32_t hosted = 0;
+      for (ContainerView *container : deployment.containers)
+        if (container && container->machine == &machine) ++hosted;
+      if (hosted > most) { most = hosted; busiest = &machine; }
+    }
+    return busiest;
+  };
+  auto hostedOn = [&](Machine *machine) -> std::vector<std::pair<uint64_t, uint128_t>> {
+    std::vector<std::pair<uint64_t, uint128_t>> hosted;
+    for (ContainerView *container : deployment.containers)
+      if (container && container->machine == machine)
+        hosted.emplace_back(MeshServices::constrainPrefixToGroup(deployment.plan.stateful.clientPrefix, container->shardGroup),
+                            container->pairingAddress());
+    return hosted;
+  };
+
+  // The machine hosting the most members is lost: each of its members'
+  // pairings is revoked before any replacement exists.
+  Machine *lost = busiestMachine();
+  const auto lostMembers = hostedOn(lost);
+  bool lostRevoked = false;
+  if (lost && !lostMembers.empty())
+  {
+    lost->state = MachineState::hardwareFailure;
+    deployment.drainMachine(lost, true);
+    lostRevoked = probe.revocations == lostMembers.size() && probe.live.size() == 9 - lostMembers.size();
+    for (const auto& key : lostMembers) lostRevoked = lostRevoked && !probe.live.contains(key);
+    settle();
+  }
+  suite.expect(lostRevoked, "all_probe_machine_loss_revokes_each_lost_member_pairing");
+  suite.expect(deployment.state != DeploymentState::failed && brain.failureCount == 0 &&
+                   deployment.containers.size() == 9 && hostedOn(lost).empty() && unhealthyMembers(deployment).empty() &&
+                   probePairedWithEveryMember(*brain.mesh, deployment, probe, 9, 3),
+               "all_probe_pairs_each_machine_loss_replacement");
+
+  // A constructive move off a draining machine: each successor is paired as it
+  // serves and each predecessor's pairing is revoked as it retires, so the
+  // probe never reaches fewer than every member.
+  Machine *drained = busiestMachine();
+  const auto drainedMembers = hostedOn(drained);
+  const uint32_t revocationsBeforeMove = probe.revocations;
+  fewestReachable = probe.live.size();
+  bool movedRevoked = false;
+  if (drained && !drainedMembers.empty())
+  {
+    drained->state = MachineState::decommissioning;
+    deployment.drainMachine(drained, false);
+    settle();
+    movedRevoked = probe.revocations == revocationsBeforeMove + drainedMembers.size();
+    for (const auto& key : drainedMembers) movedRevoked = movedRevoked && !probe.live.contains(key);
+  }
+  suite.expect(movedRevoked && hostedOn(drained).empty(), "all_probe_constructive_move_revokes_each_retired_predecessor");
+  suite.expect(!drainedMembers.empty() && fewestReachable == 9,
+               "all_probe_constructive_move_pairs_each_successor_before_its_predecessor_retires");
+  suite.expect(deployment.state != DeploymentState::failed && brain.failureCount == 0 &&
+                   deployment.containers.size() == 9 && unhealthyMembers(deployment).empty() &&
+                   probePairedWithEveryMember(*brain.mesh, deployment, probe, 9, 3),
+               "all_probe_stays_paired_with_every_member_after_the_move");
+
+  brain.mesh->stopSubscription(deployment.plan.stateful.clientPrefix, &probe, SubscriptionNature::all, false);
+  Vector<ContainerView *> remaining;
+  for (ContainerView *container : deployment.containers) remaining.push_back(container);
+  for (ContainerView *container : remaining)
+  {
+    deployment.waitingOnContainers.erase(container);
+    deployment.containers.erase(container);
+    while (deployment.containersByShardGroup.eraseEntry(container->shardGroup, container)) {}
+    if (container->machine) container->machine->removeContainerIndexEntry(container->deploymentID, container);
+    brain.mesh->stopAllSubscriptions(container);
+    brain.mesh->stopAllAdvertisments(container);
+    brain.containers.erase(container->uuid);
+    delete container;
+  }
+  deployment.toSchedule.clear();
+  for (uint32_t index = 0; index < nMachines; ++index)
+  {
+    brain.machines.erase(&machines[index]);
+    brain.racks.erase(racks[index].uuid);
+  }
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  thisBrain = savedBrain;
+}
+
 static void testPendingCreateMarkerGenerationOwnership(TestSuite& suite)
 {
   TemporaryDirectory containersRoot;
@@ -5626,6 +5932,76 @@ static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suit
   thisBrain = savedBrain;
 }
 
+// An allMasters store updated in place, one member at a time: a probe
+// subscribed `all` to its client prefix loses each predecessor's pairing as
+// that member goes down and is paired with its successor once it serves, so
+// it ends paired with every successor and no predecessor.
+static void testAllSubscriberFollowsInPlaceUpdate(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "all_probe_in_place_fixture_ready");
+  if (!fixture.ready) return;
+  // Brain's own reconciliation declares every allMasters member's client role.
+  for (ContainerView *member : fixture.members)
+    ProdigyDeploymentTargetTestAccess::reconcileLiveStatefulServices(*fixture.source, member);
+  const uint64_t client = fixture.roles.client;
+  // The whole-service prefix that contains the group's client service.
+  const uint64_t prefix = MeshServices::convertShardToPrefix(client);
+  AllPrefixProbe probe;
+  probe.applicationID = 996;
+  probe.meshAddress = 0x19870300;
+  probe.remainingSubscriberCapacity = 64;
+  probe.subscriptions.insert_or_assign(prefix,
+      Subscription(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+  fixture.brain.mesh->subscribe(prefix, &probe, SubscriptionNature::all, true);
+  bool pairedWithPredecessors = probe.live.size() == 3;
+  for (ContainerView *member : fixture.members)
+    pairedWithPredecessors = pairedWithPredecessors && member->advertisements.contains(client) &&
+        fixture.brain.mesh->pairingSecretFor(member, &probe, client) != 0 && probe.live.contains({client, member->pairingAddress()});
+  suite.expect(pairedWithPredecessors, "all_probe_in_place_pairs_every_predecessor_member");
+
+  successor->deploy();
+  bool predecessorRevoked = true;
+  bool successorPaired = true;
+  bool oneMemberDown = true;
+  uint32_t rounds = 0;
+  for (; rounds < 3; ++rounds)
+  {
+    ContainerView *launched = fixture.launchedSuccessor();
+    ContainerView *replaced = fixture.destroyingPredecessor();
+    if (launched == nullptr || replaced == nullptr || launched->machine != replaced->machine) break;
+    predecessorRevoked = predecessorRevoked && !probe.live.contains({client, replaced->pairingAddress()}) &&
+        fixture.brain.mesh->pairingSecretFor(replaced, &probe, client) == 0 &&
+        !probe.subscribedTo.hasEntryFor(client, replaced);
+    oneMemberDown = oneMemberDown && probe.live.size() == 2;
+    fixture.acknowledgeRetired(replaced);
+    successor->containerIsHealthy(launched);
+    successor->containerIsRuntimeReady(launched);
+    successorPaired = successorPaired && launched->advertisements.contains(client) &&
+        fixture.brain.mesh->pairingSecretFor(launched, &probe, client) != 0 &&
+        probe.live.contains({client, launched->pairingAddress()}) &&
+        // The executor retires the next predecessor as soon as this successor
+        // serves, so the only member the probe lacks is the one going down.
+        probe.live.size() + (fixture.destroyingPredecessor() ? 1 : 0) == 3;
+  }
+  suite.expect(rounds == 3 && predecessorRevoked && oneMemberDown,
+               "all_probe_in_place_revokes_each_predecessor_as_it_goes_down");
+  suite.expect(rounds == 3 && successorPaired, "all_probe_in_place_pairs_each_successor_once_it_serves");
+  uint32_t pairings = 0;
+  for (const auto& [service, advertisers] : probe.subscribedTo)
+    if (MeshRegistry::prefixContains(prefix, service))
+      pairings += uint32_t(advertisers.size());
+  bool everySuccessorPaired = successor->containers.size() == 3 && pairings == 3 && probe.live.size() == 3;
+  for (ContainerView *container : successor->containers)
+    everySuccessorPaired = everySuccessorPaired && fixture.brain.mesh->pairingSecretFor(container, &probe, client) != 0;
+  suite.expect(successor->state == DeploymentState::running && fixture.brain.failureCount == 0 && everySuccessorPaired,
+               "all_probe_in_place_ends_paired_with_every_successor_member");
+  fixture.brain.mesh->stopSubscription(prefix, &probe, SubscriptionNature::all, false);
+  fixture.source = nullptr;
+}
+
 // Enters a private mount namespace whose /containers is a fresh tmpfs, so the
 // storage preparation owner can run without touching the machine's real
 // /containers tree. tmpfs is also not Btrfs, so no qgroup can be applied.
@@ -6132,6 +6508,7 @@ int main(void)
     testRoutineStatefulConstructiveSingleWriterHandsOffClient(suite);
     testRoutineStatefulInPlaceSingleWriterHandsOffClient(suite);
     testRoutineStatefulUnsafeReplacementsRefused(suite);
+    testAllSubscriberFollowsInPlaceUpdate(suite);
     testInplacePairingOrder(suite);
     dprintf(STDOUT_FILENO, "routine_stateful_rollout passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -6278,6 +6655,7 @@ int main(void)
   {
     testStatefulHorizontalAutoscaleDispatch(suite);
     testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(suite);
+    testAllSubscriberFollowsEveryAllMastersMember(suite);
     testStatefulShardHandoffGraceSafety(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -11712,6 +12090,7 @@ int main(void)
   testStatefulHorizontalAutoscaleDispatch(suite);
   testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(suite);
   testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(suite);
+  testAllSubscriberFollowsEveryAllMastersMember(suite);
   testStatefulShardHandoffGraceSafety(suite);
   {
     ScopedFreshRing ring;
@@ -17836,6 +18215,7 @@ int main(void)
   testRoutineStatefulConstructiveSingleWriterHandsOffClient(suite);
   testRoutineStatefulInPlaceSingleWriterHandsOffClient(suite);
   testRoutineStatefulUnsafeReplacementsRefused(suite);
+  testAllSubscriberFollowsInPlaceUpdate(suite);
   testHotRetainedExactPlanner(suite);
 
   testPartialGreenRecoveryScheduling(suite);

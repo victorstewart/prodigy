@@ -492,6 +492,67 @@ int main(void)
     brainIdentity.currentVersion.erase(MeshRegistry::Truth::applicationID);
   }
 
+  // A test probe that must reach every member of each Nametag database
+  // subscribes to its client prefix with `all`. Nothing in Mothership's deploy
+  // parser or Brain's plan admission narrows or rejects that, including for
+  // Nametag's own application ID, whose plans were once held to `any`.
+  {
+    const char *clients[] = {"MeshRegistry::Hot::clients", "MeshRegistry::Cold::clients", "MeshRegistry::Radar::clients",
+                             "MeshRegistry::Pulse::clients", "MeshRegistry::Truth::clients"};
+    const uint64_t prefixes[] = {MeshRegistry::Hot::clients, MeshRegistry::Cold::clients, MeshRegistry::Radar::clients,
+                                 MeshRegistry::Pulse::clients, MeshRegistry::Truth::clients};
+    std::string subscriptions;
+    for (const char *client : clients)
+    {
+      if (!subscriptions.empty()) subscriptions += ",";
+      subscriptions += std::string("{\"service\": \"") + client +
+          "\", \"startAt\": \"ContainerState::scheduled\", \"stopAt\": \"ContainerState::destroying\", "
+          "\"nature\": \"SubscriptionNature::all\"}";
+    }
+    const std::string json = std::string(R"({
+  "name": "Nametag",
+  "config": {
+    "type": "ApplicationType::stateless",
+    "architecture": "x86_64",
+    "filesystemMB": 64,
+    "storageMB": 64,
+    "memoryMB": 256,
+    "nLogicalCores": 1,
+    "msTilHealthy": 10000,
+    "sTilHealthcheck": 15,
+    "sTilKillable": 30
+  },
+  "apiCredentials": {"requiredCredentialNames": []},
+  "minimumSubscriberCapacity": 1024,
+  "isStateful": false,
+  "stateless": {"nBase": 1, "maxPerRackRatio": 1.0, "maxPerMachineRatio": 1.0, "moveableDuringCompaction": true},
+  "subscriptions": [)") + subscriptions + R"(],
+  "advertisements": [],
+  "moveConstructively": true,
+  "requiresDatacenterUniqueTag": false
+})";
+    DeploymentPlan plan = {};
+    String failure = {};
+    const bool parsed = listening && mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure);
+    if (!parsed) basics_log("all-probe plan: mothership parse failure: %s\n", failure.c_str());
+    bool everyPrefixKept = parsed && plan.config.applicationID == MeshRegistry::Nametag::applicationID &&
+        plan.subscriptions.size() == 5;
+    for (const uint64_t prefix : prefixes)
+    {
+      bool found = false;
+      for (const Subscription& subscription : plan.subscriptions)
+        found = found || (subscription.service == prefix && subscription.nature == SubscriptionNature::all &&
+                          subscription.startAt == ContainerState::scheduled &&
+                          subscription.stopAt == ContainerState::destroying);
+      everyPrefixKept = everyPrefixKept && found;
+    }
+    suite.expect(everyPrefixKept, "mothership_keeps_an_all_subscription_to_each_nametag_database_client_prefix");
+    String admission = {};
+    suite.expect(parsed && prodigyValidateDeploymentPlanAdmission(plan, admission) && admission.empty(),
+                 "brain_admits_an_all_subscription_to_each_nametag_database_client_prefix");
+    if (!admission.empty()) basics_log("all-probe plan: brain admission failure: %s\n", admission.c_str());
+  }
+
   ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
   if (listener >= 0) ::close(listener);
   ::unlink(socketPath.c_str());

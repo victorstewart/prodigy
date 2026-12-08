@@ -744,6 +744,302 @@ static void testAnyPrefixRecoveryKeepsOnePairingPerShardGroup(TestSuite& suite)
       "mesh_unify_keeps_each_other_shard_group_pairing");
 }
 
+// A probe that must reach every member of a stateful database subscribes to
+// its client prefix with `all`. Every member of every shard group that
+// advertises the client role holds a pairing with it: the one-per-group `any`
+// rule never narrows `all`, and no application ID changes that.
+struct AllPrefixFixture {
+  uint64_t prefix;
+  uint16_t memberApplicationID;
+  uint16_t probeApplicationID;
+};
+
+static uint64_t shardClient(uint64_t prefix, uint32_t group)
+{
+  return MeshServices::constrainPrefixToGroup(prefix, group);
+}
+
+static void initPrefixMember(TestMeshNode& node, const AllPrefixFixture& fixture, uint128_t meshAddress, uint32_t group)
+{
+  initNode(node, fixture.memberApplicationID, meshAddress);
+  node.shardGroup = group;
+  configureAdvertisement(node, shardClient(fixture.prefix, group), meshPort);
+}
+
+static void initPrefixSubscriber(TestMeshNode& node, const AllPrefixFixture& fixture, uint128_t meshAddress,
+    SubscriptionNature nature)
+{
+  initNode(node, fixture.probeApplicationID, meshAddress);
+  configureSubscription(node, fixture.prefix, nature);
+}
+
+static void advertisePrefixMember(Mesh& mesh, const AllPrefixFixture& fixture, TestMeshNode& member)
+{
+  mesh.advertise(shardClient(fixture.prefix, member.shardGroup), &member, meshPort, true);
+}
+
+static uint32_t prefixPairings(TestMeshNode& subscriber, uint64_t prefix)
+{
+  uint32_t total = 0;
+  for (const auto& [service, advertisers] : subscriber.subscribedTo)
+    if (MeshRegistry::prefixContains(prefix, service)) total += uint32_t(advertisers.size());
+  return total;
+}
+
+static uint32_t prefixGroupPairings(TestMeshNode& subscriber, uint64_t prefix, uint32_t group)
+{
+  return subscriber.subscribedTo.countEntriesFor(shardClient(prefix, group));
+}
+
+// Both halves and the secret of every listed member's pairing are live, and
+// the subscriber holds no other pairing under the prefix.
+static bool pairedWithExactly(Mesh& mesh, const AllPrefixFixture& fixture, TestMeshNode& subscriber,
+    const std::vector<TestMeshNode *>& members)
+{
+  for (TestMeshNode *member : members)
+  {
+    const uint64_t service = shardClient(fixture.prefix, member->shardGroup);
+    if (!subscriber.subscribedTo.hasEntryFor(service, member) || !member->advertisingTo.hasEntryFor(service, &subscriber) ||
+        mesh.pairingSecretFor(member, &subscriber, service) == 0) return false;
+  }
+  return prefixPairings(subscriber, fixture.prefix) == members.size();
+}
+
+static bool notPairedWith(Mesh& mesh, const AllPrefixFixture& fixture, TestMeshNode& subscriber, TestMeshNode& member)
+{
+  const uint64_t service = shardClient(fixture.prefix, member.shardGroup);
+  return !subscriber.subscribedTo.hasEntryFor(service, &member) && !member.advertisingTo.hasEntryFor(service, &subscriber) &&
+      mesh.pairingSecretFor(&member, &subscriber, service) == 0;
+}
+
+using PairingSnapshot = std::vector<std::pair<TestMeshNode *, uint128_t>>;
+
+static PairingSnapshot snapshotPairings(Mesh& mesh, const AllPrefixFixture& fixture, TestMeshNode& subscriber,
+    const std::vector<TestMeshNode *>& members)
+{
+  PairingSnapshot snapshot;
+  for (TestMeshNode *member : members)
+    snapshot.emplace_back(member, mesh.pairingSecretFor(member, &subscriber, shardClient(fixture.prefix, member->shardGroup)));
+  return snapshot;
+}
+
+static bool pairingsUnchanged(Mesh& mesh, const AllPrefixFixture& fixture, TestMeshNode& subscriber,
+    const PairingSnapshot& snapshot)
+{
+  for (const auto& [member, secret] : snapshot)
+    if (secret == 0 || mesh.pairingSecretFor(member, &subscriber, shardClient(fixture.prefix, member->shardGroup)) != secret ||
+        member->advertisementDeactivateCalls != 0) return false;
+  return true;
+}
+
+// A generic store and Nametag's own Hot client prefix probed from Nametag's
+// application ID: the removed Nametag gates must not come back keyed by
+// either application.
+constexpr static AllPrefixFixture allPrefixFixtures[] = {
+    {MeshServices::generateStatefulService(41, 1), 41, 43},
+    {MeshRegistry::Hot::clients, MeshRegistry::Hot::applicationID, MeshRegistry::Nametag::applicationID},
+};
+
+static void testAllPrefixPairsEveryMemberOfEveryShardGroup(TestSuite& suite)
+{
+  for (const AllPrefixFixture& fixture : allPrefixFixtures)
+  {
+    Mesh mesh;
+    TestMeshNode g0[3], g1[3], early, client, probe;
+    std::vector<TestMeshNode *> everyMember;
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      initPrefixMember(g0[index], fixture, 0x401 + index, 0);
+      initPrefixMember(g1[index], fixture, 0x411 + index, 1);
+    }
+    for (TestMeshNode *member : {&g0[0], &g0[1], &g0[2], &g1[0], &g1[1], &g1[2]}) everyMember.push_back(member);
+    initPrefixSubscriber(early, fixture, 0x701, SubscriptionNature::all);
+    initPrefixSubscriber(client, fixture, 0x702, SubscriptionNature::any);
+    initPrefixSubscriber(probe, fixture, 0x703, SubscriptionNature::all);
+
+    // Subscribed before any member serves: each member pairs as it advertises.
+    mesh.subscribe(fixture.prefix, &early, SubscriptionNature::all, true);
+    for (TestMeshNode *member : everyMember) advertisePrefixMember(mesh, fixture, *member);
+    // The `any` client pairs first, so its one pairing per group already
+    // exists when the `all` probe arrives.
+    mesh.subscribe(fixture.prefix, &client, SubscriptionNature::any, true);
+    mesh.subscribe(fixture.prefix, &probe, SubscriptionNature::all, true);
+
+    suite.expect(pairedWithExactly(mesh, fixture, probe, everyMember) && probe.subscriptionActivateCalls == 6 &&
+                     prefixGroupPairings(probe, fixture.prefix, 0) == 3 && prefixGroupPairings(probe, fixture.prefix, 1) == 3,
+                 "mesh_all_prefix_pairs_every_member_of_every_shard_group");
+    suite.expect(pairedWithExactly(mesh, fixture, early, everyMember) && early.subscriptionActivateCalls == 6,
+                 "mesh_all_prefix_subscribed_before_the_members_pairs_each_member_as_it_advertises");
+    suite.expect(prefixGroupPairings(client, fixture.prefix, 0) == 1 && prefixGroupPairings(client, fixture.prefix, 1) == 1 &&
+                     prefixPairings(client, fixture.prefix) == 2,
+                 "mesh_any_prefix_beside_all_still_pairs_once_per_shard_group");
+
+    // The `any` client leaving touches none of the probe's pairings.
+    const PairingSnapshot before = snapshotPairings(mesh, fixture, probe, everyMember);
+    mesh.stopSubscription(fixture.prefix, &client, SubscriptionNature::any, true);
+    bool membersKeptProbes = true;
+    for (TestMeshNode *member : everyMember)
+      membersKeptProbes = membersKeptProbes &&
+          member->advertisingTo.countEntriesFor(shardClient(fixture.prefix, member->shardGroup)) == 2;
+    suite.expect(prefixPairings(client, fixture.prefix) == 0 && pairedWithExactly(mesh, fixture, probe, everyMember) &&
+                     probe.subscriptionDeactivateCalls == 0 && membersKeptProbes,
+                 "mesh_all_prefix_pairings_survive_an_any_subscriber_leaving");
+    for (const auto& [member, secret] : before)
+      suite.expect(mesh.pairingSecretFor(member, &probe, shardClient(fixture.prefix, member->shardGroup)) == secret,
+                   "mesh_all_prefix_pairing_secret_survives_an_any_subscriber_leaving");
+  }
+}
+
+// Each way a member is replaced revokes exactly the departed member's pairing
+// and pairs its successor, leaving every other pairing and secret untouched.
+// The orderings follow Brain: a lost machine's member stops advertising
+// before its replacement exists; a constructive successor serves before its
+// predecessor retires; an in-place successor starts after its predecessor
+// stops; horizontal growth adds a whole new group.
+static void testAllPrefixFollowsEveryMemberReplacement(TestSuite& suite)
+{
+  for (const AllPrefixFixture& fixture : allPrefixFixtures)
+  {
+    Mesh mesh;
+    TestMeshNode g0[3], g1[3], g2[3], lostReplacement, moved, updated, probe;
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      initPrefixMember(g0[index], fixture, 0x421 + index, 0);
+      initPrefixMember(g1[index], fixture, 0x431 + index, 1);
+      initPrefixMember(g2[index], fixture, 0x441 + index, 2);
+    }
+    initPrefixMember(lostReplacement, fixture, 0x434, 1);
+    initPrefixMember(moved, fixture, 0x424, 0);
+    initPrefixMember(updated, fixture, 0x425, 0);
+    initPrefixSubscriber(probe, fixture, 0x711, SubscriptionNature::all);
+    for (TestMeshNode *member : {&g0[0], &g0[1], &g0[2], &g1[0], &g1[1], &g1[2]})
+      advertisePrefixMember(mesh, fixture, *member);
+    mesh.subscribe(fixture.prefix, &probe, SubscriptionNature::all, true);
+    suite.expect(pairedWithExactly(mesh, fixture, probe, {&g0[0], &g0[1], &g0[2], &g1[0], &g1[1], &g1[2]}),
+                 "mesh_all_prefix_replacement_fixture_pairs_both_groups");
+
+    // Machine loss: Brain withdraws every advertisement of the lost member
+    // without notifying it; the probe is told its pairing is gone.
+    PairingSnapshot survivors = snapshotPairings(mesh, fixture, probe, {&g0[0], &g0[1], &g0[2], &g1[1], &g1[2]});
+    mesh.stopAllAdvertisments(&g1[0]);
+    suite.expect(notPairedWith(mesh, fixture, probe, g1[0]) && probe.subscriptionDeactivateCalls == 1 &&
+                     prefixGroupPairings(probe, fixture.prefix, 1) == 2 && g1[0].advertisementDeactivateCalls == 0 &&
+                     pairingsUnchanged(mesh, fixture, probe, survivors),
+                 "mesh_all_prefix_machine_loss_revokes_only_the_lost_member_pairing");
+    advertisePrefixMember(mesh, fixture, lostReplacement);
+    suite.expect(pairedWithExactly(mesh, fixture, probe, {&g0[0], &g0[1], &g0[2], &g1[1], &g1[2], &lostReplacement}) &&
+                     lostReplacement.advertisementActivateCalls == 1 && probe.subscriptionActivateCalls == 7 &&
+                     pairingsUnchanged(mesh, fixture, probe, survivors),
+                 "mesh_all_prefix_pairs_the_machine_loss_replacement");
+
+    // Constructive move: the successor serves beside its predecessor, then the
+    // predecessor retires.
+    survivors = snapshotPairings(mesh, fixture, probe, {&g0[0], &g0[1], &g0[2], &g1[1], &g1[2], &lostReplacement});
+    advertisePrefixMember(mesh, fixture, moved);
+    suite.expect(pairedWithExactly(mesh, fixture, probe,
+                     {&g0[0], &g0[1], &g0[2], &moved, &g1[1], &g1[2], &lostReplacement}) &&
+                     prefixGroupPairings(probe, fixture.prefix, 0) == 4 && probe.subscriptionDeactivateCalls == 1 &&
+                     pairingsUnchanged(mesh, fixture, probe, survivors),
+                 "mesh_all_prefix_constructive_move_pairs_the_successor_while_the_predecessor_serves");
+    survivors = snapshotPairings(mesh, fixture, probe, {&g0[0], &g0[2], &moved, &g1[1], &g1[2], &lostReplacement});
+    mesh.stopAdvertisement(shardClient(fixture.prefix, 0), &g0[1], true);
+    suite.expect(notPairedWith(mesh, fixture, probe, g0[1]) && g0[1].advertisementDeactivateCalls == 1 &&
+                     probe.subscriptionDeactivateCalls == 2 && prefixGroupPairings(probe, fixture.prefix, 0) == 3 &&
+                     pairingsUnchanged(mesh, fixture, probe, survivors),
+                 "mesh_all_prefix_constructive_move_revokes_the_retired_predecessor");
+
+    // In-place update: the predecessor stops first, then its successor starts
+    // on the same machine.
+    survivors = snapshotPairings(mesh, fixture, probe, {&g0[0], &moved, &g1[1], &g1[2], &lostReplacement});
+    mesh.stopAdvertisement(shardClient(fixture.prefix, 0), &g0[2], true);
+    suite.expect(notPairedWith(mesh, fixture, probe, g0[2]) && g0[2].advertisementDeactivateCalls == 1 &&
+                     probe.subscriptionDeactivateCalls == 3 && prefixGroupPairings(probe, fixture.prefix, 0) == 2 &&
+                     pairingsUnchanged(mesh, fixture, probe, survivors),
+                 "mesh_all_prefix_in_place_update_revokes_the_stopped_predecessor");
+    advertisePrefixMember(mesh, fixture, updated);
+    suite.expect(pairedWithExactly(mesh, fixture, probe, {&g0[0], &moved, &updated, &g1[1], &g1[2], &lostReplacement}) &&
+                     probe.subscriptionActivateCalls == 9 && pairingsUnchanged(mesh, fixture, probe, survivors),
+                 "mesh_all_prefix_in_place_update_pairs_the_successor");
+
+    // Horizontal growth: every member of the new group is paired, and no
+    // existing pairing moves.
+    survivors = snapshotPairings(mesh, fixture, probe, {&g0[0], &moved, &updated, &g1[1], &g1[2], &lostReplacement});
+    for (TestMeshNode& member : g2) advertisePrefixMember(mesh, fixture, member);
+    suite.expect(pairedWithExactly(mesh, fixture, probe,
+                     {&g0[0], &moved, &updated, &g1[1], &g1[2], &lostReplacement, &g2[0], &g2[1], &g2[2]}) &&
+                     prefixGroupPairings(probe, fixture.prefix, 2) == 3 && probe.subscriptionActivateCalls == 12 &&
+                     probe.subscriptionDeactivateCalls == 3 && pairingsUnchanged(mesh, fixture, probe, survivors),
+                 "mesh_all_prefix_pairs_every_member_of_a_grown_shard_group");
+
+    // The grown group's members all leave, then the group is rebuilt with new
+    // members: the one prefix-wide subscription follows both, and no other
+    // group is disturbed.
+    survivors = snapshotPairings(mesh, fixture, probe, {&g0[0], &moved, &updated, &g1[1], &g1[2], &lostReplacement});
+    for (TestMeshNode& member : g2) mesh.stopAllAdvertisments(&member);
+    bool grownGroupRevoked = prefixGroupPairings(probe, fixture.prefix, 2) == 0 && probe.subscriptionDeactivateCalls == 6;
+    for (TestMeshNode& member : g2) grownGroupRevoked = grownGroupRevoked && notPairedWith(mesh, fixture, probe, member);
+    suite.expect(grownGroupRevoked && pairedWithExactly(mesh, fixture, probe,
+                     {&g0[0], &moved, &updated, &g1[1], &g1[2], &lostReplacement}) &&
+                     pairingsUnchanged(mesh, fixture, probe, survivors),
+                 "mesh_all_prefix_revokes_every_member_of_a_removed_shard_group");
+    TestMeshNode rebuilt[3];
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      initPrefixMember(rebuilt[index], fixture, 0x451 + index, 2);
+      advertisePrefixMember(mesh, fixture, rebuilt[index]);
+    }
+    suite.expect(pairedWithExactly(mesh, fixture, probe,
+                     {&g0[0], &moved, &updated, &g1[1], &g1[2], &lostReplacement, &rebuilt[0], &rebuilt[1], &rebuilt[2]}) &&
+                     probe.subscriptionActivateCalls == 15 && pairingsUnchanged(mesh, fixture, probe, survivors),
+                 "mesh_all_prefix_pairs_every_member_of_a_rebuilt_shard_group");
+  }
+}
+
+// Recovery restores every `all` pairing in each group. The per-group
+// deduplication applies only to `any`; three recovered pairings in one group
+// are three members, not duplicates.
+static void testAllPrefixRecoveryKeepsEveryMemberPairing(TestSuite& suite)
+{
+  for (const AllPrefixFixture& fixture : allPrefixFixtures)
+  {
+    Mesh mesh;
+    TestMeshNode g0[3], g1[3], probe;
+    std::vector<TestMeshNode *> everyMember;
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      initPrefixMember(g0[index], fixture, 0x451 + index, 0);
+      initPrefixMember(g1[index], fixture, 0x461 + index, 1);
+    }
+    for (TestMeshNode *member : {&g0[0], &g0[1], &g0[2], &g1[0], &g1[1], &g1[2]}) everyMember.push_back(member);
+    initPrefixSubscriber(probe, fixture, 0x721, SubscriptionNature::all);
+    for (TestMeshNode *member : everyMember)
+      mesh.logAdvertisement(member, shardClient(fixture.prefix, member->shardGroup), true);
+    mesh.logSubscription(&probe, fixture.prefix, SubscriptionNature::all, true);
+    uint128_t secret = 0x81;
+    for (TestMeshNode *member : everyMember)
+    {
+      const uint64_t service = shardClient(fixture.prefix, member->shardGroup);
+      mesh.logAdvertisementPairing(secret, member, AdvertisementPairing(secret, probe.meshAddress, service), true);
+      mesh.logSubscriptionPairing(secret, &probe, SubscriptionPairing(secret, member->meshAddress, service, meshPort));
+      ++secret;
+    }
+    mesh.unifyPairingHalves();
+
+    bool secretsKept = true;
+    bool noneWithdrawn = true;
+    secret = 0x81;
+    for (TestMeshNode *member : everyMember)
+    {
+      secretsKept = secretsKept && mesh.pairingSecretFor(member, &probe, shardClient(fixture.prefix, member->shardGroup)) == secret++;
+      noneWithdrawn = noneWithdrawn && member->advertisementDeactivateCalls == 0;
+    }
+    suite.expect(pairedWithExactly(mesh, fixture, probe, everyMember) && secretsKept,
+                 "mesh_unify_keeps_every_recovered_all_prefix_pairing_in_each_shard_group");
+    suite.expect(noneWithdrawn && probe.subscriptionDeactivateCalls == 0,
+                 "mesh_unify_withdraws_no_recovered_all_prefix_pairing");
+  }
+}
+
 static void testUnifyPairingHalvesPaths(TestSuite& suite)
 {
   Mesh mesh;
@@ -924,6 +1220,9 @@ int main(void)
   testAnyPrefixPairsOncePerShardGroup(suite);
   testAnyPrefixReplacesOneShardGroupInPlace(suite);
   testAnyPrefixRecoveryKeepsOnePairingPerShardGroup(suite);
+  testAllPrefixPairsEveryMemberOfEveryShardGroup(suite);
+  testAllPrefixFollowsEveryMemberReplacement(suite);
+  testAllPrefixRecoveryKeepsEveryMemberPairing(suite);
   testStopAllInvalidatesBootingPairingHalves(suite);
   testMeshRandomWalkSmoke(suite);
 
