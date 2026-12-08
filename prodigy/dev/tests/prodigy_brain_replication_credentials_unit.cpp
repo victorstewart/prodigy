@@ -29014,6 +29014,11 @@ static void testContainerLaunchWaitsForDurableRuntimeInventory(TestSuite& suite)
     machine.neuron.fslot = 52;
     machine.neuron.connected = true;
     brain.machines.insert(&machine);
+    // A durable launch dispatches only to a machine whose runtime has
+    // attested its current fragment identity.
+    machine.runtimeReady = true;
+    machine.reportedFragment = machine.fragment;
+    machine.reportedDatacenterFragment = brain.brainConfig.datacenterFragment;
     brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
     brain.neurons.insert(&machine.neuron);
 
