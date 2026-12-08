@@ -480,7 +480,7 @@ run_scenario()
    if [[ "${phase}" == accepted ]]
    then
       [[ "${first_status}" -ne 0 ]] || fail "accepted: first deliberately dropped response unexpectedly arrived"
-      run_mothership cancelDeployment "${cluster_name}" "${cancel_request}" \
+      run_mothership_timeout 30s cancelDeployment "${cluster_name}" "${cancel_request}" \
          >"${scenario_dir}/cancel-retry.log" 2>&1 || fail "accepted: identical retry failed"
       rg -q 'result=alreadyAccepted' "${scenario_dir}/cancel-retry.log" ||
          fail "accepted: identical retry was not idempotently accepted"
@@ -502,7 +502,7 @@ run_scenario()
             fail "completed: a follower did not receive the duplicate completed phase"
       fi
       local paused_cancel="${scenario_dir}/cancel-paused.log"
-      run_mothership cancelDeployment "${cluster_name}" "${cancel_request}" >"${paused_cancel}" 2>&1 ||
+      run_mothership_timeout 30s cancelDeployment "${cluster_name}" "${cancel_request}" >"${paused_cancel}" 2>&1 ||
          fail "${phase}: idempotent query failed while the phase barrier was held"
       rg -q "phase=${phase}" "${paused_cancel}" ||
          fail "${phase}: durable phase advanced while its barrier was held"
@@ -522,7 +522,7 @@ run_scenario()
    local final_cancel="${scenario_dir}/cancel-completed-retry.log"
    for _ in $(seq 1 300)
    do
-      if run_mothership cancelDeployment "${cluster_name}" "${cancel_request}" >"${final_cancel}" 2>&1 &&
+      if run_mothership_timeout 30s cancelDeployment "${cluster_name}" "${cancel_request}" >"${final_cancel}" 2>&1 &&
          rg -q 'result=completed' "${final_cancel}"
       then
          break

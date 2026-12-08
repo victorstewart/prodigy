@@ -39399,7 +39399,48 @@ static void testBoundedOperatorDeploymentCancellation(TestSuite& suite)
   active->nSuspended = 0;
   // Production continues from the Neuron acknowledgement on the next Ring
   // turn. Drive that deferred owner explicitly in this synchronous fixture.
+  // Hold the first phase write so an identical retry arrives while it is in
+  // flight: the retry must still be answered once that write settles.
+  brain.holdRuntimePersistence = true;
   brain.resumeOperatorCancellations();
+  suite.expect(brain.pendingCancellationPersistence.contains(activeDeploymentID) &&
+                   brain.pendingRuntimePersistence.empty() == false,
+               "operator_cancellation_phase_write_is_held_in_flight");
+  mothership.wBuffer.clear();
+  {
+    CancelDeploymentRequest inFlightRetry = request;
+    String serializedRetry = {};
+    BitseryEngine::serialize(serializedRetry, inFlightRetry);
+    String retryBuffer = {};
+    brain.mothershipHandler(&mothership,
+                            buildMothershipMessage(retryBuffer, MothershipTopic::cancelDeployment, serializedRetry));
+  }
+  suite.expect(mothership.wBuffer.size() == 0,
+               "operator_cancellation_in_flight_retry_waits_for_durable_phase");
+  brain.holdRuntimePersistence = false;
+  while (brain.pendingRuntimePersistence.empty() == false) brain.finishRuntimePersistence(true);
+  {
+    CancelDeploymentResponse inFlightResponse = {};
+    uint32_t cancelResponses = 0;
+    bool decoded = false;
+    forEachMessageInBuffer(mothership.wBuffer, [&](Message *message) {
+      if (MothershipTopic(message->topic) != MothershipTopic::cancelDeployment) return;
+      cancelResponses += 1;
+      String serializedResponse = {};
+      uint8_t *args = message->args;
+      Message::extractToStringView(args, serializedResponse);
+      decoded = args == message->terminal() && BitseryEngine::deserializeSafe(serializedResponse, inFlightResponse);
+    });
+    auto settled = brain.failedDeployments.find(activeDeploymentID);
+    suite.expect(cancelResponses == 1 && decoded && inFlightResponse.success &&
+                     inFlightResponse.result == CancelDeploymentResult::completed &&
+                     settled != brain.failedDeployments.end() &&
+                     inFlightResponse.phase == settled->second.cancellationPhase &&
+                     inFlightResponse.durableGeneration == settled->second.cancellationGeneration &&
+                     brain.cancellationQueriesAwaitingPersistence.empty(),
+                 "operator_cancellation_in_flight_retry_is_answered_once_from_the_durable_record");
+  }
+  mothership.wBuffer.clear();
   failedIt = brain.failedDeployments.find(activeDeploymentID);
   suite.expect(failedIt != brain.failedDeployments.end() &&
                    failedIt->second.hasOperatorCancellation &&
