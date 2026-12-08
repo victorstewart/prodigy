@@ -3999,16 +3999,78 @@ public:
     return !row.quicDecryptMapIDs.empty();
   }
 
+  // Identity and address shape of a retained endpoint. A public portal may be
+  // IPv4 or IPv6; QUIC decrypt retention is proven only for IPv6 portals.
+  bool retainedEndpointRowValid(const RetainedWormholeEndpoint& row, const Wormhole& wormhole) const
+  {
+    return workerRetainableWormhole(wormhole) && row.protocol == wormhole.layer4 &&
+        row.ownerGeneration && !row.externalAddress.isNull() &&
+        (row.externalAddress.is6 || (row.externalAddress.v4 != 0 && !wormhole.isQuic)) &&
+        row.datacenterFragment == subnet.dpfx && row.portalSlot < MAX_PORTALS &&
+        prodigyIsSHA256HexDigest(row.revision);
+  }
+
+  // Members of one IPv4 portal share a published binding whose generation
+  // can belong to any member. Ingress classification and reply NAT read it
+  // before they accept the endpoint's own binding.
+  bool retainedIPv4PortalBindingCurrent(BPFProgram *program, const RetainedWormholeEndpoint& row) const
+  {
+    switchboard_wormhole_egress4_key key = {};
+    if (!program || !buildWormholeEgress4Key(row.externalAddress, row.containerPort, row.protocol, key)) return false;
+    bool current = false;
+    program->openMap("wh_egress4"_ctv, [&](int fd) {
+      bpf_map_info info = {};
+      uint32_t size = sizeof(info);
+      switchboard_wormhole_egress_binding published = {};
+      current = fd >= 0 && bpf_map_get_info_by_fd(fd, &info, &size) == 0 && info.type == BPF_MAP_TYPE_HASH &&
+          info.key_size == sizeof(key) && info.value_size == sizeof(published) &&
+          bpf_map_lookup_elem(fd, &key, &published) == 0 && published.owner_generation != 0 &&
+          published.is_ipv6 == 0 && published.addr4 == row.externalAddress.v4 &&
+          published.port == htons(row.externalPort) && published.proto == row.protocol;
+    });
+    return current;
+  }
+
+  // Boundary and container map entries of a retained endpoint: map roles 2-5
+  // of mapIDs. Roles 0-1 are the pinned host TCX flow maps.
+  bool readRetainedBoundaryMapIDs(RetainedWormholeEndpoint& row, const Wormhole& wormhole,
+                                  Container *container, bool local) const
+  {
+    auto& ids = row.mapIDs;
+    ids[2] = ids[3] = ids[4] = ids[5] = 0;
+    const bool ipv4 = !row.externalAddress.is6;
+    SwitchboardPortal portal = {};
+    portal.address = row.externalAddress;
+    portal.port = row.externalPort;
+    portal.proto = row.protocol;
+    portal.isQuic = wormhole.isQuic;
+    portal.slot = row.portalSlot;
+    switchboard_wormhole_egress_key egressKey = {};
+    switchboard_wormhole_egress_binding binding = {};
+    switchboard_wormhole_target_key targetKey = {};
+    if ((local && !container) || !buildWormholeEgressKey(row.containerID, row.containerPort, row.protocol, egressKey, ipv4) ||
+        !switchboardBuildWormholeEgressBinding(row.externalAddress, row.externalPort, row.protocol,
+                                               row.ownerGeneration, binding) ||
+        !buildWormholeTargetKey(&portal, row.containerID, targetKey)) return false;
+    portal_meta meta = {};
+    meta.slot = row.portalSlot;
+    meta.flags = portal.isQuic ? F_QUIC_PORTAL : 0;
+    ids[2] = retainedMapEntryID(host_ingress, "wh_egress"_ctv, egressKey, binding);
+    if (local) ids[3] = retainedMapEntryID(container->peer_program, "wh_egress"_ctv, egressKey, binding);
+    ids[4] = retainedMapEntryID(bpf_router, "ext_portals"_ctv, portal.generatePortalDefinition(), meta);
+    ids[5] = retainedMapEntryID(bpf_router, "wh_targets"_ctv, targetKey, htons(row.containerPort));
+    return ids[2] && (!local || ids[3]) && ids[4] && ids[5] &&
+        (!ipv4 || (retainedIPv4PortalBindingCurrent(host_ingress, row) &&
+                   (!local || retainedIPv4PortalBindingCurrent(container->peer_program, row))));
+  }
+
   bool readRetainedEndpointMaps(RetainedWormholeEndpoint& row, const Wormhole& wormhole,
                                 Container *container) const
   {
     auto& ids = row.mapIDs;
     ids = {};
     row.quicDecryptMapIDs.clear();
-    if (!thisNeuron || !workerRetainableWormhole(wormhole) || row.protocol != wormhole.layer4 ||
-        !row.ownerGeneration || !row.externalAddress.is6 || row.externalAddress.isNull() ||
-        row.datacenterFragment != subnet.dpfx || row.portalSlot >= MAX_PORTALS ||
-        !prodigyIsSHA256HexDigest(row.revision)) return false;
+    if (!thisNeuron || !retainedEndpointRowValid(row, wormhole)) return false;
     container_id id = {};
     if (!buildContainerIDStruct(row.containerID, id)) return false;
     const bool local = std::memcmp(id.value + 1, subnet.mpfx, sizeof(subnet.mpfx)) == 0;
@@ -4022,29 +4084,9 @@ public:
           (row.protocol == IPPROTO_TCP && !container->wormholeFlowMapsShared())) return false;
     }
     else if (container || row.containerUUID) return false;
-    SwitchboardPortal portal = {};
-    portal.address = row.externalAddress;
-    portal.port = row.externalPort;
-    portal.proto = row.protocol;
-    portal.isQuic = wormhole.isQuic;
-    portal.slot = row.portalSlot;
-    switchboard_wormhole_egress_key egressKey = {};
-    switchboard_wormhole_egress_binding binding = {};
-    switchboard_wormhole_target_key targetKey = {};
-    if (!buildWormholeEgressKey(row.containerID, row.containerPort, row.protocol, egressKey, false) ||
-        !switchboardBuildWormholeEgressBinding(row.externalAddress, row.externalPort, row.protocol,
-                                               row.ownerGeneration, binding) ||
-        !buildWormholeTargetKey(&portal, row.containerID, targetKey) ||
-        !switchboardHostTCXReadPinnedMapIDs("/sys/fs/bpf"_ctv, eth.ifidx, ids[0], ids[1])) return false;
-    portal_meta meta = {};
-    meta.slot = row.portalSlot;
-    meta.flags = portal.isQuic ? F_QUIC_PORTAL : 0;
-    ids[2] = retainedMapEntryID(host_ingress, "wh_egress"_ctv, egressKey, binding);
-    if (local) ids[3] = retainedMapEntryID(container->peer_program, "wh_egress"_ctv, egressKey, binding);
-    ids[4] = retainedMapEntryID(bpf_router, "ext_portals"_ctv, portal.generatePortalDefinition(), meta);
-    ids[5] = retainedMapEntryID(bpf_router, "wh_targets"_ctv, targetKey, htons(row.containerPort));
-    return ids[0] && ids[1] && ids[2] && (!local || ids[3]) && ids[4] && ids[5] &&
-        (!portal.isQuic || readRetainedQuicCidMaps(row, wormhole));
+    if (!switchboardHostTCXReadPinnedMapIDs("/sys/fs/bpf"_ctv, eth.ifidx, ids[0], ids[1])) return false;
+    return ids[0] && ids[1] && readRetainedBoundaryMapIDs(row, wormhole, container, local) &&
+        (!wormhole.isQuic || readRetainedQuicCidMaps(row, wormhole));
   }
 
   bool retainedEndpointMapsMatch(const RetainedWormholeEndpoint& row, const Wormhole& wormhole,

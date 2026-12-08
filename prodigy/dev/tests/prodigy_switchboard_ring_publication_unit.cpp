@@ -1080,6 +1080,20 @@ public:
     return board.buildWormholeEgressKey(containerID, containerPort, proto, key, ipv4);
   }
 
+  static bool retainedRowValid(const Switchboard& board, const Switchboard::RetainedWormholeEndpoint& row,
+                               const Wormhole& wormhole)
+  {
+    return board.retainedEndpointRowValid(row, wormhole);
+  }
+
+  static bool retainedBoundaryMapIDs(const Switchboard& board, Switchboard::RetainedWormholeEndpoint& row,
+                                     const Wormhole& wormhole)
+  {
+    return board.readRetainedBoundaryMapIDs(row, wormhole, nullptr, false);
+  }
+
+  static uint8_t datacenterFragment(const Switchboard& board) { return board.subnet.dpfx; }
+
   static bool egress4Key(const Switchboard& board, const IPAddress& externalAddress,
                          uint16_t containerPort, uint8_t proto,
                          switchboard_wormhole_egress4_key& key)
@@ -2712,6 +2726,79 @@ static void runRetainedEndpointIdentityMatching(TestSuite& suite)
                "retained_endpoint_rejects_unkeyed_udp");
 }
 
+// A worker serving an IPv4 public wormhole must prove the same retained
+// endpoint maps as an IPv6 one before an in-place exec: its egress entry is
+// keyed as IPv4, and its portal's published IPv4 binding must be present.
+static void runRetainedIPv4EndpointProof(TestSuite& suite)
+{
+  TestRing ring = {};
+  BPFProgram router = {}, ingress = {};
+  EthDevice eth = {};
+  Switchboard board(eth);
+  SwitchboardRingTestAccess::installPrograms(board, router, ingress);
+  fakeKernel.reset();
+  constexpr uint32_t containerID = 0x030000b1u;
+  auto *portal = SwitchboardRingTestAccess::addPortal(board, containerID);
+  SwitchboardRingTestAccess::setPortalAddress(board, portal, IPAddress("198.18.0.177", false));
+  const uint16_t containerPort = uint16_t(8000 + (containerID & 0xFF));
+  bool receipt = false, ready = false;
+  board.whenRingsReady(9901, [&](bool value) { receipt = true; ready = value; });
+  SwitchboardRingTestAccess::generate(board, portal);
+  SwitchboardRingTestAccess::syncPeerRuntime(board, router);
+  SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
+  suite.expect(ring.runUntil([&] { return receipt; }, 1500) && ready,
+               "retained_ipv4_endpoint_fixture_publishes_portal");
+
+  Switchboard::RetainedWormholeEndpoint row = {};
+  row.containerID = containerID;
+  row.portalSlot = portal->slot;
+  row.datacenterFragment = SwitchboardRingTestAccess::datacenterFragment(board);
+  row.protocol = IPPROTO_TCP;
+  row.containerPort = containerPort;
+  row.externalPort = portal->port;
+  row.externalAddress = portal->address;
+  row.revision.assign("abababababababababababababababababababababababababababababababab"_ctv);
+  row.ownerGeneration = 1;
+  Wormhole requested = {};
+  requested.externalAddress = portal->address;
+  requested.externalPort = portal->port;
+  requested.containerPort = containerPort;
+  requested.layer4 = IPPROTO_TCP;
+
+  suite.expect(SwitchboardRingTestAccess::retainedRowValid(board, row, requested),
+               "retained_ipv4_endpoint_row_is_retainable");
+  suite.expect(SwitchboardRingTestAccess::retainedBoundaryMapIDs(board, row, requested) &&
+                   row.mapIDs[2] != 0 && row.mapIDs[3] == 0 && row.mapIDs[4] != 0 && row.mapIDs[5] != 0,
+               "retained_ipv4_endpoint_proves_ipv4_keyed_boundary_maps");
+
+  auto unpublished = row;
+  unpublished.ownerGeneration = 2;
+  suite.expect(!SwitchboardRingTestAccess::retainedBoundaryMapIDs(board, unpublished, requested),
+               "retained_ipv4_endpoint_rejects_another_owner_generation");
+  auto nullAddress = row;
+  nullAddress.externalAddress = IPAddress();
+  suite.expect(!SwitchboardRingTestAccess::retainedRowValid(board, nullAddress, requested),
+               "retained_ipv4_endpoint_rejects_a_null_address");
+
+  switchboard_wormhole_egress4_key key4 = {};
+  switchboard_wormhole_egress_binding published = {};
+  const bool keyed = SwitchboardRingTestAccess::egress4Key(board, portal->address, containerPort, IPPROTO_TCP, key4) &&
+      bpf_map_lookup_elem(ingressEgress4MapFD, &key4, &published) == 0;
+  (void)bpf_map_delete_elem(ingressEgress4MapFD, &key4);
+  auto withoutPortalBinding = row;
+  suite.expect(keyed && !SwitchboardRingTestAccess::retainedBoundaryMapIDs(board, withoutPortalBinding, requested),
+               "retained_ipv4_endpoint_requires_the_published_portal_binding");
+  (void)bpf_map_update_elem(ingressEgress4MapFD, &key4, &published, BPF_ANY);
+  auto restored = row;
+  suite.expect(SwitchboardRingTestAccess::retainedBoundaryMapIDs(board, restored, requested) &&
+                   restored.mapIDs == row.mapIDs,
+               "retained_ipv4_endpoint_proof_is_stable_across_rereads");
+
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
+               "retained_ipv4_endpoint_fixture_quiesces");
+  SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
+}
+
 int main()
 {
   TestSuite suite = {};
@@ -2725,6 +2812,7 @@ int main()
   runRingRepublishesOwnerChangeWithStableIdentity(suite);
   runTCPInventoryReplayOwnerReproduction(suite);
   runRetainedEndpointIdentityMatching(suite);
+  runRetainedIPv4EndpointProof(suite);
   verifyExecutableSiblingBalancerObjectPath(suite);
   runOwnerPublicationSuccess(suite);
   runOwnerStaleGeneration(suite);
