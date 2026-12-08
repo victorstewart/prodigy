@@ -19336,6 +19336,12 @@ public:
   // and retains it only while the writer reports backpressure; a permanent
   // rejection stays fenced.
   bool recoveryPersistenceRetryPending = false;
+  // Retirement reconciliation needs every Brain peer's receipt for the
+  // current authority. A recovery pass that stopped only for those receipts
+  // resumes on the final one: a quiet recovered fleet emits no later
+  // inventory event, so nothing else re-enters the deployment scheduler.
+  bool recoveryAwaitingRetirementAuthorityAck = false;
+  uint64_t recoveryAwaitingRetirementAuthorityAckEpoch = 0;
   bytell_hash_set<String> pendingMaterializedRecoveryPersistence;
   struct PersistenceDispatchResult
   {
@@ -20318,7 +20324,17 @@ public:
     if (recoveryPersistencePending || !pendingMaterializedRecoveryPersistence.empty() ||
         !recoveryAuthoritySnapshotDurable() ||
         weAreMaster == false || ignited == false ||
-        finalizePersistedNeuronInventoryRecovery() == false || !reconcileContainerRetirements())
+        finalizePersistedNeuronInventoryRecovery() == false)
+    {
+      return;
+    }
+    // The last recovery commit (for example the update-self witness removal
+    // below) is acknowledged by Brain peers asynchronously. Wait for those
+    // receipts rather than strand the recovered deployments.
+    const bool retirementAuthorityAcknowledged = containerRetirementAuthorityAcknowledged();
+    recoveryAwaitingRetirementAuthorityAck = !retirementAuthorityAcknowledged;
+    recoveryAwaitingRetirementAuthorityAckEpoch = masterAuthorityEpoch;
+    if (!retirementAuthorityAcknowledged || !reconcileContainerRetirements())
     {
       return;
     }

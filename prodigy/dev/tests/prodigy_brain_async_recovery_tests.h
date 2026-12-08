@@ -1051,6 +1051,143 @@ static void testAsyncLocalBundleRecoveryWitnessRepair(TestSuite& suite)
   thisNeuron = savedNeuron;
 }
 
+// A promoted master's last recovery commit (the update-self witness removal)
+// reaches its Brain peers asynchronously. Retirement reconciliation needs
+// every peer's receipt for that generation, so the recovery pass that follows
+// the commit stops there. The final receipt must resume it: a quiet recovered
+// fleet sends no later inventory that would.
+static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suite)
+{
+  ScopedFreshRing ring = {};
+  StreamingTestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  TestNeuron self = {};
+  BrainBase *savedBrain = thisBrain;
+  NeuronBase *savedNeuron = thisNeuron;
+  thisBrain = &brain;
+  thisNeuron = &self;
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.ignited = true;
+  brain.nBrains = 3;
+  brain.masterAuthorityEpoch = 19;
+  brain.boottimens = 740'100'001;
+  brain.masterAuthorityRuntimeState.generation = 42;
+  brain.masterAuthorityRuntimeState.hasCompletedInitialMasterElection = true;
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = 42;
+  brain.recoveringPersistedNeuronInventory = false;
+  brain.hasAuthoritativeTopology = true;
+  brain.brainConfig.clusterUUID = uint128_t(0x7400);
+  self.uuid = uint128_t(0x7401);
+
+  const uint128_t brainUUIDs[3] = {self.uuid, uint128_t(0x7402), uint128_t(0x7403)};
+  for (uint128_t uuid : brainUUIDs)
+  {
+    ClusterMachine member = {};
+    member.uuid = uuid;
+    member.isBrain = true;
+    brain.authoritativeTopology.machines.push_back(member);
+  }
+
+  bool fixtureReady = true;
+  Machine peerMachines[2] = {};
+  BrainView peers[2] = {};
+  ProdigyTransportTLSStream peerTransports[2] = {};
+  std::array<uint8_t, 32> peerPSK = {};
+  peerPSK.fill(0x74);
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    Machine& machine = peerMachines[index];
+    machine.uuid = brainUUIDs[index + 1];
+    machine.state = MachineState::healthy;
+    machine.isBrain = true;
+    BrainView& peer = peers[index];
+    peer.uuid = machine.uuid;
+    peer.machine = &machine;
+    peer.boottimens = 740'000'010 + index;
+    peer.ioGeneration = 1;
+    peer.transportEpoch = 1;
+    peer.version = ProdigyBinaryVersion;
+    peer.connected = true;
+    peer.isFixedFile = true;
+    peer.fslot = 62 + index;
+    peer.registrationFresh = true;
+    peer.existingMasterUUID = self.uuid;
+    reserveTransportStream(peer);
+    reserveTransportStream(peerTransports[index]);
+    fixtureReady = peer.beginTransportAEGIS(
+                       false, peerPSK.data(), "recovery-retirement-receipt-peer"_ctv,
+                       self.uuid, peer.uuid) &&
+        peerTransports[index].beginTransportAEGIS(
+            true, peerPSK.data(), "recovery-retirement-receipt-peer"_ctv,
+            peer.uuid, self.uuid) &&
+        completeTransportHandshake(peer, peerTransports[index]) && fixtureReady;
+    peer.containerRetirementCapabilityAcknowledged = true;
+    peer.containerRetirementCapabilityUUID = peer.uuid;
+    peer.containerRetirementCapabilityBootNs = peer.boottimens;
+    peer.containerRetirementCapabilityIOGeneration = peer.ioGeneration;
+    brain.brains.insert(&peer);
+  }
+  suite.require(fixtureReady, "recovery_retirement_receipt_authenticates_brain_peers");
+
+  // The recovered head is observable without scheduling: a pass that reaches
+  // the deployment loop records its unapplied DNS lease as a DNS wait.
+  constexpr uint16_t applicationID = 63114;
+  auto *head = new ApplicationDeployment();
+  head->plan = makeDeploymentPlan(applicationID, 1);
+  head->state = DeploymentState::none;
+  const uint64_t deploymentID = head->plan.config.deploymentID();
+  brain.deployments.insert_or_assign(deploymentID, head);
+  brain.deploymentsByApp.insert_or_assign(applicationID, head);
+  RoutableResourceLease dnsLease = {};
+  dnsLease.kind = RoutableResourceLeaseKind::dnsRecord;
+  dnsLease.owner.deploymentID = deploymentID;
+  dnsLease.dnsProvider = "cloudflare"_ctv;
+  dnsLease.dnsZone = "example.com"_ctv;
+  dnsLease.dnsName = "recovery.example.com"_ctv;
+  dnsLease.dnsType = "a"_ctv;
+  dnsLease.dnsTTL = 300;
+  brain.routableResourceLeaseRuntimeState.push_back(dnsLease);
+
+  String serializedAuthority = {}, authorityDigest = {};
+  suite.require(brain.serializeCurrentMasterAuthorityTransition(serializedAuthority, authorityDigest),
+                "recovery_retirement_receipt_serializes_current_authority");
+  for (BrainView& peer : peers)
+    brain.noteMasterAuthorityTransitionSentToPeer(&peer, brain.masterAuthorityRuntimeState, authorityDigest);
+
+  brain.recoverDeploymentsAfterNeuronState();
+  suite.expect(!brain.containerRetirementAuthorityAcknowledged() &&
+                   !brain.deploymentsWaitingForDNS.contains(deploymentID),
+               "recovery_waits_for_peer_retirement_authority_receipts");
+
+  auto acknowledge = [&](BrainView& peer) {
+    ProdigyMasterAuthorityStateTransitionAck acknowledgement = {};
+    acknowledgement.generation = brain.masterAuthorityRuntimeState.generation;
+    acknowledgement.peerUUID = peer.uuid;
+    acknowledgement.peerBootNs = peer.boottimens;
+    acknowledgement.transitionDigest.assign(authorityDigest);
+    brain.acknowledgeMasterAuthorityTransition(&peer, acknowledgement);
+  };
+  acknowledge(peers[0]);
+  suite.expect(!brain.deploymentsWaitingForDNS.contains(deploymentID),
+               "recovery_stays_held_until_every_peer_receipt");
+  acknowledge(peers[1]);
+  suite.expect(brain.containerRetirementAuthorityAcknowledged() &&
+                   brain.deploymentsWaitingForDNS.contains(deploymentID),
+               "recovery_resumes_on_final_peer_retirement_authority_receipt");
+
+  brain.routableResourceLeaseRuntimeState.clear();
+  brain.deploymentsWaitingForDNS.clear();
+  brain.deploymentsByApp.erase(applicationID);
+  brain.deployments.erase(deploymentID);
+  delete head;
+  for (BrainView& peer : peers) brain.brains.erase(&peer);
+  thisBrain = savedBrain;
+  thisNeuron = savedNeuron;
+}
+
 static void testAsyncRetainedStatefulRearmAcceptance(TestSuite& suite)
 {
   ScopedFreshRing ring = {};

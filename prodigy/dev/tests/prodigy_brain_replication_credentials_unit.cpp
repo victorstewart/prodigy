@@ -45633,6 +45633,7 @@ int main(void)
   {
     testAsyncMaterializedRecoveryAcceptance(suite);
     testAsyncLocalBundleRecoveryWitnessRepair(suite);
+    testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite);
     testAsyncRetainedStatefulRearmAcceptance(suite);
     testMaterializedRecoveryBlockers(suite);
     testDurableWitnessReplaysThreeRetainedMachinesAfterProjectionReload(suite);
@@ -45663,6 +45664,7 @@ int main(void)
     testAsyncAddMachinesRecoveryPersistence(suite);
     testAsyncMaterializedRecoveryAcceptance(suite);
     testAsyncLocalBundleRecoveryWitnessRepair(suite);
+    testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite);
     testAsyncRetainedStatefulRearmAcceptance(suite);
     testMaterializedRecoveryBlockers(suite);
     testAsyncMachineRetirementJournalDurability(suite);

@@ -545,8 +545,11 @@ inline void Brain::acknowledgeMasterAuthorityTransition(
   // A retained re-arm advances the authority generation before it may launch.
   // The final peer receipt is therefore the event that opens the ordinary
   // recovered-deployment scheduler; a quiet retained fleet has no later
-  // inventory event to wake that owner.
-  if (retainedRearmPending && containerRetirementAuthorityAcknowledged())
+  // inventory event to wake that owner. A recovery pass held only for these
+  // receipts resumes on the same event.
+  const bool recoveryAwaitingReceipts = recoveryAwaitingRetirementAuthorityAck &&
+      recoveryAwaitingRetirementAuthorityAckEpoch == masterAuthorityEpoch;
+  if ((retainedRearmPending || recoveryAwaitingReceipts) && containerRetirementAuthorityAcknowledged())
     recoverDeploymentsAfterNeuronState();
 }
 
