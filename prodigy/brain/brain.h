@@ -39985,6 +39985,18 @@ public:
         !updateSelfWorkerStateUploadedMachineUUIDs.contains(machine->uuid);
   }
 
+  // A successor that inherited an in-place bundle exec replays a fleet its
+  // predecessor configured from the same durable authority. Until the exec
+  // recovery completes, the legacy reset would tear down a witnessed
+  // machine's live container and ingress paths, while its route replay waits
+  // for the next state upload. Omit only that destructive reset; configuration
+  // and idempotent desired-route replay continue.
+  bool inheritedBundleExecResetSuppressed(const Machine *machine) const
+  {
+    return isActiveMaster() && machine && machine->uuid != 0 &&
+        findUpdateSelfMachineRecoveryWitness(machine->uuid) != nullptr;
+  }
+
   bool legacySourceCarrierReconciliationProtected(const Machine *machine) const
   {
     return machine && !machine->isThisMachine && legacySourceCarrierReconciliation.active() &&
@@ -40248,7 +40260,11 @@ public:
   {
     if (!workerBundleSwitchboardResetProtected(machine))
     {
-      if (!updateWorkerBundleSourceResetSuppressed(machine)) return true;
+      if (!updateWorkerBundleSourceResetSuppressed(machine))
+      {
+        if (inheritedBundleExecResetSuppressed(machine)) applied = true;
+        return true;
+      }
       // A replacement Brain can replay state before this source worker's
       // protected exec has been durably issued. The legacy reset would close
       // its live wormholes and delete the owner-generation lookup needed by

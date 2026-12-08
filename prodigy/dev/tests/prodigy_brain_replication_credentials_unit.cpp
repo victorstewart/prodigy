@@ -11626,6 +11626,86 @@ static void testInheritedBundleExecDefersFormerMasterRemediation(TestSuite& suit
   successor.machines.erase(&formerMaster);
 }
 
+static void testInheritedBundleExecReplayRetainsWitnessedSwitchboardState(TestSuite& suite)
+{
+  ScopedFreshRing ring = {};
+  ScopedSocketPair sockets = {};
+  if (!sockets.create(suite, "inherited_bundle_exec_switchboard_replay_creates_socket")) return;
+
+  TestBrain successor = {};
+  TestNeuron local = {};
+  BrainBase *previousBrain = thisBrain;
+  NeuronBase *previousNeuron = thisNeuron;
+  thisBrain = &successor;
+  thisNeuron = &local;
+  local.uuid = 0x7410;
+  successor.weAreMaster = true;
+  successor.ignited = true;
+  successor.recoveringPersistedNeuronInventory = true;
+  successor.brainConfig.clusterUUID = 0x7400;
+  successor.brainConfig.datacenterFragment = 1;
+
+  // The former master hosts live workloads and is not part of the worker
+  // transition, so neither worker reset path covers it. Its Neuron
+  // re-registers with the successor before and after its own exec.
+  Machine formerMaster = {};
+  formerMaster.uuid = uint128_t(0x7411);
+  formerMaster.private4 = 0x0a58001a;
+  formerMaster.fragment = 19;
+  formerMaster.isBrain = true;
+  formerMaster.state = MachineState::healthy;
+  formerMaster.runtimeReady = true;
+  formerMaster.neuron.machine = &formerMaster;
+  formerMaster.neuron.isFixedFile = true;
+  formerMaster.neuron.fslot = sockets.adoptLeftIntoFixedFileSlot();
+  formerMaster.neuron.connected = formerMaster.neuron.fslot >= 0;
+  formerMaster.neuron.ioGeneration = 4;
+  successor.machines.insert(&formerMaster);
+  successor.machinesByUUID.insert_or_assign(formerMaster.uuid, &formerMaster);
+  ProdigyPersistentUpdateSelfMachineRecoveryWitness witness = {};
+  witness.machineUUID = formerMaster.uuid;
+  successor.updateSelfMachineRecoveryWitnesses.push_back(witness);
+
+  const auto replay = [&](bool& sawReset, bool& sawConfiguration) {
+    formerMaster.neuron.wBuffer.clear();
+    // Keep the frames inspectable instead of submitting them to the peer.
+    formerMaster.neuron.pendingSend = true;
+    successor.sendNeuronSwitchboardStateSync(&formerMaster, false);
+    sawReset = false;
+    sawConfiguration = false;
+    forEachMessageInBuffer(formerMaster.neuron.wBuffer, [&](Message *queued) {
+      const NeuronTopic topic = NeuronTopic(queued->topic);
+      sawReset = sawReset || topic == NeuronTopic::resetSwitchboardState;
+      sawConfiguration = sawConfiguration || topic == NeuronTopic::configureRuntimeEnvironment;
+    });
+  };
+
+  bool sawReset = true;
+  bool sawConfiguration = false;
+  replay(sawReset, sawConfiguration);
+  suite.expect(successor.inheritedBundleExecResetSuppressed(&formerMaster) && !sawReset && sawConfiguration,
+               "inherited_bundle_exec_replay_omits_destructive_switchboard_reset");
+
+  // The target registration does not end the exec recovery: the post-exec
+  // state upload replays the same retained paths.
+  successor.updateSelfMachineRecoveryWitnesses.front().bundleRegistered = true;
+  successor.recoveringPersistedNeuronInventory = false;
+  replay(sawReset, sawConfiguration);
+  suite.expect(!sawReset && sawConfiguration,
+               "inherited_bundle_exec_post_registration_replay_keeps_switchboard_state");
+
+  // Completed recovery clears the witness; ordinary replay resets again.
+  successor.updateSelfMachineRecoveryWitnesses.clear();
+  replay(sawReset, sawConfiguration);
+  suite.expect(sawReset && sawConfiguration,
+               "completed_inherited_bundle_exec_restores_ordinary_switchboard_reset");
+
+  successor.machinesByUUID.erase(formerMaster.uuid);
+  successor.machines.erase(&formerMaster);
+  thisNeuron = previousNeuron;
+  thisBrain = previousBrain;
+}
+
 static void testIssuedUpdateFollowerFencesStaleSshRemediation(TestSuite& suite)
 {
   ScopedAsyncMothershipRing ring = {};
@@ -45917,6 +45997,7 @@ int main(void)
     testWorkerBundleStageAcceptsVerifiedTLSProfileControl(suite);
     testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(suite);
     testInheritedBundleExecDefersFormerMasterRemediation(suite);
+    testInheritedBundleExecReplayRetainsWitnessedSwitchboardState(suite);
     testRetainedStatelessHealthRestoresRunning(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -45946,6 +46027,7 @@ int main(void)
     testWorkerBundleUpgradeAcknowledgementOrderingAndRecovery(suite);
     testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(suite);
     testInheritedBundleExecDefersFormerMasterRemediation(suite);
+    testInheritedBundleExecReplayRetainsWitnessedSwitchboardState(suite);
     testRetainedStatelessHealthRestoresRunning(suite);
     testWorkerStateUploadClearsOnlyValidatedExecFence(suite);
     return suite.failed == 0 ? 0 : 1;
@@ -45994,6 +46076,7 @@ int main(void)
     testLateHardRebootCompletionRespectsAuthenticatedFormerMasterRegistration(suite);
     testIssuedUpdateFollowerFencesStaleSshRemediation(suite);
     testInheritedBundleExecDefersFormerMasterRemediation(suite);
+    testInheritedBundleExecReplayRetainsWitnessedSwitchboardState(suite);
     if (createdRing) Ring::shutdownForExec();
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
