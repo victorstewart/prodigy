@@ -15,6 +15,7 @@
 // disables this check. Test clusters are exempt only because they are where a
 // receipt is produced; the serial-rollout receipt gate still runs there.
 #include <prodigy/types.h>
+#include <prodigy/brain/timing.knobs.h>
 #include <prodigy/sha256.digest.h>
 #include <prodigy/upgrade.rollout.receipts.h>
 #include <services/filesystem.h>
@@ -30,15 +31,32 @@
 // each machine's primary-balancer handoff journal is checked, and every
 // Prodigy process must be upgraded in place (same process and namespaces,
 // target executable) with the original container set still running.
-inline constexpr uint32_t ProdigyUpgradeQualificationScenarioVersion = 3;
+// Version 4: Mothership samples master reachability throughout the rollout,
+// and serial-normal's observed masterless interval is bounded.
+inline constexpr uint32_t ProdigyUpgradeQualificationScenarioVersion = 4;
 inline constexpr uint32_t ProdigyUpgradeQualificationMinimumWorkers = 2;
-inline constexpr uint32_t ProdigyUpgradeQualificationReceiptVersion = 1;
+inline constexpr uint32_t ProdigyUpgradeQualificationReceiptVersion = 2;
 inline constexpr const char *ProdigyUpgradeQualificationRequiredCases[] = {
   "serial-normal",
   "follower-link-flap",
   "controller-crash",
 };
 inline constexpr uint64_t ProdigyUpgradeQualificationMaximumProbeGapMs = 3'000;
+// Master reachability is sampled by the same Mothership loop that drives the
+// probes, so it carries the same resolution bound.
+inline constexpr uint64_t ProdigyUpgradeQualificationMaximumMasterSampleGapMs = ProdigyUpgradeQualificationMaximumProbeGapMs;
+// A planned master handoff is make-before-break: the designated successor is
+// elected and has replaced the old master's control listener before it
+// answers the relinquish, and the old master forfeits only after every
+// follower has answered. Relinquish retries ride the heartbeat while the old master
+// still serves, and no election or heartbeat timeout lies on the path. The
+// only interval with no listening master is the successor's rebind delay, so
+// that is serial-normal's bound. Mothership samples reachability; the
+// interval it can prove masterless (first to last consecutive sample without
+// a reachable master) must not exceed the bound. The receipt also records the
+// conservative span between the reachable samples around the longest run.
+inline constexpr uint64_t ProdigyUpgradeQualificationSerialNormalMasterlessBoundMs =
+    PRODIGY_BRAIN_MOTHERSHIP_LISTENER_REBIND_DELAY_MS;
 
 static inline bool prodigyUpgradeQualificationCaseKnown(const String& name)
 {
@@ -63,6 +81,10 @@ struct ProdigyUpgradeQualificationReceipt {
   uint64_t probeSamples = 0;
   uint64_t probeFailures = 0;
   uint64_t faultExcusedFailures = 0;
+  uint64_t masterSamples = 0;
+  uint64_t masterlessAtLeastMs = 0;
+  uint64_t masterlessAtMostMs = 0;
+  uint64_t masterSampleGapMs = 0;
   String rolloutEvidenceSHA256 = {};
   String sealedByMothershipSHA256 = {};
   String result = {};
@@ -72,6 +94,7 @@ static inline const char *prodigyUpgradeQualificationReceiptKeys[] = {
   "scenarioVersion", "case", "targetBundleSHA256", "targetContractSHA256", "targetReleaseID",
   "sourceBundleSHA256", "sourceContractSHA256", "sourceReleaseID", "clusterUUID", "operationID",
   "followerTransitions", "probeSamples", "probeFailures", "faultExcusedFailures",
+  "masterSamples", "masterlessAtLeastMs", "masterlessAtMostMs", "masterSampleGapMs",
   "rolloutEvidenceSHA256", "sealedByMothershipSHA256", "result",
 };
 
@@ -94,6 +117,10 @@ static inline void prodigyEncodeUpgradeQualificationReceipt(const ProdigyUpgrade
   encoded.snprintf_add<"probeSamples={itoa}\n"_ctv>(receipt.probeSamples);
   encoded.snprintf_add<"probeFailures={itoa}\n"_ctv>(receipt.probeFailures);
   encoded.snprintf_add<"faultExcusedFailures={itoa}\n"_ctv>(receipt.faultExcusedFailures);
+  encoded.snprintf_add<"masterSamples={itoa}\n"_ctv>(receipt.masterSamples);
+  encoded.snprintf_add<"masterlessAtLeastMs={itoa}\n"_ctv>(receipt.masterlessAtLeastMs);
+  encoded.snprintf_add<"masterlessAtMostMs={itoa}\n"_ctv>(receipt.masterlessAtMostMs);
+  encoded.snprintf_add<"masterSampleGapMs={itoa}\n"_ctv>(receipt.masterSampleGapMs);
   encoded.snprintf_add<"rolloutEvidenceSHA256={}\n"_ctv>(receipt.rolloutEvidenceSHA256);
   encoded.snprintf_add<"sealedByMothershipSHA256={}\n"_ctv>(receipt.sealedByMothershipSHA256);
   encoded.snprintf_add<"result={}\n"_ctv>(receipt.result);
@@ -165,7 +192,11 @@ static inline bool prodigyParseUpgradeQualificationReceipt(const String& text,
       !prodigyUpgradeQualificationParseUnsigned(values[10], receipt.followerTransitions) ||
       !prodigyUpgradeQualificationParseUnsigned(values[11], receipt.probeSamples) ||
       !prodigyUpgradeQualificationParseUnsigned(values[12], receipt.probeFailures) ||
-      !prodigyUpgradeQualificationParseUnsigned(values[13], receipt.faultExcusedFailures))
+      !prodigyUpgradeQualificationParseUnsigned(values[13], receipt.faultExcusedFailures) ||
+      !prodigyUpgradeQualificationParseUnsigned(values[14], receipt.masterSamples) ||
+      !prodigyUpgradeQualificationParseUnsigned(values[15], receipt.masterlessAtLeastMs) ||
+      !prodigyUpgradeQualificationParseUnsigned(values[16], receipt.masterlessAtMostMs) ||
+      !prodigyUpgradeQualificationParseUnsigned(values[17], receipt.masterSampleGapMs))
     return fail("qualification receipt counters are not canonical");
   receipt.scenarioVersion = uint32_t(scenario);
   receipt.caseName = values[1];
@@ -177,9 +208,9 @@ static inline bool prodigyParseUpgradeQualificationReceipt(const String& text,
   receipt.sourceReleaseID = values[7];
   receipt.clusterUUID = values[8];
   receipt.operationID = values[9];
-  receipt.rolloutEvidenceSHA256 = values[14];
-  receipt.sealedByMothershipSHA256 = values[15];
-  receipt.result = values[16];
+  receipt.rolloutEvidenceSHA256 = values[18];
+  receipt.sealedByMothershipSHA256 = values[19];
+  receipt.result = values[20];
   if (!prodigyUpgradeQualificationCaseKnown(receipt.caseName) ||
       !prodigyIsSHA256HexDigest(receipt.targetBundleSHA256) || !prodigyIsSHA256HexDigest(receipt.targetContractSHA256) ||
       !prodigyIsSHA256HexDigest(receipt.sourceBundleSHA256) || !prodigyIsSHA256HexDigest(receipt.sourceContractSHA256) ||
@@ -231,6 +262,11 @@ static inline bool prodigyUpgradeQualificationReceiptAdmits(const ProdigyUpgrade
   if (!receipt.result.equal("pass"_ctv) || receipt.probeFailures != 0 || receipt.probeSamples == 0 ||
       receipt.followerTransitions < 2)
     return fail("qualification receipt does not record a passing zero-downtime serial rollout");
+  if (receipt.masterSamples == 0 || receipt.masterSampleGapMs > ProdigyUpgradeQualificationMaximumMasterSampleGapMs ||
+      receipt.masterlessAtLeastMs > receipt.masterlessAtMostMs ||
+      (receipt.caseName.equal("serial-normal"_ctv) &&
+       receipt.masterlessAtLeastMs > ProdigyUpgradeQualificationSerialNormalMasterlessBoundMs))
+    return fail("qualification receipt does not record a bounded masterless interval");
   if (receipt.targetBundleSHA256 != pair.targetBundleSHA256 ||
       receipt.targetContractSHA256 != pair.targetContractSHA256 ||
       receipt.targetReleaseID != pair.targetReleaseID)
@@ -284,6 +320,12 @@ struct ProdigyUpgradeQualificationProbe {
   int64_t atMs = 0;
   String address = {};
   bool success = false;
+};
+
+// One Mothership upgradeRolloutReport: whether it reached an active master.
+struct ProdigyUpgradeQualificationMasterSample {
+  int64_t atMs = 0;
+  bool reachable = false;
 };
 
 struct ProdigyUpgradeQualificationFault {
@@ -340,6 +382,7 @@ struct ProdigyUpgradeQualificationInput {
   // Switchboard balancer on the ingress machine.
   Vector<String> endpointAddresses = {};
   Vector<ProdigyUpgradeQualificationProbe> probes = {};
+  Vector<ProdigyUpgradeQualificationMasterSample> masterSamples = {};
   Vector<ProdigyUpgradeQualificationFault> faults = {};
   Vector<ProdigyUpgradeQualificationIncarnation> incarnations = {};
   uint32_t expectedFollowers = 0;
@@ -383,6 +426,10 @@ struct ProdigyUpgradeQualificationVerdict {
   uint64_t probeSamples = 0;
   uint64_t probeFailures = 0;
   uint64_t faultExcusedFailures = 0;
+  uint64_t masterSamples = 0;
+  uint64_t masterlessAtLeastMs = 0;
+  uint64_t masterlessAtMostMs = 0;
+  uint64_t masterSampleGapMs = 0;
 };
 
 static inline int64_t prodigyUpgradeQualificationFirstObserved(const ProdigyUpgradeQualificationInput& input,
@@ -577,6 +624,46 @@ static inline ProdigyUpgradeQualificationVerdict prodigyEvaluateUpgradeQualifica
   if (verdict.probeSamples == 0) return fail("no probe sample covered the rollout");
   if (verdict.probeFailures != 0) return fail("application probes failed outside the injected fault");
 
+  // Master reachability across the rollout. The update was dispatched to a
+  // reachable master and completion was observed from one, so both ends
+  // bracket the samples. Every case records the interval; serial-normal
+  // bounds it (see ProdigyUpgradeQualificationSerialNormalMasterlessBoundMs).
+  {
+    int64_t previous = input.updateDispatchedAtMs, lastReachable = input.updateDispatchedAtMs;
+    int64_t firstUnreachable = 0, lastUnreachable = 0;
+    uint64_t gap = 0;
+    auto closeRun = [&](int64_t reachableAt) {
+      if (firstUnreachable == 0) return;
+      verdict.masterlessAtLeastMs = std::max<uint64_t>(verdict.masterlessAtLeastMs, uint64_t(lastUnreachable - firstUnreachable));
+      verdict.masterlessAtMostMs = std::max<uint64_t>(verdict.masterlessAtMostMs, uint64_t(reachableAt - lastReachable));
+      firstUnreachable = lastUnreachable = 0;
+    };
+    for (const ProdigyUpgradeQualificationMasterSample& sample : input.masterSamples)
+    {
+      if (sample.atMs < input.updateDispatchedAtMs || sample.atMs > input.completionObservedAtMs) continue;
+      ++verdict.masterSamples;
+      gap = std::max<uint64_t>(gap, uint64_t(sample.atMs - previous));
+      previous = sample.atMs;
+      if (sample.reachable)
+      {
+        closeRun(sample.atMs);
+        lastReachable = sample.atMs;
+      }
+      else
+      {
+        if (firstUnreachable == 0) firstUnreachable = sample.atMs;
+        lastUnreachable = sample.atMs;
+      }
+    }
+    closeRun(input.completionObservedAtMs);
+    verdict.masterSampleGapMs = std::max<uint64_t>(gap, uint64_t(input.completionObservedAtMs - previous));
+    if (verdict.masterSamples == 0) return fail("Mothership never sampled master reachability during the rollout");
+    if (verdict.masterSampleGapMs > ProdigyUpgradeQualificationMaximumMasterSampleGapMs)
+      return fail("master reachability samples have a gap during the rollout");
+    if (normal && verdict.masterlessAtLeastMs > ProdigyUpgradeQualificationSerialNormalMasterlessBoundMs)
+      return fail("serial-normal left the cluster without a reachable master for longer than a planned handoff allows");
+  }
+
   // In place: every machine's Prodigy process keeps its PID, start time and
   // namespaces across the upgrade and now runs the target executable. A
   // deliberately crashed controller restarts as a new process, but in the
@@ -657,6 +744,7 @@ struct ProdigyUpgradeQualificationJournals {
   String faults = {};
   String cluster = {};
   String continuity = {};
+  String master = {};
 };
 
 static inline void prodigyUpgradeQualificationSplitLines(const String& text, Vector<String>& lines)
@@ -737,6 +825,7 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
   input.updateDispatchedAtMs = 0;
   input.completionObservedAtMs = 0;
   input.probes.clear();
+  input.masterSamples.clear();
   input.faults.clear();
   input.incarnations.clear();
   if (!prodigyIsSHA256HexDigest(input.targetBundleSHA256) || clusterUUID == 0)
@@ -894,6 +983,30 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
   }
   std::stable_sort(input.probes.begin(), input.probes.end(),
                    [](const ProdigyUpgradeQualificationProbe& lhs, const ProdigyUpgradeQualificationProbe& rhs) {
+                     return lhs.atMs < rhs.atMs;
+                   });
+
+  prodigyUpgradeQualificationSplitLines(journals.master, lines);
+  for (const String& line : lines)
+  {
+    uint64_t observedAtMs = 0, reachable = 0;
+    uint128_t coordinator = 0;
+    if (!prodigyUpgradeQualificationJournalRecord(line, "master") ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "observedAtMs", observedAtMs) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "reachable", reachable) || reachable > 1)
+      return fail("master journal contains a malformed record");
+    String coordinatorText = {};
+    if (!prodigyUpgradeQualificationJournalField(line, "coordinator", coordinatorText) ||
+        (!coordinatorText.equal("0x0"_ctv) && !prodigyUpgradeQualificationJournalHex128(line, "coordinator", coordinator)) ||
+        (reachable == 1) != (coordinator != 0))
+      return fail("master journal contains a malformed coordinator");
+    ProdigyUpgradeQualificationMasterSample sample = {};
+    sample.atMs = int64_t(observedAtMs);
+    sample.reachable = reachable == 1;
+    input.masterSamples.push_back(sample);
+  }
+  std::stable_sort(input.masterSamples.begin(), input.masterSamples.end(),
+                   [](const ProdigyUpgradeQualificationMasterSample& lhs, const ProdigyUpgradeQualificationMasterSample& rhs) {
                      return lhs.atMs < rhs.atMs;
                    });
 

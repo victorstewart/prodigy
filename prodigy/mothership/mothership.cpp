@@ -14323,13 +14323,29 @@ private:
     String failure = {};
     if (!configureControlTarget(argv[0], &failure)) exit(EXIT_FAILURE);
     ProdigyUpgradeRolloutReport report = {};
-    if (!pullUpgradeRolloutReport(report, failure))
+    const bool pulled = pullUpgradeRolloutReport(report, failure);
+    const int64_t sampledAtMs = upgradeQualificationRealtimeMs();
+    // Master reachability: whether this Mothership reached an active master
+    // of the cluster now. The control socket belongs to the master, so a
+    // failed connect or a non-master answer is a sample with no reachable
+    // master. The serial-upgrade gate bounds the longest such interval.
+    MothershipProdigyCluster journalCluster = {};
+    const bool journaled = tryLoadStoredClusterTarget(argv[0], journalCluster);
+    const bool masterReached = pulled && report.master && report.clusterUUID == journalCluster.clusterUUID;
+    if (journaled)
+    {
+      String coordinatorText = {}, record = {};
+      coordinatorText.assignItoh(masterReached ? report.coordinatorUUID : uint128_t(0));
+      record.snprintf<"master observedAtMs={itoa} reachable={itoa} coordinator={}"_ctv>(
+          uint64_t(sampledAtMs), uint64_t(masterReached ? 1 : 0), coordinatorText);
+      appendUpgradeQualificationJournal(journalCluster, "master", record);
+    }
+    if (!pulled)
     {
       basics_log("upgradeRolloutReport success=0 failure=%s\n", failure.c_str());
       exit(EXIT_FAILURE);
     }
-    MothershipProdigyCluster journalCluster = {};
-    if (tryLoadStoredClusterTarget(argv[0], journalCluster) && report.master && report.clusterUUID == journalCluster.clusterUUID)
+    if (journaled && masterReached)
     {
       const int64_t observedAtMs = upgradeQualificationRealtimeMs();
       String coordinatorText = {};
@@ -14629,7 +14645,8 @@ private:
         !readUpgradeQualificationJournal(cluster, "probes", journals.probes) ||
         !readUpgradeQualificationJournal(cluster, "faults", journals.faults) ||
         !readUpgradeQualificationJournal(cluster, "cluster", journals.cluster) ||
-        !readUpgradeQualificationJournal(cluster, "continuity", journals.continuity))
+        !readUpgradeQualificationJournal(cluster, "continuity", journals.continuity) ||
+        !readUpgradeQualificationJournal(cluster, "master", journals.master))
       reject("qualification journal is unreadable");
     if (!prodigyBuildUpgradeQualificationInput(journals, operationText, cluster.clusterUUID, input, failure)) reject(failure.c_str());
 
@@ -14688,11 +14705,13 @@ private:
     }
 
     ProdigyUpgradeQualificationVerdict verdict = prodigyEvaluateUpgradeQualification(input);
-    basics_log("sealUpgradeQualification evaluated case=%s endpoints=%u pass=%u followerTransitions=%llu probeSamples=%llu probeFailures=%llu faultExcusedFailures=%llu incarnations=%u dispatchedAtMs=%lld completedAtMs=%lld failure=%s\n",
+    basics_log("sealUpgradeQualification evaluated case=%s endpoints=%u pass=%u followerTransitions=%llu probeSamples=%llu probeFailures=%llu faultExcusedFailures=%llu masterSamples=%llu masterlessAtLeastMs=%llu masterlessAtMostMs=%llu masterSampleGapMs=%llu incarnations=%u dispatchedAtMs=%lld completedAtMs=%lld failure=%s\n",
                caseName.c_str(), unsigned(input.endpointAddresses.size()), unsigned(verdict.pass),
                (unsigned long long)verdict.followerTransitions,
                (unsigned long long)verdict.probeSamples, (unsigned long long)verdict.probeFailures,
-               (unsigned long long)verdict.faultExcusedFailures, unsigned(input.incarnations.size()),
+               (unsigned long long)verdict.faultExcusedFailures, (unsigned long long)verdict.masterSamples,
+               (unsigned long long)verdict.masterlessAtLeastMs, (unsigned long long)verdict.masterlessAtMostMs,
+               (unsigned long long)verdict.masterSampleGapMs, unsigned(input.incarnations.size()),
                (long long)input.updateDispatchedAtMs, (long long)input.completionObservedAtMs,
                verdict.failure.empty() ? "-" : verdict.failure.c_str());
     if (!verdict.pass) reject(verdict.failure.c_str());
@@ -14713,10 +14732,14 @@ private:
     receipt.probeSamples = verdict.probeSamples;
     receipt.probeFailures = verdict.probeFailures;
     receipt.faultExcusedFailures = verdict.faultExcusedFailures;
+    receipt.masterSamples = verdict.masterSamples;
+    receipt.masterlessAtLeastMs = verdict.masterlessAtLeastMs;
+    receipt.masterlessAtMostMs = verdict.masterlessAtMostMs;
+    receipt.masterSampleGapMs = verdict.masterSampleGapMs;
     receipt.result.assign("pass"_ctv);
     String evidence = {};
     for (const String *journal : {&journals.update, &journals.rollout, &journals.probes, &journals.faults, &journals.cluster,
-                                  &journals.continuity})
+                                  &journals.continuity, &journals.master})
     {
       evidence.snprintf_add<"{itoa}:"_ctv>(journal->size());
       evidence.append(*journal);
@@ -14760,9 +14783,10 @@ private:
       ::unlink(temporary.c_str());
       reject("cannot write qualification receipt");
     }
-    basics_log("sealUpgradeQualification success=1 case=%s receipt=%s followerTransitions=%llu probeSamples=%llu faultExcusedFailures=%llu\n",
+    basics_log("sealUpgradeQualification success=1 case=%s receipt=%s followerTransitions=%llu probeSamples=%llu faultExcusedFailures=%llu masterlessAtLeastMs=%llu masterlessAtMostMs=%llu\n",
                caseName.c_str(), path.c_str(), (unsigned long long)receipt.followerTransitions,
-               (unsigned long long)receipt.probeSamples, (unsigned long long)receipt.faultExcusedFailures);
+               (unsigned long long)receipt.probeSamples, (unsigned long long)receipt.faultExcusedFailures,
+               (unsigned long long)receipt.masterlessAtLeastMs, (unsigned long long)receipt.masterlessAtMostMs);
   }
 
   bool pullMachineResizeClusterReport(ClusterStatusReport& report, String& failure)

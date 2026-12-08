@@ -56,6 +56,17 @@
 #define PRODIGY_BRAIN_PEER_HEARTBEAT_TIMEOUT_MS 5000u
 #endif
 
+// A promoted master that finds Mothership's control socket path busy unlinks
+// it and binds again after this delay. In a planned master handoff the
+// successor replaces the old master's live listener before it acknowledges
+// the relinquish, and the old master forfeits only after every
+// acknowledgement, so this delay is the only interval in which no master
+// listens. The serial-upgrade release gate bounds serial-normal's observed
+// masterless interval by it.
+#ifndef PRODIGY_BRAIN_MOTHERSHIP_LISTENER_REBIND_DELAY_MS
+#define PRODIGY_BRAIN_MOTHERSHIP_LISTENER_REBIND_DELAY_MS 20u
+#endif
+
 // Remote bootstrap waits on a local Unix control socket after restarting the
 // service on the target machine. Successful boots exit on the first connect;
 // these knobs only bound how long we wait before surfacing diagnostics on a

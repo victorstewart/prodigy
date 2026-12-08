@@ -11,7 +11,8 @@ bundle and this exact source bundle. See
 The driver runs one case per disposable test cluster of five machines:
 three Brains (the coordinating master and two followers) and two workers.
 Scenario version 3 requires both workers, because worker transitions are part
-of the in-place rollout.
+of the in-place rollout. Scenario version 4 also bounds the masterless
+interval (see below).
 
 The driver runs one case per disposable test cluster:
 
@@ -74,6 +75,22 @@ Implemented owners:
   must be unchanged. Only the crashed coordinator in `controller-crash` may
   restart, inside the same namespaces, and only that case may reschedule
   containers.
+- Master reachability is Mothership evidence. Every `upgradeRolloutReport`
+  journals whether it reached an active master of the cluster; the master
+  owns Mothership's control socket, so a failed connect or a non-master
+  answer is a sample with no reachable master. Samples may be at most
+  3 s apart from dispatch to completion. Every receipt records the
+  provable masterless interval (`masterlessAtLeastMs`: first to last
+  consecutive sample without a master) and the conservative one
+  (`masterlessAtMostMs`: between the reachable samples around it).
+  serial-normal fails when the provable interval exceeds
+  `PRODIGY_BRAIN_MOTHERSHIP_LISTENER_REBIND_DELAY_MS`. A planned handoff is
+  make-before-break: the designated successor is elected and has replaced
+  the old master's control listener before it acknowledges the relinquish,
+  and the old master forfeits only after every acknowledgement. No election
+  or heartbeat timeout lies on that path, so the successor's rebind delay is
+  the only interval with no listening master. The fault cases record their
+  interval without this bound.
 - The seal reads each machine's `primary-balancer-handoff.v1` journal from
   the provider-owned `/var/lib`. With an admitted balancer delta, every
   machine must be `verified` or `committed` for this operation and target.

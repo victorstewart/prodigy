@@ -482,6 +482,10 @@ static ProdigyUpgradeQualificationReceipt passingReceipt(const char *caseName)
   receipt.probeSamples = 120;
   receipt.probeFailures = 0;
   receipt.faultExcusedFailures = 0;
+  receipt.masterSamples = 40;
+  receipt.masterlessAtLeastMs = 0;
+  receipt.masterlessAtMostMs = 500;
+  receipt.masterSampleGapMs = 250;
   receipt.rolloutEvidenceSHA256 = text(evidenceDigest);
   receipt.sealedByMothershipSHA256 = text(evidenceDigest);
   receipt.result = text("pass");
@@ -541,6 +545,24 @@ static void testReceiptAndGate(void)
          "receipt bound to another candidate never admits");
   expect(!prodigyUpgradeQualificationReceiptAdmits(receipt, qualificationPair(), "controller-crash", &failure),
          "receipt for one case never stands in for another case");
+  failed = receipt;
+  failed.masterlessAtLeastMs = ProdigyUpgradeQualificationSerialNormalMasterlessBoundMs + 1;
+  failed.masterlessAtMostMs = 2000;
+  expect(!prodigyUpgradeQualificationReceiptAdmits(failed, qualificationPair(), "serial-normal", &failure),
+         "serial-normal receipt with a masterless interval beyond the handoff bound never admits");
+  failed = receipt;
+  failed.masterSamples = 0;
+  expect(!prodigyUpgradeQualificationReceiptAdmits(failed, qualificationPair(), "serial-normal", &failure),
+         "receipt without master reachability samples never admits");
+  failed = receipt;
+  failed.masterSampleGapMs = ProdigyUpgradeQualificationMaximumMasterSampleGapMs + 1;
+  expect(!prodigyUpgradeQualificationReceiptAdmits(failed, qualificationPair(), "serial-normal", &failure),
+         "receipt whose master samples left a gap never admits");
+  ProdigyUpgradeQualificationReceipt crashReceipt = passingReceipt("controller-crash");
+  crashReceipt.masterlessAtLeastMs = 4000;
+  crashReceipt.masterlessAtMostMs = 5000;
+  expect(prodigyUpgradeQualificationReceiptAdmits(crashReceipt, qualificationPair(), "controller-crash", &failure),
+         "a fault case records its masterless interval without the planned-handoff bound");
 
   const std::filesystem::path root = std::filesystem::temp_directory_path() /
       ("prodigy-upgrade-gate-" + std::to_string(::getpid()));
@@ -602,6 +624,14 @@ struct JournalScenario {
   ProdigyPrimaryBalancerHandoffReceipt::Phase handoffPhase = ProdigyPrimaryBalancerHandoffReceipt::Phase::committed;
   uint128_t handoffOperation = 0x1234;
   bool invalidHandoff = false;
+  // Master reachability, sampled by Mothership every masterSampleStepMs from
+  // the dispatch to completion. Samples in [unreachableStart, unreachableEnd]
+  // reach no master; samples in (masterGapStart, masterGapEnd) are missing.
+  bool masterJournal = true;
+  int64_t masterSampleStepMs = 250;
+  int64_t unreachableStart = 0, unreachableEnd = 0;
+  int64_t masterGapStart = 0, masterGapEnd = 0;
+  bool malformedMasterRecord = false;
 };
 
 static const char *machineAddress(uint32_t index)
@@ -667,6 +697,14 @@ static ProdigyUpgradeQualificationVerdict evaluateScenario(const JournalScenario
           uint64_t(at), String(publicEndpoint(index)), uint64_t(success ? 1 : 0));
     }
   }
+  for (int64_t at = 10000; scenario.masterJournal && at <= completedAt; at += scenario.masterSampleStepMs)
+  {
+    if (scenario.masterGapStart != 0 && at > scenario.masterGapStart && at < scenario.masterGapEnd) continue;
+    const bool reachable = !(scenario.unreachableStart != 0 && at >= scenario.unreachableStart && at <= scenario.unreachableEnd);
+    journals.master.snprintf_add<"master observedAtMs={itoa} reachable={itoa} coordinator={}\n"_ctv>(
+        uint64_t(at), uint64_t(reachable ? 1 : 0), String(reachable ? "0xa0" : "0x0"));
+  }
+  if (scenario.malformedMasterRecord) journals.master.append("master observedAtMs=12000 reachable=1 coordinator=0x0\n"_ctv);
   if (scenario.faultInjected)
     journals.faults.snprintf_add<"fault mode={} indices={itoa} startMs={itoa} endMs={itoa} success=1\n"_ctv>(
         String(scenario.faultMode), uint64_t(scenario.faultIndex), uint64_t(scenario.faultStart), uint64_t(scenario.faultEnd));
@@ -935,6 +973,41 @@ static void testEvaluator(void)
   JournalScenario invalidJournal = normal;
   invalidJournal.invalidHandoff = true;
   expect(!evaluateScenario(invalidJournal).pass, "an unreadable balancer handoff journal fails closed");
+
+  // Master reachability. A single sample that reaches no master proves no
+  // masterless interval; two consecutive ones prove one longer than the
+  // planned-handoff bound.
+  verdict = evaluateScenario(normal);
+  expect(verdict.pass && verdict.masterSamples > 0 && verdict.masterlessAtLeastMs == 0 && verdict.masterlessAtMostMs == 0 &&
+             verdict.masterSampleGapMs == 250,
+         "serial-normal with a master reachable at every sample records no masterless interval");
+  JournalScenario blip = normal;
+  blip.unreachableStart = blip.unreachableEnd = 12000;
+  verdict = evaluateScenario(blip);
+  expect(verdict.pass && verdict.masterlessAtLeastMs == 0 && verdict.masterlessAtMostMs == 500,
+         "one sample without a reachable master stays within the planned-handoff bound");
+  JournalScenario masterless = normal;
+  masterless.unreachableStart = 12000;
+  masterless.unreachableEnd = 12250;
+  verdict = evaluateScenario(masterless);
+  expect(!verdict.pass && verdict.masterlessAtLeastMs == 250 && verdict.masterlessAtMostMs == 750,
+         "serial-normal fails when Mothership proves the cluster masterless beyond the planned-handoff bound");
+  JournalScenario crashMasterless = crash;
+  crashMasterless.unreachableStart = crash.faultStart;
+  crashMasterless.unreachableEnd = crash.faultStart + 1500;
+  verdict = evaluateScenario(crashMasterless);
+  expect(verdict.pass && verdict.masterlessAtLeastMs >= 1250,
+         "controller-crash records the masterless interval its fault causes");
+  JournalScenario unsampled = normal;
+  unsampled.masterJournal = false;
+  expect(!evaluateScenario(unsampled).pass, "a rollout without master reachability samples fails qualification");
+  JournalScenario masterGap = normal;
+  masterGap.masterGapStart = 12000;
+  masterGap.masterGapEnd = 16000;
+  expect(!evaluateScenario(masterGap).pass, "a gap in master reachability samples fails qualification");
+  JournalScenario malformedMaster = normal;
+  malformedMaster.malformedMasterRecord = true;
+  expect(!evaluateScenario(malformedMaster).pass, "a master sample claiming reachability without a coordinator fails closed");
 
   String buildFailure = {};
   ProdigyUpgradeQualificationJournals tampered = {};

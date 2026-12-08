@@ -29704,7 +29704,7 @@ public:
           return false;
         }
 
-        usleep(20'000);
+        usleep(PRODIGY_BRAIN_MOTHERSHIP_LISTENER_REBIND_DELAY_MS * 1000u);
         continue;
       }
 
