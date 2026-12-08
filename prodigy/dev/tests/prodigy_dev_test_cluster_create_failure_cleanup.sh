@@ -145,8 +145,14 @@ list_workspace_base > "${evidence}/workspace-base.after"
 [[ "${status}" -ne 90 ]] || fail "the transient scope unexpectedly offers cpuset; the failure cannot be forced"
 grep -q "/${slice}/" "${evidence}/scope.txt" || fail "Mothership did not run inside the transient scope"
 [[ "${status}" -ne 0 ]] || fail "createCluster succeeded in a scope without cpuset"
-residue="$(LC_ALL=C comm -13 "${evidence}/workspace-base.before" "${evidence}/workspace-base.after")"
-[[ -z "${residue}" ]] || fail "a failed createCluster left state in ${workspace_base}: ${residue//$'\n'/ }"
+# Other sessions may run their own test clusters on this host, so judge only
+# the workspace this createCluster reported and anything derived from it.
+workspace="$(grep -o "workspaceRoot=${workspace_base}/prodigy-vdc-0x[0-9a-fA-F]*" "${evidence}/create-cluster.log" | head -n 1)"
+workspace="${workspace#workspaceRoot=}"
+[[ "${workspace}" =~ ^${workspace_base}/prodigy-vdc-0x[0-9a-fA-F]{1,32}$ ]] ||
+   fail "createCluster did not report the workspace it created"
+residue="$(find "${workspace_base}" -mindepth 1 -maxdepth 1 -name "${workspace##*/}*" -printf '%f ' 2>/dev/null || true)"
+[[ -z "${residue}" ]] || fail "a failed createCluster left state in ${workspace_base}: ${residue}"
 grep -Fq "virtual datacenter provider failed before ready" "${evidence}/create-cluster.log" ||
    fail "createCluster did not report the provider's pre-ready failure"
 grep -Fq "virtual datacenter requires cgroup controller cpuset" "${evidence}/create-cluster.log" ||
