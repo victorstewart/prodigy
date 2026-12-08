@@ -1867,6 +1867,48 @@ public:
     return completeDeferredHardwareInventoryIfReady();
   }
 
+  ProdigyInternetBenchmarkSchedule& internetBenchmarkScheduleForTest(void)
+  {
+    return internetBenchmarkSchedule;
+  }
+
+  void driveInternetBenchmarkForTest(int64_t nowMs)
+  {
+    driveInternetBenchmark(nowMs);
+  }
+
+  bool internetBenchmarkWorkerStartedForTest(void) const
+  {
+    return internetBenchmarkHandoff != nullptr;
+  }
+
+  bool waitForInternetBenchmarkWorkerForTest(int64_t timeoutMs)
+  {
+    std::shared_ptr<InternetBenchmarkHandoff> handoff = internetBenchmarkHandoff;
+    if (handoff == nullptr)
+    {
+      return false;
+    }
+
+    for (int64_t waitedMs = 0; waitedMs < timeoutMs; waitedMs += 10)
+    {
+      {
+        std::lock_guard<std::mutex> lock(handoff->mutex);
+        if (handoff->ready)
+        {
+          return true;
+        }
+      }
+      ::usleep(10'000);
+    }
+    return false;
+  }
+
+  const MachineHardwareProfile& hardwareProfileForTest(void) const
+  {
+    return hardwareProfile;
+  }
+
   void deliverDeferredHardwareInventoryWakeForTest(void)
   {
     pollHandler(&deferredHardwareInventoryWake, POLLIN);
@@ -23390,6 +23432,105 @@ static void testNeuronQueuesCachedHardwareProfileWhenBrainStreamBecomesActive(Te
   suite.expect(hardwareFrames == 1, "neuron_cached_hardware_profile_emits_single_frame_when_stream_active");
   suite.expect(payload.equals(serializedHardware), "neuron_cached_hardware_profile_preserves_serialized_payload");
   suite.expect(neuron.queueMachineHardwareProfileToBrainIfReadyForTest("unit-test-repeat") == false, "neuron_cached_hardware_profile_does_not_duplicate_after_first_queue");
+}
+
+// The Neuron's production Internet benchmark: armed at join, run on the real
+// worker against an Ookla CLI stand-in, published to the Brain in the
+// hardware profile, then refreshed hours later and never sooner.
+static void testNeuronMeasuresInternetBenchmarkOnJoinAndRefreshes(TestSuite& suite)
+{
+  char pattern[] = "/tmp/prodigy-neuron-inetbench-XXXXXX";
+  suite.expect(::mkdtemp(pattern) != nullptr, "neuron_internet_benchmark_tempdir");
+  String directory = {};
+  directory.assign(pattern);
+  String toolPath = {};
+  toolPath.assign(directory);
+  toolPath.append("/speedtest"_ctv);
+  if (FILE *file = std::fopen(toolPath.c_str(), "w"); file != nullptr)
+  {
+    std::fputs("#!/bin/sh\n"
+               "if [ \"$1\" = \"--version\" ]; then echo 'Speedtest by Ookla 1.2.0.84 (prodigy unit)'; exit 0; fi\n"
+               "echo '{\"type\":\"result\",\"ping\":{\"latency\":4.788},\"download\":{\"bandwidth\":62286607},\"upload\":{\"bandwidth\":63986117},"
+               "\"interface\":{\"internalIp\":\"192.0.2.10\",\"name\":\"eth0\"},\"server\":{\"name\":\"Frontier\",\"location\":\"Secaucus, NJ\"}}'\n",
+               file);
+    std::fclose(file);
+  }
+  suite.expect(::chmod(toolPath.c_str(), 0700) == 0, "neuron_internet_benchmark_fake_tool");
+
+  TestNeuron neuron = {};
+  neuron.seedRegistrationState(13'579, "7.0.0-test"_ctv, false);
+  neuron.seedBrainStreamForTest(true);
+  ProdigyInternetBenchmarkSchedule& schedule = neuron.internetBenchmarkScheduleForTest();
+  schedule.policy.toolPathOverride = toolPath;
+  schedule.policy.busySampleMs = 0;
+  schedule.policy.timeoutSeconds = 10;
+
+  MachineHardwareProfile hardware = {};
+  hardware.inventoryComplete = true;
+  hardware.cpu.logicalCores = 4;
+  hardware.memory.totalMB = 8192;
+  String serializedHardware = {};
+  BitseryEngine::serialize(serializedHardware, hardware);
+
+  const int64_t joinMs = prodigyMonotonicNs() / 1'000'000LL;
+  neuron.adoptHardwareInventoryForTest(hardware, serializedHardware);
+  suite.expect(schedule.armed && schedule.runs == 0, "neuron_internet_benchmark_join_arms_measurement");
+  suite.expect(schedule.nextDueMs >= joinMs + schedule.policy.joinDelayMs &&
+                   schedule.nextDueMs <= joinMs + schedule.policy.joinDelayMs + 60'000,
+               "neuron_internet_benchmark_join_measures_after_settle_delay");
+  suite.expect(neuron.internetBenchmarkWorkerStartedForTest() == false, "neuron_internet_benchmark_join_keeps_boot_path_free");
+
+  const int64_t dueMs = schedule.nextDueMs;
+  neuron.driveInternetBenchmarkForTest(dueMs - 1);
+  suite.expect(neuron.internetBenchmarkWorkerStartedForTest() == false, "neuron_internet_benchmark_not_started_before_due");
+  neuron.driveInternetBenchmarkForTest(dueMs);
+  suite.expect(neuron.internetBenchmarkWorkerStartedForTest(), "neuron_internet_benchmark_join_starts_worker");
+  suite.expect(neuron.waitForInternetBenchmarkWorkerForTest(15'000), "neuron_internet_benchmark_join_worker_finishes");
+  neuron.driveInternetBenchmarkForTest(dueMs + 5'000);
+
+  const MachineInternetBenchmarkProfile& internet = neuron.hardwareProfileForTest().network.internet;
+  suite.expect(internet.attempted && internet.failure.size() == 0, "neuron_internet_benchmark_join_records_success");
+  suite.expect(internet.latencyMs == 5 && internet.downloadMbps == 498 && internet.uploadMbps == 512,
+               "neuron_internet_benchmark_join_produces_values");
+  suite.expect(internet.sourceAddress.isNull() && internet.captures.empty(), "neuron_internet_benchmark_join_publishes_sanitized_result");
+  suite.expect(schedule.runs == 1 && schedule.inFlight == false, "neuron_internet_benchmark_join_completes_one_run");
+
+  uint32_t hardwareFrames = 0;
+  MachineHardwareProfile published = {};
+  forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *message) {
+    if (NeuronTopic(message->topic) == NeuronTopic::machineHardwareProfile)
+    {
+      hardwareFrames += 1;
+      uint8_t *args = message->args;
+      String payload = {};
+      Message::extractToStringView(args, payload);
+      published = {};
+      (void)BitseryEngine::deserializeSafe(payload, published);
+    }
+  });
+  suite.expect(hardwareFrames == 2, "neuron_internet_benchmark_join_republishes_hardware_profile");
+  suite.expect(published.inventoryComplete && published.network.internet.downloadMbps == 498 &&
+                   prodigyMachineInternetBenchmarkMeasured(published.network.internet),
+               "neuron_internet_benchmark_brain_receives_measured_values");
+
+  // Rate limited: nothing runs again until the refresh is due, hours later.
+  const int64_t completedMs = dueMs + 5'000;
+  suite.expect(schedule.nextDueMs >= completedMs + schedule.policy.refreshIntervalMs, "neuron_internet_benchmark_refresh_hours_apart");
+  neuron.adoptHardwareInventoryForTest(hardware, serializedHardware);
+  neuron.driveInternetBenchmarkForTest(completedMs + 10LL * 60LL * 1000LL);
+  suite.expect(neuron.internetBenchmarkWorkerStartedForTest() == false && schedule.runs == 1, "neuron_internet_benchmark_rejoin_and_early_poll_do_not_rerun");
+  suite.expect(neuron.hardwareProfileForTest().network.internet.downloadMbps == 498, "neuron_internet_benchmark_reinventory_keeps_measurement");
+
+  // The refresh happens when due.
+  const int64_t refreshMs = schedule.nextDueMs;
+  neuron.driveInternetBenchmarkForTest(refreshMs);
+  suite.expect(neuron.internetBenchmarkWorkerStartedForTest(), "neuron_internet_benchmark_refresh_starts_worker");
+  suite.expect(neuron.waitForInternetBenchmarkWorkerForTest(15'000), "neuron_internet_benchmark_refresh_worker_finishes");
+  neuron.driveInternetBenchmarkForTest(refreshMs + 5'000);
+  suite.expect(schedule.runs == 2, "neuron_internet_benchmark_refresh_completes");
+
+  (void)::unlink(toolPath.c_str());
+  (void)::rmdir(directory.c_str());
 }
 
 static void testNeuronOverlayRoutingSyncWithoutPrograms(TestSuite& suite)
@@ -45873,6 +46014,14 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "neuron-internet-benchmark") == 0)
+  {
+    testNeuronQueuesCachedHardwareProfileWhenBrainStreamBecomesActive(suite);
+    testNeuronMeasuresInternetBenchmarkOnJoinAndRefreshes(suite);
+    if (createdRing) Ring::shutdownForExec();
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "retained-store-failure") == 0)
   {
     testBrainNeuronHandlerHandlesRestartingContainerFailure(suite);
@@ -46134,6 +46283,7 @@ int main(void)
   testNeuronEnsureDeferredHardwareInventoryProgressQueuesReadyProfileToActiveBrain(suite);
   testBrainNeuronHandlerRestartingContainerFailurePreservesAnySubscribersWithoutDeadReplay(suite);
   testNeuronQueuesCachedHardwareProfileWhenBrainStreamBecomesActive(suite);
+  testNeuronMeasuresInternetBenchmarkOnJoinAndRefreshes(suite);
   testNeuronOverlayRoutingSyncWithoutPrograms(suite);
   testNeuronWhiteholeBindingBookkeepingWithoutPrograms(suite);
   testNeuronResolveOptionalHostRouterBPFPaths(suite);

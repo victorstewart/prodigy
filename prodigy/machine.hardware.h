@@ -10,8 +10,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <future>
 #include <limits.h>
+#include <poll.h>
 #include <pwd.h>
 #include <random>
 #include <simdjson.h>
@@ -564,34 +566,6 @@ static inline bool prodigyResolveMachineHardwareCommandConfigHome(String& config
     configHome.append('/');
   }
   configHome.append(".config"_ctv);
-  return true;
-}
-
-static inline bool prodigyResolveOfficialSpeedtestCommand(String& toolCommand)
-{
-  toolCommand.clear();
-
-  String toolPath = {};
-  if (prodigyResolveMachineHardwareToolPath("speedtest"_ctv, toolPath) == false)
-  {
-    return false;
-  }
-
-  String versionCommand = {};
-  prodigyAppendCommandPrefix(versionCommand, 2);
-
-  String inner = {};
-  prodigyAppendMachineHardwareShellSingleQuoted(inner, toolPath);
-  inner.append(" --version"_ctv);
-  prodigyAppendMachineHardwareShellSingleQuoted(versionCommand, inner);
-
-  String versionOutput = {};
-  if (prodigyRunBlockingLocalCommandCaptureStdout(versionCommand, versionOutput, nullptr, nullptr) == false || prodigyStringContains(versionOutput, "Speedtest by Ookla") == false)
-  {
-    return false;
-  }
-
-  prodigyAppendMachineHardwareShellSingleQuoted(toolCommand, toolPath);
   return true;
 }
 
@@ -3621,35 +3595,729 @@ static inline void prodigyTagInternetReachableNicSubnets(MachineNetworkHardwareP
   (void)markMatchingSubnet(false);
 }
 
-static inline void prodigyCollectInternetNetworkBenchmark(MachineInternetBenchmarkProfile& benchmark, const ProdigyMachineHardwareCollectorOptions& options)
-{
-  benchmark = {};
+// Internet benchmark: the one speedtest measurement that the placement
+// thresholds (minInternetDownloadMbps, minInternetUploadMbps,
+// maxInternetLatencyMs) compare against. The Neuron measures once shortly
+// after it joins, then refreshes hours apart with jitter, at most one run at a
+// time, never while the link is busy, and under hard byte and duration caps.
+class ProdigyInternetBenchmarkPolicy {
+public:
 
-  String speedtestCommand = {};
-  if (prodigyResolveOfficialSpeedtestCommand(speedtestCommand) == false)
+  bool enabled = true;
+  // Let join-time traffic (artifact downloads, state sync) settle first.
+  int64_t joinDelayMs = 60'000;
+  int64_t refreshIntervalMs = 6LL * 60LL * 60LL * 1000LL;
+  // Uniform [0, refreshJitterMs) is added to every refresh so a fleet that
+  // joined together does not measure together.
+  int64_t refreshJitterMs = 2LL * 60LL * 60LL * 1000LL;
+  // Rate limit: two runs never start closer together than this, whatever
+  // asks for them (rejoin, failure retry, busy postponement).
+  int64_t minimumSpacingMs = 60LL * 60LL * 1000LL;
+  int64_t failureRetryMs = 2LL * 60LL * 60LL * 1000LL;
+  int64_t busyPostponeMs = 10LL * 60LL * 1000LL;
+  uint32_t maxBusyPostponements = 6;
+  uint32_t busyThresholdMbps = 100;
+  uint32_t busySampleMs = 2'000;
+  uint32_t timeoutSeconds = 45;
+  uint64_t maxBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+  // Ookla endpoint selection. Empty means the CLI's own nearest-server pick.
+  String serverID;
+  String host;
+  // Test seam only; never loaded from the environment.
+  String toolPathOverride;
+};
+
+static inline bool prodigyInternetBenchmarkServerIDValid(const String& text)
+{
+  if (text.size() == 0 || text.size() > 10)
   {
-    benchmark.attempted = true;
-    benchmark.failure.assign("official speedtest unavailable"_ctv);
-    return;
+    return false;
   }
 
+  for (uint64_t i = 0; i < text.size(); ++i)
+  {
+    if (text[i] < '0' || text[i] > '9')
+    {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+static inline bool prodigyInternetBenchmarkHostValid(const String& text)
+{
+  if (text.size() == 0 || text.size() > 261)
+  {
+    return false;
+  }
+
+  for (uint64_t i = 0; i < text.size(); ++i)
+  {
+    const char c = char(text[i]);
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':' || c == '[' || c == ']';
+    if (ok == false)
+    {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// PRODIGY_INTERNET_BENCHMARK=0 disables and =1 forces collection; a dev or
+// virtual-datacenter test machine (PRODIGY_DEV_MODE=1) is off by default.
+// PRODIGY_INTERNET_BENCHMARK_SERVER_ID or _HOST pins the Ookla endpoint.
+// _INTERVAL_SECONDS (>= 1h), _MAX_BYTES (>= 1 MiB) and _TIMEOUT_SECONDS
+// (10..300) tune the cadence and caps. Invalid values keep the defaults.
+template <typename Lookup>
+static inline void prodigyLoadInternetBenchmarkPolicy(ProdigyInternetBenchmarkPolicy& policy, Lookup&& lookup)
+{
+  auto read = [&](const char *name, String& value) -> bool {
+    value.clear();
+    const char *text = lookup(name);
+    if (text == nullptr || text[0] == '\0')
+    {
+      return false;
+    }
+    value.assign(text);
+    return true;
+  };
+  auto readUnsigned = [&](const char *name, uint64_t& value) -> bool {
+    value = 0;
+    String text = {};
+    if (read(name, text) == false || text.size() > 19)
+    {
+      return false;
+    }
+    for (uint64_t i = 0; i < text.size(); ++i)
+    {
+      if (text[i] < '0' || text[i] > '9')
+      {
+        return false;
+      }
+      value = value * 10 + uint64_t(text[i] - '0');
+    }
+    return true;
+  };
+
+  String text = {};
+  if (read("PRODIGY_INTERNET_BENCHMARK", text))
+  {
+    if (text.equal("0"_ctv))
+    {
+      policy.enabled = false;
+    }
+    else if (text.equal("1"_ctv))
+    {
+      policy.enabled = true;
+    }
+  }
+  else if (read("PRODIGY_DEV_MODE", text) && text.equal("1"_ctv))
+  {
+    policy.enabled = false;
+  }
+
+  if (read("PRODIGY_INTERNET_BENCHMARK_SERVER_ID", text) && prodigyInternetBenchmarkServerIDValid(text))
+  {
+    policy.serverID = text;
+  }
+  if (read("PRODIGY_INTERNET_BENCHMARK_HOST", text) && prodigyInternetBenchmarkHostValid(text))
+  {
+    policy.host = text;
+  }
+
+  uint64_t value = 0;
+  if (readUnsigned("PRODIGY_INTERNET_BENCHMARK_INTERVAL_SECONDS", value) && value >= 3600 && value <= 30ULL * 24ULL * 3600ULL)
+  {
+    policy.refreshIntervalMs = int64_t(value) * 1000;
+    policy.refreshJitterMs = policy.refreshIntervalMs / 3;
+  }
+  if (readUnsigned("PRODIGY_INTERNET_BENCHMARK_MAX_BYTES", value) && value >= 1024ULL * 1024ULL)
+  {
+    policy.maxBytes = value;
+  }
+  if (readUnsigned("PRODIGY_INTERNET_BENCHMARK_TIMEOUT_SECONDS", value) && value >= 10 && value <= 300)
+  {
+    policy.timeoutSeconds = uint32_t(value);
+  }
+}
+
+static inline void prodigyLoadInternetBenchmarkPolicyFromEnvironment(ProdigyInternetBenchmarkPolicy& policy)
+{
+  prodigyLoadInternetBenchmarkPolicy(policy, [](const char *name) -> const char * {
+    return std::getenv(name);
+  });
+}
+
+enum class ProdigyInternetBenchmarkOutcome : uint8_t {
+  measured = 0,
+  failed = 1,
+  busy = 2
+};
+
+enum class ProdigyInternetBenchmarkDecision : uint8_t {
+  idle = 0,
+  wait = 1,
+  start = 2,
+  postponeBusy = 3,
+  skipBusy = 4
+};
+
+// Pure cadence state for one machine. All times are milliseconds on one clock.
+class ProdigyInternetBenchmarkSchedule {
+public:
+
+  ProdigyInternetBenchmarkPolicy policy;
+  bool armed = false;
+  bool inFlight = false;
+  bool haveLastRun = false;
+  int64_t nextDueMs = 0;
+  int64_t inFlightStartedMs = 0;
+  int64_t lastRunStartedMs = 0;
+  uint32_t busyPostponements = 0;
+  uint64_t runs = 0;
+  uint64_t jitterState = 0x9e3779b97f4a7c15ULL;
+
+  void seedJitter(uint64_t seed)
+  {
+    jitterState = seed ^ 0x9e3779b97f4a7c15ULL;
+  }
+
+  int64_t nextJitterMs(void)
+  {
+    if (policy.refreshJitterMs <= 0)
+    {
+      return 0;
+    }
+
+    // splitmix64
+    jitterState += 0x9e3779b97f4a7c15ULL;
+    uint64_t z = jitterState;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z ^= (z >> 31);
+    return int64_t(z % uint64_t(policy.refreshJitterMs));
+  }
+
+  void enforceSpacing(void)
+  {
+    if (haveLastRun && nextDueMs < lastRunStartedMs + policy.minimumSpacingMs)
+    {
+      nextDueMs = lastRunStartedMs + policy.minimumSpacingMs;
+    }
+  }
+
+  // Join arms the first measurement. Once armed, a repeat is a no-op, so a
+  // reconnecting or re-inventorying Neuron cannot trigger extra runs.
+  void noteJoined(int64_t nowMs)
+  {
+    if (policy.enabled == false || armed)
+    {
+      return;
+    }
+
+    armed = true;
+    nextDueMs = nowMs + policy.joinDelayMs;
+    enforceSpacing();
+  }
+
+  ProdigyInternetBenchmarkDecision postpone(int64_t nowMs)
+  {
+    busyPostponements += 1;
+    if (busyPostponements > policy.maxBusyPostponements)
+    {
+      busyPostponements = 0;
+      nextDueMs = nowMs + policy.refreshIntervalMs + nextJitterMs();
+      enforceSpacing();
+      return ProdigyInternetBenchmarkDecision::skipBusy;
+    }
+
+    nextDueMs = nowMs + policy.busyPostponeMs;
+    enforceSpacing();
+    return ProdigyInternetBenchmarkDecision::postponeBusy;
+  }
+
+  ProdigyInternetBenchmarkDecision poll(int64_t nowMs, bool busy)
+  {
+    if (policy.enabled == false || armed == false)
+    {
+      return ProdigyInternetBenchmarkDecision::idle;
+    }
+
+    if (inFlight || nowMs < nextDueMs)
+    {
+      return ProdigyInternetBenchmarkDecision::wait;
+    }
+
+    if (busy)
+    {
+      return postpone(nowMs);
+    }
+
+    inFlight = true;
+    inFlightStartedMs = nowMs;
+    return ProdigyInternetBenchmarkDecision::start;
+  }
+
+  ProdigyInternetBenchmarkDecision noteFinished(int64_t nowMs, ProdigyInternetBenchmarkOutcome outcome)
+  {
+    if (inFlight == false)
+    {
+      return ProdigyInternetBenchmarkDecision::idle;
+    }
+
+    inFlight = false;
+    if (outcome == ProdigyInternetBenchmarkOutcome::busy)
+    {
+      // The link probe found traffic before any speedtest bytes were sent,
+      // so this does not count against the run rate limit.
+      return postpone(nowMs);
+    }
+
+    busyPostponements = 0;
+    haveLastRun = true;
+    lastRunStartedMs = inFlightStartedMs;
+    runs += 1;
+    if (outcome == ProdigyInternetBenchmarkOutcome::measured)
+    {
+      nextDueMs = nowMs + policy.refreshIntervalMs + nextJitterMs();
+    }
+    else
+    {
+      nextDueMs = nowMs + policy.failureRetryMs;
+    }
+    enforceSpacing();
+    return ProdigyInternetBenchmarkDecision::wait;
+  }
+
+  // Delay until the owner should poll again, or -1 when nothing is scheduled.
+  int64_t wakeDelayMs(int64_t nowMs, int64_t inFlightPollMs = 5'000) const
+  {
+    if (policy.enabled == false || armed == false)
+    {
+      return -1;
+    }
+
+    if (inFlight)
+    {
+      return inFlightPollMs;
+    }
+
+    return nextDueMs > nowMs ? (nextDueMs - nowMs) : 0;
+  }
+};
+
+// Sum receive and transmit bytes from /proc/net/dev text. An empty interface
+// list counts every interface except loopback.
+static inline bool prodigyParseProcNetDevBytes(const String& text, const Vector<String>& interfaces, uint64_t& totalBytes)
+{
+  totalBytes = 0;
+  bool matched = false;
+  uint64_t start = 0;
+  while (start < text.size())
+  {
+    uint64_t end = start;
+    while (end < text.size() && text[end] != '\n')
+    {
+      end += 1;
+    }
+
+    uint64_t colon = start;
+    while (colon < end && text[colon] != ':')
+    {
+      colon += 1;
+    }
+
+    if (colon < end)
+    {
+      String name = text.substr(start, colon - start, Copy::yes);
+      prodigyTrimString(name);
+      bool wanted = false;
+      if (interfaces.empty())
+      {
+        wanted = (name.size() > 0 && name.equal("lo"_ctv) == false);
+      }
+      else
+      {
+        for (const String& candidate : interfaces)
+        {
+          if (candidate.equals(name))
+          {
+            wanted = true;
+            break;
+          }
+        }
+      }
+
+      if (wanted)
+      {
+        // rx: bytes packets errs drop fifo frame compressed multicast, then tx: bytes ...
+        uint64_t field = 0;
+        uint64_t rxBytes = 0;
+        uint64_t txBytes = 0;
+        uint64_t cursor = colon + 1;
+        while (cursor < end)
+        {
+          while (cursor < end && (text[cursor] == ' ' || text[cursor] == '\t'))
+          {
+            cursor += 1;
+          }
+          if (cursor >= end)
+          {
+            break;
+          }
+
+          uint64_t value = 0;
+          bool digits = false;
+          while (cursor < end && text[cursor] >= '0' && text[cursor] <= '9')
+          {
+            value = value * 10 + uint64_t(text[cursor] - '0');
+            cursor += 1;
+            digits = true;
+          }
+          if (digits == false)
+          {
+            break;
+          }
+
+          if (field == 0)
+          {
+            rxBytes = value;
+          }
+          else if (field == 8)
+          {
+            txBytes = value;
+          }
+          field += 1;
+        }
+
+        if (field > 8)
+        {
+          totalBytes += rxBytes + txBytes;
+          matched = true;
+        }
+      }
+    }
+
+    start = end + 1;
+  }
+
+  return matched;
+}
+
+static inline bool prodigySampleNetworkBytes(const Vector<String>& interfaces, uint64_t& totalBytes)
+{
+  totalBytes = 0;
+  String text = {};
+  int fd = ::open("/proc/net/dev", O_RDONLY | O_CLOEXEC);
+  if (fd < 0)
+  {
+    return false;
+  }
+
+  char buffer[4096];
+  for (;;)
+  {
+    ssize_t got = ::read(fd, buffer, sizeof(buffer));
+    if (got > 0)
+    {
+      text.append(buffer, uint64_t(got));
+      continue;
+    }
+    if (got < 0 && errno == EINTR)
+    {
+      continue;
+    }
+    break;
+  }
+  (void)::close(fd);
+
+  return prodigyParseProcNetDevBytes(text, interfaces, totalBytes);
+}
+
+static inline uint64_t prodigyNetworkRateMbps(uint64_t deltaBytes, uint64_t elapsedMs)
+{
+  if (elapsedMs == 0)
+  {
+    return deltaBytes > 0 ? UINT64_MAX : 0;
+  }
+
+  return (deltaBytes * 8ULL) / (elapsedMs * 1000ULL);
+}
+
+using ProdigyNetworkByteSampler = std::function<bool(uint64_t&)>;
+
+// Run one command in its own process group under a wall-clock deadline, a
+// byte budget measured on the given interface counters, and a stdout cap.
+// Any breach kills the whole group and reports failure.
+static inline bool prodigyRunBoundedLocalCommandCaptureStdout(
+    const String& command,
+    uint32_t timeoutMs,
+    uint64_t maxBytes,
+    const ProdigyNetworkByteSampler& sampleBytes,
+    String& output,
+    String& failure)
+{
+  output.clear();
+  failure.clear();
+  prodigyEnsureMachineHardwareCommandSigchldWaitable();
+
+  const char *shellPath = "/bin/sh";
+  if (access(shellPath, X_OK) != 0)
+  {
+    shellPath = "/usr/bin/sh";
+  }
+  if (access(shellPath, X_OK) != 0)
+  {
+    failure.assign("failed to launch local command: missing shell"_ctv);
+    return false;
+  }
+
+  int pipeFDs[2] = {-1, -1};
+  if (pipe2(pipeFDs, O_CLOEXEC) != 0)
+  {
+    failure.assign("failed to launch local command"_ctv);
+    return false;
+  }
+
+  String ownedCommand = {};
+  ownedCommand.assign("exec "_ctv);
+  ownedCommand.append(command);
+
+  posix_spawn_file_actions_t actions = {};
+  posix_spawnattr_t attrs = {};
+  int rc = posix_spawn_file_actions_init(&actions);
+  bool actionsInitialized = (rc == 0);
+  if (rc == 0) rc = posix_spawn_file_actions_adddup2(&actions, pipeFDs[1], STDOUT_FILENO);
+  if (rc == 0) rc = posix_spawn_file_actions_addclose(&actions, pipeFDs[0]);
+#ifdef __GLIBC__
+  if (rc == 0) rc = posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+#endif
+  if (rc == 0) rc = posix_spawnattr_init(&attrs);
+  bool attrsInitialized = (rc == 0);
+  sigset_t emptyMask = {};
+  sigemptyset(&emptyMask);
+  sigset_t defaultSignals = {};
+  sigemptyset(&defaultSignals);
+  sigaddset(&defaultSignals, SIGCHLD);
+  sigaddset(&defaultSignals, SIGTERM);
+  sigaddset(&defaultSignals, SIGINT);
+  sigaddset(&defaultSignals, SIGHUP);
+  sigaddset(&defaultSignals, SIGPIPE);
+  if (rc == 0) rc = posix_spawnattr_setsigmask(&attrs, &emptyMask);
+  if (rc == 0) rc = posix_spawnattr_setsigdefault(&attrs, &defaultSignals);
+  if (rc == 0) rc = posix_spawnattr_setpgroup(&attrs, 0);
+  if (rc == 0) rc = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP);
+
+  pid_t pid = -1;
+  char *argv[] = {
+      const_cast<char *>("sh"),
+      const_cast<char *>("-c"),
+      const_cast<char *>(ownedCommand.c_str()),
+      nullptr};
+  extern char **environ;
+  int spawnRC = (rc == 0) ? posix_spawn(&pid, shellPath, &actions, &attrs, argv, environ) : rc;
+  if (actionsInitialized) posix_spawn_file_actions_destroy(&actions);
+  if (attrsInitialized) posix_spawnattr_destroy(&attrs);
+  (void)::close(pipeFDs[1]);
+  if (spawnRC != 0)
+  {
+    (void)::close(pipeFDs[0]);
+    failure.snprintf<"failed to launch local command: {}"_ctv>(String(strerror(spawnRC)));
+    return false;
+  }
+
+  constexpr uint64_t maximumOutputBytes = 1024ULL * 1024ULL;
+  uint64_t baselineBytes = 0;
+  const bool sampling = sampleBytes && sampleBytes(baselineBytes);
+  const int64_t deadlineNs = prodigyMonotonicNs() + int64_t(timeoutMs) * 1'000'000LL;
+  bool killed = false;
+  char buffer[4096];
+  for (;;)
+  {
+    const int64_t remainingNs = deadlineNs - prodigyMonotonicNs();
+    if (remainingNs <= 0)
+    {
+      failure.snprintf<"internet benchmark exceeded its {itoa} ms duration cap"_ctv>(timeoutMs);
+      killed = true;
+      break;
+    }
+
+    struct pollfd pfd = {};
+    pfd.fd = pipeFDs[0];
+    pfd.events = POLLIN;
+    const int waitMs = int(std::min<int64_t>(remainingNs / 1'000'000LL + 1, 200));
+    int ready = ::poll(&pfd, 1, waitMs);
+    if (ready < 0 && errno != EINTR)
+    {
+      failure.assign("internet benchmark output poll failed"_ctv);
+      killed = true;
+      break;
+    }
+
+    bool eof = false;
+    if (ready > 0)
+    {
+      ssize_t got = ::read(pipeFDs[0], buffer, sizeof(buffer));
+      if (got > 0)
+      {
+        output.append(buffer, uint64_t(got));
+        if (output.size() > maximumOutputBytes)
+        {
+          failure.assign("internet benchmark output exceeded its cap"_ctv);
+          killed = true;
+          break;
+        }
+      }
+      else if (got == 0 || (got < 0 && errno != EINTR && errno != EAGAIN))
+      {
+        eof = true;
+      }
+    }
+
+    uint64_t currentBytes = 0;
+    if (sampling && sampleBytes(currentBytes) && currentBytes > baselineBytes && currentBytes - baselineBytes > maxBytes)
+    {
+      failure.snprintf<"internet benchmark exceeded its {itoa} byte cap"_ctv>(maxBytes);
+      killed = true;
+      break;
+    }
+
+    if (eof)
+    {
+      break;
+    }
+  }
+  (void)::close(pipeFDs[0]);
+
+  if (killed)
+  {
+    (void)::kill(-pid, SIGKILL);
+  }
+
+  int status = -1;
+  int savedErrno = 0;
+  for (;;)
+  {
+    if (waitpid(pid, &status, 0) == pid)
+    {
+      break;
+    }
+    if (errno == EINTR)
+    {
+      continue;
+    }
+    savedErrno = errno;
+    status = -1;
+    break;
+  }
+
+  if (killed)
+  {
+    // Reap nothing else, but make sure no grandchild outlives the cap.
+    (void)::kill(-pid, SIGKILL);
+    output.clear();
+    return false;
+  }
+
+  String statusFailure = {};
+  if (prodigyDecodeMachineHardwareCommandStatus(status, savedErrno, nullptr, &statusFailure) == false)
+  {
+    failure = statusFailure;
+    return false;
+  }
+
+  return true;
+}
+
+static inline bool prodigyResolveInternetBenchmarkTool(const ProdigyInternetBenchmarkPolicy& policy, String& toolPath)
+{
+  toolPath.clear();
+  if (policy.toolPathOverride.size() > 0)
+  {
+    toolPath.assign(policy.toolPathOverride);
+  }
+  else if (prodigyResolveMachineHardwareToolPath("speedtest"_ctv, toolPath) == false)
+  {
+    return false;
+  }
+
+  String versionCommand = {};
+  prodigyAppendCommandPrefix(versionCommand, 2);
+  String inner = {};
+  prodigyAppendMachineHardwareShellSingleQuoted(inner, toolPath);
+  inner.append(" --version"_ctv);
+  prodigyAppendMachineHardwareShellSingleQuoted(versionCommand, inner);
+
+  String versionOutput = {};
+  if (prodigyRunBlockingLocalCommandCaptureStdout(versionCommand, versionOutput, nullptr, nullptr) == false || prodigyStringContains(versionOutput, "Speedtest by Ookla") == false)
+  {
+    toolPath.clear();
+    return false;
+  }
+
+  return true;
+}
+
+static inline void prodigyAppendInternetBenchmarkCommand(String& command, const String& toolPath, const ProdigyInternetBenchmarkPolicy& policy)
+{
+  command.assign("env"_ctv);
+  String homeDirectory = {};
+  if (prodigyResolveMachineHardwareCommandHomeDirectory(homeDirectory))
+  {
+    command.append(" HOME="_ctv);
+    prodigyAppendMachineHardwareShellSingleQuoted(command, homeDirectory);
+  }
+  String configHome = {};
+  if (prodigyResolveMachineHardwareCommandConfigHome(configHome))
+  {
+    command.append(" XDG_CONFIG_HOME="_ctv);
+    prodigyAppendMachineHardwareShellSingleQuoted(command, configHome);
+  }
+  command.append(" "_ctv);
+  prodigyAppendMachineHardwareShellSingleQuoted(command, toolPath);
+  command.append(" --accept-license --accept-gdpr --format=json --progress=no"_ctv);
+  if (prodigyInternetBenchmarkServerIDValid(policy.serverID))
+  {
+    command.append(" --server-id="_ctv);
+    command.append(policy.serverID);
+  }
+  else if (prodigyInternetBenchmarkHostValid(policy.host))
+  {
+    command.append(" --host="_ctv);
+    prodigyAppendMachineHardwareShellSingleQuoted(command, policy.host);
+  }
+}
+
+// One bounded speedtest. Success fills every figure. Any failure leaves the
+// figures zero with a failure reason, which reads as unknown, never as zero.
+static inline bool prodigyMeasureInternetBenchmark(
+    MachineInternetBenchmarkProfile& benchmark,
+    const ProdigyInternetBenchmarkPolicy& policy,
+    const ProdigyNetworkByteSampler& sampleBytes)
+{
+  benchmark = {};
   benchmark.attempted = true;
 
-  String command = {};
-  prodigyAppendCommandPrefix(command, options.internetBenchmarkTimeoutSeconds + 2);
+  String toolPath = {};
+  if (prodigyResolveInternetBenchmarkTool(policy, toolPath) == false)
+  {
+    benchmark.failure.assign("official speedtest unavailable"_ctv);
+    return false;
+  }
 
-  String inner = {};
-  inner.append(speedtestCommand);
-  inner.append(" --accept-license --accept-gdpr --format=json --progress=no"_ctv);
-  prodigyAppendMachineHardwareShellSingleQuoted(command, inner);
+  String command = {};
+  prodigyAppendInternetBenchmarkCommand(command, toolPath, policy);
 
   String output = {};
-  int rc = -1;
   String failure = {};
-  if (prodigyRunRecordedLocalCommand("speedtest"_ctv, "internet"_ctv, command, benchmark.captures, output, &rc, &failure) == false)
+  const bool ran = prodigyRunBoundedLocalCommandCaptureStdout(command, policy.timeoutSeconds * 1000u, policy.maxBytes, sampleBytes, output, failure);
+  prodigyRecordMachineToolCapture(benchmark.captures, "speedtest"_ctv, "internet"_ctv, command, output, true, ran, ran ? 0 : -1, failure);
+  if (ran == false)
   {
     benchmark.failure = failure.size() > 0 ? failure : "speedtest failed"_ctv;
-    return;
+    return false;
   }
 
   if (prodigyParseSpeedtestJSON(
@@ -3661,11 +4329,66 @@ static inline void prodigyCollectInternetNetworkBenchmark(MachineInternetBenchma
           &benchmark.interfaceName,
           &benchmark.sourceAddress) == false)
   {
+    benchmark.latencyMs = 0;
+    benchmark.downloadMbps = 0;
+    benchmark.uploadMbps = 0;
     benchmark.failure.assign("speedtest output malformed"_ctv);
-    return;
+    return false;
   }
 
   benchmark.failure.clear();
+  return true;
+}
+
+// Neuron worker body: decline to measure a busy link, then run one bounded
+// speedtest. A busy verdict sends no benchmark traffic at all.
+template <typename Sleeper>
+static inline ProdigyInternetBenchmarkOutcome prodigyRunInternetBenchmarkWorker(
+    MachineInternetBenchmarkProfile& benchmark,
+    const ProdigyInternetBenchmarkPolicy& policy,
+    const ProdigyNetworkByteSampler& sampleBytes,
+    Sleeper&& sleepMs)
+{
+  benchmark = {};
+  uint64_t before = 0;
+  if (sampleBytes && policy.busySampleMs > 0 && sampleBytes(before))
+  {
+    const int64_t startNs = prodigyMonotonicNs();
+    sleepMs(policy.busySampleMs);
+    uint64_t after = 0;
+    if (sampleBytes(after))
+    {
+      const uint64_t elapsedMs = uint64_t(std::max<int64_t>(1, (prodigyMonotonicNs() - startNs) / 1'000'000LL));
+      const uint64_t delta = after > before ? after - before : 0;
+      if (prodigyNetworkRateMbps(delta, elapsedMs) >= policy.busyThresholdMbps)
+      {
+        return ProdigyInternetBenchmarkOutcome::busy;
+      }
+    }
+  }
+
+  return prodigyMeasureInternetBenchmark(benchmark, policy, sampleBytes)
+             ? ProdigyInternetBenchmarkOutcome::measured
+             : ProdigyInternetBenchmarkOutcome::failed;
+}
+
+// What the Neuron publishes to the Brain: no tool captures and no speedtest
+// source address. Route discovery alone selects Internet-facing sources and
+// whitehole addresses, and a benchmark refresh must not move them.
+static inline void prodigySanitizeInternetBenchmarkForPublication(MachineInternetBenchmarkProfile& benchmark)
+{
+  benchmark.captures.clear();
+  benchmark.sourceAddress = {};
+}
+
+static inline void prodigyCollectInternetNetworkBenchmark(MachineInternetBenchmarkProfile& benchmark, const ProdigyMachineHardwareCollectorOptions& options)
+{
+  ProdigyInternetBenchmarkPolicy policy = {};
+  policy.timeoutSeconds = options.internetBenchmarkTimeoutSeconds;
+  const Vector<String> everyInterface = {};
+  (void)prodigyMeasureInternetBenchmark(benchmark, policy, [&](uint64_t& bytes) -> bool {
+    return prodigySampleNetworkBytes(everyInterface, bytes);
+  });
 }
 
 static inline void prodigyFinalizeMachineHardwareBenchmarks(MachineHardwareProfile& hardware)

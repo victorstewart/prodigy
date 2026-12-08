@@ -926,40 +926,115 @@ static uint32_t prodigyMachineCountWholeGPUsMeetingMemory(const Machine *machine
   return count;
 }
 
-static bool prodigyMachineMeetsInternetBenchmarkCriteria(const Machine *machine, const ApplicationConfig& config)
+enum class ProdigyInternetBenchmarkVerdict : uint8_t {
+  notRequired = 0,
+  satisfied = 1,
+  noInternetAccess = 2,
+  // Never measured, or the last attempt failed. Unknown fails closed.
+  unmeasured = 3,
+  belowDownload = 4,
+  belowUpload = 5,
+  aboveLatency = 6
+};
+
+static bool prodigyApplicationRequiresInternetBenchmark(const ApplicationConfig& config)
 {
-  if (config.minInternetDownloadMbps == 0 && config.minInternetUploadMbps == 0 && config.maxInternetLatencyMs == 0)
+  return config.minInternetDownloadMbps > 0 || config.minInternetUploadMbps > 0 || config.maxInternetLatencyMs > 0;
+}
+
+static ProdigyInternetBenchmarkVerdict prodigyEvaluateMachineInternetBenchmarkCriteria(const Machine *machine, const ApplicationConfig& config)
+{
+  if (prodigyApplicationRequiresInternetBenchmark(config) == false)
   {
-    return true;
+    return ProdigyInternetBenchmarkVerdict::notRequired;
   }
 
-  if (machine == nullptr || machine->hasInternetAccess == false)
+  if (machine == nullptr)
   {
-    return false;
+    return ProdigyInternetBenchmarkVerdict::unmeasured;
   }
 
+  if (machine->hasInternetAccess == false)
+  {
+    return ProdigyInternetBenchmarkVerdict::noInternetAccess;
+  }
+
+  // A failed or missing measurement is unknown, not zero: its zero latency
+  // must not satisfy maxInternetLatencyMs.
   const MachineInternetBenchmarkProfile& benchmark = machine->hardware.network.internet;
-  if (benchmark.attempted == false)
+  if (prodigyMachineInternetBenchmarkMeasured(benchmark) == false)
   {
-    return false;
+    return ProdigyInternetBenchmarkVerdict::unmeasured;
   }
 
   if (config.minInternetDownloadMbps > 0 && benchmark.downloadMbps < config.minInternetDownloadMbps)
   {
-    return false;
+    return ProdigyInternetBenchmarkVerdict::belowDownload;
   }
 
   if (config.minInternetUploadMbps > 0 && benchmark.uploadMbps < config.minInternetUploadMbps)
   {
-    return false;
+    return ProdigyInternetBenchmarkVerdict::belowUpload;
   }
 
   if (config.maxInternetLatencyMs > 0 && benchmark.latencyMs > config.maxInternetLatencyMs)
   {
-    return false;
+    return ProdigyInternetBenchmarkVerdict::aboveLatency;
   }
 
-  return true;
+  return ProdigyInternetBenchmarkVerdict::satisfied;
+}
+
+static bool prodigyMachineMeetsInternetBenchmarkCriteria(const Machine *machine, const ApplicationConfig& config)
+{
+  ProdigyInternetBenchmarkVerdict verdict = prodigyEvaluateMachineInternetBenchmarkCriteria(machine, config);
+  return verdict == ProdigyInternetBenchmarkVerdict::notRequired || verdict == ProdigyInternetBenchmarkVerdict::satisfied;
+}
+
+// One operator-readable line naming why a machine fails the plan's Internet
+// thresholds. Empty when it does not fail them.
+static void prodigyDescribeInternetBenchmarkExclusion(const Machine *machine, const ApplicationConfig& config, ProdigyInternetBenchmarkVerdict verdict, String& text)
+{
+  text.clear();
+  String machineText = {};
+  if (machine != nullptr && machine->slug.size() > 0)
+  {
+    machineText.assign(machine->slug);
+  }
+  else if (machine != nullptr)
+  {
+    machineText.assignItoh(machine->uuid);
+  }
+
+  const MachineInternetBenchmarkProfile *benchmark = (machine != nullptr) ? &machine->hardware.network.internet : nullptr;
+  switch (verdict)
+  {
+    case ProdigyInternetBenchmarkVerdict::notRequired:
+    case ProdigyInternetBenchmarkVerdict::satisfied:
+      return;
+    case ProdigyInternetBenchmarkVerdict::noInternetAccess:
+      text.snprintf<"machine {} excluded by Internet thresholds: no Internet access"_ctv>(machineText);
+      return;
+    case ProdigyInternetBenchmarkVerdict::unmeasured:
+      if (benchmark != nullptr && benchmark->attempted && benchmark->failure.size() > 0)
+      {
+        text.snprintf<"machine {} excluded by Internet thresholds: Internet benchmark unknown, last attempt failed: {}"_ctv>(machineText, benchmark->failure);
+      }
+      else
+      {
+        text.snprintf<"machine {} excluded by Internet thresholds: Internet benchmark not measured yet"_ctv>(machineText);
+      }
+      return;
+    case ProdigyInternetBenchmarkVerdict::belowDownload:
+      text.snprintf<"machine {} excluded by Internet thresholds: measured download {itoa} Mbps below minInternetDownloadMbps {itoa}"_ctv>(machineText, benchmark->downloadMbps, config.minInternetDownloadMbps);
+      return;
+    case ProdigyInternetBenchmarkVerdict::belowUpload:
+      text.snprintf<"machine {} excluded by Internet thresholds: measured upload {itoa} Mbps below minInternetUploadMbps {itoa}"_ctv>(machineText, benchmark->uploadMbps, config.minInternetUploadMbps);
+      return;
+    case ProdigyInternetBenchmarkVerdict::aboveLatency:
+      text.snprintf<"machine {} excluded by Internet thresholds: measured latency {itoa} ms above maxInternetLatencyMs {itoa}"_ctv>(machineText, benchmark->latencyMs, config.maxInternetLatencyMs);
+      return;
+  }
 }
 
 static bool prodigyMachineMeetsApplicationResourceCriteria(const Machine *machine, const ApplicationConfig& config)
@@ -1600,6 +1675,43 @@ private:
   // Resolved from the durable master-authority placement registry at plan admission.
   // It is intentionally not part of DeploymentPlan wire/persistent bytes.
   Vector<uint128_t> committedEligibleMachineUUIDs;
+  // Last Internet-threshold verdict reported per machine, so each exclusion
+  // reaches the operator once instead of on every placement pass.
+  bytell_hash_map<uint128_t, uint8_t> reportedInternetBenchmarkExclusions;
+
+  // A plan with Internet thresholds excludes machines whose benchmark is
+  // unknown or short. Say so, rather than leaving the deployment silently
+  // unplaced while it waits for capacity.
+  void noteInternetBenchmarkExclusion(const Machine *machine, const ApplicationConfig& config)
+  {
+    if (machine == nullptr)
+    {
+      return;
+    }
+
+    const ProdigyInternetBenchmarkVerdict verdict = prodigyEvaluateMachineInternetBenchmarkCriteria(machine, config);
+    if (verdict == ProdigyInternetBenchmarkVerdict::notRequired || verdict == ProdigyInternetBenchmarkVerdict::satisfied)
+    {
+      return;
+    }
+
+    auto reported = reportedInternetBenchmarkExclusions.find(machine->uuid);
+    if (reported != reportedInternetBenchmarkExclusions.end() && reported->second == uint8_t(verdict))
+    {
+      return;
+    }
+    reportedInternetBenchmarkExclusions[machine->uuid] = uint8_t(verdict);
+
+    String message = {};
+    prodigyDescribeInternetBenchmarkExclusion(machine, config, verdict, message);
+    basics_log("deployment internet threshold exclusion deploymentID=%llu %s\n",
+               (unsigned long long)plan.config.deploymentID(),
+               message.c_str());
+    if (thisBrain != nullptr)
+    {
+      thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    }
+  }
 
   static void releaseDurableContainerSpinReplacementWaiter(
       BrainBase *brain,
@@ -9128,6 +9240,7 @@ public:
 
     if (prodigyMachineMeetsApplicationResourceCriteria(machine, config) == false)
     {
+      deployment->noteInternetBenchmarkExclusion(machine, config);
       return 0;
     }
 

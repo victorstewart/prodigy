@@ -6,6 +6,9 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
+#include <sys/stat.h>
+#include <utility>
 
 class TestSuite {
 public:
@@ -65,9 +68,360 @@ public:
   }
 };
 
+// Ookla CLI stand-in. It answers --version like the official tool and prints
+// one recorded JSON result (latency 5 ms, download 498 Mbps, upload 512 Mbps).
+static constexpr const char *fakeSpeedtestResultJSON =
+    "{\"type\":\"result\",\"ping\":{\"jitter\":0.127,\"latency\":4.788},\"download\":{\"bandwidth\":62286607,\"bytes\":906883468,\"elapsed\":15004},"
+    "\"upload\":{\"bandwidth\":63986117,\"bytes\":406138155,\"elapsed\":6302},\"interface\":{\"internalIp\":\"192.0.2.10\",\"name\":\"eth0\"},"
+    "\"server\":{\"id\":56485,\"name\":\"Frontier\",\"location\":\"Secaucus, NJ\"}}";
+
+static bool writeFakeSpeedtest(String& directory, String& toolPath, const char *body)
+{
+  char pattern[] = "/tmp/prodigy-inetbench-XXXXXX";
+  if (::mkdtemp(pattern) == nullptr)
+  {
+    return false;
+  }
+  directory.assign(pattern);
+  toolPath.assign(directory);
+  toolPath.append("/speedtest"_ctv);
+
+  FILE *file = std::fopen(toolPath.c_str(), "w");
+  if (file == nullptr)
+  {
+    return false;
+  }
+  std::fprintf(file, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Speedtest by Ookla 1.2.0.84 (prodigy unit)'; exit 0; fi\n%s\n", body);
+  std::fclose(file);
+  return ::chmod(toolPath.c_str(), 0700) == 0;
+}
+
+static void removeFakeSpeedtest(String& directory, String& toolPath)
+{
+  if (toolPath.size() > 0) (void)::unlink(toolPath.c_str());
+  if (directory.size() > 0) (void)::rmdir(directory.c_str());
+}
+
+static void testInternetBenchmarkPolicyEnvironment(TestSuite& suite)
+{
+  auto load = [](std::initializer_list<std::pair<const char *, const char *>> values) {
+    ProdigyInternetBenchmarkPolicy policy = {};
+    prodigyLoadInternetBenchmarkPolicy(policy, [&](const char *name) -> const char * {
+      for (const auto& [key, value] : values)
+      {
+        if (std::strcmp(key, name) == 0) return value;
+      }
+      return nullptr;
+    });
+    return policy;
+  };
+
+  ProdigyInternetBenchmarkPolicy policy = load({});
+  suite.expect(policy.enabled, "internet_benchmark_policy_enabled_by_default_in_production");
+  suite.expect(policy.refreshIntervalMs >= 60LL * 60LL * 1000LL, "internet_benchmark_policy_refresh_is_hours_apart");
+  suite.expect(policy.refreshJitterMs > 0, "internet_benchmark_policy_refresh_has_jitter");
+  suite.expect(policy.maxBytes > 0 && policy.timeoutSeconds > 0, "internet_benchmark_policy_has_byte_and_duration_caps");
+  suite.expect(policy.serverID.size() == 0 && policy.host.size() == 0, "internet_benchmark_policy_default_endpoint_is_cli_selection");
+
+  suite.expect(load({{"PRODIGY_INTERNET_BENCHMARK", "0"}}).enabled == false, "internet_benchmark_policy_env_disables");
+  suite.expect(load({{"PRODIGY_DEV_MODE", "1"}}).enabled == false, "internet_benchmark_policy_dev_mode_disables");
+  suite.expect(load({{"PRODIGY_DEV_MODE", "1"}, {"PRODIGY_INTERNET_BENCHMARK", "1"}}).enabled, "internet_benchmark_policy_env_forces_enable");
+
+  policy = load({{"PRODIGY_INTERNET_BENCHMARK_SERVER_ID", "56485"}, {"PRODIGY_INTERNET_BENCHMARK_HOST", "speed.example.net:8080"}});
+  suite.expect(policy.serverID == "56485"_ctv, "internet_benchmark_policy_env_server_id");
+  suite.expect(policy.host == "speed.example.net:8080"_ctv, "internet_benchmark_policy_env_host");
+
+  policy = load({{"PRODIGY_INTERNET_BENCHMARK_SERVER_ID", "56485; reboot"}, {"PRODIGY_INTERNET_BENCHMARK_HOST", "x' && rm -rf /"}});
+  suite.expect(policy.serverID.size() == 0 && policy.host.size() == 0, "internet_benchmark_policy_env_rejects_unsafe_endpoint");
+
+  policy = load({{"PRODIGY_INTERNET_BENCHMARK_INTERVAL_SECONDS", "60"}, {"PRODIGY_INTERNET_BENCHMARK_MAX_BYTES", "12"}});
+  suite.expect(policy.refreshIntervalMs == ProdigyInternetBenchmarkPolicy {}.refreshIntervalMs, "internet_benchmark_policy_env_rejects_sub_hour_interval");
+  suite.expect(policy.maxBytes == ProdigyInternetBenchmarkPolicy {}.maxBytes, "internet_benchmark_policy_env_rejects_tiny_byte_cap");
+
+  ProdigyInternetBenchmarkPolicy endpoint = {};
+  endpoint.serverID.assign("56485");
+  String command = {};
+  prodigyAppendInternetBenchmarkCommand(command, "/opt/prodigy/tools/speedtest"_ctv, endpoint);
+  suite.expect(stringContains(command, "--server-id=56485"), "internet_benchmark_command_pins_configured_server");
+  suite.expect(stringContains(command, "--format=json"), "internet_benchmark_command_requests_json");
+}
+
+static void testInternetBenchmarkSchedule(TestSuite& suite)
+{
+  ProdigyInternetBenchmarkSchedule schedule = {};
+  schedule.seedJitter(7);
+  const ProdigyInternetBenchmarkPolicy& policy = schedule.policy;
+  const int64_t joinMs = 1'000'000;
+
+  suite.expect(schedule.poll(joinMs, false) == ProdigyInternetBenchmarkDecision::idle, "internet_benchmark_schedule_idle_before_join");
+  schedule.noteJoined(joinMs);
+  suite.expect(schedule.armed && schedule.nextDueMs == joinMs + policy.joinDelayMs, "internet_benchmark_schedule_join_arms_first_measurement");
+  suite.expect(schedule.wakeDelayMs(joinMs) == policy.joinDelayMs, "internet_benchmark_schedule_join_wakes_after_settle_delay");
+  suite.expect(schedule.poll(joinMs, false) == ProdigyInternetBenchmarkDecision::wait, "internet_benchmark_schedule_waits_for_join_delay");
+
+  int64_t nowMs = schedule.nextDueMs;
+  suite.expect(schedule.poll(nowMs, false) == ProdigyInternetBenchmarkDecision::start, "internet_benchmark_schedule_starts_at_join");
+  suite.expect(schedule.poll(nowMs, false) == ProdigyInternetBenchmarkDecision::wait, "internet_benchmark_schedule_one_run_at_a_time");
+  schedule.noteJoined(nowMs);
+  suite.expect(schedule.inFlight, "internet_benchmark_schedule_rejoin_does_not_disturb_run");
+
+  const int64_t finishMs = nowMs + 30'000;
+  schedule.noteFinished(finishMs, ProdigyInternetBenchmarkOutcome::measured);
+  suite.expect(schedule.runs == 1, "internet_benchmark_schedule_counts_run");
+  suite.expect(schedule.nextDueMs >= finishMs + policy.refreshIntervalMs &&
+                   schedule.nextDueMs < finishMs + policy.refreshIntervalMs + policy.refreshJitterMs,
+               "internet_benchmark_schedule_refresh_hours_apart_with_jitter");
+  suite.expect(schedule.poll(finishMs + 60'000, false) == ProdigyInternetBenchmarkDecision::wait, "internet_benchmark_schedule_no_refresh_before_due");
+
+  // Refresh happens.
+  nowMs = schedule.nextDueMs;
+  suite.expect(schedule.poll(nowMs, false) == ProdigyInternetBenchmarkDecision::start, "internet_benchmark_schedule_refresh_starts_when_due");
+  schedule.noteFinished(nowMs + 1'000, ProdigyInternetBenchmarkOutcome::measured);
+  suite.expect(schedule.runs == 2, "internet_benchmark_schedule_refresh_counts_run");
+
+  // Jitter differs between cycles and machines.
+  ProdigyInternetBenchmarkSchedule other = {};
+  other.seedJitter(8);
+  suite.expect(other.nextJitterMs() != schedule.nextJitterMs(), "internet_benchmark_schedule_jitter_differs_by_seed");
+
+  // Rate limit: a failure retry or a fresh join never starts a run closer than minimumSpacingMs.
+  ProdigyInternetBenchmarkSchedule limited = {};
+  limited.policy.failureRetryMs = 1'000;
+  limited.policy.joinDelayMs = 0;
+  limited.noteJoined(0);
+  suite.expect(limited.poll(0, false) == ProdigyInternetBenchmarkDecision::start, "internet_benchmark_rate_limit_first_run_starts");
+  limited.noteFinished(5'000, ProdigyInternetBenchmarkOutcome::failed);
+  suite.expect(limited.nextDueMs == limited.policy.minimumSpacingMs, "internet_benchmark_rate_limit_failure_retry_respects_spacing");
+  suite.expect(limited.poll(limited.policy.minimumSpacingMs - 1, false) == ProdigyInternetBenchmarkDecision::wait, "internet_benchmark_rate_limit_blocks_early_retry");
+  suite.expect(limited.poll(limited.policy.minimumSpacingMs, false) == ProdigyInternetBenchmarkDecision::start, "internet_benchmark_rate_limit_allows_retry_after_spacing");
+
+  // Busy: postpone, then skip the cycle after the postponement budget.
+  ProdigyInternetBenchmarkSchedule busy = {};
+  busy.policy.joinDelayMs = 0;
+  busy.noteJoined(0);
+  int64_t busyNow = 0;
+  for (uint32_t i = 0; i < busy.policy.maxBusyPostponements; ++i)
+  {
+    suite.expect(busy.poll(busyNow, true) == ProdigyInternetBenchmarkDecision::postponeBusy, "internet_benchmark_busy_link_postpones");
+    suite.expect(busy.nextDueMs == busyNow + busy.policy.busyPostponeMs, "internet_benchmark_busy_postpone_delay");
+    busyNow = busy.nextDueMs;
+  }
+  suite.expect(busy.poll(busyNow, true) == ProdigyInternetBenchmarkDecision::skipBusy, "internet_benchmark_busy_link_skips_cycle");
+  suite.expect(busy.nextDueMs >= busyNow + busy.policy.refreshIntervalMs, "internet_benchmark_busy_skip_waits_full_interval");
+  suite.expect(busy.runs == 0, "internet_benchmark_busy_never_counts_as_run");
+
+  // A worker that found the link busy sent nothing: postpone without counting a run.
+  ProdigyInternetBenchmarkSchedule workerBusy = {};
+  workerBusy.policy.joinDelayMs = 0;
+  workerBusy.noteJoined(0);
+  (void)workerBusy.poll(0, false);
+  suite.expect(workerBusy.noteFinished(2'000, ProdigyInternetBenchmarkOutcome::busy) == ProdigyInternetBenchmarkDecision::postponeBusy &&
+                   workerBusy.runs == 0 && workerBusy.inFlight == false,
+               "internet_benchmark_worker_busy_postpones_without_run");
+
+  ProdigyInternetBenchmarkSchedule disabled = {};
+  disabled.policy.enabled = false;
+  disabled.noteJoined(0);
+  suite.expect(disabled.poll(1LL << 40, false) == ProdigyInternetBenchmarkDecision::idle && disabled.wakeDelayMs(0) == -1,
+               "internet_benchmark_disabled_never_runs");
+}
+
+static void testInternetBenchmarkMeasurement(TestSuite& suite)
+{
+  const String procNetDev =
+      "Inter-|   Receive                                                |  Transmit\n"
+      " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+      "    lo: 5000 10 0 0 0 0 0 0 5000 10 0 0 0 0 0 0\n"
+      "  eth0: 1000 10 0 0 0 0 0 0 200 3 0 0 0 0 0 0\n"
+      "  eth1: 30 1 0 0 0 0 0 0 7 1 0 0 0 0 0 0\n"_ctv;
+  uint64_t bytes = 0;
+  Vector<String> eth0Only = {};
+  eth0Only.push_back("eth0"_ctv);
+  suite.expect(prodigyParseProcNetDevBytes(procNetDev, eth0Only, bytes) && bytes == 1200, "internet_benchmark_proc_net_dev_selected_interface");
+  suite.expect(prodigyParseProcNetDevBytes(procNetDev, {}, bytes) && bytes == 1237, "internet_benchmark_proc_net_dev_all_but_loopback");
+  suite.expect(prodigyNetworkRateMbps(250'000'000, 1'000) == 2000, "internet_benchmark_rate_mbps");
+
+  // Duration cap.
+  {
+    String output = {};
+    String failure = {};
+    const int64_t startNs = prodigyMonotonicNs();
+    const bool ok = prodigyRunBoundedLocalCommandCaptureStdout("sleep 5"_ctv, 300, UINT64_MAX, {}, output, failure);
+    const int64_t elapsedMs = (prodigyMonotonicNs() - startNs) / 1'000'000LL;
+    suite.expect(ok == false && stringContains(failure, "duration cap"), "internet_benchmark_bounded_runner_enforces_duration_cap");
+    suite.expect(elapsedMs < 2'000, "internet_benchmark_bounded_runner_kills_promptly_on_duration_cap");
+  }
+
+  // Byte cap: the counters climb past the budget while the command runs.
+  {
+    uint64_t counter = 0;
+    ProdigyNetworkByteSampler climbing = [&](uint64_t& value) -> bool {
+      value = counter;
+      counter += 64ULL * 1024ULL * 1024ULL;
+      return true;
+    };
+    String output = {};
+    String failure = {};
+    const int64_t startNs = prodigyMonotonicNs();
+    const bool ok = prodigyRunBoundedLocalCommandCaptureStdout("sleep 5"_ctv, 10'000, 128ULL * 1024ULL * 1024ULL, climbing, output, failure);
+    const int64_t elapsedMs = (prodigyMonotonicNs() - startNs) / 1'000'000LL;
+    suite.expect(ok == false && stringContains(failure, "byte cap"), "internet_benchmark_bounded_runner_enforces_byte_cap");
+    suite.expect(elapsedMs < 3'000, "internet_benchmark_bounded_runner_kills_promptly_on_byte_cap");
+  }
+
+  String directory = {};
+  String toolPath = {};
+  String body = {};
+  body.assign("cat <<'JSON'\n"_ctv);
+  body.append(fakeSpeedtestResultJSON, std::strlen(fakeSpeedtestResultJSON));
+  body.append("\nJSON"_ctv);
+  suite.expect(writeFakeSpeedtest(directory, toolPath, body.c_str()), "internet_benchmark_fake_speedtest_written");
+
+  ProdigyInternetBenchmarkPolicy policy = {};
+  policy.toolPathOverride = toolPath;
+  policy.timeoutSeconds = 10;
+  policy.busySampleMs = 0;
+
+  MachineInternetBenchmarkProfile benchmark = {};
+  suite.expect(prodigyMeasureInternetBenchmark(benchmark, policy, {}), "internet_benchmark_measure_succeeds");
+  suite.expect(benchmark.attempted && benchmark.failure.size() == 0, "internet_benchmark_measure_records_attempt");
+  suite.expect(benchmark.latencyMs == 5 && benchmark.downloadMbps == 498 && benchmark.uploadMbps == 512, "internet_benchmark_measure_produces_values");
+  suite.expect(prodigyMachineInternetBenchmarkMeasured(benchmark), "internet_benchmark_measure_is_known");
+
+  prodigySanitizeInternetBenchmarkForPublication(benchmark);
+  suite.expect(benchmark.captures.empty() && benchmark.sourceAddress.isNull(), "internet_benchmark_publication_drops_captures_and_source");
+  suite.expect(benchmark.downloadMbps == 498, "internet_benchmark_publication_keeps_values");
+
+  // Busy link: the worker declines before any speedtest bytes.
+  uint64_t traffic = 0;
+  ProdigyNetworkByteSampler busyLink = [&](uint64_t& value) -> bool {
+    value = traffic;
+    traffic += 1'000'000'000ULL;
+    return true;
+  };
+  ProdigyInternetBenchmarkPolicy busyPolicy = policy;
+  busyPolicy.busySampleMs = 10;
+  MachineInternetBenchmarkProfile busyBenchmark = {};
+  suite.expect(prodigyRunInternetBenchmarkWorker(busyBenchmark, busyPolicy, busyLink, [](uint32_t ms) { ::usleep(ms * 1000); }) == ProdigyInternetBenchmarkOutcome::busy &&
+                   busyBenchmark.attempted == false,
+               "internet_benchmark_worker_declines_busy_link");
+
+  ProdigyNetworkByteSampler idleLink = [](uint64_t& value) -> bool {
+    value = 42;
+    return true;
+  };
+  MachineInternetBenchmarkProfile idleBenchmark = {};
+  suite.expect(prodigyRunInternetBenchmarkWorker(idleBenchmark, busyPolicy, idleLink, [](uint32_t ms) { ::usleep(ms * 1000); }) == ProdigyInternetBenchmarkOutcome::measured &&
+                   idleBenchmark.downloadMbps == 498,
+               "internet_benchmark_worker_measures_idle_link");
+  removeFakeSpeedtest(directory, toolPath);
+
+  // Failure is unknown, not zero.
+  suite.expect(writeFakeSpeedtest(directory, toolPath, "echo 'network unreachable' >&2; exit 2"), "internet_benchmark_failing_speedtest_written");
+  policy.toolPathOverride = toolPath;
+  MachineInternetBenchmarkProfile failed = {};
+  suite.expect(prodigyMeasureInternetBenchmark(failed, policy, {}) == false, "internet_benchmark_failed_measure_reports_failure");
+  suite.expect(failed.attempted && failed.failure.size() > 0, "internet_benchmark_failed_measure_records_reason");
+  suite.expect(prodigyMachineInternetBenchmarkMeasured(failed) == false, "internet_benchmark_failed_measure_is_unknown");
+  removeFakeSpeedtest(directory, toolPath);
+
+  policy.toolPathOverride.assign("/nonexistent/prodigy/speedtest");
+  MachineInternetBenchmarkProfile missing = {};
+  suite.expect(prodigyMeasureInternetBenchmark(missing, policy, {}) == false && missing.failure == "official speedtest unavailable"_ctv &&
+                   prodigyMachineInternetBenchmarkMeasured(missing) == false,
+               "internet_benchmark_missing_tool_is_unknown");
+}
+
+static MachineHardwareProfile internetBenchmarkTestHardware(void)
+{
+  MachineHardwareProfile hardware = {};
+  hardware.inventoryComplete = true;
+  hardware.collectedAtMs = 1234;
+  hardware.cpu.logicalCores = 8;
+  hardware.memory.totalMB = 16'384;
+  MachineDiskHardwareProfile disk = {};
+  disk.sizeMB = 512'000;
+  hardware.disks.push_back(disk);
+  MachineNicHardwareProfile nic = {};
+  nic.name = "eth0"_ctv;
+  nic.up = true;
+  MachineNicSubnetHardwareProfile subnet = {};
+  subnet.address = IPAddress("192.0.2.10", false);
+  subnet.internetReachable = true;
+  nic.subnets.push_back(subnet);
+  hardware.network.nics.push_back(nic);
+  return hardware;
+}
+
+static void testInternetBenchmarkMachineRecord(TestSuite& suite)
+{
+  MachineHardwareProfile unmeasured = internetBenchmarkTestHardware();
+  Machine machine = {};
+  prodigyApplyHardwareProfileToMachine(machine, unmeasured);
+  suite.expect(machine.memoryMB_available == int32_t(machine.ownedMemoryMB), "internet_benchmark_record_initial_capacity");
+
+  // A container holds resources on the machine.
+  machine.memoryMB_available -= 4096;
+  machine.storageMB_available -= 1024;
+  const int32_t heldMemory = machine.memoryMB_available;
+  const int32_t heldStorage = machine.storageMB_available;
+
+  MachineHardwareProfile measured = unmeasured;
+  measured.network.internet.attempted = true;
+  measured.network.internet.latencyMs = 12;
+  measured.network.internet.downloadMbps = 940;
+  measured.network.internet.uploadMbps = 880;
+  suite.expect(prodigyMachineHardwareDiffersOnlyInInternetBenchmark(machine.hardware, measured), "internet_benchmark_record_detects_benchmark_only_refresh");
+  prodigyApplyHardwareProfileToMachine(machine, measured);
+  suite.expect(machine.hardware.network.internet.downloadMbps == 940, "internet_benchmark_record_applies_refresh");
+  suite.expect(machine.memoryMB_available == heldMemory && machine.storageMB_available == heldStorage,
+               "internet_benchmark_record_refresh_preserves_live_accounting");
+
+  // A restarted Neuron reports inventory before it re-measures.
+  MachineHardwareProfile restarted = unmeasured;
+  restarted.collectedAtMs = 5678;
+  prodigyApplyHardwareProfileToMachine(machine, restarted);
+  suite.expect(machine.hardware.collectedAtMs == 5678 && machine.hardware.network.internet.downloadMbps == 940,
+               "internet_benchmark_record_retains_measurement_across_neuron_restart");
+
+  // A newer failed attempt replaces it as unknown.
+  MachineHardwareProfile failed = machine.hardware;
+  failed.network.internet = {};
+  failed.network.internet.attempted = true;
+  failed.network.internet.failure.assign("speedtest failed");
+  prodigyApplyHardwareProfileToMachine(machine, failed);
+  suite.expect(prodigyMachineInternetBenchmarkMeasured(machine.hardware.network.internet) == false, "internet_benchmark_record_failed_refresh_is_unknown");
+
+  // Brain failover: the authoritative topology round-trips the measurement and
+  // a restoring Brain seeds it before the Neuron reports.
+  ClusterTopology topology = {};
+  ClusterMachine& clusterMachine = topology.machines.emplace_back();
+  prodigyApplyHardwareProfileToClusterMachine(clusterMachine, measured);
+  prodigyStripMachineHardwareCapturesFromClusterTopology(topology);
+  String serialized = {};
+  BitseryEngine::serialize(serialized, topology);
+  ClusterTopology restored = {};
+  suite.expect(BitseryEngine::deserializeSafe(serialized, restored) && restored.machines.size() == 1, "internet_benchmark_topology_roundtrip");
+  suite.expect(restored.machines[0].hardware.network.internet.downloadMbps == 940 &&
+                   prodigyMachineInternetBenchmarkMeasured(restored.machines[0].hardware.network.internet),
+               "internet_benchmark_topology_persists_measurement");
+
+  Machine failoverMachine = {};
+  prodigySeedMachineInternetBenchmarkFromClusterMachine(failoverMachine, restored.machines[0]);
+  prodigyApplyHardwareProfileToMachine(failoverMachine, unmeasured);
+  suite.expect(failoverMachine.hardware.inventoryComplete && failoverMachine.hardware.network.internet.downloadMbps == 940 &&
+                   failoverMachine.hasInternetAccess,
+               "internet_benchmark_failover_keeps_measurement_until_neuron_remeasures");
+}
+
 int main(void)
 {
   TestSuite suite;
+
+  testInternetBenchmarkPolicyEnvironment(suite);
+  testInternetBenchmarkSchedule(suite);
+  testInternetBenchmarkMeasurement(suite);
+  testInternetBenchmarkMachineRecord(suite);
 
   {
     String output = {};

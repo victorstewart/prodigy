@@ -724,9 +724,17 @@ static void serialize(S&& serializer, MachineHardwareProfile& profile)
   serializer.container(profile.captures, UINT32_MAX);
 }
 
+// A benchmark value is known only when the last attempt succeeded and every
+// figure is positive. A failed or never-run attempt is unknown, never zero:
+// a zero latency must not satisfy maxInternetLatencyMs.
+static inline bool prodigyMachineInternetBenchmarkMeasured(const MachineInternetBenchmarkProfile& benchmark)
+{
+  return benchmark.attempted && benchmark.failure.size() == 0 && benchmark.latencyMs > 0 && benchmark.downloadMbps > 0 && benchmark.uploadMbps > 0;
+}
+
 static inline bool prodigyMachineHardwareHasInternetAccess(const MachineHardwareProfile& hardware)
 {
-  if (hardware.network.internet.attempted && hardware.network.internet.failure.size() == 0 && hardware.network.internet.latencyMs > 0 && hardware.network.internet.downloadMbps > 0 && hardware.network.internet.uploadMbps > 0)
+  if (prodigyMachineInternetBenchmarkMeasured(hardware.network.internet))
   {
     return true;
   }

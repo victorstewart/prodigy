@@ -14867,6 +14867,104 @@ int main(void)
   }
 
   {
+    // Each Internet threshold on its own: a measured machine that meets it is
+    // admitted, one that misses it is rejected, and an unknown value is never
+    // admitted -- including a failed attempt whose latency reads as zero.
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+
+    Rack rack {};
+    rack.uuid = 7703;
+
+    auto measuredMachine = [&](Machine& machine, uint32_t downloadMbps, uint32_t uploadMbps, uint32_t latencyMs) {
+      machine.slug = "internet-threshold"_ctv;
+      machine.uuid = 0x7703;
+      machine.rack = &rack;
+      machine.nLogicalCores_available = 8;
+      machine.memoryMB_available = 4096;
+      machine.storageMB_available = 4096;
+      machine.hasInternetAccess = true;
+      machine.hardware.network.internet = {};
+      machine.hardware.network.internet.attempted = true;
+      machine.hardware.network.internet.downloadMbps = downloadMbps;
+      machine.hardware.network.internet.uploadMbps = uploadMbps;
+      machine.hardware.network.internet.latencyMs = latencyMs;
+    };
+
+    struct ThresholdCase {
+      const char *name;
+      uint32_t minDownload;
+      uint32_t minUpload;
+      uint32_t maxLatency;
+    };
+    const ThresholdCase cases[] = {
+        {"download", 500, 0, 0},
+        {"upload", 0, 250, 0},
+        {"latency", 0, 0, 20},
+    };
+
+    for (const ThresholdCase& thresholdCase : cases)
+    {
+      ApplicationDeployment deployment;
+      seedCommonPlan(deployment, false);
+      deployment.plan.config.minInternetDownloadMbps = thresholdCase.minDownload;
+      deployment.plan.config.minInternetUploadMbps = thresholdCase.minUpload;
+      deployment.plan.config.maxInternetLatencyMs = thresholdCase.maxLatency;
+
+      String name = {};
+      Machine meets;
+      measuredMachine(meets, 600, 300, 10);
+      name.snprintf<"internet_threshold_{}_admits_machine_meeting_it"_ctv>(String(thresholdCase.name));
+      suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, &meets, 4) == 4, name.c_str());
+
+      Machine misses;
+      measuredMachine(misses, thresholdCase.minDownload ? 400 : 600, thresholdCase.minUpload ? 200 : 300, thresholdCase.maxLatency ? 30 : 10);
+      name.snprintf<"internet_threshold_{}_rejects_machine_missing_it"_ctv>(String(thresholdCase.name));
+      suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, &misses, 4) == 0, name.c_str());
+
+      Machine neverMeasured;
+      measuredMachine(neverMeasured, 0, 0, 0);
+      neverMeasured.hardware.network.internet = {};
+      name.snprintf<"internet_threshold_{}_rejects_never_measured_machine"_ctv>(String(thresholdCase.name));
+      suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, &neverMeasured, 4) == 0, name.c_str());
+
+      Machine failedAttempt;
+      measuredMachine(failedAttempt, 0, 0, 0);
+      failedAttempt.hardware.network.internet.failure.assign("speedtest failed"_ctv);
+      name.snprintf<"internet_threshold_{}_rejects_failed_measurement_as_unknown"_ctv>(String(thresholdCase.name));
+      suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, &failedAttempt, 4) == 0, name.c_str());
+    }
+
+    // Shortfall reporting: an unmeasured machine is named once, not on every pass.
+    ApplicationDeployment deployment;
+    seedCommonPlan(deployment, false);
+    deployment.plan.config.maxInternetLatencyMs = 20;
+    Machine pending;
+    measuredMachine(pending, 0, 0, 0);
+    pending.hardware.network.internet = {};
+    const uint32_t progressBefore = brain.progressCount;
+    suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, &pending, 4) == 0, "internet_threshold_unmeasured_machine_not_placed");
+    suite.expect(brain.progressCount == progressBefore + 1 &&
+                     stringContains(brain.lastProgressMessage, "Internet benchmark not measured yet"),
+                 "internet_threshold_unmeasured_shortfall_reported");
+    (void)ApplicationDeployment::nFitOnMachine(&deployment, &pending, 4);
+    suite.expect(brain.progressCount == progressBefore + 1, "internet_threshold_shortfall_reported_once_per_machine");
+
+    measuredMachine(pending, 600, 300, 45);
+    suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, &pending, 4) == 0 &&
+                     brain.progressCount == progressBefore + 2 &&
+                     stringContains(brain.lastProgressMessage, "above maxInternetLatencyMs 20"),
+                 "internet_threshold_measured_shortfall_reported_with_values");
+
+    measuredMachine(pending, 600, 300, 15);
+    suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, &pending, 4) == 4, "internet_threshold_admits_after_measurement_arrives");
+
+    thisBrain = savedBrain;
+  }
+
+  {
     ScopedFreshRing ring;
     TestBrain brain;
     BrainBase *savedBrain = thisBrain;

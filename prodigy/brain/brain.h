@@ -27460,6 +27460,7 @@ public:
     machine->ownedLogicalCores = clusterMachine.ownedLogicalCores;
     machine->ownedMemoryMB = clusterMachine.ownedMemoryMB;
     machine->ownedStorageMB = clusterMachine.ownedStorageMB;
+    prodigySeedMachineInternetBenchmarkFromClusterMachine(*machine, clusterMachine);
 
     bool thisIsMachine = clusterMachineMatchesThisBrain(clusterMachine);
     uint128_t resolvedMachineUUID = clusterMachine.uuid;

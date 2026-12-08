@@ -7,6 +7,7 @@
 #include <chrono>
 #include <exception>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -723,6 +724,25 @@ protected:
   std::mutex deferredHardwareInventoryMutex;
   std::optional<DeferredHardwareInventoryResult> deferredHardwareInventoryReady;
   bool deferredHardwareInventoryInFlight = false;
+
+  // The Internet benchmark runs off the boot path on its own cadence and is
+  // published by refreshing hardwareProfile.network.internet. The detached
+  // worker owns only this handoff, never the Neuron.
+  struct InternetBenchmarkHandoff {
+
+    std::mutex mutex;
+    bool ready = false;
+    ProdigyInternetBenchmarkOutcome outcome = ProdigyInternetBenchmarkOutcome::failed;
+    MachineInternetBenchmarkProfile benchmark;
+  };
+
+  ProdigyInternetBenchmarkSchedule internetBenchmarkSchedule;
+  // Only boot() enables timers; a Neuron built for a unit test never spawns
+  // a speedtest on its own.
+  bool internetBenchmarkTimersEnabled = false;
+  std::shared_ptr<InternetBenchmarkHandoff> internetBenchmarkHandoff;
+  class InternetBenchmarkWake;
+  InternetBenchmarkWake *internetBenchmarkWake = nullptr;
 
   struct ContainerMetricSampleState {
 
@@ -1976,6 +1996,221 @@ protected:
     }
   }
 
+  // Heap-owned like DeferredHardwareInventoryRetryWake: a canceled timeout may
+  // complete after the Neuron is gone, so the packet must outlive it.
+  class InternetBenchmarkWake final : public TimeoutDispatcher {
+  private:
+    Neuron *owner = nullptr;
+    TimeoutPacket packet = {};
+
+  public:
+    InternetBenchmarkWake(Neuron& requestedOwner, uint32_t delayMs)
+        : owner(&requestedOwner)
+    {
+      packet.dispatcher = this;
+      packet.setTimeoutMs(delayMs);
+      Ring::queueTimeout(&packet);
+    }
+
+    void abandon(void)
+    {
+      owner = nullptr;
+      Ring::queueCancelTimeout(&packet);
+    }
+
+    void dispatchTimeout(TimeoutPacket *completedPacket) override
+    {
+      if (completedPacket != &packet)
+      {
+        return;
+      }
+      Neuron *completedOwner = owner;
+      owner = nullptr;
+      if (completedOwner != nullptr)
+      {
+        completedOwner->internetBenchmarkWake = nullptr;
+        completedOwner->driveInternetBenchmark(internetBenchmarkClockMs());
+      }
+      delete this;
+    }
+  };
+
+  static int64_t internetBenchmarkClockMs(void)
+  {
+    return prodigyMonotonicNs() / 1'000'000LL;
+  }
+
+  void abandonInternetBenchmarkWake(void)
+  {
+    if (internetBenchmarkWake != nullptr)
+    {
+      InternetBenchmarkWake *wake = internetBenchmarkWake;
+      internetBenchmarkWake = nullptr;
+      wake->abandon();
+    }
+  }
+
+  void armInternetBenchmarkWake(int64_t delayMs)
+  {
+    if (delayMs < 0 || internetBenchmarkTimersEnabled == false || internetBenchmarkWake != nullptr || Ring::getRingFD() <= 0)
+    {
+      return;
+    }
+
+    constexpr int64_t maximumDelayMs = 7LL * 24LL * 60LL * 60LL * 1000LL;
+    internetBenchmarkWake = new InternetBenchmarkWake(*this, uint32_t(std::clamp<int64_t>(delayMs, 1'000, maximumDelayMs)));
+  }
+
+  // Artifact downloads are the Neuron's own bulk link traffic; never measure
+  // over them. The worker separately refuses a link already carrying traffic.
+  bool internetBenchmarkLocallyBusy(void)
+  {
+    return pendingContainerDownloads.begin() != pendingContainerDownloads.end();
+  }
+
+  // Machine join: arm the first measurement. Idempotent once armed.
+  void noteInternetBenchmarkJoined(void)
+  {
+    if (internetBenchmarkSchedule.armed == false)
+    {
+      internetBenchmarkSchedule.seedJitter(uint64_t(uuid) ^ uint64_t(uuid >> 64) ^ uint64_t(prodigyMonotonicNs()));
+    }
+    const int64_t nowMs = internetBenchmarkClockMs();
+    internetBenchmarkSchedule.noteJoined(nowMs);
+    driveInternetBenchmark(nowMs);
+  }
+
+  void driveInternetBenchmark(int64_t nowMs)
+  {
+    std::shared_ptr<InternetBenchmarkHandoff> finished = internetBenchmarkHandoff;
+    if (finished != nullptr)
+    {
+      bool ready = false;
+      ProdigyInternetBenchmarkOutcome outcome = ProdigyInternetBenchmarkOutcome::failed;
+      MachineInternetBenchmarkProfile benchmark = {};
+      {
+        std::lock_guard<std::mutex> lock(finished->mutex);
+        if (finished->ready)
+        {
+          ready = true;
+          outcome = finished->outcome;
+          benchmark = std::move(finished->benchmark);
+        }
+      }
+      if (ready)
+      {
+        internetBenchmarkHandoff.reset();
+        completeInternetBenchmark(outcome, std::move(benchmark), nowMs);
+      }
+    }
+
+    const ProdigyInternetBenchmarkDecision decision = internetBenchmarkSchedule.poll(nowMs, internetBenchmarkLocallyBusy());
+    if (decision == ProdigyInternetBenchmarkDecision::start)
+    {
+      startInternetBenchmarkWorker();
+    }
+    else if (decision == ProdigyInternetBenchmarkDecision::postponeBusy || decision == ProdigyInternetBenchmarkDecision::skipBusy)
+    {
+      basics_log("neuron internet benchmark %s: container artifact download in progress\n",
+                 decision == ProdigyInternetBenchmarkDecision::skipBusy ? "skipped this cycle" : "postponed");
+    }
+
+    armInternetBenchmarkWake(internetBenchmarkSchedule.wakeDelayMs(nowMs));
+  }
+
+  virtual void startInternetBenchmarkWorker(void)
+  {
+    auto handoff = std::make_shared<InternetBenchmarkHandoff>();
+    internetBenchmarkHandoff = handoff;
+
+    // Hand the worker owned copies only.
+    ProdigyInternetBenchmarkPolicy policy = {};
+    policy = internetBenchmarkSchedule.policy;
+    policy.serverID.assign(internetBenchmarkSchedule.policy.serverID);
+    policy.host.assign(internetBenchmarkSchedule.policy.host);
+    policy.toolPathOverride.assign(internetBenchmarkSchedule.policy.toolPathOverride);
+    // Count bytes on the kernel-selected Internet interfaces. None known
+    // means every non-loopback interface, which only tightens the caps.
+    Vector<String> interfaces = {};
+    for (const MachineNicHardwareProfile& nic : hardwareProfile.network.nics)
+    {
+      for (const MachineNicSubnetHardwareProfile& subnet : nic.subnets)
+      {
+        if (subnet.internetReachable)
+        {
+          String name = {};
+          name.assign(nic.name);
+          interfaces.push_back(std::move(name));
+          break;
+        }
+      }
+    }
+
+    std::thread([handoff, policy = std::move(policy), interfaces = std::move(interfaces)]() mutable {
+      MachineInternetBenchmarkProfile benchmark = {};
+      ProdigyInternetBenchmarkOutcome outcome = ProdigyInternetBenchmarkOutcome::failed;
+      try
+      {
+        outcome = prodigyRunInternetBenchmarkWorker(
+            benchmark,
+            policy,
+            [&](uint64_t& bytes) -> bool { return prodigySampleNetworkBytes(interfaces, bytes); },
+            [](uint32_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
+      } catch (...)
+      {
+        benchmark = {};
+        benchmark.attempted = true;
+        benchmark.failure.assign("internet benchmark worker failed"_ctv);
+        outcome = ProdigyInternetBenchmarkOutcome::failed;
+      }
+
+      std::lock_guard<std::mutex> lock(handoff->mutex);
+      handoff->benchmark = std::move(benchmark);
+      handoff->outcome = outcome;
+      handoff->ready = true;
+    }).detach();
+  }
+
+  // Apply a finished run on the Neuron thread and republish the hardware
+  // profile when the benchmark section changed. A failed run publishes as
+  // unknown (failure set, figures zero), never as a zero measurement.
+  void completeInternetBenchmark(ProdigyInternetBenchmarkOutcome outcome, MachineInternetBenchmarkProfile benchmark, int64_t nowMs)
+  {
+    (void)internetBenchmarkSchedule.noteFinished(nowMs, outcome);
+    if (outcome == ProdigyInternetBenchmarkOutcome::busy)
+    {
+      basics_log("neuron internet benchmark postponed: link busy\n");
+      return;
+    }
+
+    prodigySanitizeInternetBenchmarkForPublication(benchmark);
+    basics_log("neuron internet benchmark %s downloadMbps=%u uploadMbps=%u latencyMs=%u server=%s failure=%s\n",
+               outcome == ProdigyInternetBenchmarkOutcome::measured ? "measured" : "unknown",
+               benchmark.downloadMbps,
+               benchmark.uploadMbps,
+               benchmark.latencyMs,
+               benchmark.serverName.c_str(),
+               benchmark.failure.c_str());
+
+    if (hardwareProfile.inventoryComplete == false || hardwareProfile.network.internet == benchmark)
+    {
+      return;
+    }
+
+    hardwareProfile.network.internet = std::move(benchmark);
+    serializeMachineHardwareProfileForBrainTransport(hardwareProfile, serializedHardwareProfile);
+    if (thisBrain != nullptr)
+    {
+      thisBrain->adoptLocalMachineHardwareProfile(hardwareProfile);
+    }
+    if (brain != nullptr)
+    {
+      // The profile frame is the one channel every Brain version accepts.
+      brain->initialMachineHardwareProfileQueued = false;
+    }
+    (void)queueMachineHardwareProfileToBrainIfReady("internet-benchmark");
+  }
+
   void armDeferredHardwareInventoryWakePoll(void)
   {
     if (deferredHardwareInventoryWakePollQueued || deferredHardwareInventoryWake.fd < 0)
@@ -2300,10 +2535,22 @@ protected:
                result.hardware.memory.totalMB,
                (unsigned long long)result.hardware.disks.size(),
                (unsigned long long)result.hardware.network.nics.size());
+    MachineInternetBenchmarkProfile measuredInternet = {};
+    const bool keepMeasuredInternet = (result.hardware.network.internet.attempted == false && hardwareProfile.network.internet.attempted);
+    if (keepMeasuredInternet)
+    {
+      measuredInternet = std::move(hardwareProfile.network.internet);
+    }
     hardwareProfile = std::move(result.hardware);
     if (prodigyMachineHardwareInventoryReady(hardwareProfile))
       prodigyTraceMachineStage("neuron-inventory-ready", uuid);
     serializedHardwareProfile = std::move(result.serializedHardwareProfile);
+    if (keepMeasuredInternet)
+    {
+      // A later inventory pass does not re-measure; keep the last result.
+      hardwareProfile.network.internet = std::move(measuredInternet);
+      serializeMachineHardwareProfileForBrainTransport(hardwareProfile, serializedHardwareProfile);
+    }
     resetDeferredHardwareInventoryRetry();
 
     // Networking may start before the local hardware inventory arrives.
@@ -2324,6 +2571,12 @@ protected:
     bool brainPresent = (brain != nullptr);
     bool brainActive = (brainPresent && streamIsActive(brain));
     bool queuedHardwareProfile = queueMachineHardwareProfileToBrainIfReady("deferred-hardware-adopt");
+    if (hardwareProfile.inventoryComplete)
+    {
+      // The boot-path inventory deliberately skips benchmarks. The machine
+      // has joined: schedule its Internet measurement off that path.
+      noteInternetBenchmarkJoined();
+    }
     PRODIGY_DEBUG_LOG(
                  "neuron deferred hardware adopt-end brainPresent=%d brainActive=%d queued=%d serializedBytes=%llu fd=%d fslot=%d pendingSend=%d pendingRecv=%d tlsNegotiated=%d peerVerified=%d\n",
                  int(brainPresent),
@@ -4979,6 +5232,7 @@ public:
   {
     stopStorageTelemetry.store(true, std::memory_order_relaxed);
     resetDeferredHardwareInventoryRetry();
+    abandonInternetBenchmarkWake();
     asyncOperationLifetime.reset();
     bgpConfigurationRefresh.reset();
     // Cancel HostTask awaiters before their retained containers or this Ring
@@ -5333,6 +5587,8 @@ public:
     queueBrainAccept();
     cleanupExpiredFailedContainerArtifacts();
     ensureFailedContainerArtifactGCTickQueued();
+    prodigyLoadInternetBenchmarkPolicyFromEnvironment(internetBenchmarkSchedule.policy);
+    internetBenchmarkTimersEnabled = true;
     beginDeferredHardwareInventoryCollection();
   }
 

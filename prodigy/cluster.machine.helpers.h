@@ -1346,13 +1346,65 @@ static inline void prodigyApplyHardwareProfileToClusterMachine(ClusterMachine& m
   (void)clusterMachineApplyOwnedResourcesFromTotals(machine, machine.totalLogicalCores, machine.totalMemoryMB, machine.totalStorageMB, reservedResources);
 }
 
+// The authoritative topology carries each machine's last published Internet
+// benchmark. A Brain restoring the machine (failover, restart) keeps that
+// result until the Neuron's next attempt replaces it.
+static inline void prodigySeedMachineInternetBenchmarkFromClusterMachine(Machine& machine, const ClusterMachine& clusterMachine)
+{
+  if (machine.hardware.network.internet.attempted == false && clusterMachine.hardware.network.internet.attempted)
+  {
+    machine.hardware.network.internet = clusterMachine.hardware.network.internet;
+  }
+}
+
+// True when the only difference is the Internet benchmark section: a Neuron
+// republishing its profile after a benchmark refresh.
+static inline bool prodigyMachineHardwareDiffersOnlyInInternetBenchmark(const MachineHardwareProfile& current, const MachineHardwareProfile& incoming)
+{
+  if (current.network.internet == incoming.network.internet)
+  {
+    return false;
+  }
+
+  MachineHardwareProfile comparable = incoming;
+  comparable.network.internet = current.network.internet;
+  return comparable == current;
+}
+
 static inline void prodigyApplyHardwareProfileToMachine(
     Machine& machine,
     const MachineHardwareProfile& hardware,
     const ProdigyMachineReservedResources& reservedResources = prodigyMachineReservedResources)
 {
+  // A restarted Neuron reports its inventory before it re-measures the
+  // Internet link. Keep the durable last result until a new attempt replaces
+  // it, so a restart or Brain failover does not erase the measurement.
+  const bool retainInternetBenchmark =
+      (hardware.network.internet.attempted == false && machine.hardware.network.internet.attempted);
+
+  if (prodigyMachineHardwareInventoryReady(machine.hardware) &&
+      prodigyMachineHardwareDiffersOnlyInInternetBenchmark(machine.hardware, hardware))
+  {
+    // Capacity is unchanged, so live resource accounting must survive.
+    if (retainInternetBenchmark == false)
+    {
+      machine.hardware.network.internet = hardware.network.internet;
+    }
+    machine.hasInternetAccess = prodigyMachineHardwareHasInternetAccess(machine.hardware);
+    return;
+  }
+
+  MachineInternetBenchmarkProfile retained = {};
+  if (retainInternetBenchmark)
+  {
+    retained = machine.hardware.network.internet;
+  }
   machine.hardware = hardware;
-  machine.hasInternetAccess = prodigyMachineHardwareHasInternetAccess(hardware);
+  if (retainInternetBenchmark)
+  {
+    machine.hardware.network.internet = std::move(retained);
+  }
+  machine.hasInternetAccess = prodigyMachineHardwareHasInternetAccess(machine.hardware);
 
   if (prodigyMachineHardwareInventoryReady(hardware) == false)
   {
