@@ -97,6 +97,10 @@ static void testRestoredRuntimeRequiresFreshInventory(TestSuite& suite)
   brain.brainConfig.datacenterFragment = 1;
   brain.recoveringPersistedNeuronInventory = true;
   brain.persistedMachineInventoryEnumerated = true;
+  // The recovered authority snapshot is durable; only the inventory replay
+  // may hold the recovery barrier closed in this fixture.
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
   BrainBase *previousBrain = thisBrain;
   thisBrain = &brain;
   Rack rack = {}; rack.uuid = 62050;
@@ -164,7 +168,11 @@ static void testRestoredRuntimeRequiresFreshInventory(TestSuite& suite)
   suite.expect(!brain.finalizePersistedNeuronInventoryRecovery() && machine.neuron.wBuffer.empty(),
                "restored_runtime_rejects_previous_connection_inventory");
   acceptInventory(brain.masterAuthorityEpoch, machine.neuron.ioGeneration, false);
-  suite.expect(!brain.finalizePersistedNeuronInventoryRecovery(), "restored_runtime_replay_keeps_recovery_closed");
+  suite.expect(brain.recoveryAuthoritySnapshotDurable(), "restored_runtime_authority_snapshot_is_durable");
+  String replayBlocker = {};
+  suite.expect(!brain.finalizePersistedNeuronInventoryRecovery(&replayBlocker) &&
+                   replayBlocker == "restored container inventory replay is incomplete"_ctv,
+               "restored_runtime_replay_keeps_recovery_closed");
   uint32_t frames = 0;
   bytell_hash_set<uint128_t> replayed;
   forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) {
