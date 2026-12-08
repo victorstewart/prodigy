@@ -29,8 +29,10 @@ After bootstrap, runtime machines should rely on provider-native identity where 
 
 Application containers should receive only credentials explicitly delivered through the runtime protocol. The credential set should match the application service identity and should not inherit broad provider bootstrap authority by default.
 
-Every deployment plan must declare `apiCredentials.applicationID` matching
-`config.applicationID` and an explicit `requiredCredentialNames` array. Use `[]`
+Every deployment plan must declare `apiCredentials` with an explicit
+`requiredCredentialNames` array. Mothership derives the credential set's
+application from `config.applicationID` and rejects a plan that sets
+`apiCredentials.applicationID`. Use `[]`
 only when the application needs no API credentials. This declaration is the
 application's dependency manifest; review it alongside the Discombobulator image
 recipe. Prodigy cannot discover secrets hidden in arbitrary application files.

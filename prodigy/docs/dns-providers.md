@@ -287,7 +287,7 @@ exists for the application:
 ```json
 {
   "tls": {
-    "applicationID": 42,
+    "applicationID": "${application:Example}",
     "enablePerContainerLeafs": true,
     "leafValidityDays": 15,
     "identityNames": ["inbound_server_tls"],
