@@ -4591,12 +4591,63 @@ static void testRecoveredIndexedSuccessorWaitsForDurableReplication(TestSuite& s
     brain.authoritativeTopology.machines.push_back(std::move(machine));
   }
 
+  // Deployment recovery runs only from a durable authority snapshot that
+  // every follower Brain has acknowledged over an authenticated stream, and
+  // whose retirement capability is current on that stream.
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
   BrainView followerA = {};
-  followerA.uuid = followerAUUID;
   BrainView followerB = {};
-  followerB.uuid = followerBUUID;
-  brain.brains.insert(&followerA);
-  brain.brains.insert(&followerB);
+  ProdigyTransportTLSStream followerTransports[2] = {};
+  std::array<uint8_t, 32> followerPSK = {};
+  followerPSK.fill(0x62);
+  bool followersReady = true;
+  uint32_t followerIndex = 0;
+  for (BrainView *follower : {&followerA, &followerB})
+  {
+    follower->uuid = followerIndex == 0 ? followerAUUID : followerBUUID;
+    follower->boottimens = 620'320'010 + followerIndex;
+    follower->ioGeneration = 1;
+    follower->transportEpoch = 1;
+    follower->version = ProdigyBinaryVersion;
+    follower->connected = true;
+    follower->isFixedFile = true;
+    follower->fslot = 70 + int(followerIndex);
+    follower->registrationFresh = true;
+    follower->existingMasterUUID = selfUUID;
+    reserveTransportStream(*follower);
+    reserveTransportStream(followerTransports[followerIndex]);
+    followersReady = follower->beginTransportAEGIS(
+                         false, followerPSK.data(), "recovered-indexed-successor-follower"_ctv,
+                         selfUUID, follower->uuid) &&
+        followerTransports[followerIndex].beginTransportAEGIS(
+            true, followerPSK.data(), "recovered-indexed-successor-follower"_ctv,
+            follower->uuid, selfUUID) &&
+        completeTransportHandshake(*follower, followerTransports[followerIndex], 128) && followersReady;
+    follower->containerRetirementCapabilityAcknowledged = true;
+    follower->containerRetirementCapabilityUUID = follower->uuid;
+    follower->containerRetirementCapabilityBootNs = follower->boottimens;
+    follower->containerRetirementCapabilityIOGeneration = follower->ioGeneration;
+    brain.brains.insert(follower);
+    followerIndex += 1;
+  }
+  suite.require(followersReady, "recovered_indexed_successor_authenticates_follower_brains");
+  // Followers acknowledge each authority transition the master sends them.
+  auto followersAcknowledgeAuthority = [&]() -> void {
+    String serializedAuthority = {}, authorityDigest = {};
+    if (!brain.serializeCurrentMasterAuthorityTransition(serializedAuthority, authorityDigest)) return;
+    for (BrainView *follower : {&followerA, &followerB})
+    {
+      brain.noteMasterAuthorityTransitionSentToPeer(follower, brain.masterAuthorityRuntimeState, authorityDigest);
+      ProdigyMasterAuthorityStateTransitionAck acknowledgement = {};
+      acknowledgement.generation = brain.masterAuthorityRuntimeState.generation;
+      acknowledgement.peerUUID = follower->uuid;
+      acknowledgement.peerBootNs = follower->boottimens;
+      acknowledgement.transitionDigest.assign(authorityDigest);
+      brain.acknowledgeMasterAuthorityTransition(follower, acknowledgement);
+    }
+  };
+  followersAcknowledgeAuthority();
 
   DeploymentPlan activePlan = {};
   seedDeployRequestPlan(activePlan, 62'032);
