@@ -7883,6 +7883,10 @@ private:
   String sshTunnelSocketPath;
   String sshTunnelKnownHostsPath;
   int sshTransportIOTimeoutMs = defaultSshTransportIOTimeoutMs;
+  // Set only by a caller that owns an explicit request budget. Local control
+  // reads stay unbounded otherwise, so long silent local operations keep
+  // their established behavior.
+  bool requestIOTimeoutConfigured = false;
 
   const char *transportModeName(void) const
   {
@@ -7908,6 +7912,7 @@ private:
     lastConnectFailure.clear();
     lastIOFailure.clear();
     sshTransportIOTimeoutMs = defaultSshTransportIOTimeoutMs;
+    requestIOTimeoutConfigured = false;
     controlPaths.clear();
     remoteMachines.clear();
     preferredRemoteMachineIndex = UINT32_MAX;
@@ -8504,6 +8509,28 @@ private:
       return -1;
     }
 
+    // A local Brain can accept a request and never answer it. Without this
+    // wait, a blocking read outlives the caller's request deadline forever.
+    if (transportMode == TransportMode::localUnix && requestIOTimeoutConfigured)
+    {
+      const int64_t deadlineMs = Time::now<TimeResolution::ms>() + sshTransportIOTimeoutMs;
+      for (;;)
+      {
+        const int64_t nowMs = Time::now<TimeResolution::ms>();
+        if (nowMs >= deadlineMs)
+        {
+          errno = ETIMEDOUT;
+          basics_log("mothership control recv-transport-timeout mode=%s target=%s len=%zu\n",
+                     transportModeName(), targetLabel.c_str(), len);
+          return -1;
+        }
+        pollfd descriptor = {transportFD, POLLIN, 0};
+        const int result = ::poll(&descriptor, 1, int(std::min<int64_t>(deadlineMs - nowMs, INT_MAX)));
+        if (result > 0) break;
+        if (result < 0 && errno != EINTR) return -1;
+      }
+    }
+
     return ::recv(transportFD, buffer, len, 0);
   }
 
@@ -8726,6 +8753,7 @@ public:
   void setRemoteIOTimeoutMs(int timeoutMs)
   {
     sshTransportIOTimeoutMs = std::max(timeoutMs, 1);
+    requestIOTimeoutConfigured = true;
   }
 
   const String& connectFailureDetail(void) const

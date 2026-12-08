@@ -1408,6 +1408,36 @@ int main(void)
   }
 
   {
+    // A local Brain that accepts a budgeted request and never answers must
+    // not hold Mothership past the caller's deadline. The peer closes after
+    // two seconds so an unbounded read fails this check instead of hanging.
+    int pair[2] = {-1, -1};
+    bool pairReady = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0;
+    suite.expect(pairReady, "local_unix_timeout_fixture_created");
+    if (pairReady)
+    {
+      MothershipSocket socket = {};
+      socket.unitTestAdoptLocalTransportFD(pair[0]);
+      pair[0] = -1;
+      socket.setRemoteIOTimeoutMs(25);
+      std::thread silentPeer([fd = pair[1]]() {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        (void)::shutdown(fd, SHUT_RDWR);
+      });
+      auto started = std::chrono::steady_clock::now();
+      errno = 0;
+      Message *response = socket.recvExpectedTopic(MothershipTopic::configure);
+      const int recvErrno = errno;
+      int elapsedMs = int(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+      silentPeer.join();
+      socket.close();
+      ::close(pair[1]);
+      suite.expect(response == nullptr && recvErrno == ETIMEDOUT, "local_unix_budgeted_request_timeout_returns_etimedout");
+      suite.expect(elapsedMs >= 15 && elapsedMs < 1000, "local_unix_budgeted_request_timeout_honors_deadline");
+    }
+  }
+
+  {
     int pair[2] = {-1, -1};
     bool pairReady = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0;
     suite.expect(pairReady, "remote_ssh_unix_timeout_fixture_created");
