@@ -1922,6 +1922,7 @@ public:
   void seedOverlayRoutingConfigForTest(const SwitchboardOverlayRoutingConfig& config)
   {
     overlayRoutingConfig = config;
+    overlayRoutingConfigReceived = true;
   }
 
   void syncOverlayRoutingProgramsForTest(void)

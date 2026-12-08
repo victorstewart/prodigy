@@ -584,6 +584,7 @@ public:
   void seedOverlayRoutingConfigForTest(const SwitchboardOverlayRoutingConfig& config)
   {
     overlayRoutingConfig = config;
+    overlayRoutingConfigReceived = true;
   }
 
   void syncOverlayRoutingProgramsForTest(void)
@@ -866,6 +867,24 @@ static void testContainerPeerOverlayRoutingSyncPopulatesMapsAndRemovesStaleEntri
     suite.expect(lookupProgramMapElement(ingressProgram, "ovl_peer6"_ctv, restartStalePeer6, peerPresent) == false &&
                      lookupProgramMapElement(ingressProgram, "ovl_peer6"_ctv, retainedPeer6, peerPresent),
                  "container_peer_overlay_sync_reconciles_actual_map_after_mirror_restart");
+
+    {
+      // A successor process inherits the live maps with an empty config and
+      // untrusted mirrors. Until the master configures it, setup-time syncs
+      // must leave every inherited route and peer authorization in place.
+      OverlayTestNeuron successor = {};
+      successor.tcx_ingress_program = &ingressProgram;
+      successor.syncOverlayRoutingProgramsForTest();
+      switchboard_overlay_machine_route inheritedRoute = {};
+      suite.expect(lookupProgramMapElement(ingressProgram, "ovl_peer4"_ctv, peer4, peerPresent) &&
+                       lookupProgramMapElement(ingressProgram, "ovl_peer6"_ctv, retainedPeer6, peerPresent) &&
+                       lookupProgramMapElement(ingressProgram, "ovl_peer6"_ctv, stalePeer6, peerPresent) &&
+                       lookupProgramMapElement(ingressProgram, "ovl_mach_full"_ctv,
+                                               switchboardMakeOverlayMachineRouteKey(route2.machineFragment),
+                                               inheritedRoute),
+                   "container_peer_overlay_sync_successor_keeps_inherited_maps_until_master_config");
+      successor.tcx_ingress_program = nullptr;
+    }
 
     SwitchboardOverlayRoutingConfig retained = config;
     retained.machineRoutes.clear();

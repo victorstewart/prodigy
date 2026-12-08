@@ -226,6 +226,11 @@ protected:
   bool retainedPrimaryHostTCXPresent = false;
   bool retainedPrivateOverlayHostTCXPresent = false;
   SwitchboardOverlayRoutingConfig overlayRoutingConfig;
+  // The master is the only overlay routing authority. A successor process
+  // inherits the predecessor's live overlay maps but starts with an empty
+  // config; reconciling those maps before the master speaks would erase the
+  // routes and peer authorizations that serving traffic still depends on.
+  bool overlayRoutingConfigReceived = false;
   ProdigyOverlayPresenceMirror<switchboard_overlay_prefix4_key> installedIngressOverlayPrefixes4;
   ProdigyOverlayPresenceMirror<switchboard_overlay_prefix6_key> installedIngressOverlayPrefixes6;
   ProdigyOverlayValueMirror<switchboard_overlay_machine_route_key, switchboard_overlay_machine_route> installedIngressOverlayRouteKeysFull;
@@ -1185,7 +1190,7 @@ protected:
 
   const SwitchboardOverlayRoutingConfig *overlayRoutingConfigForContainerNetworking(void) const override
   {
-    return &overlayRoutingConfig;
+    return overlayRoutingConfigReceived ? &overlayRoutingConfig : nullptr;
   }
 
   bool syncContainerOverlayRoutingPrograms(void)
@@ -1211,7 +1216,7 @@ protected:
 
   bool syncSwitchboardBalancerOverlayRoutingProgram(void)
   {
-    if (switchboard == nullptr)
+    if (switchboard == nullptr || !overlayRoutingConfigReceived)
     {
       return false;
     }
@@ -1229,6 +1234,12 @@ protected:
 
   bool syncOverlayRoutingPrograms(void)
   {
+    if (!overlayRoutingConfigReceived)
+    {
+      publishOrdinaryPublicForwardingPrefixes();
+      return false;
+    }
+
     const bool ingressOverlayRoutesReady = prodigySyncOverlayEgressRoutingProgram(
         tcx_ingress_program, overlayRoutingConfig, installedIngressOverlayPrefixes4,
         installedIngressOverlayPrefixes6, installedIngressOverlayRouteKeysFull,
@@ -7026,7 +7037,9 @@ public:
     {
       privateOverlayHostRoutingReady = false;
       if (bgp) bgp->resetPublicRoutablePrefixes();
+      // A non-retaining reset is the master's explicit empty overlay state.
       overlayRoutingConfig = {};
+      overlayRoutingConfigReceived = true;
       syncOverlayRoutingPrograms();
     }
     whiteholeBindingsByContainer.clear();
@@ -9786,6 +9799,7 @@ public:
           }
 
           overlayRoutingConfig = config;
+          overlayRoutingConfigReceived = true;
           (void)syncOverlayRoutingPrograms();
           break;
         }
