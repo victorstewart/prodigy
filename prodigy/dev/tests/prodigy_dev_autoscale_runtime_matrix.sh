@@ -221,7 +221,7 @@ EOF
     "sTilHealthcheck": 3,
     "sTilKillable": ${s_til_killable}
   },
-  "useHostNetworkNamespace": true,
+  "useHostNetworkNamespace": false,
   "apiCredentials": {
     "applicationID": ${application_id},
     "requiredCredentialNames": []
@@ -235,6 +235,7 @@ EOF
     "moveableDuringCompaction": true
   },
 ${scaler_json}
+$(prodigy_dev_public_endpoint_wormholes_json "${ping_port}")
   "moveConstructively": ${move_constructively},
   "requiresDatacenterUniqueTag": false
 }
@@ -342,6 +343,7 @@ run_case "horizontal_downscale_stateless" \
    --deploy-report-max-healthy-min=2 \
    --deploy-report-final-target-max=1 \
    "${common_hybrid_report_args[@]}" \
+   "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
    --deploy-ping-port="${ping_port}" \
    --deploy-ping-payload="ping" \
    --deploy-ping-expect="pong"
@@ -361,6 +363,7 @@ run_case "horizontal_upscale_stateless" \
    --deploy-report-max-target-min=2 \
    --deploy-report-traffic-burst=24 \
    "${common_hybrid_report_args[@]}" \
+   "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
    --deploy-ping-port="${ping_port}" \
    --deploy-ping-payload="ping" \
    --deploy-ping-expect="pong"
@@ -384,6 +387,7 @@ run_case "vertical_upscale_floor_cpu_stateless" \
    --deploy-report-runtime-cores-max-min=3 \
    --deploy-report-traffic-burst=24 \
    "${common_hybrid_report_args[@]}" \
+   "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
    --deploy-ping-port="${ping_port}" \
    --deploy-ping-payload="ping" \
    --deploy-ping-expect="pong"
@@ -407,6 +411,7 @@ run_case "vertical_upscale_floor_memory_stateless" \
    --deploy-report-runtime-memory-max-min-mb=384 \
    --deploy-report-traffic-burst=24 \
    "${common_hybrid_report_args[@]}" \
+   "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
    --deploy-ping-port="${ping_port}" \
    --deploy-ping-payload="ping" \
    --deploy-ping-expect="pong"
@@ -431,6 +436,7 @@ run_case "vertical_repeated_upscale_cpu_stateless" \
    --deploy-report-runtime-cores-max-min=3 \
    --deploy-report-traffic-burst="${repeated_case_traffic_burst}" \
    "${common_hybrid_report_args[@]}" \
+   "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
    --deploy-ping-port="${ping_port}" \
    --deploy-ping-payload="ping" \
    --deploy-ping-expect="pong"
@@ -454,6 +460,7 @@ run_case "vertical_constrained_headroom_cpu_stateless" \
    --deploy-report-runtime-cores-max-min=2 \
    --deploy-report-traffic-burst=24 \
    "${common_hybrid_report_args[@]}" \
+   "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
    --deploy-ping-port="${ping_port}" \
    --deploy-ping-payload="ping" \
    --deploy-ping-expect="pong"

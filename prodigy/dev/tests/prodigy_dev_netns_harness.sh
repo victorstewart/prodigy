@@ -115,6 +115,10 @@ deploy_ping_expect=pong
 deploy_ping_all=0
 deploy_ping_after_fault=0
 deploy_skip_probe=0
+# Serve the primary deployment on a Mothership-registered wormhole address and
+# probe only that address. Container network namespaces are not reachable at
+# the machine addresses, and admission rejects host-network plans.
+deploy_public_endpoint=0
 deploy_report_application=
 deploy_report_version_id=0
 deploy_report_version_min=0
@@ -205,7 +209,7 @@ do
          key="${key//-/_}"
          printf -v "${key}" '%s' "${1#*=}"
          ;;
-      --runner-mode=*|--manifest-path=*|--machines=*|--brains=*|--test-machine-logical-cores=*|--test-machine-memory-mb=*|--test-machine-storage-mb=*|--duration=*|--brain-bootstrap-family=*|--inter-container-mtu=*|--enable-fake-ipv4-boundary=*|--mothership-bin=*|--mothership-autoscale-interval-seconds=*|--mothership-update-prodigy-input=*|--mothership-update-start=*|--expect-os-update-recovery=*|--expect-os-update-reboots=*|--test-os-release-id=*|--test-os-release-version-id=*|--test-os-update-cadence-ms=*|--test-os-update-command-reboot-deadline-ms=*|--master-index=*|--fault-mode=*|--fault-targets=*|--fault-start=*|--fault-start-on-ready=*|--fault-duration=*|--fault-cycles=*|--fault-down=*|--fault-up=*|--post-fault-window=*|--fault-master-change-budget-ms=*|--update-master-change-budget-ms=*|--update-order-budget-ms=*|--expect-master-available=*|--expect-master-change=*|--expect-master-change-during-fault=*|--expect-peer-recovery=*|--expect-full-brain-registration=*|--deploy-plan-json=*|--deploy-container-zstd=*|--deploy-expect-accept=*|--deploy-expect-text=*|--deploy-second-plan-json=*|--deploy-second-container-zstd=*|--deploy-second-start=*|--deploy-second-expect-accept=*|--deploy-second-expect-text=*|--deploy-second-container-log-receipt=*|--deploy-third-plan-json=*|--deploy-third-container-zstd=*|--deploy-third-start=*|--deploy-third-expect-accept=*|--deploy-third-expect-text=*|--deploy-fourth-plan-json=*|--deploy-fourth-container-zstd=*|--deploy-fourth-start=*|--deploy-fourth-expect-accept=*|--deploy-fourth-expect-text=*|--deploy-fourth-container-log-receipt=*|--deploy-ping-port=*|--deploy-ping-payload=*|--deploy-ping-expect=*|--deploy-ping-all=*|--deploy-ping-after-fault=*|--deploy-skip-probe=*|--deploy-report-application=*|--deploy-report-version-id=*|--deploy-report-version-min=*|--deploy-report-attempts=*|--deploy-report-min-healthy=*|--deploy-report-max-healthy-min=*|--deploy-report-final-healthy-min=*|--deploy-report-final-healthy-max=*|--deploy-report-min-target=*|--deploy-report-max-target-min=*|--deploy-report-final-target-max=*|--deploy-report-min-deployed=*|--deploy-report-max-deployed-min=*|--deploy-report-final-deployed-max=*|--deploy-report-min-shard-groups=*|--deploy-report-max-shard-groups-min=*|--deploy-report-final-shard-groups-max=*|--deploy-report-max-crashes-max=*|--deploy-report-runtime-cores-min=*|--deploy-report-runtime-memory-min-mb=*|--deploy-report-runtime-storage-min-mb=*|--deploy-report-runtime-cores-max-min=*|--deploy-report-runtime-memory-max-min-mb=*|--deploy-report-runtime-storage-max-min-mb=*|--deploy-report-require-scaler=*|--deploy-report-require-scaler-value-min=*|--deploy-report-traffic-burst=*|--deploy-report-success-hold-ms=*|--deploy-report-floor-min-runtime-ms=*|--deploy-report-poll-interval-ms=*|--deploy-mesh-mode=*|--deploy-mesh-require-all=*)
+      --runner-mode=*|--manifest-path=*|--machines=*|--brains=*|--test-machine-logical-cores=*|--test-machine-memory-mb=*|--test-machine-storage-mb=*|--duration=*|--brain-bootstrap-family=*|--inter-container-mtu=*|--enable-fake-ipv4-boundary=*|--mothership-bin=*|--mothership-autoscale-interval-seconds=*|--mothership-update-prodigy-input=*|--mothership-update-start=*|--expect-os-update-recovery=*|--expect-os-update-reboots=*|--test-os-release-id=*|--test-os-release-version-id=*|--test-os-update-cadence-ms=*|--test-os-update-command-reboot-deadline-ms=*|--master-index=*|--fault-mode=*|--fault-targets=*|--fault-start=*|--fault-start-on-ready=*|--fault-duration=*|--fault-cycles=*|--fault-down=*|--fault-up=*|--post-fault-window=*|--fault-master-change-budget-ms=*|--update-master-change-budget-ms=*|--update-order-budget-ms=*|--expect-master-available=*|--expect-master-change=*|--expect-master-change-during-fault=*|--expect-peer-recovery=*|--expect-full-brain-registration=*|--deploy-plan-json=*|--deploy-container-zstd=*|--deploy-expect-accept=*|--deploy-expect-text=*|--deploy-second-plan-json=*|--deploy-second-container-zstd=*|--deploy-second-start=*|--deploy-second-expect-accept=*|--deploy-second-expect-text=*|--deploy-second-container-log-receipt=*|--deploy-third-plan-json=*|--deploy-third-container-zstd=*|--deploy-third-start=*|--deploy-third-expect-accept=*|--deploy-third-expect-text=*|--deploy-fourth-plan-json=*|--deploy-fourth-container-zstd=*|--deploy-fourth-start=*|--deploy-fourth-expect-accept=*|--deploy-fourth-expect-text=*|--deploy-fourth-container-log-receipt=*|--deploy-ping-port=*|--deploy-ping-payload=*|--deploy-ping-expect=*|--deploy-ping-all=*|--deploy-ping-after-fault=*|--deploy-skip-probe=*|--deploy-public-endpoint=*|--deploy-report-application=*|--deploy-report-version-id=*|--deploy-report-version-min=*|--deploy-report-attempts=*|--deploy-report-min-healthy=*|--deploy-report-max-healthy-min=*|--deploy-report-final-healthy-min=*|--deploy-report-final-healthy-max=*|--deploy-report-min-target=*|--deploy-report-max-target-min=*|--deploy-report-final-target-max=*|--deploy-report-min-deployed=*|--deploy-report-max-deployed-min=*|--deploy-report-final-deployed-max=*|--deploy-report-min-shard-groups=*|--deploy-report-max-shard-groups-min=*|--deploy-report-final-shard-groups-max=*|--deploy-report-max-crashes-max=*|--deploy-report-runtime-cores-min=*|--deploy-report-runtime-memory-min-mb=*|--deploy-report-runtime-storage-min-mb=*|--deploy-report-runtime-cores-max-min=*|--deploy-report-runtime-memory-max-min-mb=*|--deploy-report-runtime-storage-max-min-mb=*|--deploy-report-require-scaler=*|--deploy-report-require-scaler-value-min=*|--deploy-report-traffic-burst=*|--deploy-report-success-hold-ms=*|--deploy-report-floor-min-runtime-ms=*|--deploy-report-poll-interval-ms=*|--deploy-mesh-mode=*|--deploy-mesh-require-all=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
@@ -252,7 +256,7 @@ fi
 [[ "${runner_mode}" == oneshot || "${runner_mode}" == persistent ]] || fail "runner mode must be oneshot or persistent"
 [[ "${brain_bootstrap_family}" =~ ^(ipv4|private6|public6|multihome6)$ ]] || fail "brain bootstrap family is invalid"
 [[ "${fault_mode}" =~ ^(link|crash|flap)$ ]] || fail "fault mode is invalid"
-for value in "${two_cluster_coexistence}" "${enable_fake_ipv4_boundary}" "${update_continuity_probe}" "${fault_start_on_ready}" "${expect_full_brain_registration}" "${deploy_expect_accept}" "${deploy_second_expect_accept}" "${deploy_third_expect_accept}" "${deploy_fourth_expect_accept}" "${deploy_ping_all}" "${deploy_ping_after_fault}" "${deploy_skip_probe}" "${deploy_report_version_min}" "${deploy_mesh_require_all}" "${expect_os_update_recovery}"
+for value in "${two_cluster_coexistence}" "${enable_fake_ipv4_boundary}" "${update_continuity_probe}" "${fault_start_on_ready}" "${expect_full_brain_registration}" "${deploy_expect_accept}" "${deploy_second_expect_accept}" "${deploy_third_expect_accept}" "${deploy_fourth_expect_accept}" "${deploy_ping_all}" "${deploy_ping_after_fault}" "${deploy_skip_probe}" "${deploy_public_endpoint}" "${deploy_report_version_min}" "${deploy_mesh_require_all}" "${expect_os_update_recovery}"
 do
    boolean "${value}" || fail "boolean option is invalid: ${value}"
 done
@@ -312,6 +316,32 @@ then
       fail "upgrade qualification requires an enabled deployment probe on at least three machines"
    [[ "${enable_fake_ipv4_boundary}" == 1 ]] ||
       fail "upgrade qualification probes a balancer-served public endpoint and requires the fake IPv4 boundary"
+fi
+harness_public_prefix_placeholder=__HARNESS_PUBLIC_ROUTABLE_PREFIX_UUID__
+deploy_plan_files=()
+for plan in "${deploy_plan_json}" "${deploy_second_plan_json}" "${deploy_third_plan_json}" "${deploy_fourth_plan_json}"
+do
+   [[ -z "${plan}" ]] || deploy_plan_files+=("${plan}")
+done
+if [[ "${deploy_public_endpoint}" == 1 ]]
+then
+   [[ -z "${upgrade_qualification_case}" ]] || fail "upgrade qualification owns its public endpoint"
+   [[ "${enable_fake_ipv4_boundary}" == 1 ]] ||
+      fail "a public deployment endpoint is served through the fake IPv4 boundary and requires it"
+   [[ -n "${deploy_plan_json}" ]] && rg -qF "${harness_public_prefix_placeholder}" "${deploy_plan_json}" ||
+      fail "a public deployment endpoint requires the primary plan to declare a wormhole on ${harness_public_prefix_placeholder}"
+else
+   for plan in "${deploy_plan_files[@]}"
+   do
+      ! rg -qF "${harness_public_prefix_placeholder}" "${plan}" ||
+         fail "plan ${plan} declares the harness public endpoint without --deploy-public-endpoint=1"
+   done
+fi
+# Applications run in their own network namespaces, which the machine
+# addresses do not reach, so every application probe crosses a wormhole.
+if [[ "${deploy_ping_port}" -gt 0 && "${deploy_skip_probe}" == 0 && "${deploy_public_endpoint}" == 0 && -z "${upgrade_qualification_case}" ]]
+then
+   fail "application probes require --deploy-public-endpoint=1 or --deploy-skip-probe=1"
 fi
 if [[ "${update_continuity_probe}" == 1 ]]
 then
@@ -962,14 +992,53 @@ upgrade_ingress_machine_uuid()
    ' "$1"
 }
 
-if [[ -n "${upgrade_qualification_case}" ]]
+# A generic public endpoint prefers the same lowest-rack worker. A cluster of
+# brains alone serves it from its lowest-rack machine.
+public_ingress_machine_uuid()
+{
+   upgrade_ingress_machine_uuid "$1" && return 0
+   awk '
+      /^[[:space:]]*identity uuid=/ {
+         if (match($0, /uuid=(0x[0-9a-fA-F]+)/, id) && match($0, /rackUUID=([0-9]+)/, rack) &&
+             (best == "" || rack[1] + 0 < bestRack)) { best = id[1]; bestRack = rack[1] + 0 }
+      }
+      END { if (best == "") exit 1; print best }
+   ' "$1"
+}
+
+machine_index_for_uuid()
+{
+   awk -v want="$2" '
+      /^[[:space:]]*Machine:/ {
+         machine = 0
+         if (match($0, /10[.]0[.]0[.]([0-9]+)/, value)) machine = value[1] - 9
+      }
+      /^[[:space:]]*identity uuid=/ && match($0, /uuid=(0x[0-9a-fA-F]+)/, id) && id[1] == want && machine > 0 {
+         print machine; found = 1; exit
+      }
+      END { if (!found) exit 1 }
+   ' "$1"
+}
+
+public_ingress_index=
+if [[ -n "${upgrade_qualification_case}" || "${deploy_public_endpoint}" == 1 ]]
 then
-   cluster_report "${tmpdir}/upgrade-ingress-report.log" || fail "cluster report unavailable for qualification ingress selection"
-   upgrade_ingress_uuid="$(upgrade_ingress_machine_uuid "${tmpdir}/upgrade-ingress-report.log")" ||
-      fail "qualification cluster has no worker to serve the public endpoint"
+   cluster_report "${tmpdir}/upgrade-ingress-report.log" || fail "cluster report unavailable for public endpoint ingress selection"
+   if [[ -n "${upgrade_qualification_case}" ]]
+   then
+      upgrade_ingress_uuid="$(upgrade_ingress_machine_uuid "${tmpdir}/upgrade-ingress-report.log")" ||
+         fail "qualification cluster has no worker to serve the public endpoint"
+      public_endpoint_name=upgrade-qualification-ipv4
+   else
+      upgrade_ingress_uuid="$(public_ingress_machine_uuid "${tmpdir}/upgrade-ingress-report.log")" ||
+         fail "cluster has no machine to serve the public endpoint"
+      public_endpoint_name=harness-public-ipv4
+   fi
+   public_ingress_index="$(machine_index_for_uuid "${tmpdir}/upgrade-ingress-report.log" "${upgrade_ingress_uuid}")" ||
+      fail "public endpoint ingress machine ${upgrade_ingress_uuid} has no machine index"
    routable_log="${tmpdir}/upgrade-routable-subnet.log"
    mothership_locked_retry "${routable_log}" "${mothership_bin}" registerRoutableSubnet "${cluster_name}" \
-      "{\"name\":\"upgrade-qualification-ipv4\",\"kind\":\"BGP\",\"prefix\":\"198.18.0.1/32\",\"usage\":\"wormholes\",\"ingressScope\":\"singleMachine\",\"machineUUID\":\"${upgrade_ingress_uuid}\"}" ||
+      "{\"name\":\"${public_endpoint_name}\",\"kind\":\"BGP\",\"prefix\":\"198.18.0.1/32\",\"usage\":\"wormholes\",\"ingressScope\":\"singleMachine\",\"machineUUID\":\"${upgrade_ingress_uuid}\"}" ||
       { sed -n '1,120p' "${routable_log}" >&2; fail "Mothership could not register the qualification wormhole prefix"; }
    upgrade_routable_uuid="$(rg -m1 -o '\buuid=0x[0-9a-fA-F]+' "${routable_log}" | sed 's/uuid=//')"
    upgrade_public_address="$(rg -m1 -o '\bprefix=[0-9.]+/32' "${routable_log}" | sed 's/prefix=//; s#/32##')"
@@ -981,12 +1050,24 @@ then
    mothership_locked_retry "${ingress_log}" "${mothership_bin}" configureTestClusterPublicIngressSource "${cluster_name}" \
       --keep --bind "${upgrade_public_address}/32" ||
       { sed -n '1,120p' "${ingress_log}" >&2; fail "Mothership could not route the qualification endpoint to its ingress machine"; }
-   rg -q '__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__' "${deploy_plan_json}" ||
-      fail "upgrade qualification plan must serve its endpoint through the qualification wormhole prefix"
-   sed "s/__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__/${upgrade_routable_uuid}/g" "${deploy_plan_json}" \
-      >"${tmpdir}/upgrade-qualification-plan.json"
-   deploy_plan_json="${tmpdir}/upgrade-qualification-plan.json"
-   echo "UPGRADE_QUALIFICATION endpoint=${upgrade_public_address} routablePrefix=${upgrade_routable_uuid}"
+   if [[ -n "${upgrade_qualification_case}" ]]
+   then
+      rg -q '__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__' "${deploy_plan_json}" ||
+         fail "upgrade qualification plan must serve its endpoint through the qualification wormhole prefix"
+      sed "s/__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__/${upgrade_routable_uuid}/g" "${deploy_plan_json}" \
+         >"${tmpdir}/upgrade-qualification-plan.json"
+      deploy_plan_json="${tmpdir}/upgrade-qualification-plan.json"
+      echo "UPGRADE_QUALIFICATION endpoint=${upgrade_public_address} routablePrefix=${upgrade_routable_uuid}"
+   else
+      for plan_variable in deploy_plan_json deploy_second_plan_json deploy_third_plan_json deploy_fourth_plan_json
+      do
+         plan="${!plan_variable}"
+         [[ -n "${plan}" ]] && rg -qF "${harness_public_prefix_placeholder}" "${plan}" || continue
+         sed "s/${harness_public_prefix_placeholder}/${upgrade_routable_uuid}/g" "${plan}" >"${tmpdir}/${plan_variable}.public.json"
+         printf -v "${plan_variable}" '%s' "${tmpdir}/${plan_variable}.public.json"
+      done
+      echo "DEPLOY_PUBLIC_ENDPOINT endpoint=${upgrade_public_address} routablePrefix=${upgrade_routable_uuid} ingressMachine=${public_ingress_index}"
+   fi
 fi
 
 if [[ -n "${deploy_plan_json}" || -n "${deploy_container_zstd}" ]]
@@ -1015,17 +1096,10 @@ probe_once()
 {
    local require_all="$1"
    local successes=0
-   local index address
-   local -a addresses=()
-   if [[ -n "${upgrade_public_address}" ]]
-   then
-      addresses=("${upgrade_public_address}")
-   else
-      for index in $(seq 1 "${machines}")
-      do
-         addresses+=("10.0.0.$((9 + index))")
-      done
-   fi
+   local address
+   # The Mothership-registered public endpoint is the only address that
+   # reaches an application; argument validation guarantees it exists.
+   local -a addresses=("${upgrade_public_address}")
    for address in "${addresses[@]}"
    do
       if timeout 3s "${mothership_bin}" probeTestCluster "${cluster_name}" "${address}" "${deploy_ping_port}" "${deploy_ping_payload}" "${deploy_ping_expect}" 1500 0 >/dev/null 2>&1
@@ -1516,23 +1590,13 @@ then
    [[ $((update_after - update_before)) -le "${update_order_budget_ms}" || "${update_order_budget_ms}" -eq 0 ]] || fail "updateProdigy exceeded its completion budget"
 fi
 
-emit_spin_snapshot()
+# Placement comes from the cluster report. Neuron's spin log lines exist only
+# in debug-logging builds, so they cannot prove placement.
+emit_placement_snapshot()
 {
-   local pairs=
-   local index
-   for index in $(seq 1 "${machines}")
-   do
-      local log_path
-      log_path="$(jq -r --argjson index "${index}" '.nodes[] | select(.index == $index) | .stdoutLog' "${provider_manifest}")"
-      local count=0
-      if [[ -r "${log_path}" ]]
-      then
-         count="$(rg -c -F 'neuron spinContainer deploymentID=' "${log_path}" 2>/dev/null || true)"
-      fi
-      [[ -z "${pairs}" ]] || pairs+=,
-      pairs+="${index}:${count:-0}"
-   done
-   echo "DEPLOY_SPIN_SNAPSHOT hosts=${machines} counts=${pairs}"
+   local phase="$1" report="$2" placed
+   placed="$(deployed_indices_from_report "${report}" | paste -sd, -)"
+   echo "DEPLOY_PLACEMENT_SNAPSHOT phase=${phase} machines=${placed:-none}"
 }
 
 resolve_fault_targets()
@@ -1571,6 +1635,15 @@ resolve_fault_targets()
          [[ -n "${deployed}" ]] || return 1
          echo "${deployed}"
          ;;
+      deployed-one)
+         # One machine that hosts the deployment and does not serve the public
+         # endpoint, so a permanent crash leaves a brain quorum and a reachable
+         # application.
+         local one
+         one="$(deployed_indices_from_report "${report}" | awk -v ingress="${public_ingress_index}" '$1 != ingress { print; exit }')"
+         [[ -n "${one}" ]] || return 1
+         echo "${one}"
+         ;;
       *)
          [[ "${specification}" =~ ^[0-9]+(,[0-9]+)*$ ]] || return 1
          local index
@@ -1602,7 +1675,7 @@ then
    cluster_report "${fault_report}" || fail "could not report cluster before fault"
    fault_baseline_master="$(master_index_from_report "${fault_report}")"
    resolved_fault_targets="$(resolve_fault_targets "${fault_targets}")" || fail "could not resolve fault targets: ${fault_targets}"
-   emit_spin_snapshot
+   emit_placement_snapshot baseline "${fault_report}"
    echo "FAULT_BASELINE index=${fault_baseline_master}"
    echo "FAULT_PLAN mode=${fault_mode} targets=${resolved_fault_targets} duration=${fault_duration}s"
    duration_ms=$((fault_duration * 1000))
@@ -1695,6 +1768,11 @@ then
    then
       probe_until_ready "${deploy_ping_all}" || fail "post-fault deployment probe did not recover"
       echo "POST_FAULT_DEPLOY_PING success port=${deploy_ping_port}"
+   fi
+   post_fault_report="${tmpdir}/fault-placement.log"
+   if cluster_report "${post_fault_report}"
+   then
+      emit_placement_snapshot final "${post_fault_report}"
    fi
 fi
 

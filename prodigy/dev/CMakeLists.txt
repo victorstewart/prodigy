@@ -1824,6 +1824,13 @@ if (PROJECT_ENABLE_TESTS)
    set_tests_properties(prodigy_dev_serial_upgrade_runtime_qualification_unit PROPERTIES TIMEOUT 30)
 
    add_test(
+      NAME prodigy_dev_public_endpoint_unit
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_public_endpoint_unit.sh
+              ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_netns_harness.sh
+   )
+   set_tests_properties(prodigy_dev_public_endpoint_unit PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+
+   add_test(
       NAME prodigy_dev_placement_runtime_qualification_unit
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_placement_runtime_qualification_unit.sh
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_placement_runtime_qualification.sh
@@ -2385,6 +2392,10 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(
       NAME prodigy_stateful_role_prefix_contract
       COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_stateful_role_prefix_contract.cmake
+   )
+   add_test(
+      NAME prodigy_application_network_contract
+      COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_application_network_contract.cmake
    )
    add_test(
       NAME prodigy_test_cluster_launcher_syntax

@@ -212,3 +212,21 @@ prodigy_dev_resolve_managed_test_workspace()
    prodigy_dev_managed_test_workspace_valid "${workspace}" || return 1
    printf '%s\n' "${workspace}"
 }
+
+# Usage: prodigy_dev_public_endpoint_wormholes_json <port>
+# Applications run in their own network namespaces, and admission rejects
+# useHostNetworkNamespace, so a harness probe reaches a stateless application
+# only through a wormhole. Put this "wormholes" member in the plan and pass
+# PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS to the netns harness: it registers
+# the prefix with Mothership, substitutes its UUID and probes that address.
+# Stateful plans cannot declare wormholes; their cases rely on reports alone.
+PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS=(--enable-fake-ipv4-boundary=1 --deploy-public-endpoint=1)
+prodigy_dev_public_endpoint_wormholes_json()
+{
+   printf '  "wormholes": [{\n'
+   printf '    "name": "harness-probe",\n'
+   printf '    "source": "registeredRoutablePrefix",\n'
+   printf '    "routablePrefixUUID": "__HARNESS_PUBLIC_ROUTABLE_PREFIX_UUID__",\n'
+   printf '    "externalPort": %s,\n    "containerPort": %s,\n' "$1" "$1"
+   printf '    "layer4": "TCP",\n    "isQuic": false\n  }],\n'
+}

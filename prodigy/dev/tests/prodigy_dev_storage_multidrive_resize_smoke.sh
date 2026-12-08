@@ -8,9 +8,7 @@ test_mode="${4:-resize}"
 storage_devices="${5:-2}"
 upgrade_bundle="${6:-}"
 case "${test_mode}" in
-   resize) host_network=true ;;
-   mount-only) host_network=false ;;
-   legacy-handoff|legacy-recovery|legacy-recovery-zero|initial-health-zero|provider-handoff|bootstrap-supersession|follower-retained) host_network=false ;;
+   resize|mount-only|legacy-handoff|legacy-recovery|legacy-recovery-zero|initial-health-zero|provider-handoff|bootstrap-supersession|follower-retained) ;;
    *) echo "error: expected resize, mount-only, legacy-handoff, legacy-recovery, legacy-recovery-zero, initial-health-zero, provider-handoff, bootstrap-supersession or follower-retained mode" >&2; exit 2 ;;
 esac
 is_handoff=0
@@ -358,10 +356,10 @@ then
    is_stateful=true
    handoff_id="$(tr -d '-' < /proc/sys/kernel/random/uuid)"
 fi
-if [[ "${test_mode}" == follower-retained ]]
+if [[ "${test_mode}" == follower-retained || "${test_mode}" == resize ]]
 then
    # The registered test-only routable prefix is the sole ingress endpoint for
-   # the retained-follower traffic observation; containers remain non-host-net.
+   # the retained-follower and resize traffic; containers remain non-host-net.
    fake_ipv4_boundary=true
 fi
 
@@ -543,6 +541,57 @@ EOF
    fi
 fi
 
+# Resize traffic drives the storage scaler. The application runs in its own
+# network namespace, so the traffic enters through a registered wormhole on the
+# single machine, the same path the netns harness uses for its public endpoint.
+resize_wormholes_json=""
+resize_traffic_address=""
+if [[ "${test_mode}" == resize ]]
+then
+   resize_report_log="${tmpdir}/resize-ingress-report.log"
+   resize_machine_uuid=""
+   for _ in $(seq 1 120)
+   do
+      if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
+         timeout 8s "${MOTHERSHIP_BIN}" clusterReport "${cluster_name}" >"${resize_report_log}" 2>&1
+      then
+         resize_machine_uuid="$(rg -o '^[[:space:]]*identity uuid=(0x[0-9a-fA-F]+)' -r '$1' "${resize_report_log}" || true)"
+         [[ ! "${resize_machine_uuid}" =~ ^0x[0-9a-fA-F]{1,32}$ ]] || break
+      fi
+      sleep 0.5
+   done
+   [[ "${resize_machine_uuid}" =~ ^0x[0-9a-fA-F]{1,32}$ ]] || {
+      archive_workspace=1
+      echo "FAIL: resize cluster report named no single machine for its traffic ingress" >&2
+      exit 1
+   }
+   resize_register_log="${tmpdir}/resize-wormhole-register.log"
+   if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
+      "${MOTHERSHIP_BIN}" registerRoutableSubnet "${cluster_name}" \
+      "{\"name\":\"resize-traffic\",\"kind\":\"BGP\",\"prefix\":\"198.18.0.1/32\",\"usage\":\"wormholes\",\"ingressScope\":\"singleMachine\",\"machineUUID\":\"${resize_machine_uuid}\"}" \
+      >"${resize_register_log}" 2>&1
+   then
+      archive_workspace=1
+      echo "FAIL: resize traffic wormhole prefix registration failed" >&2
+      sed -n '1,160p' "${resize_register_log}" >&2 || true
+      exit 1
+   fi
+   resize_prefix_uuid="$(rg -m1 -o '\buuid=0x[0-9a-fA-F]+' "${resize_register_log}" | sed 's/uuid=//')"
+   resize_traffic_address="$(rg -m1 -o '\bprefix=[0-9.]+/32' "${resize_register_log}" | sed 's/prefix=//; s#/32##')"
+   resize_ingress_log="${tmpdir}/resize-public-ingress.log"
+   if [[ ! "${resize_prefix_uuid}" =~ ^0x[0-9a-fA-F]+$ || "${resize_traffic_address}" != 198.18.0.1 ]] ||
+      ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
+         "${MOTHERSHIP_BIN}" configureTestClusterPublicIngressSource "${cluster_name}" --keep --bind "${resize_traffic_address}/32" \
+         >"${resize_ingress_log}" 2>&1
+   then
+      archive_workspace=1
+      echo "FAIL: resize traffic wormhole was not routed to its ingress machine" >&2
+      sed -n '1,160p' "${resize_register_log}" "${resize_ingress_log}" >&2 || true
+      exit 1
+   fi
+   resize_wormholes_json="$(prodigy_dev_public_endpoint_wormholes_json 19090 | sed "s/__HARNESS_PUBLIC_ROUTABLE_PREFIX_UUID__/${resize_prefix_uuid}/")"
+fi
+
 artifact_project_dir="${tmpdir}/storage-artifact"
 discombobulator_file="${artifact_project_dir}/PingPongStorage.DiscombobuFile"
 container_blob="${tmpdir}/storage.container.zst"
@@ -603,7 +652,7 @@ cat > "${plan_json}" <<EOF
     "applicationID": ${application_id},
     "requiredCredentialNames": []
   },
-  "useHostNetworkNamespace": ${host_network},
+  "useHostNetworkNamespace": false,
   "minimumSubscriberCapacity": 1024,
   "isStateful": ${is_stateful},
   "stateful": {
@@ -631,6 +680,7 @@ cat > "${plan_json}" <<EOF
       "direction": "upscale"
     }
   ],
+${resize_wormholes_json}
   "moveConstructively": true,
   "requiresDatacenterUniqueTag": false
 }
@@ -1732,7 +1782,7 @@ fi
 
 traffic_payload="$(printf 'ping\n%.0s' {1..80})"
 if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-   "${MOTHERSHIP_BIN}" probeTestCluster "${cluster_name}" 10.0.0.10 19090 "${traffic_payload}" pong 10000 0 \
+   "${MOTHERSHIP_BIN}" probeTestCluster "${cluster_name}" "${resize_traffic_address}" 19090 "${traffic_payload}" pong 10000 0 \
    >"${traffic_log}" 2>&1
 then
    archive_workspace=1

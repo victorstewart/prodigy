@@ -119,7 +119,7 @@ build_case_artifacts_once()
     "sTilHealthcheck": 3,
     "sTilKillable": 30
   },
-  "useHostNetworkNamespace": true,
+  "useHostNetworkNamespace": false,
   "apiCredentials": {
     "applicationID": ${application_id},
     "requiredCredentialNames": []
@@ -157,19 +157,20 @@ EOF
     "sTilHealthcheck": 3,
     "sTilKillable": 30
   },
-  "useHostNetworkNamespace": true,
+  "useHostNetworkNamespace": false,
   "apiCredentials": {
     "applicationID": ${application_id},
     "requiredCredentialNames": []
   },
   "minimumSubscriberCapacity": 1024,
-	  "isStateful": false,
-	  "stateless": {
-	    "nBase": 1,
-	    "maxPerRackRatio": 1.0,
-	    "maxPerMachineRatio": 1.0,
-	    "moveableDuringCompaction": true
-	  },
+  "isStateful": false,
+  "stateless": {
+    "nBase": 2,
+    "maxPerRackRatio": 1.0,
+    "maxPerMachineRatio": 0.5,
+    "moveableDuringCompaction": true
+  },
+$(prodigy_dev_public_endpoint_wormholes_json "${ping_port}")
   "moveConstructively": true,
   "requiresDatacenterUniqueTag": false
 }
@@ -216,156 +217,60 @@ build_case_artifacts()
    return 1
 }
 
-extract_preserved_tmpdir()
+placement_for_phase()
 {
-   local case_log="$1"
-   local preserved=""
-   preserved="$(rg -m1 '^DEBUG: preserved tmpdir ' "${case_log}" | sed -E 's/^DEBUG: preserved tmpdir //')"
-   echo "${preserved}"
+   local case_log="$1" phase="$2"
+   rg -m1 "^DEPLOY_PLACEMENT_SNAPSHOT phase=${phase} machines=" "${case_log}" | sed -E 's/^.* machines=//'
 }
 
-extract_fault_target_index()
-{
-   local case_log="$1"
-   local targets=""
-   targets="$(rg -m1 '^FAULT_APPLIED mode=crash targets=' "${case_log}" | sed -E 's/^.*targets=([^ ]+).*$/\1/')"
-   if [[ -z "${targets}" ]]
-   then
-      echo ""
-      return 0
-   fi
-
-   echo "${targets%%,*}"
-}
-
-count_spin_lines_for_brain()
-{
-   local preserved_tmpdir="$1"
-   local idx="$2"
-   local total=0
-
-   for log_path in "${preserved_tmpdir}/logs/brain${idx}.start"*.stdout.log
-   do
-      if [[ ! -f "${log_path}" ]]
-      then
-         continue
-      fi
-
-      local count=0
-      count="$(rg -c --fixed-strings "neuron spinContainer deploymentID=" "${log_path}" 2>/dev/null || true)"
-      if [[ -z "${count}" ]]
-      then
-         count=0
-      fi
-      total=$((total + count))
-   done
-
-   echo "${total}"
-}
-
-snapshot_counts_line()
-{
-   local case_log="$1"
-   local line=""
-   line="$(rg -m1 '^DEPLOY_SPIN_SNAPSHOT hosts=' "${case_log}" || true)"
-   echo "${line}"
-}
-
-baseline_count_for_index()
-{
-   local snapshot_line="$1"
-   local idx="$2"
-
-   local counts_csv="${snapshot_line##*counts=}"
-   local value=0
-   IFS=',' read -r -a pairs <<< "${counts_csv}"
-   for pair in "${pairs[@]}"
-   do
-      local pair_idx="${pair%%:*}"
-      local pair_value="${pair##*:}"
-      if [[ "${pair_idx}" == "${idx}" ]]
-      then
-         value="${pair_value}"
-         break
-      fi
-   done
-
-   if [[ ! "${value}" =~ ^[0-9]+$ ]]
-   then
-      value=0
-   fi
-
-   echo "${value}"
-}
-
+# The harness crashes one deployed machine that does not serve the public
+# endpoint and reports placement from the cluster report before the fault and
+# after the post-fault window.
 verify_case_migration()
 {
    local case_name="$1"
    local case_kind="$2"
    local case_log="$3"
-   local preserved_tmpdir="$4"
 
-   local snapshot_line=""
-   snapshot_line="$(snapshot_counts_line "${case_log}")"
-   if [[ -z "${snapshot_line}" ]]
+   local target_idx baseline final
+   target_idx="$(rg -m1 '^FAULT_APPLIED mode=crash targets=' "${case_log}" | sed -E 's/^.*targets=([^ ]+).*$/\1/')"
+   baseline="$(placement_for_phase "${case_log}" baseline)"
+   final="$(placement_for_phase "${case_log}" final)"
+   if [[ ! "${target_idx}" =~ ^[1-3]$ || -z "${baseline}" || -z "${final}" ]]
    then
-      echo "CASE_FAIL ${case_name}: missing DEPLOY_SPIN_SNAPSHOT output"
+      echo "CASE_FAIL ${case_name}: missing fault target or placement snapshots (target=${target_idx} baseline=${baseline} final=${final})"
+      return 1
+   fi
+   if [[ ",${baseline}," != *",${target_idx},"* ]]
+   then
+      echo "CASE_FAIL ${case_name}: fault target ${target_idx} was not hosting the deployment (baseline=${baseline})"
       return 1
    fi
 
-   local target_idx=""
-   target_idx="$(extract_fault_target_index "${case_log}")"
-   if [[ -z "${target_idx}" || ! "${target_idx}" =~ ^[1-3]$ ]]
+   if [[ "${case_kind}" == "stateful" ]]
    then
-      echo "CASE_FAIL ${case_name}: unable to resolve fault target index from harness output"
-      return 1
+      # Stateful replicas already occupy every host of the fixed three-brain
+      # topology, so host loss is checked for continuity through the report.
+      echo "MIGRATION_ASSERT_PASS ${case_name} target=${target_idx} baseline=${baseline} final=${final} continuity_only=1"
+      return 0
    fi
 
-   local target_baseline=0
-   target_baseline="$(baseline_count_for_index "${snapshot_line}" "${target_idx}")"
-   if [[ "${target_baseline}" -le 0 ]]
-   then
-      echo "CASE_FAIL ${case_name}: fault target ${target_idx} was not hosting a deployed container at snapshot time"
-      return 1
-   fi
-
-   local rescheduled=0
-   local counts_debug=""
-   for idx in 1 2 3
+   local idx rescheduled=0
+   IFS=, read -r -a final_machines <<< "${final}"
+   for idx in "${final_machines[@]}"
    do
-      local baseline_count=0
-      local final_count=0
-      baseline_count="$(baseline_count_for_index "${snapshot_line}" "${idx}")"
-      final_count="$(count_spin_lines_for_brain "${preserved_tmpdir}" "${idx}")"
-
-      if [[ -n "${counts_debug}" ]]
-      then
-         counts_debug="${counts_debug},${idx}:${baseline_count}->${final_count}"
-      else
-         counts_debug="${idx}:${baseline_count}->${final_count}"
-      fi
-
-      if [[ "${idx}" != "${target_idx}" && "${final_count}" -gt "${baseline_count}" ]]
+      if [[ "${idx}" != "${target_idx}" && ",${baseline}," != *",${idx},"* ]]
       then
          rescheduled=1
       fi
    done
-
    if [[ "${rescheduled}" -ne 1 ]]
    then
-      if [[ "${case_kind}" == "stateful" ]]
-      then
-         # In the fixed 3-brain dev topology stateful replicas already occupy each host,
-         # so host-loss validation focuses on continuity instead of additional spin count.
-         echo "MIGRATION_ASSERT_PASS ${case_name} target=${target_idx} counts=${counts_debug} continuity_only=1"
-         return 0
-      fi
-
-      echo "CASE_FAIL ${case_name}: did not observe a post-fault spinContainer increase on non-fault hosts (target=${target_idx}, counts=${counts_debug})"
+      echo "CASE_FAIL ${case_name}: no machine outside the baseline took a replacement (target=${target_idx} baseline=${baseline} final=${final})"
       return 1
    fi
 
-   echo "MIGRATION_ASSERT_PASS ${case_name} target=${target_idx} counts=${counts_debug}"
+   echo "MIGRATION_ASSERT_PASS ${case_name} target=${target_idx} baseline=${baseline} final=${final}"
    return 0
 }
 
@@ -376,7 +281,6 @@ run_case()
    local duration_s="$3"
    local post_fault_window_s="$4"
    local min_target="$5"
-   local ping_after_fault="${6:-1}"
 
    total_cases=$((total_cases + 1))
    echo "=== MIGRATION_CASE ${case_name} (${case_kind}) ==="
@@ -388,15 +292,27 @@ run_case()
       return
    fi
 
+   local -a probe_args=(--deploy-skip-probe=1)
+   if [[ "${case_kind}" == "stateless" ]]
+   then
+      probe_args=(
+         "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}"
+         --deploy-ping-port="${ping_port}"
+         --deploy-ping-payload=ping
+         --deploy-ping-expect=pong
+         --deploy-ping-after-fault=1
+      )
+   fi
+
    local case_log="${tmpdir}/${case_name}.harness.log"
    set +e
-   PRODIGY_DEV_KEEP_TMP=1 "${HARNESS}" \
+   "${HARNESS}" \
       "${PRODIGY_BIN}" \
       --brains=3 \
       --duration="${duration_s}" \
       --mothership-bin="${MOTHERSHIP_BIN}" \
       --fault-mode=crash \
-      --fault-targets=deployed \
+      --fault-targets=deployed-one \
       --fault-start=2 \
       --fault-duration=0 \
       --post-fault-window="${post_fault_window_s}" \
@@ -405,10 +321,7 @@ run_case()
       --deploy-report-application="${application_name}" \
       --deploy-report-min-healthy=1 \
       --deploy-report-max-target-min="${min_target}" \
-      --deploy-ping-port="${ping_port}" \
-      --deploy-ping-payload="ping" \
-      --deploy-ping-expect="pong" \
-      --deploy-ping-after-fault="${ping_after_fault}" \
+      "${probe_args[@]}" \
       >"${case_log}" 2>&1
    local rc=$?
    set -e
@@ -421,17 +334,7 @@ run_case()
       return
    fi
 
-   local preserved_tmpdir=""
-   preserved_tmpdir="$(extract_preserved_tmpdir "${case_log}")"
-   if [[ -z "${preserved_tmpdir}" || ! -d "${preserved_tmpdir}" ]]
-   then
-      echo "CASE_FAIL ${case_name}: missing preserved harness tmpdir"
-      sed -n '1,220p' "${case_log}" || true
-      failed_cases=$((failed_cases + 1))
-      return
-   fi
-
-   if ! verify_case_migration "${case_name}" "${case_kind}" "${case_log}" "${preserved_tmpdir}"
+   if ! verify_case_migration "${case_name}" "${case_kind}" "${case_log}"
    then
       sed -n '1,240p' "${case_log}" || true
       failed_cases=$((failed_cases + 1))
@@ -443,8 +346,8 @@ run_case()
 
 # Crash + missing-host recovery requires waiting through reboot escalation
 # before decommission-driven rescheduling can occur.
-run_case "stateless_host_missing_replaces_container" "stateless" 95 40 1
-run_case "stateful_host_missing_replaces_container" "stateful" 105 40 3 0
+run_case "stateless_host_missing_replaces_container" "stateless" 95 40 2
+run_case "stateful_host_missing_replaces_container" "stateful" 105 40 3
 
 echo "MIGRATION_RUNTIME_SUMMARY total=${total_cases} failed=${failed_cases}"
 

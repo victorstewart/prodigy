@@ -8,6 +8,7 @@ mode="${4:-standard}"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(cd "${script_dir}/../../.." && pwd -P)"
 launcher="${script_dir}/prodigy_dev_test_cluster.sh"
+source "${script_dir}/prodigy_dev_discombobulator_artifact_helpers.sh"
 
 if [[ ! -x "${prodigy_bin}" || ! -x "${mothership_bin}" || ! -r "${container_artifact}" ]]
 then
@@ -20,14 +21,12 @@ case "${mode}" in
       storage_mb=64
       read_only_root=false
       run_as_id=0
-      host_network=true
       skip_probe=0
       ;;
    runtime-isolation)
       storage_mb=0
       read_only_root=true
       run_as_id=65534
-      host_network=false
       skip_probe=1
       ;;
    *)
@@ -65,7 +64,7 @@ jq -n \
    --argjson storageMB "${storage_mb}" \
    --argjson rootFilesystemReadOnly "${read_only_root}" \
    --argjson runAsID "${run_as_id}" \
-   --argjson useHostNetworkNamespace "${host_network}" '
+   --argjson wormholes "$( (( skip_probe )) && echo '[]' || { echo '{'; prodigy_dev_public_endpoint_wormholes_json 19090 | sed '$ s/,$//'; echo '}'; } | jq -c .wormholes)" '
    {
       config:{
          type:"ApplicationType::stateless",
@@ -82,7 +81,8 @@ jq -n \
          sTilHealthcheck:15,
          sTilKillable:30
       },
-      useHostNetworkNamespace:$useHostNetworkNamespace,
+      useHostNetworkNamespace:false,
+      wormholes:$wormholes,
       apiCredentials:{
          applicationID:"${application:PingPongSmoke}",
          requiredCredentialNames:[]
@@ -106,6 +106,8 @@ jq -n \
    }
 ' > "${plan}"
 
+public_args=()
+(( skip_probe )) || public_args=("${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}")
 "${launcher}" "${prodigy_bin}" \
    --mothership-bin="${mothership_bin}" \
    --machines=2 \
@@ -119,6 +121,7 @@ jq -n \
    --deploy-report-min-healthy=1 \
    --deploy-report-min-target=1 \
    --deploy-report-min-deployed=1 \
+   "${public_args[@]}" \
    --deploy-ping-port=19090 \
    --deploy-ping-payload=ping \
    --deploy-ping-expect=pong \

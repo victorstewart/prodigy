@@ -211,7 +211,7 @@ cat > "${plan_json}" <<EOF
     "sTilHealthcheck": 3,
     "sTilKillable": 30
   },
-  "useHostNetworkNamespace": true,
+  "useHostNetworkNamespace": false,
   "apiCredentials": {
     "applicationID": ${application_id},
     "requiredCredentialNames": []
@@ -234,6 +234,7 @@ cat > "${plan_json}" <<EOF
       "lifetime": "ApplicationLifetime::base"
     }
   ],
+$(prodigy_dev_public_endpoint_wormholes_json "${ping_port}")
   "moveConstructively": true,
   "requiresDatacenterUniqueTag": false
 }
@@ -250,6 +251,7 @@ do
       "--deploy-plan-json=${plan_json}"
       "--deploy-container-zstd=${container_blob}"
       "--deploy-report-traffic-burst=${report_traffic_burst}"
+      "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}"
       "--deploy-ping-port=${ping_port}"
       "--deploy-ping-payload=ping"
       "--deploy-ping-expect=pong"
