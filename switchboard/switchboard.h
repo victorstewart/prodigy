@@ -936,6 +936,8 @@ private:
   }
 
 #if PRODIGY_DEBUG
+  // Debug attach diagnostics go to the process log. Switchboard also runs in
+  // unit tests on the host filesystem, so it must never write a file of its own.
   static void appendAttachLogImpl(const char *message)
   {
     if (message == nullptr)
@@ -943,15 +945,7 @@ private:
       return;
     }
 
-    int fd = open("/switchboard.attach.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd < 0)
-    {
-      return;
-    }
-
-    (void)write(fd, message, strlen(message));
-    (void)write(fd, "\n", 1);
-    (void)close(fd);
+    basics_log("%s\n", message);
   }
 
   static void appendAttachLogfImpl(const char *format, ...)

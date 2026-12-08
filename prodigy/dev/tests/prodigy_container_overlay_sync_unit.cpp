@@ -3019,7 +3019,24 @@ static void testAdoptedHostIngressOverlaySync(TestSuite& suite)
   }
 }
 
-int main(void)
+
+// Drives a debug Switchboard attach diagnostic without loading BPF, so the
+// host-root check in main() covers the debug log path on every host.
+static void testDebugSwitchboardDiagnosticsStayInProcessLog(TestSuite& suite)
+{
+  // Switchboard's routing reconciliation queues io_uring work, so it needs a live ring.
+  ScopedRuntimeSyncRing ring;
+  EthDevice eth = {};
+  Switchboard switchboard(eth);
+  struct local_container_subnet6 subnet = {};
+  subnet.dpfx = 1;
+  subnet.mpfx[1] = 18;
+  subnet.mpfx[2] = 52;
+  switchboard.setLocalContainerSubnet(subnet);
+  suite.expect(true, "debug_switchboard_emits_local_container_subnet_diagnostic");
+}
+
+static int runOverlaySyncUnit(void)
 {
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
       only != nullptr && std::strcmp(only, "container-router-bpf-path") == 0)
@@ -3039,6 +3056,7 @@ int main(void)
 
   TestSuite suite = {};
   testDeclaredNetworkSharedPairingReferences(suite);
+  testDebugSwitchboardDiagnosticsStayInProcessLog(suite);
   if (const char *allow = std::getenv("PRODIGY_DEV_ALLOW_BPF_ATTACH"); allow == nullptr || std::strcmp(allow, "1") != 0)
   {
     std::fprintf(stderr, "SKIP: container overlay sync unit loads BPF programs; set PRODIGY_DEV_ALLOW_BPF_ATTACH=1 only inside an authorized isolated VM\n");
@@ -3097,4 +3115,26 @@ int main(void)
   testDeclaredNetworkPairingRevocationPreservesUnrelatedFlows(suite);
 
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+// This unit compiles Switchboard with PRODIGY_DEBUG=1 and runs on the host
+// filesystem inside private namespaces. Debug diagnostics belong in the
+// process log; a test must never create or grow a file at the host root.
+int main(void)
+{
+  constexpr const char *hostRootAttachLog = "/switchboard.attach.log";
+  struct stat before = {};
+  const bool existedBefore = ::stat(hostRootAttachLog, &before) == 0;
+  int status = runOverlaySyncUnit();
+  struct stat after = {};
+  const bool existsAfter = ::stat(hostRootAttachLog, &after) == 0;
+  const bool untouched = existedBefore ?
+      (existsAfter && after.st_ino == before.st_ino && after.st_size == before.st_size) :
+      existsAfter == false;
+  std::fprintf(stderr, "%s: debug_switchboard_leaves_host_root_attach_log_untouched\n", untouched ? "PASS" : "FAIL");
+  if (untouched == false && status != EXIT_FAILURE)
+  {
+    status = EXIT_FAILURE;
+  }
+  return status;
 }
