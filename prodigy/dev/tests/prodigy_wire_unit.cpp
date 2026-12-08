@@ -683,14 +683,29 @@ static void expectWireRoundTrip(TestSuite& suite, const T& expected, const char 
 struct LegacyStatefulDeploymentPlan {
   StatefulDeploymentPlan plan = {};
   bool allMasters = false;
+  bool seedingAlways = false; // retired: every stateful application is durable
 };
 template<class S> static void serialize(S&& serializer, LegacyStatefulDeploymentPlan& legacy)
 {
   auto& plan = legacy.plan;
   serializer.value8b(plan.clientPrefix); serializer.value8b(plan.siblingPrefix);
   serializer.value8b(plan.cousinPrefix); serializer.value8b(plan.seedingPrefix); serializer.value8b(plan.shardingPrefix);
-  serializer.value1b(plan.allowUpdateInPlace); serializer.value1b(plan.seedingAlways);
+  serializer.value1b(plan.allowUpdateInPlace); serializer.value1b(legacy.seedingAlways);
   serializer.value1b(plan.neverShard); serializer.value1b(legacy.allMasters);
+}
+
+// The scaler layout before minValue/maxValue were retired.
+struct LegacyBoundedScaler {
+  Scaler scaler = {};
+  uint32_t minValue = 0;
+  uint32_t maxValue = 0;
+};
+template<class S> static void serialize(S&& serializer, LegacyBoundedScaler& legacy)
+{
+  auto& scaler = legacy.scaler;
+  serializer.text1b(scaler.name, UINT32_MAX); serializer.value8b(scaler.percentile);
+  serializer.value4b(scaler.lookbackSeconds); serializer.value8b(scaler.threshold);
+  serializer.value1b(scaler.direction); serializer.value4b(legacy.minValue); serializer.value4b(legacy.maxValue);
 }
 
 static StatefulDeploymentPlan makeStatefulWriterPlan()
@@ -729,11 +744,41 @@ static void testRetiredGlobalSingleWriterPlan(TestSuite& suite)
   mode.writerMode = StatefulWriterMode::allMasters;
   String bytes = {}; BitseryEngine::serialize(bytes, mode);
   suite.expect(bytes.size() == 44 && bytes[43] == 1, "stateful_writer_mode_is_final_plan_byte");
+  // The retired seedingAlways byte stays in place as zero.  A persisted
+  // memory-only plan fails closed instead of being reinterpreted as durable.
+  {
+    LegacyStatefulDeploymentPlan memoryOnly{mode, true, true}; String memoryBytes = {};
+    BitseryEngine::serialize(memoryBytes, memoryOnly);
+    StatefulDeploymentPlan restored = {};
+    suite.expect(bytes[41] == 0 && memoryBytes.size() == bytes.size() && memoryBytes[41] == 1 &&
+                     !BitseryEngine::deserializeSafe(memoryBytes, restored),
+                 "stateful_plan_rejects_a_retired_memory_only_seeding_always_byte");
+  }
   for (uint8_t retired : {uint8_t(2), uint8_t(3), uint8_t(255)}) {
     auto malformed = bytes; malformed[43] = retired;
     StatefulDeploymentPlan restored = {};
     suite.expect(!BitseryEngine::deserializeSafe(malformed, restored), "stateful_plan_rejects_retired_or_unknown_writer_mode");
   }
+}
+
+// Scalers have no bounds.  The retired minValue/maxValue bytes keep the
+// scaler layout: they are written as zero and ignored on read.
+static void testRetiredScalerBoundsKeepTheLayout(TestSuite& suite)
+{
+  Scaler scaler = {};
+  scaler.name.assign("runtime.container.cpu_util_pct"_ctv);
+  scaler.percentile = 95; scaler.lookbackSeconds = 60; scaler.threshold = 80;
+  LegacyBoundedScaler unbounded{scaler, 0, 0}, bounded{scaler, 3, 3066};
+  String legacyUnbounded = {}, legacyBounded = {}, current = {};
+  BitseryEngine::serialize(legacyUnbounded, unbounded);
+  BitseryEngine::serialize(legacyBounded, bounded);
+  BitseryEngine::serialize(current, scaler);
+  Scaler restored = {};
+  String reencoded = {};
+  const bool decoded = BitseryEngine::deserializeSafe(legacyBounded, restored);
+  BitseryEngine::serialize(reencoded, restored);
+  suite.expect(current == legacyUnbounded && decoded && restored.threshold == scaler.threshold && reencoded == legacyUnbounded,
+               "scaler_retired_bounds_keep_the_layout_and_are_ignored");
 }
 
 static void testWorkerBundleTransitionWire(TestSuite& suite)
@@ -899,6 +944,7 @@ int main(void)
   TestSuite suite;
   testWorkerBundleTransitionWire(suite);
   testRetiredGlobalSingleWriterPlan(suite);
+  testRetiredScalerBoundsKeepTheLayout(suite);
 
   {
     String frame;

@@ -80,7 +80,6 @@ static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& 
     return false;
   }
   if (prodigyValidateTaskDeploymentPlan(plan, failure) == false) return false;
-  if (prodigyValidateStatefulHorizontalScalerBounds(plan, failure) == false) return false;
   if (prodigyValidateApplicationContainerPrivileges(plan, failure) == false) return false;
   if (plan.isStateful && plan.canaryCount > 0)
   {

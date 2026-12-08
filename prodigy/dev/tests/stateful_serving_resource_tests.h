@@ -654,8 +654,6 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
   legacyMemory.direction = Scaler::Direction::upscale;
   legacyMemory.resource = ScalingDimension::memory;
   legacyMemory.increment = 128;
-  legacyMemory.minValue = smaller.memoryMB;
-  legacyMemory.maxValue = desired.memoryMB;
   deployment.plan.verticalScalers.push_back(legacyMemory);
   brain.deploymentPlans.insert_or_assign(deployment.plan.config.deploymentID(), deployment.plan);
   clearNeuronBuffers();

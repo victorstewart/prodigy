@@ -263,12 +263,8 @@ static void expectGraphReplicaRecovery()
   for (uint16_t app : {uint16_t(2), uint16_t(5)}) {
     DeploymentPlan plan = deployment(true);
     plan.config.applicationID = app; plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-    plan.stateful.seedingAlways = true;
+    prodigyDeriveStatefulServicePrefixes(plan.stateful, app);
     plan.stateful.clientPrefix = 0;
-    plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
-    plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, 3);
-    plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, 4);
-    plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
     plan.whiteholes.emplace_back();
     assert(prodigyGraphDeploymentPlanCanonical(plan, true));
     auto parameters = parametersFor(plan);
@@ -307,7 +303,6 @@ static void expectGraphAllMastersRecovery()
     DeploymentPlan plan = deployment(true);
     plan.config.applicationID = app;
     plan.stateful.writerMode = StatefulWriterMode::allMasters;
-    plan.stateful.seedingAlways = false;
     prodigyDeriveStatefulServicePrefixes(plan.stateful, app);
     assert(prodigyGraphDeploymentPlanCanonical(plan, false));
     assert(!prodigyGraphDeploymentPlanCanonical(plan, true));
@@ -326,8 +321,6 @@ static void expectGraphAllMastersRecovery()
     badPlan = plan; ++badPlan.stateful.siblingPrefix;
     assert(!prodigyGraphDeploymentPlanCanonical(badPlan, false));
     badPlan = plan; ++badPlan.stateful.seedingPrefix;
-    assert(!prodigyGraphDeploymentPlanCanonical(badPlan, false));
-    badPlan = plan; badPlan.stateful.seedingAlways = true;
     assert(!prodigyGraphDeploymentPlanCanonical(badPlan, false));
     badPlan = plan; badPlan.whiteholes.emplace_back();
     assert(!prodigyGraphDeploymentPlanCanonical(badPlan, false));
@@ -349,7 +342,7 @@ static void expectLegacyGraphWriterEgressRecovery()
 {
   for (uint16_t app : {uint16_t(2), uint16_t(5)}) {
     DeploymentPlan plan = deployment(true);
-    plan.config.applicationID = app; plan.stateful.writerMode = StatefulWriterMode::localSingleWriter; plan.stateful.seedingAlways = true;
+    plan.config.applicationID = app; plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
     prodigyDeriveStatefulServicePrefixes(plan.stateful, app);
     plan.whiteholes.emplace_back();
     assert(prodigyGraphDeploymentPlanCanonical(plan, false));

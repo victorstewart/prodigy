@@ -168,8 +168,8 @@ control.bind(str(directory / 'parse-only.sock'))
 env = dict(os.environ, PRODIGY_MOTHERSHIP_SOCKET=str(directory / 'parse-only.sock'),
            PRODIGY_MOTHERSHIP_TIDESDB_PATH=str(directory / 'parse-only.tidesdb'))
 plan = {
-    'config': {'applicationID': '${application:JsonArgumentApp}', 'versionID': 1,
-               'architecture': os.uname().machine,
+    'name': 'JsonArgumentApp',
+    'config': {'architecture': os.uname().machine,
                'type': 'ApplicationType::stateless', 'nLogicalCores': 1,
                'memoryMB': 64, 'filesystemMB': 64, 'storageMB': 64},
     'isStateful': False, 'stateless': {'nBase': 1, 'maxPerMachineRatio': 1.0,
@@ -179,23 +179,51 @@ plan = {
 missing_blob = directory / 'must-not-exist.artifact.zst'
 assert not missing_blob.exists()
 cases = [('explicit-empty', plan, 'no file exists at containerPath provided')]
-next_version = copy.deepcopy(plan)
-next_version['config']['versionID'] = '+1'
-cases.append(('next-version', next_version, 'no file exists at containerPath provided'))
 
-# Mothership derives every numeric identity; a plan that supplies one is
-# rejected during parsing, before the artifact check and before any RPC.
-numeric_application = copy.deepcopy(plan)
-numeric_application['config']['applicationID'] = 42
-cases.append(('numeric-application', numeric_application,
-              'config.applicationID must name the application as ${application:<UniqueName>}; numeric application IDs are derived'))
-string_version = copy.deepcopy(plan)
-string_version['config']['versionID'] = '2'
-cases.append(('string-version', string_version, 'config.versionID requires a positive integer or "+1"'))
+# A plan names its own application with its top-level name; Mothership
+# derives every numeric identity. Violations are rejected during parsing,
+# before the artifact check and before any RPC.
+for name, value in [('symbolic-config-application', '${application:JsonArgumentApp}'),
+                    ('numeric-config-application', 10)]:
+    candidate = copy.deepcopy(plan)
+    candidate['config']['applicationID'] = value
+    cases.append((name, candidate,
+                  'config.applicationID is removed: a plan names its application with top-level "name"'))
+missing_name = copy.deepcopy(plan)
+del missing_name['name']
+cases.append(('missing-name', missing_name, "name required: the plan's application name"))
+for name, value in [('empty-name', ''), ('spaced-name', 'bad name'), ('numeric-name', 42),
+                    ('symbolic-name', '${application:JsonArgumentApp}'), ('long-name', 'a' * 97)]:
+    candidate = copy.deepcopy(plan)
+    candidate['name'] = value
+    cases.append((name, candidate,
+                  "name must be the application's unique name: 1-96 characters of [A-Za-z0-9_.-]"))
+# Mothership assigns every version: 1 on an application's first deployment and
+# current+1 on each later submit. No spelling of config.versionID is admitted.
+for name, value in [('integer-version', 2), ('next-version', '+1'), ('string-version', '2')]:
+    candidate = copy.deepcopy(plan)
+    candidate['config']['versionID'] = value
+    cases.append((name, candidate,
+                  'config.versionID is assigned by Mothership and must not appear in a deployment plan'))
+# Scalers have no plan bounds; growth continues while scalers say so.
+horizontal_scaler = {'name': 'pingpong.requests', 'percentile': 90, 'lookbackSeconds': 15,
+                     'threshold': 0.5, 'direction': 'upscale',
+                     'lifetime': 'ApplicationLifetime::base'}
+vertical_scaler = {'name': 'pingpong.requests', 'resource': 'ScalingDimension::cpu', 'increment': 1,
+                   'percentile': 90, 'lookbackSeconds': 15, 'threshold': 0.5, 'direction': 'upscale'}
+for array, scaler in [('horizontalScalers', horizontal_scaler), ('verticalScalers', vertical_scaler)]:
+    unbounded = copy.deepcopy(plan)
+    unbounded[array] = [copy.deepcopy(scaler)]
+    cases.append(('unbounded-' + array, unbounded, 'no file exists at containerPath provided'))
+    for key, value in [('minValue', 1), ('maxValue', 4)]:
+        candidate = copy.deepcopy(unbounded)
+        candidate[array][0][key] = value
+        cases.append((array + '-' + key, candidate,
+                      array + '.' + key + ' is removed: scalers have no plan bounds'))
 credential_application = copy.deepcopy(plan)
 credential_application['apiCredentials']['applicationID'] = 42
 cases.append(('credential-application', credential_application,
-              'apiCredentials.applicationID is derived from config.applicationID and must not appear in a deployment plan'))
+              'apiCredentials.applicationID is derived from the plan name and must not appear in a deployment plan'))
 stateless_stateful_section = copy.deepcopy(plan)
 stateless_stateful_section['stateful'] = {'neverShard': True, 'writerMode': 'localSingleWriter'}
 cases.append(('stateless-stateful-section', stateless_stateful_section, 'stateful section requires isStateful'))
@@ -219,6 +247,13 @@ stateful_plan['isStateful'] = True
 del stateful_plan['stateless']
 stateful_plan['stateful'] = {'neverShard': True, 'writerMode': 'localSingleWriter'}
 cases.append(('local-single-writer', stateful_plan, 'no file exists at containerPath provided'))
+# Every stateful application is durable; the memory-only seeding flag is gone
+# whatever its value.
+for value in (True, False):
+    candidate = copy.deepcopy(stateful_plan)
+    candidate['stateful']['seedingAlways'] = value
+    cases.append(('seeding-always-' + str(value), candidate,
+                  'stateful.seedingAlways is removed: every stateful application is durable'))
 # Mothership derives the role prefixes, so a plan may not name any of them.
 for key in ('clientPrefix', 'siblingPrefix', 'cousinPrefix', 'seedingPrefix', 'shardingPrefix'):
     candidate = copy.deepcopy(stateful_plan)

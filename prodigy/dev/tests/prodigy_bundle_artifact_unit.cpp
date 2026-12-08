@@ -120,10 +120,11 @@ static bool resolverPlanHasExpectedIdentity(const String& path)
   simdjson::dom::element document;
   simdjson::dom::array advertisements;
   // The resolver names its application; Mothership resolves DNS to its
-  // MeshRegistry pre-seeded ID and derives the next version.
+  // MeshRegistry pre-seeded ID and assigns its version.
   if (parser.parse(json.data(), json.size()).get(document) != simdjson::SUCCESS ||
-      jsonTextEquals(document["config"]["applicationID"], "${application:DNS}") == false ||
-      jsonTextEquals(document["config"]["versionID"], "+1") == false ||
+      jsonTextEquals(document["name"], "DNS") == false ||
+      document["config"]["applicationID"].error() != simdjson::NO_SUCH_FIELD ||
+      document["config"]["versionID"].error() != simdjson::NO_SUCH_FIELD ||
       document["apiCredentials"]["applicationID"].error() != simdjson::NO_SUCH_FIELD ||
       jsonTextEquals(document["config"]["type"], "ApplicationType::stateless") == false ||
       jsonTextEquals(document["config"]["architecture"],

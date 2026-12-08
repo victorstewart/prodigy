@@ -92,10 +92,9 @@ write_stateless_horizontal_plan()
 
    cat > "${path}" <<EOF
 {
+  "name": "AutoscaleSchemaStatelessHorizontal",
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": "\${application:AutoscaleSchemaStatelessHorizontal}",
-    "versionID": 1001,
     "architecture": "x86_64",
     "filesystemMB": 64,
     "storageMB": 64,
@@ -137,10 +136,9 @@ write_stateless_vertical_plan()
 
    cat > "${path}" <<EOF
 {
+  "name": "AutoscaleSchemaStatelessVertical",
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": "\${application:AutoscaleSchemaStatelessVertical}",
-    "versionID": 1004,
     "architecture": "x86_64",
     "filesystemMB": 64,
     "storageMB": 64,
@@ -184,10 +182,9 @@ write_stateful_horizontal_downscale_plan()
 
    cat > "${path}" <<EOF
 {
+  "name": "AutoscaleSchemaStatefulHorizontal",
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": "\${application:AutoscaleSchemaStatefulHorizontal}",
-    "versionID": 1002,
     "architecture": "x86_64",
     "filesystemMB": 64,
     "storageMB": 1024,
@@ -204,7 +201,6 @@ write_stateful_horizontal_downscale_plan()
   "isStateful": true,
   "stateful": {
     "allowUpdateInPlace": true,
-    "seedingAlways": false,
     "neverShard": false,
     "allMasters": false
   },
@@ -230,10 +226,9 @@ write_stateful_vertical_downscale_plan()
 
    cat > "${path}" <<EOF
 {
+  "name": "AutoscaleSchemaStatefulVertical",
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": "\${application:AutoscaleSchemaStatefulVertical}",
-    "versionID": 1003,
     "architecture": "x86_64",
     "filesystemMB": 64,
     "storageMB": 1024,
@@ -250,7 +245,6 @@ write_stateful_vertical_downscale_plan()
   "isStateful": true,
   "stateful": {
     "allowUpdateInPlace": true,
-    "seedingAlways": false,
     "neverShard": false,
     "allMasters": false
   },
@@ -269,6 +263,43 @@ write_stateful_vertical_downscale_plan()
   "requiresDatacenterUniqueTag": false
 }
 EOF
+}
+
+mutate_plan()
+{
+   local source_path="$1"
+   local target_path="$2"
+   local mutation="$3"
+
+   python3 - "${source_path}" "${target_path}" "${mutation}" <<'PY'
+import json
+import sys
+
+source_path, target_path, mutation = sys.argv[1:4]
+with open(source_path, encoding="utf-8") as source:
+   plan = json.load(source)
+
+if mutation == "config-version-integer":
+   plan["config"]["versionID"] = 2
+elif mutation == "config-version-plus-one":
+   plan["config"]["versionID"] = "+1"
+elif mutation == "horizontal-min":
+   plan["horizontalScalers"][0]["minValue"] = 1
+elif mutation == "horizontal-max":
+   plan["horizontalScalers"][0]["maxValue"] = 4
+elif mutation == "vertical-min":
+   plan["verticalScalers"][0]["minValue"] = 1
+elif mutation == "vertical-max":
+   plan["verticalScalers"][0]["maxValue"] = 4
+elif mutation == "stateful-seeding-always":
+   plan["stateful"]["seedingAlways"] = False
+else:
+   raise SystemExit(f"unknown plan mutation: {mutation}")
+
+with open(target_path, "w", encoding="utf-8") as target:
+   json.dump(plan, target, indent=2)
+   target.write("\n")
+PY
 }
 
 run_deploy_expect_failure_with()
@@ -344,9 +375,9 @@ plan_accept_ingress_handler_alias="${tmpdir}/plan.accept_ingress_handler_alias.j
 write_stateless_horizontal_plan "${plan_accept_ingress_handler_alias}" "90" "      \"lookbackSeconds\": 15,\n      \"threshold\": 0.5,\n      \"direction\": \"upscale\"," "ScalingDimension::runtimeIngressHandlerComposite"
 run_case "accept_horizontal_scaling_dimension_handler_alias" "${plan_accept_ingress_handler_alias}" "no file exists at containerPath provided"
 
-plan_accept_vertical_no_bounds="${tmpdir}/plan.accept_vertical_no_bounds.json"
-write_stateless_vertical_plan "${plan_accept_vertical_no_bounds}"
-run_case "accept_vertical_default_bounds" "${plan_accept_vertical_no_bounds}" "no file exists at containerPath provided"
+plan_accept_vertical_unbounded="${tmpdir}/plan.accept_vertical_unbounded.json"
+write_stateless_vertical_plan "${plan_accept_vertical_unbounded}"
+run_case "accept_vertical_unbounded" "${plan_accept_vertical_unbounded}" "no file exists at containerPath provided"
 
 plan_reject_vertical_ingress_resource="${tmpdir}/plan.reject_vertical_ingress_resource.json"
 write_stateless_vertical_plan "${plan_reject_vertical_ingress_resource}" "ScalingDimension::runtimeIngressQueueWaitComposite"
@@ -387,6 +418,34 @@ run_case "reject_stateful_horizontal_downscale" "${plan_stateful_h_down}" "state
 plan_stateful_v_down="${tmpdir}/plan.stateful_v_down.json"
 write_stateful_vertical_downscale_plan "${plan_stateful_v_down}"
 run_case "reject_stateful_vertical_downscale" "${plan_stateful_v_down}" "stateful deployments cannot set verticalScalers.direction=downscale"
+
+plan_reject_config_version_integer="${tmpdir}/plan.reject_config_version_integer.json"
+mutate_plan "${plan_accept_90}" "${plan_reject_config_version_integer}" "config-version-integer"
+run_case "reject_config_version_integer" "${plan_reject_config_version_integer}" "config.versionID is assigned by Mothership and must not appear in a deployment plan"
+
+plan_reject_config_version_plus_one="${tmpdir}/plan.reject_config_version_plus_one.json"
+mutate_plan "${plan_accept_90}" "${plan_reject_config_version_plus_one}" "config-version-plus-one"
+run_case "reject_config_version_plus_one" "${plan_reject_config_version_plus_one}" "config.versionID is assigned by Mothership and must not appear in a deployment plan"
+
+plan_reject_horizontal_min="${tmpdir}/plan.reject_horizontal_min.json"
+mutate_plan "${plan_accept_90}" "${plan_reject_horizontal_min}" "horizontal-min"
+run_case "reject_horizontal_min_value" "${plan_reject_horizontal_min}" "horizontalScalers.minValue is removed: scalers have no plan bounds"
+
+plan_reject_horizontal_max="${tmpdir}/plan.reject_horizontal_max.json"
+mutate_plan "${plan_accept_90}" "${plan_reject_horizontal_max}" "horizontal-max"
+run_case "reject_horizontal_max_value" "${plan_reject_horizontal_max}" "horizontalScalers.maxValue is removed: scalers have no plan bounds"
+
+plan_reject_vertical_min="${tmpdir}/plan.reject_vertical_min.json"
+mutate_plan "${plan_accept_vertical_unbounded}" "${plan_reject_vertical_min}" "vertical-min"
+run_case "reject_vertical_min_value" "${plan_reject_vertical_min}" "verticalScalers.minValue is removed: scalers have no plan bounds"
+
+plan_reject_vertical_max="${tmpdir}/plan.reject_vertical_max.json"
+mutate_plan "${plan_accept_vertical_unbounded}" "${plan_reject_vertical_max}" "vertical-max"
+run_case "reject_vertical_max_value" "${plan_reject_vertical_max}" "verticalScalers.maxValue is removed: scalers have no plan bounds"
+
+plan_reject_seeding_always="${tmpdir}/plan.reject_seeding_always.json"
+mutate_plan "${plan_stateful_h_down}" "${plan_reject_seeding_always}" "stateful-seeding-always"
+run_case "reject_stateful_seeding_always" "${plan_reject_seeding_always}" "stateful.seedingAlways is removed: every stateful application is durable"
 
 echo "SCHEMA_CONTRACT_SUMMARY total=${total_cases} failed=${failed_cases}"
 

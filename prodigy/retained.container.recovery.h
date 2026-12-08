@@ -37,13 +37,12 @@ static inline bool prodigyGraphDeploymentPlanCanonical(const DeploymentPlan& pla
       plan.advertisements.empty() && plan.subscriptions.empty() && plan.wormholes.empty() && plan.publicTLS.empty();
   if (!common) return false;
   if (plan.stateful.writerMode == StatefulWriterMode::allMasters) {
-    return !replica && !plan.stateful.seedingAlways && plan.whiteholes.empty() &&
+    return !replica && plan.whiteholes.empty() &&
         plan.stateful.clientPrefix == MeshServices::generateStatefulService(app, MeshStatefulRole::clients);
   }
   if (plan.whiteholes.size() != 1) return false;
   const auto& egress = plan.whiteholes[0];
-  return plan.stateful.seedingAlways &&
-      plan.stateful.clientPrefix == (replica ? 0 : MeshServices::generateStatefulService(app, MeshStatefulRole::clients)) &&
+  return plan.stateful.clientPrefix == (replica ? 0 : MeshServices::generateStatefulService(app, MeshStatefulRole::clients)) &&
       egress.transport == ExternalAddressTransport::tcp && egress.family == ExternalAddressFamily::ipv6 &&
       (egress.source == ExternalAddressSource::registeredRoutablePrefix || egress.source == ExternalAddressSource::hostPublicAddress) &&
       !egress.hasAddress && egress.address.isNull() &&
@@ -129,7 +128,6 @@ static inline bool prodigyRetainedRecoveryGeneratedStatefulRoles(
   context.roles = roles;
   context.topology = topology;
   context.advertiseClient = advertiseClient;
-  context.seedingAlways = deployment.stateful.seedingAlways;
   context.dataStrategy = seedingData ? DataStrategy::seeding : DataStrategy::genesis;
   context.nShardGroups = deployment.isStateful ? topology.shardGroup + 1 : 0;
   ProdigyContainerServiceDefinitions definitions = {};

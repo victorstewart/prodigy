@@ -22934,7 +22934,7 @@ LOCAL_RUNTIME
     if (exchanged == false || response.success == false || response.applicationID == 0 ||
         response.applicationName.equals(applicationName) == false)
     {
-      failure.assign("config.applicationID could not be resolved or reserved for application "_ctv);
+      failure.assign("the plan name could not be resolved or reserved for application "_ctv);
       failure.append(applicationName);
       if (response.failure.size() > 0)
       {
@@ -22983,7 +22983,6 @@ LOCAL_RUNTIME
   // credential policy's application.
   bool resolveDeploymentPlanIdentity(DeploymentPlan& plan,
                                      const String& applicationName,
-                                     const MothershipDeploymentPlanVersionRequest& versionRequest,
                                      String& failure)
   {
     failure.clear();
@@ -23003,8 +23002,7 @@ LOCAL_RUNTIME
 
     uint64_t currentVersionID = 0;
     if (pullCurrentApplicationVersionID(plan.config.applicationID, currentVersionID, failure) == false) return false;
-    return mothershipResolveDeploymentPlanVersionID(versionRequest, plan.config.type, currentVersionID,
-                                                    plan.config.versionID, &failure);
+    return mothershipAssignDeploymentPlanVersionID(currentVersionID, plan.config.versionID, &failure);
   }
 
   bool prepareDeploymentPlan(const char *target,
@@ -23075,9 +23073,6 @@ LOCAL_RUNTIME
     bool sawSubnet = false;
     bool statefulSectionPresent = false;
     String applicationName = {};
-    String tlsApplicationName = {};
-    MothershipDeploymentPlanVersionRequest versionRequest = {};
-    bool sawVersionID = false;
     bool writerModePresent = false, legacyWriterModePresent = false;
     bool legacyAllMasters = false;
     debugLog("json_parsed");
@@ -23094,7 +23089,20 @@ LOCAL_RUNTIME
         std::fflush(stdout);
       }
 
-      if (key.equal("config"_ctv))
+      if (key.equal("name"_ctv))
+      {
+        // The plan's own application.  Mothership resolves it to its ID,
+        // reserving it when it is not reserved yet.
+        if (field.value.type() == simdjson::dom::element_type::STRING)
+          applicationName.setInvariant(field.value.get_c_str());
+        if (field.value.type() != simdjson::dom::element_type::STRING || prodigyApplicationNameValid(applicationName) == false)
+        {
+          basics_log("name must be the application's unique name: 1-96 characters of [A-Za-z0-9_.-]\n");
+          deploymentFailure.assign("deployment request rejected"_ctv);
+          return false;
+        }
+      }
+      else if (key.equal("config"_ctv))
       {
         if (field.value.type() != simdjson::dom::element_type::OBJECT)
         {
@@ -23276,28 +23284,15 @@ LOCAL_RUNTIME
           }
           else if (subkey.equal("applicationID"_ctv))
           {
-            // A plan names its application; Mothership derives the numeric
-            // ID, reserving the name when it is not reserved yet.
-            String reference = {};
-            if (subfield.value.type() == simdjson::dom::element_type::STRING)
-              reference.setInvariant(subfield.value.get_c_str());
-            if (reference.size() == 0 || parseApplicationReferenceSymbol(reference, applicationName) == false)
-            {
-              basics_log("config.applicationID must name the application as ${application:<UniqueName>}; numeric application IDs are derived\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-              return false;
-            }
+            basics_log("config.applicationID is removed: a plan names its application with top-level \"name\"\n");
+            deploymentFailure.assign("deployment request rejected"_ctv);
+            return false;
           }
           else if (subkey.equal("versionID"_ctv))
           {
-            String failure = {};
-            if (mothershipParseDeploymentPlanVersionID(subfield.value, versionRequest, &failure) == false)
-            {
-              basics_log("%s\n", failure.c_str());
-              deploymentFailure.assign("deployment request rejected"_ctv);
-              return false;
-            }
-            sawVersionID = true;
+            basics_log("config.versionID is assigned by Mothership and must not appear in a deployment plan\n");
+            deploymentFailure.assign("deployment request rejected"_ctv);
+            return false;
           }
           else if (subkey.equal("architecture"_ctv))
           {
@@ -23520,26 +23515,10 @@ LOCAL_RUNTIME
       }
       else if (key.equal("tls"_ctv))
       {
-        // tls.applicationID names the plan's own application, like
-        // config.applicationID; it resolves to the same derived ID once
-        // config.applicationID's name is reserved.
         String failure = {};
-        bool symbolic = false;
-        auto deferApplicationReference = [&](const String& reference, uint16_t& applicationID) -> bool {
-          if (parseApplicationReferenceSymbol(reference, tlsApplicationName) == false) return false;
-          symbolic = true;
-          applicationID = UINT16_MAX; // replaced by resolveDeploymentPlanIdentity
-          return true;
-        };
-        if (mothershipParseDeploymentPlanTlsPolicy(field.value, plan, deferApplicationReference, &failure) == false)
+        if (mothershipParseDeploymentPlanTlsPolicy(field.value, plan, &failure) == false)
         {
           basics_log("%s\n", failure.c_str());
-          deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-        }
-        if (symbolic == false)
-        {
-          basics_log("tls.applicationID must name the application as ${application:<UniqueName>}; numeric application IDs are derived\n");
           deploymentFailure.assign("deployment request rejected"_ctv);
           return false;
         }
@@ -23580,13 +23559,6 @@ LOCAL_RUNTIME
         if (field.value.type() != simdjson::dom::element_type::ARRAY)
         {
           basics_log("horizontalScalers requires an array\n");
-          deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-        }
-
-        if (plan.verticalScalers.size() > 0)
-        {
-          basics_log("can't submit both horizontal and vertical scalers\n");
           deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
         }
@@ -23747,51 +23719,15 @@ LOCAL_RUNTIME
             }
             else if (key.equal("upscaleThreshold"_ctv) || key.equal("downscaleThreshold"_ctv))
             {
-              basics_log("horizontalScalers.%s is not supported; use threshold + direction\n", key.c_str());
+              basics_log("horizontalScalers.%.*s is not supported; use threshold + direction\n", int(key.size()), reinterpret_cast<const char *>(key.data()));
               deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
             }
-            else if (key.equal("minValue"_ctv))
+            else if (key.equal("minValue"_ctv) || key.equal("maxValue"_ctv))
             {
-              if (item.value.type() != simdjson::dom::element_type::INT64)
-              {
-                basics_log("horizontalScalers.minValue requires an integer\n");
-                deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-              }
-
-              int64_t value = 0;
-              (void)item.value.get(value);
-
-              if (value <= 0)
-              {
-                basics_log("horizontalScalers.minValue must be positive\n");
-                deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-              }
-
-              scaler.minValue = uint32_t(value);
-            }
-            else if (key.equal("maxValue"_ctv))
-            {
-              if (item.value.type() != simdjson::dom::element_type::INT64)
-              {
-                basics_log("horizontalScalers.maxValue requires an integer\n");
-                deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-              }
-
-              int64_t value = 0;
-              (void)item.value.get(value);
-
-              if (value <= 0)
-              {
-                basics_log("horizontalScalers.maxValue must be positive\n");
-                deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-              }
-
-              scaler.maxValue = uint32_t(value);
+              basics_log("horizontalScalers.%.*s is removed: scalers have no plan bounds\n", int(key.size()), reinterpret_cast<const char *>(key.data()));
+              deploymentFailure.assign("deployment request rejected"_ctv);
+              return false;
             }
             else if (key.equal("lifetime"_ctv))
             {
@@ -23872,12 +23808,6 @@ LOCAL_RUNTIME
       return false;
           }
 
-          if (scaler.minValue > 0 && scaler.maxValue > 0 && scaler.minValue > scaler.maxValue)
-          {
-            basics_log("config.horizontalScalers minValue cannot exceed maxValue\n");
-            deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-          }
         }
       }
       else if (key.equal("verticalScalers"_ctv)) // minimum value 1024 for now
@@ -23885,13 +23815,6 @@ LOCAL_RUNTIME
         if (field.value.type() != simdjson::dom::element_type::ARRAY)
         {
           basics_log("verticalScalers requires an array\n");
-          deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-        }
-
-        if (plan.horizontalScalers.size() > 0)
-        {
-          basics_log("can't submit both horizontal and vertical scalers\n");
           deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
         }
@@ -24052,7 +23975,7 @@ LOCAL_RUNTIME
             }
             else if (key.equal("upscaleThreshold"_ctv) || key.equal("downscaleThreshold"_ctv))
             {
-              basics_log("verticalScalers.%s is not supported; use threshold + direction\n", key.c_str());
+              basics_log("verticalScalers.%.*s is not supported; use threshold + direction\n", int(key.size()), reinterpret_cast<const char *>(key.data()));
               deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
             }
@@ -24100,47 +24023,11 @@ LOCAL_RUNTIME
 
               scaler.increment = uint32_t(value);
             }
-            else if (key.equal("minValue"_ctv))
+            else if (key.equal("minValue"_ctv) || key.equal("maxValue"_ctv))
             {
-              if (item.value.type() != simdjson::dom::element_type::INT64)
-              {
-                basics_log("verticalScalers.minValue requires an integer\n");
-                deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-              }
-
-              int64_t value = 0;
-              (void)item.value.get(value);
-
-              if (value <= 0)
-              {
-                basics_log("verticalScalers.minValue must be positive\n");
-                deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-              }
-
-              scaler.minValue = uint32_t(value);
-            }
-            else if (key.equal("maxValue"_ctv))
-            {
-              if (item.value.type() != simdjson::dom::element_type::INT64)
-              {
-                basics_log("verticalScalers.maxValue requires an integer\n");
-                deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-              }
-
-              int64_t value = 0;
-              (void)item.value.get(value);
-
-              if (value <= 0)
-              {
-                basics_log("verticalScalers.maxValue must be positive\n");
-                deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-              }
-
-              scaler.maxValue = uint32_t(value);
+              basics_log("verticalScalers.%.*s is removed: scalers have no plan bounds\n", int(key.size()), reinterpret_cast<const char *>(key.data()));
+              deploymentFailure.assign("deployment request rejected"_ctv);
+              return false;
             }
             else
             {
@@ -24198,13 +24085,6 @@ LOCAL_RUNTIME
             deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
           }
-
-          if (scaler.maxValue > 0 && scaler.minValue > scaler.maxValue)
-          {
-            basics_log("config.verticalScalers minValue cannot exceed maxValue\n");
-            deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-          }
         }
       }
       else if (key.equal("isStateful"_ctv))
@@ -24240,7 +24120,7 @@ LOCAL_RUNTIME
               key.equal("seedingPrefix"_ctv) || key.equal("shardingPrefix"_ctv))
           {
             // Role prefixes follow the canonical MeshStatefulRole numbering
-            // for config.applicationID; a plan never chooses them.
+            // for the application its "name" resolves to; a plan never chooses them.
             basics_log("stateful.%.*s is derived by Mothership and must not appear in a deployment plan\n",
                        int(key.size()), reinterpret_cast<const char *>(key.data()));
             deploymentFailure.assign("deployment request rejected"_ctv);
@@ -24261,16 +24141,11 @@ LOCAL_RUNTIME
           }
           else if (key.equal("seedingAlways"_ctv))
           {
-            if (subfield.value.type() != simdjson::dom::element_type::BOOL)
-            {
-              basics_log("stateful.seedingAlways requires a bool\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-
-            bool b = false;
-            (void)subfield.value.get(b);
-            plan.stateful.seedingAlways = b;
+            // Every stateful application is durable; memory-only stores are
+            // unsafe and no longer expressible.
+            basics_log("stateful.seedingAlways is removed: every stateful application is durable\n");
+            deploymentFailure.assign("deployment request rejected"_ctv);
+            return false;
           }
           else if (key.equal("neverShard"_ctv))
           {
@@ -24441,9 +24316,9 @@ LOCAL_RUNTIME
             int64_t value = 0;
             (void)subfield.value.get(value);
 
-            if (value <= 0)
+            if (value < 0)
             {
-              basics_log("canariesMustLiveForMinutes must be >0\n");
+              basics_log("canariesMustLiveForMinutes must not be negative\n");
               deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
             }
@@ -24532,9 +24407,9 @@ LOCAL_RUNTIME
         int64_t value = 0;
         (void)field.value.get(value);
 
-        if (value <= 0)
+        if (value < 0)
         {
-          basics_log("canariesMustLiveForMinutes must be >0\n");
+          basics_log("canariesMustLiveForMinutes must not be negative\n");
           deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
         }
@@ -25645,13 +25520,7 @@ LOCAL_RUNTIME
       plan.stateful.writerMode = legacyAllMasters ? StatefulWriterMode::allMasters : StatefulWriterMode::localSingleWriter;
     if (applicationName.size() == 0)
     {
-      basics_log("config.applicationID required as ${application:<UniqueName>}\n");
-      deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-    }
-    if (sawVersionID == false)
-    {
-      basics_log("config.versionID required: a positive integer or \"+1\"\n");
+      basics_log("name required: the plan's application name\n");
       deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
     }
@@ -25721,6 +25590,22 @@ LOCAL_RUNTIME
       plan.config.sTilHealthcheck = 0;
     }
 
+    // Either scaler list may be stated empty; only populating both is rejected.
+    if (plan.horizontalScalers.empty() == false && plan.verticalScalers.empty() == false)
+    {
+      basics_log("can't submit both horizontal and vertical scalers\n");
+      deploymentFailure.assign("deployment request rejected"_ctv);
+      return false;
+    }
+
+    // An explicit canariesMustLiveForMinutes of 0 restates the default and is only valid without canaries.
+    if (plan.canaryCount > 0 && plan.canariesMustLiveForMinutes == 0)
+    {
+      basics_log("canariesMustLiveForMinutes required if canaryCount > 0\n");
+      deploymentFailure.assign("deployment request rejected"_ctv);
+      return false;
+    }
+
     if (plan.hasApiCredentialPolicy == false)
     {
       basics_log("apiCredentials declaration required\n");
@@ -25728,107 +25613,14 @@ LOCAL_RUNTIME
       return false;
     }
 
-    for (HorizontalScaler& scaler : plan.horizontalScalers)
+    for (const VerticalScaler& scaler : plan.verticalScalers)
     {
-      if (scaler.minValue == 0)
+      if (scaler.resource != ScalingDimension::cpu && scaler.resource != ScalingDimension::memory &&
+          scaler.resource != ScalingDimension::storage)
       {
-        // Default floor keeps stateless base counts at-or-above the initially requested base.
-        if (plan.isStateful == false && scaler.lifetime == ApplicationLifetime::base)
-        {
-          scaler.minValue = plan.stateless.nBase;
-        }
-      }
-
-      if (scaler.maxValue > 0 && scaler.minValue > scaler.maxValue)
-      {
-        basics_log("config.horizontalScalers minValue cannot exceed maxValue\n");
+        basics_log("verticalScalers.resource only supports cpu/memory/storage dimensions\n");
         deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-      }
-    }
-
-    for (VerticalScaler& scaler : plan.verticalScalers)
-    {
-      uint32_t requested = 0;
-
-      switch (scaler.resource)
-      {
-        case ScalingDimension::cpu:
-          {
-            requested = plan.config.nLogicalCores;
-            break;
-          }
-        case ScalingDimension::memory:
-          {
-            requested = plan.config.memoryMB;
-            break;
-          }
-        case ScalingDimension::storage:
-          {
-            requested = plan.config.storageMB;
-            break;
-          }
-        case ScalingDimension::runtimeIngressQueueWaitComposite:
-        case ScalingDimension::runtimeIngressHandlerComposite:
-          {
-            basics_log("verticalScalers.resource only supports cpu/memory/storage dimensions\n");
-            deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-          }
-      }
-
-      if (scaler.minValue == 0)
-      {
-        // Default floor keeps vertical downscale at-or-above initially requested resources.
-        scaler.minValue = requested;
-      }
-
-      if (scaler.maxValue > 0 && scaler.minValue > scaler.maxValue)
-      {
-        basics_log("config.verticalScalers minValue cannot exceed maxValue\n");
-        deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-      }
-
-      switch (scaler.resource)
-      {
-        case ScalingDimension::cpu:
-          {
-            if (plan.config.nLogicalCores < scaler.minValue || (scaler.maxValue > 0 && plan.config.nLogicalCores > scaler.maxValue))
-            {
-              basics_log("config.nLogicalCores must be within verticalScalers minValue/maxValue bounds\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-            break;
-          }
-        case ScalingDimension::memory:
-          {
-            if (plan.config.memoryMB < scaler.minValue || (scaler.maxValue > 0 && plan.config.memoryMB > scaler.maxValue))
-            {
-              basics_log("config.memoryMB must be within verticalScalers minValue/maxValue bounds\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-            break;
-          }
-        case ScalingDimension::storage:
-          {
-            if (plan.config.storageMB < scaler.minValue || (scaler.maxValue > 0 && plan.config.storageMB > scaler.maxValue))
-            {
-              basics_log("config.storageMB must be within verticalScalers minValue/maxValue bounds\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-            break;
-          }
-        case ScalingDimension::runtimeIngressQueueWaitComposite:
-        case ScalingDimension::runtimeIngressHandlerComposite:
-          {
-            basics_log("verticalScalers.resource only supports cpu/memory/storage dimensions\n");
-            deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-          }
+        return false;
       }
     }
 
@@ -25842,13 +25634,6 @@ LOCAL_RUNTIME
           deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
         }
-      }
-
-      if (String boundsFailure = {}; prodigyValidateStatefulHorizontalScalerBounds(plan, boundsFailure) == false)
-      {
-        basics_log("%s\n", boundsFailure.c_str());
-        deploymentFailure.assign(boundsFailure);
-        return false;
       }
 
       for (const VerticalScaler& scaler : plan.verticalScalers)
@@ -25875,14 +25660,8 @@ LOCAL_RUNTIME
       return false;
     }
 
-    if (plan.hasTlsIssuancePolicy && tlsApplicationName.equals(applicationName) == false)
-    {
-      basics_log("tls.applicationID must name config.applicationID's application\n");
-      deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-    }
 
-    if (resolveDeploymentPlanIdentity(plan, applicationName, versionRequest, deploymentFailure) == false)
+    if (resolveDeploymentPlanIdentity(plan, applicationName, deploymentFailure) == false)
     {
       if (deploymentFailure.size() > 0) basics_log("%s\n", deploymentFailure.c_str());
       return false;
@@ -25931,6 +25710,8 @@ LOCAL_RUNTIME
       if (failure.size() > 0) basics_log("deploy failed: %s\n", failure.c_str());
       exit(EXIT_FAILURE);
     }
+    basics_log("deploy assigned applicationID=%u versionID=%llu deploymentID=%llu\n", unsigned(plan.config.applicationID),
+               (unsigned long long)plan.config.versionID, (unsigned long long)plan.config.deploymentID());
     const bool submitOnly = argc == 4;
     if (submitOnly) returnAfterInitialSpinOkay = true;
 

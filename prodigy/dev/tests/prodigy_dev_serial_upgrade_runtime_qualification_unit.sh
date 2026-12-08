@@ -20,7 +20,7 @@ for name in source.bundle target.bundle app.container.zst
 do
    : > "${work}/${name}"
 done
-printf '{"config":{"applicationID":"${application:SerialUpgradeApp}","versionID":"+1"},"wormholes":[{"routablePrefixUUID":"__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__"}]}\n' > "${work}/app.plan.json"
+printf '{"name":"SerialUpgradeApp","config":{},"wormholes":[{"routablePrefixUUID":"__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__"}]}\n' > "${work}/app.plan.json"
 : > "${work}/host.plan.json"
 export PRODIGY_DEV_ALLOW_BPF_ATTACH=1
 cat > "${work}/launcher" <<'EOF'
@@ -131,8 +131,9 @@ report_member 10 "${old}" > "${work}/before"
 report_member 11 "${old}" >> "${work}/before"
 report_member 11 "${new}" > "${work}/after"
 report_member 10 "${new}" >> "${work}/after"
+# Mothership assigned version 1 to the application's only submit.
 cat > "${work}/app" <<'EOF'
-versionID: 17
+versionID: 1
 state: DeploymentState::running
 isStateful: false  nTarget: 2
 nDeployed: 2

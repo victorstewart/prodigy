@@ -29,14 +29,17 @@ foreach(_script IN LISTS _scripts)
          OR _line MATCHES "appID=6 ")
          string(APPEND _violations "\n  ${_name}: ${_line}")
       endif()
-      # A plan names its application as ${application:<Name>}; Mothership
-      # derives the numeric ID and rejects a numeric config.applicationID.
-      # Quoted JSON/Python keys never carry a number or a shell variable, and a
-      # jq config object never binds one. Reservation requests use unquoted jq
-      # keys outside a config object or requestedApplicationID.
+      # A plan names its own application with its top-level "name";
+      # Mothership derives the numeric ID and rejects config.applicationID and
+      # tls.applicationID in every form. Quoted JSON/Python keys never carry an
+      # application ID, a symbolic application value never names one, and no
+      # jq config or tls object binds one. Reservation, placement, and cancel
+      # requests use unquoted jq keys bound to reserved numeric IDs.
       if(_line MATCHES "[\"']applicationID[\"'][ \t]*:[ \t]*(\\$|[0-9])"
-         OR _line MATCHES "config:{[^}]*applicationID:[ \t]*(\\$|[0-9])")
-         string(APPEND _violations "\n  ${_name}: numeric applicationID in a plan: ${_line}")
+         OR _line MATCHES "applicationID[\"']?[ \t]*:[ \t]*\\(?[\"']\\\\?\\$[{(]app"
+         OR _line MATCHES "config\\.applicationID[ \t]*[=|]"
+         OR _line MATCHES "(config|tls):{[^}]*applicationID")
+         string(APPEND _violations "\n  ${_name}: config.applicationID or tls.applicationID in a plan: ${_line}")
       endif()
    endforeach()
 endforeach()
@@ -51,6 +54,14 @@ foreach(_script IN LISTS _scripts)
       string(APPEND _violations "\n  ${_name}: deploys a harness application ID without prodigy_dev_reserve_harness_application")
    endif()
 endforeach()
+
+# Mothership assigns every version; the netns harness reports the one it
+# assigned rather than predicting it.
+file(READ "${_tests}/prodigy_dev_netns_harness.sh" _harness)
+if(NOT _harness MATCHES "deploy assigned applicationID=\\[0-9\\]\\+ versionID=\\[0-9\\]\\+"
+   OR NOT _harness MATCHES "MOTHERSHIP_DEPLOY label=[^\n]* version=\\\${assigned_version}")
+   string(APPEND _violations "\n  prodigy_dev_netns_harness.sh: does not report the version Mothership assigned")
+endif()
 
 if(NOT _violations STREQUAL "")
    message(FATAL_ERROR "dev harness fixtures must use prodigy_dev_harness_application_id/name, not production MeshRegistry applications:${_violations}")

@@ -879,16 +879,19 @@ static bool executableOnPath(const char *name)
   return false;
 }
 
-static String buildDeployPlanJSON(uint16_t applicationID, MachineCpuArchitecture architecture, uint32_t nBase = 1)
+// The deployed application's name; the fake Brain reserves it under the
+// test's expected application ID.
+static constexpr const char *deployApplicationName = "ClusterReportDeploy";
+
+static String buildDeployPlanJSON(MachineCpuArchitecture architecture, uint32_t nBase = 1)
 {
   char buffer[2048] = {};
   int written = std::snprintf(
       buffer,
       sizeof(buffer),
-      "{\"config\":{\"type\":\"ApplicationType::stateless\",\"applicationID\":%u,\"versionID\":1,\"architecture\":\"%s\",\"filesystemMB\":64,\"storageMB\":64,\"memoryMB\":128,\"nLogicalCores\":1,\"msTilHealthy\":10000,\"sTilHealthcheck\":15,\"sTilKillable\":30},\"apiCredentials\":{\"applicationID\":%u,\"requiredCredentialNames\":[]},\"minimumSubscriberCapacity\":1024,\"isStateful\":false,\"stateless\":{\"nBase\":%u,\"maxPerRackRatio\":1.0,\"maxPerMachineRatio\":1.0,\"moveableDuringCompaction\":true},\"useHostNetworkNamespace\":false,\"subscriptions\":[],\"advertisements\":[],\"moveConstructively\":true,\"requiresDatacenterUniqueTag\":false}",
-      unsigned(applicationID),
+      "{\"name\":\"%s\",\"config\":{\"type\":\"ApplicationType::stateless\",\"architecture\":\"%s\",\"filesystemMB\":64,\"storageMB\":64,\"memoryMB\":128,\"nLogicalCores\":1,\"msTilHealthy\":10000,\"sTilHealthcheck\":15,\"sTilKillable\":30},\"apiCredentials\":{\"requiredCredentialNames\":[]},\"minimumSubscriberCapacity\":1024,\"isStateful\":false,\"stateless\":{\"nBase\":%u,\"maxPerRackRatio\":1.0,\"maxPerMachineRatio\":1.0,\"moveableDuringCompaction\":true},\"useHostNetworkNamespace\":false,\"subscriptions\":[],\"advertisements\":[],\"moveConstructively\":true,\"requiresDatacenterUniqueTag\":false}",
+      deployApplicationName,
       machineCpuArchitectureName(architecture),
-      unsigned(applicationID),
       unsigned(nBase));
 
   String json = {};
@@ -1173,13 +1176,72 @@ static bool handleDeployStep(
     return false;
   }
 
+  // Mothership resolves the plan's name (reserve-if-missing)
+  // and assigns its version from Brain's application report.
   String frame = {};
   if (recvOneMessageFrame(clientFD, frame, failure) == false)
   {
     return false;
   }
-
   Message *message = reinterpret_cast<Message *>(const_cast<uint8_t *>(frame.data()));
+  if (MothershipTopic(message->topic) != MothershipTopic::reserveApplicationID)
+  {
+    failure.assign("unexpected topic for deploy application reservation"_ctv);
+    return false;
+  }
+  {
+    uint8_t *args = message->args;
+    String serializedRequest = {};
+    Message::extractToStringView(args, serializedRequest);
+    ApplicationIDReserveRequest request = {};
+    if (BitseryEngine::deserializeSafe(serializedRequest, request) == false || request.createIfMissing == false ||
+        request.applicationName.equals(String(deployApplicationName)) == false)
+    {
+      failure.assign("deploy reserved an unexpected application"_ctv);
+      return false;
+    }
+    ApplicationIDReserveResponse reserved = {};
+    reserved.success = true;
+    reserved.applicationID = expectedApplicationID;
+    reserved.applicationName = request.applicationName;
+    String serializedResponse = {}, response = {};
+    BitseryEngine::serialize(serializedResponse, reserved);
+    Message::construct(response, MothershipTopic::reserveApplicationID, serializedResponse);
+    if (sendAll(clientFD, response, failure) == false)
+    {
+      return false;
+    }
+  }
+  frame.clear();
+  if (recvOneMessageFrame(clientFD, frame, failure) == false)
+  {
+    return false;
+  }
+  message = reinterpret_cast<Message *>(const_cast<uint8_t *>(frame.data()));
+  if (MothershipTopic(message->topic) != MothershipTopic::pullApplicationReport)
+  {
+    failure.assign("unexpected topic for deploy version report"_ctv);
+    return false;
+  }
+  {
+    ApplicationStatusReport report = {};
+    report.applicationID = expectedApplicationID;
+    String serializedReport = {}, response = {};
+    BitseryEngine::serialize(serializedReport, report);
+    Message::construct(response, MothershipTopic::pullApplicationReport, serializedReport);
+    if (sendAll(clientFD, response, failure) == false)
+    {
+      return false;
+    }
+  }
+
+  frame.clear();
+  if (recvOneMessageFrame(clientFD, frame, failure) == false)
+  {
+    return false;
+  }
+
+  message = reinterpret_cast<Message *>(const_cast<uint8_t *>(frame.data()));
   if (MothershipTopic(message->topic) != MothershipTopic::measureApplication)
   {
     failure.assign("unexpected topic for deploy measure request"_ctv);
@@ -1744,7 +1806,7 @@ int main(void)
 
     String deployOutput = {};
     int deployExitCode = -1;
-    String deployPlanJSON = buildDeployPlanJSON(deployApplicationID, currentArchitecture);
+    String deployPlanJSON = buildDeployPlanJSON(currentArchitecture);
     bool ranDeploy = runMothershipCommand(
         binaryPath,
         dbRoot,
@@ -1776,6 +1838,11 @@ int main(void)
     suite.expect(
         stringContains(deployOutput, "SpinApplicationResponseCode::okay"),
         "deploy_smoke_output_reports_initial_okay");
+    {
+      // The harness reports the version Mothership assigned from this line.
+      const std::string assigned = "deploy assigned applicationID=" + std::to_string(unsigned(deployApplicationID)) + " versionID=1 ";
+      suite.expect(stringContains(deployOutput, assigned.c_str()), "deploy_smoke_output_reports_the_assigned_version");
+    }
     suite.expect(
         deployExitCode == EXIT_SUCCESS,
         "deploy_smoke_handles_progress_and_finished_when_they_share_one_read");
@@ -1896,7 +1963,7 @@ int main(void)
 
     String insufficientCapacityDeployOutput = {};
     int insufficientCapacityDeployExitCode = -1;
-    String insufficientCapacityDeployPlanJSON = buildDeployPlanJSON(deployApplicationID, currentArchitecture, 3);
+    String insufficientCapacityDeployPlanJSON = buildDeployPlanJSON(currentArchitecture, 3);
     bool ranInsufficientCapacityDeploy = runMothershipCommand(
         binaryPath,
         dbRoot,

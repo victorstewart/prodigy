@@ -6,8 +6,8 @@ declaration required"), so a harness plan lacking it fails only after a test
 cluster is up.  Each plan the harnesses write carries minimumSubscriberCapacity;
 require the declaration in the same plan object.
 
-Mothership derives apiCredentials.applicationID from config.applicationID and
-rejects a plan that carries it, so the declaration must not name one.
+Mothership derives apiCredentials.applicationID from the plan's top-level name
+and rejects a plan that carries it, so the declaration must not name one.
 """
 
 from pathlib import Path

@@ -2415,26 +2415,7 @@ public:
 
   bool isValidReservedApplicationName(const String& applicationName) const
   {
-    uint32_t n = uint32_t(applicationName.size());
-    if (n == 0 || n > 96)
-    {
-      return false;
-    }
-
-    const char *chars = reinterpret_cast<const char *>(applicationName.data());
-    for (uint32_t i = 0; i < n; i += 1)
-    {
-      char c = chars[i];
-      bool isAlpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-      bool isDigit = (c >= '0' && c <= '9');
-      bool isAllowedPunct = (c == '_' || c == '-' || c == '.');
-      if (isAlpha == false && isDigit == false && isAllowedPunct == false)
-      {
-        return false;
-      }
-    }
-
-    return true;
+    return prodigyApplicationNameValid(applicationName);
   }
 
   bool isValidReservedServiceName(const String& serviceName) const

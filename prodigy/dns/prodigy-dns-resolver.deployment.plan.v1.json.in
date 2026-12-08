@@ -1,9 +1,8 @@
 {
+   "name": "DNS",
    "apiCredentials": {"requiredCredentialNames": []},
    "config": {
       "type": "ApplicationType::stateless",
-      "applicationID": "${application:DNS}",
-      "versionID": "+1",
       "architecture": "@PRODIGY_RESOLVED_TARGET_ARCH@",
       "filesystemMB": 64,
       "storageMB": 64,

@@ -1669,9 +1669,9 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
   predecessor->plan.config.type = ApplicationType::stateful;
   predecessor->plan.config.architecture = nametagCurrentBuildMachineArchitecture();
   const uint16_t applicationID = predecessor->plan.config.applicationID;
+  predecessor->plan.stateful.neverShard = allMasters;
   prodigyDeriveStatefulServicePrefixes(predecessor->plan.stateful, applicationID);
   predecessor->plan.stateful.writerMode = allMasters ? StatefulWriterMode::allMasters : StatefulWriterMode::localSingleWriter;
-  predecessor->plan.stateful.neverShard = allMasters;
   predecessor->plan.stateful.allowUpdateInPlace = true;
   predecessor->nShardGroups = 0;
 
@@ -2208,56 +2208,46 @@ static void testFixedContainerUUIDCollisionFailsClosed(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// Scalers have no bounds, so a plan never names a shard-group floor: a fresh
+// stateful application starts at one group and an existing one keeps its
+// groups; scalers then grow it one group at a time.
 static void testFreshStatefulFloor(TestSuite& suite)
 {
   TestBrain brain = {};
   BrainBase *savedBrain = thisBrain;
   thisBrain = &brain;
-  auto prepare = [](ApplicationDeployment& deployment, uint16_t app, uint32_t minimum, uint32_t maximum) {
+  auto prepare = [](ApplicationDeployment& deployment, uint16_t app) {
     seedCommonPlan(deployment, true);
     deployment.plan.config.type = ApplicationType::stateful;
     deployment.plan.config.applicationID = app;
     HorizontalScaler scaler = {};
     scaler.lifetime = ApplicationLifetime::base;
-    scaler.minValue = minimum;
-    scaler.maxValue = maximum;
     deployment.plan.horizontalScalers.push_back(scaler);
   };
   constexpr uint16_t genericApp = 999;
   {
     ApplicationDeployment fresh = {};
-    prepare(fresh, genericApp, 9, 9);
+    prepare(fresh, genericApp);
     ProdigyDeploymentTargetTestAccess::calculate(fresh);
-    suite.expect(fresh.nShardGroups == 3 && fresh.nTargetBase == 9,
-                 "fresh_generic_stateful_floor_is_three_groups_before_scheduling");
-    for (uint32_t group = 0; group < 3; ++group)
-    {
-      ContainerView view = {};
-      view.isStateful = true;
-      view.shardGroup = group;
-      ContainerPlan generated = view.generatePlan(fresh.plan, fresh.nShardGroups);
-      suite.expect(generated.nShardGroups == 3 && generated.shardGroup == group,
-                   "fresh_generic_stateful_generated_plan_has_common_group_count");
-    }
+    suite.expect(fresh.state != DeploymentState::failed && fresh.nShardGroups == 1 && fresh.nTargetBase == 3,
+                 "fresh_generic_stateful_starts_at_one_group");
+    ContainerView view = {};
+    view.isStateful = true;
+    view.shardGroup = 0;
+    ContainerPlan generated = view.generatePlan(fresh.plan, fresh.nShardGroups);
+    suite.expect(generated.nShardGroups == 1 && generated.shardGroup == 0,
+                 "fresh_generic_stateful_generated_plan_has_one_group");
   }
   for (uint16_t app : {MeshRegistry::Hot::applicationID, MeshRegistry::Cold::applicationID})
   {
     ApplicationDeployment fresh = {};
-    prepare(fresh, app, 9, 9);
+    prepare(fresh, app);
     ProdigyDeploymentTargetTestAccess::calculate(fresh);
-    suite.expect(fresh.state != DeploymentState::failed && fresh.nShardGroups == 3 && fresh.nTargetBase == 9,
-                 "nametag_hot_and_cold_build_whole_groups_from_their_own_plan_floor");
+    suite.expect(fresh.state != DeploymentState::failed && fresh.nShardGroups == 1 && fresh.nTargetBase == 3,
+                 "nametag_hot_and_cold_start_at_one_group");
   }
-  ApplicationDeployment capped = {};
-  prepare(capped, genericApp, 10, 9);
-  ProdigyDeploymentTargetTestAccess::calculate(capped);
-  suite.expect(capped.nShardGroups == 3 && capped.nTargetBase == 9, "fresh_floor_respects_whole_group_maximum");
-  ApplicationDeployment unlimited = {};
-  prepare(unlimited, genericApp, 10, 0);
-  ProdigyDeploymentTargetTestAccess::calculate(unlimited);
-  suite.expect(unlimited.nShardGroups == 4 && unlimited.nTargetBase == 12, "fresh_floor_zero_maximum_is_unbounded");
   ApplicationDeployment unsharded = {};
-  prepare(unsharded, genericApp, 9, 9);
+  prepare(unsharded, genericApp);
   unsharded.plan.stateful.neverShard = true;
   ProdigyDeploymentTargetTestAccess::calculate(unsharded);
   suite.expect(unsharded.nShardGroups == 1 && unsharded.nTargetBase == 3, "fresh_never_shard_remains_one_group");
@@ -2277,12 +2267,12 @@ static void testFreshStatefulFloor(TestSuite& suite)
   ApplicationDeployment previous = {};
   previous.nShardGroups = 2;
   ApplicationDeployment successor = {};
-  prepare(successor, genericApp, 9, 9);
+  prepare(successor, genericApp);
   successor.previous = &previous;
   ProdigyDeploymentTargetTestAccess::calculate(successor);
   suite.expect(successor.nShardGroups == 2 && successor.nTargetBase == 6, "predecessor_topology_is_preserved");
   ApplicationDeployment recovered = {};
-  prepare(recovered, genericApp, 9, 9);
+  prepare(recovered, genericApp);
   Machine machine = {};
   ContainerView restored = {};
   restored.machine = &machine;
@@ -2294,28 +2284,16 @@ static void testFreshStatefulFloor(TestSuite& suite)
   ProdigyDeploymentTargetTestAccess::calculate(recovered);
   suite.expect(recovered.nShardGroups == 2 && recovered.nTargetBase == 6, "recovered_inventory_topology_is_preserved");
   recovered.containers.erase(&restored);
-  ApplicationDeployment queued = {};
-  prepare(queued, genericApp, 9, 9);
-  queued.toSchedule.push_back(nullptr);
-  ProdigyDeploymentTargetTestAccess::calculate(queued);
-  suite.expect(queued.nShardGroups == 1 && queued.nTargetBase == 3, "queued_work_blocks_genesis_floor");
-  queued.toSchedule.clear();
-  ApplicationDeployment waiting = {};
-  prepare(waiting, genericApp, 9, 9);
-  waiting.waitingOnContainers.insert_or_assign(&restored, ContainerState::healthy);
-  ProdigyDeploymentTargetTestAccess::calculate(waiting);
-  suite.expect(waiting.nShardGroups == 1 && waiting.nTargetBase == 3, "waiting_work_blocks_genesis_floor");
-  waiting.waitingOnContainers.clear();
   brain.desiredGroups = 2;
   ApplicationDeployment authoritative = {};
-  prepare(authoritative, genericApp, 9, 9);
+  prepare(authoritative, genericApp);
   ProdigyDeploymentTargetTestAccess::calculate(authoritative);
   suite.expect(authoritative.nShardGroups == 2 && authoritative.nTargetBase == 6, "authority_topology_is_preserved");
   brain.desiredGroups = 0;
   for (uint8_t mode = 0; mode < 4; ++mode)
   {
     ApplicationDeployment retained = {};
-    prepare(retained, genericApp, 9, 9);
+    prepare(retained, genericApp);
     if (mode == 0) retained.state = DeploymentState::running;
     if (mode == 1) retained.materializedStatefulRecoveryOwnsTransition = true;
     if (mode == 2) retained.hasRetainedStorageRecoverySource = true;
@@ -2412,8 +2390,8 @@ static DeploymentPlan nametagDatabaseRecoveryPlan(uint64_t prefix, bool neverSha
 constexpr static uint64_t nametagDatabaseClientPrefixes[] = {MeshRegistry::Hot::clients, MeshRegistry::Cold::clients,
     MeshRegistry::Radar::clients, MeshRegistry::Pulse::clients, MeshRegistry::Truth::clients};
 
-// A horizontal scaler's base floor builds whole shard groups for any sharded
-// store; a neverShard store keeps one group whatever its scaler says.
+// A horizontal scaler names no floor: every store, sharded or not, starts at
+// one shard group whatever its scaler says.
 static void testStatefulHorizontalScalerGrowsWholeGroups(TestSuite& suite)
 {
   TestBrain brain;
@@ -2425,16 +2403,13 @@ static void testStatefulHorizontalScalerGrowsWholeGroups(TestSuite& suite)
       HorizontalScaler& scaler = plan.horizontalScalers.emplace_back();
       scaler.name.assign("runtime.container.cpu_util_pct"_ctv);
       scaler.percentile = 95; scaler.lookbackSeconds = 60; scaler.threshold = 80;
-      scaler.lifetime = ApplicationLifetime::base; scaler.minValue = 6; scaler.maxValue = 12;
+      scaler.lifetime = ApplicationLifetime::base;
       ApplicationDeployment fresh = {};
       fresh.plan = plan;
       ProdigyDeploymentTargetTestAccess::calculate(fresh);
-      if (neverShard)
-        suite.expect(fresh.state != DeploymentState::failed && fresh.nShardGroups == 1 && fresh.nTargetBase == 3,
-            "never_shard_store_keeps_one_group_whatever_its_horizontal_scaler");
-      else
-        suite.expect(fresh.state != DeploymentState::failed && fresh.nShardGroups == 2 && fresh.nTargetBase == 6,
-            "sharded_store_genesis_floor_builds_whole_groups_from_its_horizontal_scaler");
+      suite.expect(fresh.state != DeploymentState::failed && fresh.nShardGroups == 1 && fresh.nTargetBase == 3,
+          neverShard ? "never_shard_store_keeps_one_group_whatever_its_horizontal_scaler"
+                     : "sharded_store_starts_at_one_group_whatever_its_horizontal_scaler");
       fresh.toSchedule.clear();
     }
   thisBrain = savedBrain;
@@ -2504,27 +2479,7 @@ static void testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(TestSuite& suit
                "stateful_deferred_growth_refuses_a_persisted_target_past_the_ceiling");
   brain.deferredStatefulScaleIntentRuntimeState.clear();
 
-  // A declared floor or recovered authority past the ceiling fails closed.
-  for (const uint32_t replicas : {maxStatefulHorizontalInstances, maxStatefulHorizontalInstances + statefulShardGroupReplicaCount})
-  {
-    DeploymentPlan floorPlan = plan;
-    HorizontalScaler& scaler = floorPlan.horizontalScalers.emplace_back();
-    scaler.name.assign("runtime.container.cpu_util_pct"_ctv);
-    scaler.percentile = 95; scaler.lookbackSeconds = 60; scaler.threshold = 80;
-    scaler.lifetime = ApplicationLifetime::base; scaler.minValue = replicas; scaler.maxValue = replicas;
-    ApplicationDeployment fresh = {};
-    fresh.plan = floorPlan;
-    ProdigyDeploymentTargetTestAccess::calculate(fresh);
-    if (replicas == maxStatefulHorizontalInstances)
-      suite.expect(fresh.state != DeploymentState::failed && fresh.nShardGroups == maxStatefulShardGroups &&
-                       fresh.nTargetBase == maxStatefulHorizontalInstances,
-                   "stateful_genesis_floor_builds_every_encodable_group");
-    else
-      suite.expect(fresh.state == DeploymentState::failed && fresh.nShardGroups == 0 && fresh.nTargetBase == 0,
-                   "stateful_genesis_floor_past_the_ceiling_fails_closed");
-    fresh.toSchedule.clear();
-  }
-
+  // A recovered authority past the ceiling fails closed.
   ApplicationDeployment durable = {};
   durable.plan = plan;
   brain.desiredGroups = maxStatefulShardGroups + 1u;
@@ -3023,7 +2978,6 @@ static void testMaterializedStatefulRecoveryInitialHealth(TestSuite& suite)
     deployment.plan.stateful.shardingPrefix = (uint64_t(991) << 48) | (uint64_t(5) << 40);
     deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
     deployment.plan.stateful.neverShard = false;
-    deployment.plan.stateful.seedingAlways = false;
     deployment.plan.stateful.allowUpdateInPlace = true;
     deployment.plan.canaryCount = 0;
     deployment.plan.canariesMustLiveForMinutes = 0;
@@ -3743,7 +3697,7 @@ static void testStatefulHorizontalAutoscaleDispatch(TestSuite& suite)
     HorizontalScaler scaler = {}; scaler.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
     scaler.percentile = 95.; scaler.lookbackSeconds = 60; scaler.threshold = .5;
     scaler.direction = Scaler::Direction::upscale; scaler.lifetime = ApplicationLifetime::base;
-    scaler.minValue = 3; scaler.maxValue = 6; deployment.plan.horizontalScalers.push_back(scaler);
+    deployment.plan.horizontalScalers.push_back(scaler);
     brain.metrics.record(deployment.plan.config.deploymentID(), 0x19604300,
         ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), .95);
     TimeoutPacket autoscalePacket = {}; autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
@@ -3819,11 +3773,11 @@ static void testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(TestSuite& suit
       deployment.racksByShardGroup[lastGroup].insert(&racks[index]); brain.containers.insert_or_assign(existing[index].uuid, &existing[index]);
       machines[index].upsertContainerIndexEntry(deployment.plan.config.deploymentID(), &existing[index]);
     }
-    // maxValue 0 is an admitted unbounded scaler: only the encoding ceiling stops it.
+    // Scalers are unbounded: only the encoding ceiling stops growth.
     HorizontalScaler scaler = {}; scaler.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
     scaler.percentile = 95.; scaler.lookbackSeconds = 60; scaler.threshold = .5;
     scaler.direction = Scaler::Direction::upscale; scaler.lifetime = ApplicationLifetime::base;
-    scaler.minValue = 3; scaler.maxValue = 0; deployment.plan.horizontalScalers.push_back(scaler);
+    deployment.plan.horizontalScalers.push_back(scaler);
     brain.metrics.record(deployment.plan.config.deploymentID(), 0x19604b00,
         ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), .95);
     TimeoutPacket autoscalePacket = {}; autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
@@ -3860,190 +3814,6 @@ static void testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(TestSuite& suit
     }
     brain.deployments.erase(deployment.plan.config.deploymentID());
     thisBrain = savedBrain;
-}
-
-static void testStatefulHorizontalAutoscaleFloorDispatch(TestSuite& suite)
-{
-  for (uint32_t scenario = 0; scenario < 3; ++scenario)
-  {
-    const bool zeroSample = (scenario == 1);
-    const bool topologyLocked = (scenario == 2);
-    ScopedFreshRing ring;
-    TestBrain brain;
-    BrainBase *savedBrain = thisBrain;
-    thisBrain = &brain;
-    Rack racks[3]; Machine machines[3]; ScopedSocketPair sockets[3];
-    bool ready = true;
-    for (uint32_t index = 0; index < 3; ++index)
-    {
-      racks[index].uuid = 0x19604400 + index + (scenario * 0x10);
-      ready = ready && sockets[index].create(suite, "stateful_horizontal_floor_socket") &&
-          seedSchedulableMachine(brain, racks[index], machines[index], 0x19604500 + index + (scenario * 0x10),
-                                 0x0a000501 + index + (scenario * 0x10), "stateful-horizontal-floor"_ctv, sockets[index]);
-      brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
-    }
-
-    ApplicationDeployment deployment = {};
-    seedCommonPlan(deployment, true);
-    deployment.plan.config.type = ApplicationType::stateful;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
-    deployment.plan.config.applicationID = 998;
-    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 998);
-    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
-    deployment.state = DeploymentState::running;
-    deployment.nShardGroups = 1;
-    deployment.recomputeStatefulBaseTargetFromShardGroups();
-    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
-
-    ContainerView existing[3];
-    for (uint32_t index = 0; index < 3; ++index)
-    {
-      existing[index].uuid = 0x19604600 + index + (scenario * 0x10);
-      existing[index].deploymentID = deployment.plan.config.deploymentID();
-      existing[index].applicationID = deployment.plan.config.applicationID;
-      existing[index].machine = &machines[index];
-      existing[index].isStateful = true;
-      existing[index].shardGroup = 0;
-      existing[index].lifetime = ApplicationLifetime::base;
-      existing[index].state = ContainerState::healthy;
-      existing[index].runtimeReady = true;
-      existing[index].explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0);
-      deployment.containers.insert(&existing[index]);
-      deployment.containersByShardGroup.insert(0, &existing[index]);
-      deployment.countPerMachine[&machines[index]] += 1;
-      deployment.countPerRack[&racks[index]] += 1;
-      deployment.racksByShardGroup[0].insert(&racks[index]);
-      brain.containers.insert_or_assign(existing[index].uuid, &existing[index]);
-      machines[index].upsertContainerIndexEntry(deployment.plan.config.deploymentID(), &existing[index]);
-    }
-    deployment.nDeployedBase = 3;
-    deployment.nHealthyBase = 3;
-
-    HorizontalScaler scaler = {};
-    scaler.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
-    scaler.percentile = 95.;
-    scaler.lookbackSeconds = 60;
-    scaler.threshold = .1;
-    scaler.direction = Scaler::Direction::upscale;
-    scaler.lifetime = ApplicationLifetime::base;
-    scaler.minValue = 9;
-    scaler.maxValue = 9;
-    deployment.plan.horizontalScalers.push_back(scaler);
-    if (topologyLocked)
-    {
-      deployment.statefulWorkerTopologyUpgradePending = true;
-      deployment.statefulWorkerTopologyLockedShardGroups.insert(0);
-      brain.metrics.record(deployment.plan.config.deploymentID(), 0x19604720,
-                           ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), .95);
-    }
-    else if (zeroSample)
-    {
-      brain.metrics.record(deployment.plan.config.deploymentID(), 0x19604710,
-                           ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), 0.0);
-    }
-
-    TimeoutPacket autoscalePacket = {};
-    autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
-    deployment.dispatchTimeout(&autoscalePacket);
-
-    if (topologyLocked)
-    {
-      suite.expect(ready && deployment.nShardGroups == 1 && deployment.nTargetBase == 3 &&
-                       deployment.deferredStatefulTargetShardGroups == 3 && deployment.waitingOnContainers.empty(),
-                   "stateful_horizontal_floor_topology_lock_high_metric_keeps_bounded_deferred_target");
-      deployment.clearStatefulWorkerTopologyUpgradeOperation();
-      deployment.dispatchDeferredStatefulScaleIntent();
-    }
-    else
-    {
-      suite.expect(ready && deployment.nShardGroups == 2 && deployment.nTargetBase == 6 &&
-                       deployment.deferredStatefulTargetShardGroups == 3 && deployment.waitingOnContainers.size() == 3,
-                   zeroSample ? "stateful_horizontal_floor_zero_metric_queues_second_group" :
-                                "stateful_horizontal_floor_missing_metric_queues_second_group");
-    }
-
-    Vector<ContainerView *> firstGrowth;
-    for (ContainerView *container : deployment.containers)
-    {
-      if (container != nullptr && container->shardGroup == 1)
-      {
-        firstGrowth.push_back(container);
-      }
-    }
-    suite.expect(firstGrowth.size() == 3, topologyLocked ? "stateful_horizontal_floor_topology_unlock_dispatches_first_group" :
-                                         zeroSample ? "stateful_horizontal_floor_zero_metric_first_group_has_three_replicas" :
-                                                      "stateful_horizontal_floor_missing_metric_first_group_has_three_replicas");
-    for (ContainerView *container : firstGrowth)
-    {
-      deployment.containerIsRuntimeReady(container);
-      deployment.containerIsHealthy(container);
-    }
-    suite.expect(deployment.waitingOnContainers.empty() && deployment.schedulingStack.execution == nullptr,
-                 "stateful_horizontal_floor_first_group_health_resumes_scheduler");
-    TimeoutPacket shardReadyPacket = {};
-    shardReadyPacket.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
-    deployment.dispatchTimeout(&shardReadyPacket);
-
-    suite.expect(deployment.nShardGroups == 3 && deployment.nTargetBase == 9 &&
-                     deployment.deferredStatefulTargetShardGroups == 3 && deployment.waitingOnContainers.size() == 3,
-                 topologyLocked ? "stateful_horizontal_floor_topology_unlock_readiness_dispatches_second_group" :
-                 zeroSample ? "stateful_horizontal_floor_zero_metric_readiness_dispatches_next_group" :
-                              "stateful_horizontal_floor_missing_metric_readiness_dispatches_next_group");
-
-    Vector<ContainerView *> secondGrowth;
-    for (ContainerView *container : deployment.containers)
-    {
-      if (container != nullptr && container->shardGroup == 2)
-      {
-        secondGrowth.push_back(container);
-      }
-    }
-    suite.expect(secondGrowth.size() == 3, topologyLocked ? "stateful_horizontal_floor_topology_unlock_second_group_has_three_replicas" :
-                                          zeroSample ? "stateful_horizontal_floor_zero_metric_second_group_has_three_replicas" :
-                                                       "stateful_horizontal_floor_missing_metric_second_group_has_three_replicas");
-    for (ContainerView *container : secondGrowth)
-    {
-      deployment.containerIsRuntimeReady(container);
-      deployment.containerIsHealthy(container);
-    }
-    suite.expect(deployment.waitingOnContainers.empty() && deployment.schedulingStack.execution == nullptr,
-                 "stateful_horizontal_floor_second_group_health_resumes_scheduler");
-    deployment.dispatchTimeout(&shardReadyPacket);
-    suite.expect(deployment.nShardGroups == 3 && deployment.nTargetBase == 9 &&
-                     deployment.deferredStatefulTargetShardGroups == 0,
-                 topologyLocked ? "stateful_horizontal_floor_topology_unlock_completes_three_groups" :
-                 zeroSample ? "stateful_horizontal_floor_zero_metric_completes_three_groups" :
-                              "stateful_horizontal_floor_missing_metric_completes_three_groups");
-
-    Vector<ContainerView *> created;
-    for (ContainerView *container : deployment.containers)
-    {
-      if (container != &existing[0] && container != &existing[1] && container != &existing[2])
-      {
-        created.push_back(container);
-      }
-    }
-    for (ContainerView *container : created)
-    {
-      deployment.waitingOnContainers.erase(container);
-      deployment.containers.erase(container);
-      while (deployment.containersByShardGroup.eraseEntry(container->shardGroup, container)) {}
-      container->machine->removeContainerIndexEntry(container->deploymentID, container);
-      brain.containers.erase(container->uuid);
-      delete container;
-    }
-    for (uint32_t index = 0; index < 3; ++index)
-    {
-      deployment.containers.erase(&existing[index]);
-      while (deployment.containersByShardGroup.eraseEntry(existing[index].shardGroup, &existing[index])) {}
-      machines[index].removeContainerIndexEntry(existing[index].deploymentID, &existing[index]);
-      brain.containers.erase(existing[index].uuid);
-      brain.machines.erase(&machines[index]);
-      brain.racks.erase(racks[index].uuid);
-    }
-    brain.deployments.erase(deployment.plan.config.deploymentID());
-    thisBrain = savedBrain;
-  }
 }
 
 static void testPendingCreateMarkerGenerationOwnership(TestSuite& suite)
@@ -4751,9 +4521,6 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
       // A local member holds its one seed subscription for the exact pair in
       // every data strategy.
       verify(1, SubscriptionNature::none);
-      context.seedingAlways = true;
-      verify(1, SubscriptionNature::none);
-      context.seedingAlways = false;
       context.dataStrategy = DataStrategy::seeding;
       verify(1, SubscriptionNature::none);
       context.topology.servingMode = StatefulTopologyServingMode::serve;
@@ -4837,10 +4604,6 @@ static void testNativeGreenExactSeedSubscription(TestSuite& suite)
     };
     verify(1, SubscriptionNature::none,
            "native_green_target_declares_one_exact_seed_subscription_for_each_worker_count");
-    context.seedingAlways = true;
-    verify(1, SubscriptionNature::none,
-           "native_green_target_never_auto_pairs_an_unbound_donor");
-    context.seedingAlways = false;
     context.topology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;
     verify(1, SubscriptionNature::all,
            "historical_bridge_green_target_preserves_ordinary_seeding_subscription");
@@ -6515,7 +6278,6 @@ int main(void)
   {
     testStatefulHorizontalAutoscaleDispatch(suite);
     testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(suite);
-    testStatefulHorizontalAutoscaleFloorDispatch(suite);
     testStatefulShardHandoffGraceSafety(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -10363,7 +10125,6 @@ int main(void)
     plan.stateful.seedingPrefix = 104;
     plan.stateful.shardingPrefix = 105;
     plan.stateful.allowUpdateInPlace = true;
-    plan.stateful.seedingAlways = false;
     plan.stateful.neverShard = false;
     plan.stateful.writerMode = StatefulWriterMode::allMasters;
     plan.useHostNetworkNamespace = true;
@@ -11951,7 +11712,6 @@ int main(void)
   testStatefulHorizontalAutoscaleDispatch(suite);
   testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(suite);
   testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(suite);
-  testStatefulHorizontalAutoscaleFloorDispatch(suite);
   testStatefulShardHandoffGraceSafety(suite);
   {
     ScopedFreshRing ring;
@@ -13922,7 +13682,7 @@ int main(void)
   {
     DeploymentPlan plan {};
     String json = {};
-    json.assign("{\"tls\":{\"applicationID\":42,\"enablePerContainerLeafs\":true,\"leafValidityDays\":15,\"identityNames\":[\"inbound_server_tls\"],\"dnsSans\":[\"nametag.social\",\"dev.nametag.social\"],\"ipSans\":[\"10.0.0.18\",\"fd7a:115c:a1e0::18\"]}}"_ctv);
+    json.assign("{\"tls\":{\"enablePerContainerLeafs\":true,\"leafValidityDays\":15,\"identityNames\":[\"inbound_server_tls\"],\"dnsSans\":[\"nametag.social\",\"dev.nametag.social\"],\"ipSans\":[\"10.0.0.18\",\"fd7a:115c:a1e0::18\"]}}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13940,12 +13700,7 @@ int main(void)
         if (key == "tls"_ctv)
         {
           String failure;
-          auto resolver = [](const String& reference, uint16_t& applicationID) -> bool {
-            (void)reference;
-            applicationID = 0;
-            return false;
-          };
-          parsedField = mothershipParseDeploymentPlanTlsPolicy(field.value, plan, resolver, &failure);
+          parsedField = mothershipParseDeploymentPlanTlsPolicy(field.value, plan, &failure);
           suite.expect(parsedField, "mothership_parse_tls_policy_accepts_dns_and_ip_sans");
           suite.expect(failure.size() == 0, "mothership_parse_tls_policy_clears_failure");
         }
@@ -13953,7 +13708,8 @@ int main(void)
     }
 
     suite.expect(parsedField && plan.hasTlsIssuancePolicy, "mothership_parse_tls_policy_sets_flag");
-    suite.expect(plan.tlsIssuancePolicy.applicationID == 42, "mothership_parse_tls_policy_sets_application_id");
+    // Mothership fills the plan's own application ID after the whole plan parses.
+    suite.expect(plan.tlsIssuancePolicy.applicationID == 0, "mothership_parse_tls_policy_leaves_application_id_to_the_plan_name");
     suite.expect(plan.tlsIssuancePolicy.identityNames.size() == 1, "mothership_parse_tls_policy_sets_identity_names");
     suite.expect(plan.tlsIssuancePolicy.dnsSans.size() == 2, "mothership_parse_tls_policy_sets_dns_sans");
     suite.expect(plan.tlsIssuancePolicy.ipSans.size() == 2, "mothership_parse_tls_policy_sets_ip_sans");
@@ -13964,7 +13720,7 @@ int main(void)
   {
     DeploymentPlan plan {};
     String json = {};
-    json.assign("{\"tls\":{\"applicationID\":42,\"enablePerContainerLeafs\":true,\"renewLeadPercent\":10,\"identityNames\":[\"inbound_server_tls\"]}}"_ctv);
+    json.assign("{\"tls\":{\"enablePerContainerLeafs\":true,\"renewLeadPercent\":10,\"identityNames\":[\"inbound_server_tls\"]}}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13977,12 +13733,7 @@ int main(void)
       if (key == "tls"_ctv)
       {
         String failure;
-        auto resolver = [](const String& reference, uint16_t& applicationID) -> bool {
-          (void)reference;
-          applicationID = 0;
-          return false;
-        };
-        suite.expect(mothershipParseDeploymentPlanTlsPolicy(field.value, plan, resolver, &failure) == false, "mothership_parse_tls_policy_rejects_renew_lead_percent");
+        suite.expect(mothershipParseDeploymentPlanTlsPolicy(field.value, plan, &failure) == false, "mothership_parse_tls_policy_rejects_renew_lead_percent");
         suite.expect(failure.equal("tls invalid field"_ctv), "mothership_parse_tls_policy_rejects_renew_lead_percent_failure");
       }
     }

@@ -3634,7 +3634,6 @@ static void seedStatefulDeployRequestPlan(DeploymentPlan& plan, uint16_t applica
   plan.config.type = ApplicationType::stateful;
   plan.config.architecture = nametagCurrentBuildMachineArchitecture();
   plan.stateful.allowUpdateInPlace = true;
-  plan.stateful.seedingAlways = false;
   plan.stateful.neverShard = false;
   plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
   prodigyDeriveStatefulServicePrefixes(plan.stateful, applicationID);
@@ -29066,6 +29065,7 @@ static void testBrainReplicatedRuntimeForCancelledDeploymentIsDropped(TestSuite&
   thisBrain = previousBrain;
 }
 
+// Only a neverShard plan fixes its cardinality; an unbounded sharded plan does not.
 static void testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -29085,9 +29085,10 @@ static void testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(TestSuit
   deployment.plan.config.type = ApplicationType::stateful;
   deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
   deployment.plan.stateful.neverShard = false;
-  HorizontalScaler fixed = {};
-  fixed.lifetime = ApplicationLifetime::base; fixed.minValue = fixed.maxValue = 9;
-  deployment.plan.horizontalScalers = {fixed};
+  // Scalers have no bounds, so a sharded plan names no fixed cardinality.
+  HorizontalScaler unbounded = {};
+  unbounded.lifetime = ApplicationLifetime::base;
+  deployment.plan.horizontalScalers = {unbounded};
   deployment.nShardGroups = 0;
   brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
   brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
@@ -29103,23 +29104,10 @@ static void testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(TestSuit
   retained.shardGroup = 2; retained.state = ContainerState::healthy; retained.fragment = 1;
   BrainReplicatedContainerRuntimeState state = {};
   suite.expect(brain.captureReplicatedContainerRuntimeState(&retained, state) &&
-                   state.plan.nShardGroups == 3,
-               "allmasters_replay_preserves_fixed_immutable_plan_floor");
+                   state.plan.nShardGroups == 0,
+               "allmasters_replay_does_not_invent_a_floor_for_an_unbounded_sharded_plan");
 
   brain.recoveringPersistedNeuronInventory = true;
-  suite.expect(brain.applyReplicatedContainerRuntimeStateNow(state) ==
-                   Brain::ReplicatedContainerRuntimeStateApplyResult::applied &&
-                   deployment.nShardGroups == 3,
-               "allmasters_replay_restores_fixed_immutable_plan_floor_on_receive");
-  if (auto restored = brain.containers.find(retained.uuid); restored != brain.containers.end())
-  {
-    deployment.containers.erase(restored->second);
-    while (deployment.containersByShardGroup.eraseEntry(restored->second->shardGroup, restored->second)) {}
-    machine.removeContainerIndexEntry(restored->second->deploymentID, restored->second);
-    delete restored->second; brain.containers.erase(restored);
-  }
-
-  deployment.nShardGroups = 0;
   deployment.deferredStatefulTargetShardGroups = 4;
   state = {};
   suite.expect(brain.captureReplicatedContainerRuntimeState(&retained, state) &&

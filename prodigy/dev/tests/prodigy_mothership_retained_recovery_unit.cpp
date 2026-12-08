@@ -1288,11 +1288,9 @@ static void assertGraphReplicaSnapshotRecovery()
     plan.config.type = ApplicationType::stateful; plan.config.applicationID = app;
     plan.config.versionID = 1; plan.config.nLogicalCores = 1;
     plan.config.memoryMB = 128; plan.config.storageMB = 64;
-    plan.isStateful = true; plan.stateful.neverShard = true; plan.stateful.seedingAlways = true;
-    plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
-    plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, 3);
-    plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, 4);
-    plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
+    plan.isStateful = true; plan.stateful.neverShard = true;
+    prodigyDeriveStatefulServicePrefixes(plan.stateful, app);
+    plan.stateful.clientPrefix = 0; // a graph replica has no client role
     plan.whiteholes.emplace_back();
     ProdigyPersistentBrainSnapshot source = {};
     source.brainConfig.clusterUUID = 0x31; source.brainConfig.datacenterFragment = 7;

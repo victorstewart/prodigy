@@ -1,9 +1,10 @@
 // The checked-in Nametag database deployment plans are the only source of
 // truth for their stores' shape.  Each one must pass through Mothership's
 // deploy-plan parser and Brain's plan admission exactly as written.  The plans
-// name their application and ask for "+1": Mothership derives the application
-// ID, the version, the stateful role prefixes and the API credential
-// application, which this unit also covers for every plan.
+// name their application and carry no version or scaler bounds: Mothership
+// derives the application ID, assigns the version, and derives the stateful
+// role prefixes and the API credential application, which this unit also
+// covers for every plan.
 #include <services/debug.h>
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +26,7 @@
 #include <prodigy/mothership/mothership.cpp>
 #undef main
 #include <prodigy/deployment.plan.admission.h>
+#include <prodigy/retained.container.recovery.h>
 
 class TestSuite {
 public:
@@ -195,9 +197,8 @@ int main(void)
     if (fixture.horizontalScalers)
     {
       const HorizontalScaler& scaler = plan.horizontalScalers[0];
-      suite.expect(scaler.lifetime == ApplicationLifetime::base && scaler.minValue == 3 &&
-                       scaler.maxValue == maxStatefulHorizontalInstances,
-                   "nametag_hot_cold_plan_keeps_its_whole_group_horizontal_bounds");
+      suite.expect(scaler.lifetime == ApplicationLifetime::base && scaler.direction == Scaler::Direction::upscale,
+                   "nametag_hot_cold_plan_keeps_its_unbounded_base_horizontal_scaler");
     }
 
     // Brain admits it through the plan admission spinApplication runs
@@ -215,60 +216,6 @@ int main(void)
                      received.verticalScalers.size() == fixture.verticalScalers,
                  "nametag_database_plan_passes_brain_admission_after_the_spin_wire");
     if (!admission.empty()) basics_log("%s: brain admission failure: %s\n", fixture.file, admission.c_str());
-  }
-
-  // A stateful horizontal scaler bounds replicas in whole shard groups, and the
-  // mesh encoding expresses at most maxStatefulShardGroups of them.  Mothership
-  // and Brain both admit the last expressible bound and reject the next one.
-  {
-    std::ifstream source(std::string(PRODIGY_NAMETAG_DATABASE_PLAN_FIXTURES) + "/hot.deployment.plan.v1.json");
-    std::stringstream text;
-    text << source.rdbuf();
-    const std::string base = text.str();
-    const std::string configOpen = "\"config\": {";
-    const std::string maxField = "\"maxValue\": 3066";
-    const size_t config = base.find(configOpen);
-    const size_t maxValue = base.find(maxField);
-    suite.expect(source.is_open() && config != std::string::npos && maxValue != std::string::npos &&
-                     maxStatefulHorizontalInstances == 3066u,
-                 "stateful_scaler_ceiling_fixture_declares_a_bounded_base_scaler");
-    auto parseWithMax = [&](uint32_t bound, DeploymentPlan& plan, String& failure) -> bool {
-      std::string json = base;
-      json.replace(maxValue, maxField.size(), "\"maxValue\": " + std::to_string(bound));
-      json.insert(config + configOpen.size(), "\n    \"architecture\": \"x86_64\",");
-      return mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure);
-    };
-    if (config != std::string::npos && maxValue != std::string::npos)
-    {
-      DeploymentPlan atCeiling = {}, pastCeiling = {};
-      String failure = {};
-      const bool parsedAtCeiling = parseWithMax(maxStatefulHorizontalInstances, atCeiling, failure);
-      if (!parsedAtCeiling) basics_log("stateful scaler ceiling parse failure: %s\n", failure.c_str());
-      suite.expect(parsedAtCeiling && atCeiling.horizontalScalers.size() == 1 &&
-                       atCeiling.horizontalScalers[0].maxValue == 3066u,
-                   "mothership_admits_a_stateful_horizontal_scaler_max_of_3066");
-      failure.clear();
-      suite.expect(!parseWithMax(maxStatefulHorizontalInstances + 1u, pastCeiling, failure) && !failure.empty(),
-                   "mothership_rejects_a_stateful_horizontal_scaler_max_of_3067");
-
-      String admission = {};
-      suite.expect(parsedAtCeiling && prodigyValidateDeploymentPlanAdmission(atCeiling, admission) && admission.empty(),
-                   "brain_admits_a_stateful_horizontal_scaler_max_of_3066");
-      DeploymentPlan brainPastMax = atCeiling;
-      if (!brainPastMax.horizontalScalers.empty()) brainPastMax.horizontalScalers[0].maxValue = 3067u;
-      admission.clear();
-      suite.expect(parsedAtCeiling && !prodigyValidateDeploymentPlanAdmission(brainPastMax, admission) && !admission.empty(),
-                   "brain_rejects_a_stateful_horizontal_scaler_max_of_3067");
-      DeploymentPlan brainPastMin = atCeiling;
-      if (!brainPastMin.horizontalScalers.empty())
-      {
-        brainPastMin.horizontalScalers[0].minValue = 3067u;
-        brainPastMin.horizontalScalers[0].maxValue = 0;
-      }
-      admission.clear();
-      suite.expect(parsedAtCeiling && !prodigyValidateDeploymentPlanAdmission(brainPastMin, admission) && !admission.empty(),
-                   "brain_rejects_an_unbounded_stateful_horizontal_scaler_floor_of_3067");
-    }
   }
 
   // Canonical role numbering for every stateful store: clients 1, siblings 2,
@@ -339,12 +286,23 @@ int main(void)
       return !parsed && brainIdentity.reserveRequests == requestsBefore;
     };
 
-    std::string numeric = truth;
-    replaceOnce(numeric, "\"${application:Truth}\"", "10");
-    suite.expect(rejects(numeric), "numeric_config_application_id_is_rejected");
-    std::string numericString = truth;
-    replaceOnce(numericString, "\"${application:Truth}\"", "\"10\"");
-    suite.expect(rejects(numericString), "unsymbolic_config_application_id_string_is_rejected");
+    // A plan names its own application with top-level "name" only:
+    // config.applicationID is rejected in every form.
+    for (const char *applicationID : {"10", "\"10\"", "\"${application:Truth}\""})
+    {
+      std::string configured = truth;
+      replaceOnce(configured, "\"config\": {", std::string("\"config\": {\n    \"applicationID\": ") + applicationID + ",");
+      suite.expect(rejects(configured), "config_application_id_is_rejected");
+    }
+    std::string unnamed = truth;
+    replaceOnce(unnamed, "\"name\": \"Truth\",", "");
+    suite.expect(rejects(unnamed), "plan_without_a_name_is_rejected");
+    for (const char *name : {"\"\"", "\"bad name\"", "\"${application:Truth}\"", "10"})
+    {
+      std::string invalid = truth;
+      replaceOnce(invalid, "\"name\": \"Truth\"", std::string("\"name\": ") + name);
+      suite.expect(rejects(invalid), "plan_with_an_invalid_name_is_rejected");
+    }
 
     for (const char *field : {"clientPrefix", "siblingPrefix", "cousinPrefix", "seedingPrefix", "shardingPrefix"})
     {
@@ -354,47 +312,139 @@ int main(void)
     }
 
     std::string credentials = truth;
-    replaceOnce(credentials, "\"apiCredentials\": {", "\"apiCredentials\": {\n    \"applicationID\": \"${application:Truth}\",");
+    replaceOnce(credentials, "\"apiCredentials\": {", "\"apiCredentials\": {\n    \"applicationID\": 10,");
     suite.expect(rejects(credentials), "api_credentials_application_id_is_rejected");
 
-    std::string badVersion = truth;
-    replaceOnce(badVersion, "\"+1\"", "\"+2\"");
-    suite.expect(rejects(badVersion), "version_strings_other_than_plus_one_are_rejected");
-  }
+    // Mothership assigns every version; a plan never names one.
+    for (const char *version : {"\"+1\"", "1", "9"})
+    {
+      std::string versioned = truth;
+      replaceOnce(versioned, "\"config\": {", std::string("\"config\": {\n    \"versionID\": ") + version + ",");
+      suite.expect(rejects(versioned), "config_version_id_is_rejected");
+    }
 
-  // tls.applicationID names the plan's own application and resolves to the
-  // same derived ID; a numeric or foreign name is rejected.
-  {
-    const std::string truth = nametagFixtureWithArchitecture("truth.deployment.plan.v1.json");
-    auto withTls = [&](const std::string& application, DeploymentPlan& plan) {
-      std::string json = truth;
-      replaceOnce(json, "\"apiCredentials\": {", "\"tls\": {\"applicationID\": " + application + "},\n  \"apiCredentials\": {");
+    // Every stateful application is durable: the memory-only flag is gone.
+    for (const char *value : {"true", "false"})
+    {
+      std::string seeding = truth;
+      replaceOnce(seeding, "\"stateful\": {", std::string("\"stateful\": {\n    \"seedingAlways\": ") + value + ",");
+      suite.expect(rejects(seeding), "stateful_seeding_always_is_rejected");
+    }
+
+    // Scalers have no plan bounds, horizontal (Hot) or vertical (Truth).
+    const std::string hot = nametagFixtureWithArchitecture("hot.deployment.plan.v1.json");
+    for (const char *bound : {"minValue", "maxValue"})
+    {
+      std::string horizontal = hot;
+      replaceOnce(horizontal, "\"lifetime\": \"ApplicationLifetime::base\"",
+                  std::string("\"lifetime\": \"ApplicationLifetime::base\",\n      \"") + bound + "\": 3");
+      suite.expect(rejects(horizontal), "horizontal_scaler_bound_is_rejected");
+      std::string vertical = truth;
+      replaceOnce(vertical, "\"increment\": 256", std::string("\"increment\": 256,\n      \"") + bound + "\": 4096");
+      suite.expect(rejects(vertical), "vertical_scaler_bound_is_rejected");
+    }
+    DeploymentPlan unboundedHot = {}, unboundedTruth = {};
+    String unboundedFailure = {};
+    suite.expect(mothership.unitTestPrepareDeploymentPlan("local", hot.c_str(), unboundedHot, unboundedFailure) &&
+                     unboundedHot.horizontalScalers.size() == 1 &&
+                     mothership.unitTestPrepareDeploymentPlan("local", truth.c_str(), unboundedTruth, unboundedFailure) &&
+                     unboundedTruth.verticalScalers.size() == 1,
+                 "unbounded_scalers_are_accepted");
+
+    // An empty scaler list may accompany a populated one in either order;
+    // only populating both is rejected.
+    auto accepts = [&](const std::string& json, DeploymentPlan& plan) {
       String failure = {};
       return mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure);
     };
-    DeploymentPlan named = {}, numeric = {}, foreign = {};
-    suite.expect(withTls("\"${application:Truth}\"", named) && named.hasTlsIssuancePolicy &&
-                     named.tlsIssuancePolicy.applicationID == MeshRegistry::Truth::applicationID,
-                 "tls_application_name_resolves_to_the_derived_application_id");
-    suite.expect(!withTls("10", numeric), "numeric_tls_application_id_is_rejected");
-    suite.expect(!withTls("\"${application:Hot}\"", foreign), "tls_application_naming_another_application_is_rejected");
+    std::string verticalFirst = truth;
+    replaceOnce(verticalFirst, "\"horizontalScalers\": [],\n", "");
+    replaceOnce(verticalFirst, "\"whiteholes\": [],", "\"horizontalScalers\": [],\n  \"whiteholes\": [],");
+    DeploymentPlan emptyHorizontalBefore = {}, emptyHorizontalAfter = {};
+    suite.expect(truth.find("\"horizontalScalers\": [],") != std::string::npos &&
+                     verticalFirst.find("\"horizontalScalers\": [],\n  \"whiteholes\"") != std::string::npos &&
+                     accepts(truth, emptyHorizontalBefore) && emptyHorizontalBefore.horizontalScalers.empty() &&
+                     emptyHorizontalBefore.verticalScalers.size() == 1 &&
+                     accepts(verticalFirst, emptyHorizontalAfter) && emptyHorizontalAfter.horizontalScalers.empty() &&
+                     emptyHorizontalAfter.verticalScalers.size() == 1,
+                 "empty_horizontal_scalers_accompany_populated_vertical_scalers");
+    std::string horizontalLast = hot;
+    replaceOnce(horizontalLast, "\"verticalScalers\": [],\n", "");
+    replaceOnce(horizontalLast, "\"moveConstructively\":", "\"verticalScalers\": [],\n  \"moveConstructively\":");
+    DeploymentPlan emptyVerticalAfter = {}, emptyVerticalBefore = {};
+    suite.expect(hot.find("\"verticalScalers\": [],") != std::string::npos &&
+                     horizontalLast.find("\"verticalScalers\": [],\n  \"moveConstructively\"") != std::string::npos &&
+                     accepts(hot, emptyVerticalAfter) && emptyVerticalAfter.verticalScalers.empty() &&
+                     emptyVerticalAfter.horizontalScalers.size() == 1 &&
+                     accepts(horizontalLast, emptyVerticalBefore) && emptyVerticalBefore.verticalScalers.empty() &&
+                     emptyVerticalBefore.horizontalScalers.size() == 1,
+                 "empty_vertical_scalers_accompany_populated_horizontal_scalers");
+    std::string bothScalers = hot;
+    replaceOnce(bothScalers, "\"verticalScalers\": [],",
+                "\"verticalScalers\": [{\"name\": \"ScalingDimension::memory\", \"resource\": \"ScalingDimension::memory\", "
+                "\"percentile\": 90.0, \"lookbackSeconds\": 300, \"threshold\": 80.0, \"direction\": \"upscale\", \"increment\": 256}],");
+    suite.expect(bothScalers != hot && rejects(bothScalers), "populated_horizontal_and_vertical_scalers_are_rejected");
+
+    // canariesMustLiveForMinutes 0 restates the default: accepted without
+    // canaries, rejected with them, and a graph plan that states it is the
+    // same canonical plan Brain recognises without it.
+    const std::string radar = nametagFixtureWithArchitecture("radar.deployment.plan.v1.json");
+    std::string radarStated = radar;
+    replaceOnce(radarStated, "\"canaryCount\": 0,", "\"canaryCount\": 0,\n  \"canariesMustLiveForMinutes\": 0,");
+    DeploymentPlan radarImplicit = {}, radarExplicit = {};
+    const bool radarParsed = accepts(radar, radarImplicit);
+    suite.expect(radarStated != radar && radarParsed && accepts(radarStated, radarExplicit) &&
+                     radarExplicit.canaryCount == 0 && radarExplicit.canariesMustLiveForMinutes == 0,
+                 "explicit_zero_canary_lifetime_is_accepted_without_canaries");
+    suite.expect(radarParsed && prodigyGraphDeploymentPlanCanonical(radarImplicit, false) &&
+                     prodigyGraphDeploymentPlanCanonical(radarExplicit, false),
+                 "explicit_zero_canary_lifetime_keeps_the_graph_plan_canonical");
+    std::string truthZero = truth;
+    replaceOnce(truthZero, "\"canariesMustLiveForMinutes\": 1,", "\"canariesMustLiveForMinutes\": 0,");
+    DeploymentPlan truthExplicit = {};
+    suite.expect(truthZero != truth && accepts(truthZero, truthExplicit) && truthExplicit.canariesMustLiveForMinutes == 0,
+                 "explicit_zero_canary_lifetime_is_accepted_on_a_store_plan");
+    std::string canariesWithoutLifetime = truthZero;
+    replaceOnce(canariesWithoutLifetime, "\"canaryCount\": 0,", "\"canaryCount\": 1,");
+    suite.expect(canariesWithoutLifetime != truthZero && rejects(canariesWithoutLifetime),
+                 "canaries_require_a_positive_lifetime");
+    std::string negativeLifetime = truth;
+    replaceOnce(negativeLifetime, "\"canariesMustLiveForMinutes\": 1,", "\"canariesMustLiveForMinutes\": -1,");
+    suite.expect(negativeLifetime != truth && rejects(negativeLifetime), "negative_canary_lifetime_is_rejected");
+  }
+
+  // tls issues for the plan's own application: its ID is the one "name"
+  // resolves to, and tls.applicationID is rejected in every form.
+  {
+    const std::string truth = nametagFixtureWithArchitecture("truth.deployment.plan.v1.json");
+    auto withTls = [&](const std::string& body, DeploymentPlan& plan) {
+      std::string json = truth;
+      replaceOnce(json, "\"apiCredentials\": {", "\"tls\": {" + body + "},\n  \"apiCredentials\": {");
+      String failure = {};
+      return mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure);
+    };
+    DeploymentPlan issued = {}, symbolic = {}, numeric = {};
+    suite.expect(withTls("\"enablePerContainerLeafs\": true", issued) && issued.hasTlsIssuancePolicy &&
+                     issued.tlsIssuancePolicy.applicationID == MeshRegistry::Truth::applicationID,
+                 "tls_issues_for_the_plan_named_application");
+    suite.expect(!withTls("\"applicationID\": \"${application:Truth}\"", symbolic), "symbolic_tls_application_id_is_rejected");
+    suite.expect(!withTls("\"applicationID\": 10", numeric), "numeric_tls_application_id_is_rejected");
   }
 
   // Application identity: reserve-if-missing by name.
   {
     const std::string base = nametagFixtureWithArchitecture("truth.deployment.plan.v1.json");
-    auto prepareAs = [&](const char *name, const char *version, DeploymentPlan& plan) {
+    auto prepareAs = [&](const char *name, DeploymentPlan& plan) {
       std::string json = base;
-      replaceOnce(json, "${application:Truth}", std::string("${application:") + name + "}");
-      replaceOnce(json, "\"+1\"", version);
+      replaceOnce(json, "\"name\": \"Truth\"", std::string("\"name\": \"") + name + "\"");
       String failure = {};
       const bool parsed = mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure);
-      if (!parsed) basics_log("identity prepare %s %s failure: %s\n", name, version, failure.c_str());
+      if (!parsed) basics_log("identity prepare %s failure: %s\n", name, failure.c_str());
       return parsed;
     };
 
     DeploymentPlan fresh = {};
-    suite.expect(prepareAs("PlanIdentityFresh", "\"+1\"", fresh) && brainIdentity.lastCreateIfMissing &&
+    suite.expect(prepareAs("PlanIdentityFresh", fresh) && brainIdentity.lastCreateIfMissing &&
                      brainIdentity.lastRequestedApplicationID == 0 && fresh.config.applicationID >= 11 &&
                      !MeshRegistry::applicationNameMappings.contains(fresh.config.applicationID) &&
                      brainIdentity.reserved.contains("PlanIdentityFresh"_ctv),
@@ -403,51 +453,42 @@ int main(void)
                      prodigyStatefulServicePrefixesDerived(fresh.stateful, fresh.config.applicationID),
                  "reserved_application_id_drives_credentials_and_prefixes");
     DeploymentPlan freshAgain = {};
-    suite.expect(prepareAs("PlanIdentityFresh", "\"+1\"", freshAgain) &&
+    suite.expect(prepareAs("PlanIdentityFresh", freshAgain) &&
                      freshAgain.config.applicationID == fresh.config.applicationID,
                  "reserved_application_name_resolves_to_the_same_id");
 
     // A battery pre-reserves name -> ID; the plan's name resolves to it.
     brainIdentity.reserved.insert_or_assign("profileSnapshotRenderer"_ctv, uint16_t(17));
     DeploymentPlan renderer = {};
-    suite.expect(prepareAs("profileSnapshotRenderer", "\"+1\"", renderer) && renderer.config.applicationID == 17,
+    suite.expect(prepareAs("profileSnapshotRenderer", renderer) && renderer.config.applicationID == 17,
                  "pre_reserved_application_name_resolves_to_its_reserved_id");
     DeploymentPlan pulse = {};
-    suite.expect(prepareAs("Pulse", "\"+1\"", pulse) && pulse.config.applicationID == MeshRegistry::Pulse::applicationID,
+    suite.expect(prepareAs("Pulse", pulse) && pulse.config.applicationID == MeshRegistry::Pulse::applicationID,
                  "mesh_registry_application_name_keeps_its_pre_seeded_id");
   }
 
-  // Sequential versions from Brain's reported current version.
+  // Mothership assigns versions from Brain's reported current version: 1 for
+  // a never-deployed application, then the current version plus one on every
+  // submit (a task resubmission included).
   {
     const std::string base = nametagFixtureWithArchitecture("truth.deployment.plan.v1.json");
-    auto prepareVersion = [&](const std::string& version, DeploymentPlan& plan) {
-      std::string json = base;
-      replaceOnce(json, "\"+1\"", version);
+    auto prepare = [&](DeploymentPlan& plan) {
       String failure = {};
-      return mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure);
+      return mothership.unitTestPrepareDeploymentPlan("local", base.c_str(), plan, failure);
     };
     brainIdentity.currentVersion.erase(MeshRegistry::Truth::applicationID);
     DeploymentPlan first = {};
-    suite.expect(prepareVersion("\"+1\"", first) && first.config.versionID == 1,
-                 "plus_one_version_of_a_never_deployed_application_is_1");
+    suite.expect(prepare(first) && first.config.versionID == 1, "first_deployment_is_assigned_version_1");
+    // Brain now reports the deployed version 1 as current.
+    brainIdentity.currentVersion.insert_or_assign(MeshRegistry::Truth::applicationID, first.config.versionID);
+    DeploymentPlan second = {};
+    suite.expect(prepare(second) && second.config.versionID == 2, "next_submit_is_assigned_version_2");
     brainIdentity.currentVersion.insert_or_assign(MeshRegistry::Truth::applicationID, uint64_t(7));
-    DeploymentPlan next = {};
-    suite.expect(prepareVersion("\"+1\"", next) && next.config.versionID == 8,
-                 "plus_one_version_is_the_current_version_plus_one");
-    DeploymentPlan explicitNext = {};
-    suite.expect(prepareVersion("9", explicitNext) && explicitNext.config.versionID == 9,
-                 "explicit_version_above_current_is_accepted");
-    DeploymentPlan same = {}, lower = {};
-    suite.expect(!prepareVersion("7", same), "explicit_version_equal_to_current_is_rejected");
-    suite.expect(!prepareVersion("3", lower), "explicit_version_below_current_is_rejected");
-
-    // A task replays its current version through Brain's fingerprinted record.
-    MothershipDeploymentPlanVersionRequest replay = {};
-    replay.explicitVersionID = 7;
-    uint64_t resolved = 0;
-    suite.expect(mothershipResolveDeploymentPlanVersionID(replay, ApplicationType::task, 7, resolved) && resolved == 7 &&
-                     !mothershipResolveDeploymentPlanVersionID(replay, ApplicationType::stateless, 7, resolved),
-                 "only_a_task_may_resubmit_its_current_version");
+    DeploymentPlan later = {};
+    suite.expect(prepare(later) && later.config.versionID == 8, "submit_is_assigned_the_current_version_plus_one");
+    uint64_t exhausted = 0;
+    suite.expect(!mothershipAssignDeploymentPlanVersionID(mothershipMaxDeploymentVersionID, exhausted) && exhausted == 0,
+                 "version_assignment_fails_closed_when_the_version_space_is_exhausted");
     brainIdentity.currentVersion.erase(MeshRegistry::Truth::applicationID);
   }
 

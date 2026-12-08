@@ -4008,38 +4008,11 @@ private:
     }
   }
 
-  void horizontalScalerBounds(uint32_t& baseMin, uint32_t& baseMax,
-                              uint32_t& surgeMin, uint32_t& surgeMax) const
-  {
-    baseMin = baseMax = surgeMin = surgeMax = 0;
-    auto mergeBounds = [](const HorizontalScaler& scaler, uint32_t& minBound, uint32_t& maxBound) {
-      minBound = std::max(minBound, scaler.minValue);
-      if (scaler.maxValue > 0 && (maxBound == 0 || scaler.maxValue < maxBound))
-        maxBound = scaler.maxValue;
-    };
-    for (const HorizontalScaler& scaler : plan.horizontalScalers)
-    {
-      if (scaler.lifetime == ApplicationLifetime::base) mergeBounds(scaler, baseMin, baseMax);
-      else if (scaler.lifetime == ApplicationLifetime::surge) mergeBounds(scaler, surgeMin, surgeMax);
-    }
-  }
-
   // A neverShard store keeps one shard group for its lifetime: it grows only
   // vertically, never by adding a group.
   bool statefulHorizontalGrowthRefused(void) const
   {
     return plan.isStateful && plan.stateful.neverShard;
-  }
-
-  uint32_t statefulFloorShardGroups(uint32_t baseMin, uint32_t baseMax) const
-  {
-    if (!plan.isStateful || plan.stateful.neverShard) return 0;
-    uint32_t groups = uint32_t((uint64_t(baseMin) + uint64_t(statefulShardGroupReplicaCount) - 1ull) /
-                               uint64_t(statefulShardGroupReplicaCount));
-    // A partial group is not constructible, so the maximum wins over an
-    // incompatible minimum at the next complete group.
-    if (baseMax > 0) groups = std::min(groups, baseMax / statefulShardGroupReplicaCount);
-    return groups;
   }
 
   // The mesh service encoding expresses at most maxStatefulShardGroups groups
@@ -4100,18 +4073,9 @@ private:
         state = DeploymentState::failed;
         return;
       }
-      // Only a genuinely empty genesis can choose its final floor before any
-      // server advertises ownership. Existing and authority-owned topologies
-      // retain their current recovery and growth paths.
-      if (state == DeploymentState::none && previous == nullptr && containers.empty() &&
-          toSchedule.empty() && waitingOnContainers.empty() &&
-          !materializedStatefulRecoveryOwnsTransition && !hasRetainedStorageRecoverySource &&
-          deferredStatefulTargetShardGroups == 0 && authoritativeGroups == 0)
-      {
-        uint32_t baseMin, baseMax, surgeMin, surgeMax;
-        horizontalScalerBounds(baseMin, baseMax, surgeMin, surgeMax);
-        nShardGroups = std::max(nShardGroups, statefulFloorShardGroups(baseMin, baseMax));
-      }
+      // A fresh stateful application starts at one shard group; a deployed
+      // one keeps its existing groups.  Scalers then grow it one group at a
+      // time.
       if (!statefulShardGroupGrowthAdmissible(nShardGroups, "calculateTargets")) {
         nShardGroups = nTargetBase = 0;
         state = DeploymentState::failed;
@@ -4188,10 +4152,10 @@ public:
 
   // Runtime inventory is allowed to be copied only from a stable deployment.
   // In particular, a cold master may briefly have no indexed containers before
-  // the authenticated inventory barrier restores them.  For a fixed all-master
-  // plan, its complete base floor is immutable plan authority, not an inferred
-  // count of those transient rows.  Use it only to avoid serializing a zero
-  // cardinality while there is no topology transition or deferred scale intent.
+  // the authenticated inventory barrier restores them.  Only a neverShard
+  // all-master plan fixes its cardinality (one group) as immutable plan
+  // authority; use it only to avoid serializing a zero cardinality while there
+  // is no topology transition or deferred scale intent.
   uint32_t stableAllMastersRuntimePlanShardGroupFloor(void) const
   {
     if (!plan.isStateful || plan.stateful.writerMode != StatefulWriterMode::allMasters ||
@@ -4211,18 +4175,9 @@ public:
     {
       return 1;
     }
-    uint32_t baseMin, baseMax, surgeMin, surgeMax;
-    horizontalScalerBounds(baseMin, baseMax, surgeMin, surgeMax);
-    const uint32_t floor = statefulFloorShardGroups(baseMin, baseMax);
-    // An elastic or incomplete base is not a safe replacement for a durable
-    // serving decision.  The serialized replay fallback applies solely to a
-    // fixed, complete all-master cohort such as 9 replicas / 3 shard groups.
-    if (floor == 0 || floor > maxStatefulShardGroups || baseMin != baseMax ||
-        baseMin != floor * statefulShardGroupReplicaCount)
-    {
-      return 0;
-    }
-    return floor;
+    // Scalers have no bounds, so a sharded plan names no fixed cardinality: an
+    // elastic base is not a safe replacement for a durable serving decision.
+    return 0;
   }
 
   void applyCommittedPlacementPolicy(const ProdigyDeploymentPlacementPolicy& policy)
@@ -6894,9 +6849,6 @@ private:
       bool surgeUp = false;
       bool surgeDown = false;
 
-      uint32_t baseMin, baseMax, surgeMin, surgeMax;
-      horizontalScalerBounds(baseMin, baseMax, surgeMin, surgeMax);
-
       reapResponses(plan.horizontalScalers, [&](const HorizontalScaler& scaler, bool scaleUp) -> void {
         if (scaleUp)
         {
@@ -6942,32 +6894,6 @@ private:
         // A neverShard store never adds a shard group; it scales vertically.
         if (statefulHorizontalGrowthRefused()) baseUp = surgeUp = false;
         surgeDown = false;
-
-        // A stateful base floor is a topology requirement, not evidence of
-        // current load.  Preserve the normal metric path below, but request
-        // the required shard groups through the durable deferred-growth owner
-        // even when no metric has arrived (or its observed value is zero).
-        // Stateful shard groups have exactly three replicas.  Graph services
-        // and never-shard deployments retain their canonical one-group shape.
-        const uint32_t floorShardGroups = statefulFloorShardGroups(baseMin, baseMax);
-        if (floorShardGroups > nShardGroups)
-        {
-          uint32_t queuedShardGroups = std::max(deferredStatefulTargetShardGroups, nShardGroups);
-          if (queuedShardGroups < floorShardGroups)
-          {
-            requestDeferredStatefulShardGrowth(floorShardGroups - queuedShardGroups);
-          }
-
-          // The deferred owner creates one group only after the preceding
-          // group reaches its readiness/culling barrier.  Do not construct a
-          // second group directly from this autoscale tick.
-          dispatchDeferredStatefulScaleIntent();
-          // A queued floor owns this evaluation even when the deferred owner
-          // cannot dispatch yet (for example, a topology upgrade or a prior
-          // group is still pending).  Falling through to metric scaling here
-          // would append a second request beyond the bounded floor.
-          co_return;
-        }
       }
 
       // A stateful base step adds a whole shard group; refuse it once the
@@ -7031,20 +6957,13 @@ private:
           }
         }
 
-        auto clampTarget = [](uint32_t value, uint32_t minBound, uint32_t maxBound) -> uint32_t {
-          if (value < minBound)
-          {
-            value = minBound;
-          }
-          if (maxBound > 0 && value > maxBound)
-          {
-            value = maxBound;
-          }
-          return value;
-        };
-
-        nTargetBase = clampTarget(nTargetBase, baseMin, baseMax);
-        nTargetSurge = clampTarget(nTargetSurge, surgeMin, surgeMax);
+        // Scalers have no bounds: a stateless base never shrinks below the
+        // plan's nBase, and growth continues until placement runs out of
+        // machines and asks for more.
+        if (plan.isStateful == false && nTargetBase < plan.stateless.nBase)
+        {
+          nTargetBase = plan.stateless.nBase;
+        }
 
         const bool baseChanged = (nTargetBase != beforeBase);
         const bool surgeChanged = (nTargetSurge != beforeSurge);
@@ -7112,54 +7031,6 @@ private:
       int32_t cpuDiff = 0;
       int32_t memoryDiff = 0;
       int32_t storageDiff = 0;
-      uint32_t cpuMin = 0;
-      uint32_t cpuMax = 0;
-      uint32_t memoryMin = 0;
-      uint32_t memoryMax = 0;
-      uint32_t storageMin = 0;
-      uint32_t storageMax = 0;
-
-      auto mergeResourceBounds = [](const VerticalScaler& scaler, uint32_t& minBound, uint32_t& maxBound) -> void {
-        if (scaler.minValue > minBound)
-        {
-          minBound = scaler.minValue;
-        }
-
-        if (scaler.maxValue > 0)
-        {
-          if (maxBound == 0 || scaler.maxValue < maxBound)
-          {
-            maxBound = scaler.maxValue;
-          }
-        }
-      };
-
-      for (const VerticalScaler& scaler : plan.verticalScalers)
-      {
-        switch (scaler.resource)
-        {
-          case ScalingDimension::cpu:
-            {
-              mergeResourceBounds(scaler, cpuMin, cpuMax);
-              break;
-            }
-          case ScalingDimension::memory:
-            {
-              mergeResourceBounds(scaler, memoryMin, memoryMax);
-              break;
-            }
-          case ScalingDimension::storage:
-            {
-              mergeResourceBounds(scaler, storageMin, storageMax);
-              break;
-            }
-          case ScalingDimension::runtimeIngressQueueWaitComposite:
-          case ScalingDimension::runtimeIngressHandlerComposite:
-            {
-              break;
-            }
-        }
-      }
 
       reapResponses(plan.verticalScalers, [&](const VerticalScaler& scaler, bool scaleUp) -> void {
         switch (scaler.resource)
@@ -7273,16 +7144,10 @@ private:
         return (magnitude >= base) ? 0 : (base - magnitude);
       };
 
-      auto clampTarget = [](uint32_t value, uint32_t minBound, uint32_t maxBound) -> uint32_t {
-        if (value < minBound)
-        {
-          value = minBound;
-        }
-        if (maxBound > 0 && value > maxBound)
-        {
-          value = maxBound;
-        }
-        return value;
+      // Vertical scalers have no bounds: resources never shrink below the
+      // plan's own request and grow until the next size no longer fits.
+      auto floorTarget = [](uint32_t value, uint32_t floor) -> uint32_t {
+        return value < floor ? floor : value;
       };
 
       auto adjustmentFromTarget = [](uint32_t base, uint32_t target) -> int32_t {
@@ -7303,27 +7168,9 @@ private:
       int32_t nextAdjustment_memoryMB = addSignedDelta(verticalAdjustment_memoryMB, memoryDiff);
       int32_t nextAdjustment_storageMB = addSignedDelta(verticalAdjustment_storageMB, storageDiff);
 
-      uint32_t cpuFloor = cpuMin;
-      if (cpuFloor < verticalResourceBase_nLogicalCores)
-      {
-        cpuFloor = verticalResourceBase_nLogicalCores;
-      }
-
-      uint32_t memoryFloor = memoryMin;
-      if (memoryFloor < verticalResourceBase_memoryMB)
-      {
-        memoryFloor = verticalResourceBase_memoryMB;
-      }
-
-      uint32_t storageFloor = storageMin;
-      if (storageFloor < verticalResourceBase_storageMB)
-      {
-        storageFloor = verticalResourceBase_storageMB;
-      }
-
-      const uint32_t nextCores = clampTarget(applySignedAdjustment(verticalResourceBase_nLogicalCores, nextAdjustment_nLogicalCores), cpuFloor, cpuMax);
-      const uint32_t nextMemoryMB = clampTarget(applySignedAdjustment(verticalResourceBase_memoryMB, nextAdjustment_memoryMB), memoryFloor, memoryMax);
-      const uint32_t nextStorageMB = clampTarget(applySignedAdjustment(verticalResourceBase_storageMB, nextAdjustment_storageMB), storageFloor, storageMax);
+      const uint32_t nextCores = floorTarget(applySignedAdjustment(verticalResourceBase_nLogicalCores, nextAdjustment_nLogicalCores), verticalResourceBase_nLogicalCores);
+      const uint32_t nextMemoryMB = floorTarget(applySignedAdjustment(verticalResourceBase_memoryMB, nextAdjustment_memoryMB), verticalResourceBase_memoryMB);
+      const uint32_t nextStorageMB = floorTarget(applySignedAdjustment(verticalResourceBase_storageMB, nextAdjustment_storageMB), verticalResourceBase_storageMB);
 
       nextAdjustment_nLogicalCores = adjustmentFromTarget(verticalResourceBase_nLogicalCores, nextCores);
       nextAdjustment_memoryMB = adjustmentFromTarget(verticalResourceBase_memoryMB, nextMemoryMB);
@@ -11024,7 +10871,6 @@ public:
               ((plan.stateful.writerMode == StatefulWriterMode::allMasters) ||
                (!masterForShardGroup.contains(container->shardGroup) &&
                 !routineStatefulPredecessorOwnsClient(container->shardGroup)));
-          definitionContext.seedingAlways = plan.stateful.seedingAlways;
           definitionContext.dataStrategy = work.data;
           definitionContext.nShardGroups = nShardGroups;
           if (work.data == DataStrategy::sharding)

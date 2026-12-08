@@ -4493,11 +4493,6 @@ public:
 
   bool allowUpdateInPlace; // for some versions we might not allow this so that we can change data formats etc
 
-  // Only changelog/update-style construction consults this flag. Genesis launch still starts empty without
-  // requesting seeding. Ephemeral, in-memory-only databases like graph services need restart/update construction
-  // to seed from siblings because changelog replay alone cannot rebuild them.
-  bool seedingAlways;
-
   // if we autoscaled the resources when (neverShard == true) then we'd have to include logic about what to do when the instances don't fit on any machine type
   // and then also when a new application version was submitted we'd have to choose the larger of the two
   bool neverShard;
@@ -4515,7 +4510,14 @@ static void serialize(S&& serializer, StatefulDeploymentPlan& plan)
   serializer.value8b(plan.shardingPrefix);
 
   serializer.value1b(plan.allowUpdateInPlace);
-  serializer.value1b(plan.seedingAlways);
+  // Retired seedingAlways byte: every stateful application is durable.  It is
+  // written as zero; a persisted memory-only plan fails closed instead of
+  // being reinterpreted as durable.
+  uint8_t retiredSeedingAlways = 0;
+  serializer.value1b(retiredSeedingAlways);
+  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+    if (retiredSeedingAlways != 0)
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
   serializer.value1b(plan.neverShard);
   // Preserve legacy local/all-masters bytes. The retired global single-writer
   // value and anything above it fail closed.
@@ -4534,6 +4536,23 @@ static inline uint64_t prodigyRuntimeStatefulServicePrefix(uint16_t applicationI
 // them from the application ID with the canonical MeshStatefulRole numbering
 // and Brain admits only that derivation; the fields stay in the durable plan
 // because the wire and persisted formats carry them.
+// A reserved application name: 1-96 characters of [A-Za-z0-9_.-].  Brain's
+// reservation and a deployment plan's top-level "name" share this rule.
+static inline bool prodigyApplicationNameValid(const String& applicationName)
+{
+  const uint64_t n = applicationName.size();
+  if (n == 0 || n > 96) return false;
+  const char *chars = reinterpret_cast<const char *>(applicationName.data());
+  for (uint64_t i = 0; i < n; ++i)
+  {
+    const char c = chars[i];
+    const bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    const bool digit = c >= '0' && c <= '9';
+    if (!alpha && !digit && c != '_' && c != '-' && c != '.') return false;
+  }
+  return true;
+}
+
 static inline void prodigyDeriveStatefulServicePrefixes(StatefulDeploymentPlan& plan, uint16_t applicationID)
 {
   plan.clientPrefix = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::clients);
@@ -10558,9 +10577,9 @@ public:
   uint32_t lookbackSeconds;
   double threshold;
   Direction direction = Direction::upscale; // some applications (like databases) might not downscale ever
-  // Hard bounds for scaler-controlled targets. Zero means "unset/unbounded".
-  uint32_t minValue = 0;
-  uint32_t maxValue = 0;
+  // A scaler has no bounds: it grows while its metric says so until the
+  // cluster runs out of resources.  Floors are the plan's own stateless.nBase
+  // and config resources, and a stateful application's current shard groups.
 };
 
 class ProdigyMetrics {
@@ -10742,8 +10761,12 @@ static void serialize(S&& serializer, Scaler& scaler)
   serializer.value4b(scaler.lookbackSeconds);
   serializer.value8b(scaler.threshold);
   serializer.value1b(scaler.direction);
-  serializer.value4b(scaler.minValue);
-  serializer.value4b(scaler.maxValue);
+  // The retired minValue/maxValue bytes keep persisted and peer plans
+  // byte-compatible.  They are written as zero and ignored on read.
+  uint32_t retiredBound = 0;
+  serializer.value4b(retiredBound);
+  retiredBound = 0;
+  serializer.value4b(retiredBound);
 }
 
 class HorizontalScaler : public Scaler {
@@ -11932,31 +11955,6 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   serializer.object(plan.apiCredentialPolicy);
 }
 
-// A stateful horizontal scaler bounds replicas, which Brain adds one whole
-// shard group (statefulShardGroupReplicaCount replicas) at a time.  The mesh
-// service encoding expresses at most maxStatefulShardGroups groups, so a bound
-// above maxStatefulHorizontalInstances could never be honored.  Mothership's
-// deploy parser and Brain's plan admission share this rule.
-static inline bool prodigyValidateStatefulHorizontalScalerBounds(const DeploymentPlan& plan, String& failure)
-{
-  failure.clear();
-  if (plan.isStateful == false)
-  {
-    return true;
-  }
-
-  for (const HorizontalScaler& scaler : plan.horizontalScalers)
-  {
-    if (scaler.maxValue > maxStatefulHorizontalInstances || scaler.minValue > maxStatefulHorizontalInstances)
-    {
-      failure.assign("invalid plan: stateful horizontalScalers minValue/maxValue cannot exceed 3066 replicas (1022 shard groups of 3)"_ctv);
-      return false;
-    }
-  }
-
-  return true;
-}
-
 // The materialized recovery owner and the sealed retained-recovery preparer
 // must admit the same in-place stateful lineage.  Keep the compatibility
 // invariant with the durable plan type instead of duplicating it at either
@@ -11976,7 +11974,6 @@ static inline bool prodigyMaterializedStatefulRecoveryPlansAreCompatible(
          successor.stateful.cousinPrefix == active.stateful.cousinPrefix &&
          successor.stateful.seedingPrefix == active.stateful.seedingPrefix &&
          successor.stateful.shardingPrefix == active.stateful.shardingPrefix &&
-         successor.stateful.seedingAlways == active.stateful.seedingAlways &&
          successor.stateful.writerMode == active.stateful.writerMode;
 }
 

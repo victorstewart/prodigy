@@ -86,7 +86,7 @@ static void nametagPlansTakeGenericAdmission()
     HorizontalScaler grow = {};
     grow.name.assign("runtime.container.cpu_util_pct"_ctv);
     grow.percentile = 95; grow.lookbackSeconds = 60; grow.threshold = 75;
-    grow.lifetime = ApplicationLifetime::base; grow.minValue = 2; grow.maxValue = 8;
+    grow.lifetime = ApplicationLifetime::base;
     plan.horizontalScalers.push_back(grow);
     VerticalScaler resize = {};
     resize.name.assign("runtime.container.memory_util_pct"_ctv);

@@ -301,8 +301,8 @@ static inline bool mothershipParseStringArray(
   return true;
 }
 
-// apiCredentials names no application: its applicationID is always
-// config.applicationID, which Mothership resolves and copies in after the
+// apiCredentials names no application: its applicationID is always the ID
+// the plan's top-level "name" resolves to, which Mothership copies in after the
 // whole plan is parsed (mothershipDeriveDeploymentPlanApiCredentialsApplication).
 static inline bool mothershipParseDeploymentPlanApiCredentials(
     const simdjson::dom::element& value,
@@ -327,7 +327,7 @@ static inline bool mothershipParseDeploymentPlanApiCredentials(
     if (fields.insert(key).second == false)
       return reject("apiCredentials contains a duplicate field");
     if (key.equal("applicationID"_ctv))
-      return reject("apiCredentials.applicationID is derived from config.applicationID and must not appear in a deployment plan");
+      return reject("apiCredentials.applicationID is derived from the plan name and must not appear in a deployment plan");
     else if (key.equal("requiredCredentialNames"_ctv))
     {
       sawNames = true;
@@ -382,46 +382,10 @@ static inline void mothershipDeriveDeploymentPlanApiCredentialsApplication(Deplo
   if (plan.hasApiCredentialPolicy) plan.apiCredentialPolicy.applicationID = plan.config.applicationID;
 }
 
-// config.versionID is "+1" (the application's current deployed version plus
-// one, or 1 when it was never deployed) or an explicit version above the
-// current one.  Brain's application report is the authority for "current".
-struct MothershipDeploymentPlanVersionRequest {
-  bool increment = false;
-  uint64_t explicitVersionID = 0;
-};
-
+// A plan never carries config.versionID: Mothership assigns 1 to an
+// application's first deployment and the current version plus one to every
+// later submit.  Brain's application report is the authority for "current".
 static constexpr uint64_t mothershipMaxDeploymentVersionID = (uint64_t(1) << 48) - 1;
-
-static inline bool mothershipParseDeploymentPlanVersionID(
-    const simdjson::dom::element& value,
-    MothershipDeploymentPlanVersionRequest& request,
-    String *failure = nullptr)
-{
-  request = {};
-  if (failure) failure->clear();
-  if (value.type() == simdjson::dom::element_type::STRING)
-  {
-    std::string_view text;
-    (void)value.get(text);
-    if (text == "+1")
-    {
-      request.increment = true;
-      return true;
-    }
-  }
-  else if (value.type() == simdjson::dom::element_type::INT64)
-  {
-    int64_t version = 0;
-    (void)value.get(version);
-    if (version > 0 && uint64_t(version) <= mothershipMaxDeploymentVersionID)
-    {
-      request.explicitVersionID = uint64_t(version);
-      return true;
-    }
-  }
-  if (failure) failure->assign("config.versionID requires a positive integer or \"+1\""_ctv);
-  return false;
-}
 
 // The application's current version: the highest version Brain reports for
 // any of its deployments (the live chain, or the newest failure without one).
@@ -433,44 +397,27 @@ static inline uint64_t mothershipCurrentApplicationVersionID(const ApplicationSt
   return current;
 }
 
-static inline bool mothershipResolveDeploymentPlanVersionID(
-    const MothershipDeploymentPlanVersionRequest& request,
-    ApplicationType type,
+static inline bool mothershipAssignDeploymentPlanVersionID(
     uint64_t currentVersionID,
     uint64_t& versionID,
     String *failure = nullptr)
 {
   if (failure) failure->clear();
   versionID = 0;
-  if (request.increment)
+  if (currentVersionID >= mothershipMaxDeploymentVersionID)
   {
-    if (currentVersionID >= mothershipMaxDeploymentVersionID)
-    {
-      if (failure) failure->assign("config.versionID \"+1\" would exceed the 48-bit version space"_ctv);
-      return false;
-    }
-    versionID = currentVersionID + 1;
-    return true;
+    if (failure) failure->assign("config.versionID cannot be assigned: the application's 48-bit version space is exhausted"_ctv);
+    return false;
   }
-  // Versions only move forward.  A task may resubmit its current version:
-  // Brain replays the fingerprinted execution record instead of running it.
-  if (request.explicitVersionID > currentVersionID ||
-      (type == ApplicationType::task && request.explicitVersionID == currentVersionID))
-  {
-    versionID = request.explicitVersionID;
-    return true;
-  }
-  if (failure)
-    failure->snprintf<"config.versionID {itoa} must be greater than the application's current version {itoa}"_ctv>(
-        request.explicitVersionID, currentVersionID);
-  return false;
+  versionID = currentVersionID + 1;
+  return true;
 }
 
-template <typename ResolveApplicationIDReference>
+// tls issues for the plan's own application (its top-level "name");
+// resolveDeploymentPlanIdentity fills applicationID from it.
 static inline bool mothershipParseDeploymentPlanTlsPolicy(
     const simdjson::dom::element& value,
     DeploymentPlan& plan,
-    ResolveApplicationIDReference&& resolveApplicationIDReference,
     String *failure = nullptr)
 {
   if (failure)
@@ -496,45 +443,12 @@ static inline bool mothershipParseDeploymentPlanTlsPolicy(
 
     if (key.equal("applicationID"_ctv))
     {
-      if (subfield.value.type() == simdjson::dom::element_type::INT64)
+      if (failure)
       {
-        int64_t parsed = 0;
-        (void)subfield.value.get(parsed);
-        if (parsed <= 0 || parsed > UINT16_MAX)
-        {
-          if (failure)
-          {
-            failure->assign("tls.applicationID invalid"_ctv);
-          }
-
-          return false;
-        }
-
-        policy.applicationID = static_cast<uint16_t>(parsed);
+        failure->assign("tls.applicationID is removed: tls issues for the plan's own application (its top-level \"name\")"_ctv);
       }
-      else if (subfield.value.type() == simdjson::dom::element_type::STRING)
-      {
-        String reference = {};
-        reference.setInvariant(subfield.value.get_c_str());
-        if (resolveApplicationIDReference(reference, policy.applicationID) == false)
-        {
-          if (failure)
-          {
-            failure->assign("tls.applicationID symbolic reference invalid or unreserved; reserveApplicationID first"_ctv);
-          }
 
-          return false;
-        }
-      }
-      else
-      {
-        if (failure)
-        {
-          failure->assign("tls.applicationID requires an integer or symbolic reference string"_ctv);
-        }
-
-        return false;
-      }
+      return false;
     }
     else if (key.equal("enablePerContainerLeafs"_ctv))
     {
@@ -635,16 +549,6 @@ static inline bool mothershipParseDeploymentPlanTlsPolicy(
 
       return false;
     }
-  }
-
-  if (policy.applicationID == 0)
-  {
-    if (failure)
-    {
-      failure->assign("tls.applicationID required"_ctv);
-    }
-
-    return false;
   }
 
   plan.hasTlsIssuancePolicy = true;

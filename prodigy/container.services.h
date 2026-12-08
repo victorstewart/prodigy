@@ -70,7 +70,6 @@ struct ProdigyContainerServiceDefinitionContext {
   StatefulMeshRoles roles = {};
   StatefulTopology topology = {};
   bool advertiseClient = false;
-  bool seedingAlways = false;
   DataStrategy dataStrategy = DataStrategy::none;
   uint32_t nShardGroups = 0;
   Vector<StatefulMeshRoles> priorShardRoles = {};
@@ -201,9 +200,9 @@ static inline bool prodigyBuildContainerServiceDefinitions(
       context.topology.targetEpoch != 0 &&
       context.topology.sourceEpoch != context.topology.targetEpoch &&
       context.topology.topologyEpoch == context.topology.targetEpoch;
-  const bool seedingRequired = context.seedingAlways || allMastersBootstrap || nativeGreenExactSeed;
+  const bool seedingRequired = allMastersBootstrap || nativeGreenExactSeed;
   const bool holdForExactSeedPair = localMemberBootstrap || nativeGreenExactSeed ||
-      (allMastersBootstrap && context.dataStrategy == DataStrategy::genesis && !context.seedingAlways);
+      (allMastersBootstrap && context.dataStrategy == DataStrategy::genesis);
   const SubscriptionNature seedingNature = holdForExactSeedPair ? SubscriptionNature::none : SubscriptionNature::all;
   if (seedingRequired)
     addSubscription(context.roles.seeding, ContainerState::scheduled, ContainerState::destroying, seedingNature);
