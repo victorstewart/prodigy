@@ -1018,13 +1018,29 @@ private:
     return true;
   }
 
+  // The operation lock is a file lock so that it spans every Mothership
+  // command process.  Once held, it also opens the store section that makes
+  // the locked registry method atomic; the section ends before the lock is
+  // released.
   struct G6OperationLock {
     int fd = -1;
-    ~G6OperationLock() { if (fd >= 0) ::close(fd); }
+    std::unique_ptr<MothershipStoreSection> section;
+    ~G6OperationLock() { section.reset(); if (fd >= 0) ::close(fd); }
   };
+
+  // Waiting for a file lock while holding a store section could deadlock
+  // against a command that holds the file lock and waits for the section, so
+  // registry methods always take their file lock first.
+  static bool fileLockOutsideSection(const char *name, String *failure)
+  {
+    if (!MothershipInlineTidesDBStore::insideSection()) return true;
+    if (failure) failure->snprintf<"{} requested inside a registry store section"_ctv>(String(name));
+    return false;
+  }
 
   bool lockG6Operations(G6OperationLock& lock, String *failure) const
   {
+    if (!fileLockOutsideSection("G6 operation registry lock", failure)) return false;
     String path = db.path();
     path.append(".g6-operation.lock"_ctv);
     lock.fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -1033,6 +1049,7 @@ private:
       if (failure) failure->assign("G6 operation registry lock unavailable"_ctv);
       return false;
     }
+    lock.section = std::make_unique<MothershipStoreSection>();
     return true;
   }
 
@@ -3483,6 +3500,7 @@ public:
 
   bool lockBGPOriginPolicy(BGPOriginPolicyLock& lock, String *failure = nullptr) const
   {
+    if (!fileLockOutsideSection("BGP origin policy registry lock", failure)) return false;
     String path = db.path();
     path.append(".bgp-origin-policy.lock"_ctv);
     lock.fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -3529,12 +3547,14 @@ public:
   // Recovery command processes are independently restartable. Serialize their
   // check/read/write sequence so an overlapping operation cannot pass the
   // unresolved-cohort check between another process's read and write.
+  // Like G6OperationLock, a held lock also holds the method's store section.
   struct RemoteRuntimeRecoveryLock {
     int fd = -1;
+    std::unique_ptr<MothershipStoreSection> section;
     RemoteRuntimeRecoveryLock() = default;
     RemoteRuntimeRecoveryLock(const RemoteRuntimeRecoveryLock&) = delete;
     RemoteRuntimeRecoveryLock& operator=(const RemoteRuntimeRecoveryLock&) = delete;
-    ~RemoteRuntimeRecoveryLock() { if (fd >= 0) ::close(fd); }
+    ~RemoteRuntimeRecoveryLock() { section.reset(); if (fd >= 0) ::close(fd); }
   };
 
   bool lockRemoteRuntimeRecovery(RemoteRuntimeRecoveryLock& lock, String *failure = nullptr) const
@@ -3551,6 +3571,7 @@ public:
       if (failure) failure->assign("remote runtime recovery registry lock unavailable"_ctv);
       return false;
     }
+    lock.section = std::make_unique<MothershipStoreSection>();
     if (failure) failure->clear();
     return true;
   }
@@ -3607,6 +3628,11 @@ public:
     return db.prepare(failure, forceRewrite, &report);
   }
 
+  bool openStore(String *failure = nullptr)
+  {
+    return db.prepare(failure);
+  }
+
   const String& path(void)
   {
     return db.path();
@@ -3627,6 +3653,7 @@ public:
     // replacement, rather than the unrelated G6 operation lock.
     BGPOriginPolicyLock policyLock;
     if (!lockBGPOriginPolicy(policyLock, failure)) return false;
+    auto section = db.section();
     String encoded = {}, priorBytes = {}, readFailure = {};
     MothershipPublicIPv6FleetPool effective = requested;
     bool createPool = false;
@@ -3722,6 +3749,7 @@ public:
     recorded = {};
     BGPOriginPolicyLock policyLock = {};
     if (!lockBGPOriginPolicy(policyLock, failure)) return false;
+    auto section = db.section();
     MothershipPublicIPv6FleetPool pool = {}; MothershipProdigyCluster cluster = {};
     String identity = {}; identity.assignItoh(requested.siteClusterUUID);
     if (!loadPublicIPv6FleetPool(pool, failure) || !getClusterByIdentity(identity, cluster, failure)) return false;
@@ -3778,6 +3806,7 @@ public:
     removed = false;
     BGPOriginPolicyLock policyLock = {};
     if (!lockBGPOriginPolicy(policyLock, failure)) return false;
+    auto section = db.section();
     String key = {}, encoded = {}, readFailure = {}; key.assignItoh(siteClusterUUID);
     if (!db.read(delegatedPublicIPv6OriginsColumnFamily, key, encoded, &readFailure)) {
       if (readFailure.equal("record not found"_ctv)) return true;
@@ -3948,6 +3977,7 @@ public:
                               bool& resumed,
                               String *failure = nullptr)
   {
+    auto section = db.section();
     resumed = false;
     recorded = {};
     if ((requested.version != 4 && !requested.primaryBalancerHandoff()) ||
@@ -4056,6 +4086,7 @@ public:
   bool recordApprovedClusterBundle(uint128_t clusterUUID, const String& digest, uint64_t bytes,
                                    String *failure = nullptr)
   {
+    auto section = db.section();
     if (clusterUUID == 0 || !prodigyIsSHA256HexDigest(digest) || bytes == 0) {
       if (failure) failure->assign("approved cluster bundle receipt is invalid"_ctv); return false;
     }
@@ -4502,6 +4533,7 @@ public:
   bool remoteRuntimeRecoveryParentSuperseded(
       const MothershipRemoteRuntimeRecoveryCohortRecord& parent, bool& superseded, String *failure = nullptr)
   {
+    auto section = db.section();
     superseded = false;
     if (!remoteRuntimeRecoveryCohortValid(parent) ||
         (parent.phase != MothershipRemoteRuntimeRecoveryPhase::frozen &&
@@ -6035,6 +6067,7 @@ public:
       const String& source, const Vector<MothershipTestPublicIngressBinding>& bindings,
       const BGPOriginPolicyLock& heldPolicyLock, String& failure)
   {
+    auto section = db.section();
     MothershipProdigyCluster current = {};
     if (heldPolicyLock.fd < 0 || !getCluster(expected.name, current, &failure) ||
         current.clusterUUID == 0 || current.clusterUUID != expected.clusterUUID ||
@@ -6085,6 +6118,7 @@ public:
       if (failure) failure->assign("BGP origin policy lock required"_ctv);
       return false;
     }
+    auto section = db.section();
 
     MothershipProdigyCluster existing = {};
     if (getClusterByIdentity(identity, existing, failure) == false)
@@ -6137,6 +6171,7 @@ public:
       if (failure) failure->assign("BGP origin policy lock required"_ctv);
       return false;
     }
+    auto section = db.section();
 
     if (mothershipValidateACMEAccount(account, failure) == false) return false;
     MothershipProdigyCluster existing = {};
@@ -6179,6 +6214,7 @@ public:
       if (failure) failure->assign("BGP origin policy lock required"_ctv);
       return false;
     }
+    auto section = db.section();
 
     if (expectedOldCredentialName.empty() || newCredentialName.empty())
     {
@@ -6234,6 +6270,7 @@ public:
       if (failure) failure->assign("BGP origin policy lock required"_ctv);
       return false;
     }
+    auto section = db.section();
 
     String serialized;
     MothershipProdigyCluster stored = cluster;
@@ -6467,6 +6504,9 @@ public:
 
   bool createCluster(const MothershipProdigyCluster& cluster, MothershipProdigyCluster *storedCluster = nullptr, String *failure = nullptr)
   {
+    BGPOriginPolicyLock policyLock = {};
+    if (!lockBGPOriginPolicy(policyLock, failure)) return false;
+    auto section = db.section();
     bool exists = false;
     if (clusterExists(cluster.name, exists, failure) == false)
     {
@@ -6482,7 +6522,32 @@ public:
       return false;
     }
 
-    return upsertCluster(cluster, storedCluster, failure);
+    return upsertClusterWithBGPOriginPolicyMode(cluster, false, &policyLock, storedCluster, failure);
+  }
+
+  // A refresh observation (clusterReport, a topology fetch, a failed Brain
+  // request) owns only lastRefreshMs, lastRefreshFailure and, when it observed
+  // one, the topology.  It applies exactly those to the current record, so a
+  // command that read the cluster before a long Brain round trip cannot
+  // revert what another command persisted meanwhile.  It never recreates a
+  // removed cluster.
+  bool persistClusterObservation(const MothershipProdigyCluster& observed, bool includesTopology,
+                                 MothershipProdigyCluster *storedCluster = nullptr, String *failure = nullptr)
+  {
+    BGPOriginPolicyLock policyLock = {};
+    if (!lockBGPOriginPolicy(policyLock, failure)) return false;
+    auto section = db.section();
+    MothershipProdigyCluster current = {};
+    if (!getCluster(observed.name, current, failure)) return false;
+    if (observed.clusterUUID != 0 && current.clusterUUID != observed.clusterUUID)
+    {
+      if (failure) failure->assign("cluster identity changed during refresh"_ctv);
+      return false;
+    }
+    current.lastRefreshMs = observed.lastRefreshMs;
+    current.lastRefreshFailure = observed.lastRefreshFailure;
+    if (includesTopology) current.topology = observed.topology;
+    return upsertClusterWithBGPOriginPolicyMode(current, false, &policyLock, storedCluster, failure);
   }
 
   bool getCluster(const String& name, MothershipProdigyCluster& cluster, String *failure = nullptr)
@@ -6516,6 +6581,7 @@ public:
 
   bool getClusterByIdentity(const String& identity, MothershipProdigyCluster& cluster, String *failure = nullptr)
   {
+    auto section = db.section();
     if (identity.size() == 0)
     {
       if (failure)

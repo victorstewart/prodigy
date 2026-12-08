@@ -11,8 +11,8 @@
 #include <prodigy/mothership/mothership.acme.account.types.h>
 
 // Durable Mothership store of named ACME accounts.  It mirrors the provider
-// credential registry: one TidesDB store beside the cluster registry, opened
-// per command, values kept inline.
+// credential registry: one TidesDB store beside the cluster registry, owned by
+// the Mothership daemon, values kept inline.
 class MothershipACMEAccountRegistry {
 private:
 
@@ -93,6 +93,11 @@ public:
     return db.prepare(failure, forceRewrite, &report);
   }
 
+  bool openStore(String *failure = nullptr)
+  {
+    return db.prepare(failure);
+  }
+
   const String& path(void) const
   {
     return db.path();
@@ -106,6 +111,7 @@ public:
   {
     if (created) *created = false;
     if (mothershipValidateACMEAccount(request, failure) == false) return false;
+    auto section = db.section();
     MothershipACMEAccount existing = {};
     bool exists = false;
     if (readAccount(request.name, existing, exists, failure) == false) return false;
@@ -138,6 +144,7 @@ public:
   {
     if (changed) *changed = false;
     if (mothershipValidateACMEAccount(request, failure) == false) return false;
+    auto section = db.section();
     MothershipACMEAccount existing = {};
     bool exists = false;
     if (readAccount(request.name, existing, exists, failure) == false) return false;
@@ -200,6 +207,7 @@ public:
   // cluster still references cannot be removed.
   bool removeAccount(const String& name, const Vector<MothershipProdigyCluster>& clusters, String *failure = nullptr)
   {
+    auto section = db.section();
     MothershipACMEAccount existing = {};
     if (getAccount(name, existing, failure) == false) return false;
     for (const MothershipProdigyCluster& cluster : clusters)

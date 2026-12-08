@@ -19,7 +19,7 @@ class MothershipProviderCredentialRegistry {
 private:
 
   // Credentials (for example service-account JSON) exceed the value-log
-  // threshold, so this per-command store keeps values inline as well.
+  // threshold, so this store keeps values inline as well.
   MothershipInlineTidesDB db;
 
   constexpr static auto credentialsColumnFamily = "provider_credentials"_ctv;
@@ -585,6 +585,11 @@ public:
     return db.prepare(failure, forceRewrite, &report);
   }
 
+  bool openStore(String *failure = nullptr)
+  {
+    return db.prepare(failure);
+  }
+
   const String& path(void) const
   {
     return db.path();
@@ -804,6 +809,7 @@ public:
   {
     MothershipProviderCredential stored = credential;
 
+    auto section = db.section();
     bool exists = false;
     if (credentialExists(stored.name, exists, failure) == false)
     {
@@ -854,6 +860,7 @@ public:
 
   bool createCredential(const MothershipProviderCredential& credential, MothershipProviderCredential *storedCredential = nullptr, String *failure = nullptr)
   {
+    auto section = db.section();
     bool exists = false;
     if (credentialExists(credential.name, exists, failure) == false)
     {

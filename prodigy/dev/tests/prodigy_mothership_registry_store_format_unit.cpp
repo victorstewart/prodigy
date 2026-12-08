@@ -1,4 +1,4 @@
-// Mothership opens its TidesDB control stores once per command.  These tests
+// The Mothership daemon opens each TidesDB control store once.  These tests
 // prove the stores no longer gain a value-log segment per open (which locked a
 // production registry out at TidesDB's 4096-segment cap) and that existing
 // separated stores, including one already at the cap, are repaired exactly.
@@ -797,8 +797,9 @@ void testUndeclaredFamilyRefused(TestSuite& suite, const std::string& root)
 }
 
 
-// One short Mothership-style command: open the registry, hold it, exit.
-int runHoldCommand(const char *path, const char *holdMs)
+// A process that holds the registry open, as the Mothership daemon does,
+// until the marker it was given disappears.
+int runHoldCommand(const char *path, const char *ready)
 {
   String dbPath; dbPath.assign(path);
   MothershipClusterRegistry registry(dbPath);
@@ -806,7 +807,10 @@ int runHoldCommand(const char *path, const char *holdMs)
   String failure;
   (void)registry.getCluster("absent"_ctv, cluster, &failure);
   if (std::strstr(failure.c_str(), "locked") != nullptr) return 3;
-  ::usleep(useconds_t(std::strtoul(holdMs, nullptr, 10) * 1000));
+  FILE *marker = std::fopen(ready, "w");
+  if (marker == nullptr) return 4;
+  std::fclose(marker);
+  while (std::filesystem::exists(ready)) ::usleep(10'000);
   return 0;
 }
 
@@ -815,15 +819,13 @@ double elapsedMs(std::chrono::steady_clock::time_point since)
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
 }
 
-// Mothership commands run concurrently against one registry: the harness
-// probes and reports in a back-to-back stream while updateProdigy starts.
-// TidesDB refuses a second open outright, so a command issued into such a
-// stream used to fail on every retry. It must instead take its turn between
-// two commands of the stream.
-void testConcurrentCommandsTakeTurns(TestSuite& suite, const std::string& root)
+// The Mothership daemon is the single opener of the control stores; commands
+// reach them through it and never queue on the store lock themselves.  Any
+// other opener therefore fails closed at once instead of waiting its turn.
+void testSecondOpenerFailsClosed(TestSuite& suite, const std::string& root)
 {
-  const std::string path = root + "/turns";
-  const std::string done = root + "/turns.stream-done";
+  const std::string path = root + "/single-opener";
+  const std::string ready = root + "/single-opener.ready";
   String dbPath; dbPath.assign(path.c_str());
   {
     MothershipClusterRegistry registry(dbPath);
@@ -831,30 +833,16 @@ void testConcurrentCommandsTakeTurns(TestSuite& suite, const std::string& root)
     String failure;
     (void)registry.getCluster("absent"_ctv, cluster, &failure);
   }
-  const pid_t stream = ::fork();
-  if (stream == 0)
-  {
-    // Sixty separate commands, each started as soon as the previous exits.
-    int lockedOut = 0;
-    for (int command = 0; command < 60; ++command)
-    {
-      char self[] = "/proc/self/exe";
-      char mode[] = "hold-registry";
-      char hold[] = "40";
-      char *argv[] = {self, mode, const_cast<char *>(path.c_str()), hold, nullptr};
-      pid_t child = -1;
-      int status = 0;
-      if (::posix_spawn(&child, self, nullptr, nullptr, argv, environ) != 0 || ::waitpid(child, &status, 0) != child ||
-          !WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        ++lockedOut;
-    }
-    FILE *marker = std::fopen(done.c_str(), "w");
-    if (marker) std::fclose(marker);
-    ::_exit(lockedOut == 0 ? 0 : 1);
-  }
-  ::usleep(300'000);
+  char self[] = "/proc/self/exe";
+  char mode[] = "hold-registry";
+  char *argv[] = {self, mode, const_cast<char *>(path.c_str()), const_cast<char *>(ready.c_str()), nullptr};
+  pid_t holder = -1;
+  const bool spawned = ::posix_spawn(&holder, self, nullptr, nullptr, argv, environ) == 0;
+  for (int wait = 0; spawned && wait < 1'000 && !std::filesystem::exists(ready); ++wait) ::usleep(10'000);
+  const bool holding = spawned && std::filesystem::exists(ready);
+
   const auto started = std::chrono::steady_clock::now();
-  bool opened = false, betweenCommands = false;
+  bool refused = false;
   double waitedMs = 0;
   {
     MothershipClusterRegistry registry(dbPath);
@@ -862,17 +850,26 @@ void testConcurrentCommandsTakeTurns(TestSuite& suite, const std::string& root)
     String failure;
     (void)registry.getCluster("absent"_ctv, cluster, &failure);
     waitedMs = elapsedMs(started);
-    opened = std::strstr(failure.c_str(), "locked") == nullptr;
-    betweenCommands = !std::filesystem::exists(done);
-    if (!opened) std::fprintf(stderr, "turn failure: %s\n", failure.c_str());
+    refused = std::strstr(failure.c_str(), "locked (-12)") != nullptr;
+    if (!refused) std::fprintf(stderr, "second opener failure: %s\n", failure.c_str());
   }
-  int streamStatus = 0;
-  const bool streamOk = stream > 0 && ::waitpid(stream, &streamStatus, 0) == stream && WIFEXITED(streamStatus) &&
-      WEXITSTATUS(streamStatus) == 0;
-  std::fprintf(stdout, "INFO: registry turn taken after %.1f ms\n", waitedMs);
-  suite.expect(opened && betweenCommands && waitedMs < 2'000,
-               "a command takes its turn between back-to-back commands instead of failing on the registry lock");
-  suite.expect(streamOk, "every command of the back-to-back stream also got the registry");
+  std::error_code ignored;
+  std::filesystem::remove(ready, ignored);
+  int status = 0;
+  const bool holderOk = spawned && ::waitpid(holder, &status, 0) == holder && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  std::fprintf(stdout, "INFO: second opener refused after %.1f ms\n", waitedMs);
+  suite.expect(holding && refused && waitedMs < 1'000,
+               "a second process opening a held control store fails closed at once instead of queueing");
+  suite.expect(holderOk, "the holding process kept the store throughout");
+
+  // Once the holder has gone the store opens normally.
+  {
+    MothershipClusterRegistry registry(dbPath);
+    MothershipProdigyCluster cluster = {};
+    String failure;
+    (void)registry.getCluster("absent"_ctv, cluster, &failure);
+    suite.expect(std::strstr(failure.c_str(), "locked") == nullptr, "the store opens once its holder has exited");
+  }
 
   // A second handle in the same process can never be granted by waiting.
   MothershipClusterRegistry first(dbPath);
@@ -911,7 +908,7 @@ int main(int argc, char **argv)
   testSmallLegacyStoreConvertedInPlace(suite, root);
   testLegacyStoreRewrite(suite, root);
   testStoreAtSegmentCapRepaired(suite, root);
-  testConcurrentCommandsTakeTurns(suite, root);
+  testSecondOpenerFailsClosed(suite, root);
 
   std::error_code ignored;
   std::filesystem::remove_all(root, ignored);
