@@ -66,6 +66,7 @@ if (DNS_RESOLVER_RECIPE_CONTRACT_ONLY)
 endif()
 
 string(JSON APPLICATION_ID GET "${PLAN}" config applicationID)
+string(JSON VERSION_ID GET "${PLAN}" config versionID)
 string(JSON ARCHITECTURE GET "${PLAN}" config architecture)
 string(JSON N_BASE GET "${PLAN}" stateless nBase)
 string(JSON MAX_RACK GET "${PLAN}" stateless maxPerRackRatio)
@@ -77,7 +78,7 @@ string(JSON WORMHOLES LENGTH "${PLAN}" wormholes)
 string(JSON ADVERTISEMENTS LENGTH "${PLAN}" advertisements)
 string(JSON SERVICE GET "${PLAN}" advertisements 0 service)
 string(JSON PORT GET "${PLAN}" advertisements 0 port)
-if (NOT APPLICATION_ID EQUAL 1 OR NOT ARCHITECTURE STREQUAL "@PRODIGY_RESOLVED_TARGET_ARCH@" OR NOT N_BASE EQUAL 2 OR
+if (NOT APPLICATION_ID STREQUAL "\${application:DNS}" OR NOT VERSION_ID STREQUAL "+1" OR NOT ARCHITECTURE STREQUAL "@PRODIGY_RESOLVED_TARGET_ARCH@" OR NOT N_BASE EQUAL 2 OR
     NOT MAX_RACK EQUAL 0.5 OR NOT MAX_MACHINE EQUAL 0.5 OR
     NOT NETWORK_ACCESS STREQUAL "declaredOnly" OR HOST_NETWORK OR
     NOT SUBSCRIPTIONS EQUAL 0 OR NOT WORMHOLES EQUAL 0 OR
@@ -110,10 +111,9 @@ if (NOT WHITEHOLES STREQUAL EXPECTED_WHITEHOLES)
 endif()
 
 string(JSON CREDENTIAL_COUNT LENGTH "${PLAN}" apiCredentials requiredCredentialNames)
-string(JSON CREDENTIAL_APP_ID GET "${PLAN}" apiCredentials applicationID)
-string(JSON APPLICATION_ID GET "${PLAN}" config applicationID)
-if (NOT CREDENTIAL_COUNT EQUAL 0 OR NOT CREDENTIAL_APP_ID EQUAL APPLICATION_ID)
-   message(FATAL_ERROR "DNS resolver must explicitly declare no application API credentials")
+string(JSON CREDENTIAL_APP_ID ERROR_VARIABLE CREDENTIAL_APP_ID_MISSING GET "${PLAN}" apiCredentials applicationID)
+if (NOT CREDENTIAL_COUNT EQUAL 0 OR NOT CREDENTIAL_APP_ID_MISSING)
+   message(FATAL_ERROR "DNS resolver must explicitly declare no application API credentials and leave apiCredentials.applicationID to Mothership")
 endif()
 
 foreach(FORBIDDEN IN ITEMS "tlsCredentials" "credentialUUID" "nThreads")

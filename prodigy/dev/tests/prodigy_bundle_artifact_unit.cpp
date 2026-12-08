@@ -118,12 +118,13 @@ static bool resolverPlanHasExpectedIdentity(const String& path)
 
   simdjson::dom::parser parser;
   simdjson::dom::element document;
-  uint64_t applicationID = 0;
-  uint64_t versionID = 0;
   simdjson::dom::array advertisements;
+  // The resolver names its application; Mothership resolves DNS to its
+  // MeshRegistry pre-seeded ID and derives the next version.
   if (parser.parse(json.data(), json.size()).get(document) != simdjson::SUCCESS ||
-      document["config"]["applicationID"].get(applicationID) != simdjson::SUCCESS ||
-      document["config"]["versionID"].get(versionID) != simdjson::SUCCESS ||
+      jsonTextEquals(document["config"]["applicationID"], "${application:DNS}") == false ||
+      jsonTextEquals(document["config"]["versionID"], "+1") == false ||
+      document["apiCredentials"]["applicationID"].error() != simdjson::NO_SUCH_FIELD ||
       jsonTextEquals(document["config"]["type"], "ApplicationType::stateless") == false ||
       jsonTextEquals(document["config"]["architecture"],
                      machineCpuArchitectureName(nametagCurrentBuildMachineArchitecture())) == false ||
@@ -144,8 +145,9 @@ static bool resolverPlanHasExpectedIdentity(const String& path)
         port == 5353;
   }
 
-  return applicationID == MeshRegistry::DNS::applicationID && versionID == 1 &&
-         advertisementCount == 1 && exactAdvertisement;
+  const auto dns = MeshRegistry::applicationIDMappings.find("DNS"_ctv);
+  return dns != MeshRegistry::applicationIDMappings.end() && dns->second == MeshRegistry::DNS::applicationID &&
+         MeshRegistry::DNS::applicationID == 1 && advertisementCount == 1 && exactAdvertisement;
 }
 
 static void trimTrailingWhitespace(String& text)
