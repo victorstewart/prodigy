@@ -2779,7 +2779,7 @@ static bool resolveServiceName(String serviceName, uint64_t& service)
     }
 
     group = (group * 10) + uint32_t(c - '0');
-    if (group >= (1u << 10))
+    if (group >= maxStatefulShardGroups)
     {
       return false;
     }
@@ -2793,7 +2793,7 @@ static bool resolveServiceName(String serviceName, uint64_t& service)
       return false;
     }
 
-    service = MeshServices::constrainPrefixToGroup(it->second, uint16_t(group));
+    service = MeshServices::constrainPrefixToGroup(it->second, group);
     return MeshServices::isShard(service);
   }
 
@@ -2838,7 +2838,7 @@ static bool parseApplicationReferenceSymbol(const String& value, String& applica
   return parseSymbolReference(value, "app", applicationName);
 }
 
-static bool parseServiceReferenceSymbol(const String& value, String& applicationName, String& serviceName, bool& hasGroup, uint16_t& group)
+static bool parseServiceReferenceSymbol(const String& value, String& applicationName, String& serviceName, bool& hasGroup, uint32_t& group)
 {
   String body;
   if (parseSymbolReference(value, "service", body) == false && parseSymbolReference(value, "svc", body) == false)
@@ -2887,14 +2887,14 @@ static bool parseServiceReferenceSymbol(const String& value, String& application
     }
 
     parsedGroup = (parsedGroup * 10) + uint32_t(c - '0');
-    if (parsedGroup >= (1u << 10))
+    if (parsedGroup >= maxStatefulShardGroups)
     {
       return false;
     }
   }
 
   hasGroup = true;
-  group = uint16_t(parsedGroup);
+  group = parsedGroup;
   serviceName.assign(serviceSpec.substr(0, uint64_t(dot), Copy::no));
   return serviceName.size() > 0;
 }
@@ -9779,7 +9779,7 @@ public:
     String applicationName;
     String serviceName;
     bool hasGroup = false;
-    uint16_t group = 0;
+    uint32_t group = 0;
     if (parseServiceReferenceSymbol(reference, applicationName, serviceName, hasGroup, group) == false)
     {
       if (debugDeploy)
@@ -25816,6 +25816,13 @@ LOCAL_RUNTIME
         }
       }
 
+      if (String boundsFailure = {}; prodigyValidateStatefulHorizontalScalerBounds(plan, boundsFailure) == false)
+      {
+        basics_log("%s\n", boundsFailure.c_str());
+        deploymentFailure.assign(boundsFailure);
+        return false;
+      }
+
       for (const VerticalScaler& scaler : plan.verticalScalers)
       {
         if (scaler.direction == Scaler::Direction::downscale)
@@ -28662,9 +28669,9 @@ LOCAL_RUNTIME
       // authenticated native cut receipt, so each is selected evidence even
       // though migration placement still uses nametagSourceCutMember().
       uint32_t sourceCutSlot = UINT32_MAX;
-      if (report.nShardGroups > 0 && report.nShardGroups <= UINT16_MAX && member.shardGroup < report.nShardGroups)
-        forEachStatefulServiceSlotOwnedByGroup(uint16_t(member.shardGroup), uint16_t(report.nShardGroups),
-            [&](uint16_t slot) { if (sourceCutSlot == UINT32_MAX) sourceCutSlot = slot; });
+      // An unencodable cardinality owns no slots and leaves sourceCutSlot unset.
+      forEachStatefulServiceSlotOwnedByGroup(member.shardGroup, report.nShardGroups,
+          [&](uint16_t slot) { if (sourceCutSlot == UINT32_MAX) sourceCutSlot = slot; });
       basics_log("deploymentIdentityMember clusterUUID=%016llx%016llx deploymentID=%llu applicationID=%u shardGroup=%u shardGroups=%u sourceCutSlot=%u containerUUID=%016llx%016llx machineUUID=%016llx%016llx sourceCutSelected=%u\n",
           (unsigned long long)(report.clusterUUID >> 64), (unsigned long long)report.clusterUUID,
           (unsigned long long)report.deploymentID, unsigned(report.applicationID), unsigned(member.shardGroup),

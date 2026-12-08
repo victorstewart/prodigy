@@ -11896,6 +11896,31 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   serializer.object(plan.apiCredentialPolicy);
 }
 
+// A stateful horizontal scaler bounds replicas, which Brain adds one whole
+// shard group (statefulShardGroupReplicaCount replicas) at a time.  The mesh
+// service encoding expresses at most maxStatefulShardGroups groups, so a bound
+// above maxStatefulHorizontalInstances could never be honored.  Mothership's
+// deploy parser and Brain's plan admission share this rule.
+static inline bool prodigyValidateStatefulHorizontalScalerBounds(const DeploymentPlan& plan, String& failure)
+{
+  failure.clear();
+  if (plan.isStateful == false)
+  {
+    return true;
+  }
+
+  for (const HorizontalScaler& scaler : plan.horizontalScalers)
+  {
+    if (scaler.maxValue > maxStatefulHorizontalInstances || scaler.minValue > maxStatefulHorizontalInstances)
+    {
+      failure.assign("invalid plan: stateful horizontalScalers minValue/maxValue cannot exceed 3066 replicas (1022 shard groups of 3)"_ctv);
+      return false;
+    }
+  }
+
+  return true;
+}
+
 // The materialized recovery owner and the sealed retained-recovery preparer
 // must admit the same in-place stateful lineage.  Keep the compatibility
 // invariant with the durable plan type instead of duplicating it at either

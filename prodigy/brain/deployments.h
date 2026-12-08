@@ -4034,11 +4034,24 @@ private:
   uint32_t statefulFloorShardGroups(uint32_t baseMin, uint32_t baseMax) const
   {
     if (!plan.isStateful || plan.stateful.neverShard) return 0;
-    uint32_t groups = uint32_t((uint64_t(baseMin) + 2ull) / 3ull);
+    uint32_t groups = uint32_t((uint64_t(baseMin) + uint64_t(statefulShardGroupReplicaCount) - 1ull) /
+                               uint64_t(statefulShardGroupReplicaCount));
     // A partial group is not constructible, so the maximum wins over an
     // incompatible minimum at the next complete group.
-    if (baseMax > 0) groups = std::min(groups, baseMax / 3u);
+    if (baseMax > 0) groups = std::min(groups, baseMax / statefulShardGroupReplicaCount);
     return groups;
+  }
+
+  // The mesh service encoding expresses at most maxStatefulShardGroups groups
+  // (services/prodigy.h).  Growth past it is refused outright: the deployment
+  // keeps its current groups and no partial or clamped target is recorded.
+  bool statefulShardGroupGrowthAdmissible(uint64_t targetShardGroups, const char *path) const
+  {
+    if (targetShardGroups <= maxStatefulShardGroups) return true;
+    basics_log("stateful shard growth refused deploymentID=%llu path=%s shardGroups=%u targetShardGroups=%llu maxShardGroups=%u\n",
+               (unsigned long long)plan.config.deploymentID(), path, unsigned(nShardGroups),
+               (unsigned long long)targetShardGroups, unsigned(maxStatefulShardGroups));
+    return false;
   }
 
   void calculateTargets(void)
@@ -4098,6 +4111,11 @@ private:
         uint32_t baseMin, baseMax, surgeMin, surgeMax;
         horizontalScalerBounds(baseMin, baseMax, surgeMin, surgeMax);
         nShardGroups = std::max(nShardGroups, statefulFloorShardGroups(baseMin, baseMax));
+      }
+      if (!statefulShardGroupGrowthAdmissible(nShardGroups, "calculateTargets")) {
+        nShardGroups = nTargetBase = 0;
+        state = DeploymentState::failed;
+        return;
       }
       nTargetBase = 0;
       for (uint32_t shardGroup = 0; shardGroup < nShardGroups; ++shardGroup)
@@ -4159,8 +4177,9 @@ public:
   // group fails closed instead of silently dropping a group.
   bool recoveredShardCardinalityValid(uint32_t proposedGroups) const
   {
-    if (!statefulHorizontalGrowthRefused()) return true;
     const uint32_t groups = std::max(proposedGroups, recoveredStatefulShardGroupCount());
+    if (!statefulShardGroupGrowthAdmissible(groups, "recovery")) return false;
+    if (!statefulHorizontalGrowthRefused()) return true;
     return groups <= 1;
   }
 
@@ -4198,7 +4217,8 @@ public:
     // An elastic or incomplete base is not a safe replacement for a durable
     // serving decision.  The serialized replay fallback applies solely to a
     // fixed, complete all-master cohort such as 9 replicas / 3 shard groups.
-    if (floor == 0 || baseMin != baseMax || baseMin != floor * 3u)
+    if (floor == 0 || floor > maxStatefulShardGroups || baseMin != baseMax ||
+        baseMin != floor * statefulShardGroupReplicaCount)
     {
       return 0;
     }
@@ -4334,24 +4354,25 @@ public:
     }
   }
 
-  void requestDeferredStatefulShardGrowth(uint32_t additionalShardGroups = 1)
+  bool requestDeferredStatefulShardGrowth(uint32_t additionalShardGroups = 1)
   {
     if (plan.isStateful == false || additionalShardGroups == 0 || statefulHorizontalGrowthRefused())
     {
-      return;
+      return false;
+    }
+
+    const uint64_t queuedShardGroups = std::max(deferredStatefulTargetShardGroups, nShardGroups);
+    const uint64_t nextTargetShardGroups = queuedShardGroups + uint64_t(additionalShardGroups);
+    if (!statefulShardGroupGrowthAdmissible(nextTargetShardGroups, "deferredGrowth"))
+    {
+      return false;
     }
 
     seedStatefulDeferredScaleIntentFromCurrentState();
-
-    uint64_t nextTargetShardGroups = uint64_t(deferredStatefulTargetShardGroups) + uint64_t(additionalShardGroups);
-    if (nextTargetShardGroups > UINT32_MAX)
-    {
-      nextTargetShardGroups = UINT32_MAX;
-    }
-
     deferredStatefulTargetShardGroups = uint32_t(nextTargetShardGroups);
     statefulDeferredScaleIntentUpdatedAtMs = Time::now<TimeResolution::ms>();
     persistDeferredStatefulScaleIntent();
+    return true;
   }
 
   void requestDeferredStatefulTopologyTarget(uint16_t targetLogicalCores,
@@ -4457,7 +4478,7 @@ public:
     uint32_t replicas = 0;
     if (thisBrain && thisBrain->desiredStatefulReplicaCount(plan.config.deploymentID(), shardGroup, replicas)) return replicas;
     bool keepBlueAndGreen = (statefulWorkerTopologyUpgradeLocksShardGroup(shardGroup) && statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::greenBootstrap);
-    return uint32_t(3 + (keepBlueAndGreen ? 3 : 0));
+    return statefulShardGroupReplicaCount * (keepBlueAndGreen ? 2u : 1u);
   }
 
   uint32_t maxReplicasPerRackForShardGroup(uint32_t shardGroup) const
@@ -5442,6 +5463,10 @@ public:
     {
       return false;
     }
+    if (!statefulShardGroupGrowthAdmissible(intent.targetShardGroups, "restoreDeferredGrowth"))
+    {
+      return false;
+    }
 
     deferredStatefulTargetShardGroups = (intent.targetShardGroups > nShardGroups)
                                             ? intent.targetShardGroups
@@ -5554,10 +5579,16 @@ public:
 
     if (deferredStatefulTargetShardGroups > nShardGroups)
     {
+      if (!statefulShardGroupGrowthAdmissible(uint64_t(nShardGroups) + 1u, "dispatchDeferredGrowth"))
+      {
+        clearDeferredStatefulScaleIntent();
+        return false;
+      }
+
       deployingNewShardGroup = true;
 
       Vector<uint32_t> shardGroups;
-      shardGroups.insert(shardGroups.end(), 3, nShardGroups);
+      shardGroups.insert(shardGroups.end(), statefulShardGroupReplicaCount, nShardGroups);
 
       nShardGroups += 1;
       recomputeStatefulBaseTargetFromShardGroups();
@@ -6939,13 +6970,21 @@ private:
         }
       }
 
+      // A stateful base step adds a whole shard group; refuse it once the
+      // mesh encoding has no further group to give.
+      if (baseUp && plan.isStateful &&
+          !statefulShardGroupGrowthAdmissible(uint64_t(nShardGroups) + 1u, "autoscale"))
+      {
+        baseUp = false;
+      }
+
       if (baseUp || baseDown || surgeUp || surgeDown)
       {
         uint32_t beforeBase = nTargetBase;
         uint32_t beforeSurge = nTargetSurge;
         // these are checked often enough that we only need to spin up or down 1 unit at a time
         // (1 unit = 1 instance for stateless, 1 shard-group worth of replicas for stateful).
-        const uint32_t baseStep = (plan.isStateful ? 3u : 1u);
+        const uint32_t baseStep = (plan.isStateful ? statefulShardGroupReplicaCount : 1u);
 
         if (baseUp)
         {
@@ -7025,6 +7064,10 @@ private:
                                unsigned(statefulWorkerTopologyLockedShardGroups.size()),
                                unsigned(statefulWorkerTopologyUpgradeTargetWorkerCount));
               }
+              else if (!statefulShardGroupGrowthAdmissible(uint64_t(nShardGroups) + 1u, "autoscaleConstruct"))
+              {
+                recomputeStatefulBaseTargetFromShardGroups();
+              }
               else
               {
                 // flip this flag here that we're deploying a new shard group so that we wait for all those containers to be healthy
@@ -7032,7 +7075,7 @@ private:
 
                 Vector<uint32_t> shardGroups;
                 // Each shard group has three replicas; enqueue all three immediately.
-                shardGroups.insert(shardGroups.end(), 3, nShardGroups);
+                shardGroups.insert(shardGroups.end(), statefulShardGroupReplicaCount, nShardGroups);
 
                 nShardGroups += 1;
                 recomputeStatefulBaseTargetFromShardGroups();

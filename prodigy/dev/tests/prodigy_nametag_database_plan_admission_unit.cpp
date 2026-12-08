@@ -134,6 +134,60 @@ int main(void)
     if (!admission.empty()) basics_log("%s: brain admission failure: %s\n", fixture.file, admission.c_str());
   }
 
+  // A stateful horizontal scaler bounds replicas in whole shard groups, and the
+  // mesh encoding expresses at most maxStatefulShardGroups of them.  Mothership
+  // and Brain both admit the last expressible bound and reject the next one.
+  {
+    std::ifstream source(std::string(PRODIGY_NAMETAG_DATABASE_PLAN_FIXTURES) + "/hot.deployment.plan.v1.json");
+    std::stringstream text;
+    text << source.rdbuf();
+    const std::string base = text.str();
+    const std::string configOpen = "\"config\": {";
+    const std::string maxField = "\"maxValue\": 9";
+    const size_t config = base.find(configOpen);
+    const size_t maxValue = base.find(maxField);
+    suite.expect(source.is_open() && config != std::string::npos && maxValue != std::string::npos &&
+                     maxStatefulHorizontalInstances == 3066u,
+                 "stateful_scaler_ceiling_fixture_declares_a_bounded_base_scaler");
+    auto parseWithMax = [&](uint32_t bound, DeploymentPlan& plan, String& failure) -> bool {
+      std::string json = base;
+      json.replace(maxValue, maxField.size(), "\"maxValue\": " + std::to_string(bound));
+      json.insert(config + configOpen.size(), "\n    \"architecture\": \"x86_64\",");
+      return mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure);
+    };
+    if (config != std::string::npos && maxValue != std::string::npos)
+    {
+      DeploymentPlan atCeiling = {}, pastCeiling = {};
+      String failure = {};
+      const bool parsedAtCeiling = parseWithMax(maxStatefulHorizontalInstances, atCeiling, failure);
+      if (!parsedAtCeiling) basics_log("stateful scaler ceiling parse failure: %s\n", failure.c_str());
+      suite.expect(parsedAtCeiling && atCeiling.horizontalScalers.size() == 1 &&
+                       atCeiling.horizontalScalers[0].maxValue == 3066u,
+                   "mothership_admits_a_stateful_horizontal_scaler_max_of_3066");
+      failure.clear();
+      suite.expect(!parseWithMax(maxStatefulHorizontalInstances + 1u, pastCeiling, failure) && !failure.empty(),
+                   "mothership_rejects_a_stateful_horizontal_scaler_max_of_3067");
+
+      String admission = {};
+      suite.expect(parsedAtCeiling && prodigyValidateDeploymentPlanAdmission(atCeiling, admission) && admission.empty(),
+                   "brain_admits_a_stateful_horizontal_scaler_max_of_3066");
+      DeploymentPlan brainPastMax = atCeiling;
+      if (!brainPastMax.horizontalScalers.empty()) brainPastMax.horizontalScalers[0].maxValue = 3067u;
+      admission.clear();
+      suite.expect(parsedAtCeiling && !prodigyValidateDeploymentPlanAdmission(brainPastMax, admission) && !admission.empty(),
+                   "brain_rejects_a_stateful_horizontal_scaler_max_of_3067");
+      DeploymentPlan brainPastMin = atCeiling;
+      if (!brainPastMin.horizontalScalers.empty())
+      {
+        brainPastMin.horizontalScalers[0].minValue = 3067u;
+        brainPastMin.horizontalScalers[0].maxValue = 0;
+      }
+      admission.clear();
+      suite.expect(parsedAtCeiling && !prodigyValidateDeploymentPlanAdmission(brainPastMin, admission) && !admission.empty(),
+                   "brain_rejects_an_unbounded_stateful_horizontal_scaler_floor_of_3067");
+    }
+  }
+
   ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
   if (listener >= 0) ::close(listener);
   ::unlink(socketPath.c_str());

@@ -280,6 +280,39 @@ static bool validateMeshInvariants(
   return true;
 }
 
+static void testStatefulShardGroupEncodingCeiling(TestSuite& suite)
+{
+  const uint64_t prefix = MeshServices::generateStatefulService(77, 3);
+  suite.expect(MeshServices::isPrefix(prefix) && maxStatefulShardGroups == 1022u,
+               "mesh_shard_group_ceiling_is_derived_from_the_group_bits");
+
+  // The last encodable group stays a distinct shard under its prefix.
+  const uint64_t lastGroup = MeshServices::constrainPrefixToGroup(prefix, maxStatefulShardGroups - 1u);
+  suite.expect(lastGroup != prefix && MeshServices::isShard(lastGroup) && !MeshServices::isPrefix(lastGroup) &&
+                   MeshServices::getGroup(lastGroup) == 1021u && MeshServices::prefixContainsShard(prefix, lastGroup) &&
+                   lastGroup != MeshServices::constrainPrefixToGroup(prefix, 1020u),
+               "mesh_shard_group_1021_encodes_distinctly_from_the_prefix");
+
+  // One past the ceiling must not alias the prefix nor spill into service bits.
+  const uint64_t pastCeiling = MeshServices::constrainPrefixToGroup(prefix, maxStatefulShardGroups);
+  const uint64_t wrapped = MeshServices::constrainPrefixToGroup(prefix, maxStatefulShardGroups + 1u);
+  const uint64_t truncated = MeshServices::constrainPrefixToGroup(prefix, 0x10000u);
+  suite.expect(pastCeiling != prefix && !MeshServices::isShard(pastCeiling) && !MeshServices::isPrefix(pastCeiling) &&
+                   !MeshServices::prefixContainsShard(prefix, pastCeiling) &&
+                   !MeshServices::isShard(wrapped) && !MeshServices::prefixContainsShard(prefix, wrapped) &&
+                   truncated != MeshServices::constrainPrefixToGroup(prefix, 0u) && !MeshServices::isShard(truncated),
+               "mesh_shard_group_past_the_ceiling_fails_closed");
+
+  // Slot ownership neither narrows a group count nor accepts an unencodable one.
+  uint32_t ownedAtCeiling = 0, ownedPastCeiling = 0, ownedTruncated = 0;
+  for (uint32_t group = 0; group < maxStatefulShardGroups; ++group)
+    forEachStatefulServiceSlotOwnedByGroup(group, maxStatefulShardGroups, [&](uint16_t) { ownedAtCeiling += 1; });
+  forEachStatefulServiceSlotOwnedByGroup(0u, maxStatefulShardGroups + 1u, [&](uint16_t) { ownedPastCeiling += 1; });
+  forEachStatefulServiceSlotOwnedByGroup(0u, 0x10001u, [&](uint16_t) { ownedTruncated += 1; });
+  suite.expect(ownedAtCeiling == nStatefulServiceGroupSlots && ownedPastCeiling == 0 && ownedTruncated == 0,
+               "mesh_shard_group_slot_ownership_respects_the_ceiling");
+}
+
 static void testAnyAndRebalancePaths(TestSuite& suite)
 {
   Mesh mesh;
@@ -879,6 +912,7 @@ int main(void)
 
   testJumpConsistentHashStableAcrossThreadSeeds(suite);
   testJumpConsistentHashStableAcrossDefaultGlobalSeed(suite);
+  testStatefulShardGroupEncodingCeiling(suite);
   testAnyAndRebalancePaths(suite);
   testAnyUnpairedStartupPath(suite);
   testStopAdvertisementPreservesSubscriberDeactivatePort(suite);

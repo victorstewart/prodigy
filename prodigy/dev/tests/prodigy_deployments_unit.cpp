@@ -2460,6 +2460,102 @@ static void testStatefulHorizontalScalerGrowsWholeGroups(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// The mesh service encoding expresses at most maxStatefulShardGroups groups.
+// Every owner that queues, restores, dispatches, or derives another group
+// refuses to pass that ceiling and leaves the deployment at its current
+// groups instead of clamping or wrapping the target.
+static void testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(TestSuite& suite)
+{
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  const DeploymentPlan plan = nametagDatabaseRecoveryPlan(MeshRegistry::Hot::clients, false);
+
+  ApplicationDeployment below = {};
+  below.plan = plan;
+  below.nShardGroups = maxStatefulShardGroups - 1u;
+  const bool queuedLast = below.requestDeferredStatefulShardGrowth();
+  const bool queuedPast = below.requestDeferredStatefulShardGrowth();
+  suite.expect(queuedLast && !queuedPast && below.deferredStatefulTargetShardGroups == maxStatefulShardGroups &&
+                   brain.deferredStatefulScaleIntentRuntimeState.size() == 1 &&
+                   brain.deferredStatefulScaleIntentRuntimeState[0].targetShardGroups == maxStatefulShardGroups,
+               "stateful_deferred_growth_queues_the_last_encodable_group_and_refuses_the_next");
+  below.clearDeferredStatefulScaleIntent();
+  brain.deferredStatefulScaleIntentRuntimeState.clear();
+
+  ApplicationDeployment atCeiling = {};
+  atCeiling.plan = plan;
+  atCeiling.nShardGroups = maxStatefulShardGroups;
+  atCeiling.recomputeStatefulBaseTargetFromShardGroups();
+  const bool queuedOne = atCeiling.requestDeferredStatefulShardGrowth();
+  const bool queuedMany = atCeiling.requestDeferredStatefulShardGrowth(5);
+  suite.expect(!queuedOne && !queuedMany && atCeiling.deferredStatefulTargetShardGroups == 0 &&
+                   !atCeiling.statefulDeferredScaleIntentPending() &&
+                   brain.deferredStatefulScaleIntentRuntimeState.empty() &&
+                   atCeiling.nShardGroups == maxStatefulShardGroups &&
+                   atCeiling.nTargetBase == maxStatefulHorizontalInstances,
+               "stateful_deferred_growth_at_the_ceiling_is_refused_and_keeps_current_groups");
+
+  // A target already recorded past the ceiling never constructs group 1022.
+  atCeiling.deferredStatefulTargetShardGroups = maxStatefulShardGroups + 1u;
+  const bool dispatched = atCeiling.dispatchDeferredStatefulScaleIntent();
+  suite.expect(!dispatched && atCeiling.nShardGroups == maxStatefulShardGroups && atCeiling.toSchedule.empty() &&
+                   !atCeiling.deployingNewShardGroup && !atCeiling.statefulDeferredScaleIntentPending(),
+               "stateful_deferred_growth_dispatch_refuses_a_group_past_the_ceiling");
+  atCeiling.toSchedule.clear();
+  atCeiling.deployingNewShardGroup = false;
+  brain.deferredStatefulScaleIntentRuntimeState.clear();
+
+  ProdigyDeferredStatefulScaleIntent intent = {};
+  intent.deploymentID = plan.config.deploymentID();
+  intent.applicationID = plan.config.applicationID;
+  intent.targetShardGroups = maxStatefulShardGroups + 1u;
+  intent.targetLogicalCores = plan.config.nLogicalCores;
+  intent.targetMemoryMB = plan.config.memoryMB;
+  intent.targetStorageMB = plan.config.storageMB;
+  intent.updatedAtMs = 1;
+  brain.deferredStatefulScaleIntentRuntimeState.push_back(intent);
+  ApplicationDeployment restored = {};
+  restored.plan = plan;
+  restored.nShardGroups = maxStatefulShardGroups - 1u;
+  const bool restoredPast = restored.restorePersistedDeferredStatefulScaleIntent();
+  suite.expect(!restoredPast && restored.deferredStatefulTargetShardGroups == 0 &&
+                   restored.nShardGroups == maxStatefulShardGroups - 1u,
+               "stateful_deferred_growth_refuses_a_persisted_target_past_the_ceiling");
+  brain.deferredStatefulScaleIntentRuntimeState.clear();
+
+  // A declared floor or recovered authority past the ceiling fails closed.
+  for (const uint32_t replicas : {maxStatefulHorizontalInstances, maxStatefulHorizontalInstances + statefulShardGroupReplicaCount})
+  {
+    DeploymentPlan floorPlan = plan;
+    HorizontalScaler& scaler = floorPlan.horizontalScalers.emplace_back();
+    scaler.name.assign("runtime.container.cpu_util_pct"_ctv);
+    scaler.percentile = 95; scaler.lookbackSeconds = 60; scaler.threshold = 80;
+    scaler.lifetime = ApplicationLifetime::base; scaler.minValue = replicas; scaler.maxValue = replicas;
+    ApplicationDeployment fresh = {};
+    fresh.plan = floorPlan;
+    ProdigyDeploymentTargetTestAccess::calculate(fresh);
+    if (replicas == maxStatefulHorizontalInstances)
+      suite.expect(fresh.state != DeploymentState::failed && fresh.nShardGroups == maxStatefulShardGroups &&
+                       fresh.nTargetBase == maxStatefulHorizontalInstances,
+                   "stateful_genesis_floor_builds_every_encodable_group");
+    else
+      suite.expect(fresh.state == DeploymentState::failed && fresh.nShardGroups == 0 && fresh.nTargetBase == 0,
+                   "stateful_genesis_floor_past_the_ceiling_fails_closed");
+    fresh.toSchedule.clear();
+  }
+
+  ApplicationDeployment durable = {};
+  durable.plan = plan;
+  brain.desiredGroups = maxStatefulShardGroups + 1u;
+  durable.recoverAfterReboot();
+  suite.expect(durable.state == DeploymentState::failed && durable.nShardGroups <= maxStatefulShardGroups,
+               "stateful_recovery_refuses_an_authority_past_the_ceiling");
+  brain.desiredGroups = 0;
+  durable.toSchedule.clear();
+  thisBrain = savedBrain;
+}
+
 // Recovery, inheritance and deferred scaling follow neverShard alone: a
 // sharded store keeps and grows whole groups, a neverShard store fails closed
 // on a second group, and either one persists an in-place resize.
@@ -3710,6 +3806,93 @@ static void testStatefulHorizontalAutoscaleDispatch(TestSuite& suite)
       brain.containers.erase(container->uuid);
       delete container;
     }
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      deployment.containers.erase(&existing[index]);
+      while (deployment.containersByShardGroup.eraseEntry(existing[index].shardGroup, &existing[index])) {}
+      machines[index].removeContainerIndexEntry(existing[index].deploymentID, &existing[index]);
+      brain.containers.erase(existing[index].uuid);
+      brain.machines.erase(&machines[index]);
+      brain.racks.erase(racks[index].uuid);
+    }
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    thisBrain = savedBrain;
+}
+
+// An unbounded stateful base scaler under load must not add a group once the
+// deployment owns every shard group the mesh encoding can express.
+static void testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(TestSuite& suite)
+{
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    Rack racks[3]; Machine machines[3]; ScopedSocketPair sockets[3];
+    bool ready = true;
+    for (uint32_t index = 0; index < 3; ++index) {
+      racks[index].uuid = 0x19604800 + index;
+      ready = ready && sockets[index].create(suite, "stateful_horizontal_ceiling_socket") &&
+          seedSchedulableMachine(brain, racks[index], machines[index], 0x19604900 + index,
+              0x0a000601 + index, "stateful-horizontal-ceiling"_ctv, sockets[index]);
+      brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+    }
+    ApplicationDeployment deployment = {};
+    seedCommonPlan(deployment, true);
+    deployment.plan.config.type = ApplicationType::stateful;
+    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.applicationID = 997;
+    deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(997, 1);
+    deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(997, 2);
+    deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(997, 3);
+    deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(997, 4);
+    deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(997, 5);
+    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    deployment.state = DeploymentState::running;
+    deployment.nShardGroups = maxStatefulShardGroups; deployment.recomputeStatefulBaseTargetFromShardGroups();
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    ContainerView existing[3];
+    const uint32_t lastGroup = maxStatefulShardGroups - 1u;
+    for (uint32_t index = 0; index < 3; ++index) {
+      existing[index].uuid = 0x19604a00 + index; existing[index].deploymentID = deployment.plan.config.deploymentID();
+      existing[index].applicationID = deployment.plan.config.applicationID; existing[index].machine = &machines[index];
+      existing[index].isStateful = true; existing[index].shardGroup = lastGroup; existing[index].lifetime = ApplicationLifetime::base;
+      existing[index].state = ContainerState::healthy; existing[index].runtimeReady = true;
+      existing[index].explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, lastGroup);
+      deployment.containers.insert(&existing[index]); deployment.containersByShardGroup.insert(lastGroup, &existing[index]);
+      deployment.countPerMachine[&machines[index]] += 1; deployment.countPerRack[&racks[index]] += 1;
+      deployment.racksByShardGroup[lastGroup].insert(&racks[index]); brain.containers.insert_or_assign(existing[index].uuid, &existing[index]);
+      machines[index].upsertContainerIndexEntry(deployment.plan.config.deploymentID(), &existing[index]);
+    }
+    // maxValue 0 is an admitted unbounded scaler: only the encoding ceiling stops it.
+    HorizontalScaler scaler = {}; scaler.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+    scaler.percentile = 95.; scaler.lookbackSeconds = 60; scaler.threshold = .5;
+    scaler.direction = Scaler::Direction::upscale; scaler.lifetime = ApplicationLifetime::base;
+    scaler.minValue = 3; scaler.maxValue = 0; deployment.plan.horizontalScalers.push_back(scaler);
+    brain.metrics.record(deployment.plan.config.deploymentID(), 0x19604b00,
+        ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), .95);
+    TimeoutPacket autoscalePacket = {}; autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+    deployment.dispatchTimeout(&autoscalePacket);
+    uint32_t queuedSpins = 0;
+    for (auto& machine : machines) if (machine.neuron.pendingSend && machine.neuron.wBuffer.size() > 0) ++queuedSpins;
+    suite.expect(ready && deployment.nShardGroups == maxStatefulShardGroups &&
+                     deployment.nTargetBase == maxStatefulHorizontalInstances && !deployment.deployingNewShardGroup &&
+                     deployment.toSchedule.empty() && deployment.waitingOnContainers.empty() && queuedSpins == 0 &&
+                     deployment.containers.size() == 3,
+                 "stateful_horizontal_autoscale_refuses_a_group_past_the_mesh_ceiling");
+    Vector<ContainerView *> created;
+    for (auto *container : deployment.containers)
+      if (container != &existing[0] && container != &existing[1] && container != &existing[2])
+        created.push_back(container);
+    for (auto *container : created)
+    {
+      deployment.waitingOnContainers.erase(container);
+      deployment.containers.erase(container);
+      while (deployment.containersByShardGroup.eraseEntry(container->shardGroup, container)) {}
+      container->machine->removeContainerIndexEntry(container->deploymentID, container);
+      brain.containers.erase(container->uuid);
+      delete container;
+    }
+    deployment.toSchedule.clear();
     for (uint32_t index = 0; index < 3; ++index)
     {
       deployment.containers.erase(&existing[index]);
@@ -6231,6 +6414,7 @@ int main(void)
       testRecoveredStatefulHeadShardTarget(suite);
       testStatefulRecoveryFollowsThePlanNotTheApplication(suite);
       testStatefulHorizontalScalerGrowsWholeGroups(suite);
+      testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(suite);
       testRecoveredStatefulQuorumDataStrategy(suite);
       testInplacePairingOrder(suite);
       dprintf(STDOUT_FILENO, "retained_hot_chain passed=%d failed=%d\n", suite.passed, suite.failed);
@@ -6390,6 +6574,7 @@ int main(void)
   if (std::getenv("PRODIGY_TEST_STATEFUL_HORIZONTAL_DISPATCH_ONLY") != nullptr)
   {
     testStatefulHorizontalAutoscaleDispatch(suite);
+    testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(suite);
     testStatefulHorizontalAutoscaleFloorDispatch(suite);
     testStatefulShardHandoffGraceSafety(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -6413,6 +6598,7 @@ int main(void)
     testRecoveredStatefulHeadShardTarget(suite);
     testStatefulRecoveryFollowsThePlanNotTheApplication(suite);
     testStatefulHorizontalScalerGrowsWholeGroups(suite);
+    testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(suite);
     testRecoveredStatefulQuorumDataStrategy(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -11831,6 +12017,8 @@ int main(void)
 
   testFixedContainerUUIDCollisionFailsClosed(suite);
   testStatefulHorizontalAutoscaleDispatch(suite);
+  testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(suite);
+  testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(suite);
   testStatefulHorizontalAutoscaleFloorDispatch(suite);
   testStatefulShardHandoffGraceSafety(suite);
   {

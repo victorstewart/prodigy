@@ -13,7 +13,25 @@ constexpr static uint8_t meshServiceGroupBits = 10;
 constexpr static uint16_t nStatefulServiceGroupSlots = uint16_t(1u << meshServiceGroupBits);
 static_assert(nShardsPerStatefulApplication == nStatefulServiceGroupSlots);
 
-static uint16_t jump_consistent_hash(uint8_t *key, uint64_t keySize, uint32_t nBuckets)
+// MeshServices stores (group + 1) in the group bits: 0 means "no group" and
+// the all-ones value is the whole-service prefix.  Only groups whose encoding
+// is neither of those reserved values exist, so a stateful deployment can
+// never own more than this many shard groups.
+constexpr static uint32_t maxStatefulShardGroups = (1u << meshServiceGroupBits) - 2u;
+// The last group (max - 1) encodes as max, one below the prefix value; one
+// more group would encode as the prefix itself.
+static_assert(maxStatefulShardGroups + 1u == (1u << meshServiceGroupBits) - 1u,
+              "the whole-service prefix value must stay reserved above the last shard group");
+static_assert(maxStatefulShardGroups <= nStatefulServiceGroupSlots,
+              "every shard group must be able to own at least one service slot");
+
+// Every generic stateful shard group is exactly this many replicas.
+constexpr static uint32_t statefulShardGroupReplicaCount = 3u;
+// The largest horizontal base a stateful deployment may declare or reach.
+constexpr static uint32_t maxStatefulHorizontalInstances = maxStatefulShardGroups * statefulShardGroupReplicaCount;
+static_assert(maxStatefulHorizontalInstances == 3066u);
+
+static uint32_t jump_consistent_hash(uint8_t *key, uint64_t keySize, uint32_t nBuckets)
 {
   if (nBuckets == 0)
   {
@@ -33,23 +51,27 @@ static uint16_t jump_consistent_hash(uint8_t *key, uint64_t keySize, uint32_t nB
     j = (b + 1) * (double(1LL << 31) / double((keyHash >> 33) + 1));
   }
 
-  return uint16_t(b);
+  // 0 <= b < nBuckets, so the bucket always fits the uint32_t bucket count.
+  return uint32_t(b);
 }
 
 static uint16_t jump_consistent_hash(uint8_t *key, uint64_t keySize)
 {
-  return jump_consistent_hash(key, keySize, nStatefulServiceGroupSlots);
+  // The bucket is below nStatefulServiceGroupSlots, which itself fits uint16_t.
+  static_assert(uint32_t(nStatefulServiceGroupSlots) - 1u <= UINT16_MAX);
+  return uint16_t(jump_consistent_hash(key, keySize, nStatefulServiceGroupSlots));
 }
 
-static uint16_t statefulServiceGroupOwnerForSlot(uint16_t slot, uint16_t nShardGroups)
+static uint32_t statefulServiceGroupOwnerForSlot(uint16_t slot, uint32_t nShardGroups)
 {
   return jump_consistent_hash(reinterpret_cast<uint8_t *>(&slot), sizeof(slot), nShardGroups);
 }
 
 template <typename Consumer>
-static void forEachStatefulServiceSlotOwnedByGroup(uint16_t shardGroup, uint16_t nShardGroups, Consumer&& consumer)
+static void forEachStatefulServiceSlotOwnedByGroup(uint32_t shardGroup, uint32_t nShardGroups, Consumer&& consumer)
 {
-  if (nShardGroups == 0 || shardGroup >= nShardGroups)
+  // A cardinality the mesh encoding cannot express owns no slots.
+  if (nShardGroups == 0 || nShardGroups > maxStatefulShardGroups || shardGroup >= nShardGroups)
   {
     return;
   }
@@ -68,6 +90,8 @@ class MeshServices {
 private:
 
   constexpr static uint64_t groupBitmask = (1ull << meshServiceGroupBits) - 1;
+  static_assert(uint64_t(maxStatefulShardGroups) + 1u == groupBitmask,
+                "the whole-service prefix value must stay reserved above the last shard group");
 
 public:
 
@@ -106,12 +130,17 @@ public:
     return prefix == convertShardToPrefix(service);
   }
 
-  static uint64_t constrainPrefixToGroup(uint64_t prefix, uint16_t group)
+  // A group the encoding cannot express yields 0 (no service) rather than
+  // aliasing the whole-service prefix or spilling into the service bits.
+  static uint64_t constrainPrefixToGroup(uint64_t prefix, uint32_t group)
   {
-    group += 1;
-    prefix &= ~groupBitmask;
+    if (group >= maxStatefulShardGroups)
+    {
+      return 0;
+    }
 
-    return prefix | group;
+    prefix &= ~groupBitmask;
+    return prefix | (uint64_t(group) + 1u);
   }
 };
 
