@@ -73,12 +73,13 @@ SERVICE_JSON="$(python3 -c 'import json,sys; print(json.dumps({"applicationName"
 
 Replace `APP_ID` with the `appID` from the first response and record the UUID
 from the final response. Copy the v1 plan and set `config.architecture` and
-`wormholes[0].routablePrefixUUID` to those real values. Leave
-`config.applicationID` as `${application:HelloProdigy}`: Mothership derives the
-numeric application ID and the `apiCredentials` application from that name and
-rejects a numeric value. `config.versionID` may be an explicit version greater
-than the deployed one, or `"+1"` to deploy the next version. Deploy the resolved
-plan and real artifact through Mothership:
+`wormholes[0].routablePrefixUUID` to those real values. Leave the top-level
+`"name": "HelloProdigy"`: Mothership derives the numeric application ID and the
+`apiCredentials` application from that name, and rejects any
+`config.applicationID`. The plan carries no `config.versionID`: Mothership
+assigns version 1 to this first deployment and the next version to each later
+submit, such as the v2 update. Deploy the resolved plan and real artifact
+through Mothership:
 
 ```bash
 PLAN=.run/evaluation-build/evaluation-assets/hello-prodigy-v1.deployment.plan.v1.json

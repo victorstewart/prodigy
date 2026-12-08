@@ -123,9 +123,10 @@ Still open:
 
 Inputs are a source release pair, target release pair, one signed/approved
 target bundle, and a Discombobulator-built stateless ping application. The
-application plan names its application as `${application:SerialUpgradeApp}`;
-Mothership derives the numeric application ID. The scenario must use the
-Mothership-owned test provider throughout.
+application plan names its application with the top-level
+`"name": "SerialUpgradeApp"`; Mothership derives the numeric application ID and assigns the version (1 for
+this first deployment), so the plan carries no `config.versionID`. The
+scenario must use the Mothership-owned test provider throughout.
 
 1. Bootstrap three Brains and two workers on the admitted source release. Deploy the app through
    `mothership deploy`. Start a continuous Mothership `probeTestCluster`

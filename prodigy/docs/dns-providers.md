@@ -284,10 +284,13 @@ exists for the application:
 }
 ```
 
+The `tls` section issues for the plan's own application, named by its
+top-level `name`; a `tls.applicationID` is rejected.
+
 ```json
 {
+  "name": "Example",
   "tls": {
-    "applicationID": "${application:Example}",
     "enablePerContainerLeafs": true,
     "leafValidityDays": 15,
     "identityNames": ["inbound_server_tls"],

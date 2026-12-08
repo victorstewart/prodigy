@@ -31,7 +31,7 @@ Application containers should receive only credentials explicitly delivered thro
 
 Every deployment plan must declare `apiCredentials` with an explicit
 `requiredCredentialNames` array. Mothership derives the credential set's
-application from `config.applicationID` and rejects a plan that sets
+application from the plan's top-level `name` and rejects a plan that sets
 `apiCredentials.applicationID`. Use `[]`
 only when the application needs no API credentials. This declaration is the
 application's dependency manifest; review it alongside the Discombobulator image

@@ -39,7 +39,8 @@ Mothership reserves the `HelloProdigy` application ID and `http` stateless
 service, registers `hello-prodigy-public-ipv4`, and materializes the symbolic
 plan values before deployment. `tools/evaluation/session.py` follows that flow.
 Deploy v1 first; deploy v2 with its v2 artifact as an application update, not a
-runtime update. Once live, the expected endpoint is
+runtime update. The plans carry no `config.versionID`: Mothership assigns
+version 1 to the first submit and version 2 to the update. Once live, the expected endpoint is
 `http://198.18.0.10:8080/`; v1 and the v2 update were verified inside the prepared Apple Containers
 AArch64 guest on 2026-09-06. See the [current status](../../prodigy/docs/start/status.md)
 for clean-installation and host-access limits.
