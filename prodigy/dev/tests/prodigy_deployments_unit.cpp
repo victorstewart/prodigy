@@ -1669,11 +1669,7 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
   predecessor->plan.config.type = ApplicationType::stateful;
   predecessor->plan.config.architecture = nametagCurrentBuildMachineArchitecture();
   const uint16_t applicationID = predecessor->plan.config.applicationID;
-  predecessor->plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 1);
-  predecessor->plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 2);
-  predecessor->plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 3);
-  predecessor->plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 4);
-  predecessor->plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 5);
+  prodigyDeriveStatefulServicePrefixes(predecessor->plan.stateful, applicationID);
   predecessor->plan.stateful.writerMode = allMasters ? StatefulWriterMode::allMasters : StatefulWriterMode::localSingleWriter;
   predecessor->plan.stateful.neverShard = allMasters;
   predecessor->plan.stateful.allowUpdateInPlace = true;
@@ -1904,11 +1900,7 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
   emptyPredecessor.plan = successor.plan;
   emptyPredecessor.plan.config.applicationID = 19'209;
   emptyPredecessor.plan.config.versionID = 3;
-  emptyPredecessor.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(19'209, 1);
-  emptyPredecessor.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(19'209, 2);
-  emptyPredecessor.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(19'209, 3);
-  emptyPredecessor.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(19'209, 4);
-  emptyPredecessor.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(19'209, 5);
+  prodigyDeriveStatefulServicePrefixes(emptyPredecessor.plan.stateful, 19'209);
   emptyPredecessor.nShardGroups = 0;
   ApplicationDeployment emptySuccessor = {};
   emptySuccessor.plan = emptyPredecessor.plan;
@@ -2022,11 +2014,7 @@ static void testRecoveredPlannedStatefulIntermediateTarget(TestSuite& suite)
   predecessor.plan.config.storageMB = 512;
   predecessor.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
   predecessor.plan.stateful.allowUpdateInPlace = true;
-  predecessor.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(3, 1);
-  predecessor.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(3, 2);
-  predecessor.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(3, 3);
-  predecessor.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(3, 4);
-  predecessor.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(3, 5);
+  prodigyDeriveStatefulServicePrefixes(predecessor.plan.stateful, 3);
   intermediate.plan = predecessor.plan;
   intermediate.plan.config.versionID = 221649402827667;
   queued.plan = predecessor.plan;
@@ -2281,11 +2269,7 @@ static void testFreshStatefulFloor(TestSuite& suite)
     graph.plan.config.type = ApplicationType::stateful;
     graph.plan.stateful.neverShard = true;
     graph.plan.stateful.writerMode = StatefulWriterMode::allMasters;
-    graph.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(app, 1);
-    graph.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
-    graph.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, 3);
-    graph.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, 4);
-    graph.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
+    prodigyDeriveStatefulServicePrefixes(graph.plan.stateful, app);
     ProdigyDeploymentTargetTestAccess::calculate(graph);
     suite.expect(graph.state != DeploymentState::failed && graph.nShardGroups == 1 && graph.nTargetBase == 3,
                  "canonical_graph_remains_one_group");
@@ -2421,11 +2405,7 @@ static DeploymentPlan nametagDatabaseRecoveryPlan(uint64_t prefix, bool neverSha
   plan.isStateful = true;
   plan.stateful.writerMode = truth ? StatefulWriterMode::localSingleWriter : StatefulWriterMode::allMasters;
   plan.stateful.neverShard = neverShard;
-  plan.stateful.clientPrefix = prefix;
-  plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
-  plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, truth ? 4 : 3);
-  plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, truth ? 3 : 4);
-  plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
+  prodigyDeriveStatefulServicePrefixes(plan.stateful, app);
   return plan;
 }
 
@@ -2723,11 +2703,7 @@ static void testRecoveredStatefulQuorumDataStrategy(TestSuite& suite)
     deployment.plan.config.applicationID = app;
     deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
     deployment.plan.stateful.neverShard = true;
-    deployment.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(app, 1);
-    deployment.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
-    deployment.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, 3);
-    deployment.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, 4);
-    deployment.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, app);
     suite.expect(prodigyGraphDeploymentPlanCanonical(deployment.plan, false) &&
                      deployment.topologyUpgradeConstructionDataStrategy(0) == DataStrategy::genesis,
                  "initial_all_masters_graph_uses_genesis_without_a_prior_replica");
@@ -2756,11 +2732,7 @@ static void testProtectedCousinServiceDefinitions(TestSuite& suite)
   DeploymentPlan plan = {};
   plan.isStateful = true;
   plan.config.applicationID = applicationID;
-  plan.stateful.clientPrefix = MeshServices::generateStatefulService(applicationID, 1);
-  plan.stateful.siblingPrefix = MeshServices::generateStatefulService(applicationID, 2);
-  plan.stateful.cousinPrefix = MeshServices::generateStatefulService(applicationID, 3);
-  plan.stateful.seedingPrefix = MeshServices::generateStatefulService(applicationID, 4);
-  plan.stateful.shardingPrefix = MeshServices::generateStatefulService(applicationID, 5);
+  prodigyDeriveStatefulServicePrefixes(plan.stateful, applicationID);
 
   const StatefulMeshRoles group0 = StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0);
   const StatefulMeshRoles group1 = StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 1);
@@ -2858,11 +2830,7 @@ static void testRecoveredStatefulMasterAdvertisementFence(TestSuite& suite)
     deployment.plan.config.applicationID = 19'211;
     deployment.plan.config.versionID = 1;
     deployment.plan.config.type = ApplicationType::stateful;
-    deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(19'211, 1);
-    deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(19'211, 2);
-    deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(19'211, 3);
-    deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(19'211, 4);
-    deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(19'211, 5);
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 19'211);
     deployment.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
   };
   auto generatedClientAdvertisement = [](const DeploymentPlan& plan, Advertisement& clientAdvertisement) {
@@ -3640,11 +3608,7 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
   seedCommonPlan(deployment, true);
   deployment.plan.config.type = ApplicationType::stateful;
   deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
-  deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(999, 1);
-  deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(999, 2);
-  deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(999, 3);
-  deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(999, 4);
-  deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(999, 5);
+  prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 999);
   deployment.nShardGroups = 1;
   deployment.nTargetBase = 3;
   deployment.state = DeploymentState::running;
@@ -3759,11 +3723,7 @@ static void testStatefulHorizontalAutoscaleDispatch(TestSuite& suite)
     seedCommonPlan(deployment, true);
     deployment.plan.config.type = ApplicationType::stateful;
     deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
-    deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(999, 1);
-    deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(999, 2);
-    deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(999, 3);
-    deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(999, 4);
-    deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(999, 5);
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 999);
     deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
     deployment.state = DeploymentState::running;
     deployment.nShardGroups = 1; deployment.recomputeStatefulBaseTargetFromShardGroups();
@@ -3841,11 +3801,7 @@ static void testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(TestSuite& suit
     deployment.plan.config.type = ApplicationType::stateful;
     deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
     deployment.plan.config.applicationID = 997;
-    deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(997, 1);
-    deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(997, 2);
-    deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(997, 3);
-    deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(997, 4);
-    deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(997, 5);
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 997);
     deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
     deployment.state = DeploymentState::running;
     deployment.nShardGroups = maxStatefulShardGroups; deployment.recomputeStatefulBaseTargetFromShardGroups();
@@ -3932,11 +3888,7 @@ static void testStatefulHorizontalAutoscaleFloorDispatch(TestSuite& suite)
     deployment.plan.config.type = ApplicationType::stateful;
     deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
     deployment.plan.config.applicationID = 998;
-    deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(998, 1);
-    deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(998, 2);
-    deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(998, 3);
-    deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(998, 4);
-    deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(998, 5);
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 998);
     deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
     deployment.state = DeploymentState::running;
     deployment.nShardGroups = 1;
@@ -4710,11 +4662,7 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
     plan.config.type = ApplicationType::stateful;
     plan.isStateful = true;
     plan.stateful.writerMode = StatefulWriterMode::allMasters;
-    plan.stateful.clientPrefix = MeshServices::generateStatefulService(applicationID, 1);
-    plan.stateful.siblingPrefix = MeshServices::generateStatefulService(applicationID, 2);
-    plan.stateful.cousinPrefix = MeshServices::generateStatefulService(applicationID, 3);
-    plan.stateful.seedingPrefix = MeshServices::generateStatefulService(applicationID, 4);
-    plan.stateful.shardingPrefix = MeshServices::generateStatefulService(applicationID, 5);
+    prodigyDeriveStatefulServicePrefixes(plan.stateful, applicationID);
     const uint32_t groups = applicationID == 3 || applicationID == 4 ? 3 : 1;
     for (uint32_t group = 0; group < groups; ++group) {
       ProdigyContainerServiceDefinitionContext context = {};
@@ -4858,11 +4806,7 @@ static void testNativeGreenExactSeedSubscription(TestSuite& suite)
   plan.config.type = ApplicationType::stateful;
   plan.isStateful = true;
   plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  plan.stateful.clientPrefix = MeshServices::generateStatefulService(applicationID, 1);
-  plan.stateful.siblingPrefix = MeshServices::generateStatefulService(applicationID, 2);
-  plan.stateful.cousinPrefix = MeshServices::generateStatefulService(applicationID, 3);
-  plan.stateful.seedingPrefix = MeshServices::generateStatefulService(applicationID, 4);
-  plan.stateful.shardingPrefix = MeshServices::generateStatefulService(applicationID, 5);
+  prodigyDeriveStatefulServicePrefixes(plan.stateful, applicationID);
 
   for (uint32_t workerCount : { uint32_t(1), uint32_t(2), uint32_t(5) }) {
     ProdigyContainerServiceDefinitionContext context = {};
@@ -4914,11 +4858,7 @@ static void testCousinAuthorizationIndependentOfShardGrowth(TestSuite& suite)
   plan.config.versionID = 1;
   plan.config.type = ApplicationType::stateful;
   plan.isStateful = true;
-  plan.stateful.clientPrefix = MeshServices::generateStatefulService(applicationID, 1);
-  plan.stateful.siblingPrefix = MeshServices::generateStatefulService(applicationID, 2);
-  plan.stateful.cousinPrefix = MeshServices::generateStatefulService(applicationID, 3);
-  plan.stateful.seedingPrefix = MeshServices::generateStatefulService(applicationID, 4);
-  plan.stateful.shardingPrefix = MeshServices::generateStatefulService(applicationID, 5);
+  prodigyDeriveStatefulServicePrefixes(plan.stateful, applicationID);
   plan.stateful.neverShard = true;
 
   ProdigyContainerServiceDefinitionContext context = {};
@@ -7083,32 +7023,32 @@ int main(void)
       simdjson::dom::element doc;
       if (parser.parse(json.data(), json.size()).get(doc) != simdjson::SUCCESS)
         return false;
-      auto resolver = [](const String& name, uint16_t& id) {
-        if (name.equals("application:Example"_ctv) == false) return false;
-        id = 42;
-        return true;
-      };
-      return mothershipParseDeploymentPlanApiCredentials(doc, plan, resolver, &failure);
+      return mothershipParseDeploymentPlanApiCredentials(doc, plan, &failure);
     };
     DeploymentPlan plan;
     String failure;
-    suite.expect(parse(R"({"applicationID":42,"requiredCredentialNames":[]})", plan, failure) &&
+    suite.expect(parse(R"({"requiredCredentialNames":[]})", plan, failure) &&
                      plan.hasApiCredentialPolicy && plan.apiCredentialPolicy.requiredCredentialNames.empty(),
                  "api_credentials_explicit_empty_declaration_allowed");
-    suite.expect(parse(R"({"applicationID":"application:Example","requiredCredentialNames":["token"],"refreshPushEnabled":true})", plan, failure) &&
-                     plan.apiCredentialPolicy.applicationID == 42 &&
+    suite.expect(parse(R"({"requiredCredentialNames":["token"],"refreshPushEnabled":true})", plan, failure) &&
                      plan.apiCredentialPolicy.requiredCredentialNames.size() == 1 &&
                      plan.apiCredentialPolicy.refreshPushEnabled,
-                 "api_credentials_named_application_and_rotation_policy");
+                 "api_credentials_rotation_policy");
+    // The policy's application is config.applicationID, derived after the
+    // whole plan is parsed; the plan never names it.
+    plan.config.applicationID = 42;
+    mothershipDeriveDeploymentPlanApiCredentialsApplication(plan);
+    suite.expect(plan.apiCredentialPolicy.applicationID == 42, "api_credentials_application_derived_from_config");
     for (const char *invalid : {
-        R"({"applicationID":42})",
-        R"({"requiredCredentialNames":[]})",
-        R"({"applicationID":42,"requiredCredentialNames":[""]})",
-        R"({"applicationID":42,"requiredCredentialNames":["token","token"]})",
-        R"({"applicationID":42,"requiredCredentialNames":[],"requiredCredentialNames":["token"]})",
-        R"({"applicationID":42,"requiredCredentialNames":[1]})",
-        R"({"applicationID":42,"requiredCredentialNames":[],"refreshPushEnabled":1})",
-        R"({"applicationID":42,"requiredCredentialNames":[],"material":"must-not-be-in-plan"})"})
+        R"({"applicationID":42,"requiredCredentialNames":[]})",
+        R"({"applicationID":"${application:Example}","requiredCredentialNames":[]})",
+        R"({})",
+        R"({"requiredCredentialNames":[""]})",
+        R"({"requiredCredentialNames":["token","token"]})",
+        R"({"requiredCredentialNames":[],"requiredCredentialNames":["token"]})",
+        R"({"requiredCredentialNames":[1]})",
+        R"({"requiredCredentialNames":[],"refreshPushEnabled":1})",
+        R"({"requiredCredentialNames":[],"material":"must-not-be-in-plan"})"})
     {
       DeploymentPlan rejected;
       suite.expect(parse(invalid, rejected, failure) == false &&
@@ -10944,11 +10884,7 @@ int main(void)
     suite.expect(prodigyBuildContainerServiceDefinitions(deploymentPlan, context, definitions) == false,
                  "stateful_service_definitions_reject_collapsed_runtime_matrix_prefixes");
 
-    deploymentPlan.stateful.clientPrefix = MeshServices::generateStatefulService(6, 1);
-    deploymentPlan.stateful.siblingPrefix = MeshServices::generateStatefulService(6, 2);
-    deploymentPlan.stateful.cousinPrefix = MeshServices::generateStatefulService(6, 3);
-    deploymentPlan.stateful.seedingPrefix = MeshServices::generateStatefulService(6, 4);
-    deploymentPlan.stateful.shardingPrefix = MeshServices::generateStatefulService(6, 5);
+    prodigyDeriveStatefulServicePrefixes(deploymentPlan.stateful, 6);
     context.roles = StatefulMeshRoles::forShardGroup(deploymentPlan.stateful, deploymentPlan.config.applicationID, 0);
     definitions = {};
     const bool accepted = prodigyBuildContainerServiceDefinitions(deploymentPlan, context, definitions);
@@ -11011,11 +10947,7 @@ int main(void)
 
   {
     StatefulDeploymentPlan plan {};
-    plan.clientPrefix = MeshServices::generateStatefulService(501, 1);
-    plan.siblingPrefix = MeshServices::generateStatefulService(501, 2);
-    plan.cousinPrefix = MeshServices::generateStatefulService(501, 3);
-    plan.seedingPrefix = MeshServices::generateStatefulService(501, 4);
-    plan.shardingPrefix = MeshServices::generateStatefulService(501, 5);
+    prodigyDeriveStatefulServicePrefixes(plan, 501);
 
     StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(plan, 501, 7);
     suite.expect(roles.topologyBridge == MeshServices::constrainPrefixToGroup(prodigyDefaultStatefulTopologyBridgePrefix(501), 7), "stateful_mesh_roles_for_shard_group_derives_topology_bridge");
@@ -12726,11 +12658,7 @@ int main(void)
     ApplicationDeployment deployment {};
     seedCommonPlan(deployment, true);
     deployment.nShardGroups = 1;
-    deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(999, 1);
-    deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(999, 2);
-    deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(999, 3);
-    deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(999, 4);
-    deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(999, 5);
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 999);
 
     ContainerView sourceContainers[3] = {};
     Machine sourceMachines[3] = {};
@@ -12826,11 +12754,7 @@ int main(void)
     ApplicationDeployment deployment {};
     seedCommonPlan(deployment, true);
     deployment.nShardGroups = 1;
-    deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(999, 1);
-    deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(999, 2);
-    deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(999, 3);
-    deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(999, 4);
-    deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(999, 5);
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 999);
 
     ProdigyStatefulWorkerTopologyUpgradeOperation operation = {};
     operation.deploymentID = deployment.plan.config.deploymentID();
@@ -12882,11 +12806,7 @@ int main(void)
     ApplicationDeployment deployment {};
     seedCommonPlan(deployment, true);
     deployment.nShardGroups = 1;
-    deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(999, 1);
-    deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(999, 2);
-    deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(999, 3);
-    deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(999, 4);
-    deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(999, 5);
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 999);
 
     ProdigyStatefulWorkerTopologyUpgradeOperation operation = {};
     operation.deploymentID = deployment.plan.config.deploymentID();
@@ -12946,11 +12866,7 @@ int main(void)
     ApplicationDeployment deployment {};
     seedCommonPlan(deployment, true);
     deployment.nShardGroups = 1;
-    deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(999, 1);
-    deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(999, 2);
-    deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(999, 3);
-    deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(999, 4);
-    deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(999, 5);
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 999);
     deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, 64);
 
     StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0);
@@ -13139,11 +13055,7 @@ int main(void)
       ApplicationDeployment deployment {};
       seedCommonPlan(deployment, true);
       deployment.nShardGroups = 1;
-      deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(999, 1);
-      deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(999, 2);
-      deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(999, 3);
-      deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(999, 4);
-      deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(999, 5);
+      prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 999);
       deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, 64);
 
       StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0);
@@ -13249,11 +13161,7 @@ int main(void)
     ApplicationDeployment deployment {};
     seedCommonPlan(deployment, true);
     deployment.nShardGroups = 1;
-    deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(999, 1);
-    deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(999, 2);
-    deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(999, 3);
-    deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(999, 4);
-    deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(999, 5);
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 999);
     deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, 64);
 
     StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0);
@@ -13410,11 +13318,7 @@ int main(void)
     ApplicationDeployment deployment {};
     seedCommonPlan(deployment, true);
     deployment.nShardGroups = 1;
-    deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(999, 1);
-    deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(999, 2);
-    deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(999, 3);
-    deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(999, 4);
-    deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(999, 5);
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 999);
     deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, 64);
 
     StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0);
@@ -13558,11 +13462,7 @@ int main(void)
     ApplicationDeployment deployment {};
     seedCommonPlan(deployment, true);
     deployment.nShardGroups = 1;
-    deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(999, 1);
-    deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(999, 2);
-    deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(999, 3);
-    deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(999, 4);
-    deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(999, 5);
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 999);
 
     ProdigyStatefulWorkerTopologyUpgradeOperation operation = {};
     operation.deploymentID = deployment.plan.config.deploymentID();
@@ -13635,11 +13535,7 @@ int main(void)
     ApplicationDeployment deployment {};
     seedCommonPlan(deployment, true);
     deployment.nShardGroups = 1;
-    deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(999, 1);
-    deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(999, 2);
-    deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(999, 3);
-    deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(999, 4);
-    deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(999, 5);
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 999);
 
     ProdigyStatefulWorkerTopologyUpgradeOperation operation = {};
     operation.deploymentID = deployment.plan.config.deploymentID();

@@ -4484,11 +4484,12 @@ public:
 
   // if no previous deployment, start with 1 shard group
 
-  uint64_t clientPrefix;
-  uint64_t siblingPrefix;
-  uint64_t cousinPrefix;
-  uint64_t seedingPrefix;
-  uint64_t shardingPrefix;
+  // Derived by prodigyDeriveStatefulServicePrefixes, never authored in a plan.
+  uint64_t clientPrefix = 0;
+  uint64_t siblingPrefix = 0;
+  uint64_t cousinPrefix = 0;
+  uint64_t seedingPrefix = 0;
+  uint64_t shardingPrefix = 0;
 
   bool allowUpdateInPlace; // for some versions we might not allow this so that we can change data formats etc
 
@@ -4527,6 +4528,41 @@ static void serialize(S&& serializer, StatefulDeploymentPlan& plan)
 static inline uint64_t prodigyRuntimeStatefulServicePrefix(uint16_t applicationID, uint8_t serviceID)
 {
   return (uint64_t(applicationID) << 48) | (uint64_t(serviceID) << 40) | (uint64_t(nShardsPerStatefulApplication) - 1);
+}
+
+// A deployment plan never carries stateful role prefixes.  Mothership fills
+// them from the application ID with the canonical MeshStatefulRole numbering
+// and Brain admits only that derivation; the fields stay in the durable plan
+// because the wire and persisted formats carry them.
+static inline void prodigyDeriveStatefulServicePrefixes(StatefulDeploymentPlan& plan, uint16_t applicationID)
+{
+  plan.clientPrefix = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::clients);
+  plan.siblingPrefix = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::siblings);
+  plan.cousinPrefix = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::cousins);
+  plan.seedingPrefix = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::seeding);
+  plan.shardingPrefix = plan.neverShard ? 0 : MeshServices::generateStatefulService(applicationID, MeshStatefulRole::sharding);
+}
+
+static inline bool prodigyStatefulServicePrefixesDerived(const StatefulDeploymentPlan& plan, uint16_t applicationID)
+{
+  StatefulDeploymentPlan derived = plan;
+  prodigyDeriveStatefulServicePrefixes(derived, applicationID);
+  return plan.clientPrefix == derived.clientPrefix && plan.siblingPrefix == derived.siblingPrefix &&
+      plan.cousinPrefix == derived.cousinPrefix && plan.seedingPrefix == derived.seedingPrefix &&
+      plan.shardingPrefix == derived.shardingPrefix;
+}
+
+// A successor pairs with its live predecessor through these roles, so both
+// must name each role by the same service.  A predecessor admitted under an
+// older numbering (Truth once used slot 3 for seeding and 4 for cousins)
+// would pair the successor's seeding with its cousins.  Sharding is compared
+// only when both deployments have it: neverShard leaves it unset.
+static inline bool prodigyStatefulServicePrefixesCompatible(const StatefulDeploymentPlan& active,
+                                                           const StatefulDeploymentPlan& successor)
+{
+  return active.clientPrefix == successor.clientPrefix && active.siblingPrefix == successor.siblingPrefix &&
+      active.cousinPrefix == successor.cousinPrefix && active.seedingPrefix == successor.seedingPrefix &&
+      (active.shardingPrefix == 0 || successor.shardingPrefix == 0 || active.shardingPrefix == successor.shardingPrefix);
 }
 
 static inline uint64_t prodigyDefaultStatefulTopologyBridgePrefix(uint16_t applicationID)

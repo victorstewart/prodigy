@@ -119,11 +119,7 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
   deployment.plan.config.storageMB = 1024;
   deployment.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
   deployment.plan.stateful.neverShard = neverShard;
-  deployment.plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 1);
-  deployment.plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 2);
-  deployment.plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 3);
-  deployment.plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 4);
-  deployment.plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(applicationID, 5);
+  prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, applicationID);
   deployment.nShardGroups = 1;
   brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
   brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);

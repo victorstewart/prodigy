@@ -100,7 +100,9 @@ public:
     return uint64_t(applicationID) << 48 | uint64_t(serviceID) << 40;
   }
 
-  static consteval uint64_t generateStatefulService(uint16_t applicationID, uint8_t serviceID)
+  // constexpr, not consteval: Mothership and Brain derive every stateful
+  // plan's role prefixes from its runtime application ID.
+  static constexpr uint64_t generateStatefulService(uint16_t applicationID, uint8_t serviceID)
   {
     return uint64_t(applicationID) << 48 | uint64_t(serviceID) << 40 | groupBitmask;
   }
@@ -144,6 +146,19 @@ public:
   }
 };
 
+// The one role numbering every stateful application uses.  Deployment plans
+// never carry role prefixes: Mothership and Brain derive each as
+// MeshServices::generateStatefulService(applicationID, role).  Every stateful
+// application takes clients, has siblings and seeds; sharding exists only
+// without neverShard.
+namespace MeshStatefulRole {
+constexpr uint8_t clients = 1;
+constexpr uint8_t siblings = 2;
+constexpr uint8_t cousins = 3;
+constexpr uint8_t seeding = 4;
+constexpr uint8_t sharding = 5;
+} // namespace MeshStatefulRole
+
 namespace MeshRegistry {
 namespace Brain {
 constexpr uint16_t applicationID = 0;
@@ -156,45 +171,42 @@ constexpr uint64_t resolver = MeshServices::generateStatelessService(application
 
 namespace Pulse {
 constexpr uint16_t applicationID = 2;
-constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, 1);
-constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, 2);
-constexpr uint64_t legacySeedingSlot3 = MeshServices::generateStatefulService(applicationID, 3);
-constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, 4);
-constexpr uint64_t seeders = seeding; // Historical spelling of the canonical seeding role.
+constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::clients);
+constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::siblings);
+constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::seeding);
 } // namespace Pulse
 
 namespace Truth {
 constexpr uint16_t applicationID = 10;
-constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, 1);
-constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, 2);
-constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, 3);
-constexpr uint64_t seeders = MeshServices::generateStatefulService(applicationID, 4);
+constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::clients);
+constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::siblings);
+constexpr uint64_t cousins = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::cousins);
+constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::seeding);
 } // namespace Truth
 
 namespace Hot {
 constexpr uint16_t applicationID = 3;
-constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, 1);
-constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, 2);
-constexpr uint64_t cousins = MeshServices::generateStatefulService(applicationID, 3);
-constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, 4);
-constexpr uint64_t sharding = MeshServices::generateStatefulService(applicationID, 5);
+constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::clients);
+constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::siblings);
+constexpr uint64_t cousins = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::cousins);
+constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::seeding);
+constexpr uint64_t sharding = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::sharding);
 } // namespace Hot
 
 namespace Cold {
 constexpr uint16_t applicationID = 4;
-constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, 1);
-constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, 2);
-constexpr uint64_t cousins = MeshServices::generateStatefulService(applicationID, 3);
-constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, 4);
-constexpr uint64_t sharding = MeshServices::generateStatefulService(applicationID, 5);
+constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::clients);
+constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::siblings);
+constexpr uint64_t cousins = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::cousins);
+constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::seeding);
+constexpr uint64_t sharding = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::sharding);
 } // namespace Cold
 
 namespace Radar {
 constexpr uint16_t applicationID = 5;
-constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, 1);
-constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, 2);
-constexpr uint64_t legacySeedingSlot3 = MeshServices::generateStatefulService(applicationID, 3);
-constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, 4);
+constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::clients);
+constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::siblings);
+constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::seeding);
 } // namespace Radar
 
 namespace Nametag {
@@ -233,20 +245,12 @@ static inline bytell_hash_map<String, uint64_t> serviceMappings = [](void) -> au
 
   mappings["MeshRegistry::Pulse::clients"] = Pulse::clients;
   mappings["MeshRegistry::Pulse::siblings"] = Pulse::siblings;
-  mappings["MeshRegistry::Pulse::seeders"] = Pulse::seeders;
-  mappings["MeshRegistry::Pulse::legacySeedingSlot3"] = Pulse::legacySeedingSlot3;
   mappings["MeshRegistry::Pulse::seeding"] = Pulse::seeding;
 
   mappings["MeshRegistry::Truth::clients"] = Truth::clients;
   mappings["MeshRegistry::Truth::siblings"] = Truth::siblings;
-  mappings["MeshRegistry::Truth::seeders"] = Truth::seeders;
+  mappings["MeshRegistry::Truth::cousins"] = Truth::cousins;
   mappings["MeshRegistry::Truth::seeding"] = Truth::seeding;
-
-  mappings["MeshRegistry::Hot::clients"] = Hot::clients;
-  mappings["MeshRegistry::Hot::siblings"] = Hot::siblings;
-  mappings["MeshRegistry::Hot::cousins"] = Hot::cousins;
-  mappings["MeshRegistry::Hot::seeding"] = Hot::seeding;
-  mappings["MeshRegistry::Hot::sharding"] = Hot::sharding;
 
   mappings["MeshRegistry::Hot::clients"] = Hot::clients;
   mappings["MeshRegistry::Hot::siblings"] = Hot::siblings;
@@ -263,7 +267,6 @@ static inline bytell_hash_map<String, uint64_t> serviceMappings = [](void) -> au
   mappings["MeshRegistry::Radar::clients"] = Radar::clients;
   mappings["MeshRegistry::Radar::siblings"] = Radar::siblings;
   mappings["MeshRegistry::Radar::seeding"] = Radar::seeding;
-  mappings["MeshRegistry::Radar::legacySeedingSlot3"] = Radar::legacySeedingSlot3;
 
   mappings["MeshRegistry::Telnyx::clients"] = Telnyx::clients;
   mappings["MeshRegistry::AppleNotifs::clients"] = AppleNotifs::clients;

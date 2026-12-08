@@ -308,11 +308,7 @@ static void expectGraphAllMastersRecovery()
     plan.config.applicationID = app;
     plan.stateful.writerMode = StatefulWriterMode::allMasters;
     plan.stateful.seedingAlways = false;
-    plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(app, 1);
-    plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
-    plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, 3);
-    plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, 4);
-    plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
+    prodigyDeriveStatefulServicePrefixes(plan.stateful, app);
     assert(prodigyGraphDeploymentPlanCanonical(plan, false));
     assert(!prodigyGraphDeploymentPlanCanonical(plan, true));
     auto parameters = parametersFor(plan);
@@ -354,11 +350,7 @@ static void expectLegacyGraphWriterEgressRecovery()
   for (uint16_t app : {uint16_t(2), uint16_t(5)}) {
     DeploymentPlan plan = deployment(true);
     plan.config.applicationID = app; plan.stateful.writerMode = StatefulWriterMode::localSingleWriter; plan.stateful.seedingAlways = true;
-    plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(app, 1);
-    plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
-    plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, 3);
-    plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, 4);
-    plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
+    prodigyDeriveStatefulServicePrefixes(plan.stateful, app);
     plan.whiteholes.emplace_back();
     assert(prodigyGraphDeploymentPlanCanonical(plan, false));
     auto parameters = parametersFor(plan);

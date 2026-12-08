@@ -1,8 +1,8 @@
 {
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": 2,
-    "versionID": 2026110701,
+    "applicationID": "${application:Pulse}",
+    "versionID": "+1",
     "filesystemMB": 64,
     "storageMB": 512,
     "memoryMB": 256,
@@ -16,11 +16,6 @@
   "isStateful": true,
   "canaryCount": 0,
   "stateful": {
-    "clientPrefix": 564049465050111,
-    "siblingPrefix": 565148976677887,
-    "cousinPrefix": 566248488305663,
-    "seedingPrefix": 567347999933439,
-    "shardingPrefix": 568447511561215,
     "allowUpdateInPlace": true,
     "seedingAlways": false,
     "neverShard": true,
@@ -29,7 +24,6 @@
   "subscriptions": [],
   "advertisements": [],
   "apiCredentials": {
-    "applicationID": 2,
     "requiredCredentialNames": [],
     "refreshPushEnabled": true
   },

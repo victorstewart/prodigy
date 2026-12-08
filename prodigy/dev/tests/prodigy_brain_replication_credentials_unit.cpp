@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
+#include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 #include <prodigy/dev/tests/acme_lineage_fixture.h>
 #include <prodigy/dev/tests/hot.retained.fixture.h>
@@ -3632,15 +3633,11 @@ static void seedStatefulDeployRequestPlan(DeploymentPlan& plan, uint16_t applica
   plan.isStateful = true;
   plan.config.type = ApplicationType::stateful;
   plan.config.architecture = nametagCurrentBuildMachineArchitecture();
-  plan.stateful.clientPrefix = (uint64_t(applicationID) << 48) | (uint64_t(1) << 40);
-  plan.stateful.siblingPrefix = (uint64_t(applicationID) << 48) | (uint64_t(2) << 40);
-  plan.stateful.cousinPrefix = (uint64_t(applicationID) << 48) | (uint64_t(3) << 40);
-  plan.stateful.seedingPrefix = (uint64_t(applicationID) << 48) | (uint64_t(4) << 40);
-  plan.stateful.shardingPrefix = (uint64_t(applicationID) << 48) | (uint64_t(5) << 40);
   plan.stateful.allowUpdateInPlace = true;
   plan.stateful.seedingAlways = false;
   plan.stateful.neverShard = false;
   plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  prodigyDeriveStatefulServicePrefixes(plan.stateful, applicationID);
 }
 
 static void configureStatefulTopologySourceContainer(ContainerView& container,
@@ -3764,11 +3761,7 @@ static void testMalformedWriterModeRejectedBeforeAdmission(TestSuite& suite)
   DeploymentPlan plan = {};
   seedStatefulDeployRequestPlan(plan, 42);
   plan.stateful.neverShard = true; plan.stateful.writerMode = StatefulWriterMode::allMasters;
-  plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(42, 1);
-  plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(42, 2);
-  plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(42, 3);
-  plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(42, 4);
-  plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(42, 5);
+  prodigyDeriveStatefulServicePrefixes(plan.stateful, 42);
   String encoded = {}, stateful = {};
   BitseryEngine::serialize(encoded, plan); BitseryEngine::serialize(stateful, plan.stateful);
   DeploymentPlan decoded = {};
@@ -3885,7 +3878,9 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
                "spin_application_rejects_omitted_api_credential_policy");
 
   // This invalid policy makes the pre-fix path reject without artifact I/O.
-  // Role identity must be rejected first, before any deployment is admitted.
+  // Role prefixes are only ever the derivation from the application ID: an
+  // authored set (colliding raw values, or Truth's old seeding-3/cousins-4
+  // numbering) is rejected first, before any deployment is admitted.
   DeploymentPlan collidingRoles = {};
   seedStatefulDeployRequestPlan(collidingRoles, 62'020);
   collidingRoles.hasApiCredentialPolicy = false;
@@ -3896,8 +3891,37 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
   collidingRoles.stateful.seedingPrefix = 604;
   collidingRoles.stateful.shardingPrefix = 605;
   suite.expect(submit(collidingRoles, "StatefulRoleCollision"_ctv) ==
-                   "invalid plan: stateful mesh roles must identify distinct services"_ctv,
-               "spin_application_rejects_stateful_role_collision_before_admission");
+                   "invalid plan: stateful mesh role prefixes must be derived from config.applicationID"_ctv,
+               "spin_application_rejects_authored_stateful_role_prefixes_before_admission");
+  DeploymentPlan oldTruthNumbering = {};
+  seedStatefulDeployRequestPlan(oldTruthNumbering, 62'022);
+  oldTruthNumbering.hasApiCredentialPolicy = false;
+  oldTruthNumbering.apiCredentialPolicy = {};
+  std::swap(oldTruthNumbering.stateful.cousinPrefix, oldTruthNumbering.stateful.seedingPrefix);
+  suite.expect(submit(oldTruthNumbering, "StatefulOldRoleNumbering"_ctv) ==
+                   "invalid plan: stateful mesh role prefixes must be derived from config.applicationID"_ctv,
+               "spin_application_rejects_the_old_truth_role_numbering");
+
+  // A live deployment admitted under the old numbering keeps its stored
+  // prefixes; a derived successor would pair its seeding with the live
+  // cousins, so Brain refuses it rather than reinterpreting either side.
+  {
+    ApplicationDeployment live = {};
+    seedStatefulDeployRequestPlan(live.plan, 62'023);
+    live.plan.config.versionID = 1;
+    std::swap(live.plan.stateful.cousinPrefix, live.plan.stateful.seedingPrefix);
+    brain.deploymentsByApp.insert_or_assign(uint16_t(62'023), &live);
+    DeploymentPlan successor = {};
+    seedStatefulDeployRequestPlan(successor, 62'023);
+    successor.config.versionID = 2;
+    successor.hasApiCredentialPolicy = false;
+    successor.apiCredentialPolicy = {};
+    suite.expect(submit(successor, "StatefulLiveOldNumbering"_ctv) ==
+                     "invalid plan: a live deployment of this application names its stateful mesh roles "
+                     "with prefixes other than the derived ones; it cannot be succeeded in place"_ctv,
+                 "spin_application_refuses_a_successor_of_a_live_old_role_numbering");
+    brain.deploymentsByApp.erase(uint16_t(62'023));
+  }
 
   DeploymentPlan unavailable = {};
   seedDeployRequestPlan(unavailable, 62'018);
@@ -22826,11 +22850,7 @@ static void testApplicationIdentityInvariants(TestSuite& suite)
   const uint16_t hotID = MeshRegistry::Hot::applicationID;
   hot.config.applicationID = hotID; hot.config.versionID = 1001; hot.config.type = ApplicationType::stateful;
   hot.isStateful = true;
-  hot.stateful.clientPrefix = MeshRegistry::Hot::clients;
-  hot.stateful.siblingPrefix = MeshRegistry::Hot::siblings;
-  hot.stateful.cousinPrefix = MeshRegistry::Hot::cousins;
-  hot.stateful.seedingPrefix = MeshRegistry::Hot::seeding;
-  hot.stateful.shardingPrefix = MeshRegistry::Hot::sharding;
+  prodigyDeriveStatefulServicePrefixes(hot.stateful, MeshRegistry::Hot::applicationID);
   suite.expect(brain.validateDeploymentApplicationIdentity(hot, identityFailure) && identityFailure.empty(),
       "deploy_identity_admits_a_local_single_writer_hot_plan_as_declared");
   ApplicationDeployment priorHot;
@@ -22869,11 +22889,8 @@ static void testNametagPlansTakeGenericAdmissionAndPairing(TestSuite& suite)
     plan.hasApiCredentialPolicy = false; plan.canaryCount = 0; plan.canariesMustLiveForMinutes = 0;
     plan.stateful.neverShard = false;
     plan.stateful.writerMode = StatefulWriterMode::allMasters;
-    plan.stateful.clientPrefix = prefix;
-    plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
-    plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, 3);
-    plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, 4);
-    plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
+    prodigyDeriveStatefulServicePrefixes(plan.stateful, app);
+    (void)prefix;
     return plan;
   };
   constexpr uint64_t prefixes[] = {MeshRegistry::Hot::clients, MeshRegistry::Cold::clients,

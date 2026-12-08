@@ -65,6 +65,15 @@ static inline bool prodigyValidateApplicationContainerPrivileges(const Deploymen
 static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure)
 {
   failure.clear();
+  // Role prefixes are never authored: only the canonical derivation from the
+  // application ID is admitted, and a stateless plan carries none.
+  if (plan.isStateful ? !prodigyStatefulServicePrefixesDerived(plan.stateful, plan.config.applicationID)
+                      : (plan.stateful.clientPrefix | plan.stateful.siblingPrefix | plan.stateful.cousinPrefix |
+                         plan.stateful.seedingPrefix | plan.stateful.shardingPrefix) != 0)
+  {
+    failure.assign("invalid plan: stateful mesh role prefixes must be derived from config.applicationID"_ctv);
+    return false;
+  }
   if (plan.isStateful && !StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).hasDistinctServices())
   {
     failure.assign("invalid plan: stateful mesh roles must identify distinct services"_ctv);

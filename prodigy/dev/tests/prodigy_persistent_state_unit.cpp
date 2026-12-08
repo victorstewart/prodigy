@@ -2117,11 +2117,7 @@ static void testHotReservationController(TestSuite& suite)
   source.plan.config.storageMB = 512;
   source.plan.isStateful = true;
   source.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  source.plan.stateful.clientPrefix = MeshServices::generateStatefulService(3, 1);
-  source.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(3, 2);
-  source.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(3, 3);
-  source.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(3, 4);
-  source.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(3, 5);
+  prodigyDeriveStatefulServicePrefixes(source.plan.stateful, 3);
   source.nShardGroups = 1;
   brain.deployments.insert_or_assign(observed.sourceDeploymentID, &source);
   brain.deploymentPlans.insert_or_assign(observed.sourceDeploymentID, source.plan);
@@ -2577,11 +2573,7 @@ static void testHotRetainedTerminalReconciliation(TestSuite& suite)
   source.plan.config.storageMB = 512;
   source.plan.isStateful = true;
   source.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  source.plan.stateful.clientPrefix = MeshServices::generateStatefulService(3, 1);
-  source.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(3, 2);
-  source.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(3, 3);
-  source.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(3, 4);
-  source.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(3, 5);
+  prodigyDeriveStatefulServicePrefixes(source.plan.stateful, 3);
   source.nShardGroups = 1;
   source.state = DeploymentState::decommissioning;
 

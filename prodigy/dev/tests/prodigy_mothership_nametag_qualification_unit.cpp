@@ -48,15 +48,11 @@ static DeploymentIdentityReport allMastersReceipt(uint128_t clusterUUID, uint64_
   return report;
 }
 
+// Role prefixes are Mothership's derivation for the plan's application and
+// neverShard choice; set neverShard first.
 static void setNametagDatabaseRoles(DeploymentPlan& plan)
 {
-  const uint16_t app = plan.config.applicationID;
-  const bool truth = app == MeshRegistry::Truth::applicationID;
-  plan.stateful.clientPrefix = prodigyRuntimeStatefulServicePrefix(app, 1);
-  plan.stateful.siblingPrefix = prodigyRuntimeStatefulServicePrefix(app, 2);
-  plan.stateful.cousinPrefix = prodigyRuntimeStatefulServicePrefix(app, truth ? 4 : 3);
-  plan.stateful.seedingPrefix = prodigyRuntimeStatefulServicePrefix(app, truth ? 3 : 4);
-  plan.stateful.shardingPrefix = prodigyRuntimeStatefulServicePrefix(app, 5);
+  prodigyDeriveStatefulServicePrefixes(plan.stateful, plan.config.applicationID);
 }
 
 static DeploymentIdentityReport planReport(const DeploymentPlan& plan, uint32_t groups)
@@ -84,8 +80,8 @@ static void nametagPlansTakeGenericAdmission()
     plan.config.type = ApplicationType::stateful;
     plan.config.versionID = 1;
     plan.config.applicationID = app;
-    setNametagDatabaseRoles(plan);
     plan.stateful.neverShard = app != MeshRegistry::Hot::applicationID && app != MeshRegistry::Cold::applicationID;
+    setNametagDatabaseRoles(plan);
     plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
     HorizontalScaler grow = {};
     grow.name.assign("runtime.container.cpu_util_pct"_ctv);
@@ -134,10 +130,10 @@ static void nametagPlansTakeGenericAdmission()
     plan.config.versionID = 1;
     plan.config.applicationID = apps[index];
     plan.config.nLogicalCores = 1;
-    setNametagDatabaseRoles(plan);
     plan.stateful.writerMode = StatefulWriterMode::allMasters;
     const bool graph = index == 0 || index == 3;
     plan.stateful.neverShard = graph;
+    setNametagDatabaseRoles(plan);
     VerticalScaler resize = {};
     resize.name.assign("runtime.container.memory_util_pct"_ctv);
     resize.percentile = 95; resize.lookbackSeconds = 60; resize.threshold = 80;

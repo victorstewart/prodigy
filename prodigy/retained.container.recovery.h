@@ -16,30 +16,34 @@
 // readable for recovery, where a second cluster has a non-client copy.  Keep
 // both shapes here so an absent client prefix cannot turn an arbitrary
 // stateful application into a replica. Scalers are the plan's own: a graph
-// grows vertically in place, and neverShard already refuses another group.  The unused cousin/sharding declarations
-// retain their canonical wire identities; neverShard prevents them from
-// becoming runtime roles.
+// grows vertically in place, and neverShard already refuses another group.  Its
+// role prefixes are the canonical derivation (neverShard leaves sharding
+// unset); a non-client replica differs only by its absent client prefix.
+static inline bool prodigyGraphRolePrefixesDerived(const StatefulDeploymentPlan& stateful, uint16_t app)
+{
+  StatefulDeploymentPlan withClients = stateful;
+  withClients.clientPrefix = MeshServices::generateStatefulService(app, MeshStatefulRole::clients);
+  return prodigyStatefulServicePrefixesDerived(withClients, app);
+}
+
 static inline bool prodigyGraphDeploymentPlanCanonical(const DeploymentPlan& plan, bool replica)
 {
   const uint16_t app = plan.config.applicationID;
   const bool common = (app == 2 || app == 5) && plan.isStateful && plan.config.type == ApplicationType::stateful &&
       plan.stateful.neverShard &&
-      plan.stateful.siblingPrefix == prodigyRuntimeStatefulServicePrefix(app, 2) &&
-      plan.stateful.cousinPrefix == prodigyRuntimeStatefulServicePrefix(app, 3) &&
-      plan.stateful.seedingPrefix == prodigyRuntimeStatefulServicePrefix(app, 4) &&
-      plan.stateful.shardingPrefix == prodigyRuntimeStatefulServicePrefix(app, 5) &&
+      prodigyGraphRolePrefixesDerived(plan.stateful, app) &&
       plan.canaryCount == 0 &&
       plan.canariesMustLiveForMinutes == 0 && !plan.useHostNetworkNamespace &&
       plan.advertisements.empty() && plan.subscriptions.empty() && plan.wormholes.empty() && plan.publicTLS.empty();
   if (!common) return false;
   if (plan.stateful.writerMode == StatefulWriterMode::allMasters) {
     return !replica && !plan.stateful.seedingAlways && plan.whiteholes.empty() &&
-        plan.stateful.clientPrefix == prodigyRuntimeStatefulServicePrefix(app, 1);
+        plan.stateful.clientPrefix == MeshServices::generateStatefulService(app, MeshStatefulRole::clients);
   }
   if (plan.whiteholes.size() != 1) return false;
   const auto& egress = plan.whiteholes[0];
   return plan.stateful.seedingAlways &&
-      plan.stateful.clientPrefix == (replica ? 0 : prodigyRuntimeStatefulServicePrefix(app, 1)) &&
+      plan.stateful.clientPrefix == (replica ? 0 : MeshServices::generateStatefulService(app, MeshStatefulRole::clients)) &&
       egress.transport == ExternalAddressTransport::tcp && egress.family == ExternalAddressFamily::ipv6 &&
       (egress.source == ExternalAddressSource::registeredRoutablePrefix || egress.source == ExternalAddressSource::hostPublicAddress) &&
       !egress.hasAddress && egress.address.isNull() &&

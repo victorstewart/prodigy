@@ -168,17 +168,37 @@ control.bind(str(directory / 'parse-only.sock'))
 env = dict(os.environ, PRODIGY_MOTHERSHIP_SOCKET=str(directory / 'parse-only.sock'),
            PRODIGY_MOTHERSHIP_TIDESDB_PATH=str(directory / 'parse-only.tidesdb'))
 plan = {
-    'config': {'applicationID': 42, 'versionID': 1,
+    'config': {'applicationID': '${application:JsonArgumentApp}', 'versionID': 1,
                'architecture': os.uname().machine,
                'type': 'ApplicationType::stateless', 'nLogicalCores': 1,
                'memoryMB': 64, 'filesystemMB': 64, 'storageMB': 64},
     'isStateful': False, 'stateless': {'nBase': 1, 'maxPerMachineRatio': 1.0,
                                      'maxPerRackRatio': 1.0},
-    'apiCredentials': {'applicationID': 42, 'requiredCredentialNames': []},
+    'apiCredentials': {'requiredCredentialNames': []},
 }
 missing_blob = directory / 'must-not-exist.artifact.zst'
 assert not missing_blob.exists()
 cases = [('explicit-empty', plan, 'no file exists at containerPath provided')]
+next_version = copy.deepcopy(plan)
+next_version['config']['versionID'] = '+1'
+cases.append(('next-version', next_version, 'no file exists at containerPath provided'))
+
+# Mothership derives every numeric identity; a plan that supplies one is
+# rejected during parsing, before the artifact check and before any RPC.
+numeric_application = copy.deepcopy(plan)
+numeric_application['config']['applicationID'] = 42
+cases.append(('numeric-application', numeric_application,
+              'config.applicationID must name the application as ${application:<UniqueName>}; numeric application IDs are derived'))
+string_version = copy.deepcopy(plan)
+string_version['config']['versionID'] = '2'
+cases.append(('string-version', string_version, 'config.versionID requires a positive integer or "+1"'))
+credential_application = copy.deepcopy(plan)
+credential_application['apiCredentials']['applicationID'] = 42
+cases.append(('credential-application', credential_application,
+              'apiCredentials.applicationID is derived from config.applicationID and must not appear in a deployment plan'))
+stateless_stateful_section = copy.deepcopy(plan)
+stateless_stateful_section['stateful'] = {'neverShard': True, 'writerMode': 'localSingleWriter'}
+cases.append(('stateless-stateful-section', stateless_stateful_section, 'stateful section requires isStateful'))
 omitted = copy.deepcopy(plan)
 del omitted['apiCredentials']
 cases.append(('omitted-policy', omitted, 'apiCredentials declaration required'))
@@ -197,12 +217,14 @@ stateful_plan = copy.deepcopy(plan)
 stateful_plan['config']['type'] = 'ApplicationType::stateful'
 stateful_plan['isStateful'] = True
 del stateful_plan['stateless']
-stateful_plan['stateful'] = {
-    role + 'Prefix': (42 << 48) | (service << 40) | 1023
-    for role, service in [('client', 9), ('sibling', 11), ('cousin', 12), ('seeding', 13), ('sharding', 14)]
-}
-stateful_plan['stateful'].update(neverShard=True, writerMode='localSingleWriter')
+stateful_plan['stateful'] = {'neverShard': True, 'writerMode': 'localSingleWriter'}
 cases.append(('local-single-writer', stateful_plan, 'no file exists at containerPath provided'))
+# Mothership derives the role prefixes, so a plan may not name any of them.
+for key in ('clientPrefix', 'siblingPrefix', 'cousinPrefix', 'seedingPrefix', 'shardingPrefix'):
+    candidate = copy.deepcopy(stateful_plan)
+    candidate['stateful'][key] = (42 << 48) | (1 << 40) | 1023
+    cases.append(('derived-' + key, candidate,
+                  'stateful.' + key + ' is derived by Mothership and must not appear in a deployment plan'))
 all_masters = copy.deepcopy(stateful_plan)
 all_masters['stateful']['writerMode'] = 'allMasters'
 cases.append(('all-masters-enum', all_masters, 'no file exists at containerPath provided'))

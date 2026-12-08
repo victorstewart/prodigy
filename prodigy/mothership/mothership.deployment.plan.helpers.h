@@ -301,11 +301,12 @@ static inline bool mothershipParseStringArray(
   return true;
 }
 
-template <typename ResolveApplicationIDReference>
+// apiCredentials names no application: its applicationID is always
+// config.applicationID, which Mothership resolves and copies in after the
+// whole plan is parsed (mothershipDeriveDeploymentPlanApiCredentialsApplication).
 static inline bool mothershipParseDeploymentPlanApiCredentials(
     const simdjson::dom::element& value,
     DeploymentPlan& plan,
-    ResolveApplicationIDReference&& resolveApplicationIDReference,
     String *failure = nullptr)
 {
   if (failure) failure->clear();
@@ -326,25 +327,7 @@ static inline bool mothershipParseDeploymentPlanApiCredentials(
     if (fields.insert(key).second == false)
       return reject("apiCredentials contains a duplicate field");
     if (key.equal("applicationID"_ctv))
-    {
-      if (field.value.type() == simdjson::dom::element_type::INT64)
-      {
-        int64_t id = 0;
-        (void)field.value.get(id);
-        if (id <= 0 || id > UINT16_MAX)
-          return reject("apiCredentials.applicationID invalid");
-        policy.applicationID = static_cast<uint16_t>(id);
-      }
-      else if (field.value.type() == simdjson::dom::element_type::STRING)
-      {
-        String reference;
-        reference.assign(field.value.get_c_str());
-        if (resolveApplicationIDReference(reference, policy.applicationID) == false || policy.applicationID == 0)
-          return reject("apiCredentials.applicationID symbolic reference invalid or unreserved; reserveApplicationID first");
-      }
-      else
-        return reject("apiCredentials.applicationID requires an integer or symbolic reference string");
-    }
+      return reject("apiCredentials.applicationID is derived from config.applicationID and must not appear in a deployment plan");
     else if (key.equal("requiredCredentialNames"_ctv))
     {
       sawNames = true;
@@ -373,14 +356,114 @@ static inline bool mothershipParseDeploymentPlanApiCredentials(
     else
       return reject("apiCredentials invalid field");
   }
-  if (policy.applicationID == 0)
-    return reject("apiCredentials.applicationID required");
   if (sawNames == false)
     return reject("apiCredentials.requiredCredentialNames required; use [] only for an application without API credentials");
 
   plan.apiCredentialPolicy = std::move(policy);
   plan.hasApiCredentialPolicy = true;
   return true;
+}
+
+// Deploy resolves config.applicationID's name by reserve-if-missing: an
+// unreserved name takes Brain's next free ID, while a reserved name (a
+// MeshRegistry pre-seeded one, or one reserved with a requested ID) keeps its
+// ID and is not reserved again.
+static inline ApplicationIDReserveRequest mothershipDeploymentApplicationIDReserveRequest(const String& applicationName)
+{
+  ApplicationIDReserveRequest request = {};
+  request.applicationName.assign(applicationName);
+  request.requestedApplicationID = 0;
+  request.createIfMissing = true;
+  return request;
+}
+
+static inline void mothershipDeriveDeploymentPlanApiCredentialsApplication(DeploymentPlan& plan)
+{
+  if (plan.hasApiCredentialPolicy) plan.apiCredentialPolicy.applicationID = plan.config.applicationID;
+}
+
+// config.versionID is "+1" (the application's current deployed version plus
+// one, or 1 when it was never deployed) or an explicit version above the
+// current one.  Brain's application report is the authority for "current".
+struct MothershipDeploymentPlanVersionRequest {
+  bool increment = false;
+  uint64_t explicitVersionID = 0;
+};
+
+static constexpr uint64_t mothershipMaxDeploymentVersionID = (uint64_t(1) << 48) - 1;
+
+static inline bool mothershipParseDeploymentPlanVersionID(
+    const simdjson::dom::element& value,
+    MothershipDeploymentPlanVersionRequest& request,
+    String *failure = nullptr)
+{
+  request = {};
+  if (failure) failure->clear();
+  if (value.type() == simdjson::dom::element_type::STRING)
+  {
+    std::string_view text;
+    (void)value.get(text);
+    if (text == "+1")
+    {
+      request.increment = true;
+      return true;
+    }
+  }
+  else if (value.type() == simdjson::dom::element_type::INT64)
+  {
+    int64_t version = 0;
+    (void)value.get(version);
+    if (version > 0 && uint64_t(version) <= mothershipMaxDeploymentVersionID)
+    {
+      request.explicitVersionID = uint64_t(version);
+      return true;
+    }
+  }
+  if (failure) failure->assign("config.versionID requires a positive integer or \"+1\""_ctv);
+  return false;
+}
+
+// The application's current version: the highest version Brain reports for
+// any of its deployments (the live chain, or the newest failure without one).
+static inline uint64_t mothershipCurrentApplicationVersionID(const ApplicationStatusReport& report)
+{
+  uint64_t current = 0;
+  for (const DeploymentStatusReport& deployment : report.deploymentReports)
+    current = std::max(current, deployment.versionID);
+  return current;
+}
+
+static inline bool mothershipResolveDeploymentPlanVersionID(
+    const MothershipDeploymentPlanVersionRequest& request,
+    ApplicationType type,
+    uint64_t currentVersionID,
+    uint64_t& versionID,
+    String *failure = nullptr)
+{
+  if (failure) failure->clear();
+  versionID = 0;
+  if (request.increment)
+  {
+    if (currentVersionID >= mothershipMaxDeploymentVersionID)
+    {
+      if (failure) failure->assign("config.versionID \"+1\" would exceed the 48-bit version space"_ctv);
+      return false;
+    }
+    versionID = currentVersionID + 1;
+    return true;
+  }
+  // Versions only move forward.  A task may resubmit its current version:
+  // Brain replays the fingerprinted execution record instead of running it.
+  if (request.explicitVersionID > currentVersionID ||
+      (type == ApplicationType::task && request.explicitVersionID == currentVersionID))
+  {
+    versionID = request.explicitVersionID;
+    return true;
+  }
+  if (failure)
+    failure->snprintf<"config.versionID {itoa} must be greater than the application's current version {itoa}"_ctv>(
+        request.explicitVersionID, currentVersionID);
+  return false;
 }
 
 template <typename ResolveApplicationIDReference>

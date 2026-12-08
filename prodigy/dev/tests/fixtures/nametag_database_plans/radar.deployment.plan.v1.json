@@ -1,8 +1,8 @@
 {
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": 5,
-    "versionID": 2026110901,
+    "applicationID": "${application:Radar}",
+    "versionID": "+1",
     "filesystemMB": 64,
     "storageMB": 512,
     "memoryMB": 256,
@@ -16,11 +16,6 @@
   "isStateful": true,
   "canaryCount": 0,
   "stateful": {
-    "clientPrefix": 1408474395182079,
-    "siblingPrefix": 1409573906809855,
-    "cousinPrefix": 1410673418437631,
-    "seedingPrefix": 1411772930065407,
-    "shardingPrefix": 1412872441693183,
     "allowUpdateInPlace": true,
     "seedingAlways": false,
     "neverShard": true,
@@ -29,7 +24,6 @@
   "subscriptions": [],
   "advertisements": [],
   "apiCredentials": {
-    "applicationID": 5,
     "requiredCredentialNames": [],
     "refreshPushEnabled": true
   },

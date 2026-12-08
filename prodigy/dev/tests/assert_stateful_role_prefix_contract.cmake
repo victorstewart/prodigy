@@ -2,31 +2,38 @@ if(NOT DEFINED PRODIGY_ROOT)
    message(FATAL_ERROR "PRODIGY_ROOT is required")
 endif()
 
-# Stateful plans name each mesh role by a durable service prefix: application
-# in bits 48..63, slot in bits 40..47, all-ones 10-bit group suffix.
-# StatefulMeshRoles::forShardGroup replaces only that suffix, so raw small
-# prefixes alias and Mothership rejects the plan ("stateful mesh roles must
-# identify distinct services"). Dev fixtures take every role prefix from
-# prodigy_dev_stateful_role_prefix rather than writing their own arithmetic.
+# Mothership derives every stateful mesh role prefix from the application:
+# clients in slot 1, siblings 2, cousins 3, seeding 4 and sharding 5 (none
+# under neverShard). It rejects a deployment plan whose stateful section names
+# any of them, so no dev harness, fixture or example plan may write one, and
+# the retired dev helper that computed them must not return.
 set(_tests "${PRODIGY_ROOT}/prodigy/dev/tests")
-file(READ "${_tests}/prodigy_dev_discombobulator_artifact_helpers.sh" _helpers)
-if(NOT _helpers MATCHES "\nprodigy_dev_stateful_role_prefix\\(\\)\n{\n   echo \\$\\(\\( \\(\\$1 << 48\\) \\| \\(\\$2 << 40\\) \\| \\(\\(1 << 10\\) - 1\\) \\)\\)\n}\n")
-   message(FATAL_ERROR "prodigy_dev_stateful_role_prefix must emit the app<<48 | slot<<40 | group-suffix layout")
-endif()
+set(_role_key "[\"'](client|sibling|cousin|seeding|sharding)Prefix[\"']")
 
 file(GLOB _scripts "${_tests}/prodigy_dev_*.sh")
+file(GLOB_RECURSE _plans
+   "${_tests}/fixtures/*.json"
+   "${PRODIGY_ROOT}/examples/*.json"
+   "${PRODIGY_ROOT}/prodigy/sdk/*/examples/*.json")
 set(_violations "")
-foreach(_script IN LISTS _scripts)
-   file(STRINGS "${_script}" _lines)
-   get_filename_component(_name "${_script}" NAME)
+foreach(_file IN LISTS _scripts _plans)
+   file(STRINGS "${_file}" _lines)
+   file(RELATIVE_PATH _name "${PRODIGY_ROOT}" "${_file}")
    foreach(_line IN LISTS _lines)
-      if(_line MATCHES "\"(client|sibling|cousin|seeding|sharding)Prefix\"[ \t]*:[ \t]*[0-9]"
-         OR _line MATCHES "(client|sibling|cousin|seeding|sharding)_prefix=\\$\\(\\(")
+      if(_line MATCHES "${_role_key}")
          string(APPEND _violations "\n  ${_name}: ${_line}")
       endif()
    endforeach()
 endforeach()
 
+foreach(_script IN LISTS _scripts)
+   file(READ "${_script}" _body)
+   if(_body MATCHES "prodigy_dev_stateful_role_prefix")
+      file(RELATIVE_PATH _name "${PRODIGY_ROOT}" "${_script}")
+      string(APPEND _violations "\n  ${_name}: uses the retired prodigy_dev_stateful_role_prefix helper")
+   endif()
+endforeach()
+
 if(NOT _violations STREQUAL "")
-   message(FATAL_ERROR "dev stateful plans must take role prefixes from prodigy_dev_stateful_role_prefix:${_violations}")
+   message(FATAL_ERROR "deployment plans must leave stateful role prefixes to Mothership:${_violations}")
 endif()

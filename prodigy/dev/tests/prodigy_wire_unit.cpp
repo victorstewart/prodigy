@@ -626,11 +626,7 @@ static Wormhole makeContainerParametersWormhole(void)
 static StatefulMeshRoles makeStatefulMeshRoles(void)
 {
   StatefulDeploymentPlan plan = {};
-  plan.clientPrefix = MeshServices::generateStatefulService(501, 1);
-  plan.siblingPrefix = MeshServices::generateStatefulService(501, 2);
-  plan.cousinPrefix = MeshServices::generateStatefulService(501, 3);
-  plan.seedingPrefix = MeshServices::generateStatefulService(501, 4);
-  plan.shardingPrefix = MeshServices::generateStatefulService(501, 5);
+  prodigyDeriveStatefulServicePrefixes(plan, 501);
   return StatefulMeshRoles::forShardGroup(plan, 501, 7);
 }
 

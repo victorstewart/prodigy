@@ -1,8 +1,8 @@
 {
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": 10,
-    "versionID": 2026110701,
+    "applicationID": "${application:Truth}",
+    "versionID": "+1",
     "filesystemMB": 64,
     "storageMB": 512,
     "memoryMB": 768,
@@ -17,11 +17,6 @@
   "canaryCount": 0,
   "canariesMustLiveForMinutes": 1,
   "stateful": {
-    "clientPrefix": 2815849278735359,
-    "siblingPrefix": 2816948790363135,
-    "cousinPrefix": 2819147813618687,
-    "seedingPrefix": 2818048301990911,
-    "shardingPrefix": 2820247325246463,
     "allowUpdateInPlace": true,
     "seedingAlways": false,
     "neverShard": true,
@@ -30,7 +25,6 @@
   "subscriptions": [],
   "advertisements": [],
   "apiCredentials": {
-    "applicationID": 10,
     "requiredCredentialNames": [],
     "refreshPushEnabled": true
   },

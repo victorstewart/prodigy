@@ -14909,6 +14909,24 @@ public:
     return prodigyValidateTaskDeploymentPlan(plan, failure);
   }
 
+  // A stateful successor pairs with every live deployment of its application
+  // through their role prefixes.  Persisted plans keep the prefixes they were
+  // admitted with; a live deployment from an older role numbering is never
+  // reinterpreted, so a derived successor that would name its roles
+  // differently is refused instead of pairing seeding with cousins.
+  bool statefulSuccessorRolePrefixesCompatible(const DeploymentPlan& plan) const
+  {
+    if (plan.isStateful == false) return true;
+    auto head = deploymentsByApp.find(plan.config.applicationID);
+    if (head == deploymentsByApp.end()) return true;
+    for (const ApplicationDeployment *live = head->second; live != nullptr; live = live->previous)
+    {
+      if (live->plan.isStateful && !prodigyStatefulServicePrefixesCompatible(live->plan.stateful, plan.stateful))
+        return false;
+    }
+    return true;
+  }
+
   bool deploymentIDAdmissionAllowed(const DeploymentPlan& plan) const
   {
     const uint64_t deploymentID = plan.config.deploymentID();
@@ -51725,6 +51743,13 @@ public:
           if (deploymentIDAdmissionAllowed(deployment->plan) == false)
           {
             rejectInvalidPlan("invalid plan: deploymentID already exists"_ctv);
+            return;
+          }
+
+          if (statefulSuccessorRolePrefixesCompatible(deployment->plan) == false)
+          {
+            rejectInvalidPlan("invalid plan: a live deployment of this application names its stateful mesh roles "
+                              "with prefixes other than the derived ones; it cannot be succeeded in place"_ctv);
             return;
           }
 

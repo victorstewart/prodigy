@@ -22921,6 +22921,92 @@ LOCAL_RUNTIME
     }
   }
 
+  bool reserveDeploymentApplicationID(const String& applicationName, uint16_t& applicationID, String& failure)
+  {
+    ApplicationIDReserveRequest request = mothershipDeploymentApplicationIDReserveRequest(applicationName);
+    ApplicationIDReserveResponse response = {};
+    bool exchanged = false;
+#ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
+    if (unitTestReserveApplicationID) exchanged = unitTestReserveApplicationID(request, response);
+    else
+#endif
+      exchanged = socket.requestApplicationID(request, response);
+    if (exchanged == false || response.success == false || response.applicationID == 0 ||
+        response.applicationName.equals(applicationName) == false)
+    {
+      failure.assign("config.applicationID could not be resolved or reserved for application "_ctv);
+      failure.append(applicationName);
+      if (response.failure.size() > 0)
+      {
+        failure.append(": "_ctv);
+        failure.append(response.failure);
+      }
+      return false;
+    }
+    applicationID = response.applicationID;
+    return true;
+  }
+
+  bool pullCurrentApplicationVersionID(uint16_t applicationID, uint64_t& currentVersionID, String& failure)
+  {
+    ApplicationStatusReport report = {};
+    bool received = false;
+#ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
+    if (unitTestPullApplicationReport) received = unitTestPullApplicationReport(applicationID, report);
+    else
+#endif
+    if (socket.ensureConnected())
+    {
+      Message::construct(socket.wBuffer, MothershipTopic::pullApplicationReport, applicationID);
+      if (socket.send())
+      {
+        if (Message *response = socket.recvExpectedTopic(MothershipTopic::pullApplicationReport); response)
+        {
+          uint8_t *args = response->args;
+          String serializedReport = {};
+          Message::extractToStringView(args, serializedReport);
+          received = BitseryEngine::deserializeSafe(serializedReport, report);
+        }
+      }
+    }
+    if (received == false || report.applicationID != applicationID)
+    {
+      failure.assign("config.versionID could not be derived: Brain's application report is unavailable"_ctv);
+      return false;
+    }
+    currentVersionID = mothershipCurrentApplicationVersionID(report);
+    return true;
+  }
+
+  // Everything a plan no longer carries: the application ID (reserved by name
+  // when missing), the version, the stateful role prefixes and the API
+  // credential policy's application.
+  bool resolveDeploymentPlanIdentity(DeploymentPlan& plan,
+                                     const String& applicationName,
+                                     const MothershipDeploymentPlanVersionRequest& versionRequest,
+                                     String& failure)
+  {
+    failure.clear();
+    if (reserveDeploymentApplicationID(applicationName, plan.config.applicationID, failure) == false) return false;
+
+    if (plan.isStateful)
+    {
+      prodigyDeriveStatefulServicePrefixes(plan.stateful, plan.config.applicationID);
+      if (!StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).hasDistinctServices())
+      {
+        failure.assign("stateful mesh roles must identify distinct services"_ctv);
+        return false;
+      }
+    }
+    mothershipDeriveDeploymentPlanApiCredentialsApplication(plan);
+    if (plan.hasTlsIssuancePolicy) plan.tlsIssuancePolicy.applicationID = plan.config.applicationID;
+
+    uint64_t currentVersionID = 0;
+    if (pullCurrentApplicationVersionID(plan.config.applicationID, currentVersionID, failure) == false) return false;
+    return mothershipResolveDeploymentPlanVersionID(versionRequest, plan.config.type, currentVersionID,
+                                                    plan.config.versionID, &failure);
+  }
+
   bool prepareDeploymentPlan(const char *target,
                              const char *jsonArgument,
                              const char *artifactArgument,
@@ -22987,7 +23073,11 @@ LOCAL_RUNTIME
     DeploymentPlan plan {};
 
     bool sawSubnet = false;
-    bool statefulClientPrefixPresent = false;
+    bool statefulSectionPresent = false;
+    String applicationName = {};
+    String tlsApplicationName = {};
+    MothershipDeploymentPlanVersionRequest versionRequest = {};
+    bool sawVersionID = false;
     bool writerModePresent = false, legacyWriterModePresent = false;
     bool legacyAllMasters = false;
     debugLog("json_parsed");
@@ -23186,58 +23276,28 @@ LOCAL_RUNTIME
           }
           else if (subkey.equal("applicationID"_ctv))
           {
-            if (subfield.value.type() == simdjson::dom::element_type::INT64)
-            {
-              int64_t value = 0;
-              (void)subfield.value.get(value);
-
-              if (value <= 0 || value > UINT16_MAX)
-              {
-                basics_log("config.applicationID value invalid\n");
-                deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-              }
-
-              plan.config.applicationID = uint16_t(value);
-            }
-            else if (subfield.value.type() == simdjson::dom::element_type::STRING)
-            {
-              String reference;
+            // A plan names its application; Mothership derives the numeric
+            // ID, reserving the name when it is not reserved yet.
+            String reference = {};
+            if (subfield.value.type() == simdjson::dom::element_type::STRING)
               reference.setInvariant(subfield.value.get_c_str());
-              if (socket.resolveApplicationIDReference(reference, plan.config.applicationID, false) == false)
-              {
-                basics_log("config.applicationID symbolic reference invalid or unreserved; reserveApplicationID first\n");
-                deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-              }
-            }
-            else
+            if (reference.size() == 0 || parseApplicationReferenceSymbol(reference, applicationName) == false)
             {
-              basics_log("config.applicationID requires an integer or symbolic reference string\n");
+              basics_log("config.applicationID must name the application as ${application:<UniqueName>}; numeric application IDs are derived\n");
               deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
+              return false;
             }
           }
           else if (subkey.equal("versionID"_ctv))
           {
-            if (subfield.value.type() != simdjson::dom::element_type::INT64)
+            String failure = {};
+            if (mothershipParseDeploymentPlanVersionID(subfield.value, versionRequest, &failure) == false)
             {
-              basics_log("config.versionID requires a number\n");
+              basics_log("%s\n", failure.c_str());
               deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
+              return false;
             }
-
-            int64_t value = 0;
-            (void)subfield.value.get(value);
-
-            if (value <= 0 || value > 281'474'976'710'655) // max 48 bit unsigned
-            {
-              basics_log("config.versionID value invalid\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-
-            plan.config.versionID = uint64_t(value);
+            sawVersionID = true;
           }
           else if (subkey.equal("architecture"_ctv))
           {
@@ -23460,24 +23520,34 @@ LOCAL_RUNTIME
       }
       else if (key.equal("tls"_ctv))
       {
+        // tls.applicationID names the plan's own application, like
+        // config.applicationID; it resolves to the same derived ID once
+        // config.applicationID's name is reserved.
         String failure = {};
-        auto resolveApplicationIDReference = [&](const String& reference, uint16_t& applicationID) -> bool {
-          return socket.resolveApplicationIDReference(reference, applicationID, false);
+        bool symbolic = false;
+        auto deferApplicationReference = [&](const String& reference, uint16_t& applicationID) -> bool {
+          if (parseApplicationReferenceSymbol(reference, tlsApplicationName) == false) return false;
+          symbolic = true;
+          applicationID = UINT16_MAX; // replaced by resolveDeploymentPlanIdentity
+          return true;
         };
-        if (mothershipParseDeploymentPlanTlsPolicy(field.value, plan, resolveApplicationIDReference, &failure) == false)
+        if (mothershipParseDeploymentPlanTlsPolicy(field.value, plan, deferApplicationReference, &failure) == false)
         {
           basics_log("%s\n", failure.c_str());
           deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
         }
+        if (symbolic == false)
+        {
+          basics_log("tls.applicationID must name the application as ${application:<UniqueName>}; numeric application IDs are derived\n");
+          deploymentFailure.assign("deployment request rejected"_ctv);
+          return false;
+        }
       }
       else if (key.equal("apiCredentials"_ctv))
       {
-        auto resolveApplicationIDReference = [&](const String& reference, uint16_t& applicationID) -> bool {
-          return socket.resolveApplicationIDReference(reference, applicationID, false);
-        };
         String failure = {};
-        if (mothershipParseDeploymentPlanApiCredentials(field.value, plan, resolveApplicationIDReference, &failure) == false)
+        if (mothershipParseDeploymentPlanApiCredentials(field.value, plan, &failure) == false)
         {
           basics_log("%s\n", failure.c_str());
           deploymentFailure.assign("deployment request rejected"_ctv);
@@ -24166,111 +24236,15 @@ LOCAL_RUNTIME
           String key;
           key.setInvariant(subfield.key.data(), subfield.key.size());
 
-          if (key.equal("clientPrefix"_ctv))
+          if (key.equal("clientPrefix"_ctv) || key.equal("siblingPrefix"_ctv) || key.equal("cousinPrefix"_ctv) ||
+              key.equal("seedingPrefix"_ctv) || key.equal("shardingPrefix"_ctv))
           {
-            if (subfield.value.type() != simdjson::dom::element_type::INT64)
-            {
-              basics_log("stateful.clientPrefix requires an integer\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-
-            int64_t value = 0;
-            (void)subfield.value.get(value);
-
-            if (value < 0)
-            {
-              basics_log("stateful.clientPrefix must be nonnegative\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-
-            plan.stateful.clientPrefix = value;
-            statefulClientPrefixPresent = true;
-          }
-          else if (key.equal("siblingPrefix"_ctv))
-          {
-            if (subfield.value.type() != simdjson::dom::element_type::INT64)
-            {
-              basics_log("stateful.siblingPrefix requires an integer\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-
-            int64_t value = 0;
-            (void)subfield.value.get(value);
-
-            if (value <= 0)
-            {
-              basics_log("stateful.siblingPrefix must be positive\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-
-            plan.stateful.siblingPrefix = value;
-          }
-          else if (key.equal("cousinPrefix"_ctv))
-          {
-            if (subfield.value.type() != simdjson::dom::element_type::INT64)
-            {
-              basics_log("stateful.cousinPrefix requires an integer\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-
-            int64_t value = 0;
-            (void)subfield.value.get(value);
-
-            if (value < 0)
-            {
-              basics_log("stateful.cousinPrefix must be nonnegative\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-
-            plan.stateful.cousinPrefix = value;
-          }
-          else if (key.equal("seedingPrefix"_ctv))
-          {
-            if (subfield.value.type() != simdjson::dom::element_type::INT64)
-            {
-              basics_log("stateful.seedingPrefix requires an integer\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-
-            int64_t value = 0;
-            (void)subfield.value.get(value);
-
-            if (value <= 0)
-            {
-              basics_log("stateful.seedingPrefix must be positive\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-
-            plan.stateful.seedingPrefix = value;
-          }
-          else if (key.equal("shardingPrefix"_ctv))
-          {
-            if (subfield.value.type() != simdjson::dom::element_type::INT64)
-            {
-              basics_log("stateful.shardingPrefix requires an integer\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-
-            int64_t value = 0;
-            (void)subfield.value.get(value);
-
-            if (value <= 0)
-            {
-              basics_log("stateful.shardingPrefix must be positive\n");
-              deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-            }
-
-            plan.stateful.shardingPrefix = value;
+            // Role prefixes follow the canonical MeshStatefulRole numbering
+            // for config.applicationID; a plan never chooses them.
+            basics_log("stateful.%.*s is derived by Mothership and must not appear in a deployment plan\n",
+                       int(key.size()), reinterpret_cast<const char *>(key.data()));
+            deploymentFailure.assign("deployment request rejected"_ctv);
+            return false;
           }
           else if (key.equal("allowUpdateInPlace"_ctv))
           {
@@ -24355,33 +24329,7 @@ LOCAL_RUNTIME
           }
         }
 
-        if (!statefulClientPrefixPresent)
-        {
-          basics_log("stateful.clientPrefix required\n");
-          deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-        }
-
-        if (plan.stateful.siblingPrefix == 0)
-        {
-          basics_log("stateful.siblingPrefix required\n");
-          deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-        }
-
-        if (plan.stateful.seedingPrefix == 0)
-        {
-          basics_log("stateful.seedingPrefix required\n");
-          deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-        }
-
-        if (plan.stateful.shardingPrefix == 0)
-        {
-          basics_log("stateful.shardingPrefix required\n");
-          deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-        }
+        statefulSectionPresent = true;
       }
       else if (key.equal("stateless"_ctv))
       {
@@ -25695,31 +25643,29 @@ LOCAL_RUNTIME
     }
     if (!writerModePresent)
       plan.stateful.writerMode = legacyAllMasters ? StatefulWriterMode::allMasters : StatefulWriterMode::localSingleWriter;
-    if (plan.stateful.clientPrefix == 0 && (plan.isStateful || statefulClientPrefixPresent) &&
-        !prodigyGraphDeploymentPlanCanonical(plan, true)) {
-      deploymentFailure.assign("only the canonical non-client graph replica may omit writer authority"_ctv);
+    if (applicationName.size() == 0)
+    {
+      basics_log("config.applicationID required as ${application:<UniqueName>}\n");
+      deploymentFailure.assign("deployment request rejected"_ctv);
+      return false;
+    }
+    if (sawVersionID == false)
+    {
+      basics_log("config.versionID required: a positive integer or \"+1\"\n");
+      deploymentFailure.assign("deployment request rejected"_ctv);
+      return false;
+    }
+    if (statefulSectionPresent && plan.isStateful == false)
+    {
+      basics_log("stateful section requires isStateful\n");
+      deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
     }
     if (plan.isStateful)
     {
-      if (!StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).hasDistinctServices())
-      {
-        basics_log("stateful mesh roles must identify distinct services\n");
-        deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-      }
       if (plan.stateless.nBase > 0)
       {
         basics_log("isStateful but provided StatelessDeploymentPlan\n");
-        deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-      }
-    }
-    else
-    {
-      if (plan.stateful.clientPrefix > 0)
-      {
-        basics_log("isStateful == false but provided StatefulDeploymentPlan\n");
         deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
       }
@@ -25733,7 +25679,7 @@ LOCAL_RUNTIME
         deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
       }
-      if (plan.stateful.clientPrefix > 0)
+      if (statefulSectionPresent)
       {
         basics_log("task deployments cannot provide StatefulDeploymentPlan\n");
         deploymentFailure.assign("deployment request rejected"_ctv);
@@ -25775,25 +25721,9 @@ LOCAL_RUNTIME
       plan.config.sTilHealthcheck = 0;
     }
 
-    if (plan.hasTlsIssuancePolicy)
-    {
-      if (plan.tlsIssuancePolicy.applicationID != plan.config.applicationID)
-      {
-        basics_log("tls.applicationID must match config.applicationID\n");
-        deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-      }
-    }
-
     if (plan.hasApiCredentialPolicy == false)
     {
       basics_log("apiCredentials declaration required\n");
-      deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-    }
-    if (plan.apiCredentialPolicy.applicationID != plan.config.applicationID)
-    {
-      basics_log("apiCredentials.applicationID must match config.applicationID\n");
       deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
     }
@@ -25932,11 +25862,31 @@ LOCAL_RUNTIME
       }
     }
 
-    // Parser validation and target-local symbolic-ID resolution above are the
-    // only plan preparation path.  Artifact validation remains with dispatch,
-    // immediately before the ordinary control-plane side effect.
+    // Parser validation above is the only plan preparation path.  Artifact
+    // contract validation remains with dispatch, immediately before the
+    // ordinary control-plane side effect, but a missing artifact stops a
+    // deploy before Mothership reserves or queries anything.
     String containerPath;
     containerPath.assign(artifactArgument);
+    if (Filesystem::fileExists(containerPath) == false)
+    {
+      basics_log("no file exists at containerPath provided\n");
+      deploymentFailure.assign("no file exists at containerPath provided"_ctv);
+      return false;
+    }
+
+    if (plan.hasTlsIssuancePolicy && tlsApplicationName.equals(applicationName) == false)
+    {
+      basics_log("tls.applicationID must name config.applicationID's application\n");
+      deploymentFailure.assign("deployment request rejected"_ctv);
+      return false;
+    }
+
+    if (resolveDeploymentPlanIdentity(plan, applicationName, versionRequest, deploymentFailure) == false)
+    {
+      if (deploymentFailure.size() > 0) basics_log("%s\n", deploymentFailure.c_str());
+      return false;
+    }
 
     if (std::strcmp(target, "local") != 0)
     {
@@ -33780,6 +33730,11 @@ LOCAL_RUNTIME
 #ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
 
 public:
+
+  // Stand in for Brain's reserveApplicationID and pullApplicationReport
+  // answers during plan preparation.
+  std::function<bool(ApplicationIDReserveRequest&, ApplicationIDReserveResponse&)> unitTestReserveApplicationID;
+  std::function<bool(uint16_t, ApplicationStatusReport&)> unitTestPullApplicationReport;
 
   // The deploy command's plan parser, without an artifact or dispatch.
   bool unitTestPrepareDeploymentPlan(const char *target, const char *jsonArgument, DeploymentPlan& plan, String& failure)

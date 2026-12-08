@@ -174,6 +174,52 @@ static void testMothershipAsyncRequestDurability(TestSuite& suite)
     suite.expect(mothership.wBuffer.empty() && brain.reservedApplicationIDsByName.contains("AsyncAppAuthority"_ctv),
                  "async_application_authority_change_does_not_stale_rollback");
   }
+  {
+    // Deploy resolves config.applicationID by name with exactly the request
+    // Mothership's deploy parser sends: reserve-if-missing.
+    TestBrain brain; Mothership mothership; configureAsyncRequestBrain(suite, brain, mothership);
+    brain.initializeApplicationIDReservationState();
+    auto deployReserve = [&](const String& name, ApplicationIDReserveResponse& response) {
+      mothership.wBuffer.clear();
+      ApplicationIDReserveRequest request = mothershipDeploymentApplicationIDReserveRequest(name);
+      String serialized, frame;
+      BitseryEngine::serialize(serialized, request);
+      brain.mothershipHandler(&mothership, buildMothershipMessage(frame, MothershipTopic::reserveApplicationID, serialized));
+      if (mothership.wBuffer.empty() && brain.pendingRuntimePersistence.size() == 1) brain.finishRuntimePersistence(true);
+      return extractAsyncRequestResponse(mothership.wBuffer, MothershipTopic::reserveApplicationID, response);
+    };
+
+    // An unreserved name is reserved under Brain's next free ID, above every
+    // MeshRegistry ID.
+    ApplicationIDReserveResponse created = {};
+    suite.expect(deployReserve("DeployReserveIfMissing"_ctv, created) && created.success && created.created &&
+                     created.applicationID != 0 && !MeshRegistry::applicationNameMappings.contains(created.applicationID) &&
+                     brain.reservedApplicationIDsByName.contains("DeployReserveIfMissing"_ctv),
+                 "deploy_reserve_if_missing_assigns_next_free_application_id");
+    ApplicationIDReserveResponse again = {};
+    suite.expect(deployReserve("DeployReserveIfMissing"_ctv, again) && again.success && !again.created &&
+                     again.applicationID == created.applicationID,
+                 "deploy_reserve_if_missing_resolves_its_own_reservation_again");
+
+    // MeshRegistry names keep their pre-seeded IDs.
+    for (const auto& [name, id] : MeshRegistry::applicationIDMappings)
+    {
+      ApplicationIDReserveResponse registry = {};
+      suite.expect(deployReserve(name, registry) && registry.success && !registry.created && registry.applicationID == id,
+                   "deploy_reserve_if_missing_keeps_mesh_registry_application_ids");
+    }
+
+    // A harness-style reservation with a requested ID (Nametag's battery
+    // reserves Hot 3 ... renderer 17 this way) resolves to that ID and is not
+    // reserved again.
+    reserveApplication(brain, mothership, "DeployPreReservedRenderer"_ctv, 54'017);
+    brain.finishRuntimePersistence(true);
+    ApplicationIDReserveResponse preReserved = {};
+    suite.expect(deployReserve("DeployPreReservedRenderer"_ctv, preReserved) && preReserved.success &&
+                     !preReserved.created && preReserved.applicationID == 54'017 &&
+                     brain.pendingRuntimePersistence.empty(),
+                 "deploy_reserve_if_missing_resolves_a_pre_reserved_name_to_its_requested_id");
+  }
 
   {
     TestBrain brain; Mothership mothership; configureAsyncRequestBrain(suite, brain, mothership);
