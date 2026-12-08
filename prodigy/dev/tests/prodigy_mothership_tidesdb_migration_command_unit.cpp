@@ -230,7 +230,7 @@ int main(int argc, char **argv)
   registeredCluster.machines.push_back(adopted);
   ClusterMachine topology; mothershipFillAdoptedClusterMachine(adopted,topology); topology.uuid=123;
   registeredCluster.topology.machines.push_back(topology);
-  Machine planned; planned.uuid=123; planned.address="fd72:6e61:6d65:1::10";
+  MothershipTidesMigration::Machine planned; planned.uuid=123; planned.address="fd72:6e61:6d65:1::10";
   resolveRegisteredMachine(registeredCluster,planned);
   assert(planned.registered.ssh.hostPublicKeyOpenSSH==adopted.ssh.hostPublicKeyOpenSSH);
   registeredCluster.topology.machines[0].uuid=124;
