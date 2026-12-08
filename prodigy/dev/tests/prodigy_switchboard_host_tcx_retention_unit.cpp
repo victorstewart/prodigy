@@ -15,6 +15,7 @@
 #include <bpf/bpf.h>
 #include <prodigy/neuron/neuron.h>
 #include <switchboard/host.tcx.retention.h>
+#include <switchboard/container.link.ingress.retention.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -720,6 +721,70 @@ static bool testCrashRetainsAndNewNeuronAdopts(TestSuite& suite,
   return received && reaped && adopted && created == false && released;
 }
 
+static uint32_t attachedTCXProgramCount(uint32_t ifindex, enum bpf_attach_type attachType)
+{
+  __u32 programID = 0;
+  struct bpf_prog_query_opts options = {};
+  options.sz = sizeof(options);
+  options.prog_ids = &programID;
+  options.prog_cnt = 1;
+  return bpf_prog_query_opts(ifindex, attachType, &options) == 0 ? options.prog_cnt : UINT32_MAX;
+}
+
+// A Neuron exec closes every descriptor except its carrier. The container's
+// ct_link_ingress hook must outlive that, or the container's direct overlay
+// egress is dropped until its successor restores it (serial-upgrade gate r29).
+static bool testContainerLinkIngressSurvivesProcessReplacement(TestSuite& suite, const char *hostIngressObjectPath)
+{
+  String objectPath = {};
+  const char *slash = std::strrchr(hostIngressObjectPath, '/');
+  if (slash) objectPath.assign(hostIngressObjectPath, uint64_t(slash - hostIngressObjectPath + 1));
+  objectPath.append("container.egress.router.ebpf.o"_ctv);
+  VethPair pair = {};
+  suite.expect(createPrivateVeth(pair, "ctlink0", "ctlink1"), "container_link_ingress_creates_private_veth");
+  if (pair.host.ifidx == 0) return false;
+  const uint32_t ifindex = pair.host.ifidx;
+
+  // A stale pin left for a destroyed device with a reused index is replaced.
+  String pin = {};
+  switchboardContainerLinkIngressPinPath(pin, ifindex);
+  const int staleFD = bpf_map_create(BPF_MAP_TYPE_ARRAY, nullptr, sizeof(__u32), sizeof(__u32), 1, nullptr);
+  suite.expect(staleFD >= 0 && bpf_obj_pin(staleFD, pin.c_str()) == 0, "container_link_ingress_seeds_stale_pin");
+  if (staleFD >= 0) ::close(staleFD);
+
+  const pid_t owner = ::fork();
+  if (owner == 0)
+  {
+    EthDevice host = {};
+    host.setDevice("ctlink0"_ctv);
+    BPFProgram *attached = switchboardAttachRetainedContainerLinkIngress(host, objectPath);
+    // Exit without detaching: every descriptor closes as it would across exec.
+    _exit(attached != nullptr && attachedTCXProgramCount(host.ifidx, BPF_TCX_INGRESS) == 1 ? EXIT_SUCCESS : EXIT_FAILURE);
+  }
+  int status = 0;
+  const bool reaped = owner > 0 && ::waitpid(owner, &status, 0) == owner;
+  suite.expect(reaped && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS,
+               "container_link_ingress_owner_attaches_and_retains_hook");
+  suite.expect(attachedTCXProgramCount(ifindex, BPF_TCX_INGRESS) == 1,
+               "container_link_ingress_hook_survives_owner_process_exit");
+
+  EthDevice successor = {};
+  successor.setDevice("ctlink0"_ctv);
+  BPFProgram *adopted = successor.loadPreattachedProgram(BPF_TCX_INGRESS, objectPath);
+  suite.expect(adopted != nullptr && adopted->prog != nullptr &&
+                   std::strcmp(bpf_program__name(adopted->prog), "ct_link_ingress") == 0,
+               "container_link_ingress_successor_adopts_retained_hook");
+
+  // Teardown releases the pin first; the adopted program holds no link.
+  switchboardReleaseContainerLinkIngress(ifindex);
+  if (adopted) successor.detachBPF(BPF_TCX_INGRESS);
+  struct stat pinStat = {};
+  suite.expect(attachedTCXProgramCount(ifindex, BPF_TCX_INGRESS) == 0 &&
+                   ::stat(pin.c_str(), &pinStat) != 0 && errno == ENOENT,
+               "container_link_ingress_release_detaches_adopted_hook");
+  return suite.failed == 0;
+}
+
 int main(int argc, char **argv)
 {
   const bool handoffOnly = argc == 2 && std::strcmp(argv[1], "--live-handoff") == 0;
@@ -997,6 +1062,7 @@ int main(int argc, char **argv)
   if (pendingFD >= 0) ::close(pendingFD);
 
   (void)testCrashRetainsAndNewNeuronAdopts(suite, ingressObjectPath, egressObjectPath);
+  (void)testContainerLinkIngressSurvivesProcessReplacement(suite, argv[1]);
 
   return suite.failed == 0 ? 0 : 1;
 }

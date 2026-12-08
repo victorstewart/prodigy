@@ -65,6 +65,7 @@
 #include <switchboard/kernel/structs.h>
 #include <switchboard/whitehole.route.h>
 #include <switchboard/container.tcp.flow.route.h>
+#include <switchboard/container.link.ingress.retention.h>
 
 #define nReservedCores 2
 constexpr static int containerStartupFailureExitCode = 125;
@@ -2805,7 +2806,7 @@ public:
     if (handoffState == ContainerPreattachedProgramState::present)
       netkit_ingress_program = netdevs.host.loadPreattachedProgram(BPF_TCX_INGRESS, path);
     else if (handoffState == ContainerPreattachedProgramState::absent && peer_program != nullptr)
-      netkit_ingress_program = netdevs.host.attachBPF(BPF_TCX_INGRESS, path, "ct_link_ingress"_ctv);
+      netkit_ingress_program = switchboardAttachRetainedContainerLinkIngress(netdevs.host, path);
     if (netkit_ingress_program == nullptr || netkit_ingress_program->prog == nullptr ||
         std::strcmp(bpf_program__name(netkit_ingress_program->prog), "ct_link_ingress") != 0)
     {
@@ -3383,7 +3384,7 @@ public:
     peer_program->setArrayElement("gw_mac_map"_ctv, 0, thisNeuron->eth.gateway_mac);
     peer_program->setArrayElement("ct_net_policy"_ctv, 0, networkPolicy);
 
-    netkit_ingress_program = host.attachBPF(BPF_TCX_INGRESS, path, "ct_link_ingress"_ctv);
+    netkit_ingress_program = switchboardAttachRetainedContainerLinkIngress(host, path);
     if (netkit_ingress_program == nullptr)
     {
       host.detachBPF(prodigyContainerEgressNetkitAttachType());
@@ -3694,6 +3695,7 @@ public:
 
   static bool containerBPFDetached(NetDevice& device, BPFProgram *&program, enum bpf_attach_type attachType)
   {
+    if (attachType == BPF_TCX_INGRESS) switchboardReleaseContainerLinkIngress(device.ifidx);
     if (program)
     {
       device.detachBPF(attachType);
