@@ -191,9 +191,46 @@ static void testRetainedRuntimeBPF(UpgradeContractSuite& suite)
   std::filesystem::remove_all(root);
 }
 
+// The primary balancer handoff binding must commit to the cluster, the
+// operation and every digest it names, not only to its domain prefix.
+static void testPrimaryRuntimeBPFOperationBindingCoversIdentity(UpgradeContractSuite& suite)
+{
+  auto digestOf = [](char seed) {
+    String digest = {};
+    for (uint32_t index = 0; index < 64; ++index) digest.append(uint8_t(seed));
+    return digest;
+  };
+  ProdigyAdmittedUpdateRequest request;
+  request.version = 3;
+  request.operationID.assignItoh(uint128_t(1));
+  request.sourceBundleSHA256 = digestOf('a');
+  request.targetBundleSHA256 = digestOf('b');
+  request.targetContractSHA256 = digestOf('c');
+  request.runtimeBPFDelta.kind = ProdigyRuntimeBPFDeltaClass::primaryBalancer;
+  request.runtimeBPFDelta.sourceSHA256 = digestOf('d');
+  request.runtimeBPFDelta.targetSHA256 = digestOf('e');
+
+  String binding = {}, otherCluster = {}, otherOperation = {}, otherTarget = {}, prefixOnly = {}, prefix = {};
+  const bool built = prodigyPrimaryRuntimeBPFOperationBinding(request, 2, 1, binding) &&
+                     prodigyPrimaryRuntimeBPFOperationBinding(request, 3, 1, otherCluster);
+  auto nextOperation = request;
+  nextOperation.operationID.assignItoh(uint128_t(4));
+  auto nextTarget = request;
+  nextTarget.runtimeBPFDelta.targetSHA256 = digestOf('f');
+  prefix.assign("prodigy.primary-balancer-handoff.v1\n"_ctv);
+  suite.expect(built &&
+                   prodigyPrimaryRuntimeBPFOperationBinding(nextOperation, 2, 4, otherOperation) &&
+                   prodigyPrimaryRuntimeBPFOperationBinding(nextTarget, 2, 1, otherTarget) &&
+                   prodigyComputeSHA256Hex(prefix, prefixOnly) &&
+                   prodigyIsSHA256HexDigest(binding) && binding != prefixOnly && binding != otherCluster &&
+                   binding != otherOperation && binding != otherTarget,
+               "primary_runtime_bpf_operation_binding_covers_cluster_operation_and_digests");
+}
+
 int main(void)
 {
   UpgradeContractSuite suite;
+  testPrimaryRuntimeBPFOperationBindingCoversIdentity(suite);
   testRetainedRuntimeBPF(suite);
   char capacityDirectory[] = "/tmp/prodigy-upgrade-capacity-XXXXXX";
   char *capacityRoot = ::mkdtemp(capacityDirectory);

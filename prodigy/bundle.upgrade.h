@@ -223,7 +223,8 @@ static inline bool prodigyPrimaryRuntimeBPFOperationBinding(const ProdigyAdmitte
       delta.kind != ProdigyRuntimeBPFDeltaClass::primaryBalancer || !prodigyIsSHA256HexDigest(delta.sourceSHA256) ||
       !prodigyIsSHA256HexDigest(delta.targetSHA256) || delta.sourceSHA256 == delta.targetSHA256) return false;
 
-  String canonical = "prodigy.primary-balancer-handoff.v1\n"_ctv;
+  String canonical = {};
+  canonical.assign("prodigy.primary-balancer-handoff.v1\n"_ctv);
   mothershipUpgradeAppendUUID(canonical, clusterUUID);
   mothershipUpgradeAppendUUID(canonical, operationID);
   mothershipUpgradeAppendField(canonical, request.sourceBundleSHA256);
