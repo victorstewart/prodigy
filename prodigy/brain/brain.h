@@ -7665,8 +7665,17 @@ public:
 
   void erasePendingAddMachinesOperationAsync(uint64_t operationID, PersistenceCompletion completion)
   {
+    erasePendingAddMachinesOperationWithResultAsync(
+        operationID, [completion = std::move(completion)](RuntimePersistenceResult result) {
+          if (completion) completion(result == RuntimePersistenceResult::durable);
+        });
+  }
+
+  void erasePendingAddMachinesOperationWithResultAsync(uint64_t operationID,
+                                                       RuntimePersistenceCompletion completion)
+  {
     auto *operation = findPendingAddMachinesOperation(operationID);
-    if (!operation) { if (completion) completion(true); return; }
+    if (!operation) { if (completion) completion(RuntimePersistenceResult::durable); return; }
     auto previous = *operation;
     Vector<ProdigyPendingAddMachinesProvisioningIntent> previousProvisioningIntents = {};
     uint32_t provisioningIntentIndex = 0;
@@ -7681,12 +7690,12 @@ public:
     const uint64_t epoch = masterAuthorityEpoch;
     erasePendingAddMachinesOperation(operationID, false, false);
     const uint64_t generation = masterAuthorityRuntimeState.generation;
-    commitMasterAuthorityStateChangeAsync(
+    commitMasterAuthorityStateChangeWithResultAsync(
         [this, epoch, generation, previous = std::move(previous),
          previousProvisioningIntents = std::move(previousProvisioningIntents),
          provisioningIntentIndex,
-         completion = std::move(completion)](bool durable) mutable {
-          if (!durable && masterAuthorityEpoch == epoch &&
+         completion = std::move(completion)](RuntimePersistenceResult result) mutable {
+          if (result != RuntimePersistenceResult::durable && masterAuthorityEpoch == epoch &&
               masterAuthorityRuntimeState.generation == generation &&
               !findPendingAddMachinesOperation(previous.operationID))
           {
@@ -7700,8 +7709,51 @@ public:
                   std::make_move_iterator(previousProvisioningIntents.end()));
             }
           }
-          if (completion) completion(durable);
+          if (completion) completion(result);
         }, false);
+  }
+
+  static constexpr uint32_t maximumPendingAddMachinesSettlementBackpressureDeferrals = 64;
+
+  // Settlement erases an addMachines journal whose topology is already
+  // durable, so it is the operation's last receipt and cannot roll back.
+  // Writer backpressure refuses admission synchronously: nothing reached
+  // storage and the erasure restored the journal, so retrying the erasure is
+  // idempotent. Wait for writer capacity rather than reporting a committed
+  // topology as failed. An admitted write that fails latches the writer and
+  // stays terminal, as does authority loss.
+  void settlePendingAddMachinesOperationAsync(uint64_t operationID, PersistenceCompletion completion,
+                                              uint32_t deferrals = 0)
+  {
+    const uint64_t epoch = masterAuthorityEpoch;
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    erasePendingAddMachinesOperationWithResultAsync(operationID,
+        [this, lifetime, epoch, operationID, deferrals,
+         completion = std::move(completion)](RuntimePersistenceResult result) mutable {
+          if (lifetime.expired()) return;
+          if (result == RuntimePersistenceResult::backpressured && masterAuthorityEpoch == epoch &&
+              deferrals < maximumPendingAddMachinesSettlementBackpressureDeferrals &&
+              findPendingAddMachinesOperation(operationID) != nullptr)
+          {
+            auto owner = std::make_shared<PersistenceCompletion>(std::move(completion));
+            auto retry = [this, lifetime, epoch, operationID, deferrals, owner] {
+              if (lifetime.expired() || !*owner) return;
+              PersistenceCompletion resume = std::move(*owner);
+              *owner = {};
+              if (masterAuthorityEpoch != epoch) { resume(false); return; }
+              settlePendingAddMachinesOperationAsync(operationID, std::move(resume), deferrals + 1);
+            };
+            // Prefer the writer's capacity edge; the heartbeat retry owns
+            // hosts whose writer cannot report one.
+            if (deferUpdateSelfPersistenceBackpressureContinuation([retry](bool) { retry(); }) ||
+                deferPersistenceBackpressureContinuation(retry))
+            {
+              return;
+            }
+            completion = std::move(*owner);
+          }
+          if (completion) completion(result == RuntimePersistenceResult::durable);
+        });
   }
 
   void updatePendingAddMachinesOperationFailure(uint64_t operationID, const String& failure, bool replicate = true, bool persist = true)
@@ -8568,7 +8620,7 @@ public:
     }
 
     const bool erased = co_await ProdigyHostCompletion<bool>([this, operationID](auto receipt) {
-      erasePendingAddMachinesOperationAsync(operationID, std::move(receipt));
+      settlePendingAddMachinesOperationAsync(operationID, std::move(receipt));
     });
     if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
     finish(erased);
@@ -46190,7 +46242,7 @@ public:
                          (unsigned long long)pendingAddMachinesOperationID);
             PRODIGY_DEBUG_FLUSH();
             const bool settled = co_await ProdigyHostCompletion<bool>([this, pendingAddMachinesOperationID](auto completion) {
-              erasePendingAddMachinesOperationAsync(pendingAddMachinesOperationID, std::move(completion));
+              settlePendingAddMachinesOperationAsync(pendingAddMachinesOperationID, std::move(completion));
             });
             if (operationLifetime.expired() || masterAuthorityEpoch != operationEpoch) co_return;
             if (settled) pendingAddMachinesOperationID = 0;

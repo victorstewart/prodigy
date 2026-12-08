@@ -151,6 +151,130 @@ static void testAsyncAddMachinesFinalJournalDurability(TestSuite& suite)
                "async_addmachines_final_journal_durable_erasure_releases_success_response_once");
 }
 
+// The createCluster report: the topology commit succeeded, but the journal
+// erasure that settles it met a full persistence writer and was reported as a
+// failed addMachines with a live, half-settled cluster. Backpressure refuses
+// admission synchronously, so only the settlement write sees it here.
+class AsyncSettlementBackpressureBrain final : public ResumableAddMachinesBrain {
+public:
+  uint32_t settlementBackpressureResponses = 0;
+  uint32_t settlementBackpressureObserved = 0;
+
+  bool canSuspendRemoteBootstrap() const override { return false; }
+  bool normalizeAdoptedClusterMachine(const ClusterMachine& requested, const String&,
+                                      const String&, ClusterMachine& normalized,
+                                      String& failure) const override
+  {
+    normalized = requested;
+    failure.clear();
+    return true;
+  }
+
+  void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion) override
+  {
+    const bool settling = authoritativeTopology.machines.size() == 2 &&
+        masterAuthorityRuntimeState.pendingAddMachinesOperations.empty();
+    if (settling && settlementBackpressureResponses > 0 && completion)
+    {
+      --settlementBackpressureResponses;
+      ++settlementBackpressureObserved;
+      completion(RuntimePersistenceResult::backpressured);
+      return;
+    }
+    ResumableAddMachinesBrain::persistLocalRuntimeStateWithResultAsync(std::move(completion));
+  }
+};
+
+static void testAsyncAddMachinesSettlementRetriesWriterBackpressure(TestSuite& suite)
+{
+  {
+    NoopBrainIaaS iaas = {};
+    AsyncSettlementBackpressureBrain brain = {};
+    configureAsyncAddMachinesBrain(brain, iaas, 0xaadd07, 0xaadd71);
+    brain.holdRuntimePersistence = true;
+    bool completed = false;
+    uint32_t replies = 0;
+    AddMachines response = {};
+    brain.addMachines(nullptr,
+        asyncAddMachinesAdoptedRequest(brain.brainConfig.clusterUUID,
+                                       asyncAddMachinesAdoptedWorker(0xaadd72, "2001:db8:aa::72"_ctv)),
+        {}, nullptr, [&](AddMachines value) { completed = true; ++replies; response = std::move(value); });
+    if (!suite.require(brain.pendingRuntimePersistence.size() == 1 && !completed,
+                       "async_addmachines_settlement_backpressure_fixture_initial_receipt_held"))
+    {
+      return;
+    }
+
+    brain.settlementBackpressureResponses = 2;
+    brain.finishRuntimePersistence(true);
+    suite.expect(brain.settlementBackpressureObserved == 1 && !completed &&
+                     brain.authoritativeTopology.machines.size() == 2 &&
+                     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.size() == 1 &&
+                     brain.pendingRuntimePersistence.empty(),
+                 "async_addmachines_settlement_backpressure_after_topology_commit_waits_with_journal_retained");
+
+    brain.retryDeferredPersistenceBackpressureContinuations();
+    suite.expect(brain.settlementBackpressureObserved == 2 && !completed &&
+                     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.size() == 1,
+                 "async_addmachines_settlement_repeated_backpressure_keeps_waiting");
+
+    brain.retryDeferredPersistenceBackpressureContinuations();
+    suite.expect(!completed && brain.pendingRuntimePersistence.size() == 1 &&
+                     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty(),
+                 "async_addmachines_settlement_retry_resubmits_the_journal_erasure");
+
+    brain.finishRuntimePersistence(true);
+    suite.expect(completed && replies == 1 && response.success && response.failure.empty() &&
+                     response.hasTopology && response.topology.machines.size() == 2 &&
+                     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty(),
+                 "async_addmachines_settlement_after_backpressure_reports_committed_topology_success");
+  }
+
+  {
+    // An admitted settlement write that fails latches the writer: report the
+    // committed topology truthfully and retain the recovery journal.
+    NoopBrainIaaS iaas = {};
+    AsyncSettlementBackpressureBrain brain = {};
+    configureAsyncAddMachinesBrain(brain, iaas, 0xaadd08, 0xaadd81);
+    brain.holdRuntimePersistence = true;
+    bool completed = false;
+    AddMachines response = {};
+    brain.addMachines(nullptr,
+        asyncAddMachinesAdoptedRequest(brain.brainConfig.clusterUUID,
+                                       asyncAddMachinesAdoptedWorker(0xaadd82, "2001:db8:aa::82"_ctv)),
+        {}, nullptr, [&](AddMachines value) { completed = true; response = std::move(value); });
+    brain.settlementBackpressureResponses = 1;
+    brain.finishRuntimePersistence(true);
+    brain.retryDeferredPersistenceBackpressureContinuations();
+    brain.finishRuntimePersistence(false);
+    suite.expect(completed && !response.success &&
+                     response.failure.equals("machine topology committed but journal settlement failed"_ctv) &&
+                     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.size() == 1,
+                 "async_addmachines_settlement_admitted_failure_stays_terminal_and_retains_journal");
+  }
+
+  {
+    // Authority loss while waiting for writer capacity abandons the reply:
+    // the new authority resumes the retained journal.
+    NoopBrainIaaS iaas = {};
+    AsyncSettlementBackpressureBrain brain = {};
+    configureAsyncAddMachinesBrain(brain, iaas, 0xaadd09, 0xaadd91);
+    brain.holdRuntimePersistence = true;
+    bool completed = false;
+    brain.addMachines(nullptr,
+        asyncAddMachinesAdoptedRequest(brain.brainConfig.clusterUUID,
+                                       asyncAddMachinesAdoptedWorker(0xaadd92, "2001:db8:aa::92"_ctv)),
+        {}, nullptr, [&](AddMachines) { completed = true; });
+    brain.settlementBackpressureResponses = 1;
+    brain.finishRuntimePersistence(true);
+    ++brain.masterAuthorityEpoch;
+    brain.retryDeferredPersistenceBackpressureContinuations();
+    suite.expect(!completed && brain.pendingRuntimePersistence.empty() &&
+                     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.size() == 1,
+                 "async_addmachines_settlement_backpressure_after_authority_loss_never_replies_or_erases");
+  }
+}
+
 static void testAsyncAddMachinesProviderJournalDurability(TestSuite& suite)
 {
  for (int outcome = 0; outcome < 3; ++outcome)
@@ -289,6 +413,7 @@ static void runAsyncAddMachinesTests(TestSuite& suite)
   ScopedRing ring;
   testAsyncAddMachinesAdoptedJournalDurability(suite);
   testAsyncAddMachinesFinalJournalDurability(suite);
+  testAsyncAddMachinesSettlementRetriesWriterBackpressure(suite);
   testAsyncAddMachinesProviderJournalDurability(suite);
   testAsyncAddMachinesProviderStackRetiresAfterCallback(suite);
   testAsyncAddMachinesReconcilesStaleTopologyAfterBootstrap(suite);
