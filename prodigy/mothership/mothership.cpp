@@ -6900,26 +6900,6 @@ static bool mothershipTestMachineIndicesValid(const String& text, uint32_t machi
 // A failed start returns the provider's evidence to the caller, whose harness
 // keeps it under its own .run/ evidence. Mothership never preserves a copy of
 // the workspace under /var/lib/prodigy-test-clusters: it removes the workspace.
-static void mothershipAppendVirtualDatacenterFailureEvidence(const MothershipProdigyCluster& cluster, String& failure)
-{
-  if (cluster.test.workspaceRoot.size() == 0)
-  {
-    return;
-  }
-  constexpr uint64_t evidenceBytes = 16 * 1024;
-  for (const char *name : {mothershipVirtualDatacenterFailureFilename, mothershipVirtualDatacenterLogFilename})
-  {
-    String path = {};
-    mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, name, path);
-    String tail = {};
-    if (mothershipVirtualDatacenterAppendFileTail(path, evidenceBytes, tail) && tail.size() > 0)
-    {
-      failure.snprintf_add<"\n--- {} (last {itoa} bytes) ---\n"_ctv>(String(name), tail.size());
-      failure.append(tail);
-    }
-  }
-}
-
 static bool mothershipWaitForVirtualDatacenterReady(const MothershipProdigyCluster& cluster, String *failure = nullptr, int timeoutMs = 180'000)
 {
   String readyPath = {};
@@ -6960,52 +6940,6 @@ static bool mothershipWaitForVirtualDatacenterReady(const MothershipProdigyClust
   if (failure)
   {
     failure->snprintf<"timed out waiting for virtual datacenter provider workspaceRoot={} logPath={}"_ctv>(cluster.test.workspaceRoot, logPath);
-  }
-  return false;
-}
-
-static bool mothershipWaitForVirtualDatacenterRuntimeReceipt(
-    const MothershipProdigyCluster& cluster,
-    const char *receiptFilename,
-    String *failure = nullptr,
-    int timeoutMs = 180'000)
-{
-  String receiptPath = {};
-  String controlSocketPath = {};
-  String pidPath = {};
-  mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, receiptFilename, receiptPath);
-  mothershipResolveTestClusterControlSocketPath(cluster, controlSocketPath);
-  mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, mothershipVirtualDatacenterPIDFilename, pidPath);
-  int64_t deadline = Time::now<TimeResolution::ms>() + timeoutMs;
-  while (Time::now<TimeResolution::ms>() < deadline)
-  {
-    if (::access(receiptPath.c_str(), R_OK) == 0 && ::access(controlSocketPath.c_str(), F_OK) == 0)
-    {
-      if (failure) failure->clear();
-      return true;
-    }
-    String pidText = {};
-    if (::access(pidPath.c_str(), R_OK) == 0) Filesystem::openReadAtClose(-1, pidPath, pidText);
-    if (pidText.size() > 0)
-    {
-      pidText.addNullTerminator();
-      pid_t providerPID = pid_t(std::strtol(pidText.c_str(), nullptr, 10));
-      if (providerPID > 0 && ::kill(providerPID, 0) != 0 && errno == ESRCH)
-      {
-        if (failure)
-        {
-          failure->assign("virtual datacenter provider exited before runtime receipt"_ctv);
-          mothershipAppendVirtualDatacenterFailureEvidence(cluster, *failure);
-        }
-        return false;
-      }
-    }
-    ::usleep(100'000);
-  }
-  if (failure)
-  {
-    failure->snprintf<"timed out waiting for virtual datacenter runtime receipt={} workspaceRoot={} controlSocket={}"_ctv>(String(receiptFilename), cluster.test.workspaceRoot, controlSocketPath);
-    mothershipAppendVirtualDatacenterFailureEvidence(cluster, *failure);
   }
   return false;
 }

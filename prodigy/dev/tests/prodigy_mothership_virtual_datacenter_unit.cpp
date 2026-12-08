@@ -741,6 +741,69 @@ done
   ::rmdir(temporary);
 }
 
+// A provider or seed machine that dies before the runtime receipt must hand
+// its evidence to the createCluster caller, as a failure before ready does:
+// Mothership removes the workspace right after.
+static void testRuntimeReceiptFailureReturnsProviderEvidence(TestSuite& suite)
+{
+  char temporary[] = "./vdc-runtime-evidence-unit-XXXXXX";
+  if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "runtime_evidence_fixture"); return; }
+  const std::filesystem::path root(std::filesystem::absolute(temporary));
+  const auto writeFile = [&](const char *name, const std::string& bytes) {
+    FILE *file = std::fopen((root / name).c_str(), "w");
+    if (!file) return false;
+    const bool okay = std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+    return std::fclose(file) == 0 && okay;
+  };
+  pid_t child = ::fork();
+  if (child == 0) ::_exit(0);
+  int status = 0;
+  const bool reaped = child > 0 && ::waitpid(child, &status, 0) == child;
+  std::string machineLog(64 * 1024, 'x');
+  machineLog += "\nMACHINE_ONE_LAST_LINE prodigy exited status=1\n";
+  const bool written = reaped &&
+      writeFile("virtual-datacenter.pid", std::to_string(child) + "\n") &&
+      writeFile("virtual-datacenter.log", "PROVIDER_LOG_LINE seed machine started\n") &&
+      writeFile("machine-exits.log", "MOTHERSHIP_RUNTIME_EXIT_HOLD machine=1\n") &&
+      writeFile("machine1.log", machineLog);
+  suite.expect(written, "runtime_evidence_fixture_written");
+
+  MothershipProdigyCluster cluster = {};
+  cluster.deploymentMode = MothershipClusterDeploymentMode::test;
+  cluster.clusterUUID = 0x5eed0001ULL;
+  cluster.datacenterFragment = 1;
+  cluster.test.machineCount = 2;
+  cluster.test.workspaceRoot.assign(root.c_str());
+
+  String failure = {};
+  const int64_t started = Time::now<TimeResolution::ms>();
+  const bool waited = mothershipWaitForVirtualDatacenterRuntimeReceipt(
+      cluster, mothershipVirtualDatacenterSeedRuntimeFilename, &failure, 5'000);
+  const int64_t elapsed = Time::now<TimeResolution::ms>() - started;
+  const std::string text(reinterpret_cast<const char *>(failure.data()), failure.size());
+  suite.expect(!waited && elapsed < 4'000 && text.find("exited before runtime receipt") != std::string::npos,
+               "runtime_receipt_dead_provider_fails_promptly");
+  suite.expect(text.find("PROVIDER_LOG_LINE seed machine started") != std::string::npos,
+               "runtime_receipt_dead_provider_returns_provider_log");
+  suite.expect(text.find("MOTHERSHIP_RUNTIME_EXIT_HOLD machine=1") != std::string::npos,
+               "runtime_receipt_dead_provider_returns_machine_exits");
+  suite.expect(text.find("MACHINE_ONE_LAST_LINE prodigy exited status=1") != std::string::npos &&
+                   failure.size() < 24 * 1024,
+               "runtime_receipt_dead_provider_returns_bounded_seed_machine_log");
+
+  // A live provider whose seed never publishes still returns the evidence.
+  suite.expect(writeFile("virtual-datacenter.pid", std::to_string(::getpid()) + "\n"), "runtime_evidence_live_pid_written");
+  failure.clear();
+  const bool timedOut = !mothershipWaitForVirtualDatacenterRuntimeReceipt(
+      cluster, mothershipVirtualDatacenterSeedRuntimeFilename, &failure, 300);
+  const std::string timeoutText(reinterpret_cast<const char *>(failure.data()), failure.size());
+  suite.expect(timedOut && timeoutText.find("timed out waiting for virtual datacenter runtime receipt") != std::string::npos &&
+                   timeoutText.find("MACHINE_ONE_LAST_LINE") != std::string::npos &&
+                   timeoutText.find("PROVIDER_LOG_LINE") != std::string::npos,
+               "runtime_receipt_timeout_returns_provider_and_machine_logs");
+  std::filesystem::remove_all(root);
+}
+
 static void testTwoPhaseStartGate(TestSuite& suite)
 {
   std::string sourcePath = __FILE__;
@@ -1458,6 +1521,7 @@ int main(void)
   testLegacyCheckpointUsesFencedStoreCopy(suite);
   testPublicationPreservesSelectedMachine(suite);
   testTwoPhaseStartGate(suite);
+  testRuntimeReceiptFailureReturnsProviderEvidence(suite);
   testUnexpectedRuntimeExitPreservesLiveApplicationCgroup(suite);
   testFaultDatacenterBindsResetTicketToKilledPID(suite);
   testFaultLinkRebindsPublishedProvider(suite);

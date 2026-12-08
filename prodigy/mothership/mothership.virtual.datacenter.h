@@ -2,10 +2,12 @@
 
 #include <fcntl.h>
 #include <arpa/inet.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <services/time.h>
@@ -87,6 +89,92 @@ static inline void mothershipVirtualDatacenterPath(const String& workspaceRoot, 
   }
   path.append(name);
 }
+
+constexpr static const char *mothershipVirtualDatacenterMachineExitsFilename = "machine-exits.log";
+
+// A failed start returns the provider's evidence to the caller, whose harness
+// keeps it under its own .run/ evidence. Mothership never preserves a copy of
+// the workspace under /var/lib/prodigy-test-clusters: it removes the workspace.
+// The provider's failure record and log come first, then its machine-exit
+// journal and each fake machine's log, whose Prodigy may have died before it
+// could publish anything else.
+static inline void mothershipAppendVirtualDatacenterFailureEvidence(const MothershipProdigyCluster& cluster, String& failure)
+{
+  if (cluster.test.workspaceRoot.size() == 0) return;
+  auto appendTail = [&](String name, uint64_t maxBytes) {
+    String path = {};
+    mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, name.c_str(), path);
+    String tail = {};
+    if (mothershipVirtualDatacenterAppendFileTail(path, maxBytes, tail) && tail.size() > 0)
+    {
+      failure.snprintf_add<"\n--- {} (last {itoa} bytes) ---\n"_ctv>(name, tail.size());
+      failure.append(tail);
+    }
+  };
+  for (const char *name : {mothershipVirtualDatacenterFailureFilename, mothershipVirtualDatacenterLogFilename,
+                           mothershipVirtualDatacenterMachineExitsFilename})
+  {
+    appendTail(String(name), 16 * 1024);
+  }
+  for (uint32_t index = 1; index <= cluster.test.machineCount; ++index)
+  {
+    String name = {};
+    name.snprintf<"machine{itoa}.log"_ctv>(index);
+    appendTail(name, 8 * 1024);
+  }
+}
+
+// Waits for a provider runtime receipt and the cluster control socket. A
+// provider that exits first, or a wait that expires, returns the provider's
+// evidence with the failure, as a failure before ready does.
+static inline bool mothershipWaitForVirtualDatacenterRuntimeReceipt(
+    const MothershipProdigyCluster& cluster,
+    const char *receiptFilename,
+    String *failure = nullptr,
+    int timeoutMs = 180'000)
+{
+  String receiptPath = {};
+  String controlSocketPath = {};
+  String pidPath = {};
+  mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, receiptFilename, receiptPath);
+  mothershipResolveTestClusterControlSocketPath(cluster, controlSocketPath);
+  mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, mothershipVirtualDatacenterPIDFilename, pidPath);
+  int64_t deadline = Time::now<TimeResolution::ms>() + timeoutMs;
+  while (Time::now<TimeResolution::ms>() < deadline)
+  {
+    if (::access(receiptPath.c_str(), R_OK) == 0 && ::access(controlSocketPath.c_str(), F_OK) == 0)
+    {
+      if (failure) failure->clear();
+      return true;
+    }
+    String pidText = {};
+    if (::access(pidPath.c_str(), R_OK) == 0) Filesystem::openReadAtClose(-1, pidPath, pidText);
+    if (pidText.size() > 0)
+    {
+      pidText.addNullTerminator();
+      pid_t providerPID = pid_t(std::strtol(pidText.c_str(), nullptr, 10));
+      if (providerPID > 0 && ::kill(providerPID, 0) != 0 && errno == ESRCH)
+      {
+        if (failure)
+        {
+          failure->snprintf<"virtual datacenter provider exited before runtime receipt={} workspaceRoot={}"_ctv>(
+              String(receiptFilename), cluster.test.workspaceRoot);
+          mothershipAppendVirtualDatacenterFailureEvidence(cluster, *failure);
+        }
+        return false;
+      }
+    }
+    ::usleep(100'000);
+  }
+  if (failure)
+  {
+    failure->snprintf<"timed out waiting for virtual datacenter runtime receipt={} workspaceRoot={} controlSocket={}"_ctv>(
+        String(receiptFilename), cluster.test.workspaceRoot, controlSocketPath);
+    mothershipAppendVirtualDatacenterFailureEvidence(cluster, *failure);
+  }
+  return false;
+}
+
 
 static inline bool mothershipVirtualDatacenterWriteFile(String& path, const String& contents, mode_t mode, String *failure = nullptr)
 {
