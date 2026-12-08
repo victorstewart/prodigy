@@ -21,9 +21,32 @@ endforeach()
 foreach(required
       "provider cluster destroy coroutine required"
       "delegate->destroyClusterMachines(coro, clusterUUID, destroyed, error)"
-      "applyPendingRuntimeEnvironment(delegate)"
+      "completedOwner->finishDelegatedOperation(delegate, true);"
+      "applyPendingRuntimeEnvironment(completedDelegate);"
       "completedDelegate->hasActiveControlOperations() == false")
    string(FIND "${runtime_source}" "${required}" found)
+   if(found EQUAL -1)
+      message(FATAL_ERROR "runtime cluster-destroy suspension/reconfiguration guard missing: ${required}")
+   endif()
+endforeach()
+
+# The destroy must hold a DelegatedOperation across its suspension and complete
+# it afterwards, so a provider reconfiguration staged meanwhile applies only once
+# the delegate has no active control operations.
+string(FIND "${runtime_source}"
+   "void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error) override"
+   destroy_start)
+if(destroy_start EQUAL -1)
+   message(FATAL_ERROR "runtime cluster-destroy override missing")
+endif()
+string(SUBSTRING "${runtime_source}" ${destroy_start} -1 destroy_tail)
+string(FIND "${destroy_tail}" "\n  void " destroy_end)
+string(SUBSTRING "${destroy_tail}" 0 ${destroy_end} destroy_body)
+foreach(required
+      "DelegatedOperation operation(*this, delegate);"
+      "co_await coro->suspendAtIndex(suspendIndex);"
+      "operation.complete();")
+   string(FIND "${destroy_body}" "${required}" found)
    if(found EQUAL -1)
       message(FATAL_ERROR "runtime cluster-destroy suspension/reconfiguration guard missing: ${required}")
    endif()
