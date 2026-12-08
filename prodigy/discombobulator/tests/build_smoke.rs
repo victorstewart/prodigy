@@ -125,14 +125,18 @@ fn scratch_build_emits_btrfs_blob_with_private_launch_metadata() {
     );
 
     let discombobulator_file = project.join("DiscombobuFile");
+    let runtime = stage_host_runtime_closure_for_scratch(&binary, &source_dir, "src");
     fs::write(
         &discombobulator_file,
-        r#"
+        recipe_with_runtime_closure(
+            r#"
       FROM scratch for x86_64
       COPY {src} ./hello /app/hello
       SURVIVE /app/hello
       EXECUTE ["/app/hello"]
       "#,
+            &runtime,
+        ),
     )
     .unwrap();
 
@@ -223,11 +227,13 @@ fn scratch_build_emits_btrfs_blob_with_private_launch_metadata() {
         );
     }
     for dependency in read_ldd_dependencies(&binary) {
+        // ldd may name a library through a host-only parent symlink such as
+        // /usr/lib64 -> lib; the closure keeps it at its real path.
+        let canonical = fs::canonicalize(&dependency).unwrap_or_else(|_| dependency.clone());
+        let rootfs = artifact_root.join("rootfs");
         assert!(
-            artifact_root
-                .join("rootfs")
-                .join(dependency.strip_prefix("/").unwrap())
-                .exists(),
+            rootfs.join(dependency.strip_prefix("/").unwrap()).exists()
+                || rootfs.join(canonical.strip_prefix("/").unwrap()).exists(),
             "missing dependency {} in rootfs",
             dependency.display()
         );
@@ -263,14 +269,18 @@ fn app_artifact_envelope_is_traversable_under_a_restrictive_builder_umask() {
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
 
     let recipe = project.join("RestrictiveUmask.DiscombobuFile");
+    let runtime = stage_host_runtime_closure_for_scratch(&executable, &source_dir, "src");
     fs::write(
         &recipe,
-        r#"
+        recipe_with_runtime_closure(
+            r#"
       FROM scratch for x86_64
       COPY {src} ./true /app/true
       SURVIVE /app/true
       EXECUTE ["/app/true"]
       "#,
+            &runtime,
+        ),
     )
     .unwrap();
     let output = project.join("restrictive-umask.blob.zst");
@@ -375,9 +385,11 @@ fn app_survive_projection_excludes_undeclared_files_and_keeps_private_metadata_o
     fs::write(source_dir.join("build-only.txt"), "do not ship\n").unwrap();
 
     let discombobulator_file = project.join("AppProjection.DiscombobuFile");
+    let runtime = stage_host_runtime_closure_for_scratch(&binary, &source_dir, "src");
     fs::write(
         &discombobulator_file,
-        r#"
+        recipe_with_runtime_closure(
+            r#"
       FROM scratch for x86_64
       COPY {src} ./hello /app/hello
       COPY {src} ./config.json /app/config.json
@@ -388,6 +400,8 @@ fn app_survive_projection_excludes_undeclared_files_and_keeps_private_metadata_o
       SURVIVE /app/*
       EXECUTE ["/app/hello", "--config", "/app/config.json"]
       "#,
+            &runtime,
+        ),
     )
     .unwrap();
 
@@ -443,14 +457,19 @@ fn mothership_tunnel_provider_build_emits_system_contract_header() {
     .unwrap();
 
     let discombobulator_file = project.join("TunnelProvider.DiscombobuFile");
+    let runtime =
+        stage_host_runtime_closure_for_scratch(&source_dir.join("provider"), &source_dir, "src");
     fs::write(
         &discombobulator_file,
-        r#"
+        recipe_with_runtime_closure(
+            r#"
       FROM scratch for x86_64
       COPY {src} ./provider /tunnel/provider
       SURVIVE /tunnel/provider
       EXECUTE ["/tunnel/provider"]
       "#,
+            &runtime,
+        ),
     )
     .unwrap();
 
@@ -638,9 +657,11 @@ fn survive_wildcards_skip_hidden_entries_and_expand_deterministically() {
     fs::write(source_dir.join("assets/a/.inner-secret"), "hidden-inner\n").unwrap();
 
     let discombobulator_file = project.join("SurviveWildcard.DiscombobuFile");
+    let runtime = stage_host_runtime_closure_for_scratch(&binary, &source_dir, "src");
     fs::write(
         &discombobulator_file,
-        r#"
+        recipe_with_runtime_closure(
+            r#"
       FROM scratch for x86_64
       COPY {src} ./hello /app/hello
       COPY {src} ./assets /app/assets
@@ -648,6 +669,8 @@ fn survive_wildcards_skip_hidden_entries_and_expand_deterministically() {
       SURVIVE /app/assets/*/public.txt
       EXECUTE ["/app/hello"]
       "#,
+            &runtime,
+        ),
     )
     .unwrap();
 
@@ -720,12 +743,16 @@ fn published_local_base_can_seed_a_follow_on_build() {
     );
 
     let base_file = project.join("Base.DiscombobuFile");
+    let runtime = stage_host_runtime_closure_for_scratch(&binary, &source_dir, "src");
     fs::write(
         &base_file,
-        r#"
+        recipe_with_runtime_closure(
+            r#"
       FROM scratch for x86_64
       COPY {src} ./hello /app/hello
       "#,
+            &runtime,
+        ),
     )
     .unwrap();
 
@@ -867,14 +894,18 @@ fn repeated_identical_app_build_reuses_cached_local_artifact_blob() {
     );
 
     let discombobulator_file = project.join("AppReuse.DiscombobuFile");
+    let runtime = stage_host_runtime_closure_for_scratch(&binary, &source_dir, "src");
     fs::write(
         &discombobulator_file,
-        r#"
+        recipe_with_runtime_closure(
+            r#"
       FROM scratch for x86_64
       COPY {src} ./hello /app/hello
       SURVIVE /app/hello
       EXECUTE ["/app/hello"]
       "#,
+            &runtime,
+        ),
     )
     .unwrap();
 
@@ -3973,7 +4004,32 @@ fn language_matrix_examples_build_and_launch_with_remote_sleeve_and_local_base_r
     let python_binary = host_python_binary();
     let python_stdlib = host_python_stdlib();
     copy_host_runtime_closure(&python_binary, &tools_rootfs, &python_binary);
+    // The example vendors its own packages; ship only the interpreter's
+    // standard library, not whatever third-party packages the build host
+    // installed inside it (Arch keeps ~1 GiB of site-packages there).
     copy_tree_into_context(&python_stdlib, &tools_rootfs, &python_stdlib);
+    remove_host_python_package_dirs(&tools_rootfs.join(python_stdlib.strip_prefix("/").unwrap()));
+    // SURVIVEd extension modules carry their own DT_NEEDED closure.
+    let mut extension_closure = std::collections::BTreeSet::new();
+    let mut unusable_python_extensions = std::collections::BTreeSet::new();
+    for entry in WalkDir::new(&python_stdlib)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| !is_host_python_package_dir(entry.path()))
+    {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() && entry.file_name().to_string_lossy().ends_with(".so") {
+            if host_elf_has_unresolved_dependencies(entry.path()) {
+                // The host cannot load this module either (for example
+                // _tkinter without Tcl/Tk installed); do not ship it.
+                fs::remove_file(tools_rootfs.join(entry.path().strip_prefix("/").unwrap()))
+                    .unwrap();
+                unusable_python_extensions.insert(entry.path().to_path_buf());
+                continue;
+            }
+            copy_host_runtime_dependencies(entry.path(), &tools_rootfs, &mut extension_closure);
+        }
+    }
 
     let node_binary = host_command_path("node");
     copy_host_runtime_closure(&node_binary, &tools_rootfs, &node_binary);
@@ -4383,7 +4439,10 @@ generated = Path("/app/generated")
         .follow_links(false)
         .sort_by_file_name()
         .into_iter()
-        .map(|entry| format!("SURVIVE {}\n", entry.unwrap().path().display()))
+        .filter_entry(|entry| !is_host_python_package_dir(entry.path()))
+        .map(|entry| entry.unwrap().path().to_path_buf())
+        .filter(|path| !unusable_python_extensions.contains(path))
+        .map(|path| format!("SURVIVE {}\n", path.display()))
         .collect::<String>();
     let python_file = project.join("PythonExample.DiscombobuFile");
     fs::write(
@@ -4881,6 +4940,27 @@ fn host_python_stdlib() -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
 }
 
+fn host_elf_has_unresolved_dependencies(path: &Path) -> bool {
+    let output = Command::new("ldd").arg(path).output().unwrap();
+    String::from_utf8_lossy(&output.stdout).contains("not found")
+}
+
+fn is_host_python_package_dir(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("site-packages" | "dist-packages")
+    )
+}
+
+fn remove_host_python_package_dirs(stdlib: &Path) {
+    for name in ["site-packages", "dist-packages"] {
+        let path = stdlib.join(name);
+        if fs::symlink_metadata(&path).is_ok() {
+            fs::remove_dir_all(&path).unwrap();
+        }
+    }
+}
+
 fn copy_tree_into_context(source: &Path, context_root: &Path, destination: &Path) {
     let target = context_root.join(destination.strip_prefix("/").unwrap());
     if let Some(parent) = target.parent() {
@@ -4902,17 +4982,72 @@ fn copy_tree_into_context(source: &Path, context_root: &Path, destination: &Path
 fn copy_host_runtime_closure(source: &Path, context_root: &Path, destination: &Path) {
     let mut copied = std::collections::BTreeSet::new();
     copy_host_runtime_path(source, context_root, destination, &mut copied);
+    copy_host_runtime_dependencies(source, context_root, &mut copied);
+}
+
+// Discombobulator resolves an app's ELF interpreter and DT_NEEDED closure
+// inside the build workspace and never falls back to the builder host's `/`.
+// Stage the host closure at every path a loader may name it by: the path ldd
+// or PT_INTERP reports, and its canonical path when a parent directory is a
+// host symlink (for example /lib64 -> usr/lib).
+fn copy_host_runtime_dependencies(
+    source: &Path,
+    context_root: &Path,
+    copied: &mut std::collections::BTreeSet<PathBuf>,
+) {
+    let mut paths = Vec::new();
     if let Some(interpreter) = read_elf_interpreter(source) {
-        copy_host_runtime_path(
-            Path::new(&interpreter),
-            context_root,
-            Path::new(&interpreter),
-            &mut copied,
-        );
+        paths.push(PathBuf::from(interpreter));
     }
-    for dependency in read_ldd_dependencies(source) {
-        copy_host_runtime_path(&dependency, context_root, &dependency, &mut copied);
+    paths.extend(read_ldd_dependencies(source));
+    for path in paths {
+        copy_host_runtime_path(&path, context_root, &path, copied);
+        if let Ok(canonical) = fs::canonicalize(&path) {
+            if canonical != normalize_absolute_path(&path) {
+                copy_host_runtime_path(&canonical, context_root, &canonical, copied);
+            }
+        }
     }
+}
+
+// Stage `binary`'s host runtime closure under `<context>/runtime-closure` and
+// return the COPY lines that place it at its absolute paths in a FROM scratch
+// workspace.  The binary itself is copied by the caller's recipe.
+fn stage_host_runtime_closure_for_scratch(
+    binary: &Path,
+    context_root: &Path,
+    context_name: &str,
+) -> String {
+    let staged = context_root.join("runtime-closure");
+    fs::create_dir_all(&staged).unwrap();
+    let mut copied = std::collections::BTreeSet::new();
+    copy_host_runtime_dependencies(binary, &staged, &mut copied);
+    let mut lines = String::new();
+    let mut entries = fs::read_dir(&staged)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    entries.sort();
+    for entry in entries {
+        lines.push_str(&format!(
+            "      COPY {{{context_name}}} ./runtime-closure/{entry} /{entry}\n"
+        ));
+    }
+    lines
+}
+
+fn recipe_with_runtime_closure(recipe: &str, runtime: &str) -> String {
+    let mut out = String::new();
+    let mut inserted = false;
+    for line in recipe.split_inclusive('\n') {
+        out.push_str(line);
+        if !inserted && line.trim_start().starts_with("FROM scratch ") {
+            out.push_str(runtime);
+            inserted = true;
+        }
+    }
+    assert!(inserted, "recipe has no FROM scratch line");
+    out
 }
 
 fn copy_host_runtime_path(
