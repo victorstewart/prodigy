@@ -1028,6 +1028,18 @@ private:
     ~G6OperationLock() { section.reset(); if (fd >= 0) ::close(fd); }
   };
 
+  // Registry file locks live beside the store.  The daemon creates the store
+  // directory when it first opens the store, which can be after a command
+  // takes its first lock, so the lock creates the directory it needs.
+  int openRegistryLockFile(const char *suffix) const
+  {
+    String path = db.path();
+    path.append(suffix);
+    const std::string lockPath(path.c_str(), path.size());
+    if (!MothershipInlineTidesDBStore::ensureDirectoryHierarchy(MothershipInlineTidesDBStore::parentOf(lockPath))) return -1;
+    return ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+  }
+
   // Waiting for a file lock while holding a store section could deadlock
   // against a command that holds the file lock and waits for the section, so
   // registry methods always take their file lock first.
@@ -1041,9 +1053,7 @@ private:
   bool lockG6Operations(G6OperationLock& lock, String *failure) const
   {
     if (!fileLockOutsideSection("G6 operation registry lock", failure)) return false;
-    String path = db.path();
-    path.append(".g6-operation.lock"_ctv);
-    lock.fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    lock.fd = openRegistryLockFile(".g6-operation.lock");
     if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX) != 0)
     {
       if (failure) failure->assign("G6 operation registry lock unavailable"_ctv);
@@ -3501,9 +3511,7 @@ public:
   bool lockBGPOriginPolicy(BGPOriginPolicyLock& lock, String *failure = nullptr) const
   {
     if (!fileLockOutsideSection("BGP origin policy registry lock", failure)) return false;
-    String path = db.path();
-    path.append(".bgp-origin-policy.lock"_ctv);
-    lock.fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    lock.fd = openRegistryLockFile(".bgp-origin-policy.lock");
     if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX) != 0)
     {
       if (failure) failure->assign("BGP origin policy registry lock unavailable"_ctv);
@@ -3559,9 +3567,7 @@ public:
 
   bool lockRemoteRuntimeRecovery(RemoteRuntimeRecoveryLock& lock, String *failure = nullptr) const
   {
-    String path = db.path();
-    path.append(".remote-runtime-recovery.lock"_ctv);
-    lock.fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    lock.fd = openRegistryLockFile(".remote-runtime-recovery.lock");
     struct stat st = {};
     if (lock.fd < 0 || ::fstat(lock.fd, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_uid != ::geteuid() || st.st_nlink != 1 || (st.st_mode & 0077) != 0 ||

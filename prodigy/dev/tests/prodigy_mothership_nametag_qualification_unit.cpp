@@ -12,6 +12,7 @@
 
 #include <prodigy/containerstore.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
+#include <prodigy/mothership/mothership.daemon.h>
 #include <enums/datacenter.h>
 #include <networking/message.h>
 
@@ -161,6 +162,13 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
 {
   auto directory = (std::filesystem::temp_directory_path() / "prodigy-stateful-reseed-XXXXXX").string();
   assert(::mkdtemp(directory.data()) != nullptr);
+  // A mothership command leaves its daemon serving this state directory, so a
+  // run that invokes one reaches the stores through that same daemon.
+  if (mothership)
+  {
+    assert(::setenv("PRODIGY_MOTHERSHIP_TIDESDB_PATH", directory.c_str(), 1) == 0);
+    MothershipDaemon::installClient(mothership);
+  }
   const auto registryPath = directory + "/clusters";
   String path(registryPath.c_str()), failure;
   auto registry = std::make_unique<MothershipClusterRegistry>(path);

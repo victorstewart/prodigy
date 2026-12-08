@@ -1,6 +1,7 @@
 #include <prodigy/bundle.artifact.h>
 #include <services/debug.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
+#include <prodigy/mothership/mothership.daemon.h>
 #include <prodigy/types.h>
 
 #include <services/bitsery.h>
@@ -625,6 +626,9 @@ int main(void)
   String dbRoot = {};
   dbRoot.assign(created);
   ScopedEnvVar dbOverride("PRODIGY_MOTHERSHIP_TIDESDB_PATH", dbRoot);
+  // The mothership commands below leave their daemon serving these stores, so
+  // this test reaches them through that daemon too.
+  MothershipDaemon::installClient(PRODIGY_TEST_BINARY_DIR "/mothership");
 
 
   String localControlSocketPath = {};

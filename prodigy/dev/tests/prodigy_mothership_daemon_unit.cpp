@@ -685,6 +685,21 @@ void testRefreshKeepsConcurrentChange(TestSuite& suite, const std::string& base)
   c.stop();
 }
 
+void testFreshStoreDirectory(TestSuite& suite, const std::string& base)
+{
+  // The first command against a state directory that does not exist yet takes
+  // a registry file lock before the daemon has created the store directory.
+  Case c(base, "fresh-store");
+  const std::string fresh = c.root + "/never-created/mothership.tidesdb";
+  ::setenv("PRODIGY_MOTHERSHIP_TIDESDB_PATH", fresh.c_str(), 1);
+  const std::string output = c.root + "/out";
+  const int created = waitStatus(spawn({"client-create-test-cluster", fresh, "fresh"}, output));
+  std::printf("INFO: %s", slurp(output).c_str());
+  suite.expect(exitedZero(created), "the first createCluster in a fresh state directory takes its registry locks");
+  suite.expect(exitedZero(waitStatus(spawn({"client-remove-cluster", fresh, "fresh"}))), "the fresh-store cluster is removed");
+  c.stop();
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -719,6 +734,7 @@ int main(int argc, char **argv)
   run("concurrent", testStatusDuringLongCommand);
   run("disconnect", testDisconnectReleasesSection);
   run("refresh-race", testRefreshKeepsConcurrentChange);
+  run("fresh-store", testFreshStoreDirectory);
   run("cloexec", testStoreDescriptorsCloseOnExec);
   run("permissions", testPermissions);
   run("version", testVersionMismatchDrains);

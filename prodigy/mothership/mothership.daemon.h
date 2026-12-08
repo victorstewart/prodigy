@@ -212,12 +212,24 @@ inline std::string selfExecutable(void)
 #endif
 }
 
-// A cheap identity of the executable file: two processes with the same one run
-// the same bytes.  Different identities fall back to comparing SHA-256.
+// The Mothership executable that serves this process's stores.  A Mothership
+// command serves its own stores; a test program that inspects the stores
+// between Mothership commands names the mothership binary instead, so it
+// reaches the same daemon those commands do rather than a second opener.
+inline std::string& namedDaemonExecutable(void) { static std::string path; return path; }
+
+inline std::string daemonExecutable(void)
+{
+  const std::string& named = namedDaemonExecutable();
+  return named.empty() ? selfExecutable() : named;
+}
+
+// A cheap identity of the daemon executable file: two processes with the same
+// one run the same bytes.  Different identities fall back to comparing SHA-256.
 inline std::string executableIdentity(void)
 {
   struct stat st = {};
-  if (::stat(selfExecutable().c_str(), &st) != 0) return {};
+  if (::stat(daemonExecutable().c_str(), &st) != 0) return {};
 #if defined(__APPLE__)
   const auto mtime = st.st_mtimespec;
   const auto ctime = st.st_ctimespec;
@@ -235,7 +247,7 @@ inline const std::string& executableDigest(void)
 {
   static std::once_flag once;
   static std::string digest;
-  std::call_once(once, [] { (void)sha256File(selfExecutable(), digest); });
+  std::call_once(once, [] { (void)sha256File(daemonExecutable(), digest); });
   return digest;
 }
 
@@ -1371,11 +1383,11 @@ inline bool tryLock(const std::string& path, int& fd)
   return false;
 }
 
-// Starts `<self> --daemon <dir>` fully detached (own session, stdio on
-// /dev/null, no inherited descriptor but the lock it now owns).
+// Starts `<daemon executable> --daemon <dir>` fully detached (own session,
+// stdio on /dev/null, no inherited descriptor but the lock it now owns).
 inline bool spawnDaemon(const Paths& paths, int lockFD)
 {
-  const std::string executable = selfExecutable();
+  const std::string executable = daemonExecutable();
   std::vector<std::string> environment;
   const std::string lockVariable = std::string(lockFDEnvironment) + "=";
   for (char **entry = environ; entry && *entry; ++entry)
@@ -1778,8 +1790,11 @@ public:
 };
 
 // Every Mothership process but the daemon: reach the stores only through it.
-inline void installClient(void)
+// A program other than mothership names the mothership executable whose
+// daemon serves it; call this before any store access.
+inline void installClient(const char *mothershipExecutable = nullptr)
 {
+  if (mothershipExecutable && mothershipExecutable[0] != 0) namedDaemonExecutable() = mothershipExecutable;
   static ClientBackend client;
   MothershipInlineTidesDBStore::backend() = &client;
   MothershipInlineTidesDBStore::directOpenForbidden() = true;
