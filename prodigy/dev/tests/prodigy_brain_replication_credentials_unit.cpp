@@ -10468,6 +10468,43 @@ static void testOSUpdateSchedulerWaitsForSettledMembership(TestSuite& suite)
                "os_update_scheduler_starts_once_membership_settles");
 }
 
+// A new master's first runtime-state write can report non-durable. The drained
+// machine then holds the only drain slot with no command sent, so no cadence
+// tick or container event revisits it: the OS update wakeup must resend it.
+static void testOSUpdateCommandRetriesAfterNonDurableWrite(TestSuite& suite)
+{
+  ResumableAddMachinesBrain brain;
+  brain.weAreMaster = true;
+  brain.ignited = true;
+  brain.brainConfig.osUpdatesEnabled = true;
+  brain.brainConfig.osUpdatePolicies.push_back(makeOSUpdatePolicy("ubuntu"_ctv, "24.04"_ctv, "true"_ctv));
+  brain.brainConfig.maxOSDrains = 1;
+  brain.brainConfig.machineUpdateCadenceMins = 1;
+
+  Machine machine = {};
+  seedOSUpdateMachine(brain, machine, "bare"_ctv, MachineConfig::MachineKind::bareMetal, 0x7301, "22.04"_ctv);
+
+  brain.holdRuntimePersistence = true;
+  brain.armMachineUpdateTimerIfNeeded();
+  suite.expect(machine.state == MachineState::updatingOS && machine.osUpdateCommandIssued &&
+                   machine.neuron.wBuffer.size() == 0,
+               "os_update_command_waits_for_its_durable_write");
+  brain.finishRuntimePersistence(false);
+  brain.holdRuntimePersistence = false;
+  suite.expect(machine.state == MachineState::updatingOS && machine.osUpdateCommandIssued == false &&
+                   machine.neuron.wBuffer.size() == 0,
+               "os_update_non_durable_command_write_keeps_the_drained_machine_unsent");
+
+  brain.handleOSUpdateWakeup();
+  String queuedOSID = {};
+  String queuedOSVersionID = {};
+  String queuedCommand = {};
+  suite.expect(machine.osUpdateCommandIssued &&
+                   extractQueuedOSUpdateTarget(machine, queuedOSID, queuedOSVersionID, queuedCommand) &&
+                   queuedOSVersionID == "24.04"_ctv,
+               "os_update_wakeup_resends_the_unsent_command");
+}
+
 static void testOSUpdateSchedulerGatesTargetVMsConcurrencyAndReimages(TestSuite& suite)
 {
   ResumableAddMachinesBrain brain;
@@ -45104,6 +45141,7 @@ int main(void)
   testManagedMachineSchemaRequestTreatsVMImageChangeAsReplacement(suite);
   testOSUpdateSchedulerStartsFirstEligibleMachineWithoutCadenceDelay(suite);
   testOSUpdateSchedulerWaitsForSettledMembership(suite);
+  testOSUpdateCommandRetriesAfterNonDurableWrite(suite);
   testOSUpdateSchedulerGatesTargetVMsConcurrencyAndReimages(suite);
   testOSUpdateLocalMasterHandsOffBeforeSelfUpdate(suite);
   testOSUpdateLocalMasterDefersWithoutUpdatedHandoffPeer(suite);

@@ -32602,7 +32602,16 @@ public:
         if (candidate && candidate->uuid == uuid) { current = candidate; break; }
       if (!current || !current->osUpdateCommandIssued || current->state != MachineState::updatingOS ||
           current->neuron.ioGeneration != streamGeneration) return;
-      if (!durable) { current->osUpdateCommandIssued = false; current->state = previousState; return; }
+      if (!durable)
+      {
+        current->osUpdateCommandIssued = false;
+        current->state = previousState;
+        // The machine is drained but its command was never sent, and it
+        // still holds a drain slot, so no cadence tick or container event
+        // will revisit it. Retry from the OS update wakeup.
+        armOSUpdateWakeup(normalizedMachineUpdateCadenceMs());
+        return;
+      }
       if (!neuronControlStreamActive(current)) return;
       Message::construct(current->neuron.wBuffer, NeuronTopic::updateOS, osID, version, command);
       armOSUpdateCommandWatchdog(current);
@@ -32901,7 +32910,17 @@ public:
       }
     }
 
-    if (osUpdateTimerArmed)
+    int64_t delayMs = cadenceMs;
+    if (lastOperatingSystemUpdateStartMs > 0)
+    {
+      delayMs = cadenceMs - elapsedMs;
+    }
+    armOSUpdateWakeup(delayMs);
+  }
+
+  void armOSUpdateWakeup(int64_t delayMs)
+  {
+    if (osUpdateTimerArmed || weAreMaster == false || RingDispatcher::dispatcher == nullptr || Ring::getRingFD() <= 0)
     {
       return;
     }
@@ -32914,19 +32933,28 @@ public:
       osUpdateTimerInstalled = true;
     }
 
-    int64_t delayMs = cadenceMs;
-    if (lastOperatingSystemUpdateStartMs > 0)
-    {
-      delayMs = cadenceMs - elapsedMs;
-      if (delayMs < 1)
-      {
-        delayMs = 1;
-      }
-    }
-
-    osUpdateTimer.setTimeoutMs(delayMs);
+    osUpdateTimer.setTimeoutMs(std::max<int64_t>(delayMs, 1));
     Ring::queueTimeout(&osUpdateTimer);
     osUpdateTimerArmed = true;
+  }
+
+  // A drained machine whose update command write was not durable still holds
+  // its drain slot. Send its command again before starting anything new.
+  void handleOSUpdateWakeup(void)
+  {
+    if (weAreMaster)
+    {
+      for (Machine *machine : machines)
+      {
+        if (machine != nullptr && machine->state == MachineState::updatingOS &&
+            machine->osUpdateCommandIssued == false)
+        {
+          isMachineDrained(machine);
+        }
+      }
+    }
+    (void)runMachineUpdateCadenceTick();
+    armMachineUpdateTimerIfNeeded();
   }
 
   void cancelMachineSoftWatchdog(Machine *machine)
@@ -33594,8 +33622,7 @@ public:
       case BrainTimeoutFlags::updateOSWakeup:
         {
           osUpdateTimerArmed = false;
-          (void)runMachineUpdateCadenceTick();
-          armMachineUpdateTimerIfNeeded();
+          handleOSUpdateWakeup();
           break;
         }
       case BrainTimeoutFlags::osUpdateCommandDeadline:
