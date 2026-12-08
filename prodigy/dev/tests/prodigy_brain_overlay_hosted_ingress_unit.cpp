@@ -266,7 +266,10 @@ int main(void)
   suite.expect(brain.testBuildSwitchboardOverlayRoutingConfig(&local, config), "build_overlay_routing_config_accepts_machine");
   suite.expect(config.containerNetworkViaOverlay, "build_overlay_routing_config_keeps_container_overlay_enabled");
   suite.expect(config.machineRoutes.size() == 1, "build_overlay_routing_config_builds_peer_machine_route");
-  suite.expect(config.hostedIngressRoutes.size() == 3, "build_overlay_routing_config_builds_remote_hosted_ingress_routes");
+  // Only registered single-machine routable prefixes become hosted ingress.
+  // A peer's own public addresses are underlay-owned: capturing them would
+  // encapsulate ordinary traffic to that host instead of using its route.
+  suite.expect(config.hostedIngressRoutes.size() == 1, "build_overlay_routing_config_builds_only_registered_remote_hosted_ingress_routes");
   if (config.machineRoutes.size() == 1)
   {
     suite.expect(config.machineRoutes[0].machineFragment == switchboardMakeOverlayMachineIdentity(1, remote.fragment), "build_overlay_routing_config_projects_peer_machine_identity");
@@ -278,10 +281,10 @@ int main(void)
 
   suite.expect(containsHostedIngressRoute(config.hostedIngressRoutes, "2001:db8:100::c/128", switchboardMakeOverlayMachineIdentity(1, remote.fragment)),
                "build_overlay_routing_config_hosted_ingress_preserves_registered_routable_prefix");
-  suite.expect(containsHostedIngressRoute(config.hostedIngressRoutes, "2001:db8:100::d/128", switchboardMakeOverlayMachineIdentity(1, remote.fragment)),
-               "build_overlay_routing_config_hosted_ingress_includes_remote_machine_public_address");
-  suite.expect(containsHostedIngressRoute(config.hostedIngressRoutes, "2001:db8:100::e/128", switchboardMakeOverlayMachineIdentity(1, remote.fragment)),
-               "build_overlay_routing_config_hosted_ingress_includes_remote_machine_public_peer_address");
+  suite.expect(containsHostedIngressRoute(config.hostedIngressRoutes, "2001:db8:100::d/128", switchboardMakeOverlayMachineIdentity(1, remote.fragment)) == false,
+               "build_overlay_routing_config_hosted_ingress_leaves_remote_machine_public_address_to_underlay");
+  suite.expect(containsHostedIngressRoute(config.hostedIngressRoutes, "2001:db8:100::e/128", switchboardMakeOverlayMachineIdentity(1, remote.fragment)) == false,
+               "build_overlay_routing_config_hosted_ingress_leaves_remote_machine_public_peer_address_to_underlay");
 
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
