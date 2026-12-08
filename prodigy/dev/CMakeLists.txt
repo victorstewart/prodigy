@@ -1726,7 +1726,11 @@ if (PROJECT_ENABLE_TESTS)
    # below) run through this launcher: on a systemd host it gives each one a
    # transient scope of its own with cpuset delegated, which the
    # virtual-datacenter provider needs. See prodigy_dev_delegated_scope.sh.
-   set(_prodigy_harness_launcher bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_delegated_scope.sh)
+   # Inside that scope, prodigy_dev_test_deadline.sh holds the test to an
+   # internal deadline below its CTest TIMEOUT, so its traps can still ask
+   # Mothership to remove its cluster (see _prodigy_privileged_harness_tests).
+   set(_prodigy_test_deadline_runner bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_test_deadline.sh)
+   set(_prodigy_harness_launcher bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_delegated_scope.sh ${_prodigy_test_deadline_runner})
    include(CTest)
 
    add_test(
@@ -1904,7 +1908,7 @@ if (PROJECT_ENABLE_TESTS)
 
    add_test(
       NAME prodigy_dev_test_cluster_create_failure_cleanup
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_test_cluster_create_failure_cleanup.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership
+      COMMAND ${_prodigy_test_deadline_runner} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_test_cluster_create_failure_cleanup.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership
    )
    set_tests_properties(prodigy_dev_test_cluster_create_failure_cleanup PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900 RUN_SERIAL TRUE)
 
@@ -2392,7 +2396,13 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_dev_netns_harness_cleanup_unit
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_netns_harness_cleanup_unit.sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_netns_harness.sh
    )
-   set_tests_properties(prodigy_dev_netns_harness_cleanup_unit PROPERTIES TIMEOUT 30)
+   set_tests_properties(prodigy_dev_netns_harness_cleanup_unit PROPERTIES TIMEOUT 60)
+   add_test(
+      NAME prodigy_dev_test_deadline_contract
+      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_test_deadline_contract.py
+              ${CMAKE_CTEST_COMMAND} ${CMAKE_BINARY_DIR}
+   )
+   set_tests_properties(prodigy_dev_test_deadline_contract PROPERTIES TIMEOUT 60)
    add_test(
       NAME prodigy_virtual_datacenter_cgroup_root_unit
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_virtual_datacenter_cgroup_root_unit.sh ${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.provider.sh
@@ -3159,6 +3169,48 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       )
       set_tests_properties(prodigy_ci_runner_unit PROPERTIES TIMEOUT 240)
    endif()
+
+   # CTest kills a timed-out test with SIGKILL, so no trap in it runs and a
+   # test cluster it created leaks. Every privileged harness test therefore
+   # runs under prodigy_dev_test_deadline.sh, and this is the one place its
+   # internal deadline is derived: the test's TIMEOUT less a margin for the
+   # harness traps to run Mothership removeCluster. A test without its own
+   # TIMEOUT gets CTest's default explicitly, so `ctest --timeout` cannot move
+   # the kill past the deadline. This runs after every test is registered,
+   # since some runtime harness tests come after the RUN_SERIAL block above.
+   # prodigy_dev_test_deadline_contract checks the registered result.
+   set(_prodigy_privileged_harness_tests)
+   foreach(_prodigy_test_name IN LISTS _prodigy_runtime_harness_test_candidates ITEMS prodigy_dev_test_cluster_create_failure_cleanup)
+      if (TEST ${_prodigy_test_name})
+         list(APPEND _prodigy_privileged_harness_tests ${_prodigy_test_name})
+      endif()
+   endforeach()
+   if (DEFINED DART_TESTING_TIMEOUT AND DART_TESTING_TIMEOUT GREATER 0)
+      set(_prodigy_harness_default_timeout ${DART_TESTING_TIMEOUT})
+   else()
+      set(_prodigy_harness_default_timeout 1500)
+   endif()
+   foreach(_prodigy_test_name IN LISTS _prodigy_privileged_harness_tests)
+      get_test_property(${_prodigy_test_name} TIMEOUT _prodigy_test_timeout)
+      if (NOT _prodigy_test_timeout)
+         set(_prodigy_test_timeout ${_prodigy_harness_default_timeout})
+         set_tests_properties(${_prodigy_test_name} PROPERTIES TIMEOUT ${_prodigy_test_timeout})
+      endif()
+      # Ten percent, at least 60 s and at most 300 s. removeCluster of a test
+      # cluster measures in seconds.
+      math(EXPR _prodigy_cleanup_margin "${_prodigy_test_timeout} / 10")
+      if (_prodigy_cleanup_margin LESS 60)
+         set(_prodigy_cleanup_margin 60)
+      elseif (_prodigy_cleanup_margin GREATER 300)
+         set(_prodigy_cleanup_margin 300)
+      endif()
+      math(EXPR _prodigy_test_deadline "${_prodigy_test_timeout} - ${_prodigy_cleanup_margin}")
+      if (_prodigy_test_deadline LESS 1)
+         message(FATAL_ERROR "${_prodigy_test_name}: TIMEOUT ${_prodigy_test_timeout} leaves no time before its ${_prodigy_cleanup_margin}s cleanup margin")
+      endif()
+      set_property(TEST ${_prodigy_test_name} APPEND PROPERTY ENVIRONMENT
+         "PRODIGY_DEV_TEST_DEADLINE_SECONDS=${_prodigy_test_deadline}")
+   endforeach()
 
    # No test may write the host's staged update bundle path. Every test in this
    # directory requires the guard fixture, so ctest snapshots /root before the

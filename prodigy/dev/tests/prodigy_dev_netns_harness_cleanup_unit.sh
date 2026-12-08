@@ -80,6 +80,15 @@ case "${operation}" in
             kill -TERM "${PPID}"
             exit 143
             ;;
+         hung-create)
+            # Mothership has started the provider in a session of its own and
+            # then blocks forever on a Brain that never answers.
+            mkdir -p "${MOCK_WORKSPACE}"
+            setsid bash -c 'echo "$$" > "$1"; exec sleep 300' provider "${MOCK_PROVIDER_PID}" </dev/null >/dev/null 2>&1 &
+            echo "$$" > "${MOCK_CREATE_PID}"
+            echo hung-create >> "${MOCK_EVENTS}"
+            exec sleep 300
+            ;;
       esac
       mkdir -p "${MOCK_WORKSPACE}"
       echo "createCluster success=1 created=1"
@@ -137,7 +146,8 @@ EOF
 chmod +x "${fixture_repo}/build/mothership"
 
 # The production harness runs in Linux with GNU awk.  The fixture reaches only
-# its report-to-master parser, so keep this portability shim narrow.
+# its report-to-master parser, so keep this portability shim narrow, and keep
+# it off the PATH of anything but the harness under test.
 cat > "${mock_bin}/awk" <<'EOF'
 #!/usr/bin/env bash
 [[ "${MOCK_SCENARIO}" == original-failure ]] || echo 1
@@ -253,5 +263,64 @@ grep -Fxq removeCluster "${work_root}/interrupted_create.events" ||
 [[ -s "${interrupted_tmpdir}/remove.log" ]] || fail "interrupted_create: removal receipt was not retained"
 expect_partial_create_case partial_other_name partial-other-name 0
 expect_partial_create_case partial_not_created partial-not-created 0
+
+# CTest kills a timed-out test with SIGKILL, so the harness traps never run
+# and the cluster leaks. Under prodigy_dev_test_deadline.sh, a test whose
+# createCluster blocks forever is TERMed at its internal deadline instead.
+# A matrix script without a TERM trap runs the harness, as in the master
+# failure matrix. The harness traps must still ask Mothership to remove the
+# cluster, and the provider Mothership started in its own session is left to
+# Mothership.
+deadline_runner="$(cd "$(dirname "${source_harness}")" && pwd -P)/prodigy_dev_test_deadline.sh"
+[[ -r "${deadline_runner}" ]] || fail "deadline runner is missing: ${deadline_runner}"
+hung_events="${work_root}/hung_create.events"
+hung_output="${work_root}/hung_create.output"
+hung_provider_pid_file="${work_root}/hung_create.provider.pid"
+hung_create_pid_file="${work_root}/hung_create.create.pid"
+: > "${hung_events}"
+hung_started="${SECONDS}"
+set +e
+env "MOCK_EVENTS=${hung_events}" \
+   "MOCK_WORKSPACE=${fixture_workspace_base}/prodigy-vdc-0xdead" \
+   "MOCK_SCENARIO=hung-create" \
+   "MOCK_REMOVE=success" \
+   "MOCK_PROVIDER_PID=${hung_provider_pid_file}" \
+   "MOCK_CREATE_PID=${hung_create_pid_file}" \
+   "PRODIGY_DEV_KEEP_TMP=0" \
+   "PRODIGY_DEV_TEST_DEADLINE_SECONDS=3" \
+   timeout -s KILL 40 bash "${deadline_runner}" \
+   env "PATH=${mock_bin}:${PATH}" bash -c '"$@"; echo "matrix continued after the harness"' matrix \
+   "${subject}" "${fixture_repo}/build/prodigy" --require-brain-log-substring=fixture-ready \
+   > "${hung_output}" 2>&1
+hung_status="$?"
+set -e
+hung_elapsed=$((SECONDS - hung_started))
+hung_provider_pid="$(cat "${hung_provider_pid_file}" 2>/dev/null || true)"
+hung_create_pid="$(cat "${hung_create_pid_file}" 2>/dev/null || true)"
+provider_survived=0
+if [[ "${hung_provider_pid}" =~ ^[0-9]+$ ]] && kill -0 "${hung_provider_pid}" 2>/dev/null
+then
+   provider_survived=1
+   kill "${hung_provider_pid}" 2>/dev/null || true
+fi
+[[ "${hung_status}" == 124 ]] || {
+   cat "${hung_output}" >&2
+   fail "hung_create: expected the internal deadline's status 124, got ${hung_status} after ${hung_elapsed}s"
+}
+(( hung_elapsed < 30 )) || fail "hung_create: the internal deadline took ${hung_elapsed}s"
+grep -Fq 'internal deadline of 3s expired' "${hung_output}" || {
+   cat "${hung_output}" >&2
+   fail "hung_create: the runner did not report its deadline"
+}
+[[ "$(tr '\n' ' ' < "${hung_events}")" == "createCluster hung-create removeCluster " ]] || {
+   cat "${hung_events}" >&2
+   fail "hung_create: the harness traps did not follow the blocked createCluster with removeCluster"
+}
+[[ "${hung_create_pid}" =~ ^[0-9]+$ ]] && ! kill -0 "${hung_create_pid}" 2>/dev/null ||
+   fail "hung_create: the blocked createCluster outlived the deadline"
+[[ "${provider_survived}" == 1 ]] || fail "hung_create: the runner signalled the provider Mothership owns"
+! grep -q '^matrix continued' "${hung_output}" || fail "hung_create: the matrix kept running past the deadline"
+hung_tmpdir="$(sed -n 's/^DEBUG: preserved tmpdir //p' "${hung_output}" | tail -n 1)"
+[[ -n "${hung_tmpdir}" && -s "${hung_tmpdir}/remove.log" ]] || fail "hung_create: removal receipt was not retained"
 
 echo 'PASS: netns harness cleanup receipts preserve primary status and evidence'
