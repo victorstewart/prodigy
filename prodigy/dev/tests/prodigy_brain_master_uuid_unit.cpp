@@ -10650,6 +10650,54 @@ int main(void)
     delete peer;
   });
 
+  withUniqueMothershipSocket("relinquish_status_os_update_handoff_socket_dir_created", [&] {
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+
+    BrainView *peer = makePeer(uint128_t(0x200), 20, IPAddress("10.0.0.12", false).v4);
+    peer->connected = true;
+    peer->isFixedFile = true;
+    peer->fslot = 42;
+    brain.brains.insert(peer);
+
+    // An OS update handoff's former master keeps running as a follower, so no
+    // close follows. Fencing it for a reconnect would leave it neuronRebooting
+    // and never eligible for its own update.
+    Machine formerMasterMachine = {};
+    formerMasterMachine.uuid = peer->uuid;
+    formerMasterMachine.state = MachineState::healthy;
+    formerMasterMachine.runtimeReady = true;
+    formerMasterMachine.brain = peer;
+    formerMasterMachine.neuron.machine = &formerMasterMachine;
+    peer->machine = &formerMasterMachine;
+
+    String buffer = {};
+    Message *message = buildBrainMessage(
+        buffer,
+        BrainTopic::relinquishMasterStatus,
+        TestBrain::relinquishMasterWithoutExec,
+        uint128_t(neuron.private4.v4));
+    brain.testBrainHandler(peer, message);
+
+    uint32_t relinquishAcknowledgements = 0;
+    forEachMessageInBuffer(peer->wBuffer, [&](Message *queued) {
+      if (BrainTopic(queued->topic) == BrainTopic::relinquishMasterStatus && queued->isEcho())
+      {
+        relinquishAcknowledgements += 1;
+      }
+    });
+    suite.expect(brain.weAreMaster && relinquishAcknowledgements == 1,
+                 "relinquish_status_os_update_handoff_elects_and_acknowledges");
+    suite.expect(formerMasterMachine.state == MachineState::healthy,
+                 "relinquish_status_os_update_handoff_keeps_former_master_healthy");
+    suite.expect(formerMasterMachine.runtimeReady,
+                 "relinquish_status_os_update_handoff_keeps_former_master_runtime_ready");
+
+    peer->machine = nullptr;
+    brain.brains.erase(peer);
+    delete peer;
+  });
+
   withUniqueMothershipSocket("relinquish_status_designated_self_without_former_master_machine_socket_dir_created", [&] {
     TestBrain brain = {};
     brain.iaas = new NoopBrainIaaS();

@@ -32556,7 +32556,7 @@ public:
         continue;
       }
 
-      Message::construct(peer->wBuffer, BrainTopic::relinquishMasterStatus, uint8_t(1), targetPeerKey);
+      Message::construct(peer->wBuffer, BrainTopic::relinquishMasterStatus, relinquishMasterWithoutExec, targetPeerKey);
       Ring::queueSend(peer);
       relayedPeers += 1;
     }
@@ -35445,6 +35445,14 @@ public:
     PRODIGY_DEBUG_FLUSH();
   }
 
+  // A relinquishMasterStatus command's marker says what the former master does
+  // next. Update-self execs a new bundle and closes its control streams; an OS
+  // update handoff keeps running as a follower until its own update reboots
+  // it, so its successor must not wait for a reconnect. Older senders and
+  // unknown markers keep the exec handling.
+  static constexpr uint8_t relinquishMasterForLocalExec = 1;
+  static constexpr uint8_t relinquishMasterWithoutExec = 2;
+
   // The designated successor acknowledges relinquish immediately before the
   // former master closes its authenticated control streams for its final local
   // exec. That close is an owned handoff, not evidence that the host failed.
@@ -37670,7 +37678,7 @@ public:
     }
 
     updateSelfRelinquishIssuedPeerKeys.insert(peerKey);
-    Message::construct(bv->wBuffer, BrainTopic::relinquishMasterStatus, uint8_t(1), updateSelfPlannedMasterPeerKey);
+    Message::construct(bv->wBuffer, BrainTopic::relinquishMasterStatus, relinquishMasterForLocalExec, updateSelfPlannedMasterPeerKey);
     Ring::queueSend(bv);
   }
 
@@ -43661,8 +43669,8 @@ public:
             if (args < message->terminal())
             {
               Message::extractArg<ArgumentNature::fixed>(args, commandMarker);
-              (void)commandMarker;
             }
+            const bool formerMasterExecs = commandMarker != relinquishMasterWithoutExec;
             if ((args + sizeof(uint128_t)) <= message->terminal())
             {
               Message::extractArg<ArgumentNature::fixed>(args, designatedMasterPeerKey);
@@ -43678,7 +43686,7 @@ public:
             if (relinquishMasterStatusAlreadyApplied(
                     bv, designatedMasterPeerKey, peer))
             {
-              acknowledgeDurableRelinquish(bv, updateSelfPeerKeyMatchesLocal(designatedMasterPeerKey, bv) ? designatedMasterPeerKey : 0);
+              acknowledgeDurableRelinquish(bv, formerMasterExecs && updateSelfPeerKeyMatchesLocal(designatedMasterPeerKey, bv) ? designatedMasterPeerKey : 0);
               break;
             }
 
@@ -43748,7 +43756,7 @@ public:
             // completed, or the old master could leave the cluster masterless.
             if (designatedMasterIsLocal == false || electedDesignatedMaster)
             {
-              acknowledgeDurableRelinquish(bv, designatedMasterIsLocal ? designatedMasterPeerKey : 0);
+              acknowledgeDurableRelinquish(bv, formerMasterExecs && designatedMasterIsLocal ? designatedMasterPeerKey : 0);
             }
           }
 
