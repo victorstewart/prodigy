@@ -2115,11 +2115,22 @@ int main()
                  "neuron_state_upload_restore_no_pidfd_fails_closed_without_signalling_or_acknowledging");
 
     noPidfdRestoreKillNeuron.replaceBrainWithoutClosing();
+    // The process is still alive and cannot be proven or signalled, so its
+    // terminal cleanup is still in progress. Control replacement rebinds that
+    // pending claim to the new generation for the existing cleanup only (the
+    // replacement Brain still sees the live process in inventory), while the
+    // terminal fence keeps the UUID from ever launching again.
+    const auto reboundGeneration =
+        noPidfdRestoreKillNeuron.pendingContainerLaunchGenerations.find(containerUUID);
     suite.expect(child > 0 && kill(child, 0) == 0 &&
                      noPidfdRestoreKillNeuron.killAcknowledgements == 0 &&
                      noPidfdRestoreKillNeuron.stateUploadRestoreOperationExistsForTest(containerUUID) &&
                      noPidfdRestoreKillNeuron.isContainerLaunchRetired(containerUUID) &&
-                     !noPidfdRestoreKillNeuron.pendingStateUploadRestoreForTest(containerUUID) &&
+                     noPidfdRestoreKillNeuron.isPendingContainerLaunch(containerUUID) &&
+                     reboundGeneration != noPidfdRestoreKillNeuron.pendingContainerLaunchGenerations.end() &&
+                     reboundGeneration->second == noPidfdRestoreKillNeuron.containerLaunchControlGeneration &&
+                     !noPidfdRestoreKillNeuron.pendingContainerLaunchIsCurrent(
+                         containerUUID, noPidfdRestoreKillNeuron.containerLaunchControlGeneration) &&
                      noPidfdRestoreKillNeuron.publishedContainers == 0,
                  "neuron_state_upload_restore_no_pidfd_remains_fenced_across_control_replacement");
 
