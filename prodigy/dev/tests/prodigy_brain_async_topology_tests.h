@@ -160,9 +160,11 @@ static void testAsyncTopologyCallers(TestSuite& suite)
                      brain.masterAuthorityRuntimeState.generation == generation &&
                      brain.masterAuthorityRuntimeState.machineSchemas.empty(),
                  "schema_backpressure_restores_uncommitted_mutation_without_persisting");
-    suite.expect(stream.wBuffer.empty() && Ring::socketIsClosing(&stream) &&
-                     brain.activeMotherships.contains(&stream) == false &&
-                     brain.closingMotherships.contains(&stream),
+    // The test Brain records the transport close instead of queueing it on
+    // the Ring; the reason and the single request are the close.
+    suite.expect(stream.wBuffer.empty() && brain.mothershipTransportCloseRequests == 1 &&
+                     stream.closeReason != nullptr &&
+                     strcmp(stream.closeReason, "machine-schema-persistence-backpressure") == 0,
                  "schema_backpressure_closes_without_terminal_response_for_mothership_retry");
 
     RingDispatcher::eraseMultiplexee(&stream);
