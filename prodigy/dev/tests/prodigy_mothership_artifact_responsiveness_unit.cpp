@@ -184,8 +184,28 @@ public:
   }
 };
 
+// Every production Brain owns an IaaS.  A deployment admitted through the
+// Mothership handler starts scheduling at once, and scheduling with no
+// matching machine asks the IaaS whether it can provision; this provider
+// cannot (the default durable-retry answer), so the deployment waits.
+class NoopBrainIaaS final : public BrainIaaS {
+public:
+
+  void boot(void) override {}
+  void spinMachines(CoroutineStack *, MachineLifetime, const MachineConfig&, uint32_t, bytell_hash_set<Machine *>&, String& error) override { error.clear(); }
+  void getMachines(CoroutineStack *, const String&, bytell_hash_set<Machine *>&, String&) override {}
+  void getBrains(CoroutineStack *, uint128_t, bool& selfIsBrain, bytell_hash_set<BrainView *>&, String&) override { selfIsBrain = false; }
+  void hardRebootMachine(CoroutineStack *, const String&, String& failure) override { failure.clear(); }
+  void reportHardwareFailure(uint128_t, const String&) override {}
+  void checkForSpotTerminations(CoroutineStack *, Vector<String>&) override {}
+  void destroyMachine(CoroutineStack *, const String&, String& failure) override { failure.clear(); }
+  uint32_t supportedMachineKindsMask() const override { return 0; }
+  bool bgpEnabledForEnvironment(void) const override { return false; }
+};
+
 class ArtifactTestBrain final : public Brain {
 public:
+  NoopBrainIaaS testIaaS = {};
   String testStoreRoot = {};
   String testBundleStagePath = {};
   uint32_t persistCalls = 0;
@@ -211,6 +231,11 @@ public:
 
   void pushSpinApplicationProgressToMothership(ApplicationDeployment *, const String&) override {}
   void spinApplicationFailed(ApplicationDeployment *, const String&) override {}
+
+  ArtifactTestBrain()
+  {
+    iaas = &testIaaS;
+  }
 };
 
 static Message *buildMothershipMessage(String& output, MothershipTopic topic, uint16_t applicationID, const String& serializedPlan, const String& blob)
