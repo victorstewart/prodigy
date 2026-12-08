@@ -12124,21 +12124,36 @@ private:
     return requestTopicRoundTrip(MothershipTopic::deleteMachineSchema, request, response, failure);
   }
 
-  void persistClusterRefreshFailure(MothershipProdigyCluster& cluster, const String& failure)
+  // A refresh observation persists only what it observed (refresh time and
+  // failure, and the topology it fetched) onto the current record, because
+  // its cluster was read before a Brain round trip: a whole-record write would
+  // revert anything another command persisted meanwhile.  Creation owns its
+  // whole record and persists it whole.
+  enum class ClusterPersistScope : uint8_t {
+    observation,
+    wholeRecord
+  };
+
+  void persistClusterRefreshFailure(MothershipProdigyCluster& cluster, const String& failure,
+                                    ClusterPersistScope scope = ClusterPersistScope::observation)
   {
     MothershipClusterRegistry clusterRegistry = openClusterRegistry();
-    persistClusterRefreshFailure(clusterRegistry, cluster, failure);
+    persistClusterRefreshFailure(clusterRegistry, cluster, failure, scope);
   }
 
   void persistClusterRefreshFailure(MothershipClusterRegistry& clusterRegistry,
                                     MothershipProdigyCluster& cluster,
-                                    const String& failure)
+                                    const String& failure,
+                                    ClusterPersistScope scope = ClusterPersistScope::observation)
   {
     cluster.lastRefreshMs = Time::now<TimeResolution::ms>();
     cluster.lastRefreshFailure = failure;
 
     String persistFailure;
-    if (clusterRegistry.upsertCluster(cluster, nullptr, &persistFailure) == false)
+    const bool persisted = scope == ClusterPersistScope::wholeRecord
+        ? clusterRegistry.upsertCluster(cluster, nullptr, &persistFailure)
+        : clusterRegistry.persistClusterObservation(cluster, false, nullptr, &persistFailure);
+    if (persisted == false)
     {
       basics_log("failed to persist cluster refresh failure for %s: %s\n", cluster.name.c_str(), persistFailure.c_str());
     }
@@ -12151,14 +12166,15 @@ private:
 
     String persistFailure;
     MothershipClusterRegistry clusterRegistry = openClusterRegistry();
-    if (clusterRegistry.upsertCluster(cluster, &cluster, &persistFailure) == false)
+    if (clusterRegistry.persistClusterObservation(cluster, observed != nullptr, &cluster, &persistFailure) == false)
     {
       basics_log("failed to persist cluster refresh success for %s: %s\n", cluster.name.c_str(), persistFailure.c_str());
       exit(EXIT_FAILURE);
     }
   }
 
-  void persistClusterTopology(MothershipProdigyCluster& cluster, const ClusterTopology& topology)
+  void persistClusterTopology(MothershipProdigyCluster& cluster, const ClusterTopology& topology,
+                              ClusterPersistScope scope = ClusterPersistScope::observation)
   {
     cluster.topology = topology;
     cluster.lastRefreshMs = Time::now<TimeResolution::ms>();
@@ -12166,7 +12182,9 @@ private:
 
     String persistFailure;
     MothershipClusterRegistry clusterRegistry = openClusterRegistry();
-    if (clusterRegistry.upsertCluster(cluster, &cluster, &persistFailure) == false)
+    if ((scope == ClusterPersistScope::wholeRecord
+             ? clusterRegistry.upsertCluster(cluster, &cluster, &persistFailure)
+             : clusterRegistry.persistClusterObservation(cluster, true, &cluster, &persistFailure)) == false)
     {
       basics_log("failed to persist cluster topology for %s: %s\n", cluster.name.c_str(), persistFailure.c_str());
       exit(EXIT_FAILURE);
@@ -29746,7 +29764,7 @@ LOCAL_RUNTIME
     MothershipClusterCreateTimingSummary timingSummary = {};
     if (mothershipStandUpCluster(stored, credentialPtr, hooks, &timingSummary, &failure, dnsCredentialPtr) == false)
     {
-      persistClusterRefreshFailure(stored, failure);
+      persistClusterRefreshFailure(stored, failure, ClusterPersistScope::wholeRecord);
 #if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
       printCreateClusterTimingSummary(timingSummary);
 #endif
@@ -29754,7 +29772,7 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    persistClusterTopology(stored, stored.topology);
+    persistClusterTopology(stored, stored.topology, ClusterPersistScope::wholeRecord);
 #if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
     printCreateClusterTimingSummary(timingSummary);
 #endif
@@ -29848,11 +29866,11 @@ LOCAL_RUNTIME
       MothershipClusterCreateTimingSummary timing;
       const auto *dns = cluster.dnsProvider == MothershipClusterProvider::unknown ? nullptr : &dnsCredential;
       if (!mothershipStandUpCluster(cluster, nullptr, hooks, &timing, &failure, dns)) {
-        persistClusterRefreshFailure(cluster, failure);
+        persistClusterRefreshFailure(cluster, failure, ClusterPersistScope::wholeRecord);
         basics_log("resumeClusterCreation success=0 failure=%s\n", failure.c_str());
         exit(EXIT_FAILURE);
       }
-      persistClusterTopology(cluster, cluster.topology);
+      persistClusterTopology(cluster, cluster.topology, ClusterPersistScope::wholeRecord);
       basics_log("resumeClusterCreation success=1 deploymentMode=test\n");
       printManagedCluster(cluster);
       return;
@@ -29878,8 +29896,8 @@ LOCAL_RUNTIME
     MothershipClusterCreateTimingSummary timing = {};
     const auto *dns = cluster.dnsProvider == MothershipClusterProvider::unknown ? nullptr : &dnsCredential;
     if (!mothershipStandUpCluster(cluster, &credential, hooks, &timing, &failure, dns, true))
-    { persistClusterRefreshFailure(cluster, failure); basics_log("resumeClusterCreation success=0 failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
-    persistClusterTopology(cluster, cluster.topology);
+    { persistClusterRefreshFailure(cluster, failure, ClusterPersistScope::wholeRecord); basics_log("resumeClusterCreation success=0 failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
+    persistClusterTopology(cluster, cluster.topology, ClusterPersistScope::wholeRecord);
     basics_log("resumeClusterCreation success=1\n"); printManagedCluster(cluster);
   }
 
