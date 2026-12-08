@@ -37526,7 +37526,11 @@ static void testBrainIgnitionRequiresNeuronControlBeforeHealthy(TestSuite& suite
 
   machine.neuron.connected = true;
   suite.expect(brain.machineReadyForHealthyState(&machine), "brain_ignition_fixture_becomes_ready_after_neuron_control");
+  // Ignition is one-shot (0956fdb2). Control that arrives later is promoted by
+  // the registration and hardware arrival paths, which share this owner.
   brain.dispatchTimeout(&ignition);
+  suite.expect(brain.ignited && machine.state != MachineState::healthy, "brain_ignition_repeat_deadline_is_one_shot");
+  brain.promoteMachineToHealthyIfReady(&machine);
   suite.expect(machine.state == MachineState::healthy, "brain_ignition_marks_machine_healthy_after_neuron_control");
 
   brain.neurons.erase(&machine.neuron);
