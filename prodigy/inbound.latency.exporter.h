@@ -59,6 +59,11 @@ public:
     metrics.observe(queueWaitNs, handlerNs);
   }
 
+  void observeQueueWait(uint64_t queueWaitNs)
+  {
+    metrics.observeQueueWait(queueWaitNs);
+  }
+
   template <typename PublishFn>
   void flushIfDue(PublishFn&& publish)
   {

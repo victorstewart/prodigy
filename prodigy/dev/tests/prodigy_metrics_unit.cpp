@@ -1,5 +1,6 @@
 #include <prodigy/brain/metrics.h>
 #include <prodigy/persistent.state.h>
+#include <prodigy/overload.metrics.h>
 #include <services/debug.h>
 
 #include <algorithm>
@@ -441,6 +442,74 @@ int main(void)
     Vector<float> containerBRecent;
     restored.collectValues(deploymentID, &containerB, metricKey, 10'000, 2'000, false, containerBRecent);
     suite.expect(containerBRecent.size() == 0, "import_samples_preserves_container_timestamps");
+  }
+
+  {
+    // observeQueueWait records only the queue-wait histogram: no zero-duration
+    // handler sample may be invented alongside it.
+    ProdigyOverloadMetrics overload;
+    Vector<ProdigyOverloadMetrics::MetricPoint> points;
+    overload.flush(points);
+    suite.expect(points.size() == 0, "overload_empty_flush_emits_nothing");
+
+    overload.observeQueueWait(12'000'000); // 12 ms -> 12000 us -> bucket 14
+    overload.observeQueueWait(1);          // 1 ns -> 1 us -> bucket 1
+    overload.flush(points);
+    suite.expect(points.size() == 64, "overload_queue_wait_flush_emits_both_dimensions");
+
+    uint64_t queueWaitTotal = 0;
+    uint64_t handlerTotal = 0;
+    bool queueWaitBucketsMatch = true;
+    for (uint32_t index = 0; index < 32; index++)
+    {
+      String queueName;
+      queueName.assign("runtime.ingress.queue_wait_us.fine.bucket.");
+      std::string indexText = std::to_string(index);
+      queueName.append(indexText.data(), indexText.size());
+      String handlerName;
+      handlerName.assign("runtime.ingress.handler_us.fine.bucket.");
+      handlerName.append(indexText.data(), indexText.size());
+      const uint64_t queueKey = ProdigyMetrics::metricKeyForName(queueName);
+      const uint64_t handlerKey = ProdigyMetrics::metricKeyForName(handlerName);
+      for (const auto& point : points)
+      {
+        if (point.key == queueKey)
+        {
+          queueWaitTotal += point.value;
+          uint64_t expected = (index == 14 || index == 1) ? 1 : 0;
+          if (point.value != expected)
+          {
+            queueWaitBucketsMatch = false;
+          }
+        }
+        else if (point.key == handlerKey)
+        {
+          handlerTotal += point.value;
+        }
+      }
+    }
+    suite.expect(queueWaitTotal == 2 && queueWaitBucketsMatch, "overload_observe_queue_wait_fills_only_queue_wait_buckets");
+    suite.expect(handlerTotal == 0, "overload_observe_queue_wait_leaves_handler_buckets_empty");
+
+    overload.observe(3'000, 5'000);
+    overload.flush(points);
+    uint64_t handlerAfterObserve = 0;
+    for (uint32_t index = 0; index < 32; index++)
+    {
+      String handlerName;
+      handlerName.assign("runtime.ingress.handler_us.fine.bucket.");
+      std::string indexText = std::to_string(index);
+      handlerName.append(indexText.data(), indexText.size());
+      const uint64_t handlerKey = ProdigyMetrics::metricKeyForName(handlerName);
+      for (const auto& point : points)
+      {
+        if (point.key == handlerKey)
+        {
+          handlerAfterObserve += point.value;
+        }
+      }
+    }
+    suite.expect(handlerAfterObserve == 1, "overload_observe_still_records_handler_sample");
   }
 
   if (suite.failed != 0)

@@ -108,6 +108,13 @@ public:
     addObservation(handler, nsToUsCeil(handlerNs));
   }
 
+  // Records wait that no handler sample covers, such as event-loop lateness
+  // before any stream can stamp ready work. Touches only queue_wait.
+  void observeQueueWait(uint64_t queueWaitNs)
+  {
+    addObservation(queueWait, nsToUsCeil(queueWaitNs));
+  }
+
   void flush(Vector<MetricPoint>& out)
   {
     out.clear();
