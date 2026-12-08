@@ -1883,6 +1883,12 @@ if (PROJECT_ENABLE_TESTS)
    )
 
    add_test(
+      NAME prodigy_dev_test_cluster_create_failure_cleanup
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_test_cluster_create_failure_cleanup.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership
+   )
+   set_tests_properties(prodigy_dev_test_cluster_create_failure_cleanup PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900 RUN_SERIAL TRUE)
+
+   add_test(
       NAME prodigy_dev_pingpong_deploy_smoke
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_pingpong_deploy_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${PRODIGY_PINGPONG_CONTAINER_ARTIFACT}
    )

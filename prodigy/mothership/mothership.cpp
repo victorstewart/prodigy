@@ -6887,6 +6887,10 @@ static bool mothershipWaitForVirtualDatacenterReady(const MothershipProdigyClust
   mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, mothershipVirtualDatacenterReadyFilename, readyPath);
   mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, mothershipVirtualDatacenterPIDFilename, pidPath);
   mothershipResolveVirtualDatacenterLogPath(cluster, logPath);
+  String providerFailurePath = {};
+  String providerCleanupPath = {};
+  mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, mothershipVirtualDatacenterFailureFilename, providerFailurePath);
+  mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, mothershipVirtualDatacenterCleanupFilename, providerCleanupPath);
   int64_t deadline = Time::now<TimeResolution::ms>() + timeoutMs;
 
   while (Time::now<TimeResolution::ms>() < deadline)
@@ -6898,6 +6902,16 @@ static bool mothershipWaitForVirtualDatacenterReady(const MothershipProdigyClust
         failure->clear();
       }
       return true;
+    }
+    // The provider records its failure, then its cleanup receipt as it exits.
+    // Launch clears both before --serve starts, so they belong to this start.
+    if (::access(providerFailurePath.c_str(), R_OK) == 0 && ::access(providerCleanupPath.c_str(), R_OK) == 0)
+    {
+      if (failure)
+      {
+        failure->snprintf<"virtual datacenter provider failed before ready workspaceRoot={} logPath={}"_ctv>(cluster.test.workspaceRoot, logPath);
+      }
+      return false;
     }
     ::usleep(100'000);
   }
@@ -6947,57 +6961,27 @@ static bool mothershipWaitForVirtualDatacenterRuntimeReceipt(
   return false;
 }
 
-static bool mothershipSnapshotLocalTestClusterFailureWorkspace(const MothershipProdigyCluster& cluster, String& snapshotPath, String *failure = nullptr)
+// A failed start returns the provider's evidence to the caller, whose harness
+// keeps it under its own .run/ evidence. Mothership never preserves a copy of
+// the workspace under /var/lib/prodigy-test-clusters: it removes the workspace.
+static void mothershipAppendVirtualDatacenterFailureEvidence(const MothershipProdigyCluster& cluster, String& failure)
 {
-  snapshotPath.clear();
-
-  if (cluster.test.workspaceRoot.size() == 0 || !mothershipRequireOwnedTestClusterWorkspace(cluster, failure))
+  if (cluster.test.workspaceRoot.size() == 0)
   {
-    return false;
+    return;
   }
-
-  snapshotPath.assign(cluster.test.workspaceRoot);
-  snapshotPath.append(".create-failure"_ctv);
-
-  String command = {};
-  command.assign("set -euo pipefail; "_ctv);
-  command.append("rm -rf "_ctv);
-  prodigyAppendShellSingleQuoted(command, snapshotPath);
-  command.append("; if [ -d "_ctv);
-  prodigyAppendShellSingleQuoted(command, cluster.test.workspaceRoot);
-  command.append(" ]; then mkdir -p "_ctv);
-  prodigyAppendShellSingleQuoted(command, snapshotPath);
-  command.append("; cp -a "_ctv);
-  prodigyAppendShellSingleQuoted(command, cluster.test.workspaceRoot);
-  command.append("/. "_ctv);
-  prodigyAppendShellSingleQuoted(command, snapshotPath);
-  command.append("/; fi"_ctv);
-
-  String commandFailure = {};
-  if (prodigyRunLocalShellCommand(command, &commandFailure) == false)
+  constexpr uint64_t evidenceBytes = 16 * 1024;
+  for (const char *name : {mothershipVirtualDatacenterFailureFilename, mothershipVirtualDatacenterLogFilename})
   {
-    if (failure)
+    String path = {};
+    mothershipVirtualDatacenterPath(cluster.test.workspaceRoot, name, path);
+    String tail = {};
+    if (mothershipVirtualDatacenterAppendFileTail(path, evidenceBytes, tail) && tail.size() > 0)
     {
-      failure->snprintf<"failed to snapshot local test cluster workspace {} -> {}: {}"_ctv>(
-          cluster.test.workspaceRoot,
-          snapshotPath,
-          commandFailure);
+      failure.snprintf_add<"\n--- {} (last {itoa} bytes) ---\n"_ctv>(String(name), tail.size());
+      failure.append(tail);
     }
-    snapshotPath.clear();
-    return false;
   }
-
-  if (::access(snapshotPath.c_str(), R_OK | X_OK) != 0)
-  {
-    snapshotPath.clear();
-    return false;
-  }
-
-  if (failure)
-  {
-    failure->clear();
-  }
-  return true;
 }
 
 static bool mothershipWritePrivateBootstrapTemporary(
@@ -11227,21 +11211,22 @@ private:
 
     if (mothershipWaitForVirtualDatacenterReady(cluster, &failure) == false)
     {
-      String snapshotPath = {};
-      String snapshotFailure = {};
-      if (mothershipSnapshotLocalTestClusterFailureWorkspace(cluster, snapshotPath, &snapshotFailure))
-      {
-        failure.append(" preservedWorkspace="_ctv);
-        failure.append(snapshotPath);
-      }
-      else if (snapshotFailure.size() > 0)
-      {
-        failure.append(" snapshotFailure="_ctv);
-        failure.append(snapshotFailure);
-      }
+      mothershipAppendVirtualDatacenterFailureEvidence(cluster, failure);
 
+      // A provider holds the workspace lock until its own cleanup exits, and
+      // stop takes that lock without waiting, so retry until stop owns it.
       String cleanupFailure = {};
-      (void)stopVirtualDatacenter(cluster, cleanupFailure);
+      bool stopped = false;
+      for (uint32_t attempt = 0; attempt < 100 && stopped == false; ++attempt)
+      {
+        if (attempt > 0) ::usleep(100'000);
+        stopped = stopVirtualDatacenter(cluster, cleanupFailure);
+      }
+      if (stopped == false)
+      {
+        failure.append("\ncleanupFailure="_ctv);
+        failure.append(cleanupFailure);
+      }
       return false;
     }
 

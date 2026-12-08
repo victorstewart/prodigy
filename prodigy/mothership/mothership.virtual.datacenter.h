@@ -23,6 +23,41 @@ constexpr static const char *mothershipVirtualDatacenterProvisionedFilename = "v
 constexpr static const char *mothershipVirtualDatacenterMembersProvisionedFilename = "virtual-datacenter.members-provisioned";
 constexpr static const char *mothershipVirtualDatacenterSeedRuntimeFilename = "virtual-datacenter.seed-runtime";
 constexpr static const char *mothershipVirtualDatacenterRuntimeFilename = "virtual-datacenter.runtime";
+constexpr static const char *mothershipVirtualDatacenterFailureFilename = "virtual-datacenter.failure";
+constexpr static const char *mothershipVirtualDatacenterCleanupFilename = "virtual-datacenter.cleanup";
+constexpr static const char *mothershipVirtualDatacenterLogFilename = "virtual-datacenter.log";
+
+// Appends at most maxBytes from the end of path. Used to return a failed
+// provider's evidence to the caller before Mothership removes the workspace.
+static inline bool mothershipVirtualDatacenterAppendFileTail(const String& path, uint64_t maxBytes, String& out)
+{
+  String ownedPath = path;
+  int fd = ::open(ownedPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return false;
+  struct stat status = {};
+  if (::fstat(fd, &status) != 0 || !S_ISREG(status.st_mode))
+  {
+    ::close(fd);
+    return false;
+  }
+  const uint64_t size = uint64_t(status.st_size);
+  const uint64_t length = size < maxBytes ? size : maxBytes;
+  uint64_t offset = size - length;
+  char buffer[4096];
+  uint64_t remaining = length;
+  while (remaining > 0)
+  {
+    const size_t chunk = remaining < sizeof(buffer) ? size_t(remaining) : sizeof(buffer);
+    const ssize_t got = ::pread(fd, buffer, chunk, off_t(offset));
+    if (got < 0 && errno == EINTR) continue;
+    if (got <= 0) break;
+    out.append(reinterpret_cast<const uint8_t *>(buffer), uint64_t(got));
+    offset += uint64_t(got);
+    remaining -= uint64_t(got);
+  }
+  ::close(fd);
+  return true;
+}
 
 // Runtime identities are the decimal PID of a live VDC supervisor.
 static inline bool mothershipVirtualDatacenterRuntimeIdentityValid(const String& value)
