@@ -9643,29 +9643,49 @@ public:
     return true;
   }
 
-  ContainerView *statefulReseedTarget(const ProdigyStatefulStoreReseed& report)
+  ContainerView *statefulReseedTarget(const ProdigyStatefulStoreReseed& report, const char **failure = nullptr)
   {
-    if (!weAreMaster || !masterAuthorityEpoch || report.targetClusterUUID != brainConfig.clusterUUID) return nullptr;
+    const char *reason = nullptr;
+    ContainerView *target = nullptr;
     auto owner = deployments.find(report.targetDeploymentID);
     auto view = containers.find(report.targetContainerUUID);
-    if (owner == deployments.end() || !owner->second || view == containers.end() || !view->second) return nullptr;
-    auto *deployment = owner->second;
-    auto *target = view->second;
-    if (!target->machine || !machines.contains(target->machine) || !neuronControlStreamActive(target->machine) ||
-        !target->isStateful || !deployment->plan.isStateful ||
-        target->deploymentID != report.targetDeploymentID || target->shardGroup != report.shardGroup ||
-        deployment->nShardGroups != report.nShardGroups || deployment->plan.config.applicationID != report.applicationID ||
-        std::find(deployment->containers.begin(), deployment->containers.end(), target) == deployment->containers.end())
-      return nullptr;
+    if (!weAreMaster || !masterAuthorityEpoch) reason = "not-master";
+    else if (report.targetClusterUUID != brainConfig.clusterUUID) reason = "cluster-mismatch";
+    else if (owner == deployments.end() || !owner->second) reason = "unknown-deployment";
+    else if (view == containers.end() || !view->second) reason = "unknown-container";
+    else
+    {
+      auto *deployment = owner->second;
+      target = view->second;
+      if (!target->machine || !machines.contains(target->machine)) reason = "container-has-no-machine";
+      else if (!neuronControlStreamActive(target->machine)) reason = "neuron-stream-inactive";
+      else if (!target->isStateful || !deployment->plan.isStateful) reason = "not-stateful";
+      else if (target->deploymentID != report.targetDeploymentID || target->shardGroup != report.shardGroup ||
+               deployment->nShardGroups != report.nShardGroups || deployment->plan.config.applicationID != report.applicationID)
+        reason = "shard-identity-mismatch";
+      else if (std::find(deployment->containers.begin(), deployment->containers.end(), target) == deployment->containers.end())
+        reason = "not-a-deployment-member";
+      if (reason) target = nullptr;
+    }
+    if (failure) *failure = reason;
     return target;
+  }
+
+  // Why a resolved stale target holds no current authenticated quarantine.
+  // nullptr means the quarantine is current.
+  const char *statefulReseedQuarantineFailure(const ContainerView *target) const
+  {
+    if (!target || !target->machine) return "no-target";
+    if (target->statefulReseedControlGeneration == 0) return "no-quarantine-received";
+    if (target->statefulReseedControlGeneration != target->machine->neuron.ioGeneration) return "neuron-stream-replaced";
+    if (target->statefulReseedAuthorityEpoch != masterAuthorityEpoch) return "master-authority-changed";
+    if (target->statefulReseedCrashCount != target->nCrashes) return "member-restarted-after-quarantine";
+    return nullptr;
   }
 
   bool statefulReseedRequired(const ContainerView *target) const
   {
-    return target && target->machine && target->statefulReseedControlGeneration != 0 &&
-        target->statefulReseedControlGeneration == target->machine->neuron.ioGeneration &&
-        target->statefulReseedAuthorityEpoch == masterAuthorityEpoch &&
-        target->statefulReseedCrashCount == target->nCrashes;
+    return statefulReseedQuarantineFailure(target) == nullptr;
   }
 
   bool statefulReseedPredecessorExcluded(const ContainerView *container) const override
@@ -51439,12 +51459,39 @@ public:
           String encoded; Message::extractToStringView(args, encoded);
           ProdigyStatefulStoreReseed report;
           if (args != message->terminal() || !BitseryEngine::deserializeSafe(encoded, report) || report.response ||
-              !prodigyStatefulStoreReseedValid(report)) break;
-          auto *target = statefulReseedTarget(report);
+              !prodigyStatefulStoreReseedValid(report))
+          {
+            std::fprintf(stderr, "brain statefulStoreReseed mothership query dropped reason=invalid-request\n");
+            std::fflush(stderr);
+            break;
+          }
+          const char *targetFailure = nullptr;
+          auto *target = statefulReseedTarget(report, &targetFailure);
           if (report.stagesMember()) stageStatefulReseedMember(report, target);
           else if (report.retiresMember()) report.completed = completeVerifiedStatefulReseedRetirement(report);
           else if (report.checksBootstrap()) report.staged = statefulReseedReplacementStaged(target, report);
-          else report.required = statefulReseedRequired(target);
+          else
+          {
+            const char *quarantineFailure = target ? statefulReseedQuarantineFailure(target) : targetFailure;
+            report.required = quarantineFailure == nullptr;
+            if (quarantineFailure)
+            {
+              // Mothership sees only required=false. Name the exact gate.
+              String uuidText;
+              uuidText.assignItoh(report.targetContainerUUID);
+              std::fprintf(stderr,
+                  "brain statefulStoreReseed quarantine absent container=%s deploymentID=%llu shardGroup=%u/%u reason=%s "
+                  "recordedGeneration=%llu neuronGeneration=%llu recordedEpoch=%llu authorityEpoch=%llu recordedCrashes=%u crashes=%u\n",
+                  uuidText.c_str(), (unsigned long long)report.targetDeploymentID,
+                  unsigned(report.shardGroup), unsigned(report.nShardGroups), quarantineFailure,
+                  (unsigned long long)(target ? target->statefulReseedControlGeneration : 0),
+                  (unsigned long long)(target && target->machine ? target->machine->neuron.ioGeneration : 0),
+                  (unsigned long long)(target ? target->statefulReseedAuthorityEpoch : 0),
+                  (unsigned long long)masterAuthorityEpoch,
+                  unsigned(target ? target->statefulReseedCrashCount : 0), unsigned(target ? target->nCrashes : 0));
+              std::fflush(stderr);
+            }
+          }
           report.response = true;
           encoded.clear();
           if (BitseryEngine::serialize(encoded, report))
@@ -55470,14 +55517,50 @@ public:
         {
           String encoded; Message::extractToStringView(args, encoded);
           ProdigyStatefulStoreReseed report;
-          if (args != terminal || !neuron || !neuron->machine || &neuron->machine->neuron != neuron ||
-              !BitseryEngine::deserializeSafe(encoded, report) || !prodigyStatefulStoreReseedValid(report) ||
-              !report.response || !report.required) break;
-          auto *target = statefulReseedTarget(report);
-          if (!target || target->machine != neuron->machine) break;
+          const char *failure = nullptr;
+          ContainerView *target = nullptr;
+          if (args != terminal || !neuron || !neuron->machine || &neuron->machine->neuron != neuron)
+            failure = "unbound-neuron-stream";
+          else if (!BitseryEngine::deserializeSafe(encoded, report) || !prodigyStatefulStoreReseedValid(report) ||
+                   !report.response || !report.required)
+            failure = "invalid-report";
+          else
+          {
+            target = statefulReseedTarget(report, &failure);
+            if (target && target->machine != neuron->machine)
+            {
+              target = nullptr;
+              failure = "reported-by-another-machine";
+            }
+          }
+          String uuidText;
+          uuidText.assignItoh(report.targetContainerUUID);
+          if (!target)
+          {
+            std::fprintf(stderr,
+                "brain statefulStoreReseed quarantine dropped container=%s deploymentID=%llu shardGroup=%u/%u reason=%s\n",
+                uuidText.c_str(), (unsigned long long)report.targetDeploymentID,
+                unsigned(report.shardGroup), unsigned(report.nShardGroups), failure ? failure : "unknown");
+            std::fflush(stderr);
+            break;
+          }
+          // The quarantine binds this exact authenticated Neuron stream,
+          // master authority, and member incarnation. Any of them changing
+          // requires the member to report again.
+          const bool refreshed = statefulReseedRequired(target);
           target->statefulReseedControlGeneration = neuron->ioGeneration;
           target->statefulReseedAuthorityEpoch = masterAuthorityEpoch;
           target->statefulReseedCrashCount = target->nCrashes;
+          if (!refreshed)
+          {
+            std::fprintf(stderr,
+                "brain statefulStoreReseed quarantine recorded container=%s deploymentID=%llu shardGroup=%u/%u "
+                "neuronGeneration=%llu authorityEpoch=%llu crashes=%u\n",
+                uuidText.c_str(), (unsigned long long)report.targetDeploymentID,
+                unsigned(report.shardGroup), unsigned(report.nShardGroups),
+                (unsigned long long)neuron->ioGeneration, (unsigned long long)masterAuthorityEpoch, unsigned(target->nCrashes));
+            std::fflush(stderr);
+          }
           break;
         }
       case NeuronTopic::containerFailed:

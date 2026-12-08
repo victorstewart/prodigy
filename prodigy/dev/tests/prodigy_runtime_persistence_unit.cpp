@@ -1,6 +1,7 @@
 #define PRODIGY_RUNTIME_PERSISTENCE_UNIT
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <system_error>
@@ -2667,6 +2668,111 @@ static void testDurableMaterializedRecoveryHistoricalCull(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// A Cold member that detects an authenticated replication-history gap
+// quarantines itself and asks for a reseed. Neuron relays that report to the
+// master only over the current AEGIS-authenticated control stream, stamped
+// with its enrolled cluster. A cluster on any other internal transport has no
+// credential: Neuron must drop (and name) the report rather than relay it.
+static void testNeuronStatefulReseedRelayRequiresAuthenticatedAEGISMaster(TestSuite& suite)
+{
+  constexpr uint128_t neuronUUID = uint128_t(0x7181);
+  constexpr uint128_t brainUUID = uint128_t(0x7182);
+  PersistenceRing ring = {};
+  ProjectionReceiptTestNeuron neuron = {};
+  NeuronBrainControlStream stream = {};
+  ProdigyTransportTLSStream remote = {};
+  const ProdigyTransportCredentialBootstrap credentials = projectionCredentialBootstrap(neuronUUID, brainUUID, 10);
+  reserveProjectionTransport(stream);
+  reserveProjectionTransport(remote);
+  const bool authenticated = beginProjectionBrainControlTransport(neuron, stream, remote, credentials);
+  suite.expect(authenticated, "neuron_reseed_relay_uses_authenticated_aegis_control_stream");
+  if (!authenticated) return;
+  stream.connected = true;
+  stream.tlsPeerVerified = true;
+  stream.tlsPeerUUID = brainUUID;
+  stream.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  stream.isFixedFile = false;
+  // The assertion is the exact relayed frame; suppress send submission.
+  stream.pendingSend = true;
+  neuron.brain = &stream;
+
+  Container container = {};
+  container.plan.uuid = uint128_t(0x7183);
+  container.plan.config.applicationID = 4;
+  container.plan.config.versionID = 1;
+  container.plan.isStateful = true;
+  container.plan.shardGroup = 0;
+  container.plan.nShardGroups = 1;
+
+  // Exactly what the quarantined member publishes through its hub.
+  ProdigyStatefulStoreReseed member = {};
+  member.response = member.required = true;
+  member.targetContainerUUID = container.plan.uuid;
+  member.targetDeploymentID = container.plan.config.deploymentID();
+  member.applicationID = container.plan.config.applicationID;
+  member.storeKind = DeploymentIdentityStoreKind::kv;
+  member.shardGroup = 0;
+  member.nShardGroups = 1;
+  suite.expect(prodigyStatefulStoreReseedValid(member, true), "neuron_reseed_member_report_is_a_valid_local_report");
+  String memberBytes = {}, containerFrame = {};
+  BitseryEngine::serialize(memberBytes, member);
+  Message::construct(containerFrame, ContainerTopic::statefulStoreReseed, memberBytes);
+  Message *published = reinterpret_cast<Message *>(containerFrame.data());
+  suite.expect(ProdigyIngressValidation::validateContainerPayloadForNeuron(published->topic, published->args, published->terminal()),
+               "neuron_reseed_member_frame_passes_container_ingress");
+
+  auto relayedReport = [&](ProdigyStatefulStoreReseed& relayed) {
+    if (stream.wBuffer.size() < sizeof(Message)) return false;
+    auto *message = reinterpret_cast<Message *>(stream.wBuffer.data());
+    if (message->topic != uint16_t(NeuronTopic::statefulStoreReseed) ||
+        !ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal())) return false;
+    uint8_t *args = message->args;
+    String bytes = {};
+    Message::extractToStringView(args, bytes);
+    return args == message->terminal() && BitseryEngine::deserializeSafe(bytes, relayed);
+  };
+
+  neuron.containerHandler(&container, published);
+  ProdigyStatefulStoreReseed relayed = {};
+  auto expected = member;
+  expected.targetClusterUUID = credentials.self.clusterUUID;
+  suite.expect(relayedReport(relayed) && relayed == expected && relayed.targetClusterUUID != 0 &&
+               prodigyStatefulStoreReseedValid(relayed),
+               "neuron_reseed_relays_member_quarantine_with_enrolled_cluster");
+
+  stream.wBuffer.clear();
+  auto otherShard = member;
+  otherShard.shardGroup = 1; otherShard.nShardGroups = 2;
+  String otherBytes = {};
+  BitseryEngine::serialize(otherBytes, otherShard);
+  const char *reason = neuron.relayStatefulStoreReseed(&container, otherBytes, true);
+  suite.expect(reason != nullptr && std::strcmp(reason, "report-does-not-match-container") == 0 && stream.wBuffer.size() == 0,
+               "neuron_reseed_drops_report_for_another_shard");
+
+  stream.tlsPeerUUID = brainUUID + 1;
+  reason = neuron.relayStatefulStoreReseed(&container, memberBytes, true);
+  suite.expect(reason != nullptr && std::strcmp(reason, "master-peer-not-authorized") == 0 && stream.wBuffer.size() == 0,
+               "neuron_reseed_drops_report_for_unenrolled_master");
+  stream.tlsPeerUUID = brainUUID;
+
+  // A TLS-profile cluster carries no transport credential: the relay has no
+  // authentication to offer and the master's quarantine stays absent.
+  neuron.controlTransportCredentials = {};
+  neuron.containerHandler(&container, published);
+  reason = neuron.relayStatefulStoreReseed(&container, memberBytes, true);
+  suite.expect(reason != nullptr && std::strcmp(reason, "control-transport-not-aegis") == 0 && stream.wBuffer.size() == 0,
+               "neuron_reseed_fails_closed_without_aegis_control_transport");
+
+  neuron.controlTransportCredentials = credentials;
+  suite.expect(neuron.relayStatefulStoreReseed(&container, memberBytes, true) == nullptr &&
+               relayedReport(relayed) && relayed == expected,
+               "neuron_reseed_republish_relays_again_once_authenticated");
+
+  neuron.brain = nullptr;
+  ::close(stream.fd);
+  stream.fd = -1;
+}
+
 static void testNeuronTransportCredentialPeerProjectionDurabilityAndStreamFence(TestSuite& suite)
 {
   constexpr uint128_t neuronUUID = uint128_t(0x7105);
@@ -3061,6 +3167,7 @@ int main(void)
   testBootPersistenceAdmissionRejectionHasNoReceipt(suite);
   testDurableMaterializedRecoveryHistoricalCull(suite);
   testNeuronTransportCredentialPeerProjectionDurabilityAndStreamFence(suite);
+  testNeuronStatefulReseedRelayRequiresAuthenticatedAEGISMaster(suite);
   testNeuronTransportCredentialLifecycleProjectionDurabilityAndCandidateFence(suite);
   testPersistentMachineFragmentRegistry(suite);
   testBundleExecPersistsResetRuntimeCoordinator(suite);

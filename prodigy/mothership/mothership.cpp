@@ -21542,8 +21542,12 @@ LOCAL_RUNTIME
       auto registry = openClusterRegistry();
       MothershipStatefulReseedRecord existing;
       if (!registry.getClusterByIdentity(targetID, target, &failure) ||
-          !registry.getClusterByIdentity(sourceID, source, &failure) ||
-          !registry.loadStatefulReseed(intent.stale.targetContainerUUID, existing, resumed, &failure)) return false;
+          !registry.getClusterByIdentity(sourceID, source, &failure)) return false;
+      if (!mothershipStatefulReseedControlTransportSupported(target.internalTransportProfile)) {
+        failure.assign(mothershipStatefulReseedControlTransportFailure);
+        return false;
+      }
+      if (!registry.loadStatefulReseed(intent.stale.targetContainerUUID, existing, resumed, &failure)) return false;
       resumed = resumed && existing.intent == intent;
       if (resumed) record = std::move(existing);
       if (!resumed) {
@@ -21868,6 +21872,10 @@ LOCAL_RUNTIME
     {
       auto registry = openClusterRegistry();
       if (!registry.getClusterByIdentity(targetID, target, &failure)) return false;
+      if (!mothershipStatefulReseedControlTransportSupported(target.internalTransportProfile)) {
+        failure.assign(mothershipStatefulReseedControlTransportFailure);
+        return false;
+      }
       MothershipStatefulReseedStageRecord stored; bool found = false;
       if (!registry.loadStatefulReseedStage(intent.stale.targetContainerUUID, stored, found, &failure)) return false;
       if (found && stored.replacementContainerUUID != 0) {

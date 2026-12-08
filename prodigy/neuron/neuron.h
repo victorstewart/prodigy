@@ -4717,6 +4717,63 @@ public:
         transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID);
   }
 
+  // A quarantined local member reports that it needs a reseed. Neuron relays
+  // the report only over the current AEGIS-authenticated master stream and
+  // stamps its own enrolled cluster. Returns nullptr once the report is queued
+  // to the master, otherwise the reason it was dropped. Every drop is logged:
+  // Mothership only ever sees the master's "no authenticated quarantine".
+  const char *relayStatefulStoreReseed(Container *container, const String& encoded, bool framed)
+  {
+    ProdigyStatefulStoreReseed report;
+    NeuronBrainControlStream *stream = brain;
+    const char *reason = nullptr;
+    if (!container) reason = "no-container";
+    else if (!framed || !BitseryEngine::deserializeSafe(encoded, report) ||
+             !prodigyStatefulStoreReseedValid(report, true)) reason = "invalid-report";
+    else if (report.targetContainerUUID != container->plan.uuid ||
+             report.targetDeploymentID != container->plan.config.deploymentID() ||
+             report.applicationID != container->plan.config.applicationID ||
+             report.shardGroup != container->plan.shardGroup || report.nShardGroups != container->plan.nShardGroups)
+      reason = "report-does-not-match-container";
+    else if (!stream) reason = "no-master-stream";
+    // The relay is authenticated only by the AEGIS transport credential. A
+    // cluster on any other internal transport has none and must fail closed.
+    else if (!controlTransportCredentials.enabled) reason = "control-transport-not-aegis";
+    else if (!controlPeerCurrentlyAuthorized(stream->tlsPeerUUID)) reason = "master-peer-not-authorized";
+    else if (!transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID))
+      reason = "master-stream-not-authenticated";
+    else
+    {
+      report.targetClusterUUID = controlTransportCredentials.self.clusterUUID;
+      String forwarded;
+      if (!prodigyStatefulStoreReseedValid(report) || !BitseryEngine::serialize(forwarded, report))
+        reason = "no-enrolled-cluster";
+      else
+      {
+        Message::construct(stream->wBuffer, NeuronTopic::statefulStoreReseed, forwarded);
+        if (streamIsActive(stream)) Ring::queueSend(stream);
+      }
+    }
+    String uuidText;
+    uuidText.assignItoh(container ? container->plan.uuid : uint128_t(0));
+    // basics_log compiled out of release builds; keep this rare boundary in
+    // the production log.
+    if (reason)
+      std::fprintf(stderr, "neuron statefulStoreReseed dropped container=%s deploymentID=%llu shardGroup=%u/%u reason=%s "
+                 "brainStream=%d aegis=%d credentials=%d\n",
+                 uuidText.c_str(), (unsigned long long)report.targetDeploymentID,
+                 unsigned(report.shardGroup), unsigned(report.nShardGroups), reason,
+                 int(stream != nullptr), int(stream != nullptr && stream->transportAEGISEnabled()),
+                 int(controlTransportCredentials.enabled));
+    else
+      std::fprintf(stderr, "neuron statefulStoreReseed relayed container=%s deploymentID=%llu shardGroup=%u/%u generation=%llu\n",
+                 uuidText.c_str(), (unsigned long long)report.targetDeploymentID,
+                 unsigned(report.shardGroup), unsigned(report.nShardGroups),
+                 (unsigned long long)stream->ioGeneration);
+    std::fflush(stderr);
+    return reason;
+  }
+
   bool controlPeerAuthorizedByBootstrap(uint128_t peerUUID, const ProdigyTransportCredentialBootstrap& bootstrap) const
   {
     const bool hasBrain = brain != nullptr;
@@ -5968,20 +6025,7 @@ public:
       case ContainerTopic::statefulStoreReseed:
         {
           String encoded; Message::extractToStringView(args, encoded);
-          ProdigyStatefulStoreReseed report;
-          NeuronBrainControlStream *stream = brain;
-          if (args != terminal || !stream || !BitseryEngine::deserializeSafe(encoded, report) ||
-              !prodigyStatefulStoreReseedValid(report, true) || report.targetContainerUUID != container->plan.uuid ||
-              report.targetDeploymentID != container->plan.config.deploymentID() ||
-              report.applicationID != container->plan.config.applicationID ||
-              report.shardGroup != container->plan.shardGroup || report.nShardGroups != container->plan.nShardGroups ||
-              !controlPeerCurrentlyAuthorized(stream->tlsPeerUUID) ||
-              !transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID)) break;
-          report.targetClusterUUID = controlTransportCredentials.self.clusterUUID;
-          encoded.clear();
-          if (!prodigyStatefulStoreReseedValid(report) || !BitseryEngine::serialize(encoded, report)) break;
-          Message::construct(stream->wBuffer, NeuronTopic::statefulStoreReseed, encoded);
-          if (streamIsActive(stream)) Ring::queueSend(stream);
+          (void)relayStatefulStoreReseed(container, encoded, args == terminal);
           break;
         }
       case ContainerTopic::statefulStoreSourceCut:

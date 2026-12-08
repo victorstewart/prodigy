@@ -28585,6 +28585,136 @@ static void testBrainStatefulSourceCutHandler(TestSuite& suite)
   thisNeuron = previousNeuron; thisBrain = previousBrain;
 }
 
+// Operator reseed: Mothership restores a member's storage, the member's
+// process restarts, detects the authenticated history gap and republishes its
+// quarantine. The master records it from the member's own authenticated
+// Neuron stream; stageStatefulReseedReplacement then requires the exact
+// {response, required} echo of its stale intent.
+static void testBrainStatefulReseedQuarantineFollowsMemberRestart(TestSuite& suite)
+{
+  ScopedRing ring = {};
+  StreamingTestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  BrainBase *previousBrain = thisBrain; thisBrain = &brain;
+  NeuronBase *previousNeuron = thisNeuron;
+  Neuron self = {}; self.uuid = 0x8401; thisNeuron = &self;
+  brain.weAreMaster = true; brain.nBrains = 1; brain.brainConfig.clusterUUID = 0x8402;
+  brain.masterAuthorityEpoch = 9;
+
+  Rack rack = {}; rack.uuid = 62'041;
+  Machine machine = {};
+  machine.uuid = 0x8403; machine.state = MachineState::healthy; machine.rack = &rack;
+  machine.neuron.machine = &machine; machine.neuron.connected = true;
+  machine.neuron.isFixedFile = true; machine.neuron.fslot = 19; machine.neuron.ioGeneration = 7;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  Machine other = {};
+  other.uuid = 0x8405; other.neuron.machine = &other;
+
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(4, 1); deployment.plan.isStateful = true; deployment.nShardGroups = 1;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+  ContainerView container = {};
+  container.uuid = 0x8404; container.deploymentID = deployment.plan.config.deploymentID();
+  container.applicationID = 4; container.machine = &machine; container.state = ContainerState::healthy;
+  container.lifetime = ApplicationLifetime::base;
+  container.runtimeReady = true; container.isStateful = true; container.shardGroup = 0;
+  deployment.containers.insert(&container);
+  deployment.countPerMachine[&machine] = 1;
+  deployment.countPerRack[&rack] = 1;
+  deployment.nHealthyBase = 1;
+  brain.containers.insert_or_assign(container.uuid, &container);
+  machine.upsertContainerIndexEntry(container.deploymentID, &container);
+
+  // Mothership's stale intent, as the qualification encodes it.
+  ProdigyStatefulStoreReseed stale = {};
+  stale.targetClusterUUID = brain.brainConfig.clusterUUID;
+  stale.targetDeploymentID = container.deploymentID; stale.targetContainerUUID = container.uuid;
+  stale.applicationID = 4; stale.storeKind = DeploymentIdentityStoreKind::kv;
+  stale.shardGroup = 0; stale.nShardGroups = 1;
+  auto expectedQuarantine = stale; expectedQuarantine.response = expectedQuarantine.required = true;
+  auto absentQuarantine = stale; absentQuarantine.response = true;
+  auto query = [&]() {
+    Mothership mothership = {};
+    String bytes, frame;
+    BitseryEngine::serialize(bytes, stale);
+    brain.mothershipHandler(&mothership, buildMothershipMessage(frame, MothershipTopic::statefulStoreReseed, bytes));
+    ProdigyStatefulStoreReseed reply = {};
+    if (mothership.wBuffer.size() < sizeof(Message)) return reply;
+    auto *message = reinterpret_cast<Message *>(mothership.wBuffer.data());
+    String replyBytes; uint8_t *args = message->args; Message::extractToStringView(args, replyBytes);
+    if (MothershipTopic(message->topic) != MothershipTopic::statefulStoreReseed || args != message->terminal() ||
+        !BitseryEngine::deserializeSafe(replyBytes, reply)) reply = {};
+    return reply;
+  };
+  // The member's local report after Neuron stamps its enrolled cluster.
+  auto relayed = stale; relayed.response = relayed.required = true;
+  auto local = relayed; local.targetClusterUUID = 0;
+  suite.expect(prodigyStatefulStoreReseedValid(local, true) && prodigyStatefulStoreReseedValid(relayed),
+               "brain_reseed_relayed_report_matches_member_publication");
+  auto publish = [&](Machine& from) {
+    String bytes, frame;
+    BitseryEngine::serialize(bytes, relayed);
+    brain.neuronHandler(&from.neuron, buildNeuronMessage(frame, NeuronTopic::statefulStoreReseed, bytes));
+  };
+  auto failureIs = [&](const char *expected) {
+    const char *actual = brain.statefulReseedQuarantineFailure(&container);
+    return actual != nullptr && std::strcmp(actual, expected) == 0;
+  };
+
+  suite.expect(query() == absentQuarantine && failureIs("no-quarantine-received"),
+               "brain_reseed_has_no_quarantine_before_member_report");
+  brain.machines.insert(&other);
+  publish(other);
+  brain.machines.erase(&other);
+  suite.expect(query() == absentQuarantine, "brain_reseed_rejects_quarantine_from_another_machine");
+  publish(machine);
+  suite.expect(query() == expectedQuarantine && brain.statefulReseedQuarantineFailure(&container) == nullptr,
+               "brain_reseed_records_authenticated_member_quarantine");
+
+  // The storage-restore restart: Neuron reports the old process exit and
+  // restarts the same container UUID.
+  String failedFrame = {};
+  brain.neuronHandler(&machine.neuron, buildNeuronMessage(failedFrame, NeuronTopic::containerFailed, container.uuid,
+      int64_t(1'700'000'000'001), int(9), "storage restore"_ctv, true));
+  suite.expect(container.nCrashes == 1 && container.state == ContainerState::crashedRestarting &&
+               brain.containers.contains(container.uuid),
+               "brain_reseed_restore_restart_keeps_the_stale_member");
+  suite.expect(query() == absentQuarantine && failureIs("member-restarted-after-quarantine"),
+               "brain_reseed_pre_restart_quarantine_does_not_cover_restarted_member");
+  publish(machine);
+  suite.expect(query() == expectedQuarantine,
+               "brain_reseed_restarted_member_republish_authenticates_quarantine");
+
+  ++machine.neuron.ioGeneration;
+  suite.expect(query() == absentQuarantine && failureIs("neuron-stream-replaced"),
+               "brain_reseed_quarantine_binds_neuron_stream");
+  publish(machine);
+  suite.expect(query() == expectedQuarantine, "brain_reseed_republish_over_new_stream_authenticates");
+  ++brain.masterAuthorityEpoch;
+  suite.expect(query() == absentQuarantine && failureIs("master-authority-changed"),
+               "brain_reseed_quarantine_binds_master_authority");
+  publish(machine);
+  suite.expect(query() == expectedQuarantine, "brain_reseed_republish_under_new_master_authenticates");
+
+  auto foreign = relayed; ++foreign.targetClusterUUID;
+  const char *targetFailure = nullptr;
+  suite.expect(brain.statefulReseedTarget(foreign, &targetFailure) == nullptr && targetFailure != nullptr &&
+               std::strcmp(targetFailure, "cluster-mismatch") == 0,
+               "brain_reseed_names_cluster_mismatch");
+
+  deployment.containers.erase(&container);
+  machine.removeContainerIndexEntry(container.deploymentID, &container);
+  brain.containers.erase(container.uuid);
+  brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+  thisNeuron = previousNeuron; thisBrain = previousBrain;
+}
+
 static void testBrainReplicatedContainerHealthyMarksContainerHealthyOnMaster(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -45467,6 +45597,7 @@ int main(void)
       only != nullptr && strcmp(only, "stateful-source-cut") == 0)
   {
     testBrainStatefulSourceCutHandler(suite);
+    testBrainStatefulReseedQuarantineFollowsMemberRestart(suite);
     if (createdRing) Ring::shutdownForExec();
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -45767,6 +45898,7 @@ int main(void)
   testNeuronHandlerKillContainerCancelsPendingRestart(suite);
   testBrainNeuronHandlerMarksContainerHealthyOnceAndClearsWaiters(suite);
   testBrainStatefulSourceCutHandler(suite);
+  testBrainStatefulReseedQuarantineFollowsMemberRestart(suite);
   testBrainReplicatedContainerHealthyMarksContainerHealthyOnMaster(suite);
   testBrainContainerHealthyReplicatesRuntimeStateToFollowers(suite);
   testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(suite);

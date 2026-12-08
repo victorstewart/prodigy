@@ -1,6 +1,22 @@
 #pragma once
 
 #include <prodigy/types.h>
+#include <prodigy/mothership/mothership.cluster.types.h>
+
+// The stale member's quarantine reaches the master only through Neuron's
+// AEGIS-authenticated control stream: Neuron relays it under the peer's
+// transport credential and stamps the credential's cluster. Any other
+// internal transport carries no such proof, so its Neuron drops every report
+// and the master can never answer "required". Refuse the reseed up front
+// instead of polling a quarantine that cannot arrive.
+static constexpr const char *mothershipStatefulReseedControlTransportFailure =
+    "stateful reseed requires the aegis-x25519-v1 internal transport: "
+    "the stale member's quarantine is authenticated only over AEGIS";
+
+static inline bool mothershipStatefulReseedControlTransportSupported(MothershipInternalTransportProfile profile)
+{
+  return profile == MothershipInternalTransportProfile::aegisX25519V1;
+}
 
 // The replacement is provisioned by the existing deployment owner. Member
 // repair uses one same-cluster seeding donor and therefore carries no route,

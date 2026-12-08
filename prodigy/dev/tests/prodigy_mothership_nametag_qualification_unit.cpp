@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <iterator>
 #include <memory>
@@ -8,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 #include <prodigy/containerstore.h>
@@ -380,7 +382,20 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
     machine.backing = ClusterMachineBacking::owned;
     machine.lifetime = MachineLifetime::owned;
     cluster.topology.machines.push_back(machine);
+    // Member reseed is authenticated only over AEGIS. A second, TLS-profile
+    // cluster proves Mothership refuses before polling for a quarantine that
+    // its Neuron can never relay.
+    auto tlsCluster = cluster;
+    tlsCluster.name.assign("reseed-handoff-tls-test"_ctv);
+    tlsCluster.clusterUUID = recovery.stale.targetClusterUUID + 0x1000;
+    tlsCluster.internalTransportProfile = MothershipInternalTransportProfile::tls;
+    mothershipDeriveTestClusterWorkspaceRoot(tlsCluster.clusterUUID, tlsCluster.test.workspaceRoot);
+    tlsCluster.topology.machines.front().uuid = 0x10001;
+    assert(registry->createCluster(tlsCluster, nullptr, &failure));
+    cluster.internalTransportProfile = MothershipInternalTransportProfile::aegisX25519V1;
     assert(registry->createCluster(cluster, nullptr, &failure));
+    assert(mothershipStatefulReseedControlTransportSupported(MothershipInternalTransportProfile::aegisX25519V1));
+    assert(!mothershipStatefulReseedControlTransportSupported(MothershipInternalTransportProfile::tls));
 
     auto unbound = recovery;
     unbound.replacementContainerUUID = 0;
@@ -400,13 +415,26 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
     const auto goodOutput = directory + "/bound.bin";
     assert(ContainerStore::atomicWriteRuntimeFile(String(input.c_str()), unboundBytes, &failure));
     assert(ContainerStore::atomicWriteRuntimeFile(String(blockedParent.c_str()), unboundBytes, &failure));
+    auto tlsUnbound = unbound;
+    tlsUnbound.stale.targetClusterUUID = tlsUnbound.source.sourceClusterUUID = tlsCluster.clusterUUID;
+    String tlsUnboundBytes;
+    assert(BitseryEngine::serialize(tlsUnboundBytes, tlsUnbound));
+    const auto tlsInput = directory + "/tls-unbound.bin";
+    const auto tlsOutput = directory + "/tls-bound.bin";
+    const auto tlsLog = directory + "/tls-stage.log";
+    assert(ContainerStore::atomicWriteRuntimeFile(String(tlsInput.c_str()), tlsUnboundBytes, &failure));
     registry.reset();
-    auto runStage = [&](const std::string& inputPath, const std::string& output) {
+    auto runStage = [&](const std::string& inputPath, const std::string& output, const char *logPath = nullptr) {
       const pid_t child = fork();
       assert(child >= 0);
       if (child == 0)
       {
         if (setenv("PRODIGY_MOTHERSHIP_TIDESDB_PATH", directory.c_str(), 1) != 0) _exit(127);
+        if (logPath)
+        {
+          const int log = ::open(logPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+          if (log < 0 || ::dup2(log, STDOUT_FILENO) < 0 || ::dup2(log, STDERR_FILENO) < 0) _exit(127);
+        }
         execl(mothership, mothership, "stageStatefulReseedReplacement", inputPath.c_str(), output.c_str(), nullptr);
         _exit(127);
       }
@@ -414,6 +442,15 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
       assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
       return WEXITSTATUS(status);
     };
+    assert(runStage(tlsInput, tlsOutput, tlsLog.c_str()) == EXIT_FAILURE);
+    assert(!std::filesystem::exists(tlsOutput));
+    {
+      String tlsStageLog;
+      Filesystem::openReadAtClose(-1, String(tlsLog.c_str()), tlsStageLog);
+      const std::string_view logText(reinterpret_cast<const char *>(tlsStageLog.data()), tlsStageLog.size());
+      assert(logText.find(mothershipStatefulReseedControlTransportFailure) != std::string_view::npos);
+      std::printf("PASS: stateful_reseed_refuses_a_cluster_without_aegis_control_transport\n");
+    }
     assert(runStage(mismatchedInput, goodOutput) == EXIT_FAILURE);
     assert(!std::filesystem::exists(goodOutput));
     assert(runStage(input, badOutput) == EXIT_FAILURE);
