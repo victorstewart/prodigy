@@ -3195,6 +3195,32 @@ public:
   }
 };
 
+// Certbot's production defaults live under host /var/lib/prodigy/certbot and
+// /var/log/prodigy/certbot. A unit test must keep every Certbot directory in
+// its own temporary tree, so fill the ones a fixture leaves unset and require
+// that the effective directories all resolve inside it.
+static bool confineCertbotPathsToTestTemp(const BrainConfig& config, ProdigyCertbotPaths& paths, const std::filesystem::path& root)
+{
+  auto fill = [&](String& dir, const char *leaf) {
+    if (dir.size() == 0)
+    {
+      std::string text = (root / leaf).string();
+      dir.assign(text.data(), text.size());
+    }
+  };
+  fill(paths.configDir, "config");
+  fill(paths.workDir, "work");
+  fill(paths.logsDir, "logs");
+
+  String configDir = {}, workDir = {}, logsDir = {};
+  prodigyCertbotEffectiveDirs(config, paths, configDir, workDir, logsDir);
+  const std::string prefix = root.string() + "/";
+  auto inside = [&](const String& dir) {
+    return std::string(reinterpret_cast<const char *>(dir.data()), dir.size()).rfind(prefix, 0) == 0;
+  };
+  return inside(configDir) && inside(workDir) && inside(logsDir);
+}
+
 static bool writeTextFile(const std::filesystem::path& path, const std::string& contents)
 {
   std::ofstream output(path, std::ios::binary | std::ios::trunc);
@@ -18075,6 +18101,7 @@ static void testCertificateLifecycleSchedulers(TestSuite& suite)
     std::string workDirText = (certbotTemp.path / "work").string();
     paths.configDir.assign(configDirText.data(), configDirText.size());
     paths.workDir.assign(workDirText.data(), workDirText.size());
+    suite.expect(confineCertbotPathsToTestTemp(brain.brainConfig, paths, certbotTemp.path), "public_tls_lock_fixture_certbot_dirs_stay_in_test_temp");
 
     int64_t nowMs = Time::now<TimeResolution::ms>();
     int lockFD = -1;
@@ -18292,6 +18319,7 @@ static void testCertificateLifecycleSchedulers(TestSuite& suite)
     ProdigyCertbotPaths paths = {};
     std::string certbotPathText = certbotPath.string();
     paths.certbotPath.assign(certbotPathText.data(), certbotPathText.size());
+    suite.expect(confineCertbotPathsToTestTemp(brain.brainConfig, paths, temp.path), "public_tls_scheduler_timeout_certbot_dirs_stay_in_test_temp");
     int64_t nowMs = Time::now<TimeResolution::ms>();
     suite.expect(brain.advancePublicTlsCertificateLifecycles(nowMs, paths) == 1, "public_tls_scheduler_timeout_starts_certbot");
     String key = TestBrain::publicTlsCertificateRuntimeKey(brain.masterAuthorityRuntimeState.publicTlsCertificates[0]);
@@ -18466,6 +18494,7 @@ static void testCertificateLifecycleSchedulers(TestSuite& suite)
     ProdigyCertbotPaths paths = {};
     std::string configDirText = configDir.string();
     paths.configDir.assign(configDirText.data(), configDirText.size());
+    suite.expect(confineCertbotPathsToTestTemp(brain.brainConfig, paths, temp.path), "public_tls_scheduler_recovery_certbot_dirs_stay_in_test_temp");
 
     suite.expect(brain.advancePublicTlsCertificateLifecycles(Time::now<TimeResolution::ms>(), paths) == 0, "public_tls_scheduler_recovery_imports_without_spawn");
     suite.expect(certificate.identity.certPem.equals(certPem) && certificate.identity.keyPem.equals(keyPem), "public_tls_scheduler_recovery_imports_lineage_identity");
@@ -18624,6 +18653,7 @@ static void testCertificateLifecycleSchedulers(TestSuite& suite)
     paths.certbotPath = "/bin/false"_ctv;
     std::string configPath = configDir.string();
     paths.configDir.assign(configPath.data(), configPath.size());
+    suite.expect(confineCertbotPathsToTestTemp(brain.brainConfig, paths, temp.path), "public_tls_scheduler_restart_recovery_certbot_dirs_stay_in_test_temp");
     suite.expect(brain.advancePublicTlsCertificateLifecycles(Time::now<TimeResolution::ms>(), paths) == 0, "public_tls_scheduler_restart_recovery_imports_without_spawn");
     PublicTlsCertificateState& stored = brain.masterAuthorityRuntimeState.publicTlsCertificates[0];
     const uint64_t recoveredGeneration = stored.identity.generation;
@@ -18765,6 +18795,7 @@ static void testCertificateLifecycleSchedulers(TestSuite& suite)
     std::string configDirText = configDir.string();
     paths.certbotPath.assign(certbotPathText.data(), certbotPathText.size());
     paths.configDir.assign(configDirText.data(), configDirText.size());
+    suite.expect(confineCertbotPathsToTestTemp(brain.brainConfig, paths, temp.path), "public_tls_scheduler_fake_certbot_dirs_stay_in_test_temp");
 
     int64_t nowMs = Time::now<TimeResolution::ms>();
     suite.expect(brain.advancePublicTlsCertificateLifecycles(nowMs, paths) == 1, "public_tls_scheduler_fake_certbot_spawns");
