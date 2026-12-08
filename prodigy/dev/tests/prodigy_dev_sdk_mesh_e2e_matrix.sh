@@ -643,26 +643,24 @@ EOF
 extract_application_name_for_plan_json()
 {
    local plan_json="$1"
-   local symbolic_app_line=""
-   local symbolic_app_name=""
 
    if [[ ! -f "${plan_json}" ]]
    then
       return 1
    fi
 
-   symbolic_app_line="$(rg -m 1 -o '"applicationID"[[:space:]]*:[[:space:]]*"\$\{(application|app):[^"]+\}"' "${plan_json}" 2>/dev/null || true)"
-   if [[ -n "${symbolic_app_line}" ]]
-   then
-      symbolic_app_name="$(echo "${symbolic_app_line}" | sed -E 's/.*"\$\{(application|app):([^}]+)\}".*/\2/' || true)"
-      if [[ -n "${symbolic_app_name}" ]]
-      then
-         echo "${symbolic_app_name}"
-         return 0
-      fi
-   fi
+   # A plan names its own application with its top-level "name".
+   python3 - "${plan_json}" <<'PY' 2>/dev/null
+import json
+import re
+import sys
 
-   return 1
+with open(sys.argv[1], encoding="utf-8") as stream:
+    name = json.load(stream).get("name")
+if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", name):
+    raise SystemExit(1)
+print(name)
+PY
 }
 
 extract_service_kind_for_plan_json()
@@ -729,7 +727,7 @@ materialize_plan_for_target_arch()
    then
       perl -0pi -e 's/("architecture"\s*:\s*)"[^"]+"/${1}"'"${bundle_arch}"'"/s' "${resolved_plan_json}"
    else
-      perl -0pi -e 's/("applicationID"\s*:\s*[^,\n]+,\n)/$1      "architecture": "'"${bundle_arch}"'",\n/s' "${resolved_plan_json}"
+      perl -0pi -e 's/("config"\s*:\s*\{\n)/$1      "architecture": "'"${bundle_arch}"'",\n/s' "${resolved_plan_json}"
    fi
 
    echo "${resolved_plan_json}"

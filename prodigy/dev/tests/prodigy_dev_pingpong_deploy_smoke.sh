@@ -66,10 +66,9 @@ jq -n \
    --argjson runAsID "${run_as_id}" \
    --argjson wormholes "$( (( skip_probe )) && echo '[]' || { echo '{'; prodigy_dev_public_endpoint_wormholes_json 19090 | sed '$ s/,$//'; echo '}'; } | jq -c .wormholes)" '
    {
+      name:"PingPongSmoke",
       config:{
          type:"ApplicationType::stateless",
-         applicationID:"${application:PingPongSmoke}",
-         versionID:1,
          architecture:$architecture,
          filesystemMB:64,
          storageMB:$storageMB,

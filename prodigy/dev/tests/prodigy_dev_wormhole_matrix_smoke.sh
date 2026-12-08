@@ -92,11 +92,6 @@ trap cleanup EXIT
 
 application_id="$(prodigy_dev_harness_application_id)"
 application_name="$(prodigy_dev_harness_application_name "${application_id}")"
-version_id=$(( ($(date +%s%N) & 281474976710655) ))
-if [[ "${version_id}" -le 0 ]]
-then
-   version_id=1
-fi
 
 read -r -d '' CREATE_REQUEST <<EOF || true
 {
@@ -252,10 +247,9 @@ fi
 plan_json="${tmpdir}/wormhole-matrix.plan.json"
 cat > "${plan_json}" <<EOF
 {
+  "name": "${application_name}",
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": "\${application:${application_name}}",
-    "versionID": ${version_id},
     "architecture": "${target_arch}",
     "filesystemMB": 64,
     "storageMB": 64,

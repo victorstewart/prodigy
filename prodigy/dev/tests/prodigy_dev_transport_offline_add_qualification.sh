@@ -208,7 +208,7 @@ m reserve 30 reserveApplicationID "$CLUSTER" "$(jq -nc --arg applicationName "$A
 APPID=$(rg -m1 -o 'appID=[1-9][0-9]*' "$ROOT/reserve.log" | cut -d= -f2)
 [[ $APPID =~ ^[1-9][0-9]*$ ]]
 jq -nc --arg application "$APP" --arg arch "$ARCH" \
-  '{config:{type:"ApplicationType::stateless",applicationID:("${application:"+$application+"}"),versionID:1,architecture:$arch,filesystemMB:64,storageMB:64,memoryMB:256,nLogicalCores:1,msTilHealthy:2000,sTilHealthcheck:3,sTilKillable:30},apiCredentials:{requiredCredentialNames:[]},useHostNetworkNamespace:false,minimumSubscriberCapacity:1024,isStateful:false,stateless:{nBase:1,maxPerRackRatio:1.0,maxPerMachineRatio:1.0,moveableDuringCompaction:true},moveConstructively:true,requiresDatacenterUniqueTag:false}' >"$ROOT/v1-plan.json"
+  '{name:$application,config:{type:"ApplicationType::stateless",architecture:$arch,filesystemMB:64,storageMB:64,memoryMB:256,nLogicalCores:1,msTilHealthy:2000,sTilHealthcheck:3,sTilKillable:30},apiCredentials:{requiredCredentialNames:[]},useHostNetworkNamespace:false,minimumSubscriberCapacity:1024,isStateful:false,stateless:{nBase:1,maxPerRackRatio:1.0,maxPerMachineRatio:1.0,moveableDuringCompaction:true},moveConstructively:true,requiresDatacenterUniqueTag:false}' >"$ROOT/v1-plan.json"
 wait_app() {
   local version=$1 deadline=$(( $(date +%s) + 120 ))
   while (( $(date +%s) < deadline )); do
@@ -242,11 +242,12 @@ rg -q 'registerRoutableSubnet success=1 .*ingressScope=singleMachine ' "$ROOT/pr
 PREFIX_UUID=$(rg -m1 -o 'uuid=(0x)?[0-9a-fA-F]+' "$ROOT/prefix.log" | cut -d= -f2)
 [[ $PREFIX_UUID =~ ^(0x)?[0-9a-fA-F]{1,32}$ ]]
 OPERATION=$(python3 -c 'import uuid; print(uuid.uuid4())')
+# Mothership assigns version 2 to the application's second submit below.
 POLICY=$(jq -nc --arg operation "$OPERATION" --arg spare "$SPARE_UUID" --argjson app "$APPID" '{applicationID:$app,versionID:2,operationID:$operation,eligibleMachineUUIDs:[$spare]}')
 printf '%s\n' "$POLICY" >"$ROOT/placement-policy.json"
 m policy 30 placementPolicy "$CLUSTER" "$POLICY"
 rg -q 'placementPolicy success=1 ' "$ROOT/policy.log"
-jq --arg prefix "$PREFIX_UUID" '.config.versionID=2|.wormholes=[{name:"spare-ping",source:"registeredRoutablePrefix",routablePrefixUUID:$prefix,externalPort:19090,containerPort:19090,layer4:"TCP",isQuic:false}]' "$ROOT/v1-plan.json" >"$ROOT/v2-plan.json"
+jq --arg prefix "$PREFIX_UUID" '.wormholes=[{name:"spare-ping",source:"registeredRoutablePrefix",routablePrefixUUID:$prefix,externalPort:19090,containerPort:19090,layer4:"TCP",isQuic:false}]' "$ROOT/v1-plan.json" >"$ROOT/v2-plan.json"
 m deploy-v2 180 deploy "$CLUSTER" "$(<"$ROOT/v2-plan.json")" "$BLOB"
 rg -q 'SpinApplicationResponseCode::okay' "$ROOT/deploy-v2.log"
 wait_app 2

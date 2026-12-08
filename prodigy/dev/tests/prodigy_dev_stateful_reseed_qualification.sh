@@ -193,14 +193,16 @@ COLD_BIN=${PRODIGY_RESEED_COLD_BIN:-}
 COLD_BIN=$(readlink -f "$COLD_BIN")
 
 make_plan() {
-  local version=$1 output=$2
-  python3 - "$version" "$ARCH" "$output" <<'PY_PLAN'
+  local output=$1
+  python3 - "$ARCH" "$output" <<'PY_PLAN'
 import json,sys
-version,arch,out=int(sys.argv[1]),sys.argv[2],sys.argv[3]
-# Mothership derives the stateful role prefixes from the application.
-roles=dict(allowUpdateInPlace=True,seedingAlways=False,neverShard=True,allMasters=True)
+arch,out=sys.argv[1],sys.argv[2]
+# The plan names its own application; Mothership derives its ID and stateful
+# role prefixes and assigns the version. Every stateful application is durable.
+roles=dict(allowUpdateInPlace=True,neverShard=True,allMasters=True)
 plan={
-  'config':{'type':'ApplicationType::stateful','applicationID':'${application:Cold}','versionID':version,
+  'name':'Cold',
+  'config':{'type':'ApplicationType::stateful',
             'architecture':arch,'filesystemMB':256,'storageMB':1024,'memoryMB':1024,
             'isolateCPUs':False,'nLogicalCores':1,'msTilHealthy':2000,
             'sTilHealthcheck':3,'sTilKillable':30},
@@ -211,7 +213,7 @@ open(out,'w').write(json.dumps(plan)+'\n')
 PY_PLAN
 }
 
-make_plan 1 "$ROOT/cold-plan.json"
+make_plan "$ROOT/cold-plan.json"
 discombobulator_prepare "$ROOT"
 cold_libraries=()
 while read -r soname arrow path rest; do
@@ -235,6 +237,7 @@ jq -e '.deploymentMode == "test" and .nBrains == 3 and .test.machineCount == 3 a
 TARGET_CLUSTER_UUID=$(rg -m1 -o 'clusterUUID=0x[0-9a-f]+' "$ROOT/create-cluster.log" | cut -d= -f2)
 [[ $TARGET_CLUSTER_UUID =~ ^0x[0-9a-f]+$ ]] || { echo 'FAIL: create receipt lacks cluster UUID' >&2; exit 1; }
 
+# Cold's only submit in this fresh cluster is its first: Mothership assigns 1.
 DONOR_DEPLOYMENT=$(( (4 << 48) | 1 ))
 REPLACEMENT_DEPLOYMENT=$DONOR_DEPLOYMENT
 m deploy-cold 120 "$ROOT/deploy-cold.log" deploy "$FIRST" \

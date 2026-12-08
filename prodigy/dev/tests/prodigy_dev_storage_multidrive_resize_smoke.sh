@@ -306,11 +306,9 @@ trap cleanup EXIT
 
 application_id="$(prodigy_dev_harness_application_id)"
 application_name="$(prodigy_dev_harness_application_name "${application_id}")"
-version_id=$(( ($(date +%s%N) & 281474976710655) ))
-if [[ "${version_id}" -le 0 ]]
-then
-   version_id=1
-fi
+# Mothership assigns version 1 to this application's first deployment and
+# version 2 to the successor submitted by the handoff modes.
+version_id=1
 deployment_id=$(( (application_id << 48) | version_id ))
 machine_count=1
 brain_count=1
@@ -635,16 +633,15 @@ if [[ "${is_stateful}" == true ]]
 then
    stateful_section='
   "stateful": {
-    "allowUpdateInPlace": true, "seedingAlways": false,
+    "allowUpdateInPlace": true,
     "neverShard": true, "allMasters": false
   },'
 fi
 cat > "${plan_json}" <<EOF
 {
+  "name": "${application_name}",
   "config": {
     "type": "ApplicationType::${application_type}",
-    "applicationID": "\${application:${application_name}}",
-    "versionID": ${version_id},
     "architecture": "${target_arch}",
     "filesystemMB": 64,
     "storageMB": 256,
@@ -674,8 +671,6 @@ cat > "${plan_json}" <<EOF
       "percentile": 90,
       "lookbackSeconds": 15,
       "threshold": 0.5,
-      "minValue": 256,
-      "maxValue": 512,
       "direction": "upscale"
     }
   ],
@@ -702,7 +697,8 @@ PY_STORAGE_PLAN
 
 follower_traffic_application_name=""
 follower_traffic_application_id=""
-follower_traffic_version_id="${version_id}"
+# A separate application: its only submit is its first, so Mothership assigns 1.
+follower_traffic_version_id=1
 follower_traffic_plan_json=""
 follower_traffic_blob=""
 if [[ "${test_mode}" == follower-retained ]]
@@ -749,10 +745,9 @@ EOF_TRAFFIC_EXECUTE
    follower_traffic_plan_json="${tmpdir}/retained-traffic.plan.json"
    cat > "${follower_traffic_plan_json}" <<EOF
 {
+  "name": "${follower_traffic_application_name}",
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": "\${application:${follower_traffic_application_name}}",
-    "versionID": ${follower_traffic_version_id},
     "architecture": "${target_arch}",
     "filesystemMB": 64,
     "storageMB": 64,
@@ -1051,14 +1046,9 @@ PY
       "${discombobulator_file}" > "${artifact_project_dir}/Verify.DiscombobuFile"
    prodigy_dev_run_discombobulator_build "${artifact_project_dir}" "${artifact_project_dir}/Verify.DiscombobuFile" \
       "${tmpdir}/verify.container.zst" "bin=$(dirname "${PINGPONG_BIN}")" "ebpf=$(dirname "${PRODIGY_BIN}")"
-   python3 - "${plan_json}" "${tmpdir}/verify.plan.json" <<'PY'
-import json, sys
-with open(sys.argv[1]) as stream:
-    plan = json.load(stream)
-plan['config']['versionID'] += 1
-with open(sys.argv[2], 'w') as stream:
-    json.dump(plan, stream)
-PY
+   # Resubmitting the same plan is the successor: Mothership assigns
+   # version_id + 1.
+   cp "${plan_json}" "${tmpdir}/verify.plan.json"
    env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
       "${MOTHERSHIP_BIN}" deploy "${cluster_name}" "$(cat "${tmpdir}/verify.plan.json")" \
       "${tmpdir}/verify.container.zst" >"${tmpdir}/verify-deploy.log" 2>&1

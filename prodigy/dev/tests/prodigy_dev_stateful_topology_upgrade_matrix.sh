@@ -98,16 +98,6 @@ if [[ -n "$native_cold" ]]; then
    native_harness_options+=(--internal-transport-profile=aegis-x25519-v1 --require-brain-log-substring="nativeSiblingReplay=1")
 fi
 
-next_version_id()
-{
-   local version_id=$(( ($(date +%s%N) & 281474976710655) ))
-   if [[ "${version_id}" -le 0 ]]
-   then
-      version_id=1
-   fi
-   echo "${version_id}"
-}
-
 build_blob_with_binary()
 {
    local out_blob="$1"
@@ -151,13 +141,10 @@ EOF
 write_stateful_topology_upgrade_plan()
 {
    local out_json="$1"
-   local version_id="$2"
-   local app_id="${3:-6}"
-   local n_logical_cores="${4:-2}"
-   local increment="${5:-2}"
-   local max_value="${6:-4}"
-   local memory_mb="${7:-256}"
-   local storage_mb="${8:-64}"
+   local n_logical_cores="${2:-2}"
+   local increment="${3:-2}"
+   local memory_mb="${4:-256}"
+   local storage_mb="${5:-64}"
    local filesystem_mb=64
    if [[ -n "$native_cold" ]]; then
       filesystem_mb=256
@@ -167,10 +154,9 @@ write_stateful_topology_upgrade_plan()
 
    cat > "${out_json}" <<EOF
 {
+  "name": "${topology_application}",
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": "\${application:${topology_application}}",
-    "versionID": ${version_id},
     "architecture": "${target_arch}",
     "filesystemMB": ${filesystem_mb},
     "storageMB": ${storage_mb},
@@ -187,7 +173,6 @@ write_stateful_topology_upgrade_plan()
   "isStateful": true,
   "stateful": {
     "allowUpdateInPlace": true,
-    "seedingAlways": false,
     "neverShard": false,
     "allMasters": false
   },
@@ -196,7 +181,6 @@ write_stateful_topology_upgrade_plan()
       "name": "${topology_metric}",
       "resource": "ScalingDimension::cpu",
       "increment": ${increment},
-      "maxValue": ${max_value},
       "percentile": 90,
       "lookbackSeconds": 15,
       "threshold": 0.000001,
@@ -215,12 +199,13 @@ build_case_artifacts()
    local app_id="$2"
    local n_logical_cores="$3"
    local increment="$4"
-   local max_value="$5"
 
-   case_version_id="$(next_version_id)"
+   # Every case runs in a fresh harness cluster, so this plan is the
+   # application's first submit and Mothership assigns version 1.
+   case_version_id=1
    case_plan_json="${tmpdir}/${case_name}.plan.json"
    case_container_blob="${tmpdir}/${case_name}.container.zst"
-   write_stateful_topology_upgrade_plan "${case_plan_json}" "${case_version_id}" "${app_id}" "${n_logical_cores}" "${increment}" "${max_value}"
+   write_stateful_topology_upgrade_plan "${case_plan_json}" "${n_logical_cores}" "${increment}"
    build_blob_with_binary "${case_container_blob}" "${app_id}" "${case_version_id}"
 }
 
@@ -260,7 +245,13 @@ run_case()
    fi
 }
 
-build_case_artifacts "even_worker_raise" "$topology_application_id" 2 2 4
+# NOTE(plan-schema): scalers have no plan bounds. These cases previously
+# capped the vertical CPU scaler with maxValue (4 or 5 cores). The always-firing
+# scaler now keeps raising cores while machine resources allow, so each case
+# asserts the named topology raises and relies on the fake machines' logical
+# cores (--test-machine-logical-cores) to end growth before the steady-state
+# report checks.
+build_case_artifacts "even_worker_raise" "$topology_application_id" 2 2
 run_case "stateful_vertical_core_raise_blue_green_cutover" \
    --brains=3 \
    --test-machine-logical-cores=32 \
@@ -290,7 +281,7 @@ run_case "stateful_vertical_core_raise_blue_green_cutover" \
    --require-brain-log-substring="autoscale topologyCutover" \
    --require-brain-log-substring="cores=2->4 workers=1->2"
 
-build_case_artifacts "odd_worker_raise" "$topology_application_id" 3 2 5
+build_case_artifacts "odd_worker_raise" "$topology_application_id" 3 2
 run_case "stateful_odd_core_raise_blue_green_cutover" \
    --brains=3 \
    --test-machine-logical-cores=32 \
@@ -320,7 +311,7 @@ run_case "stateful_odd_core_raise_blue_green_cutover" \
    --require-brain-log-substring="autoscale topologyCutover" \
    --require-brain-log-substring="cores=3->5 workers=1->3"
 
-build_case_artifacts "topology_crash_recovery" "$topology_application_id" 2 2 4
+build_case_artifacts "topology_crash_recovery" "$topology_application_id" 2 2
 run_case "stateful_topology_upgrade_crash_recovery" \
    --brains=3 \
    --test-machine-logical-cores=32 \
@@ -355,7 +346,7 @@ run_case "stateful_topology_upgrade_crash_recovery" \
    --require-brain-log-substring="stateful topology upgrade arm" \
    --require-brain-log-substring="autoscale topologyCutover"
 
-build_case_artifacts "repeated_odd_soak" "$topology_application_id" 1 2 5
+build_case_artifacts "repeated_odd_soak" "$topology_application_id" 1 2
 run_case "stateful_repeated_topology_raise_soak" \
    --deploy-report-success-hold-ms=300000 \
    --brains=3 \

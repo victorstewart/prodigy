@@ -1,4 +1,5 @@
 {
+  "name": "GoMeshPingPongAdvertiser",
   "apiCredentials": {"requiredCredentialNames": []},
    "config": {
       "type": "ApplicationType::stateless",
@@ -8,8 +9,6 @@
       "preferredMachineTypes": {
          "MachineLifetime::reserved": "dev-baremetal"
       },
-      "applicationID": "${application:GoMeshPingPongAdvertiser}",
-      "versionID": 1,
       "filesystemMB": 64,
       "storageMB": 64,
       "memoryMB": 128,

@@ -93,11 +93,6 @@ build_case_artifacts_once()
    local case_name="$1"
    local case_kind="$2" # stateless|stateful
 
-   local version_id=$(( ($(date +%s%N) & 281474976710655) ))
-   if [[ "${version_id}" -le 0 ]]
-   then
-      version_id=1
-   fi
    local project_dir="${tmpdir}/${case_name}.artifact"
    local discombobulator_file="${project_dir}/PingPong.DiscombobuFile"
 
@@ -106,10 +101,9 @@ build_case_artifacts_once()
    then
       cat > "${case_plan_json}" <<EOF
 {
+  "name": "${application_name}",
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": "\${application:${application_name}}",
-    "versionID": ${version_id},
     "architecture": "${target_arch}",
     "filesystemMB": 64,
     "storageMB": 64,
@@ -127,7 +121,6 @@ build_case_artifacts_once()
   "isStateful": true,
   "stateful": {
     "allowUpdateInPlace": true,
-    "seedingAlways": false,
     "neverShard": false,
     "allMasters": false
   },
@@ -138,10 +131,9 @@ EOF
    else
       cat > "${case_plan_json}" <<EOF
 {
+  "name": "${application_name}",
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": "\${application:${application_name}}",
-    "versionID": ${version_id},
     "architecture": "${target_arch}",
     "filesystemMB": 64,
     "storageMB": 64,

@@ -81,12 +81,6 @@ trap cleanup EXIT
 # Use a named registry application so mothership applicationReport can resolve it.
 application_id="$(prodigy_dev_harness_application_id)"
 application_name="$(prodigy_dev_harness_application_name "${application_id}")"
-version_id=$(( ($(date +%s%N) & 281474976710655) ))
-if [[ "${version_id}" -le 0 ]]
-then
-   version_id=1
-fi
-deployment_id=$(( (application_id << 48) | version_id ))
 ping_port=19090
 emit_metric_name="${PRODIGY_DEV_AUTOSCALE_METRICS_EMIT_METRIC_NAME:-pingpong.requests}"
 scaler_metric_name="${PRODIGY_DEV_AUTOSCALE_METRICS_SCALER_METRIC_NAME:-${emit_metric_name}}"
@@ -198,10 +192,9 @@ fi
 plan_json="${tmpdir}/autoscale_metrics.plan.json"
 cat > "${plan_json}" <<EOF
 {
+  "name": "${application_name}",
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": "\${application:${application_name}}",
-    "versionID": ${version_id},
     "architecture": "${target_arch}",
     "filesystemMB": 64,
     "storageMB": 64,

@@ -62,8 +62,8 @@ esac
 grep -q '__UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__' "${application_plan}" ||
    { echo "FAIL: application plan must expose a wormhole on __UPGRADE_QUALIFICATION_ROUTABLE_PREFIX_UUID__" >&2; exit 2; }
 # The report below follows SerialUpgradeApp; Mothership derives its numeric ID.
-grep -Fq '"${application:SerialUpgradeApp}"' "${application_plan}" ||
-   { echo "FAIL: application plan config.applicationID must be \${application:SerialUpgradeApp}" >&2; exit 2; }
+python3 -c 'import json, sys; raise SystemExit(json.load(open(sys.argv[1])).get("name") != "SerialUpgradeApp")' "${application_plan}" 2>/dev/null ||
+   { echo "FAIL: application plan must name itself \"name\": \"SerialUpgradeApp\"" >&2; exit 2; }
 
 exec "${launcher}" "${source_prodigy}" \
    "--mothership-bin=${source_mothership}" \

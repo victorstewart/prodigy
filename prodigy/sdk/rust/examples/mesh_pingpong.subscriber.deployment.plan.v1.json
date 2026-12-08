@@ -1,9 +1,8 @@
 {
+  "name": "RustMeshPingPongSubscriber",
   "apiCredentials": {"requiredCredentialNames": []},
    "config": {
       "type": "ApplicationType::stateless",
-      "applicationID": "${application:RustMeshPingPongSubscriber}",
-      "versionID": 1,
       "filesystemMB": 64,
       "storageMB": 64,
       "memoryMB": 128,

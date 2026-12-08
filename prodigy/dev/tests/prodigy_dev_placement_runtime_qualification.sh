@@ -178,18 +178,18 @@ service_request="$(jq -nc --arg app "${application_name}" --arg service "${servi
 mship reserve-service 20 "${run_root}/reserve-service.log" reserveServiceID "${cluster_name}" "${service_request}" || exit 1
 require_success "${run_root}/reserve-service.log" reserveServiceID || { echo "FAIL: service reservation failed" >&2; exit 1; }
 
-app_reference="\${application:${application_name}}"
 service_reference="\${service:${application_name}/${service_name}}"
 base_plan="${run_root}/version-1.plan.json"
 successor_plan="${run_root}/version-2.plan.json"
-jq --arg appref "${app_reference}" --arg serviceref "${service_reference}" '
-  .config.applicationID = $appref
-  | .config.versionID = 1
-  | if (.apiCredentials | type) == "object" then .apiCredentials |= del(.applicationID) else . end
+# The plan names its own application with its top-level name.
+jq --arg name "${application_name}" --arg serviceref "${service_reference}" '
+  {name:$name} + del(.name)
   | .advertisements |= map(.service = $serviceref)
   | .moveConstructively = true
 ' "${application_plan}" >"${base_plan}"
-jq '.config.versionID = 2 | .moveConstructively = true' "${base_plan}" >"${successor_plan}"
+# Mothership assigns version 1 to the first submit and version 2 to this
+# identical resubmit, which is the constructive successor.
+cp "${base_plan}" "${successor_plan}"
 
 deploy()
 {

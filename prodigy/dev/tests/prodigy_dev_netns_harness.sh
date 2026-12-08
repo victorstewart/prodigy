@@ -788,19 +788,11 @@ application_name_for_plan()
 {
    local plan="$1"
    local value
-   # Plans name their application symbolically; Mothership derives the
-   # numeric ID. A numeric or missing config.applicationID is not accepted.
-   value="$(jq -r '.config.applicationID | select(type == "string") // empty' "${plan}")"
-   case "${value}" in
-      '${application:'?*'}'|'${app:'?*'}')
-         value="${value#*:}"
-         value="${value%\}}"
-         [[ -n "${value}" && "${value}" != *[{}]* ]] || return 1
-         echo "${value}"
-         return 0
-         ;;
-   esac
-   return 1
+   # A plan names its own application with its top-level "name"; Mothership
+   # resolves that name to the numeric ID.
+   value="$(jq -r '.name | select(type == "string") // empty' "${plan}")"
+   [[ "${value}" =~ ^[A-Za-z0-9_.-]{1,96}$ ]] || return 1
+   echo "${value}"
 }
 
 resolved_plan=
@@ -813,7 +805,7 @@ prepare_plan()
    [[ -r "${plan}" ]] || fail "deployment plan is not readable: ${plan}"
    jq -e 'type == "object" and (.config | type == "object")' "${plan}" >/dev/null || fail "deployment plan is invalid: ${plan}"
    resolved_application="$(application_name_for_plan "${plan}")" ||
-      fail "deployment plan ${plan}: config.applicationID must name the application as \${application:<Name>}"
+      fail "deployment plan ${plan}: top-level name must be the application's unique name (1-96 characters of [A-Za-z0-9_.-])"
    resolved_application_id=
    # Harness fixtures keep their fenced HarnessApp.<N> ID; any other name is
    # reserved by name only and Mothership assigns or reuses its ID.
@@ -843,8 +835,8 @@ prepare_plan()
    }
    resolved_application_id="${reserved}"
 
-   # The plan is submitted as written: Mothership resolves every
-   # ${application:<Name>} it carries (config and tls) to the reserved ID.
+   # The plan is submitted as written: Mothership resolves its top-level name
+   # to the reserved ID.
    resolved_plan="${tmpdir}/plan-${label}.json"
    cp "${plan}" "${resolved_plan}"
 
@@ -911,7 +903,19 @@ deploy_one()
       sed -n '1,240p' "${output}" >&2
       fail "deployment ${label} output omitted expected text"
    fi
-   echo "MOTHERSHIP_DEPLOY label=${label} accepted=${expect_accept} application=${resolved_application}"
+   # Mothership assigns every version; report the one it assigned.
+   local assigned_version=none
+   local assigned_line
+   assigned_line="$(rg -o 'deploy assigned applicationID=[0-9]+ versionID=[0-9]+' "${output}" | tail -n 1 || true)"
+   if [[ -n "${assigned_line}" ]]
+   then
+      assigned_version="${assigned_line##*versionID=}"
+   elif [[ "${expect_accept}" == 1 ]]
+   then
+      sed -n '1,240p' "${output}" >&2
+      fail "deployment ${label} was accepted without Mothership reporting its assigned version"
+   fi
+   echo "MOTHERSHIP_DEPLOY label=${label} accepted=${expect_accept} application=${resolved_application} version=${assigned_version}"
 }
 
 container_log_receipt_until()

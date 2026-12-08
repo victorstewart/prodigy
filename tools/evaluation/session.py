@@ -120,8 +120,8 @@ class Client:
     def deploy(self, version):
         assets = self.root / "examples/hello-prodigy"
         plan = json.loads((assets / f"hello-prodigy-v{version}.deployment.plan.v1.json").read_text())
-        # Mothership derives the numeric application ID from this name.
-        plan["config"]["applicationID"] = "${application:" + APPLICATION + "}"
+        # The plan names its own application; Mothership derives the numeric ID.
+        plan["name"] = APPLICATION
         plan["config"]["architecture"] = self.state["architecture"]
         plan["wormholes"][0]["routablePrefixUUID"] = self.state["routablePrefixUUID"]
         target = self.run / f"deployment-v{version}.json"

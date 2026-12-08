@@ -1,9 +1,8 @@
 {
+  "name": "TypeScriptMeshPingPongSubscriber",
   "apiCredentials": {"requiredCredentialNames": []},
    "config": {
       "type": "ApplicationType::stateless",
-      "applicationID": "${application:TypeScriptMeshPingPongSubscriber}",
-      "versionID": 1,
       "filesystemMB": 192,
       "storageMB": 64,
       "memoryMB": 128,

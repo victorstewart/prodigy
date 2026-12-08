@@ -111,13 +111,6 @@ manifest_path="${workspace_root}/test-cluster-manifest.json"
 
 timeout 60s bash -c 'while [[ ! -s "$0" ]]; do sleep 0.1; done' "${manifest_path}" || fail "test cluster manifest did not become ready" "${tmpdir}/create_cluster.log"
 
-new_version()
-{
-   local value=$(( ($(date +%s%N) & 281474976710655) ))
-   [[ "${value}" -le 0 ]] && value=1
-   echo "${value}"
-}
-
 reserve_app()
 {
    local name="$1"
@@ -153,14 +146,12 @@ write_plan()
 {
    local path="$1"
    local app_name="$2"
-   local version_id="$3"
-   local policy="$4"
+   local policy="$3"
    cat >"${path}" <<EOF
 {
+  "name": "${app_name}",
   "config": {
     "type": "ApplicationType::task",
-    "applicationID": "\${application:${app_name}}",
-    "versionID": ${version_id},
     "taskExecutionPolicy": "TaskExecutionPolicy::${policy}",
     "architecture": "${target_arch}",
     "filesystemMB": 64,
@@ -226,41 +217,52 @@ reserve_app "${failure_name}" 62011
 reserve_app "${retry_name}" 62012
 reserve_app "${exhausted_name}" 62013
 
-success_version="$(new_version)"
-failure_version="$(new_version)"
-retry_version="$(new_version)"
-exhausted_version="$(new_version)"
+# Mothership assigns every version: each application's first submit runs as
+# version 1, and resubmitting the identical plan is a new submit that runs as
+# version 2. A resubmit never replays the earlier version; that version's
+# terminal report must survive the new run unchanged.
+first_version=1
+resubmit_version=2
 success_plan="${tmpdir}/success.plan.json"
 failure_plan="${tmpdir}/failure.plan.json"
 retry_plan="${tmpdir}/retry.plan.json"
 exhausted_plan="${tmpdir}/exhausted.plan.json"
-write_plan "${success_plan}" "${success_name}" "${success_version}" runOnce
-write_plan "${failure_plan}" "${failure_name}" "${failure_version}" runOnce
-write_plan "${retry_plan}" "${retry_name}" "${retry_version}" untilSucceeded
-write_plan "${exhausted_plan}" "${exhausted_name}" "${exhausted_version}" untilSucceeded
+write_plan "${success_plan}" "${success_name}" runOnce
+write_plan "${failure_plan}" "${failure_name}" runOnce
+write_plan "${retry_plan}" "${retry_name}" untilSucceeded
+write_plan "${exhausted_plan}" "${exhausted_name}" untilSucceeded
+
+success_expect='attempt=1.*started=1.*succeeded=1.*failed=0.*resultBytes=[1-9]'
+failure_expect='attempt=1.*started=1.*succeeded=0.*failed=1.*resultBytes=[1-9]'
+retry_expect='attempt=2.*started=2.*succeeded=1.*failed=1.*resultBytes=[1-9]'
+exhausted_expect='attempt=3.*started=3.*succeeded=0.*failed=3.*resultBytes=[1-9]'
 
 deploy_task success "${success_plan}" "${success_blob}"
-wait_report success "${success_name}" "${success_version}" succeeded 'attempt=1.*started=1.*succeeded=1.*failed=0.*resultBytes=[1-9]'
+wait_report success "${success_name}" "${first_version}" succeeded "${success_expect}"
 
-deploy_task duplicate-success "${success_plan}" "${success_blob}"
-wait_report duplicate-success "${success_name}" "${success_version}" succeeded 'attempt=1.*started=1.*succeeded=1.*failed=0'
+deploy_task resubmit-success "${success_plan}" "${success_blob}"
+wait_report resubmit-success "${success_name}" "${resubmit_version}" succeeded "${success_expect}"
+wait_report resubmit-success-original "${success_name}" "${first_version}" succeeded "${success_expect}"
 
 deploy_task failure "${failure_plan}" "${failure_blob}"
-wait_report failure "${failure_name}" "${failure_version}" failed 'attempt=1.*started=1.*succeeded=0.*failed=1.*resultBytes=[1-9]'
+wait_report failure "${failure_name}" "${first_version}" failed "${failure_expect}"
 
-deploy_task duplicate-failure "${failure_plan}" "${failure_blob}"
-wait_report duplicate-failure "${failure_name}" "${failure_version}" failed 'attempt=1.*started=1.*succeeded=0.*failed=1.*resultBytes=[1-9]'
+deploy_task resubmit-failure "${failure_plan}" "${failure_blob}"
+wait_report resubmit-failure "${failure_name}" "${resubmit_version}" failed "${failure_expect}"
+wait_report resubmit-failure-original "${failure_name}" "${first_version}" failed "${failure_expect}"
 
 deploy_task retry "${retry_plan}" "${retry_blob}"
-wait_report retry "${retry_name}" "${retry_version}" succeeded 'attempt=2.*started=2.*succeeded=1.*failed=1.*resultBytes=[1-9]'
+wait_report retry "${retry_name}" "${first_version}" succeeded "${retry_expect}"
 
-deploy_task duplicate-retry "${retry_plan}" "${retry_blob}"
-wait_report duplicate-retry "${retry_name}" "${retry_version}" succeeded 'attempt=2.*started=2.*succeeded=1.*failed=1.*resultBytes=[1-9]'
+deploy_task resubmit-retry "${retry_plan}" "${retry_blob}"
+wait_report resubmit-retry "${retry_name}" "${resubmit_version}" succeeded "${retry_expect}"
+wait_report resubmit-retry-original "${retry_name}" "${first_version}" succeeded "${retry_expect}"
 
 deploy_task exhausted "${exhausted_plan}" "${exhausted_blob}"
-wait_report exhausted "${exhausted_name}" "${exhausted_version}" failed 'attempt=3.*started=3.*succeeded=0.*failed=3.*resultBytes=[1-9]'
+wait_report exhausted "${exhausted_name}" "${first_version}" failed "${exhausted_expect}"
 
-deploy_task duplicate-exhausted "${exhausted_plan}" "${exhausted_blob}"
-wait_report duplicate-exhausted "${exhausted_name}" "${exhausted_version}" failed 'attempt=3.*started=3.*succeeded=0.*failed=3.*resultBytes=[1-9]'
+deploy_task resubmit-exhausted "${exhausted_plan}" "${exhausted_blob}"
+wait_report resubmit-exhausted "${exhausted_name}" "${resubmit_version}" failed "${exhausted_expect}"
+wait_report resubmit-exhausted-original "${exhausted_name}" "${first_version}" failed "${exhausted_expect}"
 
-echo "PASS: task container smoke success=${success_version} failure=${failure_version} retry=${retry_version} exhausted=${exhausted_version}"
+echo "PASS: task container smoke versions=${first_version},${resubmit_version} success failure retry exhausted"

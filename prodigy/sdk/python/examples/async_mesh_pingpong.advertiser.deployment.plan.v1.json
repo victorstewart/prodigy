@@ -1,9 +1,8 @@
 {
+  "name": "PythonMeshPingPongAdvertiser",
   "apiCredentials": {"requiredCredentialNames": []},
    "config": {
       "type": "ApplicationType::stateless",
-      "applicationID": "${application:PythonMeshPingPongAdvertiser}",
-      "versionID": 1,
       "filesystemMB": 128,
       "storageMB": 64,
       "memoryMB": 128,

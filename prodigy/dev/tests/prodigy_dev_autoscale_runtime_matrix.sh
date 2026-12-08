@@ -144,28 +144,8 @@ build_case_artifacts()
    local n_logical_cores="${10:-1}"
    local memory_mb="${11:-256}"
    local storage_mb="${12:-64}"
-   local scaler_min_value="${13:-}"
-   local scaler_max_value="${14:-}"
-   local s_til_killable="${15:-30}"
-   local move_constructively="${16:-true}"
-   local version_id=$(( ($(date +%s%N) & 281474976710655) ))
-   if [[ "${version_id}" -le 0 ]]
-   then
-      version_id=1
-   fi
-   local deployment_id=$(( (application_id << 48) | version_id ))
-
-   local scaler_min_json=""
-   if [[ -n "${scaler_min_value}" ]]
-   then
-      scaler_min_json="      \"minValue\": ${scaler_min_value},"
-   fi
-
-   local scaler_max_json=""
-   if [[ -n "${scaler_max_value}" ]]
-   then
-      scaler_max_json="      \"maxValue\": ${scaler_max_value},"
-   fi
+   local s_til_killable="${13:-30}"
+   local move_constructively="${14:-true}"
 
    local scaler_json=""
    if [[ "${scaler_kind}" == "vertical" ]]
@@ -179,8 +159,6 @@ build_case_artifacts()
       "percentile": ${percentile},
       "lookbackSeconds": 15,
       "threshold": ${threshold},
-${scaler_min_json}
-${scaler_max_json}
       "direction": "${direction}"
     }
   ],
@@ -194,8 +172,6 @@ EOF
       "percentile": ${percentile},
       "lookbackSeconds": 15,
       "threshold": ${threshold},
-${scaler_min_json}
-${scaler_max_json}
       "direction": "${direction}",
       "lifetime": "ApplicationLifetime::base"
     }
@@ -205,13 +181,14 @@ EOF
    fi
 
    case_plan_json="${tmpdir}/${case_name}.plan.json"
-   case_version_id="${version_id}"
+   # Every case runs in a fresh harness cluster, so this plan is the
+   # application's first submit and Mothership assigns version 1.
+   case_version_id=1
    cat > "${case_plan_json}" <<EOF
 {
+  "name": "${application_name}",
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": "\${application:${application_name}}",
-    "versionID": ${version_id},
     "architecture": "${target_arch}",
     "filesystemMB": 64,
     "storageMB": ${storage_mb},
@@ -327,8 +304,13 @@ run_case()
    failed_cases=$((failed_cases + 1))
 }
 
-# Case 1: prove stateless horizontal downscale direction works in runtime.
-build_case_artifacts "horizontal_downscale_stateless" 2 90 100.0 "downscale" "horizontal" "ScalingDimension::cpu" 1 0.5 1 256 64 1
+# Case 1: a stateless horizontal downscale scaler runs without shrinking the
+# application below its stateless floor.
+# NOTE(plan-schema): scalers have no plan bounds, so stateless.nBase is the
+# floor. This case previously started at nBase=2 with minValue=1 and asserted a
+# shrink to 1; that is no longer expressible. It now relies on the floor: the
+# downscale scaler is always satisfied, yet the target must stay at nBase=1.
+build_case_artifacts "horizontal_downscale_stateless" 1 90 100.0 "downscale" "horizontal" "ScalingDimension::cpu" 1 0.5 1 256 64
 run_case "horizontal_downscale_stateless" \
    --brains=3 \
    --duration="${case_duration_seconds}" \
@@ -339,7 +321,7 @@ run_case "horizontal_downscale_stateless" \
    --deploy-report-application="${application_name}" \
    --deploy-report-version-id="${case_version_id}" \
    --deploy-report-min-healthy=1 \
-   --deploy-report-max-healthy-min=2 \
+   --deploy-report-min-target=1 \
    --deploy-report-final-target-max=1 \
    "${common_hybrid_report_args[@]}" \
    "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
@@ -367,8 +349,9 @@ run_case "horizontal_upscale_stateless" \
    --deploy-ping-payload="ping" \
    --deploy-ping-expect="pong"
 
-# Case 3: vertical CPU upscale honors base floor and still scales above it.
-build_case_artifacts "vertical_upscale_floor_cpu_stateless" 1 90 0.000001 "upscale" "vertical" "ScalingDimension::cpu" 1 0.5 2 384 64 2 4
+# Case 3: vertical CPU upscale keeps the plan's cores as its floor and still
+# scales above it.
+build_case_artifacts "vertical_upscale_floor_cpu_stateless" 1 90 0.000001 "upscale" "vertical" "ScalingDimension::cpu" 1 0.5 2 384 64
 run_case "vertical_upscale_floor_cpu_stateless" \
    --brains=3 \
    --duration="${case_duration_seconds}" \
@@ -391,8 +374,9 @@ run_case "vertical_upscale_floor_cpu_stateless" \
    --deploy-ping-payload="ping" \
    --deploy-ping-expect="pong"
 
-# Case 4: vertical memory upscale honors memory floor and scales above it.
-build_case_artifacts "vertical_upscale_floor_memory_stateless" 1 90 0.000001 "upscale" "vertical" "ScalingDimension::memory" 128 0.5 1 256 64 256 768
+# Case 4: vertical memory upscale keeps the plan's memory as its floor and
+# scales above it.
+build_case_artifacts "vertical_upscale_floor_memory_stateless" 1 90 0.000001 "upscale" "vertical" "ScalingDimension::memory" 128 0.5 1 256 64
 run_case "vertical_upscale_floor_memory_stateless" \
    --brains=3 \
    --duration="${case_duration_seconds}" \
@@ -416,7 +400,7 @@ run_case "vertical_upscale_floor_memory_stateless" \
    --deploy-ping-expect="pong"
 
 # Case 5: repeated vertical CPU up transitions under sustained load.
-build_case_artifacts "vertical_repeated_upscale_cpu_stateless" 1 90 0.000001 "upscale" "vertical" "ScalingDimension::cpu" 1 0.5 1 256 64 1 3 6 false
+build_case_artifacts "vertical_repeated_upscale_cpu_stateless" 1 90 0.000001 "upscale" "vertical" "ScalingDimension::cpu" 1 0.5 1 256 64 6 false
 run_case "vertical_repeated_upscale_cpu_stateless" \
    --brains=3 \
    --duration="${repeated_case_duration_seconds}" \
@@ -441,7 +425,11 @@ run_case "vertical_repeated_upscale_cpu_stateless" \
    --deploy-ping-expect="pong"
 
 # Case 6: constrained vertical headroom caps growth without destabilizing runtime.
-build_case_artifacts "vertical_constrained_headroom_cpu_stateless" 1 90 0.000001 "upscale" "vertical" "ScalingDimension::cpu" 1 0.5 1 256 64 1 2
+# NOTE(plan-schema): scalers have no plan bounds; this case previously capped
+# growth with maxValue=2. Growth now continues while the scaler says so until
+# the fake machine's resources run out, so the case relies on machine headroom
+# as the only cap and asserts growth to at least 2 cores with a stable runtime.
+build_case_artifacts "vertical_constrained_headroom_cpu_stateless" 1 90 0.000001 "upscale" "vertical" "ScalingDimension::cpu" 1 0.5 1 256 64
 run_case "vertical_constrained_headroom_cpu_stateless" \
    --brains=3 \
    --duration="${case_duration_seconds}" \

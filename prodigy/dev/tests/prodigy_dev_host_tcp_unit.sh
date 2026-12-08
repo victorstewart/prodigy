@@ -630,18 +630,12 @@ then
    fail "discombobulator build failed"
 fi
 
-version_id=$(( ($(date +%s%N) & 281474976710655) ))
-if [[ "${version_id}" -le 0 ]]
-then
-   version_id=1
-fi
 
 cat > "${plan_json}" <<EOF
 {
+  "name": "${application_name}",
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": "\${application:${application_name}}",
-    "versionID": ${version_id},
     "architecture": "${target_arch}",
     "filesystemMB": 64,
     "storageMB": 64,

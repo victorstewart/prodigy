@@ -162,6 +162,8 @@ stateful_app="$(prodigy_dev_harness_application_name "${stateful_app_id}")"
 secondary_app_id="$(prodigy_dev_harness_application_id 2)"
 secondary_app="$(prodigy_dev_harness_application_name "${secondary_app_id}")"
 
+# Mothership assigns every deployment version; this token only keeps each
+# case's Discombobulator project directory unique.
 next_version_id()
 {
    local version_id=$(( ($(date +%s%N) & 281474976710655) ))
@@ -250,18 +252,17 @@ write_stateless_plan()
 {
    local out_plan="$1"
    local app_id="$2"
-   local version_id="$3"
-   local nbase="$4"
-   local cores="$5"
-   local memory_mb="$6"
-   local storage_mb="$7"
-   local max_per_rack="$8"
-   local max_per_machine="$9"
-   local canary_count="${10}"
-   local canary_minutes="${11}"
-   local public_endpoint="${12}"
-   local moveable="${13}"
-   local isolate_cpus="${14:-false}"
+   local nbase="$3"
+   local cores="$4"
+   local memory_mb="$5"
+   local storage_mb="$6"
+   local max_per_rack="$7"
+   local max_per_machine="$8"
+   local canary_count="$9"
+   local canary_minutes="${10}"
+   local public_endpoint="${11}"
+   local moveable="${12}"
+   local isolate_cpus="${13:-false}"
    local wormholes_json=""
    if [[ "${public_endpoint}" == true ]]
    then
@@ -270,10 +271,9 @@ write_stateless_plan()
 
    cat > "${out_plan}" <<EOF
 {
+  "name": "$(prodigy_dev_harness_application_name "${app_id}")",
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": "\${application:$(prodigy_dev_harness_application_name "${app_id}")}",
-    "versionID": ${version_id},
     "architecture": "${target_arch}",
 	    "filesystemMB": 64,
 	    "storageMB": ${storage_mb},
@@ -309,20 +309,18 @@ write_stateful_plan()
 {
    local out_plan="$1"
    local app_id="$2"
-   local version_id="$3"
-   local cores="$4"
-   local memory_mb="$5"
-   local storage_mb="$6"
-   local canary_count="$7"
-   local canary_minutes="$8"
-   local allow_update="$9"
+   local cores="$3"
+   local memory_mb="$4"
+   local storage_mb="$5"
+   local canary_count="$6"
+   local canary_minutes="$7"
+   local allow_update="$8"
 
    cat > "${out_plan}" <<EOF
 {
+  "name": "$(prodigy_dev_harness_application_name "${app_id}")",
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": "\${application:$(prodigy_dev_harness_application_name "${app_id}")}",
-    "versionID": ${version_id},
     "architecture": "${target_arch}",
 	    "filesystemMB": 64,
 	    "storageMB": ${storage_mb},
@@ -343,7 +341,6 @@ write_stateful_plan()
   "canariesMustLiveForMinutes": ${canary_minutes},
   "stateful": {
     "allowUpdateInPlace": ${allow_update},
-    "seedingAlways": false,
     "neverShard": false,
     "allMasters": false
   },
@@ -383,7 +380,7 @@ run_harness_case()
 case1_version="$(next_version_id)"
 case1_plan="${tmpdir}/case1.stateless_baseline.plan.json"
 case1_blob="${tmpdir}/case1.stateless_baseline.container.zst"
-write_stateless_plan "${case1_plan}" "${stateless_app_id}" "${case1_version}" 2 1 256 64 "1.0" "0.5" 0 1 true true
+write_stateless_plan "${case1_plan}" "${stateless_app_id}" 2 1 256 64 "1.0" "0.5" 0 1 true true
 build_blob_with_binary "${case1_blob}" "${stateless_app_id}" "${case1_version}" "${PINGPONG_BIN}"
 run_harness_case "stateless_baseline_smoke" 65 \
    --deploy-plan-json="${case1_plan}" \
@@ -402,7 +399,7 @@ run_harness_case "stateless_baseline_smoke" 65 \
 case2_version="$(next_version_id)"
 case2_plan="${tmpdir}/case2.stateful_baseline.plan.json"
 case2_blob="${tmpdir}/case2.stateful_baseline.container.zst"
-write_stateful_plan "${case2_plan}" "${stateful_app_id}" "${case2_version}" 1 256 64 0 1 true
+write_stateful_plan "${case2_plan}" "${stateful_app_id}" 1 256 64 0 1 true
 build_blob_with_binary "${case2_blob}" "${stateful_app_id}" "${case2_version}" "${PINGPONG_BIN}"
 run_harness_case "stateful_baseline_smoke" 80 \
    --deploy-plan-json="${case2_plan}" \
@@ -421,8 +418,8 @@ case3_plan_v1="${tmpdir}/case3.stateless_upgrade_good.v1.plan.json"
 case3_plan_v2="${tmpdir}/case3.stateless_upgrade_good.v2.plan.json"
 case3_blob_v1="${tmpdir}/case3.stateless_upgrade_good.v1.container.zst"
 case3_blob_v2="${tmpdir}/case3.stateless_upgrade_good.v2.container.zst"
-write_stateless_plan "${case3_plan_v1}" "${stateless_app_id}" "${case3_v1}" 1 1 256 64 "1.0" "1.0" 0 1 false true
-write_stateless_plan "${case3_plan_v2}" "${stateless_app_id}" "${case3_v2}" 1 1 256 64 "1.0" "1.0" 1 1 false true
+write_stateless_plan "${case3_plan_v1}" "${stateless_app_id}" 1 1 256 64 "1.0" "1.0" 0 1 false true
+write_stateless_plan "${case3_plan_v2}" "${stateless_app_id}" 1 1 256 64 "1.0" "1.0" 1 1 false true
 build_blob_with_binary "${case3_blob_v1}" "${stateless_app_id}" "${case3_v1}" "${PINGPONG_BIN}"
 build_blob_with_binary "${case3_blob_v2}" "${stateless_app_id}" "${case3_v2}" "${PINGPONG_ALT_BIN}"
 run_harness_case "stateless_upgrade_rollout_good" 120 \
@@ -448,8 +445,8 @@ case4_plan_v1="${tmpdir}/case4.stateful_upgrade_good.v1.plan.json"
 case4_plan_v2="${tmpdir}/case4.stateful_upgrade_good.v2.plan.json"
 case4_blob_v1="${tmpdir}/case4.stateful_upgrade_good.v1.container.zst"
 case4_blob_v2="${tmpdir}/case4.stateful_upgrade_good.v2.container.zst"
-write_stateful_plan "${case4_plan_v1}" "${stateful_app_id}" "${case4_v1}" 1 256 64 0 1 true
-write_stateful_plan "${case4_plan_v2}" "${stateful_app_id}" "${case4_v2}" 1 256 64 0 1 true
+write_stateful_plan "${case4_plan_v1}" "${stateful_app_id}" 1 256 64 0 1 true
+write_stateful_plan "${case4_plan_v2}" "${stateful_app_id}" 1 256 64 0 1 true
 build_blob_with_binary "${case4_blob_v1}" "${stateful_app_id}" "${case4_v1}" "${PINGPONG_BIN}"
 build_blob_with_binary "${case4_blob_v2}" "${stateful_app_id}" "${case4_v2}" "${PINGPONG_ALT_BIN}"
 run_harness_case "stateful_upgrade_rollout_good" 140 \
@@ -472,8 +469,8 @@ case5_plan_v1="${tmpdir}/case5.stateless_upgrade_bad.v1.plan.json"
 case5_plan_v2="${tmpdir}/case5.stateless_upgrade_bad.v2.plan.json"
 case5_blob_v1="${tmpdir}/case5.stateless_upgrade_bad.v1.container.zst"
 case5_blob_v2_bad="${tmpdir}/case5.stateless_upgrade_bad.v2.bad.container.zst"
-write_stateless_plan "${case5_plan_v1}" "${stateless_app_id}" "${case5_v1}" 1 1 256 64 "1.0" "1.0" 0 1 false true
-write_stateless_plan "${case5_plan_v2}" "${stateless_app_id}" "${case5_v2}" 1 1 256 64 "1.0" "1.0" 1 1 false true
+write_stateless_plan "${case5_plan_v1}" "${stateless_app_id}" 1 1 256 64 "1.0" "1.0" 0 1 false true
+write_stateless_plan "${case5_plan_v2}" "${stateless_app_id}" 1 1 256 64 "1.0" "1.0" 1 1 false true
 build_blob_with_binary "${case5_blob_v1}" "${stateless_app_id}" "${case5_v1}" "${PINGPONG_BIN}"
 build_blob_failing_binary "${case5_blob_v2_bad}" "${stateless_app_id}" "${case5_v2}"
 run_harness_case "stateless_upgrade_rollback_bad" 150 \
@@ -500,8 +497,8 @@ case6_plan_v1="${tmpdir}/case6.stateful_upgrade_bad.v1.plan.json"
 case6_plan_v2="${tmpdir}/case6.stateful_upgrade_bad.v2.plan.json"
 case6_blob_v1="${tmpdir}/case6.stateful_upgrade_bad.v1.container.zst"
 case6_blob_v2_bad="${tmpdir}/case6.stateful_upgrade_bad.v2.bad.container.zst"
-write_stateful_plan "${case6_plan_v1}" "${stateful_app_id}" "${case6_v1}" 1 256 64 0 1 true
-write_stateful_plan "${case6_plan_v2}" "${stateful_app_id}" "${case6_v2}" 1 256 64 1 1 true
+write_stateful_plan "${case6_plan_v1}" "${stateful_app_id}" 1 256 64 0 1 true
+write_stateful_plan "${case6_plan_v2}" "${stateful_app_id}" 1 256 64 1 1 true
 build_blob_with_binary "${case6_blob_v1}" "${stateful_app_id}" "${case6_v1}" "${PINGPONG_BIN}"
 build_blob_failing_binary "${case6_blob_v2_bad}" "${stateful_app_id}" "${case6_v2}"
 run_harness_case "stateful_upgrade_rollback_bad" 170 \
@@ -525,7 +522,7 @@ run_harness_case "stateful_upgrade_rollback_bad" 170 \
 case7_version="$(next_version_id)"
 case7_plan="${tmpdir}/case7.stateless_scarcity.plan.json"
 case7_blob="${tmpdir}/case7.stateless_scarcity.container.zst"
-write_stateless_plan "${case7_plan}" "${stateless_app_id}" "${case7_version}" 8 16 256 64 "1.0" "1.0" 0 1 false true
+write_stateless_plan "${case7_plan}" "${stateless_app_id}" 8 16 256 64 "1.0" "1.0" 0 1 false true
 build_blob_with_binary "${case7_blob}" "${stateless_app_id}" "${case7_version}" "${PINGPONG_BIN}"
 run_harness_case "stateless_scarcity_requests_machines" 70 \
    --deploy-plan-json="${case7_plan}" \
@@ -538,7 +535,7 @@ run_harness_case "stateless_scarcity_requests_machines" 70 \
 case8_version="$(next_version_id)"
 case8_plan="${tmpdir}/case8.stateful_scarcity.plan.json"
 case8_blob="${tmpdir}/case8.stateful_scarcity.container.zst"
-write_stateful_plan "${case8_plan}" "${stateful_app_id}" "${case8_version}" 128 256 64 0 1 true
+write_stateful_plan "${case8_plan}" "${stateful_app_id}" 128 256 64 0 1 true
 build_blob_with_binary "${case8_blob}" "${stateful_app_id}" "${case8_version}" "${PINGPONG_BIN}"
 run_harness_case "stateful_scarcity_requests_machines" 90 \
    --deploy-plan-json="${case8_plan}" \
@@ -559,9 +556,9 @@ then
    case9_blob_a="${tmpdir}/case9.compaction_stateless.a.container.zst"
    case9_blob_b="${tmpdir}/case9.compaction_stateless.b.container.zst"
    case9_blob_c="${tmpdir}/case9.compaction_stateless.c.container.zst"
-   write_stateless_plan "${case9_plan_a}" "${stateless_app_id}" "${case9_a_version}" 2 3 256 64 "1.0" "0.5" 0 1 false true false
-   write_stateless_plan "${case9_plan_b}" "${stateful_app_id}" "${case9_b_version}" 1 3 256 64 "1.0" "1.0" 0 1 false true false
-   write_stateless_plan "${case9_plan_c}" "${secondary_app_id}" "${case9_c_version}" 1 6 256 64 "1.0" "1.0" 0 1 false true false
+   write_stateless_plan "${case9_plan_a}" "${stateless_app_id}" 2 3 256 64 "1.0" "0.5" 0 1 false true false
+   write_stateless_plan "${case9_plan_b}" "${stateful_app_id}" 1 3 256 64 "1.0" "1.0" 0 1 false true false
+   write_stateless_plan "${case9_plan_c}" "${secondary_app_id}" 1 6 256 64 "1.0" "1.0" 0 1 false true false
    build_blob_with_binary "${case9_blob_a}" "${stateless_app_id}" "${case9_a_version}" "${PINGPONG_NOPORT_BIN}"
    build_blob_with_binary "${case9_blob_b}" "${stateful_app_id}" "${case9_b_version}" "${PINGPONG_NOPORT_BIN}"
    build_blob_with_binary "${case9_blob_c}" "${secondary_app_id}" "${case9_c_version}" "${PINGPONG_NOPORT_BIN}"
@@ -588,8 +585,8 @@ then
    case10_plan_b="${tmpdir}/case10.compaction_stateful.b.plan.json"
    case10_blob_a="${tmpdir}/case10.compaction_stateful.a.container.zst"
    case10_blob_b="${tmpdir}/case10.compaction_stateful.b.container.zst"
-   write_stateless_plan "${case10_plan_a}" "${stateless_app_id}" "${case10_a_version}" 3 2 256 64 "1.0" "0.66" 0 1 false true
-   write_stateful_plan "${case10_plan_b}" "${stateful_app_id}" "${case10_b_version}" 2 256 64 0 1 true
+   write_stateless_plan "${case10_plan_a}" "${stateless_app_id}" 3 2 256 64 "1.0" "0.66" 0 1 false true
+   write_stateful_plan "${case10_plan_b}" "${stateful_app_id}" 2 256 64 0 1 true
    build_blob_with_binary "${case10_blob_a}" "${stateless_app_id}" "${case10_a_version}" "${PINGPONG_NOPORT_BIN}"
    build_blob_with_binary "${case10_blob_b}" "${stateful_app_id}" "${case10_b_version}" "${PINGPONG_NOPORT_BIN}"
    run_harness_case "stateful_compaction_path" 130 \
@@ -612,8 +609,8 @@ then
    case11_plan_v2="${tmpdir}/case11.stateful_upgrade_no_inplace.v2.plan.json"
    case11_blob_v1="${tmpdir}/case11.stateful_upgrade_no_inplace.v1.container.zst"
    case11_blob_v2="${tmpdir}/case11.stateful_upgrade_no_inplace.v2.container.zst"
-   write_stateful_plan "${case11_plan_v1}" "${stateful_app_id}" "${case11_v1}" 1 256 64 0 1 true
-   write_stateful_plan "${case11_plan_v2}" "${stateful_app_id}" "${case11_v2}" 1 256 64 0 1 false
+   write_stateful_plan "${case11_plan_v1}" "${stateful_app_id}" 1 256 64 0 1 true
+   write_stateful_plan "${case11_plan_v2}" "${stateful_app_id}" 1 256 64 0 1 false
    build_blob_with_binary "${case11_blob_v1}" "${stateful_app_id}" "${case11_v1}" "${PINGPONG_BIN}"
    build_blob_with_binary "${case11_blob_v2}" "${stateful_app_id}" "${case11_v2}" "${PINGPONG_ALT_BIN}"
    run_harness_case "stateful_upgrade_rollout_no_inplace" 170 \
@@ -639,9 +636,9 @@ then
    case12_blob_a="${tmpdir}/case12.compaction_blocked_stateless.a.container.zst"
    case12_blob_b="${tmpdir}/case12.compaction_blocked_stateless.b.container.zst"
    case12_blob_c="${tmpdir}/case12.compaction_blocked_stateless.c.container.zst"
-   write_stateless_plan "${case12_plan_a}" "${stateless_app_id}" "${case12_a_version}" 2 3 256 64 "1.0" "0.5" 0 1 false false false
-   write_stateless_plan "${case12_plan_b}" "${stateful_app_id}" "${case12_b_version}" 1 3 256 64 "1.0" "1.0" 0 1 false false false
-   write_stateless_plan "${case12_plan_c}" "${secondary_app_id}" "${case12_c_version}" 1 6 256 64 "1.0" "1.0" 0 1 false true false
+   write_stateless_plan "${case12_plan_a}" "${stateless_app_id}" 2 3 256 64 "1.0" "0.5" 0 1 false false false
+   write_stateless_plan "${case12_plan_b}" "${stateful_app_id}" 1 3 256 64 "1.0" "1.0" 0 1 false false false
+   write_stateless_plan "${case12_plan_c}" "${secondary_app_id}" 1 6 256 64 "1.0" "1.0" 0 1 false true false
    build_blob_with_binary "${case12_blob_a}" "${stateless_app_id}" "${case12_a_version}" "${PINGPONG_NOPORT_BIN}"
    build_blob_with_binary "${case12_blob_b}" "${stateful_app_id}" "${case12_b_version}" "${PINGPONG_NOPORT_BIN}"
    build_blob_with_binary "${case12_blob_c}" "${secondary_app_id}" "${case12_c_version}" "${PINGPONG_ALT_BIN}"
@@ -662,7 +659,7 @@ then
    case13_version="$(next_version_id)"
    case13_plan="${tmpdir}/case13.lifecycle_stateless_host_crash.plan.json"
    case13_blob="${tmpdir}/case13.lifecycle_stateless_host_crash.container.zst"
-write_stateless_plan "${case13_plan}" "${stateless_app_id}" "${case13_version}" 2 1 256 64 "1.0" "0.5" 0 1 true true
+write_stateless_plan "${case13_plan}" "${stateless_app_id}" 2 1 256 64 "1.0" "0.5" 0 1 true true
    build_blob_with_binary "${case13_blob}" "${stateless_app_id}" "${case13_version}" "${PINGPONG_BIN}"
 run_harness_case "stateless_machine_lifecycle_host_crash" 100 \
    --fault-mode=crash \
@@ -688,7 +685,7 @@ run_harness_case "stateless_machine_lifecycle_host_crash" 100 \
    case14_version="$(next_version_id)"
    case14_plan="${tmpdir}/case14.lifecycle_stateful_host_crash.plan.json"
    case14_blob="${tmpdir}/case14.lifecycle_stateful_host_crash.container.zst"
-   write_stateful_plan "${case14_plan}" "${stateful_app_id}" "${case14_version}" 1 256 64 0 1 true
+   write_stateful_plan "${case14_plan}" "${stateful_app_id}" 1 256 64 0 1 true
    build_blob_with_binary "${case14_blob}" "${stateful_app_id}" "${case14_version}" "${PINGPONG_BIN}"
    run_harness_case "stateful_machine_lifecycle_host_crash" 120 \
    --fault-mode=crash \
@@ -713,8 +710,8 @@ run_harness_case "stateless_machine_lifecycle_host_crash" 100 \
    case15_plan_v2="${tmpdir}/case15.cluster_add_machine_request.v2.plan.json"
    case15_blob_v1="${tmpdir}/case15.cluster_add_machine_request.v1.container.zst"
    case15_blob_v2="${tmpdir}/case15.cluster_add_machine_request.v2.container.zst"
-   write_stateless_plan "${case15_plan_v1}" "${stateless_app_id}" "${case15_v1}" 1 1 256 64 "1.0" "1.0" 0 1 true true
-   write_stateless_plan "${case15_plan_v2}" "${stateless_app_id}" "${case15_v2}" 8 16 256 64 "1.0" "1.0" 0 1 true true
+   write_stateless_plan "${case15_plan_v1}" "${stateless_app_id}" 1 1 256 64 "1.0" "1.0" 0 1 true true
+   write_stateless_plan "${case15_plan_v2}" "${stateless_app_id}" 8 16 256 64 "1.0" "1.0" 0 1 true true
    build_blob_with_binary "${case15_blob_v1}" "${stateless_app_id}" "${case15_v1}" "${PINGPONG_BIN}"
    build_blob_with_binary "${case15_blob_v2}" "${stateless_app_id}" "${case15_v2}" "${PINGPONG_ALT_BIN}"
    run_harness_case "cluster_add_machine_request_stateless" 140 \
@@ -740,7 +737,7 @@ run_harness_case "stateless_machine_lifecycle_host_crash" 100 \
    case16_version="$(next_version_id)"
    case16_plan="${tmpdir}/case16.cluster_remove_machine_stateless.plan.json"
    case16_blob="${tmpdir}/case16.cluster_remove_machine_stateless.container.zst"
-   write_stateless_plan "${case16_plan}" "${stateless_app_id}" "${case16_version}" 2 1 256 64 "1.0" "0.5" 0 1 true true
+   write_stateless_plan "${case16_plan}" "${stateless_app_id}" 2 1 256 64 "1.0" "0.5" 0 1 true true
    build_blob_with_binary "${case16_blob}" "${stateless_app_id}" "${case16_version}" "${PINGPONG_BIN}"
    run_harness_case "cluster_remove_machine_stateless_host_crash" 110 \
       --fault-mode=crash \

@@ -163,7 +163,7 @@ prodigy_dev_harness_application_name()
 # Usage: prodigy_dev_reserve_harness_application <mothership-db> <mothership-bin> <cluster> <application-id> <log>
 # A script that deploys directly through Mothership, rather than through the
 # netns harness, reserves its harness ID under that HarnessApp name first. Its
-# plan names "${application:HarnessApp.<id>}"; without the reservation
+# plan names itself "name": "HarnessApp.<id>"; without the reservation
 # Mothership would reserve that name itself and assign the next free ID.
 prodigy_dev_reserve_harness_application()
 {
