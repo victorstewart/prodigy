@@ -9391,7 +9391,7 @@ public:
   Vector<FailureReport> failureReports;
 
   // stateful
-  uint32_t nShardGroups;
+  uint32_t nShardGroups = 0;
   bytell_hash_subset<uint32_t, ContainerView *> containersByShardGroup;
   bytell_hash_subset<uint32_t, Rack *> racksByShardGroup;
 
