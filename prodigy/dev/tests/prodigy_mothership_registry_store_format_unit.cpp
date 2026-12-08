@@ -8,6 +8,7 @@
 #include <services/debug.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +17,12 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
 
 namespace {
 
@@ -662,10 +669,102 @@ void testUndeclaredFamilyRefused(TestSuite& suite, const std::string& root)
                "undeclared family is refused instead of being created with value separation");
 }
 
+
+// One short Mothership-style command: open the registry, hold it, exit.
+int runHoldCommand(const char *path, const char *holdMs)
+{
+  String dbPath; dbPath.assign(path);
+  MothershipClusterRegistry registry(dbPath);
+  MothershipProdigyCluster cluster = {};
+  String failure;
+  (void)registry.getCluster("absent"_ctv, cluster, &failure);
+  if (std::strstr(failure.c_str(), "locked") != nullptr) return 3;
+  ::usleep(useconds_t(std::strtoul(holdMs, nullptr, 10) * 1000));
+  return 0;
+}
+
+double elapsedMs(std::chrono::steady_clock::time_point since)
+{
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
+}
+
+// Mothership commands run concurrently against one registry: the harness
+// probes and reports in a back-to-back stream while updateProdigy starts.
+// TidesDB refuses a second open outright, so a command issued into such a
+// stream used to fail on every retry. It must instead take its turn between
+// two commands of the stream.
+void testConcurrentCommandsTakeTurns(TestSuite& suite, const std::string& root)
+{
+  const std::string path = root + "/turns";
+  const std::string done = root + "/turns.stream-done";
+  String dbPath; dbPath.assign(path.c_str());
+  {
+    MothershipClusterRegistry registry(dbPath);
+    MothershipProdigyCluster cluster = {};
+    String failure;
+    (void)registry.getCluster("absent"_ctv, cluster, &failure);
+  }
+  const pid_t stream = ::fork();
+  if (stream == 0)
+  {
+    // Sixty separate commands, each started as soon as the previous exits.
+    int lockedOut = 0;
+    for (int command = 0; command < 60; ++command)
+    {
+      char self[] = "/proc/self/exe";
+      char mode[] = "hold-registry";
+      char hold[] = "40";
+      char *argv[] = {self, mode, const_cast<char *>(path.c_str()), hold, nullptr};
+      pid_t child = -1;
+      int status = 0;
+      if (::posix_spawn(&child, self, nullptr, nullptr, argv, environ) != 0 || ::waitpid(child, &status, 0) != child ||
+          !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        ++lockedOut;
+    }
+    FILE *marker = std::fopen(done.c_str(), "w");
+    if (marker) std::fclose(marker);
+    ::_exit(lockedOut == 0 ? 0 : 1);
+  }
+  ::usleep(300'000);
+  const auto started = std::chrono::steady_clock::now();
+  bool opened = false, betweenCommands = false;
+  double waitedMs = 0;
+  {
+    MothershipClusterRegistry registry(dbPath);
+    MothershipProdigyCluster cluster = {};
+    String failure;
+    (void)registry.getCluster("absent"_ctv, cluster, &failure);
+    waitedMs = elapsedMs(started);
+    opened = std::strstr(failure.c_str(), "locked") == nullptr;
+    betweenCommands = !std::filesystem::exists(done);
+    if (!opened) std::fprintf(stderr, "turn failure: %s\n", failure.c_str());
+  }
+  int streamStatus = 0;
+  const bool streamOk = stream > 0 && ::waitpid(stream, &streamStatus, 0) == stream && WIFEXITED(streamStatus) &&
+      WEXITSTATUS(streamStatus) == 0;
+  std::fprintf(stdout, "INFO: registry turn taken after %.1f ms\n", waitedMs);
+  suite.expect(opened && betweenCommands && waitedMs < 2'000,
+               "a command takes its turn between back-to-back commands instead of failing on the registry lock");
+  suite.expect(streamOk, "every command of the back-to-back stream also got the registry");
+
+  // A second handle in the same process can never be granted by waiting.
+  MothershipClusterRegistry first(dbPath);
+  MothershipProdigyCluster cluster = {};
+  String failure;
+  (void)first.getCluster("absent"_ctv, cluster, &failure);
+  const auto again = std::chrono::steady_clock::now();
+  MothershipClusterRegistry second(dbPath);
+  failure.clear();
+  (void)second.getCluster("absent"_ctv, cluster, &failure);
+  suite.expect(std::strstr(failure.c_str(), "locked (-12)") != nullptr && elapsedMs(again) < 1'000,
+               "a second handle on a store this process holds fails at once");
+}
+
 } // namespace
 
-int main(void)
+int main(int argc, char **argv)
 {
+  if (argc == 4 && std::strcmp(argv[1], "hold-registry") == 0) return runHoldCommand(argv[2], argv[3]);
   TestSuite suite;
   (void)tidesdb_raise_open_file_limit(16'384);
   char scratch[] = "/tmp/prodigy-registry-store-format-XXXXXX";
@@ -684,6 +783,7 @@ int main(void)
   testSmallLegacyStoreConvertedInPlace(suite, root);
   testLegacyStoreRewrite(suite, root);
   testStoreAtSegmentCapRepaired(suite, root);
+  testConcurrentCommandsTakeTurns(suite, root);
 
   std::error_code ignored;
   std::filesystem::remove_all(root, ignored);

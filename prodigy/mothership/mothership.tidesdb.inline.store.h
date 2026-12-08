@@ -26,9 +26,16 @@
 // Preparation runs under <path>.store-format.lock (serializing Mothership
 // processes) and a rewrite additionally holds the store's own TidesDB LOCK, so
 // no handle of any binary can open the store while it is copied or swapped.
+//
+// A Mothership process keeps that lock from preparation until it closes the
+// store. TidesDB refuses a second open outright, so concurrent commands queue
+// on the lock instead: a command issued while another holds the store waits
+// for its turn (bounded by mothershipInlineTidesDBAccessWaitMs) rather than
+// failing, or losing every retry to a back-to-back stream of short commands.
 
 #include <algorithm>
 #include <cctype>
+#include <mutex>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -56,6 +63,8 @@ constexpr uint64_t mothershipTidesDBValueLogSegmentCap = 4096;
 // from value separation and is rewritten away long before the engine cap.
 constexpr uint64_t mothershipInlineTidesDBRewriteSegmentThreshold = 16;
 constexpr const char *mothershipInlineTidesDBRepairCommand = "mothership repairRegistryStore";
+// How long a command waits for another Mothership process to close the store.
+constexpr int64_t mothershipInlineTidesDBAccessWaitMs = 30'000;
 
 struct MothershipInlineTidesDBReport {
   uint32_t familiesCreated = 0;
@@ -179,16 +188,64 @@ struct FileLock {
   void release(void) { if (fd >= 0) { ::close(fd); fd = -1; } }
 };
 
-inline bool lockSibling(FileLock& lock, const std::string& path, std::string& why)
+// Stores this process already holds open. A second handle on one of them
+// cannot be granted by waiting, so it fails at once as TidesDB always did.
+inline std::mutex& heldStoresMutex(void) { static std::mutex mutex; return mutex; }
+inline std::vector<std::string>& heldStores(void) { static std::vector<std::string> stores; return stores; }
+
+// Waits up to waitMs for the store's access lock. Polls rather than blocking so
+// the wait stays bounded; a 1 ms poll takes the lock before a following
+// command can even start, so a waiter is not starved by a stream of commands.
+// Returns TDB_ERR_LOCKED when another process keeps it, or when this process
+// already holds the store.
+inline int lockStoreAccess(FileLock& lock, const std::string& store, int64_t waitMs, std::string& why)
 {
+  const std::string path = store + ".store-format.lock";
+  {
+    std::lock_guard<std::mutex> guard(heldStoresMutex());
+    if (std::find(heldStores().begin(), heldStores().end(), store) != heldStores().end()) return TDB_ERR_LOCKED;
+  }
   lock.fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-  if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX) != 0)
+  if (lock.fd < 0)
   {
     why = "store format lock unavailable: " + path;
-    lock.release();
-    return false;
+    return TDB_ERR_IO;
   }
-  return true;
+  timespec start = {};
+  ::clock_gettime(CLOCK_MONOTONIC, &start);
+  for (;;)
+  {
+    if (::flock(lock.fd, LOCK_EX | LOCK_NB) == 0) break;
+    if (errno != EWOULDBLOCK && errno != EINTR)
+    {
+      why = "store format lock unavailable: " + path;
+      lock.release();
+      return TDB_ERR_IO;
+    }
+    timespec now = {};
+    ::clock_gettime(CLOCK_MONOTONIC, &now);
+    const int64_t elapsedMs = int64_t(now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1'000'000;
+    if (elapsedMs >= waitMs)
+    {
+      lock.release();
+      return TDB_ERR_LOCKED;
+    }
+    ::usleep(1'000);
+  }
+  std::lock_guard<std::mutex> guard(heldStoresMutex());
+  heldStores().push_back(store);
+  return TDB_SUCCESS;
+}
+
+inline void unlockStoreAccess(FileLock& lock, const std::string& store)
+{
+  if (lock.fd < 0) return;
+  {
+    std::lock_guard<std::mutex> guard(heldStoresMutex());
+    auto held = std::find(heldStores().begin(), heldStores().end(), store);
+    if (held != heldStores().end()) heldStores().erase(held);
+  }
+  lock.release();
 }
 
 // Takes the same lock TidesDB takes on <store>/LOCK (an open-file-description
@@ -767,6 +824,9 @@ private:
 
   std::vector<std::string> declaredFamilies;
   bool prepared = false;
+  // The store-format lock, held from preparation until close.
+  MothershipInlineTidesDBStore::FileLock accessLock;
+  std::string accessStore;
 
   bool admit(const String& columnFamilyName, String *failure)
   {
@@ -785,9 +845,24 @@ public:
     declaredFamilies.erase(std::unique(declaredFamilies.begin(), declaredFamilies.end()), declaredFamilies.end());
   }
 
+  ~MothershipInlineTidesDB()
+  {
+    close();
+  }
+
   const std::vector<std::string>& families(void) const
   {
     return declaredFamilies;
+  }
+
+  // Closes the store before releasing the access lock, so the next process
+  // that takes the lock always finds the store closed.
+  void close(void)
+  {
+    TidesDB::close();
+    prepared = false;
+    MothershipInlineTidesDBStore::unlockStoreAccess(accessLock, accessStore);
+    accessStore.clear();
   }
 
   // Prepares the store (creating, converting or rewriting it as needed) and
@@ -800,13 +875,20 @@ public:
     std::string why;
     if (!MothershipInlineTidesDBStore::ensureDirectoryHierarchy(MothershipInlineTidesDBStore::parentOf(store)))
       return MothershipInlineTidesDBStore::fail(failure, "failed to create tidesdb directory");
-    MothershipInlineTidesDBStore::FileLock lock;
-    if (!MothershipInlineTidesDBStore::lockSibling(lock, store + ".store-format.lock", why))
-      return MothershipInlineTidesDBStore::fail(failure, why);
+    if (accessLock.fd < 0)
+    {
+      const int locked = MothershipInlineTidesDBStore::lockStoreAccess(accessLock, store, mothershipInlineTidesDBAccessWaitMs, why);
+      if (locked == TDB_ERR_LOCKED) return MothershipInlineTidesDBStore::fail(failure, MothershipInlineTidesDBStore::openFailure(locked));
+      if (locked != TDB_SUCCESS) return MothershipInlineTidesDBStore::fail(failure, why);
+      accessStore = store;
+    }
     MothershipInlineTidesDBReport local = {};
     MothershipInlineTidesDBReport& outcome = report ? *report : local;
-    if (!MothershipInlineTidesDBStore::prepare(store, declaredFamilies, forceRewrite, outcome, failure)) return false;
-    if (!TidesDB::open(failure)) return false;
+    if (!MothershipInlineTidesDBStore::prepare(store, declaredFamilies, forceRewrite, outcome, failure) || !TidesDB::open(failure))
+    {
+      close();
+      return false;
+    }
     prepared = true;
     return true;
   }
