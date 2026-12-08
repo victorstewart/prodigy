@@ -7099,8 +7099,8 @@ static void serialize(S&& serializer, ProdigyRuntimeBPFDelta& delta)
   serializer.text1b(delta.targetSHA256, 64);
 }
 
-inline constexpr uint64_t ProdigyPrivateRetainedAdmissionMinimumVersion = 80;
-inline constexpr uint64_t ProdigyPrivateRetainedPrimaryBalancerMinimumVersion = 84;
+inline constexpr uint64_t ProdigyPrivateRetainedAdmissionMinimumVersion = 70;
+inline constexpr uint64_t ProdigyPrivateRetainedPrimaryBalancerMinimumVersion = 70;
 
 class ProdigyAdmittedUpdateRequest {
 public:
@@ -9178,8 +9178,9 @@ static void serialize(S&& serializer, ProdigyPersistentUpdateSelfMachineRecovery
 }
 
 // Version 26 of the cumulative master-authority runtime record carries this
-// binding only when the admitted worker transition has one.
-constexpr inline uint64_t ProdigyWorkerBundleTransitionBindingMinimumVersion = 78;
+// binding only when the admitted worker transition has one. Binary version 70
+// is the first that can move live workers in place.
+constexpr inline uint64_t ProdigyWorkerBundleTransitionBindingMinimumVersion = 70;
 struct ProdigyWorkerBundleTransitionBinding {
   uint128_t operationID = 0;
   String sourceBundleSHA256;

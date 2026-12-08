@@ -1,8 +1,14 @@
 #pragma once
 
 // Unified binary version for both Brain and Neuron.
-// Bump this when shipping a new prodigy binary.
-constexpr inline uint64_t ProdigyBinaryVersion = 69;
+// Bump this when shipping a new prodigy binary. Every *MinimumVersion gate
+// must be reachable by this value; prodigy/version.gates.h asserts it.
+// Version 70 is the first release that can move live workers in place (the
+// protected worker bundle transition) and carries the private-retained and
+// authenticated-supersession upgrade paths. The unreleased
+// wip/multi-cluster-federation line numbered its binaries up to 129; when it
+// resumes, renumber its binary version and gates above main's.
+constexpr inline uint64_t ProdigyBinaryVersion = 70;
 
 // Versions 19 and 20 reject unknown Brain topics. This floor chooses the wire
 // vocabulary only; an authenticated, current-connection acknowledgement is

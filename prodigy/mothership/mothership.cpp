@@ -1,6 +1,7 @@
 #include <arpa/inet.h>
 #include <chrono>
 #include <prodigy/container.retirement.h>
+#include <prodigy/version.gates.h>
 #include <limits.h>
 #include <services/debug.h>
 #include <cctype>

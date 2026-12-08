@@ -104,7 +104,7 @@ enum class ProdigyBootstrapBundleSupersessionMode : uint8_t {
 
 // First release that can consume the frozen-authority checkpoint in generic
 // recovery. Older readers must never be installed with this boot input.
-inline constexpr uint64_t ProdigyAuthenticatedSupersessionCheckpointMinimumVersion = 128;
+inline constexpr uint64_t ProdigyAuthenticatedSupersessionCheckpointMinimumVersion = 70;
 
 class ProdigyBootstrapBundleSupersessionReceipt {
 public:

@@ -103,6 +103,15 @@ Still open:
   contract rejects any bootstrap or acknowledgement path, any digest literal
   in the gate, any change to the gate helper's signature or call sites, and
   any return beyond its three.
+- Binary version 70 is the first release that can move live workers in
+  place. The master refuses an update with live workers unless both the
+  running source and the target support the protected worker bundle
+  transition (`ProdigyWorkerBundleTransitionBindingMinimumVersion`).
+  A version 69 source is therefore a pre-receipt source and takes the
+  fresh-install policy above. That policy is unchanged and is not an
+  exception. The qualification's source bundle must be built at version 70
+  or later.
+
 ## Required qualification once admission is available
 
 Inputs are a source release pair, target release pair, one signed/approved

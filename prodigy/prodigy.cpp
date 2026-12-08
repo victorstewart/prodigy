@@ -1,4 +1,5 @@
 #include <prodigy/prodigy.h>
+#include <prodigy/version.gates.h>
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
 #include <prodigy/bootstrap.config.h>
