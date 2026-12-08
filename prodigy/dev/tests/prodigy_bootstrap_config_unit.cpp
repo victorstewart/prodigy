@@ -75,13 +75,14 @@ int main(void)
   suite.expect(parseProdigyBootstrapConfigJSON(json, parsed, &failure), "parse_rendered_json");
   suite.expect(equalBootstrapConfigs(config, parsed), "parse_roundtrip_equal");
 
-  String mixedJson = "{\"bootstrapPeers\":[{\"isBrain\":true,\"addresses\":[{\"address\":\"10.0.0.30\",\"cidr\":24}]},{\"isBrain\":false,\"addresses\":[{\"address\":\"10.0.0.31\",\"cidr\":24}]}],\"nodeRole\":\"brain\",\"controlSocketPath\":\"/tmp/x.sock\"}"_ctv;
+  const String mixedJson = "{\"bootstrapPeers\":[{\"isBrain\":true,\"addresses\":[{\"address\":\"10.0.0.30\",\"cidr\":24}]},{\"isBrain\":false,\"addresses\":[{\"address\":\"10.0.0.31\",\"cidr\":24}]}],\"nodeRole\":\"brain\",\"controlSocketPath\":\"/tmp/x.sock\"}"_ctv;
   suite.expect(parseProdigyBootstrapConfigJSON(mixedJson, parsed, &failure), "parse_peer_roles");
   suite.expect(parsed.bootstrapPeers.size() == 2, "parse_peer_roles_count");
   suite.expect(parsed.bootstrapPeers[0].isBrain, "parse_peer_role_brain");
   suite.expect(parsed.bootstrapPeers[1].isBrain == false, "parse_peer_role_neuron");
 
-  String invalidJson = "{\"bootstrapPeers\":[],\"controlSocketPath\":\"/tmp/x.sock\"}"_ctv;
+  String invalidJson = {};
+  invalidJson.assign("{\"bootstrapPeers\":[],\"controlSocketPath\":\"/tmp/x.sock\"}"_ctv);
   suite.expect(parseProdigyBootstrapConfigJSON(invalidJson, parsed, &failure) == false, "parse_rejects_missing_nodeRole");
   suite.expect(failure == "nodeRole required"_ctv, "parse_missing_nodeRole_failure");
 

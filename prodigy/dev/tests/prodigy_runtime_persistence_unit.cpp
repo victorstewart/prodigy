@@ -2394,7 +2394,8 @@ static void testMetricCheckpointPersistence(TestSuite& suite)
   reopened.close();
   {
     TidesDB raw(root.path, TidesDB::Durability::full);
-    String garbage("not-a-metric-frame"_ctv), failure = {};
+    const String garbage("not-a-metric-frame"_ctv);
+    String failure = {};
     suite.expect(raw.write("brain"_ctv, "metrics.v1.2.63"_ctv, garbage, &failure),
                  "metric_checkpoint_writes_unpublished_garbage_fixture");
     raw.close();
@@ -2468,7 +2469,7 @@ static void testMetricCheckpointPersistence(TestSuite& suite)
     const bool readCommitted = raw.read("brain"_ctv, "snapshot"_ctv, committed, &failure) &&
         BitseryEngine::deserializeSafe(committed, stored) && stored.checkpoint.slot != 0;
     referencedKey.snprintf<"metrics.v1.{itoa}.{itoa}"_ctv>(unsigned(stored.checkpoint.slot), unsigned(stored.checkpoint.frame));
-    String garbage("corrupt-referenced-metric-frame"_ctv);
+    const String garbage("corrupt-referenced-metric-frame"_ctv);
     suite.expect(readCommitted && raw.write("brain"_ctv, referencedKey, garbage, &failure),
                  "metric_checkpoint_corrupts_referenced_rollover_frame");
     raw.close();

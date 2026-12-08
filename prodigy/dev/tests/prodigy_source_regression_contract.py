@@ -9,6 +9,15 @@ people or other programs read must use `{itoa}`, and 128-bit identities
 `{itoh}`. Keys and digest inputs are text too: raw integer bytes can contain
 NUL, which truncates any tag later read back through `c_str()`, and they
 silently change meaning when a field's width changes.
+
+A mutable String must not be initialized from a `_ctv` literal.
+
+`String x = "text"_ctv;` makes `x` a read-only view of the literal. Basics then
+refuses every write to it without reporting an error: `append` drops its bytes
+and `assign` leaves `x` empty. Keys and digest inputs built this way silently
+lose everything after the literal. Declare read-only text `const String`, which
+the compiler then protects, and build mutable text with `String x = {};
+x.assign("text"_ctv);`.
 """
 
 from pathlib import Path
@@ -98,6 +107,105 @@ def scanned_sources():
             if any(part in text_path for part in EXCLUDED_PARTS):
                 continue
             yield path
+
+
+LITERAL_STRING_DECLARATION = re.compile(
+    r'(?<![\w:])String\s+([A-Za-z_]\w*)\s*(?:=|\(|\{)\s*"(?:[^"\\\n]|\\.)*"_ctv')
+
+
+def mutable_literal_string_findings(text, label="<text>"):
+    findings = []
+    for match in LITERAL_STRING_DECLARATION.finditer(text):
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        prefix = text[line_start:match.start()]
+        if re.search(r'\b(?:const|constexpr)\b', prefix) or prefix.lstrip().startswith("//"):
+            continue
+        line = text.count("\n", 0, match.start()) + 1
+        findings.append(f"{label}:{line}: mutable String {match.group(1)} initialized from a _ctv literal")
+    return findings
+
+
+LITERAL_STRING_ASSIGNMENT = re.compile(r'^\s*([A-Za-z_][\w.\->\[\]]*)\s*=\s*"(?:[^"\\\n]|\\.)*"_ctv\s*;', re.M)
+IN_PLACE_STRING_WRITE = (r'\s*\.\s*(?:append\w*|alignedAppend|assign\w*|need|reserve|resize|snprintf\w*|writeBytes|setTail|'
+                         r'addNullTerminator|shiftAppend)\s*[<(]')
+
+
+def literal_view_write_findings(text, label="<text>", window=200):
+    """A String assigned a literal is a read-only view until it is reset or reassigned."""
+    findings = []
+    lines = text.split("\n")
+    for match in LITERAL_STRING_ASSIGNMENT.finditer(text):
+        name = re.escape(match.group(1))
+        root = re.escape(re.split(r'\.|->|\[', match.group(1))[0])
+        first = text.count("\n", 0, match.start())
+        for index in range(first + 1, min(len(lines), first + window)):
+            line = lines[index]
+            if line.startswith("}") or re.search(r'[\w>]\s+' + root + r'\s*(?:=(?!=)|;|\{|\()', line):
+                break
+            if re.search(r'(?<![\w.>])' + name + r'\s*(?:=(?!=)|\.\s*(?:reset|secureReset)\s*\()', line):
+                break
+            if re.search(r'(?<![\w.>])' + name + IN_PLACE_STRING_WRITE, line):
+                findings.append(f"{label}:{index + 1}: {match.group(1)} is written in place while it views a _ctv literal")
+                break
+    return findings
+
+
+def literal_string_sources():
+    for directory in SCANNED_DIRECTORIES:
+        for path in sorted((ROOT / directory).rglob("*")):
+            if path.suffix in (".h", ".cpp") and "/.run/" not in "/" + str(path.relative_to(ROOT)):
+                yield path
+
+
+class MutableLiteralStringContract(unittest.TestCase):
+    def test_scanner_rejects_mutable_literal_strings(self):
+        for sample in (
+            'String binding = "prefix-v1"_ctv;\nbinding.append(parentBytes);',
+            '    String key = "stateful-reseed:"_ctv, identity, encoded;',
+            'String path("/var/lib/"_ctv);',
+            'static String failure{"failed \\"quoted\\""_ctv};',
+        ):
+            self.assertEqual(len(mutable_literal_string_findings(sample)), 1, sample)
+
+    def test_scanner_accepts_const_and_owned_strings(self):
+        for sample in (
+            'const String prefix = "projects/"_ctv;',
+            'static inline const String failurePrefix = "[mothership-final] "_ctv;',
+            'String binding = {};\nbinding.assign("prefix-v1"_ctv);',
+            'constexpr auto header = "PRODIGY"_ctv;',
+            '// String example = "text"_ctv;',
+            'std::vector<String> names = {String("a"_ctv)};',
+        ):
+            self.assertEqual(mutable_literal_string_findings(sample), [], sample)
+
+    def test_scanner_rejects_in_place_writes_to_literal_views(self):
+        sample = 'plan.configPath = "/opt/guest.json"_ctv;\nrun(plan);\nplan.configPath.assign("relative.json"_ctv);'
+        self.assertEqual(len(literal_view_write_findings(sample)), 1)
+        self.assertEqual(len(literal_view_write_findings('key = "a"_ctv;\nkey.append(identity);')), 1)
+
+    def test_scanner_accepts_reset_or_reassigned_literal_views(self):
+        for sample in (
+            'type = "c3"_ctv;\nuse(type);\ntype.reset();\ntype.append("x"_ctv);',
+            'path = "a"_ctv;\npath = "b"_ctv;\nother.append(path);',
+            'value = "a"_ctv;\nvalueCopy.assign(value);',
+            'op.request.user = "root"_ctv;\n}\n\nstatic void next()\n{\n  op.request.user.assign("root"_ctv);',
+            'op.request.user = "root"_ctv;\nPendingOperation op = {};\nop.request.user.assign("root"_ctv);',
+        ):
+            self.assertEqual(literal_view_write_findings(sample), [], sample)
+
+    def test_sources_never_write_literal_views_in_place(self):
+        findings = []
+        for path in literal_string_sources():
+            text = path.read_text(errors="replace")
+            findings.extend(literal_view_write_findings(text, str(path.relative_to(ROOT))))
+        self.assertEqual(findings, [], "\n".join(findings))
+
+    def test_sources_never_declare_mutable_literal_strings(self):
+        findings = []
+        for path in literal_string_sources():
+            text = path.read_text(errors="replace")
+            findings.extend(mutable_literal_string_findings(text, str(path.relative_to(ROOT))))
+        self.assertEqual(findings, [], "\n".join(findings))
 
 
 class SnprintfIntegerFormatContract(unittest.TestCase):

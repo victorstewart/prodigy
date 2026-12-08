@@ -2258,19 +2258,22 @@ public:
   {
     if (osUpdatePersistencePending)
     {
-      String failure = "os update persistence already pending"_ctv;
+      String failure = {};
+      failure.assign("os update persistence already pending"_ctv);
       completion(false, std::move(failure));
       return;
     }
     if (targetOSID.empty() || targetOSVersionID.empty() || updateCommand.empty())
     {
-      String failure = "os update target is incomplete"_ctv;
+      String failure = {};
+      failure.assign("os update target is incomplete"_ctv);
       completion(false, std::move(failure));
       return;
     }
     if (!ensurePersistentWriter())
     {
-      String failure = "persistent writer unavailable for os update"_ctv;
+      String failure = {};
+      failure.assign("persistent writer unavailable for os update"_ctv);
       completion(false, std::move(failure));
       return;
     }

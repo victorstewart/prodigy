@@ -94,8 +94,8 @@ public:
 
   void request(void)
   {
-    String url = "https://management.azure.com/subscriptions/test"_ctv;
-    String body = "{}"_ctv;
+    const String url = "https://management.azure.com/subscriptions/test"_ctv;
+    const String body = "{}"_ctv;
     result = co_await transport.send(
         &stack,
         transport.request(MultiCurlClient::Method::patch, url, "management.azure.com"_ctv, &body));

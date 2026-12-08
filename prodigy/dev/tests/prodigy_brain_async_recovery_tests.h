@@ -12,7 +12,7 @@ static void testAsyncMaterializedRecoveryAcceptance(TestSuite& suite)
   BrainBase *savedBrain = thisBrain;
   thisBrain = &brain;
   constexpr uint16_t applicationID = 63112;
-  String name = "materialized-recovery-test"_ctv;
+  const String name = "materialized-recovery-test"_ctv;
   brain.reservedApplicationIDsByName.insert_or_assign(name, applicationID);
   brain.reservedApplicationNamesByID.insert_or_assign(applicationID, name);
   auto *active = new ApplicationDeployment();
@@ -1078,7 +1078,7 @@ static void testAsyncRetainedStatefulRearmAcceptance(TestSuite& suite)
   constexpr uint16_t applicationID = 63'114;
   constexpr uint64_t versionID = 91;
   const uint64_t deploymentID = (uint64_t(applicationID) << 48) | versionID;
-  String applicationName = "retained-rearm-test"_ctv;
+  const String applicationName = "retained-rearm-test"_ctv;
   brain.reservedApplicationIDsByName.insert_or_assign(applicationName, applicationID);
   brain.reservedApplicationNamesByID.insert_or_assign(applicationID, applicationName);
 
@@ -1572,7 +1572,7 @@ static void testMaterializedRecoveryBlockers(TestSuite& suite)
   thisBrain = &brain;
   brain.weAreMaster = true;
   brain.ignited = true;
-  String name = "materialized-recovery-blocker-test"_ctv;
+  const String name = "materialized-recovery-blocker-test"_ctv;
   brain.reservedApplicationNamesByID.insert_or_assign(applicationID, name);
   Mothership mothership = {};
   mothership.isFixedFile = true;

@@ -956,8 +956,8 @@ static int retainedPrecheckpointFailures(void)
 
   Request request = {};
   request.clusterUUID = prior.brainConfig.clusterUUID;
-  String priorBlob = "retained-precheckpoint-installed-bundle"_ctv;
-  String currentBlob = "retained-precheckpoint-successor-bundle"_ctv;
+  const String priorBlob = "retained-precheckpoint-installed-bundle"_ctv;
+  const String currentBlob = "retained-precheckpoint-successor-bundle"_ctv;
   String previousDigest = {}, currentDigest = {};
   expect(prodigyComputeSHA256Hex(priorBlob, previousDigest), "precheckpoint_prior_digest_constructs");
   expect(prodigyComputeSHA256Hex(currentBlob, currentDigest), "precheckpoint_current_digest_constructs");
@@ -2325,7 +2325,7 @@ int main()
   }
 
   Request request;request.clusterUUID=1;
-  String interruptedBundle = "retained-recovery-interrupted-update-bundle"_ctv;
+  const String interruptedBundle = "retained-recovery-interrupted-update-bundle"_ctv;
   assert(prodigyComputeSHA256Hex(interruptedBundle,request.bundleSHA));
   String bytes;BitseryEngine::serialize(bytes,request);Request decoded;
   assert(BitseryEngine::deserializeSafe(bytes,decoded) && decoded.clusterUUID==1 && decoded.bundleSHA==request.bundleSHA);
@@ -2553,7 +2553,8 @@ int main()
   rejectedBeforeAdmission.workerExpectedBundleSHA256=request.bundleSHA;
   rejectedBeforeAdmission.workerFailure.assign("current master authority is not durably acknowledged by every registered peer"_ctv);
   assert(mothershipRetainedRecoveryCanReplaceUpdate(rejectedBeforeAdmissionSnapshot,request.bundleSHA,{}));
-  String rejectedCandidateBlob = "rejected-pre-admission-candidate"_ctv, rejectedCandidateSHA = {};
+  const String rejectedCandidateBlob = "rejected-pre-admission-candidate"_ctv;
+  String rejectedCandidateSHA = {};
   assert(prodigyComputeSHA256Hex(rejectedCandidateBlob, rejectedCandidateSHA));
   auto differentRejectedCandidate = rejectedBeforeAdmissionSnapshot;
   differentRejectedCandidate.masterAuthority.runtimeState.updateSelf.bundleBlob = rejectedCandidateBlob;
@@ -2669,7 +2670,8 @@ int main()
   // A later phase-one echo collection can retain the known earlier
   // digest failure. Echoes are from the old coordinator and need
   // only be unique known peers; they are not the successor cohort.
-  String interruptedEchoBlob="mixed-interrupted-echo-bundle"_ctv,interruptedEchoSHA={};
+  const String interruptedEchoBlob = "mixed-interrupted-echo-bundle"_ctv;
+  String interruptedEchoSHA={};
   assert(prodigyComputeSHA256Hex(interruptedEchoBlob,interruptedEchoSHA));
   auto mixedEchoWitness=snapshot;
   mixedEchoWitness.masterAuthority.runtimeState.updateSelf={};
@@ -2726,7 +2728,8 @@ int main()
       schema4Request.machines[machine].observedCreatedAtMs.push_back(1790040000000LL+replica);
     }
   }
-  String schema4Blob="sealed-schema-four-interrupted-bundle"_ctv,schema4InterruptedSHA={};
+  const String schema4Blob = "sealed-schema-four-interrupted-bundle"_ctv;
+  String schema4InterruptedSHA={};
   assert(prodigyComputeSHA256Hex(schema4Blob,schema4InterruptedSHA));
   auto schema4Witness=snapshot; schema4Witness.masterAuthority.runtimeState.updateSelf={};
   assert(mothershipPrepareRetainedRecoverySnapshot(schema4Witness,schema4Request.plans,schema4Request.machines,

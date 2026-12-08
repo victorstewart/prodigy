@@ -718,7 +718,7 @@ public:
     isBrain = false;
     private4 = {};
 
-    String metadataPath = "/metadata/instance?api-version=2021-02-01"_ctv;
+    const String metadataPath = "/metadata/instance?api-version=2021-02-01"_ctv;
     AzureHttpTransport transport(providerServices.http, providerServices.delay, providerServices.operationDeadline);
     MultiCurlClient::Result metadata = co_await transport.send(
         coro,
@@ -1568,7 +1568,7 @@ private:
       return true;
     }
 
-    String directPrefix = "/subscriptions/"_ctv;
+    const String directPrefix = "/subscriptions/"_ctv;
     if (azureHasPrefix(providerPool, directPrefix))
     {
       prefixID.assign(providerPool);
@@ -1592,7 +1592,7 @@ private:
     nicID.clear();
     ipConfigName.clear();
 
-    String marker = "/ipConfigurations/"_ctv;
+    const String marker = "/ipConfigurations/"_ctv;
     int64_t markerOffset = -1;
     for (uint64_t index = 0; index + marker.size() <= ipConfigurationID.size(); ++index)
     {
@@ -2325,8 +2325,8 @@ private:
       co_return false;
     }
 
-    String vnetName = "prodigy-vnet"_ctv;
-    String subnetName = "prodigy-subnet"_ctv;
+    const String vnetName = "prodigy-vnet"_ctv;
+    const String subnetName = "prodigy-subnet"_ctv;
     subnetID.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/virtualNetworks/{}/subnets/{}"_ctv>(subscriptionID, resourceGroup, vnetName, subnetName);
 
     String url = {};
@@ -3767,7 +3767,7 @@ public:
     url.snprintf<"https://management.azure.com{}/restart?api-version=2025-04-01"_ctv>(cloudID);
     String response;
     failure.clear();
-    String body = "{}"_ctv;
+    const String body = "{}"_ctv;
     (void)co_await sendARM(coro, MultiCurlClient::Method::post, url, &body, response, failure);
   }
 

@@ -1126,12 +1126,12 @@ int main(void)
         setReceiveTimeout(edgeFD);
         setReceiveTimeout(gatewayFD);
 
-        String edgePayload = "edge-to-gateway"_ctv;
+        const String edgePayload = "edge-to-gateway"_ctv;
         uint8_t edgeBuffer[32] = {};
         suite.expect(sendAll(edgeFD, edgePayload, relayFailure), "tunnel_provider_relay_accepts_edge_bytes");
         suite.expect(readExact(gatewayFD, edgeBuffer, edgePayload.size(), relayFailure) && std::memcmp(edgeBuffer, edgePayload.data(), edgePayload.size()) == 0, "tunnel_provider_relay_edge_to_gateway");
 
-        String gatewayPayload = "gateway-to-edge"_ctv;
+        const String gatewayPayload = "gateway-to-edge"_ctv;
         uint8_t gatewayBuffer[32] = {};
         suite.expect(sendAll(gatewayFD, gatewayPayload, relayFailure), "tunnel_provider_relay_accepts_gateway_bytes");
         suite.expect(readExact(edgeFD, gatewayBuffer, gatewayPayload.size(), relayFailure) && std::memcmp(gatewayBuffer, gatewayPayload.data(), gatewayPayload.size()) == 0, "tunnel_provider_relay_gateway_to_edge");
@@ -1895,7 +1895,7 @@ int main(void)
                   }
                 });
 
-                String garbage = "not-tls"_ctv;
+                const String garbage = "not-tls"_ctv;
                 (void)::send(clientFD, garbage.data(), garbage.size(), 0);
                 (void)::shutdown(clientFD, SHUT_RDWR);
                 ::close(clientFD);

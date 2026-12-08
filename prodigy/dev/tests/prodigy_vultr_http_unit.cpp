@@ -99,8 +99,8 @@ public:
 
   void request(void)
   {
-    String url = "https://api.vultr.com/v2/instances/id"_ctv;
-    String body = "{}"_ctv;
+    const String url = "https://api.vultr.com/v2/instances/id"_ctv;
+    const String body = "{}"_ctv;
     result = co_await transport.send(
         &stack, transport.request(MultiCurlClient::Method::patch, url, &body));
     requestComplete = true;
@@ -161,7 +161,7 @@ int main(void)
   delay.complete();
   suite.expect(probe.delayComplete, "vultr_wait_resumes_on_timeout");
 
-  String currentClusterTag = "prodigy-cluster-0xceeb1c637962329d459ff49553b49f24"_ctv;
+  const String currentClusterTag = "prodigy-cluster-0xceeb1c637962329d459ff49553b49f24"_ctv;
   Vector<String> tags = {};
   for (uint32_t i = 0; i < 48; ++i)
   {

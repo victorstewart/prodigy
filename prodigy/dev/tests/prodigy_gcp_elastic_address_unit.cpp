@@ -296,9 +296,9 @@ static void testDurablePlanAndStableMutationIDs(TestSuite& suite)
                "durable_prepare_is_read_only_and_captures_plan");
 
   GcpElasticAddressPlanV1 decoded;
-  String expectedProject = "project"_ctv;
-  String expectedRegion = "region"_ctv;
-  String expectedZone = "zone-a"_ctv;
+  const String expectedProject = "project"_ctv;
+  const String expectedRegion = "region"_ctv;
+  const String expectedZone = "zone-a"_ctv;
   suite.expect(GcpElasticAddressTransaction::decodePlan(plan, decoded,
                                                        &expectedProject,
                                                        &expectedRegion,

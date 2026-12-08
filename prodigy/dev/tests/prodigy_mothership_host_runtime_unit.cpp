@@ -155,7 +155,7 @@ static bool runActualRuntimeScenario(void)
         servicesInjected = bool(services.http);
         inlineOnWorker = std::this_thread::get_id() != mainThread;
       });
-      String credential = "unit-test-vultr-credential"_ctv;
+      const String credential = "unit-test-vultr-credential"_ctv;
       bool vultrRan = runtime.run([&](ProdigyProviderServices services, CoroutineStack *coro) -> void {
         VultrHttpTransport transport(services.http, services.delay,
                                      MultiCurlClient::Clock::now() + std::chrono::seconds(1), credential);

@@ -133,7 +133,7 @@ int main()
     String stagePath = storeRoot.path;
     stagePath.append("/.artifact-io-malformed.stage"_ctv);
     ContainerStore::PreparedAppArtifact prepared = {};
-    String malformed = "not a Discombobulator artifact"_ctv;
+    const String malformed = "not a Discombobulator artifact"_ctv;
     String digest = {};
     String failure = {};
     (void)prodigyComputeSHA256Hex(malformed, digest, &failure);

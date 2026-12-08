@@ -486,7 +486,8 @@ static bool persistentMapProbeContains(const PersistentMapSerializationProbe& pr
 static void testClearPersistentSecretStringSkipsBorrowedViews(TestSuite& suite)
 {
   // A literal-backed String borrows .rodata; scrubbing it would fault.
-  String literal = "literal-secret"_ctv;
+  String literal = {};
+  literal = "literal-secret"_ctv;
   suite.expect(!literal.ownsMemory(), "clear_persistent_secret_literal_fixture_is_borrowed");
   prodigyClearPersistentSecretString(literal);
   suite.expect(literal.empty(), "clear_persistent_secret_skips_literal_view");

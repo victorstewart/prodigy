@@ -1665,7 +1665,7 @@ int main(void)
 
   uint64_t parsed = 0;
   char processState = 0;
-  String processStat = "917 (provider ) with spaces) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 123456 0\n"_ctv;
+  const String processStat = "917 (provider ) with spaces) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 123456 0\n"_ctv;
   suite.expect(mothershipVDCParseStat(processStat, 917, parsed, processState) && parsed == 123456 && processState == 'S',
                "recovery_stat_handles_spaces_and_parentheses");
   suite.expect(mothershipVDCParseStat(processStat, 918, parsed, processState) == false, "recovery_stat_rejects_pid_mismatch");

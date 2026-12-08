@@ -289,7 +289,7 @@ int main(void)
   }
 
   {
-    String az = "us-east-1a"_ctv;
+    const String az = "us-east-1a"_ctv;
     suite.expect(awsRackUUIDFromAvailabilityZone(az) != 0, "aws_rack_uuid_from_availability_zone_nonzero");
     suite.expect(
         awsRackUUIDFromAvailabilityZone("us-east-1a"_ctv) != awsRackUUIDFromAvailabilityZone("us-east-1b"_ctv),
@@ -319,7 +319,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"id\":\"1234567890\",\"zone\":\"https://www.googleapis.com/compute/v1/projects/test-project/zones/us-central1-a\"}"_ctv;
+    const String json = "{\"id\":\"1234567890\",\"zone\":\"https://www.googleapis.com/compute/v1/projects/test-project/zones/us-central1-a\"}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "gcp_zone_fallback_json_parses");
 
@@ -394,11 +394,11 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"id\":\"1234567890\",\"zone\":\"projects/test-project/zones/us-central1-a\",\"resourceStatus\":{\"physicalHost\":\"host-42\"}}"_ctv;
+    const String json = "{\"id\":\"1234567890\",\"zone\":\"projects/test-project/zones/us-central1-a\",\"resourceStatus\":{\"physicalHost\":\"host-42\"}}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "gcp_physical_host_json_parses");
 
-    String zoneText = "us-central1-a"_ctv;
+    const String zoneText = "us-central1-a"_ctv;
     if (parsed)
     {
       suite.expect(gcpExtractRackUUID(doc, zoneText) == gcpHashRackIdentity("host-42"), "gcp_rack_uuid_prefers_physical_host");
@@ -430,7 +430,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element sku = {};
-    String json = "{\"capabilities\":[{\"name\":\"vCPUs\",\"value\":\"2\"},{\"name\":\"MemoryGB\",\"value\":\"8\"}]}"_ctv;
+    const String json = "{\"capabilities\":[{\"name\":\"vCPUs\",\"value\":\"2\"},{\"name\":\"MemoryGB\",\"value\":\"8\"}]}"_ctv;
     bool parsed = parseJSON(json, parser, sku);
     suite.expect(parsed, "azure_machine_type_resources_json_parses");
 
@@ -446,7 +446,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element vm = {};
-    String json = "{\"properties\":{\"storageProfile\":{\"osDisk\":{\"diskSizeGB\":32},\"dataDisks\":[{\"diskSizeGB\":64}]}}}"_ctv;
+    const String json = "{\"properties\":{\"storageProfile\":{\"osDisk\":{\"diskSizeGB\":32},\"dataDisks\":[{\"diskSizeGB\":64}]}}}"_ctv;
     bool parsed = parseJSON(json, parser, vm);
     suite.expect(parsed, "azure_vm_storage_json_parses");
 
@@ -476,7 +476,7 @@ int main(void)
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
     String failure = {};
-    String json = "{\"value\":[{\"tags\":{\"app\":\"prodigy\"},\"location\":\"northcentralus\"}]}"_ctv;
+    const String json = "{\"value\":[{\"tags\":{\"app\":\"prodigy\"},\"location\":\"northcentralus\"}]}"_ctv;
     bool parsed = azureParseVMListDocument(json, parser, doc, &failure);
     suite.expect(parsed, "azure_vm_list_json_parses");
     suite.expect(failure.size() == 0, "azure_vm_list_json_parse_failure_cleared");
@@ -487,7 +487,8 @@ int main(void)
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
     String failure = {};
-    String json = "{\"value\":["_ctv;
+    String json = {};
+    json.assign("{\"value\":["_ctv);
     bool parsed = azureParseVMListDocument(json, parser, doc, &failure);
     suite.expect(!parsed, "azure_vm_list_json_invalid_rejected");
     suite.expect(failure.size() > 0, "azure_vm_list_json_invalid_failure_reported");
@@ -518,7 +519,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"id\":\"/subscriptions/s/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-a\",\"location\":\"eastus\",\"zones\":[\"2\"],\"properties\":{\"instanceView\":{\"platformFaultDomain\":3}}}"_ctv;
+    const String json = "{\"id\":\"/subscriptions/s/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-a\",\"location\":\"eastus\",\"zones\":[\"2\"],\"properties\":{\"instanceView\":{\"platformFaultDomain\":3}}}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "azure_zone_fault_domain_json_parses");
 
@@ -534,7 +535,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"id\":\"/subscriptions/s/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-b\",\"location\":\"eastus2\",\"zones\":[\"1\"]}"_ctv;
+    const String json = "{\"id\":\"/subscriptions/s/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-b\",\"location\":\"eastus2\",\"zones\":[\"1\"]}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "azure_zone_fallback_json_parses");
 
@@ -550,7 +551,7 @@ int main(void)
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
     String failure = {};
-    String json = "{\"access_token\":\"token\",\"client_id\":\"client\",\"expires_in\":\"86400\",\"expires_on\":\"1774239280\",\"resource\":\"https://management.azure.com/\",\"token_type\":\"Bearer\"}"_ctv;
+    const String json = "{\"access_token\":\"token\",\"client_id\":\"client\",\"expires_in\":\"86400\",\"expires_on\":\"1774239280\",\"resource\":\"https://management.azure.com/\",\"token_type\":\"Bearer\"}"_ctv;
     bool parsed = azureParseJSONDocument(json, parser, doc, &failure, "azure managed identity token json parse failed"_ctv);
     suite.expect(parsed, "azure_managed_identity_token_json_parses");
     suite.expect(failure.size() == 0, "azure_managed_identity_token_json_parse_failure_cleared");
@@ -565,7 +566,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"id\":\"abc123\",\"region\":\"ewr\",\"plan\":\"vc2-2c-4gb\",\"host_id\":\"node-77\"}"_ctv;
+    const String json = "{\"id\":\"abc123\",\"region\":\"ewr\",\"plan\":\"vc2-2c-4gb\",\"host_id\":\"node-77\"}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "vultr_explicit_rack_json_parses");
 
@@ -578,7 +579,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"region\":\"ewr\",\"plan\":\"vc2-2c-4gb\"}"_ctv;
+    const String json = "{\"region\":\"ewr\",\"plan\":\"vc2-2c-4gb\"}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "vultr_region_plan_fallback_json_parses");
 
@@ -595,8 +596,8 @@ int main(void)
     simdjson::dom::element first = {};
     simdjson::dom::parser secondParser;
     simdjson::dom::element second = {};
-    String firstJSON = "{\"id\":\"instance-a\",\"region\":\"ewr\",\"plan\":\"vc2-2c-4gb\"}"_ctv;
-    String secondJSON = "{\"id\":\"instance-b\",\"region\":\"ewr\",\"plan\":\"vc2-2c-4gb\"}"_ctv;
+    const String firstJSON = "{\"id\":\"instance-a\",\"region\":\"ewr\",\"plan\":\"vc2-2c-4gb\"}"_ctv;
+    const String secondJSON = "{\"id\":\"instance-b\",\"region\":\"ewr\",\"plan\":\"vc2-2c-4gb\"}"_ctv;
     bool firstParsed = parseJSON(firstJSON, firstParser, first);
     bool secondParsed = parseJSON(secondJSON, secondParser, second);
     suite.expect(firstParsed && secondParsed, "vultr_instance_rack_fallback_json_parses");
@@ -611,7 +612,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"id\":\"vx1-g-2c-8g\",\"type\":\"vx1\",\"cpu_vendor\":\"AMD\"}"_ctv;
+    const String json = "{\"id\":\"vx1-g-2c-8g\",\"type\":\"vx1\",\"cpu_vendor\":\"AMD\"}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "vultr_plan_cpu_capability_json_parses");
 
@@ -629,7 +630,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"id\":\"mystery-plan\",\"type\":\"mystery\",\"cpu_vendor\":\"MysteryCPU\"}"_ctv;
+    const String json = "{\"id\":\"mystery-plan\",\"type\":\"mystery\",\"cpu_vendor\":\"MysteryCPU\"}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "vultr_plan_cpu_capability_unknown_vendor_json_parses");
 
@@ -645,7 +646,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"plans\":[{\"id\":\"vc2-1c-1gb\",\"type\":\"vc2\",\"cpu_vendor\":\"AMD\"}],\"meta\":{\"total\":159,\"links\":{\"next\":\"bmV4dF9fdmNnLWExMDAtM2MtMzBnLTIwdnJhbQ==\",\"prev\":\"\"}}}"_ctv;
+    const String json = "{\"plans\":[{\"id\":\"vc2-1c-1gb\",\"type\":\"vc2\",\"cpu_vendor\":\"AMD\"}],\"meta\":{\"total\":159,\"links\":{\"next\":\"bmV4dF9fdmNnLWExMDAtM2MtMzBnLTIwdnJhbQ==\",\"prev\":\"\"}}}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "vultr_plan_page_cursor_json_parses");
 
@@ -676,7 +677,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"plans\":[{\"id\":\"vx1-g-2c-8g\",\"type\":\"vx1\",\"cpu_vendor\":\"AMD\",\"storage_type\":\"block_storage\"}],\"meta\":{\"total\":159,\"links\":{\"next\":\"\",\"prev\":\"cHJldl9fdmNnLWExNi0xMmMtMTI4Zy0zMnZyYW0=\"}}}"_ctv;
+    const String json = "{\"plans\":[{\"id\":\"vx1-g-2c-8g\",\"type\":\"vx1\",\"cpu_vendor\":\"AMD\",\"storage_type\":\"block_storage\"}],\"meta\":{\"total\":159,\"links\":{\"next\":\"\",\"prev\":\"cHJldl9fdmNnLWExNi0xMmMtMTI4Zy0zMnZyYW0=\"}}}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "vultr_plan_page_match_json_parses");
 
@@ -713,7 +714,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"v6_main_ip\":\"2001:19f0:6001:48e4:5400:06ff:fe05:9ea6\"}"_ctv;
+    const String json = "{\"v6_main_ip\":\"2001:19f0:6001:48e4:5400:06ff:fe05:9ea6\"}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "vultr_public_ipv6_json_parses");
 
@@ -728,7 +729,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"id\":\"instance-with-vpc\",\"main_ip\":\"45.76.166.5\",\"v6_main_ip\":\"2001:19f0:6001:48e4:5400:06ff:fe05:9ea6\",\"internal_ip\":\"10.1.96.3\",\"plan\":\"vc2-4c-8gb\",\"region\":\"ewr\",\"tags\":[\"brain\"]}"_ctv;
+    const String json = "{\"id\":\"instance-with-vpc\",\"main_ip\":\"45.76.166.5\",\"v6_main_ip\":\"2001:19f0:6001:48e4:5400:06ff:fe05:9ea6\",\"internal_ip\":\"10.1.96.3\",\"plan\":\"vc2-4c-8gb\",\"region\":\"ewr\",\"tags\":[\"brain\"]}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "vultr_vpc_public_ipv6_machine_json_parses");
 
@@ -760,7 +761,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"internal_ip\":\"10.1.96.3\"}"_ctv;
+    const String json = "{\"internal_ip\":\"10.1.96.3\"}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "vultr_internal_ipv4_json_parses");
 
@@ -849,7 +850,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"label\":\"ntg-vultr-vx1-g-2c-8g-1774231035507-boot - Bootable Storage Disk\",\"attached_to_instance\":\"\",\"attached_to_instance_label\":\"\"}"_ctv;
+    const String json = "{\"label\":\"ntg-vultr-vx1-g-2c-8g-1774231035507-boot - Bootable Storage Disk\",\"attached_to_instance\":\"\",\"attached_to_instance_label\":\"\"}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "vultr_boot_block_json_parses");
 
@@ -863,7 +864,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"vpcs\":[{\"id\":\"ee803b61-0fbd-4bd2-a312-04d4bfb86618\",\"ip_address\":\"10.1.96.3\"}]}"_ctv;
+    const String json = "{\"vpcs\":[{\"id\":\"ee803b61-0fbd-4bd2-a312-04d4bfb86618\",\"ip_address\":\"10.1.96.3\"}]}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "vultr_attached_vpc_json_parses");
 
@@ -878,7 +879,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"instances\":[{\"id\":\"instance-a\",\"label\":\"other\"},{\"id\":\"instance-b\",\"label\":\"ntg-vultr-vx1-g-2c-8g-123\"}]}"_ctv;
+    const String json = "{\"instances\":[{\"id\":\"instance-a\",\"label\":\"other\"},{\"id\":\"instance-b\",\"label\":\"ntg-vultr-vx1-g-2c-8g-123\"}]}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "vultr_create_recovery_list_json_parses");
     if (parsed)
@@ -896,7 +897,7 @@ int main(void)
   }
 
   {
-    String clusterUUID = "0d05b0c6179e4d93e8bfbf02c3b4edd1"_ctv;
+    const String clusterUUID = "0d05b0c6179e4d93e8bfbf02c3b4edd1"_ctv;
     String firstLabel = {};
     String firstHostname = {};
     String repeatedLabel = {};
@@ -951,7 +952,7 @@ int main(void)
   {
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    String json = "{\"instances\":[{\"id\":\"instance-a\",\"label\":\"stable-label\"},{\"id\":\"instance-b\",\"label\":\"stable-label\"}]}"_ctv;
+    const String json = "{\"instances\":[{\"id\":\"instance-a\",\"label\":\"stable-label\"},{\"id\":\"instance-b\",\"label\":\"stable-label\"}]}"_ctv;
     bool parsed = parseJSON(json, parser, doc);
     suite.expect(parsed, "vultr_duplicate_recovery_inventory_json_parses");
     if (parsed)
@@ -1255,7 +1256,7 @@ int main(void)
     CoroutineStack stack = {};
     String failure = {};
     uint32_t destroyed = 99;
-    String clusterUUID = "0123456789abcdef0123456789abcdef"_ctv;
+    const String clusterUUID = "0123456789abcdef0123456789abcdef"_ctv;
     provider.destroyClusterMachines(&stack, clusterUUID, destroyed, failure);
     suite.expect(stack.hasSuspendedCoroutines() && http.requests.size() == 1,
                  "vultr_cluster_cleanup_lists_tagged_vms_before_vpc_cleanup");
@@ -1353,7 +1354,7 @@ int main(void)
     CoroutineStack stack = {};
     String failure = {};
     uint32_t destroyed = 0;
-    String clusterUUID = "0123456789abcdef0123456789abcdef"_ctv;
+    const String clusterUUID = "0123456789abcdef0123456789abcdef"_ctv;
     provider.destroyClusterMachines(&stack, clusterUUID, destroyed, failure);
     http.complete(MultiCurlClient::Status::success, 200, R"json({"instances":[]})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[]})json"_ctv);

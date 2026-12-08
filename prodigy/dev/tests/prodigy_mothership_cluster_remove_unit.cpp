@@ -643,7 +643,7 @@ int main(void)
                    mothershipBuildOfflineDNSCleanupInventory(missingPath, clusterUUID, true, inventory, failure) == false,
                    "offline_public_recovery_missing_local_record_rejected");
       String malformedPath = {}; malformedPath.assign(directory); malformedPath.append("/malformed-local"_ctv);
-      String malformedRecord = "not-a-persistent-local-state"_ctv;
+      const String malformedRecord = "not-a-persistent-local-state"_ctv;
       bool wroteMalformedLocalRecord = false;
       if (writeOfflinePublicRecoveryState(malformedPath, snapshot, nullptr, failure))
       {
@@ -1319,10 +1319,16 @@ int main(void)
                  "machine_resize_builds_pinned_resize_command");
     suite.expect(mothershipBuildMachineResizeGuestShutdownCommand(plan, command, &failure) && stringContains(command, "systemd-detect-virt") && stringContains(command, "prodigy-mothership-resize-abcd0000-0000-4000-8000-000000000001") && stringContains(command, "systemctl poweroff"),
                  "machine_resize_builds_guarded_guest_shutdown_command");
-    plan.supervisorSHA256.assign("not-a-digest"_ctv);
-    suite.expect(!mothershipBuildMachineResizeCommand(plan, MothershipMachineResizePhase::resize, command, &failure), "machine_resize_rejects_unpinned_executable");
-    plan.supervisorSHA256 = plan.configSHA256; plan.configPath.assign("relative.json"_ctv);
-    suite.expect(!mothershipBuildMachineResizeCommand(plan, MothershipMachineResizePhase::resize, command, &failure), "machine_resize_rejects_relative_config_path");
+    // The plan's fields are literal views, which an in-place assign would
+    // empty. Replace them, and check each rejected value really is in place.
+    plan.supervisorSHA256 = "not-a-digest"_ctv;
+    suite.expect(plan.supervisorSHA256 == "not-a-digest"_ctv &&
+                     !mothershipBuildMachineResizeCommand(plan, MothershipMachineResizePhase::resize, command, &failure),
+                 "machine_resize_rejects_unpinned_executable");
+    plan.supervisorSHA256 = plan.configSHA256; plan.configPath = "relative.json"_ctv;
+    suite.expect(plan.configPath == "relative.json"_ctv &&
+                     !mothershipBuildMachineResizeCommand(plan, MothershipMachineResizePhase::resize, command, &failure),
+                 "machine_resize_rejects_relative_config_path");
   }
 
   {

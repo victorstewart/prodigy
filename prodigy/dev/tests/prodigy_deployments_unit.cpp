@@ -1028,8 +1028,9 @@ static void testRequiredStorageMount(TestSuite& suite)
 {
   // Exercise the production mount decision without invoking mount, namespaces,
   // or any host-global filesystem path from this ordinary unit test.
-  String source = "/unit/storage/source"_ctv;
-  String target = "/unit/rootfs/storage"_ctv;
+  String source = {}, target = {};
+  source.assign("/unit/storage/source"_ctv);
+  target.assign("/unit/rootfs/storage"_ctv);
   auto check = [&](int mappingPID, int initialError, int bindError, int remountError,
                    bool expected, unsigned expectedBindCalls) {
     unsigned mountCalls = 0;
@@ -4669,9 +4670,9 @@ static void testBoundedFailureReport(TestSuite& suite)
   siginfo_t termination = {};
   termination.si_code = CLD_DUMPED;
   termination.si_status = SIGSEGV;
-  String report =
+  const String report =
       "crash-report-head-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
-  String standardError =
+  const String standardError =
       "stderr-prefix-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-PC=0xfeedface"_ctv;
   String summary = ContainerManager::boundedFailureReport(termination, SIGSEGV, report, standardError);
   std::string_view summaryView(reinterpret_cast<const char *>(summary.data()), summary.size());
@@ -12402,7 +12403,7 @@ int main(void)
     deployment.containerIsRuntimeReady(&targetC);
 
     deployment.nHealthyBase = 6;
-    String report = "target failed after cutover"_ctv;
+    const String report = "target failed after cutover"_ctv;
     deployment.containerFailed(&targetA, 1234, 9, report, true);
 
     uint32_t sourceClientAdvertisements = 0;
@@ -12750,7 +12751,7 @@ int main(void)
     deployment.containersByShardGroup.insert(0, &target);
 
     bool restored = deployment.restorePersistedStatefulWorkerTopologyUpgradeOperation();
-    String report = "target failed after rollback deadline"_ctv;
+    const String report = "target failed after rollback deadline"_ctv;
     deployment.containerFailed(&target, 1234, 9, report, true);
 
     suite.expect(source.state == ContainerState::healthy && source.plannedWork == nullptr,
@@ -12812,7 +12813,8 @@ int main(void)
 
   {
     ApplicationConfig config {};
-    String json = "{\"minGPUs\":2,\"gpuMemoryGB\":24,\"nicSpeedGbps\":10,\"minInternetDownloadMbps\":500,\"minInternetUploadMbps\":250,\"maxInternetLatencyMs\":20}"_ctv;
+    String json = {};
+    json.assign("{\"minGPUs\":2,\"gpuMemoryGB\":24,\"nicSpeedGbps\":10,\"minInternetDownloadMbps\":500,\"minInternetUploadMbps\":250,\"maxInternetLatencyMs\":20}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -12836,7 +12838,8 @@ int main(void)
 
   {
     ApplicationConfig config {};
-    String json = "{\"gpuMemoryGB\":24}"_ctv;
+    String json = {};
+    json.assign("{\"gpuMemoryGB\":24}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -12854,7 +12857,8 @@ int main(void)
 
   {
     ApplicationConfig config {};
-    String json = "{\"minGPUMemoryMB\":24576}"_ctv;
+    String json = {};
+    json.assign("{\"minGPUMemoryMB\":24576}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -12872,7 +12876,8 @@ int main(void)
 
   {
     ApplicationConfig config {};
-    String json = "{\"nHugepages2MB\":1}"_ctv;
+    String json = {};
+    json.assign("{\"nHugepages2MB\":1}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -12914,7 +12919,8 @@ int main(void)
 
   {
     ApplicationConfig config {};
-    String json = "{\"nThreads\":4}"_ctv;
+    String json = {};
+    json.assign("{\"nThreads\":4}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -12956,7 +12962,8 @@ int main(void)
 
   {
     ApplicationConfig config {};
-    String json = "{\"memoryGB\":2,\"filesystemMB\":512,\"storageGB\":10}"_ctv;
+    String json = {};
+    json.assign("{\"memoryGB\":2,\"filesystemMB\":512,\"storageGB\":10}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -12989,7 +12996,8 @@ int main(void)
 
   {
     ApplicationConfig config = {};
-    String json = "{\"rootFilesystemReadOnly\":true,\"runAsID\":65534,\"storageMB\":0}"_ctv;
+    String json = {};
+    json.assign("{\"rootFilesystemReadOnly\":true,\"runAsID\":65534,\"storageMB\":0}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
@@ -13026,7 +13034,8 @@ int main(void)
 
   {
     ApplicationConfig config {};
-    String json = "{\"memoryMB\":512,\"memoryGB\":1}"_ctv;
+    String json = {};
+    json.assign("{\"memoryMB\":512,\"memoryGB\":1}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13054,7 +13063,8 @@ int main(void)
 
   {
     DeploymentPlan plan {};
-    String json = "{\"useHostNetworkNamespace\":true}"_ctv;
+    String json = {};
+    json.assign("{\"useHostNetworkNamespace\":true}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13084,7 +13094,8 @@ int main(void)
 
   {
     DeploymentPlan plan {};
-    String json = "{\"tls\":{\"applicationID\":42,\"enablePerContainerLeafs\":true,\"leafValidityDays\":15,\"identityNames\":[\"inbound_server_tls\"],\"dnsSans\":[\"nametag.social\",\"dev.nametag.social\"],\"ipSans\":[\"10.0.0.18\",\"fd7a:115c:a1e0::18\"]}}"_ctv;
+    String json = {};
+    json.assign("{\"tls\":{\"applicationID\":42,\"enablePerContainerLeafs\":true,\"leafValidityDays\":15,\"identityNames\":[\"inbound_server_tls\"],\"dnsSans\":[\"nametag.social\",\"dev.nametag.social\"],\"ipSans\":[\"10.0.0.18\",\"fd7a:115c:a1e0::18\"]}}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13125,7 +13136,8 @@ int main(void)
 
   {
     DeploymentPlan plan {};
-    String json = "{\"tls\":{\"applicationID\":42,\"enablePerContainerLeafs\":true,\"renewLeadPercent\":10,\"identityNames\":[\"inbound_server_tls\"]}}"_ctv;
+    String json = {};
+    json.assign("{\"tls\":{\"applicationID\":42,\"enablePerContainerLeafs\":true,\"renewLeadPercent\":10,\"identityNames\":[\"inbound_server_tls\"]}}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13151,7 +13163,8 @@ int main(void)
 
   {
     ApplicationConfig config {};
-    String json = "{\"isolateCPUs\":true,\"nLogicalCores\":3}"_ctv;
+    String json = {};
+    json.assign("{\"isolateCPUs\":true,\"nLogicalCores\":3}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13188,7 +13201,8 @@ int main(void)
 
   {
     ApplicationConfig config {};
-    String json = "{\"isolateCPUs\":false,\"nLogicalCores\":1.25}"_ctv;
+    String json = {};
+    json.assign("{\"isolateCPUs\":false,\"nLogicalCores\":1.25}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13226,7 +13240,8 @@ int main(void)
   {
     ApplicationConfig config {};
     config.cpuMode = ApplicationCPUMode::isolated;
-    String json = "{\"nLogicalCores\":128}"_ctv;
+    String json = {};
+    json.assign("{\"nLogicalCores\":128}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13256,7 +13271,8 @@ int main(void)
   {
     ApplicationConfig config {};
     config.cpuMode = ApplicationCPUMode::shared;
-    String json = "{\"nLogicalCores\":64.5}"_ctv;
+    String json = {};
+    json.assign("{\"nLogicalCores\":64.5}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13286,7 +13302,8 @@ int main(void)
   {
     ApplicationConfig config {};
     config.cpuMode = ApplicationCPUMode::isolated;
-    String json = "{\"nLogicalCores\":1.25}"_ctv;
+    String json = {};
+    json.assign("{\"nLogicalCores\":1.25}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13314,7 +13331,8 @@ int main(void)
     ApplicationConfig config {};
     suite.expect(config.maxPids == prodigyContainerRuntimeLimits.maxPids,
                  "application_config_max_pids_preserves_existing_default");
-    String json = "{\"maxPids\":5}"_ctv;
+    String json = {};
+    json.assign("{\"maxPids\":5}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
     simdjson::dom::parser parser;
     simdjson::dom::element document;
@@ -13332,7 +13350,8 @@ int main(void)
     suite.expect(parsed && config.maxPids == 5,
                  "mothership_parse_max_pids_accepts_explicit_limit");
 
-    String invalid = "{\"maxPids\":0}"_ctv;
+    String invalid = {};
+    invalid.assign("{\"maxPids\":0}"_ctv);
     invalid.need(simdjson::SIMDJSON_PADDING);
     if (parser.parse(invalid.data(), invalid.size()).get(document) == simdjson::SUCCESS)
     {
@@ -13384,7 +13403,8 @@ int main(void)
   }
 
   {
-    String json = "{\"sharedCpuOvercommit\":1.5}"_ctv;
+    String json = {};
+    json.assign("{\"sharedCpuOvercommit\":1.5}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13411,7 +13431,8 @@ int main(void)
   }
 
   {
-    String json = "{\"sharedCpuOvercommit\":2.1}"_ctv;
+    String json = {};
+    json.assign("{\"sharedCpuOvercommit\":2.1}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13438,7 +13459,8 @@ int main(void)
 
   {
     Wormhole wormhole {};
-    String json = "{\"quicCidKeyRotationHours\":36}"_ctv;
+    String json = {};
+    json.assign("{\"quicCidKeyRotationHours\":36}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13465,7 +13487,8 @@ int main(void)
 
   {
     Wormhole wormhole {};
-    String json = "{\"quicCidKeyRotationHours\":0}"_ctv;
+    String json = {};
+    json.assign("{\"quicCidKeyRotationHours\":0}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13491,7 +13514,8 @@ int main(void)
 
   {
     TlsResumptionWormholeConfig config {};
-    String json = "{\"sniNames\":[\"api.example.com\"],\"alpns\":[\"h3\"]}"_ctv;
+    String json = {};
+    json.assign("{\"sniNames\":[\"api.example.com\"],\"alpns\":[\"h3\"]}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13514,7 +13538,8 @@ int main(void)
 
   {
     TlsResumptionWormholeConfig config {};
-    String json = "{\"zeroRtt\":{\"enabled\":true}}"_ctv;
+    String json = {};
+    json.assign("{\"zeroRtt\":{\"enabled\":true}}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13532,7 +13557,8 @@ int main(void)
 
   {
     WormholeDNSConfig config {};
-    String json = "{\"provider\":\"cloudflare\",\"credentialName\":\"cf-prod\",\"zone\":\"example.com\",\"name\":\"api.example.com\",\"type\":\"a\",\"ttl\":300}"_ctv;
+    String json = {};
+    json.assign("{\"provider\":\"cloudflare\",\"credentialName\":\"cf-prod\",\"zone\":\"example.com\",\"name\":\"api.example.com\",\"type\":\"a\",\"ttl\":300}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13557,7 +13583,8 @@ int main(void)
 
   {
     WormholeDNSConfig config {};
-    String json = "{\"bindingName\":\"api-binding\"}"_ctv;
+    String json = {};
+    json.assign("{\"bindingName\":\"api-binding\"}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13579,7 +13606,8 @@ int main(void)
 
   {
     WormholeDNSConfig config {};
-    String json = "{\"provider\":\"cloudflare\",\"credentialName\":\"cf-prod\",\"zone\":\"example.com\",\"name\":\"api.example.com\",\"ttl\":0}"_ctv;
+    String json = {};
+    json.assign("{\"provider\":\"cloudflare\",\"credentialName\":\"cf-prod\",\"zone\":\"example.com\",\"name\":\"api.example.com\",\"ttl\":0}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13597,7 +13625,8 @@ int main(void)
 
   {
     WormholeDNSConfig config {};
-    String json = "{\"provider\":\"cloudflare\",\"credentialName\":\"cf-prod\",\"zone\":\"example.com\",\"name\":\"api.example.com\",\"ttl\":300,\"values\":[\"203.0.113.1\"]}"_ctv;
+    String json = {};
+    json.assign("{\"provider\":\"cloudflare\",\"credentialName\":\"cf-prod\",\"zone\":\"example.com\",\"name\":\"api.example.com\",\"ttl\":300,\"values\":[\"203.0.113.1\"]}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13616,7 +13645,8 @@ int main(void)
   {
     WormholePublicTLSConfig config {};
     bool enabled = false;
-    String json = "true"_ctv;
+    String json = {};
+    json.assign("true"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13638,8 +13668,8 @@ int main(void)
   {
     WormholePublicTLSConfig config {};
     bool enabled = false;
-    String json =
-        "{\"enabled\":true,\"identityName\":\"api-public\",\"issuer\":\"letsencrypt\",\"domains\":[\"api.example.com\",\"*.example.com\"],\"keyType\":\"ecdsa\",\"staging\":true,\"renewAfterLifetimePermille\":667}"_ctv;
+    String json = {};
+    json.assign("{\"enabled\":true,\"identityName\":\"api-public\",\"issuer\":\"letsencrypt\",\"domains\":[\"api.example.com\",\"*.example.com\"],\"keyType\":\"ecdsa\",\"staging\":true,\"renewAfterLifetimePermille\":667}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13663,7 +13693,8 @@ int main(void)
   {
     WormholePublicTLSConfig config {};
     bool enabled = false;
-    String json = "{\"keyType\":\"ed25519\"}"_ctv;
+    String json = {};
+    json.assign("{\"keyType\":\"ed25519\"}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13682,7 +13713,8 @@ int main(void)
   {
     WormholePublicTLSConfig config {};
     bool enabled = false;
-    String json = "{\"identityName\":\"../bad\"}"_ctv;
+    String json = {};
+    json.assign("{\"identityName\":\"../bad\"}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13701,7 +13733,8 @@ int main(void)
   {
     WormholePublicTLSConfig config {};
     bool enabled = false;
-    String json = "{\"renewAfterLifetimePermille\":1000}"_ctv;
+    String json = {};
+    json.assign("{\"renewAfterLifetimePermille\":1000}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -13719,7 +13752,8 @@ int main(void)
 
   {
     DeploymentPlan plan {};
-    String json = "{\"useHostNetworkNamespace\":\"yes\"}"_ctv;
+    String json = {};
+    json.assign("{\"useHostNetworkNamespace\":\"yes\"}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -17931,7 +17965,8 @@ int main(void)
 
   {
     DeploymentPlan plan = {};
-    String json = "{\"networkAccess\":\"declaredOnly\"}"_ctv;
+    String json = {};
+    json.assign("{\"networkAccess\":\"declaredOnly\"}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
     simdjson::dom::parser parser;
     simdjson::dom::element document;
@@ -17947,7 +17982,8 @@ int main(void)
     suite.expect(parsed && plan.networkAccess == ContainerNetworkAccess::declaredOnly,
                  "mothership_parse_network_access_accepts_declared_only");
 
-    String invalidJSON = "{\"networkAccess\":true}"_ctv;
+    String invalidJSON = {};
+    invalidJSON.assign("{\"networkAccess\":true}"_ctv);
     invalidJSON.need(simdjson::SIMDJSON_PADDING);
     simdjson::dom::element invalidDocument;
     bool rejectedNonBool = false;

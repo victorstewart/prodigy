@@ -1129,7 +1129,7 @@ static void runBoundedPlaintextSendCase(
       bulkClient.wBuffer.outstandingBytes() == bulkPayload.size() - boundedPlaintextSendBudget,
       "bounded_plaintext_partial_ciphertext_does_not_consume_next_chunk");
 
-  String controlPayload = "independent control stream progresses while bulk ciphertext is in flight"_ctv;
+  const String controlPayload = "independent control stream progresses while bulk ciphertext is in flight"_ctv;
   controlClient.wBuffer.append(controlPayload);
   suite.expect(pumpTransportUntilPlaintext(controlClient, controlServer, controlServer.rBuffer, controlPayload), "bounded_plaintext_interleaved_stream_delivers_control");
   suite.expect(streamBufferEquals(controlServer.rBuffer, controlPayload), "bounded_plaintext_interleaved_stream_preserves_control_bytes");
@@ -1540,13 +1540,13 @@ int main(int argc, char **argv)
   suite.expect(ProdigyTransportTLSRuntime::extractPeerUUID(server.ssl, serverPeerUUID), "server_extracts_peer_uuid_after_handshake");
   suite.expect(serverPeerUUID == clientUUID, "server_extracts_client_uuid");
 
-  String clientPayload = "brain-to-neuron tls payload"_ctv;
+  const String clientPayload = "brain-to-neuron tls payload"_ctv;
   client.wBuffer.append(clientPayload);
   suite.expect(pumpTransportBytes(client, server), "pump_client_payload_over_tls");
   suite.expect(streamBufferEquals(server.rBuffer, clientPayload), "server_receives_client_payload_plaintext");
   server.rBuffer.consume(server.rBuffer.outstandingBytes(), true);
 
-  String serverPayload = "brain-to-brain tls payload"_ctv;
+  const String serverPayload = "brain-to-brain tls payload"_ctv;
   server.wBuffer.append(serverPayload);
   suite.expect(pumpTransportBytes(server, client), "pump_server_payload_over_tls");
   suite.expect(streamBufferEquals(client.rBuffer, serverPayload), "client_receives_server_payload_plaintext");
@@ -1571,7 +1571,7 @@ int main(int argc, char **argv)
   suite.expect(ProdigyTransportTLSRuntime::extractPeerUUID(server.ssl, serverPeerUUID), "server_extracts_peer_uuid_after_reconnect");
   suite.expect(serverPeerUUID == clientUUID, "server_extracts_client_uuid_after_reconnect");
 
-  String reconnectPayload = "brain reconnect tls payload"_ctv;
+  const String reconnectPayload = "brain reconnect tls payload"_ctv;
   client.wBuffer.append(reconnectPayload);
   suite.expect(pumpTransportBytes(client, server), "pump_client_reconnect_payload_over_tls");
   suite.expect(streamBufferEquals(server.rBuffer, reconnectPayload), "server_receives_client_reconnect_payload_plaintext");
@@ -1588,8 +1588,8 @@ int main(int argc, char **argv)
   reserveTransportStream(prequeuedServer);
   suite.expect(prequeuedServer.beginTransportTLS(true), "begin_transport_tls_server_prequeued");
 
-  String prequeuedClientPayload = "client payload queued before handshake"_ctv;
-  String prequeuedServerPayload = "server payload queued before handshake"_ctv;
+  const String prequeuedClientPayload = "client payload queued before handshake"_ctv;
+  const String prequeuedServerPayload = "server payload queued before handshake"_ctv;
   prequeuedClient.wBuffer.append(prequeuedClientPayload);
   prequeuedServer.wBuffer.append(prequeuedServerPayload);
 
@@ -1618,8 +1618,8 @@ int main(int argc, char **argv)
   reserveTransportStream(framedServer);
   suite.expect(framedServer.beginTransportTLS(true), "begin_transport_tls_server_framed_messages");
 
-  String framedPayloadA = "registration frame queued before first tls flight"_ctv;
-  String framedPayloadB = "peerAddressCandidates frame queued during encrypted send"_ctv;
+  const String framedPayloadA = "registration frame queued before first tls flight"_ctv;
+  const String framedPayloadB = "peerAddressCandidates frame queued during encrypted send"_ctv;
   queueStringMessage(framedClient, 0x1001u, framedPayloadA);
   uint32_t firstFlightBytes = framedClient.nBytesToSend();
   suite.expect(firstFlightBytes > 0, "framed_messages_first_tls_flight_bytes_ready");
@@ -1689,7 +1689,7 @@ int main(int argc, char **argv)
 
   suite.expect(completeTransportHandshake(pendingClient, pendingServer), "complete_transport_tls_handshake_pending_plaintext");
 
-  String pendingPayloadA = "registration-like frame"_ctv;
+  const String pendingPayloadA = "registration-like frame"_ctv;
   String pendingPayloadB = {};
   String pendingPayloadBBacking = {};
   pendingPayloadBBacking.reserve(16'148);

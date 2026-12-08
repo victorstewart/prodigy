@@ -2282,7 +2282,7 @@ int main(void)
     {
       String gatewayAuthorityRequest = {};
       gatewayAuthorityRequest.resize(64);
-      String gatewayArtifactBlob = "artifact"_ctv;
+      const String gatewayArtifactBlob = "artifact"_ctv;
       for (uint16_t value : {55, 56, 57, 58, 59, 60, 61}) {
         frame.clear(); Message::construct(frame, MothershipTopic(value), gatewayAuthorityRequest, gatewayArtifactBlob);
         message = reinterpret_cast<Message *>(frame.data());

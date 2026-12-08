@@ -179,7 +179,8 @@ private:
     while (nextOperation < operations.size())
     {
       Operation& operation = operations[nextOperation++];
-      String failure = "DNS operation canceled during shutdown"_ctv;
+      String failure = {};
+      failure.assign("DNS operation canceled during shutdown"_ctv);
       complete(operation, false, std::move(failure));
     }
   }

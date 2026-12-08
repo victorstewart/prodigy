@@ -246,7 +246,8 @@ int main(void)
 
   {
     // A literal-backed String borrows .rodata; scrubbing it must be skipped, not attempted.
-    String literal = "AKIDEXAMPLE"_ctv;
+    String literal = {};
+    literal = "AKIDEXAMPLE"_ctv;
     AwsCredentialMaterial::secureReset(literal);
     suite.expect(literal.empty(), "aws_credential_secure_reset_skips_literal_view");
     String owned;

@@ -10692,7 +10692,8 @@ int main(void)
       previousSocketPathText.assign(previousSocketPath);
     }
 
-    String overlongSocketPath = "/tmp/"_ctv;
+    String overlongSocketPath = {};
+    overlongSocketPath.assign("/tmp/"_ctv);
     for (uint32_t index = 0; index < 128; ++index)
     {
       overlongSocketPath.append("x"_ctv);

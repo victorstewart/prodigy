@@ -287,7 +287,7 @@ int main()
   {
     ProdigyAegisSession client, server;
     auto wrongPSK = psk;
-    String context = "cluster-A/brain-1/neuron-2/epoch-3"_ctv;
+    const String context = "cluster-A/brain-1/neuron-2/epoch-3"_ctv;
     String otherContext = context;
     if (negative == 0) wrongPSK[0] ^= 1;
     if (negative == 1) otherContext = "cluster-B/brain-1/neuron-2/epoch-3"_ctv;

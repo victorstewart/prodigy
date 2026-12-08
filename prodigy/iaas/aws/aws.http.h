@@ -93,9 +93,11 @@ public:
 
   struct Target
   {
-    String scheme = "https"_ctv;
+    // Owned copies: a literal default would be a read-only view that an
+    // in-place assign or append on the request target silently empties.
+    String scheme = "https";
     String authority;
-    String path = "/"_ctv;
+    String path = "/";
     Vector<QueryParameter> query;
     String region;
     String service;

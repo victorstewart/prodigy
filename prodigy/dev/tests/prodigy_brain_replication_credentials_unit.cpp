@@ -1112,8 +1112,8 @@ public:
   IPPrefix assignmentPrefix = IPPrefix("198.51.100.88", false, 32);
   IPPrefix assignmentDeliveryPrefix = {};
   IPPrefix requestedDeliveryPrefix = {};
-  String assignmentAllocationID = "alloc-88"_ctv;
-  String assignmentAssociationID = "assoc-88"_ctv;
+  const String assignmentAllocationID = "alloc-88"_ctv;
+  const String assignmentAssociationID = "assoc-88"_ctv;
   bool useRequestedDeliveryPrefix = true;
   bool assignmentReleaseOnRemove = true;
 
@@ -4191,7 +4191,7 @@ static void testSpinApplicationStagesFollowerBlobReplicationBehindMetadataEcho(T
   ApplicationDeployment *deployment = new ApplicationDeployment();
   seedDeployRequestPlan(deployment->plan, 62'013);
   deployment->state = DeploymentState::waitingToDeploy;
-  String containerBlob = "spin-stage-container-blob"_ctv;
+  const String containerBlob = "spin-stage-container-blob"_ctv;
   ContainerStore::destroy(deployment->plan.config.deploymentID());
   deployment->plan.config.containerBlobBytes = containerBlob.size();
   String containerBlobPath = ContainerStore::pathForContainerImage(deployment->plan.config.deploymentID());
@@ -8000,8 +8000,8 @@ static void testPreStagedSystemArtifactReplication(TestSuite& suite)
 static void testSystemContainerArtifactKindAwareIO(TestSuite& suite)
 {
   TestBrain brain;
-  String digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
-  String blob = "mothership-tunnel-provider-artifact"_ctv;
+  const String digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
+  const String blob = "mothership-tunnel-provider-artifact"_ctv;
   String loaded = {};
   String failure = {};
   const uint64_t bytes = blob.size();
@@ -8034,7 +8034,7 @@ static void testSystemContainerArtifactReplicationQueuesTypedBlob(TestSuite& sui
 
   String blob = prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText();
   blob.append("payload"_ctv);
-  String sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
+  const String sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
 
   brain.queueBrainSystemContainerArtifactReplicationForTest(SystemContainerKind::mothershipTunnelProvider, sha256, blob.size(), blob);
 
@@ -15688,7 +15688,7 @@ static void testBootstrapBundleSupersessionReceipt(TestSuite& suite)
                    brain.lastPersistedMasterAuthorityState.updateSelf.state == uint8_t(Brain::UpdateSelfState::idle),
                "bootstrap_supersession_clears_obsolete_coordinator_before_successor_commit");
 
-  String laterBundle = "later-normal-update-payload"_ctv;
+  const String laterBundle = "later-normal-update-payload"_ctv;
   String laterDigest;
   suite.expect(prodigyComputeSHA256Hex(laterBundle, laterDigest, &failure),
                "bootstrap_receipt_later_bundle_digest");
@@ -38515,7 +38515,7 @@ static void testMaterializedStatefulRecoveryAdmission(TestSuite& suite)
   BrainBase *savedBrain = thisBrain;
   thisBrain = &brain;
   constexpr uint16_t applicationID = 63112;
-  String name = "materialized-recovery-test"_ctv;
+  const String name = "materialized-recovery-test"_ctv;
   brain.reservedApplicationIDsByName.insert_or_assign(name, applicationID);
   brain.reservedApplicationNamesByID.insert_or_assign(applicationID, name);
   auto *active = new ApplicationDeployment();
@@ -38952,7 +38952,7 @@ static void testBoundedOperatorDeploymentCancellation(TestSuite& suite)
   constexpr uint64_t successorVersionID = 112;
   const uint64_t activeDeploymentID = (uint64_t(applicationID) << 48) | activeVersionID;
   const uint64_t successorDeploymentID = (uint64_t(applicationID) << 48) | successorVersionID;
-  String applicationName = "operator-cancel-test"_ctv;
+  const String applicationName = "operator-cancel-test"_ctv;
   auto installCancellationCredentials = [&](TestBrain& target) {
     installACMEZoneDNSCredential(target, applicationID, "cancel-token"_ctv, "example.com"_ctv);
     target.apiCredentialSetsByApp[applicationID].setGeneration = 1;
@@ -41009,7 +41009,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     bool preferred = false;
     suite.expect(!freshOwner.resolveFailoverMasterByActivePeerAddressOrder(preferred),
         "authority_election_fresh_survivor_also_waits_for_read_barrier");
-    String olderDigest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv;
+    const String olderDigest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv;
     suite.require(freshOwner.acceptAuthorityElectionFrontier(&stalePeer,
         stalePeer.authorityElectionRequestNonce, 12, olderDigest),
         "authority_election_fresh_survivor_observes_older_peer_revision");

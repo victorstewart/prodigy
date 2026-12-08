@@ -287,7 +287,8 @@ static void testAdmittedUpdateRejectsUnfencedRequests(TestSuite& suite)
     return;
   }
 
-  String target = "not-the-target"_ctv, targetDigest = {}, contractDigest = {}, hashFailure = {};
+  const String target = "not-the-target"_ctv;
+  String targetDigest = {}, contractDigest = {}, hashFailure = {};
   if (suite.require(prodigyComputeSHA256Hex(target, targetDigest, &hashFailure),
                     "admitted_update_rejection_fixture_hashes_target") == false)
   {
@@ -498,7 +499,8 @@ static void testAdmittedUpdateExpiredArtifactObservationRenewal(TestSuite& suite
     return;
   }
 
-  String target = "admitted-renewal-candidate"_ctv, targetDigest = {}, contractDigest = {}, hashFailure = {};
+  const String target = "admitted-renewal-candidate"_ctv;
+  String targetDigest = {}, contractDigest = {}, hashFailure = {};
   if (!suite.require(prodigyComputeSHA256Hex(target, targetDigest, &hashFailure),
                      "admitted_update_renewal_hashes_target"))
   {
@@ -646,7 +648,8 @@ static void testAdmittedUpdateCanonicalOperationPassesFreshFence(TestSuite& suit
     thisNeuron = previousNeuron;
     return;
   }
-  String target = "candidate-bytes"_ctv, targetDigest = {}, contractDigest = {};
+  const String target = "candidate-bytes"_ctv;
+  String targetDigest = {}, contractDigest = {};
   String hashFailure = {};
   suite.require(prodigyComputeSHA256Hex(target, targetDigest, &hashFailure),
                 "admitted_update_canonical_operation_hashes_target");

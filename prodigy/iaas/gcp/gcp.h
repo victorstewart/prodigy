@@ -739,7 +739,7 @@ private:
 
       if (projectId.size() == 0)
       {
-        String projectPrefix = "projects/"_ctv;
+        const String projectPrefix = "projects/"_ctv;
         uint64_t projectPrefixOffset = findSubstring(scope, projectPrefix);
         if (projectPrefixOffset != uint64_t(-1))
         {
@@ -770,7 +770,7 @@ private:
 
       if (zone.size() == 0)
       {
-        String zonePrefix = "zones/"_ctv;
+        const String zonePrefix = "zones/"_ctv;
         uint64_t zonePrefixOffset = findSubstring(scope, zonePrefix);
         if (zonePrefixOffset != uint64_t(-1))
         {

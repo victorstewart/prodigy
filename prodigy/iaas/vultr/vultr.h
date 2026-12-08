@@ -980,7 +980,7 @@ private:
     bgpMD5.clear();
     customerASN = 0;
     VultrHttpTransport client = transport();
-    String url = "https://api.vultr.com/v2/account/bgp"_ctv;
+    const String url = "https://api.vultr.com/v2/account/bgp"_ctv;
     MultiCurlClient::Result response = co_await client.send(
         coro, client.request(MultiCurlClient::Method::get, url, nullptr,
                              VultrHttpTransport::getTimeout));
@@ -1788,7 +1788,7 @@ private:
     };
 
     VultrHttpTransport client = transport();
-    String listURL = "https://api.vultr.com/v2/vpcs?per_page=200"_ctv;
+    const String listURL = "https://api.vultr.com/v2/vpcs?per_page=200"_ctv;
     MultiCurlClient::Result listResult = co_await client.send(
         coro, client.request(MultiCurlClient::Method::get, listURL, nullptr,
                              VultrHttpTransport::getTimeout));
@@ -1819,7 +1819,7 @@ private:
     body.snprintf_add<"{itoa}"_ctv>(wantedPrefixLength);
     body.append("}"_ctv);
 
-    String createURL = "https://api.vultr.com/v2/vpcs"_ctv;
+    const String createURL = "https://api.vultr.com/v2/vpcs"_ctv;
     MultiCurlClient::Result createResult = co_await client.send(
         coro, client.request(MultiCurlClient::Method::post, createURL, &body));
     if (VultrHttpTransport::succeeded(createResult) == false)
@@ -2275,7 +2275,8 @@ private:
       return false;
     }
 
-    String key = "image_id"_ctv;
+    String key = {};
+    key.assign("image_id"_ctv);
     String value = config.vmImageURI;
     if (config.vmImageURI.size() >= 3 && memcmp(config.vmImageURI.data(), "os:", 3) == 0)
     {
@@ -2444,7 +2445,7 @@ private:
     };
 
     VultrHttpTransport client = transport();
-    String blocksURL = "https://api.vultr.com/v2/blocks?per_page=200"_ctv;
+    const String blocksURL = "https://api.vultr.com/v2/blocks?per_page=200"_ctv;
     for (uint32_t attempt = 0; attempt < 30; ++attempt)
     {
       MultiCurlClient::Result listResult = co_await client.send(

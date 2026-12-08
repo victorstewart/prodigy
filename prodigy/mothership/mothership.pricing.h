@@ -827,7 +827,7 @@ static inline bool mothershipParseGcpProviderScope(const String& scope, String& 
     return -1;
   };
 
-  String projectPrefix = "projects/"_ctv;
+  const String projectPrefix = "projects/"_ctv;
   if (int64_t projectOffset = findSubstring(projectPrefix); projectOffset >= 0)
   {
     uint64_t start = uint64_t(projectOffset) + projectPrefix.size();
@@ -839,7 +839,7 @@ static inline bool mothershipParseGcpProviderScope(const String& scope, String& 
     }
   }
 
-  String zonePrefix = "zones/"_ctv;
+  const String zonePrefix = "zones/"_ctv;
   if (int64_t zoneOffset = findSubstring(zonePrefix); zoneOffset >= 0)
   {
     uint64_t start = uint64_t(zoneOffset) + zonePrefix.size();

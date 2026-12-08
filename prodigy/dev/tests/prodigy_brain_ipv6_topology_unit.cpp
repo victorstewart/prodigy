@@ -614,7 +614,7 @@ int main(void)
     suite.expect(TestBrain::testCompareIPAddresses(IPAddress("10.0.0.2", false), IPAddress("10.0.0.1", false)) > 0, "compare_ip_addresses_orders_ipv4_reverse");
     suite.expect(TestBrain::testCompareIPAddresses(IPAddress("fd00:10::1", true), IPAddress("fd00:10::1", true)) == 0, "compare_ip_addresses_accepts_equal_ipv6_literals");
 
-    String exactText = "brain-peer"_ctv;
+    const String exactText = "brain-peer"_ctv;
     suite.expect(TestBrain::testMachineAddressMatchesLiteral(""_ctv, IPAddress("fd00:10::20", true)) == false, "machine_address_matches_literal_rejects_empty_candidate");
     suite.expect(TestBrain::testMachineAddressMatchesLiteral("not-an-ip"_ctv, IPAddress("fd00:10::20", true), &exactText) == false, "machine_address_matches_literal_rejects_invalid_candidate");
     suite.expect(TestBrain::testMachineAddressMatchesLiteral(exactText, IPAddress("fd00:10::20", true), &exactText), "machine_address_matches_literal_accepts_exact_text_match");
@@ -715,7 +715,7 @@ int main(void)
     Machine machine = {};
     peer.machine = &machine;
 
-    String invalidSerialized = "not-bitsery"_ctv;
+    const String invalidSerialized = "not-bitsery"_ctv;
     String invalidBuffer = {};
     Message::construct(invalidBuffer, BrainTopic::peerAddressCandidates, invalidSerialized);
     brain.testBrainHandler(&peer, reinterpret_cast<Message *>(invalidBuffer.data()));

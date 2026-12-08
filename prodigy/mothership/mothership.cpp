@@ -27982,7 +27982,8 @@ LOCAL_RUNTIME
     Vector<String> targetFailures = {};
     if (collectPricingTargets(request.country, requestedProviders, requestedCredentialNames, explicitTargets, activeTargets, diagnostics, countryFilteredTargets, targetFailures) == false)
     {
-      String failure = "failed to resolve provider credentials"_ctv;
+      String failure = {};
+      failure.assign("failed to resolve provider credentials"_ctv);
       basics_log("surveyProviderMachineOffers success=0 count=0 failure=%s missingCredentialProviders=%u unsupportedProviders=%u skippedCredentials=%u targetFailures=%u\n",
                  failure.c_str(),
                  unsigned(diagnostics.missingCredentialProviders.size()),
@@ -28489,7 +28490,8 @@ LOCAL_RUNTIME
     Vector<String> targetFailures = {};
     if (collectPricingTargets(request.country, requestedProviders, requestedCredentialNames, explicitTargets, activeTargets, diagnostics, countryFilteredTargets, targetFailures) == false)
     {
-      String failure = "failed to resolve provider credentials"_ctv;
+      String failure = {};
+      failure.assign("failed to resolve provider credentials"_ctv);
       basics_log("recommendClusterForApplications success=0 found=0 failure=%s missingCredentialProviders=%u unsupportedProviders=%u skippedCredentials=%u targetFailures=%u\n",
                  failure.c_str(),
                  unsigned(diagnostics.missingCredentialProviders.size()),

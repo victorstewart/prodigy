@@ -9464,7 +9464,7 @@ private:
       return false;
     }
 
-    String prefix = "Device Minor:"_ctv;
+    const String prefix = "Device Minor:"_ctv;
     uint64_t lineHead = 0;
     for (uint64_t index = 0; index <= information.size(); ++index)
     {

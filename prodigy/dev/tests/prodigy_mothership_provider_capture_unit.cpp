@@ -51,7 +51,8 @@ int main()
   }
 
   {
-    String diagnostic = "stage=setns-mount errno=1\n"_ctv, failure = {};
+    const String diagnostic = "stage=setns-mount errno=1\n"_ctv;
+    String failure = {};
     expect(mothershipVDCAdopterDiagnosticValid(diagnostic),
            "provider adopter accepts bounded preexec stage diagnostic");
     mothershipVDCAdopterReadinessFailure(false, true, 125 << 8, 0, diagnostic, failure);

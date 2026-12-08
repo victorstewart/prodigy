@@ -575,7 +575,7 @@ static void testLegacyAndAdmittedStaleUpdateArtifactFences(TestSuite& suite)
   }
   RingDispatcher::installMultiplexee(&mothership, &brain);
   String request = {};
-  String bundle = "unit-update-artifact"_ctv;
+  const String bundle = "unit-update-artifact"_ctv;
   Message::construct(request, MothershipTopic::updateProdigy, bundle);
   brain.mothershipHandler(&mothership, reinterpret_cast<Message *>(request.data()));
   MothershipResponse response = {};
@@ -595,7 +595,7 @@ static void testLegacyAndAdmittedStaleUpdateArtifactFences(TestSuite& suite)
                    ::stat(brain.testBundleStagePath.c_str(), &metadata) != 0,
                "mothership_update_artifact_legacy_request_rejects_before_stage_or_transition");
 
-  String target = "unit-admitted-update-artifact"_ctv;
+  const String target = "unit-admitted-update-artifact"_ctv;
   String targetDigest = {}, hashFailure = {}, contractDigest = {};
   suite.expect(prodigyComputeSHA256Hex(target, targetDigest, &hashFailure),
                "mothership_update_artifact_admitted_hashes_target");

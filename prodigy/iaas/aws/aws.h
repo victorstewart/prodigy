@@ -1223,7 +1223,8 @@ private:
       co_return false;
     }
 
-    String storagePrefix = "hvm-ssd"_ctv;
+    String storagePrefix = {};
+    storagePrefix.assign("hvm-ssd"_ctv);
     if (volumeToken == "ebs-gp3"_ctv)
     {
       storagePrefix = "hvm-ssd-gp3"_ctv;

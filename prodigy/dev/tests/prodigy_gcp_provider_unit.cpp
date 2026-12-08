@@ -271,7 +271,7 @@ int main(void)
                      compute.responseBytes == GcpBrainIaaS::validationResponseBytes &&
                      compute.method == MultiCurlClient::Method::get,
                  "gcp_validation_compute_get_deadline_and_caps");
-    String body = "{}"_ctv;
+    const String body = "{}"_ctv;
     MultiCurlClient::Request iam = GcpBrainIaaS::iamValidationRequest(
         "https://iam.googleapis.com/v1/projects/p/serviceAccounts/a:testIamPermissions"_ctv,
         "iam.googleapis.com"_ctv, "token"_ctv, body, now,
@@ -790,7 +790,8 @@ int main(void)
     runtime.providerCredentialMaterial = "cluster-destroy-token"_ctv;
     brain.configureRuntimeEnvironment(runtime);
     CoroutineStack stack;
-    String clusterUUID = "cluster-a"_ctv;
+    String clusterUUID = {};
+    clusterUUID.assign("cluster-a"_ctv);
     uint32_t destroyed = 99;
     String failure;
 
@@ -851,8 +852,10 @@ int main(void)
     runtime.providerCredentialMaterial = "labels-token"_ctv;
     brain.configureRuntimeEnvironment(runtime);
     CoroutineStack stack;
-    String clusterUUID = "cluster-a"_ctv;
-    String cloudID = "123456789"_ctv;
+    String clusterUUID = {};
+    clusterUUID.assign("cluster-a"_ctv);
+    String cloudID = {};
+    cloudID.assign("123456789"_ctv);
     String failure;
 
     brain.ensureProdigyMachineTags(&stack, clusterUUID, cloudID, failure);
