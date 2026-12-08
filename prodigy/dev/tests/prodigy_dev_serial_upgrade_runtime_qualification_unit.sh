@@ -55,7 +55,7 @@ profile_status="$?"
 set -e
 [[ "${profile_status}" == 2 ]]
 grep -Fq 'unsupported internal transport profile' "${work}/reject-profile.log"
-rg -Fq 'brains=${brains} brainsReady=${brains} bundle=${target}' "${harness}"
+rg -Fq 'brains=${brains} brainsReady=${brains} bundle=${target} workloadsHealthy=1' "${harness}"
 # Every updateProdigy dispatch goes through update_prodigy, which retries the
 # Mothership registry lock exactly like every other harness command.
 [[ "$(rg -F -c -- '"${mothership_bin}" updateProdigy "${cluster_name}" "${mothership_update_prodigy_input}" "${mothership_plan_upgrade_operation_id}"' "${harness}")" == 1 ]]

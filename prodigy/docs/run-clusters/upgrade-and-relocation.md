@@ -160,7 +160,9 @@ A case passes only if all of the following hold:
   before the master transfer.
 - Every follower transitioned and reached `followerReady`.
 - The master transfer was issued, and Mothership then observed every Brain
-  runtime-ready on the target bundle.
+  runtime-ready on the target bundle while the master reported every active
+  workload fully healthy. A promoted master resumes managing workloads only
+  after its inherited inventory barrier opens.
 - Every public endpoint was sampled with no gap over 3 s from dispatch to
   completion, and it served before dispatch and after completion. The public
   endpoints are the cluster's registered single-address wormhole prefixes, as

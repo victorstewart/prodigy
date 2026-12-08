@@ -959,21 +959,24 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
   prodigyUpgradeQualificationSplitLines(journals.cluster, lines);
   for (const String& line : lines)
   {
-    uint64_t observedAtMs = 0, brains = 0, brainsReady = 0;
+    uint64_t observedAtMs = 0, brains = 0, brainsReady = 0, workloadsHealthy = 0;
     String bundle = {};
     if (!prodigyUpgradeQualificationJournalRecord(line, "cluster") ||
         !prodigyUpgradeQualificationJournalUnsigned(line, "observedAtMs", observedAtMs) ||
         !prodigyUpgradeQualificationJournalUnsigned(line, "brains", brains) ||
         !prodigyUpgradeQualificationJournalUnsigned(line, "brainsReady", brainsReady) ||
-        !prodigyUpgradeQualificationJournalField(line, "bundle", bundle))
+        !prodigyUpgradeQualificationJournalField(line, "bundle", bundle) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "workloadsHealthy", workloadsHealthy) || workloadsHealthy > 1)
       return fail("cluster journal contains a malformed record");
+    // Completion is the master's own steady state: every Brain on the target
+    // and the promoted master managing every active workload again.
     if (int64_t(observedAtMs) <= lastTransferObservedAtMs || expectedBrains < 3 || brains != expectedBrains ||
-        brainsReady != brains || bundle != input.targetBundleSHA256) continue;
+        brainsReady != brains || bundle != input.targetBundleSHA256 || workloadsHealthy != 1) continue;
     if (input.completionObservedAtMs == 0 || int64_t(observedAtMs) < input.completionObservedAtMs)
       input.completionObservedAtMs = int64_t(observedAtMs);
   }
   if (input.completionObservedAtMs == 0)
-    return fail("Mothership never observed every Brain ready on the target bundle after the master transfer");
+    return fail("Mothership never observed every Brain ready on the target bundle with healthy workloads after the master transfer");
 
   prodigyUpgradeQualificationSplitLines(journals.probes, lines);
   for (const String& line : lines)

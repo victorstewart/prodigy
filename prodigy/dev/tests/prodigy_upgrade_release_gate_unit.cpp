@@ -637,6 +637,10 @@ struct JournalScenario {
   bool followerCountAfterWorkers = false;
   // Nonzero: the final poll reports this follower count instead.
   uint32_t changedFollowerCount = 0;
+  // Every Brain reaches the target before the promoted master manages its
+  // workloads again.
+  bool workloadsRecoverLate = false;
+  bool completionWorkloadsHealthy = true;
 };
 
 static bool workerReceiptKind(uint8_t kind)
@@ -694,9 +698,15 @@ static ProdigyUpgradeQualificationVerdict evaluateScenario(const JournalScenario
         String(targetDigest));
   }
   const int64_t completedAt = transferAt + 2000;
-  journals.cluster.snprintf_add<"cluster observedAtMs={itoa} brains=3 brainsReady=2 bundle=-\n"_ctv>(uint64_t(transferAt + 1000));
+  journals.cluster.snprintf_add<"cluster observedAtMs={itoa} brains=3 brainsReady=2 bundle=- workloadsHealthy=0\n"_ctv>(uint64_t(transferAt + 1000));
+  // Every Brain is on the target while the promoted master's inventory
+  // barrier still holds its workloads.
+  if (scenario.workloadsRecoverLate)
+    journals.cluster.snprintf_add<"cluster observedAtMs={itoa} brains=3 brainsReady=3 bundle={} workloadsHealthy=0\n"_ctv>(
+        uint64_t(transferAt + 1500), String(targetDigest));
   if (scenario.completion)
-    journals.cluster.snprintf_add<"cluster observedAtMs={itoa} brains=3 brainsReady=3 bundle={}\n"_ctv>(uint64_t(completedAt), String(targetDigest));
+    journals.cluster.snprintf_add<"cluster observedAtMs={itoa} brains=3 brainsReady=3 bundle={} workloadsHealthy={itoa}\n"_ctv>(
+        uint64_t(completedAt), String(targetDigest), uint64_t(scenario.completionWorkloadsHealthy ? 1 : 0));
   for (int64_t at = 8000; at <= completedAt + 5000; at += 250)
   {
     if (scenario.probeGapStart != 0 && at > scenario.probeGapStart && at < scenario.probeGapEnd) continue;
@@ -1030,6 +1040,15 @@ static void testEvaluator(void)
   expect(!evaluateScenario(recounted, &recountFailure).pass &&
              recountFailure == "one rollout coordinator incarnation reported two follower counts"_ctv,
          "a coordinator incarnation that changes its follower count fails closed");
+  JournalScenario lateWorkloads = normal;
+  lateWorkloads.workloadsRecoverLate = true;
+  expect(evaluateScenario(lateWorkloads).pass,
+         "completion waits for the promoted master to manage every workload again");
+  JournalScenario unmanagedWorkloads = normal;
+  unmanagedWorkloads.workloadsRecoverLate = true;
+  unmanagedWorkloads.completionWorkloadsHealthy = false;
+  expect(!evaluateScenario(unmanagedWorkloads).pass,
+         "Brains on the target without healthy managed workloads never complete the rollout");
   JournalScenario malformedMaster = normal;
   malformedMaster.malformedMasterRecord = true;
   expect(!evaluateScenario(malformedMaster).pass, "a master sample claiming reachability without a coordinator fails closed");

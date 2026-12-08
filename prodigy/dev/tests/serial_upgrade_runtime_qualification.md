@@ -39,7 +39,8 @@ The harness performs these steps:
    boundary and an explicit `PRODIGY_DEV_ALLOW_BPF_ATTACH=1`.
 3. Dispatches `updateProdigy`.
 4. Polls `upgradeRolloutReport` until Mothership observes the master transfer
-   and every Brain runtime-ready on the target bundle.
+   and every Brain runtime-ready on the target bundle, with every active
+   workload fully healthy as the master reports it.
 5. Asks Mothership to `sealUpgradeQualification`.
 
 For the fault cases, it calls `faultTestCluster` once, at the first

@@ -14381,10 +14381,19 @@ private:
           if (brains == 1) uniformBundle = machine.approvedBundleSHA256;
           else if (machine.approvedBundleSHA256 != uniformBundle) uniform = false;
         }
+        // A promoted master manages its workloads again only after its
+        // inherited inventory barrier opens; until then they are not active.
+        uint32_t activeDeployments = 0;
+        for (const ApplicationStatusReport& application : clusterReport.applicationReports)
+          for (const DeploymentStatusReport& deployment : application.deploymentReports)
+            if (mothershipUpgradeDeploymentActive(deployment.state)) ++activeDeployments;
+        MothershipUpgradeWorkloadEvidence workloads = {};
+        mothershipDeriveUpgradeWorkloadEvidence(clusterReport, activeDeployments, true, workloads);
         String record = {};
-        record.snprintf<"cluster observedAtMs={itoa} brains={itoa} brainsReady={itoa} bundle={}"_ctv>(
+        record.snprintf<"cluster observedAtMs={itoa} brains={itoa} brainsReady={itoa} bundle={} workloadsHealthy={itoa}"_ctv>(
             uint64_t(upgradeQualificationRealtimeMs()), brains, brainsReady,
-            (uniform && prodigyIsSHA256HexDigest(uniformBundle)) ? uniformBundle : String("-"_ctv));
+            (uniform && prodigyIsSHA256HexDigest(uniformBundle)) ? uniformBundle : String("-"_ctv),
+            uint64_t(workloads.complete && workloads.baselineHealthy ? 1 : 0));
         appendUpgradeQualificationJournal(journalCluster, "cluster", record);
         basics_log("upgradeRolloutCluster %s\n", record.c_str());
       }
