@@ -14396,6 +14396,16 @@ private:
             uint64_t(workloads.complete && workloads.baselineHealthy ? 1 : 0));
         appendUpgradeQualificationJournal(journalCluster, "cluster", record);
         basics_log("upgradeRolloutCluster %s\n", record.c_str());
+        if (!(workloads.complete && workloads.baselineHealthy))
+        {
+          basics_log("upgradeRolloutWorkloads failure=%s\n", workloads.failure.empty() ? "-" : workloads.failure.c_str());
+          for (const ApplicationStatusReport& application : clusterReport.applicationReports)
+            for (const DeploymentStatusReport& deployment : application.deploymentReports)
+              basics_log("upgradeRolloutDeployment application=%u version=%llu state=%u target=%u deployed=%u healthy=%u crashes=%u\n",
+                         unsigned(application.applicationID), (unsigned long long)deployment.versionID,
+                         unsigned(deployment.state), deployment.nTarget, deployment.nDeployed, deployment.nHealthy,
+                         deployment.nCrashes);
+        }
       }
     }
     String validationFailure = {}, completionFailure = {};
