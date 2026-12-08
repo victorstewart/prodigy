@@ -29460,21 +29460,49 @@ static void checkDeferredStatefulFailedMachineRecoveryKeepsExistingOwner(
   returnedMachine.neuron.wBuffer.clear();
   brain.machinesAwaitingPostCloseInventory.insert(returnedMachine.uuid);
 
-  // The rebooted source returns an authenticated empty inventory. The existing
-  // scheduled/bootstrap replay owner must launch the same replacement only
-  // after the ordinary state-upload readiness barrier opens.
+  // The rebooted source returns over an active control stream with an
+  // authenticated empty inventory. The deferred durable spin, not a
+  // stateUpload replay, owns this exact replacement, and it dispatches only
+  // after the state-upload readiness barrier attests the returned host.
   returnedMachine.state = replayState;
   returnedMachine.neuron.connected = true;
-  String upload = {};
-  uint32_t headerOffset = Message::appendHeader(upload, NeuronTopic::stateUpload);
+  returnedMachine.neuron.isFixedFile = true;
+  returnedMachine.neuron.fslot = 77;
+  returnedMachine.hardware.inventoryComplete = true;
+  returnedMachine.totalMemoryMB = returnedMachine.totalStorageMB = 8'192;
   local_container_subnet6 subnet = {};
   subnet.dpfx = 1;
   subnet.mpfx[0] = 0x00;
   subnet.mpfx[1] = 0x12;
   subnet.mpfx[2] = 0x40;
-  Message::appendAlignedBuffer<Alignment::one>(upload, reinterpret_cast<const uint8_t *>(&subnet), sizeof(subnet));
-  Message::finish(upload, headerOffset);
-  brain.neuronHandler(&returnedMachine.neuron, reinterpret_cast<Message *>(upload.data()));
+  uint32_t headerOffset = 0;
+  auto sendEmptyInventory = [&] {
+    String upload = {};
+    headerOffset = Message::appendHeader(upload, NeuronTopic::stateUpload);
+    Message::appendAlignedBuffer<Alignment::one>(upload, reinterpret_cast<const uint8_t *>(&subnet), sizeof(subnet));
+    Message::finish(upload, headerOffset);
+    brain.neuronHandler(&returnedMachine.neuron, reinterpret_cast<Message *>(upload.data()));
+  };
+  auto collectSpins = [&](uint128_t& spunUUID, Vector<Whitehole>& spunWhiteholes) {
+    uint32_t frames = 0;
+    forEachMessageInBuffer(returnedMachine.neuron.wBuffer, [&](Message *frame) {
+      if (NeuronTopic(frame->topic) != NeuronTopic::spinContainer) return;
+      uint8_t *args = frame->args;
+      uint128_t replacedUUID = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, replacedUUID);
+      String serialized = {};
+      Message::extractToStringView(args, serialized);
+      NeuronContainerBootstrap bootstrap = {};
+      if (BitseryEngine::deserializeSafe(serialized, bootstrap))
+      {
+        ++frames;
+        spunUUID = bootstrap.plan.uuid;
+        spunWhiteholes = bootstrap.plan.whiteholes;
+      }
+    });
+    return frames;
+  };
+  sendEmptyInventory();
 
   ContainerView *replacement = nullptr;
   for (ContainerView *candidate : deployment.containers)
@@ -29490,21 +29518,48 @@ static void checkDeferredStatefulFailedMachineRecoveryKeepsExistingOwner(
   forEachMessageInBuffer(returnedMachine.neuron.wBuffer, [&](Message *frame) {
     if (NeuronTopic(frame->topic) == NeuronTopic::stateUpload) ++recoveryFrames;
   });
+  uint128_t spunUUID = 0;
+  Vector<Whitehole> spunWhiteholes = {};
+  // The attested host cannot yet name its public source. Hydrating the second
+  // binding fails, rolls back, and keeps the exact owner queued rather than
+  // launching a stateful successor with an unbound source tuple.
   suite.expect(brain.containers.contains(oldUUID) == false && replacement != nullptr && replacement == deferredReplacement &&
-                   !returnedMachine.runtimeReady && recoveryFrames == 0 && replacement->whiteholes.size() == 2 &&
+                   returnedMachine.state == MachineState::healthy && returnedMachine.runtimeReady &&
+                   deployment.ownsDeferredDurableContainerSpin(&returnedMachine, deferredUUID) &&
+                   collectSpins(spunUUID, spunWhiteholes) == 0 && recoveryFrames == 0 &&
+                   replacement->whiteholes.size() == 2 &&
                    replacement->whiteholes[0].hasAddress &&
                    replacement->whiteholes[0].sourcePort == 49'153 &&
                    replacement->whiteholes[0].bindingNonce == oldBinding.bindingNonce &&
                    replacement->whiteholes[1].hasAddress == false &&
                    brain.routableResourceLeaseRuntimeState.size() == 2,
                "deferred_stateful_recovery_partial_hydration_rolls_back_new_lease_and_keeps_exact_owner_queued");
+
+  // The host re-registers its public source; its next accepted inventory
+  // resumes the deferred owner, which hydrates once, persists and dispatches.
+  const bool peerReadyBeforeLaunch[2] = {replicas[1]->runtimeReady, replicas[2]->runtimeReady};
   returnedMachine.hardware.network.internet.sourceAddress = IPAddress("2001:db8:6206::1", true);
+  returnedMachine.neuron.wBuffer.clear();
+  sendEmptyInventory();
+  const uint32_t dispatchedSpins = collectSpins(spunUUID, spunWhiteholes);
+  suite.expect(replacement != nullptr && dispatchedSpins == 1 && spunUUID == deferredUUID &&
+                   deployment.ownsDeferredDurableContainerSpin(&returnedMachine, deferredUUID) == false &&
+                   replacement->whiteholes.size() == 2 && spunWhiteholes.size() == 2 &&
+                   equalSerializedObjects(replacement->whiteholes, spunWhiteholes) &&
+                   spunWhiteholes[0].address.equals(IPAddress("2001:db8:6206::1", true)) &&
+                   spunWhiteholes[0].sourcePort == 49'153 && spunWhiteholes[0].bindingNonce == oldBinding.bindingNonce &&
+                   spunWhiteholes[1].address.equals(spunWhiteholes[0].address) &&
+                   spunWhiteholes[1].sourcePort == 49'154 && spunWhiteholes[1].bindingNonce != 0 &&
+                   brain.routableResourceLeaseRuntimeState.size() == 3,
+               "deferred_stateful_recovery_returned_host_preserves_non_low_tuple_and_hydrates_second_binding_once");
+
   returnedMachine.neuron.wBuffer.clear();
   brain.queueNeuronStateUploadForMachine(&returnedMachine);
   brain.queueNeuronStateUploadForMachine(&returnedMachine);
   brain.queueNeuronStateUploadForMachine(&returnedMachine);
   uint128_t replayedUUID = 0;
   Vector<Whitehole> replayedWhiteholes = {};
+  recoveryFrames = 0;
   forEachMessageInBuffer(returnedMachine.neuron.wBuffer, [&](Message *frame) {
     if (NeuronTopic(frame->topic) != NeuronTopic::stateUpload) return;
     uint8_t *args = frame->args;
@@ -29522,22 +29577,29 @@ static void checkDeferredStatefulFailedMachineRecoveryKeepsExistingOwner(
     }
   });
   suite.expect(brain.containers.contains(oldUUID) == false && replacement != nullptr && replacement == deferredReplacement &&
-                   !returnedMachine.runtimeReady && recoveryFrames == 1 && replayedUUID == deferredUUID &&
+                   recoveryFrames == 1 && replayedUUID == deferredUUID &&
+                   equalSerializedObjects(replayedWhiteholes, spunWhiteholes) &&
                    returnedMachine.stateUploadRequestPending &&
                    returnedMachine.stateUploadRequestIOGeneration == returnedMachine.neuron.ioGeneration,
                "deferred_stateful_recovery_coalesces_repeated_refresh_owners_onto_one_exact_replacement_replay");
+  // Promoting the returned host replays every peer ingress wormhole to it, so
+  // a peer may be held unready only by that host's pending acknowledgement.
+  // The successor launch itself must not touch either live peer.
+  auto peerHeldOnlyByReturnedHostWormholeAck = [&](const ContainerView *peer) {
+    return peer->state == ContainerState::healthy &&
+           (peer->runtimeReady ||
+            (peer->wormholeRuntimeFailureSuppressedReady &&
+             peer->wormholeRuntimePendingMachines.size() == 1 &&
+             peer->wormholeRuntimePendingMachines.contains(returnedMachine.fragment) &&
+             peer->wormholeRuntimeFailedMachines.empty()));
+  };
   suite.expect(deployment.nHealthyBase == 2 && deployment.nDeployedBase == 3 &&
                    deployment.containers.contains(replicas[1]) && deployment.containers.contains(replicas[2]) &&
-                   replicas[1]->runtimeReady && replicas[2]->runtimeReady,
+                   replicas[1]->runtimeReady == peerReadyBeforeLaunch[0] &&
+                   replicas[2]->runtimeReady == peerReadyBeforeLaunch[1] &&
+                   peerHeldOnlyByReturnedHostWormholeAck(replicas[1]) &&
+                   peerHeldOnlyByReturnedHostWormholeAck(replicas[2]),
                "deferred_stateful_recovery_launch_preserves_counts_without_mutating_live_peers");
-  suite.expect(replacement != nullptr && replacement->whiteholes.size() == 2 && replayedWhiteholes.size() == 2 &&
-                   replacement->whiteholes[0].hasAddress && replacement->whiteholes[1].hasAddress &&
-                   replayedWhiteholes[0].address.equals(IPAddress("2001:db8:6206::1", true)) &&
-                   replayedWhiteholes[0].sourcePort == 49'153 && replayedWhiteholes[0].bindingNonce == oldBinding.bindingNonce &&
-                   replayedWhiteholes[1].address.equals(replayedWhiteholes[0].address) &&
-                   replayedWhiteholes[1].sourcePort == 49'154 && replayedWhiteholes[1].bindingNonce != 0 &&
-                   brain.routableResourceLeaseRuntimeState.size() == 3,
-               "deferred_stateful_recovery_returned_host_preserves_non_low_tuple_and_hydrates_second_binding_once");
   const Vector<Whitehole> firstReplayBindings = replacement != nullptr ? replacement->whiteholes : Vector<Whitehole> {};
   ContainerView preservedStateless = {};
   preservedStateless.uuid = uint128_t(0x5307ff);
@@ -29547,6 +29609,9 @@ static void checkDeferredStatefulFailedMachineRecoveryKeepsExistingOwner(
   preservedStateless.state = ContainerState::healthy;
   preservedStateless.runtimeReady = true;
   preservedStateless.isStateful = false;
+  preservedStateless.fragment = 30;
+  preservedStateless.setMeshAddress(container_network_subnet6, 1, returnedMachine.fragment, preservedStateless.fragment);
+  preservedStateless.addresses.emplace_back(preservedStateless.meshAddress, uint8_t(128));
   preservedStateless.whiteholes = firstReplayBindings;
   brain.containers.insert_or_assign(preservedStateless.uuid, &preservedStateless);
   returnedMachine.upsertContainerIndexEntry(preservedStateless.deploymentID, &preservedStateless);

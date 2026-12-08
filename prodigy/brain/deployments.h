@@ -1786,6 +1786,15 @@ private:
         deferredDurableContainerSpins.push_back(std::move(deferred));
         continue;
       }
+      if (deferred.waitingForMachineIdentity &&
+          hydrateDurableContainerSpinWhiteholes(deferred, container) == false)
+      {
+        // The returned host is attested but cannot yet supply every owned
+        // source tuple. Keep this exact launch queued for its next accepted
+        // inventory rather than dispatching an unbound stateful successor.
+        deferredDurableContainerSpins.push_back(std::move(deferred));
+        continue;
+      }
       deferred.waitingForMachineIdentity = false;
 
       const BrainBase::UpdateSelfPersistenceAdmission admission = brain->updateSelfPersistenceAdmission();
@@ -1812,6 +1821,53 @@ private:
           std::move(retry.retainedSourceBootstrap));
     }
     armDurableContainerLaunchPersistenceContinuation();
+  }
+
+  // A stateful successor scheduled while its returning host was below healthy
+  // can lack an owned Whitehole binding: the host's public source is unknown
+  // until it re-registers. Its deferred bootstrap was serialized at scheduling,
+  // so hydrate the canonical view and rebuild both launch representations
+  // before the launch is persisted and dispatched. Partial hydration rolls
+  // back every new lease and leaves both representations untouched.
+  bool hydrateDurableContainerSpinWhiteholes(
+      DeferredDurableContainerSpin& deferred,
+      ContainerView *container)
+  {
+    if (container == nullptr || container->isStateful == false || container->whiteholes.empty())
+    {
+      return true;
+    }
+
+    NeuronContainerBootstrap bootstrap = {};
+    if (BitseryEngine::deserializeSafe(deferred.bootstrap, bootstrap) == false ||
+        bootstrap.plan.uuid != container->uuid)
+    {
+      return false;
+    }
+    const Vector<Whitehole> original = container->whiteholes;
+    if (hydrateOwnedRecoveryWhiteholeBindings(deferred.machine, container) == false)
+    {
+      return false;
+    }
+
+    bootstrap.plan.whiteholes = container->whiteholes;
+    String updatedBootstrap = {};
+    if (BitseryEngine::serialize(updatedBootstrap, bootstrap) == false)
+    {
+      const RoutableResourceLeaseOwner owner = routableResourceLeaseOwner();
+      for (uint32_t index = 0; index < container->whiteholes.size(); ++index)
+      {
+        if (whiteholeBindingResolved(original[index]) == false)
+        {
+          releaseWhiteholeAddressPortLease(container->whiteholes[index], owner);
+        }
+      }
+      container->whiteholes = original;
+      return false;
+    }
+    deferred.launchPlan.whiteholes = container->whiteholes;
+    deferred.bootstrap = std::move(updatedBootstrap);
+    return true;
   }
 
   bool rebindDurableContainerSpinMeshIdentity(
