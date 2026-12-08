@@ -13,6 +13,8 @@ static void runAsyncBundleTests(TestSuite& suite)
     BrainView peer;
     peer.uuid = 0xabc1; peer.boottimens = 100;
     peer.connected = true; peer.isFixedFile = true; peer.fslot = 21;
+    // Only a freshly registered peer may receive the transition command.
+    peer.registrationFresh = true;
     brain.brains.insert(&peer);
     brain.beginUpdateSelfBundle(1);
     suite.expect(brain.updateSelfBundleIssuedPeerKeys.empty() && brain.pendingRuntimePersistence.size() == 1,
@@ -249,6 +251,18 @@ static void runAsyncBundleTests(TestSuite& suite)
     suite.expect(recovered.noteLocalBundleRegistration(&secondMachine, expectedDigest) &&
                      secondWitness->bundleRegistered,
                  "serial_follower_transition_second_matching_digest_attests_canonical_machine");
+    const uint64_t generationBeforeReadiness = recovered.masterAuthorityRuntimeState.generation;
+    acknowledgeCurrentAuthority(recovered, first);
+    acknowledgeCurrentAuthority(recovered, second);
+    completePeerSend(first);
+    completePeerSend(second);
+    // The second acknowledgement completes readiness, which the master records
+    // durably as a new authority generation. The handoff waits until both
+    // peers acknowledge that generation too.
+    recovered.maybeRelinquishMasterForUpdateSelf();
+    suite.expect(recovered.masterAuthorityRuntimeState.generation > generationBeforeReadiness &&
+                     recovered.updateSelfState == Brain::UpdateSelfState::waitingForFollowerReboots,
+                 "serial_follower_transition_master_handoff_waits_for_readiness_acknowledgement");
     acknowledgeCurrentAuthority(recovered, first);
     acknowledgeCurrentAuthority(recovered, second);
     completePeerSend(first);
