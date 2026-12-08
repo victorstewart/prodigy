@@ -652,6 +652,14 @@ static void testWorkspaceIsDerivedFromClusterUUID(TestSuite& suite)
   suite.expect(mothershipNormalizeTestClusterWorkspaceRoot(cluster, &failure) && cluster.test.workspaceRoot.equals(derived) &&
                    mothershipTestClusterWorkspaceRootOwned(cluster),
                "workspace_normalization_is_idempotent");
+  // An omitted root may arrive as an empty read-only view (a literal or a
+  // copy of one). Derivation must still produce the owned derived root.
+  MothershipProdigyCluster viewCluster = {};
+  viewCluster.clusterUUID = 0x1234;
+  viewCluster.test.workspaceRoot = ""_ctv;
+  suite.expect(mothershipNormalizeTestClusterWorkspaceRoot(viewCluster, &failure) &&
+                   viewCluster.test.workspaceRoot.equals(derived),
+               "workspace_normalization_derives_into_read_only_empty_root");
   for (const char *foreign : {"/var/lib/x", "/tmp/vdc-parent", "/var/lib/prodigy-test-clusters/prodigy-vdc-0x1235"})
   {
     std::string label = std::string("workspace_normalization_rejects_caller_root:") + foreign;

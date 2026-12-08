@@ -27,6 +27,9 @@ static inline void mothershipDeriveTestClusterWorkspaceRoot(uint128_t clusterUUI
 {
   String clusterID = {};
   clusterID.assignItoh(clusterUUID);
+  // The caller's String may be a read-only view, where assign and append
+  // silently do nothing; reset makes it an owned buffer first.
+  workspaceRoot.reset();
   workspaceRoot.assign(mothershipTestClusterWorkspaceBase);
   workspaceRoot.append("/prodigy-vdc-"_ctv);
   workspaceRoot.append(clusterID);
