@@ -33096,8 +33096,6 @@ static HorizontalScaler statefulCpuGrowthScaler(void)
   grow.threshold = 80.0;
   grow.direction = Scaler::Direction::upscale;
   grow.lifetime = ApplicationLifetime::base;
-  grow.minValue = 3;
-  grow.maxValue = 3066;
   return grow;
 }
 
@@ -33112,7 +33110,6 @@ static VerticalScaler statefulMemoryResizeScaler(void)
   resize.direction = Scaler::Direction::upscale;
   resize.resource = ScalingDimension::memory;
   resize.increment = 256;
-  resize.maxValue = 4096;
   return resize;
 }
 
@@ -33127,7 +33124,6 @@ static void testStatefulMemberMetricsReachAutoscalerCollectValues(TestSuite& sui
   cores.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
   cores.resource = ScalingDimension::cpu;
   cores.increment = 1;
-  cores.maxValue = 8;
   fixture.deployment.plan.verticalScalers.push_back(resize);
   fixture.deployment.plan.verticalScalers.push_back(cores);
 
