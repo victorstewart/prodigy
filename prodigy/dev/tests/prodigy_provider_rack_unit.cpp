@@ -1,3 +1,4 @@
+#include <string_view>
 #include <networking/includes.h>
 #include <services/debug.h>
 #include <services/base64.h>
@@ -1036,6 +1037,12 @@ int main(void)
                      http.requests[2].method == MultiCurlClient::Method::post &&
                      (scenario == 1 || failure == "vultr provisioning inventory failed http=503"_ctv),
                  "vultr_create_recovery_partial_page_never_accepts_or_recreates");
+    // The literal-backed image URI must still reach the create body.
+    suite.expect(http.requests.size() > 2 &&
+                     std::string_view(reinterpret_cast<const char *>(http.requests[2].body.data()),
+                                      http.requests[2].body.size())
+                             .find("\"os_id\":387") != std::string_view::npos,
+                 "vultr_create_body_carries_os_image_id");
   }
 
   {

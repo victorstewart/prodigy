@@ -2277,7 +2277,10 @@ private:
 
     String key = {};
     key.assign("image_id"_ctv);
-    String value = config.vmImageURI;
+    // Own the bytes: a copy of a read-only view stays a view, and the
+    // assigns below would silently leave it empty.
+    String value = {};
+    value.assign(config.vmImageURI);
     if (config.vmImageURI.size() >= 3 && memcmp(config.vmImageURI.data(), "os:", 3) == 0)
     {
       key = "os_id"_ctv;
