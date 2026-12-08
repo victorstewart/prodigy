@@ -570,6 +570,15 @@ mothership_locked_retry()
    return 1
 }
 
+# updateProdigy runs while probes and reports open the same Mothership
+# registry. It fails with the registry lock before it dispatches anything, so
+# it retries exactly like every other Mothership command here.
+update_prodigy()
+{
+   mothership_locked_retry "${tmpdir}/update.log" timeout --preserve-status "${update_command_timeout}"s \
+      "${mothership_bin}" updateProdigy "${cluster_name}" "${mothership_update_prodigy_input}" "${mothership_plan_upgrade_operation_id}"
+}
+
 cluster_report()
 {
    local output="$1"
@@ -1267,8 +1276,7 @@ run_upgrade_qualification()
       upgrade_probe_round
       sleep 0.1
    done
-   timeout --preserve-status "${update_command_timeout}"s \
-      "${mothership_bin}" updateProdigy "${cluster_name}" "${mothership_update_prodigy_input}" "${mothership_plan_upgrade_operation_id}" >"${tmpdir}/update.log" 2>&1 &
+   update_prodigy &
    update_command_pid="$!"
    local deadline=$((SECONDS + update_command_timeout + 600))
    while (( SECONDS < deadline ))
@@ -1392,8 +1400,7 @@ then
             "${update_source_elf}" "${tmpdir}/update-source-pids.json" "${tmpdir}/update-source-pids.json" ||
          fail "original provider processes, exact source release or healthy workload could not be verified"
       update_deadline=$((SECONDS + update_command_timeout))
-      timeout --preserve-status "${update_command_timeout}"s \
-         "${mothership_bin}" updateProdigy "${cluster_name}" "${mothership_update_prodigy_input}" "${mothership_plan_upgrade_operation_id}" >"${tmpdir}/update.log" 2>&1 &
+      update_prodigy &
       update_command_pid="$!"
       while kill -0 "${update_command_pid}" >/dev/null 2>&1
       do
@@ -1434,8 +1441,7 @@ then
          fail "application continuity failures exceeded update budget: ${update_continuity_failures}/${update_continuity_max_failures}"
       echo "UPDATE_CONTINUITY success=${update_continuity_successes} failures=${update_continuity_failures} probe=fresh-connection targetELF=${update_target_elf}"
    else
-      timeout --preserve-status "${update_command_timeout}"s \
-         "${mothership_bin}" updateProdigy "${cluster_name}" "${mothership_update_prodigy_input}" "${mothership_plan_upgrade_operation_id}" >"${tmpdir}/update.log" 2>&1 || {
+      update_prodigy || {
          sed -n '1,240p' "${tmpdir}/update.log" >&2
          fail "updateProdigy failed"
       }

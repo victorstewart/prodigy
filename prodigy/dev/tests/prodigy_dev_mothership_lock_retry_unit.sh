@@ -4,7 +4,7 @@ set -euo pipefail
 harness="${1:?harness path required}"
 temporary="$(mktemp -d)"
 trap 'rm -rf "${temporary}"' EXIT
-for function in mothership_locked_retry cluster_report
+for function in mothership_locked_retry cluster_report update_prodigy
 do
    sed -n "/^${function}()/,/^}$/p" "${harness}" >>"${temporary}/functions.sh"
 done
@@ -56,4 +56,21 @@ printf 'always\n' >"${temporary}/mode"
 printf '0\n' >"${temporary}/count"
 if mothership_locked_retry "${temporary}/result" "${mothership_bin}" faultTestCluster fixture-cluster; then exit 1; fi
 [[ "$(cat "${temporary}/count")" == 20 ]]
+# updateProdigy races the harness's own probe and report loop for the same
+# registry; a lock it meets before dispatch must be retried, not fatal.
+tmpdir="${temporary}"
+update_command_timeout=5
+mothership_update_prodigy_input=/fixture/target.bundle.tar.zst
+mothership_plan_upgrade_operation_id=0x5e1a
+printf 'once\n' >"${temporary}/mode"
+printf '0\n' >"${temporary}/count"
+update_prodigy
+[[ "$(cat "${temporary}/count")" == 2 ]]
+[[ "$(cat "${temporary}/update.log")" == 'updateProdigy success=1' ]]
+printf 'fatal\n' >"${temporary}/mode"
+printf '0\n' >"${temporary}/count"
+if update_prodigy; then exit 1; fi
+[[ "$(cat "${temporary}/count")" == 1 ]]
+# Every updateProdigy launch in the harness goes through that retry.
+[[ "$(grep -c '"${mothership_bin}" updateProdigy' "${harness}")" == 1 ]]
 echo MOTHERSHIP_LOCK_RETRY_UNIT_PASS
