@@ -28963,6 +28963,66 @@ static void testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(TestSui
   thisBrain = previousBrain;
 }
 
+// A new master can restore runtime rows for a deployment whose operator
+// cancellation already terminated every container. If the deployment is gone,
+// deferring the row holds every deployment's recovery forever. If it still
+// exists, applying the row materializes a view that recovery replays to its
+// Neuron, relaunching the cancelled container and stalling the cancellation.
+static void testBrainReplicatedRuntimeForCancelledDeploymentIsDropped(TestSuite& suite)
+{
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  const DeploymentPlan cancelledPlan = makeDeploymentPlan(62'127, 8204);
+  const uint64_t cancelledID = cancelledPlan.config.deploymentID();
+  BrainReplicatedContainerRuntimeState state = {};
+  state.plan.uuid = uint128_t(0x5227);
+  state.plan.config = cancelledPlan.config;
+  state.machineUUID = uint128_t(0x5228);
+
+  suite.expect(brain.applyReplicatedContainerRuntimeStateNow(state) ==
+                   Brain::ReplicatedContainerRuntimeStateApplyResult::deferred,
+               "replicated_runtime_for_absent_deployment_waits_for_it");
+
+  FailedDeploymentRecord record = {};
+  record.deploymentID = cancelledID;
+  record.applicationID = cancelledPlan.config.applicationID;
+  record.hasOperatorCancellation = true;
+  record.cancellationPhase = CancelDeploymentPhase::accepted;
+  brain.failedDeployments.insert_or_assign(cancelledID, record);
+  suite.expect(brain.applyReplicatedContainerRuntimeStateNow(state) ==
+                   Brain::ReplicatedContainerRuntimeStateApplyResult::deferred,
+               "replicated_runtime_for_accepted_cancellation_still_waits");
+
+  brain.failedDeployments[cancelledID].cancellationPhase = CancelDeploymentPhase::completed;
+  suite.expect(brain.applyReplicatedContainerRuntimeStateNow(state) ==
+                   Brain::ReplicatedContainerRuntimeStateApplyResult::rejected,
+               "replicated_runtime_for_completed_cancellation_is_dropped");
+
+  // A new master still holds the cancelled deployment while it recovers. Its
+  // stale row must not materialize a view: that view would be replayed to a
+  // Neuron as restored inventory and relaunch the cancelled container.
+  ApplicationDeployment cancelled = {};
+  cancelled.plan = cancelledPlan;
+  brain.deployments.insert_or_assign(cancelledID, &cancelled);
+  brain.failedDeployments[cancelledID].cancellationPhase = CancelDeploymentPhase::accepted;
+  suite.expect(brain.applyReplicatedContainerRuntimeStateNow(state) ==
+                   Brain::ReplicatedContainerRuntimeStateApplyResult::deferred,
+               "replicated_runtime_for_present_accepted_cancellation_still_waits");
+  brain.failedDeployments[cancelledID].cancellationPhase = CancelDeploymentPhase::containersTerminated;
+  suite.expect(brain.applyReplicatedContainerRuntimeStateNow(state) ==
+                       Brain::ReplicatedContainerRuntimeStateApplyResult::rejected &&
+                   brain.containers.contains(state.plan.uuid) == false &&
+                   cancelled.containers.empty(),
+               "replicated_runtime_for_present_terminated_cancellation_is_dropped");
+  brain.deployments.erase(cancelledID);
+
+  thisBrain = previousBrain;
+}
+
 static void testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -45302,6 +45362,7 @@ int main(void)
   testBrainContainerHealthyReplicatesRuntimeStateToFollowers(suite);
   testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(suite);
   testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(suite);
+  testBrainReplicatedRuntimeForCancelledDeploymentIsDropped(suite);
   testBrainReplicatedContainerRuntimeStateWaitsForDeployment(suite);
   testPersistentRuntimeInventoryRestoresBeforeNeuronReplay(suite);
   testFailedDeploymentCleanerDefersPendingCanonicalRuntime(suite);

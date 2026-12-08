@@ -14141,6 +14141,13 @@ public:
     rejected,
   };
 
+  bool operatorCancellationTerminatedDeploymentContainers(uint64_t deploymentID) const
+  {
+    auto failed = failedDeployments.find(deploymentID);
+    return failed != failedDeployments.end() && failed->second.hasOperatorCancellation &&
+           uint8_t(failed->second.cancellationPhase) >= uint8_t(CancelDeploymentPhase::containersTerminated);
+  }
+
   ReplicatedContainerRuntimeStateApplyResult applyReplicatedContainerRuntimeStateNow(const BrainReplicatedContainerRuntimeState& state)
   {
     ProdigyContainerRetirementJournal allocations;
@@ -14152,6 +14159,15 @@ public:
       return ReplicatedContainerRuntimeStateApplyResult::rejected;
     }
     uint64_t deploymentID = state.plan.config.deploymentID();
+    // An operator cancellation durably past containersTerminated holds a kill
+    // acknowledgement for every container of this deployment, which may itself
+    // be retired already. A row for it is stale. Deferring it holds every
+    // deployment's recovery on a new master; applying it materializes a view
+    // that recovery replays to its Neuron, relaunching the cancelled container.
+    if (operatorCancellationTerminatedDeploymentContainers(deploymentID))
+    {
+      return ReplicatedContainerRuntimeStateApplyResult::rejected;
+    }
     auto deploymentIt = deployments.find(deploymentID);
     if (deploymentIt == deployments.end() || deploymentIt->second == nullptr)
     {
