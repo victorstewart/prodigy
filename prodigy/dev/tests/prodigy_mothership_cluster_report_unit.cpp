@@ -662,12 +662,16 @@ static bool handleClusterReportStep(int clientFD, ControlServerState& state, uin
   report.machineReports.back().runningProdigyVersion = "123"_ctv;
   report.machineReports.back().approvedBundleSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
   report.machineReports.back().updateStage = "waitingForBundleEchos"_ctv;
-  report.machineReports.back().stagedBundleSHA256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv;
+  // assign, not =: a copied literal is a read-only view, and the large suffix
+  // appended below would be dropped.
+  report.machineReports.back().stagedBundleSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
   {
     String largeSuffix = {};
-    // Force recvExpectedTopic(...) to grow and preserve a partial frame.
-    largeSuffix.reserve(512_KB);
-    for (uint32_t i = 0; i < 512_KB; ++i)
+    // Force recvExpectedTopic(...) to grow and preserve a partial frame. The
+    // reply arrives in 257-byte fragments and the client allows 1024 receives
+    // per frame, so the suffix must stay well under 1024 * 257 bytes.
+    largeSuffix.reserve(64_KB);
+    for (uint32_t i = 0; i < 64_KB; ++i)
     {
       largeSuffix.append(uint8_t('x'));
     }
@@ -1459,6 +1463,9 @@ int main(void)
   suite.expect(stringContains(clusterReportOutput, "placement containers=c-brain-1,c-brain-2 applications=radar,probe deploymentIDs=101,202 shardGroups=7,9"), "cluster_report_output_brain_placement");
   suite.expect(stringContains(clusterReportOutput, "capacity active containers=2 isolatedLogicalCores=4 sharedCPUMillis=0 memoryMB=4096 storageMB=16384 reserved containers=1 isolatedLogicalCores=2 sharedCPUMillis=500 memoryMB=2048 storageMB=4096"), "cluster_report_output_brain_capacity");
   suite.expect(stringContains(clusterReportOutput, "maintenance runningProdigyVersion=123 approvedBundleSHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa updateStage=waitingForBundleEchos stagedBundleSHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), "cluster_report_output_brain_maintenance");
+  // The 64 KB suffix makes recvExpectedTopic grow its buffer and keep a
+  // partial frame; the report must still carry the suffix.
+  suite.expect(stringContains(clusterReportOutput, "stagedBundleSHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"), "cluster_report_output_carries_large_partial_frame");
   suite.expect(stringContains(clusterReportOutput, "Machine: state=hardwareFailure role=worker cloudSchema=report-worker-spot"), "cluster_report_output_worker_state");
   suite.expect(stringContains(clusterReportOutput, "Machine: state=hardwareFailure role=worker cloudSchema=report-worker-spot"), "cluster_report_output_worker_role");
   suite.expect(stringContains(clusterReportOutput, "identity uuid=def456 source=created backing=cloud lifetime=spot provider=aws region=us-east-1 zone=us-east-1c rackUUID=0 sshAddress=fd00::20 sshPort=2202"), "cluster_report_output_worker_identity");

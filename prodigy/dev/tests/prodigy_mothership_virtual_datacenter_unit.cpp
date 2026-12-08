@@ -1746,12 +1746,15 @@ int main(void)
   String originals[12];
   suite.expect(mothershipVDCProviderArguments(providerArguments, cluster.test.workspaceRoot, 917, originals), "recovery_binds_exact_original_provider_arguments");
   providerArguments.emplace_back("0"_ctv);
-  providerArguments.emplace_back("1"_ctv);
+  // Owned, not a literal view: the cases below rewrite this argument in place.
+  providerArguments.emplace_back();
+  providerArguments.back().assign("1"_ctv);
   suite.expect(mothershipVDCProviderArguments(providerArguments, cluster.test.workspaceRoot, 917, originals) &&
                    originals[0].equals(cluster.test.workspaceRoot) && originals[11].equals("/tmp/prodigy-vdc-0x1234/mothership.sock"_ctv),
                "recovery_accepts_explicit_bgp_underlay_provider_tail");
   providerArguments.back().assign("0"_ctv);
-  suite.expect(mothershipVDCProviderArguments(providerArguments, cluster.test.workspaceRoot, 917, originals) == false,
+  suite.expect(providerArguments.back().equals("0"_ctv) &&
+                   mothershipVDCProviderArguments(providerArguments, cluster.test.workspaceRoot, 917, originals) == false,
                "recovery_rejects_ambiguous_bgp_underlay_provider_tail");
   providerArguments.back().assign("1"_ctv);
   Vector<String> adoptedProviderArguments = {};

@@ -46,8 +46,8 @@ int main(void)
   adoptedBrain.isBrain = true;
   adoptedBrain.cloud.schema = "vm-brain"_ctv;
   adoptedBrain.cloud.providerMachineType = "n2-standard-4"_ctv;
-  adoptedBrain.cloud.cloudID = "789654123000222"_ctv;
-  adoptedBrain.ssh.address = "203.0.113.10"_ctv;
+  adoptedBrain.cloud.cloudID.assign("789654123000222"_ctv);
+  adoptedBrain.ssh.address.assign("203.0.113.10"_ctv);
   adoptedBrain.ssh.port = 22;
   adoptedBrain.ssh.user = "root"_ctv;
   adoptedBrain.ssh.privateKeyPath = prodigyTestClientSSHPrivateKeyPath();
@@ -85,8 +85,8 @@ int main(void)
   existingBrain.isBrain = true;
   existingBrain.cloud.schema = "vm-brain"_ctv;
   existingBrain.cloud.providerMachineType = "n2-standard-4"_ctv;
-  existingBrain.cloud.cloudID = "789654123000111"_ctv;
-  existingBrain.ssh.address = "203.0.113.9"_ctv;
+  existingBrain.cloud.cloudID.assign("789654123000111"_ctv);
+  existingBrain.ssh.address.assign("203.0.113.9"_ctv);
   existingBrain.ssh.port = 22;
   existingBrain.ssh.user = "root"_ctv;
   existingBrain.ssh.privateKeyPath = prodigyTestClientSSHPrivateKeyPath();
@@ -201,6 +201,7 @@ int main(void)
   }
 
   cluster.machines[0].ssh.address.assign("203.0.113.99"_ctv);
+  suite.expect(cluster.machines[0].ssh.address.equals("203.0.113.99"_ctv), "reconcile_explicit_uuid_changed_identity_setup_holds");
   request = {};
   failure.clear();
   built = mothershipBuildClusterAddMachinesRequest(cluster, topology, request, &failure);
@@ -213,6 +214,8 @@ int main(void)
   sameNatOtherMachine.uuid = 0x3003;
   sameNatOtherMachine.cloud.cloudID.assign("789654123000333"_ctv);
   sameNatOtherMachine.ssh.address.assign("fd72:6e61:6d65:2::10"_ctv);
+  suite.expect(sameNatOtherMachine.cloud.cloudID.equals("789654123000333"_ctv) && sameNatOtherMachine.ssh.address.equals("fd72:6e61:6d65:2::10"_ctv),
+      "reconcile_same_nat_other_machine_setup_holds");
   sameNatOtherMachine.addresses.privateAddresses.clear();
   prodigyAppendUniqueClusterMachineAddress(sameNatOtherMachine.addresses.privateAddresses, "10.0.2.15"_ctv, 24, "10.0.2.2"_ctv);
   cluster.machines.push_back(sameNatOtherMachine);

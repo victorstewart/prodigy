@@ -417,9 +417,10 @@ static ClusterMachine makeTopologyMachine(const String& privateAddress, bool isB
   machine.kind = MachineConfig::MachineKind::vm;
   machine.isBrain = isBrain;
   prodigyAppendUniqueClusterMachineAddress(machine.addresses.privateAddresses, privateAddress);
-  machine.ssh.address = privateAddress;
-  machine.ssh.user = "root"_ctv;
-  machine.ssh.privateKeyPath = "/tmp/unit-test-key"_ctv;
+  // assign, not =: these may be literal views, and callers rewrite them.
+  machine.ssh.address.assign(privateAddress);
+  machine.ssh.user.assign("root"_ctv);
+  machine.ssh.privateKeyPath.assign("/tmp/unit-test-key"_ctv);
   machine.ownership.mode = ClusterMachineOwnershipMode::wholeMachine;
   machine.totalLogicalCores = 4;
   machine.totalMemoryMB = 8192;
@@ -439,9 +440,10 @@ static ClusterMachine makeAdoptedMachine(const String& privateAddress, bool isBr
   machine.kind = MachineConfig::MachineKind::vm;
   machine.isBrain = isBrain;
   prodigyAppendUniqueClusterMachineAddress(machine.addresses.privateAddresses, privateAddress);
-  machine.ssh.address = privateAddress;
-  machine.ssh.user = "root"_ctv;
-  machine.ssh.privateKeyPath = "/tmp/unit-test-key"_ctv;
+  // assign, not =: these may be literal views, and callers rewrite them.
+  machine.ssh.address.assign(privateAddress);
+  machine.ssh.user.assign("root"_ctv);
+  machine.ssh.privateKeyPath.assign("/tmp/unit-test-key"_ctv);
   machine.ownership.mode = ClusterMachineOwnershipMode::hardCaps;
   machine.ownership.nLogicalCoresCap = 4;
   machine.ownership.nMemoryMBCap = 8192;
@@ -1447,6 +1449,8 @@ int main(void)
           machine.ssh.address.assign("127.0.0.1"_ctv);
           machine.ssh.port = port;
           machine.ssh.user.assign("root"_ctv);
+          suite.expect(machine.ssh.address.equals("127.0.0.1"_ctv) && machine.ssh.user.equals("root"_ctv),
+                       "remote_ssh_unix_streamlocal_remote_brain_setup_holds");
           machine.ssh.privateKeyPath = prodigyTestClientSSHPrivateKeyPath();
           machine.ssh.hostPublicKeyOpenSSH = sshd.hostPublicKeyOpenSSH;
           return machine;

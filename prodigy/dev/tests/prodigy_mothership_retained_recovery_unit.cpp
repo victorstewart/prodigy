@@ -1018,7 +1018,12 @@ static int retainedPrecheckpointFailures(void)
   expect(!mothershipRetainedRecoveryCanReplaceUpdate(prior, currentDigest, wrongPrevious),
          "precheckpoint_prior_predicate_rejects_wrong_previous");
   auto wrongPayload = prior;
+  // The copied blob is a read-only view; reset() gives it storage of its own
+  // so assign() replaces it instead of leaving it empty.
+  wrongPayload.masterAuthority.runtimeState.updateSelf.bundleBlob.reset();
   wrongPayload.masterAuthority.runtimeState.updateSelf.bundleBlob.assign("other-precheckpoint-bundle"_ctv);
+  expect(wrongPayload.masterAuthority.runtimeState.updateSelf.bundleBlob.equals("other-precheckpoint-bundle"_ctv),
+         "precheckpoint_wrong_blob_setup_holds");
   expect(!mothershipRetainedRecoveryCanReplaceUpdate(wrongPayload, currentDigest, previousDigest),
          "precheckpoint_prior_predicate_rejects_wrong_blob");
   auto wrongDigest = prior;
@@ -2528,7 +2533,9 @@ int main()
   wrongDigestSnapshot.masterAuthority.runtimeState.updateSelf.workerExpectedBundleSHA256.assign(std::string(64,'f').c_str());
   assert(!mothershipRetainedRecoveryCanReplaceUpdate(wrongDigestSnapshot,request.bundleSHA,{}));
   auto wrongBlobSnapshot=laggingEchoSnapshot;
+  wrongBlobSnapshot.masterAuthority.runtimeState.updateSelf.bundleBlob.reset(); // copied view: give it storage
   wrongBlobSnapshot.masterAuthority.runtimeState.updateSelf.bundleBlob.assign("different-bundle"_ctv);
+  assert(wrongBlobSnapshot.masterAuthority.runtimeState.updateSelf.bundleBlob.equals("different-bundle"_ctv));
   assert(!mothershipRetainedRecoveryCanReplaceUpdate(wrongBlobSnapshot,request.bundleSHA,{}));
   auto registeredWitnessSnapshot=laggingEchoSnapshot;
   for(const ClusterMachine& machine:registeredWitnessSnapshot.topology.machines) {
@@ -2567,7 +2574,9 @@ int main()
   wrongRejectedDigest.masterAuthority.runtimeState.updateSelf.workerExpectedBundleSHA256.assign(std::string(64,'e').c_str());
   assert(!mothershipRetainedRecoveryCanReplaceUpdate(wrongRejectedDigest,request.bundleSHA,{}));
   auto wrongRejectedBlob=rejectedBeforeAdmissionSnapshot;
+  wrongRejectedBlob.masterAuthority.runtimeState.updateSelf.bundleBlob.reset(); // copied view: give it storage
   wrongRejectedBlob.masterAuthority.runtimeState.updateSelf.bundleBlob.assign("wrong-rejected-before-admission-bundle"_ctv);
+  assert(wrongRejectedBlob.masterAuthority.runtimeState.updateSelf.bundleBlob.equals("wrong-rejected-before-admission-bundle"_ctv));
   assert(!mothershipRetainedRecoveryCanReplaceUpdate(wrongRejectedBlob,request.bundleSHA,{}));
 
   struct RejectedBeforeAdmissionMutation {

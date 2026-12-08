@@ -36146,7 +36146,9 @@ static void testCompletedLocalRecoveryWitnessSupersedesNewerAuthority(TestSuite&
   auto initializeOldWitness = [&](TestBrain& follower) {
     follower.weAreMaster = false;
     follower.masterAuthorityRuntimeState = makeIncoming(10, oldDigest);
-    follower.updateSelfWorkerExpectedBundleSHA256 = oldDigest;
+    // assign, not =: a copied literal is a read-only view, and a case that
+    // assigns its own digest afterwards would leave the String empty.
+    follower.updateSelfWorkerExpectedBundleSHA256.assign(oldDigest);
     follower.updateSelfMachineRecoveryWitnesses = follower.masterAuthorityRuntimeState.updateSelf.machineRecoveryWitnesses;
     follower.updateSelfWorkerFailure.assign("local post-exec bundle digest mismatch"_ctv);
   };
@@ -36195,6 +36197,8 @@ static void testCompletedLocalRecoveryWitnessSupersedesNewerAuthority(TestSuite&
     initializeOldWitness(follower);
     follower.updateSelfWorkerExpectedBundleSHA256.assign("not-a-sha256-digest"_ctv);
     localNeuron.setInstalledBundleDigestForTest("not-a-sha256-digest"_ctv);
+    suite.expect(follower.updateSelfWorkerExpectedBundleSHA256.equals("not-a-sha256-digest"_ctv),
+                 "completed_local_recovery_witness_unknown_old_bundle_setup_holds");
     suite.expect(follower.applyReplicatedMasterAuthorityRuntimeState(makeIncoming(11, newDigest), true) == false,
                  "completed_local_recovery_witness_rejects_unknown_old_bundle");
   }
