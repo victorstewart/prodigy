@@ -15343,8 +15343,8 @@ private:
       reject();
     }
 
-    TestPairLifecycleLock lifecycleLock;
-    if (!lockTestPairLifecycle(lifecycleLock, failure)) reject();
+    TestClusterLifecycleLock lifecycleLock;
+    if (!lockTestClusterLifecycle(lifecycleLock, failure)) reject();
     MothershipClusterRegistry registry = openClusterRegistry();
     MothershipClusterRegistry::BGPOriginPolicyLock clusterLock = {};
     MothershipProdigyCluster cluster = {};
@@ -18189,28 +18189,28 @@ REMOTE_RUNTIME
                operationText.c_str(), unsigned(index), oldSHA.c_str(), successorSHA.c_str());
   }
 
-  struct TestPairLifecycleLock {
+  struct TestClusterLifecycleLock {
     int fd = -1;
-    ~TestPairLifecycleLock() { if (fd >= 0) ::close(fd); }
+    ~TestClusterLifecycleLock() { if (fd >= 0) ::close(fd); }
   };
 
-  bool lockTestPairLifecycle(TestPairLifecycleLock& lock, String& failure)
+  bool lockTestClusterLifecycle(TestClusterLifecycleLock& lock, String& failure)
   {
     String path = {};
     { auto registry = openClusterRegistry(); path = registry.path(); }
-    path.append(".test-pair-lifecycle.lock"_ctv);
+    path.append(".test-cluster-lifecycle.lock"_ctv);
     // A registry that has never been written has no directory yet; the lock
     // must not turn that into a lock failure that hides "record not found".
     const std::string lockPath(path.c_str(), path.size());
     if (!MothershipInlineTidesDBStore::ensureDirectoryHierarchy(MothershipInlineTidesDBStore::parentOf(lockPath)))
     {
-      failure.assign("test pair lifecycle lock directory unavailable"_ctv);
+      failure.assign("test cluster lifecycle lock directory unavailable"_ctv);
       return false;
     }
     lock.fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX | LOCK_NB) != 0)
     {
-      failure.assign("another test pair lifecycle operation is active"_ctv);
+      failure.assign("another test cluster lifecycle operation is active"_ctv);
       return false;
     }
     return true;
@@ -29707,8 +29707,8 @@ LOCAL_RUNTIME
       // Resume the exact failed creation through its original stand-up owner.
       // Empty provider paths are mandatory: a partial or live runtime must use
       // its existing recovery owner, never this fresh-start path.
-      TestPairLifecycleLock pairLock;
-      bool valid = lockTestPairLifecycle(pairLock, failure);
+      TestClusterLifecycleLock lifecycleLock;
+      bool valid = lockTestClusterLifecycle(lifecycleLock, failure);
       if (valid) {
         auto registry = openClusterRegistry();
         valid = registry.getClusterByIdentity(identity, cluster, &failure);
@@ -30215,7 +30215,7 @@ LOCAL_RUNTIME
     }
 
     String failure;
-    TestPairLifecycleLock pairLock;
+    TestClusterLifecycleLock lifecycleLock;
     MothershipProdigyCluster cluster = {};
     {
       MothershipClusterRegistry clusterRegistry = openClusterRegistry();
@@ -30227,7 +30227,7 @@ LOCAL_RUNTIME
     }
     if (cluster.deploymentMode == MothershipClusterDeploymentMode::test)
     {
-      if (!lockTestPairLifecycle(pairLock, failure))
+      if (!lockTestClusterLifecycle(lifecycleLock, failure))
       {
         basics_log("removeCluster success=0 removed=0 failure=%s\n", failure.c_str());
         exit(EXIT_FAILURE);
