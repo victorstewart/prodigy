@@ -94,7 +94,7 @@ write_stateless_horizontal_plan()
 {
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": 6,
+    "applicationID": 30006,
     "versionID": 1001,
     "architecture": "x86_64",
     "filesystemMB": 64,
@@ -104,6 +104,10 @@ write_stateless_horizontal_plan()
     "msTilHealthy": 2000,
     "sTilHealthcheck": 3,
     "sTilKillable": 30
+  },
+  "apiCredentials": {
+    "applicationID": 30006,
+    "requiredCredentialNames": []
   },
   "minimumSubscriberCapacity": 1024,
   "isStateful": false,
@@ -136,7 +140,7 @@ write_stateless_vertical_plan()
 {
   "config": {
     "type": "ApplicationType::stateless",
-    "applicationID": 9,
+    "applicationID": 30009,
     "versionID": 1004,
     "architecture": "x86_64",
     "filesystemMB": 64,
@@ -146,6 +150,10 @@ write_stateless_vertical_plan()
     "msTilHealthy": 2000,
     "sTilHealthcheck": 3,
     "sTilKillable": 30
+  },
+  "apiCredentials": {
+    "applicationID": 30009,
+    "requiredCredentialNames": []
   },
   "minimumSubscriberCapacity": 1024,
   "isStateful": false,
@@ -171,6 +179,15 @@ write_stateless_vertical_plan()
 }
 EOF
 }
+stateful_role_prefix()
+{
+   # The runtime's app/slot/group prefix layout keeps group zero's stateful
+   # roles distinct; small raw prefixes alias once their group bits are set.
+   local application_id="$1"
+   local slot="$2"
+   printf '%s' "$(( (application_id << 48) | (slot << 40) | ((1 << 10) - 1) ))"
+}
+
 write_stateful_horizontal_downscale_plan()
 {
    local path="$1"
@@ -179,7 +196,7 @@ write_stateful_horizontal_downscale_plan()
 {
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": 7,
+    "applicationID": 30007,
     "versionID": 1002,
     "architecture": "x86_64",
     "filesystemMB": 64,
@@ -190,14 +207,17 @@ write_stateful_horizontal_downscale_plan()
     "sTilHealthcheck": 5,
     "sTilKillable": 30
   },
+  "apiCredentials": {
+    "applicationID": 30007,
+    "requiredCredentialNames": []
+  },
   "minimumSubscriberCapacity": 1024,
   "isStateful": true,
   "stateful": {
-    "clientPrefix": 1,
-    "siblingPrefix": 2,
-    "cousinPrefix": 3,
-    "seedingPrefix": 4,
-    "shardingPrefix": 5,
+    "clientPrefix": $(stateful_role_prefix 30007 1),
+    "siblingPrefix": $(stateful_role_prefix 30007 2),
+    "seedingPrefix": $(stateful_role_prefix 30007 4),
+    "shardingPrefix": $(stateful_role_prefix 30007 5),
     "allowUpdateInPlace": true,
     "seedingAlways": false,
     "neverShard": false,
@@ -227,7 +247,7 @@ write_stateful_vertical_downscale_plan()
 {
   "config": {
     "type": "ApplicationType::stateful",
-    "applicationID": 8,
+    "applicationID": 30008,
     "versionID": 1003,
     "architecture": "x86_64",
     "filesystemMB": 64,
@@ -238,14 +258,17 @@ write_stateful_vertical_downscale_plan()
     "sTilHealthcheck": 5,
     "sTilKillable": 30
   },
+  "apiCredentials": {
+    "applicationID": 30008,
+    "requiredCredentialNames": []
+  },
   "minimumSubscriberCapacity": 1024,
   "isStateful": true,
   "stateful": {
-    "clientPrefix": 1,
-    "siblingPrefix": 2,
-    "cousinPrefix": 3,
-    "seedingPrefix": 4,
-    "shardingPrefix": 5,
+    "clientPrefix": $(stateful_role_prefix 30008 1),
+    "siblingPrefix": $(stateful_role_prefix 30008 2),
+    "seedingPrefix": $(stateful_role_prefix 30008 4),
+    "shardingPrefix": $(stateful_role_prefix 30008 5),
     "allowUpdateInPlace": true,
     "seedingAlways": false,
     "neverShard": false,
@@ -281,6 +304,7 @@ run_deploy_expect_failure_with()
    set +e
    timeout --preserve-status -k 1s 4s \
       env PRODIGY_MOTHERSHIP_SOCKET="${dummy_socket_path}" \
+          PRODIGY_MOTHERSHIP_TIDESDB_PATH="${tmpdir}/mothership.tidesdb" \
       "${MOTHERSHIP_BIN}" deploy local "${payload}" "${missing_blob}" \
       >"${log_path}" 2>&1
    local rc=$?
