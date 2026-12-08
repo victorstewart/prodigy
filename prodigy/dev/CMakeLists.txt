@@ -1834,6 +1834,11 @@ if (PROJECT_ENABLE_TESTS)
    )
 
    add_test(
+      NAME prodigy_dev_accepted_fixed_file_sender_host_isolation_unit
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_accepted_fixed_file_sender_host_isolation_unit.sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_accepted_fixed_file_sender_unit.sh ${CMAKE_BINARY_DIR}/prodigy_transport_tls_unit
+   )
+
+   add_test(
       NAME prodigy_dev_acme_staging_smoke
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_acme_staging_smoke.sh ${CMAKE_BINARY_DIR}/mothership ${PRODIGY_ROOT} ${PRODIGY_CERTBOT_WHEELHOUSE_OUTPUT}
    )
@@ -1848,6 +1853,7 @@ if (PROJECT_ENABLE_TESTS)
    set_tests_properties(prodigy_dev_host_tcp_unit PROPERTIES SKIP_RETURN_CODE 77)
    set_tests_properties(prodigy_dev_container_netkit_mtu_unit PROPERTIES SKIP_RETURN_CODE 77)
    set_tests_properties(prodigy_dev_accepted_fixed_file_sender_unit PROPERTIES SKIP_RETURN_CODE 77)
+   set_tests_properties(prodigy_dev_accepted_fixed_file_sender_host_isolation_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
    set_tests_properties(prodigy_dev_acme_staging_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
 
    add_test(

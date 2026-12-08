@@ -31,8 +31,33 @@ then
    exit 1
 fi
 
-mkdir -p /root/prodigy/.run
-workdir="$(mktemp -d /root/prodigy/.run/prodigy-dev-accepted-fixed-file-sender-unit.XXXXXX)"
+# Run in a private mount and network namespace. On first use iproute2
+# self-binds /run/netns in the caller's mount namespace and never undoes it,
+# and the veth pair is created before its ends move into the named
+# namespaces. Neither may touch the host.
+if [[ "${PRODIGY_ACCEPTED_SENDER_PRIVATE_NS:-0}" != 1 ]]
+then
+   if ! command -v unshare >/dev/null 2>&1
+   then
+      echo "SKIP: missing dependency unshare"
+      exit 77
+   fi
+   exec env PRODIGY_ACCEPTED_SENDER_PRIVATE_NS=1 \
+      unshare --mount --net --propagation private -- bash "$0" "$@"
+fi
+if [[ "$(readlink /proc/self/ns/net)" == "$(readlink /proc/1/ns/net)" ||
+      "$(readlink /proc/self/ns/mnt)" == "$(readlink /proc/1/ns/mnt)" ]]
+then
+   echo "FAIL: accepted fixed-file sender must run in private mount and network namespaces"
+   exit 1
+fi
+mkdir -p /run/netns
+mount -t tmpfs -o mode=0755 prodigy-accepted-sender-netns /run/netns
+
+# Evidence stays beside the build that produced the binary under test.
+run_root="$(cd "$(dirname "${transport_unit_bin}")" && pwd)/.run"
+mkdir -p "${run_root}"
+workdir="$(mktemp -d "${run_root}/prodigy-dev-accepted-fixed-file-sender-unit.XXXXXX")"
 server_log="${workdir}/server.log"
 client_log="${workdir}/client.log"
 
