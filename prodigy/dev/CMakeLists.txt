@@ -1771,6 +1771,12 @@ if (PROJECT_ENABLE_TESTS)
    set_tests_properties(prodigy_dev_scratch_runtime_closure_unit PROPERTIES TIMEOUT 60)
 
    add_test(
+      NAME prodigy_dev_plan_credential_declaration_unit
+      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_plan_credential_declaration_unit.py
+   )
+   set_tests_properties(prodigy_dev_plan_credential_declaration_unit PROPERTIES TIMEOUT 30)
+
+   add_test(
       NAME prodigy_g6_physical_observe_unit
       COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_g6_physical_observe_unit.py
    )

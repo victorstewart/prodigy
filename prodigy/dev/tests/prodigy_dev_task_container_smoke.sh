@@ -171,6 +171,10 @@ write_plan()
     "sTilHealthcheck": 1,
     "sTilKillable": 30
   },
+  "apiCredentials": {
+    "applicationID": ${app_id},
+    "requiredCredentialNames": []
+  },
   "minimumSubscriberCapacity": 1024,
   "isStateful": false,
   "requiresDatacenterUniqueTag": false

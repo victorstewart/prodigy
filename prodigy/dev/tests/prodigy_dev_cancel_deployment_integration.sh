@@ -287,6 +287,7 @@ write_plan()
             sTilKillable:$killableSeconds
          },
          useHostNetworkNamespace:false,
+         apiCredentials:{applicationID:$applicationID,requiredCredentialNames:[]},
          minimumSubscriberCapacity:1024,
          isStateful:false,
          stateless:{

@@ -219,6 +219,10 @@ EOF
     "sTilKillable": ${s_til_killable}
   },
   "useHostNetworkNamespace": true,
+  "apiCredentials": {
+    "applicationID": ${application_id},
+    "requiredCredentialNames": []
+  },
   "minimumSubscriberCapacity": 1024,
   "isStateful": false,
   "stateless": {

@@ -651,6 +651,10 @@ cat > "${plan_json}" <<EOF
     "sTilHealthcheck": 10,
     "sTilKillable": 30
   },
+  "apiCredentials": {
+    "applicationID": ${APPLICATION_ID},
+    "requiredCredentialNames": []
+  },
   "minimumSubscriberCapacity": 1024,
   "isStateful": false,
   "canaryCount": 0,

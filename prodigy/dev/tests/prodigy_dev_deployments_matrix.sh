@@ -271,6 +271,10 @@ write_stateless_plan()
     "sTilKillable": 30
   },
   "useHostNetworkNamespace": ${use_host_ns},
+  "apiCredentials": {
+    "applicationID": ${app_id},
+    "requiredCredentialNames": []
+  },
   "minimumSubscriberCapacity": 1024,
   "isStateful": false,
   "canaryCount": ${canary_count},
@@ -323,6 +327,10 @@ write_stateful_plan()
     "sTilKillable": 30
   },
   "useHostNetworkNamespace": ${use_host_ns},
+  "apiCredentials": {
+    "applicationID": ${app_id},
+    "requiredCredentialNames": []
+  },
   "minimumSubscriberCapacity": 1024,
   "isStateful": true,
   "canaryCount": ${canary_count},

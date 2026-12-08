@@ -117,6 +117,10 @@ build_case_artifacts_once()
     "sTilKillable": 30
   },
   "useHostNetworkNamespace": true,
+  "apiCredentials": {
+    "applicationID": ${application_id},
+    "requiredCredentialNames": []
+  },
   "minimumSubscriberCapacity": 1024,
   "isStateful": true,
   "stateful": {
@@ -151,6 +155,10 @@ EOF
     "sTilKillable": 30
   },
   "useHostNetworkNamespace": true,
+  "apiCredentials": {
+    "applicationID": ${application_id},
+    "requiredCredentialNames": []
+  },
   "minimumSubscriberCapacity": 1024,
 	  "isStateful": false,
 	  "stateless": {

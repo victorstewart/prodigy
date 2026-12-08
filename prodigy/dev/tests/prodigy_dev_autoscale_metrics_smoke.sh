@@ -211,6 +211,10 @@ cat > "${plan_json}" <<EOF
     "sTilKillable": 30
   },
   "useHostNetworkNamespace": true,
+  "apiCredentials": {
+    "applicationID": ${application_id},
+    "requiredCredentialNames": []
+  },
   "minimumSubscriberCapacity": 1024,
   "isStateful": false,
   "stateless": {
