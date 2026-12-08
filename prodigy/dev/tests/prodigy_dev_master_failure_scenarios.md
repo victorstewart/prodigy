@@ -30,9 +30,11 @@ Each case asserts one or more of:
 - leadership change during fault window
 - peer-mesh recovery after healing a transient partition
 
-## Automated in `prodigy_dev_master_upgrade_sim.sh`
+## Upgrade handover
 
-1. `mothership_update_prodigy_handover_master1`
+The serial upgrade gate covers the rolling Prodigy upgrade with real bundles:
+followers first, `masterTransferred` only after both are ready, then the old
+master restarts (`serial_upgrade_runtime_qualification.md`).
 
 ## Not Yet Automated (tracked gaps)
 

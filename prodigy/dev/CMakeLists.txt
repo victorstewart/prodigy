@@ -1878,11 +1878,6 @@ if (PROJECT_ENABLE_TESTS)
    set_tests_properties(prodigy_dev_master_failure_matrix_full PROPERTIES TIMEOUT 3600)
 
    add_test(
-      NAME prodigy_dev_master_upgrade_sim
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_master_upgrade_sim.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership
-   )
-
-   add_test(
       NAME prodigy_dev_test_cluster_create_failure_cleanup
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_test_cluster_create_failure_cleanup.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership
    )
@@ -2157,7 +2152,6 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       prodigy_dev_three_ns_boot
       prodigy_dev_master_failure_matrix_smoke
       prodigy_dev_master_failure_matrix_full
-      prodigy_dev_master_upgrade_sim
       prodigy_dev_pingpong_deploy_smoke
       prodigy_dev_cancel_deployment_integration
       prodigy_dev_runtime_isolation_smoke
