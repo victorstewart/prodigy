@@ -3,6 +3,7 @@
 #include <prodigy/types.h>
 #include <prodigy/wire.h>
 #include <prodigy/sha256.digest.h>
+#include <prodigy/container.inplace.update.h>
 
 // Bound on the serialized stateful-store control envelopes (receipts, proof
 // recovery and the Nametag source baseline) relayed over control streams.
@@ -974,6 +975,18 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         }
         return (cursor == terminal);
       }
+    case NeuronTopic::updateContainerInPlace:
+      {
+        // containerUUID(16) deploymentID(8) result(1) report{4}
+        uint128_t containerUUID = 0;
+        uint64_t deploymentID = 0;
+        uint8_t result = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+               extractFixed(cursor, terminal, deploymentID) && deploymentID != 0 &&
+               extractFixed(cursor, terminal, result) && prodigyContainerInPlaceUpdateResultValid(result) &&
+               consumeVariableBounded(cursor, terminal, prodigyContainerInPlaceUpdateReportMaximumBytes) &&
+               cursor == terminal;
+      }
     case NeuronTopic::stopDrainedReplacement:
       {
         uint128_t containerUUID = 0;
@@ -1393,6 +1406,13 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
           return false;
         }
         return (cursor == terminal);
+      }
+    case NeuronTopic::updateContainerInPlace:
+      {
+        // containerUUID(16) bootstrap{4}
+        uint128_t containerUUID = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+               consumeVariable(cursor, terminal) && cursor == terminal;
       }
     case NeuronTopic::stopDrainedReplacement:
       {

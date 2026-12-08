@@ -33,6 +33,9 @@ public:
   uint64_t destructionWaiterDeploymentID = 0;
   bool suppressStartupPairingNotifications = false;
   bool runtimeReady = false;
+  // A same-container binary update was sent and its Neuron receipt has not
+  // arrived.  Health from the old process must not count for the new plan.
+  bool inPlaceUpdateReceiptPending = false;
   // An authenticated current-stream readiness event can identify a process
   // started after the worker's last full inventory. Never use it for absence.
   uint64_t workerReadinessIOGeneration = 0;

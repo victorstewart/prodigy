@@ -35731,7 +35731,7 @@ public:
                                   work->container->machine = machine;
                                   machine->upsertContainerIndexEntry(container->deploymentID, container);
 
-                                  if (work->lifecycle == LifecycleOp::updateInPlace)
+                                  if (work->lifecycle == LifecycleOp::replaceOnMachine)
                                   {
                                     work->lifecycle = LifecycleOp::construct;
                                     std::get_if<StatefulWork>(container->plannedWork)->data = DataStrategy::seeding;
@@ -55630,6 +55630,38 @@ public:
           pendingReplacementTCPRetirements.erase(uuid);
           source->replacementTCPDrain = 0;
           completeContainerDestructionAcknowledgement(uuid);
+          break;
+        }
+      case NeuronTopic::updateContainerInPlace:
+        {
+          // containerUUID(16) deploymentID(8) result(1) report{4}
+          uint128_t containerUUID = 0;
+          uint64_t deploymentID = 0;
+          uint8_t result = 0;
+          String report = {};
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          Message::extractArg<ArgumentNature::fixed>(args, deploymentID);
+          Message::extractArg<ArgumentNature::fixed>(args, result);
+          Message::extractToStringView(args, report);
+          if (prodigyContainerInPlaceUpdateResultValid(result) == false || neuron == nullptr || neuron->machine == nullptr)
+          {
+            break;
+          }
+          auto containerIt = containers.find(containerUUID);
+          if (containerIt == containers.end() || containerIt->second == nullptr ||
+              containerIt->second->machine != neuron->machine || containerIt->second->deploymentID != deploymentID)
+          {
+            break;
+          }
+          auto deploymentIt = deployments.find(deploymentID);
+          if (deploymentIt == deployments.end() || deploymentIt->second == nullptr)
+          {
+            break;
+          }
+          std::fprintf(stderr, "Prodigy stateful in-place update container=%llu deployment=%llu result=%s %.*s\n",
+                       static_cast<unsigned long long>(containerUUID), static_cast<unsigned long long>(deploymentID),
+                       prodigyContainerInPlaceUpdateResultName(ContainerInPlaceUpdateResult(result)), int(report.size()), report.data());
+          deploymentIt->second->containerInPlaceUpdateReceipt(containerIt->second, ContainerInPlaceUpdateResult(result), report);
           break;
         }
       case NeuronTopic::killContainer: // echo-ing back after killing a container

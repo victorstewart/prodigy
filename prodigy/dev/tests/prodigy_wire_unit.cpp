@@ -939,10 +939,203 @@ static void testWorkerBundleTransitionWire(TestSuite& suite)
       "worker_transition_capability_uses_existing_stage_ack_shape");
 }
 
+// Same-container in-place update: exact wire in both directions, the
+// admission rule that keeps the container's identity, and the quiescent
+// sequence (exchange, adopt, start, retire) with rollback in the same
+// container.  The sequence has no step that can create or destroy a container.
+struct InPlaceFakeSteps {
+  Vector<String> calls;
+  bool exchangeOK[2] = {true, true};
+  bool adoptOK = true;
+  bool startOK[2] = {true, true};
+  bool restoreOK = true;
+  uint32_t exchanges = 0;
+  uint32_t starts = 0;
+  bool exchanged = false;
+  ContainerInPlaceUpdateResult reported = ContainerInPlaceUpdateResult::applied;
+  uint32_t receipts = 0;
+
+  void note(const char *call)
+  {
+    String value = {};
+    value.assign(call);
+    calls.push_back(value);
+  }
+
+  bool exchangeArtifact(String& report)
+  {
+    const bool ok = exchangeOK[std::min<uint32_t>(exchanges, 1)];
+    exchanges += 1;
+    note(ok ? "exchange" : "exchange-failed");
+    if (ok) exchanged = !exchanged;
+    else report.assign("exchange failed"_ctv);
+    return ok;
+  }
+
+  bool adoptPlan(String& report)
+  {
+    note(adoptOK ? "adopt" : "adopt-failed");
+    if (!adoptOK) report.assign("adopt failed"_ctv);
+    return adoptOK;
+  }
+
+  bool startProcess(String& report)
+  {
+    const bool ok = startOK[std::min<uint32_t>(starts, 1)];
+    starts += 1;
+    note(ok ? "start" : "start-failed");
+    if (!ok) report.assign("start failed"_ctv);
+    return ok;
+  }
+
+  bool restorePlan(String& report)
+  {
+    note(restoreOK ? "restore" : "restore-failed");
+    if (!restoreOK) report.assign("restore failed"_ctv);
+    return restoreOK;
+  }
+
+  void retireArtifact(void)
+  {
+    note("retire");
+  }
+
+  void reportReceipt(ContainerInPlaceUpdateResult result, const String&)
+  {
+    note("receipt");
+    reported = result;
+    receipts += 1;
+  }
+
+  bool sequence(std::initializer_list<const char *> expected) const
+  {
+    if (calls.size() != expected.size()) return false;
+    uint32_t index = 0;
+    for (const char *call : expected)
+    {
+      if (!calls[index].equals(call)) return false;
+      index += 1;
+    }
+    return true;
+  }
+};
+
+static void testContainerInPlaceUpdateWireAndSequencing(TestSuite& suite)
+{
+  using namespace ProdigyIngressValidation;
+  static_assert(uint16_t(NeuronTopic::updateContainerInPlace) == uint16_t(NeuronTopic::hotRetainedHandoff) + 1);
+  String frame;
+  auto toNeuron = [&](uint128_t uuid, const String& bootstrap) {
+    frame.clear();
+    Message::construct(frame, NeuronTopic::updateContainerInPlace, uuid, bootstrap);
+    auto *message = reinterpret_cast<Message *>(frame.data());
+    return validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
+  };
+  auto toBrain = [&](uint128_t uuid, uint64_t deploymentID, uint8_t result, const String& report) {
+    frame.clear();
+    Message::construct(frame, NeuronTopic::updateContainerInPlace, uuid, deploymentID, result, report);
+    auto *message = reinterpret_cast<Message *>(frame.data());
+    return validateNeuronPayloadForBrain(message->topic, message->args, message->terminal());
+  };
+  String bootstrap = "bootstrap"_ctv;
+  String report = "report"_ctv;
+  String oversized = {};
+  for (uint32_t index = 0; index <= prodigyContainerInPlaceUpdateReportMaximumBytes; ++index) oversized.append("x"_ctv);
+  suite.expect(toNeuron(7, bootstrap) && !toNeuron(0, bootstrap), "inplace_update_command_wire_names_one_container");
+  suite.expect(toBrain(7, 9, uint8_t(ContainerInPlaceUpdateResult::applied), report) &&
+                   toBrain(7, 9, uint8_t(ContainerInPlaceUpdateResult::failed), report),
+               "inplace_update_receipt_wire_is_exact");
+  suite.expect(!toBrain(0, 9, 0, report) && !toBrain(7, 0, 0, report) &&
+                   !toBrain(7, 9, uint8_t(ContainerInPlaceUpdateResult::failed) + 1, report) &&
+                   !toBrain(7, 9, 0, oversized),
+               "inplace_update_receipt_wire_rejects_unknown_identity_result_or_unbounded_report");
+
+  ContainerPlan running = {};
+  running.uuid = 0x51;
+  running.fragment = 9;
+  running.isStateful = true;
+  running.shardGroup = 2;
+  running.config.applicationID = 4'321;
+  running.config.versionID = 1;
+  running.config.type = ApplicationType::stateful;
+  running.config.storageMB = 1'024;
+  running.config.memoryMB = 512;
+  running.config.nLogicalCores = 1;
+  running.config.containerBlobSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
+  running.config.containerBlobBytes = 4'096;
+  ContainerPlan requested = running;
+  requested.config.versionID = 2;
+  requested.config.memoryMB = 1'024;
+  requested.config.storageMB = 2'048;
+  requested.config.containerBlobSHA256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv;
+  String failure = {};
+  suite.expect(prodigyContainerInPlaceUpdateAdmissible(running, requested, &failure),
+               "inplace_update_admits_a_new_binary_for_the_same_container");
+  auto refused = [&](auto mutate) {
+    ContainerPlan changed = requested;
+    mutate(changed);
+    return prodigyContainerInPlaceUpdateAdmissible(running, changed, nullptr) == false;
+  };
+  suite.expect(refused([](ContainerPlan& plan) { plan.uuid = 0x52; }) &&
+                   refused([](ContainerPlan& plan) { plan.fragment = 10; }) &&
+                   refused([](ContainerPlan& plan) { plan.shardGroup = 3; }) &&
+                   refused([](ContainerPlan& plan) { plan.config.runAsID = 1; }) &&
+                   refused([](ContainerPlan& plan) { plan.config.versionID = 1; }) &&
+                   refused([](ContainerPlan& plan) { plan.config.storageMB = 512; }) &&
+                   refused([](ContainerPlan& plan) { plan.config.storageMB = 0; }) &&
+                   refused([](ContainerPlan& plan) { plan.config.nLogicalCores = 2; }) &&
+                   refused([](ContainerPlan& plan) { plan.useHostNetworkNamespace = true; }) &&
+                   refused([](ContainerPlan& plan) { plan.whiteholes.push_back(Whitehole {}); }) &&
+                   refused([](ContainerPlan& plan) { plan.assignedGPUMemoryMBs.push_back(1); }) &&
+                   refused([](ContainerPlan& plan) { plan.config.containerBlobBytes = 0; }),
+               "inplace_update_refuses_any_change_to_the_containers_identity_ownership_or_devices");
+
+  {
+    InPlaceFakeSteps steps;
+    suite.expect(prodigyCompleteContainerInPlaceUpdate(steps) == ContainerInPlaceUpdateResult::applied &&
+                     steps.sequence({"exchange", "adopt", "start", "retire", "receipt"}) &&
+                     steps.exchanged && steps.receipts == 1,
+                 "inplace_update_swaps_the_artifact_then_starts_the_new_binary_and_reports_once");
+  }
+  {
+    InPlaceFakeSteps steps;
+    steps.startOK[0] = false;
+    suite.expect(prodigyCompleteContainerInPlaceUpdate(steps) == ContainerInPlaceUpdateResult::rolledBack &&
+                     steps.sequence({"exchange", "adopt", "start-failed", "restore", "exchange", "start", "retire", "receipt"}) &&
+                     !steps.exchanged && steps.reported == ContainerInPlaceUpdateResult::rolledBack,
+                 "inplace_update_new_binary_start_failure_restarts_the_old_binary_in_the_same_container");
+  }
+  {
+    InPlaceFakeSteps steps;
+    steps.adoptOK = false;
+    suite.expect(prodigyCompleteContainerInPlaceUpdate(steps) == ContainerInPlaceUpdateResult::rolledBack &&
+                     steps.sequence({"exchange", "adopt-failed", "exchange", "start", "retire", "receipt"}) &&
+                     !steps.exchanged,
+                 "inplace_update_adopt_failure_restores_the_old_artifact_without_restoring_an_unadopted_plan");
+  }
+  {
+    InPlaceFakeSteps steps;
+    steps.exchangeOK[0] = false;
+    suite.expect(prodigyCompleteContainerInPlaceUpdate(steps) == ContainerInPlaceUpdateResult::rolledBack &&
+                     steps.sequence({"exchange-failed", "start", "retire", "receipt"}) && !steps.exchanged,
+                 "inplace_update_exchange_failure_restarts_the_untouched_old_binary");
+  }
+  {
+    InPlaceFakeSteps steps;
+    steps.startOK[0] = false;
+    steps.startOK[1] = false;
+    suite.expect(prodigyCompleteContainerInPlaceUpdate(steps) == ContainerInPlaceUpdateResult::failed &&
+                     steps.sequence({"exchange", "adopt", "start-failed", "restore", "exchange", "start-failed", "receipt"}) &&
+                     steps.reported == ContainerInPlaceUpdateResult::failed && steps.receipts == 1,
+                 "inplace_update_reports_failed_only_when_neither_binary_starts");
+  }
+}
+
 int main(void)
 {
   TestSuite suite;
   testWorkerBundleTransitionWire(suite);
+  testContainerInPlaceUpdateWireAndSequencing(suite);
   testRetiredGlobalSingleWriterPlan(suite);
   testRetiredScalerBoundsKeepTheLayout(suite);
 

@@ -433,7 +433,11 @@ enum class NeuronTopic : uint16_t {
   statefulStoreReseed,
   statefulLocalTopologyHandoff = 78,
   stopDrainedReplacement = 79,
-  hotRetainedHandoff = 80
+  hotRetainedHandoff = 80,
+  // Brain -> Neuron: replace the binary of an existing stateful member in
+  // its own container.  Neuron -> Brain: the exact outcome, sent before any
+  // health report from the restarted process.  prodigy/container.inplace.update.h
+  updateContainerInPlace = 81
 };
 
 enum class ContainerTopic : uint16_t {

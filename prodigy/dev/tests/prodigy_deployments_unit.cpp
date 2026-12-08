@@ -1433,7 +1433,7 @@ static void testInplacePairingOrder(TestSuite& suite)
   seedOldSibling(oldLocal, localMachine, uint128_t(0x19208101), uint128_t(0x19208101), 31'001);
   seedOldSibling(oldRemote, remoteMachine, uint128_t(0x19208102), uint128_t(0x19208102), 31'002);
 
-  successor.scheduleStatefulUpdateInPlace(&oldLocal);
+  successor.scheduleStatefulReplaceOnMachine(&oldLocal);
   StatefulWork *work = std::get_if<StatefulWork>(successor.toSchedule[0]);
   ContainerView *green = work ? work->container : nullptr;
   if (controlReady)
@@ -2242,15 +2242,20 @@ static void testRecoveredPlannedStatefulIntermediateTarget(TestSuite& suite)
     intermediate.state = DeploymentState::deploying;
     intermediate.architect(nullptr, false);
     uint32_t rebound = 0;
+    uint32_t sameContainer = 0;
     for (DeploymentWork *meta : intermediate.toSchedule)
       if (auto *work = std::get_if<StatefulWork>(meta))
+      {
         for (uint32_t index = 0; index < 2; ++index)
-          rebound += work->lifecycle == LifecycleOp::updateInPlace &&
+          rebound += work->lifecycle == LifecycleOp::replaceOnMachine &&
               work->container == &reservations[index] && work->oldContainer == &survivors[index];
-    suite.expect(rebound == 2 && intermediate.toSchedule.size() == 3 && intermediate.containers.size() == 3 &&
+        // The member without a recovered reservation keeps its own container.
+        sameContainer += work->lifecycle == LifecycleOp::updateInPlace && work->container == third && work->oldContainer == third;
+      }
+    suite.expect(rebound == 2 && sameContainer == 1 && intermediate.toSchedule.size() == 3 && intermediate.containers.size() == 2 &&
                      brain.containers.at(reservations[0].uuid) == &reservations[0] &&
                      brain.containers.at(reservations[1].uuid) == &reservations[1],
-                 "retained_hot_chain_rebinds_both_reserved_UUIDs_and_allocates_only_third_replacement");
+                 "retained_hot_chain_rebinds_both_reserved_UUIDs_and_updates_the_third_member_in_its_own_container");
     suite.expect(machines[0].memoryMB_available == firstMemory && machines[1].memoryMB_available == secondMemory &&
                      machines[0].storageMB_available == firstStorage && machines[1].storageMB_available == secondStorage &&
                      survivors[0].state == ContainerState::healthy && survivors[1].state == ContainerState::healthy &&
@@ -4498,6 +4503,7 @@ static void testStatefulInplaceCapacity(TestSuite& suite)
 
     ContainerView oldContainer = {};
     oldContainer.uuid = uint128_t(0x19510010);
+    oldContainer.fragment = 7; // a live member always holds its network identity
     oldContainer.deploymentID = previous.plan.config.deploymentID();
     oldContainer.applicationID = previous.plan.config.applicationID;
     oldContainer.machine = &machine;
@@ -5725,36 +5731,85 @@ struct RoutineStatefulVersionFixture {
   }
 };
 
-static bool routineStatefulMemberIsReplacedInPlace(Machine& machine, uint128_t predecessor, ContainerView *successor)
+// What the Brain sent a machine's Neuron, decoded from its control buffer.
+struct RoutineStatefulNeuronFrames {
+  uint32_t spins = 0;
+  uint32_t kills = 0;
+  uint32_t inPlaceUpdates = 0;
+  bool updatedMember = false;
+};
+
+static RoutineStatefulNeuronFrames routineStatefulNeuronFrames(Machine& machine, const ContainerView *member, uint64_t deploymentID)
 {
+  RoutineStatefulNeuronFrames frames = {};
   uint8_t *cursor = machine.neuron.wBuffer.data();
   uint8_t *terminal = cursor + machine.neuron.wBuffer.size();
   while (cursor < terminal)
   {
     Message *message = reinterpret_cast<Message *>(cursor);
     if (message->size == 0) break;
-    if (NeuronTopic(message->topic) == NeuronTopic::spinContainer)
+    switch (NeuronTopic(message->topic))
     {
-      uint8_t *args = message->args;
-      uint128_t replacement = 0;
-      String serialized = {};
-      NeuronContainerBootstrap bootstrap = {};
-      Message::extractArg<ArgumentNature::fixed>(args, replacement);
-      Message::extractToStringView(args, serialized);
-      if (replacement == predecessor && BitseryEngine::deserializeSafe(serialized, bootstrap) &&
-          successor != nullptr && bootstrap.plan.uuid == successor->uuid)
-        return true;
+      case NeuronTopic::spinContainer: frames.spins += 1; break;
+      case NeuronTopic::killContainer: frames.kills += 1; break;
+      case NeuronTopic::updateContainerInPlace:
+      {
+        frames.inPlaceUpdates += 1;
+        uint8_t *args = message->args;
+        uint128_t uuid = 0;
+        String serialized = {};
+        NeuronContainerBootstrap bootstrap = {};
+        Message::extractArg<ArgumentNature::fixed>(args, uuid);
+        Message::extractToStringView(args, serialized);
+        if (member != nullptr && uuid == member->uuid && BitseryEngine::deserializeSafe(serialized, bootstrap) &&
+            bootstrap.plan.uuid == member->uuid && bootstrap.plan.fragment == member->fragment &&
+            bootstrap.plan.config.deploymentID() == deploymentID && bootstrap.plan.isStateful)
+          frames.updatedMember = true;
+        break;
+      }
+      default: break;
     }
     cursor += message->size;
   }
-  return false;
+  return frames;
+}
+
+// The identity a same-container update must never change.
+struct RoutineStatefulMemberIdentity {
+  ContainerView *view = nullptr;
+  uint128_t uuid = 0;
+  uint8_t fragment = 0;
+  uint128_t meshAddress = 0;
+  Machine *machine = nullptr;
+  uint32_t shardGroup = 0;
+};
+
+static bool routineStatefulMemberKeptIdentity(const RoutineStatefulMemberIdentity& identity, const TestBrain& brain)
+{
+  ContainerView *view = identity.view;
+  auto canonical = brain.containers.find(identity.uuid);
+  return view != nullptr && canonical != brain.containers.end() && canonical->second == view &&
+      view->uuid == identity.uuid && view->fragment == identity.fragment && view->meshAddress == identity.meshAddress &&
+      view->machine == identity.machine && view->shardGroup == identity.shardGroup &&
+      identity.machine->usedContainerFragments.contains(identity.fragment);
+}
+
+// The adopted member whose Neuron receipt is outstanding.
+static ContainerView *routineStatefulPendingInPlaceMember(ApplicationDeployment *successor)
+{
+  ContainerView *pending = nullptr;
+  for (ContainerView *container : successor->containers)
+    if (container && container->inPlaceUpdateReceiptPending) pending = container;
+  return pending;
 }
 
 // allowUpdateInPlace (with moveConstructively, as Nametag's plans set both):
-// each member is replaced on its own machine, keeping its storage (the spin
-// names the predecessor whose storage it inherits), one member at a time,
-// including a vertical resize that still fits there. A successor that dies before health halts the rollout
-// before another member goes down.
+// each member keeps its own container: same view, UUID, fragment, mesh
+// address, machine and storage.  The Brain never spins a new container, never
+// names a replaceContainerUUID and never kills the member; it tells the
+// member's Neuron to replace the binary in place, one member at a time, and
+// takes the next member only after this one is healthy and runtime-ready in
+// its new binary.  A vertical resize that still fits stays in place.
 static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -5762,51 +5817,178 @@ static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
   ApplicationDeployment *successor = fixture.successor;
   suite.expect(fixture.ready, "routine_inplace_fixture_ready");
   if (!fixture.ready) return;
-  // Vertical scaling that still fits on each member's machine stays in place.
   successor->plan.config.memoryMB *= 2;
+  const uint64_t successorID = successor->plan.config.deploymentID();
+  const size_t viewsBefore = fixture.brain.containers.size();
+  RoutineStatefulMemberIdentity identities[3] = {};
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    ContainerView *member = fixture.members[index];
+    identities[index] = {member, member->uuid, member->fragment, member->meshAddress, member->machine, member->shardGroup};
+  }
+  auto identityOf = [&](const ContainerView *view) -> int {
+    for (uint32_t index = 0; index < 3; ++index)
+      if (identities[index].view == view) return int(index);
+    return -1;
+  };
+  auto spinsOrKills = [&]() -> uint32_t {
+    uint32_t sent = 0;
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      RoutineStatefulNeuronFrames frames = routineStatefulNeuronFrames(fixture.machines[index], nullptr, successorID);
+      sent += frames.spins + frames.kills;
+    }
+    return sent;
+  };
 
   successor->deploy();
-  ContainerView *first = fixture.launchedSuccessor();
-  uint32_t replacedIndex = 3;
-  for (uint32_t index = 0; index < 3; ++index)
-    if (first && fixture.members[index] && first->machine == fixture.members[index]->machine) replacedIndex = index;
+  ContainerView *first = routineStatefulPendingInPlaceMember(successor);
+  const int firstIndex = identityOf(first);
   suite.expect(successor->state == DeploymentState::deploying && fixture.brain.failureCount == 0 &&
-                   first != nullptr && replacedIndex < 3 && fixture.livePredecessors() == 2 &&
-                   fixture.members[replacedIndex]->state == ContainerState::destroying &&
+                   first != nullptr && firstIndex >= 0 && successor->containers.size() == 1 &&
+                   fixture.livePredecessors() == 2 && fixture.destroyingPredecessor() == nullptr &&
                    successor->toSchedule.size() == 2,
                "routine_inplace_takes_exactly_one_member_down");
-  suite.expect(first && replacedIndex < 3 &&
-                   routineStatefulMemberIsReplacedInPlace(fixture.machines[replacedIndex], fixture.members[replacedIndex]->uuid, first),
-               "routine_inplace_successor_inherits_its_predecessor_storage_on_the_same_machine");
-  bool queuedInPlace = successor->toSchedule.size() == 2;
+  suite.expect(firstIndex >= 0 && routineStatefulMemberKeptIdentity(identities[firstIndex], fixture.brain) &&
+                   first->deploymentID == successorID && first->state == ContainerState::scheduled &&
+                   fixture.brain.containers.size() == viewsBefore,
+               "routine_inplace_keeps_the_same_container_view_uuid_fragment_address_and_machine");
+  suite.expect(firstIndex >= 0 &&
+                   routineStatefulNeuronFrames(*first->machine, first, successorID).updatedMember &&
+                   routineStatefulNeuronFrames(*first->machine, first, successorID).inPlaceUpdates == 1 &&
+                   spinsOrKills() == 0,
+               "routine_inplace_tells_the_neuron_to_update_the_same_container_and_never_spins_or_kills");
+  bool queuedSameContainer = successor->toSchedule.size() == 2;
   for (DeploymentWork *meta : successor->toSchedule)
   {
     StatefulWork *work = std::get_if<StatefulWork>(meta);
-    queuedInPlace = queuedInPlace && work && work->lifecycle == LifecycleOp::updateInPlace &&
-        work->oldContainer && work->container && work->container->machine == work->oldContainer->machine &&
-        work->oldContainer->state == ContainerState::healthy;
+    queuedSameContainer = queuedSameContainer && work && work->lifecycle == LifecycleOp::updateInPlace &&
+        work->container != nullptr && work->container == work->oldContainer && identityOf(work->container) >= 0 &&
+        work->oldContainer->state == ContainerState::healthy && fixture.source->containers.contains(work->oldContainer);
   }
-  suite.expect(queuedInPlace, "routine_inplace_queues_remaining_members_in_place_without_touching_them");
+  suite.expect(queuedSameContainer, "routine_inplace_queues_remaining_members_as_their_own_containers");
 
-  if (replacedIndex < 3) fixture.acknowledgeRetired(fixture.members[replacedIndex]);
-  suite.expect(fixture.livePredecessors() == 2 && successor->toSchedule.size() == 2,
-               "routine_inplace_waits_for_successor_health_before_next_member");
+  // Health from the old binary before the Neuron's receipt never counts.
+  if (first) successor->containerIsHealthy(first);
+  suite.expect(first && first->state == ContainerState::scheduled && successor->containers.size() == 1 &&
+                   successor->toSchedule.size() == 2,
+               "routine_inplace_ignores_health_before_the_update_receipt");
 
-  successor->containerIsHealthy(first);
-  ContainerView *second = fixture.launchedSuccessor(first);
-  suite.expect(second != nullptr && fixture.livePredecessors() == 1 && fixture.healthyMembers() == 2 &&
-                   successor->toSchedule.size() == 1 && fixture.brain.failureCount == 0,
-               "routine_inplace_replaces_next_member_only_after_previous_successor_is_healthy");
+  bool oneAtATime = true;
+  bool identityKept = true;
+  bool readinessGated = true;
+  ContainerView *current = first;
+  for (uint32_t round = 0; round < 3 && current != nullptr; ++round)
+  {
+    successor->containerInPlaceUpdateReceipt(current, ContainerInPlaceUpdateResult::applied, String());
+    successor->containerIsHealthy(current);
+    // Healthy is not enough: the member must also have caught up.
+    readinessGated = readinessGated && successor->containers.size() == round + 1 &&
+        routineStatefulPendingInPlaceMember(successor) == nullptr;
+    successor->containerIsRuntimeReady(current);
+    ContainerView *next = routineStatefulPendingInPlaceMember(successor);
+    if (round < 2)
+    {
+      oneAtATime = oneAtATime && next != nullptr && next != current && successor->containers.size() == round + 2 &&
+          fixture.livePredecessors() == 1 - round;
+    }
+    identityKept = identityKept && identityOf(current) >= 0 &&
+        routineStatefulMemberKeptIdentity(identities[identityOf(current)], fixture.brain);
+    current = next;
+  }
+  suite.expect(readinessGated, "routine_inplace_waits_for_health_and_runtime_readiness_before_the_next_member");
+  suite.expect(oneAtATime, "routine_inplace_updates_the_next_member_only_after_the_previous_is_ready");
+  suite.expect(identityKept && fixture.brain.containers.size() == viewsBefore && spinsOrKills() == 0,
+               "routine_inplace_never_recreates_a_container");
+  bool sameMembers = successor->containers.size() == 3;
+  for (uint32_t index = 0; index < 3; ++index)
+    sameMembers = sameMembers && successor->containers.contains(identities[index].view) &&
+        routineStatefulMemberKeptIdentity(identities[index], fixture.brain) &&
+        routineStatefulNeuronFrames(*identities[index].machine, identities[index].view, successorID).updatedMember;
+  suite.expect(sameMembers && successor->state == DeploymentState::running && fixture.brain.failureCount == 0 &&
+                   successor->previous == nullptr && successor->nHealthy() == 3,
+               "routine_inplace_completes_with_the_same_three_containers");
+  fixture.source = nullptr;
+}
 
-  // The second successor dies before becoming healthy: the remaining member
-  // must stay in service and the rollout fails closed.
-  if (second) ProdigyDeploymentTargetTestAccess::destroyPlannedContainer(*successor, second);
-  suite.expect(successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
+// Every outcome other than `applied` stops the rollout before another member
+// goes down.  A refusal leaves the old binary serving; a rollback restarts it
+// in the same container; a failure leaves the member's storage retained.  None
+// recreates a container.
+static void testRoutineStatefulInPlaceFailureOutcomesHalt(TestSuite& suite)
+{
+  for (ContainerInPlaceUpdateResult outcome : {ContainerInPlaceUpdateResult::refused,
+                                               ContainerInPlaceUpdateResult::rolledBack,
+                                               ContainerInPlaceUpdateResult::failed})
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::localSingleWriter, true, true);
+    ApplicationDeployment *successor = fixture.successor;
+    suite.expect(fixture.ready, "routine_inplace_outcome_fixture_ready");
+    if (!fixture.ready) return;
+    const size_t viewsBefore = fixture.brain.containers.size();
+    const uint64_t sourceID = fixture.source->plan.config.deploymentID();
+    successor->deploy();
+    ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+    const uint128_t uuid = member ? member->uuid : 0;
+    const uint8_t fragment = member ? member->fragment : 0;
+    const bool wasWriter = member == fixture.members[0];
+    suite.expect(member != nullptr && fixture.livePredecessors() == 2, "routine_inplace_outcome_adopts_one_member");
+    if (member == nullptr) continue;
+    successor->containerInPlaceUpdateReceipt(member, outcome, "neuron outcome"_ctv);
+    const bool halted = successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
+        successor->toSchedule.empty() && fixture.destroyingPredecessor() == nullptr &&
+        fixture.brain.containers.size() == viewsBefore && member->uuid == uuid && member->fragment == fragment;
+    if (outcome == ContainerInPlaceUpdateResult::refused)
+    {
+      suite.expect(halted && std::strstr(fixture.brain.lastFailureMessage.c_str(), "refused") != nullptr &&
+                       fixture.source->containers.contains(member) && member->deploymentID == sourceID &&
+                       member->state == ContainerState::healthy && member->runtimeReady &&
+                       fixture.livePredecessors() == 3 && successor->containers.empty() &&
+                       (!wasWriter || fixture.source->masterForShardGroup[0] == member),
+                   "routine_inplace_refusal_returns_the_serving_member_to_its_predecessor");
+    }
+    else if (outcome == ContainerInPlaceUpdateResult::rolledBack)
+    {
+      const bool restored = fixture.source->containers.contains(member) && member->deploymentID == sourceID &&
+          member->state == ContainerState::scheduled && successor->containers.empty();
+      fixture.source->containerIsHealthy(member);
+      suite.expect(halted && restored && std::strstr(fixture.brain.lastFailureMessage.c_str(), "rolled back") != nullptr &&
+                       member->state == ContainerState::healthy && fixture.livePredecessors() == 3,
+                   "routine_inplace_rollback_readmits_the_old_binary_in_the_same_container");
+    }
+    else
+    {
+      suite.expect(halted && std::strstr(fixture.brain.lastFailureMessage.c_str(), "failed") != nullptr &&
+                       successor->containers.contains(member) && member->inPlaceUpdateReceiptPending == false &&
+                       fixture.livePredecessors() == 2,
+                   "routine_inplace_failure_halts_with_the_member_retained_and_no_other_member_down");
+    }
+    fixture.source = nullptr;
+  }
+}
+
+// An updated member that dies before it is healthy halts the rollout with
+// the remaining members still serving.
+static void testRoutineStatefulInPlaceDeadMemberHalts(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "routine_inplace_dead_fixture_ready");
+  if (!fixture.ready) return;
+  successor->deploy();
+  ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+  if (member) successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+  if (member) ProdigyDeploymentTargetTestAccess::destroyPlannedContainer(*successor, member);
+  suite.expect(member != nullptr && successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
                    fixture.brain.lastFailureMessage.equals(
                        "stateful version change halted: a successor member failed before becoming healthy, so no further member is taken down"_ctv) &&
-                   fixture.livePredecessors() == 1 && successor->toSchedule.empty(),
-               "routine_inplace_dead_successor_halts_before_taking_another_member_down");
+                   fixture.livePredecessors() == 2 && successor->toSchedule.empty(),
+               "routine_inplace_dead_member_halts_before_taking_another_member_down");
+  fixture.source = nullptr;
 }
+
 
 // moveConstructively, all-masters, with Nametag's flags (in place is allowed
 // but impossible: the resized successor outgrows its predecessors' full
@@ -5954,10 +6136,9 @@ static void testRoutineStatefulConstructiveSingleWriterHandsOffClient(TestSuite&
   fixture.source = nullptr;
 }
 
-// Truth with Nametag's flags, updated in place: each member keeps its storage
-// on its machine, one member at a time, and the writer's client role moves to
-// a successor member rather than to another predecessor member, so the shard
-// never has two client owners.
+// Truth with Nametag's flags, updated in place: the writer keeps its own
+// container and its client role, so the shard has exactly one client owner at
+// every step and the owner is never handed to another predecessor member.
 static void testRoutineStatefulInPlaceSingleWriterHandsOffClient(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -5970,35 +6151,40 @@ static void testRoutineStatefulInPlaceSingleWriterHandsOffClient(TestSuite& suit
   successor->deploy();
   bool singleClientOwner = true;
   bool oneMemberDown = true;
-  bool writerHandedToSuccessor = false;
+  bool writerKeptClient = false;
   for (uint32_t round = 0; round < 3; ++round)
   {
-    ContainerView *launched = fixture.launchedSuccessor();
-    ContainerView *replaced = fixture.destroyingPredecessor();
-    if (launched == nullptr || replaced == nullptr || launched->machine != replaced->machine)
+    ContainerView *updating = routineStatefulPendingInPlaceMember(successor);
+    if (updating == nullptr)
     {
       oneMemberDown = false;
       break;
     }
-    oneMemberDown = oneMemberDown && fixture.livePredecessors() == 2 - round && fixture.healthyMembers() == 2;
-    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 && fixture.clientAdvertisers() <= 1;
-    if (replaced == writer)
+    oneMemberDown = oneMemberDown && fixture.livePredecessors() == 2 - round && fixture.healthyMembers() == 2 &&
+        fixture.destroyingPredecessor() == nullptr;
+    singleClientOwner = singleClientOwner && fixture.clientDeclarations() <= 1 && fixture.clientAdvertisers() <= 1;
+    successor->containerInPlaceUpdateReceipt(updating, ContainerInPlaceUpdateResult::applied, String());
+    successor->containerIsHealthy(updating);
+    successor->containerIsRuntimeReady(updating);
+    if (updating == writer)
     {
       auto owner = successor->masterForShardGroup.find(0);
-      writerHandedToSuccessor = owner != successor->masterForShardGroup.end() && owner->second != nullptr &&
-          successor->containers.contains(owner->second) && !fixture.source->masterForShardGroup.contains(0);
+      writerKeptClient = owner != successor->masterForShardGroup.end() && owner->second == writer &&
+          fixture.brain.mesh->isAdvertising(fixture.roles.client, writer) &&
+          !fixture.source->masterForShardGroup.contains(0);
     }
-    fixture.acknowledgeRetired(replaced);
-    successor->containerIsHealthy(launched);
-    successor->containerIsRuntimeReady(launched);
-    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 && fixture.clientAdvertisers() == 1;
+    // One declared owner always; it serves unless it is the member whose
+    // binary is being replaced right now.
+    ContainerView *next = routineStatefulPendingInPlaceMember(successor);
+    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 &&
+        fixture.clientAdvertisers() == (next == writer ? 0u : 1u);
   }
   suite.expect(oneMemberDown, "routine_single_writer_inplace_takes_one_member_down_at_a_time");
-  suite.expect(writerHandedToSuccessor, "routine_single_writer_inplace_moves_client_to_a_successor_member");
+  suite.expect(writerKeptClient, "routine_single_writer_inplace_writer_keeps_its_client_role_in_its_own_container");
   suite.expect(singleClientOwner, "routine_single_writer_inplace_keeps_exactly_one_client_owner");
   suite.expect(successor->state == DeploymentState::running && fixture.brain.failureCount == 0 &&
-                   successor->masterForShardGroup.size() == 1,
-               "routine_single_writer_inplace_completes_with_one_successor_writer");
+                   successor->masterForShardGroup.size() == 1 && successor->masterForShardGroup[0] == writer,
+               "routine_single_writer_inplace_completes_with_the_same_writer");
   fixture.source = nullptr;
 }
 
@@ -6731,6 +6917,8 @@ int main(void)
   {
     testRoutineStatefulVersionChangePreservesPredecessor(suite);
     testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
+    testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
+    testRoutineStatefulInPlaceDeadMemberHalts(suite);
     testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
     testRoutineStatefulConstructiveSingleWriterHandsOffClient(suite);
     testRoutineStatefulInPlaceSingleWriterHandsOffClient(suite);
@@ -11993,7 +12181,7 @@ int main(void)
     suite.expect(deployment.reserveWhiteholeAddressPortLease(binding, deployment.routableResourceLeaseOwner()),
                  "stateful_whitehole_failed_transfer_reserves_predecessor_lease");
 
-    DeploymentWork *work = deployment.planStatefulUpdateInPlace(predecessor);
+    DeploymentWork *work = deployment.planStatefulReplaceOnMachine(predecessor);
     StatefulWork *stateful = std::get_if<StatefulWork>(work);
     ContainerView *successor = stateful ? stateful->container : nullptr;
     suite.expect(successor != nullptr && deployment.prepareSameMachineStatefulWhiteholeTransfer(predecessor, successor, true),
@@ -12043,7 +12231,7 @@ int main(void)
     machine.upsertContainerIndexEntry(emptyPredecessor->deploymentID, emptyPredecessor);
     prodigyDebitMachineScalarResources(&machine, deployment.plan.config, 1);
 
-    DeploymentWork *emptyWork = deployment.planStatefulUpdateInPlace(emptyPredecessor);
+    DeploymentWork *emptyWork = deployment.planStatefulReplaceOnMachine(emptyPredecessor);
     StatefulWork *emptyStateful = std::get_if<StatefulWork>(emptyWork);
     ContainerView *emptySuccessor = emptyStateful ? emptyStateful->container : nullptr;
     const bool preparedEmptyTransfer = emptySuccessor != nullptr &&
@@ -12092,7 +12280,7 @@ int main(void)
     suite.expect(deployment.reserveWhiteholeAddressPortLease(binding, deployment.routableResourceLeaseOwner()),
                  "stateful_whitehole_failed_transfer_reserves_destroying_owner_lease");
 
-    DeploymentWork *abandonedWork = deployment.planStatefulUpdateInPlace(drainingOwner);
+    DeploymentWork *abandonedWork = deployment.planStatefulReplaceOnMachine(drainingOwner);
     StatefulWork *abandonedStateful = std::get_if<StatefulWork>(abandonedWork);
     ContainerView *abandoned = abandonedStateful ? abandonedStateful->container : nullptr;
     const bool preparedAbandonedTransfer = abandoned != nullptr &&
@@ -17398,6 +17586,52 @@ int main(void)
   }
 
   {
+    // stateful.allowUpdateInPlace plans the live member itself: no view, UUID
+    // or fragment is allocated, and cancelling before execution returns the
+    // successor's planned reservation without touching the member.
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+
+    ApplicationDeployment deployment;
+    seedCommonPlan(deployment, true);
+    Rack rack {};
+    rack.uuid = 902;
+    Machine machine;
+    machine.slug = "dev-baremetal"_ctv;
+    machine.rack = &rack;
+    machine.memoryMB_available = 8'192;
+
+    ContainerView member;
+    member.uuid = uint128_t(0x902001);
+    member.machine = &machine;
+    member.shardGroup = 3;
+    member.fragment = 17;
+    member.isStateful = true;
+    member.state = ContainerState::healthy;
+    brain.containers.insert_or_assign(member.uuid, &member);
+    const size_t viewsBefore = brain.containers.size();
+
+    prodigyDebitMachineScalarResources(&machine, deployment.plan.config, 1);
+    deployment.nDeployedBase = 1;
+    const int64_t memoryAfterDebit = machine.memoryMB_available;
+    DeploymentWork *work = deployment.planStatefulUpdateInPlace(&member, true);
+    StatefulWork *stateful = std::get_if<StatefulWork>(work);
+    suite.expect(stateful && stateful->lifecycle == LifecycleOp::updateInPlace && stateful->container == &member &&
+                     stateful->oldContainer == &member && stateful->machine == &machine &&
+                     brain.containers.size() == viewsBefore && deployment.containers.empty() &&
+                     member.uuid == uint128_t(0x902001) && member.fragment == 17 && member.state == ContainerState::healthy,
+                 "planStatefulUpdateInPlace_plans_the_same_container_without_a_new_view");
+    deployment.cancelDeploymentWork(work);
+    suite.expect(member.plannedWork == nullptr && deployment.nDeployedBase == 0 &&
+                     machine.memoryMB_available == memoryAfterDebit + int64_t(deployment.plan.config.totalMemoryMB()) &&
+                     member.state == ContainerState::healthy,
+                 "cancelDeploymentWork_updateInPlace_returns_the_reservation_and_leaves_the_member");
+    thisBrain = savedBrain;
+  }
+
+  {
     ScopedFreshRing ring;
     TestBrain brain;
     BrainBase *savedBrain = thisBrain;
@@ -17419,23 +17653,23 @@ int main(void)
     oldContainer.deploymentID = deployment.plan.config.deploymentID();
     oldContainer.state = ContainerState::planned;
 
-    DeploymentWork *work = deployment.planStatefulUpdateInPlace(&oldContainer);
+    DeploymentWork *work = deployment.planStatefulReplaceOnMachine(&oldContainer);
     StatefulWork *stateful = std::get_if<StatefulWork>(work);
     ContainerView *replacement = (stateful ? stateful->container : nullptr);
 
-    suite.expect(stateful != nullptr, "planStatefulUpdateInPlace_returns_stateful_work");
-    suite.expect(stateful && stateful->lifecycle == LifecycleOp::updateInPlace, "planStatefulUpdateInPlace_lifecycle");
-    suite.expect(stateful && stateful->oldContainer == &oldContainer, "planStatefulUpdateInPlace_old_container_link");
-    suite.expect(replacement != nullptr, "planStatefulUpdateInPlace_creates_replacement");
-    suite.expect(replacement && replacement->machine == &machine, "planStatefulUpdateInPlace_replacement_machine");
-    suite.expect(replacement && replacement->shardGroup == oldContainer.shardGroup, "planStatefulUpdateInPlace_preserves_shard_group");
-    suite.expect(oldContainer.state == ContainerState::planned, "planStatefulUpdateInPlace_preserves_old_state_until_execution");
-    suite.expect(oldContainer.plannedWork == work, "planStatefulUpdateInPlace_marks_old_plannedWork");
-    suite.expect(replacement && replacement->plannedWork == work, "planStatefulUpdateInPlace_marks_new_plannedWork");
+    suite.expect(stateful != nullptr, "planStatefulReplaceOnMachine_returns_stateful_work");
+    suite.expect(stateful && stateful->lifecycle == LifecycleOp::replaceOnMachine, "planStatefulReplaceOnMachine_lifecycle");
+    suite.expect(stateful && stateful->oldContainer == &oldContainer, "planStatefulReplaceOnMachine_old_container_link");
+    suite.expect(replacement != nullptr, "planStatefulReplaceOnMachine_creates_replacement");
+    suite.expect(replacement && replacement->machine == &machine, "planStatefulReplaceOnMachine_replacement_machine");
+    suite.expect(replacement && replacement->shardGroup == oldContainer.shardGroup, "planStatefulReplaceOnMachine_preserves_shard_group");
+    suite.expect(oldContainer.state == ContainerState::planned, "planStatefulReplaceOnMachine_preserves_old_state_until_execution");
+    suite.expect(oldContainer.plannedWork == work, "planStatefulReplaceOnMachine_marks_old_plannedWork");
+    suite.expect(replacement && replacement->plannedWork == work, "planStatefulReplaceOnMachine_marks_new_plannedWork");
 
     deployment.cancelDeploymentWork(work);
-    suite.expect(oldContainer.plannedWork == nullptr, "cancelDeploymentWork_updateInPlace_clears_old_plannedWork");
-    suite.expect(replacement && replacement->plannedWork == nullptr, "cancelDeploymentWork_updateInPlace_clears_new_plannedWork");
+    suite.expect(oldContainer.plannedWork == nullptr, "cancelDeploymentWork_replaceOnMachine_clears_old_plannedWork");
+    suite.expect(replacement && replacement->plannedWork == nullptr, "cancelDeploymentWork_replaceOnMachine_clears_new_plannedWork");
 
     if (replacement)
     {
@@ -18515,13 +18749,13 @@ int main(void)
     oldContainer.machine = &machine;
     oldContainer.shardGroup = 12;
 
-    deployment.scheduleStatefulUpdateInPlace(&oldContainer);
+    deployment.scheduleStatefulReplaceOnMachine(&oldContainer);
 
-    suite.expect(deployment.toSchedule.size() == 1, "scheduleStatefulUpdateInPlace_enqueues_single_work_item");
+    suite.expect(deployment.toSchedule.size() == 1, "scheduleStatefulReplaceOnMachine_enqueues_single_work_item");
     DeploymentWork *work = deployment.toSchedule[0];
     StatefulWork *stateful = std::get_if<StatefulWork>(work);
-    suite.expect(stateful != nullptr, "scheduleStatefulUpdateInPlace_enqueues_stateful_work");
-    suite.expect(stateful && stateful->lifecycle == LifecycleOp::updateInPlace, "scheduleStatefulUpdateInPlace_lifecycle");
+    suite.expect(stateful != nullptr, "scheduleStatefulReplaceOnMachine_enqueues_stateful_work");
+    suite.expect(stateful && stateful->lifecycle == LifecycleOp::replaceOnMachine, "scheduleStatefulReplaceOnMachine_lifecycle");
 
     ContainerView *replacement = (stateful ? stateful->container : nullptr);
     deployment.cancelDeploymentWork(work);
@@ -18539,6 +18773,8 @@ int main(void)
 
   testRoutineStatefulVersionChangePreservesPredecessor(suite);
   testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
+  testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
+  testRoutineStatefulInPlaceDeadMemberHalts(suite);
   testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
   testRoutineStatefulConstructiveSingleWriterHandsOffClient(suite);
   testRoutineStatefulInPlaceSingleWriterHandsOffClient(suite);
@@ -18608,8 +18844,8 @@ int main(void)
       machines[index].upsertContainerIndexEntry(old[index].deploymentID, &old[index]);
     }
 
-    deployment.scheduleStatefulUpdateInPlace(&old[0]);
-    deployment.scheduleStatefulUpdateInPlace(&old[1]);
+    deployment.scheduleStatefulReplaceOnMachine(&old[0]);
+    deployment.scheduleStatefulReplaceOnMachine(&old[1]);
     StatefulWork *firstWork = std::get_if<StatefulWork>(deployment.toSchedule[0]);
     StatefulWork *secondWork = std::get_if<StatefulWork>(deployment.toSchedule[1]);
     ContainerView *firstGreen = firstWork ? firstWork->container : nullptr;

@@ -5621,6 +5621,28 @@ public:
     }
   }
 
+  void reportContainerUpdatedInPlace(uint128_t containerUUID, uint64_t deploymentID,
+                                     ContainerInPlaceUpdateResult result, const String& report) override
+  {
+    if (brain == nullptr)
+    {
+      return;
+    }
+
+    String bounded = {};
+    bounded.assign(report.data(), std::min<uint64_t>(report.size(), prodigyContainerInPlaceUpdateReportMaximumBytes));
+    Message::construct(brain->wBuffer, NeuronTopic::updateContainerInPlace, containerUUID, deploymentID, uint8_t(result), bounded);
+    if (streamIsActive(brain))
+    {
+      Ring::queueSend(brain);
+    }
+  }
+
+  virtual void updateContainerInPlaceFromBrain(uint128_t containerUUID, ContainerPlan plan, NeuronContainerMetricPolicy metricPolicy)
+  {
+    ContainerManager::updateContainerInPlace(containerUUID, std::move(plan), metricPolicy);
+  }
+
   void queueContainerKillAck(uint128_t containerUUID) override
   {
     if (brain == nullptr)
@@ -9552,6 +9574,25 @@ public:
           container->stopDrainedReplacement();
           break;
         }
+      case NeuronTopic::updateContainerInPlace:
+        {
+          // containerUUID(16) bootstrap{4}
+          if (!ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, args, terminal)) break;
+          uint128_t containerUUID = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          String buffer;
+          Message::extractToStringView(args, buffer);
+          NeuronContainerBootstrap bootstrap;
+          if (BitseryEngine::deserializeSafe(buffer, bootstrap) == false || bootstrap.plan.uuid != containerUUID)
+          {
+            // Without an exact plan there is no deployment to answer for;
+            // the member keeps running its current binary.
+            basics_log("neuron updateContainerInPlace bootstrap deserialize failed\n");
+            break;
+          }
+          updateContainerInPlaceFromBrain(containerUUID, std::move(bootstrap.plan), bootstrap.metricPolicy);
+          break;
+        }
       case NeuronTopic::killContainer:
         {
           // containerUUID(16)
@@ -10859,6 +10900,21 @@ public:
         return;
       }
       Container *container = static_cast<Container *>(socket);
+      if (container->resumeAfterControlClose != nullptr)
+      {
+        // A same-container update resumes once the stopped process's control
+        // stream is gone; it observes a concurrent destroy itself.
+        CoroutineStack *resume = container->resumeAfterControlClose;
+        container->resumeAfterControlClose = nullptr;
+        const bool pendingDestroy = container->pendingDestroy;
+        resume->co_consume();
+        if (pendingDestroy)
+        {
+          container->destroyCloseCompleted = true;
+          ContainerManager::finalizeContainerDestroyIfReady(container);
+        }
+        return;
+      }
       if (container->pendingDestroy)
       {
         container->destroyCloseCompleted = true;
@@ -11080,8 +11136,10 @@ public:
     {
       case NeuronTimeoutFlags::killContainer:
         {
-          if (auto it = containers.find(packet->identifier); it != containers.end())
+          if (auto it = containers.find(packet->identifier); it != containers.end() && it->second->killSwitch == packet)
           {
+            // A switch released by a completed stop (a same-container update
+            // restarts the process) never signals the next process.
             Container *container = it->second;
             container->killSwitch = nullptr;
             ContainerManager::signalLiveContainerProcess(container, SIGKILL);

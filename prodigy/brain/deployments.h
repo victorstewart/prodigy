@@ -5,6 +5,7 @@
 #include <prodigy/runtime.trace.h>
 #include <prodigy/container.mesh.identity.h>
 #include <prodigy/container.services.h>
+#include <prodigy/container.inplace.update.h>
 #include <prodigy/hot.retained.control.h>
 #include <prodigy/retained.container.recovery.h>
 #include <prodigy/brain/timing.knobs.h>
@@ -1302,8 +1303,15 @@ enum class LifecycleOp {
 
   none = 0,
   construct,
+  // stateful.allowUpdateInPlace: the member keeps its container (UUID,
+  // network identity, cgroup and storage); only its binary and plan change.
+  // The work names that one view as both container and oldContainer.
   updateInPlace,
-  destruct
+  destruct,
+  // Retained-storage recovery only: a new container on the same machine
+  // inherits a predecessor's storage and the predecessor is retired.  Never
+  // used for a routine version change.
+  replaceOnMachine
 };
 
 class CompactionTicket {
@@ -1367,6 +1375,10 @@ class StatefulWork : public WorkBase {
 public:
 
   DataStrategy data = DataStrategy::none; // if construct
+  // updateInPlace: the planner debited this deployment's resources and
+  // counted the member as deployed.  Execution hands that reservation to the
+  // adopted member; cancellation before execution returns it.
+  bool inPlaceReservationHeld = false;
 
   StatefulWork(LifecycleOp _lifecycle, Machine *_machine, ContainerView *_container, DataStrategy _data)
       : WorkBase(_lifecycle, _machine, _container),
@@ -3481,7 +3493,7 @@ private:
                   }
                   break;
                 }
-              case LifecycleOp::updateInPlace:
+              case LifecycleOp::replaceOnMachine:
                 {
                   std::get_if<StatefulWork>(container->plannedWork)->data = DataStrategy::seeding;
 
@@ -3507,8 +3519,9 @@ private:
 
                   break;
                 }
-              // not possible
+              // not possible: a same-container update never plans a new view
               case LifecycleOp::none:
+              case LifecycleOp::updateInPlace:
               case LifecycleOp::destruct:
                 break;
             }
@@ -4059,7 +4072,8 @@ private:
       }
       if (it->second == ContainerState::healthy &&
           (container->state == ContainerState::destroying || container->state == ContainerState::destroyed) &&
-          container->deploymentID == plan.config.deploymentID() && routineStatefulVersionChange())
+          container->deploymentID == plan.config.deploymentID() &&
+          (routineStatefulVersionChange() || inPlaceUpdatedMembers.contains(container->uuid)))
       {
         // A routine successor died before becoming healthy. Resume the
         // executor only so it can fail closed: the refusal now holds every
@@ -8042,6 +8056,16 @@ public:
   {
     WorkBase *work = meta->getBase();
 
+    if (StatefulWork *inPlace = std::get_if<StatefulWork>(meta);
+        inPlace && inPlace->lifecycle == LifecycleOp::updateInPlace && inPlace->inPlaceReservationHeld)
+    {
+      // The member never left its predecessor: return the successor's
+      // planned debit and deployed count.
+      inPlace->inPlaceReservationHeld = false;
+      if (inPlace->machine != nullptr) prodigyCreditMachineScalarResources(inPlace->machine, plan.config, 1);
+      if (nDeployedBase > 0) nDeployedBase -= 1;
+    }
+
     // Any abandoned work can leave a planned pointer on its live container.
     // Clear only pointers to this work: linked construct/destruct pairs may
     // still be retained by the failure policy until their owner is reclaimed.
@@ -8179,10 +8203,12 @@ public:
     return planStatefulConstruction(machine, container, dataStrategy);
   }
 
-  DeploymentWork *planStatefulUpdateInPlace(ContainerView *oldContainer, ContainerView *container)
+  // Retained-storage recovery only (see LifecycleOp::replaceOnMachine): a
+  // planned view on the same machine inherits the predecessor's storage.
+  DeploymentWork *planStatefulReplaceOnMachine(ContainerView *oldContainer, ContainerView *container)
   {
     DeploymentWork *work = workPool.get();
-    work->emplace<StatefulWork>(LifecycleOp::updateInPlace, container, oldContainer);
+    work->emplace<StatefulWork>(LifecycleOp::replaceOnMachine, container, oldContainer);
 
     container->plannedWork = work;
 
@@ -8193,11 +8219,28 @@ public:
     return work;
   }
 
-  DeploymentWork *planStatefulUpdateInPlace(ContainerView *oldContainer, Vector<uint32_t> assignedGPUMemoryMBs = {}, Vector<AssignedGPUDevice> assignedGPUDevices = {})
+  DeploymentWork *planStatefulReplaceOnMachine(ContainerView *oldContainer, Vector<uint32_t> assignedGPUMemoryMBs = {}, Vector<AssignedGPUDevice> assignedGPUDevices = {})
   {
     ContainerView *container = constructOnMachine(oldContainer->machine, ApplicationLifetime::base, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
     container->shardGroup = oldContainer->shardGroup;
-    return planStatefulUpdateInPlace(oldContainer, container);
+    return planStatefulReplaceOnMachine(oldContainer, container);
+  }
+
+  // stateful.allowUpdateInPlace: the live predecessor member itself is the
+  // work's container.  No view, UUID, fragment or storage is allocated; at
+  // execution the member moves into this deployment and its Neuron replaces
+  // the binary inside the same container.
+  DeploymentWork *planStatefulUpdateInPlace(ContainerView *member, bool reservationHeld = false)
+  {
+    DeploymentWork *work = workPool.get();
+    work->emplace<StatefulWork>(LifecycleOp::updateInPlace, member, member);
+    std::get<StatefulWork>(*work).inPlaceReservationHeld = reservationHeld;
+
+    // plannedWork reserves the member. Its actual health stays visible until
+    // this serial update reaches execution.
+    member->plannedWork = work;
+
+    return work;
   }
 
   DeploymentWork *planStatelessDestruction(ContainerView *container, const char *reason = "unspecified")
@@ -8266,9 +8309,14 @@ public:
     toSchedule.push_back(planStatefulConstruction(machine, shardGroup, dataStrategy));
   }
 
-  void scheduleStatefulUpdateInPlace(ContainerView *oldContainer, Vector<uint32_t> assignedGPUMemoryMBs = {}, Vector<AssignedGPUDevice> assignedGPUDevices = {})
+  void scheduleStatefulUpdateInPlace(ContainerView *member, bool reservationHeld = false)
   {
-    toSchedule.push_back(planStatefulUpdateInPlace(oldContainer, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices)));
+    toSchedule.push_back(planStatefulUpdateInPlace(member, reservationHeld));
+  }
+
+  void scheduleStatefulReplaceOnMachine(ContainerView *oldContainer, Vector<uint32_t> assignedGPUMemoryMBs = {}, Vector<AssignedGPUDevice> assignedGPUDevices = {})
+  {
+    toSchedule.push_back(planStatefulReplaceOnMachine(oldContainer, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices)));
   }
 
   void scheduleStatelessDestruction(ContainerView *container)
@@ -9466,6 +9514,30 @@ public:
   bytell_hash_map<uint128_t, uint128_t> routineStatefulRetirementSuccessors;
   uint128_t routineStatefulReadyWaiter = 0;
   bool routineStatefulSuccessorFailed = false;
+  // Same-container updates (LifecycleOp::updateInPlace).  A member adopted
+  // from the predecessor keeps everything needed to return it there until
+  // its Neuron reports the outcome.  Members updated in place stay listed so
+  // the next member waits for them to be healthy and runtime-ready.
+  struct InPlaceAdoption {
+    uint64_t predecessorDeploymentID = 0;
+    ApplicationConfig predecessorConfig;
+    bool predecessorMaster = false;
+    bool runtimeReady = false;
+    int32_t remainingSubscriberCapacity = 0;
+    bytell_hash_map<uint64_t, Subscription> subscriptions;
+    bytell_hash_map<uint64_t, Advertisement> advertisements;
+    bytell_hash_set<uint16_t> advertisingOnPorts;
+    Vector<Wormhole> wormholes;
+    ContainerNetworkAccess networkAccess = ContainerNetworkAccess::unrestricted;
+    StatefulTopology explicitStatefulTopology;
+    bool hasCredentialBundle = false;
+    CredentialBundle credentialBundle;
+  };
+  bytell_hash_map<uint128_t, InPlaceAdoption> inPlaceAdoptions;
+  bytell_hash_set<uint128_t> inPlaceUpdatedMembers;
+  // Set while the executor itself queues an update, so an immediate refusal
+  // does not resume the executor from inside its own step.
+  bool inPlaceUpdateQueueing = false;
   // This is transient dispatch state reconstructed from Brain's durable retry
   // record.  It is consumed by exactly one construct and never serialized in
   // a DeploymentPlan.
@@ -9857,7 +9929,7 @@ public:
                 }
               }
 
-              if (container->plannedWork) // aka ContainerState::planned + could be LifecycleOp::construct or LifecycleOp::updateInPlace
+              if (container->plannedWork) // aka ContainerState::planned + could be LifecycleOp::construct or LifecycleOp::replaceOnMachine
               {
                 WorkBase *work = container->plannedWork->getBase();
 
@@ -9891,7 +9963,8 @@ public:
                         }
                       }
                     }
-                  case LifecycleOp::updateInPlace:
+                  case LifecycleOp::replaceOnMachine:
+                  case LifecycleOp::updateInPlace: // only on the predecessor member, which the executor revalidates
                     {
                       if (failed)
                       {
@@ -10126,6 +10199,13 @@ public:
       return;
     }
 
+    if (container->inPlaceUpdateReceiptPending)
+    {
+      // Until the Neuron's receipt names the process, a health report can
+      // only be from the binary being replaced.
+      return;
+    }
+
     if (container->state == ContainerState::healthy)
     {
 #if PRODIGY_DEBUG
@@ -10249,6 +10329,11 @@ public:
     }
 
     if (container->state == ContainerState::destroyed || container->state == ContainerState::destroying || container->state == ContainerState::aboutToDestroy)
+    {
+      return;
+    }
+
+    if (container->inPlaceUpdateReceiptPending)
     {
       return;
     }
@@ -10404,6 +10489,9 @@ public:
     assert(container->state != ContainerState::destroyed && "containerDestroyed called on an already-destroyed container");
     retainedStatefulWhiteholeTransfers.erase(container);
     rejectedStatefulWhiteholeTransfers.erase(container);
+    inPlaceAdoptions.erase(container->uuid);
+    inPlaceUpdatedMembers.erase(container->uuid);
+    container->inPlaceUpdateReceiptPending = false;
     RoutableResourceLeaseOwner owner = {};
     owner.applicationID = container->applicationID;
     owner.deploymentID = container->deploymentID;
@@ -11120,6 +11208,102 @@ public:
       switch (work.lifecycle)
       {
         case LifecycleOp::updateInPlace:
+          {
+            if constexpr (std::is_same_v<T, StatefulWork>)
+            {
+              // The same container stays: no view, UUID, fragment, address
+              // or storage is allocated, and nothing is retired.
+              ContainerView *container = work.container;
+              String credentialFailure = {};
+              if (thisBrain->deploymentApiCredentialsAvailableForLaunch(plan, &credentialFailure) == false)
+              {
+                failRoutineStatefulVersionChange(credentialFailure.size() ? credentialFailure : String("credential policy unavailable for container launch"_ctv));
+                cancelDeploymentWork(currentlyExecutingWork);
+                credentialLaunchFailed = true;
+                break;
+              }
+              if (statefulMemberCanUpdateInPlace(container) == false ||
+                  adoptPredecessorMemberForInPlaceUpdate(container, work) == false)
+              {
+                failRoutineStatefulVersionChange(
+                    "stateful in-place update refused: the member is no longer a healthy predecessor member that can keep its container"_ctv);
+                cancelDeploymentWork(currentlyExecutingWork);
+                credentialLaunchFailed = true;
+                break;
+              }
+
+              ContainerPlan credentialPlan = {};
+              if (thisBrain->applyCredentialsToContainerPlan(plan, *container, credentialPlan) == false)
+              {
+                (void)restoreInPlaceAdoption(container, true);
+                failRoutineStatefulVersionChange("credential policy unavailable while building container launch bundle"_ctv);
+                cancelDeploymentWork(currentlyExecutingWork);
+                credentialLaunchFailed = true;
+                break;
+              }
+
+              container->state = ContainerState::scheduled;
+              container->remainingSubscriberCapacity = plan.minimumSubscriberCapacity;
+              container->wormholes = plan.wormholes;
+              container->networkAccess = plan.networkAccess;
+              if (prodigyGraphDeploymentPlanCanonical(plan, true))
+              {
+                container->explicitStatefulTopology = {};
+                prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, 0, plan.config);
+                container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
+              }
+              setupContainerServices(container);
+
+              ApplicationConfig containerConfig = resourceConfigForContainer(container);
+              container->runtime_nLogicalCores = uint16_t(applicationSharedCPUCoreHint(containerConfig));
+              container->runtime_memoryMB = containerConfig.totalMemoryMB();
+              container->runtime_storageMB = containerConfig.totalStorageMB();
+              ContainerPlan containerPlan = container->generatePlan(plan, nShardGroups, &containerConfig);
+              if (containerPlan.isStateful)
+              {
+                prodigyPopulateDefaultStatefulTopology(containerPlan.statefulTopology, containerPlan.shardGroup, containerPlan.config);
+              }
+              containerPlan.hasCredentialBundle = credentialPlan.hasCredentialBundle;
+              containerPlan.credentialBundle = std::move(credentialPlan.credentialBundle);
+              container->hasCredentialBundle = containerPlan.hasCredentialBundle;
+              container->credentialBundle = containerPlan.credentialBundle;
+              container->hasPendingCredentialBundle = false;
+              container->pendingCredentialBundle = {};
+
+              NeuronContainerBootstrap bootstrap;
+              bootstrap.plan = std::move(containerPlan);
+              bootstrap.metricPolicy = deriveNeuronMetricPolicyForDeployment(plan);
+              if (machine == nullptr ||
+                  thisBrain->prepareStatefulServingLaunch(this, container, bootstrap.plan, machine->uuid) !=
+                      BrainBase::StatefulServingLaunchAdmission::ready)
+              {
+                (void)restoreInPlaceAdoption(container, true);
+                failRoutineStatefulVersionChange(
+                    "stateful in-place update refused: serving authority does not admit the member's new plan"_ctv);
+                cancelDeploymentWork(currentlyExecutingWork);
+                credentialLaunchFailed = true;
+                break;
+              }
+              String buffer;
+              BitseryEngine::serialize(buffer, bootstrap);
+
+              // The member must be healthy and runtime-ready in its new
+              // binary before the executor takes another member down.
+              waitingOnContainers.insert_or_assign(container, ContainerState::healthy);
+              container->plannedWork = nullptr;
+              inPlaceUpdateQueueing = true;
+              queueContainerInPlaceUpdate(container, std::move(buffer));
+              inPlaceUpdateQueueing = false;
+
+              if (state == DeploymentState::failed)
+              {
+                cancelDeploymentWork(currentlyExecutingWork);
+                credentialLaunchFailed = true;
+              }
+            }
+            break;
+          }
+        case LifecycleOp::replaceOnMachine:
         case LifecycleOp::construct:
           {
             ContainerView *container = work.container;
@@ -11189,7 +11373,7 @@ public:
 
             ContainerView *replacingContainer = nullptr;
 
-            if (work.lifecycle == LifecycleOp::updateInPlace)
+            if (work.lifecycle == LifecycleOp::replaceOnMachine)
             {
               replacingContainer = work.oldContainer;
             }
@@ -11496,6 +11680,7 @@ public:
               break;
             }
           case LifecycleOp::updateInPlace:
+          case LifecycleOp::replaceOnMachine:
             {
               waitForConfirmation = true;
               break;
@@ -11521,8 +11706,24 @@ public:
         String routineRefusal = {};
         if (state != DeploymentState::failed && routineStatefulVersionChange())
         {
+          // A member updated in place serves again only once it is healthy
+          // and runtime-ready in its new binary; only then may the next one
+          // go down.
+          while (work->lifecycle == LifecycleOp::updateInPlace && state != DeploymentState::failed &&
+                 routineStatefulSuccessorFailed == false)
+          {
+            ContainerView *notReady = inPlaceUpdatedMemberNotReady();
+            if (notReady == nullptr) break;
+            routineStatefulReadyWaiter = notReady->uuid;
+            waitingOnContainers.insert_or_assign(notReady, ContainerState::healthy);
+            nSuspended += 1;
+            co_await coro->suspend();
+            nSuspended -= 1;
+            routineStatefulReadyWaiter = 0;
+          }
           routineRefusal = routineStatefulVersionChangeRefusal(
-              work->lifecycle == LifecycleOp::updateInPlace ? work->oldContainer : nullptr);
+              (work->lifecycle == LifecycleOp::updateInPlace || work->lifecycle == LifecycleOp::replaceOnMachine)
+                  ? work->oldContainer : nullptr);
           while (routineRefusal.empty() && work->lifecycle == LifecycleOp::destruct)
           {
             ContainerView *successor = nullptr;
@@ -11674,9 +11875,12 @@ public:
   // version change of a live stateful predecessor is routine:
   //
   // - stateful.allowUpdateInPlace: each member that fits on its own machine is
-  //   replaced in place on that machine, keeping its storage.  The serial
-  //   executor waits for each successor's health before the next member goes
-  //   down, so at most one member is down at a time.
+  //   updated in place: it keeps its container (UUID, network identity,
+  //   cgroup, storage) and only its binary is replaced.  It persists its
+  //   state on shutdown and catches up from its siblings on restart.  The
+  //   serial executor waits for each updated member to be healthy and
+  //   runtime-ready before the next member goes down, so at most one member
+  //   is down at a time.  prodigy/container.inplace.update.h
   // - moveConstructively: every other member is replaced constructively, one
   //   member at a time.  The successor seeds from the surviving members and
   //   its predecessor retires only after that exact successor is healthy and
@@ -11843,6 +12047,369 @@ public:
       if (previous->containers.contains(container) && container->state == ContainerState::aboutToDestroy)
         container->state = ContainerState::healthy;
     }
+  }
+
+  // A member keeps its container only when nothing the container owns would
+  // change.  Whitehole bindings and GPU devices stay with the container, and
+  // the Neuron refuses any change of identity, ownership or isolation mode.
+  bool statefulMemberCanUpdateInPlace(const ContainerView *container) const
+  {
+    if (previous == nullptr || container == nullptr || container->machine == nullptr ||
+        container->state != ContainerState::healthy || container->fragment == 0 || container->isStateful == false)
+    {
+      return false;
+    }
+    const ApplicationConfig& current = previous->plan.config;
+    if (container->whiteholes.empty() == false || plan.whiteholes.empty() == false)
+    {
+      return false;
+    }
+    if (applicationRequiredWholeGPUs(plan.config) != applicationRequiredWholeGPUs(current) ||
+        applicationRequiredGPUMemoryMB(plan.config) > applicationRequiredGPUMemoryMB(current))
+    {
+      return false;
+    }
+    if (plan.config.runAsID != current.runAsID ||
+        applicationUsesSharedCPUs(plan.config) != applicationUsesSharedCPUs(current) ||
+        plan.config.nLogicalCores != current.nLogicalCores ||
+        applicationRequestedCPUMillis(plan.config) != applicationRequestedCPUMillis(current) ||
+        plan.config.isolatedChildMemoryMB != current.isolatedChildMemoryMB)
+    {
+      return false;
+    }
+    if ((plan.config.storageMB == 0) != (current.storageMB == 0) || plan.config.storageMB < current.storageMB)
+    {
+      return false;
+    }
+    return true;
+  }
+
+  // Moves a live predecessor member into this deployment for a same-container
+  // update.  UUID, fragment, mesh address, machine and storage stay as they
+  // are; the member's services are withdrawn so the successor plan's services
+  // can be declared for the same container.
+  bool adoptPredecessorMemberForInPlaceUpdate(ContainerView *container, StatefulWork& work)
+  {
+    ApplicationDeployment *source = previous;
+    if (thisBrain == nullptr || source == nullptr || container == nullptr || container->machine == nullptr ||
+        source->containers.contains(container) == false ||
+        container->deploymentID != source->plan.config.deploymentID() ||
+        container->state != ContainerState::healthy || container->isStateful == false ||
+        inPlaceAdoptions.contains(container->uuid))
+    {
+      return false;
+    }
+
+    Machine *machine = container->machine;
+    const uint32_t shardGroup = container->shardGroup;
+    InPlaceAdoption record = {};
+    record.predecessorDeploymentID = source->plan.config.deploymentID();
+    record.predecessorConfig = source->resourceConfigForContainer(container);
+    auto master = source->masterForShardGroup.find(shardGroup);
+    record.predecessorMaster = master != source->masterForShardGroup.end() && master->second == container;
+    record.runtimeReady = container->runtimeReady;
+    record.remainingSubscriberCapacity = container->remainingSubscriberCapacity;
+    record.subscriptions = container->subscriptions;
+    record.advertisements = container->advertisements;
+    record.advertisingOnPorts = container->advertisingOnPorts;
+    record.wormholes = container->wormholes;
+    record.networkAccess = container->networkAccess;
+    record.explicitStatefulTopology = container->explicitStatefulTopology;
+    record.hasCredentialBundle = container->hasCredentialBundle;
+    record.credentialBundle = container->credentialBundle;
+
+    // Leave the predecessor without retiring anything: its health count and
+    // reservation end here, and its client role is not passed to a sibling.
+    switch (container->lifetime)
+    {
+      case ApplicationLifetime::canary:
+      {
+        if (source->nHealthyCanary > 0) source->nHealthyCanary -= 1;
+        break;
+      }
+      case ApplicationLifetime::base:
+      {
+        if (source->nHealthyBase > 0) source->nHealthyBase -= 1;
+        break;
+      }
+      case ApplicationLifetime::surge:
+      {
+        if (source->nHealthySurge > 0) source->nHealthySurge -= 1;
+        break;
+      }
+    }
+    source->waitingOnContainers.erase(container);
+    source->releaseContainerPlacementCounts(container);
+    source->containers.erase(container);
+    while (source->containersByShardGroup.eraseEntry(shardGroup, container))
+    {
+    }
+    if (record.predecessorMaster)
+    {
+      source->masterForShardGroup.erase(shardGroup);
+    }
+    prodigyCreditMachineScalarResources(machine, record.predecessorConfig, 1);
+
+    // The process is about to stop: withdraw its pairings now.  The
+    // successor plan's services are declared on the same view by the caller.
+    if (thisBrain->mesh != nullptr)
+    {
+      thisBrain->mesh->stopAllSubscriptions(container);
+      thisBrain->mesh->stopAllAdvertisments(container);
+    }
+    container->subscriptions.clear();
+    container->advertisements.clear();
+    container->advertisingOnPorts.clear();
+    container->runtimeReady = false;
+
+    machine->removeContainerIndexEntry(record.predecessorDeploymentID, container);
+    container->deploymentID = plan.config.deploymentID();
+    machine->upsertContainerIndexEntry(container->deploymentID, container);
+    containers.insert(container);
+    containersByShardGroup.insert(shardGroup, container);
+
+    // This deployment's planned reservation now belongs to the member.
+    work.inPlaceReservationHeld = false;
+    container->inPlaceUpdateReceiptPending = true;
+    inPlaceUpdatedMembers.insert(container->uuid);
+    inPlaceAdoptions.insert_or_assign(container->uuid, std::move(record));
+    return true;
+  }
+
+  // Returns a member whose binary was not replaced to its predecessor, in the
+  // same container.  `stillServing` means the old process never stopped.
+  bool restoreInPlaceAdoption(ContainerView *container, bool stillServing)
+  {
+    if (container == nullptr)
+    {
+      return false;
+    }
+    auto found = inPlaceAdoptions.find(container->uuid);
+    if (found == inPlaceAdoptions.end())
+    {
+      return false;
+    }
+    InPlaceAdoption record = std::move(found->second);
+    inPlaceAdoptions.erase(found);
+    inPlaceUpdatedMembers.erase(container->uuid);
+    container->inPlaceUpdateReceiptPending = false;
+    waitingOnContainers.erase(container);
+
+    ApplicationDeployment *source = previous;
+    Machine *machine = container->machine;
+    if (source == nullptr || source->plan.config.deploymentID() != record.predecessorDeploymentID ||
+        containers.contains(container) == false || machine == nullptr)
+    {
+      return false;
+    }
+
+    // Health is never counted for this deployment while the receipt is
+    // pending, so only membership and the reservation move back.
+    const uint32_t shardGroup = container->shardGroup;
+    containers.erase(container);
+    while (containersByShardGroup.eraseEntry(shardGroup, container))
+    {
+    }
+    if (auto master = masterForShardGroup.find(shardGroup);
+        master != masterForShardGroup.end() && master->second == container)
+    {
+      masterForShardGroup.erase(master);
+    }
+    prodigyCreditMachineScalarResources(machine, plan.config, 1);
+    if (nDeployedBase > 0) nDeployedBase -= 1;
+    prodigyDebitMachineScalarResources(machine, record.predecessorConfig, 1);
+
+    if (thisBrain != nullptr && thisBrain->mesh != nullptr)
+    {
+      thisBrain->mesh->stopAllSubscriptions(container);
+      thisBrain->mesh->stopAllAdvertisments(container);
+    }
+    container->subscriptions = std::move(record.subscriptions);
+    container->advertisements = std::move(record.advertisements);
+    container->advertisingOnPorts = std::move(record.advertisingOnPorts);
+    container->wormholes = std::move(record.wormholes);
+    container->networkAccess = record.networkAccess;
+    container->explicitStatefulTopology = record.explicitStatefulTopology;
+    container->hasCredentialBundle = record.hasCredentialBundle;
+    container->credentialBundle = std::move(record.credentialBundle);
+    container->remainingSubscriberCapacity = record.remainingSubscriberCapacity;
+
+    machine->removeContainerIndexEntry(container->deploymentID, container);
+    container->deploymentID = record.predecessorDeploymentID;
+    machine->upsertContainerIndexEntry(container->deploymentID, container);
+    source->containers.insert(container);
+    source->containersByShardGroup.insert(shardGroup, container);
+    source->countPerMachine[machine] += 1;
+    source->countPerRack[machine->rack] += 1;
+    switch (container->lifetime)
+    {
+      case ApplicationLifetime::canary:
+      {
+        source->nDeployedCanary += 1;
+        break;
+      }
+      case ApplicationLifetime::base:
+      {
+        source->nDeployedBase += 1;
+        break;
+      }
+      case ApplicationLifetime::surge:
+      {
+        source->nDeployedSurge += 1;
+        break;
+      }
+    }
+    if (record.predecessorMaster)
+    {
+      source->masterForShardGroup.insert_or_assign(shardGroup, container);
+    }
+
+    // Re-declare the predecessor's services at their standing state.  A
+    // member that never stopped is healthy again at once; a restarted old
+    // binary is re-admitted by its own health report.
+    container->state = ContainerState::scheduled;
+    container->runtimeReady = false;
+    container->reconcileMeshAgainstState(false);
+    if (stillServing)
+    {
+      container->runtimeReady = record.runtimeReady;
+      source->containerIsHealthy(container);
+    }
+    return true;
+  }
+
+  // The Neuron's exact outcome for a same-container update.  Every outcome
+  // other than `applied` stops the rollout before another member goes down.
+  void containerInPlaceUpdateReceipt(ContainerView *container, ContainerInPlaceUpdateResult result, const String& report)
+  {
+    if (container == nullptr || container->inPlaceUpdateReceiptPending == false ||
+        container->deploymentID != plan.config.deploymentID() || containers.contains(container) == false)
+    {
+      return;
+    }
+
+    if (result == ContainerInPlaceUpdateResult::applied)
+    {
+      // The new binary runs in the same container.  Its own health and
+      // readiness reports follow this receipt on the same control stream.
+      container->inPlaceUpdateReceiptPending = false;
+      inPlaceAdoptions.erase(container->uuid);
+      return;
+    }
+
+    const uint128_t uuid = container->uuid;
+    String reason = {};
+    if (result == ContainerInPlaceUpdateResult::failed)
+    {
+      // Neither binary runs.  The member stays in this deployment with its
+      // storage retained; the Neuron's terminal failure report retires it.
+      container->inPlaceUpdateReceiptPending = false;
+      inPlaceAdoptions.erase(uuid);
+      reason.snprintf<"stateful in-place update failed: member {itoa} could not run its new or previous binary; its storage is retained: {}"_ctv>(
+          uint64_t(uuid), report);
+    }
+    else
+    {
+      const bool stillServing = (result == ContainerInPlaceUpdateResult::refused);
+      if (restoreInPlaceAdoption(container, stillServing) == false)
+      {
+        reason.snprintf<"stateful in-place update of member {itoa} was not applied and the member could not be returned to its predecessor: {}"_ctv>(
+            uint64_t(uuid), report);
+      }
+      else if (stillServing)
+      {
+        reason.snprintf<"stateful in-place update refused: member {itoa} still runs its previous binary in the same container: {}"_ctv>(
+            uint64_t(uuid), report);
+      }
+      else
+      {
+        reason.snprintf<"stateful in-place update rolled back: member {itoa} runs its previous binary again in the same container: {}"_ctv>(
+            uint64_t(uuid), report);
+      }
+    }
+
+    routineStatefulSuccessorFailed = true;
+    failRoutineStatefulVersionChange(reason);
+    waitingOnContainers.erase(container);
+    if (inPlaceUpdateQueueing == false && waitingOnContainers.empty() && schedulingStack.execution)
+    {
+      consumeSchedulingExecution();
+    }
+  }
+
+  // Persist the adopted member before its Neuron can act on it, as a
+  // constructive launch persists its new view first.
+  void queueContainerInPlaceUpdate(ContainerView *container, String bootstrap)
+  {
+    BrainBase *brain = thisBrain;
+    if (brain == nullptr || container == nullptr || container->machine == nullptr)
+    {
+      return;
+    }
+    if (brain->updateSelfPersistenceAdmission() != BrainBase::UpdateSelfPersistenceAdmission::admitted)
+    {
+      containerInPlaceUpdateReceipt(container, ContainerInPlaceUpdateResult::refused,
+          "runtime state persistence is not admitting writes, so the member keeps its previous binary"_ctv);
+      return;
+    }
+    const uint64_t deploymentID = plan.config.deploymentID();
+    const uint128_t uuid = container->uuid;
+    const std::weak_ptr<uint8_t> lifetime = brain->persistenceLifetime;
+    brain->persistLocalRuntimeStateAsync([brain, lifetime, deploymentID, uuid, bootstrap = std::move(bootstrap)](bool durable) mutable {
+      if (lifetime.expired())
+      {
+        return;
+      }
+      auto deploymentIt = brain->deployments.find(deploymentID);
+      auto containerIt = brain->containers.find(uuid);
+      if (deploymentIt == brain->deployments.end() || deploymentIt->second == nullptr ||
+          containerIt == brain->containers.end() || containerIt->second == nullptr)
+      {
+        return;
+      }
+      ApplicationDeployment *deployment = deploymentIt->second;
+      ContainerView *member = containerIt->second;
+      if (member->deploymentID != deploymentID || member->inPlaceUpdateReceiptPending == false ||
+          member->machine == nullptr || deployment->containers.contains(member) == false)
+      {
+        return;
+      }
+      if (durable == false)
+      {
+        deployment->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::refused,
+            "the adopted member could not be persisted before its update"_ctv);
+        return;
+      }
+      deployment->queueSend(member->machine, NeuronTopic::updateContainerInPlace, uuid, bootstrap);
+    });
+  }
+
+  // The next in-place member waits until every member already updated in
+  // place is healthy and runtime-ready (caught up with its siblings).
+  ContainerView *inPlaceUpdatedMemberNotReady(void) const
+  {
+    if (thisBrain == nullptr)
+    {
+      return nullptr;
+    }
+    for (uint128_t uuid : inPlaceUpdatedMembers)
+    {
+      auto found = thisBrain->containers.find(uuid);
+      if (found == thisBrain->containers.end() || found->second == nullptr)
+      {
+        continue;
+      }
+      ContainerView *member = found->second;
+      if (containers.contains(member) == false || member->deploymentID != plan.config.deploymentID())
+      {
+        continue;
+      }
+      if (member->inPlaceUpdateReceiptPending || member->state != ContainerState::healthy || member->runtimeReady == false)
+      {
+        return member;
+      }
+    }
+    return nullptr;
   }
 
   // Single-writer client ownership follows the version change instead of
@@ -12171,6 +12738,7 @@ public:
         MachineResourcesDelta credited;
         if (container->machine == nullptr ||
             BrainBase::neuronControlStreamActive(container->machine) == false ||
+            (materializedStatefulRecoveryOwnsTransition == false && statefulMemberCanUpdateInPlace(container) == false) ||
             replacementFit(container, MachineResourcesDelta {}, credited) == 0)
         {
           String refusal = {};
@@ -12233,7 +12801,7 @@ public:
     }
     for (const auto& [source, reservation] : recoveredReplacements)
     {
-      toSchedule.push_back(planStatefulUpdateInPlace(source, reservation));
+      toSchedule.push_back(planStatefulReplaceOnMachine(source, reservation));
       containersToDestroy.erase(source);
     }
 
@@ -12298,10 +12866,30 @@ public:
                 continue;
               }
 
+              // Retained-storage recovery replaces its members on their
+              // machines.  Every other in-place update keeps the member's
+              // own container; a member whose container would have to change
+              // is not updated in place.
+              const bool sameContainer = materializedStatefulRecoveryOwnsTransition == false;
+              if (sameContainer && statefulMemberCanUpdateInPlace(container) == false)
+              {
+                it++;
+                continue;
+              }
+
               if (fit > 0)
               {
                 MachineResourcesDelta& deltas = deltasByMachine[machine];
-                deltas = std::move(credited);
+                if (sameContainer)
+                {
+                  // The member keeps its GPU devices: credit only the
+                  // predecessor's scalar reservation.
+                  prodigyApplyPlannedMachineScalarDelta(deltas, previous->plan.config, -1);
+                }
+                else
+                {
+                  deltas = std::move(credited);
+                }
 
                 if (onlyMeasure)
                 {
@@ -12316,11 +12904,18 @@ public:
 
                 shardsForCreation.erase(std::find(shardsForCreation.begin(), shardsForCreation.end(), container->shardGroup));
 
-                Vector<uint32_t> assignedGPUMemoryMBs = {};
-                Vector<AssignedGPUDevice> assignedGPUDevices = {};
-                bool assignedGPUs = prodigyTakeAssignedGPUsForScheduling(machine, nullptr, &deltas, plan.config, assignedGPUMemoryMBs, assignedGPUDevices);
-                assert(assignedGPUs && "stateful update in place must reserve GPUs");
-                scheduleStatefulUpdateInPlace(container, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
+                if (sameContainer)
+                {
+                  scheduleStatefulUpdateInPlace(container, true);
+                }
+                else
+                {
+                  Vector<uint32_t> assignedGPUMemoryMBs = {};
+                  Vector<AssignedGPUDevice> assignedGPUDevices = {};
+                  bool assignedGPUs = prodigyTakeAssignedGPUsForScheduling(machine, nullptr, &deltas, plan.config, assignedGPUMemoryMBs, assignedGPUDevices);
+                  assert(assignedGPUs && "stateful replacement on its machine must reserve GPUs");
+                  scheduleStatefulReplaceOnMachine(container, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
+                }
 
                 it = containersToDestroy.erase(it);
 

@@ -42,6 +42,7 @@
 #include <prodigy/build.identity.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/container.contract.h>
+#include <prodigy/container.inplace.update.h>
 #include <prodigy/stateful.local.topology.handoff.h>
 #include <prodigy/runtime.trace.h>
 #include <prodigy/container.mesh.identity.h>
@@ -1521,6 +1522,10 @@ public:
   TimeoutPacket *resourceDeltaTimer = nullptr;
   String name;
   CoroutineStack *resumeAfterShutdown = nullptr; // we could make this an array someday if need be
+  // A same-container binary update owns this member from admission until its
+  // receipt.  It resumes from the control-stream close of the stopped process.
+  bool inPlaceUpdateInProgress = false;
+  CoroutineStack *resumeAfterControlClose = nullptr;
   NetkitPair netdevs;
   pid_t pid = -1;
   int pidfd = -1;
@@ -3850,8 +3855,12 @@ public:
       return;
     }
 
-    uint64_t deploymentID = container->plan.config.deploymentID();
+    release(container->plan.config.deploymentID());
+  }
 
+  // A same-container update moves one reference between deployments.
+  static void release(uint64_t deploymentID)
+  {
     if (--log[deploymentID] == 0 && ContainerStore::autoDestroy)
     {
       ContainerStore::destroy(deploymentID);
@@ -9090,13 +9099,28 @@ private:
       String compressedContainerPath, String expectedDigest, uint64_t expectedBytes,
       uint128_t containerUUID, uint64_t admissionGeneration, String *failureReport)
   {
+    NeuronBase *launchNeuron = thisNeuron;
+    co_return co_await verifyCompressedContainerBlobWhileCurrentAsync(
+        std::move(compressedContainerPath), std::move(expectedDigest), expectedBytes,
+        [launchNeuron, containerUUID, admissionGeneration]() -> bool {
+          return launchNeuron != nullptr && launchNeuron->pendingContainerLaunchIsCurrent(containerUUID, admissionGeneration);
+        },
+        "container launch retired during artifact verification"_ctv, failureReport);
+  }
+
+  // The same worker verification for any owner that can be retired while the
+  // worker runs: `current` is checked before submission and after completion.
+  static ProdigyHostTask<bool> verifyCompressedContainerBlobWhileCurrentAsync(
+      String compressedContainerPath, String expectedDigest, uint64_t expectedBytes,
+      std::function<bool()> current, String retiredReport, String *failureReport)
+  {
     NeuronBase *neuron = thisNeuron;
     ProdigyArtifactIO *io = nullptr;
     for (;;)
     {
-      if (!neuron || !neuron->pendingContainerLaunchIsCurrent(containerUUID, admissionGeneration))
+      if (!neuron || !current())
       {
-        failureReport->assign("container launch retired during artifact verification"_ctv);
+        failureReport->assign(retiredReport);
         co_return false;
       }
       io = neuron->containerArtifactIO();
@@ -9135,9 +9159,9 @@ private:
             complete(false);
           }
         });
-    if (!neuron->pendingContainerLaunchIsCurrent(containerUUID, admissionGeneration))
+    if (!current())
     {
-      failureReport->assign("container launch retired during artifact verification"_ctv);
+      failureReport->assign(retiredReport);
       co_return false;
     }
     *failureReport = std::move(result->failure);
@@ -13021,6 +13045,20 @@ public:
       Container *container, String compressedContainerPath,
       uint64_t admissionGeneration, String *failure)
   {
+    NeuronBase *launchNeuron = thisNeuron;
+    const uint128_t launchUUID = container ? container->plan.uuid : 0;
+    co_return co_await materializeContainerArtifactWhileCurrentAsync(
+        container, std::move(compressedContainerPath),
+        [launchNeuron, launchUUID, admissionGeneration]() -> bool {
+          return launchNeuron != nullptr && launchNeuron->pendingContainerLaunchIsCurrent(launchUUID, admissionGeneration);
+        },
+        "container launch retired during artifact preparation"_ctv, failure);
+  }
+
+  static ProdigyHostTask<bool> materializeContainerArtifactWhileCurrentAsync(
+      Container *container, String compressedContainerPath, std::function<bool()> current,
+      String retiredReport, String *failure, bool requireAbsentTarget = false)
+  {
     NeuronBase *neuron = thisNeuron;
     ProdigyArtifactIO *io = neuron ? neuron->containerArtifactIO() : nullptr;
     if (!container || !io || !prodigyEnsureSigchldDefaultWaitable())
@@ -13033,13 +13071,12 @@ public:
       String failure;
     };
     auto result = std::make_shared<Result>();
-    const uint128_t uuid = container->plan.uuid;
     const bool submitted = co_await ProdigyHostCompletion<bool>(
-        [io, container, compressedContainerPath = std::move(compressedContainerPath), result](auto complete) {
+        [io, container, compressedContainerPath = std::move(compressedContainerPath), result, requireAbsentTarget](auto complete) {
           if (!io->submit(0,
-              [container, compressedContainerPath, result] {
+              [container, compressedContainerPath, result, requireAbsentTarget] {
                 result->prepared = materializeContainerArtifact(
-                    container, compressedContainerPath, &result->failure);
+                    container, compressedContainerPath, &result->failure, requireAbsentTarget);
               },
               [complete] { complete(true); },
               [result, complete](std::exception_ptr) {
@@ -13054,9 +13091,9 @@ public:
     if (failure) *failure = std::move(result->failure);
     // A kill or control-generation change can arrive while extraction owns
     // the private object. A completed image is not permission to launch it.
-    if (!neuron->pendingContainerLaunchIsCurrent(uuid, admissionGeneration))
+    if (!current())
     {
-      if (failure) failure->assign("container launch retired during artifact preparation"_ctv);
+      if (failure) failure->assign(retiredReport);
       co_return false;
     }
     co_return submitted && result->prepared;
@@ -15752,6 +15789,368 @@ public:
     spinContainerWithHotHandoff(std::move(plan), replaceContainerUUID, metricPolicy,
         std::move(retainedSource), {});
   }
+
+  // stateful.allowUpdateInPlace: replace a live member's binary inside its
+  // own container (prodigy/container.inplace.update.h).  The container keeps
+  // its UUID, fragment and address, cgroup, storage and Neuron record.
+  static void containerInPlaceArtifactPaths(uint128_t uuid, String& livePath, String& stagingName, String& stagingPath)
+  {
+    stagingName.assignItoa(uuid);
+    stagingName.append(".inplace"_ctv);
+    livePath.assign("/containers/"_ctv);
+    String name = {};
+    name.assignItoa(uuid);
+    livePath.append(name);
+    stagingPath.assign("/containers/"_ctv);
+    stagingPath.append(stagingName);
+  }
+
+  static bool containerInPlaceUpdateRunningMember(const Container *container, String *refusal)
+  {
+    if (container == nullptr || container->pid <= 0 || container->waitidPending == false ||
+        container->killedOnPurpose || container->pendingDestroy || container->resumeAfterShutdown != nullptr ||
+        container->resumeAfterControlClose != nullptr || container->restartTimer != nullptr ||
+        container->restartAfterClose || container->cgroup < 0 || container->inPlaceUpdateInProgress ||
+        container->replacementTCPStopIssued)
+    {
+      if (refusal) refusal->assign("the member is not a running process owned only by its ordinary lifecycle"_ctv);
+      return false;
+    }
+    if (hotSourceRestartFenced(container->plan))
+    {
+      if (refusal) refusal->assign("the member is fenced by a Hot retained handoff"_ctv);
+      return false;
+    }
+    return true;
+  }
+
+  // Storage that lives inside the artifact rootfs would leave with the old
+  // artifact.  Only an empty host-side mount point is acceptable.
+  static bool containerInPlaceUpdateRootfsHoldsStorage(const Container *container)
+  {
+    if (container == nullptr || container->rootfsPath.size() == 0) return true;
+    std::error_code error;
+    const auto storage = prodigyFilesystemPathFromString(container->rootfsPath) / "storage";
+    auto status = std::filesystem::symlink_status(storage, error);
+    if (error == std::errc::no_such_file_or_directory ||
+        (error.value() == 0 && std::filesystem::exists(status) == false))
+    {
+      return false;
+    }
+    if (error || std::filesystem::is_directory(status) == false) return true;
+    const bool empty = std::filesystem::is_empty(storage, error);
+    return error || empty == false;
+  }
+
+  static bool exchangeContainerArtifactRoots(const String& stagingPath, const String& livePath, String& report)
+  {
+#ifdef __linux__
+    String staging = stagingPath;
+    String live = livePath;
+    if (::syscall(SYS_renameat2, AT_FDCWD, staging.c_str(), AT_FDCWD, live.c_str(), RENAME_EXCHANGE) != 0)
+    {
+      report.snprintf<"atomic artifact exchange failed errno={itoa}({})"_ctv>(uint64_t(errno), String(strerror(errno)));
+      return false;
+    }
+    int parent = open("/containers", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (parent >= 0)
+    {
+      (void)fsync(parent);
+      close(parent);
+    }
+    return true;
+#else
+    (void)stagingPath;
+    (void)livePath;
+    report.assign("atomic artifact exchange requires Linux renameat2"_ctv);
+    return false;
+#endif
+  }
+
+  static void updateContainerInPlace(uint128_t uuid, ContainerPlan plan, NeuronContainerMetricPolicy metricPolicy)
+  {
+    const uint64_t requestedDeploymentID = plan.config.deploymentID();
+    auto receipt = [uuid, requestedDeploymentID](ContainerInPlaceUpdateResult result, const String& report) -> void {
+      std::fprintf(stderr, "neuron in-place update uuid=%llu deploymentID=%llu result=%s report=%.*s\n",
+                   (unsigned long long)uuid, (unsigned long long)requestedDeploymentID,
+                   prodigyContainerInPlaceUpdateResultName(result), int(report.size()), report.data());
+      if (thisNeuron != nullptr)
+      {
+        thisNeuron->reportContainerUpdatedInPlace(uuid, requestedDeploymentID, result, report);
+      }
+    };
+    auto lookup = [uuid]() -> Container * {
+      if (thisNeuron == nullptr) return nullptr;
+      auto it = thisNeuron->containers.find(uuid);
+      return it == thisNeuron->containers.end() ? nullptr : it->second;
+    };
+
+    Container *container = lookup();
+    if (container == nullptr)
+    {
+      String report = "the member's container is not present on this machine"_ctv;
+      receipt(ContainerInPlaceUpdateResult::failed, report);
+      if (thisNeuron != nullptr) thisNeuron->reportContainerFailed(uuid, Time::now<TimeResolution::ms>(), 0, report, false);
+      co_return;
+    }
+
+    String refusal = {};
+    uint32_t requestedUserID = 0;
+    uint32_t requestedExecutionHostID = 0;
+    if (containerInPlaceUpdateRunningMember(container, &refusal) == false ||
+        prodigyContainerInPlaceUpdateAdmissible(container->plan, plan, &refusal) == false)
+    {
+      receipt(ContainerInPlaceUpdateResult::refused, refusal);
+      co_return;
+    }
+    if (approveCapabilities(plan) == false)
+    {
+      receipt(ContainerInPlaceUpdateResult::refused, "host network namespace or requested capability is not approved"_ctv);
+      co_return;
+    }
+    if (thisNeuron == nullptr || prodigyValidateContainerPlanMeshIdentity(plan, thisNeuron->lcsubnet6) == false ||
+        prodigyDeriveContainerHostIDs(plan, requestedUserID, requestedExecutionHostID) == false ||
+        requestedUserID != container->userID || requestedExecutionHostID != container->executionHostID)
+    {
+      receipt(ContainerInPlaceUpdateResult::refused, "in-place update would change the container's mesh or execution identity"_ctv);
+      co_return;
+    }
+    if (plan.config.storageMB > 0 && containerInPlaceUpdateRootfsHoldsStorage(container))
+    {
+      receipt(ContainerInPlaceUpdateResult::refused, "the member's data lives inside its artifact rootfs"_ctv);
+      co_return;
+    }
+
+    container->inPlaceUpdateInProgress = true;
+    // While the old binary still serves, every suspension can end in a kill
+    // or a crash; only the same live record continues.
+    auto stillServing = [&]() -> bool {
+      Container *now = lookup();
+      if (now != container) return false;
+      if (container->pendingDestroy || container->killedOnPurpose || container->pid <= 0 ||
+          container->waitidPending == false || thisNeuron->isContainerLaunchRetired(uuid))
+      {
+        container->inPlaceUpdateInProgress = false;
+        return false;
+      }
+      return true;
+    };
+
+    String livePath, stagingName, stagingPath;
+    containerInPlaceArtifactPaths(uuid, livePath, stagingName, stagingPath);
+    String compressedContainerPath = ContainerStore::pathForContainerImage(requestedDeploymentID);
+    if (ContainerStore::contains(requestedDeploymentID) == false)
+    {
+      CoroutineStack pullWaiter;
+      uint32_t suspendIndex = pullWaiter.nextSuspendIndex();
+      thisNeuron->downloadContainer(&pullWaiter, requestedDeploymentID);
+      co_await pullWaiter.suspendAtIndex(suspendIndex);
+    }
+    if (stillServing() == false)
+    {
+      // A kill or crash took the member while the artifact downloaded; its
+      // own lifecycle reports that.  The update never touched it.
+      co_return;
+    }
+
+    String failure = {};
+    if (co_await verifyCompressedContainerBlobWhileCurrentAsync(
+            compressedContainerPath, plan.config.containerBlobSHA256, plan.config.containerBlobBytes,
+            [lookup, container]() -> bool { return lookup() == container; },
+            "the member was retired during artifact verification"_ctv, &failure) == false)
+    {
+      if (stillServing() == false) co_return;
+      container->inPlaceUpdateInProgress = false;
+      receipt(ContainerInPlaceUpdateResult::refused, failure.size() ? failure : String("container image verification failed"_ctv));
+      co_return;
+    }
+    if (stillServing() == false) co_return;
+
+    // Stage the requested artifact beside the live one while the old binary
+    // still serves.  Same identity, so ownership and mount targets match.
+    {
+      String staleFailure = {};
+      if (pathExists(stagingPath) && deleteContainerArtifactTree(stagingPath, &staleFailure) == false)
+      {
+        container->inPlaceUpdateInProgress = false;
+        receipt(ContainerInPlaceUpdateResult::refused, staleFailure);
+        co_return;
+      }
+    }
+    std::unique_ptr<Container> staging = std::make_unique<Container>();
+    staging->plan = plan;
+    staging->name = stagingName;
+    staging->userID = container->userID;
+    staging->executionHostID = container->executionHostID;
+    if (co_await materializeContainerArtifactWhileCurrentAsync(
+            staging.get(), compressedContainerPath,
+            [lookup, container]() -> bool { return lookup() == container; },
+            "the member was retired during artifact preparation"_ctv, &failure, true) == false)
+    {
+      String ignored = {};
+      (void)deleteContainerArtifactTree(stagingPath, &ignored);
+      if (stillServing() == false) co_return;
+      container->inPlaceUpdateInProgress = false;
+      receipt(ContainerInPlaceUpdateResult::refused, failure.size() ? failure : String("container artifact preparation failed"_ctv));
+      co_return;
+    }
+    if (stillServing() == false)
+    {
+      String ignored = {};
+      (void)deleteContainerArtifactTree(stagingPath, &ignored);
+      co_return;
+    }
+
+    // The old binary persists its state on its ordinary shutdown path.
+    {
+      ReplacementWaitStack *coro = new ReplacementWaitStack();
+      container->resumeAfterShutdown = coro;
+      container->stop();
+      co_await coro->suspend();
+      coro->finish();
+    }
+    // waitid queued the kill switch cancel; never let a late expiry signal
+    // the restarted process.
+    container->killSwitch = nullptr;
+    if (Ring::socketIsClosing(container))
+    {
+      ReplacementWaitStack *coro = new ReplacementWaitStack();
+      container->resumeAfterControlClose = coro;
+      co_await coro->suspend();
+      coro->finish();
+    }
+
+    String ignored = {};
+    if (container->pendingDestroy || container->pendingKillAckToBrain || thisNeuron->isContainerLaunchRetired(uuid))
+    {
+      // A kill overtook the update: the container retires through its normal
+      // owner, which acknowledges the kill.
+      (void)deleteContainerArtifactTree(stagingPath, &ignored);
+      container->inPlaceUpdateInProgress = false;
+      if (container->pendingDestroy == false)
+      {
+        container->reset();
+        container->pendingKillAckToBrain = true;
+        destroyContainer(container);
+      }
+      co_return;
+    }
+    container->reset();
+    container->killedOnPurpose = false;
+
+    struct Steps {
+      Container *container;
+      ContainerPlan requested;
+      NeuronContainerMetricPolicy metricPolicy;
+      const String& livePath;
+      const String& stagingPath;
+      ContainerPlan previous = {};
+      uint64_t previousScalingMask = 0;
+      uint32_t previousCadenceMs = 0;
+      bool memoryChanged = false;
+      std::function<void(ContainerInPlaceUpdateResult, const String&)> receipt;
+
+      bool exchangeArtifact(String& report)
+      {
+        return exchangeContainerArtifactRoots(stagingPath, livePath, report);
+      }
+
+      bool adoptPlan(String& report)
+      {
+        if (requested.config.storageMB > container->plan.config.storageMB &&
+            resizeContainerStorage(container, requested.config.storageMB, &report) == false)
+        {
+          return false;
+        }
+        if (requested.memoryMB() != container->plan.memoryMB())
+        {
+          if (applyContainerMemoryTarget(container, requested.memoryMB(), &report) == false) return false;
+          memoryChanged = true;
+        }
+        previous = container->plan;
+        previousScalingMask = container->neuronScalingDimensionsMask;
+        previousCadenceMs = container->neuronMetricsCadenceMs;
+        // Storage that grew stays grown on either outcome.
+        previous.config.storageMB = std::max(previous.config.storageMB, requested.config.storageMB);
+        container->plan = requested;
+        container->neuronScalingDimensionsMask = metricPolicy.scalingDimensionsMask;
+        container->neuronMetricsCadenceMs = metricPolicy.metricsCadenceMs;
+        container->executePath.clear();
+        container->executeArchitecture = MachineCpuArchitecture::unknown;
+        // The container holds one store reference, for its current plan.
+        ContainerRegistry::retain(requested.config.deploymentID());
+        ContainerRegistry::release(previous.config.deploymentID());
+        return true;
+      }
+
+      bool startProcess(String& report)
+      {
+        container->plan.prepareForRestartSchedule();
+        if (container->pidfd > 0)
+        {
+          close(container->pidfd);
+          container->pidfd = -1;
+        }
+        if (thisNeuron != nullptr) thisNeuron->forgetContainerProcessIDs(container);
+        container->pid = -1;
+        if (container->cleanupNetwork() == false)
+        {
+          report.assign("container network cleanup failed before restart"_ctv);
+          return false;
+        }
+        if (verifyWarmRestartStorage(container, &report) == false) return false;
+        if (startContainer(container, true, &report) == false)
+        {
+          if (report.size() == 0) report.assign("startContainer failed"_ctv);
+          return false;
+        }
+        return true;
+      }
+
+      bool restorePlan(String& report)
+      {
+        if (memoryChanged && applyContainerMemoryTarget(container, previous.memoryMB(), &report) == false) return false;
+        ContainerRegistry::retain(previous.config.deploymentID());
+        ContainerRegistry::release(container->plan.config.deploymentID());
+        container->plan = previous;
+        container->neuronScalingDimensionsMask = previousScalingMask;
+        container->neuronMetricsCadenceMs = previousCadenceMs;
+        container->executePath.clear();
+        container->executeArchitecture = MachineCpuArchitecture::unknown;
+        return true;
+      }
+
+      void retireArtifact(void)
+      {
+        String failure = {};
+        if (deleteContainerArtifactTree(stagingPath, &failure) == false)
+        {
+          std::fprintf(stderr, "neuron in-place update could not delete retired artifact %.*s: %s\n",
+                       int(stagingPath.size()), stagingPath.data(), failure.c_str());
+        }
+      }
+
+      void reportReceipt(ContainerInPlaceUpdateResult result, const String& report)
+      {
+        receipt(result, report);
+      }
+    } steps {container, std::move(plan), metricPolicy, livePath, stagingPath};
+    steps.receipt = receipt;
+
+    const ContainerInPlaceUpdateResult result = prodigyCompleteContainerInPlaceUpdate(steps);
+    container->inPlaceUpdateInProgress = false;
+    if (result == ContainerInPlaceUpdateResult::failed)
+    {
+      // Neither binary runs.  Keep the storage for recovery and retire the
+      // container through its ordinary failure owner.
+      String report = "in-place update could not run the new or the previous binary"_ctv;
+      container->deleteStorageOnCleanUp = false;
+      if (thisNeuron != nullptr) thisNeuron->reportContainerFailed(uuid, Time::now<TimeResolution::ms>(), 0, report, false);
+      container->killedOnPurpose = true;
+      destroyContainer(container, DestroyCause::processFailure);
+    }
+  }
+
 
   static void killContainer(Container *container)
   {

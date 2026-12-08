@@ -1,4 +1,5 @@
 #include <prodigy/containerstore.h>
+#include <prodigy/container.inplace.update.h>
 #include <prodigy/artifact.io.h>
 #include <prodigy/container.device.map.h>
 #include <prodigy/iaas/iaas.h>
@@ -308,6 +309,16 @@ public:
   virtual void queueContainerKillAck(uint128_t containerUUID)
   {
     (void)containerUUID;
+  }
+
+  // Neuron -> Brain receipt for NeuronTopic::updateContainerInPlace.
+  virtual void reportContainerUpdatedInPlace(uint128_t containerUUID, uint64_t deploymentID,
+                                             ContainerInPlaceUpdateResult result, const String& report)
+  {
+    (void)containerUUID;
+    (void)deploymentID;
+    (void)result;
+    (void)report;
   }
 
   virtual void reportContainerFailed(uint128_t containerUUID, int64_t failureTimeMs, int terminalSignal, const String& crashReport, bool restart)
