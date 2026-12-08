@@ -5062,12 +5062,27 @@ public:
     if (failure) failure->clear(); return true;
   }
 
+  // Each target owns its own record. The key is an owned string: a literal
+  // initializer is read-only and would drop the appended target identity.
+  static String statefulReseedRecordKey(uint128_t target) {
+    String key = {}, identity = {};
+    key.assign("stateful-reseed:"_ctv);
+    identity.assignItoh(target); key.append(identity);
+    return key;
+  }
+
+  static String statefulReseedStageKey(uint128_t target) {
+    String key = {}, identity = {};
+    key.assign("stateful-reseed-stage:"_ctv);
+    identity.assignItoh(target); key.append(identity);
+    return key;
+  }
+
   bool loadStatefulReseed(uint128_t target, MothershipStatefulReseedRecord& record, bool& found,
                           String *failure = nullptr) {
     record = {}; found = false;
-    String key = "stateful-reseed:"_ctv, identity, encoded, readFailure;
+    String key = statefulReseedRecordKey(target), encoded, readFailure;
     if (!target) return false;
-    identity.assignItoh(target); key.append(identity);
     if (!db.read(nametagAllMastersColumnFamily, key, encoded, &readFailure)) {
       if (readFailure == "record not found"_ctv) return true;
       if (failure) *failure = readFailure;
@@ -5136,8 +5151,7 @@ public:
         return false;
       }
     }
-    String key = "stateful-reseed:"_ctv, identity, encoded;
-    identity.assignItoh(target); key.append(identity);
+    String key = statefulReseedRecordKey(target), encoded;
     return BitseryEngine::serialize(encoded, proposed) && db.write(nametagAllMastersColumnFamily, key, encoded, failure);
   }
 
@@ -5152,9 +5166,8 @@ public:
   bool loadStatefulReseedStage(uint128_t target, MothershipStatefulReseedStageRecord& record, bool& found,
                                String *failure = nullptr) {
     record = {}; found = false;
-    String key = "stateful-reseed-stage:"_ctv, identity, encoded, readFailure;
+    String key = statefulReseedStageKey(target), encoded, readFailure;
     if (!target) return false;
-    identity.assignItoh(target); key.append(identity);
     if (!db.read(nametagAllMastersColumnFamily, key, encoded, &readFailure)) {
       if (readFailure == "record not found"_ctv) return true;
       if (failure) *failure = readFailure;
@@ -5205,8 +5218,7 @@ public:
         proposed.replacementContainerUUID = current.replacementContainerUUID;
       }
     }
-    String key = "stateful-reseed-stage:"_ctv, identity, encoded;
-    identity.assignItoh(target); key.append(identity);
+    String key = statefulReseedStageKey(target), encoded;
     return statefulReseedStageAuthorized(proposed, failure) && BitseryEngine::serialize(encoded, proposed) &&
         db.write(nametagAllMastersColumnFamily, key, encoded, failure);
   }

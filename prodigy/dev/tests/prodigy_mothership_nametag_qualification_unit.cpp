@@ -276,6 +276,27 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
   bool resumed = false;
   assert(registry->persistStatefulReseedStage(stage, resumed, &failure) && !resumed);
 
+  // Each target keeps its own reseed records. A key that collapses to its
+  // literal prefix would let one target's stage overwrite another's.
+  {
+    const String recordKey = MothershipClusterRegistry::statefulReseedRecordKey(recovery.stale.targetContainerUUID);
+    const String stageKey = MothershipClusterRegistry::statefulReseedStageKey(recovery.stale.targetContainerUUID);
+    assert(recordKey.size() > "stateful-reseed:"_ctv.size());
+    assert(stageKey.size() > "stateful-reseed-stage:"_ctv.size());
+    assert(!(recordKey == MothershipClusterRegistry::statefulReseedRecordKey(0x411)));
+    assert(!(stageKey == MothershipClusterRegistry::statefulReseedStageKey(0x411)));
+    auto otherStage = stage;
+    otherStage.intent.stale.targetContainerUUID = 0x411;
+    assert(registry->persistStatefulReseedStage(otherStage, resumed, &failure) && !resumed);
+    MothershipStatefulReseedStageRecord loaded;
+    bool loadedFound = false;
+    assert(registry->loadStatefulReseedStage(recovery.stale.targetContainerUUID, loaded, loadedFound, &failure) &&
+           loadedFound && loaded.intent == stage.intent);
+    assert(registry->loadStatefulReseedStage(0x411, loaded, loadedFound, &failure) &&
+           loadedFound && loaded.intent == otherStage.intent);
+    std::printf("PASS: stateful_reseed_records_are_keyed_per_target\n");
+  }
+
   // The expired attempt can have reached Brain before its reply was lost.
   const uint64_t expiredAt = stage.intent.source.retainUntilMilliseconds;
   auto renewedStage = stage;
