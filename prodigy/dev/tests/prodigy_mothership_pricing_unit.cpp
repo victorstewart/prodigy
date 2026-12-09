@@ -3,6 +3,7 @@
 
 #define main nametag_mothership_main_disabled
 #include <prodigy/mothership/mothership.cpp>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #undef main
 
 #include <cstdio>
@@ -423,6 +424,7 @@ static bool parseJSON(const char *jsonText, String& storage, simdjson::dom::elem
 
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite = {};
 
   testGcpPricingHttp(suite);

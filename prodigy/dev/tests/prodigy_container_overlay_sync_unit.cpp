@@ -6,6 +6,7 @@
 #include <ebpf/common/structs.h>
 
 #include <prodigy/neuron/neuron.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/quic.cid.generator.h>
 #include <switchboard/common/checksum.h>
 #include <switchboard/kernel/structs.h>
@@ -3141,6 +3142,7 @@ static int runOverlaySyncUnit(void)
 // process log; a test must never create or grow a file at the host root.
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   constexpr const char *hostRootAttachLog = "/switchboard.attach.log";
   struct stat before = {};
   const bool existedBefore = ::stat(hostRootAttachLog, &before) == 0;

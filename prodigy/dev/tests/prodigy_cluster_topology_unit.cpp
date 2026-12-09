@@ -2,6 +2,7 @@
 #include <services/debug.h>
 #include <services/prodigy.h>
 #include <prodigy/brain/base.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/brain.reachability.h>
 #include <prodigy/cluster.machine.helpers.h>
 #include <prodigy/routable.address.helpers.h>
@@ -113,6 +114,7 @@ class TestReconnector final : public Reconnector {
 
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
 
   auto appendPrivateAddress = [](ClusterMachine& machine, const char *address, uint8_t cidr = 0, const char *gateway = "") -> void {

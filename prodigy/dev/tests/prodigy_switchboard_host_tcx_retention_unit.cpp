@@ -14,6 +14,7 @@
 
 #include <bpf/bpf.h>
 #include <prodigy/neuron/neuron.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <switchboard/host.tcx.retention.h>
 #include <switchboard/container.link.ingress.retention.h>
 
@@ -787,6 +788,7 @@ static bool testContainerLinkIngressSurvivesProcessReplacement(TestSuite& suite,
 
 int main(int argc, char **argv)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   const bool handoffOnly = argc == 2 && std::strcmp(argv[1], "--live-handoff") == 0;
   const bool commit = argc == 4 && std::strcmp(argv[1], "--primary-transaction-commit") == 0;
   const bool primaryTransaction = commit || (argc == 4 && std::strcmp(argv[1], "--primary-transaction") == 0);

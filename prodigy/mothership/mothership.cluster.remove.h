@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <prodigy/bundle.artifact.h>
+#include <prodigy/container.store.root.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
 #include <prodigy/persistent.state.h>
 
@@ -390,7 +391,11 @@ if [ -z "$loop" ] && [ ! -e "$img" ] && [ -e /containers ]; then
   /usr/bin/awk '{ print length, $0 }' "$native_validated" >"$native_weighted" || { echo 'failed to weight native Prodigy subvolumes' >&2; exit 1; };
   /usr/bin/sort -rn "$native_weighted" >"$native_sorted" || { echo 'failed to sort native Prodigy subvolumes' >&2; exit 1; };
   /usr/bin/cut -d' ' -f2- "$native_sorted" >"$native_paths" || { echo 'failed to finalize native Prodigy subvolumes' >&2; exit 1; };
-  for native_garbage in /containers/store /containers/storage /containers/system-store; do
+  for native_garbage in )SH"_ctv);
+  command.append(ContainerStoreRoot::productionApp);
+  command.append(" /containers/storage "_ctv);
+  command.append(ContainerStoreRoot::productionSystem);
+  command.append(R"SH(; do
     test -e "$native_garbage" || test ! -L "$native_garbage" || { echo 'refusing native Prodigy garbage symlink' >&2; exit 1; };
     test -e "$native_garbage" || continue;
     test -d "$native_garbage" && test ! -L "$native_garbage" && test -O "$native_garbage" || { echo 'unsafe native Prodigy garbage root' >&2; exit 1; };
@@ -400,7 +405,11 @@ if [ -z "$loop" ] && [ ! -e "$img" ] && [ -e /containers ]; then
     test -n "$native_subvolume" || { echo 'empty native Prodigy subvolume' >&2; exit 1; };
     btrfs subvolume delete -- "$native_subvolume" || { echo 'failed to remove native Prodigy subvolume' >&2; exit 1; };
   done <"$native_paths";
-  for native_garbage in /containers/store /containers/storage /containers/system-store; do
+  for native_garbage in )SH"_ctv);
+  command.append(ContainerStoreRoot::productionApp);
+  command.append(" /containers/storage "_ctv);
+  command.append(ContainerStoreRoot::productionSystem);
+  command.append(R"SH(; do
     test -e "$native_garbage" || continue;
     rm -rf -- "$native_garbage" || { echo 'failed to remove native Prodigy garbage' >&2; exit 1; };
   done;
@@ -602,7 +611,9 @@ static inline void mothershipAppendEmptyRemoteRuntimeDirectoryCleanupCommand(Str
   // empty directories from earlier installs. Keep external mounts and data.
   command.append(R"SH(
 if test -d /containers && test ! -L /containers && ! mountpoint -q /containers; then
-  rmdir /containers/storage /containers/store /containers 2>/dev/null || :;
+  rmdir /containers/storage )SH"_ctv);
+  command.append(ContainerStoreRoot::productionApp);
+  command.append(R"SH( /containers 2>/dev/null || :;
 fi;
 rmdir /etc/systemd/system/prodigy.service.d 2>/dev/null || :;
 )SH"_ctv);

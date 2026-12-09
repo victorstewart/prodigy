@@ -3,6 +3,7 @@
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <prodigy/brain/brain.h>
 #include "hot.retained.fixture.h"
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <services/debug.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 
@@ -52,12 +53,6 @@ public:
   bool holdPersistence = false;
   PersistenceCompletion pendingPersistence;
   UpdateSelfPersistenceAdmission persistenceAdmission = UpdateSelfPersistenceAdmission::admitted;
-  String testContainerArtifactStoreRoot;
-
-  const String *containerArtifactStoreRoot() const override
-  {
-    return testContainerArtifactStoreRoot.empty() ? nullptr : &testContainerArtifactStoreRoot;
-  }
 
   bool loadAuthoritativeClusterTopology(ClusterTopology& topology) const override
   {
@@ -2718,7 +2713,8 @@ static void testHotReservationController(TestSuite& suite)
           String artifactDigest;
           const bool artifactIdentity = artifactRoot &&
               prodigyComputeSHA256Hex(artifact, artifactDigest) && !artifactDigest.empty();
-          if (artifactRoot) brain.testContainerArtifactStoreRoot.assign(artifactRoot);
+          std::optional<ScopedContainerStoreRoot> artifactScope;
+          if (artifactRoot) artifactScope.emplace(String(artifactRoot));
           lifecycle.successorArtifactSHA256 = artifactDigest;
           lifecycle.successorArtifactBytes = artifact.size();
           auto lifecycleSuccessor = source.plan;
@@ -2765,7 +2761,7 @@ static void testHotReservationController(TestSuite& suite)
           bool artifactStored = false;
           if (artifactIdentity && lifecyclePlanIdentity && lifecyclePrepared) {
             String artifactStagePath = ContainerStore::pathForContainerImage(
-                lifecycle.successorDeploymentID, &brain.testContainerArtifactStoreRoot);
+                lifecycle.successorDeploymentID);
             artifactStagePath.append(".unit.XXXXXX"_ctv);
             artifactStagePath.addNullTerminator();
             const int artifactStageFD = ::mkstemp(reinterpret_cast<char *>(artifactStagePath.data()));
@@ -2774,11 +2770,11 @@ static void testHotReservationController(TestSuite& suite)
               artifactStored = ContainerStore::prepareAppArtifactAtPath(preparedArtifact,
                       lifecycle.successorDeploymentID, artifactStagePath, artifact,
                       lifecycle.successorArtifactSHA256, lifecycle.successorArtifactBytes,
-                      &artifactFailure, &brain.testContainerArtifactStoreRoot) &&
+                      &artifactFailure) &&
                   ContainerStore::publishPreparedAppArtifact(preparedArtifact, &artifactFailure) &&
                   ContainerStore::adoptPreparedAppArtifact(preparedArtifact) &&
                   ContainerStore::containsAppArtifactBytes(lifecycle.successorDeploymentID,
-                      lifecycle.successorArtifactBytes, &brain.testContainerArtifactStoreRoot,
+                      lifecycle.successorArtifactBytes,
                       &lifecycle.successorArtifactSHA256);
             }
           }
@@ -2787,7 +2783,7 @@ static void testHotReservationController(TestSuite& suite)
             wrongArtifactDigest[0] = wrongArtifactDigest[0] == '0' ? '1' : '0';
             suite.expect(!ContainerStore::containsAppArtifactBytes(
                 lifecycle.successorDeploymentID, lifecycle.successorArtifactBytes,
-                &brain.testContainerArtifactStoreRoot, &wrongArtifactDigest),
+                &wrongArtifactDigest),
                 "hot_artifact_readiness_rejects_same_size_wrong_digest");
             brain.hotRetainedMasterArtifactStages.insert_or_assign(lifecycle.operationUUID,
                 Brain::HotRetainedMasterArtifactStage{lifecycle, brain.masterAuthorityEpoch});
@@ -2833,7 +2829,7 @@ static void testHotReservationController(TestSuite& suite)
                 !brain.hotRetainedHandoffOperation(prematureAdmission).failure.empty(),
                 "hot_activation_status_observes_post_commit_receipt_and_retry_is_idempotent_before_v7_readbacks");
           }
-          brain.testContainerArtifactStoreRoot.clear();
+          artifactScope.reset();
           if (artifactRoot) std::filesystem::remove_all(artifactRoot);
         }
         brain.brains.clear();
@@ -3779,6 +3775,7 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
 
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
   if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "deployment-version") == 0)
   {

@@ -27,6 +27,7 @@
 #include <services/time.h>
 #include <networking/time.h>
 #include <networking/ip.h>
+#include <prodigy/container.store.root.h>
 #include <networking/socket.h>
 #include <networking/pool.h>
 #include <macros/bytes.h>
@@ -1916,7 +1917,9 @@ static inline void prodigyAppendRemoteContainerRootCommand(String& command, bool
   // also tightens a directory that an older release created world-readable.
   command.append("install -d -m 0700 /var/lib/prodigy; mkdir -p /containers; fs=$(stat -f -c "_ctv);
   command.append(systemdUnit ? "%%T" : "%T");
-  command.append(" /containers 2>/dev/null || true); if [ \"$fs\" != btrfs ]; then if mountpoint -q /containers; then echo '/containers must be btrfs' >&2; exit 1; fi; if [ ! -e /sys/module/loop ]; then command -v modprobe >/dev/null 2>&1 || { echo 'loop module loader is unavailable' >&2; exit 1; }; modprobe loop || { echo 'could not load the loop device driver' >&2; exit 1; }; fi; if [ ! -e /sys/module/loop ] || [ ! -c /dev/loop-control ]; then echo 'loop device support is unavailable' >&2; exit 1; fi; img=/var/lib/prodigy/containers.btrfs.loop; if [ ! -e \"$img\" ]; then truncate -s 16G \"$img\" && mkfs.btrfs -f \"$img\" >/dev/null; fi; mount -o loop,nosuid,nodev \"$img\" /containers; fi; mkdir -p /containers/store /containers/storage"_ctv);
+  command.append(" /containers 2>/dev/null || true); if [ \"$fs\" != btrfs ]; then if mountpoint -q /containers; then echo '/containers must be btrfs' >&2; exit 1; fi; if [ ! -e /sys/module/loop ]; then command -v modprobe >/dev/null 2>&1 || { echo 'loop module loader is unavailable' >&2; exit 1; }; modprobe loop || { echo 'could not load the loop device driver' >&2; exit 1; }; fi; if [ ! -e /sys/module/loop ] || [ ! -c /dev/loop-control ]; then echo 'loop device support is unavailable' >&2; exit 1; fi; img=/var/lib/prodigy/containers.btrfs.loop; if [ ! -e \"$img\" ]; then truncate -s 16G \"$img\" && mkfs.btrfs -f \"$img\" >/dev/null; fi; mount -o loop,nosuid,nodev \"$img\" /containers; fi; mkdir -p "_ctv);
+  command.append(ContainerStoreRoot::productionApp);
+  command.append(" /containers/storage"_ctv);
 }
 
 // Builds the remote half of an explicit Mothership-managed pool expansion.
@@ -2461,7 +2464,9 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
 
   plan.mkdirCommand.assign("mkdir -p "_ctv);
   prodigyAppendShellSingleQuoted(plan.mkdirCommand, remoteRootParent);
-  plan.mkdirCommand.append(" /containers/store /containers/storage"_ctv);
+  plan.mkdirCommand.append(" "_ctv);
+  plan.mkdirCommand.append(ContainerStoreRoot::productionApp);
+  plan.mkdirCommand.append(" /containers/storage"_ctv);
   if (plan.controlSocketDirectory.size() > 0)
   {
     plan.mkdirCommand.append(" "_ctv);

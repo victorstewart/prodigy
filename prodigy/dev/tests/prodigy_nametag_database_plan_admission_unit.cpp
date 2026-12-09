@@ -25,6 +25,7 @@
 #define PRODIGY_MOTHERSHIP_TEST_ACCESS 1
 #define main nametag_mothership_main_disabled
 #include <prodigy/mothership/mothership.cpp>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #undef main
 #include <prodigy/deployment.plan.admission.h>
 #include <prodigy/retained.container.recovery.h>
@@ -138,6 +139,7 @@ struct NametagDatabasePlanFixture {
 
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
 
   // "local" plan preparation resolves a live control socket but never dials

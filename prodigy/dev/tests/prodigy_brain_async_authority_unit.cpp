@@ -12,6 +12,7 @@ static int peerTestClockGettime(clockid_t clock, struct timespec *value) noexcep
 }
 #define clock_gettime peerTestClockGettime
 #include <prodigy/prodigy.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/neuron.hub.h>
 #include <prodigy/brain/brain.h>
 #include <prodigy/persistent.writer.h>
@@ -634,6 +635,7 @@ static int runMasterAuthorityReplicationLoad()
 
 int main()
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   // Ring owns process-wide slots. Separate children give every case a fresh
   // Ring, Brain, writer failure latch, and private TidesDB directory.
   int failed = 0;

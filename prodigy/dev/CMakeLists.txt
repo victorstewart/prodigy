@@ -2408,6 +2408,10 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_declared_network_policy_contract.cmake
    )
    add_test(
+      NAME prodigy_container_store_root_contract
+      COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_container_store_root_contract.cmake
+   )
+   add_test(
       NAME prodigy_harness_ownership_contract
       COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_harness_ownership_contract.cmake
    )
@@ -2559,6 +2563,9 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=deployment-version ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    set_tests_properties(prodigy_brain_deployment_version_unit PROPERTIES TIMEOUT 60)
    set_tests_properties(prodigy_brain_async_recovery_unit PROPERTIES TIMEOUT 60)
+   add_test(NAME prodigy_container_store_root_unit
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=container-store-root ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   set_tests_properties(prodigy_container_store_root_unit PROPERTIES TIMEOUT 120)
    add_test(NAME prodigy_brain_reservation_profile
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=hardware-reservation-profile ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    add_test(NAME prodigy_machine_schema_persistence_backpressure

@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include <prodigy/persistent.state.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/container.contract.h>
 #include <prodigy/retained.container.recovery.h>
 #include <prodigy/neuron/neuron.h>
@@ -432,6 +433,7 @@ static void expectRetainedContainerRemainsInventoryOwnedAcrossControlReplacement
 
 int main()
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   expectGraphReplicaRecovery();
   expectGraphAllMastersRecovery();
   expectLegacyGraphWriterEgressRecovery();

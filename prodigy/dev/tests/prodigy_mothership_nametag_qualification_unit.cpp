@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <prodigy/containerstore.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
 #include <prodigy/mothership/mothership.daemon.h>
 #include <enums/datacenter.h>
@@ -692,6 +693,7 @@ static void testSourceBaseline()
 
 int main(int argc, char **argv)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--stateful-reseed-only")
     return testStatefulReseedRegistry(argc == 3 ? argv[2] : nullptr);
   nametagPlansTakeGenericAdmission();

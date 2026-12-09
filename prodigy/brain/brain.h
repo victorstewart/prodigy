@@ -2362,7 +2362,6 @@ public:
     uint64_t authorityEpoch = 0;
     uint64_t deploymentID = 0;
     String requestFrame = {};
-    String storeRoot = {};
     String expectedDigest = {};
     uint64_t expectedBytes = 0;
     String failure = {};
@@ -2396,7 +2395,6 @@ public:
     uint64_t authorityEpoch = 0;
     ProdigyHotRetainedHandoffOperation request;
     ProdigyHotRetainedHandoff expected;
-    String storeRoot = {};
     String failure = {};
     ContainerStore::PreparedAppArtifact prepared = {};
   };
@@ -11373,12 +11371,11 @@ public:
   bool hotRetainedMasterArtifactCurrent(const ProdigyHotRetainedHandoff& handoff) const
   {
     const auto staged = hotRetainedMasterArtifactStages.find(handoff.operationUUID);
-    const String *storeRoot = containerArtifactStoreRoot();
     return staged != hotRetainedMasterArtifactStages.end() &&
         staged->second.authorityEpoch == masterAuthorityEpoch &&
         staged->second.expected.sameIdentity(handoff) &&
         ContainerStore::containsAppArtifactBytes(
-            handoff.successorDeploymentID, handoff.successorArtifactBytes, storeRoot,
+            handoff.successorDeploymentID, handoff.successorArtifactBytes,
             &handoff.successorArtifactSHA256);
   }
 
@@ -11434,14 +11431,10 @@ public:
     const uint64_t ioGeneration = delivery.ioGeneration;
     const uint64_t authorityEpoch = delivery.masterEpoch;
     const uint128_t operationUUID = handoff.operationUUID;
-    String storeRoot;
-    if (const String *configuredRoot = containerArtifactStoreRoot(); configuredRoot != nullptr)
-      storeRoot.assign(*configuredRoot);
     return artifactIO->submit(expectedBytes * 2,
-        [result, deploymentID, expectedBytes, expectedDigest, storeRoot] {
+        [result, deploymentID, expectedBytes, expectedDigest] {
           String blob, digest;
-          const String *configuredRoot = storeRoot.empty() ? nullptr : &storeRoot;
-          ContainerStore::get(deploymentID, blob, configuredRoot);
+          ContainerStore::get(deploymentID, blob);
           if (blob.size() != expectedBytes ||
               !prodigyComputeSHA256Hex(blob, digest, &result->failure) || digest != expectedDigest) return;
           Message::construct(result->frame, NeuronTopic::requestContainerBlob, deploymentID, blob);
@@ -11655,14 +11648,12 @@ public:
     pending->authorityEpoch = masterAuthorityEpoch;
     pending->request = std::move(request);
     pending->expected = *record;
-    if (const String *storeRoot = containerArtifactStoreRoot(); storeRoot) pending->storeRoot.assign(*storeRoot);
     String ownedBlob(blob.data(), blob.size(), Copy::yes, blob.size());
     pendingHotRetainedArtifactStages.insert_or_assign(pending->request.operationUUID, pending);
     const bool submitted = artifactIO->submit(ownedBlob.size(),
         [pending, ownedBlob = std::move(ownedBlob)]() mutable {
-          const String *storeRoot = pending->storeRoot.empty() ? nullptr : &pending->storeRoot;
           String stagePath = ContainerStore::pathForContainerImage(
-              pending->expected.successorDeploymentID, storeRoot);
+              pending->expected.successorDeploymentID);
           stagePath.append(".hot-retained.XXXXXX"_ctv);
           stagePath.addNullTerminator();
           int stageFD = ::mkstemp(reinterpret_cast<char *>(stagePath.data()));
@@ -11674,7 +11665,7 @@ public:
           if (!ContainerStore::prepareAppArtifactAtPath(pending->prepared,
                   pending->expected.successorDeploymentID, stagePath, ownedBlob,
                   pending->expected.successorArtifactSHA256, pending->expected.successorArtifactBytes,
-                  &pending->failure, storeRoot)) {
+                  &pending->failure)) {
             (void)::unlink(stagePath.c_str());
             if (pending->failure.empty()) pending->failure.assign("Hot artifact preparation failed"_ctv);
           }
@@ -43404,7 +43395,6 @@ public:
     uint128_t masterUUID = 0;
     DeploymentPlan plan;
     String blob;
-    String storeRoot;
     String failure;
     ContainerStore::PreparedAppArtifact prepared;
     bool success = false;
@@ -43546,7 +43536,6 @@ public:
     operation->masterUUID = peer->uuid;
     operation->plan = plan;
     operation->blob.append(blob.data(), blob.size());
-    if (const String *storeRoot = containerArtifactStoreRoot(); storeRoot) operation->storeRoot.assign(*storeRoot);
     auto failure = [this, operation](std::exception_ptr) {
       std::fprintf(stderr, "peer artifact preparation/publication failed: %s\n", operation->failure.c_str());
       discardPeerArtifactStore(operation);
@@ -43555,8 +43544,7 @@ public:
     };
     if (artifactIO->submit(operation->blob.size(),
         [operation] {
-          const String *storeRoot = operation->storeRoot.empty() ? nullptr : &operation->storeRoot;
-          String path = ContainerStore::pathForContainerImage(operation->plan.config.deploymentID(), storeRoot);
+          String path = ContainerStore::pathForContainerImage(operation->plan.config.deploymentID());
           path.append(".incoming.XXXXXX"_ctv);
           path.addNullTerminator();
           int fd = ::mkstemp(reinterpret_cast<char *>(path.data()));
@@ -43565,7 +43553,7 @@ public:
           operation->success = ContainerStore::prepareAppArtifactAtPath(
               operation->prepared, operation->plan.config.deploymentID(), path, operation->blob,
               operation->plan.config.containerBlobSHA256, operation->plan.config.containerBlobBytes,
-              &operation->failure, storeRoot);
+              &operation->failure);
           if (!operation->success) (void)::unlink(path.c_str());
           operation->blob.reset();
         },
@@ -48507,14 +48495,6 @@ public:
 
 protected:
 
-  // Production uses the immutable global container store.  Tests override
-  // this narrow path selector so a real Discombobulator blob never writes to
-  // /containers while exercising the same prepare/publish receipt path.
-  virtual const String *containerArtifactStoreRoot() const
-  {
-    return nullptr;
-  }
-
   // Mothership update staging is normally the installed runtime path.  Tests
   // use an isolated path while exercising the identical prepare/publish/fsync
   // continuation, so they never alter the host bundle.
@@ -48587,12 +48567,10 @@ public:
   // one, so every other stage of these three kinds is removed.
   uint32_t sweepOrphanedArtifactStages(void)
   {
-    const String *configured = containerArtifactStoreRoot();
-    const String root = configured != nullptr ? *configured : String("/containers/store"_ctv);
-    uint32_t removed = ContainerStore::sweepOrphanedStageFiles(root, ".mothership-spin.", [this](uint64_t deploymentID) {
+    uint32_t removed = ContainerStore::sweepOrphanedStageFiles(".mothership-spin.", [this](uint64_t deploymentID) {
       return pendingMothershipSpinArtifacts.contains(deploymentID);
     });
-    removed += ContainerStore::sweepOrphanedStageFiles(root, ".hot-retained.", [this](uint64_t deploymentID) {
+    removed += ContainerStore::sweepOrphanedStageFiles(".hot-retained.", [this](uint64_t deploymentID) {
       for (const auto& [operationUUID, pending] : pendingHotRetainedArtifactStages)
       {
         (void)operationUUID;
@@ -48600,7 +48578,7 @@ public:
       }
       return false;
     });
-    removed += ContainerStore::sweepOrphanedStageFiles(root, ".incoming.", [this](uint64_t deploymentID) {
+    removed += ContainerStore::sweepOrphanedStageFiles(".incoming.", [this](uint64_t deploymentID) {
       for (const auto& [key, operation] : livePeerArtifactStores)
       {
         (void)key;
@@ -53552,10 +53530,6 @@ public:
             pending->deploymentID = deploymentID;
             pending->requestFrame = String(
                 reinterpret_cast<uint8_t *>(message), message->size, Copy::yes, message->size);
-            if (const String *storeRoot = containerArtifactStoreRoot(); storeRoot != nullptr)
-            {
-              pending->storeRoot.assign(*storeRoot);
-            }
             String ownedBlob(containerBlob.data(), containerBlob.size(), Copy::yes, containerBlob.size());
             pendingMothershipSpinArtifacts.insert_or_assign(deploymentID, pending);
 
@@ -53569,8 +53543,7 @@ public:
                         return;
                       }
                       pending->expectedBytes = ownedBlob.size();
-                      const String *storeRoot = pending->storeRoot.size() ? &pending->storeRoot : nullptr;
-                      String stagePath = ContainerStore::pathForContainerImage(pending->deploymentID, storeRoot);
+                      String stagePath = ContainerStore::pathForContainerImage(pending->deploymentID);
                       stagePath.append(".mothership-spin.XXXXXX"_ctv);
                       stagePath.addNullTerminator();
                       int stageFD = ::mkstemp(reinterpret_cast<char *>(stagePath.data()));
@@ -53587,8 +53560,7 @@ public:
                           ownedBlob,
                           pending->expectedDigest,
                           pending->expectedBytes,
-                          &pending->failure,
-                          storeRoot);
+                          &pending->failure);
                       if (prepared == false)
                       {
                         (void)::unlink(stagePath.c_str());

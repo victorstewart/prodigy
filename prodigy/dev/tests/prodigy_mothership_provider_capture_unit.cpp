@@ -8,6 +8,7 @@
 
 #define main nametag_mothership_main_disabled
 #include <prodigy/mothership/mothership.cpp>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #undef main
 
 static bool writeAll(int fd, const uint8_t *bytes, size_t size)
@@ -25,6 +26,7 @@ static bool writeAll(int fd, const uint8_t *bytes, size_t size)
 
 int main()
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   int failed = 0;
   auto expect = [&](bool condition, const char *name) {
     basics_log("%s: %s\n", condition ? "PASS" : "FAIL", name);

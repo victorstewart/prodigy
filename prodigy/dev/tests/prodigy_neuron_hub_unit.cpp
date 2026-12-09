@@ -10,6 +10,7 @@
 #include <networking/pool.h>
 #include <networking/ring.h>
 #include <prodigy/neuron/neuron.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/sdk/cpp/opinionated/aegis_stream.h>
 #include <prodigy/neuron.hub.h>
 
@@ -1262,6 +1263,7 @@ static void testNeuronStatefulMemberRetirementRelay(TestSuite& suite)
 
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite = {};
   testContainerUnixSocketRecreate(suite);
   testIsolatedCoreDefragOwnerIgnoresSharedAndRequester(suite);

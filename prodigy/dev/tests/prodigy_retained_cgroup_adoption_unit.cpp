@@ -1,5 +1,6 @@
 #include <networking/includes.h>
 #include <prodigy/neuron/neuron.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 
 #include <cassert>
 #include <filesystem>
@@ -238,6 +239,7 @@ static void testRetainedIsolatedChildDescriptors()
 
 int main()
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   testRetainedIsolatedChildDescriptors();
   testThreeNeuronAuthenticatedPendingOwners();
   testRejectsUnprovenCgroupVariants();

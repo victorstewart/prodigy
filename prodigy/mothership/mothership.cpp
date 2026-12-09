@@ -10113,8 +10113,7 @@ private:
   static bool prepareTunnelProviderArtifactForCreate(
       MothershipTunnelProviderSpec& spec,
       const String& providerContainerBlobPath,
-      String *failure,
-      const String *debugSystemStoreRoot = nullptr)
+      String *failure)
   {
     if (failure)
     {
@@ -10135,28 +10134,11 @@ private:
     String storeFailure = {};
     String artifactSha256 = {};
     uint64_t artifactBytes = 0;
-    bool stored = false;
-#if PRODIGY_DEBUG
-    if (debugSystemStoreRoot != nullptr)
-    {
-      stored = ContainerStore::systemStore(
-          blob,
-          artifactSha256,
-          artifactBytes,
-          &storeFailure,
-          debugSystemStoreRoot);
-    }
-    else
-#else
-    (void)debugSystemStoreRoot;
-#endif
-    {
-      stored = ContainerStore::systemStore(
-          blob,
-          artifactSha256,
-          artifactBytes,
-          &storeFailure);
-    }
+    const bool stored = ContainerStore::systemStore(
+        blob,
+        artifactSha256,
+        artifactBytes,
+        &storeFailure);
 
     if (stored == false)
     {
@@ -33796,9 +33778,9 @@ public:
     return ok;
   }
 
-  bool unitTestPrepareTunnelProviderArtifact(MothershipTunnelProviderSpec& spec, const String& providerContainerBlobPath, const String& systemStoreRoot, String *failure = nullptr)
+  bool unitTestPrepareTunnelProviderArtifact(MothershipTunnelProviderSpec& spec, const String& providerContainerBlobPath, String *failure = nullptr)
   {
-    return prepareTunnelProviderArtifactForCreate(spec, providerContainerBlobPath, failure, &systemStoreRoot);
+    return prepareTunnelProviderArtifactForCreate(spec, providerContainerBlobPath, failure);
   }
 
   bool unitTestPrepareTunnelProviderGatewayAuth(MothershipTunnelProviderSpec& spec, MothershipTunnelGatewayAuth& gatewayAuth, String *failure = nullptr)

@@ -3,6 +3,7 @@
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
 #include <prodigy/containerstore.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/acme.certbot.h>
 #include <prodigy/dns.providers.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
@@ -6052,6 +6053,7 @@ static void testReceiveScratchRetry(TestSuite& suite)
   }
 
   const std::filesystem::path storePath = filesystemPathFromString(receiveStore.path);
+  ScopedContainerStoreRoot storeRoot(receiveStore.path);
   suite.expect(
       createDirectoryFixture(storePath / ".receive.artifact.container"),
       "receive_scratch_retry_stale_legacy_path_created");
@@ -6060,13 +6062,13 @@ static void testReceiveScratchRetry(TestSuite& suite)
   String secondScratch = {};
   String failure = {};
   bool firstCreated = ContainerManager::debugCreateUniqueContainerReceiveScratch(
-      receiveStore.path, firstScratch, &failure);
+      firstScratch, &failure);
   suite.expect(firstCreated, "receive_scratch_retry_first_unique_directory_created");
   suite.expect(failure.size() == 0, "receive_scratch_retry_first_unique_directory_has_no_failure");
 
   failure.clear();
   bool secondCreated = ContainerManager::debugCreateUniqueContainerReceiveScratch(
-      receiveStore.path, secondScratch, &failure);
+      secondScratch, &failure);
   suite.expect(secondCreated, "receive_scratch_retry_second_unique_directory_created");
   suite.expect(failure.size() == 0, "receive_scratch_retry_second_unique_directory_has_no_failure");
   suite.expect(firstScratch != secondScratch, "receive_scratch_retry_never_reuses_interrupted_receive_directory");
@@ -8454,6 +8456,7 @@ static void testStatelessAutoscale(TestSuite& suite)
 
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
   if (std::getenv("PRODIGY_TEST_STORAGE_QUOTA_ONLY") != nullptr)
   {
@@ -10963,30 +10966,30 @@ int main(void)
       suite.expect(systemStoreRoot.create(), "system_container_store_fixture_mkdtemp_created");
       if (systemStoreRoot.path.size() > 0)
       {
+        ScopedContainerStoreRoot systemRoots(ContainerStoreRoot::app(), systemStoreRoot.path);
         bool stored = ContainerStore::systemStore(tunnelDigest,
                                                   tunnelPayload.size(),
                                                   tunnelPayload,
-                                                  &verificationFailure,
-                                                  &systemStoreRoot.path);
+                                                  &verificationFailure);
         suite.expect(stored, "system_container_store_stores_tunnel_provider_blob");
         suite.expect(
-            ContainerStore::systemVerify(tunnelDigest, tunnelPayload.size(), nullptr, nullptr, &verificationFailure, &systemStoreRoot.path),
+            ContainerStore::systemVerify(tunnelDigest, tunnelPayload.size(), nullptr, nullptr, &verificationFailure),
             "system_container_store_verifies_tunnel_provider_blob");
         String loadedSystemBlob = {};
         suite.expect(
-            ContainerStore::systemLoadVerified(tunnelDigest, tunnelPayload.size(), loadedSystemBlob, &verificationFailure, &systemStoreRoot.path),
+            ContainerStore::systemLoadVerified(tunnelDigest, tunnelPayload.size(), loadedSystemBlob, &verificationFailure),
             "system_container_store_loads_verified_tunnel_provider_blob");
         suite.expect(loadedSystemBlob.equals(tunnelPayload), "system_container_store_loads_original_tunnel_provider_blob");
         String wrongTunnelDigest = {};
         wrongTunnelDigest.assign("0000000000000000000000000000000000000000000000000000000000000000"_ctv);
         suite.expect(
-            ContainerStore::systemStore(wrongTunnelDigest, tunnelPayload.size(), tunnelPayload, &verificationFailure, &systemStoreRoot.path) == false,
+            ContainerStore::systemStore(wrongTunnelDigest, tunnelPayload.size(), tunnelPayload, &verificationFailure) == false,
             "system_container_store_rejects_digest_mismatch");
         suite.expect(
             stringContains(verificationFailure, "sha256 mismatch"),
             "system_container_store_reports_digest_mismatch");
         suite.expect(
-            ContainerStore::systemStore(expectedDigest, payload.size(), payload, &verificationFailure, &systemStoreRoot.path) == false,
+            ContainerStore::systemStore(expectedDigest, payload.size(), payload, &verificationFailure) == false,
             "system_container_store_rejects_app_blob_for_tunnel_provider_kind");
         suite.expect(
             stringContains(verificationFailure, "mothership tunnel-provider contract header"),
@@ -10998,12 +11001,12 @@ int main(void)
         if (nonDirectoryFixtureWritten)
         {
           String nonDirectoryStoreRoot = stringFromFilesystemPath(nonDirectoryParent / "system-store");
+          ScopedContainerStoreRoot nonDirectoryRoots(ContainerStoreRoot::app(), nonDirectoryStoreRoot);
           suite.expect(
               ContainerStore::systemStore(tunnelDigest,
                                           tunnelPayload.size(),
                                           tunnelPayload,
-                                          &verificationFailure,
-                                          &nonDirectoryStoreRoot) == false,
+                                          &verificationFailure) == false,
               "system_container_store_rejects_nondirectory_parent");
           suite.expect(
               stringContains(verificationFailure, "failed to create system container store"),
@@ -11043,6 +11046,7 @@ int main(void)
 
     if (storeRoot.path.size() > 0)
     {
+      ScopedContainerStoreRoot appRoot(storeRoot.path);
       const uint64_t deploymentID = 987'654'321ULL;
       String firstPayload = prodigyDiscombobulatorBlobHeaderText();
       firstPayload.append("abcdefghijklmnopqrstuvwxyz0123456789"_ctv);
@@ -11050,8 +11054,7 @@ int main(void)
       uint64_t firstBytes = 0;
       String failure = {};
 
-      bool stored = ContainerStore::debugStoreAtRoot(
-          storeRoot.path,
+      bool stored = ContainerStore::store(
           deploymentID,
           firstPayload,
           &firstDigest,
@@ -11063,15 +11066,14 @@ int main(void)
       suite.expect(failure.size() == 0, "container_store_debug_store_initial_success_clears_failure");
       suite.expect(firstBytes == firstPayload.size(), "container_store_debug_store_reports_initial_size");
 
-      String storedPath = ContainerStore::debugPathForContainerImageAtRoot(storeRoot.path, deploymentID);
+      String storedPath = ContainerStore::pathForContainerImage(deploymentID);
       suite.expect(Filesystem::fileSize(storedPath) == firstPayload.size(), "container_store_debug_store_writes_initial_exact_size");
 
       String secondPayload = prodigyDiscombobulatorBlobHeaderText();
       secondPayload.append("tiny"_ctv);
       String secondDigest = {};
       uint64_t secondBytes = 0;
-      stored = ContainerStore::debugStoreAtRoot(
-          storeRoot.path,
+      stored = ContainerStore::store(
           deploymentID,
           secondPayload,
           &secondDigest,
@@ -11090,8 +11092,7 @@ int main(void)
 
       String verifyDigest = {};
       uint64_t verifyBytes = 0;
-      bool verified = ContainerStore::debugVerifyAtRoot(
-          storeRoot.path,
+      bool verified = ContainerStore::verify(
           deploymentID,
           secondDigest,
           secondPayload.size(),
@@ -11103,8 +11104,7 @@ int main(void)
       suite.expect(verifyDigest.equals(secondDigest), "container_store_debug_verify_reports_digest");
       suite.expect(verifyBytes == secondPayload.size(), "container_store_debug_verify_reports_size");
 
-      verified = ContainerStore::debugVerifyAtRoot(
-          storeRoot.path,
+      verified = ContainerStore::verify(
           deploymentID,
           secondDigest,
           secondPayload.size() + 1,
@@ -11116,9 +11116,10 @@ int main(void)
 
       String tunnelPayload = prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText();
       tunnelPayload.append("tunnel-provider-payload"_ctv);
-      stored = ContainerStore::debugStoreAtRoot(storeRoot.path, deploymentID + 1, tunnelPayload, nullptr, nullptr, nullptr, nullptr, &failure);
+      stored = ContainerStore::store(deploymentID + 1, tunnelPayload, nullptr, nullptr, nullptr, nullptr, &failure);
       suite.expect(stored == false, "container_store_rejects_tunnel_provider_blob_as_app");
       suite.expect(stringContains(failure, "app-container contract header"), "container_store_reports_tunnel_provider_app_contract_mismatch");
+      ContainerStore::destroy(deploymentID);
     }
   }
 

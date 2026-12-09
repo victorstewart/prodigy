@@ -6,6 +6,7 @@
 #include <networking/ring.h>
 #include <networking/time.h>
 #include <prodigy/brain/brain.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 
 #include <atomic>
 #include <chrono>
@@ -215,15 +216,9 @@ public:
 class ArtifactTestBrain final : public Brain {
 public:
   NoopBrainIaaS testIaaS = {};
-  String testStoreRoot = {};
   String testBundleStagePath = {};
   uint32_t persistCalls = 0;
   uint32_t transitionToNewBundleCalls = 0;
-
-  const String *containerArtifactStoreRoot() const override
-  {
-    return &testStoreRoot;
-  }
 
   String mothershipStagedBundlePath() const override
   {
@@ -286,7 +281,9 @@ static bool loadDiscombobulatorFixture(String& blob)
 static bool storeContains(const String& root, uint64_t deploymentID)
 {
   struct stat metadata = {};
-  String path = ContainerStore::pathForContainerImage(deploymentID, &root);
+  // Observe the test's own directory, not wherever the root points now.
+  String path = {};
+  path.snprintf<"{}/{itoa}.zst"_ctv>(root, deploymentID);
   return ::stat(path.c_str(), &metadata) == 0;
 }
 
@@ -303,9 +300,9 @@ static void testBlockedArtifactWorkerDoesNotBlockRingOrAdmitStaleRequest(TestSui
   suite.expect(store.root.size() > 0, "mothership_artifact_private_store_created");
   if (store.root.size() == 0) return;
 
+  ScopedContainerStoreRoot storeRoot(store.root);
   ArtifactTestRing ring = {};
   ArtifactTestBrain brain = {};
-  brain.testStoreRoot.assign(store.root);
   brain.weAreMaster = true;
   brain.noMasterYet = false;
   brain.ignited = true;
@@ -395,9 +392,9 @@ static void testAuthorityEpochChangeSuppressesPreparedArtifactAdmission(TestSuit
 
   ScopedArtifactStore store = {};
   if (store.root.size() == 0) return;
+  ScopedContainerStoreRoot storeRoot(store.root);
   ArtifactTestRing ring = {};
   ArtifactTestBrain brain = {};
-  brain.testStoreRoot.assign(store.root);
   brain.weAreMaster = true;
   brain.noMasterYet = false;
   brain.ignited = true;
@@ -451,9 +448,9 @@ static void testCurrentArtifactPublishesAfterDurableAdmissionAndReplies(TestSuit
 
   ScopedArtifactStore store = {};
   if (store.root.size() == 0) return;
+  ScopedContainerStoreRoot storeRoot(store.root);
   ArtifactTestRing ring = {};
   ArtifactTestBrain brain = {};
-  brain.testStoreRoot.assign(store.root);
   brain.weAreMaster = true;
   brain.noMasterYet = false;
   brain.ignited = true;
@@ -698,6 +695,7 @@ static void testLegacyAndAdmittedStaleUpdateArtifactFences(TestSuite& suite)
 
 int main()
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite = {};
   testBlockedArtifactWorkerDoesNotBlockRingOrAdmitStaleRequest(suite);
   testAuthorityEpochChangeSuppressesPreparedArtifactAdmission(suite);

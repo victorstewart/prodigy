@@ -1,4 +1,5 @@
 #include <prodigy/mothership/mothership.addmachines.progress.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
 
@@ -55,6 +56,7 @@ static MachineProvisioningProgress makeProvisioningProgress(const String& cloudI
 
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
 
   {

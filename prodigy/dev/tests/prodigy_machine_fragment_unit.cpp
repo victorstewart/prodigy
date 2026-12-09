@@ -1,4 +1,5 @@
 #include <prodigy/prodigy.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/brain/brain.h>
 
 #include <cstdio>
@@ -18,6 +19,7 @@ public:
 
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite = {};
   Machine machine = {};
   constexpr uint8_t used = 17;

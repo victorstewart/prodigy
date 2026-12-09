@@ -1,4 +1,5 @@
 #include <prodigy/prodigy.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
 
@@ -2779,6 +2780,7 @@ static void runMachineClaimResumeMutationFixture(TestSuite& suite)
 
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
 
   TestNeuron neuron = {};

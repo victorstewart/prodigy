@@ -3,12 +3,8 @@
 
 class AsyncTaskArtifactBrain final : public TestBrain {
 public:
-  String artifactRoot = {};
-
-  const String *containerArtifactStoreRoot() const override
-  {
-    return artifactRoot.empty() ? nullptr : &artifactRoot;
-  }
+  // This scenario's private app store, held for the brain's lifetime.
+  std::optional<ScopedContainerStoreRoot> artifactRoot;
 };
 
 static bool beginAsyncTaskAdmission(
@@ -55,7 +51,7 @@ static void testAsyncTaskAdmissionDurability(TestSuite& suite)
                    ScopedSocketPair& sockets, uint16_t applicationID, uint64_t& executionID) -> bool {
     (void)ring;
     if (!suite.require(store.valid(), "task_admission_private_artifact_store_created")) return false;
-    brain.artifactRoot.assign(store.path.c_str());
+    brain.artifactRoot.emplace(String(store.path.c_str()));
     brain.weAreMaster = true;
     brain.noMasterYet = false;
     // Exercise admission independently of scheduling: absent follower receipts

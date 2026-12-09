@@ -1,4 +1,5 @@
 #include <prodigy/prodigy.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/brain/brain.h>
 
 #include <cstdio>
@@ -373,6 +374,7 @@ static void testTopologyReceiptGatesAuthorityAck(Suite& suite)
 
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   Suite suite = {};
   testTopologyReceiptGatesAuthorityAck(suite);
   return suite.failed == 0 ? 0 : 1;

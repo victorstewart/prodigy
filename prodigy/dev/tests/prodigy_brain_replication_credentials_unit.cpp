@@ -10,6 +10,7 @@
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 #include <prodigy/dev/tests/acme_lineage_fixture.h>
 #include <prodigy/dev/tests/hot.retained.fixture.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 
 #include <algorithm>
 #include <atomic>
@@ -801,12 +802,6 @@ public:
 
   ClusterTopology authoritativeTopology = {};
   bool hasAuthoritativeTopology = false;
-  String testContainerArtifactStoreRoot = {};
-
-  const String *containerArtifactStoreRoot() const override
-  {
-    return testContainerArtifactStoreRoot.empty() ? nullptr : &testContainerArtifactStoreRoot;
-  }
 
   bool loadAuthoritativeClusterTopology(ClusterTopology& topology) const override
   {
@@ -1515,7 +1510,6 @@ public:
   Vector<Wormhole> lastRefreshedWormholesForTest = {};
   uint128_t lastSyncedContainerUUIDForTest = 0;
   uint128_t lastPoppedContainerUUIDForTest = 0;
-  String containerArtifactStoreRootForTest = {};
   uint32_t receivedContainerArtifactCompletionsForTest = 0;
   bool receivedContainerArtifactAdoptedForTest = false;
   bool receivedContainerArtifactSourceCurrentForTest = false;
@@ -1724,14 +1718,8 @@ public:
     controlTransportCredentials.self.clusterUUID = clusterUUID;
   }
 
-  String containerArtifactStoreRoot(void) const override
+  bool startContainerArtifactIOForTest(void)
   {
-    return containerArtifactStoreRootForTest.size() ? containerArtifactStoreRootForTest : Neuron::containerArtifactStoreRoot();
-  }
-
-  bool startContainerArtifactIOForTest(const String& storeRoot)
-  {
-    containerArtifactStoreRootForTest = storeRoot;
     artifactIO = ProdigyArtifactIO::startOwned();
     return artifactIO != nullptr;
   }
@@ -4342,8 +4330,6 @@ static void testSpinApplicationStagesFollowerBlobReplicationBehindMetadataEcho(T
   ContainerStore::destroy(deployment->plan.config.deploymentID());
   deployment->plan.config.containerBlobBytes = containerBlob.size();
   String containerBlobPath = ContainerStore::pathForContainerImage(deployment->plan.config.deploymentID());
-  suite.expect(Filesystem::createDirectoryAt(-1, "/containers"_ctv, 0755) >= 0 || errno == EEXIST, "spin_application_stage_blob_create_containers_root");
-  suite.expect(Filesystem::createDirectoryAt(-1, "/containers/store"_ctv, 0755) >= 0 || errno == EEXIST, "spin_application_stage_blob_create_store_root");
   suite.expect(
       Filesystem::openWriteAtClose(-1, containerBlobPath, containerBlob) == int(containerBlob.size()),
       "spin_application_stage_blob_store_fixture");
@@ -4475,7 +4461,7 @@ static void testMothershipSpinStageRetiredWhenArtifactWorkerStops(TestSuite& sui
   brain.noMasterYet = false;
   brain.nBrains = 1;
   brain.mothership = &mothership;
-  brain.testContainerArtifactStoreRoot.assign(store.path.c_str());
+  ScopedContainerStoreRoot storeRoot(String(store.path.c_str()));
   mothership.isFixedFile = true;
   mothership.fslot = 1;
   suite.expect(brain.activateMothershipConnection(&mothership), "spin_stage_retire_activates_mothership");
@@ -4515,15 +4501,14 @@ static void testMothershipSpinStageRetiredWhenArtifactWorkerStops(TestSuite& sui
 
 // Prepares a real stage the way an artifact worker does: mkstemp in the store
 // directory, then the verified prepare that a later publish would consume.
-static bool prepareArtifactStageForTest(const std::filesystem::path& store, uint64_t deploymentID,
-                                        const char *marker, ContainerStore::PreparedAppArtifact& prepared)
+static bool prepareArtifactStageForTest(uint64_t deploymentID, const char *marker,
+                                        ContainerStore::PreparedAppArtifact& prepared)
 {
   String blob = prodigyDiscombobulatorBlobHeaderText();
   blob.append("artifact-stage-retire-blob"_ctv);
   String digest = {}, failure = {};
   if (!prodigyComputeSHA256Hex(blob, digest, &failure)) return false;
-  const String root(store.c_str());
-  String stagePath = ContainerStore::pathForContainerImage(deploymentID, &root);
+  String stagePath = ContainerStore::pathForContainerImage(deploymentID);
   stagePath.append(reinterpret_cast<const uint8_t *>(marker), std::strlen(marker));
   stagePath.append("XXXXXX"_ctv);
   stagePath.addNullTerminator();
@@ -4531,7 +4516,7 @@ static bool prepareArtifactStageForTest(const std::filesystem::path& store, uint
   if (fd < 0) return false;
   ::close(fd);
   stagePath = stagePath.substr(0, std::strlen(stagePath.c_str()), Copy::yes);
-  return ContainerStore::prepareAppArtifactAtPath(prepared, deploymentID, stagePath, blob, digest, blob.size(), &failure, &root);
+  return ContainerStore::prepareAppArtifactAtPath(prepared, deploymentID, stagePath, blob, digest, blob.size(), &failure);
 }
 
 // Teardown removes the stage of every live Hot retained stage and peer
@@ -4541,13 +4526,13 @@ static void testOwnedArtifactStagesRetiredOnTeardown(TestSuite& suite)
   ScopedTempDir store = {};
   if (suite.require(store.valid(), "owned_stage_retire_store_created") == false) return;
   StreamingTestBrain brain = {};
-  brain.testContainerArtifactStoreRoot.assign(store.path.c_str());
+  ScopedContainerStoreRoot storeRoot(String(store.path.c_str()));
   auto hot = std::make_shared<Brain::PendingHotRetainedArtifactStage>();
   hot->expected.successorDeploymentID = (uint64_t(62'034) << 48) | 1;
   auto peer = std::make_shared<Brain::PeerArtifactStore>();
   seedDeployRequestPlan(peer->plan, 62'035);
-  suite.require(prepareArtifactStageForTest(store.path, hot->expected.successorDeploymentID, ".hot-retained.", hot->prepared) &&
-                    prepareArtifactStageForTest(store.path, peer->plan.config.deploymentID(), ".incoming.", peer->prepared),
+  suite.require(prepareArtifactStageForTest(hot->expected.successorDeploymentID, ".hot-retained.", hot->prepared) &&
+                    prepareArtifactStageForTest(peer->plan.config.deploymentID(), ".incoming.", peer->prepared),
                 "owned_stage_retire_prepares_stages");
   brain.pendingHotRetainedArtifactStages.insert_or_assign(uint128_t(0x62034), hot);
   brain.livePeerArtifactStores.insert_or_assign(peer.get(), peer);
@@ -4566,7 +4551,7 @@ static void testPeerArtifactStageRetiredWhenArtifactWorkerStops(TestSuite& suite
   ScopedTempDir store = {};
   if (suite.require(store.valid(), "peer_stage_retire_store_created") == false) return;
   StreamingTestBrain brain = {};
-  brain.testContainerArtifactStoreRoot.assign(store.path.c_str());
+  ScopedContainerStoreRoot storeRoot(String(store.path.c_str()));
   BrainView peer = {};
   peer.uuid = 0x62036;
   peer.connected = true;
@@ -4601,7 +4586,7 @@ static void testArtifactStageSweepRemovesOnlyOrphans(TestSuite& suite)
   ScopedTempDir store = {};
   if (suite.require(store.valid(), "artifact_stage_sweep_store_created") == false) return;
   StreamingTestBrain brain = {};
-  brain.testContainerArtifactStoreRoot.assign(store.path.c_str());
+  ScopedContainerStoreRoot storeRoot(String(store.path.c_str()));
   auto touch = [&](const char *name) {
     Filesystem::openWriteAtClose(-1, String((store.path / name).c_str()), "stage"_ctv);
   };
@@ -4646,6 +4631,122 @@ static void testArtifactStageSweepRemovesOnlyOrphans(TestSuite& suite)
   brain.pendingMothershipSpinArtifacts.clear();
   brain.livePeerArtifactStores.clear();
   brain.pendingHotRetainedArtifactStages.clear();
+}
+
+static bool waitForStoreEntry(const std::filesystem::path& directory, const char *marker)
+{
+  for (uint32_t attempt = 0; attempt < 5'000; ++attempt)
+  {
+    for (const std::string& name : directoryEntryNames(directory))
+      if (name.find(marker) != std::string::npos) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return false;
+}
+
+static bool pathIsWithin(const String& path, const std::filesystem::path& directory)
+{
+  const std::string text(reinterpret_cast<const char *>(path.data()), path.size());
+  const std::string prefix = directory.string() + "/";
+  return text.rfind(prefix, 0) == 0;
+}
+
+// Every store path follows the process-wide root: a Mothership spin stage, a
+// peer's incoming stage, a Hot retained stage, the extraction lock, and the
+// receive scratch all land in the directory the root names.
+static void testContainerStoreRootIsHonoured(TestSuite& suite)
+{
+  ScopedTempDir scratch = {};
+  if (suite.require(scratch.valid(), "store_root_private_directory_created") == false) return;
+  const std::filesystem::path app = scratch.path / "app";
+  const std::filesystem::path system = scratch.path / "system";
+  std::error_code createError = {};
+  std::filesystem::create_directories(app, createError);
+  if (suite.require(!createError, "store_root_private_app_store_created") == false) return;
+  ScopedContainerStoreRoot roots(String(app.c_str()), String(system.c_str()));
+
+  suite.expect(pathIsWithin(ContainerStore::pathForContainerImage(62'040), app), "store_root_app_artifact_path_follows_root");
+  suite.expect(pathIsWithin(ContainerStore::systemPathForArtifact(String(std::string(64, 'a').c_str())), system),
+               "store_root_system_artifact_path_follows_root");
+
+  // Spin: a Mothership spinApplication stages its artifact in the root.
+  {
+    ScopedAsyncMothershipRing scopedRing = {};
+    StreamingTestBrain brain = {};
+    NoopBrainIaaS iaas = {};
+    Mothership mothership = {};
+    brain.iaas = &iaas;
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.nBrains = 1;
+    brain.mothership = &mothership;
+    mothership.isFixedFile = true;
+    mothership.fslot = 1;
+    suite.expect(brain.activateMothershipConnection(&mothership), "store_root_spin_activates_mothership");
+    DeploymentPlan plan = {};
+    seedDeployRequestPlan(plan, 62'041);
+    String reserveFailure = {};
+    suite.require(brain.reserveApplicationIDMapping("StoreRootSpin"_ctv, plan.config.applicationID, &reserveFailure),
+                  "store_root_spin_reserves_application");
+    String serializedPlan = {};
+    BitseryEngine::serialize(serializedPlan, plan);
+    String containerBlob = prodigyDiscombobulatorBlobHeaderText();
+    containerBlob.append("store-root-spin-blob"_ctv);
+    String requestBuffer = {};
+    brain.mothershipHandler(&mothership, buildMothershipMessage(
+        requestBuffer, MothershipTopic::spinApplication, uint16_t(plan.config.applicationID), serializedPlan, containerBlob));
+    suite.expect(waitForStoreEntry(app, ".mothership-spin."), "store_root_spin_stage_lands_in_root");
+    suite.expect(quiesceArtifactIOForTest(brain.artifactIO.get()) && brain.quiesceArtifactIOForBundleExec(),
+                 "store_root_spin_quiesces_artifact_worker");
+    brain.pendingMothershipSpinArtifacts.clear();
+    brain.artifactIO.reset();
+  }
+
+  // Incoming: a peer's replicated artifact stages in the root.
+  {
+    ScopedAsyncMothershipRing scopedRing = {};
+    StreamingTestBrain brain = {};
+    BrainView peer = {};
+    peer.uuid = 0x62042;
+    peer.connected = true;
+    DeploymentPlan plan = {};
+    seedDeployRequestPlan(plan, 62'042);
+    String blob = prodigyDiscombobulatorBlobHeaderText();
+    blob.append("store-root-incoming-blob"_ctv);
+    String failure = {};
+    suite.require(prodigyComputeSHA256Hex(blob, plan.config.containerBlobSHA256, &failure), "store_root_incoming_digest");
+    plan.config.containerBlobBytes = blob.size();
+    suite.require(brain.queuePeerArtifactStore(&peer, plan, blob) == ProdigyArtifactIO::Admission::admitted,
+                  "store_root_incoming_admits_store");
+    suite.expect(waitForStoreEntry(app, ".incoming."), "store_root_incoming_stage_lands_in_root");
+    suite.expect(quiesceArtifactIOForTest(brain.artifactIO.get()) && brain.quiesceArtifactIOForBundleExec(),
+                 "store_root_incoming_quiesces_artifact_worker");
+    brain.artifactIO.reset();
+  }
+
+  // Hot retained: the stage the worker prepares, and the startup sweep that
+  // removes an orphaned one, both use the root.
+  {
+    StreamingTestBrain brain = {};
+    auto hot = std::make_shared<Brain::PendingHotRetainedArtifactStage>();
+    hot->expected.successorDeploymentID = (uint64_t(62'043) << 48) | 1;
+    suite.expect(prepareArtifactStageForTest(hot->expected.successorDeploymentID, ".hot-retained.", hot->prepared) &&
+                     pathIsWithin(hot->prepared.stagePath, app),
+                 "store_root_hot_retained_stage_lands_in_root");
+    ContainerStore::discardPreparedAppArtifact(hot->prepared);
+    Filesystem::openWriteAtClose(-1, String((app / "62043.zst.hot-retained.AbC123").c_str()), "stage"_ctv);
+    suite.expect(brain.sweepOrphanedArtifactStages() == 1 && directoryEntryNames(app).empty(),
+                 "store_root_sweep_removes_orphaned_hot_retained_stage_in_root");
+  }
+
+  // Extraction lock and receive scratch.
+  const String lockPath = ContainerManager::debugContainerExtractionLockPath("62044"_ctv);
+  suite.expect(lockPath == String((app / ".extract.62044.lock").c_str()), "store_root_extract_lock_lands_in_root");
+  String scratchPath = {};
+  String scratchFailure = {};
+  suite.expect(ContainerManager::debugCreateUniqueContainerReceiveScratch(scratchPath, &scratchFailure) &&
+                   pathIsWithin(scratchPath, app) && std::filesystem::is_directory(std::filesystem::path(scratchPath.c_str())),
+               "store_root_receive_scratch_lands_in_root");
 }
 
 static uint32_t countTopicFrames(String& buffer, BrainTopic topic);
@@ -5835,10 +5936,6 @@ static void testReplicatedArtifactCapacityReconcilesWithoutPrematureAck(TestSuit
   seedDeployRequestPlan(plan, 62'022);
   String blob = prodigyDiscombobulatorBlobHeaderText();
   blob.append("replicated-capacity-artifact"_ctv);
-  suite.require(Filesystem::createDirectoryAt(-1, "/containers"_ctv, 0755) >= 0 || errno == EEXIST,
-                "replicated_artifact_capacity_creates_container_root");
-  suite.require(Filesystem::createDirectoryAt(-1, "/containers/store"_ctv, 0755) >= 0 || errno == EEXIST,
-                "replicated_artifact_capacity_creates_artifact_store");
   suite.require(prodigyComputeSHA256Hex(blob, plan.config.containerBlobSHA256),
                 "replicated_artifact_capacity_hashes_fixture");
   plan.config.containerBlobBytes = blob.size();
@@ -6066,10 +6163,6 @@ static void testReplicatedArtifactInflightMasterConflictSuppressesApplyAndAck(Te
   seedDeployRequestPlan(plan, 62'030);
   String blob = prodigyDiscombobulatorBlobHeaderText();
   blob.append("replicated-conflicting-master-artifact"_ctv);
-  suite.require(Filesystem::createDirectoryAt(-1, "/containers"_ctv, 0755) >= 0 || errno == EEXIST,
-                "replicated_artifact_conflict_creates_container_root");
-  suite.require(Filesystem::createDirectoryAt(-1, "/containers/store"_ctv, 0755) >= 0 || errno == EEXIST,
-                "replicated_artifact_conflict_creates_artifact_store");
   suite.require(prodigyComputeSHA256Hex(blob, plan.config.containerBlobSHA256),
                 "replicated_artifact_conflict_hashes_fixture");
   plan.config.containerBlobBytes = blob.size();
@@ -6183,10 +6276,6 @@ static void testStoreBackedArtifactReadDefersWithoutClosingPeer(TestSuite& suite
   // The store reader accepts only a serialized plan for this exact deployment.
   const DeploymentPlan deploymentPlan = makeDeploymentPlan(62'023, 1);
   const uint64_t deploymentID = deploymentPlan.config.deploymentID();
-  suite.require(Filesystem::createDirectoryAt(-1, "/containers"_ctv, 0755) >= 0 || errno == EEXIST,
-                "store_backed_artifact_read_creates_container_root");
-  suite.require(Filesystem::createDirectoryAt(-1, "/containers/store"_ctv, 0755) >= 0 || errno == EEXIST,
-                "store_backed_artifact_read_creates_artifact_store");
   String blob = prodigyDiscombobulatorBlobHeaderText();
   blob.append("store-backed-artifact-read-reservation"_ctv);
   suite.require(ContainerStore::store(deploymentID, blob),
@@ -8722,11 +8811,12 @@ static void testMothershipTunnelProviderReconcileBackfillsDesiredStateAndArtifac
     std::filesystem::path rootPath = freshSystemStore.path / "fresh" / "nested" / "system-store";
     String freshStoreRoot = {};
     freshStoreRoot.assign(rootPath.c_str());
+    ScopedContainerStoreRoot freshRoots(ContainerStoreRoot::app(), freshStoreRoot);
     String freshStoreFailure = {};
-    suite.expect(ContainerStore::systemStore(artifactSha256, blob.size(), blob, &freshStoreFailure, &freshStoreRoot),
+    suite.expect(ContainerStore::systemStore(artifactSha256, blob.size(), blob, &freshStoreFailure),
                  "mothership_tunnel_provider_reconcile_stores_real_fixture_in_fresh_nested_store");
     String freshLoadedBlob = {};
-    suite.expect(ContainerStore::systemLoadVerified(artifactSha256, blob.size(), freshLoadedBlob, &freshStoreFailure, &freshStoreRoot) &&
+    suite.expect(ContainerStore::systemLoadVerified(artifactSha256, blob.size(), freshLoadedBlob, &freshStoreFailure) &&
                      freshLoadedBlob.equal(blob),
                  "mothership_tunnel_provider_reconcile_loads_real_fixture_from_fresh_nested_store");
   }
@@ -28750,15 +28840,14 @@ static void testNeuronHandlerStoresRequestedContainerBlob(TestSuite& suite)
                 "neuron_request_container_blob_requires_brain_control_socket");
   if (!fixtureLoaded || !store.valid() || brainSockets.left < 0) return;
 
-  String storeRoot = {};
-  storeRoot.assign(store.root);
+  ScopedContainerStoreRoot storeRoot(store.root);
   neuron.seedBrainStreamForTest(true);
   neuron.brainStreamForTest()->fslot = brainSockets.adoptLeftIntoFixedFileSlot();
   neuron.brainStreamForTest()->pendingSend = true; // Keep callback-produced frames in the fixture outbox.
   suite.require(neuron.brainStreamForTest()->fslot >= 0,
                 "neuron_request_container_blob_adopts_brain_control_socket");
   if (neuron.brainStreamForTest()->fslot < 0) return;
-  suite.require(neuron.startContainerArtifactIOForTest(storeRoot),
+  suite.require(neuron.startContainerArtifactIOForTest(),
                 "neuron_request_container_blob_starts_artifact_worker");
   if (neuron.containerArtifactIOForTest() == nullptr) return;
 
@@ -28774,7 +28863,7 @@ static void testNeuronHandlerStoresRequestedContainerBlob(TestSuite& suite)
   neuron.resetContainerArtifactIOForTest();
 
   String storedBlob = {};
-  Filesystem::openReadAtClose(-1, ContainerStore::pathForContainerImage(deploymentID, &storeRoot), storedBlob);
+  Filesystem::openReadAtClose(-1, ContainerStore::pathForContainerImage(deploymentID), storedBlob);
   suite.expect(storedBlob.equals(containerBlob), "neuron_request_container_blob_stores_real_artifact");
 
   String missingBuffer = {};
@@ -28795,22 +28884,23 @@ static void testContainerStoreEvictsExternallyRemovedCachedImage(TestSuite& suit
     return;
   }
 
-  String storeRoot = {};
-  storeRoot.assign(scratchPath);
+  {
+  ScopedContainerStoreRoot storeRoot(String(scratchPath));
   const uint64_t deploymentID = 0x6201200000000101ull;
-  String imagePath = ContainerStore::debugPathForContainerImageAtRoot(storeRoot, deploymentID);
+  String imagePath = ContainerStore::pathForContainerImage(deploymentID);
   String containerBlob = prodigyDiscombobulatorBlobHeaderText();
   containerBlob.append("stale-cache-container-blob"_ctv);
   String storeFailure = {};
 
   suite.expect(
-      ContainerStore::debugStoreAtRoot(storeRoot, deploymentID, containerBlob, nullptr, nullptr, nullptr, nullptr, &storeFailure),
+      ContainerStore::store(deploymentID, containerBlob, nullptr, nullptr, nullptr, nullptr, &storeFailure),
       "container_store_stale_cache_store_fixture");
-  suite.expect(ContainerStore::debugContainsAtRoot(storeRoot, deploymentID), "container_store_stale_cache_seed");
+  suite.expect(ContainerStore::contains(deploymentID), "container_store_stale_cache_seed");
   suite.expect(ContainerStore::debugCacheContains(deploymentID), "container_store_stale_cache_seeded_in_memory");
   suite.expect(::unlink(imagePath.c_str()) == 0, "container_store_stale_cache_external_remove");
-  suite.expect(ContainerStore::debugContainsAtRoot(storeRoot, deploymentID) == false, "container_store_stale_cache_rechecks_readability");
+  suite.expect(ContainerStore::contains(deploymentID) == false, "container_store_stale_cache_rechecks_readability");
   suite.expect(ContainerStore::debugCacheContains(deploymentID) == false, "container_store_stale_cache_evicts_id");
+  }
 
   (void)::rmdir(scratchPath);
 }
@@ -28833,8 +28923,6 @@ static void testNeuronSpinContainerRejectReportsFailure(TestSuite& suite)
   ContainerStore::destroy(deploymentID);
 
   String imagePath = ContainerStore::pathForContainerImage(deploymentID);
-  suite.expect(Filesystem::createDirectoryAt(-1, "/containers"_ctv, 0755) >= 0 || errno == EEXIST, "spin_container_reject_create_containers_root");
-  suite.expect(Filesystem::createDirectoryAt(-1, "/containers/store"_ctv, 0755) >= 0 || errno == EEXIST, "spin_container_reject_create_store_root");
   suite.expect(Filesystem::openWriteAtClose(-1, imagePath, "bad"_ctv) == 3, "spin_container_reject_fixture_blob");
 
   NeuronContainerBootstrap bootstrap = {};
@@ -47710,7 +47798,7 @@ static void runNeuronWormholeChecksIfIsolated(TestSuite& suite)
 
 int main(void)
 {
-  if (isolateReplicationUnitHostPaths() == false)
+  if (ContainerStoreTestRoot::install() == false || isolateReplicationUnitHostPaths() == false)
   {
     return EXIT_FAILURE;
   }
@@ -48152,6 +48240,12 @@ int main(void)
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-task") == 0)
   {
     runAsyncTaskTests(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "container-store-root") == 0)
+  {
+    testContainerStoreRootIsHonoured(suite);
+    dprintf(STDERR_FILENO, "container-store-root passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "launch-failure") == 0)
@@ -48920,6 +49014,7 @@ int main(void)
   testArtifactStageSweepRemovesOnlyOrphans(suite);
   testOwnedArtifactStagesRetiredOnTeardown(suite);
   testPeerArtifactStageRetiredWhenArtifactWorkerStops(suite);
+  testContainerStoreRootIsHonoured(suite);
   testInitialDeploymentWaitsForDurableAuthoritativePeerReplication(suite);
   testRecoveredIndexedSuccessorWaitsForDurableReplication(suite);
   testRestoredDeploymentChainOrderingAndLateAcknowledgements(suite);

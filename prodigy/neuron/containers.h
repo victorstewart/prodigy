@@ -5759,11 +5759,14 @@ public:
         failureReport);
   }
 
-  static bool debugCreateUniqueContainerReceiveScratch(
-      const String& storePath, String& receiveScratchPath,
-      String *failureReport = nullptr)
+  static bool debugCreateUniqueContainerReceiveScratch(String& receiveScratchPath, String *failureReport = nullptr)
   {
-    return createUniqueContainerReceiveScratch(storePath, receiveScratchPath, failureReport);
+    return createUniqueContainerReceiveScratch(receiveScratchPath, failureReport);
+  }
+
+  static String debugContainerExtractionLockPath(const String& artifactKey)
+  {
+    return containerExtractionLockPath(artifactKey);
   }
 
   static bool debugVerifyCompressedContainerBlob(
@@ -7905,20 +7908,25 @@ private:
     (void)eraseDirectoryTree(scratchPath);
   }
 
-  static bool createUniqueContainerReceiveScratch(
-      const String& storePath, String& receiveScratchPath,
-      String *failureReport = nullptr)
+  // Artifact extraction serializes per artifact on a lock file in the app
+  // store.
+  static String containerExtractionLockPath(const String& artifactKey)
+  {
+    String name = {};
+    name.assign(".extract."_ctv);
+    name.append(artifactKey);
+    name.append(".lock"_ctv);
+    return ContainerStoreRoot::appEntry(name);
+  }
+
+  static bool createUniqueContainerReceiveScratch(String& receiveScratchPath, String *failureReport = nullptr)
   {
     receiveScratchPath.clear();
 
+    const String scratchPattern = ContainerStoreRoot::appEntry(".receive.XXXXXX"_ctv);
     std::string scratchTemplate(
-        reinterpret_cast<const char *>(storePath.data()),
-        storePath.size());
-    if (scratchTemplate.empty() == false && scratchTemplate.back() != '/')
-    {
-      scratchTemplate.push_back('/');
-    }
-    scratchTemplate.append(".receive.XXXXXX");
+        reinterpret_cast<const char *>(scratchPattern.data()),
+        scratchPattern.size());
 
     char *created = ::mkdtemp(scratchTemplate.data());
     if (created == nullptr)
@@ -12865,10 +12873,7 @@ public:
       artifactKey.assignItoa(plan.config.deploymentID());
     }
 
-    String extractionLockPath;
-    extractionLockPath.assign("/containers/store/.extract."_ctv);
-    extractionLockPath.append(artifactKey);
-    extractionLockPath.append(".lock"_ctv);
+    String extractionLockPath = containerExtractionLockPath(artifactKey);
     extractionLock.fd = open(extractionLockPath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
     if (extractionLock.fd < 0)
     {
@@ -12897,7 +12902,7 @@ public:
     }
 
     String receiveScratchPath = {};
-    if (!createUniqueContainerReceiveScratch("/containers/store"_ctv, receiveScratchPath, failure))
+    if (!createUniqueContainerReceiveScratch(receiveScratchPath, failure))
     {
       basics_log("createContainer failed to create unique receive scratch artifact=%s container=%s errno=%d(%s)\n",
                  artifactKey.c_str(),

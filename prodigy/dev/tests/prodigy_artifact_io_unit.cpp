@@ -6,6 +6,7 @@
 #include <networking/time.h>
 #include <prodigy/artifact.io.h>
 #include <prodigy/containerstore.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 
 #include <atomic>
 #include <algorithm>
@@ -42,7 +43,8 @@ public:
     char pattern[] = ".run/prodigy-artifact-io-XXXXXX";
     char *created = ::mkdtemp(pattern);
     if (created == nullptr) return false;
-    path.assign(created);
+    // Absolute, so stages built from this path share the store root's parent.
+    path.assign(std::filesystem::absolute(created).c_str());
     return true;
   }
 
@@ -123,12 +125,14 @@ public:
 
 int main()
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   ArtifactIOSuite suite;
   suite.expect(ProdigyArtifactIO::startOwned() == nullptr, "artifact_io_requires_an_initialized_ring");
   TemporaryArtifactDirectory storeRoot = {};
   suite.expect(storeRoot.create(), "artifact_io_temp_store_created");
   if (storeRoot.path.size() > 0)
   {
+    ScopedContainerStoreRoot roots(storeRoot.path, storeRoot.path);
     constexpr uint64_t deploymentID = 0xA71F0ULL;
     String stagePath = storeRoot.path;
     stagePath.append("/.artifact-io-malformed.stage"_ctv);
@@ -138,7 +142,7 @@ int main()
     String failure = {};
     (void)prodigyComputeSHA256Hex(malformed, digest, &failure);
     suite.expect(ContainerStore::prepareAppArtifactAtPath(
-                     prepared, deploymentID, stagePath, malformed, digest, malformed.size(), &failure, &storeRoot.path) == false,
+                     prepared, deploymentID, stagePath, malformed, digest, malformed.size(), &failure) == false,
                  "artifact_io_rejects_malformed_artifact_before_temporary_staging");
     suite.expect(prepared.prepared == false, "artifact_io_rejection_has_no_prepared_metadata");
 
@@ -152,7 +156,7 @@ int main()
     String headerOnlyStage = storeRoot.path;
     headerOnlyStage.append("/.artifact-io-header-only.stage"_ctv);
     suite.expect(ContainerStore::prepareAppArtifactAtPath(headerOnlyPrepared, deploymentID, headerOnlyStage, headerOnly,
-                                                          headerOnlyDigest, headerOnly.size(), &headerOnlyFailure, &storeRoot.path) == false &&
+                                                          headerOnlyDigest, headerOnly.size(), &headerOnlyFailure) == false &&
                      headerOnlyFailure == "app container artifact payload required"_ctv &&
                      headerOnlyPrepared.prepared == false,
                  "artifact_io_rejects_header_only_app_artifact");
@@ -167,23 +171,20 @@ int main()
                      tunnelProviderBlob,
                      tunnelProviderDigest,
                      tunnelProviderBytes,
-                     &failure,
-                     &storeRoot.path) &&
+                     &failure) &&
                      ContainerStore::systemVerify(
                          SystemContainerKind::mothershipTunnelProvider,
                          tunnelProviderDigest,
                          tunnelProviderBytes,
                          nullptr,
                          nullptr,
-                         &failure,
-                         &storeRoot.path) &&
+                         &failure) &&
                      ContainerStore::systemLoadVerified(
                          SystemContainerKind::mothershipTunnelProvider,
                          tunnelProviderDigest,
                          tunnelProviderBytes,
                          loadedTunnelProviderBlob,
-                         &failure,
-                         &storeRoot.path) &&
+                         &failure) &&
                      loadedTunnelProviderBlob.equals(tunnelProviderBlob),
                  "artifact_io_stores_and_verifies_mothership_tunnel_provider_contract");
 
@@ -197,8 +198,7 @@ int main()
                      appHeaderAsSystemBlob,
                      appHeaderAsSystemDigest,
                      appHeaderAsSystemBytes,
-                     &failure,
-                     &storeRoot.path) == false,
+                     &failure) == false,
                  "artifact_io_rejects_app_contract_as_mothership_control_tunnel_artifact");
 
     // Positive storage proof requires the packaged Discombobulator artifact,
@@ -232,12 +232,12 @@ int main()
         String duplicateStage = storeRoot.path;
         duplicateStage.append("/.artifact-io-duplicate.stage"_ctv);
         ContainerStore::PreparedAppArtifact first = {};
-        suite.expect(ContainerStore::prepareAppArtifactAtPath(first, publishDeploymentID, firstStage, blob, artifactDigest, blob.size(), &fixtureFailure, &storeRoot.path) &&
+        suite.expect(ContainerStore::prepareAppArtifactAtPath(first, publishDeploymentID, firstStage, blob, artifactDigest, blob.size(), &fixtureFailure) &&
                          ContainerStore::publishPreparedAppArtifact(first, &fixtureFailure) &&
                          first.reusedExisting == false && ContainerStore::adoptPreparedAppArtifact(first),
                      "artifact_io_publishes_real_fixture_from_temporary_stage");
         ContainerStore::PreparedAppArtifact duplicate = {};
-        suite.expect(ContainerStore::prepareAppArtifactAtPath(duplicate, publishDeploymentID, duplicateStage, blob, artifactDigest, blob.size(), &fixtureFailure, &storeRoot.path) &&
+        suite.expect(ContainerStore::prepareAppArtifactAtPath(duplicate, publishDeploymentID, duplicateStage, blob, artifactDigest, blob.size(), &fixtureFailure) &&
                          ContainerStore::publishPreparedAppArtifact(duplicate, &fixtureFailure) && duplicate.reusedExisting &&
                          ContainerStore::adoptPreparedAppArtifact(duplicate),
                      "artifact_io_exact_duplicate_reuses_existing_temporary_inode");

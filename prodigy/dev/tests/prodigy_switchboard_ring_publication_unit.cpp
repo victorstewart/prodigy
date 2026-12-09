@@ -6,6 +6,7 @@
 #include <networking/ring.h>
 
 #include <prodigy/artifact.io.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/neuron/neuron.h>
 
 #include <atomic>
@@ -2928,6 +2929,7 @@ static void runInheritedRuntimeAdoptionKeepsRowsUntilAccounted(TestSuite& suite)
 
 int main()
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite = {};
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "tcp-inventory-replay-owner") == 0)
   {

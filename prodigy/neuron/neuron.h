@@ -6820,7 +6820,6 @@ public:
     uint128_t peerUUID = 0;
     uint64_t deploymentID = 0;
     String blob = {};
-    String storeRoot = {};
     String stagePath = {};
     String failure = {};
     ContainerStore::PreparedAppArtifact prepared = {};
@@ -6872,13 +6871,12 @@ public:
     operation->peerUUID = stream->tlsPeerUUID;
     operation->deploymentID = deploymentID;
     operation->blob = std::move(blob);
-    operation->storeRoot = containerArtifactStoreRoot();
 
     const uint64_t bytes = operation->blob.size();
     return artifactIO->submit(
         bytes,
         [operation] {
-          operation->stagePath = ContainerStore::pathForContainerImage(operation->deploymentID, &operation->storeRoot);
+          operation->stagePath = ContainerStore::pathForContainerImage(operation->deploymentID);
           operation->stagePath.append(".neuron-incoming.XXXXXX"_ctv);
           operation->stagePath.addNullTerminator();
           const int stageFD = ::mkstemp(reinterpret_cast<char *>(operation->stagePath.data()));
@@ -6896,8 +6894,7 @@ public:
                                                        operation->blob,
                                                        digest,
                                                        operation->blob.size(),
-                                                       &operation->failure,
-                                                       &operation->storeRoot) == false)
+                                                       &operation->failure) == false)
           {
             (void)::unlink(operation->stagePath.c_str());
             return;
@@ -8159,13 +8156,6 @@ public:
         bootstrap.bootstrap.metricPolicy, {}, std::move(bootstrap.handoff));
   }
 
-  // Production keeps received application artifacts in the canonical store.
-  // Tests override only the root to exercise the identical prepared lifecycle.
-  virtual String containerArtifactStoreRoot(void) const
-  {
-    return "/containers/store"_ctv;
-  }
-
   // The production path is Container-owned; tests use this narrow Neuron
   // boundary to hold and settle a recovery completion without netns/BPF I/O.
   virtual ProdigyHostTask<bool> restoreStateUploadNetworkAsync(
@@ -8793,7 +8783,7 @@ public:
     if (request.action == Action::artifactReady) {
       request.response = true;
       request.ready = ContainerStore::containsAppArtifactBytes(
-          handoff.successorDeploymentID, handoff.successorArtifactBytes, nullptr,
+          handoff.successorDeploymentID, handoff.successorArtifactBytes,
           &handoff.successorArtifactSHA256);
       if (!request.ready)
         request.failure.assign("Hot successor artifact is not present in the exact local cache"_ctv);

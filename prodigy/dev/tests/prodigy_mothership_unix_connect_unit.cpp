@@ -28,6 +28,7 @@
 #undef main
 #include <prodigy/mothership/mothership.tunnel.gateway.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 
 class TestSuite {
 public:
@@ -963,6 +964,7 @@ static bool spawnTunnelProvider(const String& binaryPath, ScopedProcess& process
 
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
   Mothership mothership = {};
 
@@ -1067,6 +1069,7 @@ int main(void)
     suite.expect(systemStoreRoot.create("prodigy-system-store"), "tunnel_provider_artifact_store_created");
     if (workspace.path.size() > 0 && systemStoreRoot.path.size() > 0)
     {
+      ScopedContainerStoreRoot systemRoots(ContainerStoreRoot::app(), systemStoreRoot.path);
       String tunnelBlob = {};
       tunnelBlob.assign(prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText());
       tunnelBlob.append("tunnel-provider-payload"_ctv);
@@ -1076,11 +1079,11 @@ int main(void)
 
       MothershipTunnelProviderSpec spec = {};
       String failure = {};
-      bool prepared = mothership.unitTestPrepareTunnelProviderArtifact(spec, tunnelBlobPathText, systemStoreRoot.path, &failure);
+      bool prepared = mothership.unitTestPrepareTunnelProviderArtifact(spec, tunnelBlobPathText, &failure);
       suite.expect(prepared, "tunnel_provider_artifact_preflight_accepts_valid_blob");
       suite.expect(failure.size() == 0, "tunnel_provider_artifact_preflight_valid_no_failure");
       suite.expect(spec.artifactBytes == tunnelBlob.size(), "tunnel_provider_artifact_preflight_sets_size");
-      suite.expect(ContainerStore::systemVerify(spec.artifactSha256, spec.artifactBytes, nullptr, nullptr, &failure, &systemStoreRoot.path), "tunnel_provider_artifact_preflight_stores_blob");
+      suite.expect(ContainerStore::systemVerify(spec.artifactSha256, spec.artifactBytes, nullptr, nullptr, &failure), "tunnel_provider_artifact_preflight_stores_blob");
       MothershipTunnelGatewayAuth gatewayAuth = {};
       suite.expect(mothership.unitTestPrepareTunnelProviderGatewayAuth(spec, gatewayAuth, &failure), "tunnel_provider_gateway_auth_preflight_generates");
       suite.expect(spec.clientAuth.configured(), "tunnel_provider_gateway_auth_preflight_sets_client_auth");
@@ -1095,7 +1098,7 @@ int main(void)
       String appBlobPathText = stringFromFilesystemPath(appBlobPath);
       suite.expect(writeFileFixture(appBlobPath, appBlob), "tunnel_provider_artifact_app_fixture_written");
       MothershipTunnelProviderSpec appSpec = {};
-      suite.expect(mothership.unitTestPrepareTunnelProviderArtifact(appSpec, appBlobPathText, systemStoreRoot.path, &failure) == false, "tunnel_provider_artifact_preflight_rejects_app_blob");
+      suite.expect(mothership.unitTestPrepareTunnelProviderArtifact(appSpec, appBlobPathText, &failure) == false, "tunnel_provider_artifact_preflight_rejects_app_blob");
     }
   }
 #endif

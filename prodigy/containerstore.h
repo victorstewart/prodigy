@@ -2,6 +2,7 @@
 
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/container.contract.h>
+#include <prodigy/container.store.root.h>
 #include <prodigy/directory.tree.h>
 
 #include <cerrno>
@@ -356,9 +357,10 @@ private:
     return true;
   }
 
-  static bool storeSystemBlobWithKey(SystemContainerKind kind, const String& sha256, uint64_t bytes, const String& blob, String *failureReport, const String *storeRoot)
+  static bool storeSystemBlobWithKey(SystemContainerKind kind, const String& sha256, uint64_t bytes, const String& blob, String *failureReport)
   {
-    String root = storeRoot ? *storeRoot : String("/containers/system-store"_ctv);
+    String root = {};
+    root.assign(ContainerStoreRoot::system());
     std::error_code createError = {};
     std::filesystem::create_directories(std::filesystem::path(root.c_str()), createError);
     if (createError)
@@ -567,15 +569,14 @@ public:
       const String& containerBlob,
       const String& expectedDigest,
       uint64_t expectedBytes,
-      String *failureReport = nullptr,
-      const String *storeRoot = nullptr)
+      String *failureReport = nullptr)
   {
     prepared = {};
     String mutableStagePath = {};
     mutableStagePath.assign(stagePath);
     String stageParent = {};
     String finalParent = {};
-    String finalPath = storeRoot ? pathForContainerImageWithinRoot(*storeRoot, deploymentID) : pathForContainerImage(deploymentID);
+    String finalPath = pathForContainerImage(deploymentID);
     prodigyDirname(mutableStagePath, stageParent);
     prodigyDirname(finalPath, finalParent);
     if (mutableStagePath.size() == 0 || expectedDigest.size() == 0 || stageParent != finalParent ||
@@ -697,10 +698,10 @@ public:
   // artifacts and every other writer's temporaries never match the pattern.
   // Returns the number of files removed.
   template <typename Owned>
-  static uint32_t sweepOrphanedStageFiles(const String& storeRoot, const char *marker, Owned&& owned)
+  static uint32_t sweepOrphanedStageFiles(const char *marker, Owned&& owned)
   {
     String root = {};
-    root.assign(storeRoot);
+    root.assign(ContainerStoreRoot::app());
     const int rootFD = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (rootFD < 0) return 0;
     DIR *directory = ::fdopendir(rootFD);
@@ -772,59 +773,12 @@ public:
     return fsyncParentDirectory(path, failureReport);
   }
 
-  static String pathForContainerImage(uint64_t deploymentID, const String *storeRoot = nullptr)
+  static String pathForContainerImage(uint64_t deploymentID)
   {
-    return pathForContainerImageWithinRoot(storeRoot ? *storeRoot : String("/containers/store"_ctv), deploymentID);
+    return pathForContainerImageWithinRoot(ContainerStoreRoot::app(), deploymentID);
   }
 
 #if PRODIGY_DEBUG
-  static String debugPathForContainerImageAtRoot(const String& storeRoot, uint64_t deploymentID)
-  {
-    return pathForContainerImageWithinRoot(storeRoot, deploymentID);
-  }
-
-  static bool debugStoreAtRoot(
-      const String& storeRoot,
-      uint64_t deploymentID,
-      const String& containerBlob,
-      String *actualDigest = nullptr,
-      uint64_t *actualBytes = nullptr,
-      const String *expectedDigest = nullptr,
-      const uint64_t *expectedBytes = nullptr,
-      String *failureReport = nullptr)
-  {
-    return storeAppContainerBlobAtPath(
-        pathForContainerImageWithinRoot(storeRoot, deploymentID),
-        containerBlob,
-        actualDigest,
-        actualBytes,
-        expectedDigest,
-        expectedBytes,
-        failureReport);
-  }
-
-  static bool debugVerifyAtRoot(
-      const String& storeRoot,
-      uint64_t deploymentID,
-      const String& expectedDigest,
-      uint64_t expectedBytes,
-      String *actualDigest = nullptr,
-      uint64_t *actualBytes = nullptr,
-      String *failureReport = nullptr)
-  {
-    return verifyStoredBlobAtPath(
-        pathForContainerImageWithinRoot(storeRoot, deploymentID),
-        expectedDigest,
-        expectedBytes,
-        actualDigest,
-        actualBytes,
-        failureReport);
-  }
-
-  static bool debugContainsAtRoot(const String& storeRoot, uint64_t deploymentID)
-  {
-    return containsAtPath(deploymentID, pathForContainerImageWithinRoot(storeRoot, deploymentID));
-  }
 
   static bool debugCacheContains(uint64_t deploymentID)
   {
@@ -832,9 +786,9 @@ public:
   }
 #endif
 
-  static void get(uint64_t deploymentID, String& containerBlob, const String *storeRoot = nullptr)
+  static void get(uint64_t deploymentID, String& containerBlob)
   {
-    Filesystem::openReadAtClose(-1, pathForContainerImage(deploymentID, storeRoot), containerBlob);
+    Filesystem::openReadAtClose(-1, pathForContainerImage(deploymentID), containerBlob);
   }
 
   static bool store(
@@ -920,10 +874,9 @@ public:
   // verified worker pipeline. A process restart deliberately loses this
   // receipt and must re-stage/re-adopt before it can attest the exact image.
   static bool containsAppArtifactBytes(
-      uint64_t deploymentID, uint64_t expectedBytes, const String *storeRoot = nullptr,
-      const String *expectedDigest = nullptr)
+      uint64_t deploymentID, uint64_t expectedBytes, const String *expectedDigest = nullptr)
   {
-    String path = pathForContainerImage(deploymentID, storeRoot);
+    String path = pathForContainerImage(deploymentID);
     if (!expectedBytes || !containsAtPath(deploymentID, path)) return false;
     struct stat metadata = {};
     if (::stat(path.c_str(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
@@ -935,17 +888,17 @@ public:
         adopted->second.device == metadata.st_dev && adopted->second.inode == metadata.st_ino;
   }
 
-  static String systemPathForArtifact(SystemContainerKind kind, const String& sha256, const String *storeRoot = nullptr)
+  static String systemPathForArtifact(SystemContainerKind kind, const String& sha256)
   {
-    return pathForSystemArtifactWithinRoot(storeRoot ? *storeRoot : String("/containers/system-store"_ctv), kind, sha256);
+    return pathForSystemArtifactWithinRoot(ContainerStoreRoot::system(), kind, sha256);
   }
 
-  static String systemPathForArtifact(const String& sha256, const String *storeRoot = nullptr)
+  static String systemPathForArtifact(const String& sha256)
   {
-    return systemPathForArtifact(SystemContainerKind::mothershipTunnelProvider, sha256, storeRoot);
+    return systemPathForArtifact(SystemContainerKind::mothershipTunnelProvider, sha256);
   }
 
-  static bool systemStore(SystemContainerKind kind, const String& sha256, uint64_t bytes, const String& blob, String *failureReport = nullptr, const String *storeRoot = nullptr)
+  static bool systemStore(SystemContainerKind kind, const String& sha256, uint64_t bytes, const String& blob, String *failureReport = nullptr)
   {
     if (validateSystemArtifactKey(sha256, bytes, failureReport) == false || validateSystemArtifactContract(kind, blob, failureReport) == false)
     {
@@ -973,15 +926,15 @@ public:
       return false;
     }
 
-    return storeSystemBlobWithKey(kind, sha256, bytes, blob, failureReport, storeRoot);
+    return storeSystemBlobWithKey(kind, sha256, bytes, blob, failureReport);
   }
 
-  static bool systemStore(const String& sha256, uint64_t bytes, const String& blob, String *failureReport = nullptr, const String *storeRoot = nullptr)
+  static bool systemStore(const String& sha256, uint64_t bytes, const String& blob, String *failureReport = nullptr)
   {
-    return systemStore(SystemContainerKind::mothershipTunnelProvider, sha256, bytes, blob, failureReport, storeRoot);
+    return systemStore(SystemContainerKind::mothershipTunnelProvider, sha256, bytes, blob, failureReport);
   }
 
-  static bool systemStore(SystemContainerKind kind, const String& blob, String& sha256, uint64_t& bytes, String *failureReport = nullptr, const String *storeRoot = nullptr)
+  static bool systemStore(SystemContainerKind kind, const String& blob, String& sha256, uint64_t& bytes, String *failureReport = nullptr)
   {
     sha256.clear();
     bytes = 0;
@@ -991,17 +944,17 @@ public:
     }
 
     bytes = blob.size();
-    return storeSystemBlobWithKey(kind, sha256, bytes, blob, failureReport, storeRoot);
+    return storeSystemBlobWithKey(kind, sha256, bytes, blob, failureReport);
   }
 
-  static bool systemStore(const String& blob, String& sha256, uint64_t& bytes, String *failureReport = nullptr, const String *storeRoot = nullptr)
+  static bool systemStore(const String& blob, String& sha256, uint64_t& bytes, String *failureReport = nullptr)
   {
-    return systemStore(SystemContainerKind::mothershipTunnelProvider, blob, sha256, bytes, failureReport, storeRoot);
+    return systemStore(SystemContainerKind::mothershipTunnelProvider, blob, sha256, bytes, failureReport);
   }
 
-  static bool systemVerify(SystemContainerKind kind, const String& sha256, uint64_t bytes, String *actualDigest = nullptr, uint64_t *actualBytes = nullptr, String *failureReport = nullptr, const String *storeRoot = nullptr)
+  static bool systemVerify(SystemContainerKind kind, const String& sha256, uint64_t bytes, String *actualDigest = nullptr, uint64_t *actualBytes = nullptr, String *failureReport = nullptr)
   {
-    String path = pathForSystemArtifactWithinRoot(storeRoot ? *storeRoot : String("/containers/system-store"_ctv), kind, sha256);
+    String path = systemPathForArtifact(kind, sha256);
     if (validateSystemArtifactKey(sha256, bytes, failureReport) == false ||
         validateSystemArtifactKind(kind, failureReport) == false ||
         verifyStoredBlobAtPath(path, sha256, bytes, actualDigest, actualBytes, failureReport) == false)
@@ -1023,20 +976,19 @@ public:
     return prodigyValidateDiscombobulatorMothershipTunnelProviderBlobHeaderText(header, failureReport);
   }
 
-  static bool systemVerify(const String& sha256, uint64_t bytes, String *actualDigest = nullptr, uint64_t *actualBytes = nullptr, String *failureReport = nullptr, const String *storeRoot = nullptr)
+  static bool systemVerify(const String& sha256, uint64_t bytes, String *actualDigest = nullptr, uint64_t *actualBytes = nullptr, String *failureReport = nullptr)
   {
-    return systemVerify(SystemContainerKind::mothershipTunnelProvider, sha256, bytes, actualDigest, actualBytes, failureReport, storeRoot);
+    return systemVerify(SystemContainerKind::mothershipTunnelProvider, sha256, bytes, actualDigest, actualBytes, failureReport);
   }
 
-  static bool systemLoadVerified(SystemContainerKind kind, const String& sha256, uint64_t bytes, String& blob, String *failureReport = nullptr, const String *storeRoot = nullptr)
+  static bool systemLoadVerified(SystemContainerKind kind, const String& sha256, uint64_t bytes, String& blob, String *failureReport = nullptr)
   {
-    String root = storeRoot ? *storeRoot : String("/containers/system-store"_ctv);
     blob.clear();
-    if (systemVerify(kind, sha256, bytes, nullptr, nullptr, failureReport, &root) == false)
+    if (systemVerify(kind, sha256, bytes, nullptr, nullptr, failureReport) == false)
     {
       return false;
     }
-    Filesystem::openReadAtClose(-1, pathForSystemArtifactWithinRoot(root, kind, sha256), blob);
+    Filesystem::openReadAtClose(-1, systemPathForArtifact(kind, sha256), blob);
     if (blob.size() != bytes)
     {
       if (failureReport)
@@ -1048,9 +1000,9 @@ public:
     return true;
   }
 
-  static bool systemLoadVerified(const String& sha256, uint64_t bytes, String& blob, String *failureReport = nullptr, const String *storeRoot = nullptr)
+  static bool systemLoadVerified(const String& sha256, uint64_t bytes, String& blob, String *failureReport = nullptr)
   {
-    return systemLoadVerified(SystemContainerKind::mothershipTunnelProvider, sha256, bytes, blob, failureReport, storeRoot);
+    return systemLoadVerified(SystemContainerKind::mothershipTunnelProvider, sha256, bytes, blob, failureReport);
   }
 
   static void destroy(uint64_t deploymentID)

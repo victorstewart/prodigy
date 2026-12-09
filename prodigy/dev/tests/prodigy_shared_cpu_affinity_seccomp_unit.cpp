@@ -1,4 +1,5 @@
 #include <prodigy/prodigy.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <services/debug.h>
 #include <prodigy/neuron/containers.h>
 
@@ -651,6 +652,7 @@ static bool nonDaemonNeuronRootCgroupProbe()
 
 int main(int argc, char **argv)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   (void)argv;
   TestSuite suite;
   if (argc != 1) return 2;

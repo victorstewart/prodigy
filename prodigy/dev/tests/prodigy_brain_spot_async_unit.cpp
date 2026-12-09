@@ -1,5 +1,6 @@
 #include <networking/includes.h>
 #include <prodigy/brain/brain.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/iaas/dev/dev.h>
 
 class SpotTestBrain final : public Brain {
@@ -38,6 +39,7 @@ public:
 
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   Ring::createRing(8, 8, 32, 32, -1, -1, 0);
   int failed = 0;
   {

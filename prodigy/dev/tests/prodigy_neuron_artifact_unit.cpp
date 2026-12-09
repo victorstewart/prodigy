@@ -5,6 +5,7 @@
 #include <networking/multiplexer.h>
 #include <networking/ring.h>
 #include <prodigy/neuron/neuron.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include "hot.retained.fixture.h"
 
 #include <atomic>
@@ -301,7 +302,7 @@ public:
     _exit(19);
   }
 
-  String root = {};
+  std::optional<ScopedContainerStoreRoot> storeRootScope;
 
   NeuronBrainControlStream *retained = nullptr;
   std::vector<NeuronBrainControlStream *> retired = {};
@@ -369,7 +370,6 @@ public:
            isPendingContainerLaunch(uuid);
   }
 
-  String containerArtifactStoreRoot(void) const override { return root; }
   void receivedContainerArtifactFinished(uint64_t, bool adopted, bool sourceCurrent) override
   {
     ++artifactFinishes;
@@ -408,7 +408,7 @@ public:
 
   bool startForArtifactTest(const String& storeRoot)
   {
-    root.assign(storeRoot);
+    storeRootScope.emplace(storeRoot);
     artifactIO = ProdigyArtifactIO::startOwned();
     if (!artifactIO) return false;
     brain = new NeuronBrainControlStream();
@@ -448,7 +448,7 @@ public:
 
   bool stored(uint64_t deploymentID, const String& expectedBlob) const
   {
-    String path = ContainerStore::pathForContainerImage(deploymentID, &root);
+    String path = ContainerStore::pathForContainerImage(deploymentID);
     struct stat metadata = {};
     if (::stat(path.c_str(), &metadata) != 0 || S_ISREG(metadata.st_mode) == false) return false;
     String storedBlob = {};
@@ -1770,6 +1770,7 @@ static void testPostExecDigestFault(TestSuite& suite)
 
 int main()
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   if (const char *mode = std::getenv(workerExecFixtureMode)) return verifyWorkerExecSuccessor(mode);
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "worker-exec-carrier") == 0)
   {

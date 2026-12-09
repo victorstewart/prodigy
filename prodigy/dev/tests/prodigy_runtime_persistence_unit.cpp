@@ -46,6 +46,7 @@ RuntimePersistenceUnitGlobalStateRoot runtimePersistenceUnitGlobalStateRoot;
 #include <cstdio>
 
 #include <prodigy/dev/tests/persistence_fixture.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/dev/tests/acme_lineage_fixture.h>
 
 class RuntimeTestNeuronIaaS final : public NeuronIaaS {
@@ -3340,6 +3341,7 @@ static void testPromotedMasterRebindsInheritedWorkerCarrier(TestSuite& suite)
 
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
   suite.expect(std::string(reinterpret_cast<const char *>(persistentStateStore.path().data()), persistentStateStore.path().size()) ==
                    runtimePersistenceUnitGlobalStateRoot.state,
