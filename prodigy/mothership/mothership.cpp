@@ -9979,6 +9979,49 @@ public:
   }
 };
 
+// How `mothership deploy` waits on its spinApplication stream.  Without a
+// flag, a dev or test-cluster target returns after the Brain's initial okay
+// (follow-up probes prove readiness there) and every other target waits for
+// the terminal frame.  --submit-only always returns after the okay.  --wait
+// always waits for the terminal frame, so a deployment the Brain fails after
+// accepting its plan (a halted in-place update, for one) fails the command
+// with the Brain's reason on every target.
+enum class MothershipDeployWait : uint8_t {
+  targetDefault,
+  submitOnly,
+  outcome
+};
+
+// argv holds the deploy arguments after the command name.
+static bool mothershipParseDeployWait(int argc, char *argv[], MothershipDeployWait& wait)
+{
+  wait = MothershipDeployWait::targetDefault;
+  if (argc == 3) return true;
+  if (argc != 4 || argv == nullptr || argv[3] == nullptr) return false;
+  if (std::strcmp(argv[3], "--submit-only") == 0)
+  {
+    wait = MothershipDeployWait::submitOnly;
+    return true;
+  }
+  if (std::strcmp(argv[3], "--wait") == 0)
+  {
+    wait = MothershipDeployWait::outcome;
+    return true;
+  }
+  return false;
+}
+
+static bool mothershipDeployReturnsAfterInitialSpinOkay(bool targetReturnsAfterInitialSpinOkay, MothershipDeployWait wait)
+{
+  switch (wait)
+  {
+    case MothershipDeployWait::submitOnly: return true;
+    case MothershipDeployWait::outcome: return false;
+    case MothershipDeployWait::targetDefault: break;
+  }
+  return targetReturnsAfterInitialSpinOkay;
+}
+
 class Mothership {
 private:
 
@@ -25157,9 +25200,10 @@ LOCAL_RUNTIME
 
   void runDeploy(int argc, char *argv[])
   {
-    if (argc != 3 && !(argc == 4 && std::strcmp(argv[3], "--submit-only") == 0))
+    MothershipDeployWait wait = MothershipDeployWait::targetDefault;
+    if (mothershipParseDeployWait(argc, argv, wait) == false)
     {
-      basics_log("usage: deploy [target: local|clusterName|clusterUUID] [json|-|@path] [path to container blob] [--submit-only]\n");
+      basics_log("usage: deploy [target: local|clusterName|clusterUUID] [json|-|@path] [path to container blob] [--submit-only|--wait]\n");
       exit(EXIT_FAILURE);
     }
 
@@ -25176,8 +25220,8 @@ LOCAL_RUNTIME
     }
     basics_log("deploy assigned applicationID=%u versionID=%llu deploymentID=%llu newVersion=%u\n", unsigned(plan.config.applicationID),
                (unsigned long long)plan.config.versionID, (unsigned long long)plan.config.deploymentID(), unsigned(createdVersion));
-    const bool submitOnly = argc == 4;
-    if (submitOnly) returnAfterInitialSpinOkay = true;
+    const bool submitOnly = wait == MothershipDeployWait::submitOnly;
+    returnAfterInitialSpinOkay = mothershipDeployReturnsAfterInitialSpinOkay(returnAfterInitialSpinOkay, wait);
 
     DeploymentDispatchResult dispatch = {};
     if (dispatchValidatedDeployment(plan, containerPath, returnAfterInitialSpinOkay, true, dispatch) == false)
@@ -33089,7 +33133,7 @@ int main(int argc, char *argv[])
     message.append("\tfetches bounded current stdout/stderr and 24-hour retained failure logs through the master Brain and Neurons\n");
     message.append("credentialExpiryNotifications [target: clusterName|clusterUUID]\n");
     message.append("\tlists retained API credential expiry metadata and acknowledges unacknowledged notices\n");
-    message.append("deploy [target: local|clusterName|clusterUUID] [json|-|@path] [path to container blob] [--submit-only]\n");
+    message.append("deploy [target: local|clusterName|clusterUUID] [json|-|@path] [path to container blob] [--submit-only|--wait]\n");
     message.append("\t--submit-only returns after the initial accepted spin response; readiness remains unverified\n");
     message.append("\tdeploys an application on the cluster\n");
     message.append("compareDeploymentPlan [target: local|clusterName|clusterUUID] [json|-|@path] [accepted Bitsery plan path]\n");

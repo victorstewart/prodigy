@@ -988,6 +988,43 @@ int main(void)
     suite.expect(publicReceiptFailures == (1u << 8),
                  "local_vm_cluster_lan_ipv6_public_subnet_rejected_exactly");
   }
+  {
+    // `deploy --wait` waits for the terminal spinApplication frame even on
+    // a test cluster, so a deployment the Brain fails after accepting it
+    // fails the command; the target default and --submit-only are unchanged.
+    char target[] = "harness";
+    char plan[] = "@plan.json";
+    char blob[] = "app.zst";
+    char waitFlag[] = "--wait";
+    char submitOnlyFlag[] = "--submit-only";
+    char unknownFlag[] = "--follow";
+    char *plain[] = {target, plan, blob, nullptr};
+    char *waiting[] = {target, plan, blob, waitFlag, nullptr};
+    char *submitOnly[] = {target, plan, blob, submitOnlyFlag, nullptr};
+    char *unknown[] = {target, plan, blob, unknownFlag, nullptr};
+    char *both[] = {target, plan, blob, submitOnlyFlag, waitFlag, nullptr};
+    MothershipDeployWait wait = MothershipDeployWait::submitOnly;
+    suite.expect(mothershipParseDeployWait(3, plain, wait) && wait == MothershipDeployWait::targetDefault &&
+                     mothershipDeployReturnsAfterInitialSpinOkay(true, wait) &&
+                     mothershipDeployReturnsAfterInitialSpinOkay(false, wait) == false,
+                 "deploy_without_a_flag_keeps_the_target_default");
+    suite.expect(mothershipParseDeployWait(4, waiting, wait) && wait == MothershipDeployWait::outcome &&
+                     mothershipDeployReturnsAfterInitialSpinOkay(true, wait) == false &&
+                     mothershipDeployReturnsAfterInitialSpinOkay(false, wait) == false,
+                 "deploy_wait_waits_for_the_outcome_on_a_test_cluster");
+    suite.expect(mothershipParseDeployWait(4, submitOnly, wait) && wait == MothershipDeployWait::submitOnly &&
+                     mothershipDeployReturnsAfterInitialSpinOkay(false, wait),
+                 "deploy_submit_only_returns_on_acceptance");
+    suite.expect(mothershipParseDeployWait(4, unknown, wait) == false &&
+                     mothershipParseDeployWait(5, both, wait) == false,
+                 "deploy_rejects_an_unknown_or_second_wait_flag");
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && std::strcmp(only, "deploy-wait") == 0)
+  {
+    std::fprintf(stderr, "deploy-wait failed=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
       only != nullptr && std::strcmp(only, "lan-receipt-validation") == 0)
   {

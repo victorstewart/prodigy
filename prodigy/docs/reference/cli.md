@@ -5,7 +5,7 @@ Run `mothership help` for the complete command list. The core lifecycle commands
 ```text
 createCluster [json|-|@path]
 clusterReport [target]
-deploy [target] [json|-|@path] [container blob]
+deploy [target] [json|-|@path] [container blob] [--submit-only|--wait]
 applicationReport [target] [application]
 containerLogs [target] [application] [maximum bytes]
 updateProdigy [target] [binary or bundle]
@@ -13,6 +13,8 @@ removeCluster [name|clusterUUID]
 ```
 
 Targets are `local`, a cluster name, or a cluster UUID where supported. JSON arguments accept inline content, `-` for standard input, or `@path`. Use `@file` in scripts to avoid shell quoting and preserve plan readability.
+
+`deploy` against a test cluster returns once the Brain accepts the plan; against other clusters it waits for the deployment's outcome. `--submit-only` always returns on acceptance. `--wait` always waits for the outcome, so a deployment the Brain fails after accepting it, such as a halted in-place update, fails the command with the Brain's reason.
 
 Additional commands manage provider credentials, machine schemas, budgets, application/service ID reservations, routable subnets, DNS bindings, TLS vault factories, and API credentials. Follow the task pages before invoking those operations.
 

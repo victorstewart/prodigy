@@ -1003,7 +1003,15 @@ deploy_one()
    payload="$(jq -c . "${resolved_plan}")"
    local output="${tmpdir}/deploy-${label}.log"
    local status=0
-   "${mothership_bin}" deploy "${cluster_name}" "${payload}" "${blob}" >"${output}" 2>&1 || status=$?
+   # A test-cluster deploy returns once the Brain accepts the plan.  A deploy
+   # expected to be refused waits for its outcome, so a refusal the Brain
+   # reaches after accepting the plan (a halted in-place update) is seen.
+   local wait_args=()
+   if [[ "${expect_accept}" == 0 ]]
+   then
+      wait_args=(--wait)
+   fi
+   "${mothership_bin}" deploy "${cluster_name}" "${payload}" "${blob}" "${wait_args[@]}" >"${output}" 2>&1 || status=$?
    if [[ "${expect_accept}" == 1 && "${status}" -ne 0 ]]
    then
       sed -n '1,240p' "${output}" >&2
