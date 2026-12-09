@@ -58,6 +58,7 @@
 #include <prodigy/neuron/container.memory.limit.h>
 #include <prodigy/neuron/container.storage.layout.h>
 #include <prodigy/neuron/container.storage.ownership.h>
+#include <prodigy/neuron/container.inplace.root.h>
 #include <prodigy/neuron/hot.readback.exec.h>
 #include <prodigy/neuron/hot.readback.receipt.h>
 #include <switchboard/overlay.route.h>
@@ -15887,26 +15888,10 @@ public:
     return path;
   }
 
-  // What names one artifact root across a rename: a received container root
-  // is a Btrfs subvolume, whose root inode is always 256, so a subvolume is
-  // named by its subvolume ID (kept across rename and reboot); any other
-  // directory by its inode.
   static bool containerArtifactRootIdentity(const String& path, uint64_t& identity)
   {
     String copy = path;
-    struct stat status = {};
-    if (::lstat(copy.c_str(), &status) != 0 || S_ISDIR(status.st_mode) == false) return false;
-    identity = uint64_t(status.st_ino);
-    constexpr uint64_t btrfsSubvolumeRootInode = 256; // BTRFS_FIRST_FREE_OBJECTID
-    if (uint64_t(status.st_ino) == btrfsSubvolumeRootInode)
-    {
-      int root = open(copy.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-      if (root < 0) return false;
-      const uint64_t subvolume = ProdigyStorageOwnership::subvolumeID(root);
-      close(root);
-      if (subvolume != 0) identity = subvolume;
-    }
-    return true;
+    return prodigyReadContainerArtifactRootIdentity(copy.c_str(), identity);
   }
 
   static void syncContainersDirectory(void)
@@ -15921,9 +15906,8 @@ public:
 
   static bool writeContainerInPlaceJournal(uint128_t uuid, const ContainerInPlaceArtifactJournal& journal, String& failure)
   {
-    if (journal.valid() == false)
+    if (journal.complete(failure) == false)
     {
-      failure.assign("in-place artifact journal is incomplete"_ctv);
       return false;
     }
     String encoded = {};

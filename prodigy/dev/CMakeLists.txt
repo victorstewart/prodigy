@@ -2357,6 +2357,13 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh ${CMAKE_BINARY_DIR}/prodigy_container_storage_layout_unit
    )
    set_tests_properties(prodigy_container_storage_btrfs_fixture PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+   # In-place update journal on real Btrfs subvolume roots (every subvolume
+   # root is inode 256), on the same private loop-mounted fixture.
+   add_test(
+      NAME prodigy_inplace_artifact_root_btrfs_fixture
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh ${CMAKE_BINARY_DIR}/prodigy_wire_unit
+   )
+   set_tests_properties(prodigy_inplace_artifact_root_btrfs_fixture PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 
    add_test(
       NAME prodigy_switchboard_overlay_route_unit

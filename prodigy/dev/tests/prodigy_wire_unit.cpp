@@ -2,7 +2,14 @@
 #include <prodigy/hot.retained.control.h>
 #include <prodigy/wire.h>
 #include <prodigy/bundle.artifact.h>
+#include <prodigy/neuron/container.inplace.root.h>
 #include <services/debug.h>
+
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -1183,11 +1190,103 @@ static void testContainerInPlaceUpdateIdempotenceAndCrashJournal(TestSuite& suit
                    prodigyResolveContainerInPlaceStaging(&journal, 303, 12, false) == Resolution::retireStagingMismatch &&
                    prodigyResolveContainerInPlaceStaging(&journal, 101, 13, false) == Resolution::retireStagingMismatch,
                "inplace_staging_never_swaps_under_a_running_process_or_an_unknown_root");
+
+  // Received container roots are Btrfs subvolumes: both roots report inode
+  // 256, so only their subvolume IDs tell them apart.
+  {
+    const uint64_t live = prodigyContainerArtifactRootIdentity(prodigyBtrfsSubvolumeRootInode, 261);
+    const uint64_t staged = prodigyContainerArtifactRootIdentity(prodigyBtrfsSubvolumeRootInode, 262);
+    ContainerInPlaceArtifactJournal subvolumes = {};
+    subvolumes.liveDeploymentID = 11;
+    subvolumes.stagedDeploymentID = 12;
+    subvolumes.liveRoot = live;
+    subvolumes.stagedRoot = staged;
+    String failure = {};
+    const bool complete = subvolumes.complete(failure);
+    if (complete == false) std::fprintf(stderr, "subvolume journal: %s\n", failure.c_str());
+    suite.expect(live == 261 && staged == 262 && complete,
+                 "inplace_journal_tells_two_btrfs_subvolume_roots_apart");
+    suite.expect(prodigyResolveContainerInPlaceStaging(&subvolumes, staged, 12, false) == Resolution::retireStaging &&
+                     prodigyResolveContainerInPlaceStaging(&subvolumes, live, 12, false) == Resolution::exchangeThenRetireStaging,
+                 "inplace_journal_follows_btrfs_subvolume_roots_across_the_exchange");
+    suite.expect(prodigyContainerArtifactRootIdentity(4242, 261) == 4242 &&
+                     prodigyContainerArtifactRootIdentity(prodigyBtrfsSubvolumeRootInode, 0) == prodigyBtrfsSubvolumeRootInode,
+                 "inplace_root_identity_is_the_inode_for_a_plain_directory");
+    ContainerInPlaceArtifactJournal sameRoot = subvolumes;
+    sameRoot.stagedRoot = sameRoot.liveRoot;
+    failure.clear();
+    suite.expect(sameRoot.complete(failure) == false && failure.equal("in-place artifact journal is incomplete"_ctv),
+                 "inplace_journal_that_cannot_tell_its_roots_apart_is_refused");
+  }
 }
 
-int main(void)
+static bool createBtrfsSubvolume(const String& path)
+{
+  String copy = path;
+  pid_t child = fork();
+  if (child == 0)
+  {
+    execlp("btrfs", "btrfs", "subvolume", "create", copy.c_str(), (char *)nullptr);
+    _exit(127);
+  }
+  int status = 0;
+  pid_t result;
+  do result = waitpid(child, &status, 0);
+  while (result < 0 && errno == EINTR);
+  return child > 0 && result == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// Real Btrfs roots, as the Neuron receives them: two subvolumes, each with
+// root inode 256.  Run by prodigy_inplace_artifact_root_btrfs_fixture on a
+// private loop-mounted Btrfs image.
+static void testContainerInPlaceRootsOnBtrfs(TestSuite& suite, const char *fixture)
+{
+  String live = {};
+  String staged = {};
+  String moved = {};
+  live.snprintf<"{}/1234"_ctv>(String(fixture));
+  staged.snprintf<"{}/1234.inplace"_ctv>(String(fixture));
+  moved.snprintf<"{}/1234.renamed"_ctv>(String(fixture));
+  suite.expect(createBtrfsSubvolume(live) && createBtrfsSubvolume(staged), "inplace_btrfs_fixture_creates_two_subvolume_roots");
+  struct stat liveStatus = {};
+  struct stat stagedStatus = {};
+  suite.expect(::lstat(live.c_str(), &liveStatus) == 0 && ::lstat(staged.c_str(), &stagedStatus) == 0 &&
+                   liveStatus.st_ino == stagedStatus.st_ino && uint64_t(liveStatus.st_ino) == prodigyBtrfsSubvolumeRootInode,
+               "inplace_btrfs_subvolume_roots_share_root_inode_256");
+
+  ContainerInPlaceArtifactJournal journal = {};
+  journal.liveDeploymentID = 11;
+  journal.stagedDeploymentID = 12;
+  const bool read = prodigyReadContainerArtifactRootIdentity(live.c_str(), journal.liveRoot) &&
+      prodigyReadContainerArtifactRootIdentity(staged.c_str(), journal.stagedRoot);
+  String failure = {};
+  const bool complete = read && journal.complete(failure);
+  if (complete == false) std::fprintf(stderr, "btrfs in-place journal: %s\n", failure.size() ? failure.c_str() : "roots unreadable");
+  suite.expect(complete, "inplace_btrfs_journal_tells_the_live_and_staged_subvolumes_apart");
+
+  using Resolution = ContainerInPlaceStagingResolution;
+  uint64_t liveNow = 0;
+  suite.expect(prodigyReadContainerArtifactRootIdentity(live.c_str(), liveNow) &&
+                   prodigyResolveContainerInPlaceStaging(&journal, liveNow, 12, false) == Resolution::exchangeThenRetireStaging,
+               "inplace_btrfs_journal_sees_the_staged_artifact_before_the_exchange");
+  const bool exchanged = ::syscall(SYS_renameat2, AT_FDCWD, staged.c_str(), AT_FDCWD, live.c_str(), RENAME_EXCHANGE) == 0;
+  suite.expect(exchanged && prodigyReadContainerArtifactRootIdentity(live.c_str(), liveNow) && liveNow == journal.stagedRoot &&
+                   prodigyResolveContainerInPlaceStaging(&journal, liveNow, 12, false) == Resolution::retireStaging,
+               "inplace_btrfs_journal_accepts_the_exchanged_subvolumes");
+  uint64_t movedIdentity = 0;
+  suite.expect(::rename(live.c_str(), moved.c_str()) == 0 &&
+                   prodigyReadContainerArtifactRootIdentity(moved.c_str(), movedIdentity) && movedIdentity == journal.stagedRoot,
+               "inplace_btrfs_root_keeps_its_identity_across_a_rename");
+}
+
+int main(int argc, char **argv)
 {
   TestSuite suite;
+  if (argc == 2)
+  {
+    testContainerInPlaceRootsOnBtrfs(suite, argv[1]);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   testWorkerBundleTransitionWire(suite);
   testContainerInPlaceUpdateWireAndSequencing(suite);
   testContainerInPlaceUpdateIdempotenceAndCrashJournal(suite);

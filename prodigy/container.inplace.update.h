@@ -101,12 +101,25 @@ static inline ContainerInPlaceUpdateCommandDisposition prodigyContainerInPlaceUp
   return ContainerInPlaceUpdateCommandDisposition::start;
 }
 
+// What names one artifact root across a rename, from its root inode and the
+// Btrfs subvolume ID it reports (0 when it is not on Btrfs).  A received
+// container root is a Btrfs subvolume, and every subvolume's root inode is
+// 256, so a subvolume root is named by its subvolume ID, which it keeps across
+// rename and reboot; any other directory by its inode.
+static constexpr uint64_t prodigyBtrfsSubvolumeRootInode = 256; // BTRFS_FIRST_FREE_OBJECTID
+
+static inline uint64_t prodigyContainerArtifactRootIdentity(uint64_t inode, uint64_t subvolumeID)
+{
+  if (inode == prodigyBtrfsSubvolumeRootInode && subvolumeID != 0) return subvolumeID;
+  return inode;
+}
+
 // Crash-safe record of the two artifact roots of one update, written beside
 // them (`/containers/{uuid}.inplace.journal`) once the staged artifact exists
 // and before anything is exchanged.  Each root is named by an identity it
-// keeps across rename (its Btrfs subvolume ID, or a plain directory's inode),
-// so after a crash the live root's identity says which artifact it holds
-// whether or not the exchange happened.
+// keeps across rename (prodigyContainerArtifactRootIdentity), so after a
+// crash the live root's identity says which artifact it holds whether or not
+// the exchange happened.
 class ContainerInPlaceArtifactJournal {
 public:
   uint64_t liveDeploymentID = 0;   // the artifact at /containers/{uuid} when staged
@@ -118,6 +131,14 @@ public:
   {
     return liveDeploymentID != 0 && stagedDeploymentID != 0 && liveDeploymentID != stagedDeploymentID &&
         liveRoot != 0 && stagedRoot != 0 && liveRoot != stagedRoot;
+  }
+
+  // The Neuron refuses an update whose journal cannot tell its roots apart.
+  bool complete(String& failure) const
+  {
+    if (valid()) return true;
+    failure.assign("in-place artifact journal is incomplete"_ctv);
+    return false;
   }
 
   void encode(String& out) const
