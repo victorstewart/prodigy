@@ -53944,6 +53944,8 @@ public:
             container->explicitStatefulTopology = plan.statefulTopology;
             container->subscriptions = plan.subscriptions;
             container->advertisements = plan.advertisements;
+            // The Neuron's plan carries the pairings its process holds.
+            container->holdPlanPairings(plan);
             noteContainerCredentialBundleApplied(container, plan.hasCredentialBundle ? &plan.credentialBundle : nullptr);
             const bool reseedPredecessor = statefulReseedPredecessorExcluded(container);
             if (previousState == ContainerState::healthy &&

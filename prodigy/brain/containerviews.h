@@ -182,21 +182,21 @@ public:
     machine->queueSend(topic, std::forward<Args>(args)...);
   }
 
-  void proxySendPairingPayload(NeuronTopic topic, const String& payload, uint128_t address, bool activate)
+  bool proxySendPairingPayload(NeuronTopic topic, const String& payload, uint128_t address, bool activate)
   {
     if (canProxySendToNeuron() == false)
     {
-      return;
+      return false;
     }
 
     uint32_t payloadBytes = uint32_t(payload.size());
     if (uint64_t(payloadBytes) != payload.size())
     {
-      return;
+      return false;
     }
 
     if (activate && (!thisBrain ||
-        !thisBrain->prepareNeuronPairingOverlay(machine, reinterpret_cast<const uint8_t *>(&address)))) return;
+        !thisBrain->prepareNeuronPairingOverlay(machine, reinterpret_cast<const uint8_t *>(&address)))) return false;
     uint32_t headerOffset = Message::appendHeader(machine->neuron.wBuffer, topic);
     Message::append(machine->neuron.wBuffer, uuid);
     if (payloadBytes > 0)
@@ -205,76 +205,181 @@ public:
     }
     Message::finish(machine->neuron.wBuffer, headerOffset);
     Ring::queueSend(&machine->neuron);
+    return true;
   }
 
-  void advertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID, bool activate) override
+  // The pairings this container's process holds, exactly as they were handed
+  // to it (in its startup plan or by an activation), keyed by the peer's
+  // pairing address and the service.  A withdrawal always repeats the held
+  // tuple, so it retires what the process holds even when the Brain re-keyed
+  // the pairing without telling it; a pairing the process never received is
+  // never withdrawn; and an activation that replaces a held tuple first
+  // withdraws it.  Every held pairing is therefore withdrawn exactly once.
+  bytell_hash_map<uint128_t, Vector<SubscriptionPairing>> heldSubscriptionPairings;
+  bytell_hash_map<uint128_t, Vector<AdvertisementPairing>> heldAdvertisementPairings;
+
+  template <typename Pairing>
+  static Pairing *findHeldPairing(bytell_hash_map<uint128_t, Vector<Pairing>>& held, uint128_t address, uint64_t service)
   {
-    if (suppressStartupPairingNotifications)
+    auto it = held.find(address);
+    if (it == held.end()) return nullptr;
+    for (Pairing& pairing : it->second)
     {
+      if (pairing.service == service) return &pairing;
+    }
+    return nullptr;
+  }
+
+  template <typename Pairing>
+  static void eraseHeldPairing(bytell_hash_map<uint128_t, Vector<Pairing>>& held, uint128_t address, uint64_t service)
+  {
+    auto it = held.find(address);
+    if (it == held.end()) return;
+    Vector<Pairing>& pairings = it->second;
+    for (uint32_t index = 0; index < pairings.size(); ++index)
+    {
+      if (pairings[index].service == service)
+      {
+        pairings.erase(pairings.begin() + index);
+        break;
+      }
+    }
+    if (pairings.empty()) held.erase(it);
+  }
+
+  template <typename Pairing>
+  static void holdPairing(bytell_hash_map<uint128_t, Vector<Pairing>>& held, const Pairing& pairing)
+  {
+    if (Pairing *existing = findHeldPairing(held, pairing.address, pairing.service))
+    {
+      *existing = pairing;
       return;
     }
+    held[pairing.address].push_back(pairing);
+  }
 
+  // A process starts holding exactly the pairings its startup plan carries;
+  // whatever an earlier process of this container held ended with it.  A
+  // Neuron's inventory names what its running process holds the same way.
+  void holdPlanPairings(const ContainerPlan& plan)
+  {
+    heldSubscriptionPairings.clear();
+    heldAdvertisementPairings.clear();
+    for (const auto& [service, pairings] : plan.subscriptionPairings.map)
+    {
+      for (const SubscriptionPairing& pairing : pairings) holdPairing(heldSubscriptionPairings, pairing);
+    }
+    for (const auto& [service, pairings] : plan.advertisementPairings.map)
+    {
+      for (const AdvertisementPairing& pairing : pairings) holdPairing(heldAdvertisementPairings, pairing);
+    }
+  }
+
+  // The process stopped: nothing it held can be withdrawn any more.
+  void releaseHeldPairings(void)
+  {
+    heldSubscriptionPairings.clear();
+    heldAdvertisementPairings.clear();
+  }
+
+  bool sendAdvertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID, bool activate, bool replayRuntime)
+  {
     String payload;
-    if (ProdigyWire::serializeAdvertisementPairingPayload(payload, secret, address, service, applicationID, activate))
-    {
-      proxySendPairingPayload(NeuronTopic::advertisementPairing, payload, address, activate);
-    }
+    bool serialized = replayRuntime
+        ? ProdigyWire::serializeAdvertisementPairingControlPayload(payload, secret, address, service, applicationID, activate, true)
+        : ProdigyWire::serializeAdvertisementPairingPayload(payload, secret, address, service, applicationID, activate);
+    return serialized && proxySendPairingPayload(NeuronTopic::advertisementPairing, payload, address, activate);
   }
 
-  void replayAdvertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID) override
+  bool sendSubscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID, bool activate, bool replayRuntime)
   {
-    if (suppressStartupPairingNotifications)
-    {
-      return;
-    }
-
     String payload;
-    if (ProdigyWire::serializeAdvertisementPairingControlPayload(payload, secret, address, service, applicationID, true, true))
-    {
-      proxySendPairingPayload(NeuronTopic::advertisementPairing, payload, address, true);
-    }
+    bool serialized = replayRuntime
+        ? ProdigyWire::serializeSubscriptionPairingControlPayload(payload, secret, address, service, port, applicationID, activate, true)
+        : ProdigyWire::serializeSubscriptionPairingPayload(payload, secret, address, service, port, applicationID, activate);
+    return serialized && proxySendPairingPayload(NeuronTopic::subscriptionPairing, payload, address, activate);
   }
 
-  void subscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID, bool activate) override
+  void deliverAdvertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID, bool activate, bool replayRuntime)
   {
     if (suppressStartupPairingNotifications)
     {
       return;
     }
 
+    AdvertisementPairing *held = findHeldPairing(heldAdvertisementPairings, address, service);
+    if (activate == false)
+    {
+      if (held == nullptr) return;
+      if (sendAdvertisementPairing(held->secret, address, service, applicationID, false, false))
+        eraseHeldPairing(heldAdvertisementPairings, address, service);
+      return;
+    }
+
+    if (held != nullptr && held->secret != secret)
+    {
+      if (sendAdvertisementPairing(held->secret, address, service, applicationID, false, false) == false) return;
+      eraseHeldPairing(heldAdvertisementPairings, address, service);
+    }
+    if (sendAdvertisementPairing(secret, address, service, applicationID, true, replayRuntime))
+      holdPairing(heldAdvertisementPairings, AdvertisementPairing(secret, address, service));
+  }
+
+  void deliverSubscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID, bool activate, bool replayRuntime)
+  {
+    if (suppressStartupPairingNotifications)
+    {
+      return;
+    }
+
+    SubscriptionPairing *held = findHeldPairing(heldSubscriptionPairings, address, service);
     if (activate == false)
     {
       PRODIGY_DEBUG_LOG(
-                   "containerview subscriptionPairing uuid=%llu appID=%u service=%llu port=%u activate=%d state=%u runtimeReady=%d\n",
+                   "containerview subscriptionPairing uuid=%llu appID=%u service=%llu port=%u heldPort=%u held=%d activate=%d state=%u runtimeReady=%d\n",
                    (unsigned long long)uuid,
                    unsigned(this->applicationID),
                    (unsigned long long)service,
                    unsigned(port),
+                   unsigned(held ? held->port : 0),
+                   int(held != nullptr),
                    int(activate),
                    unsigned(state),
                    int(runtimeReady));
       PRODIGY_DEBUG_FLUSH();
+      if (held == nullptr) return;
+      if (sendSubscriptionPairing(held->secret, address, service, held->port, applicationID, false, false))
+        eraseHeldPairing(heldSubscriptionPairings, address, service);
+      return;
     }
 
-    String payload;
-    if (ProdigyWire::serializeSubscriptionPairingPayload(payload, secret, address, service, port, applicationID, activate))
+    if (held != nullptr && (held->secret != secret || held->port != port))
     {
-      proxySendPairingPayload(NeuronTopic::subscriptionPairing, payload, address, activate);
+      if (sendSubscriptionPairing(held->secret, address, service, held->port, applicationID, false, false) == false) return;
+      eraseHeldPairing(heldSubscriptionPairings, address, service);
     }
+    if (sendSubscriptionPairing(secret, address, service, port, applicationID, true, replayRuntime))
+      holdPairing(heldSubscriptionPairings, SubscriptionPairing(secret, address, service, port));
+  }
+
+  void advertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID, bool activate) override
+  {
+    deliverAdvertisementPairing(secret, address, service, applicationID, activate, false);
+  }
+
+  void replayAdvertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID) override
+  {
+    deliverAdvertisementPairing(secret, address, service, applicationID, true, true);
+  }
+
+  void subscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID, bool activate) override
+  {
+    deliverSubscriptionPairing(secret, address, service, port, applicationID, activate, false);
   }
 
   void replaySubscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID) override
   {
-    if (suppressStartupPairingNotifications)
-    {
-      return;
-    }
-
-    String payload;
-    if (ProdigyWire::serializeSubscriptionPairingControlPayload(payload, secret, address, service, port, applicationID, true, true))
-    {
-      proxySendPairingPayload(NeuronTopic::subscriptionPairing, payload, address, true);
-    }
+    deliverSubscriptionPairing(secret, address, service, port, applicationID, true, true);
   }
 
   uint128_t pairingAddress(void) const override

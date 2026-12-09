@@ -12267,6 +12267,7 @@ public:
             NeuronContainerBootstrap bootstrap;
             bootstrap.plan = std::move(containerPlan);
             bootstrap.metricPolicy = metricPolicy;
+            container->holdPlanPairings(bootstrap.plan);
 
             String buffer;
             BitseryEngine::serialize(buffer, bootstrap);
@@ -13062,6 +13063,8 @@ public:
   {
     if (adoption.servicesSwapped) return;
     adoption.servicesSwapped = true;
+    // The old process is stopping and takes its pairings with it.
+    container->releaseHeldPairings();
     if (thisBrain != nullptr && thisBrain->mesh != nullptr)
     {
       thisBrain->mesh->stopAllSubscriptions(container);
@@ -13090,6 +13093,8 @@ public:
     if (BitseryEngine::deserializeSafe(adoption.bootstrap, bootstrap) == false || bootstrap.plan.uuid != container->uuid) return;
     container->populateActivePairings(bootstrap.plan);
     bootstrap.plan.runtimeReady = false;
+    // The new process starts holding exactly these.
+    container->holdPlanPairings(bootstrap.plan);
     String buffer;
     BitseryEngine::serialize(buffer, bootstrap);
     adoption.bootstrap = buffer;
@@ -13482,6 +13487,7 @@ public:
     {
       if (adoption.rollbackServicesSwapped) return;
       adoption.rollbackServicesSwapped = true;
+      container->releaseHeldPairings();
       if (thisBrain != nullptr && thisBrain->mesh != nullptr)
       {
         thisBrain->mesh->stopAllSubscriptions(container);
@@ -13730,6 +13736,9 @@ public:
     }
 
     const uint128_t uuid = container->uuid;
+    // A Neuron that stopped the old process and then rolled back on its own,
+    // or ran neither binary, starts whatever runs next with no pairings.
+    if (adoption != inPlaceAdoptions.end() && adoption->second.servicesSwapped) container->releaseHeldPairings();
     String reason = {};
     if (result == ContainerInPlaceUpdateResult::failed)
     {

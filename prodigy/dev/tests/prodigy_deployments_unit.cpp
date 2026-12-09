@@ -6112,6 +6112,340 @@ static void testRoutineStatefulInPlaceStartsWithCurrentPairings(TestSuite& suite
   fixture.source = nullptr;
 }
 
+// The subscription pairings each member's process holds, as its Neuron hands
+// them over: those it started with, then every activation and withdrawal the
+// Brain sent its machine, in order.  A withdrawal must name exactly a pairing
+// the process holds.
+struct RoutineStatefulHeldSubscriptions {
+  struct Member {
+    const ContainerView *view = nullptr;
+    Vector<SubscriptionPairing> held;
+    uint32_t bootstraps = 0;
+  };
+  Member members[3] = {};
+  uint64_t cursors[3] = {};
+  uint32_t unmatchedWithdrawals = 0;
+  uint32_t withdrawals = 0;
+  uint32_t activations = 0;
+  String trace = {};
+
+  static bool holds(const Vector<SubscriptionPairing>& held, const SubscriptionPairing& pairing)
+  {
+    for (const SubscriptionPairing& candidate : held)
+      if (candidate.secret == pairing.secret && candidate.address == pairing.address &&
+          candidate.service == pairing.service && candidate.port == pairing.port) return true;
+    return false;
+  }
+
+  static void load(Vector<SubscriptionPairing>& held, const ContainerPlan& plan)
+  {
+    held.clear();
+    for (const auto& [service, pairings] : plan.subscriptionPairings.map)
+      for (const SubscriptionPairing& pairing : pairings) held.push_back(pairing);
+  }
+
+  // The member's Neuron started its next process without pairings.
+  void restartWithNone(const ContainerView *view)
+  {
+    for (Member& member : members)
+      if (member.view == view) member.held.clear();
+  }
+
+  void consume(RoutineStatefulVersionFixture& fixture)
+  {
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      Machine& machine = fixture.machines[index];
+      Member& member = members[index];
+      uint8_t *base = machine.neuron.wBuffer.data();
+      uint8_t *cursor = base + cursors[index];
+      uint8_t *terminal = base + machine.neuron.wBuffer.size();
+      while (cursor < terminal)
+      {
+        Message *message = reinterpret_cast<Message *>(cursor);
+        if (message->size == 0) break;
+        uint8_t *args = message->args;
+        uint8_t *end = message->terminal();
+        uint128_t uuid = 0;
+        if (NeuronTopic(message->topic) == NeuronTopic::updateContainerInPlace)
+        {
+          String serialized = {};
+          NeuronContainerBootstrap bootstrap = {};
+          Message::extractArg<ArgumentNature::fixed>(args, uuid);
+          Message::extractToStringView(args, serialized);
+          if (member.view != nullptr && uuid == member.view->uuid && BitseryEngine::deserializeSafe(serialized, bootstrap))
+          {
+            // The first command of a round is staged while the old process
+            // serves; the one that follows `stopping` starts the new process.
+            member.bootstraps += 1;
+            if ((member.bootstraps % 2) == 0) load(member.held, bootstrap.plan);
+          }
+        }
+        else if (NeuronTopic(message->topic) == NeuronTopic::subscriptionPairing)
+        {
+          Message::extractArg<ArgumentNature::fixed>(args, uuid);
+          SubscriptionPairing pairing = {};
+          uint16_t applicationID = 0;
+          bool activate = false;
+          bool replay = false;
+          if (member.view != nullptr && uuid == member.view->uuid &&
+              ProdigyWire::deserializeSubscriptionPairingControlPayload(args, uint64_t(end - args), pairing.secret, pairing.address,
+                                                                        pairing.service, pairing.port, applicationID, activate, replay))
+          {
+            String line = {};
+            line.snprintf<"m{itoa} activate={itoa} secretLo={itoa} port={itoa}\n"_ctv>(uint64_t(index), uint64_t(activate),
+                                                                                       uint64_t(pairing.secret), uint64_t(pairing.port));
+            trace.append(line);
+            if (activate)
+            {
+              activations += 1;
+              if (holds(member.held, pairing) == false) member.held.push_back(pairing);
+            }
+            else
+            {
+              withdrawals += 1;
+              bool matched = false;
+              for (uint32_t at = 0; at < member.held.size(); ++at)
+              {
+                const SubscriptionPairing& candidate = member.held[at];
+                if (candidate.secret == pairing.secret && candidate.address == pairing.address &&
+                    candidate.service == pairing.service && candidate.port == pairing.port)
+                {
+                  member.held.erase(member.held.begin() + at);
+                  matched = true;
+                  break;
+                }
+              }
+              if (matched == false) unmatchedWithdrawals += 1;
+            }
+          }
+        }
+        cursor += message->size;
+      }
+      cursors[index] = uint64_t(cursor - base);
+    }
+  }
+
+  // Every pairing a process holds is one the Brain still keys, with the same
+  // secret and port: nothing it holds is left without a withdrawal.
+  bool matchesBrain(RoutineStatefulVersionFixture& fixture, uint64_t service) const
+  {
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      const Member& member = members[index];
+      ContainerView *view = const_cast<ContainerView *>(member.view);
+      uint32_t held = 0;
+      for (const SubscriptionPairing& pairing : member.held)
+      {
+        if (pairing.service != service) continue;
+        held += 1;
+        bool live = false;
+        for (uint32_t other = 0; other < 3; ++other)
+        {
+          ContainerView *advertiser = const_cast<ContainerView *>(members[other].view);
+          if (advertiser == view || advertiser->pairingAddress() != pairing.address) continue;
+          auto advertisement = advertiser->advertisements.find(service);
+          live = fixture.brain.mesh->pairingSecretFor(advertiser, view, service) == pairing.secret &&
+              advertisement != advertiser->advertisements.end() && advertisement->second.port == pairing.port;
+        }
+        if (live == false) return false;
+      }
+      if (held != view->subscribedTo.countEntriesFor(service)) return false;
+    }
+    return true;
+  }
+};
+
+// Every member of the shard advertises and subscribes to its siblings from
+// `scheduled`, as the stateful sibling role declares.
+static void routineStatefulDeclareSiblings(RoutineStatefulVersionFixture& fixture, RoutineStatefulHeldSubscriptions& held)
+{
+  const uint64_t sibling = fixture.roles.sibling;
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    ContainerView *member = fixture.members[index];
+    const uint16_t siblingPort = uint16_t(32'300 + index);
+    member->advertisements.emplace(sibling, Advertisement(sibling, ContainerState::scheduled, ContainerState::destroying, siblingPort));
+    member->advertisingOnPorts.insert(siblingPort);
+    member->subscriptions.emplace(sibling, Subscription(sibling, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+  }
+  for (uint32_t index = 0; index < 3; ++index)
+    fixture.brain.mesh->advertise(sibling, fixture.members[index], uint16_t(32'300 + index), false);
+  for (uint32_t index = 0; index < 3; ++index)
+    fixture.brain.mesh->subscribe(sibling, fixture.members[index], SubscriptionNature::all, false);
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    held.members[index].view = fixture.members[index];
+    ContainerPlan running = {};
+    fixture.members[index]->populateActivePairings(running);
+    // Each process was started with these, as a spin hands them over.
+    fixture.members[index]->holdPlanPairings(running);
+    RoutineStatefulHeldSubscriptions::load(held.members[index].held, running);
+    held.cursors[index] = fixture.machines[index].neuron.wBuffer.size();
+  }
+}
+
+static void routineStatefulReportHeldTrace(const RoutineStatefulHeldSubscriptions& held, bool failed)
+{
+  if (failed == false) return;
+  String terminated = {};
+  terminated.assign(held.trace);
+  dprintf(STDOUT_FILENO, "%s", terminated.c_str());
+}
+
+// When an advertiser is updated in place, the withdrawal each sibling
+// receives repeats the exact (secret, address, service, port) of the
+// activation it holds, whether that came from its startup plan or from a
+// runtime activation, and once the rollout is over every sibling holds only
+// the pairings the Brain keys.
+static void testRoutineStatefulInPlaceWithdrawsTheHeldSiblingPairings(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "routine_inplace_sibling_withdrawal_fixture_ready");
+  if (!fixture.ready) return;
+  const uint64_t sibling = fixture.roles.sibling;
+  RoutineStatefulHeldSubscriptions held = {};
+  routineStatefulDeclareSiblings(fixture, held);
+  suite.expect(held.matchesBrain(fixture, sibling) && held.members[0].held.size() == 2,
+               "routine_inplace_sibling_withdrawal_each_member_holds_its_sibling_pairings");
+
+  successor->deploy();
+  held.consume(fixture);
+  bool portsKept = true;
+  uint32_t rounds = 0;
+  for (ContainerView *current = routineStatefulPendingInPlaceMember(successor); current != nullptr && rounds < 3; ++rounds)
+  {
+    const uint16_t portBefore = current->advertisements.contains(sibling) ? current->advertisements.find(sibling)->second.port : 0;
+    successor->containerInPlaceUpdateReceipt(current, ContainerInPlaceUpdateResult::stopping, String());
+    held.consume(fixture);
+    successor->containerInPlaceUpdateReceipt(current, ContainerInPlaceUpdateResult::applied, String());
+    held.consume(fixture);
+    successor->containerIsHealthy(current);
+    held.consume(fixture);
+    successor->containerIsRuntimeReady(current);
+    held.consume(fixture);
+    const uint16_t portAfter = current->advertisements.contains(sibling) ? current->advertisements.find(sibling)->second.port : 0;
+    portsKept = portsKept && portBefore != 0 && portBefore == portAfter;
+    current = routineStatefulPendingInPlaceMember(successor);
+  }
+  const bool failed = held.unmatchedWithdrawals != 0 || held.matchesBrain(fixture, sibling) == false;
+  routineStatefulReportHeldTrace(held, failed);
+  suite.expect(rounds == 3 && successor->state == DeploymentState::running && successor->nHealthy() == 3,
+               "routine_inplace_sibling_withdrawal_rollout_completes");
+  suite.expect(portsKept, "routine_inplace_sibling_withdrawal_each_member_keeps_its_sibling_port");
+  suite.expect(held.withdrawals > 0 && held.unmatchedWithdrawals == 0,
+               "routine_inplace_sibling_withdrawal_repeats_the_secret_and_port_of_the_held_activation");
+  suite.expect(held.matchesBrain(fixture, sibling),
+               "routine_inplace_sibling_withdrawal_leaves_each_member_holding_only_live_pairings");
+  fixture.source = nullptr;
+}
+
+// The same contract when an updated member is rolled back in its container,
+// when its `stopping` notice is lost, and when its Neuron rolls it back.
+static void testRoutineStatefulInPlaceSiblingWithdrawalsAcrossOutcomes(TestSuite& suite)
+{
+  enum class Outcome : uint8_t { healthDeadlineRollback, readyDeadlineRollback, lostStopping, neuronRolledBack, refused };
+  for (Outcome outcome : {Outcome::healthDeadlineRollback, Outcome::readyDeadlineRollback, Outcome::lostStopping,
+                          Outcome::neuronRolledBack, Outcome::refused})
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    ApplicationDeployment *successor = fixture.successor;
+    if (!fixture.ready) return;
+    const uint64_t sibling = fixture.roles.sibling;
+    RoutineStatefulHeldSubscriptions held = {};
+    routineStatefulDeclareSiblings(fixture, held);
+    successor->deploy();
+    held.consume(fixture);
+    ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+    if (member == nullptr)
+    {
+      suite.expect(false, "routine_inplace_sibling_outcomes_adopts_a_member");
+      return;
+    }
+    switch (outcome)
+    {
+      case Outcome::healthDeadlineRollback:
+      case Outcome::readyDeadlineRollback:
+      {
+        successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+        held.consume(fixture);
+        successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+        held.consume(fixture);
+        if (outcome == Outcome::readyDeadlineRollback)
+        {
+          successor->containerIsHealthy(member);
+          held.consume(fixture);
+        }
+        auto adoption = successor->inPlaceAdoptions.find(member->uuid);
+        if (adoption != successor->inPlaceAdoptions.end()) adoption->second.healthDueMs = 0;
+        successor->inPlaceHealthDeadlineExpired();
+        held.consume(fixture);
+        successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+        held.consume(fixture);
+        successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+        held.consume(fixture);
+        if (fixture.source)
+        {
+          fixture.source->containerIsHealthy(member);
+          held.consume(fixture);
+          fixture.source->containerIsRuntimeReady(member);
+          held.consume(fixture);
+        }
+        break;
+      }
+      case Outcome::lostStopping:
+      {
+        successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+        held.consume(fixture);
+        held.restartWithNone(member);
+        successor->containerIsHealthy(member);
+        held.consume(fixture);
+        successor->containerIsRuntimeReady(member);
+        held.consume(fixture);
+        break;
+      }
+      case Outcome::neuronRolledBack:
+      {
+        successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+        held.consume(fixture);
+        successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::rolledBack, "rollback"_ctv);
+        held.consume(fixture);
+        held.restartWithNone(member);
+        if (fixture.source)
+        {
+          fixture.source->containerIsHealthy(member);
+          held.consume(fixture);
+          fixture.source->containerIsRuntimeReady(member);
+          held.consume(fixture);
+        }
+        break;
+      }
+      case Outcome::refused:
+      {
+        successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::refused, "refused"_ctv);
+        held.consume(fixture);
+        break;
+      }
+    }
+    const bool failed = held.unmatchedWithdrawals != 0 || held.matchesBrain(fixture, sibling) == false;
+    if (failed) dprintf(STDOUT_FILENO, "sibling outcome %u\n", unsigned(outcome));
+    routineStatefulReportHeldTrace(held, failed);
+    String label = {};
+    label.snprintf<"routine_inplace_sibling_outcome_{itoa}_withdrawals_repeat_the_held_activation"_ctv>(uint64_t(outcome));
+    String terminated = {};
+    terminated.assign(label);
+    suite.expect(held.unmatchedWithdrawals == 0, terminated.c_str());
+    String liveLabel = {};
+    liveLabel.snprintf<"routine_inplace_sibling_outcome_{itoa}_leaves_only_live_pairings"_ctv>(uint64_t(outcome));
+    terminated.assign(liveLabel);
+    suite.expect(held.matchesBrain(fixture, sibling), terminated.c_str());
+    fixture.source = nullptr;
+  }
+}
+
 static bool routineStatefulMemberRecorded(RoutineStatefulVersionFixture& fixture, const ContainerView *member)
 {
   for (const ProdigyStatefulInPlaceUpdateOperation& operation : fixture.brain.statefulInPlaceUpdateRuntimeState)
@@ -8405,6 +8739,8 @@ int main(void)
     testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
     testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
     testRoutineStatefulInPlaceStartsWithCurrentPairings(suite);
+    testRoutineStatefulInPlaceWithdrawsTheHeldSiblingPairings(suite);
+    testRoutineStatefulInPlaceSiblingWithdrawalsAcrossOutcomes(suite);
     testRoutineStatefulInPlaceHealthDeadlineRollsBack(suite);
     testRoutineStatefulInPlaceRollbackFailuresNameTheMember(suite);
     testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(suite);
@@ -20238,6 +20574,8 @@ int main(void)
   testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
   testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
   testRoutineStatefulInPlaceStartsWithCurrentPairings(suite);
+  testRoutineStatefulInPlaceWithdrawsTheHeldSiblingPairings(suite);
+  testRoutineStatefulInPlaceSiblingWithdrawalsAcrossOutcomes(suite);
   testRoutineStatefulInPlaceHealthDeadlineRollsBack(suite);
   testRoutineStatefulInPlaceRollbackFailuresNameTheMember(suite);
   testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(suite);
