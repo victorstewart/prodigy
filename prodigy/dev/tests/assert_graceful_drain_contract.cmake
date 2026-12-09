@@ -89,6 +89,14 @@ _drain_region("prodigy/neuron/neuron.h" "      case NeuronTimeoutFlags::killCont
 if(NOT _killExpiry MATCHES "ContainerManager::killContainer\\(container\\)")
    string(APPEND _violations "\n  prodigy/neuron/neuron.h: the stop deadline must kill the container's whole cgroup tree")
 endif()
+# Linux 7.1 SIGKILLs every process later cloned (CLONE_INTO_CGROUP) into a
+# cgroup that cgroup.kill was ever written to, and an in-place update restarts
+# its member in the same cgroup after the stop deadline. The kill signals each
+# process in the tree instead.
+_drain_region("prodigy/neuron/containers.h" "  static uint32_t signalContainerCgroupTreeProcesses(" "  static bool prepareColdRestartContainer(" _treeKill)
+if(_treeKill MATCHES "cgroup\\.kill\"" OR NOT _treeKill MATCHES "signalContainerCgroupTreeProcesses\\(tree, SIGKILL\\)")
+   string(APPEND _violations "\n  prodigy/neuron/containers.h: killContainer must signal each process and never write cgroup.kill to a reusable cgroup")
+endif()
 
 if(_violations)
    message(FATAL_ERROR "graceful drain contract violations:${_violations}")

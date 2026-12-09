@@ -14871,6 +14871,31 @@ public:
         if (failureReport)
         {
           failureReport->snprintf<"supplementary group handshake failed for container {itoa}"_ctv>(container->plan.uuid);
+          // A child that failed before the handshake wrote its stage to the
+          // workload's stderr log: name it, or the report says only that the
+          // child is gone.
+          char stage[512];
+          const ssize_t staged = containerOutputLogFDs[1] >= 0 ? pread(containerOutputLogFDs[1], stage, sizeof(stage), 0) : -1;
+          if (staged > 0)
+          {
+            ssize_t end = staged;
+            while (end > 0 && (stage[end - 1] == '\n' || stage[end - 1] == '\0')) end -= 1;
+            failureReport->append(": child: "_ctv);
+            failureReport->append(stage, uint64_t(end));
+          }
+          // Name how the child ended (or that it still runs) before the
+          // kill below hides it.
+          siginfo_t ended = {};
+          bool reaped = false;
+          for (uint32_t attempt = 0; attempt < 200 && reaped == false; attempt += 1)
+          {
+            ended = {};
+            reaped = waitid(P_PID, id_t(container->pid), &ended, WEXITED | WNOHANG | WNOWAIT | __WALL) == 0 && ended.si_pid == container->pid;
+            if (reaped == false) usleep(1'000);
+          }
+          if (reaped == false) failureReport->append("; child still running"_ctv);
+          else if (ended.si_code == CLD_EXITED) failureReport->snprintf_add<"; child exited with code {itoa}"_ctv>(int64_t(ended.si_status));
+          else failureReport->snprintf_add<"; child killed by signal {itoa}"_ctv>(int64_t(ended.si_status));
         }
         close(startupSync[1]);
         if (socs[0] >= 0)
@@ -16184,25 +16209,68 @@ public:
   }
 
 
+  // Never write cgroup.kill to a cgroup a process may later be cloned into.
+  // Linux 7.1 records a CLONE_INTO_CGROUP child's kill sequence from the
+  // parent's cgroup but compares it, after the fork, with the target's, so
+  // once cgroup.kill has been written to a cgroup every process later cloned
+  // into it is SIGKILLed at birth. An in-place update restarts its member in
+  // the same cgroup after the stop deadline kills the old process, so signal
+  // each process in the tree instead, pass after pass, until none remains.
+  static uint32_t signalContainerCgroupTreeProcesses(int directoryFD, int signal, uint32_t depth = 0)
+  {
+    uint32_t signalled = 0;
+    String procs = {};
+    Filesystem::openReadAtClose(directoryFD, "cgroup.procs"_ctv, procs);
+    const char *cursor = procs.c_str();
+    const char *end = cursor + procs.size();
+    while (cursor < end)
+    {
+      char *next = nullptr;
+      const long pid = std::strtol(cursor, &next, 10);
+      if (next == cursor)
+      {
+        cursor += 1;
+        continue;
+      }
+      cursor = next;
+      if (pid > 0 && ::kill(pid_t(pid), signal) == 0) signalled += 1;
+    }
+    if (depth >= 8) return signalled;
+    (void)forEachDirectoryName(directoryFD, [&](const char *name) -> void {
+      const int child = openat(directoryFD, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+      if (child < 0) return;
+      signalled += signalContainerCgroupTreeProcesses(child, signal, depth + 1);
+      close(child);
+    }, nullptr);
+    return signalled;
+  }
+
   // Kill every process in the container's cgroup tree, not only its main
   // process: a child that escaped the main process's exit must not linger.
   static void killContainer(Container *container)
   {
+    int tree = -1;
+    bool ownsTree = false;
     if (container->plan.config.isolatedChildMemoryMB != 0)
     {
       String path;
       prodigyContainerCgroupSlicePath(container->name, path);
-      const int slice = Filesystem::openDirectoryAt(-1, path);
-      if (slice >= 0)
-      {
-        Filesystem::openWriteAtClose(slice, "cgroup.kill"_ctv, "1"_ctv);
-        Filesystem::close(slice);
-      }
+      tree = Filesystem::openDirectoryAt(-1, path);
+      ownsTree = tree >= 0;
     }
-    else if (container->cgroup >= 0)
+    else
     {
-      Filesystem::openWriteAtClose(container->cgroup, "cgroup.kill"_ctv, "1"_ctv);
+      tree = container->cgroup;
     }
+    if (tree < 0) return;
+    // A killed process leaves cgroup.procs as it exits; a pass that finds
+    // none ends the kill. A process forked during one pass dies in the next.
+    for (uint32_t attempt = 0; attempt < 1'000; attempt += 1)
+    {
+      if (signalContainerCgroupTreeProcesses(tree, SIGKILL) == 0) break;
+      usleep(1'000);
+    }
+    if (ownsTree) Filesystem::close(tree);
   }
 
   static bool prepareColdRestartContainer(Container *container, bool *isolatedCoresAllocated,

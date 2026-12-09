@@ -29379,6 +29379,19 @@ static void testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(TestSuit
   const bool cgroupCreated = mkdtemp(cgroupRoot) != nullptr;
   const int cgroupFD = cgroupCreated ? open(cgroupRoot, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
   suite.expect(pidfd >= 0 && cgroupFD >= 0, "neuron_drain_rogue_fixture_opens_pidfd_and_cgroup");
+  // A child that escaped the rogue's exit: the stand-in cgroup lists it with
+  // the rogue, so only the tree kill ends it.
+  const pid_t escapee = fork();
+  if (escapee == 0)
+  {
+    for (;;) pause();
+  }
+  if (cgroupFD >= 0)
+  {
+    String procs = {};
+    procs.snprintf<"{itoa}\n{itoa}\n"_ctv>(int64_t(rogue), int64_t(escapee));
+    Filesystem::openWriteAtClose(cgroupFD, "cgroup.procs"_ctv, procs);
+  }
 
   auto serves = [&]() -> bool {
     const char probe = 'p';
@@ -29432,9 +29445,25 @@ static void testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(TestSuit
     suite.expect(killedAtMs != 0 && elapsedMs >= 14'000 && elapsedMs <= 17'000,
                  "neuron_drain_rogue_is_killed_at_about_15s");
 
-    String cgroupKill = {};
-    if (cgroupFD >= 0) Filesystem::openReadAtClose(cgroupFD, "cgroup.kill"_ctv, cgroupKill);
-    suite.expect(cgroupKill.equal("1"_ctv), "neuron_drain_rogue_kill_also_kills_its_whole_cgroup_tree");
+    // The tree is killed process by process: cgroup.kill would make every
+    // later CLONE_INTO_CGROUP child of the cgroup die at birth on Linux 7.1.
+    siginfo_t escaped = {};
+    bool escapeeKilled = false;
+    for (uint32_t attempt = 0; attempt < 200 && escapeeKilled == false && escapee > 0; ++attempt)
+    {
+      std::memset(&escaped, 0, sizeof(escaped));
+      escapeeKilled = waitid(P_PID, id_t(escapee), &escaped, WEXITED | WNOHANG | WNOWAIT) == 0 && escaped.si_pid == escapee;
+      if (escapeeKilled == false) usleep(5'000);
+    }
+    struct stat cgroupKillStat = {};
+    suite.expect(escapeeKilled && escaped.si_code == CLD_KILLED && escaped.si_status == SIGKILL &&
+                     (cgroupFD < 0 || fstatat(cgroupFD, "cgroup.kill", &cgroupKillStat, 0) != 0),
+                 "neuron_drain_rogue_kill_also_kills_its_whole_cgroup_tree");
+    if (escapee > 0)
+    {
+      if (escapeeKilled == false) kill(escapee, SIGKILL);
+      (void)waitpid(escapee, nullptr, 0);
+    }
 
     if (killedAtMs == 0)
     {
@@ -29465,9 +29494,12 @@ static void testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(TestSuit
   if (cgroupFD >= 0) close(cgroupFD);
   if (cgroupCreated)
   {
-    String killFile = {};
-    killFile.snprintf<"{}/cgroup.kill"_ctv>(String(cgroupRoot));
-    (void)unlink(killFile.c_str());
+    for (const char *leaf : {"cgroup.kill", "cgroup.procs"})
+    {
+      String leafPath = {};
+      leafPath.snprintf<"{}/{}"_ctv>(String(cgroupRoot), String(leaf));
+      (void)unlink(leafPath.c_str());
+    }
     (void)rmdir(cgroupRoot);
   }
 }
