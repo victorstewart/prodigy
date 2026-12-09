@@ -87,8 +87,13 @@ ip link set pwhsink0 up
 
 # Remote public ingress GRO coverage: a GSO frame crosses into pwhgso1, whose
 # single-segment GSO budget makes the kernel software-segment the program's
-# redirected tunnel output back onto pwhgso0.
+# redirected tunnel output back onto pwhgso0.  The unit counts every frame
+# that arrives on pwhgso0, so the pair must carry nothing but that output:
+# without a link-local address the kernel sends no DAD, router solicitation
+# or MLD report across the pair at a time that races the capture window.
 ip link add pwhgso0 type veth peer name pwhgso1
+ip link set pwhgso0 addrgenmode none
+ip link set pwhgso1 addrgenmode none
 ip link set pwhgso1 gso_max_segs 1
 ip link set pwhgso0 up
 ip link set pwhgso1 up

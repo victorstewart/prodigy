@@ -1899,6 +1899,29 @@ static void exerciseHostIngressRemotePortalGROSegments(TestSuite& suite)
     return;
   }
 
+  // The capture below counts every frame that arrives on pwhgso0. IPv6
+  // link-local autoconfiguration (DAD, router solicitation, MLD reports)
+  // would cross the pair on its own timers and land in whichever send's
+  // window it overlaps, so the wrapper must create both links without one.
+  auto linkGeneratesNoIPv6Address = [](const char *ifname) -> bool {
+    char path[128] = {};
+    std::snprintf(path, sizeof(path), "/proc/sys/net/ipv6/conf/%s/addr_gen_mode", ifname);
+    FILE *file = std::fopen(path, "r");
+    if (file == nullptr)
+    {
+      return false;
+    }
+    int mode = -1;
+    const bool parsed = std::fscanf(file, "%d", &mode) == 1;
+    std::fclose(file);
+    return parsed && mode == 1; // IN6_ADDR_GEN_MODE_NONE
+  };
+  if (!suite.require(linkGeneratesNoIPv6Address("pwhgso0") && linkGeneratesNoIPv6Address("pwhgso1"),
+                     "switchboard_host_ingress_gro_links_carry_no_autoconfiguration"))
+  {
+    return;
+  }
+
   String ingressObjectPath = {};
   ingressObjectPath.assign(PRODIGY_TEST_BINARY_DIR);
   ingressObjectPath.append("/host.ingress.router.dev.ebpf.o"_ctv);
