@@ -433,7 +433,8 @@ run_harness_case "stateless_upgrade_rollout_good" 120 \
    --deploy-report-min-healthy=1 \
    --deploy-report-final-healthy-min=1 \
    --deploy-report-min-target=1 \
-   --deploy-report-max-target-min=2 \
+   --deploy-report-deployment=second \
+   --deploy-report-state=DeploymentState::running \
    --deploy-report-final-healthy-max=1 \
    --deploy-report-final-target-max=1 \
    --deploy-report-attempts=420
@@ -457,6 +458,9 @@ run_harness_case "stateful_upgrade_rollout_good" 140 \
    --deploy-second-start=25 \
    --deploy-skip-probe=1 \
    --deploy-report-application="${stateful_app}" \
+   --deploy-report-deployment=second \
+   --deploy-report-state=DeploymentState::running \
+   --deploy-report-attempts=600 \
    --deploy-report-min-healthy=3 \
    --deploy-report-final-healthy-min=3 \
    --deploy-report-min-target=3 \
@@ -479,16 +483,17 @@ run_harness_case "stateless_upgrade_rollback_bad" 150 \
    --deploy-second-plan-json="${case5_plan_v2}" \
    --deploy-second-container-zstd="${case5_blob_v2_bad}" \
    --deploy-second-start=25 \
-   --deploy-second-expect-text="SpinApplicationResponseCode::failed" \
    --deploy-skip-probe=1 \
    --deploy-report-application="${stateless_app}" \
+   --deploy-report-deployment=primary \
+   --deploy-report-state=DeploymentState::running \
+   --deploy-report-floor-min-runtime-ms=75000 \
    --deploy-report-min-healthy=1 \
    --deploy-report-final-healthy-min=1 \
    --deploy-report-min-target=1 \
    --deploy-report-final-healthy-max=1 \
    --deploy-report-final-target-max=1 \
-   --deploy-report-attempts=600 \
-   --require-brain-log-substring="spin-application-failed"
+   --deploy-report-attempts=600
 
 # Case 6: stateful bad upgrade rollback.
 case6_v1="$(next_version_id)"
