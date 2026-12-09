@@ -184,6 +184,7 @@ build_blob_with_binary()
    local app_id="$2"
    local version_id="$3"
    local binary_path="$4"
+   local extra_lines="${5:-}"
    local project_dir="${tmpdir}/artifact-${app_id}-${version_id}"
    local discombobulator_file="${project_dir}/PingPong.DiscombobuFile"
 
@@ -194,6 +195,7 @@ FROM scratch for ${target_arch}
 COPY {bin} ./$(basename "${binary_path}") /root/pingpong_container
 SURVIVE /root/pingpong_container
 EOF
+   [[ -z "${extra_lines}" ]] || printf '%s\n' "${extra_lines}" >> "${discombobulator_file}"
    prodigy_dev_write_common_prodigy_assets "${discombobulator_file}"
    cat >> "${discombobulator_file}" <<'EOF'
 EXECUTE ["/root/pingpong_container"]
@@ -383,8 +385,93 @@ run_harness_case()
 # stateful.allowUpdateInPlace version change: every member is updated inside
 # its own container.  The harness asserts, read-only through Mothership, the
 # same container UUIDs, cgroups and storage before and after, a restarted
-# process in each, and that at most the one member being updated is ever out
-# of service.
+# process in each, at most one member unhealthy at a time, and that clients
+# keep reaching the store throughout: a stateless relay subscribed to every
+# member's client service (all-masters, so every member serves clients) is
+# probed on the public endpoint and must always reach at least all but one
+# member, and every member at the new deployment afterwards.
+write_inplace_stateful_plan()
+{
+   cat > "$1" <<EOF
+{
+  "name": "${stateful_app}",
+  "config": {
+    "type": "ApplicationType::stateful",
+    "architecture": "${target_arch}",
+    "filesystemMB": 64,
+    "storageMB": 64,
+    "memoryMB": 256,
+    "isolateCPUs": false,
+    "nLogicalCores": 1,
+    "msTilHealthy": 2000,
+    "sTilHealthcheck": 3,
+    "sTilKillable": 30
+  },
+  "useHostNetworkNamespace": false,
+  "apiCredentials": {
+    "requiredCredentialNames": []
+  },
+  "minimumSubscriberCapacity": 1024,
+  "isStateful": true,
+  "canaryCount": 0,
+  "canariesMustLiveForMinutes": 1,
+  "stateful": {
+    "allowUpdateInPlace": true,
+    "neverShard": true,
+    "writerMode": "allMasters"
+  },
+  "moveConstructively": true,
+  "requiresDatacenterUniqueTag": false
+}
+EOF
+}
+
+write_inplace_relay_plan()
+{
+   cat > "$1" <<EOF
+{
+  "name": "${secondary_app}",
+  "config": {
+    "type": "ApplicationType::stateless",
+    "architecture": "${target_arch}",
+    "filesystemMB": 64,
+    "storageMB": 64,
+    "memoryMB": 256,
+    "isolateCPUs": false,
+    "nLogicalCores": 1,
+    "msTilHealthy": 2000,
+    "sTilHealthcheck": 3,
+    "sTilKillable": 30
+  },
+  "useHostNetworkNamespace": false,
+  "apiCredentials": {
+    "requiredCredentialNames": []
+  },
+  "minimumSubscriberCapacity": 1024,
+  "isStateful": false,
+  "canaryCount": 0,
+  "canariesMustLiveForMinutes": 1,
+  "stateless": {
+    "nBase": 1,
+    "maxPerRackRatio": 1.0,
+    "maxPerMachineRatio": 1.0,
+    "moveableDuringCompaction": false
+  },
+  "subscriptions": [
+    {
+      "service": "\${service:${stateful_app}/clients}",
+      "startAt": "ContainerState::scheduled",
+      "stopAt": "ContainerState::destroying",
+      "nature": "SubscriptionNature::all"
+    }
+  ],
+$(prodigy_dev_public_endpoint_wormholes_json 19090)
+  "moveConstructively": true,
+  "requiresDatacenterUniqueTag": false
+}
+EOF
+}
+
 if [[ -n "${ONLY_CASE}" && "${ONLY_CASE}" != stateful_upgrade_in_place_same_containers ]]
 then
    echo "FAIL: unknown --only-case ${ONLY_CASE}"
@@ -392,22 +479,32 @@ then
 fi
 inplace_v1="$(next_version_id)"
 inplace_v2="$(next_version_id)"
+inplace_relay="$(next_version_id)"
 inplace_plan_v1="${tmpdir}/inplace.v1.plan.json"
 inplace_plan_v2="${tmpdir}/inplace.v2.plan.json"
+inplace_plan_relay="${tmpdir}/inplace.relay.plan.json"
 inplace_blob_v1="${tmpdir}/inplace.v1.container.zst"
 inplace_blob_v2="${tmpdir}/inplace.v2.container.zst"
-write_stateful_plan "${inplace_plan_v1}" "${stateful_app_id}" 1 256 64 0 1 true
-write_stateful_plan "${inplace_plan_v2}" "${stateful_app_id}" 1 256 64 0 1 true
-build_blob_with_binary "${inplace_blob_v1}" "${stateful_app_id}" "${inplace_v1}" "${PINGPONG_BIN}"
-build_blob_with_binary "${inplace_blob_v2}" "${stateful_app_id}" "${inplace_v2}" "${PINGPONG_ALT_BIN}"
-run_harness_case "stateful_upgrade_in_place_same_containers" 300 \
+inplace_blob_relay="${tmpdir}/inplace.relay.container.zst"
+write_inplace_stateful_plan "${inplace_plan_v1}"
+write_inplace_stateful_plan "${inplace_plan_v2}"
+write_inplace_relay_plan "${inplace_plan_relay}"
+build_blob_with_binary "${inplace_blob_v1}" "${stateful_app_id}" "${inplace_v1}" "${PINGPONG_BIN}" "ENV PINGPONG_SERVE_STATEFUL_CLIENTS=1"
+build_blob_with_binary "${inplace_blob_v2}" "${stateful_app_id}" "${inplace_v2}" "${PINGPONG_ALT_BIN}" "ENV PINGPONG_SERVE_STATEFUL_CLIENTS=1"
+build_blob_with_binary "${inplace_blob_relay}" "${secondary_app_id}" "${inplace_relay}" "${PINGPONG_BIN}" "ENV PINGPONG_RELAY=1"
+run_harness_case "stateful_upgrade_in_place_same_containers" 360 \
    --deploy-plan-json="${inplace_plan_v1}" \
    --deploy-container-zstd="${inplace_blob_v1}" \
+   --deploy-relay-plan-json="${inplace_plan_relay}" \
+   --deploy-relay-container-zstd="${inplace_blob_relay}" \
    --deploy-second-plan-json="${inplace_plan_v2}" \
    --deploy-second-container-zstd="${inplace_blob_v2}" \
    --deploy-second-start=25 \
    --deploy-second-expect-in-place=1 \
-   --deploy-skip-probe=1 \
+   "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
+   --deploy-ping-port=19090 \
+   --deploy-ping-payload=ping \
+   --deploy-ping-expect=pong \
    --deploy-report-application="${stateful_app}" \
    --deploy-report-min-healthy=3 \
    --deploy-report-final-healthy-min=3 \

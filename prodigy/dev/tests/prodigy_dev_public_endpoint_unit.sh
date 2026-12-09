@@ -47,6 +47,11 @@ expect_reject endpoint-without-boundary "a public deployment endpoint is served 
 expect_reject endpoint-without-wormhole "a public deployment endpoint requires the primary plan to declare a wormhole" \
    --deploy-plan-json="${work}/plain.plan.json" --deploy-container-zstd="${work}/app.container.zst" \
    --enable-fake-ipv4-boundary=1 --deploy-public-endpoint=1 --deploy-ping-port=19090
+# With a relay, the harness reaches the relay, so the relay must be public.
+expect_reject relay-without-wormhole "a public deployment endpoint requires the relay plan to declare a wormhole" \
+   --deploy-plan-json="${work}/public.plan.json" --deploy-container-zstd="${work}/app.container.zst" \
+   --deploy-relay-plan-json="${work}/plain.plan.json" --deploy-relay-container-zstd="${work}/app.container.zst" \
+   --enable-fake-ipv4-boundary=1 --deploy-public-endpoint=1 --deploy-ping-port=19090
 expect_reject unknown-report-state "--deploy-report-state must name a live DeploymentState" \
    --deploy-report-application=HarnessApp.40 --deploy-report-state=DeploymentState::failed
 expect_reject report-state-without-application "--deploy-report-state requires --deploy-report-application" \

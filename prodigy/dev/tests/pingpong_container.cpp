@@ -11,6 +11,7 @@
 #include <networking/ring.h>
 #include <prodigy/neuron.hub.h>
 
+#include <algorithm>
 #include <atomic>
 #include <arpa/inet.h>
 #include <cstdio>
@@ -155,6 +156,141 @@ static uint64_t pingPongHandlerFineBucketMetricKey(void)
   return key;
 }
 
+// One paired advertiser of the service a relay subscribes to.
+struct PingPongRelayTarget {
+  uint128_t secret = 0;
+  uint128_t address = 0;
+  uint16_t port = 0;
+};
+
+static void pingPongAppendDecimal128(String& out, uint128_t value)
+{
+  char digits[40];
+  uint32_t length = 0;
+  do
+  {
+    digits[length++] = char('0' + uint32_t(value % 10));
+    value /= 10;
+  } while (value != 0 && length < sizeof(digits));
+  while (length > 0)
+  {
+    out.append(uint8_t(digits[--length]));
+  }
+}
+
+// Asks every paired member "member" in parallel, bounded by one deadline, and
+// builds one line naming each member that answered:
+//   relay paired=N answered=M reach>=1 .. reach>=M member=U@D; ...
+// A pairing the Brain withdrew is already gone from the target list, so a
+// member counts as unreachable only while it is still advertised.
+static void pingPongRelayOnce(const std::vector<PingPongRelayTarget>& targets, String& reply, String& members, uint32_t& answered)
+{
+  struct Pending {
+    int fd = -1;
+    bool sent = false;
+    std::string line;
+  };
+  std::vector<Pending> pending(targets.size());
+  for (size_t index = 0; index < targets.size(); ++index)
+  {
+    int fd = ::socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP);
+    if (fd < 0) continue;
+    struct sockaddr_in6 remote = {};
+    remote.sin6_family = AF_INET6;
+    remote.sin6_port = htons(targets[index].port);
+    memcpy(&remote.sin6_addr, &targets[index].address, 16);
+    if (::connect(fd, reinterpret_cast<struct sockaddr *>(&remote), sizeof(remote)) != 0 && errno != EINPROGRESS)
+    {
+      ::close(fd);
+      continue;
+    }
+    pending[index].fd = fd;
+  }
+
+  struct timespec start = {};
+  clock_gettime(CLOCK_MONOTONIC, &start);
+  constexpr int64_t deadlineMs = 900;
+  for (;;)
+  {
+    std::vector<struct pollfd> fds;
+    std::vector<size_t> owners;
+    for (size_t index = 0; index < pending.size(); ++index)
+    {
+      Pending& entry = pending[index];
+      if (entry.fd < 0) continue;
+      fds.push_back({entry.fd, short(entry.sent ? POLLIN : POLLOUT), 0});
+      owners.push_back(index);
+    }
+    if (fds.empty()) break;
+    struct timespec now = {};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const int64_t elapsedMs = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1'000'000;
+    if (elapsedMs >= deadlineMs) break;
+    if (::poll(fds.data(), fds.size(), int(deadlineMs - elapsedMs)) <= 0) break;
+    for (size_t slot = 0; slot < fds.size(); ++slot)
+    {
+      if (fds[slot].revents == 0) continue;
+      Pending& entry = pending[owners[slot]];
+      if (entry.sent == false)
+      {
+        int error = 0;
+        socklen_t errorLength = sizeof(error);
+        if ((fds[slot].revents & (POLLERR | POLLHUP)) ||
+            getsockopt(entry.fd, SOL_SOCKET, SO_ERROR, &error, &errorLength) != 0 || error != 0 ||
+            ::send(entry.fd, "member\n", 7, MSG_NOSIGNAL) != 7)
+        {
+          ::close(entry.fd);
+          entry.fd = -1;
+          continue;
+        }
+        entry.sent = true;
+        continue;
+      }
+      char buffer[256];
+      const ssize_t got = ::recv(entry.fd, buffer, sizeof(buffer), 0);
+      if (got <= 0)
+      {
+        ::close(entry.fd);
+        entry.fd = -1;
+        continue;
+      }
+      entry.line.append(buffer, size_t(got));
+      if (entry.line.find('\n') != std::string::npos || entry.line.size() > 200)
+      {
+        ::close(entry.fd);
+        entry.fd = -1;
+      }
+    }
+  }
+
+  std::vector<std::string> answers;
+  for (Pending& entry : pending)
+  {
+    if (entry.fd >= 0) ::close(entry.fd);
+    const size_t newline = entry.line.find('\n');
+    if (newline == std::string::npos || entry.line.compare(0, 7, "member ") != 0) continue;
+    answers.push_back(entry.line.substr(7, newline - 7));
+  }
+  std::sort(answers.begin(), answers.end());
+  answered = uint32_t(answers.size());
+  members.clear();
+  for (const std::string& answer : answers)
+  {
+    members.append("member="_ctv);
+    members.append(answer.data(), answer.size());
+    members.append(";"_ctv);
+  }
+  reply.clear();
+  reply.snprintf<"relay paired={itoa} answered={itoa}"_ctv>(uint64_t(targets.size()), uint64_t(answered));
+  for (uint32_t reach = 1; reach <= answered; ++reach)
+  {
+    reply.snprintf_add<" reach>={itoa}"_ctv>(uint64_t(reach));
+  }
+  reply.append(" "_ctv);
+  reply.append(members);
+  reply.append("\n"_ctv);
+}
+
 class PingPongServer : public RingMultiplexer {
 private:
 
@@ -169,6 +305,10 @@ private:
   uint64_t requestMetricKey = 0;
   bool readyReassertedOnTraffic = false;
   bool ipv6Listener = false;
+  const std::vector<PingPongRelayTarget> *relayTargets = nullptr;
+  String lastRelayMembers;
+  bool relayLogged = false;
+  uint64_t relayPasses = 0;
 
 #if PRODIGY_PINGPONG_REQUIRE_GOOGLE_EGRESS == 1
   bool googleProbeComplete = false;
@@ -947,6 +1087,35 @@ private:
         client->wBuffer.append(head + 9, lineLength - 9);
         client->wBuffer.append('\n');
       }
+      else if (lineLength == 6 && memcmp(head, "member", 6) == 0 && metricsSink != nullptr)
+      {
+        // A relay's question to a paired member: which container and
+        // deployment answered, as the Neuron identified this process.
+        String member = {};
+        member.append("member "_ctv);
+        pingPongAppendDecimal128(member, metricsSink->parameters.uuid);
+        member.snprintf_add<"@{itoa}\n"_ctv>(metricsSink->parameters.deploymentID);
+        client->wBuffer.append(member);
+      }
+      else if (lineLength == 5 && memcmp(head, "relay", 5) == 0 && relayTargets != nullptr)
+      {
+        String reply = {};
+        String members = {};
+        uint32_t answered = 0;
+        pingPongRelayOnce(*relayTargets, reply, members, answered);
+        relayPasses += 1;
+        if (relayLogged == false || members.equal(lastRelayMembers) == false)
+        {
+          // Each change of the answering set, read back through Mothership's
+          // containerLogs.
+          std::fprintf(stderr, "pingpong-relay pass=%llu paired=%zu answered=%u %s\n",
+                       (unsigned long long)relayPasses, relayTargets->size(), answered, members.c_str());
+          std::fflush(stderr);
+          lastRelayMembers.assign(members);
+          relayLogged = true;
+        }
+        client->wBuffer.append(reply);
+      }
       else if (lineLength == 4 && memcmp(head, "ping", 4) == 0)
       {
 #if PRODIGY_PINGPONG_REQUIRE_GOOGLE_EGRESS == 1
@@ -1022,6 +1191,11 @@ public:
   void useIPv6Listener(void)
   {
     ipv6Listener = true;
+  }
+
+  void relayTo(const std::vector<PingPongRelayTarget> *targets)
+  {
+    relayTargets = targets;
   }
 
   void start()
@@ -1180,6 +1354,26 @@ private:
   uint32_t currentMemoryMB = 0;
   uint32_t currentStorageMB = 0;
   std::vector<uint8_t> memoryReservation;
+  std::vector<PingPongRelayTarget> relayTargets;
+
+  void applyRelayPairing(uint128_t secret, uint128_t address, uint16_t port, bool activate)
+  {
+    for (auto it = relayTargets.begin(); it != relayTargets.end(); ++it)
+    {
+      if (it->secret != secret) continue;
+      if (activate)
+      {
+        it->address = address;
+        it->port = port;
+      }
+      else
+      {
+        relayTargets.erase(it);
+      }
+      return;
+    }
+    if (activate) relayTargets.push_back({secret, address, port});
+  }
 
   bool probeCpuCapacity(uint16_t nLogicalCores)
   {
@@ -1389,6 +1583,13 @@ public:
     armPeriodicMetricTick();
   }
 
+  void subscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID, bool activate) override
+  {
+    (void)service;
+    (void)applicationID;
+    applyRelayPairing(secret, address, port, activate);
+  }
+
   void beginShutdown(void) override
   {
 #if PRODIGY_PINGPONG_IGNORE_SHUTDOWN == 1
@@ -1588,6 +1789,12 @@ public:
       }
     }
 
+    // A stateful member serves its clients on the port Prodigy assigned to
+    // its client advertisement; a relay forwards each "relay" probe to every
+    // member its subscription pairs it with.
+    const bool serveStatefulClients = getenv("PINGPONG_SERVE_STATEFUL_CLIENTS") != nullptr;
+    const bool relay = getenv("PINGPONG_RELAY") != nullptr;
+
     if (!prepareStorageHandoffFixture())
     {
       basics_log("storage-handoff-fixture failed before readiness\n");
@@ -1607,6 +1814,29 @@ public:
     neuronHub = std::make_unique<NeuronHub>(this);
     neuronHub->fillFromMainArgs(argc, argv);
     neuronHub->afterRing();
+    if (serveStatefulClients)
+    {
+      const uint64_t client = neuronHub->parameters.statefulMeshRoles.client;
+      auto assigned = neuronHub->parameters.advertisesOnPorts.find(client);
+      if (client == 0 || assigned == neuronHub->parameters.advertisesOnPorts.end() || assigned->second == 0)
+      {
+        basics_log("PingPongContainer::prepare stateful client advertisement has no port\n");
+        std::exit(EXIT_FAILURE);
+      }
+      server.useIPv6Listener();
+      server.setPort(assigned->second);
+    }
+    if (relay)
+    {
+      for (const auto& [service, pairings] : neuronHub->parameters.subscriptionPairings)
+      {
+        for (const SubscriptionPairing& pairing : pairings)
+        {
+          applyRelayPairing(pairing.secret, pairing.address, pairing.port, true);
+        }
+      }
+      server.relayTo(&relayTargets);
+    }
     currentLogicalCores = neuronHub->parameters.nLogicalCores;
     currentMemoryMB = neuronHub->parameters.memoryMB;
     currentStorageMB = neuronHub->parameters.storageMB;

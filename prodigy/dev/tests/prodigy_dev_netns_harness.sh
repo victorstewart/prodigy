@@ -99,6 +99,11 @@ deploy_second_expect_accept=1
 deploy_second_expect_text=
 deploy_second_container_log_receipt=
 deploy_second_expect_in_place=0
+# A stateless relay subscribed to the in-place application's client service,
+# deployed after the primary and served on the public endpoint: clients reach
+# the stateful members only through it.
+deploy_relay_plan_json=
+deploy_relay_container_zstd=
 deploy_third_plan_json=
 deploy_third_container_zstd=
 deploy_third_start=0
@@ -214,7 +219,7 @@ do
       --fault-wait-timeout=*)
          fault_wait_timeout="${1#*=}"
          ;;
-      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*)
+      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*|--deploy-relay-plan-json=*|--deploy-relay-container-zstd=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
@@ -337,7 +342,7 @@ then
 fi
 harness_public_prefix_placeholder=__HARNESS_PUBLIC_ROUTABLE_PREFIX_UUID__
 deploy_plan_files=()
-for plan in "${deploy_plan_json}" "${deploy_second_plan_json}" "${deploy_third_plan_json}" "${deploy_fourth_plan_json}"
+for plan in "${deploy_plan_json}" "${deploy_relay_plan_json}" "${deploy_second_plan_json}" "${deploy_third_plan_json}" "${deploy_fourth_plan_json}"
 do
    [[ -z "${plan}" ]] || deploy_plan_files+=("${plan}")
 done
@@ -346,8 +351,11 @@ then
    [[ -z "${upgrade_qualification_case}" ]] || fail "upgrade qualification owns its public endpoint"
    [[ "${enable_fake_ipv4_boundary}" == 1 ]] ||
       fail "a public deployment endpoint is served through the fake IPv4 boundary and requires it"
-   [[ -n "${deploy_plan_json}" ]] && rg -qF "${harness_public_prefix_placeholder}" "${deploy_plan_json}" ||
-      fail "a public deployment endpoint requires the primary plan to declare a wormhole on ${harness_public_prefix_placeholder}"
+   # With a relay, the relay is what the harness reaches; otherwise the primary.
+   public_plan="${deploy_relay_plan_json:-${deploy_plan_json}}"
+   public_role="${deploy_relay_plan_json:+relay}"
+   [[ -n "${public_plan}" ]] && rg -qF "${harness_public_prefix_placeholder}" "${public_plan}" ||
+      fail "a public deployment endpoint requires the ${public_role:-primary} plan to declare a wormhole on ${harness_public_prefix_placeholder}"
 else
    for plan in "${deploy_plan_files[@]}"
    do
@@ -360,6 +368,12 @@ fi
 if [[ "${deploy_ping_port}" -gt 0 && "${deploy_skip_probe}" == 0 && "${deploy_public_endpoint}" == 0 && -z "${upgrade_qualification_case}" ]]
 then
    fail "application probes require --deploy-public-endpoint=1 or --deploy-skip-probe=1"
+fi
+if [[ -n "${deploy_relay_plan_json}" || -n "${deploy_relay_container_zstd}" ]]
+then
+   [[ -n "${deploy_relay_plan_json}" && -n "${deploy_relay_container_zstd}" ]] || fail "a relay deployment requires both plan and container"
+   [[ "${deploy_second_expect_in_place}" == 1 && "${deploy_public_endpoint}" == 1 && "${deploy_ping_port}" -gt 0 ]] ||
+      fail "a relay deployment serves in-place observation on the public endpoint and needs a probe port"
 fi
 if [[ "${update_continuity_probe}" == 1 ]]
 then
@@ -813,6 +827,7 @@ application_name_for_plan()
    echo "${value}"
 }
 
+declare -A prepared_application_kinds=()
 resolved_plan=
 resolved_application=
 resolved_application_id=
@@ -864,6 +879,7 @@ prepare_plan()
    then
       kind=stateful
    fi
+   prepared_application_kinds["${resolved_application}"]="${kind}"
    local ref
    while IFS= read -r ref
    do
@@ -875,13 +891,32 @@ prepare_plan()
       local service="${body#*/}"
       service="${service%.group[0-9]*}"
       local service_request
+      # A reference to another application's service takes that
+      # application's kind; a stateful role name takes its canonical slot
+      # (MeshStatefulRole), the prefix Prodigy derives for that role.
+      local service_kind="${prepared_application_kinds[${app}]:-${kind}}"
+      local role_slot=0
+      if [[ "${service_kind}" == stateful ]]
+      then
+         case "${service}" in
+            clients) role_slot=1 ;;
+            siblings) role_slot=2 ;;
+            cousins) role_slot=3 ;;
+            seeding) role_slot=4 ;;
+            sharding) role_slot=5 ;;
+         esac
+      fi
       if [[ "${app}" == "${resolved_application}" ]]
       then
-         service_request="$(jq -nc --arg app "${app}" --arg service "${service}" --arg kind "${kind}" --argjson appID "${reserved}" \
+         service_request="$(jq -nc --arg app "${app}" --arg service "${service}" --arg kind "${service_kind}" --argjson appID "${reserved}" \
             '{applicationName:$app,applicationID:$appID,serviceName:$service,kind:$kind}')"
       else
-         service_request="$(jq -nc --arg app "${app}" --arg service "${service}" --arg kind "${kind}" \
+         service_request="$(jq -nc --arg app "${app}" --arg service "${service}" --arg kind "${service_kind}" \
             '{applicationName:$app,serviceName:$service,kind:$kind}')"
+      fi
+      if [[ "${role_slot}" != 0 ]]
+      then
+         service_request="$(jq -c --argjson slot "${role_slot}" '. + {requestedServiceSlot:$slot}' <<< "${service_request}")"
       fi
       local service_log="${tmpdir}/reserve-service-${label}-$(tr '/ ' '__' <<< "${body}").log"
       if ! "${mothership_bin}" reserveServiceID "${cluster_name}" "${service_request}" >"${service_log}" 2>&1 ||
@@ -1078,7 +1113,7 @@ then
       deploy_plan_json="${tmpdir}/upgrade-qualification-plan.json"
       echo "UPGRADE_QUALIFICATION endpoint=${upgrade_public_address} routablePrefix=${upgrade_routable_uuid}"
    else
-      for plan_variable in deploy_plan_json deploy_second_plan_json deploy_third_plan_json deploy_fourth_plan_json
+      for plan_variable in deploy_plan_json deploy_relay_plan_json deploy_second_plan_json deploy_third_plan_json deploy_fourth_plan_json
       do
          plan="${!plan_variable}"
          [[ -n "${plan}" ]] && rg -qF "${harness_public_prefix_placeholder}" "${plan}" || continue
@@ -1093,6 +1128,15 @@ if [[ -n "${deploy_plan_json}" || -n "${deploy_container_zstd}" ]]
 then
    [[ -n "${deploy_plan_json}" && -n "${deploy_container_zstd}" ]] || fail "primary deployment requires both plan and container"
    deploy_one primary "${deploy_plan_json}" "${deploy_container_zstd}" "${deploy_expect_accept}" "${deploy_expect_text}"
+fi
+in_place_application="${resolved_application}"
+in_place_application_id="${resolved_application_id}"
+in_place_primary_version="${deploy_assigned_version}"
+relay_application=
+if [[ -n "${deploy_relay_plan_json}" ]]
+then
+   deploy_one relay "${deploy_relay_plan_json}" "${deploy_relay_container_zstd}" 1 ""
+   relay_application="${resolved_application}"
 fi
 # Same-container update observation, read-only through Mothership: the
 # application report names its container UUIDs, and each pingpong member logs
@@ -1120,28 +1164,53 @@ in_place_field()
    sed -n -E "s/.*(^| )${key}=([^ ]+).*/\\2/p" <<< "${line}"
 }
 
+relay_probe()
+{
+   timeout 5s "${mothership_bin}" probeTestCluster "${cluster_name}" "${upgrade_public_address}" "${deploy_ping_port}" \
+      relay "$1" 3000 0 >/dev/null 2>&1
+}
+
+# Each round: the healthy member count Mothership reports, then two client
+# probes through the relay on the public endpoint, one requiring any member
+# to answer and one requiring all but at most one.
 in_place_probe_loop()
 {
-   local stop="$1" out="$2" sample="${2}.report" healthy
+   local stop="$1" out="$2" members="$3" sample="${2}.report" healthy any most
    while [[ ! -e "${stop}" ]]
    do
-      if application_report "${resolved_application}" "${sample}"
+      healthy=
+      if application_report "${in_place_application}" "${sample}"
       then
          healthy="$(sed -n -E 's/^[[:space:]]*nHealthy: ([0-9]+)$/\1/p' "${sample}" | head -n 1)"
-         [[ -z "${healthy}" ]] || echo "$(date +%s%N) ${healthy}" >>"${out}"
       fi
+      any=0
+      most=0
+      relay_probe "contains:reach>=1" && any=1
+      relay_probe "contains:reach>=$((members - 1))" && most=1
+      echo "$(date +%s%N) ${healthy:-none} ${any} ${most}" >>"${out}"
       sleep 0.2
    done
 }
 
+# The relay answer that names every member at one deployment.
+in_place_members_expected()
+{
+   local deployment="$1" uuid expected="contains:"
+   while read -r uuid
+   do
+      expected+="member=${uuid}@${deployment};|"
+   done <"${tmpdir}/inplace-before-uuids"
+   echo "${expected%|}"
+}
+
 in_place_capture_before()
 {
-   local attempt members
-   [[ -n "${resolved_application}" ]] || fail "in-place observation needs a deployed application"
+   local attempt members expected
+   [[ -n "${in_place_application}" && -n "${relay_application}" ]] || fail "in-place observation needs a deployed application and its relay"
    for attempt in $(seq 1 60)
    do
-      if application_report "${resolved_application}" "${tmpdir}/inplace-before-report.log" &&
-         container_logs "${resolved_application}" "${tmpdir}/inplace-before-logs.log"
+      if application_report "${in_place_application}" "${tmpdir}/inplace-before-report.log" &&
+         container_logs "${in_place_application}" "${tmpdir}/inplace-before-logs.log"
       then
          in_place_report_uuids "${tmpdir}/inplace-before-report.log" >"${tmpdir}/inplace-before-uuids"
          in_place_identities "${tmpdir}/inplace-before-logs.log" >"${tmpdir}/inplace-before-identities"
@@ -1155,10 +1224,17 @@ in_place_capture_before()
       fail "in-place observation could not read every member's identity before the update"
    rg -q "^[[:space:]]*nHealthy: ${members}\$" "${tmpdir}/inplace-before-report.log" ||
       fail "in-place observation: not every member was healthy before the update"
-   echo "INPLACE_BEFORE members=${members} version=${deploy_assigned_version}"
+   expected="$(in_place_members_expected "$(( (in_place_application_id << 48) | in_place_primary_version ))")"
+   for attempt in $(seq 1 90)
+   do
+      relay_probe "${expected}" && break
+      sleep 1
+   done
+   relay_probe "${expected}" || fail "in-place observation: the relay did not reach every member before the update"
+   echo "INPLACE_BEFORE members=${members} version=${in_place_primary_version} relay=${relay_application} relayReachesAll=1"
    sed 's/^/INPLACE_BEFORE_IDENTITY /' "${tmpdir}/inplace-before-identities"
    rm -f "${tmpdir}/inplace-probe.stop" "${tmpdir}/inplace-probe.log"
-   in_place_probe_loop "${tmpdir}/inplace-probe.stop" "${tmpdir}/inplace-probe.log" &
+   in_place_probe_loop "${tmpdir}/inplace-probe.stop" "${tmpdir}/inplace-probe.log" "${members}" &
    in_place_probe_pid=$!
 }
 
@@ -1171,8 +1247,8 @@ in_place_assert_after()
    for attempt in $(seq 1 300)
    do
       restarted=0
-      if application_report "${resolved_application}" "${tmpdir}/inplace-after-report.log" &&
-         container_logs "${resolved_application}" "${tmpdir}/inplace-after-logs.log"
+      if application_report "${in_place_application}" "${tmpdir}/inplace-after-report.log" &&
+         container_logs "${in_place_application}" "${tmpdir}/inplace-after-logs.log"
       then
          in_place_report_uuids "${tmpdir}/inplace-after-report.log" >"${tmpdir}/inplace-after-uuids"
          in_place_identities "${tmpdir}/inplace-after-logs.log" >"${tmpdir}/inplace-after-identities"
@@ -1212,14 +1288,30 @@ in_place_assert_after()
    done <"${tmpdir}/inplace-before-identities"
    echo "INPLACE_ASSERT same_cgroup_and_storage members=${members}"
    rounds="$(wc -l <"${tmpdir}/inplace-probe.log")"
-   minimum="$(awk 'NR == 1 || $2 < minimum { minimum = $2 } END { print minimum + 0 }' "${tmpdir}/inplace-probe.log")"
-   echo "INPLACE_PROBE rounds=${rounds} minimumServing=${minimum} members=${members}"
-   [[ "${rounds}" -ge 5 ]] || fail "in-place observation: too few serving samples (${rounds})"
+   minimum="$(awk '$2 != "none" && (seen == 0 || $2 < minimum) { minimum = $2; seen = 1 } END { print minimum + 0 }' "${tmpdir}/inplace-probe.log")"
+   local anyFailures mostFailures
+   anyFailures="$(awk '$3 != 1' "${tmpdir}/inplace-probe.log" | wc -l)"
+   mostFailures="$(awk '$4 != 1' "${tmpdir}/inplace-probe.log" | wc -l)"
+   echo "INPLACE_PROBE rounds=${rounds} minimumHealthy=${minimum} members=${members} relayAnyFailures=${anyFailures} relayAllButOneFailures=${mostFailures}"
+   [[ "${rounds}" -ge 5 ]] || fail "in-place observation: too few probe rounds (${rounds})"
    [[ "${minimum}" -ge $((members - 1)) && "${minimum}" -ge 1 ]] ||
-      fail "in-place observation: a sample found only ${minimum} of ${members} members serving"
-   [[ "$(tail -n 1 "${tmpdir}/inplace-probe.log" | awk '{ print $2 }')" == "${members}" ]] ||
-      fail "in-place observation: not every member served after the update"
-   echo "INPLACE_ASSERT at_most_one_member_out rounds=${rounds} minimumServing=${minimum}"
+      fail "in-place observation: a sample found only ${minimum} of ${members} members healthy"
+   echo "INPLACE_ASSERT at_most_one_member_unhealthy rounds=${rounds} minimumHealthy=${minimum}"
+   [[ "${anyFailures}" == 0 ]] ||
+      fail "in-place observation: ${anyFailures} client probe rounds through the relay reached no member"
+   echo "INPLACE_ASSERT continuous_client_success rounds=${rounds}"
+   [[ "${mostFailures}" == 0 ]] ||
+      fail "in-place observation: ${mostFailures} client probe rounds reached fewer than $((members - 1)) of ${members} members"
+   echo "INPLACE_ASSERT at_most_one_member_unreachable rounds=${rounds}"
+   local successorDeployment
+   successorDeployment="$(( (in_place_application_id << 48) | version ))"
+   relay_probe "$(in_place_members_expected "${successorDeployment}")" ||
+      fail "in-place observation: not every member answered clients at deployment ${successorDeployment} after the update"
+   echo "INPLACE_ASSERT every_member_answers_after_update deployment=${successorDeployment}"
+   if container_logs "${relay_application}" "${tmpdir}/inplace-relay-logs.log"
+   then
+      rg -o 'pingpong-relay .*' "${tmpdir}/inplace-relay-logs.log" | sed 's/^/INPLACE_RELAY /' || true
+   fi
 }
 
 if [[ -n "${deploy_second_plan_json}" || -n "${deploy_second_container_zstd}" ]]
