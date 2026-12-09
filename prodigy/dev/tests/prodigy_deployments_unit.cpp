@@ -5691,6 +5691,65 @@ static RoutineStatefulNeuronFrames routineStatefulNeuronFrames(Machine& machine,
   return frames;
 }
 
+// Every in-place command the Brain queued to this machine for the member, in
+// order.
+static Vector<NeuronContainerBootstrap> routineStatefulInPlaceBootstraps(Machine& machine, const ContainerView *member)
+{
+  Vector<NeuronContainerBootstrap> bootstraps = {};
+  uint8_t *cursor = machine.neuron.wBuffer.data();
+  uint8_t *terminal = cursor + machine.neuron.wBuffer.size();
+  while (cursor < terminal)
+  {
+    Message *message = reinterpret_cast<Message *>(cursor);
+    if (message->size == 0) break;
+    if (NeuronTopic(message->topic) == NeuronTopic::updateContainerInPlace)
+    {
+      uint8_t *args = message->args;
+      uint128_t uuid = 0;
+      String serialized = {};
+      NeuronContainerBootstrap bootstrap = {};
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractToStringView(args, serialized);
+      if (member != nullptr && uuid == member->uuid && BitseryEngine::deserializeSafe(serialized, bootstrap))
+        bootstraps.push_back(std::move(bootstrap));
+    }
+    cursor += message->size;
+  }
+  return bootstraps;
+}
+
+static uint32_t routineStatefulPairingCount(const ContainerPlan& plan)
+{
+  uint32_t count = 0;
+  for (const auto& [service, pairings] : plan.subscriptionPairings.map) count += pairings.size();
+  for (const auto& [service, pairings] : plan.advertisementPairings.map) count += pairings.size();
+  return count;
+}
+
+static bool routineStatefulSamePairings(const ContainerPlan& lhs, const ContainerPlan& rhs)
+{
+  if (routineStatefulPairingCount(lhs) != routineStatefulPairingCount(rhs)) return false;
+  for (const auto& [service, pairings] : lhs.subscriptionPairings.map)
+    for (const SubscriptionPairing& pairing : pairings)
+    {
+      auto other = rhs.subscriptionPairings.map.find(service);
+      if (other == rhs.subscriptionPairings.map.end()) return false;
+      bool found = false;
+      for (const SubscriptionPairing& candidate : other->second) found = found || candidate == pairing;
+      if (!found) return false;
+    }
+  for (const auto& [service, pairings] : lhs.advertisementPairings.map)
+    for (const AdvertisementPairing& pairing : pairings)
+    {
+      auto other = rhs.advertisementPairings.map.find(service);
+      if (other == rhs.advertisementPairings.map.end()) return false;
+      bool found = false;
+      for (const AdvertisementPairing& candidate : other->second) found = found || candidate == pairing;
+      if (!found) return false;
+    }
+  return true;
+}
+
 // The identity a same-container update must never change.
 struct RoutineStatefulMemberIdentity {
   ContainerView *view = nullptr;
@@ -5998,6 +6057,58 @@ static void testRoutineStatefulInPlaceKeepsAdvertisementPorts(TestSuite& suite)
                    second->advertisements.contains(freshService) == false &&
                    fixture.brain.mesh->isAdvertising(fixture.roles.seeding, second) && portsConsistent(second),
                "routine_inplace_rolled_back_member_serves_on_its_previous_port");
+  fixture.source = nullptr;
+}
+
+// The new process of an in-place update starts after its old process has
+// stopped and its pairings were re-keyed.  The command sent at execution
+// carries no pairings and no runtime readiness; the member's current pairings
+// follow its `stopping` notice, so the new process starts with the secrets
+// its peers now hold, never the old process's.
+static void testRoutineStatefulInPlaceStartsWithCurrentPairings(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "routine_inplace_pairings_fixture_ready");
+  if (!fixture.ready) return;
+  // Each running process subscribes to its siblings' seeding service, so it
+  // holds pairings (and their secrets) before the rollout.
+  for (uint32_t index = 0; index < 3; ++index)
+    fixture.brain.mesh->subscribe(fixture.roles.seeding, fixture.members[index], SubscriptionNature::all, false);
+  // The pairings each member's running process holds before the rollout.
+  ContainerPlan before[3] = {};
+  for (uint32_t index = 0; index < 3; ++index) fixture.members[index]->populateActivePairings(before[index]);
+  successor->deploy();
+  ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+  if (member == nullptr)
+  {
+    suite.expect(false, "routine_inplace_pairings_adopts_a_member");
+    return;
+  }
+  ContainerPlan oldPairings = {};
+  for (uint32_t index = 0; index < 3; ++index)
+    if (fixture.members[index] == member) oldPairings = before[index];
+  Vector<NeuronContainerBootstrap> sent = routineStatefulInPlaceBootstraps(*member->machine, member);
+  suite.expect(routineStatefulPairingCount(oldPairings) > 0, "routine_inplace_pairings_old_process_holds_pairings");
+  suite.expect(sent.size() == 1, "routine_inplace_pairings_one_command_sent");
+  suite.expect(sent.size() == 1 && sent[0].plan.runtimeReady == false && routineStatefulPairingCount(sent[0].plan) == 0,
+               "routine_inplace_command_carries_neither_the_old_pairings_nor_runtime_readiness");
+
+  successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+  ContainerPlan current = {};
+  member->populateActivePairings(current);
+  sent = routineStatefulInPlaceBootstraps(*member->machine, member);
+  suite.expect(sent.size() == 2 && sent[1].plan.runtimeReady == false &&
+                   sent[1].plan.config.deploymentID() == successor->plan.config.deploymentID() &&
+                   routineStatefulPairingCount(current) > 0 && routineStatefulSamePairings(sent[1].plan, current) &&
+                   routineStatefulSamePairings(sent[1].plan, oldPairings) == false,
+               "routine_inplace_stopping_sends_the_newly_keyed_pairings_before_the_new_process_starts");
+
+  // A repeated `stopping` never sends them again.
+  successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+  suite.expect(routineStatefulInPlaceBootstraps(*member->machine, member).size() == 2,
+               "routine_inplace_repeated_stopping_sends_the_pairings_once");
   fixture.source = nullptr;
 }
 
@@ -7686,6 +7797,7 @@ int main(void)
     testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
     testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
     testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
+    testRoutineStatefulInPlaceStartsWithCurrentPairings(suite);
     testRoutineStatefulInPlaceDeadMemberHalts(suite);
     testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
     testRoutineStatefulInPlaceReconnectReconciles(suite);
@@ -19513,6 +19625,7 @@ int main(void)
   testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
   testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
   testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
+  testRoutineStatefulInPlaceStartsWithCurrentPairings(suite);
   testRoutineStatefulInPlaceDeadMemberHalts(suite);
   testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
   testRoutineStatefulInPlaceReconnectReconciles(suite);

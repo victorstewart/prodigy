@@ -2828,8 +2828,43 @@ static void testNeuronStatefulReseedRelayRequiresAuthenticatedAEGISMaster(TestSu
   String otherBytes = {};
   BitseryEngine::serialize(otherBytes, otherShard);
   const char *reason = neuron.relayStatefulStoreReseed(&container, otherBytes, true);
-  suite.expect(reason != nullptr && std::strcmp(reason, "report-does-not-match-container") == 0 && stream.wBuffer.size() == 0,
+  suite.expect(reason != nullptr && std::strcmp(reason, "report-shard-does-not-match-container") == 0 && stream.wBuffer.size() == 0,
                "neuron_reseed_drops_report_for_another_shard");
+
+  // After an in-place swap the container runs the successor's deployment: a
+  // report still stamped with the deployment it replaced is refused by name,
+  // and one stamped with the current deployment relays.
+  {
+    const uint64_t replaced = container.plan.config.deploymentID();
+    const uint64_t savedVersion = container.plan.config.versionID;
+    container.plan.config.versionID = savedVersion + 1;
+    container.inPlaceReplacedDeploymentID = replaced;
+    String staleBytes = {};
+    BitseryEngine::serialize(staleBytes, member);
+    reason = neuron.relayStatefulStoreReseed(&container, staleBytes, true);
+    suite.expect(reason != nullptr && std::strcmp(reason, "stale-predecessor-identity-after-in-place-swap") == 0 &&
+                     stream.wBuffer.size() == 0,
+                 "neuron_reseed_refuses_by_name_a_report_stamped_with_the_replaced_deployment");
+    auto current = member;
+    current.targetDeploymentID = container.plan.config.deploymentID();
+    String currentBytes = {};
+    BitseryEngine::serialize(currentBytes, current);
+    ProdigyStatefulStoreReseed relayedCurrent = {};
+    suite.expect(neuron.relayStatefulStoreReseed(&container, currentBytes, true) == nullptr &&
+                     relayedReport(relayedCurrent) && relayedCurrent.targetDeploymentID == container.plan.config.deploymentID(),
+                 "neuron_reseed_relays_a_report_stamped_with_the_swapped_in_deployment");
+    stream.wBuffer.clear();
+    auto unrelated = member;
+    unrelated.targetDeploymentID = replaced + (uint64_t(7) << 0);
+    String unrelatedBytes = {};
+    BitseryEngine::serialize(unrelatedBytes, unrelated);
+    reason = neuron.relayStatefulStoreReseed(&container, unrelatedBytes, true);
+    suite.expect(reason != nullptr && std::strcmp(reason, "report-deployment-does-not-match-container") == 0,
+                 "neuron_reseed_names_an_unrelated_deployment_mismatch");
+    container.plan.config.versionID = savedVersion;
+    container.inPlaceReplacedDeploymentID = 0;
+    stream.wBuffer.clear();
+  }
 
   stream.tlsPeerUUID = brainUUID + 1;
   reason = neuron.relayStatefulStoreReseed(&container, memberBytes, true);

@@ -12022,6 +12022,13 @@ public:
               {
                 prodigyPopulateDefaultStatefulTopology(containerPlan.statefulTopology, containerPlan.shardGroup, containerPlan.config);
               }
+              // The new process has signalled nothing, and the pairings on the
+              // view still belong to the old process: they are re-keyed when
+              // it stops.  Its current pairings follow its `stopping` notice
+              // (sendInPlaceStartupPairings).
+              containerPlan.runtimeReady = false;
+              containerPlan.subscriptionPairings = {};
+              containerPlan.advertisementPairings = {};
               containerPlan.hasCredentialBundle = credentialPlan.hasCredentialBundle;
               containerPlan.credentialBundle = std::move(credentialPlan.credentialBundle);
               container->hasCredentialBundle = containerPlan.hasCredentialBundle;
@@ -12940,7 +12947,38 @@ public:
     adoption.successor.apply(container);
     container->state = ContainerState::scheduled;
     container->runtimeReady = false;
+    // A quarantine was reported by the process that is stopping: the new one
+    // reports its own, under the successor's identity.
+    container->statefulReseedControlGeneration = 0;
+    container->statefulReseedAuthorityEpoch = 0;
+    container->statefulReseedCrashCount = 0;
     container->reconcileMeshAgainstState(false);
+  }
+
+  // The new process starts after the old one has stopped, so its startup plan
+  // carries the pairings the swap just keyed, never the old process's.  The
+  // same command, with the member's current pairings, reaches its Neuron
+  // before it starts the new binary; one that arrives later is superseded by
+  // the replay at the new process's runtime readiness.
+  void sendInPlaceStartupPairings(ContainerView *container, InPlaceAdoption& adoption)
+  {
+    if (container == nullptr || container->machine == nullptr || adoption.bootstrap.size() == 0) return;
+    NeuronContainerBootstrap bootstrap;
+    if (BitseryEngine::deserializeSafe(adoption.bootstrap, bootstrap) == false || bootstrap.plan.uuid != container->uuid) return;
+    container->populateActivePairings(bootstrap.plan);
+    bootstrap.plan.runtimeReady = false;
+    String buffer;
+    BitseryEngine::serialize(buffer, bootstrap);
+    adoption.bootstrap = buffer;
+    queueSend(container->machine, NeuronTopic::updateContainerInPlace, container->uuid, adoption.bootstrap);
+  }
+
+  // The same-container update a member is part of, if any.
+  const InPlaceAdoption *inPlaceAdoptionFor(const ContainerView *container) const
+  {
+    if (container == nullptr) return nullptr;
+    auto found = inPlaceAdoptions.find(container->uuid);
+    return found == inPlaceAdoptions.end() ? nullptr : &found->second;
   }
 
   // The durable record of an in-flight same-container update, replicated with
@@ -13104,7 +13142,11 @@ public:
 
     if (result == ContainerInPlaceUpdateResult::stopping)
     {
-      if (adoption != inPlaceAdoptions.end()) applyInPlaceSuccessorServices(container, adoption->second);
+      if (adoption != inPlaceAdoptions.end() && adoption->second.servicesSwapped == false)
+      {
+        applyInPlaceSuccessorServices(container, adoption->second);
+        sendInPlaceStartupPairings(container, adoption->second);
+      }
       return;
     }
 

@@ -586,16 +586,12 @@ public:
     return topology;
   }
 
-  ContainerPlan generatePlan(const DeploymentPlan& dplan, uint32_t deploymentShardGroups = 0, const ApplicationConfig *configOverride = nullptr)
+  // The member's active pairings with their current secrets, as a plan
+  // carries them to a starting process.
+  void populateActivePairings(ContainerPlan& plan)
   {
-    ContainerPlan plan;
-
-    plan.uuid = uuid;
-    plan.config = (configOverride ? *configOverride : dplan.config);
-    plan.subscriptions = subscriptions;
-    plan.advertisements = advertisements;
-    plan.requiresDatacenterUniqueTag = dplan.requiresDatacenterUniqueTag;
-    plan.runtimeReady = runtimeReady;
+    plan.subscriptionPairings = {};
+    plan.advertisementPairings = {};
 
     for (const auto& [service, advertisers] : subscribedTo)
     {
@@ -628,6 +624,19 @@ public:
         plan.advertisementPairings.emplace(service, thisBrain->mesh->pairingSecretFor(this, subscriber, service), subscriber->pairingAddress(), service);
       }
     }
+  }
+
+  ContainerPlan generatePlan(const DeploymentPlan& dplan, uint32_t deploymentShardGroups = 0, const ApplicationConfig *configOverride = nullptr)
+  {
+    ContainerPlan plan;
+
+    plan.uuid = uuid;
+    plan.config = (configOverride ? *configOverride : dplan.config);
+    plan.subscriptions = subscriptions;
+    plan.advertisements = advertisements;
+    plan.requiresDatacenterUniqueTag = dplan.requiresDatacenterUniqueTag;
+    plan.runtimeReady = runtimeReady;
+    populateActivePairings(plan);
 
     if (dplan.config.type == ApplicationType::task || lifetime == ApplicationLifetime::canary)
     {

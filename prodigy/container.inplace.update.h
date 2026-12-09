@@ -285,6 +285,29 @@ static inline bytell_hash_map<uint64_t, uint16_t> prodigyInPlaceInheritedAdverti
   return inherited;
 }
 
+// The plan a process started by an in-place update (the new binary, or the
+// old one restarted by a rollback) runs under.  It has signalled no runtime
+// readiness, and the only pairings it may start with are the ones its Brain
+// keyed when the old process stopped; the old process's pairings were
+// revoked with it.  Without keyed pairings it starts with none and receives
+// them once it is runtime-ready.
+static inline void prodigyPrepareInPlaceStartPlan(ContainerPlan& plan, bool keyedPairingsReceived,
+                                                  const bytell_hash_subvector<uint64_t, SubscriptionPairing>& subscriptions,
+                                                  const bytell_hash_subvector<uint64_t, AdvertisementPairing>& advertisements)
+{
+  plan.runtimeReady = false;
+  if (keyedPairingsReceived)
+  {
+    plan.subscriptionPairings = subscriptions;
+    plan.advertisementPairings = advertisements;
+  }
+  else
+  {
+    plan.subscriptionPairings = {};
+    plan.advertisementPairings = {};
+  }
+}
+
 // The quiescent part of an in-place update, after the old process has exited.
 // Steps must provide:
 //   bool exchangeArtifact(String& report)   atomic exchange of the staged and live artifacts

@@ -1420,6 +1420,16 @@ public:
   ContainerPlan inPlaceInventoryPlan;
   // The running update has stopped (or is stopping) the old process.
   bool inPlaceStopNoticeSent = false;
+  // The update adopted its requested plan: the swap has happened.
+  bool inPlacePlanAdopted = false;
+  // The member's pairings as its Brain keyed them when the old process
+  // stopped.  The new process starts with these, never the old process's.
+  bool inPlaceStartupPairingsReceived = false;
+  bytell_hash_subvector<uint64_t, SubscriptionPairing> inPlaceStartupSubscriptionPairings;
+  bytell_hash_subvector<uint64_t, AdvertisementPairing> inPlaceStartupAdvertisementPairings;
+  // The deployment the running process replaced in place, so a frame still
+  // stamped with it after the swap is refused by name.
+  uint64_t inPlaceReplacedDeploymentID = 0;
   NetkitPair netdevs;
   pid_t pid = -1;
   int pidfd = -1;
@@ -15788,6 +15798,14 @@ public:
         {
           // The update this command repeats is still running on this
           // container; its outcome follows on the current control stream.
+          // Once the old process is stopping, the command carries the
+          // member's newly keyed pairings for the new process's start.
+          if (container->inPlaceStopNoticeSent && container->inPlacePlanAdopted == false)
+          {
+            container->inPlaceStartupPairingsReceived = true;
+            container->inPlaceStartupSubscriptionPairings = plan.subscriptionPairings;
+            container->inPlaceStartupAdvertisementPairings = plan.advertisementPairings;
+          }
           // A Brain that missed the stop notice withdraws the member now.
           if (container->inPlaceStopNoticeSent) send(ContainerInPlaceUpdateResult::stopping, String());
           co_return;
@@ -15844,6 +15862,10 @@ public:
     container->inPlaceTargetDeploymentID = requestedDeploymentID;
     container->inPlaceOutcomeRecorded = false;
     container->inPlaceStopNoticeSent = false;
+    container->inPlacePlanAdopted = false;
+    container->inPlaceStartupPairingsReceived = false;
+    container->inPlaceStartupSubscriptionPairings = {};
+    container->inPlaceStartupAdvertisementPairings = {};
     container->inPlaceOutcomeReport.clear();
     container->inPlaceInventoryPlan = container->plan;
     // While the old binary still serves, every suspension can end in a kill
@@ -16020,7 +16042,12 @@ public:
         previousCadenceMs = container->neuronMetricsCadenceMs;
         // Storage that grew stays grown on either outcome.
         previous.config.storageMB = std::max(previous.config.storageMB, requested.config.storageMB);
+        prodigyPrepareInPlaceStartPlan(requested, container->inPlaceStartupPairingsReceived,
+                                       container->inPlaceStartupSubscriptionPairings,
+                                       container->inPlaceStartupAdvertisementPairings);
         container->plan = requested;
+        container->inPlacePlanAdopted = true;
+        container->inPlaceReplacedDeploymentID = previous.config.deploymentID();
         container->neuronScalingDimensionsMask = metricPolicy.scalingDimensionsMask;
         container->neuronMetricsCadenceMs = metricPolicy.metricsCadenceMs;
         container->executePath.clear();
@@ -16060,7 +16087,11 @@ public:
         if (memoryChanged && applyContainerMemoryTarget(container, previous.memoryMB(), &report) == false) return false;
         ContainerRegistry::retain(previous.config.deploymentID());
         ContainerRegistry::release(container->plan.config.deploymentID());
+        // The restarted old binary is a new process too: its Brain re-keys
+        // its pairings and delivers them once it is runtime-ready.
+        prodigyPrepareInPlaceStartPlan(previous, false, {}, {});
         container->plan = previous;
+        container->inPlaceReplacedDeploymentID = 0;
         container->neuronScalingDimensionsMask = previousScalingMask;
         container->neuronMetricsCadenceMs = previousCadenceMs;
         container->executePath.clear();

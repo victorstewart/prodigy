@@ -30444,6 +30444,68 @@ static void testBrainStatefulReseedQuarantineFollowsMemberRestart(TestSuite& sui
                std::strcmp(targetFailure, "cluster-mismatch") == 0,
                "brain_reseed_names_cluster_mismatch");
 
+  // A same-container update adopts the member into its successor's view
+  // before its Neuron stops the old process.  Until that swap the old
+  // process reports under the predecessor's identity, and that report is
+  // the member's own; from the swap on only the successor's identity is
+  // current and the predecessor's is refused by name.
+  {
+    ApplicationDeployment successor = {};
+    successor.plan = makeDeploymentPlan(4, 2); successor.plan.isStateful = true; successor.nShardGroups = 1;
+    successor.previous = &deployment;
+    brain.deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
+    deployment.containers.erase(&container);
+    machine.removeContainerIndexEntry(container.deploymentID, &container);
+    container.deploymentID = successor.plan.config.deploymentID();
+    machine.upsertContainerIndexEntry(container.deploymentID, &container);
+    successor.containers.insert(&container);
+    ApplicationDeployment::InPlaceAdoption adoption = {};
+    adoption.predecessorDeploymentID = deployment.plan.config.deploymentID();
+    successor.inPlaceAdoptions.insert_or_assign(container.uuid, adoption);
+    successor.inPlaceUpdatedMembers.insert(container.uuid);
+    container.statefulReseedControlGeneration = 0;
+
+    // During staging the still-running old binary quarantines itself.
+    publish(machine);
+    const char *windowFailure = nullptr;
+    suite.expect(brain.statefulReseedQuarantineFailure(&container) == nullptr &&
+                     brain.statefulReseedTarget(relayed, &windowFailure, true) == &container,
+                 "brain_reseed_old_process_report_resolves_against_its_predecessor_until_the_swap");
+    windowFailure = nullptr;
+    suite.expect(query() == absentQuarantine && brain.statefulReseedTarget(stale, &windowFailure) == nullptr &&
+                     windowFailure != nullptr && std::strcmp(windowFailure, "member-updating-in-place") == 0,
+                 "brain_reseed_no_operation_acts_on_a_member_while_it_is_updated_in_place");
+
+    // The Neuron stops the old process: the swap retires its quarantine.
+    successor.applyInPlaceSuccessorServices(&container, successor.inPlaceAdoptions.find(container.uuid)->second);
+    suite.expect(container.statefulReseedControlGeneration == 0 &&
+                     brain.statefulReseedQuarantineFailure(&container) != nullptr,
+                 "brain_reseed_swap_retires_the_old_process_quarantine");
+    publish(machine);
+    windowFailure = nullptr;
+    suite.expect(container.statefulReseedControlGeneration == 0 &&
+                     brain.statefulReseedTarget(relayed, &windowFailure, true) == nullptr && windowFailure != nullptr &&
+                     std::strcmp(windowFailure, "stale-predecessor-identity-after-in-place-swap") == 0,
+                 "brain_reseed_refuses_by_name_a_predecessor_stamped_report_after_the_swap");
+
+    // The new process reports under the successor's identity.
+    auto current = relayed; current.targetDeploymentID = successor.plan.config.deploymentID();
+    String bytes, frame;
+    BitseryEngine::serialize(bytes, current);
+    brain.neuronHandler(&machine.neuron, buildNeuronMessage(frame, NeuronTopic::statefulStoreReseed, bytes));
+    suite.expect(brain.statefulReseedQuarantineFailure(&container) == nullptr,
+                 "brain_reseed_records_the_new_process_quarantine_under_the_successor");
+
+    successor.inPlaceAdoptions.erase(container.uuid);
+    successor.containers.erase(&container);
+    machine.removeContainerIndexEntry(container.deploymentID, &container);
+    container.deploymentID = deployment.plan.config.deploymentID();
+    machine.upsertContainerIndexEntry(container.deploymentID, &container);
+    deployment.containers.insert(&container);
+    brain.deployments.erase(successor.plan.config.deploymentID());
+    successor.previous = nullptr;
+  }
+
   deployment.containers.erase(&container);
   machine.removeContainerIndexEntry(container.deploymentID, &container);
   brain.containers.erase(container.uuid);

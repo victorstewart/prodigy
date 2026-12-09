@@ -5385,11 +5385,15 @@ public:
     if (!container) reason = "no-container";
     else if (!framed || !BitseryEngine::deserializeSafe(encoded, report) ||
              !prodigyStatefulStoreReseedValid(report, true)) reason = "invalid-report";
-    else if (report.targetContainerUUID != container->plan.uuid ||
-             report.targetDeploymentID != container->plan.config.deploymentID() ||
-             report.applicationID != container->plan.config.applicationID ||
+    else if (report.targetContainerUUID != container->plan.uuid) reason = "report-names-another-container";
+    else if (report.targetDeploymentID != container->plan.config.deploymentID())
+      reason = (container->inPlaceReplacedDeploymentID != 0 &&
+                report.targetDeploymentID == container->inPlaceReplacedDeploymentID)
+                   ? "stale-predecessor-identity-after-in-place-swap"
+                   : "report-deployment-does-not-match-container";
+    else if (report.applicationID != container->plan.config.applicationID ||
              report.shardGroup != container->plan.shardGroup || report.nShardGroups != container->plan.nShardGroups)
-      reason = "report-does-not-match-container";
+      reason = "report-shard-does-not-match-container";
     else if (!stream) reason = "no-master-stream";
     // The relay is authenticated only by the AEGIS transport credential. A
     // cluster on any other internal transport has none and must fail closed.

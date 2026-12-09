@@ -1124,6 +1124,56 @@ static void testContainerStartupFailureWire(TestSuite& suite)
                "startup_failure_reason_passes_container_failed_ingress");
 }
 
+// The process an in-place update starts runs under a plan that has signalled
+// no runtime readiness and carries only the pairings keyed when the old
+// process stopped, so neither its startup parameters nor the Neuron's
+// inventory carry the old process's secrets or readiness.
+static void testContainerInPlaceStartPlan(TestSuite& suite)
+{
+  ContainerPlan requested = {};
+  requested.uuid = 0x52;
+  requested.config.applicationID = 4'321;
+  requested.config.versionID = 2;
+  requested.runtimeReady = true;
+  const uint128_t staleSecret = 0x5151, keyedSecret = 0x7272;
+  requested.subscriptionPairings.emplace(uint64_t(31), staleSecret, uint128_t(0x99), uint64_t(31), uint16_t(4'100));
+  requested.advertisementPairings.emplace(uint64_t(32), staleSecret, uint128_t(0x98), uint64_t(32));
+
+  bytell_hash_subvector<uint64_t, SubscriptionPairing> keyedSubscriptions;
+  bytell_hash_subvector<uint64_t, AdvertisementPairing> keyedAdvertisements;
+  keyedSubscriptions.emplace(uint64_t(31), keyedSecret, uint128_t(0x99), uint64_t(31), uint16_t(4'100));
+  keyedAdvertisements.emplace(uint64_t(32), keyedSecret, uint128_t(0x98), uint64_t(32));
+
+  auto onlySecret = [](const ContainerPlan& plan, uint128_t secret) -> bool {
+    uint32_t count = 0;
+    for (const auto& [service, pairings] : plan.subscriptionPairings.map)
+      for (const SubscriptionPairing& pairing : pairings)
+      {
+        if (pairing.secret != secret) return false;
+        ++count;
+      }
+    for (const auto& [service, pairings] : plan.advertisementPairings.map)
+      for (const AdvertisementPairing& pairing : pairings)
+      {
+        if (pairing.secret != secret) return false;
+        ++count;
+      }
+    return count == 2;
+  };
+
+  ContainerPlan keyed = requested;
+  prodigyPrepareInPlaceStartPlan(keyed, true, keyedSubscriptions, keyedAdvertisements);
+  suite.expect(keyed.runtimeReady == false && onlySecret(keyed, keyedSecret) &&
+                   keyed.config.deploymentID() == requested.config.deploymentID(),
+               "inplace_start_plan_carries_the_keyed_secrets_and_no_runtime_readiness");
+
+  ContainerPlan unkeyed = requested;
+  prodigyPrepareInPlaceStartPlan(unkeyed, false, keyedSubscriptions, keyedAdvertisements);
+  suite.expect(unkeyed.runtimeReady == false && unkeyed.subscriptionPairings.map.empty() &&
+                   unkeyed.advertisementPairings.map.empty(),
+               "inplace_start_plan_without_keyed_pairings_starts_with_none_rather_than_stale_ones");
+}
+
 static void testContainerInPlaceUpdateWireAndSequencing(TestSuite& suite)
 {
   using namespace ProdigyIngressValidation;
@@ -1495,6 +1545,7 @@ int main(int argc, char **argv)
   testContainerInPlaceUpdateWireAndSequencing(suite);
   testContainerLaunchedWire(suite);
   testContainerStartupFailureWire(suite);
+  testContainerInPlaceStartPlan(suite);
   testContainerInPlaceUpdateIdempotenceAndCrashJournal(suite);
   testRetiredGlobalSingleWriterPlan(suite);
   testRetiredScalerBoundsKeepTheLayout(suite);

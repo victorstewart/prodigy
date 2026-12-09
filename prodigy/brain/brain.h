@@ -9772,7 +9772,40 @@ public:
     return true;
   }
 
-  ContainerView *statefulReseedTarget(const ProdigyStatefulStoreReseed& report, const char **failure = nullptr)
+  // Which deployment identity a member's running process carries.  A member
+  // adopted for a same-container update belongs to the successor's view at
+  // once, but its old process keeps serving, under the predecessor's identity,
+  // until its Neuron stops it; from that swap on only the successor's
+  // identity is current.
+  enum class StatefulMemberIdentity : uint8_t { current, predecessorBeforeInPlaceSwap, predecessorAfterInPlaceSwap, other };
+
+  StatefulMemberIdentity statefulMemberIdentity(const ContainerView *target, uint64_t reportedDeploymentID) const
+  {
+    if (target == nullptr) return StatefulMemberIdentity::other;
+    if (target->deploymentID == reportedDeploymentID) return StatefulMemberIdentity::current;
+    auto current = deployments.find(target->deploymentID);
+    if (current == deployments.end() || current->second == nullptr) return StatefulMemberIdentity::other;
+    const ApplicationDeployment *deployment = current->second;
+    if (const auto *adoption = deployment->inPlaceAdoptionFor(target);
+        adoption != nullptr && adoption->predecessorDeploymentID == reportedDeploymentID)
+    {
+      return adoption->servicesSwapped ? StatefulMemberIdentity::predecessorAfterInPlaceSwap
+                                       : StatefulMemberIdentity::predecessorBeforeInPlaceSwap;
+    }
+    if (deployment->inPlaceUpdatedMembers.contains(target->uuid) && deployment->previous != nullptr &&
+        deployment->previous->plan.config.deploymentID() == reportedDeploymentID)
+    {
+      return StatefulMemberIdentity::predecessorAfterInPlaceSwap;
+    }
+    return StatefulMemberIdentity::other;
+  }
+
+  // `quarantineReport` is a member's own report relayed by its Neuron: the old
+  // process of a member being updated in place still reports under its
+  // predecessor's identity until the swap.  Every operation that would act on
+  // the member waits until its update is over.
+  ContainerView *statefulReseedTarget(const ProdigyStatefulStoreReseed& report, const char **failure = nullptr,
+                                      bool quarantineReport = false)
   {
     const char *reason = nullptr;
     ContainerView *target = nullptr;
@@ -9786,13 +9819,26 @@ public:
     {
       auto *deployment = owner->second;
       target = view->second;
+      const StatefulMemberIdentity identity = statefulMemberIdentity(target, report.targetDeploymentID);
+      auto updating = deployments.find(target->deploymentID);
+      const bool updatingInPlace = updating != deployments.end() && updating->second != nullptr &&
+          updating->second->inPlaceAdoptionFor(target) != nullptr;
       if (!target->machine || !machines.contains(target->machine)) reason = "container-has-no-machine";
       else if (!neuronControlStreamActive(target->machine)) reason = "neuron-stream-inactive";
       else if (!target->isStateful || !deployment->plan.isStateful) reason = "not-stateful";
-      else if (target->deploymentID != report.targetDeploymentID || target->shardGroup != report.shardGroup ||
-               deployment->nShardGroups != report.nShardGroups || deployment->plan.config.applicationID != report.applicationID)
-        reason = "shard-identity-mismatch";
-      else if (std::find(deployment->containers.begin(), deployment->containers.end(), target) == deployment->containers.end())
+      else if (identity == StatefulMemberIdentity::predecessorAfterInPlaceSwap)
+        reason = "stale-predecessor-identity-after-in-place-swap";
+      else if (identity == StatefulMemberIdentity::other) reason = "deployment-identity-mismatch";
+      else if (identity == StatefulMemberIdentity::predecessorBeforeInPlaceSwap && quarantineReport == false)
+        reason = "member-updating-in-place";
+      else if (updatingInPlace && quarantineReport == false) reason = "member-updating-in-place";
+      else if (deployment->plan.config.applicationID != report.applicationID) reason = "application-mismatch";
+      else if (target->shardGroup != report.shardGroup) reason = "shard-group-mismatch";
+      else if (deployment->nShardGroups != report.nShardGroups) reason = "shard-count-mismatch";
+      // The predecessor released the member to the successor's view when it
+      // was adopted; it is the predecessor's member until the swap.
+      else if (identity == StatefulMemberIdentity::current &&
+               std::find(deployment->containers.begin(), deployment->containers.end(), target) == deployment->containers.end())
         reason = "not-a-deployment-member";
       if (reason) target = nullptr;
     }
@@ -54688,7 +54734,7 @@ public:
             failure = "invalid-report";
           else
           {
-            target = statefulReseedTarget(report, &failure);
+            target = statefulReseedTarget(report, &failure, true);
             if (target && target->machine != neuron->machine)
             {
               target = nullptr;
