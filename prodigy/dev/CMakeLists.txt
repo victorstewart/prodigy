@@ -2074,6 +2074,14 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_deployments_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_alt ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_crash --mode=ci
    )
 
+   # The deployments matrix's runOnce task case alone: a fresh test cluster
+   # (one fake machine) must run a Discombobulator-built task to succeeded.
+   add_test(
+      NAME prodigy_dev_deployments_matrix_task_run_once
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_deployments_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_alt ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_crash --mode=smoke --only-case=task_run_once_fresh_machine
+   )
+   set_tests_properties(prodigy_dev_deployments_matrix_task_run_once PROPERTIES TIMEOUT 900)
+
    add_test(
       NAME prodigy_shared_cpu_affinity_seccomp_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_shared_cpu_affinity_seccomp_unit
@@ -2174,6 +2182,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       prodigy_dev_task_container_smoke
       prodigy_dev_deployments_matrix_smoke
       prodigy_dev_deployments_matrix_ci
+      prodigy_dev_deployments_matrix_task_run_once
    )
    set(_prodigy_optional_skip_tests)
    foreach(_prodigy_test_name IN LISTS _prodigy_optional_skip_test_candidates)
@@ -2222,6 +2231,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       prodigy_dev_task_container_smoke
       prodigy_dev_deployments_matrix_smoke
       prodigy_dev_deployments_matrix_ci
+      prodigy_dev_deployments_matrix_task_run_once
       prodigy_host_egress_bpf_load_smoke
    )
    set(_prodigy_runtime_harness_tests)

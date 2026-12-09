@@ -99,6 +99,12 @@ deploy_second_expect_accept=1
 deploy_second_expect_text=
 deploy_second_container_log_receipt=
 deploy_second_expect_in_place=0
+# For a task primary deployment: poll Mothership's taskReport for the assigned
+# version until it reaches this TaskExecutionState name (for example
+# succeeded) and the report line also matches deploy_task_report_expect.
+deploy_task_report_state=
+deploy_task_report_expect=
+deploy_task_report_attempts=240
 # A stateless relay subscribed to the in-place application's client service,
 # deployed after the primary and served on the public endpoint: clients reach
 # the stateful members only through it.
@@ -219,7 +225,7 @@ do
       --fault-wait-timeout=*)
          fault_wait_timeout="${1#*=}"
          ;;
-      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*|--deploy-relay-plan-json=*|--deploy-relay-container-zstd=*)
+      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*|--deploy-relay-plan-json=*|--deploy-relay-container-zstd=*|--deploy-task-report-state=*|--deploy-task-report-expect=*|--deploy-task-report-attempts=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
@@ -257,6 +263,10 @@ boolean()
    [[ "$1" == 0 || "$1" == 1 ]]
 }
 
+[[ -z "${deploy_task_report_state}" || "${deploy_task_report_state}" =~ ^(succeeded|failed|lost|cancelled|expired)$ ]] ||
+   fail "--deploy-task-report-state must name a terminal TaskExecutionState"
+[[ -z "${deploy_task_report_state}" || -n "${deploy_plan_json}" ]] || fail "--deploy-task-report-state requires a primary deployment"
+[[ "${deploy_task_report_attempts}" =~ ^[1-9][0-9]*$ ]] || fail "--deploy-task-report-attempts must be positive"
 [[ "${expect_os_update_reboots}" =~ ^(-1|0|[1-9][0-9]*)$ ]] || fail "--expect-os-update-reboots must be -1, 0, or a machine count"
 [[ -z "${deploy_report_state}" || "${deploy_report_state}" =~ ^DeploymentState::(waitingToDeploy|canaries|deploying|running|decommissioning)$ ]] ||
    fail "--deploy-report-state must name a live DeploymentState"
@@ -542,6 +552,7 @@ cleanup()
       then
          cleanup_failure="could not preserve exact removeCluster receipt"
       fi
+      [[ -n "${cleanup_failure}" ]] || echo "MOTHERSHIP_REMOVE_CLUSTER success name=${cluster_name}"
       if [[ -n "${cleanup_failure}" ]]
       then
          preserve_tmp=1
@@ -640,6 +651,7 @@ cluster_created=1
 workspace_root="$(sed -n 's/^    test workspaceRoot=\([^ ]*\) .*/\1/p' "${create_log}" | tail -n 1)"
 [[ "${workspace_root}" =~ ^/var/lib/prodigy-test-clusters/prodigy-vdc-0x[0-9a-fA-F]{1,32}$ ]] ||
    fail "Mothership did not report its managed test-cluster workspace"
+echo "MOTHERSHIP_CREATE_CLUSTER success name=${cluster_name} workspace=${workspace_root}"
 provider_manifest="${workspace_root}/test-cluster-manifest.json"
 if [[ -z "${manifest_path}" ]]
 then
@@ -1137,6 +1149,41 @@ if [[ -n "${deploy_plan_json}" || -n "${deploy_container_zstd}" ]]
 then
    [[ -n "${deploy_plan_json}" && -n "${deploy_container_zstd}" ]] || fail "primary deployment requires both plan and container"
    deploy_one primary "${deploy_plan_json}" "${deploy_container_zstd}" "${deploy_expect_accept}" "${deploy_expect_text}"
+fi
+# Read-only through Mothership: the primary task must reach its terminal
+# state on its own; the report line carries the deciding attempt's reason.
+if [[ -n "${deploy_task_report_state}" ]]
+then
+   task_report_log="${tmpdir}/task-report-primary.log"
+   task_report_reached=0
+   for _ in $(seq 1 "${deploy_task_report_attempts}")
+   do
+      timeout 8s "${mothership_bin}" taskReport "${cluster_name}" "${resolved_application}" "${deploy_assigned_version_primary}" \
+         >"${task_report_log}" 2>&1 || true
+      if rg -q "taskReport found=1 .* state=${deploy_task_report_state} " "${task_report_log}" &&
+         { [[ -z "${deploy_task_report_expect}" ]] || rg -q -- "${deploy_task_report_expect}" "${task_report_log}"; }
+      then
+         task_report_reached=1
+         break
+      fi
+      if rg -q "taskReport found=1 .* state=(succeeded|failed|lost|cancelled|expired) " "${task_report_log}"
+      then
+         break
+      fi
+      sleep 0.5
+   done
+   rg '^taskReport ' "${task_report_log}" | sed 's/^/TASK_REPORT /' || true
+   if [[ "${task_report_reached}" -ne 1 ]]
+   then
+      sed -n '1,80p' "${task_report_log}" >&2
+      fail "task ${resolved_application} version ${deploy_assigned_version_primary} did not reach ${deploy_task_report_state}"
+   fi
+   # Read-only: the task-attempt journal Prodigy created on the fake machine
+   # it ran on (each fake machine's /var/lib is machines/<n>/var/lib).
+   task_journal_dirs="$(find "${workspace_root}/machines" -mindepth 5 -maxdepth 5 -type d -path '*/var/lib/prodigy/task-attempts' 2>/dev/null | sort | tr '\n' ' ')"
+   [[ -n "${task_journal_dirs}" ]] || fail "no fake machine holds the task-attempt journal Prodigy writes"
+   echo "TASK_JOURNAL_DIR ${task_journal_dirs}"
+   echo "TASK_REPORT_ASSERT success application=${resolved_application} version=${deploy_assigned_version_primary} state=${deploy_task_report_state}"
 fi
 in_place_application="${resolved_application}"
 in_place_application_id="${resolved_application_id}"

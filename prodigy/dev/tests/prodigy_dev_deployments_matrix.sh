@@ -472,6 +472,107 @@ $(prodigy_dev_public_endpoint_wormholes_json 19090)
 EOF
 }
 
+# runOnce task on a fresh test cluster: Mothership's createCluster gives the
+# harness brand-new fake machines (no prior /var/lib/prodigy state), the task
+# artifact is Discombobulator-built, and the task must run to succeeded on
+# its own. Every launch failure reaches Brain by name, so a task that cannot
+# start reports failed with its reason instead of staying "running".
+# The task probe is built beside prodigy (prodigy_task_probe_container).
+TASK_PROBE_BIN="${PRODIGY_DEV_TASK_PROBE_BIN:-$(dirname "${PRODIGY_BIN}")/prodigy_task_probe_container}"
+
+build_task_blob()
+{
+   local out_blob="$1"
+   local app_id="$2"
+   local version_id="$3"
+   local project_dir="${tmpdir}/artifact-task-${app_id}-${version_id}"
+   local discombobulator_file="${project_dir}/TaskProbe.DiscombobuFile"
+
+   rm -rf "${project_dir}" >/dev/null 2>&1 || true
+   mkdir -p "${project_dir}"
+   cat > "${discombobulator_file}" <<EOF
+FROM scratch for ${target_arch}
+ENV PRODIGY_TASK_PROBE_RESULT=deployments-matrix-task-result
+COPY {bin} ./$(basename "${TASK_PROBE_BIN}") /root/task_probe_container
+SURVIVE /root/task_probe_container
+EOF
+   prodigy_dev_write_common_prodigy_assets "${discombobulator_file}"
+   cat >> "${discombobulator_file}" <<'EOF'
+EXECUTE ["/root/task_probe_container"]
+EOF
+
+   prodigy_dev_run_discombobulator_build \
+      "${project_dir}" \
+      "${discombobulator_file}" \
+      "${out_blob}" \
+      "bin=$(dirname "${TASK_PROBE_BIN}")" \
+      "ebpf=$(dirname "${PRODIGY_BIN}")"
+}
+
+write_task_plan()
+{
+   cat > "$1" <<EOF
+{
+  "name": "$2",
+  "config": {
+    "type": "ApplicationType::task",
+    "taskExecutionPolicy": "TaskExecutionPolicy::runOnce",
+    "architecture": "${target_arch}",
+    "filesystemMB": 64,
+    "storageMB": 64,
+    "memoryMB": 256,
+    "nLogicalCores": 1,
+    "msTilHealthy": 1,
+    "sTilHealthcheck": 1,
+    "sTilKillable": 30
+  },
+  "apiCredentials": {
+    "requiredCredentialNames": []
+  },
+  "minimumSubscriberCapacity": 1024,
+  "isStateful": false,
+  "requiresDatacenterUniqueTag": false
+}
+EOF
+}
+
+run_task_run_once_case()
+{
+   if [[ ! -x "${TASK_PROBE_BIN}" ]]
+   then
+      failed_cases=$((failed_cases + 1))
+      total_cases=$((total_cases + 1))
+      echo "CASE_FAIL task_run_once_fresh_machine (task probe binary is not executable: ${TASK_PROBE_BIN})"
+      return
+   fi
+   local task_version task_plan task_blob
+   task_version="$(next_version_id)"
+   task_plan="${tmpdir}/task.run_once.plan.json"
+   task_blob="${tmpdir}/task.run_once.container.zst"
+   write_task_plan "${task_plan}" "${secondary_app}"
+   build_task_blob "${task_blob}" "${secondary_app_id}" "${task_version}"
+   run_harness_case "task_run_once_fresh_machine" 30 \
+      --brains=1 \
+      --machines=1 \
+      --deploy-plan-json="${task_plan}" \
+      --deploy-container-zstd="${task_blob}" \
+      --deploy-task-report-state=succeeded \
+      --deploy-task-report-expect='attempt=1 started=1 succeeded=1 failed=0 .*resultBytes=[1-9]'
+   rg '^(MOTHERSHIP_CREATE_CLUSTER|MOTHERSHIP_REMOVE_CLUSTER|TASK_REPORT|TASK_JOURNAL_DIR|MOTHERSHIP_DEPLOY|CASE_)' "${tmpdir}/task_run_once_fresh_machine.harness.log" || true
+}
+
+if [[ "${ONLY_CASE}" == task_run_once_fresh_machine ]]
+then
+   run_task_run_once_case
+   if [[ "${failed_cases}" -ne 0 ]]
+   then
+      echo "FAIL: deployments matrix case ${ONLY_CASE} failed"
+      exit 1
+   fi
+   echo "PASS: deployments matrix case ${ONLY_CASE} succeeded (mode=${MODE})"
+   exit 0
+fi
+
 if [[ -n "${ONLY_CASE}" && "${ONLY_CASE}" != stateful_upgrade_in_place_same_containers ]]
 then
    echo "FAIL: unknown --only-case ${ONLY_CASE}"
@@ -540,6 +641,9 @@ run_harness_case "stateless_baseline_smoke" 65 \
    --deploy-report-final-healthy-min=1 \
    --deploy-report-min-target=2 \
    --deploy-report-max-target-min=2
+
+# Case 1b: runOnce task on a fresh fake machine runs to succeeded.
+run_task_run_once_case
 
 # Case 2: stateful baseline deploy + communication smoke.
 case2_version="$(next_version_id)"
