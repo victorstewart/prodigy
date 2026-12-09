@@ -5076,8 +5076,16 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
         startup.subscriptions.emplace(subscription.service, subscription);
       Vector<uint64_t> startupFlags = {};
       prodigyBuildContainerStartupFlags(startup, startupFlags);
+      // The new member must recognize every prior group's feeder services:
+      // an unclassified feeder pairing is dropped and the member waits
+      // forever for data.
+      bool feedersClassified = definitions.subscriptions.size() > 0;
+      for (const StatefulMeshRoles& prior : sharding.priorShardRoles)
+        feedersClassified = feedersClassified &&
+            sharding.roles.classify(prior.sharding) == StatefulMeshRole::sharding &&
+            sharding.roles.classify(prior.cousin) == StatefulMeshRole::cousin;
+      suite.expect(feedersClassified, "sharding_member_classifies_every_prior_group_feeder_role");
       suite.expect(built && startup.subscriptionPairings.size() == 0 &&
-                       sharding.roles.classify(sharding.priorShardRoles[0].sharding) == StatefulMeshRole::none &&
                        prodigyStatefulInitialStoreDispositionFromStartupFlags(startupFlags) ==
                            StatefulInitialStoreDisposition::mustRecover,
                    "startup_flags_sharding_prior_group_subscriptions_stay_fenced_without_pairings");

@@ -4625,34 +4625,43 @@ public:
     return true;
   }
 
+  // A member's roles are its own group's services, but a sharding member
+  // also subscribes to every prior group's sharding and cousin services.
+  // A role therefore matches its own service, its prefix, and the same role
+  // in any other shard group.
   StatefulMeshRole classify(uint64_t service) const
   {
-    if (client != 0 && (client == service || MeshRegistry::prefixContains(client, service)))
+    auto matches = [service](uint64_t role) -> bool {
+      return role != 0 && service != 0 &&
+          (role == service || MeshServices::convertShardToPrefix(role) == MeshServices::convertShardToPrefix(service));
+    };
+
+    if (matches(client))
     {
       return StatefulMeshRole::client;
     }
 
-    if (sibling != 0 && (sibling == service || MeshRegistry::prefixContains(sibling, service)))
+    if (matches(sibling))
     {
       return StatefulMeshRole::sibling;
     }
 
-    if (cousin != 0 && (cousin == service || MeshRegistry::prefixContains(cousin, service)))
+    if (matches(cousin))
     {
       return StatefulMeshRole::cousin;
     }
 
-    if (seeding != 0 && (seeding == service || MeshRegistry::prefixContains(seeding, service)))
+    if (matches(seeding))
     {
       return StatefulMeshRole::seeding;
     }
 
-    if (sharding != 0 && (sharding == service || MeshRegistry::prefixContains(sharding, service)))
+    if (matches(sharding))
     {
       return StatefulMeshRole::sharding;
     }
 
-    if (topologyBridge != 0 && (topologyBridge == service || MeshRegistry::prefixContains(topologyBridge, service)))
+    if (matches(topologyBridge))
     {
       return StatefulMeshRole::topologyBridge;
     }

@@ -1677,6 +1677,21 @@ int main(void)
     suite.expect(roles.classify(roles.cousin) == StatefulMeshRole::cousin, "stateful_mesh_roles_classify_cousin");
     suite.expect(roles.classify(roles.seeding) == StatefulMeshRole::seeding, "stateful_mesh_roles_classify_seeding");
     suite.expect(roles.classify(roles.sharding) == StatefulMeshRole::sharding, "stateful_mesh_roles_classify_sharding");
+
+    // A sharding member subscribes to every prior group's sharding and
+    // cousin services; its own-group roles must still classify them.
+    StatefulDeploymentPlan plan = {};
+    prodigyDeriveStatefulServicePrefixes(plan, 501);
+    const StatefulMeshRoles prior = StatefulMeshRoles::forShardGroup(plan, 501, 0);
+    suite.expect(roles.classify(prior.sharding) == StatefulMeshRole::sharding &&
+                     roles.classify(prior.cousin) == StatefulMeshRole::cousin &&
+                     roles.classify(plan.shardingPrefix) == StatefulMeshRole::sharding,
+                 "stateful_mesh_roles_classify_another_groups_role");
+    StatefulDeploymentPlan otherApplication = {};
+    prodigyDeriveStatefulServicePrefixes(otherApplication, 502);
+    suite.expect(roles.classify(StatefulMeshRoles::forShardGroup(otherApplication, 502, 0).sharding) == StatefulMeshRole::none &&
+                     roles.classify(0) == StatefulMeshRole::none,
+                 "stateful_mesh_roles_classify_rejects_another_applications_role");
   }
 
   {
