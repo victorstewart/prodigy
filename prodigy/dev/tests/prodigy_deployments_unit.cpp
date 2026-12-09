@@ -2999,8 +2999,10 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
   thisBrain = &brain;
   brain.servingRecoveryReady = false;
   brain.servingLaunchAdmission = BrainBase::StatefulServingLaunchAdmission::pending;
-  Rack racks[3]; Machine machines[3]; ScopedSocketPair sockets[3];
-  for (uint32_t i = 0; i < 3; ++i)
+  // Blues on M0..M2, the admitted green on M3, and one free machine for each
+  // missing green: no machine ever holds two members of the group.
+  Rack racks[6]; Machine machines[6]; ScopedSocketPair sockets[6];
+  for (uint32_t i = 0; i < 6; ++i)
   {
     racks[i].uuid = 19'300'000 + i;
     suite.expect(sockets[i].create(suite, "partial_green_control_socket") &&
@@ -3035,7 +3037,7 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
     container.uuid = 0x19300200 + i;
     container.deploymentID = operation.deploymentID;
     container.applicationID = operation.applicationID;
-    container.machine = &machines[i % 3];
+    container.machine = &machines[i];
     container.isStateful = true; container.shardGroup = 0;
     container.lifetime = ApplicationLifetime::base;
     container.state = ContainerState::healthy; container.runtimeReady = true;
@@ -3073,7 +3075,14 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
       ++targets;
       unsent += deployment.hasUnsentStatefulServingLaunch(container->uuid, container->machine->uuid);
     }
-  suite.expect(targets == 3 && unsent == 2 && deployment.containers.size() == 6 &&
+  bool separated = true;
+  for (uint32_t i = 0; i < 6; ++i)
+  {
+    uint32_t members = 0;
+    for (const auto *container : deployment.containers) members += container->machine == &machines[i] ? 1 : 0;
+    separated = separated && members == 1;
+  }
+  suite.expect(targets == 3 && unsent == 2 && deployment.containers.size() == 6 && separated &&
                    retained[3].state == ContainerState::scheduled,
                "partial_green_refills_missing_siblings_while_admitted_target_awaits_health");
   const auto calls = brain.servingLaunchCalls;
@@ -3102,7 +3111,7 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
     brain.containers.erase(container.uuid);
   }
   brain.deployments.erase(operation.deploymentID);
-  for (uint32_t i = 0; i < 3; ++i)
+  for (uint32_t i = 0; i < 6; ++i)
   {
     racks[i].machines.erase(&machines[i]); brain.machines.erase(&machines[i]); brain.racks.erase(racks[i].uuid);
   }
