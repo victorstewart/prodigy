@@ -26578,8 +26578,19 @@ public:
       return true;
     }
     bytell_hash_set<uint128_t> capablePeers;
+    uint32_t failedPeers = 0;
     for (const BrainView *brain : brains)
     {
+      // A peer whose machine was declared failed never reads this journal
+      // again: its machine is the one being retired. Waiting for it would
+      // make a lost Brain machine, such as a lost master's, unretirable.
+      if (brain != nullptr && brain->machine != nullptr &&
+          (brain->machine->state == MachineState::hardwareFailure ||
+           brain->machine->state == MachineState::decommissioning))
+      {
+        failedPeers += 1;
+        continue;
+      }
       if (brain == nullptr || brain->quarantined || brain->registrationFresh == false ||
           brain->uuid == 0 || brain->boottimens == 0 ||
           brain->version < machineRetirementJournalMinimumPeerVersion)
@@ -26588,7 +26599,7 @@ public:
       }
       capablePeers.insert(brain->uuid);
     }
-    return capablePeers.size() + 1 >= nBrains;
+    return capablePeers.size() + failedPeers + 1 >= nBrains;
   }
 
   bool machineRetirementJournalHasDurableQuorum(void) const

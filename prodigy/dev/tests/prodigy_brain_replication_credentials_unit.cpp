@@ -41207,6 +41207,58 @@ static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachin
   suite.expect(brain.racks.contains(rackUUID) == false, "cluster_health_hard_reboot_timeout_removes_empty_rack");
 }
 
+// The lost machine was the former master's: its Brain peer is quarantined
+// and can never register again. Once that machine is declared failed, the
+// new master must still be able to journal its retirement, or the lost
+// stateful member is never drained and replaced. A peer that is merely
+// unreachable, with its machine not yet declared failed, still blocks.
+static void testRetirementJournalDoesNotWaitForFailedBrainPeer(TestSuite& suite)
+{
+  TestBrain brain = {};
+  brain.weAreMaster = true;
+  brain.nBrains = 3;
+
+  Machine liveMachine = {};
+  liveMachine.uuid = uint128_t(0x5251);
+  liveMachine.state = MachineState::healthy;
+  BrainView live = {};
+  live.machine = &liveMachine;
+  live.uuid = liveMachine.uuid;
+  live.boottimens = 100;
+  live.registrationFresh = true;
+  live.version = TestBrain::machineRetirementJournalMinimumPeerVersion;
+  liveMachine.brain = &live;
+
+  Machine lostMachine = {};
+  lostMachine.uuid = uint128_t(0x5252);
+  lostMachine.state = MachineState::unresponsive;
+  BrainView lost = {};
+  lost.machine = &lostMachine;
+  lost.uuid = lostMachine.uuid;
+  lost.boottimens = 200;
+  lost.quarantined = true;
+  lost.version = TestBrain::machineRetirementJournalMinimumPeerVersion;
+  lostMachine.brain = &lost;
+
+  brain.brains.insert(&live);
+  brain.brains.insert(&lost);
+
+  suite.expect(brain.machineRetirementPeersSupportJournal() == false,
+               "retirement_journal_waits_for_unreachable_brain_peer_not_yet_failed");
+
+  lostMachine.state = MachineState::hardwareFailure;
+  suite.expect(brain.machineRetirementPeersSupportJournal(),
+               "retirement_journal_admits_failed_brain_peer_machine");
+
+  // A failed peer does not stand in for a live peer that cannot read it.
+  live.version = TestBrain::machineRetirementJournalMinimumPeerVersion - 1;
+  suite.expect(brain.machineRetirementPeersSupportJournal() == false,
+               "retirement_journal_still_requires_live_peer_capability");
+
+  brain.brains.erase(&live);
+  brain.brains.erase(&lost);
+}
+
 // The bootstrap master records its own hardware before it holds authority,
 // so a follower's replicated topology can lack the master machine's
 // inventory. The follower's own evidence is the master Brain's registration:
@@ -48890,6 +48942,7 @@ int main(void)
     testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
     testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(suite);
     testFollowerTreatsRegisteredBrainPeerMachineAsBooted(suite);
+    testRetirementJournalDoesNotWaitForFailedBrainPeer(suite);
     std::printf("MASTER_MACHINE_LOSS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -50374,6 +50427,7 @@ int main(void)
   testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
   testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(suite);
   testFollowerTreatsRegisteredBrainPeerMachineAsBooted(suite);
+  testRetirementJournalDoesNotWaitForFailedBrainPeer(suite);
   testBrainNeuronHandlerAppliesMachineHardwareProfile(suite);
   testBrainReplaysHardwareReceivedBeforeTopologyAdmission(suite);
   testBrainHardwareReplayRetainsConcurrentInventory(suite);
