@@ -9749,6 +9749,21 @@ public:
     return ok;
   }
 
+  bool requestDeploymentVersionID(DeploymentVersionReserveRequest& request, DeploymentVersionReserveResponse& response)
+  {
+    if (ensureConnected() == false) return false;
+    uint32_t headerOffset = Message::appendHeader(wBuffer, MothershipTopic::reserveDeploymentVersionID);
+    Message::serializeAndAppendObject(wBuffer, request);
+    Message::finish(wBuffer, headerOffset);
+    if (send() == false) return false;
+    Message *responseMessage = recvExpectedTopic(MothershipTopic::reserveDeploymentVersionID);
+    if (responseMessage == nullptr) return false;
+    String serializedResponse;
+    uint8_t *args = responseMessage->args;
+    Message::extractToStringView(args, serializedResponse);
+    return BitseryEngine::deserializeSafe(serializedResponse, response);
+  }
+
   bool requestServiceID(ApplicationServiceReserveRequest& request, ApplicationServiceReserveResponse& response)
   {
     const bool debugDeploy = (std::getenv("PRODIGY_MOTHERSHIP_DEBUG_DEPLOY") != nullptr);
@@ -23016,40 +23031,44 @@ LOCAL_RUNTIME
     return true;
   }
 
-  bool pullCurrentApplicationVersionID(uint16_t applicationID, uint64_t& currentVersionID, String& failure)
+  // The master Brain assigns the release's version ID and answers only once
+  // that reservation is durable on every Brain, so neither a deployment still
+  // replicating nor a master failover can hand the same ID to another
+  // release.
+  bool reserveDeploymentPlanVersionID(DeploymentPlan& plan, const String& artifactPath,
+                                      bool& createdVersion, String& failure)
   {
-    ApplicationStatusReport report = {};
-    bool received = false;
-#ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
-    if (unitTestPullApplicationReport) received = unitTestPullApplicationReport(applicationID, report);
-    else
-#endif
-    if (socket.ensureConnected())
+    createdVersion = false;
+    DeploymentVersionReserveRequest request = {};
+    request.applicationID = plan.config.applicationID;
+    uint64_t ignoredArtifactBytes = 0;
+    if (prodigyComputeFileSHA256Hex(artifactPath, request.artifactSHA256, &ignoredArtifactBytes, &failure) == false ||
+        mothershipDeploymentPlanReleaseSHA256(plan, request.planSHA256, &failure) == false)
     {
-      Message::construct(socket.wBuffer, MothershipTopic::pullApplicationReport, applicationID);
-      if (socket.send())
-      {
-        if (Message *response = socket.recvExpectedTopic(MothershipTopic::pullApplicationReport); response)
-        {
-          uint8_t *args = response->args;
-          String serializedReport = {};
-          Message::extractToStringView(args, serializedReport);
-          received = BitseryEngine::deserializeSafe(serializedReport, report);
-        }
-      }
-    }
-    if (received == false || report.applicationID != applicationID)
-    {
-      failure.assign("config.versionID could not be derived: Brain's application report is unavailable"_ctv);
+      if (failure.empty()) failure.assign("config.versionID could not be reserved: the release digest is unavailable"_ctv);
       return false;
     }
-    currentVersionID = mothershipCurrentApplicationVersionID(report);
+    DeploymentVersionReserveResponse response = {};
+    bool exchanged = false;
+#ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
+    if (unitTestReserveDeploymentVersionID) exchanged = unitTestReserveDeploymentVersionID(request, response);
+    else
+#endif
+      exchanged = socket.requestDeploymentVersionID(request, response);
+    if (exchanged == false)
+    {
+      failure.assign("config.versionID could not be reserved: the master Brain did not answer"_ctv);
+      return false;
+    }
+    if (mothershipAcceptDeploymentVersionReservation(request, response, plan.config.versionID, failure) == false)
+      return false;
+    createdVersion = response.created;
     return true;
   }
 
   // Everything a plan no longer carries: the application ID (reserved by name
-  // when missing), the version, the stateful role prefixes and the API
-  // credential policy's application.
+  // when missing), the stateful role prefixes and the API credential policy's
+  // application. The version is reserved separately, once per release.
   bool resolveDeploymentPlanIdentity(DeploymentPlan& plan,
                                      const String& applicationName,
                                      String& failure)
@@ -23068,10 +23087,7 @@ LOCAL_RUNTIME
     }
     mothershipDeriveDeploymentPlanApiCredentialsApplication(plan);
     if (plan.hasTlsIssuancePolicy) plan.tlsIssuancePolicy.applicationID = plan.config.applicationID;
-
-    uint64_t currentVersionID = 0;
-    if (pullCurrentApplicationVersionID(plan.config.applicationID, currentVersionID, failure) == false) return false;
-    return mothershipAssignDeploymentPlanVersionID(currentVersionID, plan.config.versionID, &failure);
+    return true;
   }
 
   bool prepareDeploymentPlan(const char *target,
@@ -23080,9 +23096,12 @@ LOCAL_RUNTIME
                              DeploymentPlan& preparedPlan,
                              String& preparedArtifactPath,
                              bool& returnAfterInitialSpinOkay,
-                             String& deploymentFailure)
+                             String& deploymentFailure,
+                             bool reserveVersion = true,
+                             bool *createdVersion = nullptr)
   {
     deploymentFailure.clear();
+    if (createdVersion) *createdVersion = false;
     preparedPlan = {};
     preparedArtifactPath.clear();
     returnAfterInitialSpinOkay = false;
@@ -25759,6 +25778,18 @@ LOCAL_RUNTIME
       }
     }
 
+    // Reserve last, so a plan Mothership itself refuses never consumes an ID.
+    if (reserveVersion)
+    {
+      bool created = false;
+      if (reserveDeploymentPlanVersionID(plan, containerPath, created, deploymentFailure) == false)
+      {
+        if (deploymentFailure.size() > 0) basics_log("%s\n", deploymentFailure.c_str());
+        return false;
+      }
+      if (createdVersion) *createdVersion = created;
+    }
+
     debugLog("plan_validated");
     preparedPlan = std::move(plan);
     preparedArtifactPath = std::move(containerPath);
@@ -25777,19 +25808,29 @@ LOCAL_RUNTIME
     String containerPath = {};
     String failure = {};
     bool returnAfterInitialSpinOkay = false;
-    if (prepareDeploymentPlan(argv[0], argv[1], argv[2], plan, containerPath, returnAfterInitialSpinOkay, failure) == false)
+    bool createdVersion = false;
+    if (prepareDeploymentPlan(argv[0], argv[1], argv[2], plan, containerPath, returnAfterInitialSpinOkay, failure,
+                              true, &createdVersion) == false)
     {
       if (failure.size() > 0) basics_log("deploy failed: %s\n", failure.c_str());
       exit(EXIT_FAILURE);
     }
-    basics_log("deploy assigned applicationID=%u versionID=%llu deploymentID=%llu\n", unsigned(plan.config.applicationID),
-               (unsigned long long)plan.config.versionID, (unsigned long long)plan.config.deploymentID());
+    basics_log("deploy assigned applicationID=%u versionID=%llu deploymentID=%llu newVersion=%u\n", unsigned(plan.config.applicationID),
+               (unsigned long long)plan.config.versionID, (unsigned long long)plan.config.deploymentID(), unsigned(createdVersion));
     const bool submitOnly = argc == 4;
     if (submitOnly) returnAfterInitialSpinOkay = true;
 
     DeploymentDispatchResult dispatch = {};
     if (dispatchValidatedDeployment(plan, containerPath, returnAfterInitialSpinOkay, true, dispatch) == false)
     {
+      // The ID was reserved for exactly this artifact and plan, so Brain
+      // holding it means this release is already admitted.
+      if (createdVersion == false && dispatch.failure.equals(String(prodigyDeploymentIDAlreadyExistsFailure)))
+      {
+        basics_log("deploy accepted=1 duplicate=1 ready=unverified deploymentID=%llu\n",
+                   (unsigned long long)plan.config.deploymentID());
+        return;
+      }
       if (dispatch.failure.size() > 0) basics_log("deploy failed: %s\n", dispatch.failure.c_str());
       exit(EXIT_FAILURE);
     }
@@ -25808,8 +25849,9 @@ LOCAL_RUNTIME
     DeploymentPlan candidate = {};
     String ignoredArtifactPath = {}, failure = {};
     bool ignoredReturnAfterInitialSpinOkay = false;
+    // A comparison only reads: it must not reserve a version ID.
     if (prepareDeploymentPlan(argv[0], argv[1], "/dev/null", candidate, ignoredArtifactPath,
-                              ignoredReturnAfterInitialSpinOkay, failure) == false)
+                              ignoredReturnAfterInitialSpinOkay, failure, false) == false)
     {
       if (failure.size() > 0) basics_log("compareDeploymentPlan failed: %s\n", failure.c_str());
       exit(EXIT_FAILURE);
@@ -33585,10 +33627,10 @@ LOCAL_RUNTIME
 
 public:
 
-  // Stand in for Brain's reserveApplicationID and pullApplicationReport
+  // Stand in for Brain's reserveApplicationID and reserveDeploymentVersionID
   // answers during plan preparation.
   std::function<bool(ApplicationIDReserveRequest&, ApplicationIDReserveResponse&)> unitTestReserveApplicationID;
-  std::function<bool(uint16_t, ApplicationStatusReport&)> unitTestPullApplicationReport;
+  std::function<bool(DeploymentVersionReserveRequest&, DeploymentVersionReserveResponse&)> unitTestReserveDeploymentVersionID;
 
   // The deploy command's plan parser, without an artifact or dispatch.
   bool unitTestPrepareDeploymentPlan(const char *target, const char *jsonArgument, DeploymentPlan& plan, String& failure)

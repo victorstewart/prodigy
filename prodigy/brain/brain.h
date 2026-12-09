@@ -2371,6 +2371,21 @@ public:
 
   bytell_hash_map<uint64_t, std::shared_ptr<PendingMothershipSpinArtifact>> pendingMothershipSpinArtifacts;
 
+  // A version reservation is answered only once the master authority
+  // generation that holds it is durable here and acknowledged by every Brain
+  // peer, so a promoted master never hands the same version out again.
+  class PendingDeploymentVersionReservationReply
+  {
+  public:
+    Mothership *stream = nullptr;
+    uint64_t streamIncarnation = 0;
+    uint64_t authorityEpoch = 0;
+    uint64_t requiredGeneration = 0;
+    DeploymentVersionReserveResponse response;
+  };
+
+  Vector<PendingDeploymentVersionReservationReply> pendingDeploymentVersionReservationReplies;
+
   class PendingHotRetainedArtifactStage
   {
   public:
@@ -15278,6 +15293,150 @@ public:
     return true;
   }
 
+  ProdigyDeploymentVersionReservation *deploymentVersionReservation(uint16_t applicationID)
+  {
+    auto& reservations = masterAuthorityRuntimeState.deploymentVersionReservations;
+    auto it = std::lower_bound(reservations.begin(), reservations.end(), applicationID,
+        [](const ProdigyDeploymentVersionReservation& reservation, uint16_t id) { return reservation.applicationID < id; });
+    return (it != reservations.end() && it->applicationID == applicationID) ? &*it : nullptr;
+  }
+
+  // The highest version ID this master knows for the application: its
+  // reserved high-water mark and every deployment it holds at any stage,
+  // including one admitted but not yet replicated, still staging its
+  // artifact, failed, or recorded only as a task execution.
+  uint64_t knownDeploymentVersionHighWater(uint16_t applicationID)
+  {
+    uint64_t highWater = 0;
+    if (const auto *reservation = deploymentVersionReservation(applicationID))
+      highWater = reservation->highWaterVersionID;
+    auto consider = [&](uint64_t deploymentID) {
+      if (ApplicationConfig::extractApplicationID(deploymentID) == applicationID)
+        highWater = std::max(highWater, deploymentID & prodigyDeploymentVersionMaximumID);
+    };
+    for (const auto& [deploymentID, deployment] : deployments) { (void)deployment; consider(deploymentID); }
+    for (const auto& [deploymentID, plan] : deploymentPlans) { (void)plan; consider(deploymentID); }
+    for (const auto& [deploymentID, failed] : failedDeployments) { (void)failed; consider(deploymentID); }
+    for (const auto& [deploymentID, pending] : pendingMothershipSpinArtifacts) { (void)pending; consider(deploymentID); }
+    for (const auto& [deploymentID, states] : pendingReplicatedContainerRuntimeStates) { (void)states; consider(deploymentID); }
+    for (const auto& [executionID, task] : masterAuthorityRuntimeState.taskExecutions) { (void)task; consider(executionID); }
+    return highWater;
+  }
+
+  // Assigns the request's version ID in the master authority state. An exact
+  // resubmission of the application's latest release keeps that release's
+  // ID; every other release gets one above the highest version known. The
+  // caller commits and replicates the state before it answers.
+  bool reserveDeploymentVersionID(const DeploymentVersionReserveRequest& request,
+                                  uint64_t& versionID, bool& created, String& failure)
+  {
+    versionID = 0;
+    created = false;
+    failure.clear();
+    if (request.applicationID == 0 || !prodigyIsSHA256HexDigest(request.artifactSHA256) ||
+        !prodigyIsSHA256HexDigest(request.planSHA256))
+    {
+      failure.assign("deployment version reservation requires an application ID and artifact and plan SHA-256 digests"_ctv);
+      return false;
+    }
+    if (isApplicationIDReserved(request.applicationID) == false)
+    {
+      failure.assign("deployment version reservation requires a reserved application ID"_ctv);
+      return false;
+    }
+    const uint64_t known = knownDeploymentVersionHighWater(request.applicationID);
+    ProdigyDeploymentVersionReservation *reservation = deploymentVersionReservation(request.applicationID);
+    if (reservation != nullptr && reservation->highWaterVersionID == known &&
+        reservation->artifactSHA256.equals(request.artifactSHA256) &&
+        reservation->planSHA256.equals(request.planSHA256))
+    {
+      versionID = known;
+      return true;
+    }
+    if (known >= prodigyDeploymentVersionMaximumID)
+    {
+      failure.assign("config.versionID cannot be assigned: the application's 48-bit version space is exhausted"_ctv);
+      return false;
+    }
+    auto& reservations = masterAuthorityRuntimeState.deploymentVersionReservations;
+    if (reservation == nullptr && reservations.size() >= prodigyDeploymentVersionReservationMaximumRecords)
+    {
+      failure.assign("deployment version reservations are exhausted"_ctv);
+      return false;
+    }
+    versionID = known + 1;
+    created = true;
+    if (reservation == nullptr)
+    {
+      ProdigyDeploymentVersionReservation record = {};
+      record.applicationID = request.applicationID;
+      auto at = std::lower_bound(reservations.begin(), reservations.end(), request.applicationID,
+          [](const ProdigyDeploymentVersionReservation& existing, uint16_t id) { return existing.applicationID < id; });
+      reservation = &*reservations.insert(at, std::move(record));
+    }
+    reservation->highWaterVersionID = versionID;
+    reservation->artifactSHA256.assign(request.artifactSHA256);
+    reservation->planSHA256.assign(request.planSHA256);
+    return true;
+  }
+
+  // Every Brain in the authoritative topology other than this one has
+  // acknowledged a master authority generation at least this new.
+  bool masterAuthorityGenerationAcknowledgedByTopologyPeers(uint64_t generation) const
+  {
+    if (masterAuthorityRuntimeStateDurable == false || durableMasterAuthorityRuntimeStateGeneration < generation)
+      return false;
+    ClusterTopology topology = {};
+    if (!loadAuthoritativeClusterTopology(topology)) return false;
+    for (const ClusterMachine& member : topology.machines)
+    {
+      if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
+      BrainView *peer = brainPeerForTopologyMember(member);
+      if (!peerCanReceiveMasterAuthorityState(peer)) return false;
+      const auto tracking = masterAuthorityReplicationByPeer.find(peer);
+      if (tracking == masterAuthorityReplicationByPeer.end() || !tracking->second.matchesPeer(peer) ||
+          tracking->second.acknowledgedGeneration < generation) return false;
+    }
+    return true;
+  }
+
+  void sendDeploymentVersionReservationReply(PendingDeploymentVersionReservationReply& pending)
+  {
+    Mothership *stream = pending.stream;
+    if (activeMotherships.contains(stream) == false || stream->connectionIncarnation != pending.streamIncarnation ||
+        streamIsActive(stream) == false || Ring::socketIsClosing(stream)) return;
+    String serializedResponse = {};
+    BitseryEngine::serialize(serializedResponse, pending.response);
+    Message::construct(stream->wBuffer, MothershipTopic::reserveDeploymentVersionID, serializedResponse);
+    (void)flushActiveMothershipSendBuffer(stream, "deployment-version-reserved");
+  }
+
+  // Answers every reservation whose generation is durable everywhere. A
+  // reservation from an earlier authority epoch is never answered: its
+  // client sees the stream close and retries against the current master.
+  void flushDeploymentVersionReservationReplies(void)
+  {
+    auto& pendingReplies = pendingDeploymentVersionReservationReplies;
+    for (uint32_t index = 0; index < pendingReplies.size();)
+    {
+      PendingDeploymentVersionReservationReply& pending = pendingReplies[index];
+      if (weAreMaster == false || pending.authorityEpoch != masterAuthorityEpoch)
+      {
+        if (activeMotherships.contains(pending.stream) && pending.stream->connectionIncarnation == pending.streamIncarnation)
+          queueCloseIfActive(pending.stream, "deployment-version-authority-lost");
+        pendingReplies.erase(pendingReplies.begin() + index);
+        continue;
+      }
+      if (masterAuthorityGenerationAcknowledgedByTopologyPeers(pending.requiredGeneration) == false)
+      {
+        ++index;
+        continue;
+      }
+      sendDeploymentVersionReservationReply(pending);
+      pendingReplies.erase(pendingReplies.begin() + index);
+    }
+  }
+
   bool deploymentIDAdmissionAllowed(const DeploymentPlan& plan) const
   {
     const uint64_t deploymentID = plan.config.deploymentID();
@@ -22822,6 +22981,7 @@ public:
     // Retirement notices resend on this clock whether or not peer
     // heartbeats are configured.
     driveStatefulMemberRetirements();
+    flushDeploymentVersionReservationReplies();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
       return;
@@ -51844,6 +52004,64 @@ public:
           Message::construct(mothership->wBuffer, MothershipTopic::reserveApplicationID, serializedResponse);
           break;
         }
+      case MothershipTopic::reserveDeploymentVersionID:
+        {
+          // request{4}
+          String serializedRequest;
+          Message::extractToStringView(args, serializedRequest);
+
+          DeploymentVersionReserveRequest request = {};
+          PendingDeploymentVersionReservationReply pending = {};
+          pending.stream = mothership;
+          pending.streamIncarnation = mothership->connectionIncarnation;
+          pending.authorityEpoch = masterAuthorityEpoch;
+          DeploymentVersionReserveResponse& response = pending.response;
+          response.success = false;
+          uint64_t versionID = 0;
+          bool created = false;
+          String failure = {};
+          if (BitseryEngine::deserializeSafe(serializedRequest, request) == false)
+          {
+            response.failure.assign("invalid request payload"_ctv);
+          }
+          else if (masterAuthorityRuntimeState.generation >= UINT64_MAX - 1)
+          {
+            response.applicationID = request.applicationID;
+            response.failure.assign("master authority generation is exhausted"_ctv);
+          }
+          else if (reserveDeploymentVersionID(request, versionID, created, failure) == false)
+          {
+            response.applicationID = request.applicationID;
+            response.failure = std::move(failure);
+          }
+          else
+          {
+            response.success = true;
+            response.applicationID = request.applicationID;
+            response.versionID = versionID;
+            response.created = created;
+            // The reply waits for the generation that holds the reservation:
+            // the one this commit creates, or the current one for an exact
+            // resubmission, which already holds it.
+            pending.requiredGeneration = masterAuthorityRuntimeState.generation + (created ? 1 : 0);
+            pendingDeploymentVersionReservationReplies.push_back(std::move(pending));
+            if (created)
+            {
+              const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+              commitMasterAuthorityStateChangeAsync([this, lifetime](bool) {
+                if (lifetime.expired()) return;
+                flushDeploymentVersionReservationReplies();
+              });
+            }
+            flushDeploymentVersionReservationReplies();
+            break;
+          }
+
+          String serializedResponse;
+          BitseryEngine::serialize(serializedResponse, response);
+          Message::construct(mothership->wBuffer, MothershipTopic::reserveDeploymentVersionID, serializedResponse);
+          break;
+        }
       case MothershipTopic::reserveServiceID:
         {
           // request{4}
@@ -52958,7 +53176,7 @@ public:
           // collision must be rejected before any admission mutation.
           if (deploymentIDAdmissionAllowed(deployment->plan) == false)
           {
-            rejectInvalidPlan("invalid plan: deploymentID already exists"_ctv);
+            rejectInvalidPlan(String(prodigyDeploymentIDAlreadyExistsFailure));
             return;
           }
 

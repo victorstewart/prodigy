@@ -43246,6 +43246,7 @@ static void testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(TestS
 #include <prodigy/dev/tests/async_tls_lifecycle_tests.h>
 #include <prodigy/dev/tests/async_bundle_tests.h>
 #include <prodigy/dev/tests/prodigy_brain_async_recovery_tests.h>
+#include <prodigy/dev/tests/prodigy_brain_deployment_version_tests.h>
 #include <prodigy/dev/tests/prodigy_brain_async_topology_tests.h>
 #include <prodigy/dev/tests/placement_policy_tests.h>
 #include <prodigy/dev/tests/upgrade_admission_observation_tests.h>
@@ -47594,6 +47595,12 @@ int main(void)
     testMothershipAsyncRequestDurability(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "deployment-version") == 0)
+  {
+    testDeploymentVersionReservation(suite);
+    std::printf("DEPLOYMENT_VERSION_RESERVATION passed_assertions=%d failed_assertions=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
 
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "async-persistence-callers") == 0)
@@ -47616,6 +47623,7 @@ int main(void)
     testAsyncStaticRoutableRegistryPersistenceGates(suite);
     testAsyncElasticRoutablePersistenceGates(suite);
     testMothershipAsyncRequestDurability(suite);
+    testDeploymentVersionReservation(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
 

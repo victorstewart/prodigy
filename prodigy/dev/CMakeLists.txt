@@ -2555,6 +2555,9 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=async-persistence-callers ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    add_test(NAME prodigy_brain_async_recovery_unit
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=async-recovery ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   add_test(NAME prodigy_brain_deployment_version_unit
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=deployment-version ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   set_tests_properties(prodigy_brain_deployment_version_unit PROPERTIES TIMEOUT 60)
    set_tests_properties(prodigy_brain_async_recovery_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_brain_reservation_profile
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=hardware-reservation-profile ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)

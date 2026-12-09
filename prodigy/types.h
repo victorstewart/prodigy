@@ -8660,6 +8660,50 @@ static void serialize(S&& serializer, ApplicationIDReserveResponse& response)
   serializer.value1b(response.created);
 }
 
+// Mothership asks the master Brain for the version ID of one release: the
+// artifact it will submit and its plan, serialized with config.versionID zero.
+// The master answers only once the reservation is durable on every Brain.
+class DeploymentVersionReserveRequest {
+public:
+
+  uint16_t applicationID = 0;
+  String artifactSHA256;
+  String planSHA256;
+};
+
+template <typename S>
+static void serialize(S&& serializer, DeploymentVersionReserveRequest& request)
+{
+  serializer.value2b(request.applicationID);
+  serializer.text1b(request.artifactSHA256, 64);
+  serializer.text1b(request.planSHA256, 64);
+}
+
+// Brain's refusal of a deployment ID it already holds. After an exact
+// resubmission of the latest release (a reservation with created == false),
+// this refusal means that very release is already admitted.
+constexpr static const char *prodigyDeploymentIDAlreadyExistsFailure = "invalid plan: deploymentID already exists";
+
+class DeploymentVersionReserveResponse : public MothershipResponse {
+public:
+
+  uint16_t applicationID = 0;
+  uint64_t versionID = 0;
+  // False when the request repeated the application's latest release and
+  // received that release's existing version ID.
+  bool created = false;
+};
+
+template <typename S>
+static void serialize(S&& serializer, DeploymentVersionReserveResponse& response)
+{
+  serializer.value1b(response.success);
+  serializer.text1b(response.failure, 4096);
+  serializer.value2b(response.applicationID);
+  serializer.value8b(response.versionID);
+  serializer.value1b(response.created);
+}
+
 class ApplicationServiceIdentity {
 public:
 
@@ -10517,6 +10561,58 @@ static inline bool prodigyStatefulMemberRetirementValid(const ProdigyStatefulMem
   return true;
 }
 
+// One application's deployment version high-water mark. The master hands out
+// every version ID from it: a new release gets one above every version the
+// cluster knows, and the release that holds the mark is recorded so an exact
+// resubmission of the latest release gets its ID back. Any other release,
+// including an older one deployed again, gets a new, higher ID. Records are
+// never removed, so an ID is never handed out twice.
+constexpr static uint64_t prodigyDeploymentVersionMaximumID = (uint64_t(1) << 48) - 1;
+constexpr static uint32_t prodigyDeploymentVersionReservationMaximumRecords = 65535;
+
+class ProdigyDeploymentVersionReservation {
+public:
+  uint16_t applicationID = 0;
+  uint64_t highWaterVersionID = 0;
+  String artifactSHA256;
+  String planSHA256;
+
+  bool operator==(const ProdigyDeploymentVersionReservation& other) const
+  {
+    return applicationID == other.applicationID && highWaterVersionID == other.highWaterVersionID &&
+        artifactSHA256.equals(other.artifactSHA256) && planSHA256.equals(other.planSHA256);
+  }
+  bool operator!=(const ProdigyDeploymentVersionReservation& other) const { return !(*this == other); }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyDeploymentVersionReservation& reservation)
+{
+  serializer.value2b(reservation.applicationID);
+  serializer.value8b(reservation.highWaterVersionID);
+  serializer.text1b(reservation.artifactSHA256, 64);
+  serializer.text1b(reservation.planSHA256, 64);
+}
+
+static inline bool prodigyDeploymentVersionReservationValid(const ProdigyDeploymentVersionReservation& reservation)
+{
+  return reservation.applicationID != 0 && reservation.highWaterVersionID != 0 &&
+      reservation.highWaterVersionID <= prodigyDeploymentVersionMaximumID &&
+      prodigyIsSHA256HexDigest(reservation.artifactSHA256) && prodigyIsSHA256HexDigest(reservation.planSHA256);
+}
+
+// Canonical: strictly increasing application ID, one record per application.
+static inline bool prodigyDeploymentVersionReservationsValid(const Vector<ProdigyDeploymentVersionReservation>& reservations)
+{
+  if (reservations.size() > prodigyDeploymentVersionReservationMaximumRecords) return false;
+  for (uint32_t index = 0; index < reservations.size(); ++index)
+  {
+    if (!prodigyDeploymentVersionReservationValid(reservations[index]) ||
+        (index && reservations[index - 1].applicationID >= reservations[index].applicationID)) return false;
+  }
+  return true;
+}
+
 // Records are canonical by strictly increasing sequence, every sequence was
 // minted below the durable next sequence, and one member retires once.
 static inline bool prodigyStatefulMemberRetirementsValid(const Vector<ProdigyStatefulMemberRetirement>& records,
@@ -10717,6 +10813,9 @@ public:
   Vector<ProdigyStatefulInPlaceUpdateOperation> statefulInPlaceUpdates;
   // Version-32 tail: autoscaled stateless targets and promotion clocks.
   Vector<ProdigyStatelessAutoscaleState> statelessAutoscaleStates;
+  // Version-36 tail: per-application deployment version high-water marks,
+  // canonical by application ID.
+  Vector<ProdigyDeploymentVersionReservation> deploymentVersionReservations;
   Vector<ProdigyMaterializedStatefulRecoveryOperation> materializedStatefulRecoveryOperations;
   Vector<ProdigyMaterializedStatefulRecoveryRetry> materializedStatefulRecoveryRetries;
   // Immutable proof sidecars for the retained-deployment mode of the existing
@@ -10746,7 +10845,7 @@ public:
   // Public enrollment ledger; its one authority root is in the snapshot sidecar.
   Vector<ProdigyTransportCredentialEnrollment> transportCredentialEnrollments;
   Vector<ProdigyTransportCredentialEnrollmentOperation> transportCredentialEnrollmentOperations;
-  // Version-31 tail: durable permanent-retirement notices for stateful
+  // Version-33 tail: durable permanent-retirement notices for stateful
   // members and the next cluster-wide notice sequence.
   uint64_t nextStatefulMemberRetirementSequence = 1;
   Vector<ProdigyStatefulMemberRetirement> statefulMemberRetirements;
@@ -10765,6 +10864,7 @@ public:
         nextStatefulMemberRetirementSequence != other.nextStatefulMemberRetirementSequence ||
         statefulMemberRetirements != other.statefulMemberRetirements ||
         upgradeRolloutCoordinator != other.upgradeRolloutCoordinator ||
+        deploymentVersionReservations != other.deploymentVersionReservations ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
@@ -12019,14 +12119,28 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // Version 34 is cumulative through v33 and appends the serial rollout
   // coordinator record. A writer emits v34 only while a rollout is recorded,
   // so every other record keeps its earlier bytes: v34 is exactly the v33
-  // encoding of the same state followed by this tail. Version 35 is reserved
-  // for the single-holder table. A pre-v34 binary fails closed on it.
-  constexpr uint64_t explicitVersion = 34;
+  // encoding of the same state followed by this tail. A pre-v34 binary fails
+  // closed on it.
+  //
+  // Version 35 is reserved for the single-holder table, still being written
+  // elsewhere. Until it lands, a record claiming v35 is refused, and a later
+  // version carries its slot as the canonical empty container (one zero count
+  // byte) that a reader accepts only empty. The owner that lands replaces the
+  // placeholder with its tail.
+  //
+  // Version 36 is cumulative through v35 and appends the per-application
+  // deployment version high-water marks. A writer emits v36 only when that
+  // slot is non-empty, so a record without reservations keeps its earlier
+  // bytes. A pre-v36 binary cannot read v36 and fails closed.
+  constexpr uint64_t explicitVersion = 36;
   constexpr uint64_t singleClusterVersion = 30;
   constexpr uint64_t statefulInPlaceUpdateVersion = 31;
   constexpr uint64_t statelessAutoscaleVersion = 32;
   constexpr uint64_t statefulMemberRetirementVersion = 33;
   constexpr uint64_t upgradeRolloutCoordinatorVersion = 34;
+  constexpr uint64_t firstReservedPlaceholderVersion = 35;
+  constexpr uint64_t lastReservedPlaceholderVersion = 35;
+  constexpr uint64_t deploymentVersionReservationVersion = 36;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -12063,6 +12177,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasStatefulInPlaceUpdates = false;
   bool hasStatefulMemberRetirements = false;
   bool hasUpgradeRolloutCoordinator = false;
+  bool hasReservedPlaceholderSlots = false;
+  bool hasDeploymentVersionReservations = false;
 
   // Slot presence for every explicit version >= 8 (and the reader's view of
   // every explicit version). Retired multi-cluster slots exist only before v30.
@@ -12101,6 +12217,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     hasStatelessAutoscaleStates = layoutVersion >= statelessAutoscaleVersion;
     hasStatefulMemberRetirements = layoutVersion >= statefulMemberRetirementVersion;
     hasUpgradeRolloutCoordinator = layoutVersion >= upgradeRolloutCoordinatorVersion;
+    hasReservedPlaceholderSlots = layoutVersion > lastReservedPlaceholderVersion;
+    hasDeploymentVersionReservations = layoutVersion >= deploymentVersionReservationVersion;
   };
 
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
@@ -12138,6 +12256,11 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
     {
       version = legacyWriteVersion;
+      applyVersionLayout(version);
+    }
+    else if (!state.deploymentVersionReservations.empty())
+    {
+      version = deploymentVersionReservationVersion;
       applyVersionLayout(version);
     }
     else if (!state.upgradeRolloutCoordinator.empty())
@@ -12214,6 +12337,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
       // merged reader must not guess. P6's active admission records use v8;
       // a retained v6 record requires an explicit migration before upgrade.
       if (version == 6)
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+      // No layout exists yet for a reserved placeholder version.
+      if (version >= firstReservedPlaceholderVersion && version <= lastReservedPlaceholderVersion)
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
         return;
@@ -12563,6 +12692,42 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     state.upgradeRolloutCoordinator = {};
+  }
+  // The v35 slot: a canonical empty placeholder.
+  if (hasReservedPlaceholderSlots)
+  {
+    for (uint64_t placeholder = firstReservedPlaceholderVersion; placeholder <= lastReservedPlaceholderVersion; ++placeholder)
+    {
+      uint8_t countPrefix = 0;
+      serializer.value1b(countPrefix);
+      if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      {
+        if (countPrefix != 0)
+        {
+          serializer.adapter().error(bitsery::ReaderError::InvalidData);
+          return;
+        }
+      }
+    }
+  }
+  if (hasDeploymentVersionReservations)
+  {
+    serializer.container(state.deploymentVersionReservations, prodigyDeploymentVersionReservationMaximumRecords,
+        [](auto& nested, ProdigyDeploymentVersionReservation& reservation) { nested.object(reservation); });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    {
+      // A v36 record exists only to carry this slot.
+      if ((version == deploymentVersionReservationVersion && state.deploymentVersionReservations.empty()) ||
+          !prodigyDeploymentVersionReservationsValid(state.deploymentVersionReservations))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+    }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    state.deploymentVersionReservations.clear();
   }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {

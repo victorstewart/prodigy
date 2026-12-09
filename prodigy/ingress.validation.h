@@ -300,6 +300,7 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::measureApplication:
     case MothershipTopic::addMachines:
     case MothershipTopic::reserveApplicationID:
+    case MothershipTopic::reserveDeploymentVersionID:
     case MothershipTopic::reserveServiceID:
     case MothershipTopic::upsertTlsVaultFactory:
     case MothershipTopic::upsertApiCredentialSet:

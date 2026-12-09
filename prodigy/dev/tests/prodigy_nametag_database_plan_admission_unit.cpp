@@ -12,6 +12,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -48,10 +49,15 @@ public:
 };
 
 // Stands in for Brain's reserveApplicationID (the reservation table starts
-// with MeshRegistry's pre-seeded names) and pullApplicationReport.
+// with MeshRegistry's pre-seeded names) and reserveDeploymentVersionID, which
+// answers with whatever version the test sets and records each request.
 struct FakeBrainIdentity {
   bytell_hash_map<String, uint16_t> reserved = MeshRegistry::applicationIDMappings;
-  bytell_hash_map<uint16_t, uint64_t> currentVersion;
+  uint64_t nextVersionID = 1;
+  bool versionCreated = true;
+  String versionFailure;
+  uint32_t versionRequests = 0;
+  DeploymentVersionReserveRequest lastVersionRequest;
   uint16_t nextApplicationID = 11;
   uint32_t reserveRequests = 0;
   bool lastCreateIfMissing = false;
@@ -83,18 +89,20 @@ struct FakeBrainIdentity {
       response.applicationID = id;
       return true;
     };
-    mothership.unitTestPullApplicationReport = [this](uint16_t applicationID, ApplicationStatusReport& report) {
-      report = {};
-      report.applicationID = applicationID;
-      if (auto it = currentVersion.find(applicationID); it != currentVersion.end())
+    mothership.unitTestReserveDeploymentVersionID = [this](DeploymentVersionReserveRequest& request,
+                                                           DeploymentVersionReserveResponse& response) {
+      versionRequests += 1;
+      lastVersionRequest = request;
+      response = {};
+      response.applicationID = request.applicationID;
+      if (versionFailure.size() > 0)
       {
-        DeploymentStatusReport older = {};
-        older.versionID = it->second > 1 ? it->second - 1 : it->second;
-        DeploymentStatusReport head = {};
-        head.versionID = it->second;
-        report.deploymentReports.push_back(head);
-        report.deploymentReports.push_back(older);
+        response.failure.assign(versionFailure);
+        return true;
       }
+      response.success = true;
+      response.versionID = nextVersionID;
+      response.created = versionCreated;
       return true;
     };
   }
@@ -467,29 +475,47 @@ int main(void)
                  "mesh_registry_application_name_keeps_its_pre_seeded_id");
   }
 
-  // Mothership assigns versions from Brain's reported current version: 1 for
-  // a never-deployed application, then the current version plus one on every
-  // submit (a task resubmission included).
+  // Mothership takes every version from the master Brain's reservation for
+  // the release: the artifact digest and the digest of the plan without its
+  // version or artifact identity. It never derives one itself.
   {
     const std::string base = nametagFixtureWithArchitecture("truth.deployment.plan.v1.json");
-    auto prepare = [&](DeploymentPlan& plan) {
-      String failure = {};
+    auto prepare = [&](DeploymentPlan& plan, String& failure) {
       return mothership.unitTestPrepareDeploymentPlan("local", base.c_str(), plan, failure);
     };
-    brainIdentity.currentVersion.erase(MeshRegistry::Truth::applicationID);
+    String failure = {};
+    brainIdentity.nextVersionID = 1;
     DeploymentPlan first = {};
-    suite.expect(prepare(first) && first.config.versionID == 1, "first_deployment_is_assigned_version_1");
-    // Brain now reports the deployed version 1 as current.
-    brainIdentity.currentVersion.insert_or_assign(MeshRegistry::Truth::applicationID, first.config.versionID);
-    DeploymentPlan second = {};
-    suite.expect(prepare(second) && second.config.versionID == 2, "next_submit_is_assigned_version_2");
-    brainIdentity.currentVersion.insert_or_assign(MeshRegistry::Truth::applicationID, uint64_t(7));
+    const uint32_t requestsBefore = brainIdentity.versionRequests;
+    suite.expect(prepare(first, failure) && first.config.versionID == 1 &&
+                     brainIdentity.versionRequests == requestsBefore + 1,
+                 "deploy_takes_its_version_from_one_master_reservation");
+    String expectedPlanSHA256 = {}, emptyArtifactSHA256 = {};
+    suite.expect(mothershipDeploymentPlanReleaseSHA256(first, expectedPlanSHA256) &&
+                     prodigyComputeSHA256Hex(String(), emptyArtifactSHA256) &&
+                     brainIdentity.lastVersionRequest.applicationID == MeshRegistry::Truth::applicationID &&
+                     brainIdentity.lastVersionRequest.planSHA256.equals(expectedPlanSHA256) &&
+                     brainIdentity.lastVersionRequest.artifactSHA256.equals(emptyArtifactSHA256),
+                 "version_reservation_names_the_release_by_artifact_and_plan_digests");
+    DeploymentPlan renumbered = first;
+    renumbered.config.versionID = 99;
+    String renumberedSHA256 = {};
+    suite.expect(mothershipDeploymentPlanReleaseSHA256(renumbered, renumberedSHA256) &&
+                     renumberedSHA256.equals(expectedPlanSHA256),
+                 "release_digest_ignores_the_assigned_version");
+    brainIdentity.nextVersionID = 8;
     DeploymentPlan later = {};
-    suite.expect(prepare(later) && later.config.versionID == 8, "submit_is_assigned_the_current_version_plus_one");
-    uint64_t exhausted = 0;
-    suite.expect(!mothershipAssignDeploymentPlanVersionID(mothershipMaxDeploymentVersionID, exhausted) && exhausted == 0,
-                 "version_assignment_fails_closed_when_the_version_space_is_exhausted");
-    brainIdentity.currentVersion.erase(MeshRegistry::Truth::applicationID);
+    suite.expect(prepare(later, failure) && later.config.versionID == 8, "deploy_uses_the_reserved_version");
+    brainIdentity.nextVersionID = prodigyDeploymentVersionMaximumID + 1;
+    DeploymentPlan outOfRange = {};
+    suite.expect(!prepare(outOfRange, failure), "deploy_refuses_a_version_outside_the_48_bit_space");
+    brainIdentity.nextVersionID = 1;
+    brainIdentity.versionFailure.assign("config.versionID cannot be assigned: the application's 48-bit version space is exhausted"_ctv);
+    DeploymentPlan exhausted = {};
+    suite.expect(!prepare(exhausted, failure) && failure.size() > 0 &&
+                     std::string_view(reinterpret_cast<const char *>(failure.data()), failure.size()).find("exhausted") != std::string_view::npos,
+                 "deploy_fails_closed_when_the_master_refuses_a_version");
+    brainIdentity.versionFailure.clear();
   }
 
   // A test probe that must reach every member of each Nametag database

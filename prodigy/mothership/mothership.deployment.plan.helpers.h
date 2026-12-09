@@ -382,34 +382,48 @@ static inline void mothershipDeriveDeploymentPlanApiCredentialsApplication(Deplo
   if (plan.hasApiCredentialPolicy) plan.apiCredentialPolicy.applicationID = plan.config.applicationID;
 }
 
-// A plan never carries config.versionID: Mothership assigns 1 to an
-// application's first deployment and the current version plus one to every
-// later submit.  Brain's application report is the authority for "current".
-static constexpr uint64_t mothershipMaxDeploymentVersionID = (uint64_t(1) << 48) - 1;
-
-// The application's current version: the highest version Brain reports for
-// any of its deployments (the live chain, or the newest failure without one).
-static inline uint64_t mothershipCurrentApplicationVersionID(const ApplicationStatusReport& report)
+// A plan never carries config.versionID. The master Brain assigns it per
+// release (MothershipTopic::reserveDeploymentVersionID): Mothership names the
+// release by its artifact digest and the digest of its plan serialized with
+// no version or artifact identity, so an exact resubmission of the
+// application's latest release names the same release and keeps its ID.
+static inline bool mothershipDeploymentPlanReleaseSHA256(const DeploymentPlan& plan, String& planSHA256,
+                                                         String *failure = nullptr)
 {
-  uint64_t current = 0;
-  for (const DeploymentStatusReport& deployment : report.deploymentReports)
-    current = std::max(current, deployment.versionID);
-  return current;
-}
-
-static inline bool mothershipAssignDeploymentPlanVersionID(
-    uint64_t currentVersionID,
-    uint64_t& versionID,
-    String *failure = nullptr)
-{
-  if (failure) failure->clear();
-  versionID = 0;
-  if (currentVersionID >= mothershipMaxDeploymentVersionID)
+  DeploymentPlan release = plan;
+  release.config.versionID = 0;
+  release.config.containerBlobSHA256.clear();
+  release.config.containerBlobBytes = 0;
+  String serialized = {};
+  BitseryEngine::serialize(serialized, release);
+  if (serialized.empty())
   {
-    if (failure) failure->assign("config.versionID cannot be assigned: the application's 48-bit version space is exhausted"_ctv);
+    if (failure) failure->assign("deployment plan could not be serialized for its release digest"_ctv);
     return false;
   }
-  versionID = currentVersionID + 1;
+  return prodigyComputeSHA256Hex(serialized, planSHA256, failure);
+}
+
+static inline bool mothershipAcceptDeploymentVersionReservation(
+    const DeploymentVersionReserveRequest& request,
+    const DeploymentVersionReserveResponse& response,
+    uint64_t& versionID,
+    String& failure)
+{
+  versionID = 0;
+  failure.clear();
+  if (response.success == false || response.applicationID != request.applicationID ||
+      response.versionID == 0 || response.versionID > prodigyDeploymentVersionMaximumID)
+  {
+    failure.assign("config.versionID could not be reserved"_ctv);
+    if (response.failure.size() > 0)
+    {
+      failure.append(": "_ctv);
+      failure.append(response.failure);
+    }
+    return false;
+  }
+  versionID = response.versionID;
   return true;
 }
 

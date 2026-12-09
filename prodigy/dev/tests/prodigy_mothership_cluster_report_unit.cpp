@@ -1198,7 +1198,7 @@ static bool handleDeployStep(
   }
 
   // Mothership resolves the plan's name (reserve-if-missing)
-  // and assigns its version from Brain's application report.
+  // and reserves the release's version from the master Brain.
   String frame = {};
   if (recvOneMessageFrame(clientFD, frame, failure) == false)
   {
@@ -1239,17 +1239,31 @@ static bool handleDeployStep(
     return false;
   }
   message = reinterpret_cast<Message *>(const_cast<uint8_t *>(frame.data()));
-  if (MothershipTopic(message->topic) != MothershipTopic::pullApplicationReport)
+  if (MothershipTopic(message->topic) != MothershipTopic::reserveDeploymentVersionID)
   {
-    failure.assign("unexpected topic for deploy version report"_ctv);
+    failure.assign("unexpected topic for deploy version reservation"_ctv);
     return false;
   }
   {
-    ApplicationStatusReport report = {};
-    report.applicationID = expectedApplicationID;
-    String serializedReport = {}, response = {};
-    BitseryEngine::serialize(serializedReport, report);
-    Message::construct(response, MothershipTopic::pullApplicationReport, serializedReport);
+    uint8_t *args = message->args;
+    String serializedRequest = {};
+    Message::extractToStringView(args, serializedRequest);
+    DeploymentVersionReserveRequest request = {};
+    if (BitseryEngine::deserializeSafe(serializedRequest, request) == false ||
+        request.applicationID != expectedApplicationID ||
+        !prodigyIsSHA256HexDigest(request.artifactSHA256) || !prodigyIsSHA256HexDigest(request.planSHA256))
+    {
+      failure.assign("deploy reserved a version for an unexpected release"_ctv);
+      return false;
+    }
+    DeploymentVersionReserveResponse reserved = {};
+    reserved.success = true;
+    reserved.applicationID = expectedApplicationID;
+    reserved.versionID = 1;
+    reserved.created = true;
+    String serializedResponse = {}, response = {};
+    BitseryEngine::serialize(serializedResponse, reserved);
+    Message::construct(response, MothershipTopic::reserveDeploymentVersionID, serializedResponse);
     if (sendAll(clientFD, response, failure) == false)
     {
       return false;

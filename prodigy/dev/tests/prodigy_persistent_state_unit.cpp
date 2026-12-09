@@ -3579,9 +3579,213 @@ static void testStatelessAutoscaleRuntimeStateCodec(TestSuite& suite)
                "stateless_autoscale_v32_rejects_unordered_samples");
 }
 
+// The deployment version high-water marks are the v36 tail. v36 is cumulative
+// through v35: the v34 bytes, one canonical empty placeholder for the
+// reserved v35 slot, then the reservations. A writer emits v36 only
+// when a reservation exists, otherwise the earlier selection. A record
+// claiming a placeholder version, a non-empty placeholder, or a v36 record
+// whose tail is empty or not canonical fails closed.
+static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
+{
+  auto digest = [](char fill) {
+    String value = {};
+    for (uint32_t index = 0; index < 64; ++index) value.append(fill);
+    return value;
+  };
+  ProdigyDeploymentVersionReservation first = {};
+  first.applicationID = 0x36a1;
+  first.highWaterVersionID = 7;
+  first.artifactSHA256 = digest('a');
+  first.planSHA256 = digest('b');
+  ProdigyDeploymentVersionReservation second = {};
+  second.applicationID = 0x36a2;
+  second.highWaterVersionID = 1;
+  second.artifactSHA256 = digest('c');
+  second.planSHA256 = digest('d');
+  constexpr uint32_t encodedReservationBytes = 2 + 8 + (1 + 64) + (1 + 64);
+  constexpr uint32_t placeholderBytes = 1;
+
+  // A real v34 record: non-empty autoscale (v32), retirement (v33) and
+  // rollout coordinator (v34) state.
+  ProdigyStatelessAutoscaleState autoscale = {};
+  autoscale.deploymentID = 0x7a5d000000000001ULL;
+  autoscale.applicationID = 0x7a5d;
+  autoscale.targetBase = 4;
+  autoscale.targetSurge = 2;
+  autoscale.observationStartMs = 1'000'000;
+  autoscale.surgeSamples.push_back(ProdigyStatelessAutoscaleSurgeSample {1'000'000, 3});
+  ProdigyStatefulMemberRetirement retirement = {};
+  retirement.sequence = 4;
+  retirement.recordedGeneration = 3;
+  retirement.applicationID = 0x2BCD;
+  retirement.deploymentID = (uint64_t(0x2BCD) << 48) | 2;
+  retirement.containerUUID = 0x31A1;
+  retirement.address = uint128_t(0xFD00) << 112;
+  retirement.shardGroup = 1;
+  retirement.replacementContainerUUID = 0x31A2;
+  retirement.replacementAddress = (uint128_t(0xFD00) << 112) | 2;
+  retirement.acknowledgedBy = {uint128_t(0x31B1), uint128_t(0x31B2)};
+
+  ProdigyUpgradeRolloutCoordinatorRecord coordinator = {};
+  coordinator.operationID = (uint128_t(0x5e1a) << 64) | 0x10e0;
+  coordinator.sourceBundleSHA256 = digest('1');
+  coordinator.targetBundleSHA256 = digest('2');
+  coordinator.coordinatorUUID = 0x34C0;
+  coordinator.coordinatorBootNs = 1'796'792'628'043'114'932LL;
+  coordinator.phase = uint8_t(ProdigyUpgradeRolloutCoordinatorPhase::followers);
+  coordinator.followerBrainUUIDs = {uint128_t(0x34A1), uint128_t(0x34A2)};
+  coordinator.readyFollowerBrainUUIDs = {uint128_t(0x34A1)};
+  coordinator.workerMachineUUIDs = {uint128_t(0x34B1), uint128_t(0x34B2)};
+  coordinator.workerStateUploadedMachineUUIDs = {uint128_t(0x34B1)};
+
+  auto encode = [](ProdigyMasterAuthorityRuntimeState state) {
+    String bytes = {};
+    BitseryEngine::serialize(bytes, state);
+    return bytes;
+  };
+  auto decodes = [](const String& bytes, const ProdigyMasterAuthorityRuntimeState *expected = nullptr) {
+    ProdigyMasterAuthorityRuntimeState decoded = {};
+    return BitseryEngine::deserializeSafe(bytes, decoded) && (expected == nullptr || decoded == *expected);
+  };
+  auto withVersion = [](const String& bytes, uint64_t version) {
+    String patched = {};
+    patched.assign(bytes.data(), bytes.size());
+    std::memcpy(patched.data() + 8, &version, sizeof(version));
+    return patched;
+  };
+
+  // Over v34: the v34 bytes, one zero placeholder byte, then the tail.
+  ProdigyMasterAuthorityRuntimeState v33State = {};
+  v33State.generation = 360;
+  v33State.updateSelfFollowerConcurrency = ProdigyUpdateSelfMinimumConcurrency;
+  v33State.statelessAutoscaleStates.push_back(autoscale);
+  v33State.nextStatefulMemberRetirementSequence = 5;
+  v33State.statefulMemberRetirements.push_back(retirement);
+  ProdigyMasterAuthorityRuntimeState v34State = v33State;
+  v34State.upgradeRolloutCoordinator = coordinator;
+  ProdigyMasterAuthorityRuntimeState v36State = v34State;
+  v36State.deploymentVersionReservations.push_back(first);
+  v36State.deploymentVersionReservations.push_back(second);
+  const String v33Bytes = encode(v33State);
+  const String v34Bytes = encode(v34State);
+  const String v36Bytes = encode(v36State);
+  String expectedTail = {};
+  {
+    uint8_t count = 2;
+    expectedTail.append(&count, 1);
+    for (ProdigyDeploymentVersionReservation reservation : v36State.deploymentVersionReservations)
+    {
+      String entry = {};
+      BitseryEngine::serialize(entry, reservation);
+      expectedTail.append(entry);
+    }
+  }
+  suite.expect(masterAuthorityRecordVersion(v33Bytes) == 33 && masterAuthorityRecordVersion(v34Bytes) == 34 &&
+                   masterAuthorityRecordVersion(v36Bytes) == 36 &&
+                   v36Bytes.size() == v34Bytes.size() + placeholderBytes + 1 + 2 * encodedReservationBytes &&
+                   std::memcmp(v36Bytes.data(), v34Bytes.data(), 8) == 0 &&
+                   std::memcmp(v36Bytes.data() + 16, v34Bytes.data() + 16, v34Bytes.size() - 16) == 0 &&
+                   uint8_t(v36Bytes[v34Bytes.size()]) == 0 &&
+                   expectedTail.size() == 1 + 2 * encodedReservationBytes &&
+                   std::memcmp(v36Bytes.data() + v34Bytes.size() + placeholderBytes, expectedTail.data(), expectedTail.size()) == 0 &&
+                   decodes(v36Bytes, &v36State) && decodes(v34Bytes, &v34State),
+               "deployment_version_v36_is_the_v34_bytes_one_empty_placeholder_and_the_tail");
+
+  // Clearing the marks gives the exact v34 bytes back.
+  ProdigyMasterAuthorityRuntimeState cleared = {};
+  suite.expect(BitseryEngine::deserializeSafe(v36Bytes, cleared) && cleared.statefulMemberRetirements.size() == 1 &&
+                   cleared.statelessAutoscaleStates.size() == 1 && cleared.upgradeRolloutCoordinator == coordinator &&
+                   [&] { cleared.deploymentVersionReservations.clear(); return encode(cleared).equals(v34Bytes); }(),
+               "deployment_version_cleared_marks_give_the_exact_v34_bytes");
+
+  // Over v30: the v30 bytes, the empty v31 and v32 slots, the empty v33
+  // retirement tail (next sequence 1, no records), the empty v34 coordinator
+  // record, the v35 placeholder, then the tail.
+  ProdigyMasterAuthorityRuntimeState v30State = {};
+  v30State.generation = 361;
+  v30State.updateSelfFollowerConcurrency = ProdigyUpdateSelfMinimumConcurrency;
+  ProdigyMasterAuthorityRuntimeState reservationOnly = v30State;
+  reservationOnly.deploymentVersionReservations.push_back(first);
+  const String v30Bytes = encode(v30State);
+  const String reservationOnlyBytes = encode(reservationOnly);
+  String expectedEarlierSlots = {};
+  {
+    const uint8_t beforeCoordinator[11] = {0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+    expectedEarlierSlots.append(beforeCoordinator, sizeof(beforeCoordinator));
+    ProdigyUpgradeRolloutCoordinatorRecord none = {};
+    String noneBytes = {};
+    BitseryEngine::serialize(noneBytes, none);
+    expectedEarlierSlots.append(noneBytes);
+    uint8_t placeholder = 0;
+    expectedEarlierSlots.append(&placeholder, 1);
+  }
+  const uint32_t earlierEmptySlotBytes = expectedEarlierSlots.size();
+  suite.expect(masterAuthorityRecordVersion(v30Bytes) == 30 && masterAuthorityRecordVersion(reservationOnlyBytes) == 36 &&
+                   reservationOnlyBytes.size() == v30Bytes.size() + earlierEmptySlotBytes + 1 + encodedReservationBytes &&
+                   std::memcmp(reservationOnlyBytes.data() + v30Bytes.size(), expectedEarlierSlots.data(), earlierEmptySlotBytes) == 0 &&
+                   std::memcmp(reservationOnlyBytes.data() + 16, v30Bytes.data() + 16, v30Bytes.size() - 16) == 0 &&
+                   decodes(reservationOnlyBytes, &reservationOnly),
+               "deployment_version_v36_over_v30_carries_every_earlier_slot_empty");
+
+  // A reservation-free record keeps main's selection.
+  ProdigyMasterAuthorityRuntimeState plain = {};
+  plain.generation = 362;
+  ProdigyMasterAuthorityRuntimeState v32State = v30State;
+  v32State.statelessAutoscaleStates.push_back(autoscale);
+  suite.expect(masterAuthorityRecordVersion(encode(plain)) < 30 && masterAuthorityRecordVersion(v30Bytes) == 30 &&
+                   masterAuthorityRecordVersion(encode(v32State)) == 32 && masterAuthorityRecordVersion(v33Bytes) == 33 &&
+                   masterAuthorityRecordVersion(v34Bytes) == 34,
+               "deployment_version_absent_keeps_the_lowest_sufficient_version");
+
+  // Version 35 has no layout yet and is refused, whatever the bytes that
+  // follow. A v36 record relabelled v34 leaves its tail unread.
+  const bool placeholderVersionsRefused = !decodes(withVersion(v36Bytes, 35)) && !decodes(withVersion(v34Bytes, 35));
+  suite.expect(placeholderVersionsRefused && !decodes(withVersion(v36Bytes, 37)) &&
+                   !decodes(withVersion(v36Bytes, 34)),
+               "deployment_version_placeholder_and_future_versions_fail_closed");
+
+  bool nonEmptyPlaceholderRefused = true;
+  for (uint32_t index = 0; index < placeholderBytes; ++index)
+  {
+    String patched = {};
+    patched.assign(v36Bytes.data(), v36Bytes.size());
+    patched.data()[v34Bytes.size() + index] = 1;
+    nonEmptyPlaceholderRefused = nonEmptyPlaceholderRefused && !decodes(patched);
+  }
+  suite.expect(nonEmptyPlaceholderRefused, "deployment_version_v36_rejects_a_non_empty_placeholder");
+
+  String emptyTail = {};
+  emptyTail.assign(reservationOnlyBytes.data(), reservationOnlyBytes.size() - encodedReservationBytes - 1);
+  {
+    uint8_t zero = 0;
+    emptyTail.append(&zero, 1);
+  }
+  suite.expect(!decodes(emptyTail), "deployment_version_v36_rejects_an_empty_tail");
+
+  auto rejects = [&](auto mutate) {
+    ProdigyMasterAuthorityRuntimeState invalid = v36State;
+    mutate(invalid.deploymentVersionReservations);
+    return !decodes(encode(invalid));
+  };
+  suite.expect(rejects([&](auto& reservations) { std::swap(reservations[0], reservations[1]); }) &&
+                   rejects([&](auto& reservations) { reservations[1].applicationID = reservations[0].applicationID; }) &&
+                   rejects([&](auto& reservations) { reservations[0].applicationID = 0; }) &&
+                   rejects([&](auto& reservations) { reservations[0].highWaterVersionID = 0; }) &&
+                   rejects([&](auto& reservations) { reservations[0].highWaterVersionID = prodigyDeploymentVersionMaximumID + 1; }) &&
+                   rejects([&](auto& reservations) { reservations[0].artifactSHA256 = digest('A'); }) &&
+                   rejects([&](auto& reservations) { reservations[0].planSHA256.clear(); }),
+               "deployment_version_v36_rejects_non_canonical_reservations");
+}
+
 int main(void)
 {
   TestSuite suite;
+  if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "deployment-version") == 0)
+  {
+    testDeploymentVersionReservationRuntimeStateCodec(suite);
+    std::printf("DEPLOYMENT_VERSION_CODEC failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "stateless-autoscale") == 0)
   {
     testStatelessAutoscaleRuntimeStateCodec(suite);
@@ -3627,6 +3831,7 @@ int main(void)
   testWorkerBundleTransitionPersistentBinding(suite);
   testMasterAuthorityRuntimeStateRecoveryCodec(suite);
   testStatelessAutoscaleRuntimeStateCodec(suite);
+  testDeploymentVersionReservationRuntimeStateCodec(suite);
   testMasterAuthorityRuntimeLegacyTailCodec(suite);
   testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(suite);
   testClearPersistentSecretStringSkipsBorrowedViews(suite);

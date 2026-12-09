@@ -23,6 +23,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
       MothershipTopic::measureApplication,
       MothershipTopic::addMachines,
       MothershipTopic::reserveApplicationID,
+      MothershipTopic::reserveDeploymentVersionID,
       MothershipTopic::reserveServiceID,
       MothershipTopic::upsertTlsVaultFactory,
       MothershipTopic::upsertApiCredentialSet,

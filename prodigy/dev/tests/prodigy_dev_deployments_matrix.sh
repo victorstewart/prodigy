@@ -392,6 +392,8 @@ run_harness_case()
       >"${case_log}" 2>&1
    then
       echo "CASE_PASS ${case_name}"
+      # The versions Mothership assigned, so a passing run records them too.
+      grep -E '^MOTHERSHIP_DEPLOY ' "${case_log}" || true
    else
       failed_cases=$((failed_cases + 1))
       echo "CASE_FAIL ${case_name}"

@@ -131,7 +131,11 @@ enum class MothershipTopic : uint16_t {
   statefulStoreSeedPairingPreflight,
   // Read-only typed serial-rollout receipt log of the coordinating master.
   // Appended so an older Brain rejects the request instead of decoding it.
-  pullUpgradeRolloutReport
+  pullUpgradeRolloutReport,
+  // The master assigns a release's deployment version ID and answers once
+  // the reservation is durable on every Brain. Appended so an older Brain
+  // rejects the request instead of decoding it.
+  reserveDeploymentVersionID
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -208,6 +212,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "pullUpgradeAdmissionReport";
     case MothershipTopic::pullUpgradeRolloutReport:
       return "pullUpgradeRolloutReport";
+    case MothershipTopic::reserveDeploymentVersionID:
+      return "reserveDeploymentVersionID";
     case MothershipTopic::commitDeploymentPlacementPolicy:
       return "commitDeploymentPlacementPolicy";
     case MothershipTopic::updateProdigyAdmitted:

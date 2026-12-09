@@ -524,6 +524,7 @@ inline void Brain::acknowledgeMasterAuthorityTransition(
     tracking.sentElasticOperationIDsByGeneration.erase(sentIt);
   }
   tracking.sentTransitionDigestsByGeneration.erase(digestIt);
+  flushDeploymentVersionReservationReplies();
   reconcilePendingElasticAddressAssignments();
   reconcilePendingElasticAddressReleases();
   replayUnacknowledgedDeploymentsToRegisteredBrain(peer);
