@@ -5173,6 +5173,8 @@ private:
     return epoch;
   }
 
+public:
+
   // The durable single holder of a shard group (writerMode not allMasters),
   // or null.  Only the single-holder controller in Brain assigns it.
   ContainerView *singleHolderForShardGroup(uint32_t shardGroup) const
@@ -5194,6 +5196,8 @@ private:
     auto it = thisBrain->containers.find(record->holderUUID);
     return it == thisBrain->containers.end() ? nullptr : it->second;
   }
+
+private:
 
   // A member that declared its group's client role is leaving.  While a
   // durable serving decision owns the group's projection, that decision
