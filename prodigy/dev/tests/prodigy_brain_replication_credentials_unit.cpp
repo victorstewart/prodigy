@@ -38804,6 +38804,253 @@ static void testUpdateSelfRecoveryWitnessRequiresCurrentPeerAckBeforeHandoff(Tes
   thisNeuron = previousNeuron;
 }
 
+// A master promoted after its rollout coordinator crashed mid follower phase
+// resumes the rollout on the target bundle: it keeps the target followers it
+// inherited, moves the Brain left on the source, and records its own transfer
+// naming the failed incarnation. Until then the source owner keeps inventory
+// ownership so deployments recover.
+static void testInheritedUpgradeRolloutResumesOnTarget(TestSuite& suite)
+{
+  using Phase = ProdigyUpgradeRolloutCoordinatorPhase;
+  ScopedRing scopedRing = {};
+  TestNeuron self = {};
+  self.uuid = uint128_t(0x52c00001);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &self;
+  const String source = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
+  const String target = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv;
+  const uint128_t targetPeerUUID = uint128_t(0x52c00002);
+  const uint128_t formerCoordinatorUUID = uint128_t(0x52c00003);
+
+  // The coordinator replicates a record derived from its live state.
+  {
+    TestBrain coordinator = {};
+    coordinator.weAreMaster = true;
+    coordinator.noMasterYet = false;
+    coordinator.boottimens = 9;
+    coordinator.updateSelfState = Brain::UpdateSelfState::waitingForFollowerReboots;
+    coordinator.updateSelfRolloutOperationID = uint128_t(0x5e1a10e0);
+    coordinator.updateSelfRolloutSourceBundleSHA256 = source;
+    coordinator.updateSelfWorkerExpectedBundleSHA256 = target;
+    coordinator.updateSelfFollowerBootNsByPeerKey.insert_or_assign(targetPeerUUID, 11);
+    coordinator.updateSelfFollowerBootNsByPeerKey.insert_or_assign(formerCoordinatorUUID, 12);
+    coordinator.updateSelfFollowerRebootedPeerKeys.insert(targetPeerUUID);
+    coordinator.refreshMasterAuthorityRuntimeStateFromLiveFields();
+    const ProdigyUpgradeRolloutCoordinatorRecord& derived = coordinator.masterAuthorityRuntimeState.upgradeRolloutCoordinator;
+    suite.expect(derived.operationID == uint128_t(0x5e1a10e0) && derived.sourceBundleSHA256 == source &&
+                     derived.targetBundleSHA256 == target && derived.coordinatorUUID == self.uuid &&
+                     derived.coordinatorBootNs == 9 && derived.phase == uint8_t(Phase::followers) &&
+                     derived.followerBrainUUIDs.size() == 2 && derived.readyFollowerBrainUUIDs.size() == 1 &&
+                     derived.readyFollowerBrainUUIDs[0] == targetPeerUUID &&
+                     prodigyUpgradeRolloutCoordinatorRecordValid(derived),
+                 "upgrade_rollout_coordinator_record_derives_from_the_live_coordinator");
+    const ProdigyUpgradeRolloutCoordinatorRecord snapshot = derived;
+    coordinator.updateSelfState = Brain::UpdateSelfState::idle;
+    coordinator.refreshMasterAuthorityRuntimeStateFromLiveFields();
+    suite.expect(coordinator.masterAuthorityRuntimeState.upgradeRolloutCoordinator == snapshot,
+                 "upgrade_rollout_coordinator_record_outlives_an_idle_master");
+  }
+
+  TestBrain brain = {};
+  brain.nBrains = 3;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.boottimens = 52'200;
+  brain.brainConfig.clusterUUID = uint128_t(0x52c0ffff);
+  brain.updateSelfWorkerExpectedBundleSHA256 = target;
+  ProdigyUpgradeRolloutCoordinatorRecord record = {};
+  record.operationID = uint128_t(0x5e1a10e0);
+  record.sourceBundleSHA256 = source;
+  record.targetBundleSHA256 = target;
+  record.coordinatorUUID = formerCoordinatorUUID;
+  record.coordinatorBootNs = 9;
+  record.phase = uint8_t(Phase::followers);
+  record.followerBrainUUIDs.push_back(self.uuid);
+  record.followerBrainUUIDs.push_back(targetPeerUUID);
+  record.readyFollowerBrainUUIDs.push_back(self.uuid);
+  suite.require(prodigyUpgradeRolloutCoordinatorRecordValid(record), "inherited_rollout_record_fixture_valid");
+  brain.masterAuthorityRuntimeState.upgradeRolloutCoordinator = record;
+
+  Machine selfMachine = {};
+  selfMachine.uuid = self.uuid;
+  Machine targetMachine = {};
+  targetMachine.uuid = targetPeerUUID;
+  Machine formerMachine = {};
+  formerMachine.uuid = formerCoordinatorUUID;
+  auto attest = [&](Machine& machine, const String& digest) {
+    machine.runtimeReady = true;
+    machine.neuron.ioGeneration += 1;
+    machine.neuron.verifiedInstalledBundleSHA256 = digest;
+    machine.neuron.verifiedInstalledBundleIOGeneration = machine.neuron.ioGeneration;
+    machine.neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+    brain.persistedMachineInventoryUploaded.insert(machine.uuid);
+  };
+  attest(selfMachine, target);
+  attest(targetMachine, target);
+  attest(formerMachine, source);
+  for (Machine *machine : {&selfMachine, &targetMachine, &formerMachine})
+  {
+    brain.machines.insert(machine);
+    brain.machinesByUUID.insert_or_assign(machine->uuid, machine);
+    ProdigyPersistentUpdateSelfMachineRecoveryWitness witness = {};
+    witness.machineUUID = machine->uuid;
+    witness.bundleRegistered = machine != &formerMachine;
+    brain.updateSelfMachineRecoveryWitnesses.push_back(std::move(witness));
+  }
+
+  BrainView targetPeer = {};
+  targetPeer.uuid = targetPeerUUID;
+  targetPeer.boottimens = 52'102;
+  BrainView formerPeer = {};
+  formerPeer.uuid = formerCoordinatorUUID;
+  formerPeer.boottimens = 52'103; // restarted after the crash, on the source
+  int slot = 60;
+  for (BrainView *peer : {&targetPeer, &formerPeer})
+  {
+    peer->connected = true;
+    peer->isFixedFile = true;
+    peer->fslot = slot++;
+    peer->ioGeneration = 2;
+    peer->transportEpoch = 3;
+    peer->registrationFresh = true;
+    peer->existingMasterUUID = self.uuid;
+    brain.brains.insert(peer);
+  }
+  targetPeer.machine = &targetMachine;
+  formerPeer.machine = &formerMachine;
+
+  // Inventory ownership: the source owner of an inherited rollout keeps its
+  // workloads managed; the exec recovery itself still waits for the target.
+  suite.expect(brain.allMachineBundleInventoriesMatch(true) && !brain.allMachineBundleInventoriesMatch(),
+               "inherited_rollout_source_owner_keeps_inventory_ownership");
+  brain.masterAuthorityRuntimeState.upgradeRolloutCoordinator.coordinatorUUID = self.uuid;
+  brain.masterAuthorityRuntimeState.upgradeRolloutCoordinator.coordinatorBootNs = brain.boottimens;
+  brain.masterAuthorityRuntimeState.upgradeRolloutCoordinator.followerBrainUUIDs = {targetPeerUUID, formerCoordinatorUUID};
+  brain.masterAuthorityRuntimeState.upgradeRolloutCoordinator.readyFollowerBrainUUIDs = {targetPeerUUID};
+  suite.expect(!brain.allMachineBundleInventoriesMatch(true),
+               "own_rollout_does_not_accept_a_source_owner");
+  brain.masterAuthorityRuntimeState.upgradeRolloutCoordinator = record;
+  suite.expect(!brain.noteLocalBundleRegistration(&formerMachine, source) && brain.updateSelfWorkerFailure.empty(),
+               "inherited_rollout_source_registration_is_not_a_post_exec_failure");
+
+  // The live coordinator incarnation is never resumed by another Brain.
+  formerPeer.boottimens = 9;
+  brain.maybeResumeInheritedUpgradeRollout();
+  suite.expect(!brain.updateSelfResumeLoading && !brain.updateSelfResumeActive && brain.updateSelfResumeBlockedSinceMs == 0,
+               "inherited_rollout_is_not_resumed_while_its_coordinator_lives");
+  formerPeer.boottimens = 52'103;
+
+  // A rollout whose workers were unfinished fails by name after the grace.
+  brain.masterAuthorityRuntimeState.upgradeRolloutCoordinator.workerMachineUUIDs = {uint128_t(0x52c000ff)};
+  brain.maybeResumeInheritedUpgradeRollout();
+  const bool failedImmediately = !brain.updateSelfWorkerFailure.empty();
+  brain.updateSelfResumeBlockedSinceMs -= Brain::upgradeRolloutResumeGraceMs + 1;
+  brain.maybeResumeInheritedUpgradeRollout();
+  suite.expect(!failedImmediately && brain.updateSelfWorkerFailure.size() > 0 &&
+                   std::strstr(brain.updateSelfWorkerFailure.c_str(), "0x5e1a10e0 cannot resume") != nullptr &&
+                   !brain.updateSelfResumeActive,
+               "inherited_rollout_with_unfinished_workers_fails_by_name_after_grace");
+  brain.masterAuthorityRuntimeState.upgradeRolloutCoordinator = record;
+  brain.updateSelfWorkerFailure.clear();
+  brain.updateSelfResumeBlockedSinceMs = 0;
+
+  // An acknowledgement drives the coordinator, which may publish a newer
+  // generation; the peers acknowledge until the state settles.
+  auto acknowledgeOnce = [&] {
+    brain.refreshMasterAuthorityRuntimeStateFromLiveFields();
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+    String serialized = {}, digest = {};
+    if (!brain.serializeCurrentMasterAuthorityTransition(serialized, digest)) return false;
+    for (BrainView *peer : {&targetPeer, &formerPeer})
+    {
+      brain.noteMasterAuthorityTransitionSentToPeer(peer, brain.masterAuthorityRuntimeState, digest);
+      ProdigyMasterAuthorityStateTransitionAck ack = {};
+      ack.generation = brain.masterAuthorityRuntimeState.generation;
+      ack.peerUUID = peer->uuid;
+      ack.peerBootNs = peer->boottimens;
+      ack.transitionDigest.assign(digest);
+      brain.acknowledgeMasterAuthorityTransition(peer, ack);
+    }
+    // The fixture peers consume every queued frame at once.
+    for (BrainView *peer : {&targetPeer, &formerPeer})
+    {
+      peer->wBuffer.clear();
+      for (unsigned fragment = 0; fragment < 4096 && peer->artifacts.queuedTransfers(); ++fragment)
+      {
+        peer->prepareNextArtifactChunk();
+        peer->wBuffer.clear();
+      }
+      peer->pendingSend = false;
+    }
+    return true;
+  };
+  auto acknowledgeAll = [&] {
+    for (int pass = 0; pass < 8; ++pass)
+    {
+      if (!acknowledgeOnce()) return false;
+      brain.refreshMasterAuthorityRuntimeStateFromLiveFields();
+      if (brain.masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers()) return true;
+    }
+    return false;
+  };
+
+  brain.beginInheritedUpgradeRolloutResume("resumed-target-bundle"_ctv);
+  suite.expect(brain.updateSelfResumeActive && brain.updateSelfResumedFromCoordinatorUUID == formerCoordinatorUUID &&
+                   brain.updateSelfResumedFromCoordinatorBootNs == 9 &&
+                   brain.updateSelfState == Brain::UpdateSelfState::waitingForBundleEchos &&
+                   brain.updateSelfExpectedEchos == 2,
+               "inherited_rollout_resume_stages_the_target_on_every_brain");
+  brain.updateSelfBundleEchoPeerKeys.insert(targetPeerUUID);
+  brain.updateSelfBundleEchoPeerKeys.insert(formerCoordinatorUUID);
+  brain.updateSelfBundleEchos = 2;
+  suite.require(acknowledgeAll(), "inherited_rollout_resume_staging_acknowledged");
+  brain.maybeTransitionFollowersForUpdateSelf();
+  suite.expect(brain.updateSelfState == Brain::UpdateSelfState::waitingForFollowerReboots &&
+                   brain.updateSelfFollowerRebootedPeerKeys.contains(targetPeerUUID) &&
+                   !brain.updateSelfFollowerRebootedPeerKeys.contains(formerCoordinatorUUID),
+               "resumed_rollout_inherits_target_followers_without_moving_them");
+
+  suite.require(acknowledgeAll(), "inherited_rollout_resume_transition_acknowledged");
+  brain.driveUpdateSelfFollowerTransitions();
+  suite.expect(brain.updateSelfTransitionIssuedPeerKeys.contains(formerCoordinatorUUID) &&
+                   !brain.updateSelfTransitionIssuedPeerKeys.contains(targetPeerUUID),
+               "resumed_rollout_moves_only_the_brain_left_on_the_source");
+  brain.maybeRelinquishMasterForUpdateSelf();
+  suite.expect(brain.updateSelfResumeActive && brain.updateSelfState == Brain::UpdateSelfState::waitingForFollowerReboots,
+               "resumed_rollout_waits_for_the_moved_brain");
+
+  // The former coordinator execs to the target and registers again.
+  formerPeer.boottimens = 52'400;
+  attest(formerMachine, target);
+  suite.expect(brain.noteLocalBundleRegistration(&formerMachine, target),
+               "resumed_rollout_moved_brain_attests_the_target");
+  brain.onUpdateSelfPeerRegistration(&formerPeer);
+  suite.require(acknowledgeAll(), "inherited_rollout_resume_ready_acknowledged");
+  brain.maybeRelinquishMasterForUpdateSelf();
+  ProdigyUpgradeRolloutReport report = {};
+  brain.collectUpgradeRolloutReport(report);
+  const ProdigyUpgradeRolloutReceipt *transfer = prodigyFindRolloutReceipt(
+      report.receipts, ProdigyUpgradeRolloutReceiptKind::masterTransferIssued, self.uuid);
+  String validation = {};
+  const bool valid = prodigyValidateSerialRolloutReceipts(report, false, &validation);
+  if (!valid) basics_log("resumed rollout validation: %s\n", validation.c_str());
+  suite.expect(!brain.updateSelfResumeActive && brain.updateSelfState == Brain::UpdateSelfState::idle &&
+                   brain.masterAuthorityRuntimeState.upgradeRolloutCoordinator.empty() &&
+                   brain.updateSelfRelinquishIssuedPeerKeys.empty() && transfer != nullptr &&
+                   transfer->memberBootNs == brain.boottimens && transfer->bundleSHA256 == target,
+               "resumed_rollout_records_its_own_transfer_and_keeps_the_authority");
+  suite.expect(report.resumedFromCoordinatorUUID == formerCoordinatorUUID && report.resumedFromCoordinatorBootNs == 9 &&
+                   report.targetBundleSHA256 == target && report.expectedFollowers == 2 && valid,
+               "resumed_rollout_report_names_the_failed_coordinator_and_validates");
+
+  brain.brains.erase(&targetPeer);
+  brain.brains.erase(&formerPeer);
+  brain.machines.clear();
+  brain.machinesByUUID.clear();
+  thisNeuron = previousNeuron;
+}
+
 static void testFormerMasterCoordinatorYieldsToNewerMatchingAuthority(TestSuite& suite)
 {
   TestBrain formerMaster = {};
@@ -47001,6 +47248,12 @@ int main(void)
     std::printf("AUTHORITY_DURABLE_REPLAY_RECONNECT_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "inherited-rollout-resume") == 0)
+  {
+    testInheritedUpgradeRolloutResumesOnTarget(suite);
+    std::printf("INHERITED_ROLLOUT_RESUME_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "former-master-final-exec-handoff") == 0)
   {
     testFormerMasterRelinquishCallbackRetainsFinalExecIntent(suite);
@@ -47014,6 +47267,7 @@ int main(void)
     testCombinedMasterAuthorityAuthorizationAndAckBinding(suite);
     testElasticReplicationIdentityAndDivergenceGuards(suite);
     testUpdateSelfRecoveryWitnessRequiresCurrentPeerAckBeforeHandoff(suite);
+    testInheritedUpgradeRolloutResumesOnTarget(suite);
     testFormerMasterCoordinatorYieldsToNewerMatchingAuthority(suite);
     testFormerMasterFinalExecSurvivesDurableSuccessorAuthority(suite);
     testFormerMasterRelinquishCallbackRetainsFinalExecIntent(suite);
@@ -47142,6 +47396,7 @@ int main(void)
     testReplicatedAllMachineBundleRecoveryWitnessIsUUIDIndexed(suite);
     testReplicatedLocalBundleRecoveryWitnessIsDurableAndBounded(suite);
     testUpdateSelfRecoveryWitnessRequiresCurrentPeerAckBeforeHandoff(suite);
+    testInheritedUpgradeRolloutResumesOnTarget(suite);
     testFormerMasterCoordinatorYieldsToNewerMatchingAuthority(suite);
     testFormerMasterFinalExecSurvivesDurableSuccessorAuthority(suite);
     testFormerMasterRelinquishCallbackRetainsFinalExecIntent(suite);
@@ -47836,6 +48091,7 @@ int main(void)
   testLegacyLocalCheckpointRequiresExactRetainedWorkerTopology(suite);
   testMachineConstructionInitializesLifecycleState(suite);
   testBundleCheckpointCapturesOnlyAcknowledgedNeuronInventory(suite);
+  testInheritedUpgradeRolloutResumesOnTarget(suite);
   testRecoveredRuntimeDefersStatelessRecoveryUntilInventoryBarrier(suite);
   testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite);
   testBrainMachineStateMissingEscalatesWhenSshBudgetExhausted(suite);

@@ -1890,6 +1890,19 @@ public:
   // replicated rollout coordinator record a successor resumes from.
   uint128_t updateSelfRolloutOperationID = 0;
   String updateSelfRolloutSourceBundleSHA256;
+  // A master promoted after its rollout coordinator failed resumes that
+  // rollout when it runs the target bundle itself. It never relinquishes:
+  // it moves every Brain still on the source, then records its own transfer
+  // naming the failed incarnation. The identity and report shape outlive the
+  // completion so Mothership keeps observing one consistent incarnation.
+  uint128_t updateSelfResumedFromCoordinatorUUID = 0;
+  int64_t updateSelfResumedFromCoordinatorBootNs = 0;
+  String updateSelfResumedTargetBundleSHA256;
+  uint32_t updateSelfResumedExpectedFollowers = 0;
+  bool updateSelfResumeActive = false;
+  bool updateSelfResumeLoading = false;
+  int64_t updateSelfResumeBlockedSinceMs = 0;
+  uint64_t updateSelfResumeTargetMismatchEpoch = 0;
   String updateSelfWorkerExpectedBundleSHA256;
   ProdigyWorkerBundleTransitionBinding updateSelfWorkerBundleTransition;
   String updateSelfBootstrapCheckpointSHA256;
@@ -19827,7 +19840,7 @@ public:
     // recovery is allowed to schedule a deficit.
     if (updateSelfMachineRecoveryWitnesses.empty() == false)
     {
-      if (allMachineBundleInventoriesMatch() == false)
+      if (allMachineBundleInventoriesMatch(true) == false)
       {
         return reject("captured machine inventory does not match its durable witness");
       }
@@ -22966,6 +22979,7 @@ public:
       }
     }
     reconcileUpdateSelfRolloutReceipts();
+    maybeResumeInheritedUpgradeRollout();
     if (updateSelfState == UpdateSelfState::waitingForFollowerReboots)
     {
       rearmUnacknowledgedUpdateSelfFollowerTransitions();
@@ -36817,13 +36831,14 @@ public:
   }
 
   // The replicated record of the rollout this process coordinates, derived
-  // from its live coordinator state. Any other Brain, and a master that does
-  // not coordinate a rollout, carries the record forward unchanged.
+  // from its live coordinator state. Any other Brain, and a master that
+  // resumed or does not coordinate a rollout, carries the record forward
+  // unchanged: completion, a new admission or a resume clears it explicitly.
   ProdigyUpgradeRolloutCoordinatorRecord captureUpgradeRolloutCoordinatorRecord(void) const
   {
     using Phase = ProdigyUpgradeRolloutCoordinatorPhase;
     const ProdigyUpgradeRolloutCoordinatorRecord& current = masterAuthorityRuntimeState.upgradeRolloutCoordinator;
-    if (weAreMaster == false) return current;
+    if (weAreMaster == false || updateSelfResumedFromCoordinatorUUID != 0) return current;
     const bool workersActive = updateSelfWorkerMachineUUIDs.empty() == false &&
         updateSelfWorkerStateUploadedMachineUUIDs.size() != updateSelfWorkerMachineUUIDs.size();
     if (updateSelfState == UpdateSelfState::idle && workersActive == false) return current;
@@ -36863,6 +36878,223 @@ public:
     std::sort(record.workerMachineUUIDs.begin(), record.workerMachineUUIDs.end());
     std::sort(record.workerStateUploadedMachineUUIDs.begin(), record.workerStateUploadedMachineUUIDs.end());
     return prodigyUpgradeRolloutCoordinatorRecordValid(record) ? record : current;
+  }
+
+  // The digest a Neuron proved for the executable it started, on its current
+  // stream under this master's authority.
+  const String *machineVerifiedInstalledBundleSHA256(const Machine *machine) const
+  {
+    if (machine == nullptr) return nullptr;
+    const NeuronView& neuron = machine->neuron;
+    if (!prodigyIsSHA256HexDigest(neuron.verifiedInstalledBundleSHA256) || neuron.ioGeneration == 0 ||
+        neuron.verifiedInstalledBundleIOGeneration != neuron.ioGeneration ||
+        neuron.verifiedInstalledBundleAuthorityEpoch != masterAuthorityEpoch) return nullptr;
+    return &neuron.verifiedInstalledBundleSHA256;
+  }
+
+  // A rollout record this process does not coordinate names a failed or
+  // replaced coordinator incarnation.
+  bool upgradeRolloutRecordInherited(void) const
+  {
+    const ProdigyUpgradeRolloutCoordinatorRecord& record = masterAuthorityRuntimeState.upgradeRolloutCoordinator;
+    return record.empty() == false &&
+        (record.coordinatorUUID != selfBrainUUID() || record.coordinatorBootNs != boottimens);
+  }
+
+  // While an inherited rollout is unfinished, a machine still running the
+  // rollout's exact source bundle is a valid inventory owner: the rollout,
+  // not the inventory, is what remains to be finished.
+  bool upgradeRolloutRecordAcceptsSourceRegistration(const Machine *machine) const
+  {
+    if (upgradeRolloutRecordInherited() == false) return false;
+    const String *digest = machineVerifiedInstalledBundleSHA256(machine);
+    return digest != nullptr && digest->equals(masterAuthorityRuntimeState.upgradeRolloutCoordinator.sourceBundleSHA256);
+  }
+
+  void clearUpgradeRolloutResume(void)
+  {
+    updateSelfResumedFromCoordinatorUUID = 0;
+    updateSelfResumedFromCoordinatorBootNs = 0;
+    updateSelfResumedTargetBundleSHA256.clear();
+    updateSelfResumedExpectedFollowers = 0;
+    updateSelfResumeActive = false;
+    updateSelfResumeBlockedSinceMs = 0;
+  }
+
+  static constexpr int64_t upgradeRolloutResumeGraceMs = 15'000;
+
+  // A rollout this master cannot resume is failed by name after a bounded
+  // grace. Its record stays until Mothership re-issues the operation or
+  // admits a new one; until then source-registered machines keep their
+  // inventory ownership so workloads stay managed.
+  void failUnresumableUpgradeRollout(const char *reason)
+  {
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    if (updateSelfResumeBlockedSinceMs == 0)
+    {
+      updateSelfResumeBlockedSinceMs = nowMs;
+      return;
+    }
+    if (nowMs - updateSelfResumeBlockedSinceMs < upgradeRolloutResumeGraceMs) return;
+    String failure = {}, operation = {};
+    operation.assignItoh(masterAuthorityRuntimeState.upgradeRolloutCoordinator.operationID);
+    failure.snprintf<"upgrade rollout {} cannot resume after its coordinator failed: {}"_ctv>(operation, String(reason));
+    if (updateSelfWorkerFailure == failure) return;
+    updateSelfWorkerFailure = std::move(failure);
+    basics_log("updateProdigy rollout-resume failed: %s\n", updateSelfWorkerFailure.c_str());
+    noteMasterAuthorityRuntimeStateChanged();
+  }
+
+  // Heartbeat driver. A master promoted while an inherited rollout left a
+  // Brain on the source resumes it when it runs the target bundle itself and
+  // every worker already uploaded its target state.
+  void maybeResumeInheritedUpgradeRollout(void)
+  {
+    using Phase = ProdigyUpgradeRolloutCoordinatorPhase;
+    const ProdigyUpgradeRolloutCoordinatorRecord& record = masterAuthorityRuntimeState.upgradeRolloutCoordinator;
+    if (weAreMaster == false || updateSelfResumeActive || updateSelfResumeLoading ||
+        updateSelfState != UpdateSelfState::idle || pendingMothershipUpdateArtifact != nullptr ||
+        upgradeRolloutRecordInherited() == false || record.phase == uint8_t(Phase::masterTransfer))
+    {
+      return;
+    }
+    bool stranded = false, settled = true;
+    for (BrainView *peer : brains)
+    {
+      if (peer == nullptr) continue;
+      // The coordinator incarnation itself is alive: a planned transfer or a
+      // partition, never a failure to resume.
+      if (peer->uuid == record.coordinatorUUID && peer->boottimens == record.coordinatorBootNs) return;
+      const String *digest = peerSocketActive(peer) ? machineVerifiedInstalledBundleSHA256(peer->machine) : nullptr;
+      if (digest == nullptr) settled = false;
+      else if (digest->equals(record.sourceBundleSHA256)) stranded = true;
+      else if (digest->equals(record.targetBundleSHA256) == false) settled = false;
+    }
+    if (stranded == false)
+    {
+      updateSelfResumeBlockedSinceMs = 0;
+      return;
+    }
+    if (settled == false) return;
+    if (record.phase == uint8_t(Phase::workers) || record.workersComplete() == false)
+    {
+      failUnresumableUpgradeRollout("its workers had not all uploaded their target state");
+      return;
+    }
+    if (updateSelfResumeTargetMismatchEpoch == masterAuthorityEpoch)
+    {
+      failUnresumableUpgradeRollout("this master does not run the rollout's target bundle");
+      return;
+    }
+    if (!ensureArtifactIO())
+    {
+      failUnresumableUpgradeRollout("this master cannot read its installed bundle");
+      return;
+    }
+    struct Load {
+      String bundle;
+      String digest;
+      bool readable = false;
+    };
+    auto load = std::make_shared<Load>();
+    const uint128_t operationID = record.operationID;
+    const uint64_t epoch = masterAuthorityEpoch;
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    updateSelfResumeLoading = true;
+    if (!artifactIO->submitFinal(0,
+        [load] {
+          String root = {}, path = {};
+          if (!prodigyResolveCurrentInstallRoot(root)) return;
+          prodigyResolveInstalledBundlePathForRoot(root, path);
+          if (prodigyFileReadable(path) == false) return;
+          Filesystem::openReadAtClose(-1, path, load->bundle);
+          String failure = {};
+          load->readable = load->bundle.empty() == false && prodigyComputeSHA256Hex(load->bundle, load->digest, &failure);
+        },
+        [this, load, operationID, epoch, lifetime] {
+          if (lifetime.expired()) return;
+          updateSelfResumeLoading = false;
+          const ProdigyUpgradeRolloutCoordinatorRecord& current = masterAuthorityRuntimeState.upgradeRolloutCoordinator;
+          if (weAreMaster == false || masterAuthorityEpoch != epoch || current.operationID != operationID ||
+              upgradeRolloutRecordInherited() == false || updateSelfState != UpdateSelfState::idle) return;
+          if (load->readable == false || load->digest.equals(current.targetBundleSHA256) == false)
+          {
+            // The installed bundle cannot change under this process: read it
+            // once per authority epoch.
+            updateSelfResumeTargetMismatchEpoch = epoch;
+            failUnresumableUpgradeRollout("this master does not run the rollout's target bundle");
+            return;
+          }
+          beginInheritedUpgradeRolloutResume(std::move(load->bundle));
+        },
+        [this, lifetime](std::exception_ptr) {
+          if (lifetime.expired()) return;
+          updateSelfResumeLoading = false;
+        }))
+    {
+      updateSelfResumeLoading = false;
+    }
+  }
+
+  void beginInheritedUpgradeRolloutResume(String&& bundle)
+  {
+    const ProdigyUpgradeRolloutCoordinatorRecord record = masterAuthorityRuntimeState.upgradeRolloutCoordinator;
+    const uint32_t peers = activeBrainPeerBundleEchoCount();
+    if (peers == 0) return;
+    clearUpgradeRolloutResume();
+    updateSelfResumedFromCoordinatorUUID = record.coordinatorUUID;
+    updateSelfResumedFromCoordinatorBootNs = record.coordinatorBootNs;
+    updateSelfResumedTargetBundleSHA256 = record.targetBundleSHA256;
+    updateSelfResumedExpectedFollowers = peers;
+    updateSelfResumeActive = true;
+    updateSelfRolloutOperationID = record.operationID;
+    updateSelfRolloutSourceBundleSHA256 = record.sourceBundleSHA256;
+    updateSelfWorkerExpectedBundleSHA256 = record.targetBundleSHA256;
+    updateSelfWorkerFailure.clear();
+    updateSelfUseStagedBundleOnly = false;
+    updateSelfFollowerConcurrency = 0;
+    updateSelfRolloutReceiptsCarryWorkers = false;
+    updateSelfTransitionAfterMothershipAck = false;
+    updateSelfBundleBlob = std::move(bundle);
+    String from = {}, operation = {};
+    from.assignItoh(record.coordinatorUUID);
+    operation.assignItoh(record.operationID);
+    basics_log("updateProdigy rollout-resume begin operation=%s resumedFrom=%s resumedFromBootNs=%lld peers=%u\n",
+               operation.c_str(), from.c_str(), (long long)record.coordinatorBootNs, peers);
+    beginUpdateSelfBundle(peers);
+  }
+
+  // Brains already registered on the target when a resumed follower phase
+  // starts are inherited: they are not moved again, and they must still prove
+  // the same readiness as a moved follower before the transfer.
+  void inheritTargetFollowersForUpgradeRolloutResume(void)
+  {
+    if (updateSelfResumeActive == false) return;
+    for (BrainView *peer : brains)
+    {
+      if (peer == nullptr) continue;
+      const uint128_t peerKey = updateSelfPeerTrackingKey(peer);
+      const String *digest = machineVerifiedInstalledBundleSHA256(peer->machine);
+      if (peerKey != 0 && updateSelfFollowerBootNsByPeerKey.contains(peerKey) && digest != nullptr &&
+          digest->equals(updateSelfWorkerExpectedBundleSHA256))
+        updateSelfFollowerRebootedPeerKeys.insert(peerKey);
+    }
+  }
+
+  // The resumed coordinator keeps the authority. Its transfer receipt names
+  // itself and the target digest it verified it runs; then the inherited
+  // record is retired and ordinary bundle-exec recovery completes.
+  void finishInheritedUpgradeRolloutResume(void)
+  {
+    reconcileUpdateSelfRolloutReceipts();
+    recordUpdateSelfRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::masterTransferIssued,
+                                   selfBrainUUID(), selfBrainUUID(), boottimens,
+                                   updateSelfWorkerExpectedBundleSHA256);
+    basics_log("updateProdigy rollout-resume complete\n");
+    updateSelfResumeActive = false;
+    masterAuthorityRuntimeState.upgradeRolloutCoordinator = {};
+    resetUpdateSelfState();
+    if (!completeLocalBundleExecRecoveryIfReady(true)) noteMasterAuthorityRuntimeStateChanged();
   }
 
   void resetUpdateSelfState(bool clearBundleBlob = true)
@@ -38042,6 +38274,14 @@ public:
     report.failure.assign(updateSelfWorkerFailure);
     report.receipts = updateSelfRolloutReceipts.receipts;
     report.expectedWorkers = uint32_t(std::min<size_t>(updateSelfWorkerMachineUUIDs.size(), UINT32_MAX));
+    if (updateSelfResumedFromCoordinatorUUID != 0)
+    {
+      // A resumed incarnation keeps one shape after it completes.
+      report.resumedFromCoordinatorUUID = updateSelfResumedFromCoordinatorUUID;
+      report.resumedFromCoordinatorBootNs = updateSelfResumedFromCoordinatorBootNs;
+      report.expectedFollowers = updateSelfResumedExpectedFollowers;
+      report.targetBundleSHA256.assign(updateSelfResumedTargetBundleSHA256);
+    }
   }
 
   void maybeQueueUpdateSelfFollowerTransition()
@@ -40091,6 +40331,12 @@ public:
       return;
     }
 
+    if (updateSelfResumeActive)
+    {
+      finishInheritedUpgradeRolloutResume();
+      return;
+    }
+
     // Ask peers to derive the next master before we restart ourselves.
     reconcileUpdateSelfRolloutReceipts();
     updateSelfState = UpdateSelfState::waitingForRelinquishEchos;
@@ -40166,6 +40412,7 @@ public:
     for (BrainView *peer : brains)
       if (peerSocketActive(peer) && updateSelfPeerTrackingKey(peer))
         updateSelfFollowerBootNsByPeerKey.insert_or_assign(updateSelfPeerTrackingKey(peer), peer->boottimens);
+    inheritTargetFollowersForUpgradeRolloutResume();
     persistUpdateSelfProgress([this] { driveUpdateSelfFollowerTransitions(); });
     // Followers transition first; the master handoff and restart remain last.
   }
@@ -41767,14 +42014,19 @@ public:
     return true;
   }
 
-  bool allMachineBundleInventoriesMatch(void) const
+  // `acceptInheritedSource` is for inventory ownership only: the exec
+  // recovery itself completes only when every machine attests the target.
+  bool allMachineBundleInventoriesMatch(bool acceptInheritedSource = false) const
   {
     if (updateSelfMachineRecoveryWitnesses.empty()) return false;
     bytell_hash_set<uint128_t> seen = {};
     for (const auto& witness : updateSelfMachineRecoveryWitnesses)
     {
+      Machine *machine = findMachineByUUID(witness.machineUUID);
+      ProdigyPersistentUpdateSelfMachineRecoveryWitness owner = witness;
+      if (acceptInheritedSource && upgradeRolloutRecordAcceptsSourceRegistration(machine)) owner.bundleRegistered = true;
       if (witness.machineUUID == 0 || seen.insert(witness.machineUUID).second == false ||
-          machineBundleInventoryMatchesWitness(findMachineByUUID(witness.machineUUID), witness) == false)
+          machineBundleInventoryMatchesWitness(machine, owner) == false)
       {
         return false;
       }
@@ -42022,7 +42274,9 @@ public:
         updateSelfLocalBundleRegistered = false;
         registrationCreditRevoked = true;
       }
-      if (updateSelfWorkerFailure != "local post-exec bundle digest mismatch"_ctv)
+      if (updateSelfWorkerFailure != "local post-exec bundle digest mismatch"_ctv &&
+          (upgradeRolloutRecordInherited() == false ||
+           installedDigest.equals(masterAuthorityRuntimeState.upgradeRolloutCoordinator.sourceBundleSHA256) == false))
       {
         updateSelfWorkerFailure.assign("local post-exec bundle digest mismatch"_ctv);
         registrationCreditRevoked = true;
@@ -42114,6 +42368,11 @@ public:
     // still closed; the same accepted inventory can complete the exec fence
     // once the finalizer has opened.
     if (recoveringPersistedNeuronInventory || !boundWorkerSwitchboardRecoveryReady()) return;
+    // A resumed rollout completes the recovery itself, after its transfer.
+    if (updateSelfResumeActive) return;
+    // Every captured machine attests the target: the rollout this record
+    // names is finished.
+    if (upgradeRolloutRecordInherited()) masterAuthorityRuntimeState.upgradeRolloutCoordinator = {};
     resetUpdateSelfState();
     updateSelfTransitionAfterMothershipAck = false;
     updateSelfWorkerExpectedBundleSHA256.clear();
@@ -51272,6 +51531,8 @@ public:
           if (response.failure.empty())
           {
             response.success = true;
+            // A new admission supersedes any rollout this master resumed.
+            clearUpgradeRolloutResume();
             if (!prodigyParseCanonicalHex128(pending->admittedRequest.operationID, updateSelfRolloutOperationID))
               updateSelfRolloutOperationID = 0;
             updateSelfRolloutSourceBundleSHA256.assign(pending->admittedRequest.sourceBundleSHA256);
