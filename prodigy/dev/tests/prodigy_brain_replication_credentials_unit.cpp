@@ -40873,7 +40873,11 @@ static void testContainerNeuronListenerContract(TestSuite& suite)
   }
 
   Container container;
-  container.plan.uuid = 18'446'744'073'709'551'001ULL;
+  // The listener lives at /run/prodigy/containers/<uuid>/neuron.soc. A fixed
+  // UUID let two concurrent runs replace each other's socket, after which one
+  // run's accept never returned. Each run takes its own UUID.
+  container.plan.uuid = 0x8000'0000'0000'0000ULL | (uint64_t(uint32_t(::getpid())) << 24) |
+      (uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) & 0xff'ffffULL);
   ContainerManager::debugCleanupContainerNeuronListener(&container);
   int listenerFD = -1;
   String failure;
@@ -40902,7 +40906,14 @@ static void testContainerNeuronListenerContract(TestSuite& suite)
     socklen_t addressLength = socklen_t(offsetof(struct sockaddr_un, sun_path) + container.neuronListenerPath.size() + 1);
     suite.require(clientFD >= 0 && connect(clientFD, reinterpret_cast<const struct sockaddr *>(&address), addressLength) == 0,
                   "neuron_listener_host_reconnect");
-    int acceptedFD = accept4(listenerFD, nullptr, nullptr, SOCK_CLOEXEC);
+    // Bounded: a connection that reached some other listener must fail this
+    // check, not block the run forever.
+    struct pollfd pending = {.fd = listenerFD, .events = POLLIN, .revents = 0};
+    int acceptedFD = -1;
+    if (clientFD >= 0 && ::poll(&pending, 1, 5'000) == 1 && (pending.revents & POLLIN))
+    {
+      acceptedFD = accept4(listenerFD, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    }
     suite.expect(acceptedFD >= 0, "neuron_listener_accepts_reconnect");
     if (acceptedFD >= 0)
     {
