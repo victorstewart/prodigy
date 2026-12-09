@@ -16216,9 +16216,43 @@ public:
   // into it is SIGKILLed at birth. An in-place update restarts its member in
   // the same cgroup after the stop deadline kills the old process, so signal
   // each process in the tree instead, pass after pass, until none remains.
-  static uint32_t signalContainerCgroupTreeProcesses(int directoryFD, int signal, uint32_t depth = 0)
+  //
+  // A pid read from cgroup.procs can be reaped and reused by an unrelated
+  // host process before it is signalled, so the signal goes through a pidfd
+  // opened first and is sent only if cgroup.procs, read again after the
+  // open, still lists that pid. A send that succeeds proves the pidfd's
+  // process lived from the open through the send, so the pid the second
+  // read listed was that process. One that died first fails the send
+  // (ESRCH), and a reused pid outside the tree is not listed again.
+  struct ContainerCgroupSignalOps
   {
-    uint32_t signalled = 0;
+    int (*openPidfd)(pid_t pid, void *context);
+    int (*sendSignal)(int pidfd, int signal, void *context);
+    void (*closePidfd)(int pidfd, void *context);
+    void *context = nullptr;
+  };
+
+  static int openContainerProcessPidfd(pid_t pid, void *)
+  {
+    return int(syscall(SYS_pidfd_open, pid, 0));
+  }
+
+  static int sendContainerProcessSignal(int pidfd, int signal, void *)
+  {
+    return int(syscall(SYS_pidfd_send_signal, pidfd, signal, nullptr, 0));
+  }
+
+  static void closeContainerProcessPidfd(int pidfd, void *)
+  {
+    close(pidfd);
+  }
+
+  static constexpr ContainerCgroupSignalOps containerCgroupSignalOps = {
+      openContainerProcessPidfd, sendContainerProcessSignal, closeContainerProcessPidfd, nullptr};
+
+  static void readContainerCgroupProcs(int directoryFD, std::vector<pid_t>& pids)
+  {
+    pids.clear();
     String procs = {};
     Filesystem::openReadAtClose(directoryFD, "cgroup.procs"_ctv, procs);
     const char *cursor = procs.c_str();
@@ -16233,13 +16267,44 @@ public:
         continue;
       }
       cursor = next;
-      if (pid > 0 && ::kill(pid_t(pid), signal) == 0) signalled += 1;
+      if (pid > 0 && pid <= INT32_MAX) pids.push_back(pid_t(pid));
+    }
+  }
+
+  static uint32_t signalContainerCgroupTreeProcesses(int directoryFD, int signal,
+                                                     const ContainerCgroupSignalOps& ops = containerCgroupSignalOps,
+                                                     uint32_t depth = 0)
+  {
+    uint32_t signalled = 0;
+    std::vector<pid_t> listed;
+    readContainerCgroupProcs(directoryFD, listed);
+    std::vector<std::pair<pid_t, int>> opened;
+    opened.reserve(listed.size());
+    for (pid_t pid : listed)
+    {
+      const int pidfd = ops.openPidfd(pid, ops.context);
+      if (pidfd >= 0) opened.emplace_back(pid, pidfd);
+    }
+    if (opened.empty() == false)
+    {
+      std::vector<pid_t> stillListed;
+      readContainerCgroupProcs(directoryFD, stillListed);
+      std::sort(stillListed.begin(), stillListed.end());
+      for (const auto& [pid, pidfd] : opened)
+      {
+        if (std::binary_search(stillListed.begin(), stillListed.end(), pid) &&
+            ops.sendSignal(pidfd, signal, ops.context) == 0)
+        {
+          signalled += 1;
+        }
+        ops.closePidfd(pidfd, ops.context);
+      }
     }
     if (depth >= 8) return signalled;
     (void)forEachDirectoryName(directoryFD, [&](const char *name) -> void {
       const int child = openat(directoryFD, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
       if (child < 0) return;
-      signalled += signalContainerCgroupTreeProcesses(child, signal, depth + 1);
+      signalled += signalContainerCgroupTreeProcesses(child, signal, ops, depth + 1);
       close(child);
     }, nullptr);
     return signalled;

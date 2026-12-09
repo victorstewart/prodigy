@@ -93,9 +93,15 @@ endif()
 # cgroup that cgroup.kill was ever written to, and an in-place update restarts
 # its member in the same cgroup after the stop deadline. The kill signals each
 # process in the tree instead.
-_drain_region("prodigy/neuron/containers.h" "  static uint32_t signalContainerCgroupTreeProcesses(" "  static bool prepareColdRestartContainer(" _treeKill)
+_drain_region("prodigy/neuron/containers.h" "  struct ContainerCgroupSignalOps\n" "  static bool prepareColdRestartContainer(" _treeKill)
 if(_treeKill MATCHES "cgroup\\.kill\"" OR NOT _treeKill MATCHES "signalContainerCgroupTreeProcesses\\(tree, SIGKILL\\)")
    string(APPEND _violations "\n  prodigy/neuron/containers.h: killContainer must signal each process and never write cgroup.kill to a reusable cgroup")
+endif()
+# A pid read from cgroup.procs may be reaped and reused outside the tree, so
+# the kill signals through a pidfd and never by bare pid.
+if(_treeKill MATCHES "::kill\\(" OR NOT _treeKill MATCHES "SYS_pidfd_send_signal" OR
+   NOT _treeKill MATCHES "readContainerCgroupProcs\\(directoryFD, stillListed\\)")
+   string(APPEND _violations "\n  prodigy/neuron/containers.h: killContainer must signal through a pidfd whose pid cgroup.procs still lists")
 endif()
 
 if(_violations)

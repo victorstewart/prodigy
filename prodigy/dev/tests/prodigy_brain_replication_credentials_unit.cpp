@@ -30079,6 +30079,98 @@ static void testNeuronHealthDeadlineReportsAMissedStart(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+// killContainer signals a pid read from cgroup.procs only through a pidfd
+// opened first, and only while cgroup.procs read again after the open still
+// lists it. A listed process that is reaped and whose pid an unrelated host
+// process takes before the kill is therefore never signalled.
+namespace {
+struct CgroupKillFake
+{
+  std::filesystem::path procs;
+  pid_t reusedPid = 0;   // reaped and reused outside the tree before its open
+  pid_t vanishedPid = 0; // gone before its open (ESRCH)
+  pid_t diesPid = 0;     // dies between its open and its send
+  std::vector<pid_t> signalled;
+  uint32_t opened = 0;
+  uint32_t closed = 0;
+};
+
+static void writeCgroupProcs(const std::filesystem::path& file, const std::vector<pid_t>& pids)
+{
+  std::ofstream out(file, std::ios::trunc);
+  for (pid_t pid : pids) out << pid << "\n";
+}
+}
+
+static void testContainerCgroupKillSignalsOnlyPidsStillInTheTree(TestSuite& suite)
+{
+  ScopedTempDir tree = {};
+  suite.expect(tree.valid(), "cgroup_kill_test_tree_created");
+  if (tree.valid() == false) return;
+  std::filesystem::create_directory(tree.path / "worker");
+  const pid_t leader = 41'001, worker = 41'002, reused = 41'003, vanished = 41'004, dies = 41'005;
+  writeCgroupProcs(tree.path / "cgroup.procs", {leader, reused, vanished, dies});
+  writeCgroupProcs(tree.path / "worker" / "cgroup.procs", {worker});
+
+  CgroupKillFake fake = {};
+  fake.procs = tree.path / "cgroup.procs";
+  fake.reusedPid = reused;
+  fake.vanishedPid = vanished;
+  fake.diesPid = dies;
+  ContainerManager::ContainerCgroupSignalOps ops = {
+      [](pid_t pid, void *context) -> int {
+        auto *f = static_cast<CgroupKillFake *>(context);
+        if (pid == f->vanishedPid) return -1;
+        if (pid == f->reusedPid)
+        {
+          // The listed process exited and was reaped; an unrelated host
+          // process now holds its pid, so the pidfd opened is that process's
+          // and the tree no longer lists the pid.
+          writeCgroupProcs(f->procs, {41'001, f->diesPid});
+        }
+        f->opened += 1;
+        return int(100'000 + pid);
+      },
+      [](int pidfd, int signal, void *context) -> int {
+        auto *f = static_cast<CgroupKillFake *>(context);
+        const pid_t pid = pid_t(pidfd - 100'000);
+        if (signal != SIGKILL || pid == f->diesPid) return -1;
+        f->signalled.push_back(pid);
+        return 0;
+      },
+      [](int, void *context) -> void { static_cast<CgroupKillFake *>(context)->closed += 1; },
+      &fake};
+
+  const int directory = ::open(tree.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  const uint32_t signalled = ContainerManager::signalContainerCgroupTreeProcesses(directory, SIGKILL, ops);
+  ::close(directory);
+  std::sort(fake.signalled.begin(), fake.signalled.end());
+  suite.expect(std::find(fake.signalled.begin(), fake.signalled.end(), reused) == fake.signalled.end(),
+               "cgroup_kill_never_signals_a_reused_pid_the_tree_no_longer_lists");
+  suite.expect(fake.signalled == std::vector<pid_t>({leader, worker}) && signalled == 2,
+               "cgroup_kill_signals_each_live_listed_process_in_the_tree_and_counts_only_delivered_signals");
+  suite.expect(fake.opened == 4 && fake.closed == fake.opened, "cgroup_kill_closes_every_pidfd_it_opens");
+
+  // With the real pidfd calls, a live listed child is killed and a pass over
+  // an empty tree signals nothing, which ends killContainer's loop.
+  const pid_t child = ::fork();
+  if (child == 0)
+  {
+    for (;;) ::pause();
+  }
+  writeCgroupProcs(tree.path / "cgroup.procs", {child});
+  writeCgroupProcs(tree.path / "worker" / "cgroup.procs", {});
+  const int real = ::open(tree.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  const uint32_t killed = ContainerManager::signalContainerCgroupTreeProcesses(real, SIGKILL);
+  int status = 0;
+  const bool reaped = child > 0 && ::waitpid(child, &status, 0) == child;
+  writeCgroupProcs(tree.path / "cgroup.procs", {});
+  const uint32_t idle = ContainerManager::signalContainerCgroupTreeProcesses(real, SIGKILL);
+  ::close(real);
+  suite.expect(killed == 1 && reaped && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL && idle == 0,
+               "cgroup_kill_real_pidfd_kills_a_listed_process_and_an_empty_tree_ends_the_kill");
+}
+
 static void testNeuronHandlerKillContainerCancelsPendingRestart(TestSuite& suite)
 {
   ScopedAsyncMothershipRing scopedRing = {};
@@ -49872,6 +49964,7 @@ int main(void)
     testNeuronHandlerKillContainerCancelsPendingRestart(suite);
     testNeuronRestartsSigkilledStatefulContainerInPlace(suite);
     testNeuronHealthDeadlineReportsAMissedStart(suite);
+    testContainerCgroupKillSignalsOnlyPidsStillInTheTree(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
@@ -50611,6 +50704,7 @@ int main(void)
   testNeuronHandlerKillContainerCancelsPendingRestart(suite);
   testNeuronRestartsSigkilledStatefulContainerInPlace(suite);
   testNeuronHealthDeadlineReportsAMissedStart(suite);
+  testContainerCgroupKillSignalsOnlyPidsStillInTheTree(suite);
   testBrainNeuronHandlerMarksContainerHealthyOnceAndClearsWaiters(suite);
   testBrainStatefulSourceCutHandler(suite);
   testBrainStatefulReseedQuarantineFollowsMemberRestart(suite);
