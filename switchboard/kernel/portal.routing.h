@@ -17,6 +17,36 @@ enum {
   SWITCHBOARD_PORTAL_TARGET_DROP = -1,
 };
 
+// The bytes past the L3 header that external portal resolution reads through
+// direct packet access: a full TCP header, or a UDP header followed by a QUIC
+// v1 long header's fixed fields (flags, version, DCID length) and the largest
+// destination connection ID. The QUIC routing CID is shorter than either.
+#define SWITCHBOARD_PORTAL_ROUTING_L4_BYTES 60u
+_Static_assert(SWITCHBOARD_PORTAL_ROUTING_L4_BYTES >= sizeof(struct udphdr) + 6u + QUIC_V1_MAX_CONNECTION_ID_LEN,
+               "portal routing prefix must cover a QUIC long header's destination CID");
+_Static_assert(SWITCHBOARD_PORTAL_ROUTING_L4_BYTES >= sizeof(struct udphdr) + sizeof(struct quic_short_header),
+               "portal routing prefix must cover a QUIC short header's routing CID");
+
+// Direct packet access sees only the linear head. A datagram the kernel cut
+// from a UDP_SEGMENT train, or any other paged skb, can end the head at the
+// UDP header and leave its QUIC connection ID in page fragments, where the
+// CID parse cannot reach it and the portal fails closed. Pull the routing
+// prefix (or the whole packet when shorter) into the head before resolution.
+// Callers must reload every packet pointer afterwards.
+__attribute__((__always_inline__)) static inline bool switchboardPullPortalRoutingPrefix(struct __sk_buff *skb)
+{
+  __u32 wanted = sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + SWITCHBOARD_PORTAL_ROUTING_L4_BYTES;
+  if (wanted > skb->len)
+  {
+    wanted = skb->len;
+  }
+  if ((long)skb->data + wanted <= (long)skb->data_end)
+  {
+    return true;
+  }
+  return bpf_skb_pull_data(skb, wanted) == 0;
+}
+
 __attribute__((__always_inline__)) static inline bool switchboardPacketPortalDefinition(const struct packet_description *packet,
                                                                                          bool isIPv6,
                                                                                          struct portal_definition *portal)

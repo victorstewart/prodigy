@@ -38,6 +38,13 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+
 #ifndef PRODIGY_TEST_BINARY_DIR
 #define PRODIGY_TEST_BINARY_DIR ""
 #endif
@@ -3545,6 +3552,243 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
 // hostPublicAddress whitehole). The server's reply then leaves m1 as plain
 // IPv6 to that public address, and m4's host ingress must steer it into the
 // client container by its exact whitehole binding and learned reply flow.
+// What one UDP_SEGMENT send through the real container netkit produced on the
+// host side of the pair.
+struct NetkitSegmentCapture
+{
+  bool sent = false;
+  uint32_t frames = 0;
+  uint32_t matched = 0;
+};
+
+static bool runIpCommand(const char *format, const char *first, const char *second)
+{
+  char command[256] = {};
+  std::snprintf(command, sizeof(command), format, first, second);
+  return std::system(command) == 0;
+}
+
+// Sends one UDP_SEGMENT datagram train from a socket on the container side of
+// the isolated wrapper's netkit pair (pwhnk0 primary, pwhnk1 peer), with the
+// program attached as BPF_NETKIT_PEER exactly as Neuron attaches ct_egress.
+// The peer carries the production single-segment GSO budget, so the kernel
+// software-segments the train before netkit_xmit() runs the program. Those
+// segments keep the UDP payload in page fragments. Every frame the program
+// passes to the host side is handed to matches(), which receives its L3 bytes.
+template <typename Matches>
+static NetkitSegmentCapture sendUDPSegmentsThroughContainerNetkit(BPFProgram& program,
+                                                                  const uint8_t source[16],
+                                                                  uint16_t sourcePort,
+                                                                  const uint8_t destination[16],
+                                                                  uint16_t destinationPort,
+                                                                  uint16_t segmentBytes,
+                                                                  const std::vector<uint8_t>& payload,
+                                                                  Matches&& matches)
+{
+  NetkitSegmentCapture captured = {};
+  const unsigned primaryIfindex = if_nametoindex("pwhnk0");
+  if (primaryIfindex == 0 || if_nametoindex("pwhnk1") == 0)
+  {
+    return captured;
+  }
+
+  char sourceText[INET6_ADDRSTRLEN] = {};
+  char destinationText[INET6_ADDRSTRLEN] = {};
+  inet_ntop(AF_INET6, source, sourceText, sizeof(sourceText));
+  inet_ntop(AF_INET6, destination, destinationText, sizeof(destinationText));
+  bool ready = runIpCommand("ip -6 addr add %s/128 dev pwhnk1 nodad%s", sourceText, "") &&
+               runIpCommand("ip -6 route replace %s/128 dev pwhnk1 src %s", destinationText, sourceText);
+  ready = ready && bpf_prog_attach_opts(program.prog_fd, int(primaryIfindex), BPF_NETKIT_PEER, nullptr) == 0;
+
+  int capture = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+  int sender = socket(AF_INET6, SOCK_DGRAM, 0);
+  struct sockaddr_ll captureAddress = {};
+  captureAddress.sll_family = AF_PACKET;
+  captureAddress.sll_ifindex = int(primaryIfindex);
+  captureAddress.sll_protocol = htons(ETH_P_ALL);
+  struct sockaddr_in6 local = {};
+  local.sin6_family = AF_INET6;
+  std::memcpy(local.sin6_addr.s6_addr, source, 16);
+  local.sin6_port = htons(sourcePort);
+  struct sockaddr_in6 remote = {};
+  remote.sin6_family = AF_INET6;
+  std::memcpy(remote.sin6_addr.s6_addr, destination, 16);
+  remote.sin6_port = htons(destinationPort);
+  int segment = segmentBytes;
+  ready = ready && capture >= 0 && sender >= 0 &&
+          bind(capture, reinterpret_cast<struct sockaddr *>(&captureAddress), sizeof(captureAddress)) == 0 &&
+          bind(sender, reinterpret_cast<struct sockaddr *>(&local), sizeof(local)) == 0 &&
+          setsockopt(sender, SOL_UDP, UDP_SEGMENT, &segment, sizeof(segment)) == 0;
+
+  captured.sent = ready &&
+                  sendto(sender, payload.data(), payload.size(), 0, reinterpret_cast<struct sockaddr *>(&remote),
+                         sizeof(remote)) == ssize_t(payload.size());
+  std::vector<uint8_t> buffer(65'536);
+  while (captured.sent)
+  {
+    struct pollfd readable = {.fd = capture, .events = POLLIN, .revents = 0};
+    if (poll(&readable, 1, 300) <= 0)
+    {
+      break;
+    }
+    struct sockaddr_ll from = {};
+    socklen_t fromLength = sizeof(from);
+    ssize_t received = recvfrom(capture, buffer.data(), buffer.size(), 0, reinterpret_cast<struct sockaddr *>(&from), &fromLength);
+    if (received <= 0 || from.sll_pkttype == PACKET_OUTGOING)
+    {
+      continue;
+    }
+    // An L3 netkit hands the host stack the bare L3 packet; tolerate the
+    // synthetic Ethernet placeholder in case the capture still carries it.
+    size_t l3Offset = 0;
+    if ((buffer[0] >> 4) != 6 && size_t(received) > sizeof(struct ethhdr) &&
+        reinterpret_cast<const struct ethhdr *>(buffer.data())->h_proto == htons(ETH_P_IPV6))
+    {
+      l3Offset = sizeof(struct ethhdr);
+    }
+    captured.frames += 1;
+    if (matches(buffer.data() + l3Offset, size_t(received) - l3Offset))
+    {
+      captured.matched += 1;
+    }
+  }
+
+  if (sender >= 0) close(sender);
+  if (capture >= 0) close(capture);
+  (void)bpf_prog_detach_opts(program.prog_fd, int(primaryIfindex), BPF_NETKIT_PEER, nullptr);
+  (void)runIpCommand("ip -6 route del %s/128 dev pwhnk1%s", destinationText, "");
+  (void)runIpCommand("ip -6 addr del %s/128 dev pwhnk1%s", sourceText, "");
+  return captured;
+}
+
+// The live probe and App6 both send QUIC with a UDP_SEGMENT cmsg. The
+// container netkit's single-segment GSO budget makes the kernel cut each train
+// into datagrams before ct_egress runs, and each datagram keeps its QUIC bytes
+// in page fragments rather than the linear head. Both legs must leave as one
+// encapsulated packet per datagram: the request routes by its QUIC connection
+// ID to the remote wormhole, and the reply returns over the established flow.
+static void exerciseRemoteWormholeUDPSegmentTrains(TestSuite& suite,
+                                                   const char *label,
+                                                   BPFProgram& clientEgress,
+                                                   BPFProgram& serverEgress,
+                                                   const portal_meta& meta,
+                                                   const uint8_t server[5],
+                                                   const uint8_t clientAddress[16],
+                                                   const uint8_t serverAddress[16],
+                                                   const uint8_t routable[16],
+                                                   const uint8_t clientUnderlay[16],
+                                                   const uint8_t serverUnderlay[16],
+                                                   uint16_t clientPort)
+{
+  auto expectNamed = [&](bool condition, const char *suffix) -> void {
+    char name[256] = {};
+    std::snprintf(name, sizeof(name), "%s_%s", label, suffix);
+    suite.expect(condition, name);
+  };
+  if (if_nametoindex("pwhnk0") == 0 || if_nametoindex("pwhnk1") == 0)
+  {
+    expectNamed(false, "segment_train_netkit_pair_exists");
+    return;
+  }
+
+  // App6's UDP portal becomes a QUIC portal: client egress now selects the
+  // server by decrypting the connection ID each datagram carries.
+  const uint8_t key[16] = {
+      0x31, 0x42, 0x53, 0x64, 0x75, 0x86, 0x97, 0xa8,
+      0xb9, 0xca, 0xdb, 0xec, 0xfd, 0x0e, 0x1f, 0x20};
+  ProdigyQuicCidEncryptor encryptor = {};
+  struct sockaddr_in6 cidDestination = {};
+  cidDestination.sin6_family = AF_INET6;
+  std::memcpy(cidDestination.sin6_addr.s6_addr, routable, 16);
+  cidDestination.sin6_port = htons(443);
+  uint32_t nonceCursor = 1;
+  ProdigyQuicCID cid = {};
+  if (encryptor.setKey(key))
+  {
+    cid = prodigyGenerateQuicCID(encryptor, server, &nonceCursor,
+                                 reinterpret_cast<const struct sockaddr *>(&cidDestination), 0);
+  }
+  struct
+  {
+    uint32_t rk[44];
+  } aesState = {};
+  portal_definition portal = {};
+  std::memcpy(portal.addr6, routable, sizeof(portal.addr6));
+  portal.port = htons(443);
+  portal.proto = IPPROTO_UDP;
+  portal_meta quicMeta = meta;
+  quicMeta.flags = F_QUIC_PORTAL;
+  const uint32_t decryptIndex = quicCidPortalDecryptMapIndex(meta.slot, 0);
+  expectNamed(cid.id_len == QUIC_CID_LEN && prodigyBuildQuicCidDecryptRoundKeys(key, aesState.rk) &&
+                  updateProgramMapElement(clientEgress, "ext_portals"_ctv, portal, quicMeta) &&
+                  updateProgramMapElement(clientEgress, "quic_cid_dec"_ctv, decryptIndex, aesState),
+              "segment_train_installs_quic_portal");
+
+  // Seven 1280-byte datagrams in one 8960-byte train, as the live probe sent.
+  const uint16_t segmentBytes = 1280u - sizeof(struct ipv6hdr) - sizeof(struct udphdr);
+  const uint32_t segmentCount = 7;
+  auto train = [&](bool quic) -> std::vector<uint8_t> {
+    std::vector<uint8_t> payload(size_t(segmentBytes) * segmentCount);
+    for (size_t index = 0; index < payload.size(); ++index)
+    {
+      payload[index] = uint8_t(index * 7u);
+    }
+    for (uint32_t segment = 0; quic && segment < segmentCount; ++segment)
+    {
+      uint8_t *datagram = payload.data() + size_t(segment) * segmentBytes;
+      datagram[0] = 0x40; // QUIC v1 short header, fixed bit set
+      std::memcpy(datagram + 1, cid.id, QUIC_CID_LEN);
+    }
+    return payload;
+  };
+  auto innerUDP = [&](const struct ipv6hdr *inner, const uint8_t *end, const uint8_t source[16], uint16_t sourcePort,
+                      const uint8_t destination[16], uint16_t destinationPort) -> bool {
+    const struct udphdr *udp = reinterpret_cast<const struct udphdr *>(inner + 1);
+    return reinterpret_cast<const uint8_t *>(udp + 1) <= end && inner->nexthdr == IPPROTO_UDP &&
+           std::memcmp(inner->saddr.s6_addr, source, 16) == 0 &&
+           std::memcmp(inner->daddr.s6_addr, destination, 16) == 0 &&
+           ntohs(udp->source) == sourcePort && ntohs(udp->dest) == destinationPort &&
+           ntohs(inner->payload_len) == sizeof(struct udphdr) + segmentBytes &&
+           reinterpret_cast<const uint8_t *>(udp + 1) + segmentBytes <= end;
+  };
+
+  // Request leg: the probe's train to App6's routable address.
+  NetkitSegmentCapture request = sendUDPSegmentsThroughContainerNetkit(
+      clientEgress, clientAddress, clientPort, routable, 443, segmentBytes, train(true),
+      [&](const uint8_t *l3, size_t bytes) -> bool {
+        const uint8_t *end = l3 + bytes;
+        const struct ipv6hdr *outer = reinterpret_cast<const struct ipv6hdr *>(l3);
+        const auto *provenance = reinterpret_cast<const struct switchboard_wormhole_overlay_header *>(outer + 1);
+        const struct ipv6hdr *inner = reinterpret_cast<const struct ipv6hdr *>(provenance + 1);
+        return reinterpret_cast<const uint8_t *>(inner + 1) <= end && (l3[0] >> 4) == 6 &&
+               outer->nexthdr == IPPROTO_GRE &&
+               std::memcmp(outer->saddr.s6_addr, clientUnderlay, 16) == 0 &&
+               std::memcmp(outer->daddr.s6_addr, serverUnderlay, 16) == 0 &&
+               switchboardWormholeOverlayHeaderValid(provenance) &&
+               innerUDP(inner, end, clientAddress, clientPort, routable, 443);
+      });
+  expectNamed(request.sent, "segment_train_request_sends_udp_segment_train");
+  expectNamed(request.matched == segmentCount && request.frames == segmentCount,
+              "segment_train_request_leaves_every_datagram_encapsulated_to_server");
+
+  // Reply leg: App6's train back over the flow the exchanges established.
+  NetkitSegmentCapture reply = sendUDPSegmentsThroughContainerNetkit(
+      serverEgress, serverAddress, 8443, clientAddress, clientPort, segmentBytes, train(false),
+      [&](const uint8_t *l3, size_t bytes) -> bool {
+        const uint8_t *end = l3 + bytes;
+        const struct ipv6hdr *outer = reinterpret_cast<const struct ipv6hdr *>(l3);
+        const struct ipv6hdr *inner = outer + 1;
+        return reinterpret_cast<const uint8_t *>(inner + 1) <= end && (l3[0] >> 4) == 6 &&
+               outer->nexthdr == IPPROTO_IPV6 &&
+               std::memcmp(outer->saddr.s6_addr, serverUnderlay, 16) == 0 &&
+               std::memcmp(outer->daddr.s6_addr, clientUnderlay, 16) == 0 &&
+               innerUDP(inner, end, routable, 443, clientAddress, clientPort);
+      });
+  expectNamed(reply.sent, "segment_train_reply_sends_udp_segment_train");
+  expectNamed(reply.matched == segmentCount && reply.frames == segmentCount,
+              "segment_train_reply_leaves_every_datagram_encapsulated_to_client");
+}
+
 static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t proto, bool whiteholeClient)
 {
   char label[128] = {};
@@ -3991,6 +4235,14 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
               "public_client_reply_above_public_contract_drops");
   expectNamed(run(serverEgress, publicReply(WORMHOLE_PUBLIC_INGRESS_L3_MTU), 0, serverOutput, nullptr) == NETKIT_PASS,
               "public_client_reply_at_public_contract_passes");
+
+  const char *isolated = std::getenv("PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_ISOLATED");
+  if (proto == IPPROTO_UDP && isolated != nullptr && std::strcmp(isolated, "1") == 0)
+  {
+    exerciseRemoteWormholeUDPSegmentTrains(suite, label, clientEgress, serverEgress, meta, server,
+                                           clientAddress, serverAddress, routable, clientUnderlay, serverUnderlay,
+                                           clientPort);
+  }
 
   closeAll();
 }

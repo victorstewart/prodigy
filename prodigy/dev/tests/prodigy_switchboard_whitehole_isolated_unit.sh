@@ -61,6 +61,7 @@ cleanup()
 {
    ip link delete pwhsyn0 >/dev/null 2>&1 || true
    ip link delete pwhgso0 >/dev/null 2>&1 || true
+   ip link delete pwhnk0 >/dev/null 2>&1 || true
    umount /sys/fs/bpf >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -97,5 +98,17 @@ ip link set pwhgso1 addrgenmode none
 ip link set pwhgso1 gso_max_segs 1
 ip link set pwhgso0 up
 ip link set pwhgso1 up
+
+# Container egress segment-train coverage: an L3 netkit pair shaped like
+# Neuron's container pair (9000-byte MTU, single-segment GSO budget on the
+# container peer). The unit attaches ct_egress as BPF_NETKIT_PEER, sends
+# UDP_SEGMENT trains from pwhnk1 and counts what reaches pwhnk0.
+ip link add pwhnk0 type netkit mode l3 peer name pwhnk1
+ip link set pwhnk0 addrgenmode none
+ip link set pwhnk1 addrgenmode none
+ip link set pwhnk0 mtu 9000 gso_max_size 9000 gso_max_segs 1
+ip link set pwhnk1 mtu 9000 gso_max_size 9000 gso_max_segs 1
+ip link set pwhnk0 up
+ip link set pwhnk1 up
 
 "${unit}" "$@"

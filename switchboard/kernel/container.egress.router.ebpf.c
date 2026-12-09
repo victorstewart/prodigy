@@ -56,6 +56,16 @@ int ct_link_ingress(struct __sk_buff *skb)
 SEC("netkit/peer")
 int ct_egress(struct __sk_buff *skb)
 {
+  // QUIC sockets send UDP_SEGMENT trains. The peer's single-segment GSO
+  // budget makes the kernel cut each train before this hook, and every
+  // resulting datagram carries its QUIC payload in page fragments. Bring the
+  // headers and the QUIC routing CID into the linear head first, or portal
+  // resolution cannot read the CID and drops the datagram.
+  if (switchboardPullPortalRoutingPrefix(skb) == false)
+  {
+    return NETKIT_DROP;
+  }
+
   void *data = (void *)(long)skb->data;
   void *data_end = (void *)(long)skb->data_end;
   __be16 protocol = skb->protocol;
