@@ -6172,6 +6172,7 @@ public:
         container->pidfd = -1;
       }
       container->disableKillSwitch();
+      container->cancelHealthDeadline();
       killedOnPurpose = container->killedOnPurpose;
 
       resumeAfterShutdown = container->resumeAfterShutdown;
@@ -6700,6 +6701,7 @@ public:
         }
       case ContainerTopic::healthy:
         {
+          container->noteHealthyReported();
           if (!containerTCPListenersProven(container)) break;
           acceptContainerHealthy(container);
           break;
@@ -11627,6 +11629,29 @@ public:
                 container->tcpListenerFailureReport.size() == 0 && probeContainerTCPListenersNow(container))
             {
               acceptContainerHealthy(container);
+            }
+          }
+          delete packet;
+          break;
+        }
+      case NeuronTimeoutFlags::healthDeadline:
+        {
+          if (auto it = containers.find(packet->identifier); it != containers.end() && it->second->healthTimer == packet)
+          {
+            Container *container = it->second;
+            container->healthTimer = nullptr;
+            if (container->missedHealthDeadline())
+            {
+              // Reported through the ordinary failure path with the process
+              // left running: Brain replaces it, rolls it back or holds it
+              // out of service, and a kill comes from that decision.
+              String report = {};
+              report.snprintf<"container did not report healthy within {itoa} ms of starting deployment {itoa}"_ctv>(
+                  uint64_t(container->plan.config.msTilHealthy), container->plan.config.deploymentID());
+              std::fprintf(stderr, "neuron health deadline missed uuid=%llu %s\n",
+                           (unsigned long long)container->plan.uuid, report.c_str());
+              reportContainerFailed(container->plan.uuid, Time::now<TimeResolution::ms>(),
+                                    prodigyContainerHealthDeadlineSignal, report, false);
             }
           }
           delete packet;

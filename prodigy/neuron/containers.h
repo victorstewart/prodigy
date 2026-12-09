@@ -1484,6 +1484,10 @@ public:
   // A restored healthy process without a matching admission record, waiting
   // to be re-qualified by its declared TCP ports accepting again.
   pid_t ingressRequalifyPid = -1;
+  // Bounds each started process's wait to report healthy (msTilHealthy).
+  // Its own heap packet, so no pending receive or other timer can absorb it.
+  TimeoutPacket *healthTimer = nullptr;
+  bool healthyReportedSinceStart = false;
   int64_t lastRestartFailureMs = 0;
   uint32_t restartFailureStreak = 0;
   bool waitidPending = false;
@@ -2598,6 +2602,50 @@ public:
     // exits. The same kill switch bounds an application that never exits.
     replacementTCPStopIssued = true;
     stop();
+  }
+
+  // A started process has msTilHealthy to report healthy; until then nothing
+  // judges it.  A plan without msTilHealthy is never judged, nor is a task,
+  // which runs to completion without reporting healthy.
+  void armHealthDeadline(void)
+  {
+    cancelHealthDeadline();
+    healthyReportedSinceStart = false;
+    if (plan.config.msTilHealthy == 0 || plan.config.type == ApplicationType::task)
+    {
+      return;
+    }
+    healthTimer = new TimeoutPacket();
+    healthTimer->setTimeoutMs(plan.config.msTilHealthy);
+    healthTimer->identifier = plan.uuid;
+    healthTimer->flags = uint64_t(NeuronTimeoutFlags::healthDeadline);
+    healthTimer->originator = thisNeuron;
+    Ring::queueTimeout(healthTimer);
+  }
+
+  // The packet's completion deletes it; the container forgets it now.
+  void cancelHealthDeadline(void)
+  {
+    if (healthTimer != nullptr)
+    {
+      Ring::queueCancelTimeout(healthTimer);
+      healthTimer = nullptr;
+    }
+  }
+
+  void noteHealthyReported(void)
+  {
+    healthyReportedSinceStart = true;
+    cancelHealthDeadline();
+  }
+
+  // The process its deadline was armed for still runs and has not reported
+  // healthy.  A process being stopped, killed, destroyed or replaced in place
+  // is judged by that path instead.
+  bool missedHealthDeadline(void) const
+  {
+    return healthyReportedSinceStart == false && pid > 0 && waitidPending && killedOnPurpose == false &&
+        pendingDestroy == false && inPlaceUpdateInProgress == false;
   }
 
   void disableKillSwitch(void)
@@ -15075,9 +15123,11 @@ public:
 
       if (exposeNeuronSocket)
       {
-        Ring::queueRecv(container, container->plan.config.msTilHealthy);
+        // The control stream's receive is already pending, so a receive
+        // timeout here could never arm: the deadline has its own timer.
+        container->armHealthDeadline();
         appendContainerTrace(container,
-                             "startContainer after-health-timeout pendingSend=%d pendingRecv=%d pendingSendBytes=%u outstanding=%llu isFixed=%d fslot=%d registeredFD=%d\n",
+                             "startContainer after-health-deadline pendingSend=%d pendingRecv=%d pendingSendBytes=%u outstanding=%llu isFixed=%d fslot=%d registeredFD=%d\n",
                              int(container->pendingSend),
                              int(container->pendingRecv),
                              unsigned(container->pendingSendBytes),

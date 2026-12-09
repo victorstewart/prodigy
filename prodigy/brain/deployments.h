@@ -11647,6 +11647,48 @@ public:
                  unsigned(report.size()));
     PRODIGY_DEBUG_FLUSH();
 
+    // A Neuron reports a process that missed its msTilHealthy with the
+    // process still running.  An updated member is rolled back in its own
+    // container and a rolled-back one fails its rollback by name.  A launch
+    // this deployment waits on fails like any launch that never became
+    // healthy, so a fresh spin or a routine successor fails by name and
+    // nothing is relaunched.  Any other member is held out of service, not
+    // replaced: a slow restart never becomes a replacement loop.
+    if (signal == prodigyContainerHealthDeadlineSignal)
+    {
+      for (ApplicationDeployment *owner = this; owner != nullptr; owner = owner->next)
+      {
+        auto adoption = owner->inPlaceAdoptions.find(container->uuid);
+        if (adoption != owner->inPlaceAdoptions.end() && adoption->second.phase == InPlaceAdoption::Phase::applied &&
+            container->deploymentID == owner->plan.config.deploymentID())
+        {
+          String reason = {};
+          reason.snprintf<"stateful in-place update halted: member {}: {}; rolling it back to deployment {itoa} in the same container"_ctv>(
+              inPlaceMemberName(container), report, adoption->second.predecessorDeploymentID);
+          owner->beginInPlaceRollback(container, reason);
+          return;
+        }
+        if (adoption != owner->inPlaceAdoptions.end() && adoption->second.phase == InPlaceAdoption::Phase::rollingBack)
+        {
+          // The rollback's own outcome decides this member.
+          return;
+        }
+        if (auto rollback = owner->inPlaceRollbacks.find(container->uuid); rollback != owner->inPlaceRollbacks.end())
+        {
+          String reason = {};
+          reason.snprintf<"{}; its rolled-back binary failed health: {}"_ctv>(rollback->second.haltReason, report);
+          owner->failInPlaceRollback(container, reason);
+        }
+      }
+      const bool awaitedLaunch = container->deploymentID == plan.config.deploymentID() &&
+          waitingOnContainers.contains(container) &&
+          (state == DeploymentState::deploying || state == DeploymentState::canaries);
+      if (awaitedLaunch == false && container->lifetime != ApplicationLifetime::canary)
+      {
+        restarted = true;
+      }
+    }
+
     if (containerUsesStatefulWorkerTopologyUpgradeTarget(container))
     {
       rollbackStatefulWorkerTopologyUpgradeCutover();

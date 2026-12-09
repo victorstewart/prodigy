@@ -3596,6 +3596,11 @@ static inline uint32_t prodigyRoundUpDivideU64(uint64_t numerator, uint64_t deno
   return uint32_t((numerator + denominator - 1u) / denominator);
 }
 
+// The terminal signal a Neuron reports for a process that did not report
+// healthy within its plan's msTilHealthy.  The process still runs: Brain
+// decides whether it is replaced, rolled back or held out of service.
+constexpr inline int prodigyContainerHealthDeadlineSignal = -1;
+
 class ApplicationConfig : public ApplicationConfigBase {
 public:
 
@@ -3646,7 +3651,7 @@ public:
   uint32_t isolatedChildMemoryMB = 0;
   ApplicationCPUMode cpuMode = ApplicationCPUMode::isolated;
   uint32_t sharedCPUMillis = 0;
-  uint32_t msTilHealthy = 0; // plus grace period
+  uint32_t msTilHealthy = 0; // a started process reports healthy within this, or its Neuron reports it failing health
   uint32_t sTilHealthcheck = 0;
   uint32_t sTilKillable = 0; // upon being instructed to stop, if the container hasn't stopped by these many seconds kill it
   uint32_t minGPUs = 0;

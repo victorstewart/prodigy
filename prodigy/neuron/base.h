@@ -23,7 +23,8 @@ enum class NeuronTimeoutFlags : uint64_t {
   resourceDeltaGrace,
   networkCleanup,
   bgpIPv6ReadinessRetry,
-  probeContainerTCPListeners
+  probeContainerTCPListeners,
+  healthDeadline
 };
 
 // Cloud BGP cannot be configured until the kernel has installed a usable

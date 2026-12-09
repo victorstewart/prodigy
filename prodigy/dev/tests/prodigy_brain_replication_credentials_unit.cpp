@@ -29931,6 +29931,122 @@ static void testNeuronHandlerKillContainerFencesAbsentQueuedLaunch(TestSuite& su
                "neuron_saturated_terminal_fence_rejects_remaining_control_frames");
 }
 
+// Every started process has msTilHealthy to report healthy, on its own timer:
+// the control stream's pending receive cannot absorb it.  A process that
+// misses it is reported to Brain through the ordinary failure path, by name,
+// with the process left running; one that reports healthy in time, however
+// late within the deadline, is never reported; a plan without msTilHealthy is
+// never judged.
+static void testNeuronHealthDeadlineReportsAMissedStart(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  TestNeuron neuron = {};
+  neuron.seedBrainStreamForTest(false);
+  RingDispatcher::installMultiplexee(&neuron, &neuron);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+
+  auto makeContainer = [&](uint128_t uuid, uint32_t msTilHealthy) -> Container * {
+    Container *container = new Container();
+    container->plan = ContainerPlan{};
+    container->plan.uuid = uuid;
+    container->plan.config.applicationID = 62'014;
+    container->plan.config.versionID = 3;
+    container->plan.config.msTilHealthy = msTilHealthy;
+    container->plan.lifetime = ApplicationLifetime::base;
+    container->plan.state = ContainerState::scheduled;
+    container->pid = 0x7ffff000 + int(uuid & 0xff);
+    container->waitidPending = true;
+    neuron.containers.insert_or_assign(uuid, container);
+    return container;
+  };
+  struct Failure {
+    uint128_t uuid = 0;
+    int signal = 0;
+    bool restart = true;
+    String report;
+  };
+  auto failures = [&]() {
+    Vector<Failure> found = {};
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+      if (NeuronTopic(frame->topic) != NeuronTopic::containerFailed) return;
+      Failure failure = {};
+      int64_t atMs = 0;
+      uint8_t *args = frame->args;
+      Message::extractArg<ArgumentNature::fixed>(args, failure.uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, atMs);
+      Message::extractArg<ArgumentNature::fixed>(args, failure.signal);
+      String report = {};
+      Message::extractToStringView(args, report);
+      failure.report.assign(report);
+      Message::extractArg<ArgumentNature::fixed>(args, failure.restart);
+      found.push_back(failure);
+    });
+    return found;
+  };
+  auto runUntil = [&](int64_t ms) {
+    const int64_t start = Time::now<TimeResolution::ms>();
+    while (Time::now<TimeResolution::ms>() - start < ms) scopedRing.runFor(10);
+  };
+
+  Container *missed = makeContainer(uint128_t(0x5201), 40);
+  Container *slow = makeContainer(uint128_t(0x5202), 400);
+  Container *unjudged = makeContainer(uint128_t(0x5203), 0);
+  Container *exited = makeContainer(uint128_t(0x5204), 40);
+  // A task runs to completion and never reports healthy; it is never judged.
+  Container *task = makeContainer(uint128_t(0x5205), 1);
+  task->plan.config.type = ApplicationType::task;
+  missed->armHealthDeadline();
+  slow->armHealthDeadline();
+  unjudged->armHealthDeadline();
+  exited->armHealthDeadline();
+  task->armHealthDeadline();
+  suite.expect(missed->healthTimer != nullptr && slow->healthTimer != nullptr && unjudged->healthTimer == nullptr &&
+                   task->healthTimer == nullptr &&
+                   missed->pendingRecv == false,
+               "neuron_health_deadline_arms_its_own_timer_for_each_started_process");
+  exited->waitidPending = false;
+  exited->pid = -1;
+
+  runUntil(150);
+  // The slow starter reports healthy late, but within its deadline.
+  String healthyFrame = {};
+  neuron.containerHandler(slow, buildContainerMessage(healthyFrame, ContainerTopic::healthy));
+  runUntil(500);
+
+  Vector<Failure> reported = failures();
+  uint32_t missedReports = 0;
+  bool othersReported = false;
+  bool named = false;
+  for (const Failure& failure : reported)
+  {
+    if (failure.uuid == missed->plan.uuid)
+    {
+      missedReports += 1;
+      String terminated = {};
+      terminated.assign(failure.report);
+      named = failure.signal == prodigyContainerHealthDeadlineSignal && failure.restart == false &&
+          std::strstr(terminated.c_str(), "did not report healthy within 40 ms") != nullptr;
+    }
+    else othersReported = true;
+  }
+  suite.expect(missedReports == 1 && named, "neuron_health_deadline_reports_a_missed_start_by_name_through_the_failure_path");
+  suite.expect(othersReported == false && slow->healthTimer == nullptr && slow->healthyReportedSinceStart,
+               "neuron_health_deadline_never_reports_a_slow_starter_healthy_within_its_deadline_or_an_exited_or_unjudged_process");
+  suite.expect(missed->pid > 0 && missed->killedOnPurpose == false && neuron.containers.contains(missed->plan.uuid),
+               "neuron_health_deadline_leaves_the_process_for_brain_to_decide");
+
+  for (Container *container : {missed, slow, unjudged, exited, task})
+  {
+    neuron.containers.erase(container->plan.uuid);
+    container->pid = -1;
+    container->waitidPending = false;
+    delete container;
+  }
+  RingDispatcher::eraseMultiplexee(&neuron);
+  thisNeuron = previousNeuron;
+}
+
 static void testNeuronHandlerKillContainerCancelsPendingRestart(TestSuite& suite)
 {
   ScopedAsyncMothershipRing scopedRing = {};
@@ -49624,6 +49740,7 @@ int main(void)
     testNeuronHandlerKillContainerStopsContainerAndEchoesBrain(suite);
     testNeuronHandlerKillContainerCancelsPendingRestart(suite);
     testNeuronRestartsSigkilledStatefulContainerInPlace(suite);
+    testNeuronHealthDeadlineReportsAMissedStart(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
@@ -50360,6 +50477,7 @@ int main(void)
   testNeuronHandlerKillContainerFencesAbsentQueuedLaunch(suite);
   testNeuronHandlerKillContainerCancelsPendingRestart(suite);
   testNeuronRestartsSigkilledStatefulContainerInPlace(suite);
+  testNeuronHealthDeadlineReportsAMissedStart(suite);
   testBrainNeuronHandlerMarksContainerHealthyOnceAndClearsWaiters(suite);
   testBrainStatefulSourceCutHandler(suite);
   testBrainStatefulReseedQuarantineFollowsMemberRestart(suite);
