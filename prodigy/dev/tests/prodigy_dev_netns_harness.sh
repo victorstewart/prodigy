@@ -395,6 +395,15 @@ mothership_bin="$(readlink -f "${mothership_bin}")"
 [[ -x "${mothership_bin}" ]] || fail "Mothership binary is not executable: ${mothership_bin}"
 [[ -x "$(dirname "${mothership_bin}")/prodigy" ]] || fail "Mothership has no sibling Prodigy binary"
 [[ "$(readlink -f "$(dirname "${mothership_bin}")/prodigy")" == "${prodigy_bin}" ]] || fail "Mothership and requested Prodigy must be sibling release artifacts"
+# Mothership installs its sibling bundle on every fake machine, not the bare
+# executable, so a bundle left over from an earlier build would test old code.
+harness_installed_bundle="$(dirname "${mothership_bin}")/prodigy.$(uname -m).bundle.tar.zst"
+[[ -r "${harness_installed_bundle}" ]] || fail "Mothership has no sibling Prodigy bundle: ${harness_installed_bundle}"
+harness_bundle_contract="$(tar --zstd -tf "${harness_installed_bundle}" | rg '^(\./)?containers/plans/upgrade-compatibility[.]json$')" ||
+   fail "the sibling Prodigy bundle has no upgrade contract: ${harness_installed_bundle}"
+harness_bundle_prodigy="$(tar --zstd -xOf "${harness_installed_bundle}" -- "${harness_bundle_contract}" | jq -r '.prodigySHA256')"
+[[ "${harness_bundle_prodigy}" == "$(sha256sum "${prodigy_bin}" | cut -d' ' -f1)" ]] ||
+   fail "the Prodigy bundle Mothership installs was not built from the requested Prodigy; rebuild prodigy_bundle: ${harness_installed_bundle}"
 if [[ -n "${runtime_qualification}" ]]
 then
    export PRODIGY_DEV_ENABLE_FAKE_IPV4_BOUNDARY="${enable_fake_ipv4_boundary}"

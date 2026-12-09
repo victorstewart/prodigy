@@ -50,6 +50,23 @@ exit 0
 EOF
 chmod +x "${fixture_repo}/build/prodigy"
 
+# Mothership installs its sibling bundle, and the harness refuses one whose
+# upgrade contract does not name the requested Prodigy, so the fixture bundle
+# carries the fixture Prodigy and its digest.
+fixture_bundle="${fixture_repo}/build/prodigy.$(uname -m).bundle.tar.zst"
+fixture_prodigy_digest="$(sha256sum "${fixture_repo}/build/prodigy" | cut -d' ' -f1)"
+write_fixture_bundle()
+{
+   local digest="$1"
+   local staging="${work_root}/bundle"
+   rm -rf -- "${staging}"
+   mkdir -p "${staging}/containers/plans"
+   cp "${fixture_repo}/build/prodigy" "${staging}/prodigy"
+   jq -n --arg digest "${digest}" '{prodigySHA256: $digest}' > "${staging}/containers/plans/upgrade-compatibility.json"
+   tar --zstd -C "${staging}" -cf "${fixture_bundle}" ./prodigy ./containers/plans/upgrade-compatibility.json
+}
+write_fixture_bundle "${fixture_prodigy_digest}"
+
 cat > "${fixture_repo}/build/mothership" <<'EOF'
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -216,6 +233,34 @@ expect_case()
    }
    [[ -s "${tmpdir}/remove.log" ]] || fail "${name}: removal receipt was not retained"
 }
+
+# A missing or stale sibling bundle is refused before Mothership is asked to
+# create anything, so there is no cluster to remove.
+expect_bundle_refusal()
+{
+   local name="$1"
+   local expected_text="$2"
+   local output="${work_root}/${name}.output"
+   local events="${work_root}/${name}.events"
+   local status=0
+   : > "${events}"
+   set +e
+   env "MOCK_EVENTS=${events}" "MOCK_WORKSPACE=${fixture_workspace_base}/prodigy-vdc-0xb0" "MOCK_SCENARIO=normal" \
+      "MOCK_REMOVE=success" "PRODIGY_DEV_KEEP_TMP=0" "PATH=${mock_bin}:${PATH}" \
+      "${subject}" "${fixture_repo}/build/prodigy" --require-brain-log-substring=fixture-ready > "${output}" 2>&1
+   status="$?"
+   set -e
+   [[ "${status}" == 1 ]] && grep -Fq "FAIL: ${expected_text}" "${output}" || {
+      cat "${output}" >&2
+      fail "${name}: expected the harness to refuse the bundle with '${expected_text}', got status ${status}"
+   }
+   [[ ! -s "${events}" ]] || fail "${name}: the harness invoked Mothership despite refusing its bundle"
+}
+rm -f -- "${fixture_bundle}"
+expect_bundle_refusal missing_bundle 'Mothership has no sibling Prodigy bundle'
+write_fixture_bundle "$(printf '%064d' 0)"
+expect_bundle_refusal stale_bundle 'the Prodigy bundle Mothership installs was not built from the requested Prodigy'
+write_fixture_bundle "${fixture_prodigy_digest}"
 
 expect_case success 0 'PRODIGY_DEV_HARNESS_PASS' normal success 0 1
 expect_case command_failure 1 'removeCluster exited with status 42' normal command-failure 0 0
