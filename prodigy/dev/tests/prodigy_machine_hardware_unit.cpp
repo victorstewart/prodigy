@@ -1345,6 +1345,9 @@ int main(void)
     machine.hardware.network.internet.downloadMbps = 940;
     machine.hardware.network.internet.uploadMbps = 880;
     machine.hardware.network.internet.serverName = "Example Fiber / Ashburn, VA"_ctv;
+    machine.hardware.network.internet.attempted = true;
+    machine.hardware.network.internet.failure = "speedtest timed out"_ctv;
+    machine.hardware.benchmarkFailure = "optional hardware benchmarks deferred from boot path"_ctv;
     machine.hardware.captures.push_back(MachineToolCapture {
         .tool = "lsblk"_ctv,
         .phase = "inventory"_ctv,
@@ -1357,6 +1360,9 @@ int main(void)
     suite.expect(stringContains(text, "Machine: state=healthy role=brain cloudSchema=aws-brain-vm"), "cluster_report_includes_machine_schema");
     suite.expect(stringContains(text, "role=brain"), "cluster_report_includes_machine_role");
     suite.expect(stringContains(text, "collectedAtMs=1796776868186 inventoryComplete=1"), "cluster_report_prints_full_hardware_collection_time");
+    suite.expect(stringContains(text, "benchmarksComplete=0 inventoryFailure= benchmarkFailure=optional hardware benchmarks deferred from boot path\n"),
+                 "cluster_report_names_why_benchmark_figures_are_zero");
+    suite.expect(stringContains(text, "attempted=1 failure=speedtest timed out\n"), "cluster_report_names_internet_benchmark_failure");
     suite.expect(stringContains(text, "placement containers=c-1 applications=radar deploymentIDs=101 shardGroups=7"), "cluster_report_includes_placement");
     suite.expect(stringContains(text, "capacity active containers=1 isolatedLogicalCores=2 sharedCPUMillis=0 memoryMB=2048 storageMB=8192 reserved containers=1 isolatedLogicalCores=2 sharedCPUMillis=500 memoryMB=1024 storageMB=4096"), "cluster_report_includes_capacity");
     suite.expect(stringContains(text, "maintenance runningProdigyVersion= approvedBundleSHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa updateStage=idle stagedBundleSHA256="), "cluster_report_includes_maintenance");

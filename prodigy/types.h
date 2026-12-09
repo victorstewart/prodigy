@@ -6761,10 +6761,13 @@ static inline void prodigyStringifyMachineToolCaptures(const Vector<MachineToolC
 static inline void prodigyStringifyMachineHardwareProfile(const MachineHardwareProfile& hardware, String& string, uint8_t nTabs)
 {
   string.appendTabs(nTabs);
-  string.snprintf_add<"collectedAtMs={itoa} inventoryComplete={itoa} benchmarksComplete={itoa}\n"_ctv>(
+  // A zero figure is a measurement only when its section names no failure.
+  string.snprintf_add<"collectedAtMs={itoa} inventoryComplete={itoa} benchmarksComplete={itoa} inventoryFailure={} benchmarkFailure={}\n"_ctv>(
       uint64_t(hardware.collectedAtMs > 0 ? hardware.collectedAtMs : 0),
       hardware.inventoryComplete ? 1u : 0u,
-      hardware.benchmarksComplete ? 1u : 0u);
+      hardware.benchmarksComplete ? 1u : 0u,
+      hardware.inventoryFailure,
+      hardware.benchmarkFailure);
 
   string.appendTabs(nTabs);
   string.snprintf_add<"cpu: model={} vendor={} arch={} logicalCores={itoa} physicalCores={itoa} sockets={itoa} numaNodes={itoa} threadsPerCore={itoa} l3CacheMB={itoa} singleThreadScore={itoa} multiThreadScore={itoa}\n"_ctv>(
@@ -6843,13 +6846,15 @@ static inline void prodigyStringifyMachineHardwareProfile(const MachineHardwareP
   {
     (void)ClusterMachine::renderIPAddressLiteral(hardware.network.internet.sourceAddress, internetSourceAddress);
   }
-  string.snprintf_add<"internet latencyMs={itoa} downloadMbps={itoa} uploadMbps={itoa} server={} interface={} source={}\n"_ctv>(
+  string.snprintf_add<"internet latencyMs={itoa} downloadMbps={itoa} uploadMbps={itoa} server={} interface={} source={} attempted={itoa} failure={}\n"_ctv>(
       hardware.network.internet.latencyMs,
       hardware.network.internet.downloadMbps,
       hardware.network.internet.uploadMbps,
       hardware.network.internet.serverName,
       hardware.network.internet.interfaceName,
-      internetSourceAddress);
+      internetSourceAddress,
+      hardware.network.internet.attempted ? 1u : 0u,
+      hardware.network.internet.failure);
   prodigyStringifyMachineToolCaptures(hardware.network.captures, string, nTabs + 1);
   prodigyStringifyMachineToolCaptures(hardware.network.internet.captures, string, nTabs + 1);
   for (const MachineNicHardwareProfile& nic : hardware.network.nics)
