@@ -8674,6 +8674,137 @@ static void testStatelessAutoscale(TestSuite& suite)
   testStatelessSurgePromotionAndDemotion(suite);
 }
 
+// Never two members of one stateful shard group on one machine. Each test
+// below owns one placement path; machineHostsLiveShardGroupMember is the rule.
+static bool shardGroupMachinesSeparated(const Machine *machines, uint32_t nMachines,
+                                        std::initializer_list<const ApplicationDeployment *> versions,
+                                        uint32_t shardGroup = 0)
+{
+  for (uint32_t index = 0; index < nMachines; ++index)
+  {
+    uint32_t live = 0;
+    for (const ApplicationDeployment *version : versions)
+    {
+      if (version == nullptr) continue;
+      for (const ContainerView *container : version->containers)
+        if (container && container->machine == &machines[index] && container->shardGroup == shardGroup &&
+            container->state != ContainerState::destroyed) ++live;
+    }
+    if (live > 1) return false;
+  }
+  return true;
+}
+
+static void testShardGroupSeparationHelperCountsEveryLiveMember(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack {};
+  rack.uuid = 19'990'001;
+  Machine machine {};
+  machine.uuid = uint128_t(0x19990001);
+  machine.rack = &rack;
+  Machine other {};
+  other.uuid = uint128_t(0x19990002);
+  other.rack = &rack;
+
+  ApplicationDeployment predecessor {};
+  seedCommonPlan(predecessor, true);
+  predecessor.plan.config.versionID = 1;
+  ApplicationDeployment successor {};
+  successor.plan = predecessor.plan;
+  successor.plan.config.versionID = 2;
+  successor.previous = &predecessor;
+  predecessor.next = &successor;
+  ApplicationDeployment foreign {};
+  seedCommonPlan(foreign, true);
+  foreign.plan.config.applicationID = 998;
+  brain.deployments.insert_or_assign(predecessor.plan.config.deploymentID(), &predecessor);
+  brain.deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
+  brain.deployments.insert_or_assign(foreign.plan.config.deploymentID(), &foreign);
+
+  ContainerView member {};
+  auto place = [&](ApplicationDeployment& owner, uint32_t shardGroup, ContainerState state, bool indexed) -> void {
+    member.uuid = uint128_t(0x19990010);
+    member.deploymentID = owner.plan.config.deploymentID();
+    member.applicationID = owner.plan.config.applicationID;
+    member.isStateful = true;
+    member.shardGroup = shardGroup;
+    member.state = state;
+    member.machine = &machine;
+    owner.containers.insert(&member);
+    if (indexed) machine.upsertContainerIndexEntry(member.deploymentID, &member);
+  };
+  auto lift = [&](ApplicationDeployment& owner) -> void {
+    owner.containers.erase(&member);
+    machine.removeContainerIndexEntry(member.deploymentID, &member);
+  };
+
+  suite.expect(successor.machineHostsLiveShardGroupMember(&machine, 0) == false,
+               "shard_separation_helper_empty_machine_is_free");
+
+  place(predecessor, 0, ContainerState::healthy, true);
+  suite.expect(successor.machineHostsLiveShardGroupMember(&machine, 0) &&
+                   successor.machineHostsLiveShardGroupMember(&machine, 1) == false &&
+                   successor.machineHostsLiveShardGroupMember(&other, 0) == false &&
+                   successor.machineHostsLiveShardGroupMember(&machine, 0, &member) == false,
+               "shard_separation_helper_counts_predecessor_member_by_group_and_machine_and_exclusion");
+  // An in-place member before adoption is the predecessor's indexed member;
+  // after adoption the successor owns and indexes the same container.
+  lift(predecessor);
+  place(successor, 0, ContainerState::healthy, true);
+  suite.expect(successor.machineHostsLiveShardGroupMember(&machine, 0) &&
+                   predecessor.machineHostsLiveShardGroupMember(&machine, 0),
+               "shard_separation_helper_counts_adopted_in_place_member_from_either_version");
+  lift(successor);
+  place(successor, 0, ContainerState::planned, true);
+  suite.expect(predecessor.machineHostsLiveShardGroupMember(&machine, 0),
+               "shard_separation_helper_counts_planned_successor_placement");
+  lift(successor);
+  place(predecessor, 0, ContainerState::crashedRestarting, false);
+  suite.expect(successor.machineHostsLiveShardGroupMember(&machine, 0),
+               "shard_separation_helper_counts_held_member_of_missing_machine");
+  lift(predecessor);
+  place(predecessor, 0, ContainerState::destroyed, true);
+  suite.expect(successor.machineHostsLiveShardGroupMember(&machine, 0) == false,
+               "shard_separation_helper_ignores_destroyed_member");
+  lift(predecessor);
+  place(foreign, 0, ContainerState::healthy, true);
+  suite.expect(successor.machineHostsLiveShardGroupMember(&machine, 0) == false,
+               "shard_separation_helper_ignores_another_application");
+  lift(foreign);
+
+  MachineTicket ticket {};
+  ticket.deployment = &predecessor;
+  Machine::Claim claim {};
+  claim.ticket = &ticket;
+  claim.nFit = 1;
+  claim.shardGroups.push_back(0);
+  machine.claims.push_back(claim);
+  suite.expect(successor.machineHostsLiveShardGroupMember(&machine, 0) &&
+                   successor.machineHostsLiveShardGroupMember(&machine, 1) == false,
+               "shard_separation_helper_counts_claim_not_yet_arrived");
+  ticket.deployment = &foreign;
+  suite.expect(successor.machineHostsLiveShardGroupMember(&machine, 0) == false,
+               "shard_separation_helper_ignores_another_applications_claim");
+  machine.claims.clear();
+  Machine::Claim pending {};
+  pending.shardGroups.push_back(0);
+  suite.expect(successor.machineHostsLiveShardGroupMember(&machine, 0, nullptr, &pending),
+               "shard_separation_helper_counts_claim_under_construction");
+
+  brain.deployments.clear();
+  thisBrain = savedBrain;
+}
+
+static void testShardGroupMachineSeparation(TestSuite& suite)
+{
+  testShardGroupSeparationHelperCountsEveryLiveMember(suite);
+}
+
 int main(void)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -8811,6 +8942,15 @@ int main(void)
     dprintf(STDOUT_FILENO, "stateful_inplace_capacity passed=%d failed=%d\n",
             suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (selector == nullptr || std::strcmp(selector, "shard-group-machine-separation") == 0)
+  {
+    testShardGroupMachineSeparation(suite);
+    if (selector != nullptr)
+    {
+      dprintf(STDOUT_FILENO, "shard_group_machine_separation passed=%d failed=%d\n", suite.passed, suite.failed);
+      return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
   }
   if (selector != nullptr && std::strcmp(selector, "stateful-previous-retirement") == 0)
   {

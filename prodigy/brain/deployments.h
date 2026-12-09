@@ -4710,6 +4710,98 @@ public:
     return (replicaCountForShardGroupOnRack(shardGroup, rack) < maxReplicasPerRackForShardGroup(shardGroup));
   }
 
+  // Never two members of one (application, shard group) on one machine. Every
+  // stateful placement decision asks this before it takes a machine. A member
+  // counts while it is not destroyed, whichever live version owns it:
+  //   - any version's container indexed on the machine, which covers
+  //     predecessors, successors, in-place members before and after adoption,
+  //     blue and green topology members, and planned placements;
+  //   - any version's container that still names the machine but has left its
+  //     index, such as a held member of a missing or drained machine;
+  //   - a machine claim of any version that has not arrived yet, and the claim
+  //     the caller is still building (pendingClaim).
+  // `excluding` is only ever the member being replaced, and only once that
+  // member can no longer run beside its replacement.
+  bool machineHostsLiveShardGroupMember(Machine *machine, uint32_t shardGroup,
+                                        const ContainerView *excluding = nullptr,
+                                        const Machine::Claim *pendingClaim = nullptr) const
+  {
+    if (machine == nullptr)
+    {
+      return false;
+    }
+
+    const uint16_t applicationID = plan.config.applicationID;
+    auto liveMember = [&](const ContainerView *container) -> bool {
+      return container != nullptr && container != excluding && container->shardGroup == shardGroup &&
+          container->state != ContainerState::destroyed;
+    };
+
+    for (const auto& [deploymentID, indexed] : machine->containersByDeploymentID)
+    {
+      if (uint16_t(deploymentID >> 48) != applicationID)
+      {
+        continue;
+      }
+
+      for (const ContainerView *container : indexed)
+      {
+        if (liveMember(container))
+        {
+          return true;
+        }
+      }
+    }
+
+    auto versionHostsMember = [&](const ApplicationDeployment *version) -> bool {
+      if (version == nullptr || version->plan.config.applicationID != applicationID)
+      {
+        return false;
+      }
+
+      for (const ContainerView *container : version->containers)
+      {
+        if (liveMember(container) && container->machine == machine)
+        {
+          return true;
+        }
+      }
+
+      return false;
+    };
+
+    for (const ApplicationDeployment *version = this; version != nullptr; version = version->previous)
+    {
+      if (versionHostsMember(version)) return true;
+    }
+    for (const ApplicationDeployment *version = next; version != nullptr; version = version->next)
+    {
+      if (versionHostsMember(version)) return true;
+    }
+    if (thisBrain != nullptr)
+    {
+      for (const auto& [deploymentID, version] : thisBrain->deployments)
+      {
+        if (uint16_t(deploymentID >> 48) == applicationID && versionHostsMember(version)) return true;
+      }
+    }
+
+    auto claimHoldsGroup = [&](const Machine::Claim& claim) -> bool {
+      return std::find(claim.shardGroups.begin(), claim.shardGroups.end(), shardGroup) != claim.shardGroups.end();
+    };
+
+    for (const Machine::Claim& claim : machine->claims)
+    {
+      if (claim.ticket != nullptr && claim.ticket->deployment != nullptr &&
+          claim.ticket->deployment->plan.config.applicationID == applicationID && claimHoldsGroup(claim))
+      {
+        return true;
+      }
+    }
+
+    return pendingClaim != nullptr && claimHoldsGroup(*pendingClaim);
+  }
+
   DataStrategy topologyUpgradeConstructionDataStrategy(uint32_t shardGroup) const
   {
     if (plan.stateful.writerMode == StatefulWriterMode::allMasters && prodigyGraphDeploymentPlanCanonical(plan, false))
