@@ -4015,6 +4015,57 @@ private:
     Ring::queueCancelTimeout(&autoscaleTimer);
   }
 
+  // A stateless successor that fails before any of its containers became
+  // healthy never took over from its predecessor. Return the predecessor to
+  // running at once rather than leaving it decommissioning behind a
+  // deployment that will never roll forward, so it autoscales and replaces
+  // its own failed replicas again. The failed successor stays linked ahead of
+  // it, reported as failed, until retention retires it
+  // (retireFailedDeploymentAfterRetention); isDecommissioning() never treats
+  // a failed successor as one to roll forward to.
+  void restorePredecessorAfterFailedSuccessor(void)
+  {
+    if (plan.config.type != ApplicationType::stateless || state != DeploymentState::failed || previous == nullptr ||
+        previous->next != this || previous->state != DeploymentState::decommissioning || nHealthy() != 0 ||
+        previous->plan.config.deploymentID() == plan.config.deploymentID()) return;
+    if (previous->setDeploymentRunning()) previous->replaceReplicasLostWhileDecommissioning();
+  }
+
+  // A decommissioning stateless deployment neither replaces a replica that
+  // fails without restart nor releases its deployed count. Returned to
+  // running (restorePredecessorAfterFailedSuccessor), it recounts its live
+  // replicas and closes any shortfall through ordinary placement, as a
+  // running deployment does when one of its replicas fails.
+  void replaceReplicasLostWhileDecommissioning(void)
+  {
+    if (plan.isStateful || state != DeploymentState::running) return;
+    uint32_t liveBase = 0, liveSurge = 0;
+    for (ContainerView *container : containers)
+    {
+      if (container == nullptr || container->deploymentID != plan.config.deploymentID()) continue;
+      switch (container->state)
+      {
+        case ContainerState::none:
+        case ContainerState::aboutToDestroy:
+        case ContainerState::destroying:
+        case ContainerState::destroyed: continue;
+        default: break;
+      }
+      if (container->lifetime == ApplicationLifetime::base) liveBase += 1;
+      else if (container->lifetime == ApplicationLifetime::surge) liveSurge += 1;
+    }
+    nDeployedBase = std::min(nDeployedBase, liveBase);
+    nDeployedSurge = std::min(nDeployedSurge, liveSurge);
+    if (nDeployed() >= nTarget()) return;
+    basics_log("restored predecessor replaces replicas lost while decommissioning deploymentID=%llu deployed=%u target=%u\n",
+               (unsigned long long)plan.config.deploymentID(), unsigned(nDeployed()), unsigned(nTarget()));
+    architect(nullptr, false, false, false);
+    if (toSchedule.size() > 0)
+    {
+      schedule(nullptr);
+    }
+  }
+
   bool hotRetainedCompletionPending = false;
 
   bool setDeploymentRunning(void)
@@ -6386,6 +6437,12 @@ private:
     {
       switch (next->state)
       {
+        // A failed successor never takes over; retention retires it and
+        // rolls any successor queued behind it forward from here.
+        case DeploymentState::failed:
+          {
+            return false;
+          }
         default: // no others possible
 
         // waitingToDeploy either means (still transitioning from n-2 deployment to n-1 deployment)
@@ -11828,6 +11885,7 @@ public:
             plan.config.deploymentID(),
             report.size() ? report : String("container failed before becoming healthy"_ctv),
             generateReport());
+        restorePredecessorAfterFailedSuccessor();
         return;
       }
     }

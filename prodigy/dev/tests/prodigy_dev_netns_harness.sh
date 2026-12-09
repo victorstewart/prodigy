@@ -1609,6 +1609,24 @@ wrong_port_assert_after()
    rg -q "versionID: ${deploy_assigned_version_primary}\$" "${tmpdir}/wrong-port-report.log" ||
       fail "wrong-port successor: the primary deployment is no longer reported"
    echo "WRONG_PORT_ASSERT successor_failed_by_name_and_primary_kept_serving"
+   # The successor never took anything over, so the primary is running again
+   # (not left decommissioning) and the successor is reported failed.
+   local primary_state successor_state
+   deployment_block_state()
+   {
+      awk -v want="$1" '
+         /^[[:space:]]*versionID:/ { selected = ($2 + 0 == want) }
+         selected && /^[[:space:]]*state: DeploymentState::/ { sub(/^[[:space:]]*state: /, ""); print; exit }
+      ' "$2"
+   }
+   primary_state="$(deployment_block_state "${deploy_assigned_version_primary}" "${tmpdir}/wrong-port-report.log")"
+   successor_state="$(deployment_block_state "${deploy_assigned_version_second}" "${tmpdir}/wrong-port-report.log")"
+   echo "WRONG_PORT_STATES primary=${primary_state:-absent} successor=${successor_state:-absent}"
+   [[ "${primary_state}" == DeploymentState::running ]] ||
+      fail "wrong-port successor: the primary is ${primary_state:-absent} after its successor failed, not running"
+   [[ "${successor_state}" == DeploymentState::failed ]] ||
+      fail "wrong-port successor: the failed successor is reported ${successor_state:-absent}, not failed"
+   echo "WRONG_PORT_ASSERT primary_running_after_the_successor_failed"
 }
 
 if [[ -n "${deploy_second_plan_json}" || -n "${deploy_second_container_zstd}" ]]

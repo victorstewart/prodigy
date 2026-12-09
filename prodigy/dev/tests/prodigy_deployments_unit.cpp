@@ -20786,6 +20786,259 @@ int main(void)
   }
 
   {
+    // A stateless successor whose only container fails before it was ever
+    // healthy took nothing over: the predecessor, still serving, must return
+    // to running at once (not stay decommissioning behind a deployment that
+    // will never roll forward), while the successor is reported failed.
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+
+    Rack rack = {};
+    rack.uuid = 19'610'151;
+    ScopedSocketPair socket = {};
+    bool socketReady = socket.create(suite, "failed_successor_restores_predecessor_creates_socketpair");
+    Machine machine = {};
+    machine.uuid = uint128_t(0x19610151);
+    machine.private4 = 0x0a000035;
+    machine.slug = "failed-successor-host"_ctv;
+    machine.rack = &rack;
+    machine.state = MachineState::healthy;
+    machine.lifetime = MachineLifetime::owned;
+    machine.hardware.inventoryComplete = true;
+    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.nLogicalCores_available = 8;
+    machine.memoryMB_available = 8192;
+    machine.storageMB_available = 4096;
+    bool machineReady = socketReady && armNeuronControlStream(machine, socket);
+    rack.machines.insert(&machine);
+    brain.racks.insert_or_assign(rack.uuid, &rack);
+    brain.machines.insert(&machine);
+    suite.expect(machineReady, "failed_successor_restores_predecessor_seeds_neuron_control_stream");
+
+    ApplicationDeployment *previous = new ApplicationDeployment();
+    ApplicationDeployment *current = new ApplicationDeployment();
+    seedCommonPlan(*previous, false);
+    seedCommonPlan(*current, false);
+    previous->plan.config.versionID = 1;
+    current->plan.config.versionID = 2;
+    previous->plan.stateless.nBase = 1;
+    current->plan.stateless.nBase = 1;
+    previous->state = DeploymentState::decommissioning;
+    current->state = DeploymentState::deploying;
+    previous->nTargetBase = 1;
+    previous->nDeployedBase = 1;
+    previous->nHealthyBase = 1;
+    current->nTargetBase = 1;
+    current->nDeployedBase = 1;
+    previous->next = current;
+    current->previous = previous;
+
+    ContainerView *serving = new ContainerView();
+    serving->uuid = uint128_t(0x19610152);
+    serving->deploymentID = previous->plan.config.deploymentID();
+    serving->applicationID = previous->plan.config.applicationID;
+    serving->machine = &machine;
+    serving->lifetime = ApplicationLifetime::base;
+    serving->state = ContainerState::healthy;
+    previous->containers.insert(serving);
+    previous->countPerMachine[&machine] = 1;
+    previous->countPerRack[&rack] = 1;
+    machine.upsertContainerIndexEntry(serving->deploymentID, serving);
+    brain.containers.insert_or_assign(serving->uuid, serving);
+
+    ContainerView *successor = new ContainerView();
+    successor->uuid = uint128_t(0x19610153);
+    successor->deploymentID = current->plan.config.deploymentID();
+    successor->applicationID = current->plan.config.applicationID;
+    successor->machine = &machine;
+    successor->lifetime = ApplicationLifetime::base;
+    successor->state = ContainerState::scheduled;
+    current->containers.insert(successor);
+    current->countPerMachine[&machine] = 1;
+    current->countPerRack[&rack] = 1;
+    current->waitingOnContainers.insert_or_assign(successor, ContainerState::healthy);
+    machine.upsertContainerIndexEntry(successor->deploymentID, successor);
+    brain.containers.insert_or_assign(successor->uuid, successor);
+    brain.deployments.insert_or_assign(previous->plan.config.deploymentID(), previous);
+    brain.deployments.insert_or_assign(current->plan.config.deploymentID(), current);
+    brain.deploymentsByApp.insert_or_assign(current->plan.config.applicationID, current);
+
+    suite.expect(previous->state == DeploymentState::decommissioning,
+                 "failed_successor_fixture_predecessor_starts_decommissioning");
+    current->containerFailed(successor, Time::now<TimeResolution::ms>(), SIGKILL,
+        String("container reported healthy but did not accept TCP on its declared container port 19090 within 30000 ms"_ctv),
+        false);
+
+    suite.expect(current->state == DeploymentState::failed,
+                 "failed_successor_is_reported_failed");
+    suite.expect(previous->state == DeploymentState::running,
+                 "failed_successor_returns_the_predecessor_to_running");
+    suite.expect(previous->containers.contains(serving) && serving->state == ContainerState::healthy &&
+                     previous->nHealthyBase == 1,
+                 "failed_successor_leaves_the_predecessor_serving_intact");
+    suite.expect(current->previous == previous && previous->next == current &&
+                     brain.deploymentsByApp[current->plan.config.applicationID] == current,
+                 "failed_successor_stays_reported_ahead_of_the_predecessor_until_retention");
+
+    // Retention later retires the failed successor; the predecessor stays
+    // running and becomes the application head.
+    current->retireFailedDeploymentAfterRetention();
+    suite.expect(previous->state == DeploymentState::running && previous->next == nullptr &&
+                     brain.deploymentsByApp[previous->plan.config.applicationID] == previous,
+                 "failed_successor_retention_hands_the_head_back_to_the_running_predecessor");
+
+    if (previous->state == DeploymentState::running) ProdigyDeploymentTargetTestAccess::cancelAutoscaleTimeout(*previous);
+    brain.deployments.erase(current->plan.config.deploymentID());
+    brain.deployments.erase(previous->plan.config.deploymentID());
+    brain.deploymentsByApp.erase(previous->plan.config.applicationID);
+    brain.containers.erase(serving->uuid);
+    brain.machines.erase(&machine);
+    brain.racks.erase(rack.uuid);
+    rack.machines.erase(&machine);
+    previous->containers.erase(serving);
+    delete serving;
+    delete current;
+    delete previous;
+    thisBrain = savedBrain;
+  }
+
+  {
+    // A predecessor that lost a replica while it was decommissioning (a
+    // decommissioning deployment replaces nothing) and is then returned to
+    // running by its failed successor must refill to its target through
+    // ordinary placement, not keep serving one replica short.
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    brain.brainConfig.runtimeEnvironment.test.enabled = true;
+    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+
+    Rack rack {};
+    rack.uuid = 19'610'161;
+    brain.racks.insert_or_assign(rack.uuid, &rack);
+    ScopedSocketPair socket = {};
+    Machine host {};
+    bool machineReady =
+        socket.create(suite, "restored_predecessor_refills_socket") &&
+        seedSchedulableMachine(brain, rack, host, uint128_t(0x19610161), 0x0a000371, "restored-predecessor-host"_ctv, socket);
+    suite.expect(machineReady, "restored_predecessor_refills_seeds_machine");
+    host.fragment = 0x71;
+    host.isolatedLogicalCoresCommitted = 3;
+    prodigyRecomputeMachineCPUAvailability(&host, brain.brainConfig.sharedCPUOvercommitPermille);
+
+    ApplicationDeployment *previous = new ApplicationDeployment();
+    ApplicationDeployment *current = new ApplicationDeployment();
+    for (ApplicationDeployment *deployment : {previous, current})
+    {
+      seedCommonPlan(*deployment, false);
+      deployment->plan.config.applicationID = 19'662;
+      deployment->plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+      deployment->plan.config.nLogicalCores = 1;
+      deployment->plan.stateless.nBase = 2;
+      deployment->plan.stateless.maxPerRackRatio = 1.0f;
+      deployment->plan.stateless.maxPerMachineRatio = 1.0f;
+      deployment->nTargetBase = 2;
+    }
+    previous->plan.config.versionID = 1;
+    current->plan.config.versionID = 2;
+    previous->state = DeploymentState::decommissioning;
+    current->state = DeploymentState::deploying;
+    previous->nDeployedBase = 2;
+    previous->nHealthyBase = 2;
+    current->nDeployedBase = 1;
+    previous->next = current;
+    current->previous = previous;
+    brain.deployments.insert_or_assign(previous->plan.config.deploymentID(), previous);
+    brain.deployments.insert_or_assign(current->plan.config.deploymentID(), current);
+    brain.deploymentsByApp.insert_or_assign(current->plan.config.applicationID, current);
+
+    ContainerView *replicas[2] = {};
+    for (uint32_t index = 0; index < 2; ++index)
+    {
+      ContainerView *replica = new ContainerView();
+      replica->uuid = uint128_t(0x19610162 + index);
+      replica->deploymentID = previous->plan.config.deploymentID();
+      replica->applicationID = previous->plan.config.applicationID;
+      replica->machine = &host;
+      replica->lifetime = ApplicationLifetime::base;
+      replica->state = ContainerState::healthy;
+      previous->containers.insert(replica);
+      previous->countPerMachine[&host] += 1;
+      previous->countPerRack[&rack] += 1;
+      brain.containers.insert_or_assign(replica->uuid, replica);
+      host.upsertContainerIndexEntry(replica->deploymentID, replica);
+      replicas[index] = replica;
+    }
+    ContainerView *successor = new ContainerView();
+    successor->uuid = uint128_t(0x19610164);
+    successor->deploymentID = current->plan.config.deploymentID();
+    successor->applicationID = current->plan.config.applicationID;
+    successor->machine = &host;
+    successor->lifetime = ApplicationLifetime::base;
+    successor->state = ContainerState::scheduled;
+    current->containers.insert(successor);
+    current->countPerMachine[&host] = 1;
+    current->countPerRack[&rack] = 1;
+    current->waitingOnContainers.insert_or_assign(successor, ContainerState::healthy);
+    host.upsertContainerIndexEntry(successor->deploymentID, successor);
+    brain.containers.insert_or_assign(successor->uuid, successor);
+
+    if (machineReady)
+    {
+      const uint128_t lostUUID = replicas[0]->uuid;
+      previous->containerFailed(replicas[0], Time::now<TimeResolution::ms>(), SIGKILL, "replica lost during the rollout"_ctv, false);
+      replicas[0] = nullptr;
+      suite.expect(previous->state == DeploymentState::decommissioning && previous->containers.size() == 1,
+                   "restored_predecessor_fixture_decommissioning_replica_is_not_replaced");
+
+      current->containerFailed(successor, Time::now<TimeResolution::ms>(), SIGKILL,
+          String("container reported healthy but did not accept TCP on its declared container port 19090 within 30000 ms"_ctv),
+          false);
+      successor = nullptr;
+      suite.expect(current->state == DeploymentState::failed && previous->state != DeploymentState::decommissioning,
+                   "restored_predecessor_returns_from_decommissioning");
+
+      uint32_t replacements = 0;
+      for (ContainerView *container : previous->containers)
+      {
+        if (container->uuid != lostUUID && container != replicas[1]) replacements += 1;
+      }
+      suite.expect(previous->containers.contains(replicas[1]) && replicas[1]->state == ContainerState::healthy,
+                   "restored_predecessor_keeps_its_serving_replica");
+      suite.expect(previous->nDeployedBase == 2 && replacements == 1 && previous->countPerMachine.getIf(&host) == 2,
+                   "restored_predecessor_refills_the_replica_lost_while_decommissioning");
+    }
+
+    if (previous->state != DeploymentState::decommissioning) ProdigyDeploymentTargetTestAccess::cancelAutoscaleTimeout(*previous);
+    for (ApplicationDeployment *deployment : {previous, current})
+    {
+      Vector<ContainerView *> owned = {};
+      for (ContainerView *container : deployment->containers) owned.push_back(container);
+      for (ContainerView *container : owned)
+      {
+        host.removeContainerIndexEntry(container->deploymentID, container);
+        brain.containers.erase(container->uuid);
+      }
+      deployment->containers.clear();
+      deployment->toSchedule.clear();
+      deployment->waitingOnContainers.clear();
+      brain.deployments.erase(deployment->plan.config.deploymentID());
+    }
+    brain.deploymentsByApp.erase(previous->plan.config.applicationID);
+    current->previous = nullptr;
+    previous->next = nullptr;
+    delete current;
+    delete previous;
+    rack.machines.erase(&host);
+    brain.machines.erase(&host);
+    brain.racks.erase(rack.uuid);
+    thisBrain = savedBrain;
+  }
+
+  {
     // A recovered stateless head can report target=1 while retaining surplus
     // healthy containers. The canary scheduler must leave that live predecessor
     // alone until the successor's sole canary has actually become healthy.
