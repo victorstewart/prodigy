@@ -792,6 +792,10 @@ public:
   {
     (void)hardware;
   }
+  virtual void noteLocalMachineHardwareInventoryFailure(const MachineHardwareProfile& hardware)
+  {
+    (void)hardware;
+  }
   virtual void noteLocalContainerHealthy(uint128_t containerUUID)
   {
     (void)containerUUID;

@@ -2332,6 +2332,28 @@ static inline bool prodigyCollectDiskInventory(
   return disks.size() > 0;
 }
 
+// Name each required part of the inventory the collection could not find.
+static inline void prodigyDescribeIncompleteHardwareInventory(MachineHardwareProfile& hardware, bool haveDisks, bool haveNetworkAddressing)
+{
+  hardware.inventoryFailure.assign("hardware inventory incomplete:"_ctv);
+  if (hardware.cpu.logicalCores == 0)
+  {
+    hardware.inventoryFailure.append(" no logical cores"_ctv);
+  }
+  if (hardware.memory.totalMB == 0)
+  {
+    hardware.inventoryFailure.append(" no memory"_ctv);
+  }
+  if (haveDisks == false && hardware.disks.size() == 0)
+  {
+    hardware.inventoryFailure.append(" no storage"_ctv);
+  }
+  if (haveNetworkAddressing == false)
+  {
+    hardware.inventoryFailure.append(" no addressed network interface"_ctv);
+  }
+}
+
 static inline bool prodigyMachineHardwareDevModeEnabled()
 {
   const char *devMode = getenv("PRODIGY_DEV_MODE");
@@ -4849,7 +4871,7 @@ static inline void prodigyCollectMachineHardwareProfile(MachineHardwareProfile& 
 
   if (hardware.inventoryComplete == false)
   {
-    hardware.inventoryFailure.assign("failed to collect required cpu/memory/storage inventory"_ctv);
+    prodigyDescribeIncompleteHardwareInventory(hardware, haveDisks, haveNetworkAddressing);
     return;
   }
 

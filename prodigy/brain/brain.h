@@ -18678,7 +18678,50 @@ public:
     }
   }
 
-  void adoptLocalMachineHardwareProfile(const MachineHardwareProfile& hardware) override
+  void noteLocalMachineHardwareInventoryFailure(const MachineHardwareProfile& hardware) override
+  {
+    recordMachineHardwareInventoryFailure(localMachineForHardwareProfile(), hardware);
+  }
+
+  // A Neuron's collection failed: keep its connection and any last-known
+  // profile, record why for the report, and leave the machine unpromoted.
+  // Only a complete inventory satisfies the readiness gates.
+  void recordMachineHardwareInventoryFailure(Machine *machine, const MachineHardwareProfile& hardware)
+  {
+    if (machine == nullptr)
+    {
+      return;
+    }
+
+    String failure = {};
+    if (hardware.inventoryFailure.size() > 0)
+    {
+      failure.assign(hardware.inventoryFailure);
+    }
+    else
+    {
+      failure.assign("hardware inventory incomplete"_ctv);
+    }
+
+    if (machine->hardwareInventoryFailure.equals(failure) == false)
+    {
+      basics_log("brain machine hardware inventory failed uuid=%llu private4=%u failure=%s\n",
+                 (unsigned long long)machine->uuid,
+                 unsigned(machine->private4),
+                 failure.c_str());
+    }
+    machine->hardwareInventoryFailure = std::move(failure);
+  }
+
+  // Only a Neuron running this Brain's own bundle understands the inventory
+  // failure request; any other version never sees the topic.
+  bool neuronAcceptsHardwareInventoryFailureRequest(const String& installedBundleDigest) const
+  {
+    const String *localDigest = (thisNeuron != nullptr ? thisNeuron->runningBundleDigest() : nullptr);
+    return localDigest != nullptr && localDigest->size() > 0 && installedBundleDigest.equals(*localDigest);
+  }
+
+  Machine *localMachineForHardwareProfile(void)
   {
     Machine *machine = nullptr;
     if (thisNeuron != nullptr && thisNeuron->uuid != 0)
@@ -18701,6 +18744,12 @@ public:
       }
     }
 
+    return machine;
+  }
+
+  void adoptLocalMachineHardwareProfile(const MachineHardwareProfile& hardware) override
+  {
+    Machine *machine = localMachineForHardwareProfile();
     if (machine == nullptr)
     {
       return;
@@ -25822,6 +25871,11 @@ public:
     if (machine == nullptr)
     {
       return;
+    }
+
+    if (hardware.inventoryComplete)
+    {
+      machine->hardwareInventoryFailure.clear();
     }
 
     // A live report always replaces a restored profile, even an identical one.
@@ -50772,6 +50826,13 @@ public:
                 mreport, machine->isThisMachine, updateStage, localExecutablePath, stagedBundlePath,
                 &machine->neuron, mreport.controlPlaneReachable, masterAuthorityEpoch);
             mreport.hardware = machine->hardware;
+            if (machine->hardwareInventoryFailure.size() > 0)
+            {
+              // The Neuron's current collection failed; any figures shown
+              // are the last known.
+              mreport.hardware.inventoryComplete = false;
+              mreport.hardware.inventoryFailure = machine->hardwareInventoryFailure;
+            }
           }
 
           uint32_t nApplications;
@@ -55639,6 +55700,14 @@ public:
           establishNeuronArtifactCapability(neuron, installedBundleDigest);
           if (updateSelfWorkerBundleTransition.empty())
             noteWorkerRegistration(neuron, installedBundleDigest);
+          if (neuronAcceptsHardwareInventoryFailureRequest(installedBundleDigest))
+          {
+            Message::construct(neuron->wBuffer, NeuronTopic::machineHardwareInventoryFailure);
+            if (neuronControlStreamActive(machine))
+            {
+              Ring::queueSend(neuron);
+            }
+          }
           // A digest-matching post-exec registration proves the intended
           // bundle is running, but the fresh Neuron still needs the brain's
           // authoritative container/network/storage replay. Completion is
@@ -55748,13 +55817,7 @@ public:
 
           if (hardware.inventoryComplete == false)
           {
-            basics_log("brain neuron machineHardwareProfile incomplete uuid=%llu private4=%u bytes=%llu fd=%d fslot=%d\n",
-                       (unsigned long long)(neuron->machine ? neuron->machine->uuid : 0),
-                       unsigned(neuron->machine ? neuron->machine->private4 : 0u),
-                       (unsigned long long)serialized.size(),
-                       neuron->fd,
-                       neuron->fslot);
-            queueCloseIfActive(neuron);
+            recordMachineHardwareInventoryFailure(neuron->machine, hardware);
             break;
           }
 
@@ -55792,6 +55855,22 @@ public:
           tryReleaseInitialControlPlaneBootstrap();
           refreshNeuronControlHandshakeWatchdog(neuron, "machine-hardware");
 
+          break;
+        }
+      case NeuronTopic::machineHardwareInventoryFailure:
+        {
+          String serialized = {};
+          Message::extractToStringView(args, serialized);
+          MachineHardwareProfile hardware = {};
+          if (BitseryEngine::deserializeSafe(serialized, hardware) == false || hardware.inventoryComplete)
+          {
+            basics_log("brain neuron machineHardwareInventoryFailure malformed uuid=%llu bytes=%llu\n",
+                       (unsigned long long)(neuron->machine ? neuron->machine->uuid : 0),
+                       (unsigned long long)serialized.size());
+            break;
+          }
+
+          recordMachineHardwareInventoryFailure(neuron->machine, hardware);
           break;
         }
       case NeuronTopic::pullContainerLogs:

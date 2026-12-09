@@ -1436,6 +1436,27 @@ int main(int argc, char **argv)
   testRetiredScalerBoundsKeepTheLayout(suite);
 
   {
+    // The inventory failure topic: an empty request to the Neuron, a
+    // serialized profile back to the Brain, nothing else either way.
+    static_assert(uint16_t(NeuronTopic::machineHardwareInventoryFailure) == 84);
+    using namespace ProdigyIngressValidation;
+    String frame;
+    const auto accepted = [&](bool toBrain, auto&&...args) {
+      frame.clear();
+      Message::construct(frame, NeuronTopic::machineHardwareInventoryFailure, args...);
+      auto *message = reinterpret_cast<Message *>(frame.data());
+      return toBrain ? validateNeuronPayloadForBrain(message->topic, message->args, message->terminal())
+                     : validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
+    };
+    String profile;
+    profile.assign("profile"_ctv);
+    suite.expect(accepted(false), "inventory_failure_request_reaches_neuron_empty");
+    suite.expect(!accepted(false, profile), "inventory_failure_request_carries_no_payload");
+    suite.expect(accepted(true, profile), "inventory_failure_report_reaches_brain_with_profile");
+    suite.expect(!accepted(true), "inventory_failure_report_requires_profile");
+  }
+
+  {
     String frame;
     static_assert(uint16_t(NeuronTopic::statefulLocalTopologyHandoff) == uint16_t(NeuronTopic::statefulStoreReseed) + 1);
     static_assert(uint16_t(ContainerTopic::statefulLocalTopologyHandoff) == uint16_t(ContainerTopic::statefulStoreReseed) + 1);

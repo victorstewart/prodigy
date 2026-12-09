@@ -949,6 +949,7 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
             extractFixed(cursor, terminal, accepted) && accepted <= 1 && cursor == terminal;
       }
     case NeuronTopic::machineHardwareProfile:
+    case NeuronTopic::machineHardwareInventoryFailure:
     case NeuronTopic::pullContainerLogs:
       {
         return consumeVariable(cursor, terminal) && cursor == terminal;
@@ -1606,6 +1607,10 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         {
           return false;
         }
+        return (cursor == terminal);
+      }
+    case NeuronTopic::machineHardwareInventoryFailure:
+      {
         return (cursor == terminal);
       }
     default:

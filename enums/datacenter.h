@@ -449,8 +449,13 @@ enum class NeuronTopic : uint16_t {
   // retired. Neuron -> Brain: recipientUUID(16) ack(variable) relays that
   // member's acknowledgement.
   statefulMemberRetired = 82,
-  // 83 and 84 are claimed by in-flight work (83 singleHolder, 84 the
-  // hardware-inventory failure report). Never reuse them for anything else.
+  // 83 is claimed by in-flight work (singleHolder). Never reuse it for
+  // anything else.
+  // Brain -> Neuron (empty): this Brain records inventory failures. Sent only
+  // to a Neuron attesting the Brain's own bundle.
+  // Neuron -> Brain: an incomplete MachineHardwareProfile naming why the
+  // collection failed, sent only after that request on the same stream.
+  machineHardwareInventoryFailure = 84,
   // Brain -> Neuron: after a spin, confirm when this container's process
   // starts (sent only to a Neuron registered at the Brain's binary version).
   // Neuron -> Brain: the process started. A launch that fails answers through

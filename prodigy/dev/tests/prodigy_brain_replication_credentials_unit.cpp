@@ -1882,6 +1882,11 @@ public:
     deferredHardwareInventoryInFlight = true;
   }
 
+  bool deferredHardwareInventoryRetryScheduledForTest(void) const
+  {
+    return deferredHardwareInventoryRetryWake != nullptr;
+  }
+
   void setDeferredHardwareInventoryInFlightForTest(bool inFlight)
   {
     std::lock_guard<std::mutex> lock(deferredHardwareInventoryMutex);
@@ -41415,6 +41420,206 @@ static void testFailoverRestoresLastKnownHardwareWithoutPromotion(TestSuite& sui
   thisBrain = savedBrain;
 }
 
+// A failed collection reaches the Brain with its reason: the Neuron keeps
+// retrying, reports only to a Brain that asked, and stops once complete.
+static void testNeuronReportsIncompleteHardwareInventoryWhenAsked(TestSuite& suite)
+{
+  bool createdRing = false;
+  if (Ring::getRingFD() <= 0)
+  {
+    Ring::createRing(8, 8, 64, 32, -1, -1, 0);
+    createdRing = true;
+  }
+
+  {
+    TestNeuron neuron = {};
+    neuron.seedRegistrationState(13'579, "7.0.0-test"_ctv, false);
+    neuron.seedBrainStreamForTest(true);
+
+    auto failureFrames = [&](MachineHardwareProfile& published) -> uint32_t {
+      uint32_t frames = 0;
+      forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *message) {
+        if (NeuronTopic(message->topic) == NeuronTopic::machineHardwareInventoryFailure)
+        {
+          frames += 1;
+          uint8_t *args = message->args;
+          String payload = {};
+          Message::extractToStringView(args, payload);
+          published = {};
+          (void)BitseryEngine::deserializeSafe(payload, published);
+        }
+      });
+      return frames;
+    };
+
+    MachineHardwareProfile partial = {};
+    partial.cpu.logicalCores = 48;
+    partial.inventoryFailure = "hardware inventory incomplete: no memory"_ctv;
+    String serialized = {};
+    BitseryEngine::serialize(serialized, partial);
+    neuron.seedDeferredHardwareInventoryReadyForTest(partial, serialized);
+    suite.expect(neuron.completeDeferredHardwareInventoryIfReadyForTest() == false &&
+                     neuron.latestHardwareProfileIfReadyForTest() == nullptr,
+                 "neuron_incomplete_inventory_is_not_adopted");
+    suite.expect(neuron.deferredHardwareInventoryRetryScheduledForTest(), "neuron_incomplete_inventory_keeps_retrying_with_backoff");
+
+    MachineHardwareProfile published = {};
+    suite.expect(failureFrames(published) == 0, "neuron_incomplete_inventory_waits_for_brain_request");
+
+    String buffer = {};
+    neuron.dispatchBrainMessageForTest(buildNeuronMessage(buffer, NeuronTopic::machineHardwareInventoryFailure));
+    suite.expect(failureFrames(published) == 1 && published.inventoryComplete == false && published.cpu.logicalCores == 48 &&
+                     published.inventoryFailure == "hardware inventory incomplete: no memory"_ctv,
+                 "neuron_reports_incomplete_inventory_with_reason_when_asked");
+
+    neuron.seedDeferredHardwareInventoryReadyForTest(partial, serialized);
+    (void)neuron.completeDeferredHardwareInventoryIfReadyForTest();
+    suite.expect(failureFrames(published) == 1, "neuron_repeated_inventory_failure_sent_once_per_stream");
+
+    partial.inventoryFailure = "hardware inventory incomplete: no storage"_ctv;
+    BitseryEngine::serialize(serialized, partial);
+    neuron.seedDeferredHardwareInventoryReadyForTest(partial, serialized);
+    (void)neuron.completeDeferredHardwareInventoryIfReadyForTest();
+    suite.expect(failureFrames(published) == 2 && published.inventoryFailure == "hardware inventory incomplete: no storage"_ctv,
+                 "neuron_reports_changed_inventory_failure_reason");
+
+    MachineHardwareProfile complete = partial;
+    complete.inventoryComplete = true;
+    complete.inventoryFailure.clear();
+    complete.memory.totalMB = 257'067;
+    String completeSerialized = {};
+    BitseryEngine::serialize(completeSerialized, complete);
+    neuron.seedDeferredHardwareInventoryReadyForTest(complete, completeSerialized);
+    suite.expect(neuron.completeDeferredHardwareInventoryIfReadyForTest() && neuron.latestHardwareProfileIfReadyForTest() != nullptr &&
+                     neuron.deferredHardwareInventoryRetryScheduledForTest() == false,
+                 "neuron_complete_inventory_ends_retry");
+    uint32_t profileFrames = 0;
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *message) {
+      if (NeuronTopic(message->topic) == NeuronTopic::machineHardwareProfile)
+      {
+        profileFrames += 1;
+      }
+    });
+    neuron.dispatchBrainMessageForTest(buildNeuronMessage(buffer, NeuronTopic::machineHardwareInventoryFailure));
+    suite.expect(profileFrames == 1 && failureFrames(published) == 2, "neuron_complete_inventory_replaces_failure_reports");
+  }
+
+  if (createdRing)
+  {
+    Ring::shutdownForExec();
+  }
+}
+
+static void testBrainRecordsHardwareInventoryFailureWithoutPromotion(TestSuite& suite)
+{
+  bool createdRing = false;
+  if (Ring::getRingFD() <= 0)
+  {
+    Ring::createRing(8, 8, 32, 32, -1, -1, 0);
+    createdRing = true;
+  }
+
+  TestBrain brain = {};
+  BrainBase *savedBrain = thisBrain;
+  NeuronBase *savedNeuron = thisNeuron;
+  thisBrain = &brain;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.brainConfig.datacenterFragment = 1;
+
+  // The request goes only to a Neuron running this Brain's own bundle.
+  {
+    TestNeuron local = {};
+    thisNeuron = &local;
+    local.setInstalledBundleDigestForTest("aa11"_ctv);
+    suite.expect(brain.neuronAcceptsHardwareInventoryFailureRequest("aa11"_ctv), "brain_asks_same_bundle_neuron_for_inventory_failures");
+    suite.expect(brain.neuronAcceptsHardwareInventoryFailureRequest("bb22"_ctv) == false &&
+                     brain.neuronAcceptsHardwareInventoryFailureRequest(String {}) == false,
+                 "brain_never_asks_other_bundle_neuron_for_inventory_failures");
+    local.setInstalledBundleDigestForTest("aa11"_ctv, false);
+    suite.expect(brain.neuronAcceptsHardwareInventoryFailureRequest("aa11"_ctv) == false,
+                 "brain_never_asks_without_attested_local_bundle");
+    thisNeuron = savedNeuron;
+  }
+
+  Machine machine = {};
+  machine.uuid = uint128_t(0x8814);
+  machine.state = MachineState::deploying;
+  machine.fragment = 1;
+  machine.lastUpdatedOSMs = 1;
+  machine.kernel = "linux"_ctv;
+  machine.neuron.machine = &machine;
+  machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = 26;
+  machine.neuron.connected = true;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  brain.neurons.insert(&machine.neuron);
+
+  MachineHardwareProfile partial = {};
+  partial.cpu.logicalCores = 48;
+  partial.inventoryFailure = "hardware inventory incomplete: no memory"_ctv;
+  String serialized = {};
+  BitseryEngine::serialize(serialized, partial);
+  String buffer = {};
+  brain.neuronHandler(&machine.neuron, buildNeuronMessage(buffer, NeuronTopic::machineHardwareInventoryFailure, serialized));
+  suite.expect(machine.hardwareInventoryFailure == "hardware inventory incomplete: no memory"_ctv, "brain_records_neuron_inventory_failure_reason");
+  suite.expect(Ring::socketIsClosing(&machine.neuron) == false, "brain_keeps_neuron_connection_after_inventory_failure");
+  suite.expect(brain.machineReadyForHealthyState(&machine) == false, "brain_inventory_failure_does_not_satisfy_healthy_gate");
+  brain.promoteMachineToHealthyIfReady(&machine);
+  suite.expect(machine.state != MachineState::healthy && prodigyMachineReadyForScheduling(&machine) == false,
+               "brain_inventory_failure_does_not_promote_machine");
+
+  ClusterStatusReport report = {};
+  suite.require(pullClusterStatusReportForTest(brain, report), "brain_inventory_failure_report_deserializes");
+  const MachineStatusReport *reported = nullptr;
+  for (const MachineStatusReport& candidate : report.machineReports)
+  {
+    if (candidate.hardware.inventoryFailure == "hardware inventory incomplete: no memory"_ctv)
+    {
+      reported = &candidate;
+    }
+  }
+  suite.expect(reported != nullptr && reported->hardware.inventoryComplete == false, "cluster_report_carries_inventory_failure_reason");
+  String text = {};
+  report.stringify(text);
+  suite.expect(std::strstr(text.c_str(), "inventoryComplete=0 benchmarksComplete=0 inventoryFailure=hardware inventory incomplete: no memory") != nullptr,
+               "cluster_report_prints_inventory_failure_reason");
+
+  // An incomplete profile on the profile topic is recorded the same way.
+  partial.inventoryFailure = "hardware inventory incomplete: no storage"_ctv;
+  BitseryEngine::serialize(serialized, partial);
+  brain.neuronHandler(&machine.neuron, buildNeuronMessage(buffer, NeuronTopic::machineHardwareProfile, serialized));
+  suite.expect(machine.hardwareInventoryFailure == "hardware inventory incomplete: no storage"_ctv &&
+                   Ring::socketIsClosing(&machine.neuron) == false && machine.state != MachineState::healthy,
+               "brain_incomplete_profile_frame_records_reason_without_closing");
+
+  MachineHardwareProfile complete = {};
+  complete.inventoryComplete = true;
+  complete.cpu.logicalCores = 48;
+  complete.memory.totalMB = 257'067;
+  MachineDiskHardwareProfile disk = {};
+  disk.name = "nvme0n1"_ctv;
+  disk.sizeMB = 1'907'729;
+  complete.disks.push_back(disk);
+  String completeSerialized = {};
+  BitseryEngine::serialize(completeSerialized, complete);
+  brain.neuronHandler(&machine.neuron, buildNeuronMessage(buffer, NeuronTopic::machineHardwareProfile, completeSerialized));
+  suite.expect(machine.hardwareInventoryFailure.empty() && machine.state == MachineState::healthy,
+               "brain_complete_inventory_clears_failure_and_promotes");
+
+  brain.neurons.erase(&machine.neuron);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+
+  if (createdRing)
+  {
+    Ring::shutdownForExec();
+  }
+  thisBrain = savedBrain;
+  thisNeuron = savedNeuron;
+}
+
 static void testTestClusterConfigOverridesCollectedHardwareCapacity(TestSuite& suite)
 {
   ResumableAddMachinesBrain brain = {};
@@ -41613,7 +41818,7 @@ static void testBrainNeuronHandlerClosesOnInvalidMachineHardwareProfile(TestSuit
   }
 }
 
-static void testBrainNeuronHandlerClosesOnIncompleteMachineHardwareProfile(TestSuite& suite)
+static void testBrainNeuronHandlerKeepsStreamOnIncompleteMachineHardwareProfile(TestSuite& suite)
 {
   bool createdRing = false;
   if (Ring::getRingFD() <= 0)
@@ -41664,7 +41869,11 @@ static void testBrainNeuronHandlerClosesOnIncompleteMachineHardwareProfile(TestS
 
   suite.expect(machine.hardware.inventoryComplete == false, "brain_neuron_incomplete_hardware_keeps_inventory_incomplete");
   suite.expect(machine.state == MachineState::deploying, "brain_neuron_incomplete_hardware_keeps_state_deploying");
-  suite.expect(Ring::socketIsClosing(&machine.neuron), "brain_neuron_incomplete_hardware_closes_stream");
+  // The Brain keeps the stream and records why: a Neuron with no reason
+  // gets the generic one.
+  suite.expect(Ring::socketIsClosing(&machine.neuron) == false, "brain_neuron_incomplete_hardware_keeps_stream");
+  suite.expect(machine.hardwareInventoryFailure == "hardware inventory incomplete"_ctv,
+               "brain_neuron_incomplete_hardware_records_generic_reason");
 
   if (createdRing)
   {
@@ -48815,10 +49024,12 @@ int main(void)
   testMachineUptimeUsesNeuronWallClockOnly(suite);
   testFailoverRestoresLastKnownHardwareWithoutPromotion(suite);
   testTopologyRestoreKeepsLastKnownHardwareProfile(suite);
+  testNeuronReportsIncompleteHardwareInventoryWhenAsked(suite);
+  testBrainRecordsHardwareInventoryFailureWithoutPromotion(suite);
   testTestClusterConfigOverridesCollectedHardwareCapacity(suite);
   testBrainIgnitionAssignsFragmentBeforeHealthyTransition(suite);
   testBrainNeuronHandlerClosesOnInvalidMachineHardwareProfile(suite);
-  testBrainNeuronHandlerClosesOnIncompleteMachineHardwareProfile(suite);
+  testBrainNeuronHandlerKeepsStreamOnIncompleteMachineHardwareProfile(suite);
   testMothershipHandlerReplaysReadyLocalHardwareProfile(suite);
   testGetMachinesPreservesTopologySchemaOverBootstrapSnapshot(suite);
   testGetMachinesPreservesTopologyIPv6ControlAddressOverSparseSnapshot(suite);

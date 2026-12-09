@@ -1360,6 +1360,18 @@ int main(void)
   }
 
   {
+    MachineHardwareProfile hardware = {};
+    hardware.cpu.logicalCores = 48;
+    prodigyDescribeIncompleteHardwareInventory(hardware, false, true);
+    suite.expect(hardware.inventoryFailure == "hardware inventory incomplete: no memory no storage"_ctv,
+                 "incomplete_inventory_names_each_missing_part");
+    hardware.memory.totalMB = 257'067;
+    prodigyDescribeIncompleteHardwareInventory(hardware, true, false);
+    suite.expect(hardware.inventoryFailure == "hardware inventory incomplete: no addressed network interface"_ctv,
+                 "incomplete_inventory_names_missing_network_addressing");
+  }
+
+  {
     String command = {};
     prodigyBuildDiskInventoryLsblkCommand(command);
     suite.expect(prodigyStringContains(command, "lsblk -J -e7 -b"), "disk_inventory_lsblk_excludes_loop_devices");

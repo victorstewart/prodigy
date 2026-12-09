@@ -79,6 +79,8 @@ public:
 
   bool connected = false;
   bool initialMachineHardwareProfileQueued = false;
+  bool hardwareInventoryFailureRequested = false;
+  String sentHardwareInventoryFailure;
   bool transitionAfterBundleAck = false;
   String durableWorkerBundleStageSHA256;
   String durableWorkerBundleStageExecutableSHA256;
@@ -102,6 +104,8 @@ public:
     connectionLifetime = std::make_shared<uint8_t>(0);
     connected = false;
     initialMachineHardwareProfileQueued = false;
+    hardwareInventoryFailureRequested = false;
+    sentHardwareInventoryFailure.clear();
     transitionAfterBundleAck = false;
     durableWorkerBundleStageSHA256.clear();
     durableWorkerBundleStageExecutableSHA256.clear();
@@ -719,6 +723,10 @@ protected:
   class DeferredHardwareInventoryRetryWake;
   DeferredHardwareInventoryRetryWake *deferredHardwareInventoryRetryWake = nullptr;
   uint32_t deferredHardwareInventoryRetryAttempts = 0;
+  // The latest failed collection, for a Brain that asks; cleared once a
+  // complete inventory is adopted.
+  String serializedIncompleteHardwareProfile;
+  MachineHardwareProfile incompleteHardwareProfile;
 
   struct DeferredHardwareInventoryResult {
 
@@ -768,6 +776,11 @@ protected:
   const MachineHardwareProfile *latestHardwareProfileIfReady(void) const override
   {
     return hardwareProfile.inventoryComplete ? &hardwareProfile : nullptr;
+  }
+
+  const String *runningBundleDigest(void) const override
+  {
+    return installedBundleDigestReady ? &installedBundleDigest : nullptr;
   }
 
   void ensureDeferredHardwareInventoryProgress(void) override
@@ -2355,6 +2368,53 @@ protected:
     }).detach();
   }
 
+  // Keep the failed collection with its reason, tell the local Brain, and
+  // report it to a Brain that asked. Collection keeps retrying with backoff.
+  void noteIncompleteHardwareInventory(MachineHardwareProfile partial)
+  {
+    if (hardwareProfile.inventoryComplete)
+    {
+      return;
+    }
+
+    partial.inventoryComplete = false;
+    if (partial.inventoryFailure.size() == 0)
+    {
+      partial.inventoryFailure.assign("hardware inventory collection produced no profile"_ctv);
+    }
+    serializeMachineHardwareProfileForBrainTransport(partial, serializedIncompleteHardwareProfile);
+    incompleteHardwareProfile = std::move(partial);
+    if (thisBrain != nullptr)
+    {
+      thisBrain->noteLocalMachineHardwareInventoryFailure(incompleteHardwareProfile);
+    }
+    (void)queueMachineHardwareInventoryFailureToBrainIfReady();
+  }
+
+  bool queueMachineHardwareInventoryFailureToBrainIfReady(void)
+  {
+    if (brain == nullptr || brain->hardwareInventoryFailureRequested == false || streamIsActive(brain) == false ||
+        (brain->transportEncryptionEnabled() && (brain->isTransportNegotiated() == false || brain->tlsPeerVerified == false)))
+    {
+      return false;
+    }
+
+    if (serializedHardwareProfile.size() > 0 || serializedIncompleteHardwareProfile.size() == 0 ||
+        brain->sentHardwareInventoryFailure.equals(incompleteHardwareProfile.inventoryFailure))
+    {
+      return false;
+    }
+
+    Message::construct(brain->wBuffer, NeuronTopic::machineHardwareInventoryFailure, serializedIncompleteHardwareProfile);
+    brain->sentHardwareInventoryFailure = incompleteHardwareProfile.inventoryFailure;
+    Ring::queueSend(brain);
+    if (RingDispatcher::dispatcher != nullptr && Ring::getRingFD() > 0)
+    {
+      Ring::submitPending();
+    }
+    return true;
+  }
+
   bool appendMachineHardwareProfileFrameIfReady(String& outbound)
   {
     if (serializedHardwareProfile.size() == 0)
@@ -2608,6 +2668,8 @@ protected:
     if (prodigyMachineHardwareInventoryReady(hardwareProfile))
       prodigyTraceMachineStage("neuron-inventory-ready", uuid);
     serializedHardwareProfile = std::move(result.serializedHardwareProfile);
+    serializedIncompleteHardwareProfile.clear();
+    incompleteHardwareProfile = {};
     if (keepMeasuredInternet)
     {
       // A later inventory pass does not re-measure; keep the last result.
@@ -2756,6 +2818,7 @@ protected:
                  (unsigned long long)result.hardware.disks.size(),
                  (unsigned long long)result.hardware.network.nics.size(),
                  result.hardware.inventoryFailure.c_str());
+      noteIncompleteHardwareInventory(result.hardware);
       scheduleDeferredHardwareInventoryRetry();
       return false;
     }
@@ -8974,6 +9037,15 @@ public:
           }
           replayTerminalTaskAttemptJournal();
 
+          break;
+        }
+      case NeuronTopic::machineHardwareInventoryFailure:
+        {
+          if (brain != nullptr)
+          {
+            brain->hardwareInventoryFailureRequested = true;
+            (void)queueMachineHardwareInventoryFailureToBrainIfReady();
+          }
           break;
         }
       case NeuronTopic::stateUpload:

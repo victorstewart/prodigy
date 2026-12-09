@@ -430,6 +430,12 @@ public:
     return nullptr;
   }
 
+  // The digest of the bundle this process runs, once attested.
+  virtual const String *runningBundleDigest(void) const
+  {
+    return nullptr;
+  }
+
   virtual void ensureDeferredHardwareInventoryProgress(void)
   {
   }

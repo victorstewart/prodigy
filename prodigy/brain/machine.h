@@ -272,6 +272,9 @@ public:
   // (Brain failover or restart) rather than one this Brain received from the
   // machine's live Neuron. Reports show it; readiness gates ignore it.
   bool hardwareRestoredFromTopology = false;
+  // Why the Neuron's latest inventory collection failed; empty once a
+  // complete inventory arrives.
+  String hardwareInventoryFailure;
   bool hasInternetAccess = false;
   uint32_t ownedLogicalCores = 0;
   uint32_t ownedMemoryMB = 0;
