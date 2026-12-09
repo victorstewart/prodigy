@@ -7195,6 +7195,53 @@ public:
       finish(firstOwner == 0);
   }
 
+  // A worker that exec'd under a master that has since failed holds that
+  // master's carrier binding, and every reset or replay from its successor is
+  // refused. The successor may take over exactly that carrier: the same
+  // operation, cluster and source and target bundles, offered by the
+  // currently authenticated master under a newer authority generation, before
+  // any reset was accepted on this stream. Returns the refusal, or nullptr.
+  const char *workerBundleCarrierRebindRefusal(const ProdigyWorkerBundleTransitionBinding& offered) const
+  {
+    const auto *inherited = inheritedWorkerBundleResetBinding();
+    if (!inherited) return "no inherited exec carrier";
+    if (!brain) return "no control stream";
+    if (brain->commandsRejected) return "control stream rejected its commands";
+    if (brain->transportLifecycleCandidate) return "control stream is a credential lifecycle candidate";
+    if (Ring::socketIsClosing(brain)) return "control stream closing";
+    if (brain->acceptedWorkerBundleResetSequence != 0 || brain->pendingWorkerBundleResetSequence != 0 ||
+        brain->workerBundleResetSolicitationAnswered)
+      return "carrier already engaged on this stream";
+    if (offered.operationID != inherited->operationID) return "different operation";
+    if (offered.clusterUUID != inherited->clusterUUID ||
+        offered.clusterUUID != controlTransportCredentials.self.clusterUUID) return "different cluster";
+    if (offered.sourceBundleSHA256 != inherited->sourceBundleSHA256 ||
+        offered.targetBundleSHA256 != inherited->targetBundleSHA256) return "different source or target bundle";
+    if (offered.authorityGeneration <= inherited->authorityGeneration) return "authority generation not newer";
+    if (!controlTransportCredentials.enabled ||
+        !transportPeerProjectionControlCurrent(brain, brain->ioGeneration, offered.masterUUID) ||
+        !controlPeerCurrentlyAuthorized(offered.masterUUID)) return "not the currently authenticated master";
+    const String& expected = inheritedWorkerExecResumedSource
+        ? offered.sourceBundleSHA256 : offered.targetBundleSHA256;
+    if (!installedBundleDigestReady || installedBundleDigest != expected) return "installed bundle not the carrier's";
+    return nullptr;
+  }
+
+  void receiveWorkerBundleCarrierRebind(const ProdigyWorkerBundleTransitionBinding& offered)
+  {
+    if (const char *refusal = workerBundleCarrierRebindRefusal(offered))
+    {
+      std::fprintf(stderr, "neuron refused worker carrier re-bind operation=%s: %s\n",
+                   String::toHex(offered.operationID).c_str(), refusal);
+      return;
+    }
+    // The endpoint proofs stay exactly those the predecessor process sealed;
+    // only the master entitled to reset and retire them changes.
+    inheritedWorkerExecSnapshot->binding = offered;
+    std::fprintf(stderr, "neuron re-bound worker carrier operation=%s to the promoted master\n",
+                 String::toHex(offered.operationID).c_str());
+  }
+
   void applySwitchboardStateReset(bool retainLocalWormholes)
   {
     if (!retainLocalWormholes)
@@ -9362,6 +9409,11 @@ public:
           if (workerTransitionMarker == ProdigyIngressValidation::retireWorkerBundleResetCarrier)
           {
             receiveWorkerBundleCarrierRetirement(workerBinding, workerTransitionSequence);
+            break;
+          }
+          if (workerTransitionMarker == ProdigyIngressValidation::rebindWorkerBundleResetCarrier)
+          {
+            receiveWorkerBundleCarrierRebind(workerBinding);
             break;
           }
           // Drain and recovery ownership survive a revoked command and a

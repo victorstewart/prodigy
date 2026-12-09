@@ -883,6 +883,18 @@ static void testWorkerBundleTransitionWire(TestSuite& suite)
   suite.expect(!decodeWorkerBundleTransitionPayload(zeroRetire->args, zeroRetire->terminal(), decoded, &marker, &retireSequence),
       "worker_reset_retirement_request_rejects_zero_sequence");
   frame.clear();
+  Message::construct(frame, topic, rebindWorkerBundleResetCarrier, encoded);
+  auto *rebind = reinterpret_cast<Message *>(frame.data());
+  suite.expect(decodeWorkerBundleTransitionPayload(rebind->args, rebind->terminal(), decoded, &marker) &&
+      decoded == binding && marker == rebindWorkerBundleResetCarrier &&
+      !decodeWorkerBundleResetReceipt(rebind->args, rebind->terminal(), receipt),
+      "worker_carrier_rebind_is_exact_and_directional");
+  frame.clear();
+  Message::construct(frame, topic, rebindWorkerBundleResetCarrier, encoded, uint64_t(7));
+  auto *rebindTail = reinterpret_cast<Message *>(frame.data());
+  suite.expect(!decodeWorkerBundleTransitionPayload(rebindTail->args, rebindTail->terminal(), decoded, &marker),
+      "worker_carrier_rebind_rejects_trailing_bytes");
+  frame.clear();
   Message::construct(frame, topic, workerBundleResetRetirementResult, encoded, uint64_t(7), uint8_t(1));
   auto *retired = reinterpret_cast<Message *>(frame.data());
   suite.expect(decodeWorkerBundleResetReceipt(retired->args, retired->terminal(), receipt) &&

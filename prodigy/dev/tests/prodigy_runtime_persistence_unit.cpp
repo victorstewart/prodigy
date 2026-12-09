@@ -166,6 +166,31 @@ public:
     lifecycleProjectionReceipts.pop_front();
     completion(durable);
   }
+
+  // The exec carrier a post-exec worker inherited from its predecessor
+  // process, reduced to the binding that the reset authority checks.
+  void inheritWorkerExecCarrierForTest(const ProdigyWorkerBundleTransitionBinding& binding, const String& installed)
+  {
+    inheritedWorkerExecSnapshot.emplace();
+    inheritedWorkerExecSnapshot->binding = binding;
+    installedBundleDigest = installed;
+    installedBundleDigestReady = true;
+  }
+
+  void dropWorkerExecCarrierForTest()
+  {
+    inheritedWorkerExecSnapshot.reset();
+  }
+
+  const ProdigyWorkerBundleTransitionBinding *inheritedWorkerCarrierBindingForTest() const
+  {
+    return inheritedWorkerBundleResetBinding();
+  }
+
+  bool brainCommandsRejectedForTest() const
+  {
+    return brain && brain->commandsRejected;
+  }
 };
 
 static void reserveProjectionTransport(ProdigyTransportTLSStream& stream)
@@ -3138,12 +3163,194 @@ static void testPersistentMachineFragmentRegistry(TestSuite& suite)
                "runtime_persistence_machine_fragment_registry_roundtrip_and_validation");
 }
 
+// A worker that exec'd under one master holds that master's carrier binding.
+// When that master fails, its successor reaches the worker over a fresh,
+// authenticated control stream. Without a re-bind, every reset and route
+// replay from the successor is refused and its carrier solicitation goes
+// unanswered, so the worker is stranded. The successor may re-bind exactly
+// that carrier to itself under a newer authority generation; anything else is
+// refused by name and leaves the inherited binding in place.
+static void testPromotedMasterRebindsInheritedWorkerCarrier(TestSuite& suite)
+{
+  constexpr uint128_t neuronUUID = uint128_t(0x7191);
+  constexpr uint128_t promotedUUID = uint128_t(0x7192);
+  constexpr uint128_t crashedUUID = uint128_t(0x7193);
+  PersistenceRing ring = {};
+  const ProdigyTransportCredentialBootstrap credentials = projectionCredentialBootstrap(neuronUUID, promotedUUID, 10);
+
+  ProdigyWorkerBundleTransitionBinding crashed = {};
+  crashed.operationID = uint128_t(0x5e1a0c40);
+  crashed.sourceBundleSHA256.assign("1111111111111111111111111111111111111111111111111111111111111111"_ctv);
+  crashed.targetBundleSHA256.assign("2222222222222222222222222222222222222222222222222222222222222222"_ctv);
+  crashed.clusterUUID = credentials.self.clusterUUID;
+  crashed.masterUUID = crashedUUID;
+  crashed.masterBootNs = 1000;
+  crashed.authorityGeneration = 7;
+  ProdigyWorkerBundleTransitionBinding promoted = crashed;
+  promoted.masterUUID = promotedUUID;
+  promoted.masterBootNs = 2000;
+  promoted.authorityGeneration = 8;
+  suite.expect(prodigyWorkerBundleTransitionBindingValid(crashed) &&
+                   prodigyWorkerBundleTransitionBindingValid(promoted),
+               "worker_carrier_rebind_fixture_bindings_valid");
+
+  // One fresh post-exec worker per case, reached by the promoted master over
+  // a real AEGIS-authenticated control stream.
+  // Ring tracks a queued close by the stream's address and this fixture never
+  // drives the ring, so a refused case would leave its address "closing" for
+  // every later case. Each case owns a stream at an address never reused.
+  std::vector<std::unique_ptr<NeuronBrainControlStream>> streams;
+  auto withWorker = [&](const char *name, auto&& body) {
+    ProjectionReceiptTestNeuron neuron = {};
+    NeuronBrainControlStream& stream = *streams.emplace_back(std::make_unique<NeuronBrainControlStream>());
+    ProdigyTransportTLSStream remote = {};
+    reserveProjectionTransport(stream);
+    reserveProjectionTransport(remote);
+    const bool authenticated = beginProjectionBrainControlTransport(neuron, stream, remote, credentials);
+    suite.expect(authenticated, name);
+    if (!authenticated) return;
+    stream.connected = true;
+    stream.tlsPeerVerified = true;
+    stream.tlsPeerUUID = promotedUUID;
+    stream.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    stream.isFixedFile = false;
+    // The assertions read the queued frames; suppress send submission.
+    stream.pendingSend = true;
+    neuron.brain = &stream;
+    neuron.inheritWorkerExecCarrierForTest(crashed, crashed.targetBundleSHA256);
+    suite.expect(!Ring::socketIsClosing(&stream), "worker_carrier_rebind_fixture_stream_starts_open");
+    body(neuron, stream);
+    neuron.brain = nullptr;
+    if (!Ring::socketIsClosing(&stream)) ::close(stream.fd);
+  };
+  auto deliver = [](ProjectionReceiptTestNeuron& neuron, auto... args) {
+    String frame = {};
+    Message::construct(frame, args...);
+    neuron.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+  };
+  auto encode = [](const ProdigyWorkerBundleTransitionBinding& binding) {
+    auto wire = binding;
+    String encoded = {};
+    (void)BitseryEngine::serialize(encoded, wire);
+    return encoded;
+  };
+  auto boundReset = [&](const ProdigyWorkerBundleTransitionBinding& binding) {
+    ProdigyBoundWorkerSwitchboardReset proof = {};
+    proof.binding = binding;
+    proof.machineUUID = neuronUUID;
+    proof.sequence = 1;
+    String serialized = {};
+    (void)BitseryEngine::serialize(serialized, proof);
+    return serialized;
+  };
+  auto solicitationAnswered = [&](NeuronBrainControlStream& stream, const ProdigyWorkerBundleTransitionBinding& expected) {
+    if (stream.wBuffer.size() < sizeof(Message)) return false;
+    auto *message = reinterpret_cast<Message *>(stream.wBuffer.data());
+    ProdigyIngressValidation::WorkerBundleResetReceipt receipt = {};
+    return message->topic == uint16_t(NeuronTopic::transitionToNewBundle) &&
+        ProdigyIngressValidation::decodeWorkerBundleResetReceipt(message->args, message->terminal(), receipt) &&
+        receipt.marker == ProdigyIngressValidation::solicitWorkerBundleResetReceipt && receipt.binding == expected;
+  };
+  auto keepsCrashed = [&](ProjectionReceiptTestNeuron& neuron) {
+    const auto *binding = neuron.inheritedWorkerCarrierBindingForTest();
+    return binding && *binding == crashed;
+  };
+
+  // Without a re-bind the promoted master cannot reach the inherited carrier.
+  withWorker("worker_carrier_refusal_unbound_reset_authenticates", [&](auto& neuron, auto&) {
+    deliver(neuron, NeuronTopic::resetSwitchboardState);
+    suite.expect(neuron.brainCommandsRejectedForTest() && keepsCrashed(neuron),
+                 "inherited_carrier_refuses_promoted_master_unbound_reset");
+  });
+  withWorker("worker_carrier_refusal_bound_reset_authenticates", [&](auto& neuron, auto&) {
+    deliver(neuron, NeuronTopic::resetSwitchboardState, boundReset(promoted));
+    suite.expect(neuron.brainCommandsRejectedForTest() && keepsCrashed(neuron),
+                 "inherited_carrier_refuses_reset_bound_to_promoted_master");
+  });
+  withWorker("worker_carrier_refusal_crashed_binding_authenticates", [&](auto& neuron, auto&) {
+    deliver(neuron, NeuronTopic::resetSwitchboardState, boundReset(crashed));
+    suite.expect(neuron.brainCommandsRejectedForTest() && keepsCrashed(neuron),
+                 "inherited_carrier_refuses_crashed_master_binding_from_promoted_stream");
+  });
+  withWorker("worker_carrier_refusal_solicitation_authenticates", [&](auto& neuron, auto& stream) {
+    deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::solicitWorkerBundleResetReceipt);
+    suite.expect(stream.wBuffer.size() == 0 && !neuron.brainCommandsRejectedForTest() && keepsCrashed(neuron),
+                 "inherited_carrier_leaves_promoted_master_solicitation_unanswered");
+  });
+
+  // The promoted master re-binds the exact carrier, and then owns it.
+  withWorker("worker_carrier_rebind_authenticates", [&](auto& neuron, auto& stream) {
+    deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::rebindWorkerBundleResetCarrier,
+            encode(promoted));
+    const auto *binding = neuron.inheritedWorkerCarrierBindingForTest();
+    suite.expect(binding && *binding == promoted && !neuron.brainCommandsRejectedForTest() && stream.wBuffer.size() == 0,
+                 "promoted_master_rebinds_inherited_worker_carrier");
+    deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::solicitWorkerBundleResetReceipt);
+    suite.expect(solicitationAnswered(stream, promoted),
+                 "rebound_carrier_answers_promoted_master_solicitation");
+    stream.wBuffer.clear();
+    deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::rebindWorkerBundleResetCarrier,
+            encode(promoted));
+    auto again = promoted;
+    again.authorityGeneration += 1;
+    deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::rebindWorkerBundleResetCarrier,
+            encode(again));
+    suite.expect(*neuron.inheritedWorkerCarrierBindingForTest() == promoted,
+                 "rebound_carrier_refuses_rebind_once_engaged_on_the_stream");
+  });
+
+  // Anything other than that exact carrier from that master is refused.
+  struct Refusal { const char *name; std::function<void(ProdigyWorkerBundleTransitionBinding&)> mutate;
+                   uint128_t streamPeer; };
+  const Refusal refusals[] = {
+      {"rebind_refuses_another_operation", [](auto& b) { b.operationID += 1; }, promotedUUID},
+      {"rebind_refuses_another_target_bundle", [](auto& b) {
+         b.targetBundleSHA256.assign("3333333333333333333333333333333333333333333333333333333333333333"_ctv); }, promotedUUID},
+      {"rebind_refuses_another_source_bundle", [](auto& b) {
+         b.sourceBundleSHA256.assign("4444444444444444444444444444444444444444444444444444444444444444"_ctv); }, promotedUUID},
+      {"rebind_refuses_another_cluster", [](auto& b) { b.clusterUUID += 1; }, promotedUUID},
+      {"rebind_refuses_an_older_or_equal_authority_generation", [&](auto& b) {
+         b.authorityGeneration = crashed.authorityGeneration; }, promotedUUID},
+      {"rebind_refuses_a_master_other_than_the_stream_peer", [](auto&) {}, crashedUUID},
+      {"rebind_refuses_a_binding_naming_another_master", [&](auto& b) { b.masterUUID = crashedUUID; }, promotedUUID},
+  };
+  for (const auto& refusal : refusals)
+  {
+    withWorker(refusal.name, [&](auto& neuron, auto& stream) {
+      auto offered = promoted;
+      refusal.mutate(offered);
+      stream.tlsPeerUUID = refusal.streamPeer;
+      deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::rebindWorkerBundleResetCarrier,
+              encode(offered));
+      stream.tlsPeerUUID = promotedUUID;
+      suite.expect(keepsCrashed(neuron) && stream.wBuffer.size() == 0, refusal.name);
+    });
+  }
+  withWorker("rebind_refuses_without_an_inherited_carrier", [&](auto& neuron, auto& stream) {
+    neuron.dropWorkerExecCarrierForTest();
+    deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::rebindWorkerBundleResetCarrier,
+            encode(promoted));
+    suite.expect(!neuron.inheritedWorkerCarrierBindingForTest() && stream.wBuffer.size() == 0,
+                 "rebind_refuses_without_an_inherited_carrier");
+  });
+  // A refused stream may still have a queued close naming its address; keep
+  // every stream alive for the rest of the process.
+  for (auto& stream : streams) (void)stream.release();
+}
+
 int main(void)
 {
   TestSuite suite;
   suite.expect(std::string(reinterpret_cast<const char *>(persistentStateStore.path().data()), persistentStateStore.path().size()) ==
                    runtimePersistenceUnitGlobalStateRoot.state,
                "runtime_global_state_store_stays_in_test_root");
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "worker-carrier-rebind") == 0)
+  {
+    testPromotedMasterRebindsInheritedWorkerCarrier(suite);
+    std::printf("WORKER_CARRIER_REBIND_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? 0 : 1;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "bundle-exec-runtime-snapshot") == 0)
   {
@@ -3257,6 +3464,7 @@ int main(void)
   testDurableMaterializedRecoveryHistoricalCull(suite);
   testNeuronTransportCredentialPeerProjectionDurabilityAndStreamFence(suite);
   testNeuronStatefulReseedRelayRequiresAuthenticatedAEGISMaster(suite);
+  testPromotedMasterRebindsInheritedWorkerCarrier(suite);
   testNeuronTransportCredentialLifecycleProjectionDurabilityAndCandidateFence(suite);
   testPersistentMachineFragmentRegistry(suite);
   testBundleExecPersistsResetRuntimeCoordinator(suite);

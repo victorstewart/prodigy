@@ -772,6 +772,10 @@ constexpr inline uint8_t workerBundleResetResult = 4;
 // that carrier.
 constexpr inline uint8_t retireWorkerBundleResetCarrier = 5;
 constexpr inline uint8_t workerBundleResetRetirementResult = 6;
+// A master promoted after the issuing master failed re-binds a worker's
+// inherited exec carrier to itself before it solicits the carrier receipt.
+// Only a Brain running the worker's own post-exec bundle sends it.
+constexpr inline uint8_t rebindWorkerBundleResetCarrier = 7;
 
 static bool decodeWorkerBundleBinding(uint8_t *& args, uint8_t *terminal,
     ProdigyWorkerBundleTransitionBinding& binding)
@@ -1187,7 +1191,7 @@ static bool decodeWorkerBundleTransitionPayload(uint8_t *args, uint8_t *terminal
   if (!extractFixed(args, terminal, marker)) return false;
   if (decodedMarker) *decodedMarker = marker;
   if (marker == legacyWorkerBundleTransition || marker == solicitWorkerBundleResetReceipt) return args == terminal;
-  if (marker == boundWorkerBundleTransition)
+  if (marker == boundWorkerBundleTransition || marker == rebindWorkerBundleResetCarrier)
     return decodeWorkerBundleBinding(args, terminal, binding) && args == terminal;
   if (marker == retireWorkerBundleResetCarrier)
   {
