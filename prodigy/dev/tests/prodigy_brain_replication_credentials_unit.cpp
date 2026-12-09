@@ -37843,26 +37843,45 @@ static void testNeuronControlStreamResetsAreLoggedWithTheirCause(TestSuite& suit
   }
 
   // An abandoned generation has no close completion: it is logged when it
-  // is abandoned, with the generation it ends.
+  // is abandoned, with the generation it ends.  The closes above were
+  // completed by calling closeHandler directly, so the ring still holds the
+  // first stream's queued close; a stream whose close is queued is never
+  // abandoned (its close completion logs it).  Abandon a second machine's
+  // stream that has no close in flight, as reconnect and re-arm do.
+  Machine abandonedMachine = {};
+  abandonedMachine.uuid = uint128_t(0x5e7a02);
+  abandonedMachine.private4 = 0x0a000502;
+  abandonedMachine.state = MachineState::healthy;
+  abandonedMachine.neuron.machine = &abandonedMachine;
+  brain.machines.insert(&abandonedMachine);
+  brain.machinesByUUID.insert_or_assign(abandonedMachine.uuid, &abandonedMachine);
+  brain.neurons.insert(&abandonedMachine.neuron);
+  NeuronView *abandonedNeuron = &abandonedMachine.neuron;
   ScopedSocketPair abandoned = {};
   if (abandoned.create(suite, "neuron_stream_reset_abandon_socketpair"))
   {
-    neuron->fd = abandoned.takeLeft();
-    neuron->isFixedFile = false;
-    const uint64_t generation = neuron->ioGeneration;
+    abandonedNeuron->fd = abandoned.takeLeft();
+    abandonedNeuron->isFixedFile = false;
+    const bool noCloseInFlight = Ring::socketIsClosing(abandonedNeuron) == false;
+    const uint64_t generation = abandonedNeuron->ioGeneration;
     const uint64_t before = brain.neuronStreamResetsLogged;
-    brain.abandonSocketGeneration(neuron, "test abandons the generation");
+    brain.abandonSocketGeneration(abandonedNeuron, "test abandons the generation");
     String expected = {};
     expected.snprintf<"generation={itoa} cause=test abandons the generation"_ctv>(generation);
     expected.addNullTerminator();
-    suite.expect(brain.neuronStreamResetsLogged == before + 1 && neuron->ioGeneration != generation &&
-                     logged("brain neuron stream reset abandoned") && logged(expected.c_str()),
+    suite.expect(noCloseInFlight && brain.neuronStreamResetsLogged == before + 1 &&
+                     abandonedNeuron->ioGeneration != generation &&
+                     logged("brain neuron stream reset abandoned") && logged("machine=6191618") &&
+                     logged(expected.c_str()),
                  "neuron_stream_reset_logs_an_abandoned_generation_with_its_cause");
   }
 
   // Every generation advance in this sequence was logged.
   suite.expect(brain.neuronStreamResetsLogged == 3, "neuron_stream_reset_no_generation_advances_silently");
 
+  brain.neurons.erase(abandonedNeuron);
+  brain.machinesByUUID.erase(abandonedMachine.uuid);
+  brain.machines.erase(&abandonedMachine);
   brain.neurons.erase(neuron);
   brain.machinesByUUID.erase(machine.uuid);
   brain.machines.erase(&machine);
