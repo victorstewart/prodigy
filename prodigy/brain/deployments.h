@@ -15192,6 +15192,7 @@ public:
         stale->shardGroup != binding.shardGroup || stale->plannedWork || !stale->machine ||
         !prodigyMachineReadyForScheduling(stale->machine) || !reservedUUID || state != DeploymentState::running ||
         currentlyExecutingWork || !toSchedule.empty() || plan.config.gpuMemoryGB ||
+        machineHostsLiveShardGroupMember(stale->machine, stale->shardGroup, stale) ||
         nFitOnMachine(this, stale->machine, 1) == 0) return false;
     auto *machine = stale->machine;
     auto *container = constructOnMachine(machine, ApplicationLifetime::base, {}, {}, reservedUUID);
