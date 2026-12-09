@@ -1,7 +1,11 @@
 #pragma once
 
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
+
+#include <arpa/inet.h>
+#include <sys/socket.h>
 
 #include <linux/if_addr.h>
 #include <linux/netlink.h>
@@ -108,6 +112,274 @@ static bool installContainerWhiteholeIPv6Addresses(NetDevice& device, const Whit
       }
     });
     if (generated == false || device.flushDiscardChecked() == false || deprecated == false)
+    {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// IPv4 has no deprecated state, and a container owns no IPv4 address of its
+// own. Its IPv4 default route is a device route with no preferred source, so
+// the kernel sources an unbound socket from the first universe-scope primary
+// address on the peer (inet_select_addr). An ordinary IPv4 whitehole /32 won
+// that choice, so every unbound IPv4 socket sourced from a whitehole, possibly
+// the machine's own public address, with a port no whitehole binds. Install
+// IPv4 whitehole addresses with host scope instead: default source selection
+// skips them, while explicit binds and inbound local delivery still use them.
+// An unbound IPv4 socket then sources from an IPv4 wormhole address when the
+// container has one, and otherwise from 0.0.0.0, which egress drops.
+static constexpr uint8_t containerWhiteholeIPv4Scope = RT_SCOPE_HOST;
+
+struct ContainerIPv4AddressScope {
+  uint32_t address = 0; // network order
+  uint8_t scope = 0;
+};
+
+// Read-only RTM_GETADDR dump of the IPv4 addresses on device.ifidx through the
+// device's own netlink socket, which lives in the container network
+// namespace. The stream must be idle so no queued response interleaves.
+static bool readContainerIPv4AddressScopes(NetDevice& device, Vector<ContainerIPv4AddressScope>& scopes)
+{
+  scopes.clear();
+  if (device.socket.fd < 0 || device.ifidx <= 0 || device.pendingRequests.empty() == false ||
+      device.nPendingResponses != 0 || device.responseCursor != 0)
+  {
+    return false;
+  }
+
+  struct {
+    nlmsghdr header;
+    ifaddrmsg message;
+  } request = {};
+  static constexpr uint32_t dumpSequence = 0x49503453u; // "IP4S"
+  request.header.nlmsg_len = NLMSG_LENGTH(sizeof(ifaddrmsg));
+  request.header.nlmsg_type = RTM_GETADDR;
+  request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+  request.header.nlmsg_seq = dumpSequence;
+  request.message.ifa_family = AF_INET;
+  ssize_t sent = 0;
+  do
+  {
+    sent = ::send(device.socket.fd, &request, request.header.nlmsg_len, 0);
+  } while (sent < 0 && errno == EINTR);
+  if (sent != ssize_t(request.header.nlmsg_len))
+  {
+    return false;
+  }
+
+  alignas(nlmsghdr) uint8_t buffer[32768];
+  for (;;)
+  {
+    ssize_t received = 0;
+    do
+    {
+      received = ::recv(device.socket.fd, buffer, sizeof(buffer), 0);
+    } while (received < 0 && errno == EINTR);
+    if (received <= 0)
+    {
+      return false;
+    }
+
+    int remaining = int(received);
+    for (nlmsghdr *header = reinterpret_cast<nlmsghdr *>(buffer); NLMSG_OK(header, remaining); header = NLMSG_NEXT(header, remaining))
+    {
+      if (header->nlmsg_seq != dumpSequence || header->nlmsg_type == NLMSG_ERROR ||
+          (header->nlmsg_flags & NLM_F_DUMP_INTR))
+      {
+        return false;
+      }
+      if (header->nlmsg_type == NLMSG_DONE)
+      {
+        return true;
+      }
+      if (header->nlmsg_type != RTM_NEWADDR || header->nlmsg_len < NLMSG_LENGTH(sizeof(ifaddrmsg)))
+      {
+        continue;
+      }
+
+      auto *message = reinterpret_cast<ifaddrmsg *>(NLMSG_DATA(header));
+      if (message->ifa_family != AF_INET || int(message->ifa_index) != device.ifidx)
+      {
+        continue;
+      }
+
+      int attributeLength = int(IFA_PAYLOAD(header));
+      for (rtattr *attribute = IFA_RTA(message); RTA_OK(attribute, attributeLength); attribute = RTA_NEXT(attribute, attributeLength))
+      {
+        if (attribute->rta_type == IFA_LOCAL && RTA_PAYLOAD(attribute) == sizeof(uint32_t))
+        {
+          ContainerIPv4AddressScope entry = {};
+          std::memcpy(&entry.address, RTA_DATA(attribute), sizeof(entry.address));
+          entry.scope = message->ifa_scope;
+          scopes.push_back(entry);
+          break;
+        }
+      }
+    }
+  }
+}
+
+// Sets the scope of a completed RTM_NEWADDR request for an IPv4 whitehole.
+// Returns false, leaving the request unchanged, when it is not one.
+static bool setContainerWhiteholeIPv4AddressScope(NetlinkMessage *request)
+{
+  if (request == nullptr)
+  {
+    return false;
+  }
+
+  auto *header = reinterpret_cast<nlmsghdr *>(request->data);
+  if (header->nlmsg_type != RTM_NEWADDR || header->nlmsg_len < NLMSG_LENGTH(sizeof(ifaddrmsg)))
+  {
+    return false;
+  }
+
+  auto *address = reinterpret_cast<ifaddrmsg *>(NLMSG_DATA(header));
+  if (address->ifa_family != AF_INET || address->ifa_prefixlen != 32)
+  {
+    return false;
+  }
+
+  address->ifa_scope = containerWhiteholeIPv4Scope;
+  return true;
+}
+
+// Installs each distinct IPv4 whitehole address once as a host-scope /32.
+// A retained namespace may hold one as a universe-scope address; the kernel
+// keeps an existing IPv4 address's scope on NLM_F_REPLACE, so such an address
+// is deleted and added again with host scope. When the deleted address was the
+// last IPv4 address on the device, the kernel also flushes the device's IPv4
+// routes, so a conversion replaces the IPv4 default route afterwards. The
+// caller reapplies any default-route MTU metric after this returns.
+// convertedRetained reports whether any retained address was converted.
+template <typename Whiteholes>
+static bool installContainerWhiteholeIPv4Addresses(NetDevice& device, const Whiteholes& whiteholes, bool& convertedRetained)
+{
+  convertedRetained = false;
+
+  bool any = false;
+  for (const auto& whitehole : whiteholes)
+  {
+    if (whitehole.hasAddress && whitehole.address.isNull() == false && whitehole.address.is6 == false)
+    {
+      any = true;
+      break;
+    }
+  }
+  if (any == false)
+  {
+    return true;
+  }
+
+  Vector<ContainerIPv4AddressScope> existing = {};
+  if (readContainerIPv4AddressScopes(device, existing) == false)
+  {
+    return false;
+  }
+
+  Vector<uint32_t> installed = {};
+  for (const auto& whitehole : whiteholes)
+  {
+    if (whitehole.hasAddress == false || whitehole.address.isNull() || whitehole.address.is6)
+    {
+      continue;
+    }
+
+    uint32_t address4 = 0;
+    std::memcpy(&address4, whitehole.address.v6, sizeof(address4));
+    bool seen = false;
+    for (uint32_t done : installed)
+    {
+      if (done == address4)
+      {
+        seen = true;
+        break;
+      }
+    }
+    if (seen)
+    {
+      continue;
+    }
+    installed.push_back(address4);
+
+    bool present = false;
+    bool hostScoped = false;
+    for (const ContainerIPv4AddressScope& entry : existing)
+    {
+      if (entry.address == address4)
+      {
+        present = true;
+        hostScoped = entry.scope == containerWhiteholeIPv4Scope;
+        break;
+      }
+    }
+    if (hostScoped)
+    {
+      continue;
+    }
+
+    if (present)
+    {
+      char text[INET_ADDRSTRLEN] = {0};
+      if (::inet_ntop(AF_INET, &address4, text, sizeof(text)) == nullptr)
+      {
+        return false;
+      }
+      String addressText = {};
+      addressText.assign(text);
+      if (device.generateRequest([&](NetlinkMessage *request) {
+            device.socket.removeIPFromInterface(request, 0, addressText, 32, false, device.ifidx);
+          }) == false ||
+          device.flushDiscardChecked() == false)
+      {
+        return false;
+      }
+      convertedRetained = true;
+    }
+
+    IPPrefix whiteholeAddress = {};
+    whiteholeAddress.network = whitehole.address;
+    whiteholeAddress.cidr = 32;
+    bool scoped = false;
+    const bool generated = device.generateRequest([&](NetlinkMessage *request) {
+      device.socket.addIPtoInterface(request, 0, whiteholeAddress, device.ifidx);
+      scoped = setContainerWhiteholeIPv4AddressScope(request);
+      if (scoped == false)
+      {
+        // The kernel acknowledges a control message without acting on it;
+        // never install the address with universe scope.
+        auto *header = reinterpret_cast<nlmsghdr *>(request->data);
+        header->nlmsg_type = NLMSG_NOOP;
+      }
+    });
+    if (generated == false || device.flushDiscardChecked() == false || scoped == false)
+    {
+      return false;
+    }
+  }
+
+  if (convertedRetained)
+  {
+    IPPrefix defaultRoute = {};
+    defaultRoute.network.is6 = false;
+    bool replacing = false;
+    const bool generated = device.generateRequest([&](NetlinkMessage *request) {
+      IPAddress none = {};
+      device.socket.addRoute(request, 0, device.ifidx, defaultRoute, none, none);
+      auto *header = reinterpret_cast<nlmsghdr *>(request->data);
+      replacing = header->nlmsg_type == RTM_NEWROUTE;
+      if (replacing)
+      {
+        header->nlmsg_flags |= NLM_F_REPLACE;
+      }
+      else
+      {
+        header->nlmsg_type = NLMSG_NOOP;
+      }
+    });
+    if (generated == false || device.flushDiscardChecked() == false || replacing == false)
     {
       return false;
     }

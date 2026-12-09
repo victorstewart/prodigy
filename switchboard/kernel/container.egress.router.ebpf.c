@@ -123,6 +123,12 @@ int ct_egress(struct __sk_buff *skb)
   {
     return NETKIT_DROP;
   }
+  // IPv4 has no container address: only an exact whitehole tuple qualifies.
+  if (protocol == BE_ETH_P_IP && wormholeReply == SWITCHBOARD_WORMHOLE_REPLY_NONE &&
+      containerIPv4SourceAuthorized((struct iphdr *)l3_data, data_end) == false)
+  {
+    return NETKIT_DROP;
+  }
 
   // The container/netkit MTU protects private overlay delivery.  Public
   // Wormhole replies have a narrower route-specific contract: they may leave

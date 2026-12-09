@@ -3067,16 +3067,30 @@ public:
     }
     if (!isCurrent()) co_return false;
     if (applyHostNetkitIPv4SourceValidationValues(failureReport) == false) co_return false;
-    if (installContainerWormholeDefaultRouteMTU(netdevs.peer, plan.wormholes.empty() == false) == false)
+    // A retained namespace may predate host-scope IPv4 whitehole addresses.
+    // Converting one can flush and replace the IPv4 default route, so the
+    // default-route MTU below is applied after it.
+    bool convertedIPv4Whiteholes = false;
+    if (installContainerWhiteholeIPv4Addresses(netdevs.peer, plan.whiteholes, convertedIPv4Whiteholes) == false)
     {
-      if (failureReport) failureReport->snprintf<"failed to restore public default-route mtu for container {itoa}"_ctv>(plan.uuid);
+      if (failureReport) failureReport->snprintf<"failed to restore host-scope ipv4 whitehole addresses for container {itoa}"_ctv>(plan.uuid);
       co_return false;
+    }
+    if (convertedIPv4Whiteholes)
+    {
+      basics_log("restoreNetwork converted retained ipv4 whitehole addresses to host scope uuid=%llu\n",
+                 (unsigned long long)plan.uuid);
     }
     // A retained namespace may predate deprecated whitehole addresses; replace
     // them in place so an unbound socket keeps the container source.
     if (installContainerWhiteholeIPv6Addresses(netdevs.peer, plan.whiteholes) == false)
     {
       if (failureReport) failureReport->snprintf<"failed to restore deprecated ipv6 whitehole addresses for container {itoa}"_ctv>(plan.uuid);
+      co_return false;
+    }
+    if (installContainerWormholeDefaultRouteMTU(netdevs.peer, plan.wormholes.empty() == false) == false)
+    {
+      if (failureReport) failureReport->snprintf<"failed to restore public default-route mtu for container {itoa}"_ctv>(plan.uuid);
       co_return false;
     }
     co_return finishNetworkRestore(failureReport);
@@ -3215,18 +3229,18 @@ public:
       }
     }
 
-    // IPv4 has no deprecated state; an IPv4 whitehole is an ordinary /32.
-    for (const Whitehole& whitehole : plan.whiteholes)
+    // IPv4 has no deprecated state; host scope keeps an IPv4 whitehole out of
+    // default source selection.
+    bool convertedIPv4Whiteholes = false;
+    if (installContainerWhiteholeIPv4Addresses(peer, plan.whiteholes, convertedIPv4Whiteholes) == false)
     {
-      if (whitehole.hasAddress == false || whitehole.address.isNull() || whitehole.address.is6)
+      if (failureReport)
       {
-        continue;
+        failureReport->snprintf<"failed to install host-scope ipv4 whitehole addresses for container {itoa}"_ctv>(plan.uuid);
       }
-
-      IPPrefix whiteholeAddress = {};
-      whiteholeAddress.network = whitehole.address;
-      whiteholeAddress.cidr = 32;
-      peer.addIP(whiteholeAddress);
+      ::close(peernetnsfd);
+      ::close(hostnetnsfd);
+      return false;
     }
 
     if (installContainerWhiteholeIPv6Addresses(peer, plan.whiteholes) == false)

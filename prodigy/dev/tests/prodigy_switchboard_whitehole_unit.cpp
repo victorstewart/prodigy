@@ -3269,6 +3269,53 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   egress.setArrayElement("lc_subnet"_ctv, 0, subnet);
   egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
 
+  // A container owns no IPv4 address, so it may source IPv4 only from an exact
+  // whitehole tuple. An unbound socket that picked the whitehole address (the
+  // machine's own public address for hostPublicAddress) with an ephemeral port
+  // has no eligible mapping and must not leave, nor may a 0.0.0.0 source or a
+  // non-transport packet from the whitehole address.
+  clearProgramMap<portal_definition>(egress, "whiteholes"_ctv);
+  {
+    const in_addr whiteholeAddress4 = parseIPv4Address("203.0.113.10");
+    const in_addr publicDestination4 = parseIPv4Address("198.51.100.53");
+    const in_addr unspecified4 = {};
+    switchboard_whitehole_binding sourceBinding = {};
+    sourceBinding.container.hasID = true;
+    std::memcpy(sourceBinding.container.value, selected, sizeof(selected));
+    sourceBinding.nonce = 0x4e4e;
+    bool installed = true;
+    for (uint8_t protocol : {uint8_t(IPPROTO_UDP), uint8_t(IPPROTO_TCP)})
+    {
+      portal_definition bound = {};
+      bound.addr4 = whiteholeAddress4.s_addr;
+      bound.port = htons(49'160);
+      bound.proto = protocol;
+      installed = updateProgramMapElement(egress, "whiteholes"_ctv, bound, sourceBinding) && installed;
+    }
+    egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
+    expectNamed(installed, "ipv4_source_installs_whitehole_bindings");
+    for (uint8_t protocol : {uint8_t(IPPROTO_UDP), uint8_t(IPPROTO_TCP)})
+    {
+      const char *label = protocol == IPPROTO_TCP ? "tcp" : "udp";
+      char name[128] = {};
+      std::snprintf(name, sizeof(name), "ipv4_source_bound_whitehole_tuple_%s_leaves", label);
+      expectNamed(runNetkit(egress, makeIPv4L4EthernetFrame(whiteholeAddress4, publicDestination4, protocol, 49'160, 443), 0,
+                            packetOutput) == NETKIT_PASS,
+                  name);
+      std::snprintf(name, sizeof(name), "ipv4_source_unbound_whitehole_port_%s_drops", label);
+      expectNamed(runNetkit(egress, makeIPv4L4EthernetFrame(whiteholeAddress4, publicDestination4, protocol, 57'601, 443), 0,
+                            packetOutput) == NETKIT_DROP,
+                  name);
+      std::snprintf(name, sizeof(name), "ipv4_source_unspecified_address_%s_drops", label);
+      expectNamed(runNetkit(egress, makeIPv4L4EthernetFrame(unspecified4, publicDestination4, protocol, 49'160, 443), 0,
+                            packetOutput) == NETKIT_DROP,
+                  name);
+    }
+    expectNamed(runNetkit(egress, makeIPv4ICMPEthernetFrame(whiteholeAddress4, publicDestination4), 0, packetOutput) == NETKIT_DROP,
+                "ipv4_source_non_transport_from_whitehole_address_drops");
+    clearProgramMap<flow_key>(egress, "white_replies"_ctv);
+  }
+
   // The following cases exercise a remote client. Do not retain the local
   // client bindings from the preceding same-worker hairpin fixtures.
   clearProgramMap<portal_definition>(egress, "whiteholes"_ctv);
