@@ -41380,9 +41380,12 @@ static void testFailoverRestoresLastKnownHardwareWithoutPromotion(TestSuite& sui
       reported = &candidate;
     }
   }
-  suite.expect(reported != nullptr && reported->hardware.inventoryComplete && reported->hardware.memory.totalMB == 257'067 &&
+  suite.expect(reported != nullptr && reported->hardware.memory.totalMB == 257'067 &&
                    reported->hardware.disks.size() == 1 && reported->hardware.collectedAtMs == 1'796'776'868'186,
                "failover_report_shows_crashed_machine_hardware");
+  suite.expect(reported != nullptr && reported->hardware.inventoryComplete == false &&
+                   reported->hardware.inventoryFailure == "last-known profile restored from topology; not trusted until the machine's Neuron reports"_ctv,
+               "failover_report_marks_profile_restored_and_untrusted");
 
   suite.expect(brain.machineReadyForHealthyState(&machine) == false, "failover_restored_hardware_does_not_satisfy_healthy_gate");
   brain.promoteMachineToHealthyIfReady(&machine);
@@ -41401,6 +41404,17 @@ static void testFailoverRestoresLastKnownHardwareWithoutPromotion(TestSuite& sui
   suite.expect(brain.machineReadyForHealthyState(&machine), "failover_live_neuron_profile_satisfies_healthy_gate");
   brain.promoteMachineToHealthyIfReady(&machine);
   suite.expect(machine.state == MachineState::healthy, "failover_live_neuron_profile_promotes_machine");
+  ClusterStatusReport liveReport = {};
+  suite.require(pullClusterStatusReportForTest(brain, liveReport), "failover_live_report_deserializes");
+  bool liveMarked = true;
+  for (const MachineStatusReport& candidate : liveReport.machineReports)
+  {
+    if (candidate.hardware.cpu.logicalCores == 48)
+    {
+      liveMarked = candidate.hardware.inventoryComplete == false || candidate.hardware.inventoryFailure.size() > 0;
+    }
+  }
+  suite.expect(liveMarked == false, "failover_report_drops_restored_mark_after_neuron_reports");
 
   // Live inventory is never replaced by the topology copy.
   ClusterMachine older = durable;

@@ -50826,6 +50826,13 @@ public:
                 mreport, machine->isThisMachine, updateStage, localExecutablePath, stagedBundlePath,
                 &machine->neuron, mreport.controlPlaneReachable, masterAuthorityEpoch);
             mreport.hardware = machine->hardware;
+            if (machine->hardwareRestoredFromTopology)
+            {
+              // Last-known figures from the topology: shown, but no gate
+              // trusts them until the machine's Neuron collects them again.
+              mreport.hardware.inventoryComplete = false;
+              mreport.hardware.inventoryFailure.assign("last-known profile restored from topology; not trusted until the machine's Neuron reports"_ctv);
+            }
             if (machine->hardwareInventoryFailure.size() > 0)
             {
               // The Neuron's current collection failed; any figures shown
